@@ -43,6 +43,7 @@ const { t } = useI18n()
 const openServers = reactive(new Set<string>())
 const pasteLines = reactive<Record<string, string>>({})
 const commandDrafts = reactive<Record<string, { executable: string; args: string[] }>>({})
+const addingKind = ref<McpKind | null>(null)
 const newServerName = ref('')
 let lastEmittedDoc: JsonObject | undefined
 

@@ -241,7 +241,7 @@ QList<CommandSpan> adjustRestoredSpansForImageRenumber(const QString& originalTe
 	};
 	QList<ShiftPoint> shifts;
 	auto origIt = imageToken.globalMatch(originalText);
-	auto restIt = imageToken.globalMatch(restoredTail);
+	auto restIt = imageToken.globalMatchView(restoredTail);
 	qsizetype cumDelta = 0;
 	while(origIt.hasNext() && restIt.hasNext())
 	{
