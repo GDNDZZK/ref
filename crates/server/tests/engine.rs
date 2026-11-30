@@ -2780,7 +2780,9 @@ async fn compaction_retry_now_and_failure_emit_done() {
         ),
     }))
     .await;
-    let (hub, work) = hub(config(&m.url), "compact-retry-now");
+    let (hub, work) = hub_with(config(&m.url), "compact-retry-now", |opts| {
+        opts.retry_limit = Some(2);
+    });
     let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
     prompt(&hub, &s, "hello");
     wait_idle(&s).await;
