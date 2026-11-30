@@ -22,6 +22,20 @@ export const TILE_SPEC: TileSpec = {
   padding: metrics.tilePadding,
 }
 
+const NARROW_TILE_WIDTH_PX = 520
+const NARROW_TILE_PADDING_PX = 10
+const NARROW_TILE_GAP_PX = 10
+
+export function tileSpecForWidth(width: number, base: TileSpec = TILE_SPEC): TileSpec {
+  if (width > 0 && width < NARROW_TILE_WIDTH_PX) {
+    return {
+      ...base,
+      gap: Math.min(base.gap, NARROW_TILE_GAP_PX),
+      padding: Math.min(base.padding, NARROW_TILE_PADDING_PX),
+    }
+  }
+  return base
+}
 export interface Rect {
   x: number
   y: number

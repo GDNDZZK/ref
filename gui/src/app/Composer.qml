@@ -35,18 +35,51 @@ Item {
 		input.forceActiveFocus()
 	}
 
-	// Sends the text, or runs it when it is a slash command.
+	function isBuiltinSlashLine(line) {
+		if (!line.startsWith("/"))
+			return false
+		const space = line.search(/\s/)
+		const head = (space < 0 ? line.slice(1) : line.slice(1, space)).toLowerCase()
+		if (head === "")
+			return false
+		const matches = Commands.matching(head, false)
+		for (let i = 0; i < matches.length; ++i) {
+			const entry = matches[i]
+			if (entry.slash === "")
+				continue
+			const names = [entry.slash, ...(entry.aliases ?? [])].map(name => name.toLowerCase())
+			if (names.includes(head))
+				return entry.source === "builtin"
+		}
+		return false
+	}
+
+	function adjustedCommandSpans(composing, cursorPos, preeditLen) {
+		const spans = composer.model.commandSpans
+		if (!composing || preeditLen <= 0 || spans.length === 0)
+			return spans
+		const shifted = []
+		for (let i = 0; i < spans.length; ++i) {
+			const span = spans[i]
+			if (span.start >= cursorPos)
+				shifted.push({ start: span.start + preeditLen, end: span.end + preeditLen, name: span.name })
+			else
+				shifted.push(span)
+		}
+		return shifted
+	}
+
+	// Sends the text, or runs it when it is a built-in slash command.
 	function submit() {
 		const line = model.text.trim()
-		const isCommand = !model.shellMode && line.startsWith("/")
-		if (isCommand && Commands.runSlash(line, session.sessionId)) {
+		const isBuiltin = !model.shellMode && isBuiltinSlashLine(line)
+		if (isBuiltin && Commands.runSlash(line, session.sessionId)) {
 			model.finishCommand()
 			return
 		}
 		if (model.submit())
 			submitted()
 	}
-
 	// Whether pressing Enter while `popup.open` should accept the popup item instead of submitting the typed draft.
 	function shouldAcceptOnEnter() {
 		const kind = model.completionKind
@@ -79,7 +112,7 @@ Item {
 			const names = [entry.slash, ...(entry.aliases ?? [])].map(name => name.toLowerCase())
 			const typedInFull = names.includes(typedWord)
 			const standalone = model.isStandaloneCommandTarget()
-			model.completeCommand(entry.slash, requiresArgs)
+			model.completeCommand(entry.slash, requiresArgs, entry.source !== "builtin")
 			if (viaEnter && standalone && (!requiresArgs || typedInFull))
 				submit()
 			return
@@ -223,6 +256,7 @@ Item {
 						document: tokenOverlay.textDocument
 						color: Theme.accentText
 						highlightImageTokens: true
+						commandSpans: composer.adjustedCommandSpans(input.inputMethodComposing, input.cursorPosition, input.preeditText.length)
 					}
 				}
 				Basic.ContextMenu.menu: Basic.Menu {

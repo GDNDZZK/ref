@@ -10,7 +10,7 @@ import { useI18n } from 'vue-i18n'
 import { fileUriToPath, parseFileUris } from '../composer/sessionComposer.ts'
 import type { SessionComposer } from '../composer/sessionComposer.ts'
 import type { ChatSession } from '../model/chatSession.ts'
-import { hasImageTokens, splitImageTokens } from '../model/imageTokens.ts'
+import { hasComposerTokens, splitComposerTokens } from '../model/composerTokens.ts'
 import { prefersReducedMotion } from '../motion/reducedMotion.ts'
 import { useCommandsStore } from '../stores/commands.ts'
 import { useConnectionStore } from '../stores/connection.ts'
@@ -22,6 +22,7 @@ import { motion } from '../theme/generated/motion.ts'
 import AttachmentStrip from './AttachmentStrip.vue'
 import CompletionPopup from './CompletionPopup.vue'
 import ComposerTags from './ComposerTags.vue'
+import Icon from './Icon.vue'
 import QueueStrip from './QueueStrip.vue'
 import SendButton from './SendButton.vue'
 import { Key } from '../keys.ts'
@@ -43,7 +44,7 @@ const SEND_BUTTON_SIZE = 32
 // `keyCode` of a key an input method is handling: deprecated, but some browsers give no other signal
 const IME_PROCESSING_KEY_CODE = 229
 
-const { t } = useI18n()
+const { t, te } = useI18n()
 const connection = useConnectionStore()
 const commands = useCommandsStore()
 const workspace = useWorkspaceStore()
@@ -54,6 +55,7 @@ const draft = computed(() => props.composer.draft)
 const input = useTemplateRef<HTMLTextAreaElement>('input')
 const backdrop = useTemplateRef<HTMLElement>('backdrop')
 const root = useTemplateRef<HTMLElement>('root')
+const fileInput = useTemplateRef<HTMLInputElement>('fileInput')
 const inputHeight = ref(SEND_BUTTON_SIZE)
 const dragDepth = ref(0) // drag events of the children come in pairs; the box is hovered while > 0
 const boxTransitioning = ref(false)
@@ -65,13 +67,18 @@ const boxHeight = computed(
   () => 2 * PADDING + stripHeight.value + inputHeight.value + TEXT_TAG_GAP + TAG_ROW_HEIGHT,
 )
 const interruptHint = computed(() => props.composer.interruptArmed.value)
-const showImageBackdrop = computed(() => hasImageTokens(draft.value.text))
-const textSegments = computed(() => (showImageBackdrop.value ? splitImageTokens(draft.value.text) : []))
+const showTokenBackdrop = computed(() => hasComposerTokens(draft.value.text, draft.value.commandSpans))
+const textSegments = computed(() =>
+  showTokenBackdrop.value ? splitComposerTokens(draft.value.text, draft.value.commandSpans) : [],
+)
 const placeholder = computed(() => {
   if (connection.state !== 'open') return t('composer.placeholderWaiting')
   if (draft.value.shell) return t('composer.placeholderShell')
   return props.session.busy ? t('composer.placeholderQueue') : t('composer.placeholder')
 })
+const attachImageLabel = computed(() =>
+  te('composer.attachImage') ? t('composer.attachImage') : 'Attach image',
+)
 
 function syncBackdropScroll(): void {
   if (backdrop.value && input.value) {
@@ -238,6 +245,47 @@ function onClear(event: KeyboardEvent, area: HTMLTextAreaElement): boolean {
   return true
 }
 
+function onTokenKey(event: KeyboardEvent, area: HTMLTextAreaElement): boolean {
+  if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return false
+  if (event.key === Key.ArrowLeft && area.selectionStart === area.selectionEnd) {
+    const caret = area.selectionStart
+    if (caret <= 0) return false
+    const next = props.composer.snapCursor(caret - 1, caret)
+    if (next === caret - 1) return false
+    area.setSelectionRange(next, next)
+    props.composer.input(area.value, next)
+    return true
+  }
+  if (event.key === Key.ArrowRight && area.selectionStart === area.selectionEnd) {
+    const caret = area.selectionStart
+    if (caret >= area.value.length) return false
+    const next = props.composer.snapCursor(caret + 1, caret)
+    if (next === caret + 1) return false
+    area.setSelectionRange(next, next)
+    props.composer.input(area.value, next)
+    return true
+  }
+  if (event.key === Key.Backspace || event.key === Key.Delete) {
+    if (area.selectionStart !== area.selectionEnd) {
+      const expanded = props.composer.expandSelection(area.selectionStart, area.selectionEnd)
+      if (!expanded.changed) return false
+      const nextText = area.value.slice(0, expanded.start) + area.value.slice(expanded.end)
+      area.value = nextText
+      area.setSelectionRange(expanded.start, expanded.start)
+      props.composer.input(nextText, expanded.start)
+      void showCaret()
+      return true
+    }
+    const nextCaret = props.composer.deleteTokenAt(area.selectionStart, event.key === Key.Backspace)
+    if (nextCaret === undefined) return false
+    area.value = props.composer.draft.text
+    area.setSelectionRange(nextCaret, nextCaret)
+    void showCaret()
+    return true
+  }
+  return false
+}
+
 function onKeydown(event: KeyboardEvent): void {
   const area = input.value
   if (!area) return
@@ -254,17 +302,32 @@ function onKeydown(event: KeyboardEvent): void {
     onTab,
     onHistoryKey,
     onShellKey,
+    onTokenKey,
     onClear,
   ]
   const handled = handlers.some((handler) => handler(event, area))
   if (handled) event.preventDefault()
 }
 
-// The caret moved without typing (arrow keys, a click): the list is for the word under it.
-function onCaretMoved(): void {
+// The caret moved without typing (arrow keys, a click): snap out of token interiors and update completions.
+function onCaretMoved(event?: Event): void {
+  const area = input.value
+  if (area) {
+    if (area.selectionStart === area.selectionEnd) {
+      const previous = event?.type === 'click' ? undefined : props.composer.caret
+      const snapped = props.composer.snapCursor(area.selectionStart, previous)
+      if (snapped !== area.selectionStart) {
+        area.setSelectionRange(snapped, snapped)
+      }
+    } else {
+      const expanded = props.composer.expandSelection(area.selectionStart, area.selectionEnd)
+      if (expanded.changed) {
+        area.setSelectionRange(expanded.start, expanded.end, area.selectionDirection ?? 'none')
+      }
+    }
+  }
   sync()
 }
-
 // --- images -------------------------------------------------------------------------------
 
 async function attach(files: readonly File[], uriList = ''): Promise<void> {
@@ -274,6 +337,16 @@ async function attach(files: readonly File[], uriList = ''): Promise<void> {
   void showCaret()
 }
 
+function openFilePicker(): void {
+  fileInput.value?.click()
+}
+
+function onFilePick(event: Event): void {
+  const target = event.target as HTMLInputElement | null
+  const files = target?.files ? [...target.files] : []
+  if (files.length > 0) void attach(files)
+  if (target) target.value = ''
+}
 function isFileUriList(text: string): boolean {
   const lines = text
     .split(/\r?\n/)
@@ -435,9 +508,10 @@ defineExpose({ focus: () => input.value?.focus() })
             />
           </div>
           <div class="input-wrap" :style="{ height: `${inputHeight}px`, marginLeft: `${TEXT_LEFT_EXTRA}px` }">
-            <div v-if="showImageBackdrop" ref="backdrop" class="input-backdrop" aria-hidden="true">
+            <div v-if="showTokenBackdrop" ref="backdrop" class="input-backdrop" aria-hidden="true">
               <template v-for="(segment, index) in textSegments" :key="index">
-                <span v-if="segment.isImageToken" class="image-token">{{ segment.text }}</span>
+                <span v-if="segment.kind === 'image'" class="image-token">{{ segment.text }}</span>
+                <span v-else-if="segment.kind === 'command'" class="command-token">{{ segment.text }}</span>
                 <template v-else>{{ segment.text }}</template>
               </template>
               <span v-if="draft.text.endsWith('\n')" aria-hidden="true">&#8203;</span>
@@ -445,7 +519,7 @@ defineExpose({ focus: () => input.value?.focus() })
             <textarea
               ref="input"
               class="input"
-              :class="{ 'has-image-tokens': showImageBackdrop }"
+              :class="{ 'has-image-tokens': showTokenBackdrop }"
               rows="1"
               :value="draft.text"
               :placeholder="placeholder"
@@ -453,8 +527,8 @@ defineExpose({ focus: () => input.value?.focus() })
               @input="onInput"
               @scroll="syncBackdropScroll"
               @keydown="onKeydown"
-              @keyup="onCaretMoved"
-              @click="onCaretMoved"
+              @keyup="onCaretMoved($event)"
+              @click="onCaretMoved($event)"
               @paste="onPaste"
             />
           </div>
@@ -467,7 +541,26 @@ defineExpose({ focus: () => input.value?.focus() })
               @variant-clicked="dialogs.open({ kind: 'variants', sessionId: session.id })"
             />
             <span class="hint" :class="{ shown: interruptHint }">{{ t('composer.interruptHint') }}</span>
-            <SendButton :busy="session.busy" :can-send="canSend" @click="onSendButton" />
+            <div class="tag-actions">
+              <input
+                ref="fileInput"
+                type="file"
+                accept="image/*"
+                multiple
+                class="sr-only"
+                @change="onFilePick"
+              />
+              <button
+                type="button"
+                class="attach-button"
+                :aria-label="attachImageLabel"
+                :title="attachImageLabel"
+                @click="openFilePicker"
+              >
+                <Icon icon="image-16" />
+              </button>
+              <SendButton :busy="session.busy" :can-send="canSend" @click="onSendButton" />
+            </div>
           </div>
           <div class="drop-veil" :class="{ shown: dragDepth > 0 }">{{ t('composer.dropFiles') }}</div>
         </div>
@@ -477,6 +570,11 @@ defineExpose({ focus: () => input.value?.focus() })
 </template>
 
 <style scoped>
+.composer {
+  min-width: 0;
+  max-width: 100%;
+}
+
 /* Folds by animating the grid track from the box's height to 0; the box is not clipped, so the
    completion popup can rise out of it. A folded box is hidden once the fold is done. */
 .box-slot {
@@ -484,6 +582,7 @@ defineExpose({ focus: () => input.value?.focus() })
   z-index: 0;
   display: grid;
   grid-template-rows: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   transition:
     grid-template-rows var(--motion-standard) var(--motion-ease),
     opacity var(--motion-standard) var(--motion-ease),
@@ -514,6 +613,8 @@ defineExpose({ focus: () => input.value?.focus() })
 
 .box-wrap {
   position: relative;
+  min-width: 0;
+  max-width: 100%;
   min-height: 0;
 }
 
@@ -521,6 +622,8 @@ defineExpose({ focus: () => input.value?.focus() })
   position: relative;
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
   border-radius: var(--radius-large);
   background: var(--surface);
   box-shadow: inset 0 0 0 1px var(--border);
@@ -580,6 +683,9 @@ defineExpose({ focus: () => input.value?.focus() })
   color: var(--accent-text);
 }
 
+.input-backdrop .command-token {
+  color: var(--accent-text);
+}
 .input {
   position: relative;
   display: block;
@@ -603,19 +709,54 @@ defineExpose({ focus: () => input.value?.focus() })
   flex: none;
   align-items: center;
   gap: var(--composer-tags-hint-gap);
+  min-width: 0;
+  max-width: 100%;
   margin-top: var(--composer-text-gap);
 }
 
 .tag-row > :first-child {
   flex: 0 1 auto;
   min-width: 0;
-  overflow: hidden;
 }
 
-.tag-row > :last-child {
+.tag-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
   margin-left: auto;
 }
 
+.attach-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  border-radius: 50%;
+  color: var(--text-muted);
+  transition:
+    background-color var(--motion-quick) var(--motion-ease),
+    color var(--motion-quick) var(--motion-ease);
+}
+
+.attach-button:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
 .hint {
   flex: 0 1 auto;
   min-width: 0;

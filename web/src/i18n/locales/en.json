@@ -16,6 +16,7 @@
     "placeholderShell": "Run a shell command…",
     "interruptHint": "Press Esc again to interrupt",
     "dropFiles": "Drop files to attach",
+    "attachImage": "Attach image",
     "tags": {
       "agent": "Agent (Tab)",
       "model": "Model",
@@ -486,7 +487,9 @@
     "needsPermission": "The browser still has to allow notifications.",
     "allow": "Allow",
     "later": "Not now",
-    "prompt": "Allow desktop notifications when another session needs you?"
+    "prompt": "Allow desktop notifications when another session needs you?",
+    "muteTooltip": "Notifications on (click to mute)",
+    "unmuteTooltip": "Notifications muted (click to enable)"
   },
   "meta": {
     "undo": "Undo",
@@ -495,7 +498,10 @@
     "tokensPerSecond": "{rate} tok/s"
   },
   "compaction": {
-    "title": "Context compacted"
+    "title": "Context compacted",
+    "streamingTitle": "Compacting context…",
+    "retryingTitle": "Compaction retrying…",
+    "waitingSummary": "Waiting for summary…"
   },
   "status": {
     "working": "Working",
@@ -742,7 +748,14 @@
         "typeRemote": "Remote (HTTP / SSE)",
         "enabled": "Enabled",
         "timeout": "Timeout (ms)",
-        "command": "Command & arguments",
+        "command": "Command",
+        "commandDesc": "Executable or binary name without arguments.",
+        "commandRequiredWithArgs": "Command is required when arguments are configured.",
+        "commandSpacesWarning": "Command contains spaces. If you pasted arguments together with the executable, split them so it can launch properly.",
+        "splitIntoCommandAndArgs": "Split into command & arguments",
+        "args": "Arguments",
+        "argsDesc": "Command-line arguments passed after the executable, one per item.",
+        "argsPlaceholder": "e.g. -y",
         "commandPlaceholder": "Argument…",
         "pasteCommand": "Paste full command line",
         "pasteCommandPlaceholder": "e.g. npx -y {'@'}modelcontextprotocol/server-filesystem /tmp",

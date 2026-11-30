@@ -1055,6 +1055,17 @@ fn session_events() -> Samples<SessionEvent> {
                 text: "Automatic compaction failed: request timed out".into(),
             },
         ),
+        (
+            "compaction_stream",
+            SessionEvent::CompactionStream {
+                reset: true,
+                text_delta: "Goal: fix the parser".into(),
+                reasoning_delta: "Reviewing recent tool outputs".into(),
+                model: Some("anthropic/claude-sonnet-4".into()),
+                note: Some("Retrying after rate limit".into()),
+                done: false,
+            },
+        ),
         ("closed", SessionEvent::Closed),
     ]
 }

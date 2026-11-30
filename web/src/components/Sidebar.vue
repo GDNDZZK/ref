@@ -24,7 +24,9 @@ import { useLayoutStore } from '../stores/layout.ts'
 import { useMcpStore } from '../stores/mcp.ts'
 import { useNoticesStore } from '../stores/notices.ts'
 import { useWorkspaceStore } from '../stores/workspace.ts'
+import AnimatedIcon from './AnimatedIcon.vue'
 import Chevron from './Chevron.vue'
+import CircleButton from './CircleButton.vue'
 import ContextMenu from './ContextMenu.vue'
 import type { MenuItem } from './ContextMenu.vue'
 import HistoryRow from './HistoryRow.vue'
@@ -54,7 +56,6 @@ const layout = useLayoutStore()
 const mcp = useMcpStore()
 const notices = useNoticesStore()
 
-const MAX_STASH_BADGE_COUNT = 9
 const HISTORY_SEARCH_DEBOUNCE_MS = 150
 const query = computed({
   get: () => workspace.historyQuery,
@@ -193,12 +194,6 @@ function toggleFilterMenu(): void {
 function report(promise: Promise<unknown>): void {
   promise.catch(notices.pushError)
 }
-
-const stashBadgeLabel = computed(() =>
-  workspace.groups.length > MAX_STASH_BADGE_COUNT
-    ? `${MAX_STASH_BADGE_COUNT}+`
-    : String(workspace.groups.length),
-)
 
 function onStashButtonClick(): void {
   if (workspace.live.length > 0) {
@@ -583,15 +578,14 @@ onBeforeUnmount(() => {
           :height="LOCKUP_HEIGHT"
           alt="ref"
         />
-        <button
-          type="button"
+        <CircleButton
           class="icon-button"
-          :aria-label="t('sidebar.hide')"
-          :title="t('sidebar.hide')"
+          :size="32"
+          :label="t('sidebar.hide')"
           @click="layout.toggleSidebar()"
         >
-          <Icon icon="sidebar-20" />
-        </button>
+          <AnimatedIcon name="sidebar-close" :size="20" />
+        </CircleButton>
       </header>
 
       <div class="new-row">
@@ -603,11 +597,10 @@ onBeforeUnmount(() => {
           @click="onStashButtonClick"
           @contextmenu.prevent="openStashDialog"
         >
-          <Icon :icon="workspace.groups.length > 0 ? 'stash-count-20' : 'stash-20'" />
-          <span v-if="workspace.groups.length > 0" class="stash-count">{{ stashBadgeLabel }}</span>
+          <AnimatedIcon name="stash" :size="20" :count="workspace.groups.length" />
         </button>
         <button type="button" class="new" @click="report(commands.run('new'))">
-          <Icon icon="plus-20" />
+          <AnimatedIcon name="chat-plus" :size="16" />
           {{ t('sidebar.newSession') }}
         </button>
         <button
@@ -617,7 +610,7 @@ onBeforeUnmount(() => {
           :title="t('sidebar.newSessionIn')"
           @click="dialogs.open({ kind: 'newSession' })"
         >
-          <Icon icon="folder-open-20" />
+          <AnimatedIcon name="folder-open" :size="20" />
         </button>
       </div>
 
@@ -791,33 +784,33 @@ onBeforeUnmount(() => {
         </button>
         <span v-else class="mcp-space" />
         <div class="footer-actions">
-          <button
-            type="button"
+          <CircleButton
             class="icon-button"
-            :aria-label="t('sidebar.config')"
-            :title="t('sidebar.config')"
+            :size="32"
+            tone="info"
+            :label="t('sidebar.config')"
             @click="dialogs.open({ kind: 'config' })"
           >
-            <Icon icon="file-text-16" />
-          </button>
-          <button
-            type="button"
+            <AnimatedIcon name="file-text" :size="16" />
+          </CircleButton>
+          <CircleButton
             class="icon-button"
-            :aria-label="t('sidebar.reloadConfig')"
-            :title="t('sidebar.reloadConfig')"
+            :size="32"
+            tone="warning"
+            :label="t('sidebar.reloadConfig')"
             @click="reloadConfig"
           >
-            <Icon icon="retry-16" />
-          </button>
-          <button
-            type="button"
+            <AnimatedIcon name="retry" :size="16" />
+          </CircleButton>
+          <CircleButton
             class="icon-button"
-            :aria-label="t('sidebar.settings')"
-            :title="t('sidebar.settings')"
+            :size="32"
+            tone="accent"
+            :label="t('sidebar.settings')"
             @click="report(commands.run('settings'))"
           >
-            <Icon icon="sliders-20" />
-          </button>
+            <AnimatedIcon name="sliders" :size="20" />
+          </CircleButton>
         </div>
       </footer>
     </div>
@@ -939,55 +932,38 @@ onBeforeUnmount(() => {
   display: block; /* drawn at exactly its own size: other sizes lose the pixel alignment */
 }
 
-.icon-button {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
-  border-radius: var(--radius-small);
-  color: var(--text-muted);
-  transition:
-    background-color var(--motion-quick) var(--motion-ease),
-    color var(--motion-quick) var(--motion-ease),
-    scale var(--motion-quick) var(--motion-ease);
-}
-
-.icon-button:hover {
-  background: var(--surface-hover);
-  color: var(--text);
-}
-
-.icon-button:active {
-  scale: 0.92;
-}
-
 .new-row {
   display: flex;
   flex: none;
-  gap: 6px;
+  gap: 8px;
   margin-bottom: 4px;
 }
 
 .new,
 .folder,
 .stash-btn {
+  --face: var(--surface);
   display: flex;
   align-items: center;
   justify-content: center;
   height: 36px;
   border-radius: 18px;
-  background: var(--surface);
-  box-shadow: inset 0 0 0 1px var(--border);
+  background: var(--face);
+  box-shadow:
+    inset 0 0 0 1px var(--border),
+    0 1px 2px #0000000d;
   transition:
+    --face var(--motion-quick) var(--motion-ease),
     background-color var(--motion-quick) var(--motion-ease),
-    scale var(--motion-quick) var(--motion-ease);
+    box-shadow var(--motion-quick) var(--motion-ease),
+    color var(--motion-quick) var(--motion-ease),
+    scale 240ms var(--motion-emphasis-ease);
 }
 
 .new {
   flex: 1;
   min-width: 0;
-  gap: 6px;
+  gap: 8px;
   font-size: calc(var(--small-font-size) + 1px);
 }
 
@@ -996,34 +972,42 @@ onBeforeUnmount(() => {
   position: relative;
   flex: none;
   width: 36px;
+  border-radius: 50%;
   color: var(--text-muted);
 }
 
-.stash-count {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding-top: 2px;
-  font-size: 9px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  line-height: 1;
-  pointer-events: none;
+.new:hover {
+  --face: var(--surface-hover);
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--success) 52%, var(--border)),
+    0 3px 10px -2px color-mix(in srgb, var(--success) 20%, transparent);
+  scale: 1.02;
 }
 
-.new:hover,
 .folder:hover,
 .stash-btn:hover {
-  background: var(--surface-hover);
+  --face: var(--surface-hover);
+  color: var(--text);
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--info) 48%, var(--border)),
+    0 0 0 1px color-mix(in srgb, var(--info) 16%, transparent),
+    0 3px 10px -2px color-mix(in srgb, var(--info) 26%, transparent);
+  scale: 1.06;
 }
 
-.new:active,
+.new:active {
+  scale: 0.96;
+  transition-duration: var(--motion-quick);
+  transition-timing-function: var(--motion-ease);
+}
+
 .folder:active,
 .stash-btn:active {
-  scale: 0.96;
+  scale: 0.9;
+  transition-duration: var(--motion-quick);
+  transition-timing-function: var(--motion-ease);
 }
+
 .body {
   --sidebar-todo-share: 3; /* the Todo section takes at most this fraction of the column */
   --search-height: 32px;
@@ -1344,6 +1328,6 @@ onBeforeUnmount(() => {
 .footer-actions {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 6px;
 }
 </style>

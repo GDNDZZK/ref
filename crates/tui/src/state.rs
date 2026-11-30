@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use ref_proto::{
     ImageData, Message, MessageLayoutMeta, MessageSource, PART_KIND_IMAGE, PART_KIND_REASONING,
     PART_KIND_TEXT, PART_KIND_TOOL, Part, PartLayoutMeta, PermissionRequest, QuestionRequest, Role,
-    SOURCE_KIND_COMPACTION, SessionEvent, SessionInfo, SessionSnapshot, compute_layout_meta,
+    SOURCE_KIND_COMPACTION, SessionEvent, SessionInfo, SessionSnapshot, SessionStatus,
+    compute_layout_meta,
 };
 
 use crate::ui::chat::ChatState;
@@ -293,6 +294,25 @@ impl Queued {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompactionStreamState {
+    pub active: bool,
+    pub model: Option<String>,
+    pub note: Option<String>,
+    pub reasoning: String,
+    pub text: String,
+}
+
+impl CompactionStreamState {
+    pub fn clear(&mut self) {
+        self.active = false;
+        self.model = None;
+        self.note = None;
+        self.reasoning.clear();
+        self.text.clear();
+    }
+}
+
 pub struct SessionView {
     pub info: SessionInfo,
     pub slots: Vec<MessageSlot>,
@@ -330,6 +350,7 @@ pub struct SessionView {
     pub history_gen: u64,
     /// Client-side resident message window size (`0` = unlimited / load all).
     pub message_window_size: usize,
+    pub compaction_stream: CompactionStreamState,
 }
 
 impl SessionView {
@@ -357,6 +378,7 @@ impl SessionView {
             needs_anchor_restore: false,
             history_gen: 0,
             message_window_size: MAX_RESIDENT_MESSAGES,
+            compaction_stream: CompactionStreamState::default(),
         }
     }
 
@@ -463,6 +485,7 @@ impl SessionView {
     }
 
     pub fn load_snapshot(&mut self, snap: SessionSnapshot) {
+        self.compaction_stream.clear();
         self.set_info(snap.info);
         self.set_queued(snap.queued);
         self.set_window(
@@ -715,6 +738,9 @@ impl SessionView {
             self.busy_since = Some(Instant::now());
         }
         self.info = info;
+        if idle {
+            self.compaction_stream.clear();
+        }
     }
 
     /// Slot index of a message by id.
@@ -738,6 +764,11 @@ impl SessionView {
                 self.set_info(info);
             }
             SessionEvent::Message { message } => {
+                if message.source == MessageSource::Compaction
+                    && !matches!(self.info.status, SessionStatus::Compacting)
+                {
+                    self.compaction_stream.clear();
+                }
                 if let Some(i) = self.find(&message.id) {
                     self.slots[i] = MessageSlot::Materialized(Box::new(message));
                     self.touch(i);
@@ -814,6 +845,7 @@ impl SessionView {
                     start_seq,
                     layout_metas,
                 );
+                self.compaction_stream.clear();
             }
             SessionEvent::Permission { request } => {
                 if !self
@@ -841,8 +873,38 @@ impl SessionView {
             SessionEvent::Error { text } => {
                 self.error = Some(text);
             }
+            SessionEvent::CompactionStream {
+                reset,
+                text_delta,
+                reasoning_delta,
+                model,
+                note,
+                done,
+            } => {
+                if done {
+                    self.compaction_stream.clear();
+                } else {
+                    self.compaction_stream.active = true;
+                    if reset {
+                        self.compaction_stream.text.clear();
+                        self.compaction_stream.reasoning.clear();
+                        self.compaction_stream.model = model;
+                        self.compaction_stream.note = note;
+                    } else {
+                        if let Some(m) = model {
+                            self.compaction_stream.model = Some(m);
+                        }
+                        if let Some(n) = note {
+                            self.compaction_stream.note = Some(n);
+                        }
+                    }
+                    self.compaction_stream.text.push_str(&text_delta);
+                    self.compaction_stream.reasoning.push_str(&reasoning_delta);
+                }
+            }
             SessionEvent::Closed => {
                 self.closed = true;
+                self.compaction_stream.clear();
                 self.info.live = false;
             }
         }
@@ -912,7 +974,7 @@ impl SessionView {
 
     /// Whether anything in the transcript is animating (streaming, running tools).
     pub fn animating(&self) -> bool {
-        self.is_busy()
+        self.is_busy() || self.compaction_stream.active
     }
 }
 
@@ -1361,5 +1423,59 @@ mod tests {
         assert!(!v.slots[0].is_materialized());
         assert!(!v.slots[1010].is_materialized());
         assert!(v.slots[1499].is_materialized());
+    }
+
+    #[test]
+    fn compaction_stream_lifecycle() {
+        let mut v = SessionView::new(info(), true);
+        v.apply(SessionEvent::CompactionStream {
+            reset: true,
+            text_delta: String::new(),
+            reasoning_delta: "thinking ".into(),
+            model: Some("anthropic/claude-sonnet-4".into()),
+            note: Some("Retrying after error".into()),
+            done: false,
+        });
+        assert!(v.compaction_stream.active);
+        assert_eq!(
+            v.compaction_stream.model.as_deref(),
+            Some("anthropic/claude-sonnet-4")
+        );
+        assert_eq!(
+            v.compaction_stream.note.as_deref(),
+            Some("Retrying after error")
+        );
+        assert_eq!(v.compaction_stream.reasoning, "thinking ");
+        v.apply(SessionEvent::CompactionStream {
+            reset: false,
+            text_delta: "summary".into(),
+            reasoning_delta: "more".into(),
+            model: None,
+            note: None,
+            done: false,
+        });
+        assert_eq!(v.compaction_stream.reasoning, "thinking more");
+        assert_eq!(v.compaction_stream.text, "summary");
+        v.apply(SessionEvent::CompactionStream {
+            reset: true,
+            text_delta: "fresh".into(),
+            reasoning_delta: String::new(),
+            model: Some("anthropic/claude-sonnet-4".into()),
+            note: None,
+            done: false,
+        });
+        assert_eq!(v.compaction_stream.reasoning, "");
+        assert_eq!(v.compaction_stream.text, "fresh");
+        assert_eq!(v.compaction_stream.note, None);
+        v.apply(SessionEvent::CompactionStream {
+            reset: false,
+            text_delta: String::new(),
+            reasoning_delta: String::new(),
+            model: None,
+            note: None,
+            done: true,
+        });
+        assert!(!v.compaction_stream.active);
+        assert!(v.compaction_stream.text.is_empty());
     }
 }

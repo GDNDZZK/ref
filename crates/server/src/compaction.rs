@@ -7,10 +7,12 @@ use crate::engine::{
 use crate::hub::Hub;
 use crate::session::{Session, user_message};
 use ref_config::COMPACTION_AGENT;
-use ref_llm::{AssistantBlock, ChatMessage, UserContent};
+use ref_llm::{AssistantBlock, BlockKind, ChatMessage, StreamEvent, UserContent};
 use ref_proto::{MessageSource, Role, SessionEvent, SessionStatus};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+
+const SHORT_ERROR_CHARS: usize = 500;
 
 /// Text of the compaction summary message.
 fn summary_text(summary: &str, todos: &[ref_proto::Todo]) -> String {
@@ -167,6 +169,17 @@ pub(crate) async fn compact(
         (prev, upto)
     };
     let res = summarize(hub, s, prep, upto, cancel).await;
+    hub.emit(
+        &s.id,
+        SessionEvent::CompactionStream {
+            reset: false,
+            text_delta: String::new(),
+            reasoning_delta: String::new(),
+            model: None,
+            note: None,
+            done: true,
+        },
+    );
     if let Ok(summary) = &res {
         insert_summary(hub, s, prep, summary, Some(upto));
         crate::ops::persist(hub, s);
@@ -251,8 +264,69 @@ async fn summarize(
     let max = retry_max_delay(&prep.cfg);
     let mut attempt = 0u32;
     let mut clipped = false;
+    let model_label = format!("{}/{}", cs.provider.id, cs.model.id);
+    let retry_now = s.lock().run.as_ref().map(|r| r.retry_now.clone());
+    let mut current_note: Option<String> = None;
     loop {
-        let mut sink = |_ev: ref_llm::StreamEvent| {};
+        {
+            let mut st = s.lock();
+            hub.set_status(&mut st, SessionStatus::Compacting);
+        }
+        hub.emit(
+            &s.id,
+            SessionEvent::CompactionStream {
+                reset: true,
+                text_delta: String::new(),
+                reasoning_delta: String::new(),
+                model: Some(model_label.clone()),
+                note: current_note.take(),
+                done: false,
+            },
+        );
+        let mut block_kinds: Vec<Option<BlockKind>> = Vec::new();
+        let mut sink = |ev: StreamEvent| match ev {
+            StreamEvent::BlockStart { index, kind } => {
+                if index >= block_kinds.len() {
+                    block_kinds.resize(index + 1, None);
+                }
+                block_kinds[index] = Some(kind);
+            }
+            StreamEvent::Delta { index, text } => {
+                if text.is_empty() {
+                    return;
+                }
+                match block_kinds.get(index).and_then(|k| k.as_ref()) {
+                    Some(BlockKind::Reasoning) => {
+                        hub.emit(
+                            &s.id,
+                            SessionEvent::CompactionStream {
+                                reset: false,
+                                text_delta: String::new(),
+                                reasoning_delta: text,
+                                model: None,
+                                note: None,
+                                done: false,
+                            },
+                        );
+                    }
+                    Some(BlockKind::Text) | None => {
+                        hub.emit(
+                            &s.id,
+                            SessionEvent::CompactionStream {
+                                reset: false,
+                                text_delta: text,
+                                reasoning_delta: String::new(),
+                                model: None,
+                                note: None,
+                                done: false,
+                            },
+                        );
+                    }
+                    Some(BlockKind::ToolCall { .. }) => {}
+                }
+            }
+            StreamEvent::BlockEnd { .. } | StreamEvent::Usage(_) => {}
+        };
         match ref_llm::stream(&cs.provider, &cs.model, &req, cancel, &mut sink).await {
             Ok(resp) => {
                 let text: String = resp
@@ -273,6 +347,9 @@ async fn summarize(
             // The provider stated a stricter image limit (recorded by `learn`): clamp again and resend.
             Err(e) if crate::images::learn(&cs.provider, &cs.model, &e.message) => {
                 req = crate::images::clamp_request(req, &cs.provider, &cs.model).await;
+                current_note = Some(
+                    "Provider rejected image count; adjusting image limit and retrying…".into(),
+                );
             }
             Err(e) if e.context_overflow => {
                 if clipped {
@@ -280,6 +357,10 @@ async fn summarize(
                 }
                 clipped = true;
                 clip_outputs(&mut req.messages, OVERFLOW_CLIP_BYTES);
+                current_note = Some(
+                    "History exceeded context limit; clipping oversized tool outputs and retrying…"
+                        .into(),
+                );
             }
             Err(e) if !e.retryable => return Err(e.message),
             Err(e) => {
@@ -297,9 +378,34 @@ async fn summarize(
                     rand::random_range(-JITTER_FRACTION..=JITTER_FRACTION),
                 );
                 tracing::warn!(session = %s.id, "compaction request failed ({}); retrying in {:?}", e.message, d);
-                tokio::select! {
-                    _ = tokio::time::sleep(d) => {}
-                    _ = cancel.cancelled() => return Err(ABORTED.into()),
+                if let Some(notify) = &retry_now {
+                    let _ = futures_util::FutureExt::now_or_never(notify.notified());
+                }
+                let next_at = ref_proto::now_ms() + d.as_millis() as i64;
+                let short = crate::util::truncate_chars(e.message.trim(), SHORT_ERROR_CHARS);
+                {
+                    let mut st = s.lock();
+                    hub.set_status(
+                        &mut st,
+                        SessionStatus::Retrying {
+                            attempt,
+                            next_at,
+                            error: format!("Compaction failed: {short}"),
+                        },
+                    );
+                }
+                current_note = Some(format!("Retrying after error (attempt {attempt}): {short}"));
+                if let Some(notify) = &retry_now {
+                    tokio::select! {
+                        _ = tokio::time::sleep(d) => {}
+                        _ = notify.notified() => {}
+                        _ = cancel.cancelled() => return Err(ABORTED.into()),
+                    }
+                } else {
+                    tokio::select! {
+                        _ = tokio::time::sleep(d) => {}
+                        _ = cancel.cancelled() => return Err(ABORTED.into()),
+                    }
                 }
             }
         }

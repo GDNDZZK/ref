@@ -16,6 +16,7 @@
     "placeholderShell": "运行 shell 命令…",
     "interruptHint": "再按一次 Esc 中断",
     "dropFiles": "拖放文件以附加",
+    "attachImage": "添加图片",
     "tags": {
       "agent": "智能体（Tab）",
       "model": "模型",
@@ -486,7 +487,9 @@
     "needsPermission": "还需要浏览器允许通知。",
     "allow": "允许",
     "later": "暂不",
-    "prompt": "其他会话需要你时，允许显示桌面通知吗？"
+    "prompt": "其他会话需要你时，允许显示桌面通知吗？",
+    "muteTooltip": "通知已开启（点击静音）",
+    "unmuteTooltip": "通知已静音（点击开启）"
   },
   "meta": {
     "undo": "撤销",
@@ -495,7 +498,10 @@
     "tokensPerSecond": "{rate} 词元/秒"
   },
   "compaction": {
-    "title": "上下文已压缩"
+    "title": "上下文已压缩",
+    "streamingTitle": "正在压缩上下文…",
+    "retryingTitle": "正在重试压缩…",
+    "waitingSummary": "正在等待摘要输出…"
   },
   "status": {
     "working": "处理中",
@@ -742,7 +748,14 @@
         "typeRemote": "远程 (HTTP / SSE)",
         "enabled": "启用",
         "timeout": "超时时间（毫秒）",
-        "command": "启动命令与参数",
+        "command": "启动命令",
+        "commandDesc": "不包含参数的可执行命令或二进制文件名。",
+        "commandRequiredWithArgs": "配置了参数时，启动命令不能为空。",
+        "commandSpacesWarning": "启动命令包含空格。如果您把参数与可执行命令粘贴在了一起，请拆分后再保存，否则无法正常启动。",
+        "splitIntoCommandAndArgs": "拆分为命令与参数",
+        "args": "参数列表",
+        "argsDesc": "跟在可执行命令之后的命令行参数，每行一项。",
+        "argsPlaceholder": "例如 -y",
         "commandPlaceholder": "参数…",
         "pasteCommand": "粘贴完整命令行",
         "pasteCommandPlaceholder": "例如 npx -y {'@'}modelcontextprotocol/server-filesystem /tmp",

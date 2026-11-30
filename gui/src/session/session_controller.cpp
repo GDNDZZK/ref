@@ -133,6 +133,7 @@ QCoro::Task<SessionController::Result<void>> SessionController::detach()
 	m_attached = false; // also when the request fails: a lost connection detaches anyway
 	cancelPendingRangeFetch();
 	setRangeError({});
+	clearCompactionStream();
 	m_model.evictOldTail(m_model.tailKeepMessages());
 	co_return co_await m_backend.client().detach(m_sessionId);
 }
@@ -508,6 +509,7 @@ void SessionController::adopt(const proto::SessionSnapshot& snapshot)
 {
 	cancelPendingRangeFetch();
 	setRangeError({});
+	clearCompactionStream();
 	m_feed.reset(snapshot.messages, snapshot.totalMessages, snapshot.startSeq, snapshot.layoutMetas);
 	m_model.setPendingPermissions(snapshot.pendingPermissions);
 	setQueued(snapshot.queued);
@@ -570,11 +572,28 @@ void SessionController::onEvent(const proto::SessionEvent& event)
 		emit errorReported(error->text);
 		return;
 	}
+	if(const auto* compaction = std::get_if<proto::CompactionStreamEvent>(&event))
+	{
+		applyCompactionStream(*compaction);
+		return;
+	}
+	if(std::holds_alternative<proto::ClosedEvent>(event))
+	{
+		clearCompactionStream();
+	}
+	if(const auto* message = std::get_if<proto::MessageEvent>(&event))
+	{
+		if(message->message.source.kind == proto::MessageSource::Kind::Compaction && m_info.status.state != proto::SessionStatus::State::Compacting)
+		{
+			clearCompactionStream();
+		}
+	}
 	if(const auto* reset = std::get_if<proto::ResetEvent>(&event))
 	{
 		cancelPendingRangeFetch();
 		m_feed.apply(event);
 		setMoreBefore(m_model.hasPlaceholders() ? false : reset->moreBefore);
+		clearCompactionStream();
 		if(m_model.isWindowUnlimited() && m_model.hasPlaceholders())
 		{
 			startLoadAllPlaceholders();
@@ -641,6 +660,10 @@ void SessionController::setInfo(const proto::SessionInfo& info)
 	const bool wasInProgress = isTurnInProgress();
 	const bool wasWorking = isActivelyWorking();
 	m_info = info;
+	if(m_info.status.state == proto::SessionStatus::State::Idle)
+	{
+		clearCompactionStream();
+	}
 	emit infoChanged();
 	if(isBusy() != wasBusy)
 	{
@@ -654,6 +677,83 @@ void SessionController::setInfo(const proto::SessionInfo& info)
 	{
 		emit activelyWorkingChanged();
 	}
+}
+
+void SessionController::applyCompactionStream(const proto::CompactionStreamEvent& event)
+{
+	if(event.done)
+	{
+		clearCompactionStream();
+		return;
+	}
+	bool changed = !m_compactingActive;
+	m_compactingActive = true;
+	if(event.reset)
+	{
+		if(!m_compactingText.isEmpty())
+		{
+			m_compactingText.clear();
+			changed = true;
+		}
+		if(!m_compactingReasoning.isEmpty())
+		{
+			m_compactingReasoning.clear();
+			changed = true;
+		}
+		const QString nextModel = event.model.value_or(QString());
+		if(m_compactingModel != nextModel)
+		{
+			m_compactingModel = nextModel;
+			changed = true;
+		}
+		const QString nextNote = event.note.value_or(QString());
+		if(m_compactingNote != nextNote)
+		{
+			m_compactingNote = nextNote;
+			changed = true;
+		}
+	}
+	else
+	{
+		if(event.model && m_compactingModel != *event.model)
+		{
+			m_compactingModel = *event.model;
+			changed = true;
+		}
+		if(event.note && m_compactingNote != *event.note)
+		{
+			m_compactingNote = *event.note;
+			changed = true;
+		}
+	}
+	if(!event.textDelta.isEmpty())
+	{
+		m_compactingText.append(event.textDelta);
+		changed = true;
+	}
+	if(!event.reasoningDelta.isEmpty())
+	{
+		m_compactingReasoning.append(event.reasoningDelta);
+		changed = true;
+	}
+	if(changed)
+	{
+		emit compactionStreamChanged();
+	}
+}
+
+void SessionController::clearCompactionStream()
+{
+	if(!m_compactingActive && m_compactingText.isEmpty() && m_compactingReasoning.isEmpty() && m_compactingModel.isEmpty() && m_compactingNote.isEmpty())
+	{
+		return;
+	}
+	m_compactingActive = false;
+	m_compactingText.clear();
+	m_compactingReasoning.clear();
+	m_compactingModel.clear();
+	m_compactingNote.clear();
+	emit compactionStreamChanged();
 }
 
 } // namespace refgui::session

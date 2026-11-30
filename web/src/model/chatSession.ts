@@ -35,6 +35,18 @@ export type Attachment = 'detached' | 'watching' | 'foreground'
 export type Activity =
   'idle' | 'thinking' | 'running' | 'waiting_permission' | 'waiting_question' | 'retrying' | 'compacting'
 
+export interface CompactionStreamState {
+  active: boolean
+  text: string
+  reasoning: string
+  model: string
+  note: string
+}
+
+function emptyCompactionStream(): CompactionStreamState {
+  return { active: false, text: '', reasoning: '', model: '', note: '' }
+}
+
 export interface ChatSessionDeps {
   api(): RefApi
   notify(level: ToastLevel, text: string): void
@@ -78,6 +90,7 @@ export class ChatSession {
     lastToolDelayed: false,
     thinkingExpanded: false,
     detailsExpanded: false,
+    compactionStream: emptyCompactionStream(),
   })
   private readonly deps: ChatSessionDeps
   private readonly scope: EffectScope = effectScope()
@@ -174,6 +187,9 @@ export class ChatSession {
   get context(): { used: number; max: number; recommend: number; auto: number } | undefined {
     return this.state.info?.context
   }
+  get compactionStream(): CompactionStreamState {
+    return this.state.compactionStream
+  }
 
   get moreBefore(): boolean {
     return this.state.moreBefore
@@ -238,6 +254,7 @@ export class ChatSession {
     const snapshot = await this.deps.api().attach(this.id, foreground)
     this.transcript = markRaw(this.newTranscript())
     this.messageImages.clear()
+    this.clearCompactionStream()
     this.recordMessageImages(snapshot.messages)
     this.transcript.load(snapshot)
     this.state.attachment = foreground ? 'foreground' : 'watching'
@@ -262,6 +279,7 @@ export class ChatSession {
     this.cancelPendingRange()
     await this.deps.api().detach(this.id)
     this.state.attachment = 'detached'
+    this.clearCompactionStream()
     this.images.clear() // pictures are fetched again when the session is shown again
     this.messageImages.clear()
     if (this.state.loaded) {
@@ -285,11 +303,27 @@ export class ChatSession {
 
   applyEvent(event: SessionEvent): void {
     if (!this.state.loaded) return // before the snapshot: the snapshot already has it
+    if (event.type === 'compaction_stream') {
+      this.applyCompactionStream(event)
+      return
+    }
+    if (event.type === 'closed') {
+      this.clearCompactionStream()
+    } else if (event.type === 'info' && event.info.status.state === 'idle') {
+      this.clearCompactionStream()
+    } else if (
+      event.type === 'message' &&
+      event.message.source.kind === 'compaction' &&
+      this.state.info?.status.state !== 'compacting'
+    ) {
+      this.clearCompactionStream()
+    }
     if (event.type === 'message') this.recordMessageImages([event.message])
     else if (event.type === 'reset') {
       this.cancelPendingRange()
       this.messageImages.clear()
       this.recordMessageImages(event.messages)
+      this.clearCompactionStream()
     } else if (event.type === 'part') {
       this.recordPartImages(event.message_id, event.part)
     } else if (event.type === 'removed') {
@@ -311,6 +345,7 @@ export class ChatSession {
   async resync(): Promise<void> {
     if (this.state.attachment === 'detached') return
     const snapshot = await this.deps.api().attach(this.id, this.state.attachment === 'foreground')
+    this.clearCompactionStream()
     this.messageImages.clear()
     this.recordMessageImages(snapshot.messages)
     this.transcript.load(snapshot)
@@ -615,5 +650,41 @@ export class ChatSession {
     this.forgetAnsweredQuestions()
     this.state.queued = this.transcript.queued
     this.flushing.value = true
+  }
+
+  private applyCompactionStream(event: Extract<SessionEvent, { type: 'compaction_stream' }>): void {
+    if (event.done) {
+      this.clearCompactionStream()
+      return
+    }
+    const prev = this.state.compactionStream
+    const base = event.reset
+      ? {
+          active: true,
+          text: '',
+          reasoning: '',
+          model: event.model ?? '',
+          note: event.note ?? '',
+        }
+      : {
+          active: true,
+          text: prev.text,
+          reasoning: prev.reasoning,
+          model: event.model !== undefined ? (event.model ?? '') : prev.model,
+          note: event.note !== undefined ? (event.note ?? '') : prev.note,
+        }
+    this.state.compactionStream = {
+      active: base.active,
+      text: event.text_delta ? base.text + event.text_delta : base.text,
+      reasoning: event.reasoning_delta ? base.reasoning + event.reasoning_delta : base.reasoning,
+      model: base.model,
+      note: base.note,
+    }
+  }
+
+  private clearCompactionStream(): void {
+    const cur = this.state.compactionStream
+    if (!cur.active && !cur.text && !cur.reasoning && !cur.model && !cur.note) return
+    this.state.compactionStream = emptyCompactionStream()
   }
 }

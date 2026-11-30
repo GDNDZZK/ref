@@ -17,7 +17,7 @@ import { useI18n } from 'vue-i18n'
 import { motion, motionEasing } from '../theme/generated/motion.ts'
 import { metrics } from '../theme/generated/theme.ts'
 import { tween } from '../motion/tween.ts'
-import { cornerClearance, gridHeight, tileRects, TILE_SPEC } from '../shell/tileLayout.ts'
+import { cornerClearance, gridHeight, tileRects, tileSpecForWidth, TILE_SPEC } from '../shell/tileLayout.ts'
 import type { Band, Rect } from '../shell/tileLayout.ts'
 import { useCommandsStore } from '../stores/commands.ts'
 import { useLayoutStore } from '../stores/layout.ts'
@@ -25,12 +25,12 @@ import { useNoticesStore } from '../stores/notices.ts'
 import { useWorkspaceStore } from '../stores/workspace.ts'
 import SplitTile from './SplitTile.vue'
 import TextButton from './TextButton.vue'
+const props = defineProps<{ filterStacked?: boolean }>()
 const { t } = useI18n()
 const workspace = useWorkspaceStore()
 const commands = useCommandsStore()
 const notices = useNoticesStore()
 const layout = useLayoutStore()
-
 const area = useTemplateRef<HTMLElement>('area')
 const size = ref({ width: 0, height: 0 })
 let observer: ResizeObserver | undefined
@@ -75,10 +75,11 @@ watchEffect(() => {
 
 // No rects before the observer has reported the area size: tiles mounted on the unmeasured 0×0
 // grid would animate left/top/width/height from that degenerate layout into place.
+const tileSpec = computed(() => tileSpecForWidth(size.value.width, TILE_SPEC))
 const rects = computed(() =>
   size.value.width === 0
     ? []
-    : tileRects(activeTileIds.value.length, size.value.width, size.value.height, TILE_SPEC),
+    : tileRects(activeTileIds.value.length, size.value.width, size.value.height, tileSpec.value),
 )
 watch(
   [activeTileIds, rects],
@@ -114,7 +115,8 @@ const visibleIndexById = computed(() => {
   return map
 })
 const zoomed = computed(() => activeZoomedId.value !== undefined)
-const hasTopChrome = computed(() => !zoomed.value && !layout.narrow)
+const hasTopChrome = computed(() => !zoomed.value)
+const stackedFilter = computed(() => hasTopChrome.value && (props.filterStacked ?? layout.narrow))
 // The floating window buttons sit over the content. The header of a tile under them keeps its
 // buttons and marks out of their way, so no tile loses height (the GUI's TileGrid.topInset).
 interface Clearance {
@@ -168,8 +170,8 @@ function measureClearances(): void {
       right: areaBand.left + rect.x + rect.width,
     }
     return {
-      left: left ? cornerClearance(header, left, 'left', TILE_SPEC.gap) : 0,
-      right: right ? cornerClearance(header, right, 'right', TILE_SPEC.gap) : 0,
+      left: left ? cornerClearance(header, left, 'left', tileSpec.value.gap) : 0,
+      right: right ? cornerClearance(header, right, 'right', tileSpec.value.gap) : 0,
     }
   })
 }
@@ -232,9 +234,10 @@ onBeforeUnmount(() => {
   stopScrollTween?.()
 })
 const contentHeight = computed(() =>
-  zoomed.value ? size.value.height : Math.max(size.value.height, gridHeight(rects.value, TILE_SPEC.padding)),
+  zoomed.value
+    ? size.value.height
+    : Math.max(size.value.height, gridHeight(rects.value, tileSpec.value.padding)),
 )
-
 function newSession(): void {
   commands.run('new').catch(notices.pushError)
 }
@@ -250,7 +253,7 @@ function onBackgroundClick(event: MouseEvent): void {
   <div
     ref="area"
     class="split"
-    :class="{ zoomed, zooming, 'with-top-chrome': hasTopChrome }"
+    :class="{ zoomed, zooming, 'with-top-chrome': hasTopChrome, 'with-stacked-filter': stackedFilter }"
     @scroll.passive="scheduleMeasureClearances"
     @click="onBackgroundClick"
   >
@@ -308,6 +311,10 @@ function onBackgroundClick(event: MouseEvent): void {
 
 .split.with-top-chrome {
   margin-top: var(--sidebar-header-height);
+}
+
+.split.with-stacked-filter {
+  margin-top: calc(var(--sidebar-header-height) + 42px);
 }
 
 .grid {

@@ -83,19 +83,24 @@ Sets: `20`, `16` or both. Names are the file names without the set suffix.
 | `search` | 16, 20 | Magnifier | Search field; the `grep` tool |
 | `close` | 16, 20 | Cross | Close, clear, deny a permission |
 | `filter` | 16 | Funnel | Filter history sessions |
-| `sidebar` | 20 | Window with a left panel | Collapse / expand the sidebar |
+| `sidebar` | 20 | Window with a narrow left panel | Expand the sidebar |
+| `sidebar-close` | 20 | Window with a wide left panel and left chevron | Collapse the sidebar |
 | `split` | 20 | Four tiles | Split view |
-| `maximize` | 20 | Corners pointing outwards | Enlarge a split tile |
-| `restore` | 20 | Corners pointing inwards | Back to the split view |
+| `maximize` | 20 | Corners pointing outwards | Maximize window |
+| `restore` | 20 | Corners pointing inwards | Restore window size |
+| `tile-expand` | 20 | Opposing diagonal arrows pointing outwards | Enlarge a split tile |
+| `tile-collapse` | 20 | Opposing diagonal arrows pointing inwards | Leave zoomed tile back to split view |
 | `folder` | 16, 20 | Closed folder | A directory in lists and completion |
 | `folder-open` | 20 | Open folder | Choose the session directory |
 | `float` | 20 | Window frame with a floating orb | Toggle floating ball mode |
 | `stash` | 16, 20 | Archive tray | Stash sessions; open stash groups |
 | `stash-count` | 20 | Open-centre archive tray | Stash button with embedded group count |
+| `unstash` | 16, 20 | Open archive tray with an upward arrow | Restore a stashed session |
 | `pin` | 16 | Pushpin | Pin a session in the sidebar |
 | `command` | 20 | Command key | Command palette |
 | `sliders` | 20 | Three sliders | Settings |
-| `bell` | 20 | Bell | Notification settings |
+| `bell` | 20 | Bell | Notification settings / notifications enabled |
+| `bell-off` | 20 | Slashed bell | Notifications muted |
 
 ### Composer and messages
 

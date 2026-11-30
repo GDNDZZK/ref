@@ -1167,8 +1167,8 @@ ModalDialog {
 											IconButton {
 												anchors.verticalCenter: parent.verticalCenter
 												buttonSize: 24
-												iconName: "restore"
-												iconSize: 20
+												iconName: "unstash"
+												iconSize: 16
 												tooltipText: qsTr("Restore session")
 												Accessible.name: qsTr("Restore session")
 												onClicked: Workspace.stash.restoreGroupMember(groupCard.groupId, memberRow.sessionId)

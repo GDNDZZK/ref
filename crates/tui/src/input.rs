@@ -632,6 +632,8 @@ fn has_delayed_tool(v: &crate::state::SessionView) -> bool {
     })
 }
 
+/// Restores a plain-text history entry without auto-binding `CommandSpan`s so literal `/cmd`
+/// prompts recalled from history keep their literal behavior until explicitly bound via completion.
 fn set_from_history(app: &mut App, h: &str) {
     if let Some(rest) = h.strip_prefix('!') {
         app.shell_mode = true;

@@ -16,11 +16,11 @@
 #include <QPointer>
 #include <QTimer>
 #include <QUrl>
+#include <QVariantList>
 #include <QVariantMap>
 #include <chrono>
 #include <functional>
 #include <optional>
-
 namespace refgui::workspace
 {
 class SessionDirectory;
@@ -66,8 +66,16 @@ class ComposerModel : public QObject
 	Q_PROPERTY(QString modelDescription READ modelDescription NOTIFY labelsChanged)
 	Q_PROPERTY(QString variant READ variant NOTIFY labelsChanged)
 	Q_PROPERTY(bool variantAvailable READ variantAvailable NOTIFY labelsChanged)
+	Q_PROPERTY(QVariantList commandSpans READ commandSpans NOTIFY commandSpansChanged)
 
 public:
+	struct CommandSpan
+	{
+		qsizetype start = 0;
+		qsizetype end = 0;
+		QString name{};
+		bool operator==(const CommandSpan&) const = default;
+	};
 	// All of them outlive the model.
 	ComposerModel(const workspace::BackendConfig& config,
 	              session::SessionController& controller,
@@ -111,8 +119,8 @@ public:
 	QString variant() const;
 	// The model has variants to choose from.
 	bool variantAvailable() const;
-
-	// The text area's text and cursor after the user changed them.
+	QVariantList commandSpans() const;
+	const QList<CommandSpan>& rawCommandSpans() const { return m_commandSpans; }
 	Q_INVOKABLE void edit(const QString& text, int cursor);
 	Q_INVOKABLE void moveCursor(int cursor);
 	Q_INVOKABLE int snapCursor(int cursor, int previousCursor) const;
@@ -146,10 +154,9 @@ public:
 	Q_INVOKABLE void triggerCompletion();
 	// The `@` list entry `row` replaces the mention being typed; the command replaces the text.
 	Q_INVOKABLE void acceptFile(int row);
-	Q_INVOKABLE void completeCommand(const QString& name, bool appendSpace = true);
+	Q_INVOKABLE void completeCommand(const QString& name, bool appendSpace = true, bool isCustom = false);
 	Q_INVOKABLE bool isStandaloneCommandTarget() const;
 	Q_INVOKABLE bool acceptCompletionItem(int row, bool viaEnter = false);
-	// Closes the list until the text changes.
 	Q_INVOKABLE void dismissCompletion();
 
 	// Ctrl+V: attaches an image from the clipboard, or the image file whose path or URL is
@@ -185,7 +192,7 @@ signals:
 	void failed(const QString& text);
 	// A remark for the window's toast; `level` is info, warn or error.
 	void toastRequested(const QString& level, const QString& text);
-
+	void commandSpansChanged();
 private:
 	// How long the typed `@` query rests before the files are asked for.
 	static constexpr std::chrono::milliseconds FileSearchDelay{80};
@@ -249,6 +256,20 @@ private:
 	                                        QChar separator = u'/') const;
 	QList<CompletionEntry> buildShellCommandEntries(const QString& query, const QStringList& binaries) const;
 	QList<CompletionEntry> buildShellArgEntries(const QList<proto::ShellCompletionItem>& items) const;
+	static constexpr qsizetype MaxUndoSnapshots = 200;
+	bool isCustomCommandName(const QString& name) const;
+	void emitCommandSpansIfChanged();
+	void pushSpanUndo(const QList<CommandSpan>& snapshot);
+	void clearSpanHistory();
+	void applyTextWithSpanSync(const QString& nextText,
+	                             qsizetype nextCursor,
+	                             std::optional<CommandSpan> addedSpan = {},
+	                             qsizetype replaceStart = -1,
+	                             qsizetype replaceEnd = -1);
+	void restoreDraftWithSpans(const QString& text,
+	                           const QList<proto::NamedImage>& images,
+	                           const QList<CommandSpan>& spans,
+	                           bool shellMode = false);
 	// The draft was changed from here: the text area must show it.
 	void changeDraft();
 	// The draft was edited in the text area, which already shows it.
@@ -267,6 +288,7 @@ private:
 	QCoro::Task<> sendPrompt(QString text, QList<proto::NamedImage> images, bool restoreOnFailure);
 	QCoro::Task<> sendShell(QString command);
 	QCoro::Task<> expandAndSend(QString name, QString args);
+	QCoro::Task<> expandSpansAndSend(QString originalText, QList<CommandSpan> originalSpans, QList<proto::NamedImage> images);
 	QCoro::Task<> removeQueued(QString messageId);
 	QCoro::Task<> findFiles(QString query, quint64 serial);
 	QCoro::Task<> findDirs(QString cwd, QString dir, bool includeFiles, quint64 serial);
@@ -281,6 +303,12 @@ private:
 	QPointer<const workspace::SessionDirectory> m_directory;
 	compose::HistoryBrowser m_browser;
 	compose::PromptDraft m_draft;
+	QList<CommandSpan> m_commandSpans;
+	QList<CommandSpan> m_lastEmittedCommandSpans;
+	QList<QList<CommandSpan>> m_spanUndo;
+	QList<QList<CommandSpan>> m_spanRedo;
+	bool m_spanCoalescing = false;
+	qsizetype m_spanCoalesceCursor = 0;
 	bool m_forceShellEmpty = false;
 	compose::CompletionTarget m_target;
 	bool m_completionDismissed = false;

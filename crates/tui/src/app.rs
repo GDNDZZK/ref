@@ -26,7 +26,7 @@ use crate::ui::dialog::{
     BackendAction, BackendDialog, CreatorFilter, Dialog, HelpDialog, Item, Kind, ListDialog,
     OPEN_SETTLE,
 };
-use crate::ui::editor::{Editor, History};
+use crate::ui::editor::{CommandSpan, Editor, History};
 use crate::ui::permission::PermissionView;
 use crate::ui::question::QuestionView;
 use crate::ui::stash::{StashCommand, StashDialog};
@@ -68,6 +68,16 @@ pub enum PostCreate {
     Shell(String),
 }
 
+#[derive(Debug)]
+struct PendingExpandBatch {
+    sid: Option<String>,
+    raw_text: String,
+    images: Vec<ImageData>,
+    spans: Vec<CommandSpan>,
+    results: Vec<Option<String>>,
+    remaining: usize,
+    failed: bool,
+}
 #[derive(Debug)]
 pub enum Pending {
     Config {
@@ -117,6 +127,11 @@ pub enum Pending {
     DraftCd,
     Expand {
         sid: Option<String>,
+        images: Vec<ImageData>,
+    },
+    ExpandBatch {
+        batch_id: u64,
+        index: usize,
     },
     Files {
         query: String,
@@ -567,6 +582,7 @@ pub struct App {
     pub force_clear: bool,
     /// Command waiting for config / session snapshot: (target_sid, name, args, requested at).
     deferred: Option<(Option<String>, String, String, Instant)>,
+    expand_batches: HashMap<u64, PendingExpandBatch>,
     /// Autocomplete dismissed with esc until the next edit.
     pub suppress_ac: bool,
     shell_tab_requested: bool,
@@ -760,6 +776,7 @@ impl App {
             suppress_ac: false,
             shell_tab_requested: false,
             deferred: None,
+            expand_batches: HashMap::new(),
             mcp: Vec::new(),
             mcp_loaded: false,
             mcp_fallback: false,
@@ -794,7 +811,7 @@ impl App {
         (self.start.elapsed().as_millis() / 80) as u64
     }
 
-    pub fn req(&mut self, req: Request, p: Pending) {
+    pub fn req(&mut self, req: Request, p: Pending) -> bool {
         if !self.connected {
             // Requests can't be answered while disconnected; user actions get feedback.
             match p {
@@ -814,14 +831,22 @@ impl App {
                     self.history_inflight = self.has_history_inflight();
                     self.toasts.warn(NOT_CONNECTED);
                 }
+                Pending::ExpandBatch { batch_id, .. } => {
+                    if self.expand_batches.remove(&batch_id).is_some() {
+                        self.toasts.warn(NOT_CONNECTED);
+                    }
+                }
                 _ => self.toasts.warn(NOT_CONNECTED),
             }
-            return;
+            return false;
         }
         let id = self.next_id;
         self.next_id += 1;
         if self.client.send(Some(id), req) {
             self.pending.insert(id, p);
+            true
+        } else {
+            false
         }
     }
 
@@ -1064,6 +1089,7 @@ impl App {
                     self.net_status = Some(reason);
                 }
                 self.pending.clear();
+                self.expand_batches.clear();
                 // The reply in flight is lost; the snapshot after reconnecting says if the
                 // question is still open.
                 if let Some(q) = self.question.as_mut() {
@@ -1088,6 +1114,7 @@ impl App {
                     self.net_status = Some(reason);
                 }
                 self.pending.clear();
+                self.expand_batches.clear();
                 if let Some(q) = self.question.as_mut() {
                     q.submitting = false;
                 }
@@ -1342,6 +1369,15 @@ impl App {
                 self.toasts
                     .error(format!("Cannot remove queued prompt: {err}"));
             }
+            Pending::ExpandBatch { batch_id, index } => {
+                let cmd_name = self
+                    .expand_batches
+                    .get(&batch_id)
+                    .and_then(|b| b.spans.get(index))
+                    .map(|s| format!("/{}", s.name))
+                    .unwrap_or_else(|| "command".into());
+                self.fail_expand_batch(batch_id, format!("Failed to expand {cmd_name}: {err}"));
+            }
             _ => self.toasts.error(err.message),
         }
     }
@@ -1492,7 +1528,7 @@ impl App {
                     self.apply_draft_cwd(path);
                 }
             }
-            Pending::Expand { sid } => {
+            Pending::Expand { sid, images } => {
                 let t = match text_of(&result) {
                     Ok(t) => t.to_string(),
                     Err(e) => {
@@ -1500,14 +1536,21 @@ impl App {
                         return;
                     }
                 };
-                if t.trim().is_empty() {
+                if t.trim().is_empty() && images.is_empty() {
                     self.toasts.warn("Command expanded to nothing");
                     return;
                 }
-                match sid {
-                    Some(s) => self.send_prompt(&s, t, Vec::new()),
-                    None => self.create_session(Some(PostCreate::Prompt(t, Vec::new()))),
-                }
+                self.send_expanded_prompt(sid, t, images);
+            }
+            Pending::ExpandBatch { batch_id, index } => {
+                let t = match text_of(&result) {
+                    Ok(t) => t.to_string(),
+                    Err(e) => {
+                        self.fail_expand_batch(batch_id, format!("Malformed expand response: {e}"));
+                        return;
+                    }
+                };
+                self.finish_expand_batch_item(batch_id, index, t);
             }
             Pending::Files { query } => self.on_files_response(&query, &result),
             Pending::Dirs { key } => self.on_dirs_response(key, &result),
@@ -4532,6 +4575,7 @@ impl App {
         self.groups_loaded = false;
         self.config = None;
         self.pending.clear();
+        self.expand_batches.clear();
         self.perm = None;
         self.question = None;
         self.mcp.clear();
@@ -5125,7 +5169,9 @@ impl App {
             self.quit = true;
             return;
         }
-        if let Some(rest) = trimmed.strip_prefix('/') {
+        let leading_ws = raw.len() - raw.trim_start().len();
+        let first_is_bound = self.editor.commands.iter().any(|c| c.start == leading_ws);
+        if !first_is_bound && let Some(rest) = trimmed.strip_prefix('/') {
             let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
             if let Some(c) = find_cmd(name) {
                 self.push_history(trimmed);
@@ -5133,24 +5179,11 @@ impl App {
                 self.run_command(c.name, args);
                 return;
             }
-            if let Some(custom) = find_custom_cmd(self.config.as_ref(), name) {
-                let cname = custom.name.clone();
-                self.push_history(trimmed);
-                let sub = self.editor.submit();
-                let args = sub
-                    .text
-                    .trim()
-                    .strip_prefix('/')
-                    .and_then(|r| r.split_once(char::is_whitespace))
-                    .map(|x| x.1.to_string())
-                    .unwrap_or_default();
-                let sid = self.current.clone();
-                self.expand_custom_command(sid, &cname, &args);
-                return;
-            }
-            if self.editor.images.is_empty()
+            if self.editor.commands.is_empty()
+                && self.editor.images.is_empty()
                 && !raw.contains('\n')
                 && is_single_slash_token(trimmed)
+                && find_custom_cmd(self.config.as_ref(), name).is_none()
             {
                 self.warn_unknown_command(name);
                 return;
@@ -5158,17 +5191,28 @@ impl App {
         }
         self.push_history(&raw);
         let sub = self.editor.submit();
-        let images = sub.images.into_iter().map(|(i, _)| i).collect();
-        self.submit_prompt_text(sub.text, images);
+        if sub.commands.is_empty() {
+            let images = sub.images.into_iter().map(|(i, _)| i).collect();
+            self.submit_prompt_text(sub.text, images);
+        } else {
+            let sid = self.current.clone();
+            self.expand_submission(sid, sub);
+        }
     }
 
     /// Submits the input of focused split-view tile `tile`. Returns true if handled as a command/shell/typo.
     pub fn submit_tile_command(&mut self, tile: &str) -> bool {
-        let (raw, has_images) = {
+        let (raw, has_images, first_is_bound, has_commands) = {
             let Some(ed) = self.watch.inputs.get(tile) else {
                 return false;
             };
-            (ed.text.clone(), !ed.images.is_empty())
+            let leading_ws = ed.text.len() - ed.text.trim_start().len();
+            (
+                ed.text.clone(),
+                !ed.images.is_empty(),
+                ed.commands.iter().any(|c| c.start == leading_ws),
+                !ed.commands.is_empty(),
+            )
         };
         let in_shell = self.watch.shell_modes.contains(tile);
         let trimmed = raw.trim();
@@ -5200,40 +5244,34 @@ impl App {
             );
             return true;
         }
-        let Some(rest) = trimmed.strip_prefix('/') else {
-            return false;
-        };
-        let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-        if let Some(c) = find_cmd(name) {
-            self.clear_autocomplete();
-            self.push_history(trimmed);
-            if let Some(ed) = self.watch.inputs.get_mut(tile) {
-                ed.clear();
+        if !first_is_bound && let Some(rest) = trimmed.strip_prefix('/') {
+            let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            if let Some(c) = find_cmd(name) {
+                self.clear_autocomplete();
+                self.push_history(trimmed);
+                if let Some(ed) = self.watch.inputs.get_mut(tile) {
+                    ed.clear();
+                }
+                let args = args.to_string();
+                self.run_command_for(Some(tile.to_string()), c.name, &args);
+                return true;
             }
-            let args = args.to_string();
-            self.run_command_for(Some(tile.to_string()), c.name, &args);
-            return true;
+            if !has_commands
+                && !has_images
+                && !raw.contains('\n')
+                && is_single_slash_token(trimmed)
+                && find_custom_cmd(self.config.as_ref(), name).is_none()
+            {
+                self.warn_unknown_command(name);
+                return true;
+            }
         }
-        if let Some(custom) = find_custom_cmd(self.config.as_ref(), name) {
-            let cname = custom.name.clone();
+        if has_commands {
             self.clear_autocomplete();
-            self.push_history(trimmed);
-            let args = self
-                .watch
-                .inputs
-                .get_mut(tile)
-                .map(|ed| ed.submit().text)
-                .unwrap_or_default()
-                .trim()
-                .strip_prefix('/')
-                .and_then(|r| r.split_once(char::is_whitespace))
-                .map(|x| x.1.to_string())
-                .unwrap_or_default();
-            self.expand_custom_command(Some(tile.to_string()), &cname, &args);
-            return true;
-        }
-        if !has_images && !raw.contains('\n') && is_single_slash_token(trimmed) {
-            self.warn_unknown_command(name);
+            self.push_history(&raw);
+            if let Some(sub) = self.watch.inputs.get_mut(tile).map(Editor::submit) {
+                self.expand_submission(Some(tile.to_string()), sub);
+            }
             return true;
         }
         false
@@ -5247,8 +5285,126 @@ impl App {
                 args: args.to_string(),
                 cwd,
             },
-            Pending::Expand { sid },
+            Pending::Expand {
+                sid,
+                images: Vec::new(),
+            },
         );
+    }
+
+    fn expand_submission(&mut self, sid: Option<String>, sub: crate::ui::editor::Submit) {
+        let images: Vec<ImageData> = sub.images.into_iter().map(|(i, _)| i).collect();
+        let commands = sub.commands;
+        if commands.is_empty() {
+            self.send_expanded_prompt(sid, sub.text, images);
+            return;
+        }
+        let cwd = self.cwd_of(sid.as_deref());
+        if commands.len() == 1 && sub.text[..commands[0].start].trim().is_empty() {
+            let cmd = &commands[0];
+            let args = sub.text[cmd.end..].trim();
+            self.req(
+                Request::ExpandCommand {
+                    name: cmd.name.clone(),
+                    args: args.to_string(),
+                    cwd,
+                },
+                Pending::Expand { sid, images },
+            );
+            return;
+        }
+        if !self.connected {
+            self.toasts.warn(NOT_CONNECTED);
+            return;
+        }
+        let batch_id = self.next_id;
+        self.next_id += 1;
+        let count = commands.len();
+        self.expand_batches.insert(
+            batch_id,
+            PendingExpandBatch {
+                sid,
+                raw_text: sub.text,
+                images,
+                spans: commands.clone(),
+                results: vec![None; count],
+                remaining: count,
+                failed: false,
+            },
+        );
+        for (index, cmd) in commands.into_iter().enumerate() {
+            let cmd_name = cmd.name;
+            if !self.req(
+                Request::ExpandCommand {
+                    name: cmd_name.clone(),
+                    args: String::new(),
+                    cwd: cwd.clone(),
+                },
+                Pending::ExpandBatch { batch_id, index },
+            ) {
+                self.fail_expand_batch(batch_id, format!("Failed to send /{cmd_name} expansion"));
+            }
+        }
+    }
+
+    fn finish_expand_batch_item(&mut self, batch_id: u64, index: usize, text: String) {
+        let done = {
+            let Some(batch) = self.expand_batches.get_mut(&batch_id) else {
+                return;
+            };
+            if index < batch.results.len() {
+                batch.results[index] = Some(text);
+            }
+            batch.remaining = batch.remaining.saturating_sub(1);
+            batch.remaining == 0
+        };
+        if !done {
+            return;
+        }
+        let Some(batch) = self.expand_batches.remove(&batch_id) else {
+            return;
+        };
+        if batch.failed {
+            return;
+        }
+        let mut out = String::with_capacity(batch.raw_text.len());
+        let mut cursor = 0usize;
+        for (span, expanded) in batch.spans.iter().zip(batch.results) {
+            if span.start >= cursor && span.end <= batch.raw_text.len() {
+                out.push_str(&batch.raw_text[cursor..span.start]);
+                out.push_str(expanded.as_deref().unwrap_or(""));
+                cursor = span.end;
+            }
+        }
+        out.push_str(&batch.raw_text[cursor..]);
+        if out.trim().is_empty() && batch.images.is_empty() {
+            self.toasts.warn("Command expanded to nothing");
+            return;
+        }
+        self.send_expanded_prompt(batch.sid, out, batch.images);
+    }
+
+    fn fail_expand_batch(&mut self, batch_id: u64, msg: String) {
+        self.toasts.error(msg);
+        if let Some(batch) = self.expand_batches.get_mut(&batch_id) {
+            batch.failed = true;
+            batch.remaining = batch.remaining.saturating_sub(1);
+            if batch.remaining == 0 {
+                self.expand_batches.remove(&batch_id);
+            }
+        }
+    }
+
+    fn send_expanded_prompt(&mut self, sid: Option<String>, text: String, images: Vec<ImageData>) {
+        match sid {
+            Some(s) if self.views.get(&s).is_some_and(|v| !v.closed) => {
+                self.send_prompt(&s, text, images);
+            }
+            Some(_) => {
+                self.toasts.warn("Target session is no longer available");
+            }
+            None => self.create_session(Some(PostCreate::Prompt(text, images))),
+        }
     }
 
     fn warn_unknown_command(&mut self, name: &str) {
@@ -5352,41 +5508,49 @@ impl App {
             return;
         }
         self.shell_complete_due = None;
-        let Some(ed) = self.active_editor() else {
-            self.files_due = None;
-            self.ac = None;
-            return;
-        };
-        let cursor = ed.cursor.min(ed.text.len());
-        let text_len = ed.text.len();
-        let before = ed.text[..cursor].to_string();
-        let mention = ed.mention();
-        if let Some(rest) = before.strip_prefix('/')
-            && !before.contains('\n')
-        {
-            if !rest.contains(char::is_whitespace) {
-                if cursor == text_len {
-                    let items = self.slash_completions(rest);
-                    let prev = self.ac.take();
-                    self.ac = Autocomplete::new(
-                        AcKind::Slash,
-                        " commands ",
-                        items,
-                        0,
-                        false,
-                        prev.as_ref(),
-                    );
+        let (before, mention, at0_bound, slash_tok) = {
+            let Some(ed) = self.active_editor() else {
+                self.files_due = None;
+                self.ac = None;
+                return;
+            };
+            let cursor = ed.cursor.min(ed.text.len());
+            let before = ed.text[..cursor].to_string();
+            let mention = ed.mention();
+            let at0_bound = ed.commands.iter().any(|c| c.start == 0);
+            let slash_tok = slash_token_at(&ed.text, cursor).and_then(|(start, end, q)| {
+                let already_bound = ed.commands.iter().any(|c| c.start < end && c.end > start);
+                if already_bound {
+                    None
                 } else {
-                    self.ac = None;
+                    let include_builtin = ed.text[..start].trim().is_empty();
+                    Some((start, q.to_string(), include_builtin))
                 }
-                self.files_due = None;
-                return;
-            }
-            // Cursor is in arguments after `/<cmd> `.
-            if self.update_slash_arg_autocomplete(&before) {
-                self.files_due = None;
-                return;
-            }
+            });
+            (before, mention, at0_bound, slash_tok)
+        };
+        if before.starts_with('/')
+            && !before.contains('\n')
+            && before[1..].contains(char::is_whitespace)
+            && !at0_bound
+            && self.update_slash_arg_autocomplete(&before)
+        {
+            self.files_due = None;
+            return;
+        }
+        if let Some((token_start, q, include_builtin)) = slash_tok {
+            let items = self.slash_completions(&q, include_builtin);
+            let prev = self.ac.take();
+            self.ac = Autocomplete::new(
+                AcKind::Slash,
+                " commands ",
+                items,
+                token_start,
+                false,
+                prev.as_ref(),
+            );
+            self.files_due = None;
+            return;
         }
         if let Some((_, q)) = mention {
             if self.ac.as_ref().is_some_and(|a| a.kind != AcKind::File) {
@@ -6046,19 +6210,21 @@ impl App {
     }
 
     /// Slash commands (built-in and from the backend config) matching `q`, best match first.
-    fn slash_completions(&self, q: &str) -> Vec<(String, String, String)> {
+    fn slash_completions(&self, q: &str, include_builtin: bool) -> Vec<(String, String, String)> {
         let mut items: Vec<(i64, (String, String, String))> = Vec::new();
-        for c in COMMANDS {
-            if let Some((score, label)) = best_command_match(c, q) {
-                let value = if c.requires_args {
-                    format!("/{} ", c.name)
-                } else {
-                    format!("/{}", c.name)
-                };
-                items.push((
-                    score + CANONICAL_NAME_SCORE_BONUS,
-                    (value, label, c.desc.to_string()),
-                ));
+        if include_builtin {
+            for c in COMMANDS {
+                if let Some((score, label)) = best_command_match(c, q) {
+                    let value = if c.requires_args {
+                        format!("/{} ", c.name)
+                    } else {
+                        format!("/{}", c.name)
+                    };
+                    items.push((
+                        score + CANONICAL_NAME_SCORE_BONUS,
+                        (value, label, c.desc.to_string()),
+                    ));
+                }
             }
         }
         if let Some(cfg) = &self.config {
@@ -6123,27 +6289,57 @@ impl App {
         match ac.kind {
             AcKind::Slash => {
                 let name = value.trim().trim_start_matches('/').to_string();
-                let requires_args = find_cmd(&name).is_some_and(|c| c.requires_args);
-                let typed = self
-                    .active_editor()
-                    .map(|e| e.text.trim().trim_start_matches('/').to_string())
-                    .unwrap_or_default();
-                let typed_canon = find_cmd(&typed)
-                    .map(|c| c.name.to_string())
-                    .or_else(|| {
-                        find_custom_cmd(self.config.as_ref(), &typed).map(|c| c.name.clone())
-                    })
-                    .unwrap_or(typed);
-                let exact = typed_canon.eq_ignore_ascii_case(&name);
-                if run && (!requires_args || exact) {
-                    if let Some(ed) = self.active_editor_mut() {
-                        ed.set_text(&format!("/{name}"));
+                let (start, end, has_surrounding, typed_raw) = {
+                    let Some(ed) = self.active_editor() else {
+                        return false;
+                    };
+                    let start = ac.start.min(ed.text.len());
+                    let cursor = ed.cursor.min(ed.text.len()).max(start);
+                    let end = ed.text[cursor..]
+                        .find(char::is_whitespace)
+                        .map(|i| cursor + i)
+                        .unwrap_or(ed.text.len());
+                    let has_surrounding =
+                        !ed.text[..start].trim().is_empty() || !ed.text[end..].trim().is_empty();
+                    let typed_raw = ed.text[start..end]
+                        .trim()
+                        .trim_start_matches('/')
+                        .to_string();
+                    (start, end, has_surrounding, typed_raw)
+                };
+                if let Some(builtin) = find_cmd(&name) {
+                    if has_surrounding {
+                        if let Some(ed) = self.active_editor_mut() {
+                            ed.replace_range(start, end, &value);
+                        }
+                        return false;
                     }
+                    let requires_args = builtin.requires_args;
+                    let typed_canon = find_cmd(&typed_raw)
+                        .map(|c| c.name.to_string())
+                        .unwrap_or(typed_raw);
+                    let exact = typed_canon.eq_ignore_ascii_case(&name);
+                    if run && (!requires_args || exact) {
+                        if let Some(ed) = self.active_editor_mut() {
+                            ed.set_text(&format!("/{name}"));
+                        }
+                        self.submit_active_slash();
+                        return true;
+                    }
+                    if let Some(ed) = self.active_editor_mut() {
+                        ed.set_text(&value);
+                    }
+                    return false;
+                }
+                let canon_name = find_custom_cmd(self.config.as_ref(), &name)
+                    .map(|c| c.name.clone())
+                    .unwrap_or(name);
+                if let Some(ed) = self.active_editor_mut() {
+                    ed.insert_command_token(start, end, &canon_name);
+                }
+                if run && !has_surrounding {
                     self.submit_active_slash();
                     return true;
-                }
-                if let Some(ed) = self.active_editor_mut() {
-                    ed.set_text(&value);
                 }
             }
             AcKind::SlashArg => {
@@ -6427,6 +6623,33 @@ pub fn match_session<'a>(live: &'a [SessionInfo], q: &str) -> Result<&'a Session
             m.len()
         )),
     }
+}
+
+/// Returns `(token_start, token_end, query_before_cursor)` if `cursor` is inside or at the end
+/// of a `/token` (at start of text or preceded by whitespace, with no `/` or `\` in the body).
+fn slash_token_at(text: &str, cursor: usize) -> Option<(usize, usize, &str)> {
+    let cursor = cursor.min(text.len());
+    if !text.is_char_boundary(cursor) {
+        return None;
+    }
+    let before = &text[..cursor];
+    let token_start = before
+        .rfind(char::is_whitespace)
+        .map(|i| i + before[i..].chars().next().map_or(1, char::len_utf8))
+        .unwrap_or(0);
+    if cursor <= token_start || !text[token_start..].starts_with('/') {
+        return None;
+    }
+    let after = &text[cursor..];
+    let token_end = after
+        .find(char::is_whitespace)
+        .map(|i| cursor + i)
+        .unwrap_or(text.len());
+    let body = &text[token_start + 1..token_end];
+    if body.contains('/') || body.contains('\\') {
+        return None;
+    }
+    Some((token_start, token_end, &text[token_start + 1..cursor]))
 }
 
 /// True when `trimmed` looks like a single-token `/command` (`^/[A-Za-z][A-Za-z0-9_-]*$`).

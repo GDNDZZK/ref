@@ -547,6 +547,34 @@
     </message>
 </context>
 <context>
+    <name>CompactionStreamBlock</name>
+    <message>
+        <location filename="../src/app/CompactionStreamBlock.qml" line="24"/>
+        <source>Retrying in %1 (attempt %2): %3</source>
+        <translation>将在 %1 后重试（第 %2 次）：%3</translation>
+    </message>
+    <message>
+        <location filename="../src/app/CompactionStreamBlock.qml" line="103"/>
+        <source>Compacting context…</source>
+        <translation>正在压缩上下文…</translation>
+    </message>
+    <message>
+        <location filename="../src/app/CompactionStreamBlock.qml" line="113"/>
+        <source>Compaction retrying…</source>
+        <translation>正在重试压缩…</translation>
+    </message>
+    <message>
+        <location filename="../src/app/CompactionStreamBlock.qml" line="198"/>
+        <source>Retry now</source>
+        <translation>立即重试</translation>
+    </message>
+    <message>
+        <location filename="../src/app/CompactionStreamBlock.qml" line="250"/>
+        <source>Waiting for summary…</source>
+        <translation>正在等待摘要输出…</translation>
+    </message>
+</context>
+<context>
     <name>Composer</name>
     <message>
         <location filename="../src/app/Composer.qml" line="176"/>
@@ -1649,24 +1677,54 @@ $ARGUMENTS</translation>
         <translation>启动并列出工具所允许的毫秒数（默认 30000）。</translation>
     </message>
     <message>
-        <location filename="../src/app/ConfigMcpSection.qml" line="493"/>
-        <source>Command &amp; arguments</source>
-        <translation>命令与参数</translation>
+        <location filename="../src/app/ConfigMcpSection.qml" line="557"/>
+        <source>Paste full command</source>
+        <translation>粘贴完整命令</translation>
     </message>
     <message>
-        <location filename="../src/app/ConfigMcpSection.qml" line="495"/>
-        <source>Executable followed by arguments. Paste a full command and click &apos;Split command&apos; to tokenize.</source>
-        <translation>可执行文件及其参数。可粘贴完整命令行后点击“拆分命令参数”自动分词。</translation>
+        <location filename="../src/app/ConfigMcpSection.qml" line="558"/>
+        <source>Paste a complete command line and split it into executable and arguments.</source>
+        <translation>粘贴完整命令行并自动拆分为可执行命令与参数列表。</translation>
     </message>
     <message>
-        <location filename="../src/app/ConfigMcpSection.qml" line="505"/>
-        <source>npx -y @modelcontextprotocol/server-github</source>
-        <translation>npx -y @modelcontextprotocol/server-github</translation>
+        <location filename="../src/app/ConfigMcpSection.qml" line="580"/>
+        <source>Split command</source>
+        <translation>拆分命令</translation>
     </message>
     <message>
-        <location filename="../src/app/ConfigMcpSection.qml" line="506"/>
-        <source>No command configured</source>
-        <translation>未配置命令</translation>
+        <location filename="../src/app/ConfigMcpSection.qml" line="588"/>
+        <source>Command</source>
+        <translation>启动命令</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigMcpSection.qml" line="590"/>
+        <source>Executable or binary name without arguments.</source>
+        <translation>不包含参数的可执行命令或二进制文件名。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigMcpSection.qml" line="643"/>
+        <source>Command contains spaces. If you pasted arguments together with the executable, split them so it can launch properly.</source>
+        <translation>启动命令包含空格。如果您把参数与可执行命令粘贴在了一起，请拆分后再保存，否则无法正常启动。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigMcpSection.qml" line="652"/>
+        <source>Split into command &amp; arguments</source>
+        <translation>拆分为命令与参数</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigMcpSection.qml" line="661"/>
+        <source>Arguments</source>
+        <translation>参数列表</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigMcpSection.qml" line="663"/>
+        <source>Command-line arguments passed after the executable, one per item.</source>
+        <translation>跟在可执行命令之后的命令行参数，每行一项。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigMcpSection.qml" line="674"/>
+        <source>No arguments</source>
+        <translation>无参数</translation>
     </message>
     <message>
         <location filename="../src/app/ConfigMcpSection.qml" line="515"/>
@@ -1712,6 +1770,11 @@ $ARGUMENTS</translation>
         <location filename="../src/app/ConfigMcpSection.qml" line="626"/>
         <source>No custom HTTP headers</source>
         <translation>无自定义 HTTP 请求头</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigMcpSection.qml" line="610"/>
+        <source>Command is required when arguments are configured.</source>
+        <translation>配置参数时必须填写启动命令。</translation>
     </message>
 </context>
 <context>
@@ -2417,6 +2480,12 @@ $ARGUMENTS</translation>
         <source>No session open</source>
         <translation>未打开会话</translation>
     </message>
+    <message>
+        <location filename="../src/app/FloatingBallWindow.qml" line="1160"/>
+        <location filename="../src/app/FloatingBallWindow.qml" line="1176"/>
+        <source>Show input</source>
+        <translation>显示输入框</translation>
+    </message>
 </context>
 <context>
     <name>FormRow</name>
@@ -2804,6 +2873,16 @@ $ARGUMENTS</translation>
         <location filename="../src/app/Main.qml" line="654"/>
         <source>Enable notifications</source>
         <translation>开启通知</translation>
+    </message>
+    <message>
+        <location filename="../src/app/Main.qml" line="620"/>
+        <source>Filter split tiles</source>
+        <translation>筛选分屏会话</translation>
+    </message>
+    <message>
+        <location filename="../src/app/Main.qml" line="621"/>
+        <source>Filter split tiles: %1</source>
+        <translation>筛选分屏会话：%1</translation>
     </message>
 </context>
 <context>

@@ -178,7 +178,17 @@ struct Fixture
 		}
 		else if(op == u"expand_command"_s)
 		{
-			fake.respond(request, {{u"text"_s, expansion.value_or(u"expanded "_s + request.value(u"args"_s).toString())}});
+			if(!expandError.isEmpty())
+			{
+				fake.fail(request, expandError);
+			}
+			else
+			{
+				const QString name = request.value(u"name"_s).toString();
+				const QString args = request.value(u"args"_s).toString();
+				const QString text = expandMap.contains(name) ? expandMap.value(name) : expansion.value_or(u"expanded "_s + args);
+				fake.respond(request, {{u"text"_s, text}});
+			}
 		}
 		else if(op == u"remove_queued"_s)
 		{
@@ -239,9 +249,10 @@ struct Fixture
 	QString promptError;
 	QString shellError;
 	std::optional<QString> expansion;
+	QHash<QString, QString> expandMap;
+	QString expandError;
 	QJsonObject removal;
 };
-
 } // namespace
 
 class TestComposerModel : public QObject
@@ -284,8 +295,8 @@ private slots:
 	void undoRedoSyncAttachmentsAndHistoryAvoidsTokenCollision();
 	void undoRedoSyncShellModeCanPasteAndUserEdited();
 	void shellArgCompleteShellTrailingSpaceCacheAndFallbackWork();
+	void explicitCommandSpansBindSnapDeleteUndoAndExpandReliably();
 };
-
 void TestComposerModel::labelsFollowTheSessionAndTheConfiguration()
 {
 	Fixture f;
@@ -1306,6 +1317,113 @@ void TestComposerModel::shellArgCompleteShellTrailingSpaceCacheAndFallbackWork()
 	QTRY_COMPARE(f.requestsOf(u"complete_shell"_s).last().value(u"line"_s).toString(), nonAsciiLine);
 	QCOMPARE(f.requestsOf(u"complete_shell"_s).last().value(u"cursor"_s).toInt(), 7);
 	QTRY_COMPARE(f.composer.completions()->rowCount(), 1);
+}
+
+void TestComposerModel::explicitCommandSpansBindSnapDeleteUndoAndExpandReliably()
+{
+	Fixture f;
+	proto::ServerConfig cfg = f.config.config();
+	cfg.commands = {proto::CommandInfo{u"review"_s, u"Review code"_s, u"config"_s},
+	                proto::CommandInfo{u"test"_s, u"Run tests"_s, u"config"_s}};
+	f.config.apply(cfg);
+
+	// 1) Literal /review (typed without completion) creates no span, is not blocked as unknown, and sends literally.
+	f.type(u"/review"_s);
+	QVERIFY(f.composer.rawCommandSpans().isEmpty());
+	QSignalSpy toasts(&f.composer, &ComposerModel::toastRequested);
+	QVERIFY(f.composer.submit());
+	QTRY_COMPARE(f.requestsOf(u"prompt"_s).size(), 1);
+	QCOMPARE(f.requestsOf(u"prompt"_s).last().value(u"text"_s).toString(), u"/review"_s);
+	QVERIFY(f.requestsOf(u"expand_command"_s).isEmpty());
+	QCOMPARE(toasts.count(), 0);
+
+	// 2) Built-in completeCommand does NOT bind a CommandSpan; custom completeCommand DOES bind it.
+	f.type(u"see /comp"_s);
+	f.composer.completeCommand(u"compact"_s, false, false);
+	QCOMPARE(f.composer.text(), u"see /compact"_s);
+	QVERIFY(f.composer.rawCommandSpans().isEmpty());
+	f.composer.clearDraft();
+
+	f.type(u"look /rev here"_s);
+	f.composer.edit(u"look /rev here"_s, 9);
+	QSignalSpy spansChanged(&f.composer, &ComposerModel::commandSpansChanged);
+	f.composer.completeCommand(u"review"_s, false, true);
+	QCOMPARE(f.composer.text(), u"look /review here"_s);
+	QCOMPARE(f.composer.rawCommandSpans().size(), 1);
+	QCOMPARE(f.composer.rawCommandSpans().first().start, 5);
+	QCOMPARE(f.composer.rawCommandSpans().first().end, 12);
+	QCOMPARE(f.composer.rawCommandSpans().first().name, u"review"_s);
+	QCOMPARE(f.composer.commandSpans().size(), 1);
+	QCOMPARE(spansChanged.count(), 1);
+
+	// 3) Snap, selection expansion, edit shifting, atomic deletion, and undo/redo sync.
+	QCOMPARE(f.composer.snapCursor(6, 5), 12);
+	QCOMPARE(f.composer.snapCursor(11, 12), 5);
+	const QVariantMap expandedSel = f.composer.expandSelection(2, 8);
+	QVERIFY(expandedSel.value(u"changed"_s).toBool());
+	QCOMPARE(expandedSel.value(u"start"_s).toInt(), 2);
+	QCOMPARE(expandedSel.value(u"end"_s).toInt(), 12);
+
+	f.composer.edit(u"now look /review here"_s, 4);
+	QCOMPARE(f.composer.rawCommandSpans().first().start, 9);
+	QCOMPARE(f.composer.rawCommandSpans().first().end, 16);
+
+	QVERIFY(f.composer.deletePlaceholderAt(16, true)); // Backspace at end removes /review + trailing space
+	QCOMPARE(f.composer.text(), u"now look here"_s);
+	QVERIFY(f.composer.rawCommandSpans().isEmpty());
+	QVERIFY(f.composer.undo());
+	QCOMPARE(f.composer.text(), u"now look /review here"_s);
+	QCOMPARE(f.composer.rawCommandSpans().size(), 1);
+	QCOMPARE(f.composer.rawCommandSpans().first().start, 9);
+	QVERIFY(f.composer.redo());
+	QVERIFY(f.composer.rawCommandSpans().isEmpty());
+	f.composer.clearDraft();
+
+	// 4) Leading bound custom command with trailing args + attached image expands with args and preserves image.
+	QImage img(2, 2, QImage::Format_RGB32);
+	img.fill(Qt::red);
+	QGuiApplication::clipboard()->setImage(img);
+	f.type(u"/rev"_s);
+	f.composer.completeCommand(u"review"_s, true, true);
+	f.composer.edit(u"/review the diff"_s, 16);
+	QVERIFY(f.composer.pasteFromClipboard());
+	QCOMPARE(f.composer.rawCommandSpans().size(), 1);
+	QVERIFY(f.composer.submit());
+	QTRY_COMPARE(f.requestsOf(u"expand_command"_s).size(), 1);
+	QCOMPARE(f.requestsOf(u"expand_command"_s).last().value(u"name"_s).toString(), u"review"_s);
+	QCOMPARE(f.requestsOf(u"expand_command"_s).last().value(u"args"_s).toString(), u"the diff [Image 1]"_s);
+	QTRY_COMPARE(f.requestsOf(u"prompt"_s).size(), 2);
+	QCOMPARE(f.requestsOf(u"prompt"_s).last().value(u"text"_s).toString(), u"expanded the diff [Image 1]"_s);
+	QCOMPARE(f.requestsOf(u"prompt"_s).last().value(u"images"_s).toArray().size(), 1);
+	QVERIFY(f.composer.rawCommandSpans().isEmpty());
+
+	// 5) Mid-text multiple bound commands + literal /review + image expand left-to-right; failure restores all.
+	f.expandMap.insert(u"review"_s, u"REV"_s);
+	f.expandMap.insert(u"test"_s, u"TST"_s);
+	f.type(u"please /rev and /te plus /review"_s);
+	f.composer.edit(u"please /rev and /te plus /review"_s, 11);
+	f.composer.completeCommand(u"review"_s, false, true);
+	f.composer.edit(f.composer.text(), 22);
+	f.composer.completeCommand(u"test"_s, false, true);
+	f.composer.edit(f.composer.text() + u" "_s, static_cast<int>(f.composer.text().size() + 1));
+	QVERIFY(f.composer.pasteFromClipboard());
+	QCOMPARE(f.composer.rawCommandSpans().size(), 2);
+
+	f.expandError = u"expand boom"_s;
+	QSignalSpy failed(&f.composer, &ComposerModel::failed);
+	QVERIFY(f.composer.submit());
+	QTRY_COMPARE(failed.count(), 1);
+	QCOMPARE(f.composer.text(), u"please /review and /test plus /review [Image 1] "_s);
+	QCOMPARE(f.composer.attachments()->rowCount(), 1);
+	QCOMPARE(f.composer.rawCommandSpans().size(), 2);
+	QCOMPARE(f.composer.rawCommandSpans().at(0).name, u"review"_s);
+	QCOMPARE(f.composer.rawCommandSpans().at(1).name, u"test"_s);
+
+	f.expandError.clear();
+	QVERIFY(f.composer.submit());
+	QTRY_COMPARE(f.requestsOf(u"prompt"_s).size(), 3);
+	QCOMPARE(f.requestsOf(u"prompt"_s).last().value(u"text"_s).toString(), u"please REV and TST plus /review [Image 1]"_s);
+	QCOMPARE(f.requestsOf(u"prompt"_s).last().value(u"images"_s).toArray().size(), 1);
 }
 
 QTEST_MAIN(TestComposerModel)

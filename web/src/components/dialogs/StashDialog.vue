@@ -7,12 +7,11 @@ import { useDialogsStore } from '../../stores/dialogs.ts'
 import { useNoticesStore } from '../../stores/notices.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import { assignRootColors, paletteColorFor } from '../../theme/agentColor.ts'
+import AnimatedIcon from '../AnimatedIcon.vue'
 import ContextMenu from '../ContextMenu.vue'
 import type { MenuItem } from '../ContextMenu.vue'
 import DialogButton from '../DialogButton.vue'
-import Icon from '../Icon.vue'
 import ModalDialog from '../ModalDialog.vue'
-
 type DragPayload =
   | { kind: 'running'; sessionId: string; pinned: boolean }
   | { kind: 'member'; groupId: string; sessionId: string; pinned: boolean }
@@ -421,6 +420,7 @@ function moveMemberBy(group: StashGroup, index: number, delta: -1 | 1): void {
 }
 
 async function beginRename(group: StashGroup): Promise<void> {
+  if (group.locked) return
   editingGroupId.value = group.id
   editingTitle.value = group.name
   await nextTick()
@@ -553,7 +553,7 @@ function createEmptyGroup(): void {
               :title="t('dialog.stash.assignGroup')"
               @click="openAssignMenu($event, session.id)"
             >
-              <Icon icon="plus-16" />
+              <AnimatedIcon name="plus" :size="16" />
             </button>
           </div>
         </TransitionGroup>
@@ -575,7 +575,7 @@ function createEmptyGroup(): void {
             @dragleave="dropNewGroup = false"
             @drop="onDropNewGroup"
           >
-            <Icon icon="plus-16" />
+            <AnimatedIcon name="plus" :size="16" />
             <span>{{ t('dialog.stash.newGroup') }}</span>
           </button>
         </header>
@@ -612,12 +612,23 @@ function createEmptyGroup(): void {
                 v-else
                 type="button"
                 class="group-title"
-                :title="t('dialog.stash.renameGroup')"
+                :disabled="group.locked"
+                :title="group.locked ? undefined : t('dialog.stash.renameGroup')"
                 @click="beginRename(group)"
               >
                 {{ group.name }}
               </button>
               <div class="group-actions">
+                <button
+                  type="button"
+                  class="icon-btn"
+                  :disabled="group.locked"
+                  :aria-label="t('dialog.stash.renameGroup')"
+                  :title="t('dialog.stash.renameGroup')"
+                  @click="beginRename(group)"
+                >
+                  <AnimatedIcon name="pencil" :size="16" />
+                </button>
                 <button
                   type="button"
                   class="icon-btn"
@@ -627,7 +638,7 @@ function createEmptyGroup(): void {
                   :title="group.locked ? t('dialog.stash.unlock') : t('dialog.stash.lock')"
                   @click="report(workspace.setGroupLocked(group.id, !group.locked))"
                 >
-                  <Icon icon="lock-16" />
+                  <AnimatedIcon name="lock" :size="16" :active="group.locked" />
                 </button>
                 <DialogButton
                   small
@@ -642,7 +653,7 @@ function createEmptyGroup(): void {
                   :title="t('dialog.stash.deleteGroup')"
                   @click="report(workspace.deleteGroup(group.id))"
                 >
-                  <Icon icon="trash-16" />
+                  <AnimatedIcon name="trash" :size="16" />
                 </button>
               </div>
             </header>
@@ -698,16 +709,16 @@ function createEmptyGroup(): void {
                     :title="t('dialog.stash.assignGroup')"
                     @click="openAssignMenu($event, member.session_id, group)"
                   >
-                    <Icon icon="plus-16" />
+                    <AnimatedIcon name="plus" :size="16" />
                   </button>
                   <button
                     type="button"
-                    class="icon-btn"
+                    class="icon-btn info"
                     :aria-label="t('dialog.stash.restoreMember')"
                     :title="t('dialog.stash.restoreMember')"
                     @click="report(workspace.restoreGroupMember(group.id, member.session_id))"
                   >
-                    <Icon icon="undo-16" />
+                    <AnimatedIcon name="unstash" :size="16" />
                   </button>
                   <button
                     type="button"
@@ -717,7 +728,7 @@ function createEmptyGroup(): void {
                     :title="t('dialog.stash.removeMember')"
                     @click="report(workspace.removeFromGroup(group.id, member.session_id))"
                   >
-                    <Icon icon="close-16" />
+                    <AnimatedIcon name="close" :size="16" />
                   </button>
                 </div>
               </div>
@@ -914,30 +925,56 @@ function createEmptyGroup(): void {
 
 .card-action,
 .icon-btn {
+  --face: var(--surface);
   display: flex;
   flex: none;
   align-items: center;
   justify-content: center;
   width: 24px;
   height: 24px;
-  border-radius: var(--radius-small);
+  border-radius: 50%;
+  background: var(--face);
+  box-shadow: inset 0 0 0 1px var(--border);
   color: var(--text-muted);
   transition:
+    --face var(--motion-quick) var(--motion-ease),
     background-color var(--motion-quick) var(--motion-ease),
-    color var(--motion-quick) var(--motion-ease);
+    box-shadow var(--motion-quick) var(--motion-ease),
+    color var(--motion-quick) var(--motion-ease),
+    scale 240ms var(--motion-emphasis-ease);
 }
 
 .card-action:hover,
 .icon-btn:not(:disabled):hover {
-  background: var(--surface-hover);
+  --face: var(--surface-hover);
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--accent) 46%, var(--border)),
+    0 2px 6px -2px color-mix(in srgb, var(--accent) 26%, transparent);
   color: var(--text);
+  scale: 1.08;
+}
+
+.card-action:active,
+.icon-btn:not(:disabled):active {
+  scale: 0.9;
+  transition-duration: var(--motion-quick);
+  transition-timing-function: var(--motion-ease);
 }
 
 .icon-btn.active {
   color: var(--accent-text);
 }
 
+.icon-btn.info:not(:disabled):hover {
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--info) 48%, var(--border)),
+    0 2px 6px -2px color-mix(in srgb, var(--info) 28%, transparent);
+}
+
 .icon-btn.danger:not(:disabled):hover {
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--danger) 50%, var(--border)),
+    0 2px 6px -2px color-mix(in srgb, var(--danger) 30%, transparent);
   color: var(--danger-text);
 }
 
@@ -945,7 +982,6 @@ function createEmptyGroup(): void {
   opacity: 0.4;
   cursor: default;
 }
-
 .group-card {
   display: flex;
   flex-direction: column;

@@ -42,23 +42,45 @@ const { t } = useI18n()
 
 const openServers = reactive(new Set<string>())
 const pasteLines = reactive<Record<string, string>>({})
-const addingKind = ref<McpKind | null>(null)
+const commandDrafts = reactive<Record<string, { executable: string; args: string[] }>>({})
 const newServerName = ref('')
 let lastEmittedDoc: JsonObject | undefined
+
+let pendingDoc: JsonObject | null = null
+
+function currentDoc(): JsonObject {
+  return pendingDoc ?? props.doc
+}
+
+function currentMcpMap(): JsonObject {
+  return getObjectAt(currentDoc(), ['mcp']) ?? {}
+}
 
 const mcpMap = computed(() => getObjectAt(props.doc, ['mcp']) ?? {})
 const serverNames = computed(() => Object.keys(mcpMap.value))
 
 function emitDoc(next: JsonObject): void {
   lastEmittedDoc = next
+  if (pendingDoc !== null) pendingDoc = next
   emit('update:doc', next)
 }
 
+function clearPasteLines(): void {
+  for (const key of Object.keys(pasteLines)) {
+    delete pasteLines[key]
+  }
+}
+
+function clearCommandDrafts(): void {
+  for (const key of Object.keys(commandDrafts)) {
+    delete commandDrafts[key]
+  }
+}
 const renames = useInlineRenameDrafts({
-  exists: (key) => Object.hasOwn(mcpMap.value, key),
+  exists: (key) => Object.hasOwn(currentMcpMap(), key),
   collisionMessage: () => t('config.editor.renameExists'),
   onCommit(oldName, target) {
-    const renamed = renameObjectKey(mcpMap.value, oldName, target)
+    const renamed = renameObjectKey(currentMcpMap(), oldName, target)
     if (openServers.has(oldName)) {
       openServers.delete(oldName)
       openServers.add(target)
@@ -67,13 +89,56 @@ const renames = useInlineRenameDrafts({
       pasteLines[target] = pasteLines[oldName]!
       delete pasteLines[oldName]
     }
-    emitDoc(setAt(props.doc, ['mcp'], renamed))
+    if (Object.hasOwn(commandDrafts, oldName)) {
+      commandDrafts[target] = commandDrafts[oldName]!
+      delete commandDrafts[oldName]
+    }
+    emitDoc(setAt(currentDoc(), ['mcp'], renamed))
   },
 })
 
+const hasPendingPaste = computed(() =>
+  serverNames.value.some((name) => kindOf(name) === 'local' && (pasteLines[name] ?? '').trim() !== ''),
+)
+
+function flushPendingDrafts(): void {
+  pendingDoc = props.doc
+  try {
+    renames.flushAll()
+    for (const name of Object.keys(currentMcpMap())) {
+      if (kindOf(name) === 'local' && (pasteLines[name] ?? '').trim() !== '') {
+        applyPastedCommand(name)
+      }
+    }
+  } finally {
+    pendingDoc = null
+  }
+}
+
+function executableError(name: string): string | undefined {
+  if (kindOf(name) !== 'local') return undefined
+  const parts = readCommandParts(name)
+  if (parts.executable.trim() === '' && parts.args.length > 0) {
+    return t('config.editor.mcp.commandRequiredWithArgs')
+  }
+  return undefined
+}
+
+const hasMissingExecutable = computed(() =>
+  serverNames.value.some((name) => executableError(name) !== undefined),
+)
+
+const hasCommandDraft = computed(() =>
+  serverNames.value.some((name) => kindOf(name) === 'local' && Object.hasOwn(commandDrafts, name)),
+)
+
 const subEditorScope = useConfigSubEditorScope(
-  () => ({ dirty: renames.hasDirty.value, committable: renames.hasCommittable.value, invalid: false }),
-  () => renames.flushAll(),
+  () => ({
+    dirty: renames.hasDirty.value || hasPendingPaste.value || hasCommandDraft.value,
+    committable: renames.hasCommittable.value || hasPendingPaste.value,
+    invalid: hasMissingExecutable.value,
+  }),
+  flushPendingDrafts,
 )
 
 watch(
@@ -81,19 +146,36 @@ watch(
   (nextDoc) => {
     if (nextDoc === lastEmittedDoc) return
     renames.reconcileKeys(serverNames.value, !subEditorScope.hasHost)
+    if (!subEditorScope.hasHost) {
+      clearPasteLines()
+      clearCommandDrafts()
+    } else {
+      const valid = new Set(serverNames.value)
+      for (const key of Object.keys(pasteLines)) {
+        if (!valid.has(key)) delete pasteLines[key]
+      }
+      for (const key of Object.keys(commandDrafts)) {
+        if (!valid.has(key)) delete commandDrafts[key]
+      }
+    }
   },
 )
 
 if (subEditorScope.resetVersion) {
-  watch(subEditorScope.resetVersion, () => renames.clearAll())
+  watch(subEditorScope.resetVersion, () => {
+    renames.clearAll()
+    clearPasteLines()
+    clearCommandDrafts()
+  })
 }
+
 const kindOptions = computed(() => [
   { value: 'local' as const, label: t('config.editor.mcp.typeLocal') },
   { value: 'remote' as const, label: t('config.editor.mcp.typeRemote') },
 ])
 
 function serverObj(name: string): JsonObject {
-  const raw = mcpMap.value[name]
+  const raw = currentMcpMap()[name]
   return isPlainObject(raw) ? raw : {}
 }
 
@@ -133,6 +215,7 @@ function toggleServer(name: string): void {
 function removeServer(name: string): void {
   openServers.delete(name)
   delete pasteLines[name]
+  delete commandDrafts[name]
   renames.remove(name)
   emitDoc(setAt(props.doc, ['mcp', name], undefined))
 }
@@ -150,6 +233,7 @@ function patchServerString(name: string, subPath: readonly string[], value: stri
   patchServer(name, subPath, normalizeTrimmedString(value))
 }
 function switchKind(name: string, nextKind: McpKind): void {
+  if (nextKind !== 'local') delete commandDrafts[name]
   patchServer(name, ['type'], nextKind)
 }
 
@@ -157,24 +241,79 @@ function readCommandList(name: string): string[] {
   const obj = serverObj(name)
   const raw = getAt(obj, ['command'])
   if (typeof raw === 'string') {
-    const base = raw.trim() ? raw.trim().split(/\s+/) : []
+    const base = raw.trim() ? splitShellWords(raw.trim()) : []
     return [...base, ...getStringArrayAt(obj, ['args'])]
   }
-  return getStringArrayAt(obj, ['command'])
+  const cmdArr = getStringArrayAt(obj, ['command'])
+  if (cmdArr.length === 0) {
+    const legacyArgs = getStringArrayAt(obj, ['args'])
+    if (legacyArgs.length > 0) return legacyArgs
+  }
+  return cmdArr
+}
+
+function readCommandParts(name: string): { executable: string; args: string[] } {
+  if (Object.hasOwn(commandDrafts, name)) {
+    const draft = commandDrafts[name]!
+    return { executable: draft.executable, args: [...draft.args] }
+  }
+  const list = readCommandList(name)
+  return {
+    executable: list[0] ?? '',
+    args: list.slice(1),
+  }
 }
 
 function writeCommandList(name: string, items: readonly string[]): void {
-  let next = setAt(props.doc, ['mcp', name, 'args'], undefined)
+  delete commandDrafts[name]
+  let next = setAt(currentDoc(), ['mcp', name, 'args'], undefined)
   next = setAt(next, ['mcp', name, 'command'], [...items])
   emitDoc(next)
+}
+
+function writeCommandParts(name: string, executable: string, args: readonly string[]): void {
+  const cleanArgs = [...args]
+  if (executable.trim() === '' && cleanArgs.length > 0) {
+    commandDrafts[name] = { executable, args: cleanArgs }
+    return
+  }
+  delete commandDrafts[name]
+  const nextCommand = executable === '' && cleanArgs.length === 0 ? [] : [executable, ...cleanArgs]
+  writeCommandList(name, nextCommand)
+}
+
+function updateExecutable(name: string, rawValue: string): void {
+  const { args } = readCommandParts(name)
+  const nextExec = rawValue.trim() === '' ? '' : rawValue
+  writeCommandParts(name, nextExec, args)
+}
+
+function commitExecutable(name: string, rawValue: string): void {
+  const { args } = readCommandParts(name)
+  writeCommandParts(name, rawValue.trim(), args)
+}
+
+function executableHasSpaces(name: string): boolean {
+  return /\s/.test(readCommandParts(name).executable.trim())
+}
+
+function splitExecutableIntoArgs(name: string): void {
+  const { executable, args } = readCommandParts(name)
+  const trimmed = executable.trim()
+  if (trimmed === '') return
+  const parts = splitShellWords(trimmed)
+  if (parts.length === 0) return
+  const nextExec = parts[0]!
+  const nextArgs = [...parts.slice(1), ...args]
+  writeCommandParts(name, nextExec, nextArgs)
 }
 
 function applyPastedCommand(name: string): void {
   const raw = (pasteLines[name] ?? '').trim()
   if (raw === '') return
   const argv = splitShellWords(raw)
-  if (argv.length === 0) return
   pasteLines[name] = ''
+  if (argv.length === 0) return
   writeCommandList(name, argv)
 }
 
@@ -319,12 +458,46 @@ function writeHeaders(name: string, map: Record<string, string>): void {
             </div>
           </FormRow>
 
-          <FormRow vertical :label="t('config.editor.mcp.command')">
+          <FormRow
+            vertical
+            :label="t('config.editor.mcp.command')"
+            :description="t('config.editor.mcp.commandDesc')"
+            :error="executableError(name)"
+          >
+            <input
+              :value="readCommandParts(name).executable"
+              type="text"
+              class="text-input mono mcp-exec-input"
+              spellcheck="false"
+              autocomplete="off"
+              placeholder="npx"
+              @input="updateExecutable(name, ($event.target as HTMLInputElement).value)"
+              @blur="commitExecutable(name, ($event.target as HTMLInputElement).value)"
+            />
+            <div v-if="executableHasSpaces(name)" class="warn-banner" role="alert">
+              <div class="warn-banner-head">
+                <Icon icon="warning-16" class="warn-icon" />
+                <span>{{ t('config.editor.mcp.commandSpacesWarning') }}</span>
+              </div>
+              <DialogButton
+                small
+                :label="t('config.editor.mcp.splitIntoCommandAndArgs')"
+                @click="splitExecutableIntoArgs(name)"
+              />
+            </div>
+          </FormRow>
+
+          <FormRow
+            vertical
+            :label="t('config.editor.mcp.args')"
+            :description="t('config.editor.mcp.argsDesc')"
+          >
             <StringListEditor
+              class="mcp-args-editor"
               monospace
-              :model-value="readCommandList(name)"
-              :placeholder="t('config.editor.mcp.commandPlaceholder')"
-              @update:model-value="writeCommandList(name, $event)"
+              :model-value="readCommandParts(name).args"
+              :placeholder="t('config.editor.mcp.argsPlaceholder')"
+              @update:model-value="writeCommandParts(name, readCommandParts(name).executable, $event)"
             />
           </FormRow>
 
@@ -503,5 +676,31 @@ function writeHeaders(name: string, map: Record<string, string>): void {
 .icon-btn.danger:hover {
   background: var(--surface-hover);
   color: var(--danger-text);
+}
+
+.warn-banner {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-small);
+  background: var(--warning-surface);
+  box-shadow: inset 0 0 0 1px var(--warning-border);
+  color: var(--warning-text);
+  font-size: var(--small-font-size);
+  line-height: 1.4;
+}
+
+.warn-banner-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.warn-icon {
+  flex: none;
+  margin-top: 2px;
 }
 </style>

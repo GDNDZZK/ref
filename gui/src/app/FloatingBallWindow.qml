@@ -24,6 +24,7 @@ Item {
 	property int ballY: 0
 	property int liveRevision: 0
 	property bool confirmCloseShown: false
+	property bool composerDismissed: false
 	property string draggingSessionId: ""
 	readonly property bool reorderingRunning: draggingSessionId !== ""
 	property real attentionScale: 1.0
@@ -56,8 +57,10 @@ Item {
 
 	readonly property ChatSession activeSession: Workspace.current
 	onActiveSessionChanged: {
-		if (activeSession !== null)
+		if (activeSession !== null) {
 			confirmCloseShown = false
+			composerDismissed = false
+		}
 	}
 	onBallSizeChanged: {
 		if (floatingWindow.visible && !resizingPanel)
@@ -225,6 +228,7 @@ Item {
 
 	function openSessionInPanel(sessionId) {
 		confirmCloseShown = false
+		composerDismissed = false
 		if (sessionId !== "")
 			Workspace.openSession(sessionId)
 		expandPanel()
@@ -233,6 +237,7 @@ Item {
 	function expandPanel() {
 		ballMenuWindow.visible = false
 		confirmCloseShown = false
+		composerDismissed = false
 		if (panelExpanded && transitionPhase !== "collapsingOut")
 			return
 		if (transitionPhase === "expandingOut" || transitionPhase === "expandingIn")
@@ -311,6 +316,109 @@ Item {
 		Qt.quit()
 	}
 
+	function itemContainsScenePos(item, scenePos) {
+		if (!item || !item.visible || item.opacity <= 0)
+			return false
+		if (item.width <= 0 || item.height <= 0)
+			return false
+		const p = item.mapFromItem(null, scenePos.x, scenePos.y)
+		return p.x >= 0 && p.y >= 0 && p.x <= item.width && p.y <= item.height
+	}
+
+	function overHeaderInteractive(scenePos) {
+		return itemContainsScenePos(detachButton, scenePos)
+			|| itemContainsScenePos(switcherPill, scenePos)
+			|| itemContainsScenePos(headerActions, scenePos)
+	}
+
+	function isInteractiveOrIgnoredInPane(item, scenePos) {
+		if (!item || !item.visible || item.opacity <= 0)
+			return false
+		const name = item.objectName ?? ""
+		if (name === "composerLoader" || name === "chatScrollBar")
+			return true
+		const typeName = item.toString()
+		if (typeName.startsWith("Composer")
+				|| typeName.startsWith("StatusLine")
+				|| typeName.startsWith("QuestionCard")
+				|| typeName.startsWith("StatusPill")
+				|| typeName.startsWith("Lightbox")
+				|| typeName.startsWith("CompletionPopup")
+				|| typeName.startsWith("TodoList")
+				|| typeName.startsWith("CircleButton")
+				|| typeName.startsWith("TextButton")
+				|| typeName.startsWith("IconButton")
+				|| typeName.startsWith("CopyButton")
+				|| typeName.startsWith("HoverCopyButton")
+				|| typeName.startsWith("PermissionButton")
+				|| typeName.startsWith("CancelButton")
+				|| typeName.startsWith("OlderPill")
+				|| typeName.startsWith("Thumbnail")
+				|| typeName.startsWith("QQuickMouseArea")
+				|| typeName.startsWith("QQuickScrollBar")) {
+			return true
+		}
+		if (item.Accessible && item.Accessible.role === Accessible.Button)
+			return true
+		if (typeName.startsWith("ProseText") || typeName.startsWith("QQuickTextEdit")) {
+			const local = item.mapFromItem(null, scenePos.x, scenePos.y)
+			if (item.hoveredLink && item.hoveredLink !== "")
+				return true
+			if (typeof item.linkAt === "function" && item.linkAt(local.x, local.y) !== "")
+				return true
+			if (item.selectedText && item.selectedText.length > 0)
+				return true
+		}
+		if (item !== sessionPaneLoader.item && !typeName.startsWith("ChatView")) {
+			const res = item.data
+			if (res) {
+				for (let i = 0; i < res.length; ++i) {
+					const childObj = res[i]
+					if (!childObj)
+						continue
+					if (childObj.toString().startsWith("QQuickTapHandler") && childObj.enabled)
+						return true
+				}
+			}
+		}
+		return false
+	}
+
+	function hasInteractivePaneHit(item, scenePos) {
+		if (!item || !item.visible || item.opacity <= 0)
+			return false
+		const inside = itemContainsScenePos(item, scenePos)
+		if (item.clip && !inside)
+			return false
+		if (inside && isInteractiveOrIgnoredInPane(item, scenePos))
+			return true
+		const children = item.children
+		if (children) {
+			for (let i = children.length - 1; i >= 0; --i) {
+				if (hasInteractivePaneHit(children[i], scenePos))
+					return true
+			}
+		}
+		return false
+	}
+
+	function dismissMiniComposer() {
+		if (composerDismissed)
+			return
+		composerDismissed = true
+		if (!activeSession || !activeSession.answerKeysActive)
+			panelRoot.forceActiveFocus()
+	}
+
+	function summonMiniComposer() {
+		composerDismissed = false
+		if (!floatingWindow.active)
+			floatingWindow.requestActivate()
+		Qt.callLater(() => {
+			if (sessionPaneLoader.item && floatingWindow.active && !root.composerDismissed)
+				(sessionPaneLoader.item as SessionPane).focusInput()
+		})
+	}
 	onPanelExpandedChanged: {
 		resizingPanel = false
 		syncingPosition = false
@@ -412,6 +520,7 @@ Item {
 				ballMenuWindow.visible = false
 				root.draggingSessionId = ""
 				root.confirmCloseShown = false
+				root.composerDismissed = false
 				root.resizingPanel = false
 				root.syncingPosition = false
 				root.panelExpanded = false
@@ -463,8 +572,14 @@ Item {
 			}
 		}
 		onActiveChanged: {
-			if (!active && visible)
+			if (!active && visible) {
 				Qt.callLater(root.enforceTopMost)
+			} else if (active && visible && root.panelExpanded && !root.composerDismissed && sessionPaneLoader.item) {
+				Qt.callLater(() => {
+					if (floatingWindow.active && root.panelExpanded && !root.composerDismissed && sessionPaneLoader.item)
+						(sessionPaneLoader.item as SessionPane).focusInput()
+				})
+			}
 		}
 		onVisibilityChanged: nextVisibility => {
 			if (nextVisibility === Window.Maximized || nextVisibility === Window.FullScreen) {
@@ -732,6 +847,8 @@ Item {
 
 					onActiveChanged: {
 						if (active) {
+							if (!root.overHeaderInteractive(centroid.scenePosition))
+								root.dismissMiniComposer()
 							moveSyncGuardTimer.stop()
 							root.settlingGeometry = false
 							if (!root.supportsWindowPosition) {
@@ -772,6 +889,14 @@ Item {
 						floatingWindow.y = placed.y
 						root.screenName = placed.screenName
 						root.syncingPosition = false
+					}
+				}
+
+				TapHandler {
+					acceptedButtons: Qt.LeftButton | Qt.RightButton
+					onTapped: eventPoint => {
+						if (!root.overHeaderInteractive(eventPoint.scenePosition))
+							root.dismissMiniComposer()
 					}
 				}
 
@@ -965,19 +1090,99 @@ Item {
 			}
 
 			Item {
+				id: panelBody
 				anchors { top: confirmCloseBar.bottom; left: parent.left; right: parent.right; bottom: parent.bottom }
 
 				Loader {
-					anchors.fill: parent
+					id: sessionPaneLoader
+					anchors { top: parent.top; left: parent.left; right: parent.right; bottom: miniComposerBar.top }
 					active: Workspace.floatingMode && root.activeSession !== null && root.panelExpanded
 					sourceComponent: SessionPane {
 						session: root.activeSession
 						compact: true
 						keysEnabled: floatingWindow.active
-						composerShown: floatingWindow.active
+						composerShown: floatingWindow.active && !root.composerDismissed
 					}
 				}
 
+				Item {
+					anchors.fill: sessionPaneLoader
+					visible: root.activeSession !== null && root.panelExpanded
+
+					TapHandler {
+						enabled: root.activeSession !== null && floatingWindow.active && !root.composerDismissed
+						acceptedButtons: Qt.LeftButton
+						gesturePolicy: TapHandler.DragThreshold
+						onTapped: eventPoint => {
+							if (sessionPaneLoader.item && !root.hasInteractivePaneHit(sessionPaneLoader.item, eventPoint.scenePosition))
+								root.dismissMiniComposer()
+						}
+					}
+				}
+
+				Item {
+					id: miniComposerBar
+					objectName: "floatingComposerSummonBar"
+					anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+					readonly property bool shown: root.activeSession !== null && root.composerDismissed
+					height: shown ? 40 : 0
+					visible: height > 0
+					clip: true
+					activeFocusOnTab: shown
+
+					Behavior on height { NumberAnimation { duration: Motion.standard; easing.type: Motion.ease } }
+
+					Keys.onReturnPressed: event => {
+						root.summonMiniComposer()
+						event.accepted = true
+					}
+					Keys.onSpacePressed: event => {
+						root.summonMiniComposer()
+						event.accepted = true
+					}
+
+					Rectangle {
+						anchors { left: parent.left; right: parent.right; bottom: parent.bottom; leftMargin: 16; rightMargin: 16; bottomMargin: 8 }
+						height: 30
+						radius: height / 2
+						color: summonHover.hovered ? Theme.surfaceHover : Theme.surface
+						border.color: summonHover.hovered ? Theme.accentText : Theme.border
+
+						Behavior on color { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+						Behavior on border.color { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+
+						Row {
+							anchors.centerIn: parent
+							spacing: 6
+
+							Icon {
+								anchors.verticalCenter: parent.verticalCenter
+								name: "chat"
+								size: 16
+								color: summonHover.hovered ? Theme.text : Theme.textMuted
+							}
+							Text {
+								textFormat: Text.PlainText
+								anchors.verticalCenter: parent.verticalCenter
+								text: qsTr("Show input")
+								color: summonHover.hovered ? Theme.text : Theme.textMuted
+								font.pixelSize: Theme.smallFontSize
+							}
+						}
+
+						HoverHandler {
+							id: summonHover
+							cursorShape: Qt.PointingHandCursor
+						}
+						TapHandler {
+							acceptedButtons: Qt.LeftButton
+							onTapped: root.summonMiniComposer()
+						}
+					}
+					Accessible.role: Accessible.Button
+					Accessible.name: qsTr("Show input")
+					Accessible.onPressAction: root.summonMiniComposer()
+				}
 				ListView {
 					id: sessionListView
 					objectName: "floatingSessionList"
@@ -1074,6 +1279,7 @@ Item {
 						mouse.accepted = true
 						moveSyncGuardTimer.stop()
 						root.settlingGeometry = false
+						root.dismissMiniComposer()
 						root.resizingPanel = true
 						root.syncingPosition = true
 						startCursor = Workspace.floatingBallHelper.cursorPos()

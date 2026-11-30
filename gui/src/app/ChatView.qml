@@ -68,7 +68,7 @@ ListView {
 	signal permissionAnswered(string callId, bool allow, bool always) // from a tool card that asks for permission
 
 	// Where the content ends. The footer sits right after the last row.
-	readonly property real naturalEnd: footerItem ? footerItem.y + Theme.pagePadding : 0
+	readonly property real naturalEnd: footerItem ? footerItem.y + footerItem.height : 0
 	property bool compact: false // narrower cache in a split-view tile
 	readonly property int fullRetainedDistance: 2400 // px above and below the view whose rows stay instantiated
 	readonly property int compactRetainedDistance: 400 // smaller cache in split-view tiles so opening many tiles stays fast
@@ -700,7 +700,15 @@ ListView {
 	// exact end of the rows.
 	footer: Item {
 		width: view.width
-		height: Theme.pagePadding
+		height: (compactionStream.shown ? compactionStream.height + Theme.blockSpacing : 0) + Theme.pagePadding
+
+		CompactionStreamBlock {
+			id: compactionStream
+			x: (parent.width - view.columnWidth) / 2
+			y: Theme.blockSpacing
+			width: view.columnWidth
+			session: view.session
+		}
 	}
 
 	ScrollBar.vertical: ScrollBar {

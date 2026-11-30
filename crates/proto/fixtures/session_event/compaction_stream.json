@@ -1,0 +1,9 @@
+{
+  "type": "compaction_stream",
+  "reset": true,
+  "text_delta": "Goal: fix the parser",
+  "reasoning_delta": "Reviewing recent tool outputs",
+  "model": "anthropic/claude-sonnet-4",
+  "note": "Retrying after rate limit",
+  "done": false
+}

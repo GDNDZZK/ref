@@ -32,6 +32,7 @@ ChatSession::ChatSession(Backend& backend, const refgui::workspace::BackendConfi
 	connect(&m_controller, &refgui::session::SessionController::activelyWorkingChanged, this, &ChatSession::activelyWorkingChanged);
 	connect(&m_controller, &refgui::session::SessionController::infoChanged, this, &ChatSession::titleChanged);
 	connect(&m_controller, &refgui::session::SessionController::infoChanged, this, &ChatSession::infoChanged);
+	connect(&m_controller, &refgui::session::SessionController::compactionStreamChanged, this, &ChatSession::compactionStreamChanged);
 	connect(&m_controller, &refgui::session::SessionController::moreBeforeChanged, this, &ChatSession::moreBeforeChanged);
 	connect(&m_controller, &refgui::session::SessionController::loadingOlderChanged, this, &ChatSession::loadingOlderChanged);
 	connect(&m_controller, &refgui::session::SessionController::errorReported, this, &ChatSession::setFailure);

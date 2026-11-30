@@ -178,14 +178,20 @@ Column {
 		}
 
 		readonly property string pendingRenameTarget: renameInput.text.trim()
+		readonly property bool missingExecutable: effectiveType === "local"
+			&& executableField.text.trim() === ""
+			&& argsEditor.values.length > 0
 		readonly property bool hasValidationError: renameInput.hasError
 			|| timeoutField.hasValidationError
+			|| missingExecutable
 			|| (effectiveType === "local" && envEditor.hasValidationError)
 			|| (effectiveType === "remote" && headersEditor.hasValidationError)
 		readonly property bool hasPendingChanges: (pendingRenameTarget !== "" && pendingRenameTarget !== serverName)
 			|| timeoutField.hasUncommittedEdit
-			|| (effectiveType === "local" && (commandEditor.hasUncommittedEdit || envEditor.hasUncommittedEdit))
+			|| missingExecutable
+			|| (effectiveType === "local" && (pasteField.text.trim() !== "" || argsEditor.hasUncommittedEdit || envEditor.hasUncommittedEdit))
 			|| (effectiveType === "remote" && headersEditor.hasUncommittedEdit)
+		readonly property bool executableHasSpaces: /\s/.test(executableField.text.trim())
 
 		function cardMutate(fn) {
 			cardMutating = true
@@ -197,14 +203,59 @@ Column {
 
 		function readCommandArray() {
 			const raw = section.editor.valueAt(["mcp", serverName, "command"])
-			if (Fields.isArray(raw))
-				return Fields.toArray(raw).map(x => String(x ?? ""))
-			const words = (typeof raw === "string" && raw.trim() !== "")
-				? commandEditor.splitCommandLine(raw.trim())
-				: []
 			const rawArgs = section.editor.valueAt(["mcp", serverName, "args"])
 			const extraArgs = Fields.isArray(rawArgs) ? Fields.toArray(rawArgs).map(x => String(x ?? "")) : []
+			if (Fields.isArray(raw)) {
+				const arr = Fields.toArray(raw).map(x => String(x ?? ""))
+				return arr.length > 0 ? arr : extraArgs
+			}
+			const words = (typeof raw === "string" && raw.trim() !== "")
+				? (argsEditor ? argsEditor.splitCommandLine(raw.trim()) : [])
+				: []
 			return words.concat(extraArgs)
+		}
+
+		function writeCommandParts(executable, argsList) {
+			const cleanArgs = (argsList ?? []).map(x => String(x ?? ""))
+			if (executable.trim() === "" && cleanArgs.length > 0)
+				return
+			const next = (executable === "" && cleanArgs.length === 0)
+				? []
+				: [executable].concat(cleanArgs)
+			cardMutate(() => {
+				section.editor.removeAt(["mcp", serverName, "args"], false)
+				section.editor.setStringListAt(["mcp", serverName, "command"], next, false)
+			})
+		}
+
+		function applyPastedCommand() {
+			const raw = pasteField.text.trim()
+			if (raw === "")
+				return
+			const parts = argsEditor.splitCommandLine(raw)
+			pasteField.text = ""
+			if (parts.length === 0)
+				return
+			const nextExec = parts[0]
+			const nextArgs = parts.slice(1)
+			executableField.text = nextExec
+			argsEditor.resetState()
+			argsEditor.values = nextArgs
+			writeCommandParts(nextExec, nextArgs)
+		}
+
+		function splitExecutableIntoArgs() {
+			const raw = executableField.text.trim()
+			if (raw === "")
+				return
+			const parts = argsEditor.splitCommandLine(raw)
+			if (parts.length === 0)
+				return
+			const nextExec = parts[0]
+			const nextArgs = parts.slice(1).concat(argsEditor.values)
+			executableField.text = nextExec
+			argsEditor.values = nextArgs
+			writeCommandParts(nextExec, nextArgs)
 		}
 
 		function syncCard() {
@@ -214,7 +265,9 @@ Column {
 			const t = section.editor.valueAt(["mcp", serverName, "timeout"])
 			timeoutField.value = typeof t === "number" && Number.isFinite(t) ? t : undefined
 
-			commandEditor.values = readCommandArray()
+			const cmdParts = readCommandArray()
+			executableField.text = cmdParts.length > 0 ? cmdParts[0] : ""
+			argsEditor.values = cmdParts.slice(1)
 
 			const cwdVal = section.editor.valueAt(["mcp", serverName, "cwd"])
 			cwdField.text = typeof cwdVal === "string" ? cwdVal : ""
@@ -259,7 +312,14 @@ Column {
 
 		function commitPending() {
 			if (effectiveType === "local") {
-				if (!commandEditor.commitPending() || !envEditor.commitPending())
+				if (pasteField.text.trim() !== "")
+					applyPastedCommand()
+				const execTrimmed = executableField.text.trim()
+				if (executableField.text !== execTrimmed) {
+					executableField.text = execTrimmed
+					writeCommandParts(execTrimmed, argsEditor.values)
+				}
+				if (!argsEditor.commitPending() || !envEditor.commitPending())
 					return false
 			} else {
 				if (!headersEditor.commitPending())
@@ -271,8 +331,9 @@ Column {
 		}
 
 		function resetCardState() {
+			pasteField.text = ""
 			timeoutField.resetState()
-			commandEditor.resetState()
+			argsEditor.resetState()
 			envEditor.resetState()
 			headersEditor.resetState()
 			syncCard()
@@ -489,25 +550,141 @@ Column {
 				width: parent.width
 				spacing: 4
 
-				FormRow {
-					label: qsTr("Command & arguments")
-					badge: "command"
-					description: qsTr("Executable followed by arguments. Paste a full command and click 'Split command' to tokenize.")
-					stacked: true
-					showDivider: true
+				Column {
+					id: commandGroup
+					objectName: "mcpCommandEditor_" + serverCard.serverName
+					width: parent.width
+					spacing: 4
+					readonly property var values: {
+						void section.editor.revision
+						return serverCard.readCommandArray()
+					}
 
-					StringListEditor {
-						id: commandEditor
-						objectName: "mcpCommandEditor_" + serverCard.serverName
-						width: parent.width
-						monospace: true
-						allowCommandSplit: true
-						placeholderText: qsTr("npx -y @modelcontextprotocol/server-github")
-						emptyText: qsTr("No command configured")
-						onValuesModified: vals => serverCard.cardMutate(() => {
-							section.editor.removeAt(["mcp", serverCard.serverName, "args"], false)
-							section.editor.setStringListAt(["mcp", serverCard.serverName, "command"], vals, false)
-						})
+					FormRow {
+						label: qsTr("Paste full command")
+						description: qsTr("Paste a complete command line and split it into executable and arguments.")
+						stacked: true
+						showDivider: true
+
+						Item {
+							width: parent.width
+							implicitHeight: Math.max(pasteField.implicitHeight, splitPasteBtn.implicitHeight)
+
+							DialogField {
+								id: pasteField
+								objectName: "mcpPasteCommandField_" + serverCard.serverName
+								anchors { left: parent.left; right: splitPasteBtn.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
+								placeholderText: "npx -y @modelcontextprotocol/server-github"
+								inputItem.font.family: Theme.monoFamily
+								inputItem.font.pixelSize: Theme.codeFontSize
+								onAccepted: serverCard.applyPastedCommand()
+							}
+
+							DialogButton {
+								id: splitPasteBtn
+								objectName: "mcpSplitPasteButton_" + serverCard.serverName
+								anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+								text: qsTr("Split command")
+								enabled: pasteField.text.trim() !== ""
+								onClicked: serverCard.applyPastedCommand()
+							}
+						}
+					}
+
+					FormRow {
+						label: qsTr("Command")
+						badge: "command[0]"
+						description: qsTr("Executable or binary name without arguments.")
+						stacked: true
+						showDivider: true
+
+						Column {
+							width: parent.width
+							spacing: 8
+
+							DialogField {
+								id: executableField
+								objectName: "mcpExecutableField_" + serverCard.serverName
+								width: parent.width
+								placeholderText: "npx"
+								errorText: serverCard.missingExecutable ? qsTr("Command is required when arguments are configured.") : ""
+								inputItem.font.family: Theme.monoFamily
+								inputItem.font.pixelSize: Theme.codeFontSize
+								onEdited: {
+									const nextExec = text.trim() === "" ? "" : text
+									serverCard.writeCommandParts(nextExec, argsEditor.values)
+								}
+								onEditingFinished: {
+									const trimmed = text.trim()
+									if (text !== trimmed)
+										text = trimmed
+									serverCard.writeCommandParts(trimmed, argsEditor.values)
+								}
+							}
+
+							Rectangle {
+								id: spaceWarningBanner
+								objectName: "mcpCommandSpaceWarning_" + serverCard.serverName
+								visible: serverCard.executableHasSpaces
+								width: parent.width
+								implicitHeight: spaceWarnCol.implicitHeight + 16
+								radius: Theme.radiusSmall + 2
+								color: Theme.warningSurface
+								border.color: Theme.warningBorder
+
+								Column {
+									id: spaceWarnCol
+									anchors { left: parent.left; right: parent.right; top: parent.top; leftMargin: 10; rightMargin: 10; topMargin: 8 }
+									spacing: 8
+									Row {
+										width: parent.width
+										spacing: 8
+										Icon {
+											name: "warning"
+											size: 16
+											color: Theme.warningText
+											anchors.verticalCenter: parent.verticalCenter
+										}
+										Text {
+											textFormat: Text.PlainText
+											width: parent.width - 24
+											text: qsTr("Command contains spaces. If you pasted arguments together with the executable, split them so it can launch properly.")
+											color: Theme.warningText
+											font.pixelSize: Theme.smallFontSize
+											wrapMode: Text.Wrap
+										}
+									}
+									DialogButton {
+										objectName: "mcpSplitExecutableButton_" + serverCard.serverName
+										small: true
+										text: qsTr("Split into command & arguments")
+										onClicked: serverCard.splitExecutableIntoArgs()
+									}
+								}
+							}
+						}
+					}
+
+					FormRow {
+						label: qsTr("Arguments")
+						badge: "args"
+						description: qsTr("Command-line arguments passed after the executable, one per item.")
+						stacked: true
+						showDivider: true
+
+						StringListEditor {
+							id: argsEditor
+							objectName: "mcpArgsEditor_" + serverCard.serverName
+							width: parent.width
+							monospace: true
+							allowCommandSplit: false
+							placeholderText: "-y"
+							emptyText: qsTr("No arguments")
+							onValuesModified: vals => serverCard.writeCommandParts(
+								executableField.text.trim() === "" ? "" : executableField.text,
+								vals
+							)
+						}
 					}
 				}
 

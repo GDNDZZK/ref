@@ -448,16 +448,18 @@ Window {
 
 					readonly property int capsuleSideClear: 8
 					readonly property int sidebarOpenClear: 12
-					readonly property int capsuleMinWidth: 96
+					readonly property int capsuleMinWidth: 44
 					readonly property int capsulePadding: 6
 					readonly property int capsuleRowSpacing: 2
 					readonly property int capsuleZ: 5
 					readonly property int topLeftButtonCount: 2
-					readonly property int topRightGapCount: 4
+					readonly property int topRightGapCount: 3
 					readonly property int maxCreatorPillWidth: 150
 					readonly property int filterMenuButtonSize: 28
 					readonly property int filterIconSize: 16
 					readonly property int filterMenuGap: 6
+					readonly property int compactLabelGap: 4
+					readonly property int compactLabelPadRight: 8
 					readonly property real leftClear: sidebar.width === 0
 						? ((window.isMac ? window.macTrafficLightInset : Theme.windowButtonMargin) + topLeftButtonCount * Theme.buttonHeight + Theme.windowButtonGap + capsuleSideClear)
 						: sidebarOpenClear
@@ -465,12 +467,39 @@ Window {
 						+ themeToggle.width + notifyButton.width + floatButton.width + splitButton.width
 						+ topRightGapCount * Theme.windowButtonGap + Theme.windowButtonMargin + capsuleSideClear
 					readonly property real maxWidth: Math.max(0, area.width - leftClear - rightClear)
+					readonly property string activeFilterText: Workspace.splitFilter === "all"
+						? qsTr("All")
+						: (Workspace.splitFilter === "user"
+							? qsTr("User-created")
+							: qsTr("By %1").arg(Workspace.splitFilterLabel))
+					readonly property real fullNeededWidth: splitFilterRow.implicitWidth + capsulePadding
+					readonly property bool compactMode: maxWidth < fullNeededWidth
+					readonly property real compactIconWidth: filterMenuButtonSize + capsulePadding
+					readonly property real compactLabelNeededWidth: compactIconWidth + compactLabelGap + Math.ceil(compactLabelMetrics.width) + compactLabelPadRight
+					readonly property bool compactShowLabel: compactMode && maxWidth >= compactLabelNeededWidth
+					readonly property real capsuleWidth: compactMode
+						? (compactShowLabel ? compactLabelNeededWidth : compactIconWidth)
+						: fullNeededWidth
+					readonly property real centeredX: (area.width - capsuleWidth) / 2
 					readonly property bool shown: Workspace.splitView && !window.zoomed && maxWidth >= capsuleMinWidth
 
-					anchors.horizontalCenter: parent.horizontalCenter
+					function openSplitFilterMenu(anchorItem) {
+						const creators = Workspace.splitCreators
+						const items = [
+							{text: qsTr("All"), action: "all", checked: Workspace.splitFilter === "all"},
+							{text: qsTr("User-created"), action: "user", checked: Workspace.splitFilter === "user"}
+						]
+						for (let i = 0; i < creators.length; ++i)
+							items.push({text: qsTr("By %1").arg(creators[i].name), action: creators[i].id, checked: Workspace.splitFilter === creators[i].id})
+						splitFilterMenu.entries = items
+						const pos = splitFilterCapsule.mapFromItem(anchorItem, 0, anchorItem.height + splitFilterCapsule.filterMenuGap)
+						splitFilterMenu.openAt(pos)
+					}
+
+					x: Math.max(leftClear, Math.min(centeredX, area.width - rightClear - capsuleWidth))
 					y: window.topButtonY
 					z: capsuleZ
-					width: Math.min(splitFilterRow.implicitWidth + capsulePadding, maxWidth)
+					width: capsuleWidth
 					height: Theme.buttonHeight
 					radius: height / 2
 					color: Theme.surface
@@ -482,10 +511,17 @@ Window {
 
 					Behavior on opacity { NumberAnimation { duration: Motion.standard; easing.type: Motion.ease } }
 
+					TextMetrics {
+						id: compactLabelMetrics
+						font.pixelSize: Theme.smallFontSize
+						text: splitFilterCapsule.activeFilterText
+					}
+
 					Row {
 						id: splitFilterRow
 						anchors.centerIn: parent
 						spacing: splitFilterCapsule.capsuleRowSpacing
+						visible: !splitFilterCapsule.compactMode
 
 						FilterPill {
 							id: filterAllPill
@@ -494,7 +530,6 @@ Window {
 							active: Workspace.splitFilter === "all"
 							onActivated: Workspace.setSplitFilter("all")
 						}
-
 						FilterPill {
 							id: filterUserPill
 							objectName: "splitFilterUser"
@@ -502,7 +537,6 @@ Window {
 							active: Workspace.splitFilter === "user"
 							onActivated: Workspace.setSplitFilter("user")
 						}
-
 						FilterPill {
 							id: filterCreatorPill
 							objectName: "splitFilterCreator"
@@ -513,7 +547,6 @@ Window {
 							tooltipText: qsTr("Clear creator filter")
 							onActivated: Workspace.setSplitFilter("all")
 						}
-
 						Item {
 							id: filterMoreButton
 							objectName: "splitFilterMenuButton"
@@ -535,30 +568,66 @@ Window {
 							}
 							HoverHandler { id: filterMoreHover; cursorShape: Qt.PointingHandCursor }
 							TapHandler {
-								onTapped: {
-									const creators = Workspace.splitCreators
-									const items = [
-										{text: qsTr("All"), action: "all"},
-										{text: qsTr("User-created"), action: "user"}
-									]
-									for (let i = 0; i < creators.length; ++i)
-										items.push({text: qsTr("By %1").arg(creators[i].name), action: creators[i].id})
-									splitFilterMenu.entries = items
-									splitFilterMenu.openAt(Qt.point(0, filterMoreButton.height + splitFilterCapsule.filterMenuGap))
-								}
+								onTapped: splitFilterCapsule.openSplitFilterMenu(filterMoreButton)
 							}
 							PlainToolTip {
 								visible: filterMoreHover.hovered
 								text: qsTr("Filter by creator")
 							}
-							ContextMenu {
-								id: splitFilterMenu
-								onTriggered: index => {
-									const entry = splitFilterMenu.entries[index]
-									if (entry)
-										Workspace.setSplitFilter(entry.action)
-								}
+						}
+					}
+
+					Item {
+						id: compactFilterButton
+						objectName: "splitFilterCompactButton"
+						anchors.fill: parent
+						anchors.margins: splitFilterCapsule.capsulePadding / 2
+						visible: splitFilterCapsule.compactMode
+
+						Rectangle {
+							anchors.fill: parent
+							radius: height / 2
+							color: compactFilterHover.hovered ? Theme.surfaceHover : "transparent"
+							Behavior on color { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+						}
+						Row {
+							anchors.centerIn: parent
+							spacing: splitFilterCapsule.compactLabelGap
+							Icon {
+								anchors.verticalCenter: parent.verticalCenter
+								name: "filter"
+								size: splitFilterCapsule.filterIconSize
+								color: Workspace.splitFilter !== "all"
+									? Theme.accentText
+									: (compactFilterHover.hovered ? Theme.text : Theme.textMuted)
 							}
+							Text {
+								textFormat: Text.PlainText
+								anchors.verticalCenter: parent.verticalCenter
+								visible: splitFilterCapsule.compactShowLabel
+								text: splitFilterCapsule.activeFilterText
+								color: Workspace.splitFilter !== "all" || compactFilterHover.hovered ? Theme.text : Theme.textMuted
+								font.pixelSize: Theme.smallFontSize
+							}
+						}
+						HoverHandler { id: compactFilterHover; cursorShape: Qt.PointingHandCursor }
+						TapHandler {
+							onTapped: splitFilterCapsule.openSplitFilterMenu(compactFilterButton)
+						}
+						PlainToolTip {
+							visible: compactFilterHover.hovered
+							text: splitFilterCapsule.compactShowLabel
+								? qsTr("Filter split tiles")
+								: qsTr("Filter split tiles: %1").arg(splitFilterCapsule.activeFilterText)
+						}
+					}
+
+					ContextMenu {
+						id: splitFilterMenu
+						onTriggered: index => {
+							const entry = splitFilterMenu.entries[index]
+							if (entry)
+								Workspace.setSplitFilter(entry.action)
 						}
 					}
 				}
@@ -691,7 +760,7 @@ Window {
 			topMargin: window.topButtonY
 			rightMargin: Theme.windowButtonGap
 		}
-		iconName: "restore"
+		iconName: "tile-collapse"
 		opacity: window.zoomed ? 1 : 0
 		visible: opacity > 0
 		enabled: !dialogs.open

@@ -797,23 +797,7 @@ fn tail_rows(view: &SessionView, env: &Env<'_>, w: usize) -> Vec<Row> {
             ));
         }
     }
-    if let SessionStatus::Compacting = view.info.status {
-        rows.push(Row::blank());
-        let mut spans = vec![
-            Span::raw("  "),
-            Span::styled(
-                format!("{} ", theme::spinner(env.tick)),
-                theme::fg(theme::ACCENT),
-            ),
-        ];
-        spans.extend(message::shimmer(
-            "Compacting context…",
-            env.tick,
-            theme::MUTED,
-            theme::ACCENT,
-        ));
-        rows.push(Row::new(Line::from(spans)).decor());
-    }
+    rows.extend(compaction_stream_rows(view, env, w, None));
     if let Some(e) = &view.error
         && !view
             .last_message()
@@ -833,6 +817,95 @@ fn tail_rows(view: &SessionView, env: &Env<'_>, w: usize) -> Vec<Row> {
         rows.extend(queued_rows(view, w));
     }
     rows.push(Row::blank().decor());
+    rows
+}
+
+const COMPACTION_TILE_MAX_ROWS: usize = 16;
+fn tail_source_lines(s: &str, max_lines: Option<usize>) -> &str {
+    let Some(limit) = max_lines else {
+        return s;
+    };
+    let keep = if s.ends_with('\n') { limit + 1 } else { limit };
+    let mut seen = 0usize;
+    for (idx, _) in s.rmatch_indices('\n') {
+        seen += 1;
+        if seen >= keep {
+            return &s[idx + 1..];
+        }
+    }
+    s
+}
+
+fn compaction_stream_rows(
+    view: &SessionView,
+    env: &Env<'_>,
+    w: usize,
+    max_body_rows: Option<usize>,
+) -> Vec<Row> {
+    if !matches!(view.info.status, SessionStatus::Compacting) && !view.compaction_stream.active {
+        return Vec::new();
+    }
+    let mut rows = vec![Row::blank()];
+    let mut spans = vec![Span::raw("  ")];
+    if matches!(view.info.status, SessionStatus::Compacting) {
+        spans.push(Span::styled(
+            format!("{} ", theme::spinner(env.tick)),
+            theme::fg(theme::ACCENT),
+        ));
+        spans.extend(message::shimmer(
+            "Compacting context…",
+            env.tick,
+            theme::MUTED,
+            theme::ACCENT,
+        ));
+    } else {
+        spans.push(Span::styled(
+            "▾ Compaction stream",
+            theme::fg(theme::WARNING),
+        ));
+    }
+    if let Some(model) = &view.compaction_stream.model {
+        spans.push(Span::styled(format!("  · {model}"), theme::fg(theme::DIM)));
+    }
+    rows.push(Row::new(Line::from(spans)).decor());
+    if !matches!(view.info.status, SessionStatus::Retrying { .. })
+        && let Some(note) = &view.compaction_stream.note
+    {
+        rows.extend(message::bar_rows(
+            &text::one_line(note),
+            theme::muted(),
+            theme::ACCENT,
+            w.saturating_sub(4),
+            2,
+        ));
+    }
+    let mut body = Vec::new();
+    if !view.compaction_stream.reasoning.is_empty() {
+        let st = theme::muted().add_modifier(Modifier::ITALIC);
+        let src = tail_source_lines(&view.compaction_stream.reasoning, max_body_rows);
+        for r in super::markdown::render(src, w.saturating_sub(4), st) {
+            body.push(r.indent(vec![
+                Span::raw("  "),
+                Span::styled("│ ", theme::fg(theme::BORDER)),
+            ]));
+        }
+    }
+    if !view.compaction_stream.text.is_empty() {
+        let src = tail_source_lines(&view.compaction_stream.text, max_body_rows);
+        for r in super::markdown::render(src, w.saturating_sub(4), theme::text()) {
+            body.push(r.indent(vec![
+                Span::raw("  "),
+                Span::styled("│ ", theme::fg(theme::ACCENT)),
+            ]));
+        }
+    }
+    if let Some(limit) = max_body_rows
+        && body.len() > limit
+    {
+        let drop_n = body.len() - limit;
+        body.drain(..drop_n);
+    }
+    rows.extend(body);
     rows
 }
 
@@ -1137,14 +1210,13 @@ pub fn draw_tile(buf: &mut Buffer, area: Rect, bar_x: u16, view: &mut SessionVie
         return;
     }
     let cw = area.width as usize;
-    // Queued prompts under the transcript (no trailing blank: tiles are small).
-    view.chat.tail = if view.queued.is_empty() {
-        Vec::new()
-    } else {
-        std::iter::once(Row::blank())
-            .chain(queued_rows(view, cw))
-            .collect()
-    };
+    // Compaction stream and queued prompts under the transcript (no trailing blank: tiles are small).
+    let mut tail = compaction_stream_rows(view, env, cw, Some(COMPACTION_TILE_MAX_ROWS));
+    if !view.queued.is_empty() {
+        tail.push(Row::blank());
+        tail.extend(queued_rows(view, cw));
+    }
+    view.chat.tail = tail;
     if view.chat.follow && !view.is_window_unlimited() && view.slots.len() > view.tail_keep() {
         let keep = view.tail_keep();
         view.trim_to_tail(keep);

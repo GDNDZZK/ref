@@ -36,6 +36,7 @@ const SESSION_EVENT_TYPES = {
   question_resolved: 0,
   queue: 0,
   error: 0,
+  compaction_stream: 0,
   closed: 0,
 } satisfies Record<SessionEvent['type'], 0>
 

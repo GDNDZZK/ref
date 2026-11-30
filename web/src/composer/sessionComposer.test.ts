@@ -12,6 +12,7 @@ const COMMANDS: SlashCommand[] = [
   { name: 'rename', aliases: [], title: 'Rename', requiresArgs: true, custom: false },
   { name: 'sessions', aliases: [], title: 'Sessions', requiresArgs: false, custom: false },
   { name: 'review', aliases: [], title: 'Review', requiresArgs: false, custom: true },
+  { name: 'test', aliases: [], title: 'Test', requiresArgs: false, custom: true },
 ]
 
 function setup(options: { busy?: boolean; delayed?: boolean } = {}) {
@@ -115,14 +116,84 @@ describe('submit', () => {
     expect(composer.draft.text).toBe('')
   })
 
-  it('expands a custom command and sends the result', async () => {
+  it('sends literal /review without completion as plain text instead of expanding it', async () => {
     const { composer, api } = setup()
+    type(composer, '/review')
+    expect(composer.draft.commandSpans).toEqual([])
+    await composer.submit()
+    expect(api.expandCommand).not.toHaveBeenCalled()
+    expect(api.prompt).toHaveBeenCalledWith('s1', '/review', [])
+
     type(composer, '/review the diff')
     await composer.submit()
-    expect(api.expandCommand).toHaveBeenCalledWith('review', 'the diff', '/work')
-    expect(api.prompt).toHaveBeenCalledWith('s1', 'expanded text', [])
+    expect(api.expandCommand).not.toHaveBeenCalled()
+    expect(api.prompt).toHaveBeenCalledWith('s1', '/review the diff', [])
   })
 
+  it('expands a bound leading custom command with trailing args and attached images', async () => {
+    const { composer, api } = setup()
+    type(composer, '/rev')
+    composer.acceptCompletion(false)
+    expect(composer.draft.text).toBe('/review')
+    expect(composer.draft.commandSpans).toEqual([{ start: 0, end: 7, name: 'review' }])
+    composer.input('/review the diff [Image 1] ', '/review the diff [Image 1] '.length)
+    composer.draft.attachments = [
+      { token: '[Image 1]', image: { mime: 'image/png', data: 'AAA' }, name: 'shot.png' },
+    ]
+    await composer.submit()
+    expect(api.expandCommand).toHaveBeenCalledWith('review', 'the diff [Image 1]', '/work')
+    expect(api.prompt).toHaveBeenCalledWith('s1', 'expanded text', [{ mime: 'image/png', data: 'AAA' }])
+    expect(composer.draft.commandSpans).toEqual([])
+  })
+
+  it('expands mid-text and multiple bound custom commands while keeping surrounding text, literal /review, and images', async () => {
+    const { composer, api } = setup()
+    api.expandCommand.mockImplementation(async (name) => (name === 'review' ? 'REVIEW_OUT' : 'TEST_OUT'))
+    composer.input('please /rev and /te plus literal /review [Image 1]', 11)
+    composer.acceptCompletion(false)
+    expect(composer.draft.text).toBe('please /review and /te plus literal /review [Image 1]')
+    composer.input(composer.draft.text, 22)
+    composer.acceptCompletion(false)
+    expect(composer.draft.text).toBe('please /review and /test plus literal /review [Image 1]')
+    expect(composer.draft.commandSpans).toEqual([
+      { start: 7, end: 14, name: 'review' },
+      { start: 19, end: 24, name: 'test' },
+    ])
+    composer.draft.attachments = [
+      { token: '[Image 1]', image: { mime: 'image/png', data: 'BBB' }, name: undefined },
+    ]
+    await composer.submit()
+    expect(api.expandCommand).toHaveBeenNthCalledWith(1, 'review', '', '/work')
+    expect(api.expandCommand).toHaveBeenNthCalledWith(2, 'test', '', '/work')
+    expect(api.prompt).toHaveBeenCalledWith(
+      's1',
+      'please REVIEW_OUT and TEST_OUT plus literal /review [Image 1]',
+      [{ mime: 'image/png', data: 'BBB' }],
+    )
+  })
+
+  it('restores text, images, and commandSpans when expandCommand fails', async () => {
+    const { composer, api, host } = setup()
+    const err = new Error('expand failed')
+    api.expandCommand.mockResolvedValueOnce('FIRST').mockRejectedValueOnce(err)
+    composer.input('a /rev b /te', 6)
+    composer.acceptCompletion(false)
+    composer.input(composer.draft.text, 15)
+    composer.acceptCompletion(false)
+    composer.draft.text += ' [Image 1]'
+    composer.draft.attachments = [
+      { token: '[Image 1]', image: { mime: 'image/png', data: 'CCC' }, name: 'c.png' },
+    ]
+    await composer.submit()
+    expect(host.reportError).toHaveBeenCalledWith(err)
+    expect(api.prompt).not.toHaveBeenCalled()
+    expect(composer.draft.text).toBe('a /review b /test [Image 1]')
+    expect(composer.draft.attachments).toHaveLength(1)
+    expect(composer.draft.commandSpans).toEqual([
+      { start: 2, end: 9, name: 'review' },
+      { start: 12, end: 17, name: 'test' },
+    ])
+  })
   it('warns instead of sending when a custom command expands to nothing', async () => {
     const { composer, api, toasts } = setup()
     api.expandCommand.mockResolvedValueOnce(' ')

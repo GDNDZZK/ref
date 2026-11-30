@@ -81,7 +81,7 @@ export function registerBuiltinCommands(): void {
   const layout = useLayoutStore()
   const mcp = useMcpStore()
 
-  const canZoomTile = () => !layout.narrow && workspace.mode === 'split' && workspace.focusedId !== undefined
+  const canZoomTile = () => workspace.mode === 'split' && workspace.focusedId !== undefined
 
   const builtin: Command[] = [
     define({
@@ -287,7 +287,6 @@ export function registerBuiltinCommands(): void {
       aliases: ['split'],
       group: 'view',
       shortcut: altKey('W'),
-      enabled: () => !layout.narrow,
       run: () => workspace.toggleSplit(),
     }),
     define({

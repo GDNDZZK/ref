@@ -320,3 +320,30 @@ fn retry_now_and_stash_defaults_roundtrip() {
         other => panic!("not add_to_group: {other:?}"),
     }
 }
+
+#[test]
+fn compaction_stream_defaults_and_roundtrip() {
+    let minimal: SessionEvent = serde_json::from_value(json!({
+        "type": "compaction_stream",
+        "text_delta": "hello"
+    }))
+    .unwrap();
+    match minimal {
+        SessionEvent::CompactionStream {
+            reset,
+            text_delta,
+            reasoning_delta,
+            model,
+            note,
+            done,
+        } => {
+            assert!(!reset);
+            assert_eq!(text_delta, "hello");
+            assert_eq!(reasoning_delta, "");
+            assert_eq!(model, None);
+            assert_eq!(note, None);
+            assert!(!done);
+        }
+        other => panic!("not compaction_stream: {other:?}"),
+    }
+}

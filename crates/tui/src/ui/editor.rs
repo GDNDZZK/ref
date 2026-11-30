@@ -40,12 +40,20 @@ pub struct Attachment {
     pub name: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandSpan {
+    pub start: usize,
+    pub end: usize,
+    pub name: String,
+}
+
 #[derive(Debug, Clone)]
 struct Snapshot {
     text: String,
     cursor: usize,
     pastes: Arc<Vec<Paste>>,
     images: Arc<Vec<Attachment>>,
+    commands: Arc<Vec<CommandSpan>>,
     paste_seq: usize,
     image_seq: usize,
 }
@@ -78,6 +86,7 @@ pub struct Editor {
     pub anchor: Option<usize>,
     pastes: Vec<Paste>,
     pub images: Vec<Attachment>,
+    pub commands: Vec<CommandSpan>,
     paste_seq: usize,
     image_seq: usize,
     /// Preferred visual column for up/down.
@@ -110,6 +119,7 @@ pub struct VRow {
 pub struct Submit {
     pub text: String,
     pub images: Vec<(ImageData, Option<String>)>,
+    pub commands: Vec<CommandSpan>,
 }
 
 impl Editor {
@@ -123,6 +133,7 @@ impl Editor {
             && s.image_seq == self.image_seq
             && pastes_eq(&s.pastes, &self.pastes)
             && images_eq(&s.images, &self.images)
+            && s.commands.as_slice() == self.commands.as_slice()
     }
 
     fn capture_snapshot(&self) -> Snapshot {
@@ -138,11 +149,18 @@ impl Editor {
             .filter(|s| images_eq(&s.images, &self.images))
             .map(|s| Arc::clone(&s.images))
             .unwrap_or_else(|| Arc::new(self.images.clone()));
+        let commands = self
+            .undo
+            .last()
+            .filter(|s| s.commands.as_slice() == self.commands.as_slice())
+            .map(|s| Arc::clone(&s.commands))
+            .unwrap_or_else(|| Arc::new(self.commands.clone()));
         Snapshot {
             text: self.text.clone(),
             cursor: self.cursor,
             pastes,
             images,
+            commands,
             paste_seq: self.paste_seq,
             image_seq: self.image_seq,
         }
@@ -182,6 +200,14 @@ impl Editor {
             Arc::new(prev)
         };
 
+        let commands = if snap.commands.as_slice() == self.commands.as_slice() {
+            Arc::clone(&snap.commands)
+        } else {
+            let prev = std::mem::take(&mut self.commands);
+            self.commands = Arc::try_unwrap(snap.commands).unwrap_or_else(|a| (*a).clone());
+            Arc::new(prev)
+        };
+
         self.cursor = snap.cursor.min(self.text.len());
         self.anchor = None;
         self.pref_col = None;
@@ -192,6 +218,7 @@ impl Editor {
             cursor,
             pastes,
             images,
+            commands,
             paste_seq,
             image_seq,
         }
@@ -218,6 +245,7 @@ impl Editor {
         self.anchor = None;
         self.pref_col = None;
         self.hscroll = 0;
+        self.commands.clear();
         self.gc_tokens();
         self.coalescing = false;
     }
@@ -228,6 +256,7 @@ impl Editor {
         self.anchor = None;
         self.pastes.clear();
         self.images.clear();
+        self.commands.clear();
         self.paste_seq = 0;
         self.image_seq = 0;
         self.pref_col = None;
@@ -266,7 +295,7 @@ impl Editor {
 
     fn delete_selection_raw(&mut self) -> bool {
         if let Some((a, b)) = self.selection() {
-            self.text.replace_range(a..b, "");
+            self.replace_text_range(a, b, "");
             self.cursor = a;
             self.anchor = None;
             self.gc_tokens();
@@ -312,9 +341,14 @@ impl Editor {
     fn insert_raw(&mut self, s: &str) {
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
         let s = expand_tabs(&s);
-        self.text.insert_str(self.cursor, &s);
+        self.replace_text_range(self.cursor, self.cursor, &s);
         self.cursor += s.len();
         self.pref_col = None;
+    }
+
+    fn replace_text_range(&mut self, start: usize, end: usize, rep: &str) {
+        self.text.replace_range(start..end, rep);
+        adjust_command_spans(&mut self.commands, start, end, rep.len());
     }
 
     /// Snapshot unless continuing an active single-character typing run.
@@ -344,8 +378,11 @@ impl Editor {
             .unwrap_or(i)
     }
 
-    /// Token (paste / image) ending exactly at `i` or containing it.
+    /// Token (paste / image / command) ending exactly at `i` or containing it.
     fn token_around(&self, i: usize) -> Option<(usize, usize)> {
+        if let Some(c) = self.commands.iter().find(|c| i > c.start && i <= c.end) {
+            return Some((c.start, c.end));
+        }
         let toks = self
             .pastes
             .iter()
@@ -410,7 +447,7 @@ impl Editor {
         let (s, e) = self
             .token_around(self.cursor)
             .unwrap_or((self.prev_boundary(self.cursor), self.cursor));
-        self.text.replace_range(s..e, "");
+        self.replace_text_range(s, e, "");
         self.cursor = s;
         self.pref_col = None;
         self.gc_tokens();
@@ -430,7 +467,7 @@ impl Editor {
             .token_around(n)
             .filter(|(s, _)| *s >= self.cursor)
             .unwrap_or((self.cursor, n));
-        self.text.replace_range(s..e, "");
+        self.replace_text_range(s, e, "");
         self.gc_tokens();
     }
 
@@ -504,7 +541,7 @@ impl Editor {
         let p = self.word_left_pos();
         if p < self.cursor {
             self.snapshot();
-            self.text.replace_range(p..self.cursor, "");
+            self.replace_text_range(p, self.cursor, "");
             self.cursor = p;
             self.gc_tokens();
         }
@@ -518,7 +555,7 @@ impl Editor {
         let p = self.word_right_pos();
         if p > self.cursor {
             self.snapshot();
-            self.text.replace_range(self.cursor..p, "");
+            self.replace_text_range(self.cursor, p, "");
             self.gc_tokens();
         }
     }
@@ -543,7 +580,7 @@ impl Editor {
         let s = if s == self.cursor && s > 0 { s - 1 } else { s };
         if s < self.cursor {
             self.snapshot();
-            self.text.replace_range(s..self.cursor, "");
+            self.replace_text_range(s, self.cursor, "");
             self.cursor = s;
             self.anchor = None;
             self.gc_tokens();
@@ -560,7 +597,7 @@ impl Editor {
         };
         if e > self.cursor {
             self.snapshot();
-            self.text.replace_range(self.cursor..e, "");
+            self.replace_text_range(self.cursor, e, "");
             self.anchor = None;
             self.gc_tokens();
         }
@@ -774,6 +811,8 @@ impl Editor {
             self.images.push(Attachment { token, image, name });
         }
         let keep = self.text.trim_end();
+        let keep_len = keep.len();
+        self.commands.retain(|c| c.end <= keep_len);
         self.text = if keep.is_empty() {
             restored
         } else {
@@ -793,6 +832,13 @@ impl Editor {
         let t = &self.text;
         self.pastes.retain(|p| t.contains(&p.token));
         self.images.retain(|a| t.contains(&a.token));
+        self.commands.retain(|c| {
+            c.start < c.end
+                && c.end <= t.len()
+                && t.is_char_boundary(c.start)
+                && t.is_char_boundary(c.end)
+                && t[c.start..c.end].starts_with('/')
+        });
         if self.pastes.is_empty() {
             self.paste_seq = 0;
         }
@@ -805,13 +851,19 @@ impl Editor {
         }
     }
 
-    /// Final text (paste tokens expanded) and images (in token order). Image tokens stay in the
-    /// text so the model can refer to them.
+    /// Final text (paste tokens expanded), images (in token order), and bound command spans.
+    /// Image tokens stay in the text so the model can refer to them.
     pub fn submit(&mut self) -> Submit {
         let mut text = self.text.clone();
+        let mut commands = self.commands.clone();
         for p in &self.pastes {
-            text = text.replacen(&p.token, &p.text, 1);
+            if let Some(pos) = text.find(&p.token) {
+                let end = pos + p.token.len();
+                text.replace_range(pos..end, &p.text);
+                adjust_command_spans(&mut commands, pos, end, p.text.len());
+            }
         }
+        commands.sort_by_key(|c| c.start);
         let images = self
             .images
             .iter()
@@ -821,12 +873,16 @@ impl Editor {
         self.reset_fields();
         self.undo.clear();
         self.redo.clear();
-        Submit { text, images }
+        Submit {
+            text,
+            images,
+            commands,
+        }
     }
 
     /// Ranges of tokens in the text (for highlighting).
-    fn token_ranges(&self) -> Vec<(usize, usize)> {
-        let mut out = Vec::new();
+    pub(crate) fn token_ranges(&self) -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = self.commands.iter().map(|c| (c.start, c.end)).collect();
         for t in self
             .pastes
             .iter()
@@ -1217,9 +1273,45 @@ impl Editor {
         if start > self.cursor {
             return;
         }
+        self.replace_range(start, self.cursor, s);
+    }
+
+    fn floor_char_boundary(&self, idx: usize) -> usize {
+        let mut i = idx.min(self.text.len());
+        while i > 0 && !self.text.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    }
+
+    /// Replace `[start, end)` with `s`.
+    pub fn replace_range(&mut self, start: usize, end: usize, s: &str) {
+        let start = self.floor_char_boundary(start);
+        let end = self.floor_char_boundary(end).max(start);
         self.snapshot();
-        self.text.replace_range(start..self.cursor, s);
+        self.replace_text_range(start, end, s);
         self.cursor = start + s.len();
+        self.anchor = None;
+        self.pref_col = None;
+        self.gc_tokens();
+        self.coalescing = false;
+    }
+
+    /// Replaces `[start, end)` with `/name` and records it as a bound `CommandSpan`.
+    pub fn insert_command_token(&mut self, start: usize, end: usize, name: &str) {
+        let start = self.floor_char_boundary(start);
+        let end = self.floor_char_boundary(end).max(start);
+        let token = format!("/{name}");
+        self.snapshot();
+        self.replace_text_range(start, end, &token);
+        let tok_end = start + token.len();
+        self.commands.push(CommandSpan {
+            start,
+            end: tok_end,
+            name: name.to_string(),
+        });
+        self.commands.sort_by_key(|c| c.start);
+        self.cursor = tok_end;
         self.anchor = None;
         self.pref_col = None;
         self.gc_tokens();
@@ -1416,6 +1508,19 @@ fn image_token_numbers(text: &str) -> Vec<usize> {
         }
     }
     out
+}
+
+fn adjust_command_spans(spans: &mut Vec<CommandSpan>, start: usize, end: usize, rep_len: usize) {
+    let delta = rep_len as isize - (end - start) as isize;
+    spans.retain_mut(|c| {
+        if end <= c.start {
+            c.start = (c.start as isize + delta) as usize;
+            c.end = (c.end as isize + delta) as usize;
+            true
+        } else {
+            start >= c.end
+        }
+    });
 }
 
 fn is_coalescable_insert(s: &str) -> bool {
@@ -1982,5 +2087,122 @@ mod tests {
         assert_eq!(e.images.len(), 1);
         assert_eq!(e.images[0].token, "[Image 2]");
         assert_eq!(e.image_seq, 2);
+    }
+
+    #[test]
+    fn command_span_atomic_edit_snapping_and_offset_tracking() {
+        let mut e = Editor::default();
+        e.insert("please /rev and /dep");
+        // Bind second token first, then first token.
+        e.insert_command_token(16, 20, "deploy");
+        assert_eq!(e.text, "please /rev and /deploy");
+        assert_eq!(
+            e.commands,
+            vec![CommandSpan {
+                start: 16,
+                end: 23,
+                name: "deploy".into(),
+            }]
+        );
+        e.insert_command_token(7, 11, "review");
+        assert_eq!(e.text, "please /review and /deploy");
+        assert_eq!(
+            e.commands,
+            vec![
+                CommandSpan {
+                    start: 7,
+                    end: 14,
+                    name: "review".into(),
+                },
+                CommandSpan {
+                    start: 19,
+                    end: 26,
+                    name: "deploy".into(),
+                },
+            ]
+        );
+        assert!(e.token_ranges().contains(&(7, 14)));
+        assert!(e.token_ranges().contains(&(19, 26)));
+
+        // Cursor snapping with Left/Right/mouse_down/word_left/word_right.
+        e.cursor = 14;
+        e.left();
+        assert_eq!(e.cursor, 7);
+        e.right();
+        assert_eq!(e.cursor, 14);
+        e.mouse_down(9, 1);
+        assert_eq!(e.cursor, 7);
+        e.mouse_down(12, 1);
+        assert_eq!(e.cursor, 14);
+        e.cursor = e.text.len();
+        while e.cursor > 0 {
+            e.word_left();
+            assert!(e.cursor <= 7 || e.cursor >= 14);
+            assert!(e.cursor <= 19 || e.cursor >= 26);
+        }
+        while e.cursor < e.text.len() {
+            e.word_right();
+            assert!(e.cursor <= 7 || e.cursor >= 14);
+            assert!(e.cursor <= 19 || e.cursor >= 26);
+        }
+
+        // Editing before and after shifts offsets accurately.
+        e.buf_start();
+        e.insert("hey ");
+        assert_eq!(e.text, "hey please /review and /deploy");
+        assert_eq!(e.commands[0].start, 11);
+        assert_eq!(e.commands[0].end, 18);
+        assert_eq!(e.commands[1].start, 23);
+        assert_eq!(e.commands[1].end, 30);
+        e.buf_end();
+        e.insert(" now");
+        assert_eq!(e.commands[0].start, 11);
+        assert_eq!(e.commands[1].end, 30);
+
+        // Damaging internal characters of the first token clears only that span and shifts the second.
+        e.replace_range(12, 15, "");
+        assert_eq!(e.text, "hey please /iew and /deploy now");
+        assert_eq!(
+            e.commands,
+            vec![CommandSpan {
+                start: 20,
+                end: 27,
+                name: "deploy".into(),
+            }]
+        );
+        // Undo restores the damaged span; redo removes it again.
+        e.undo();
+        assert_eq!(e.commands.len(), 2);
+        assert_eq!(e.commands[0].start, 11);
+        e.redo();
+        assert_eq!(e.commands.len(), 1);
+        assert_eq!(e.commands[0].start, 20);
+
+        // Atomic Backspace and Delete remove the entire token and clear its span.
+        e.cursor = 27;
+        e.backspace();
+        assert_eq!(e.text, "hey please /iew and  now");
+        assert!(e.commands.is_empty());
+        e.undo();
+        assert_eq!(e.commands.len(), 1);
+        e.cursor = 20;
+        e.delete();
+        assert_eq!(e.text, "hey please /iew and  now");
+        assert!(e.commands.is_empty());
+
+        // Paste expansion on submit() shifts CommandSpan offsets accurately.
+        e.clear();
+        assert!(e.commands.is_empty());
+        e.paste("line1\nline2\nline3\n");
+        e.insert(" /rev");
+        let start = e.text.find("/rev").unwrap();
+        e.insert_command_token(start, start + 4, "review");
+        let sub = e.submit();
+        assert_eq!(sub.text, "line1\nline2\nline3\n /review");
+        assert_eq!(sub.commands.len(), 1);
+        assert_eq!(
+            &sub.text[sub.commands[0].start..sub.commands[0].end],
+            "/review"
+        );
     }
 }

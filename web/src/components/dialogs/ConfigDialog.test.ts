@@ -59,7 +59,7 @@ describe('ConfigDialog', () => {
     vi.unstubAllGlobals()
   })
 
-  async function setup(initial = makeInfo(), section?: 'providers' | 'agents') {
+  async function setup(initial = makeInfo(), section?: 'providers' | 'agents' | 'mcp') {
     const connection = useConnectionStore()
     const dialogs = useDialogsStore()
     const workspace = useWorkspaceStore()
@@ -235,6 +235,132 @@ describe('ConfigDialog', () => {
       .trigger('click')
     await flushPromises()
     expect(deleteConfigFile).toHaveBeenCalledWith('ref.json', '/work')
+    wrapper.unmount()
+  })
+
+  it('edits MCP executable and arguments independently while supporting legacy command/args schemas', async () => {
+    const raw = JSON.stringify(
+      {
+        mcp: {
+          'legacy-str': { type: 'local', command: 'uvx mcp-git --repo /tmp' },
+          'legacy-pair': { type: 'local', command: 'npx', args: ['-y', '@mcp/fs'] },
+        },
+      },
+      null,
+      2,
+    )
+    const { wrapper, saveConfigFile } = await setup(
+      makeInfo({ raw_text: raw, parsed: JSON.parse(raw) }),
+      'mcp',
+    )
+
+    const cards = wrapper.findAll('.card')
+    expect(cards).toHaveLength(2)
+    await cards[0]!.get('.expand-btn').trigger('click')
+    await cards[1]!.get('.expand-btn').trigger('click')
+
+    // Legacy string command splits into executable + args
+    const legacyStrExec = cards[0]!.get('.mcp-exec-input')
+    expect((legacyStrExec.element as HTMLInputElement).value).toBe('uvx')
+    expect(
+      cards[0]!.findAll('.mcp-args-editor .item-row input').map((i) => (i.element as HTMLInputElement).value),
+    ).toEqual(['mcp-git', '--repo', '/tmp'])
+
+    // Clearing executable temporarily preserves arguments without shifting args[0] into command[0]
+    // while showing validation error and blocking Save until an executable is provided
+    await legacyStrExec.setValue('')
+    expect(
+      cards[0]!.findAll('.mcp-args-editor .item-row input').map((i) => (i.element as HTMLInputElement).value),
+    ).toEqual(['mcp-git', '--repo', '/tmp'])
+    expect(cards[0]!.get('.error').text()).toContain('Command is required')
+    const saveBtn = wrapper.findAll('button').find((b) => b.text() === 'Save')!
+    expect((saveBtn.element as HTMLButtonElement).disabled).toBe(true)
+    await legacyStrExec.setValue('uvx')
+    expect((saveBtn.element as HTMLButtonElement).disabled).toBe(false)
+
+    // Legacy command + args pair loads cleanly and supports separate executable/arg edits
+    const legacyPairExec = cards[1]!.get('.mcp-exec-input')
+    expect((legacyPairExec.element as HTMLInputElement).value).toBe('npx')
+    await legacyPairExec.setValue('bunx')
+    await cards[1]!.get('.mcp-args-editor .add-row input').setValue('/work')
+    await cards[1]!.get('.mcp-args-editor .add-row button').trigger('click')
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
+    await flushPromises()
+    expect(saveConfigFile).toHaveBeenCalledTimes(1)
+    const savedJson = JSON.parse(saveConfigFile.mock.calls[0]![1])
+    expect(savedJson.mcp['legacy-str'].command).toEqual(['uvx', 'mcp-git', '--repo', '/tmp'])
+    expect(savedJson.mcp['legacy-str'].args).toBeUndefined()
+    expect(savedJson.mcp['legacy-pair'].command).toEqual(['bunx', '-y', '@mcp/fs', '/work'])
+    expect(savedJson.mcp['legacy-pair'].args).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('flushes unsplit MCP paste command draft on save and clears it on discard', async () => {
+    const raw = JSON.stringify({ mcp: { srv: { type: 'local', command: [] } } }, null, 2)
+    const { wrapper, saveConfigFile } = await setup(
+      makeInfo({ raw_text: raw, parsed: JSON.parse(raw) }),
+      'mcp',
+    )
+
+    await wrapper.get('.card .expand-btn').trigger('click')
+    const pasteInput = wrapper.get('input[placeholder*="npx -y"]')
+    await pasteInput.setValue('npx -y "@mcp/github" --readonly')
+
+    // Unsplit paste draft marks the dialog dirty and enables Discard/Save
+    const discardBtn = wrapper.findAll('button').find((b) => b.text() === 'Discard')
+    expect(discardBtn?.exists()).toBe(true)
+    const saveBtn = wrapper.findAll('button').find((b) => b.text() === 'Save')!
+    expect((saveBtn.element as HTMLButtonElement).disabled).toBe(false)
+
+    // Discard clears the unsplit paste draft
+    await discardBtn!.trigger('click')
+    await flushPromises()
+    expect((wrapper.get('input[placeholder*="npx -y"]').element as HTMLInputElement).value).toBe('')
+
+    // Re-enter paste command without clicking Split, then Save directly
+    await wrapper.get('input[placeholder*="npx -y"]').setValue('npx -y "@mcp/github" --readonly')
+    await wrapper
+      .findAll('button')
+      .find((b) => b.text() === 'Save')!
+      .trigger('click')
+    await flushPromises()
+    expect(saveConfigFile).toHaveBeenCalledTimes(1)
+    const savedJson = JSON.parse(saveConfigFile.mock.calls[0]![1])
+    expect(savedJson.mcp.srv.command).toEqual(['npx', '-y', '@mcp/github', '--readonly'])
+    expect((wrapper.get('input[placeholder*="npx -y"]').element as HTMLInputElement).value).toBe('')
+    wrapper.unmount()
+  })
+
+  it('warns when MCP command[0] contains whitespace and prepends split tokens before existing arguments', async () => {
+    const raw = JSON.stringify(
+      { mcp: { broken: { type: 'local', command: ['npx @browsermcp/mcp@latest', '--port', '3000'] } } },
+      null,
+      2,
+    )
+    const { wrapper, saveConfigFile } = await setup(
+      makeInfo({ raw_text: raw, parsed: JSON.parse(raw) }),
+      'mcp',
+    )
+
+    await wrapper.get('.card .expand-btn').trigger('click')
+    expect((wrapper.get('.mcp-exec-input').element as HTMLInputElement).value).toBe(
+      'npx @browsermcp/mcp@latest',
+    )
+    expect(wrapper.find('.warn-banner').exists()).toBe(true)
+
+    await wrapper.get('.warn-banner button').trigger('click')
+    expect((wrapper.get('.mcp-exec-input').element as HTMLInputElement).value).toBe('npx')
+    expect(
+      wrapper.findAll('.mcp-args-editor .item-row input').map((i) => (i.element as HTMLInputElement).value),
+    ).toEqual(['@browsermcp/mcp@latest', '--port', '3000'])
+    expect(wrapper.find('.warn-banner').exists()).toBe(false)
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
+    await flushPromises()
+    expect(saveConfigFile).toHaveBeenCalledTimes(1)
+    const savedJson = JSON.parse(saveConfigFile.mock.calls[0]![1])
+    expect(savedJson.mcp.broken.command).toEqual(['npx', '@browsermcp/mcp@latest', '--port', '3000'])
     wrapper.unmount()
   })
 })

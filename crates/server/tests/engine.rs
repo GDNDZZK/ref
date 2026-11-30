@@ -2700,3 +2700,116 @@ async fn stash_groups_lifecycle_and_resume_reprompt() {
     }));
     assert!(msgs.iter().any(|m| m.raw_text() == "queued follow-up"));
 }
+
+#[tokio::test]
+async fn compaction_streams_deltas_exposes_retry_status_and_finishes_cleanly() {
+    let m = mock(Arc::new(|n, _| match n {
+        0 => Reply::Text("first answer".into()),
+        1 => Reply::StatusWithHeaders(
+            429,
+            vec![("retry-after".into(), "0.05".into())],
+            r#"{"error":{"message":"rate limit hit"}}"#.into(),
+        ),
+        _ => Reply::Text("Goal: compacted summary".into()),
+    }))
+    .await;
+    let (hub, work) = hub(config(&m.url), "compact-stream");
+    let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
+    prompt(&hub, &s, "hello");
+    wait_idle(&s).await;
+
+    let conn = attached_conn(&hub, &s).await;
+    ref_server::engine::start_custom_run(&hub, &s, ref_server::compaction::manual).unwrap();
+    wait_idle(&s).await;
+
+    let evs = events(&conn);
+    let resets: Vec<_> = evs
+        .iter()
+        .filter(|e| matches!(e, SessionEvent::CompactionStream { reset: true, .. }))
+        .collect();
+    assert!(
+        resets.len() >= 2,
+        "expected reset on initial attempt and retry: {evs:#?}"
+    );
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        SessionEvent::CompactionStream { reset: true, model: Some(model), .. } if model == "mock/m"
+    )));
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        SessionEvent::CompactionStream { note: Some(note), .. } if note.contains("Retrying after error") && note.contains("rate limit hit")
+    )));
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        SessionEvent::Info { info } if matches!(&info.status, SessionStatus::Retrying { attempt: 1, error, .. } if error.contains("Compaction failed:") && error.contains("rate limit hit"))
+    )));
+    let streamed_text: String = evs
+        .iter()
+        .filter_map(|e| match e {
+            SessionEvent::CompactionStream { text_delta, .. } => Some(text_delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(streamed_text, "Goal: compacted summary");
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, SessionEvent::CompactionStream { done: true, .. }))
+    );
+    let msgs = messages(&s);
+    assert_eq!(msgs.last().unwrap().source, MessageSource::Compaction);
+    assert!(
+        msgs.last()
+            .unwrap()
+            .raw_text()
+            .contains("Goal: compacted summary")
+    );
+}
+
+#[tokio::test]
+async fn compaction_retry_now_and_failure_emit_done() {
+    let m = mock(Arc::new(|n, _| match n {
+        0 => Reply::Text("first answer".into()),
+        1 => Reply::StatusWithHeaders(
+            429,
+            vec![("retry-after".into(), "30".into())],
+            r#"{"error":{"message":"slow down"}}"#.into(),
+        ),
+        _ => Reply::Status(
+            400,
+            r#"{"error":{"message":"fatal compaction error"}}"#.into(),
+        ),
+    }))
+    .await;
+    let (hub, work) = hub(config(&m.url), "compact-retry-now");
+    let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
+    prompt(&hub, &s, "hello");
+    wait_idle(&s).await;
+
+    let conn = attached_conn(&hub, &s).await;
+    let start = std::time::Instant::now();
+    ref_server::engine::start_custom_run(&hub, &s, ref_server::compaction::manual).unwrap();
+    wait_session(&s, "compaction retrying", |s| {
+        matches!(s.lock().info.status, SessionStatus::Retrying { .. })
+    })
+    .await;
+    let res = call(
+        &hub,
+        &conn,
+        ref_proto::Request::RetryNow {
+            session_id: s.id.clone(),
+        },
+    )
+    .await;
+    assert_eq!(res["retried"], true);
+    wait_idle(&s).await;
+    assert!(start.elapsed() < Duration::from_secs(5));
+    let evs = events(&conn);
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, SessionEvent::CompactionStream { done: true, .. }))
+    );
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        SessionEvent::Error { text } if text.contains("Compaction failed:") && text.contains("fatal compaction error")
+    )));
+}

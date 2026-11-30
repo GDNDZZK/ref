@@ -85,6 +85,15 @@ SessionEvent readSessionEvent(const Fields& fields)
 	{
 		return ErrorEvent{.text = fields.string("text"_L1)};
 	}
+	if(type == "compaction_stream"_L1)
+	{
+		return CompactionStreamEvent{.reset = fields.booleanOr("reset"_L1, false),
+		                             .textDelta = fields.optionalString("text_delta"_L1).value_or(QString()),
+		                             .reasoningDelta = fields.optionalString("reasoning_delta"_L1).value_or(QString()),
+		                             .model = fields.optionalString("model"_L1),
+		                             .note = fields.optionalString("note"_L1),
+		                             .done = fields.booleanOr("done"_L1, false)};
+	}
 	if(type == "closed"_L1)
 	{
 		return ClosedEvent{};

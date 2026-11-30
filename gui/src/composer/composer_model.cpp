@@ -14,10 +14,11 @@
 #include <QLoggingCategory>
 #include <QMimeData>
 #include <QPointer>
+#include <QRegularExpression>
 #include <QSet>
+#include <QVariantMap>
 
 #include <algorithm>
-
 using namespace Qt::StringLiterals;
 
 namespace refgui::composer
@@ -114,8 +115,163 @@ bool shellArgTrailingSpace(const QString& value)
 	return last != u'/' && last != u'\\' && last != u'=' && last != u':';
 }
 
-} // namespace
+using CommandSpan = ComposerModel::CommandSpan;
 
+struct TextEditRange
+{
+	qsizetype start = 0;
+	qsizetype prevEnd = 0;
+	qsizetype nextEnd = 0;
+};
+
+TextEditRange computeTextEdit(const QString& prevText, const QString& nextText, qsizetype nextCursor)
+{
+	const qsizetype prevLen = prevText.size();
+	const qsizetype nextLen = nextText.size();
+	if(nextCursor >= 0 && nextCursor <= nextLen)
+	{
+		if(nextLen > prevLen)
+		{
+			const qsizetype inserted = nextLen - prevLen;
+			const qsizetype editStart = nextCursor - inserted;
+			if(editStart >= 0
+			   && QStringView(prevText).left(editStart) == QStringView(nextText).left(editStart)
+			   && QStringView(prevText).mid(editStart) == QStringView(nextText).mid(nextCursor))
+			{
+				return {.start = editStart, .prevEnd = editStart, .nextEnd = nextCursor};
+			}
+		}
+		else if(nextLen < prevLen)
+		{
+			const qsizetype removed = prevLen - nextLen;
+			if(QStringView(prevText).left(nextCursor) == QStringView(nextText).left(nextCursor)
+			   && QStringView(prevText).mid(nextCursor + removed) == QStringView(nextText).mid(nextCursor))
+			{
+				return {.start = nextCursor, .prevEnd = nextCursor + removed, .nextEnd = nextCursor};
+			}
+		}
+	}
+
+	qsizetype prefix = 0;
+	while(prefix < prevLen && prefix < nextLen && prevText[prefix] == nextText[prefix])
+	{
+		++prefix;
+	}
+	qsizetype suffix = 0;
+	while(suffix < prevLen - prefix && suffix < nextLen - prefix && prevText[prevLen - 1 - suffix] == nextText[nextLen - 1 - suffix])
+	{
+		++suffix;
+	}
+	return {.start = prefix, .prevEnd = prevLen - suffix, .nextEnd = nextLen - suffix};
+}
+
+QList<CommandSpan> shiftSpansForRangeEdit(const QList<CommandSpan>& spans, qsizetype editStart, qsizetype prevEditEnd, qsizetype replacementLength)
+{
+	const qsizetype delta = replacementLength - (prevEditEnd - editStart);
+	QList<CommandSpan> shifted;
+	shifted.reserve(spans.size());
+	for(const CommandSpan& span : spans)
+	{
+		if(span.end <= editStart)
+		{
+			shifted.append(span);
+		}
+		else if(span.start >= prevEditEnd)
+		{
+			shifted.append({.start = span.start + delta, .end = span.end + delta, .name = span.name});
+		}
+	}
+	return shifted;
+}
+
+QList<CommandSpan> normalizeCommandSpans(const QString& text, QList<CommandSpan> spans)
+{
+	if(spans.isEmpty() || text.isEmpty())
+	{
+		return {};
+	}
+	std::ranges::sort(spans, [](const CommandSpan& a, const CommandSpan& b) {
+		return a.start != b.start ? a.start < b.start : a.end < b.end;
+	});
+	QList<CommandSpan> result;
+	result.reserve(spans.size());
+	qsizetype prevEnd = 0;
+	for(const CommandSpan& span : spans)
+	{
+		if(span.name.isEmpty() || span.start < prevEnd || span.start < 0 || span.end > text.size())
+		{
+			continue;
+		}
+		const QString expected = u"/"_s + span.name;
+		if(span.end - span.start != expected.size() || QStringView(text).mid(span.start, expected.size()) != expected)
+		{
+			continue;
+		}
+		result.append(span);
+		prevEnd = span.end;
+	}
+	return result;
+}
+
+QList<CommandSpan> syncCommandSpans(const QString& prevText, const QString& nextText, const QList<CommandSpan>& spans, qsizetype nextCursor = -1)
+{
+	if(spans.isEmpty())
+	{
+		return {};
+	}
+	if(prevText == nextText)
+	{
+		return normalizeCommandSpans(nextText, spans);
+	}
+	const TextEditRange edit = computeTextEdit(prevText, nextText, nextCursor);
+	return normalizeCommandSpans(nextText, shiftSpansForRangeEdit(spans, edit.start, edit.prevEnd, edit.nextEnd - edit.start));
+}
+
+QList<CommandSpan> adjustRestoredSpansForImageRenumber(const QString& originalText, QStringView restoredTail, const QList<CommandSpan>& spans)
+{
+	if(spans.isEmpty())
+	{
+		return {};
+	}
+	static const QRegularExpression imageToken(uR"(\[Image \d+\])"_s);
+	struct ShiftPoint
+	{
+		qsizetype origEnd = 0;
+		qsizetype delta = 0;
+	};
+	QList<ShiftPoint> shifts;
+	auto origIt = imageToken.globalMatch(originalText);
+	auto restIt = imageToken.globalMatch(restoredTail);
+	qsizetype cumDelta = 0;
+	while(origIt.hasNext() && restIt.hasNext())
+	{
+		const auto origMatch = origIt.next();
+		const auto restMatch = restIt.next();
+		const qsizetype diff = restMatch.capturedLength() - origMatch.capturedLength();
+		if(diff != 0)
+		{
+			cumDelta += diff;
+			shifts.append({.origEnd = origMatch.capturedEnd(), .delta = cumDelta});
+		}
+	}
+	QList<CommandSpan> adjusted;
+	adjusted.reserve(spans.size());
+	for(const CommandSpan& span : spans)
+	{
+		qsizetype delta = 0;
+		for(const ShiftPoint& pt : shifts)
+		{
+			if(pt.origEnd <= span.start)
+			{
+				delta = pt.delta;
+			}
+		}
+		adjusted.append({.start = span.start + delta, .end = span.end + delta, .name = span.name});
+	}
+	return adjusted;
+}
+
+} // namespace
 ComposerModel::ComposerModel(const workspace::BackendConfig& config,
                              session::SessionController& controller,
                              compose::PromptHistory& history,
@@ -325,6 +481,105 @@ bool ComposerModel::variantAvailable() const
 	const proto::ModelInfo* model = modelInfo();
 	return model && !model->variants.isEmpty();
 }
+QVariantList ComposerModel::commandSpans() const
+{
+	QVariantList result;
+	result.reserve(m_commandSpans.size());
+	for(const CommandSpan& span : m_commandSpans)
+	{
+		result.append(QVariantMap{{u"start"_s, static_cast<int>(span.start)},
+		                          {u"end"_s, static_cast<int>(span.end)},
+		                          {u"name"_s, span.name}});
+	}
+	return result;
+}
+
+bool ComposerModel::isCustomCommandName(const QString& name) const
+{
+	return std::ranges::any_of(m_config.config().commands, [&](const proto::CommandInfo& cmd) {
+		return cmd.name.compare(name, Qt::CaseInsensitive) == 0;
+	});
+}
+
+void ComposerModel::emitCommandSpansIfChanged()
+{
+	if(m_commandSpans == m_lastEmittedCommandSpans)
+	{
+		return;
+	}
+	m_lastEmittedCommandSpans = m_commandSpans;
+	emit commandSpansChanged();
+}
+
+void ComposerModel::pushSpanUndo(const QList<CommandSpan>& snapshot)
+{
+	m_spanUndo.append(snapshot);
+	if(m_spanUndo.size() > MaxUndoSnapshots)
+	{
+		m_spanUndo.removeFirst();
+	}
+	m_spanRedo.clear();
+	m_spanCoalescing = false;
+}
+
+void ComposerModel::clearSpanHistory()
+{
+	m_commandSpans.clear();
+	m_spanUndo.clear();
+	m_spanRedo.clear();
+	m_spanCoalescing = false;
+}
+
+void ComposerModel::applyTextWithSpanSync(const QString& nextText,
+                                          qsizetype nextCursor,
+                                          std::optional<CommandSpan> addedSpan,
+                                          qsizetype replaceStart,
+                                          qsizetype replaceEnd)
+{
+	const QString prevText = m_draft.text();
+	const QList<CommandSpan> prevSpans = m_commandSpans;
+	const qsizetype clampedCursor = std::clamp<qsizetype>(nextCursor, 0, nextText.size());
+
+	if(nextText != prevText)
+	{
+		const bool singleCharInsert = nextText.size() == prevText.size() + 1 && clampedCursor > 0
+		                              && QStringView(nextText).left(clampedCursor - 1) == QStringView(prevText).left(clampedCursor - 1)
+		                              && QStringView(nextText).mid(clampedCursor) == QStringView(prevText).mid(clampedCursor - 1);
+		const bool isCoalescibleChar = singleCharInsert && !nextText[clampedCursor - 1].isSpace();
+		const bool canCoalesce = m_spanCoalescing && isCoalescibleChar && (clampedCursor - 1) == m_spanCoalesceCursor;
+		if(!canCoalesce)
+		{
+			pushSpanUndo(prevSpans);
+		}
+		else
+		{
+			m_spanRedo.clear();
+		}
+		m_spanCoalescing = isCoalescibleChar;
+		m_spanCoalesceCursor = clampedCursor;
+	}
+	else
+	{
+		m_spanCoalescing = false;
+	}
+
+	m_draft.setText(nextText, clampedCursor);
+	QList<CommandSpan> updated;
+	if(replaceStart >= 0 && replaceEnd >= replaceStart)
+	{
+		const qsizetype replacementLength = nextText.size() - prevText.size() + (replaceEnd - replaceStart);
+		updated = shiftSpansForRangeEdit(prevSpans, replaceStart, replaceEnd, replacementLength);
+	}
+	else
+	{
+		updated = syncCommandSpans(prevText, nextText, prevSpans, clampedCursor);
+	}
+	if(addedSpan)
+	{
+		updated.append(*addedSpan);
+	}
+	m_commandSpans = normalizeCommandSpans(m_draft.text(), std::move(updated));
+}
 
 void ComposerModel::edit(const QString& text, int cursor)
 {
@@ -332,6 +587,8 @@ void ComposerModel::edit(const QString& text, int cursor)
 	if(typedBang)
 	{
 		const bool wasShell = m_draft.shellMode();
+		pushSpanUndo(m_commandSpans);
+		m_commandSpans.clear();
 		m_draft.setShellMode(true);
 		syncShellMode(wasShell);
 		changeDraft(); // the text area drops the `!`
@@ -349,7 +606,7 @@ void ComposerModel::edit(const QString& text, int cursor)
 		m_completionDismissed = false;
 		m_browser.reset();
 	}
-	m_draft.setText(text, cursor);
+	applyTextWithSpanSync(text, cursor);
 	draftEdited();
 	if(textChanged)
 	{
@@ -363,6 +620,7 @@ void ComposerModel::moveCursor(int cursor)
 	{
 		return;
 	}
+	m_spanCoalescing = false;
 	m_draft.setCursor(cursor);
 	updateCompletion();
 	emit draftChanged();
@@ -372,6 +630,7 @@ void ComposerModel::draftEdited()
 {
 	m_attachments.setAttachments(m_draft.attachments());
 	updateCompletion();
+	emitCommandSpansIfChanged();
 	emit draftChanged();
 }
 
@@ -380,7 +639,6 @@ void ComposerModel::changeDraft()
 	draftEdited();
 	emit draftReplaced();
 }
-
 void ComposerModel::cancelFileSearch()
 {
 	m_fileTimer.stop();
@@ -1161,6 +1419,8 @@ void ComposerModel::leaveShell()
 	{
 		return;
 	}
+	pushSpanUndo(m_commandSpans);
+	m_commandSpans.clear();
 	m_draft.clear();
 	syncShellMode(true);
 	changeDraft();
@@ -1172,15 +1432,19 @@ bool ComposerModel::submit()
 	{
 		return false;
 	}
-	if(!m_draft.shellMode() && m_draft.attachments().isEmpty() && workspace::CommandRegistry::isSingleSlashToken(m_draft.text()))
+	if(m_commandSpans.isEmpty() && !m_draft.shellMode() && m_draft.attachments().isEmpty()
+	   && workspace::CommandRegistry::isSingleSlashToken(m_draft.text()))
 	{
 		const QString typed = m_draft.text().trimmed().mid(1);
-		const QString suggestion = workspace::CommandRegistry::suggestSlashFrom(typed, m_config.config().commands);
-		const QString message = suggestion.isEmpty()
-			? tr("Unknown command /%1").arg(typed)
-			: tr("Unknown command /%1 — did you mean /%2?").arg(typed, suggestion);
-		emit toastRequested(workspace::ToastLevel::Warn, message);
-		return false;
+		if(!isCustomCommandName(typed))
+		{
+			const QString suggestion = workspace::CommandRegistry::suggestSlashFrom(typed, m_config.config().commands);
+			const QString message = suggestion.isEmpty()
+				? tr("Unknown command /%1").arg(typed)
+				: tr("Unknown command /%1 — did you mean /%2?").arg(typed, suggestion);
+			emit toastRequested(workspace::ToastLevel::Warn, message);
+			return false;
+		}
 	}
 	if(!isReady())
 	{
@@ -1197,9 +1461,29 @@ bool ComposerModel::submit()
 		const QString command = m_draft.text().trimmed();
 		m_history.push(ShellPrefix + command);
 		m_draft.take();
+		clearSpanHistory();
 		syncShellMode(wasShell);
 		changeDraft();
 		sendShell(command);
+		return true;
+	}
+
+	if(!m_commandSpans.isEmpty())
+	{
+		const QString originalText = m_draft.text();
+		const QList<CommandSpan> originalSpans = m_commandSpans;
+		QList<proto::NamedImage> images;
+		for(const auto& attachment : m_draft.attachments())
+		{
+			images.append(attachment.image);
+		}
+		const bool isLeadingSingle = originalSpans.size() == 1 && QStringView(originalText).left(originalSpans.first().start).trimmed().isEmpty();
+		m_history.push(isLeadingSingle ? originalText.trimmed() : originalText);
+		m_draft.take();
+		clearSpanHistory();
+		syncShellMode(wasShell);
+		changeDraft();
+		expandSpansAndSend(originalText, originalSpans, std::move(images));
 		return true;
 	}
 
@@ -1210,6 +1494,7 @@ bool ComposerModel::submit()
 		images.append(attachment.image);
 	}
 	const QString text = m_draft.take().text.trimmed();
+	clearSpanHistory();
 	syncShellMode(wasShell);
 	changeDraft();
 	sendPrompt(text, std::move(images), true);
@@ -1223,10 +1508,10 @@ void ComposerModel::finishCommand()
 	m_browser.reset();
 	m_history.push(m_draft.text());
 	m_draft.take();
+	clearSpanHistory();
 	syncShellMode(wasShell);
 	changeDraft();
 }
-
 void ComposerModel::runCustomCommand(const QString& name, const QString& args)
 {
 	if(!isReady())
@@ -1305,6 +1590,71 @@ QCoro::Task<> ComposerModel::expandAndSend(QString name, QString args)
 	co_await sendPrompt(*expanded, {}, false);
 }
 
+QCoro::Task<> ComposerModel::expandSpansAndSend(QString originalText, QList<CommandSpan> originalSpans, QList<proto::NamedImage> images)
+{
+	const QPointer<ComposerModel> self(this);
+	const bool isLeadingSingle = originalSpans.size() == 1 && QStringView(originalText).left(originalSpans.first().start).trimmed().isEmpty();
+	QString finalText;
+	if(isLeadingSingle)
+	{
+		const CommandSpan& span = originalSpans.first();
+		const QString args = originalText.mid(span.end).trimmed();
+		const auto expanded = co_await m_controller.expandCommand(span.name, args);
+		if(!self)
+		{
+			co_return;
+		}
+		if(!expanded)
+		{
+			restoreDraftWithSpans(originalText, images, originalSpans);
+			emit failed(expanded.error());
+			co_return;
+		}
+		if(expanded->trimmed().isEmpty())
+		{
+			emit toastRequested(workspace::ToastLevel::Warn, tr("The command expanded to nothing"));
+			co_return;
+		}
+		finalText = *expanded;
+	}
+	else
+	{
+		QString assembled;
+		qsizetype pos = 0;
+		for(const CommandSpan& span : originalSpans)
+		{
+			const auto expanded = co_await m_controller.expandCommand(span.name, QString());
+			if(!self)
+			{
+				co_return;
+			}
+			if(!expanded)
+			{
+				restoreDraftWithSpans(originalText, images, originalSpans);
+				emit failed(expanded.error());
+				co_return;
+			}
+			assembled += QStringView(originalText).mid(pos, span.start - pos);
+			assembled += *expanded;
+			pos = span.end;
+		}
+		assembled += QStringView(originalText).mid(pos);
+		finalText = assembled.trimmed();
+		if(finalText.isEmpty() && images.isEmpty())
+		{
+			emit toastRequested(workspace::ToastLevel::Warn, tr("The command expanded to nothing"));
+			co_return;
+		}
+	}
+
+	const auto restore = [&] {
+		restoreDraftWithSpans(originalText, images, originalSpans);
+	};
+	if(co_await awaitAndReport(m_controller.send(finalText, imageData(images)), restore))
+	{
+		emit sent();
+	}
+}
 bool ComposerModel::historyPrevious()
 {
 	const bool shell = m_draft.shellMode();
@@ -1342,6 +1692,15 @@ void ComposerModel::fillFromHistory(const QString& entry)
 	const bool wasShell = m_draft.shellMode();
 	const bool isShell = entry.startsWith(ShellPrefix);
 	const QString text = isShell ? entry.mid(ShellPrefix.size()) : entry;
+	if(text != m_draft.text() || isShell != wasShell)
+	{
+		pushSpanUndo(m_commandSpans);
+		m_commandSpans.clear();
+	}
+	else
+	{
+		m_spanCoalescing = false;
+	}
 	m_forceShellEmpty = false;
 	m_draft.replace(text, text.size(), isShell);
 	syncShellMode(wasShell);
@@ -1389,9 +1748,51 @@ void ComposerModel::restoreDraft(const QString& text, const QList<proto::NamedIm
 
 void ComposerModel::restoreDraftWithMode(const QString& text, const QList<proto::NamedImage>& images, bool shellMode)
 {
+	restoreDraftWithSpans(text, images, {}, shellMode);
+}
+
+void ComposerModel::restoreDraftWithSpans(const QString& text,
+                                          const QList<proto::NamedImage>& images,
+                                          const QList<CommandSpan>& spans,
+                                          bool shellMode)
+{
+	if(text.trimmed().isEmpty() && images.isEmpty())
+	{
+		return;
+	}
 	const bool wasShell = m_draft.shellMode();
+	const QString prevText = m_draft.text();
+	qsizetype keepEnd = prevText.size();
+	while(keepEnd > 0 && prevText[keepEnd - 1].isSpace())
+	{
+		--keepEnd;
+	}
+	const QList<CommandSpan> prevSpans = m_commandSpans;
+	pushSpanUndo(prevSpans);
 	m_forceShellEmpty = false;
 	m_draft.restore(text, images, shellMode);
+	const qsizetype prefixOffset = keepEnd == 0 ? 0 : keepEnd + 2;
+	QList<CommandSpan> merged;
+	if(keepEnd > 0)
+	{
+		for(const CommandSpan& span : prevSpans)
+		{
+			if(span.end <= keepEnd)
+			{
+				merged.append(span);
+			}
+		}
+	}
+	if(!spans.isEmpty())
+	{
+		const QStringView restoredTail = QStringView(m_draft.text()).mid(prefixOffset);
+		const QList<CommandSpan> adjusted = adjustRestoredSpansForImageRenumber(text, restoredTail, spans);
+		for(const CommandSpan& span : adjusted)
+		{
+			merged.append({.start = span.start + prefixOffset, .end = span.end + prefixOffset, .name = span.name});
+		}
+	}
+	m_commandSpans = normalizeCommandSpans(m_draft.text(), std::move(merged));
 	syncShellMode(wasShell);
 	m_browser.reset();
 	changeDraft();
@@ -1404,6 +1805,15 @@ void ComposerModel::clearDraft()
 	{
 		m_history.push(wasShell ? ShellPrefix + m_draft.text() : m_draft.text());
 	}
+	if(!m_draft.text().isEmpty() || !m_draft.attachments().isEmpty() || wasShell)
+	{
+		pushSpanUndo(m_commandSpans);
+	}
+	else
+	{
+		m_spanCoalescing = false;
+	}
+	m_commandSpans.clear();
 	m_forceShellEmpty = false;
 	m_draft.clear();
 	syncShellMode(wasShell);
@@ -1420,6 +1830,7 @@ bool ComposerModel::escape()
 	}
 	if(m_draft.shellMode())
 	{
+		pushSpanUndo(m_commandSpans);
 		m_draft.setShellMode(false);
 		syncShellMode(true);
 		updateCompletion();
@@ -1476,7 +1887,7 @@ void ComposerModel::acceptFile(int row)
 	{
 		++restStart; // the space after the mention is already there
 	}
-	m_draft.setText(text.left(m_target.start) + mention + text.mid(restStart), m_target.start + mention.size());
+	applyTextWithSpanSync(text.left(m_target.start) + mention + text.mid(restStart), m_target.start + mention.size(), {}, m_target.start, restStart);
 	changeDraft();
 }
 
@@ -1491,9 +1902,11 @@ bool ComposerModel::isStandaloneCommandTarget() const
 	       && QStringView(text).mid(m_target.end).trimmed().isEmpty();
 }
 
-void ComposerModel::completeCommand(const QString& name, bool appendSpace)
+void ComposerModel::completeCommand(const QString& name, bool appendSpace, bool isCustom)
 {
-	const QString replacement = u"/"_s + name + (appendSpace ? u" "_s : QString());
+	const bool custom = isCustom || isCustomCommandName(name);
+	const QString token = u"/"_s + name;
+	const QString replacement = token + (appendSpace ? u" "_s : QString());
 	if(m_target.kind == compose::CompletionTarget::Kind::Command)
 	{
 		const QString& current = m_draft.text();
@@ -1502,11 +1915,25 @@ void ComposerModel::completeCommand(const QString& name, bool appendSpace)
 		{
 			++restStart;
 		}
-		m_draft.setText(current.left(m_target.start) + replacement + current.mid(restStart), m_target.start + replacement.size());
+		std::optional<CommandSpan> added;
+		if(custom)
+		{
+			added = CommandSpan{.start = m_target.start, .end = m_target.start + token.size(), .name = name};
+		}
+		applyTextWithSpanSync(current.left(m_target.start) + replacement + current.mid(restStart),
+		                      m_target.start + replacement.size(),
+		                      added,
+		                      m_target.start,
+		                      restStart);
 	}
 	else
 	{
-		m_draft.setText(replacement, replacement.size());
+		std::optional<CommandSpan> added;
+		if(custom)
+		{
+			added = CommandSpan{.start = 0, .end = token.size(), .name = name};
+		}
+		applyTextWithSpanSync(replacement, replacement.size(), added, 0, m_draft.text().size());
 	}
 	m_completionDismissed = true;
 	changeDraft();
@@ -1544,7 +1971,11 @@ bool ComposerModel::acceptCompletionItem(int row, bool viaEnter)
 	                      || (isCloseSession && !viaEnter);
 	m_forceShellEmpty = false;
 	m_completionDismissed = !keepOpen;
-	m_draft.setText(current.left(target.start) + replacement + current.mid(restStart), target.start + replacement.size());
+	applyTextWithSpanSync(current.left(target.start) + replacement + current.mid(restStart),
+	                      target.start + replacement.size(),
+	                      {},
+	                      target.start,
+	                      restStart);
 	changeDraft();
 	return shouldSubmit;
 }
@@ -1637,7 +2068,10 @@ int ComposerModel::attachImageUrls(const QList<QUrl>& urls, bool reportOthers)
 			const QString localPath = url.toLocalFile();
 			if(QFileInfo::exists(localPath))
 			{
+				const QString prevText = m_draft.text();
+				pushSpanUndo(m_commandSpans);
 				m_draft.insertPath(localPath);
+				m_commandSpans = syncCommandSpans(prevText, m_draft.text(), m_commandSpans, m_draft.cursor());
 				pathInserted = true;
 				++handled;
 				continue;
@@ -1662,7 +2096,10 @@ int ComposerModel::attachImageUrls(const QList<QUrl>& urls, bool reportOthers)
 
 void ComposerModel::attachImage(proto::NamedImage image)
 {
+	const QString prevText = m_draft.text();
+	pushSpanUndo(m_commandSpans);
 	m_draft.attach(std::move(image));
+	m_commandSpans = syncCommandSpans(prevText, m_draft.text(), m_commandSpans, m_draft.cursor());
 	changeDraft();
 }
 
@@ -1672,37 +2109,126 @@ void ComposerModel::removeAttachment(int row)
 	{
 		return;
 	}
+	const QString prevText = m_draft.text();
+	pushSpanUndo(m_commandSpans);
 	m_draft.removeAttachment(row);
+	m_commandSpans = syncCommandSpans(prevText, m_draft.text(), m_commandSpans);
 	changeDraft();
 }
 
 int ComposerModel::snapCursor(int cursor, int previousCursor) const
 {
-	return static_cast<int>(m_draft.snapCursor(cursor, previousCursor));
+	const qsizetype imageSnapped = m_draft.snapCursor(cursor, previousCursor);
+	if(imageSnapped != cursor)
+	{
+		return static_cast<int>(imageSnapped);
+	}
+	const qsizetype clamped = std::clamp<qsizetype>(cursor, 0, m_draft.text().size());
+	for(const CommandSpan& span : m_commandSpans)
+	{
+		if(clamped > span.start && clamped < span.end)
+		{
+			if(previousCursor <= span.start)
+			{
+				return static_cast<int>(span.end);
+			}
+			if(previousCursor >= span.end)
+			{
+				return static_cast<int>(span.start);
+			}
+			return static_cast<int>((clamped - span.start) < (span.end - clamped) ? span.start : span.end);
+		}
+	}
+	return static_cast<int>(clamped);
 }
 
 QVariantMap ComposerModel::expandSelection(int start, int end) const
 {
-	const qsizetype lo = std::min(start, end);
-	const qsizetype hi = std::max(start, end);
-	const auto [expandedStart, expandedEnd] = m_draft.expandSelection(lo, hi);
-	return {{u"start"_s, static_cast<int>(expandedStart)},
-	        {u"end"_s, static_cast<int>(expandedEnd)},
-	        {u"changed"_s, expandedStart != lo || expandedEnd != hi}};
+	const qsizetype rawLo = std::clamp<qsizetype>(std::min(start, end), 0, m_draft.text().size());
+	const qsizetype rawHi = std::clamp<qsizetype>(std::max(start, end), 0, m_draft.text().size());
+	if(rawLo == rawHi)
+	{
+		return {{u"start"_s, static_cast<int>(rawLo)}, {u"end"_s, static_cast<int>(rawHi)}, {u"changed"_s, false}};
+	}
+	qsizetype lo = rawLo;
+	qsizetype hi = rawHi;
+	bool progressed = true;
+	while(progressed)
+	{
+		progressed = false;
+		const auto [imgLo, imgHi] = m_draft.expandSelection(lo, hi);
+		if(imgLo != lo || imgHi != hi)
+		{
+			lo = imgLo;
+			hi = imgHi;
+			progressed = true;
+		}
+		for(const CommandSpan& span : m_commandSpans)
+		{
+			if(lo < span.end && hi > span.start)
+			{
+				const qsizetype nextLo = std::min(lo, span.start);
+				const qsizetype nextHi = std::max(hi, span.end);
+				if(nextLo != lo || nextHi != hi)
+				{
+					lo = nextLo;
+					hi = nextHi;
+					progressed = true;
+				}
+			}
+		}
+	}
+	return {{u"start"_s, static_cast<int>(lo)},
+	        {u"end"_s, static_cast<int>(hi)},
+	        {u"changed"_s, lo != rawLo || hi != rawHi}};
 }
 
 bool ComposerModel::deletePlaceholderAt(int cursor, bool backward)
 {
-	if(!m_draft.deletePlaceholderAt(cursor, backward))
+	const QString prevText = m_draft.text();
+	const QList<CommandSpan> prevSpans = m_commandSpans;
+	if(m_draft.deletePlaceholderAt(cursor, backward))
 	{
-		return false;
+		pushSpanUndo(prevSpans);
+		m_commandSpans = syncCommandSpans(prevText, m_draft.text(), prevSpans, m_draft.cursor());
+		m_forceShellEmpty = false;
+		m_completionDismissed = false;
+		m_browser.reset();
+		changeDraft();
+		emit userEdited();
+		return true;
 	}
-	m_forceShellEmpty = false;
-	m_completionDismissed = false;
-	m_browser.reset();
-	changeDraft();
-	emit userEdited();
-	return true;
+	const qsizetype clamped = std::clamp<qsizetype>(cursor, 0, prevText.size());
+	for(const CommandSpan& span : prevSpans)
+	{
+		const bool hitBackward = backward && (clamped == span.end || (clamped > span.start && clamped < span.end));
+		const bool hitForward = !backward && (clamped == span.start || (clamped > span.start && clamped < span.end));
+		if(!hitBackward && !hitForward)
+		{
+			continue;
+		}
+		qsizetype delStart = span.start;
+		qsizetype delEnd = span.end;
+		if(delEnd < prevText.size() && prevText[delEnd] == u' ')
+		{
+			++delEnd;
+		}
+		else if(delStart > 0 && prevText[delStart - 1] == u' ')
+		{
+			--delStart;
+		}
+		const QString nextText = prevText.left(delStart) + prevText.mid(delEnd);
+		pushSpanUndo(prevSpans);
+		m_draft.replace(nextText, delStart, m_draft.shellMode());
+		m_commandSpans = normalizeCommandSpans(m_draft.text(), shiftSpansForRangeEdit(prevSpans, delStart, delEnd, 0));
+		m_forceShellEmpty = false;
+		m_completionDismissed = false;
+		m_browser.reset();
+		changeDraft();
+		emit userEdited();
+		return true;
+	}
+	return false;
 }
 
 bool ComposerModel::undo()
@@ -1711,6 +2237,12 @@ bool ComposerModel::undo()
 	if(!m_draft.undo())
 	{
 		return false;
+	}
+	m_spanCoalescing = false;
+	if(!m_spanUndo.isEmpty())
+	{
+		m_spanRedo.append(m_commandSpans);
+		m_commandSpans = normalizeCommandSpans(m_draft.text(), m_spanUndo.takeLast());
 	}
 	m_forceShellEmpty = false;
 	m_completionDismissed = false;
@@ -1727,6 +2259,12 @@ bool ComposerModel::redo()
 	if(!m_draft.redo())
 	{
 		return false;
+	}
+	m_spanCoalescing = false;
+	if(!m_spanRedo.isEmpty())
+	{
+		m_spanUndo.append(m_commandSpans);
+		m_commandSpans = normalizeCommandSpans(m_draft.text(), m_spanRedo.takeLast());
 	}
 	m_forceShellEmpty = false;
 	m_completionDismissed = false;

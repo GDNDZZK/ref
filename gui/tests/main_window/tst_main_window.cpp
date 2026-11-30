@@ -708,6 +708,8 @@ private slots:
 	void backendDialogSwitchAndStatusPillActionWorkWithoutWarnings();
 	void stashButtonDialogAndSplitFilterCapsuleWorkWithoutWarnings();
 	void floatingBallModeExpandsAndCollapsesInSingleWindowWithoutWarnings();
+	void floatingMiniComposerDismissesAndSummonsCleanly();
+	void narrowSplitFilterCapsuleClampsWithoutOverlapAndUsesCollapseIcon();
 	void switchingToLongSessionJumpsToEndAndScrollBarReleaseLoadsSkeletons();
 	void cleanupTestCase();
 };
@@ -4803,6 +4805,163 @@ void TestMainWindow::switchingToLongSessionJumpsToEndAndScrollBarReleaseLoadsSke
 	QTRY_VERIFY(!f.stub.rangeRequests().isEmpty());
 	QTRY_COMPARE(model->index(0, 0).data(refgui::session::ConversationModel::KindRole).toString(), u"user"_s);
 	QVERIFY2(warningSpy.isEmpty(), "Long session switch and scrollbar release emitted QML warnings");
+}
+
+void TestMainWindow::floatingMiniComposerDismissesAndSummonsCleanly()
+{
+	MainFixture f;
+	f.stub.setMessages(u"ses_a"_s, QJsonArray{QJsonObject{{u"id"_s, u"m_1"_s},
+	                                                     {u"role"_s, u"assistant"_s},
+	                                                     {u"time"_s, 10},
+	                                                     {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Hello from mini panel"_s}, {u"time"_s, 10}}}}}});
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	const auto flushBeforeEngineTeardown = qScopeGuard([&] {
+		created.reset();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		engine.clearSingletons();
+		engine.clearComponentCache();
+		engine.collectGarbage();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+	});
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	f.workspace->setFloatingMode(true);
+	QTRY_VERIFY(f.workspace->isFloatingMode());
+	QQuickWindow* ballWin = nullptr;
+	QQuickItem* panelRoot = nullptr;
+	QTRY_VERIFY([&] {
+		ballWin = window->findChild<QQuickWindow*>(u"floatingBallWindow"_s);
+		panelRoot = ballWin ? findItem(ballWin->contentItem(), [](QQuickItem* item) { return item->objectName() == u"floatingPanelRoot"_s; }) : nullptr;
+		return ballWin != nullptr && ballWin->isVisible() && panelRoot != nullptr;
+	}());
+	QVERIFY(QTest::qWaitForWindowExposed(ballWin));
+	ballWin->requestActivate();
+	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, QPoint(28, 28), 20);
+	QTRY_VERIFY(ballWin->width() == 380 && ballWin->height() == 520 && panelRoot->isVisible());
+	ballWin->requestActivate();
+	QTRY_VERIFY(ballWin->isActive());
+
+	QQuickItem* pane = nullptr;
+	QQuickItem* summonBar = nullptr;
+	QQuickItem* switcher = nullptr;
+	QQuickItem* composerItem = nullptr;
+	QQuickItem* inputArea = nullptr;
+	QTRY_VERIFY([&] {
+		pane = findByTypePrefix(ballWin->contentItem(), "SessionPane");
+		summonBar = findItem(ballWin->contentItem(), [](QQuickItem* item) { return item->objectName() == u"floatingComposerSummonBar"_s; });
+		switcher = findItem(ballWin->contentItem(), [](QQuickItem* item) { return item->objectName() == u"floatingSessionSwitcher"_s; });
+		composerItem = pane ? findByTypePrefix(pane, "Composer") : nullptr;
+		inputArea = qobject_cast<QQuickItem*>(ballWin->activeFocusItem());
+		return pane != nullptr && summonBar != nullptr && switcher != nullptr && composerItem != nullptr && inputArea != nullptr && inputArea->hasActiveFocus();
+	}());
+	QTRY_VERIFY(pane->property("composerShown").toBool());
+	QVERIFY(!summonBar->isVisible());
+	const QPoint headerGapPt = switcher->mapToScene(QPointF(switcher->width() + 4.0, switcher->height() / 2.0)).toPoint();
+	QTest::mouseMove(ballWin, headerGapPt);
+	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, headerGapPt, 20);
+	QTRY_VERIFY(!pane->property("composerShown").toBool());
+	QTRY_VERIFY(summonBar->isVisible());
+	QVERIFY(!inputArea->hasActiveFocus());
+
+	// 2) Clicking bottom summon bar re-opens and focuses mini composer.
+	const QPoint summonPt = summonBar->mapToScene(QPointF(summonBar->width() / 2.0, summonBar->height() / 2.0)).toPoint();
+	QTest::mouseMove(ballWin, summonPt);
+	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, summonPt, 20);
+	QTRY_VERIFY(pane->property("composerShown").toBool());
+	QTRY_VERIFY(!summonBar->isVisible());
+	QTRY_VERIFY(inputArea->hasActiveFocus());
+
+	// 3) Clicking resize edge dismisses mini composer (when supported by platform).
+	if(!QGuiApplication::platformName().startsWith(u"wayland"_s))
+	{
+		const QPoint bottomEdgePt(ballWin->width() / 2, ballWin->height() - 2);
+		QTest::mouseMove(ballWin, bottomEdgePt);
+		QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, bottomEdgePt, 20);
+		QTRY_VERIFY(!pane->property("composerShown").toBool());
+		QTRY_VERIFY(summonBar->isVisible());
+		QTest::mouseMove(ballWin, summonPt);
+		QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, summonPt, 20);
+		QTRY_VERIFY(pane->property("composerShown").toBool());
+	}
+
+	// 4) Clicking non-interactive chat area dismisses mini composer.
+	QQuickItem* chatView = findByTypePrefix(pane, "ChatView");
+	QVERIFY(chatView);
+	const QPoint chatBlankPt = chatView->mapToScene(QPointF(12.0, chatView->height() / 2.0)).toPoint();
+	QTest::mouseMove(ballWin, chatBlankPt);
+	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, chatBlankPt, 20);
+	QTRY_VERIFY(!pane->property("composerShown").toBool());
+	QTRY_VERIFY(summonBar->isVisible());
+
+	// 5) Switching to another session restores mini composer default shown state.
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_b"_s);
+	QTRY_VERIFY(pane->property("composerShown").toBool());
+	QTRY_VERIFY(!summonBar->isVisible());
+
+	QVERIFY2(warningSpy.isEmpty(), "Floating mini composer dismiss/summon emitted QML warnings");
+}
+
+void TestMainWindow::narrowSplitFilterCapsuleClampsWithoutOverlapAndUsesCollapseIcon()
+{
+	MainFixture f;
+	f.stub.setSession(u"ses_child"_s, sessionInfoJson(u"ses_child"_s, {.title = u"Child"_s, .createdAt = 3, .parent = u"ses_a"_s}));
+	f.stub.broadcastSessions();
+	QTRY_COMPARE(f.workspace->sessions()->rowCount(), 3);
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	window->resize(640, 720);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+
+	f.workspace->toggleSplit();
+	QTRY_VERIFY(f.workspace->isSplitView());
+	QTRY_COMPARE(f.workspace->tiles()->rowCount(), 2);
+
+	QQuickItem* capsule = findItem(window->contentItem(), [](QQuickItem* item) { return item->objectName() == u"splitFilterCapsule"_s; });
+	QQuickItem* compactBtn = findItem(window->contentItem(), [](QQuickItem* item) { return item->objectName() == u"splitFilterCompactButton"_s; });
+	QQuickItem* splitBtn = findItem(window->contentItem(), [](QQuickItem* item) { return item->property("iconName").toString() == u"split"_s; });
+	QQuickItem* leaveZoomBtn = findItem(window->contentItem(), [](QQuickItem* item) { return item->property("iconName").toString() == u"tile-collapse"_s; });
+	QVERIFY(capsule && compactBtn && splitBtn && leaveZoomBtn);
+	QTRY_VERIFY(capsule->isVisible());
+	QTRY_VERIFY(compactBtn->isVisible());
+
+	const QRectF capsuleRect(capsule->mapToScene(QPointF(0.0, 0.0)), QSizeF(capsule->width(), capsule->height()));
+	const QRectF splitRect(splitBtn->mapToScene(QPointF(0.0, 0.0)), QSizeF(splitBtn->width(), splitBtn->height()));
+	QVERIFY(capsuleRect.right() <= splitRect.left());
+
+	const QPoint compactPt = compactBtn->mapToScene(QPointF(compactBtn->width() / 2.0, compactBtn->height() / 2.0)).toPoint();
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, compactPt);
+	QTRY_VERIFY(capsule->property("compactMode").toBool());
+	QVERIFY2(warningSpy.isEmpty(), "Narrow split filter capsule emitted QML warnings");
 }
 
 QTEST_MAIN(TestMainWindow)

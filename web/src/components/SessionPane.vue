@@ -3,8 +3,8 @@
 import { nextTick, onMounted, provide, ref, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AlertBadge from './AlertBadge.vue'
+import AnimatedIcon from './AnimatedIcon.vue'
 import ChatView from './ChatView.vue'
-import Chevron from './Chevron.vue'
 import CircleButton from './CircleButton.vue'
 import Composer from './Composer.vue'
 import Flourish from './Flourish.vue'
@@ -13,7 +13,7 @@ import { chatSessionKey } from '../composables/chatSessionContext.ts'
 import type { ChatSession } from '../model/chatSession.ts'
 import { useComposerStore } from '../stores/composer.ts'
 import { motion } from '../theme/generated/motion.ts'
-import { ALERT_RING_REACH, ICON_SIZE, ICON_STROKE } from './sharedMetrics.ts'
+import { ALERT_RING_REACH } from './sharedMetrics.ts'
 
 const { t } = useI18n()
 // `composerShown` is false for a tile that is not focused in split view: the input box folds away
@@ -74,7 +74,7 @@ watch(following, (isFollowing) => {
       <div class="column">
         <div class="jump" :class="{ shown: !following }">
           <CircleButton :label="t('chat.jumpToLatest')" @click="following = true">
-            <Chevron :size="ICON_SIZE" :stroke-width="ICON_STROKE" class="down" />
+            <AnimatedIcon name="arrow-down" :size="20" />
           </CircleButton>
           <span v-if="alerting" class="alert">
             <Flourish ref="alertFlourish" :ring-reach="ALERT_RING_REACH" />
@@ -99,13 +99,17 @@ watch(following, (isFollowing) => {
   display: flex;
   flex: 1;
   flex-direction: column;
+  min-width: 0;
   min-height: 0;
+  box-sizing: border-box;
 }
 
 .chat {
   position: relative;
   flex: 1;
+  min-width: 0;
   min-height: 0;
+  box-sizing: border-box;
 }
 
 .empty {
@@ -126,12 +130,17 @@ watch(following, (isFollowing) => {
 }
 
 .composer-area {
+  min-width: 0;
+  box-sizing: border-box;
   padding: 0 var(--page-padding) var(--page-padding);
 }
 
 .column {
   position: relative;
+  width: 100%;
   max-width: var(--content-width);
+  min-width: 0;
+  box-sizing: border-box;
   margin: 0 auto;
 }
 
@@ -155,11 +164,6 @@ watch(following, (isFollowing) => {
   visibility: visible;
   translate: 0 0;
   transition-delay: 0s;
-}
-
-.down {
-  rotate: 90deg; /* points down */
-  color: var(--text-muted);
 }
 
 /* On the button's rim, at its upper right. The background-colored ring cuts it out of the button. */

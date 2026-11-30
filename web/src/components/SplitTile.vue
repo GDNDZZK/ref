@@ -18,6 +18,7 @@ import {
 import { useWorkspaceStore } from '../stores/workspace.ts'
 import { assignRootColors } from '../theme/agentColor.ts'
 import AlertBadge from './AlertBadge.vue'
+import AnimatedIcon from './AnimatedIcon.vue'
 import ContextMenu from './ContextMenu.vue'
 import type { MenuItem } from './ContextMenu.vue'
 import Icon from './Icon.vue'
@@ -152,7 +153,7 @@ function openHeaderMenu(event: MouseEvent): void {
         :title="zoomed ? t('split.unzoom') : t('split.zoom')"
         @click="emit('zoom')"
       >
-        <Icon icon="maximize-20" />
+        <AnimatedIcon name="tile-expand" :size="20" />
       </button>
     </header>
     <SessionPane ref="pane" class="body" :session="session" :composer-shown="focused || zoomed" />
@@ -288,22 +289,39 @@ function openHeaderMenu(event: MouseEvent): void {
 }
 
 .zoom {
+  --face: var(--surface);
   display: flex;
   flex: none;
   align-items: center;
   justify-content: center;
   width: 28px;
   height: 28px;
-  border-radius: var(--radius-small);
+  border-radius: 50%;
+  background: var(--face);
+  box-shadow: inset 0 0 0 1px var(--border);
   color: var(--text-muted);
-  transition: background-color var(--motion-quick) var(--motion-ease);
+  transition:
+    --face var(--motion-quick) var(--motion-ease),
+    background-color var(--motion-quick) var(--motion-ease),
+    box-shadow var(--motion-quick) var(--motion-ease),
+    color var(--motion-quick) var(--motion-ease),
+    scale 240ms var(--motion-emphasis-ease);
 }
 
 .zoom:hover {
-  background: var(--surface-hover);
+  --face: var(--surface-hover);
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--accent) 48%, var(--border)),
+    0 2px 8px -2px color-mix(in srgb, var(--accent) 26%, transparent);
   color: var(--text);
+  scale: 1.06;
 }
 
+.zoom:active {
+  scale: 0.9;
+  transition-duration: var(--motion-quick);
+  transition-timing-function: var(--motion-ease);
+}
 .body {
   flex: 1;
   min-height: 0;

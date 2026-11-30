@@ -45,6 +45,11 @@ class ChatSession : public QObject
 	Q_PROPERTY(int retryAttempt READ retryAttempt NOTIFY infoChanged)
 	Q_PROPERTY(qint64 retryAt READ retryAt NOTIFY infoChanged) // epoch ms
 	Q_PROPERTY(QString retryError READ retryError NOTIFY infoChanged)
+	Q_PROPERTY(bool compactingActive READ isCompactingActive NOTIFY compactionStreamChanged)
+	Q_PROPERTY(QString compactingText READ compactingText NOTIFY compactionStreamChanged)
+	Q_PROPERTY(QString compactingReasoning READ compactingReasoning NOTIFY compactionStreamChanged)
+	Q_PROPERTY(QString compactingModel READ compactingModel NOTIFY compactionStreamChanged)
+	Q_PROPERTY(QString compactingNote READ compactingNote NOTIFY compactionStreamChanged)
 	Q_PROPERTY(qint64 contextUsed READ contextUsed NOTIFY infoChanged)
 	Q_PROPERTY(qint64 contextMax READ contextMax NOTIFY infoChanged)
 	Q_PROPERTY(qint64 contextRecommend READ contextRecommend NOTIFY infoChanged)
@@ -112,6 +117,11 @@ public:
 	int retryAttempt() const;
 	qint64 retryAt() const;
 	QString retryError() const;
+	bool isCompactingActive() const { return m_controller.isCompactingActive(); }
+	const QString& compactingText() const { return m_controller.compactingText(); }
+	const QString& compactingReasoning() const { return m_controller.compactingReasoning(); }
+	const QString& compactingModel() const { return m_controller.compactingModel(); }
+	const QString& compactingNote() const { return m_controller.compactingNote(); }
 	qint64 contextUsed() const;
 	qint64 contextMax() const;
 	qint64 contextRecommend() const;
@@ -180,6 +190,7 @@ signals:
 	void statusTextChanged();
 	void titleChanged();
 	void infoChanged();
+	void compactionStreamChanged();
 	void moreBeforeChanged();
 	void loadingOlderChanged();
 	void olderErrorChanged();

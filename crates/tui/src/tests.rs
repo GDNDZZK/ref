@@ -5709,14 +5709,32 @@ fn slash_case_insensitivity_and_unknown_typo_guard() {
     ));
     app.dialog = None;
 
+    // Manually typed `/REVIEW src/lib.rs` (without completion binding) sends as literal prompt.
     type_text(&mut app, "/REVIEW src/lib.rs");
+    press(&mut app, KeyCode::Enter);
+    let frames = drain_requests(&mut rx);
+    assert!(frames.iter().any(|f| matches!(
+        &f.req,
+        Request::Prompt { text, .. } if text == "/REVIEW src/lib.rs"
+    )));
+    assert!(
+        !frames
+            .iter()
+            .any(|f| matches!(&f.req, Request::ExpandCommand { .. }))
+    );
+
+    // Selecting `/review` via `/` autocomplete binds the token and expands with trailing args.
+    type_text(&mut app, "/REV");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.editor.text, "/review");
+    assert_eq!(app.editor.commands.len(), 1);
+    type_text(&mut app, " src/lib.rs");
     press(&mut app, KeyCode::Enter);
     let frames = drain_requests(&mut rx);
     assert!(frames.iter().any(|f| matches!(
         &f.req,
         Request::ExpandCommand { name, args, .. } if name == "review" && args == "src/lib.rs"
     )));
-
     // Single-token transposition typo `/relaod`: not a fuzzy subsequence, intercepted locally,
     // keeps draft in editor, and suggests `/reload` via Damerau-Levenshtein!
     app.toasts.items.clear();
@@ -8848,5 +8866,221 @@ fn history_changed_frame_triggers_list_history_refresh() {
             .iter()
             .any(|f| matches!(f.req, Request::ListHistory { .. })),
         "HistoryChanged refreshes open /sessions dialog"
+    );
+}
+
+#[test]
+fn custom_command_tokens_highlight_atomicity_literal_fallback_and_expansion() {
+    use ratatui::style::Modifier;
+    let (mut app, mut rx) = test_app_with_requests(false);
+    app.config.as_mut().unwrap().commands.extend([
+        CommandInfo {
+            name: "review".into(),
+            description: "Review code".into(),
+            source: "config".into(),
+        },
+        CommandInfo {
+            name: "deploy".into(),
+            description: "Deploy app".into(),
+            source: "config".into(),
+        },
+    ]);
+    let _ = drain_requests(&mut rx);
+
+    // 1. Mid-sentence `/` completion binds CommandSpan, excludes built-ins, and highlights with ACCENT.
+    type_text(&mut app, "please /rev");
+    let ac = app.ac.as_ref().expect("mid-sentence slash ac");
+    assert_eq!(ac.kind, crate::app::AcKind::Slash);
+    assert_eq!(ac.start, 7);
+    assert!(ac.items.iter().all(|(v, _, _)| v == "/review"));
+    press(&mut app, KeyCode::Enter); // mid-sentence Enter inserts token without submitting
+    assert!(app.ac.is_none());
+    assert!(drain_requests(&mut rx).is_empty());
+    assert_eq!(app.editor.text, "please /review");
+    assert_eq!(app.editor.commands.len(), 1);
+    assert_eq!(app.editor.commands[0].start, 7);
+    assert_eq!(app.editor.commands[0].end, 14);
+    assert_eq!(app.editor.commands[0].name, "review");
+
+    // Also type a literal `/review` after it (press Esc to dismiss popup so it stays unbound).
+    type_text(&mut app, " vs /review");
+    assert!(app.ac.is_some());
+    press(&mut app, KeyCode::Esc);
+    assert!(app.ac.is_none());
+    assert_eq!(app.editor.commands.len(), 1);
+    let (term, _) = render(&mut app, 100, 30);
+    let lay = crate::render::chat_layout(&app, app.screen);
+    let buf = term.backend().buffer();
+    let bound_cell = &buf[(lay.editor.x + 8, lay.editor.y)]; // 'r' in bound `/review`
+    assert_eq!(bound_cell.fg, crate::ui::theme::ACCENT);
+    assert!(bound_cell.modifier.contains(Modifier::BOLD));
+    let literal_cell = &buf[(lay.editor.x + 19, lay.editor.y)]; // 'r' in unbound `/review`
+    assert_eq!(literal_cell.fg, crate::ui::theme::TEXT);
+    assert!(!literal_cell.modifier.contains(Modifier::BOLD));
+
+    // 2. Cursor snapping & atomic Backspace deletion of bound command token.
+    app.editor.clear();
+    type_text(&mut app, "please /rev");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.editor.text, "please /review");
+    assert_eq!(app.editor.cursor, 14);
+    press(&mut app, KeyCode::Left);
+    assert_eq!(app.editor.cursor, 7, "Left jumps to start of command token");
+    press(&mut app, KeyCode::Right);
+    assert_eq!(app.editor.cursor, 14, "Right jumps to end of command token");
+    press(&mut app, KeyCode::Backspace);
+    assert_eq!(app.editor.text, "please ", "Backspace removes whole token");
+    assert!(app.editor.commands.is_empty());
+
+    // 3. History switching & Ctrl+C clear reset CommandSpans; unbound `/review` sends literally.
+    app.push_history("old prompt");
+    type_text(&mut app, "/rev");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.editor.commands.len(), 1);
+    press_with(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(app.editor.text.is_empty());
+    assert!(app.editor.commands.is_empty());
+    type_text(&mut app, "/rev");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.editor.commands.len(), 1);
+    app.editor.home();
+    press(&mut app, KeyCode::Up); // switches to history entry "old prompt"
+    assert_eq!(app.editor.text, "old prompt");
+    assert!(app.editor.commands.is_empty());
+    app.editor.clear();
+    type_text(&mut app, "/review");
+    press(&mut app, KeyCode::Esc); // dismisses autocomplete without binding
+    press(&mut app, KeyCode::Enter);
+    let frames = drain_requests(&mut rx);
+    assert!(frames.iter().any(|f| matches!(
+        &f.req,
+        Request::Prompt { text, .. } if text == "/review"
+    )));
+    assert!(
+        !frames
+            .iter()
+            .any(|f| matches!(&f.req, Request::ExpandCommand { .. }))
+    );
+    assert!(
+        !app.toasts
+            .items
+            .iter()
+            .any(|t| t.text.contains("Unknown command")),
+        "literal custom command must not trigger unknown command warning"
+    );
+
+    // 4. Leading bound command + trailing args + attached image expands and preserves image.
+    type_text(&mut app, "/rev");
+    press(&mut app, KeyCode::Tab);
+    type_text(&mut app, " src/main.rs ");
+    app.editor
+        .attach_image(ImageData::new("image/png", "IMG1"), Some("shot.png".into()));
+    press(&mut app, KeyCode::Enter);
+    let frames = drain_requests(&mut rx);
+    let expand_f = frames
+        .iter()
+        .find(|f| matches!(&f.req, Request::ExpandCommand { name, args, .. } if name == "review" && args == "src/main.rs [Image 1]"))
+        .expect("ExpandCommand with args and image token");
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
+        id: expand_f.id.unwrap(),
+        ok: true,
+        result: json!({ "text": "Expanded leading review" }),
+        error: None,
+        code: None,
+    }));
+    let sent = drain_requests(&mut rx);
+    assert!(sent.iter().any(|f| matches!(
+        &f.req,
+        Request::Prompt { text, images, .. } if text == "Expanded leading review" && images.len() == 1
+    )));
+
+    // 5. Mid-sentence & multi-command expansion with image and out-of-order responses.
+    app.editor.attach_image(
+        ImageData::new("image/png", "IMG2"),
+        Some("shot2.png".into()),
+    );
+    type_text(&mut app, "please /rev");
+    press(&mut app, KeyCode::Tab);
+    type_text(&mut app, " and /dep");
+    press(&mut app, KeyCode::Tab);
+    type_text(&mut app, " now");
+    assert_eq!(app.editor.text, "[Image 1] please /review and /deploy now");
+    assert_eq!(app.editor.commands.len(), 2);
+    press(&mut app, KeyCode::Enter);
+    let frames = drain_requests(&mut rx);
+    let exp_rev = frames
+        .iter()
+        .find(|f| matches!(&f.req, Request::ExpandCommand { name, args, .. } if name == "review" && args.is_empty()))
+        .expect("ExpandCommand for review");
+    let exp_dep = frames
+        .iter()
+        .find(|f| matches!(&f.req, Request::ExpandCommand { name, args, .. } if name == "deploy" && args.is_empty()))
+        .expect("ExpandCommand for deploy");
+    // Answer deploy first, then review.
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
+        id: exp_dep.id.unwrap(),
+        ok: true,
+        result: json!({ "text": "DEPLOY_BODY" }),
+        error: None,
+        code: None,
+    }));
+    assert!(
+        drain_requests(&mut rx).is_empty(),
+        "waits for all expansions"
+    );
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
+        id: exp_rev.id.unwrap(),
+        ok: true,
+        result: json!({ "text": "REVIEW_BODY" }),
+        error: None,
+        code: None,
+    }));
+    let sent = drain_requests(&mut rx);
+    assert!(sent.iter().any(|f| matches!(
+        &f.req,
+        Request::Prompt { text, images, .. }
+            if text == "[Image 1] please REVIEW_BODY and DEPLOY_BODY now" && images.len() == 1
+    )));
+
+    // 6. Multi-command expansion failure reports error toast and does not send partial prompt.
+    app.toasts.items.clear();
+    type_text(&mut app, "try /rev");
+    press(&mut app, KeyCode::Tab);
+    type_text(&mut app, " + /dep");
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Enter);
+    let frames = drain_requests(&mut rx);
+    let exp_rev = frames
+        .iter()
+        .find(|f| matches!(&f.req, Request::ExpandCommand { name, .. } if name == "review"))
+        .unwrap();
+    let exp_dep = frames
+        .iter()
+        .find(|f| matches!(&f.req, Request::ExpandCommand { name, .. } if name == "deploy"))
+        .unwrap();
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
+        id: exp_rev.id.unwrap(),
+        ok: false,
+        result: serde_json::Value::Null,
+        error: Some("template failed".into()),
+        code: None,
+    }));
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
+        id: exp_dep.id.unwrap(),
+        ok: true,
+        result: json!({ "text": "DEPLOY_BODY" }),
+        error: None,
+        code: None,
+    }));
+    assert!(
+        drain_requests(&mut rx).is_empty(),
+        "failed batch must not send prompt"
+    );
+    assert!(
+        app.toasts
+            .items
+            .iter()
+            .any(|t| t.level == ToastLevel::Error && t.text.contains("template failed")),
+        "error toast must be surfaced"
     );
 }

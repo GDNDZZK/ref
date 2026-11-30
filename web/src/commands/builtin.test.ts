@@ -6,6 +6,7 @@ import { info } from '../model/testMessages.ts'
 import { useConnectionStore } from '../stores/connection.ts'
 import { useDialogsStore } from '../stores/dialogs.ts'
 import { useMcpStore } from '../stores/mcp.ts'
+import { useLayoutStore } from '../stores/layout.ts'
 import { useNoticesStore } from '../stores/notices.ts'
 import { useWorkspaceStore } from '../stores/workspace.ts'
 import { registerBuiltinCommands } from './builtin.ts'
@@ -202,5 +203,25 @@ describe('built-in commands', () => {
 
     await commands.runSlash('/stash sprint-1')
     expect(stashSpy).toHaveBeenCalledWith('sprint-1')
+  })
+
+  it('keeps watch and zoom commands enabled on narrow viewports', () => {
+    registerBuiltinCommands()
+    const commands = useCommandsStore()
+    const layout = useLayoutStore()
+    const workspace = useWorkspaceStore()
+
+    layout.narrow = true
+    const watch = commands.find('watch')!
+    expect(watch.enabled ? watch.enabled('') : true).toBe(true)
+
+    workspace.mode = 'split'
+    workspace.onFrame({
+      kind: 'sessions',
+      sessions: [info({ id: 'ses_1', live: true, attached: 0 })],
+    })
+    workspace.focusTile('ses_1')
+    const zoom = commands.find('zoom')!
+    expect(zoom.enabled?.('ses_1')).toBe(true)
   })
 })

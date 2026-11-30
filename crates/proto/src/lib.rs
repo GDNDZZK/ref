@@ -1609,6 +1609,23 @@ pub enum SessionEvent {
     Error {
         text: String,
     },
+    /// Streaming progress of a context compaction call (transient; not persisted).
+    /// `reset` clears any prior partial buffer (start of a new attempt or retry).
+    /// `done` clears the live stream when compaction finishes or aborts.
+    CompactionStream {
+        #[serde(default)]
+        reset: bool,
+        #[serde(default)]
+        text_delta: String,
+        #[serde(default)]
+        reasoning_delta: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        #[serde(default)]
+        done: bool,
+    },
     /// Session closed / unloaded.
     Closed,
 }

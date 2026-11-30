@@ -329,7 +329,7 @@ Rectangle {
 				id: collapseButton
 				anchors { right: parent.right; rightMargin: 14; verticalCenter: parent.verticalCenter }
 				buttonSize: 32
-				iconName: "sidebar"
+				iconName: "sidebar-close"
 				Accessible.name: qsTr("Hide sidebar")
 				onClicked: sidebar.collapseRequested()
 			}

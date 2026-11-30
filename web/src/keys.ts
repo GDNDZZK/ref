@@ -6,6 +6,7 @@ export const Key = {
   Escape: 'Escape',
   Tab: 'Tab',
   Backspace: 'Backspace',
+  Delete: 'Delete',
   Space: ' ',
   ArrowUp: 'ArrowUp',
   ArrowDown: 'ArrowDown',

@@ -31,6 +31,7 @@ import { scrollArrived, scrollStep } from '../motion/chase.ts'
 import { useFrame } from '../motion/useFrame.ts'
 import { metrics } from '../theme/generated/theme.ts'
 import BlockView from './BlockView.vue'
+import CompactionStreamBlock from './CompactionStreamBlock.vue'
 import ImageLightbox from './ImageLightbox.vue'
 import type { LightboxItem } from './ImageLightbox.vue'
 import OlderMessages from './OlderMessages.vue'
@@ -386,6 +387,18 @@ watch([() => visibleRange.value.start, () => visibleRange.value.end, virtualized
   requestVisibleRange(),
 )
 
+watch(
+  () => [
+    props.session.compactionStream?.active,
+    props.session.compactionStream?.text,
+    props.session.compactionStream?.reasoning,
+    props.session.compactionStream?.note,
+  ],
+  () => {
+    if (following.value) chaseEnd()
+  },
+  { flush: 'post' },
+)
 function syncViewportMetrics(): void {
   const view = scroller.value
   if (view) {
@@ -720,6 +733,7 @@ onBeforeUnmount(() => {
           @gone="onGone(row.block.key)"
         />
       </template>
+      <CompactionStreamBlock v-if="session.compactionStream?.active" :session="session" />
     </div>
     <div class="footer" />
     <ImageLightbox

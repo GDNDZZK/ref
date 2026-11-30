@@ -30,6 +30,11 @@ class SessionController : public QObject
 	Q_PROPERTY(bool moreBefore READ hasMoreBefore NOTIFY moreBeforeChanged)
 	Q_PROPERTY(bool loadingOlder READ isLoadingOlder NOTIFY loadingOlderChanged)
 	Q_PROPERTY(QString rangeError READ rangeError NOTIFY rangeErrorChanged)
+	Q_PROPERTY(bool compactingActive READ isCompactingActive NOTIFY compactionStreamChanged)
+	Q_PROPERTY(QString compactingText READ compactingText NOTIFY compactionStreamChanged)
+	Q_PROPERTY(QString compactingReasoning READ compactingReasoning NOTIFY compactionStreamChanged)
+	Q_PROPERTY(QString compactingModel READ compactingModel NOTIFY compactionStreamChanged)
+	Q_PROPERTY(QString compactingNote READ compactingNote NOTIFY compactionStreamChanged)
 
 public:
 	template<typename T>
@@ -85,6 +90,11 @@ public:
 	QCoro::Task<Result<void>> loadOlder();
 
 	const QString& rangeError() const { return m_rangeError; }
+	bool isCompactingActive() const { return m_compactingActive; }
+	const QString& compactingText() const { return m_compactingText; }
+	const QString& compactingReasoning() const { return m_compactingReasoning; }
+	const QString& compactingModel() const { return m_compactingModel; }
+	const QString& compactingNote() const { return m_compactingNote; }
 	void setVisibleSeqRange(quint64 startSeq, quint64 endSeq);
 	void retryRangeFetch();
 	void setFollowing(bool following);
@@ -136,6 +146,7 @@ signals:
 	void evicted();
 	void messagesEvicted(const QStringList& messageIds);
 	void rangeErrorChanged();
+	void compactionStreamChanged();
 	// The backend reported a problem with the session (an Error event).
 	void errorReported(const QString& text);
 	// Attaching again after a reconnect failed, e.g. because the session is gone.
@@ -159,6 +170,8 @@ private:
 	void setMoreBefore(bool moreBefore);
 	void setLoadingOlder(bool loading);
 	void setRangeError(const QString& error);
+	void applyCompactionStream(const proto::CompactionStreamEvent& event);
+	void clearCompactionStream();
 
 	client::Backend& m_backend;
 	ConversationModel m_model;
@@ -172,6 +185,11 @@ private:
 	bool m_moreBefore = false;
 	bool m_loadingOlder = false;
 	QString m_rangeError;
+	bool m_compactingActive = false;
+	QString m_compactingText;
+	QString m_compactingReasoning;
+	QString m_compactingModel;
+	QString m_compactingNote;
 	bool m_following = true;
 	QTimer m_rangeFetchTimer;
 	quint64 m_pendingFetchStart = 0;

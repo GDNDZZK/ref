@@ -6,19 +6,24 @@
 
 import { reactive, ref } from 'vue'
 import type { RefApi } from '../net/api.ts'
-import type { NamedImage, ToastLevel } from '../proto/generated'
+import type { ImageData, NamedImage, ToastLevel } from '../proto/generated'
 import { CompletionController, SLASH_PREFIX } from './completion.ts'
 import type { AgentChoice, ModelChoice, SessionChoice, SlashCommand } from './completion.ts'
 import {
   attachImage,
   clearDraft,
+  deleteTokenAt,
   dropOrphanAttachments,
   emptyDraft,
+  expandSelection,
   insertToken,
+  replaceTextWithCommandSpan,
   restoreInto,
+  snapCursor,
   submissionOf,
+  syncCommandSpans,
 } from './draft.ts'
-import type { Draft } from './draft.ts'
+import type { CommandSpan, Draft } from './draft.ts'
 import { onDraftRestored } from './draftBus.ts'
 import { HistoryBrowser } from './history.ts'
 import type { PromptHistory } from './history.ts'
@@ -164,21 +169,40 @@ export class SessionComposer {
     const edited = text !== this.draft.text
     this.cursor = cursor
     if (edited) {
+      const prevText = this.draft.text
       this.draft.text = text
+      this.draft.commandSpans = syncCommandSpans(prevText, text, this.draft.commandSpans, cursor)
       this.browser.reset()
       dropOrphanAttachments(this.draft)
     }
     this.completionController.update(this.draft.text, cursor, this.draft.shell, edited)
   }
 
+  snapCursor(cursor: number, previousCursor?: number): number {
+    return snapCursor(this.draft, cursor, previousCursor)
+  }
+
+  expandSelection(start: number, end: number): { start: number; end: number; changed: boolean } {
+    return expandSelection(this.draft, start, end)
+  }
+
+  deleteTokenAt(cursor: number, backward: boolean): number | undefined {
+    const nextCursor = deleteTokenAt(this.draft, cursor, backward)
+    if (nextCursor === undefined) return undefined
+    this.cursor = nextCursor
+    this.browser.reset()
+    this.completionController.update(this.draft.text, nextCursor, this.draft.shell, true)
+    return nextCursor
+  }
+
   // Replaces the text and puts the caret at its end; returns the caret.
   private setText(text: string): number {
     this.draft.text = text
+    this.draft.commandSpans = []
     this.cursor = text.length
     this.completionController.update(text, this.cursor, this.draft.shell, true)
     return this.cursor
   }
-
   // `!` typed into an empty box switches to shell mode; Backspace on the empty box leaves it.
   enterShell(): void {
     this.draft.shell = true
@@ -217,6 +241,7 @@ export class SessionComposer {
     const shell = entry.startsWith(SHELL_PREFIX)
     this.draft.shell = shell
     this.completionController.close()
+    this.draft.commandSpans = []
     this.draft.text = shell ? entry.slice(SHELL_PREFIX.length) : entry
     this.cursor = this.draft.text.length
     return this.cursor
@@ -248,51 +273,55 @@ export class SessionComposer {
       return this.acceptCommand(item.value, completion.start, completion.end ?? this.cursor, run)
     }
 
-    const text = this.draft.text
     const end = completion.end ?? this.cursor
-    const replaced = text.slice(0, completion.start) + item.value + text.slice(end)
-    this.cursor = completion.start + item.value.length
-    this.draft.text = replaced
+    this.cursor = replaceTextWithCommandSpan(this.draft, completion.start, end, item.value)
 
     if (run && completion.commitOnEnter) {
       void this.submit()
       return undefined
     }
 
-    this.completionController.update(replaced, this.cursor, this.draft.shell, true)
+    this.completionController.update(this.draft.text, this.cursor, this.draft.shell, true)
     return this.cursor
   }
 
   private acceptCommand(value: string, start: number, end: number, run: boolean): number | undefined {
     const text = this.draft.text
+    const name = value.trim().slice(SLASH_PREFIX.length)
+    const commands = this.host.slashCommands()
+    const command = commands.find((candidate) => candidate.name === name)
+    const isCustom = command?.custom ?? false
     const hasSurroundingText = text.slice(0, start).trim() !== '' || text.slice(end).trim() !== ''
     if (hasSurroundingText) {
       const restStart = value.endsWith(' ') && text[end] === ' ' ? end + 1 : end
-      const replaced = text.slice(0, start) + value + text.slice(restStart)
-      this.draft.text = replaced
-      this.cursor = start + value.length
-      this.completionController.update(replaced, this.cursor, this.draft.shell, true)
+      this.cursor = replaceTextWithCommandSpan(
+        this.draft,
+        start,
+        restStart,
+        value,
+        isCustom ? name : undefined,
+      )
+      this.completionController.update(this.draft.text, this.cursor, this.draft.shell, true)
       if (!value.endsWith(' ')) this.completionController.dismiss()
       return this.cursor
     }
 
-    const name = value.trim().slice(SLASH_PREFIX.length)
-    const commands = this.host.slashCommands()
-    const command = commands.find((candidate) => candidate.name === name)
     const requiresArgs = command?.requiresArgs ?? false
-
     const typed = text.slice(start, end).trim().replace(/^\/+/, '').toLowerCase()
     const typedCommand = commands.find(
       (c) => c.name.toLowerCase() === typed || c.aliases.some((alias) => alias.toLowerCase() === typed),
     )
     const typedFully = (typedCommand?.name ?? typed).toLowerCase() === name.toLowerCase()
     if (run && (!requiresArgs || typedFully)) {
-      this.draft.text = `${SLASH_PREFIX}${name}`
+      const token = `${SLASH_PREFIX}${name}`
+      this.cursor = replaceTextWithCommandSpan(this.draft, 0, text.length, token, isCustom ? name : undefined)
       void this.submit()
       return undefined
     }
 
-    const caret = this.setText(value)
+    const caret = replaceTextWithCommandSpan(this.draft, 0, text.length, value, isCustom ? name : undefined)
+    this.cursor = caret
+    this.completionController.update(this.draft.text, caret, this.draft.shell, true)
     if (!value.endsWith(' ')) this.completionController.dismiss()
     return caret
   }
@@ -311,12 +340,7 @@ export class SessionComposer {
       )
   }
 
-  private async runCommand(command: SlashCommand, line: string): Promise<void> {
-    if (command.custom) {
-      const args = line.replace(/^\/\S+\s*/, '')
-      await this.runCustomCommand(command.name, args)
-      return
-    }
+  private async runBuiltinCommand(line: string): Promise<void> {
     try {
       await this.host.runSlash(line)
     } catch (error) {
@@ -326,11 +350,13 @@ export class SessionComposer {
 
   // The x on a thumbnail: the token goes from the text (with the space after it), and the image with it.
   removeAttachment(token: string): void {
-    this.draft.text = this.draft.text.replace(`${token} `, '').replace(token, '')
+    const prevText = this.draft.text
+    const nextText = prevText.replace(`${token} `, '').replace(token, '')
+    this.draft.text = nextText
+    this.draft.commandSpans = syncCommandSpans(prevText, nextText, this.draft.commandSpans)
     this.cursor = Math.min(this.cursor, this.draft.text.length)
     dropOrphanAttachments(this.draft)
   }
-
   // Ctrl+C: empties the box. A long text goes to the history first, so it is not lost.
   clear(): void {
     const text = this.draft.text.trim()
@@ -353,27 +379,34 @@ export class SessionComposer {
 
     if (draft.shell) return this.submitShell(trimmed)
     const command = this.commandIn(trimmed)
-    if (!command) {
-      const singleSlash = SINGLE_SLASH_TOKEN.exec(trimmed)
-      if (singleSlash && draft.attachments.length === 0) {
-        const unknownName = singleSlash[1]!
-        const suggestion = suggestSlashCommand(unknownName, this.host.slashCommands())
-        if (suggestion) {
-          this.host.toast('warn', 'composer.toast.unknownCommandSuggest', {
-            name: unknownName,
-            suggestion,
-          })
-        } else {
-          this.host.toast('warn', 'composer.toast.unknownCommand', { name: unknownName })
-        }
-        return
-      }
-      return this.submitPrompt()
+    if (command && !command.custom) {
+      this.host.history.push(trimmed)
+      clearDraft(draft)
+      await this.runBuiltinCommand(trimmed)
+      return
     }
 
-    this.host.history.push(trimmed)
-    clearDraft(draft)
-    await this.runCommand(command, trimmed)
+    if (draft.commandSpans.length > 0) {
+      await this.submitWithCommandSpans()
+      return
+    }
+
+    const singleSlash = SINGLE_SLASH_TOKEN.exec(trimmed)
+    if (singleSlash && draft.attachments.length === 0 && !command) {
+      const unknownName = singleSlash[1]!
+      const suggestion = suggestSlashCommand(unknownName, this.host.slashCommands())
+      if (suggestion) {
+        this.host.toast('warn', 'composer.toast.unknownCommandSuggest', {
+          name: unknownName,
+          suggestion,
+        })
+      } else {
+        this.host.toast('warn', 'composer.toast.unknownCommand', { name: unknownName })
+      }
+      return
+    }
+
+    await this.submitPrompt()
   }
 
   private async submitShell(command: string): Promise<void> {
@@ -393,6 +426,68 @@ export class SessionComposer {
     this.host.history.push(text)
     clearDraft(this.draft)
     await this.sendPrompt(text, images)
+  }
+
+  private async submitWithCommandSpans(): Promise<void> {
+    const originalText = this.draft.text
+    const originalSpans = this.draft.commandSpans.map((span) => ({ ...span }))
+    const { images } = submissionOf(this.draft)
+    const namedImages: NamedImage[] = this.draft.attachments
+      .filter((attachment) => originalText.includes(attachment.token))
+      .map((attachment) => ({ ...attachment.image, name: attachment.name }))
+    const isLeadingSingle =
+      originalSpans.length === 1 && originalText.slice(0, originalSpans[0]!.start).trim() === ''
+
+    this.host.history.push(isLeadingSingle ? originalText.trim() : originalText)
+    clearDraft(this.draft)
+    this.cursor = 0
+
+    try {
+      let finalText: string
+      if (isLeadingSingle) {
+        const span = originalSpans[0]!
+        const args = originalText.slice(span.end).trim()
+        finalText = await this.host.api().expandCommand(span.name, args, this.host.cwd())
+        if (finalText.trim() === '') {
+          this.host.toast('warn', 'composer.toast.expandedToNothing')
+          return
+        }
+      } else {
+        let assembled = ''
+        let pos = 0
+        for (const span of originalSpans) {
+          const expanded = await this.host.api().expandCommand(span.name, '', this.host.cwd())
+          assembled += originalText.slice(pos, span.start) + expanded
+          pos = span.end
+        }
+        assembled += originalText.slice(pos)
+        finalText = assembled
+        if (finalText.trim() === '' && images.length === 0) {
+          this.host.toast('warn', 'composer.toast.expandedToNothing')
+          return
+        }
+      }
+
+      await this.sendExpandedPrompt(finalText, images, originalText, namedImages, originalSpans)
+    } catch (error) {
+      this.restore(originalText, namedImages, originalSpans)
+      this.host.reportError(error)
+    }
+  }
+
+  private async sendExpandedPrompt(
+    text: string,
+    images: ImageData[],
+    originalText: string,
+    namedImages: NamedImage[],
+    originalSpans: CommandSpan[],
+  ): Promise<void> {
+    try {
+      await this.host.api().prompt(this.host.sessionId, text, images)
+    } catch (error) {
+      this.restore(originalText, namedImages, originalSpans)
+      this.host.reportError(error)
+    }
   }
 
   // On failure the prompt goes back into the box, so nothing typed is lost.
@@ -468,8 +563,8 @@ export class SessionComposer {
   }
 
   // A prompt taken back (undo, queue): into the box, after a blank line if something is typed.
-  restore(text: string, images: readonly NamedImage[]): number {
-    this.cursor = restoreInto(this.draft, text, images)
+  restore(text: string, images: readonly NamedImage[], commandSpans: readonly CommandSpan[] = []): number {
+    this.cursor = restoreInto(this.draft, text, images, commandSpans)
     this.completionController.close()
     return this.cursor
   }

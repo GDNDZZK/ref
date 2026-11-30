@@ -308,7 +308,7 @@ Item {
 				id: zoomButton
 				anchors { right: parent.right; rightMargin: 4; verticalCenter: parent.verticalCenter }
 				buttonSize: 28
-				iconName: "maximize"
+				iconName: "tile-expand"
 				Accessible.name: qsTr("Zoom in")
 				onClicked: Workspace.zoomTile(tile.sessionId)
 			}

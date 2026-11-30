@@ -20,7 +20,7 @@ CircleButton {
 	readonly property bool isCreateIcon: iconName === "plus"
 	readonly property bool isDangerIcon: isClose || iconName === "trash"
 	readonly property bool isWarningIcon: iconName === "retry" || iconName === "bell"
-	readonly property bool isInfoIcon: iconName === "folder" || iconName === "folder-open" || iconName === "stash" || iconName === "stash-count" || iconName === "file-text"
+	readonly property bool isInfoIcon: iconName === "folder" || iconName === "folder-open" || iconName === "stash" || iconName === "stash-count" || iconName === "unstash" || iconName === "file-text"
 	readonly property bool isNeutralIcon: iconName === "minus" || iconName === "bell-off"
 	readonly property bool isAccentActive: Qt.colorEqual(iconColor, Theme.accentText)
 	readonly property bool isMutedDefault: Qt.colorEqual(iconColor, Theme.textMuted)
@@ -31,8 +31,11 @@ CircleButton {
 		|| iconName === "float-return"
 		|| iconName === "split"
 		|| iconName === "sidebar"
+		|| iconName === "sidebar-close"
 		|| iconName === "maximize"
 		|| iconName === "restore"
+		|| iconName === "tile-expand"
+		|| iconName === "tile-collapse"
 		|| iconName === "plus"
 		|| iconName === "minus"
 		|| iconName === "close"
@@ -42,6 +45,7 @@ CircleButton {
 		|| iconName === "trash"
 		|| iconName === "stash"
 		|| iconName === "stash-count"
+		|| iconName === "unstash"
 		|| iconName === "bell"
 		|| iconName === "bell-off"
 		|| iconName === "sliders"
@@ -90,10 +94,15 @@ CircleButton {
 		case "float-return":
 			return floatGlyph
 		case "split": return splitGlyph
-		case "sidebar": return sidebarGlyph
+		case "sidebar":
+		case "sidebar-close":
+			return sidebarGlyph
 		case "maximize":
 		case "restore":
 			return windowSizeGlyph
+		case "tile-expand":
+		case "tile-collapse":
+			return tileZoomGlyph
 		case "plus": return plusGlyph
 		case "minus": return minusGlyph
 		case "close": return closeGlyph
@@ -105,6 +114,7 @@ CircleButton {
 		case "stash":
 		case "stash-count":
 			return stashGlyph
+		case "unstash": return unstashGlyph
 		case "bell":
 		case "bell-off":
 			return bellGlyph
@@ -296,53 +306,138 @@ CircleButton {
 		}
 	}
 
-	// 3. Sidebar: outer frame with an independent vertical divider + softly tinted panel sliding out.
+	// 3. Sidebar / Sidebar-Close: HiDPI Canvas 1:1 reproduction of sidebar-20.svg & sidebar-close-20.svg.
+	// Collapsed ("sidebar") previews sliding right to expand; expanded ("sidebar-close") shows a wider panel
+	// + left chevron and previews sliding left to collapse.
 	Component {
 		id: sidebarGlyph
 
 		Item {
 			id: sidebarRoot
 			anchors.fill: parent
-			readonly property real u: iconButton.unitScale
-			readonly property real st: iconButton.strokeWidth
+			readonly property real pad: 3
+			readonly property bool isClose: iconButton.iconName === "sidebar-close"
+			property real hoverVal: iconButton.pressed ? -0.25 : (iconButton.hovered ? 1.0 : 0.0)
+			property real divX: isClose
+				? (iconButton.pressed ? 7.4 : (iconButton.hovered ? 6.2 : 9.0))
+				: (iconButton.pressed ? 8.0 : (iconButton.hovered ? 9.4 : 7.0))
+			property color strokeColor: iconButton.iconColor
+			property color accentColor: iconButton.hovered && iconButton.isMutedDefault ? Theme.accentText : iconButton.iconColor
 
-			Rectangle {
-				x: 2 * sidebarRoot.u + sidebarRoot.st * 0.7
-				y: 3 * sidebarRoot.u + sidebarRoot.st * 0.7
-				width: Math.max(0, sidebarDivider.x - x + sidebarRoot.st * 0.5)
-				height: 14 * sidebarRoot.u - sidebarRoot.st * 1.4
-				radius: 1.4 * sidebarRoot.u
-				color: iconButton.iconColor
-				opacity: iconButton.hovered ? 0.22 : 0.08
+			Behavior on hoverVal { SpringAnimation { spring: 5.0; damping: 0.28; epsilon: 0.004 } }
+			Behavior on divX { SpringAnimation { spring: 4.8; damping: 0.28; epsilon: 0.02 } }
+			Behavior on strokeColor { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+			Behavior on accentColor { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
 
-				Behavior on opacity { NumberAnimation { duration: Motion.standard; easing.type: Motion.ease } }
-				Behavior on color { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+			onHoverValChanged: sidebarCanvas.requestPaint()
+			onIsCloseChanged: sidebarCanvas.requestPaint()
+			onDivXChanged: sidebarCanvas.requestPaint()
+			onStrokeColorChanged: sidebarCanvas.requestPaint()
+			onAccentColorChanged: sidebarCanvas.requestPaint()
+
+			Connections {
+				target: iconButton
+				function onGlyphPixelScaleChanged() { sidebarCanvas.requestPaint() }
 			}
 
-			Rectangle {
-				x: 2 * sidebarRoot.u
-				y: 3 * sidebarRoot.u
-				width: 16 * sidebarRoot.u
-				height: 14 * sidebarRoot.u
-				radius: 3 * sidebarRoot.u
-				color: "transparent"
-				border.width: sidebarRoot.st
-				border.color: iconButton.iconColor
+			Canvas {
+				id: sidebarCanvas
+				x: -sidebarRoot.pad
+				y: -sidebarRoot.pad
+				readonly property real logicalW: sidebarRoot.width + 2 * sidebarRoot.pad
+				readonly property real logicalH: sidebarRoot.height + 2 * sidebarRoot.pad
+				width: Math.max(1, Math.ceil(logicalW * iconButton.glyphPixelScale))
+				height: Math.max(1, Math.ceil(logicalH * iconButton.glyphPixelScale))
+				transformOrigin: Item.TopLeft
+				scale: 1 / iconButton.glyphPixelScale
+				renderTarget: Canvas.Image
 
-				Behavior on border.color { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
-			}
+				onWidthChanged: requestPaint()
+				onHeightChanged: requestPaint()
+				Component.onCompleted: requestPaint()
 
-			Rectangle {
-				id: sidebarDivider
-				x: (iconButton.hovered ? 8.4 : 6.0) * sidebarRoot.u
-				y: 3 * sidebarRoot.u
-				width: sidebarRoot.st
-				height: 14 * sidebarRoot.u
-				radius: sidebarRoot.st * 0.5
-				color: iconButton.iconColor
+				function traceFrame(ctx) {
+					ctx.beginPath()
+					ctx.moveTo(5.0, 4.0)
+					ctx.lineTo(15.0, 4.0)
+					ctx.arcTo(17.0, 4.0, 17.0, 6.0, 2.0)
+					ctx.lineTo(17.0, 14.0)
+					ctx.arcTo(17.0, 16.0, 15.0, 16.0, 2.0)
+					ctx.lineTo(5.0, 16.0)
+					ctx.arcTo(3.0, 16.0, 3.0, 14.0, 2.0)
+					ctx.lineTo(3.0, 6.0)
+					ctx.arcTo(3.0, 4.0, 5.0, 4.0, 2.0)
+					ctx.closePath()
+				}
 
-				Behavior on x { SpringAnimation { spring: 4.8; damping: 0.28; epsilon: 0.05 } }
-				Behavior on color { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+				onPaint: {
+					const ctx = getContext("2d")
+					if (!ctx || sidebarRoot.width <= 0 || sidebarRoot.height <= 0)
+						return
+					ctx.setTransform(1, 0, 0, 1, 0, 0)
+					ctx.clearRect(0, 0, width, height)
+					const ps = iconButton.glyphPixelScale
+					const u = sidebarRoot.width / 20.0
+					ctx.setTransform(ps, 0, 0, ps, 0, 0)
+					ctx.translate(sidebarRoot.pad, sidebarRoot.pad)
+					ctx.scale(u, u)
+
+					const hv = sidebarRoot.hoverVal
+					const hClamped = Math.max(0, Math.min(1, hv))
+					const dx = Math.max(4.5, Math.min(14.5, sidebarRoot.divX))
+					const lw = iconButton.strokeWidth / Math.max(0.5, u)
+
+					ctx.lineWidth = lw
+					ctx.lineCap = "round"
+					ctx.lineJoin = "round"
+
+					// 1. Softly tinted left sidebar interior clipped cleanly inside the rounded frame.
+					const panelAlpha = sidebarRoot.isClose
+						? (0.16 - 0.10 * hClamped)
+						: (0.08 + 0.14 * hClamped)
+					if (panelAlpha > 0.005) {
+						ctx.save()
+						traceFrame(ctx)
+						ctx.clip()
+						ctx.fillStyle = iconButton.glyphRgba(sidebarRoot.isClose ? sidebarRoot.strokeColor : sidebarRoot.accentColor, panelAlpha)
+						ctx.fillRect(3.0, 4.0, Math.max(0, dx - 3.0), 12.0)
+						ctx.restore()
+					}
+
+					// 2. Outer rounded window frame (exact sidebar-20.svg / sidebar-close-20.svg).
+					ctx.strokeStyle = iconButton.glyphRgba(sidebarRoot.strokeColor, 1.0)
+					traceFrame(ctx)
+					ctx.stroke()
+
+					// 3. Sliding vertical divider.
+					ctx.beginPath()
+					ctx.moveTo(dx, 4.0)
+					ctx.lineTo(dx, 16.0)
+					ctx.stroke()
+
+					// 4. Directional chevron cue: persistent '<' sliding left on sidebar-close; emerging '>' on sidebar hover.
+					if (sidebarRoot.isClose) {
+						const cx = 13.0 - 1.5 * hv
+						ctx.strokeStyle = iconButton.glyphRgba(sidebarRoot.accentColor, 1.0)
+						ctx.beginPath()
+						ctx.moveTo(cx + 1.0, 8.0)
+						ctx.lineTo(cx - 1.0, 10.0)
+						ctx.lineTo(cx + 1.0, 12.0)
+						ctx.stroke()
+					} else {
+						const cueAlpha = iconButton.smoothstep(0.06, 0.72, hv) * 0.92
+						if (cueAlpha > 0.01) {
+							const cx = 11.8 + 1.4 * hv
+							ctx.strokeStyle = iconButton.glyphRgba(sidebarRoot.accentColor, cueAlpha)
+							ctx.lineWidth = Math.max(1.5, lw * 0.88)
+							ctx.beginPath()
+							ctx.moveTo(cx - 0.9, 8.2)
+							ctx.lineTo(cx + 0.9, 10.0)
+							ctx.lineTo(cx - 0.9, 11.8)
+							ctx.stroke()
+						}
+					}
+				}
 			}
 		}
 	}
@@ -1772,6 +1867,206 @@ CircleButton {
 						ctx.stroke()
 						ctx.restore()
 					}
+				}
+			}
+		}
+	}
+
+	// 17. Tile-Expand / Tile-Collapse: HiDPI Canvas 1:1 reproduction of tile-expand-20.svg & tile-collapse-20.svg.
+	// Opposing diagonal arrows spread outward to preview tile zoom, or converge inward to return to split view.
+	Component {
+		id: tileZoomGlyph
+
+		Item {
+			id: tileZoomRoot
+			anchors.fill: parent
+			readonly property real pad: 4
+			readonly property bool isCollapse: iconButton.iconName === "tile-collapse"
+			property real hoverVal: iconButton.pressed ? -0.35 : (iconButton.hovered ? 1.0 : 0.0)
+			property color strokeColor: iconButton.hovered && iconButton.isMutedDefault ? Theme.accentText : iconButton.iconColor
+
+			Behavior on hoverVal { SpringAnimation { spring: 5.2; damping: 0.28; epsilon: 0.004 } }
+			onIsCollapseChanged: tileZoomCanvas.requestPaint()
+			Behavior on strokeColor { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+
+			onHoverValChanged: tileZoomCanvas.requestPaint()
+			onStrokeColorChanged: tileZoomCanvas.requestPaint()
+
+			Connections {
+				target: iconButton
+				function onGlyphPixelScaleChanged() { tileZoomCanvas.requestPaint() }
+			}
+
+			Canvas {
+				id: tileZoomCanvas
+				x: -tileZoomRoot.pad
+				y: -tileZoomRoot.pad
+				readonly property real logicalW: tileZoomRoot.width + 2 * tileZoomRoot.pad
+				readonly property real logicalH: tileZoomRoot.height + 2 * tileZoomRoot.pad
+				width: Math.max(1, Math.ceil(logicalW * iconButton.glyphPixelScale))
+				height: Math.max(1, Math.ceil(logicalH * iconButton.glyphPixelScale))
+				transformOrigin: Item.TopLeft
+				scale: 1 / iconButton.glyphPixelScale
+				renderTarget: Canvas.Image
+
+				onWidthChanged: requestPaint()
+				onHeightChanged: requestPaint()
+				Component.onCompleted: requestPaint()
+
+				onPaint: {
+					const ctx = getContext("2d")
+					if (!ctx || tileZoomRoot.width <= 0 || tileZoomRoot.height <= 0)
+						return
+					ctx.setTransform(1, 0, 0, 1, 0, 0)
+					ctx.clearRect(0, 0, width, height)
+					const ps = iconButton.glyphPixelScale
+					const u = tileZoomRoot.width / 20.0
+					ctx.setTransform(ps, 0, 0, ps, 0, 0)
+					ctx.translate(tileZoomRoot.pad, tileZoomRoot.pad)
+					ctx.scale(u, u)
+
+					const h = tileZoomRoot.hoverVal
+					const lw = iconButton.strokeWidth / Math.max(0.5, u)
+
+					ctx.strokeStyle = iconButton.glyphRgba(tileZoomRoot.strokeColor, 1.0)
+					ctx.lineWidth = lw
+					ctx.lineCap = "round"
+					ctx.lineJoin = "round"
+
+					if (!tileZoomRoot.isCollapse) {
+						// Tile-Expand: opposing outward diagonal arrows gliding outward along 45°.
+						const tipShift = 1.45 * h
+						const tailShift = 0.45 * h
+						ctx.beginPath()
+						// Top-right outward arrow
+						ctx.moveTo(13.0 + tipShift, 3.0 - tipShift)
+						ctx.lineTo(17.0 + tipShift, 3.0 - tipShift)
+						ctx.lineTo(17.0 + tipShift, 7.0 - tipShift)
+						ctx.moveTo(17.0 + tipShift, 3.0 - tipShift)
+						ctx.lineTo(12.0 + tailShift, 8.0 - tailShift)
+						// Bottom-left outward arrow
+						ctx.moveTo(7.0 - tipShift, 17.0 + tipShift)
+						ctx.lineTo(3.0 - tipShift, 17.0 + tipShift)
+						ctx.lineTo(3.0 - tipShift, 13.0 + tipShift)
+						ctx.moveTo(3.0 - tipShift, 17.0 + tipShift)
+						ctx.lineTo(8.0 - tailShift, 12.0 + tailShift)
+						ctx.stroke()
+					} else {
+						// Tile-Collapse: opposing inward diagonal arrows converging cleanly toward center.
+						const tipShift = 0.95 * h
+						const tailShift = 1.25 * h
+						ctx.beginPath()
+						// Top-right inward arrow
+						ctx.moveTo(12.0 - tipShift, 4.0 + tipShift)
+						ctx.lineTo(12.0 - tipShift, 8.0 + tipShift)
+						ctx.lineTo(16.0 - tipShift, 8.0 + tipShift)
+						ctx.moveTo(17.0 - tailShift, 3.0 + tailShift)
+						ctx.lineTo(12.0 - tipShift, 8.0 + tipShift)
+						// Bottom-left inward arrow
+						ctx.moveTo(4.0 + tipShift, 12.0 - tipShift)
+						ctx.lineTo(8.0 + tipShift, 12.0 - tipShift)
+						ctx.lineTo(8.0 + tipShift, 16.0 - tipShift)
+						ctx.moveTo(3.0 + tailShift, 17.0 - tailShift)
+						ctx.lineTo(8.0 + tipShift, 12.0 - tipShift)
+						ctx.stroke()
+					}
+				}
+			}
+		}
+	}
+
+	// 18. Unstash: HiDPI Canvas 1:1 reproduction of unstash-20.svg / unstash-16.svg.
+	// Rock-solid open stash tray stays completely anchored while the restore arrow lifts cleanly upward on hover.
+	Component {
+		id: unstashGlyph
+
+		Item {
+			id: unstashRoot
+			anchors.fill: parent
+			readonly property real pad: 4
+			property real lift: iconButton.pressed ? -0.25 : (iconButton.hovered ? 1.0 : 0.0)
+			property color trayColor: iconButton.iconColor
+			property color arrowColor: iconButton.hovered && iconButton.isMutedDefault ? Theme.infoText : iconButton.iconColor
+			property color tintColor: Theme.info
+
+			Behavior on lift { SpringAnimation { spring: 5.0; damping: 0.28; epsilon: 0.004 } }
+			Behavior on trayColor { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+			Behavior on arrowColor { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+
+			onLiftChanged: unstashCanvas.requestPaint()
+			onTrayColorChanged: unstashCanvas.requestPaint()
+			onArrowColorChanged: unstashCanvas.requestPaint()
+			onTintColorChanged: unstashCanvas.requestPaint()
+
+			Connections {
+				target: iconButton
+				function onGlyphPixelScaleChanged() { unstashCanvas.requestPaint() }
+			}
+
+			Canvas {
+				id: unstashCanvas
+				x: -unstashRoot.pad
+				y: -unstashRoot.pad
+				readonly property real logicalW: unstashRoot.width + 2 * unstashRoot.pad
+				readonly property real logicalH: unstashRoot.height + 2 * unstashRoot.pad
+				width: Math.max(1, Math.ceil(logicalW * iconButton.glyphPixelScale))
+				height: Math.max(1, Math.ceil(logicalH * iconButton.glyphPixelScale))
+				transformOrigin: Item.TopLeft
+				scale: 1 / iconButton.glyphPixelScale
+				renderTarget: Canvas.Image
+
+				onWidthChanged: requestPaint()
+				onHeightChanged: requestPaint()
+				Component.onCompleted: requestPaint()
+
+				onPaint: {
+					const ctx = getContext("2d")
+					if (!ctx || unstashRoot.width <= 0 || unstashRoot.height <= 0)
+						return
+					ctx.setTransform(1, 0, 0, 1, 0, 0)
+					ctx.clearRect(0, 0, width, height)
+					const ps = iconButton.glyphPixelScale
+					const u = unstashRoot.width / 20.0
+					ctx.setTransform(ps, 0, 0, ps, 0, 0)
+					ctx.translate(unstashRoot.pad, unstashRoot.pad)
+					ctx.scale(u, u)
+
+					const lv = unstashRoot.lift
+					const lClamped = Math.max(0, Math.min(1, lv))
+					const lw = iconButton.strokeWidth / Math.max(0.5, u)
+
+					ctx.lineWidth = lw
+					ctx.lineCap = "round"
+					ctx.lineJoin = "round"
+
+					// 1. Anchored open stash tray with subtle interior glow on hover.
+					ctx.beginPath()
+					ctx.moveTo(4.0, 10.0)
+					ctx.lineTo(3.0, 12.0)
+					ctx.lineTo(3.0, 15.0)
+					ctx.arcTo(3.0, 17.0, 5.0, 17.0, 2.0)
+					ctx.lineTo(15.0, 17.0)
+					ctx.arcTo(17.0, 17.0, 17.0, 15.0, 2.0)
+					ctx.lineTo(17.0, 12.0)
+					ctx.lineTo(16.0, 10.0)
+					if (lClamped > 0.01) {
+						ctx.fillStyle = iconButton.glyphRgba(unstashRoot.tintColor, 0.12 * lClamped)
+						ctx.fill()
+					}
+					ctx.strokeStyle = iconButton.glyphRgba(unstashRoot.trayColor, 1.0)
+					ctx.stroke()
+
+					// 2. Buoyant upward restore arrow lifting out of the tray.
+					const tipY = 3.0 - 2.1 * lv
+					const tailY = 13.0 - 1.45 * lv
+					ctx.strokeStyle = iconButton.glyphRgba(unstashRoot.arrowColor, 1.0)
+					ctx.beginPath()
+					ctx.moveTo(10.0, tailY)
+					ctx.lineTo(10.0, tipY)
+					ctx.moveTo(6.0, tipY + 4.0)
+					ctx.lineTo(10.0, tipY)
+					ctx.lineTo(14.0, tipY + 4.0)
+					ctx.stroke()
 				}
 			}
 		}

@@ -1,8 +1,9 @@
 <script setup lang="ts">
 // The window (Main.qml): the sidebar beside the content, which is one session or the split view,
 // with the corner buttons, toasts and dialogs on top.
-import { computed, ref, useTemplateRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import AnimatedIcon from './components/AnimatedIcon.vue'
 import BackendBanner from './components/BackendBanner.vue'
 import CircleButton from './components/CircleButton.vue'
 import ConnectionBanner from './components/ConnectionBanner.vue'
@@ -31,9 +32,11 @@ import { useConnectionStore } from './stores/connection.ts'
 import { useDialogsStore } from './stores/dialogs.ts'
 import { useLayoutStore } from './stores/layout.ts'
 import { useNoticesStore } from './stores/notices.ts'
+import { useNotificationsStore } from './stores/notifications.ts'
+import { useSettingsStore } from './stores/settings.ts'
 import { useWorkspaceStore } from './stores/workspace.ts'
 
-const { t } = useI18n()
+const { t, te } = useI18n()
 const connection = useConnectionStore()
 const workspace = useWorkspaceStore()
 const commands = useCommandsStore()
@@ -41,7 +44,8 @@ const dialogs = useDialogsStore()
 const layout = useLayoutStore()
 const SPLIT_FILTER_MENU_GAP_PX = 6
 const notices = useNoticesStore()
-
+const notifications = useNotificationsStore()
+const settings = useSettingsStore()
 registerBuiltinCommands()
 installCustomCommands()
 useShortcuts()
@@ -51,15 +55,6 @@ usePermissionKeys()
 watch(
   () => (workspace.current?.info ? liveLabel(workspace.current.info) : ''),
   (title) => setBaseTitle(title ? `${title} · ${APP_TITLE}` : APP_TITLE),
-  { immediate: true },
-)
-
-// A narrow window has no split view.
-watch(
-  () => layout.narrow && workspace.mode === 'split',
-  (mustLeave) => {
-    if (mustLeave) workspace.leaveSplit().catch(notices.pushError)
-  },
   { immediate: true },
 )
 
@@ -90,7 +85,28 @@ watch(
 )
 
 const splitLabel = computed(() => (workspace.mode === 'split' ? t('split.leave') : t('split.enter')))
-const showSplitFilter = computed(() => !layout.narrow && workspace.mode === 'split' && !workspace.zoomedId)
+const showSplitFilter = computed(() => workspace.mode === 'split' && !workspace.zoomedId)
+const notifyEnabled = computed(() => settings.settings.notifications.enabled)
+const notifyLabel = computed(() => {
+  if (notifyEnabled.value) {
+    return te('notifySettings.muteTooltip')
+      ? t('notifySettings.muteTooltip')
+      : 'Notifications on (click to mute)'
+  }
+  return te('notifySettings.unmuteTooltip')
+    ? t('notifySettings.unmuteTooltip')
+    : 'Notifications muted (click to enable)'
+})
+
+function toggleNotifications(): void {
+  const next = !notifyEnabled.value
+  settings.update((draft) => {
+    draft.notifications.enabled = next
+  })
+  if (next && notifications.availability === 'available' && notifications.permission === 'default') {
+    void notifications.requestPermission()
+  }
+}
 const liveById = computed(() => new Map<string, SessionInfo>(workspace.live.map((s) => [s.id, s])))
 const splitCreators = computed(() => {
   const ids = new Set<string>()
@@ -146,6 +162,98 @@ function toggleSplitFilterMenu(): void {
 function toggleSplit(): void {
   commands.run('watch').catch(notices.pushError)
 }
+
+const contentRef = useTemplateRef<HTMLElement>('contentEl')
+const leftCornerRef = useTemplateRef<HTMLElement>('leftCorner')
+const rightCornerRef = useTemplateRef<HTMLElement>('rightCorner')
+const splitFilterCapsuleRef = useTemplateRef<HTMLElement>('splitFilterCapsule')
+const SPLIT_FILTER_CORNER_GAP_PX = 8
+const SPLIT_FILTER_EDGE_INSET_PX = 14
+const splitFilterStacked = ref(layout.narrow)
+const splitFilterLeftPx = ref<number | undefined>(undefined)
+
+function updateSplitFilterPosition(): void {
+  if (!showSplitFilter.value) {
+    splitFilterStacked.value = layout.narrow
+    splitFilterLeftPx.value = undefined
+    return
+  }
+  const contentEl = contentRef.value
+  const capsuleEl = splitFilterCapsuleRef.value
+  const contentRect = contentEl?.getBoundingClientRect()
+  if (!contentEl || !capsuleEl || !contentRect || contentRect.width <= 0) {
+    splitFilterStacked.value = layout.narrow
+    splitFilterLeftPx.value = undefined
+    return
+  }
+  if (layout.narrow) {
+    splitFilterStacked.value = true
+    splitFilterLeftPx.value = undefined
+    return
+  }
+  const leftRect = leftCornerRef.value?.getBoundingClientRect()
+  const rightRect = rightCornerRef.value?.getBoundingClientRect()
+  const leftClear =
+    !layout.sidebarVisible && leftRect && leftRect.width > 0
+      ? leftRect.right - contentRect.left + SPLIT_FILTER_CORNER_GAP_PX
+      : SPLIT_FILTER_EDGE_INSET_PX
+  const rightClear =
+    rightRect && rightRect.width > 0
+      ? contentRect.right - rightRect.left + SPLIT_FILTER_CORNER_GAP_PX
+      : SPLIT_FILTER_EDGE_INSET_PX
+  const available = contentRect.width - leftClear - rightClear
+  const needed = Math.max(capsuleEl.scrollWidth, capsuleEl.offsetWidth)
+  if (needed <= 0 || available <= 0) {
+    splitFilterStacked.value = false
+    splitFilterLeftPx.value = undefined
+    return
+  }
+  if (available < needed) {
+    splitFilterStacked.value = true
+    splitFilterLeftPx.value = undefined
+    return
+  }
+  splitFilterStacked.value = false
+  const centered = (contentRect.width - needed) / 2
+  splitFilterLeftPx.value = Math.max(leftClear, Math.min(centered, contentRect.width - rightClear - needed))
+}
+
+let splitFilterObserver: ResizeObserver | undefined
+onMounted(() => {
+  if (typeof ResizeObserver !== 'undefined') {
+    splitFilterObserver = new ResizeObserver(() => updateSplitFilterPosition())
+    if (contentRef.value) splitFilterObserver.observe(contentRef.value)
+    if (rightCornerRef.value) splitFilterObserver.observe(rightCornerRef.value)
+    if (leftCornerRef.value) splitFilterObserver.observe(leftCornerRef.value)
+    if (splitFilterCapsuleRef.value) splitFilterObserver.observe(splitFilterCapsuleRef.value)
+  }
+  updateSplitFilterPosition()
+})
+onBeforeUnmount(() => splitFilterObserver?.disconnect())
+watch(
+  [
+    showSplitFilter,
+    () => layout.narrow,
+    () => layout.sidebarVisible,
+    () => workspace.splitFilter,
+    splitCreators,
+  ],
+  async () => {
+    await nextTick()
+    if (splitFilterObserver) {
+      if (leftCornerRef.value) splitFilterObserver.observe(leftCornerRef.value)
+      if (splitFilterCapsuleRef.value) splitFilterObserver.observe(splitFilterCapsuleRef.value)
+    }
+    updateSplitFilterPosition()
+  },
+  { flush: 'post' },
+)
+
+const splitFilterStyle = computed(() =>
+  !splitFilterStacked.value && splitFilterLeftPx.value !== undefined
+    ? { left: `${splitFilterLeftPx.value}px`, translate: '0 0' }
+    : undefined,
+)
 </script>
 
 <template>
@@ -160,7 +268,7 @@ function toggleSplit(): void {
           @click="layout.closeDrawer()"
         />
       </Transition>
-      <main class="content">
+      <main ref="contentEl" class="content">
         <BackendBanner />
         <ConnectionBanner />
         <NotificationPrompt />
@@ -189,25 +297,34 @@ function toggleSplit(): void {
             <p v-if="workspace.cwd" class="empty-cwd">{{ workspace.cwd }}</p>
           </div>
           <Transition name="split-fade" :css="!leavingZoomed">
-            <SplitView v-if="workspace.mode === 'split'" />
+            <SplitView v-if="workspace.mode === 'split'" :filter-stacked="splitFilterStacked" />
           </Transition>
         </div>
 
         <Transition name="fade">
-          <div v-if="!layout.sidebarVisible" class="corner left">
+          <div v-if="!layout.sidebarVisible" ref="leftCorner" class="corner left">
             <CircleButton :label="t('sidebar.show')" @click="layout.toggleSidebar()">
-              <Icon icon="sidebar-20" />
+              <AnimatedIcon name="sidebar" :size="20" />
             </CircleButton>
             <CircleButton
+              tone="success"
               :label="t('sidebar.newSession')"
               @click="commands.run('new').catch(notices.pushError)"
             >
-              <Icon icon="plus-20" />
+              <AnimatedIcon name="plus" :size="20" />
             </CircleButton>
           </div>
         </Transition>
         <Transition name="fade">
-          <div v-if="showSplitFilter" class="split-filter" role="group" :aria-label="t('split.filterLabel')">
+          <div
+            v-if="showSplitFilter"
+            ref="splitFilterCapsule"
+            class="split-filter"
+            :class="{ stacked: splitFilterStacked }"
+            :style="splitFilterStyle"
+            role="group"
+            :aria-label="t('split.filterLabel')"
+          >
             <button
               type="button"
               class="split-filter-pill"
@@ -258,23 +375,30 @@ function toggleSplit(): void {
             />
           </div>
         </Transition>
-        <div class="corner right">
+        <div ref="rightCorner" class="corner right">
           <CircleButton
-            v-if="!layout.narrow && workspace.mode === 'split' && workspace.zoomedId"
+            v-if="workspace.mode === 'split' && workspace.zoomedId"
             class="unzoom-button"
             :label="t('split.unzoom')"
             @click="workspace.unzoom()"
           >
-            <Icon icon="restore-20" />
+            <AnimatedIcon name="tile-collapse" :size="20" />
           </CircleButton>
           <CircleButton
-            v-if="!layout.narrow"
             class="split-button"
             :active="workspace.mode === 'split'"
             :label="splitLabel"
             @click="toggleSplit"
           >
-            <Icon icon="split-20" />
+            <AnimatedIcon name="split" :size="20" :active="workspace.mode === 'split'" />
+          </CircleButton>
+          <CircleButton
+            class="notify-button"
+            :tone="notifyEnabled ? 'warning' : 'neutral'"
+            :label="notifyLabel"
+            @click="toggleNotifications"
+          >
+            <AnimatedIcon :name="notifyEnabled ? 'bell' : 'bell-off'" :size="20" />
           </CircleButton>
           <ThemeToggle />
         </div>
@@ -381,12 +505,23 @@ function toggleSplit(): void {
   align-items: center;
   gap: 2px;
   height: 34px;
-  --split-filter-corner-reserve: 260px;
-  max-width: calc(100% - var(--split-filter-corner-reserve));
+  max-width: calc(100% - 2 * var(--corner-inset));
   padding: 3px;
   border-radius: 17px;
   background: var(--surface);
   box-shadow: inset 0 0 0 1px var(--border);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.split-filter::-webkit-scrollbar {
+  display: none;
+}
+
+.split-filter.stacked {
+  top: var(--sidebar-header-height);
+  left: 50%;
+  translate: -50% 0;
 }
 
 .split-filter-pill,

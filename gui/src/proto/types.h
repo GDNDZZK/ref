@@ -504,6 +504,15 @@ struct ErrorEvent
 {
 	QString text;
 };
+struct CompactionStreamEvent
+{
+	bool reset = false;
+	QString textDelta{};
+	QString reasoningDelta{};
+	std::optional<QString> model{};
+	std::optional<QString> note{};
+	bool done = false;
+};
 struct ClosedEvent
 {
 };
@@ -520,8 +529,8 @@ using SessionEvent = std::variant<InfoEvent,
                                   QuestionResolvedEvent,
                                   QueueEvent,
                                   ErrorEvent,
+                                  CompactionStreamEvent,
                                   ClosedEvent>;
-
 // ---- Server frames ------------------------------------------------------------------
 
 struct ResponseFrame

@@ -518,4 +518,92 @@ describe('Composer', () => {
     const source = readFileSync(resolve(process.cwd(), 'src/components/Composer.vue'), 'utf8')
     expect(source).toMatch(/\.input-backdrop\s+\.image-token\s*\{\s*color:\s*var\(--accent-text\);\s*\}/)
   })
+
+  it('opens the image picker, attaches picked files, and resets the file input value', async () => {
+    const { wrapper, composer } = setup()
+    const attachSpy = vi.spyOn(composer, 'attachFiles')
+    const fileInput = wrapper.get('input[type="file"]')
+    const fileInputEl = fileInput.element as HTMLInputElement
+    const clickSpy = vi.spyOn(fileInputEl, 'click').mockImplementation(() => {})
+    const png = new File([new Uint8Array([1, 2, 3])], 'picked.png', { type: 'image/png' })
+    let inputValue = 'C:\\fakepath\\picked.png'
+    Object.defineProperty(fileInputEl, 'value', {
+      get: () => inputValue,
+      set: (next: string) => {
+        inputValue = next
+      },
+      configurable: true,
+    })
+
+    await wrapper.get('button.attach-button').trigger('click')
+    expect(clickSpy).toHaveBeenCalledTimes(1)
+
+    await fileInput.trigger('change')
+    await vi.waitFor(() => expect(wrapper.findAll('.thumb')).toHaveLength(1))
+    expect(attachSpy).toHaveBeenCalledWith([png], '')
+    expect(inputValue).toBe('')
+    wrapper.unmount()
+  })
+
+  it('uses minmax(0, 1fr) on .box-slot and horizontal scroll on ComposerTags for portrait layouts', () => {
+    const composerSource = readFileSync(resolve(process.cwd(), 'src/components/Composer.vue'), 'utf8')
+    const tagsSource = readFileSync(resolve(process.cwd(), 'src/components/ComposerTags.vue'), 'utf8')
+    const paneSource = readFileSync(resolve(process.cwd(), 'src/components/SessionPane.vue'), 'utf8')
+    expect(composerSource).toMatch(/\.box-slot\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/s)
+    expect(tagsSource).toMatch(/\.tags\s*\{[^}]*overflow-x:\s*auto;[^}]*overflow-y:\s*hidden;/s)
+    expect(paneSource).toMatch(/\.column\s*\{[^}]*width:\s*100%;[^}]*min-width:\s*0;/s)
+  })
+
+  it('highlights only bound custom commands in backdrop and supports cursor snap and atomic deletion', async () => {
+    const { wrapper, composer, api } = setup({
+      attached: true,
+      extraCommands: [
+        { name: 'review', aliases: [], title: 'Review changes', requiresArgs: false, custom: true },
+      ],
+    })
+    const area = wrapper.get('textarea')
+    const areaEl = area.element as HTMLTextAreaElement
+
+    // Typing literal /review and closing with Esc does not bind a commandSpan or render command-token highlight.
+    await type(wrapper, '/review')
+    await area.trigger('input')
+    await press(wrapper, 'Escape')
+    expect(composer.draft.commandSpans).toEqual([])
+    expect(wrapper.find('.input-backdrop').exists()).toBe(false)
+    await press(wrapper, 'Enter')
+    expect(api.expandCommand).not.toHaveBeenCalled()
+    expect(api.prompt).toHaveBeenCalledWith('s1', '/review', [])
+
+    // Selecting /review from completion binds it and highlights only the bound token, not trailing literal /review.
+    await type(wrapper, 'please /rev and /review')
+    areaEl.setSelectionRange(11, 11)
+    await area.trigger('input')
+    await press(wrapper, 'Tab')
+    await flushPromises()
+    expect(value(wrapper)).toBe('please /review and /review')
+    expect(composer.draft.commandSpans).toEqual([{ start: 7, end: 14, name: 'review' }])
+    expect(wrapper.findAll('.input-backdrop span.command-token').map((el) => el.text())).toEqual(['/review'])
+
+    // ArrowLeft from token end snaps to token start; ArrowRight from token start snaps to token end.
+    areaEl.setSelectionRange(14, 14)
+    await press(wrapper, 'ArrowLeft')
+    expect(areaEl.selectionStart).toBe(7)
+    await press(wrapper, 'ArrowRight')
+    expect(areaEl.selectionStart).toBe(14)
+
+    // Clicking inside the token snaps to nearest edge.
+    areaEl.setSelectionRange(8, 8)
+    await area.trigger('click')
+    expect(areaEl.selectionStart).toBe(7)
+    areaEl.setSelectionRange(12, 12)
+    await area.trigger('click')
+    expect(areaEl.selectionStart).toBe(14)
+
+    // Backspace at token end atomically deletes the token + adjacent space.
+    await press(wrapper, 'Backspace')
+    expect(value(wrapper)).toBe('please and /review')
+    expect(composer.draft.commandSpans).toEqual([])
+    expect(wrapper.find('.input-backdrop').exists()).toBe(false)
+    wrapper.unmount()
+  })
 })

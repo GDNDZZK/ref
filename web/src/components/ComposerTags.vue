@@ -70,7 +70,17 @@ const modelTooltip = computed(() => {
 <style scoped>
 .tags {
   display: flex;
+  flex: 0 1 auto;
   align-items: center;
   min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+}
+
+.tags::-webkit-scrollbar {
+  display: none;
 }
 </style>

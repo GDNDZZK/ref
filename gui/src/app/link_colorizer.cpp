@@ -7,7 +7,9 @@
 #include <QTextDocument>
 #include <QTextFragment>
 #include <QTimer>
+#include <QVariantMap>
 
+#include <algorithm>
 using namespace Qt::StringLiterals;
 
 LinkHighlighter::LinkHighlighter(QTextDocument* document, const QColor& color, bool streaming)
@@ -87,6 +89,17 @@ void LinkHighlighter::setHighlightImageTokens(bool enabled)
 	runRehighlight();
 }
 
+void LinkHighlighter::setCommandSpans(QList<QPair<int, int>> spans)
+{
+	if(spans == m_commandSpans)
+	{
+		return;
+	}
+	m_commandSpans = std::move(spans);
+	m_timer.stop();
+	runRehighlight();
+}
+
 void LinkHighlighter::highlightBlock(const QString& text)
 {
 	const QTextBlock current = currentBlock();
@@ -100,19 +113,43 @@ void LinkHighlighter::highlightBlock(const QString& text)
 			setFormat(fragment.position() - current.position(), fragment.length(), format);
 		}
 	}
-	if(!m_highlightImageTokens || !m_color.isValid())
+	if(!m_color.isValid())
 	{
 		return;
 	}
-	static const QRegularExpression imageTokenPattern(u"\\[Image \\d+\\]"_s);
 	QTextCharFormat tokenFormat;
 	tokenFormat.setForeground(m_color);
-	for(const QRegularExpressionMatch& match : imageTokenPattern.globalMatch(text))
+	if(m_highlightImageTokens)
 	{
-		setFormat(static_cast<int>(match.capturedStart()), static_cast<int>(match.capturedLength()), tokenFormat);
+		static const QRegularExpression imageTokenPattern(u"\\[Image \\d+\\]"_s);
+		for(const QRegularExpressionMatch& match : imageTokenPattern.globalMatch(text))
+		{
+			setFormat(static_cast<int>(match.capturedStart()), static_cast<int>(match.capturedLength()), tokenFormat);
+		}
+	}
+	if(!m_commandSpans.isEmpty())
+	{
+		const int blockStart = current.position();
+		const int blockEnd = blockStart + static_cast<int>(text.size());
+		for(const auto& [spanStart, spanEnd] : m_commandSpans)
+		{
+			if(spanEnd <= blockStart)
+			{
+				continue;
+			}
+			if(spanStart >= blockEnd)
+			{
+				break;
+			}
+			const int localStart = std::max(spanStart, blockStart) - blockStart;
+			const int localEnd = std::min(spanEnd, blockEnd) - blockStart;
+			if(localEnd > localStart)
+			{
+				setFormat(localStart, localEnd - localStart, tokenFormat);
+			}
+		}
 	}
 }
-
 LinkColorizer::LinkColorizer(QObject* parent) : QObject(parent)
 {
 }
@@ -131,6 +168,10 @@ void LinkColorizer::setDocument(QQuickTextDocument* document)
 		if(m_highlightImageTokens)
 		{
 			m_highlighter->setHighlightImageTokens(true);
+		}
+		if(!m_commandSpans.isEmpty())
+		{
+			m_highlighter->setCommandSpans(m_commandSpans);
 		}
 	}
 	emit documentChanged();
@@ -176,4 +217,34 @@ void LinkColorizer::setHighlightImageTokens(bool enabled)
 		m_highlighter->setHighlightImageTokens(enabled);
 	}
 	emit highlightImageTokensChanged();
+}
+
+void LinkColorizer::setCommandSpans(const QVariantList& spans)
+{
+	if(m_rawCommandSpans == spans)
+	{
+		return;
+	}
+	QList<QPair<int, int>> parsed;
+	parsed.reserve(spans.size());
+	for(const QVariant& item : spans)
+	{
+		const QVariantMap map = item.toMap();
+		const int start = map.value(u"start"_s, -1).toInt();
+		const int end = map.value(u"end"_s, -1).toInt();
+		if(start >= 0 && end > start)
+		{
+			parsed.append({start, end});
+		}
+	}
+	std::ranges::sort(parsed, [](const auto& a, const auto& b) {
+		return a.first != b.first ? a.first < b.first : a.second < b.second;
+	});
+	m_rawCommandSpans = spans;
+	m_commandSpans = std::move(parsed);
+	if(m_highlighter)
+	{
+		m_highlighter->setCommandSpans(m_commandSpans);
+	}
+	emit commandSpansChanged();
 }
