@@ -42,7 +42,7 @@ const { t } = useI18n()
 
 const openServers = reactive(new Set<string>())
 const pasteLines = reactive<Record<string, string>>({})
-const commandDrafts = reactive<Record<string, { executable: string; args: string[] }>>({})
+const commandDrafts = reactive(new Map<string, { executable: string; args: string[] }>())
 const addingKind = ref<McpKind | null>(null)
 const newServerName = ref('')
 let lastEmittedDoc: JsonObject | undefined
@@ -72,11 +72,6 @@ function clearPasteLines(): void {
   }
 }
 
-function clearCommandDrafts(): void {
-  for (const key of Object.keys(commandDrafts)) {
-    delete commandDrafts[key]
-  }
-}
 const renames = useInlineRenameDrafts({
   exists: (key) => Object.hasOwn(currentMcpMap(), key),
   collisionMessage: () => t('config.editor.renameExists'),
@@ -90,9 +85,10 @@ const renames = useInlineRenameDrafts({
       pasteLines[target] = pasteLines[oldName]!
       delete pasteLines[oldName]
     }
-    if (Object.hasOwn(commandDrafts, oldName)) {
-      commandDrafts[target] = commandDrafts[oldName]!
-      delete commandDrafts[oldName]
+    const commandDraft = commandDrafts.get(oldName)
+    if (commandDraft) {
+      commandDrafts.set(target, commandDraft)
+      commandDrafts.delete(oldName)
     }
     emitDoc(setAt(currentDoc(), ['mcp'], renamed))
   },
@@ -130,7 +126,7 @@ const hasMissingExecutable = computed(() =>
 )
 
 const hasCommandDraft = computed(() =>
-  serverNames.value.some((name) => kindOf(name) === 'local' && Object.hasOwn(commandDrafts, name)),
+  serverNames.value.some((name) => kindOf(name) === 'local' && commandDrafts.has(name)),
 )
 
 const subEditorScope = useConfigSubEditorScope(
@@ -149,14 +145,14 @@ watch(
     renames.reconcileKeys(serverNames.value, !subEditorScope.hasHost)
     if (!subEditorScope.hasHost) {
       clearPasteLines()
-      clearCommandDrafts()
+      commandDrafts.clear()
     } else {
       const valid = new Set(serverNames.value)
       for (const key of Object.keys(pasteLines)) {
         if (!valid.has(key)) delete pasteLines[key]
       }
-      for (const key of Object.keys(commandDrafts)) {
-        if (!valid.has(key)) delete commandDrafts[key]
+      for (const key of commandDrafts.keys()) {
+        if (!valid.has(key)) commandDrafts.delete(key)
       }
     }
   },
@@ -166,7 +162,7 @@ if (subEditorScope.resetVersion) {
   watch(subEditorScope.resetVersion, () => {
     renames.clearAll()
     clearPasteLines()
-    clearCommandDrafts()
+    commandDrafts.clear()
   })
 }
 
@@ -216,7 +212,7 @@ function toggleServer(name: string): void {
 function removeServer(name: string): void {
   openServers.delete(name)
   delete pasteLines[name]
-  delete commandDrafts[name]
+  commandDrafts.delete(name)
   renames.remove(name)
   emitDoc(setAt(props.doc, ['mcp', name], undefined))
 }
@@ -234,7 +230,7 @@ function patchServerString(name: string, subPath: readonly string[], value: stri
   patchServer(name, subPath, normalizeTrimmedString(value))
 }
 function switchKind(name: string, nextKind: McpKind): void {
-  if (nextKind !== 'local') delete commandDrafts[name]
+  if (nextKind !== 'local') commandDrafts.delete(name)
   patchServer(name, ['type'], nextKind)
 }
 
@@ -254,8 +250,8 @@ function readCommandList(name: string): string[] {
 }
 
 function readCommandParts(name: string): { executable: string; args: string[] } {
-  if (Object.hasOwn(commandDrafts, name)) {
-    const draft = commandDrafts[name]!
+  const draft = commandDrafts.get(name)
+  if (draft) {
     return { executable: draft.executable, args: [...draft.args] }
   }
   const list = readCommandList(name)
@@ -266,7 +262,7 @@ function readCommandParts(name: string): { executable: string; args: string[] } 
 }
 
 function writeCommandList(name: string, items: readonly string[]): void {
-  delete commandDrafts[name]
+  commandDrafts.delete(name)
   let next = setAt(currentDoc(), ['mcp', name, 'args'], undefined)
   next = setAt(next, ['mcp', name, 'command'], [...items])
   emitDoc(next)
@@ -275,10 +271,10 @@ function writeCommandList(name: string, items: readonly string[]): void {
 function writeCommandParts(name: string, executable: string, args: readonly string[]): void {
   const cleanArgs = [...args]
   if (executable.trim() === '' && cleanArgs.length > 0) {
-    commandDrafts[name] = { executable, args: cleanArgs }
+    commandDrafts.set(name, { executable, args: cleanArgs })
     return
   }
-  delete commandDrafts[name]
+  commandDrafts.delete(name)
   const nextCommand = executable === '' && cleanArgs.length === 0 ? [] : [executable, ...cleanArgs]
   writeCommandList(name, nextCommand)
 }

@@ -1411,13 +1411,15 @@ impl App {
                 self.attach_fg(&sid);
                 match post {
                     Some(PostCreate::Prompt(t, imgs)) => self.send_prompt(&sid, t, imgs),
-                    Some(PostCreate::Shell(cmd_str)) => self.req(
-                        Request::Shell {
-                            session_id: sid,
-                            command: cmd_str,
-                        },
-                        Pending::Simple { ok: String::new() },
-                    ),
+                    Some(PostCreate::Shell(cmd_str)) => {
+                        self.req(
+                            Request::Shell {
+                                session_id: sid,
+                                command: cmd_str,
+                            },
+                            Pending::Simple { ok: String::new() },
+                        );
+                    }
                     None => {}
                 }
             }

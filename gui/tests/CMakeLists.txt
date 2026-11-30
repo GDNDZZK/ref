@@ -176,6 +176,7 @@ set(tool_block_singletons
 	SessionTools.qml
 	TodoStatus.qml
 	UiScale.qml
+	Activity.qml
 )
 set(tool_block_qml_names
 	${tool_block_singletons}
@@ -186,6 +187,7 @@ set(tool_block_qml_names
 	UserBlock.qml
 	ImageBlock.qml
 	ReasoningBlock.qml
+	CompactionStreamBlock.qml
 	MarkdownBlock.qml
 	TableBlock.qml
 	CodeBlock.qml
@@ -208,6 +210,7 @@ set(tool_block_qml_names
 	Chevron.qml
 	Pulse.qml
 	Ticker.qml
+	ShimmerText.qml
 	Flourish.qml
 	AlertBadge.qml
 	TruncatedChip.qml

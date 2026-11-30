@@ -551,7 +551,7 @@ function rankEnumItems(
 export class CompletionController {
   private readonly deps: CompletionDeps
   private readonly current = shallowRef<Completion | undefined>() // replaced, never edited
-  private suppressed = false // Esc closed the list; it stays closed until the text changes
+  private suppressed: { start: number; end: number } | true | undefined // Esc or accepted standalone command closed the list
   private lastInput: { text: string; cursor: number; shell: boolean } | undefined
   private slashQuery: string | undefined
   private fileTimer: ReturnType<typeof setTimeout> | undefined
@@ -599,10 +599,9 @@ export class CompletionController {
     if (unchanged) return
     this.lastInput = { text, cursor, shell }
 
-    if (edited) this.suppressed = false
+    if (edited) this.suppressed = undefined
     this.cancelTimers()
-    if (this.suppressed) return this.close()
-
+    if (this.isSuppressedAt(cursor)) return this.close()
     if (shell) {
       this.updateShell(text, cursor, edited)
       return
@@ -623,7 +622,7 @@ export class CompletionController {
   }
 
   triggerShell(text: string, cursor: number): void {
-    this.suppressed = false
+    this.suppressed = undefined
     this.lastInput = { text, cursor, shell: true }
     this.cancelTimers()
     this.updateShell(text, cursor, true, true)
@@ -645,9 +644,20 @@ export class CompletionController {
 
   // Esc: close the list, and keep it closed while the text stays the same.
   dismiss(): void {
-    this.suppressed = true
+    const current = this.current.value
+    this.suppressed = current
+      ? { start: current.start, end: current.end ?? this.lastInput?.cursor ?? current.start }
+      : true
     this.cancelTimers()
     this.close()
+  }
+
+  private isSuppressedAt(cursor: number): boolean {
+    if (this.suppressed === undefined) return false
+    if (this.suppressed === true) return true
+    if (cursor >= this.suppressed.start && cursor <= this.suppressed.end) return true
+    this.suppressed = undefined
+    return false
   }
 
   close(): void {

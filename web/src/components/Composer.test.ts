@@ -527,6 +527,10 @@ describe('Composer', () => {
     const clickSpy = vi.spyOn(fileInputEl, 'click').mockImplementation(() => {})
     const png = new File([new Uint8Array([1, 2, 3])], 'picked.png', { type: 'image/png' })
     let inputValue = 'C:\\fakepath\\picked.png'
+    Object.defineProperty(fileInputEl, 'files', {
+      value: [png],
+      configurable: true,
+    })
     Object.defineProperty(fileInputEl, 'value', {
       get: () => inputValue,
       set: (next: string) => {
