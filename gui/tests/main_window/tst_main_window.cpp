@@ -4940,9 +4940,20 @@ void TestMainWindow::narrowSplitFilterCapsuleClampsWithoutOverlapAndUsesCollapse
 	QVERIFY2(created, qPrintable(component.errorString()));
 	auto* window = qobject_cast<QQuickWindow*>(created.get());
 	QVERIFY(window);
+	const auto flushBeforeEngineTeardown = qScopeGuard([&] {
+		created.reset();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		engine.clearSingletons();
+		engine.clearComponentCache();
+		engine.collectGarbage();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+	});
 	window->resize(640, 720);
 	QVERIFY(QTest::qWaitForWindowExposed(window));
-
 	f.workspace->toggleSplit();
 	QTRY_VERIFY(f.workspace->isSplitView());
 	QTRY_COMPARE(f.workspace->tiles()->rowCount(), 2);
@@ -4966,6 +4977,8 @@ void TestMainWindow::narrowSplitFilterCapsuleClampsWithoutOverlapAndUsesCollapse
 	const QPoint compactPt = compactBtn->mapToScene(QPointF(compactBtn->width() / 2.0, compactBtn->height() / 2.0)).toPoint();
 	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, compactPt);
 	QTRY_VERIFY(capsule->property("compactMode").toBool());
+	QTest::keyClick(window, Qt::Key_Escape);
+	QCoreApplication::processEvents();
 	QVERIFY2(warningSpy.isEmpty(), "Narrow split filter capsule emitted QML warnings");
 }
 
