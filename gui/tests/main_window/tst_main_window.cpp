@@ -4878,11 +4878,12 @@ void TestMainWindow::floatingMiniComposerDismissesAndSummonsCleanly()
 	QTest::mouseMove(ballWin, headerGapPt);
 	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, headerGapPt, 20);
 	QTRY_VERIFY(!pane->property("composerShown").toBool());
-	QTRY_VERIFY(summonBar->isVisible());
+	QTRY_VERIFY(summonBar->isVisible() && summonBar->height() >= 39.0);
 	QVERIFY(!inputArea->hasActiveFocus());
 
 	// 2) Clicking bottom summon bar re-opens and focuses mini composer.
-	const QPoint summonPt = summonBar->mapToScene(QPointF(summonBar->width() / 2.0, summonBar->height() / 2.0)).toPoint();
+	// Recompute click target once height animation settles so it lands inside the bottomMargin:8 pill (clear of 6px resize edge).
+	const QPoint summonPt = summonBar->mapToScene(QPointF(summonBar->width() / 2.0, summonBar->height() - 23.0)).toPoint();
 	QTest::mouseMove(ballWin, summonPt);
 	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, summonPt, 20);
 	QTRY_VERIFY(pane->property("composerShown").toBool());
@@ -4896,12 +4897,12 @@ void TestMainWindow::floatingMiniComposerDismissesAndSummonsCleanly()
 		QTest::mouseMove(ballWin, bottomEdgePt);
 		QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, bottomEdgePt, 20);
 		QTRY_VERIFY(!pane->property("composerShown").toBool());
-		QTRY_VERIFY(summonBar->isVisible());
-		QTest::mouseMove(ballWin, summonPt);
-		QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, summonPt, 20);
+		QTRY_VERIFY(summonBar->isVisible() && summonBar->height() >= 39.0);
+		const QPoint settledSummonPt = summonBar->mapToScene(QPointF(summonBar->width() / 2.0, summonBar->height() - 23.0)).toPoint();
+		QTest::mouseMove(ballWin, settledSummonPt);
+		QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, settledSummonPt, 20);
 		QTRY_VERIFY(pane->property("composerShown").toBool());
 	}
-
 	// 4) Clicking non-interactive chat area dismisses mini composer.
 	QQuickItem* chatView = findByTypePrefix(pane, "ChatView");
 	QVERIFY(chatView);
