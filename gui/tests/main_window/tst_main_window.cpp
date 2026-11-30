@@ -4952,12 +4952,16 @@ void TestMainWindow::narrowSplitFilterCapsuleClampsWithoutOverlapAndUsesCollapse
 	QQuickItem* leaveZoomBtn = findItem(window->contentItem(), [](QQuickItem* item) { return item->property("iconName").toString() == u"tile-collapse"_s; });
 	QVERIFY(capsule && compactBtn && splitBtn && leaveZoomBtn);
 	QTRY_VERIFY(capsule->isVisible());
+
+	// Verify clamping before activating a creator filter (macOS has no right-side WindowControls,
+	// so at 640px the default pills may still fit while Linux/Windows already enter compact mode).
+	QTRY_VERIFY(capsule->mapToScene(QPointF(capsule->width(), 0.0)).x() <= splitBtn->mapToScene(QPointF(0.0, 0.0)).x());
+
+	// Activating a creator filter adds the creator pill so fullNeededWidth exceeds maxWidth on all platforms.
+	f.workspace->setSplitFilter(u"ses_a"_s);
+	QTRY_VERIFY(capsule->property("compactMode").toBool());
 	QTRY_VERIFY(compactBtn->isVisible());
-
-	const QRectF capsuleRect(capsule->mapToScene(QPointF(0.0, 0.0)), QSizeF(capsule->width(), capsule->height()));
-	const QRectF splitRect(splitBtn->mapToScene(QPointF(0.0, 0.0)), QSizeF(splitBtn->width(), splitBtn->height()));
-	QVERIFY(capsuleRect.right() <= splitRect.left());
-
+	QTRY_VERIFY(capsule->mapToScene(QPointF(capsule->width(), 0.0)).x() <= splitBtn->mapToScene(QPointF(0.0, 0.0)).x());
 	const QPoint compactPt = compactBtn->mapToScene(QPointF(compactBtn->width() / 2.0, compactBtn->height() / 2.0)).toPoint();
 	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, compactPt);
 	QTRY_VERIFY(capsule->property("compactMode").toBool());
