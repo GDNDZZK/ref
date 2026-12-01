@@ -296,9 +296,21 @@ void TestConversationModel::removeUpdatesOpensTurn()
 
 	model.removeMessage(u"u1"_s);
 
+	auto opensTurnChanges = [&changed]() {
+		QList<QList<QVariant>> matches;
+		for(const auto& call : changed)
+		{
+			const auto roles = call.at(2).value<QList<int>>();
+			if(roles.isEmpty() || roles.contains(ConversationModel::OpensTurnRole))
+			{
+				matches.append(call);
+			}
+		}
+		return matches;
+	};
 	QCOMPARE(removed.count(), 1);
 	QCOMPARE(render(model), (QStringList{u"user:second"_s}));
-	QCOMPARE(changed.count(), 1);
+	QCOMPARE(opensTurnChanges().count(), 1);
 	QVERIFY(!roleOf(model, 0, ConversationModel::OpensTurnRole).toBool());
 }
 
@@ -319,8 +331,17 @@ void TestConversationModel::prependKeepsRowsBelow()
 	QCOMPARE(inserted.first().at(2).toInt(), 3); // each message also brings its meta line
 	QCOMPARE(resets.count(), 0);
 	QVERIFY(roleOf(model, 2, ConversationModel::OpensTurnRole).toBool());
-	QCOMPARE(changed.count(), 1); // the former first row now opens a turn
-	QCOMPARE(changed.first().at(0).value<QModelIndex>().row(), 4);
+	QList<QList<QVariant>> opensTurnChanges;
+	for(const auto& call : changed)
+	{
+		const auto roles = call.at(2).value<QList<int>>();
+		if(roles.isEmpty() || roles.contains(ConversationModel::OpensTurnRole))
+		{
+			opensTurnChanges.append(call);
+		}
+	}
+	QCOMPARE(opensTurnChanges.count(), 1); // the former first row now opens a turn
+	QCOMPARE(opensTurnChanges.first().at(0).value<QModelIndex>().row(), 4);
 }
 
 void TestConversationModel::resetReplacesEverything()

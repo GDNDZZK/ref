@@ -241,8 +241,7 @@ watch(
     const previousKeys = new Set(knownBlocks.map((block) => block.key))
     const prepended = isLoad ? -1 : prependedCount(knownBlocks, current)
     const headTrimmed = !isLoad && currentLoadedStart > knownLoadedStart
-    const tailTrimmed =
-      !isLoad && currentLoadedEnd < knownLoadedEnd && currentLoadedStart < knownLoadedStart
+    const tailTrimmed = !isLoad && currentLoadedEnd < knownLoadedEnd && currentLoadedStart < knownLoadedStart
     const appendedNewerPage =
       !isLoad &&
       currentLoadedEnd > knownLoadedEnd &&
@@ -269,6 +268,7 @@ watch(
       } else {
         addedLeaving = findLeaving(knownBlocks, currentKeys)
       }
+    }
     const staying = leaving.value.filter((row) => !currentKeys.has(row.block.key))
     leaving.value = isLoad ? [] : [...staying, ...addedLeaving]
     freshKeys.value = new Set(appeared.map((block) => block.key))

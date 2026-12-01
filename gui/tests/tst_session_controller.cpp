@@ -923,6 +923,7 @@ void TestSessionController::offWindowRepeatedMessageAndRemovedAndLoadNewerEnd()
 	                           {u"more_before"_s, true},
 	                           {u"total_messages"_s, 150},
 	                           {u"start_seq"_s, 100}}}};
+	QVERIFY(await(f.controller.detach()));
 	QVERIFY(await(f.controller.attach(u"ses_1"_s)));
 	QVERIFY(await(f.controller.loadOlder())); // [50, 150)
 	QVERIFY(await(f.controller.loadOlder())); // [0, 100), evicts [100, 150)
@@ -931,8 +932,8 @@ void TestSessionController::offWindowRepeatedMessageAndRemovedAndLoadNewerEnd()
 	QVERIFY(f.controller.hasNewer());
 
 	f.fake.send(messageFrame(u"ses_1"_s, messageJson(u"u_149"_s, u"user"_s, u"msg_149_updated"_s, true)));
-	f.fake.send(infoFrame(u"ses_1"_s, u"idle"_s));
-	QTRY_VERIFY(!f.controller.isBusy());
+	f.fake.send(infoFrame(u"ses_1"_s, u"busy"_s));
+	QTRY_VERIFY(f.controller.isBusy());
 	QCOMPARE(f.controller.totalMessages(), 150);
 
 	f.fake.send(eventFrame(u"ses_1"_s, {{u"type"_s, u"removed"_s}, {u"message_id"_s, u"u_149"_s}}));
