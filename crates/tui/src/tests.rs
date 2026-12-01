@@ -4657,7 +4657,11 @@ fn history_range_prepends_page_and_preserves_anchor() {
     assert_eq!(app.views[sid].resident_count(), 140);
     assert_eq!(app.views[sid].messages[0].id, "hu250");
 
-    // Rendering keeps reading anchor near the old top, and scrolling to the new top renders seq 500.
+    // First render after prepend keeps the reading anchor near the old top (seq 600).
+    let (_, anchored) = render(&mut app, 100, 30);
+    assert!(anchored.contains("h question 300"), "{anchored}");
+
+    // Scrolling to the new top then renders seq 500.
     app.views
         .get_mut(sid)
         .unwrap()

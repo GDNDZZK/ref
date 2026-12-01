@@ -451,7 +451,7 @@ fn cache_key(
             anim,
             secs,
             slot.stale as u64,
-            (slot.index > 0) as u64,
+            (slot.index > 0 || !chat.head.is_empty()) as u64,
             COMPACT_KEY_SALT,
         ]);
     }
@@ -1532,11 +1532,16 @@ mod scroll_tests {
         let env = test_env();
         draw_tile(&mut buf, area, area.x + area.width, &mut view, &env);
 
-        // Scroll to the first content row of m10 (offset_for_seq(10) + 1 after its leading blank).
-        let row_m10 = view.chat.offset_for_seq(10).unwrap() + 1;
+        // Scroll to the first content row of m10 (skipping leading blank and user box padding).
+        let row_m10 = (0..view.chat.total)
+            .find(|&r| {
+                view.chat
+                    .row(r)
+                    .is_some_and(|row| row_plain(row).contains("msg 10"))
+            })
+            .expect("msg 10 row");
         view.chat.scroll_to_offset(row_m10);
         assert!(row_plain(view.chat.row(view.chat.top()).unwrap()).contains("msg 10"));
-
         // Prepend [5..10) (head stays non-empty): top row must stay on msg 10 without +1 overshoot.
         assert!(view.prepend_page(make_view_msgs(5..10), 5));
         draw_tile(&mut buf, area, area.x + area.width, &mut view, &env);

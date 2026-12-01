@@ -101,8 +101,7 @@ function setupChatView(
             chatScroll = useChatScroll()
             return {}
           },
-          template:
-            '<div class="block-stub" :data-key="block.key" :data-leaving="String(leaving)" @click="$emit(\'gone\')" />',
+          template: '<div class="block-stub" :data-key="block.key" @click="$emit(\'gone\')" />',
         },
         OlderMessages: true,
       },
@@ -232,7 +231,7 @@ describe('ChatView scroll geometry', () => {
     expect(
       wrapper.findAll('.block-stub').map((el) => [el.attributes('data-key'), el.attributes('data-leaving')]),
     ).toEqual([
-      ['b1', 'false'],
+      ['b1', undefined],
       ['b2', 'true'],
     ])
 
@@ -245,8 +244,8 @@ describe('ChatView scroll geometry', () => {
     expect(
       wrapper.findAll('.block-stub').map((el) => [el.attributes('data-key'), el.attributes('data-leaving')]),
     ).toEqual([
-      ['b1', 'false'],
-      ['b3', 'false'],
+      ['b1', undefined],
+      ['b3', undefined],
     ])
     wrapper.unmount()
   })
@@ -301,9 +300,9 @@ describe('ChatView pagination and message scrubber', () => {
     expect(
       wrapper.findAll('.block-stub').map((el) => [el.attributes('data-key'), el.attributes('data-leaving')]),
     ).toEqual([
-      ['k1', 'false'],
-      ['k2', 'false'],
-      ['k3', 'false'],
+      ['k1', undefined],
+      ['k2', undefined],
+      ['k3', undefined],
     ])
 
     // Clicking "Jump to latest" inside newer-bar calls session.jumpToLatest.
@@ -507,10 +506,10 @@ describe('ChatView pagination and message scrubber', () => {
     expect(
       wrapper.findAll('.block-stub').map((el) => [el.attributes('data-key'), el.attributes('data-leaving')]),
     ).toEqual([
-      ['k18', 'false'],
-      ['k19', 'false'],
-      ['k20', 'false'],
-      ['k21', 'false'],
+      ['k18', undefined],
+      ['k19', undefined],
+      ['k20', undefined],
+      ['k21', undefined],
     ])
 
     // Appending a historical page via loadNewer (loadedEnd 22 -> 25) must not emit errorOutOfSight.
