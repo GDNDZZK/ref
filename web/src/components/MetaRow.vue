@@ -56,7 +56,10 @@ function undo(): void {
       <span v-if="block.model" class="fact">
         <span class="sep">·</span>
         <span
-          >{{ block.model }}<span v-if="block.variant" class="variant"> {{ block.variant }}</span></span
+          >{{ block.model
+          }}<template v-if="block.variant"
+            >{{ ' ' }}<span class="variant">{{ block.variant }}</span></template
+          ></span
         >
       </span>
       <span class="fact" :title="fullDate">
