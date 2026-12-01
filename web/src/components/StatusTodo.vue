@@ -140,9 +140,8 @@ onBeforeUnmount(unlisten)
 <style scoped>
 .todo {
   display: flex;
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 50%;
+  flex: none;
+  max-width: max(180px, 50%);
 }
 
 .summary {
@@ -159,6 +158,10 @@ onBeforeUnmount(unlisten)
 
 .summary:hover {
   background: var(--surface-hover);
+}
+
+.summary:focus-visible {
+  outline-offset: -2px;
 }
 
 .summary.complete {

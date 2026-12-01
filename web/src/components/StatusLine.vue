@@ -26,6 +26,13 @@ const notices = useNoticesStore()
 function retryNow(): void {
   props.session.retryNow().catch((error) => notices.pushError(error))
 }
+function onWheel(event: WheelEvent): void {
+  const el = event.currentTarget as HTMLElement | null
+  if (!el || el.scrollWidth <= el.clientWidth) return
+  if (event.deltaX !== 0 || event.deltaY === 0) return
+  event.preventDefault()
+  el.scrollLeft += event.deltaY
+}
 const activity = computed(() => props.session.activity)
 const retry = computed(() => props.session.retry)
 const elapsed = computed(() => {
@@ -77,7 +84,7 @@ const contextTitle = computed(() => {
 </script>
 
 <template>
-  <div class="statusline" :style="{ '--shimmer-period': `${SHIMMER_PERIOD_MS}ms` }">
+  <div class="statusline" :style="{ '--shimmer-period': `${SHIMMER_PERIOD_MS}ms` }" @wheel="onWheel">
     <div class="left">
       <template v-if="activity === 'thinking' || activity === 'running'">
         <StatusDot running :failed="false" />
@@ -137,25 +144,37 @@ const contextTitle = computed(() => {
 .statusline {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 12px;
   height: 28px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
   color: var(--text-muted);
   font-size: var(--small-font-size);
 }
 
+.statusline::-webkit-scrollbar {
+  display: none;
+}
+
 .left {
   display: flex;
-  flex: 1 1 auto;
+  flex: 1 0 auto;
   align-items: center;
   gap: 8px;
-  min-width: 0;
+  white-space: nowrap;
+}
+
+.left:empty {
+  margin-right: -12px;
 }
 
 .label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  flex: none;
   white-space: nowrap;
 }
 
@@ -174,7 +193,7 @@ const contextTitle = computed(() => {
   justify-content: center;
   width: 22px;
   height: 22px;
-  margin: -3px 0 -3px -3px;
+  margin: -3px 0;
   border-radius: var(--radius-small);
   transition:
     background-color var(--motion-quick) var(--motion-ease),
@@ -187,6 +206,10 @@ const contextTitle = computed(() => {
 
 .retry-button:active {
   scale: 0.94;
+}
+
+.retry-button:focus-visible {
+  outline-offset: -2px;
 }
 
 /* A highlight three characters wide sweeps over the label once per period. */

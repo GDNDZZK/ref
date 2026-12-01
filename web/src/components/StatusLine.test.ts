@@ -7,6 +7,8 @@ import type { Activity, ChatSession } from '../model/chatSession.ts'
 import type { ContextUsage } from '../proto/generated'
 import { useNoticesStore } from '../stores/notices.ts'
 import StatusLine from './StatusLine.vue'
+import statusLineSource from './StatusLine.vue?raw'
+import statusTodoSource from './StatusTodo.vue?raw'
 
 function mountStatusLine(options: {
   activity: Activity
@@ -135,6 +137,59 @@ describe('StatusLine', () => {
     await nextTick()
     await nextTick()
     expect(useNoticesStore(pinia).notices.map((n) => n.text)).toEqual(['retry failed'])
+    wrapper.unmount()
+  })
+
+  it('enables horizontal scroll without shrinking or truncating status labels', () => {
+    expect(statusLineSource).toMatch(/\.statusline\s*\{[^}]*overflow-x:\s*auto;[^}]*overflow-y:\s*hidden;/s)
+    expect(statusLineSource).toMatch(/\.left\s*\{[^}]*flex:\s*1 0 auto;[^}]*white-space:\s*nowrap;/s)
+    expect(statusLineSource).toMatch(/\.label\s*\{[^}]*flex:\s*none;[^}]*white-space:\s*nowrap;/s)
+    expect(statusLineSource).not.toMatch(/\.label\s*\{[^}]*text-overflow:\s*ellipsis;/s)
+    expect(statusTodoSource).toMatch(/\.todo\s*\{[^}]*flex:\s*none;/s)
+  })
+
+  it('maps vertical wheel to horizontal scroll only when overflowing', () => {
+    const { wrapper } = mountStatusLine({ activity: 'thinking' })
+    const el = wrapper.get('.statusline').element as HTMLElement
+    let scrollWidth = 420
+    const clientWidth = 200
+    let scrollLeft = 10
+    Object.defineProperty(el, 'scrollWidth', { configurable: true, get: () => scrollWidth })
+    Object.defineProperty(el, 'clientWidth', { configurable: true, get: () => clientWidth })
+    Object.defineProperty(el, 'scrollLeft', {
+      configurable: true,
+      get: () => scrollLeft,
+      set: (value: number) => {
+        scrollLeft = value
+      },
+    })
+
+    const verticalWheel = new WheelEvent('wheel', { deltaX: 0, deltaY: 40, bubbles: true, cancelable: true })
+    el.dispatchEvent(verticalWheel)
+    expect(verticalWheel.defaultPrevented).toBe(true)
+    expect(scrollLeft).toBe(50)
+
+    const horizontalWheel = new WheelEvent('wheel', {
+      deltaX: 25,
+      deltaY: 0,
+      bubbles: true,
+      cancelable: true,
+    })
+    el.dispatchEvent(horizontalWheel)
+    expect(horizontalWheel.defaultPrevented).toBe(false)
+    expect(scrollLeft).toBe(50)
+
+    scrollWidth = 200
+    const nonOverflowWheel = new WheelEvent('wheel', {
+      deltaX: 0,
+      deltaY: 40,
+      bubbles: true,
+      cancelable: true,
+    })
+    el.dispatchEvent(nonOverflowWheel)
+    expect(nonOverflowWheel.defaultPrevented).toBe(false)
+    expect(scrollLeft).toBe(50)
+
     wrapper.unmount()
   })
 })

@@ -73,202 +73,238 @@ Item {
 		running: line.activity !== Activity.idle
 	}
 
-	Row {
-		anchors { left: parent.left; right: trailing.left; rightMargin: line.itemSpacing; verticalCenter: parent.verticalCenter }
-		spacing: line.itemSpacing
+	Flickable {
+		id: flick
+		anchors.fill: parent
 		clip: true
+		boundsBehavior: Flickable.StopAtBounds
+		flickableDirection: Flickable.HorizontalFlick
+		interactive: contentWidth > width
+		contentWidth: track.width
+		contentHeight: height
+		onContentWidthChanged: contentX = Math.max(0, Math.min(contentX, Math.max(0, contentWidth - width)))
+		onWidthChanged: contentX = Math.max(0, Math.min(contentX, Math.max(0, contentWidth - width)))
 
-		Rectangle {
-			id: dot
-			anchors.verticalCenter: parent.verticalCenter
-			visible: line.working
-			width: Theme.statusDotSize
-			height: Theme.statusDotSize
-			radius: width / 2
-			color: Theme.accent
+		WheelHandler {
+			enabled: flick.contentWidth > flick.width
+			acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+			onWheel: event => {
+				const delta = event.pixelDelta.x !== 0
+					? event.pixelDelta.x
+					: (event.angleDelta.x !== 0
+						? event.angleDelta.x
+						: ((event.modifiers & Qt.ShiftModifier) !== 0 || Math.abs(event.angleDelta.y) > 0 ? event.angleDelta.y : 0))
+				if (delta === 0)
+					return
+				const maxX = Math.max(0, flick.contentWidth - flick.width)
+				const step = event.pixelDelta.x !== 0 ? -delta : -delta / 120 * 48
+				flick.contentX = Math.max(0, Math.min(maxX, flick.contentX + step))
+				event.accepted = true
+			}
+		}
 
-			Pulse { target: dot; running: line.working }
-		}
-		Icon {
-			anchors.verticalCenter: parent.verticalCenter
-			visible: line.waiting
-			name: line.activity === Activity.waitingQuestion ? "question" : "lock"
-			color: Theme.warningText
-		}
 		Item {
-			id: retryButton
-			objectName: "retryNowButton"
-			anchors.verticalCenter: parent.verticalCenter
-			visible: line.retrying
-			width: 22
-			height: 22
-			activeFocusOnTab: visible
-			Accessible.role: Accessible.Button
-			Accessible.name: qsTr("Click to retry now")
-			Accessible.onPressAction: line.session.retryNow()
-			Keys.onReturnPressed: event => {
-				line.session.retryNow()
-				event.accepted = true
-			}
-			Keys.onSpacePressed: event => {
-				line.session.retryNow()
-				event.accepted = true
-			}
+			id: track
+			readonly property bool hasLeft: line.activity !== Activity.idle
+			readonly property bool hasRight: line.session.todoTotal > 0 || line.contextMax > 0
+			readonly property real naturalWidth: leftRow.implicitWidth + (hasLeft && hasRight ? line.itemSpacing * 2 : 0) + trailing.implicitWidth
+			width: Math.max(flick.width, naturalWidth)
+			height: flick.height
 
-			Rectangle {
-				anchors.fill: parent
-				radius: width / 2
-				color: retryHover.hovered ? Theme.surfaceHover : "transparent"
-				border.width: retryButton.activeFocus ? 1 : 0
-				border.color: Theme.accentText
-				scale: retryTap.pressed ? Motion.pressedScaleButton : 1
-
-				Behavior on color { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
-				Behavior on scale { NumberAnimation { duration: Motion.quick; easing.type: Motion.ease } }
-			}
-
-			Icon {
-				anchors.centerIn: parent
-				name: "retry"
-				size: 16
-				color: Theme.warningText
-			}
-
-			HoverHandler {
-				id: retryHover
-				enabled: retryButton.visible
-				cursorShape: Qt.PointingHandCursor
-			}
-			TapHandler {
-				id: retryTap
-				enabled: retryButton.visible
-				onTapped: line.session.retryNow()
-			}
-			PlainToolTip {
-				visible: retryHover.hovered
-				delay: line.tipDelay
-				text: qsTr("Click to retry now")
-			}
-		}
-		ShimmerText {
-			anchors.verticalCenter: parent.verticalCenter
-			visible: line.working
-			label: line.activityText
-			color: line.activity === Activity.compacting ? Theme.accentText : Theme.textMuted
-			running: visible
-			font.pixelSize: Theme.smallFontSize
-		}
-		Text {
-			textFormat: Text.PlainText
-			anchors.verticalCenter: parent.verticalCenter
-			visible: line.waiting || line.retrying
-			text: line.activityText
-			color: Theme.warningText
-			elide: Text.ElideRight
-			width: Math.min(implicitWidth, line.width / 2)
-			font.pixelSize: Theme.smallFontSize
-
-			HoverHandler { id: statusHover }
-			PlainToolTip {
-				visible: statusHover.hovered && line.retrying && line.session.retryError !== ""
-				delay: line.tipDelay
-				text: line.session.retryError
-			}
-		}
-		Text {
-			textFormat: Text.PlainText
-			anchors.verticalCenter: parent.verticalCenter
-			visible: line.activity !== Activity.idle && line.busyMs >= line.shownFromMs
-			text: "\u00b7 " + Format.elapsed(line.busyMs)
-			color: Theme.textMuted
-			font.pixelSize: Theme.smallFontSize
-		}
-	}
-
-	// The right end: the to-do list and the context meter, as in the terminal UI and the web.
-	Row {
-		id: trailing
-		anchors { right: parent.right; verticalCenter: parent.verticalCenter }
-		spacing: line.itemSpacing * 2
-
-		TodoProgress {
-			anchors.verticalCenter: parent.verticalCenter
-			session: line.session
-			maxWidth: line.width / 2
-			bounds: line
-			onDismissed: line.todoDismissed()
-		}
-
-		Row {
-			id: context
-			anchors.verticalCenter: parent.verticalCenter
-			spacing: line.itemSpacing
-			visible: line.contextMax > 0
-
-			Text {
-				textFormat: Text.PlainText
-				anchors.verticalCenter: parent.verticalCenter
-				text: Format.tokens(line.contextUsed) + " / " + Format.tokens(line.contextMax)
-				color: line.contextTextColor
-				font.pixelSize: Theme.smallFontSize
-			}
-			Rectangle {
-				id: contextBar
-				objectName: "contextBar"
-				anchors.verticalCenter: parent.verticalCenter
-				width: line.barWidth
-				height: line.barHeight
-				radius: height / 2
-				color: Theme.border
+			Row {
+				id: leftRow
+				anchors { left: parent.left; verticalCenter: parent.verticalCenter }
+				spacing: line.itemSpacing
 
 				Rectangle {
-					width: parent.width * line.contextRatio
-					height: parent.height
-					radius: parent.radius
-					color: line.contextColor
-
-					Behavior on width { NumberAnimation { duration: Motion.standard; easing.type: Motion.ease } }
-					Behavior on color { ColorAnimation { duration: Motion.standard; easing.type: Motion.ease } }
-				}
-
-				Rectangle {
-					objectName: "contextRecommendTick"
+					id: dot
 					anchors.verticalCenter: parent.verticalCenter
-					z: 1
-					width: line.tickWidth
-					height: parent.height
+					visible: line.working
+					width: Theme.statusDotSize
+					height: Theme.statusDotSize
 					radius: width / 2
-					color: Theme.warning
-					visible: line.session.contextRecommend > 0 && line.session.contextRecommend < line.contextMax
-					x: line.contextMax > 0
-						? Math.max(0, Math.min(parent.width - width, parent.width * (line.session.contextRecommend / line.contextMax) - width / 2))
-						: 0
-				}
+					color: Theme.accent
 
-				Rectangle {
-					objectName: "contextAutoTick"
+					Pulse { target: dot; running: line.working }
+				}
+				Icon {
 					anchors.verticalCenter: parent.verticalCenter
-					z: 1
-					width: line.tickWidth
-					height: parent.height
-					radius: width / 2
-					color: Theme.danger
-					visible: line.session.contextAuto > 0 && line.session.contextAuto < line.contextMax
-					x: line.contextMax > 0
-						? Math.max(0, Math.min(parent.width - width, parent.width * (line.session.contextAuto / line.contextMax) - width / 2))
-						: 0
+					visible: line.waiting
+					name: line.activity === Activity.waitingQuestion ? "question" : "lock"
+					color: Theme.warningText
+				}
+				Item {
+					id: retryButton
+					objectName: "retryNowButton"
+					anchors.verticalCenter: parent.verticalCenter
+					visible: line.retrying
+					width: 22
+					height: 22
+					activeFocusOnTab: visible
+					Accessible.role: Accessible.Button
+					Accessible.name: qsTr("Click to retry now")
+					Accessible.onPressAction: line.session.retryNow()
+					Keys.onReturnPressed: event => {
+						line.session.retryNow()
+						event.accepted = true
+					}
+					Keys.onSpacePressed: event => {
+						line.session.retryNow()
+						event.accepted = true
+					}
+
+					Rectangle {
+						anchors.fill: parent
+						radius: width / 2
+						color: retryHover.hovered ? Theme.surfaceHover : "transparent"
+						border.width: retryButton.activeFocus ? 1 : 0
+						border.color: Theme.accentText
+						scale: retryTap.pressed ? Motion.pressedScaleButton : 1
+
+						Behavior on color { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+						Behavior on scale { NumberAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+					}
+
+					Icon {
+						anchors.centerIn: parent
+						name: "retry"
+						size: 16
+						color: Theme.warningText
+					}
+
+					HoverHandler {
+						id: retryHover
+						enabled: retryButton.visible
+						cursorShape: Qt.PointingHandCursor
+					}
+					TapHandler {
+						id: retryTap
+						enabled: retryButton.visible
+						onTapped: line.session.retryNow()
+					}
+					PlainToolTip {
+						visible: retryHover.hovered
+						delay: line.tipDelay
+						text: qsTr("Click to retry now")
+					}
+				}
+				ShimmerText {
+					anchors.verticalCenter: parent.verticalCenter
+					visible: line.working
+					label: line.activityText
+					color: line.activity === Activity.compacting ? Theme.accentText : Theme.textMuted
+					running: visible
+					font.pixelSize: Theme.smallFontSize
+				}
+				Text {
+					textFormat: Text.PlainText
+					anchors.verticalCenter: parent.verticalCenter
+					visible: line.waiting || line.retrying
+					text: line.activityText
+					color: Theme.warningText
+					font.pixelSize: Theme.smallFontSize
+
+					HoverHandler { id: statusHover }
+					PlainToolTip {
+						visible: statusHover.hovered && line.retrying && line.session.retryError !== ""
+						delay: line.tipDelay
+						text: line.session.retryError
+					}
+				}
+				Text {
+					textFormat: Text.PlainText
+					anchors.verticalCenter: parent.verticalCenter
+					visible: line.activity !== Activity.idle && line.busyMs >= line.shownFromMs
+					text: "\u00b7 " + Format.elapsed(line.busyMs)
+					color: Theme.textMuted
+					font.pixelSize: Theme.smallFontSize
 				}
 			}
 
-			HoverHandler { id: contextHover }
-			PlainToolTip {
-				visible: contextHover.hovered
-				delay: line.tipDelay
-				text: qsTr("Context: %1 of %2 tokens. Compaction is recommended at %3 and automatic at %4.")
-					.arg(Format.tokens(line.contextUsed))
-					.arg(Format.tokens(line.contextMax))
-					.arg(Format.tokens(line.session.contextRecommend))
-					.arg(Format.tokens(line.session.contextAuto))
+			// The right end: the to-do list and the context meter, as in the terminal UI and the web.
+			Row {
+				id: trailing
+				anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+				spacing: line.itemSpacing * 2
+
+				TodoProgress {
+					anchors.verticalCenter: parent.verticalCenter
+					session: line.session
+					maxWidth: Math.max(180, line.width / 2)
+					bounds: line
+					onDismissed: line.todoDismissed()
+				}
+
+				Row {
+					id: context
+					anchors.verticalCenter: parent.verticalCenter
+					spacing: line.itemSpacing
+					visible: line.contextMax > 0
+
+					Text {
+						textFormat: Text.PlainText
+						anchors.verticalCenter: parent.verticalCenter
+						text: Format.tokens(line.contextUsed) + " / " + Format.tokens(line.contextMax)
+						color: line.contextTextColor
+						font.pixelSize: Theme.smallFontSize
+					}
+					Rectangle {
+						id: contextBar
+						objectName: "contextBar"
+						anchors.verticalCenter: parent.verticalCenter
+						width: line.barWidth
+						height: line.barHeight
+						radius: height / 2
+						color: Theme.border
+
+						Rectangle {
+							width: parent.width * line.contextRatio
+							height: parent.height
+							radius: parent.radius
+							color: line.contextColor
+
+							Behavior on width { NumberAnimation { duration: Motion.standard; easing.type: Motion.ease } }
+							Behavior on color { ColorAnimation { duration: Motion.standard; easing.type: Motion.ease } }
+						}
+
+						Rectangle {
+							objectName: "contextRecommendTick"
+							anchors.verticalCenter: parent.verticalCenter
+							z: 1
+							width: line.tickWidth
+							height: parent.height
+							radius: width / 2
+							color: Theme.warning
+							visible: line.session.contextRecommend > 0 && line.session.contextRecommend < line.contextMax
+							x: line.contextMax > 0
+								? Math.max(0, Math.min(parent.width - width, parent.width * (line.session.contextRecommend / line.contextMax) - width / 2))
+								: 0
+						}
+						Rectangle {
+							objectName: "contextAutoTick"
+							anchors.verticalCenter: parent.verticalCenter
+							z: 1
+							width: line.tickWidth
+							height: parent.height
+							radius: width / 2
+							color: Theme.danger
+							visible: line.session.contextAuto > 0 && line.session.contextAuto < line.contextMax
+							x: line.contextMax > 0
+								? Math.max(0, Math.min(parent.width - width, parent.width * (line.session.contextAuto / line.contextMax) - width / 2))
+								: 0
+						}
+					}
+					HoverHandler { id: contextHover }
+					PlainToolTip {
+						visible: contextHover.hovered
+						delay: line.tipDelay
+						text: qsTr("Context: %1 of %2 tokens. Compaction is recommended at %3 and automatic at %4.")
+							.arg(Format.tokens(line.contextUsed))
+							.arg(Format.tokens(line.contextMax))
+							.arg(Format.tokens(line.session.contextRecommend))
+							.arg(Format.tokens(line.session.contextAuto))
+					}
+				}
 			}
 		}
 	}
