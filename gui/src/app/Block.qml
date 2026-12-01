@@ -42,12 +42,8 @@ Item {
 	transform: Translate { id: entryShift }
 
 	ListView.onAdd: {
-		if (chat && chat.prepending) // earlier history, not news
+		if (chat && (chat.prepending || chat.appendingPage)) // historical pages, not news
 			return
-		if (chat && chat.mutatingWindow) {
-			quickFade.restart()
-			return
-		}
 		entrance.restart()
 		added()
 	}
@@ -55,7 +51,7 @@ Item {
 	// A removed row (undo, a rewritten history) fades out, then its space closes.
 	ListView.onRemove: {
 		releaseHeader()
-		if (chat && chat.mutatingWindow)
+		if (chat && chat.trimmingWindow)
 			return
 		exit.start()
 	}
@@ -86,7 +82,7 @@ Item {
 	}
 
 	onHeightChanged: {
-		if (heldHeaderHeight === 0 || !chat || chat.mutatingWindow)
+		if (heldHeaderHeight === 0 || !chat || chat.trimmingWindow)
 			return
 		const pinLimit = y + height - heldHeaderHeight // furthest contentY that keeps the header pinned
 		if (chat.contentY > pinLimit)
@@ -96,8 +92,6 @@ Item {
 	Component.onCompleted: {
 		easedHeight = naturalHeight
 		easing = streaming
-		if (chat && chat.mutatingWindow)
-			quickFade.restart()
 	}
 	onStreamingChanged: {
 		if (!streaming)
@@ -111,16 +105,6 @@ Item {
 		NumberAnimation { target: block; property: "opacity"; from: 0; to: 1; duration: Motion.standard; easing.type: Motion.ease }
 		NumberAnimation { target: entryShift; property: "y"; from: -Motion.enterDrop; to: 0; duration: Motion.standard; easing.type: Motion.ease }
 	}
-	NumberAnimation {
-		id: quickFade
-		target: block
-		property: "opacity"
-		from: 0
-		to: 1
-		duration: Motion.quick
-		easing.type: Motion.ease
-	}
-
 	SequentialAnimation {
 		id: exit
 		PropertyAction { target: block; property: "ListView.delayRemove"; value: true }

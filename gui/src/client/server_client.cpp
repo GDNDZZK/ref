@@ -213,9 +213,9 @@ QCoro::Task<Result<proto::SessionInfo>> ServerClient::createSession(QString cwd,
 	co_return asResult(co_await request(proto::request::createSession(cwd, agent, model)), proto::parseSessionResult);
 }
 
-QCoro::Task<Result<proto::SessionSnapshot>> ServerClient::attach(QString sessionId, bool foreground)
+QCoro::Task<Result<proto::SessionSnapshot>> ServerClient::attach(QString sessionId, bool foreground, std::optional<int> limit)
 {
-	co_return asResult(co_await request(proto::request::attach(sessionId, foreground)), proto::parseAttachResult);
+	co_return asResult(co_await request(proto::request::attach(sessionId, foreground, limit)), proto::parseAttachResult);
 }
 
 QCoro::Task<Result<void>> ServerClient::detach(QString sessionId)

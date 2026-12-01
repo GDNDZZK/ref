@@ -331,7 +331,7 @@ Item {
 			|| itemContainsScenePos(headerActions, scenePos)
 	}
 
-	function isInteractiveOrIgnoredInPane(item, scenePos) {
+	function isInteractiveOrIgnoredInPane(item, scenePos, allowStatusLineBlank = false) {
 		if (!item || !item.visible || item.opacity <= 0)
 			return false
 		const name = item.objectName ?? ""
@@ -339,7 +339,7 @@ Item {
 			return true
 		const typeName = item.toString()
 		if (typeName.startsWith("Composer")
-				|| typeName.startsWith("StatusLine")
+				|| (!allowStatusLineBlank && typeName.startsWith("StatusLine"))
 				|| typeName.startsWith("QuestionCard")
 				|| typeName.startsWith("StatusPill")
 				|| typeName.startsWith("Lightbox")
@@ -384,22 +384,47 @@ Item {
 		return false
 	}
 
-	function hasInteractivePaneHit(item, scenePos) {
+	function hasInteractivePaneHit(item, scenePos, allowStatusLineBlank = false) {
 		if (!item || !item.visible || item.opacity <= 0)
 			return false
 		const inside = itemContainsScenePos(item, scenePos)
 		if (item.clip && !inside)
 			return false
-		if (inside && isInteractiveOrIgnoredInPane(item, scenePos))
+		if (inside && isInteractiveOrIgnoredInPane(item, scenePos, allowStatusLineBlank))
 			return true
 		const children = item.children
 		if (children) {
 			for (let i = children.length - 1; i >= 0; --i) {
-				if (hasInteractivePaneHit(children[i], scenePos))
+				if (hasInteractivePaneHit(children[i], scenePos, allowStatusLineBlank))
 					return true
 			}
 		}
 		return false
+	}
+
+	function findStatusLine(pane) {
+		if (!pane || !pane.children)
+			return null
+		for (let i = pane.children.length - 1; i >= 0; --i) {
+			const child = pane.children[i]
+			if (child && child.toString().startsWith("StatusLine"))
+				return child
+		}
+		return null
+	}
+
+	function isSummonTapInPane(pane, scenePos) {
+		if (!pane)
+			return false
+		const statusLine = findStatusLine(pane)
+		if (!statusLine || !statusLine.visible || statusLine.opacity <= 0)
+			return false
+		const local = pane.mapFromItem(null, scenePos.x, scenePos.y)
+		const inStatusLine = itemContainsScenePos(statusLine, scenePos)
+		const inBottomStrip = local.y >= statusLine.y && local.y <= pane.height
+		if (!inStatusLine && !inBottomStrip)
+			return false
+		return !hasInteractivePaneHit(pane, scenePos, true)
 	}
 
 	function dismissMiniComposer() {
@@ -574,10 +599,14 @@ Item {
 		onActiveChanged: {
 			if (!active && visible) {
 				Qt.callLater(root.enforceTopMost)
-			} else if (active && visible && root.panelExpanded && !root.composerDismissed && sessionPaneLoader.item) {
+			} else if (active && visible && root.panelExpanded && sessionPaneLoader.item) {
 				Qt.callLater(() => {
-					if (floatingWindow.active && root.panelExpanded && !root.composerDismissed && sessionPaneLoader.item)
+					if (!floatingWindow.active || !root.panelExpanded || !sessionPaneLoader.item)
+						return
+					if (!root.composerDismissed)
 						(sessionPaneLoader.item as SessionPane).focusInput()
+					else if (!root.activeSession || !root.activeSession.answerKeysActive)
+						panelRoot.forceActiveFocus()
 				})
 			}
 		}
@@ -816,11 +845,27 @@ Item {
 					? (root.expandUp ? Item.BottomRight : Item.TopRight)
 					: (root.expandUp ? Item.BottomLeft : Item.TopLeft))
 			visible: root.panelExpanded
+			focus: root.panelExpanded && root.composerDismissed && (!root.activeSession || !root.activeSession.answerKeysActive)
 			radius: Theme.radiusLarge
 			color: Theme.background
 			border.color: Theme.border
 			clip: true
 
+			Keys.onPressed: event => {
+				if (!root.panelExpanded || !floatingWindow.active || root.activeSession === null || !root.composerDismissed)
+					return
+				if (root.confirmCloseShown || root.activeSession.answerKeysActive || root.activeSession.question.editing)
+					return
+				if ((event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) !== 0)
+					return
+				const isEnter = event.key === Qt.Key_Return || event.key === Qt.Key_Enter
+				const ch = event.text.length > 0 ? event.text.charCodeAt(0) : -1
+				const isPrintable = event.text.length > 0 && ch >= 0x20 && ch !== 0x7f
+				if (isEnter || isPrintable) {
+					root.summonMiniComposer()
+					event.accepted = true
+				}
+			}
 			// Panel header: drag handle, session switcher, return & close buttons.
 			Rectangle {
 				id: panelHeader
@@ -1095,7 +1140,7 @@ Item {
 
 				Loader {
 					id: sessionPaneLoader
-					anchors { top: parent.top; left: parent.left; right: parent.right; bottom: miniComposerBar.top }
+					anchors { top: parent.top; left: parent.left; right: parent.right; bottom: parent.bottom }
 					active: Workspace.floatingMode && root.activeSession !== null && root.panelExpanded
 					sourceComponent: SessionPane {
 						session: root.activeSession
@@ -1110,78 +1155,22 @@ Item {
 					visible: root.activeSession !== null && root.panelExpanded
 
 					TapHandler {
-						enabled: root.activeSession !== null && floatingWindow.active && !root.composerDismissed
+						enabled: root.activeSession !== null && (floatingWindow.active || root.composerDismissed)
 						acceptedButtons: Qt.LeftButton
 						gesturePolicy: TapHandler.DragThreshold
 						onTapped: eventPoint => {
-							if (sessionPaneLoader.item && !root.hasInteractivePaneHit(sessionPaneLoader.item, eventPoint.scenePosition))
+							const pane = sessionPaneLoader.item
+							if (!pane)
+								return
+							if (root.composerDismissed) {
+								if (root.isSummonTapInPane(pane, eventPoint.scenePosition))
+									root.summonMiniComposer()
+								return
+							}
+							if (!root.hasInteractivePaneHit(pane, eventPoint.scenePosition))
 								root.dismissMiniComposer()
 						}
 					}
-				}
-
-				Item {
-					id: miniComposerBar
-					objectName: "floatingComposerSummonBar"
-					anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
-					readonly property bool shown: root.activeSession !== null && root.composerDismissed
-					height: shown ? 40 : 0
-					visible: height > 0
-					clip: true
-					activeFocusOnTab: shown
-
-					Behavior on height { NumberAnimation { duration: Motion.standard; easing.type: Motion.ease } }
-
-					Keys.onReturnPressed: event => {
-						root.summonMiniComposer()
-						event.accepted = true
-					}
-					Keys.onSpacePressed: event => {
-						root.summonMiniComposer()
-						event.accepted = true
-					}
-
-					Rectangle {
-						anchors { left: parent.left; right: parent.right; bottom: parent.bottom; leftMargin: 16; rightMargin: 16; bottomMargin: 8 }
-						height: 30
-						radius: height / 2
-						color: summonHover.hovered ? Theme.surfaceHover : Theme.surface
-						border.color: summonHover.hovered ? Theme.accentText : Theme.border
-
-						Behavior on color { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
-						Behavior on border.color { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
-
-						Row {
-							anchors.centerIn: parent
-							spacing: 6
-
-							Icon {
-								anchors.verticalCenter: parent.verticalCenter
-								name: "chat"
-								size: 16
-								color: summonHover.hovered ? Theme.text : Theme.textMuted
-							}
-							Text {
-								textFormat: Text.PlainText
-								anchors.verticalCenter: parent.verticalCenter
-								text: qsTr("Show input")
-								color: summonHover.hovered ? Theme.text : Theme.textMuted
-								font.pixelSize: Theme.smallFontSize
-							}
-						}
-
-						HoverHandler {
-							id: summonHover
-							cursorShape: Qt.PointingHandCursor
-						}
-						TapHandler {
-							acceptedButtons: Qt.LeftButton
-							onTapped: root.summonMiniComposer()
-						}
-					}
-					Accessible.role: Accessible.Button
-					Accessible.name: qsTr("Show input")
-					Accessible.onPressAction: root.summonMiniComposer()
 				}
 				ListView {
 					id: sessionListView

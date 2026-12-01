@@ -64,9 +64,15 @@ class ChatSession : public QObject
 	// All of it in one value, {items, done, total}, for a view that must not mix two moments of the list.
 	Q_PROPERTY(QVariantMap todo READ todo NOTIFY infoChanged)
 	Q_PROPERTY(bool moreBefore READ hasMoreBefore NOTIFY moreBeforeChanged)
+	Q_PROPERTY(bool hasOlder READ hasMoreBefore NOTIFY windowChanged)
+	Q_PROPERTY(bool hasNewer READ hasNewer NOTIFY windowChanged)
 	Q_PROPERTY(bool loadingOlder READ isLoadingOlder NOTIFY loadingOlderChanged)
-	Q_PROPERTY(QString olderError READ olderError NOTIFY olderErrorChanged) // why the last page did not load
-	Q_PROPERTY(QString rangeError READ rangeError NOTIFY rangeErrorChanged) // why the last range fetch did not load
+	Q_PROPERTY(bool loadingNewer READ isLoadingNewer NOTIFY loadingNewerChanged)
+	Q_PROPERTY(QString olderError READ olderError NOTIFY olderErrorChanged) // why the last older page did not load
+	Q_PROPERTY(QString newerError READ newerError NOTIFY newerErrorChanged) // why the last newer page did not load
+	Q_PROPERTY(int totalMessages READ totalMessages NOTIFY windowChanged)
+	Q_PROPERTY(int loadedStart READ loadedStart NOTIFY windowChanged)
+	Q_PROPERTY(int loadedEnd READ loadedEnd NOTIFY windowChanged)
 	Q_PROPERTY(bool thinkingExpanded READ thinkingExpanded NOTIFY expansionChanged)
 	Q_PROPERTY(bool detailsExpanded READ detailsExpanded NOTIFY expansionChanged)
 	// The newest tool call waits out its start delay; Esc in the input box cancels it.
@@ -133,9 +139,14 @@ public:
 	QVariantList todoItems() const;
 	QVariantMap todo() const;
 	bool hasMoreBefore() const { return m_controller.hasMoreBefore(); }
+	bool hasNewer() const { return m_controller.hasNewer(); }
 	bool isLoadingOlder() const { return m_controller.isLoadingOlder(); }
+	bool isLoadingNewer() const { return m_controller.isLoadingNewer(); }
 	const QString& olderError() const { return m_olderError; }
-	const QString& rangeError() const { return m_controller.rangeError(); }
+	const QString& newerError() const { return m_newerError; }
+	int totalMessages() const { return m_controller.totalMessages(); }
+	int loadedStart() const { return m_controller.loadedStart(); }
+	int loadedEnd() const { return m_controller.loadedEnd(); }
 	bool thinkingExpanded() const;
 	bool detailsExpanded() const;
 	bool lastToolDelayed() const;
@@ -168,15 +179,18 @@ public:
 	Q_INVOKABLE void undoLast();
 	// Adds the page of messages before the oldest one.
 	Q_INVOKABLE void loadOlder();
+	// Adds the page of messages after the newest one in the window.
+	Q_INVOKABLE void loadNewer();
+	// Jumps to the 1-based message index, loading a centered window if needed.
+	Q_INVOKABLE void jumpToMessage(int target1Based);
+	// Jumps to the newest tail of the conversation.
+	Q_INVOKABLE void jumpToLatest();
 	// Puts the text of a message on the clipboard.
 	Q_INVOKABLE void copyMessage(const QString& messageId);
 	// For the commands copy, thinking and details.
 	Q_INVOKABLE void copyLastReply();
 	Q_INVOKABLE void toggleReasoning();
 	Q_INVOKABLE void toggleDetails();
-	Q_INVOKABLE void setColumnWidth(double width);
-	Q_INVOKABLE void setVisibleSeqRange(int startSeq, int endSeq);
-	Q_INVOKABLE void retryRangeFetch();
 	Q_INVOKABLE void setFollowing(bool following);
 	void setMessageWindowSize(int size);
 	Q_INVOKABLE int firstRowForSeq(int seq) const;
@@ -192,9 +206,11 @@ signals:
 	void infoChanged();
 	void compactionStreamChanged();
 	void moreBeforeChanged();
+	void windowChanged();
 	void loadingOlderChanged();
+	void loadingNewerChanged();
 	void olderErrorChanged();
-	void rangeErrorChanged();
+	void newerErrorChanged();
 	void expansionChanged();
 	void toolsChanged();
 	// answerKeysActive may have changed.
@@ -203,11 +219,12 @@ signals:
 	void errorReported(const QString& text);
 	// Undo took a prompt back: its text and pictures, for the input box.
 	void draftRestored(const QString& text, const QList<refgui::proto::NamedImage>& images);
-	void aboutToMaterialize();
-	void materialized();
-	void aboutToEvict();
-	void evicted();
+	void aboutToTrimHead();
+	void trimmedHead(int removedRows);
+	void aboutToTrimTail();
+	void trimmedTail();
 	void messagesEvicted(const QStringList& messageIds);
+	void jumpScrollRequested(int seq);
 
 private:
 	// How long a request or question is shown before the keys answer it: the user may still be typing.
@@ -221,10 +238,14 @@ private:
 	QCoro::Task<> sendAbort();
 	QCoro::Task<> sendRetryNow();
 	QCoro::Task<> fetchOlder();
+	QCoro::Task<> fetchNewer();
+	QCoro::Task<> runJumpToMessage(int target1Based);
+	QCoro::Task<> runJumpToLatest();
 	QCoro::Task<> sendUndo(std::optional<QString> messageId);
 	QCoro::Task<> sendPermission(QString callId, bool allow, bool always);
 	refgui::proto::TodoProgress todoProgress() const;
 	void setFailure(const QString& text);
+	void clearPageErrors();
 	QCoro::Task<> sendQuestionReply(QString callId, std::optional<QList<QStringList>> answers);
 	// Answers the oldest request by the keys. Does nothing unless answerKeysActive and no question is asked.
 	void answerOldestPermission(bool allow, bool always);
@@ -240,7 +261,7 @@ private:
 	refgui::composer::ComposerModel m_composer;
 	QString m_failure; // the last thing that went wrong, until the next action
 	QString m_olderError;
-	QString m_lastRangeError;
+	QString m_newerError;
 	QSet<QString> m_repliedCalls; // permission requests that have an answer on its way
 	refgui::session::QuestionPrompt m_question;
 	QString m_guardedTarget; // what the guard timer runs for: the question's or the oldest request's call id, tagged

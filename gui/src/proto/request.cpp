@@ -72,10 +72,14 @@ QJsonObject createSession(const QString& cwd, const std::optional<QString>& agen
 	return json;
 }
 
-QJsonObject attach(const QString& sessionId, bool foreground)
+QJsonObject attach(const QString& sessionId, bool foreground, std::optional<int> limit)
 {
 	QJsonObject json = sessionOp(u"attach"_s, sessionId);
 	json.insert(u"foreground"_s, foreground);
+	if(limit)
+	{
+		json.insert(u"limit"_s, *limit);
+	}
 	return json;
 }
 

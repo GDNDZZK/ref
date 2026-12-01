@@ -12,8 +12,6 @@ namespace refgui::session
 namespace
 {
 
-constexpr std::chrono::milliseconds RangeFetchDebounceMs{80};
-
 // What a request that outlived its controller reports to whoever still waits for it.
 QString destroyedError()
 {
@@ -56,16 +54,21 @@ SessionController::SessionController(client::Backend& backend, QObject* parent)
 	connect(&backend, &client::Backend::stateChanged, this, [this] {
 		if(!isConnected())
 		{
-			cancelPendingRangeFetch();
+			++m_pageGen;
+			setLoadingOlder(false);
+			setLoadingNewer(false);
 		}
 		emit connectionChanged();
 	});
-	connect(&m_model, &ConversationModel::aboutToEvict, this, &SessionController::aboutToEvict);
-	connect(&m_model, &ConversationModel::evicted, this, &SessionController::evicted);
+	connect(&m_model, &ConversationModel::aboutToTrimHead, this, &SessionController::aboutToTrimHead);
+	connect(&m_model, &ConversationModel::trimmedHead, this, &SessionController::trimmedHead);
+	connect(&m_model, &ConversationModel::aboutToTrimTail, this, &SessionController::aboutToTrimTail);
+	connect(&m_model, &ConversationModel::trimmedTail, this, &SessionController::trimmedTail);
 	connect(&m_model, &ConversationModel::messagesEvicted, this, &SessionController::messagesEvicted);
-	m_rangeFetchTimer.setSingleShot(true);
-	m_rangeFetchTimer.setInterval(RangeFetchDebounceMs);
-	connect(&m_rangeFetchTimer, &QTimer::timeout, this, &SessionController::onRangeFetchTimeout);
+	connect(&m_model, &ConversationModel::windowChanged, this, [this] {
+		syncMoreBefore();
+		emit windowChanged();
+	});
 }
 
 bool SessionController::isConnected() const
@@ -108,7 +111,8 @@ QCoro::Task<SessionController::Result<void>> SessionController::attach(QString s
 {
 	const QPointer<SessionController> self(this); // the controller can be gone when the answer arrives
 	const bool onlyModeChanges = m_attached && sessionId == m_sessionId;
-	const auto snapshot = co_await m_backend.client().attach(sessionId, foreground);
+	const int limit = static_cast<int>(m_model.pageSize());
+	const auto snapshot = co_await m_backend.client().attach(sessionId, foreground, limit);
 	if(const std::optional<Result<void>> failed = failureOf(self, snapshot))
 	{
 		co_return *failed;
@@ -131,10 +135,12 @@ QCoro::Task<SessionController::Result<void>> SessionController::detach()
 {
 	Q_ASSERT(m_attached);
 	m_attached = false; // also when the request fails: a lost connection detaches anyway
-	cancelPendingRangeFetch();
-	setRangeError({});
+	++m_pageGen;
+	m_offWindowMessageIds.clear();
+	setLoadingOlder(false);
+	setLoadingNewer(false);
 	clearCompactionStream();
-	m_model.evictOldTail(m_model.tailKeepMessages());
+	m_model.trimToTail(m_model.pageSize());
 	co_return co_await m_backend.client().detach(m_sessionId);
 }
 
@@ -149,24 +155,48 @@ QCoro::Task<SessionController::Result<void>> SessionController::loadOlder()
 {
 	Q_ASSERT(hasSession());
 	const QString before = m_model.firstMessageId();
-	if(!m_moreBefore || m_loadingOlder || before.isEmpty())
+	if(!hasMoreBefore() || m_loadingOlder || before.isEmpty())
 	{
 		co_return Result<void>();
 	}
 	setLoadingOlder(true);
 	const QPointer<SessionController> self(this); // the controller can be gone when the page arrives
 	const QString sessionId = m_sessionId;
+	const quint64 gen = m_pageGen;
 	const auto page = co_await m_backend.client().messages(sessionId, before, static_cast<int>(m_model.pageSize()));
 	if(!self)
 	{
 		co_return std::unexpected(destroyedError());
 	}
 	// The conversation was replaced while the page was on its way: it does not fit any more.
-	const bool stillFits = page && sessionId == m_sessionId && m_model.firstMessageId() == before;
+	const bool stillFits = page && sessionId == m_sessionId && gen == m_pageGen && m_model.firstMessageId() == before;
 	if(stillFits)
 	{
-		m_model.prependMessages(page->messages); // while loadingOlder still holds: the view takes them in quietly
-		setMoreBefore(page->moreBefore);
+		if(page->messages.isEmpty())
+		{
+			setMoreBefore(false);
+		}
+		else
+		{
+			const quint64 count = static_cast<quint64>(page->messages.size());
+			const quint64 startSeq = (page->startSeq < m_model.loadedStart())
+				? page->startSeq
+				: (m_model.loadedStart() >= count ? m_model.loadedStart() - count : 0);
+			const QStringList evicted = m_model.prependPage(page->messages, startSeq);
+			for(const proto::Message& msg : page->messages)
+			{
+				m_offWindowMessageIds.remove(msg.id);
+			}
+			for(const QString& evictedId : evicted)
+			{
+				m_offWindowMessageIds.insert(evictedId);
+			}
+			if(!hasNewer())
+			{
+				m_offWindowMessageIds.clear();
+			}
+			setMoreBefore(page->moreBefore || m_model.loadedStart() > 0);
+		}
 	}
 	setLoadingOlder(false);
 	if(!page)
@@ -176,12 +206,178 @@ QCoro::Task<SessionController::Result<void>> SessionController::loadOlder()
 	co_return Result<void>();
 }
 
-void SessionController::cancelPendingRangeFetch()
+QCoro::Task<SessionController::Result<void>> SessionController::loadNewer()
 {
-	m_rangeFetchTimer.stop();
-	++m_rangeFetchGen;
-	m_loadingAllPlaceholders = false;
-	setRangeError({});
+	Q_ASSERT(hasSession());
+	if(!hasNewer() || m_loadingNewer)
+	{
+		co_return Result<void>();
+	}
+	setLoadingNewer(true);
+	const QPointer<SessionController> self(this);
+	const QString sessionId = m_sessionId;
+	const quint64 gen = m_pageGen;
+	const quint64 startSeq = m_model.loadedEnd();
+	const int limit = static_cast<int>(m_model.pageSize());
+	const quint64 endSeq = std::min<quint64>(m_model.totalMessages(), startSeq + static_cast<quint64>(limit));
+	const auto page = co_await m_backend.client().messagesRange(sessionId, startSeq, endSeq, limit);
+	if(!self)
+	{
+		co_return std::unexpected(destroyedError());
+	}
+	const bool stillFits = page && m_attached && sessionId == m_sessionId && gen == m_pageGen && m_model.loadedEnd() == startSeq;
+	if(stillFits)
+	{
+		if(page->messages.isEmpty())
+		{
+			m_model.clampTotalToLoadedEnd();
+			m_offWindowMessageIds.clear();
+		}
+		else
+		{
+			m_model.appendPage(page->messages, page->startSeq);
+			for(const proto::Message& msg : page->messages)
+			{
+				m_offWindowMessageIds.remove(msg.id);
+			}
+			if(!hasNewer())
+			{
+				m_model.clampTotalToLoadedEnd();
+				m_offWindowMessageIds.clear();
+			}
+		}
+	}
+	setLoadingNewer(false);
+	if(!page)
+	{
+		co_return std::unexpected(page.error());
+	}
+	co_return Result<void>();
+}
+
+QCoro::Task<SessionController::Result<void>> SessionController::jumpToMessage(int target1Based)
+{
+	Q_ASSERT(hasSession());
+	const quint64 total = m_model.totalMessages();
+	if(total == 0)
+	{
+		co_return Result<void>();
+	}
+	const int clamped1 = std::clamp<int>(target1Based, 1, static_cast<int>(total));
+	const quint64 seq = static_cast<quint64>(clamped1 - 1);
+	if(m_model.containsSeq(seq))
+	{
+		emit jumpScrollRequested(static_cast<int>(seq));
+		co_return Result<void>();
+	}
+
+	const QPointer<SessionController> self(this);
+	const QString sessionId = m_sessionId;
+	const quint64 gen = ++m_pageGen;
+	setLoadingOlder(false);
+	setLoadingNewer(false);
+
+	const qsizetype pageLen = m_model.pageSize();
+	const quint64 pageLenU = static_cast<quint64>(pageLen);
+	const quint64 half = pageLenU / 2;
+	quint64 start = seq > half ? seq - half : 0;
+	quint64 end = std::min<quint64>(total, start + pageLenU);
+	if(end - start < pageLenU && start > 0)
+	{
+		start = end > pageLenU ? end - pageLenU : 0;
+	}
+
+	const auto page = co_await m_backend.client().messagesRange(sessionId, start, end, static_cast<int>(pageLen));
+	if(!self)
+	{
+		co_return std::unexpected(destroyedError());
+	}
+	if(!page)
+	{
+		co_return std::unexpected(page.error());
+	}
+	if(!m_attached || sessionId != m_sessionId || gen != m_pageGen)
+	{
+		co_return Result<void>();
+	}
+
+	// If byte-capping stopped before reaching `seq`, fetch starting directly from `seq`.
+	if(page->messages.isEmpty() || page->startSeq + static_cast<quint64>(page->messages.size()) <= seq)
+	{
+		const quint64 retryEnd = std::min<quint64>(total, seq + pageLenU);
+		const auto retryPage = co_await m_backend.client().messagesRange(sessionId, seq, retryEnd, static_cast<int>(pageLen));
+		if(!self)
+		{
+			co_return std::unexpected(destroyedError());
+		}
+		if(!retryPage)
+		{
+			co_return std::unexpected(retryPage.error());
+		}
+		if(!m_attached || sessionId != m_sessionId || gen != m_pageGen)
+		{
+			co_return Result<void>();
+		}
+		m_feed.reset(retryPage->messages, m_model.totalMessages(), retryPage->startSeq);
+		for(const proto::Message& msg : retryPage->messages)
+		{
+			m_offWindowMessageIds.remove(msg.id);
+		}
+		if(!hasNewer())
+		{
+			m_offWindowMessageIds.clear();
+		}
+		setMoreBefore(retryPage->moreBefore || retryPage->startSeq > 0);
+		emit jumpScrollRequested(static_cast<int>(seq));
+		co_return Result<void>();
+	}
+
+	m_feed.reset(page->messages, m_model.totalMessages(), page->startSeq);
+	for(const proto::Message& msg : page->messages)
+	{
+		m_offWindowMessageIds.remove(msg.id);
+	}
+	if(!hasNewer())
+	{
+		m_offWindowMessageIds.clear();
+	}
+	setMoreBefore(page->moreBefore || page->startSeq > 0);
+	emit jumpScrollRequested(static_cast<int>(seq));
+	co_return Result<void>();
+}
+
+QCoro::Task<SessionController::Result<void>> SessionController::jumpToLatest()
+{
+	Q_ASSERT(hasSession());
+	if(!hasNewer())
+	{
+		emit jumpScrollRequested(-1);
+		co_return Result<void>();
+	}
+
+	const QPointer<SessionController> self(this);
+	const QString sessionId = m_sessionId;
+	const quint64 gen = ++m_pageGen;
+	setLoadingOlder(false);
+	setLoadingNewer(false);
+
+	const int limit = static_cast<int>(m_model.pageSize());
+	const auto snapshot = co_await m_backend.client().attach(sessionId, m_foreground, limit);
+	if(!self)
+	{
+		co_return std::unexpected(destroyedError());
+	}
+	if(!snapshot)
+	{
+		co_return std::unexpected(snapshot.error());
+	}
+	if(!m_attached || sessionId != m_sessionId || gen != m_pageGen)
+	{
+		co_return Result<void>();
+	}
+	adopt(*snapshot);
+	emit jumpScrollRequested(-1);
+	co_return Result<void>();
 }
 
 void SessionController::setMessageWindowSize(qsizetype size)
@@ -192,200 +388,22 @@ void SessionController::setMessageWindowSize(qsizetype size)
 		return;
 	}
 	m_model.setMessageWindowSize(clamped);
-	if(!m_attached)
+	if(!m_attached || m_model.isWindowUnlimited())
 	{
 		return;
 	}
-	if(m_model.isWindowUnlimited())
+	if(m_following && !hasNewer() && m_model.messageCount() > m_model.maxResident())
 	{
-		cancelPendingRangeFetch();
-		if(m_model.hasPlaceholders())
-		{
-			startLoadAllPlaceholders();
-		}
+		m_model.trimToTail(m_model.maxResident());
 	}
-	else
-	{
-		if(m_loadingAllPlaceholders)
-		{
-			cancelPendingRangeFetch();
-		}
-		if(m_following && !m_rangeFetchTimer.isActive())
-		{
-			m_model.evictOldTail(m_model.tailKeepMessages());
-		}
-	}
-}
-
-void SessionController::setVisibleSeqRange(quint64 startSeq, quint64 endSeq)
-{
-	if(!m_attached || m_model.slotCount() == 0)
-	{
-		return;
-	}
-	if(!m_following && !m_model.isWindowUnlimited())
-	{
-		m_model.evictOutside(startSeq, endSeq);
-	}
-	if(m_model.isWindowUnlimited() && m_loadingAllPlaceholders)
-	{
-		return;
-	}
-	const auto missing = m_model.missingRangeAround(startSeq, endSeq, m_model.pageSize());
-	if(!missing)
-	{
-		if(m_following && !m_model.isWindowUnlimited() && !m_rangeFetchTimer.isActive())
-		{
-			const quint64 total = static_cast<quint64>(m_model.slotCount());
-			const quint64 keep = static_cast<quint64>(std::max<qsizetype>(0, m_model.tailKeepMessages()));
-			const quint64 tailStart = total > keep ? total - keep : 0;
-			if(endSeq >= tailStart)
-			{
-				m_model.evictOldTail(m_model.tailKeepMessages());
-			}
-		}
-		return;
-	}
-	m_pendingFetchStart = missing->first;
-	m_pendingFetchEnd = missing->second;
-	m_rangeFetchTimer.start();
 }
 
 void SessionController::setFollowing(bool following)
 {
 	m_following = following;
-	if(following && m_attached && !m_rangeFetchTimer.isActive())
+	if(following && m_attached && !m_model.isWindowUnlimited() && !hasNewer() && m_model.messageCount() > m_model.maxResident())
 	{
-		m_model.evictOldTail(m_model.tailKeepMessages());
-	}
-}
-
-void SessionController::retryRangeFetch()
-{
-	if(!m_attached || !isConnected())
-	{
-		return;
-	}
-	if(m_model.isWindowUnlimited())
-	{
-		if(m_model.hasPlaceholders())
-		{
-			startLoadAllPlaceholders();
-		}
-		return;
-	}
-	if(m_pendingFetchEnd <= m_pendingFetchStart)
-	{
-		return;
-	}
-	setRangeError({});
-	const quint64 generation = ++m_rangeFetchGen;
-	fetchRange(m_pendingFetchStart, m_pendingFetchEnd, generation);
-}
-
-void SessionController::onRangeFetchTimeout()
-{
-	if(!m_attached || !isConnected() || m_pendingFetchEnd <= m_pendingFetchStart)
-	{
-		return;
-	}
-	setRangeError({});
-	const quint64 generation = ++m_rangeFetchGen;
-	fetchRange(m_pendingFetchStart, m_pendingFetchEnd, generation);
-}
-
-QCoro::Task<> SessionController::fetchRange(quint64 startSeq, quint64 endSeq, quint64 generation)
-{
-	const QPointer<SessionController> self(this);
-	const QString sessionId = m_sessionId;
-	const auto page = co_await m_backend.client().messagesRange(sessionId, startSeq, endSeq, static_cast<int>(m_model.pageSize()));
-	if(!self || !m_attached || sessionId != m_sessionId || generation != m_rangeFetchGen)
-	{
-		co_return;
-	}
-	if(!page)
-	{
-		setRangeError(page.error().message);
-		if(!client::isConnectionLost(page.error()))
-		{
-			emit errorReported(m_rangeError);
-		}
-		co_return;
-	}
-	setRangeError({});
-	emit aboutToMaterialize();
-	m_model.materializeRange(page->startSeq, page->messages);
-	emit materialized();
-	if(m_following && !m_model.isWindowUnlimited() && !page->messages.isEmpty())
-	{
-		const quint64 total = static_cast<quint64>(m_model.slotCount());
-		const quint64 keep = static_cast<quint64>(std::max<qsizetype>(0, m_model.tailKeepMessages()));
-		const quint64 tailStart = total > keep ? total - keep : 0;
-		if(page->startSeq >= tailStart)
-		{
-			m_model.evictOldTail(m_model.tailKeepMessages());
-		}
-	}
-}
-
-void SessionController::startLoadAllPlaceholders()
-{
-	if(!m_attached || !isConnected() || !m_model.isWindowUnlimited() || !m_model.hasPlaceholders() || m_loadingAllPlaceholders)
-	{
-		return;
-	}
-	setRangeError({});
-	m_loadingAllPlaceholders = true;
-	const quint64 generation = ++m_rangeFetchGen;
-	loadAllPlaceholders(generation);
-}
-
-QCoro::Task<> SessionController::loadAllPlaceholders(quint64 generation)
-{
-	const QPointer<SessionController> self(this);
-	while(self && m_attached && isConnected() && generation == m_rangeFetchGen && m_model.isWindowUnlimited() && m_model.hasPlaceholders())
-	{
-		const auto range = m_model.newestMissingRange(ConversationModel::MaxServerPageSize);
-		if(!range)
-		{
-			break;
-		}
-		const QString sessionId = m_sessionId;
-		const auto page = co_await m_backend.client().messagesRange(sessionId, range->first, range->second, static_cast<int>(ConversationModel::MaxServerPageSize));
-		if(!self || !m_attached || sessionId != m_sessionId || generation != m_rangeFetchGen || !m_model.isWindowUnlimited())
-		{
-			if(self && generation == m_rangeFetchGen)
-			{
-				m_loadingAllPlaceholders = false;
-			}
-			co_return;
-		}
-		if(!page)
-		{
-			m_loadingAllPlaceholders = false;
-			setRangeError(page.error().message);
-			if(!client::isConnectionLost(page.error()))
-			{
-				emit errorReported(m_rangeError);
-			}
-			co_return;
-		}
-		setRangeError({});
-		if(page->messages.isEmpty())
-		{
-			break;
-		}
-		emit aboutToMaterialize();
-		m_model.materializeRange(page->startSeq, page->messages);
-		emit materialized();
-		if(m_model.newestMissingRange(ConversationModel::MaxServerPageSize) == range)
-		{
-			break;
-		}
-	}
-	if(self && generation == m_rangeFetchGen)
-	{
-		m_loadingAllPlaceholders = false;
+		m_model.trimToTail(m_model.maxResident());
 	}
 }
 
@@ -492,7 +510,8 @@ void SessionController::dropQuestion(const QString& callId)
 QCoro::Task<> SessionController::reattach()
 {
 	const QPointer<SessionController> self(this); // the controller can be gone when the answer arrives
-	const auto snapshot = co_await m_backend.client().attach(m_sessionId, m_foreground);
+	const int limit = static_cast<int>(m_model.pageSize());
+	const auto snapshot = co_await m_backend.client().attach(m_sessionId, m_foreground, limit);
 	if(!self)
 	{
 		co_return;
@@ -507,19 +526,17 @@ QCoro::Task<> SessionController::reattach()
 
 void SessionController::adopt(const proto::SessionSnapshot& snapshot)
 {
-	cancelPendingRangeFetch();
-	setRangeError({});
+	++m_pageGen;
+	m_offWindowMessageIds.clear();
+	setLoadingOlder(false);
+	setLoadingNewer(false);
 	clearCompactionStream();
-	m_feed.reset(snapshot.messages, snapshot.totalMessages, snapshot.startSeq, snapshot.layoutMetas);
+	m_feed.reset(snapshot.messages, snapshot.totalMessages, snapshot.startSeq);
 	m_model.setPendingPermissions(snapshot.pendingPermissions);
 	setQueued(snapshot.queued);
 	setQuestions(snapshot.pendingQuestions);
-	setMoreBefore(m_model.hasPlaceholders() ? false : snapshot.moreBefore);
+	setMoreBefore(snapshot.moreBefore || snapshot.startSeq > 0);
 	setInfo(snapshot.info);
-	if(m_model.isWindowUnlimited() && m_model.hasPlaceholders())
-	{
-		startLoadAllPlaceholders();
-	}
 }
 
 void SessionController::onFrame(const proto::ServerFrame& frame)
@@ -587,17 +604,53 @@ void SessionController::onEvent(const proto::SessionEvent& event)
 		{
 			clearCompactionStream();
 		}
+		if(hasNewer() && !m_model.containsMessage(message->message.id))
+		{
+			if(!m_offWindowMessageIds.contains(message->message.id))
+			{
+				m_offWindowMessageIds.insert(message->message.id);
+				m_model.noteExternalMessageAdded();
+			}
+			return;
+		}
+		m_offWindowMessageIds.remove(message->message.id);
+	}
+	if(const auto* part = std::get_if<proto::PartEvent>(&event))
+	{
+		if(hasNewer() && !m_model.containsMessage(part->messageId))
+		{
+			return;
+		}
+	}
+	if(const auto* delta = std::get_if<proto::DeltaEvent>(&event))
+	{
+		if(hasNewer() && !m_model.containsMessage(delta->messageId))
+		{
+			return;
+		}
+	}
+	if(const auto* removed = std::get_if<proto::RemovedEvent>(&event))
+	{
+		if(!m_model.containsMessage(removed->messageId))
+		{
+			const bool tracked = m_offWindowMessageIds.remove(removed->messageId);
+			if(tracked || hasNewer())
+			{
+				m_model.noteExternalMessageRemoved();
+			}
+			return;
+		}
+		m_offWindowMessageIds.remove(removed->messageId);
 	}
 	if(const auto* reset = std::get_if<proto::ResetEvent>(&event))
 	{
-		cancelPendingRangeFetch();
+		++m_pageGen;
+		setLoadingOlder(false);
+		setLoadingNewer(false);
+		m_offWindowMessageIds.clear();
 		m_feed.apply(event);
-		setMoreBefore(m_model.hasPlaceholders() ? false : reset->moreBefore);
+		setMoreBefore(reset->moreBefore || reset->startSeq > 0);
 		clearCompactionStream();
-		if(m_model.isWindowUnlimited() && m_model.hasPlaceholders())
-		{
-			startLoadAllPlaceholders();
-		}
 		return;
 	}
 	m_feed.apply(event); // ignores permission events: tool parts carry their state
@@ -629,9 +682,16 @@ void SessionController::setQuestions(QList<proto::QuestionRequest> questions)
 
 void SessionController::setMoreBefore(bool moreBefore)
 {
-	if(moreBefore != m_moreBefore)
+	m_moreBefore = moreBefore;
+	syncMoreBefore();
+}
+
+void SessionController::syncMoreBefore()
+{
+	const bool now = hasMoreBefore();
+	if(now != m_lastMoreBefore)
 	{
-		m_moreBefore = moreBefore;
+		m_lastMoreBefore = now;
 		emit moreBeforeChanged();
 	}
 }
@@ -645,12 +705,12 @@ void SessionController::setLoadingOlder(bool loading)
 	}
 }
 
-void SessionController::setRangeError(const QString& error)
+void SessionController::setLoadingNewer(bool loading)
 {
-	if(error != m_rangeError)
+	if(loading != m_loadingNewer)
 	{
-		m_rangeError = error;
-		emit rangeErrorChanged();
+		m_loadingNewer = loading;
+		emit loadingNewerChanged();
 	}
 }
 

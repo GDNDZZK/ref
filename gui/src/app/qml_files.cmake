@@ -168,10 +168,11 @@ set(REFGUI_APP_QML_NAMES
 	Flourish.qml
 	AlertBadge.qml
 	ErrorBlock.qml
-	SkeletonBlock.qml
 	ImageBlock.qml
 	StatusLine.qml
+	MessagePositionButton.qml
 	OlderPill.qml
+	NewerPill.qml
 	ShimmerText.qml
 	Thumbnail.qml
 	ImageStrip.qml

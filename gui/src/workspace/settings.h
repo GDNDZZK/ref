@@ -86,7 +86,7 @@ public:
 	static constexpr double MinUiScale = 0.5;
 	static constexpr double MaxUiScale = 4.0;
 	static constexpr double UiScaleStep = 0.05;
-	static constexpr int DefaultMessageWindowSize = 1000;
+	static constexpr int DefaultMessageWindowSize = 100;
 	static constexpr int MessageWindowStep = 50;
 	static constexpr int DefaultFloatingBallSize = 56;
 	static constexpr int MinFloatingBallSize = 40;

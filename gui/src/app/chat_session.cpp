@@ -34,7 +34,9 @@ ChatSession::ChatSession(Backend& backend, const refgui::workspace::BackendConfi
 	connect(&m_controller, &refgui::session::SessionController::infoChanged, this, &ChatSession::infoChanged);
 	connect(&m_controller, &refgui::session::SessionController::compactionStreamChanged, this, &ChatSession::compactionStreamChanged);
 	connect(&m_controller, &refgui::session::SessionController::moreBeforeChanged, this, &ChatSession::moreBeforeChanged);
+	connect(&m_controller, &refgui::session::SessionController::windowChanged, this, &ChatSession::windowChanged);
 	connect(&m_controller, &refgui::session::SessionController::loadingOlderChanged, this, &ChatSession::loadingOlderChanged);
+	connect(&m_controller, &refgui::session::SessionController::loadingNewerChanged, this, &ChatSession::loadingNewerChanged);
 	connect(&m_controller, &refgui::session::SessionController::errorReported, this, &ChatSession::setFailure);
 	connect(&m_controller, &refgui::session::SessionController::errorReported, this, &ChatSession::errorReported);
 	connect(&m_controller, &refgui::session::SessionController::reattachFailed, this, &ChatSession::setFailure);
@@ -42,25 +44,12 @@ ChatSession::ChatSession(Backend& backend, const refgui::workspace::BackendConfi
 	connect(&m_composer, &refgui::composer::ComposerModel::sent, this, [this] { setFailure({}); });
 	connect(&m_composer, &refgui::composer::ComposerModel::interruptRequested, this, &ChatSession::stop);
 	connect(this, &ChatSession::draftRestored, &m_composer, &refgui::composer::ComposerModel::restoreDraft);
-	connect(&m_controller, &refgui::session::SessionController::aboutToMaterialize, this, &ChatSession::aboutToMaterialize);
-	connect(&m_controller, &refgui::session::SessionController::materialized, this, &ChatSession::materialized);
-	connect(&m_controller, &refgui::session::SessionController::aboutToEvict, this, &ChatSession::aboutToEvict);
-	connect(&m_controller, &refgui::session::SessionController::evicted, this, &ChatSession::evicted);
+	connect(&m_controller, &refgui::session::SessionController::aboutToTrimHead, this, &ChatSession::aboutToTrimHead);
+	connect(&m_controller, &refgui::session::SessionController::trimmedHead, this, &ChatSession::trimmedHead);
+	connect(&m_controller, &refgui::session::SessionController::aboutToTrimTail, this, &ChatSession::aboutToTrimTail);
+	connect(&m_controller, &refgui::session::SessionController::trimmedTail, this, &ChatSession::trimmedTail);
 	connect(&m_controller, &refgui::session::SessionController::messagesEvicted, this, &ChatSession::messagesEvicted);
-	connect(&m_controller, &refgui::session::SessionController::rangeErrorChanged, this, [this] {
-		const QString& err = m_controller.rangeError();
-		if(!err.isEmpty())
-		{
-			m_lastRangeError = err;
-		}
-		else if(!m_lastRangeError.isEmpty() && m_failure == m_lastRangeError)
-		{
-			m_lastRangeError.clear();
-			setFailure({});
-		}
-		emit rangeErrorChanged();
-	});
-
+	connect(&m_controller, &refgui::session::SessionController::jumpScrollRequested, this, &ChatSession::jumpScrollRequested);
 	m_permissionGuard.setSingleShot(true);
 	m_permissionGuard.setInterval(PermissionGuard);
 	connect(&m_permissionGuard, &QTimer::timeout, this, [this] {
@@ -87,6 +76,7 @@ QCoro::Task<refgui::client::Result<void>> ChatSession::attach(bool foreground)
 	{
 		co_return result;
 	}
+	clearPageErrors();
 	emit readyChanged();
 	co_return result;
 }
@@ -279,6 +269,21 @@ void ChatSession::loadOlder()
 	fetchOlder();
 }
 
+void ChatSession::loadNewer()
+{
+	fetchNewer();
+}
+
+void ChatSession::jumpToMessage(int target1Based)
+{
+	runJumpToMessage(target1Based);
+}
+
+void ChatSession::jumpToLatest()
+{
+	runJumpToLatest();
+}
+
 QCoro::Task<> ChatSession::fetchOlder()
 {
 	const QPointer<ChatSession> self(this); // the session can be gone when the answer arrives
@@ -292,6 +297,40 @@ QCoro::Task<> ChatSession::fetchOlder()
 	{
 		m_olderError = error;
 		emit olderErrorChanged();
+	}
+}
+
+QCoro::Task<> ChatSession::fetchNewer()
+{
+	const QPointer<ChatSession> self(this);
+	const auto result = co_await m_controller.loadNewer();
+	if(!self)
+	{
+		co_return;
+	}
+	const QString error = result ? QString() : result.error().message;
+	if(error != m_newerError)
+	{
+		m_newerError = error;
+		emit newerErrorChanged();
+	}
+}
+
+QCoro::Task<> ChatSession::runJumpToMessage(int target1Based)
+{
+	setFailure({});
+	if(co_await awaitAndReport(m_controller.jumpToMessage(target1Based)))
+	{
+		clearPageErrors();
+	}
+}
+
+QCoro::Task<> ChatSession::runJumpToLatest()
+{
+	setFailure({});
+	if(co_await awaitAndReport(m_controller.jumpToLatest()))
+	{
+		clearPageErrors();
 	}
 }
 
@@ -598,35 +637,26 @@ QCoro::Task<> ChatSession::sendQuestionReply(QString callId, std::optional<QList
 	setFailure(result.error().message);
 }
 
+void ChatSession::clearPageErrors()
+{
+	if(!m_olderError.isEmpty())
+	{
+		m_olderError.clear();
+		emit olderErrorChanged();
+	}
+	if(!m_newerError.isEmpty())
+	{
+		m_newerError.clear();
+		emit newerErrorChanged();
+	}
+}
+
 void ChatSession::setFailure(const QString& text)
 {
 	m_failure = text;
 	emit statusTextChanged();
 }
 
-void ChatSession::setColumnWidth(double width)
-{
-	m_controller.model().setColumnWidth(width);
-}
-
-void ChatSession::setVisibleSeqRange(int startSeq, int endSeq)
-{
-	if(startSeq < 0 || endSeq < startSeq)
-	{
-		return;
-	}
-	m_controller.setVisibleSeqRange(static_cast<quint64>(startSeq), static_cast<quint64>(endSeq));
-}
-
-void ChatSession::retryRangeFetch()
-{
-	if(!m_lastRangeError.isEmpty() && m_failure == m_lastRangeError)
-	{
-		m_lastRangeError.clear();
-		setFailure({});
-	}
-	m_controller.retryRangeFetch();
-}
 
 void ChatSession::setFollowing(bool following)
 {

@@ -16,7 +16,7 @@ namespace refgui::proto::request
 // `notify`: the kinds of system notification this connection wants (none by default).
 QJsonObject hello(const QString& client, const QString& cwd, const QString& token, const QList<NotifyFrame::Kind>& notify = {});
 QJsonObject createSession(const QString& cwd, const std::optional<QString>& agent, const std::optional<ModelRef>& model);
-QJsonObject attach(const QString& sessionId, bool foreground);
+QJsonObject attach(const QString& sessionId, bool foreground, std::optional<int> limit = std::nullopt);
 QJsonObject detach(const QString& sessionId);
 QJsonObject listSessions();
 QJsonObject listHistory(const QString& cwd, int limit, const QString& creator = {}, const QString& query = {});

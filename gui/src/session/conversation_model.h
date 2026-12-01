@@ -3,14 +3,12 @@
 
 #include "proto/types.h"
 #include "session/blocks.h"
-#include "session/layout_estimator.h"
 
 #include <QAbstractListModel>
 #include <QHash>
 #include <QSet>
 
 #include <optional>
-#include <utility>
 
 namespace refgui::session
 {
@@ -29,10 +27,8 @@ namespace refgui::session
 // A message is split into blocks because each kind has its own delegate (a code
 // block needs a dedicated highlighted TextEdit) and animates independently.
 //
-// The model shows what the session events say: it is fed whole messages, replaced
-// parts and text deltas, and keeps the protocol data next to the rows so that a delta
-// lands in the right block. Rows are inserted, removed and updated in place; the model
-// is only reset when the history of another session is loaded, so view transitions stay intact.
+// The model holds a contiguous sliding window of real messages [loadedStart, loadedEnd)
+// out of `totalMessages` in the session. Rows are inserted, removed and updated in place.
 class ConversationModel : public QAbstractListModel
 {
 	Q_OBJECT
@@ -40,7 +36,7 @@ class ConversationModel : public QAbstractListModel
 public:
 	enum Role
 	{
-		KindRole = Qt::UserRole + 1, // "user", "reasoning", "markdown", "table", "code", "tool", "error" or "image"
+		KindRole = Qt::UserRole + 1, // "user", "reasoning", "markdown", "table", "code", "tool", "error", "image" or "meta"
 		ContentRole,                 // text; for a tool block, its title; for an image, its name; for a table, raw markdown
 		LanguageRole,                // code blocks: the fence's language, may be empty
 		TableHeadersRole,            // table blocks: header cell strings (markdownForDisplay)
@@ -80,19 +76,15 @@ public:
 		ContextStartRole, // the last compaction, with older messages above it
 		ExpandedRole,     // reasoning, tool and compaction blocks: unfolded
 		ShowAllRole,      // tool blocks: the whole output instead of a preview
-		SeqRole,          // 0-based message sequence index in the session
-		EstimatedHeightRole, // placeholder height from LayoutEstimator
-		SkeletonPartsRole,   // list of part metadata maps for SkeletonBlock
-		MessageRoleRole,     // "user" | "assistant" for SkeletonBlock
-		HasErrorRole,        // whether the placeholder message ended with an error
+		SeqRole,          // 0-based absolute message sequence index in the session
 	};
 
-	static constexpr qsizetype PageSize = 500;
-	static constexpr qsizetype MaxResidentMessages = 1000;
-	static constexpr qsizetype TailKeepMessages = 1000;
-	static constexpr qsizetype EvictMargin = 500;
+	static constexpr qsizetype DefaultWindowSize = 100;
+	static constexpr qsizetype UnlimitedPageSize = 100;
 	static constexpr qsizetype MaxServerPageSize = 1000;
-	static_assert(PageSize <= MaxServerPageSize); // matches ref_proto::PAGE_MAX
+	static_assert(DefaultWindowSize <= MaxServerPageSize);
+	static_assert(UnlimitedPageSize <= MaxServerPageSize);
+
 	explicit ConversationModel(QObject* parent = nullptr);
 
 	// What the tool calls ask of the user, for the keys and the status line.
@@ -126,43 +118,42 @@ public:
 	// Replaces the whole history. The only operation that resets the model.
 	void reset(const QList<proto::Message>& messages,
 	           quint64 totalMessages = 0,
-	           quint64 startSeq = 0,
-	           const QList<proto::MessageLayoutMeta>& layoutMetas = {});
+	           quint64 startSeq = 0);
 	// Replaces the history of the same session: rows that stay as they are are left alone, the
 	// rest is removed and inserted, so a view can animate what changed.
 	void replaceHistory(const QList<proto::Message>& messages,
 	                    quint64 totalMessages = 0,
-	                    quint64 startSeq = 0,
-	                    const QList<proto::MessageLayoutMeta>& layoutMetas = {});
-	// Adds older messages in front of the current ones.
-	void prependMessages(const QList<proto::Message>& older);
-	// Materializes placeholder slots in [startSeq, startSeq + messages.size()).
-	void materializeRange(quint64 startSeq, const QList<proto::Message>& messages);
+	                    quint64 startSeq = 0);
+	// Prepends older messages at the front of the window and trims excess ended messages from the tail.
+	// Returns the IDs of any evicted tail messages.
+	QStringList prependPage(const QList<proto::Message>& older, quint64 startSeq);
+	QStringList prependMessages(const QList<proto::Message>& older);
+	// Appends newer messages at the end of the window and trims excess ended messages from the head.
+	// Returns the IDs of any evicted head messages.
+	QStringList appendPage(const QList<proto::Message>& newer, quint64 startSeq);
+	// Trims ended messages from the head down to `keepCount` (no-op when window is unlimited).
+	QStringList trimToTail(qsizetype keepCount);
+	QStringList trimToTail() { return trimToTail(pageSize()); }
+
 	void setMessageWindowSize(qsizetype size);
 	qsizetype messageWindowSize() const { return m_windowSize; }
 	bool isWindowUnlimited() const { return m_windowSize == 0; }
 	qsizetype pageSize() const;
-	qsizetype evictMargin() const { return m_windowSize / 2; }
-	qsizetype tailKeepMessages() const { return m_windowSize; }
-	// Evicts materialized slots outside [visibleStart - evictMargin(), visibleEnd + evictMargin()]
-	// and enforces messageWindowSize(). No-op when window is unlimited (0). Returns evicted message IDs.
-	QStringList evictOutside(quint64 visibleStart, quint64 visibleEnd);
-	// Evicts materialized slots older than total - keepCount. No-op when window is unlimited (0). Returns evicted message IDs.
-	QStringList evictOldTail();
-	QStringList evictOldTail(qsizetype keepCount);
-	// Updates column width used by LayoutEstimator and notifies placeholder rows synchronously.
-	void setColumnWidth(double width);
-	double columnWidth() const { return m_columnWidth; }
-	bool hasPlaceholders() const;
-	qsizetype slotCount() const { return m_messages.size(); }
-	qsizetype residentCount() const;
-	std::optional<std::pair<quint64, quint64>> missingRangeAround(quint64 visibleStart,
-	                                                              quint64 visibleEnd,
-	                                                              qsizetype limit = PageSize) const;
-	std::optional<std::pair<quint64, quint64>> newestMissingRange(qsizetype limit = MaxServerPageSize) const;
+	qsizetype maxResident() const;
+
+	quint64 loadedStart() const { return m_loadedStart; }
+	quint64 loadedEnd() const { return m_loadedStart + static_cast<quint64>(m_messages.size()); }
+	quint64 totalMessages() const { return m_totalMessages; }
+	qsizetype messageCount() const { return m_messages.size(); }
+	bool containsSeq(quint64 seq) const { return seq >= m_loadedStart && seq < loadedEnd(); }
+	void noteExternalMessageAdded();
+	void noteExternalMessageRemoved();
+	void clampTotalToLoadedEnd();
+
 	Q_INVOKABLE int firstRowForSeq(quint64 seq) const;
 	Q_INVOKABLE int rowCountForSeq(quint64 seq) const;
 	Q_INVOKABLE int seqForRow(int row) const;
+
 	// Adds the message, or replaces the one with the same id.
 	void setMessage(const proto::Message& message);
 	// Replaces part `index` of a message, or appends it when `index` is the part count.
@@ -180,8 +171,9 @@ public:
 	std::optional<QString> messageText(const QString& messageId) const;
 	// The id of the newest assistant message with text, empty when there is none.
 	QString lastReplyId() const;
-	// The id of the oldest message, empty when there is none.
+	// The id of the oldest message in the window, empty when there is none.
 	QString firstMessageId() const;
+	bool containsMessage(const QString& messageId) const { return indexOf(messageId) >= 0; }
 
 	// The text of a text or reasoning part as shown, if there is one.
 	std::optional<QString> partText(const QString& messageId, qsizetype index) const;
@@ -189,10 +181,14 @@ public:
 	qsizetype partCount(const QString& messageId) const;
 	// All images across the conversation in display order, each as {id, mime, size, name}.
 	QVariantList allImages() const;
+
 signals:
 	void toolSummaryChanged();
-	void aboutToEvict();
-	void evicted();
+	void windowChanged();
+	void aboutToTrimHead();
+	void trimmedHead(int removedRows);
+	void aboutToTrimTail();
+	void trimmedTail();
 	void messagesEvicted(const QStringList& messageIds);
 
 private:
@@ -205,8 +201,6 @@ private:
 	};
 	struct MessageNode
 	{
-		bool materialized = true;
-		std::optional<proto::MessageLayoutMeta> layoutMeta{};
 		MessageHeader header; // `parts` stays empty, see `parts` below
 		QList<PartNode> parts;
 		qsizetype partRows = 0;
@@ -221,12 +215,6 @@ private:
 	};
 
 	static MessageNode makeNode(proto::Message message);
-	static MessageNode makePlaceholderNode(proto::MessageLayoutMeta meta);
-	Block makeSkeletonBlock(const proto::MessageLayoutMeta& meta) const;
-	static proto::Message materializeHeaderAndParts(const MessageNode& node);
-	QStringList evictSlots(const QList<qsizetype>& indices);
-	void emitSkeletonHeightsChanged();
-	double estimatedHeightFor(const Block& block) const;
 
 	qsizetype indexOf(const QString& messageId) const;
 	qsizetype firstRowOf(qsizetype messageIndex) const;
@@ -240,10 +228,12 @@ private:
 		QList<MessageNode> nodes;
 		QList<Block> rows;
 	};
-	static Built buildNodes(const QList<proto::Message>& messages,
-	                        quint64 totalMessages = 0,
-	                        quint64 startSeq = 0,
-	                        const QList<proto::MessageLayoutMeta>& layoutMetas = {});
+	static Built buildNodes(const QList<proto::Message>& messages, quint64 startSeq = 0);
+	QStringList trimHeadCount(qsizetype maxTrim);
+	QStringList trimTailExcess();
+	QStringList trimHeadExcess();
+	void updateRowSeqs(qsizetype fromMessageIndex);
+
 	void rebuildPart(qsizetype messageIndex, qsizetype partIndex);
 	void rebuildOwnRows(qsizetype messageIndex);
 	// Rebuilds what a change elsewhere in the message made stale: parts whose
@@ -283,7 +273,9 @@ private:
 	QHash<QString, proto::EditPreview> m_permissionPreviews;
 	bool m_reasoningExpanded = false;
 	bool m_toolsExpanded = false;
-	double m_columnWidth = LayoutEstimator::DefaultColumnWidth;
-	qsizetype m_windowSize = MaxResidentMessages;
+	qsizetype m_windowSize = DefaultWindowSize;
+	quint64 m_loadedStart = 0;
+	quint64 m_totalMessages = 0;
 };
+
 } // namespace refgui::session

@@ -46,14 +46,25 @@ QQuickItem* findLoader(QQuickItem* parent)
 class StubSession : public QObject
 {
 	Q_OBJECT
+	Q_PROPERTY(int totalMessages READ totalMessages NOTIFY windowChanged)
+	Q_PROPERTY(int loadedStart READ loadedStart NOTIFY windowChanged)
+	Q_PROPERTY(int loadedEnd READ loadedEnd NOTIFY windowChanged)
 
 public:
 	explicit StubSession(ConversationModel& model, QObject* parent = nullptr)
 		: QObject(parent)
 		, m_model(model)
 	{
+		connect(&m_model, &ConversationModel::windowChanged, this, &StubSession::windowChanged);
+		connect(&m_model, &ConversationModel::aboutToTrimHead, this, &StubSession::aboutToTrimHead);
+		connect(&m_model, &ConversationModel::trimmedHead, this, &StubSession::trimmedHead);
+		connect(&m_model, &ConversationModel::aboutToTrimTail, this, &StubSession::aboutToTrimTail);
+		connect(&m_model, &ConversationModel::trimmedTail, this, &StubSession::trimmedTail);
 	}
 
+	int totalMessages() const { return static_cast<int>(m_model.totalMessages()); }
+	int loadedStart() const { return static_cast<int>(m_model.loadedStart()); }
+	int loadedEnd() const { return static_cast<int>(m_model.loadedEnd()); }
 	Q_INVOKABLE int seqForRow(int row) const { return m_model.seqForRow(row); }
 	Q_INVOKABLE int firstRowForSeq(int seq) const
 	{
@@ -63,15 +74,21 @@ public:
 	{
 		return seq < 0 ? 0 : m_model.rowCountForSeq(static_cast<quint64>(seq));
 	}
-	Q_INVOKABLE void setVisibleSeqRange(int startSeq, int endSeq)
-	{
-		visibleRanges.append({startSeq, endSeq});
-	}
-	Q_INVOKABLE void setColumnWidth(double width) { m_model.setColumnWidth(width); }
 	Q_INVOKABLE void setFollowing(bool value) { following = value; }
+	Q_INVOKABLE void jumpToMessage(int target1Based) { lastJumpTarget = target1Based; }
+	Q_INVOKABLE void jumpToLatest() { jumpToLatestCalled = true; }
 
-	QList<std::pair<int, int>> visibleRanges;
 	bool following = true;
+	int lastJumpTarget = 0;
+	bool jumpToLatestCalled = false;
+
+signals:
+	void windowChanged();
+	void aboutToTrimHead();
+	void trimmedHead(int removedRows);
+	void aboutToTrimTail();
+	void trimmedTail();
+	void jumpScrollRequested(int seq);
 
 private:
 	ConversationModel& m_model;
@@ -90,9 +107,9 @@ private slots:
 	void touchpadCoastInertiaAndBounds();
 	void touchpadReverseUpdateStopsCoast();
 	void wheelGlideSurvivesContentShift();
-	void reportVisibleRangeHandlesInterRowGaps();
-	void materializePreservesMultiBlockRowAnchor();
-	void evictPreservesRowAnchor();
+	void bottomVisibleSeqTracksViewportAndGaps();
+	void trimHeadPreservesMultiBlockRowAnchor();
+	void jumpScrollRequestedPositionsTargetSeq();
 };
 
 void TestToolBlock::initTestCase()
@@ -649,7 +666,7 @@ void TestToolBlock::wheelGlideSurvivesContentShift()
 	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
 }
 
-void TestToolBlock::reportVisibleRangeHandlesInterRowGaps()
+void TestToolBlock::bottomVisibleSeqTracksViewportAndGaps()
 {
 	QQmlEngine engine;
 	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
@@ -660,7 +677,7 @@ void TestToolBlock::reportVisibleRangeHandlesInterRowGaps()
 		messages.append(refgui::test::user(u"u%1"_s.arg(i), u"Prompt %1"_s.arg(i)));
 		messages.append(refgui::test::assistant(u"a%1"_s.arg(i), {refgui::test::text(u"Reply %1\nSecond line"_s.arg(i))}));
 	}
-	const int lastSeq = static_cast<int>(messages.size()) - 1;
+	const int total = static_cast<int>(messages.size());
 
 	ConversationModel model;
 	model.reset(messages);
@@ -685,146 +702,17 @@ void TestToolBlock::reportVisibleRangeHandlesInterRowGaps()
 	view->setProperty("session", QVariant::fromValue<QObject*>(&stub));
 
 	QTRY_VERIFY(view->property("maxContentY").toReal() > view->property("minContentY").toReal() + 600.0);
-	const qreal midY = std::round((view->property("minContentY").toReal() + view->property("maxContentY").toReal()) / 2.0);
-	QVERIFY(QMetaObject::invokeMethod(view, "scrollTo", Q_ARG(QVariant, midY), Q_ARG(QVariant, false)));
-	QVERIFY(QMetaObject::invokeMethod(view, "forceLayout"));
+	QTRY_COMPARE(view->property("bottomVisibleSeq").toInt(), total);
 
-	const int midRow = model.rowCount() / 2;
-	QQuickItem* midItem = nullptr;
-	QTRY_VERIFY([&] {
-		QMetaObject::invokeMethod(view, "itemAtIndex", Q_RETURN_ARG(QQuickItem*, midItem), Q_ARG(int, midRow));
-		return midItem != nullptr && midItem->height() > 0;
-	}());
-
-	// Place contentY squarely inside the 14px blockSpacing gap below midItem.
-	const qreal gapY = midItem->y() + midItem->height() + 7.0;
-	view->setProperty("contentY", gapY);
-	QVERIFY(QMetaObject::invokeMethod(view, "forceLayout"));
-	int indexAtGap = -1;
-	QVERIFY(QMetaObject::invokeMethod(view, "indexAt", Q_RETURN_ARG(int, indexAtGap), Q_ARG(qreal, WindowWidth / 2.0), Q_ARG(qreal, gapY)));
-	QCOMPARE(indexAtGap, -1);
-
-	view->setProperty("lastReportedStart", -1);
-	view->setProperty("lastReportedEnd", -1);
-	stub.visibleRanges.clear();
-	QVERIFY(QMetaObject::invokeMethod(view, "reportVisibleRange"));
-	QVERIFY(!stub.visibleRanges.isEmpty());
-	const auto [startSeq, endSeq] = stub.visibleRanges.last();
-	QVERIFY(startSeq > 0);
-	QVERIFY(endSeq < lastSeq);
-	QVERIFY(startSeq <= endSeq);
+	const qreal minY = view->property("minContentY").toReal();
+	QVERIFY(QMetaObject::invokeMethod(view, "scrollTo", Q_ARG(QVariant, minY), Q_ARG(QVariant, false)));
+	QTRY_VERIFY(view->property("bottomVisibleSeq").toInt() > 0 && view->property("bottomVisibleSeq").toInt() < total);
 
 	view->setProperty("session", QVariant::fromValue<QObject*>(nullptr));
 	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
 }
 
-void TestToolBlock::materializePreservesMultiBlockRowAnchor()
-{
-	QQmlEngine engine;
-	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
-
-	constexpr int PlaceholderCount = 10;
-	QList<refgui::proto::MessageLayoutMeta> metas;
-	metas.reserve(PlaceholderCount);
-	for(int i = 0; i < PlaceholderCount; ++i)
-	{
-		metas.append(refgui::proto::MessageLayoutMeta{
-			.seq = static_cast<quint64>(i),
-			.id = u"m_%1"_s.arg(i),
-			.role = (i % 2 == 0) ? refgui::proto::Role::User : refgui::proto::Role::Assistant,
-			.sourceKind = u"human"_s,
-			.parts = {refgui::proto::PartLayoutMeta{.kind = u"text"_s, .chars = 40, .lines = 1}},
-		});
-	}
-	QList<refgui::proto::Message> tail;
-	tail.append(refgui::test::user(u"m_10"_s, u"Show code"_s));
-	tail.append(refgui::test::assistant(
-		u"m_11"_s,
-		{refgui::test::reasoning(u"Thinking line 1\nThinking line 2\nThinking line 3"_s),
-		 refgui::test::text(u"First paragraph.\n\n```cpp\nint a = 1;\nint b = 2;\nint c = 3;\nint d = 4;\n```\n\nTrailing paragraph."_s)}));
-	for(int i = 12; i < 20; ++i)
-	{
-		const QString id = u"m_%1"_s.arg(i);
-		tail.append(i % 2 == 0 ? refgui::test::user(id, u"Followup %1"_s.arg(i))
-		                       : refgui::test::assistant(id, {refgui::test::text(u"Reply %1\nLine 2\nLine 3"_s.arg(i))}));
-	}
-
-	ConversationModel model;
-	model.reset(tail, static_cast<quint64>(PlaceholderCount + tail.size()), PlaceholderCount, metas);
-	StubSession stub(model);
-
-	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/ChatView.qml"_s));
-	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
-
-	QQuickWindow window;
-	window.resize(WindowWidth, WindowHeight);
-	window.show();
-	QVERIFY(QTest::qWaitForWindowExposed(&window));
-
-	std::unique_ptr<QObject> created(component.create());
-	QVERIFY2(created, qPrintable(component.errorString()));
-	auto* view = qobject_cast<QQuickItem*>(created.get());
-	QVERIFY(view);
-	view->setParentItem(window.contentItem());
-	view->setWidth(WindowWidth);
-	view->setHeight(WindowHeight);
-	view->setProperty("model", QVariant::fromValue<QObject*>(&model));
-	view->setProperty("session", QVariant::fromValue<QObject*>(&stub));
-
-	QTRY_VERIFY(view->property("maxContentY").toReal() > view->property("minContentY").toReal() + 400.0);
-	// Target block offset 2 (code block) of seq 11.
-	constexpr int AnchorSeq = 11;
-	constexpr int RowOffset = 2;
-	const int anchorRowBefore = model.firstRowForSeq(AnchorSeq) + RowOffset;
-	QCOMPARE(model.index(anchorRowBefore).data(ConversationModel::KindRole).toString(), u"code"_s);
-
-	view->setProperty("following", false);
-	QVERIFY(QMetaObject::invokeMethod(view, "positionViewAtIndex", Q_ARG(int, anchorRowBefore), Q_ARG(int, 0)));
-	QQuickItem* anchorItemBefore = nullptr;
-	QTRY_VERIFY([&] {
-		QMetaObject::invokeMethod(view, "itemAtIndex", Q_RETURN_ARG(QQuickItem*, anchorItemBefore), Q_ARG(int, anchorRowBefore));
-		return anchorItemBefore != nullptr && anchorItemBefore->height() > 20.0;
-	}());
-	constexpr qreal IntraOffset = 12.0;
-	const qreal yBefore = anchorItemBefore->y() + IntraOffset;
-	QVERIFY(QMetaObject::invokeMethod(view, "scrollTo", Q_ARG(QVariant, yBefore), Q_ARG(QVariant, false)));
-	QVERIFY(!view->property("following").toBool());
-	QVERIFY(std::abs(view->property("contentY").toReal() - yBefore) < 1.5);
-
-	QVERIFY(QMetaObject::invokeMethod(view, "prepareMaterialize"));
-	QCOMPARE(view->property("anchorSeq").toInt(), AnchorSeq);
-	QCOMPARE(view->property("anchorRowOffset").toInt(), RowOffset);
-
-	QList<refgui::proto::Message> batch;
-	batch.reserve(PlaceholderCount);
-	for(int i = 0; i < PlaceholderCount; ++i)
-	{
-		const QString id = u"m_%1"_s.arg(i);
-		batch.append(i % 2 == 0 ? refgui::test::user(id, u"User %1\nLine 2\nLine 3\nLine 4"_s.arg(i))
-		                        : refgui::test::assistant(id, {refgui::test::text(u"Assistant %1\n\n```txt\na\nb\nc\n```"_s.arg(i))}));
-	}
-	model.materializeRange(0, batch);
-	QVERIFY(QMetaObject::invokeMethod(view, "finishMaterialize"));
-	QTRY_VERIFY(!view->property("materializing").toBool());
-
-	const int anchorRowAfter = model.firstRowForSeq(AnchorSeq) + RowOffset;
-	QVERIFY(anchorRowAfter > anchorRowBefore);
-	QQuickItem* anchorItemAfter = nullptr;
-	QTRY_VERIFY([&] {
-		QMetaObject::invokeMethod(view, "itemAtIndex", Q_RETURN_ARG(QQuickItem*, anchorItemAfter), Q_ARG(int, anchorRowAfter));
-		return anchorItemAfter != nullptr;
-	}());
-	const qreal actualY = view->property("contentY").toReal();
-	QVERIFY(std::abs(actualY - (anchorItemAfter->y() + IntraOffset)) < 1.5);
-	QVariant topRowVar;
-	QVERIFY(QMetaObject::invokeMethod(view, "rowNearY", Q_RETURN_ARG(QVariant, topRowVar), Q_ARG(QVariant, actualY + 2.0), Q_ARG(QVariant, 1)));
-	QCOMPARE(topRowVar.toInt(), anchorRowAfter);
-
-	view->setProperty("session", QVariant::fromValue<QObject*>(nullptr));
-	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
-}
-
-void TestToolBlock::evictPreservesRowAnchor()
+void TestToolBlock::trimHeadPreservesMultiBlockRowAnchor()
 {
 	QQmlEngine engine;
 	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
@@ -890,11 +778,9 @@ void TestToolBlock::evictPreservesRowAnchor()
 	QVERIFY(!view->property("following").toBool());
 	QVERIFY(std::abs(view->property("contentY").toReal() - yBefore) < 1.5);
 
-	QVERIFY(QMetaObject::invokeMethod(view, "prepareEvict"));
-	const QStringList evicted = model.evictOutside(18, 22);
+	const QStringList evicted = model.trimToTail(12);
 	QVERIFY(!evicted.isEmpty());
-	QVERIFY(QMetaObject::invokeMethod(view, "finishEvict"));
-	QTRY_VERIFY(!view->property("evicting").toBool());
+	QTRY_VERIFY(!view->property("trimmingWindow").toBool());
 
 	const int anchorRowAfter = model.firstRowForSeq(AnchorSeq) + RowOffset;
 	QVERIFY(anchorRowAfter < anchorRowBefore);
@@ -912,5 +798,60 @@ void TestToolBlock::evictPreservesRowAnchor()
 	view->setProperty("session", QVariant::fromValue<QObject*>(nullptr));
 	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
 }
+
+void TestToolBlock::jumpScrollRequestedPositionsTargetSeq()
+{
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+
+	QList<refgui::proto::Message> messages;
+	for(int i = 0; i < 30; ++i)
+	{
+		messages.append(refgui::test::user(u"u%1"_s.arg(i), u"Prompt %1"_s.arg(i)));
+		messages.append(refgui::test::assistant(u"a%1"_s.arg(i), {refgui::test::text(u"Reply %1\nLine two\nLine three"_s.arg(i))}));
+	}
+
+	ConversationModel model;
+	model.reset(messages);
+	StubSession stub(model);
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/ChatView.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	window.show();
+	QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* view = qobject_cast<QQuickItem*>(created.get());
+	QVERIFY(view);
+	view->setParentItem(window.contentItem());
+	view->setWidth(WindowWidth);
+	view->setHeight(WindowHeight);
+	view->setProperty("model", QVariant::fromValue<QObject*>(&model));
+	view->setProperty("session", QVariant::fromValue<QObject*>(&stub));
+
+	QTRY_VERIFY(view->property("maxContentY").toReal() > view->property("minContentY").toReal() + 600.0);
+	QTRY_VERIFY(view->property("following").toBool());
+
+	emit stub.jumpScrollRequested(10);
+	QTRY_VERIFY(!view->property("following").toBool());
+	QTRY_VERIFY(view->property("contentY").toReal() < view->property("maxContentY").toReal() - 200.0);
+	const int targetRow = model.firstRowForSeq(10);
+	QQuickItem* targetItem = nullptr;
+	QTRY_VERIFY([&] {
+		QMetaObject::invokeMethod(view, "itemAtIndex", Q_RETURN_ARG(QQuickItem*, targetItem), Q_ARG(int, targetRow));
+		return targetItem != nullptr;
+	}());
+	const qreal cy = view->property("contentY").toReal();
+	QVERIFY(targetItem->y() + targetItem->height() >= cy);
+	QVERIFY(targetItem->y() <= cy + view->height());
+
+	view->setProperty("session", QVariant::fromValue<QObject*>(nullptr));
+	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
+}
+
 QTEST_MAIN(TestToolBlock)
 #include "tst_tool_block.moc"

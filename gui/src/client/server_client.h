@@ -61,7 +61,7 @@ public:
 
 	QCoro::Task<Result<proto::SessionInfo>> createSession(QString cwd, std::optional<QString> agent, std::optional<proto::ModelRef> model);
 	// `foreground` counts the attachment as the user's view of the session; a watcher only follows it.
-	QCoro::Task<Result<proto::SessionSnapshot>> attach(QString sessionId, bool foreground = true);
+	QCoro::Task<Result<proto::SessionSnapshot>> attach(QString sessionId, bool foreground = true, std::optional<int> limit = std::nullopt);
 	QCoro::Task<Result<void>> detach(QString sessionId);
 	QCoro::Task<Result<proto::ServerConfig>> getConfig(std::optional<QString> cwd = {});
 	QCoro::Task<Result<proto::ReloadConfigResult>> reloadConfig(std::optional<QString> cwd = {});

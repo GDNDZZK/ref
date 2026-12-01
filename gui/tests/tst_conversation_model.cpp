@@ -68,10 +68,10 @@ private slots:
 	void exposesEditWarningsFromFixture();
 	void attachesAndClearsPermissionPreview();
 	void splitsMarkdownTablesAndStreamsRows();
-	void virtualizedPlaceholdersMaterializeAndEvict();
-	void evictOutsideCapsResidentInsideKeepWindow();
-	void configurableWindowAndNewestMissingRange();
-	void rowCountForSeqAndEvictionSignals();
+	void slidingWindowResetAndSeqLookup();
+	void prependAndAppendWithHysteresisEviction();
+	void configurableWindowAndUnlimitedBehavior();
+	void trimSignalsAndUnendedExemption();
 };
 
 void TestConversationModel::splitsAssistantTextIntoBlocks()
@@ -725,179 +725,126 @@ void TestConversationModel::splitsMarkdownTablesAndStreamsRows()
 	QCOMPARE(roleOf(model, baseRow + 1, ConversationModel::KindRole).toString(), u"code"_s);
 }
 
-void TestConversationModel::virtualizedPlaceholdersMaterializeAndEvict()
+void TestConversationModel::slidingWindowResetAndSeqLookup()
 {
 	ConversationModel model;
 	QAbstractItemModelTester tester(&model, QAbstractItemModelTester::FailureReportingMode::QtTest);
 
-	constexpr int Total = 1420;
-	constexpr int StartSeq = 1320;
-	QList<refgui::proto::MessageLayoutMeta> metas;
-	for(int i = 0; i < StartSeq; ++i)
-	{
-		metas.append(refgui::proto::MessageLayoutMeta{
-			.seq = static_cast<quint64>(i),
-			.id = u"m_%1"_s.arg(i),
-			.role = (i % 2 == 0) ? refgui::proto::Role::User : refgui::proto::Role::Assistant,
-			.sourceKind = u"human"_s,
-			.parts = {refgui::proto::PartLayoutMeta{.kind = u"text"_s, .chars = 240, .lines = 3}},
-		});
-	}
+	constexpr int Total = 250;
+	constexpr int StartSeq = 150;
 	QList<refgui::proto::Message> tail;
 	for(int i = StartSeq; i < Total; ++i)
 	{
 		const QString id = u"m_%1"_s.arg(i);
-		tail.append(i % 2 == 0 ? user(id, u"hello"_s) : assistant(id, {text(u"reply"_s)}));
+		tail.append(i % 2 == 0 ? user(id, u"hello %1"_s.arg(i)) : assistant(id, {text(u"reply %1"_s.arg(i))}));
 	}
 
-	model.reset(tail, Total, StartSeq, metas);
-	QCOMPARE(model.slotCount(), Total);
-	QCOMPARE(model.residentCount(), 100);
-	QVERIFY(model.hasPlaceholders());
-	QCOMPARE(model.index(0).data(ConversationModel::KindRole).toString(), u"skeleton"_s);
+	model.reset(tail, Total, StartSeq);
+	QCOMPARE(model.loadedStart(), quint64(StartSeq));
+	QCOMPARE(model.loadedEnd(), quint64(Total));
+	QCOMPARE(model.totalMessages(), quint64(Total));
+	QCOMPARE(model.messageCount(), 100);
+	QCOMPARE(model.index(0).data(ConversationModel::KindRole).toString(), u"user"_s);
+	QCOMPARE(model.index(0).data(ConversationModel::SeqRole).toULongLong(), quint64(StartSeq));
+	QCOMPARE(model.firstRowForSeq(149ULL), -1);
+	QCOMPARE(model.rowCountForSeq(149ULL), 0);
+	QCOMPARE(model.firstRowForSeq(150ULL), 0);
+	QCOMPARE(model.rowCountForSeq(150ULL), 2);
+	QCOMPARE(model.seqForRow(0), 150);
+	QCOMPARE(model.seqForRow(1), 150);
+	QCOMPARE(model.seqForRow(2), 151);
 
-	const double hWide = model.index(0).data(ConversationModel::EstimatedHeightRole).toDouble();
-	QSignalSpy heightChanged(&model, &QAbstractItemModel::dataChanged);
-	model.setColumnWidth(260.0);
-	QCOMPARE(heightChanged.count(), 1);
-	const double hNarrow = model.index(0).data(ConversationModel::EstimatedHeightRole).toDouble();
-	QVERIFY(hNarrow >= hWide);
-
-	// Missing range around seq 10..20 returns a bounded page.
-	const auto missing = model.missingRangeAround(10, 20, ConversationModel::PageSize);
-	QVERIFY(missing.has_value());
-	QVERIFY(missing->first <= 10 && missing->second > 20);
-
-	// Materialize 1000 messages at 0..1000 so resident count is 1100 -> evictOutside caps at 1000 and drops outside [v-500, v+500].
-	QList<refgui::proto::Message> block0;
-	for(int i = 0; i < 1000; ++i)
-	{
-		const QString id = u"m_%1"_s.arg(i);
-		block0.append(i % 2 == 0 ? user(id, u"hello"_s) : assistant(id, {text(u"reply"_s)}));
-	}
-	model.materializeRange(0, block0);
-	QCOMPARE(model.residentCount(), 1100);
-
-	QSignalSpy evictedSpy(&model, &ConversationModel::messagesEvicted);
-	const QStringList evicted = model.evictOutside(10, 20);
-	QVERIFY(!evicted.isEmpty());
-	QVERIFY(model.residentCount() <= ConversationModel::MaxResidentMessages);
-	QCOMPARE(evictedSpy.count(), 1);
-	// Tail at 1400 should have been evicted back to skeleton.
-	const int row1400 = model.firstRowForSeq(1400);
-	QCOMPARE(model.index(row1400).data(ConversationModel::KindRole).toString(), u"skeleton"_s);
-
-	// Materialize 420..1420 (1000 newest messages) and test evictOldTail(1000).
-	QList<refgui::proto::Message> tailWindow;
-	for(int i = 420; i < Total; ++i)
-	{
-		const QString id = u"m_%1"_s.arg(i);
-		tailWindow.append(i % 2 == 0 ? user(id, u"hello"_s) : assistant(id, {text(u"reply"_s)}));
-	}
-	model.materializeRange(420, tailWindow);
-	model.evictOldTail(ConversationModel::TailKeepMessages);
-	QCOMPARE(model.residentCount(), ConversationModel::TailKeepMessages);
-	QCOMPARE(model.index(0).data(ConversationModel::KindRole).toString(), u"skeleton"_s);
+	model.setTailError(u"boom"_s);
+	QCOMPARE(model.seqForRow(model.rowCount() - 1), -1);
 }
 
-void TestConversationModel::evictOutsideCapsResidentInsideKeepWindow()
+void TestConversationModel::prependAndAppendWithHysteresisEviction()
 {
 	ConversationModel model;
 	QAbstractItemModelTester tester(&model, QAbstractItemModelTester::FailureReportingMode::QtTest);
-
-	constexpr int Total = 1420;
-	QList<refgui::proto::MessageLayoutMeta> metas;
-	metas.reserve(Total);
-	for(int i = 0; i < Total; ++i)
-	{
-		metas.append(refgui::proto::MessageLayoutMeta{
-			.seq = static_cast<quint64>(i),
-			.id = u"m_%1"_s.arg(i),
-			.role = (i % 2 == 0) ? refgui::proto::Role::User : refgui::proto::Role::Assistant,
-			.sourceKind = u"human"_s,
-			.parts = {refgui::proto::PartLayoutMeta{.kind = u"text"_s, .chars = 80, .lines = 2}},
-		});
-	}
-	model.reset({}, Total, Total, metas);
-	QCOMPARE(model.residentCount(), 0);
-
-	// Materialize 1011 messages inside [700 - 500, 710 + 500] = [200, 1210].
-	constexpr int KeepStart = 200;
-	constexpr int KeepEnd = 1210;
-	QList<refgui::proto::Message> windowMsgs;
-	windowMsgs.reserve(KeepEnd - KeepStart + 1);
-	for(int i = KeepStart; i <= KeepEnd; ++i)
-	{
-		const QString id = u"m_%1"_s.arg(i);
-		windowMsgs.append(i % 2 == 0 ? user(id, u"hello"_s) : assistant(id, {text(u"reply"_s)}));
-	}
-	model.materializeRange(KeepStart, windowMsgs);
-	QCOMPARE(model.residentCount(), 1011);
-
-	QSignalSpy evictedSpy(&model, &ConversationModel::messagesEvicted);
-	const QStringList evicted = model.evictOutside(700, 710);
-	QCOMPARE(evicted.size(), 11);
-	QCOMPARE(model.residentCount(), ConversationModel::MaxResidentMessages);
-	QCOMPARE(evictedSpy.count(), 1);
-	QCOMPARE(model.index(model.firstRowForSeq(200)).data(ConversationModel::KindRole).toString(), u"skeleton"_s);
-	QCOMPARE(model.index(model.firstRowForSeq(1210)).data(ConversationModel::KindRole).toString(), u"skeleton"_s);
-	QVERIFY(model.index(model.firstRowForSeq(705)).data(ConversationModel::KindRole).toString() != u"skeleton"_s);
-}
-
-void TestConversationModel::configurableWindowAndNewestMissingRange()
-{
-	ConversationModel model;
-	QAbstractItemModelTester tester(&model, QAbstractItemModelTester::FailureReportingMode::QtTest);
-
-	// Default window settings.
-	QCOMPARE(model.messageWindowSize(), ConversationModel::MaxResidentMessages);
-	QVERIFY(!model.isWindowUnlimited());
-	QCOMPARE(model.pageSize(), 500);
-	QCOMPARE(model.evictMargin(), 500);
-	QCOMPARE(model.tailKeepMessages(), 1000);
-
-	// Custom positive sizes.
-	model.setMessageWindowSize(50);
-	QCOMPARE(model.messageWindowSize(), 50);
+	model.setMessageWindowSize(50); // pageSize=50, maxResident=100
 	QCOMPARE(model.pageSize(), 50);
-	QCOMPARE(model.evictMargin(), 25);
-	QCOMPARE(model.tailKeepMessages(), 50);
+	QCOMPARE(model.maxResident(), 100);
 
-	model.setMessageWindowSize(200);
-	QCOMPARE(model.pageSize(), 100);
-	QCOMPARE(model.evictMargin(), 100);
-	QCOMPARE(model.tailKeepMessages(), 200);
-
-	model.setMessageWindowSize(2500);
-	QCOMPARE(model.pageSize(), ConversationModel::MaxServerPageSize);
-	QCOMPARE(model.evictMargin(), 1250);
-	QCOMPARE(model.tailKeepMessages(), 2500);
-
-	// Negative clamps to 0 (unlimited).
-	model.setMessageWindowSize(-10);
-	QCOMPARE(model.messageWindowSize(), 0);
-	QVERIFY(model.isWindowUnlimited());
-	QCOMPARE(model.pageSize(), ConversationModel::MaxServerPageSize);
-	QCOMPARE(model.tailKeepMessages(), 0);
-
-	auto makeMetas = [](int count) {
-		QList<refgui::proto::MessageLayoutMeta> list;
-		list.reserve(count);
-		for(int i = 0; i < count; ++i)
-		{
-			list.append(refgui::proto::MessageLayoutMeta{
-				.seq = static_cast<quint64>(i),
-				.id = u"m_%1"_s.arg(i),
-				.role = (i % 2 == 0) ? refgui::proto::Role::User : refgui::proto::Role::Assistant,
-				.sourceKind = u"human"_s,
-				.parts = {refgui::proto::PartLayoutMeta{.kind = u"text"_s, .chars = 40, .lines = 1}},
-			});
-		}
-		return list;
-	};
 	auto makeBatch = [](int start, int end) {
 		QList<refgui::proto::Message> batch;
 		batch.reserve(end - start);
+		for(int i = start; i < end; ++i)
+		{
+			const QString id = u"m_%1"_s.arg(i);
+			batch.append(i % 2 == 0 ? user(id, u"hi %1"_s.arg(i)) : assistant(id, {text(u"ok %1"_s.arg(i))}));
+		}
+		return batch;
+	};
+
+	constexpr int Total = 200;
+	model.reset(makeBatch(150, 200), Total, 150);
+	QCOMPARE(model.messageCount(), 50);
+
+	// Prepending 50 messages gives 100 <= maxResident(100): zero eviction (hysteresis buffer).
+	QSignalSpy evictedSpy(&model, &ConversationModel::messagesEvicted);
+	QVERIFY(model.prependPage(makeBatch(100, 150), 100).isEmpty());
+	QCOMPARE(model.loadedStart(), quint64(100));
+	QCOMPARE(model.loadedEnd(), quint64(200));
+	QCOMPARE(model.messageCount(), 100);
+	QCOMPARE(evictedSpy.count(), 0);
+
+	// Prepending another 50 messages reaches 150 > maxResident(100): trims 50 from tail [150, 200).
+	const QStringList tailEvicted = model.prependPage(makeBatch(50, 100), 50);
+	QCOMPARE(tailEvicted.size(), 50);
+	QCOMPARE(tailEvicted.first(), u"m_199"_s);
+	QCOMPARE(model.loadedStart(), quint64(50));
+	QCOMPARE(model.loadedEnd(), quint64(150));
+	QCOMPARE(model.messageCount(), 100);
+	QCOMPARE(model.totalMessages(), quint64(Total));
+	QCOMPARE(evictedSpy.count(), 1);
+
+	// Appending 50 messages [150, 200) reaches 150 > maxResident(100): trims 50 from head [50, 100).
+	const QStringList headEvicted = model.appendPage(makeBatch(150, 200), 150);
+	QCOMPARE(headEvicted.size(), 50);
+	QCOMPARE(headEvicted.first(), u"m_50"_s);
+	QCOMPARE(model.loadedStart(), quint64(100));
+	QCOMPARE(model.loadedEnd(), quint64(200));
+	QCOMPARE(model.messageCount(), 100);
+	QCOMPARE(evictedSpy.count(), 2);
+	QCOMPARE(model.index(0).data(ConversationModel::SeqRole).toULongLong(), quint64(100));
+	QVERIFY(!model.index(0).data(ConversationModel::OpensTurnRole).toBool());
+
+	// trimToTail keeps 1 page (50) at tail.
+	const QStringList detachedEvicted = model.trimToTail();
+	QCOMPARE(detachedEvicted.size(), 50);
+	QCOMPARE(model.loadedStart(), quint64(150));
+	QCOMPARE(model.loadedEnd(), quint64(200));
+	QCOMPARE(model.messageCount(), 50);
+}
+
+void TestConversationModel::configurableWindowAndUnlimitedBehavior()
+{
+	ConversationModel model;
+	QAbstractItemModelTester tester(&model, QAbstractItemModelTester::FailureReportingMode::QtTest);
+
+	QCOMPARE(model.messageWindowSize(), ConversationModel::DefaultWindowSize);
+	QCOMPARE(model.DefaultWindowSize, 100);
+	QVERIFY(!model.isWindowUnlimited());
+	QCOMPARE(model.pageSize(), 100);
+	QCOMPARE(model.maxResident(), 200);
+
+	model.setMessageWindowSize(200);
+	QCOMPARE(model.pageSize(), 200);
+	QCOMPARE(model.maxResident(), 400);
+
+	model.setMessageWindowSize(2500);
+	QCOMPARE(model.pageSize(), ConversationModel::MaxServerPageSize);
+	QCOMPARE(model.maxResident(), 5000);
+
+	model.setMessageWindowSize(-10);
+	QCOMPARE(model.messageWindowSize(), 0);
+	QVERIFY(model.isWindowUnlimited());
+	QCOMPARE(model.pageSize(), ConversationModel::UnlimitedPageSize);
+	QCOMPARE(model.maxResident(), 0);
+
+	auto makeBatch = [](int start, int end) {
+		QList<refgui::proto::Message> batch;
 		for(int i = start; i < end; ++i)
 		{
 			const QString id = u"m_%1"_s.arg(i);
@@ -905,131 +852,42 @@ void TestConversationModel::configurableWindowAndNewestMissingRange()
 		}
 		return batch;
 	};
-
-	// Verify model invariants under QAbstractItemModelTester with a compact window.
-	constexpr int SmallTotal = 80;
-	model.reset({}, SmallTotal, SmallTotal, makeMetas(SmallTotal));
-	QVERIFY(model.hasPlaceholders());
-	model.materializeRange(0, makeBatch(0, SmallTotal));
-	QCOMPARE(model.residentCount(), SmallTotal);
-	QVERIFY(model.evictOutside(0, 5).isEmpty());
-	QVERIFY(model.evictOldTail().isEmpty());
-	QVERIFY(model.evictOldTail(10).isEmpty());
-
-	model.setMessageWindowSize(20);
-	const QStringList evictedOutside = model.evictOutside(40, 45);
-	QVERIFY(!evictedOutside.isEmpty());
-	QVERIFY(model.residentCount() <= 20);
-	model.materializeRange(0, makeBatch(0, SmallTotal));
-	model.evictOldTail();
-	QCOMPARE(model.residentCount(), 20);
-	QCOMPARE(model.index(0).data(ConversationModel::KindRole).toString(), u"skeleton"_s);
-	QVERIFY(model.index(model.firstRowForSeq(SmallTotal - 20)).data(ConversationModel::KindRole).toString() != u"skeleton"_s);
-
-	// newestMissingRange chunks newest-first up to 1000 and handles disjoint gaps without
-	// O(N^2) QAbstractItemModelTester overhead across thousands of bulk row mutations.
-	ConversationModel chunkModel;
-	chunkModel.setMessageWindowSize(0);
-	constexpr int Total = 2500;
-	chunkModel.reset({}, Total, Total, makeMetas(Total));
-	QVERIFY(chunkModel.hasPlaceholders());
-	QCOMPARE(chunkModel.newestMissingRange(), (std::optional<std::pair<quint64, quint64>>{{1500, 2500}}));
-
-	chunkModel.materializeRange(1500, makeBatch(1500, 2500));
-	QCOMPARE(chunkModel.newestMissingRange(), (std::optional<std::pair<quint64, quint64>>{{500, 1500}}));
-	// Partial materialization in the middle creates two disjoint gaps: [500, 700) and [900, 1500).
-	chunkModel.materializeRange(700, makeBatch(700, 900));
-	QCOMPARE(chunkModel.newestMissingRange(), (std::optional<std::pair<quint64, quint64>>{{900, 1500}}));
-	chunkModel.materializeRange(900, makeBatch(900, 1500));
-	QCOMPARE(chunkModel.newestMissingRange(), (std::optional<std::pair<quint64, quint64>>{{0, 700}}));
-	chunkModel.materializeRange(0, makeBatch(0, 700));
-	QVERIFY(!chunkModel.hasPlaceholders());
-	QVERIFY(!chunkModel.newestMissingRange().has_value());
-	QCOMPARE(chunkModel.residentCount(), Total);
-	QVERIFY(chunkModel.evictOutside(0, 10).isEmpty());
-	QVERIFY(chunkModel.evictOldTail().isEmpty());
-	chunkModel.setMessageWindowSize(200);
-	chunkModel.evictOldTail();
-	QCOMPARE(chunkModel.residentCount(), 200);
+	model.reset(makeBatch(100, 250), 250, 100);
+	QVERIFY(model.prependPage(makeBatch(0, 100), 0).isEmpty());
+	QCOMPARE(model.messageCount(), 250);
+	QVERIFY(model.trimToTail().isEmpty());
+	QCOMPARE(model.messageCount(), 250);
 }
 
-void TestConversationModel::rowCountForSeqAndEvictionSignals()
+void TestConversationModel::trimSignalsAndUnendedExemption()
 {
 	ConversationModel model;
 	QAbstractItemModelTester tester(&model, QAbstractItemModelTester::FailureReportingMode::QtTest);
-
-	const QList<refgui::proto::MessageLayoutMeta> metas{
-		refgui::proto::MessageLayoutMeta{
-			.seq = 0,
-			.id = u"m_0"_s,
-			.role = refgui::proto::Role::User,
-			.sourceKind = u"human"_s,
-			.parts = {refgui::proto::PartLayoutMeta{.kind = u"text"_s, .chars = 20, .lines = 1}},
-		},
-	};
+	model.setMessageWindowSize(1); // pageSize=1, maxResident=2
 	const refgui::proto::Message multi = assistant(
 		u"a2"_s,
 		{reasoning(u"Thinking"_s), text(u"Intro\n\n```cpp\nint x = 1;\n```\n\nOutro"_s)});
-	model.reset({user(u"u1"_s, u"go"_s), multi}, 3, 1, metas);
-	model.setMessageWindowSize(1);
-
-	QCOMPARE(model.rowCountForSeq(0ULL), 1);
-	QCOMPARE(model.rowCountForSeq(1ULL), 2);
-	QCOMPARE(model.rowCountForSeq(2ULL), 5);
-	QCOMPARE(model.rowCountForSeq(3ULL), 0);
-	QCOMPARE(model.rowCountForSeq(999ULL), 0);
+	model.reset({user(u"u1"_s, u"go"_s), multi}, 2, 0);
 
 	QStringList signalOrder;
-	QSignalSpy aboutSpy(&model, &ConversationModel::aboutToEvict);
-	QSignalSpy evictedSpy(&model, &ConversationModel::evicted);
-	QSignalSpy idsSpy(&model, &ConversationModel::messagesEvicted);
-	connect(&model, &ConversationModel::aboutToEvict, this, [&] { signalOrder.append(u"aboutToEvict"_s); });
+	connect(&model, &ConversationModel::aboutToTrimHead, this, [&] { signalOrder.append(u"aboutToTrimHead"_s); });
 	connect(&model, &ConversationModel::rowsRemoved, this, [&] { signalOrder.append(u"rowsRemoved"_s); });
-	connect(&model, &ConversationModel::evicted, this, [&] { signalOrder.append(u"evicted"_s); });
+	connect(&model, &ConversationModel::trimmedHead, this, [&] { signalOrder.append(u"trimmedHead"_s); });
 	connect(&model, &ConversationModel::messagesEvicted, this, [&] { signalOrder.append(u"messagesEvicted"_s); });
+	connect(&model, &ConversationModel::windowChanged, this, [&] { signalOrder.append(u"windowChanged"_s); });
 
-	// No-op eviction (keepCount >= slotCount) emits zero eviction signals.
-	QVERIFY(model.evictOldTail(10).isEmpty());
-	QCOMPARE(aboutSpy.count(), 0);
-	QCOMPARE(evictedSpy.count(), 0);
-	QCOMPARE(idsSpy.count(), 0);
+	QCOMPARE(model.trimToTail(1), QStringList{u"u1"_s});
+	QCOMPARE(signalOrder, (QStringList{u"aboutToTrimHead"_s, u"rowsRemoved"_s, u"trimmedHead"_s, u"messagesEvicted"_s, u"windowChanged"_s}));
+	QCOMPARE(model.loadedStart(), quint64(1));
+	QCOMPARE(model.firstRowForSeq(1ULL), 0);
+	QCOMPARE(model.rowCountForSeq(1ULL), 5);
+	QCOMPARE(model.seqForRow(4), 1);
 
-	// Evicting seq 2 emits symmetric aboutToEvict / evicted around model mutations.
-	const QStringList evictedIds = model.evictOutside(1, 1);
-	QCOMPARE(evictedIds, QStringList{u"a2"_s});
-	QCOMPARE(aboutSpy.count(), 1);
-	QCOMPARE(evictedSpy.count(), 1);
-	QCOMPARE(idsSpy.count(), 1);
-	QCOMPARE(model.rowCountForSeq(2ULL), 1);
-	QCOMPARE(signalOrder, (QStringList{u"aboutToEvict"_s, u"rowsRemoved"_s, u"evicted"_s, u"messagesEvicted"_s}));
-
-	// Repeating eviction when nothing eligible remains is a silent no-op.
-	QVERIFY(model.evictOutside(1, 1).isEmpty());
-	QCOMPARE(aboutSpy.count(), 1);
-	QCOMPARE(evictedSpy.count(), 1);
-	QCOMPARE(idsSpy.count(), 1);
-
-	// An unended (streaming) message outside the keep window is never evicted.
+	// Unended (streaming) message at tail is never evicted by prependPage tail trim.
 	model.setMessage(assistant(u"a3"_s, {text(u"streaming"_s)}, false));
-	QVERIFY(model.evictOutside(1, 1).isEmpty());
-	QCOMPARE(aboutSpy.count(), 1);
-	QCOMPARE(evictedSpy.count(), 1);
-	QCOMPARE(idsSpy.count(), 1);
-	QCOMPARE(model.rowCountForSeq(3ULL), 2);
-
-	// Materializing across [placeholder (0), already-materialized (1), placeholder (2)] tracks `first` incrementally.
-	model.materializeRange(0, {user(u"m_0"_s, u"first"_s), user(u"u1"_s, u"go"_s), multi});
-	QCOMPARE(model.firstRowForSeq(0ULL), 0);
-	QCOMPARE(model.rowCountForSeq(0ULL), 2);
-	QCOMPARE(model.firstRowForSeq(1ULL), 2);
-	QCOMPARE(model.rowCountForSeq(1ULL), 2);
-	QCOMPARE(model.firstRowForSeq(2ULL), 4);
-	QCOMPARE(model.rowCountForSeq(2ULL), 5);
-	QCOMPARE(model.firstRowForSeq(3ULL), 9);
-	QCOMPARE(model.index(model.firstRowForSeq(0ULL)).data(ConversationModel::ContentRole).toString(), u"first"_s);
-	QCOMPARE(model.index(model.firstRowForSeq(1ULL)).data(ConversationModel::ContentRole).toString(), u"go"_s);
-	QCOMPARE(model.index(model.firstRowForSeq(2ULL) + 2).data(ConversationModel::KindRole).toString(), u"code"_s);
-	QCOMPARE(model.seqForRow(8), 2);
+	const QStringList evicted = model.prependPage({user(u"u0"_s, u"first"_s)}, 0);
+	QVERIFY(evicted.isEmpty());
+	QVERIFY(model.containsMessage(u"a3"_s));
 }
 
 QTEST_GUILESS_MAIN(TestConversationModel)

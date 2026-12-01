@@ -267,7 +267,7 @@ ModalDialog {
 				Text {
 					textFormat: Text.PlainText
 					width: parent.width
-					text: qsTr("0 = unlimited (load all)")
+					text: qsTr("Messages fetched per page; 0 = unlimited (no eviction)")
 					color: Theme.textMuted
 					font.pixelSize: Theme.smallFontSize
 					elide: Text.ElideRight

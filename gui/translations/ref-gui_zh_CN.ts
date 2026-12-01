@@ -226,6 +226,14 @@
     </message>
 </context>
 <context>
+    <name>ChatView</name>
+    <message>
+        <location filename="../src/app/ChatView.qml" line="753"/>
+        <source>%1 / %2</source>
+        <translation>%1 / %2</translation>
+    </message>
+</context>
+<context>
     <name>CloseDialog</name>
     <message>
         <location filename="../src/app/CloseDialog.qml" line="13"/>
@@ -2492,12 +2500,6 @@ $ARGUMENTS</translation>
         <source>No session open</source>
         <translation>未打开会话</translation>
     </message>
-    <message>
-        <location filename="../src/app/FloatingBallWindow.qml" line="1160"/>
-        <location filename="../src/app/FloatingBallWindow.qml" line="1176"/>
-        <source>Show input</source>
-        <translation>显示输入框</translation>
-    </message>
 </context>
 <context>
     <name>FormRow</name>
@@ -2916,6 +2918,39 @@ $ARGUMENTS</translation>
     </message>
 </context>
 <context>
+    <name>MessagePositionButton</name>
+    <message>
+        <location filename="../src/app/MessagePositionButton.qml" line="43"/>
+        <source>Message %1 of %2</source>
+        <translation>第 %1 条，共 %2 条消息</translation>
+    </message>
+    <message>
+        <location filename="../src/app/MessagePositionButton.qml" line="111"/>
+        <source>Go to message (1–%1)</source>
+        <translation>跳转到消息（1–%1）</translation>
+    </message>
+    <message>
+        <location filename="../src/app/MessagePositionButton.qml" line="146"/>
+        <source>Message number</source>
+        <translation>消息序号</translation>
+    </message>
+    <message>
+        <location filename="../src/app/MessagePositionButton.qml" line="161"/>
+        <source>Go</source>
+        <translation>跳转</translation>
+    </message>
+    <message>
+        <location filename="../src/app/MessagePositionButton.qml" line="172"/>
+        <source>First</source>
+        <translation>第一条</translation>
+    </message>
+    <message>
+        <location filename="../src/app/MessagePositionButton.qml" line="183"/>
+        <source>Latest</source>
+        <translation>最新</translation>
+    </message>
+</context>
+<context>
     <name>MetaBlock</name>
     <message>
         <location filename="../src/app/MetaBlock.qml" line="117"/>
@@ -3066,6 +3101,15 @@ $ARGUMENTS</translation>
         <location filename="../src/app/NumberField.qml" line="38"/>
         <source>Enter a whole number</source>
         <translation>请输入整数</translation>
+    </message>
+</context>
+<context>
+    <name>NewerPill</name>
+    <message>
+        <location filename="../src/app/NewerPill.qml" line="63"/>
+        <location filename="../src/app/NewerPill.qml" line="77"/>
+        <source>Load newer messages</source>
+        <translation>加载更新的消息</translation>
     </message>
 </context>
 <context>
@@ -3479,11 +3523,6 @@ $ARGUMENTS</translation>
         <source>Jump to latest</source>
         <translation>跳到最新</translation>
     </message>
-    <message>
-        <location filename="../src/app/SessionPane.qml" line="131"/>
-        <source>Retry</source>
-        <translation>重试</translation>
-    </message>
 </context>
 <context>
     <name>SessionRow</name>
@@ -3666,9 +3705,9 @@ $ARGUMENTS</translation>
         <translation>消息窗口</translation>
     </message>
     <message>
-        <location filename="../src/app/SettingsDialog.qml" line="269"/>
-        <source>0 = unlimited (load all)</source>
-        <translation>0 表示不限制（全部加载）</translation>
+        <location filename="../src/app/SettingsDialog.qml" line="270"/>
+        <source>Messages fetched per page; 0 = unlimited (no eviction)</source>
+        <translation>每次加载的消息条数；0 表示不限制（不回收）</translation>
     </message>
     <message>
         <location filename="../src/app/SettingsDialog.qml" line="413"/>
@@ -3853,14 +3892,6 @@ $ARGUMENTS</translation>
         <location filename="../src/app/Sidebar.qml" line="456"/>
         <source>Stash all running sessions</source>
         <translation>暂存全部运行中会话</translation>
-    </message>
-</context>
-<context>
-    <name>SkeletonBlock</name>
-    <message>
-        <location filename="../src/app/SkeletonBlock.qml" line="174"/>
-        <source>tool</source>
-        <translation>工具</translation>
     </message>
 </context>
 <context>

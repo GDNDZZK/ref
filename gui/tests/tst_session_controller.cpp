@@ -171,11 +171,12 @@ private slots:
 	void attachAnsweredAfterTheControllerIsGone();
 	void loadOlderAnsweredAfterTheControllerIsGone();
 	void tracksActivelyWorkingAcrossStates();
-	void debouncedRangeFetchDiscardsStaleAndEvictsOnDetach();
-	void rangeFetchSurfacesErrorAndRetries();
+	void attachSendsLimitAndPaginatesWithHysteresis();
+	void jumpToMessageInAndOutOfWindowAndJumpToLatest();
 	void retryNowRequestsBackend();
-	void unlimitedWindowAutoLoadsAndSwitchingBackTrims();
-	void followingDoesNotEvictMaterializedNonTailRange();
+	void unlimitedWindowUses100PerPageAndNeverEvicts();
+	void liveMessagesWhileBrowsingHistoryIncrementTotalOnly();
+	void offWindowRepeatedMessageAndRemovedAndLoadNewerEnd();
 };
 
 void TestSessionController::createShowsTheSnapshot()
@@ -577,161 +578,155 @@ void TestSessionController::tracksActivelyWorkingAcrossStates()
 	QVERIFY(f.controller.isBusy());
 }
 
-void TestSessionController::debouncedRangeFetchDiscardsStaleAndEvictsOnDetach()
+void TestSessionController::attachSendsLimitAndPaginatesWithHysteresis()
 {
 	Fixture f;
-	constexpr int Total = 1500;
-	constexpr int StartSeq = 500;
-	QJsonArray metas;
-	for(int i = 0; i < StartSeq; ++i)
-	{
-		metas.append(QJsonObject{{u"seq"_s, i},
-		                         {u"id"_s, u"u_%1"_s.arg(i)},
-		                         {u"role"_s, u"user"_s},
-		                         {u"source_kind"_s, u"human"_s},
-		                         {u"has_error"_s, false},
-		                         {u"parts"_s, QJsonArray{QJsonObject{{u"kind"_s, u"text"_s}, {u"chars"_s, 20}, {u"lines"_s, 1}}}}});
-	}
+	f.controller.setMessageWindowSize(50); // pageSize=50, maxResident=100
+	constexpr int Total = 200;
+	constexpr int StartSeq = 150;
 	QJsonArray msgs;
 	for(int i = StartSeq; i < Total; ++i)
 	{
-		msgs.append(messageJson(u"u_%1"_s.arg(i), u"user"_s, u"msg"_s, true));
+		msgs.append(messageJson(u"u_%1"_s.arg(i), u"user"_s, u"msg_%1"_s.arg(i), true));
 	}
 	f.snapshot = {{u"snapshot"_s,
 	               QJsonObject{{u"info"_s, infoJson(u"ses_1"_s, u"idle"_s)},
 	                           {u"messages"_s, msgs},
 	                           {u"more_before"_s, true},
 	                           {u"total_messages"_s, Total},
-	                           {u"start_seq"_s, StartSeq},
-	                           {u"layout_metas"_s, metas}}}};
+	                           {u"start_seq"_s, StartSeq}}}};
 
 	QVERIFY(await(f.controller.attach(u"ses_1"_s)));
-	QCOMPARE(f.controller.model().slotCount(), Total);
-	QCOMPARE(f.controller.model().residentCount(), 1000);
-	QVERIFY(!f.controller.hasMoreBefore());
+	QCOMPARE(f.fake.requests().last().value(u"limit"_s).toInt(), 50);
+	QCOMPARE(f.controller.totalMessages(), Total);
+	QCOMPARE(f.controller.loadedStart(), StartSeq);
+	QCOMPARE(f.controller.loadedEnd(), Total);
+	QVERIFY(f.controller.hasMoreBefore());
+	QVERIFY(!f.controller.hasNewer());
 
-	QList<QJsonObject> heldMessages;
 	f.fake.onRequest = [&](const QJsonObject& request) {
 		if(request.value(u"op"_s).toString() == u"messages"_s)
 		{
-			heldMessages.append(request);
+			const int limit = request.value(u"limit"_s).toInt(50);
+			if(request.contains(u"before"_s))
+			{
+				const QString before = request.value(u"before"_s).toString();
+				const int beforeSeq = before.mid(2).toInt();
+				const int s = std::max(0, beforeSeq - limit);
+				QJsonArray payload;
+				for(int k = s; k < beforeSeq; ++k)
+				{
+					payload.append(messageJson(u"u_%1"_s.arg(k), u"user"_s, u"msg_%1"_s.arg(k), true));
+				}
+				f.fake.respond(request, {{u"messages"_s, payload}, {u"more_before"_s, s > 0}, {u"start_seq"_s, s}, {u"end_seq"_s, beforeSeq}});
+				return;
+			}
+			const int s = static_cast<int>(request.value(u"start_seq"_s).toInteger());
+			const int e = std::min(Total, static_cast<int>(request.value(u"end_seq"_s).toInteger()));
+			QJsonArray payload;
+			for(int k = s; k < e; ++k)
+			{
+				payload.append(messageJson(u"u_%1"_s.arg(k), u"user"_s, u"msg_%1"_s.arg(k), true));
+			}
+			f.fake.respond(request, {{u"messages"_s, payload}, {u"more_before"_s, s > 0}, {u"start_seq"_s, s}, {u"end_seq"_s, e}});
 			return;
 		}
 		f.answer(request);
 	};
 
 	QSignalSpy evictedSpy(&f.controller, &SessionController::messagesEvicted);
-	f.controller.setFollowing(false);
-	// Rapidly scrub twice inside 80ms debounce window: only one request fires.
-	// setVisibleSeqRange(10, 20) immediately evicts slots outside [0, 520], leaving 500..520 (21 messages).
-	f.controller.setVisibleSeqRange(10, 20);
+	// First loadOlder -> [100, 200) (100 <= maxResident(100)): no eviction yet.
+	QVERIFY(await(f.controller.loadOlder()));
+	QCOMPARE(f.controller.loadedStart(), 100);
+	QCOMPARE(f.controller.loadedEnd(), 200);
+	QCOMPARE(f.controller.model().messageCount(), 100);
+	QVERIFY(!f.controller.hasNewer());
+	QCOMPARE(evictedSpy.count(), 0);
+
+	// Second loadOlder -> [50, 150) (trims tail [150, 200)).
+	QVERIFY(await(f.controller.loadOlder()));
+	QCOMPARE(f.controller.loadedStart(), 50);
+	QCOMPARE(f.controller.loadedEnd(), 150);
+	QCOMPARE(f.controller.model().messageCount(), 100);
+	QVERIFY(f.controller.hasNewer());
 	QCOMPARE(evictedSpy.count(), 1);
-	QCOMPARE(f.controller.model().residentCount(), 21);
-	QTest::qWait(20);
-	f.controller.setVisibleSeqRange(30, 40);
-	QTRY_COMPARE(heldMessages.size(), 1);
-	const QJsonObject firstReq = heldMessages.takeFirst();
+	QCOMPARE(evictedSpy.last().at(0).toStringList().size(), 50);
 
-	// Scrub to [0, 5] after first request is in-flight: evicts 506..520 (leaving 500..505 = 6) and increments generation.
-	f.controller.setVisibleSeqRange(0, 5);
+	// loadNewer -> [100, 200) (trims head [50, 100)).
+	QVERIFY(await(f.controller.loadNewer()));
+	QCOMPARE(f.controller.loadedStart(), 100);
+	QCOMPARE(f.controller.loadedEnd(), 200);
+	QVERIFY(!f.controller.hasNewer());
 	QCOMPARE(evictedSpy.count(), 2);
-	QCOMPARE(f.controller.model().residentCount(), 6);
-	QTRY_COMPARE(heldMessages.size(), 1);
-	const QJsonObject secondReq = heldMessages.takeFirst();
 
-	const quint64 firstStart = static_cast<quint64>(firstReq.value(u"start_seq"_s).toInteger());
-	QJsonArray stalePayload{messageJson(u"u_stale"_s, u"user"_s, u"stale"_s, true)};
-	f.fake.respond(firstReq, {{u"messages"_s, stalePayload}, {u"more_before"_s, false}, {u"start_seq"_s, static_cast<qint64>(firstStart)}, {u"end_seq"_s, static_cast<qint64>(firstStart + 1)}});
-	QTest::qWait(SettleMs);
-	// Stale response must be ignored: u_stale must not appear.
-	QVERIFY(!render(f.controller.model()).contains(u"user:stale"_s));
-
-	// Respond to the current (second) request (0..500) -> materializes 500 messages (+ 6 in 500..505 = 506).
-	const quint64 secondStart = static_cast<quint64>(secondReq.value(u"start_seq"_s).toInteger());
-	const quint64 secondEnd = static_cast<quint64>(secondReq.value(u"end_seq"_s).toInteger());
-	QJsonArray validPayload;
-	for(quint64 s = secondStart; s < secondEnd; ++s)
-	{
-		validPayload.append(messageJson(u"u_%1"_s.arg(s), u"user"_s, u"loaded_%1"_s.arg(s), true));
-	}
-	f.fake.respond(secondReq, {{u"messages"_s, validPayload}, {u"more_before"_s, false}, {u"start_seq"_s, static_cast<qint64>(secondStart)}, {u"end_seq"_s, static_cast<qint64>(secondEnd)}});
-	QTRY_VERIFY(render(f.controller.model()).contains(u"user:loaded_0"_s));
-	QCOMPARE(f.controller.model().residentCount(), 506);
-
-	// Detach calls evictOldTail(1000), evicting slots 0..499 (the 500 loaded messages) and emitting messagesEvicted.
+	// Detach trims to 1 page (50) at tail.
 	QVERIFY(await(f.controller.detach()));
 	QCOMPARE(evictedSpy.count(), 3);
-	QCOMPARE(evictedSpy.last().at(0).toStringList().size(), 500);
-	QCOMPARE(f.controller.model().residentCount(), 6);
-	QCOMPARE(f.controller.model().index(0).data(ConversationModel::KindRole).toString(), u"skeleton"_s);
+	QCOMPARE(evictedSpy.last().at(0).toStringList().size(), 50);
+	QCOMPARE(f.controller.loadedStart(), 150);
+	QCOMPARE(f.controller.model().messageCount(), 50);
 }
 
-void TestSessionController::rangeFetchSurfacesErrorAndRetries()
+void TestSessionController::jumpToMessageInAndOutOfWindowAndJumpToLatest()
 {
 	Fixture f;
-	constexpr int Total = 220;
-	constexpr int StartSeq = 120;
-	QJsonArray metas;
-	for(int i = 0; i < StartSeq; ++i)
-	{
-		metas.append(QJsonObject{{u"seq"_s, i},
-		                         {u"id"_s, u"u_%1"_s.arg(i)},
-		                         {u"role"_s, u"user"_s},
-		                         {u"source_kind"_s, u"human"_s},
-		                         {u"has_error"_s, false},
-		                         {u"parts"_s, QJsonArray{QJsonObject{{u"kind"_s, u"text"_s}, {u"chars"_s, 20}, {u"lines"_s, 1}}}}});
-	}
+	f.controller.setMessageWindowSize(50);
+	constexpr int Total = 200;
+	constexpr int StartSeq = 150;
 	QJsonArray msgs;
 	for(int i = StartSeq; i < Total; ++i)
 	{
-		msgs.append(messageJson(u"u_%1"_s.arg(i), u"user"_s, u"msg"_s, true));
+		msgs.append(messageJson(u"u_%1"_s.arg(i), u"user"_s, u"msg_%1"_s.arg(i), true));
 	}
 	f.snapshot = {{u"snapshot"_s,
 	               QJsonObject{{u"info"_s, infoJson(u"ses_1"_s, u"idle"_s)},
 	                           {u"messages"_s, msgs},
 	                           {u"more_before"_s, true},
 	                           {u"total_messages"_s, Total},
-	                           {u"start_seq"_s, StartSeq},
-	                           {u"layout_metas"_s, metas}}}};
-
+	                           {u"start_seq"_s, StartSeq}}}};
 	QVERIFY(await(f.controller.attach(u"ses_1"_s)));
-	QSignalSpy errorSpy(&f.controller, &SessionController::errorReported);
-	QSignalSpy rangeErrSpy(&f.controller, &SessionController::rangeErrorChanged);
 
-	int rangeAttempts = 0;
+	QSignalSpy jumpSpy(&f.controller, &SessionController::jumpScrollRequested);
+	// In-window jump emits jumpScrollRequested without RPC.
+	const qsizetype reqCountBefore = f.fake.requests().size();
+	QVERIFY(await(f.controller.jumpToMessage(161))); // 1-based -> seq 160
+	QCOMPARE(f.fake.requests().size(), reqCountBefore);
+	QCOMPARE(jumpSpy.count(), 1);
+	QCOMPARE(jumpSpy.last().at(0).toInt(), 160);
+
 	f.fake.onRequest = [&](const QJsonObject& request) {
 		if(request.value(u"op"_s).toString() == u"messages"_s)
 		{
-			++rangeAttempts;
-			if(rangeAttempts == 1)
-			{
-				f.fake.fail(request, u"range read failed"_s, u"internal"_s);
-				return;
-			}
-			const quint64 s = static_cast<quint64>(request.value(u"start_seq"_s).toInteger());
-			const quint64 e = static_cast<quint64>(request.value(u"end_seq"_s).toInteger());
+			const int s = static_cast<int>(request.value(u"start_seq"_s).toInteger());
+			const int e = std::min(Total, static_cast<int>(request.value(u"end_seq"_s).toInteger()));
 			QJsonArray payload;
-			for(quint64 k = s; k < e; ++k)
+			for(int k = s; k < e; ++k)
 			{
-				payload.append(messageJson(u"u_%1"_s.arg(k), u"user"_s, u"retried_%1"_s.arg(k), true));
+				payload.append(messageJson(u"u_%1"_s.arg(k), u"user"_s, u"msg_%1"_s.arg(k), true));
 			}
-			f.fake.respond(request, {{u"messages"_s, payload}, {u"more_before"_s, false}, {u"start_seq"_s, static_cast<qint64>(s)}, {u"end_seq"_s, static_cast<qint64>(e)}});
+			f.fake.respond(request, {{u"messages"_s, payload}, {u"more_before"_s, s > 0}, {u"start_seq"_s, s}, {u"end_seq"_s, e}});
 			return;
 		}
 		f.answer(request);
 	};
 
-	f.controller.setFollowing(false);
-	f.controller.setVisibleSeqRange(0, 5);
-	QTRY_COMPARE(f.controller.rangeError(), u"range read failed"_s);
-	QCOMPARE(errorSpy.count(), 1);
-	QCOMPARE(rangeErrSpy.count(), 1);
+	// Out-of-window jump to 1-based message 21 (seq 20) loads centered window [0, 50).
+	QVERIFY(await(f.controller.jumpToMessage(21)));
+	QCOMPARE(f.controller.loadedStart(), 0);
+	QCOMPARE(f.controller.loadedEnd(), 50);
+	QVERIFY(!f.controller.hasMoreBefore());
+	QVERIFY(f.controller.hasNewer());
+	QCOMPARE(jumpSpy.count(), 2);
+	QCOMPARE(jumpSpy.last().at(0).toInt(), 20);
 
-	f.controller.retryRangeFetch();
-	QTRY_VERIFY(f.controller.rangeError().isEmpty());
-	QTRY_VERIFY(render(f.controller.model()).contains(u"user:retried_0"_s));
+	// jumpToLatest re-attaches and emits jumpScrollRequested(-1).
+	QVERIFY(await(f.controller.jumpToLatest()));
+	QCOMPARE(f.controller.loadedStart(), StartSeq);
+	QCOMPARE(f.controller.loadedEnd(), Total);
+	QVERIFY(!f.controller.hasNewer());
+	QCOMPARE(jumpSpy.count(), 3);
+	QCOMPARE(jumpSpy.last().at(0).toInt(), -1);
 }
-
 void TestSessionController::retryNowRequestsBackend()
 {
 	Fixture f;
@@ -752,21 +747,12 @@ void TestSessionController::retryNowRequestsBackend()
 	QVERIFY(sawRetryNow);
 }
 
-void TestSessionController::unlimitedWindowAutoLoadsAndSwitchingBackTrims()
+void TestSessionController::unlimitedWindowUses100PerPageAndNeverEvicts()
 {
 	Fixture f;
-	constexpr int Total = 2500;
-	constexpr int StartSeq = 1500;
-	QJsonArray metas;
-	for(int i = 0; i < StartSeq; ++i)
-	{
-		metas.append(QJsonObject{{u"seq"_s, i},
-		                         {u"id"_s, u"u_%1"_s.arg(i)},
-		                         {u"role"_s, u"user"_s},
-		                         {u"source_kind"_s, u"human"_s},
-		                         {u"has_error"_s, false},
-		                         {u"parts"_s, QJsonArray{QJsonObject{{u"kind"_s, u"text"_s}, {u"chars"_s, 20}, {u"lines"_s, 1}}}}});
-	}
+	f.controller.setMessageWindowSize(0); // unlimited: pageSize = 100, maxResident = 0
+	constexpr int Total = 250;
+	constexpr int StartSeq = 150;
 	QJsonArray msgs;
 	for(int i = StartSeq; i < Total; ++i)
 	{
@@ -777,146 +763,185 @@ void TestSessionController::unlimitedWindowAutoLoadsAndSwitchingBackTrims()
 	                           {u"messages"_s, msgs},
 	                           {u"more_before"_s, true},
 	                           {u"total_messages"_s, Total},
-	                           {u"start_seq"_s, StartSeq},
-	                           {u"layout_metas"_s, metas}}}};
+	                           {u"start_seq"_s, StartSeq}}}};
 
-	QList<std::pair<quint64, quint64>> rangeRequests;
-	bool firstShortPageDone = false;
+	QVERIFY(await(f.controller.attach(u"ses_1"_s)));
+	QCOMPARE(f.fake.requests().last().value(u"limit"_s).toInt(), 100);
+	QCOMPARE(f.controller.model().messageCount(), 100);
+
 	f.fake.onRequest = [&](const QJsonObject& request) {
 		if(request.value(u"op"_s).toString() == u"messages"_s)
 		{
-			const quint64 s = static_cast<quint64>(request.value(u"start_seq"_s).toInteger());
-			const quint64 e = static_cast<quint64>(request.value(u"end_seq"_s).toInteger());
-			rangeRequests.append({s, e});
-			// Simulate a short byte-capped server page on the first request [500, 1500) -> only [500, 800).
-			const quint64 actualEnd = (!firstShortPageDone && s == 500 && e == 1500) ? 800 : e;
-			if(s == 500 && e == 1500)
-			{
-				firstShortPageDone = true;
-			}
+			const int limit = request.value(u"limit"_s).toInt(100);
+			QCOMPARE(limit, 100);
+			const QString before = request.value(u"before"_s).toString();
+			const int beforeSeq = before.mid(2).toInt();
+			const int s = std::max(0, beforeSeq - limit);
 			QJsonArray payload;
-			for(quint64 k = s; k < actualEnd; ++k)
+			for(int k = s; k < beforeSeq; ++k)
 			{
-				payload.append(messageJson(u"u_%1"_s.arg(k), u"user"_s, u"loaded_%1"_s.arg(k), true));
+				payload.append(messageJson(u"u_%1"_s.arg(k), u"user"_s, u"msg_%1"_s.arg(k), true));
 			}
-			f.fake.respond(request, {{u"messages"_s, payload}, {u"more_before"_s, s > 0}, {u"start_seq"_s, static_cast<qint64>(s)}, {u"end_seq"_s, static_cast<qint64>(actualEnd)}});
+			f.fake.respond(request, {{u"messages"_s, payload}, {u"more_before"_s, s > 0}, {u"start_seq"_s, s}, {u"end_seq"_s, beforeSeq}});
 			return;
 		}
 		f.answer(request);
 	};
 
-	QVERIFY(await(f.controller.attach(u"ses_1"_s)));
-	QCOMPARE(f.controller.model().residentCount(), 1000);
-	QVERIFY(f.controller.model().hasPlaceholders());
-
 	QSignalSpy evictedSpy(&f.controller, &SessionController::messagesEvicted);
-	f.controller.setMessageWindowSize(0);
-	QTRY_COMPARE(f.controller.model().residentCount(), Total);
-	QVERIFY(!f.controller.model().hasPlaceholders());
-	QCOMPARE(rangeRequests.size(), 3);
-	QCOMPARE(rangeRequests.at(0), (std::pair<quint64, quint64>{500, 1500}));
-	QCOMPARE(rangeRequests.at(1), (std::pair<quint64, quint64>{800, 1500}));
-	QCOMPARE(rangeRequests.at(2), (std::pair<quint64, quint64>{0, 500}));
+	QVERIFY(await(f.controller.loadOlder()));
+	QVERIFY(await(f.controller.loadOlder()));
+	QCOMPARE(f.controller.loadedStart(), 0);
+	QCOMPARE(f.controller.loadedEnd(), Total);
+	QCOMPARE(f.controller.model().messageCount(), Total);
 	QCOMPARE(evictedSpy.count(), 0);
 
-	// Scrolling and detaching must not evict when unlimited.
-	f.controller.setFollowing(false);
-	f.controller.setVisibleSeqRange(0, 5);
-	QTest::qWait(SettleMs);
-	QCOMPARE(f.controller.model().residentCount(), Total);
-	QCOMPARE(evictedSpy.count(), 0);
-
+	// Detach must not evict when unlimited.
 	QVERIFY(await(f.controller.detach()));
-	QCOMPARE(f.controller.model().residentCount(), Total);
+	QCOMPARE(f.controller.model().messageCount(), Total);
 	QCOMPARE(evictedSpy.count(), 0);
-
-	// Re-attaching while unlimited auto-loads placeholders again.
-	rangeRequests.clear();
-	firstShortPageDone = false;
-	QVERIFY(await(f.controller.attach(u"ses_1"_s)));
-	QTRY_COMPARE(f.controller.model().residentCount(), Total);
-	QCOMPARE(rangeRequests.size(), 3);
-
-	// Switching back to a positive size while following trims to the new window size.
-	f.controller.setFollowing(true);
-	f.controller.setMessageWindowSize(200);
-	QCOMPARE(f.controller.model().residentCount(), 200);
-	QVERIFY(f.controller.model().hasPlaceholders());
-	QCOMPARE(f.controller.model().index(0).data(ConversationModel::KindRole).toString(), u"skeleton"_s);
-	QCOMPARE(evictedSpy.count(), 1);
 }
 
-void TestSessionController::followingDoesNotEvictMaterializedNonTailRange()
+void TestSessionController::liveMessagesWhileBrowsingHistoryIncrementTotalOnly()
 {
 	Fixture f;
-	constexpr int Total = 1500;
-	constexpr int StartSeq = 500;
-	QJsonArray metas;
-	for(int i = 0; i < StartSeq; ++i)
-	{
-		metas.append(QJsonObject{{u"seq"_s, i},
-		                         {u"id"_s, u"u_%1"_s.arg(i)},
-		                         {u"role"_s, u"user"_s},
-		                         {u"source_kind"_s, u"human"_s},
-		                         {u"has_error"_s, false},
-		                         {u"parts"_s, QJsonArray{QJsonObject{{u"kind"_s, u"text"_s}, {u"chars"_s, 20}, {u"lines"_s, 1}}}}});
-	}
+	f.controller.setMessageWindowSize(50);
+	constexpr int Total = 200;
 	QJsonArray msgs;
-	for(int i = StartSeq; i < Total; ++i)
+	for(int i = 0; i < 50; ++i)
 	{
 		msgs.append(messageJson(u"u_%1"_s.arg(i), u"user"_s, u"msg_%1"_s.arg(i), true));
 	}
 	f.snapshot = {{u"snapshot"_s,
 	               QJsonObject{{u"info"_s, infoJson(u"ses_1"_s, u"idle"_s)},
 	                           {u"messages"_s, msgs},
-	                           {u"more_before"_s, true},
+	                           {u"more_before"_s, false},
 	                           {u"total_messages"_s, Total},
-	                           {u"start_seq"_s, StartSeq},
-	                           {u"layout_metas"_s, metas}}}};
+	                           {u"start_seq"_s, 0}}}};
+	QVERIFY(await(f.controller.attach(u"ses_1"_s)));
+	QVERIFY(f.controller.hasNewer());
+	QCOMPARE(f.controller.totalMessages(), 200);
+	QCOMPARE(f.controller.loadedEnd(), 50);
 
+	// Live message arriving at the tail while user browses [0, 50) increments totalMessages without mutating the window.
+	f.fake.send(messageFrame(u"ses_1"_s, messageJson(u"u_200"_s, u"user"_s, u"brand new"_s, true)));
+	QTRY_COMPARE(f.controller.totalMessages(), 201);
+	QCOMPARE(f.controller.loadedEnd(), 50);
+	QVERIFY(!f.controller.model().containsMessage(u"u_200"_s));
+}
+
+void TestSessionController::offWindowRepeatedMessageAndRemovedAndLoadNewerEnd()
+{
+	Fixture f;
+	f.controller.setMessageWindowSize(50); // pageSize=50, maxResident=100
+	QJsonArray msgs;
+	for(int i = 0; i < 50; ++i)
+	{
+		msgs.append(messageJson(u"u_%1"_s.arg(i), u"user"_s, u"msg_%1"_s.arg(i), true));
+	}
+	f.snapshot = {{u"snapshot"_s,
+	               QJsonObject{{u"info"_s, infoJson(u"ses_1"_s, u"idle"_s)},
+	                           {u"messages"_s, msgs},
+	                           {u"more_before"_s, false},
+	                           {u"total_messages"_s, 52},
+	                           {u"start_seq"_s, 0}}}};
+	QVERIFY(await(f.controller.attach(u"ses_1"_s)));
+	QVERIFY(f.controller.hasNewer());
+	QCOMPARE(f.controller.totalMessages(), 52);
+	QCOMPARE(f.controller.loadedEnd(), 50);
+
+	// Repeated MessageEvents for the same off-window id increment totalMessages only once.
+	f.fake.send(messageFrame(u"ses_1"_s, messageJson(u"a_52"_s, u"assistant"_s, QString(), false)));
+	QTRY_COMPARE(f.controller.totalMessages(), 53);
+	f.fake.send(messageFrame(u"ses_1"_s, messageJson(u"a_52"_s, u"assistant"_s, u"streaming"_s, false)));
+	f.fake.send(messageFrame(u"ses_1"_s, messageJson(u"a_52"_s, u"assistant"_s, u"done"_s, true)));
+	f.fake.send(infoFrame(u"ses_1"_s, u"busy"_s)); // marker handled after the frames above
+	QTRY_VERIFY(f.controller.isBusy());
+	QCOMPARE(f.controller.totalMessages(), 53);
+	QCOMPARE(f.controller.loadedEnd(), 50);
+	QVERIFY(!f.controller.model().containsMessage(u"a_52"_s));
+
+	// RemovedEvent for that tracked off-window id decrements totalMessages by 1.
+	f.fake.send(eventFrame(u"ses_1"_s, {{u"type"_s, u"removed"_s}, {u"message_id"_s, u"a_52"_s}}));
+	QTRY_COMPARE(f.controller.totalMessages(), 52);
+	QCOMPARE(f.controller.loadedEnd(), 50);
+
+	// RemovedEvent for another off-window message while totalMessages > loadedEnd also decrements by 1.
+	f.fake.send(eventFrame(u"ses_1"_s, {{u"type"_s, u"removed"_s}, {u"message_id"_s, u"u_51"_s}}));
+	QTRY_COMPARE(f.controller.totalMessages(), 51);
+	QCOMPARE(f.controller.loadedEnd(), 50);
+
+	// loadNewer reaching the end converges totalMessages == loadedEnd and clears off-window tracking.
 	f.fake.onRequest = [&](const QJsonObject& request) {
 		if(request.value(u"op"_s).toString() == u"messages"_s)
 		{
-			const quint64 s = static_cast<quint64>(request.value(u"start_seq"_s).toInteger());
-			const quint64 e = static_cast<quint64>(request.value(u"end_seq"_s).toInteger());
-			QJsonArray payload;
-			for(quint64 k = s; k < e; ++k)
+			if(request.contains(u"before"_s))
 			{
-				payload.append(messageJson(u"u_%1"_s.arg(k), u"user"_s, u"loaded_%1"_s.arg(k), true));
+				const int limit = request.value(u"limit"_s).toInt(50);
+				const int beforeSeq = request.value(u"before"_s).toString().mid(2).toInt();
+				const int s = std::max(0, beforeSeq - limit);
+				QJsonArray payload;
+				for(int k = s; k < beforeSeq; ++k)
+				{
+					payload.append(messageJson(u"u_%1"_s.arg(k), u"user"_s, u"msg_%1"_s.arg(k), true));
+				}
+				f.fake.respond(request, {{u"messages"_s, payload}, {u"more_before"_s, s > 0}, {u"start_seq"_s, s}, {u"end_seq"_s, beforeSeq}});
+				return;
 			}
-			f.fake.respond(request, {{u"messages"_s, payload}, {u"more_before"_s, s > 0}, {u"start_seq"_s, static_cast<qint64>(s)}, {u"end_seq"_s, static_cast<qint64>(e)}});
+			const int s = static_cast<int>(request.value(u"start_seq"_s).toInteger());
+			if(s == 50)
+			{
+				const QJsonArray payload{messageJson(u"u_50"_s, u"user"_s, u"msg_50"_s, true)};
+				f.fake.respond(request, {{u"messages"_s, payload}, {u"more_before"_s, false}, {u"start_seq"_s, 50}, {u"end_seq"_s, 51}});
+				return;
+			}
+			f.fake.respond(request, {{u"messages"_s, QJsonArray()}, {u"more_before"_s, false}, {u"start_seq"_s, s}, {u"end_seq"_s, s}});
 			return;
 		}
 		f.answer(request);
 	};
+	QVERIFY(await(f.controller.loadNewer()));
+	QCOMPARE(f.controller.loadedEnd(), 51);
+	QCOMPARE(f.controller.totalMessages(), 51);
+	QVERIFY(!f.controller.hasNewer());
 
+	// Now at the live tail, a new message enters the window normally.
+	f.fake.send(messageFrame(u"ses_1"_s, messageJson(u"u_51_live"_s, u"user"_s, u"live"_s, true)));
+	QTRY_COMPARE(f.controller.totalMessages(), 52);
+	QCOMPARE(f.controller.loadedEnd(), 52);
+	QVERIFY(f.controller.model().containsMessage(u"u_51_live"_s));
+
+	// Tail-evicted messages from loadOlder are recorded in off-window tracking so updates do not double-count.
+	QJsonArray tailMsgs;
+	for(int i = 100; i < 150; ++i)
+	{
+		tailMsgs.append(messageJson(u"u_%1"_s.arg(i), u"user"_s, u"msg_%1"_s.arg(i), true));
+	}
+	f.snapshot = {{u"snapshot"_s,
+	               QJsonObject{{u"info"_s, infoJson(u"ses_1"_s, u"idle"_s)},
+	                           {u"messages"_s, tailMsgs},
+	                           {u"more_before"_s, true},
+	                           {u"total_messages"_s, 150},
+	                           {u"start_seq"_s, 100}}}};
 	QVERIFY(await(f.controller.attach(u"ses_1"_s)));
-	QCOMPARE(f.controller.model().residentCount(), 1000);
-	QVERIFY(f.controller.model().hasPlaceholders());
+	QVERIFY(await(f.controller.loadOlder())); // [50, 150)
+	QVERIFY(await(f.controller.loadOlder())); // [0, 100), evicts [100, 150)
+	QCOMPARE(f.controller.loadedStart(), 0);
+	QCOMPARE(f.controller.loadedEnd(), 100);
+	QVERIFY(f.controller.hasNewer());
 
-	QSignalSpy evictedSpy(&f.controller, &SessionController::messagesEvicted);
-	QSignalSpy materializedSpy(&f.controller, &SessionController::materialized);
-	f.controller.setFollowing(true);
+	f.fake.send(messageFrame(u"ses_1"_s, messageJson(u"u_149"_s, u"user"_s, u"msg_149_updated"_s, true)));
+	f.fake.send(infoFrame(u"ses_1"_s, u"idle"_s));
+	QTRY_VERIFY(!f.controller.isBusy());
+	QCOMPARE(f.controller.totalMessages(), 150);
 
-	// Fetching [0, 500) while following stays true must not immediately evict the newly materialized slots.
-	f.controller.setVisibleSeqRange(100, 120);
-	QTRY_COMPARE(materializedSpy.count(), 1);
-	QCOMPARE(f.controller.model().residentCount(), Total);
-	const int row100 = f.controller.model().firstRowForSeq(100);
-	QVERIFY(row100 >= 0);
-	QCOMPARE(f.controller.model().index(row100).data(ConversationModel::KindRole).toString(), u"user"_s);
-	QCOMPARE(evictedSpy.count(), 0);
+	f.fake.send(eventFrame(u"ses_1"_s, {{u"type"_s, u"removed"_s}, {u"message_id"_s, u"u_149"_s}}));
+	QTRY_COMPARE(f.controller.totalMessages(), 149);
 
-	// Re-reporting an already-materialized non-tail range while following must not evict it either.
-	f.controller.setVisibleSeqRange(100, 120);
-	QCOMPARE(f.controller.model().residentCount(), Total);
-	QCOMPARE(evictedSpy.count(), 0);
-
-	// Only reporting the tail while following triggers evictOldTail.
-	f.controller.setVisibleSeqRange(1490, 1499);
-	QCOMPARE(f.controller.model().residentCount(), 1000);
-	QCOMPARE(evictedSpy.count(), 1);
-	QCOMPARE(f.controller.model().index(0).data(ConversationModel::KindRole).toString(), u"skeleton"_s);
+	// Empty loadNewer response clamps totalMessages down to loadedEnd.
+	QVERIFY(await(f.controller.loadNewer()));
+	QCOMPARE(f.controller.totalMessages(), 100);
+	QVERIFY(!f.controller.hasNewer());
 }
 
 QTEST_GUILESS_MAIN(TestSessionController)

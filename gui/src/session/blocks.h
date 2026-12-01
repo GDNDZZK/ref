@@ -26,8 +26,7 @@ struct Block
 		Tool,
 		Error,
 		Image,
-		Meta,     // the line under a message: time, agent, tokens, actions
-		Skeleton, // lightweight placeholder for an evicted/unloaded message
+		Meta, // the line under a message: time, agent, tokens, actions
 	};
 	struct ImageRef
 	{
@@ -86,7 +85,6 @@ struct Block
 	bool contextStart = false; // the last compaction, with older messages above it
 
 	quint64 seq = 0;
-	std::optional<proto::MessageLayoutMeta> skeletonMeta{};
 	struct MarkdownCache
 	{
 		mutable QString source{};

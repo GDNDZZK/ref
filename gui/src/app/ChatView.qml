@@ -11,7 +11,7 @@ import RefGui
 // Following: while `following`, contentY chases the end with an exponential ease
 // instead of jumping. Only user gestures change `following`: scrolling (wheel,
 // touchpad, touch) or dragging the scroll bar releases it, and ending such a gesture
-// at the end re-engages it.
+// at the end re-engages it (when at the live tail, `!hasNewer`).
 //
 // Wheel: each notch adds to the relative `wheelRemaining` distance (with `wheelTarget`
 // derived from `contentY + wheelRemaining`), so fast notches add up and survive
@@ -21,12 +21,9 @@ import RefGui
 //
 // Both chases (following, wheel) step in whole pixels; see scrollStep().
 //
-// Geometry: the rows within `retainedDistance` of the view stay instantiated, so
-// contentHeight and originY are exact for all but very long conversations. Beyond that,
-// ListView estimates the rows it destroyed from the average row height, and a tall code
-// block entering or leaving the view resizes the scroll bar and shifts the content under a
-// dragged handle. Keeping every row costs memory: about 0.25 MB per row measured with a
-// mock session of 800 rows, 256 MB against 124 MB with the default cache.
+// Sliding window: the model holds a contiguous slice [loadedStart, loadedEnd) out of
+// `totalMessages`. Older and newer pages load on demand at the top/bottom pills or via
+// the scrubber / status-line jump popup.
 ListView {
 	id: view
 
@@ -37,32 +34,29 @@ ListView {
 	property real previousHeight: 0
 	property string sessionId // the session whose pictures the rows show
 	property var session: null
-	property bool materializing: false
-	property bool evicting: false
-	readonly property bool mutatingWindow: materializing || evicting
-	property int materializingGen: 0
-	property int evictingGen: 0
+	property bool trimmingWindow: false
+	property int trimmingGen: 0
 	property int anchorSeq: -1
 	property int anchorRowOffset: 0
 	property real anchorOffset: 0
 	property bool moreBefore: false // the backend has earlier messages
+	property bool hasNewer: false // the backend has newer messages beyond the loaded window
 	property bool loadingOlder: false
+	property bool loadingNewer: false
 	property string olderError
-	readonly property string rangeError: session ? (session.rangeError ?? "") : ""
-	readonly property int columnWidthDebounceMs: 16
-	readonly property int visibleRangeDebounceMs: 80
-	readonly property int maxLayoutRetries: 4
-	property int lastReportedStart: -1
-	property int lastReportedEnd: -1
-	property int layoutRetryCount: 0
+	property string newerError
+	property int bottomVisibleSeq: 0 // 1-based message number at bottom of viewport, 0 when empty
 	property bool pendingJumpToEnd: false
+	property int pendingJumpSeq: -2 // -2 = none, -1 = end, >= 0 = target seq
 	readonly property bool prepending: loadingOlder // rows added now are earlier history
+	readonly property bool appendingPage: loadingNewer // rows added now are newer history page
 	property int permissionCount: 0 // tool calls waiting for the user's answer
 
 	signal errorOutOfSight() // an error block arrived while the user was reading further up
 	signal undoRequested(string messageId)
 	signal copyRequested(string messageId)
 	signal loadOlderRequested()
+	signal loadNewerRequested()
 	signal imageClicked(var image) // a thumbnail, to be shown large
 	signal cancelRequested() // the Cancel button of a delayed tool call
 	signal permissionAnswered(string callId, bool allow, bool always) // from a tool card that asks for permission
@@ -73,7 +67,7 @@ ListView {
 	readonly property int fullRetainedDistance: 2400 // px above and below the view whose rows stay instantiated
 	readonly property int compactRetainedDistance: 400 // smaller cache in split-view tiles so opening many tiles stays fast
 	readonly property int retainedDistance: compact ? compactRetainedDistance : fullRetainedDistance
-	readonly property int olderTriggerDistance: 400 // px from the top at which the next page loads by itself
+	readonly property int olderTriggerDistance: 400 // px from top/bottom at which the next page loads by itself
 	readonly property real minContentY: originY - topMargin
 	readonly property real maxContentY: Math.max(minContentY, originY + contentHeight - height)
 
@@ -108,19 +102,23 @@ ListView {
 	readonly property real coastStartMinVelocity: 60 // px/s minimum flick velocity to start coasting
 	readonly property real coastStopVelocity: 15 // px/s below which coasting stops
 	readonly property real coastDecay: 0.32 // s; exponential decay time constant
+
 	// The follow chase below does the gliding.
 	function glideToEnd() {
-		following = true
+		if (!hasNewer)
+			following = true
 	}
 
 	function jumpToEnd() {
-		following = true
+		if (!hasNewer)
+			following = true
 		stopScrollMotion()
 		if (count > 0 && height > 0) {
 			forceLayout()
 			positionViewAtEnd()
 			contentY = followTarget
 		}
+		updateBottomVisibleSeq()
 	}
 
 	function cancelJumpToEnd() {
@@ -129,9 +127,25 @@ ListView {
 	}
 
 	function scheduleJumpToEnd() {
+		pendingJumpSeq = -2
+		jumpToSeqTimer.stop()
 		pendingJumpToEnd = true
-		visibleRangeTimer.stop()
 		jumpToEndTimer.restart()
+	}
+
+	function scrollToSeq(seq) {
+		cancelJumpToEnd()
+		stopScrollMotion()
+		if (seq < 0) {
+			if (!hasNewer)
+				following = true
+			pendingJumpSeq = -1
+			jumpToSeqTimer.restart()
+			return
+		}
+		following = false
+		pendingJumpSeq = seq
+		jumpToSeqTimer.restart()
 	}
 
 	// One frame of a scroll chase toward `target`, in whole pixels and at least one per
@@ -235,22 +249,19 @@ ListView {
 			contentY = next
 			if (next <= minContentY && coastVelocity < 0) {
 				stopCoast()
-				flushVisibleRangeReport()
 				return
 			}
 			if (next >= maxContentY && coastVelocity > 0) {
 				stopCoast()
-				if (!mutatingWindow)
+				if (!trimmingWindow && !hasNewer)
 					following = true
-				flushVisibleRangeReport()
 				return
 			}
 		}
 		if (Math.abs(coastVelocity) < coastStopVelocity) {
 			stopCoast()
-			if (prevVelocity > 0 && contentY >= maxContentY && !mutatingWindow)
+			if (prevVelocity > 0 && contentY >= maxContentY && !trimmingWindow && !hasNewer)
 				following = true
-			flushVisibleRangeReport()
 		}
 	}
 
@@ -262,7 +273,7 @@ ListView {
 		}
 		if (deltaY > 0 && (following || contentY >= maxContentY)) {
 			stopWheel()
-			if (!mutatingWindow)
+			if (!trimmingWindow && !hasNewer)
 				following = true
 			return
 		}
@@ -278,7 +289,7 @@ ListView {
 			stopWheel()
 			if (deltaY > 0 && contentY + desired >= maxContentY) {
 				contentY = maxContentY
-				if (!mutatingWindow)
+				if (!trimmingWindow && !hasNewer)
 					following = true
 			}
 			return
@@ -288,7 +299,7 @@ ListView {
 
 	// A user scroll to `y`: `glide` chases it (wheel notches), otherwise it applies at
 	// once (touchpad deltas). Reaching the end hands over to following, which keeps up
-	// with new content.
+	// with new content when at the tail.
 	function scrollTo(y, glide) {
 		scrollActivity.restart()
 		if (glide) {
@@ -297,7 +308,7 @@ ListView {
 		}
 		stopWheel()
 		const target = Math.max(minContentY, Math.min(maxContentY, y))
-		if (y >= contentY && target >= maxContentY && !mutatingWindow) {
+		if (y >= contentY && target >= maxContentY && !trimmingWindow && !hasNewer) {
 			following = true
 			return
 		}
@@ -310,11 +321,10 @@ ListView {
 		if (Math.abs(wheelRemaining) < 1) {
 			if (wheelRemaining > 0 && contentY + wheelRemaining >= maxContentY - 1) {
 				contentY = maxContentY
-				if (!mutatingWindow)
+				if (!trimmingWindow && !hasNewer)
 					following = true
 			}
 			stopWheel()
-			flushVisibleRangeReport()
 			return
 		}
 		const sign = Math.sign(wheelRemaining)
@@ -330,24 +340,21 @@ ListView {
 		contentY = next
 		if (next <= minContentY && sign < 0) {
 			stopWheel()
-			flushVisibleRangeReport()
 			return
 		}
 		if (next >= maxContentY && sign > 0) {
 			stopWheel()
-			if (!mutatingWindow)
+			if (!trimmingWindow && !hasNewer)
 				following = true
-			flushVisibleRangeReport()
 			return
 		}
 		if (Math.abs(wheelRemaining) < 1) {
 			if (sign > 0 && (contentY > maxContentY - 1 || contentY + wheelRemaining >= maxContentY - 1)) {
 				contentY = maxContentY
-				if (!mutatingWindow)
+				if (!trimmingWindow && !hasNewer)
 					following = true
 			}
 			stopWheel()
-			flushVisibleRangeReport()
 		}
 	}
 
@@ -413,7 +420,7 @@ ListView {
 		anchorOffset = 0
 		if (!session || count === 0)
 			return
-		if (following) {
+		if (following && !hasNewer) {
 			forceLayout()
 			positionViewAtEnd()
 			contentY = followTarget
@@ -440,116 +447,68 @@ ListView {
 		}
 	}
 
-	function prepareMaterialize() {
+	function prepareTrimHead() {
 		if (!following)
 			captureAnchor()
-		++materializingGen
-		materializing = true
+		++trimmingGen
+		trimmingWindow = true
 	}
 
-	function finishMaterialize() {
+	function finishTrimHead() {
 		restoreAnchor()
-		const gen = materializingGen
+		const gen = trimmingGen
 		Qt.callLater(() => {
-			if (gen === materializingGen) {
-				materializing = false
-				if (!mutatingWindow) {
-					lastReportedStart = -1
-					lastReportedEnd = -1
-					layoutRetryCount = 0
-					loadOlderIfNear()
-					if (!wheeling && !coasting)
-						scheduleVisibleRangeReport()
-				}
+			if (gen === trimmingGen) {
+				trimmingWindow = false
+				updateBottomVisibleSeq()
+				loadOlderIfNear()
+				loadNewerIfNear()
 			}
 		})
 	}
 
-	function prepareEvict() {
-		if (!following)
-			captureAnchor()
-		++evictingGen
-		evicting = true
+	function prepareTrimTail() {
+		++trimmingGen
+		trimmingWindow = true
 	}
 
-	function finishEvict() {
-		restoreAnchor()
-		const gen = evictingGen
+	function finishTrimTail() {
+		const gen = trimmingGen
 		Qt.callLater(() => {
-			if (gen === evictingGen) {
-				evicting = false
-				if (!mutatingWindow) {
-					lastReportedStart = -1
-					lastReportedEnd = -1
-					layoutRetryCount = 0
-					loadOlderIfNear()
-					if (!wheeling && !coasting)
-						scheduleVisibleRangeReport()
-				}
+			if (gen === trimmingGen) {
+				trimmingWindow = false
+				updateBottomVisibleSeq()
+				loadOlderIfNear()
+				loadNewerIfNear()
 			}
 		})
 	}
 
-	function retryRangeFetch() {
-		if (session && typeof session.retryRangeFetch === "function")
-			session.retryRangeFetch()
-	}
-
-	function reportVisibleRange() {
-		if (!session || count === 0 || height <= 0) {
-			layoutRetryCount = 0
-			return true
+	function updateBottomVisibleSeq() {
+		if (!session || count === 0 || height <= 0 || contentHeight <= 0) {
+			bottomVisibleSeq = 0
+			return
 		}
-		if (mutatingWindow)
-			return false
-		const contentTop = originY + (headerItem ? headerItem.height : 0)
+		const total = session.totalMessages ?? 0
+		if (following && !hasNewer && total > 0) {
+			bottomVisibleSeq = total
+			return
+		}
 		const contentBot = originY + contentHeight - (footerItem ? footerItem.height : 0) - 1
-		const topIdx = rowNearY(Math.max(contentTop, contentY), 1)
-		const botIdx = rowNearY(Math.min(contentBot, contentY + height), -1)
-		if (topIdx < 0 || botIdx < 0 || botIdx < topIdx)
-			return false
-		layoutRetryCount = 0
-		const s = session.seqForRow(topIdx)
-		const e = session.seqForRow(botIdx)
-		if (s >= 0 && e >= s && (s !== lastReportedStart || e !== lastReportedEnd)) {
-			lastReportedStart = s
-			lastReportedEnd = e
-			session.setVisibleSeqRange(s, e)
+		let idx = rowNearY(Math.min(contentBot, contentY + height - 1), -1)
+		while (idx >= 0) {
+			const seq = session.seqForRow(idx)
+			if (seq >= 0) {
+				bottomVisibleSeq = seq + 1
+				return
+			}
+			--idx
 		}
-		return true
+		const endSeq = session.loadedEnd ?? 0
+		if (endSeq > 0)
+			bottomVisibleSeq = endSeq
 	}
 
-	function scheduleVisibleRangeReport() {
-		if (!session || count === 0 || mutatingWindow || scrollBar.pressed || dragging || pendingJumpToEnd)
-			return
-		visibleRangeTimer.restart()
-	}
-
-	function retryVisibleRangeReport() {
-		if (!session || count === 0 || height <= 0 || scrollBar.pressed || dragging || pendingJumpToEnd)
-			return
-		if (mutatingWindow) {
-			visibleRangeTimer.restart()
-			return
-		}
-		if (layoutRetryCount < maxLayoutRetries) {
-			++layoutRetryCount
-			visibleRangeTimer.restart()
-		}
-	}
-
-	function flushVisibleRangeReport() {
-		visibleRangeTimer.stop()
-		layoutRetryCount = 0
-		if (!session || count === 0 || height <= 0 || scrollBar.pressed || dragging || pendingJumpToEnd)
-			return
-		if (mutatingWindow) {
-			visibleRangeTimer.restart()
-			return
-		}
-		if (!reportVisibleRange())
-			retryVisibleRangeReport()
-	}
 	clip: true
 	spacing: Theme.blockSpacing
 	topMargin: Theme.pagePadding
@@ -557,43 +516,31 @@ ListView {
 	boundsBehavior: Flickable.StopAtBounds
 	acceptedButtons: Qt.NoButton // mouse drags select text; wheel, touchpad and touch still scroll
 
-	// Whether earlier messages could be asked for now. A failed load waits for a click.
+	// Whether earlier/newer messages could be asked for now. A failed load waits for a click.
 	readonly property bool canLoadOlder: moreBefore && count > 0 && !loadingOlder && olderError === ""
+	readonly property bool canLoadNewer: hasNewer && count > 0 && !loadingNewer && newerError === ""
 
 	// Loads earlier messages when the top is near.
 	function loadOlderIfNear() {
-		if (mutatingWindow)
+		if (trimmingWindow || pendingJumpToEnd || pendingJumpSeq !== -2)
 			return
 		const nearTop = contentY - originY < olderTriggerDistance
 		if (canLoadOlder && nearTop && !following)
 			loadOlderRequested()
 	}
 
+	// Loads newer messages when the bottom is near.
+	function loadNewerIfNear() {
+		if (trimmingWindow || pendingJumpToEnd || pendingJumpSeq !== -2)
+			return
+		const nearBottom = (originY + contentHeight) - (contentY + height) < olderTriggerDistance
+		if (canLoadNewer && nearBottom)
+			loadNewerRequested()
+	}
+
 	// The end stays on the bottom edge when the view changes height (a tile's input box comes or goes);
 	// a non-following view clamps to the new end when growing so no blank gap appears below the messages.
 	onSessionIdChanged: stopScrollMotion()
-	Timer {
-		id: columnWidthTimer
-		interval: view.columnWidthDebounceMs
-		repeat: false
-		onTriggered: if (view.session) view.session.setColumnWidth(view.columnWidth)
-	}
-
-	Timer {
-		id: visibleRangeTimer
-		interval: view.visibleRangeDebounceMs
-		repeat: false
-		onTriggered: {
-			if (!view.session || view.count === 0 || view.height <= 0 || scrollBar.pressed || view.dragging || view.pendingJumpToEnd)
-				return
-			if (view.mutatingWindow) {
-				visibleRangeTimer.restart()
-				return
-			}
-			if (!view.reportVisibleRange())
-				view.retryVisibleRangeReport()
-		}
-	}
 
 	Timer {
 		id: jumpToEndTimer
@@ -603,84 +550,129 @@ ListView {
 			if (!view.pendingJumpToEnd)
 				return
 			view.pendingJumpToEnd = false
-			if (!view.following) {
-				view.scheduleVisibleRangeReport()
+			if (!view.following || view.hasNewer) {
+				view.updateBottomVisibleSeq()
 				return
 			}
 			view.jumpToEnd()
-			if (view.session && view.count > 0) {
-				view.lastReportedStart = -1
-				view.lastReportedEnd = -1
-				view.layoutRetryCount = 0
-				view.scheduleVisibleRangeReport()
-			}
 		}
 	}
 
-	onColumnWidthChanged: if (session) columnWidthTimer.restart()
+	Timer {
+		id: jumpToSeqTimer
+		interval: 0
+		repeat: false
+		onTriggered: {
+			if (view.pendingJumpSeq === -2)
+				return
+			if (view.height <= 0)
+				return
+			const targetSeq = view.pendingJumpSeq
+			view.pendingJumpSeq = -2
+			if (targetSeq < 0) {
+				view.jumpToEnd()
+				return
+			}
+			if (!view.session || view.count === 0)
+				return
+			const row = view.session.firstRowForSeq(targetSeq)
+			if (row < 0)
+				return
+			view.forceLayout()
+			const loadedStart = view.session.loadedStart ?? 0
+			const loadedEnd = view.session.loadedEnd ?? 0
+			const mode = targetSeq <= loadedStart
+				? ListView.Beginning
+				: (targetSeq >= loadedEnd - 1 ? ListView.End : ListView.Center)
+			view.positionViewAtIndex(row, mode)
+			view.forceLayout()
+			view.following = false
+			view.updateBottomVisibleSeq()
+		}
+	}
+
 	onSessionChanged: {
-		columnWidthTimer.stop()
-		visibleRangeTimer.stop()
-		lastReportedStart = -1
-		lastReportedEnd = -1
-		layoutRetryCount = 0
-		following = true
+		following = !hasNewer
+		pendingJumpSeq = -2
+		jumpToSeqTimer.stop()
 		stopScrollMotion()
 		if (session) {
-			session.setColumnWidth(columnWidth)
-			session.setFollowing(true)
+			session.setFollowing(following)
 			scheduleJumpToEnd()
 		} else {
 			cancelJumpToEnd()
+			bottomVisibleSeq = 0
 		}
 	}
+
+	Connections {
+		target: view.session ? view.session : null
+		ignoreUnknownSignals: true
+
+		function onWindowChanged() {
+			view.updateBottomVisibleSeq()
+		}
+		function onAboutToTrimHead() {
+			view.prepareTrimHead()
+		}
+		function onTrimmedHead(removedRows) {
+			view.finishTrimHead()
+		}
+		function onAboutToTrimTail() {
+			view.prepareTrimTail()
+		}
+		function onTrimmedTail() {
+			view.finishTrimTail()
+		}
+		function onJumpScrollRequested(seq) {
+			view.scrollToSeq(seq)
+		}
+	}
+
 	Connections {
 		target: view.model ? view.model : null
 		function onModelReset() {
-			visibleRangeTimer.stop()
-			view.lastReportedStart = -1
-			view.lastReportedEnd = -1
-			view.layoutRetryCount = 0
 			view.stopScrollMotion()
-			view.following = true
-			if (view.count > 0)
+			view.following = !view.hasNewer
+			if (view.count > 0 && !view.hasNewer)
 				view.scheduleJumpToEnd()
+			view.updateBottomVisibleSeq()
 		}
 	}
+
 	onHeightChanged: {
 		if (previousHeight > 0) {
 			const boundedMax = Math.max(minContentY, originY + contentHeight - height)
-			if (following)
+			if (following && !hasNewer)
 				contentY = Math.max(minContentY, Math.min(boundedMax, contentY - (height - previousHeight)))
 			else if (height > previousHeight && contentY > boundedMax)
 				contentY = boundedMax
-		} else if (height > 0 && following && count > 0 && !pendingJumpToEnd) {
+		} else if (height > 0 && following && !hasNewer && count > 0 && !pendingJumpToEnd && pendingJumpSeq === -2) {
 			jumpToEnd()
-			lastReportedStart = -1
-			lastReportedEnd = -1
-			layoutRetryCount = 0
-			scheduleVisibleRangeReport()
 		}
+		if (height > 0 && pendingJumpSeq !== -2)
+			jumpToSeqTimer.restart()
 		previousHeight = height
+		updateBottomVisibleSeq()
 	}
+
 	onContentYChanged: {
-		if (mutatingWindow || pendingJumpToEnd)
+		updateBottomVisibleSeq()
+		if (trimmingWindow || pendingJumpToEnd || pendingJumpSeq !== -2)
 			return
 		loadOlderIfNear()
-		scheduleVisibleRangeReport()
+		loadNewerIfNear()
 	}
-	onCountChanged: {
-		if (!mutatingWindow && !pendingJumpToEnd)
-			scheduleVisibleRangeReport()
-	}
+	onCountChanged: updateBottomVisibleSeq()
 	onMoreBeforeChanged: loadOlderIfNear()
 	onLoadingOlderChanged: loadOlderIfNear()
-	onDraggingChanged: {
-		if (dragging)
-			visibleRangeTimer.stop()
-		else
-			flushVisibleRangeReport()
+	onHasNewerChanged: {
+		if (hasNewer && following)
+			following = false
+		loadNewerIfNear()
+		updateBottomVisibleSeq()
 	}
+	onLoadingNewerChanged: loadNewerIfNear()
 
 	header: Item {
 		width: view.width
@@ -696,52 +688,164 @@ ListView {
 		}
 	}
 
-	// Bottom padding. A footer rather than bottomMargin, so its position marks the
-	// exact end of the rows.
+	// Bottom padding and newer-page loader. A footer rather than bottomMargin, so its
+	// position marks the exact end of the rows.
 	footer: Item {
+		id: chatFooter
 		width: view.width
-		height: (compactionStream.shown ? compactionStream.height + Theme.blockSpacing : 0) + Theme.pagePadding
+		readonly property real newerHeight: view.hasNewer ? newerPill.height + Theme.blockSpacing : 0
+		readonly property real compactHeight: compactionStream.shown ? compactionStream.height + Theme.blockSpacing : 0
+		height: newerHeight + compactHeight + Theme.pagePadding
+
+		NewerPill {
+			id: newerPill
+			y: Theme.blockSpacing
+			width: parent.width
+			visible: view.hasNewer
+			loading: view.loadingNewer
+			error: view.newerError
+			onClicked: view.loadNewerRequested()
+		}
 
 		CompactionStreamBlock {
 			id: compactionStream
 			x: (parent.width - view.columnWidth) / 2
-			y: Theme.blockSpacing
+			y: Theme.blockSpacing + chatFooter.newerHeight
 			width: view.columnWidth
 			session: view.session
 		}
 	}
 
-	ScrollBar.vertical: ScrollBar {
-		id: scrollBar
+	Item {
+		id: scrollScrubber
 		objectName: "chatScrollBar"
+		parent: view
 		// Keep the 6px thumb clear of the frameless window's 6px right resize edge.
-		rightPadding: 6
+		x: view.width - width - 6
+		y: 0
+		width: 14
+		height: view.height
+		z: 5
 
-		onPressedChanged: {
-			if (pressed)
-				visibleRangeTimer.stop()
-			view.stopWheel()
-			view.stopCoast()
-			view.following = !pressed && !view.mutatingWindow && view.atYEnd
-			if (!pressed) {
-				view.lastReportedStart = -1
-				view.lastReportedEnd = -1
-				view.flushVisibleRangeReport()
+		property bool pressed: false
+		property real dragFraction: 0
+		property real grabOffset: 0
+		readonly property bool hovered: scrubberHover.hovered
+		readonly property bool active: pressed || hovered || view.dragging || view.wheeling || view.coasting || scrollActivity.running
+		readonly property int totalMsgs: view.session ? (view.session.totalMessages ?? 0) : 0
+		readonly property int loadedStartSeq: view.session ? (view.session.loadedStart ?? 0) : 0
+		readonly property int loadedEndSeq: view.session ? (view.session.loadedEnd ?? 0) : 0
+		readonly property bool windowed: view.moreBefore || view.hasNewer
+		readonly property bool scrollable: windowed || view.contentHeight > view.height + 1
+		readonly property int scrubTargetSeq: totalMsgs > 0
+			? Math.max(1, Math.min(totalMsgs, Math.round(dragFraction * (totalMsgs - 1)) + 1))
+			: 0
+
+		readonly property real contentSpan: Math.max(1, view.maxContentY - view.minContentY)
+		readonly property real localFraction: view.contentHeight > view.height + 1
+			? Math.max(0, Math.min(1, (view.contentY - view.minContentY) / contentSpan))
+			: (windowed ? 0.5 : 0)
+		readonly property real displayFraction: {
+			if (windowed && totalMsgs > 0) {
+				const span = Math.max(1, loadedEndSeq - loadedStartSeq)
+				return Math.max(0, Math.min(1, (loadedStartSeq + localFraction * span) / totalMsgs))
+			}
+			return localFraction
+		}
+
+		readonly property real sizeRatio: {
+			if (!scrollable)
+				return 1
+			const viewRatio = Math.min(1, view.height / Math.max(1, view.contentHeight))
+			if (windowed && totalMsgs > 0) {
+				const windowRatio = Math.max(1, loadedEndSeq - loadedStartSeq) / totalMsgs
+				return Math.max(0.04, Math.min(1, viewRatio * windowRatio))
+			}
+			return viewRatio
+		}
+		readonly property real thumbHeight: scrollable
+			? Math.min(height, Math.max(28, height * sizeRatio))
+			: height
+		readonly property real maxThumbY: Math.max(0, height - thumbHeight)
+		readonly property real activeFraction: pressed ? dragFraction : displayFraction
+
+		HoverHandler {
+			id: scrubberHover
+			enabled: scrollScrubber.scrollable
+		}
+
+		MouseArea {
+			id: scrubberMouse
+			anchors.fill: parent
+			enabled: scrollScrubber.scrollable
+			hoverEnabled: true
+			acceptedButtons: Qt.LeftButton
+			cursorShape: scrollScrubber.scrollable ? Qt.PointingHandCursor : Qt.ArrowCursor
+
+			function fractionForY(mouseY, offset) {
+				if (scrollScrubber.maxThumbY <= 0)
+					return 0
+				return Math.max(0, Math.min(1, (mouseY - offset) / scrollScrubber.maxThumbY))
+			}
+
+			onPressed: mouse => {
+				view.stopWheel()
+				view.stopCoast()
+				view.following = false
+				const onHandle = mouse.y >= handle.y && mouse.y <= handle.y + handle.height
+				scrollScrubber.grabOffset = onHandle ? (mouse.y - handle.y) : (handle.height / 2)
+				scrollScrubber.dragFraction = fractionForY(mouse.y, scrollScrubber.grabOffset)
+				scrollScrubber.pressed = true
+				if (!scrollScrubber.windowed && view.contentHeight > view.height + 1) {
+					view.contentY = view.minContentY + scrollScrubber.dragFraction * scrollScrubber.contentSpan
+				}
+			}
+
+			onPositionChanged: mouse => {
+				if (!scrollScrubber.pressed)
+					return
+				scrollScrubber.dragFraction = fractionForY(mouse.y, scrollScrubber.grabOffset)
+				if (!scrollScrubber.windowed && view.contentHeight > view.height + 1) {
+					view.contentY = view.minContentY + scrollScrubber.dragFraction * scrollScrubber.contentSpan
+				}
+			}
+
+			onReleased: {
+				if (!scrollScrubber.pressed)
+					return
+				scrollScrubber.pressed = false
+				if (scrollScrubber.windowed && view.session) {
+					const target = scrollScrubber.scrubTargetSeq
+					if (target >= scrollScrubber.totalMsgs && typeof view.session.jumpToLatest === "function") {
+						view.session.jumpToLatest()
+					} else if (target > 0 && typeof view.session.jumpToMessage === "function") {
+						view.session.jumpToMessage(target)
+					}
+				} else {
+					view.following = !view.trimmingWindow && !view.hasNewer && view.atYEnd
+				}
+			}
+
+			onCanceled: {
+				scrollScrubber.pressed = false
 			}
 		}
 
 		// Basic's handle takes the system palette; this one follows Theme.
-		contentItem: ScrollHandle {
+		ScrollHandle {
 			id: handle
-			implicitWidth: thickness
-			pressed: scrollBar.pressed
+			anchors.right: parent.right
+			width: thickness
+			height: scrollScrubber.thumbHeight
+			y: scrollScrubber.activeFraction * scrollScrubber.maxThumbY
+			pressed: scrollScrubber.pressed
 			opacity: 0
 
 			Behavior on color { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
 
 			states: State {
 				name: "shown"
-				when: (scrollBar.active || scrollActivity.running) && scrollBar.size < 1
+				when: scrollScrubber.active && scrollScrubber.scrollable
 				PropertyChanges { handle.opacity: 1 }
 			}
 			transitions: [
@@ -757,6 +861,27 @@ ListView {
 					}
 				}
 			]
+		}
+
+		Rectangle {
+			id: scrubTip
+			visible: scrollScrubber.pressed && scrollScrubber.totalMsgs > 0
+			anchors { right: handle.left; rightMargin: 8 }
+			y: Math.max(4, Math.min(scrollScrubber.height - height - 4, handle.y + (handle.height - height) / 2))
+			width: scrubTipLabel.implicitWidth + 16
+			height: scrubTipLabel.implicitHeight + 8
+			radius: Theme.radiusSmall
+			color: Theme.surface
+			border.color: Theme.border
+
+			Text {
+				id: scrubTipLabel
+				textFormat: Text.PlainText
+				anchors.centerIn: parent
+				text: qsTr("%1 / %2").arg(scrollScrubber.scrubTargetSeq).arg(scrollScrubber.totalMsgs)
+				color: Theme.text
+				font { family: Theme.monoFamily; pixelSize: Theme.smallFontSize }
+			}
 		}
 	}
 
@@ -852,9 +977,8 @@ ListView {
 		following = false
 	}
 	onMovementEnded: {
-		if (!mutatingWindow)
-			following = atYEnd
-		flushVisibleRangeReport()
+		if (!trimmingWindow)
+			following = !hasNewer && atYEnd
 	}
 
 	onFollowingChanged: {
@@ -866,9 +990,10 @@ ListView {
 		}
 		stopWheel()
 		stopCoast()
+		updateBottomVisibleSeq()
 	}
 	FrameAnimation {
-		running: view.following && !view.scrollArrived(view.followTarget)
+		running: view.following && !view.hasNewer && !view.scrollArrived(view.followTarget)
 		onTriggered: view.scrollStep(view.followTarget, frameTime)
 	}
 
@@ -885,6 +1010,5 @@ ListView {
 		DelegateChoice { roleValue: "tool"; ToolBlock {} }
 		DelegateChoice { roleValue: "error"; ErrorBlock {} }
 		DelegateChoice { roleValue: "meta"; MetaBlock {} }
-		DelegateChoice { roleValue: "skeleton"; SkeletonBlock {} }
 	}
 }

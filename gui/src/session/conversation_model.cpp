@@ -2,12 +2,11 @@
 #include "session/conversation_model.h"
 
 #include "session/markdown_text.h"
-#include "session/layout_estimator.h"
 
 #include <QDateTime>
 
 #include <algorithm>
-
+#include <limits>
 #include <utility>
 
 using namespace Qt::StringLiterals;
@@ -74,10 +73,6 @@ QList<int> changedRoles(const Block& before, const Block& after)
 		{Role::ExpandedRole, before.kind != after.kind || before.sourceKind != after.sourceKind
 			|| (before.kind == Block::Kind::Reasoning && before.streaming != after.streaming)},
 		{Role::SeqRole, before.seq != after.seq},
-		{Role::EstimatedHeightRole, before.kind == Block::Kind::Skeleton || after.kind == Block::Kind::Skeleton},
-		{Role::SkeletonPartsRole, before.skeletonMeta != after.skeletonMeta},
-		{Role::MessageRoleRole, before.skeletonMeta != after.skeletonMeta},
-		{Role::HasErrorRole, before.skeletonMeta != after.skeletonMeta},
 	};
 	QList<int> roles;
 	for(const auto& [role, differs] : differences)
@@ -89,11 +84,11 @@ QList<int> changedRoles(const Block& before, const Block& after)
 	}
 	return roles;
 }
+
 QVariantMap previewToVariant(const proto::EditPreview& preview)
 {
 	return {{u"diff"_s, preview.diff}, {u"added"_s, preview.added}, {u"removed"_s, preview.removed}, {u"truncated"_s, preview.truncated}};
 }
-
 
 QVariantList imagesToVariant(const QList<Block::ImageRef>& images)
 {
@@ -189,7 +184,6 @@ bool ConversationModel::isExpandedByDefault(const Block& block) const
 	case Block::Kind::Error:
 	case Block::Kind::Image:
 	case Block::Kind::Meta:
-	case Block::Kind::Skeleton:
 		return false;
 	}
 	Q_UNREACHABLE_RETURN(false);
@@ -256,10 +250,6 @@ QVariant ConversationModel::data(const QModelIndex& index, int role) const
 	case SenderRole:
 		return block.sender;
 	case OpensTurnRole:
-		if(block.kind == Block::Kind::Skeleton && block.skeletonMeta)
-		{
-			return index.row() > 0 && block.skeletonMeta->role == proto::Role::User && isTurnSourceKindName(block.skeletonMeta->sourceKind);
-		}
 		return index.row() > 0 && opensTurn(block);
 	case TimeRole:
 		return block.time;
@@ -319,18 +309,6 @@ QVariant ConversationModel::data(const QModelIndex& index, int role) const
 		return m_shownAll.contains({block.messageId, block.partIndex});
 	case SeqRole:
 		return static_cast<qulonglong>(block.seq);
-	case EstimatedHeightRole:
-		return estimatedHeightFor(block);
-	case SkeletonPartsRole:
-		return block.skeletonMeta ? LayoutEstimator::skeletonParts(*block.skeletonMeta) : QVariantList{};
-	case MessageRoleRole:
-		if(block.skeletonMeta)
-		{
-			return block.skeletonMeta->role == proto::Role::User ? u"user"_s : u"assistant"_s;
-		}
-		return QString();
-	case HasErrorRole:
-		return block.skeletonMeta ? block.skeletonMeta->hasError : false;
 	default:
 		return {};
 	}
@@ -425,113 +403,48 @@ QHash<int, QByteArray> ConversationModel::roleNames() const
 		{ExpandedRole, "expanded"},
 		{ShowAllRole, "showAll"},
 		{SeqRole, "seq"},
-		{EstimatedHeightRole, "estimatedHeight"},
-		{SkeletonPartsRole, "skeletonParts"},
-		{MessageRoleRole, "messageRole"},
-		{HasErrorRole, "hasError"},
 	};
 }
-ConversationModel::Built ConversationModel::buildNodes(const QList<proto::Message>& messages,
-                                                             quint64 totalMessages,
-                                                             quint64 startSeq,
-                                                             const QList<proto::MessageLayoutMeta>& layoutMetas)
+
+ConversationModel::Built ConversationModel::buildNodes(const QList<proto::Message>& messages, quint64 startSeq)
 {
 	Built built;
-	if(totalMessages == 0 && layoutMetas.isEmpty())
+	built.nodes.reserve(messages.size());
+	for(qsizetype i = 0; i < messages.size(); ++i)
 	{
-		for(qsizetype i = 0; i < messages.size(); ++i)
+		MessageNode node = makeNode(messages.at(i));
+		QList<Block> rows = buildRows(node);
+		const quint64 seq = startSeq + static_cast<quint64>(i);
+		for(Block& b : rows)
 		{
-			MessageNode node = makeNode(messages.at(i));
-			QList<Block> rows = buildRows(node);
-			for(Block& b : rows)
-			{
-				b.seq = static_cast<quint64>(i);
-			}
-			built.rows += rows;
-			built.nodes.append(std::move(node));
+			b.seq = seq;
 		}
-		return built;
-	}
-
-	const quint64 total = std::max<quint64>(totalMessages, startSeq + static_cast<quint64>(messages.size()));
-	QHash<quint64, proto::MessageLayoutMeta> metaBySeq;
-	metaBySeq.reserve(layoutMetas.size());
-	for(const proto::MessageLayoutMeta& meta : layoutMetas)
-	{
-		metaBySeq.insert(meta.seq, meta);
-	}
-
-	constexpr quint64 MaxPreallocNodes = 10000;
-	built.nodes.reserve(static_cast<qsizetype>(std::min(total, MaxPreallocNodes)));
-	for(quint64 seq = 0; seq < total; ++seq)
-	{
-		if(seq >= startSeq && seq < startSeq + static_cast<quint64>(messages.size()))
-		{
-			const proto::Message& msg = messages.at(static_cast<qsizetype>(seq - startSeq));
-			MessageNode node = makeNode(msg);
-			if(auto it = metaBySeq.constFind(seq); it != metaBySeq.constEnd())
-			{
-				node.layoutMeta = *it;
-			}
-			else
-			{
-				node.layoutMeta = LayoutEstimator::computeMeta(seq, msg);
-			}
-			QList<Block> rows = buildRows(node);
-			for(Block& b : rows)
-			{
-				b.seq = seq;
-			}
-			built.rows += rows;
-			built.nodes.append(std::move(node));
-		}
-		else
-		{
-			proto::MessageLayoutMeta meta = metaBySeq.value(seq, proto::MessageLayoutMeta{
-				.seq = seq,
-				.id = u"placeholder-%1"_s.arg(seq),
-				.role = proto::Role::Assistant,
-				.sourceKind = {},
-				.hasError = false,
-				.parts = {},
-			});
-			MessageNode node = makePlaceholderNode(std::move(meta));
-			Block skel;
-			skel.kind = Block::Kind::Skeleton;
-			skel.messageId = node.header.id;
-			skel.partIndex = -1;
-			skel.seq = seq;
-			skel.sourceKind = node.layoutMeta ? sourceKindFromName(node.layoutMeta->sourceKind) : std::nullopt;
-			skel.skeletonMeta = node.layoutMeta;
-			node.ownRows = 1;
-			built.rows.append(std::move(skel));
-			built.nodes.append(std::move(node));
-		}
+		built.rows += rows;
+		built.nodes.append(std::move(node));
 	}
 	return built;
 }
 
-void ConversationModel::reset(const QList<proto::Message>& messages,
-                              quint64 totalMessages,
-                              quint64 startSeq,
-                              const QList<proto::MessageLayoutMeta>& layoutMetas)
+void ConversationModel::reset(const QList<proto::Message>& messages, quint64 totalMessages, quint64 startSeq)
 {
-	auto [nodes, rows] = buildNodes(messages, totalMessages, startSeq, layoutMetas);
+	auto [nodes, rows] = buildNodes(messages, startSeq);
+	const quint64 nextTotal = std::max<quint64>(totalMessages, startSeq + static_cast<quint64>(messages.size()));
 
 	beginResetModel();
+	m_loadedStart = startSeq;
+	m_totalMessages = nextTotal;
 	m_messages = std::move(nodes);
 	m_rows = std::move(rows);
 	m_permissionPreviews.clear();
 	endResetModel();
 	refreshDerivedState();
+	emit windowChanged();
 }
 
-void ConversationModel::replaceHistory(const QList<proto::Message>& messages,
-                                       quint64 totalMessages,
-                                       quint64 startSeq,
-                                       const QList<proto::MessageLayoutMeta>& layoutMetas)
+void ConversationModel::replaceHistory(const QList<proto::Message>& messages, quint64 totalMessages, quint64 startSeq)
 {
-	auto [nodes, rows] = buildNodes(messages, totalMessages, startSeq, layoutMetas);
+	auto [nodes, rows] = buildNodes(messages, startSeq);
+	const quint64 nextTotal = std::max<quint64>(totalMessages, startSeq + static_cast<quint64>(messages.size()));
 
 	const qsizetype comparable = std::min(m_rows.size(), rows.size());
 	qsizetype kept = 0;
@@ -543,12 +456,16 @@ void ConversationModel::replaceHistory(const QList<proto::Message>& messages,
 	if(kept < m_rows.size())
 	{
 		beginRemoveRows({}, static_cast<int>(kept), static_cast<int>(m_rows.size()) - 1);
+		m_loadedStart = startSeq;
+		m_totalMessages = nextTotal;
 		m_messages = nodes;
 		m_rows.remove(kept, m_rows.size() - kept);
 		endRemoveRows();
 	}
 	else
 	{
+		m_loadedStart = startSeq;
+		m_totalMessages = nextTotal;
 		m_messages = nodes;
 	}
 
@@ -559,29 +476,284 @@ void ConversationModel::replaceHistory(const QList<proto::Message>& messages,
 		endInsertRows();
 	}
 	refreshDerivedState();
+	emit windowChanged();
 }
-void ConversationModel::prependMessages(const QList<proto::Message>& older)
+
+QStringList ConversationModel::prependMessages(const QList<proto::Message>& older)
 {
-	auto [nodes, rows] = buildNodes(older);
-	if(rows.isEmpty())
+	const quint64 olderCount = static_cast<quint64>(older.size());
+	const quint64 startSeq = m_loadedStart >= olderCount ? m_loadedStart - olderCount : 0;
+	return prependPage(older, startSeq);
+}
+
+QStringList ConversationModel::prependPage(const QList<proto::Message>& older, quint64 startSeq)
+{
+	if(older.isEmpty())
 	{
-		m_messages = nodes + m_messages;
-		refreshDerivedState();
-		return;
+		return {};
 	}
 
+	const quint64 oldStart = m_loadedStart;
+	auto [nodes, rows] = buildNodes(older, startSeq);
 	const qsizetype added = rows.size();
 	const bool hadRows = !m_rows.isEmpty();
-	beginInsertRows({}, 0, static_cast<int>(added) - 1);
-	m_messages = nodes + m_messages;
-	m_rows = rows + m_rows;
-	endInsertRows();
 
-	if(hadRows)
+	if(added > 0)
+	{
+		beginInsertRows({}, 0, static_cast<int>(added) - 1);
+	}
+	m_loadedStart = startSeq;
+	m_messages = nodes + m_messages;
+	m_totalMessages = std::max<quint64>(m_totalMessages, loadedEnd());
+	if(added > 0)
+	{
+		m_rows = rows + m_rows;
+		endInsertRows();
+	}
+
+	if(oldStart != startSeq + static_cast<quint64>(older.size()))
+	{
+		updateRowSeqs(nodes.size());
+	}
+	if(hadRows && added > 0)
 	{
 		notifyOpensTurn(added); // the former first row now has something above it
 	}
 	refreshDerivedState();
+	const QStringList evicted = trimTailExcess();
+	emit windowChanged();
+	return evicted;
+}
+
+QStringList ConversationModel::appendPage(const QList<proto::Message>& newer, quint64 startSeq)
+{
+	const quint64 currentEnd = loadedEnd();
+	qsizetype skip = 0;
+	if(startSeq < currentEnd)
+	{
+		skip = std::min<qsizetype>(newer.size(), static_cast<qsizetype>(currentEnd - startSeq));
+	}
+	const QList<proto::Message> slice = skip > 0 ? newer.mid(skip) : newer;
+	if(slice.isEmpty())
+	{
+		return {};
+	}
+
+	const quint64 appendStart = startSeq + static_cast<quint64>(skip);
+	auto [nodes, rows] = buildNodes(slice, appendStart);
+	const qsizetype first = m_rows.size();
+	const bool hadRows = !m_rows.isEmpty();
+	if(!rows.isEmpty())
+	{
+		beginInsertRows({}, static_cast<int>(first), static_cast<int>(first + rows.size()) - 1);
+	}
+	m_messages += nodes;
+	m_totalMessages = std::max<quint64>(m_totalMessages, loadedEnd());
+	if(!rows.isEmpty())
+	{
+		m_rows += rows;
+		endInsertRows();
+		if(hadRows)
+		{
+			notifyOpensTurn(first);
+		}
+	}
+	refreshDerivedState();
+	const QStringList evicted = trimHeadExcess();
+	emit windowChanged();
+	return evicted;
+}
+
+QStringList ConversationModel::trimToTail(qsizetype keepCount)
+{
+	if(isWindowUnlimited() || keepCount < 0 || m_messages.size() <= keepCount)
+	{
+		return {};
+	}
+	const QStringList evicted = trimHeadCount(m_messages.size() - keepCount);
+	if(!evicted.isEmpty())
+	{
+		emit windowChanged();
+	}
+	return evicted;
+}
+
+QStringList ConversationModel::trimHeadCount(qsizetype maxTrim)
+{
+	if(maxTrim <= 0 || m_messages.isEmpty())
+	{
+		return {};
+	}
+	qsizetype evictCount = 0;
+	qsizetype removedRows = 0;
+	QStringList evictedIds;
+	const qsizetype limit = std::min(maxTrim, m_messages.size());
+	while(evictCount < limit && isEnded(m_messages.at(evictCount).header))
+	{
+		evictedIds.append(m_messages.at(evictCount).header.id);
+		removedRows += m_messages.at(evictCount).rows();
+		++evictCount;
+	}
+	if(evictCount == 0)
+	{
+		return {};
+	}
+
+	emit aboutToTrimHead();
+	if(removedRows > 0)
+	{
+		beginRemoveRows({}, 0, static_cast<int>(removedRows) - 1);
+	}
+	m_messages.remove(0, evictCount);
+	m_loadedStart += static_cast<quint64>(evictCount);
+	if(removedRows > 0)
+	{
+		m_rows.remove(0, removedRows);
+		endRemoveRows();
+	}
+	if(!m_rows.isEmpty() && removedRows > 0)
+	{
+		notifyOpensTurn(0);
+	}
+	refreshDerivedState();
+	emit trimmedHead(static_cast<int>(removedRows));
+	emit messagesEvicted(evictedIds);
+	return evictedIds;
+}
+
+QStringList ConversationModel::trimHeadExcess()
+{
+	const qsizetype limit = maxResident();
+	if(limit <= 0 || m_messages.size() <= limit)
+	{
+		return {};
+	}
+	return trimHeadCount(m_messages.size() - limit);
+}
+
+QStringList ConversationModel::trimTailExcess()
+{
+	const qsizetype limit = maxResident();
+	if(limit <= 0 || m_messages.size() <= limit)
+	{
+		return {};
+	}
+	const qsizetype excess = m_messages.size() - limit;
+	qsizetype evictCount = 0;
+	qsizetype removedRows = 0;
+	QStringList evictedIds;
+	while(evictCount < excess && evictCount < m_messages.size())
+	{
+		const qsizetype idx = m_messages.size() - 1 - evictCount;
+		if(!isEnded(m_messages.at(idx).header))
+		{
+			break;
+		}
+		evictedIds.append(m_messages.at(idx).header.id);
+		removedRows += m_messages.at(idx).rows();
+		++evictCount;
+	}
+	if(evictCount == 0)
+	{
+		return {};
+	}
+
+	emit aboutToTrimTail();
+	const qsizetype firstRow = m_rows.size() - removedRows;
+	if(removedRows > 0)
+	{
+		beginRemoveRows({}, static_cast<int>(firstRow), static_cast<int>(m_rows.size()) - 1);
+	}
+	m_messages.remove(m_messages.size() - evictCount, evictCount);
+	if(removedRows > 0)
+	{
+		m_rows.remove(firstRow, removedRows);
+		endRemoveRows();
+	}
+	refreshDerivedState();
+	emit trimmedTail();
+	emit messagesEvicted(evictedIds);
+	return evictedIds;
+}
+
+void ConversationModel::updateRowSeqs(qsizetype fromMessageIndex)
+{
+	if(fromMessageIndex >= m_messages.size())
+	{
+		return;
+	}
+	qsizetype row = firstRowOf(fromMessageIndex);
+	const qsizetype firstChangedRow = row;
+	qsizetype lastChangedRow = -1;
+	for(qsizetype i = fromMessageIndex; i < m_messages.size(); ++i)
+	{
+		const quint64 seq = m_loadedStart + static_cast<quint64>(i);
+		for(qsizetype n = m_messages.at(i).rows(); n > 0; --n, ++row)
+		{
+			if(m_rows[row].seq != seq)
+			{
+				m_rows[row].seq = seq;
+				lastChangedRow = row;
+			}
+		}
+	}
+	if(lastChangedRow >= firstChangedRow)
+	{
+		emit dataChanged(index(static_cast<int>(firstChangedRow)), index(static_cast<int>(lastChangedRow)), {SeqRole});
+	}
+}
+
+void ConversationModel::setMessageWindowSize(qsizetype size)
+{
+	m_windowSize = std::max<qsizetype>(0, size);
+}
+
+qsizetype ConversationModel::pageSize() const
+{
+	if(m_windowSize == 0)
+	{
+		return UnlimitedPageSize;
+	}
+	return std::min<qsizetype>(m_windowSize, MaxServerPageSize);
+}
+
+qsizetype ConversationModel::maxResident() const
+{
+	if(m_windowSize == 0)
+	{
+		return 0;
+	}
+	if(m_windowSize > std::numeric_limits<qsizetype>::max() / 2)
+	{
+		return std::numeric_limits<qsizetype>::max();
+	}
+	return m_windowSize * 2;
+}
+
+void ConversationModel::noteExternalMessageAdded()
+{
+	++m_totalMessages;
+	emit windowChanged();
+}
+
+void ConversationModel::noteExternalMessageRemoved()
+{
+	const quint64 end = loadedEnd();
+	if(m_totalMessages > end)
+	{
+		m_totalMessages = std::max<quint64>(end, m_totalMessages - 1);
+		emit windowChanged();
+	}
+}
+
+void ConversationModel::clampTotalToLoadedEnd()
+{
+	const quint64 end = loadedEnd();
+	if(m_totalMessages != end)
+	{
+		m_totalMessages = end;
+		emit windowChanged();
+	}
 }
 
 void ConversationModel::setMessage(const proto::Message& message)
@@ -596,14 +768,18 @@ void ConversationModel::setMessage(const proto::Message& message)
 	MessageNode node = makeNode(message);
 	const QList<Block> rows = buildRows(node);
 	const qsizetype first = m_rows.size();
+	const quint64 seq = loadedEnd();
 	if(rows.isEmpty())
 	{
 		m_messages.append(std::move(node));
+		m_totalMessages = std::max<quint64>(m_totalMessages, loadedEnd());
+		trimHeadExcess();
+		emit windowChanged();
 		return;
 	}
 	beginInsertRows({}, static_cast<int>(first), static_cast<int>(first + rows.size()) - 1);
-	const quint64 seq = static_cast<quint64>(m_messages.size());
 	m_messages.append(std::move(node));
+	m_totalMessages = std::max<quint64>(m_totalMessages, loadedEnd());
 	QList<Block> tagged = rows;
 	for(Block& b : tagged)
 	{
@@ -612,15 +788,17 @@ void ConversationModel::setMessage(const proto::Message& message)
 	m_rows += tagged;
 	endInsertRows();
 	refreshDerivedState();
+	trimHeadExcess();
+	emit windowChanged();
 }
+
 bool ConversationModel::setPart(const QString& messageId, qsizetype index, const proto::Part& part)
 {
 	const qsizetype messageIndex = indexOf(messageId);
-	if(messageIndex < 0 || !m_messages.at(messageIndex).materialized)
+	if(messageIndex < 0)
 	{
 		return false;
 	}
-	m_messages[messageIndex].layoutMeta.reset();
 	// A gap in the indexes should not happen; appending keeps the order.
 	QList<PartNode>& parts = m_messages[messageIndex].parts;
 	const qsizetype partIndex = std::min(index, parts.size());
@@ -639,11 +817,10 @@ bool ConversationModel::setPart(const QString& messageId, qsizetype index, const
 bool ConversationModel::appendDelta(const QString& messageId, qsizetype index, const proto::Delta& delta)
 {
 	const qsizetype messageIndex = indexOf(messageId);
-	if(messageIndex < 0 || !m_messages.at(messageIndex).materialized)
+	if(messageIndex < 0)
 	{
 		return false;
 	}
-	m_messages[messageIndex].layoutMeta.reset();
 	QList<PartNode>& parts = m_messages[messageIndex].parts;
 	while(parts.size() < index)
 	{
@@ -702,19 +879,32 @@ void ConversationModel::removeMessage(const QString& messageId)
 	if(count == 0)
 	{
 		m_messages.remove(messageIndex);
+		if(m_totalMessages > 0)
+		{
+			m_totalMessages = std::max<quint64>(loadedEnd(), m_totalMessages - 1);
+		}
+		updateRowSeqs(messageIndex);
+		emit windowChanged();
 		return;
 	}
 	beginRemoveRows({}, static_cast<int>(first), static_cast<int>(first + count) - 1);
 	m_messages.remove(messageIndex);
+	if(m_totalMessages > 0)
+	{
+		m_totalMessages = std::max<quint64>(loadedEnd(), m_totalMessages - 1);
+	}
 	m_rows.remove(first, count);
 	endRemoveRows();
 
+	updateRowSeqs(messageIndex);
 	if(first == 0 && !m_rows.isEmpty())
 	{
 		notifyOpensTurn(0);
 	}
 	refreshDerivedState();
+	emit windowChanged();
 }
+
 void ConversationModel::setPendingPermissions(const QList<proto::PermissionRequest>& requests)
 {
 	m_permissionPreviews.clear();
@@ -768,11 +958,10 @@ void ConversationModel::resolvePermission(const QString& callId)
 	}
 }
 
-
 std::optional<QString> ConversationModel::partText(const QString& messageId, qsizetype index) const
 {
 	const qsizetype messageIndex = indexOf(messageId);
-	if(messageIndex < 0 || !m_messages.at(messageIndex).materialized || index >= m_messages.at(messageIndex).parts.size())
+	if(messageIndex < 0 || index >= m_messages.at(messageIndex).parts.size())
 	{
 		return std::nullopt;
 	}
@@ -791,12 +980,13 @@ std::optional<QString> ConversationModel::partText(const QString& messageId, qsi
 qsizetype ConversationModel::partCount(const QString& messageId) const
 {
 	const qsizetype messageIndex = indexOf(messageId);
-	if(messageIndex < 0 || !m_messages.at(messageIndex).materialized)
+	if(messageIndex < 0)
 	{
 		return -1;
 	}
 	return m_messages.at(messageIndex).parts.size();
 }
+
 std::optional<QString> ConversationModel::messageText(const QString& messageId) const
 {
 	const qsizetype messageIndex = indexOf(messageId);
@@ -885,12 +1075,9 @@ void ConversationModel::setDefaultExpansion(bool reasoning, bool tools)
 		{
 			emitRoleChanged(row, ExpandedRole);
 		}
-		else if(block.kind == Block::Kind::Skeleton)
-		{
-			emitRoleChanged(row, EstimatedHeightRole);
-		}
 	}
 }
+
 void ConversationModel::toggleExpanded(int row)
 {
 	if(row < 0 || row >= m_rows.size())
@@ -930,9 +1117,7 @@ void ConversationModel::refreshContext()
 	for(qsizetype i = 0; i < m_messages.size(); ++i)
 	{
 		const MessageNode& node = m_messages.at(i);
-		const bool isCompaction = node.materialized
-			? (node.header.role == proto::Role::User && node.header.source.kind == proto::MessageSource::Kind::Compaction)
-			: (node.layoutMeta && node.layoutMeta->role == proto::Role::User && node.layoutMeta->sourceKind == "compaction"_L1);
+		const bool isCompaction = node.header.role == proto::Role::User && node.header.source.kind == proto::MessageSource::Kind::Compaction;
 		if(isCompaction)
 		{
 			lastCompaction = i;
@@ -942,7 +1127,7 @@ void ConversationModel::refreshContext()
 	for(qsizetype i = 0; i < m_messages.size(); ++i)
 	{
 		const bool stale = i < lastCompaction;
-		const bool contextStart = i == lastCompaction && i > 0;
+		const bool contextStart = i == lastCompaction && (i > 0 || m_loadedStart > 0);
 		for(qsizetype n = m_messages.at(i).rows(); n > 0; --n, ++row)
 		{
 			Block& block = m_rows[row];
@@ -970,7 +1155,6 @@ void ConversationModel::refreshContext()
 ConversationModel::MessageNode ConversationModel::makeNode(proto::Message message)
 {
 	MessageNode node;
-	node.materialized = true;
 	for(proto::Part& part : message.parts)
 	{
 		node.parts.append({.part = std::move(part)});
@@ -980,111 +1164,22 @@ ConversationModel::MessageNode ConversationModel::makeNode(proto::Message messag
 	return node;
 }
 
-ConversationModel::MessageNode ConversationModel::makePlaceholderNode(proto::MessageLayoutMeta meta)
-{
-	MessageNode node;
-	node.materialized = false;
-	node.header.id = meta.id;
-	node.header.role = meta.role;
-	if(const auto sk = sourceKindFromName(meta.sourceKind))
-	{
-		node.header.source.kind = *sk;
-	}
-	node.header.timeEnd = 0;
-	node.layoutMeta = std::move(meta);
-	node.ownRows = 1;
-	return node;
-}
-
-Block ConversationModel::makeSkeletonBlock(const proto::MessageLayoutMeta& meta) const
-{
-	Block block;
-	block.kind = Block::Kind::Skeleton;
-	block.messageId = meta.id;
-	block.partIndex = -1;
-	block.seq = meta.seq;
-	block.sourceKind = sourceKindFromName(meta.sourceKind);
-	block.skeletonMeta = meta;
-	return block;
-}
-
-proto::Message ConversationModel::materializeHeaderAndParts(const MessageNode& node)
-{
-	proto::Message msg = node.header;
-	msg.parts.reserve(node.parts.size());
-	for(const PartNode& p : node.parts)
-	{
-		msg.parts.append(p.part);
-	}
-	return msg;
-}
-
-double ConversationModel::estimatedHeightFor(const Block& block) const
-{
-	if(block.kind != Block::Kind::Skeleton || !block.skeletonMeta)
-	{
-		return 0.0;
-	}
-	return LayoutEstimator::estimateMessageHeight(*block.skeletonMeta, m_columnWidth, m_reasoningExpanded, m_toolsExpanded);
-}
-
-void ConversationModel::setColumnWidth(double width)
-{
-	if(width <= 0.0 || qAbs(width - m_columnWidth) < 0.5)
-	{
-		return;
-	}
-	m_columnWidth = width;
-	emitSkeletonHeightsChanged();
-}
-
-void ConversationModel::emitSkeletonHeightsChanged()
-{
-	int first = -1;
-	int last = -1;
-	for(qsizetype i = 0; i < m_rows.size(); ++i)
-	{
-		if(m_rows.at(i).kind == Block::Kind::Skeleton)
-		{
-			if(first < 0)
-			{
-				first = static_cast<int>(i);
-			}
-			last = static_cast<int>(i);
-		}
-	}
-	if(first >= 0)
-	{
-		emit dataChanged(index(first), index(last), {EstimatedHeightRole});
-	}
-}
-
-bool ConversationModel::hasPlaceholders() const
-{
-	return std::ranges::any_of(m_messages, [](const MessageNode& n) { return !n.materialized; });
-}
-
-qsizetype ConversationModel::residentCount() const
-{
-	return std::ranges::count_if(m_messages, [](const MessageNode& n) { return n.materialized; });
-}
-
 int ConversationModel::firstRowForSeq(quint64 seq) const
 {
-	if(seq >= static_cast<quint64>(m_messages.size()))
+	if(seq < m_loadedStart || seq >= loadedEnd())
 	{
 		return -1;
 	}
-	return static_cast<int>(firstRowOf(static_cast<qsizetype>(seq)));
+	return static_cast<int>(firstRowOf(static_cast<qsizetype>(seq - m_loadedStart)));
 }
 
 int ConversationModel::rowCountForSeq(quint64 seq) const
 {
-	if(seq >= static_cast<quint64>(m_messages.size()))
+	if(seq < m_loadedStart || seq >= loadedEnd())
 	{
 		return 0;
 	}
-	return static_cast<int>(m_messages.at(static_cast<qsizetype>(seq)).rows());
+	return static_cast<int>(m_messages.at(static_cast<qsizetype>(seq - m_loadedStart)).rows());
 }
 
 int ConversationModel::seqForRow(int row) const
@@ -1099,281 +1194,12 @@ int ConversationModel::seqForRow(int row) const
 		cursor += m_messages.at(i).rows();
 		if(row < cursor)
 		{
-			return static_cast<int>(i);
+			return static_cast<int>(m_loadedStart + static_cast<quint64>(i));
 		}
 	}
 	return -1;
 }
 
-std::optional<std::pair<quint64, quint64>> ConversationModel::missingRangeAround(quint64 visibleStart,
-                                                                                 quint64 visibleEnd,
-                                                                                 qsizetype limit) const
-{
-	if(m_messages.isEmpty() || limit <= 0)
-	{
-		return std::nullopt;
-	}
-	const qsizetype total = m_messages.size();
-	const qsizetype vStart = std::clamp<qsizetype>(static_cast<qsizetype>(visibleStart), 0, total - 1);
-	const qsizetype vEnd = std::clamp<qsizetype>(static_cast<qsizetype>(visibleEnd), vStart, total - 1);
-	constexpr qsizetype Lookahead = 20;
-	const qsizetype scanStart = std::max<qsizetype>(0, vStart - Lookahead);
-	const qsizetype scanEnd = std::min<qsizetype>(total - 1, vEnd + Lookahead);
-
-	qsizetype firstMissing = -1;
-	qsizetype lastMissing = -1;
-	for(qsizetype i = scanStart; i <= scanEnd; ++i)
-	{
-		if(!m_messages.at(i).materialized)
-		{
-			if(firstMissing < 0)
-			{
-				firstMissing = i;
-			}
-			lastMissing = i;
-		}
-	}
-	if(firstMissing < 0)
-	{
-		return std::nullopt;
-	}
-
-	const qsizetype center = (firstMissing + lastMissing) / 2;
-	qsizetype fetchStart = std::max<qsizetype>(0, center - limit / 2);
-	qsizetype fetchEnd = std::min<qsizetype>(total, fetchStart + limit);
-	if(fetchEnd - fetchStart < limit && fetchStart > 0)
-	{
-		fetchStart = std::max<qsizetype>(0, fetchEnd - limit);
-	}
-	if(firstMissing < fetchStart)
-	{
-		fetchStart = firstMissing;
-		fetchEnd = std::min<qsizetype>(total, fetchStart + limit);
-	}
-	else if(lastMissing >= fetchEnd)
-	{
-		fetchEnd = std::min<qsizetype>(total, lastMissing + 1);
-		fetchStart = std::max<qsizetype>(0, fetchEnd - limit);
-	}
-	while(fetchStart < fetchEnd && m_messages.at(fetchStart).materialized)
-	{
-		++fetchStart;
-	}
-	while(fetchEnd > fetchStart && m_messages.at(fetchEnd - 1).materialized)
-	{
-		--fetchEnd;
-	}
-	if(fetchStart >= fetchEnd)
-	{
-		return std::nullopt;
-	}
-	return std::pair<quint64, quint64>{static_cast<quint64>(fetchStart), static_cast<quint64>(fetchEnd)};
-}
-
-void ConversationModel::setMessageWindowSize(qsizetype size)
-{
-	m_windowSize = std::max<qsizetype>(0, size);
-}
-
-qsizetype ConversationModel::pageSize() const
-{
-	if(m_windowSize == 0)
-	{
-		return MaxServerPageSize;
-	}
-	return std::clamp<qsizetype>(m_windowSize / 2, std::min<qsizetype>(m_windowSize, 100), MaxServerPageSize);
-}
-
-std::optional<std::pair<quint64, quint64>> ConversationModel::newestMissingRange(qsizetype limit) const
-{
-	if(m_messages.isEmpty() || limit <= 0)
-	{
-		return std::nullopt;
-	}
-	qsizetype gapEnd = m_messages.size();
-	while(gapEnd > 0 && m_messages.at(gapEnd - 1).materialized)
-	{
-		--gapEnd;
-	}
-	if(gapEnd == 0)
-	{
-		return std::nullopt;
-	}
-	qsizetype gapStart = gapEnd;
-	while(gapStart > 0 && !m_messages.at(gapStart - 1).materialized)
-	{
-		--gapStart;
-	}
-	const qsizetype fetchStart = std::max<qsizetype>(gapStart, gapEnd - limit);
-	return std::pair<quint64, quint64>{static_cast<quint64>(fetchStart), static_cast<quint64>(gapEnd)};
-}
-
-void ConversationModel::materializeRange(quint64 startSeq, const QList<proto::Message>& messages)
-{
-	if(messages.isEmpty() || startSeq >= static_cast<quint64>(m_messages.size()))
-	{
-		return;
-	}
-	bool anyChanged = false;
-	qsizetype first = firstRowOf(static_cast<qsizetype>(startSeq));
-	for(qsizetype i = 0; i < messages.size(); ++i)
-	{
-		const qsizetype slot = static_cast<qsizetype>(startSeq) + i;
-		if(slot < 0 || slot >= m_messages.size())
-		{
-			break;
-		}
-		const proto::Message& incoming = messages.at(i);
-		if(m_messages.at(slot).materialized && m_messages.at(slot).header.id == incoming.id)
-		{
-			first += m_messages.at(slot).rows();
-			continue;
-		}
-		std::optional<proto::MessageLayoutMeta> cachedMeta = m_messages.at(slot).layoutMeta;
-		MessageNode node = makeNode(incoming);
-		node.layoutMeta = cachedMeta ? std::move(cachedMeta) : std::optional(LayoutEstimator::computeMeta(static_cast<quint64>(slot), incoming));
-		QList<Block> rows = buildRows(node);
-		for(Block& b : rows)
-		{
-			b.seq = static_cast<quint64>(slot);
-		}
-		const qsizetype oldRows = m_messages.at(slot).rows();
-		m_messages[slot] = std::move(node);
-		replaceRows(first, oldRows, rows);
-		if(slot + 1 < m_messages.size())
-		{
-			notifyOpensTurn(first + rows.size());
-		}
-		first += rows.size();
-		anyChanged = true;
-	}
-	if(anyChanged)
-	{
-		refreshDerivedState();
-	}
-}
-
-QStringList ConversationModel::evictSlots(const QList<qsizetype>& indices)
-{
-	QList<qsizetype> valid;
-	valid.reserve(indices.size());
-	for(const qsizetype slot : indices)
-	{
-		if(slot < 0 || slot >= m_messages.size())
-		{
-			continue;
-		}
-		const MessageNode& node = m_messages.at(slot);
-		if(!node.materialized || !isEnded(node.header))
-		{
-			continue;
-		}
-		valid.append(slot);
-	}
-	if(valid.isEmpty())
-	{
-		return {};
-	}
-	std::ranges::sort(valid, std::greater<>{});
-	const auto dup = std::ranges::unique(valid);
-	valid.erase(dup.begin(), dup.end());
-
-	emit aboutToEvict();
-	QStringList evictedIds;
-	evictedIds.reserve(valid.size());
-	for(const qsizetype slot : valid)
-	{
-		MessageNode& node = m_messages[slot];
-		if(!node.layoutMeta)
-		{
-			node.layoutMeta = LayoutEstimator::computeMeta(static_cast<quint64>(slot), materializeHeaderAndParts(node));
-		}
-		evictedIds.append(node.header.id);
-		const qsizetype first = firstRowOf(slot);
-		const qsizetype oldRows = node.rows();
-		const Block skeleton = makeSkeletonBlock(*node.layoutMeta);
-		node = makePlaceholderNode(*node.layoutMeta);
-		replaceRows(first, oldRows, {skeleton});
-		if(slot + 1 < m_messages.size())
-		{
-			notifyOpensTurn(first + 1);
-		}
-	}
-	refreshDerivedState();
-	emit evicted();
-	emit messagesEvicted(evictedIds);
-	return evictedIds;
-}
-
-QStringList ConversationModel::evictOutside(quint64 visibleStart, quint64 visibleEnd)
-{
-	if(m_windowSize == 0 || m_messages.isEmpty())
-	{
-		return {};
-	}
-	const qsizetype margin = evictMargin();
-	const qsizetype total = m_messages.size();
-	const qsizetype vStart = std::clamp<qsizetype>(static_cast<qsizetype>(visibleStart), 0, total - 1);
-	const qsizetype vEnd = std::clamp<qsizetype>(static_cast<qsizetype>(visibleEnd), vStart, total - 1);
-	const qsizetype keepStart = std::max<qsizetype>(0, vStart - margin);
-	const qsizetype keepEnd = std::min<qsizetype>(total - 1, vEnd + margin);
-
-	QList<qsizetype> toEvict;
-	QList<qsizetype> remaining;
-	for(qsizetype i = 0; i < total; ++i)
-	{
-		const MessageNode& node = m_messages.at(i);
-		if(!node.materialized || !isEnded(node.header))
-		{
-			continue;
-		}
-		if(i < keepStart || i > keepEnd)
-		{
-			toEvict.append(i);
-		}
-		else if(i < vStart || i > vEnd)
-		{
-			remaining.append(i);
-		}
-	}
-
-	const qsizetype residentAfterFirstPass = residentCount() - toEvict.size();
-	if(residentAfterFirstPass > m_windowSize && !remaining.isEmpty())
-	{
-		const qsizetype midpoint = (vStart + vEnd) / 2;
-		std::ranges::sort(remaining, [midpoint](qsizetype a, qsizetype b) { return std::abs(a - midpoint) > std::abs(b - midpoint); });
-		const qsizetype excess = std::min(residentAfterFirstPass - m_windowSize, remaining.size());
-		for(qsizetype i = 0; i < excess; ++i)
-		{
-			toEvict.append(remaining.at(i));
-		}
-	}
-	return evictSlots(toEvict);
-}
-
-QStringList ConversationModel::evictOldTail()
-{
-	return evictOldTail(tailKeepMessages());
-}
-
-QStringList ConversationModel::evictOldTail(qsizetype keepCount)
-{
-	if(m_windowSize == 0 || m_messages.size() <= keepCount)
-	{
-		return {};
-	}
-	const qsizetype cutoff = std::max<qsizetype>(0, m_messages.size() - keepCount);
-	QList<qsizetype> toEvict;
-	for(qsizetype i = 0; i < cutoff; ++i)
-	{
-		const MessageNode& node = m_messages.at(i);
-		if(node.materialized && isEnded(node.header))
-		{
-			toEvict.append(i);
-		}
-	}
-	return evictSlots(toEvict);
-}
 // Most updates are at the end of the conversation, so search from there.
 qsizetype ConversationModel::indexOf(const QString& messageId) const
 {
@@ -1442,7 +1268,12 @@ void ConversationModel::rebuildPart(qsizetype messageIndex, qsizetype partIndex)
 
 	part.streaming = isPartStreaming(node.header, part.part, partIndex == node.parts.size() - 1);
 	part.splitter = {};
-	const QList<Block> blocks = assistantPartBlocks(node.header, partIndex, part.part, part.streaming, part.splitter);
+	QList<Block> blocks = assistantPartBlocks(node.header, partIndex, part.part, part.streaming, part.splitter);
+	const quint64 seq = m_loadedStart + static_cast<quint64>(messageIndex);
+	for(Block& b : blocks)
+	{
+		b.seq = seq;
+	}
 	replaceRows(first, part.rows, blocks);
 	node.partRows += blocks.size() - part.rows;
 	part.rows = blocks.size();
@@ -1453,7 +1284,12 @@ void ConversationModel::rebuildOwnRows(qsizetype messageIndex)
 	MessageNode& node = m_messages[messageIndex];
 	const qsizetype first = firstRowOf(messageIndex) + node.partRows;
 
-	const QList<Block> rows = ownBlocks(node);
+	QList<Block> rows = ownBlocks(node);
+	const quint64 seq = m_loadedStart + static_cast<quint64>(messageIndex);
+	for(Block& b : rows)
+	{
+		b.seq = seq;
+	}
 	replaceRows(first, node.ownRows, rows);
 	node.ownRows = rows.size();
 }
@@ -1476,32 +1312,25 @@ void ConversationModel::refresh(qsizetype messageIndex)
 void ConversationModel::replaceMessage(qsizetype messageIndex, proto::Message message)
 {
 	const qsizetype first = firstRowOf(messageIndex);
-	const qsizetype oldRows = m_messages.at(messageIndex).rows();
-	const bool wasPlaceholder = !m_messages.at(messageIndex).materialized;
 	const qsizetype oldPartRows = m_messages.at(messageIndex).partRows;
 	const qsizetype oldOwnRows = m_messages.at(messageIndex).ownRows;
 
 	MessageNode node = makeNode(std::move(message));
 	QList<Block> rows = buildRows(node);
+	const quint64 seq = m_loadedStart + static_cast<quint64>(messageIndex);
 	for(Block& b : rows)
 	{
-		b.seq = static_cast<quint64>(messageIndex);
+		b.seq = seq;
 	}
 	// Parts and the rows after them are diffed apart, so a new part is inserted between them
 	// instead of turning the last row into something else.
 	const qsizetype partRows = node.partRows;
 	m_messages[messageIndex] = std::move(node);
-	if(wasPlaceholder)
-	{
-		replaceRows(first, oldRows, rows);
-	}
-	else
-	{
-		replaceRows(first, oldPartRows, rows.first(partRows));
-		replaceRows(first + partRows, oldOwnRows, rows.mid(partRows));
-	}
+	replaceRows(first, oldPartRows, rows.first(partRows));
+	replaceRows(first + partRows, oldOwnRows, rows.mid(partRows));
 	refreshDerivedState();
 }
+
 void ConversationModel::feedPart(qsizetype messageIndex, qsizetype partIndex, const QString& text)
 {
 	MessageNode& node = m_messages[messageIndex];
@@ -1510,6 +1339,11 @@ void ConversationModel::feedPart(qsizetype messageIndex, qsizetype partIndex, co
 
 	QList<Block> blocks = m_rows.mid(first, part.rows);
 	feedText(blocks, part.splitter, node.header, partIndex, text);
+	const quint64 seq = m_loadedStart + static_cast<quint64>(messageIndex);
+	for(Block& b : blocks)
+	{
+		b.seq = seq;
+	}
 	replaceRows(first, part.rows, blocks);
 	node.partRows += blocks.size() - part.rows;
 	part.rows = blocks.size();

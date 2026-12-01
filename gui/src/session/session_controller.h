@@ -7,8 +7,8 @@
 #include "session/conversation_model.h"
 
 #include <QCoroTask>
-#include <QTimer>
 #include <QObject>
+#include <QSet>
 
 #include <optional>
 
@@ -28,8 +28,13 @@ class SessionController : public QObject
 	Q_PROPERTY(bool turnInProgress READ isTurnInProgress NOTIFY turnInProgressChanged)
 	Q_PROPERTY(bool activelyWorking READ isActivelyWorking NOTIFY activelyWorkingChanged)
 	Q_PROPERTY(bool moreBefore READ hasMoreBefore NOTIFY moreBeforeChanged)
+	Q_PROPERTY(bool hasOlder READ hasMoreBefore NOTIFY windowChanged)
+	Q_PROPERTY(bool hasNewer READ hasNewer NOTIFY windowChanged)
 	Q_PROPERTY(bool loadingOlder READ isLoadingOlder NOTIFY loadingOlderChanged)
-	Q_PROPERTY(QString rangeError READ rangeError NOTIFY rangeErrorChanged)
+	Q_PROPERTY(bool loadingNewer READ isLoadingNewer NOTIFY loadingNewerChanged)
+	Q_PROPERTY(int totalMessages READ totalMessages NOTIFY windowChanged)
+	Q_PROPERTY(int loadedStart READ loadedStart NOTIFY windowChanged)
+	Q_PROPERTY(int loadedEnd READ loadedEnd NOTIFY windowChanged)
 	Q_PROPERTY(bool compactingActive READ isCompactingActive NOTIFY compactionStreamChanged)
 	Q_PROPERTY(QString compactingText READ compactingText NOTIFY compactionStreamChanged)
 	Q_PROPERTY(QString compactingReasoning READ compactingReasoning NOTIFY compactionStreamChanged)
@@ -83,20 +88,28 @@ public:
 	// Shows streamed text that is still waiting for its turn on screen.
 	void showPendingNow() { m_feed.flush(); }
 
-	// Older messages exist than the ones in the model.
-	bool hasMoreBefore() const { return m_moreBefore; }
+	// Older / newer messages exist outside the loaded sliding window.
+	bool hasMoreBefore() const { return m_moreBefore || m_model.loadedStart() > 0; }
+	bool hasNewer() const { return m_model.loadedEnd() < m_model.totalMessages(); }
 	bool isLoadingOlder() const { return m_loadingOlder; }
-	// Adds the page of messages before the oldest one. Does nothing when there are none or a page is on its way.
-	QCoro::Task<Result<void>> loadOlder();
+	bool isLoadingNewer() const { return m_loadingNewer; }
+	int totalMessages() const { return static_cast<int>(m_model.totalMessages()); }
+	int loadedStart() const { return static_cast<int>(m_model.loadedStart()); }
+	int loadedEnd() const { return static_cast<int>(m_model.loadedEnd()); }
 
-	const QString& rangeError() const { return m_rangeError; }
+	QCoro::Task<Result<void>> loadOlder();
+	QCoro::Task<Result<void>> loadNewer();
+	// Jumps to 1-based message `target1Based`. If in the window, requests scroll immediately;
+	// otherwise fetches a centered page around it and resets the window.
+	QCoro::Task<Result<void>> jumpToMessage(int target1Based);
+	// Jumps to the newest tail of the conversation.
+	QCoro::Task<Result<void>> jumpToLatest();
+
 	bool isCompactingActive() const { return m_compactingActive; }
 	const QString& compactingText() const { return m_compactingText; }
 	const QString& compactingReasoning() const { return m_compactingReasoning; }
 	const QString& compactingModel() const { return m_compactingModel; }
 	const QString& compactingNote() const { return m_compactingNote; }
-	void setVisibleSeqRange(quint64 startSeq, quint64 endSeq);
-	void retryRangeFetch();
 	void setFollowing(bool following);
 	void setMessageWindowSize(qsizetype size);
 	QCoro::Task<Result<proto::PromptResult>> send(QString text, QList<proto::ImageData> images = {});
@@ -139,13 +152,15 @@ signals:
 	void queueChanged();
 	void questionsChanged();
 	void moreBeforeChanged();
+	void windowChanged();
 	void loadingOlderChanged();
-	void aboutToMaterialize();
-	void materialized();
-	void aboutToEvict();
-	void evicted();
+	void loadingNewerChanged();
+	void aboutToTrimHead();
+	void trimmedHead(int removedRows);
+	void aboutToTrimTail();
+	void trimmedTail();
 	void messagesEvicted(const QStringList& messageIds);
-	void rangeErrorChanged();
+	void jumpScrollRequested(int seq);
 	void compactionStreamChanged();
 	// The backend reported a problem with the session (an Error event).
 	void errorReported(const QString& text);
@@ -157,19 +172,15 @@ private:
 	void adopt(const proto::SessionSnapshot& snapshot);
 	void onFrame(const proto::ServerFrame& frame);
 	void onEvent(const proto::SessionEvent& event);
-	QCoro::Task<> fetchRange(quint64 startSeq, quint64 endSeq, quint64 generation);
-	void startLoadAllPlaceholders();
-	QCoro::Task<> loadAllPlaceholders(quint64 generation);
-	void onRangeFetchTimeout();
-	void cancelPendingRangeFetch();
 	// Adds a question unless it is already asked.
 	void addQuestion(const proto::QuestionRequest& request);
 	void setInfo(const proto::SessionInfo& info);
 	void setQueued(QList<proto::Message> messages);
 	void setQuestions(QList<proto::QuestionRequest> questions);
 	void setMoreBefore(bool moreBefore);
+	void syncMoreBefore();
 	void setLoadingOlder(bool loading);
-	void setRangeError(const QString& error);
+	void setLoadingNewer(bool loading);
 	void applyCompactionStream(const proto::CompactionStreamEvent& event);
 	void clearCompactionStream();
 
@@ -183,19 +194,17 @@ private:
 	QList<proto::Message> m_queued;
 	QList<proto::QuestionRequest> m_questions;
 	bool m_moreBefore = false;
+	bool m_lastMoreBefore = false;
 	bool m_loadingOlder = false;
-	QString m_rangeError;
+	bool m_loadingNewer = false;
 	bool m_compactingActive = false;
 	QString m_compactingText;
 	QString m_compactingReasoning;
 	QString m_compactingModel;
 	QString m_compactingNote;
 	bool m_following = true;
-	QTimer m_rangeFetchTimer;
-	quint64 m_pendingFetchStart = 0;
-	quint64 m_pendingFetchEnd = 0;
-	quint64 m_rangeFetchGen = 0;
-	bool m_loadingAllPlaceholders = false;
+	quint64 m_pageGen = 0;
+	QSet<QString> m_offWindowMessageIds;
 };
 
 } // namespace refgui::session

@@ -10,10 +10,12 @@ Item {
 	enum ContextLevel { Normal, Recommend, Auto }
 
 	required property ChatSession session
+	property int currentSeq: 0
 
-	// The to-do popup was closed by Esc: the keyboard goes back to the pane.
+	// The to-do or position popup was closed by Esc: the keyboard goes back to the pane.
 	signal todoDismissed()
-
+	signal positionDismissed()
+	signal jumpRequested(int seq)
 	readonly property int lineHeight: 28
 	readonly property int itemSpacing: 8
 	readonly property int barWidth: 56
@@ -106,7 +108,7 @@ Item {
 		Item {
 			id: track
 			readonly property bool hasLeft: line.activity !== Activity.idle
-			readonly property bool hasRight: line.session.todoTotal > 0 || line.contextMax > 0
+			readonly property bool hasRight: line.session.todoTotal > 0 || line.session.totalMessages > 0 || line.contextMax > 0
 			readonly property real naturalWidth: leftRow.implicitWidth + (hasLeft && hasRight ? line.itemSpacing * 2 : 0) + trailing.implicitWidth
 			width: Math.max(flick.width, naturalWidth)
 			height: flick.height
@@ -233,6 +235,15 @@ Item {
 					maxWidth: Math.max(180, line.width / 2)
 					bounds: line
 					onDismissed: line.todoDismissed()
+				}
+
+				MessagePositionButton {
+					anchors.verticalCenter: parent.verticalCenter
+					session: line.session
+					currentSeq: line.currentSeq
+					bounds: line
+					onJumpRequested: seq => line.jumpRequested(seq)
+					onDismissed: line.positionDismissed()
 				}
 
 				Row {

@@ -339,8 +339,6 @@ QString kindName(Block::Kind kind)
 		return u"image"_s;
 	case Block::Kind::Meta:
 		return u"meta"_s;
-	case Block::Kind::Skeleton:
-		return u"skeleton"_s;
 	}
 	Q_UNREACHABLE_RETURN(QString());
 }

@@ -74,9 +74,13 @@ Item {
 		session: pane.session
 		permissionCount: pane.session.permissionCount
 		moreBefore: pane.session.moreBefore
+		hasNewer: pane.session.hasNewer
 		loadingOlder: pane.session.loadingOlder
+		loadingNewer: pane.session.loadingNewer
 		olderError: pane.session.olderError
+		newerError: pane.session.newerError
 		onLoadOlderRequested: pane.session.loadOlder()
+		onLoadNewerRequested: pane.session.loadNewer()
 		onImageClicked: image => {
 			const list = pane.session.allImages()
 			lightboxLoader.pendingSessionId = pane.session.sessionId
@@ -91,23 +95,6 @@ Item {
 		onUndoRequested: messageId => pane.session.undo(messageId)
 		onCopyRequested: messageId => pane.session.copyMessage(messageId)
 		onPermissionAnswered: (callId, allow, always) => pane.session.permissionReply(callId, allow, always)
-	}
-
-	Connections {
-		target: pane.session
-
-		function onAboutToMaterialize() {
-			chat.prepareMaterialize()
-		}
-		function onMaterialized() {
-			chat.finishMaterialize()
-		}
-		function onAboutToEvict() {
-			chat.prepareEvict()
-		}
-		function onEvicted() {
-			chat.finishEvict()
-		}
 	}
 
 	// Takes the keyboard from the input box once the keys may answer a permission request
@@ -134,10 +121,7 @@ Item {
 	// sessions, is the window's (Main).
 	StatusPill {
 		text: Workspace.connectionText === "" ? pane.session.statusText : ""
-		actionText: Workspace.connectionText === "" && pane.session.rangeError !== "" ? qsTr("Retry") : ""
-		onActionClicked: pane.session.retryRangeFetch()
 	}
-
 	Text {
 		textFormat: Text.PlainText
 		anchors.centerIn: chat
@@ -155,7 +139,7 @@ Item {
 	CircleButton {
 		id: jumpToEnd
 
-		readonly property bool shown: !chat.following
+		readonly property bool shown: !chat.following || pane.session.hasNewer
 		property bool alerting: false
 
 		// Stacked above the send button, on its center line.
@@ -172,7 +156,12 @@ Item {
 		}
 		Accessible.name: qsTr("Jump to latest")
 
-		onClicked: chat.glideToEnd()
+		onClicked: {
+			if (pane.session.hasNewer)
+				pane.session.jumpToLatest()
+			else
+				chat.glideToEnd()
+		}
 		onVisibleChanged: {
 			if (visible)
 				return
@@ -292,11 +281,22 @@ Item {
 	StatusLine {
 		id: statusLine
 		session: pane.session
+		currentSeq: chat.bottomVisibleSeq
 		anchors { horizontalCenter: parent.horizontalCenter; bottom: composerLoader.top }
 		width: chat.columnWidth
 		onTodoDismissed: pane.focusInput()
+		onPositionDismissed: pane.focusInput()
+		onJumpRequested: seq => {
+			if (seq >= pane.session.totalMessages) {
+				if (pane.session.hasNewer)
+					pane.session.jumpToLatest()
+				else
+					chat.glideToEnd()
+			} else {
+				pane.session.jumpToMessage(seq)
+			}
+		}
 	}
-
 	Loader {
 		id: composerLoader
 		objectName: "composerLoader"
@@ -308,7 +308,12 @@ Item {
 			width: composerLoader.width
 			session: pane.session
 			boxShown: pane.composerShown
-			onSubmitted: chat.following = true
+			onSubmitted: {
+				if (pane.session.hasNewer)
+					pane.session.jumpToLatest()
+				else
+					chat.following = true
+			}
 			// With a request pending, its keys come before the input box, wherever the caret is.
 			onKeyOffered: event => event.accepted = pane.keysEnabled && pane.session.answerKey(event.key, event.text, event.modifiers, event.isAutoRepeat)
 		}

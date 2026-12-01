@@ -487,7 +487,7 @@ private:
 		{
 			const quint64 startSeq = static_cast<quint64>(request.value(u"start_seq"_s).toInteger());
 			const quint64 endSeq = static_cast<quint64>(request.value(u"end_seq"_s).toInteger());
-			const int limit = request.value(u"limit"_s).toInt(500);
+			const int limit = request.value(u"limit"_s).toInt(100);
 			m_rangeRequests.append({startSeq, endSeq});
 			const QJsonArray& all = m_fullMessages[id];
 			const quint64 clampedStart = std::min<quint64>(startSeq, static_cast<quint64>(all.size()));
@@ -501,6 +501,31 @@ private:
 			                         {u"more_before"_s, clampedStart > 0},
 			                         {u"start_seq"_s, static_cast<qint64>(clampedStart)},
 			                         {u"end_seq"_s, static_cast<qint64>(clampedEnd)}});
+		}
+		else if(op == u"messages"_s && request.contains(u"before"_s))
+		{
+			const QString beforeId = request.value(u"before"_s).toString();
+			const int limit = std::max(1, request.value(u"limit"_s).toInt(100));
+			const QJsonArray& all = m_fullMessages[id];
+			int beforeIdx = static_cast<int>(all.size());
+			for(int i = 0; i < all.size(); ++i)
+			{
+				if(all.at(i).toObject().value(u"id"_s).toString() == beforeId)
+				{
+					beforeIdx = i;
+					break;
+				}
+			}
+			const int startIdx = std::max(0, beforeIdx - limit);
+			QJsonArray page;
+			for(int k = startIdx; k < beforeIdx; ++k)
+			{
+				page.append(all.at(k));
+			}
+			m_fake.respond(request, {{u"messages"_s, page},
+			                         {u"more_before"_s, startIdx > 0},
+			                         {u"start_seq"_s, startIdx},
+			                         {u"end_seq"_s, beforeIdx}});
 		}
 		else
 		{
@@ -710,7 +735,7 @@ private slots:
 	void floatingBallModeExpandsAndCollapsesInSingleWindowWithoutWarnings();
 	void floatingMiniComposerDismissesAndSummonsCleanly();
 	void narrowSplitFilterCapsuleClampsWithoutOverlapAndUsesCollapseIcon();
-	void switchingToLongSessionJumpsToEndAndScrollBarReleaseLoadsSkeletons();
+	void switchingToLongSessionJumpsToEndAndScrubberJumpLoadsPage();
 	void cleanupTestCase();
 };
 
@@ -4712,32 +4737,22 @@ void TestMainWindow::floatingBallModeExpandsAndCollapsesInSingleWindowWithoutWar
 	QVERIFY2(warningSpy.isEmpty(), "FloatingBallWindow emitted QML warnings");
 }
 
-void TestMainWindow::switchingToLongSessionJumpsToEndAndScrollBarReleaseLoadsSkeletons()
+void TestMainWindow::switchingToLongSessionJumpsToEndAndScrubberJumpLoadsPage()
 {
 	MainFixture f;
-	f.workspace->settings()->setMessageWindowSize(60);
+	f.workspace->settings()->setMessageWindowSize(50);
 
-	constexpr int Total = 120;
-	constexpr int StartSeq = 60;
+	constexpr int Total = 150;
+	constexpr int StartSeq = 100;
 	QJsonArray allMessages;
-	QJsonArray metas;
 	for(int i = 0; i < Total; ++i)
 	{
 		allMessages.append(QJsonObject{{u"id"_s, u"m_%1"_s.arg(i)},
 		                               {u"role"_s, u"user"_s},
 		                               {u"time"_s, 10 + i},
 		                               {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Long message %1\nSecond line"_s.arg(i)}, {u"time"_s, 10 + i}}}}});
-		if(i < StartSeq)
-		{
-			metas.append(QJsonObject{{u"seq"_s, i},
-			                         {u"id"_s, u"m_%1"_s.arg(i)},
-			                         {u"role"_s, u"user"_s},
-			                         {u"source_kind"_s, u"human"_s},
-			                         {u"has_error"_s, false},
-			                         {u"parts"_s, QJsonArray{QJsonObject{{u"kind"_s, u"text"_s}, {u"chars"_s, 40}, {u"lines"_s, 2}}}}});
-		}
 	}
-	f.stub.setPagedMessages(u"ses_b"_s, allMessages, StartSeq, metas);
+	f.stub.setPagedMessages(u"ses_b"_s, allMessages, StartSeq, QJsonArray{});
 
 	QQmlEngine engine;
 	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
@@ -4773,7 +4788,7 @@ void TestMainWindow::switchingToLongSessionJumpsToEndAndScrollBarReleaseLoadsSke
 	QTRY_COMPARE(f.workspace->currentId(), u"ses_b"_s);
 	QTRY_VERIFY([&] {
 		return chatView->property("sessionId").toString() == u"ses_b"_s
-		       && chatView->property("count").toInt() > StartSeq
+		       && chatView->property("count").toInt() == (Total - StartSeq) * 2
 		       && chatView->property("following").toBool()
 		       && chatView->property("atYEnd").toBool()
 		       && chatView->property("contentY").toReal() > chatView->property("minContentY").toReal() + 1000.0;
@@ -4783,14 +4798,21 @@ void TestMainWindow::switchingToLongSessionJumpsToEndAndScrollBarReleaseLoadsSke
 
 	QAbstractItemModel* model = f.workspace->current()->blocks();
 	QVERIFY(model);
-	QCOMPARE(model->index(0, 0).data(refgui::session::ConversationModel::KindRole).toString(), u"skeleton"_s);
+	QCOMPARE(model->index(0, 0).data(refgui::session::ConversationModel::KindRole).toString(), u"user"_s);
+	QCOMPARE(model->index(0, 0).data(refgui::session::ConversationModel::SeqRole).toInt(), StartSeq);
+	QCOMPARE(f.workspace->current()->totalMessages(), Total);
+	QCOMPARE(f.workspace->current()->loadedStart(), StartSeq);
+	QCOMPARE(f.workspace->current()->loadedEnd(), Total);
+	QVERIFY(!f.workspace->current()->hasNewer());
 
-	// Drag the vertical scrollbar handle to the top skeleton zone and release to trigger range loading.
+	// Drag the vertical scrubber handle to the top and release to jump to message 1.
 	QQuickItem* scrollBar = findItem(chatView, [](QQuickItem* item) { return item->objectName() == u"chatScrollBar"_s; });
 	QVERIFY(scrollBar);
 	QQuickItem* handle = findByTypePrefix(scrollBar, "ScrollHandle");
 	QVERIFY(handle);
 	QTRY_VERIFY(handle->height() > 2.0 && scrollBar->height() > 50.0);
+	QCOMPARE(scrollBar->parentItem(), chatView);
+	QCOMPARE(scrollBar->height(), chatView->height());
 	const QPoint handleCenter = handle->mapToScene(QPointF(handle->width() / 2.0, handle->height() / 2.0)).toPoint();
 	const QPoint barTop(handleCenter.x(), scrollBar->mapToScene(QPointF(0.0, 4.0)).toPoint().y());
 	QTest::mouseMove(window, handleCenter);
@@ -4801,10 +4823,13 @@ void TestMainWindow::switchingToLongSessionJumpsToEndAndScrollBarReleaseLoadsSke
 	QTRY_VERIFY(!scrollBar->property("pressed").toBool());
 
 	QTRY_VERIFY(!chatView->property("following").toBool());
-	QTRY_VERIFY(chatView->property("contentY").toReal() < chatView->property("minContentY").toReal() + 200.0);
 	QTRY_VERIFY(!f.stub.rangeRequests().isEmpty());
-	QTRY_COMPARE(model->index(0, 0).data(refgui::session::ConversationModel::KindRole).toString(), u"user"_s);
-	QVERIFY2(warningSpy.isEmpty(), "Long session switch and scrollbar release emitted QML warnings");
+	QTRY_COMPARE(f.workspace->current()->loadedStart(), 0);
+	QCOMPARE(f.workspace->current()->loadedEnd(), 50);
+	QVERIFY(f.workspace->current()->hasNewer());
+	QCOMPARE(model->index(0, 0).data(refgui::session::ConversationModel::SeqRole).toInt(), 0);
+	QTRY_VERIFY(chatView->property("contentY").toReal() < chatView->property("minContentY").toReal() + 200.0);
+	QVERIFY2(warningSpy.isEmpty(), "Long session switch and scrubber jump emitted QML warnings");
 }
 
 void TestMainWindow::floatingMiniComposerDismissesAndSummonsCleanly()
@@ -4860,35 +4885,44 @@ void TestMainWindow::floatingMiniComposerDismissesAndSummonsCleanly()
 	QTRY_VERIFY(ballWin->isActive());
 
 	QQuickItem* pane = nullptr;
-	QQuickItem* summonBar = nullptr;
+	QQuickItem* statusLine = nullptr;
+	QQuickItem* posBtn = nullptr;
+	QQuickItem* composerLoader = nullptr;
 	QQuickItem* switcher = nullptr;
 	QQuickItem* composerItem = nullptr;
 	QQuickItem* inputArea = nullptr;
 	QTRY_VERIFY([&] {
 		pane = findByTypePrefix(ballWin->contentItem(), "SessionPane");
-		summonBar = findItem(ballWin->contentItem(), [](QQuickItem* item) { return item->objectName() == u"floatingComposerSummonBar"_s; });
+		statusLine = pane ? findByTypePrefix(pane, "StatusLine") : nullptr;
+		posBtn = statusLine ? findByTypePrefix(statusLine, "MessagePositionButton") : nullptr;
+		composerLoader = pane ? findItem(pane, [](QQuickItem* item) { return item->objectName() == u"composerLoader"_s; }) : nullptr;
 		switcher = findItem(ballWin->contentItem(), [](QQuickItem* item) { return item->objectName() == u"floatingSessionSwitcher"_s; });
 		composerItem = pane ? findByTypePrefix(pane, "Composer") : nullptr;
 		inputArea = qobject_cast<QQuickItem*>(ballWin->activeFocusItem());
-		return pane != nullptr && summonBar != nullptr && switcher != nullptr && composerItem != nullptr && inputArea != nullptr && inputArea->hasActiveFocus();
+		return pane != nullptr && statusLine != nullptr && posBtn != nullptr && posBtn->isVisible() && composerLoader != nullptr
+		       && switcher != nullptr && composerItem != nullptr && inputArea != nullptr && inputArea->hasActiveFocus();
 	}());
+	QCOMPARE(findItem(ballWin->contentItem(), [](QQuickItem* item) { return item->objectName() == u"floatingComposerSummonBar"_s; }), nullptr);
 	QTRY_VERIFY(pane->property("composerShown").toBool());
-	QVERIFY(!summonBar->isVisible());
 	const QPoint headerGapPt = switcher->mapToScene(QPointF(switcher->width() + 4.0, switcher->height() / 2.0)).toPoint();
 	QTest::mouseMove(ballWin, headerGapPt);
 	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, headerGapPt, 20);
 	QTRY_VERIFY(!pane->property("composerShown").toBool());
-	QTRY_VERIFY(summonBar->isVisible() && summonBar->height() >= 39.0);
+	QTRY_VERIFY(composerLoader->height() < 1.0);
+	QVERIFY(statusLine->isVisible());
+	QTRY_VERIFY(qAbs(statusLine->mapToScene(QPointF(0.0, statusLine->height())).y() - pane->mapToScene(QPointF(0.0, pane->height())).y()) < 1.0);
 	QVERIFY(!inputArea->hasActiveFocus());
 
-	// 2) Clicking bottom summon bar re-opens and focuses mini composer.
-	// Recompute click target once height animation settles so it lands inside the bottomMargin:8 pill (clear of 6px resize edge).
-	const QPoint summonPt = summonBar->mapToScene(QPointF(summonBar->width() / 2.0, summonBar->height() - 23.0)).toPoint();
-	QTest::mouseMove(ballWin, summonPt);
-	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, summonPt, 20);
+	// 2) Clicking StatusLine blank area re-opens and focuses mini composer; clicking StatusLine while open keeps it open.
+	const QPoint statusBlankPt = statusLine->mapToScene(QPointF(statusLine->width() / 2.0, statusLine->height() / 2.0)).toPoint();
+	QTest::mouseMove(ballWin, statusBlankPt);
+	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, statusBlankPt, 20);
 	QTRY_VERIFY(pane->property("composerShown").toBool());
-	QTRY_VERIFY(!summonBar->isVisible());
 	QTRY_VERIFY(inputArea->hasActiveFocus());
+	QTest::mouseMove(ballWin, statusBlankPt);
+	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, statusBlankPt, 20);
+	QCoreApplication::processEvents();
+	QVERIFY(pane->property("composerShown").toBool());
 
 	// 3) Clicking resize edge dismisses mini composer (when supported by platform).
 	if(!QGuiApplication::platformName().startsWith(u"wayland"_s))
@@ -4897,26 +4931,44 @@ void TestMainWindow::floatingMiniComposerDismissesAndSummonsCleanly()
 		QTest::mouseMove(ballWin, bottomEdgePt);
 		QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, bottomEdgePt, 20);
 		QTRY_VERIFY(!pane->property("composerShown").toBool());
-		QTRY_VERIFY(summonBar->isVisible() && summonBar->height() >= 39.0);
-		const QPoint settledSummonPt = summonBar->mapToScene(QPointF(summonBar->width() / 2.0, summonBar->height() - 23.0)).toPoint();
-		QTest::mouseMove(ballWin, settledSummonPt);
-		QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, settledSummonPt, 20);
+		QTRY_VERIFY(composerLoader->height() < 1.0);
+		const QPoint settledStatusPt = statusLine->mapToScene(QPointF(statusLine->width() / 2.0, statusLine->height() / 2.0)).toPoint();
+		QTest::mouseMove(ballWin, settledStatusPt);
+		QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, settledStatusPt, 20);
 		QTRY_VERIFY(pane->property("composerShown").toBool());
 	}
-	// 4) Clicking non-interactive chat area dismisses mini composer.
+	// 4) Clicking non-interactive chat area dismisses mini composer; StatusLine buttons still work without summoning; printable key / Enter summons.
 	QQuickItem* chatView = findByTypePrefix(pane, "ChatView");
 	QVERIFY(chatView);
 	const QPoint chatBlankPt = chatView->mapToScene(QPointF(12.0, chatView->height() / 2.0)).toPoint();
 	QTest::mouseMove(ballWin, chatBlankPt);
 	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, chatBlankPt, 20);
 	QTRY_VERIFY(!pane->property("composerShown").toBool());
-	QTRY_VERIFY(summonBar->isVisible());
+	QTRY_VERIFY(composerLoader->height() < 1.0);
+	QVERIFY(statusLine->isVisible());
+
+	const QPoint posBtnPt = posBtn->mapToScene(QPointF(posBtn->width() / 2.0, posBtn->height() / 2.0)).toPoint();
+	QTest::mouseMove(ballWin, posBtnPt);
+	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, posBtnPt, 20);
+	QTRY_VERIFY(ballWin->activeFocusItem() && ballWin->activeFocusItem()->objectName() == u"jumpToMessageInput"_s);
+	QVERIFY(!pane->property("composerShown").toBool());
+	QTest::keyClick(ballWin, Qt::Key_Escape);
+	QTRY_VERIFY(!ballWin->activeFocusItem() || ballWin->activeFocusItem()->objectName() != u"jumpToMessageInput"_s);
+	QVERIFY(!pane->property("composerShown").toBool());
+	QTest::keyClick(ballWin, Qt::Key_Escape);
+	QCoreApplication::processEvents();
+	QVERIFY(!pane->property("composerShown").toBool());
+	QTest::keyClick(ballWin, Qt::Key_I);
+	QTRY_VERIFY(pane->property("composerShown").toBool());
+	QTRY_VERIFY(inputArea->hasActiveFocus());
 
 	// 5) Switching to another session restores mini composer default shown state.
+	QTest::mouseMove(ballWin, chatBlankPt);
+	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, chatBlankPt, 20);
+	QTRY_VERIFY(!pane->property("composerShown").toBool());
 	f.workspace->openSession(u"ses_b"_s);
 	QTRY_COMPARE(f.workspace->currentId(), u"ses_b"_s);
 	QTRY_VERIFY(pane->property("composerShown").toBool());
-	QTRY_VERIFY(!summonBar->isVisible());
 
 	QVERIFY2(warningSpy.isEmpty(), "Floating mini composer dismiss/summon emitted QML warnings");
 }

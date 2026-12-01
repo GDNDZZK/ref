@@ -228,9 +228,10 @@ private slots:
 
 		QCOMPARE(request::attach(u"ses_a1b2c3d4"_s, true), [&] {
 			QJsonObject expected = withoutId(u"attach"_s);
-			expected.remove(u"limit"_s); // the client does not set a page size
+			expected.remove(u"limit"_s); // omit limit when nullopt
 			return expected;
 		}());
+		QCOMPARE(request::attach(u"ses_a1b2c3d4"_s, true, 100), withoutId(u"attach"_s));
 		QCOMPARE(request::detach(u"ses_a1b2c3d4"_s), withoutId(u"detach"_s));
 		QCOMPARE(request::listSessions(), withoutId(u"list_sessions"_s));
 		QCOMPARE(request::listHistory(u"/home/user/project"_s, 50), withoutId(u"list_history"_s));
