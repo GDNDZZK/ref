@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::net::{Client, NetEvent};
 use crate::prefs::{BackendSource, TuiPrefs};
-use crate::state::{MAX_RESIDENT_MESSAGES, Queued, RANGE_DEBOUNCE, SessionView};
+use crate::state::{DEFAULT_MESSAGE_WINDOW_SIZE, Queued, RANGE_DEBOUNCE, SessionView};
 use crate::text;
 pub use crate::ui::autocomplete::{AcKind, Autocomplete};
 use crate::ui::autocomplete::{
@@ -78,6 +78,16 @@ struct PendingExpandBatch {
     remaining: usize,
     failed: bool,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeKind {
+    Prepend,
+    Append,
+    Jump {
+        target_seq: Option<u64>,
+        follow: bool,
+    },
+}
+
 #[derive(Debug)]
 pub enum Pending {
     Config {
@@ -114,6 +124,7 @@ pub enum Pending {
         start_seq: usize,
         #[cfg_attr(not(test), allow(dead_code))]
         end_seq: usize,
+        kind: RangeKind,
     },
     /// A session was closed; refresh dialogs / history afterwards.
     Closed {
@@ -237,6 +248,8 @@ pub struct Watch {
     pending_parent: Option<(String, String)>,
     /// Clickable rect of the filter pill in the watch status line.
     pub filter_pill_rect: Option<Rect>,
+    /// Active scrollbar drag tile session id in watch mode.
+    pub scrub_tile: Option<String>,
     /// WatchAll state last sent to the server.
     subscribed: bool,
 }
@@ -454,6 +467,13 @@ pub const COMMANDS: &[Cmd] = &[
         requires_args: false,
     },
     Cmd {
+        name: cmd::JUMP,
+        aliases: &["j", "goto"],
+        desc: "Jump to message #N (/jump <N|first|last>)",
+        key: "",
+        requires_args: true,
+    },
+    Cmd {
         name: cmd::WINDOW,
         aliases: &[],
         desc: "Set resident message window (/window [N|reset], 0 = unlimited)",
@@ -607,7 +627,9 @@ pub struct App {
     pub backend_source: BackendSource,
     /// Clickable `"Switch Backend..."` regions on banners / connect screen.
     pub switch_backend_rects: Vec<Rect>,
-    /// Client-side resident message window size (`0` = unlimited / load all).
+    /// Clickable `"42/186"` message position region in the status bar.
+    pub status_jump_rect: Option<Rect>,
+    /// Client-side resident message window size (`0` = unlimited / no eviction).
     pub message_window_size: usize,
     /// Optional override path for `tui.json` (used in unit tests).
     pub prefs_path: Option<std::path::PathBuf>,
@@ -789,7 +811,8 @@ impl App {
             backend_target: BackendTarget::Auto,
             backend_source: BackendSource::Auto,
             switch_backend_rects: Vec::new(),
-            message_window_size: MAX_RESIDENT_MESSAGES,
+            status_jump_rect: None,
+            message_window_size: DEFAULT_MESSAGE_WINDOW_SIZE,
             prefs_path: None,
         }
     }
@@ -1440,7 +1463,6 @@ impl App {
                 });
                 v.set_message_window_size(window_size);
                 v.load_snapshot(snap);
-                self.maybe_load_all(&sid);
             }
             Pending::HistoryDialog { creator, query } => {
                 self.history_inflight = self.has_history_inflight();
@@ -1673,8 +1695,9 @@ impl App {
                 sid,
                 generation,
                 start_seq,
+                kind,
                 ..
-            } => self.on_messages_range_response(&sid, generation, start_seq, &result),
+            } => self.on_messages_range_response(&sid, generation, start_seq, kind, &result),
             Pending::Unqueue { sid, key } => self.on_unqueue_response(&sid, key, &result),
             Pending::Mcp => {
                 self.mcp_inflight = false;
@@ -1918,18 +1941,19 @@ impl App {
         sid: &str,
         generation: u64,
         requested_start: usize,
+        kind: RangeKind,
         result: &Value,
     ) {
-        let parsed = (|| -> Result<(Vec<Message>, bool, usize), String> {
+        let parsed = (|| -> Result<(Vec<Message>, usize), String> {
             let msgs: Vec<Message> = parse_field(result, "messages")?;
-            let more: bool = parse_field(result, "more_before")?;
+            let _more: bool = parse_field(result, "more_before")?;
             let actual_start = result
                 .get("start_seq")
                 .and_then(Value::as_u64)
                 .map_or(requested_start, |s| s as usize);
-            Ok((msgs, more, actual_start))
+            Ok((msgs, actual_start))
         })();
-        let (msgs, more, actual_start) = match parsed {
+        let (msgs, actual_start) = match parsed {
             Ok(x) => x,
             Err(e) => {
                 if let Some(v) = self
@@ -1943,16 +1967,31 @@ impl App {
                 return;
             }
         };
-        let empty = msgs.is_empty();
-        let applied = self.views.get_mut(sid).is_some_and(|v| {
-            let changed = v.apply_messages_range(generation, actual_start, msgs, more);
-            if !changed && v.history_gen == generation {
-                v.range_pending = None;
+        let Some(v) = self.views.get_mut(sid) else {
+            return;
+        };
+        if v.history_gen != generation {
+            return;
+        }
+        v.range_pending = None;
+        v.range_halted = false;
+        match kind {
+            RangeKind::Prepend => {
+                v.prepend_page(msgs, actual_start as u64);
             }
-            changed
-        });
-        if applied && !empty {
-            self.maybe_load_all(sid);
+            RangeKind::Append => {
+                v.append_page(msgs, actual_start as u64);
+            }
+            RangeKind::Jump { target_seq, follow } => {
+                v.replace_range(msgs, actual_start as u64);
+                if follow {
+                    v.pending_jump_seq = None;
+                    v.chat.scroll_to_bottom(false);
+                } else if let Some(seq) = target_seq {
+                    v.pending_jump_seq = Some(seq);
+                    v.chat.follow = false;
+                }
+            }
         }
     }
 
@@ -2071,12 +2110,11 @@ impl App {
                 TOAST_ERROR_MAX_CHARS,
             ));
         }
-        let is_reset = matches!(ev, SessionEvent::Reset { .. });
         v.apply(ev);
-        if !closed && is_reset {
-            self.maybe_load_all(&sid);
-        }
         if closed {
+            if self.watch.scrub_tile.as_deref() == Some(sid.as_str()) {
+                self.watch.scrub_tile = None;
+            }
             if self.current.as_deref() == Some(sid.as_str()) {
                 self.views.remove(&sid);
                 self.current = None;
@@ -2169,6 +2207,9 @@ impl App {
             if self.watch.drag_tile.as_deref() == Some(sid.as_str()) {
                 self.watch.drag_tile = None;
             }
+            if self.watch.scrub_tile.as_deref() == Some(sid.as_str()) {
+                self.watch.scrub_tile = None;
+            }
             self.client.notify(Request::Detach { session_id: sid });
         }
         // No automatic focus: only drop it when the focused session left the split view.
@@ -2221,6 +2262,7 @@ impl App {
         self.question = None;
         self.exit_shell_mode();
         self.clear_selection();
+        self.clear_scrub();
     }
 
     /// Detaches from the current foreground session and returns to `current = None`.
@@ -2240,6 +2282,7 @@ impl App {
         self.question = None;
         self.exit_shell_mode();
         self.clear_selection();
+        self.clear_scrub();
         self.sync_watch();
         self.refresh_session_dialog();
     }
@@ -2596,6 +2639,14 @@ impl App {
         if let Some(v) = self.sel_owner.take().and_then(|o| self.views.get_mut(&o)) {
             v.chat.sel = None;
             v.chat.drag_edge = 0;
+        }
+    }
+
+    pub fn clear_scrub(&mut self) {
+        self.watch.scrub_tile = None;
+        for v in self.views.values_mut() {
+            v.chat.scrubbing = false;
+            v.chat.scrub_target = None;
         }
     }
     fn toggle_details(&mut self) {
@@ -3648,6 +3699,9 @@ impl App {
                 if self.watch.drag_tile.as_deref() == Some(sid) {
                     self.watch.drag_tile = None;
                 }
+                if self.watch.scrub_tile.as_deref() == Some(sid) {
+                    self.watch.scrub_tile = None;
+                }
                 self.attaching.remove(sid);
                 self.current = None;
             }
@@ -3657,6 +3711,9 @@ impl App {
             self.watch.shell_modes.remove(sid);
             if self.watch.drag_tile.as_deref() == Some(sid) {
                 self.watch.drag_tile = None;
+            }
+            if self.watch.scrub_tile.as_deref() == Some(sid) {
+                self.watch.scrub_tile = None;
             }
             self.attaching.remove(sid);
         }
@@ -3671,6 +3728,7 @@ impl App {
         self.current = None;
         self.exit_shell_mode();
         self.clear_selection();
+        self.clear_scrub();
     }
     /// `/cd [PATH]` on `sid` (or draft cwd when `None`); without a path opens the directory picker.
     pub fn change_dir(&mut self, sid: Option<&str>, args: &str) {
@@ -3837,7 +3895,7 @@ impl App {
     pub fn undo_message(&mut self, sid: &str, msg: &str) {
         let Some(v) = self.views.get(sid) else { return };
         let Some(i) = v.find(msg) else { return };
-        let count = v.slots.len() - i;
+        let count = v.total_messages.saturating_sub(v.loaded_start + i as u64) as usize;
         let busy = v.is_busy();
         let armed = self
             .undo_armed
@@ -4157,6 +4215,7 @@ impl App {
                     self.refresh_mcp();
                 }
             }
+            cmd::JUMP => self.run_jump_command(target_sid.as_deref(), args),
             cmd::WINDOW => self.set_message_window(args),
             cmd::RELOAD => {
                 let cwd = self.current_cwd();
@@ -4395,7 +4454,7 @@ impl App {
                 let prefs = TuiPrefs {
                     backend_url: Some(url.clone()),
                     backend_token: token.clone(),
-                    message_window_size: (self.message_window_size != MAX_RESIDENT_MESSAGES)
+                    message_window_size: (self.message_window_size != DEFAULT_MESSAGE_WINDOW_SIZE)
                         .then_some(self.message_window_size),
                 };
                 if let Err(e) = self.save_prefs_file(&prefs) {
@@ -4410,7 +4469,7 @@ impl App {
                 let prefs = TuiPrefs {
                     backend_url: None,
                     backend_token: None,
-                    message_window_size: (self.message_window_size != MAX_RESIDENT_MESSAGES)
+                    message_window_size: (self.message_window_size != DEFAULT_MESSAGE_WINDOW_SIZE)
                         .then_some(self.message_window_size),
                 };
                 if let Err(e) = self.save_prefs_file(&prefs) {
@@ -4468,7 +4527,7 @@ impl App {
         let is_reset =
             trimmed.eq_ignore_ascii_case("reset") || trimmed.eq_ignore_ascii_case("default");
         let next = if is_reset {
-            MAX_RESIDENT_MESSAGES
+            DEFAULT_MESSAGE_WINDOW_SIZE
         } else if let Ok(n) = trimmed.parse::<usize>() {
             n
         } else {
@@ -4486,7 +4545,7 @@ impl App {
             },
             message_window_size: None,
         });
-        prefs.message_window_size = (next != MAX_RESIDENT_MESSAGES).then_some(next);
+        prefs.message_window_size = (next != DEFAULT_MESSAGE_WINDOW_SIZE).then_some(next);
         if let Err(e) = self.save_prefs_file(&prefs) {
             self.toasts.error(format!("Cannot save preferences: {e}"));
             return;
@@ -4494,68 +4553,172 @@ impl App {
         self.message_window_size = next;
         for v in self.views.values_mut() {
             v.set_message_window_size(next);
-            if next > 0 && v.resident_count() > v.tail_keep() {
-                if v.chat.follow || v.chat.visible_seq_range.is_none() {
-                    let keep = v.tail_keep();
+            if next > 0 {
+                let eff = v.effective_window_size();
+                if v.resident_count() > eff {
+                    let keep = if v.chat.follow || v.chat.visible_seq_range.is_none() {
+                        v.page_size().min(eff)
+                    } else {
+                        eff
+                    };
                     v.trim_to_tail(keep);
-                } else if let Some((start, end)) = v.chat.visible_seq_range {
-                    let margin = v.evict_margin();
-                    v.evict_outside(start.saturating_sub(margin), end.saturating_add(margin));
                 }
             }
         }
         if next == 0 {
-            let sids: Vec<String> = self.views.keys().cloned().collect();
-            for sid in sids {
-                self.maybe_load_all(&sid);
-            }
             self.toasts.info("Message window: unlimited (0)");
         } else if is_reset {
-            self.toasts
-                .info(format!("Message window reset to {MAX_RESIDENT_MESSAGES}"));
+            self.toasts.info(format!(
+                "Message window reset to {DEFAULT_MESSAGE_WINDOW_SIZE}"
+            ));
         } else {
             self.toasts.info(format!("Message window: {next}"));
         }
     }
 
-    fn maybe_load_all(&mut self, sid: &str) {
-        if !self.connected {
+    fn run_jump_command(&mut self, sid: Option<&str>, args: &str) {
+        let Some(sid) = sid else {
+            self.toasts.warn("No active session");
+            return;
+        };
+        let arg = args.trim();
+        if arg.is_empty() {
+            self.toasts.error("Usage: /jump <N|first|last>");
             return;
         }
-        let Some((generation, start, end)) = self.views.get_mut(sid).and_then(|v| {
-            if !v.loaded || v.range_halted || !v.is_window_unlimited() {
+        let total = self.views.get(sid).map_or(0, |v| v.total_messages);
+        if total == 0 {
+            self.toasts.warn("No messages to jump to");
+            return;
+        }
+        let target = if arg.eq_ignore_ascii_case("first") || arg.eq_ignore_ascii_case("top") {
+            1
+        } else if arg.eq_ignore_ascii_case("last") || arg.eq_ignore_ascii_case("end") {
+            total
+        } else if let Ok(n) = arg.parse::<u64>() {
+            if n == 0 || n > total {
+                self.toasts
+                    .error(format!("Message index out of range (1..={total})"));
+                return;
+            }
+            n
+        } else {
+            self.toasts.error("Usage: /jump <N|first|last>");
+            return;
+        };
+        self.jump_to_message(sid, target);
+    }
+
+    pub fn jump_to_message(&mut self, sid: &str, target_1based: u64) {
+        enum Plan {
+            Done,
+            Fetch {
+                generation: u64,
+                start: u64,
+                end: u64,
+                limit: u32,
+                target_seq: u64,
+                follow: bool,
+            },
+        }
+        let Some(plan) = self.views.get_mut(sid).and_then(|v| {
+            if v.total_messages == 0 {
                 return None;
             }
-            let cur_gen = v.history_gen;
-            if v.range_pending.is_some()
-                || self.pending.values().any(|p| {
-                    matches!(p, Pending::MessagesRange { sid: ps, generation, .. } if ps == sid && *generation == cur_gen)
-                })
-            {
-                return None;
+            let target_1based = target_1based.clamp(1, v.total_messages);
+            let target_seq = target_1based - 1;
+            if target_1based == v.total_messages && !v.has_newer() {
+                v.pending_jump_seq = None;
+                v.chat.scroll_to_bottom(true);
+                return Some(Plan::Done);
             }
-            let (start, end) = v.newest_missing_range()?;
+            if target_seq >= v.loaded_start && target_seq < v.loaded_end() {
+                v.range_due = None;
+                if let Some(row_off) = v.chat.offset_for_seq(target_seq)
+                    && v.chat.area.height > 0
+                {
+                    v.pending_jump_seq = None;
+                    v.chat.scroll_to_offset(row_off);
+                } else {
+                    v.pending_jump_seq = Some(target_seq);
+                    v.chat.follow = false;
+                }
+                return Some(Plan::Done);
+            }
+            let page = v.page_size() as u64;
+            let total = v.total_messages;
+            let follow = target_1based == total;
+            let (start, end) = if follow {
+                (total.saturating_sub(page), total)
+            } else {
+                let half = page / 2;
+                let s = target_seq.saturating_sub(half);
+                let e = (s + page).min(total);
+                (e.saturating_sub(page), e)
+            };
             v.range_due = None;
-            v.range_pending = Some((cur_gen, start, end));
-            Some((cur_gen, start, end))
+            if v.range_pending.is_some() {
+                v.history_gen += 1;
+                v.range_pending = None;
+            }
+            let generation = v.history_gen;
+            Some(Plan::Fetch {
+                generation,
+                start,
+                end,
+                limit: page as u32,
+                target_seq,
+                follow,
+            })
         }) else {
             return;
         };
-        self.req(
-            Request::Messages {
-                session_id: sid.to_string(),
-                before: None,
-                start_seq: Some(start as u64),
-                end_seq: Some(end as u64),
-                limit: Some(ref_proto::PAGE_MAX as u32),
-            },
-            Pending::MessagesRange {
-                sid: sid.to_string(),
-                generation,
-                start_seq: start,
-                end_seq: end,
-            },
-        );
+        if let Plan::Fetch {
+            generation,
+            start,
+            end,
+            limit,
+            target_seq,
+            follow,
+        } = plan
+            && self.req(
+                Request::Messages {
+                    session_id: sid.to_string(),
+                    before: None,
+                    start_seq: Some(start),
+                    end_seq: Some(end),
+                    limit: Some(limit),
+                },
+                Pending::MessagesRange {
+                    sid: sid.to_string(),
+                    generation,
+                    start_seq: start as usize,
+                    end_seq: end as usize,
+                    kind: RangeKind::Jump {
+                        target_seq: Some(target_seq),
+                        follow,
+                    },
+                },
+            )
+            && let Some(v) = self.views.get_mut(sid)
+            && v.history_gen == generation
+        {
+            v.range_pending = Some((generation, start as usize, end as usize));
+        }
+    }
+
+    pub fn scroll_to_latest(&mut self, sid: &str, animate: bool) {
+        let needs_fetch = self
+            .views
+            .get(sid)
+            .is_some_and(|v| v.has_newer() && self.connected);
+        if needs_fetch {
+            let total = self.views[sid].total_messages;
+            self.jump_to_message(sid, total);
+        } else if let Some(v) = self.views.get_mut(sid) {
+            v.pending_jump_seq = None;
+            v.chat.scroll_to_bottom(animate);
+        }
     }
 
     pub fn switch_backend(&mut self, target: BackendTarget, source: BackendSource) {
@@ -4597,10 +4760,12 @@ impl App {
         self.files_due = None;
         self.deferred = None;
         self.watch = Watch::default();
+        self.status_jump_rect = None;
         self.mode = Mode::Chat;
         self.clear_autocomplete();
         self.exit_shell_mode();
         self.clear_selection();
+        self.clear_scrub();
         self.connected = false;
         self.ever_connected = false;
         self.refused = None;
@@ -4647,6 +4812,7 @@ impl App {
             }
         }
         self.watch.page = 0;
+        self.clear_scrub();
         self.sync_watch();
     }
 
@@ -5098,8 +5264,15 @@ impl App {
                 self.mode = Mode::Watch;
                 self.set_watch_focus(None);
                 self.watch.drag_tile = None;
+                self.clear_scrub();
                 self.clear_autocomplete();
                 self.clear_selection();
+                if let Some(v) = self.cur_mut()
+                    && !v.is_window_unlimited()
+                {
+                    let keep = v.page_size();
+                    v.trim_to_tail(keep);
+                }
                 // Subscribes to all sessions; the current session stays foreground (hidden).
                 self.sync_watch();
             }
@@ -5121,6 +5294,7 @@ impl App {
         };
         self.mode = Mode::Chat;
         self.clear_selection();
+        self.clear_scrub();
         self.clear_autocomplete();
         if !self.views.contains_key(&sid) {
             self.attach_fg(&sid);
@@ -6375,14 +6549,14 @@ impl App {
         }
     }
 
-    /// Schedules a 80ms debounced `Request::Messages` range fetch when placeholders are visible.
+    /// Schedules an 80ms debounced `Request::Messages` page fetch when near the top or bottom of the loaded window.
     pub fn schedule_history_window(&mut self) {
         let now = Instant::now();
         for sid in self.shown_session_ids() {
             let Some(v) = self.views.get_mut(&sid) else {
                 continue;
             };
-            let Some((start, end)) = v.desired_range() else {
+            let Some((start, end, _)) = v.desired_page_range() else {
                 v.range_due = None;
                 continue;
             };
@@ -6393,35 +6567,77 @@ impl App {
         }
     }
 
-    /// Requests missing message ranges immediately for shown transcripts whose viewport overlaps
-    /// unloaded placeholders (or is within one screen of the top of the materialized window).
+    fn send_page_range(&mut self, sid: String, start: usize, end: usize, is_older: bool) {
+        let Some((generation, limit, before)) = self.views.get_mut(&sid).map(|v| {
+            v.range_due = None;
+            let before = if is_older {
+                v.messages.first().map(|m| m.id.clone())
+            } else {
+                None
+            };
+            (v.history_gen, v.page_size() as u32, before)
+        }) else {
+            return;
+        };
+        let (req_start, req_end) = if before.is_some() {
+            (None, None)
+        } else {
+            (Some(start as u64), Some(end as u64))
+        };
+        let kind = if is_older {
+            RangeKind::Prepend
+        } else {
+            RangeKind::Append
+        };
+        if self.req(
+            Request::Messages {
+                session_id: sid.clone(),
+                before,
+                start_seq: req_start,
+                end_seq: req_end,
+                limit: Some(limit),
+            },
+            Pending::MessagesRange {
+                sid: sid.clone(),
+                generation,
+                start_seq: start,
+                end_seq: end,
+                kind,
+            },
+        ) && let Some(v) = self.views.get_mut(&sid)
+            && v.history_gen == generation
+        {
+            v.range_pending = Some((generation, start, end));
+        }
+    }
+
+    /// Requests older/newer page ranges immediately for shown transcripts whose viewport is near the window edge.
     pub fn load_older(&mut self) {
         for sid in self.shown_session_ids() {
-            let Some(v) = self.views.get_mut(&sid) else {
+            let Some((start, end, is_older)) = self
+                .views
+                .get(&sid)
+                .and_then(SessionView::desired_page_range)
+            else {
                 continue;
             };
-            let Some((start, end)) = v.desired_range() else {
+            self.send_page_range(sid, start, end, is_older);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn load_newer(&mut self) {
+        for sid in self.shown_session_ids() {
+            let Some((start, end, is_older)) = self
+                .views
+                .get(&sid)
+                .and_then(SessionView::desired_page_range)
+            else {
                 continue;
             };
-            let limit = v.page_size() as u32;
-            v.range_due = None;
-            let generation = v.history_gen;
-            v.range_pending = Some((generation, start, end));
-            self.req(
-                Request::Messages {
-                    session_id: sid.clone(),
-                    before: None,
-                    start_seq: Some(start as u64),
-                    end_seq: Some(end as u64),
-                    limit: Some(limit),
-                },
-                Pending::MessagesRange {
-                    sid,
-                    generation,
-                    start_seq: start,
-                    end_seq: end,
-                },
-            );
+            if !is_older {
+                self.send_page_range(sid, start, end, false);
+            }
         }
     }
 

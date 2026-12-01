@@ -40,6 +40,13 @@ pub struct TuiPrefs {
     pub message_window_size: Option<usize>,
 }
 
+impl TuiPrefs {
+    pub fn resolved_message_window_size(&self) -> usize {
+        self.message_window_size
+            .unwrap_or(crate::state::DEFAULT_MESSAGE_WINDOW_SIZE)
+    }
+}
+
 pub fn prefs_path() -> Result<PathBuf, String> {
     Ok(ref_proto::state_dir()?.join(PREFS_FILE_NAME))
 }
@@ -297,5 +304,15 @@ mod tests {
             (BackendTarget::Auto, BackendSource::Auto)
         );
         assert!(resolve_target(Some("http://bad:8080"), None, &saved).is_err());
+    }
+
+    #[test]
+    fn default_message_window_size_is_100() {
+        assert_eq!(TuiPrefs::default().resolved_message_window_size(), 100);
+        let custom = TuiPrefs {
+            message_window_size: Some(250),
+            ..Default::default()
+        };
+        assert_eq!(custom.resolved_message_window_size(), 250);
     }
 }

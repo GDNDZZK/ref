@@ -100,6 +100,7 @@ pub fn draw(f: &mut Frame<'_>, app: &mut App) {
     app.screen = area;
     app.switch_backend_rects.clear();
     app.watch.filter_pill_rect = None;
+    app.status_jump_rect = None;
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -368,8 +369,9 @@ fn draw_chat_mode(
         watch_focused: false,
         page: None,
         watch_filter_pill: None,
+        message_pos: view.and_then(SessionView::visible_message_pos),
     };
-    let _ = footer::draw_status(buf, lay.status, &sc);
+    app.status_jump_rect = footer::draw_status(buf, lay.status, &sc).jump_rect;
     cursor
 }
 
@@ -1118,7 +1120,8 @@ fn draw_watch_mode(
         watch_focused: app.watch.focus.is_some(),
         page: Some((app.watch.page, pages)),
         watch_filter_pill: Some(app.watch_filter_pill()),
+        message_pos: None,
     };
-    app.watch.filter_pill_rect = footer::draw_status(buf, status, &sc);
+    app.watch.filter_pill_rect = footer::draw_status(buf, status, &sc).filter_pill_rect;
     cursor
 }

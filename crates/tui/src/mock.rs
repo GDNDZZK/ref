@@ -1667,16 +1667,13 @@ impl Mock {
                 }
                 let total = s.messages.len();
                 let start_seq = total.saturating_sub(limit);
-                let layout_metas = (0..start_seq)
-                    .map(|i| ref_proto::compute_layout_meta(i as u64, &s.messages[i]))
-                    .collect();
                 SessionSnapshot {
                     info: s.info.clone(),
                     messages: s.messages[start_seq..].to_vec(),
                     more_before: start_seq > 0,
                     total_messages: total as u64,
                     start_seq: start_seq as u64,
-                    layout_metas,
+                    layout_metas: Vec::new(),
                     pending_permissions: s.perms.clone(),
                     pending_questions: Vec::new(),
                     queued: s.queue.clone(),

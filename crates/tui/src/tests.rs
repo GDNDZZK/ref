@@ -684,7 +684,7 @@ async fn mock_first_turn_streams_and_asks_permission() {
     {
         let v = &m.app.views[&m.sid];
         assert!(v.loaded, "snapshot loaded");
-        assert!(v.slots.len() >= 2, "user + assistant");
+        assert!(v.messages.len() >= 2, "user + assistant");
     }
     let (_, s) = render(&mut m.app, 100, 30);
     println!("--- streaming ---\n{s}");
@@ -1209,7 +1209,7 @@ fn long_transcript_render_perf() {
             layout_metas: vec![],
         });
     }
-    let total = app.views[TEST_SESSION].slots.len();
+    let total = app.views[TEST_SESSION].messages.len();
     let laid_out = |app: &App| app.views[TEST_SESSION].chat.laid_out;
     let t0 = std::time::Instant::now();
     render(&mut app, 120, 40);
@@ -3631,19 +3631,19 @@ async fn mock_compact_keeps_history() {
         }
         if app
             .cur()
-            .is_some_and(|v| v.loaded && !v.is_busy() && v.slots.len() >= 2)
+            .is_some_and(|v| v.loaded && !v.is_busy() && v.messages.len() >= 2)
         {
             break;
         }
         pump(&mut app, &mut ev_rx, PUMP_POLL_MS).await;
     }
-    let before = app.cur().unwrap().slots.len();
+    let before = app.cur().unwrap().messages.len();
     assert!(before >= 2);
     app.run_command("compact", "");
     pump(&mut app, &mut ev_rx, PUMP_TURN_MS).await;
     let v = app.cur().unwrap();
     assert_eq!(
-        v.slots.len(),
+        v.messages.len(),
         before + 1,
         "old messages kept, compaction appended"
     );
@@ -4555,11 +4555,6 @@ fn history_app_with_count(
     let old_count = old_pairs * 2;
     let total = all.len() as u64;
     let (old, newest) = all.split_at(old_count);
-    let metas: Vec<_> = old
-        .iter()
-        .enumerate()
-        .map(|(i, m)| ref_proto::compute_layout_meta(i as u64, m))
-        .collect();
     let inf = app.views[TEST_SESSION].info.clone();
     app.views
         .get_mut(TEST_SESSION)
@@ -4570,7 +4565,7 @@ fn history_app_with_count(
             more_before: !old.is_empty(),
             total_messages: total,
             start_seq: old_count as u64,
-            layout_metas: metas,
+            layout_metas: vec![],
             pending_permissions: vec![],
             pending_questions: vec![],
             queued: vec![],
@@ -4578,7 +4573,7 @@ fn history_app_with_count(
     (app, old.to_vec(), newest.to_vec())
 }
 
-/// A session with the newest 40 of 120 messages loaded and placeholders before them.
+/// A session with the newest 40 of 120 messages loaded (`loaded_start = 80`).
 fn history_app() -> (App, Vec<Message>, Vec<Message>) {
     history_app_with_count(40, 20)
 }
@@ -4593,7 +4588,7 @@ fn range_request(app: &App) -> Option<(u64, usize, usize)> {
     })
 }
 
-/// Scrolls to the top of the transcript and asks the app to load missing visible ranges.
+/// Scrolls to the top of the transcript and asks the app to load older messages.
 fn scroll_to_top_and_load_older(app: &mut App) {
     render(app, 100, 30);
     app.views
@@ -4616,7 +4611,7 @@ fn respond_to_range(app: &mut App, id: u64, result: serde_json::Value) {
 }
 
 #[test]
-fn history_range_is_requested_once_when_scrolled_to_placeholders() {
+fn history_range_is_requested_once_when_scrolled_to_top() {
     use crate::app::Pending;
     let (mut app, ..) = history_app();
     render(&mut app, 100, 30);
@@ -4626,7 +4621,7 @@ fn history_range_is_requested_once_when_scrolled_to_placeholders() {
         "at the bottom nothing is requested"
     );
 
-    // Scrolled to the top: the placeholder range [0, 80) is requested once.
+    // Scrolled to the top: the older range [0, 80) is requested once.
     scroll_to_top_and_load_older(&mut app);
     let (_, start_seq, end_seq) = range_request(&app).expect("range requested");
     assert_eq!((start_seq, end_seq), (0, 80));
@@ -4641,33 +4636,35 @@ fn history_range_is_requested_once_when_scrolled_to_placeholders() {
 }
 
 #[test]
-fn history_range_materializes_slots_and_preserves_anchor() {
+fn history_range_prepends_page_and_preserves_anchor() {
     let (mut app, old, _) = history_app_with_count(300, 20);
     let sid = TEST_SESSION;
     scroll_to_top_and_load_older(&mut app);
     let (id, start_seq, end_seq) = range_request(&app).expect("range requested");
-    assert_eq!((start_seq, end_seq), (0, 500));
+    assert_eq!((start_seq, end_seq), (500, 600));
 
     respond_to_range(
         &mut app,
         id,
         json!({
-            "messages": old[0..500].to_vec(),
-            "more_before": false,
-            "start_seq": 0,
-            "end_seq": 500,
+            "messages": old[500..600].to_vec(),
+            "more_before": true,
+            "start_seq": 500,
+            "end_seq": 600,
         }),
     );
-    assert_eq!(app.views[sid].slots.len(), 640);
-    assert_eq!(app.views[sid].resident_count(), 540);
-    assert_eq!(app.views[sid].slots[0].id(), "hu0");
-    assert!(!app.views[sid].slots[500].is_materialized());
+    assert_eq!(app.views[sid].loaded_start, 500);
+    assert_eq!(app.views[sid].resident_count(), 140);
+    assert_eq!(app.views[sid].messages[0].id, "hu250");
 
-    // Rendering materializes the top and leaves no pending range while looking at 0..100.
+    // Rendering keeps reading anchor near the old top, and scrolling to the new top renders seq 500.
+    app.views
+        .get_mut(sid)
+        .unwrap()
+        .chat
+        .scroll_by(-1_000_000, false);
     let (_, s) = render(&mut app, 100, 30);
-    assert!(s.contains("h question 0"), "{s}");
-    app.load_older();
-    assert!(range_request(&app).is_none());
+    assert!(s.contains("h question 250"), "{s}");
 }
 
 #[test]
@@ -4697,7 +4694,7 @@ fn history_range_answered_after_a_reset_is_dropped() {
             "end_seq": 40,
         }),
     );
-    assert_eq!(app.views[sid].slots.len(), 40);
+    assert_eq!(app.views[sid].messages.len(), 40);
     assert_eq!(app.views[sid].resident_count(), 40);
 }
 
@@ -5302,6 +5299,7 @@ fn malformed_responses_toast_errors_without_fallback() {
             generation: hist_gen,
             start_seq: 0,
             end_seq: 10,
+            kind: crate::app::RangeKind::Prepend,
         },
     );
     app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
@@ -8305,49 +8303,48 @@ fn stash_dialog_and_backend_switch_reset_state() {
 }
 
 #[test]
-fn window_zero_auto_loads_all_placeholder_chunks_and_skips_eviction() {
-    let (mut app, old, _) = history_app_with_count(650, 20); // 1300 old placeholders + 40 newest = 1340
+fn window_zero_skips_eviction_without_auto_loading_all() {
+    let (mut app, old, _) = history_app_with_count(150, 20); // 300 old + 40 newest = 340
     app.connected = true;
     assert_eq!(app.views[TEST_SESSION].resident_count(), 40);
 
     app.run_command("window", "0");
     assert_eq!(app.message_window_size, 0);
     assert!(app.views[TEST_SESSION].is_window_unlimited());
+    assert_eq!(app.views[TEST_SESSION].page_size(), 100);
+    // No automatic full-history load is issued.
+    assert!(range_request(&app).is_none());
 
-    // First chunk: [300, 1300) (1000 messages = PAGE_MAX).
-    let (id1, start1, end1) = range_request(&app).expect("first unlimited chunk requested");
-    assert_eq!((start1, end1), (300, 1300));
+    // Manual page loading prepends 100-message pages without evicting.
+    scroll_to_top_and_load_older(&mut app);
+    let (id1, start1, end1) = range_request(&app).expect("first 100-msg page");
+    assert_eq!((start1, end1), (200, 300));
     respond_to_range(
         &mut app,
         id1,
         json!({
-            "messages": old[300..1300].to_vec(),
+            "messages": old[200..300].to_vec(),
             "more_before": true,
-            "start_seq": 300,
-            "end_seq": 1300,
+            "start_seq": 200,
+            "end_seq": 300,
         }),
     );
-    assert_eq!(app.views[TEST_SESSION].resident_count(), 1040);
+    assert_eq!(app.views[TEST_SESSION].resident_count(), 140);
 
-    // Second chunk: [0, 300).
-    let (id2, start2, end2) = range_request(&app).expect("second unlimited chunk requested");
-    assert_eq!((start2, end2), (0, 300));
+    scroll_to_top_and_load_older(&mut app);
+    let (id2, start2, end2) = range_request(&app).expect("second 100-msg page");
+    assert_eq!((start2, end2), (100, 200));
     respond_to_range(
         &mut app,
         id2,
         json!({
-            "messages": old[0..300].to_vec(),
-            "more_before": false,
-            "start_seq": 0,
-            "end_seq": 300,
+            "messages": old[100..200].to_vec(),
+            "more_before": true,
+            "start_seq": 100,
+            "end_seq": 200,
         }),
     );
-    assert_eq!(app.views[TEST_SESSION].resident_count(), 1340);
-    assert!(range_request(&app).is_none());
-
-    // Rendering while following must not evict when unlimited.
-    let _ = render(&mut app, 100, 30);
-    assert_eq!(app.views[TEST_SESSION].resident_count(), 1340);
+    assert_eq!(app.views[TEST_SESSION].resident_count(), 240);
 }
 
 #[test]
@@ -8377,23 +8374,28 @@ fn window_command_sets_resets_and_preserves_backend_prefs() {
         app.toasts
             .items
             .iter()
-            .any(|t| t.text.contains("Message window: 1000"))
+            .any(|t| t.text.contains("Message window: 100"))
     );
 
-    app.run_command("window", "250");
-    assert_eq!(app.message_window_size, 250);
-    assert_eq!(app.views[TEST_SESSION].message_window_size, 250);
-    assert_eq!(app.views[TEST_SESSION].resident_count(), 250);
+    app.run_command("window", "120");
+    assert_eq!(app.message_window_size, 120);
+    assert_eq!(app.views[TEST_SESSION].message_window_size, 120);
+    assert_eq!(app.views[TEST_SESSION].page_size(), 120);
+    assert_eq!(app.views[TEST_SESSION].effective_window_size(), 240);
+    assert_eq!(app.views[TEST_SESSION].resident_count(), 120);
     let saved = load_prefs_from(&prefs_path).unwrap();
     assert_eq!(
         saved.backend_url.as_deref(),
         Some("wss://remote.example/ws")
     );
     assert_eq!(saved.backend_token.as_deref(), Some("tok-123"));
-    assert_eq!(saved.message_window_size, Some(250));
+    assert_eq!(saved.message_window_size, Some(120));
 
     app.run_command("window", "reset");
-    assert_eq!(app.message_window_size, crate::state::MAX_RESIDENT_MESSAGES);
+    assert_eq!(
+        app.message_window_size,
+        crate::state::DEFAULT_MESSAGE_WINDOW_SIZE
+    );
     let after_reset = load_prefs_from(&prefs_path).unwrap();
     assert_eq!(
         after_reset.backend_url.as_deref(),
@@ -9083,4 +9085,284 @@ fn custom_command_tokens_highlight_atomicity_literal_fallback_and_expansion() {
             .any(|t| t.level == ToastLevel::Error && t.text.contains("template failed")),
         "error toast must be surfaced"
     );
+}
+
+#[test]
+fn continuous_window_paging_and_hysteresis_eviction() {
+    let (mut app, old, newest) = history_app_with_count(150, 25); // 300 old + 50 newest = 350
+    let sid = TEST_SESSION;
+    app.run_command("window", "50"); // page = 50, effective_window_size = 100
+    assert_eq!(app.views[sid].page_size(), 50);
+    assert_eq!(app.views[sid].effective_window_size(), 100);
+    assert_eq!(app.views[sid].loaded_start, 300);
+
+    // 1st prepend: [250..350) -> 100 resident (<= 100), no tail eviction.
+    scroll_to_top_and_load_older(&mut app);
+    let (id1, s1, e1) = range_request(&app).expect("1st older page");
+    assert_eq!((s1, e1), (250, 300));
+    respond_to_range(
+        &mut app,
+        id1,
+        json!({
+            "messages": old[250..300].to_vec(),
+            "more_before": true,
+            "start_seq": 250,
+            "end_seq": 300,
+        }),
+    );
+    assert_eq!(app.views[sid].loaded_start, 250);
+    assert_eq!(app.views[sid].loaded_end(), 350);
+    assert!(!app.views[sid].has_newer());
+
+    // 2nd prepend: [200..250) -> 150 > 100, trims 50 from tail => [200..300).
+    scroll_to_top_and_load_older(&mut app);
+    let (id2, s2, e2) = range_request(&app).expect("2nd older page");
+    assert_eq!((s2, e2), (200, 250));
+    respond_to_range(
+        &mut app,
+        id2,
+        json!({
+            "messages": old[200..250].to_vec(),
+            "more_before": true,
+            "start_seq": 200,
+            "end_seq": 250,
+        }),
+    );
+    assert_eq!(app.views[sid].loaded_start, 200);
+    assert_eq!(app.views[sid].loaded_end(), 300);
+    assert!(app.views[sid].has_newer());
+
+    // Scroll to bottom of loaded window and load newer: trims 50 from head => [250..350).
+    render(&mut app, 100, 30);
+    app.views
+        .get_mut(sid)
+        .unwrap()
+        .chat
+        .scroll_by(1_000_000, false);
+    render(&mut app, 100, 30);
+    app.load_newer();
+    let (id3, s3, e3) = range_request(&app).expect("newer page");
+    assert_eq!((s3, e3), (300, 350));
+    respond_to_range(
+        &mut app,
+        id3,
+        json!({
+            "messages": newest.clone(),
+            "more_before": true,
+            "start_seq": 300,
+            "end_seq": 350,
+        }),
+    );
+    assert_eq!(app.views[sid].loaded_start, 250);
+    assert_eq!(app.views[sid].loaded_end(), 350);
+    assert!(!app.views[sid].has_newer());
+
+    // Pressing End when has_newer() fetches the latest page and restores follow.
+    app.views
+        .get_mut(sid)
+        .unwrap()
+        .replace_range(old[150..200].to_vec(), 150);
+    assert!(app.views[sid].has_newer());
+    press(&mut app, KeyCode::End);
+    let (id_end, se, ee) = range_request(&app).expect("End fetches latest page when has_newer");
+    assert_eq!((se, ee), (300, 350));
+    respond_to_range(
+        &mut app,
+        id_end,
+        json!({
+            "messages": newest,
+            "more_before": true,
+            "start_seq": 300,
+            "end_seq": 350,
+        }),
+    );
+    assert_eq!(app.views[sid].loaded_start, 300);
+    assert_eq!(app.views[sid].loaded_end(), 350);
+    assert!(!app.views[sid].has_newer());
+    assert!(app.views[sid].chat.follow);
+}
+
+#[test]
+fn jump_command_in_window_zero_requests_and_out_of_window_fetches_range() {
+    let (mut app, old, _) = history_app_with_count(120, 30); // 240 old + 60 newest = 300
+    let sid = TEST_SESSION;
+    app.run_command("window", "60"); // page = 60, loaded = [240..300)
+    render(&mut app, 100, 30);
+
+    // In-window jump: /jump 251 (seq 250 = pair 125) -> 0 range requests!
+    app.run_command("jump", "251");
+    assert!(
+        range_request(&app).is_none(),
+        "in-window jump sends 0 requests"
+    );
+    let (_, s) = render(&mut app, 100, 30);
+    assert!(s.contains("h question 125"), "{s}");
+    assert!(!app.views[sid].chat.follow);
+
+    // Out-of-window jump: /jump 25 (seq 24 = pair 12) -> requests [0..60).
+    app.run_command("jump", "25");
+    let (id, start, end) = range_request(&app).expect("out-of-window jump fetches page");
+    assert_eq!((start, end), (0, 60));
+    respond_to_range(
+        &mut app,
+        id,
+        json!({
+            "messages": old[0..60].to_vec(),
+            "more_before": false,
+            "start_seq": 0,
+            "end_seq": 60,
+        }),
+    );
+    assert_eq!(app.views[sid].loaded_start, 0);
+    assert_eq!(app.views[sid].loaded_end(), 60);
+    let (_, s) = render(&mut app, 100, 30);
+    assert!(s.contains("h question 12"), "{s}");
+
+    // /jump last jumps back to latest page and enables follow.
+    app.run_command("jump", "last");
+    let (id_last, sl, el) = range_request(&app).expect("/jump last fetches tail page");
+    assert_eq!((sl, el), (240, 300));
+    let tail_60 = long_transcript("h", 150).split_off(240);
+    respond_to_range(
+        &mut app,
+        id_last,
+        json!({
+            "messages": tail_60,
+            "more_before": true,
+            "start_seq": 240,
+            "end_seq": 300,
+        }),
+    );
+    let _ = render(&mut app, 100, 30);
+    assert!(app.views[sid].chat.follow);
+    assert!(!app.views[sid].has_newer());
+}
+
+#[test]
+fn scrollbar_mouse_drag_shows_bubble_and_jumps_on_release() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let (mut app, ..) = history_app_with_count(100, 20); // 200 old + 40 newest = 240
+    let sid = TEST_SESSION;
+    let (_, _) = render(&mut app, 100, 30);
+    let area = app.views[sid].chat.area;
+    let bar_x = area.x + area.width - 1;
+    let mid_y = area.y + area.height / 2;
+
+    // Press and drag on the scrollbar column.
+    send_mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        bar_x,
+        area.y,
+    );
+    assert!(app.views[sid].chat.scrubbing);
+    assert!(!app.views[sid].chat.has_selection());
+    send_mouse(
+        &mut app,
+        MouseEventKind::Drag(MouseButton::Left),
+        bar_x,
+        mid_y,
+    );
+    let target = app.views[sid]
+        .chat
+        .scrub_target
+        .expect("scrub_target during drag");
+    assert!(target > 1 && target < 240, "target={target}");
+    assert!(!app.views[sid].chat.has_selection());
+
+    let (_, s_drag) = render(&mut app, 100, 30);
+    assert!(
+        s_drag.contains(&format!(" {target}/240 ")),
+        "expected scrub bubble {target}/240:\n{s_drag}"
+    );
+
+    // Release triggers jump_to_message(target) and clears scrubbing state.
+    send_mouse(
+        &mut app,
+        MouseEventKind::Up(MouseButton::Left),
+        bar_x,
+        mid_y,
+    );
+    assert!(!app.views[sid].chat.scrubbing);
+    assert!(app.views[sid].chat.scrub_target.is_none());
+    assert!(!app.views[sid].chat.has_selection());
+    assert!(app.views[sid].chat.toggled.is_empty());
+    assert!(range_request(&app).is_some(), "release triggers range jump");
+}
+
+#[test]
+fn footer_displays_message_pos_left_of_context_and_click_fills_jump() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let (mut app, ..) = history_app_with_count(40, 20); // 120 total, loaded [80..120)
+    let (_, s) = render(&mut app, 100, 30);
+    let status_line = s.lines().last().expect("status line");
+    assert!(status_line.contains("ctrl+p commands"), "{status_line}");
+    assert!(status_line.contains("120/120"), "{status_line}");
+    let pos_col = status_line.find("120/120").unwrap();
+    let ctx_col = status_line.find("42.1k/1.0M").unwrap();
+    assert!(
+        pos_col < ctx_col,
+        "pos_col={pos_col} ctx_col={ctx_col}: {status_line}"
+    );
+
+    let jump_rect = app.status_jump_rect.expect("status_jump_rect");
+    send_mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        jump_rect.x + 1,
+        jump_rect.y,
+    );
+    assert_eq!(app.editor.text, "/jump ");
+    assert_eq!(app.editor.cursor, "/jump ".len());
+    assert!(!app.shell_mode);
+}
+
+#[test]
+fn scrub_state_clears_on_mode_session_and_backend_switch() {
+    let (mut app, ..) = history_app_with_count(20, 10);
+    let sid = TEST_SESSION;
+
+    // 1. Toggling watch mode clears active chat scrub state.
+    {
+        let v = app.views.get_mut(sid).unwrap();
+        v.chat.scrubbing = true;
+        v.chat.scrub_target = Some(15);
+    }
+    app.watch.scrub_tile = Some(sid.into());
+    app.toggle_watch();
+    assert!(!app.views[sid].chat.scrubbing);
+    assert!(app.views[sid].chat.scrub_target.is_none());
+    assert!(app.watch.scrub_tile.is_none());
+
+    // 2. Toggling back to chat mode clears watch tile scrub state.
+    app.views.get_mut(sid).unwrap().chat.scrubbing = true;
+    app.views.get_mut(sid).unwrap().chat.scrub_target = Some(5);
+    app.watch.scrub_tile = Some("s-bg".into());
+    app.toggle_watch();
+    assert!(app.watch.scrub_tile.is_none());
+    assert!(!app.views[sid].chat.scrubbing);
+    assert!(app.views[sid].chat.scrub_target.is_none());
+
+    // 3. Switching session via attach_fg clears scrub state (including same-session zoom).
+    app.views.get_mut(sid).unwrap().chat.scrubbing = true;
+    app.views.get_mut(sid).unwrap().chat.scrub_target = Some(7);
+    app.watch.scrub_tile = Some(sid.into());
+    app.attach_fg(sid);
+    assert!(app.watch.scrub_tile.is_none());
+    assert!(!app.views[sid].chat.scrubbing);
+    assert!(app.views[sid].chat.scrub_target.is_none());
+
+    // 4. Switching backend clears scrub state.
+    app.views.get_mut(sid).unwrap().chat.scrubbing = true;
+    app.views.get_mut(sid).unwrap().chat.scrub_target = Some(3);
+    app.watch.scrub_tile = Some(sid.into());
+    app.switch_backend(
+        ref_client::BackendTarget::Explicit {
+            url: "ws://127.0.0.1:9999".into(),
+            token: None,
+        },
+        crate::prefs::BackendSource::Temporary,
+    );
+    assert!(app.watch.scrub_tile.is_none());
+    assert!(app.views.is_empty());
 }

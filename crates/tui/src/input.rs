@@ -567,7 +567,11 @@ fn chat_key(app: &mut App, k: KeyEvent) {
         KeyCode::Char('y') if m == CTRL | ALT => scroll(app, |c| c.scroll_by(-1, false)),
         KeyCode::Char('e') if m == CTRL | ALT => scroll(app, |c| c.scroll_by(1, false)),
         KeyCode::Char('g') if m == CTRL => scroll(app, |c| c.scroll_to_top()),
-        KeyCode::Char('g') if m == CTRL | ALT => scroll(app, |c| c.scroll_to_bottom(true)),
+        KeyCode::Char('g') if m == CTRL | ALT => {
+            if let Some(sid) = app.current.clone() {
+                app.scroll_to_latest(&sid, true);
+            }
+        }
         KeyCode::Up if m == SHIFT && single_row_editor_without_selection(app) => {
             scroll(app, |c| c.scroll_by(-1, false))
         }
@@ -575,7 +579,11 @@ fn chat_key(app: &mut App, k: KeyEvent) {
             scroll(app, |c| c.scroll_by(1, false))
         }
         KeyCode::Home if app.editor.is_empty() => scroll(app, |c| c.scroll_to_top()),
-        KeyCode::End if app.editor.is_empty() => scroll(app, |c| c.scroll_to_bottom(true)),
+        KeyCode::End if app.editor.is_empty() => {
+            if let Some(sid) = app.current.clone() {
+                app.scroll_to_latest(&sid, true);
+            }
+        }
         KeyCode::Up if !m.contains(SHIFT) => {
             if app.editor.on_first_row() {
                 history_prev(app);
@@ -1208,6 +1216,10 @@ fn tile_scroll_key(app: &mut App, k: &KeyEvent) -> bool {
         return false;
     };
     let empty = app.watch.inputs.get(&f).is_none_or(|e| e.is_empty());
+    if k.code == KeyCode::End && empty {
+        app.scroll_to_latest(&f, true);
+        return true;
+    }
     let Some(v) = app.views.get_mut(&f) else {
         return false;
     };
@@ -1218,7 +1230,6 @@ fn tile_scroll_key(app: &mut App, k: &KeyEvent) -> bool {
         KeyCode::Up => c.scroll_by(-1, false),
         KeyCode::Down => c.scroll_by(1, false),
         KeyCode::Home if empty => c.scroll_to_top(),
-        KeyCode::End if empty => c.scroll_to_bottom(true),
         _ => return false,
     }
     true
@@ -1439,6 +1450,15 @@ fn mouse(app: &mut App, me: MouseEvent) {
         }
         _ => {}
     }
+    if matches!(me.kind, MouseEventKind::Down(MouseButton::Left))
+        && app.status_jump_rect.is_some_and(|r| r.contains(pos))
+    {
+        app.clear_selection();
+        app.shell_mode = false;
+        app.editor.set_text("/jump ");
+        app.clear_autocomplete();
+        return;
+    }
     let Some(sid) = app.current.clone() else {
         match me.kind {
             MouseEventKind::Down(MouseButton::Left)
@@ -1468,6 +1488,8 @@ fn mouse(app: &mut App, me: MouseEvent) {
     let Some(v) = app.views.get_mut(&sid) else {
         return;
     };
+    let has_unloaded = v.more_before || v.has_newer();
+    let total = v.total_messages;
     let c = &mut v.chat;
     match me.kind {
         MouseEventKind::ScrollUp => {
@@ -1481,8 +1503,24 @@ fn mouse(app: &mut App, me: MouseEvent) {
             }
         }
         MouseEventKind::Down(MouseButton::Left) => {
+            let bar_x = c.area.x + c.area.width.saturating_sub(1);
+            if c.area.width > 0
+                && x == bar_x
+                && y >= c.area.y
+                && y < c.area.y + c.area.height
+                && c.scrollbar_shown(has_unloaded, total)
+            {
+                c.scrubbing = true;
+                c.scrub_target = Some(c.scrub_target_at(y, total));
+                c.sel = None;
+                app.editor.anchor = None;
+                if app.sel_owner.as_deref() == Some(sid.as_str()) {
+                    app.sel_owner = None;
+                }
+                return;
+            }
             if chat::pill_hit(c, x, y) {
-                c.scroll_to_bottom(true);
+                app.scroll_to_latest(&sid, true);
                 return;
             }
             if c.contains(x, y) {
@@ -1514,12 +1552,27 @@ fn mouse(app: &mut App, me: MouseEvent) {
             }
         }
         MouseEventKind::Drag(MouseButton::Left) => {
+            if c.scrubbing {
+                let total = v.total_messages;
+                c.scrub_target = Some(c.scrub_target_at(y, total));
+                return;
+            }
             c.mouse_drag(x, y);
             if c.has_selection() {
                 app.sel_owner = Some(sid);
             }
         }
         MouseEventKind::Up(MouseButton::Left) => {
+            if c.scrubbing {
+                c.scrubbing = false;
+                let total = v.total_messages;
+                let target = c
+                    .scrub_target
+                    .take()
+                    .unwrap_or_else(|| c.scrub_target_at(y, total));
+                app.jump_to_message(&sid, target);
+                return;
+            }
             let hit = c.mouse_up(x, y);
             if c.has_selection() {
                 app.sel_owner = Some(sid.clone());
@@ -1654,6 +1707,34 @@ fn watch_mouse(app: &mut App, me: MouseEvent) {
             _ => {}
         }
     }
+    // Handle active scrollbar scrub drag/release on a tile.
+    if let Some(sid) = app.watch.scrub_tile.clone() {
+        match me.kind {
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(v) = app.views.get_mut(&sid) {
+                    let total = v.total_messages;
+                    v.chat.scrub_target = Some(v.chat.scrub_target_at(y, total));
+                }
+                return;
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                app.watch.scrub_tile = None;
+                let target = app.views.get_mut(&sid).map(|v| {
+                    v.chat.scrubbing = false;
+                    let total = v.total_messages;
+                    v.chat
+                        .scrub_target
+                        .take()
+                        .unwrap_or_else(|| v.chat.scrub_target_at(y, total))
+                });
+                if let Some(target) = target {
+                    app.jump_to_message(&sid, target);
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
     // Handle active drag/release of a tile's transcript text selection.
     if let Some(sid) = app.watch.drag_tile.clone() {
         match me.kind {
@@ -1746,13 +1827,34 @@ fn watch_mouse_down(app: &mut App, tile: Option<(String, Rect)>, x: u16, y: u16)
         click_watch_input(app, &sid, tr, x, y);
         return;
     }
-    if let Some(v) = app.views.get_mut(&sid)
-        && chat::pill_hit(&v.chat, x, y)
+    if app
+        .views
+        .get(&sid)
+        .is_some_and(|v| chat::pill_hit(&v.chat, x, y))
     {
-        v.chat.scroll_to_bottom(true);
+        app.scroll_to_latest(&sid, true);
         return;
     }
-    // Click targets: expand a tool call, show all output, withdraw a queued prompt.
+    let bar_x = tr.x + tr.width.saturating_sub(1);
+    if tr.width > 0
+        && x == bar_x
+        && app.views.get(&sid).is_some_and(|v| {
+            y >= v.chat.area.y
+                && y < v.chat.area.y + v.chat.area.height
+                && (!v.chat.follow || v.more_before || v.has_newer())
+                && v.chat
+                    .scrollbar_shown(v.more_before || v.has_newer(), v.total_messages)
+        })
+    {
+        app.clear_selection();
+        if let Some(v) = app.views.get_mut(&sid) {
+            let total = v.total_messages;
+            v.chat.scrubbing = true;
+            v.chat.scrub_target = Some(v.chat.scrub_target_at(y, total));
+            app.watch.scrub_tile = Some(sid);
+        }
+        return;
+    }
     let hit = app.views.get(&sid).and_then(|v| v.chat.hit_at(x, y));
     let is_tool = |app: &App, msg: &str, part: usize| {
         app.views

@@ -6,16 +6,13 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ref_proto::{
-    AgentInfo, MessageLayoutMeta, ModelInfo, Role, SOURCE_KIND_COMPACTION, SessionStatus,
-};
+use ref_proto::{AgentInfo, Message, MessageSource, ModelInfo, Role, SessionStatus};
 
 use super::message::{self, Ctx};
 use super::selection::{self, Selection};
 use super::{Hit, Row, theme};
-use crate::state::{MessageSlot, SessionView, estimate_lines};
+use crate::state::SessionView;
 use crate::text::{self, width};
-
 /// Shared rendering environment.
 pub struct Env<'a> {
     pub agents: &'a [AgentInfo],
@@ -32,10 +29,9 @@ const FNV_PRIME: u64 = 0x100000001b3;
 /// Seed and multiplier of the order-sensitive hash of a toggle set.
 const SET_HASH_SEED: u64 = 7;
 const SET_HASH_MUL: u64 = 31;
-/// Distinguish the compact, full, and placeholder cache keys of the same message.
+/// Distinguish the compact and full cache keys of the same message.
 const COMPACT_KEY_SALT: u64 = 11;
 const FULL_KEY_SALT: u64 = 7;
-const PLACEHOLDER_KEY_SALT: u64 = 17;
 /// A scroll target this close to the end counts as following.
 const FOLLOW_EPSILON: f64 = 0.01;
 /// The scroll animation stops within this many rows of the target.
@@ -65,9 +61,13 @@ pub struct ChatState {
     pub(crate) laid_out: usize,
     pub toggled: HashMap<String, BTreeSet<usize>>,
     pub show_all: HashMap<String, BTreeSet<usize>>,
+    /// Header rows shown above the first message (e.g. older-messages hint).
+    head: Vec<Row>,
     /// Start row of each message block; last element = start of tail rows.
     offsets: Vec<usize>,
     ids: Vec<String>,
+    /// 0-based server sequence index of `ids[0]`.
+    loaded_start: u64,
     tail: Vec<Row>,
     total: usize,
     /// Displayed scroll position (rows from top) and animation target.
@@ -76,8 +76,8 @@ pub struct ChatState {
     /// Stick to the bottom.
     pub follow: bool,
     initialized: bool,
-    new_below: bool,
-    last_total: usize,
+    pub(crate) new_below: bool,
+    pub(crate) last_total: usize,
     /// Last drawn viewport (content area) and its height.
     pub area: Rect,
     content_x: u16,
@@ -94,13 +94,18 @@ pub struct ChatState {
     /// The last layout was the compact (split tile) one: rows come from `tile_cache`.
     compact: bool,
     /// Rows added while scrolled away from the bottom (shown in the tile pill).
-    new_rows: usize,
+    pub(crate) new_rows: usize,
     /// Screen rect of the "new messages" pill at last draw.
     pub pill: Option<Rect>,
     /// Content width of the last layout (re-wrapping is not "new content").
     last_w: usize,
-    /// Sequence range `[start, end)` overlapping the viewport at the last draw.
+    /// Absolute 0-based `[start, end)` sequence range overlapping the viewport at the last draw
+    /// (`end` equals the 1-based index of the bottom-most visible message).
     pub visible_seq_range: Option<(usize, usize)>,
+    /// Active scrollbar drag target (1-based message number) while scrubbing.
+    pub scrub_target: Option<u64>,
+    /// Whether a scrollbar mouse drag is currently active.
+    pub scrubbing: bool,
 }
 fn hash_key(parts: &[u64]) -> u64 {
     let mut h: u64 = FNV_OFFSET;
@@ -202,8 +207,49 @@ impl ChatState {
         self.tile_cache.clear();
     }
 
+    /// Row offset of 0-based sequence `seq` if currently in the layout.
+    pub fn offset_for_seq(&self, seq: u64) -> Option<usize> {
+        let local = usize::try_from(seq.checked_sub(self.loaded_start)?).ok()?;
+        if local >= self.ids.len() {
+            return None;
+        }
+        self.offsets.get(local).copied()
+    }
+
+    /// Jumps directly to row offset `row` (disabling follow unless already at end).
+    pub fn scroll_to_offset(&mut self, row: usize) {
+        self.follow = false;
+        self.new_below = false;
+        self.new_rows = 0;
+        let max = self.max_scroll();
+        let t = (row as f64).clamp(0.0, max);
+        self.pos = t;
+        self.target = t;
+    }
+
+    pub fn scrollbar_shown(&self, has_unloaded: bool, total_messages: u64) -> bool {
+        total_messages > 0
+            && self.area.height > 0
+            && (has_unloaded || self.total > self.area.height as usize)
+    }
+
+    pub fn scrub_target_at(&self, y: u16, total_messages: u64) -> u64 {
+        if total_messages <= 1 || self.area.height <= 1 {
+            return total_messages.max(1);
+        }
+        let rel = y
+            .saturating_sub(self.area.y)
+            .min(self.area.height.saturating_sub(1)) as f64;
+        let denom = (self.area.height - 1) as f64;
+        let frac = (rel / denom).clamp(0.0, 1.0);
+        1 + (frac * (total_messages - 1) as f64).round() as u64
+    }
+
     /// Global row accessor.
     pub fn row(&self, i: usize) -> Option<&Row> {
+        if i < self.head.len() {
+            return self.head.get(i);
+        }
         let tail_start = *self.offsets.last()?;
         if i >= tail_start {
             return self.tail.get(i - tail_start);
@@ -216,7 +262,6 @@ impl ChatState {
         let cache = self.cache(self.compact);
         cache.get(id)?.rows.get(i - self.offsets[k])
     }
-
     fn screen_to_content(&self, x: u16, y: u16) -> Option<(usize, u16)> {
         if y < self.area.y || y >= self.area.y + self.area.height {
             return None;
@@ -364,10 +409,11 @@ impl ChatState {
 }
 
 /// Index of the last compaction message: the model's context starts there.
-fn last_compaction(slots: &[MessageSlot]) -> Option<usize> {
-    slots.iter().rposition(MessageSlot::is_compaction)
+fn last_compaction(messages: &[Message]) -> Option<usize> {
+    messages
+        .iter()
+        .rposition(|m| m.role == Role::User && m.source == MessageSource::Compaction)
 }
-
 /// What the cache key of one message depends on besides its content.
 struct Slot {
     index: usize,
@@ -424,76 +470,13 @@ fn cache_key(
     ])
 }
 
-fn placeholder_cache_key(
-    meta: &MessageLayoutMeta,
-    version: u64,
-    w: usize,
-    env: &Env<'_>,
-    stale: bool,
-    compact: bool,
-    first: bool,
-) -> u64 {
-    hash_key(&[
-        version,
-        meta.seq,
-        w as u64,
-        env.details as u64,
-        env.thinking as u64,
-        stale as u64,
-        compact as u64,
-        first as u64,
-        PLACEHOLDER_KEY_SALT,
-    ])
-}
-
-fn render_placeholder(
-    meta: &MessageLayoutMeta,
-    w: usize,
-    env: &Env<'_>,
-    stale: bool,
-    compact: bool,
-) -> Vec<Row> {
-    let est = estimate_lines(meta, w, env.details, env.thinking, compact);
-    let mut rows = Vec::with_capacity(est);
-    let dim = if stale {
-        theme::fg(theme::BORDER_SUBTLE)
-    } else {
-        theme::fg(theme::DIM)
-    };
-    match meta.role {
-        Role::User if meta.source_kind == SOURCE_KIND_COMPACTION => {
-            rows.push(
-                Row::new(Line::from(Span::styled(
-                    "──── ◇ Context compacted ···",
-                    dim,
-                )))
-                .decor(),
-            );
-        }
-        Role::User => {
-            let bar = Span::styled("┃", theme::fg(theme::BORDER));
-            rows.push(Row::new(Line::from(vec![bar.clone(), Span::styled("  ···", dim)])).decor());
-            for _ in 1..est {
-                rows.push(Row::new(Line::from(bar.clone())).decor());
-            }
-            return rows;
-        }
-        Role::Assistant => {
-            rows.push(Row::new(Line::from(Span::styled("  ···", dim))).decor());
-        }
-    }
-    while rows.len() < est {
-        rows.push(Row::blank().decor());
-    }
-    rows
-}
-
-/// Builds (or reuses) cached rows for all slots and the tail, for content width `w`.
+/// Builds (or reuses) cached rows for all loaded messages, head, and tail, for content width `w`.
 /// `compact` selects the split-tile rendering (own cache; tools / reasoning one-line).
 fn layout(view: &mut SessionView, env: &Env<'_>, w: usize, compact: bool) {
     let busy = !view.info.status.is_idle();
     let SessionView {
-        slots,
+        messages,
+        loaded_start,
         versions,
         chat,
         info,
@@ -501,94 +484,82 @@ fn layout(view: &mut SessionView, env: &Env<'_>, w: usize, compact: bool) {
     } = view;
     let mut offsets = std::mem::take(&mut chat.offsets);
     offsets.clear();
-    offsets.reserve(slots.len() + 1);
-    let mut total = 0usize;
+    offsets.reserve(messages.len() + 1);
+    let mut total = chat.head.len();
     let mut animating = false;
-    let last_comp = last_compaction(slots);
+    let last_comp = last_compaction(messages);
     chat.compact = compact;
-    for (i, slot_entry) in slots.iter().enumerate() {
+    for (i, m) in messages.iter().enumerate() {
         let stale = last_comp.is_some_and(|c| i < c);
         let ver = versions.get(i).copied().unwrap_or(0);
-        let id = slot_entry.id();
-        match slot_entry {
-            MessageSlot::Materialized(m) => {
-                // Only the tail of a busy session animates (stale unfinished messages render statically).
-                let live = busy && crate::state::message_live(m);
-                animating |= live;
-                let slot = Slot {
-                    index: i,
-                    version: ver,
-                    live,
-                    stale,
-                    context_start: i > 0 && last_comp == Some(i),
-                };
-                let key = cache_key(chat, env, id, &slot, w, compact);
-                if !chat.cache(compact).get(id).is_some_and(|c| c.key == key) {
-                    let cx = Ctx {
-                        agents: env.agents,
-                        models: env.models,
-                        toggled: chat.toggled.get(id),
-                        show_all: chat.show_all.get(id),
-                        details: env.details && !compact,
-                        thinking: env.thinking && !compact,
-                        now: env.now,
-                        tick: env.tick,
-                        compact,
-                        session_agent: &info.agent,
-                        stale: slot.stale,
-                        context_start: slot.context_start && !compact,
-                    };
-                    // Blank separator above each message (tiles: not above the first one).
-                    let mut rows = if compact && i == 0 {
-                        Vec::new()
-                    } else {
-                        vec![Row::blank()]
-                    };
-                    rows.extend(message::render(m, &cx, w));
-                    #[cfg(test)]
-                    {
-                        chat.laid_out += 1;
-                    }
-                    chat.cache_mut(compact)
-                        .insert(m.id.clone(), Cached { key, rows });
-                }
+        let id = m.id.as_str();
+        // Only the tail of a busy session animates (stale unfinished messages render statically).
+        let live = busy && crate::state::message_live(m);
+        animating |= live;
+        let slot = Slot {
+            index: i,
+            version: ver,
+            live,
+            stale,
+            context_start: (*loaded_start > 0 || i > 0) && last_comp == Some(i),
+        };
+        let key = cache_key(chat, env, id, &slot, w, compact);
+        if !chat.cache(compact).get(id).is_some_and(|c| c.key == key) {
+            let cx = Ctx {
+                agents: env.agents,
+                models: env.models,
+                toggled: chat.toggled.get(id),
+                show_all: chat.show_all.get(id),
+                details: env.details && !compact,
+                thinking: env.thinking && !compact,
+                now: env.now,
+                tick: env.tick,
+                compact,
+                session_agent: &info.agent,
+                stale: slot.stale,
+                context_start: slot.context_start && !compact,
+            };
+            // Blank separator above each message (tiles: not above the first one unless preceded by head).
+            let mut rows = if compact && i == 0 && chat.head.is_empty() {
+                Vec::new()
+            } else {
+                vec![Row::blank()]
+            };
+            rows.extend(message::render(m, &cx, w));
+            #[cfg(test)]
+            {
+                chat.laid_out += 1;
             }
-            MessageSlot::Placeholder(meta) => {
-                let key = placeholder_cache_key(meta, ver, w, env, stale, compact, i == 0);
-                if !chat.cache(compact).get(id).is_some_and(|c| c.key == key) {
-                    let mut rows = if compact && i == 0 {
-                        Vec::new()
-                    } else {
-                        vec![Row::blank()]
-                    };
-                    rows.extend(render_placeholder(meta, w, env, stale, compact));
-                    chat.cache_mut(compact)
-                        .insert(id.to_string(), Cached { key, rows });
-                }
-            }
+            chat.cache_mut(compact)
+                .insert(m.id.clone(), Cached { key, rows });
         }
         offsets.push(total);
         // The entry exists: it either matched the key or was inserted above.
         total += chat.cache(compact)[id].rows.len();
     }
-    evict_stale(chat.cache_mut(compact), slots);
+    evict_stale(chat.cache_mut(compact), messages);
     offsets.push(total);
-    let ids_match = chat.ids.len() == slots.len()
-        && chat.ids.iter().zip(slots.iter()).all(|(a, s)| a == s.id());
+    let ids_match = chat.ids.len() == messages.len()
+        && chat
+            .ids
+            .iter()
+            .zip(messages.iter())
+            .all(|(a, m)| a == &m.id);
     if !ids_match {
-        shift_for_prepended(chat, slots, &offsets, compact);
+        shift_for_prepended(chat, messages, &offsets, compact);
         chat.ids.clear();
         chat.ids
-            .reserve(slots.len().saturating_sub(chat.ids.capacity()));
-        chat.ids.extend(slots.iter().map(|s| s.id().to_string()));
+            .reserve(messages.len().saturating_sub(chat.ids.capacity()));
+        chat.ids.extend(messages.iter().map(|m| m.id.clone()));
     }
+    chat.loaded_start = *loaded_start;
     chat.offsets = offsets;
     chat.animating = animating;
     total += chat.tail.len();
     chat.total = total;
 }
 
-fn compute_visible_seq_range(chat: &ChatState) -> Option<(usize, usize)> {
+fn compute_visible_seq_range(chat: &ChatState, loaded_start: u64) -> Option<(usize, usize)> {
     let msg_count = chat.ids.len();
     let h = chat.area.height as usize;
     if msg_count == 0 || h == 0 || chat.offsets.len() <= msg_count {
@@ -600,32 +571,37 @@ fn compute_visible_seq_range(chat: &ChatState) -> Option<(usize, usize)> {
     let vis_end = chat.offsets[..msg_count]
         .partition_point(|&start| start < bottom)
         .min(msg_count);
-    (vis_start < vis_end).then_some((vis_start, vis_end))
+    (vis_start < vis_end).then(|| {
+        let base = loaded_start as usize;
+        (base + vis_start, base + vis_end)
+    })
 }
 
 /// Evicts cache entries for removed messages once enough have piled up.
-fn evict_stale(cache: &mut HashMap<String, Cached>, slots: &[MessageSlot]) {
-    if cache.len() <= slots.len() + CACHE_SLACK {
+fn evict_stale(cache: &mut HashMap<String, Cached>, messages: &[Message]) {
+    if cache.len() <= messages.len() + CACHE_SLACK {
         return;
     }
-    let keep: std::collections::HashSet<&str> = slots.iter().map(MessageSlot::id).collect();
+    let keep: std::collections::HashSet<&str> = messages.iter().map(|m| m.id.as_str()).collect();
     cache.retain(|k, _| keep.contains(k.as_str()));
 }
 
-/// Older messages loaded above: keep the same content on screen (tiles have no separator
-/// above the first message, so the old first one gained a row).
+/// Older messages loaded above: keep the same content on screen (in compact mode without a
+/// head row, the old first message gained a leading blank separator).
 fn shift_for_prepended(
     chat: &mut ChatState,
-    slots: &[MessageSlot],
+    messages: &[Message],
     offsets: &[usize],
     compact: bool,
 ) {
+    let old_start = chat.offsets.first().copied().unwrap_or(0);
+    let extra_sep = usize::from(compact && old_start == 0);
     let shift = chat
         .ids
         .first()
-        .and_then(|old| slots.iter().position(|s| s.id() == old))
+        .and_then(|old| messages.iter().position(|m| &m.id == old))
         .filter(|&k| k > 0)
-        .map_or(0, |k| offsets[k] + usize::from(compact));
+        .map_or(0, |k| (offsets[k] + extra_sep).saturating_sub(old_start));
     if shift == 0 {
         return;
     }
@@ -640,7 +616,6 @@ fn shift_for_prepended(
         p.0 += shift;
     }
 }
-
 /// Reading position relative to the message at the top of the viewport, preserved across reflows.
 struct ReadingAnchor {
     /// `Some(id)` for a message block, `None` for the tail rows below all messages.
@@ -756,9 +731,36 @@ fn settle(chat: &mut ChatState, area: Rect, reflow: bool) {
     chat.pos = chat.pos.clamp(0.0, max);
 }
 
-/// Rows shown after the transcript: retry status, error, queued prompts.
+fn head_rows(view: &SessionView) -> Vec<Row> {
+    if view.loaded_start == 0 {
+        return Vec::new();
+    }
+    let n = view.loaded_start;
+    let label = format!(
+        "  ↑ {n} older message{} (scroll up to load)",
+        if n == 1 { "" } else { "s" }
+    );
+    vec![Row::new(Line::from(Span::styled(label, theme::fg(theme::DIM)))).decor()]
+}
+
+fn newer_hint_rows(view: &SessionView) -> Vec<Row> {
+    if !view.has_newer() {
+        return Vec::new();
+    }
+    let n = view.total_messages.saturating_sub(view.loaded_end());
+    let label = format!(
+        "  ↓ {n} newer message{} (scroll down or End for latest)",
+        if n == 1 { "" } else { "s" }
+    );
+    vec![
+        Row::blank().decor(),
+        Row::new(Line::from(Span::styled(label, theme::fg(theme::DIM)))).decor(),
+    ]
+}
+
+/// Rows shown after the transcript: newer-messages hint, retry status, error, queued prompts.
 fn tail_rows(view: &SessionView, env: &Env<'_>, w: usize) -> Vec<Row> {
-    let mut rows = Vec::new();
+    let mut rows = newer_hint_rows(view);
     if let SessionStatus::Retrying {
         attempt,
         next_at,
@@ -1004,17 +1006,22 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut SessionView, env: &Env<'_>)
     if area.width < 4 || area.height == 0 {
         return;
     }
-    if view.chat.follow && !view.is_window_unlimited() && view.slots.len() > view.tail_keep() {
-        let keep = view.tail_keep();
-        view.trim_to_tail(keep);
+    if view.chat.follow {
+        let eff = view.effective_window_size();
+        if eff > 0 && view.resident_count() > eff {
+            view.trim_to_tail(eff);
+        }
     }
     // 1 col left pad, 1 col right pad + scrollbar column.
     let cw = area.width.saturating_sub(3).max(1) as usize;
+    view.chat.head = head_rows(view);
     let tail = tail_rows(view, env, cw);
     view.chat.tail = tail;
     let reflow = view.chat.last_w != cw || view.chat.compact;
+    let pending_jump = view.pending_jump_seq;
     let restore = reflow || view.needs_anchor_restore;
-    let anchor = if restore && !view.chat.follow && view.chat.initialized {
+    let anchor = if pending_jump.is_none() && restore && !view.chat.follow && view.chat.initialized
+    {
         capture_anchor(&view.chat)
     } else {
         None
@@ -1023,22 +1030,27 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut SessionView, env: &Env<'_>)
     layout(view, env, cw, false);
     view.chat.last_w = cw;
     let loaded = view.loaded;
-    let (follow, visible_seq_range) = {
+    let loaded_start = view.loaded_start;
+    let has_unloaded = view.loaded_start > 0 || view.has_newer();
+    let total_messages = view.total_messages;
+    let loaded_end = view.loaded_end();
+    let pending_jump = view.pending_jump_seq.take();
+    {
         let chat = &mut view.chat;
-        if let Some(a) = &anchor {
+        let prev_area = chat.area;
+        chat.content_x = area.x + 1;
+        chat.area = area;
+        if let Some(seq) = pending_jump
+            && let Some(row_off) = chat.offset_for_seq(seq)
+        {
+            chat.initialized = true;
+            chat.scroll_to_offset(row_off);
+        } else if let Some(a) = &anchor {
             restore_anchor(chat, a);
         }
-        chat.content_x = area.x + 1;
+        chat.area = prev_area;
         settle(chat, area, reflow);
-        chat.visible_seq_range = compute_visible_seq_range(chat);
-        (chat.follow, chat.visible_seq_range)
-    };
-    if !follow
-        && !view.is_window_unlimited()
-        && view.resident_count() > view.message_window_size
-        && let Some((vs, ve)) = visible_seq_range
-    {
-        view.evict_outside(vs, ve);
+        chat.visible_seq_range = compute_visible_seq_range(chat, loaded_start);
     }
 
     if view.is_empty() && !view.is_busy() {
@@ -1066,16 +1078,58 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut SessionView, env: &Env<'_>)
         }
     }
     // Scrollbar.
-    if chat.total > area.height as usize {
-        draw_scrollbar(
-            buf,
-            Rect::new(area.x + area.width - 1, area.y, 1, area.height),
-            chat.total,
-            chat.pos,
-            chat.max_scroll(),
-            ("┃", theme::BORDER_ACTIVE),
-            Some(("│", theme::BORDER_SUBTLE)),
-        );
+    if chat.scrollbar_shown(has_unloaded, total_messages) {
+        let bar_x = area.x + area.width - 1;
+        let bar = Rect::new(bar_x, area.y, 1, area.height);
+        if !has_unloaded && chat.scrub_target.is_none() {
+            draw_scrollbar(
+                buf,
+                bar,
+                chat.total,
+                chat.pos,
+                chat.max_scroll(),
+                ("┃", theme::BORDER_ACTIVE),
+                Some(("│", theme::BORDER_SUBTLE)),
+            );
+        } else if !has_unloaded {
+            let target = chat
+                .scrub_target
+                .unwrap_or(total_messages)
+                .clamp(1, total_messages);
+            let sb_total = chat.total.max(area.height as usize + 1);
+            let sb_max = total_messages.saturating_sub(1).max(1) as f64;
+            let sb_pos = target.saturating_sub(1) as f64;
+            draw_scrollbar(
+                buf,
+                bar,
+                sb_total,
+                sb_pos,
+                sb_max,
+                ("┃", theme::BORDER_ACTIVE),
+                Some(("│", theme::BORDER_SUBTLE)),
+            );
+        } else {
+            let vis_end = chat
+                .scrub_target
+                .or_else(|| chat.visible_seq_range.map(|(_, e)| e as u64))
+                .unwrap_or(loaded_end)
+                .clamp(1, total_messages);
+            let sb_total = (total_messages as usize).max(area.height as usize + 1);
+            let sb_max = total_messages.saturating_sub(1).max(1) as f64;
+            let sb_pos = vis_end.saturating_sub(1) as f64;
+            draw_scrollbar(
+                buf,
+                bar,
+                sb_total,
+                sb_pos,
+                sb_max,
+                ("┃", theme::BORDER_ACTIVE),
+                Some(("│", theme::BORDER_SUBTLE)),
+            );
+        }
+        if let Some(target) = chat.scrub_target {
+            draw_scrub_bubble(buf, area, bar_x, target, total_messages);
+        }
     }
     // "new messages" pill.
     if chat.new_below && !chat.follow {
@@ -1201,6 +1255,42 @@ fn draw_pill(buf: &mut Buffer, area: Rect, label: &str) -> Option<Rect> {
     Some(Rect::new(x, y, lw, 1))
 }
 
+fn draw_scrub_bubble(buf: &mut Buffer, area: Rect, bar_x: u16, target: u64, total: u64) {
+    if total == 0 || area.height == 0 || bar_x <= area.x {
+        return;
+    }
+    let ratio = if total <= 1 {
+        1.0
+    } else {
+        (target.saturating_sub(1)) as f64 / (total - 1) as f64
+    };
+    let y = area.y
+        + ((ratio * area.height.saturating_sub(1) as f64).round() as u16)
+            .min(area.height.saturating_sub(1));
+    let label = format!(" {target}/{total} ");
+    let avail = (bar_x - area.x) as usize;
+    let fit = text::truncate(&label, avail);
+    let fw = width(&fit) as u16;
+    if fw == 0 {
+        return;
+    }
+    let x = bar_x.saturating_sub(fw);
+    for xx in x..x + fw {
+        if let Some(c) = buf.cell_mut((xx, y)) {
+            c.reset();
+        }
+    }
+    buf.set_string(
+        x,
+        y,
+        &fit,
+        Style::new()
+            .fg(theme::PANEL)
+            .bg(theme::PRIMARY)
+            .add_modifier(Modifier::BOLD),
+    );
+}
+
 /// Draws the compact transcript of a split tile into `area` (content columns), with the scroll
 /// position shown on the tile's right border column `bar_x` while scrolled up. Uses the same
 /// scroll state as the main view (wheel / PgUp / PgDn / End, follow at bottom).
@@ -1209,21 +1299,32 @@ pub fn draw_tile(buf: &mut Buffer, area: Rect, bar_x: u16, view: &mut SessionVie
         view.chat.area = area;
         return;
     }
+    if view.chat.follow {
+        let eff = view.effective_window_size();
+        if eff > 0 && view.resident_count() > eff {
+            view.trim_to_tail(eff);
+        }
+    }
     let cw = area.width as usize;
+    view.chat.head = head_rows(view);
     // Compaction stream and queued prompts under the transcript (no trailing blank: tiles are small).
-    let mut tail = compaction_stream_rows(view, env, cw, Some(COMPACTION_TILE_MAX_ROWS));
+    let mut tail = newer_hint_rows(view);
+    tail.extend(compaction_stream_rows(
+        view,
+        env,
+        cw,
+        Some(COMPACTION_TILE_MAX_ROWS),
+    ));
     if !view.queued.is_empty() {
         tail.push(Row::blank());
         tail.extend(queued_rows(view, cw));
     }
     view.chat.tail = tail;
-    if view.chat.follow && !view.is_window_unlimited() && view.slots.len() > view.tail_keep() {
-        let keep = view.tail_keep();
-        view.trim_to_tail(keep);
-    }
     let reflow = view.chat.last_w != cw || !view.chat.compact;
+    let pending_jump = view.pending_jump_seq;
     let restore = reflow || view.needs_anchor_restore;
-    let anchor = if restore && !view.chat.follow && view.chat.initialized {
+    let anchor = if pending_jump.is_none() && restore && !view.chat.follow && view.chat.initialized
+    {
         capture_anchor(&view.chat)
     } else {
         None
@@ -1231,13 +1332,26 @@ pub fn draw_tile(buf: &mut Buffer, area: Rect, bar_x: u16, view: &mut SessionVie
     view.needs_anchor_restore = false;
     layout(view, env, cw, true);
     view.chat.last_w = cw;
+    let loaded_start = view.loaded_start;
+    let has_unloaded = view.loaded_start > 0 || view.has_newer();
+    let total_messages = view.total_messages;
+    let loaded_end = view.loaded_end();
+    let pending_jump = view.pending_jump_seq.take();
     let chat = &mut view.chat;
-    if let Some(a) = &anchor {
+    let prev_area = chat.area;
+    chat.content_x = area.x;
+    chat.area = area;
+    if let Some(seq) = pending_jump
+        && let Some(row_off) = chat.offset_for_seq(seq)
+    {
+        chat.initialized = true;
+        chat.scroll_to_offset(row_off);
+    } else if let Some(a) = &anchor {
         restore_anchor(chat, a);
     }
-    chat.content_x = area.x;
+    chat.area = prev_area;
     settle(chat, area, reflow);
-    chat.visible_seq_range = compute_visible_seq_range(chat);
+    chat.visible_seq_range = compute_visible_seq_range(chat, loaded_start);
     chat.pill = None;
     let top = chat.top();
     for dy in 0..area.height {
@@ -1250,19 +1364,45 @@ pub fn draw_tile(buf: &mut Buffer, area: Rect, bar_x: u16, view: &mut SessionVie
             paint_selection(buf, chat, sel, row, gi, area.y + dy, cw);
         }
     }
-    if chat.follow || chat.total <= area.height as usize {
+    if (chat.follow && !has_unloaded && chat.scrub_target.is_none())
+        || !chat.scrollbar_shown(has_unloaded, total_messages)
+    {
         return;
     }
-    // Scrolled up: thumb on the right border; "↓ N new lines" once more content arrives.
-    draw_scrollbar(
-        buf,
-        Rect::new(bar_x, area.y, 1, area.height),
-        chat.total,
-        chat.pos,
-        chat.max_scroll(),
-        ("┃", theme::MUTED),
-        None,
-    );
+    // Scrolled up (or scrubbing / unloaded pages): thumb on the right border; "↓ N new lines" once more content arrives.
+    let bar = Rect::new(bar_x, area.y, 1, area.height);
+    if !has_unloaded && chat.scrub_target.is_none() {
+        draw_scrollbar(
+            buf,
+            bar,
+            chat.total,
+            chat.pos,
+            chat.max_scroll(),
+            ("┃", theme::MUTED),
+            None,
+        );
+    } else {
+        let vis_end = chat
+            .scrub_target
+            .or_else(|| chat.visible_seq_range.map(|(_, e)| e as u64))
+            .unwrap_or(loaded_end)
+            .clamp(1, total_messages);
+        let sb_total = (total_messages as usize).max(area.height as usize + 1);
+        let sb_max = total_messages.saturating_sub(1).max(1) as f64;
+        let sb_pos = vis_end.saturating_sub(1) as f64;
+        draw_scrollbar(
+            buf,
+            bar,
+            sb_total,
+            sb_pos,
+            sb_max,
+            ("┃", theme::MUTED),
+            None,
+        );
+    }
+    if let Some(target) = chat.scrub_target {
+        draw_scrub_bubble(buf, area, bar_x, target, total_messages);
+    }
     if chat.new_rows > 0 {
         let n = chat.new_rows;
         let pill = draw_pill(
@@ -1336,5 +1476,171 @@ mod scroll_tests {
         settle(&mut chat, Rect::new(0, 0, 40, HEIGHT - 2), false);
         assert_eq!(chat.top(), 42);
         assert!(!chat.scrolling());
+    }
+
+    fn make_view_msgs(range: std::ops::Range<usize>) -> Vec<Message> {
+        range
+            .map(|i| Message {
+                id: format!("m{i}"),
+                role: Role::User,
+                time: 0,
+                time_end: None,
+                source: MessageSource::Human,
+                parts: vec![ref_proto::Part::Text {
+                    text: format!("msg {i}"),
+                    time: 0,
+                }],
+                model: None,
+                agent: None,
+                usage: None,
+                error: None,
+            })
+            .collect()
+    }
+
+    fn row_plain(row: &Row) -> String {
+        row.line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    fn test_env() -> Env<'static> {
+        Env {
+            agents: &[],
+            models: &[],
+            details: false,
+            thinking: false,
+            tick: 0,
+            now: 0,
+        }
+    }
+
+    #[test]
+    fn shift_for_prepended_compact_with_existing_head_preserves_exact_row() {
+        let mut view = SessionView::new(crate::util::placeholder_info("s", "/"), true);
+        view.load_snapshot(ref_proto::SessionSnapshot {
+            info: view.info.clone(),
+            messages: make_view_msgs(10..20),
+            more_before: true,
+            total_messages: 20,
+            start_seq: 10,
+            layout_metas: vec![],
+            pending_permissions: vec![],
+            pending_questions: vec![],
+            queued: vec![],
+        });
+        let area = Rect::new(0, 0, 40, 8);
+        let mut buf = Buffer::empty(area);
+        let env = test_env();
+        draw_tile(&mut buf, area, area.x + area.width, &mut view, &env);
+
+        // Scroll to the first content row of m10 (offset_for_seq(10) + 1 after its leading blank).
+        let row_m10 = view.chat.offset_for_seq(10).unwrap() + 1;
+        view.chat.scroll_to_offset(row_m10);
+        assert!(row_plain(view.chat.row(view.chat.top()).unwrap()).contains("msg 10"));
+
+        // Prepend [5..10) (head stays non-empty): top row must stay on msg 10 without +1 overshoot.
+        assert!(view.prepend_page(make_view_msgs(5..10), 5));
+        draw_tile(&mut buf, area, area.x + area.width, &mut view, &env);
+        let top_after_first = row_plain(view.chat.row(view.chat.top()).unwrap());
+        assert!(
+            top_after_first.contains("msg 10"),
+            "expected msg 10 at top after prepend, got: {top_after_first:?}"
+        );
+
+        // Prepend [0..5) (head becomes empty): top row must still stay on msg 10.
+        assert!(view.prepend_page(make_view_msgs(0..5), 0));
+        draw_tile(&mut buf, area, area.x + area.width, &mut view, &env);
+        let top_after_second = row_plain(view.chat.row(view.chat.top()).unwrap());
+        assert!(
+            top_after_second.contains("msg 10"),
+            "expected msg 10 at top when reaching seq 0, got: {top_after_second:?}"
+        );
+    }
+
+    #[test]
+    fn draw_and_draw_tile_detect_height_change_while_following() {
+        let env = test_env();
+        for compact in [false, true] {
+            let mut view = SessionView::new(crate::util::placeholder_info("s", "/"), true);
+            view.load_snapshot(ref_proto::SessionSnapshot {
+                info: view.info.clone(),
+                messages: make_view_msgs(0..20),
+                more_before: false,
+                total_messages: 20,
+                start_seq: 0,
+                layout_metas: vec![],
+                pending_permissions: vec![],
+                pending_questions: vec![],
+                queued: vec![],
+            });
+            let tall = Rect::new(0, 0, 50, 12);
+            let mut buf_tall = Buffer::empty(tall);
+            if compact {
+                draw_tile(&mut buf_tall, tall, tall.x + tall.width, &mut view, &env);
+            } else {
+                draw(&mut buf_tall, tall, &mut view, &env);
+            }
+            assert!(view.chat.follow);
+            let short = Rect::new(0, 0, 50, 8);
+            let mut buf_short = Buffer::empty(short);
+            if compact {
+                draw_tile(
+                    &mut buf_short,
+                    short,
+                    short.x + short.width,
+                    &mut view,
+                    &env,
+                );
+            } else {
+                draw(&mut buf_short, short, &mut view, &env);
+            }
+            assert_eq!(view.chat.top(), view.chat.max_scroll() as usize);
+            assert!(!view.chat.scrolling());
+        }
+    }
+
+    #[test]
+    fn follow_mode_draw_and_draw_tile_trim_only_when_following() {
+        let env = test_env();
+        for compact in [false, true] {
+            let mut view = SessionView::new(crate::util::placeholder_info("s", "/"), true)
+                .with_message_window_size(2); // eff = 4
+            view.load_snapshot(ref_proto::SessionSnapshot {
+                info: view.info.clone(),
+                messages: make_view_msgs(0..6),
+                more_before: false,
+                total_messages: 6,
+                start_seq: 0,
+                layout_metas: vec![],
+                pending_permissions: vec![],
+                pending_questions: vec![],
+                queued: vec![],
+            });
+            let area = Rect::new(0, 0, 50, 10);
+            let mut buf = Buffer::empty(area);
+            // Frame 1 initializes follow = true; Frame 2 trims to eff = 4.
+            for _ in 0..2 {
+                if compact {
+                    draw_tile(&mut buf, area, area.x + area.width, &mut view, &env);
+                } else {
+                    draw(&mut buf, area, &mut view, &env);
+                }
+            }
+            assert_eq!(view.resident_count(), 4);
+            assert_eq!(view.loaded_start, 2);
+
+            // When not following, resident messages exceeding eff are NOT trimmed on draw.
+            view.chat.scroll_to_top();
+            view.apply(ref_proto::SessionEvent::Message {
+                message: make_view_msgs(6..7).pop().unwrap(),
+            });
+            assert!(!view.chat.follow);
+            if compact {
+                draw_tile(&mut buf, area, area.x + area.width, &mut view, &env);
+            } else {
+                draw(&mut buf, area, &mut view, &env);
+            }
+            assert_eq!(view.resident_count(), 5);
+            assert_eq!(view.loaded_start, 2);
+        }
     }
 }

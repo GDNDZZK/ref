@@ -1,244 +1,33 @@
-//! Client-side mirror of a session: applies `SessionEvent`s, layout estimates, and sliding-window paging.
+//! Client-side mirror of a session: applies `SessionEvent`s and manages the contiguous message window.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use ref_proto::{
-    ImageData, Message, MessageLayoutMeta, MessageSource, PART_KIND_IMAGE, PART_KIND_REASONING,
-    PART_KIND_TEXT, PART_KIND_TOOL, Part, PartLayoutMeta, PermissionRequest, QuestionRequest, Role,
-    SOURCE_KIND_COMPACTION, SessionEvent, SessionInfo, SessionSnapshot, SessionStatus,
-    compute_layout_meta,
+    ImageData, Message, MessageSource, Part, PermissionRequest, QuestionRequest, Role,
+    SessionEvent, SessionInfo, SessionSnapshot, SessionStatus,
 };
 
 use crate::ui::chat::ChatState;
 use crate::util::apply_delta;
 
-/// Maximum materialized messages kept in a `SessionView` before evicting distant slots.
-pub const MAX_RESIDENT_MESSAGES: usize = 1000;
-const _: () = assert!(SessionView::page_size_for(MAX_RESIDENT_MESSAGES) <= ref_proto::PAGE_MAX);
+/// Default page size when fetching messages.
+pub const DEFAULT_PAGE_SIZE: usize = 100;
+/// Default resident message window size (`0` = unlimited / no eviction).
+pub const DEFAULT_MESSAGE_WINDOW_SIZE: usize = 100;
+const _: () =
+    assert!(SessionView::page_size_for(DEFAULT_MESSAGE_WINDOW_SIZE) <= ref_proto::PAGE_MAX);
 /// Debounce before sending a viewport-driven `Request::Messages` range query.
 pub const RANGE_DEBOUNCE: Duration = Duration::from_millis(80);
 
 /// How many recent messages are compared with queued prompt text.
 const QUEUED_MATCH_WINDOW: usize = 20;
 
-const MIN_ESTIMATE_WIDTH: usize = 20;
-const USER_BUBBLE_CHROME_COLS: usize = 5;
-const USER_BUBBLE_OVERHEAD_ROWS: usize = 2;
-const COMPACT_USER_MAX_LINES: usize = 6;
-const COMPACT_USER_INDENT_COLS: usize = 2;
-const MIN_ASSISTANT_INNER_COLS: usize = 10;
-const ASSISTANT_CONTENT_PAD: usize = 3;
-const ASSISTANT_FOOTER_ROWS: usize = 2;
-const ERROR_BANNER_ROWS: usize = 2;
-const CODE_BLOCK_BORDER_ROWS: usize = 2;
-const TABLE_OVERHEAD_ROWS: usize = 2;
-const TOOL_BOX_OVERHEAD_ROWS: usize = 2;
-const COMPACTION_ESTIMATE_ROWS: usize = 2;
-const REASONING_INDENT_COLS: usize = 2;
-const JUMP_LOOKBACK_DIVISOR: usize = 4;
-
 static VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn next_version() -> u64 {
     VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
-
-#[derive(Debug, Clone)]
-pub enum MessageSlot {
-    Materialized(Box<Message>),
-    Placeholder(MessageLayoutMeta),
-}
-
-impl MessageSlot {
-    pub fn id(&self) -> &str {
-        match self {
-            MessageSlot::Materialized(m) => &m.id,
-            MessageSlot::Placeholder(meta) => &meta.id,
-        }
-    }
-    pub fn is_compaction(&self) -> bool {
-        match self {
-            MessageSlot::Materialized(m) => {
-                m.role == Role::User && m.source == MessageSource::Compaction
-            }
-            MessageSlot::Placeholder(meta) => {
-                meta.role == Role::User && meta.source_kind == SOURCE_KIND_COMPACTION
-            }
-        }
-    }
-
-    pub fn is_materialized(&self) -> bool {
-        matches!(self, MessageSlot::Materialized(_))
-    }
-
-    pub fn as_message(&self) -> Option<&Message> {
-        match self {
-            MessageSlot::Materialized(m) => Some(m),
-            MessageSlot::Placeholder(_) => None,
-        }
-    }
-
-    pub fn as_message_mut(&mut self) -> Option<&mut Message> {
-        match self {
-            MessageSlot::Materialized(m) => Some(m),
-            MessageSlot::Placeholder(_) => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub fn as_meta(&self) -> Option<&MessageLayoutMeta> {
-        match self {
-            MessageSlot::Placeholder(meta) => Some(meta),
-            MessageSlot::Materialized(_) => None,
-        }
-    }
-}
-
-fn estimate_part_rows(
-    p: &PartLayoutMeta,
-    inner: usize,
-    details: bool,
-    thinking: bool,
-) -> (usize, bool) {
-    match p.kind.as_str() {
-        PART_KIND_TEXT => {
-            let base = (p.chars as usize)
-                .div_ceil(inner)
-                .max(p.lines as usize)
-                .max(1);
-            let extra = p.code_blocks as usize * CODE_BLOCK_BORDER_ROWS
-                + p.tables as usize * TABLE_OVERHEAD_ROWS;
-            (base + extra, false)
-        }
-        PART_KIND_REASONING => {
-            if thinking {
-                let r_inner = inner.saturating_sub(REASONING_INDENT_COLS).max(1);
-                let body = (p.chars as usize)
-                    .div_ceil(r_inner)
-                    .max(p.lines as usize)
-                    .max(1);
-                (1 + body, false)
-            } else {
-                (1, true)
-            }
-        }
-        PART_KIND_TOOL => {
-            if details {
-                (
-                    TOOL_BOX_OVERHEAD_ROWS + (p.tool_lines as usize).max(1),
-                    false,
-                )
-            } else {
-                (1, true)
-            }
-        }
-        PART_KIND_IMAGE => (1, false),
-        _ => (1, false),
-    }
-}
-
-/// Estimates the rendered row count of an unloaded message from its [`MessageLayoutMeta`].
-pub fn estimate_lines(
-    meta: &MessageLayoutMeta,
-    width: usize,
-    details: bool,
-    thinking: bool,
-    compact: bool,
-) -> usize {
-    let w = width.max(MIN_ESTIMATE_WIDTH);
-    if compact {
-        return estimate_compact_lines(meta, w);
-    }
-    match meta.role {
-        Role::User => {
-            if meta.source_kind == SOURCE_KIND_COMPACTION {
-                return COMPACTION_ESTIMATE_ROWS;
-            }
-            let inner = w.saturating_sub(USER_BUBBLE_CHROME_COLS).max(1);
-            let mut body = 0usize;
-            let mut has_image = false;
-            for p in &meta.parts {
-                match p.kind.as_str() {
-                    PART_KIND_TEXT => {
-                        let wrapped = (p.chars as usize)
-                            .div_ceil(inner)
-                            .max(p.lines as usize)
-                            .max(1);
-                        body += wrapped;
-                    }
-                    PART_KIND_IMAGE => has_image = true,
-                    _ => {}
-                }
-            }
-            if body == 0 && !has_image {
-                body = 1;
-            }
-            USER_BUBBLE_OVERHEAD_ROWS + body + usize::from(has_image)
-        }
-        Role::Assistant => {
-            let inner = w
-                .saturating_sub(ASSISTANT_CONTENT_PAD)
-                .max(MIN_ASSISTANT_INNER_COLS);
-            let mut rows = 0usize;
-            let mut prev_single = false;
-            for (idx, p) in meta.parts.iter().enumerate() {
-                let (part_rows, single) = estimate_part_rows(p, inner, details, thinking);
-                if idx > 0 && !(prev_single && single) {
-                    rows += 1;
-                }
-                prev_single = single;
-                rows += part_rows;
-            }
-            if meta.has_error {
-                rows += ERROR_BANNER_ROWS;
-            }
-            (rows + ASSISTANT_FOOTER_ROWS).max(1)
-        }
-    }
-}
-
-fn estimate_compact_lines(meta: &MessageLayoutMeta, w: usize) -> usize {
-    match meta.role {
-        Role::User => {
-            if meta.source_kind == SOURCE_KIND_COMPACTION {
-                return 1;
-            }
-            let inner = w.saturating_sub(COMPACT_USER_INDENT_COLS).max(1);
-            let lines: usize = meta
-                .parts
-                .iter()
-                .filter(|p| p.kind == PART_KIND_TEXT)
-                .map(|p| (p.chars as usize).div_ceil(inner).max(p.lines as usize))
-                .sum();
-            let capped = lines.clamp(1, COMPACT_USER_MAX_LINES);
-            1 + capped + usize::from(lines > COMPACT_USER_MAX_LINES)
-        }
-        Role::Assistant => {
-            let mut rows = 0usize;
-            for p in &meta.parts {
-                rows += match p.kind.as_str() {
-                    PART_KIND_TEXT => (p.chars as usize).div_ceil(w).max(p.lines as usize).max(1),
-                    _ => 1,
-                };
-            }
-            rows += usize::from(meta.has_error);
-            rows.max(1)
-        }
-    }
-}
-
-fn fallback_meta(seq: u64) -> MessageLayoutMeta {
-    MessageLayoutMeta {
-        seq,
-        id: format!("seq-{seq}"),
-        role: Role::Assistant,
-        source_kind: String::new(),
-        has_error: false,
-        parts: Vec::new(),
-    }
-}
-
 /// A prompt sent while the session was busy, not yet appended by the server.
 #[derive(Debug, Clone)]
 pub struct Queued {
@@ -315,8 +104,11 @@ impl CompactionStreamState {
 
 pub struct SessionView {
     pub info: SessionInfo,
-    pub slots: Vec<MessageSlot>,
-    /// Parallel to `slots`: bumped on every change (render cache key).
+    /// Contiguous loaded window `[loaded_start .. loaded_end())`.
+    pub messages: Vec<Message>,
+    /// 0-based sequence index of `messages[0]` on the server.
+    pub loaded_start: u64,
+    /// Parallel to `messages`: bumped on every change (render cache key).
     pub versions: Vec<u64>,
     index: HashMap<String, usize>,
     pub permissions: Vec<PermissionRequest>,
@@ -336,7 +128,7 @@ pub struct SessionView {
     pub foreground: bool,
     /// Total message sequence count reported by the server.
     pub total_messages: u64,
-    /// Unloaded messages remain before the resident window.
+    /// Unloaded messages remain before `loaded_start`.
     pub more_before: bool,
     /// An in-flight `Request::Messages` range query: `(history_gen, start_seq, end_seq)`.
     pub range_pending: Option<(u64, usize, usize)>,
@@ -344,13 +136,18 @@ pub struct SessionView {
     pub range_due: Option<(Instant, usize, usize)>,
     /// Stopped asking for ranges after an error until the next snapshot or reset.
     pub range_halted: bool,
-    /// Set when slots materialized or evicted outside follow mode so scroll anchor re-syncs.
+    /// Set when head messages are trimmed outside follow mode so scroll anchor re-syncs.
     pub needs_anchor_restore: bool,
-    /// Bumped whenever the message list is replaced; stale page responses are dropped.
+    /// Pending jump target (0-based sequence) to scroll to after the next layout pass.
+    pub pending_jump_seq: Option<u64>,
+    /// Bumped whenever the message window is replaced; stale page responses are dropped.
     pub history_gen: u64,
-    /// Client-side resident message window size (`0` = unlimited / load all).
+    /// Client-side resident message window size (`0` = unlimited / no eviction).
     pub message_window_size: usize,
     pub compaction_stream: CompactionStreamState,
+    /// IDs of off-window `SessionEvent::Message` updates received while viewing older history,
+    /// so repeated updates to the same streaming message only increment `total_messages` once.
+    off_window_ids: HashSet<String>,
 }
 
 impl SessionView {
@@ -358,7 +155,8 @@ impl SessionView {
         let busy = !info.status.is_idle();
         SessionView {
             info,
-            slots: Vec::new(),
+            messages: Vec::new(),
+            loaded_start: 0,
             versions: Vec::new(),
             index: HashMap::new(),
             permissions: Vec::new(),
@@ -376,9 +174,11 @@ impl SessionView {
             range_due: None,
             range_halted: false,
             needs_anchor_restore: false,
+            pending_jump_seq: None,
             history_gen: 0,
-            message_window_size: MAX_RESIDENT_MESSAGES,
+            message_window_size: DEFAULT_MESSAGE_WINDOW_SIZE,
             compaction_stream: CompactionStreamState::default(),
+            off_window_ids: HashSet::new(),
         }
     }
 
@@ -397,46 +197,42 @@ impl SessionView {
 
     pub const fn page_size_for(size: usize) -> usize {
         if size == 0 {
+            DEFAULT_PAGE_SIZE
+        } else if size > ref_proto::PAGE_MAX {
             ref_proto::PAGE_MAX
         } else {
-            let half = size / 2;
-            let min_page = if size < 100 { size } else { 100 };
-            if half < min_page {
-                min_page
-            } else if half > ref_proto::PAGE_MAX {
-                ref_proto::PAGE_MAX
-            } else {
-                half
-            }
+            size
         }
+    }
+
+    pub const fn effective_window_size_for(size: usize) -> usize {
+        if size == 0 { 0 } else { size.saturating_mul(2) }
     }
 
     pub fn page_size(&self) -> usize {
         Self::page_size_for(self.message_window_size)
     }
 
-    pub fn evict_margin(&self) -> usize {
-        self.message_window_size / 2
+    pub fn effective_window_size(&self) -> usize {
+        Self::effective_window_size_for(self.message_window_size)
     }
 
-    pub fn tail_keep(&self) -> usize {
-        self.message_window_size
+    pub fn loaded_end(&self) -> u64 {
+        self.loaded_start + self.messages.len() as u64
     }
 
-    pub fn newest_missing_range(&self) -> Option<(usize, usize)> {
-        let mut gap_end = self.slots.len();
-        while gap_end > 0 && self.slots[gap_end - 1].is_materialized() {
-            gap_end -= 1;
-        }
-        if gap_end == 0 {
+    pub fn has_newer(&self) -> bool {
+        self.loaded_end() < self.total_messages
+    }
+
+    /// Bottom-most visible 1-based message index and total message count for the status bar.
+    pub fn visible_message_pos(&self) -> Option<(u64, u64)> {
+        if self.total_messages == 0 || self.messages.is_empty() {
             return None;
         }
-        let mut gap_start = gap_end - 1;
-        while gap_start > 0 && !self.slots[gap_start - 1].is_materialized() {
-            gap_start -= 1;
-        }
-        let start = gap_end.saturating_sub(ref_proto::PAGE_MAX).max(gap_start);
-        Some((start, gap_end))
+        let (_, vis_end) = self.chat.visible_seq_range?;
+        let cur = (vis_end as u64).clamp(1, self.total_messages);
+        Some((cur, self.total_messages))
     }
 
     pub fn is_busy(&self) -> bool {
@@ -444,29 +240,27 @@ impl SessionView {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+        self.messages.is_empty()
     }
 
-    pub fn message_at(&self, seq: usize) -> Option<&Message> {
-        self.slots.get(seq).and_then(MessageSlot::as_message)
+    pub fn message_at(&self, index: usize) -> Option<&Message> {
+        self.messages.get(index)
     }
 
-    pub fn message_at_mut(&mut self, seq: usize) -> Option<&mut Message> {
-        self.slots
-            .get_mut(seq)
-            .and_then(MessageSlot::as_message_mut)
+    pub fn message_at_mut(&mut self, index: usize) -> Option<&mut Message> {
+        self.messages.get_mut(index)
     }
 
     pub fn last_message(&self) -> Option<&Message> {
-        self.slots.iter().rev().find_map(MessageSlot::as_message)
+        self.messages.last()
     }
 
     pub fn materialized_iter(&self) -> impl DoubleEndedIterator<Item = &Message> {
-        self.slots.iter().filter_map(MessageSlot::as_message)
+        self.messages.iter()
     }
 
     pub fn resident_count(&self) -> usize {
-        self.slots.iter().filter(|s| s.is_materialized()).count()
+        self.messages.len()
     }
 
     /// How long the current run has been going (ms), if busy.
@@ -479,8 +273,14 @@ impl SessionView {
 
     fn reindex(&mut self) {
         self.index.clear();
-        for (i, slot) in self.slots.iter().enumerate() {
-            self.index.insert(slot.id().to_string(), i);
+        for (i, m) in self.messages.iter().enumerate() {
+            self.index.insert(m.id.clone(), i);
+        }
+        if !self.has_newer() {
+            self.off_window_ids.clear();
+        } else if !self.off_window_ids.is_empty() {
+            self.off_window_ids
+                .retain(|id| !self.index.contains_key(id));
         }
     }
 
@@ -493,7 +293,6 @@ impl SessionView {
             snap.more_before,
             snap.total_messages,
             snap.start_seq,
-            snap.layout_metas,
         );
         self.permissions = snap.pending_permissions;
         self.questions = snap.pending_questions;
@@ -501,49 +300,192 @@ impl SessionView {
         self.closed = false;
     }
 
-    fn set_window(
+    pub fn set_window(
         &mut self,
         msgs: Vec<Message>,
-        more_before: bool,
+        _more_before: bool,
         total_messages: u64,
         start_seq: u64,
-        layout_metas: Vec<MessageLayoutMeta>,
     ) {
-        let start = start_seq as usize;
-        let total = (total_messages as usize).max(start + msgs.len());
-        let mut slots: Vec<MessageSlot> = (0..total)
-            .map(|seq| MessageSlot::Placeholder(fallback_meta(seq as u64)))
-            .collect();
-        for meta in layout_metas {
-            let seq = meta.seq as usize;
-            if seq < start && seq < total {
-                slots[seq] = MessageSlot::Placeholder(meta);
-            }
-        }
-        for (offset, m) in msgs.into_iter().enumerate() {
-            if start + offset < total {
-                slots[start + offset] = MessageSlot::Materialized(Box::new(m));
-            }
-        }
-        self.slots = slots;
-        self.versions = self.slots.iter().map(|_| next_version()).collect();
-        self.total_messages = total as u64;
-        self.more_before = more_before || self.slots.first().is_some_and(|s| !s.is_materialized());
+        self.messages = msgs;
+        self.loaded_start = start_seq;
+        self.versions = self.messages.iter().map(|_| next_version()).collect();
+        self.total_messages = total_messages.max(self.loaded_end());
+        self.more_before = self.loaded_start > 0;
         self.range_pending = None;
         self.range_due = None;
         self.range_halted = false;
         self.needs_anchor_restore = false;
+        self.pending_jump_seq = None;
         self.history_gen += 1;
+        self.off_window_ids.clear();
         self.reindex();
         self.drop_matched_queued();
     }
 
-    /// Computes `[start, end)` sequence range to load for the current viewport, if any.
-    pub fn desired_range(&self) -> Option<(usize, usize)> {
+    /// Replaces the current resident window (used on `/jump` or returning to latest).
+    pub fn replace_range(&mut self, msgs: Vec<Message>, start_seq: u64) {
+        self.messages = msgs;
+        self.loaded_start = start_seq;
+        self.versions = self.messages.iter().map(|_| next_version()).collect();
+        self.total_messages = self.total_messages.max(self.loaded_end());
+        self.more_before = self.loaded_start > 0;
+        self.range_pending = None;
+        self.range_due = None;
+        self.range_halted = false;
+        self.needs_anchor_restore = false;
+        self.pending_jump_seq = None;
+        self.history_gen += 1;
+        self.chat.sel = None;
+        self.chat.last_total = 0;
+        self.chat.new_below = false;
+        self.chat.new_rows = 0;
+        self.reindex();
+        self.drop_matched_queued();
+    }
+
+    /// Prepends an older page at `start_seq`, evicting excess from the tail with hysteresis
+    /// (exempting live/unfinished messages).
+    pub fn prepend_page(&mut self, mut msgs: Vec<Message>, start_seq: u64) -> bool {
+        if msgs.is_empty() {
+            self.more_before = self.loaded_start > 0;
+            return false;
+        }
+        if self.messages.is_empty() {
+            self.replace_range(msgs, start_seq);
+            return true;
+        }
+        if start_seq >= self.loaded_start {
+            self.more_before = self.loaded_start > 0;
+            return false;
+        }
+        let expected_end = start_seq + msgs.len() as u64;
+        if expected_end > self.loaded_start {
+            msgs.truncate((self.loaded_start - start_seq) as usize);
+        } else if expected_end < self.loaded_start {
+            // Non-contiguous gap: reset window cleanly instead of introducing a hole.
+            self.replace_range(msgs, start_seq);
+            return true;
+        }
+        let added = msgs.len();
+        if added == 0 {
+            return false;
+        }
+        let mut new_msgs = msgs;
+        new_msgs.append(&mut self.messages);
+        self.messages = new_msgs;
+
+        let mut new_vers: Vec<u64> = (0..added).map(|_| next_version()).collect();
+        new_vers.append(&mut self.versions);
+        self.versions = new_vers;
+        self.loaded_start = start_seq;
+
+        let eff = self.effective_window_size();
+        if eff > 0 && self.messages.len() > eff {
+            let excess = self.messages.len() - eff;
+            let max_drop = excess.min(self.messages.len().saturating_sub(added));
+            for _ in 0..max_drop {
+                if self.messages.last().is_some_and(message_live) {
+                    break;
+                }
+                self.messages.pop();
+                self.versions.pop();
+            }
+        }
+        self.more_before = self.loaded_start > 0;
+        self.chat.last_total = 0;
+        self.reindex();
+        self.drop_matched_queued();
+        true
+    }
+
+    /// Appends a newer page at `start_seq`, evicting excess from the head with hysteresis
+    /// (exempting live/unfinished messages). Returns the number of head messages trimmed.
+    pub fn append_page(&mut self, mut msgs: Vec<Message>, start_seq: u64) -> usize {
+        if msgs.is_empty() {
+            return 0;
+        }
+        if self.messages.is_empty() {
+            self.replace_range(msgs, start_seq);
+            return 0;
+        }
+        let cur_end = self.loaded_end();
+        if start_seq < cur_end {
+            let skip = (cur_end - start_seq) as usize;
+            if skip >= msgs.len() {
+                return 0;
+            }
+            msgs.drain(..skip);
+        } else if start_seq > cur_end {
+            self.replace_range(msgs, start_seq);
+            return 0;
+        }
+        let added = msgs.len();
+        self.versions.extend((0..added).map(|_| next_version()));
+        self.messages.extend(msgs);
+        self.total_messages = self.total_messages.max(self.loaded_end());
+
+        let mut dropped = 0usize;
+        let eff = self.effective_window_size();
+        if eff > 0 && self.messages.len() > eff {
+            let excess = self.messages.len() - eff;
+            let max_drop = excess.min(self.messages.len().saturating_sub(added));
+            while dropped < max_drop {
+                if self.messages.get(dropped).is_some_and(message_live) {
+                    break;
+                }
+                dropped += 1;
+            }
+            if dropped > 0 {
+                self.messages.drain(..dropped);
+                self.versions.drain(..dropped);
+                self.loaded_start += dropped as u64;
+                self.needs_anchor_restore = true;
+            }
+        }
+        self.more_before = self.loaded_start > 0;
+        self.chat.last_total = 0;
+        self.reindex();
+        self.drop_matched_queued();
+        dropped
+    }
+
+    /// Trims head messages so at most `keep_tail` remain (used when backgrounding/leaving a view).
+    pub fn trim_to_tail(&mut self, keep_tail: usize) {
+        if self.message_window_size == 0 || keep_tail == 0 {
+            return;
+        }
+        let cutoff = self.messages.len().saturating_sub(keep_tail);
+        if cutoff == 0 {
+            return;
+        }
+        let mut drop_n = 0usize;
+        while drop_n < cutoff {
+            if self.messages.get(drop_n).is_some_and(message_live) {
+                break;
+            }
+            drop_n += 1;
+        }
+        if drop_n == 0 {
+            return;
+        }
+        self.messages.drain(..drop_n);
+        self.versions.drain(..drop_n);
+        self.loaded_start += drop_n as u64;
+        self.more_before = self.loaded_start > 0;
+        self.chat.last_total = 0;
+        if !self.chat.follow {
+            self.needs_anchor_restore = true;
+        }
+        self.reindex();
+    }
+
+    /// Computes `(start_seq, end_seq, is_older)` for viewport-driven page loading, if needed.
+    pub fn desired_page_range(&self) -> Option<(usize, usize, bool)> {
         if !self.loaded
             || self.range_halted
             || self.range_pending.is_some()
-            || self.slots.is_empty()
+            || self.messages.is_empty()
         {
             return None;
         }
@@ -551,182 +493,22 @@ impl SessionView {
         if h == 0 {
             return None;
         }
-        let (vis_start, vis_end) = self.chat.visible_seq_range?;
-        let len = self.slots.len();
-        let vs = vis_start.min(len);
-        let ve = vis_end.min(len);
-        let at_top = self.chat.top() <= h;
-        let probe_start = if at_top { vs.saturating_sub(2) } else { vs };
-        let mut first_p = None;
-        let mut last_p = None;
-        for (seq, slot) in self.slots.iter().enumerate().take(ve).skip(probe_start) {
-            if !slot.is_materialized() {
-                if first_p.is_none() {
-                    first_p = Some(seq);
-                }
-                last_p = Some(seq);
+        let page = self.page_size();
+        if self.loaded_start > 0 && !self.chat.follow && self.chat.top() <= h {
+            let end = self.loaded_start as usize;
+            let start = end.saturating_sub(page);
+            return (start < end).then_some((start, end, true));
+        }
+        if self.has_newer() {
+            let max_scroll = self.chat.max_scroll().round().max(0.0) as usize;
+            if self.chat.follow || self.chat.top() + h >= max_scroll {
+                let start = self.loaded_end() as usize;
+                let end = (start + page).min(self.total_messages as usize);
+                return (start < end).then_some((start, end, false));
             }
         }
-        let (first_p, last_p) = match (first_p, last_p) {
-            (Some(a), Some(b)) => (a, b),
-            _ => return None,
-        };
-        let mut gap_start = first_p;
-        while gap_start > 0 && !self.slots[gap_start - 1].is_materialized() {
-            gap_start -= 1;
-        }
-        let mut gap_end = last_p + 1;
-        while gap_end < len && !self.slots[gap_end].is_materialized() {
-            gap_end += 1;
-        }
-        let page_size = self.page_size();
-        if gap_end - gap_start <= page_size {
-            return Some((gap_start, gap_end));
-        }
-        // Scrolling up into a gap immediately above materialized messages: fetch the tail of the gap.
-        if last_p + 1 == gap_end && gap_end < len {
-            let start = gap_end.saturating_sub(page_size).max(gap_start);
-            return Some((start, gap_end));
-        }
-        if first_p == gap_start {
-            return Some((gap_start, (gap_start + page_size).min(gap_end)));
-        }
-        let start = first_p
-            .saturating_sub(page_size / JUMP_LOOKBACK_DIVISOR)
-            .max(gap_start);
-        let end = (start + page_size).min(gap_end);
-        let start = end.saturating_sub(page_size).max(gap_start);
-        Some((start, end))
+        None
     }
-
-    /// Materializes messages returned by `Request::Messages` at `start_seq`.
-    pub fn apply_messages_range(
-        &mut self,
-        generation: u64,
-        start_seq: usize,
-        messages: Vec<Message>,
-        more_before: bool,
-    ) -> bool {
-        if generation != self.history_gen {
-            return false;
-        }
-        self.range_pending = None;
-        self.range_halted = false;
-        if messages.is_empty() {
-            if start_seq == 0 {
-                self.more_before = more_before;
-            }
-            return false;
-        }
-        let mut changed = false;
-        for (offset, msg) in messages.into_iter().enumerate() {
-            let seq = start_seq + offset;
-            if seq >= self.slots.len() {
-                break;
-            }
-            let old_id = self.slots[seq].id();
-            if old_id != msg.id {
-                let old_id = old_id.to_string();
-                self.index.remove(&old_id);
-                self.index.insert(msg.id.clone(), seq);
-            } else {
-                self.index.entry(msg.id.clone()).or_insert(seq);
-            }
-            self.slots[seq] = MessageSlot::Materialized(Box::new(msg));
-            self.versions[seq] = next_version();
-            changed = true;
-        }
-        if changed {
-            self.needs_anchor_restore = true;
-        }
-        self.more_before = self.slots.first().is_some_and(|s| !s.is_materialized())
-            || (start_seq == 0 && more_before);
-        changed
-    }
-
-    /// Evicts materialized messages outside `[visible_start - evict_margin, visible_end + evict_margin]` back to
-    /// `Placeholder` when resident count exceeds `message_window_size` (`0` = unlimited / no-op).
-    pub fn evict_outside(&mut self, visible_start: usize, visible_end: usize) {
-        if self.message_window_size == 0 {
-            return;
-        }
-        let max_resident = self.message_window_size;
-        let margin = self.evict_margin();
-        let mut resident = self.resident_count();
-        if resident <= max_resident {
-            return;
-        }
-        let len = self.slots.len();
-        let vs = visible_start.min(len);
-        let ve = visible_end.min(len);
-        let keep_start = vs.saturating_sub(margin);
-        let keep_end = (ve + margin).min(len);
-        let mut evicted_any = false;
-        let center = (vs + ve) / 2;
-        let mut outer_candidates: Vec<usize> = (0..len)
-            .filter(|&seq| {
-                (seq < keep_start || seq >= keep_end) && self.slots[seq].is_materialized()
-            })
-            .collect();
-        outer_candidates.sort_by_key(|&seq| std::cmp::Reverse(seq.abs_diff(center)));
-        for seq in outer_candidates {
-            if resident <= max_resident {
-                break;
-            }
-            if self.evict_slot(seq) {
-                resident -= 1;
-                evicted_any = true;
-            }
-        }
-        if resident > max_resident {
-            let center = (vs + ve) / 2;
-            let mut candidates: Vec<usize> = (0..len)
-                .filter(|&seq| (seq < vs || seq >= ve) && self.slots[seq].is_materialized())
-                .collect();
-            candidates.sort_by_key(|&seq| std::cmp::Reverse(seq.abs_diff(center)));
-            for seq in candidates {
-                if resident <= max_resident {
-                    break;
-                }
-                if self.evict_slot(seq) {
-                    resident -= 1;
-                    evicted_any = true;
-                }
-            }
-        }
-        if evicted_any {
-            self.needs_anchor_restore = true;
-            self.more_before = self.slots.first().is_some_and(|s| !s.is_materialized());
-        }
-    }
-
-    /// Trims resident messages older than the newest `keep_tail` back to placeholders.
-    pub fn trim_to_tail(&mut self, keep_tail: usize) {
-        if self.message_window_size == 0 {
-            return;
-        }
-        let cutoff = self.slots.len().saturating_sub(keep_tail);
-        if cutoff == 0 {
-            return;
-        }
-        for seq in 0..cutoff {
-            self.evict_slot(seq);
-        }
-        self.more_before = self.slots.first().is_some_and(|s| !s.is_materialized());
-    }
-
-    fn evict_slot(&mut self, seq: usize) -> bool {
-        let Some(msg) = self.slots.get(seq).and_then(MessageSlot::as_message) else {
-            return false;
-        };
-        let meta = compute_layout_meta(seq as u64, msg);
-        self.slots[seq] = MessageSlot::Placeholder(meta);
-        if let Some(v) = self.versions.get_mut(seq) {
-            *v = next_version();
-        }
-        true
-    }
-
     pub fn set_info(&mut self, info: SessionInfo) {
         let was_idle = self.info.status.is_idle();
         let idle = info.status.is_idle();
@@ -743,12 +525,12 @@ impl SessionView {
         }
     }
 
-    /// Slot index of a message by id.
+    /// Local index of a message by id within `self.messages`.
     pub fn find(&self, id: &str) -> Option<usize> {
         self.index
             .get(id)
             .copied()
-            .filter(|&i| i < self.slots.len())
+            .filter(|&i| i < self.messages.len())
     }
 
     fn touch(&mut self, i: usize) {
@@ -770,14 +552,26 @@ impl SessionView {
                     self.compaction_stream.clear();
                 }
                 if let Some(i) = self.find(&message.id) {
-                    self.slots[i] = MessageSlot::Materialized(Box::new(message));
+                    self.messages[i] = message;
                     self.touch(i);
-                } else {
-                    self.index.insert(message.id.clone(), self.slots.len());
-                    self.slots
-                        .push(MessageSlot::Materialized(Box::new(message)));
+                } else if self.loaded_end() == self.total_messages {
+                    self.off_window_ids.remove(&message.id);
+                    self.index.insert(message.id.clone(), self.messages.len());
+                    self.messages.push(message);
                     self.versions.push(next_version());
-                    self.total_messages = self.slots.len() as u64;
+                    self.total_messages += 1;
+                    let eff = self.effective_window_size();
+                    if self.chat.follow && eff > 0 && self.messages.len() > eff {
+                        self.trim_to_tail(eff);
+                    }
+                } else {
+                    // Viewing older history: track new arrival count without breaking window contiguity.
+                    if self.off_window_ids.insert(message.id) {
+                        self.total_messages += 1;
+                    }
+                    if !self.chat.follow {
+                        self.chat.new_below = true;
+                    }
                 }
                 self.drop_matched_queued();
             }
@@ -817,18 +611,19 @@ impl SessionView {
             }
             SessionEvent::Removed { message_id } => {
                 if let Some(i) = self.find(&message_id) {
-                    self.slots.remove(i);
+                    self.messages.remove(i);
                     self.versions.remove(i);
                     self.index.remove(&message_id);
-                    for (j, slot) in self.slots.iter_mut().enumerate().skip(i) {
-                        if let MessageSlot::Placeholder(meta) = slot {
-                            meta.seq = j as u64;
-                        }
-                        if let Some(idx) = self.index.get_mut(slot.id()) {
+                    for (j, m) in self.messages.iter().enumerate().skip(i) {
+                        if let Some(idx) = self.index.get_mut(&m.id) {
                             *idx = j;
                         }
                     }
-                    self.total_messages = self.slots.len() as u64;
+                    self.total_messages = self.total_messages.saturating_sub(1);
+                } else {
+                    self.off_window_ids.remove(&message_id);
+                    self.total_messages =
+                        self.total_messages.saturating_sub(1).max(self.loaded_end());
                 }
             }
             SessionEvent::Reset {
@@ -836,15 +631,9 @@ impl SessionView {
                 more_before,
                 total_messages,
                 start_seq,
-                layout_metas,
+                layout_metas: _,
             } => {
-                self.set_window(
-                    messages,
-                    more_before,
-                    total_messages,
-                    start_seq,
-                    layout_metas,
-                );
+                self.set_window(messages, more_before, total_messages, start_seq);
                 self.compaction_stream.clear();
             }
             SessionEvent::Permission { request } => {
@@ -918,12 +707,10 @@ impl SessionView {
             return;
         }
         let tail: Vec<String> = self
-            .slots
+            .messages
             .iter()
             .rev()
             .take(QUEUED_MATCH_WINDOW)
-            .filter_map(MessageSlot::as_message)
-            .filter(|m| m.role == Role::User && m.source == MessageSource::Human)
             .map(|m| m.raw_text().trim().to_string())
             .collect();
         let index = &self.index;
@@ -1175,254 +962,167 @@ mod tests {
     }
 
     #[test]
-    fn estimate_lines_accounts_for_width_code_tables_and_toggles() {
-        let user_meta = MessageLayoutMeta {
-            seq: 0,
-            id: "u0".into(),
-            role: Role::User,
-            source_kind: "human".into(),
-            has_error: false,
-            parts: vec![PartLayoutMeta {
-                kind: "text".into(),
-                chars: 120,
-                lines: 1,
-                code_blocks: 0,
-                code_lines: 0,
-                tables: 0,
-                tool: None,
-                tool_lines: 0,
-                width: None,
-                height: None,
-            }],
-        };
-        let wide = estimate_lines(&user_meta, 100, false, false, false);
-        let narrow = estimate_lines(&user_meta, 30, false, false, false);
-        assert!(narrow > wide, "narrow={narrow} wide={wide}");
-
-        let asst_meta = MessageLayoutMeta {
-            seq: 1,
-            id: "a1".into(),
-            role: Role::Assistant,
-            source_kind: "human".into(),
-            has_error: false,
-            parts: vec![
-                PartLayoutMeta {
-                    kind: "reasoning".into(),
-                    chars: 200,
-                    lines: 3,
-                    code_blocks: 0,
-                    code_lines: 0,
-                    tables: 0,
-                    tool: None,
-                    tool_lines: 0,
-                    width: None,
-                    height: None,
-                },
-                PartLayoutMeta {
-                    kind: "tool".into(),
-                    chars: 80,
-                    lines: 12,
-                    code_blocks: 0,
-                    code_lines: 0,
-                    tables: 0,
-                    tool: Some("bash".into()),
-                    tool_lines: 12,
-                    width: None,
-                    height: None,
-                },
-                PartLayoutMeta {
-                    kind: "text".into(),
-                    chars: 150,
-                    lines: 4,
-                    code_blocks: 1,
-                    code_lines: 2,
-                    tables: 1,
-                    tool: None,
-                    tool_lines: 0,
-                    width: None,
-                    height: None,
-                },
-            ],
-        };
-        let collapsed = estimate_lines(&asst_meta, 80, false, false, false);
-        let expanded = estimate_lines(&asst_meta, 80, true, true, false);
-        assert!(
-            expanded > collapsed,
-            "expanded={expanded} collapsed={collapsed}"
-        );
-    }
-
-    #[test]
-    fn eviction_and_trim_bound_resident_messages() {
+    fn page_size_and_effective_window_size_rules() {
         let mut v = SessionView::new(info(), true);
-        let total = 1450usize;
-        let msgs: Vec<Message> = (0..total)
-            .map(|i| {
-                let mut m = msg(&format!("m{i}"), Role::User);
-                m.parts.push(Part::Text {
-                    text: format!("message {i}"),
-                    time: 0,
-                });
-                m
-            })
-            .collect();
-        v.load_snapshot(SessionSnapshot {
-            info: info(),
-            messages: msgs,
-            more_before: false,
-            total_messages: total as u64,
-            start_seq: 0,
-            layout_metas: vec![],
-            pending_permissions: vec![],
-            pending_questions: vec![],
-            queued: vec![],
-        });
-        assert_eq!(v.resident_count(), total);
-
-        // Evict keeping a window around [10..20] -> resident count <= MAX_RESIDENT_MESSAGES.
-        v.evict_outside(10, 20);
-        assert!(v.resident_count() <= MAX_RESIDENT_MESSAGES);
-        assert!(v.slots[15].is_materialized());
-        assert!(!v.slots[1440].is_materialized());
-
-        // Trim to tail keeps only newest `tail_keep()` messages.
-        v.slots[1440] = MessageSlot::Materialized(Box::new(msg("m1440", Role::User)));
-        v.trim_to_tail(v.tail_keep());
-        assert!(!v.slots[15].is_materialized());
-        assert!(v.slots[1440].is_materialized());
-        assert!(v.more_before);
-    }
-    #[test]
-    fn removed_shifts_trailing_placeholder_seqs_and_index() {
-        let mut v = SessionView::new(info(), true);
-        let m0 = msg("m0", Role::User);
-        let m1 = msg("m1", Role::Assistant);
-        let m2 = msg("m2", Role::User);
-        let mut p1 = compute_layout_meta(1, &m1);
-        p1.id = "p1".into();
-        let mut p2 = compute_layout_meta(2, &m2);
-        p2.id = "p2".into();
-        v.load_snapshot(SessionSnapshot {
-            info: info(),
-            messages: vec![m0],
-            more_before: false,
-            total_messages: 1,
-            start_seq: 0,
-            layout_metas: vec![],
-            pending_permissions: vec![],
-            pending_questions: vec![],
-            queued: vec![],
-        });
-        v.slots.push(MessageSlot::Placeholder(p1));
-        v.versions.push(next_version());
-        v.slots.push(MessageSlot::Placeholder(p2));
-        v.versions.push(next_version());
-        v.total_messages = 3;
-        v.reindex();
-
-        assert!(v.apply(SessionEvent::Removed {
-            message_id: "m0".into()
-        }));
-        assert_eq!(v.find("m0"), None);
-        assert_eq!(v.find("p1"), Some(0));
-        assert_eq!(v.find("p2"), Some(1));
-        assert_eq!(v.slots[0].as_meta().unwrap().seq, 0);
-        assert_eq!(v.slots[1].as_meta().unwrap().seq, 1);
-    }
-
-    #[test]
-    fn unlimited_window_skips_eviction_and_chunks_newest_missing_range() {
-        let mut v = SessionView::new(info(), true).with_message_window_size(0);
-        assert!(v.is_window_unlimited());
-        assert_eq!(v.page_size(), ref_proto::PAGE_MAX);
-        assert_eq!(v.tail_keep(), 0);
-
-        let total = 2350usize;
-        let metas: Vec<MessageLayoutMeta> = (0..2200)
-            .map(|i| compute_layout_meta(i as u64, &msg(&format!("m{i}"), Role::User)))
-            .collect();
-        let tail: Vec<Message> = (2200..total)
-            .map(|i| msg(&format!("m{i}"), Role::User))
-            .collect();
-        v.load_snapshot(SessionSnapshot {
-            info: info(),
-            messages: tail,
-            more_before: true,
-            total_messages: total as u64,
-            start_seq: 2200,
-            layout_metas: metas,
-            pending_permissions: vec![],
-            pending_questions: vec![],
-            queued: vec![],
-        });
-        assert_eq!(v.newest_missing_range(), Some((1200, 2200)));
-        let chunk1: Vec<Message> = (1200..2200)
-            .map(|i| msg(&format!("m{i}"), Role::User))
-            .collect();
-        assert!(v.apply_messages_range(v.history_gen, 1200, chunk1, true));
-        assert_eq!(v.newest_missing_range(), Some((200, 1200)));
-        let chunk2: Vec<Message> = (200..1200)
-            .map(|i| msg(&format!("m{i}"), Role::User))
-            .collect();
-        assert!(v.apply_messages_range(v.history_gen, 200, chunk2, true));
-        assert_eq!(v.newest_missing_range(), Some((0, 200)));
-        let chunk3: Vec<Message> = (0..200)
-            .map(|i| msg(&format!("m{i}"), Role::User))
-            .collect();
-        assert!(v.apply_messages_range(v.history_gen, 0, chunk3, false));
-        assert_eq!(v.newest_missing_range(), None);
-        assert_eq!(v.resident_count(), total);
-
-        v.evict_outside(2300, 2350);
-        v.trim_to_tail(100);
-        assert_eq!(v.resident_count(), total);
-    }
-
-    #[test]
-    fn custom_positive_window_sizes_control_paging_and_eviction() {
-        let mut v = SessionView::new(info(), true).with_message_window_size(50);
-        assert!(!v.is_window_unlimited());
-        assert_eq!(v.page_size(), 50);
-        assert_eq!(v.evict_margin(), 25);
-        assert_eq!(v.tail_keep(), 50);
-
-        v.set_message_window_size(200);
+        assert_eq!(v.message_window_size, DEFAULT_MESSAGE_WINDOW_SIZE);
         assert_eq!(v.page_size(), 100);
-        assert_eq!(v.evict_margin(), 100);
-        assert_eq!(v.tail_keep(), 200);
+        assert_eq!(v.effective_window_size(), 200);
 
-        v.set_message_window_size(3000);
-        assert_eq!(v.page_size(), 1000);
-        assert_eq!(v.evict_margin(), 1500);
-        assert_eq!(v.tail_keep(), 3000);
+        v.set_message_window_size(50);
+        assert_eq!(v.page_size(), 50);
+        assert_eq!(v.effective_window_size(), 100);
 
-        let msgs: Vec<Message> = (0..1500)
-            .map(|i| msg(&format!("m{i}"), Role::User))
-            .collect();
+        v.set_message_window_size(0);
+        assert!(v.is_window_unlimited());
+        assert_eq!(v.page_size(), 100);
+        assert_eq!(v.effective_window_size(), 0);
+
+        v.set_message_window_size(2500);
+        assert_eq!(v.page_size(), ref_proto::PAGE_MAX);
+        assert_eq!(v.effective_window_size(), 5000);
+    }
+
+    #[test]
+    fn prepend_and_append_page_hysteresis_and_live_exemption() {
+        let mut v = SessionView::new(info(), true).with_message_window_size(50);
+        // page_size = 50, effective_window_size = 100.
+        let make = |range: std::ops::Range<usize>| -> Vec<Message> {
+            range.map(|i| msg(&format!("m{i}"), Role::User)).collect()
+        };
         v.load_snapshot(SessionSnapshot {
             info: info(),
-            messages: msgs,
-            more_before: false,
-            total_messages: 1500,
-            start_seq: 0,
+            messages: make(150..200),
+            more_before: true,
+            total_messages: 200,
+            start_seq: 150,
             layout_metas: vec![],
             pending_permissions: vec![],
             pending_questions: vec![],
             queued: vec![],
         });
-        v.evict_outside(0, 1499);
-        assert_eq!(v.resident_count(), 1500);
+        assert_eq!(v.loaded_start, 150);
+        assert_eq!(v.loaded_end(), 200);
+        assert!(!v.has_newer());
 
-        v.set_message_window_size(200);
-        v.evict_outside(1000, 1020);
-        assert_eq!(v.resident_count(), 200);
-        assert!(!v.slots[1499].is_materialized());
-        assert!(v.slots[1010].is_materialized());
-        v.slots[1499] = MessageSlot::Materialized(Box::new(msg("m1499", Role::User)));
-        v.trim_to_tail(v.tail_keep());
-        assert!(!v.slots[0].is_materialized());
-        assert!(!v.slots[1010].is_materialized());
-        assert!(v.slots[1499].is_materialized());
+        // First prepend -> 100 resident (<= effective 100): no eviction!
+        assert!(v.prepend_page(make(100..150), 100));
+        assert_eq!(v.loaded_start, 100);
+        assert_eq!(v.loaded_end(), 200);
+        assert_eq!(v.resident_count(), 100);
+
+        // Second prepend -> 150 > effective 100: trims 50 from tail, keeping [50..150).
+        assert!(v.prepend_page(make(50..100), 50));
+        assert_eq!(v.loaded_start, 50);
+        assert_eq!(v.loaded_end(), 150);
+        assert_eq!(v.resident_count(), 100);
+        assert!(v.has_newer());
+        assert!(v.more_before);
+
+        // Append back -> 150 > effective 100: trims 50 from head, returning dropped=50.
+        let dropped = v.append_page(make(150..200), 150);
+        assert_eq!(dropped, 50);
+        assert_eq!(v.loaded_start, 100);
+        assert_eq!(v.loaded_end(), 200);
+        assert_eq!(v.resident_count(), 100);
+        assert!(!v.has_newer());
+
+        // Live (unfinished) tail message is exempted from tail eviction on prepend.
+        let mut live_v = SessionView::new(info(), true).with_message_window_size(50);
+        let mut msgs = make(100..139);
+        msgs.push(msg("live139", Role::Assistant)); // time_end = None => message_live = true
+        msgs.extend(make(140..150));
+        live_v.load_snapshot(SessionSnapshot {
+            info: info(),
+            messages: msgs,
+            more_before: true,
+            total_messages: 150,
+            start_seq: 100,
+            layout_metas: vec![],
+            pending_permissions: vec![],
+            pending_questions: vec![],
+            queued: vec![],
+        });
+        assert!(live_v.prepend_page(make(50..100), 50));
+        assert_eq!(live_v.resident_count(), 100);
+        // Second prepend pushes resident count to 150 (> effective 100): evicts 10 completed
+        // messages [140..150) from the tail and stops at `live139`.
+        assert!(live_v.prepend_page(make(0..50), 0));
+        assert!(live_v.find("live139").is_some(), "live message exempted");
+        assert!(
+            live_v.find("m140").is_none(),
+            "completed tail messages evicted"
+        );
+        assert_eq!(live_v.resident_count(), 140);
+        assert_eq!(live_v.loaded_start, 0);
+        assert_eq!(live_v.loaded_end(), 140);
+        // Unlimited window (0) skips eviction and trim_to_tail.
+        let mut unlim = SessionView::new(info(), true).with_message_window_size(0);
+        unlim.load_snapshot(SessionSnapshot {
+            info: info(),
+            messages: make(100..200),
+            more_before: true,
+            total_messages: 200,
+            start_seq: 100,
+            layout_metas: vec![],
+            pending_permissions: vec![],
+            pending_questions: vec![],
+            queued: vec![],
+        });
+        unlim.prepend_page(make(0..100), 0);
+        assert_eq!(unlim.resident_count(), 200);
+        unlim.trim_to_tail(50);
+        assert_eq!(unlim.resident_count(), 200);
+    }
+
+    #[test]
+    fn message_and_removed_events_track_window_and_totals() {
+        let mut v = SessionView::new(info(), true);
+        let make = |range: std::ops::Range<usize>| -> Vec<Message> {
+            range.map(|i| msg(&format!("m{i}"), Role::User)).collect()
+        };
+        v.load_snapshot(SessionSnapshot {
+            info: info(),
+            messages: make(20..40),
+            more_before: true,
+            total_messages: 60,
+            start_seq: 20,
+            layout_metas: vec![],
+            pending_permissions: vec![],
+            pending_questions: vec![],
+            queued: vec![],
+        });
+
+        // While viewing old history (loaded_end=40 < total=60), new Message only bumps total_messages.
+        v.apply(SessionEvent::Message {
+            message: msg("m60", Role::User),
+        });
+        assert_eq!(v.loaded_end(), 40);
+        assert_eq!(v.total_messages, 61);
+        assert!(v.find("m60").is_none());
+
+        // Removed outside window only decrements total_messages.
+        v.apply(SessionEvent::Removed {
+            message_id: "m60".into(),
+        });
+        assert_eq!(v.total_messages, 60);
+
+        // Removed inside window removes message, shifts index, and decrements total_messages.
+        v.apply(SessionEvent::Removed {
+            message_id: "m20".into(),
+        });
+        assert_eq!(v.find("m20"), None);
+        assert_eq!(v.find("m21"), Some(0));
+        assert_eq!(v.total_messages, 59);
+
+        // Jump to tail then receive new Message -> appended directly.
+        v.replace_range(make(40..59), 40);
+        assert_eq!(v.loaded_end(), 59);
+        v.apply(SessionEvent::Message {
+            message: msg("m59", Role::User),
+        });
+        assert_eq!(v.loaded_end(), 60);
+        assert_eq!(v.total_messages, 60);
+        assert_eq!(v.find("m59"), Some(19));
     }
 
     #[test]
@@ -1477,5 +1177,133 @@ mod tests {
         });
         assert!(!v.compaction_stream.active);
         assert!(v.compaction_stream.text.is_empty());
+    }
+
+    #[test]
+    fn off_window_message_updates_dedup_and_reset_clears_tracking() {
+        let mut v = SessionView::new(info(), true);
+        let make = |range: std::ops::Range<usize>| -> Vec<Message> {
+            range.map(|i| msg(&format!("m{i}"), Role::User)).collect()
+        };
+        v.load_snapshot(SessionSnapshot {
+            info: info(),
+            messages: make(20..40),
+            more_before: true,
+            total_messages: 60,
+            start_seq: 20,
+            layout_metas: vec![],
+            pending_permissions: vec![],
+            pending_questions: vec![],
+            queued: vec![],
+        });
+
+        // Streaming updates to the same off-window message only increment total_messages once.
+        for text in ["part 1", "part 2", "final"] {
+            let mut m = msg("m60", Role::Assistant);
+            m.parts.push(Part::Text {
+                text: text.into(),
+                time: 1,
+            });
+            v.apply(SessionEvent::Message { message: m });
+        }
+        assert_eq!(v.total_messages, 61);
+        assert_eq!(v.off_window_ids.len(), 1);
+
+        // Another distinct off-window message increments total_messages once more.
+        v.apply(SessionEvent::Message {
+            message: msg("m61", Role::User),
+        });
+        assert_eq!(v.total_messages, 62);
+
+        // Jumping to an earlier range still keeps off-window ids tracked until loaded.
+        v.replace_range(make(0..20), 0);
+        v.apply(SessionEvent::Message {
+            message: msg("m60", Role::Assistant),
+        });
+        assert_eq!(v.total_messages, 62);
+
+        // Appending up to the live tail brings m60/m61 into window and clears tracking.
+        let mut tail = make(40..60);
+        tail.push(msg("m60", Role::Assistant));
+        tail.push(msg("m61", Role::User));
+        v.replace_range(make(20..40), 20);
+        v.append_page(tail, 40);
+        assert_eq!(v.loaded_end(), 62);
+        assert_eq!(v.total_messages, 62);
+        assert!(v.off_window_ids.is_empty());
+
+        // Subsequent update to m60 updates in place without changing total_messages.
+        v.apply(SessionEvent::Message {
+            message: msg("m60", Role::Assistant),
+        });
+        assert_eq!(v.total_messages, 62);
+
+        // Reset clears off_window_ids even when total_messages exceeds loaded_end.
+        v.replace_range(make(0..10), 0);
+        v.apply(SessionEvent::Message {
+            message: msg("m62", Role::Assistant),
+        });
+        assert_eq!(v.total_messages, 63);
+        assert!(v.off_window_ids.contains("m62"));
+        v.apply(SessionEvent::Reset {
+            messages: make(0..5),
+            more_before: false,
+            total_messages: 10,
+            start_seq: 0,
+            layout_metas: vec![],
+        });
+        assert!(v.off_window_ids.is_empty());
+        assert_eq!(v.total_messages, 10);
+        v.apply(SessionEvent::Message {
+            message: msg("m62", Role::Assistant),
+        });
+        assert_eq!(v.total_messages, 11);
+    }
+
+    #[test]
+    fn follow_mode_message_arrival_trims_to_effective_window_and_exempts_live() {
+        let mut v = SessionView::new(info(), true).with_message_window_size(2);
+        // effective_window_size = 4.
+        v.chat.follow = true;
+        for i in 0..5 {
+            v.apply(SessionEvent::Message {
+                message: msg(&format!("u{i}"), Role::User),
+            });
+        }
+        assert_eq!(v.resident_count(), 4);
+        assert_eq!(v.loaded_start, 1);
+        assert_eq!(v.loaded_end(), 5);
+        assert_eq!(v.total_messages, 5);
+        assert!(v.find("u0").is_none());
+
+        // When not following, new tail messages must not trim history being viewed.
+        v.chat.follow = false;
+        for i in 5..7 {
+            v.apply(SessionEvent::Message {
+                message: msg(&format!("u{i}"), Role::User),
+            });
+        }
+        assert_eq!(v.resident_count(), 6);
+        assert_eq!(v.loaded_start, 1);
+
+        // Returning to follow with a live message at head stops trimming at the live message.
+        let mut lv = SessionView::new(info(), true).with_message_window_size(2);
+        lv.chat.follow = true;
+        lv.apply(SessionEvent::Message {
+            message: msg("u0", Role::User),
+        });
+        lv.apply(SessionEvent::Message {
+            message: msg("live1", Role::Assistant), // time_end = None => live
+        });
+        for i in 2..6 {
+            lv.apply(SessionEvent::Message {
+                message: msg(&format!("u{i}"), Role::User),
+            });
+        }
+        // Only u0 before live1 can be trimmed; live1..u5 remain (5 messages).
+        assert!(lv.find("u0").is_none());
+        assert!(lv.find("live1").is_some());
+        assert_eq!(lv.resident_count(), 5);
+        assert_eq!(lv.loaded_start, 1);
     }
 }

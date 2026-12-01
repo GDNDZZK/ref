@@ -217,7 +217,7 @@ fn main() -> anyhow::Result<()> {
         (
             BackendTarget::Mock,
             BackendSource::Auto,
-            crate::state::MAX_RESIDENT_MESSAGES,
+            crate::state::DEFAULT_MESSAGE_WINDOW_SIZE,
             None,
         )
     } else {
@@ -225,9 +225,7 @@ fn main() -> anyhow::Result<()> {
             Ok(p) => (p, None),
             Err(e) => (prefs::TuiPrefs::default(), Some(e)),
         };
-        let window_size = prefs
-            .message_window_size
-            .unwrap_or(crate::state::MAX_RESIDENT_MESSAGES);
+        let window_size = prefs.resolved_message_window_size();
         match prefs::resolve_target(cli.server.as_deref(), cli.token.as_deref(), &prefs) {
             Ok((t, s)) => (t, s, window_size, warn),
             Err(e) if cli.server.is_some() => anyhow::bail!("{e}"),

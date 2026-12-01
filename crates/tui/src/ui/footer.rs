@@ -30,6 +30,14 @@ pub struct StatusCtx<'a> {
     pub page: Option<(usize, usize)>,
     /// Split view direct-parent filter pill: `(label, active)`.
     pub watch_filter_pill: Option<(String, bool)>,
+    /// Bottom-most visible message 1-based index and total messages: `(cur, total)`.
+    pub message_pos: Option<(u64, u64)>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StatusRects {
+    pub filter_pill_rect: Option<Rect>,
+    pub jump_rect: Option<Rect>,
 }
 fn status_label(v: &SessionView, tick: u64, now: i64) -> (String, Color) {
     use ref_proto::SessionStatus::*;
@@ -88,11 +96,10 @@ pub fn context_spans(v: &SessionView) -> Vec<Span<'static>> {
     )]
 }
 
-pub fn draw_status(buf: &mut Buffer, area: Rect, cx: &StatusCtx<'_>) -> Option<Rect> {
+pub fn draw_status(buf: &mut Buffer, area: Rect, cx: &StatusCtx<'_>) -> StatusRects {
     if area.height == 0 || area.width == 0 {
-        return None;
+        return StatusRects::default();
     }
-    let now = ref_proto::now_ms();
     let mut left: Vec<Span<'static>> = vec![Span::raw(" ")];
     let mut pill_candidate: Option<(u16, u16)> = None;
     if !cx.connected {
@@ -141,6 +148,7 @@ pub fn draw_status(buf: &mut Buffer, area: Rect, cx: &StatusCtx<'_>) -> Option<R
         if let Some(v) = cx.view {
             left.push(Span::styled("  ", theme::muted()));
             left.push(Span::styled(v.info.name.clone(), theme::text()));
+            let now = ref_proto::now_ms();
             let (s, c) = status_label(v, cx.tick, now);
             if !s.is_empty() {
                 left.push(Span::styled(format!("  {s}"), theme::fg(c)));
@@ -176,21 +184,43 @@ pub fn draw_status(buf: &mut Buffer, area: Rect, cx: &StatusCtx<'_>) -> Option<R
         left.push(Span::styled("interrupt", theme::muted()));
     }
     let mut right: Vec<Span<'static>> = Vec::new();
-    if let Some(v) = cx.view.filter(|_| !cx.watch_mode) {
-        right.extend(context_spans(v));
-        if !right.is_empty() {
-            right.push(Span::raw("  "));
+    let mut jump_width: Option<u16> = None;
+    if !cx.watch_mode {
+        if let Some((cur, total)) = cx.message_pos
+            && total > 0
+        {
+            let label = format!("{cur}/{total}");
+            let w = text::width(&label) as u16;
+            if w > 0 {
+                jump_width = Some(w);
+                right.push(Span::styled(label, theme::muted()));
+                right.push(Span::raw("  "));
+            }
+        }
+        if let Some(v) = cx.view {
+            let ctx = context_spans(v);
+            if !ctx.is_empty() {
+                right.extend(ctx);
+                right.push(Span::raw("  "));
+            }
         }
     }
     right.push(Span::styled("ctrl+p ", theme::text()));
     right.push(Span::styled("commands ", theme::muted()));
     let rw = text::spans_width(&right) as u16;
-    let (line, _) = compose(left, right, area.width as usize);
+    let (line, rx) = compose(left, right, area.width as usize);
     buf.set_line(area.x, area.y, &line, area.width);
-    pill_candidate.and_then(|(x, w)| {
+    let filter_pill_rect = pill_candidate.and_then(|(x, w)| {
         let right_edge = area.x + area.width.saturating_sub(rw.saturating_add(1));
         (x.saturating_add(w) <= right_edge).then_some(Rect::new(x, area.y, w, 1))
-    })
+    });
+    let jump_rect = jump_width.and_then(|w| {
+        (rw > 0 && rw <= area.width).then_some(Rect::new(area.x + rx as u16, area.y, w, 1))
+    });
+    StatusRects {
+        filter_pill_rect,
+        jump_rect,
+    }
 }
 
 /// Prompt metadata row: `Agent · Model provider · variant`.
