@@ -70,6 +70,7 @@ const modelTooltip = computed(() => {
       class="attach-button"
       :aria-label="t('composer.attachImage')"
       :title="t('composer.attachImage')"
+      @click="$emit('attachClicked')"
     >
       <Icon icon="image-16" />
     </button>
