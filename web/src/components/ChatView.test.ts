@@ -4,7 +4,8 @@ import { nextTick, shallowReactive } from 'vue'
 import { useChatScroll } from '../composables/chatScroll.ts'
 import type { ChatScroll } from '../composables/chatScroll.ts'
 import type { Activity, ChatSession } from '../model/chatSession.ts'
-import type { Block } from '../model/blocks.ts'
+import type { Block, MetaBlock } from '../model/blocks.ts'
+import type { TranscriptSlot } from '../model/transcript.ts'
 import ChatView from './ChatView.vue'
 
 interface ResizeEntryStub {
@@ -45,6 +46,58 @@ function makeBlock(key: string): Block {
     stale: false,
     streaming: false,
     text: `text ${key}`,
+  }
+}
+
+function makeAssistantMetaBlock(messageId: string, streaming = true): MetaBlock {
+  return {
+    kind: 'meta',
+    key: `${messageId}:meta`,
+    messageId,
+    stale: false,
+    streaming,
+    role: 'assistant',
+    source: 'human',
+    time: 1000,
+    timeEnd: streaming ? null : 2000,
+    agent: 'build',
+    model: 'test-model',
+    variant: null,
+    tokensIn: 0,
+    tokensOut: 0,
+    interrupted: false,
+    failed: false,
+    canUndo: false,
+    copyable: false,
+  }
+}
+
+function makeMaterializedSlot(
+  seq: number,
+  id: string,
+  role: 'user' | 'assistant',
+  blocks: readonly Block[],
+  streaming = false,
+): TranscriptSlot {
+  return {
+    kind: 'materialized',
+    seq,
+    id,
+    message: {
+      id,
+      role,
+      time: 1000,
+      time_end: streaming ? null : 2000,
+      source: { kind: 'human' },
+      parts: role === 'user' ? [{ type: 'text', text: 'hi', time: 1000 }] : [],
+      model: null,
+      agent: role === 'assistant' ? 'build' : null,
+      usage: null,
+      error: null,
+    },
+    blocks,
+    stale: false,
+    lastCompaction: false,
   }
 }
 
@@ -234,6 +287,7 @@ describe('ChatView virtualization', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+    vi.restoreAllMocks()
     globalThis.ResizeObserver = originalResizeObserver
   })
 
@@ -330,6 +384,117 @@ describe('ChatView virtualization', () => {
     await nextTick()
     expect(skeleton.attributes('style')).not.toBe(initialHeight)
     expect(requestRange).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('removes retried virtualized assistant meta rows without leaving duplicates behind', async () => {
+    const exitAnimations: Array<{ resolve: () => void }> = []
+    vi.spyOn(HTMLElement.prototype, 'animate').mockImplementation((_keyframes, options) => {
+      const isExitAnimation =
+        typeof options === 'object' && options !== null && 'fill' in options && options.fill === 'forwards'
+      if (!isExitAnimation) {
+        return { finished: Promise.resolve({} as Animation), cancel: vi.fn() } as unknown as Animation
+      }
+      let resolve!: () => void
+      const finished = new Promise<Animation>((res) => {
+        resolve = () => res({} as Animation)
+      })
+      exitAnimations.push({ resolve })
+      return { finished, cancel: vi.fn() } as unknown as Animation
+    })
+
+    const userBlock: Block = { ...makeBlock('m0'), messageId: 'm0' }
+    const userSlot = makeMaterializedSlot(0, 'm0', 'user', [userBlock])
+    const try1Meta = makeAssistantMetaBlock('m-try-1', true)
+    const try1Slot = makeMaterializedSlot(1, 'm-try-1', 'assistant', [try1Meta], true)
+
+    const session = shallowReactive({
+      blocks: [userBlock, try1Meta] as readonly Block[],
+      slots: [userSlot, try1Slot] as readonly TranscriptSlot[],
+      activity: 'thinking' as Activity,
+      busy: true,
+      generation: 1,
+      moreBefore: false,
+      loadingOlder: false,
+      olderError: '',
+      thinkingExpanded: false,
+      detailsExpanded: false,
+      loadOlder: vi.fn(),
+      requestRange: vi.fn(),
+      evictAround: vi.fn(),
+      evictAtBottom: vi.fn(),
+    })
+
+    const wrapper = mount(ChatView, {
+      props: { session: session as unknown as ChatSession, following: true },
+      global: {
+        stubs: {
+          MetaRow: true,
+          MarkdownBlock: true,
+          OlderMessages: true,
+        },
+      },
+    })
+    await nextTick()
+    expect(wrapper.findAll('[data-leaving="true"]')).toHaveLength(0)
+    expect(wrapper.findAll('meta-row-stub')).toHaveLength(1)
+    expect(wrapper.findAll('[data-message="m-try-1"]')).toHaveLength(1)
+
+    // Retry 1: m-try-1 is removed and enters the leaving slot with initial leaving=true.
+    session.slots = [userSlot]
+    session.blocks = [userBlock]
+    await nextTick()
+    expect(wrapper.findAll('[data-leaving="true"]')).toHaveLength(1)
+    expect(exitAnimations).toHaveLength(1)
+
+    exitAnimations[0]!.resolve()
+    await Promise.resolve()
+    await nextTick()
+    expect(exitAnimations).toHaveLength(2)
+    expect(wrapper.findAll('[data-leaving="true"]')).toHaveLength(1)
+
+    exitAnimations[1]!.resolve()
+    await Promise.resolve()
+    await nextTick()
+    expect(wrapper.findAll('[data-leaving="true"]')).toHaveLength(0)
+    expect(wrapper.findAll('meta-row-stub')).toHaveLength(0)
+
+    // Retry 2: m-try-2 streams and is also removed before m-try-3 succeeds.
+    const try2Meta = makeAssistantMetaBlock('m-try-2', true)
+    const try2Slot = makeMaterializedSlot(1, 'm-try-2', 'assistant', [try2Meta], true)
+    session.slots = [userSlot, try2Slot]
+    session.blocks = [userBlock, try2Meta]
+    await nextTick()
+    expect(wrapper.findAll('[data-message="m-try-2"]')).toHaveLength(1)
+    expect(wrapper.findAll('[data-leaving="true"]')).toHaveLength(0)
+
+    session.slots = [userSlot]
+    session.blocks = [userBlock]
+    await nextTick()
+    expect(wrapper.findAll('[data-leaving="true"]')).toHaveLength(1)
+    expect(exitAnimations).toHaveLength(3)
+
+    exitAnimations[2]!.resolve()
+    await Promise.resolve()
+    await nextTick()
+    expect(exitAnimations).toHaveLength(4)
+
+    exitAnimations[3]!.resolve()
+    await Promise.resolve()
+    await nextTick()
+    expect(wrapper.findAll('[data-leaving="true"]')).toHaveLength(0)
+
+    const try3Meta = makeAssistantMetaBlock('m-try-3', true)
+    const try3Slot = makeMaterializedSlot(1, 'm-try-3', 'assistant', [try3Meta], true)
+    session.slots = [userSlot, try3Slot]
+    session.blocks = [userBlock, try3Meta]
+    await nextTick()
+
+    expect(wrapper.findAll('[data-leaving="true"]')).toHaveLength(0)
+    expect(wrapper.findAll('meta-row-stub')).toHaveLength(1)
+    expect(wrapper.findAll('[data-message="m-try-3"] meta-row-stub')).toHaveLength(1)
+    expect(wrapper.findAll('[data-message="m-try-1"]')).toHaveLength(0)
+    expect(wrapper.findAll('[data-message="m-try-2"]')).toHaveLength(0)
     wrapper.unmount()
   })
 })

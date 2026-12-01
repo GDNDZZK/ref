@@ -16,9 +16,9 @@ function makeBlock(): Block {
   }
 }
 
-function mountBlockView(leaving = false) {
+function mountBlockView(leaving = false, onGone?: () => void) {
   return mount(BlockView, {
-    props: { block: makeBlock(), fresh: false, leaving },
+    props: { block: makeBlock(), fresh: false, leaving, ...(onGone ? { onGone } : {}) },
     global: {
       provide: {
         [chatScrollKey as symbol]: {
@@ -35,6 +35,22 @@ function mountBlockView(leaving = false) {
 
 function setDocumentHidden(hidden: boolean): void {
   Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden })
+}
+
+function mockAnimation() {
+  let resolve!: () => void
+  let reject!: (reason?: unknown) => void
+  const finished = new Promise<Animation>((res, rej) => {
+    resolve = () => res({} as Animation)
+    reject = rej
+  })
+  const cancel = vi.fn()
+  return {
+    animation: { finished, cancel } as unknown as Animation,
+    cancel,
+    resolve,
+    reject,
+  }
 }
 
 describe('BlockView leaving', () => {
@@ -68,11 +84,13 @@ describe('BlockView leaving', () => {
         finished: new Promise<Animation>((resolve) => {
           resolveFade = () => resolve({} as Animation)
         }),
+        cancel: vi.fn(),
       } as unknown as Animation)
       .mockReturnValueOnce({
         finished: new Promise<Animation>((resolve) => {
           resolveClose = () => resolve({} as Animation)
         }),
+        cancel: vi.fn(),
       } as unknown as Animation)
 
     await wrapper.setProps({ leaving: true })
@@ -91,6 +109,130 @@ describe('BlockView leaving', () => {
     await nextTick()
     await nextTick()
     expect(wrapper.emitted('gone')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('runs fade and close animations and emits gone when mounted directly with leaving=true', async () => {
+    setDocumentHidden(false)
+    const fade = mockAnimation()
+    const close = mockAnimation()
+    const animateSpy = vi
+      .spyOn(HTMLElement.prototype, 'animate')
+      .mockReturnValueOnce(fade.animation)
+      .mockReturnValueOnce(close.animation)
+
+    const wrapper = mountBlockView(true)
+    expect(animateSpy).toHaveBeenCalledTimes(1)
+    expect(wrapper.emitted('gone')).toBeUndefined()
+
+    fade.resolve()
+    await Promise.resolve()
+    await nextTick()
+    expect(animateSpy).toHaveBeenCalledTimes(2)
+    expect(wrapper.emitted('gone')).toBeUndefined()
+
+    close.resolve()
+    await Promise.resolve()
+    await nextTick()
+    expect(wrapper.emitted('gone')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('emits gone immediately when mounted directly with leaving=true while document.hidden is true', async () => {
+    setDocumentHidden(true)
+    const animateSpy = vi.spyOn(HTMLElement.prototype, 'animate')
+
+    const wrapper = mountBlockView(true)
+    await nextTick()
+
+    expect(animateSpy).not.toHaveBeenCalled()
+    expect(wrapper.emitted('gone')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('still emits gone when an exit animation aborts while mounted', async () => {
+    setDocumentHidden(false)
+    const rejectedFade = mockAnimation()
+    const animateSpy = vi.spyOn(HTMLElement.prototype, 'animate').mockReturnValueOnce(rejectedFade.animation)
+
+    const mountedWrapper = mountBlockView(true)
+    expect(animateSpy).toHaveBeenCalledTimes(1)
+    rejectedFade.reject(new DOMException('cancelled', 'AbortError'))
+    await Promise.resolve()
+    await nextTick()
+    expect(mountedWrapper.emitted('gone')).toHaveLength(1)
+    mountedWrapper.unmount()
+  })
+
+  it('cancels pending exit animation and does not emit gone after unmount', async () => {
+    setDocumentHidden(false)
+    const pendingFade = mockAnimation()
+    const abortedFade = mockAnimation()
+    const animateSpy = vi
+      .spyOn(HTMLElement.prototype, 'animate')
+      .mockReturnValueOnce(pendingFade.animation)
+      .mockReturnValueOnce(abortedFade.animation)
+
+    const onGoneOnResolve = vi.fn()
+    const unmountedOnResolve = mountBlockView(true, onGoneOnResolve)
+    expect(animateSpy).toHaveBeenCalledTimes(1)
+    unmountedOnResolve.unmount()
+    expect(pendingFade.cancel).toHaveBeenCalledTimes(1)
+    pendingFade.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+    await nextTick()
+    expect(animateSpy).toHaveBeenCalledTimes(1)
+    expect(onGoneOnResolve).not.toHaveBeenCalled()
+
+    const onGoneOnReject = vi.fn()
+    const unmountedOnReject = mountBlockView(true, onGoneOnReject)
+    expect(animateSpy).toHaveBeenCalledTimes(2)
+    unmountedOnReject.unmount()
+    expect(abortedFade.cancel).toHaveBeenCalledTimes(1)
+    abortedFade.reject(new DOMException('cancelled', 'AbortError'))
+    await Promise.resolve()
+    await Promise.resolve()
+    await nextTick()
+    expect(animateSpy).toHaveBeenCalledTimes(2)
+    expect(onGoneOnReject).not.toHaveBeenCalled()
+  })
+
+  it('cancels in-flight fade animation and does not emit gone when leaving flips back to false', async () => {
+    setDocumentHidden(false)
+    const abortedFade = mockAnimation()
+    const resolvedFade = mockAnimation()
+    const animateSpy = vi
+      .spyOn(HTMLElement.prototype, 'animate')
+      .mockReturnValueOnce(abortedFade.animation)
+      .mockReturnValueOnce(resolvedFade.animation)
+
+    const onGone = vi.fn()
+    const wrapper = mountBlockView(true, onGone)
+    expect(animateSpy).toHaveBeenCalledTimes(1)
+
+    await wrapper.setProps({ leaving: false })
+    await nextTick()
+    expect(abortedFade.cancel).toHaveBeenCalledTimes(1)
+    abortedFade.reject(new DOMException('cancelled', 'AbortError'))
+    await Promise.resolve()
+    await Promise.resolve()
+    await nextTick()
+    expect(animateSpy).toHaveBeenCalledTimes(1)
+    expect(onGone).not.toHaveBeenCalled()
+
+    await wrapper.setProps({ leaving: true })
+    await nextTick()
+    expect(animateSpy).toHaveBeenCalledTimes(2)
+    await wrapper.setProps({ leaving: false })
+    await nextTick()
+    expect(resolvedFade.cancel).toHaveBeenCalledTimes(1)
+    resolvedFade.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+    await nextTick()
+    expect(animateSpy).toHaveBeenCalledTimes(2)
+    expect(onGone).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 })

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // One conversation row: the frame, and the component for the block's kind.
-import { useTemplateRef, watch } from 'vue'
+import { onBeforeUnmount, onMounted, useTemplateRef, watch } from 'vue'
 import type { Block } from '../model/blocks.ts'
 import { cssEasing } from '../motion/cssEasing.ts'
 import { prefersReducedMotion } from '../motion/reducedMotion.ts'
@@ -20,41 +20,83 @@ const emit = defineEmits<{ gone: [] }>()
 
 const frame = useTemplateRef<InstanceType<typeof BlockFrame>>('frame')
 
+let mounted = false
+let exitStarted = false
+let exitRun = 0
+let activeAnimation: Animation | undefined
+
+function cancelExit(): void {
+  exitRun += 1
+  activeAnimation?.cancel()
+  activeAnimation = undefined
+}
+
 // A removed block fades out, then its height closes so the rows below move up with it.
-watch(
-  () => props.leaving,
-  async (isLeaving) => {
-    if (!isLeaving) return
-    if (document.hidden || prefersReducedMotion()) {
-      emit('gone')
-      return
-    }
-    const element = frame.value?.$el as HTMLElement | undefined
-    if (!element) return
+async function runExit(): Promise<void> {
+  if (exitStarted || !props.leaving) return
+  exitStarted = true
+  const run = ++exitRun
+  if (document.hidden || prefersReducedMotion()) {
+    emit('gone')
+    return
+  }
+  const element = frame.value?.$el as HTMLElement | undefined
+  if (!element) {
+    emit('gone')
+    return
+  }
+  try {
     const marginTop = getComputedStyle(element).marginTop
-    const fade = element.animate([{ opacity: 1 }, { opacity: 0 }], {
+    activeAnimation = element.animate([{ opacity: 1 }, { opacity: 0 }], {
       duration: motion.quick,
       fill: 'forwards',
     })
-    await fade.finished
-    const close = element.animate(
+    await activeAnimation.finished
+    if (!mounted || run !== exitRun) return
+    activeAnimation = element.animate(
       [
         { height: `${element.offsetHeight}px`, marginTop },
         { height: '0px', marginTop: '0px' },
       ],
       { duration: motion.standard, easing: cssEasing('--motion-ease'), fill: 'forwards' },
     )
-    await close.finished
-    emit('gone')
+    await activeAnimation.finished
+  } catch (error) {
+    if (!(error instanceof DOMException && error.name === 'AbortError')) throw error
+  } finally {
+    if (run === exitRun) activeAnimation = undefined
+  }
+  if (mounted && run === exitRun) emit('gone')
+}
+
+onMounted(() => {
+  mounted = true
+  if (props.leaving) void runExit()
+})
+
+onBeforeUnmount(() => {
+  mounted = false
+  cancelExit()
+})
+
+watch(
+  () => props.leaving,
+  (isLeaving) => {
+    if (!isLeaving) {
+      exitStarted = false
+      cancelExit()
+      return
+    }
+    if (mounted) void runExit()
   },
-  { immediate: true, flush: 'post' },
+  { flush: 'post' },
 )
 </script>
 
 <template>
   <BlockFrame
     ref="frame"
-    :streaming="block.streaming"
+    :streaming="block.streaming && !leaving"
     :fresh="fresh"
     :stale="block.stale"
     :tight="block.kind === 'meta'"
