@@ -217,6 +217,7 @@ function updatePosition(): void {
 const freshKeys = shallowRef<ReadonlySet<string>>(new Set())
 const leaving = shallowRef<readonly LeavingRow[]>([])
 let knownBlocks: readonly Block[] = props.session.blocks
+let loadedGeneration = props.session.generation
 let knownLoadedStart = props.session.loadedStart ?? 0
 let knownLoadedEnd = props.session.loadedEnd ?? 0
 let knownHasNewer = Boolean(props.session.hasNewer)
