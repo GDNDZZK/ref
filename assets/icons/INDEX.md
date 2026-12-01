@@ -83,7 +83,7 @@ Sets: `20`, `16` or both. Names are the file names without the set suffix.
 | `search` | 16, 20 | Magnifier | Search field; the `grep` tool |
 | `close` | 16, 20 | Cross | Close, clear, deny a permission |
 | `filter` | 16 | Funnel | Filter history sessions |
-| `sidebar` | 20 | Window with a narrow left panel | Expand the sidebar |
+| `sidebar` | 20 | Window with a narrow left panel and right chevron | Expand the sidebar |
 | `sidebar-close` | 20 | Window with a wide left panel and left chevron | Collapse the sidebar |
 | `split` | 20 | Four tiles | Split view |
 | `maximize` | 20 | Corners pointing outwards | Maximize window |
