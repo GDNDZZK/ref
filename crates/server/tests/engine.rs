@@ -2498,9 +2498,14 @@ async fn active_window_range_paging_get_image_and_cross_compaction_undo() {
     assert_eq!(snap["snapshot"]["start_seq"], 5);
     assert_eq!(snap["snapshot"]["more_before"], true);
     assert_eq!(snap["snapshot"]["messages"].as_array().unwrap().len(), 2);
-    assert_eq!(
-        snap["snapshot"]["layout_metas"].as_array().unwrap().len(),
-        5
+    let parsed_snap: ref_proto::SessionSnapshot =
+        serde_json::from_value(snap["snapshot"].clone()).unwrap();
+    assert!(parsed_snap.layout_metas.is_empty());
+    assert!(
+        snap["snapshot"]
+            .get("layout_metas")
+            .and_then(|v| v.as_array())
+            .is_none_or(|a| a.is_empty())
     );
 
     // Range request [1, 4) reads straight from SQLite.
@@ -2555,6 +2560,83 @@ async fn active_window_range_paging_get_image_and_cross_compaction_undo() {
     let reloaded_live = hub.session(&s.id).unwrap();
     assert_eq!(reloaded_live.lock().window_start_seq, 0);
     assert_eq!(reloaded_live.lock().messages.len(), 3);
+}
+
+#[tokio::test]
+async fn long_compacted_session_reattach_omits_layout_metas_and_pages_across_disk_and_memory() {
+    let m = mock(Arc::new(|_, _| Reply::Text("ok".into()))).await;
+    let (hub, work) = hub(config(&m.url), "long-compacted-reattach");
+    let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
+    {
+        let mut st = s.lock();
+        for i in 0..30 {
+            let mut msg =
+                ref_server::session::user_message(MessageSource::Human, format!("msg {i}"), vec![]);
+            msg.id = format!("msg_{i}");
+            st.messages.push(msg);
+        }
+        let mut comp =
+            ref_server::session::user_message(MessageSource::Compaction, "summary".into(), vec![]);
+        comp.id = "msg_30".into();
+        st.messages.push(comp);
+        for i in 31..34 {
+            let mut msg =
+                ref_server::session::user_message(MessageSource::Human, format!("msg {i}"), vec![]);
+            msg.id = format!("msg_{i}");
+            st.messages.push(msg);
+        }
+    }
+    ref_server::ops::persist(&hub, &s);
+    let conn = hello_conn(&hub);
+    call(
+        &hub,
+        &conn,
+        ref_proto::Request::Close {
+            session_id: s.id.clone(),
+        },
+    )
+    .await;
+
+    let snap = call(&hub, &conn, attach_request(&s, None)).await;
+    assert_eq!(snap["snapshot"]["total_messages"], 34);
+    assert_eq!(snap["snapshot"]["start_seq"], 30);
+    assert_eq!(snap["snapshot"]["more_before"], true);
+    assert_eq!(snap["snapshot"]["messages"].as_array().unwrap().len(), 4);
+    let parsed_snap: ref_proto::SessionSnapshot =
+        serde_json::from_value(snap["snapshot"].clone()).unwrap();
+    assert!(parsed_snap.layout_metas.is_empty());
+    assert!(
+        snap["snapshot"]
+            .get("layout_metas")
+            .and_then(|v| v.as_array())
+            .is_none_or(|a| a.is_empty())
+    );
+
+    // Range request [28, 33) spans disk (28..30) and in-memory active window (30..33).
+    let range = call(
+        &hub,
+        &conn,
+        ref_proto::Request::Messages {
+            session_id: s.id.clone(),
+            before: None,
+            start_seq: Some(28),
+            end_seq: Some(33),
+            limit: Some(10),
+        },
+    )
+    .await;
+    assert_eq!(range["start_seq"], 28);
+    assert_eq!(range["end_seq"], 33);
+    assert_eq!(range["more_before"], true);
+    assert_eq!(
+        range["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["msg_28", "msg_29", "msg_30", "msg_31", "msg_32"]
+    );
 }
 
 #[tokio::test]

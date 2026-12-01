@@ -13,7 +13,7 @@
 //! Legacy JSON files (`<data_dir>/sessions/<id>.json`) are imported once on startup; the
 //! directory is then renamed to `sessions.imported`.
 
-use ref_proto::{Message, MessageLayoutMeta, SessionInfo, compute_layout_meta};
+use ref_proto::{Message, SessionInfo, compute_layout_meta};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -122,7 +122,6 @@ enum Cmd {
     Load(String, Reply<Persisted>),
     LoadActiveWindow(String, Reply<Persisted>),
     LoadMessage(String, String, Reply<Option<Message>>),
-    LoadLayoutMetas(String, u64, u64, Reply<Vec<MessageLayoutMeta>>),
     LoadMessagesRange(String, u64, u64, Reply<Vec<Message>>),
     LoadMessagesBefore {
         session_id: String,
@@ -330,18 +329,6 @@ impl Store {
             return Ok(None);
         }
         self.call(|r| Cmd::LoadMessage(session_id.to_string(), message_id.to_string(), r))
-    }
-
-    pub(crate) fn load_layout_metas(
-        &self,
-        session_id: &str,
-        start_seq: u64,
-        end_seq: u64,
-    ) -> Result<Vec<MessageLayoutMeta>, String> {
-        if !valid_id(session_id) || start_seq >= end_seq {
-            return Ok(Vec::new());
-        }
-        self.call(|r| Cmd::LoadLayoutMetas(session_id.to_string(), start_seq, end_seq, r))
     }
 
     pub(crate) fn load_messages_range(
@@ -916,9 +903,6 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>) {
                 Cmd::LoadMessage(sid, mid, r) => {
                     answer(r, load_message(db, &sid, &mid));
                 }
-                Cmd::LoadLayoutMetas(sid, start, end, r) => {
-                    answer(r, load_layout_metas(db, &sid, start, end));
-                }
                 Cmd::LoadMessagesRange(sid, start, end, r) => {
                     answer(r, load_messages_range(db, &sid, start, end));
                 }
@@ -1148,7 +1132,6 @@ fn fail(c: Cmd, msg: &str) {
         Cmd::Save(_) => {}
         Cmd::Load(_, r) | Cmd::LoadActiveWindow(_, r) => answer(r, Err(m)),
         Cmd::LoadMessage(_, _, r) => answer(r, Err(m)),
-        Cmd::LoadLayoutMetas(_, _, _, r) => answer(r, Err(m)),
         Cmd::LoadMessagesRange(_, _, _, r) => answer(r, Err(m)),
         Cmd::LoadMessagesBefore { reply, .. } => answer(reply, Err(m)),
         Cmd::MessageSeq(_, _, r) | Cmd::LastHumanSeqBefore(_, _, r) => answer(r, Err(m)),
@@ -1377,44 +1360,6 @@ fn load_message(db: &Connection, session_id: &str, message_id: &str) -> DbResult
             }
         },
     }
-}
-
-fn load_layout_metas(
-    db: &Connection,
-    session_id: &str,
-    start_seq: u64,
-    end_seq: u64,
-) -> DbResult<Vec<MessageLayoutMeta>> {
-    let mut stmt = db.prepare_cached(
-        "SELECT seq, layout_meta, data FROM messages
-         WHERE session_id = ?1 AND seq >= ?2 AND seq < ?3
-         ORDER BY seq",
-    )?;
-    let rows = stmt.query_map(params![session_id, start_seq as i64, end_seq as i64], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, Option<String>>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        let (seq, meta_raw, data) = r?;
-        let seq_u = seq.max(0) as u64;
-        if let Some(raw) = meta_raw
-            && let Ok(meta) = serde_json::from_str::<MessageLayoutMeta>(&raw)
-        {
-            out.push(meta);
-            continue;
-        }
-        match serde_json::from_str::<Message>(&data) {
-            Ok(m) => out.push(compute_layout_meta(seq_u, &m)),
-            Err(e) => {
-                tracing::warn!(session = %session_id, seq, "skipping corrupt message meta: {e}")
-            }
-        }
-    }
-    Ok(out)
 }
 
 fn load_messages_range(
@@ -2751,13 +2696,22 @@ mod tests {
         let found = store.list_for(None, None, Some("trigram".into()), None);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "ses_v2");
-        let metas = store.load_layout_metas("ses_v2", 0, 1).unwrap();
-        assert_eq!(metas.len(), 1);
-        assert_eq!(metas[0].parts[0].code_blocks, 1);
-        assert_eq!(metas[0].parts[0].code_lines, 1);
-        assert_eq!(metas[0].parts[0].tables, 1);
         assert_eq!(store.resolve_id("legacyv2").unwrap(), "ses_v2");
         let _ = store.close();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            let raw_meta: String = conn
+                .query_row(
+                    "SELECT layout_meta FROM messages WHERE session_id = 'ses_v2' AND seq = 0",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let meta: ref_proto::MessageLayoutMeta = serde_json::from_str(&raw_meta).unwrap();
+            assert_eq!(meta.parts[0].code_blocks, 1);
+            assert_eq!(meta.parts[0].code_lines, 1);
+            assert_eq!(meta.parts[0].tables, 1);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3034,12 +2988,6 @@ mod tests {
             Some(3)
         );
         assert_eq!(store.last_human_seq_before("ses_corrupt", 2).unwrap(), None);
-
-        // `load_layout_metas` skips corrupt rows whose fallback `data` is also corrupt.
-        let metas = store.load_layout_metas("ses_corrupt", 0, 4).unwrap();
-        assert_eq!(metas.len(), 2);
-        assert_eq!(metas[0].id, "m2");
-        assert_eq!(metas[1].id, "m3");
 
         let _ = store.close();
         let _ = std::fs::remove_dir_all(dir);

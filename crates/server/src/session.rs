@@ -4,8 +4,8 @@ use crate::store::Persisted;
 use crate::util::lock;
 use ref_config::Config;
 use ref_proto::{
-    Message, MessageLayoutMeta, MessageSource, Part, PermissionRequest, QuestionRequest, Role,
-    SessionEvent, SessionInfo, SessionStatus, ToolState,
+    Message, MessageSource, Part, PermissionRequest, QuestionRequest, Role, SessionEvent,
+    SessionInfo, SessionStatus, ToolState,
 };
 use ref_tools::HashStore;
 use std::collections::{HashSet, VecDeque};
@@ -77,8 +77,6 @@ pub struct SessionState {
     pub window_start_seq: u64,
     /// Persist the session row even when `messages` is empty (used when stashing empty sessions).
     pub force_persist: bool,
-    /// Cached layout metadata for persisted messages before `window_start_seq` (`0..window_start_seq`).
-    pub layout_metas_prefix: Vec<MessageLayoutMeta>,
 }
 pub struct Session {
     pub id: String,
@@ -120,7 +118,6 @@ impl Session {
                 model_explicit: false,
                 window_start_seq: 0,
                 force_persist: false,
-                layout_metas_prefix: Vec::new(),
             }),
         })
     }
@@ -188,39 +185,19 @@ impl SessionState {
         self.messages.iter().rposition(|m| m.id == id)
     }
 
-    /// `Reset` event with the newest page of messages and `layout_metas` for `0..start_seq`.
+    /// `Reset` event with the newest page of messages.
     pub(crate) fn reset_event(&self) -> SessionEvent {
         let total_messages = self.window_start_seq + self.messages.len() as u64;
         let (messages, _) = page(&self.messages, self.messages.len(), None);
         let start_seq = total_messages.saturating_sub(messages.len() as u64);
         let more_before = start_seq > 0;
-        let layout_metas = self.layout_metas_before(start_seq);
         SessionEvent::Reset {
             messages,
             more_before,
             total_messages,
             start_seq,
-            layout_metas,
+            layout_metas: Vec::new(),
         }
-    }
-
-    pub(crate) fn layout_metas_before(&self, end_seq: u64) -> Vec<MessageLayoutMeta> {
-        if end_seq == 0 {
-            return Vec::new();
-        }
-        let disk_end = end_seq.min(self.window_start_seq);
-        let mut metas: Vec<MessageLayoutMeta> = self
-            .layout_metas_prefix
-            .iter()
-            .take_while(|m| m.seq < disk_end)
-            .cloned()
-            .collect();
-        let mem_count = end_seq.saturating_sub(self.window_start_seq) as usize;
-        for (idx, m) in self.messages.iter().take(mem_count).enumerate() {
-            let seq = self.window_start_seq + idx as u64;
-            metas.push(ref_proto::compute_layout_meta(seq, m));
-        }
-        metas
     }
 }
 

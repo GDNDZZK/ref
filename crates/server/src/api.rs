@@ -671,7 +671,6 @@ async fn attach(
         let (messages, _) = crate::session::page(&st.messages, st.messages.len(), limit);
         let start_seq = total_messages.saturating_sub(messages.len() as u64);
         let more_before = start_seq > 0;
-        let layout_metas = st.layout_metas_before(start_seq);
         let mut queued: Vec<Message> = st.queue.iter().cloned().collect();
         queued.iter_mut().for_each(Message::strip_image_data);
         SessionSnapshot {
@@ -680,7 +679,7 @@ async fn attach(
             more_before,
             total_messages,
             start_seq,
-            layout_metas,
+            layout_metas: Vec::new(),
             pending_permissions: st.perms.iter().map(|p| p.request.clone()).collect(),
             pending_questions: st.questions.iter().map(|p| p.request.clone()).collect(),
             queued,
@@ -1002,7 +1001,6 @@ async fn undo(hub: &Arc<Hub>, session_id: String, message_id: Option<String>) ->
             combined.append(&mut st.messages);
             st.messages = combined;
             st.window_start_seq = new_start;
-            st.layout_metas_prefix.retain(|m| m.seq < new_start);
         }
     }
 
@@ -2026,10 +2024,17 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(snap["snapshot"]["total_messages"], 3);
         assert_eq!(snap["snapshot"]["start_seq"], 2);
-        assert_eq!(
-            snap["snapshot"]["layout_metas"].as_array().unwrap().len(),
-            2
+        assert_eq!(snap["snapshot"]["more_before"], true);
+        let parsed_snap: SessionSnapshot =
+            serde_json::from_value(snap["snapshot"].clone()).unwrap();
+        assert!(parsed_snap.layout_metas.is_empty());
+        assert!(
+            snap["snapshot"]
+                .get("layout_metas")
+                .and_then(|v| v.as_array())
+                .is_none_or(|a| a.is_empty())
         );
 
         // Undoing back across the compaction boundary finds m1 (seq 1) without failing on seq 0.
