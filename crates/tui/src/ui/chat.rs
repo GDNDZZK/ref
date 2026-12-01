@@ -482,6 +482,7 @@ fn layout(view: &mut SessionView, env: &Env<'_>, w: usize, compact: bool) {
         info,
         ..
     } = view;
+    let old_start = chat.offsets.first().copied().unwrap_or(0);
     let mut offsets = std::mem::take(&mut chat.offsets);
     offsets.clear();
     offsets.reserve(messages.len() + 1);
@@ -546,7 +547,7 @@ fn layout(view: &mut SessionView, env: &Env<'_>, w: usize, compact: bool) {
             .zip(messages.iter())
             .all(|(a, m)| a == &m.id);
     if !ids_match {
-        shift_for_prepended(chat, messages, &offsets, compact);
+        shift_for_prepended(chat, messages, &offsets, old_start, compact);
         chat.ids.clear();
         chat.ids
             .reserve(messages.len().saturating_sub(chat.ids.capacity()));
@@ -592,9 +593,9 @@ fn shift_for_prepended(
     chat: &mut ChatState,
     messages: &[Message],
     offsets: &[usize],
+    old_start: usize,
     compact: bool,
 ) {
-    let old_start = chat.offsets.first().copied().unwrap_or(0);
     let extra_sep = usize::from(compact && old_start == 0);
     let shift = chat
         .ids
