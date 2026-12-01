@@ -1,11 +1,8 @@
 <script setup lang="ts">
 // The conversation, centered in a reading column (ChatView.qml).
 //
-// Virtualization: when `session.slots` is populated, every message in `0..total_messages`
-// contributes either its measured height (when resident) or a synchronous local height estimate
-// (`estimateMessageHeight`), keeping the scrollbar true with zero network requests on resize.
-// Offscreen windows collapse to top/bottom spacers; placeholders render as SkeletonBlock and
-// load in debounced ranges with scroll anchoring.
+// Renders a continuous real window of messages with top/bottom pagination, anchor preservation,
+// and a right-side message scrubber.
 import {
   computed,
   nextTick,
@@ -17,317 +14,295 @@ import {
   useTemplateRef,
   watch,
 } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { clamp } from '../clamp.ts'
 import { chatScrollKey } from '../composables/chatScroll.ts'
 import { imageCaption, imageLightboxKey } from '../composables/imageLightboxContext.ts'
 import { Key } from '../keys.ts'
 import type { Block, ImageRef } from '../model/blocks.ts'
 import type { ChatSession } from '../model/chatSession.ts'
-import { estimateMessageHeight, layoutMetaFromMessage } from '../model/layoutEstimator.ts'
 import { findLeaving, prependedCount, withLeaving } from '../model/rowDiff.ts'
 import type { LeavingRow } from '../model/rowDiff.ts'
-import type { TranscriptSlot } from '../model/transcript.ts'
-import type { MessageLayoutMeta } from '../proto/generated'
 import { scrollArrived, scrollStep } from '../motion/chase.ts'
 import { useFrame } from '../motion/useFrame.ts'
-import { metrics } from '../theme/generated/theme.ts'
+import AnimatedIcon from './AnimatedIcon.vue'
 import BlockView from './BlockView.vue'
 import CompactionStreamBlock from './CompactionStreamBlock.vue'
 import ImageLightbox from './ImageLightbox.vue'
 import type { LightboxItem } from './ImageLightbox.vue'
 import OlderMessages from './OlderMessages.vue'
-import SkeletonBlock from './SkeletonBlock.vue'
+import StatusDot from './StatusDot.vue'
 import { OLDER_TRIGGER_DISTANCE } from './toolLimits.ts'
 
 const props = defineProps<{ session: ChatSession }>()
 const blocks = computed(() => props.session.blocks)
-const slots = computed<readonly TranscriptSlot[] | undefined>(() => props.session.slots)
-const generation = computed(() => props.session.generation) // changes when the history is loaded
+const generation = computed(() => props.session.generation) // changes when the history is loaded or jumped
 const following = defineModel<boolean>('following', { default: true })
-const emit = defineEmits<{ errorOutOfSight: [] }>()
+const emit = defineEmits<{ errorOutOfSight: []; bottomSeq: [seq: number] }>()
+
+const { t } = useI18n()
 
 const GESTURE_IDLE_MS = 150 // without scrolling, a user gesture has ended
-const SETTLE_EVICT_MS = 160
 const AT_END_TOLERANCE = 1 // px
-const OVERSCAN_PX = 600
-const OVERSCAN_SLOTS = 6
-const DEFAULT_TAIL_RENDER = 30
-const FADE_DURATION_MS = 140
-const FALLBACK_SLOT_HEIGHT = 48
+const THUMB_MIN_HEIGHT = 24
+const TOOLTIP_HEIGHT = 26
+
 const hoveredMessageId = ref('')
 const scroller = useTemplateRef<HTMLElement>('scroller')
 const rows = useTemplateRef<HTMLElement>('rows')
+const scrubberTrack = useTemplateRef<HTMLElement>('scrubberTrack')
 
-// --- Virtualization geometry (active when `session.slots` has entries).
-const virtualized = computed(() => (slots.value?.length ?? 0) > 0)
-const columnWidth = ref<number>(metrics.contentWidth)
-const viewportTop = ref(0)
-const viewportHeight = ref(0)
-const measuredHeights = shallowRef(new Map<string, number>())
-const materializedFadeIds = shallowRef<ReadonlySet<string>>(new Set())
-let fadeClearTimer: ReturnType<typeof setTimeout> | undefined
-const slotMetaCache = new WeakMap<TranscriptSlot, MessageLayoutMeta>()
+// --- Position & scrubber metrics.
+const bottomVisibleSeq = ref(0)
+const intraRatio = ref(0)
+const scrollTopRef = ref(0)
+const scrollHeightRef = ref(0)
+const clientHeightRef = ref(0)
+const trackHeightRef = ref(0)
+let lastEmittedBottomSeq = -1
 
-function slotMeta(slot: TranscriptSlot): MessageLayoutMeta {
-  if (slot.kind === 'placeholder') return slot.meta
-  let cached = slotMetaCache.get(slot)
-  if (!cached) {
-    cached = layoutMetaFromMessage(slot.seq, slot.message)
-    slotMetaCache.set(slot, cached)
+const totalMessages = computed(() => props.session.totalMessages ?? 0)
+const isFullyLoaded = computed(
+  () => (props.session.loadedStart ?? 0) === 0 && (props.session.loadedEnd ?? 0) === totalMessages.value,
+)
+const maxScrollTop = computed(() => Math.max(0, scrollHeightRef.value - clientHeightRef.value))
+const showScrubber = computed(
+  () =>
+    totalMessages.value > 0 &&
+    (maxScrollTop.value > 0 || Boolean(props.session.hasOlder) || Boolean(props.session.hasNewer)),
+)
+
+const scrubberDragging = ref(false)
+const dragProgress = ref(0)
+const dragTargetSeq = ref(0)
+let scrubberPointerId: number | undefined
+
+const scrubberProgress = computed(() => {
+  if (scrubberDragging.value) return dragProgress.value
+  const total = totalMessages.value
+  if (total <= 0) return 0
+  if (isFullyLoaded.value) {
+    return maxScrollTop.value > 0 ? clamp(scrollTopRef.value / maxScrollTop.value, 0, 1) : 1
   }
-  return cached
+  const seq = bottomVisibleSeq.value > 0 ? bottomVisibleSeq.value : (props.session.loadedEnd ?? 0)
+  return clamp((seq - 1 + intraRatio.value) / total, 0, 1)
+})
+
+const effectiveTrackHeight = computed(() => {
+  if (trackHeightRef.value > 0) return trackHeightRef.value
+  return Math.max(0, clientHeightRef.value - 8)
+})
+
+const thumbHeight = computed(() => {
+  const track = effectiveTrackHeight.value
+  if (track <= 0) return THUMB_MIN_HEIGHT
+  let ratio = 1
+  if (isFullyLoaded.value) {
+    ratio = scrollHeightRef.value > 0 ? clientHeightRef.value / scrollHeightRef.value : 1
+  } else if (totalMessages.value > 0) {
+    const loadedCount = Math.max(1, (props.session.loadedEnd ?? 0) - (props.session.loadedStart ?? 0))
+    const visibleFraction =
+      scrollHeightRef.value > 0 ? Math.min(1, clientHeightRef.value / scrollHeightRef.value) : 1
+    ratio = (loadedCount * visibleFraction) / totalMessages.value
+  }
+  return clamp(Math.round(track * ratio), THUMB_MIN_HEIGHT, Math.max(THUMB_MIN_HEIGHT, track * 0.5))
+})
+
+const thumbTop = computed(() => {
+  const maxTop = Math.max(0, effectiveTrackHeight.value - thumbHeight.value)
+  return scrubberProgress.value * maxTop
+})
+
+const tooltipTop = computed(() => {
+  const maxTooltip = Math.max(0, effectiveTrackHeight.value - TOOLTIP_HEIGHT)
+  const centered = thumbTop.value + (thumbHeight.value - TOOLTIP_HEIGHT) / 2
+  return clamp(centered, 0, maxTooltip)
+})
+
+function emitBottomSeq(seq: number): void {
+  if (seq === lastEmittedBottomSeq) return
+  lastEmittedBottomSeq = seq
+  emit('bottomSeq', seq)
 }
 
-function estimateSlot(slot: TranscriptSlot): number {
-  return estimateMessageHeight(slotMeta(slot), {
-    columnWidth: columnWidth.value,
-    thinkingExpanded: Boolean(props.session.thinkingExpanded),
-    detailsExpanded: Boolean(props.session.detailsExpanded),
-    isFirst: slot.seq === 0 && !props.session.moreBefore,
-  })
+function syncViewportMetrics(): void {
+  const view = scroller.value
+  if (view) {
+    scrollTopRef.value = view.scrollTop
+    clientHeightRef.value = view.clientHeight
+    scrollHeightRef.value = view.scrollHeight
+  }
+  if (scrubberTrack.value) {
+    trackHeightRef.value = scrubberTrack.value.clientHeight
+  }
 }
 
-const slotLayout = computed(() => {
-  const list = slots.value
-  if (!list || list.length === 0) {
-    return { heights: [] as number[], offsets: [] as number[], totalHeight: 0 }
+function updatePosition(): void {
+  syncViewportMetrics()
+  const total = totalMessages.value
+  if (total <= 0) {
+    bottomVisibleSeq.value = 0
+    intraRatio.value = 0
+    emitBottomSeq(0)
+    return
   }
-  const heights = new Array<number>(list.length)
-  const offsets = new Array<number>(list.length)
-  const measured = measuredHeights.value
-  let cursor = 0
-  for (let i = 0; i < list.length; i++) {
-    const slot = list[i]!
-    const height =
-      slot.kind === 'materialized' ? (measured.get(slot.id) ?? estimateSlot(slot)) : estimateSlot(slot)
-    heights[i] = height
-    offsets[i] = cursor
-    cursor += height + (i < list.length - 1 ? metrics.blockSpacing : 0)
-  }
-  return { heights, offsets, totalHeight: cursor }
-})
 
-function findSlotAtOffset(offsets: readonly number[], heights: readonly number[], y: number): number {
-  let lo = 0
-  let hi = offsets.length - 1
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1
-    const end = offsets[mid]! + heights[mid]!
-    if (end < y) lo = mid + 1
-    else hi = mid
-  }
-  return lo
-}
-
-const visibleRange = computed(() => {
-  const list = slots.value
-  if (!list || list.length === 0) return { start: 0, end: -1 }
-  if (viewportHeight.value <= 0) {
-    const start = Math.max(0, list.length - DEFAULT_TAIL_RENDER)
-    return { start, end: list.length - 1 }
-  }
-  const { offsets, heights } = slotLayout.value
-  const top = Math.max(0, viewportTop.value)
-  const bottom = top + viewportHeight.value
-  const start = findSlotAtOffset(offsets, heights, top)
-  const end = findSlotAtOffset(offsets, heights, bottom)
-  return { start, end }
-})
-
-const renderRange = computed(() => {
-  const list = slots.value
-  if (!list || list.length === 0) return { start: 0, end: -1 }
-  if (viewportHeight.value <= 0) return visibleRange.value
-  const { offsets, heights } = slotLayout.value
-  const top = Math.max(0, viewportTop.value - OVERSCAN_PX)
-  const bottom = viewportTop.value + viewportHeight.value + OVERSCAN_PX
-  const start = Math.max(0, findSlotAtOffset(offsets, heights, top) - OVERSCAN_SLOTS)
-  const end = Math.min(list.length - 1, findSlotAtOffset(offsets, heights, bottom) + OVERSCAN_SLOTS)
-  return { start, end }
-})
-
-const renderedSlots = computed(() => {
-  const list = slots.value
-  if (!list || renderRange.value.end < renderRange.value.start) return [] as TranscriptSlot[]
-  return list.slice(renderRange.value.start, renderRange.value.end + 1)
-})
-
-const topSpacerHeight = computed(() => {
-  if (!virtualized.value) return 0
-  const { start, end } = renderRange.value
-  if (end < start) return 0
-  return slotLayout.value.offsets[start] ?? 0
-})
-
-const bottomSpacerHeight = computed(() => {
-  if (!virtualized.value) return 0
-  const { start, end } = renderRange.value
-  if (end < start) return 0
-  const { offsets, heights, totalHeight } = slotLayout.value
-  const renderedBottom = (offsets[end] ?? 0) + (heights[end] ?? 0)
-  return Math.max(0, totalHeight - renderedBottom)
-})
-
-const tailErrorBlock = computed(() => {
-  const last = blocks.value.at(-1)
-  return last && last.messageId === '' ? last : undefined
-})
-
-const showTailError = computed(() => {
-  const list = slots.value
-  if (!tailErrorBlock.value || !list) return false
-  return renderRange.value.end >= list.length - 1
-})
-
-function slotHeight(seq: number): number {
-  return slotLayout.value.heights[seq] ?? FALLBACK_SLOT_HEIGHT
-}
-
-function measureRenderedMessages(): void {
+  const view = scroller.value
   const container = rows.value
-  if (!container || !virtualized.value || container.clientHeight === 0) return
-  const current = new Map(measuredHeights.value)
-  let changed = false
-  const byMessage = new Map<string, { top: number; bottom: number }>()
-  for (const el of container.querySelectorAll<HTMLElement>(
-    '[data-message]:not(.skeleton-frame):not([data-leaving])',
-  )) {
-    const id = el.dataset.message
-    if (!id || el.offsetHeight === 0) continue
-    const top = el.offsetTop
-    const bottom = top + el.offsetHeight
-    const existing = byMessage.get(id)
-    if (!existing) byMessage.set(id, { top, bottom })
+  const fallback = Math.min(total, props.session.loadedEnd || total)
+  if (!view || !container) {
+    bottomVisibleSeq.value = fallback
+    intraRatio.value = 1
+    emitBottomSeq(fallback)
+    return
+  }
+
+  const viewRect = view.getBoundingClientRect()
+  if (viewRect.bottom <= viewRect.top) {
+    bottomVisibleSeq.value = fallback
+    intraRatio.value = 1
+    emitBottomSeq(fallback)
+    return
+  }
+
+  const spans = new Map<number, { top: number; bottom: number }>()
+  for (const el of container.querySelectorAll<HTMLElement>('[data-seq]:not([data-leaving])')) {
+    const seq = Number(el.dataset.seq)
+    if (!Number.isInteger(seq) || seq < 0) continue
+    const rect = el.getBoundingClientRect()
+    const existing = spans.get(seq)
+    if (!existing) spans.set(seq, { top: rect.top, bottom: rect.bottom })
     else {
-      existing.top = Math.min(existing.top, top)
-      existing.bottom = Math.max(existing.bottom, bottom)
+      existing.top = Math.min(existing.top, rect.top)
+      existing.bottom = Math.max(existing.bottom, rect.bottom)
     }
   }
-  for (const [id, span] of byMessage) {
-    const height = Math.max(1, span.bottom - span.top)
-    if (current.get(id) !== height) {
-      current.set(id, height)
-      changed = true
+
+  if (spans.size === 0) {
+    bottomVisibleSeq.value = fallback
+    intraRatio.value = 1
+    emitBottomSeq(fallback)
+    return
+  }
+
+  let pickedSeq: number | undefined
+  let pickedSpan: { top: number; bottom: number } | undefined
+  let firstSeq: number | undefined
+  for (const [seq, span] of spans) {
+    if (firstSeq === undefined || seq < firstSeq) firstSeq = seq
+    if (span.top < viewRect.bottom && (pickedSeq === undefined || seq > pickedSeq)) {
+      pickedSeq = seq
+      pickedSpan = span
     }
   }
-  if (changed) measuredHeights.value = current
+
+  if (pickedSeq === undefined || !pickedSpan) {
+    const seq1Based = Math.min(total, (firstSeq ?? 0) + 1)
+    bottomVisibleSeq.value = seq1Based
+    intraRatio.value = 0
+    emitBottomSeq(seq1Based)
+    return
+  }
+
+  const height = Math.max(1, pickedSpan.bottom - pickedSpan.top)
+  const visible = Math.min(height, Math.max(0, viewRect.bottom - pickedSpan.top))
+  const seq1Based = Math.min(total, pickedSeq + 1)
+  bottomVisibleSeq.value = seq1Based
+  intraRatio.value = clamp(visible / height, 0, 1)
+  emitBottomSeq(seq1Based)
 }
-
-const WIDTH_SETTLE_MS = 150
-let measureFrame: number | undefined
-let widthSettleTimer: ReturnType<typeof setTimeout> | undefined
-
-function scheduleMeasureRendered(): void {
-  if (measureFrame !== undefined) return
-  measureFrame = requestAnimationFrame(() => {
-    measureFrame = undefined
-    measureRenderedMessages()
-  })
-}
-
-// Recompute estimates synchronously on fold changes with zero network requests.
-watch([() => props.session.thinkingExpanded, () => props.session.detailsExpanded], () => {
-  if (!virtualized.value) return
-  measuredHeights.value = new Map()
-  void nextTick(measureRenderedMessages)
-})
-
-// Debounce clearing measured heights across tile reflow transition frames.
-watch(columnWidth, () => {
-  if (!virtualized.value) return
-  clearTimeout(widthSettleTimer)
-  widthSettleTimer = setTimeout(() => {
-    widthSettleTimer = undefined
-    if (!virtualized.value) return
-    measuredHeights.value = new Map()
-    void nextTick(measureRenderedMessages)
-  }, WIDTH_SETTLE_MS)
-})
 
 // --- Rows that appeared after the history was loaded play their entrance; rows that went away
 // play their exit and are kept until it is over.
 const freshKeys = shallowRef<ReadonlySet<string>>(new Set())
 const leaving = shallowRef<readonly LeavingRow[]>([])
 let knownBlocks: readonly Block[] = props.session.blocks
-let knownSlots: readonly TranscriptSlot[] = props.session.slots ?? []
-let loadedGeneration = generation.value
+let knownLoadedStart = props.session.loadedStart ?? 0
+let knownLoadedEnd = props.session.loadedEnd ?? 0
+let knownHasNewer = Boolean(props.session.hasNewer)
 let anchor: { messageId: string; element: Element; top: number } | undefined
+let pendingScrollTarget: { kind: 'seq'; seq: number } | { kind: 'end' } | undefined
 
-// What is drawn when not virtualized: the blocks, with the leaving rows where they were.
 const rowList = computed(() => withLeaving(blocks.value, leaving.value))
 
 function onGone(key: string): void {
   leaving.value = leaving.value.filter((row) => row.block.key !== key)
 }
 
-function markMaterializedFade(
-  previousSlots: readonly TranscriptSlot[],
-  currentSlots: readonly TranscriptSlot[],
-): void {
-  const prevPlaceholders = new Set(
-    previousSlots.filter((slot) => slot.kind === 'placeholder').map((slot) => slot.id),
-  )
-  const newlyMaterialized = currentSlots
-    .filter((slot) => slot.kind === 'materialized' && prevPlaceholders.has(slot.id))
-    .map((slot) => slot.id)
-  if (newlyMaterialized.length === 0) return
-  materializedFadeIds.value = new Set(newlyMaterialized)
-  clearTimeout(fadeClearTimer)
-  fadeClearTimer = setTimeout(() => {
-    materializedFadeIds.value = new Set()
-  }, FADE_DURATION_MS)
-}
-
 watch(
-  [blocks, slots, generation],
-  ([current, currentSlots]) => {
+  [blocks, generation],
+  ([current]) => {
     const isLoad = generation.value !== loadedGeneration
     loadedGeneration = generation.value
+    const currentLoadedStart = props.session.loadedStart ?? 0
+    const currentLoadedEnd = props.session.loadedEnd ?? 0
+    const currentHasNewer = Boolean(props.session.hasNewer)
     const currentKeys = new Set(current.map((block) => block.key))
     const previousKeys = new Set(knownBlocks.map((block) => block.key))
     const prepended = isLoad ? -1 : prependedCount(knownBlocks, current)
-    const slotListNow = currentSlots ?? []
-    const materializedFromPlaceholder =
+    const headTrimmed = !isLoad && currentLoadedStart > knownLoadedStart
+    const tailTrimmed =
+      !isLoad && currentLoadedEnd < knownLoadedEnd && currentLoadedStart < knownLoadedStart
+    const appendedNewerPage =
       !isLoad &&
-      knownSlots.some(
-        (prev, index) => prev.kind === 'placeholder' && slotListNow[index]?.kind === 'materialized',
-      )
+      currentLoadedEnd > knownLoadedEnd &&
+      currentLoadedStart >= knownLoadedStart &&
+      (currentLoadedEnd - knownLoadedEnd > 1 || knownHasNewer || currentHasNewer)
+    knownLoadedStart = currentLoadedStart
+    knownLoadedEnd = currentLoadedEnd
+    knownHasNewer = currentHasNewer
 
-    if (prepended > 0 || materializedFromPlaceholder) anchor = readAnchor()
-    if (!isLoad && currentSlots) markMaterializedFade(knownSlots, currentSlots)
+    if (prepended > 0 || headTrimmed) anchor = readAnchor()
 
     const appeared = isLoad
       ? []
       : current.filter((block, i) => !previousKeys.has(block.key) && i >= Math.max(0, prepended))
-    const slotMessageIds = new Set(slotListNow.map((slot) => slot.id))
+
+    let addedLeaving: LeavingRow[] = []
+    if (!isLoad) {
+      if (headTrimmed) {
+        const firstKeptIdx = knownBlocks.findIndex((block) => currentKeys.has(block.key))
+        addedLeaving = firstKeptIdx >= 0 ? findLeaving(knownBlocks.slice(firstKeptIdx), currentKeys) : []
+      } else if (tailTrimmed) {
+        const lastKeptIdx = knownBlocks.findLastIndex((block) => currentKeys.has(block.key))
+        addedLeaving = lastKeptIdx >= 0 ? findLeaving(knownBlocks.slice(0, lastKeptIdx + 1), currentKeys) : []
+      } else {
+        addedLeaving = findLeaving(knownBlocks, currentKeys)
+      }
     const staying = leaving.value.filter((row) => !currentKeys.has(row.block.key))
-    const addedLeaving = isLoad
-      ? []
-      : findLeaving(knownBlocks, currentKeys).filter((row) => !slotMessageIds.has(row.block.messageId))
     leaving.value = isLoad ? [] : [...staying, ...addedLeaving]
     freshKeys.value = new Set(appeared.map((block) => block.key))
+
     if (isLoad) {
-      measuredHeights.value = new Map()
       void nextTick(() => {
         syncViewportMetrics()
-        jumpToEnd()
-        measureRenderedMessages()
+        const target = pendingScrollTarget
+        pendingScrollTarget = undefined
+        if (target?.kind === 'seq') {
+          scrollToSeq(target.seq)
+        } else {
+          jumpToEnd()
+        }
+        updatePosition()
       })
-    } else if (prepended > 0 || materializedFromPlaceholder) {
+    } else if (prepended > 0 || headTrimmed) {
       void nextTick(() => {
         keepAnchor()
-        measureRenderedMessages()
+        updatePosition()
       })
-    } else if (virtualized.value) {
-      void nextTick(measureRenderedMessages)
+    } else {
+      void nextTick(updatePosition)
     }
-    if (!following.value && appeared.some((block) => block.kind === 'error')) emit('errorOutOfSight')
+
+    if (!following.value && !appendedNewerPage && appeared.some((block) => block.kind === 'error')) {
+      emit('errorOutOfSight')
+    }
     knownBlocks = current
-    knownSlots = slotListNow
   },
   { flush: 'pre' },
 )
 
-// The first row in view before rows are added/materialized above it, and where it was.
+// The first row in view before rows are added/trimmed above it, and where it was.
 function readAnchor(): { messageId: string; element: Element; top: number } | undefined {
   const view = scroller.value
   const container = rows.value
@@ -357,34 +332,54 @@ function keepAnchor(): void {
   anchor = undefined
 }
 
-// --- Older messages & debounced range loading.
-function requestVisibleRange(): void {
-  if (!virtualized.value) return
-  const { start, end } = visibleRange.value
-  if (end < start) return
-  props.session.requestRange(start, end + 1)
+function scrollToSeq(seq: number): void {
+  const view = scroller.value
+  const container = rows.value
+  if (!view || !container) return
+  const el = container.querySelector<HTMLElement>(`[data-seq="${seq}"]:not([data-leaving])`)
+  if (!el) return
+  const viewRect = view.getBoundingClientRect()
+  const elRect = el.getBoundingClientRect()
+  const elTopInScroller = elRect.top - viewRect.top + view.scrollTop
+  const targetScrollTop = Math.max(0, elTopInScroller - view.clientHeight / 3)
+  const limit = Math.max(0, view.scrollHeight - view.clientHeight)
+  view.scrollTop = Math.min(limit, targetScrollTop)
+  following.value = !props.session.hasNewer && atEnd()
+  updatePosition()
 }
 
+// --- Older & newer pagination.
 function loadOlderIfNear(): void {
   const view = scroller.value
   const { session } = props
-  if (virtualized.value) {
-    requestVisibleRange()
-    // If placeholders exist at index 0, range loading handles it; otherwise fallback to loadOlder.
-    if (slots.value?.[0]?.kind === 'placeholder') return
-  }
-  const cannotLoadOlder = !view || !session.moreBefore || session.loadingOlder || session.olderError
+  const cannotLoadOlder =
+    !view || !session.hasOlder || session.loadingOlder || session.jumping || session.olderError !== ''
   if (cannotLoadOlder) return
   if (view.scrollTop < OLDER_TRIGGER_DISTANCE) void session.loadOlder()
 }
 
-watch(
-  () => [props.session.moreBefore, props.session.loadingOlder],
-  () => void nextTick(loadOlderIfNear),
-)
+function loadNewerIfNear(): void {
+  const view = scroller.value
+  const { session } = props
+  const cannotLoadNewer =
+    !view || !session.hasNewer || session.loadingNewer || session.jumping || session.newerError !== ''
+  if (cannotLoadNewer) return
+  const distanceToBottom = view.scrollHeight - view.clientHeight - view.scrollTop
+  if (distanceToBottom < OLDER_TRIGGER_DISTANCE) void session.loadNewer()
+}
 
-watch([() => visibleRange.value.start, () => visibleRange.value.end, virtualized], () =>
-  requestVisibleRange(),
+watch(
+  () => [
+    props.session.hasOlder,
+    props.session.loadingOlder,
+    props.session.hasNewer,
+    props.session.loadingNewer,
+  ],
+  () =>
+    void nextTick(() => {
+      loadOlderIfNear()
+      loadNewerIfNear()
+    }),
 )
 
 watch(
@@ -399,67 +394,154 @@ watch(
   },
   { flush: 'post' },
 )
-function syncViewportMetrics(): void {
-  const view = scroller.value
-  if (view) {
-    viewportTop.value = view.scrollTop
-    viewportHeight.value = view.clientHeight
-  }
-  const width = rows.value?.clientWidth ?? 0
-  if (width > 0) columnWidth.value = Math.min(metrics.contentWidth, width)
-}
 
 function jumpToEnd(): void {
   if (!scroller.value) return
-  following.value = true
+  if (!props.session.hasNewer) following.value = true
   scroller.value.scrollTop = scroller.value.scrollHeight
-  viewportTop.value = scroller.value.scrollTop
-  viewportHeight.value = scroller.value.clientHeight
+  updatePosition()
 }
 
 function atEnd(): boolean {
   const view = scroller.value
-  return view !== null && view.scrollHeight - view.clientHeight - view.scrollTop < AT_END_TOLERANCE
+  return (
+    !props.session.hasNewer &&
+    view !== null &&
+    view.scrollHeight - view.clientHeight - view.scrollTop < AT_END_TOLERANCE
+  )
+}
+
+async function jumpToMessage(target1Based: number): Promise<void> {
+  const total = totalMessages.value
+  if (total <= 0) return
+  const clamped = clamp(Math.round(target1Based), 1, total)
+  const targetSeq = clamped - 1
+  const loadedStart = props.session.loadedStart ?? 0
+  const loadedEnd = props.session.loadedEnd ?? 0
+
+  following.value = false
+  chasing.value = false
+  if (loadedEnd > loadedStart && targetSeq >= loadedStart && targetSeq < loadedEnd) {
+    pendingScrollTarget = undefined
+    scrollToSeq(targetSeq)
+    return
+  }
+
+  pendingScrollTarget = { kind: 'seq', seq: targetSeq }
+  await props.session.jumpToMessage(clamped)
+  if (pendingScrollTarget?.kind === 'seq' && pendingScrollTarget.seq === targetSeq) {
+    pendingScrollTarget = undefined
+    await nextTick()
+    scrollToSeq(targetSeq)
+  }
+}
+
+async function jumpToLatest(): Promise<void> {
+  following.value = true
+  if (!props.session.hasNewer) {
+    pendingScrollTarget = undefined
+    jumpToEnd()
+    return
+  }
+  pendingScrollTarget = { kind: 'end' }
+  await props.session.jumpToLatest()
+  if (pendingScrollTarget?.kind === 'end') {
+    pendingScrollTarget = undefined
+    await nextTick()
+    jumpToEnd()
+  }
+}
+
+defineExpose({ jumpToMessage, jumpToLatest })
+
+// --- Scrubber pointer events.
+function progressFromPointer(clientY: number): number {
+  const track = scrubberTrack.value
+  if (!track) return 0
+  const rect = track.getBoundingClientRect()
+  const usable = Math.max(1, rect.height - thumbHeight.value)
+  return clamp((clientY - rect.top - thumbHeight.value / 2) / usable, 0, 1)
+}
+
+function targetSeqFromProgress(progress: number): number {
+  const total = totalMessages.value
+  if (total <= 0) return 0
+  return clamp(Math.round(1 + progress * Math.max(0, total - 1)), 1, total)
+}
+
+function onScrubberPointerDown(event: PointerEvent): void {
+  if (event.button !== 0 || totalMessages.value <= 0) return
+  event.preventDefault()
+  scrubberTrack.value?.setPointerCapture?.(event.pointerId)
+  scrubberDragging.value = true
+  scrubberPointerId = event.pointerId
+  following.value = false
+  chasing.value = false
+  const progress = progressFromPointer(event.clientY)
+  dragProgress.value = progress
+  dragTargetSeq.value = targetSeqFromProgress(progress)
+}
+
+function onScrubberPointerMove(event: PointerEvent): void {
+  if (!scrubberDragging.value || event.pointerId !== scrubberPointerId) return
+  const progress = progressFromPointer(event.clientY)
+  dragProgress.value = progress
+  dragTargetSeq.value = targetSeqFromProgress(progress)
+}
+
+function onScrubberPointerUp(event: PointerEvent): void {
+  if (!scrubberDragging.value || event.pointerId !== scrubberPointerId) return
+  const progress = progressFromPointer(event.clientY)
+  const target = targetSeqFromProgress(progress)
+  scrubberDragging.value = false
+  scrubberPointerId = undefined
+  const track = scrubberTrack.value
+  if (track?.hasPointerCapture?.(event.pointerId)) {
+    track.releasePointerCapture?.(event.pointerId)
+  }
+
+  if (isFullyLoaded.value && scroller.value) {
+    scroller.value.scrollTop = progress * maxScrollTop.value
+    following.value = atEnd()
+    updatePosition()
+    return
+  }
+  if (totalMessages.value > 0 && target === totalMessages.value) {
+    void jumpToLatest()
+    return
+  }
+  void jumpToMessage(target)
+}
+
+function onScrubberPointerCancel(event: PointerEvent): void {
+  if (!scrubberDragging.value || event.pointerId !== scrubberPointerId) return
+  scrubberDragging.value = false
+  scrubberPointerId = undefined
+  following.value = atEnd()
 }
 
 // --- Following.
 const chasing = ref(false)
 let gesturing = false
-let settleEvictTimer: ReturnType<typeof setTimeout> | undefined
-
-function runEvictionOnSettle(): void {
-  if (!virtualized.value) return
-  if (following.value) {
-    props.session.evictAtBottom()
-    return
-  }
-  const { start, end } = visibleRange.value
-  if (end >= start) props.session.evictAround(start, end)
-}
-
-function scheduleSettleEviction(): void {
-  clearTimeout(settleEvictTimer)
-  settleEvictTimer = setTimeout(runEvictionOnSettle, SETTLE_EVICT_MS)
-}
 
 function chaseEnd(): void {
-  if (following.value && !gesturing) chasing.value = true
+  if (following.value && !gesturing && !props.session.hasNewer) chasing.value = true
 }
 
 useFrame(chasing, (frameSeconds) => {
   const view = scroller.value
-  if (!view || !following.value || gesturing) {
+  if (!view || !following.value || gesturing || props.session.hasNewer) {
     chasing.value = false
     return
   }
   const target = Math.max(0, view.scrollHeight - view.clientHeight)
   if (scrollArrived(view.scrollTop, target)) {
     chasing.value = false
-    runEvictionOnSettle()
+    updatePosition()
     return
   }
   view.scrollTop = scrollStep(view.scrollTop, target, frameSeconds)
-  viewportTop.value = view.scrollTop
+  updatePosition()
 })
 
 watch(following, (isFollowing) => {
@@ -472,15 +554,17 @@ function pinToEnd(): void {
   const view = scroller.value
   if (!view) return
   view.scrollTop = Math.max(0, view.scrollHeight - view.clientHeight)
-  viewportTop.value = view.scrollTop
+  updatePosition()
 }
 
 const sizeObserver = new ResizeObserver((entries) => {
-  syncViewportMetrics()
-  if (virtualized.value) scheduleMeasureRendered()
   const viewportResized = entries.some((entry) => entry.target === scroller.value)
-  if (following.value && !gesturing && viewportResized) pinToEnd()
-  else chaseEnd()
+  if (following.value && !gesturing && !props.session.hasNewer && viewportResized) {
+    pinToEnd()
+    return
+  }
+  updatePosition()
+  chaseEnd()
 })
 
 // --- User gestures decide `following`.
@@ -498,10 +582,10 @@ function scheduleGestureEnd(): void {
 }
 
 function endGesture(): void {
+  clearTimeout(gestureTimer)
   gesturing = false
   following.value = atEnd()
   chaseEnd()
-  runEvictionOnSettle()
 }
 
 function onWheel(event: WheelEvent): void {
@@ -525,22 +609,12 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 function onScroll(): void {
-  if (scroller.value) {
-    viewportTop.value = scroller.value.scrollTop
-    viewportHeight.value = scroller.value.clientHeight
-  }
+  updatePosition()
   loadOlderIfNear()
-  scheduleSettleEviction()
+  loadNewerIfNear()
   if (!gesturing) return
   following.value = atEnd()
   scheduleGestureEnd()
-}
-
-function onPointerDown(event: PointerEvent): void {
-  const onScrollBar = event.target === scroller.value && event.offsetX >= (scroller.value?.clientWidth ?? 0)
-  if (!onScrollBar) return
-  beginGesture()
-  window.addEventListener('pointerup', endGesture, { once: true })
 }
 
 // --- Holding a pinned header while its body folds (ChatScroll.holdHeader).
@@ -555,6 +629,7 @@ function correctForHeldHeader(): void {
   if (view.scrollTop <= pinLimit) return
   view.scrollTop = pinLimit
   following.value = atEnd()
+  updatePosition()
 }
 
 // The message under the pointer lights its footer.
@@ -636,93 +711,38 @@ onMounted(() => {
   window.addEventListener('keydown', onKeydown)
   if (rows.value) sizeObserver.observe(rows.value)
   if (scroller.value) sizeObserver.observe(scroller.value)
-  syncViewportMetrics()
-  if (virtualized.value) {
+  if (blocks.value.length > 0 && following.value && !props.session.hasNewer) {
     jumpToEnd()
-    void nextTick(measureRenderedMessages)
+  } else {
+    updatePosition()
   }
 })
+
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
   sizeObserver.disconnect()
   holdObserver.disconnect()
   clearTimeout(gestureTimer)
-  clearTimeout(settleEvictTimer)
-  clearTimeout(fadeClearTimer)
-  clearTimeout(widthSettleTimer)
-  if (measureFrame !== undefined) {
-    cancelAnimationFrame(measureFrame)
-    measureFrame = undefined
-  }
 })
 </script>
 
 <template>
-  <div
-    ref="scroller"
-    class="scroller"
-    @wheel.passive="onWheel"
-    @touchstart.passive="beginGesture"
-    @touchend.passive="scheduleGestureEnd"
-    @scroll.passive="onScroll"
-    @pointerdown="onPointerDown"
-  >
-    <div ref="rows" class="rows" @mouseover="onRowsOver" @mouseleave="hoveredMessageId = ''">
-      <OlderMessages
-        v-if="session.moreBefore && (!virtualized || slots?.[0]?.kind !== 'placeholder')"
-        :loading="session.loadingOlder"
-        :error="session.olderError"
-        @load="session.loadOlder()"
-      />
-      <template v-if="virtualized">
-        <div
-          v-if="topSpacerHeight > 0"
-          class="virtual-spacer top"
-          :style="{ height: `${topSpacerHeight}px` }"
+  <div class="chat-view">
+    <div
+      ref="scroller"
+      class="scroller"
+      @wheel.passive="onWheel"
+      @touchstart.passive="beginGesture"
+      @touchend.passive="scheduleGestureEnd"
+      @scroll.passive="onScroll"
+    >
+      <div ref="rows" class="rows" @mouseover="onRowsOver" @mouseleave="hoveredMessageId = ''">
+        <OlderMessages
+          v-if="session.hasOlder"
+          :loading="session.loadingOlder"
+          :error="session.olderError"
+          @load="session.loadOlder()"
         />
-        <template v-for="slot in renderedSlots" :key="`${slot.id}:${slot.seq}`">
-          <SkeletonBlock
-            v-if="slot.kind === 'placeholder'"
-            :meta="slot.meta"
-            :height="slotHeight(slot.seq)"
-          />
-          <template v-else>
-            <BlockView
-              v-for="block in slot.blocks"
-              :key="block.key"
-              :class="{ 'materialized-fade': materializedFadeIds.has(slot.id) }"
-              :block="block"
-              :fresh="freshKeys.has(block.key)"
-              :leaving="false"
-              :data-message="block.messageId"
-            />
-          </template>
-        </template>
-        <BlockView
-          v-if="showTailError && tailErrorBlock"
-          :key="tailErrorBlock.key"
-          :block="tailErrorBlock"
-          :fresh="freshKeys.has(tailErrorBlock.key)"
-          :leaving="false"
-          :data-message="tailErrorBlock.messageId"
-        />
-        <BlockView
-          v-for="row in leaving"
-          :key="row.block.key"
-          :block="row.block"
-          :fresh="false"
-          :leaving="true"
-          :data-message="row.block.messageId"
-          data-leaving="true"
-          @gone="onGone(row.block.key)"
-        />
-        <div
-          v-if="bottomSpacerHeight > 0"
-          class="virtual-spacer bottom"
-          :style="{ height: `${bottomSpacerHeight}px` }"
-        />
-      </template>
-      <template v-else>
         <BlockView
           v-for="row in rowList"
           :key="row.block.key"
@@ -730,12 +750,52 @@ onBeforeUnmount(() => {
           :fresh="freshKeys.has(row.block.key)"
           :leaving="row.leaving"
           :data-message="row.block.messageId"
+          :data-seq="row.leaving ? undefined : session.seqOf?.(row.block.messageId)"
+          :data-leaving="row.leaving ? 'true' : undefined"
           @gone="onGone(row.block.key)"
         />
-      </template>
-      <CompactionStreamBlock v-if="session.compactionStream?.active" :session="session" />
+        <CompactionStreamBlock v-if="session.compactionStream?.active" :session="session" />
+        <div v-if="session.hasNewer" class="newer-bar">
+          <button
+            type="button"
+            class="newer-pill"
+            :class="{ failed: session.newerError !== '' }"
+            :disabled="session.loadingNewer"
+            @click="session.loadNewer()"
+          >
+            <StatusDot v-if="session.loadingNewer" running :failed="false" color="var(--accent)" />
+            <AnimatedIcon v-else name="arrow-down" :size="16" />
+            <span>{{ session.newerError || t('chat.loadNewer') }}</span>
+          </button>
+          <button type="button" class="newer-pill" :disabled="session.jumping" @click="jumpToLatest">
+            <span>{{ t('chat.jumpToLatest') }}</span>
+          </button>
+        </div>
+      </div>
+      <div class="footer" />
     </div>
-    <div class="footer" />
+    <div
+      v-if="showScrubber"
+      ref="scrubberTrack"
+      class="scrubber-track"
+      :class="{ dragging: scrubberDragging }"
+      @pointerdown="onScrubberPointerDown"
+      @pointermove="onScrubberPointerMove"
+      @pointerup="onScrubberPointerUp"
+      @pointercancel="onScrubberPointerCancel"
+    >
+      <div
+        class="scrubber-thumb"
+        :style="{ height: `${thumbHeight}px`, transform: `translateY(${thumbTop}px)` }"
+      />
+      <div
+        v-if="scrubberDragging && totalMessages > 0"
+        class="scrubber-tooltip"
+        :style="{ transform: `translateY(${tooltipTop}px)` }"
+      >
+        {{ dragTargetSeq }} / {{ totalMessages }}
+      </div>
+    </div>
     <ImageLightbox
       v-if="everOpenedLightbox"
       v-model:index="lightboxIndex"
@@ -747,41 +807,113 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.chat-view {
+  position: relative;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
 .scroller {
   height: 100%;
   overflow-x: hidden;
   overflow-y: auto;
   overflow-anchor: none; /* the view decides where to stay */
   padding: 0 var(--page-padding); /* top padding is on the rows: sticky headers pin to the padding edge */
+  scrollbar-width: none;
+}
+
+.scroller::-webkit-scrollbar {
+  display: none;
 }
 
 .rows {
   padding-top: var(--page-padding);
 }
 
-.virtual-spacer {
-  flex: none;
-  pointer-events: none;
-}
-
-.rows :deep(.skeleton-frame + .skeleton-frame),
-.rows :deep(.frame + .skeleton-frame),
-.rows :deep(.skeleton-frame + .frame) {
+.newer-bar {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
   margin-top: var(--block-spacing);
 }
 
-.materialized-fade {
-  animation: materialize-in var(--motion-quick) var(--motion-ease);
+.newer-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 14px;
+  color: var(--text-muted);
+  font-size: var(--small-font-size);
+  transition: background-color var(--motion-quick) var(--motion-ease);
 }
 
-@keyframes materialize-in {
-  from {
-    opacity: 0;
-  }
+.newer-pill:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
 
-  to {
-    opacity: 1;
-  }
+.newer-pill.failed {
+  color: var(--danger-text);
+}
+
+.scrubber-track {
+  position: absolute;
+  top: 4px;
+  right: 2px;
+  bottom: 4px;
+  width: 14px;
+  z-index: 5;
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+}
+
+.scrubber-thumb {
+  position: absolute;
+  top: 0;
+  right: 4px;
+  width: 4px;
+  border-radius: 999px;
+  background: var(--scroll-handle);
+  opacity: 0.72;
+  transition:
+    width var(--motion-quick) var(--motion-ease),
+    right var(--motion-quick) var(--motion-ease),
+    opacity var(--motion-quick) var(--motion-ease),
+    background-color var(--motion-quick) var(--motion-ease);
+}
+
+.scrubber-track:hover .scrubber-thumb,
+.scrubber-track.dragging .scrubber-thumb {
+  right: 3px;
+  width: 6px;
+  opacity: 1;
+}
+
+.scrubber-track.dragging .scrubber-thumb {
+  background: var(--scroll-handle-pressed);
+}
+
+.scrubber-tooltip {
+  position: absolute;
+  top: 0;
+  right: 18px;
+  display: flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--radius-small);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--small-font-size);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow:
+    inset 0 0 0 1px var(--border),
+    0 4px 12px rgb(0 0 0 / 0.16);
 }
 
 .footer {

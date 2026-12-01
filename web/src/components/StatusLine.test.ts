@@ -15,6 +15,9 @@ function mountStatusLine(options: {
   error?: string
   context?: ContextUsage
   retryNow?: () => Promise<boolean>
+  totalMessages?: number
+  loadedEnd?: number
+  currentSeq?: number
 }) {
   const retryNow = options.retryNow ?? vi.fn().mockResolvedValue(true)
   const session = shallowReactive({
@@ -27,11 +30,14 @@ function mountStatusLine(options: {
     busySince: undefined,
     context: options.context,
     info: undefined,
+    totalMessages: options.totalMessages ?? 0,
+    loadedEnd: options.loadedEnd ?? 0,
     retryNow,
   })
   const pinia = createPinia()
   const wrapper = mount(StatusLine, {
-    props: { session: session as unknown as ChatSession },
+    attachTo: document.body,
+    props: { session: session as unknown as ChatSession, currentSeq: options.currentSeq },
     global: {
       plugins: [pinia, createAppI18n(['en'])],
       stubs: { StatusTodo: true },
@@ -189,6 +195,55 @@ describe('StatusLine', () => {
     el.dispatchEvent(nonOverflowWheel)
     expect(nonOverflowWheel.defaultPrevented).toBe(false)
     expect(scrollLeft).toBe(50)
+
+    wrapper.unmount()
+  })
+
+  it('places message position between StatusTodo and context and supports popover jump', async () => {
+    const { wrapper } = mountStatusLine({
+      activity: 'idle',
+      context: { used: 1000, max: 10000, recommend: 6000, auto: 9000 },
+      totalMessages: 120,
+      loadedEnd: 120,
+      currentSeq: 42,
+    })
+
+    const posBtn = wrapper.get('.message-pos-button')
+    expect(posBtn.text()).toBe('42 / 120')
+    // Verify .context remains the rightmost child of .statusline.
+    const children = Array.from(wrapper.get('.statusline').element.children)
+    expect(children.at(-1)?.classList.contains('context')).toBe(true)
+    expect(children.at(-2)?.classList.contains('message-pos')).toBe(true)
+
+    await posBtn.trigger('click')
+    await nextTick()
+    const input = document.body.querySelector('.pos-popover input.jump-input') as HTMLInputElement
+    expect(input).not.toBeNull()
+    expect(document.activeElement).toBe(input)
+    expect(input.value).toBe('42')
+
+    input.value = '88'
+    input.dispatchEvent(new Event('input'))
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(wrapper.emitted('jumpToSeq')).toEqual([[88]])
+    expect(document.body.querySelector('.pos-popover')).toBeNull()
+
+    // Open again and test First / Last quick buttons and Esc capture.
+    await posBtn.trigger('click')
+    await nextTick()
+    const quickBtns = document.body.querySelectorAll<HTMLButtonElement>('.pos-popover .quick-btn')
+    quickBtns[0]!.click()
+    await nextTick()
+    expect(wrapper.emitted('jumpToSeq')).toEqual([[88], [1]])
+
+    await posBtn.trigger('click')
+    await nextTick()
+    const esc = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    window.dispatchEvent(esc)
+    await nextTick()
+    expect(esc.defaultPrevented).toBe(true)
+    expect(document.body.querySelector('.pos-popover')).toBeNull()
 
     wrapper.unmount()
   })

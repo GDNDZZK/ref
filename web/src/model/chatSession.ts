@@ -25,8 +25,8 @@ import type {
 } from '../proto/generated'
 import type { Block } from './blocks.ts'
 import { QuestionForm } from './questionForm.ts'
-import { MAX_RESIDENT_MESSAGES, MAX_SERVER_PAGE_SIZE, Transcript } from './transcript.ts'
-import type { TranscriptSlot } from './transcript.ts'
+import { DEFAULT_MESSAGE_WINDOW_SIZE, Transcript } from './transcript.ts'
+
 // How this window is attached: `foreground` counts as a direct connection, `watching` only
 // receives events (split view tiles).
 export type Attachment = 'detached' | 'watching' | 'foreground'
@@ -68,25 +68,29 @@ function isNoPendingPermission(error: unknown): boolean {
   return error instanceof Error && error.message === NO_PENDING_PERMISSION // remove with protocol 5
 }
 
-export const RANGE_DEBOUNCE_MS = 80
-
 export class ChatSession {
   readonly id: string
 
   private readonly state = shallowReactive({
     blocks: [] as readonly Block[],
-    slots: [] as readonly TranscriptSlot[],
     info: undefined as SessionInfo | undefined,
     permissions: [] as PermissionRequest[],
     questions: [] as QuestionRequest[],
     sendingAnswers: [] as string[], // call ids whose answer is on its way
     queued: [] as readonly Message[], // waiting for the next safe point, in delivery order
     loaded: false,
-    generation: 0, // counts the times the history was loaded
+    generation: 0, // counts the times the history was loaded or replaced
     attachment: 'detached' as Attachment,
-    moreBefore: false,
+    loadedStart: 0,
+    loadedEnd: 0,
+    totalMessages: 0,
+    hasOlder: false,
+    hasNewer: false,
     loadingOlder: false,
+    loadingNewer: false,
+    jumping: false,
     olderError: '',
+    newerError: '',
     lastToolDelayed: false,
     thinkingExpanded: false,
     detailsExpanded: false,
@@ -99,11 +103,8 @@ export class ChatSession {
   private readonly images = new Map<string, Promise<string>>() // image id -> data URL
   private readonly messageImages = new Map<string, Set<string>>() // message id -> image ids
   private readonly forms = new Map<string, QuestionForm>() // call id -> what the user chose so far
-  private rangeTimer: ReturnType<typeof setTimeout> | undefined
-  private rangeSerial = 0
-  private pendingRange: { startSeq: number; endSeq: number } | undefined
-  private windowSize = MAX_RESIDENT_MESSAGES
-  private loadingAll = false
+  private windowSerial = 0
+  private windowSize = DEFAULT_MESSAGE_WINDOW_SIZE
 
   // `info` is what the session list already knows, so the session can be shown before it is attached.
   constructor(id: string, deps: ChatSessionDeps, info?: SessionInfo) {
@@ -115,7 +116,6 @@ export class ChatSession {
       useFrame(this.flushing, (_frameSeconds, now) => {
         if (this.transcript.flush(now)) {
           this.state.blocks = this.transcript.blocks
-          this.state.slots = this.transcript.slots
         }
         this.flushing.value = this.transcript.needsFlush
       })
@@ -126,17 +126,22 @@ export class ChatSession {
     return this.state.blocks
   }
 
-  get slots(): readonly TranscriptSlot[] {
-    return this.state.slots
+  get totalMessages(): number {
+    return this.state.totalMessages
   }
 
-  get totalMessages(): number {
-    return this.state.slots.length
+  get loadedStart(): number {
+    return this.state.loadedStart
+  }
+
+  get loadedEnd(): number {
+    return this.state.loadedEnd
   }
 
   get residentCount(): number {
     return this.transcript.residentCount
   }
+
   get info(): SessionInfo | undefined {
     return this.state.info
   }
@@ -187,24 +192,49 @@ export class ChatSession {
   get context(): { used: number; max: number; recommend: number; auto: number } | undefined {
     return this.state.info?.context
   }
+
   get compactionStream(): CompactionStreamState {
     return this.state.compactionStream
   }
 
+  get hasOlder(): boolean {
+    return this.state.hasOlder
+  }
+
   get moreBefore(): boolean {
-    return this.state.moreBefore
+    return this.state.hasOlder
+  }
+
+  get hasNewer(): boolean {
+    return this.state.hasNewer
   }
 
   get loadingOlder(): boolean {
     return this.state.loadingOlder
   }
 
+  get loadingNewer(): boolean {
+    return this.state.loadingNewer
+  }
+
+  get jumping(): boolean {
+    return this.state.jumping
+  }
+
   get olderError(): string {
     return this.state.olderError
   }
 
+  get newerError(): string {
+    return this.state.newerError
+  }
+
   get lastToolDelayed(): boolean {
     return this.state.lastToolDelayed
+  }
+
+  seqOf(messageId: string): number | undefined {
+    return this.transcript.seqOf(messageId)
   }
 
   get pendingPermission(): PermissionRequest | undefined {
@@ -242,16 +272,13 @@ export class ChatSession {
 
   setWindowSize(size: number): void {
     this.transcript.setWindowSize(size)
-    this.windowSize = this.transcript.tailKeep
-    if (this.state.loaded && this.state.attachment !== 'detached' && this.transcript.isUnlimited) {
-      this.cancelPendingRange()
-      if (this.transcript.hasPlaceholders()) void this.loadAllPlaceholders()
-    }
+    this.windowSize = this.transcript.configuredWindowSize
   }
 
   // Attaches (or changes how it is attached) and shows the history the backend sends.
   async attach(foreground: boolean): Promise<void> {
-    const snapshot = await this.deps.api().attach(this.id, foreground)
+    const snapshot = await this.deps.api().attach(this.id, foreground, this.transcript.pageSize)
+    this.cancelWindowLoads()
     this.transcript = markRaw(this.newTranscript())
     this.messageImages.clear()
     this.clearCompactionStream()
@@ -260,9 +287,6 @@ export class ChatSession {
     this.state.attachment = foreground ? 'foreground' : 'watching'
     this.state.loaded = true
     this.showHistory()
-    if (this.transcript.isUnlimited && this.transcript.hasPlaceholders()) {
-      void this.loadAllPlaceholders()
-    }
   }
 
   // Moves between foreground and watching. While the window already receives the session's events
@@ -270,24 +294,24 @@ export class ChatSession {
   async setForeground(foreground: boolean): Promise<void> {
     const receivingEvents = this.state.loaded && this.state.attachment !== 'detached'
     if (!receivingEvents) return this.attach(foreground)
-    if (foreground) await this.deps.api().attach(this.id, true)
+    if (foreground) await this.deps.api().attach(this.id, true, this.transcript.pageSize)
     else await this.deps.api().detach(this.id)
     this.state.attachment = foreground ? 'foreground' : 'watching'
   }
 
   async detach(): Promise<void> {
-    this.cancelPendingRange()
+    this.cancelWindowLoads()
     await this.deps.api().detach(this.id)
     this.state.attachment = 'detached'
     this.clearCompactionStream()
     this.images.clear() // pictures are fetched again when the session is shown again
     this.messageImages.clear()
     if (this.state.loaded) {
-      const evicted = this.transcript.evictBeforeTail(this.transcript.tailKeep)
+      const evicted = this.transcript.trimToTail(this.transcript.pageSize)
       if (evicted.length > 0) {
         this.transcript.flush(performance.now())
         this.state.blocks = this.transcript.blocks
-        this.state.slots = this.transcript.slots
+        this.publish()
       }
     }
   }
@@ -320,39 +344,31 @@ export class ChatSession {
     }
     if (event.type === 'message') this.recordMessageImages([event.message])
     else if (event.type === 'reset') {
-      this.cancelPendingRange()
+      this.cancelWindowLoads()
       this.messageImages.clear()
       this.recordMessageImages(event.messages)
       this.clearCompactionStream()
     } else if (event.type === 'part') {
       this.recordPartImages(event.message_id, event.part)
     } else if (event.type === 'removed') {
-      this.cancelPendingRange()
+      this.cancelWindowLoads()
     }
     this.transcript.apply(event, performance.now())
     this.publish()
-    if (
-      (event.type === 'reset' || event.type === 'removed') &&
-      this.state.attachment !== 'detached' &&
-      this.transcript.isUnlimited &&
-      this.transcript.hasPlaceholders()
-    ) {
-      void this.loadAllPlaceholders()
-    }
   }
 
   // The connection came back: the history may have moved on without us.
   async resync(): Promise<void> {
     if (this.state.attachment === 'detached') return
-    const snapshot = await this.deps.api().attach(this.id, this.state.attachment === 'foreground')
+    const snapshot = await this.deps
+      .api()
+      .attach(this.id, this.state.attachment === 'foreground', this.transcript.pageSize)
+    this.cancelWindowLoads()
     this.clearCompactionStream()
     this.messageImages.clear()
     this.recordMessageImages(snapshot.messages)
     this.transcript.load(snapshot)
     this.showHistory()
-    if (this.transcript.isUnlimited && this.transcript.hasPlaceholders()) {
-      void this.loadAllPlaceholders()
-    }
   }
 
   async send(text: string): Promise<void> {
@@ -362,86 +378,125 @@ export class ChatSession {
   }
 
   // Loads the page of messages before the first one shown. A page that arrives after the
-  // history was loaded again belongs to the old one and is dropped.
+  // history was loaded again or jumped belongs to the old one and is dropped.
   async loadOlder(): Promise<void> {
     const before = this.transcript.oldestMessageId
-    if (this.state.loadingOlder || !this.state.moreBefore || before === undefined) return
+    if (this.state.loadingOlder || this.state.jumping || !this.state.hasOlder || before === undefined) return
     const generation = this.state.generation
+    const serial = this.windowSerial
     this.state.loadingOlder = true
     this.state.olderError = ''
     try {
       const page = await this.deps.api().messagesBefore(this.id, before, this.transcript.pageSize)
-      if (generation !== this.state.generation) return
+      if (generation !== this.state.generation || serial !== this.windowSerial) return
       this.recordMessageImages(page.messages)
-      this.transcript.prepend(page.messages, page.more_before, page.start_seq)
+      const startSeq = page.start_seq ?? Math.max(0, this.transcript.loadedStart - page.messages.length)
+      const evicted = this.transcript.prependPage(page.messages, startSeq, page.more_before)
+      this.dropEvictedImages(evicted)
       this.publish()
     } catch (error) {
-      if (generation !== this.state.generation) return
+      if (generation !== this.state.generation || serial !== this.windowSerial) return
       this.state.olderError = describeError(error)
     } finally {
-      if (generation === this.state.generation) this.state.loadingOlder = false
+      if (generation === this.state.generation && serial === this.windowSerial) {
+        this.state.loadingOlder = false
+      }
     }
   }
 
-  // Debounced range load for visible placeholder slots. Drops stale responses by generation and serial.
-  requestRange(visibleStart: number, visibleEnd: number): void {
-    if (this.transcript.isUnlimited && this.loadingAll) return
-    const missing = this.transcript.missingRangeAround(visibleStart, visibleEnd)
-    if (!missing) {
-      this.clearRangeTimer()
-      this.pendingRange = undefined
-      return
-    }
-    const unchanged =
-      this.rangeTimer !== undefined &&
-      this.pendingRange?.startSeq === missing.startSeq &&
-      this.pendingRange?.endSeq === missing.endSeq
-    if (unchanged) return
-    this.pendingRange = missing
-    this.clearRangeTimer()
-    this.rangeTimer = setTimeout(() => {
-      this.rangeTimer = undefined
-      const target = this.pendingRange
-      this.pendingRange = undefined
-      if (!target) return
-      void this.loadRange(target.startSeq, target.endSeq).catch((error) => {
-        this.deps.notify('error', describeError(error))
-      })
-    }, RANGE_DEBOUNCE_MS)
-  }
-
-  async loadRange(startSeq: number, endSeq: number): Promise<void> {
-    if (startSeq >= endSeq) return
+  // Loads the next page of messages after `loadedEnd`.
+  async loadNewer(): Promise<{ trimmedCount: number }> {
+    if (this.state.loadingNewer || this.state.jumping || !this.state.hasNewer) return { trimmedCount: 0 }
+    const startSeq = this.transcript.loadedEnd
+    const endSeq = Math.min(this.transcript.totalMessages, startSeq + this.transcript.pageSize)
+    if (endSeq <= startSeq) return { trimmedCount: 0 }
     const generation = this.state.generation
-    const serial = ++this.rangeSerial
-    const page = await this.deps.api().messagesRange(this.id, startSeq, endSeq, endSeq - startSeq)
-    if (generation !== this.state.generation || serial !== this.rangeSerial) return
-    this.recordMessageImages(page.messages)
-    this.transcript.insertRange(page.start_seq, page.end_seq, page.messages)
-    if (page.start_seq === 0 && !page.more_before) this.transcript.moreBefore = false
-    this.publish()
+    const serial = this.windowSerial
+    this.state.loadingNewer = true
+    this.state.newerError = ''
+    try {
+      const page = await this.deps.api().messagesRange(this.id, startSeq, endSeq, endSeq - startSeq)
+      if (generation !== this.state.generation || serial !== this.windowSerial) return { trimmedCount: 0 }
+      this.recordMessageImages(page.messages)
+      const reachedEnd =
+        page.messages.length === 0 || (typeof page.end_seq === 'number' && page.end_seq < endSeq)
+      const { evictedIds, trimmedCount } = this.transcript.appendPage(
+        page.messages,
+        page.start_seq ?? startSeq,
+        reachedEnd,
+      )
+      this.dropEvictedImages(evictedIds)
+      this.publish()
+      return { trimmedCount }
+    } catch (error) {
+      if (generation === this.state.generation && serial === this.windowSerial) {
+        this.state.newerError = describeError(error)
+      }
+      return { trimmedCount: 0 }
+    } finally {
+      if (generation === this.state.generation && serial === this.windowSerial) {
+        this.state.loadingNewer = false
+      }
+    }
   }
 
-  // Trigger 1: scroll away -> evict outside [visibleStart - evictBuffer, visibleEnd + evictBuffer].
-  evictAround(visibleStart: number, visibleEnd: number): void {
-    const buffer = this.transcript.evictBuffer
-    const evicted = this.transcript.evictOutside(Math.max(0, visibleStart - buffer), visibleEnd + buffer)
-    if (evicted.length === 0) return
-    this.dropEvictedImages(evicted)
-    this.publish()
+  // Replaces the active window around a 1-based message number, unless already loaded.
+  async jumpToMessage(target1Based: number): Promise<void> {
+    const total = this.transcript.totalMessages
+    if (total <= 0) return
+    const clamped1Based = Math.max(1, Math.min(Math.round(target1Based), total))
+    const targetSeq = clamped1Based - 1
+    if (targetSeq >= this.transcript.loadedStart && targetSeq < this.transcript.loadedEnd) return
+
+    const pageSize = this.transcript.pageSize
+    const half = Math.floor(pageSize / 2)
+    let startSeq = Math.max(0, targetSeq - half)
+    const endSeq = Math.min(total, startSeq + pageSize)
+    if (endSeq === total) startSeq = Math.max(0, endSeq - pageSize)
+    await this.replaceWithRange(startSeq, endSeq, total)
   }
 
-  // Trigger 2: settle at bottom while following -> evict older than total - tailKeep.
-  evictAtBottom(): void {
-    const evicted = this.transcript.evictBeforeTail(this.transcript.tailKeep)
-    if (evicted.length === 0) return
-    this.dropEvictedImages(evicted)
-    this.publish()
+  // Jumps directly to the newest page of messages.
+  async jumpToLatest(): Promise<void> {
+    if (!this.state.hasNewer) return
+    const total = this.transcript.totalMessages
+    const endSeq = total
+    const startSeq = Math.max(0, endSeq - this.transcript.pageSize)
+    await this.replaceWithRange(startSeq, endSeq, total)
+  }
+
+  private async replaceWithRange(startSeq: number, endSeq: number, total: number): Promise<void> {
+    if (endSeq <= startSeq) return
+    const generation = this.state.generation
+    const serial = ++this.windowSerial
+    this.state.loadingOlder = false
+    this.state.loadingNewer = false
+    this.state.jumping = true
+    this.state.olderError = ''
+    this.state.newerError = ''
+    try {
+      const page = await this.deps.api().messagesRange(this.id, startSeq, endSeq, endSeq - startSeq)
+      if (generation !== this.state.generation || serial !== this.windowSerial) return
+      this.messageImages.clear()
+      this.recordMessageImages(page.messages)
+      this.transcript.replaceRange(
+        page.messages,
+        page.start_seq ?? startSeq,
+        Math.max(total, this.transcript.totalMessages),
+      )
+      this.showHistory()
+    } catch (error) {
+      if (generation === this.state.generation && serial === this.windowSerial) {
+        this.deps.notify('error', describeError(error))
+      }
+    } finally {
+      if (serial === this.windowSerial) this.state.jumping = false
+    }
   }
 
   // Takes back the message (default: the last prompt) and everything after it.
   async undo(messageId = ''): Promise<void> {
-    this.cancelPendingRange()
+    this.cancelWindowLoads()
     const taken = await this.deps.api().undo(this.id, messageId === '' ? undefined : messageId)
     this.deps.draftRestored(this.id, taken.text, taken.images)
   }
@@ -526,23 +581,17 @@ export class ChatSession {
   }
 
   dispose(): void {
-    this.cancelPendingRange()
+    this.cancelWindowLoads()
     this.images.clear()
     this.messageImages.clear()
     this.scope.stop()
   }
 
-  private clearRangeTimer(): void {
-    if (this.rangeTimer === undefined) return
-    clearTimeout(this.rangeTimer)
-    this.rangeTimer = undefined
-  }
-
-  private cancelPendingRange(): void {
-    this.clearRangeTimer()
-    this.pendingRange = undefined
-    this.rangeSerial++
-    this.loadingAll = false
+  private cancelWindowLoads(): void {
+    this.windowSerial++
+    this.state.loadingOlder = false
+    this.state.loadingNewer = false
+    this.state.jumping = false
   }
 
   private recordMessageImages(messages: readonly Message[]): void {
@@ -584,56 +633,18 @@ export class ChatSession {
     return transcript
   }
 
-  private canContinueLoadingAll(generation: number, token: number): boolean {
-    return (
-      generation === this.state.generation &&
-      token === this.rangeSerial &&
-      this.state.attachment !== 'detached' &&
-      this.transcript.isUnlimited
-    )
-  }
-
-  private async loadAllPlaceholders(): Promise<void> {
-    if (this.loadingAll) return
-    if (!this.state.loaded || this.state.attachment === 'detached' || !this.transcript.isUnlimited) return
-    const generation = this.state.generation
-    const token = ++this.rangeSerial
-    this.loadingAll = true
-    try {
-      while (this.canContinueLoadingAll(generation, token) && this.transcript.hasPlaceholders()) {
-        const missing = this.transcript.newestMissingRange(MAX_SERVER_PAGE_SIZE)
-        if (!missing) break
-        const page = await this.deps
-          .api()
-          .messagesRange(this.id, missing.startSeq, missing.endSeq, missing.endSeq - missing.startSeq)
-        if (!this.canContinueLoadingAll(generation, token)) return
-        if (page.messages.length === 0) break
-        this.recordMessageImages(page.messages)
-        this.transcript.insertRange(page.start_seq, page.end_seq, page.messages)
-        if (page.start_seq === 0 && !page.more_before) this.transcript.moreBefore = false
-        this.publish()
-        const next = this.transcript.newestMissingRange(MAX_SERVER_PAGE_SIZE)
-        if (next && next.startSeq === missing.startSeq && next.endSeq === missing.endSeq) break
-      }
-    } catch (error) {
-      if (this.canContinueLoadingAll(generation, token)) {
-        this.deps.notify('error', describeError(error))
-      }
-    } finally {
-      if (this.rangeSerial === token) this.loadingAll = false
-    }
-  }
-
   private showHistory(): void {
-    this.cancelPendingRange()
     this.transcript.flush(performance.now())
     this.state.blocks = this.transcript.blocks
-    this.state.slots = this.transcript.slots
     this.state.generation++
-    this.state.loadingOlder = false // a page still on its way is dropped
+    this.state.loadingOlder = false
+    this.state.loadingNewer = false
+    this.state.jumping = false
     this.state.olderError = ''
+    this.state.newerError = ''
     this.publish()
   }
+
   private forgetAnsweredQuestions(): void {
     const pending = new Set(this.state.questions.map((request) => request.call_id))
     for (const callId of this.forms.keys()) if (!pending.has(callId)) this.forms.delete(callId)
@@ -643,7 +654,11 @@ export class ChatSession {
 
   private publish(): void {
     this.state.info = this.transcript.info
-    this.state.moreBefore = this.transcript.moreBefore
+    this.state.loadedStart = this.transcript.loadedStart
+    this.state.loadedEnd = this.transcript.loadedEnd
+    this.state.totalMessages = this.transcript.totalMessages
+    this.state.hasOlder = this.transcript.hasOlder
+    this.state.hasNewer = this.transcript.hasNewer
     this.state.lastToolDelayed = this.transcript.lastToolDelayed
     this.state.permissions = [...this.transcript.permissions.values()]
     this.state.questions = [...this.transcript.questions.values()]

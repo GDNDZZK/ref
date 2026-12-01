@@ -222,4 +222,28 @@ function shouldMaskRow(key: string, secretValues: boolean): boolean {
 .footer {
   display: flex;
 }
+
+.footer :deep(.dialog-button) {
+  flex: none;
+}
+
+.footer :deep(.dialog-button .face) {
+  white-space: nowrap;
+}
+
+@media (max-width: 600px) {
+  .kv-row {
+    flex-wrap: wrap;
+  }
+
+  .key-input {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  .value-cell {
+    flex: 1 1 160px;
+    min-width: 0;
+  }
+}
 </style>

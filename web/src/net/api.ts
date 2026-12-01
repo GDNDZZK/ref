@@ -236,8 +236,16 @@ export class RefApi {
   }
 
   // Events for the session follow the returned snapshot.
-  async attach(sessionId: string, foreground: boolean): Promise<SessionSnapshot> {
-    return this.call({ op: 'attach', session_id: sessionId, foreground }, 'snapshot')
+  async attach(sessionId: string, foreground: boolean, limit?: number): Promise<SessionSnapshot> {
+    return this.call(
+      {
+        op: 'attach',
+        session_id: sessionId,
+        foreground,
+        ...(limit !== undefined ? { limit } : {}),
+      },
+      'snapshot',
+    )
   }
 
   async detach(sessionId: string): Promise<void> {

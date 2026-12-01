@@ -201,32 +201,59 @@ function reloadConfig(): void {
 <style scoped>
 .row {
   display: flex;
+  flex: none;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 8px 16px;
   min-height: 48px;
+  padding: 8px 0;
 }
 
 .row + .row {
   border-top: 1px solid var(--border);
 }
 
+.row :deep(.dialog-button) {
+  flex: none;
+}
+
+.row :deep(.dialog-button .face) {
+  white-space: nowrap;
+}
+
 .notifications {
+  flex: none;
   border-top: 1px solid var(--border);
 }
+
+.notifications :deep(.row) {
+  flex-wrap: wrap;
+  padding: 6px 0;
+}
+
+.notifications :deep(.text-button) {
+  flex: none;
+}
+
+.notifications :deep(.text-button .face) {
+  white-space: nowrap;
+}
+
 .config-row {
   border-top: 1px solid var(--border);
-  flex-wrap: wrap;
 }
 
 .config-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
 
 .backend-info {
   display: flex;
+  flex: 1 1 180px;
   flex-direction: column;
   min-width: 0;
   gap: 2px;
@@ -239,12 +266,10 @@ function reloadConfig(): void {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.window-row {
-  flex-wrap: wrap;
-}
 
 .window-info {
   display: flex;
+  flex: 1 1 180px;
   flex-direction: column;
   min-width: 0;
   gap: 2px;
@@ -257,6 +282,8 @@ function reloadConfig(): void {
 
 .window-controls {
   display: flex;
+  flex: none;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
@@ -319,7 +346,9 @@ function reloadConfig(): void {
   -webkit-appearance: none;
   margin: 0;
 }
+
 .about {
+  flex: none;
   margin: 16px 0 0;
   color: var(--text-muted);
   font-size: var(--small-font-size);

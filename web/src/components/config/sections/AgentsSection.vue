@@ -728,29 +728,51 @@ function variantOptionsFor(name: string): SelectOption[] {
   overflow: hidden;
 }
 
+.section-body :deep(.dialog-button) {
+  flex: none;
+}
+
+.section-body :deep(.dialog-button .face) {
+  white-space: nowrap;
+}
+
 .card-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
   padding: 10px 14px;
+}
+
+.card-head :deep(.text-button) {
+  flex: none;
+}
+
+.card-head :deep(.text-button .face) {
+  white-space: nowrap;
 }
 
 .expand-btn {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex: 1;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  flex: 1 1 180px;
   min-width: 0;
   text-align: left;
 }
 
 .card-id {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-family: var(--font-mono);
   font-size: var(--font-size);
   font-weight: 600;
 }
 
 .card-sub {
+  min-width: 0;
   color: var(--text-muted);
   font-size: var(--small-font-size);
   overflow: hidden;
@@ -759,14 +781,17 @@ function variantOptionsFor(name: string): SelectOption[] {
 }
 
 .meta-pill {
+  flex: none;
   padding: 1px 7px;
   border-radius: 999px;
   background: var(--surface);
   color: var(--text-muted);
   font-size: var(--micro-font-size);
+  white-space: nowrap;
 }
 
 .custom-badge {
+  flex: none;
   padding: 1px 8px;
   border-radius: 999px;
   background: var(--user-bubble);
@@ -774,6 +799,7 @@ function variantOptionsFor(name: string): SelectOption[] {
   color: var(--accent-text);
   font-size: var(--micro-font-size);
   font-weight: 500;
+  white-space: nowrap;
 }
 
 .card-body {
@@ -784,11 +810,19 @@ function variantOptionsFor(name: string): SelectOption[] {
 .rename-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
+  width: 100%;
+}
+
+.rename-row .text-input {
+  flex: 1 1 160px;
+  min-width: 0;
 }
 
 .text-input {
   width: 100%;
+  min-width: 0;
   height: var(--field-height);
   padding: 0 12px;
   border: 0;
@@ -813,6 +847,7 @@ function variantOptionsFor(name: string): SelectOption[] {
   display: flex;
   align-items: center;
   justify-content: center;
+  flex: none;
   width: 30px;
   height: 30px;
   border-radius: var(--radius-small);
@@ -832,11 +867,13 @@ function variantOptionsFor(name: string): SelectOption[] {
 .add-inline {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   margin-top: 4px;
 }
 
 .add-inline .text-input {
-  flex: 1;
+  flex: 1 1 160px;
+  min-width: 0;
 }
 </style>

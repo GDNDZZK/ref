@@ -10,11 +10,12 @@ import { collapseWhitespace } from '../model/oneLine.ts'
 import { useNoticesStore } from '../stores/notices.ts'
 import Icon from './Icon.vue'
 import StatusDot from './StatusDot.vue'
+import StatusMessagePosition from './StatusMessagePosition.vue'
 import StatusTodo from './StatusTodo.vue'
 import { SHIMMER_PERIOD_MS } from './toolLimits.ts'
 
-const props = defineProps<{ session: ChatSession }>()
-
+const props = defineProps<{ session: ChatSession; currentSeq?: number }>()
+const emit = defineEmits<{ jumpToSeq: [seq: number] }>()
 const MIN_ELAPSED_MS = 1000
 const PERCENT = 100
 
@@ -119,6 +120,11 @@ const contextTitle = computed(() => {
       <span v-if="elapsed && activity !== 'idle'" class="elapsed">· {{ elapsed }}</span>
     </div>
     <StatusTodo :session-id="session.id" :todos="session.info?.todos" />
+    <StatusMessagePosition
+      :session="session"
+      :current-seq="currentSeq"
+      @jump-to-seq="(seq) => emit('jumpToSeq', seq)"
+    />
     <div v-if="context && context.max > 0" class="context" :class="contextTone" :title="contextTitle">
       <span>{{ formatTokens(context.used) }} / {{ formatTokens(context.max) }}</span>
       <span class="bar">

@@ -4,7 +4,8 @@
     "jumpToLatest": "Jump to latest",
     "thinking": "Thinking",
     "thought": "Thought",
-    "loadOlder": "Load older messages"
+    "loadOlder": "Load older messages",
+    "loadNewer": "Load newer messages"
   },
   "composer": {
     "placeholder": "Message ref",
@@ -415,7 +416,7 @@
       "backend": "Backend",
       "switchBackend": "Switch Backend…",
       "messageWindow": "Message window",
-      "messageWindowHint": "0 = unlimited (load all)",
+      "messageWindowHint": "Messages fetched per page; 0 = unlimited (no eviction)",
       "reset": "Reset"
     },
     "backend": {
@@ -511,7 +512,12 @@
     "retrying": "Retrying in {seconds}s (attempt {attempt}): {error}",
     "retryNow": "Click to retry now",
     "contextTitle": "Context: {used} of {max} tokens ({percent}%). Recommended compaction at {recommend}, automatic at {auto}.",
-    "waitingQuestion": "Waiting for your answer"
+    "waitingQuestion": "Waiting for your answer",
+    "messagePosition": "Message position (click to jump)",
+    "jumpToMessage": "Jump to message",
+    "jumpPlaceholder": "1 – {total}",
+    "jumpFirst": "First (1)",
+    "jumpLast": "Last ({total})"
   },
   "question": {
     "custom": "Type your own answer",

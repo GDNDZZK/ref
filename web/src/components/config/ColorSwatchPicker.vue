@@ -156,8 +156,17 @@ function selectSwatch(name: SwatchName): void {
   box-shadow: inset 0 0 0 1px var(--accent-text);
 }
 
+.color-picker :deep(.text-button) {
+  flex: none;
+}
+
+.color-picker :deep(.text-button .face) {
+  white-space: nowrap;
+}
+
 .auto-hint {
   color: var(--text-muted);
   font-size: var(--small-font-size);
+  white-space: nowrap;
 }
 </style>

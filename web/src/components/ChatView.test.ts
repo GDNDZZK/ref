@@ -3,9 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick, shallowReactive } from 'vue'
 import { useChatScroll } from '../composables/chatScroll.ts'
 import type { ChatScroll } from '../composables/chatScroll.ts'
+import { createAppI18n } from '../i18n/index.ts'
 import type { Activity, ChatSession } from '../model/chatSession.ts'
-import type { Block, MetaBlock } from '../model/blocks.ts'
-import type { TranscriptSlot } from '../model/transcript.ts'
+import type { Block } from '../model/blocks.ts'
 import ChatView from './ChatView.vue'
 
 interface ResizeEntryStub {
@@ -38,87 +38,61 @@ class MockResizeObserver {
 
 const PAGE_PADDING = 24
 
-function makeBlock(key: string): Block {
+function makeBlock(key: string, messageId = `m-${key}`): Block {
   return {
     kind: 'markdown',
     key,
-    messageId: `m-${key}`,
+    messageId,
     stale: false,
     streaming: false,
     text: `text ${key}`,
   }
 }
 
-function makeAssistantMetaBlock(messageId: string, streaming = true): MetaBlock {
-  return {
-    kind: 'meta',
-    key: `${messageId}:meta`,
-    messageId,
-    stale: false,
-    streaming,
-    role: 'assistant',
-    source: 'human',
-    time: 1000,
-    timeEnd: streaming ? null : 2000,
-    agent: 'build',
-    model: 'test-model',
-    variant: null,
-    tokensIn: 0,
-    tokensOut: 0,
-    interrupted: false,
-    failed: false,
-    canUndo: false,
-    copyable: false,
-  }
-}
-
-function makeMaterializedSlot(
-  seq: number,
-  id: string,
-  role: 'user' | 'assistant',
-  blocks: readonly Block[],
-  streaming = false,
-): TranscriptSlot {
-  return {
-    kind: 'materialized',
-    seq,
-    id,
-    message: {
-      id,
-      role,
-      time: 1000,
-      time_end: streaming ? null : 2000,
-      source: { kind: 'human' },
-      parts: role === 'user' ? [{ type: 'text', text: 'hi', time: 1000 }] : [],
-      model: null,
-      agent: role === 'assistant' ? 'build' : null,
-      usage: null,
-      error: null,
-    },
-    blocks,
-    stale: false,
-    lastCompaction: false,
-  }
-}
-
-function setupChatView(options: { activity?: Activity; clientHeight?: number; rowsHeight?: number } = {}) {
+function setupChatView(
+  options: {
+    activity?: Activity
+    clientHeight?: number
+    rowsHeight?: number
+    totalMessages?: number
+    loadedStart?: number
+    loadedEnd?: number
+    hasOlder?: boolean
+    hasNewer?: boolean
+    blocks?: readonly Block[]
+  } = {},
+) {
   let rowsHeight = options.rowsHeight ?? 200
   let clientHeight = options.clientHeight ?? 800
+  const seqMap = new Map<string, number>([['m-b1', 0]])
   const session = shallowReactive({
-    blocks: [makeBlock('b1')] as readonly Block[],
+    blocks: options.blocks ?? ([makeBlock('b1')] as readonly Block[]),
     activity: (options.activity ?? 'idle') as Activity,
     busy: (options.activity ?? 'idle') !== 'idle',
     generation: 1,
-    moreBefore: false,
+    totalMessages: options.totalMessages ?? 1,
+    loadedStart: options.loadedStart ?? 0,
+    loadedEnd: options.loadedEnd ?? 1,
+    hasOlder: options.hasOlder ?? false,
+    moreBefore: options.hasOlder ?? false,
+    hasNewer: options.hasNewer ?? false,
     loadingOlder: false,
+    loadingNewer: false,
+    jumping: false,
     olderError: '',
+    newerError: '',
+    seqOf: (id: string) => seqMap.get(id),
     loadOlder: vi.fn(),
+    loadNewer: vi.fn(),
+    jumpToMessage: vi.fn(),
+    jumpToLatest: vi.fn(),
   })
 
   let chatScroll: ChatScroll | undefined
   const wrapper = mount(ChatView, {
     props: { session: session as unknown as ChatSession, following: true },
     global: {
+      plugins: [createAppI18n(['en'])],
       stubs: {
         BlockView: {
           props: ['block', 'fresh', 'leaving'],
@@ -149,6 +123,7 @@ function setupChatView(options: { activity?: Activity; clientHeight?: number; ro
   return {
     wrapper,
     session,
+    seqMap,
     scroller,
     rows,
     footer,
@@ -175,6 +150,7 @@ describe('ChatView scroll geometry', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+    vi.restoreAllMocks()
     globalThis.ResizeObserver = originalResizeObserver
   })
 
@@ -276,225 +252,280 @@ describe('ChatView scroll geometry', () => {
   })
 })
 
-describe('ChatView virtualization', () => {
+describe('ChatView pagination and message scrubber', () => {
   const originalResizeObserver = globalThis.ResizeObserver
 
   beforeEach(() => {
-    vi.useFakeTimers()
     MockResizeObserver.instances = []
     globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver
   })
 
   afterEach(() => {
-    vi.useRealTimers()
     vi.restoreAllMocks()
     globalThis.ResizeObserver = originalResizeObserver
   })
 
-  it('renders skeletons for placeholders, virtual spacers, and recomputes heights synchronously on fold toggle', async () => {
-    const slots = [
-      {
-        kind: 'placeholder' as const,
-        seq: 0,
-        id: 'm0',
-        meta: {
-          seq: 0,
-          id: 'm0',
-          role: 'assistant' as const,
-          source_kind: 'human',
-          has_error: false,
-          parts: [
-            {
-              kind: 'tool',
-              chars: 60,
-              lines: 5,
-              code_blocks: 0,
-              code_lines: 0,
-              tables: 0,
-              tool: 'bash',
-              tool_lines: 5,
-              width: null,
-              height: null,
-            },
-          ],
-        },
-      },
-      {
-        kind: 'materialized' as const,
-        seq: 1,
-        id: 'm1',
-        message: {
-          id: 'm1',
-          role: 'user' as const,
-          time: 0,
-          time_end: 0,
-          source: { kind: 'human' as const },
-          parts: [{ type: 'text' as const, text: 'hi', time: 0 }],
-          model: null,
-          agent: null,
-          usage: null,
-          error: null,
-        },
-        blocks: [makeBlock('m1:user')],
-        stale: false,
-        lastCompaction: false,
-      },
-    ]
-    const requestRange = vi.fn()
-    const evictAround = vi.fn()
-    const evictAtBottom = vi.fn()
-    const session = shallowReactive({
-      blocks: slots[1]!.blocks,
-      slots,
-      activity: 'idle' as Activity,
-      busy: false,
-      generation: 1,
-      moreBefore: true,
-      loadingOlder: false,
-      olderError: '',
-      thinkingExpanded: false,
-      detailsExpanded: false,
-      loadOlder: vi.fn(),
-      requestRange,
-      evictAround,
-      evictAtBottom,
+  it('renders data-seq, newer-bar actions, and omits leaving animations on head-trimmed rows', async () => {
+    const { wrapper, session, seqMap, scroller, setRowsHeight } = setupChatView({
+      clientHeight: 600,
+      rowsHeight: 1200,
+      totalMessages: 100,
+      loadedStart: 20,
+      loadedEnd: 23,
+      hasOlder: true,
+      hasNewer: true,
+      blocks: [],
     })
-
-    const wrapper = mount(ChatView, {
-      props: { session: session as unknown as ChatSession, following: true },
-      global: {
-        stubs: {
-          BlockView: {
-            props: ['block', 'fresh', 'leaving'],
-            template: '<div class="block-stub" :data-key="block.key" />',
-          },
-          OlderMessages: true,
-        },
-      },
-    })
+    seqMap.set('m0', 20)
+    seqMap.set('m1', 21)
+    seqMap.set('m2', 22)
+    session.blocks = [makeBlock('k0', 'm0'), makeBlock('k1', 'm1'), makeBlock('k2', 'm2')]
     await nextTick()
-    const skeleton = wrapper.find('.skeleton-frame')
-    expect(skeleton.exists()).toBe(true)
-    expect(skeleton.text()).toContain('bash')
-    const initialHeight = skeleton.attributes('style')
 
-    // Toggling detailsExpanded recomputes skeleton height synchronously with 0 network calls.
-    requestRange.mockClear()
-    session.detailsExpanded = true
+    expect(wrapper.findAll('.block-stub').map((el) => el.attributes('data-seq'))).toEqual(['20', '21', '22'])
+    expect(wrapper.find('.newer-bar').exists()).toBe(true)
+
+    // Scrolling near bottom auto-triggers loadNewer.
+    setRowsHeight(1200)
+    scroller.scrollTop = 600
+    await wrapper.get('.scroller').trigger('scroll')
+    expect(session.loadNewer).toHaveBeenCalledTimes(1)
+
+    // Head-trimming (loadedStart advances from 20 -> 21) must not leave m0 as a leaving row.
+    session.loadedStart = 21
+    session.loadedEnd = 24
+    seqMap.delete('m0')
+    seqMap.set('m3', 23)
+    session.blocks = [makeBlock('k1', 'm1'), makeBlock('k2', 'm2'), makeBlock('k3', 'm3')]
     await nextTick()
-    expect(skeleton.attributes('style')).not.toBe(initialHeight)
-    expect(requestRange).not.toHaveBeenCalled()
+    expect(
+      wrapper.findAll('.block-stub').map((el) => [el.attributes('data-key'), el.attributes('data-leaving')]),
+    ).toEqual([
+      ['k1', 'false'],
+      ['k2', 'false'],
+      ['k3', 'false'],
+    ])
+
+    // Clicking "Jump to latest" inside newer-bar calls session.jumpToLatest.
+    await wrapper.findAll('.newer-bar .newer-pill')[1]!.trigger('click')
+    expect(session.jumpToLatest).toHaveBeenCalledTimes(1)
     wrapper.unmount()
   })
 
-  it('removes retried virtualized assistant meta rows without leaving duplicates behind', async () => {
-    const exitAnimations: Array<{ resolve: () => void }> = []
-    vi.spyOn(HTMLElement.prototype, 'animate').mockImplementation((_keyframes, options) => {
-      const isExitAnimation =
-        typeof options === 'object' && options !== null && 'fill' in options && options.fill === 'forwards'
-      if (!isExitAnimation) {
-        return { finished: Promise.resolve({} as Animation), cancel: vi.fn() } as unknown as Animation
-      }
-      let resolve!: () => void
-      const finished = new Promise<Animation>((res) => {
-        resolve = () => res({} as Animation)
-      })
-      exitAnimations.push({ resolve })
-      return { finished, cancel: vi.fn() } as unknown as Animation
+  it('drags the scrubber with zero network calls during move and jumps on pointerup', async () => {
+    const { wrapper, session, setRowsHeight } = setupChatView({
+      clientHeight: 400,
+      rowsHeight: 1000,
+      totalMessages: 200,
+      loadedStart: 150,
+      loadedEnd: 200,
+      hasOlder: true,
+      hasNewer: false,
+    })
+    setRowsHeight(1000)
+    await nextTick()
+
+    const track = wrapper.get('.scrubber-track')
+    const trackEl = track.element as HTMLElement
+    Object.defineProperty(trackEl, 'clientHeight', { configurable: true, get: () => 200 })
+    vi.spyOn(trackEl, 'getBoundingClientRect').mockReturnValue({
+      top: 0,
+      bottom: 200,
+      height: 200,
+      left: 0,
+      right: 14,
+      width: 14,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
     })
 
-    const userBlock: Block = { ...makeBlock('m0'), messageId: 'm0' }
-    const userSlot = makeMaterializedSlot(0, 'm0', 'user', [userBlock])
-    const try1Meta = makeAssistantMetaBlock('m-try-1', true)
-    const try1Slot = makeMaterializedSlot(1, 'm-try-1', 'assistant', [try1Meta], true)
+    // Pointerdown near top -> zero jump calls, tooltip appears.
+    trackEl.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 1, clientY: 12 }))
+    await nextTick()
+    expect(session.jumpToMessage).not.toHaveBeenCalled()
+    expect(wrapper.get('.scrubber-tooltip').text()).toBe('1 / 200')
 
-    const session = shallowReactive({
-      blocks: [userBlock, try1Meta] as readonly Block[],
-      slots: [userSlot, try1Slot] as readonly TranscriptSlot[],
-      activity: 'thinking' as Activity,
-      busy: true,
-      generation: 1,
-      moreBefore: false,
-      loadingOlder: false,
-      olderError: '',
-      thinkingExpanded: false,
-      detailsExpanded: false,
-      loadOlder: vi.fn(),
-      requestRange: vi.fn(),
-      evictAround: vi.fn(),
-      evictAtBottom: vi.fn(),
+    // Pointermove to middle -> zero jump calls, tooltip updates.
+    trackEl.dispatchEvent(new PointerEvent('pointermove', { pointerId: 1, clientY: 100 }))
+    await nextTick()
+    expect(session.jumpToMessage).not.toHaveBeenCalled()
+    expect(wrapper.get('.scrubber-tooltip').text()).toMatch(/\/ 200$/)
+
+    // Pointerup -> triggers jumpToMessage once and hides tooltip.
+    trackEl.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, clientY: 100 }))
+    await nextTick()
+    expect(session.jumpToMessage).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('.scrubber-tooltip').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('computes bottomSeq from visible [data-seq] blocks and exposes jumpToMessage', async () => {
+    const { wrapper, session, seqMap, scroller, setRowsHeight } = setupChatView({
+      clientHeight: 400,
+      rowsHeight: 1000,
+      totalMessages: 10,
+      loadedStart: 0,
+      loadedEnd: 3,
+      hasOlder: false,
+      hasNewer: true,
+      blocks: [],
+    })
+    seqMap.set('m0', 0)
+    seqMap.set('m1', 1)
+    seqMap.set('m2', 2)
+    session.blocks = [makeBlock('k0', 'm0'), makeBlock('k1', 'm1'), makeBlock('k2', 'm2')]
+    await nextTick()
+
+    vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 400 } as DOMRect)
+    const stubs = wrapper.findAll('.block-stub').map((w) => w.element as HTMLElement)
+    vi.spyOn(stubs[0]!, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 180 } as DOMRect)
+    vi.spyOn(stubs[1]!, 'getBoundingClientRect').mockReturnValue({ top: 180, bottom: 500 } as DOMRect)
+    vi.spyOn(stubs[2]!, 'getBoundingClientRect').mockReturnValue({ top: 500, bottom: 800 } as DOMRect)
+
+    setRowsHeight(1000)
+    await nextTick()
+    // Block index 1 (0-based seq 1 -> 1-based 2) spans viewport bottom (400).
+    expect(wrapper.emitted('bottomSeq')?.at(-1)).toEqual([2])
+
+    // Jumping to an already-loaded message scrolls locally without hitting session.jumpToMessage.
+    const vm = wrapper.vm as unknown as { jumpToMessage(n: number): Promise<void> }
+    await vm.jumpToMessage(2)
+    expect(session.jumpToMessage).not.toHaveBeenCalled()
+
+    // Jumping outside loaded window calls session.jumpToMessage.
+    await vm.jumpToMessage(9)
+    expect(session.jumpToMessage).toHaveBeenCalledWith(9)
+    wrapper.unmount()
+  })
+
+  it('jumps to latest and restores following when scrubber pointerup reaches totalMessages', async () => {
+    const { wrapper, session, setRowsHeight } = setupChatView({
+      clientHeight: 400,
+      rowsHeight: 1000,
+      totalMessages: 200,
+      loadedStart: 0,
+      loadedEnd: 100,
+      hasOlder: false,
+      hasNewer: true,
+    })
+    setRowsHeight(1000)
+    await nextTick()
+
+    const trackEl = wrapper.get('.scrubber-track').element as HTMLElement
+    Object.defineProperty(trackEl, 'clientHeight', { configurable: true, get: () => 200 })
+    vi.spyOn(trackEl, 'getBoundingClientRect').mockReturnValue({
+      top: 0,
+      bottom: 200,
+      height: 200,
+      left: 0,
+      right: 14,
+      width: 14,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
     })
 
-    const wrapper = mount(ChatView, {
-      props: { session: session as unknown as ChatSession, following: true },
-      global: {
-        stubs: {
-          MetaRow: true,
-          MarkdownBlock: true,
-          OlderMessages: true,
-        },
-      },
+    trackEl.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 1, clientY: 12 }))
+    await nextTick()
+    expect(wrapper.emitted('update:following')?.at(-1)).toEqual([false])
+
+    trackEl.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, clientY: 200 }))
+    await nextTick()
+    expect(session.jumpToLatest).toHaveBeenCalledTimes(1)
+    expect(session.jumpToMessage).not.toHaveBeenCalled()
+    expect(wrapper.emitted('update:following')?.at(-1)).toEqual([true])
+    wrapper.unmount()
+  })
+
+  it('restores following from atEnd() on scrubber pointercancel', async () => {
+    const { wrapper, scroller, setRowsHeight } = setupChatView({
+      clientHeight: 400,
+      rowsHeight: 1000,
+      totalMessages: 200,
+      loadedStart: 100,
+      loadedEnd: 200,
+      hasOlder: true,
+      hasNewer: false,
     })
-    await nextTick()
-    expect(wrapper.findAll('[data-leaving="true"]')).toHaveLength(0)
-    expect(wrapper.findAll('meta-row-stub')).toHaveLength(1)
-    expect(wrapper.findAll('[data-message="m-try-1"]')).toHaveLength(1)
-
-    // Retry 1: m-try-1 is removed and enters the leaving slot with initial leaving=true.
-    session.slots = [userSlot]
-    session.blocks = [userBlock]
-    await nextTick()
-    expect(wrapper.findAll('[data-leaving="true"]')).toHaveLength(1)
-    expect(exitAnimations).toHaveLength(1)
-
-    exitAnimations[0]!.resolve()
-    await Promise.resolve()
-    await nextTick()
-    expect(exitAnimations).toHaveLength(2)
-    expect(wrapper.findAll('[data-leaving="true"]')).toHaveLength(1)
-
-    exitAnimations[1]!.resolve()
-    await Promise.resolve()
-    await nextTick()
-    expect(wrapper.findAll('[data-leaving="true"]')).toHaveLength(0)
-    expect(wrapper.findAll('meta-row-stub')).toHaveLength(0)
-
-    // Retry 2: m-try-2 streams and is also removed before m-try-3 succeeds.
-    const try2Meta = makeAssistantMetaBlock('m-try-2', true)
-    const try2Slot = makeMaterializedSlot(1, 'm-try-2', 'assistant', [try2Meta], true)
-    session.slots = [userSlot, try2Slot]
-    session.blocks = [userBlock, try2Meta]
-    await nextTick()
-    expect(wrapper.findAll('[data-message="m-try-2"]')).toHaveLength(1)
-    expect(wrapper.findAll('[data-leaving="true"]')).toHaveLength(0)
-
-    session.slots = [userSlot]
-    session.blocks = [userBlock]
-    await nextTick()
-    expect(wrapper.findAll('[data-leaving="true"]')).toHaveLength(1)
-    expect(exitAnimations).toHaveLength(3)
-
-    exitAnimations[2]!.resolve()
-    await Promise.resolve()
-    await nextTick()
-    expect(exitAnimations).toHaveLength(4)
-
-    exitAnimations[3]!.resolve()
-    await Promise.resolve()
-    await nextTick()
-    expect(wrapper.findAll('[data-leaving="true"]')).toHaveLength(0)
-
-    const try3Meta = makeAssistantMetaBlock('m-try-3', true)
-    const try3Slot = makeMaterializedSlot(1, 'm-try-3', 'assistant', [try3Meta], true)
-    session.slots = [userSlot, try3Slot]
-    session.blocks = [userBlock, try3Meta]
+    scroller.scrollTop = 1000 + PAGE_PADDING
+    setRowsHeight(1000)
     await nextTick()
 
-    expect(wrapper.findAll('[data-leaving="true"]')).toHaveLength(0)
-    expect(wrapper.findAll('meta-row-stub')).toHaveLength(1)
-    expect(wrapper.findAll('[data-message="m-try-3"] meta-row-stub')).toHaveLength(1)
-    expect(wrapper.findAll('[data-message="m-try-1"]')).toHaveLength(0)
-    expect(wrapper.findAll('[data-message="m-try-2"]')).toHaveLength(0)
+    const trackEl = wrapper.get('.scrubber-track').element as HTMLElement
+    Object.defineProperty(trackEl, 'clientHeight', { configurable: true, get: () => 200 })
+    vi.spyOn(trackEl, 'getBoundingClientRect').mockReturnValue({
+      top: 0,
+      bottom: 200,
+      height: 200,
+      left: 0,
+      right: 14,
+      width: 14,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    })
+
+    trackEl.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 2, clientY: 100 }))
+    await nextTick()
+    expect(wrapper.emitted('update:following')?.at(-1)).toEqual([false])
+
+    trackEl.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 2 }))
+    await nextTick()
+    expect(wrapper.emitted('update:following')?.at(-1)).toEqual([true])
+    wrapper.unmount()
+  })
+
+  it('omits leaving animations on tail-trimmed rows and suppresses errorOutOfSight on loadNewer pages', async () => {
+    const { wrapper, session } = setupChatView({
+      clientHeight: 600,
+      rowsHeight: 1200,
+      totalMessages: 100,
+      loadedStart: 20,
+      loadedEnd: 24,
+      hasOlder: true,
+      hasNewer: true,
+      blocks: [
+        makeBlock('k20', 'm20'),
+        makeBlock('k21', 'm21'),
+        makeBlock('k22', 'm22'),
+        makeBlock('k23', 'm23'),
+      ],
+    })
+    await wrapper.setProps({ following: false })
+
+    // Tail-trimming from loadOlder (loadedStart 20 -> 18, loadedEnd 24 -> 22) must not leave k22/k23 ghosts.
+    session.loadedStart = 18
+    session.loadedEnd = 22
+    session.blocks = [
+      makeBlock('k18', 'm18'),
+      makeBlock('k19', 'm19'),
+      makeBlock('k20', 'm20'),
+      makeBlock('k21', 'm21'),
+    ]
+    await nextTick()
+    expect(
+      wrapper.findAll('.block-stub').map((el) => [el.attributes('data-key'), el.attributes('data-leaving')]),
+    ).toEqual([
+      ['k18', 'false'],
+      ['k19', 'false'],
+      ['k20', 'false'],
+      ['k21', 'false'],
+    ])
+
+    // Appending a historical page via loadNewer (loadedEnd 22 -> 25) must not emit errorOutOfSight.
+    const oldError: Block = {
+      kind: 'error',
+      key: 'err24',
+      messageId: 'm24',
+      stale: false,
+      streaming: false,
+      text: 'old error',
+    }
+    session.loadedEnd = 25
+    session.blocks = [...session.blocks, makeBlock('k22', 'm22'), makeBlock('k23', 'm23'), oldError]
+    await nextTick()
+    expect(wrapper.emitted('errorOutOfSight')).toBeUndefined()
     wrapper.unmount()
   })
 })

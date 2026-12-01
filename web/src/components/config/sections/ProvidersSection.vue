@@ -523,9 +523,19 @@ function baseUrlPlaceholderFor(id: string): string {
   gap: 12px;
 }
 
+.section-body :deep(.dialog-button) {
+  flex: none;
+}
+
+.section-body :deep(.dialog-button .face) {
+  white-space: nowrap;
+}
+
 .top-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-start;
+  gap: 8px;
 }
 
 .add-panel {
@@ -537,6 +547,7 @@ function baseUrlPlaceholderFor(id: string): string {
 
 .add-panel-footer {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
   margin-top: 8px;
@@ -559,27 +570,35 @@ function baseUrlPlaceholderFor(id: string): string {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 10px 14px;
 }
 
 .expand-btn {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   flex: 1;
   min-width: 0;
   text-align: left;
 }
 
 .card-id {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-family: var(--font-mono);
   font-size: var(--font-size);
   font-weight: 600;
 }
 
 .card-sub {
+  min-width: 0;
+  overflow: hidden;
   color: var(--text-muted);
   font-size: var(--small-font-size);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .card-body {
@@ -590,11 +609,19 @@ function baseUrlPlaceholderFor(id: string): string {
 .rename-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
+  width: 100%;
+}
+
+.rename-row .text-input {
+  flex: 1 1 160px;
+  min-width: 0;
 }
 
 .text-input {
   width: 100%;
+  min-width: 0;
   height: var(--field-height);
   padding: 0 12px;
   border: 0;
@@ -619,6 +646,7 @@ function baseUrlPlaceholderFor(id: string): string {
   display: flex;
   align-items: center;
   justify-content: center;
+  flex: none;
   width: 30px;
   height: 30px;
   border-radius: var(--radius-small);

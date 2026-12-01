@@ -449,6 +449,7 @@ onBeforeUnmount(unlisten)
   display: flex;
   align-items: center;
   width: 100%;
+  min-width: 0;
 }
 
 .select-field.disabled {
@@ -458,6 +459,7 @@ onBeforeUnmount(unlisten)
 .select {
   appearance: none;
   width: 100%;
+  min-width: 0;
   height: var(--field-height);
   padding: 0 32px 0 12px;
   border: 0;
@@ -467,6 +469,8 @@ onBeforeUnmount(unlisten)
   box-shadow: inset 0 0 0 1px var(--border);
   color: var(--text);
   font: inherit;
+  overflow: hidden;
+  text-overflow: ellipsis;
   cursor: pointer;
   transition: box-shadow var(--motion-standard) var(--motion-ease);
 }
@@ -501,6 +505,7 @@ onBeforeUnmount(unlisten)
 
 .combo-input {
   width: 100%;
+  min-width: 0;
   height: var(--field-height);
   padding: 0 12px;
   border: 0;

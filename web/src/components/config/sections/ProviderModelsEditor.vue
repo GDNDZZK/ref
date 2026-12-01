@@ -531,7 +531,17 @@ function resetModelReasoning(modelKey: string): void {
   font-size: var(--small-font-size);
 }
 
+.models-editor :deep(.dialog-button) {
+  flex: none;
+}
+
+.models-editor :deep(.dialog-button .face) {
+  white-space: nowrap;
+}
+
 .chip-btn {
+  flex: none;
+  max-width: 100%;
   height: 24px;
   padding: 0 10px;
   border-radius: 12px;
@@ -540,6 +550,9 @@ function resetModelReasoning(modelKey: string): void {
   color: var(--text);
   font-family: var(--font-mono);
   font-size: var(--small-font-size);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   transition: background-color var(--motion-quick) var(--motion-ease);
 }
 
@@ -564,25 +577,30 @@ function resetModelReasoning(modelKey: string): void {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 8px 12px;
 }
 
 .expand-btn {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   flex: 1;
   min-width: 0;
   text-align: left;
 }
 
 .model-key {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-family: var(--font-mono);
   font-size: var(--code-font-size);
   font-weight: 600;
 }
 
 .model-sub {
+  min-width: 0;
   color: var(--text-muted);
   font-size: var(--small-font-size);
   overflow: hidden;
@@ -599,6 +617,7 @@ function resetModelReasoning(modelKey: string): void {
   display: flex;
   align-items: center;
   justify-content: center;
+  flex: none;
   width: 28px;
   height: 28px;
   border-radius: var(--radius-small);
@@ -612,6 +631,7 @@ function resetModelReasoning(modelKey: string): void {
 
 .text-input {
   width: 100%;
+  min-width: 0;
   height: var(--field-height);
   padding: 0 12px;
   border: 0;
@@ -666,9 +686,12 @@ function resetModelReasoning(modelKey: string): void {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
 }
 
 .mono-tag {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-family: var(--font-mono);
   font-size: var(--code-font-size);
   font-weight: 600;
@@ -677,10 +700,12 @@ function resetModelReasoning(modelKey: string): void {
 .add-inline {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
 .add-inline .text-input {
-  flex: 1;
+  flex: 1 1 160px;
+  min-width: 0;
 }
 </style>

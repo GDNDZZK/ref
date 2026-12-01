@@ -1,16 +1,15 @@
 // One session's conversation as blocks.
 //
-//   snapshot / events --> Transcript --flush(now), once per frame--> Block[] + TranscriptSlot[]
+//   snapshot / events --> Transcript --flush(now), once per frame--> Block[]
 //                           |  text growth goes through the StreamPacer first
 //
-// Pure TypeScript, no Vue: the store wraps `blocks` and `slots` in shallowRefs and calls `flush`
-// from the frame loop. Events change the model at once; what the view shows changes only in
-// `flush`, which also releases paced text, so a burst of events costs one view update.
+// Pure TypeScript, no Vue: the store wraps `blocks` in a shallowRef and calls `flush` from the
+// frame loop. Events change the model at once; what the view shows changes only in `flush`, which
+// also releases paced text, so a burst of events costs one view update.
 
 import type {
   Delta,
   Message,
-  MessageLayoutMeta,
   Part,
   PermissionRequest,
   QuestionRequest,
@@ -22,32 +21,13 @@ import { reuseIfEqual } from './blocks.ts'
 import type { Block } from './blocks.ts'
 import { buildBlocks, messageText } from './buildBlocks.ts'
 import type { MessageEntry } from './buildBlocks.ts'
-import { layoutMetaFromMessage } from './layoutEstimator.ts'
 import { PartView } from './partView.ts'
 import { StreamPacer } from './streamPacer.ts'
 import { partialPurpose } from './toolArgs.ts'
 
-export const PAGE_SIZE = 500
+export const DEFAULT_PAGE_SIZE = 100
 export const MAX_SERVER_PAGE_SIZE = 1000
-export const MAX_RESIDENT_MESSAGES = 1000
-export const TAIL_KEEP_MESSAGES = 1000
-export const EVICT_BUFFER = 500
-export type TranscriptSlot =
-  | {
-      kind: 'materialized'
-      seq: number
-      id: string
-      message: Message
-      blocks: readonly Block[]
-      stale: boolean
-      lastCompaction: boolean
-    }
-  | {
-      kind: 'placeholder'
-      seq: number
-      id: string
-      meta: MessageLayoutMeta
-    }
+export const DEFAULT_MESSAGE_WINDOW_SIZE = 100
 
 export interface TranscriptOptions {
   reportError(message: string): void // an event that does not fit the conversation
@@ -60,10 +40,6 @@ interface MessageBlocks {
   stale: boolean // before the last compaction
   lastCompaction: boolean
 }
-
-type SlotModel =
-  | { kind: 'materialized'; seq: number; entry: MessageBlocks }
-  | { kind: 'placeholder'; seq: number; id: string; meta: MessageLayoutMeta }
 
 const TAIL_ERROR_KEY = 'session:error'
 const STREAM_SEPARATOR = '@'
@@ -88,47 +64,40 @@ function parseStreamKey(stream: string): { messageId: string; index: number } {
   return { index: Number(stream.slice(0, at)), messageId: stream.slice(at + 1) }
 }
 
-function fallbackMeta(seq: number): MessageLayoutMeta {
-  return {
-    seq,
-    id: `placeholder-${seq}`,
-    role: 'user',
-    source_kind: 'human',
-    has_error: false,
-    parts: [],
-  }
-}
-
 export class Transcript {
   private readonly options: TranscriptOptions
   private readonly pacer = new StreamPacer()
   private entries: MessageBlocks[] = []
-  private slotModels: SlotModel[] = []
+  private _loadedStart = 0
+  private _totalMessages = 0
   private readonly byId = new Map<string, MessageBlocks>()
+  private readonly seenExternalIds = new Set<string>()
   private readonly dirty = new Set<string>() // messages whose blocks must be rebuilt
   private readonly pacedMessages = new Set<string>() // messages with text in the pacer
   private structureChanged = false
   private tailChanged = false
   private flat: readonly Block[] = []
-  private publishedSlots: readonly TranscriptSlot[] = []
   private tailError: Block | undefined
 
   info: SessionInfo | undefined
-  moreBefore = false
   closed = false
   readonly permissions = new Map<string, PermissionRequest>()
   readonly questions = new Map<string, QuestionRequest>()
   queued: Message[] = []
   // The last `Error` event; it stays until the user sends the next prompt.
   private errorText = ''
-  private windowSize = MAX_RESIDENT_MESSAGES
+  private windowSize = DEFAULT_MESSAGE_WINDOW_SIZE
 
   constructor(options: TranscriptOptions) {
     this.options = options
   }
 
   setWindowSize(size: number): void {
-    this.windowSize = Number.isFinite(size) ? Math.max(0, Math.round(size)) : MAX_RESIDENT_MESSAGES
+    this.windowSize = Number.isFinite(size) ? Math.max(0, Math.round(size)) : DEFAULT_MESSAGE_WINDOW_SIZE
+  }
+
+  get configuredWindowSize(): number {
+    return this.windowSize
   }
 
   get isUnlimited(): boolean {
@@ -136,53 +105,49 @@ export class Transcript {
   }
 
   get pageSize(): number {
-    if (this.windowSize === 0) return MAX_SERVER_PAGE_SIZE
-    return Math.min(
-      MAX_SERVER_PAGE_SIZE,
-      Math.max(Math.min(this.windowSize, 100), Math.floor(this.windowSize / 2)),
-    )
+    if (this.windowSize === 0) return DEFAULT_PAGE_SIZE
+    return Math.max(1, Math.min(this.windowSize, MAX_SERVER_PAGE_SIZE))
   }
 
-  get evictBuffer(): number {
-    return Math.floor(this.windowSize / 2)
-  }
-
-  get tailKeep(): number {
-    return this.windowSize
-  }
-
-  hasPlaceholders(): boolean {
-    return this.slotModels.some((slot) => slot.kind === 'placeholder')
-  }
-
-  newestMissingRange(pageSize = MAX_SERVER_PAGE_SIZE): { startSeq: number; endSeq: number } | undefined {
-    const limit = Math.max(1, Math.min(MAX_SERVER_PAGE_SIZE, Math.floor(pageSize)))
-    let gapEnd = this.slotModels.length
-    while (gapEnd > 0 && this.slotModels[gapEnd - 1]?.kind !== 'placeholder') {
-      gapEnd--
-    }
-    if (gapEnd === 0) return undefined
-    let gapStart = gapEnd - 1
-    while (gapStart > 0 && this.slotModels[gapStart - 1]?.kind === 'placeholder') {
-      gapStart--
-    }
-    return { startSeq: Math.max(gapStart, gapEnd - limit), endSeq: gapEnd }
+  get effectiveWindow(): number {
+    if (this.windowSize === 0) return 0
+    return this.windowSize * 2
   }
 
   get blocks(): readonly Block[] {
     return this.flat
   }
 
-  get slots(): readonly TranscriptSlot[] {
-    return this.publishedSlots
+  get loadedStart(): number {
+    return this._loadedStart
+  }
+
+  get loadedEnd(): number {
+    return this._loadedStart + this.entries.length
+  }
+
+  get totalMessages(): number {
+    return this._totalMessages
   }
 
   get totalCount(): number {
-    return this.slotModels.length
+    return this._totalMessages
   }
 
   get residentCount(): number {
     return this.entries.length
+  }
+
+  get hasOlder(): boolean {
+    return this._loadedStart > 0
+  }
+
+  get moreBefore(): boolean {
+    return this.hasOlder
+  }
+
+  get hasNewer(): boolean {
+    return this.loadedEnd < this._totalMessages
   }
 
   get busy(): boolean {
@@ -196,6 +161,14 @@ export class Transcript {
 
   get oldestMessageId(): string | undefined {
     return this.entries[0]?.entry.message.id
+  }
+
+  get newestMessageId(): string | undefined {
+    return this.entries.at(-1)?.entry.message.id
+  }
+
+  seqOf(messageId: string): number | undefined {
+    return this.byId.get(messageId)?.seq
   }
 
   // Whether the newest tool call still waits for its delay to pass.
@@ -218,36 +191,6 @@ export class Transcript {
     return reply ? messageText(reply.entry.message) : ''
   }
 
-  // Returns contiguous [startSeq, endSeq) bounds containing placeholders around [start, end).
-  missingRangeAround(start: number, end: number): { startSeq: number; endSeq: number } | undefined {
-    const total = this.slotModels.length
-    if (total === 0) return undefined
-    const clampedStart = Math.max(0, Math.min(start, total - 1))
-    const clampedEnd = Math.max(clampedStart + 1, Math.min(end, total))
-
-    let firstMissing = -1
-    let lastMissing = -1
-    for (let seq = clampedStart; seq < clampedEnd; seq++) {
-      if (this.slotModels[seq]?.kind !== 'placeholder') continue
-      if (firstMissing < 0) firstMissing = seq
-      lastMissing = seq
-    }
-    if (firstMissing < 0) return undefined
-
-    const pageSize = this.pageSize
-    let reqStart = firstMissing
-    let reqEnd = lastMissing + 1
-    // Expand contiguous placeholder block up to pageSize so adjacent scrolling does not thrash.
-    while (reqEnd - reqStart < pageSize) {
-      const canExpandLeft = reqStart > 0 && this.slotModels[reqStart - 1]?.kind === 'placeholder'
-      const canExpandRight = reqEnd < total && this.slotModels[reqEnd]?.kind === 'placeholder'
-      if (!canExpandLeft && !canExpandRight) break
-      if (canExpandLeft) reqStart--
-      if (reqEnd - reqStart < pageSize && canExpandRight) reqEnd++
-    }
-    return { startSeq: reqStart, endSeq: reqEnd }
-  }
-
   // A prompt was sent: the error of the turn before is history.
   clearError(): void {
     if (this.errorText === '') return
@@ -255,129 +198,120 @@ export class Transcript {
     this.tailChanged = true
   }
 
-  // A page of older messages: shown at once, above what is there.
-  prepend(messages: Message[], moreBefore: boolean, startSeq?: number): void {
-    const firstMaterialized = this.entries[0]?.seq ?? this.slotModels.length
-    if (firstMaterialized > 0) {
-      const seq = startSeq ?? Math.max(0, firstMaterialized - messages.length)
-      this.insertRange(seq, seq + messages.length, messages)
-      this.moreBefore = moreBefore
-      return
+  // A page of older messages: prepended above the current window. If resident count exceeds
+  // `effectiveWindow`, trims excess ended messages from the tail.
+  prependPage(messages: Message[], startSeq: number, moreBefore?: boolean): string[] {
+    const previousFirstId = this.entries[0]?.entry.message.id
+    if (messages.length === 0) {
+      if (moreBefore === false && this._loadedStart > 0) {
+        this._loadedStart = 0
+        this.reindexEntries()
+        this._totalMessages = this.entries.length
+        if (previousFirstId) this.markDirty(previousFirstId)
+        this.structureChanged = true
+      }
+      return []
     }
-    const addedMessages = messages.filter((message) => !this.byId.has(message.id))
-    const shift = addedMessages.length
-    for (const slot of this.slotModels) {
-      slot.seq += shift
-      if (slot.kind === 'materialized') slot.entry.seq = slot.seq
-      else slot.meta = { ...slot.meta, seq: slot.seq }
-    }
-    const addedSlots: SlotModel[] = addedMessages.map((message, index) => ({
-      kind: 'materialized',
-      seq: index,
-      entry: this.newEntry(message, index, false, 0),
-    }))
-    this.slotModels = [...addedSlots, ...this.slotModels]
-    this.rebuildEntriesOrder()
-    this.moreBefore = moreBefore
-    this.structureChanged = true
-  }
 
-  insertRange(startSeq: number, endSeq: number, messages: Message[]): void {
-    if (messages.length === 0 || startSeq < 0) return
-    let changed = false
-    for (let i = 0; i < messages.length; i++) {
-      const seq = startSeq + i
-      if (seq >= endSeq) break
-      const message = messages[i]!
-      if (this.byId.has(message.id)) continue
-      while (this.slotModels.length <= seq) {
-        const padSeq = this.slotModels.length
-        const meta = fallbackMeta(padSeq)
-        this.slotModels.push({ kind: 'placeholder', seq: padSeq, id: meta.id, meta })
-      }
-      const existingSlot = this.slotModels[seq]
-      if (existingSlot?.kind === 'materialized' && existingSlot.entry.entry.message.id === message.id) {
-        continue
-      }
-      if (existingSlot?.kind === 'materialized') {
-        const oldId = existingSlot.entry.entry.message.id
-        existingSlot.entry.entry.views.forEach((_view, partIndex) =>
-          this.pacer.discard(streamKey(oldId, partIndex)),
-        )
-        this.byId.delete(oldId)
-        this.dirty.delete(oldId)
-        this.pacedMessages.delete(oldId)
-      }
-      const added = this.newEntry(message, seq, false, 0)
-      this.slotModels[seq] = { kind: 'materialized', seq, entry: added }
-      changed = true
-    }
-    if (!changed) return
-    this.rebuildEntriesOrder()
-    this.structureChanged = true
-  }
+    const added = messages.filter((message) => !this.byId.has(message.id))
+    if (added.length === 0) return []
 
-  // Evicts materialized messages outside [keepStart, keepEnd] inclusive and enforces
-  // windowSize by evicting the farthest slots from the window midpoint.
-  evictOutside(keepStart: number, keepEnd: number): string[] {
-    if (this.windowSize === 0) return []
+    const nextStart = Math.max(0, startSeq)
+    const addedEntries = added.map((message, index) => this.newEntry(message, nextStart + index, false, 0))
+    this.entries = [...addedEntries, ...this.entries]
+    this._loadedStart = nextStart
+    this.reindexEntries()
+    if (previousFirstId) this.markDirty(previousFirstId)
+    this.structureChanged = true
+
     const evicted: string[] = []
-    const remaining: number[] = []
-    for (let i = 0; i < this.slotModels.length; i++) {
-      const slot = this.slotModels[i]!
-      if (slot.kind !== 'materialized') continue
-      if (!isEndedMessage(slot.entry.entry.message)) continue
-      if (slot.seq >= keepStart && slot.seq <= keepEnd) {
-        remaining.push(i)
-        continue
-      }
-      evicted.push(this.evictSlotAt(i))
-    }
-    if (remaining.length > this.windowSize) {
-      const midpoint = (keepStart + keepEnd) / 2
-      remaining.sort(
-        (a, b) => Math.abs(this.slotModels[b]!.seq - midpoint) - Math.abs(this.slotModels[a]!.seq - midpoint),
-      )
-      const excess = remaining.length - this.windowSize
-      for (let i = 0; i < excess; i++) {
-        evicted.push(this.evictSlotAt(remaining[i]!))
+    if (!this.isUnlimited && this.entries.length > this.effectiveWindow) {
+      let excess = this.entries.length - this.effectiveWindow
+      while (excess > 0 && this.entries.length > 0) {
+        const tail = this.entries.at(-1)!
+        if (!isEndedMessage(tail.entry.message)) break
+        this.entries.pop()
+        this.dropEntry(tail)
+        evicted.push(tail.entry.message.id)
+        this.seenExternalIds.add(tail.entry.message.id)
+        excess--
       }
     }
-    if (evicted.length === 0) return evicted
-    this.rebuildEntriesOrder()
-    this.structureChanged = true
     return evicted
   }
 
-  private evictSlotAt(index: number): string {
-    const slot = this.slotModels[index]!
-    if (slot.kind !== 'materialized') return ''
-    const message = slot.entry.entry.message
-    const id = message.id
-    slot.entry.entry.views.forEach((_view, partIndex) => this.pacer.discard(streamKey(id, partIndex)))
-    this.byId.delete(id)
-    this.dirty.delete(id)
-    this.pacedMessages.delete(id)
-    this.slotModels[index] = {
-      kind: 'placeholder',
-      seq: slot.seq,
-      id,
-      meta: layoutMetaFromMessage(slot.seq, message),
+  // A page of newer messages: appended below the current window. If resident count exceeds
+  // `effectiveWindow`, trims excess ended messages from the head.
+  appendPage(
+    messages: Message[],
+    startSeq: number,
+    reachedEnd = false,
+  ): { evictedIds: string[]; trimmedCount: number } {
+    const baseSeq = Math.max(0, startSeq)
+    let appended = false
+    for (let i = 0; i < messages.length; i++) {
+      const message = messages[i]!
+      if (this.byId.has(message.id)) continue
+      const seq = baseSeq + i
+      if (seq < this.loadedEnd) continue
+      const added = this.newEntry(message, this.loadedEnd, false, 0)
+      this.entries.push(added)
+      appended = true
     }
-    return id
+    if (this.loadedEnd > this._totalMessages) this._totalMessages = this.loadedEnd
+    if (reachedEnd || messages.length === 0) {
+      this._totalMessages = this.loadedEnd
+      this.seenExternalIds.clear()
+    }
+
+    const evictedIds: string[] = []
+    let trimmedCount = 0
+    if (!this.isUnlimited && this.entries.length > this.effectiveWindow) {
+      let excess = this.entries.length - this.effectiveWindow
+      while (excess > 0 && this.entries.length > 0) {
+        const head = this.entries[0]!
+        if (!isEndedMessage(head.entry.message)) break
+        this.entries.shift()
+        this.dropEntry(head)
+        this._loadedStart += 1
+        evictedIds.push(head.entry.message.id)
+        trimmedCount += 1
+        excess--
+      }
+      if (trimmedCount > 0) this.reindexEntries()
+    }
+
+    if (appended || trimmedCount > 0) this.structureChanged = true
+    return { evictedIds, trimmedCount }
   }
 
-  // Evicts materialized messages older than the newest `keepCount`.
-  evictBeforeTail(keepCount: number): string[] {
-    if (this.windowSize === 0) return []
-    const total = this.slotModels.length
-    const keepStart = Math.max(0, total - Math.max(0, keepCount))
-    return this.evictOutside(keepStart, total - 1)
+  replaceRange(messages: Message[], startSeq: number, totalMessages?: number): void {
+    this.replaceWindow(messages, Math.max(0, startSeq), totalMessages, false)
+  }
+
+  // Truncates from the head on detach, keeping the newest `keep` messages (exempting unended).
+  trimToTail(keep = this.pageSize): string[] {
+    if (this.isUnlimited) return []
+    const keepCount = Math.max(0, Math.floor(keep))
+    if (this.entries.length <= keepCount) return []
+    const evicted: string[] = []
+    while (this.entries.length > keepCount) {
+      const head = this.entries[0]!
+      if (!isEndedMessage(head.entry.message)) break
+      this.entries.shift()
+      this.dropEntry(head)
+      this._loadedStart += 1
+      evicted.push(head.entry.message.id)
+    }
+    if (evicted.length > 0) {
+      this.reindexEntries()
+      this.structureChanged = true
+    }
+    return evicted
   }
 
   load(snapshot: SessionSnapshot): void {
     this.info = snapshot.info
-    this.moreBefore = snapshot.more_before
     this.queued = snapshot.queued
     this.closed = false
     this.errorText = ''
@@ -386,13 +320,7 @@ export class Transcript {
     for (const request of snapshot.pending_permissions) this.permissions.set(request.call_id, request)
     this.questions.clear()
     for (const request of snapshot.pending_questions) this.questions.set(request.call_id, request)
-    this.replaceWindow(
-      snapshot.messages,
-      snapshot.start_seq ?? snapshot.layout_metas?.length ?? 0,
-      snapshot.total_messages,
-      snapshot.layout_metas ?? [],
-      false,
-    )
+    this.replaceWindow(snapshot.messages, snapshot.start_seq ?? 0, snapshot.total_messages, false)
   }
 
   apply(event: SessionEvent, now: number): void {
@@ -413,14 +341,7 @@ export class Transcript {
         this.removeMessage(event.message_id)
         break
       case 'reset':
-        this.moreBefore = event.more_before
-        this.replaceWindow(
-          event.messages,
-          event.start_seq ?? event.layout_metas?.length ?? 0,
-          event.total_messages,
-          event.layout_metas ?? [],
-          true,
-        )
+        this.replaceWindow(event.messages, event.start_seq ?? 0, event.total_messages, true)
         break
       case 'permission':
         this.permissions.set(event.request.call_id, event.request)
@@ -457,7 +378,7 @@ export class Transcript {
   }
 
   // Releases what the pacer says is due and rebuilds the blocks that changed.
-  // Returns true when `blocks` or `slots` is a new array.
+  // Returns true when `blocks` is a new array.
   flush(now: number): boolean {
     for (const chunk of this.pacer.take(now)) this.show(chunk.stream, chunk.text)
     this.markDrained()
@@ -472,7 +393,7 @@ export class Transcript {
     this.dirty.clear()
     this.structureChanged = false
     this.tailChanged = false
-    return this.publish(wasStructured)
+    return this.publish()
   }
 
   private setInfo(info: SessionInfo): void {
@@ -488,17 +409,14 @@ export class Transcript {
   private upsertMessage(message: Message, now: number): void {
     const existing = this.byId.get(message.id)
     if (!existing) {
-      const placeholderIndex = this.slotModels.findIndex(
-        (slot) => slot.kind === 'placeholder' && slot.id === message.id,
-      )
-      if (placeholderIndex >= 0) {
-        const added = this.newEntry(message, placeholderIndex, true, now)
-        this.slotModels[placeholderIndex] = { kind: 'materialized', seq: placeholderIndex, entry: added }
-        this.rebuildEntriesOrder()
-        this.structureChanged = true
-        return
+      if (this.loadedEnd === this._totalMessages) {
+        this.addMessage(message, true, now)
+      } else {
+        // Viewing older history: keep the current window steady and count each unseen external message once.
+        if (this.seenExternalIds.has(message.id)) return
+        this.seenExternalIds.add(message.id)
+        this._totalMessages += 1
       }
-      this.addMessage(message, true, now)
       return
     }
 
@@ -514,7 +432,7 @@ export class Transcript {
 
   private replacePart(messageId: string, index: number, part: Part, now: number): void {
     const existing = this.byId.get(messageId)
-    if (!existing) return // older than the loaded page, evicted, or removed
+    if (!existing) return // outside the loaded window or removed
     if (index > existing.entry.message.parts.length) {
       this.options.reportError(
         `part ${index} of message ${messageId} arrived before part ${existing.entry.message.parts.length}`,
@@ -528,7 +446,7 @@ export class Transcript {
 
   private applyDelta(messageId: string, index: number, delta: Delta, now: number): void {
     const existing = this.byId.get(messageId)
-    if (!existing) return // older than the loaded page, evicted, or removed
+    if (!existing) return // outside the loaded window or removed
     const { entry } = existing
     const parts = entry.message.parts
 
@@ -558,25 +476,24 @@ export class Transcript {
   private removeMessage(messageId: string): void {
     const existing = this.byId.get(messageId)
     if (!existing) {
-      const placeholderIndex = this.slotModels.findIndex(
-        (slot) => slot.kind === 'placeholder' && slot.id === messageId,
-      )
-      if (placeholderIndex < 0) return
-      this.slotModels.splice(placeholderIndex, 1)
-      this.reindexSlots()
-      this.rebuildEntriesOrder()
-      this.structureChanged = true
+      const wasSeenExternal = this.seenExternalIds.delete(messageId)
+      if (wasSeenExternal) {
+        this._totalMessages = Math.max(this.loadedEnd, this._totalMessages - 1)
+      } else if (this.loadedEnd === this._totalMessages && this._loadedStart > 0) {
+        this._loadedStart -= 1
+        this.reindexEntries()
+        this._totalMessages = Math.max(this.loadedEnd, this._totalMessages - 1)
+        this.structureChanged = true
+      } else if (this._totalMessages > this.loadedEnd) {
+        this._totalMessages = Math.max(this.loadedEnd, this._totalMessages - 1)
+      }
       return
     }
-    existing.entry.views.forEach((_view, index) => this.pacer.discard(streamKey(messageId, index)))
-    this.slotModels = this.slotModels.filter(
-      (slot) => !(slot.kind === 'materialized' && slot.entry === existing),
-    )
-    this.reindexSlots()
-    this.rebuildEntriesOrder()
-    this.byId.delete(messageId)
-    this.dirty.delete(messageId)
-    this.pacedMessages.delete(messageId)
+    const idx = this.entries.indexOf(existing)
+    if (idx >= 0) this.entries.splice(idx, 1)
+    this.dropEntry(existing)
+    this.reindexEntries()
+    this._totalMessages = Math.max(this.loadedEnd, this._totalMessages - 1)
     this.structureChanged = true
   }
 
@@ -603,7 +520,6 @@ export class Transcript {
     messages: Message[],
     startSeq: number,
     totalMessages: number | undefined,
-    layoutMetas: readonly MessageLayoutMeta[],
     keepBlocks: boolean,
   ): void {
     const previous = keepBlocks ? this.byId : new Map<string, MessageBlocks>()
@@ -611,46 +527,36 @@ export class Transcript {
     this.pacedMessages.clear()
     this.pacer.takeAll()
     this.entries = []
-    this.slotModels = []
     this.byId.clear()
+    this.seenExternalIds.clear()
     this.dirty.clear()
 
-    const metaBySeq = new Map<number, MessageLayoutMeta>()
-    for (const meta of layoutMetas) metaBySeq.set(meta.seq, meta)
-
     const effectiveStart = Math.max(0, startSeq)
-    for (let seq = 0; seq < effectiveStart; seq++) {
-      const meta = metaBySeq.get(seq) ?? layoutMetas[seq] ?? fallbackMeta(seq)
-      this.slotModels.push({ kind: 'placeholder', seq, id: meta.id, meta })
-    }
-
+    this._loadedStart = effectiveStart
     messages.forEach((message, index) => {
       const seq = effectiveStart + index
       const added = this.newEntry(message, seq, false, 0)
       added.blocks = previousBlocks.get(message.id) ?? []
       this.entries.push(added)
-      this.slotModels.push({ kind: 'materialized', seq, entry: added })
     })
-
-    const expectedTotal = Math.max(totalMessages ?? this.slotModels.length, this.slotModels.length)
-    while (this.slotModels.length < expectedTotal) {
-      const seq = this.slotModels.length
-      const meta = metaBySeq.get(seq) ?? fallbackMeta(seq)
-      this.slotModels.push({ kind: 'placeholder', seq, id: meta.id, meta })
-    }
+    this._totalMessages = Math.max(
+      totalMessages ?? effectiveStart + messages.length,
+      effectiveStart + messages.length,
+    )
     this.structureChanged = true
   }
 
   private addMessage(message: Message, live: boolean, now: number): void {
-    const seq = this.slotModels.length
+    const seq = this.loadedEnd
     const added = this.newEntry(message, seq, live, now)
     this.entries.push(added)
-    this.slotModels.push({ kind: 'materialized', seq, entry: added })
+    this._totalMessages += 1
     this.structureChanged = true
   }
 
-  // Registers the message; the caller places it in `entries` and `slotModels`.
+  // Registers the message; the caller places it in `entries`.
   private newEntry(message: Message, seq: number, live: boolean, now: number): MessageBlocks {
+    this.seenExternalIds.delete(message.id)
     const entry: MessageEntry = { message: { ...message, parts: [] }, views: new Map() }
     const existing: MessageBlocks = { seq, entry, blocks: [], stale: false, lastCompaction: false }
     this.byId.set(message.id, existing)
@@ -661,34 +567,28 @@ export class Transcript {
     return existing
   }
 
-  private reindexSlots(): void {
-    this.slotModels.forEach((slot, index) => {
-      slot.seq = index
-      if (slot.kind === 'materialized') slot.entry.seq = index
-      else slot.meta = { ...slot.meta, seq: index }
-    })
+  private dropEntry(existing: MessageBlocks): void {
+    const id = existing.entry.message.id
+    existing.entry.views.forEach((_view, index) => this.pacer.discard(streamKey(id, index)))
+    this.byId.delete(id)
+    this.dirty.delete(id)
+    this.pacedMessages.delete(id)
   }
 
-  private rebuildEntriesOrder(): void {
-    const next: MessageBlocks[] = []
-    for (const slot of this.slotModels) {
-      if (slot.kind === 'materialized') next.push(slot.entry)
-    }
-    this.entries = next
+  private reindexEntries(): void {
+    this.entries.forEach((existing, index) => {
+      existing.seq = this._loadedStart + index
+    })
   }
 
   // Messages before the last compaction are stale; the compaction itself carries the note.
   private markCompactions(): void {
-    const lastSlotIndex = this.slotModels.findLastIndex((slot) =>
-      slot.kind === 'materialized'
-        ? slot.entry.entry.message.source.kind === 'compaction'
-        : slot.meta.source_kind === 'compaction',
+    const lastCompactionIndex = this.entries.findLastIndex(
+      ({ entry }) => entry.message.source.kind === 'compaction',
     )
-    this.slotModels.forEach((slot, slotIndex) => {
-      if (slot.kind !== 'materialized') return
-      const existing = slot.entry
-      const stale = slotIndex < lastSlotIndex
-      const lastCompaction = slotIndex === lastSlotIndex
+    this.entries.forEach((existing, index) => {
+      const stale = index < lastCompactionIndex
+      const lastCompaction = index === lastCompactionIndex
       if (existing.stale === stale && existing.lastCompaction === lastCompaction) return
       existing.stale = stale
       existing.lastCompaction = lastCompaction
@@ -765,8 +665,8 @@ export class Transcript {
 
     const built = buildBlocks(entry, {
       sessionBusy: this.busy,
-      hasOlderRows: this.moreBefore,
-      isFirst: existing.seq === 0,
+      hasOlderRows: this.hasOlder,
+      isFirst: existing.seq === this._loadedStart,
       stale: existing.stale,
       lastCompaction: existing.lastCompaction,
       isPacing: (index) => this.pacer.hasPending(streamKey(messageId, index)),
@@ -797,59 +697,15 @@ export class Transcript {
   }
 
   // The flat list, or the old array when nothing in it changed.
-  private publish(forceSlots: boolean): boolean {
+  private publish(): boolean {
     const next = this.entries.flatMap((existing) => existing.blocks)
     const tail = this.tailErrorBlock()
     if (tail) next.push(tail)
     const blocksUnchanged =
       next.length === this.flat.length && next.every((block, i) => block === this.flat[i])
-    if (!blocksUnchanged) this.flat = next
-
-    const prevSlots = this.publishedSlots
-    let slotsChanged = forceSlots || this.slotModels.length !== prevSlots.length
-    const nextSlots: TranscriptSlot[] = this.slotModels.map((slot, index) => {
-      const prev = prevSlots[index]
-      if (slot.kind === 'placeholder') {
-        if (
-          prev?.kind === 'placeholder' &&
-          prev.seq === slot.seq &&
-          prev.id === slot.id &&
-          prev.meta === slot.meta
-        ) {
-          return prev
-        }
-        slotsChanged = true
-        return { kind: 'placeholder', seq: slot.seq, id: slot.id, meta: slot.meta }
-      }
-      const message = slot.entry.entry.message
-      const blocks = slot.entry.blocks
-      const stale = slot.entry.stale
-      const lastCompaction = slot.entry.lastCompaction
-      if (
-        prev?.kind === 'materialized' &&
-        prev.seq === slot.seq &&
-        prev.id === message.id &&
-        prev.message === message &&
-        prev.blocks === blocks &&
-        prev.stale === stale &&
-        prev.lastCompaction === lastCompaction
-      ) {
-        return prev
-      }
-      slotsChanged = true
-      return {
-        kind: 'materialized',
-        seq: slot.seq,
-        id: message.id,
-        message,
-        blocks,
-        stale,
-        lastCompaction,
-      }
-    })
-    if (slotsChanged) this.publishedSlots = nextSlots
-
-    return !blocksUnchanged || slotsChanged
+    if (blocksUnchanged) return false
+    this.flat = next
+    return true
   }
 }
 

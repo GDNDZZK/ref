@@ -182,11 +182,29 @@ function addDraft(): void {
   opacity: var(--disabled-opacity);
 }
 
-.item-row,
-.add-row {
+.item-row {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.add-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.add-row .input {
+  flex: 1 1 140px;
+}
+
+.add-row :deep(.dialog-button) {
+  flex: none;
+}
+
+.add-row :deep(.dialog-button .face) {
+  white-space: nowrap;
 }
 
 .input {

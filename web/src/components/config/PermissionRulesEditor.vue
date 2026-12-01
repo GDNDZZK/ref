@@ -280,6 +280,7 @@ function removeRule(index: number): void {
 .toolbar {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
 }
 
 .global-panel {
@@ -366,5 +367,31 @@ function removeRule(index: number): void {
 
 .rules-footer {
   display: flex;
+}
+
+.rules-footer :deep(.dialog-button) {
+  flex: none;
+}
+
+.rules-footer :deep(.dialog-button .face) {
+  white-space: nowrap;
+}
+
+@media (max-width: 600px) {
+  .rule-row {
+    flex-wrap: wrap;
+  }
+
+  .tool-input {
+    flex: 1 1 110px;
+  }
+
+  .pattern-input {
+    flex: 1 1 110px;
+  }
+
+  .action-select {
+    flex: 1 1 110px;
+  }
 }
 </style>

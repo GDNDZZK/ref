@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -819,5 +821,87 @@ describe('Agents Default variant dropdown from configured and server model varia
       wrapper.unmount()
       document.body.innerHTML = ''
     }
+  })
+})
+
+describe('Narrow-screen responsive layout rules for config editor components', () => {
+  function readComponent(relPath: string): string {
+    return readFileSync(resolve(process.cwd(), 'src/components/config', relPath), 'utf8')
+  }
+
+  it('stacks FormRow vertically below 600px and keeps action buttons single-line', () => {
+    const formRow = readComponent('FormRow.vue')
+    expect(formRow).toMatch(
+      /@media\s*\(max-width:\s*600px\)\s*\{[^}]*\.form-row\s*\{[^}]*flex-direction:\s*column;/s,
+    )
+    expect(formRow).toMatch(
+      /@media\s*\(max-width:\s*600px\).*\.control\s*\{[^}]*width:\s*100%;[^}]*min-width:\s*0;/s,
+    )
+    expect(formRow).toMatch(/\.actions\s+:deep\(\.text-button\s+\.face\)\s*\{[^}]*white-space:\s*nowrap;/s)
+  })
+
+  it('prevents badge and button vertical wrapping across config sections', () => {
+    const agents = readComponent('sections/AgentsSection.vue')
+    expect(agents).toMatch(/\.custom-badge\s*\{[^}]*flex:\s*none;[^}]*white-space:\s*nowrap;/s)
+    expect(agents).toMatch(/\.meta-pill\s*\{[^}]*flex:\s*none;[^}]*white-space:\s*nowrap;/s)
+    expect(agents).toMatch(/\.card-head\s*\{[^}]*flex-wrap:\s*wrap;/s)
+    expect(agents).toMatch(/\.card-head\s+:deep\(\.text-button\s+\.face\)\s*\{[^}]*white-space:\s*nowrap;/s)
+    expect(agents).toMatch(
+      /\.section-body\s+:deep\(\.dialog-button\s+\.face\)\s*\{[^}]*white-space:\s*nowrap;/s,
+    )
+
+    const providers = readComponent('sections/ProvidersSection.vue')
+    expect(providers).toMatch(/\.section-body\s+:deep\(\.dialog-button\)\s*\{[^}]*flex:\s*none;/s)
+    expect(providers).toMatch(
+      /\.section-body\s+:deep\(\.dialog-button\s+\.face\)\s*\{[^}]*white-space:\s*nowrap;/s,
+    )
+    expect(providers).toMatch(/\.rename-row\s*\{[^}]*flex-wrap:\s*wrap;/s)
+    expect(providers).toMatch(/\.rename-row\s+\.text-input\s*\{[^}]*min-width:\s*0;/s)
+
+    const models = readComponent('sections/ProviderModelsEditor.vue')
+    expect(models).toMatch(
+      /\.models-editor\s+:deep\(\.dialog-button\s+\.face\)\s*\{[^}]*white-space:\s*nowrap;/s,
+    )
+    expect(models).toMatch(/\.chip-btn\s*\{[^}]*white-space:\s*nowrap;/s)
+    expect(models).toMatch(/\.add-inline\s*\{[^}]*flex-wrap:\s*wrap;/s)
+
+    const mcp = readComponent('sections/McpSection.vue')
+    expect(mcp).toMatch(/\.meta-pill\s*\{[^}]*flex:\s*none;[^}]*white-space:\s*nowrap;/s)
+    expect(mcp).toMatch(/\.section-body\s+:deep\(\.dialog-button\s+\.face\)\s*\{[^}]*white-space:\s*nowrap;/s)
+    expect(mcp).toMatch(/\.rename-row,\s*\.paste-row\s*\{[^}]*flex-wrap:\s*wrap;/s)
+
+    const commands = readComponent('sections/CommandsSection.vue')
+    expect(commands).toMatch(
+      /\.section-body\s+:deep\(\.dialog-button\s+\.face\)\s*\{[^}]*white-space:\s*nowrap;/s,
+    )
+    expect(commands).toMatch(/\.rename-row\s*\{[^}]*flex-wrap:\s*wrap;/s)
+  })
+
+  it('wraps multi-column config sub-editors cleanly on narrow screens', () => {
+    const kv = readComponent('KeyValueEditor.vue')
+    expect(kv).toMatch(/@media\s*\(max-width:\s*600px\)\s*\{[^}]*\.kv-row\s*\{[^}]*flex-wrap:\s*wrap;/s)
+    expect(kv).toMatch(/\.footer\s+:deep\(\.dialog-button\s+\.face\)\s*\{[^}]*white-space:\s*nowrap;/s)
+
+    const perms = readComponent('PermissionRulesEditor.vue')
+    expect(perms).toMatch(/@media\s*\(max-width:\s*600px\)\s*\{[^}]*\.rule-row\s*\{[^}]*flex-wrap:\s*wrap;/s)
+    expect(perms).toMatch(
+      /\.rules-footer\s+:deep\(\.dialog-button\s+\.face\)\s*\{[^}]*white-space:\s*nowrap;/s,
+    )
+
+    const delays = readComponent('ToolDelaysEditor.vue')
+    expect(delays).toMatch(
+      /@media\s*\(max-width:\s*600px\)\s*\{[^}]*\.delay-row\s*\{[^}]*flex-wrap:\s*wrap;/s,
+    )
+    expect(delays).toMatch(/\.footer\s+:deep\(\.dialog-button\s+\.face\)\s*\{[^}]*white-space:\s*nowrap;/s)
+
+    const stringList = readComponent('StringListEditor.vue')
+    expect(stringList).toMatch(/\.add-row\s*\{[^}]*flex-wrap:\s*wrap;/s)
+    expect(stringList).toMatch(
+      /\.add-row\s+:deep\(\.dialog-button\s+\.face\)\s*\{[^}]*white-space:\s*nowrap;/s,
+    )
+
+    const secret = readComponent('SecretField.vue')
+    expect(secret).toMatch(/\.toggle\s*\{[^}]*white-space:\s*nowrap;/s)
+    expect(secret).toMatch(/\.badge\s*\{[^}]*white-space:\s*nowrap;/s)
   })
 })

@@ -3,7 +3,7 @@ import type { RefApi } from '../net/api.ts'
 import { RefError } from '../net/connection.ts'
 import { ChatSession } from './chatSession.ts'
 import { assistantMessage, info, snapshot, userMessage } from './testMessages.ts'
-import { PAGE_SIZE } from './transcript.ts'
+import { DEFAULT_PAGE_SIZE } from './transcript.ts'
 
 const FRAME_WAIT_MS = 60 // the session shows changes on the next animation frame
 const afterFrame = () => new Promise((resolve) => setTimeout(resolve, FRAME_WAIT_MS))
@@ -34,7 +34,7 @@ describe('ChatSession', () => {
   it('shows the history after attaching and says how it is attached', async () => {
     const { api, session } = setup()
     await session.attach(true)
-    expect(api.attach).toHaveBeenCalledWith('ses_1', true)
+    expect(api.attach).toHaveBeenCalledWith('ses_1', true, DEFAULT_PAGE_SIZE)
     expect(session.attachment).toBe('foreground')
     expect(session.blocks.map((block) => block.kind)).toEqual(['user', 'meta'])
     expect(session.generation).toBe(1)
@@ -115,23 +115,32 @@ describe('ChatSession', () => {
 
   it('loads the page before the oldest message and shows it above', async () => {
     const { api, session } = setup()
-    api.attach.mockResolvedValue(snapshot([userMessage('u2', 'new')], { more_before: true }))
-    const messagesBefore = vi
-      .fn()
-      .mockResolvedValue({ messages: [userMessage('u1', 'old')], more_before: false })
+    api.attach.mockResolvedValue(
+      snapshot([userMessage('u2', 'new')], { more_before: true, start_seq: 1, total_messages: 2 }),
+    )
+    const messagesBefore = vi.fn().mockResolvedValue({
+      messages: [userMessage('u1', 'old')],
+      more_before: false,
+      start_seq: 0,
+      end_seq: 1,
+    })
     Object.assign(api, { messagesBefore })
     await session.attach(true)
     expect(session.moreBefore).toBe(true)
+    expect(session.hasOlder).toBe(true)
     await session.loadOlder()
     await afterFrame()
-    expect(messagesBefore).toHaveBeenCalledWith('ses_1', 'u2', PAGE_SIZE)
+    expect(messagesBefore).toHaveBeenCalledWith('ses_1', 'u2', DEFAULT_PAGE_SIZE)
     expect(session.moreBefore).toBe(false)
+    expect(session.hasOlder).toBe(false)
     expect(session.blocks.map((block) => block.key)).toEqual(['u1:user', 'u1:meta', 'u2:user', 'u2:meta'])
   })
 
   it('drops an older page that arrives after the history was replaced', async () => {
     const { api, session } = setup()
-    api.attach.mockResolvedValue(snapshot([userMessage('u2', 'new')], { more_before: true }))
+    api.attach.mockResolvedValue(
+      snapshot([userMessage('u2', 'new')], { more_before: true, start_seq: 1, total_messages: 2 }),
+    )
     let deliver: (page: unknown) => void = () => {}
     const messagesBefore = vi.fn().mockReturnValue(new Promise((resolve) => (deliver = resolve)))
     Object.assign(api, { messagesBefore })
@@ -139,7 +148,7 @@ describe('ChatSession', () => {
     const loading = session.loadOlder()
     api.attach.mockResolvedValue(snapshot([userMessage('u9', 'other')], { more_before: false }))
     await session.attach(true)
-    deliver({ messages: [userMessage('u1', 'old')], more_before: false })
+    deliver({ messages: [userMessage('u1', 'old')], more_before: false, start_seq: 0, end_seq: 1 })
     await loading
     await afterFrame()
     expect(session.blocks.map((block) => block.key)).toEqual(['u9:user', 'u9:meta'])
@@ -148,7 +157,9 @@ describe('ChatSession', () => {
 
   it('keeps the error of a failed page load and tries again', async () => {
     const { api, session } = setup()
-    api.attach.mockResolvedValue(snapshot([userMessage('u2', 'new')], { more_before: true }))
+    api.attach.mockResolvedValue(
+      snapshot([userMessage('u2', 'new')], { more_before: true, start_seq: 1, total_messages: 2 }),
+    )
     const messagesBefore = vi.fn().mockRejectedValue(new Error('offline'))
     Object.assign(api, { messagesBefore })
     await session.attach(true)
@@ -252,182 +263,77 @@ describe('ChatSession', () => {
     session.toggleDetails()
     expect([session.thinkingExpanded, session.detailsExpanded]).toEqual([true, true])
   })
-  it('debounces range requests by 80ms and drops stale range responses', async () => {
-    vi.useFakeTimers()
-    try {
-      const { api, session } = setup()
-      const metas = Array.from({ length: 4 }, (_, seq) => ({
-        seq,
-        id: `m${seq}`,
-        role: 'user' as const,
-        source_kind: 'human',
-        has_error: false,
-        parts: [],
-      }))
-      api.attach.mockResolvedValue(
-        snapshot([userMessage('m4', 'latest')], {
-          more_before: true,
-          total_messages: 5,
-          start_seq: 4,
-          layout_metas: metas,
-        }),
-      )
-      let resolveSlow!: (v: unknown) => void
-      const messagesRange = vi.fn().mockImplementationOnce(
-        () =>
-          new Promise((resolve) => {
-            resolveSlow = resolve
-          }),
-      )
-      Object.assign(api, { messagesRange })
-      await session.attach(true)
-      expect(session.slots).toHaveLength(5)
-
-      session.requestRange(0, 2)
-      session.requestRange(1, 3)
-      expect(messagesRange).not.toHaveBeenCalled()
-      vi.advanceTimersByTime(80)
-      expect(messagesRange).toHaveBeenCalledTimes(1)
-
-      // Re-attach bumps generation -> stale slow response is dropped.
-      api.attach.mockResolvedValue(snapshot([userMessage('m9', 'fresh')]))
-      await session.attach(true)
-      resolveSlow({ messages: [userMessage('m0', 'stale')], more_before: false, start_seq: 0, end_seq: 1 })
-      await Promise.resolve()
-      await Promise.resolve()
-      expect(session.slots.map((s) => s.id)).toEqual(['m9'])
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it('evicts outside window, drops evicted image caches, evicts at bottom, and trims on detach', async () => {
+  it('passes windowSize-derived pageSize to attach/resync/loadOlder/loadNewer and trims on detach', async () => {
     const { api, session } = setup()
-    const messages = Array.from({ length: 1200 }, (_, i) => ({
-      ...userMessage(`m${i}`, `text ${i}`),
+    session.setWindowSize(50)
+    const messages = Array.from({ length: 50 }, (_, i) => ({
+      ...userMessage(`m${150 + i}`, `text ${150 + i}`),
       parts: [
-        { type: 'text' as const, text: `text ${i}`, time: 0 },
-        { type: 'image' as const, name: null, mime: 'image/png', data: '', id: `img_${i}`, size: 10 },
+        { type: 'text' as const, text: `text ${150 + i}`, time: 0 },
+        { type: 'image' as const, name: null, mime: 'image/png', data: '', id: `img_${150 + i}`, size: 10 },
       ],
     }))
-    api.attach.mockResolvedValue(snapshot(messages))
+    api.attach.mockResolvedValue(
+      snapshot(messages, { more_before: true, start_seq: 150, total_messages: 200 }),
+    )
     const getImage = vi
       .fn()
       .mockImplementation((_sid: string, imgId: string) =>
         Promise.resolve({ mime: 'image/png', data: imgId }),
       )
-    Object.assign(api, { getImage })
+    const messagesBefore = vi.fn().mockResolvedValue({
+      messages: Array.from({ length: 50 }, (_, i) => ({
+        ...userMessage(`m${100 + i}`, `text ${100 + i}`),
+        parts: [
+          { type: 'text' as const, text: `text ${100 + i}`, time: 0 },
+          { type: 'image' as const, name: null, mime: 'image/png', data: '', id: `img_${100 + i}`, size: 10 },
+        ],
+      })),
+      more_before: true,
+      start_seq: 100,
+      end_seq: 150,
+    })
+    Object.assign(api, { getImage, messagesBefore })
     await session.attach(true)
-    await session.imageUrl('img_0')
-    await session.imageUrl('img_1199')
-    expect(getImage).toHaveBeenCalledTimes(2)
+    expect(api.attach).toHaveBeenCalledWith('ses_1', true, 50)
+    await session.imageUrl('img_199')
+    expect(getImage).toHaveBeenCalledTimes(1)
 
-    // Evict around [1180, 1199] -> keeps [680..1199], evicts 0..679 (including img_0).
-    session.evictAround(1180, 1199)
-    expect(session.residentCount).toBe(520)
-    await session.imageUrl('img_1199')
-    expect(getImage).toHaveBeenCalledTimes(2) // still cached
-    await session.imageUrl('img_0')
-    expect(getImage).toHaveBeenCalledTimes(3) // evicted -> re-fetched
+    await session.loadOlder()
+    expect(messagesBefore).toHaveBeenCalledWith('ses_1', 'm150', 50)
+    expect(session.loadedStart).toBe(100)
+    expect(session.loadedEnd).toBe(200)
+    expect(session.residentCount).toBe(100) // 2 * windowSize = 100
 
-    // Re-attach to restore full window, then evict at bottom keeps newest 1000.
-    await session.attach(true)
-    session.evictAtBottom()
-    expect(session.residentCount).toBe(1000)
-
-    // Detach evicts all but newest 1000 and clears image cache.
+    // Detach trims back to newest pageSize (50) and drops image caches.
     await session.detach()
-    expect(session.residentCount).toBe(1000)
-    await session.imageUrl('img_1199')
-    expect(getImage).toHaveBeenCalledTimes(4)
+    expect(session.residentCount).toBe(50)
+    expect(session.loadedStart).toBe(150)
+    await session.imageUrl('img_199')
+    expect(getImage).toHaveBeenCalledTimes(2)
   })
 
-  it('does not reset the range timer when the target range is unchanged during streaming, and updates moreBefore on start_seq 0', async () => {
-    vi.useFakeTimers()
-    try {
-      const { api, session } = setup()
-      const metas = Array.from({ length: 4 }, (_, seq) => ({
-        seq,
-        id: `m${seq}`,
-        role: 'user' as const,
-        source_kind: 'human',
-        has_error: false,
-        parts: [],
-      }))
-      api.attach.mockResolvedValue(
-        snapshot([userMessage('m4', 'latest')], {
-          more_before: true,
-          total_messages: 5,
-          start_seq: 4,
-          layout_metas: metas,
-        }),
-      )
-      const messagesRange = vi.fn().mockResolvedValue({
-        messages: metas.map((m) => userMessage(m.id, m.id)),
-        more_before: false,
-        start_seq: 0,
-        end_seq: 4,
-      })
-      Object.assign(api, { messagesRange })
-      await session.attach(true)
-
-      session.requestRange(0, 2)
-      vi.advanceTimersByTime(50)
-      session.requestRange(0, 2) // repeated call while streaming must not reset the 80ms timer
-      vi.advanceTimersByTime(30)
-      expect(messagesRange).toHaveBeenCalledTimes(1)
-      await Promise.resolve()
-      await Promise.resolve()
-      expect(session.moreBefore).toBe(false)
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it('cancels in-flight range loads when a message is removed or undone', async () => {
+  it('setWindowSize(0) fetches 100 per page without auto-loading all history or evicting', async () => {
     const { api, session } = setup()
-    const metas = [
-      { seq: 0, id: 'm0', role: 'user' as const, source_kind: 'human', has_error: false, parts: [] },
-    ]
+    session.setWindowSize(0)
+    const messagesRange = vi.fn()
+    Object.assign(api, { messagesRange })
     api.attach.mockResolvedValue(
-      snapshot([userMessage('m1', 'keep')], {
-        more_before: true,
-        total_messages: 2,
-        start_seq: 1,
-        layout_metas: metas,
-      }),
+      snapshot([userMessage('m500', 'latest')], { more_before: true, total_messages: 501, start_seq: 500 }),
     )
-    let resolveRange!: (v: unknown) => void
-    const messagesRange = vi.fn().mockReturnValue(new Promise((resolve) => (resolveRange = resolve)))
-    const undo = vi.fn().mockResolvedValue({ text: '', images: [] })
-    Object.assign(api, { messagesRange, undo })
     await session.attach(true)
-
-    const loading = session.loadRange(0, 1)
-    await session.undo('m1')
-    resolveRange({ messages: [userMessage('m0', 'stale')], more_before: false, start_seq: 0, end_seq: 1 })
-    await loading
-    expect(session.slots[0]?.kind).toBe('placeholder')
+    expect(api.attach).toHaveBeenCalledWith('ses_1', true, 100)
+    expect(messagesRange).not.toHaveBeenCalled()
+    expect(session.residentCount).toBe(1)
+    await session.detach()
+    expect(session.residentCount).toBe(1)
   })
 
-  it('setWindowSize(0) auto-loads multi-page placeholders newest-first and skips eviction', async () => {
+  it('jumps to a message, loads newer pages with head-trimming, and jumps to latest', async () => {
     const { api, session } = setup()
-    const metas = Array.from({ length: 1500 }, (_, seq) => ({
-      seq,
-      id: `m${seq}`,
-      role: 'user' as const,
-      source_kind: 'human',
-      has_error: false,
-      parts: [],
-    }))
-    api.attach.mockResolvedValue(
-      snapshot([userMessage('m1500', 'latest')], {
-        more_before: true,
-        total_messages: 1501,
-        start_seq: 1500,
-        layout_metas: metas,
-      }),
-    )
+    session.setWindowSize(4) // pageSize=4, effectiveWindow=8
+    const tail = Array.from({ length: 4 }, (_, i) => userMessage(`m${16 + i}`, `msg ${16 + i}`))
+    api.attach.mockResolvedValue(snapshot(tail, { more_before: true, start_seq: 16, total_messages: 20 }))
     const messagesRange = vi.fn(async (_sid: string, startSeq: number, endSeq: number) => ({
       messages: Array.from({ length: endSeq - startSeq }, (_, i) =>
         userMessage(`m${startSeq + i}`, `msg ${startSeq + i}`),
@@ -438,40 +344,56 @@ describe('ChatSession', () => {
     }))
     Object.assign(api, { messagesRange })
     await session.attach(true)
-    expect(session.residentCount).toBe(1)
 
-    session.setWindowSize(0)
-    await vi.waitFor(() => {
-      expect(session.residentCount).toBe(1501)
-    })
-    expect(messagesRange).toHaveBeenNthCalledWith(1, 'ses_1', 500, 1500, 1000)
-    expect(messagesRange).toHaveBeenNthCalledWith(2, 'ses_1', 0, 500, 500)
-    expect(session.moreBefore).toBe(false)
-    expect(session.slots.every((s) => s.kind === 'materialized')).toBe(true)
+    // Target already in window -> zero network calls.
+    await session.jumpToMessage(18)
+    expect(messagesRange).not.toHaveBeenCalled()
 
-    session.evictAround(1490, 1500)
-    session.evictAtBottom()
-    await session.detach()
-    expect(session.residentCount).toBe(1501)
+    // Jump to message 5 (0-based seq 4) -> window [2, 6).
+    await session.jumpToMessage(5)
+    expect(messagesRange).toHaveBeenLastCalledWith('ses_1', 2, 6, 4)
+    expect(session.loadedStart).toBe(2)
+    expect(session.loadedEnd).toBe(6)
+    expect(session.hasOlder).toBe(true)
+    expect(session.hasNewer).toBe(true)
+    expect(session.seqOf('m4')).toBe(4)
+
+    // Load newer twice: [6, 10) keeps 8; [10, 14) trims head [2, 6).
+    expect(await session.loadNewer()).toEqual({ trimmedCount: 0 })
+    expect(session.loadedEnd).toBe(10)
+    expect(await session.loadNewer()).toEqual({ trimmedCount: 4 })
+    expect(session.loadedStart).toBe(6)
+    expect(session.loadedEnd).toBe(14)
+
+    // Jump to latest -> [16, 20).
+    await session.jumpToLatest()
+    expect(messagesRange).toHaveBeenLastCalledWith('ses_1', 16, 20, 4)
+    expect(session.loadedStart).toBe(16)
+    expect(session.loadedEnd).toBe(20)
+    expect(session.hasNewer).toBe(false)
   })
 
-  it('respects custom positive window size in ChatSession eviction and loadOlder', async () => {
+  it('cancels in-flight jump/newer loads when undo or attach supersedes them', async () => {
     const { api, session } = setup()
-    session.setWindowSize(200)
-    const messages = Array.from({ length: 300 }, (_, i) => userMessage(`m${i}`, `text ${i}`))
-    api.attach.mockResolvedValue(snapshot(messages, { more_before: true }))
-    const messagesBefore = vi.fn().mockResolvedValue({ messages: [], more_before: false })
-    Object.assign(api, { messagesBefore })
+    session.setWindowSize(2)
+    api.attach.mockResolvedValue(
+      snapshot([userMessage('m4', 'tail'), userMessage('m5', 'tail2')], {
+        more_before: true,
+        start_seq: 4,
+        total_messages: 6,
+      }),
+    )
+    let resolveSlow!: (v: unknown) => void
+    const messagesRange = vi.fn().mockReturnValue(new Promise((resolve) => (resolveSlow = resolve)))
+    const undo = vi.fn().mockResolvedValue({ text: '', images: [] })
+    Object.assign(api, { messagesRange, undo })
     await session.attach(true)
-    expect(session.residentCount).toBe(300)
 
-    session.evictAtBottom()
-    expect(session.residentCount).toBe(200)
-
-    // Window size 200 -> pageSize 100, evictBuffer 100.
-    session.evictAround(250, 260)
-    expect(session.residentCount).toBe(150) // [150..299]
-    await session.loadOlder()
-    expect(messagesBefore).toHaveBeenCalledWith('ses_1', 'm150', 100)
+    const jumping = session.jumpToMessage(1)
+    await session.undo('m5')
+    resolveSlow({ messages: [userMessage('m0', 'stale')], more_before: false, start_seq: 0, end_seq: 2 })
+    await jumping
+    expect(session.loadedStart).toBe(4)
+    expect(session.jumping).toBe(false)
   })
 })

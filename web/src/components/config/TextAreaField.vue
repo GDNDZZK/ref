@@ -59,6 +59,7 @@ defineExpose({
   display: flex;
   flex-direction: column;
   width: 100%;
+  min-width: 0;
 }
 
 .textarea-field.disabled {
@@ -67,6 +68,7 @@ defineExpose({
 
 .textarea {
   width: 100%;
+  min-width: 0;
   padding: 9px 12px;
   border: 0;
   outline: 0;

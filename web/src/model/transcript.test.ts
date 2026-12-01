@@ -1,12 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import type { Message, MessageLayoutMeta, SessionEvent } from '../proto/generated'
+import type { Message, SessionEvent } from '../proto/generated'
 import type { Block } from './blocks.ts'
 import {
-  EVICT_BUFFER,
-  MAX_RESIDENT_MESSAGES,
+  DEFAULT_MESSAGE_WINDOW_SIZE,
+  DEFAULT_PAGE_SIZE,
   MAX_SERVER_PAGE_SIZE,
-  PAGE_SIZE,
-  TAIL_KEEP_MESSAGES,
   Transcript,
 } from './transcript.ts'
 import {
@@ -90,7 +88,9 @@ describe('Transcript: loading', () => {
       transcript.blocks.flatMap((block) => (block.kind === 'user' ? [block.opensTurn] : []))
     expect(dividers()).toEqual([false, true])
 
-    transcript.load(snapshot([userMessage('u1', 'a')], { more_before: true }))
+    transcript.load(
+      snapshot([userMessage('u1', 'a')], { more_before: true, start_seq: 1, total_messages: 2 }),
+    )
     transcript.flush(0)
     expect(dividers()).toEqual([true])
   })
@@ -452,10 +452,12 @@ describe('Transcript: reset and older pages', () => {
 
   it('puts an older page above and moves the first turn divider', () => {
     const { transcript } = setup()
-    transcript.load(snapshot([userMessage('u2', 'b')], { more_before: true }))
+    transcript.load(
+      snapshot([userMessage('u2', 'b')], { more_before: true, start_seq: 1, total_messages: 2 }),
+    )
     transcript.flush(0)
     expect(transcript.oldestMessageId).toBe('u2')
-    transcript.prepend([userMessage('u1', 'a')], false)
+    transcript.prependPage([userMessage('u1', 'a')], 0)
     transcript.flush(0)
     expect(transcript.oldestMessageId).toBe('u1')
     const opens = transcript.blocks.filter((block) => block.kind === 'user').map((block) => block.opensTurn)
@@ -494,364 +496,203 @@ describe('Transcript: session error', () => {
   })
 })
 
-describe('Transcript: sliding window and eviction', () => {
-  const meta = (seq: number, id: string): MessageLayoutMeta => ({
-    seq,
-    id,
-    role: 'user',
-    source_kind: 'human',
-    has_error: false,
-    parts: [
-      {
-        kind: 'text',
-        chars: 10,
-        lines: 1,
-        code_blocks: 0,
-        code_lines: 0,
-        tables: 0,
-        tool: null,
-        tool_lines: 0,
-        width: null,
-        height: null,
-      },
-    ],
+describe('Transcript: continuous sliding window and pagination', () => {
+  it('exports expected page and window constants', () => {
+    expect([DEFAULT_PAGE_SIZE, MAX_SERVER_PAGE_SIZE, DEFAULT_MESSAGE_WINDOW_SIZE]).toEqual([100, 1000, 100])
   })
 
-  it('exports expected sliding-window constants', () => {
-    expect([
-      PAGE_SIZE,
-      MAX_SERVER_PAGE_SIZE,
-      MAX_RESIDENT_MESSAGES,
-      TAIL_KEEP_MESSAGES,
-      EVICT_BUFFER,
-    ]).toEqual([500, 1000, 1000, 1000, 500])
-  })
-
-  it('populates 0..total_messages slots from layout_metas and messages, inserts ranges, and evicts outside window', () => {
+  it('derives pageSize and effectiveWindow from windowSize', () => {
     const { transcript } = setup()
-    const metas = [meta(0, 'm0'), meta(1, 'm1'), meta(2, 'm2')]
-    const msgs: Message[] = [userMessage('m3', 'three'), userMessage('m4', 'four')]
-    transcript.load(
-      snapshot(msgs, { more_before: true, total_messages: 5, start_seq: 3, layout_metas: metas }),
-    )
-    transcript.flush(0)
+    expect(transcript.pageSize).toBe(100)
+    expect(transcript.effectiveWindow).toBe(200)
+    expect(transcript.isUnlimited).toBe(false)
 
-    expect(transcript.totalCount).toBe(5)
-    expect(transcript.residentCount).toBe(2)
-    expect(transcript.slots.map((s) => s.kind)).toEqual([
-      'placeholder',
-      'placeholder',
-      'placeholder',
-      'materialized',
-      'materialized',
-    ])
+    transcript.setWindowSize(50)
+    expect(transcript.pageSize).toBe(50)
+    expect(transcript.effectiveWindow).toBe(100)
 
-    transcript.insertRange(1, 3, [userMessage('m1', 'one'), userMessage('m2', 'two')])
-    transcript.flush(0)
-    expect(transcript.residentCount).toBe(4)
-    expect(transcript.slots.map((s) => s.kind)).toEqual([
-      'placeholder',
-      'materialized',
-      'materialized',
-      'materialized',
-      'materialized',
-    ])
+    transcript.setWindowSize(200)
+    expect(transcript.pageSize).toBe(200)
+    expect(transcript.effectiveWindow).toBe(400)
 
-    const evicted = transcript.evictOutside(1, 2)
-    transcript.flush(0)
-    expect(evicted).toEqual(['m3', 'm4'])
-    expect(transcript.residentCount).toBe(2)
-    expect(transcript.slots.map((s) => s.kind)).toEqual([
-      'placeholder',
-      'materialized',
-      'materialized',
-      'placeholder',
-      'placeholder',
-    ])
-  })
+    transcript.setWindowSize(1500)
+    expect(transcript.pageSize).toBe(1000)
+    expect(transcript.effectiveWindow).toBe(3000)
 
-  it('enforces MAX_RESIDENT_MESSAGES when more than 1000 slots fall inside keep window', () => {
-    const { transcript } = setup()
-    const messages = Array.from({ length: 1200 }, (_, i) => userMessage(`m${i}`, `msg ${i}`))
-    transcript.load(snapshot(messages))
-    transcript.flush(0)
-    expect(transcript.residentCount).toBe(1200)
-
-    const evicted = transcript.evictOutside(0, 1199)
-    transcript.flush(0)
-    expect(evicted).toHaveLength(200)
-    expect(transcript.residentCount).toBe(MAX_RESIDENT_MESSAGES)
-    expect(transcript.slots[0]?.kind).toBe('placeholder')
-    expect(transcript.slots[1199]?.kind).toBe('placeholder')
-    expect(transcript.slots[600]?.kind).toBe('materialized')
-  })
-
-  it('evicts older than newest keepCount via evictBeforeTail', () => {
-    const { transcript } = setup()
-    const messages = Array.from({ length: 6 }, (_, i) => userMessage(`m${i}`, `msg ${i}`))
-    transcript.load(snapshot(messages))
-    transcript.flush(0)
-    const evicted = transcript.evictBeforeTail(2)
-    transcript.flush(0)
-    expect(evicted).toEqual(['m0', 'm1', 'm2', 'm3'])
-    expect(transcript.slots.map((s) => s.kind)).toEqual([
-      'placeholder',
-      'placeholder',
-      'placeholder',
-      'placeholder',
-      'materialized',
-      'materialized',
-    ])
-  })
-
-  it('supports unlimited window (0): skips eviction and chunks newestMissingRange up to 1000', () => {
-    const { transcript } = setup()
-    const metas = Array.from({ length: 2300 }, (_, i) => meta(i, `m${i}`))
-    const tail = Array.from({ length: 200 }, (_, i) => userMessage(`m${2300 + i}`, `msg ${2300 + i}`))
     transcript.setWindowSize(0)
     expect(transcript.isUnlimited).toBe(true)
-    expect(transcript.pageSize).toBe(MAX_SERVER_PAGE_SIZE)
-    expect(transcript.tailKeep).toBe(0)
-    transcript.load(
-      snapshot(tail, { more_before: true, total_messages: 2500, start_seq: 2300, layout_metas: metas }),
-    )
-    transcript.flush(0)
-
-    expect(transcript.hasPlaceholders()).toBe(true)
-    expect(transcript.newestMissingRange()).toEqual({ startSeq: 1300, endSeq: 2300 })
-    transcript.insertRange(
-      1300,
-      2300,
-      Array.from({ length: 1000 }, (_, i) => userMessage(`m${1300 + i}`, `msg ${1300 + i}`)),
-    )
-    expect(transcript.newestMissingRange()).toEqual({ startSeq: 300, endSeq: 1300 })
-    transcript.insertRange(
-      300,
-      1300,
-      Array.from({ length: 1000 }, (_, i) => userMessage(`m${300 + i}`, `msg ${300 + i}`)),
-    )
-    expect(transcript.newestMissingRange()).toEqual({ startSeq: 0, endSeq: 300 })
-    transcript.insertRange(
-      0,
-      300,
-      Array.from({ length: 300 }, (_, i) => userMessage(`m${i}`, `msg ${i}`)),
-    )
-    expect(transcript.hasPlaceholders()).toBe(false)
-    expect(transcript.newestMissingRange()).toBeUndefined()
-    expect(transcript.residentCount).toBe(2500)
-
-    expect(transcript.evictOutside(2400, 2499)).toEqual([])
-    expect(transcript.evictBeforeTail(100)).toEqual([])
-    expect(transcript.residentCount).toBe(2500)
-  })
-
-  it('respects custom positive window sizes for pageSize, evictBuffer, missingRangeAround, and eviction', () => {
-    const { transcript } = setup()
-    transcript.setWindowSize(50)
-    expect(transcript.isUnlimited).toBe(false)
-    expect(transcript.pageSize).toBe(50)
-    expect(transcript.evictBuffer).toBe(25)
-    expect(transcript.tailKeep).toBe(50)
-
-    transcript.setWindowSize(200)
     expect(transcript.pageSize).toBe(100)
-    expect(transcript.evictBuffer).toBe(100)
-    expect(transcript.tailKeep).toBe(200)
-    const metas200 = Array.from({ length: 400 }, (_, i) => meta(i, `m${i}`))
-    transcript.load(
-      snapshot([userMessage('m400', 'tail')], {
-        more_before: true,
-        total_messages: 401,
-        start_seq: 400,
-        layout_metas: metas200,
-      }),
-    )
-    expect(transcript.missingRangeAround(150, 155)).toEqual({ startSeq: 102, endSeq: 202 })
-
-    transcript.setWindowSize(3000)
-    expect(transcript.pageSize).toBe(1000)
-    expect(transcript.evictBuffer).toBe(1500)
-    expect(transcript.tailKeep).toBe(3000)
-    const msgs1500 = Array.from({ length: 1500 }, (_, i) => userMessage(`x${i}`, `msg ${i}`))
-    transcript.load(snapshot(msgs1500))
-    expect(transcript.evictOutside(0, 1499)).toEqual([])
-    expect(transcript.residentCount).toBe(1500)
-
-    transcript.setWindowSize(200)
-    const evicted = transcript.evictOutside(0, 1499)
-    expect(evicted).toHaveLength(1300)
-    expect(transcript.residentCount).toBe(200)
+    expect(transcript.effectiveWindow).toBe(0)
   })
 
-  it('reuses unchanged slot objects across streaming flushes', () => {
+  it('tracks loadedStart, loadedEnd, totalMessages, seqOf, hasOlder, and hasNewer', () => {
     const { transcript } = setup()
-    transcript.load(
-      snapshot([userMessage('u1', 'hi'), assistantMessage('a1', [textPart('start')])], {
-        info: info({ status: { state: 'busy' } }),
-      }),
-    )
-    transcript.flush(0)
-    const before = transcript.slots
-
-    transcript.apply({ type: 'delta', message_id: 'a1', index: 0, delta: { type: 'text', text: ' more' } }, 0)
-    transcript.flush(LATER)
-    const after = transcript.slots
-    expect(after[0]).toBe(before[0])
-    expect(after[1]).not.toBe(before[1])
-  })
-
-  it('upsertMessage materializes an evicted placeholder in place and preserves compaction marks', () => {
-    const { transcript } = setup()
-    transcript.load(
-      snapshot([
-        userMessage('m0', 'old'),
-        userMessage('c1', 'summary', { kind: 'compaction' }),
-        assistantMessage('m2', [textPart('reply')], { time_end: 1 }),
-        userMessage('m3', 'tail'),
-      ]),
-    )
-    transcript.flush(0)
-    transcript.evictBeforeTail(1)
-    transcript.flush(0)
-
-    expect(transcript.slots.map((slot) => slot.kind)).toEqual([
-      'placeholder',
-      'placeholder',
-      'placeholder',
-      'materialized',
-    ])
-
-    transcript.apply(
-      {
-        type: 'message',
-        message: assistantMessage('m2', [textPart('final')], { time_end: 2 }),
-      },
-      0,
-    )
-    transcript.flush(LATER)
-
-    expect(transcript.totalCount).toBe(4)
-    expect(transcript.residentCount).toBe(2)
-    expect(transcript.slots.map((slot) => ({ seq: slot.seq, id: slot.id, kind: slot.kind }))).toEqual([
-      { seq: 0, id: 'm0', kind: 'placeholder' },
-      { seq: 1, id: 'c1', kind: 'placeholder' },
-      { seq: 2, id: 'm2', kind: 'materialized' },
-      { seq: 3, id: 'm3', kind: 'materialized' },
-    ])
-    expect(transcript.slots[2]).toMatchObject({ kind: 'materialized', stale: false, lastCompaction: false })
-
-    transcript.apply(
-      { type: 'message', message: userMessage('c1', 'summary updated', { kind: 'compaction' }) },
-      0,
-    )
-    transcript.apply({ type: 'message', message: userMessage('m0', 'old updated') }, 0)
-    transcript.flush(LATER)
-
-    expect(transcript.totalCount).toBe(4)
-    expect(transcript.residentCount).toBe(4)
-    expect(transcript.slots[0]).toMatchObject({
-      kind: 'materialized',
-      seq: 0,
-      stale: true,
-      lastCompaction: false,
-    })
-    expect(transcript.slots[1]).toMatchObject({
-      kind: 'materialized',
-      seq: 1,
-      stale: false,
-      lastCompaction: true,
-    })
-    expect(transcript.slots[2]).toMatchObject({
-      kind: 'materialized',
-      seq: 2,
-      stale: false,
-      lastCompaction: false,
-    })
-    expect(transcript.blocks.filter((block) => block.kind === 'compaction')).toMatchObject([
-      { messageId: 'c1', last: true },
-    ])
-  })
-
-  it('spares in-progress streaming assistant messages in evictOutside and evictBeforeTail', () => {
-    const { transcript } = setup()
-    transcript.load(
-      snapshot([
-        userMessage('u0', 'prompt 0'),
-        assistantMessage('a1', [textPart('done')], { time_end: 1 }),
-        assistantMessage('a2', [textPart('streaming...')]),
-        userMessage('u3', 'prompt 3'),
-        userMessage('u4', 'prompt 4'),
-      ]),
-    )
-    transcript.flush(0)
-
-    const outsideEvicted = transcript.evictOutside(3, 4)
-    transcript.flush(0)
-    expect(outsideEvicted).toEqual(['u0', 'a1'])
-    expect(transcript.slots[2]).toMatchObject({ kind: 'materialized', id: 'a2' })
-
-    transcript.load(
-      snapshot([
-        assistantMessage('a0', [textPart('still streaming')]),
-        userMessage('u1', 'one'),
-        userMessage('u2', 'two'),
-        userMessage('u3', 'three'),
-      ]),
-    )
-    transcript.setWindowSize(2)
-    transcript.flush(0)
-
-    // a0 is streaming and farthest from the midpoint (1.5); excess eviction must skip it.
-    const excessEvicted = transcript.evictOutside(0, 3)
-    transcript.flush(0)
-    expect(excessEvicted).toEqual(['u3'])
-    expect(transcript.slots[0]).toMatchObject({ kind: 'materialized', id: 'a0' })
-
-    transcript.setWindowSize(10)
-    transcript.load(
-      snapshot([
-        userMessage('u0', 'zero'),
-        assistantMessage('a1', [textPart('still streaming')]),
-        userMessage('u2', 'two'),
-        userMessage('u3', 'three'),
-      ]),
-    )
-    transcript.flush(0)
-    const tailEvicted = transcript.evictBeforeTail(1)
-    transcript.flush(0)
-    expect(tailEvicted).toEqual(['u0', 'u2'])
-    expect(transcript.slots.map((slot) => slot.kind)).toEqual([
-      'placeholder',
-      'materialized',
-      'placeholder',
-      'materialized',
-    ])
-  })
-
-  it('removes a placeholder slot on removed event and reindexes subsequent slots', () => {
-    const { transcript } = setup()
-    const metas = [meta(0, 'm0'), meta(1, 'm1'), meta(2, 'm2')]
     const msgs: Message[] = [userMessage('m3', 'three'), userMessage('m4', 'four')]
+    transcript.load(snapshot(msgs, { more_before: true, total_messages: 5, start_seq: 3 }))
+    transcript.flush(0)
+
+    expect(transcript.loadedStart).toBe(3)
+    expect(transcript.loadedEnd).toBe(5)
+    expect(transcript.totalMessages).toBe(5)
+    expect(transcript.totalCount).toBe(5)
+    expect(transcript.residentCount).toBe(2)
+    expect(transcript.hasOlder).toBe(true)
+    expect(transcript.moreBefore).toBe(true)
+    expect(transcript.hasNewer).toBe(false)
+    expect(transcript.seqOf('m3')).toBe(3)
+    expect(transcript.seqOf('m4')).toBe(4)
+    expect(transcript.seqOf('missing')).toBeUndefined()
+  })
+
+  it('prependPage updates loadedStart and trims excess ended messages from tail', () => {
+    const { transcript } = setup()
+    transcript.setWindowSize(2) // pageSize=2, effectiveWindow=4
+    const tail = [userMessage('m4', 'four'), userMessage('m5', 'five')]
+    transcript.load(snapshot(tail, { more_before: true, start_seq: 4, total_messages: 6 }))
+    transcript.flush(0)
+
+    expect(transcript.prependPage([userMessage('m2', 'two'), userMessage('m3', 'three')], 2)).toEqual([])
+    expect(transcript.loadedStart).toBe(2)
+    expect(transcript.loadedEnd).toBe(6)
+    expect(transcript.hasNewer).toBe(false)
+
+    const evicted = transcript.prependPage([userMessage('m0', 'zero'), userMessage('m1', 'one')], 0)
+    expect(evicted).toEqual(['m5', 'm4'])
+    expect(transcript.loadedStart).toBe(0)
+    expect(transcript.loadedEnd).toBe(4)
+    expect(transcript.hasOlder).toBe(false)
+    expect(transcript.hasNewer).toBe(true)
+    expect(transcript.seqOf('m0')).toBe(0)
+    expect(transcript.seqOf('m3')).toBe(3)
+    expect(transcript.seqOf('m4')).toBeUndefined()
+  })
+
+  it('appendPage appends newer messages and trims excess ended messages from head', () => {
+    const { transcript } = setup()
+    transcript.setWindowSize(2) // effectiveWindow=4
+    transcript.replaceRange([userMessage('m0', 'zero'), userMessage('m1', 'one')], 0, 6)
+    transcript.flush(0)
+
+    expect(transcript.appendPage([userMessage('m2', 'two'), userMessage('m3', 'three')], 2)).toEqual({
+      evictedIds: [],
+      trimmedCount: 0,
+    })
+    expect(transcript.loadedStart).toBe(0)
+    expect(transcript.loadedEnd).toBe(4)
+
+    const res = transcript.appendPage([userMessage('m4', 'four'), userMessage('m5', 'five')], 4)
+    expect(res).toEqual({ evictedIds: ['m0', 'm1'], trimmedCount: 2 })
+    expect(transcript.loadedStart).toBe(2)
+    expect(transcript.loadedEnd).toBe(6)
+    expect(transcript.hasOlder).toBe(true)
+    expect(transcript.hasNewer).toBe(false)
+    expect(transcript.seqOf('m2')).toBe(2)
+    expect(transcript.seqOf('m5')).toBe(5)
+  })
+
+  it('exempts unended assistant messages from tail/head trimming and trimToTail', () => {
+    const { transcript } = setup()
+    transcript.setWindowSize(2) // effectiveWindow=4
     transcript.load(
-      snapshot(msgs, { more_before: true, total_messages: 5, start_seq: 3, layout_metas: metas }),
+      snapshot(
+        [
+          userMessage('m2', 'two'),
+          userMessage('m3', 'three'),
+          assistantMessage('a4', [textPart('streaming')]),
+        ],
+        { more_before: true, start_seq: 2, total_messages: 5 },
+      ),
     )
     transcript.flush(0)
 
+    const evictedTail = transcript.prependPage([userMessage('m0', 'zero'), userMessage('m1', 'one')], 0)
+    expect(evictedTail).toEqual([]) // a4 at tail is unended, stops tail eviction to preserve continuity
+    expect(transcript.residentCount).toBe(5)
+
+    transcript.replaceRange(
+      [assistantMessage('a0', [textPart('streaming')]), userMessage('m1', 'one'), userMessage('m2', 'two')],
+      0,
+      5,
+    )
+    expect(transcript.trimToTail(2)).toEqual([]) // a0 at head is unended
+    expect(transcript.residentCount).toBe(3)
+  })
+
+  it('trimToTail keeps newest page on detach and unlimited (0) never evicts', () => {
+    const { transcript } = setup()
+    transcript.setWindowSize(3)
+    const msgs = Array.from({ length: 6 }, (_, i) => userMessage(`m${i}`, `msg ${i}`))
+    transcript.load(snapshot(msgs))
+    expect(transcript.trimToTail(2)).toEqual(['m0', 'm1', 'm2', 'm3'])
+    expect(transcript.loadedStart).toBe(4)
+    expect(transcript.loadedEnd).toBe(6)
+    expect(transcript.seqOf('m4')).toBe(4)
+
+    transcript.setWindowSize(0)
+    const big = Array.from({ length: 250 }, (_, i) => userMessage(`x${i}`, `msg ${i}`))
+    transcript.load(snapshot(big))
+    expect(transcript.prependPage([userMessage('p0', 'prev')], 0)).toEqual([])
+    expect(transcript.trimToTail(50)).toEqual([])
+    expect(transcript.residentCount).toBe(251)
+  })
+
+  it('handles live message and removed events when at tail vs viewing older history', () => {
+    const { transcript } = setup()
+    transcript.replaceRange([userMessage('m1', 'one'), userMessage('m2', 'two')], 1, 5)
+    transcript.flush(0)
+
+    // Viewing older history (loadedEnd 3 < totalMessages 5): live message only bumps totalMessages.
+    transcript.apply({ type: 'message', message: userMessage('m5', 'five') }, 0)
+    transcript.flush(0)
+    expect(transcript.totalMessages).toBe(6)
+    expect(transcript.loadedEnd).toBe(3)
+    expect(transcript.seqOf('m5')).toBeUndefined()
+
+    // Removing a message outside window decrements totalMessages.
+    transcript.apply({ type: 'removed', message_id: 'm5' }, 0)
+    expect(transcript.totalMessages).toBe(5)
+
+    // Removing an in-window message removes it and reindexes subsequent seqs.
     transcript.apply({ type: 'removed', message_id: 'm1' }, 0)
     transcript.flush(0)
+    expect(transcript.totalMessages).toBe(4)
+    expect(transcript.loadedStart).toBe(1)
+    expect(transcript.loadedEnd).toBe(2)
+    expect(transcript.seqOf('m2')).toBe(1)
 
-    expect(transcript.totalCount).toBe(4)
-    expect(transcript.residentCount).toBe(2)
-    expect(transcript.slots.map((slot) => ({ seq: slot.seq, id: slot.id, kind: slot.kind }))).toEqual([
-      { seq: 0, id: 'm0', kind: 'placeholder' },
-      { seq: 1, id: 'm2', kind: 'placeholder' },
-      { seq: 2, id: 'm3', kind: 'materialized' },
-      { seq: 3, id: 'm4', kind: 'materialized' },
-    ])
-    const shiftedPlaceholder = transcript.slots[1]
-    expect(shiftedPlaceholder?.kind).toBe('placeholder')
-    if (shiftedPlaceholder?.kind === 'placeholder') {
-      expect(shiftedPlaceholder.meta.seq).toBe(1)
-    }
+    // Jump to tail, then live message appends into entries.
+    transcript.replaceRange([userMessage('m3', 'three')], 3, 4)
+    transcript.apply({ type: 'message', message: userMessage('m4', 'four') }, 0)
+    transcript.flush(0)
+    expect(transcript.totalMessages).toBe(5)
+    expect(transcript.loadedEnd).toBe(5)
+    expect(transcript.seqOf('m4')).toBe(4)
+  })
+
+  it('deduplicates repeated out-of-window message events and converges on appendPage end', () => {
+    const { transcript } = setup()
+    transcript.replaceRange([userMessage('m1', 'one'), userMessage('m2', 'two')], 1, 5)
+    transcript.flush(0)
+
+    // Out-of-window streaming assistant message emits twice: totalMessages should only +1.
+    transcript.apply({ type: 'message', message: assistantMessage('a5', [textPart('hi')]) }, 0)
+    transcript.apply(
+      { type: 'message', message: assistantMessage('a5', [textPart('hi there')], { time_end: 1 }) },
+      0,
+    )
+    transcript.flush(0)
+    expect(transcript.totalMessages).toBe(6)
+    expect(transcript.loadedEnd).toBe(3)
+    expect(transcript.hasNewer).toBe(true)
+
+    // Removing that out-of-window message decrements totalMessages accurately by 1.
+    transcript.apply({ type: 'removed', message_id: 'a5' }, 0)
+    expect(transcript.totalMessages).toBe(5)
+
+    // Empty appendPage or reachedEnd=true converges totalMessages to loadedEnd.
+    transcript.appendPage([userMessage('m3', 'three')], 3, true)
+    expect(transcript.loadedEnd).toBe(4)
+    expect(transcript.totalMessages).toBe(4)
+    expect(transcript.hasNewer).toBe(false)
   })
 })

@@ -552,6 +552,14 @@ function writeHeaders(name: string, map: Record<string, string>): void {
   gap: 12px;
 }
 
+.section-body :deep(.dialog-button) {
+  flex: none;
+}
+
+.section-body :deep(.dialog-button .face) {
+  white-space: nowrap;
+}
+
 .top-actions {
   display: flex;
   flex-wrap: wrap;
@@ -567,6 +575,7 @@ function writeHeaders(name: string, map: Record<string, string>): void {
 
 .add-panel-footer {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
   margin-top: 8px;
@@ -589,6 +598,7 @@ function writeHeaders(name: string, map: Record<string, string>): void {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
   padding: 10px 14px;
 }
@@ -596,7 +606,8 @@ function writeHeaders(name: string, map: Record<string, string>): void {
 .expand-btn {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   flex: 1;
   min-width: 0;
   text-align: left;
@@ -605,21 +616,26 @@ function writeHeaders(name: string, map: Record<string, string>): void {
 .head-right {
   display: flex;
   align-items: center;
+  flex: none;
   gap: 8px;
 }
 
 .card-id {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-family: var(--font-mono);
   font-size: var(--font-size);
   font-weight: 600;
 }
 
 .meta-pill {
+  flex: none;
   padding: 1px 7px;
   border-radius: 999px;
   background: var(--surface);
   color: var(--text-muted);
   font-size: var(--micro-font-size);
+  white-space: nowrap;
 }
 
 .card-body {
@@ -631,15 +647,20 @@ function writeHeaders(name: string, map: Record<string, string>): void {
 .paste-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
+  width: 100%;
 }
 
+.rename-row .text-input,
 .paste-row .text-input {
-  flex: 1;
+  flex: 1 1 160px;
+  min-width: 0;
 }
 
 .text-input {
   width: 100%;
+  min-width: 0;
   height: var(--field-height);
   padding: 0 12px;
   border: 0;
@@ -664,6 +685,7 @@ function writeHeaders(name: string, map: Record<string, string>): void {
   display: flex;
   align-items: center;
   justify-content: center;
+  flex: none;
   width: 30px;
   height: 30px;
   border-radius: var(--radius-small);

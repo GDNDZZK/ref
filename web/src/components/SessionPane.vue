@@ -25,8 +25,9 @@ const composer = useComposerStore().of(props.session.id)
 provide(chatSessionKey, props.session)
 
 const following = ref(true)
+const bottomSeq = ref(0)
+const chatView = useTemplateRef<InstanceType<typeof ChatView>>('chatView')
 const composerBox = useTemplateRef<InstanceType<typeof Composer>>('composerBox')
-
 onMounted(() => composerBox.value?.focus())
 
 defineExpose({ focusComposer: () => composerBox.value?.focus() })
@@ -62,18 +63,29 @@ watch(following, (isFollowing) => {
   if (!isFollowing) return
   clearAlert = setTimeout(() => (alerting.value = false), motion.standard)
 })
+
+function jumpToLatest(): void {
+  following.value = true
+  void chatView.value?.jumpToLatest()
+}
 </script>
 
 <template>
   <div class="pane" :data-pane="session.id">
     <div class="chat">
-      <ChatView v-model:following="following" :session="session" @error-out-of-sight="onErrorOutOfSight" />
+      <ChatView
+        ref="chatView"
+        v-model:following="following"
+        :session="session"
+        @error-out-of-sight="onErrorOutOfSight"
+        @bottom-seq="bottomSeq = $event"
+      />
       <p class="empty" :class="{ hidden: session.blocks.length > 0 }">{{ t('chat.empty') }}</p>
     </div>
     <div class="composer-area">
       <div class="column">
         <div class="jump" :class="{ shown: !following }">
-          <CircleButton :label="t('chat.jumpToLatest')" @click="following = true">
+          <CircleButton :label="t('chat.jumpToLatest')" @click="jumpToLatest">
             <AnimatedIcon name="arrow-down" :size="20" />
           </CircleButton>
           <span v-if="alerting" class="alert">
@@ -81,13 +93,17 @@ watch(following, (isFollowing) => {
             <span ref="alertBadge" class="alert-dot"><AlertBadge :size="12" /></span>
           </span>
         </div>
-        <StatusLine :session="session" />
+        <StatusLine
+          :session="session"
+          :current-seq="bottomSeq"
+          @jump-to-seq="(seq) => chatView?.jumpToMessage(seq)"
+        />
         <Composer
           ref="composerBox"
           :session="session"
           :composer="composer"
           :folded="!composerShown"
-          @submitted="following = true"
+          @submitted="jumpToLatest"
         />
       </div>
     </div>

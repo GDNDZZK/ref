@@ -76,10 +76,12 @@ const { t } = useI18n()
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
 }
 
 .label {
+  min-width: 0;
   color: var(--text);
   font-size: var(--font-size);
   font-weight: 500;
@@ -90,6 +92,14 @@ const { t } = useI18n()
   align-items: center;
   gap: 4px;
   flex: none;
+}
+
+.actions :deep(.text-button) {
+  flex: none;
+}
+
+.actions :deep(.text-button .face) {
+  white-space: nowrap;
 }
 
 .description {
@@ -114,5 +124,18 @@ const { t } = useI18n()
   margin: 4px 0 0;
   color: var(--danger-text);
   font-size: var(--small-font-size);
+}
+
+@media (max-width: 600px) {
+  .form-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .control {
+    width: 100%;
+    min-width: 0;
+  }
 }
 </style>

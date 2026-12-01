@@ -259,4 +259,26 @@ function addRow(): void {
 .footer {
   display: flex;
 }
+
+.footer :deep(.dialog-button) {
+  flex: none;
+}
+
+.footer :deep(.dialog-button .face) {
+  white-space: nowrap;
+}
+
+@media (max-width: 600px) {
+  .delay-row {
+    flex-wrap: wrap;
+  }
+
+  .pattern-input {
+    flex: 1 1 100%;
+  }
+
+  .seconds-cell {
+    flex: 1 1 100px;
+  }
+}
 </style>

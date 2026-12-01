@@ -353,6 +353,7 @@ function writeTri(path: readonly string[], state: TriState): void {
 
 .text-input {
   width: 100%;
+  min-width: 0;
   height: var(--field-height);
   padding: 0 12px;
   border: 0;

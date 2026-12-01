@@ -4,7 +4,8 @@
     "jumpToLatest": "回到最新",
     "thinking": "思考中",
     "thought": "已思考",
-    "loadOlder": "加载更早的消息"
+    "loadOlder": "加载更早的消息",
+    "loadNewer": "加载更新的消息"
   },
   "composer": {
     "placeholder": "给 ref 发消息",
@@ -415,7 +416,7 @@
       "backend": "后端连接",
       "switchBackend": "切换后端…",
       "messageWindow": "消息窗口",
-      "messageWindowHint": "0 表示不限制（全部加载）",
+      "messageWindowHint": "每次加载的条数；0 表示每次加载 100 条且不回收",
       "reset": "重置"
     },
     "backend": {
@@ -511,7 +512,12 @@
     "retrying": "{seconds} 秒后重试（第 {attempt} 次）：{error}",
     "retryNow": "点击立刻重试",
     "contextTitle": "上下文：{used} / {max} 词元（{percent}%）。建议在 {recommend} 压缩，{auto} 时自动压缩。",
-    "waitingQuestion": "等待你的回答"
+    "waitingQuestion": "等待你的回答",
+    "messagePosition": "当前消息位置（点击跳转）",
+    "jumpToMessage": "跳转到消息",
+    "jumpPlaceholder": "1 – {total}",
+    "jumpFirst": "首条 (1)",
+    "jumpLast": "末条 ({total})"
   },
   "question": {
     "custom": "输入自己的答案",

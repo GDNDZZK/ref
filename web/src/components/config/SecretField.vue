@@ -110,10 +110,12 @@ const envBadges = computed<EnvBadge[]>(() => {
   display: flex;
   align-items: center;
   width: 100%;
+  min-width: 0;
 }
 
 .input {
   width: 100%;
+  min-width: 0;
   height: var(--field-height);
   padding: 0 12px;
   border: 0;
@@ -147,6 +149,7 @@ const envBadges = computed<EnvBadge[]>(() => {
   border-radius: var(--radius-small);
   color: var(--text-muted);
   font-size: var(--small-font-size);
+  white-space: nowrap;
   transition:
     background-color var(--motion-quick) var(--motion-ease),
     color var(--motion-quick) var(--motion-ease);
@@ -166,6 +169,10 @@ const envBadges = computed<EnvBadge[]>(() => {
 .badge {
   display: inline-flex;
   align-items: center;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-family: var(--font-mono);
   font-size: var(--small-font-size);
 }
