@@ -1,6 +1,7 @@
 // Adapted from an early version of LightBlueCube/qutie
 import QtQuick
 import QtQuick.Controls.Basic as Basic
+import QtQuick.Dialogs
 import RefGui
 
 // Message input of one session. Enter sends, Shift+Enter inserts a line break. While a reply
@@ -546,6 +547,7 @@ Item {
 			onAgentClicked: Commands.run(CommandId.agents, "", composer.session.sessionId)
 			onModelClicked: Commands.run(CommandId.models, "", composer.session.sessionId)
 			onVariantClicked: Workspace.openDialog(DialogId.variants, {sessionId: composer.session.sessionId})
+			onAttachClicked: imagePicker.open()
 		}
 
 		SendButton {
@@ -596,6 +598,19 @@ Item {
 		onAccepted: index => {
 			popup.currentIndex = index
 			composer.acceptCompletion(false)
+			composer.focusInput()
+		}
+	}
+
+	FileDialog {
+		id: imagePicker
+		objectName: "composerImagePicker"
+		title: qsTr("Attach image")
+		fileMode: FileDialog.OpenFiles
+		nameFilters: [qsTr("Images (*.png *.jpg *.jpeg *.gif *.webp)")]
+		onAccepted: {
+			if (selectedFiles.length > 0)
+				composer.model.attachUrls(selectedFiles)
 			composer.focusInput()
 		}
 	}

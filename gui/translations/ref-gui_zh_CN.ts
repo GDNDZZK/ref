@@ -641,6 +641,14 @@
         <source>Select All</source>
         <translation>全选</translation>
     </message>
+    <message>
+        <source>Attach image</source>
+        <translation>添加图片</translation>
+    </message>
+    <message>
+        <source>Images (*.png *.jpg *.jpeg *.gif *.webp)</source>
+        <translation>图片 (*.png *.jpg *.jpeg *.gif *.webp)</translation>
+    </message>
 </context>
 <context>
     <name>ComposerTags</name>
@@ -678,6 +686,10 @@
         <location filename="../src/app/ComposerTags.qml" line="69"/>
         <source>Press Esc again to interrupt</source>
         <translation>再按一次 Esc 中断</translation>
+    </message>
+    <message>
+        <source>Attach image</source>
+        <translation>添加图片</translation>
     </message>
 </context>
 <context>

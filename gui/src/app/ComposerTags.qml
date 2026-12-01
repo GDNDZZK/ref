@@ -13,6 +13,7 @@ Item {
 	signal agentClicked()
 	signal modelClicked()
 	signal variantClicked()
+	signal attachClicked()
 
 	implicitHeight: 28
 	clip: true
@@ -82,7 +83,7 @@ Item {
 				iconName: "model"
 				label: tags.model.agentName === "" ? "" : tags.model.modelName
 				tip: tags.model.modelDescription === "" ? qsTr("Model") : qsTr("Model: %1").arg(tags.model.modelDescription)
-				widthLimit: Math.min(maxWidth, Math.max(96, Math.floor(tags.width - shellChip.implicitWidth - agentChip.implicitWidth - variantChip.implicitWidth - 3 * tags.chipGap)))
+				widthLimit: Math.min(maxWidth, Math.max(96, Math.floor(tags.width - shellChip.implicitWidth - agentChip.implicitWidth - variantChip.implicitWidth - attachButton.implicitWidth - 4 * tags.chipGap)))
 				onClicked: tags.modelClicked()
 			}
 
@@ -93,6 +94,43 @@ Item {
 				label: tags.model.variantAvailable ? (tags.model.variant === "" ? qsTr("default") : tags.model.variant) : ""
 				tip: qsTr("Variant")
 				onClicked: tags.variantClicked()
+			}
+
+			Rectangle {
+				id: attachButton
+				objectName: "composerAttachImageButton"
+				anchors.verticalCenter: parent.verticalCenter
+				implicitWidth: 28
+				implicitHeight: 28
+				radius: height / 2
+				color: attachHover.hovered ? Theme.surfaceHover : "transparent"
+
+				Behavior on color { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+
+				Icon {
+					anchors.centerIn: parent
+					name: "image"
+					size: 16
+					color: attachHover.hovered ? Theme.text : Theme.textMuted
+
+					Behavior on color { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+				}
+
+				HoverHandler {
+					id: attachHover
+					cursorShape: Qt.PointingHandCursor
+				}
+				TapHandler { onTapped: tags.attachClicked() }
+
+				PlainToolTip {
+					visible: attachHover.hovered
+					text: qsTr("Attach image")
+					delay: 600
+				}
+
+				Accessible.role: Accessible.Button
+				Accessible.name: qsTr("Attach image")
+				Accessible.onPressAction: tags.attachClicked()
 			}
 		}
 	}

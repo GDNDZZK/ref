@@ -84,7 +84,7 @@ function onClick(): void {
     aria-hidden="true"
     @click="onClick"
   >
-    <!-- 1. Sidebar (expand preview: divider glides right + soft '>' cue appears) -->
+    <!-- 1. Sidebar (expand preview: divider glides right + persistent '>' glides right) -->
     <svg
       v-if="name === 'sidebar'"
       :width="resolvedSize"
@@ -107,7 +107,7 @@ function onClick(): void {
       />
       <rect x="3" y="4" width="14" height="12" rx="2" />
       <path class="sidebar-divider-expand" d="M7 4v12" />
-      <path class="sidebar-cue-expand" d="M11 8.2l1.8 1.8-1.8 1.8" />
+      <path class="sidebar-cue-expand" d="M11 8l2 2-2 2" />
     </svg>
 
     <!-- 2. Sidebar-Close (collapse preview: wider open panel + '<' glides left) -->
@@ -633,17 +633,15 @@ function onClick(): void {
 
 .sidebar-cue-expand {
   stroke: var(--ai-accent);
-  opacity: calc(var(--hover) * 0.92);
-  transform: translateX(calc(var(--hover) * 1.4px));
+  transform: translateX(calc(var(--hover) * 1.1px));
   transition:
     transform 280ms var(--spring),
-    opacity var(--motion-standard) var(--motion-ease),
     stroke var(--motion-quick) var(--motion-ease);
 }
 
 .sidebar-cue-close {
   stroke: var(--ai-accent);
-  transform: translateX(calc(var(--hover) * -1.6px));
+  transform: translateX(calc(var(--hover) * -1.5px));
   transition:
     transform 280ms var(--spring),
     stroke var(--motion-quick) var(--motion-ease);

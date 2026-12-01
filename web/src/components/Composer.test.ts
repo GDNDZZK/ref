@@ -539,7 +539,18 @@ describe('Composer', () => {
       configurable: true,
     })
 
-    await wrapper.get('button.attach-button').trigger('click')
+    const tags = wrapper.get('.tags')
+    const attachButton = tags.get('button.attach-button')
+    const tagChildren = [...tags.element.children]
+    const lastPillSlot = tags.findAll('.pill-slot').at(-1)
+    expect(lastPillSlot).toBeDefined()
+    expect(tagChildren.indexOf(attachButton.element)).toBeGreaterThan(
+      tagChildren.indexOf(lastPillSlot!.element),
+    )
+    expect(attachButton.element.parentElement).toBe(tags.element)
+    expect(wrapper.find('.tag-row > button.attach-button').exists()).toBe(false)
+
+    await attachButton.trigger('click')
     expect(clickSpy).toHaveBeenCalledTimes(1)
 
     await fileInput.trigger('change')

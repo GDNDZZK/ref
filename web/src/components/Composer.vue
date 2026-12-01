@@ -22,7 +22,6 @@ import { motion } from '../theme/generated/motion.ts'
 import AttachmentStrip from './AttachmentStrip.vue'
 import CompletionPopup from './CompletionPopup.vue'
 import ComposerTags from './ComposerTags.vue'
-import Icon from './Icon.vue'
 import QueueStrip from './QueueStrip.vue'
 import SendButton from './SendButton.vue'
 import { Key } from '../keys.ts'
@@ -44,7 +43,7 @@ const SEND_BUTTON_SIZE = 32
 // `keyCode` of a key an input method is handling: deprecated, but some browsers give no other signal
 const IME_PROCESSING_KEY_CODE = 229
 
-const { t, te } = useI18n()
+const { t } = useI18n()
 const connection = useConnectionStore()
 const commands = useCommandsStore()
 const workspace = useWorkspaceStore()
@@ -76,9 +75,6 @@ const placeholder = computed(() => {
   if (draft.value.shell) return t('composer.placeholderShell')
   return props.session.busy ? t('composer.placeholderQueue') : t('composer.placeholder')
 })
-const attachImageLabel = computed(() =>
-  te('composer.attachImage') ? t('composer.attachImage') : 'Attach image',
-)
 
 function syncBackdropScroll(): void {
   if (backdrop.value && input.value) {
@@ -539,28 +535,18 @@ defineExpose({ focus: () => input.value?.focus() })
               @agent-clicked="openDialog('agents')"
               @model-clicked="openDialog('models')"
               @variant-clicked="dialogs.open({ kind: 'variants', sessionId: session.id })"
+              @attach-clicked="openFilePicker"
             />
             <span class="hint" :class="{ shown: interruptHint }">{{ t('composer.interruptHint') }}</span>
-            <div class="tag-actions">
-              <input
-                ref="fileInput"
-                type="file"
-                accept="image/*"
-                multiple
-                class="sr-only"
-                @change="onFilePick"
-              />
-              <button
-                type="button"
-                class="attach-button"
-                :aria-label="attachImageLabel"
-                :title="attachImageLabel"
-                @click="openFilePicker"
-              >
-                <Icon icon="image-16" />
-              </button>
-              <SendButton :busy="session.busy" :can-send="canSend" @click="onSendButton" />
-            </div>
+            <input
+              ref="fileInput"
+              type="file"
+              accept="image/*"
+              multiple
+              class="sr-only"
+              @change="onFilePick"
+            />
+            <SendButton class="send-button" :busy="session.busy" :can-send="canSend" @click="onSendButton" />
           </div>
           <div class="drop-veil" :class="{ shown: dragDepth > 0 }">{{ t('composer.dropFiles') }}</div>
         </div>
@@ -719,31 +705,8 @@ defineExpose({ focus: () => input.value?.focus() })
   min-width: 0;
 }
 
-.tag-actions {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 6px;
+.send-button {
   margin-left: auto;
-}
-
-.attach-button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
-  flex: none;
-  border-radius: 50%;
-  color: var(--text-muted);
-  transition:
-    background-color var(--motion-quick) var(--motion-ease),
-    color var(--motion-quick) var(--motion-ease);
-}
-
-.attach-button:hover {
-  background: var(--surface-hover);
-  color: var(--text);
 }
 
 .sr-only {

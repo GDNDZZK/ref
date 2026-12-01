@@ -307,8 +307,8 @@ CircleButton {
 	}
 
 	// 3. Sidebar / Sidebar-Close: HiDPI Canvas 1:1 reproduction of sidebar-20.svg & sidebar-close-20.svg.
-	// Collapsed ("sidebar") previews sliding right to expand; expanded ("sidebar-close") shows a wider panel
-	// + left chevron and previews sliding left to collapse.
+	// Collapsed ("sidebar") keeps a persistent '>' chevron sliding right on hover; expanded ("sidebar-close")
+	// shows a wider panel with a persistent '<' chevron sliding left on hover.
 	Component {
 		id: sidebarGlyph
 
@@ -415,7 +415,7 @@ CircleButton {
 					ctx.lineTo(dx, 16.0)
 					ctx.stroke()
 
-					// 4. Directional chevron cue: persistent '<' sliding left on sidebar-close; emerging '>' on sidebar hover.
+					// 4. Directional chevron cue: persistent '>' sliding right on sidebar; persistent '<' sliding left on sidebar-close.
 					if (sidebarRoot.isClose) {
 						const cx = 13.0 - 1.5 * hv
 						ctx.strokeStyle = iconButton.glyphRgba(sidebarRoot.accentColor, 1.0)
@@ -425,17 +425,13 @@ CircleButton {
 						ctx.lineTo(cx + 1.0, 12.0)
 						ctx.stroke()
 					} else {
-						const cueAlpha = iconButton.smoothstep(0.06, 0.72, hv) * 0.92
-						if (cueAlpha > 0.01) {
-							const cx = 11.8 + 1.4 * hv
-							ctx.strokeStyle = iconButton.glyphRgba(sidebarRoot.accentColor, cueAlpha)
-							ctx.lineWidth = Math.max(1.5, lw * 0.88)
-							ctx.beginPath()
-							ctx.moveTo(cx - 0.9, 8.2)
-							ctx.lineTo(cx + 0.9, 10.0)
-							ctx.lineTo(cx - 0.9, 11.8)
-							ctx.stroke()
-						}
+						const cx = 12.0 + 1.1 * hv
+						ctx.strokeStyle = iconButton.glyphRgba(sidebarRoot.accentColor, 1.0)
+						ctx.beginPath()
+						ctx.moveTo(cx - 1.0, 8.0)
+						ctx.lineTo(cx + 1.0, 10.0)
+						ctx.lineTo(cx - 1.0, 12.0)
+						ctx.stroke()
 					}
 				}
 			}

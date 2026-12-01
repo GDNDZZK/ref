@@ -7,10 +7,11 @@ import { useI18n } from 'vue-i18n'
 import type { ChatSession } from '../model/chatSession.ts'
 import { useConnectionStore } from '../stores/connection.ts'
 import { agentColor } from '../theme/agentColor.ts'
+import Icon from './Icon.vue'
 import TagPill from './TagPill.vue'
 
 const props = defineProps<{ session: ChatSession; shell: boolean }>()
-defineEmits<{ agentClicked: []; modelClicked: []; variantClicked: [] }>()
+defineEmits<{ agentClicked: []; modelClicked: []; variantClicked: []; attachClicked: [] }>()
 
 const { t } = useI18n()
 const connection = useConnectionStore()
@@ -64,6 +65,14 @@ const modelTooltip = computed(() => {
         @click="$emit('variantClicked')"
       />
     </template>
+    <button
+      type="button"
+      class="attach-button"
+      :aria-label="t('composer.attachImage')"
+      :title="t('composer.attachImage')"
+    >
+      <Icon icon="image-16" />
+    </button>
   </div>
 </template>
 
@@ -82,5 +91,24 @@ const modelTooltip = computed(() => {
 
 .tags::-webkit-scrollbar {
   display: none;
+}
+
+.attach-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--composer-chip-chip-height);
+  height: var(--composer-chip-chip-height);
+  flex: none;
+  border-radius: 50%;
+  color: var(--text-muted);
+  transition:
+    background-color var(--motion-quick) var(--motion-ease),
+    color var(--motion-quick) var(--motion-ease);
+}
+
+.attach-button:hover {
+  background: var(--surface-hover);
+  color: var(--text);
 }
 </style>
