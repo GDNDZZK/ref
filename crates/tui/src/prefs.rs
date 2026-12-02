@@ -307,8 +307,8 @@ mod tests {
     }
 
     #[test]
-    fn default_message_window_size_is_100() {
-        assert_eq!(TuiPrefs::default().resolved_message_window_size(), 100);
+    fn default_message_window_size_is_50() {
+        assert_eq!(TuiPrefs::default().resolved_message_window_size(), 50);
         let custom = TuiPrefs {
             message_window_size: Some(250),
             ..Default::default()

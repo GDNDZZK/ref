@@ -14,7 +14,7 @@ use crate::util::apply_delta;
 /// Default page size when fetching messages.
 pub const DEFAULT_PAGE_SIZE: usize = 100;
 /// Default resident message window size (`0` = unlimited / no eviction).
-pub const DEFAULT_MESSAGE_WINDOW_SIZE: usize = 100;
+pub const DEFAULT_MESSAGE_WINDOW_SIZE: usize = 50;
 const _: () =
     assert!(SessionView::page_size_for(DEFAULT_MESSAGE_WINDOW_SIZE) <= ref_proto::PAGE_MAX);
 /// Debounce before sending a viewport-driven `Request::Messages` range query.
@@ -148,6 +148,8 @@ pub struct SessionView {
     /// IDs of off-window `SessionEvent::Message` updates received while viewing older history,
     /// so repeated updates to the same streaming message only increment `total_messages` once.
     off_window_ids: HashSet<String>,
+    /// 0-based server sequence index of the last compaction message (`Role::User && Compaction`).
+    pub last_compaction_seq: Option<u64>,
 }
 
 impl SessionView {
@@ -179,6 +181,7 @@ impl SessionView {
             message_window_size: DEFAULT_MESSAGE_WINDOW_SIZE,
             compaction_stream: CompactionStreamState::default(),
             off_window_ids: HashSet::new(),
+            last_compaction_seq: None,
         }
     }
 
@@ -284,6 +287,10 @@ impl SessionView {
         }
     }
 
+    fn advance_last_compaction(&mut self, seq: u64) {
+        self.last_compaction_seq = Some(self.last_compaction_seq.map_or(seq, |prev| prev.max(seq)));
+    }
+
     pub fn load_snapshot(&mut self, snap: SessionSnapshot) {
         self.compaction_stream.clear();
         self.set_info(snap.info);
@@ -293,6 +300,7 @@ impl SessionView {
             snap.more_before,
             snap.total_messages,
             snap.start_seq,
+            snap.last_compaction_seq,
         );
         self.permissions = snap.pending_permissions;
         self.questions = snap.pending_questions;
@@ -306,6 +314,7 @@ impl SessionView {
         _more_before: bool,
         total_messages: u64,
         start_seq: u64,
+        last_compaction_seq: Option<u64>,
     ) {
         self.messages = msgs;
         self.loaded_start = start_seq;
@@ -319,6 +328,11 @@ impl SessionView {
         self.pending_jump_seq = None;
         self.history_gen += 1;
         self.off_window_ids.clear();
+        let scanned = scan_last_compaction(self.loaded_start, &self.messages);
+        self.last_compaction_seq = match (last_compaction_seq, scanned) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
         self.reindex();
         self.drop_matched_queued();
     }
@@ -340,6 +354,9 @@ impl SessionView {
         self.chat.last_total = 0;
         self.chat.new_below = false;
         self.chat.new_rows = 0;
+        if let Some(seq) = scan_last_compaction(self.loaded_start, &self.messages) {
+            self.advance_last_compaction(seq);
+        }
         self.reindex();
         self.drop_matched_queued();
     }
@@ -370,6 +387,9 @@ impl SessionView {
         let added = msgs.len();
         if added == 0 {
             return false;
+        }
+        if let Some(seq) = scan_last_compaction(start_seq, &msgs) {
+            self.advance_last_compaction(seq);
         }
         let mut new_msgs = msgs;
         new_msgs.append(&mut self.messages);
@@ -421,6 +441,9 @@ impl SessionView {
             return 0;
         }
         let added = msgs.len();
+        if let Some(seq) = scan_last_compaction(cur_end, &msgs) {
+            self.advance_last_compaction(seq);
+        }
         self.versions.extend((0..added).map(|_| next_version()));
         self.messages.extend(msgs);
         self.total_messages = self.total_messages.max(self.loaded_end());
@@ -551,15 +574,24 @@ impl SessionView {
                 {
                     self.compaction_stream.clear();
                 }
+                let compaction = is_compaction(&message);
                 if let Some(i) = self.find(&message.id) {
+                    let seq = self.loaded_start + i as u64;
                     self.messages[i] = message;
                     self.touch(i);
+                    if compaction {
+                        self.advance_last_compaction(seq);
+                    }
                 } else if self.loaded_end() == self.total_messages {
+                    let seq = self.loaded_end();
                     self.off_window_ids.remove(&message.id);
                     self.index.insert(message.id.clone(), self.messages.len());
                     self.messages.push(message);
                     self.versions.push(next_version());
                     self.total_messages += 1;
+                    if compaction {
+                        self.advance_last_compaction(seq);
+                    }
                     let eff = self.effective_window_size();
                     if self.chat.follow && eff > 0 && self.messages.len() > eff {
                         self.trim_to_tail(eff);
@@ -568,6 +600,9 @@ impl SessionView {
                     // Viewing older history: track new arrival count without breaking window contiguity.
                     if self.off_window_ids.insert(message.id) {
                         self.total_messages += 1;
+                        if compaction {
+                            self.advance_last_compaction(self.total_messages - 1);
+                        }
                     }
                     if !self.chat.follow {
                         self.chat.new_below = true;
@@ -611,6 +646,7 @@ impl SessionView {
             }
             SessionEvent::Removed { message_id } => {
                 if let Some(i) = self.find(&message_id) {
+                    let removed_seq = self.loaded_start + i as u64;
                     self.messages.remove(i);
                     self.versions.remove(i);
                     self.index.remove(&message_id);
@@ -620,6 +656,14 @@ impl SessionView {
                         }
                     }
                     self.total_messages = self.total_messages.saturating_sub(1);
+                    if let Some(comp_seq) = self.last_compaction_seq {
+                        if comp_seq == removed_seq {
+                            self.last_compaction_seq =
+                                scan_last_compaction(self.loaded_start, &self.messages);
+                        } else if comp_seq > removed_seq {
+                            self.last_compaction_seq = Some(comp_seq - 1);
+                        }
+                    }
                 } else {
                     self.off_window_ids.remove(&message_id);
                     self.total_messages =
@@ -632,8 +676,15 @@ impl SessionView {
                 total_messages,
                 start_seq,
                 layout_metas: _,
+                last_compaction_seq,
             } => {
-                self.set_window(messages, more_before, total_messages, start_seq);
+                self.set_window(
+                    messages,
+                    more_before,
+                    total_messages,
+                    start_seq,
+                    last_compaction_seq,
+                );
                 self.compaction_stream.clear();
             }
             SessionEvent::Permission { request } => {
@@ -784,6 +835,17 @@ pub fn message_live(m: &Message) -> bool {
     m.parts
         .iter()
         .any(|p| matches!(p, Part::Tool { state, .. } if !state.is_final()))
+}
+
+fn is_compaction(m: &Message) -> bool {
+    m.role == Role::User && m.source == MessageSource::Compaction
+}
+
+fn scan_last_compaction(loaded_start: u64, messages: &[Message]) -> Option<u64> {
+    messages
+        .iter()
+        .rposition(is_compaction)
+        .map(|i| loaded_start + i as u64)
 }
 
 #[cfg(test)]
@@ -938,6 +1000,7 @@ mod tests {
             total_messages: 0,
             start_seq: 0,
             layout_metas: vec![],
+            last_compaction_seq: None,
             pending_permissions: vec![],
             pending_questions: vec![],
             queued: vec![q2, q1],
@@ -965,12 +1028,12 @@ mod tests {
     fn page_size_and_effective_window_size_rules() {
         let mut v = SessionView::new(info(), true);
         assert_eq!(v.message_window_size, DEFAULT_MESSAGE_WINDOW_SIZE);
-        assert_eq!(v.page_size(), 100);
-        assert_eq!(v.effective_window_size(), 200);
-
-        v.set_message_window_size(50);
         assert_eq!(v.page_size(), 50);
         assert_eq!(v.effective_window_size(), 100);
+
+        v.set_message_window_size(80);
+        assert_eq!(v.page_size(), 80);
+        assert_eq!(v.effective_window_size(), 160);
 
         v.set_message_window_size(0);
         assert!(v.is_window_unlimited());
@@ -996,6 +1059,7 @@ mod tests {
             total_messages: 200,
             start_seq: 150,
             layout_metas: vec![],
+            last_compaction_seq: None,
             pending_permissions: vec![],
             pending_questions: vec![],
             queued: vec![],
@@ -1038,6 +1102,7 @@ mod tests {
             total_messages: 150,
             start_seq: 100,
             layout_metas: vec![],
+            last_compaction_seq: None,
             pending_permissions: vec![],
             pending_questions: vec![],
             queued: vec![],
@@ -1064,6 +1129,7 @@ mod tests {
             total_messages: 200,
             start_seq: 100,
             layout_metas: vec![],
+            last_compaction_seq: None,
             pending_permissions: vec![],
             pending_questions: vec![],
             queued: vec![],
@@ -1087,6 +1153,7 @@ mod tests {
             total_messages: 60,
             start_seq: 20,
             layout_metas: vec![],
+            last_compaction_seq: None,
             pending_permissions: vec![],
             pending_questions: vec![],
             queued: vec![],
@@ -1192,6 +1259,7 @@ mod tests {
             total_messages: 60,
             start_seq: 20,
             layout_metas: vec![],
+            last_compaction_seq: None,
             pending_permissions: vec![],
             pending_questions: vec![],
             queued: vec![],
@@ -1251,6 +1319,7 @@ mod tests {
             total_messages: 10,
             start_seq: 0,
             layout_metas: vec![],
+            last_compaction_seq: None,
         });
         assert!(v.off_window_ids.is_empty());
         assert_eq!(v.total_messages, 10);
@@ -1305,5 +1374,127 @@ mod tests {
         assert!(lv.find("live1").is_some());
         assert_eq!(lv.resident_count(), 5);
         assert_eq!(lv.loaded_start, 1);
+    }
+
+    fn compaction_msg(id: &str) -> Message {
+        let mut m = msg(id, Role::User);
+        m.source = MessageSource::Compaction;
+        m
+    }
+
+    #[test]
+    fn last_compaction_seq_tracks_server_fallback_window_and_off_window() {
+        let make = |range: std::ops::Range<usize>| -> Vec<Message> {
+            range.map(|i| msg(&format!("m{i}"), Role::User)).collect()
+        };
+        // 1. Server-provided last_compaction_seq before initial window is preserved across jump/prepend/trim.
+        let mut v = SessionView::new(info(), true).with_message_window_size(10);
+        v.load_snapshot(SessionSnapshot {
+            info: info(),
+            messages: make(50..60),
+            more_before: true,
+            total_messages: 60,
+            start_seq: 50,
+            layout_metas: vec![],
+            last_compaction_seq: Some(15),
+            pending_permissions: vec![],
+            pending_questions: vec![],
+            queued: vec![],
+        });
+        assert_eq!(v.last_compaction_seq, Some(15));
+        v.replace_range(make(0..10), 0);
+        assert_eq!(v.last_compaction_seq, Some(15));
+        v.trim_to_tail(5);
+        assert_eq!(v.last_compaction_seq, Some(15));
+
+        // 2. Old server (last_compaction_seq: None): window scan + monotonic advance on live/off-window Message.
+        let mut v = SessionView::new(info(), true).with_message_window_size(5); // eff = 10
+        let mut init = make(20..25);
+        init[2] = compaction_msg("c22");
+        v.load_snapshot(SessionSnapshot {
+            info: info(),
+            messages: init,
+            more_before: true,
+            total_messages: 30,
+            start_seq: 20,
+            layout_metas: vec![],
+            last_compaction_seq: None,
+            pending_permissions: vec![],
+            pending_questions: vec![],
+            queued: vec![],
+        });
+        assert_eq!(v.last_compaction_seq, Some(22));
+
+        // Off-window compaction Message arrives while viewing older history (loaded_end=25 < total=30).
+        v.apply(SessionEvent::Message {
+            message: compaction_msg("c30"),
+        });
+        assert_eq!(v.total_messages, 31);
+        assert_eq!(v.last_compaction_seq, Some(30));
+        // Duplicate update for same off-window id does not bump total_messages again.
+        v.apply(SessionEvent::Message {
+            message: compaction_msg("c30"),
+        });
+        assert_eq!(v.total_messages, 31);
+        assert_eq!(v.last_compaction_seq, Some(30));
+
+        // Prepending older pages that evict tail messages never clears last_compaction_seq.
+        assert!(v.prepend_page(make(15..20), 15)); // 10 resident <= eff 10
+        assert!(v.prepend_page(make(10..15), 10)); // 15 > eff 10 -> trims tail [20..25), evicting c22
+        assert!(v.find("c22").is_none());
+        assert_eq!(v.last_compaction_seq, Some(30));
+
+        // 3. Removed inside window shifts or falls back; Reset clears or replaces.
+        let mut r = SessionView::new(info(), true).with_message_window_size(5);
+        let mut msgs = make(10..16);
+        msgs[1] = compaction_msg("c11");
+        msgs[4] = compaction_msg("c14");
+        r.load_snapshot(SessionSnapshot {
+            info: info(),
+            messages: msgs,
+            more_before: true,
+            total_messages: 16,
+            start_seq: 10,
+            layout_metas: vec![],
+            last_compaction_seq: None,
+            pending_permissions: vec![],
+            pending_questions: vec![],
+            queued: vec![],
+        });
+        assert_eq!(r.last_compaction_seq, Some(14));
+        // Removing earlier message m12 (seq 12 < 14) shifts compaction seq down by 1.
+        r.apply(SessionEvent::Removed {
+            message_id: "m12".into(),
+        });
+        assert_eq!(r.last_compaction_seq, Some(13));
+        // Removing the compaction message itself falls back to earlier compaction c11 (seq 11).
+        r.apply(SessionEvent::Removed {
+            message_id: "c14".into(),
+        });
+        assert_eq!(r.last_compaction_seq, Some(11));
+        // Removing c11 leaves no compaction in window -> None.
+        r.apply(SessionEvent::Removed {
+            message_id: "c11".into(),
+        });
+        assert_eq!(r.last_compaction_seq, None);
+        // Reset from server updates last_compaction_seq directly (or scans if None).
+        r.apply(SessionEvent::Reset {
+            messages: make(0..4),
+            more_before: false,
+            total_messages: 4,
+            start_seq: 0,
+            layout_metas: vec![],
+            last_compaction_seq: Some(2),
+        });
+        assert_eq!(r.last_compaction_seq, Some(2));
+        r.apply(SessionEvent::Reset {
+            messages: make(0..4),
+            more_before: false,
+            total_messages: 4,
+            start_seq: 0,
+            layout_metas: vec![],
+            last_compaction_seq: None,
+        });
+        assert_eq!(r.last_compaction_seq, None);
     }
 }

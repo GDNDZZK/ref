@@ -573,6 +573,7 @@ fn a_question_is_shown_once_and_restored_from_a_snapshot() {
         total_messages: 0,
         start_seq: 0,
         layout_metas: vec![],
+        last_compaction_seq: None,
         pending_permissions: vec![],
         pending_questions: vec![request(vec![loop_bound(), checks()])],
         queued: vec![],
@@ -745,6 +746,7 @@ fn reconnect_after_drop(
         total_messages: 0,
         start_seq: 0,
         layout_metas: vec![],
+        last_compaction_seq: None,
         pending_permissions: vec![],
         pending_questions: pending,
         queued: vec![],
@@ -858,6 +860,7 @@ fn collapsed_question_tool_shows_answers_after_submit() {
             total_messages: 1,
             start_seq: 0,
             layout_metas: vec![],
+            last_compaction_seq: None,
         });
     let s = screen(&mut app);
     assert!(s.contains("▸ ✓ question"), "{s}");
@@ -877,6 +880,7 @@ fn collapsed_question_tool_shows_answers_after_submit() {
         total_messages: 1,
         start_seq: 0,
         layout_metas: vec![],
+        last_compaction_seq: None,
     });
     v.chat.invalidate();
     let s = screen(&mut app);

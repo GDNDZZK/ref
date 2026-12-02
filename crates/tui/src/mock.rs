@@ -1659,6 +1659,12 @@ impl Mock {
         );
     }
 
+    fn last_compaction_seq(messages: &[Message]) -> Option<u64> {
+        messages
+            .iter()
+            .rposition(|m| m.role == Role::User && m.source == MessageSource::Compaction)
+            .map(|i| i as u64)
+    }
     fn on_attach(&self, request_id: Option<u64>, sid: &str, foreground: bool, limit: Option<u32>) {
         // History-only session → load it live.
         self.revive_from_history(sid);
@@ -1674,6 +1680,7 @@ impl Mock {
                 }
                 let total = s.messages.len();
                 let start_seq = total.saturating_sub(limit);
+                let last_compaction_seq = Self::last_compaction_seq(&s.messages);
                 SessionSnapshot {
                     info: s.info.clone(),
                     messages: s.messages[start_seq..].to_vec(),
@@ -1681,6 +1688,7 @@ impl Mock {
                     total_messages: total as u64,
                     start_seq: start_seq as u64,
                     layout_metas: Vec::new(),
+                    last_compaction_seq,
                     pending_permissions: s.perms.clone(),
                     pending_questions: Vec::new(),
                     queued: s.queue.clone(),
@@ -1900,6 +1908,7 @@ impl Mock {
             return;
         };
         let total = messages.len() as u64;
+        let last_compaction_seq = Self::last_compaction_seq(&messages);
         self.emit(
             sid,
             SessionEvent::Reset {
@@ -1908,6 +1917,7 @@ impl Mock {
                 total_messages: total,
                 start_seq: 0,
                 layout_metas: Vec::new(),
+                last_compaction_seq,
             },
         );
         self.ok(request_id, json!({ "text": text }));

@@ -85,6 +85,7 @@ pub enum RangeKind {
     Jump {
         target_seq: Option<u64>,
         follow: bool,
+        retried: bool,
     },
 }
 
@@ -1966,29 +1967,77 @@ impl App {
                 return;
             }
         };
-        let Some(v) = self.views.get_mut(sid) else {
-            return;
+        let (total, page) = {
+            let Some(v) = self.views.get_mut(sid) else {
+                return;
+            };
+            if v.history_gen != generation {
+                return;
+            }
+            v.range_pending = None;
+            v.range_halted = false;
+            (v.total_messages, v.page_size() as u64)
         };
-        if v.history_gen != generation {
-            return;
-        }
-        v.range_pending = None;
-        v.range_halted = false;
         match kind {
             RangeKind::Prepend => {
-                v.prepend_page(msgs, actual_start as u64);
+                if let Some(v) = self.views.get_mut(sid) {
+                    v.prepend_page(msgs, actual_start as u64);
+                }
             }
             RangeKind::Append => {
-                v.append_page(msgs, actual_start as u64);
+                if let Some(v) = self.views.get_mut(sid) {
+                    v.append_page(msgs, actual_start as u64);
+                }
             }
-            RangeKind::Jump { target_seq, follow } => {
-                v.replace_range(msgs, actual_start as u64);
-                if follow {
-                    v.pending_jump_seq = None;
-                    v.chat.scroll_to_bottom(false);
-                } else if let Some(seq) = target_seq {
-                    v.pending_jump_seq = Some(seq);
-                    v.chat.follow = false;
+            RangeKind::Jump {
+                target_seq,
+                follow,
+                retried,
+            } => {
+                if !retried
+                    && let Some(t) = target_seq
+                    && (msgs.is_empty() || actual_start + msgs.len() <= t as usize)
+                    && actual_start < t as usize
+                {
+                    let start = t;
+                    let end = total.min(t.saturating_add(page));
+                    if start < end {
+                        if self.req(
+                            Request::Messages {
+                                session_id: sid.to_string(),
+                                before: None,
+                                start_seq: Some(start),
+                                end_seq: Some(end),
+                                limit: Some(page as u32),
+                            },
+                            Pending::MessagesRange {
+                                sid: sid.to_string(),
+                                generation,
+                                start_seq: start as usize,
+                                end_seq: end as usize,
+                                kind: RangeKind::Jump {
+                                    target_seq: Some(t),
+                                    follow,
+                                    retried: true,
+                                },
+                            },
+                        ) && let Some(v) = self.views.get_mut(sid)
+                            && v.history_gen == generation
+                        {
+                            v.range_pending = Some((generation, start as usize, end as usize));
+                        }
+                        return;
+                    }
+                }
+                if let Some(v) = self.views.get_mut(sid) {
+                    v.replace_range(msgs, actual_start as u64);
+                    if follow {
+                        v.pending_jump_seq = None;
+                        v.chat.scroll_to_bottom(false);
+                    } else if let Some(seq) = target_seq {
+                        v.pending_jump_seq = Some(seq);
+                        v.chat.follow = false;
+                    }
                 }
             }
         }
@@ -4694,6 +4743,7 @@ impl App {
                     kind: RangeKind::Jump {
                         target_seq: Some(target_seq),
                         follow,
+                        retried: false,
                     },
                 },
             )

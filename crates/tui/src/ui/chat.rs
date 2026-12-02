@@ -6,7 +6,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ref_proto::{AgentInfo, Message, MessageSource, ModelInfo, Role, SessionStatus};
+use ref_proto::{AgentInfo, Message, ModelInfo, SessionStatus};
 
 use super::message::{self, Ctx};
 use super::selection::{self, Selection};
@@ -408,12 +408,6 @@ impl ChatState {
     }
 }
 
-/// Index of the last compaction message: the model's context starts there.
-fn last_compaction(messages: &[Message]) -> Option<usize> {
-    messages
-        .iter()
-        .rposition(|m| m.role == Role::User && m.source == MessageSource::Compaction)
-}
 /// What the cache key of one message depends on besides its content.
 struct Slot {
     index: usize,
@@ -477,6 +471,7 @@ fn layout(view: &mut SessionView, env: &Env<'_>, w: usize, compact: bool) {
     let SessionView {
         messages,
         loaded_start,
+        last_compaction_seq,
         versions,
         chat,
         info,
@@ -488,10 +483,12 @@ fn layout(view: &mut SessionView, env: &Env<'_>, w: usize, compact: bool) {
     offsets.reserve(messages.len() + 1);
     let mut total = chat.head.len();
     let mut animating = false;
-    let last_comp = last_compaction(messages);
+    let last_comp_seq = *last_compaction_seq;
     chat.compact = compact;
     for (i, m) in messages.iter().enumerate() {
-        let stale = last_comp.is_some_and(|c| i < c);
+        let seq = *loaded_start + i as u64;
+        let stale = last_comp_seq.is_some_and(|c| seq < c);
+        let context_start = seq > 0 && last_comp_seq == Some(seq);
         let ver = versions.get(i).copied().unwrap_or(0);
         let id = m.id.as_str();
         // Only the tail of a busy session animates (stale unfinished messages render statically).
@@ -502,7 +499,7 @@ fn layout(view: &mut SessionView, env: &Env<'_>, w: usize, compact: bool) {
             version: ver,
             live,
             stale,
-            context_start: (*loaded_start > 0 || i > 0) && last_comp == Some(i),
+            context_start,
         };
         let key = cache_key(chat, env, id, &slot, w, compact);
         if !chat.cache(compact).get(id).is_some_and(|c| c.key == key) {
@@ -1423,6 +1420,7 @@ pub fn pill_hit(chat: &ChatState, x: u16, y: u16) -> bool {
 #[cfg(test)]
 mod scroll_tests {
     use super::*;
+    use ref_proto::{MessageSource, Role};
 
     const HEIGHT: u16 = 10;
 
@@ -1524,6 +1522,7 @@ mod scroll_tests {
             total_messages: 20,
             start_seq: 10,
             layout_metas: vec![],
+            last_compaction_seq: None,
             pending_permissions: vec![],
             pending_questions: vec![],
             queued: vec![],
@@ -1574,6 +1573,7 @@ mod scroll_tests {
                 total_messages: 20,
                 start_seq: 0,
                 layout_metas: vec![],
+                last_compaction_seq: None,
                 pending_permissions: vec![],
                 pending_questions: vec![],
                 queued: vec![],
@@ -1617,6 +1617,7 @@ mod scroll_tests {
                 total_messages: 6,
                 start_seq: 0,
                 layout_metas: vec![],
+                last_compaction_seq: None,
                 pending_permissions: vec![],
                 pending_questions: vec![],
                 queued: vec![],

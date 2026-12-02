@@ -275,6 +275,7 @@ pub fn test_app_with_requests(streaming: bool) -> (App, mpsc::UnboundedReceiver<
         total_messages: total,
         start_seq: 0,
         layout_metas: vec![],
+        last_compaction_seq: None,
         pending_permissions: vec![],
         pending_questions: vec![],
         queued: vec![],
@@ -491,6 +492,7 @@ fn split_view_snapshot() {
             total_messages: total,
             start_seq: 0,
             layout_metas: vec![],
+            last_compaction_seq: None,
             pending_permissions: vec![],
             pending_questions: vec![],
             queued: vec![],
@@ -1215,6 +1217,7 @@ fn long_transcript_render_perf() {
             total_messages: total,
             start_seq: 0,
             layout_metas: vec![],
+            last_compaction_seq: None,
         });
     }
     let total = app.views[TEST_SESSION].messages.len();
@@ -1469,6 +1472,7 @@ fn reattach_failure_of_empty_session_deselects_without_creating() {
             total_messages: 0,
             start_seq: 0,
             layout_metas: vec![],
+            last_compaction_seq: None,
         });
     app.on_net(crate::net::NetEvent::Disconnected(
         "connection closed".into(),
@@ -2647,6 +2651,7 @@ fn running_tool_spinner_animates_in_tiles() {
         total_messages: total,
         start_seq: 0,
         layout_metas: vec![],
+        last_compaction_seq: None,
         pending_permissions: vec![],
         pending_questions: vec![],
         queued: vec![],
@@ -2691,6 +2696,7 @@ fn split_tile_shows_queue_and_expands_tools() {
         total_messages: total,
         start_seq: 0,
         layout_metas: vec![],
+        last_compaction_seq: None,
         pending_permissions: vec![],
         pending_questions: vec![],
         queued,
@@ -2751,6 +2757,7 @@ fn split_view_expand_collapse_releases_hold_in_busy_tile() {
         total_messages: total,
         start_seq: 0,
         layout_metas: vec![],
+        last_compaction_seq: None,
         pending_permissions: vec![],
         pending_questions: vec![],
         queued: vec![],
@@ -2862,6 +2869,7 @@ fn exit_screen_text() {
             total_messages: 0,
             start_seq: 0,
             layout_metas: vec![],
+            last_compaction_seq: None,
         });
     let t = strip_ansi(&app.epilogue().unwrap());
     assert!(t.contains("█▀▀▄") && !t.contains("Continue") && !t.contains("Session"));
@@ -2951,6 +2959,7 @@ fn todo_rendering_everywhere() {
         total_messages: total,
         start_seq: 0,
         layout_metas: vec![],
+        last_compaction_seq: None,
         pending_permissions: vec![],
         pending_questions: vec![],
         queued: vec![],
@@ -3405,6 +3414,7 @@ fn compacted_app() -> App {
         total_messages: total,
         start_seq: 0,
         layout_metas: vec![],
+        last_compaction_seq: None,
         pending_permissions: vec![],
         pending_questions: vec![],
         queued: vec![],
@@ -3572,6 +3582,7 @@ fn transcript_starting_with_a_compaction_has_no_older_messages_hint() {
         total_messages: 1,
         start_seq: 0,
         layout_metas: vec![],
+        last_compaction_seq: None,
         pending_permissions: vec![],
         pending_questions: vec![],
         queued: vec![],
@@ -3599,6 +3610,7 @@ fn compaction_divider_in_split_tile() {
         total_messages: total,
         start_seq: 0,
         layout_metas: vec![],
+        last_compaction_seq: None,
         pending_permissions: vec![],
         pending_questions: vec![],
         queued: vec![],
@@ -3710,6 +3722,7 @@ fn watch_app() -> App {
             total_messages: total,
             start_seq: 0,
             layout_metas: vec![],
+            last_compaction_seq: None,
             pending_permissions: vec![],
             pending_questions: vec![],
             queued: vec![],
@@ -4182,6 +4195,7 @@ fn current_session_stays_foreground_in_split_view() {
         total_messages: 0,
         start_seq: 0,
         layout_metas: vec![],
+        last_compaction_seq: None,
         pending_permissions: vec![],
         pending_questions: vec![],
         queued: vec![],
@@ -4573,6 +4587,7 @@ fn history_app_with_count(
             total_messages: total,
             start_seq: old_count as u64,
             layout_metas: vec![],
+            last_compaction_seq: None,
             pending_permissions: vec![],
             pending_questions: vec![],
             queued: vec![],
@@ -4628,10 +4643,10 @@ fn history_range_is_requested_once_when_scrolled_to_top() {
         "at the bottom nothing is requested"
     );
 
-    // Scrolled to the top: the older range [0, 80) is requested once.
+    // Scrolled to the top: the older range [30, 80) is requested once.
     scroll_to_top_and_load_older(&mut app);
     let (_, start_seq, end_seq) = range_request(&app).expect("range requested");
-    assert_eq!((start_seq, end_seq), (0, 80));
+    assert_eq!((start_seq, end_seq), (30, 80));
     app.load_older();
     assert_eq!(
         app.pending
@@ -4648,34 +4663,34 @@ fn history_range_prepends_page_and_preserves_anchor() {
     let sid = TEST_SESSION;
     scroll_to_top_and_load_older(&mut app);
     let (id, start_seq, end_seq) = range_request(&app).expect("range requested");
-    assert_eq!((start_seq, end_seq), (500, 600));
+    assert_eq!((start_seq, end_seq), (550, 600));
 
     respond_to_range(
         &mut app,
         id,
         json!({
-            "messages": old[500..600].to_vec(),
+            "messages": old[550..600].to_vec(),
             "more_before": true,
-            "start_seq": 500,
+            "start_seq": 550,
             "end_seq": 600,
         }),
     );
-    assert_eq!(app.views[sid].loaded_start, 500);
-    assert_eq!(app.views[sid].resident_count(), 140);
-    assert_eq!(app.views[sid].messages[0].id, "hu250");
+    assert_eq!(app.views[sid].loaded_start, 550);
+    assert_eq!(app.views[sid].resident_count(), 90);
+    assert_eq!(app.views[sid].messages[0].id, "hu275");
 
     // First render after prepend keeps the reading anchor near the old top (seq 600).
     let (_, anchored) = render(&mut app, 100, 30);
     assert!(anchored.contains("h question 300"), "{anchored}");
 
-    // Scrolling to the new top then renders seq 500.
+    // Scrolling to the new top then renders seq 550.
     app.views
         .get_mut(sid)
         .unwrap()
         .chat
         .scroll_by(-1_000_000, false);
     let (_, s) = render(&mut app, 100, 30);
-    assert!(s.contains("h question 250"), "{s}");
+    assert!(s.contains("h question 275"), "{s}");
 }
 
 #[test]
@@ -4694,6 +4709,7 @@ fn history_range_answered_after_a_reset_is_dropped() {
         total_messages: total,
         start_seq: 0,
         layout_metas: vec![],
+        last_compaction_seq: None,
     });
     respond_to_range(
         &mut app,
@@ -4861,6 +4877,7 @@ fn long_session_app(pairs: usize) -> App {
             total_messages: total,
             start_seq: 0,
             layout_metas: vec![],
+            last_compaction_seq: None,
         });
     app
 }
@@ -6229,6 +6246,7 @@ fn tiny_terminal_bounds_safety_across_all_views_and_overlays() {
             total_messages: total,
             start_seq: 0,
             layout_metas: vec![],
+            last_compaction_seq: None,
             pending_permissions: vec![],
             pending_questions: vec![],
             queued: vec![],
@@ -6313,6 +6331,7 @@ fn split_view_border_priority_root_color_and_closed_history_root() {
             total_messages: 0,
             start_seq: 0,
             layout_metas: vec![],
+            last_compaction_seq: None,
             pending_permissions: vec![],
             pending_questions: vec![],
             queued: vec![],
@@ -6369,6 +6388,7 @@ fn focused_tile_mouse_click_and_tile_slash_and_shell_commands() {
         total_messages: total,
         start_seq: 0,
         layout_metas: vec![],
+        last_compaction_seq: None,
         pending_permissions: vec![],
         pending_questions: vec![],
         queued: vec![],
@@ -7085,6 +7105,7 @@ fn watch_mode_autocomplete_and_shell_mode() {
             total_messages: total,
             start_seq: 0,
             layout_metas: vec![],
+            last_compaction_seq: None,
             pending_permissions: vec![],
             pending_questions: vec![],
             queued: vec![],
@@ -8385,7 +8406,7 @@ fn window_command_sets_resets_and_preserves_backend_prefs() {
         app.toasts
             .items
             .iter()
-            .any(|t| t.text.contains("Message window: 100"))
+            .any(|t| t.text.contains("Message window: 50"))
     );
 
     app.run_command("window", "120");
@@ -9250,6 +9271,176 @@ fn jump_command_in_window_zero_requests_and_out_of_window_fetches_range() {
 }
 
 #[test]
+fn jump_to_message_retries_from_target_seq_on_byte_truncation() {
+    use crate::app::{Pending, RangeKind};
+
+    let (mut app, mut rx) = test_app_with_requests(false);
+    let sid = TEST_SESSION;
+    let all = long_transcript("h", 150); // 300 messages
+    let (old, newest) = all.split_at(240);
+    let inf = app.views[sid].info.clone();
+    app.views
+        .get_mut(sid)
+        .unwrap()
+        .load_snapshot(SessionSnapshot {
+            info: inf,
+            messages: newest.to_vec(),
+            more_before: true,
+            total_messages: 300,
+            start_seq: 240,
+            layout_metas: vec![],
+            last_compaction_seq: None,
+            pending_permissions: vec![],
+            pending_questions: vec![],
+            queued: vec![],
+        });
+    let _ = drain_requests(&mut rx);
+    assert_eq!(app.views[sid].page_size(), 50);
+
+    // 1. Out-of-window jump to 101 (target_seq = 100) requests [75..125).
+    app.run_command("jump", "101");
+    let (id1, s1, e1) = range_request(&app).expect("initial jump request");
+    assert_eq!((s1, e1), (75, 125));
+    let _ = drain_requests(&mut rx);
+
+    // Server hits PAGE_BYTES (1 MiB) at seq 90 before reaching target_seq=100.
+    respond_to_range(
+        &mut app,
+        id1,
+        json!({
+            "messages": old[75..90].to_vec(),
+            "more_before": true,
+            "start_seq": 75,
+            "end_seq": 90,
+        }),
+    );
+
+    // Incomplete page is NOT landed; automatically retries from start_seq=100, end_seq=150.
+    assert_eq!(app.views[sid].loaded_start, 240);
+    assert_eq!(app.views[sid].resident_count(), 60);
+    let (id2, s2, e2) = range_request(&app).expect("retry request from target_seq");
+    assert_eq!((s2, e2), (100, 150));
+    assert!(matches!(
+        app.pending.get(&id2),
+        Some(Pending::MessagesRange {
+            kind: RangeKind::Jump {
+                target_seq: Some(100),
+                follow: false,
+                retried: true,
+            },
+            ..
+        })
+    ));
+    let retry_frames = drain_requests(&mut rx);
+    assert!(retry_frames.iter().any(|f| matches!(
+        &f.req,
+        Request::Messages {
+            session_id,
+            before: None,
+            start_seq: Some(100),
+            end_seq: Some(150),
+            limit: Some(50),
+        } if session_id == sid
+    )));
+
+    // Retry response lands [100..120) and renders the target message (seq 100 = pair 50).
+    respond_to_range(
+        &mut app,
+        id2,
+        json!({
+            "messages": old[100..120].to_vec(),
+            "more_before": true,
+            "start_seq": 100,
+            "end_seq": 120,
+        }),
+    );
+    assert!(range_request(&app).is_none());
+    assert_eq!(app.views[sid].loaded_start, 100);
+    assert_eq!(app.views[sid].resident_count(), 20);
+    let (_, scr) = render(&mut app, 100, 30);
+    assert!(scr.contains("h question 50"), "{scr}");
+
+    // 2. Empty truncated response before target_seq retries once, and `retried: true` prevents looping.
+    app.run_command("jump", "51"); // target_seq = 50 -> [25..75)
+    let (id3, s3, e3) = range_request(&app).expect("jump 51 request");
+    assert_eq!((s3, e3), (25, 75));
+    let _ = drain_requests(&mut rx);
+    respond_to_range(
+        &mut app,
+        id3,
+        json!({
+            "messages": Vec::<Message>::new(),
+            "more_before": true,
+            "start_seq": 25,
+            "end_seq": 25,
+        }),
+    );
+    let (id4, s4, e4) = range_request(&app).expect("retry after empty truncated response");
+    assert_eq!((s4, e4), (50, 100));
+    let _ = drain_requests(&mut rx);
+    // Even if the retry returns empty, retried=true prevents a second retry loop.
+    respond_to_range(
+        &mut app,
+        id4,
+        json!({
+            "messages": Vec::<Message>::new(),
+            "more_before": true,
+            "start_seq": 50,
+            "end_seq": 50,
+        }),
+    );
+    assert!(range_request(&app).is_none());
+    assert!(drain_requests(&mut rx).is_empty());
+
+    // 3. `follow: true` (`/jump last`) is preserved across byte-truncation retry.
+    app.views
+        .get_mut(sid)
+        .unwrap()
+        .replace_range(old[100..120].to_vec(), 100);
+    assert!(app.views[sid].has_newer());
+    app.run_command("jump", "last"); // target_seq = 299, follow = true -> [250..300)
+    let (id5, s5, e5) = range_request(&app).expect("/jump last request");
+    assert_eq!((s5, e5), (250, 300));
+    let _ = drain_requests(&mut rx);
+    respond_to_range(
+        &mut app,
+        id5,
+        json!({
+            "messages": newest[10..30].to_vec(), // [250..270) stops before 299
+            "more_before": true,
+            "start_seq": 250,
+            "end_seq": 270,
+        }),
+    );
+    let (id6, s6, e6) = range_request(&app).expect("/jump last retry from 299");
+    assert_eq!((s6, e6), (299, 300));
+    assert!(matches!(
+        app.pending.get(&id6),
+        Some(Pending::MessagesRange {
+            kind: RangeKind::Jump {
+                target_seq: Some(299),
+                follow: true,
+                retried: true,
+            },
+            ..
+        })
+    ));
+    respond_to_range(
+        &mut app,
+        id6,
+        json!({
+            "messages": vec![newest[59].clone()],
+            "more_before": true,
+            "start_seq": 299,
+            "end_seq": 300,
+        }),
+    );
+    let _ = render(&mut app, 100, 30);
+    assert!(app.views[sid].chat.follow);
+    assert!(!app.views[sid].has_newer());
+}
+
+#[test]
 fn scrollbar_mouse_drag_shows_bubble_and_jumps_on_release() {
     use crossterm::event::{MouseButton, MouseEventKind};
     let (mut app, ..) = history_app_with_count(100, 20); // 200 old + 40 newest = 240
@@ -9392,6 +9583,7 @@ fn unified_session_label_across_surfaces_without_subtitles() {
             total_messages: 0,
             start_seq: 0,
             layout_metas: vec![],
+            last_compaction_seq: None,
         });
     let mut cur = app.views[TEST_SESSION].info.clone();
     cur.title = "Unified Task Title".into();
@@ -9567,4 +9759,173 @@ fn peername_command_and_peers_name_alias() {
         Request::PeerCommand { session_id, command, args }
             if session_id == TEST_SESSION && command == "peers-name" && args == "beta-agent"
     )));
+}
+
+#[test]
+fn server_last_compaction_seq_dims_older_messages_after_jump() {
+    let mut app = test_app(false);
+    let mut all = long_transcript("p", 30); // 60 messages
+    all[0] = msg(
+        "old0",
+        Role::User,
+        MessageSource::Human,
+        ts(10, 0, 0),
+        "Zebra old prompt",
+    );
+    all[40] = msg(
+        "c40",
+        Role::User,
+        MessageSource::Compaction,
+        ts(10, 5, 0),
+        "Compaction summary",
+    );
+    all[58] = msg(
+        "new58",
+        Role::User,
+        MessageSource::Human,
+        ts(10, 8, 0),
+        "Alpha new prompt",
+    );
+    let total = all.len() as u64;
+    let inf = app.views[TEST_SESSION].info.clone();
+    {
+        let v = app.views.get_mut(TEST_SESSION).unwrap();
+        v.load_snapshot(SessionSnapshot {
+            info: inf,
+            messages: all[50..].to_vec(),
+            more_before: true,
+            total_messages: total,
+            start_seq: 50,
+            layout_metas: vec![],
+            last_compaction_seq: Some(40),
+            pending_permissions: vec![],
+            pending_questions: vec![],
+            queued: vec![],
+        });
+        assert_eq!(v.last_compaction_seq, Some(40));
+    }
+    // Newest window renders normally (not dimmed).
+    let (term, s) = render(&mut app, 100, 40);
+    let new_row = s
+        .lines()
+        .position(|l| l.contains("Alpha new prompt"))
+        .unwrap();
+    let new_fg = term.backend().buffer()[(
+        find_col(&term, new_row as u16, "A").unwrap(),
+        new_row as u16,
+    )]
+        .fg;
+    assert_eq!(
+        new_fg,
+        crate::ui::theme::TEXT,
+        "post-compaction prompt normal"
+    );
+
+    // Jump to [0..4) where the compaction message (seq 40) is outside the window.
+    {
+        let v = app.views.get_mut(TEST_SESSION).unwrap();
+        v.replace_range(all[0..4].to_vec(), 0);
+        v.pending_jump_seq = Some(0);
+        assert_eq!(v.last_compaction_seq, Some(40));
+    }
+    let (term, s) = render(&mut app, 100, 40);
+    let old_row = s
+        .lines()
+        .position(|l| l.contains("Zebra old prompt"))
+        .unwrap();
+    let old_fg = term.backend().buffer()[(
+        find_col(&term, old_row as u16, "Z").unwrap(),
+        old_row as u16,
+    )]
+        .fg;
+    assert_ne!(
+        old_fg,
+        crate::ui::theme::TEXT,
+        "pre-compaction prompt dimmed after jump"
+    );
+}
+
+#[test]
+fn legacy_server_retains_compaction_dimming_after_tail_eviction() {
+    let mut app = test_app(false);
+    app.message_window_size = 4; // effective_window_size = 8
+    let mut all = long_transcript("p", 6); // 12 messages: 0..12
+    all[2] = msg(
+        "old2",
+        Role::User,
+        MessageSource::Human,
+        ts(10, 1, 0),
+        "Zebra ancient prompt",
+    );
+    all[10] = msg(
+        "c10",
+        Role::User,
+        MessageSource::Compaction,
+        ts(10, 5, 0),
+        "Compaction summary",
+    );
+    all[11] = msg(
+        "new11",
+        Role::User,
+        MessageSource::Human,
+        ts(10, 6, 0),
+        "Newest prompt",
+    );
+    let inf = app.views[TEST_SESSION].info.clone();
+    {
+        let v = app.views.get_mut(TEST_SESSION).unwrap();
+        v.set_message_window_size(4);
+        // Old server sends last_compaction_seq: None before compaction happens.
+        v.load_snapshot(SessionSnapshot {
+            info: inf,
+            messages: all[6..10].to_vec(),
+            more_before: true,
+            total_messages: 10,
+            start_seq: 6,
+            layout_metas: vec![],
+            last_compaction_seq: None,
+            pending_permissions: vec![],
+            pending_questions: vec![],
+            queued: vec![],
+        });
+        assert_eq!(v.last_compaction_seq, None);
+    }
+    render(&mut app, 100, 40);
+
+    // Live compaction + follow-up arrive via SessionEvent::Message.
+    {
+        let v = app.views.get_mut(TEST_SESSION).unwrap();
+        v.apply(SessionEvent::Message {
+            message: all[10].clone(),
+        });
+        v.apply(SessionEvent::Message {
+            message: all[11].clone(),
+        });
+        assert_eq!(v.last_compaction_seq, Some(10));
+        // Prepend older page [2..6) -> 10 > eff(8), trims [10..12) from tail, evicting c10.
+        assert!(v.prepend_page(all[2..6].to_vec(), 2));
+        assert!(
+            v.find("c10").is_none(),
+            "compaction message evicted from tail"
+        );
+        assert_eq!(v.loaded_start, 2);
+        assert_eq!(v.loaded_end(), 10);
+        assert_eq!(v.last_compaction_seq, Some(10));
+        v.chat.scroll_to_offset(0);
+    }
+    let (term, s) = render(&mut app, 100, 40);
+    let old_row = s
+        .lines()
+        .position(|l| l.contains("Zebra ancient prompt"))
+        .unwrap();
+    let old_fg = term.backend().buffer()[(
+        find_col(&term, old_row as u16, "Z").unwrap(),
+        old_row as u16,
+    )]
+        .fg;
+    assert_ne!(
+        old_fg,
+        crate::ui::theme::TEXT,
+        "older messages stay dimmed after compaction eviction"
+    );
 }
