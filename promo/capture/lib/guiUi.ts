@@ -191,6 +191,8 @@ export async function withGuiUi(lang: Lang, body: (ui: GuiUi) => Promise<void>):
   const session = new GuiSession({ ...WINDOW, lang, theme: 'dark' }, backend, isolated)
   try {
     await session.waitForWindow()
+    await session.waitForText('Fix parser panic')
+    if (!(await session.hasText(MODEL_TAG))) await session.key('Ctrl+Shift+N')
     await session.waitForText(MODEL_TAG) // the prompt box shows the model once the session is attached
     await body(new GuiUi(session, lang))
   } finally {

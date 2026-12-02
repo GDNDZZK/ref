@@ -137,13 +137,11 @@
   },
   "gui-edit-diff": {
     "width": 2560,
-    "height": 1600,
-    "sessionName": "workspace-2b36"
+    "height": 1600
   },
   "gui-edit-diff-zh": {
     "width": 2560,
-    "height": 1600,
-    "sessionName": "workspace-1422"
+    "height": 1600
   },
   "gui-help": {
     "width": 2560,
@@ -167,13 +165,11 @@
   },
   "gui-main": {
     "width": 2560,
-    "height": 1600,
-    "sessionName": "workspace-2b36"
+    "height": 1600
   },
   "gui-main-zh": {
     "width": 2560,
-    "height": 1600,
-    "sessionName": "workspace-1422"
+    "height": 1600
   },
   "gui-mcp-dialog": {
     "width": 2560,
@@ -348,12 +344,12 @@
     "sessionName": "workspace-551b"
   },
   "gui-split-readme": {
-    "width": 2560,
-    "height": 2688
+    "width": 3200,
+    "height": 2000
   },
   "gui-split-readme-zh": {
-    "width": 2560,
-    "height": 2688
+    "width": 3200,
+    "height": 2000
   },
   "gui-split-view": {
     "width": 2560,
@@ -393,13 +389,11 @@
   },
   "gui-tools-permission": {
     "width": 2560,
-    "height": 1600,
-    "sessionName": "workspace-2b36"
+    "height": 1600
   },
   "gui-tools-permission-zh": {
     "width": 2560,
-    "height": 1600,
-    "sessionName": "workspace-1422"
+    "height": 1600
   },
   "tui-crew": {
     "width": 2782,
@@ -638,12 +632,12 @@
   "web-edit-diff": {
     "width": 3200,
     "height": 2000,
-    "sessionName": "workspace-1192"
+    "sessionName": "parser-fix"
   },
   "web-edit-diff-zh": {
     "width": 3200,
     "height": 2000,
-    "sessionName": "workspace-97fa"
+    "sessionName": "parser-fix"
   },
   "web-help": {
     "width": 3200,
@@ -678,12 +672,12 @@
   "web-main": {
     "width": 3200,
     "height": 2000,
-    "sessionName": "workspace-1192"
+    "sessionName": "parser-fix"
   },
   "web-main-zh": {
     "width": 3200,
     "height": 2000,
-    "sessionName": "workspace-97fa"
+    "sessionName": "parser-fix"
   },
   "web-mcp-dialog": {
     "width": 3200,
@@ -902,11 +896,11 @@
   "web-tools-permission": {
     "width": 3200,
     "height": 2000,
-    "sessionName": "workspace-1192"
+    "sessionName": "parser-fix"
   },
   "web-tools-permission-zh": {
     "width": 3200,
     "height": 2000,
-    "sessionName": "workspace-97fa"
+    "sessionName": "parser-fix"
   }
 }

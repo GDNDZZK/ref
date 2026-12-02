@@ -19,10 +19,10 @@ const AFTER_TICK_MS = 800
 // The README split view: the hero script's crew, after main's second report.
 const CREW_MAIN = 'main'
 const CREW_TASK = 'orchestrate: fix the parser bug'
-const CREW_TWO_DONE = 'Two helpers are still working.'
+const CREW_TWO_DONE = '2/5'
 const CREW_WAIT_MS = 30_000
-const GUI_README_WIDTH = 1280
-const GUI_README_HEIGHT = 1344
+const GUI_README_WIDTH = 1600
+const GUI_README_HEIGHT = 1000
 const LOGO_SVG = join(REPO_ROOT, 'assets', 'app', 'ref.svg')
 const LOGO_PIXELS = 256
 const STALE_SESSION = 'parser-rename'

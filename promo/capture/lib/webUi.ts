@@ -139,9 +139,13 @@ export async function withWebUi(browser: Browser, lang: Lang, body: (ui: WebUi) 
   try {
     const page = await context.newPage()
     page.setDefaultTimeout(TIMEOUT_MS)
-    await page.goto(web.loginUrl)
-    await page.waitForSelector('textarea:not([disabled])')
     try {
+      await page.goto(web.loginUrl)
+      await page.locator('.empty-workspace button, textarea:not([disabled])').first().waitFor({ state: 'visible' })
+      if ((await page.locator('textarea:not([disabled])').count()) === 0) {
+        await page.locator('.empty-workspace button').last().click()
+      }
+      await page.waitForSelector('textarea:not([disabled])')
       await body(new WebUi(page, lang))
     } catch (error) {
       await page.screenshot({ path: FAILURE_SHOT }) // what the page looked like when it went wrong
