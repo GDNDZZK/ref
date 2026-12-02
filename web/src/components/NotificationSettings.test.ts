@@ -107,6 +107,7 @@ describe('NotificationPrompt', () => {
   it('asks once and stays away after "Not now"', async () => {
     const request = installNotification('default')
     const first = mountWith(NotificationPrompt)
+    expect(first.wrapper.get('.prompt span').text()).toBe('Allow desktop notifications?')
     await first.wrapper.get('button.allow').trigger('click')
     expect(request).toHaveBeenCalledOnce()
 

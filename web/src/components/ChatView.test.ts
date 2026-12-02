@@ -1,6 +1,6 @@
-import { mount } from '@vue/test-utils'
+import { mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { nextTick, shallowReactive } from 'vue'
+import { nextTick, onMounted, shallowReactive } from 'vue'
 import { useChatScroll } from '../composables/chatScroll.ts'
 import type { ChatScroll } from '../composables/chatScroll.ts'
 import { createAppI18n } from '../i18n/index.ts'
@@ -525,6 +525,226 @@ describe('ChatView pagination and message scrubber', () => {
     session.blocks = [...session.blocks, makeBlock('k22', 'm22'), makeBlock('k23', 'm23'), oldError]
     await nextTick()
     expect(wrapper.emitted('errorOutOfSight')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('keeps windowed thumbHeight stable across off-screen page loads and pins following at bottom', async () => {
+    const { wrapper, session, seqMap, scroller, setRowsHeight } = setupChatView({
+      clientHeight: 400,
+      rowsHeight: 1200,
+      totalMessages: 10,
+      loadedStart: 5,
+      loadedEnd: 8,
+      hasOlder: true,
+      hasNewer: true,
+      blocks: [],
+    })
+    await wrapper.setProps({ following: false })
+    seqMap.set('m5', 5)
+    seqMap.set('m6', 6)
+    seqMap.set('m7', 7)
+    session.blocks = [makeBlock('k5', 'm5'), makeBlock('k6', 'm6'), makeBlock('k7', 'm7')]
+    await nextTick()
+
+    const trackEl = wrapper.get('.scrubber-track').element as HTMLElement
+    Object.defineProperty(trackEl, 'clientHeight', { configurable: true, get: () => 400 })
+    vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 400 } as DOMRect)
+    const mockStubRects = (rects: Record<string, { top: number; bottom: number }>) => {
+      for (const el of wrapper.findAll('.block-stub').map((w) => w.element as HTMLElement)) {
+        const key = el.dataset.key ?? ''
+        const rect = rects[key] ?? { top: 800, bottom: 1000 }
+        vi.spyOn(el, 'getBoundingClientRect').mockReturnValue(rect as DOMRect)
+      }
+    }
+    mockStubRects({
+      k5: { top: 0, bottom: 200 },
+      k6: { top: 200, bottom: 400 },
+      k7: { top: 400, bottom: 800 },
+    })
+    setRowsHeight(1200)
+    await nextTick()
+
+    // 2 visible messages out of 10 total on a 400px track -> thumbHeight = 80px.
+    const thumb = wrapper.get('.scrubber-thumb').element as HTMLElement
+    expect(thumb.style.height).toBe('80px')
+
+    // Prepend off-screen older messages and double rowsHeight: thumbHeight stays 80px.
+    seqMap.set('m3', 3)
+    seqMap.set('m4', 4)
+    session.loadedStart = 3
+    session.blocks = [
+      makeBlock('k3', 'm3'),
+      makeBlock('k4', 'm4'),
+      makeBlock('k5', 'm5'),
+      makeBlock('k6', 'm6'),
+      makeBlock('k7', 'm7'),
+    ]
+    setRowsHeight(2400, false)
+    await nextTick()
+    mockStubRects({
+      k3: { top: -800, bottom: -400 },
+      k4: { top: -400, bottom: 0 },
+      k5: { top: 0, bottom: 200 },
+      k6: { top: 200, bottom: 400 },
+      k7: { top: 400, bottom: 800 },
+    })
+    setRowsHeight(2400)
+    await nextTick()
+    expect(thumb.style.height).toBe('80px')
+
+    // Windowed following && !hasNewer pins thumb to the very bottom without intra-message drift.
+    session.hasNewer = false
+    session.loadedEnd = 10
+    seqMap.set('m8', 8)
+    seqMap.set('m9', 9)
+    session.blocks = [makeBlock('k8', 'm8'), makeBlock('k9', 'm9')]
+    await wrapper.setProps({ following: true })
+    await nextTick()
+    mockStubRects({ k8: { top: 0, bottom: 300 }, k9: { top: 300, bottom: 500 } })
+    setRowsHeight(1200)
+    await nextTick()
+    expect(thumb.style.height).toBe('60px')
+    expect(thumb.style.transform).toBe('translateY(340px)')
+
+    await wrapper.setProps({ following: false })
+    await nextTick()
+    expect(thumb.style.transform).toBe('translateY(323px)')
+    wrapper.unmount()
+  })
+
+  it('freezes scrubber during stagger, head-trim DOM patch, and pending remote jumps', async () => {
+    const seqMap = new Map<string, number>([
+      ['m10', 10],
+      ['m11', 11],
+    ])
+    let rowsHeight = 800
+    let triggerMidPatchScroll = false
+    let resolveJump!: () => void
+    const session = shallowReactive({
+      blocks: [makeBlock('k10', 'm10'), makeBlock('k11', 'm11')] as readonly Block[],
+      activity: 'idle' as Activity,
+      busy: false,
+      generation: 1,
+      totalMessages: 20,
+      loadedStart: 10,
+      loadedEnd: 12,
+      hasOlder: true,
+      moreBefore: true,
+      hasNewer: true,
+      loadingOlder: false,
+      loadingNewer: false,
+      jumping: false,
+      olderError: '',
+      newerError: '',
+      seqOf: (id: string) => seqMap.get(id),
+      loadOlder: vi.fn(),
+      loadNewer: vi.fn(),
+      jumpToMessage: vi.fn(() => new Promise<void>((resolve) => (resolveJump = resolve))),
+      jumpToLatest: vi.fn(),
+    })
+    let scrollerEl!: HTMLElement
+    let rowsObserver!: MockResizeObserver
+    let midPatchEmissions = -1
+    let wrapperRef: VueWrapper | undefined
+    const wrapper = mount(ChatView, {
+      props: { session: session as unknown as ChatSession, following: false },
+      global: {
+        plugins: [createAppI18n(['en'])],
+        stubs: {
+          BlockView: {
+            props: ['block', 'fresh', 'leaving'],
+            setup() {
+              onMounted(() => {
+                if (!triggerMidPatchScroll || !wrapperRef) return
+                scrollerEl.scrollTop = 0
+                scrollerEl.dispatchEvent(new Event('scroll'))
+                rowsObserver.trigger([wrapperRef.get('.rows').element])
+                midPatchEmissions = wrapperRef.emitted('bottomSeq')?.length ?? 0
+              })
+              return {}
+            },
+            template: '<div class="block-stub" :data-key="block.key" />',
+          },
+          OlderMessages: true,
+        },
+      },
+    })
+    wrapperRef = wrapper
+    scrollerEl = wrapper.get('.scroller').element as HTMLElement
+    const rowsEl = wrapper.get('.rows').element as HTMLElement
+    const trackEl = wrapper.get('.scrubber-track').element as HTMLElement
+    Object.defineProperty(rowsEl, 'offsetHeight', { configurable: true, get: () => rowsHeight })
+    Object.defineProperty(scrollerEl, 'clientHeight', { configurable: true, get: () => 400 })
+    Object.defineProperty(scrollerEl, 'scrollHeight', {
+      configurable: true,
+      get: () => rowsHeight + PAGE_PADDING,
+    })
+    Object.defineProperty(trackEl, 'clientHeight', { configurable: true, get: () => 200 })
+    rowsObserver = MockResizeObserver.instances.find((observer) => observer.targets.has(rowsEl))!
+    vi.spyOn(scrollerEl, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 400 } as DOMRect)
+    for (const [index, el] of wrapper.findAll('.block-stub').entries()) {
+      vi.spyOn(el.element, 'getBoundingClientRect').mockReturnValue({
+        top: index * 200,
+        bottom: (index + 1) * 200,
+      } as DOMRect)
+    }
+    rowsObserver.trigger([rowsEl])
+    await nextTick()
+
+    const thumb = wrapper.get('.scrubber-thumb').element as HTMLElement
+    const settledHeight = thumb.style.height
+    const settledTransform = thumb.style.transform
+    const settledEmissions = wrapper.emitted('bottomSeq')?.length ?? 0
+
+    // 1. Metadata updating 1 frame before blocks must not alter rendered thumb or isFullyLoaded.
+    session.loadedStart = 0
+    session.loadedEnd = 20
+    session.hasOlder = false
+    session.hasNewer = false
+    await nextTick()
+    expect(thumb.style.height).toBe(settledHeight)
+    expect(thumb.style.transform).toBe(settledTransform)
+
+    // 2. Head-trimming freeze blocks mid-patch scroll/ResizeObserver jitter until nextTick settles.
+    session.loadedStart = 11
+    session.loadedEnd = 13
+    session.hasOlder = true
+    session.hasNewer = true
+    seqMap.delete('m10')
+    seqMap.set('m12', 12)
+    triggerMidPatchScroll = true
+    session.blocks = [makeBlock('k11', 'm11'), makeBlock('k12', 'm12')]
+    await nextTick()
+    expect(midPatchEmissions).toBe(settledEmissions)
+    triggerMidPatchScroll = false
+
+    // 3. Pending remote jump keeps scrubber frozen despite intermediate scroll/resize events.
+    const beforeJumpHeight = thumb.style.height
+    const beforeJumpTransform = thumb.style.transform
+    const vm = wrapper.vm as unknown as { jumpToMessage(n: number): Promise<void> }
+    const pendingJump = vm.jumpToMessage(2)
+    const beforeJumpCount = wrapper.emitted('bottomSeq')?.length ?? 0
+    scrollerEl.scrollTop = 100
+    scrollerEl.dispatchEvent(new Event('scroll'))
+    rowsHeight = 1600
+    rowsObserver.trigger([rowsEl])
+    expect(wrapper.emitted('bottomSeq')?.length ?? 0).toBe(beforeJumpCount)
+    expect(thumb.style.height).toBe(beforeJumpHeight)
+    expect(thumb.style.transform).toBe(beforeJumpTransform)
+
+    resolveJump()
+    await pendingJump
+    await nextTick()
+
+    const k11 = wrapper.get('.block-stub[data-key="k11"]').element as HTMLElement
+    const k12 = wrapper.get('.block-stub[data-key="k12"]').element as HTMLElement
+    vi.spyOn(k11, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 200 } as DOMRect)
+    vi.spyOn(k12, 'getBoundingClientRect').mockReturnValue({ top: 350, bottom: 550 } as DOMRect)
+    scrollerEl.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    expect(wrapper.emitted('bottomSeq')?.length ?? 0).toBeGreaterThan(beforeJumpCount)
+    expect(wrapper.emitted('bottomSeq')?.at(-1)).toEqual([13])
+    expect(thumb.style.transform).not.toBe(beforeJumpTransform)
     wrapper.unmount()
   })
 })

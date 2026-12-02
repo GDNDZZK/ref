@@ -490,7 +490,7 @@
     "needsPermission": "还需要浏览器允许通知。",
     "allow": "允许",
     "later": "暂不",
-    "prompt": "其他会话需要你时，允许显示桌面通知吗？",
+    "prompt": "允许显示桌面通知吗？",
     "muteTooltip": "通知已开启（点击静音）",
     "unmuteTooltip": "通知已静音（点击开启）"
   },
@@ -518,8 +518,9 @@
     "messagePosition": "当前消息位置（点击跳转）",
     "jumpToMessage": "跳转到消息",
     "jumpPlaceholder": "1 – {total}",
-    "jumpFirst": "首条 (1)",
-    "jumpLast": "末条 ({total})"
+    "jumpFirst": "到顶",
+    "jumpLast": "到底",
+    "jumpGo": "跳转"
   },
   "question": {
     "custom": "输入自己的答案",

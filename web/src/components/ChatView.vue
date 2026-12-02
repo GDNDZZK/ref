@@ -55,21 +55,32 @@ const scrubberTrack = useTemplateRef<HTMLElement>('scrubberTrack')
 // --- Position & scrubber metrics.
 const bottomVisibleSeq = ref(0)
 const intraRatio = ref(0)
+const visibleMessageCount = ref(0)
 const scrollTopRef = ref(0)
 const scrollHeightRef = ref(0)
 const clientHeightRef = ref(0)
 const trackHeightRef = ref(0)
+const renderedLoadedStart = ref(props.session.loadedStart ?? 0)
+const renderedLoadedEnd = ref(props.session.loadedEnd ?? 0)
+const renderedTotalMessages = ref(props.session.totalMessages ?? 0)
+const renderedHasOlder = ref(Boolean(props.session.hasOlder))
+const renderedHasNewer = ref(Boolean(props.session.hasNewer))
 let lastEmittedBottomSeq = -1
 
-const totalMessages = computed(() => props.session.totalMessages ?? 0)
+const frozenScrubber = ref<{ progress: number; thumbHeight: number } | undefined>(undefined)
+let anchorPending = false
+let transitionSerial = 0
+let activeJumpFreezeId = 0
+let jumpFreezeSerial = 0
+
+const totalMessages = computed(() => renderedTotalMessages.value)
 const isFullyLoaded = computed(
-  () => (props.session.loadedStart ?? 0) === 0 && (props.session.loadedEnd ?? 0) === totalMessages.value,
+  () => renderedLoadedStart.value === 0 && renderedLoadedEnd.value === totalMessages.value,
 )
 const maxScrollTop = computed(() => Math.max(0, scrollHeightRef.value - clientHeightRef.value))
 const showScrubber = computed(
   () =>
-    totalMessages.value > 0 &&
-    (maxScrollTop.value > 0 || Boolean(props.session.hasOlder) || Boolean(props.session.hasNewer)),
+    totalMessages.value > 0 && (maxScrollTop.value > 0 || renderedHasOlder.value || renderedHasNewer.value),
 )
 
 const scrubberDragging = ref(false)
@@ -77,15 +88,21 @@ const dragProgress = ref(0)
 const dragTargetSeq = ref(0)
 let scrubberPointerId: number | undefined
 
-const scrubberProgress = computed(() => {
-  if (scrubberDragging.value) return dragProgress.value
+const liveScrubberProgress = computed(() => {
   const total = totalMessages.value
   if (total <= 0) return 0
   if (isFullyLoaded.value) {
     return maxScrollTop.value > 0 ? clamp(scrollTopRef.value / maxScrollTop.value, 0, 1) : 1
   }
-  const seq = bottomVisibleSeq.value > 0 ? bottomVisibleSeq.value : (props.session.loadedEnd ?? 0)
+  if (following.value && !renderedHasNewer.value) return 1
+  const seq = bottomVisibleSeq.value > 0 ? bottomVisibleSeq.value : renderedLoadedEnd.value
   return clamp((seq - 1 + intraRatio.value) / total, 0, 1)
+})
+
+const scrubberProgress = computed(() => {
+  if (scrubberDragging.value) return dragProgress.value
+  if (frozenScrubber.value) return frozenScrubber.value.progress
+  return liveScrubberProgress.value
 })
 
 const effectiveTrackHeight = computed(() => {
@@ -93,21 +110,26 @@ const effectiveTrackHeight = computed(() => {
   return Math.max(0, clientHeightRef.value - 8)
 })
 
-const thumbHeight = computed(() => {
+const liveThumbHeight = computed(() => {
   const track = effectiveTrackHeight.value
   if (track <= 0) return THUMB_MIN_HEIGHT
   let ratio = 1
   if (isFullyLoaded.value) {
     ratio = scrollHeightRef.value > 0 ? clientHeightRef.value / scrollHeightRef.value : 1
   } else if (totalMessages.value > 0) {
-    const loadedCount = Math.max(1, (props.session.loadedEnd ?? 0) - (props.session.loadedStart ?? 0))
-    const visibleFraction =
-      scrollHeightRef.value > 0 ? Math.min(1, clientHeightRef.value / scrollHeightRef.value) : 1
-    ratio = (loadedCount * visibleFraction) / totalMessages.value
+    if (visibleMessageCount.value > 0) {
+      ratio = visibleMessageCount.value / totalMessages.value
+    } else {
+      const loadedCount = Math.max(1, renderedLoadedEnd.value - renderedLoadedStart.value)
+      const visibleFraction =
+        scrollHeightRef.value > 0 ? Math.min(1, clientHeightRef.value / scrollHeightRef.value) : 1
+      ratio = (loadedCount * visibleFraction) / totalMessages.value
+    }
   }
   return clamp(Math.round(track * ratio), THUMB_MIN_HEIGHT, Math.max(THUMB_MIN_HEIGHT, track * 0.5))
 })
 
+const thumbHeight = computed(() => frozenScrubber.value?.thumbHeight ?? liveThumbHeight.value)
 const thumbTop = computed(() => {
   const maxTop = Math.max(0, effectiveTrackHeight.value - thumbHeight.value)
   return scrubberProgress.value * maxTop
@@ -137,19 +159,71 @@ function syncViewportMetrics(): void {
   }
 }
 
+function isScrubberFrozen(): boolean {
+  return anchorPending || activeJumpFreezeId !== 0
+}
+
+function freezeScrubber(progressOverride?: number): void {
+  if (progressOverride !== undefined) {
+    frozenScrubber.value = { progress: progressOverride, thumbHeight: liveThumbHeight.value }
+    return
+  }
+  if (!frozenScrubber.value) {
+    frozenScrubber.value = {
+      progress: liveScrubberProgress.value,
+      thumbHeight: liveThumbHeight.value,
+    }
+  }
+}
+
+function tryUnfreezeScrubber(): void {
+  if (isScrubberFrozen()) return
+  frozenScrubber.value = undefined
+}
+
+function finishTransition(serial: number): void {
+  if (serial === transitionSerial) {
+    anchorPending = false
+    tryUnfreezeScrubber()
+  }
+  if (!isScrubberFrozen()) syncRenderedWindow()
+  updatePosition()
+  if (!isScrubberFrozen()) {
+    loadOlderIfNear()
+    loadNewerIfNear()
+  }
+}
+
+let metadataSyncFrame = 0
+function cancelMetadataSync(): void {
+  if (metadataSyncFrame === 0) return
+  cancelAnimationFrame(metadataSyncFrame)
+  metadataSyncFrame = 0
+}
+
+function syncRenderedWindow(): void {
+  renderedLoadedStart.value = props.session.loadedStart ?? 0
+  renderedLoadedEnd.value = props.session.loadedEnd ?? 0
+  renderedTotalMessages.value = props.session.totalMessages ?? 0
+  renderedHasOlder.value = Boolean(props.session.hasOlder)
+  renderedHasNewer.value = Boolean(props.session.hasNewer)
+}
+
 function updatePosition(): void {
+  if (isScrubberFrozen()) return
   syncViewportMetrics()
   const total = totalMessages.value
   if (total <= 0) {
     bottomVisibleSeq.value = 0
     intraRatio.value = 0
+    visibleMessageCount.value = 0
     emitBottomSeq(0)
     return
   }
 
   const view = scroller.value
   const container = rows.value
-  const fallback = Math.min(total, props.session.loadedEnd || total)
+  const fallback = Math.min(total, renderedLoadedEnd.value || total)
   if (!view || !container) {
     bottomVisibleSeq.value = fallback
     intraRatio.value = 1
@@ -188,14 +262,20 @@ function updatePosition(): void {
   let pickedSeq: number | undefined
   let pickedSpan: { top: number; bottom: number } | undefined
   let firstSeq: number | undefined
+  let visibleCount = 0
   for (const [seq, span] of spans) {
     if (firstSeq === undefined || seq < firstSeq) firstSeq = seq
     if (span.top < viewRect.bottom && (pickedSeq === undefined || seq > pickedSeq)) {
       pickedSeq = seq
       pickedSpan = span
     }
+    if (span.bottom > viewRect.top && span.top < viewRect.bottom) {
+      const spanHeight = Math.max(1, span.bottom - span.top)
+      const visibleSpan = Math.min(span.bottom, viewRect.bottom) - Math.max(span.top, viewRect.top)
+      visibleCount += clamp(visibleSpan / spanHeight, 0, 1)
+    }
   }
-
+  if (visibleCount > 0) visibleMessageCount.value = visibleCount
   if (pickedSeq === undefined || !pickedSpan) {
     const seq1Based = Math.min(total, (firstSeq ?? 0) + 1)
     bottomVisibleSeq.value = seq1Based
@@ -252,6 +332,15 @@ watch(
     knownLoadedEnd = currentLoadedEnd
     knownHasNewer = currentHasNewer
 
+    const shouldFreeze = isLoad || prepended > 0 || headTrimmed || tailTrimmed || appendedNewerPage
+    if (shouldFreeze) {
+      anchorPending = true
+      freezeScrubber()
+    }
+    const serial = ++transitionSerial
+    cancelMetadataSync()
+    syncRenderedWindow()
+
     if (prepended > 0 || headTrimmed) anchor = readAnchor()
 
     const appeared = isLoad
@@ -284,15 +373,15 @@ watch(
         } else {
           jumpToEnd()
         }
-        updatePosition()
+        finishTransition(serial)
       })
     } else if (prepended > 0 || headTrimmed) {
       void nextTick(() => {
         keepAnchor()
-        updatePosition()
+        finishTransition(serial)
       })
     } else {
-      void nextTick(updatePosition)
+      void nextTick(() => finishTransition(serial))
     }
 
     if (!following.value && !appendedNewerPage && appeared.some((block) => block.kind === 'error')) {
@@ -301,6 +390,25 @@ watch(
     knownBlocks = current
   },
   { flush: 'pre' },
+)
+
+// Keep rendered* current when metadata changes without replacing `blocks` (e.g. empty page flips hasOlder),
+// while waiting one frame so 1-frame-ahead metadata from `publish()` does not outrun `useFrame`'s `blocks` flush.
+watch(
+  [
+    () => props.session.totalMessages,
+    () => props.session.loadedStart,
+    () => props.session.loadedEnd,
+    () => props.session.hasOlder,
+    () => props.session.hasNewer,
+  ],
+  () => {
+    cancelMetadataSync()
+    metadataSyncFrame = requestAnimationFrame(() => {
+      metadataSyncFrame = 0
+      if (!isScrubberFrozen()) syncRenderedWindow()
+    })
+  },
 )
 
 // The first row in view before rows are added/trimmed above it, and where it was.
@@ -412,8 +520,23 @@ function atEnd(): boolean {
   )
 }
 
+async function finishJumpFreeze(jumpId: number, expectedKind: 'seq' | 'end'): Promise<void> {
+  if (activeJumpFreezeId !== jumpId) return
+  if (pendingScrollTarget?.kind === expectedKind) pendingScrollTarget = undefined
+  await nextTick()
+  if (activeJumpFreezeId !== jumpId) return
+  activeJumpFreezeId = 0
+  tryUnfreezeScrubber()
+  if (!isScrubberFrozen()) syncRenderedWindow()
+  updatePosition()
+  if (!isScrubberFrozen()) {
+    loadOlderIfNear()
+    loadNewerIfNear()
+  }
+}
+
 async function jumpToMessage(target1Based: number): Promise<void> {
-  const total = totalMessages.value
+  const total = props.session.totalMessages ?? totalMessages.value
   if (total <= 0) return
   const clamped = clamp(Math.round(target1Based), 1, total)
   const targetSeq = clamped - 1
@@ -424,16 +547,25 @@ async function jumpToMessage(target1Based: number): Promise<void> {
   chasing.value = false
   if (loadedEnd > loadedStart && targetSeq >= loadedStart && targetSeq < loadedEnd) {
     pendingScrollTarget = undefined
+    activeJumpFreezeId = 0
+    tryUnfreezeScrubber()
     scrollToSeq(targetSeq)
     return
   }
 
+  const jumpId = ++jumpFreezeSerial
+  activeJumpFreezeId = jumpId
+  freezeScrubber()
   pendingScrollTarget = { kind: 'seq', seq: targetSeq }
-  await props.session.jumpToMessage(clamped)
-  if (pendingScrollTarget?.kind === 'seq' && pendingScrollTarget.seq === targetSeq) {
-    pendingScrollTarget = undefined
-    await nextTick()
-    scrollToSeq(targetSeq)
+  try {
+    await props.session.jumpToMessage(clamped)
+    if (pendingScrollTarget?.kind === 'seq' && pendingScrollTarget.seq === targetSeq) {
+      pendingScrollTarget = undefined
+      await nextTick()
+      scrollToSeq(targetSeq)
+    }
+  } finally {
+    await finishJumpFreeze(jumpId, 'seq')
   }
 }
 
@@ -441,15 +573,24 @@ async function jumpToLatest(): Promise<void> {
   following.value = true
   if (!props.session.hasNewer) {
     pendingScrollTarget = undefined
+    activeJumpFreezeId = 0
+    tryUnfreezeScrubber()
     jumpToEnd()
     return
   }
+  const jumpId = ++jumpFreezeSerial
+  activeJumpFreezeId = jumpId
+  freezeScrubber()
   pendingScrollTarget = { kind: 'end' }
-  await props.session.jumpToLatest()
-  if (pendingScrollTarget?.kind === 'end') {
-    pendingScrollTarget = undefined
-    await nextTick()
-    jumpToEnd()
+  try {
+    await props.session.jumpToLatest()
+    if (pendingScrollTarget?.kind === 'end') {
+      pendingScrollTarget = undefined
+      await nextTick()
+      jumpToEnd()
+    }
+  } finally {
+    await finishJumpFreeze(jumpId, 'end')
   }
 }
 
@@ -494,6 +635,7 @@ function onScrubberPointerUp(event: PointerEvent): void {
   if (!scrubberDragging.value || event.pointerId !== scrubberPointerId) return
   const progress = progressFromPointer(event.clientY)
   const target = targetSeqFromProgress(progress)
+  if (!isFullyLoaded.value) freezeScrubber(progress)
   scrubberDragging.value = false
   scrubberPointerId = undefined
   const track = scrubberTrack.value
@@ -559,6 +701,7 @@ function pinToEnd(): void {
 }
 
 const sizeObserver = new ResizeObserver((entries) => {
+  if (isScrubberFrozen()) return
   const viewportResized = entries.some((entry) => entry.target === scroller.value)
   if (following.value && !gesturing && !props.session.hasNewer && viewportResized) {
     pinToEnd()
@@ -610,6 +753,7 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 function onScroll(): void {
+  if (isScrubberFrozen()) return
   updatePosition()
   loadOlderIfNear()
   loadNewerIfNear()
@@ -724,6 +868,7 @@ onBeforeUnmount(() => {
   sizeObserver.disconnect()
   holdObserver.disconnect()
   clearTimeout(gestureTimer)
+  cancelMetadataSync()
 })
 </script>
 

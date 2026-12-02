@@ -1,19 +1,18 @@
 <script setup lang="ts">
 // Current message position indicator in the status line (`current / total`).
-// Clicking opens a popover above the button to jump to a message number, first, or last.
+// Clicking opens a popover above the button to jump to a message number, top, or bottom.
 import { computed, nextTick, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { clamp } from '../clamp.ts'
 import { Key } from '../keys.ts'
 import type { ChatSession } from '../model/chatSession.ts'
 import { placeInPane } from '../shell/popoverPlacement.ts'
-import Icon from './Icon.vue'
 
 const props = defineProps<{ session: ChatSession; currentSeq?: number }>()
 const emit = defineEmits<{ jumpToSeq: [seq: number] }>()
 
 const POPOVER_GAP = 6
-const POPOVER_WIDTH = 220
+const POPOVER_WIDTH = 240
 const EDGE_MARGIN = 8
 
 const { t } = useI18n()
@@ -68,8 +67,19 @@ function parseTarget(raw: string): number | undefined {
   return clamp(Math.round(parsed), 1, totalMessages.value)
 }
 
+const draftNumber = computed(() => parseTarget(jumpDraft.value))
+const stepperBase = computed(() => draftNumber.value ?? displaySeq.value)
+const canDecrease = computed(() => stepperBase.value > 1)
+const canIncrease = computed(() => stepperBase.value < totalMessages.value)
+
+function stepDraft(delta: number): void {
+  const total = totalMessages.value
+  if (total <= 0) return
+  jumpDraft.value = String(clamp(stepperBase.value + delta, 1, total))
+}
+
 function submitJump(): void {
-  const target = parseTarget(jumpDraft.value)
+  const target = draftNumber.value
   if (target === undefined) return
   emit('jumpToSeq', target)
   close()
@@ -152,32 +162,49 @@ onBeforeUnmount(unlisten)
           }"
         >
           <div class="head">{{ t('status.jumpToMessage') }}</div>
-          <div class="jump-row">
+          <div class="stepper">
+            <button
+              type="button"
+              class="stepper-btn"
+              :disabled="!canDecrease"
+              aria-label="-1"
+              @click="stepDraft(-1)"
+            >
+              −
+            </button>
             <input
               ref="input"
               v-model="jumpDraft"
               type="text"
               inputmode="numeric"
-              class="jump-input"
+              class="stepper-input"
               :placeholder="t('status.jumpPlaceholder', { total: totalMessages })"
               :aria-label="t('status.jumpToMessage')"
               @keydown.enter.prevent="submitJump"
+              @keydown.arrow-up.prevent="stepDraft(1)"
+              @keydown.arrow-down.prevent="stepDraft(-1)"
             />
             <button
               type="button"
-              class="jump-confirm"
-              :aria-label="t('question.confirm')"
-              @click="submitJump"
+              class="stepper-btn"
+              :disabled="!canIncrease"
+              aria-label="+1"
+              @click="stepDraft(1)"
             >
-              <Icon icon="check-16" />
+              +
             </button>
           </div>
-          <div class="quick-row">
-            <button type="button" class="quick-btn" @click="jumpDirect(1)">
-              {{ t('status.jumpFirst') }}
-            </button>
-            <button type="button" class="quick-btn" @click="jumpDirect(totalMessages)">
-              {{ t('status.jumpLast', { total: totalMessages }) }}
+          <div class="action-row">
+            <div class="quick-group">
+              <button type="button" class="quick-btn" @click="jumpDirect(1)">
+                {{ t('status.jumpFirst') }}
+              </button>
+              <button type="button" class="quick-btn" @click="jumpDirect(totalMessages)">
+                {{ t('status.jumpLast') }}
+              </button>
+            </div>
+            <button type="button" class="go-btn" :disabled="draftNumber === undefined" @click="submitJump">
+              {{ t('status.jumpGo') }}
             </button>
           </div>
         </div>
@@ -231,71 +258,91 @@ onBeforeUnmount(unlisten)
   color: var(--text);
 }
 
-.jump-row {
+.stepper {
   display: flex;
   align-items: center;
-  gap: 6px;
-}
-
-.jump-input {
-  flex: 1;
-  min-width: 0;
+  width: 100%;
   height: 28px;
-  padding: 0 8px;
-  border: 0;
-  border-radius: var(--radius-small);
+  border-radius: 14px;
   background: var(--background);
   box-shadow: inset 0 0 0 1px var(--border);
-  color: var(--text);
-  font: inherit;
-  font-size: var(--small-font-size);
-  font-variant-numeric: tabular-nums;
-  outline: 0;
+  overflow: hidden;
 }
 
-.jump-input:focus {
+.stepper:focus-within {
   box-shadow: inset 0 0 0 1px var(--accent-text);
 }
 
-.jump-confirm {
+.stepper-btn {
   display: flex;
   flex: none;
   align-items: center;
   justify-content: center;
   width: 28px;
-  height: 28px;
-  border-radius: var(--radius-small);
-  background: var(--background);
-  box-shadow: inset 0 0 0 1px var(--border);
+  height: 100%;
   color: var(--text-muted);
+  font-size: var(--font-size);
   transition:
     background-color var(--motion-quick) var(--motion-ease),
     color var(--motion-quick) var(--motion-ease);
 }
 
-.jump-confirm:hover {
+.stepper-btn:not(:disabled):hover {
   background: var(--surface-hover);
   color: var(--text);
 }
 
-.quick-row {
+.stepper-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.stepper-input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0 4px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--small-font-size);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+
+.stepper-input::-webkit-inner-spin-button,
+.stepper-input::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.action-row {
   display: flex;
-  gap: 6px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   margin-top: 8px;
 }
 
-.quick-btn {
-  flex: 1;
+.quick-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
   min-width: 0;
-  height: 24px;
+}
+
+.quick-btn {
+  flex: none;
+  height: 26px;
   padding: 0 8px;
   border-radius: var(--radius-small);
   color: var(--text-muted);
   font-size: var(--small-font-size);
-  font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
   transition:
     background-color var(--motion-quick) var(--motion-ease),
     color var(--motion-quick) var(--motion-ease);
@@ -304,6 +351,35 @@ onBeforeUnmount(unlisten)
 .quick-btn:hover {
   background: var(--surface-hover);
   color: var(--text);
+}
+
+.go-btn {
+  flex: none;
+  height: 26px;
+  padding: 0 12px;
+  border-radius: 13px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: var(--small-font-size);
+  font-weight: 500;
+  white-space: nowrap;
+  transition:
+    filter var(--motion-quick) var(--motion-ease),
+    opacity var(--motion-quick) var(--motion-ease),
+    scale var(--motion-quick) var(--motion-ease);
+}
+
+.go-btn:not(:disabled):hover {
+  filter: brightness(1.08);
+}
+
+.go-btn:not(:disabled):active {
+  scale: 0.94;
+}
+
+.go-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 
 .pos-pop-enter-active {

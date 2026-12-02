@@ -217,25 +217,83 @@ describe('StatusLine', () => {
 
     await posBtn.trigger('click')
     await nextTick()
-    const input = document.body.querySelector('.pos-popover input.jump-input') as HTMLInputElement
+    const input = document.body.querySelector('.pos-popover input.stepper-input') as HTMLInputElement
     expect(input).not.toBeNull()
     expect(document.activeElement).toBe(input)
     expect(input.value).toBe('42')
 
+    const stepBtns = document.body.querySelectorAll<HTMLButtonElement>('.pos-popover .stepper-btn')
+    expect(stepBtns).toHaveLength(2)
+    const [decBtn, incBtn] = [stepBtns[0]!, stepBtns[1]!]
+    expect(decBtn.disabled).toBe(false)
+    expect(incBtn.disabled).toBe(false)
+
+    // Clicking - / + updates draft immediately without closing popover.
+    decBtn.click()
+    await nextTick()
+    expect(input.value).toBe('41')
+    expect(document.body.querySelector('.pos-popover')).not.toBeNull()
+    incBtn.click()
+    incBtn.click()
+    await nextTick()
+    expect(input.value).toBe('43')
+    expect(document.body.querySelector('.pos-popover')).not.toBeNull()
+
+    // ArrowUp / ArrowDown step by 1 within 1..totalMessages and disable buttons at bounds.
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(input.value).toBe('44')
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(input.value).toBe('43')
+
+    input.value = '1'
+    input.dispatchEvent(new Event('input'))
+    await nextTick()
+    expect(decBtn.disabled).toBe(true)
+    expect(incBtn.disabled).toBe(false)
+
+    input.value = '120'
+    input.dispatchEvent(new Event('input'))
+    await nextTick()
+    expect(decBtn.disabled).toBe(false)
+    expect(incBtn.disabled).toBe(true)
+
+    // Go button submits jump and closes popover.
     input.value = '88'
     input.dispatchEvent(new Event('input'))
-    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    await nextTick()
+    const goBtn = document.body.querySelector('.pos-popover button.go-btn') as HTMLButtonElement
+    expect(goBtn.textContent?.trim()).toBe('Go')
+    goBtn.click()
     await nextTick()
     expect(wrapper.emitted('jumpToSeq')).toEqual([[88]])
     expect(document.body.querySelector('.pos-popover')).toBeNull()
 
-    // Open again and test First / Last quick buttons and Esc capture.
+    // Open again: Enter submits, Top / Bottom quick buttons jump to 1 / totalMessages, Esc closes.
+    await posBtn.trigger('click')
+    await nextTick()
+    const enterInput = document.body.querySelector('.pos-popover input.stepper-input') as HTMLInputElement
+    enterInput.value = '15'
+    enterInput.dispatchEvent(new Event('input'))
+    enterInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(wrapper.emitted('jumpToSeq')).toEqual([[88], [15]])
+
     await posBtn.trigger('click')
     await nextTick()
     const quickBtns = document.body.querySelectorAll<HTMLButtonElement>('.pos-popover .quick-btn')
+    expect(Array.from(quickBtns).map((btn) => btn.textContent?.trim())).toEqual(['Top', 'Bottom'])
     quickBtns[0]!.click()
     await nextTick()
-    expect(wrapper.emitted('jumpToSeq')).toEqual([[88], [1]])
+    expect(wrapper.emitted('jumpToSeq')).toEqual([[88], [15], [1]])
+
+    await posBtn.trigger('click')
+    await nextTick()
+    const quickBtnsLast = document.body.querySelectorAll<HTMLButtonElement>('.pos-popover .quick-btn')
+    quickBtnsLast[1]!.click()
+    await nextTick()
+    expect(wrapper.emitted('jumpToSeq')).toEqual([[88], [15], [1], [120]])
 
     await posBtn.trigger('click')
     await nextTick()

@@ -490,7 +490,7 @@
     "needsPermission": "The browser still has to allow notifications.",
     "allow": "Allow",
     "later": "Not now",
-    "prompt": "Allow desktop notifications when another session needs you?",
+    "prompt": "Allow desktop notifications?",
     "muteTooltip": "Notifications on (click to mute)",
     "unmuteTooltip": "Notifications muted (click to enable)"
   },
@@ -518,8 +518,9 @@
     "messagePosition": "Message position (click to jump)",
     "jumpToMessage": "Jump to message",
     "jumpPlaceholder": "1 – {total}",
-    "jumpFirst": "First (1)",
-    "jumpLast": "Last ({total})"
+    "jumpFirst": "Top",
+    "jumpLast": "Bottom",
+    "jumpGo": "Go"
   },
   "question": {
     "custom": "Type your own answer",

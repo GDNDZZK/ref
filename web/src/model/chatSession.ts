@@ -393,6 +393,9 @@ export class ChatSession {
       const startSeq = page.start_seq ?? Math.max(0, this.transcript.loadedStart - page.messages.length)
       const evicted = this.transcript.prependPage(page.messages, startSeq, page.more_before)
       this.dropEvictedImages(evicted)
+      if (this.transcript.flush(performance.now())) {
+        this.state.blocks = this.transcript.blocks
+      }
       this.publish()
     } catch (error) {
       if (generation !== this.state.generation || serial !== this.windowSerial) return
@@ -426,6 +429,9 @@ export class ChatSession {
         reachedEnd,
       )
       this.dropEvictedImages(evictedIds)
+      if (this.transcript.flush(performance.now())) {
+        this.state.blocks = this.transcript.blocks
+      }
       this.publish()
       return { trimmedCount }
     } catch (error) {

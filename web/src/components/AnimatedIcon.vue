@@ -579,26 +579,6 @@ function onClick(): void {
   overflow: visible;
 }
 
-/* Trigger hover micro-motions from self or parent interactive button containers. */
-.animated-icon:hover,
-:global(.circle:not(:disabled):hover) .animated-icon,
-:global(.icon-button:not(:disabled):hover) .animated-icon,
-:global(.stash-btn:not(:disabled):hover) .animated-icon,
-:global(.folder:not(:disabled):hover) .animated-icon,
-:global(.icon-btn:not(:disabled):hover) .animated-icon,
-:global(.new:not(:disabled):hover) .animated-icon,
-:global(.zoom:not(:disabled):hover) .animated-icon,
-:global(.card-action:not(:disabled):hover) .animated-icon,
-:global(.new-group-zone:not(:disabled):hover) .animated-icon,
-:global(button:not(:disabled):hover) .animated-icon {
-  --hover: 1;
-  --ai-accent: var(--accent-text);
-  --ai-info: var(--info-text);
-  --ai-success: var(--success-text);
-  --ai-danger: var(--danger-text);
-  --ai-warning: var(--warning-text);
-}
-
 /* --- 1 & 2. Sidebar / Sidebar-Close --- */
 .sidebar-fill {
   fill: currentColor;
@@ -794,13 +774,6 @@ function onClick(): void {
   transition: fill var(--motion-quick) var(--motion-ease);
 }
 
-.animated-icon:hover .stash-count,
-:global(.stash-btn:not(:disabled):hover) .stash-count,
-:global(.circle:not(:disabled):hover) .stash-count,
-:global(button:not(:disabled):hover) .stash-count {
-  fill: var(--info-text);
-}
-
 .stash-front-wall {
   fill: var(--face, var(--surface));
 }
@@ -879,87 +852,6 @@ function onClick(): void {
   stroke: var(--warning-text);
   opacity: 0;
   transform-origin: 10px 9px;
-}
-
-@keyframes ai-bell-swing {
-  0% {
-    transform: rotate(0deg);
-  }
-  16% {
-    transform: rotate(17deg);
-  }
-  34% {
-    transform: rotate(-14deg);
-  }
-  52% {
-    transform: rotate(9deg);
-  }
-  70% {
-    transform: rotate(-5deg);
-  }
-  86% {
-    transform: rotate(2deg);
-  }
-  100% {
-    transform: rotate(0deg);
-  }
-}
-
-@keyframes ai-bell-clapper {
-  0% {
-    transform: translateX(0);
-  }
-  20% {
-    transform: translateX(1.7px);
-  }
-  38% {
-    transform: translateX(-1.4px);
-  }
-  56% {
-    transform: translateX(0.9px);
-  }
-  74% {
-    transform: translateX(-0.5px);
-  }
-  100% {
-    transform: translateX(0);
-  }
-}
-
-@keyframes ai-bell-wave {
-  0% {
-    opacity: 0;
-    transform: scale(0.92);
-  }
-  35% {
-    opacity: 0.85;
-    transform: scale(1.06);
-  }
-  100% {
-    opacity: 0;
-    transform: scale(1.18);
-  }
-}
-
-.animated-icon:hover .bell-dome,
-:global(.circle:not(:disabled):hover) .bell-dome,
-:global(.icon-button:not(:disabled):hover) .bell-dome,
-:global(button:not(:disabled):hover) .bell-dome {
-  animation: ai-bell-swing 660ms var(--motion-ease) 1;
-}
-
-.animated-icon:hover .bell-clapper,
-:global(.circle:not(:disabled):hover) .bell-clapper,
-:global(.icon-button:not(:disabled):hover) .bell-clapper,
-:global(button:not(:disabled):hover) .bell-clapper {
-  animation: ai-bell-clapper 660ms var(--motion-ease) 1;
-}
-
-.animated-icon:hover .bell-waves,
-:global(.circle:not(:disabled):hover) .bell-waves,
-:global(.icon-button:not(:disabled):hover) .bell-waves,
-:global(button:not(:disabled):hover) .bell-waves {
-  animation: ai-bell-wave 640ms var(--motion-ease) 1;
 }
 
 .bell-off-body {
@@ -1159,14 +1051,126 @@ function onClick(): void {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .is-active .pin-body {
+    transform: translateY(0.75px) rotate(-45deg) !important;
+  }
+}
+</style>
+
+<style>
+/* Trigger hover micro-motions from self or parent interactive button containers. */
+.animated-icon:hover,
+.circle:not(:disabled):hover .animated-icon,
+.icon-button:not(:disabled):hover .animated-icon,
+.stash-btn:not(:disabled):hover .animated-icon,
+.folder:not(:disabled):hover .animated-icon,
+.icon-btn:not(:disabled):hover .animated-icon,
+.new:not(:disabled):hover .animated-icon,
+.zoom:not(:disabled):hover .animated-icon,
+.card-action:not(:disabled):hover .animated-icon,
+.new-group-zone:not(:disabled):hover .animated-icon,
+button:not(:disabled):hover .animated-icon {
+  --hover: 1;
+  --ai-accent: var(--accent-text);
+  --ai-info: var(--info-text);
+  --ai-success: var(--success-text);
+  --ai-danger: var(--danger-text);
+  --ai-warning: var(--warning-text);
+}
+
+.animated-icon:hover .stash-count,
+.stash-btn:not(:disabled):hover .animated-icon .stash-count,
+.circle:not(:disabled):hover .animated-icon .stash-count,
+button:not(:disabled):hover .animated-icon .stash-count {
+  fill: var(--info-text);
+}
+
+@keyframes ai-bell-swing {
+  0% {
+    transform: rotate(0deg);
+  }
+  16% {
+    transform: rotate(17deg);
+  }
+  34% {
+    transform: rotate(-14deg);
+  }
+  52% {
+    transform: rotate(9deg);
+  }
+  70% {
+    transform: rotate(-5deg);
+  }
+  86% {
+    transform: rotate(2deg);
+  }
+  100% {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes ai-bell-clapper {
+  0% {
+    transform: translateX(0);
+  }
+  20% {
+    transform: translateX(1.7px);
+  }
+  38% {
+    transform: translateX(-1.4px);
+  }
+  56% {
+    transform: translateX(0.9px);
+  }
+  74% {
+    transform: translateX(-0.5px);
+  }
+  100% {
+    transform: translateX(0);
+  }
+}
+
+@keyframes ai-bell-wave {
+  0% {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  35% {
+    opacity: 0.85;
+    transform: scale(1.06);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.18);
+  }
+}
+
+.animated-icon:hover .bell-dome,
+.circle:not(:disabled):hover .animated-icon .bell-dome,
+.icon-button:not(:disabled):hover .animated-icon .bell-dome,
+button:not(:disabled):hover .animated-icon .bell-dome {
+  animation: ai-bell-swing 660ms var(--motion-ease) 1;
+}
+
+.animated-icon:hover .bell-clapper,
+.circle:not(:disabled):hover .animated-icon .bell-clapper,
+.icon-button:not(:disabled):hover .animated-icon .bell-clapper,
+button:not(:disabled):hover .animated-icon .bell-clapper {
+  animation: ai-bell-clapper 660ms var(--motion-ease) 1;
+}
+
+.animated-icon:hover .bell-waves,
+.circle:not(:disabled):hover .animated-icon .bell-waves,
+.icon-button:not(:disabled):hover .animated-icon .bell-waves,
+button:not(:disabled):hover .animated-icon .bell-waves {
+  animation: ai-bell-wave 640ms var(--motion-ease) 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
   .animated-icon * {
     animation: none !important;
     transition: none !important;
     transform: none !important;
-  }
-
-  .is-active .pin-body {
-    transform: translateY(0.75px) rotate(-45deg) !important;
   }
 }
 </style>

@@ -74,8 +74,12 @@ const note = computed(() => {
   }
 })
 const locationLabel = computed(() => {
+  const parts = [dirName(props.info.cwd)]
   const elapsed = runningTime(props.info, now.value)
-  return elapsed ? `${dirName(props.info.cwd)} · ${elapsed}` : dirName(props.info.cwd)
+  if (elapsed) parts.push(elapsed)
+  const peerName = props.info.name.trim()
+  if (peerName && peerName !== title.value.trim()) parts.push(peerName)
+  return parts.filter(Boolean).join(' · ')
 })
 
 // --- The mark that appears when attention is needed springs in; a second error springs it again.

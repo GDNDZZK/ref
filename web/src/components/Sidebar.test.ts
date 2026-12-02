@@ -1,4 +1,4 @@
-import { mount } from '@vue/test-utils'
+import { mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
@@ -14,6 +14,7 @@ import Sidebar from './Sidebar.vue'
 
 let pinia = createPinia()
 const originalInnerWidth = window.innerWidth
+const mounted: VueWrapper[] = []
 
 beforeEach(() => {
   localStorage.clear()
@@ -21,6 +22,7 @@ beforeEach(() => {
   setActivePinia(pinia)
 })
 afterEach(() => {
+  mounted.splice(0).forEach((wrapper) => wrapper.unmount())
   vi.useRealTimers()
   Object.defineProperty(window, 'innerWidth', {
     writable: true,
@@ -43,6 +45,7 @@ function mountSidebar() {
     attachTo: document.body,
     global: { plugins: [pinia, createAppI18n(['en'])] },
   })
+  mounted.push(wrapper)
   return { workspace, wrapper }
 }
 
@@ -79,7 +82,6 @@ describe('Sidebar', () => {
 
     await rows[1]!.trigger('click')
     expect(openSpy).toHaveBeenCalledWith('s2')
-    wrapper.unmount()
   })
 
   it('shows Move to background in context menu only for the current row in single view', async () => {
@@ -103,7 +105,6 @@ describe('Sidebar', () => {
       el.textContent?.trim(),
     )
     expect(otherMenu).toEqual(['Pin', 'Rename', 'Filter spawned history', 'Close'])
-    wrapper.unmount()
   })
 
   it('confirms before closing a busy session and closes an idle session directly', async () => {
@@ -128,7 +129,6 @@ describe('Sidebar', () => {
     await closeButtons[1]!.trigger('click')
     expect(dialogs.current).toBeUndefined()
     expect(closeSpy).toHaveBeenCalledWith('s2')
-    wrapper.unmount()
   })
 
   it('displays session title over peer name and renames title inline', async () => {
@@ -145,7 +145,7 @@ describe('Sidebar', () => {
 
     const rows = wrapper.findAll('.running .row')
     expect(rows.map((row) => row.get('.title').text())).toEqual(['Fix parser', 'beta-peer'])
-    expect(rows[0]!.get('.subtitle').text()).toBe('proj')
+    expect(rows[0]!.get('.subtitle').text()).toBe('proj · alpha-peer')
 
     await rows[0]!.get('.title').trigger('dblclick')
     await nextTick()
@@ -160,7 +160,6 @@ describe('Sidebar', () => {
     await editInput.setValue('New title')
     await editInput.trigger('keydown', { key: 'Enter' })
     expect(renameSpy).toHaveBeenCalledWith('s1', 'New title')
-    wrapper.unmount()
   })
 
   describe('Todo section', () => {
@@ -235,7 +234,6 @@ describe('Sidebar', () => {
     layout.toggleSidebar()
     await nextTick()
     expect(wrapper.get('.content').attributes('inert')).toBeDefined()
-    wrapper.unmount()
   })
 
   it('resizes the sidebar by dragging, clamps to viewport/bounds, persists, and resets on double-click', async () => {
@@ -284,7 +282,6 @@ describe('Sidebar', () => {
     await nextTick()
     expect(wrapper.find('.resize-handle').exists()).toBe(false)
     expect(aside.attributes('style')).toBeUndefined()
-    wrapper.unmount()
   })
 
   it('resets resizing state on lostpointercapture and when hidden or switched to narrow mid-drag', async () => {
@@ -314,7 +311,6 @@ describe('Sidebar', () => {
     layout.narrow = true
     await nextTick()
     expect(aside.classes()).not.toContain('resizing')
-    wrapper.unmount()
   })
 
   it('toggles Todo, Running, and History sections, persists state, and keeps resize working', async () => {
@@ -382,7 +378,6 @@ describe('Sidebar', () => {
     expect(historyToggle.attributes('aria-expanded')).toBe('true')
     expect(historySlot.attributes('inert')).toBeUndefined()
     expect(lists.classes()).not.toContain('history-collapsed')
-    wrapper.unmount()
   })
 
   describe('running session long-press reorder', () => {
@@ -402,7 +397,6 @@ describe('Sidebar', () => {
       expect(rows[1]!.classes()).not.toContain('dragging')
       expect(openSpy).toHaveBeenCalledWith('s2')
       expect(detachSpy).not.toHaveBeenCalled()
-      wrapper.unmount()
     })
 
     it('cancels the hold timer when moving more than 6px before 280ms', async () => {
@@ -418,7 +412,6 @@ describe('Sidebar', () => {
       expect(row.classes()).not.toContain('dragging')
       await row.trigger('pointermove', { pointerId: 1, clientX: 40, clientY: 240 })
       expect(workspace.live.map((s) => s.id)).toEqual(['s1', 's2', 's3'])
-      wrapper.unmount()
     })
 
     it('reorders rows after holding >=280ms, persists to localStorage, and suppresses click on drop', async () => {
@@ -449,7 +442,6 @@ describe('Sidebar', () => {
       expect(firstRow.classes()).not.toContain('dragging')
       expect(openSpy).not.toHaveBeenCalled()
       expect(detachSpy).not.toHaveBeenCalled()
-      wrapper.unmount()
     })
 
     it('cleans up dragging state on pointercancel, lostpointercapture, and section collapse', async () => {
@@ -482,7 +474,6 @@ describe('Sidebar', () => {
       layout.toggleSidebarRunning()
       await nextTick()
       expect(row.classes()).not.toContain('dragging')
-      wrapper.unmount()
     })
 
     it('clears .dragging and any pending .session-move class on drag end', async () => {
@@ -541,6 +532,7 @@ describe('Sidebar', () => {
             stubs: { TransitionGroup: false },
           },
         })
+        mounted.push(wrapper)
 
         const firstRow = wrapper.findAll('.running .row')[0]!
         await firstRow.trigger('pointerdown', { button: 0, pointerId: 1, clientX: 40, clientY: 20 })
@@ -560,7 +552,6 @@ describe('Sidebar', () => {
         await nextTick()
         expect(wrapper.findAll('.running .row.dragging')).toHaveLength(0)
         expect(wrapper.findAll('.running .row.session-move')).toHaveLength(0)
-        wrapper.unmount()
       } finally {
         rectSpy.mockRestore()
         styleSpy.mockRestore()
@@ -664,7 +655,6 @@ describe('Sidebar', () => {
         await nextTick()
         expect(layout.sidebarRunningHeight).toBe(0)
         expect(wrapper.get('.running-slot').classes()).not.toContain('custom-height')
-        wrapper.unmount()
       } finally {
         rectSpy.mockRestore()
       }
@@ -712,7 +702,6 @@ describe('Sidebar', () => {
         layout.toggleSidebarRunning()
         await nextTick()
         expect(wrapper.findAll('.section-resizer')).toHaveLength(0)
-        wrapper.unmount()
       } finally {
         rectSpy.mockRestore()
       }
@@ -769,7 +758,6 @@ describe('Sidebar', () => {
       expect(body.classes()).toContain('lists-collapsed')
       expect(todoSlot.classes()).toContain('open')
       expect(todoSlot.classes()).toContain('fill')
-      wrapper.unmount()
     })
   })
 
@@ -844,7 +832,6 @@ describe('Sidebar', () => {
       expect(refreshSpy).not.toHaveBeenCalled()
       vi.advanceTimersByTime(150)
       expect(refreshSpy).toHaveBeenCalledTimes(1)
-      wrapper.unmount()
     })
 
     it('keeps server-matched child rows when sidebarHistorySynced is true even if parent is absent from byId', async () => {
@@ -857,7 +844,6 @@ describe('Sidebar', () => {
       workspace.sidebarHistorySynced = true
       await nextTick()
       expect(wrapper.findAll('.history-row .title').map((el) => el.text())).toEqual(['Child task'])
-      wrapper.unmount()
     })
 
     it('sets ephemeral By <creator> filter from HistoryRow and SidebarRow context menus', async () => {
@@ -909,7 +895,6 @@ describe('Sidebar', () => {
       await nextTick()
       expect(workspace.historyCreator).toBe('s2')
       expect(refreshSpy).toHaveBeenCalledTimes(3)
-      wrapper.unmount()
     })
   })
 
@@ -957,7 +942,6 @@ describe('Sidebar', () => {
       })
       await nextTick()
       expect(btn.get('.stash-count').text()).toBe('9+')
-      wrapper.unmount()
     })
   })
 })
@@ -1014,7 +998,6 @@ describe('session pinning', () => {
     expect(menuItems[0]?.textContent?.trim()).toBe('Unpin')
     ;(menuItems[0] as HTMLElement).click()
     expect(pinSpy).toHaveBeenNthCalledWith(5, 's1', false)
-    wrapper.unmount()
   })
 
   it('clamps running session drag strictly within its pin group', async () => {
@@ -1041,6 +1024,53 @@ describe('session pinning', () => {
     await nextTick()
     expect(workspace.live.map((s) => s.id)).toEqual(['p1', 'u2', 'u1'])
     await unpinnedSecond.trigger('pointerup', { pointerId: 1, clientX: 40, clientY: 200 - stride * 5 })
-    wrapper.unmount()
+  })
+
+  it('appends distinct peer name after elapsed time on the second line without displacing it', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(10_000)
+    const { workspace, wrapper } = mountSidebar()
+    workspace.onFrame({
+      kind: 'sessions',
+      sessions: [
+        info({
+          id: 's1',
+          name: 'alpha-peer',
+          title: 'Fix parser',
+          cwd: '/work/proj',
+          status: { state: 'busy' },
+          busy_since: 5_000,
+        }),
+        info({ id: 's2', name: 'beta-peer', title: 'Review PR', cwd: '/work/proj', created_at: 2 }),
+        info({
+          id: 's3',
+          name: 'Same Name',
+          title: 'Same Name',
+          cwd: '/work/proj',
+          status: { state: 'busy' },
+          busy_since: 5_000,
+          created_at: 3,
+        }),
+        info({ id: 's4', name: '   ', title: 'Untitled', cwd: '/work/proj', created_at: 4 }),
+        info({
+          id: 's5',
+          name: 'perm-peer',
+          title: 'Blocked',
+          cwd: '/work/proj',
+          status: { state: 'waiting_permission' },
+          created_at: 5,
+        }),
+      ],
+    })
+    await nextTick()
+
+    const subtitles = wrapper.findAll('.running .row .subtitle').map((el) => el.text())
+    expect(subtitles).toEqual([
+      'proj · 5s · alpha-peer',
+      'proj · beta-peer',
+      'proj · 5s',
+      'proj',
+      'Needs permission',
+    ])
   })
 })
