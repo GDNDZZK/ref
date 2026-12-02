@@ -1075,6 +1075,10 @@ pub struct SessionSnapshot {
     /// Metadata for messages in `0..start_seq` (older than `messages[0]`), ordered by `seq`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layout_metas: Vec<MessageLayoutMeta>,
+    // 0-based sequence index of the last compaction summary message, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub last_compaction_seq: Option<u64>,
     pub pending_permissions: Vec<PermissionRequest>,
     #[serde(default)]
     pub pending_questions: Vec<QuestionRequest>,
@@ -1589,6 +1593,10 @@ pub enum SessionEvent {
         start_seq: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         layout_metas: Vec<MessageLayoutMeta>,
+        // 0-based sequence index of the last compaction summary message, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        last_compaction_seq: Option<u64>,
     },
     Permission {
         request: PermissionRequest,

@@ -1027,6 +1027,7 @@ fn session_events() -> Samples<SessionEvent> {
                 total_messages: 3,
                 start_seq: 1,
                 layout_metas: layout_metas(),
+                last_compaction_seq: None,
             },
         ),
         (

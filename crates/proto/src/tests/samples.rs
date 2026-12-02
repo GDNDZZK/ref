@@ -459,6 +459,7 @@ pub fn snapshot() -> SessionSnapshot {
         total_messages: 3,
         start_seq: 1,
         layout_metas: layout_metas(),
+        last_compaction_seq: None,
         pending_permissions: vec![permission_request()],
         pending_questions: vec![question_request()],
         queued: vec![peer_message()],

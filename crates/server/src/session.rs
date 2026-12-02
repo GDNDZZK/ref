@@ -187,6 +187,14 @@ impl SessionState {
         self.messages.iter().rposition(|m| m.id == id)
     }
 
+    /// 0-based sequence index of the last compaction summary message, if any.
+    pub(crate) fn last_compaction_seq(&self) -> Option<u64> {
+        self.messages
+            .iter()
+            .rposition(|m| m.role == Role::User && m.source == MessageSource::Compaction)
+            .map(|idx| self.window_start_seq + idx as u64)
+    }
+
     /// `Reset` event with the newest page of messages.
     pub(crate) fn reset_event(&self) -> SessionEvent {
         let total_messages = self.window_start_seq + self.messages.len() as u64;
@@ -199,6 +207,7 @@ impl SessionState {
             total_messages,
             start_seq,
             layout_metas: Vec::new(),
+            last_compaction_seq: self.last_compaction_seq(),
         }
     }
 }

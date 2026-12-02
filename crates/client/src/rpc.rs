@@ -886,6 +886,7 @@ mod tests {
                                 height: None,
                             }],
                         }],
+                        last_compaction_seq: None,
                         pending_permissions: vec![],
                         pending_questions: vec![],
                         queued: vec![],

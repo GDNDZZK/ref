@@ -347,3 +347,63 @@ fn compaction_stream_defaults_and_roundtrip() {
         other => panic!("not compaction_stream: {other:?}"),
     }
 }
+
+#[test]
+fn snapshot_and_reset_last_compaction_seq_optional_and_roundtrips() {
+    let mut snap = super::samples::snapshot();
+    assert_eq!(snap.last_compaction_seq, None);
+    let omitted = serde_json::to_value(&snap).unwrap();
+    assert!(omitted.get("last_compaction_seq").is_none());
+    let parsed_omitted: SessionSnapshot = serde_json::from_value(omitted).unwrap();
+    assert_eq!(parsed_omitted.last_compaction_seq, None);
+
+    snap.last_compaction_seq = Some(42);
+    let with_seq = serde_json::to_string(&snap).unwrap();
+    assert!(
+        with_seq.contains("\"last_compaction_seq\":42"),
+        "{with_seq}"
+    );
+    let parsed_with_seq: SessionSnapshot = serde_json::from_str(&with_seq).unwrap();
+    assert_eq!(parsed_with_seq.last_compaction_seq, Some(42));
+
+    let reset_none = SessionEvent::Reset {
+        messages: vec![],
+        more_before: false,
+        total_messages: 0,
+        start_seq: 0,
+        layout_metas: vec![],
+        last_compaction_seq: None,
+    };
+    let reset_omitted = serde_json::to_value(&reset_none).unwrap();
+    assert!(reset_omitted.get("last_compaction_seq").is_none());
+    let parsed_reset_none: SessionEvent = serde_json::from_value(reset_omitted).unwrap();
+    match parsed_reset_none {
+        SessionEvent::Reset {
+            last_compaction_seq,
+            ..
+        } => assert_eq!(last_compaction_seq, None),
+        other => panic!("not reset: {other:?}"),
+    }
+
+    let reset_some = SessionEvent::Reset {
+        messages: vec![],
+        more_before: false,
+        total_messages: 50,
+        start_seq: 45,
+        layout_metas: vec![],
+        last_compaction_seq: Some(42),
+    };
+    let reset_json = serde_json::to_string(&reset_some).unwrap();
+    assert!(
+        reset_json.contains("\"last_compaction_seq\":42"),
+        "{reset_json}"
+    );
+    let parsed_reset_some: SessionEvent = serde_json::from_str(&reset_json).unwrap();
+    match parsed_reset_some {
+        SessionEvent::Reset {
+            last_compaction_seq,
+            ..
+        } => assert_eq!(last_compaction_seq, Some(42)),
+        other => panic!("not reset: {other:?}"),
+    }
+}

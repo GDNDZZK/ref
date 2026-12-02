@@ -693,6 +693,7 @@ async fn attach(
             total_messages,
             start_seq,
             layout_metas: Vec::new(),
+            last_compaction_seq: st.last_compaction_seq(),
             pending_permissions: st.perms.iter().map(|p| p.request.clone()).collect(),
             pending_questions: st.questions.iter().map(|p| p.request.clone()).collect(),
             queued,
@@ -2062,6 +2063,205 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(undone["text"], "kept human");
+
+        let _ = hub.store.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn attach_and_reset_report_last_compaction_seq() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!(
+                "ref-api-compaction-seq-{}",
+                crate::util::random_hex(8)
+            ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut opts = crate::HubOptions::new(dir.clone());
+        opts.home = None;
+        let hub = Hub::new(opts);
+
+        let mk_msg = |id: &str, src: MessageSource, text: &str| Message {
+            id: id.into(),
+            role: Role::User,
+            time: 1,
+            time_end: None,
+            source: src,
+            parts: vec![Part::Text {
+                text: text.into(),
+                time: 1,
+            }],
+            model: None,
+            agent: None,
+            usage: None,
+            error: None,
+        };
+        let mk_info = |id: &str, name: &str| SessionInfo {
+            id: id.into(),
+            name: name.into(),
+            title: String::new(),
+            agent: "build".into(),
+            model: Default::default(),
+            cwd: "/tmp".into(),
+            created_at: 1,
+            updated_at: 2,
+            status: ref_proto::SessionStatus::Idle,
+            attached: 0,
+            live: false,
+            parent: None,
+            must_report: false,
+            context: Default::default(),
+            todos: Vec::new(),
+            busy_since: None,
+            last_error: None,
+            pinned_at: None,
+        };
+
+        let mut compacted_msgs = vec![
+            mk_msg("m0", MessageSource::Human, "before compaction"),
+            mk_msg("m1", MessageSource::Compaction, "summary"),
+        ];
+        for i in 2..=105 {
+            compacted_msgs.push(mk_msg(
+                &format!("m{i}"),
+                MessageSource::Human,
+                &format!("msg {i}"),
+            ));
+        }
+        hub.store.save(crate::store::Persisted {
+            info: mk_info("ses_compacted_api", "compacted-api"),
+            messages: compacted_msgs,
+            reported: false,
+            context_notice: false,
+            model_explicit: false,
+            window_start_seq: 0,
+            force_persist: false,
+        });
+        hub.store.save(crate::store::Persisted {
+            info: mk_info("ses_uncompacted_api", "uncompacted-api"),
+            messages: vec![
+                mk_msg("u0", MessageSource::Human, "first"),
+                mk_msg("u1", MessageSource::Human, "second"),
+            ],
+            reported: false,
+            context_notice: false,
+            model_explicit: false,
+            window_start_seq: 0,
+            force_persist: false,
+        });
+        hub.store.flush().unwrap();
+
+        let conn = hub.add_conn();
+        conn.lock().hello = true;
+
+        // Compacted session: compaction at seq 1 is earlier than tail-page start_seq (6).
+        let snap = handle(
+            &hub,
+            &conn,
+            Request::Attach {
+                session_id: "ses_compacted_api".into(),
+                foreground: true,
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(snap["snapshot"]["total_messages"], 106);
+        assert_eq!(snap["snapshot"]["start_seq"], 6);
+        assert_eq!(snap["snapshot"]["last_compaction_seq"], 1);
+        let parsed_snap: SessionSnapshot =
+            serde_json::from_value(snap["snapshot"].clone()).unwrap();
+        assert_eq!(parsed_snap.last_compaction_seq, Some(1));
+
+        // Reset (via Undo) also reports last_compaction_seq == Some(1) even when start_seq > 1.
+        let _ = conn.out.drain();
+        handle(
+            &hub,
+            &conn,
+            Request::Undo {
+                session_id: "ses_compacted_api".into(),
+                message_id: Some("m105".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let reset_event = conn
+            .out
+            .drain()
+            .into_iter()
+            .find_map(|f| match f {
+                ref_proto::ServerFrame::Event { event, .. }
+                    if matches!(event, ref_proto::SessionEvent::Reset { .. }) =>
+                {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .expect("reset event");
+        match &reset_event {
+            ref_proto::SessionEvent::Reset {
+                start_seq,
+                last_compaction_seq,
+                ..
+            } => {
+                assert_eq!(*start_seq, 5);
+                assert_eq!(*last_compaction_seq, Some(1));
+            }
+            other => panic!("not reset: {other:?}"),
+        }
+        let reset_val = serde_json::to_value(&reset_event).unwrap();
+        assert_eq!(reset_val["last_compaction_seq"], 1);
+
+        // Uncompacted session: Attach and Reset both return None and omit the field on the wire.
+        let uncomp_snap = handle(
+            &hub,
+            &conn,
+            Request::Attach {
+                session_id: "ses_uncompacted_api".into(),
+                foreground: true,
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(uncomp_snap["snapshot"].get("last_compaction_seq").is_none());
+        let parsed_uncomp: SessionSnapshot =
+            serde_json::from_value(uncomp_snap["snapshot"].clone()).unwrap();
+        assert_eq!(parsed_uncomp.last_compaction_seq, None);
+
+        let _ = conn.out.drain();
+        handle(
+            &hub,
+            &conn,
+            Request::Undo {
+                session_id: "ses_uncompacted_api".into(),
+                message_id: Some("u1".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let uncomp_reset = conn
+            .out
+            .drain()
+            .into_iter()
+            .find_map(|f| match f {
+                ref_proto::ServerFrame::Event { event, .. }
+                    if matches!(event, ref_proto::SessionEvent::Reset { .. }) =>
+                {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .expect("uncompacted reset event");
+        match &uncomp_reset {
+            ref_proto::SessionEvent::Reset {
+                last_compaction_seq,
+                ..
+            } => assert_eq!(*last_compaction_seq, None),
+            other => panic!("not reset: {other:?}"),
+        }
+        let uncomp_reset_val = serde_json::to_value(&uncomp_reset).unwrap();
+        assert!(uncomp_reset_val.get("last_compaction_seq").is_none());
 
         let _ = hub.store.close();
         let _ = std::fs::remove_dir_all(&dir);
