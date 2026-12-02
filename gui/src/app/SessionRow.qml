@@ -51,6 +51,7 @@ Item {
 	readonly property bool showPinButton: row.pinned || row.showHoverActions
 	readonly property bool showCloseButton: row.allowClose && row.showHoverActions
 	readonly property bool canDetach: isCurrent && !Workspace.splitView
+	readonly property bool canUnfocusTile: Workspace.splitView && !Workspace.floatingMode && isTile && Workspace.zoomedId === "" && Workspace.focusedTileId === sessionId
 	readonly property var rootPalette: [Theme.agentBlue, Theme.agentPurple, Theme.agentGreen, Theme.agentOrange, Theme.agentCyan, Theme.agentYellow, Theme.agentRed]
 	readonly property bool hasRoot: rootId !== ""
 	readonly property color tileBarColor: !hasRoot
@@ -467,6 +468,8 @@ Item {
 				return
 			if (row.canDetach)
 				Workspace.detachCurrent()
+			else if (row.canUnfocusTile)
+				Workspace.focusTile("")
 			else
 				Workspace.openSession(row.sessionId)
 		}

@@ -2541,6 +2541,16 @@ $ARGUMENTS</translation>
         <source>Yesterday</source>
         <translation>昨天</translation>
     </message>
+    <message>
+        <location filename="../src/app/Format.qml" line="75"/>
+        <source>MMM d</source>
+        <translation>M月d日</translation>
+    </message>
+    <message>
+        <location filename="../src/app/Format.qml" line="75"/>
+        <source>MMM d, yyyy</source>
+        <translation>yyyy年M月d日</translation>
+    </message>
 </context>
 <context>
     <name>GenericBody</name>

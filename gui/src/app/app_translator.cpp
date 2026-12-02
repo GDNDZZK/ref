@@ -33,14 +33,17 @@ void AppTranslator::setLanguage(const QString& language)
 	}
 	if(language != Settings::English)
 	{
-		const QLocale locale = language == Settings::System ? QLocale() : QLocale(language);
+		const QLocale locale = language == Settings::System ? QLocale::system() : QLocale(language);
 		if(install(locale))
 		{
+			QLocale::setDefault(locale);
 			return;
 		}
 	}
 	// English, or a language without a file: the English text only needs its plural forms.
-	if(!install(QLocale(QLocale::English)))
+	const QLocale fallback(QLocale::English);
+	QLocale::setDefault(fallback);
+	if(!install(fallback))
 	{
 		qCWarning(lcTranslator) << "cannot load the English translation; plural forms stay unresolved";
 	}

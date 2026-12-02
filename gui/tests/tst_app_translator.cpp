@@ -1,6 +1,12 @@
 #include "app/app_translator.h"
 #include "workspace/settings.h"
 
+#include <QDate>
+#include <QDateTime>
+#include <QLocale>
+#include <QQmlEngine>
+#include <QTime>
+#include <QTranslator>
 #include <QtTest>
 
 using namespace Qt::StringLiterals;
@@ -28,6 +34,16 @@ class TestAppTranslator : public QObject
 	Q_OBJECT
 
 private slots:
+	void initTestCase()
+	{
+		m_initialLocale = QLocale();
+	}
+
+	void cleanup()
+	{
+		QLocale::setDefault(m_initialLocale);
+	}
+
 	void englishHasItsPluralForms()
 	{
 		AppTranslator translator;
@@ -52,13 +68,25 @@ private slots:
 
 	void theSystemLanguageDecides()
 	{
-		const QLocale before = QLocale();
-		QLocale::setDefault(QLocale(u"fr_FR"_s));
 		AppTranslator translator;
-		translator.setLanguage(Settings::System);
+		translator.setLanguage(u"zh_CN"_s);
+		QCOMPARE(QLocale().language(), QLocale::Chinese);
 
-		QCOMPARE(moreLines(1), u"Show 1 more line"_s);
-		QLocale::setDefault(before);
+		translator.setLanguage(Settings::System);
+		QTranslator probe;
+		const bool systemLoaded = probe.load(QLocale::system(), u"ref-gui"_s, u"_"_s, u":/i18n"_s);
+		const QString expected = systemLoaded
+			? probe.translate("LineView", "Show %n more line(s)", "", 1)
+			: u"Show 1 more line"_s;
+		QCOMPARE(moreLines(1), expected);
+		if(systemLoaded && QLocale::system().language() == QLocale::Chinese)
+		{
+			QCOMPARE(QLocale(), QLocale::system());
+		}
+		else if(!systemLoaded)
+		{
+			QCOMPARE(QLocale(), QLocale(QLocale::English));
+		}
 	}
 
 	void chineseKeepsItsWordOrder()
@@ -79,6 +107,8 @@ private slots:
 		QCOMPARE(QCoreApplication::translate("MessagePositionButton", "Top"), u"到顶"_s);
 		QCOMPARE(QCoreApplication::translate("MessagePositionButton", "Bottom"), u"到底"_s);
 		QCOMPARE(QCoreApplication::translate("MessagePositionButton", "Go"), u"跳转"_s);
+		QCOMPARE(QCoreApplication::translate("Format", "MMM d"), u"M月d日"_s);
+		QCOMPARE(QCoreApplication::translate("Format", "MMM d, yyyy"), u"yyyy年M月d日"_s);
 	}
 
 	void changingTheLanguageTakesEffectAtOnce()
@@ -89,7 +119,56 @@ private slots:
 
 		QCOMPARE(moreLines(2), u"Show 2 more lines"_s);
 	}
+
+	void relativeTimeFormatsDatesAccordingToLanguage()
+	{
+		AppTranslator translator;
+		QQmlEngine engine;
+		QObject* format = engine.singletonInstance<QObject*>(u"RefGui"_s, u"Format"_s);
+		QVERIFY(format != nullptr);
+
+		const auto formatRelativeTime = [format](const QDate& date) -> QString {
+			const qint64 ms = QDateTime(date, QTime(12, 0)).toMSecsSinceEpoch();
+			QVariant result;
+			const bool ok = QMetaObject::invokeMethod(format, "relativeTime", Q_RETURN_ARG(QVariant, result), Q_ARG(QVariant, static_cast<double>(ms)));
+			return ok ? result.toString() : QString();
+		};
+
+		const QDate today = QDate::currentDate();
+		const QDate lastYearNov27(today.year() - 1, 11, 27);
+		const QDate nov27ThisYear(today.year(), 11, 27);
+		const QDate sameYearPast = today >= QDate(today.year(), 11, 29) ? nov27ThisYear : today.addDays(-3);
+
+		translator.setLanguage(Settings::English);
+		QCOMPARE(formatRelativeTime(lastYearNov27),
+		         QLocale(QLocale::English).toString(lastYearNov27, u"MMM d, yyyy"_s));
+		if(sameYearPast.year() == today.year())
+		{
+			QCOMPARE(formatRelativeTime(sameYearPast),
+			         QLocale(QLocale::English).toString(sameYearPast, u"MMM d"_s));
+			if(sameYearPast == nov27ThisYear)
+			{
+				QCOMPARE(formatRelativeTime(nov27ThisYear), u"Nov 27"_s);
+			}
+		}
+
+		translator.setLanguage(u"zh_CN"_s);
+		QCOMPARE(formatRelativeTime(lastYearNov27),
+		         QLocale(u"zh_CN"_s).toString(lastYearNov27, u"yyyy年M月d日"_s));
+		if(sameYearPast.year() == today.year())
+		{
+			QCOMPARE(formatRelativeTime(sameYearPast),
+			         QLocale(u"zh_CN"_s).toString(sameYearPast, u"M月d日"_s));
+			if(sameYearPast == nov27ThisYear)
+			{
+				QCOMPARE(formatRelativeTime(nov27ThisYear), u"11月27日"_s);
+			}
+		}
+	}
+
+private:
+	QLocale m_initialLocale;
 };
 
-QTEST_GUILESS_MAIN(TestAppTranslator)
+QTEST_MAIN(TestAppTranslator)
 #include "tst_app_translator.moc"

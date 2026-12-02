@@ -72,7 +72,7 @@ QtObject {
 		const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)
 		if (isSameDay(then, yesterday))
 			return qsTr("Yesterday")
-		return then.getFullYear() === now.getFullYear() ? Qt.formatDate(then, "MMM d") : Qt.formatDate(then, "MMM d, yyyy")
+		return then.getFullYear() === now.getFullYear() ? then.toLocaleDateString(Qt.locale(), qsTr("MMM d")) : then.toLocaleDateString(Qt.locale(), qsTr("MMM d, yyyy"))
 	}
 
 	// The local path of a file: URL.

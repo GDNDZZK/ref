@@ -35,6 +35,7 @@
 #include <QQuickWindow>
 #include <QScopeGuard>
 #include <QSignalSpy>
+#include <QStyleHints>
 #include <QTemporaryDir>
 #include <QTextBlock>
 #include <QTextDocument>
@@ -747,6 +748,7 @@ private slots:
 	void sessionRowSubtitleShowsPeerNameOnlyWhenDistinctAndNonUrgent();
 	void messagePositionPopupSteppersAndQuickButtonsJumpCleanly();
 	void sessionRowTileBarMatchesTileRootColorInSplitView();
+	void sessionRowSplitClickTogglesTileFocusUnlessZoomed();
 	void cleanupTestCase();
 };
 
@@ -3983,8 +3985,8 @@ void TestMainWindow::sidebarHistoryFilterMenuAndCustomHeightCollapseWork()
 	{
 		f.stub.add(u"ses_extra_%1"_s.arg(i), 10 + i);
 	}
-	f.stub.addHistory(u"hist_spawned"_s, sessionInfoJson(u"hist_spawned"_s, {.title = u"Spawned job"_s, .cwd = u"/work"_s, .createdAt = 5, .live = false, .parent = u"ses_a"_s}));
-	f.stub.addHistory(u"hist_other"_s, sessionInfoJson(u"hist_other"_s, {.title = u"Other dir job"_s, .cwd = u"/other"_s, .createdAt = 6, .live = false}));
+	f.stub.addHistory(u"hist_spawned"_s, sessionInfoJson(u"hist_spawned"_s, {.name = u"worker-spawned"_s, .title = u"Spawned job"_s, .cwd = u"/work"_s, .createdAt = 5, .live = false, .parent = u"ses_a"_s}));
+	f.stub.addHistory(u"hist_other"_s, sessionInfoJson(u"hist_other"_s, {.name = u"Other dir job"_s, .cwd = u"/other"_s, .createdAt = 6, .live = false}));
 	f.stub.broadcastSessions();
 	f.workspace->refreshHistory();
 	QTRY_COMPARE(f.workspace->history()->rowCount(), 2);
@@ -4013,10 +4015,10 @@ void TestMainWindow::sidebarHistoryFilterMenuAndCustomHeightCollapseWork()
 	auto* filterBtn = findItem(sidebar, [](QQuickItem* i) { return i->objectName() == u"historyFilterButton"_s; });
 	QVERIFY(runningList && historyHeader && historyBody && filterBtn);
 
-	// 1) HistoryRow displays "· ⟲ Planner" for spawned session.
+	// 1) HistoryRow displays "· ⟲ Planner" and distinct peerName for spawned session.
 	QTRY_VERIFY(findItem(historyBody, [](QQuickItem* item) {
 		return QByteArray(item->metaObject()->className()).startsWith("QQuickText")
-		       && item->property("text").toString().contains(u"\u27f2 Planner"_s);
+		       && item->property("text").toString().contains(u"\u27f2 Planner · worker-spawned"_s);
 	}) != nullptr);
 
 	// 2) Scheme B history filter menu toggles User-created and Only current directory.
@@ -4074,6 +4076,8 @@ void TestMainWindow::sidebarHistoryFilterMenuAndCustomHeightCollapseWork()
 		});
 		return spawnedRowPtr != nullptr && otherRow != nullptr;
 	}());
+	QVERIFY(spawnedRowPtr->property("detailText").toString().contains(u"\u27f2 Planner · worker-spawned"_s));
+	QVERIFY(!otherRow->property("detailText").toString().contains(u"Other dir job"_s));
 	QPointer<QObject> rowMenu;
 	for(QObject* ch : spawnedRowPtr->children())
 	{
@@ -5462,6 +5466,96 @@ void TestMainWindow::sessionRowTileBarMatchesTileRootColorInSplitView()
 	QTRY_COMPARE(barParent->property("color").value<QColor>(), mutedLight);
 	QTRY_COMPARE(barChild->property("color").value<QColor>(), tileRootLight);
 	QVERIFY2(warningSpy.isEmpty(), "SessionRow tile bar color test emitted QML warnings");
+}
+
+void TestMainWindow::sessionRowSplitClickTogglesTileFocusUnlessZoomed()
+{
+	MainFixture f;
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_a"_s);
+	QTRY_COMPARE(f.workspace->sessions()->rowCount(), 2);
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	const auto flushBeforeEngineTeardown = qScopeGuard([&] {
+		created.reset();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		engine.clearSingletons();
+		engine.clearComponentCache();
+		engine.collectGarbage();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+	});
+	window->resize(1100, 720);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	f.workspace->toggleSplit();
+	QTRY_VERIFY(f.workspace->isSplitView());
+	QVERIFY(f.workspace->focusedTileId().isEmpty());
+
+	auto* runningList = findItem(window->contentItem(), [](QQuickItem* item) { return item->objectName() == u"runningList"_s; });
+	QVERIFY(runningList != nullptr);
+	QQuickItem* rowB = nullptr;
+	QTRY_VERIFY([&] {
+		rowB = findItem(runningList, [](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("SessionRow_QMLTYPE")
+			       && item->property("sessionId").toString() == u"ses_b"_s;
+		});
+		return rowB != nullptr && rowB->isVisible() && rowB->width() > 0.0 && rowB->height() > 0.0
+		       && rowB->property("isTile").toBool();
+	}());
+	QVERIFY(!rowB->property("isCurrent").toBool());
+
+	const auto clickRowB = [&](qreal xFactor) {
+		const QPoint pt = rowB->mapToScene(QPointF(rowB->width() * xFactor, rowB->height() / 2.0)).toPoint();
+		QTest::mouseMove(window, pt);
+		QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, pt);
+	};
+
+	// 1) First click on a background tile's SessionRow focuses it and highlights the row.
+	clickRowB(0.25);
+	QTRY_COMPARE(f.workspace->focusedTileId(), u"ses_b"_s);
+	QTRY_VERIFY(rowB->property("isCurrent").toBool());
+	QVERIFY(!rowB->property("renaming").toBool());
+
+	// 2) Second click on the already-focused SessionRow clears focus without leaving split view.
+	QTest::qWait(QGuiApplication::styleHints()->mouseDoubleClickInterval() + 50);
+	clickRowB(0.50);
+	QTRY_COMPARE(f.workspace->focusedTileId(), QString());
+	QTRY_VERIFY(!rowB->property("isCurrent").toBool());
+	QVERIFY(f.workspace->isSplitView());
+	QVERIFY(!rowB->property("renaming").toBool());
+
+	// 3) When that tile is zoomed, clicking its SessionRow keeps it zoomed and focused.
+	f.workspace->zoomTile(u"ses_b"_s);
+	QTRY_COMPARE(f.workspace->zoomedId(), u"ses_b"_s);
+	QTRY_COMPARE(f.workspace->focusedTileId(), u"ses_b"_s);
+	QTRY_VERIFY(rowB->property("isCurrent").toBool());
+
+	QTest::qWait(QGuiApplication::styleHints()->mouseDoubleClickInterval() + 50);
+	clickRowB(0.25);
+	QTest::qWait(50);
+	QCOMPARE(f.workspace->zoomedId(), u"ses_b"_s);
+	QCOMPARE(f.workspace->focusedTileId(), u"ses_b"_s);
+	QVERIFY(rowB->property("isCurrent").toBool());
+	QVERIFY(f.workspace->isSplitView());
+	QVERIFY(!rowB->property("renaming").toBool());
+
+	QVERIFY2(warningSpy.isEmpty(), "SessionRow split click toggle test emitted QML warnings");
 }
 
 QTEST_MAIN(TestMainWindow)

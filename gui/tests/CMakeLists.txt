@@ -122,8 +122,15 @@ endif()
 # The translator is part of the program; the test compiles it and embeds the translations like the program does.
 refgui_add_test(tst_app_translator
 	SOURCES ${PROJECT_SOURCE_DIR}/src/app/app_translator.cpp ${PROJECT_SOURCE_DIR}/src/app/app_translator.h
-	LIBS refgui_workspace
+	LIBS refgui_workspace Qt6::Gui Qt6::Qml Qt6::Quick
 )
+set_source_files_properties("${PROJECT_SOURCE_DIR}/src/app/Format.qml" PROPERTIES QT_RESOURCE_ALIAS "Format.qml" QT_QML_SINGLETON_TYPE TRUE)
+qt_add_qml_module(tst_app_translator
+	URI RefGui
+	OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/app_translator_qml/RefGui
+	QML_FILES ${PROJECT_SOURCE_DIR}/src/app/Format.qml
+)
+set_tests_properties(tst_app_translator PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QML_IMPORT_PATH=${qml_import_path}")
 qt_add_lrelease(TS_FILES ${PROJECT_SOURCE_DIR}/translations/ref-gui_zh_CN.ts ${PROJECT_SOURCE_DIR}/translations/ref-gui_en.ts
 	QM_FILES_OUTPUT_VARIABLE translator_test_qm_files)
 qt_add_resources(tst_app_translator translator_test_i18n PREFIX "/i18n" BASE "${CMAKE_CURRENT_BINARY_DIR}" FILES ${translator_test_qm_files})

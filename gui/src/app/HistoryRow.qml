@@ -12,11 +12,21 @@ Item {
 	required property string parentId
 	required property string creatorName
 	required property bool pinned
+	required property string name
 
 	readonly property string creatorLabel: row.parentId !== "" ? (row.creatorName !== "" ? row.creatorName : row.parentId) : ""
-	readonly property string detailText: creatorLabel !== ""
-		? row.dirName + " · " + Format.relativeTime(row.updatedAt) + " · \u27f2 " + creatorLabel
-		: row.dirName + " · " + Format.relativeTime(row.updatedAt)
+	readonly property string detailText: {
+		const parts = []
+		if (row.dirName !== "")
+			parts.push(row.dirName)
+		parts.push(Format.relativeTime(row.updatedAt))
+		if (creatorLabel !== "")
+			parts.push("\u27f2 " + creatorLabel)
+		const peerName = row.name.trim()
+		if (peerName !== "" && peerName !== row.displayTitle.trim())
+			parts.push(peerName)
+		return parts.join(" · ")
+	}
 
 	width: ListView.view ? ListView.view.width : 0
 	height: Theme.sidebarHistoryRowHeight
