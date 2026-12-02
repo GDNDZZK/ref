@@ -35,7 +35,7 @@
 - **原生 Qt 桌面 GUI（`ref-gui`），而非 Electron 套壳。** `ref-gui` 直接基于 Qt 6 / Qt Quick 原生渲染，不内嵌浏览器外壳，在高并发分屏视图下依然流畅跟手，并提供原生两态置顶悬浮球与系统通知。配套的 `ref-web` 内嵌轻量 Vue 3 前端（支持可选 HTTPS 与 XChaCha20-Poly1305 信道加密），便于跨设备、手机与局域网访问。
 - **彻底的服务端-界面分离。** `ref-server` 负责运行会话、智能体循环、LLM 调用、工具与权限；`ref`、`ref-gui` 和 `ref-web` 共用同一后端，支持交互式热切换本地或远程后端（可临时切换或设为默认），终端、桌面 GUI 与浏览器可同时打开同一会话并无缝接力。按需拉起的本地 `ref-server` 会在最后一个窗口断开时退出；自行启动 `ref-server` 即可在无窗口打开时持续运行会话。
 - **原生多会话编排与分屏监控。** 子会话拥有独立身份（唯一 Peer 名称、创建者与根任务归属）及后端跨会话协作原语（`create_session`、`send_message`、`message_status`、`read_session`、`resume_session`、`close_session`、`list_sessions`）。分屏视图实时平铺全部后台会话，支持同源根任务色标、按直接父会话筛选、二次点击取消聚焦以及选中卡片随时人工接管；可通过暂存组（Stash）批量保存与恢复运行中的会话工作集。
-- **面向大型仓库与超长会话的工程细节。** Hashline 锚定编辑（`[path#TAG]`）会在文件视图过期时校验或重映射行号，避免写坏文件；细粒度工具权限（按命令、路径与 URL 模式配置允许/询问/拒绝）结合编辑预览 diff 与执行前可取消倒计时，兼顾效率与安全；依托 SQLite 区间按需加载与连续消息滑动窗口（默认 50 条），即便上万条消息也能轻松秒开与流畅浏览，配合右侧零请求拖拽预览滑块、`N / 总数` 快捷跳转、自动上下文压缩、限流与服务中断无限重试，以及跨提供商图片自动缩放。
+- **面向大型仓库与超长会话的工程细节。** Hashline 锚定编辑（`[path#TAG]`）会在文件视图过期时校验或重映射行号，避免写坏文件；细粒度工具权限（按命令、路径与 URL 模式配置允许/询问/拒绝）结合编辑预览 diff 与执行前可取消倒计时，兼顾效率与安全；依托 SQLite 区间按需加载与连续消息滑动窗口（默认 50 条），上万条消息的超长会话也能秒开并流畅浏览；此外，ref 还内置右侧零请求拖拽预览滑块、`N / 总数` 快捷跳转、自动上下文压缩、限流与服务中断无限重试，以及跨提供商图片自动缩放。
 - **多模型中立、可视化配置与 MCP。** 原生支持 Anthropic Messages、OpenAI Responses 及任意兼容 OpenAI 的 Chat Completions 端点（支持按智能体与 `small_model` 独立配置推理变体；无原生 Gemini 或 Bedrock 客户端），支持 stdio 与 Streamable HTTP 的 MCP 服务器，内置支持热重载的图形化 `ref.json` 多方案配置编辑器与完整中英双语界面。
 - **支持 Linux、macOS 与 Windows**（x86_64 与 arm64）。
 
@@ -73,7 +73,7 @@
 | 全部 | `ref-all-<version>-<platform>` | `ref`、`ref-gui`、`ref-web`、`ref-server` |
 
 | 系统 | `<platform>` 与文件类型 |
-|---|---|---|
+|---|---|
 | Linux x86_64 | `x86_64-unknown-linux-gnu.tar.gz` |
 | Linux arm64 | `aarch64-unknown-linux-gnu.tar.gz` |
 | macOS Apple 芯片 | `aarch64-apple-darwin.tar.gz` |
