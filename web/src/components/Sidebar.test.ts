@@ -34,9 +34,9 @@ function mountSidebar() {
   workspace.onFrame({
     kind: 'sessions',
     sessions: [
-      info({ id: 's1', name: 'alpha' }),
-      info({ id: 's2', name: 'beta', created_at: 2, attached: 0 }),
-      info({ id: 's3', name: 'gamma', created_at: 3, attached: 0 }),
+      info({ id: 's1', name: 'alpha', title: '' }),
+      info({ id: 's2', name: 'beta', title: '', created_at: 2, attached: 0 }),
+      info({ id: 's3', name: 'gamma', title: '', created_at: 3, attached: 0 }),
     ],
   })
   const wrapper = mount(Sidebar, {
@@ -128,6 +128,38 @@ describe('Sidebar', () => {
     await closeButtons[1]!.trigger('click')
     expect(dialogs.current).toBeUndefined()
     expect(closeSpy).toHaveBeenCalledWith('s2')
+    wrapper.unmount()
+  })
+
+  it('displays session title over peer name and renames title inline', async () => {
+    const { workspace, wrapper } = mountSidebar()
+    const renameSpy = vi.spyOn(workspace, 'renameSession').mockResolvedValue(undefined)
+    workspace.onFrame({
+      kind: 'sessions',
+      sessions: [
+        info({ id: 's1', name: 'alpha-peer', title: 'Fix parser', cwd: '/work/proj' }),
+        info({ id: 's2', name: 'beta-peer', title: '', cwd: '/work/proj', created_at: 2 }),
+      ],
+    })
+    await nextTick()
+
+    const rows = wrapper.findAll('.running .row')
+    expect(rows.map((row) => row.get('.title').text())).toEqual(['Fix parser', 'beta-peer'])
+    expect(rows[0]!.get('.subtitle').text()).toBe('proj')
+
+    await rows[0]!.get('.title').trigger('dblclick')
+    await nextTick()
+    const input = rows[0]!.get('input.edit')
+    expect((input.element as HTMLInputElement).value).toBe('Fix parser')
+    await input.trigger('keydown', { key: 'Enter' })
+    expect(renameSpy).not.toHaveBeenCalled()
+
+    await rows[0]!.get('.title').trigger('dblclick')
+    await nextTick()
+    const editInput = rows[0]!.get('input.edit')
+    await editInput.setValue('New title')
+    await editInput.trigger('keydown', { key: 'Enter' })
+    expect(renameSpy).toHaveBeenCalledWith('s1', 'New title')
     wrapper.unmount()
   })
 
@@ -750,7 +782,7 @@ describe('Sidebar', () => {
       workspace.cwd = '/proj'
       workspace.onFrame({
         kind: 'sessions',
-        sessions: [info({ id: 's1', name: 'lead', cwd: '/proj' })],
+        sessions: [info({ id: 's1', name: 'lead', title: '', cwd: '/proj' })],
       })
       workspace.currentId = 's1'
       workspace.sidebarHistoryLoaded = true

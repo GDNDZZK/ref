@@ -671,7 +671,7 @@ onBeforeUnmount(() => {
                   @open="open(info.id)"
                   @detach="report(workspace.detachCurrent())"
                   @close="close(info.id)"
-                  @rename="(name) => report(workspace.renameSession(info.id, name))"
+                  @rename="(title) => report(workspace.renameSession(info.id, title))"
                   @pin="(pinned) => report(workspace.setSessionPinned(info.id, pinned))"
                   @drag-start="(y) => startSessionDrag(info.id, y)"
                   @drag-move="moveSessionDrag"

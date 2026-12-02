@@ -15,6 +15,7 @@ import {
 import {
   configuredAgentOptions,
   configuredModelOptions,
+  configuredVariantOptions,
   normalizeProseInput,
   normalizeTrimmedString,
 } from '../../../config/sectionHelpers.ts'
@@ -42,7 +43,47 @@ const { t } = useI18n()
 
 const modelOptions = computed(() => configuredModelOptions(props.doc, props.serverModels))
 const agentOptions = computed(() => configuredAgentOptions(props.doc, props.serverAgents, false))
+function splitModelRef(raw: string): { base: string; variant: string } {
+  const trimmed = raw.trim()
+  if (trimmed === '') return { base: '', variant: '' }
+  const hash = trimmed.lastIndexOf('#')
+  if (hash < 0) return { base: trimmed, variant: '' }
+  return { base: trimmed.slice(0, hash).trim(), variant: trimmed.slice(hash + 1).trim() }
+}
 
+const smallModelParts = computed(() => splitModelRef(getStringAt(props.doc, ['small_model']) ?? ''))
+const smallModelVariantOptions = computed(() =>
+  smallModelParts.value.base !== ''
+    ? configuredVariantOptions(props.doc, smallModelParts.value.base, props.serverModels)
+    : [],
+)
+
+function updateSmallModel(raw: string): void {
+  const trimmed = raw.trim()
+  if (trimmed === '') {
+    patch(['small_model'], undefined)
+    return
+  }
+  if (trimmed.includes('#')) {
+    const parts = splitModelRef(trimmed)
+    if (parts.base === '') {
+      patch(['small_model'], undefined)
+      return
+    }
+    patch(['small_model'], parts.variant !== '' ? `${parts.base}#${parts.variant}` : parts.base)
+    return
+  }
+  const current = smallModelParts.value
+  const next = current.base === trimmed && current.variant !== '' ? `${trimmed}#${current.variant}` : trimmed
+  patch(['small_model'], next)
+}
+
+function updateSmallModelVariant(raw: string): void {
+  const base = smallModelParts.value.base
+  if (base === '') return
+  const variant = raw.trim()
+  patch(['small_model'], variant !== '' ? `${base}#${variant}` : base)
+}
 const triOptions = computed(() => [
   { value: 'default' as const, label: t('config.editor.triDefault') },
   { value: 'on' as const, label: t('config.editor.triOn') },
@@ -126,10 +167,28 @@ function writeTri(path: readonly string[], state: TriState): void {
       @reset="patch(['small_model'], undefined)"
     >
       <ModelField
-        :model-value="getStringAt(doc, ['small_model']) ?? ''"
+        :model-value="smallModelParts.base"
         :options="modelOptions"
         :label="t('config.editor.general.smallModel')"
-        @update:model-value="patchString(['small_model'], $event)"
+        @update:model-value="updateSmallModel($event)"
+      />
+    </FormRow>
+
+    <FormRow
+      :label="t('config.editor.general.smallModelVariant')"
+      :description="t('config.editor.general.smallModelVariantDesc')"
+      :can-reset="smallModelParts.variant !== ''"
+      @reset="updateSmallModelVariant('')"
+    >
+      <SelectField
+        :model-value="smallModelParts.variant"
+        :options="smallModelVariantOptions"
+        :disabled="smallModelParts.base === ''"
+        :placeholder="t('config.editor.general.smallModelVariantPlaceholder')"
+        :label="t('config.editor.general.smallModelVariant')"
+        editable
+        monospace
+        @update:model-value="updateSmallModelVariant($event)"
       />
     </FormRow>
 

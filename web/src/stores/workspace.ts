@@ -10,11 +10,12 @@ import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import { clamp } from '../clamp.ts'
 import { crossfade } from '../composables/crossfade.ts'
 import { emitDraftRestored } from '../composer/draftBus.ts'
+import { translate } from '../i18n/index.ts'
 import { ChatSession } from '../model/chatSession.ts'
 import { collapseWhitespace } from '../model/oneLine.ts'
 import type { EventFrame } from '../net/connection.ts'
 import { writeLocation } from '../net/location.ts'
-import { isWorkingSession } from '../shell/sessionRow.ts'
+import { isWorkingSession, sessionLabel } from '../shell/sessionRow.ts'
 import { neighbor } from '../shell/tileLayout.ts'
 import type { Rect } from '../shell/tileLayout.ts'
 import type { Startup } from '../net/startup.ts'
@@ -340,8 +341,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     await discard(id)
   }
 
-  async function renameSession(id: string, name: string): Promise<void> {
-    showInfo(await connection.getApi().rename(id, name))
+  async function renameSession(id: string, title: string): Promise<void> {
+    const updated = await connection.getApi().setTitle(id, title)
+    showInfo(updated)
+    if (history.value.some((session) => session.id === updated.id)) {
+      history.value = replaceHistoryEntry(history.value, updated)
+    }
+    if (sidebarHistory.value.some((session) => session.id === updated.id)) {
+      sidebarHistory.value = replaceHistoryEntry(sidebarHistory.value, updated)
+    }
+    notices.push('info', translate('command.rename.done', { title: sessionLabel(updated) }))
   }
 
   function replaceHistoryEntry(list: readonly SessionInfo[], updated: SessionInfo): SessionInfo[] {
@@ -426,6 +435,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   function peerCommand(sessionId: string, command: string, args?: string): Promise<string> {
     return connection.getApi().peerCommand(sessionId, command, args)
+  }
+
+  async function setPeerName(sessionId: string, name: string): Promise<string> {
+    const result = await peerCommand(sessionId, 'peers-name', name)
+    const message = result?.trim() || translate('command.peername.done', { name })
+    notices.push('info', message)
+    return result
   }
 
   function listDirs(
@@ -678,7 +694,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const session = chats.get(id)
     const isInBackground = mode.value === 'split' || id !== currentId.value
     if (event.type === 'error' && isInBackground) {
-      notices.push('error', errorToast(session?.info?.name ?? id, event.text))
+      const info = infoOf(id)
+      notices.push('error', errorToast(info ? sessionLabel(info) : id, event.text))
     }
     session?.applyEvent(event)
     if (event.type === 'closed') void discard(id).catch(notices.pushError)
@@ -949,6 +966,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     exportSession,
     hasWorkingSessions,
     peerCommand,
+    setPeerName,
     listDirs,
     refreshHistory,
     refreshSidebarHistory,

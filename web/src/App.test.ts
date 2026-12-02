@@ -6,6 +6,7 @@ import App from './App.vue'
 import { createAppI18n } from './i18n/index.ts'
 import { useConnectionStore } from './stores/connection.ts'
 import { useDialogsStore } from './stores/dialogs.ts'
+import { info } from './model/testMessages.ts'
 import { useWorkspaceStore } from './stores/workspace.ts'
 
 describe('App empty workspace state', () => {
@@ -97,6 +98,18 @@ describe('App empty workspace state', () => {
     workspace.zoomedId = 'ses_2'
     await nextTick()
     expect(wrapper.find('.split-filter').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('names the tab after the open session using unified title-first label', async () => {
+    const { wrapper, workspace } = mountApp()
+    workspace.onFrame({
+      kind: 'sessions',
+      sessions: [info({ id: 'ses_1', name: 'peer-a', title: 'Fix title' })],
+    })
+    workspace.currentId = 'ses_1'
+    await nextTick()
+    expect(document.title).toBe('Fix title · ref')
     wrapper.unmount()
   })
 })

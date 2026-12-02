@@ -152,7 +152,8 @@
       "title": "撤销上一条提示"
     },
     "rename": {
-      "title": "重命名会话"
+      "title": "重命名会话",
+      "done": "会话已重命名为“{title}”"
     },
     "cd": {
       "title": "更改此会话的工作目录"
@@ -169,8 +170,9 @@
     "peers": {
       "title": "列出可发消息的其他运行中会话"
     },
-    "peers-name": {
-      "title": "查看或设置此会话的对等名称"
+    "peername": {
+      "title": "查看或设置此会话的对等名称",
+      "done": "对等名称已设为“{name}”"
     },
     "peers-inbox": {
       "title": "收到的其他会话消息"
@@ -398,7 +400,7 @@
     "rename": {
       "title": "重命名会话",
       "action": "重命名",
-      "label": "会话名称"
+      "label": "会话标题"
     },
     "settings": {
       "title": "设置",
@@ -634,6 +636,9 @@
         "modelDesc": "智能体未单独指定模型时使用的默认模型（provider/model）。",
         "smallModel": "轻量 / 标题模型",
         "smallModelDesc": "用于生成会话标题的可选轻量模型。",
+        "smallModelVariant": "轻量模型思考强度",
+        "smallModelVariantDesc": "用于会话标题生成的可选模型变体 / 思考强度；留空则不传且不继承。",
+        "smallModelVariantPlaceholder": "不设置（不继承）",
         "defaultAgent": "默认智能体",
         "defaultAgentDesc": "新建会话默认选用的智能体（默认为 build）。",
         "compactionHeading": "上下文压缩",

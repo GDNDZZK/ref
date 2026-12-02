@@ -386,4 +386,36 @@ describe('StashDialog', () => {
 
     wrapper.unmount()
   })
+  it('labels running cards and stashed members uniformly by title over name', async () => {
+    const { wrapper, workspace } = mountStashDialog()
+    workspace.onFrame({
+      kind: 'sessions',
+      sessions: [info({ id: 's1', name: 'peer-live', title: 'Live Task', cwd: '/repo/a' })],
+    })
+    workspace.onFrame({
+      kind: 'groups_changed',
+      groups: [
+        group('g1', {
+          name: 'Work',
+          members: [
+            {
+              session_id: 's2',
+              position: 0,
+              info: info({
+                id: 's2',
+                name: 'peer-hist',
+                title: 'Archived Task',
+                cwd: '/repo/b',
+                live: false,
+              }),
+            },
+          ],
+        }),
+      ],
+    })
+    await nextTick()
+    expect(wrapper.get('.running-card .card-title').text()).toBe('Live Task')
+    expect(wrapper.get('.member-row .card-title').text()).toBe('Archived Task')
+    wrapper.unmount()
+  })
 })

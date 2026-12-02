@@ -12,6 +12,7 @@ import {
   relativeTime,
   rootTaskOf,
   rowState,
+  sessionLabel,
   runningTime,
   todoProgress,
 } from './sessionRow.ts'
@@ -101,17 +102,21 @@ describe('names', () => {
     expect(dirName('/')).toBe('/')
   })
 
-  it('labels a live session by its name, then its title, then its directory', () => {
-    expect(liveLabel(info({ title: 'Fix it', name: 'parser' }))).toBe('parser')
+  it('labels live and history sessions uniformly by one-line title, then name, then directory, then id', () => {
+    expect(sessionLabel(info({ title: 'Fix it', name: 'parser' }))).toBe('Fix it')
+    expect(sessionLabel(info({ title: 'Fix\n\n it \u0007 now', name: 'parser' }))).toBe('Fix it now')
+    expect(sessionLabel(info({ title: '  ', name: 'parser' }))).toBe('parser')
+    expect(sessionLabel(info({ title: '', name: ' ', cwd: '/home/me/ref/' }))).toBe('ref')
+    expect(sessionLabel(info({ id: 'ses_fallback', title: '', name: '', cwd: '' }))).toBe('ses_fallback')
+
+    const mixed = info({ title: 'Fix it', name: 'parser', live: true })
+    const past = info({ title: 'Fix it', name: 'parser', live: false })
+    expect(liveLabel(mixed)).toBe('Fix it')
+    expect(historyLabel(mixed)).toBe('Fix it')
+    expect(liveLabel(past)).toBe('Fix it')
+    expect(historyLabel(past)).toBe('Fix it')
     expect(liveLabel(info({ title: 'Fix\n  it\tnow', name: ' ' }))).toBe('Fix it now')
     expect(liveLabel(info({ title: '', name: '', cwd: '/home/me/ref/' }))).toBe('ref')
-  })
-
-  it('labels a history session by its one-line title, then its name', () => {
-    expect(historyLabel(info({ title: 'Fix it', name: 'parser' }))).toBe('Fix it')
-    expect(historyLabel(info({ title: 'Fix\n\n it \u0007 now', name: 'parser' }))).toBe('Fix it now')
-    expect(historyLabel(info({ title: '  ', name: 'parser' }))).toBe('parser')
-    expect(historyLabel(info({ title: '', name: ' ', cwd: '/home/me/ref/' }))).toBe('ref')
   })
 })
 
@@ -158,21 +163,24 @@ describe('matchesQuery', () => {
 
 describe('rootTaskOf and creatorKeywords', () => {
   it('walks parent up the live list and returns undefined for user-created sessions', () => {
-    const lead = info({ id: 's_lead', name: 'lead', parent: null })
-    const worker = info({ id: 's_worker', name: 'worker', parent: 's_lead' })
-    const leaf = info({ id: 's_leaf', name: 'leaf', parent: 's_worker' })
-    const orphan = info({ id: 's_orphan', name: 'orphan', parent: 's_gone' })
-    const live = [lead, worker, leaf, orphan]
+    const lead = info({ id: 's_lead', name: 'lead', title: '', parent: null })
+    const worker = info({ id: 's_worker', name: 'worker', title: '', parent: 's_lead' })
+    const leaf = info({ id: 's_leaf', name: 'leaf', title: '', parent: 's_worker' })
+    const orphan = info({ id: 's_orphan', name: 'orphan', title: '', parent: 's_gone' })
+    const titledLead = info({ id: 's_titled', name: 'lead', title: 'Lead Task', parent: null })
+    const titledChild = info({ id: 's_tchild', name: 'child', title: '', parent: 's_titled' })
+    const live = [lead, worker, leaf, orphan, titledLead, titledChild]
 
     expect(rootTaskOf(live, lead)).toBeUndefined()
     expect(rootTaskOf(live, worker)).toEqual({ id: 's_lead', name: 'lead' })
     expect(rootTaskOf(live, leaf)).toEqual({ id: 's_lead', name: 'lead' })
     expect(rootTaskOf(live, orphan)).toEqual({ id: 's_gone', name: 's_gone' })
+    expect(rootTaskOf(live, titledChild)).toEqual({ id: 's_titled', name: 'Lead Task' })
   })
 
   it('guards against cycles in parent references', () => {
-    const a = info({ id: 'a', name: 'alpha', parent: 'b' })
-    const b = info({ id: 'b', name: 'beta', parent: 'a' })
+    const a = info({ id: 'a', name: 'alpha', title: '', parent: 'b' })
+    const b = info({ id: 'b', name: 'beta', title: '', parent: 'a' })
     expect(rootTaskOf([a, b], a)).toEqual({ id: 'b', name: 'beta' })
   })
 
@@ -182,7 +190,7 @@ describe('rootTaskOf and creatorKeywords', () => {
     const orphan = info({ id: 's_orphan', name: 'orphan', parent: 's_gone' })
     const byId = new Map([lead, child, orphan].map((s) => [s.id, s]))
     expect(creatorKeywords(byId, lead)).toBe('')
-    expect(creatorKeywords(byId, child)).toBe('lead Lead Task s_lead')
+    expect(creatorKeywords(byId, child)).toBe('Lead Task lead s_lead')
     expect(creatorKeywords(byId, orphan)).toBe('s_gone')
   })
 })

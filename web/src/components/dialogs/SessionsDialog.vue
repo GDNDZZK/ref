@@ -8,11 +8,10 @@ import {
   creatorKeywords,
   creatorLabel,
   dirName,
-  historyLabel,
   isWorkingSession,
-  liveLabel,
   relativeTime,
   rowState,
+  sessionLabel,
 } from '../../shell/sessionRow.ts'
 import { useDialogsStore, type SessionsDialogMode } from '../../stores/dialogs.ts'
 import { useLayoutStore } from '../../stores/layout.ts'
@@ -66,11 +65,14 @@ const items = computed<SessionItem[]>(() => {
 
 const isLive = (item: SessionItem) => item.info.live || workspace.live.some((s) => s.id === item.key)
 
-const labelOf = (item: SessionItem) => (isLive(item) ? liveLabel(item.info) : historyLabel(item.info))
+const labelOf = (item: SessionItem) => sessionLabel(item.info)
 
 function searchText(item: SessionItem): string {
   const extra = creatorKeywords(sessionById.value, item.info)
-  return `${labelOf(item)} ${item.info.cwd} ${item.info.id}${extra ? ` ${extra}` : ''}`
+  const parts = [labelOf(item), item.info.title, item.info.name, item.info.cwd, item.info.id, extra]
+    .map((part) => part.trim())
+    .filter((part) => part !== '')
+  return [...new Set(parts)].join(' ')
 }
 function selectFilter(next: CreatorFilter, selectedKey: string | undefined): void {
   if (next === 'creator') {

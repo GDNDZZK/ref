@@ -117,6 +117,10 @@ export class RefApi {
   async rename(sessionId: string, name: string): Promise<SessionInfo> {
     return this.sessionResult({ op: 'rename', session_id: sessionId, name })
   }
+  async setTitle(sessionId: string, title: string): Promise<SessionInfo> {
+    return this.sessionResult({ op: 'set_title', session_id: sessionId, title })
+  }
+
   async setPinned(sessionId: string, pinned: boolean): Promise<SessionInfo> {
     return this.sessionResult({ op: 'set_pinned', session_id: sessionId, pinned })
   }

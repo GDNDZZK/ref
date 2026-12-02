@@ -4,7 +4,7 @@ import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { SessionInfo } from '../proto/generated'
 import { relativeTimeText } from '../shell/relativeTimeText.ts'
-import { dirName, historyLabel, relativeTime } from '../shell/sessionRow.ts'
+import { dirName, relativeTime, sessionLabel } from '../shell/sessionRow.ts'
 import ContextMenu from './ContextMenu.vue'
 import type { MenuItem } from './ContextMenu.vue'
 import Icon from './Icon.vue'
@@ -57,7 +57,7 @@ function openMenu(event: MouseEvent): void {
     @contextmenu.prevent="openMenu"
   >
     <div class="main">
-      <span class="title">{{ historyLabel(info) }}</span>
+      <span class="title">{{ sessionLabel(info) }}</span>
       <span class="subtitle">{{ subtitle }}</span>
     </div>
     <button

@@ -7,10 +7,10 @@ import { useNow } from '../composables/useNow.ts'
 import type { SessionInfo } from '../proto/generated'
 import {
   dirName,
-  liveLabel,
   needsAttention,
   rowState,
   runningTime,
+  sessionLabel,
   todoProgress,
 } from '../shell/sessionRow.ts'
 import AlertBadge from './AlertBadge.vue'
@@ -37,7 +37,7 @@ const emit = defineEmits<{
   open: []
   detach: []
   close: []
-  rename: [name: string]
+  rename: [title: string]
   pin: [pinned: boolean]
   dragStart: [clientY: number]
   dragMove: [clientY: number]
@@ -53,7 +53,7 @@ const now = useNow()
 const state = computed(() => rowState(props.info))
 const attention = computed(() => needsAttention(state.value))
 const progress = computed(() => todoProgress(props.info.todos))
-const title = computed(() => liveLabel(props.info))
+const title = computed(() => sessionLabel(props.info))
 const pinned = computed(() => props.info.pinned_at != null)
 
 // Line 2: what the session is doing, or else where it is and for how long.
@@ -100,7 +100,7 @@ const field = useTemplateRef<HTMLInputElement>('field')
 
 async function startRename(): Promise<void> {
   cancelPendingHold()
-  draft.value = props.info.name
+  draft.value = props.info.title.trim() || sessionLabel(props.info)
   editing.value = true
   await nextTick()
   field.value?.select()
@@ -109,8 +109,9 @@ async function startRename(): Promise<void> {
 function commitRename(): void {
   if (!editing.value) return
   editing.value = false
-  const name = draft.value.trim()
-  if (name !== '' && name !== props.info.name) emit('rename', name)
+  const next = draft.value.trim()
+  const current = props.info.title.trim() || sessionLabel(props.info)
+  if (next !== '' && next !== current) emit('rename', next)
 }
 
 function cancelRename(): void {

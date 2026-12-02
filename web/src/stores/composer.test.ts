@@ -48,7 +48,7 @@ describe('composer store', () => {
       'cd',
       'export',
       'close-session',
-      'peers-name',
+      'peername',
       'undo',
       'review',
     ]) {

@@ -17,11 +17,11 @@ function mountSessionsDialog() {
   workspace.onFrame({
     kind: 'sessions',
     sessions: [
-      info({ id: 'ses_lead', name: 'lead', parent: null, created_at: 1 }),
-      info({ id: 'ses_other', name: 'solo', parent: null, created_at: 2 }),
-      info({ id: 'ses_w1', name: 'worker-1', parent: 'ses_lead', created_at: 3 }),
-      info({ id: 'ses_w2', name: 'worker-2', parent: 'ses_lead', created_at: 4 }),
-      info({ id: 'ses_sub', name: 'sub-task', parent: 'ses_other', created_at: 5 }),
+      info({ id: 'ses_lead', name: 'lead', title: '', parent: null, created_at: 1 }),
+      info({ id: 'ses_other', name: 'solo', title: '', parent: null, created_at: 2 }),
+      info({ id: 'ses_w1', name: 'worker-1', title: '', parent: 'ses_lead', created_at: 3 }),
+      info({ id: 'ses_w2', name: 'worker-2', title: '', parent: 'ses_lead', created_at: 4 }),
+      info({ id: 'ses_sub', name: 'sub-task', title: '', parent: 'ses_other', created_at: 5 }),
     ],
   })
   const wrapper = mount(SessionsDialog, {
@@ -102,9 +102,9 @@ describe('SessionsDialog', () => {
     const closeSpy = vi.spyOn(workspace, 'closeSession').mockResolvedValue(undefined)
     workspace.onFrame({
       kind: 'sessions',
-      sessions: [info({ id: 'ses_live', name: 'live-one', status: { state: 'idle' } })],
+      sessions: [info({ id: 'ses_live', name: 'live-one', title: '', status: { state: 'idle' } })],
     })
-    workspace.history = [info({ id: 'ses_past', name: 'past-one', live: false })]
+    workspace.history = [info({ id: 'ses_past', name: 'past-one', title: '', live: false })]
     const wrapper = mount(SessionsDialog, {
       props: { mode: 'close' },
       global: { plugins: [pinia, createAppI18n(['en'])] },
@@ -133,5 +133,27 @@ describe('SessionsDialog', () => {
     })
     await agentsWrapper.get('button.text-button').trigger('click')
     expect(dialogs.current).toEqual({ kind: 'config', section: 'agents' })
+  })
+
+  it('labels live and history sessions uniformly by title over name and searches both', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const workspace = useWorkspaceStore()
+    workspace.onFrame({
+      kind: 'sessions',
+      sessions: [info({ id: 'ses_live', name: 'peer-live', title: 'Live Title', cwd: '/repo/a' })],
+    })
+    workspace.history = [
+      info({ id: 'ses_hist', name: 'peer-hist', title: 'Hist Title', cwd: '/repo/b', live: false }),
+    ]
+    const wrapper = mount(SessionsDialog, { global: { plugins: [pinia, createAppI18n(['en'])] } })
+    expect(rowNames(wrapper)).toEqual(['Live Title', 'Hist Title'])
+    expect(wrapper.findAll('.row .detail').map((node) => node.text())[0]).toBe('a')
+
+    const input = wrapper.get('input.field')
+    await input.setValue('peer-hist')
+    expect(rowNames(wrapper)).toEqual(['Hist Title'])
+    await input.setValue('Live Title')
+    expect(rowNames(wrapper)).toEqual(['Live Title'])
   })
 })

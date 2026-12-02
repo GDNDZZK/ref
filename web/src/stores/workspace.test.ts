@@ -1,6 +1,7 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
+import { createAppI18n } from '../i18n/index.ts'
 import { info, snapshot, userMessage } from '../model/testMessages.ts'
 import type { SessionInfo } from '../proto/generated'
 import type { ConnectionState } from '../net/connection.ts'
@@ -21,6 +22,8 @@ const api = {
   listGroups: vi.fn(),
   restoreGroupMember: vi.fn(),
   setPinned: vi.fn(),
+  setTitle: vi.fn(),
+  peerCommand: vi.fn(),
 }
 const connection = {
   getApi: () => api,
@@ -47,6 +50,7 @@ function setup(sessions: SessionInfo[]) {
 }
 
 beforeEach(() => {
+  createAppI18n(['en'])
   localStorage.clear()
   setActivePinia(createPinia())
   for (const fn of Object.values(api)) fn.mockReset().mockResolvedValue(undefined)
@@ -994,5 +998,55 @@ describe('session pinning', () => {
       expect(api.listHistory).toHaveBeenCalledWith({ cwd: undefined, limit: 200 })
       expect(workspace.history.map((entry) => entry.id)).toEqual(['h1'])
     })
+  })
+})
+
+describe('renameSession, setPeerName, and background error toast', () => {
+  it('renameSession calls api.setTitle, updates local state, and shows a toast', async () => {
+    const initial = session('ses_1', { title: 'Old title', name: 'worker' })
+    const updated = session('ses_1', { title: 'New title', name: 'worker' })
+    const workspace = setup([initial])
+    await workspace.openSession('ses_1')
+    workspace.history = [initial]
+    workspace.sidebarHistory = [initial]
+    api.setTitle.mockResolvedValueOnce(updated)
+
+    await workspace.renameSession('ses_1', 'New title')
+    expect(api.setTitle).toHaveBeenCalledWith('ses_1', 'New title')
+    expect(workspace.infoOf('ses_1')?.title).toBe('New title')
+    expect(workspace.history[0]?.title).toBe('New title')
+    expect(workspace.sidebarHistory[0]?.title).toBe('New title')
+    expect(useNoticesStore().notices.map((n) => [n.level, n.text])).toEqual([
+      ['info', 'Session renamed to "New title"'],
+    ])
+  })
+
+  it('setPeerName calls peerCommand peers-name and toasts the result', async () => {
+    const workspace = setup([session('ses_1')])
+    api.peerCommand.mockResolvedValueOnce('Renamed to "alice".')
+    await workspace.setPeerName('ses_1', 'alice')
+    expect(api.peerCommand).toHaveBeenCalledWith('ses_1', 'peers-name', 'alice')
+    expect(useNoticesStore().notices.map((n) => [n.level, n.text])).toEqual([['info', 'Renamed to "alice".']])
+  })
+
+  it('uses unified sessionLabel in background error toasts with id fallback', () => {
+    const workspace = setup([
+      session('ses_1', { title: 'Foreground', name: 'fg' }),
+      session('ses_2', { title: 'Titled bg', name: 'peer-bg' }),
+      session('ses_3', { title: '', name: 'named-bg' }),
+    ])
+    workspace.currentId = 'ses_1'
+    workspace.onFrame({ kind: 'event', session_id: 'ses_2', event: { type: 'error', text: 'bad one' } })
+    workspace.onFrame({ kind: 'event', session_id: 'ses_3', event: { type: 'error', text: 'bad two' } })
+    workspace.onFrame({
+      kind: 'event',
+      session_id: 'ses_missing',
+      event: { type: 'error', text: 'bad three' },
+    })
+    expect(useNoticesStore().notices.map((n) => n.text)).toEqual([
+      'Titled bg: bad one',
+      'named-bg: bad two',
+      'ses_missing: bad three',
+    ])
   })
 })

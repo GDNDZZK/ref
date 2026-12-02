@@ -26,7 +26,7 @@ import { usePermissionKeys } from './composables/usePermissionKeys.ts'
 import { useShortcuts } from './composables/useShortcuts.ts'
 import { APP_TITLE } from './notify/center.ts'
 import type { SessionInfo } from './proto/generated'
-import { creatorLabel, liveLabel } from './shell/sessionRow.ts'
+import { creatorLabel, sessionLabel } from './shell/sessionRow.ts'
 import { useCommandsStore } from './stores/commands.ts'
 import { useConnectionStore } from './stores/connection.ts'
 import { useDialogsStore } from './stores/dialogs.ts'
@@ -53,7 +53,7 @@ usePermissionKeys()
 
 // The tab is named after the open session.
 watch(
-  () => (workspace.current?.info ? liveLabel(workspace.current.info) : ''),
+  () => (workspace.current?.info ? sessionLabel(workspace.current.info) : ''),
   (title) => setBaseTitle(title ? `${title} · ${APP_TITLE}` : APP_TITLE),
   { immediate: true },
 )

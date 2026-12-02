@@ -28,8 +28,9 @@ describe('built-in commands', () => {
       expect(slashes).toContain(name)
     for (const name of ['close', 'close-session', 'export', 'copy', 'thinking', 'details', 'peers'])
       expect(slashes).toContain(name)
-    for (const name of ['peers-name', 'peers-inbox', 'peers-outbox', 'watch', 'sidebar', 'mcp', 'help'])
+    for (const name of ['peername', 'peers-inbox', 'peers-outbox', 'watch', 'sidebar', 'mcp', 'help'])
       expect(slashes).toContain(name)
+    expect(useCommandsStore().find('peername')?.aliases).toEqual(['peers-name'])
     expect(slashes).toContain('detach')
     expect(slashes).not.toContain('exit')
   })
@@ -223,5 +224,39 @@ describe('built-in commands', () => {
     workspace.focusTile('ses_1')
     const zoom = commands.find('zoom')!
     expect(zoom.enabled?.('ses_1')).toBe(true)
+  })
+
+  it('runs /rename via renameSession and /peername (or /peers-name) directly when given args', async () => {
+    registerBuiltinCommands()
+    const commands = useCommandsStore()
+    const workspace = useWorkspaceStore()
+    const dialogs = useDialogsStore()
+    workspace.currentId = 'ses_1'
+
+    const renameSpy = vi.spyOn(workspace, 'renameSession').mockResolvedValue(undefined)
+    const peerNameSpy = vi.spyOn(workspace, 'setPeerName').mockResolvedValue('Renamed to "worker".')
+
+    await commands.runSlash('/rename', 'ses_1')
+    expect(dialogs.current).toEqual({ kind: 'rename', sessionId: 'ses_1' })
+    dialogs.close()
+
+    await commands.runSlash('/rename Fix parser', 'ses_1')
+    expect(renameSpy).toHaveBeenCalledWith('ses_1', 'Fix parser')
+
+    await commands.runSlash('/peername', 'ses_1')
+    expect(dialogs.current).toEqual({ kind: 'peers', sessionId: 'ses_1', tab: 'name' })
+    dialogs.close()
+
+    await commands.runSlash('/peers-name', 'ses_1')
+    expect(dialogs.current).toEqual({ kind: 'peers', sessionId: 'ses_1', tab: 'name' })
+    dialogs.close()
+
+    await commands.runSlash('/peername worker', 'ses_1')
+    expect(peerNameSpy).toHaveBeenCalledWith('ses_1', 'worker')
+    expect(dialogs.current).toBeUndefined()
+
+    await commands.runSlash('/peers-name reviewer', 'ses_1')
+    expect(peerNameSpy).toHaveBeenCalledWith('ses_1', 'reviewer')
+    expect(dialogs.current).toBeUndefined()
   })
 })

@@ -70,6 +70,7 @@ const REQUEST_OPS = [
   'set_model',
   'set_agent',
   'rename',
+  'set_title',
   'set_pinned',
   'set_cwd',
   'compact',

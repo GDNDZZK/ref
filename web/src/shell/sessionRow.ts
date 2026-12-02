@@ -69,14 +69,17 @@ export function dirName(path: string): string {
   return parts[parts.length - 1] ?? path
 }
 
-// A live session is labelled by its name, as in the TUI; the title is secondary.
-export function liveLabel(info: SessionInfo): string {
-  return info.name.trim() || oneLine(info.title) || dirName(info.cwd)
+// A session (live or from history) is labelled by its one-line title, then its name, then its directory, then its id.
+export function sessionLabel(info: SessionInfo): string {
+  return oneLine(info.title) || info.name.trim() || dirName(info.cwd) || info.id
 }
 
-// A session from history is labelled by its one-line title, then its name, then its directory.
+export function liveLabel(info: SessionInfo): string {
+  return sessionLabel(info)
+}
+
 export function historyLabel(info: SessionInfo): string {
-  return oneLine(info.title) || info.name.trim() || dirName(info.cwd)
+  return sessionLabel(info)
 }
 
 const MS_PER_MINUTE = SECONDS_PER_MINUTE * MS_PER_SECOND
@@ -123,25 +126,27 @@ export function rootTaskOf(
   const visited = new Set<string>([info.id])
   let current: SessionInfo = info
   while (current.parent) {
-    if (visited.has(current.parent)) return { id: current.id, name: liveLabel(current) }
+    if (visited.has(current.parent)) return { id: current.id, name: sessionLabel(current) }
     const parent = byId.get(current.parent)
     if (!parent) return { id: current.parent, name: current.parent }
     visited.add(parent.id)
     current = parent
   }
-  return { id: current.id, name: liveLabel(current) }
+  return { id: current.id, name: sessionLabel(current) }
 }
 
 export function creatorLabel(byId: ReadonlyMap<string, SessionInfo>, parentId: string): string {
   const parent = byId.get(parentId)
-  return parent ? liveLabel(parent) : parentId
+  return parent ? sessionLabel(parent) : parentId
 }
 
 export function creatorKeywords(byId: ReadonlyMap<string, SessionInfo>, info: SessionInfo): string {
   if (!info.parent) return ''
   const parent = byId.get(info.parent)
   if (!parent) return info.parent
-  const parts = [liveLabel(parent), oneLine(parent.title), info.parent].filter((part) => part !== '')
+  const parts = [sessionLabel(parent), oneLine(parent.title), parent.name.trim(), info.parent].filter(
+    (part) => part !== '',
+  )
   return [...new Set(parts)].join(' ')
 }
 // Case-insensitive search over title, name, directory, id and creator; empty `query` keeps everything.

@@ -73,9 +73,9 @@ describe('SplitTile', () => {
   })
 
   it('leaves user-created tiles unmarked and tints spawned tiles by root task unless focused', () => {
-    const root = info({ id: 's_root', name: 'lead', parent: null })
-    const worker = info({ id: 's_worker', name: 'w1', parent: 's_root' })
-    const leaf = info({ id: 's_leaf', name: 'leaf', parent: 's_worker' })
+    const root = info({ id: 's_root', name: 'lead', title: '', parent: null })
+    const worker = info({ id: 's_worker', name: 'w1', title: '', parent: 's_root' })
+    const leaf = info({ id: 's_leaf', name: 'leaf', title: '', parent: 's_worker' })
     const live = [root, worker, leaf]
 
     const plain = mountTile({ focused: false, sessionInfo: root, live })
@@ -125,8 +125,8 @@ describe('SplitTile', () => {
   })
 
   it('filters split view via header context menu', async () => {
-    const root = info({ id: 's_root', name: 'lead', parent: null })
-    const worker = info({ id: 's_worker', name: 'w1', parent: 's_root' })
+    const root = info({ id: 's_root', name: 'lead', title: '', parent: null })
+    const worker = info({ id: 's_worker', name: 'w1', title: '', parent: 's_root' })
     const wrapper = mountTile({ focused: false, sessionInfo: worker, live: [root, worker] })
     const workspace = useWorkspaceStore()
 
@@ -137,5 +137,13 @@ describe('SplitTile', () => {
     expect(workspace.splitFilter).toBe('s_root')
     wrapper.unmount()
     document.body.innerHTML = ''
+  })
+
+  it('prefers session title over peer name for tile header and root chip', () => {
+    const root = info({ id: 's_root', name: 'lead', title: 'Lead Task', parent: null })
+    const worker = info({ id: 's_worker', name: 'w1', title: 'Worker Task', parent: 's_root' })
+    const wrapper = mountTile({ focused: false, sessionInfo: worker, live: [root, worker] })
+    expect(wrapper.get('header.header .title').text()).toBe('Worker Task')
+    expect(wrapper.get('.root-chip').text()).toBe('⟲ Lead Task')
   })
 })

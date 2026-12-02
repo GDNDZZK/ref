@@ -152,7 +152,8 @@
       "title": "Undo last prompt"
     },
     "rename": {
-      "title": "Rename the session"
+      "title": "Rename the session",
+      "done": "Session renamed to \"{title}\""
     },
     "cd": {
       "title": "Change this session's working directory"
@@ -169,8 +170,9 @@
     "peers": {
       "title": "List other live sessions you can message"
     },
-    "peers-name": {
-      "title": "Show or set this session's peer name"
+    "peername": {
+      "title": "Show or set this session's peer name",
+      "done": "Peer name set to \"{name}\""
     },
     "peers-inbox": {
       "title": "Messages received from other sessions"
@@ -398,7 +400,7 @@
     "rename": {
       "title": "Rename session",
       "action": "Rename",
-      "label": "Session name"
+      "label": "Session title"
     },
     "settings": {
       "title": "Settings",
@@ -634,6 +636,9 @@
         "modelDesc": "Fallback model (provider/model) when an agent has no model override.",
         "smallModel": "Small / title model",
         "smallModelDesc": "Optional lightweight model used for session title generation.",
+        "smallModelVariant": "Small model variant",
+        "smallModelVariantDesc": "Optional thinking effort / variant for title generation; leave empty to omit.",
+        "smallModelVariantPlaceholder": "None (do not inherit)",
         "defaultAgent": "Default agent",
         "defaultAgentDesc": "Agent selected for new sessions (defaults to build).",
         "compactionHeading": "Context compaction",

@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { SessionInfo, StashGroup, StashMember } from '../../proto/generated'
-import { dirName, historyLabel, liveLabel } from '../../shell/sessionRow.ts'
+import { dirName, sessionLabel } from '../../shell/sessionRow.ts'
 import { useDialogsStore } from '../../stores/dialogs.ts'
 import { useNoticesStore } from '../../stores/notices.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
@@ -68,7 +68,7 @@ function creatorTint(info: SessionInfo): string {
 }
 
 function memberTitle(member: StashMember): string {
-  return member.info.live ? liveLabel(member.info) : historyLabel(member.info)
+  return sessionLabel(member.info)
 }
 
 function clearDragState(): void {
@@ -543,7 +543,7 @@ function createEmptyGroup(): void {
             <span class="tint-bar" :style="{ background: creatorTint(session) }" />
             <span class="tint-dot" :style="{ background: creatorTint(session) }" />
             <div class="card-text">
-              <span class="card-title">{{ liveLabel(session) }}</span>
+              <span class="card-title">{{ sessionLabel(session) }}</span>
               <span class="card-sub">{{ dirName(session.cwd) }}</span>
             </div>
             <button

@@ -42,9 +42,10 @@ function liveSessionsNamed(names: string[]) {
   const workspace = useWorkspaceStore()
   return names.map((name) => {
     const wanted = name.toLowerCase()
-    const found = workspace.live.find(
-      (session) => session.name.toLowerCase() === wanted || session.id.toLowerCase() === wanted,
-    )
+    const found =
+      workspace.live.find(
+        (session) => session.name.toLowerCase() === wanted || session.id.toLowerCase() === wanted,
+      ) ?? workspace.live.find((session) => session.title !== '' && session.title.toLowerCase() === wanted)
     if (!found) throw new Error(translate('command.noSuchSession', { name }))
     return found
   })
@@ -203,10 +204,12 @@ export function registerBuiltinCommands(): void {
     }),
     define({
       id: 'rename',
-      args: argument('NAME'),
+      args: argument('TITLE'),
       enabled: hasSession,
-      run: (sessionId, args) =>
-        args ? workspace.renameSession(sessionId, args) : dialogs.open({ kind: 'rename', sessionId }),
+      run: (sessionId, args) => {
+        const title = args.trim()
+        return title ? workspace.renameSession(sessionId, title) : dialogs.open({ kind: 'rename', sessionId })
+      },
     }),
     define({
       id: 'cd',
@@ -266,11 +269,18 @@ export function registerBuiltinCommands(): void {
       run: (sessionId) => dialogs.open({ kind: 'peers', sessionId, tab: 'peers' }),
     }),
     define({
-      id: 'peers-name',
+      id: 'peername',
+      aliases: ['peers-name'],
       args: argument('[name]'),
       enabled: hasSession,
-      run: (sessionId, args) =>
-        dialogs.open({ kind: 'peers', sessionId, tab: 'name', ...(args ? { name: args } : {}) }),
+      run: async (sessionId, args) => {
+        const name = args.trim()
+        if (name) {
+          await workspace.setPeerName(sessionId, name)
+          return
+        }
+        dialogs.open({ kind: 'peers', sessionId, tab: 'name' })
+      },
     }),
     define({
       id: 'peers-inbox',

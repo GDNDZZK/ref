@@ -2,7 +2,7 @@
 // Closing a working session and deleting one from history ask first.
 import { onMounted, useTemplateRef } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { historyLabel, liveLabel } from '../../shell/sessionRow.ts'
+import { sessionLabel } from '../../shell/sessionRow.ts'
 import { useDialogsStore } from '../../stores/dialogs.ts'
 import { useNoticesStore } from '../../stores/notices.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
@@ -19,8 +19,7 @@ const info =
   workspace.infoOf(props.sessionId) ??
   workspace.history.find((s) => s.id === props.sessionId) ??
   workspace.sidebarHistory.find((s) => s.id === props.sessionId)
-const label = props.kind === 'closeSession' ? liveLabel : historyLabel
-const body = t(`dialog.${props.kind}.body`, { title: info ? label(info) : props.sessionId })
+const body = t(`dialog.${props.kind}.body`, { title: info ? sessionLabel(info) : props.sessionId })
 
 const confirmButton = useTemplateRef<InstanceType<typeof DialogButton>>('confirm')
 onMounted(() => (confirmButton.value?.$el as HTMLElement | undefined)?.focus())

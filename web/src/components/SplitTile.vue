@@ -8,11 +8,11 @@ import type { ChatSession } from '../model/chatSession.ts'
 import type { SessionInfo } from '../proto/generated'
 import {
   creatorLabel,
-  liveLabel,
   needsAttention,
   rootTaskOf,
   rowState,
   runningTime,
+  sessionLabel,
   todoProgress,
 } from '../shell/sessionRow.ts'
 import { useWorkspaceStore } from '../stores/workspace.ts'
@@ -69,7 +69,7 @@ async function onClick(event: MouseEvent): Promise<void> {
 
 const info = computed(() => props.session.info)
 const state = computed(() => (info.value ? rowState(info.value) : 'idle'))
-const title = computed(() => (info.value ? liveLabel(info.value) : props.session.id))
+const title = computed(() => (info.value ? sessionLabel(info.value) : props.session.id))
 const progress = computed(() => todoProgress(info.value?.todos))
 const elapsed = computed(() => (info.value ? runningTime(info.value, now.value) : undefined))
 const rootTask = computed(() => (info.value ? rootTaskOf(workspace.live, info.value) : undefined))

@@ -67,7 +67,7 @@ describe('CommandPalette', () => {
     expect(dialogs.current).toBeUndefined()
   })
 
-  it('asks for the argument of a non-dialog command (e.g. peers-name or custom command)', async () => {
+  it('asks for the argument of a non-dialog command (e.g. peername or custom command)', async () => {
     const { wrapper, commands, dialogs } = mountPalette()
     const review = command('review', {
       title: { text: 'Review changes' },
@@ -90,7 +90,7 @@ describe('CommandPalette', () => {
 
   it('goes back to the list on Backspace in an empty argument field and on Esc', async () => {
     const { wrapper, commands, dialogs } = mountPalette()
-    commands.register(command('peers-name', { args: { usage: '[name]' } }))
+    commands.register(command('peername', { args: { usage: '[name]' } }))
     await nextTick()
     await wrapper.find('input').trigger('keydown', { key: 'Enter' })
     expect(wrapper.find('.chip').exists()).toBe(true)
