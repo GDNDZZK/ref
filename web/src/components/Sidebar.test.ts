@@ -127,6 +127,41 @@ describe('Sidebar', () => {
     expect(openSpy).toHaveBeenCalledWith('s2')
   })
 
+  it('focuses on first click and unfocuses on second click in split mode unless zoomed', async () => {
+    const { workspace, wrapper } = mountSidebar()
+    const openSpy = vi.spyOn(workspace, 'openSession').mockResolvedValue(undefined)
+    const focusSpy = vi.spyOn(workspace, 'focusTile')
+    workspace.currentId = 's1'
+    workspace.mode = 'split'
+    await nextTick()
+
+    const rows = wrapper.findAll('.running .row')
+    await rows[1]!.trigger('click')
+    await nextTick()
+    expect(workspace.focusedId).toBe('s2')
+    expect(marked(wrapper)).toEqual(['beta'])
+    expect(focusSpy).toHaveBeenLastCalledWith('s2')
+    expect(openSpy).not.toHaveBeenCalled()
+
+    await rows[1]!.trigger('click')
+    await nextTick()
+    expect(workspace.focusedId).toBeUndefined()
+    expect(marked(wrapper)).toEqual([])
+    expect(focusSpy).toHaveBeenLastCalledWith(undefined)
+    expect(openSpy).not.toHaveBeenCalled()
+
+    await rows[1]!.trigger('click')
+    await nextTick()
+    workspace.zoomTile('s2')
+    await nextTick()
+    focusSpy.mockClear()
+    await rows[1]!.trigger('click')
+    await nextTick()
+    expect(workspace.focusedId).toBe('s2')
+    expect(focusSpy).toHaveBeenLastCalledWith('s2')
+    expect(openSpy).not.toHaveBeenCalled()
+  })
+
   it('shows Move to background in context menu only for the current row in single view', async () => {
     const { workspace, wrapper } = mountSidebar()
     const detachSpy = vi.spyOn(workspace, 'detachCurrent').mockResolvedValue(undefined)
@@ -824,11 +859,11 @@ describe('Sidebar', () => {
       workspace.history = workspace.sidebarHistory
       await nextTick()
 
-      // Second row displays · ⟲ lead on subtitle.
+      // First row shows peer-name without creator; second row displays · ⟲ lead · child-hist.
       const subtitles = wrapper.findAll('.history-row .subtitle').map((el) => el.text())
       expect(subtitles[0]).not.toContain('⟲')
-      expect(subtitles[1]).toContain('· ⟲ lead')
-
+      expect(subtitles[0]).toContain('· user-hist')
+      expect(subtitles[1]).toContain('· ⟲ lead · child-hist')
       // Filter button opens popover with All, User-created, and Only current directory.
       const filterBtn = wrapper.get('button.filter-button')
       expect(filterBtn.classes()).not.toContain('active')
@@ -1114,6 +1149,87 @@ describe('session pinning', () => {
       'proj · 5s',
       'proj',
       'Needs permission',
+    ])
+  })
+})
+
+describe('HistoryRow peer-name subtitle', () => {
+  it('displays distinct trimmed peer name and deduplicates empty or matching titles', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(10_000)
+    const { workspace, wrapper } = mountSidebar()
+    workspace.onFrame({
+      kind: 'sessions',
+      sessions: [info({ id: 's1', name: 'lead', title: '', cwd: '/work/proj' })],
+    })
+    workspace.currentId = 's1'
+    workspace.sidebarHistoryLoaded = true
+    workspace.sidebarHistory = [
+      info({
+        id: 'h1',
+        name: 'alpha-peer',
+        title: 'Fix parser',
+        cwd: '/work/proj',
+        updated_at: 10_000,
+        parent: null,
+        live: false,
+      }),
+      info({
+        id: 'h2',
+        name: 'beta-peer',
+        title: 'Review PR',
+        cwd: '/work/proj',
+        updated_at: 10_000,
+        parent: 's1',
+        live: false,
+      }),
+      info({
+        id: 'h3',
+        name: 'Same Name',
+        title: 'Same Name',
+        cwd: '/work/proj',
+        updated_at: 10_000,
+        parent: null,
+        live: false,
+      }),
+      info({
+        id: 'h4',
+        name: 'fallback-peer',
+        title: '',
+        cwd: '/work/proj',
+        updated_at: 10_000,
+        parent: null,
+        live: false,
+      }),
+      info({
+        id: 'h5',
+        name: '   ',
+        title: 'Blank peer',
+        cwd: '/work/proj',
+        updated_at: 10_000,
+        parent: null,
+        live: false,
+      }),
+      info({
+        id: 'h6',
+        name: '  padded-peer  ',
+        title: 'Padded',
+        cwd: '/work/proj',
+        updated_at: 10_000,
+        parent: 's1',
+        live: false,
+      }),
+    ]
+    await nextTick()
+
+    const subtitles = wrapper.findAll('.history-row .subtitle').map((el) => el.text())
+    expect(subtitles).toEqual([
+      'proj · just now · alpha-peer',
+      'proj · just now · ⟲ lead · beta-peer',
+      'proj · just now',
+      'proj · just now',
+      'proj · just now',
+      'proj · just now · ⟲ lead · padded-peer',
     ])
   })
 })

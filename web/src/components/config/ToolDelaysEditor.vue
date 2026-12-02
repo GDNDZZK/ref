@@ -4,8 +4,8 @@
 import { ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { isPlainObject, setOwn, type JsonObject } from '../../config/jsonPatch.ts'
+import AnimatedIcon from '../AnimatedIcon.vue'
 import DialogButton from '../DialogButton.vue'
-import Icon from '../Icon.vue'
 import NumberField from './NumberField.vue'
 
 interface DelayRow {
@@ -164,7 +164,7 @@ function addRow(): void {
         :disabled="disabled"
         @click="removeRow(index)"
       >
-        <Icon icon="close-16" />
+        <AnimatedIcon name="close" :size="16" />
       </button>
     </div>
 

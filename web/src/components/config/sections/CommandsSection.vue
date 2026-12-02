@@ -22,9 +22,9 @@ import {
 } from '../../../config/sectionHelpers.ts'
 import { useConfigSubEditorScope, useInlineRenameDrafts } from '../../../config/subEditorState.ts'
 import type { AgentInfo, ModelInfo } from '../../../proto/generated'
+import AnimatedIcon from '../../AnimatedIcon.vue'
 import Chevron from '../../Chevron.vue'
 import DialogButton from '../../DialogButton.vue'
-import Icon from '../../Icon.vue'
 import { FormRow, ModelField, SelectField, StringListEditor, TextAreaField } from '../index.ts'
 
 const props = withDefaults(
@@ -160,7 +160,7 @@ function writeSkills(items: readonly string[]): void {
           :title="t('config.editor.delete')"
           @click="removeCommand(name)"
         >
-          <Icon icon="trash-16" />
+          <AnimatedIcon name="trash" :size="16" />
         </button>
       </div>
 

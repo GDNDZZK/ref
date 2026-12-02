@@ -12,6 +12,7 @@ import { useConnectionStore } from '../../stores/connection.ts'
 import { useDialogsStore, type ConfigSectionId } from '../../stores/dialogs.ts'
 import { useNoticesStore } from '../../stores/notices.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
+import AnimatedIcon from '../AnimatedIcon.vue'
 import Chevron from '../Chevron.vue'
 import DialogButton from '../DialogButton.vue'
 import Icon from '../Icon.vue'
@@ -387,7 +388,7 @@ onBeforeUnmount(() => {
           :title="t('config.editor.newProfile')"
           @click="openCreateBar"
         >
-          <Icon icon="plus-16" />
+          <AnimatedIcon name="plus" :size="16" />
           <span>{{ t('config.editor.newProfile') }}</span>
         </button>
 
@@ -399,7 +400,7 @@ onBeforeUnmount(() => {
           :title="t('config.editor.deleteProfile')"
           @click="requestDeleteProfile"
         >
-          <Icon icon="trash-16" />
+          <AnimatedIcon name="trash" :size="16" />
         </button>
 
         <button
@@ -410,7 +411,7 @@ onBeforeUnmount(() => {
           :title="t('config.editor.reload')"
           @click="requestReload"
         >
-          <Icon icon="retry-20" />
+          <AnimatedIcon name="retry" />
         </button>
       </div>
 
@@ -427,7 +428,7 @@ onBeforeUnmount(() => {
           :aria-label="t('dialog.close')"
           @click="dialogs.requestClose()"
         >
-          <Icon icon="close-20" />
+          <AnimatedIcon name="close" />
         </button>
       </div>
     </header>

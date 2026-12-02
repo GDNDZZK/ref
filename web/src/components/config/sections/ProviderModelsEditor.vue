@@ -16,9 +16,9 @@ import {
 } from '../../../config/jsonPatch.ts'
 import { normalizeProseInput, normalizeTrimmedString } from '../../../config/sectionHelpers.ts'
 import { useConfigSubEditorScope, useJsonObjectDrafts } from '../../../config/subEditorState.ts'
+import AnimatedIcon from '../../AnimatedIcon.vue'
 import Chevron from '../../Chevron.vue'
 import DialogButton from '../../DialogButton.vue'
-import Icon from '../../Icon.vue'
 import ToggleSwitch from '../../ToggleSwitch.vue'
 import { FormRow, KeyValueEditor, NumberField, TextAreaField } from '../index.ts'
 
@@ -274,7 +274,7 @@ function resetModelReasoning(modelKey: string): void {
           :title="t('config.editor.delete')"
           @click="removeModel(modelKey)"
         >
-          <Icon icon="trash-16" />
+          <AnimatedIcon name="trash" :size="16" />
         </button>
       </div>
 
@@ -441,7 +441,7 @@ function resetModelReasoning(modelKey: string): void {
                 :aria-label="t('config.editor.delete')"
                 @click="removeVariant(modelKey, variantName)"
               >
-                <Icon icon="close-16" />
+                <AnimatedIcon name="close" :size="16" />
               </button>
             </div>
             <TextAreaField

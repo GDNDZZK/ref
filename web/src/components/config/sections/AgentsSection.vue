@@ -29,9 +29,9 @@ import {
   useJsonObjectDrafts,
 } from '../../../config/subEditorState.ts'
 import type { ModelInfo } from '../../../proto/generated'
+import AnimatedIcon from '../../AnimatedIcon.vue'
 import Chevron from '../../Chevron.vue'
 import DialogButton from '../../DialogButton.vue'
-import Icon from '../../Icon.vue'
 import TextButton from '../../TextButton.vue'
 import ToggleSwitch from '../../ToggleSwitch.vue'
 import {
@@ -463,7 +463,7 @@ function variantOptionsFor(name: string): SelectOption[] {
           :title="t('config.editor.delete')"
           @click="removeCustomAgent(name)"
         >
-          <Icon icon="trash-16" />
+          <AnimatedIcon name="trash" :size="16" />
         </button>
       </div>
 

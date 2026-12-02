@@ -3,7 +3,7 @@
 import { useI18n } from 'vue-i18n'
 import type { Attachment } from '../composer/draft.ts'
 import { dataUrl } from '../composer/images.ts'
-import Icon from './Icon.vue'
+import AnimatedIcon from './AnimatedIcon.vue'
 
 defineProps<{ attachments: readonly Attachment[] }>()
 defineEmits<{ remove: [token: string] }>()
@@ -22,7 +22,7 @@ const { t } = useI18n()
         :aria-label="t('composer.attachments.remove', { name: attachment.name ?? attachment.token })"
         @click="$emit('remove', attachment.token)"
       >
-        <Icon icon="close-16" class="cross" />
+        <AnimatedIcon name="close" :size="16" class="cross" />
       </button>
     </div>
   </TransitionGroup>

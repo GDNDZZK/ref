@@ -14,6 +14,7 @@ import {
   todoProgress,
 } from '../shell/sessionRow.ts'
 import AlertBadge from './AlertBadge.vue'
+import AnimatedIcon from './AnimatedIcon.vue'
 import ContextMenu from './ContextMenu.vue'
 import type { MenuItem } from './ContextMenu.vue'
 import Flourish from './Flourish.vue'
@@ -333,7 +334,7 @@ onBeforeUnmount(() => {
           :aria-label="pinned ? t('sidebar.unpin') : t('sidebar.pin')"
           @click.stop="emit('pin', !pinned)"
         >
-          <Icon icon="pin-16" />
+          <AnimatedIcon name="pin" :size="16" :active="pinned" />
         </button>
         <button
           type="button"
@@ -342,7 +343,7 @@ onBeforeUnmount(() => {
           :aria-label="t('sidebar.close')"
           @click.stop="emit('close')"
         >
-          <Icon icon="close-16" />
+          <AnimatedIcon name="close" :size="16" />
         </button>
       </span>
     </span>

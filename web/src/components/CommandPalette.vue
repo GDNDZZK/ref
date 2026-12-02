@@ -13,6 +13,7 @@ import { metrics } from '../theme/generated/theme.ts'
 import { useCommandsStore } from '../stores/commands.ts'
 import { useDialogsStore } from '../stores/dialogs.ts'
 import { useNoticesStore } from '../stores/notices.ts'
+import AnimatedIcon from './AnimatedIcon.vue'
 import Icon from './Icon.vue'
 import PickList from './PickList.vue'
 import ShortcutChips from './ShortcutChips.vue'
@@ -181,7 +182,7 @@ function onKey(event: KeyboardEvent): void {
         :aria-label="t('sidebar.clearSearch')"
         @click="clearQuery"
       >
-        <Icon icon="close-16" />
+        <AnimatedIcon name="close" :size="16" />
       </button>
     </div>
     <div class="body">
@@ -219,6 +220,7 @@ function onKey(event: KeyboardEvent): void {
   box-shadow:
     inset 0 0 0 1px var(--border),
     0 12px 40px #00000040;
+  user-select: none;
 }
 
 .search {

@@ -46,6 +46,18 @@ button {
   padding: 0;
   cursor: pointer;
 }
+button,
+[role='button'],
+summary,
+.icon {
+  user-select: none;
+}
+
+input,
+textarea,
+[contenteditable] {
+  user-select: text;
+}
 
 button:focus-visible,
 textarea:focus-visible {

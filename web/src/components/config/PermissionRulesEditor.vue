@@ -9,8 +9,8 @@ import {
   type PermissionAction,
   type PermissionRule,
 } from '../../config/jsonPatch.ts'
+import AnimatedIcon from '../AnimatedIcon.vue'
 import DialogButton from '../DialogButton.vue'
-import Icon from '../Icon.vue'
 import Segmented from '../Segmented.vue'
 import SelectField from './SelectField.vue'
 
@@ -253,7 +253,7 @@ function removeRule(index: number): void {
           :disabled="disabled"
           @click="removeRule(index)"
         >
-          <Icon icon="close-16" />
+          <AnimatedIcon name="close" :size="16" />
         </button>
       </div>
 

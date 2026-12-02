@@ -23,6 +23,7 @@ import {
   uniqueObjectKey,
 } from '../../../config/sectionHelpers.ts'
 import { useConfigSubEditorScope, useInlineRenameDrafts } from '../../../config/subEditorState.ts'
+import AnimatedIcon from '../../AnimatedIcon.vue'
 import Chevron from '../../Chevron.vue'
 import DialogButton from '../../DialogButton.vue'
 import Icon from '../../Icon.vue'
@@ -388,7 +389,7 @@ function writeHeaders(name: string, map: Record<string, string>): void {
             :title="t('config.editor.delete')"
             @click="removeServer(name)"
           >
-            <Icon icon="trash-16" />
+            <AnimatedIcon name="trash" :size="16" />
           </button>
         </div>
       </div>

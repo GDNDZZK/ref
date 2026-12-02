@@ -5,8 +5,8 @@
 import { ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { setOwn } from '../../config/jsonPatch.ts'
+import AnimatedIcon from '../AnimatedIcon.vue'
 import DialogButton from '../DialogButton.vue'
-import Icon from '../Icon.vue'
 import SecretField from './SecretField.vue'
 
 interface KvRow {
@@ -143,7 +143,7 @@ function shouldMaskRow(key: string, secretValues: boolean): boolean {
         :disabled="disabled"
         @click="removeRow(index)"
       >
-        <Icon icon="close-16" />
+        <AnimatedIcon name="close" :size="16" />
       </button>
     </div>
 

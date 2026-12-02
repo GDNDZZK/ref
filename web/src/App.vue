@@ -512,6 +512,7 @@ const splitFilterStyle = computed(() =>
   box-shadow: inset 0 0 0 1px var(--border);
   overflow-x: auto;
   scrollbar-width: none;
+  user-select: none;
 }
 
 .split-filter::-webkit-scrollbar {

@@ -983,6 +983,7 @@ onBeforeUnmount(() => {
   justify-content: center;
   gap: 8px;
   margin-top: var(--block-spacing);
+  user-select: none;
 }
 
 .newer-pill {

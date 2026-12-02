@@ -227,8 +227,12 @@ function open(id: string): void {
     report(workspace.detachCurrent())
     return
   }
-  if (workspace.mode === 'split' && workspace.tileIds.includes(id)) workspace.focusTile(id)
-  else report(workspace.openSession(id))
+  if (workspace.mode === 'split' && workspace.tileIds.includes(id)) {
+    if (!workspace.zoomedId && workspace.focusedId === id) workspace.focusTile(undefined)
+    else workspace.focusTile(id)
+    return
+  }
+  report(workspace.openSession(id))
 }
 
 function close(id: string): void {
@@ -743,7 +747,7 @@ onBeforeUnmount(() => {
                   :aria-label="t('sidebar.clearSearch')"
                   @click="query = ''"
                 >
-                  <Icon icon="close-16" />
+                  <AnimatedIcon name="close" :size="16" />
                 </button>
                 <button
                   ref="filterButton"
@@ -858,6 +862,7 @@ onBeforeUnmount(() => {
   transition:
     width var(--motion-standard) var(--motion-ease),
     border-color var(--motion-standard) var(--motion-ease);
+  user-select: none;
 }
 
 .sidebar.open {

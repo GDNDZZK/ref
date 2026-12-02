@@ -153,7 +153,7 @@ function openHeaderMenu(event: MouseEvent): void {
         :title="zoomed ? t('split.unzoom') : t('split.zoom')"
         @click="emit('zoom')"
       >
-        <AnimatedIcon name="tile-expand" :size="20" />
+        <AnimatedIcon :name="zoomed ? 'tile-collapse' : 'tile-expand'" :size="20" />
       </button>
     </header>
     <SessionPane ref="pane" class="body" :session="session" :composer-shown="focused || zoomed" />
@@ -224,6 +224,7 @@ function openHeaderMenu(event: MouseEvent): void {
     height var(--motion-standard) var(--motion-ease),
     opacity var(--motion-standard) var(--motion-ease),
     background-color var(--motion-standard) var(--motion-ease);
+  user-select: none;
 }
 
 .zoomed .header {

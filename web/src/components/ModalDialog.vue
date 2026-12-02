@@ -2,7 +2,7 @@
 // The frame of a dialog (ModalDialog.qml): header with title and close button, scrolling content and
 // an optional footer for the buttons. The scrim and the entrance belong to DialogHost.
 import { useI18n } from 'vue-i18n'
-import Icon from './Icon.vue'
+import AnimatedIcon from './AnimatedIcon.vue'
 
 withDefaults(defineProps<{ title: string; width?: 'normal' | 'wide' | 'settings' }>(), { width: 'normal' })
 const emit = defineEmits<{ close: [] }>()
@@ -15,7 +15,7 @@ const { t } = useI18n()
     <header class="header">
       <h2 class="title">{{ title }}</h2>
       <button type="button" class="close" :aria-label="t('dialog.close')" @click="emit('close')">
-        <Icon icon="close-20" />
+        <AnimatedIcon name="close" />
       </button>
     </header>
     <div class="content"><slot /></div>
@@ -52,6 +52,7 @@ const { t } = useI18n()
   justify-content: space-between;
   height: var(--dialog-header-height);
   padding: 0 14px 0 22px;
+  user-select: none;
 }
 
 .title {

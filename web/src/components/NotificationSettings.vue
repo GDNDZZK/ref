@@ -6,7 +6,7 @@ import { useI18n } from 'vue-i18n'
 import type { NotificationSettings } from '../settings/model.ts'
 import { useNotificationsStore } from '../stores/notifications.ts'
 import { useSettingsStore } from '../stores/settings.ts'
-import Icon from './Icon.vue'
+import AnimatedIcon from './AnimatedIcon.vue'
 import TextButton from './TextButton.vue'
 import ToggleSwitch from './ToggleSwitch.vue'
 
@@ -53,7 +53,7 @@ function setKind(key: KindKey, value: boolean): void {
 <template>
   <section class="notification-settings">
     <header class="header">
-      <Icon icon="bell-20" class="bell" />
+      <AnimatedIcon name="bell" class="bell" />
       <h3>{{ t('notifySettings.title') }}</h3>
     </header>
 

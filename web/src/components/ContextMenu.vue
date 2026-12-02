@@ -113,6 +113,7 @@ onBeforeUnmount(unlisten)
     inset 0 0 0 1px var(--border),
     0 6px 20px #0000002e;
   transform-origin: top left;
+  user-select: none;
 }
 
 .item {

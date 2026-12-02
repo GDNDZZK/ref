@@ -161,6 +161,7 @@ const contextTitle = computed(() => {
   overscroll-behavior-x: contain;
   color: var(--text-muted);
   font-size: var(--small-font-size);
+  user-select: none;
 }
 
 .statusline::-webkit-scrollbar {

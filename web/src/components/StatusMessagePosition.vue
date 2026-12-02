@@ -249,6 +249,7 @@ onBeforeUnmount(unlisten)
     inset 0 0 0 1px var(--border),
     0 6px 24px rgb(0 0 0 / 0.18);
   box-sizing: border-box;
+  user-select: none;
 }
 
 .head {

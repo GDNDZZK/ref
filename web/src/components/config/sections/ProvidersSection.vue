@@ -31,9 +31,9 @@ import {
   useInlineRenameDrafts,
   useJsonObjectDrafts,
 } from '../../../config/subEditorState.ts'
+import AnimatedIcon from '../../AnimatedIcon.vue'
 import Chevron from '../../Chevron.vue'
 import DialogButton from '../../DialogButton.vue'
-import Icon from '../../Icon.vue'
 import ToggleSwitch from '../../ToggleSwitch.vue'
 import {
   FormRow,
@@ -333,7 +333,7 @@ function baseUrlPlaceholderFor(id: string): string {
           :title="t('config.editor.delete')"
           @click="removeProvider(id)"
         >
-          <Icon icon="trash-16" />
+          <AnimatedIcon name="trash" :size="16" />
         </button>
       </div>
 

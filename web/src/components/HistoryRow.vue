@@ -5,9 +5,9 @@ import { useI18n } from 'vue-i18n'
 import type { SessionInfo } from '../proto/generated'
 import { relativeTimeText } from '../shell/relativeTimeText.ts'
 import { dirName, relativeTime, sessionLabel } from '../shell/sessionRow.ts'
+import AnimatedIcon from './AnimatedIcon.vue'
 import ContextMenu from './ContextMenu.vue'
 import type { MenuItem } from './ContextMenu.vue'
-import Icon from './Icon.vue'
 
 const props = defineProps<{ info: SessionInfo; creatorName?: string }>()
 const emit = defineEmits<{
@@ -20,11 +20,14 @@ const emit = defineEmits<{
 const { t, locale } = useI18n()
 const pinned = computed(() => props.info.pinned_at != null)
 
+const title = computed(() => sessionLabel(props.info))
+
 const subtitle = computed(() => {
   const when = relativeTimeText(relativeTime(props.info.updated_at, Date.now()), t, locale.value)
-  const base = `${dirName(props.info.cwd)} · ${when}`
-  if (!props.info.parent) return base
-  return `${base} · ⟲ ${props.creatorName ?? props.info.parent}`
+  const creator = props.info.parent ? `⟲ ${props.creatorName ?? props.info.parent}` : ''
+  const rawPeer = props.info.name.trim()
+  const peerName = rawPeer && rawPeer !== title.value.trim() ? rawPeer : ''
+  return [dirName(props.info.cwd), when, creator, peerName].filter(Boolean).join(' · ')
 })
 
 const menuCoords = ref({ x: 0, y: 0 })
@@ -57,7 +60,7 @@ function openMenu(event: MouseEvent): void {
     @contextmenu.prevent="openMenu"
   >
     <div class="main">
-      <span class="title">{{ sessionLabel(info) }}</span>
+      <span class="title">{{ title }}</span>
       <span class="subtitle">{{ subtitle }}</span>
     </div>
     <button
@@ -68,7 +71,7 @@ function openMenu(event: MouseEvent): void {
       :aria-label="pinned ? t('sidebar.unpin') : t('sidebar.pin')"
       @click.stop="emit('pin', !pinned)"
     >
-      <Icon icon="pin-16" />
+      <AnimatedIcon name="pin" :size="16" :active="pinned" />
     </button>
     <ContextMenu
       v-if="menuMounted"

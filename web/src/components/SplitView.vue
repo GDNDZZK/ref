@@ -357,6 +357,7 @@ function onBackgroundClick(event: MouseEvent): void {
   align-items: center;
   justify-content: center;
   color: var(--text-muted);
+  user-select: none;
 }
 .empty-actions {
   display: flex;

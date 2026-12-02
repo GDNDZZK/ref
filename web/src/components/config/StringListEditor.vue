@@ -4,8 +4,8 @@
 import { ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useConfigSubEditorReset } from '../../config/subEditorState.ts'
+import AnimatedIcon from '../AnimatedIcon.vue'
 import DialogButton from '../DialogButton.vue'
-import Icon from '../Icon.vue'
 
 interface ListRow {
   id: number
@@ -143,7 +143,7 @@ function addDraft(): void {
         :disabled="disabled"
         @click="removeAt(index)"
       >
-        <Icon icon="close-16" />
+        <AnimatedIcon name="close" :size="16" />
       </button>
     </div>
 

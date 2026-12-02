@@ -17,7 +17,7 @@ import { useDialogsStore, type SessionsDialogMode } from '../../stores/dialogs.t
 import { useLayoutStore } from '../../stores/layout.ts'
 import { useNoticesStore } from '../../stores/notices.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
-import Icon from '../Icon.vue'
+import AnimatedIcon from '../AnimatedIcon.vue'
 import SessionDot from '../SessionDot.vue'
 import PickDialog from './PickDialog.vue'
 
@@ -182,7 +182,7 @@ function close(item: SessionItem): void {
         :aria-label="t('sidebar.close')"
         @click.stop="close(item)"
       >
-        <Icon icon="close-16" />
+        <AnimatedIcon name="close" :size="16" />
       </button>
     </template>
   </PickDialog>

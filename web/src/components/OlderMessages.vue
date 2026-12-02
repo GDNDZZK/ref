@@ -31,6 +31,7 @@ const { t } = useI18n()
 .older {
   display: flex;
   justify-content: center;
+  user-select: none;
 }
 
 .pill {

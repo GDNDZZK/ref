@@ -5,6 +5,7 @@ import { useI18n } from 'vue-i18n'
 import { rankByQuery } from '../../commands/fuzzy.ts'
 import { handleListKey, usePickSelection } from '../../composables/usePickSelection.ts'
 import type { PickItem } from '../../composables/usePickSelection.ts'
+import AnimatedIcon from '../AnimatedIcon.vue'
 import Icon from '../Icon.vue'
 import ModalDialog from '../ModalDialog.vue'
 import PickList from '../PickList.vue'
@@ -77,7 +78,7 @@ function onKey(event: KeyboardEvent): void {
         :aria-label="t('sidebar.clearSearch')"
         @click="clearQuery"
       >
-        <Icon icon="close-16" />
+        <AnimatedIcon name="close" :size="16" />
       </button>
     </label>
     <slot name="toolbar" :selected="selected" />

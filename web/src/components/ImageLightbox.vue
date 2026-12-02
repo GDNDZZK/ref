@@ -4,6 +4,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { clamp } from '../clamp.ts'
 import { Key } from '../keys.ts'
+import AnimatedIcon from './AnimatedIcon.vue'
 import Chevron from './Chevron.vue'
 import Icon from './Icon.vue'
 import { LIGHTBOX_MARGIN } from './toolLimits.ts'
@@ -409,7 +410,7 @@ onBeforeUnmount(() => {
         </div>
 
         <button type="button" class="close" :aria-label="t('tool.closeImage')" @click.stop="emit('close')">
-          <Icon icon="close-20" />
+          <AnimatedIcon name="close" />
         </button>
 
         <button
