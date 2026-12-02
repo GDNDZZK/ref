@@ -27,7 +27,7 @@ import { partialPurpose } from './toolArgs.ts'
 
 export const DEFAULT_PAGE_SIZE = 100
 export const MAX_SERVER_PAGE_SIZE = 1000
-export const DEFAULT_MESSAGE_WINDOW_SIZE = 100
+export const DEFAULT_MESSAGE_WINDOW_SIZE = 50
 
 export interface TranscriptOptions {
   reportError(message: string): void // an event that does not fit the conversation
@@ -54,6 +54,16 @@ function isEndedMessage(message: Message): boolean {
   return message.role === 'user' || message.time_end !== null || message.error !== null
 }
 
+function isCompactionMessage(message: Message): boolean {
+  return message.role === 'user' && message.source.kind === 'compaction'
+}
+
+function maxSeq(a: number | undefined, b: number | undefined): number | undefined {
+  if (a === undefined) return b
+  if (b === undefined) return a
+  return Math.max(a, b)
+}
+
 // A pacer stream is one part of one message: "<part index>@<message id>".
 function streamKey(messageId: string, index: number): string {
   return `${index}${STREAM_SEPARATOR}${messageId}`
@@ -70,6 +80,7 @@ export class Transcript {
   private entries: MessageBlocks[] = []
   private _loadedStart = 0
   private _totalMessages = 0
+  private _lastCompactionSeq: number | undefined
   private readonly byId = new Map<string, MessageBlocks>()
   private readonly seenExternalIds = new Set<string>()
   private readonly dirty = new Set<string>() // messages whose blocks must be rebuilt
@@ -132,6 +143,10 @@ export class Transcript {
 
   get totalCount(): number {
     return this._totalMessages
+  }
+
+  get lastCompactionSeq(): number | undefined {
+    return this._lastCompactionSeq
   }
 
   get residentCount(): number {
@@ -204,9 +219,16 @@ export class Transcript {
     const previousFirstId = this.entries[0]?.entry.message.id
     if (messages.length === 0) {
       if (moreBefore === false && this._loadedStart > 0) {
+        const prevStart = this._loadedStart
         this._loadedStart = 0
         this.reindexEntries()
         this._totalMessages = this.entries.length
+        if (this._lastCompactionSeq !== undefined) {
+          this._lastCompactionSeq =
+            this._lastCompactionSeq >= prevStart
+              ? this._lastCompactionSeq - prevStart
+              : this.scanLastCompactionSeq()
+        }
         if (previousFirstId) this.markDirty(previousFirstId)
         this.structureChanged = true
       }
@@ -221,6 +243,7 @@ export class Transcript {
     this.entries = [...addedEntries, ...this.entries]
     this._loadedStart = nextStart
     this.reindexEntries()
+    this.advanceLastCompactionSeq(this.scanLastCompactionSeq())
     if (previousFirstId) this.markDirty(previousFirstId)
     this.structureChanged = true
 
@@ -263,6 +286,7 @@ export class Transcript {
       this._totalMessages = this.loadedEnd
       this.seenExternalIds.clear()
     }
+    this.advanceLastCompactionSeq(this.scanLastCompactionSeq())
 
     const evictedIds: string[] = []
     let trimmedCount = 0
@@ -287,6 +311,7 @@ export class Transcript {
 
   replaceRange(messages: Message[], startSeq: number, totalMessages?: number): void {
     this.replaceWindow(messages, Math.max(0, startSeq), totalMessages, false)
+    this.advanceLastCompactionSeq(this.scanLastCompactionSeq())
   }
 
   // Truncates from the head on detach, keeping the newest `keep` messages (exempting unended).
@@ -321,6 +346,7 @@ export class Transcript {
     this.questions.clear()
     for (const request of snapshot.pending_questions) this.questions.set(request.call_id, request)
     this.replaceWindow(snapshot.messages, snapshot.start_seq ?? 0, snapshot.total_messages, false)
+    this._lastCompactionSeq = maxSeq(snapshot.last_compaction_seq ?? undefined, this.scanLastCompactionSeq())
   }
 
   apply(event: SessionEvent, now: number): void {
@@ -342,6 +368,7 @@ export class Transcript {
         break
       case 'reset':
         this.replaceWindow(event.messages, event.start_seq ?? 0, event.total_messages, true)
+        this._lastCompactionSeq = maxSeq(event.last_compaction_seq ?? undefined, this.scanLastCompactionSeq())
         break
       case 'permission':
         this.permissions.set(event.request.call_id, event.request)
@@ -416,6 +443,11 @@ export class Transcript {
         if (this.seenExternalIds.has(message.id)) return
         this.seenExternalIds.add(message.id)
         this._totalMessages += 1
+        if (isCompactionMessage(message)) {
+          const prev = this._lastCompactionSeq
+          this.advanceLastCompactionSeq(this._totalMessages - 1)
+          if (this._lastCompactionSeq !== prev) this.structureChanged = true
+        }
       }
       return
     }
@@ -427,6 +459,11 @@ export class Transcript {
     message.parts.forEach((part, index) => this.setPart(entry, index, part, paceFrom))
     for (let index = message.parts.length; index < previous.parts.length; index++) this.dropView(entry, index)
     entry.message.parts.length = message.parts.length
+    if (isCompactionMessage(message)) {
+      const prev = this._lastCompactionSeq
+      this.advanceLastCompactionSeq(existing.seq)
+      if (this._lastCompactionSeq !== prev) this.structureChanged = true
+    }
     this.markDirty(message.id)
   }
 
@@ -480,20 +517,32 @@ export class Transcript {
       if (wasSeenExternal) {
         this._totalMessages = Math.max(this.loadedEnd, this._totalMessages - 1)
       } else if (this.loadedEnd === this._totalMessages && this._loadedStart > 0) {
+        const prevStart = this._loadedStart
         this._loadedStart -= 1
         this.reindexEntries()
         this._totalMessages = Math.max(this.loadedEnd, this._totalMessages - 1)
+        if (this._lastCompactionSeq !== undefined && this._lastCompactionSeq >= prevStart) {
+          this._lastCompactionSeq -= 1
+        }
         this.structureChanged = true
       } else if (this._totalMessages > this.loadedEnd) {
         this._totalMessages = Math.max(this.loadedEnd, this._totalMessages - 1)
       }
       return
     }
+    const removedSeq = existing.seq
     const idx = this.entries.indexOf(existing)
     if (idx >= 0) this.entries.splice(idx, 1)
     this.dropEntry(existing)
     this.reindexEntries()
     this._totalMessages = Math.max(this.loadedEnd, this._totalMessages - 1)
+    if (this._lastCompactionSeq !== undefined) {
+      if (removedSeq === this._lastCompactionSeq) {
+        this._lastCompactionSeq = this.scanLastCompactionSeq()
+      } else if (removedSeq < this._lastCompactionSeq) {
+        this._lastCompactionSeq -= 1
+      }
+    }
     this.structureChanged = true
   }
 
@@ -551,6 +600,7 @@ export class Transcript {
     const added = this.newEntry(message, seq, live, now)
     this.entries.push(added)
     this._totalMessages += 1
+    if (isCompactionMessage(message)) this.advanceLastCompactionSeq(seq)
     this.structureChanged = true
   }
 
@@ -581,14 +631,24 @@ export class Transcript {
     })
   }
 
+  private scanLastCompactionSeq(): number | undefined {
+    for (let i = this.entries.length - 1; i >= 0; i--) {
+      const entry = this.entries[i]!
+      if (isCompactionMessage(entry.entry.message)) return entry.seq
+    }
+    return undefined
+  }
+
+  private advanceLastCompactionSeq(seq: number | undefined): void {
+    this._lastCompactionSeq = maxSeq(this._lastCompactionSeq, seq)
+  }
+
   // Messages before the last compaction are stale; the compaction itself carries the note.
   private markCompactions(): void {
-    const lastCompactionIndex = this.entries.findLastIndex(
-      ({ entry }) => entry.message.source.kind === 'compaction',
-    )
-    this.entries.forEach((existing, index) => {
-      const stale = index < lastCompactionIndex
-      const lastCompaction = index === lastCompactionIndex
+    const compSeq = this._lastCompactionSeq
+    this.entries.forEach((existing) => {
+      const stale = compSeq !== undefined && existing.seq < compSeq
+      const lastCompaction = compSeq !== undefined && existing.seq === compSeq
       if (existing.stale === stale && existing.lastCompaction === lastCompaction) return
       existing.stale = stale
       existing.lastCompaction = lastCompaction

@@ -17,7 +17,7 @@ more_before: boolean, total_messages: number, start_seq: number,
 /**
  * Metadata for messages in `0..start_seq` (older than `messages[0]`), ordered by `seq`.
  */
-layout_metas?: Array<MessageLayoutMeta>, pending_permissions: Array<PermissionRequest>, pending_questions: Array<QuestionRequest>, 
+layout_metas?: Array<MessageLayoutMeta>, last_compaction_seq?: number | null, pending_permissions: Array<PermissionRequest>, pending_questions: Array<QuestionRequest>, 
 /**
  * Messages waiting in the session's queue (not yet in `messages`), any source; human
  * prompts are removable with `RemoveQueued`.

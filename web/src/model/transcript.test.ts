@@ -426,6 +426,129 @@ describe('Transcript: compaction', () => {
       'u1:meta',
     ])
   })
+
+  it('uses server last_compaction_seq on load and reset even when compaction is outside the window', () => {
+    const { transcript } = setup()
+    transcript.load(
+      snapshot([userMessage('u3', 'new')], {
+        more_before: true,
+        start_seq: 4,
+        total_messages: 5,
+        last_compaction_seq: 3,
+      }),
+    )
+    transcript.flush(0)
+    expect(transcript.lastCompactionSeq).toBe(3)
+    expect(transcript.blocks.every((block) => !block.stale)).toBe(true)
+
+    // Jump to an earlier range entirely before compaction seq 3: all loaded messages stay stale.
+    transcript.replaceRange([compacted[0]!, compacted[1]!, compacted[2]!], 0, 5)
+    transcript.flush(0)
+    expect(transcript.lastCompactionSeq).toBe(3)
+    expect(transcript.blocks.every((block) => block.stale)).toBe(true)
+    expect(transcript.blocks.filter((block) => block.kind === 'compaction')).toMatchObject([{ last: false }])
+
+    // Reset with an out-of-window last_compaction_seq updates the tracked coordinate and marks pre-compaction pages stale.
+    transcript.apply(
+      {
+        type: 'reset',
+        messages: [userMessage('u4', 'after reset')],
+        more_before: true,
+        total_messages: 6,
+        start_seq: 5,
+        last_compaction_seq: 4,
+      },
+      0,
+    )
+    transcript.flush(0)
+    expect(transcript.lastCompactionSeq).toBe(4)
+    expect(transcript.blocks.every((block) => !block.stale)).toBe(true)
+
+    transcript.prependPage([compacted[0]!, compacted[1]!, compacted[2]!, compacted[3]!], 0)
+    transcript.flush(0)
+    expect(transcript.blocks.filter((block) => block.stale).map((block) => block.key)).toEqual([
+      'u1:user',
+      'u1:meta',
+      'c1:compaction',
+      'u2:user',
+      'u2:meta',
+      'c2:compaction',
+    ])
+  })
+
+  it('retains learned compaction seq across tail eviction, range jumps, and live out-of-window compaction', () => {
+    const { transcript } = setup()
+    transcript.setWindowSize(1) // effectiveWindow = 2
+    // Legacy backend omits last_compaction_seq; learned from the loaded window at seq 2.
+    transcript.load(
+      snapshot([userMessage('c1', 'summary', { kind: 'compaction' }), userMessage('u3', 'new')], {
+        more_before: true,
+        start_seq: 2,
+        total_messages: 4,
+      }),
+    )
+    transcript.flush(0)
+    expect(transcript.lastCompactionSeq).toBe(2)
+
+    // Scrolling up evicts c1 and u3 from the tail, yet u1/u2 remain stale.
+    const evicted = transcript.prependPage([userMessage('u1', 'old 1'), userMessage('u2', 'old 2')], 0)
+    expect(evicted).toEqual(['u3', 'c1'])
+    transcript.flush(0)
+    expect(transcript.lastCompactionSeq).toBe(2)
+    expect(transcript.blocks.every((block) => block.stale)).toBe(true)
+
+    // Live compaction message arriving out of window advances lastCompactionSeq and marks current window stale.
+    transcript.load(snapshot([userMessage('u1', 'old 1'), userMessage('u2', 'old 2')], { total_messages: 2 }))
+    transcript.replaceRange([userMessage('u1', 'old 1')], 0, 3)
+    transcript.flush(0)
+    expect(transcript.lastCompactionSeq).toBeUndefined()
+    expect(transcript.blocks.every((block) => !block.stale)).toBe(true)
+
+    transcript.apply(
+      { type: 'message', message: userMessage('c2', 'live summary', { kind: 'compaction' }) },
+      0,
+    )
+    transcript.flush(0)
+    expect(transcript.totalMessages).toBe(4)
+    expect(transcript.lastCompactionSeq).toBe(3)
+    expect(transcript.blocks.every((block) => block.stale)).toBe(true)
+
+    // Jumping to a range that contains a newer compaction and then jumping earlier preserves the max seq.
+    transcript.replaceRange(
+      [userMessage('u4', 'mid'), userMessage('c3', 'newer summary', { kind: 'compaction' })],
+      4,
+      6,
+    )
+    transcript.flush(0)
+    expect(transcript.lastCompactionSeq).toBe(5)
+    transcript.replaceRange([userMessage('u1', 'old 1')], 0, 6)
+    transcript.flush(0)
+    expect(transcript.lastCompactionSeq).toBe(5)
+    expect(transcript.blocks.every((block) => block.stale)).toBe(true)
+  })
+
+  it('updates lastCompactionSeq when messages are removed', () => {
+    const { transcript } = setup()
+    transcript.load(snapshot(compacted))
+    transcript.flush(0)
+    expect(transcript.lastCompactionSeq).toBe(3)
+
+    // Removing an earlier message decrements lastCompactionSeq.
+    transcript.apply({ type: 'removed', message_id: 'u1' }, 0)
+    transcript.flush(0)
+    expect(transcript.lastCompactionSeq).toBe(2)
+    expect(transcript.blocks.filter((block) => block.kind === 'compaction')).toMatchObject([
+      { last: false },
+      { last: true },
+    ])
+
+    // Removing the last compaction message rescans the window and falls back to c1.
+    transcript.apply({ type: 'removed', message_id: 'c2' }, 0)
+    transcript.flush(0)
+    expect(transcript.lastCompactionSeq).toBe(0)
+    expect(transcript.blocks.filter((block) => block.kind === 'compaction')).toMatchObject([{ last: true }])
+    expect(transcript.blocks.every((block) => !block.stale)).toBe(true)
+  })
 })
 
 describe('Transcript: reset and older pages', () => {
@@ -498,18 +621,18 @@ describe('Transcript: session error', () => {
 
 describe('Transcript: continuous sliding window and pagination', () => {
   it('exports expected page and window constants', () => {
-    expect([DEFAULT_PAGE_SIZE, MAX_SERVER_PAGE_SIZE, DEFAULT_MESSAGE_WINDOW_SIZE]).toEqual([100, 1000, 100])
+    expect([DEFAULT_PAGE_SIZE, MAX_SERVER_PAGE_SIZE, DEFAULT_MESSAGE_WINDOW_SIZE]).toEqual([100, 1000, 50])
   })
 
   it('derives pageSize and effectiveWindow from windowSize', () => {
     const { transcript } = setup()
-    expect(transcript.pageSize).toBe(100)
-    expect(transcript.effectiveWindow).toBe(200)
-    expect(transcript.isUnlimited).toBe(false)
-
-    transcript.setWindowSize(50)
     expect(transcript.pageSize).toBe(50)
     expect(transcript.effectiveWindow).toBe(100)
+    expect(transcript.isUnlimited).toBe(false)
+
+    transcript.setWindowSize(100)
+    expect(transcript.pageSize).toBe(100)
+    expect(transcript.effectiveWindow).toBe(200)
 
     transcript.setWindowSize(200)
     expect(transcript.pageSize).toBe(200)

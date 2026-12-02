@@ -32,7 +32,7 @@ export interface Settings {
 }
 
 export const STORAGE_KEY = 'ref.settings'
-export const DEFAULT_MESSAGE_WINDOW_SIZE = 100
+export const DEFAULT_MESSAGE_WINDOW_SIZE = 50
 export const MESSAGE_WINDOW_STEP = 50
 const THEME_CHOICES: readonly ThemeChoice[] = ['system', 'light', 'dark']
 const LANGUAGE_CHOICES: readonly LanguageChoice[] = ['system', 'en', 'zh-CN']

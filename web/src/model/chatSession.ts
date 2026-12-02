@@ -459,7 +459,7 @@ export class ChatSession {
     let startSeq = Math.max(0, targetSeq - half)
     const endSeq = Math.min(total, startSeq + pageSize)
     if (endSeq === total) startSeq = Math.max(0, endSeq - pageSize)
-    await this.replaceWithRange(startSeq, endSeq, total)
+    await this.replaceWithRange(startSeq, endSeq, total, targetSeq)
   }
 
   // Jumps directly to the newest page of messages.
@@ -471,7 +471,12 @@ export class ChatSession {
     await this.replaceWithRange(startSeq, endSeq, total)
   }
 
-  private async replaceWithRange(startSeq: number, endSeq: number, total: number): Promise<void> {
+  private async replaceWithRange(
+    startSeq: number,
+    endSeq: number,
+    total: number,
+    ensureSeq?: number,
+  ): Promise<void> {
     if (endSeq <= startSeq) return
     const generation = this.state.generation
     const serial = ++this.windowSerial
@@ -481,13 +486,27 @@ export class ChatSession {
     this.state.olderError = ''
     this.state.newerError = ''
     try {
-      const page = await this.deps.api().messagesRange(this.id, startSeq, endSeq, endSeq - startSeq)
+      let requestStart = startSeq
+      let page = await this.deps.api().messagesRange(this.id, startSeq, endSeq, endSeq - startSeq)
       if (generation !== this.state.generation || serial !== this.windowSerial) return
+      const actualStart = page.start_seq ?? startSeq
+      if (
+        ensureSeq !== undefined &&
+        actualStart < ensureSeq &&
+        (page.messages.length === 0 || actualStart + page.messages.length <= ensureSeq)
+      ) {
+        const retryEnd = Math.min(total, ensureSeq + this.transcript.pageSize)
+        if (retryEnd > ensureSeq) {
+          requestStart = ensureSeq
+          page = await this.deps.api().messagesRange(this.id, ensureSeq, retryEnd, this.transcript.pageSize)
+          if (generation !== this.state.generation || serial !== this.windowSerial) return
+        }
+      }
       this.messageImages.clear()
       this.recordMessageImages(page.messages)
       this.transcript.replaceRange(
         page.messages,
-        page.start_seq ?? startSeq,
+        page.start_seq ?? requestStart,
         Math.max(total, this.transcript.totalMessages),
       )
       this.showHistory()

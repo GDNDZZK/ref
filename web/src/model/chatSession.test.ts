@@ -3,7 +3,7 @@ import type { RefApi } from '../net/api.ts'
 import { RefError } from '../net/connection.ts'
 import { ChatSession } from './chatSession.ts'
 import { assistantMessage, info, snapshot, userMessage } from './testMessages.ts'
-import { DEFAULT_PAGE_SIZE } from './transcript.ts'
+import { DEFAULT_MESSAGE_WINDOW_SIZE } from './transcript.ts'
 
 const FRAME_WAIT_MS = 60 // the session shows changes on the next animation frame
 const afterFrame = () => new Promise((resolve) => setTimeout(resolve, FRAME_WAIT_MS))
@@ -34,7 +34,7 @@ describe('ChatSession', () => {
   it('shows the history after attaching and says how it is attached', async () => {
     const { api, session } = setup()
     await session.attach(true)
-    expect(api.attach).toHaveBeenCalledWith('ses_1', true, DEFAULT_PAGE_SIZE)
+    expect(api.attach).toHaveBeenCalledWith('ses_1', true, DEFAULT_MESSAGE_WINDOW_SIZE)
     expect(session.attachment).toBe('foreground')
     expect(session.blocks.map((block) => block.kind)).toEqual(['user', 'meta'])
     expect(session.generation).toBe(1)
@@ -130,7 +130,7 @@ describe('ChatSession', () => {
     expect(session.hasOlder).toBe(true)
     await session.loadOlder()
     await afterFrame()
-    expect(messagesBefore).toHaveBeenCalledWith('ses_1', 'u2', DEFAULT_PAGE_SIZE)
+    expect(messagesBefore).toHaveBeenCalledWith('ses_1', 'u2', DEFAULT_MESSAGE_WINDOW_SIZE)
     expect(session.moreBefore).toBe(false)
     expect(session.hasOlder).toBe(false)
     expect(session.blocks.map((block) => block.key)).toEqual(['u1:user', 'u1:meta', 'u2:user', 'u2:meta'])
@@ -395,5 +395,50 @@ describe('ChatSession', () => {
     await jumping
     expect(session.loadedStart).toBe(4)
     expect(session.jumping).toBe(false)
+  })
+
+  it('retries jumpToMessage from targetSeq when the first range page is byte-truncated before targetSeq', async () => {
+    const { api, session } = setup()
+    session.setWindowSize(200)
+    const tail = Array.from({ length: 10 }, (_, i) => userMessage(`m${4990 + i}`, `msg ${4990 + i}`))
+    api.attach.mockResolvedValue(snapshot(tail, { more_before: true, start_seq: 4990, total_messages: 5000 }))
+
+    let resolveFirst!: (v: unknown) => void
+    let resolveRetry!: (v: unknown) => void
+    const messagesRange = vi
+      .fn()
+      .mockReturnValueOnce(new Promise((resolve) => (resolveFirst = resolve)))
+      .mockReturnValueOnce(new Promise((resolve) => (resolveRetry = resolve)))
+    Object.assign(api, { messagesRange })
+    await session.attach(true)
+
+    const jumping = session.jumpToMessage(4259)
+    expect(session.jumping).toBe(true)
+    expect(messagesRange).toHaveBeenCalledTimes(1)
+    expect(messagesRange).toHaveBeenNthCalledWith(1, 'ses_1', 4158, 4358, 200)
+
+    // Simulate server PAGE_BYTES truncation: returns only [4158, 4167), omitting targetSeq = 4258.
+    resolveFirst({
+      messages: Array.from({ length: 9 }, (_, i) => userMessage(`m${4158 + i}`, `msg ${4158 + i}`)),
+      more_before: true,
+      start_seq: 4158,
+      end_seq: 4167,
+    })
+    await vi.waitFor(() => expect(messagesRange).toHaveBeenCalledTimes(2))
+    expect(session.jumping).toBe(true)
+    expect(messagesRange).toHaveBeenNthCalledWith(2, 'ses_1', 4258, 4458, 200)
+
+    resolveRetry({
+      messages: Array.from({ length: 10 }, (_, i) => userMessage(`m${4258 + i}`, `msg ${4258 + i}`)),
+      more_before: true,
+      start_seq: 4258,
+      end_seq: 4268,
+    })
+    await jumping
+
+    expect(session.jumping).toBe(false)
+    expect(session.loadedStart).toBe(4258)
+    expect(session.loadedEnd).toBe(4268)
+    expect(session.seqOf('m4258')).toBe(4258)
   })
 })
