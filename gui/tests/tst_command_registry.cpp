@@ -152,8 +152,10 @@ void TestCommandRegistry::runSlashKnowsAliases()
 	QVERIFY(f.registry.runSlash(u"/cwd\t~/src"_s));
 	QVERIFY(f.registry.runSlash(u"/background"_s));
 	QVERIFY(f.registry.runSlash(u"/leave"_s));
+	QVERIFY(f.registry.runSlash(u"/peername alice"_s));
+	QVERIFY(f.registry.runSlash(u"/peers-name bob"_s));
 
-	QCOMPARE(f.ran, (QStringList{u"new||"_s, u"variant|high|ses_3"_s, u"cd|~/src|"_s, u"detach||"_s, u"detach||"_s}));
+	QCOMPARE(f.ran, (QStringList{u"new||"_s, u"variant|high|ses_3"_s, u"cd|~/src|"_s, u"detach||"_s, u"detach||"_s, u"peername|alice|"_s, u"peername|bob|"_s}));
 }
 
 void TestCommandRegistry::runSlashLeavesOrdinaryTextAlone()
@@ -351,6 +353,12 @@ void TestCommandRegistry::stashFloatingAndBackendCommandsAreRegistered()
 	QVERIFY(f.ran.contains(u"stashed||"_s));
 	QVERIFY(f.ran.contains(u"floating||"_s));
 	QVERIFY(f.ran.contains(u"backend||"_s));
+	QVERIFY(f.registry.run(u"peername"_s, u"worker"_s));
+	QVERIFY(f.ran.contains(u"peername|worker|"_s));
+	const QVariantList peerMatches = f.registry.matching(u"peername"_s, false);
+	QVERIFY(!peerMatches.isEmpty());
+	QCOMPARE(peerMatches.first().toMap().value(u"slash"_s).toString(), u"peername"_s);
+	QCOMPARE(peerMatches.first().toMap().value(u"aliases"_s).toStringList(), (QStringList{u"peers-name"_s}));
 }
 
 QTEST_GUILESS_MAIN(TestCommandRegistry)

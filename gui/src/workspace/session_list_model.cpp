@@ -52,23 +52,22 @@ QString lastComponent(const QString& path)
 	return name.isEmpty() ? path : name;
 }
 
-// As the terminal front end labels them: a live session by its name, a stored one by its title.
-QString displayTitle(bool live, const QString& name, const QString& title, const QString& cwd)
+// Unified label across live and stored sessions: title (one line), else name, else directory, else id.
+QString displayTitle(const QString& id, const QString& title, const QString& name, const QString& cwd)
 {
-	const QString oneLineTitle = oneLine(title);
-	if(live)
-	{
-		if(!name.isEmpty())
-		{
-			return name;
-		}
-		return oneLineTitle.isEmpty() ? lastComponent(cwd) : oneLineTitle;
-	}
-	if(!oneLineTitle.isEmpty())
+	if(const QString oneLineTitle = oneLine(title); !oneLineTitle.isEmpty())
 	{
 		return oneLineTitle;
 	}
-	return name.isEmpty() ? lastComponent(cwd) : name;
+	if(const QString trimmedName = name.trimmed(); !trimmedName.isEmpty())
+	{
+		return trimmedName;
+	}
+	if(const QString dir = lastComponent(cwd); !dir.isEmpty())
+	{
+		return dir;
+	}
+	return id;
 }
 
 constexpr std::size_t RootPaletteSize = 7;
@@ -156,7 +155,7 @@ SessionListModel::Row SessionListModel::toRow(const proto::SessionInfo& info) co
 	{
 		if(const proto::SessionInfo* creator = findKnown(row.parentId))
 		{
-			row.creatorName = displayTitle(creator->live, creator->name, creator->title, creator->cwd);
+			row.creatorName = displayTitle(creator->id, creator->title, creator->name, creator->cwd);
 			row.creatorRawName = creator->name;
 			row.creatorTitle = creator->title;
 		}
@@ -178,7 +177,7 @@ SessionListModel::Row SessionListModel::toRow(const proto::SessionInfo& info) co
 		}
 		const proto::SessionInfo* root = findKnown(currentId);
 		row.rootId = currentId;
-		row.rootName = root != nullptr ? displayTitle(root->live, root->name, root->title, root->cwd) : currentId;
+		row.rootName = root != nullptr ? displayTitle(root->id, root->title, root->name, root->cwd) : currentId;
 	}
 	return row;
 }
@@ -359,9 +358,13 @@ void SessionListModel::setKnownSessions(const QList<proto::SessionInfo>& session
 QString SessionListModel::displayName(const QString& sessionId) const
 {
 	const proto::SessionInfo* info = findKnown(sessionId);
-	return info != nullptr ? displayTitle(info->live, info->name, info->title, info->cwd) : sessionId;
+	return info != nullptr ? displayTitle(info->id, info->title, info->name, info->cwd) : sessionId;
 }
 
+QString SessionListModel::displayTitleFor(const proto::SessionInfo& info)
+{
+	return displayTitle(info.id, info.title, info.name, info.cwd);
+}
 void SessionListModel::setCurrentId(const QString& id)
 {
 	if(id == m_currentId)
@@ -636,7 +639,7 @@ QVariant SessionListModel::roleData(const Row& row, int role) const
 	case TitleRole:
 		return row.title;
 	case DisplayTitleRole:
-		return displayTitle(row.live, row.name, row.title, row.cwd);
+		return displayTitle(row.id, row.title, row.name, row.cwd);
 	case CwdRole:
 		return row.cwd;
 	case DirNameRole:

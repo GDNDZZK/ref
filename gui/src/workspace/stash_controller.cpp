@@ -28,22 +28,9 @@ QString lastComponent(const QString& path)
 	return name.isEmpty() ? path : name;
 }
 
-QString sessionDisplayTitle(bool live, const proto::SessionInfo& info)
+QString sessionDisplayTitle(const proto::SessionInfo& info)
 {
-	const QString oneLineTitle = oneLine(info.title);
-	if(live)
-	{
-		if(!info.name.isEmpty())
-		{
-			return info.name;
-		}
-		return oneLineTitle.isEmpty() ? lastComponent(info.cwd) : oneLineTitle;
-	}
-	if(!oneLineTitle.isEmpty())
-	{
-		return oneLineTitle;
-	}
-	return info.name.isEmpty() ? lastComponent(info.cwd) : info.name;
+	return SessionListModel::displayTitleFor(info);
 }
 
 QString stateName(proto::SessionStatus::State state)
@@ -392,7 +379,7 @@ QVariantMap StashController::memberToMap(const proto::StashMember& member) const
 	{
 		if(const proto::SessionInfo* creator = m_directory.findAny(parentId))
 		{
-			creatorName = sessionDisplayTitle(creator->live, *creator);
+			creatorName = sessionDisplayTitle(*creator);
 		}
 		else
 		{
@@ -412,14 +399,14 @@ QVariantMap StashController::memberToMap(const proto::StashMember& member) const
 		}
 		const proto::SessionInfo* root = m_directory.findAny(cur);
 		rootId = cur;
-		rootName = root != nullptr ? sessionDisplayTitle(root->live, *root) : cur;
+		rootName = root != nullptr ? sessionDisplayTitle(*root) : cur;
 	}
 	return {
 		{u"sessionId"_s, member.sessionId},
 		{u"position"_s, static_cast<int>(member.position)},
 		{u"title"_s, info.title},
 		{u"name"_s, info.name},
-		{u"displayTitle"_s, sessionDisplayTitle(live, info)},
+		{u"displayTitle"_s, sessionDisplayTitle(info)},
 		{u"cwd"_s, info.cwd},
 		{u"dirName"_s, lastComponent(info.cwd)},
 		{u"live"_s, live},

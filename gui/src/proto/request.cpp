@@ -259,6 +259,13 @@ QJsonObject rename(const QString& sessionId, const QString& name)
 	return json;
 }
 
+QJsonObject setTitle(const QString& sessionId, const QString& title)
+{
+	QJsonObject json = sessionOp(u"set_title"_s, sessionId);
+	json.insert(u"title"_s, title);
+	return json;
+}
+
 QJsonObject setPinned(const QString& sessionId, bool pinned)
 {
 	QJsonObject json = sessionOp(u"set_pinned"_s, sessionId);

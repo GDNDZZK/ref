@@ -251,6 +251,22 @@ public:
 			m_fake.respond(request, {{u"session"_s, m_sessions.value(id)}});
 			broadcast();
 		}
+		else if(op == u"set_title"_s)
+		{
+			const QString title = request.value(u"title"_s).toString();
+			if(title == u"taken"_s)
+			{
+				m_fake.fail(request, u"Invalid title."_s);
+				return;
+			}
+			m_sessions[id][u"title"_s] = title;
+			m_fake.respond(request, {{u"session"_s, m_sessions.value(id)}});
+			broadcast();
+		}
+		else if(op == u"peer_command"_s)
+		{
+			m_fake.respond(request, {{u"text"_s, u"Peer: "_s + request.value(u"args"_s).toString()}});
+		}
 		else if(op == u"set_pinned"_s)
 		{
 			if(!m_sessions.contains(id))
@@ -1072,13 +1088,14 @@ void TestWorkspace::renameReportsToTheCallback()
 	f.workspace->renameSession(u"ses_a"_s, u"taken"_s, callback);
 	QTRY_VERIFY(!engine.globalObject().property(u"answer"_s).isUndefined());
 	QCOMPARE(engine.globalObject().property(u"answer"_s).property(0).toBool(), false);
-	QCOMPARE(engine.globalObject().property(u"answer"_s).property(1).toString(), u"That name is taken."_s);
+	QCOMPARE(engine.globalObject().property(u"answer"_s).property(1).toString(), u"Invalid title."_s);
 
 	engine.globalObject().setProperty(u"answer"_s, QJSValue());
 	f.workspace->renameSession(u"ses_a"_s, u"Mine"_s, callback);
 	QTRY_VERIFY(!engine.globalObject().property(u"answer"_s).isUndefined());
 	QCOMPARE(engine.globalObject().property(u"answer"_s).property(0).toBool(), true);
-	QTRY_COMPARE(f.workspace->sessions()->index(0, 0).data(refgui::workspace::SessionListModel::NameRole).toString(), u"Mine"_s);
+	QTRY_COMPARE(f.workspace->sessions()->index(0, 0).data(refgui::workspace::SessionListModel::TitleRole).toString(), u"Mine"_s);
+	QTRY_COMPARE(f.workspace->sessions()->index(0, 0).data(refgui::workspace::SessionListModel::DisplayTitleRole).toString(), u"Mine"_s);
 }
 
 void TestWorkspace::listDirsPassesErrorCodeToTheCallback()
@@ -1114,7 +1131,7 @@ void TestWorkspace::failedRequestsBecomeToasts()
 
 	QTRY_COMPARE(toasts.count(), 1);
 	QCOMPARE(toasts.first().at(0).toString(), u"error"_s);
-	QCOMPARE(toasts.first().at(1).toString(), u"That name is taken."_s);
+	QCOMPARE(toasts.first().at(1).toString(), u"Invalid title."_s);
 }
 
 void TestWorkspace::slashCommandsRunTheirHandlers()
@@ -1123,8 +1140,21 @@ void TestWorkspace::slashCommandsRunTheirHandlers()
 	auto* commands = f.workspace->commands();
 
 	QVERIFY(commands->runSlash(u"/rename Docs"_s));
-	QTRY_COMPARE(f.stub.requests(u"rename"_s).size(), 1);
-	QCOMPARE(f.stub.requests(u"rename"_s).first().value(u"name"_s).toString(), u"Docs"_s);
+	QTRY_COMPARE(f.stub.requests(u"set_title"_s).size(), 1);
+	QCOMPARE(f.stub.requests(u"set_title"_s).first().value(u"title"_s).toString(), u"Docs"_s);
+
+	QVERIFY(commands->runSlash(u"/peername worker"_s));
+	QTRY_COMPARE(f.stub.requests(u"peer_command"_s).size(), 1);
+	QCOMPARE(f.stub.requests(u"peer_command"_s).first().value(u"command"_s).toString(), u"peers-name"_s);
+	QCOMPARE(f.stub.requests(u"peer_command"_s).first().value(u"args"_s).toString(), u"worker"_s);
+	QVERIFY(commands->runSlash(u"/peers-name helper"_s));
+	QTRY_COMPARE(f.stub.requests(u"peer_command"_s).size(), 2);
+	QCOMPARE(f.stub.requests(u"peer_command"_s).at(1).value(u"command"_s).toString(), u"peers-name"_s);
+	QCOMPARE(f.stub.requests(u"peer_command"_s).at(1).value(u"args"_s).toString(), u"helper"_s);
+	QVERIFY(commands->runSlash(u"/peername"_s));
+	QCOMPARE(f.workspace->dialog(), u"peers"_s);
+	QCOMPARE(f.workspace->dialogArgs().value(u"tab"_s).toString(), u"name"_s);
+	f.workspace->closeDialog();
 
 	QVERIFY(commands->runSlash(u"/models"_s));
 	QCOMPARE(f.workspace->dialog(), u"models"_s);

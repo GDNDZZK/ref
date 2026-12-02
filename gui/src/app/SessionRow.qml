@@ -8,7 +8,7 @@ Item {
 
 	required property string sessionId
 	required property string displayTitle
-	required property string name
+	required property string title
 	required property string dirName
 	required property string activity
 	required property string lastError
@@ -78,7 +78,7 @@ Item {
 
 	function startRename() {
 		renaming = true
-		renameInput.text = name !== "" ? name : displayTitle
+		renameInput.text = row.title !== "" ? row.title : row.displayTitle
 		renameInput.forceActiveFocus()
 		renameInput.selectAll()
 	}
@@ -87,8 +87,10 @@ Item {
 		if (!renaming)
 			return
 		renaming = false
-		if (renameInput.text.trim() !== name)
-			Workspace.renameSession(sessionId, renameInput.text.trim())
+		const next = renameInput.text.trim()
+		const initial = (row.title !== "" ? row.title : row.displayTitle).trim()
+		if (next !== "" && next !== initial)
+			Workspace.renameSession(sessionId, next)
 	}
 
 	width: ListView.view ? ListView.view.width : 0
@@ -148,7 +150,7 @@ Item {
 
 		Text {
 			textFormat: Text.PlainText
-			id: title
+			id: titleText
 			x: 30
 			y: 8
 			width: tail.x - x - 8

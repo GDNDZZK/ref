@@ -38,6 +38,7 @@ class ChatSession : public QObject
 	Q_PROPERTY(bool ready READ isReady NOTIFY readyChanged)
 	Q_PROPERTY(QString statusText READ statusText NOTIFY statusTextChanged)
 	Q_PROPERTY(QString title READ title NOTIFY titleChanged)
+	Q_PROPERTY(QString displayTitle READ displayTitle NOTIFY titleChanged)
 	Q_PROPERTY(refgui::composer::ComposerModel* composer READ composer CONSTANT)
 	// What the session is doing: "idle", "thinking", "running", "waiting_permission", "waiting_question", "retrying" or "compacting".
 	Q_PROPERTY(QString activity READ activity NOTIFY infoChanged)
@@ -116,6 +117,7 @@ public:
 	// What the user should be told about this session: the last failure or a remark. Empty when all is well.
 	QString statusText() const;
 	QString title() const;
+	QString displayTitle() const;
 	// The input box of this session.
 	refgui::composer::ComposerModel* composer() { return &m_composer; }
 	QString activity() const;
@@ -256,9 +258,12 @@ private:
 	// The key press typed a printable character.
 	static bool isTypedText(const QString& text);
 
+	const refgui::proto::SessionInfo& effectiveInfo() const;
 	QString m_sessionId;
 	refgui::session::SessionController m_controller;
 	refgui::composer::ComposerModel m_composer;
+	const refgui::workspace::SessionDirectory* m_directory = nullptr;
+	std::optional<refgui::proto::SessionInfo> m_infoOverride;
 	QString m_failure; // the last thing that went wrong, until the next action
 	QString m_olderError;
 	QString m_newerError;

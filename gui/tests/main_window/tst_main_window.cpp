@@ -198,6 +198,12 @@ private:
 			m_sessions[id][u"agent"_s] = request.value(u"agent"_s);
 			m_fake.respond(request, {{u"session"_s, m_sessions.value(id)}});
 		}
+		else if(op == u"set_title"_s)
+		{
+			m_sessions[id][u"title"_s] = request.value(u"title"_s).toString();
+			m_fake.respond(request, {{u"session"_s, m_sessions.value(id)}});
+			broadcastSessions();
+		}
 		else if(op == u"set_variant"_s)
 		{
 			m_setVariantRequests.append(request);
@@ -736,6 +742,7 @@ private slots:
 	void floatingMiniComposerDismissesAndSummonsCleanly();
 	void narrowSplitFilterCapsuleClampsWithoutOverlapAndUsesCollapseIcon();
 	void switchingToLongSessionJumpsToEndAndScrubberJumpLoadsPage();
+	void floatingBallTitleFollowsUnifiedFallbackWithoutWarnings();
 	void cleanupTestCase();
 };
 
@@ -5032,6 +5039,86 @@ void TestMainWindow::narrowSplitFilterCapsuleClampsWithoutOverlapAndUsesCollapse
 	QTest::keyClick(window, Qt::Key_Escape);
 	QCoreApplication::processEvents();
 	QVERIFY2(warningSpy.isEmpty(), "Narrow split filter capsule emitted QML warnings");
+}
+
+void TestMainWindow::floatingBallTitleFollowsUnifiedFallbackWithoutWarnings()
+{
+	MainFixture f;
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	const auto flushBeforeEngineTeardown = qScopeGuard([&] {
+		created.reset();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		engine.clearSingletons();
+		engine.clearComponentCache();
+		engine.collectGarbage();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+	});
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	f.workspace->setFloatingMode(true);
+	QTRY_VERIFY(f.workspace->isFloatingMode());
+	QQuickWindow* ballWin = nullptr;
+	QQuickItem* ballRoot = nullptr;
+	QQuickItem* panelRoot = nullptr;
+	QTRY_VERIFY([&] {
+		ballWin = window->findChild<QQuickWindow*>(u"floatingBallWindow"_s);
+		ballRoot = ballWin ? findItem(ballWin->contentItem(), [](QQuickItem* item) { return item->objectName() == u"floatingBallRoot"_s; }) : nullptr;
+		panelRoot = ballWin ? findItem(ballWin->contentItem(), [](QQuickItem* item) { return item->objectName() == u"floatingPanelRoot"_s; }) : nullptr;
+		return ballWin != nullptr && ballWin->isVisible() && ballRoot != nullptr && ballRoot->isVisible() && panelRoot != nullptr
+		       && qRound(ballRoot->width()) == 56 && qRound(ballRoot->height()) == 56;
+	}());
+	QVERIFY(QTest::qWaitForWindowExposed(ballWin));
+	ballWin->requestActivate();
+	QCoreApplication::processEvents();
+
+	QTest::mouseMove(ballWin, QPoint(28, 28));
+	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, QPoint(28, 28), 20);
+	QTRY_VERIFY(panelRoot->isVisible() && ballWin->width() == 380 && panelRoot->opacity() > 0.999);
+	QQuickItem* titleLabel = findItem(ballWin->contentItem(), [](QQuickItem* item) { return item->objectName() == u"floatingSessionTitle"_s; });
+	QVERIFY(titleLabel);
+	QCOMPARE(titleLabel->property("text").toString(), u"Session ses_a"_s);
+
+	const auto pushInfo = [&](const QString& title, const QString& name, const QString& cwd) {
+		const QJsonObject info = sessionInfoJson(u"ses_a"_s, {.name = name, .title = title, .cwd = cwd, .attached = 1});
+		f.fake.send({{u"kind"_s, u"event"_s}, {u"session_id"_s, u"ses_a"_s}, {u"event"_s, QJsonObject{{u"type"_s, u"info"_s}, {u"info"_s, info}}}});
+	};
+	pushInfo(QString(), QString(), u"/home/user/my-repo"_s);
+	QTRY_COMPARE(titleLabel->property("text").toString(), u"my-repo"_s);
+	pushInfo(QString(), u"worker-1"_s, u"/home/user/my-repo"_s);
+	QTRY_COMPARE(titleLabel->property("text").toString(), u"worker-1"_s);
+	pushInfo(u"Fix  parser\nbug"_s, u"worker-1"_s, u"/home/user/my-repo"_s);
+	QTRY_COMPARE(titleLabel->property("text").toString(), u"Fix parser bug"_s);
+	pushInfo(QString(), QString(), QString());
+	QTRY_COMPARE(titleLabel->property("text").toString(), u"ses_a"_s);
+
+	f.workspace->renameSession(u"ses_a"_s, u"Renamed via RPC"_s);
+	QTRY_COMPARE(titleLabel->property("text").toString(), u"Renamed via RPC"_s);
+
+	f.workspace->detachCurrent();
+	QTRY_COMPARE(titleLabel->property("text").toString(), u"Running sessions"_s);
+	f.workspace->setFloatingMode(false);
+	QTRY_VERIFY(window->isVisible());
+	QCoreApplication::processEvents();
+	QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+	QVERIFY2(warningSpy.isEmpty(), "FloatingBallWindow title fallback emitted QML warnings");
 }
 
 QTEST_MAIN(TestMainWindow)

@@ -2,6 +2,8 @@
 #include "app/chat_session.h"
 
 #include "composer/shared_history.h"
+#include "workspace/session_directory.h"
+#include "workspace/session_list_model.h"
 #include <QClipboard>
 #include <QGuiApplication>
 #include <QPointer>
@@ -26,12 +28,32 @@ ChatSession::ChatSession(Backend& backend, const refgui::workspace::BackendConfi
 	, m_sessionId(std::move(sessionId))
 	, m_controller(backend)
 	, m_composer(config, m_controller, refgui::composer::sharedPromptHistory(), nullptr, directory)
+	, m_directory(directory)
 {
 	connect(&m_controller, &refgui::session::SessionController::connectionChanged, this, &ChatSession::readyChanged);
 	connect(&m_controller, &refgui::session::SessionController::turnInProgressChanged, this, &ChatSession::busyChanged);
 	connect(&m_controller, &refgui::session::SessionController::activelyWorkingChanged, this, &ChatSession::activelyWorkingChanged);
-	connect(&m_controller, &refgui::session::SessionController::infoChanged, this, &ChatSession::titleChanged);
-	connect(&m_controller, &refgui::session::SessionController::infoChanged, this, &ChatSession::infoChanged);
+	connect(&m_controller, &refgui::session::SessionController::infoChanged, this, [this] {
+		m_infoOverride.reset();
+		emit titleChanged();
+		emit infoChanged();
+	});
+	if(m_directory != nullptr)
+	{
+		connect(m_directory, &refgui::workspace::SessionDirectory::sessionUpdated, this, [this](const refgui::proto::SessionInfo& info) {
+			if(info.id == m_sessionId)
+			{
+				m_infoOverride = info;
+				emit titleChanged();
+			}
+		});
+		connect(m_directory, &refgui::workspace::SessionDirectory::liveChanged, this, [this] {
+			if(!m_infoOverride && m_controller.info().id.isEmpty())
+			{
+				emit titleChanged();
+			}
+		});
+	}
 	connect(&m_controller, &refgui::session::SessionController::compactionStreamChanged, this, &ChatSession::compactionStreamChanged);
 	connect(&m_controller, &refgui::session::SessionController::moreBeforeChanged, this, &ChatSession::moreBeforeChanged);
 	connect(&m_controller, &refgui::session::SessionController::windowChanged, this, &ChatSession::windowChanged);
@@ -128,9 +150,36 @@ QString ChatSession::statusText() const
 	return m_failure;
 }
 
+const refgui::proto::SessionInfo& ChatSession::effectiveInfo() const
+{
+	if(m_infoOverride)
+	{
+		return *m_infoOverride;
+	}
+	const refgui::proto::SessionInfo& ctrl = m_controller.info();
+	if(!ctrl.id.isEmpty())
+	{
+		return ctrl;
+	}
+	if(m_directory != nullptr)
+	{
+		if(const refgui::proto::SessionInfo* known = m_directory->findAny(m_sessionId))
+		{
+			return *known;
+		}
+	}
+	return ctrl;
+}
+
 QString ChatSession::title() const
 {
-	return m_controller.info().title;
+	return effectiveInfo().title;
+}
+
+QString ChatSession::displayTitle() const
+{
+	const QString label = refgui::workspace::SessionListModel::displayTitleFor(effectiveInfo());
+	return label.isEmpty() ? m_sessionId : label;
 }
 
 QString ChatSession::activity() const

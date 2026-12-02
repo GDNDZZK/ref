@@ -253,6 +253,7 @@ private slots:
 		QCOMPARE(request::setAgent(u"ses_a1b2c3d4"_s, u"plan"_s), withoutId(u"set_agent"_s));
 		QCOMPARE(request::setVariant(u"ses_a1b2c3d4"_s, u"low"_s), withoutId(u"set_variant"_s));
 		QCOMPARE(request::rename(u"ses_a1b2c3d4"_s, u"parser-fix-2"_s), withoutId(u"rename"_s));
+		QCOMPARE(request::setTitle(u"ses_a1b2c3d4"_s, u"Fix the failing parser test"_s), withoutId(u"set_title"_s));
 		QCOMPARE(request::setCwd(u"ses_a1b2c3d4"_s, u"~/project/crates/parser"_s), withoutId(u"set_cwd"_s));
 		QCOMPARE(request::compact(u"ses_a1b2c3d4"_s), withoutId(u"compact"_s));
 		QCOMPARE(request::close(u"ses_a1b2c3d4"_s), withoutId(u"close"_s));

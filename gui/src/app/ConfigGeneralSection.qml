@@ -12,6 +12,7 @@ Column {
 	property bool mutating: false
 	property var modelOpts: []
 	property var agentOpts: []
+	property var smallModelVariantOpts: []
 
 	readonly property bool hasValidationError: compactionRecommendField.hasValidationError
 		|| compactionThresholdField.hasValidationError
@@ -53,12 +54,77 @@ Column {
 		editor.removeAt(path)
 	}
 
+	function splitModelRef(raw) {
+		const trimmed = String(raw ?? "").trim()
+		if (trimmed === "")
+			return { base: "", variant: "" }
+		const hash = trimmed.lastIndexOf("#")
+		if (hash < 0)
+			return { base: trimmed, variant: "" }
+		return {
+			base: trimmed.slice(0, hash).trim(),
+			variant: trimmed.slice(hash + 1).trim()
+		}
+	}
+
+	function refreshSmallModelVariantOptions() {
+		const base = smallModelSelect.value.trim()
+		smallModelVariantOpts = base !== "" ? editor.variantOptions(base) : []
+	}
+
+	function setSmallModel(raw) {
+		const trimmed = String(raw ?? "").trim()
+		if (trimmed === "") {
+			mutate(() => editor.removeAt(["small_model"]))
+			smallModelSelect.value = ""
+			smallModelVariantSelect.value = ""
+			refreshSmallModelVariantOptions()
+			return
+		}
+		if (trimmed.indexOf("#") >= 0) {
+			const parts = splitModelRef(trimmed)
+			if (parts.base === "") {
+				mutate(() => editor.removeAt(["small_model"]))
+				smallModelSelect.value = ""
+				smallModelVariantSelect.value = ""
+				refreshSmallModelVariantOptions()
+				return
+			}
+			const value = parts.variant !== "" ? (parts.base + "#" + parts.variant) : parts.base
+			mutate(() => editor.setStringAt(["small_model"], value))
+			smallModelSelect.value = parts.base
+			smallModelVariantSelect.value = parts.variant
+			refreshSmallModelVariantOptions()
+			return
+		}
+		const current = splitModelRef(strAt(["small_model"]))
+		const keepVariant = current.base === trimmed ? current.variant : ""
+		const value = keepVariant !== "" ? (trimmed + "#" + keepVariant) : trimmed
+		mutate(() => editor.setStringAt(["small_model"], value))
+		smallModelSelect.value = trimmed
+		smallModelVariantSelect.value = keepVariant
+		refreshSmallModelVariantOptions()
+	}
+
+	function setSmallModelVariant(raw) {
+		const base = smallModelSelect.value.trim()
+		if (base === "")
+			return
+		const variant = String(raw ?? "").trim()
+		const value = variant !== "" ? (base + "#" + variant) : base
+		mutate(() => editor.setStringAt(["small_model"], value))
+		smallModelVariantSelect.value = variant
+	}
+
 	function syncControls() {
 		modelOpts = editor.modelOptions()
 		agentOpts = editor.agentOptions()
 		nameField.text = strAt(["$name"])
 		modelSelect.value = strAt(["model"])
-		smallModelSelect.value = strAt(["small_model"])
+		const smallParts = splitModelRef(strAt(["small_model"]))
+		smallModelSelect.value = smallParts.base
+		smallModelVariantSelect.value = smallParts.variant
+		refreshSmallModelVariantOptions()
 		defaultAgentSelect.value = strAt(["default_agent"])
 		compactionRecommendField.value = numAt(["compaction", "recommend"])
 		compactionThresholdField.value = numAt(["compaction", "threshold"])
@@ -180,7 +246,30 @@ Column {
 			clearable: true
 			options: section.modelOpts
 			placeholderText: qsTr("Same as session model")
-			onActivated: val => section.mutate(() => section.editor.setStringAt(["small_model"], val))
+			onValueChanged: section.refreshSmallModelVariantOptions()
+			onActivated: val => section.setSmallModel(val)
+		}
+	}
+
+	FormRow {
+		label: qsTr("Small model variant")
+		badge: "small_model#variant"
+		description: qsTr("Optional thinking effort / variant for title generation; leave empty to omit.")
+		showDivider: true
+		showReset: { void section.editor.revision; return section.splitModelRef(section.strAt(["small_model"])).variant !== "" }
+		onResetClicked: section.setSmallModelVariant("")
+
+		SelectField {
+			id: smallModelVariantSelect
+			objectName: "generalSmallModelVariantSelect"
+			width: parent.width
+			enabled: smallModelSelect.value.trim() !== ""
+			opacity: enabled ? 1.0 : Theme.disabledOpacity
+			editable: true
+			clearable: true
+			options: section.smallModelVariantOpts
+			placeholderText: qsTr("None (do not inherit)")
+			onActivated: val => section.setSmallModelVariant(val)
 		}
 	}
 

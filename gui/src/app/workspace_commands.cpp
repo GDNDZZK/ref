@@ -86,14 +86,14 @@ const refgui::proto::SessionInfo* findSessionIn(const QList<refgui::proto::Sessi
 	}
 	for(const refgui::proto::SessionInfo& info : sessions)
 	{
-		if(info.title == wanted)
+		if(info.title == wanted || refgui::workspace::oneLine(info.title) == wanted)
 		{
 			return &info;
 		}
 	}
 	for(const refgui::proto::SessionInfo& info : sessions)
 	{
-		if(info.title.compare(wanted, Qt::CaseInsensitive) == 0)
+		if(info.title.compare(wanted, Qt::CaseInsensitive) == 0 || refgui::workspace::oneLine(info.title).compare(wanted, Qt::CaseInsensitive) == 0)
 		{
 			return &info;
 		}
@@ -355,7 +355,7 @@ void Workspace::registerCommands()
 		};
 	};
 	on(u"peers"_s, peers(u"peers"_s, u"peers"_s));
-	on(u"peers-name"_s, peers(u"peers-name"_s, u"name"_s));
+	on(u"peername"_s, peers(u"peers-name"_s, u"name"_s));
 	on(u"peers-inbox"_s, peers(u"peers-inbox"_s, u"inbox"_s));
 	on(u"peers-outbox"_s, peers(u"peers-outbox"_s, u"outbox"_s));
 	const auto exportAndReport = [this](const QString& id, const QString& path) {

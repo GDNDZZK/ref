@@ -1402,6 +1402,21 @@ $ARGUMENTS</translation>
         <translation>与会话模型相同</translation>
     </message>
     <message>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="244"/>
+        <source>Small model variant</source>
+        <translation>轻量模型思考强度</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="246"/>
+        <source>Optional thinking effort / variant for title generation; leave empty to omit.</source>
+        <translation>用于会话标题生成的可选模型变体 / 思考强度；留空则不传且不继承。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="260"/>
+        <source>None (do not inherit)</source>
+        <translation>不设置（不继承）</translation>
+    </message>
+    <message>
         <location filename="../src/app/ConfigGeneralSection.qml" line="188"/>
         <source>Default agent</source>
         <translation>默认智能体</translation>
@@ -2429,11 +2444,6 @@ $ARGUMENTS</translation>
         <translation>挂到后台</translation>
     </message>
     <message>
-        <location filename="../src/app/FloatingBallWindow.qml" line="444"/>
-        <source>Select session</source>
-        <translation>选择会话</translation>
-    </message>
-    <message>
         <location filename="../src/app/FloatingBallWindow.qml" line="445"/>
         <source>Running sessions</source>
         <translation>运行中的会话</translation>
@@ -3440,9 +3450,9 @@ $ARGUMENTS</translation>
         <translation>重命名</translation>
     </message>
     <message>
-        <location filename="../src/app/RenameDialog.qml" line="29"/>
-        <source>Name</source>
-        <translation>名称</translation>
+        <location filename="../src/app/RenameDialog.qml" line="32"/>
+        <source>Title</source>
+        <translation>标题</translation>
     </message>
 </context>
 <context>

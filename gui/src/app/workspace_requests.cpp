@@ -73,7 +73,7 @@ QCoro::Task<> Workspace::perform(QCoro::Task<Result<T>> request, Reply reply, On
 
 void Workspace::renameSession(const QString& sessionId, const QString& name, const QJSValue& cb)
 {
-	perform(m_directory.rename(sessionId, name), wrap(cb), noPayload);
+	perform(m_directory.setTitle(sessionId, name), wrap(cb), noPayload);
 }
 
 void Workspace::setSessionPinned(const QString& sessionId, bool pinned, const QJSValue& cb)

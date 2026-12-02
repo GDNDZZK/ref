@@ -388,7 +388,14 @@ void TstSessionList::derivesRoles()
 	QCOMPARE(model.index(0).data(SessionListModel::DisplayTitleRole).toString(), u"A title"_s);
 	info.name = u"Mine"_s;
 	model.setSessions({info});
+	QCOMPARE(model.index(0).data(SessionListModel::DisplayTitleRole).toString(), u"A title"_s);
+	info.title.clear();
+	model.setSessions({info});
 	QCOMPARE(model.index(0).data(SessionListModel::DisplayTitleRole).toString(), u"Mine"_s);
+	info.name.clear();
+	info.cwd.clear();
+	model.setSessions({info});
+	QCOMPARE(model.index(0).data(SessionListModel::DisplayTitleRole).toString(), u"a"_s);
 }
 
 void TstSessionList::historyRowsAreLabelledByTitle()
@@ -403,7 +410,9 @@ void TstSessionList::historyRowsAreLabelledByTitle()
 	proto::SessionInfo live = session(u"live"_s, 4);
 	live.name = u"live-name"_s;
 	live.title = u"A title"_s;
-	model.setSessions({titled, named, bare, live});
+	proto::SessionInfo noCwd = stored(u"ses_bare"_s, 0);
+	noCwd.cwd.clear();
+	model.setSessions({titled, named, bare, live, noCwd});
 
 	const auto label = [&](const QString& id) {
 		const QStringList order = ids(model);
@@ -412,7 +421,8 @@ void TstSessionList::historyRowsAreLabelledByTitle()
 	QCOMPARE(label(u"titled"_s), u"Fix parser panic"_s); // the title on one line, not the name
 	QCOMPARE(label(u"named"_s), u"bench-ideas"_s); // no title: the name
 	QCOMPARE(label(u"bare"_s), u"project"_s); // neither: the directory
-	QCOMPARE(label(u"live"_s), u"live-name"_s); // live sessions go by name
+	QCOMPARE(label(u"live"_s), u"A title"_s); // live sessions use the same title-first rule
+	QCOMPARE(label(u"ses_bare"_s), u"ses_bare"_s); // no title, name, or directory: the id
 }
 
 void TstSessionList::marksCurrentAndTiles()

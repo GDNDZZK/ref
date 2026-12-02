@@ -590,18 +590,9 @@ ChatSession& Workspace::chat(const QString& sessionId)
 
 QString Workspace::nameOf(const QString& sessionId) const
 {
-	const refgui::proto::SessionInfo* info = m_directory.find(sessionId);
-	if(info == nullptr)
+	if(const refgui::proto::SessionInfo* info = m_directory.findAny(sessionId))
 	{
-		return sessionId;
-	}
-	if(!info->name.isEmpty())
-	{
-		return info->name;
-	}
-	if(!info->title.isEmpty())
-	{
-		return info->title;
+		return refgui::workspace::SessionListModel::displayTitleFor(*info);
 	}
 	return sessionId;
 }

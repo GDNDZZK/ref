@@ -987,11 +987,12 @@ Item {
 						}
 
 						Text {
+							objectName: "floatingSessionTitle"
 							textFormat: Text.PlainText
 							width: Math.max(0, parent.width - root.headerIconReserve)
 							anchors.verticalCenter: parent.verticalCenter
 							text: root.activeSession
-								? (root.activeSession.title !== "" ? root.activeSession.title : qsTr("Select session"))
+								? root.activeSession.displayTitle
 								: (Workspace.sessions.count > 0 ? qsTr("Running sessions") : qsTr("No session"))
 							color: Theme.text
 							font.pixelSize: Theme.smallFontSize

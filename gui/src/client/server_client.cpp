@@ -351,6 +351,11 @@ QCoro::Task<Result<proto::SessionInfo>> ServerClient::rename(QString sessionId, 
 	co_return asResult(co_await request(proto::request::rename(sessionId, name)), proto::parseSessionResult);
 }
 
+QCoro::Task<Result<proto::SessionInfo>> ServerClient::setTitle(QString sessionId, QString title)
+{
+	co_return asResult(co_await request(proto::request::setTitle(sessionId, title)), proto::parseSessionResult);
+}
+
 QCoro::Task<Result<proto::SessionInfo>> ServerClient::setPinned(QString sessionId, bool pinned)
 {
 	co_return asResult(co_await request(proto::request::setPinned(sessionId, pinned)), proto::parseSessionResult);

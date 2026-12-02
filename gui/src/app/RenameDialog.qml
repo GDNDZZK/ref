@@ -1,7 +1,7 @@
 import QtQuick
 import RefGui
 
-// Gives a session a name. Names are unique among live sessions; the backend says if one is taken.
+// Gives a session a title.
 SessionDialog {
 	id: dialog
 
@@ -25,8 +25,11 @@ SessionDialog {
 		DialogField {
 			id: field
 			width: parent.width
-			text: Workspace.info(dialog.sessionId).name
-			placeholderText: qsTr("Name")
+			text: {
+				const info = Workspace.info(dialog.sessionId)
+				return info.title || info.displayTitle || ""
+			}
+			placeholderText: qsTr("Title")
 			onAccepted: dialog.rename()
 			onEdited: errorText = ""
 			Component.onCompleted: selectAll()

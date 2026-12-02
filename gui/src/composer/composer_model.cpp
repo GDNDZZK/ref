@@ -98,9 +98,9 @@ QString sessionTokenValue(const proto::SessionInfo& info, bool uniqueName)
 
 QString sessionDetail(const proto::SessionInfo& info)
 {
-	if(!info.title.isEmpty())
+	if(const QString title = refgui::workspace::oneLine(info.title); !title.isEmpty())
 	{
-		return info.title.simplified();
+		return title;
 	}
 	return info.cwd;
 }
@@ -948,7 +948,8 @@ void ComposerModel::updateSessionArgCompletion(const QString& query, bool closeM
 		const bool isSub = isPrefix
 		                   || baseLabel.contains(query, Qt::CaseInsensitive)
 		                   || s.id.contains(query, Qt::CaseInsensitive)
-		                   || s.title.contains(query, Qt::CaseInsensitive);
+		                   || s.title.contains(query, Qt::CaseInsensitive)
+		                   || refgui::workspace::oneLine(s.title).contains(query, Qt::CaseInsensitive);
 		if(!isSub)
 		{
 			continue;

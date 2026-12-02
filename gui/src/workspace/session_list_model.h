@@ -38,7 +38,7 @@ public:
 		SessionIdRole = Qt::UserRole + 1,
 		NameRole,         // set by the user, may be empty
 		TitleRole,        // made by the backend, may be empty
-		DisplayTitleRole, // live: name, else title, else the directory; stored: title (one line), else name, else the directory
+		DisplayTitleRole, // title (one line), else name, else the directory, else the session id
 		CwdRole,
 		DirNameRole, // last component of the directory
 		AgentRole,
@@ -84,6 +84,7 @@ public:
 	void setFilters(const QString& cwd, CreatorFilter creatorFilter, const QString& creatorId);
 	void setKnownSessions(const QList<proto::SessionInfo>& sessions);
 	QString displayName(const QString& sessionId) const;
+	static QString displayTitleFor(const proto::SessionInfo& info);
 	void setCurrentId(const QString& id);
 	void setTileIds(const QStringList& ids);
 	void setLiveOrder(const QStringList& ids);

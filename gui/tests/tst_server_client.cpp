@@ -292,6 +292,25 @@ private slots:
 		QCOMPARE(result->at(1).value, u"cherry-pick"_s);
 		QCOMPARE(result->at(1).description, QString());
 	}
+
+	void setTitleSendsRequestAndParsesSession()
+	{
+		FakeBackend backend;
+		backend.onRequest = [&](const QJsonObject& request) {
+			QCOMPARE(request.value(u"op"_s).toString(), u"set_title"_s);
+			QCOMPARE(request.value(u"session_id"_s).toString(), u"ses_1"_s);
+			QCOMPARE(request.value(u"title"_s).toString(), u"Fix parser"_s);
+			backend.respond(request, {{u"session"_s, sessionInfoJson(u"ses_1"_s, {.title = u"Fix parser"_s})}});
+		};
+		ServerClient client;
+		QVERIFY(open(client, backend));
+
+		const auto result = await(client.setTitle(u"ses_1"_s, u"Fix parser"_s)).value();
+
+		QVERIFY(result);
+		QCOMPARE(result->id, u"ses_1"_s);
+		QCOMPARE(result->title, u"Fix parser"_s);
+	}
 };
 
 QTEST_GUILESS_MAIN(TestServerClient)

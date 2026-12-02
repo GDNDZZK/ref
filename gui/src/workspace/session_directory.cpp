@@ -157,6 +157,7 @@ void SessionDirectory::update(const proto::SessionInfo& info)
 		*it = info;
 	}
 	setLive(std::move(sessions));
+	emit sessionUpdated(info);
 }
 
 void SessionDirectory::setLiveOrder(const QStringList& ids)
@@ -220,6 +221,11 @@ QCoro::Task<SessionDirectory::Result<void>> SessionDirectory::adopt(QCoro::Task<
 QCoro::Task<SessionDirectory::Result<void>> SessionDirectory::rename(QString sessionId, QString name)
 {
 	return adopt(m_backend.client().rename(std::move(sessionId), std::move(name)));
+}
+
+QCoro::Task<SessionDirectory::Result<void>> SessionDirectory::setTitle(QString sessionId, QString title)
+{
+	return adopt(m_backend.client().setTitle(std::move(sessionId), std::move(title)));
 }
 
 QCoro::Task<SessionDirectory::Result<proto::SessionInfo>> SessionDirectory::setPinned(QString sessionId, bool pinned)

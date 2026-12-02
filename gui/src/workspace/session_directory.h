@@ -65,6 +65,7 @@ public:
 	// Requests about one session by id, attached here or not. Those that answer with the
 	// session's new info take it in with update().
 	QCoro::Task<Result<void>> rename(QString sessionId, QString name);
+	QCoro::Task<Result<void>> setTitle(QString sessionId, QString title);
 	QCoro::Task<Result<proto::SessionInfo>> setPinned(QString sessionId, bool pinned);
 	QCoro::Task<Result<void>> setCwd(QString sessionId, QString path);
 	QCoro::Task<Result<void>> setModel(QString sessionId, proto::ModelRef model);
@@ -94,6 +95,7 @@ signals:
 	void liveChanged();
 	void historyLoadedChanged();
 	void historyUpdated();
+	void sessionUpdated(const proto::SessionInfo& info);
 	// A request for the lists failed.
 	void failed(const QString& reason);
 
