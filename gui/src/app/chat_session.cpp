@@ -7,6 +7,7 @@
 #include <QClipboard>
 #include <QGuiApplication>
 #include <QPointer>
+#include <QScopeGuard>
 #include <QVariantMap>
 
 #include <optional>
@@ -365,8 +366,32 @@ QCoro::Task<> ChatSession::fetchNewer()
 	}
 }
 
+void ChatSession::beginJump()
+{
+	if(m_jumpInflight++ == 0)
+	{
+		emit jumpingChanged();
+	}
+}
+
+void ChatSession::endJump()
+{
+	if(m_jumpInflight > 0 && --m_jumpInflight == 0)
+	{
+		emit jumpingChanged();
+	}
+}
+
 QCoro::Task<> ChatSession::runJumpToMessage(int target1Based)
 {
+	beginJump();
+	const QPointer<ChatSession> self(this);
+	const auto guard = qScopeGuard([self] {
+		if(self)
+		{
+			self->endJump();
+		}
+	});
 	setFailure({});
 	if(co_await awaitAndReport(m_controller.jumpToMessage(target1Based)))
 	{
@@ -376,6 +401,14 @@ QCoro::Task<> ChatSession::runJumpToMessage(int target1Based)
 
 QCoro::Task<> ChatSession::runJumpToLatest()
 {
+	beginJump();
+	const QPointer<ChatSession> self(this);
+	const auto guard = qScopeGuard([self] {
+		if(self)
+		{
+			self->endJump();
+		}
+	});
 	setFailure({});
 	if(co_await awaitAndReport(m_controller.jumpToLatest()))
 	{

@@ -69,6 +69,7 @@ class ChatSession : public QObject
 	Q_PROPERTY(bool hasNewer READ hasNewer NOTIFY windowChanged)
 	Q_PROPERTY(bool loadingOlder READ isLoadingOlder NOTIFY loadingOlderChanged)
 	Q_PROPERTY(bool loadingNewer READ isLoadingNewer NOTIFY loadingNewerChanged)
+	Q_PROPERTY(bool jumping READ isJumping NOTIFY jumpingChanged)
 	Q_PROPERTY(QString olderError READ olderError NOTIFY olderErrorChanged) // why the last older page did not load
 	Q_PROPERTY(QString newerError READ newerError NOTIFY newerErrorChanged) // why the last newer page did not load
 	Q_PROPERTY(int totalMessages READ totalMessages NOTIFY windowChanged)
@@ -144,6 +145,7 @@ public:
 	bool hasNewer() const { return m_controller.hasNewer(); }
 	bool isLoadingOlder() const { return m_controller.isLoadingOlder(); }
 	bool isLoadingNewer() const { return m_controller.isLoadingNewer(); }
+	bool isJumping() const { return m_jumpInflight > 0; }
 	const QString& olderError() const { return m_olderError; }
 	const QString& newerError() const { return m_newerError; }
 	int totalMessages() const { return m_controller.totalMessages(); }
@@ -211,6 +213,7 @@ signals:
 	void windowChanged();
 	void loadingOlderChanged();
 	void loadingNewerChanged();
+	void jumpingChanged();
 	void olderErrorChanged();
 	void newerErrorChanged();
 	void expansionChanged();
@@ -248,6 +251,8 @@ private:
 	refgui::proto::TodoProgress todoProgress() const;
 	void setFailure(const QString& text);
 	void clearPageErrors();
+	void beginJump();
+	void endJump();
 	QCoro::Task<> sendQuestionReply(QString callId, std::optional<QList<QStringList>> answers);
 	// Answers the oldest request by the keys. Does nothing unless answerKeysActive and no question is asked.
 	void answerOldestPermission(bool allow, bool always);
@@ -272,4 +277,5 @@ private:
 	QString m_guardedTarget; // what the guard timer runs for: the question's or the oldest request's call id, tagged
 	QTimer m_permissionGuard;
 	bool m_guardPassed = false;
+	int m_jumpInflight = 0;
 };

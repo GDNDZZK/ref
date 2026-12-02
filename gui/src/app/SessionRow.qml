@@ -22,6 +22,8 @@ Item {
 	required property bool isCurrent
 	required property bool isTile
 	required property bool pinned
+	required property string rootId
+	required property int rootColorIndex
 	required property int index
 
 	property int pinnedCount: 0
@@ -49,6 +51,11 @@ Item {
 	readonly property bool showPinButton: row.pinned || row.showHoverActions
 	readonly property bool showCloseButton: row.allowClose && row.showHoverActions
 	readonly property bool canDetach: isCurrent && !Workspace.splitView
+	readonly property var rootPalette: [Theme.agentBlue, Theme.agentPurple, Theme.agentGreen, Theme.agentOrange, Theme.agentCyan, Theme.agentYellow, Theme.agentRed]
+	readonly property bool hasRoot: rootId !== ""
+	readonly property color tileBarColor: !hasRoot
+		? Theme.textMuted
+		: (rootColorIndex >= 0 ? rootPalette[rootColorIndex % rootPalette.length] : Theme.hashColor(rootId))
 	readonly property int renameEntry: 0 // index in the context menu
 	// What the line under the title says.
 	readonly property string subtitle: {
@@ -140,13 +147,15 @@ Item {
 		Behavior on scale { NumberAnimation { duration: Motion.quick; easing.type: Motion.ease } }
 		// Marks the sessions shown as tiles in split view.
 		Rectangle {
+			objectName: "sessionRowTileBar"
 			width: 2
 			height: parent.height - 2 * 10
 			anchors.verticalCenter: parent.verticalCenter
 			radius: 1
-			color: Theme.accent
+			color: row.tileBarColor
 			opacity: row.isTile ? 1 : 0
 
+			Behavior on color { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
 			Behavior on opacity { NumberAnimation { duration: Motion.standard; easing.type: Motion.ease } }
 		}
 

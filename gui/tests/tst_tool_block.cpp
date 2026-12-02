@@ -12,6 +12,7 @@
 #include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QSignalSpy>
 #include <QWheelEvent>
 #include <QtTest>
 #include <algorithm>
@@ -50,6 +51,7 @@ class StubSession : public QObject
 	Q_PROPERTY(int totalMessages READ totalMessages NOTIFY windowChanged)
 	Q_PROPERTY(int loadedStart READ loadedStart NOTIFY windowChanged)
 	Q_PROPERTY(int loadedEnd READ loadedEnd NOTIFY windowChanged)
+	Q_PROPERTY(bool jumping READ isJumping NOTIFY jumpingChanged)
 
 public:
 	explicit StubSession(ConversationModel& model, QObject* parent = nullptr)
@@ -75,13 +77,37 @@ public:
 	{
 		return seq < 0 ? 0 : m_model.rowCountForSeq(static_cast<quint64>(seq));
 	}
+	bool isJumping() const { return m_jumping; }
+	void setJumping(bool jumping)
+	{
+		if(m_jumping != jumping)
+		{
+			m_jumping = jumping;
+			emit jumpingChanged();
+		}
+	}
 	Q_INVOKABLE void setFollowing(bool value) { following = value; }
-	Q_INVOKABLE void jumpToMessage(int target1Based) { lastJumpTarget = target1Based; }
-	Q_INVOKABLE void jumpToLatest() { jumpToLatestCalled = true; }
+	Q_INVOKABLE void jumpToMessage(int target1Based)
+	{
+		lastJumpTarget = target1Based;
+		if(holdJump)
+		{
+			setJumping(true);
+		}
+	}
+	Q_INVOKABLE void jumpToLatest()
+	{
+		jumpToLatestCalled = true;
+		if(holdJump)
+		{
+			setJumping(true);
+		}
+	}
 
 	bool following = true;
 	int lastJumpTarget = 0;
 	bool jumpToLatestCalled = false;
+	bool holdJump = false;
 
 signals:
 	void windowChanged();
@@ -90,9 +116,11 @@ signals:
 	void aboutToTrimTail();
 	void trimmedTail();
 	void jumpScrollRequested(int seq);
+	void jumpingChanged();
 
 private:
 	ConversationModel& m_model;
+	bool m_jumping = false;
 };
 
 class TestToolBlock : public QObject
@@ -112,6 +140,7 @@ private slots:
 	void trimHeadPreservesMultiBlockRowAnchor();
 	void jumpScrollRequestedPositionsTargetSeq();
 	void windowedScrubberTracksVisibleSeqAndFreezesDuringTrim();
+	void windowedScrubberStaysAnchoredWhileJumpInflight();
 };
 
 void TestToolBlock::initTestCase()
@@ -969,6 +998,132 @@ void TestToolBlock::windowedScrubberTracksVisibleSeqAndFreezesDuringTrim()
 	QCOMPARE(view->property("visibleMsgCount").toDouble(), 0.0);
 	QTRY_VERIFY(std::abs(scrollBar->property("displayFraction").toReal()) < 0.001);
 	QTRY_VERIFY(std::abs(scrollBar->property("sizeRatio").toReal() - 1.0) < 0.001);
+}
+
+void TestToolBlock::windowedScrubberStaysAnchoredWhileJumpInflight()
+{
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+
+	constexpr int TotalMessages = 40;
+	QList<refgui::proto::Message> messages;
+	messages.reserve(TotalMessages);
+	for(int i = 0; i < TotalMessages; ++i)
+	{
+		const QString id = u"m_%1"_s.arg(i);
+		if(i % 2 == 0)
+		{
+			messages.append(refgui::test::user(id, u"Prompt %1"_s.arg(i)));
+		}
+		else
+		{
+			messages.append(refgui::test::assistant(
+				id,
+				{refgui::test::reasoning(u"Reasoning %1"_s.arg(i)),
+				 refgui::test::text(u"Body %1.\n\n```cpp\nint v = %1;\nint w = v + 1;\n```\n\nDone."_s.arg(i))}));
+		}
+	}
+
+	ConversationModel model;
+	model.setMessageWindowSize(10);
+	model.reset(messages);
+	QCOMPARE(model.trimToTail(20).size(), 20);
+	StubSession stub(model);
+	stub.holdJump = true;
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/ChatView.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	window.show();
+	QVERIFY(QTest::qWaitForWindowExposed(&window));
+	window.requestActivate();
+	QTRY_VERIFY(window.isActive());
+
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* view = qobject_cast<QQuickItem*>(created.get());
+	QVERIFY(view);
+	view->setParentItem(window.contentItem());
+	view->setWidth(WindowWidth);
+	view->setHeight(WindowHeight);
+	view->setProperty("moreBefore", true);
+	view->setProperty("model", QVariant::fromValue<QObject*>(&model));
+	view->setProperty("session", QVariant::fromValue<QObject*>(&stub));
+
+	QQuickItem* scrollBar = nullptr;
+	for(QQuickItem* child : view->childItems())
+	{
+		if(child->objectName() == u"chatScrollBar"_s)
+		{
+			scrollBar = child;
+			break;
+		}
+	}
+	QVERIFY(scrollBar);
+
+	QQuickItem* handle = nullptr;
+	for(QQuickItem* child : scrollBar->childItems())
+	{
+		if(QByteArray(child->metaObject()->className()).startsWith("ScrollHandle"))
+		{
+			handle = child;
+			break;
+		}
+	}
+	QVERIFY(handle);
+
+	QTRY_VERIFY(view->property("maxContentY").toReal() > view->property("minContentY").toReal() + 800.0);
+	QTRY_VERIFY(view->property("following").toBool());
+	QTRY_VERIFY(handle->height() > 2.0 && scrollBar->height() > 50.0);
+	QTRY_VERIFY(qAbs(scrollBar->property("displayFraction").toReal() - 1.0) < 0.001);
+	QTRY_VERIFY(!scrollBar->property("frozen").toBool());
+
+	const QPoint handleCenter = handle->mapToScene(QPointF(handle->width() / 2.0, handle->height() / 2.0)).toPoint();
+	const QPoint barTarget = scrollBar->mapToScene(QPointF(scrollBar->width() / 2.0, handle->height() / 2.0 + 30.0)).toPoint();
+	QTest::mouseMove(&window, handleCenter);
+	QTest::mousePress(&window, Qt::LeftButton, Qt::NoModifier, handleCenter);
+	QTRY_VERIFY(scrollBar->property("pressed").toBool());
+	QTest::mouseMove(&window, barTarget);
+	QTRY_VERIFY(scrollBar->property("dragFraction").toReal() < 0.25);
+	const qreal releaseDragFraction = scrollBar->property("dragFraction").toReal();
+	const int expectedTarget = scrollBar->property("scrubTargetSeq").toInt();
+	QVERIFY(expectedTarget >= 1 && expectedTarget < 15);
+
+	QTest::mouseRelease(&window, Qt::LeftButton, Qt::NoModifier, barTarget);
+	QCOMPARE(stub.lastJumpTarget, expectedTarget);
+	QVERIFY(stub.isJumping());
+	QVERIFY(!scrollBar->property("pressed").toBool());
+	QVERIFY(scrollBar->property("frozen").toBool());
+	QVERIFY(std::abs(scrollBar->property("displayFraction").toReal() - releaseDragFraction) < 0.0001);
+	QVERIFY(std::abs(scrollBar->property("activeFraction").toReal() - releaseDragFraction) < 0.0001);
+
+	// While the remote jump is in flight, the thumb stays anchored at the release fraction without bouncing back.
+	QTest::qWait(50);
+	QVERIFY(scrollBar->property("frozen").toBool());
+	QVERIFY(std::abs(scrollBar->property("displayFraction").toReal() - releaseDragFraction) < 0.0001);
+	QVERIFY(std::abs(scrollBar->property("activeFraction").toReal() - releaseDragFraction) < 0.0001);
+
+	// Complete the jump: load the target window, request jump scroll, and clear jumping.
+	view->setProperty("hasNewer", true);
+	view->setProperty("moreBefore", false);
+	model.reset(messages.mid(0, 16), TotalMessages, 0);
+	emit stub.jumpScrollRequested(expectedTarget - 1);
+	stub.setJumping(false);
+	QVERIFY(scrollBar->property("frozen").toBool()); // pendingJumpSeq keeps it frozen until view positions
+	QTRY_VERIFY(!scrollBar->property("frozen").toBool());
+	QVERIFY(!view->property("following").toBool());
+	QVERIFY(view->property("bottomVisibleSeq").toInt() >= expectedTarget && view->property("bottomVisibleSeq").toInt() <= 16);
+	const qreal settledFrac = scrollBar->property("displayFraction").toReal();
+	QVERIFY(settledFrac > 0.0 && settledFrac < 0.35);
+	QVERIFY(std::abs(scrollBar->property("activeFraction").toReal() - settledFrac) < 0.0001);
+	QVERIFY(std::abs(settledFrac - scrollBar->property("rawDisplayFraction").toReal()) < 0.001);
+	QVERIFY2(warningSpy.isEmpty(), "Scrubber release jump test emitted QML warnings");
+
+	view->setProperty("session", QVariant::fromValue<QObject*>(nullptr));
+	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
 }
 
 QTEST_MAIN(TestToolBlock)

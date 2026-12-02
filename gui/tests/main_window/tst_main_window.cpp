@@ -746,6 +746,7 @@ private slots:
 	void floatingBallTitleFollowsUnifiedFallbackWithoutWarnings();
 	void sessionRowSubtitleShowsPeerNameOnlyWhenDistinctAndNonUrgent();
 	void messagePositionPopupSteppersAndQuickButtonsJumpCleanly();
+	void sessionRowTileBarMatchesTileRootColorInSplitView();
 	void cleanupTestCase();
 };
 
@@ -5332,6 +5333,135 @@ void TestMainWindow::messagePositionPopupSteppersAndQuickButtonsJumpCleanly()
 	QTRY_VERIFY(chatView->property("following").toBool());
 	QTRY_COMPARE(chatView->property("bottomVisibleSeq").toInt(), 48);
 	QVERIFY2(warningSpy.isEmpty(), "MessagePositionButton stepper test emitted QML warnings");
+}
+
+void TestMainWindow::sessionRowTileBarMatchesTileRootColorInSplitView()
+{
+	MainFixture f;
+	f.stub.setSession(u"ses_a"_s, sessionInfoJson(u"ses_a"_s, {.title = u"Foreground"_s, .createdAt = 1, .attached = 1}));
+	f.stub.setSession(u"ses_b"_s, sessionInfoJson(u"ses_b"_s, {.title = u"Parent"_s, .createdAt = 2}));
+	f.stub.setSession(u"ses_c"_s, sessionInfoJson(u"ses_c"_s, {.title = u"Child"_s, .createdAt = 3, .parent = u"ses_b"_s}));
+	f.stub.broadcastSessions();
+	QTRY_COMPARE(f.workspace->sessions()->rowCount(), 3);
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	const auto flushBeforeEngineTeardown = qScopeGuard([&] {
+		created.reset();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		engine.clearSingletons();
+		engine.clearComponentCache();
+		engine.collectGarbage();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+	});
+	window->resize(1100, 720);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+
+	QObject* theme = engine.singletonInstance<QObject*>(u"RefGui"_s, u"Theme"_s);
+	QVERIFY(theme);
+
+	f.workspace->settings()->setTheme(refgui::workspace::Settings::Dark);
+	QTRY_VERIFY(theme->property("dark").toBool());
+	f.workspace->toggleSplit();
+	QTRY_VERIFY(f.workspace->isSplitView());
+
+	auto* runningList = findItem(window->contentItem(), [](QQuickItem* item) { return item->objectName() == u"runningList"_s; });
+	QQuickItem* tileGrid = findByTypePrefix(window->contentItem(), "TileGrid");
+	QVERIFY(runningList != nullptr && tileGrid != nullptr);
+
+	const auto findRow = [&](const QString& sessionId) -> QQuickItem* {
+		return findItem(runningList, [&sessionId](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("SessionRow_QMLTYPE")
+			       && item->property("sessionId").toString() == sessionId;
+		});
+	};
+	const auto findBar = [](QQuickItem* row) -> QQuickItem* {
+		return findItem(row, [](QQuickItem* item) { return item->objectName() == u"sessionRowTileBar"_s; });
+	};
+
+	QQuickItem* rowForeground = nullptr;
+	QQuickItem* rowParent = nullptr;
+	QQuickItem* rowChild = nullptr;
+	QQuickItem* barForeground = nullptr;
+	QQuickItem* barParent = nullptr;
+	QQuickItem* barChild = nullptr;
+	QQuickItem* tileForeground = nullptr;
+	QQuickItem* tileParent = nullptr;
+	QQuickItem* tileChild = nullptr;
+	QTRY_VERIFY([&] {
+		rowForeground = findRow(u"ses_a"_s);
+		rowParent = findRow(u"ses_b"_s);
+		rowChild = findRow(u"ses_c"_s);
+		barForeground = findBar(rowForeground);
+		barParent = findBar(rowParent);
+		barChild = findBar(rowChild);
+		QList<QQuickItem*> tiles;
+		collectTiles(tileGrid, tiles);
+		tileForeground = nullptr;
+		tileParent = nullptr;
+		tileChild = nullptr;
+		for(QQuickItem* candidate : tiles)
+		{
+			if(candidate->property("leaving").toBool())
+			{
+				continue;
+			}
+			const QString id = candidate->property("sessionId").toString();
+			if(id == u"ses_a"_s)
+			{
+				tileForeground = candidate;
+			}
+			else if(id == u"ses_b"_s)
+			{
+				tileParent = candidate;
+			}
+			else if(id == u"ses_c"_s)
+			{
+				tileChild = candidate;
+			}
+		}
+		return rowForeground != nullptr && rowParent != nullptr && rowChild != nullptr
+		       && barForeground != nullptr && barParent != nullptr && barChild != nullptr
+		       && tileForeground == nullptr && tileParent != nullptr && tileChild != nullptr
+		       && tileChild->property("hasRoot").toBool()
+		       && qFuzzyCompare(barForeground->opacity(), 0.0)
+		       && qFuzzyCompare(barParent->opacity(), 1.0) && qFuzzyCompare(barChild->opacity(), 1.0);
+	}());
+	QVERIFY(!tileParent->property("hasRoot").toBool());
+
+	const QColor mutedDark = theme->property("textMuted").value<QColor>();
+	const QColor tileRootDark = tileChild->property("rootColor").value<QColor>();
+	QVERIFY(mutedDark.isValid() && mutedDark != theme->property("surface").value<QColor>()
+	        && mutedDark != theme->property("background").value<QColor>());
+	QVERIFY(tileRootDark.isValid() && tileRootDark.alpha() > 0 && tileRootDark != mutedDark);
+	QTRY_COMPARE(barParent->property("color").value<QColor>(), mutedDark);
+	QTRY_COMPARE(barChild->property("color").value<QColor>(), tileRootDark);
+
+	f.workspace->settings()->setTheme(refgui::workspace::Settings::Light);
+	QTRY_VERIFY(!theme->property("dark").toBool());
+	const QColor mutedLight = theme->property("textMuted").value<QColor>();
+	const QColor tileRootLight = tileChild->property("rootColor").value<QColor>();
+	QVERIFY(mutedLight.isValid() && mutedLight != mutedDark
+	        && mutedLight != theme->property("surface").value<QColor>()
+	        && mutedLight != theme->property("background").value<QColor>());
+	QVERIFY(tileRootLight.isValid() && tileRootLight.alpha() > 0 && tileRootLight != mutedLight);
+	QTRY_COMPARE(barParent->property("color").value<QColor>(), mutedLight);
+	QTRY_COMPARE(barChild->property("color").value<QColor>(), tileRootLight);
+	QVERIFY2(warningSpy.isEmpty(), "SessionRow tile bar color test emitted QML warnings");
 }
 
 QTEST_MAIN(TestMainWindow)

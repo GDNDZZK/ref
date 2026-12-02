@@ -841,7 +841,8 @@ ListView {
 			? Math.max(1, Math.min(totalMsgs, Math.round(dragFraction * (totalMsgs - 1)) + 1))
 			: 0
 
-		readonly property bool frozen: view.trimmingWindow || view.prepending || view.pendingJumpToEnd || view.pendingJumpSeq !== -2
+		readonly property bool sessionJumping: view.session ? (view.session.jumping === true) : false
+		readonly property bool frozen: view.trimmingWindow || view.prepending || view.pendingJumpToEnd || view.pendingJumpSeq !== -2 || sessionJumping
 		readonly property real contentSpan: Math.max(1, view.maxContentY - view.minContentY)
 		readonly property real localFraction: view.contentHeight > view.height + 1
 			? Math.max(0, Math.min(1, (view.contentY - view.minContentY) / contentSpan))
@@ -946,15 +947,17 @@ ListView {
 			onReleased: {
 				if (!scrollScrubber.pressed)
 					return
-				scrollScrubber.pressed = false
 				if (scrollScrubber.windowed && view.session) {
+					scrollScrubber.settledDisplayFraction = scrollScrubber.dragFraction
 					const target = scrollScrubber.scrubTargetSeq
 					if (target >= scrollScrubber.totalMsgs && typeof view.session.jumpToLatest === "function") {
 						view.session.jumpToLatest()
 					} else if (target > 0 && typeof view.session.jumpToMessage === "function") {
 						view.session.jumpToMessage(target)
 					}
+					scrollScrubber.pressed = false
 				} else {
+					scrollScrubber.pressed = false
 					view.following = !view.trimmingWindow && !view.hasNewer && view.atYEnd
 				}
 			}
