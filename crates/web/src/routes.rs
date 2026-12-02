@@ -130,7 +130,7 @@ async fn ping(
     };
     Json(Ping {
         app: APP_NAME,
-        version: env!("CARGO_PKG_VERSION"),
+        version: ref_proto::APP_VERSION,
         proof: ping::proof(state.key.root(), &nonce),
     })
     .into_response()

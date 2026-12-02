@@ -15,6 +15,11 @@ mod stdio;
 
 pub use client::McpClient;
 
+const APP_VERSION: &str = match option_env!("REF_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 #[derive(Debug, Clone)]
 pub enum Transport {
     /// Spawn a child process speaking newline-delimited JSON-RPC on stdio.

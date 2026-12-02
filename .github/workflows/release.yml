@@ -72,7 +72,17 @@ jobs:
 
       # Builds ref, ref-server and ref-web in one go.
       - name: Build
-        run: cargo build --release --locked --workspace --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            app_version="${GITHUB_REF_NAME#v}"
+          else
+            cargo_version=$(tr -d '\r' < Cargo.toml | sed -n 's/^version = "\([0-9.]*\)"$/\1/p' | head -n 1)
+            [[ -n "$cargo_version" ]] || { echo "::error::No workspace version found in Cargo.toml"; exit 1; }
+            app_version="${cargo_version}-dev.${GITHUB_SHA::7}"
+          fi
+          REF_VERSION="$app_version" cargo build --release --locked --workspace --target ${{ matrix.target }}
 
       # A tar file, because artifacts lose the executable bit of their files.
       - name: Collect the programs
@@ -117,11 +127,24 @@ jobs:
           mkdir programs
           tar -xzf programs.tar.gz -C programs
 
+      - name: Compute GUI display version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            display_version="${GITHUB_REF_NAME#v}"
+          else
+            cargo_version=$(tr -d '\r' < Cargo.toml | sed -n 's/^version = "\([0-9.]*\)"$/\1/p' | head -n 1)
+            [[ -n "$cargo_version" ]] || { echo "::error::No workspace version found in Cargo.toml"; exit 1; }
+            display_version="${cargo_version}-dev.${GITHUB_SHA::7}"
+          fi
+          echo "REF_GUI_DISPLAY_VERSION=$display_version" >> "$GITHUB_ENV"
+
       - uses: ./.github/actions/gui-deps
       # CMAKE_INSTALL_BINDIR=. puts ref-gui at the top of the install folder, see gui/cmake/Deploy.cmake.
       - uses: ./.github/actions/gui-build
         with:
-          cmake-args: -DCMAKE_INSTALL_BINDIR=.
+          cmake-args: -DCMAKE_INSTALL_BINDIR=. -DREF_GUI_DISPLAY_VERSION=${{ env.REF_GUI_DISPLAY_VERSION }}
 
       - name: Deploy the GUI
         shell: bash

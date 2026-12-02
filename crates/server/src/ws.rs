@@ -407,7 +407,7 @@ async fn reject_frame(conn: &Conn, id: Option<u64>, err: crate::api::ApiError) {
 }
 
 fn protocol_mismatch_text(client: &str, version: u32) -> String {
-    let server_ver = env!("CARGO_PKG_VERSION");
+    let server_ver = ref_proto::APP_VERSION;
     let proto = ref_proto::PROTOCOL_VERSION;
     if version < proto {
         format!(
@@ -450,7 +450,7 @@ impl From<&InstanceInfo> for PublicInstance {
 fn hello_result(hub: &Hub, cwd: &str) -> Value {
     let instance = lock(&hub.instance).as_ref().map(PublicInstance::from);
     json!({
-        "server_version": env!("CARGO_PKG_VERSION"),
+        "server_version": ref_proto::APP_VERSION,
         "protocol": ref_proto::PROTOCOL_VERSION,
         "instance": instance,
         "cwd": cwd,

@@ -322,7 +322,7 @@ impl McpClient {
         let params = json!({
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {"roots": {"listChanged": false}},
-            "clientInfo": {"name": "ref", "version": env!("CARGO_PKG_VERSION")},
+            "clientInfo": {"name": "ref", "version": crate::APP_VERSION},
         });
         let res = self
             .request(METHOD_INITIALIZE, params, Some(self.timeout), None)

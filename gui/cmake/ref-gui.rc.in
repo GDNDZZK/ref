@@ -20,7 +20,7 @@ BEGIN
 			VALUE "LegalCopyright", "GPL-3.0"
 			VALUE "OriginalFilename", "ref-gui.exe"
 			VALUE "ProductName", "ref"
-			VALUE "ProductVersion", "@PROJECT_VERSION@"
+			VALUE "ProductVersion", "@REF_GUI_DISPLAY_VERSION@"
 		END
 	END
 	BLOCK "VarFileInfo"

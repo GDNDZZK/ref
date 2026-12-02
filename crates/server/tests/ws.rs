@@ -560,7 +560,7 @@ async fn list_dirs_skips_names_that_are_not_utf8() {
 #[tokio::test]
 async fn hello_version_mismatch_is_refused_and_does_not_mark_frontend_joined() {
     let (r, url, work) = start("sekret", 0).await;
-    let server_ver = env!("CARGO_PKG_VERSION");
+    let server_ver = ref_proto::APP_VERSION;
     let proto = ref_proto::PROTOCOL_VERSION;
 
     // Older and newer clients are refused with ERR_PROTOCOL_MISMATCH and the socket closes.

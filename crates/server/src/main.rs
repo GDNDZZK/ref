@@ -14,7 +14,7 @@ const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Parser, Debug)]
 #[command(
     name = "ref-server",
-    version,
+    version = ref_proto::APP_VERSION,
     about = "Backend of the ref coding agent (WebSocket server)"
 )]
 struct Cli {
@@ -200,7 +200,7 @@ async fn serve(cli: Cli) -> anyhow::Result<()> {
         allow_hosts: allow.clone(),
         idle_timeout,
         started_at: ref_proto::now_ms(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: ref_proto::APP_VERSION.to_string(),
         token,
     };
     *lock(&running.hub.instance) = Some(info.clone());

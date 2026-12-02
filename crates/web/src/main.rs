@@ -43,7 +43,7 @@ const TUNNEL_CLOSE_GRACE: Duration = Duration::from_secs(3);
 #[derive(Parser, Debug)]
 #[command(
     name = "ref-web",
-    version,
+    version = ref_proto::APP_VERSION,
     about = "ref-web — web UI for ref-server",
     after_help = "Starting ref-web again opens the browser on the running one (and passes DIR on \
         to the page) when it has the same key.\n\n\

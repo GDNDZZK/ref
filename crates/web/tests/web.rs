@@ -112,7 +112,7 @@ async fn frame_zero_tells_the_page_version_cwd_and_mock() {
     let env = Env::new("frame0");
     let (web, _upstream) = web_with_fake_upstream(&env).await;
     let channel = web.channel().await;
-    assert_eq!(channel.info["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(channel.info["version"], ref_proto::APP_VERSION);
     assert_eq!(
         channel.info["cwd"],
         std::env::current_dir().unwrap().to_str().unwrap()

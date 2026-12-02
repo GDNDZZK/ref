@@ -40,7 +40,7 @@ impl Record {
             host: host.to_string(),
             tls,
             started_at: ref_proto::now_ms(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
+            version: ref_proto::APP_VERSION.to_string(),
         }
     }
 }

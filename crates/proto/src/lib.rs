@@ -21,6 +21,13 @@ use ts_rs::TS;
 /// Run all clients from the version of the server.
 pub const PROTOCOL_VERSION: u32 = 6;
 
+/// Display version of the ref build: `REF_VERSION` env var (injected by CI from the git tag,
+/// e.g. `0.2.6-rc.4`) when non-empty, else `CARGO_PKG_VERSION`.
+pub const APP_VERSION: &str = match option_env!("REF_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 /// The error of a `QuestionReply` for a question that is not pending (answered elsewhere
 /// already). Clients compare with `ERR_NO_PENDING_QUESTION` first, falling back to this text.
 pub const NO_PENDING_QUESTION: &str = "No pending question with that id.";

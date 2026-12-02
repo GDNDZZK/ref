@@ -59,12 +59,14 @@ fn browser_ua() -> String {
     format!("Mozilla/5.0 ({platform}) {CHROME_TAIL}")
 }
 
+const APP_VERSION: &str = match option_env!("REF_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 /// Honest user agent, used after a Cloudflare bot challenge (they often let declared bots through).
 fn honest_ua() -> String {
-    format!(
-        "ref/{} (coding agent; +https://github.com/GDNDZZK/ref)",
-        env!("CARGO_PKG_VERSION")
-    )
+    format!("ref/{APP_VERSION} (coding agent; +https://github.com/GDNDZZK/ref)")
 }
 
 /// `Accept-Language` from the locale (`LC_ALL` / `LC_MESSAGES` / `LANG`), English as fallback.

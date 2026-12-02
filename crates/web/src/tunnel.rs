@@ -242,7 +242,7 @@ async fn tunnel(
     browser.set_config(|config| *config = post_auth_config());
 
     let info = Info {
-        version: env!("CARGO_PKG_VERSION"),
+        version: ref_proto::APP_VERSION,
         cwd: state.cwd.clone(),
         mock: state.upstream.is_mock(),
         cli_server: state.upstream.is_cli_server(),

@@ -41,7 +41,7 @@ use crate::prefs::BackendSource;
 use ref_client::BackendTarget;
 
 #[derive(Parser, Debug)]
-#[command(name = "ref", version, about = "ref — coding agent TUI")]
+#[command(name = "ref", version = ref_proto::APP_VERSION, about = "ref — coding agent TUI")]
 struct Cli {
     /// Directory to open a new session in (default: current directory).
     path: Option<String>,

@@ -59,7 +59,7 @@ target_link_libraries(ref-gui PRIVATE refgui_workspace refgui_session refgui_com
 if(WIN32)
 	target_link_libraries(ref-gui PRIVATE user32)
 endif()
-target_compile_definitions(ref-gui PRIVATE REF_GUI_VERSION="${PROJECT_VERSION}")
+target_compile_definitions(ref-gui PRIVATE REF_GUI_VERSION="${REF_GUI_DISPLAY_VERSION}")
 refgui_configure_target(ref-gui)
 
 include(${PROJECT_SOURCE_DIR}/cmake/Deploy.cmake)

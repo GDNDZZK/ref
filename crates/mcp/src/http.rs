@@ -248,7 +248,7 @@ impl HttpTransport {
         }
         let mut builder = reqwest::Client::builder()
             .connect_timeout(timeout)
-            .user_agent(concat!("ref/", env!("CARGO_PKG_VERSION")));
+            .user_agent(format!("ref/{}", crate::APP_VERSION));
         if is_loopback(&url) {
             builder = builder.no_proxy();
         }

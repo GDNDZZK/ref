@@ -32,7 +32,7 @@ async fn without_port_ref_web_picks_a_random_port_and_records_it() {
     assert_eq!(record["port"], web.port);
     assert_eq!(record["host"], "127.0.0.1");
     assert_eq!(record["tls"], false);
-    assert_eq!(record["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(record["version"], ref_proto::APP_VERSION);
     assert!(record["started_at"].as_i64().unwrap() > 0);
 }
 
