@@ -642,10 +642,12 @@ describe('ChatView pagination and message scrubber', () => {
       jumpToMessage: vi.fn(() => new Promise<void>((resolve) => (resolveJump = resolve))),
       jumpToLatest: vi.fn(),
     })
-    let scrollerEl!: HTMLElement
-    let rowsObserver!: MockResizeObserver
+    const midPatch: {
+      scrollerEl?: HTMLElement
+      rowsObserver?: MockResizeObserver
+      wrapperRef?: VueWrapper
+    } = {}
     let midPatchEmissions = -1
-    let wrapperRef: VueWrapper | undefined
     const wrapper = mount(ChatView, {
       props: { session: session as unknown as ChatSession, following: false },
       global: {
@@ -655,11 +657,18 @@ describe('ChatView pagination and message scrubber', () => {
             props: ['block', 'fresh', 'leaving'],
             setup() {
               onMounted(() => {
-                if (!triggerMidPatchScroll || !wrapperRef) return
-                scrollerEl.scrollTop = 0
-                scrollerEl.dispatchEvent(new Event('scroll'))
-                rowsObserver.trigger([wrapperRef.get('.rows').element])
-                midPatchEmissions = wrapperRef.emitted('bottomSeq')?.length ?? 0
+                if (
+                  !triggerMidPatchScroll ||
+                  !midPatch.wrapperRef ||
+                  !midPatch.scrollerEl ||
+                  !midPatch.rowsObserver
+                ) {
+                  return
+                }
+                midPatch.scrollerEl.scrollTop = 0
+                midPatch.scrollerEl.dispatchEvent(new Event('scroll'))
+                midPatch.rowsObserver.trigger([midPatch.wrapperRef.get('.rows').element])
+                midPatchEmissions = midPatch.wrapperRef.emitted('bottomSeq')?.length ?? 0
               })
               return {}
             },
@@ -669,8 +678,9 @@ describe('ChatView pagination and message scrubber', () => {
         },
       },
     })
-    wrapperRef = wrapper
-    scrollerEl = wrapper.get('.scroller').element as HTMLElement
+    midPatch.wrapperRef = wrapper
+    const scrollerEl = wrapper.get('.scroller').element as HTMLElement
+    midPatch.scrollerEl = scrollerEl
     const rowsEl = wrapper.get('.rows').element as HTMLElement
     const trackEl = wrapper.get('.scrubber-track').element as HTMLElement
     Object.defineProperty(rowsEl, 'offsetHeight', { configurable: true, get: () => rowsHeight })
@@ -680,7 +690,8 @@ describe('ChatView pagination and message scrubber', () => {
       get: () => rowsHeight + PAGE_PADDING,
     })
     Object.defineProperty(trackEl, 'clientHeight', { configurable: true, get: () => 200 })
-    rowsObserver = MockResizeObserver.instances.find((observer) => observer.targets.has(rowsEl))!
+    const rowsObserver = MockResizeObserver.instances.find((observer) => observer.targets.has(rowsEl))!
+    midPatch.rowsObserver = rowsObserver
     vi.spyOn(scrollerEl, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 400 } as DOMRect)
     for (const [index, el] of wrapper.findAll('.block-stub').entries()) {
       vi.spyOn(el.element, 'getBoundingClientRect').mockReturnValue({

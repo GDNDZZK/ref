@@ -48,6 +48,7 @@ Item {
 
 	Popup {
 		id: popup
+		objectName: "messagePositionPopup"
 		readonly property real uiScale: UiScale.factor
 
 		parent: root

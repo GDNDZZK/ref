@@ -5243,7 +5243,7 @@ void TestMainWindow::messagePositionPopupSteppersAndQuickButtonsJumpCleanly()
 	QObject* popupObj = nullptr;
 	for(QObject* ch : posBtn->children())
 	{
-		if(QByteArray(ch->metaObject()->className()).startsWith("QQuickPopup"))
+		if(ch->objectName() == u"messagePositionPopup"_s)
 		{
 			popupObj = ch;
 			break;
