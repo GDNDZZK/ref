@@ -57,7 +57,7 @@ ref-gui [DIR] [options]
 | `--mock` | Use a private fake backend (for development). Cannot be combined with `--server`. |
 | `-V`, `--version`, `-h`, `--help` | Version and help. |
 
-Without `-c` or `-s`, `ref-gui` opens in the empty workspace state (*No session open*) without auto-creating a session; `DIR`, `--agent` and `--model` set defaults for sessions you create from the window (and creating a session in another folder updates the default directory). Local `ref-server` startup is skipped when `--server` or a saved default `backendUrl` in `gui.json` is configured. The hidden `--smoke` flag prints `ready` when started without a session flag, or `attached <id>` with `-c` / `-s`, and exits with code 0.
+Without `-c` or `-s`, `ref-gui` opens in the empty workspace state (*No session open*) without auto-creating a session; `DIR`, `--agent`, and `--model` set defaults for sessions you create from the window (and creating a session in another folder updates the default directory). Local `ref-server` startup is skipped when `--server` or a saved default `backendUrl` in `gui.json` is configured. The hidden `--smoke` flag prints `ready` when started without a session flag, or `attached <id>` with `-c` / `-s`, and exits with code 0.
 
 ## `ref-web`
 
@@ -103,6 +103,7 @@ ref-server [options]
 | `-V`, `--version`, `-h`, `--help` | Version and help. |
 
 `ref-server --stop` and `--status` work across protocol versions. If a UI client and `ref-server` speak different protocol versions, `ref-server` refuses the connection with a message telling you whether to update the client or run `ref-server --stop` and start again.
+
 ## Running the backend on another machine
 
 ```bash
@@ -126,7 +127,8 @@ ref --server ws://127.0.0.1:7777 --token <token>
 |---|---|
 | `~/.config/ref/`, `~/.config/opencode/` | Configuration, including `ref.json` and numbered backup profiles `ref.json.<n>.bak` (mode 700 / 600 on Unix; leftover `*.tmp.json` files are cleaned up on `ref-server` start). See [Configuration](configuration.md#where-configuration-is-read-from). |
 | `~/.local/share/ref/sessions/` | Saved sessions. |
-| `~/.local/state/ref/instances/<pid>.json` | One file per running backend: port, token and settings. Readable only by you (mode 600). |
+| `~/.local/share/ref/ref.db` | SQLite session database; image attachments are persisted alongside messages in `ref.db` (no separate image directory). |
+| `~/.local/state/ref/instances/<pid>.json` | One file per running backend: port, token, and settings. Readable only by you (mode 600). |
 | `~/.local/state/ref/prompt-history.jsonl` | Prompt history (500 entries), shared by `ref` and `ref-gui`. |
 | `~/.local/state/ref/tui.json` | Preferences of `ref` (saved default `backendUrl` and `backendToken`). Readable only by you (mode 600 on Unix). |
 | `~/.local/state/ref/gui.json` | Settings of `ref-gui` ([Settings](gui.md#settings)). |
@@ -136,6 +138,7 @@ ref --server ws://127.0.0.1:7777 --token <token>
 | `~/.local/state/ref/web/instances/<pid>.json` | One file per running `ref-web`: port, host, tls, version, start time. No secret; mode 600. |
 | `~/.local/state/ref/web/tls/` | Self-signed TLS certificate (`cert.pem`, `meta.json`) and private key (`key.pem`, mode 600; directory mode 700), created when a non-loopback `--host` serves HTTPS. |
 | `~/.local/state/ref/logs/` | Backend logs, including configuration warnings. |
+| `<tmp>/ref-tool-output/`, `<tmp>/ref-mock-*`, `<tmp>/ref-zsh-comp-*` | Temporary files under the system temp directory: full output spilled to disk when `bash` or `webfetch` output is truncated (`<tmp>/ref-tool-output/`), plus temporary mock and shell-completion working directories. |
 
 On Windows, `~` is `%USERPROFILE%`. The modes (600, and 700 for directories) apply on Unix only; on Windows the files rely on the access rights of the user profile.
 
@@ -146,12 +149,12 @@ On Windows, `~` is `%USERPROFILE%`. The modes (600, and 700 for directories) app
 | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY` | Add the corresponding built-in provider (see [Quick start](configuration.md#quick-start)). |
 | `OPENCODE_CONFIG`, `REF_CONFIG` | Extra configuration file to load. |
 | `OPENCODE_CONFIG_DIR` | Use this directory instead of `~/.config/opencode`. |
-| `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` | Replace `~/.config`, `~/.local/share` and `~/.local/state`. |
+| `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` | Replace `~/.config`, `~/.local/share`, and `~/.local/state`. |
 | `REF_DATA_DIR`, `REF_STATE_DIR` | Replace the data and state directories directly (`…/share/ref` and `…/state/ref`). |
 | `REF_WEB_KEY` | `--key` of `ref-web`: the key browsers sign in with (at least 16 characters). |
 | `REF_LOG` | Backend log filter, in `tracing` syntax (default `info`; for example `debug` or `ref_llm=trace`). |
 | `REF_DUMP_REQUESTS=DIR` | Write every LLM request body to `DIR` (headers, which hold the API key, are never written). |
 | `REF_TUI_LOG=FILE` | Write the TUI's input debug log to `FILE`. |
 | `GITHUB_TOKEN`, `GH_TOKEN` | Used by `webfetch` for GitHub API requests. |
-| `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` | Proxy for outgoing HTTP: LLM APIs, `webfetch` and remote MCP servers. |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` | Proxy for outgoing HTTP: LLM APIs, `webfetch`, and remote MCP servers. |
 | `VISUAL`, `EDITOR` | Editor for `ctrl+x e` (default `vi`, or `notepad` on Windows). |

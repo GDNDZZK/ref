@@ -2,9 +2,9 @@
 
 # 配置
 
-ref 读取 [opencode](https://opencode.ai) 的配置格式：已有 `opencode.json` 中的提供商、模型、智能体、权限、MCP 服务器和命令都会被加载。ref 还增加了几个自己的配置项（下文标注 **ref**）。
+ref 兼容 [opencode](https://opencode.ai) 的配置格式，可直接加载已有 `opencode.json` 中的提供商、模型、智能体、权限、MCP 服务器和命令，并额外扩展了若干自有配置项（下文标注 **ref**）。
 
-有些 opencode 配置项会被接受但不起作用：`command.<name>.agent` 和 `command.<name>.model`、智能体的 `steps` 和 `maxSteps`，以及模型的 `limit.input`。智能体的 `mode` 只有一个用途（见[智能体](#智能体)）。
+部分 opencode 配置项会被接受但不产生效果：`command.<name>.agent`、`command.<name>.model`、智能体的 `steps` 和 `maxSteps`，以及模型的 `limit.input`。智能体的 `mode` 仅用于一项特定用途（见[智能体](#智能体)）。
 
 - [快速开始](#快速开始)
 - [配置文件的读取位置](#配置文件的读取位置)
@@ -24,7 +24,7 @@ ref 读取 [opencode](https://opencode.ai) 的配置格式：已有 `opencode.js
 
 ## 快速开始
 
-设置一个 API 密钥就可以开始使用。如果设置了下列环境变量之一，并且你没有自己配置该提供商，ref 会自动添加该提供商和一份内置的小型模型列表：
+设置一个 API 密钥即可开始使用。当设置了下列任一环境变量且你未自行配置对应提供商时，ref 会自动添加该提供商并附带一份精简的内置模型列表：
 
 | 变量 | 提供商 id | 内置模型 |
 |---|---|---|
@@ -33,7 +33,7 @@ ref 读取 [opencode](https://opencode.ai) 的配置格式：已有 `opencode.js
 | `DEEPSEEK_API_KEY` | `deepseek` | `deepseek-chat`、`deepseek-reasoner` |
 | `OPENROUTER_API_KEY` | `openrouter` | `anthropic/claude-sonnet-4.5`、`openai/gpt-5` |
 
-对于其他兼容 OpenAI 的接口，创建 `~/.config/ref/ref.json`：
+若使用其他兼容 OpenAI 的接口，请创建 `~/.config/ref/ref.json`：
 
 ```jsonc
 {
@@ -51,38 +51,38 @@ ref 读取 [opencode](https://opencode.ai) 的配置格式：已有 `opencode.js
 
 ## 配置文件的读取位置
 
-所有存在的文件都会被加载并合并，后加载的文件优先。
+所有存在的配置文件都会被加载并合并，后加载的覆盖先加载的。
 
 1. **全局目录**，按以下顺序：
    - `~/.config/opencode/`（设置了 `$OPENCODE_CONFIG_DIR` 时使用该目录）
    - `~/.config/ref/`
 
-   每个目录中读取：`opencode.json`、`opencode.jsonc`、`config.json`、`ref.json`、`ref.jsonc`。设置了 `$XDG_CONFIG_HOME` 时，它会替代 `~/.config`。
+   每个目录中读取：`opencode.json`、`opencode.jsonc`、`config.json`、`ref.json`、`ref.jsonc`。若设置了 `$XDG_CONFIG_HOME`，则替代 `~/.config`。
 2. **显式指定的文件**：先 `$OPENCODE_CONFIG`，后 `$REF_CONFIG`。路径不存在时会产生警告。
-3. **项目目录**，从 git 根目录（最近的包含 `.git` 的上级目录）一直到工作目录。不在 git 仓库中时只使用工作目录。每个目录中读取：
+3. **项目目录**，从 git 根目录（最近的包含 `.git` 的上级目录）一直到工作目录。若不在 git 仓库中，则只读取工作目录。每个目录中读取：
    `opencode.json`、`opencode.jsonc`、`.opencode/opencode.json`、`.opencode/opencode.jsonc`、`ref.json`、`ref.jsonc`、`.ref/ref.json`、`.ref/ref.jsonc`。
 
-Markdown 智能体和命令从同样的全局目录以及每个 `.opencode/` 和 `.ref/` 目录中加载（参见[智能体](#markdown-智能体)和[自定义命令](#markdown-命令)）。
+Markdown 智能体和命令从上述全局目录以及各级 `.opencode/` 和 `.ref/` 目录中加载（参见[Markdown 智能体](#markdown-智能体)和[Markdown 命令](#markdown-命令)）。
 
-**文件如何合并：** 对象按键递归合并。其他值（字符串、数字、数组）会替换之前的值。有三类内容会从每个文件收集而不是替换：权限规则（按顺序追加）、`instructions` 和技能路径。
+**文件合并方式：** 对象按键递归合并，其他值（字符串、数字、数组）会直接替换之前的值。有三类内容会从所有文件中累积收集而非替换：权限规则（按顺序追加）、`instructions` 和技能路径。
 
-每次新建会话、执行 `/cd`、执行 `/reload`（`/reload-config`），以及在图形化编辑器中保存或切换配置方案时，都会重新读取配置。热重载会就地更新运行中的会话（若智能体、模型或变体被移除则自动回退，重新计算上下文窗口上限，并在下一步重建系统提示词而不中断正在执行的步骤），同步对账 MCP 服务器（重试此前失败的服务器，并关闭已移除、已禁用或配置变更的服务器），同时将变更广播给所有已连接的客户端。
+每次新建会话、执行 `/cd` 或 `/reload`（`/reload-config`），以及在图形化编辑器中保存或切换配置方案时，都会重新读取配置。热重载会就地更新运行中的会话（若智能体、模型或变体被移除则自动回退；刷新上下文限制；在不中断当前轮次的情况下于下一步重建系统提示词），同步对账 MCP 服务器（重试此前失败的服务器，并关闭已移除、已禁用或配置变更的服务器），同时将变更广播给所有已连接的客户端。
 
-无效的 JSON、未知的权限动作或缺少 `template` 等问题不会让 ref 停止运行。出问题的文件或条目会被跳过，在后端日志（`~/.local/state/ref/logs/`，参见[命令行](cli.zh-CN.md#文件与目录)）中写入警告，并将配置警告提示给客户端。
+遇到无效 JSON、未知的权限动作或缺少 `template` 等问题时，ref 不会停止运行，而是跳过出错的文件或条目，将警告写入后端日志（`~/.local/state/ref/logs/`，参见[命令行](cli.zh-CN.md#文件与目录)），并将配置警告展示给客户端。
 
 ## 图形化配置编辑器与多方案
 
-`ref-gui` 和 `ref-web` 内置针对全局 `~/.config/ref/ref.json` 的图形化配置编辑器。可通过 `/config`（`/configuration`）、命令面板 → *配置*、侧边栏底部的配置按钮，或*设置* → *编辑 ref.json…* 打开。按 `ctrl+s`（macOS 上为 `cmd+s`）保存；存在未保存修改时，关闭或切换方案前会提示确认。
+`ref-gui` 和 `ref-web` 内置针对全局 `~/.config/ref/ref.json` 的图形化配置编辑器。可通过 `/config`（`/configuration`）、命令面板 → *配置*、侧边栏底部的配置按钮或*设置* → *编辑 ref.json…* 打开。按 `ctrl+s`（macOS 上为 `cmd+s`）保存；若存在未保存的修改，关闭或切换方案前会提示确认。
 
-- **可视化与 JSON 双模式。** *可视化*模式将全部配置项划分为六个分区（*通用*、*提供商与模型*、*智能体*、*权限与延迟*、*MCP 服务器*、*命令与技能*），提供提供商预设、模型与变体管理、内置智能体覆盖、有序权限规则表和工具延迟表；*JSON* 模式直接编辑原始 JSONC 文本。编辑操作基于未展开的原始 JSON 对象做无损补丁更新：未触碰的键、`extraBody` 以及 `{env:VAR}` / `{file:...}` 占位符均原样保留。密钥输入框默认掩码显示明文密钥（`•••`）并支持显示/隐藏切换，同时保持 `{env:VAR}` 和 `{file:...}` 占位符明文可见，并实时显示 `{VAR} 已设置` / `{VAR} 未设置` 状态徽标（展开后的真实密钥值绝不会发送给前端）。
-- **多方案管理与防崩溃写时复制。** 方案切换器管理 `~/.config/ref/`（Unix 下目录权限 `0700`，文件权限 `0600`）中的当前 `ref.json` 以及按序号排列的备份方案 `ref.json.<n>.bak`。顶层可选字段 `"$name"` 用于在切换器中显示方案名称。新建方案（克隆当前配置或创建空白配置）或切换到某个 `.bak` 方案时，会先将原 `ref.json` 备份为 `ref.json.<next>.bak`，每次写入均通过同目录 `.tmp.json` 临时文件 + `fsync` + 原子重命名完成，任何崩溃点都不会丢失方案；删除当前 `ref.json` 时会自动提升最新的 `.bak` 方案（若无备份则重置全局 `ref.json`）。`ref-server` 启动时会自动清理残留的 `*.tmp.json` 普通文件。
-- **覆盖优先级提示。** 配置合并遵循后加载优先规则；当同目录存在 `ref.jsonc`、设置了 `$REF_CONFIG` / `$OPENCODE_CONFIG` 环境变量，或当前工作区存在项目级配置文件覆盖 `ref.json` 时，编辑器顶部会显示提示横幅。
+- **可视化与 JSON 双模式。** *可视化*模式将全部配置项划分为六个分区（*通用*、*提供商与模型*、*智能体*、*权限与延迟*、*MCP 服务器*、*命令与技能*），提供提供商预设、模型与变体管理、内置智能体覆盖、有序权限规则表和工具延迟表；*JSON* 模式直接编辑原始 JSONC 文本。编辑操作基于未展开的原始 JSON 对象做无损补丁更新：未触碰的键、`extraBody` 以及 `{env:VAR}` / `{file:...}` 占位符均原样保留。密钥输入框默认掩码显示明文 API 密钥（`•••`）并支持显示/隐藏切换，同时保持 `{env:VAR}` 和 `{file:...}` 占位符明文可见，并在旁侧实时显示 `{VAR} 已设置` / `{VAR} 未设置` 状态徽标（展开后的真实密钥值绝不会发送给前端）。
+- **多方案管理与防崩溃写时复制。** 方案切换器管理 `~/.config/ref/`（Unix 下目录权限 `0700`，文件权限 `0600`）中的当前 `ref.json` 以及按序号排列的备份方案 `ref.json.<n>.bak`。可通过顶层可选字段 `"$name"` 在切换器中显示方案名称。新建方案（克隆当前配置或创建空白配置）或激活某个 `.bak` 方案时，会先将原 `ref.json` 备份为 `ref.json.<next>.bak`，且每次写入均通过同目录 `.tmp.json` 临时文件 + `fsync` + 原子重命名完成，任何时机崩溃都不会丢失方案；删除当前 `ref.json` 时会自动提升最新的 `.bak` 方案（若无备份则重置全局 `ref.json`）。`ref-server` 启动时会自动清理残留的 `*.tmp.json` 普通文件。
+- **覆盖优先级提示。** 由于配置合并遵循后加载优先规则，当同目录下存在 `ref.jsonc`、设置了 `$REF_CONFIG` / `$OPENCODE_CONFIG` 环境变量，或当前工作区存在项目级配置文件覆盖 `ref.json` 中的配置项时，编辑器顶部会显示提示横幅。
 
 ## 语法
 
 - **JSONC**：所有文件都允许 `//` 和 `/* */` 注释以及尾随逗号。
 - **`{env:VAR}`**：任意字符串中的这个写法会被替换为该变量的值，变量未设置时替换为空字符串。
-- **`{file:path}`**：替换为该文件的内容（去掉首尾空白）。`~` 和相对路径基于包含它的配置文件所在目录解析。文件无法读取时产生警告并替换为空字符串。
+- **`{file:path}`**：替换为该文件去除首尾空白后的内容。`~` 和相对路径基于包含该引用的配置文件所在目录解析。文件无法读取时会产生警告并替换为空字符串。
 
 ```jsonc
 {
@@ -103,14 +103,14 @@ Markdown 智能体和命令从同样的全局目录以及每个 `.opencode/` 和
 |---|---|---|---|
 | `$name` | string | 无 | **ref** 可选的配置方案名称，显示在图形化配置切换器中。 |
 | `model` | `"provider/model"` | 第一个已配置的模型 | 未设置模型的智能体使用的模型。 |
-| `small_model` | `"provider/model"` | 会话模型 | 用于生成会话标题的模型。 |
+| `small_model` | `"provider/model"` 或 `"provider/model#variant"` | 会话模型（不继承其推理变体） | 仅用于自动生成会话标题（桌面 GUI 与 Web 界面配置面板均提供联动变体选择器）。标题须通过专用 `set_title` 工具调用提交，纯文本回复会被忽略。 |
 | `default_agent` | string | `"build"` | 新会话使用的智能体。 |
 | `provider` | object | 根据环境变量添加的内置提供商 | [提供商与模型](#提供商与模型)。 |
 | `enabled_providers` | string[] | 全部 | 只加载这些提供商 id。 |
 | `disabled_providers` | string[] | 无 | 跳过这些提供商 id。 |
 | `agent` | object | 内置智能体 | [智能体](#智能体)。也接受旧名称 `mode`。 |
 | `permission` | string 或 object | 全部允许 | [权限](#权限)。 |
-| `tools` | object | | opencode 的旧写法：`{"bash": false}` 禁用一个工具。 |
+| `tools` | object | | opencode 旧写法：`{"bash": false}` 用于禁用指定工具。 |
 | `delay` | object 或 number | 无延迟 | **ref** [工具延迟](#工具延迟)。 |
 | `compaction` | object | 90% 时自动压缩 | **ref** [上下文压缩](#上下文压缩)。 |
 | `retry` | object | `max_delay` 600，提示开关均为 `true` | **ref** [重试](#重试图片与-tui-默认值)。 |
@@ -154,7 +154,7 @@ ref 支持三种 API。除非设置了 `api`，否则根据 `npm` 选择：
 | `@ai-sdk/openai`、`@ai-sdk/azure` | OpenAI Responses |
 | 其他值或未设置 | OpenAI Chat Completions |
 
-`api` 可取 `chat`（也可写 `openai-chat`、`openai-compatible`、`completions`、`chat-completions`）、`responses`（也可写 `openai-responses`、`openai`）和 `anthropic`（也可写 `messages`、`anthropic-messages`）。如果 `api` 是 `http(s)://` URL（models.dev 的文件就是这样），则改为把它当作 base URL。
+`api` 可取 `chat`（也可写 `openai-chat`、`openai-compatible`、`completions`、`chat-completions`）、`responses`（也可写 `openai-responses`、`openai`）和 `anthropic`（也可写 `messages`、`anthropic-messages`）。若 `api` 为 `http(s)://` URL（models.dev 文件即采用这种写法），则改为将其当作 base URL。
 
 ### 提供商字段
 
@@ -162,9 +162,9 @@ ref 支持三种 API。除非设置了 `api`，否则根据 `npm` 选择：
 |---|---|
 | `options.baseURL` | API 的 base URL（也可写 `baseUrl` 和 `base_url`）。id 为 `anthropic`、`openai`、`deepseek` 和 `openrouter` 时有默认值。 |
 | `options.apiKey` | API 密钥（也可写 `api_key`）。 |
-| `env` | `apiKey` 为空时，使用此列表中第一个非空的变量。四个内置 id 默认使用各自的常规变量，`@ai-sdk/anthropic` / `@ai-sdk/openai` 还会回退到 `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`。 |
+| `env` | `apiKey` 为空时，按顺序使用此列表中第一个非空环境变量。四个内置 id 默认使用各自的常规变量；`@ai-sdk/anthropic` / `@ai-sdk/openai` 还会回退到 `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`。 |
 | `options.headers` | 每个请求附加的 HTTP 头。 |
-| `options.setCacheKey` | 发送按会话区分的提示缓存键。默认：Responses API 和 `api.openai.com` 开启。 |
+| `options.setCacheKey` | 发送按会话区分的提示词缓存键。默认：Responses API 和 `api.openai.com` 开启。 |
 | `options.chunkTimeout` | 等待下一个流式数据块的毫秒数，超时后重试请求。默认 `300000`。 |
 | `whitelist` / `blacklist` | 按键过滤 `models`。 |
 
@@ -213,23 +213,23 @@ ref 支持三种 API。除非设置了 `api`，否则根据 `npm` 选择：
 
 ### 会话使用哪个模型
 
-新会话使用其智能体的 `model`（以及智能体的 `variant`）。智能体没有设置时使用顶层 `model`，再没有则使用第一个提供商的第一个模型。命令行的 `--model` 和模型选择器（`ctrl+x m` 或 `/models`）只为当前会话固定模型：执行 `/reload` 时，未固定模型的会话会跟随智能体或顶层默认模型的变化，而手动固定了模型的会话会保留所选模型（除非该模型已从配置中移除）。
+新会话优先使用其智能体的 `model`（及其 `variant`）；智能体未设置时使用顶层 `model`，再没有则使用第一个提供商的第一个模型。命令行参数 `--model` 与模型选择器（`ctrl+x m` 或 `/models`）只为当前会话固定模型：执行 `/reload` 时，未固定模型的会话会跟随智能体或顶层默认模型的变化而更新，而手动固定了模型的会话会保留所选模型（除非该模型已从配置中移除）。
 
 ## 智能体
 
-智能体由一段系统提示词和一组设置组成：默认模型、权限和延迟。每个会话运行一个智能体。在 TUI 中按 `tab` 切换智能体，按 `ctrl+x a` 打开智能体列表。
+智能体由一段系统提示词和一组设置（默认模型、权限和延迟）组成。每个会话运行一个智能体。在 TUI 中按 `tab` 切换智能体，按 `ctrl+x a` 打开智能体列表。
 
 ### 内置智能体
 
 | 智能体 | 用途 | 限制 |
 |---|---|---|
-| `build` | 默认智能体，可使用全部工具。 | 可以创建和关闭其他会话（`can_spawn`）。 |
-| `plan` | 只读的分析与规划。 | 禁止 `edit`、`write`、`delete`；`bash` 需询问。 |
+| `build` | 默认智能体，拥有全部工具权限。 | 可以创建和关闭其他会话（`can_spawn`）。 |
+| `plan` | 只读的分析与规划。 | 禁止 `edit`、`write`、`delete`；`bash` 需经询问。 |
 | `general` | 在独立会话中执行多步骤任务。 | 无。 |
-| `explore` | 快速、只读地浏览代码库。 | 禁止 `edit`、`write`、`delete`。 |
+| `explore` | 快速、只读地探索代码库。 | 禁止 `edit`、`write`、`delete`。 |
 | `compaction` | 隐藏。在会话压缩时撰写摘要。 | 不能运行会话。 |
 
-定义一个同名智能体即可修改内置智能体，只有你设置的字段会改变。`"disable": true` 会移除一个智能体。给 `compaction` 设置 `model` 后，摘要会使用该模型而不是会话的模型。
+定义一个同名智能体即可修改内置智能体，且只有你设置的字段会改变。`"disable": true` 会移除该智能体。为 `compaction` 设置 `model` 后，摘要会使用该模型而非当前会话的模型。
 
 ### 智能体字段
 
@@ -256,25 +256,25 @@ ref 支持三种 API。除非设置了 `api`，否则根据 `npm` 选择：
 
 | 字段 | 默认值 | 含义 |
 |---|---|---|
-| `description` | `""` | 显示在智能体列表中，也会提供给能创建会话的智能体，让它们知道何时使用这个智能体。 |
+| `description` | `""` | 显示在智能体列表中，也会提供给能创建会话的智能体，让它们知道何时选用该智能体。 |
 | `prompt` | `""` | 智能体提示词，放在系统提示词的开头。通常用 `{file:...}` 把它放在单独的文件里。 |
 | `model`、`variant` | | 使用此智能体的会话的默认模型。 |
 | `temperature`、`top_p` | | 采样参数。 |
 | `options` | | 合并到模型选项之上的请求选项（参见[请求选项](#请求选项)）。智能体上无法识别的键也会被当作选项。 |
-| `permission` | | 在全局规则之后检查的规则，因此优先级更高。 |
-| `delay` | | 在全局延迟之前检查的延迟。 |
+| `permission` | | 在全局规则之后检查，因此优先级更高。 |
+| `delay` | | 在全局延迟之前检查的延迟规则。 |
 | `creatable` | `true` | **ref** 允许其他会话创建使用此智能体的会话。 |
 | `can_spawn` | `false`（`build` 为 `true`） | **ref** 为智能体提供 `create_session`、`resume_session` 和 `close_session` 工具。也可写 `spawn`。 |
 | `color` | | 智能体名称在 TUI 中的颜色。 |
 | `hidden` | `false` | 不在 TUI 中列出，也不提供给其他会话。 |
-| `mode` | | opencode 的 `primary` / `subagent` / `all`。ref 不按 mode 限制智能体。只有在没有 `build` 智能体、也没有有效的 `default_agent` 时才有用：第一个不是 `subagent` 且未隐藏的智能体成为默认智能体。 |
+| `mode` | | opencode 的 `primary` / `subagent` / `all`。ref 不按 mode 限制智能体；仅当没有 `build` 智能体、也没有有效的 `default_agent` 时才有用：第一个不是 `subagent` 且未隐藏的智能体成为默认智能体。 |
 | `disable` | `false` | 移除该智能体（也可写 `disabled`）。 |
 
 `steps` 和 `maxSteps` 会被接受并忽略。
 
 ### Markdown 智能体
 
-智能体也可以是一个 markdown 文件。去掉 `.md` 的文件名是智能体名称，正文是提示词，frontmatter 中写其他字段：
+智能体也可以用 Markdown 文件定义。去掉 `.md` 的文件名是智能体名称，正文是提示词，frontmatter 中写其他字段：
 
 ```markdown
 ---
@@ -290,14 +290,14 @@ You review code changes. Report bugs, risky changes and missing tests.
 Do not modify files.
 ```
 
-ref 在 `~/.config/opencode/`、`~/.config/ref/` 以及每个项目的 `.opencode/` 和 `.ref/` 目录下的 `agent/`、`agents/`、`mode/` 和 `modes/`（包括子目录）中查找这些文件。`mode/` 或 `modes/` 下的文件成为 `primary` 智能体。frontmatter 支持 `key: value` 键值对、带引号的字符串、数字、布尔值、`[a, b]` 和 `- item` 列表、`|` 和 `>` 块文本，以及通过缩进表示的嵌套映射。
+ref 在 `~/.config/opencode/`、`~/.config/ref/` 以及每个项目的 `.opencode/` 和 `.ref/` 目录下的 `agent/`、`agents/`、`mode/` 和 `modes/`（包括子目录）中查找这些文件。位于 `mode/` 或 `modes/` 下的文件成为 `primary` 智能体。frontmatter 支持 `key: value` 键值对、带引号的字符串、数字、布尔值、`[a, b]` 和 `- item` 列表、`|` 和 `>` 多行块文本，以及通过缩进表示的嵌套映射。
 
 ## 权限
 
 每次工具调用在运行前都会按权限规则检查，结果是以下之一：
 
 - `allow`：运行。
-- `ask`：由 TUI 询问。`a` 允许本次调用，`s` 在本会话剩余时间内允许该工具的所有调用，`d` 拒绝。
+- `ask`：由界面提示确认。`a` 允许本次调用，`s` 在本会话剩余时间内允许该工具的所有调用，`d` 拒绝。
 - `deny`：拒绝。模型会收到错误并继续工作。
 
 `auto`、`yes` 和 `true` 也表示 allow；`confirm` 和 `prompt` 表示 ask；`reject`、`no` 和 `false` 表示 deny。
@@ -314,7 +314,7 @@ ref 在 `~/.config/opencode/`、`~/.config/ref/` 以及每个项目的 `.opencod
 
 `"permission": "ask"` 对所有工具应用同一个动作。
 
-**模式匹配什么。** 键是工具名，可以是 glob（`*` 和 `?`），例如 `mcp_*`。工具下的模式与以下内容匹配：
+**模式匹配规则。** 键为工具名，可以是 glob（`*` 和 `?`），例如 `mcp_*`。工具下的模式与以下对象匹配：
 
 | 工具 | 匹配对象 |
 |---|---|
@@ -327,25 +327,25 @@ ref 在 `~/.config/opencode/`、`~/.config/ref/` 以及每个项目的 `.opencod
 
 **顺序。** 规则按书写顺序跨所有文件检查，最后一条匹配的规则生效。智能体规则在全局规则之后检查，因此智能体的规则优先于全局规则。没有规则匹配时允许调用。
 
-**工具别名。** opencode 的工具名会映射到 ref 的工具：`edit` 涵盖 `edit`、`write` 和 `delete`；`write`、`patch`、`multiedit` 和 `apply_patch` 涵盖 `write` 和 `edit`；`glob`、`list` 和 `ls` 表示 `find`；`shell` 表示 `bash`；`fetch` 和 `web_fetch` 表示 `webfetch`。
+**工具别名。** opencode 的工具名会映射到 ref 的对应工具：`edit` 涵盖 `edit`、`write` 和 `delete`；`write`、`patch`、`multiedit` 和 `apply_patch` 涵盖 `write` 和 `edit`；`glob`、`list` 和 `ls` 对应 `find`；`shell` 对应 `bash`；`fetch` 和 `web_fetch` 对应 `webfetch`。
 
-**`question` 工具。** 与 opencode 一样，`question` 默认对内置的 `build` 和 `plan` 智能体允许，对其他所有智能体（包括自定义智能体）拒绝，这些智能体不会得到这个工具。全局 `permission` 里的任何 `question` 规则（无论是否带模式）或 `"*"` 规则都会关闭这一按智能体区分的默认行为，并对所有智能体生效，智能体自己 `permission` 里的规则优先于两者。`"ask"` 表示先请求权限，再显示问题。例如 `"agent": {"general": {"permission": {"question": "allow"}}}` 让 `general` 可以提问。参见 [question](tools.zh-CN.md#question)。
+**`question` 工具。** 与 opencode 一样，`question` 默认仅对内置的 `build` 和 `plan` 智能体允许，对其他所有智能体（包括自定义智能体）均拒绝，因此这些智能体不会获得该工具。全局 `permission` 里的任何 `question` 规则（无论是否带模式）或 `"*"` 规则都会关闭这一按智能体区分的默认策略并对所有智能体生效；智能体自己 `permission` 里的规则优先于两者。`"ask"` 表示先请求权限，再显示问题。例如 `"agent": {"general": {"permission": {"question": "allow"}}}` 让 `general` 可以提问。参见 [question](tools.zh-CN.md#question)。
 
-**禁用的工具。** 当一个工具最后一条 `"*"` 规则是 `deny`，并且没有模式规则允许或询问它时，这个工具根本不会提供给模型。旧写法 `"tools": {"bash": false}` 效果相同。
+**禁用的工具。** 当一个工具的最后一条 `"*"` 规则是 `deny`，并且没有模式规则允许或询问它时，该工具不会提供给模型。旧写法 `"tools": {"bash": false}` 效果相同。
 
 ## 工具延迟
 
-**ref** 延迟让 ref 在运行工具调用前等待一段时间，以便你先看清内容。TUI 会显示倒计时，倒计时期间按 `esc` 取消该调用。
+**ref** 工具延迟使 ref 在运行工具调用前等待一段时间，以便你先审阅内容。界面会显示倒计时，倒计时期间按 `esc` 可取消该调用。
 
 ```jsonc
 "delay": { "*": 0, "bash": 2, "delete": 5, "mcp_*": 1 }
 ```
 
-键是工具名 glob，值是秒数。最后一个匹配的键生效。`"delay": 3` 对所有工具生效。智能体的 `delay` 先检查：只要其中有键匹配，就不再使用全局设置。
+键是工具名 glob，值是秒数。最后一个匹配的键生效。`"delay": 3` 对所有工具生效。智能体的 `delay` 优先检查：只要其中有键匹配，就不再使用全局设置。
 
 ## 上下文压缩
 
-**ref** 当对话占满模型的上下文窗口时，ref 会压缩它：`compaction` 智能体撰写摘要，之后的请求发送摘要而不是较早的消息。如果会话当前有非空待办清单，压缩时会将该清单附在摘要末尾，并标注其可能已落后于摘要。完整历史仍保留在会话和 TUI 中，压缩发生的位置会显示一条分隔线。
+**ref** 当对话接近或填满模型的上下文窗口时，ref 会触发压缩：`compaction` 智能体撰写摘要，后续请求发送摘要而非较早的消息。如果会话当前有非空待办清单，压缩时会将该清单附在摘要末尾，并标注其中条目可能已落后于摘要。完整历史仍保留在会话与界面中，压缩发生的位置会显示一条分隔线。
 
 ```jsonc
 "compaction": {
@@ -355,9 +355,9 @@ ref 在 `~/.config/opencode/`、`~/.config/ref/` 以及每个项目的 `.opencod
 }
 ```
 
-不大于 1 的值表示上下文窗口的比例，更大的值表示 token 数。模型的 `limit.compact` 会覆盖该模型的 `recommend`。模型的 `limit.threshold` 会覆盖该模型的 `threshold`，取值含义相同。
+不大于 `1` 的值表示上下文窗口的比例，更大的值表示 token 数。模型的 `limit.compact` 会覆盖该模型的 `recommend`；模型的 `limit.threshold` 会覆盖该模型的 `threshold`（取值含义相同）。
 
-模型通过 `context_window` 工具看到这两个点，并可以用 `compact_context` 自行压缩。你可以随时用 `ctrl+x c` 或 `/compact` 压缩。
+模型可通过 `context_window` 工具查看这两个点，并可以用 `compact_context` 自行压缩。你也可以随时用 `ctrl+x c` 或 `/compact` 压缩。
 
 ## 重试、图片与 TUI 默认值
 
@@ -372,13 +372,13 @@ ref 在 `~/.config/opencode/`、`~/.config/ref/` 以及每个项目的 `.opencod
 "tui":    { "sidebar": true, "thinking": false, "details": false }
 ```
 
-- **`retry.max_delay`**（**ref**，默认 `600`）：所有请求、流与网络错误（HTTP 4xx 与 5xx，包括 400、401、429 等，以及超时）都会无限重试。等待时间从 2 秒开始，每次翻倍，直到这个上限。按 `esc esc` 停止重试。只有本地配置/初始化失败，或上下文溢出在压缩后仍然超出限制时，才会立即停止并显示错误。
+- **`retry.max_delay`**（**ref**，默认 `600`）：所有请求、流式传输与网络错误（HTTP 4xx 与 5xx，包括 400、401、429 等，以及超时）都会无限重试。等待时间从 2 秒开始，每次翻倍，直到这个上限。按 `esc esc` 可停止重试。只有本地配置/初始化失败，或上下文溢出在压缩后仍然超出限制时，才会立即停止并显示错误。
 - **上游重试等待提示**（**ref**，默认均为 `true`）：当多个已启用的来源同时提供等待提示时，ref 严格按 **`header > body_field > text`**（响应头 > 响应体字段 > 错误文本）的优先级选取，而不是在多个来源之间取最大值：
   - **`retry.respect_headers`**（默认 `true`）：遵守 HTTP 响应头中的 `retry-after-ms`、`retry-after` 和 `x-ratelimit-reset-*`。
   - **`retry.respect_body_fields`**（默认 `true`）：遵守 JSON/SSE 错误载荷中的结构化字段（`retry_after`、`retry_after_ms`、`retryDelay` 等）。
   - **`retry.parse_error_text`**（默认 `true`）：从自由格式的错误消息和纯文本中提取等待时长。
-  - **号池 / 中转代理建议**：如果上游号池或代理会自动轮换账号，但错误响应体/错误文本里仍透传了底层服务商的长冷却提示（例如 `"Please try again in 30m"`），建议将 `retry.parse_error_text`（以及按需将 `retry.respect_body_fields`）设为 `false`，或由网关返回自己的 `Retry-After` 响应头，借助响应头优先规则覆盖内层消息文本。
-- **`images.auto_resize`**（**ref**，默认 `true`）：来自 `read`、`webfetch` 的图片和粘贴的图片会被缩放并重新压缩到模型处理得好的尺寸。参见[工具](tools.zh-CN.md#图片)。
+  - **号池 / 中转代理建议**：如果上游号池或代理会自动轮换账号，但错误响应体或错误文本中仍透传了底层服务商的长冷却提示（例如 `"Please try again in 30m"`），建议将 `retry.parse_error_text`（按需也可将 `retry.respect_body_fields`）设为 `false`，或由网关返回自己的 `Retry-After` 响应头，借助响应头优先规则覆盖内层消息文本。
+- **`images.auto_resize`**（**ref**，默认 `true`）：通过 `read`、`webfetch` 获取的图片和粘贴的图片会被缩放并重新压缩到模型易于处理的尺寸。参见[图片](tools.zh-CN.md#图片)。
 - **`tui`**（**ref**）：三个 TUI 开关的初始状态：`sidebar`（默认显示）、`thinking`（展开推理内容，`ctrl+x t`）和 `details`（展开工具调用，`ctrl+x d`）。
 
 ## MCP 服务器
@@ -403,15 +403,15 @@ ref 在 `~/.config/opencode/`、`~/.config/ref/` 以及每个项目的 `.opencod
 
 | 字段 | 含义 |
 |---|---|
-| `type` | `local`（也可写 `stdio`）启动一个进程，通过 stdin/stdout 通信。`remote`（也可写 `http`、`sse`、`streamable-http`）使用 Streamable HTTP。未设置时，有 `url` 表示 remote，有 `command` 表示 local。 |
+| `type` | `local`（也可写 `stdio`）启动本地进程并通过 stdin/stdout 通信；`remote`（也可写 `http`、`sse`、`streamable-http`）使用 Streamable HTTP。未设置时，有 `url` 视为 `remote`，有 `command` 视为 `local`。 |
 | `command` | local：程序及其参数组成的数组。如果是字符串，会按空格拆分，并在后面追加 `args`。在 Windows 上，`npx` 也能找到 `npx.cmd`。 |
 | `environment` | local：额外的环境变量（也可写 `env`）。 |
 | `cwd` | local：进程的工作目录。 |
 | `url`、`headers` | remote：接口地址和 HTTP 头。 |
-| `timeout` | 启动服务器并列出其工具的允许时间，单位毫秒（默认 `30000`）。工具调用没有时间限制，可用 `esc esc` 中断。 |
-| `enabled` | `false` 表示保留配置但不启动服务器。只设置 `enabled` 的文件可以开关另一个文件中定义的服务器。 |
+| `timeout` | 启动服务器并列出其工具的允许时间，单位毫秒（默认 `30000`）。工具调用无时间限制，可用 `esc esc` 中断。 |
+| `enabled` | `false` 表示保留配置但不启动服务器。仅设置 `enabled` 的文件可用于开关另一个文件中定义的服务器。 |
 
-MCP 工具以 `<server>_<tool>` 的名称提供给模型，字母、数字、`_` 和 `-` 以外的字符会被替换为 `_`。在 `permission` 和 `delay` 中使用这个名称，例如 `"github_*": "ask"`。侧边栏和 `/mcp` 显示每个服务器的状态。
+MCP 工具以 `<server>_<tool>` 的名称提供给模型，字母、数字、`_` 和 `-` 以外的字符会被替换为 `_`。在 `permission` 和 `delay` 中也应使用这个名称，例如 `"github_*": "ask"`。侧边栏和 `/mcp` 会显示每个服务器的状态。
 
 ## 自定义命令
 
@@ -441,7 +441,7 @@ MCP 工具以 `<server>_<tool>` 的名称提供给模型，字母、数字、`_`
 
 ### Markdown 命令
 
-命令可以是 markdown 文件，放在与 [Markdown 智能体](#markdown-智能体)相同目录下的 `command/` 或 `commands/` 中。文件名是命令名，正文是模板，frontmatter 中可以写 `description`：
+命令也可以定义为 Markdown 文件，放在与 [Markdown 智能体](#markdown-智能体)相同目录下的 `command/` 或 `commands/` 中。文件名（不含 `.md`）是命令名，正文是模板，frontmatter 中可以写 `description`：
 
 ```markdown
 ---
@@ -464,7 +464,7 @@ Review this diff and list problems:
 "instructions": ["docs/CONTRIBUTING.md", "~/notes/style-*.md"]
 ```
 
-**技能**是包含 `SKILL.md` 文件的目录，`SKILL.md` 的 frontmatter 中有 `name` 和 `description`。系统提示词会列出每个技能的名称、描述和路径，任务匹配时模型用 `read` 读取对应的 `SKILL.md`。ref 在以下位置查找技能：
+**技能**是包含 `SKILL.md` 文件的目录，`SKILL.md` 的 frontmatter 中包含 `name` 和 `description`。系统提示词会列出每个技能的名称、描述和路径，任务匹配时模型用 `read` 读取对应的 `SKILL.md`。ref 在以下位置查找技能：
 
 - 全局配置目录以及每个项目 `.opencode/` 和 `.ref/` 目录中的 `skill/` 和 `skills/`
 - `~/.claude/skills`、`~/.agents/skills`，以及每个项目目录中的 `.claude/skills` 和 `.agents/skills`

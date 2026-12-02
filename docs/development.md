@@ -4,7 +4,7 @@
 
 ## Building
 
-You need the current stable Rust toolchain (the code uses edition 2024 and recent language features), a C compiler, which the bundled SQLite and the TLS library need, and [Node.js](https://nodejs.org/) 24 with [pnpm](https://pnpm.io/) for the web frontend.
+You need the current stable Rust toolchain (the code uses edition 2024 and recent language features), a C compiler (needed by the bundled SQLite and TLS library), and [Node.js](https://nodejs.org/) 24 with [pnpm](https://pnpm.io/) for the web frontend.
 
 **Build the frontend first.** `ref-web` embeds the files in `web/dist/`, and its build script stops with an error when `web/dist/index.html` is missing. This applies to every cargo command that compiles the workspace: `cargo build`, `cargo test`, `cargo clippy --workspace`.
 
@@ -14,7 +14,7 @@ cargo build --release
 ./target/release/ref
 ```
 
-The programs end up in `target/release/`: `ref`, `ref-web` and `ref-server`. Keep each interface next to `ref-server`, because they look for it in their own directory first. Run `pnpm build` again after changing the frontend, then rebuild `ref-web`; cargo notices changes in `web/dist/`.
+The programs end up in `target/release/`: `ref`, `ref-web`, and `ref-server`. Keep each interface next to `ref-server`, because they look for it in their own directory first. Run `pnpm build` again after changing the frontend, then rebuild `ref-web`; cargo notices changes in `web/dist/`.
 
 ## Tests
 
@@ -36,28 +36,29 @@ Some tests start `python3` (a fake MCP server) and `bash`. The end-to-end script
 
 | Crate | Contents |
 |---|---|
-| `proto` | Wire protocol between the TUI and the backend, shared data types and directory paths. |
+| `proto` | Wire protocol between clients and the backend, shared data types, and directory paths. |
 | `config` | Loading and merging configuration (opencode-compatible). |
-| `llm` | Streaming clients for OpenAI Chat Completions, OpenAI Responses and Anthropic Messages; error classification and retries. |
+| `llm` | Streaming clients for OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages; error classification and retries. |
 | `tools` | Built-in tools: `read`, `edit`, `write`, `delete`, `grep`, `find`, `bash`, `webfetch`, image fitting. |
 | `mcp` | MCP client over stdio and Streamable HTTP. |
 | `sys` | Operating-system layer: processes, signals, Windows specifics. |
 | `client` | Finds the running backend through the instance files or starts the `ref-server` next to the program, or a private `ref-server --mock`. Shared by `ref` and `ref-web`. |
 | `server` | `ref-server`: sessions, the agent loop, permissions, compaction, storage (SQLite schema v3 with `sessions_fts` FTS5 index and stash groups), cross-session messaging, WebSocket API. |
 | `tui` | `ref`: the terminal UI (ratatui). |
-| `web` | `ref-web`: serves the web frontend from `web/` (embedded, pre-compressed), signs browsers in and forwards their WebSocket frames to `ref-server`. See [Web UI](web.md). |
+| `web` | `ref-web`: serves the web frontend from `web/` (embedded, pre-compressed), signs browsers in, and forwards their WebSocket frames to `ref-server`. See [Web UI](web.md). |
 
 ## Protocol notes
 
 The protocol types are in `crates/proto`. Two sets of files are generated from them and checked into the repository: JSON samples of every frame in `crates/proto/fixtures/` (the GUI and the web frontend parse each one in their tests) and the TypeScript types in `web/src/proto/generated/`. `cargo test -p ref-proto` fails when they are out of date; `REF_UPDATE_FIXTURES=1 cargo test -p ref-proto` rewrites them. Both directories are kept on LF line endings by `.gitattributes`.
 
-The TUI, GUI and web frontend exchange JSON frames over WebSocket (`PROTOCOL_VERSION` is currently `6`). On `Hello`, the server checks `version == PROTOCOL_VERSION` and refuses mismatches with `code: "protocol_mismatch"` (the `ref-server-cli` control client used by `--stop` and `--status` is exempt). The protocol version is bumped only for incompatible changes or when a new baseline is enforced; version 6 adds lightweight layout metadata (`MessageLayoutMeta`, `PartLayoutMeta`, and `layout_metas` on `SessionSnapshot` / `SessionEvent::Reset`), sequence range paging (`start_seq` / `end_seq` on `Messages`), `RetryNow`, and Stash group requests (`ListGroups`, `StashAll`, `CreateGroup`, `RenameGroup`, `SetGroupLocked`, `DeleteGroup`, `AddToGroup`, `MoveGroupMember`, `RemoveFromGroup`, `MergeGroups`, `RestoreGroup`, `RestoreGroupMember`) plus `ServerFrame::GroupsChanged`.
+The TUI, GUI and web frontend exchange JSON frames over WebSocket (`PROTOCOL_VERSION` is currently `6`). On `Hello`, the server checks `version == PROTOCOL_VERSION` and refuses mismatches with `code: "protocol_mismatch"` (the `ref-server-cli` control client used by `--stop` and `--status` is exempt). The protocol version is bumped only for incompatible changes or when a new baseline is enforced; version 6 adds sequence range paging (`start_seq` / `end_seq` on `Messages`), `RetryNow`, and Stash group requests (`ListGroups`, `StashAll`, `CreateGroup`, `RenameGroup`, `SetGroupLocked`, `DeleteGroup`, `AddToGroup`, `MoveGroupMember`, `RemoveFromGroup`, `MergeGroups`, `RestoreGroup`, `RestoreGroupMember`) plus `ServerFrame::GroupsChanged`. `SessionSnapshot` and `SessionEvent::Reset` also carry `layout_metas` (which the server no longer scans or emits, keeping it empty for compatibility with older clients) and an optional, backward-compatible `last_compaction_seq` field to track the compaction boundary.
 
-`ServerFrame::Response` may carry an optional machine-readable `code` on `ok: false` when clients need to branch on an error (`no_pending_question`, `no_pending_permission`, `not_found`, `protocol_mismatch`, `dir_not_found`); the human-readable `error` text remains as a fallback. Frontends get history page by page: `Attach` returns the newest messages (100, or fewer if they exceed about 1 MiB) together with `layout_metas` for older messages, and `Messages` returns a page before a given message or a `[start_seq, end_seq)` sequence range, so older pages and virtualized scroll jumps load on demand. Images reach frontends as stubs (MIME type, size and an `id`, no bytes); `GetImage` returns the bytes for an id.
+`ServerFrame::Response` may carry an optional machine-readable `code` on `ok: false` when clients need to branch on an error (`no_pending_question`, `no_pending_permission`, `not_found`, `protocol_mismatch`, `dir_not_found`); the human-readable `error` text remains as a fallback. Frontends fetch history page by page as a real contiguous window (rather than global placeholder virtualization): `Attach` returns the newest messages and `Messages` returns a page before a given message or a `[start_seq, end_seq)` sequence range according to `limit` (server default `100`, maximum `1000`, and a ~1 MiB per-page byte cap), while all three frontends default to a `50`-message window and load adjacent pages or range jumps on demand. Images reach frontends as stubs (MIME type, size, and an `id`, no bytes); `GetImage` returns the bytes for an id.
 
 Additional optional metadata used by clients:
 - `Part::Tool.meta.warnings`: array of warning strings on successful `edit` results (e.g. remapped line numbers or stripped `N:` prefixes); omitted when empty.
 - `PermissionRequest.preview`: optional `EditPreview` (`{ diff, added, removed, truncated }`) on built-in `edit` and `write` permission requests, computed by a dry run when asked (capped at 64 KiB diff text, 400 lines, and 2 MiB source file size; omitted on failure or above the limit).
+
 ## The mock backend
 
 `ref-server --mock` is a fake backend for developing interfaces without an LLM. `ref-gui --mock` and `ref-web --mock` start a private one through `ref-client`. (`ref --mock` is a separate, in-process fake and does not use it.)
@@ -139,10 +140,10 @@ QT_QPA_PLATFORM=offscreen QML_IMPORT_PATH=$REF_DEPS_DIR/prefix/lib/qml \
 `gui/cmake/Deploy.cmake` holds the install rules. `cmake --install` copies the program and, with Qt's deploy API, the Qt libraries, plugins and QML modules it needs. The QML modules are found by scanning the QML sources for imports, so a new import is deployed without a change to a list. Configure with `-DCMAKE_INSTALL_BINDIR=.` to get a flat folder with `ref-gui` at the top:
 
 ```bash
-cmake -S gui -B gui/build -G Ninja -DCMAKE_INSTALL_BINDIR=. -DCMAKE_PREFIX_PATH=… 
+cmake -S gui -B gui/build -G Ninja -DCMAKE_INSTALL_BINDIR=. -DCMAKE_PREFIX_PATH=…
 cmake --build gui/build
 cmake --install gui/build --prefix stage
-scripts/package.sh --version v0.2.4 --target x86_64-unknown-linux-gnu \
+scripts/package.sh --version v0.2.6 --target x86_64-unknown-linux-gnu \
   --bin-dir target/release --out dist --gui-dir stage      # needs the Rust build, see above
 ```
 
@@ -154,7 +155,7 @@ scripts/package.sh --version v0.2.4 --target x86_64-unknown-linux-gnu \
 
 `scripts/verify-gui-package.sh DIR` checks an unpacked `ref-gui` archive and runs on the platform it was built for. CI runs it after packing. It checks that every library resolves without the build machine's environment, that the KSyntaxHighlighting module is there, that the only Controls style is Basic, and that `ref-gui --smoke --mock` connects and reaches `ready` (on Linux under `xvfb-run`). On Linux it also checks what the package asks of the system, and on macOS the signature and that nothing refers to a path outside the app. On Windows it checks that `ref-gui.exe` uses the GUI subsystem.
 
-**Linux requirements.** C++23 needs GCC 13, which Ubuntu 22.04 does not have, so CI builds the Linux GUI on Ubuntu 24.04 while `ref`, `ref-web` and `ref-server` are still built on 22.04. The program built there needs glibc 2.38: the Ubuntu 24.04 headers turn `strtol` and similar calls into the `__isoc23_*` symbols that glibc 2.38 introduced, and the arm64 Qt that aqtinstall installs is built on Ubuntu 24.04 and needs 2.38 as well (the x86-64 Qt needs 2.34 at most). Building the GUI against an older glibc would need a different toolchain and Qt build, which the project does not have. A program built with GCC 13 needs `CXXABI_1.3.14` from `libstdc++`, which the GCC 12 of Ubuntu 22.04 and Debian 12 does not have. `verify-gui-package.sh` therefore fails when anything in the package needs more than glibc 2.38, `GLIBCXX_3.4.32` or `CXXABI_1.3.14`; the README states the same numbers. If a newer compiler or Qt raises one, change the constants at the top of the script and the README together.
+**Linux requirements.** C++23 needs GCC 13, which Ubuntu 22.04 does not have, so CI builds the Linux GUI on Ubuntu 24.04 while `ref`, `ref-web`, and `ref-server` are still built on 22.04. The program built there needs glibc 2.38: the Ubuntu 24.04 headers turn `strtol` and similar calls into the `__isoc23_*` symbols that glibc 2.38 introduced, and the arm64 Qt that aqtinstall installs is built on Ubuntu 24.04 and needs 2.38 as well (the x86-64 Qt needs 2.34 at most). Building the GUI against an older glibc would need a different toolchain and Qt build, which the project does not have. A program built with GCC 13 needs `CXXABI_1.3.14` from `libstdc++`, which the GCC 12 of Ubuntu 22.04 and Debian 12 does not have. `verify-gui-package.sh` therefore fails when anything in the package needs more than glibc 2.38, `GLIBCXX_3.4.32`, or `CXXABI_1.3.14`; the README states the same numbers. If a newer compiler or Qt raises one, update the constants at the top of the script and in the README together.
 
 ## Continuous integration and releases
 
@@ -184,7 +185,7 @@ Each target gets four archives. Every archive holds one folder of the same name 
 To pack by hand after `cargo build --release`:
 
 ```bash
-scripts/package.sh --version v0.2.4 --target x86_64-unknown-linux-gnu \
+scripts/package.sh --version v0.2.6 --target x86_64-unknown-linux-gnu \
   --bin-dir target/release --out dist [--gui-dir stage]
 ```
 
@@ -195,12 +196,14 @@ To make a release:
 ```bash
 # 1. Set the version in Cargo.toml ([workspace.package] version) and run
 #    `cargo update --workspace` to refresh Cargo.lock (CI builds with --locked).
-#    Write the release text in .github/release-notes/v0.2.4.md. Commit and push.
+#    Write the release text in .github/release-notes/v0.2.6.md. Commit and push.
 # 2. Tag and push the tag:
-git tag v0.2.4
-git push origin v0.2.4
+git tag v0.2.6
+git push origin v0.2.6
 ```
 
 The `ref-gui` version, the Windows and macOS metadata and the archive names follow from the tag and `Cargo.toml`. The first job of the workflow fails when the tag and the version in `Cargo.toml` differ. The release text is the file `.github/release-notes/<tag>.md`; when it does not exist, GitHub generates the text from the commits.
+
+When building, `release.yml` automatically injects the display version derived from the Git tag by stripping its leading `v` (for example `v0.2.6-rc.4` becomes `0.2.6-rc.4`, whereas manual `workflow_dispatch` runs use `<cargo_version>-dev.<sha>`): Rust binaries receive `REF_VERSION` at compile time (exposed as `ref_proto::APP_VERSION`), and the GUI CMake build receives `-DREF_GUI_DISPLAY_VERSION=...`, setting the `REF_GUI_VERSION` macro, macOS `CFBundleShortVersionString`, and Windows `ProductVersion`.
 
 Running the Release workflow by hand (Actions → Release → Run workflow) builds the archives and `SHA256SUMS` and attaches them to the run, without publishing.

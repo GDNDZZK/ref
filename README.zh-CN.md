@@ -7,10 +7,10 @@
   </picture>
 </h1>
 
-**用 Rust 编写的编程智能体，可在终端、桌面窗口和浏览器中使用。**
+**配备纯 Rust 后端与终端（`ref-server`、`ref`）、原生 Qt 桌面 GUI（`ref-gui`）及轻量浏览器界面（`ref-web`）的编程智能体框架。**
 
-会话运行在服务器中，与显示它们的窗口分开。
-多个会话可以并行工作，并互相发送消息。
+会话运行在具备 SQLite 持久化能力的 `ref-server` 中，与负责展示的界面彻底分离。
+多个会话可并行工作、通过跨会话原语协同通信，并持续驻留以支持在终端、桌面 GUI 与浏览器之间随时查看与无缝接力。
 
 [![CI](https://github.com/GDNDZZK/ref/actions/workflows/ci.yml/badge.svg)](https://github.com/GDNDZZK/ref/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/GDNDZZK/ref?sort=semver)](https://github.com/GDNDZZK/ref/releases/latest)
@@ -23,7 +23,7 @@
 
 <img src="docs/images/gui-split-view-zh.png" alt="ref-gui 并排显示四个后台会话" width="720">
 
-<sub>桌面 GUI 的分屏视图中，四个会话同时在工作。</sub>
+<sub>桌面 GUI 分屏视图中同时运行的四个会话。</sub>
 
 </div>
 
@@ -31,14 +31,13 @@
 
 ## 特性
 
-- **服务器与界面分离。** `ref-server` 负责运行会话、智能体循环、LLM 调用、工具和权限，`ref`（终端）、`ref-gui`（桌面窗口）和 `ref-web`（浏览器）只负责显示；三者均支持交互式切换后端连接（临时切换或保存为默认），并且仅在本地自动连接且无运行中后端时才按需启动 `ref-server`。只要还有任何一个窗口（终端、桌面窗口或浏览器）连着，会话就会继续运行，所以可以关掉一个、在另一个里继续，也可以同时在几个里打开。由其中一个启动的服务器会在最后一个窗口断开时退出，正在运行的会话随之停止。想在没有窗口时让会话继续运行，请自己启动 `ref-server`：它会一直运行到你停止它，各个界面再连接到它。
-- **同时运行多个会话。** 分屏视图平铺显示所有后台会话（支持按直接父会话创建者筛选）。会话之间可以互发消息，`build` 智能体可以启动工作会话并给它们分派任务，暂存组（Stash）支持将一组会话一起保存与恢复，`ref-gui` 还提供两态悬浮球模式。
-- **三种提供商接口。** 支持 Anthropic Messages、OpenAI Responses 和任何兼容 OpenAI 的 Chat Completions 端点，并可通过模型变体设置推理强度或扩展思考。没有原生的 Gemini 或 Bedrock 客户端。
-- **可控的工具调用。** 按工具设置允许、询问或拒绝，可以按命令、路径和 URL 匹配模式，还可以在工具运行前加倒计时。
-- **可靠的文件编辑。** 编辑基于带哈希标签的行号，文件视图过期时会被检测出来，而不会把文件改坏。
-- **适合长会话。** 自动压缩上下文，遇到限流和服务中断时无限重试，并为所有提供商自动缩小图片。
-- **MCP**：支持 stdio 和 Streamable HTTP 两种传输方式的服务器。
-- **Linux、macOS 和 Windows**，支持 x86_64 和 arm64。
+- **纯 Rust 后端与终端（`ref-server`、`ref`、`ref-web`）。** 不同于依赖 Node/Bun 运行时的同类框架，`ref-server`、`ref` 与 `ref-web` 均为原生 Rust 二进制程序，零运行时依赖、冷启动快、常驻内存低，并通过增量 SQLite 持久化（`ref.db`）长时间稳定托管大量并发会话。
+- **原生 Qt 桌面 GUI（`ref-gui`），而非 Electron 套壳。** `ref-gui` 直接基于 Qt 6 / Qt Quick 原生渲染，不内嵌浏览器外壳，在高并发分屏视图下依然流畅跟手，并提供原生两态置顶悬浮球与系统通知。配套的 `ref-web` 内嵌轻量 Vue 3 前端（支持可选 HTTPS 与 XChaCha20-Poly1305 信道加密），便于跨设备、手机与局域网访问。
+- **彻底的服务端-界面分离。** `ref-server` 负责运行会话、智能体循环、LLM 调用、工具与权限；`ref`、`ref-gui` 和 `ref-web` 共用同一后端，支持交互式热切换本地或远程后端（可临时切换或设为默认），终端、桌面 GUI 与浏览器可同时打开同一会话并无缝接力。按需拉起的本地 `ref-server` 会在最后一个窗口断开时退出；自行启动 `ref-server` 即可在无窗口打开时持续运行会话。
+- **原生多会话编排与分屏监控。** 子会话拥有独立身份（唯一 Peer 名称、创建者与根任务归属）及后端跨会话协作原语（`create_session`、`send_message`、`message_status`、`read_session`、`resume_session`、`close_session`、`list_sessions`）。分屏视图实时平铺全部后台会话，支持同源根任务色标、按直接父会话筛选、二次点击取消聚焦以及选中卡片随时人工接管；可通过暂存组（Stash）批量保存与恢复运行中的会话工作集。
+- **面向大型仓库与超长会话的工程细节。** Hashline 锚定编辑（`[path#TAG]`）会在文件视图过期时校验或重映射行号，避免写坏文件；细粒度工具权限（按命令、路径与 URL 模式配置允许/询问/拒绝）结合编辑预览 diff 与执行前可取消倒计时，兼顾效率与安全；依托 SQLite 区间按需加载与连续消息滑动窗口（默认 50 条），即便上万条消息也能轻松秒开与流畅浏览，配合右侧零请求拖拽预览滑块、`N / 总数` 快捷跳转、自动上下文压缩、限流与服务中断无限重试，以及跨提供商图片自动缩放。
+- **多模型中立、可视化配置与 MCP。** 原生支持 Anthropic Messages、OpenAI Responses 及任意兼容 OpenAI 的 Chat Completions 端点（支持按智能体与 `small_model` 独立配置推理变体；无原生 Gemini 或 Bedrock 客户端），支持 stdio 与 Streamable HTTP 的 MCP 服务器，内置支持热重载的图形化 `ref.json` 多方案配置编辑器与完整中英双语界面。
+- **支持 Linux、macOS 与 Windows**（x86_64 与 arm64）。
 
 ## 界面
 
@@ -48,15 +47,15 @@
 
 <img src="docs/images/gui-permission-card-zh.png" alt="ref-gui：一次编辑正在等待授权" width="720">
 
-<sub><b>桌面 GUI</b>（<code>ref-gui</code>）。工具在等待授权：允许（a）、本会话内允许（s）或拒绝（d）。</sub>
+<sub><b>桌面 GUI</b>（<code>ref-gui</code>）。工具正在等待授权：允许（a）、本会话内允许（s）或拒绝（d）。</sub>
 
 <img src="docs/images/web-split-view-zh.png" alt="ref-web：浏览器中的分屏视图" width="720">
 
-<sub><b>浏览器</b>（<code>ref-web</code>）。同一套界面，这里是分屏视图。</sub>
+<sub><b>浏览器</b>（<code>ref-web</code>）。相同的界面布局，此处展示分屏视图。</sub>
 
 <img src="docs/images/tui-main.png" alt="终端中的 ref" width="960">
 
-<sub><b>终端</b>（<code>ref</code>）。工具调用、回复和输入框；侧边栏显示会话信息、待办清单和运行中的会话。</sub>
+<sub><b>终端</b>（<code>ref</code>）。工具调用、回复与输入框；侧边栏显示当前会话、待办清单与运行中的会话。</sub>
 
 </div>
 
@@ -64,17 +63,17 @@
 
 ### 下载
 
-先选界面，再从[最新发布版](https://github.com/GDNDZZK/ref/releases/latest)下载适合你系统的压缩包。每个压缩包都包含该界面、`ref-server`（后端）、两个 README、许可证和 `docs/`。
+先选择界面，再从[最新发布版](https://github.com/GDNDZZK/ref/releases/latest)下载对应系统的压缩包。每个压缩包均包含该界面、`ref-server`（后端）、中英文 README、许可证和 `docs/`。
 
 | 界面 | 压缩包 | 内容 |
 |---|---|---|
 | 终端（TUI） | `ref-tui-<version>-<platform>` | `ref`、`ref-server` |
-| 桌面（GUI） | `ref-gui-<version>-<platform>` | `ref-gui`（macOS 上是 `ref.app`）、它需要的库、`ref-server` |
+| 桌面（GUI） | `ref-gui-<version>-<platform>` | `ref-gui`（macOS 上为 `ref.app`）、所需依赖库、`ref-server` |
 | 浏览器（Web） | `ref-web-<version>-<platform>` | `ref-web`、`ref-server` |
 | 全部 | `ref-all-<version>-<platform>` | `ref`、`ref-gui`、`ref-web`、`ref-server` |
 
 | 系统 | `<platform>` 与文件类型 |
-|---|---|
+|---|---|---|
 | Linux x86_64 | `x86_64-unknown-linux-gnu.tar.gz` |
 | Linux arm64 | `aarch64-unknown-linux-gnu.tar.gz` |
 | macOS Apple 芯片 | `aarch64-apple-darwin.tar.gz` |
@@ -82,29 +81,29 @@
 | Windows x86_64 | `x86_64-pc-windows-msvc.zip` |
 | Windows arm64 | `aarch64-pc-windows-msvc.zip` |
 
-例如 `ref-tui-v0.2.4-x86_64-unknown-linux-gnu.tar.gz`。解压后，把程序放到 `PATH` 中的**同一个目录**；每个界面都会在自身所在目录查找 `ref-server`：
+例如 `ref-tui-v0.2.6-x86_64-unknown-linux-gnu.tar.gz`。解压后，请将程序放到 `PATH` 中的**同一个目录**下；每个界面都会在自身所在目录中查找 `ref-server`：
 
 ```bash
 tar -xzf ref-tui-*.tar.gz
 install -m 755 ref-tui-*/ref ref-tui-*/ref-server ~/.local/bin/
 ```
 
-GUI 压缩包里是一个必须保持完整的文件夹：`ref-gui` 在自己所在的文件夹中查找库、插件和 `ref-server`。把文件夹解压到你想长期保存的位置，从那里运行 `ref-gui`。
+GUI 压缩包解压后是一个必须保持完整的目录：`ref-gui` 会在自身所在目录中查找依赖库、插件和 `ref-server`。请将整个目录解压到希望长期存放的位置，并从该处运行 `ref-gui`。
 
-所有界面共用同一个后端。如果装了多个界面，其中任何一个都会连接到已在运行的后端。
+所有界面共用同一个后端。如果安装了多个界面，其中任何一个都会自动连接到已在运行的后端。
 
-- **Linux**：`ref`、`ref-web` 和 `ref-server` 需要 glibc 2.35 或更新版本（Ubuntu 22.04、Debian 12、Fedora 36、RHEL 10、Arch 及更新版本）。NixOS 需要设置 `programs.nix-ld.enable = true`。
-- **Linux 上的 GUI**：需要 glibc 2.38 和 GCC 13 的 C++ 运行库（带 `CXXABI_1.3.14` 的 `libstdc++`）：Ubuntu 24.04、Debian 13、Fedora 39、Arch 及更新版本。在 Ubuntu 22.04 和 Debian 12 上无法启动；`ref-all` 压缩包里只有 GUI 受影响。在设置 `WAYLAND_DISPLAY` 时它原生运行在 Wayland 上，否则回退到 X11（或 XWayland）。需要这些系统库，桌面系统大多已经有：`libwayland-client0`、`libwayland-cursor0`、`libwayland-egl1`、`libxcb-cursor0`、`libxkbcommon-x11-0`、`libxcb-icccm4`、`libxcb-image0`、`libxcb-keysyms1`、`libxcb-randr0`、`libxcb-render-util0`、`libxcb-shape0`、`libxcb-xkb1`、`libegl1`、`libfontconfig1` 和 `libdbus-1-3`（Debian 和 Ubuntu 的包名）。想把 `ref` 加入应用菜单（Wayland 下需要以此显示窗口图标），复制 desktop 文件和图标，并把程序链接到 `PATH` 中：
+- **Linux**：`ref`、`ref-web` 和 `ref-server` 需要 glibc 2.35 或更高版本（Ubuntu 22.04、Debian 12、Fedora 36、RHEL 10、Arch 及更新版本）。NixOS 需开启 `programs.nix-ld.enable = true`。
+- **Linux 上的 GUI**：需要 glibc 2.38 与 GCC 13 的 C++ 运行库（带 `CXXABI_1.3.14` 的 `libstdc++`），即 Ubuntu 24.04、Debian 13、Fedora 39、Arch 及更新版本。它在 Ubuntu 22.04 和 Debian 12 上无法启动（`ref-all` 压缩包中仅 GUI 受影响）。当设置了 `WAYLAND_DISPLAY` 时，它会原生运行在 Wayland 上，否则回退到 X11（或 XWayland）。运行还需要以下系统库（多数桌面环境已预装，下为 Debian 与 Ubuntu 包名）：`libwayland-client0`、`libwayland-cursor0`、`libwayland-egl1`、`libxcb-cursor0`、`libxkbcommon-x11-0`、`libxcb-icccm4`、`libxcb-image0`、`libxcb-keysyms1`、`libxcb-randr0`、`libxcb-render-util0`、`libxcb-shape0`、`libxcb-xkb1`、`libegl1`、`libfontconfig1` 和 `libdbus-1-3`。如需将 `ref` 添加到应用菜单（Wayland 下需要借此显示窗口图标），请复制 desktop 文件与图标，并将程序链接到 `PATH`：
 
   ```bash
   install -Dm644 ref-gui.desktop ~/.local/share/applications/ref-gui.desktop
   install -Dm644 ref.svg ~/.local/share/icons/hicolor/scalable/apps/ref.svg
   ln -s "$PWD/ref-gui" ~/.local/bin/ref-gui
   ```
-- **macOS**：程序没有用开发者证书签名（`ref.app` 带有 ad-hoc 签名）。如果被 macOS 拦截，运行 `xattr -dr com.apple.quarantine ref ref-web ref-server ref.app`（以你的压缩包中实际有的程序为准）。`ref.app` 可以移到 `/Applications`。
-- **Windows**：需要安装 [Git for Windows](https://git-scm.com/download/win)，`bash` 工具使用其中的 Git Bash。程序没有签名，第一次运行时 Windows 可能提示未知发布者。GUI 不需要安装：运行 `ref-gui.exe` 即可，Visual C++ 运行库已在文件夹中。
+- **macOS**：程序未使用开发者证书签名（`ref.app` 带有 ad-hoc 签名）。如果被 macOS 拦截，请运行 `xattr -dr com.apple.quarantine ref ref-web ref-server ref.app`（按压缩包中实际包含的文件名调整）。`ref.app` 可移至 `/Applications`。
+- **Windows**：需安装 [Git for Windows](https://git-scm.com/download/win)，`bash` 工具依赖其中的 Git Bash。程序未签名，首次运行时 Windows 可能提示未知发布者。GUI 无需安装，直接运行 `ref-gui.exe` 即可，Visual C++ 运行库已随附在目录中。
 
-每个发布版都附带 `SHA256SUMS` 文件，用于校验下载内容。
+每个发布版均附带 `SHA256SUMS` 文件，用于校验下载内容。
 
 ### 从源码构建
 
@@ -116,38 +115,38 @@ cargo build --release                    # 需要当前稳定版 Rust 和 C 编�
 ./target/release/ref
 ```
 
-GUI 用 CMake 和 Qt 单独构建，见[开发](docs/development.zh-CN.md#gui)。
+GUI 使用 CMake 和 Qt 单独构建，参见[开发](docs/development.zh-CN.md#gui)。
 
 ## 快速开始
 
-1. 设置 API 密钥，例如 `export ANTHROPIC_API_KEY=...`。也可以使用 `OPENAI_API_KEY`、`DEEPSEEK_API_KEY` 和 `OPENROUTER_API_KEY`。其他提供商请参阅[配置](docs/configuration.zh-CN.md#提供商与模型)。
+1. 设置 API 密钥，例如 `export ANTHROPIC_API_KEY=...`；也支持 `OPENAI_API_KEY`、`DEEPSEEK_API_KEY` 和 `OPENROUTER_API_KEY`。其他提供商请参阅[配置](docs/configuration.zh-CN.md#提供商与模型)。
 2. 在项目目录中运行 `ref`。
 3. 输入任务并按 `enter`。
 
-想用桌面窗口，在项目目录中运行 `ref-gui`（[桌面 GUI](docs/gui.zh-CN.md)）；想用浏览器，运行 `ref-web`（[Web 界面](docs/web.zh-CN.md)），它会打开页面。
+若使用桌面窗口，可在项目目录中运行 `ref-gui`（见[桌面 GUI](docs/gui.zh-CN.md)）；若使用浏览器，运行 `ref-web`（见[Web 界面](docs/web.zh-CN.md)）即可打开页面。
 
-终端界面的按键：
+终端界面的常用快捷键：
 
 | 按键 | 作用 |
 |---|---|
 | `ctrl+x m` / `ctrl+x a` | 选择模型 / 智能体 |
 | `tab` | 切换到下一个智能体（`build` 可编辑，`plan` 只读） |
-| `ctrl+x l` | 会话列表（运行中的和历史的） |
+| `ctrl+x l` | 会话列表（运行中与历史会话） |
 | `ctrl+x w` | 后台会话分屏视图 |
 | `esc esc` | 中断 |
-| `ctrl+x h` | 全部按键和命令 |
+| `ctrl+x h` | 全部快捷键与命令 |
 
 ## 文档
 
 | 文档 | 内容 |
 |---|---|
 | [使用 ref](docs/usage.zh-CN.md) | 会话、界面、提示输入、快捷键、斜杠命令、分屏视图、多会话协作 |
-| [配置](docs/configuration.zh-CN.md) | 可视化编辑器、多方案与热重载；全部配置项：提供商与模型、智能体、权限、延迟、压缩、MCP、命令、指令和技能 |
+| [配置](docs/configuration.zh-CN.md) | 图形化编辑器、多方案与热重载；全部配置项：提供商与模型、智能体、权限、延迟、上下文压缩、MCP、命令、指令与技能 |
 | [工具](docs/tools.zh-CN.md) | 模型能做什么：文件工具、bash、webfetch、图片处理、上下文与跨会话工具 |
 | [桌面 GUI](docs/gui.zh-CN.md) | `ref-gui`：安装、启动、窗口、分屏视图、对话、快捷键、设置、通知 |
 | [Web 界面](docs/web.zh-CN.md) | `ref-web`：启动、登录、向局域网开放、使用页面、快捷键、通知、开发页面 |
-| [命令行](docs/cli.zh-CN.md) | `ref`、`ref-gui`、`ref-web` 和 `ref-server` 的选项、远程后端、文件和环境变量 |
-| [开发](docs/development.zh-CN.md) | 构建、测试、crate 结构、CI 和发布 |
+| [命令行](docs/cli.zh-CN.md) | `ref`、`ref-gui`、`ref-web` 与 `ref-server` 的选项、远程后端、文件与环境变量 |
+| [开发](docs/development.zh-CN.md) | 构建、测试、crate 结构、CI 与发布 |
 
 ## 致谢
 

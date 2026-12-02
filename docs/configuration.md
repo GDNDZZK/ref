@@ -2,9 +2,9 @@
 
 # Configuration
 
-ref reads [opencode](https://opencode.ai)'s configuration format: the providers, models, agents, permissions, MCP servers and commands of an existing `opencode.json` are loaded. ref adds a few keys of its own (marked **ref** below).
+ref reads [opencode](https://opencode.ai)'s configuration format: providers, models, agents, permissions, MCP servers, and commands from an existing `opencode.json` are loaded. ref adds a few keys of its own (marked **ref** below).
 
-Some opencode keys are accepted but have no effect: `command.<name>.agent` and `command.<name>.model`, the agent keys `steps` and `maxSteps`, and `limit.input` of a model. The agent key `mode` is used for one thing only (see [Agents](#agents)).
+Some opencode keys are accepted but have no effect: `command.<name>.agent` and `command.<name>.model`, the agent keys `steps` and `maxSteps`, and a model's `limit.input`. The agent key `mode` is used for one thing only (see [Agents](#agents)).
 
 - [Quick start](#quick-start)
 - [Where configuration is read from](#where-configuration-is-read-from)
@@ -64,15 +64,15 @@ All files that exist are loaded and merged. Later files win.
 
 Markdown agents and commands are loaded from the same global directories and from every `.opencode/` and `.ref/` directory (see [Agents](#markdown-agents) and [Custom commands](#markdown-commands)).
 
-**How files are merged:** objects are merged key by key, recursively. Any other value (string, number, array) replaces the earlier one. Three things are collected from every file instead of replaced: permission rules (appended in order), `instructions` and skill paths.
+**How files are merged:** objects are merged key by key, recursively. Any other value (string, number, array) replaces the earlier one. Three things are collected from every file instead of replaced: permission rules (appended in order), `instructions`, and skill paths.
 
-Configuration is read again for every new session, on `/cd`, on `/reload` (`/reload-config`), and automatically when saving or switching profiles in the graphical editor. A reload updates live sessions in place — falling back if an agent, model or variant was removed, refreshing context limits, and rebuilding system prompts on the next step without interrupting a running turn — reconciles MCP servers (retrying failed servers and closing removed, disabled or changed ones), and broadcasts the update to all connected clients.
+Configuration is read again for every new session, on `/cd`, on `/reload` (`/reload-config`), and automatically when saving or switching profiles in the graphical editor. A reload updates live sessions in place (falling back if an agent, model, or variant was removed, refreshing context limits, and rebuilding system prompts on the next step without interrupting a running turn), reconciles MCP servers (retrying failed servers and closing removed, disabled, or changed ones), and broadcasts the update to all connected clients.
 
-Problems such as invalid JSON, unknown permission actions or a missing `template` do not stop ref. The file or entry is skipped, a warning is written to the backend log (`~/.local/state/ref/logs/`, see [CLI](cli.md#files-and-directories)), and configuration warnings are surfaced to the clients.
+Problems such as invalid JSON, unknown permission actions, or a missing `template` do not stop ref. The file or entry is skipped, a warning is written to the backend log (`~/.local/state/ref/logs/`, see [CLI](cli.md#files-and-directories)), and configuration warnings are surfaced to the clients.
 
 ## Graphical editor and profiles
 
-`ref-gui` and `ref-web` include a graphical editor for the global `~/.config/ref/ref.json` file. Open it with `/config` (`/configuration`), Command Palette → *Configuration*, the configuration button in the sidebar footer, or *Settings* → *Edit ref.json…*. Press `ctrl+s` (`cmd+s` on macOS) to save; unsaved edits ask before closing or switching profiles.
+`ref-gui` and `ref-web` include a graphical editor for the global `~/.config/ref/ref.json` file. Open it with `/config` (`/configuration`), Command Palette → *Configuration*, the configuration button in the sidebar footer, or *Settings* → *Edit ref.json…*. Press `ctrl+s` (`cmd+s` on macOS) to save; unsaved changes prompt for confirmation before closing or switching profiles.
 
 - **Visual and JSON modes.** *Visual* mode groups every configuration key into six sections (*General*, *Providers & Models*, *Agents*, *Permissions & Delays*, *MCP Servers*, *Commands & Skills*), with provider presets, model and variant editors, built-in agent overrides, ordered permission rule tables, and tool-delay tables; *JSON* mode edits the raw JSONC text directly. Edits patch the unexpanded JSON object in place: untouched keys, `extraBody`, and `{env:VAR}` / `{file:...}` placeholders remain intact. Secret fields mask literal API keys (`•••`) with a show/hide toggle while keeping `{env:VAR}` and `{file:...}` placeholders visible alongside live `{VAR} set` / `{VAR} unset` badges (expanded secret values are never sent to the UI).
 - **Multiple profiles and crash-safe rotation.** The switcher manages `ref.json` (active) and numbered backup profiles `ref.json.<n>.bak` in `~/.config/ref/` (created with mode `0700` for the directory and `0600` for files on Unix). Set top-level `"$name"` to give a profile a readable label. Creating a profile (cloning the current one or starting blank) or activating a `.bak` profile backs up the previous `ref.json` to `ref.json.<next>.bak` and writes each file via a sibling `.tmp.json` + `fsync` + atomic rename so no crash point loses a profile; deleting the active `ref.json` promotes the newest `.bak` if one exists, or resets global `ref.json` otherwise. Leftover `*.tmp.json` regular files are cleaned up when `ref-server` starts.
@@ -103,7 +103,7 @@ Problems such as invalid JSON, unknown permission actions or a missing `template
 |---|---|---|---|
 | `$name` | string | none | **ref** Optional profile label shown in the graphical configuration switcher. |
 | `model` | `"provider/model"` | first configured model | Model for agents that do not set one. |
-| `small_model` | `"provider/model"` | session model | Model used to generate session titles. |
+| `small_model` | `"provider/model"` or `"provider/model#variant"` | session model (without inheriting its reasoning variant) | Used only to automatically generate session titles (the desktop GUI and Web UI configuration panels provide a linked variant selector). Titles are submitted via a dedicated `set_title` tool call (plain-text replies are ignored). |
 | `default_agent` | string | `"build"` | Agent for new sessions. |
 | `provider` | object | built-ins from env vars | [Providers and models](#providers-and-models). |
 | `enabled_providers` | string[] | all | Only these provider ids are loaded. |
@@ -213,7 +213,7 @@ For example, `{"thinking": {"type": "enabled", "budgetTokens": 16000}}` enables 
 
 ### Which model a session uses
 
-A new session uses its agent's `model` (with the agent's `variant`). Without one it uses the top-level `model`, and without that the first model of the first provider. `--model` on the command line and the model picker (`ctrl+x m` or `/models`) pin a model for one session: on `/reload`, unpinned sessions follow changes to the agent or top-level default, whereas pinned sessions keep their model unless it was removed from configuration.
+A new session uses its agent's `model` (with the agent's `variant`). If the agent does not specify one, it falls back to the top-level `model`, and otherwise to the first model of the first provider. `--model` on the command line and the model picker (`ctrl+x m` or `/models`) pin a model for one session: on `/reload`, unpinned sessions follow changes to the agent or top-level default, whereas pinned sessions keep their model unless it was removed from configuration.
 
 ## Agents
 
@@ -297,7 +297,7 @@ ref looks for these files in `agent/`, `agents/`, `mode/` and `modes/` (includin
 Each tool call is checked against the permission rules before it runs. The result is one of:
 
 - `allow`: run it.
-- `ask`: the TUI asks. `a` allows this call, `s` allows every call of this tool for the rest of the session, `d` denies it.
+- `ask`: the UI prompts for confirmation. `a` allows this call, `s` allows every call of this tool for the rest of the session, and `d` denies it.
 - `deny`: refuse it. The model gets an error and continues.
 
 `auto`, `yes` and `true` also mean allow; `confirm` and `prompt` mean ask; `reject`, `no` and `false` mean deny.
@@ -329,13 +329,13 @@ A pattern ending in ` *` also matches the bare command: `"git *"` matches `git` 
 
 **Tool aliases.** opencode's tool names are mapped to ref's: `edit` covers `edit`, `write` and `delete`; `write`, `patch`, `multiedit` and `apply_patch` cover `write` and `edit`; `glob`, `list` and `ls` mean `find`; `shell` means `bash`; `fetch` and `web_fetch` mean `webfetch`.
 
-**The `question` tool.** Like in opencode, `question` is allowed for the built-in `build` and `plan` agents and denied for every other agent, custom agents included, so those do not get the tool. Any rule for `question` in the global `permission` (with or without a pattern) or a `"*"` rule turns this per-agent default off and applies to every agent, and a rule in an agent's own `permission` beats both. `"ask"` asks for permission first and then shows the question. For example `"agent": {"general": {"permission": {"question": "allow"}}}` lets `general` ask. See [question](tools.md#question).
+**The `question` tool.** Like in opencode, `question` is allowed for the built-in `build` and `plan` agents and denied for every other agent, custom agents included, so those do not get the tool. Any rule for `question` in the global `permission` (with or without a pattern) or a `"*"` rule overrides this per-agent default and applies to every agent, while a rule in an agent's own `permission` takes precedence over both. `"ask"` asks for permission first and then shows the question. For example, `"agent": {"general": {"permission": {"question": "allow"}}}` lets `general` ask. See [question](tools.md#question).
 
 **Disabled tools.** When a tool's last `"*"` rule is `deny` and no pattern rule allows or asks for it, the tool is not offered to the model at all. The older form `"tools": {"bash": false}` does the same.
 
 ## Tool delays
 
-**ref** A delay makes ref wait before running a tool call, so you can read it first. The TUI shows a countdown, and `esc` during the countdown cancels the call.
+**ref** A delay makes ref wait before running a tool call, so you can read it first. The UI shows a countdown, and `esc` during the countdown cancels the call.
 
 ```jsonc
 "delay": { "*": 0, "bash": 2, "delete": 5, "mcp_*": 1 }
@@ -372,7 +372,7 @@ The model sees both points through the `context_window` tool and can compact on 
 "tui":    { "sidebar": true, "thinking": false, "details": false }
 ```
 
-- **`retry.max_delay`** (**ref**, default `600`): failed LLM requests — all request, stream and network errors (HTTP 4xx and 5xx, including 400, 401, 429, etc., and timeouts) — are retried without limit. The wait starts at 2 s and doubles up to this cap. `esc esc` stops retrying. Only local setup failures or a context overflow that remains too large after compaction stop immediately and show the error.
+- **`retry.max_delay`** (**ref**, default `600`): failed LLM requests — all request, stream, and network errors (HTTP 4xx and 5xx, including 400, 401, 429, etc., and timeouts) — are retried without limit. The wait starts at 2 s and doubles up to this cap. `esc esc` stops retrying. Only local setup failures or a context overflow that remains too large after compaction stop immediately and show the error.
 - **Upstream retry hints** (**ref**, all default `true`): when multiple enabled sources provide a wait hint, ref applies strict **`header > body_field > text`** precedence (the higher-precedence source wins rather than taking the maximum across sources):
   - **`retry.respect_headers`** (default `true`): honors `retry-after-ms`, `retry-after`, and `x-ratelimit-reset-*` HTTP response headers.
   - **`retry.respect_body_fields`** (default `true`): honors structured retry fields in JSON/SSE error payloads (`retry_after`, `retry_after_ms`, `retryDelay`, etc.).
@@ -441,7 +441,7 @@ The template is expanded and the result is sent as your prompt:
 
 ### Markdown commands
 
-Commands can be markdown files in `command/` or `commands/` under the same directories as [markdown agents](#markdown-agents). The file name is the command name, the body is the template and the frontmatter can hold `description`:
+Commands can be markdown files in `command/` or `commands/` under the same directories as [markdown agents](#markdown-agents). The file name (without `.md`) is the command name, the body is the template, and the frontmatter can hold `description`:
 
 ```markdown
 ---

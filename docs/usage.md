@@ -32,7 +32,7 @@ All flags are listed in [Command line](cli.md#ref).
 
 ref has two programs. `ref-server` (the backend) runs the sessions: it calls the LLM, runs tools, stores history and handles permissions. `ref` (the TUI) shows sessions and sends your input. They talk over a local WebSocket.
 
-When you start `ref`, it resolves the backend from `--server`, then any saved default in `~/.local/state/ref/tui.json`, and otherwise connects to a running local backend or lazily starts `ref-server`. A backend started locally this way exits when the last `ref` window closes. Other programs that show sessions, such as the desktop GUI ([Desktop GUI](gui.md)) and browser UI ([Web UI](web.md)), find the same local backend through the same instance file, so a session can be open in several of them at once. A backend started by one of them exits after its last client of any kind disconnects, and the turns that are running stop with it. While at least one client is connected, sessions keep running even if no window shows them, so you can close one window, open another and continue where the session is. To keep sessions running with no window open, start the backend yourself with `ref-server` (see [Command line](cli.md#ref-server)); a backend started that way never exits on its own.
+When you start `ref`, it resolves the backend from `--server`, then any saved default in `~/.local/state/ref/tui.json`, and otherwise connects to a running local backend or lazily starts `ref-server`. A backend started locally this way exits when the last `ref` window closes. Other programs that show sessions, such as the desktop GUI ([Desktop GUI](gui.md)) and browser UI ([Web UI](web.md)), find the same local backend through the same instance file, so a session can be open in several of them at once. A backend started by one of them exits after its last client of any kind disconnects, and any running turns stop with it. While at least one client is connected, sessions keep running even if no window shows them, so you can close one window, open another, and pick up where the session left off. To keep sessions running with no window open, start the backend yourself with `ref-server` (see [Command line](cli.md#ref-server)); a backend started that way never exits on its own.
 
 - Without `-c`, `-s`, `-w`, or `-p`, `ref` starts on an empty welcome screen without creating a session (`-c` with no saved session in the directory warns instead of creating one). On the welcome screen you can pre-select the working directory (`/cd`), agent (`tab`, `/agents`), model (`ctrl+x m`, `/models`), and variant (`ctrl+t`, `/variant`) before sending your first prompt, or run `/new` (`ctrl+x n`) to create a session immediately.
 - A session is **foreground** while a frontend is attached to it, and **background** otherwise. Clicking the active session row in the sidebar or running `/detach` (`/background`, `/leave`) detaches it to the background and returns to the empty welcome screen.
@@ -44,9 +44,9 @@ When you start `ref`, it resolves the backend from `--server`, then any saved de
 - **Welcome screen / Transcript**: when no session is open, shows the current directory, active backend summary, and a clickable `Switch Backend…` button; when a session is open, shows your prompts, the model's replies, reasoning and tool calls.
 - **Input box** at the bottom, with the agent, model and variant next to it.
 - **Sidebar** (`ctrl+x b` toggles it):
-  - **Live sessions**, each with its todo progress (`2/5`, or a green `✓3/3` when all are done; cancelled items are not counted) and, while busy, how long the current turn has been running. Clicking the active row detaches to the empty welcome screen.
+  - **Live sessions**, labelled by `title` (collapsed to one line), falling back to peer `name`, directory name, and finally session `id` (the same unified rule as in the GUI and Web UI), each showing its todo progress (`2/5`, or a green `✓3/3` when all are done; cancelled items are not counted) and, while busy, how long the current turn has been running. Clicking the active row detaches the session to the background and returns to the empty welcome screen.
   - **MCP servers** and their status.
-- **Status line**: what the session is doing and the turn's running time. The time comes from the backend, so it is correct after switching sessions. When retrying a failed request, clicking the retrying status line retries immediately.
+- **Status line**: what the session is doing, the turn's running time, and the current message position (`N/total`). The time comes from the backend, so it is correct after switching sessions. When retrying a failed request, clicking the retrying status line retries immediately; clicking `N/total` prefills `/jump ` in the input box.
 
 ## Writing prompts
 
@@ -62,9 +62,9 @@ When you start `ref`, it resolves the backend from `--server`, then any saved de
 | `↑` / `↓` | Prompt history, when the input box is empty or the cursor is at its boundary (filtered to `!` commands in shell mode). |
 | `esc esc` | Interrupt the session. |
 
-**Slash completions and typo guard.** Slash commands match case-insensitively and complete arguments for `/cd`, `/export`, `/models`, `/agents`, `/variant`, `/sessions`, `/close-session` and `/mcp` (plus `@file` inside custom command arguments). Standalone slash commands (all built-ins except `/rename`, plus custom commands) complete without a trailing space on `tab` and run directly on `enter`. An unknown single-word `/foo` is blocked with a warning toast and the closest command suggestion instead of being sent to the model, keeping your draft intact.
+**Slash completions and typo guard.** Slash commands match case-insensitively and offer argument completions for `/cd`, `/export`, `/models`, `/agents`, `/variant`, `/sessions`, `/close-session` and `/mcp` (plus `@file` inside custom command arguments). Standalone slash commands (all built-ins except `/rename`, plus custom commands) complete without a trailing space on `tab` and run directly on `enter`. An unknown single-word input like `/foo` is blocked with a warning toast and the closest command suggestion instead of being sent to the model, keeping your draft intact.
 
-**Shell mode (`!`).** Typing `!` in an empty box enters shell mode (`backspace` on an empty box or `esc` leaves it, keeping any typed text). Command tokens (at the start of the line, after `|`, `&&`, `||`, `;`, or after leading `VAR=val` assignments and command wrappers such as `sudo`, `env`, `nice`, and `timeout`) complete from `!` prompt history and `$PATH` executables, or from paths when the token contains `/` or `\` (or starts with `.`, `~` or a Windows drive letter); argument tokens complete files and directories in the session directory, and `tab` on a directory appends `/` and drills into the next level. In shell mode `tab` and `shift+tab` never cycle the agent, and `↑` / `↓` browse `!` history only. In `/cd`, `/export` and `!` shell mode, `enter` runs what you typed unless you explicitly selected a completion with `↑` / `↓` (`tab` always accepts).
+**Shell mode (`!`).** Typing `!` in an empty box enters shell mode (`backspace` on an empty box or `esc` leaves it, keeping any typed text). Command tokens (at the start of the line, after `|`, `&&`, `||`, `;`, or after leading `VAR=val` assignments and command wrappers such as `sudo`, `env`, `nice`, and `timeout`) complete from `!` prompt history and `$PATH` executables, or from paths when the token contains `/` or `\\` (or starts with `.`, `~` or a Windows drive letter); argument tokens complete files and directories in the session directory, and `tab` on a directory appends `/` and drills into the next level. In shell mode, `tab` and `shift+tab` never cycle the agent, and `↑` / `↓` browse `!` history only. In `/cd`, `/export` and `!` shell mode, `enter` runs what you typed unless you explicitly selected a completion with `↑` / `↓` (`tab` always accepts).
 
 **Queued prompts.** A prompt sent while the session is busy waits under the transcript and is delivered at the next safe point, after the current tool step. Click `✕ remove` to take it back: its text and images return to the input box (after a blank line if you were typing). If it was delivered in the meantime, a toast says so. Messages queued by other sessions and reminders are listed too, labelled with their sender, but cannot be removed. Every window attached to the session sees the queue change live.
 
@@ -114,14 +114,15 @@ Other keys: `ctrl+p` opens the command palette, `tab` cycles agents, `ctrl+t` cy
 | `/variant [name]` (`/variants`, `/effort`) | Pick, set or reset (`default`) the model variant (`ctrl+t` cycles in TUI) |
 | `/compact` (`/summarize`) | Compact the conversation |
 | `/undo` | Undo the last prompt |
-| `/rename NAME` | Rename the session |
+| `/rename NAME` | Set or update the persisted session title (one line, up to 100 characters, not required to be unique; locks out auto-title generation, unlike `/peername`) |
 | `/cd [DIR]` (`/cwd`) | Change the session's directory (opens a directory picker when omitted) |
 | `/detach` (`/background`, `/leave`) | Move the open session to the background (TUI, `ref-gui`, and `ref-web`) |
 | `/retry` | Retry immediately (skip the retry backoff wait; clicking the retrying status line does the same) |
 | `/stash [name]` | Stash all live sessions into a new group (TUI, `ref-gui`, and `ref-web`) |
 | `/stashed` (`/groups`, `/stash-groups`) | Open the Stash Groups manager (`ref-web` uses `/stashed` or `/groups`) |
 | `/backend` (`/server`) | Switch backend connection interactively, or pass `auto` / `URL [TOKEN]` temporarily in TUI |
-| `/window [N\|reset]` | Set resident message window size in TUI (`1000` default, `0` = unlimited / load all), saved in `tui.json` |
+| `/window [N\|reset]` | Set resident message window size in TUI (`50` default, `0` = unlimited / load all), saved in `tui.json` |
+| `/jump <N\|first\|last>` (`/j`, `/goto`) | Jump to message `N` (1-based), `first` (`top`), or `last` (`end`) |
 | `/close` | Close this session |
 | `/close-session [name or id …]` (`/kill`) | Close live sessions (picker, or one or more by name or id) |
 | `/export [PATH]` | Export the transcript as markdown (default `ref-session-<id>.md` in the session directory) |
@@ -132,13 +133,13 @@ Other keys: `ctrl+p` opens the command palette, `tab` cycles agents, `ctrl+t` cy
 | `/config` (`/configuration`) | Graphical `ref.json` editor and profile switcher (`ref-gui` and `ref-web`) |
 | `/reload` (`/reload-config`) | Reload configuration across live sessions and MCP servers |
 | `/editor` | Write the prompt in `$EDITOR` (TUI) |
-| `/peers`, `/peers-name`, `/peers-inbox`, `/peers-outbox` | See [Working with several sessions](#working-with-several-sessions) |
+| `/peers`, `/peername` (`/peers-name`), `/peers-inbox`, `/peers-outbox` | See [Working with several sessions](#working-with-several-sessions) |
 | `/help` | Keybindings and commands |
 | `/exit` (`/quit`, `/q`) | Quit (TUI) |
 
 Your own commands from the configuration are listed too (see [Custom commands](configuration.md#custom-commands)).
 
-**`/cd [DIR]`** moves the session (or the pre-selected directory before a session is created) to another directory: absolute, relative to the current one, or `~/…`. Without `DIR`, it opens an interactive directory picker (`tab` drills into subdirectories, `backspace` at a trailing `/` steps up). For an open session, project configuration and context files are loaded again, and a note telling the model about the change is added to the conversation, without an LLM turn. It is not allowed while the session is busy. New sessions from this window start in the new directory too.
+**`/cd [DIR]`** moves the session (or the pre-selected directory before a session is created) to another directory—using an absolute path, a path relative to the current directory, or `~/…`. Without `DIR`, it opens an interactive directory picker (`tab` drills into subdirectories, `backspace` at a trailing `/` steps up). For an open session, project configuration and context files are reloaded, and a note telling the model about the change is added to the conversation, without an LLM turn. It is not allowed while the session is busy. New sessions from this window start in the new directory too.
 
 **Switching the agent** (`tab`, `ctrl+x a` or `/agents`) adds a note to the conversation that tells the model about the change, without an LLM turn. Several quick switches share one note, and switching back to the original agent removes it. A session with no conversation yet gets no note; only the agent changes. While the session is busy the note is added right before the next request.
 
@@ -167,8 +168,8 @@ Your own commands from the configuration are listed too (see [Custom commands](c
 
 - The current foreground session of this window is hidden while split view is on and returns when you leave. Split view starts with no tile focused; click a tile, or press `tab` or `alt+arrows`, to move the focus (click the focused tile's header or empty space to clear focus).
 - A direct-parent creator filter pill (`All`, `User-created`, or `By <creator>`) sits in the status line: press `f` (while no tile is focused) or click the pill to cycle filters.
-- Tiles use solid rounded borders (`╭─╮│╰─╯`). Sub-sessions spawned by another session show a `⟲ <root>` chip in the header and tint unfocused borders and chips using a deterministic 8-color root-task palette; tiles waiting for a permission or `question` answer highlight in warning yellow.
-- Typing and `enter` send a message to the focused session, `esc esc` interrupts it and `ctrl+o` zooms in. Slash commands, `@file` mentions, `!` shell mode (with full autocompletion above the focused input), and `enter` on standalone slash completions act on that tile's session (`tab` cycles focus between tiles unless a completion popup is open or shell mode is active).
+- Tiles use solid rounded borders (`╭─╮│╰─╯`). Sub-sessions spawned by another session show a `⟲ <root>` chip in the header and tint unfocused borders and chips using a deterministic 8-color root-task palette; tiles waiting for permission or a `question` answer are highlighted in warning yellow.
+- Typing text and pressing `enter` sends a message to the focused session, `esc esc` interrupts it, and `ctrl+o` zooms in. Slash commands, `@file` mentions, `!` shell mode (with full autocompletion above the focused input), and `enter` on standalone slash completions act on that tile's session (`tab` cycles focus between tiles unless a completion popup is open or shell mode is active).
 - Each tile shows its queued prompts (`✕ remove` takes one back); clicking a retrying tile header retries immediately. Clicking a tool call shows its input and output inside the tile; clicking again collapses it. Dragging across a tile's transcript selects text (`ctrl+c` or right click copies; double click zooms).
 - The mouse wheel scrolls the tile under the pointer.
 
@@ -177,11 +178,11 @@ Your own commands from the configuration are listed too (see [Custom commands](c
 Sessions can talk to each other. The model has tools for it (see [Tools](tools.md#cross-session-tools)), and you have commands that run in the backend without an LLM turn:
 
 - `/peers` (`/list-agents`): other live sessions with their status, agent, foreground or background, directory and queued messages.
-- `/peers-name [name]`: show or set this session's name. Any Unicode text works; names are unique among live sessions.
+- `/peername [name]` (`/peers-name`): show or set this session's unique live peer name (without changing the session title). Any Unicode text works; names are unique among live sessions.
 - `/peers-inbox`: messages received from other sessions, including ones still queued.
 - `/peers-outbox`: messages this session sent, and whether each is queued, delivered or read.
 
-Agents with `can_spawn` (the `build` agent by default) can start background sessions, resume closed history sessions, give them a task and close them. Watch them in split view.
+Agents with `can_spawn` enabled (the `build` agent by default) can start background sessions, resume closed history sessions, assign them tasks, and close them. You can monitor them in split view.
 
 ## Permissions and delays
 
@@ -218,6 +219,6 @@ With several questions or a multiple choice, a tab bar shows each question and a
 
 Options marked `(default)` are ticked at the start of a multiple choice. Tabs you have not answered are dimmed, and **Confirm** lists them as `(not answered)`; you can still send. A click on a row or a tab works like the keys.
 
-When a question allows it, the last row is **Type your own answer**. Choose it to type in the row; `enter` keeps the text (on a lone question it also sends the answer), an empty text cancels, and `esc` leaves the field without dismissing the dialog. On a multiple choice the typed text is added to the ticked options, and choosing the row again takes it back. If another client answers first, the dialog closes by itself.
+When a question allows it, the last row is **Type your own answer**. Choose it to type in the row; `enter` keeps the text (on a lone question it also sends the answer), empty text cancels, and `esc` leaves the field without dismissing the dialog. On a multiple-choice question, the typed text is added to the ticked options, and choosing the row again takes it back. If another client answers first, the dialog closes by itself.
 
 If a client and `ref-server` speak different protocol versions, `ref-server` refuses the connection with a message saying which side to update or how to restart the backend (`ref-server --stop`, then start again).
