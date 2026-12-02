@@ -20,6 +20,7 @@
 #include "session_test_data.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include "workspace/config_json_patcher.h"
@@ -743,6 +744,8 @@ private slots:
 	void narrowSplitFilterCapsuleClampsWithoutOverlapAndUsesCollapseIcon();
 	void switchingToLongSessionJumpsToEndAndScrubberJumpLoadsPage();
 	void floatingBallTitleFollowsUnifiedFallbackWithoutWarnings();
+	void sessionRowSubtitleShowsPeerNameOnlyWhenDistinctAndNonUrgent();
+	void messagePositionPopupSteppersAndQuickButtonsJumpCleanly();
 	void cleanupTestCase();
 };
 
@@ -4818,6 +4821,8 @@ void TestMainWindow::switchingToLongSessionJumpsToEndAndScrubberJumpLoadsPage()
 	QQuickItem* handle = findByTypePrefix(scrollBar, "ScrollHandle");
 	QVERIFY(handle);
 	QTRY_VERIFY(handle->height() > 2.0 && scrollBar->height() > 50.0);
+	QTRY_VERIFY(qAbs(scrollBar->property("displayFraction").toReal() - 1.0) < 0.001);
+	QVERIFY(scrollBar->property("sizeRatio").toReal() >= 0.04 && scrollBar->property("sizeRatio").toReal() < 0.5);
 	QCOMPARE(scrollBar->parentItem(), chatView);
 	QCOMPARE(scrollBar->height(), chatView->height());
 	const QPoint handleCenter = handle->mapToScene(QPointF(handle->width() / 2.0, handle->height() / 2.0)).toPoint();
@@ -4836,6 +4841,7 @@ void TestMainWindow::switchingToLongSessionJumpsToEndAndScrubberJumpLoadsPage()
 	QVERIFY(f.workspace->current()->hasNewer());
 	QCOMPARE(model->index(0, 0).data(refgui::session::ConversationModel::SeqRole).toInt(), 0);
 	QTRY_VERIFY(chatView->property("contentY").toReal() < chatView->property("minContentY").toReal() + 200.0);
+	QTRY_VERIFY(scrollBar->property("displayFraction").toReal() > 0.0 && scrollBar->property("displayFraction").toReal() < 0.5);
 	QVERIFY2(warningSpy.isEmpty(), "Long session switch and scrubber jump emitted QML warnings");
 }
 
@@ -5119,6 +5125,213 @@ void TestMainWindow::floatingBallTitleFollowsUnifiedFallbackWithoutWarnings()
 	QCoreApplication::processEvents();
 	QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
 	QVERIFY2(warningSpy.isEmpty(), "FloatingBallWindow title fallback emitted QML warnings");
+}
+
+void TestMainWindow::sessionRowSubtitleShowsPeerNameOnlyWhenDistinctAndNonUrgent()
+{
+	MainFixture f;
+	const qint64 busySince = QDateTime::currentMSecsSinceEpoch() - 5000;
+	QJsonObject sesA = sessionInfoJson(u"ses_a"_s, {.name = u"worker-alpha"_s, .title = u"Session ses_a"_s, .createdAt = 1});
+	QJsonObject sesB = sessionInfoJson(u"ses_b"_s, {.name = u"worker-beta"_s, .title = QString(), .createdAt = 2});
+	QJsonObject sesC = sessionInfoJson(u"ses_c"_s, {.name = u"worker-gamma"_s, .title = u"Working task"_s, .createdAt = 3, .state = u"running"_s});
+	sesC.insert(u"busy_since"_s, busySince);
+	f.stub.setSession(u"ses_a"_s, sesA);
+	f.stub.setSession(u"ses_b"_s, sesB);
+	f.stub.setSession(u"ses_c"_s, sesC);
+	f.stub.broadcastSessions();
+	QTRY_COMPARE(f.workspace->sessions()->rowCount(), 3);
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	const auto flushBeforeEngineTeardown = qScopeGuard([&] {
+		created.reset();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		engine.clearSingletons();
+		engine.clearComponentCache();
+		engine.collectGarbage();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+	});
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+
+	auto* runningList = findItem(window->contentItem(), [](QQuickItem* item) { return item->objectName() == u"runningList"_s; });
+	QVERIFY(runningList);
+	const auto findRow = [&](const QString& sessionId) -> QQuickItem* {
+		return findItem(runningList, [&sessionId](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("SessionRow_QMLTYPE")
+			       && item->property("sessionId").toString() == sessionId;
+		});
+	};
+	QQuickItem* rowA = nullptr;
+	QQuickItem* rowB = nullptr;
+	QQuickItem* rowC = nullptr;
+	QTRY_VERIFY([&] {
+		rowA = findRow(u"ses_a"_s);
+		rowB = findRow(u"ses_b"_s);
+		rowC = findRow(u"ses_c"_s);
+		return rowA != nullptr && rowB != nullptr && rowC != nullptr;
+	}());
+
+	QTRY_COMPARE(rowA->property("subtitle").toString(), u"work · worker-alpha"_s);
+	QTRY_COMPARE(rowB->property("subtitle").toString(), u"work"_s);
+	QTRY_VERIFY([&] {
+		const QString sub = rowC->property("subtitle").toString();
+		return sub.startsWith(u"work · "_s) && sub.endsWith(u" · worker-gamma"_s) && sub != u"work · worker-gamma"_s;
+	}());
+
+	sesA[u"status"_s] = QJsonObject{{u"state"_s, u"waiting_question"_s}};
+	f.stub.setSession(u"ses_a"_s, sesA);
+	f.stub.broadcastSessions();
+	QTRY_COMPARE(rowA->property("subtitle").toString(), u"Waiting for your answer"_s);
+	QVERIFY2(warningSpy.isEmpty(), "SessionRow peer-name subtitle test emitted QML warnings");
+}
+
+void TestMainWindow::messagePositionPopupSteppersAndQuickButtonsJumpCleanly()
+{
+	MainFixture f;
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	const auto flushBeforeEngineTeardown = qScopeGuard([&] {
+		created.reset();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		engine.clearSingletons();
+		engine.clearComponentCache();
+		engine.collectGarbage();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+	});
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	QQuickItem* chatView = nullptr;
+	QQuickItem* posBtn = nullptr;
+	QTRY_VERIFY([&] {
+		chatView = findByTypePrefix(window->contentItem(), "ChatView");
+		QQuickItem* statusLine = findByTypePrefix(window->contentItem(), "StatusLine");
+		posBtn = statusLine ? findByTypePrefix(statusLine, "MessagePositionButton") : nullptr;
+		return chatView != nullptr && posBtn != nullptr && posBtn->isVisible()
+		       && chatView->property("bottomVisibleSeq").toInt() == 48;
+	}());
+
+	QObject* popupObj = nullptr;
+	for(QObject* ch : posBtn->children())
+	{
+		if(QByteArray(ch->metaObject()->className()).startsWith("QQuickPopup"))
+		{
+			popupObj = ch;
+			break;
+		}
+	}
+	QVERIFY(popupObj);
+
+	const auto openPopup = [&]() {
+		const QPoint btnCenter = posBtn->mapToScene(QPointF(posBtn->width() / 2.0, posBtn->height() / 2.0)).toPoint();
+		QTest::mouseMove(window, btnCenter);
+		QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, btnCenter);
+		QTRY_VERIFY(popupObj->property("opened").toBool());
+	};
+
+	openPopup();
+	QQuickItem* popupContent = popupObj->property("contentItem").value<QQuickItem*>();
+	QVERIFY(popupContent);
+	QQuickItem* input = findItem(popupContent, [](QQuickItem* item) { return item->objectName() == u"jumpToMessageInput"_s; });
+	QQuickItem* decBtn = findItem(popupContent, [](QQuickItem* item) { return item->objectName() == u"jumpToMessageDecButton"_s; });
+	QQuickItem* incBtn = findItem(popupContent, [](QQuickItem* item) { return item->objectName() == u"jumpToMessageIncButton"_s; });
+	QQuickItem* topBtn = findItem(popupContent, [](QQuickItem* item) { return item->objectName() == u"jumpToFirstButton"_s; });
+	QQuickItem* bottomBtn = findItem(popupContent, [](QQuickItem* item) { return item->objectName() == u"jumpToLatestButton"_s; });
+	QQuickItem* goBtn = findItem(popupContent, [](QQuickItem* item) { return item->objectName() == u"jumpToMessageGoButton"_s; });
+	QVERIFY(input && decBtn && incBtn && topBtn && bottomBtn && goBtn);
+	QTRY_VERIFY(input->hasActiveFocus());
+	QCOMPARE(input->property("text").toString(), u"48"_s);
+	QCOMPARE(topBtn->property("text").toString(), u"Top"_s);
+	QCOMPARE(bottomBtn->property("text").toString(), u"Bottom"_s);
+	QCOMPARE(goBtn->property("text").toString(), u"Go"_s);
+	QVERIFY(decBtn->isEnabled());
+	QVERIFY(!incBtn->isEnabled());
+	QVERIFY(qAbs(incBtn->opacity() - 0.4) < 0.01);
+
+	// Clicking `-` decrements without closing; arrow keys step +1/-1.
+	const QPoint decPt = decBtn->mapToScene(QPointF(decBtn->width() / 2.0, decBtn->height() / 2.0)).toPoint();
+	QTest::mouseMove(window, decPt);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, decPt);
+	QCOMPARE(input->property("text").toString(), u"47"_s);
+	QVERIFY(popupObj->property("opened").toBool());
+	QVERIFY(incBtn->isEnabled());
+
+	QTest::keyClick(window, Qt::Key_Up);
+	QCOMPARE(input->property("text").toString(), u"48"_s);
+	QVERIFY(!incBtn->isEnabled());
+	QTest::keyClick(window, Qt::Key_Down);
+	QCOMPARE(input->property("text").toString(), u"47"_s);
+
+	// Clicking Top jumps to message 1 and closes.
+	const QPoint topPt = topBtn->mapToScene(QPointF(topBtn->width() / 2.0, topBtn->height() / 2.0)).toPoint();
+	QTest::mouseMove(window, topPt);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, topPt);
+	QTRY_VERIFY(!popupObj->property("opened").toBool());
+	QTRY_VERIFY(!chatView->property("following").toBool());
+	QTRY_VERIFY(chatView->property("contentY").toReal() < chatView->property("minContentY").toReal() + 100.0);
+
+	// Empty input uses displaySeq as baseline for +/-, and `1` disables `-`.
+	openPopup();
+	QTRY_VERIFY(input->hasActiveFocus());
+	const int baselineSeq = posBtn->property("displaySeq").toInt();
+	QVERIFY(baselineSeq > 1 && baselineSeq < 48);
+	input->setProperty("text", QString());
+	const QPoint decPt2 = decBtn->mapToScene(QPointF(decBtn->width() / 2.0, decBtn->height() / 2.0)).toPoint();
+	QTest::mouseMove(window, decPt2);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, decPt2);
+	QCOMPARE(input->property("text").toString(), QString::number(baselineSeq - 1));
+	QVERIFY(popupObj->property("opened").toBool());
+
+	input->setProperty("text", u"1"_s);
+	QVERIFY(!decBtn->isEnabled());
+	QVERIFY(qAbs(decBtn->opacity() - 0.4) < 0.01);
+	const QPoint incPt = incBtn->mapToScene(QPointF(incBtn->width() / 2.0, incBtn->height() / 2.0)).toPoint();
+	QTest::mouseMove(window, incPt);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, incPt);
+	QCOMPARE(input->property("text").toString(), u"2"_s);
+	const QPoint goPt = goBtn->mapToScene(QPointF(goBtn->width() / 2.0, goBtn->height() / 2.0)).toPoint();
+	QTest::mouseMove(window, goPt);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, goPt);
+	QTRY_VERIFY(!popupObj->property("opened").toBool());
+
+	// Clicking Bottom jumps to the tail and re-engages following.
+	openPopup();
+	const QPoint bottomPt = bottomBtn->mapToScene(QPointF(bottomBtn->width() / 2.0, bottomBtn->height() / 2.0)).toPoint();
+	QTest::mouseMove(window, bottomPt);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, bottomPt);
+	QTRY_VERIFY(!popupObj->property("opened").toBool());
+	QTRY_VERIFY(chatView->property("following").toBool());
+	QTRY_COMPARE(chatView->property("bottomVisibleSeq").toInt(), 48);
+	QVERIFY2(warningSpy.isEmpty(), "MessagePositionButton stepper test emitted QML warnings");
 }
 
 QTEST_MAIN(TestMainWindow)

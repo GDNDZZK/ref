@@ -14,6 +14,7 @@
 #include <QQuickWindow>
 #include <QWheelEvent>
 #include <QtTest>
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <utility>
@@ -110,6 +111,7 @@ private slots:
 	void bottomVisibleSeqTracksViewportAndGaps();
 	void trimHeadPreservesMultiBlockRowAnchor();
 	void jumpScrollRequestedPositionsTargetSeq();
+	void windowedScrubberTracksVisibleSeqAndFreezesDuringTrim();
 };
 
 void TestToolBlock::initTestCase()
@@ -851,6 +853,122 @@ void TestToolBlock::jumpScrollRequestedPositionsTargetSeq()
 
 	view->setProperty("session", QVariant::fromValue<QObject*>(nullptr));
 	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
+}
+
+void TestToolBlock::windowedScrubberTracksVisibleSeqAndFreezesDuringTrim()
+{
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+
+	constexpr int TotalMessages = 28;
+	QList<refgui::proto::Message> messages;
+	messages.reserve(TotalMessages);
+	for(int i = 0; i < TotalMessages; ++i)
+	{
+		const QString id = u"m_%1"_s.arg(i);
+		if(i % 2 == 0)
+		{
+			messages.append(refgui::test::user(id, u"Prompt %1"_s.arg(i)));
+		}
+		else
+		{
+			messages.append(refgui::test::assistant(
+				id,
+				{refgui::test::reasoning(u"Reasoning %1"_s.arg(i)),
+				 refgui::test::text(u"Body %1.\n\n```cpp\nint v = %1;\nint w = v + 1;\n```\n\nDone."_s.arg(i))}));
+		}
+	}
+
+	ConversationModel model;
+	model.setMessageWindowSize(10);
+	model.reset(messages);
+	QVERIFY(model.trimToTail(20).size() == 8);
+	StubSession stub(model);
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/ChatView.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	window.show();
+	QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* view = qobject_cast<QQuickItem*>(created.get());
+	QVERIFY(view);
+	view->setParentItem(window.contentItem());
+	view->setWidth(WindowWidth);
+	view->setHeight(WindowHeight);
+	view->setProperty("moreBefore", true);
+	view->setProperty("model", QVariant::fromValue<QObject*>(&model));
+	view->setProperty("session", QVariant::fromValue<QObject*>(&stub));
+
+	QQuickItem* scrollBar = nullptr;
+	for(QQuickItem* child : view->childItems())
+	{
+		if(child->objectName() == u"chatScrollBar"_s)
+		{
+			scrollBar = child;
+			break;
+		}
+	}
+	QVERIFY(scrollBar);
+
+	QTRY_VERIFY(view->property("maxContentY").toReal() > view->property("minContentY").toReal() + 800.0);
+	QTRY_VERIFY(view->property("following").toBool());
+	QTRY_VERIFY(qAbs(scrollBar->property("displayFraction").toReal() - 1.0) < 0.001);
+	QTRY_VERIFY(!scrollBar->property("frozen").toBool());
+	QTRY_VERIFY(view->property("visibleMsgCount").toDouble() > 0.0);
+	const qreal tailVisCount = view->property("visibleMsgCount").toDouble();
+	QVERIFY(tailVisCount > 0.0);
+	const qreal expectedTailSize = std::clamp(tailVisCount / qreal(TotalMessages), 0.04, 1.0);
+	QVERIFY(std::abs(scrollBar->property("sizeRatio").toReal() - expectedTailSize) < 0.001);
+
+	constexpr int AnchorSeq = 20;
+	const int anchorRow = model.firstRowForSeq(AnchorSeq);
+	QVERIFY(anchorRow >= 0);
+	view->setProperty("following", false);
+	QVERIFY(QMetaObject::invokeMethod(view, "positionViewAtIndex", Q_ARG(int, anchorRow), Q_ARG(int, 0)));
+	QQuickItem* anchorItem = nullptr;
+	QTRY_VERIFY([&] {
+		QMetaObject::invokeMethod(view, "itemAtIndex", Q_RETURN_ARG(QQuickItem*, anchorItem), Q_ARG(int, anchorRow));
+		return anchorItem != nullptr && anchorItem->height() > 10.0;
+	}());
+	QVERIFY(QMetaObject::invokeMethod(view, "scrollTo", Q_ARG(QVariant, anchorItem->y() + 10.0), Q_ARG(QVariant, false)));
+	QTRY_VERIFY(!view->property("following").toBool());
+	QTRY_VERIFY(!scrollBar->property("frozen").toBool());
+
+	const int bottomSeq = view->property("bottomVisibleSeq").toInt();
+	const qreal intraRatio = view->property("bottomIntraRatio").toReal();
+	QVERIFY(bottomSeq > 8 && bottomSeq < TotalMessages);
+	QVERIFY(intraRatio >= 0.0 && intraRatio <= 1.0);
+	const qreal preTrimFraction = scrollBar->property("displayFraction").toReal();
+	const qreal preTrimSizeRatio = scrollBar->property("sizeRatio").toReal();
+	const qreal expectedFrac = std::clamp((qreal(bottomSeq - 1) + intraRatio) / qreal(TotalMessages), 0.0, 1.0);
+	QVERIFY(std::abs(preTrimFraction - expectedFrac) < 0.001);
+
+	// Trimming head freezes the scrubber until anchor restoration settles.
+	const QStringList evicted = model.trimToTail(12);
+	QVERIFY(!evicted.isEmpty());
+	QVERIFY(view->property("trimmingWindow").toBool());
+	QVERIFY(scrollBar->property("frozen").toBool());
+	QVERIFY(std::abs(scrollBar->property("displayFraction").toReal() - preTrimFraction) < 0.0001);
+	QVERIFY(std::abs(scrollBar->property("sizeRatio").toReal() - preTrimSizeRatio) < 0.0001);
+
+	QTRY_VERIFY(!view->property("trimmingWindow").toBool());
+	QTRY_VERIFY(!scrollBar->property("frozen").toBool());
+	QVERIFY(std::abs(scrollBar->property("displayFraction").toReal() - preTrimFraction) < 0.01);
+	QVERIFY(std::abs(scrollBar->property("sizeRatio").toReal() - preTrimSizeRatio) <= 1.0 / qreal(TotalMessages) + 0.001);
+
+	// Clearing the session resets settled scrubber values.
+	view->setProperty("moreBefore", false);
+	view->setProperty("session", QVariant::fromValue<QObject*>(nullptr));
+	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
+	QCOMPARE(view->property("bottomVisibleSeq").toInt(), 0);
+	QCOMPARE(view->property("visibleMsgCount").toDouble(), 0.0);
+	QTRY_VERIFY(std::abs(scrollBar->property("displayFraction").toReal()) < 0.001);
+	QTRY_VERIFY(std::abs(scrollBar->property("sizeRatio").toReal() - 1.0) < 0.001);
 }
 
 QTEST_MAIN(TestToolBlock)

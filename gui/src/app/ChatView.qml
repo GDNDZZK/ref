@@ -46,6 +46,8 @@ ListView {
 	property string olderError
 	property string newerError
 	property int bottomVisibleSeq: 0 // 1-based message number at bottom of viewport, 0 when empty
+	property real bottomIntraRatio: 0 // 0..1 fraction of bottomVisibleSeq traversed by viewport bottom
+	property real visibleMsgCount: 0 // fractional messages intersecting the viewport
 	property bool pendingJumpToEnd: false
 	property int pendingJumpSeq: -2 // -2 = none, -1 = end, >= 0 = target seq
 	readonly property bool prepending: loadingOlder // rows added now are earlier history
@@ -459,8 +461,8 @@ ListView {
 		const gen = trimmingGen
 		Qt.callLater(() => {
 			if (gen === trimmingGen) {
-				trimmingWindow = false
 				updateBottomVisibleSeq()
+				trimmingWindow = false
 				loadOlderIfNear()
 				loadNewerIfNear()
 			}
@@ -476,37 +478,117 @@ ListView {
 		const gen = trimmingGen
 		Qt.callLater(() => {
 			if (gen === trimmingGen) {
-				trimmingWindow = false
 				updateBottomVisibleSeq()
+				trimmingWindow = false
 				loadOlderIfNear()
 				loadNewerIfNear()
 			}
 		})
 	}
 
+	function messageBounds(seq, visibleRow) {
+		const firstRow = session.firstRowForSeq(seq)
+		const seqRows = session.rowCountForSeq(seq)
+		if (firstRow < 0 || seqRows <= 0) {
+			const visItem = visibleRow >= 0 ? itemAtIndex(visibleRow) : null
+			return visItem ? { top: visItem.y, bot: visItem.y + visItem.height } : null
+		}
+		const lastRow = firstRow + seqRows - 1
+		let topItem = itemAtIndex(firstRow)
+		let firstInst = firstRow
+		for (let r = firstRow + 1; !topItem && r <= lastRow; ++r) {
+			topItem = itemAtIndex(r)
+			firstInst = r
+		}
+		let botItem = itemAtIndex(lastRow)
+		let lastInst = lastRow
+		for (let r = lastRow - 1; !botItem && r >= firstRow; --r) {
+			botItem = itemAtIndex(r)
+			lastInst = r
+		}
+		if (!topItem || !botItem)
+			return null
+		const msgTop = topItem.y - (firstInst - firstRow) * 40
+		const msgBot = botItem.y + botItem.height + (lastRow - lastInst) * 40
+		return { top: msgTop, bot: msgBot }
+	}
+
+	function computeIntraRatio(seq, visibleRow, viewBot) {
+		const bounds = messageBounds(seq, visibleRow)
+		if (!bounds)
+			return 1
+		return Math.max(0, Math.min(1, (viewBot - bounds.top) / Math.max(1, bounds.bot - bounds.top)))
+	}
+
 	function updateBottomVisibleSeq() {
 		if (!session || count === 0 || height <= 0 || contentHeight <= 0) {
 			bottomVisibleSeq = 0
+			bottomIntraRatio = 0
+			visibleMsgCount = 0
 			return
 		}
+		const viewTop = contentY
+		const viewBot = contentY + height
+		const contentBot = originY + contentHeight - (footerItem ? footerItem.height : 0) - 1
+		let idx = rowNearY(Math.min(contentBot, viewBot - 1), -1)
+		let botSeq = -1
+		let botSeqRow = -1
+		let msgCount = 0
+		let lastCountedSeq = -1
+		for (let r = idx; r >= 0; --r) {
+			const item = itemAtIndex(r)
+			if (!item)
+				break
+			if (item.y + item.height <= viewTop)
+				break
+			if (item.y >= viewBot)
+				continue
+			const seq = session.seqForRow(r)
+			if (seq < 0)
+				continue
+			if (botSeq < 0) {
+				botSeq = seq
+				botSeqRow = r
+			}
+			if (seq !== lastCountedSeq) {
+				const bounds = messageBounds(seq, r)
+				if (bounds) {
+					const msgHeight = Math.max(1, bounds.bot - bounds.top)
+					const overlap = Math.max(0, Math.min(bounds.bot, viewBot) - Math.max(bounds.top, viewTop))
+					msgCount += Math.min(1, overlap / msgHeight)
+				}
+				lastCountedSeq = seq
+			}
+		}
+		visibleMsgCount = msgCount
+
 		const total = session.totalMessages ?? 0
 		if (following && !hasNewer && total > 0) {
 			bottomVisibleSeq = total
+			bottomIntraRatio = 1
 			return
 		}
-		const contentBot = originY + contentHeight - (footerItem ? footerItem.height : 0) - 1
-		let idx = rowNearY(Math.min(contentBot, contentY + height - 1), -1)
-		while (idx >= 0) {
-			const seq = session.seqForRow(idx)
+		if (botSeq >= 0) {
+			bottomVisibleSeq = botSeq + 1
+			bottomIntraRatio = computeIntraRatio(botSeq, botSeqRow, viewBot)
+			return
+		}
+		for (let r = idx; r >= 0; --r) {
+			const seq = session.seqForRow(r)
 			if (seq >= 0) {
 				bottomVisibleSeq = seq + 1
+				bottomIntraRatio = 1
 				return
 			}
-			--idx
 		}
 		const endSeq = session.loadedEnd ?? 0
-		if (endSeq > 0)
+		if (endSeq > 0) {
 			bottomVisibleSeq = endSeq
+			bottomIntraRatio = 1
+		} else {
+			bottomVisibleSeq = 0
+			bottomIntraRatio = 0
+		}
 	}
 
 	clip: true
@@ -549,12 +631,13 @@ ListView {
 		onTriggered: {
 			if (!view.pendingJumpToEnd)
 				return
-			view.pendingJumpToEnd = false
 			if (!view.following || view.hasNewer) {
 				view.updateBottomVisibleSeq()
+				view.pendingJumpToEnd = false
 				return
 			}
 			view.jumpToEnd()
+			view.pendingJumpToEnd = false
 		}
 	}
 
@@ -568,16 +651,20 @@ ListView {
 			if (view.height <= 0)
 				return
 			const targetSeq = view.pendingJumpSeq
-			view.pendingJumpSeq = -2
 			if (targetSeq < 0) {
+				view.pendingJumpSeq = -2
 				view.jumpToEnd()
 				return
 			}
-			if (!view.session || view.count === 0)
+			if (!view.session || view.count === 0) {
+				view.pendingJumpSeq = -2
 				return
+			}
 			const row = view.session.firstRowForSeq(targetSeq)
-			if (row < 0)
+			if (row < 0) {
+				view.pendingJumpSeq = -2
 				return
+			}
 			view.forceLayout()
 			const loadedStart = view.session.loadedStart ?? 0
 			const loadedEnd = view.session.loadedEnd ?? 0
@@ -588,6 +675,9 @@ ListView {
 			view.forceLayout()
 			view.following = false
 			view.updateBottomVisibleSeq()
+			view.pendingJumpSeq = -2
+			view.loadOlderIfNear()
+			view.loadNewerIfNear()
 		}
 	}
 
@@ -595,13 +685,22 @@ ListView {
 		following = !hasNewer
 		pendingJumpSeq = -2
 		jumpToSeqTimer.stop()
+		++trimmingGen
+		trimmingWindow = false
+		anchorSeq = -1
+		anchorRowOffset = 0
+		anchorOffset = 0
 		stopScrollMotion()
+		bottomVisibleSeq = 0
+		bottomIntraRatio = 0
+		visibleMsgCount = 0
 		if (session) {
 			session.setFollowing(following)
+			scrollScrubber.resetForSession()
 			scheduleJumpToEnd()
 		} else {
 			cancelJumpToEnd()
-			bottomVisibleSeq = 0
+			scrollScrubber.resetForSession()
 		}
 	}
 
@@ -664,6 +763,7 @@ ListView {
 		loadNewerIfNear()
 	}
 	onCountChanged: updateBottomVisibleSeq()
+	onContentHeightChanged: updateBottomVisibleSeq()
 	onMoreBeforeChanged: loadOlderIfNear()
 	onLoadingOlderChanged: loadOlderIfNear()
 	onHasNewerChanged: {
@@ -741,27 +841,60 @@ ListView {
 			? Math.max(1, Math.min(totalMsgs, Math.round(dragFraction * (totalMsgs - 1)) + 1))
 			: 0
 
+		readonly property bool frozen: view.trimmingWindow || view.prepending || view.pendingJumpToEnd || view.pendingJumpSeq !== -2
 		readonly property real contentSpan: Math.max(1, view.maxContentY - view.minContentY)
 		readonly property real localFraction: view.contentHeight > view.height + 1
 			? Math.max(0, Math.min(1, (view.contentY - view.minContentY) / contentSpan))
 			: (windowed ? 0.5 : 0)
-		readonly property real displayFraction: {
+		readonly property real rawDisplayFraction: {
 			if (windowed && totalMsgs > 0) {
-				const span = Math.max(1, loadedEndSeq - loadedStartSeq)
-				return Math.max(0, Math.min(1, (loadedStartSeq + localFraction * span) / totalMsgs))
+				if (view.following && !view.hasNewer)
+					return 1.0
+				if (view.bottomVisibleSeq <= 0)
+					return Math.max(0, Math.min(1, loadedEndSeq / totalMsgs))
+				return Math.max(0, Math.min(1, (view.bottomVisibleSeq - 1 + view.bottomIntraRatio) / totalMsgs))
 			}
 			return localFraction
 		}
-
-		readonly property real sizeRatio: {
+		readonly property real rawSizeRatio: {
 			if (!scrollable)
 				return 1
-			const viewRatio = Math.min(1, view.height / Math.max(1, view.contentHeight))
-			if (windowed && totalMsgs > 0) {
-				const windowRatio = Math.max(1, loadedEndSeq - loadedStartSeq) / totalMsgs
-				return Math.max(0.04, Math.min(1, viewRatio * windowRatio))
+			if (windowed && totalMsgs > 0)
+				return Math.max(0.04, Math.min(1, (view.visibleMsgCount > 0 ? view.visibleMsgCount : 1) / totalMsgs))
+			return Math.min(1, view.height / Math.max(1, view.contentHeight))
+		}
+		property real settledDisplayFraction: 0
+		property real settledSizeRatio: 1
+		readonly property real displayFraction: frozen ? settledDisplayFraction : rawDisplayFraction
+		readonly property real sizeRatio: frozen ? settledSizeRatio : rawSizeRatio
+
+		function resetForSession() {
+			pressed = false
+			dragFraction = 0
+			settledDisplayFraction = view.session
+				? ((view.following && !view.hasNewer && totalMsgs > 0) ? 1.0 : rawDisplayFraction)
+				: 0
+			settledSizeRatio = view.session ? rawSizeRatio : 1
+		}
+
+		onRawDisplayFractionChanged: {
+			if (!frozen)
+				settledDisplayFraction = rawDisplayFraction
+		}
+		onRawSizeRatioChanged: {
+			if (!frozen)
+				settledSizeRatio = rawSizeRatio
+		}
+		onFrozenChanged: {
+			if (!frozen) {
+				view.updateBottomVisibleSeq()
+				settledDisplayFraction = rawDisplayFraction
+				settledSizeRatio = rawSizeRatio
 			}
-			return viewRatio
+		}
+		Component.onCompleted: {
+			settledDisplayFraction = rawDisplayFraction
+			settledSizeRatio = rawSizeRatio
 		}
 		readonly property real thumbHeight: scrollable
 			? Math.min(height, Math.max(28, height * sizeRatio))

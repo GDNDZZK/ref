@@ -15,7 +15,7 @@ Item {
 	signal jumpRequested(int seq)
 	signal dismissed()
 
-	readonly property int popupWidth: 240
+	readonly property int popupWidth: 248
 	readonly property int popupGap: 6
 	readonly property int popupPadding: 10
 	readonly property int inputHeight: 28
@@ -78,6 +78,22 @@ Item {
 			jumpInput.forceActiveFocus()
 		}
 
+		readonly property int currentSeqValue: {
+			const raw = jumpInput.text.trim()
+			const parsed = raw !== "" && /^\d+$/.test(raw) ? Number(raw) : NaN
+			if (Number.isInteger(parsed) && parsed >= 1 && parsed <= root.session.totalMessages)
+				return parsed
+			return root.displaySeq > 0 ? root.displaySeq : 1
+		}
+
+		function stepInput(delta) {
+			if (root.session.totalMessages <= 0)
+				return
+			const next = Math.max(1, Math.min(root.session.totalMessages, currentSeqValue + delta))
+			jumpInput.text = String(next)
+			jumpInput.cursorPosition = jumpInput.text.length
+		}
+
 		function commitJump() {
 			const raw = jumpInput.text.trim()
 			const parsed = raw !== "" ? Number(raw) : NaN
@@ -128,8 +144,28 @@ Item {
 						width: parent.width
 						spacing: 6
 
+						CircleButton {
+							id: decButton
+							objectName: "jumpToMessageDecButton"
+							anchors.verticalCenter: parent.verticalCenter
+							implicitWidth: root.inputHeight
+							implicitHeight: root.inputHeight
+							enabled: popup.currentSeqValue > 1
+							opacity: enabled ? 1 : Theme.disabledOpacity
+							Accessible.name: qsTr("Message number") + " (−)"
+							onClicked: popup.stepInput(-1)
+
+							Text {
+								textFormat: Text.PlainText
+								anchors.centerIn: parent
+								text: "−"
+								color: Theme.text
+								font { pixelSize: Theme.fontSize; bold: true }
+							}
+						}
+
 						Rectangle {
-							width: parent.width - goButton.width - parent.spacing
+							width: Math.max(0, parent.width - decButton.width - incButton.width - 2 * parent.spacing)
 							height: root.inputHeight
 							radius: Theme.radiusSmall
 							color: Theme.background
@@ -154,6 +190,14 @@ Item {
 								validator: IntValidator { bottom: 1; top: Math.max(1, root.session.totalMessages) }
 								Accessible.name: qsTr("Message number")
 								onAccepted: popup.commitJump()
+								Keys.onUpPressed: event => {
+									popup.stepInput(1)
+									event.accepted = true
+								}
+								Keys.onDownPressed: event => {
+									popup.stepInput(-1)
+									event.accepted = true
+								}
 								Keys.onEscapePressed: event => {
 									popup.close()
 									root.dismissed()
@@ -162,37 +206,67 @@ Item {
 							}
 						}
 
-						TextButton {
-							id: goButton
-							objectName: "jumpToMessageGoButton"
+						CircleButton {
+							id: incButton
+							objectName: "jumpToMessageIncButton"
 							anchors.verticalCenter: parent.verticalCenter
-							text: qsTr("Go")
-							onClicked: popup.commitJump()
+							implicitWidth: root.inputHeight
+							implicitHeight: root.inputHeight
+							enabled: popup.currentSeqValue < root.session.totalMessages
+							opacity: enabled ? 1 : Theme.disabledOpacity
+							Accessible.name: qsTr("Message number") + " (+)"
+							onClicked: popup.stepInput(1)
+
+							Text {
+								textFormat: Text.PlainText
+								anchors.centerIn: parent
+								text: "+"
+								color: Theme.text
+								font { pixelSize: Theme.fontSize; bold: true }
+							}
 						}
 					}
 
-					Row {
+					Item {
 						width: parent.width
-						spacing: 6
+						height: Math.max(quickRow.implicitHeight, goButton.implicitHeight)
 
-						TextButton {
-							objectName: "jumpToFirstButton"
-							text: qsTr("First")
-							onClicked: {
-								popup.close()
-								root.jumpRequested(1)
-								root.dismissed()
+						Row {
+							id: quickRow
+							anchors { left: parent.left; verticalCenter: parent.verticalCenter }
+							spacing: 6
+
+							TextButton {
+								objectName: "jumpToFirstButton"
+								anchors.verticalCenter: parent.verticalCenter
+								text: qsTr("Top")
+								onClicked: {
+									popup.close()
+									root.jumpRequested(1)
+									root.dismissed()
+								}
+							}
+
+							TextButton {
+								objectName: "jumpToLatestButton"
+								anchors.verticalCenter: parent.verticalCenter
+								text: qsTr("Bottom")
+								onClicked: {
+									popup.close()
+									root.jumpRequested(root.session.totalMessages)
+									root.dismissed()
+								}
 							}
 						}
 
-						TextButton {
-							objectName: "jumpToLatestButton"
-							text: qsTr("Latest")
-							onClicked: {
-								popup.close()
-								root.jumpRequested(root.session.totalMessages)
-								root.dismissed()
-							}
+						DialogButton {
+							id: goButton
+							objectName: "jumpToMessageGoButton"
+							anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+							kind: DialogButton.Primary
+							small: true
+							text: qsTr("Go")
+							onClicked: popup.commitJump()
 						}
 					}
 				}

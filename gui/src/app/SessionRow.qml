@@ -9,6 +9,7 @@ Item {
 	required property string sessionId
 	required property string displayTitle
 	required property string title
+	required property string name
 	required property string dirName
 	required property string activity
 	required property string lastError
@@ -61,7 +62,15 @@ Item {
 			return qsTr("Retrying")
 		if (activity === Activity.compacting)
 			return qsTr("Compacting")
-		return busySince > 0 ? dirName + " · " + Format.elapsed(ticker.now - busySince) : dirName
+		const peerName = row.name.trim()
+		const parts = []
+		if (dirName !== "")
+			parts.push(dirName)
+		if (busySince > 0)
+			parts.push(Format.elapsed(ticker.now - busySince))
+		if (peerName !== "" && peerName !== row.displayTitle.trim())
+			parts.push(peerName)
+		return parts.join(" · ")
 	}
 	readonly property color faceColor: {
 		if (hasPermission)

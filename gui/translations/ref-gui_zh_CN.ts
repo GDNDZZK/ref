@@ -2930,34 +2930,36 @@ $ARGUMENTS</translation>
 <context>
     <name>MessagePositionButton</name>
     <message>
-        <location filename="../src/app/MessagePositionButton.qml" line="43"/>
+        <location filename="../src/app/MessagePositionButton.qml" line="46"/>
         <source>Message %1 of %2</source>
         <translation>第 %1 条，共 %2 条消息</translation>
     </message>
     <message>
-        <location filename="../src/app/MessagePositionButton.qml" line="111"/>
+        <location filename="../src/app/MessagePositionButton.qml" line="137"/>
         <source>Go to message (1–%1)</source>
         <translation>跳转到消息（1–%1）</translation>
     </message>
     <message>
-        <location filename="../src/app/MessagePositionButton.qml" line="146"/>
+        <location filename="../src/app/MessagePositionButton.qml" line="155"/>
+        <location filename="../src/app/MessagePositionButton.qml" line="191"/>
+        <location filename="../src/app/MessagePositionButton.qml" line="217"/>
         <source>Message number</source>
         <translation>消息序号</translation>
     </message>
     <message>
-        <location filename="../src/app/MessagePositionButton.qml" line="161"/>
+        <location filename="../src/app/MessagePositionButton.qml" line="242"/>
+        <source>Top</source>
+        <translation>到顶</translation>
+    </message>
+    <message>
+        <location filename="../src/app/MessagePositionButton.qml" line="253"/>
+        <source>Bottom</source>
+        <translation>到底</translation>
+    </message>
+    <message>
+        <location filename="../src/app/MessagePositionButton.qml" line="268"/>
         <source>Go</source>
         <translation>跳转</translation>
-    </message>
-    <message>
-        <location filename="../src/app/MessagePositionButton.qml" line="172"/>
-        <source>First</source>
-        <translation>第一条</translation>
-    </message>
-    <message>
-        <location filename="../src/app/MessagePositionButton.qml" line="183"/>
-        <source>Latest</source>
-        <translation>最新</translation>
     </message>
 </context>
 <context>
