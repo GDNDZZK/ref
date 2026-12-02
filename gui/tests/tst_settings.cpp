@@ -83,7 +83,7 @@ void TestSettings::defaultsWithoutAFile()
 	QCOMPARE(settings.messageWindowSize(), Settings::DefaultMessageWindowSize);
 	QCOMPARE(settings.defaultMessageWindowSize(), Settings::DefaultMessageWindowSize);
 	QCOMPARE(settings.messageWindowStep(), Settings::MessageWindowStep);
-	QCOMPARE(Settings::DefaultMessageWindowSize, 100);
+	QCOMPARE(Settings::DefaultMessageWindowSize, 50);
 	QCOMPARE(Settings::MessageWindowStep, 50);
 	QCOMPARE(settings.floatingBallSize(), Settings::DefaultFloatingBallSize);
 	QCOMPARE(settings.floatingPanelWidth(), Settings::DefaultFloatingPanelWidth);

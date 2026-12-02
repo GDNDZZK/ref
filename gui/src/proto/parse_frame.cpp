@@ -1,6 +1,7 @@
 #include "proto/parse.h"
 #include "proto/notify_kind.h"
 #include "proto/parse_internal.h"
+#include <cmath>
 
 using namespace Qt::StringLiterals;
 
@@ -14,6 +15,22 @@ namespace
 // The error of a failed response that does not say why, so the user never sees an empty one.
 const QString ResponseWithoutOk = u"the backend sent a response without ok"_s;
 const QString ResponseWithoutReason = u"the backend gave no reason"_s;
+
+std::optional<quint64> readOptionalSeq(const Fields& fields, QLatin1StringView key)
+{
+	const QJsonValue found = fields.value(key);
+	if(!found.isDouble())
+	{
+		return std::nullopt;
+	}
+	const double asDouble = found.toDouble();
+	const qint64 asInt = found.toInteger();
+	if(asInt < 0 || !std::isfinite(asDouble) || static_cast<double>(asInt) != asDouble)
+	{
+		return std::nullopt;
+	}
+	return static_cast<quint64>(asInt);
+}
 
 Delta readDelta(const Fields& fields)
 {
@@ -59,7 +76,8 @@ SessionEvent readSessionEvent(const Fields& fields)
 		                  .moreBefore = fields.booleanOr("more_before"_L1, false),
 		                  .totalMessages = fields.unsignedOr("total_messages"_L1, 0),
 		                  .startSeq = fields.unsignedOr("start_seq"_L1, 0),
-		                  .layoutMetas = fields.listOrEmpty<MessageLayoutMeta>("layout_metas"_L1, readMessageLayoutMeta)};
+		                  .layoutMetas = fields.listOrEmpty<MessageLayoutMeta>("layout_metas"_L1, readMessageLayoutMeta),
+		                  .lastCompactionSeq = readOptionalSeq(fields, "last_compaction_seq"_L1)};
 	}
 	if(type == "permission"_L1)
 	{
@@ -197,7 +215,8 @@ SessionSnapshot readSnapshot(const Fields& fields)
 	        .layoutMetas = fields.listOrEmpty<MessageLayoutMeta>("layout_metas"_L1, readMessageLayoutMeta),
 	        .pendingPermissions = fields.listOrEmpty<PermissionRequest>("pending_permissions"_L1, readPermissionRequest),
 	        .pendingQuestions = fields.listOrEmpty<QuestionRequest>("pending_questions"_L1, readQuestionRequest),
-	        .queued = fields.listOrEmpty<Message>("queued"_L1, readMessage)};
+	        .queued = fields.listOrEmpty<Message>("queued"_L1, readMessage),
+	        .lastCompactionSeq = readOptionalSeq(fields, "last_compaction_seq"_L1)};
 }
 
 } // namespace

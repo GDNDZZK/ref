@@ -124,7 +124,7 @@ private slots:
 	{
 		AppTranslator translator;
 		QQmlEngine engine;
-		QObject* format = engine.singletonInstance<QObject*>(u"RefGui"_s, u"Format"_s);
+		QObject* format = engine.singletonInstance<QObject*>(u"RefGuiFormatTest"_s, u"Format"_s);
 		QVERIFY(format != nullptr);
 
 		const auto formatRelativeTime = [format](const QDate& date) -> QString {

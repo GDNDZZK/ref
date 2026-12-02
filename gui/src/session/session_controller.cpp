@@ -318,7 +318,7 @@ QCoro::Task<SessionController::Result<void>> SessionController::jumpToMessage(in
 		{
 			co_return Result<void>();
 		}
-		m_feed.reset(retryPage->messages, m_model.totalMessages(), retryPage->startSeq);
+		m_feed.reset(retryPage->messages, m_model.totalMessages(), retryPage->startSeq, m_model.lastCompactionSeq());
 		for(const proto::Message& msg : retryPage->messages)
 		{
 			m_offWindowMessageIds.remove(msg.id);
@@ -332,7 +332,7 @@ QCoro::Task<SessionController::Result<void>> SessionController::jumpToMessage(in
 		co_return Result<void>();
 	}
 
-	m_feed.reset(page->messages, m_model.totalMessages(), page->startSeq);
+	m_feed.reset(page->messages, m_model.totalMessages(), page->startSeq, m_model.lastCompactionSeq());
 	for(const proto::Message& msg : page->messages)
 	{
 		m_offWindowMessageIds.remove(msg.id);
@@ -531,7 +531,7 @@ void SessionController::adopt(const proto::SessionSnapshot& snapshot)
 	setLoadingOlder(false);
 	setLoadingNewer(false);
 	clearCompactionStream();
-	m_feed.reset(snapshot.messages, snapshot.totalMessages, snapshot.startSeq);
+	m_feed.reset(snapshot.messages, snapshot.totalMessages, snapshot.startSeq, snapshot.lastCompactionSeq);
 	m_model.setPendingPermissions(snapshot.pendingPermissions);
 	setQueued(snapshot.queued);
 	setQuestions(snapshot.pendingQuestions);
@@ -610,6 +610,11 @@ void SessionController::onEvent(const proto::SessionEvent& event)
 			{
 				m_offWindowMessageIds.insert(message->message.id);
 				m_model.noteExternalMessageAdded();
+				if(message->message.role == proto::Role::User
+				   && message->message.source.kind == proto::MessageSource::Kind::Compaction)
+				{
+					m_model.noteExternalCompaction();
+				}
 			}
 			return;
 		}

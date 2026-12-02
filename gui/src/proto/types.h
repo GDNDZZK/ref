@@ -331,6 +331,7 @@ struct SessionSnapshot
 	QList<PermissionRequest> pendingPermissions{};
 	QList<QuestionRequest> pendingQuestions{};
 	QList<Message> queued{};
+	std::optional<quint64> lastCompactionSeq = std::nullopt;
 };
 
 struct Delta
@@ -479,6 +480,7 @@ struct ResetEvent // the whole history replaced; only the newest page
 	quint64 totalMessages = 0;
 	quint64 startSeq = 0;
 	QList<MessageLayoutMeta> layoutMetas{};
+	std::optional<quint64> lastCompactionSeq = std::nullopt;
 };
 struct PermissionEvent
 {

@@ -72,6 +72,8 @@ private slots:
 	void prependAndAppendWithHysteresisEviction();
 	void configurableWindowAndUnlimitedBehavior();
 	void trimSignalsAndUnendedExemption();
+	void marksEarlierWindowStaleWhenLastCompactionSeqIsOutsideWindow();
+	void preservesLastCompactionSeqAcrossEvictionAndFallbackScan();
 };
 
 void TestConversationModel::splitsAssistantTextIntoBlocks()
@@ -845,10 +847,10 @@ void TestConversationModel::configurableWindowAndUnlimitedBehavior()
 	QAbstractItemModelTester tester(&model, QAbstractItemModelTester::FailureReportingMode::QtTest);
 
 	QCOMPARE(model.messageWindowSize(), ConversationModel::DefaultWindowSize);
-	QCOMPARE(model.DefaultWindowSize, 100);
+	QCOMPARE(model.DefaultWindowSize, 50);
 	QVERIFY(!model.isWindowUnlimited());
-	QCOMPARE(model.pageSize(), 100);
-	QCOMPARE(model.maxResident(), 200);
+	QCOMPARE(model.pageSize(), 50);
+	QCOMPARE(model.maxResident(), 100);
 
 	model.setMessageWindowSize(200);
 	QCOMPARE(model.pageSize(), 200);
@@ -909,6 +911,130 @@ void TestConversationModel::trimSignalsAndUnendedExemption()
 	const QStringList evicted = model.prependPage({user(u"u0"_s, u"first"_s)}, 0);
 	QVERIFY(evicted.isEmpty());
 	QVERIFY(model.containsMessage(u"a3"_s));
+}
+
+void TestConversationModel::marksEarlierWindowStaleWhenLastCompactionSeqIsOutsideWindow()
+{
+	ConversationModel model;
+	QAbstractItemModelTester tester(&model, QAbstractItemModelTester::FailureReportingMode::QtTest);
+
+	auto makeBatch = [](int start, int end) {
+		QList<refgui::proto::Message> batch;
+		for(int i = start; i < end; ++i)
+		{
+			batch.append(user(u"m_%1"_s.arg(i), u"msg %1"_s.arg(i)));
+		}
+		return batch;
+	};
+
+	// Server provides lastCompactionSeq beyond the currently loaded older window [0, 10).
+	model.reset(makeBatch(0, 10), 30, 0, quint64(20));
+	QVERIFY(model.lastCompactionSeq().has_value());
+	QCOMPARE(*model.lastCompactionSeq(), quint64(20));
+	for(int row = 0; row < contentRowCount(model); ++row)
+	{
+		QVERIFY(roleOf(model, row, ConversationModel::StaleRole).toBool());
+		QVERIFY(!roleOf(model, row, ConversationModel::ContextStartRole).toBool());
+	}
+
+	// replaceHistory with an off-window lastCompactionSeq also marks older messages stale.
+	model.replaceHistory(makeBatch(5, 15), 30, 5, quint64(20));
+	QVERIFY(model.lastCompactionSeq().has_value());
+	QCOMPARE(*model.lastCompactionSeq(), quint64(20));
+	for(int row = 0; row < contentRowCount(model); ++row)
+	{
+		QVERIFY(roleOf(model, row, ConversationModel::StaleRole).toBool());
+		QVERIFY(!roleOf(model, row, ConversationModel::ContextStartRole).toBool());
+	}
+
+	// Messages at or after lastCompactionSeq are not stale.
+	model.reset(makeBatch(21, 30), 30, 21, quint64(20));
+	QVERIFY(model.lastCompactionSeq().has_value());
+	QCOMPARE(*model.lastCompactionSeq(), quint64(20));
+	for(int row = 0; row < contentRowCount(model); ++row)
+	{
+		QVERIFY(!roleOf(model, row, ConversationModel::StaleRole).toBool());
+		QVERIFY(!roleOf(model, row, ConversationModel::ContextStartRole).toBool());
+	}
+
+	// Removing an earlier message decrements lastCompactionSeq; removing the compaction itself rescans.
+	model.reset({user(u"u0"_s, u"zero"_s),
+	             user(u"c1"_s, u"sum1"_s, {.kind = refgui::proto::MessageSource::Kind::Compaction}),
+	             user(u"u2"_s, u"two"_s),
+	             user(u"c3"_s, u"sum2"_s, {.kind = refgui::proto::MessageSource::Kind::Compaction}),
+	             user(u"u4"_s, u"four"_s)},
+	            5,
+	            0);
+	QVERIFY(model.lastCompactionSeq().has_value());
+	QCOMPARE(*model.lastCompactionSeq(), quint64(3));
+	model.removeMessage(u"u0"_s);
+	QVERIFY(model.lastCompactionSeq().has_value());
+	QCOMPARE(*model.lastCompactionSeq(), quint64(2));
+	QVERIFY(roleOf(model, 0, ConversationModel::StaleRole).toBool());
+	QVERIFY(roleOf(model, 1, ConversationModel::StaleRole).toBool());
+	QVERIFY(!roleOf(model, 2, ConversationModel::StaleRole).toBool());
+	QVERIFY(roleOf(model, 2, ConversationModel::ContextStartRole).toBool());
+
+	model.removeMessage(u"c3"_s);
+	QVERIFY(model.lastCompactionSeq().has_value());
+	QCOMPARE(*model.lastCompactionSeq(), quint64(0));
+	QVERIFY(!roleOf(model, 0, ConversationModel::StaleRole).toBool());
+	QVERIFY(!roleOf(model, 0, ConversationModel::ContextStartRole).toBool());
+	QVERIFY(!roleOf(model, 1, ConversationModel::StaleRole).toBool());
+}
+
+void TestConversationModel::preservesLastCompactionSeqAcrossEvictionAndFallbackScan()
+{
+	ConversationModel model;
+	QAbstractItemModelTester tester(&model, QAbstractItemModelTester::FailureReportingMode::QtTest);
+	model.setMessageWindowSize(2); // pageSize=2, maxResident=4
+
+	// Legacy backend does not send lastCompactionSeq: starts as nullopt.
+	model.reset({user(u"u4"_s, u"four"_s), user(u"u5"_s, u"five"_s)}, 6, 4);
+	QVERIFY(!model.lastCompactionSeq().has_value());
+
+	// Client learns compaction seq from live message.
+	model.setMessage(user(u"c6"_s, u"summary"_s, {.kind = refgui::proto::MessageSource::Kind::Compaction}));
+	model.setMessage(user(u"u7"_s, u"seven"_s));
+	QVERIFY(model.lastCompactionSeq().has_value());
+	QCOMPARE(*model.lastCompactionSeq(), quint64(6));
+	QVERIFY(roleOf(model, 0, ConversationModel::StaleRole).toBool());
+	QVERIFY(roleOf(model, 1, ConversationModel::StaleRole).toBool());
+	QVERIFY(roleOf(model, 2, ConversationModel::ContextStartRole).toBool());
+
+	// Prepending older pages evicts the tail [6, 8) including c6, but lastCompactionSeq stays 6.
+	const QStringList tailEvicted = model.prependPage({user(u"u2"_s, u"two"_s), user(u"u3"_s, u"three"_s)}, 2);
+	QCOMPARE(tailEvicted.size(), 2);
+	QVERIFY(!model.containsMessage(u"c6"_s));
+	QVERIFY(model.lastCompactionSeq().has_value());
+	QCOMPARE(*model.lastCompactionSeq(), quint64(6));
+	for(int row = 0; row < contentRowCount(model); ++row)
+	{
+		QVERIFY(roleOf(model, row, ConversationModel::StaleRole).toBool());
+	}
+
+	// Prepending [0, 2) keeps all messages stale and retains lastCompactionSeq.
+	model.prependPage({user(u"u0"_s, u"zero"_s), user(u"u1"_s, u"one"_s)}, 0);
+	QCOMPARE(model.loadedStart(), quint64(0));
+	QCOMPARE(model.loadedEnd(), quint64(4));
+	QVERIFY(model.lastCompactionSeq().has_value());
+	QCOMPARE(*model.lastCompactionSeq(), quint64(6));
+	for(int row = 0; row < contentRowCount(model); ++row)
+	{
+		QVERIFY(roleOf(model, row, ConversationModel::StaleRole).toBool());
+	}
+
+	// Appending [4, 6) and trimming to tail never clears lastCompactionSeq.
+	model.appendPage({user(u"u4"_s, u"four"_s), user(u"u5"_s, u"five"_s)}, 4);
+	model.trimToTail(2);
+	QCOMPARE(model.loadedStart(), quint64(4));
+	QCOMPARE(model.loadedEnd(), quint64(6));
+	QVERIFY(model.lastCompactionSeq().has_value());
+	QCOMPARE(*model.lastCompactionSeq(), quint64(6));
+	for(int row = 0; row < contentRowCount(model); ++row)
+	{
+		QVERIFY(roleOf(model, row, ConversationModel::StaleRole).toBool());
+	}
 }
 
 QTEST_GUILESS_MAIN(TestConversationModel)

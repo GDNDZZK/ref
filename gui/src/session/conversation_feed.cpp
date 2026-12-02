@@ -49,20 +49,24 @@ ConversationFeed::ConversationFeed(ConversationModel& model, QObject* parent)
 	connect(&m_ticker, &QTimer::timeout, this, &ConversationFeed::tick);
 }
 
-void ConversationFeed::reset(const QList<proto::Message>& messages, quint64 totalMessages, quint64 startSeq)
+void ConversationFeed::reset(const QList<proto::Message>& messages,
+                             quint64 totalMessages,
+                             quint64 startSeq,
+                             std::optional<quint64> lastCompactionSeq)
 {
-	replace(messages, totalMessages, startSeq, &ConversationModel::reset);
+	replace(messages, totalMessages, startSeq, lastCompactionSeq, &ConversationModel::reset);
 }
 
 void ConversationFeed::replace(const QList<proto::Message>& messages,
                                quint64 totalMessages,
                                quint64 startSeq,
-                               void (ConversationModel::*install)(const QList<proto::Message>&, quint64, quint64))
+                               std::optional<quint64> lastCompactionSeq,
+                               void (ConversationModel::*install)(const QList<proto::Message>&, quint64, quint64, std::optional<quint64>))
 {
 	const bool wasPending = hasPending();
 	m_pacer = {};
 	m_ticker.stop();
-	(m_model.*install)(messages, totalMessages, startSeq);
+	(m_model.*install)(messages, totalMessages, startSeq, lastCompactionSeq);
 	updatePending(wasPending);
 }
 
@@ -87,7 +91,11 @@ void ConversationFeed::apply(const proto::SessionEvent& event)
 	}
 	else if(const auto* reset = std::get_if<proto::ResetEvent>(&event))
 	{
-		replace(reset->messages, reset->totalMessages, reset->startSeq, &ConversationModel::replaceHistory);
+		replace(reset->messages,
+		        reset->totalMessages,
+		        reset->startSeq,
+		        reset->lastCompactionSeq,
+		        &ConversationModel::replaceHistory);
 	}
 }
 

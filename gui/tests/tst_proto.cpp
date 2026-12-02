@@ -650,6 +650,55 @@ private slots:
 		const auto historyChanged = parsedOrFail(parseServerFrame({{u"kind"_s, u"history_changed"_s}}));
 		QVERIFY(std::holds_alternative<HistoryChangedFrame>(historyChanged));
 	}
+
+	void lastCompactionSeqParsesAndFallsBackWhenMissingOrInvalid()
+	{
+		QJsonObject snapResult = fixtureObject(u"server_frame"_s, u"response_attach"_s).value(u"result"_s).toObject();
+		QVERIFY(!parsedOrFail(parseAttachResult(snapResult)).lastCompactionSeq.has_value());
+
+		QJsonObject snap = snapResult.value(u"snapshot"_s).toObject();
+		snap.insert(u"last_compaction_seq"_s, QJsonValue::Null);
+		snapResult.insert(u"snapshot"_s, snap);
+		QVERIFY(!parsedOrFail(parseAttachResult(snapResult)).lastCompactionSeq.has_value());
+
+		snap.insert(u"last_compaction_seq"_s, -1);
+		snapResult.insert(u"snapshot"_s, snap);
+		QVERIFY(!parsedOrFail(parseAttachResult(snapResult)).lastCompactionSeq.has_value());
+
+		snap.insert(u"last_compaction_seq"_s, 1.5);
+		snapResult.insert(u"snapshot"_s, snap);
+		QVERIFY(!parsedOrFail(parseAttachResult(snapResult)).lastCompactionSeq.has_value());
+
+		snap.insert(u"last_compaction_seq"_s, u"42"_s);
+		snapResult.insert(u"snapshot"_s, snap);
+		QVERIFY(!parsedOrFail(parseAttachResult(snapResult)).lastCompactionSeq.has_value());
+
+		snap.insert(u"last_compaction_seq"_s, 0);
+		snapResult.insert(u"snapshot"_s, snap);
+		const auto zeroSnap = parsedOrFail(parseAttachResult(snapResult));
+		QVERIFY(zeroSnap.lastCompactionSeq.has_value());
+		QCOMPARE(*zeroSnap.lastCompactionSeq, quint64(0));
+
+		snap.insert(u"last_compaction_seq"_s, 17);
+		snapResult.insert(u"snapshot"_s, snap);
+		const auto seqSnap = parsedOrFail(parseAttachResult(snapResult));
+		QVERIFY(seqSnap.lastCompactionSeq.has_value());
+		QCOMPARE(*seqSnap.lastCompactionSeq, quint64(17));
+
+		QJsonObject resetObj = fixtureObject(u"session_event"_s, u"reset"_s);
+		QVERIFY(!std::get<ResetEvent>(parsedOrFail(parseSessionEvent(resetObj))).lastCompactionSeq.has_value());
+
+		resetObj.insert(u"last_compaction_seq"_s, QJsonValue::Null);
+		QVERIFY(!std::get<ResetEvent>(parsedOrFail(parseSessionEvent(resetObj))).lastCompactionSeq.has_value());
+
+		resetObj.insert(u"last_compaction_seq"_s, -3);
+		QVERIFY(!std::get<ResetEvent>(parsedOrFail(parseSessionEvent(resetObj))).lastCompactionSeq.has_value());
+
+		resetObj.insert(u"last_compaction_seq"_s, 9);
+		const auto resetParsed = std::get<ResetEvent>(parsedOrFail(parseSessionEvent(resetObj)));
+		QVERIFY(resetParsed.lastCompactionSeq.has_value());
+		QCOMPARE(*resetParsed.lastCompactionSeq, quint64(9));
+	}
 };
 QTEST_GUILESS_MAIN(TestProto)
 #include "tst_proto.moc"

@@ -31,6 +31,24 @@ bool opensTurn(const Block& block)
 	return block.kind == Block::Kind::User && isTurnSourceKind(block.sourceKind);
 }
 
+bool isCompactionMessage(const proto::Message& message)
+{
+	return message.role == proto::Role::User && message.source.kind == proto::MessageSource::Kind::Compaction;
+}
+
+std::optional<quint64> maxSeq(std::optional<quint64> a, std::optional<quint64> b)
+{
+	if(!a)
+	{
+		return b;
+	}
+	if(!b)
+	{
+		return a;
+	}
+	return std::max(*a, *b);
+}
+
 QList<int> changedRoles(const Block& before, const Block& after)
 {
 	using Role = ConversationModel::Role;
@@ -425,7 +443,10 @@ ConversationModel::Built ConversationModel::buildNodes(const QList<proto::Messag
 	return built;
 }
 
-void ConversationModel::reset(const QList<proto::Message>& messages, quint64 totalMessages, quint64 startSeq)
+void ConversationModel::reset(const QList<proto::Message>& messages,
+                              quint64 totalMessages,
+                              quint64 startSeq,
+                              std::optional<quint64> lastCompactionSeq)
 {
 	auto [nodes, rows] = buildNodes(messages, startSeq);
 	const quint64 nextTotal = std::max<quint64>(totalMessages, startSeq + static_cast<quint64>(messages.size()));
@@ -436,12 +457,16 @@ void ConversationModel::reset(const QList<proto::Message>& messages, quint64 tot
 	m_messages = std::move(nodes);
 	m_rows = std::move(rows);
 	m_permissionPreviews.clear();
+	m_lastCompactionSeq = maxSeq(lastCompactionSeq, scanLastCompactionSeq());
 	endResetModel();
 	refreshDerivedState();
 	emit windowChanged();
 }
 
-void ConversationModel::replaceHistory(const QList<proto::Message>& messages, quint64 totalMessages, quint64 startSeq)
+void ConversationModel::replaceHistory(const QList<proto::Message>& messages,
+                                       quint64 totalMessages,
+                                       quint64 startSeq,
+                                       std::optional<quint64> lastCompactionSeq)
 {
 	auto [nodes, rows] = buildNodes(messages, startSeq);
 	const quint64 nextTotal = std::max<quint64>(totalMessages, startSeq + static_cast<quint64>(messages.size()));
@@ -475,6 +500,7 @@ void ConversationModel::replaceHistory(const QList<proto::Message>& messages, qu
 		m_rows += rows.mid(kept);
 		endInsertRows();
 	}
+	m_lastCompactionSeq = maxSeq(lastCompactionSeq, scanLastCompactionSeq());
 	refreshDerivedState();
 	emit windowChanged();
 }
@@ -519,6 +545,7 @@ QStringList ConversationModel::prependPage(const QList<proto::Message>& older, q
 	{
 		notifyOpensTurn(added); // the former first row now has something above it
 	}
+	m_lastCompactionSeq = maxSeq(m_lastCompactionSeq, scanLastCompactionSeq());
 	refreshDerivedState();
 	const QStringList evicted = trimTailExcess();
 	emit windowChanged();
@@ -558,6 +585,7 @@ QStringList ConversationModel::appendPage(const QList<proto::Message>& newer, qu
 			notifyOpensTurn(first);
 		}
 	}
+	m_lastCompactionSeq = maxSeq(m_lastCompactionSeq, scanLastCompactionSeq());
 	refreshDerivedState();
 	const QStringList evicted = trimHeadExcess();
 	emit windowChanged();
@@ -736,6 +764,16 @@ void ConversationModel::noteExternalMessageAdded()
 	emit windowChanged();
 }
 
+void ConversationModel::noteExternalCompaction()
+{
+	if(m_totalMessages == 0)
+	{
+		return;
+	}
+	m_lastCompactionSeq = maxSeq(m_lastCompactionSeq, m_totalMessages - 1);
+	refreshDerivedState();
+}
+
 void ConversationModel::noteExternalMessageRemoved()
 {
 	const quint64 end = loadedEnd();
@@ -765,6 +803,7 @@ void ConversationModel::setMessage(const proto::Message& message)
 		return;
 	}
 
+	const bool isCompaction = isCompactionMessage(message);
 	MessageNode node = makeNode(message);
 	const QList<Block> rows = buildRows(node);
 	const qsizetype first = m_rows.size();
@@ -773,6 +812,11 @@ void ConversationModel::setMessage(const proto::Message& message)
 	{
 		m_messages.append(std::move(node));
 		m_totalMessages = std::max<quint64>(m_totalMessages, loadedEnd());
+		if(isCompaction)
+		{
+			m_lastCompactionSeq = maxSeq(m_lastCompactionSeq, seq);
+			refreshDerivedState();
+		}
 		trimHeadExcess();
 		emit windowChanged();
 		return;
@@ -787,6 +831,10 @@ void ConversationModel::setMessage(const proto::Message& message)
 	}
 	m_rows += tagged;
 	endInsertRows();
+	if(isCompaction)
+	{
+		m_lastCompactionSeq = maxSeq(m_lastCompactionSeq, seq);
+	}
 	refreshDerivedState();
 	trimHeadExcess();
 	emit windowChanged();
@@ -874,6 +922,7 @@ void ConversationModel::removeMessage(const QString& messageId)
 		return;
 	}
 
+	const quint64 removedSeq = m_loadedStart + static_cast<quint64>(messageIndex);
 	const qsizetype first = firstRowOf(messageIndex);
 	const qsizetype count = m_messages.at(messageIndex).rows();
 	if(count == 0)
@@ -884,6 +933,18 @@ void ConversationModel::removeMessage(const QString& messageId)
 			m_totalMessages = std::max<quint64>(loadedEnd(), m_totalMessages - 1);
 		}
 		updateRowSeqs(messageIndex);
+		if(m_lastCompactionSeq)
+		{
+			if(*m_lastCompactionSeq == removedSeq)
+			{
+				m_lastCompactionSeq = scanLastCompactionSeq();
+			}
+			else if(*m_lastCompactionSeq > removedSeq)
+			{
+				--(*m_lastCompactionSeq);
+			}
+		}
+		refreshDerivedState();
 		emit windowChanged();
 		return;
 	}
@@ -900,6 +961,17 @@ void ConversationModel::removeMessage(const QString& messageId)
 	if(first == 0 && !m_rows.isEmpty())
 	{
 		notifyOpensTurn(0);
+	}
+	if(m_lastCompactionSeq)
+	{
+		if(*m_lastCompactionSeq == removedSeq)
+		{
+			m_lastCompactionSeq = scanLastCompactionSeq();
+		}
+		else if(*m_lastCompactionSeq > removedSeq)
+		{
+			--(*m_lastCompactionSeq);
+		}
 	}
 	refreshDerivedState();
 	emit windowChanged();
@@ -1111,23 +1183,26 @@ void ConversationModel::emitRoleChanged(qsizetype row, int role)
 	emit dataChanged(changed, changed, {role});
 }
 
-void ConversationModel::refreshContext()
+std::optional<quint64> ConversationModel::scanLastCompactionSeq() const
 {
-	qsizetype lastCompaction = -1;
-	for(qsizetype i = 0; i < m_messages.size(); ++i)
+	for(qsizetype i = m_messages.size() - 1; i >= 0; --i)
 	{
-		const MessageNode& node = m_messages.at(i);
-		const bool isCompaction = node.header.role == proto::Role::User && node.header.source.kind == proto::MessageSource::Kind::Compaction;
-		if(isCompaction)
+		if(isCompactionMessage(m_messages.at(i).header))
 		{
-			lastCompaction = i;
+			return m_loadedStart + static_cast<quint64>(i);
 		}
 	}
+	return std::nullopt;
+}
+
+void ConversationModel::refreshContext()
+{
 	qsizetype row = 0;
 	for(qsizetype i = 0; i < m_messages.size(); ++i)
 	{
-		const bool stale = i < lastCompaction;
-		const bool contextStart = i == lastCompaction && (i > 0 || m_loadedStart > 0);
+		const quint64 seq = m_loadedStart + static_cast<quint64>(i);
+		const bool stale = m_lastCompactionSeq.has_value() && seq < *m_lastCompactionSeq;
+		const bool contextStart = m_lastCompactionSeq.has_value() && seq == *m_lastCompactionSeq && seq > 0;
 		for(qsizetype n = m_messages.at(i).rows(); n > 0; --n, ++row)
 		{
 			Block& block = m_rows[row];
@@ -1328,6 +1403,10 @@ void ConversationModel::replaceMessage(qsizetype messageIndex, proto::Message me
 	m_messages[messageIndex] = std::move(node);
 	replaceRows(first, oldPartRows, rows.first(partRows));
 	replaceRows(first + partRows, oldOwnRows, rows.mid(partRows));
+	if(isCompactionMessage(m_messages.at(messageIndex).header))
+	{
+		m_lastCompactionSeq = maxSeq(m_lastCompactionSeq, seq);
+	}
 	refreshDerivedState();
 }
 

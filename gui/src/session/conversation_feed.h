@@ -6,6 +6,7 @@
 
 #include <QObject>
 #include <QTimer>
+#include <optional>
 
 namespace refgui::session
 {
@@ -28,7 +29,8 @@ public:
 	// Loads the history of another session and drops whatever was waiting to be shown.
 	void reset(const QList<proto::Message>& messages,
 	           quint64 totalMessages = 0,
-	           quint64 startSeq = 0);
+	           quint64 startSeq = 0,
+	           std::optional<quint64> lastCompactionSeq = std::nullopt);
 	void apply(const proto::SessionEvent& event);
 	// Shows all waiting text now.
 	void flush();
@@ -46,7 +48,8 @@ private:
 	void replace(const QList<proto::Message>& messages,
 	             quint64 totalMessages,
 	             quint64 startSeq,
-	             void (ConversationModel::*install)(const QList<proto::Message>&, quint64, quint64));
+	             std::optional<quint64> lastCompactionSeq,
+	             void (ConversationModel::*install)(const QList<proto::Message>&, quint64, quint64, std::optional<quint64>));
 	enum class Fit
 	{
 		Equal,        // same text as what is known

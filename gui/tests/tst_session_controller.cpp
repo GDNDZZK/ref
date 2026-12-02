@@ -177,6 +177,7 @@ private slots:
 	void unlimitedWindowUses100PerPageAndNeverEvicts();
 	void liveMessagesWhileBrowsingHistoryIncrementTotalOnly();
 	void offWindowRepeatedMessageAndRemovedAndLoadNewerEnd();
+	void preservesLastCompactionSeqAcrossJumpAndOffWindowCompaction();
 };
 
 void TestSessionController::createShowsTheSnapshot()
@@ -943,6 +944,109 @@ void TestSessionController::offWindowRepeatedMessageAndRemovedAndLoadNewerEnd()
 	QVERIFY(await(f.controller.loadNewer()));
 	QCOMPARE(f.controller.totalMessages(), 100);
 	QVERIFY(!f.controller.hasNewer());
+}
+
+void TestSessionController::preservesLastCompactionSeqAcrossJumpAndOffWindowCompaction()
+{
+	Fixture f;
+	f.controller.setMessageWindowSize(4); // pageSize=4, maxResident=8
+
+	auto makeCompactionJson = [](const QString& id, const QString& text) {
+		QJsonObject msg = messageJson(id, u"user"_s, text, true);
+		msg[u"source"_s] = QJsonObject{{u"kind"_s, u"compaction"_s}};
+		return msg;
+	};
+
+	constexpr int Total = 12;
+	constexpr int StartSeq = 8;
+	QJsonArray tailMsgs;
+	for(int i = StartSeq; i < Total; ++i)
+	{
+		tailMsgs.append(i == 9 ? makeCompactionJson(u"c_9"_s, u"summary 9"_s)
+		                       : messageJson(u"u_%1"_s.arg(i), u"user"_s, u"msg_%1"_s.arg(i), true));
+	}
+	// Legacy backend: no last_compaction_seq field in snapshot.
+	f.snapshot = {{u"snapshot"_s,
+	               QJsonObject{{u"info"_s, infoJson(u"ses_1"_s, u"idle"_s)},
+	                           {u"messages"_s, tailMsgs},
+	                           {u"more_before"_s, true},
+	                           {u"total_messages"_s, Total},
+	                           {u"start_seq"_s, StartSeq}}}};
+
+	QVERIFY(await(f.controller.attach(u"ses_1"_s)));
+	QVERIFY(f.controller.model().lastCompactionSeq().has_value());
+	QCOMPARE(*f.controller.model().lastCompactionSeq(), quint64(9));
+	QVERIFY(roleOf(f.controller.model(), 0, ConversationModel::StaleRole).toBool());
+	QVERIFY(roleOf(f.controller.model(), 1, ConversationModel::ContextStartRole).toBool());
+	QVERIFY(!roleOf(f.controller.model(), 2, ConversationModel::StaleRole).toBool());
+
+	f.fake.onRequest = [&](const QJsonObject& request) {
+		if(request.value(u"op"_s).toString() == u"messages"_s)
+		{
+			const int s = static_cast<int>(request.value(u"start_seq"_s).toInteger());
+			const int e = std::min(Total, static_cast<int>(request.value(u"end_seq"_s).toInteger()));
+			QJsonArray payload;
+			for(int k = s; k < e; ++k)
+			{
+				payload.append(k == 9 ? makeCompactionJson(u"c_9"_s, u"summary 9"_s)
+				                      : messageJson(u"u_%1"_s.arg(k), u"user"_s, u"msg_%1"_s.arg(k), true));
+			}
+			f.fake.respond(request, {{u"messages"_s, payload}, {u"more_before"_s, s > 0}, {u"start_seq"_s, s}, {u"end_seq"_s, e}});
+			return;
+		}
+		f.answer(request);
+	};
+
+	// Jumping to [0, 4) replaces the window via m_feed.reset, preserving lastCompactionSeq=9.
+	QVERIFY(await(f.controller.jumpToMessage(1)));
+	QCOMPARE(f.controller.loadedStart(), 0);
+	QCOMPARE(f.controller.loadedEnd(), 4);
+	QVERIFY(f.controller.model().lastCompactionSeq().has_value());
+	QCOMPARE(*f.controller.model().lastCompactionSeq(), quint64(9));
+	for(int row = 0; row < contentRowCount(f.controller.model()); ++row)
+	{
+		QVERIFY(roleOf(f.controller.model(), row, ConversationModel::StaleRole).toBool());
+	}
+
+	// Off-window compaction MessageEvent advances lastCompactionSeq to totalMessages - 1.
+	f.fake.send(messageFrame(u"ses_1"_s, makeCompactionJson(u"c_12"_s, u"summary 12"_s)));
+	QTRY_COMPARE(f.controller.totalMessages(), 13);
+	QVERIFY(f.controller.model().lastCompactionSeq().has_value());
+	QCOMPARE(*f.controller.model().lastCompactionSeq(), quint64(12));
+	for(int row = 0; row < contentRowCount(f.controller.model()); ++row)
+	{
+		QVERIFY(roleOf(f.controller.model(), row, ConversationModel::StaleRole).toBool());
+	}
+
+	// Snapshot with server-provided last_compaction_seq outside the attached tail window.
+	QJsonArray newerTail;
+	for(int i = 12; i < 16; ++i)
+	{
+		newerTail.append(messageJson(u"u_%1"_s.arg(i), u"user"_s, u"msg_%1"_s.arg(i), true));
+	}
+	f.snapshot = {{u"snapshot"_s,
+	               QJsonObject{{u"info"_s, infoJson(u"ses_1"_s, u"idle"_s)},
+	                           {u"messages"_s, newerTail},
+	                           {u"more_before"_s, true},
+	                           {u"total_messages"_s, 16},
+	                           {u"start_seq"_s, 12},
+	                           {u"last_compaction_seq"_s, 10}}}};
+	QVERIFY(await(f.controller.detach()));
+	QVERIFY(await(f.controller.attach(u"ses_1"_s)));
+	QVERIFY(f.controller.model().lastCompactionSeq().has_value());
+	QCOMPARE(*f.controller.model().lastCompactionSeq(), quint64(10));
+	for(int row = 0; row < contentRowCount(f.controller.model()); ++row)
+	{
+		QVERIFY(!roleOf(f.controller.model(), row, ConversationModel::StaleRole).toBool());
+	}
+
+	QVERIFY(await(f.controller.jumpToMessage(1)));
+	QVERIFY(f.controller.model().lastCompactionSeq().has_value());
+	QCOMPARE(*f.controller.model().lastCompactionSeq(), quint64(10));
+	for(int row = 0; row < contentRowCount(f.controller.model()); ++row)
+	{
+		QVERIFY(roleOf(f.controller.model(), row, ConversationModel::StaleRole).toBool());
+	}
 }
 
 QTEST_GUILESS_MAIN(TestSessionController)

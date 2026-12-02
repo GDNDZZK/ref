@@ -79,7 +79,7 @@ public:
 		SeqRole,          // 0-based absolute message sequence index in the session
 	};
 
-	static constexpr qsizetype DefaultWindowSize = 100;
+	static constexpr qsizetype DefaultWindowSize = 50;
 	static constexpr qsizetype UnlimitedPageSize = 100;
 	static constexpr qsizetype MaxServerPageSize = 1000;
 	static_assert(DefaultWindowSize <= MaxServerPageSize);
@@ -118,12 +118,14 @@ public:
 	// Replaces the whole history. The only operation that resets the model.
 	void reset(const QList<proto::Message>& messages,
 	           quint64 totalMessages = 0,
-	           quint64 startSeq = 0);
+	           quint64 startSeq = 0,
+	           std::optional<quint64> lastCompactionSeq = std::nullopt);
 	// Replaces the history of the same session: rows that stay as they are are left alone, the
 	// rest is removed and inserted, so a view can animate what changed.
 	void replaceHistory(const QList<proto::Message>& messages,
 	                    quint64 totalMessages = 0,
-	                    quint64 startSeq = 0);
+	                    quint64 startSeq = 0,
+	                    std::optional<quint64> lastCompactionSeq = std::nullopt);
 	// Prepends older messages at the front of the window and trims excess ended messages from the tail.
 	// Returns the IDs of any evicted tail messages.
 	QStringList prependPage(const QList<proto::Message>& older, quint64 startSeq);
@@ -147,6 +149,8 @@ public:
 	qsizetype messageCount() const { return m_messages.size(); }
 	bool containsSeq(quint64 seq) const { return seq >= m_loadedStart && seq < loadedEnd(); }
 	void noteExternalMessageAdded();
+	std::optional<quint64> lastCompactionSeq() const { return m_lastCompactionSeq; }
+	void noteExternalCompaction();
 	void noteExternalMessageRemoved();
 	void clampTotalToLoadedEnd();
 
@@ -253,6 +257,7 @@ private:
 	// Brings what depends on the whole list up to date: which messages are stale, the tail error.
 	void refreshDerivedState();
 	void refreshToolSummary();
+	std::optional<quint64> scanLastCompactionSeq() const;
 	void refreshContext();
 	void refreshTailError();
 	const Block& blockAt(qsizetype row) const;
@@ -276,6 +281,7 @@ private:
 	qsizetype m_windowSize = DefaultWindowSize;
 	quint64 m_loadedStart = 0;
 	quint64 m_totalMessages = 0;
+	std::optional<quint64> m_lastCompactionSeq = std::nullopt;
 };
 
 } // namespace refgui::session
