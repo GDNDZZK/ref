@@ -182,13 +182,14 @@ function tryUnfreezeScrubber(): void {
 }
 
 function finishTransition(serial: number): void {
+  const wasFrozen = serial === transitionSerial && anchorPending
   if (serial === transitionSerial) {
     anchorPending = false
     tryUnfreezeScrubber()
   }
   if (!isScrubberFrozen()) syncRenderedWindow()
   updatePosition()
-  if (!isScrubberFrozen()) {
+  if (wasFrozen && !isScrubberFrozen()) {
     loadOlderIfNear()
     loadNewerIfNear()
   }

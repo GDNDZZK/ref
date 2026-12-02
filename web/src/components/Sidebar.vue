@@ -13,9 +13,11 @@ import {
   creatorLabel,
   isWorkingSession,
   matchesQuery,
+  rootTaskOf,
   todoProgress,
 } from '../shell/sessionRow.ts'
 import type { SessionInfo } from '../proto/generated'
+import { assignRootColors } from '../theme/agentColor.ts'
 import { metrics } from '../theme/generated/theme.ts'
 import { useCommandsStore } from '../stores/commands.ts'
 import { useConnectionStore } from '../stores/connection.ts'
@@ -73,6 +75,19 @@ const sessionById = computed(() => {
   for (const info of workspace.live) map.set(info.id, info)
   return map
 })
+const rootColors = computed(() => {
+  const rootIds: string[] = []
+  for (const session of workspace.live) {
+    const root = rootTaskOf(workspace.live, session)
+    if (root) rootIds.push(root.id)
+  }
+  return assignRootColors(rootIds)
+})
+
+function rootTintOf(info: SessionInfo): string | undefined {
+  const root = rootTaskOf(workspace.live, info)
+  return root ? rootColors.value.get(root.id) : undefined
+}
 const hasActiveHistoryFilter = computed(
   () =>
     Boolean(workspace.historyCreator) ||
@@ -664,6 +679,7 @@ onBeforeUnmount(() => {
                   :info="info"
                   :current="info.id === workspace.focusedId"
                   :tile="workspace.mode === 'split' && workspace.tileIds.includes(info.id)"
+                  :root-tint="rootTintOf(info)"
                   :can-detach="workspace.mode === 'single' && info.id === workspace.currentId"
                   :reorderable="dragBounds(info.id) !== undefined"
                   :dragging="draggingId === info.id"

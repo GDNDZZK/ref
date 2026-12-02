@@ -10,6 +10,7 @@ import { useLayoutStore } from '../stores/layout.ts'
 import { useWorkspaceStore } from '../stores/workspace.ts'
 import { STORAGE_KEY } from '../settings/model.ts'
 import { metrics } from '../theme/generated/theme.ts'
+import { assignRootColors, ROOT_PALETTE } from '../theme/agentColor.ts'
 import Sidebar from './Sidebar.vue'
 
 let pinia = createPinia()
@@ -67,6 +68,48 @@ describe('Sidebar', () => {
     workspace.focusTile('s3')
     await nextTick()
     expect(marked(wrapper)).toEqual(['gamma'])
+  })
+  it('colors child tile-bars consistently with assignRootColors and leaves root tile-bars neutral in split view', async () => {
+    const { workspace, wrapper } = mountSidebar()
+    workspace.onFrame({
+      kind: 'sessions',
+      sessions: [
+        info({ id: 'fg', name: 'foreground', parent: null, attached: 1, created_at: 1 }),
+        info({ id: 'r1', name: 'root-one', parent: null, attached: 0, created_at: 2 }),
+        info({ id: 'c1a', name: 'child-1a', parent: 'r1', attached: 0, created_at: 3 }),
+        info({ id: 'c1b', name: 'child-1b', parent: 'c1a', attached: 0, created_at: 4 }),
+        info({ id: 'r2', name: 'root-two', parent: null, attached: 0, created_at: 5 }),
+        info({ id: 'c2', name: 'child-2', parent: 'r2', attached: 0, created_at: 6 }),
+      ],
+    })
+    workspace.currentId = 'fg'
+    workspace.mode = 'split'
+    await nextTick()
+
+    const rows = wrapper.findAll('.running .row')
+    expect(rows).toHaveLength(6)
+    expect(rows[0]!.find('.tile-bar').exists()).toBe(false)
+
+    const expected = assignRootColors(['r1', 'r2'])
+    const color1 = expected.get('r1')!
+    const color2 = expected.get('r2')!
+    expect(color1).not.toBe(color2)
+    expect(ROOT_PALETTE).toContain(color1)
+    expect(ROOT_PALETTE).toContain(color2)
+
+    const root1Bar = rows[1]!.get('.tile-bar')
+    const child1aBar = rows[2]!.get('.tile-bar')
+    const child1bBar = rows[3]!.get('.tile-bar')
+    const root2Bar = rows[4]!.get('.tile-bar')
+    const child2Bar = rows[5]!.get('.tile-bar')
+
+    expect(root1Bar.attributes('style')).toBeUndefined()
+    expect(root2Bar.attributes('style')).toBeUndefined()
+    expect(child1aBar.attributes('style')).toContain(color1)
+    expect(child1bBar.attributes('style')).toContain(color1)
+    expect(child2Bar.attributes('style')).toContain(color2)
+    expect(child1aBar.attributes('style')).toBe(child1bBar.attributes('style'))
+    expect(child1aBar.attributes('style')).not.toBe(child2Bar.attributes('style'))
   })
   it('detaches the active session when clicking the already-current row in single view', async () => {
     const { workspace, wrapper } = mountSidebar()

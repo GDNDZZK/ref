@@ -26,12 +26,13 @@ const props = withDefaults(
     info: SessionInfo
     current: boolean
     tile: boolean
+    rootTint?: string
     canDetach?: boolean
     reorderable?: boolean
     dragging?: boolean
     dragOffset?: number
   }>(),
-  { canDetach: false, reorderable: false, dragging: false, dragOffset: 0 },
+  { rootTint: undefined, canDetach: false, reorderable: false, dragging: false, dragOffset: 0 },
 )
 const emit = defineEmits<{
   open: []
@@ -297,7 +298,7 @@ onBeforeUnmount(() => {
     @pointerleave="onPointerLeave"
     @lostpointercapture="finishPointer"
   >
-    <span v-if="tile" class="tile-bar" />
+    <span v-if="tile" class="tile-bar" :style="rootTint ? { background: rootTint } : undefined" />
     <SessionDot class="state" :state="state" />
     <input
       v-if="editing"
@@ -419,7 +420,8 @@ onBeforeUnmount(() => {
   bottom: 8px;
   width: 2px;
   border-radius: 1px;
-  background: var(--accent);
+  background: var(--text-muted);
+  transition: background-color var(--motion-standard) var(--motion-ease);
 }
 
 .state {
