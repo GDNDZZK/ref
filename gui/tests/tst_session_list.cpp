@@ -196,7 +196,7 @@ void TstSessionList::filtersByCreatorModeAndKeywords()
 	QCOMPARE(model.count(), 6);
 	QCOMPARE(model.get(u"ses_root1"_s).value(u"parentId"_s).toString(), QString());
 	QCOMPARE(model.get(u"ses_c1a"_s).value(u"parentId"_s).toString(), u"ses_root1"_s);
-	QCOMPARE(model.get(u"ses_c1a"_s).value(u"creatorName"_s).toString(), u"Planner"_s);
+	QCOMPARE(model.get(u"ses_c1a"_s).value(u"creatorName"_s).toString(), u"Plan refactor"_s);
 
 	model.setCreatorFilter(SessionListModel::CreatorFilter::UserCreated);
 	QCOMPARE(ids(model), (QStringList{u"ses_root2"_s, u"ses_root1"_s}));
