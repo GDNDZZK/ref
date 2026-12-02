@@ -254,7 +254,7 @@ Column {
 	FormRow {
 		label: qsTr("Small model variant")
 		badge: "small_model#variant"
-		description: qsTr("Optional thinking effort / variant for title generation; leave empty to omit.")
+		description: qsTr("Optional thinking effort / variant for title generation.")
 		showDivider: true
 		showReset: { void section.editor.revision; return section.splitModelRef(section.strAt(["small_model"])).variant !== "" }
 		onResetClicked: section.setSmallModelVariant("")
@@ -264,11 +264,10 @@ Column {
 			objectName: "generalSmallModelVariantSelect"
 			width: parent.width
 			enabled: smallModelSelect.value.trim() !== ""
-			opacity: enabled ? 1.0 : Theme.disabledOpacity
 			editable: true
 			clearable: true
 			options: section.smallModelVariantOpts
-			placeholderText: qsTr("None (do not inherit)")
+			placeholderText: qsTr("None")
 			onActivated: val => section.setSmallModelVariant(val)
 		}
 	}

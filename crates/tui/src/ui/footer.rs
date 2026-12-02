@@ -102,6 +102,7 @@ pub fn draw_status(buf: &mut Buffer, area: Rect, cx: &StatusCtx<'_>) -> StatusRe
     }
     let mut left: Vec<Span<'static>> = vec![Span::raw(" ")];
     let mut pill_candidate: Option<(u16, u16)> = None;
+    let mut label_span_idx: Option<usize> = None;
     if !cx.connected {
         let label = if cx.refused {
             "● disconnected"
@@ -147,6 +148,7 @@ pub fn draw_status(buf: &mut Buffer, area: Rect, cx: &StatusCtx<'_>) -> StatusRe
         left.push(Span::styled(text::tilde(cx.cwd), theme::muted()));
         if let Some(v) = cx.view {
             left.push(Span::styled("  ", theme::muted()));
+            label_span_idx = Some(left.len());
             left.push(Span::styled(
                 crate::util::session_label(&v.info),
                 theme::text(),
@@ -210,7 +212,24 @@ pub fn draw_status(buf: &mut Buffer, area: Rect, cx: &StatusCtx<'_>) -> StatusRe
     }
     right.push(Span::styled("ctrl+p ", theme::text()));
     right.push(Span::styled("commands ", theme::muted()));
-    let rw = text::spans_width(&right) as u16;
+    let rw_usize = text::spans_width(&right);
+    if let Some(idx) = label_span_idx {
+        const FOOTER_MIN_GAP: usize = 2;
+        const MIN_FOOTER_LABEL_COLS: usize = 6;
+        let avail_left = (area.width as usize).saturating_sub(rw_usize + FOOTER_MIN_GAP);
+        let left_w = text::spans_width(&left);
+        if left_w > avail_left {
+            let overflow = left_w - avail_left;
+            let label_w = text::width(&left[idx].content);
+            let min_keep = MIN_FOOTER_LABEL_COLS.min(label_w);
+            let max_label = label_w.saturating_sub(overflow).max(min_keep);
+            if max_label < label_w {
+                left[idx] =
+                    Span::styled(text::truncate(&left[idx].content, max_label), theme::text());
+            }
+        }
+    }
+    let rw = rw_usize as u16;
     let (line, rx) = compose(left, right, area.width as usize);
     buf.set_line(area.x, area.y, &line, area.width);
     let filter_pill_rect = pill_candidate.and_then(|(x, w)| {
