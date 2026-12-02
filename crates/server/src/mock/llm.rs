@@ -137,7 +137,10 @@ async fn serve(mut stream: TcpStream, attempts: &Attempts) -> std::io::Result<()
     match analyze(&req.body, &req.session_id, attempt) {
         Task::Title(text) => {
             let words: Vec<&str> = text.split_whitespace().take(TITLE_WORDS).collect();
-            let round = Round::new().text(words.join(" "));
+            let round = Round::new().raw_tool(
+                crate::title::TITLE_TOOL_NAME,
+                json!({ "title": words.join(" ") }),
+            );
             stream_round(&mut stream, round, Pace::NORMAL, prompt_tokens).await
         }
         Task::Summary => {

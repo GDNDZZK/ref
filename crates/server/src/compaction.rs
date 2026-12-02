@@ -231,7 +231,7 @@ pub(crate) fn setup(prep: &Prep) -> Result<CompactionSetup, String> {
     } else {
         prep.agent.as_str()
     };
-    let (provider, model) = crate::models::resolve(cfg, &model_ref, opts_agent)?;
+    let (provider, model) = crate::models::resolve(cfg, &model_ref, Some(opts_agent))?;
     Ok(CompactionSetup {
         provider,
         model,

@@ -1243,6 +1243,10 @@ pub enum Request {
         session_id: String,
         name: String,
     },
+    SetTitle {
+        session_id: String,
+        title: String,
+    },
     /// Change the session's working directory (`/cd`). `path` is absolute or relative to the
     /// current one; `~` is expanded. Rejected while the session is busy. A reminder telling the
     /// model about the change is appended (no LLM turn). -> `{session: SessionInfo}`

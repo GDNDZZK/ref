@@ -179,7 +179,11 @@ pub async fn mock(handler: Handler) -> Mock {
                 }
                 let body: Value = serde_json::from_slice(&buf[header_end..]).unwrap_or(Value::Null);
                 let reply = if is_title(&body) {
-                    Reply::Text("Mock title".into())
+                    Reply::Tools(vec![tool(
+                        "call_title",
+                        ref_server::title::TITLE_TOOL_NAME,
+                        json!({"title": "Mock title"}),
+                    )])
                 } else {
                     let n = {
                         let mut b = bodies.lock().unwrap();

@@ -49,7 +49,7 @@ pub(crate) const NO_MODEL_CONFIGURED: &str =
 pub(crate) fn resolve(
     cfg: &Config,
     r: &ModelRef,
-    agent: &str,
+    agent: Option<&str>,
 ) -> Result<(Provider, Model), String> {
     if r.provider.is_empty() || r.model.is_empty() {
         return Err(NO_MODEL_CONFIGURED.into());
@@ -84,7 +84,7 @@ pub(crate) fn resolve(
         set_cache_key,
         chunk_timeout,
     };
-    let ag = cfg.agents.get(agent);
+    let ag = agent.and_then(|name| cfg.agents.get(name));
     let mut options = m.options.clone();
     if let Some(a) = ag {
         deep_merge(&mut options, &a.options);
@@ -194,5 +194,80 @@ mod tests {
             ApiKind::Anthropic
         );
         assert_eq!(host_of("https://api.openai.com/v1"), "api.openai.com");
+    }
+
+    #[test]
+    fn resolve_without_agent_skips_agent_options_and_sampling() {
+        use ref_config::{AgentConfig, ModelConfig, ProviderConfig};
+        use std::collections::BTreeMap;
+
+        let mut variants = BTreeMap::new();
+        variants.insert(
+            "low".into(),
+            json!({"reasoningEffort": "low"})
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+        let mut model_opts = Map::new();
+        model_opts.insert("store".into(), json!(false));
+
+        let mut models = BTreeMap::new();
+        models.insert(
+            "m".into(),
+            ModelConfig {
+                key: "m".into(),
+                id: "m".into(),
+                name: "M".into(),
+                temperature: Some(0.2),
+                top_p: Some(0.8),
+                options: model_opts,
+                variants,
+                ..Default::default()
+            },
+        );
+
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "p".into(),
+            ProviderConfig {
+                id: "p".into(),
+                name: "P".into(),
+                models,
+                ..Default::default()
+            },
+        );
+        cfg.agents.insert(
+            "build".into(),
+            AgentConfig {
+                name: "build".into(),
+                temperature: Some(0.7),
+                top_p: Some(0.95),
+                options: json!({"reasoningEffort": "high", "agentOnly": true})
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+                ..Default::default()
+            },
+        );
+
+        let plain = ModelRef::parse("p/m").unwrap();
+        let (_, m_none) = resolve(&cfg, &plain, None).unwrap();
+        assert_eq!(m_none.temperature, Some(0.2));
+        assert_eq!(m_none.top_p, Some(0.8));
+        assert_eq!(m_none.options.get("store"), Some(&json!(false)));
+        assert!(!m_none.options.contains_key("reasoningEffort"));
+        assert!(!m_none.options.contains_key("agentOnly"));
+
+        let with_var = ModelRef::parse("p/m#low").unwrap();
+        let (_, m_var) = resolve(&cfg, &with_var, None).unwrap();
+        assert_eq!(m_var.options.get("reasoningEffort"), Some(&json!("low")));
+        assert!(!m_var.options.contains_key("agentOnly"));
+
+        let (_, m_agent) = resolve(&cfg, &plain, Some("build")).unwrap();
+        assert_eq!(m_agent.temperature, Some(0.7));
+        assert_eq!(m_agent.top_p, Some(0.95));
+        assert_eq!(m_agent.options.get("reasoningEffort"), Some(&json!("high")));
+        assert_eq!(m_agent.options.get("agentOnly"), Some(&json!(true)));
     }
 }

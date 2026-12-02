@@ -951,6 +951,9 @@ fn peer_body(m: &Message) -> String {
     lines.join("\n")
 }
 
+/// Alias for `/peers-name` accepted by [`user_command`].
+pub(crate) const PEER_COMMAND_NAME_ALIAS: &str = "peername";
+
 pub fn user_command(
     hub: &Arc<Hub>,
     s: &Arc<Session>,
@@ -959,7 +962,7 @@ pub fn user_command(
 ) -> Result<String, String> {
     match command {
         PEER_COMMAND_PEERS | "list-agents" => Ok(cmd_peers(hub, s)),
-        PEER_COMMAND_NAME => cmd_name(hub, s, args),
+        PEER_COMMAND_NAME | PEER_COMMAND_NAME_ALIAS => cmd_name(hub, s, args),
         PEER_COMMAND_INBOX => Ok(cmd_inbox(s)),
         PEER_COMMAND_OUTBOX => Ok(cmd_outbox(hub, s)),
         other => Err(format!("Unknown peer command /{other}")),

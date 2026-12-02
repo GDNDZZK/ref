@@ -36,16 +36,18 @@ impl Pace {
 #[derive(Debug, Clone)]
 pub(super) struct ToolCall {
     pub(super) name: &'static str,
-    pub(super) purpose: String,
+    pub(super) purpose: Option<String>,
     /// Arguments without `purpose`.
     pub(super) input: Value,
 }
 
 impl ToolCall {
-    /// The raw argument JSON as a model would stream it: `purpose` comes first.
+    /// The raw argument JSON as a model would stream it: `purpose` comes first when set.
     pub(super) fn raw_arguments(&self) -> String {
         let mut args = Map::new();
-        args.insert(PURPOSE_KEY.into(), json!(self.purpose));
+        if let Some(purpose) = &self.purpose {
+            args.insert(PURPOSE_KEY.into(), json!(purpose));
+        }
         if let Value::Object(input) = &self.input {
             args.extend(input.clone());
         }
@@ -97,7 +99,16 @@ impl Round {
     pub(super) fn tool(mut self, name: &'static str, purpose: &str, input: Value) -> Round {
         self.steps.push(Step::Tool(ToolCall {
             name,
-            purpose: purpose.into(),
+            purpose: Some(purpose.into()),
+            input,
+        }));
+        self
+    }
+
+    pub(super) fn raw_tool(mut self, name: &'static str, input: Value) -> Round {
+        self.steps.push(Step::Tool(ToolCall {
+            name,
+            purpose: None,
             input,
         }));
         self

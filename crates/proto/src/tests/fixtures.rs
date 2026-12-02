@@ -600,6 +600,16 @@ fn requests() -> Samples<ClientFrame> {
                 },
             ),
         ),
+        (
+            "set_title",
+            frame(
+                60,
+                Request::SetTitle {
+                    session_id: sid(),
+                    title: "Fix the failing parser test".into(),
+                },
+            ),
+        ),
     ]
 }
 

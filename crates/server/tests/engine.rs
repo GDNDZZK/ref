@@ -2897,3 +2897,500 @@ async fn compaction_retry_now_and_failure_emit_done() {
         SessionEvent::Error { text } if text.contains("Compaction failed:") && text.contains("fatal compaction error")
     )));
 }
+
+#[tokio::test]
+async fn set_title_normalizes_persists_allows_duplicates_and_rejects_empty() {
+    let (_m, hub, work, s1) =
+        run_turn(Arc::new(|_, _| Reply::Text("ok".into())), "set-title").await;
+    let s2 = session(&hub, &work, "second", BUILD).await;
+    let conn = attached_conn(&hub, &s1).await;
+    prompt(&hub, &s1, "hello");
+    wait_idle(&s1).await;
+    wait_session(&s1, "initial title", |s| s.info().title == "Mock title").await;
+    let _ = events(&conn);
+
+    let res = call(
+        &hub,
+        &conn,
+        Request::SetTitle {
+            session_id: s1.id.clone(),
+            title: "  Fix\n\n  parser\tbug  ".into(),
+        },
+    )
+    .await;
+    assert_eq!(res["session"]["title"], "Fix parser bug");
+    assert_eq!(s1.info().title, "Fix parser bug");
+    assert!(s1.lock().title_manual);
+    assert!(s1.lock().title_started);
+    assert!(events(&conn).iter().any(|e| matches!(
+        e,
+        SessionEvent::Info { info } if info.title == "Fix parser bug"
+    )));
+    let loaded = hub.store.load(&s1.id).unwrap();
+    assert_eq!(loaded.info.title, "Fix parser bug");
+
+    let res2 = call(
+        &hub,
+        &conn,
+        Request::SetTitle {
+            session_id: s2.id.clone(),
+            title: "Fix parser bug".into(),
+        },
+    )
+    .await;
+    assert_eq!(res2["session"]["title"], "Fix parser bug");
+    assert_eq!(s2.info().title, "Fix parser bug");
+
+    let err = ref_server::api::handle(
+        &hub,
+        &conn,
+        Request::SetTitle {
+            session_id: s1.id.clone(),
+            title: "  \n\t ".into(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.message, "Title cannot be empty.");
+    assert_eq!(s1.info().title, "Fix parser bug");
+}
+
+#[tokio::test]
+async fn set_title_prevents_maybe_title_and_inflight_generation_overwrite() {
+    let (_m, hub, _, s_before) = run_turn(
+        Arc::new(|_, _| Reply::Text("ok".into())),
+        "set-title-before",
+    )
+    .await;
+    let conn = hello_conn(&hub);
+    call(
+        &hub,
+        &conn,
+        Request::SetTitle {
+            session_id: s_before.id.clone(),
+            title: "Manual before prompt".into(),
+        },
+    )
+    .await;
+    prompt(&hub, &s_before, "First user prompt");
+    wait_idle(&s_before).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(s_before.info().title, "Manual before prompt");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let title_started = Arc::new(tokio::sync::Notify::new());
+    let title_release = Arc::new(tokio::sync::Notify::new());
+    let title_done = Arc::new(tokio::sync::Notify::new());
+    let ts2 = title_started.clone();
+    let tr2 = title_release.clone();
+    let td2 = title_done.clone();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let ts = ts2.clone();
+            let tr = tr2.clone();
+            let td = td2.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 8192];
+                let header_end = loop {
+                    let Ok(n) = sock.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break p + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_lowercase();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        l.strip_prefix("content-length:")
+                            .map(|v| v.trim().parse().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + len {
+                    let Ok(n) = sock.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let body = String::from_utf8_lossy(&buf[header_end..]);
+                let is_title = body.contains(ref_server::title::TITLE_PROMPT);
+                let sse = if is_title {
+                    ts.notify_one();
+                    tr.notified().await;
+                    let args = json!({"title": "Generated title"}).to_string();
+                    format!(
+                        "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                        json!({"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}),
+                        json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_title","type":"function","function":{"name":ref_server::title::TITLE_TOOL_NAME,"arguments":""}}]},"finish_reason":null}]}),
+                        json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":args}}]},"finish_reason":null}]}),
+                        json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]})
+                    )
+                } else {
+                    format!(
+                        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                        json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}),
+                        json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{sse}"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+                if is_title {
+                    td.notify_one();
+                }
+            });
+        }
+    });
+
+    let (hub, work) = common::hub(config(&url), "set-title-race");
+    let s_race = session(&hub, &work, MAIN_SESSION, BUILD).await;
+    let conn = hello_conn(&hub);
+    prompt(&hub, &s_race, "trigger title generation");
+    title_started.notified().await;
+    call(
+        &hub,
+        &conn,
+        Request::SetTitle {
+            session_id: s_race.id.clone(),
+            title: "Manual during race".into(),
+        },
+    )
+    .await;
+    title_release.notify_one();
+    title_done.notified().await;
+    wait_idle(&s_race).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(s_race.info().title, "Manual during race");
+    assert_eq!(
+        hub.store.load(&s_race.id).unwrap().info.title,
+        "Manual during race"
+    );
+}
+
+#[tokio::test]
+async fn peer_command_accepts_peername_alias() {
+    let (_m, hub, _, s) = run_turn(Arc::new(|_, _| Reply::Text("ok".into())), "peername").await;
+    let conn = hello_conn(&hub);
+    let cur = call(
+        &hub,
+        &conn,
+        Request::PeerCommand {
+            session_id: s.id.clone(),
+            command: "peername".into(),
+            args: String::new(),
+        },
+    )
+    .await;
+    assert_eq!(cur["text"], format!("Current name: \"{MAIN_SESSION}\""));
+
+    let renamed = call(
+        &hub,
+        &conn,
+        Request::PeerCommand {
+            session_id: s.id.clone(),
+            command: "peername".into(),
+            args: "alpha-peer".into(),
+        },
+    )
+    .await;
+    assert_eq!(renamed["text"], "Renamed to \"alpha-peer\".");
+    assert_eq!(s.info().name, "alpha-peer");
+
+    let renamed2 = call(
+        &hub,
+        &conn,
+        Request::PeerCommand {
+            session_id: s.id.clone(),
+            command: ref_proto::PEER_COMMAND_NAME.into(),
+            args: "beta-peer".into(),
+        },
+    )
+    .await;
+    assert_eq!(renamed2["text"], "Renamed to \"beta-peer\".");
+    assert_eq!(s.info().name, "beta-peer");
+}
+
+async fn spawn_title_capture_server(
+    title_sse: String,
+) -> (
+    String,
+    Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    Arc<tokio::sync::Notify>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let requests: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Arc::default();
+    let title_done = Arc::new(tokio::sync::Notify::new());
+    let reqs2 = requests.clone();
+    let td2 = title_done.clone();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let reqs = reqs2.clone();
+            let td = td2.clone();
+            let title_sse = title_sse.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 8192];
+                let header_end = loop {
+                    let Ok(n) = sock.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break p + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_lowercase();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        l.strip_prefix("content-length:")
+                            .map(|v| v.trim().parse().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + len {
+                    let Ok(n) = sock.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let body: serde_json::Value =
+                    serde_json::from_slice(&buf[header_end..header_end + len]).unwrap();
+                let is_title = body.to_string().contains(ref_server::title::TITLE_PROMPT);
+                reqs.lock().unwrap().push(body);
+                let sse = if is_title {
+                    title_sse
+                } else {
+                    format!(
+                        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                        json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}),
+                        json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{sse}"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+                if is_title {
+                    td.notify_one();
+                }
+            });
+        }
+    });
+    (url, requests, title_done)
+}
+
+fn title_tool_sse(chatter: Option<&str>, title: &str) -> String {
+    let mut chunks =
+        vec![json!({"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]})];
+    if let Some(text) = chatter {
+        chunks.push(json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]}));
+    }
+    let args = json!({"title": title}).to_string();
+    chunks.push(json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_title","type":"function","function":{"name":ref_server::title::TITLE_TOOL_NAME,"arguments":""}}]},"finish_reason":null}]}));
+    chunks.push(json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":args}}]},"finish_reason":null}]}));
+    chunks.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}));
+    let mut sse = String::new();
+    for c in chunks {
+        sse.push_str(&format!("data: {c}\n\n"));
+    }
+    sse.push_str("data: [DONE]\n\n");
+    sse
+}
+
+#[tokio::test]
+async fn title_generation_uses_set_title_tool_and_ignores_plain_text_chatter() {
+    // 1. Model outputs chatter + set_title tool call -> tool title wins and request carries tool def.
+    let (url1, reqs1, done1) = spawn_title_capture_server(title_tool_sse(
+        Some("好的，我现在帮你起标题："),
+        "Tool submitted title",
+    ))
+    .await;
+    let (hub1, work1) = hub(config(&url1), "title-tool-ok");
+    let s1 = session(&hub1, &work1, MAIN_SESSION, BUILD).await;
+    prompt(&hub1, &s1, "First line of prompt\nsecond line");
+    done1.notified().await;
+    wait_idle(&s1).await;
+    wait_session(&s1, "tool title", |s| {
+        s.info().title == "Tool submitted title"
+    })
+    .await;
+
+    let captured1 = reqs1.lock().unwrap().clone();
+    let title_req = captured1
+        .iter()
+        .find(|b| b.to_string().contains(ref_server::title::TITLE_PROMPT))
+        .expect("title request recorded");
+    let tools = title_req["tools"].as_array().expect("title tools");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(
+        tools[0]["function"]["name"],
+        ref_server::title::TITLE_TOOL_NAME
+    );
+    assert_eq!(
+        tools[0]["function"]["parameters"]["required"],
+        json!(["title"])
+    );
+    assert_eq!(
+        tools[0]["function"]["parameters"]["additionalProperties"],
+        json!(false)
+    );
+
+    // 2. Model replies with plain-text chatter only -> original truncated prompt title is kept.
+    let chatter_only_sse = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"好的，我现在帮你排查"},"finish_reason":null}]}),
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})
+    );
+    let (url2, _reqs2, done2) = spawn_title_capture_server(chatter_only_sse).await;
+    let (hub2, work2) = hub(config(&url2), "title-text-ignored");
+    let s2 = session(&hub2, &work2, MAIN_SESSION, BUILD).await;
+    prompt(&hub2, &s2, "Keep this initial title\nmore details");
+    done2.notified().await;
+    wait_idle(&s2).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(s2.info().title, "Keep this initial title");
+}
+
+#[tokio::test]
+async fn title_generation_skips_session_variant_and_agent_options_and_respects_small_model() {
+    fn build_cfg(url: &str, small_model: Option<&str>) -> ref_config::Config {
+        let mut cfg = config(url);
+        let mut variants = std::collections::BTreeMap::new();
+        variants.insert(
+            "low".into(),
+            json!({"reasoningEffort": "low"})
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+        variants.insert(
+            "high".into(),
+            json!({"reasoningEffort": "high"})
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+        if let Some(p) = cfg.providers.get_mut("mock") {
+            p.models.get_mut("m").unwrap().variants = variants.clone();
+            p.models.insert(
+                "small".into(),
+                ref_config::ModelConfig {
+                    key: "small".into(),
+                    id: "small".into(),
+                    name: "Small".into(),
+                    context: MOCK_CONTEXT,
+                    variants,
+                    ..Default::default()
+                },
+            );
+        }
+        cfg.model = ref_proto::ModelRef::parse("mock/m#high");
+        cfg.small_model = small_model.and_then(ref_proto::ModelRef::parse);
+        let build = cfg.agents.get_mut(BUILD).unwrap();
+        build.temperature = Some(0.7);
+        build.top_p = Some(0.95);
+        build.options = json!({"reasoningEffort": "high", "agentCustom": "secret"})
+            .as_object()
+            .cloned()
+            .unwrap();
+        cfg
+    }
+
+    // Case 1: no small_model -> falls back to session model without variant or agent options.
+    let (url1, reqs1, done1) =
+        spawn_title_capture_server(title_tool_sse(None, "Fallback title")).await;
+    let (hub1, work1) = hub(build_cfg(&url1, None), "title-no-small");
+    let s1 = session(&hub1, &work1, MAIN_SESSION, BUILD).await;
+    prompt(&hub1, &s1, "hello");
+    done1.notified().await;
+    wait_idle(&s1).await;
+
+    let captured1 = reqs1.lock().unwrap().clone();
+    let main1 = captured1
+        .iter()
+        .find(|b| !b.to_string().contains(ref_server::title::TITLE_PROMPT))
+        .expect("main turn request");
+    assert_eq!(main1["model"], "m");
+    assert_eq!(main1["reasoning_effort"], "high");
+    assert_eq!(main1["agentCustom"], "secret");
+    assert!(main1.get("temperature").is_some());
+    assert!(main1.get("top_p").is_some());
+
+    let title1 = captured1
+        .iter()
+        .find(|b| b.to_string().contains(ref_server::title::TITLE_PROMPT))
+        .expect("title request");
+    assert_eq!(title1["model"], "m");
+    assert!(title1.get("reasoning_effort").is_none(), "{title1}");
+    assert!(title1.get("agentCustom").is_none(), "{title1}");
+    assert!(title1.get("temperature").is_none(), "{title1}");
+    assert!(title1.get("top_p").is_none(), "{title1}");
+
+    // Case 2: small_model without #variant -> uses small model without reasoning_effort or agent options.
+    let (url2, reqs2, done2) =
+        spawn_title_capture_server(title_tool_sse(None, "Small plain title")).await;
+    let (hub2, work2) = hub(build_cfg(&url2, Some("mock/small")), "title-small-plain");
+    let s2 = session(&hub2, &work2, MAIN_SESSION, BUILD).await;
+    prompt(&hub2, &s2, "hello");
+    done2.notified().await;
+    wait_idle(&s2).await;
+
+    let captured2 = reqs2.lock().unwrap().clone();
+    let title2 = captured2
+        .iter()
+        .find(|b| b.to_string().contains(ref_server::title::TITLE_PROMPT))
+        .expect("title request");
+    assert_eq!(title2["model"], "small");
+    assert!(title2.get("reasoning_effort").is_none(), "{title2}");
+    assert!(title2.get("agentCustom").is_none(), "{title2}");
+    assert!(title2.get("temperature").is_none(), "{title2}");
+    assert!(title2.get("top_p").is_none(), "{title2}");
+
+    // Case 3: small_model with #low -> carries low variant reasoning_effort, still no agent options.
+    let (url3, reqs3, done3) =
+        spawn_title_capture_server(title_tool_sse(None, "Small low title")).await;
+    let (hub3, work3) = hub(build_cfg(&url3, Some("mock/small#low")), "title-small-low");
+    let s3 = session(&hub3, &work3, MAIN_SESSION, BUILD).await;
+    prompt(&hub3, &s3, "hello");
+    done3.notified().await;
+    wait_idle(&s3).await;
+
+    let captured3 = reqs3.lock().unwrap().clone();
+    let title3 = captured3
+        .iter()
+        .find(|b| b.to_string().contains(ref_server::title::TITLE_PROMPT))
+        .expect("title request");
+    assert_eq!(title3["model"], "small");
+    assert_eq!(title3["reasoning_effort"], "low");
+    assert!(title3.get("agentCustom").is_none(), "{title3}");
+    assert!(title3.get("temperature").is_none(), "{title3}");
+    assert!(title3.get("top_p").is_none(), "{title3}");
+}

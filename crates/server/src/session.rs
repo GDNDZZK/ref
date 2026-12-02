@@ -68,6 +68,7 @@ pub struct SessionState {
     /// Abort requested by a user (do not auto-start a new run for queued messages).
     pub user_aborted: bool,
     pub title_started: bool,
+    pub title_manual: bool,
     pub closed: bool,
     /// The agent switch the model was or will be told about (see `agent_switch`).
     pub agent_switch: Option<crate::agent_switch::AgentSwitch>,
@@ -98,6 +99,7 @@ impl Session {
             state: Mutex::new(SessionState {
                 date: crate::util::fmt_date(ref_proto::now_ms()),
                 title_started: !info.title.is_empty(),
+                title_manual: false,
                 info,
                 messages,
                 queue: VecDeque::new(),

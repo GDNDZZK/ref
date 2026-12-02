@@ -649,7 +649,7 @@ pub(crate) async fn prepare(
         }
         parts
     };
-    let (provider, model) = crate::models::resolve(&cfg, &model_ref, &agent)?;
+    let (provider, model) = crate::models::resolve(&cfg, &model_ref, Some(&agent))?;
     Ok(Prep {
         cfg,
         provider,

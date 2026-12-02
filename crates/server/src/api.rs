@@ -360,6 +360,19 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             crate::ops::persist(hub, &s);
             Ok(json!({ "session": s.info() }))
         }
+        Request::SetTitle { session_id, title } => {
+            let s = live(hub, &session_id)?;
+            let title = crate::title::normalize_manual_title(&title)?;
+            {
+                let mut st = s.lock();
+                st.info.title = title;
+                st.title_started = true;
+                st.title_manual = true;
+                hub.emit_info(&st);
+            }
+            crate::ops::persist(hub, &s);
+            Ok(json!({ "session": s.info() }))
+        }
         Request::SetPinned { session_id, pinned } => {
             let pinned_at = pinned.then(ref_proto::now_ms);
             if let Some(s) = hub.session(&session_id) {
