@@ -27,6 +27,7 @@ pub mod cmd {
     pub const CLOSE: &str = "close";
     pub const CLOSE_SESSION: &str = "close-session";
     pub const PEERS: &str = "peers";
+    pub const PEERNAME: &str = "peername";
     pub const PEERS_NAME: &str = "peers-name";
     pub const PEERS_INBOX: &str = "peers-inbox";
     pub const PEERS_OUTBOX: &str = "peers-outbox";
@@ -49,6 +50,33 @@ pub mod cmd {
     pub const WINDOW: &str = "window";
     pub const PIN: &str = "pin";
     pub const JUMP: &str = "jump";
+}
+
+fn cwd_basename(cwd: &str) -> Option<&str> {
+    let trimmed = cwd.trim().trim_end_matches(['/', '\\']);
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    if base.is_empty() || (base.len() == 2 && base.as_bytes()[1] == b':') {
+        None
+    } else {
+        Some(base)
+    }
+}
+
+/// Unified user-facing title for a session across the TUI (no subtitle):
+/// `one_line(&title)` -> trimmed `name` -> `cwd` basename -> `id`.
+pub fn session_label(info: &SessionInfo) -> String {
+    let title = crate::text::one_line(&info.title);
+    if !title.is_empty() {
+        return title;
+    }
+    let name = info.name.trim();
+    if !name.is_empty() {
+        return name.to_string();
+    }
+    if let Some(base) = cwd_basename(&info.cwd) {
+        return base.to_string();
+    }
+    info.id.clone()
 }
 
 /// Session info for a session the client has not heard about yet.
@@ -173,6 +201,29 @@ fn partial_purpose(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_label_fallback_chain() {
+        let mut s = placeholder_info("ses_123", "/home/alice/my-repo/");
+        s.title = "  Fix\n  the   parser  ".into();
+        s.name = "ref-a1b2".into();
+        assert_eq!(session_label(&s), "Fix the parser");
+
+        s.title = "   \t\n ".into();
+        assert_eq!(session_label(&s), "ref-a1b2");
+
+        s.name = "  ".into();
+        assert_eq!(session_label(&s), "my-repo");
+
+        s.cwd = r"C:\Users\alice\win-proj\".into();
+        assert_eq!(session_label(&s), "win-proj");
+
+        s.cwd = "/".into();
+        assert_eq!(session_label(&s), "ses_123");
+
+        s.cwd = r"C:\".into();
+        assert_eq!(session_label(&s), "ses_123");
+    }
 
     #[test]
     fn purpose_extraction() {

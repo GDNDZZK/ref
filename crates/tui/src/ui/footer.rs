@@ -147,7 +147,10 @@ pub fn draw_status(buf: &mut Buffer, area: Rect, cx: &StatusCtx<'_>) -> StatusRe
         left.push(Span::styled(text::tilde(cx.cwd), theme::muted()));
         if let Some(v) = cx.view {
             left.push(Span::styled("  ", theme::muted()));
-            left.push(Span::styled(v.info.name.clone(), theme::text()));
+            left.push(Span::styled(
+                crate::util::session_label(&v.info),
+                theme::text(),
+            ));
             let now = ref_proto::now_ms();
             let (s, c) = status_label(v, cx.tick, now);
             if !s.is_empty() {

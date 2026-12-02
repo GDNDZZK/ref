@@ -390,8 +390,8 @@ pub const COMMANDS: &[Cmd] = &[
         requires_args: false,
     },
     Cmd {
-        name: cmd::PEERS_NAME,
-        aliases: &[],
+        name: cmd::PEERNAME,
+        aliases: &[cmd::PEERS_NAME],
         desc: "Show or set this session's peer name",
         key: "",
         requires_args: false,
@@ -682,7 +682,6 @@ const TYPO_LONG_WORD_CHARS: usize = 4;
 const TYPO_MAX_DIST_SHORT: usize = 1;
 const TYPO_MAX_DIST_LONG: usize = 2;
 const TOAST_ERROR_MAX_CHARS: usize = 200;
-const SESSION_DESC_MAX_CHARS: usize = 40;
 const TITLE_MAX_CHARS: usize = 80;
 /// Extra score of a canonical command name over its aliases.
 const CANONICAL_NAME_SCORE_BONUS: i64 = 5;
@@ -1038,7 +1037,7 @@ impl App {
         self.is_background_view(sid).then(|| {
             self.views
                 .get(sid)
-                .map(|v| v.info.name.clone())
+                .map(|v| crate::util::session_label(&v.info))
                 .unwrap_or_default()
         })
     }
@@ -1613,9 +1612,13 @@ impl App {
                 if result.get("session").is_some() {
                     match session_info_of(&result) {
                         Ok(info) => {
+                            if let Some(s) = self.live.iter_mut().find(|s| s.id == info.id) {
+                                *s = info.clone();
+                            }
                             if let Some(v) = self.views.get_mut(&info.id) {
                                 v.set_info(info);
                             }
+                            self.refresh_session_dialog();
                         }
                         Err(e) => {
                             self.toasts
@@ -1647,11 +1650,7 @@ impl App {
             Pending::SetPinned => match session_info_of(&result) {
                 Ok(info) => {
                     let pinned = info.pinned_at.is_some();
-                    let label = if info.name.is_empty() {
-                        info.id.clone()
-                    } else {
-                        info.name.clone()
-                    };
+                    let label = crate::util::session_label(&info);
                     if let Some(v) = self.views.get_mut(&info.id) {
                         v.set_info(info.clone());
                     }
@@ -2104,7 +2103,7 @@ impl App {
         if let SessionEvent::Error { text } = &ev
             && in_background
         {
-            let name = v.info.name.clone();
+            let name = crate::util::session_label(&v.info);
             self.toasts.error(text::truncate(
                 &format!("{name}: {}", text::one_line(text)),
                 TOAST_ERROR_MAX_CHARS,
@@ -2971,7 +2970,7 @@ impl App {
         // Field-level helpers keep `self.dialog` mutably borrowed alongside.
         let models = config_models(&self.config);
         let agents = config_agents(&self.config);
-        let creator_of = |parent: Option<&str>| -> Option<(String, String, String)> {
+        let creator_of = |parent: Option<&str>| -> Option<(String, String, String, String)> {
             let pid = parent.filter(|p| !p.is_empty())?;
             let info = self
                 .live
@@ -2979,13 +2978,12 @@ impl App {
                 .chain(self.history_list.iter())
                 .chain(extra_history_owned.iter())
                 .find(|x| x.id == pid);
-            let name = info
-                .map(|x| x.name.as_str())
-                .filter(|n| !n.is_empty())
-                .unwrap_or(pid)
-                .to_string();
+            let label = info
+                .map(crate::util::session_label)
+                .unwrap_or_else(|| pid.to_string());
+            let name = info.map(|x| x.name.clone()).unwrap_or_default();
             let title = info.map(|x| text::one_line(&x.title)).unwrap_or_default();
-            Some((pid.to_string(), name, title))
+            Some((pid.to_string(), label, name, title))
         };
         let mut items = Vec::new();
         let mut live: Vec<&SessionInfo> = self.live.iter().filter(|s| s.live).collect();
@@ -3011,18 +3009,21 @@ impl App {
             let desc = if current && close_only {
                 "(current)".to_string()
             } else {
-                text::truncate(&text::one_line(&s.title), SESSION_DESC_MAX_CHARS)
+                String::new()
             };
             let creator_info = creator_of(s.parent.as_deref());
             let keywords = match &creator_info {
-                Some((pid, cname, ctitle)) => {
-                    format!("{} {} {} {} {}", s.id, s.cwd, pid, cname, ctitle)
+                Some((pid, _, cname, ctitle)) => {
+                    format!(
+                        "{} {} {} {} {} {} {}",
+                        s.id, s.name, s.title, s.cwd, pid, cname, ctitle
+                    )
                 }
-                None => format!("{} {}", s.id, s.cwd),
+                None => format!("{} {} {} {}", s.id, s.name, s.title, s.cwd),
             };
             items.push(Item {
                 key: live_key(&s.id),
-                title: s.name.clone(),
+                title: crate::util::session_label(s),
                 desc,
                 right: format!("{} · {} · {}", s.agent, model, text::tilde(&s.cwd)),
                 section: "Live".into(),
@@ -3044,7 +3045,7 @@ impl App {
                 )),
                 spinner: !s.status.is_idle() && !current,
                 keywords,
-                creator: creator_info.map(|(pid, cname, _)| (pid, cname)),
+                creator: creator_info.map(|(pid, clabel, _, _)| (pid, clabel)),
                 pinned: s.pinned_at.is_some(),
             });
         }
@@ -3065,22 +3066,21 @@ impl App {
             )
         });
         for s in history {
-            let title = if s.title.trim().is_empty() {
-                s.name.clone()
-            } else {
-                text::one_line(&s.title)
-            };
+            let title = crate::util::session_label(s);
             let creator_info = creator_of(s.parent.as_deref());
             let keywords = match &creator_info {
-                Some((pid, cname, ctitle)) => {
-                    format!("{} {} {} {} {}", s.id, s.cwd, pid, cname, ctitle)
+                Some((pid, _, cname, ctitle)) => {
+                    format!(
+                        "{} {} {} {} {} {} {}",
+                        s.id, s.name, s.title, s.cwd, pid, cname, ctitle
+                    )
                 }
-                None => format!("{} {}", s.id, s.cwd),
+                None => format!("{} {} {} {}", s.id, s.name, s.title, s.cwd),
             };
             items.push(Item {
                 key: format!("{HISTORY_KEY_PREFIX}{}", s.id),
                 title,
-                desc: s.name.clone(),
+                desc: String::new(),
                 right: format!(
                     "{} · {}",
                     text::tilde(&s.cwd),
@@ -3088,7 +3088,7 @@ impl App {
                 ),
                 section: "History".into(),
                 keywords,
-                creator: creator_info.map(|(pid, cname, _)| (pid, cname)),
+                creator: creator_info.map(|(pid, clabel, _, _)| (pid, clabel)),
                 pinned: s.pinned_at.is_some(),
                 ..Default::default()
             });
@@ -3427,7 +3427,7 @@ impl App {
         if let Some(arg) = d.asking_arg.clone() {
             let val = d.filter.text.trim().to_string();
             if arg.cmd_key == cmd::RENAME && val.is_empty() {
-                self.toasts.warn("Session name cannot be empty");
+                self.toasts.warn("Session title cannot be empty");
                 return;
             }
             self.dialog = None;
@@ -3476,10 +3476,10 @@ impl App {
                 return;
             }
             if let Some(c) = find_cmd(&key)
-                && matches!(c.name, cmd::RENAME | cmd::PEERS_NAME)
+                && matches!(c.name, cmd::RENAME | cmd::PEERNAME)
             {
                 let placeholder = if c.name == cmd::RENAME {
-                    "New session name…"
+                    "New session title…"
                 } else {
                     "Peer name (leave empty to view current)…"
                 };
@@ -3644,14 +3644,14 @@ impl App {
     pub fn session_name(&self, sid: &str) -> String {
         self.views
             .get(sid)
-            .map(|v| v.info.name.clone())
+            .map(|v| crate::util::session_label(&v.info))
             .filter(|n| !n.is_empty())
             .or_else(|| {
                 self.live
                     .iter()
                     .chain(self.history_list.iter())
                     .find(|s| s.id == sid)
-                    .map(|s| s.name.clone())
+                    .map(crate::util::session_label)
             })
             .unwrap_or_else(|| sid.to_string())
     }
@@ -3937,10 +3937,7 @@ impl App {
         }
         let label = self
             .cur()
-            .map(|v| {
-                let t = text::one_line(&v.info.title);
-                if t.is_empty() { v.info.name.clone() } else { t }
-            })
+            .map(|v| crate::util::session_label(&v.info))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "ref".into());
         format!("R|{}", text::truncate(&label, TITLE_MAX_CHARS))
@@ -3995,7 +3992,7 @@ impl App {
                 | cmd::COPY
                 | cmd::RETRY
                 | cmd::PEERS
-                | cmd::PEERS_NAME
+                | cmd::PEERNAME
                 | cmd::PEERS_INBOX
                 | cmd::PEERS_OUTBOX
         );
@@ -4087,9 +4084,9 @@ impl App {
                     }
                 } else if let Some(sid) = target_sid {
                     self.req(
-                        Request::Rename {
+                        Request::SetTitle {
                             session_id: sid,
-                            name: args.to_string(),
+                            title: args.to_string(),
                         },
                         Pending::Simple {
                             ok: format!("Renamed to \"{args}\""),
@@ -4121,18 +4118,18 @@ impl App {
                     self.pin_session_by_query(args, false);
                 }
             }
-            cmd::PEERS | cmd::PEERS_NAME | cmd::PEERS_INBOX | cmd::PEERS_OUTBOX => {
+            cmd::PEERS | cmd::PEERNAME | cmd::PEERS_INBOX | cmd::PEERS_OUTBOX => {
                 if let Some(sid) = target_sid {
-                    let title = match canonical {
-                        cmd::PEERS => "Peers",
-                        cmd::PEERS_NAME => "Peer name",
-                        cmd::PEERS_INBOX => "Peer inbox",
-                        _ => "Peer outbox",
+                    let (command, title) = match canonical {
+                        cmd::PEERS => (cmd::PEERS, "Peers"),
+                        cmd::PEERNAME => (cmd::PEERS_NAME, "Peer name"),
+                        cmd::PEERS_INBOX => (cmd::PEERS_INBOX, "Peer inbox"),
+                        _ => (cmd::PEERS_OUTBOX, "Peer outbox"),
                     };
                     self.req(
                         Request::PeerCommand {
                             session_id: sid,
-                            command: canonical.to_string(),
+                            command: command.to_string(),
                             args: args.to_string(),
                         },
                         Pending::Text {
@@ -6210,11 +6207,7 @@ impl App {
         }
         let mut scored = Vec::new();
         for (s, is_live) in all {
-            let label = if s.name.is_empty() {
-                s.id.clone()
-            } else {
-                s.name.clone()
-            };
+            let label = crate::util::session_label(s);
             let val_raw = if !s.name.is_empty() && name_counts.get(s.name.as_str()) == Some(&1) {
                 &s.name
             } else {
@@ -6230,13 +6223,10 @@ impl App {
             let s_all = text::fuzzy_score(&hay, q);
             if let Some(score) = s_name.max(s_all) {
                 let kind = if is_live { "live" } else { "history" };
-                let title = text::one_line(&s.title);
-                let desc = if title.is_empty() {
-                    kind.into()
-                } else {
-                    format!("{kind} · {title}")
-                };
-                scored.push((score + if is_live { 15 } else { 0 }, (val, label, desc)));
+                scored.push((
+                    score + if is_live { 15 } else { 0 },
+                    (val, label, kind.into()),
+                ));
             }
         }
         scored.sort_by_key(|x| std::cmp::Reverse(x.0));
@@ -6262,28 +6252,18 @@ impl App {
             if taken {
                 continue;
             }
-            let label = if s.name.is_empty() {
-                s.id.clone()
+            let label = crate::util::session_label(s);
+            let tok_raw = if s.name.is_empty() { &s.id } else { &s.name };
+            let tok = if tok_raw.contains(char::is_whitespace) {
+                format!("\"{tok_raw}\" ")
             } else {
-                s.name.clone()
-            };
-            let tok = if label.contains(char::is_whitespace) {
-                format!("\"{label}\" ")
-            } else {
-                format!("{label} ")
+                format!("{tok_raw} ")
             };
             let hay = format!("{} {} {}", s.name, s.id, s.title);
             let s_name = text::fuzzy_score(&label, q).map(|sc| sc + 20);
             let s_all = text::fuzzy_score(&hay, q);
             if let Some(score) = s_name.max(s_all) {
-                scored.push((
-                    score,
-                    (
-                        tok,
-                        label,
-                        format!("{} · {}", s.agent, text::one_line(&s.title)),
-                    ),
-                ));
+                scored.push((score, (tok, label, s.agent.clone())));
             }
         }
         scored.sort_by_key(|x| std::cmp::Reverse(x.0));
@@ -6912,12 +6892,7 @@ fn epilogue_text(info: &SessionInfo, resumable: bool) -> String {
         format!("  {muted}{label:<EPILOGUE_LABEL_WIDTH$}{reset}{bold}{value}{reset}")
     };
     if resumable {
-        let title = text::one_line(&info.title);
-        let session = match (title.is_empty(), info.name.is_empty()) {
-            (false, false) => format!("{title}{reset}{muted}  ({}){reset}", info.name),
-            (false, true) => title,
-            (true, _) => info.name.clone(),
-        };
+        let session = crate::util::session_label(info);
         out.push_str(&row("Session", &session));
         out.push('\n');
         out.push_str(&row("Continue", &format!("ref -s {}", info.id)));

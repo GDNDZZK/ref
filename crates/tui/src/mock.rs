@@ -1331,6 +1331,13 @@ impl Mock {
                 self.ok(request_id, json!({}));
                 self.broadcast_sessions();
             }
+            Request::SetTitle { session_id, title } => {
+                let Some(info) = self.update_info(&session_id, |i| i.title = title) else {
+                    self.err(request_id, "no such session");
+                    return;
+                };
+                self.reply_with_session(request_id, &session_id, info);
+            }
             Request::SetCwd { session_id, path } => {
                 let root = {
                     let w = self.world();
@@ -2929,6 +2936,10 @@ mod tests {
             Request::Rename {
                 session_id: "missing".into(),
                 name: "x".into(),
+            },
+            Request::SetTitle {
+                session_id: "missing".into(),
+                title: "x".into(),
             },
         ];
         for (idx, req) in reqs.into_iter().enumerate() {

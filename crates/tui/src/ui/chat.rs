@@ -968,7 +968,7 @@ fn draw_welcome(buf: &mut Buffer, area: Rect, view: &SessionView, loaded: bool) 
     } else {
         lines.push(Line::from(vec![
             Span::styled("session ", theme::muted()),
-            Span::styled(view.info.name.clone(), theme::text()),
+            Span::styled(crate::util::session_label(&view.info), theme::text()),
             Span::styled(
                 format!("  ·  {}", text::tilde(&view.info.cwd)),
                 theme::muted(),

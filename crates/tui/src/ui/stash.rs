@@ -618,11 +618,7 @@ impl StashDialog {
                     .iter()
                     .filter(|s| s.live && !g.members.iter().any(|m| m.session_id == s.id))
                     .map(|s| {
-                        let label = if s.title.trim().is_empty() {
-                            s.name.clone()
-                        } else {
-                            format!("{} · {}", s.name, text::one_line(&s.title))
-                        };
+                        let label = crate::util::session_label(s);
                         (s.id.clone(), label)
                     })
                     .collect();
@@ -1157,11 +1153,7 @@ impl StashDialog {
             } else {
                 fade(creator_tint)
             };
-            let title = if m.info.title.trim().is_empty() {
-                m.info.name.clone()
-            } else {
-                format!("{} · {}", m.info.name, text::one_line(&m.info.title))
-            };
+            let title = crate::util::session_label(&m.info);
             let left = vec![
                 Span::styled("▍", Style::new().fg(bar_fg).bg(rbg)),
                 Span::styled(format!(" {title}"), Style::new().fg(fg).bg(rbg)),

@@ -1164,7 +1164,7 @@ fn watch_key(app: &mut App, k: KeyEvent) {
                 let name = app
                     .views
                     .get(&f)
-                    .map(|v| v.info.name.clone())
+                    .map(|v| crate::util::session_label(&v.info))
                     .unwrap_or_default();
 
                 if confirm_or_arm(&mut app.esc_armed) {

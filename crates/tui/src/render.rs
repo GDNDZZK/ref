@@ -735,10 +735,11 @@ fn draw_sidebar(buf: &mut Buffer, r: Rect, app: &mut App, now: i64, tick: u64) {
 
 /// The session info block in its full and compact forms.
 fn session_info_rows(app: &App, v: &SessionView, w: usize) -> (Vec<SbRow>, Vec<SbRow>) {
-    let title = if v.info.title.trim().is_empty() {
+    let label = crate::util::session_label(&v.info);
+    let title = if label.is_empty() {
         "New session".to_string()
     } else {
-        text::one_line(&v.info.title)
+        label
     };
     let title_rows: Vec<SbRow> =
         text::wrap_spans(&[Span::styled(title.clone(), theme::bold(theme::TEXT))], w)
@@ -890,7 +891,7 @@ fn live_section(
             if s.pinned_at.is_some() {
                 left.push(Span::styled("✦ ", theme::fg(theme::ACCENT)));
             }
-            left.push(Span::styled(s.name.clone(), name_st));
+            left.push(Span::styled(crate::util::session_label(s), name_st));
             left.push(Span::styled(format!(" {fgbg}"), theme::fg(theme::DIM)));
             // Right-aligned: todo count, then the working time of the current run (same source
             // as the status line). `compose` truncates the name first, these stay whole.

@@ -474,6 +474,7 @@ fn split_view_snapshot() {
         let mut inf = info();
         inf.id = format!("ses_bg{i}");
         inf.name = n.to_string();
+        inf.title = String::new();
         inf.attached = 0;
         inf.status = if i == 0 {
             SessionStatus::Busy
@@ -803,7 +804,9 @@ async fn mock_session_picker_lists_live_and_history() {
     let (_, s) = render(&mut m.app, 120, 34);
     println!("--- sessions ---\n{s}");
     assert!(s.contains("Live") && s.contains("History"));
-    assert!(s.contains("worker-1") && s.contains(" bg ") && s.contains(" fg "));
+    assert!(
+        s.contains("Clean up lints across modules") && s.contains(" bg ") && s.contains(" fg ")
+    );
     press(&mut m.app, KeyCode::Esc);
 }
 
@@ -818,7 +821,12 @@ async fn mock_watch_mode_tiles_focus_and_back_to_chat() {
     let (_, s) = render(&mut m.app, 140, 36);
     println!("--- watch ---\n{s}");
     assert_eq!(m.app.mode, Mode::Watch);
-    assert!(s.contains("worker-1") && s.contains("reviewer") && s.contains("docs-写手"));
+    assert!(
+        s.contains("Clean up lints across modules")
+            && s.contains("Review the parser change")
+            && s.contains("Draft the design doc"),
+        "{s}"
+    );
 
     // The session that was foreground in this frontend stays foreground (hidden from tiles).
     let attached = |app: &App| app.live.iter().find(|i| i.id == sid).map(|i| i.attached);
@@ -856,7 +864,7 @@ async fn mock_watch_mode_tiles_focus_and_back_to_chat() {
     }
     let (_, s_perm) = render(&mut m.app, 140, 36);
     assert!(
-        s_perm.contains("Permission required · docs-写手"),
+        s_perm.contains("Permission required · Draft the design doc"),
         "{s_perm}"
     );
     m.answer_permission('d').await;
@@ -2180,6 +2188,7 @@ fn bg_session(id: &str, name: &str, status: SessionStatus, attached: u32) -> Ses
     let mut i = info();
     i.id = id.into();
     i.name = name.into();
+    i.title = String::new();
     i.status = status;
     i.attached = attached;
     i.created_at = 5;
@@ -2499,11 +2508,9 @@ fn leader_k_closes_current_and_focused_tile() {
     let mut app = test_app(false);
     lk(&mut app);
     assert!(app.pending.is_empty());
-    assert!(
-        app.hint
-            .as_ref()
-            .is_some_and(|h| h.0.contains("press ctrl+x k again to close \"ref-a1b2\""))
-    );
+    assert!(app.hint.as_ref().is_some_and(|h| {
+        h.0.contains("press ctrl+x k again to close \"Fix the parser\"")
+    }));
     lk(&mut app);
     assert!(
         app.pending
@@ -2842,7 +2849,7 @@ fn exit_screen_text() {
     assert_eq!(lines[1], "  █▄▄▀ █▀▀  █▀▀");
     assert_eq!(lines[2], "  █  █ █▄▄▄ █");
     assert_eq!(lines[3], "");
-    assert_eq!(lines[4], "  Session   Fix the parser  (ref-a1b2)");
+    assert_eq!(lines[4], "  Session   Fix the parser");
     assert_eq!(lines[5], "  Continue  ref -s ses_test");
     // Empty session: logo only, no resume line.
     let mut app = test_app(false);
@@ -4430,9 +4437,9 @@ fn live_row(rows: &[String], name: &str) -> String {
 fn sidebar_live_sessions_show_todo_count_and_busy_time() {
     let (_, rows) = live_sessions_sidebar(&mut live_sessions_app());
     assert!(
-        live_row(&rows, "ref-a1b2").ends_with("1/5"),
+        live_row(&rows, "Fix the parser").ends_with("1/5"),
         "current session too: {:?}",
-        live_row(&rows, "ref-a1b2")
+        live_row(&rows, "Fix the parser")
     );
     let w = live_row(&rows, "worker-1");
     assert!(
@@ -9369,4 +9376,195 @@ fn scrub_state_clears_on_mode_session_and_backend_switch() {
     );
     assert!(app.watch.scrub_tile.is_none());
     assert!(app.views.is_empty());
+}
+
+#[test]
+fn unified_session_label_across_surfaces_without_subtitles() {
+    use crate::ui::dialog::{Dialog, Kind};
+    let mut app = test_app(false);
+    // Empty chat -> welcome screen + footer + sidebar live row + terminal title all use session_label.
+    app.views
+        .get_mut(TEST_SESSION)
+        .unwrap()
+        .apply(SessionEvent::Reset {
+            more_before: false,
+            messages: vec![],
+            total_messages: 0,
+            start_seq: 0,
+            layout_metas: vec![],
+        });
+    let mut cur = app.views[TEST_SESSION].info.clone();
+    cur.title = "Unified Task Title".into();
+    cur.name = "peer-codename".into();
+    app.views
+        .get_mut(TEST_SESSION)
+        .unwrap()
+        .set_info(cur.clone());
+
+    let mut live_named = bg_session("ses_ln", "only-peer-name", SessionStatus::Idle, 0);
+    live_named.updated_at = 200;
+    let mut hist_titled = bg_session("ses_ht", "hist-peer-name", SessionStatus::Idle, 0);
+    hist_titled.live = false;
+    hist_titled.title = "Archived Task Title".into();
+    hist_titled.updated_at = 300;
+    let mut hist_cwd = bg_session("ses_hcwd", "", SessionStatus::Idle, 0);
+    hist_cwd.live = false;
+    hist_cwd.cwd = "/workspace/my-project".into();
+    hist_cwd.updated_at = 100;
+    app.live = vec![cur.clone(), live_named];
+    app.history_list = vec![hist_titled, hist_cwd];
+
+    let (term, scr) = render(&mut app, 160, 34);
+    let status_line = scr.lines().last().unwrap();
+    assert!(status_line.contains("Unified Task Title"), "{status_line}");
+    assert!(!status_line.contains("peer-codename"), "{status_line}");
+    assert!(scr.contains("session Unified Task Title"), "{scr}");
+    assert!(!scr.contains("session peer-codename"), "{scr}");
+    let sb = sidebar_text(&term, 160);
+    let live_rows: Vec<String> = sb
+        .iter()
+        .skip_while(|l| !l.contains("Live sessions"))
+        .cloned()
+        .collect();
+    assert!(live_rows.iter().any(|r| r.contains("Unified Task Title")));
+    assert!(!live_rows.iter().any(|r| r.contains("peer-codename")));
+
+    // `/sessions`: live and history both use session_label with no subtitle.
+    app.open_sessions();
+    if let Some(Dialog::List(d)) = &app.dialog {
+        assert_eq!(d.kind, Kind::Sessions);
+        let cur_item = d.items.iter().find(|i| i.key == "live:ses_test").unwrap();
+        assert_eq!(cur_item.title, "Unified Task Title");
+        assert!(cur_item.desc.is_empty());
+        let ln_item = d.items.iter().find(|i| i.key == "live:ses_ln").unwrap();
+        assert_eq!(ln_item.title, "only-peer-name");
+        assert!(ln_item.desc.is_empty());
+        let ht_item = d.items.iter().find(|i| i.key == "hist:ses_ht").unwrap();
+        assert_eq!(ht_item.title, "Archived Task Title");
+        assert!(ht_item.desc.is_empty());
+        let hcwd_item = d.items.iter().find(|i| i.key == "hist:ses_hcwd").unwrap();
+        assert_eq!(hcwd_item.title, "my-project");
+        assert!(hcwd_item.desc.is_empty());
+    } else {
+        panic!("expected sessions dialog");
+    }
+    let (_, dlg_s) = render(&mut app, 120, 34);
+    assert!(dlg_s.contains("Unified Task Title"), "{dlg_s}");
+    assert!(dlg_s.contains("Archived Task Title"), "{dlg_s}");
+    assert!(!dlg_s.contains("peer-codename"), "{dlg_s}");
+    assert!(!dlg_s.contains("hist-peer-name"), "{dlg_s}");
+    // Searching by internal peer name still matches via keywords.
+    type_text(&mut app, "hist-peer-name");
+    let (_, filtered_s) = render(&mut app, 120, 34);
+    assert!(filtered_s.contains("Archived Task Title"), "{filtered_s}");
+    app.dialog = None;
+
+    // Split view tile: top border shows tile title + root title chip, bottom border has NO repeated title.
+    app.mode = Mode::Watch;
+    let mut root = bg_session("ses_root", "root-peer", SessionStatus::Idle, 1);
+    root.title = "Root Task Title".into();
+    let mut child = bg_session("ses_child", "child-peer", SessionStatus::Idle, 0);
+    child.parent = Some("ses_root".into());
+    child.title = "Tile Title".into();
+    app.current = Some("ses_root".into());
+    app.live = vec![root, child.clone()];
+    app.views
+        .insert("ses_child".into(), SessionView::new(child, false));
+    let (term, ws) = render(&mut app, 120, 30);
+    assert!(ws.contains("Tile Title ⟲ Root Task Title"), "{ws}");
+    let r = tile_rect(&app, "ses_child");
+    let buf = term.backend().buffer();
+    let bottom_row: String = (r.x..r.x + r.width)
+        .map(|x| buf[(x, r.y + r.height - 1)].symbol())
+        .collect();
+    assert!(!bottom_row.contains("Tile Title"), "{bottom_row:?}");
+    assert!(bottom_row.chars().all(|c| matches!(c, '╰' | '─' | '╯')));
+}
+
+#[test]
+fn rename_command_sends_set_title_and_updates_ui() {
+    let (mut app, mut rx) = test_app_with_requests(false);
+    let _ = drain_requests(&mut rx);
+
+    // `/rename` without args prefills `/rename `.
+    app.run_command("rename", "");
+    assert_eq!(app.editor.text, "/rename ");
+    assert!(drain_requests(&mut rx).is_empty());
+    app.editor.clear();
+
+    // `/rename New title` sends Request::SetTitle and updates view + live + terminal_title on response.
+    type_text(&mut app, "/rename New unified title");
+    press(&mut app, KeyCode::Enter);
+    let req = drain_requests(&mut rx)
+        .into_iter()
+        .find(|f| matches!(f.req, Request::SetTitle { .. }))
+        .expect("Request::SetTitle sent");
+    assert!(matches!(
+        &req.req,
+        Request::SetTitle { session_id, title } if session_id == TEST_SESSION && title == "New unified title"
+    ));
+    let mut updated = app.views[TEST_SESSION].info.clone();
+    updated.title = "New unified title".into();
+    app.live = vec![app.views[TEST_SESSION].info.clone()];
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
+        id: req.id.unwrap(),
+        ok: true,
+        result: json!({ "session": updated }),
+        error: None,
+        code: None,
+    }));
+    assert_eq!(app.views[TEST_SESSION].info.title, "New unified title");
+    assert_eq!(app.terminal_title(), "R|New unified title");
+    assert_eq!(app.live[0].title, "New unified title");
+    assert!(
+        app.toasts
+            .items
+            .iter()
+            .any(|t| t.text.contains("Renamed to \"New unified title\""))
+    );
+}
+
+#[test]
+fn peername_command_and_peers_name_alias() {
+    let (mut app, mut rx) = test_app_with_requests(false);
+    let _ = drain_requests(&mut rx);
+
+    // `/peern` completes to `/peername` and sends PeerCommand on Enter.
+    type_text(&mut app, "/peern");
+    let ac = app.ac.as_ref().expect("slash ac for /peern");
+    assert_eq!(ac.items[0].0, "/peername");
+    assert_eq!(ac.items[0].1, "/peername");
+    press(&mut app, KeyCode::Enter);
+    let frames = drain_requests(&mut rx);
+    assert!(frames.iter().any(|f| matches!(
+        &f.req,
+        Request::PeerCommand { session_id, command, args }
+            if session_id == TEST_SESSION && command == "peers-name" && args.is_empty()
+    )));
+
+    // `/peername alpha-agent` sends PeerCommand with args.
+    type_text(&mut app, "/peername alpha-agent");
+    press(&mut app, KeyCode::Enter);
+    let frames = drain_requests(&mut rx);
+    assert!(frames.iter().any(|f| matches!(
+        &f.req,
+        Request::PeerCommand { session_id, command, args }
+            if session_id == TEST_SESSION && command == "peers-name" && args == "alpha-agent"
+    )));
+
+    // `/peers-n` shows alias mapping and `/peers-name beta-agent` still works.
+    type_text(&mut app, "/peers-n");
+    let ac = app.ac.as_ref().expect("slash ac for /peers-n");
+    assert_eq!(ac.items[0].0, "/peername");
+    assert!(ac.items[0].1.contains("/peers-name"));
+    app.editor.clear();
+    app.ac = None;
+    type_text(&mut app, "/peers-name beta-agent");
+    press(&mut app, KeyCode::Enter);
+    let frames = drain_requests(&mut rx);
+    assert!(frames.iter().any(|f| matches!(
+        &f.req,
+        Request::PeerCommand { session_id, command, args }
+            if session_id == TEST_SESSION && command == "peers-name" && args == "beta-agent"
+    )));
 }

@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Style};
 use ref_proto::SessionInfo;
 
 use super::dialog::draw_rounded_border;
@@ -56,10 +56,8 @@ pub fn root_task(
         cur = next;
     }
     let name = find(cur)
-        .map(|s| s.name.as_str())
-        .filter(|n| !n.is_empty())
-        .unwrap_or(cur)
-        .to_string();
+        .map(crate::util::session_label)
+        .unwrap_or_else(|| cur.to_string());
     Some((cur.to_string(), name))
 }
 
@@ -74,10 +72,8 @@ pub fn direct_parent(
         .iter()
         .chain(history.iter())
         .find(|s| s.id == pid)
-        .map(|s| s.name.as_str())
-        .filter(|n| !n.is_empty())
-        .unwrap_or(pid)
-        .to_string();
+        .map(crate::util::session_label)
+        .unwrap_or_else(|| pid.to_string());
     Some((pid.to_string(), name))
 }
 /// Picks (cols, rows) for `n` tiles in a `w`×`h` cell area: target tile aspect ≈1.6 in pixel terms
@@ -225,7 +221,7 @@ pub fn draw_frame(
         theme::BORDER
     };
     let bst = Style::new().fg(bc);
-    let (x0, y0, x1, y1) = (r.x, r.y, r.x + r.width - 1, r.y + r.height - 1);
+    let (x0, y0, x1) = (r.x, r.y, r.x + r.width - 1);
     draw_rounded_border(buf, r, bst);
     let (st, sc) = status_text(v, tick);
     let ac = theme::agent_color(agents, &v.info.agent);
@@ -246,7 +242,7 @@ pub fn draw_frame(
     } else {
         theme::bold(theme::TEXT)
     };
-    put(&v.info.name, name_style, &mut x);
+    put(&crate::util::session_label(&v.info), name_style, &mut x);
     if let Some((rname, rcolor)) = root {
         let chip = format!(
             " ⟲ {}",
@@ -270,16 +266,6 @@ pub fn draw_frame(
         }
     }
     put(" ", bst, &mut x);
-    // Title of the conversation on the bottom border.
-    if !v.info.title.is_empty() && r.width > 12 {
-        let t = text::truncate(&text::one_line(&v.info.title), (r.width - 6) as usize);
-        buf.set_string(
-            x0 + 2,
-            y1,
-            format!(" {t} "),
-            theme::fg(theme::DIM).add_modifier(Modifier::ITALIC),
-        );
-    }
     let input_h = if focused { TILE_INPUT_ROWS } else { 0 };
     Rect::new(
         x0 + 1,
