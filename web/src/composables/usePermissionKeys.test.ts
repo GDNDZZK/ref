@@ -150,6 +150,20 @@ describe('keys for a pending question', () => {
     host.unmount()
   })
 
+  it('leaves Enter to a button inside the own-answer form', async () => {
+    const { questionReply, host } = await ask(question())
+    await vi.advanceTimersByTimeAsync(PERMISSION_GUARD_MS)
+    const form = document.createElement('form')
+    form.setAttribute('data-question-form', '')
+    const button = document.createElement('button')
+    button.type = 'submit'
+    form.append(button)
+    document.body.append(form)
+    expect(press('Enter', button).defaultPrevented).toBe(false)
+    expect(questionReply).not.toHaveBeenCalled()
+    host.unmount()
+  })
+
   it('walks the tabs of several questions and submits on the confirm tab', async () => {
     const { questionReply, host } = await ask(question(), question({ header: 'Two' }))
     await vi.advanceTimersByTimeAsync(PERMISSION_GUARD_MS)

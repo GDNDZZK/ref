@@ -35,7 +35,8 @@ function inDialog(target: EventTarget | null): boolean {
 
 // The field for an own answer handles its keys itself.
 function inQuestionField(target: EventTarget | null): boolean {
-  return target instanceof HTMLInputElement && target.hasAttribute('data-question-field')
+  if (target instanceof HTMLInputElement && target.hasAttribute('data-question-field')) return true
+  return target instanceof HTMLButtonElement && target.closest('[data-question-form]') !== null
 }
 
 export function usePermissionKeys(): void {

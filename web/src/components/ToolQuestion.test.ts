@@ -63,6 +63,65 @@ describe('ToolQuestion', () => {
     expect(wrapper.emitted('answer')).toEqual([[[['A while loop']]]])
   })
 
+  it('renders a form with submit button for custom input and submits on form submit', async () => {
+    const { wrapper, form } = mountCard(question())
+    await wrapper.findAll('.option')[2]!.trigger('click')
+    const customForm = wrapper.get('form[data-question-form]')
+    const field = customForm.get('input.field')
+    const submit = customForm.get('button.custom-submit')
+    expect(field.attributes('enterkeyhint')).toBe('send')
+    expect(submit.text()).toBe('Submit')
+    expect((submit.element as HTMLButtonElement).disabled).toBe(true)
+    await field.setValue('Custom fix')
+    expect((submit.element as HTMLButtonElement).disabled).toBe(false)
+    await customForm.trigger('submit')
+    expect(form.answers()).toEqual([['Custom fix']])
+    expect(wrapper.emitted('answer')).toEqual([[[['Custom fix']]]])
+    wrapper.unmount()
+  })
+
+  it('ignores Enter while composing or when keyCode is 229 without preventing default', async () => {
+    const { wrapper } = mountCard(question())
+    await wrapper.findAll('.option')[2]!.trigger('click')
+    const field = wrapper.get('input.field')
+    await field.setValue('Partial')
+    const composingEvent = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      isComposing: true,
+      bubbles: true,
+      cancelable: true,
+    })
+    field.element.dispatchEvent(composingEvent)
+    expect(composingEvent.defaultPrevented).toBe(false)
+    expect(wrapper.emitted('answer')).toBeUndefined()
+
+    const imeEvent = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      keyCode: 229,
+      bubbles: true,
+      cancelable: true,
+    })
+    field.element.dispatchEvent(imeEvent)
+    expect(imeEvent.defaultPrevented).toBe(false)
+    expect(wrapper.emitted('answer')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('uses enterkeyhint="done" and Confirm label in tabbed mode and advances on submit', async () => {
+    const { wrapper, form } = mountCard(question(), question({ header: 'Second' }))
+    await wrapper.findAll('.option')[2]!.trigger('click')
+    const customForm = wrapper.get('form[data-question-form]')
+    expect(customForm.get('input.field').attributes('enterkeyhint')).toBe('done')
+    expect(customForm.get('button.custom-submit').text()).toBe('Confirm')
+    await customForm.get('input.field').setValue('Tab one custom')
+    await customForm.trigger('submit')
+    expect(wrapper.emitted('answer')).toBeUndefined()
+    expect(form.tab).toBe(1)
+    expect(form.editing).toBe(false)
+    expect(form.answers()[0]).toEqual(['Tab one custom'])
+    wrapper.unmount()
+  })
+
   it('leaves the field with Esc without answering', async () => {
     const { wrapper, form } = mountCard(question())
     await wrapper.findAll('.option')[2]!.trigger('click')

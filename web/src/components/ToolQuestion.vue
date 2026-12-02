@@ -15,6 +15,9 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ answer: [answers: string[][] | null] }>()
 
+// `keyCode` of a key an input method is handling: deprecated, but some browsers give no other signal
+const IME_PROCESSING_KEY_CODE = 229
+
 const { t } = useI18n()
 const field = useTemplateRef<HTMLInputElement[]>('field')
 
@@ -35,6 +38,8 @@ watch(
 const current = computed(() => shown.value)
 const question = computed(() => current.value?.questions[current.value.tab])
 const choice = computed(() => current.value?.choices[current.value.tab]) // what is chosen for `question`
+const customEmpty = computed(() => (choice.value?.customText.trim() ?? '') === '')
+const customEnterKeyHint = computed<'send' | 'done'>(() => (current.value?.tabbed ? 'done' : 'send'))
 const rows = computed(() => {
   const form = current.value
   const item = question.value
@@ -81,9 +86,14 @@ function typed(event: Event): void {
   current.value?.setCustomText(current.value.tab, (event.target as HTMLInputElement).value)
 }
 
+function submitCustom(): void {
+  if (current.value) finish(current.value.commitCustom())
+}
+
 function onFieldEnter(event: KeyboardEvent): void {
-  if (event.isComposing || !current.value) return
-  finish(current.value.commitCustom())
+  if (event.isComposing || event.keyCode === IME_PROCESSING_KEY_CODE || !current.value) return
+  event.preventDefault()
+  submitCustom()
 }
 
 // The cursor goes into the field when the custom row is chosen, and leaves it again with Esc.
@@ -151,22 +161,32 @@ watch(
               <span class="label">{{ item.label }}</span>
               <span v-if="item.isDefault" class="default">{{ t('question.default') }}</span>
               <span v-if="item.description" class="description">{{ item.description }}</span>
-              <input
+              <form
                 v-if="item.custom && choice?.customPicked"
-                ref="field"
-                class="field"
-                data-question-field
-                type="text"
-                :value="choice?.customText"
-                :placeholder="t('question.customPlaceholder')"
-                :aria-label="t('question.custom')"
+                class="custom-form"
+                data-question-form
                 @click.stop
-                @focus="current.editing = true"
-                @blur="current.editing = false"
-                @input="typed"
-                @keydown.enter.prevent="onFieldEnter"
+                @submit.prevent="submitCustom"
                 @keydown.esc.prevent.stop="current.leaveCustom()"
-              />
+              >
+                <input
+                  ref="field"
+                  class="field"
+                  data-question-field
+                  type="text"
+                  :enterkeyhint="customEnterKeyHint"
+                  :value="choice?.customText"
+                  :placeholder="t('question.customPlaceholder')"
+                  :aria-label="t('question.custom')"
+                  @focus="current.editing = true"
+                  @blur="current.editing = false"
+                  @input="typed"
+                  @keydown.enter="onFieldEnter"
+                />
+                <button type="submit" class="action primary custom-submit" :disabled="customEmpty">
+                  {{ current.tabbed ? t('question.confirm') : t('question.submit') }}
+                </button>
+              </form>
             </li>
           </ul>
         </template>
@@ -343,11 +363,19 @@ watch(
   font-size: var(--small-font-size);
 }
 
-.field {
+.custom-form {
+  display: flex;
   flex: 1 1 100%;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-left: 38px;
+}
+
+.field {
+  flex: 1 1 auto;
   min-width: 0;
   height: 28px;
-  margin-left: 38px;
   padding: 0 8px;
   border: 0;
   border-radius: var(--radius-small);
@@ -364,6 +392,10 @@ watch(
 
 .field:focus {
   box-shadow: inset 0 0 0 1px var(--accent-text);
+}
+
+.custom-submit {
+  flex: none;
 }
 
 .summary.answered {
@@ -416,6 +448,11 @@ watch(
   background: var(--surface-hover);
 }
 
+.action:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 .action.primary {
   background: var(--accent);
   box-shadow: none;
@@ -424,5 +461,9 @@ watch(
 
 .action.primary:hover {
   background: color-mix(in srgb, var(--accent) 85%, var(--text));
+}
+
+.action.primary:disabled:hover {
+  background: var(--accent);
 }
 </style>
