@@ -76,7 +76,7 @@ private slots:
 		QTranslator probe;
 		const bool systemLoaded = probe.load(QLocale::system(), u"ref-gui"_s, u"_"_s, u":/i18n"_s);
 		const QString expected = systemLoaded
-			? probe.translate("LineView", "Show %n more line(s)", "", 1)
+			? probe.translate("LineView", "Show %n more line(s)", "", 1).replace(u"%n"_s, u"1"_s)
 			: u"Show 1 more line"_s;
 		QCOMPARE(moreLines(1), expected);
 		if(systemLoaded && QLocale::system().language() == QLocale::Chinese)
