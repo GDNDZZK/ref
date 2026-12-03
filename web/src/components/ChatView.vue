@@ -65,6 +65,7 @@ const renderedTotalMessages = ref(props.session.totalMessages ?? 0)
 const renderedHasOlder = ref(Boolean(props.session.hasOlder))
 const renderedHasNewer = ref(Boolean(props.session.hasNewer))
 let lastEmittedBottomSeq = -1
+let lastScrollTop = 0
 
 const frozenScrubber = ref<{ progress: number; thumbHeight: number } | undefined>(undefined)
 let anchorPending = false
@@ -174,17 +175,12 @@ function tryUnfreezeScrubber(): void {
 }
 
 function finishTransition(serial: number): void {
-  const wasFrozen = serial === transitionSerial && anchorPending
   if (serial === transitionSerial) {
     anchorPending = false
     tryUnfreezeScrubber()
   }
   if (!isScrubberFrozen()) syncRenderedWindow()
   updatePosition()
-  if (wasFrozen && !isScrubberFrozen()) {
-    loadOlderIfNear()
-    loadNewerIfNear()
-  }
 }
 
 let metadataSyncFrame = 0
@@ -434,6 +430,7 @@ function keepAnchor(): void {
   if (target) {
     view.scrollTop += target.getBoundingClientRect().top - anchor.top
   }
+  lastScrollTop = view.scrollTop
   anchor = undefined
 }
 
@@ -449,6 +446,7 @@ function scrollToSeq(seq: number): void {
   const targetScrollTop = Math.max(0, elTopInScroller - view.clientHeight / 3)
   const limit = Math.max(0, view.scrollHeight - view.clientHeight)
   view.scrollTop = Math.min(limit, targetScrollTop)
+  lastScrollTop = view.scrollTop
   following.value = !props.session.hasNewer && atEnd()
   updatePosition()
 }
@@ -458,7 +456,12 @@ function loadOlderIfNear(): void {
   const view = scroller.value
   const { session } = props
   const cannotLoadOlder =
-    !view || !session.hasOlder || session.loadingOlder || session.jumping || session.olderError !== ''
+    !view ||
+    isScrubberFrozen() ||
+    !session.hasOlder ||
+    session.loadingOlder ||
+    session.jumping ||
+    session.olderError !== ''
   if (cannotLoadOlder) return
   if (view.scrollTop < OLDER_TRIGGER_DISTANCE) void session.loadOlder()
 }
@@ -467,25 +470,16 @@ function loadNewerIfNear(): void {
   const view = scroller.value
   const { session } = props
   const cannotLoadNewer =
-    !view || !session.hasNewer || session.loadingNewer || session.jumping || session.newerError !== ''
+    !view ||
+    isScrubberFrozen() ||
+    !session.hasNewer ||
+    session.loadingNewer ||
+    session.jumping ||
+    session.newerError !== ''
   if (cannotLoadNewer) return
   const distanceToBottom = view.scrollHeight - view.clientHeight - view.scrollTop
   if (distanceToBottom < OLDER_TRIGGER_DISTANCE) void session.loadNewer()
 }
-
-watch(
-  () => [
-    props.session.hasOlder,
-    props.session.loadingOlder,
-    props.session.hasNewer,
-    props.session.loadingNewer,
-  ],
-  () =>
-    void nextTick(() => {
-      loadOlderIfNear()
-      loadNewerIfNear()
-    }),
-)
 
 watch(
   () => [
@@ -504,6 +498,7 @@ function jumpToEnd(): void {
   if (!scroller.value) return
   if (!props.session.hasNewer) following.value = true
   scroller.value.scrollTop = scroller.value.scrollHeight
+  lastScrollTop = scroller.value.scrollTop
   updatePosition()
 }
 
@@ -525,10 +520,6 @@ async function finishJumpFreeze(jumpId: number, expectedKind: 'seq' | 'end'): Pr
   tryUnfreezeScrubber()
   if (!isScrubberFrozen()) syncRenderedWindow()
   updatePosition()
-  if (!isScrubberFrozen()) {
-    loadOlderIfNear()
-    loadNewerIfNear()
-  }
 }
 
 async function jumpToMessage(target1Based: number): Promise<void> {
@@ -693,6 +684,7 @@ function pinToEnd(): void {
   const view = scroller.value
   if (!view) return
   view.scrollTop = Math.max(0, view.scrollHeight - view.clientHeight)
+  lastScrollTop = view.scrollTop
   updatePosition()
 }
 
@@ -731,7 +723,15 @@ function endGesture(): void {
 function onWheel(event: WheelEvent): void {
   if (event.deltaY === 0 || event.ctrlKey) return // horizontal, or a zoom
   beginGesture()
-  if (event.deltaY < 0) following.value = false
+  if (event.deltaY < 0) {
+    following.value = false
+    if (scroller.value && scroller.value.scrollTop <= 0) loadOlderIfNear()
+    return
+  }
+  const view = scroller.value
+  if (view && view.scrollHeight - view.clientHeight - view.scrollTop <= AT_END_TOLERANCE) {
+    loadNewerIfNear()
+  }
 }
 
 const KEYS_UP: readonly string[] = [Key.PageUp, Key.ArrowUp, Key.Home]
@@ -749,10 +749,13 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 function onScroll(): void {
-  if (isScrubberFrozen()) return
+  const view = scroller.value
+  if (!view || isScrubberFrozen()) return
+  const prevTop = lastScrollTop
+  lastScrollTop = view.scrollTop
   updatePosition()
-  loadOlderIfNear()
-  loadNewerIfNear()
+  if (view.scrollTop < prevTop) loadOlderIfNear()
+  else if (view.scrollTop > prevTop) loadNewerIfNear()
   if (!gesturing) return
   following.value = atEnd()
   scheduleGestureEnd()
@@ -855,6 +858,7 @@ onMounted(() => {
   if (blocks.value.length > 0 && following.value && !props.session.hasNewer) {
     jumpToEnd()
   } else {
+    if (scroller.value) lastScrollTop = scroller.value.scrollTop
     updatePosition()
   }
 })

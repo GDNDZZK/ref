@@ -109,8 +109,11 @@ Block {
 			id: diagramContainer
 			y: header.height
 			width: parent.width
-			height: visible ? Math.max(diagramImage.implicitWidth > 0 ? diagramImage.height + 24 : 64, 0) : 0
+			height: visible ? Math.max(diagramImage.logicalWidth > 0 ? diagramImage.height + 24 : 64, 0) : 0
 			visible: block.showMermaidDiagram
+			readonly property bool ready: diagramImage.status === Image.Ready
+			readonly property real hoverDim: 0.12
+			readonly property int cornerIcon: 20
 
 			Rectangle {
 				width: parent.width
@@ -121,12 +124,15 @@ Block {
 			Image {
 				id: diagramImage
 				anchors.centerIn: parent
+				readonly property real dpr: Math.max(1, Screen.devicePixelRatio)
+				readonly property real logicalWidth: implicitWidth / dpr
+				readonly property real logicalHeight: implicitHeight / dpr
 				readonly property real maxDiagramWidth: Math.max(0, block.columnWidth - 28)
-				width: implicitWidth > 0 ? Math.min(implicitWidth, maxDiagramWidth) : 0
-				height: implicitWidth > 0 ? width * (implicitHeight / implicitWidth) : 0
+				width: logicalWidth > 0 ? Math.min(logicalWidth, maxDiagramWidth) : 0
+				height: logicalWidth > 0 ? width * (logicalHeight / logicalWidth) : 0
 				asynchronous: true
 				fillMode: Image.PreserveAspectFit
-				smooth: width !== implicitWidth
+				smooth: width !== logicalWidth
 				source: block.showMermaidDiagram ? block.diagramUrl : ""
 				onStatusChanged: {
 					if (status === Image.Error && block.mermaidAvailable) {
@@ -134,23 +140,55 @@ Block {
 						block.mermaidError = err !== "" ? err : qsTr("Failed to render diagram")
 					}
 				}
+			}
 
-				MouseArea {
-					anchors.fill: parent
-					cursorShape: diagramImage.status === Image.Ready ? Qt.PointingHandCursor : Qt.ArrowCursor
-					enabled: diagramImage.status === Image.Ready && block.chat !== null
-					onClicked: {
-						if (block.chat) {
-							block.chat.imageClicked({
-								sourceUrl: block.diagramUrl,
-								name: block.language || "mermaid",
-								mime: "image/svg+xml",
-								size: 0
-							})
-						}
+			Rectangle {
+				anchors.fill: parent
+				anchors.topMargin: 1
+				bottomLeftRadius: Theme.radius
+				bottomRightRadius: Theme.radius
+				color: Qt.rgba(0, 0, 0, diagramHover.hovered && diagramContainer.ready ? diagramContainer.hoverDim : 0)
+
+				Behavior on color { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+
+				Rectangle {
+					anchors { right: parent.right; bottom: parent.bottom; margins: 8 }
+					width: diagramContainer.cornerIcon + 8
+					height: diagramContainer.cornerIcon + 8
+					radius: Theme.radiusSmall
+					color: Qt.rgba(0, 0, 0, 0.52)
+					opacity: diagramHover.hovered && diagramContainer.ready ? 1 : 0
+
+					Behavior on opacity { NumberAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+
+					Icon {
+						anchors.centerIn: parent
+						size: diagramContainer.cornerIcon
+						name: "maximize"
+						color: "white"
 					}
 				}
 			}
+
+			HoverHandler {
+				id: diagramHover
+				cursorShape: diagramContainer.ready ? Qt.PointingHandCursor : Qt.ArrowCursor
+			}
+			TapHandler {
+				enabled: diagramContainer.ready && block.chat !== null
+				onTapped: {
+					if (block.chat) {
+						block.chat.imageClicked({
+							sourceUrl: block.diagramUrl,
+							name: block.language || "mermaid",
+							mime: "image/svg+xml",
+							size: 0
+						})
+					}
+				}
+			}
+			Accessible.role: Accessible.Button
+			Accessible.name: block.language || "mermaid"
 		}
 
 		TextEdit {

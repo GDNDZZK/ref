@@ -874,4 +874,55 @@ describe('ChatView pagination and message scrubber', () => {
     expect(thumb.style.transform).not.toBe(beforeJumpTransform)
     wrapper.unmount()
   })
+
+  it('does not auto-chain loadOlder after a page loads without further user scroll', async () => {
+    const { wrapper, session, seqMap, scroller } = setupChatView({
+      clientHeight: 400,
+      rowsHeight: 1200,
+      totalMessages: 100,
+      loadedStart: 50,
+      loadedEnd: 53,
+      hasOlder: true,
+      hasNewer: false,
+      blocks: [],
+    })
+    await wrapper.setProps({ following: false })
+    seqMap.set('m50', 50)
+    seqMap.set('m51', 51)
+    seqMap.set('m52', 52)
+    session.blocks = [makeBlock('k50', 'm50'), makeBlock('k51', 'm51'), makeBlock('k52', 'm52')]
+    await nextTick()
+
+    // Scroll down first, then scroll up near the top to trigger a single loadOlder.
+    scroller.scrollTop = 600
+    await wrapper.get('.scroller').trigger('scroll')
+    expect(session.loadOlder).toHaveBeenCalledTimes(0)
+
+    scroller.scrollTop = 0
+    await wrapper.get('.scroller').trigger('scroll')
+    expect(session.loadOlder).toHaveBeenCalledTimes(1)
+
+    // Prepend a page and finish loadingOlder without user scrolling -> must not chain-load.
+    session.loadingOlder = true
+    await nextTick()
+    seqMap.set('m49', 49)
+    session.loadedStart = 49
+    session.blocks = [
+      makeBlock('k49', 'm49'),
+      makeBlock('k50', 'm50'),
+      makeBlock('k51', 'm51'),
+      makeBlock('k52', 'm52'),
+    ]
+    session.loadingOlder = false
+    await nextTick()
+    await nextTick()
+    // Programmatic scroll event at unchanged scrollTop must not trigger another loadOlder.
+    await wrapper.get('.scroller').trigger('scroll')
+    expect(session.loadOlder).toHaveBeenCalledTimes(1)
+
+    // An explicit upward wheel gesture at scrollTop === 0 triggers the next page.
+    await wrapper.get('.scroller').trigger('wheel', { deltaY: -120 })
+    expect(session.loadOlder).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
 })

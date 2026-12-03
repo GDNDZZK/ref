@@ -8,6 +8,7 @@ import { renderMermaidSvg } from '../mermaid/render.ts'
 import type { MermaidRenderResult, MermaidThemeColors } from '../mermaid/render.ts'
 import type { CodeBlock } from '../model/blocks.ts'
 import { colors } from '../theme/generated/theme.ts'
+import Icon from './Icon.vue'
 import ImageLightbox from './ImageLightbox.vue'
 import TextButton from './TextButton.vue'
 
@@ -99,14 +100,21 @@ function openLightbox(): void {
     </div>
 
     <div v-if="diagramResult" class="diagram-container">
-      <img
-        class="diagram"
-        :src="diagramResult.dataUrl"
-        :width="diagramResult.width"
-        :height="diagramResult.height"
-        :alt="block.language || 'mermaid'"
+      <button
+        type="button"
+        class="diagram-button"
+        :aria-label="block.language || 'mermaid'"
         @click="openLightbox"
-      />
+      >
+        <img
+          class="diagram"
+          :src="diagramResult.dataUrl"
+          :width="diagramResult.width"
+          :height="diagramResult.height"
+          :alt="block.language || 'mermaid'"
+        />
+        <span class="hover"><Icon icon="maximize-20" /></span>
+      </button>
     </div>
     <template v-else>
       <pre class="source">{{ block.text }}</pre>
@@ -155,16 +163,57 @@ function openLightbox(): void {
 .diagram-container {
   display: flex;
   justify-content: center;
-  padding: 14px;
   border-top: 1px solid var(--border);
   background: var(--background);
+}
+
+.diagram-button {
+  position: relative;
+  display: flex;
+  justify-content: center;
+  width: 100%;
+  padding: 14px;
+  cursor: pointer;
+  line-height: 0;
+}
+
+.diagram-button::after {
+  position: absolute;
+  inset: 0;
+  background: rgb(0 0 0 / 0.12);
+  content: '';
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--motion-quick) var(--motion-ease);
+}
+
+.diagram-button .hover {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-small);
+  background: rgb(0 0 0 / 0.52);
+  color: white;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--motion-quick) var(--motion-ease);
+}
+
+.diagram-button:hover::after,
+.diagram-button:hover .hover,
+.diagram-button:focus-visible .hover {
+  opacity: 1;
 }
 
 .diagram {
   display: block;
   max-width: 100%;
   height: auto;
-  cursor: zoom-in;
 }
 
 .source {

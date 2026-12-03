@@ -99,11 +99,14 @@ describe('MermaidBlock', () => {
     expect(wrapper.get('button.view-toggle').text()).toBe('Source')
   })
 
-  it('opens ImageLightbox when clicking the rendered diagram', async () => {
+  it('opens ImageLightbox with image-like button and hover affordance on click', async () => {
     const wrapper = mountMermaidBlock(makeBlock())
+    const btn = wrapper.find('button.diagram-button')
+    expect(btn.exists()).toBe(true)
+    expect(btn.find('.hover').exists()).toBe(true)
     const src = wrapper.get('img.diagram').attributes('src')
 
-    await wrapper.get('img.diagram').trigger('click')
+    await btn.trigger('click')
     await nextTick()
 
     const lightboxImg = document.body.querySelector('.scrim img.picture') as HTMLImageElement | null

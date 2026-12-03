@@ -236,8 +236,8 @@ Item {
 			Image {
 				id: picture
 				anchors.centerIn: parent
-				width: Math.min(viewport.width, lightbox.isExternalSource ? implicitWidth : implicitWidth / Screen.devicePixelRatio)
-				height: Math.min(viewport.height, lightbox.isExternalSource ? implicitHeight : implicitHeight / Screen.devicePixelRatio)
+				width: Math.min(viewport.width, implicitWidth / Math.max(1, Screen.devicePixelRatio))
+				height: Math.min(viewport.height, implicitHeight / Math.max(1, Screen.devicePixelRatio))
 				scale: lightbox.zoom
 				asynchronous: true
 				fillMode: Image.PreserveAspectFit

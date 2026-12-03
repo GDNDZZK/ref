@@ -144,6 +144,7 @@ private slots:
 	void windowedScrubberStaysAnchoredWhileJumpInflight();
 	void scrubberIsMonotonicAndConstantSizeWithMixedMessageHeights();
 	void smoothScrollerHorizontalAndBoundsPropagation();
+	void loadOlderDoesNotChainWithoutUserScroll();
 };
 
 void TestToolBlock::initTestCase()
@@ -1320,6 +1321,77 @@ Item {
 	QTRY_VERIFY(!outerScroller->property("wheeling").toBool());
 	QVERIFY(outerFlick->property("contentY").toReal() < 200.0);
 }
+void TestToolBlock::loadOlderDoesNotChainWithoutUserScroll()
+{
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+
+	QList<refgui::proto::Message> initial;
+	for(int i = 20; i < 40; ++i)
+	{
+		initial.append(refgui::test::user(u"u%1"_s.arg(i), u"Prompt %1"_s.arg(i)));
+		initial.append(refgui::test::assistant(u"a%1"_s.arg(i), {refgui::test::text(u"Reply %1\nLine two"_s.arg(i))}));
+	}
+	ConversationModel model;
+	model.reset(initial, 80, 40);
+	StubSession stub(model);
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/ChatView.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	window.show();
+	QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* view = qobject_cast<QQuickItem*>(created.get());
+	QVERIFY(view);
+	view->setParentItem(window.contentItem());
+	view->setWidth(WindowWidth);
+	view->setHeight(WindowHeight);
+	view->setProperty("moreBefore", true);
+	view->setProperty("model", QVariant::fromValue<QObject*>(&model));
+	view->setProperty("session", QVariant::fromValue<QObject*>(&stub));
+
+	QSignalSpy olderSpy(view, SIGNAL(loadOlderRequested()));
+	QTRY_VERIFY(view->property("maxContentY").toReal() > view->property("minContentY").toReal() + 600.0);
+	QTRY_VERIFY(!view->property("pendingJumpToEnd").toBool());
+	const qreal minY = view->property("minContentY").toReal();
+	QVERIFY(QMetaObject::invokeMethod(view, "scrollTo", Q_ARG(QVariant, minY), Q_ARG(QVariant, false)));
+	QCOMPARE(olderSpy.count(), 0);
+
+	const QPointF localCenter(WindowWidth / 2.0, WindowHeight / 2.0);
+	const QPointF globalCenter = window.mapToGlobal(localCenter);
+	QWheelEvent upAtTop(localCenter, globalCenter, QPoint(), QPoint(0, 120),
+	                    Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+	QCoreApplication::sendEvent(&window, &upAtTop);
+	QCOMPARE(olderSpy.count(), 1);
+
+	// Simulate SessionController::loadOlder() completing: prependPage + synchronous loadingOlder=false.
+	view->setProperty("loadingOlder", true);
+	QList<refgui::proto::Message> olderPage;
+	olderPage.append(refgui::test::user(u"u19"_s, u"Short older prompt"_s));
+	model.prependPage(olderPage, 39);
+	view->setProperty("loadingOlder", false);
+	QTest::qWait(120);
+	QCOMPARE(olderSpy.count(), 1);
+	QTRY_VERIFY(!view->property("settlingPrepend").toBool());
+	QCOMPARE(olderSpy.count(), 1);
+
+	// A deliberate upward wheel notch at the top boundary requests the next older page.
+	const qreal newMinY = view->property("minContentY").toReal();
+	QVERIFY(QMetaObject::invokeMethod(view, "scrollTo", Q_ARG(QVariant, newMinY), Q_ARG(QVariant, false)));
+	QWheelEvent upAgain(localCenter, globalCenter, QPoint(), QPoint(0, 120),
+	                    Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+	QCoreApplication::sendEvent(&window, &upAgain);
+	QCOMPARE(olderSpy.count(), 2);
+
+	view->setProperty("session", QVariant::fromValue<QObject*>(nullptr));
+	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
+}
+
 
 QTEST_MAIN(TestToolBlock)
 #include "tst_tool_block.moc"

@@ -55,6 +55,7 @@ SmoothWheelItem {
 	signal followEngaged()
 	signal followReleased()
 	signal scrollActivity()
+	signal boundaryOverscroll(int direction)
 
 	x: 0
 	y: 0
@@ -243,10 +244,13 @@ SmoothWheelItem {
 			stopWheel()
 			if (canEngageFollow)
 				followEngaged()
+			else if (!followMode && target.contentY >= maxContentY)
+				boundaryOverscroll(1)
 			return
 		}
 		if (deltaY < 0 && target.contentY <= minContentY) {
 			stopWheel()
+			boundaryOverscroll(-1)
 			return
 		}
 		followReleased()
@@ -347,6 +351,10 @@ SmoothWheelItem {
 		}
 		if (resetMotion && motion.coasting && deltaY * coastVelocity < 0)
 			stopCoast()
+		if (deltaY < 0 && target.contentY <= minContentY + boundEpsilon)
+			boundaryOverscroll(-1)
+		else if (deltaY > 0 && !followMode && !canEngageFollow && target.contentY >= maxContentY - boundEpsilon)
+			boundaryOverscroll(1)
 		scrollTo(target.contentY + deltaY, false)
 		if (sampleVelocity)
 			sampleTouchVelocity(deltaY, Date.now())

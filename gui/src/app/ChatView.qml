@@ -28,6 +28,11 @@ ListView {
 	property string sessionId // the session whose pictures the rows show
 	property var session: null
 	property bool trimmingWindow: false
+	property bool settlingPrepend: false
+	property bool settlingAppend: false
+	property int settlePrependGen: 0
+	property int settleAppendGen: 0
+	property real lastScrollContentY: 0
 	property int trimmingGen: 0
 	property int anchorSeq: -1
 	property int anchorRowOffset: 0
@@ -92,6 +97,7 @@ ListView {
 			positionViewAtEnd()
 			contentY = followTarget
 		}
+		lastScrollContentY = contentY
 		updateScrollMetrics()
 	}
 
@@ -223,6 +229,7 @@ ListView {
 			if (Math.abs(desired - contentY) >= 0.5)
 				contentY = desired
 		}
+		lastScrollContentY = contentY
 	}
 
 	function prepareTrimHead() {
@@ -237,10 +244,9 @@ ListView {
 		const gen = trimmingGen
 		Qt.callLater(() => {
 			if (gen === trimmingGen) {
+				lastScrollContentY = contentY
 				updateScrollMetrics()
 				trimmingWindow = false
-				loadOlderIfNear()
-				loadNewerIfNear()
 			}
 		})
 	}
@@ -254,10 +260,9 @@ ListView {
 		const gen = trimmingGen
 		Qt.callLater(() => {
 			if (gen === trimmingGen) {
+				lastScrollContentY = contentY
 				updateScrollMetrics()
 				trimmingWindow = false
-				loadOlderIfNear()
-				loadNewerIfNear()
 			}
 		})
 	}
@@ -429,7 +434,7 @@ ListView {
 
 	// Loads earlier messages when the top is near.
 	function loadOlderIfNear() {
-		if (trimmingWindow || pendingJumpToEnd || pendingJumpSeq !== -2)
+		if (trimmingWindow || settlingPrepend || pendingJumpToEnd || pendingJumpSeq !== -2)
 			return
 		const nearTop = contentY - originY < olderTriggerDistance
 		if (canLoadOlder && nearTop && !following)
@@ -438,7 +443,7 @@ ListView {
 
 	// Loads newer messages when the bottom is near.
 	function loadNewerIfNear() {
-		if (trimmingWindow || pendingJumpToEnd || pendingJumpSeq !== -2)
+		if (trimmingWindow || settlingAppend || pendingJumpToEnd || pendingJumpSeq !== -2)
 			return
 		const nearBottom = (originY + contentHeight) - (contentY + height) < olderTriggerDistance
 		if (canLoadNewer && nearBottom)
@@ -499,10 +504,9 @@ ListView {
 			view.positionViewAtIndex(row, mode)
 			view.forceLayout()
 			view.following = false
+			view.lastScrollContentY = view.contentY
 			view.updateScrollMetrics()
 			view.pendingJumpSeq = -2
-			view.loadOlderIfNear()
-			view.loadNewerIfNear()
 		}
 	}
 
@@ -512,6 +516,11 @@ ListView {
 		jumpToSeqTimer.stop()
 		++trimmingGen
 		trimmingWindow = false
+		++settlePrependGen
+		++settleAppendGen
+		settlingPrepend = false
+		settlingAppend = false
+		lastScrollContentY = contentY
 		anchorSeq = -1
 		anchorRowOffset = 0
 		anchorOffset = 0
@@ -556,6 +565,11 @@ ListView {
 		target: view.model ? view.model : null
 		function onModelReset() {
 			view.stopScrollMotion()
+			++view.settlePrependGen
+			++view.settleAppendGen
+			view.settlingPrepend = false
+			view.settlingAppend = false
+			view.lastScrollContentY = view.contentY
 			view.following = !view.hasNewer
 			if (view.count > 0 && !view.hasNewer)
 				view.scheduleJumpToEnd()
@@ -580,23 +594,60 @@ ListView {
 	}
 
 	onContentYChanged: {
+		const prevY = lastScrollContentY
+		lastScrollContentY = contentY
 		updateScrollMetrics()
 		if (trimmingWindow || pendingJumpToEnd || pendingJumpSeq !== -2)
 			return
-		loadOlderIfNear()
-		loadNewerIfNear()
+		const userScrolling = scroller.active || dragging || flicking
+		if (!userScrolling)
+			return
+		if (contentY < prevY)
+			loadOlderIfNear()
+		else if (contentY > prevY)
+			loadNewerIfNear()
 	}
 	onCountChanged: updateScrollMetrics()
 	onContentHeightChanged: updateScrollMetrics()
-	onMoreBeforeChanged: loadOlderIfNear()
-	onLoadingOlderChanged: loadOlderIfNear()
+	onLoadingOlderChanged: {
+		++settlePrependGen
+		if (loadingOlder) {
+			settlingPrepend = true
+			return
+		}
+		const gen = settlePrependGen
+		Qt.callLater(() => {
+			if (gen !== view.settlePrependGen || view.loadingOlder)
+				return
+			if (view.count > 0 && view.height > 0)
+				view.forceLayout()
+			view.lastScrollContentY = view.contentY
+			view.updateScrollMetrics()
+			view.settlingPrepend = false
+		})
+	}
 	onHasNewerChanged: {
 		if (hasNewer && following)
 			following = false
-		loadNewerIfNear()
 		updateScrollMetrics()
 	}
-	onLoadingNewerChanged: loadNewerIfNear()
+	onLoadingNewerChanged: {
+		++settleAppendGen
+		if (loadingNewer) {
+			settlingAppend = true
+			return
+		}
+		const gen = settleAppendGen
+		Qt.callLater(() => {
+			if (gen !== view.settleAppendGen || view.loadingNewer)
+				return
+			if (view.count > 0 && view.height > 0)
+				view.forceLayout()
+			view.lastScrollContentY = view.contentY
+			view.updateScrollMetrics()
+			view.settlingAppend = false
+		})
+	}
 
 	header: Item {
 		width: view.width
@@ -669,7 +720,7 @@ ListView {
 			: 0
 
 		readonly property bool sessionJumping: view.session ? (view.session.jumping === true) : false
-		readonly property bool frozen: view.trimmingWindow || view.prepending || view.pendingJumpToEnd || view.pendingJumpSeq !== -2 || sessionJumping
+		readonly property bool frozen: view.trimmingWindow || view.prepending || view.settlingPrepend || view.pendingJumpToEnd || view.pendingJumpSeq !== -2 || sessionJumping
 		readonly property real contentSpan: Math.max(1, view.maxContentY - view.minContentY)
 		readonly property real localFraction: view.contentHeight > view.height + 1
 			? Math.max(0, Math.min(1, (view.contentY - view.minContentY) / contentSpan))
@@ -857,6 +908,12 @@ ListView {
 				view.following = true
 		}
 		onFollowReleased: view.following = false
+		onBoundaryOverscroll: direction => {
+			if (direction < 0)
+				view.loadOlderIfNear()
+			else if (direction > 0)
+				view.loadNewerIfNear()
+		}
 	}
 
 	onMovementStarted: {
