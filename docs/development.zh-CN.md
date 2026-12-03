@@ -54,6 +54,7 @@ REF_DUMP_REQUESTS=/tmp/dump ref-server ...                     # 导出 LLM 请�
 TUI、GUI 和 Web 前端均通过 WebSocket 与后端交换 JSON 帧（当前 `PROTOCOL_VERSION` 为 `6`）。收到 `Hello` 时，服务器要求 `version == PROTOCOL_VERSION`，不匹配会返回 `code: "protocol_mismatch"` 并拒绝连接（供 `--stop` 和 `--status` 使用的 `ref-server-cli` 控制客户端不受此限制）。只有发生不兼容变更或需要强制统一新基线时才递增协议版本号；第 6 版新增按序号范围分页（`Messages` 的 `start_seq` / `end_seq`）、`RetryNow`，以及暂存组请求（`ListGroups`、`StashAll`、`CreateGroup`、`RenameGroup`、`SetGroupLocked`、`DeleteGroup`、`AddToGroup`、`MoveGroupMember`、`RemoveFromGroup`、`MergeGroups`、`RestoreGroup`、`RestoreGroupMember`）和 `ServerFrame::GroupsChanged`。`SessionSnapshot` 和 `SessionEvent::Reset` 还包含 `layout_metas`（服务端已不再扫描或下发，字段保留为空以兼容旧客户端）以及向后兼容的可选字段 `last_compaction_seq`（用于跟踪压缩边界）。
 
 `ServerFrame::Response` 在 `ok: false` 时可附带机器可读的 `code` 字段供客户端分支判断（`no_pending_question`、`no_pending_permission`、`not_found`、`protocol_mismatch`、`dir_not_found`），人类可读的 `error` 文本则保留以作兜底。前端以真实连续窗口分页获取历史（而非全局占位虚拟化）：`Attach` 返回最新消息，`Messages` 返回指定消息之前的一页或 `[start_seq, end_seq)` 序号区间，均按 `limit` 截断（服务端默认 `100`、上限 `1000`、单页约 `1 MiB` 字节上限），三端客户端默认窗口均为 `50` 条，按需加载相邻页或区间跳转。图片以占位存根发给前端（MIME 类型、尺寸和 `id`，不含字节数据），`GetImage` 按 `id` 返回图片字节。
+历史会话列表（`Request::ListHistory`）新增可选的 `offset` 与 `exclude_live` 字段（在 `PROTOCOL_VERSION = 6` 内向后兼容；`limit` 默认 `100`、上限 `1000`），响应返回 `{ sessions, total }`，由服务端通过 SQLite `COUNT(*) + LIMIT/OFFSET`（含确定性 `id DESC` 排序）精确分页并返回匹配总数。
 
 客户端使用的其他可选元数据：
 - `Part::Tool.meta.warnings`：成功的 `edit` 结果中的警告字符串数组（例如行号已重映射或剥离了 `N:` 前缀）；为空时省略。
@@ -118,7 +119,7 @@ sleep 3600 | ref-server --mock      # stdout 只打印一行 {"port":N,"token":"
 
 ## GUI
 
-`ref-gui` 位于 `gui/` 目录（C++23、Qt Quick、CMake），与 Rust 工作区分开构建。需要支持 C++23 的编译器（GCC 13、较新的 Clang 或 Visual Studio 2022）、CMake 3.25 和 Ninja。依赖库由 `gui/scripts/` 中的两个脚本安装（CI 也会运行它们）；版本号固定在 `gui/scripts/versions.sh`（Qt 6.12.0 通过 aqtinstall 安装官方预编译包；extra-cmake-modules、KSyntaxHighlighting、QCoro 以及 Linux 下的 `fcitx5-qt` Qt 6 输入法插件从源码编译）：
+`ref-gui` 位于 `gui/` 目录（C++23、Qt Quick、CMake），与 Rust 工作区分开构建。需要支持 C++23 的编译器（GCC 13、较新的 Clang 或 Visual Studio 2022）、CMake 3.25 和 Ninja。依赖库由 `gui/scripts/` 中的两个脚本安装（CI 也会运行它们）；版本号固定在 `gui/scripts/versions.sh`（Qt 6.12.0 通过 aqtinstall 安装官方预编译包，已包含 Mermaid 渲染所需的 `Qt6::Svg` 与 `Qt6::Qml`；extra-cmake-modules、KSyntaxHighlighting、QCoro 以及 Linux 下的 `fcitx5-qt` Qt 6 输入法插件从源码编译）。启用原生 Mermaid 图表渲染时，CMake 还会嵌入 `web/node_modules/pele/dist/pele.global.js`（通过在 `web/` 中运行 `pnpm install` 获取，或通过 `-DREF_GUI_MERMAID_BUNDLE=<路径>` 指定）；传入 `-DREF_GUI_REQUIRE_MERMAID=ON`（CI 与发布构建均开启）时若缺少该文件会直接报错中止，否则回退为语法高亮源码：
 
 ```bash
 export REF_DEPS_DIR=$HOME/ref-deps                 # 默认：gui/.deps
