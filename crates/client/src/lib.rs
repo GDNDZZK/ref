@@ -280,6 +280,12 @@ pub async fn discover_or_connect(
     }
 }
 
+/// Connects to the newest already-running local backend without creating `instances` or spawning.
+pub async fn discover_existing() -> Result<Option<(Ws, Endpoint)>, ConnectError> {
+    let dir = ref_proto::instances_dir().map_err(ConnectError::StateDir)?;
+    Ok(connect_existing(&dir).await)
+}
+
 /// Connects to the newest live instance that accepts us.
 async fn connect_existing(dir: &std::path::Path) -> Option<(Ws, Endpoint)> {
     for instance in instance::instances(dir) {
@@ -438,5 +444,16 @@ mod tests {
             "explicit target must never spawn local backend"
         );
         assert!(matches!(err, ConnectError::CannotConnect { .. }));
+    }
+
+    #[tokio::test]
+    async fn connect_existing_returns_none_without_creating_missing_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "ref-client-missing-instances-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(connect_existing(&dir).await.is_none());
+        assert!(!dir.exists());
     }
 }

@@ -5,6 +5,8 @@ mod common;
 use common::*;
 
 const MARKER_SESSION: &str = "tab-one-marker";
+#[cfg(target_os = "linux")]
+const KEEPALIVE_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// Sends Hello and returns the response and the live session names of the Sessions frame.
 async fn hello(ws: &mut Channel) -> (serde_json::Value, Vec<String>) {
@@ -135,7 +137,7 @@ async fn the_mock_does_not_outlive_ref_web() {
 async fn without_an_explicit_server_ref_web_starts_the_backend_beside_it() {
     require_ref_server();
     let env = Env::new("auto");
-    let web = env.start(&[]).await;
+    let mut web = env.start(&[]).await;
     assert!(
         !env.state_dir().join("instances").exists(),
         "startup must not spawn ref-server before connect_upstream"
@@ -150,24 +152,198 @@ async fn without_an_explicit_server_ref_web_starts_the_backend_beside_it() {
     tab.connect_upstream("auto", None, None).await.unwrap();
     let (response, _) = hello(&mut tab).await;
     assert_eq!(response["ok"], true, "{response}");
+    create_session(&mut tab, MARKER_SESSION).await;
     // The shared backend announces itself in the state directory (ours is private).
     let backend = backend_pid(&env);
-    // It exits after its last client leaves (started with --idle-timeout 0).
+    // Dropping the only browser tab keeps ref-server alive via ref-web's keepalive.
     drop(tab);
+    tokio::time::sleep(KEEPALIVE_SETTLE).await;
+    assert!(
+        !process_gone(backend),
+        "ref-server must stay alive while ref-web is alive"
+    );
+
+    // A second tab connects to the same backend and finds the session still running.
+    let mut second_tab = Channel::sign_in_only(web.ws().await, &web.key)
+        .await
+        .unwrap();
+    second_tab
+        .connect_upstream("auto", None, None)
+        .await
+        .unwrap();
+    let (response, sessions) = hello(&mut second_tab).await;
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(backend_pid(&env), backend);
+    assert!(sessions.iter().any(|n| n == MARKER_SESSION), "{sessions:?}");
+    drop(second_tab);
+
+    // Stopping ref-web closes the keepalive connection so ref-server exits too.
+    assert!(ref_sys::terminate(web.pid()));
+    let status = web.wait_exit().await;
+    assert!(status.success(), "{status}");
     wait_until("the backend to exit", || process_gone(backend)).await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn ref_web_keeps_an_already_running_backend_alive_when_other_frontends_leave() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+
+    require_ref_server();
+    let env = Env::new("keepalive-existing");
+    let port = free_port();
+    let _backend_guard = spawn_shared_backend(&env, port);
+    wait_until("the shared backend to announce itself", || {
+        backend_instance(&env).is_some()
+    })
+    .await;
+    let info = backend_instance(&env).unwrap();
+    let backend = info.pid;
+
+    let endpoint = ref_client::Endpoint {
+        url: format!("ws://{LOOPBACK}:{}/", info.port),
+        token: Some(info.token.clone()),
+    };
+    let mut gui_ws = ref_client::connect(&endpoint, STEP_TIMEOUT).await.unwrap();
+    let hello_frame = ref_proto::ClientFrame {
+        id: Some(1),
+        req: ref_proto::Request::Hello {
+            client: "ref-gui-test".into(),
+            version: ref_proto::PROTOCOL_VERSION,
+            cwd: "/tmp".into(),
+            token: Some(info.token),
+            notify: Vec::new(),
+        },
+    };
+    gui_ws
+        .send(Message::text(serde_json::to_string(&hello_frame).unwrap()))
+        .await
+        .unwrap();
+    loop {
+        let Some(Ok(Message::Text(txt))) = gui_ws.next().await else {
+            panic!("backend closed during test hello");
+        };
+        if let Ok(ref_proto::ServerFrame::Response { id: 1, ok, .. }) =
+            serde_json::from_str::<ref_proto::ServerFrame>(txt.as_str())
+        {
+            assert!(ok);
+            break;
+        }
+    }
+
+    // Start ref-web without opening any browser tab; it attaches to the existing backend.
+    let mut web = env.start(&[]).await;
+    let _ = gui_ws.close(None).await;
+    drop(gui_ws);
+    tokio::time::sleep(KEEPALIVE_SETTLE).await;
+    assert!(
+        !process_gone(backend),
+        "ref-web must keep pre-existing ref-server alive after other frontends leave"
+    );
+
+    assert!(ref_sys::terminate(web.pid()));
+    let status = web.wait_exit().await;
+    assert!(status.success(), "{status}");
+    wait_until("the backend to exit", || process_gone(backend)).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stopping_the_backend_does_not_respawn_it_from_keepalive() {
+    require_ref_server();
+    let env = Env::new("keepalive-no-respawn");
+    let web = env.start(&[]).await;
+    let mut tab = Channel::sign_in_only(web.ws().await, &web.key)
+        .await
+        .unwrap();
+    tab.connect_upstream("auto", None, None).await.unwrap();
+    let (response, _) = hello(&mut tab).await;
+    assert_eq!(response["ok"], true, "{response}");
+    let backend = backend_pid(&env);
+    drop(tab);
+    tokio::time::sleep(KEEPALIVE_SETTLE).await;
+    assert!(!process_gone(backend));
+
+    assert!(ref_sys::terminate(backend));
+    wait_until("the backend to exit", || process_gone(backend)).await;
+    tokio::time::sleep(KEEPALIVE_SETTLE).await;
+    assert!(
+        live_backend_pids(&env).is_empty(),
+        "keepalive must not respawn ref-server after backend stops"
+    );
+}
+
+#[cfg(target_os = "linux")]
+struct ChildGuard(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_shared_backend(env: &Env, port: u16) -> ChildGuard {
+    std::fs::create_dir_all(env.tmp_dir()).unwrap();
+    let web = std::path::PathBuf::from(env!("CARGO_BIN_EXE_ref-web"));
+    let server = web.with_file_name(format!("ref-server{}", std::env::consts::EXE_SUFFIX));
+    let child = std::process::Command::new(server)
+        .args(["--port", &port.to_string(), "--idle-timeout", "0"])
+        .env("TMPDIR", env.tmp_dir())
+        .env("REF_STATE_DIR", env.state_dir())
+        .env("REF_DATA_DIR", env.dir.join("data"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    ChildGuard(child)
+}
+
+#[cfg(target_os = "linux")]
+fn backend_instance(env: &Env) -> Option<ref_proto::InstanceInfo> {
+    let rd = std::fs::read_dir(env.state_dir().join("instances")).ok()?;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Ok(info) = serde_json::from_str::<ref_proto::InstanceInfo>(&raw)
+            && !process_gone(info.pid)
+        {
+            return Some(info);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn live_backend_pids(env: &Env) -> Vec<u32> {
+    let Ok(rd) = std::fs::read_dir(env.state_dir().join("instances")) else {
+        return Vec::new();
+    };
+    rd.flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .filter_map(|raw| serde_json::from_str::<ref_proto::InstanceInfo>(&raw).ok())
+        .filter(|info| !process_gone(info.pid))
+        .map(|info| info.pid)
+        .collect()
+}
+
 /// The pid in the one instance file of the private state directory.
 #[cfg(target_os = "linux")]
 fn backend_pid(env: &Env) -> u32 {
-    let files: Vec<_> = std::fs::read_dir(env.state_dir().join("instances"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|e| e == "json"))
-        .collect();
-    assert_eq!(files.len(), 1, "{files:?}");
-    let info: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
-    info["pid"].as_u64().unwrap() as u32
+    let pids = live_backend_pids(env);
+    assert_eq!(pids.len(), 1, "{pids:?}");
+    pids[0]
 }
 
 #[cfg(unix)]

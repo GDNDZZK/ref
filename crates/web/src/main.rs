@@ -23,7 +23,6 @@ mod ws;
 
 use anyhow::Context as _;
 use clap::Parser;
-use ref_client::Target;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -139,16 +138,13 @@ fn start_dir(dir: Option<&str>) -> anyhow::Result<String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
-fn upstream_for(cli: &Cli) -> Upstream {
+fn upstream_for(cli: &Cli, cwd: String, shutdown: CancellationToken) -> Upstream {
     if cli.mock {
         return Upstream::mock();
     }
     match &cli.server {
-        Some(url) => Upstream::Remote(Target::Explicit {
-            url: url.clone(),
-            token: cli.token.clone(),
-        }),
-        None => Upstream::Remote(Target::Auto),
+        Some(url) => Upstream::explicit(url.clone(), cli.token.clone()),
+        None => Upstream::auto(cwd, shutdown),
     }
 }
 
@@ -171,6 +167,20 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     };
     let listener = listen::bind(&cli.host, cli.port).await?;
     let port = listener.local_addr()?.port();
+    let shutdown = CancellationToken::new();
+    let stop = shutdown.clone();
+    tokio::spawn(async move {
+        if let Err(e) = stop_signal.await {
+            tracing::warn!("signal handler failed: {e}");
+        }
+        stop.cancel();
+    });
+    let upstream = upstream_for(&cli, cwd.clone(), shutdown.clone());
+    upstream.attach_existing().await;
+    if shutdown.is_cancelled() {
+        upstream.shutdown().await;
+        return Ok(());
+    }
     let url_host = launch::reachable_host(&cli.host);
     let url = launch::key_url(&url_host, port, key.text(), Some(&cwd), use_tls);
     let record_path = instance::write(&instance::Record::current(&cli.host, port, use_tls))?;
@@ -202,7 +212,6 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         launch::open_browser(&url);
     }
 
-    let shutdown = CancellationToken::new();
     let hosts = HostPolicy::new(&cli.host, port, use_tls);
     let state = Arc::new(AppState {
         key,
@@ -210,17 +219,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         handshake_timeout: HANDSHAKE_TIMEOUT,
         hosts: hosts.clone(),
         cwd,
-        upstream: upstream_for(&cli),
+        upstream,
         heartbeat: Heartbeat::DEFAULT,
         shutdown: shutdown.clone(),
         tunnels: TaskTracker::new(),
-    });
-    let stop = shutdown.clone();
-    tokio::spawn(async move {
-        if let Err(e) = stop_signal.await {
-            tracing::warn!("signal handler failed: {e}");
-        }
-        stop.cancel();
     });
     let app = routes::router(state.clone()).into_make_service_with_connect_info::<ClientAddr>();
     let served = if let Some(loaded) = loaded_tls {

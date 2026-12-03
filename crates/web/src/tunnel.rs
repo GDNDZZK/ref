@@ -567,7 +567,6 @@ mod tests {
     use crate::upstream::Upstream;
     use axum::Router;
     use axum::routing::get;
-    use ref_client::Target;
     use tokio::net::TcpListener;
     use tokio::sync::{Semaphore, oneshot};
     use tokio::time::timeout;
@@ -646,10 +645,7 @@ mod tests {
             handshake_timeout: HANDSHAKE_TIMEOUT,
             hosts: HostPolicy::new(LOOPBACK, 0, false),
             cwd: "/tmp/ref-web-tunnel-test".to_string(),
-            upstream: Upstream::Remote(Target::Explicit {
-                url: upstream_url,
-                token: None,
-            }),
+            upstream: Upstream::explicit(upstream_url, None),
             heartbeat: TEST_HEARTBEAT,
             shutdown: CancellationToken::new(),
             tunnels: TaskTracker::new(),
