@@ -714,6 +714,7 @@ describe('ChatView pagination and message scrubber', () => {
     seqMap.set('m99', 99)
     session.blocks = [makeBlock('k97', 'm97'), makeBlock('k98', 'm98'), makeBlock('k99', 'm99')]
     await nextTick()
+    await nextTick()
     const bottomStubs = wrapper.findAll('.block-stub').map((w) => w.element as HTMLElement)
     vi.spyOn(bottomStubs[0]!, 'getBoundingClientRect').mockReturnValue({ top: -200, bottom: -10 } as DOMRect)
     vi.spyOn(bottomStubs[1]!, 'getBoundingClientRect').mockReturnValue({ top: 4, bottom: 240 } as DOMRect)

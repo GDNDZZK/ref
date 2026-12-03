@@ -522,6 +522,13 @@ fn find_custom_cmd<'a>(
         .find(|c| c.name.eq_ignore_ascii_case(name))
 }
 
+struct FilteredHistoryCache {
+    creator: Option<String>,
+    query: Option<String>,
+    sessions: Vec<SessionInfo>,
+    total: usize,
+}
+
 pub struct App {
     pub client: Client,
     pub cwd: String,
@@ -592,7 +599,7 @@ pub struct App {
     /// Latest `ListHistory` (`exclude_live: Some(true)`) page state for the open `Kind::Sessions` dialog:
     /// `(creator, query, sessions, total)`. Kept isolated from `history_list` so dialog pagination
     /// never shrinks the background cache or mixes `total` definitions.
-    history_filtered: Option<(Option<String>, Option<String>, Vec<SessionInfo>, usize)>,
+    history_filtered: Option<FilteredHistoryCache>,
     /// Debounced `Kind::Sessions` filter query deadline.
     pub sessions_due: Option<Instant>,
     /// Sessions we've asked to attach (watch) and are waiting on.
@@ -1669,8 +1676,8 @@ impl App {
                     if let Some(s) = self.history_list.iter_mut().find(|s| s.id == info.id) {
                         *s = info.clone();
                     }
-                    if let Some((_, _, list, _)) = &mut self.history_filtered
-                        && let Some(s) = list.iter_mut().find(|s| s.id == info.id)
+                    if let Some(cache) = &mut self.history_filtered
+                        && let Some(s) = cache.sessions.iter_mut().find(|s| s.id == info.id)
                     {
                         *s = info;
                     }
@@ -2914,15 +2921,20 @@ impl App {
         }
         let total = history_total_of(result, offset, s.len());
         if append {
-            if let Some((fc, fq, list, ftotal)) = &mut self.history_filtered
-                && *fc == creator
-                && *fq == query
+            if let Some(cache) = &mut self.history_filtered
+                && cache.creator == creator
+                && cache.query == query
             {
-                *ftotal = total;
-                append_unique_sessions(list, s.clone());
+                cache.total = total;
+                append_unique_sessions(&mut cache.sessions, s.clone());
             }
         } else {
-            self.history_filtered = Some((creator.clone(), query.clone(), s.clone(), total));
+            self.history_filtered = Some(FilteredHistoryCache {
+                creator: creator.clone(),
+                query: query.clone(),
+                sessions: s.clone(),
+                total,
+            });
         }
         if creator.is_none() && query.is_none() {
             upsert_unique_sessions(&mut self.history_list, s);
@@ -2980,11 +2992,11 @@ impl App {
         creator: &Option<String>,
         query: &Option<String>,
     ) -> (usize, usize) {
-        if let Some((fc, fq, list, total)) = &self.history_filtered
-            && fc == creator
-            && fq == query
+        if let Some(cache) = &self.history_filtered
+            && &cache.creator == creator
+            && &cache.query == query
         {
-            (list.len(), *total)
+            (cache.sessions.len(), cache.total)
         } else {
             (0, 0)
         }
@@ -3060,20 +3072,17 @@ impl App {
         let Some(filter) = self.session_dialog_filter() else {
             return;
         };
-        let keep_filtered = self
-            .history_filtered
-            .as_ref()
-            .is_some_and(|(fc, fq, _, _)| {
-                filter != (None, None)
-                    && *fc == filter.0
-                    && fq.as_deref().is_none_or(|prev| {
-                        let prev_l = prev.to_lowercase();
-                        filter
-                            .1
-                            .as_deref()
-                            .is_some_and(|q| q.to_lowercase().contains(&prev_l))
-                    })
-            });
+        let keep_filtered = self.history_filtered.as_ref().is_some_and(|cache| {
+            filter != (None, None)
+                && cache.creator == filter.0
+                && cache.query.as_deref().is_none_or(|prev| {
+                    let prev_l = prev.to_lowercase();
+                    filter
+                        .1
+                        .as_deref()
+                        .is_some_and(|q| q.to_lowercase().contains(&prev_l))
+                })
+        });
         if !keep_filtered && self.history_filtered.take().is_some() {
             self.refresh_session_dialog();
         }
@@ -3104,16 +3113,16 @@ impl App {
         let Some((cur_creator, cur_query)) = self.session_dialog_filter() else {
             return &self.history_list;
         };
-        if let Some((fc, fq, list, _)) = &self.history_filtered
-            && *fc == cur_creator
-            && fq.as_deref().is_none_or(|prev| {
+        if let Some(cache) = &self.history_filtered
+            && cache.creator == cur_creator
+            && cache.query.as_deref().is_none_or(|prev| {
                 let prev_l = prev.to_lowercase();
                 cur_query
                     .as_deref()
                     .is_some_and(|q| q.to_lowercase().contains(&prev_l))
             })
         {
-            return list;
+            return &cache.sessions;
         }
         &self.history_list
     }
@@ -3129,7 +3138,7 @@ impl App {
         let extra_history_owned = self
             .history_filtered
             .as_ref()
-            .map(|(_, _, l, _)| l.clone())
+            .map(|cache| cache.sessions.clone())
             .unwrap_or_default();
         let Some(Dialog::List(d)) = self.dialog.as_mut() else {
             return;
@@ -3758,11 +3767,11 @@ impl App {
         } else if let Some(sid) = key.strip_prefix(HISTORY_KEY_PREFIX) {
             let sid = sid.to_string();
             self.history_list.retain(|s| s.id != sid);
-            if let Some((_, _, list, ftotal)) = &mut self.history_filtered {
-                let f_before = list.len();
-                list.retain(|s| s.id != sid);
-                if list.len() < f_before {
-                    *ftotal = ftotal.saturating_sub(1);
+            if let Some(cache) = &mut self.history_filtered {
+                let f_before = cache.sessions.len();
+                cache.sessions.retain(|s| s.id != sid);
+                if cache.sessions.len() < f_before {
+                    cache.total = cache.total.saturating_sub(1);
                 }
             }
             self.req(

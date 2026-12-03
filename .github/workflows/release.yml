@@ -40,11 +40,11 @@ jobs:
           name: web-dist
           path: web/dist
           if-no-files-found: error
-      - name: Stage Mermaid bundle for GUI builds
+      - name: Stage ES2016 Mermaid bundle for GUI builds
         shell: bash
         run: |
           mkdir -p mermaid-bundle
-          cp -L web/node_modules/pele/dist/pele.global.js mermaid-bundle/pele.global.js
+          node web/scripts/build-gui-mermaid.mjs mermaid-bundle/pele.global.js
       - uses: actions/upload-artifact@v7
         with:
           name: mermaid-bundle
@@ -134,14 +134,14 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: mermaid-bundle
-          path: web/node_modules/pele/dist
+          path: mermaid-bundle
       - name: Unpack the programs
         shell: bash
         run: |
           mkdir programs
           tar -xzf programs.tar.gz -C programs
 
-      - name: Compute GUI display version
+      - name: Compute GUI display version and Mermaid bundle path
         shell: bash
         run: |
           set -euo pipefail
@@ -152,14 +152,16 @@ jobs:
             [[ -n "$cargo_version" ]] || { echo "::error::No workspace version found in Cargo.toml"; exit 1; }
             display_version="${cargo_version}-dev.${GITHUB_SHA::7}"
           fi
+          mermaid_bundle="$PWD/mermaid-bundle/pele.global.js"
+          [[ "$RUNNER_OS" == Windows ]] && mermaid_bundle="$(cygpath -m "$mermaid_bundle")"
           echo "REF_GUI_DISPLAY_VERSION=$display_version" >> "$GITHUB_ENV"
+          echo "REF_GUI_MERMAID_BUNDLE=$mermaid_bundle" >> "$GITHUB_ENV"
 
       - uses: ./.github/actions/gui-deps
       # CMAKE_INSTALL_BINDIR=. puts ref-gui at the top of the install folder, see gui/cmake/Deploy.cmake.
       - uses: ./.github/actions/gui-build
         with:
-          cmake-args: -DCMAKE_INSTALL_BINDIR=. -DREF_GUI_DISPLAY_VERSION=${{ env.REF_GUI_DISPLAY_VERSION }} -DREF_GUI_REQUIRE_MERMAID=ON
-
+          cmake-args: -DCMAKE_INSTALL_BINDIR=. -DREF_GUI_DISPLAY_VERSION=${{ env.REF_GUI_DISPLAY_VERSION }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_MERMAID_BUNDLE=${{ env.REF_GUI_MERMAID_BUNDLE }}
       - name: Deploy the GUI
         shell: bash
         run: cmake --install "$REF_GUI_BUILD_DIR" --prefix "${RUNNER_TEMP//\\//}/gui-stage"

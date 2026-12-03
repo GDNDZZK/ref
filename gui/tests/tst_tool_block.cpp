@@ -1208,6 +1208,10 @@ void TestToolBlock::scrubberIsMonotonicAndConstantSizeWithMixedMessageHeights()
 		QVERIFY(std::abs(thumbH - initialThumbHeight) < 0.01);
 		prevFraction = frac;
 	}
+	const qreal finalMaxY = view->property("maxContentY").toReal();
+	QVERIFY(QMetaObject::invokeMethod(view, "scrollTo", Q_ARG(QVariant, finalMaxY), Q_ARG(QVariant, false)));
+	QCoreApplication::processEvents();
+	QVERIFY(scrollBar->property("displayFraction").toReal() >= prevFraction - 0.0001);
 	QTRY_VERIFY(std::abs(scrollBar->property("displayFraction").toReal() - 1.0) < 0.001);
 
 	view->setProperty("session", QVariant::fromValue<QObject*>(nullptr));

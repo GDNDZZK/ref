@@ -58,7 +58,7 @@ Item {
 
 	x: 0
 	y: 0
-	z: -1
+	z: 0
 	width: target ? target.width : 0
 	height: target ? target.height : 0
 
@@ -68,11 +68,21 @@ Item {
 		property bool coasting: false
 	}
 
-	function attachToTarget() {
-		if (target && scroller.parent !== target)
-			scroller.parent = target
+	function stackBehindContent() {
+		if (target && scroller.parent === target && target.contentItem
+				&& target.contentItem !== scroller && target.contentItem.parent === target)
+			scroller.stackBefore(target.contentItem)
 	}
 
+	function attachToTarget() {
+		if (!target)
+			return
+		if (scroller.parent !== target)
+			scroller.parent = target
+		stackBehindContent()
+	}
+
+	onParentChanged: stackBehindContent()
 	onTargetChanged: {
 		stop()
 		attachToTarget()

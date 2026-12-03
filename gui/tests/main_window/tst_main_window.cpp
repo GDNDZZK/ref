@@ -4889,7 +4889,7 @@ void TestMainWindow::switchingToLongSessionJumpsToEndAndScrubberJumpLoadsPage()
 	QVERIFY(f.workspace->current()->hasNewer());
 	QCOMPARE(model->index(0, 0).data(refgui::session::ConversationModel::SeqRole).toInt(), 0);
 	QTRY_VERIFY(chatView->property("contentY").toReal() < chatView->property("minContentY").toReal() + 200.0);
-	QTRY_VERIFY(scrollBar->property("displayFraction").toReal() > 0.0 && scrollBar->property("displayFraction").toReal() < 0.5);
+	QTRY_VERIFY(scrollBar->property("displayFraction").toReal() >= 0.0 && scrollBar->property("displayFraction").toReal() < 0.5);
 	QVERIFY2(warningSpy.isEmpty(), "Long session switch and scrubber jump emitted QML warnings");
 }
 

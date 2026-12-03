@@ -282,8 +282,87 @@ if (!String.prototype.replaceAll) {
 			if (!search.global) { throw new TypeError('String.prototype.replaceAll called with a non-global RegExp'); }
 			return this.replace(search, replacement);
 		}
-		const escaped = String(search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+		var escaped = String(search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 		return this.replace(new RegExp(escaped, 'g'), replacement);
+	};
+}
+if (!String.prototype.matchAll) {
+	String.prototype.matchAll = function(rx) {
+		var flags = rx instanceof RegExp ? rx.flags : 'g';
+		if (flags.indexOf('g') === -1) { throw new TypeError('String.prototype.matchAll called with a non-global RegExp'); }
+		var clone = new RegExp(rx instanceof RegExp ? rx.source : String(rx), flags);
+		var str = String(this);
+		var matches = [];
+		var m;
+		while ((m = clone.exec(str)) !== null) {
+			matches.push(m);
+			if (m[0].length === 0) { clone.lastIndex++; }
+		}
+		return matches;
+	};
+}
+if (!String.prototype.trimStart) {
+	String.prototype.trimStart = String.prototype.trimLeft || function() { return this.replace(/^\s+/, ''); };
+}
+if (!String.prototype.trimEnd) {
+	String.prototype.trimEnd = String.prototype.trimRight || function() { return this.replace(/\s+$/, ''); };
+}
+if (!String.prototype.padStart) {
+	String.prototype.padStart = function(len, pad) {
+		var s = String(this);
+		var p = pad === undefined ? ' ' : String(pad);
+		if (s.length >= len || p.length === 0) { return s; }
+		var need = len - s.length;
+		var prefix = '';
+		while (prefix.length < need) { prefix += p; }
+		return prefix.slice(0, need) + s;
+	};
+}
+if (!String.prototype.padEnd) {
+	String.prototype.padEnd = function(len, pad) {
+		var s = String(this);
+		var p = pad === undefined ? ' ' : String(pad);
+		if (s.length >= len || p.length === 0) { return s; }
+		var need = len - s.length;
+		var suffix = '';
+		while (suffix.length < need) { suffix += p; }
+		return s + suffix.slice(0, need);
+	};
+}
+if (!Object.entries) {
+	Object.entries = function(obj) {
+		var keys = Object.keys(obj);
+		var out = new Array(keys.length);
+		for (var i = 0; i < keys.length; ++i) { out[i] = [keys[i], obj[keys[i]]]; }
+		return out;
+	};
+}
+if (!Object.values) {
+	Object.values = function(obj) {
+		var keys = Object.keys(obj);
+		var out = new Array(keys.length);
+		for (var i = 0; i < keys.length; ++i) { out[i] = obj[keys[i]]; }
+		return out;
+	};
+}
+if (!Array.prototype.flat) {
+	Array.prototype.flat = function(depth) {
+		var d = depth === undefined ? 1 : Number(depth);
+		var out = [];
+		(function flatten(arr, cur) {
+			for (var i = 0; i < arr.length; ++i) {
+				if (i in arr) {
+					if (cur > 0 && Array.isArray(arr[i])) { flatten(arr[i], cur - 1); }
+					else { out.push(arr[i]); }
+				}
+			}
+		})(this, d);
+		return out;
+	};
+}
+if (!Array.prototype.flatMap) {
+	Array.prototype.flatMap = function(fn, thisArg) {
+		return this.map(fn, thisArg).flat(1);
 	};
 }
 )JS"_s;

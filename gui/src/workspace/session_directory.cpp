@@ -83,7 +83,6 @@ void SessionDirectory::setHistoryFilter(const QString& cwd, SessionListModel::Cr
 	++m_historyRequest;
 	++m_historyEpoch;
 	m_historyLoading = false;
-	m_historyResetPending = true;
 	m_loadedHistoryPages.clear();
 	m_loadingHistoryPages.clear();
 	if(refreshNow)
@@ -105,7 +104,6 @@ void SessionDirectory::setHistoryQuery(const QString& query)
 	++m_historyRequest;
 	++m_historyEpoch;
 	m_historyLoading = false;
-	m_historyResetPending = true;
 	m_loadedHistoryPages.clear();
 	m_loadingHistoryPages.clear();
 	m_historySearchTimer.start();
@@ -190,7 +188,6 @@ void SessionDirectory::reset()
 	++m_historyRequest;
 	++m_historyEpoch;
 	m_historyLoading = false;
-	m_historyResetPending = false;
 	++m_unfilteredHistoryRequest;
 	m_loadedHistoryPages.clear();
 	m_loadingHistoryPages.clear();
@@ -407,9 +404,8 @@ QCoro::Task<> SessionDirectory::loadHistory()
 	m_loadingHistoryPages.clear();
 	m_loadedHistoryPages.insert(0);
 	const int total = std::max(int(shown.size()), page->total);
-	const bool resetNeeded = std::exchange(m_historyResetPending, false) || !m_history.isPaged();
 	m_history.setKnownSessions(m_knownSessions.values());
-	if(resetNeeded)
+	if(!m_history.isPaged())
 	{
 		m_history.resetPaged(total, HistoryPageSize);
 		m_history.setPage(0, shown, total);

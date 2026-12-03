@@ -367,44 +367,66 @@ void SessionListModel::refreshPaged(const QList<proto::SessionInfo>& firstPage, 
 	}
 	const int oldCount = count();
 	const int nextTotal = std::max(std::max(0, total), int(firstPage.size()));
-	if(nextTotal > m_pagedTotal)
-	{
-		beginInsertRows({}, m_pagedTotal, nextTotal - 1);
-		m_rows.resize(nextTotal);
-		m_pagedTotal = nextTotal;
-		endInsertRows();
-	}
-	else if(nextTotal < m_pagedTotal)
-	{
-		beginRemoveRows({}, nextTotal, m_pagedTotal - 1);
-		m_rows.resize(nextTotal);
-		m_pagedTotal = nextTotal;
-		endRemoveRows();
-	}
 	m_all.clear();
 	m_requestedPages.clear();
 	if(nextTotal > 0)
 	{
 		m_requestedPages.insert(0);
 	}
-	for(int i = 0; i < nextTotal; ++i)
+	QList<Row> wanted;
+	wanted.reserve(firstPage.size());
+	QSet<QString> keepIds;
+	keepIds.reserve(firstPage.size());
+	for(const proto::SessionInfo& info : firstPage)
 	{
-		if(i < firstPage.size())
+		m_all.insert(info.id, info);
+		keepIds.insert(info.id);
+		wanted.append(toRow(info));
+	}
+
+	// Remove non-surviving runs in batches from back to front so surviving page-0 delegates
+	// (e.g. a HistoryRow whose ContextMenu is closing) stay alive across filter refreshes.
+	QSet<QString> keptSeen;
+	keptSeen.reserve(firstPage.size());
+	qsizetype runEnd = -1;
+	const auto flushRun = [this, &runEnd](qsizetype runStart) {
+		if(runEnd < runStart)
 		{
-			const proto::SessionInfo& info = firstPage.at(i);
-			m_all.insert(info.id, info);
-			m_rows[i] = toRow(info);
+			return;
 		}
-		else
+		beginRemoveRows({}, int(runStart), int(runEnd));
+		m_rows.remove(runStart, runEnd - runStart + 1);
+		endRemoveRows();
+		runEnd = -1;
+	};
+	for(qsizetype i = m_rows.size() - 1; i >= 0; --i)
+	{
+		const Row& row = m_rows.at(i);
+		const bool keep = row.loaded && keepIds.contains(row.id) && !keptSeen.contains(row.id);
+		if(keep)
 		{
-			m_rows[i] = Row{};
+			flushRun(i + 1);
+			keptSeen.insert(row.id);
+		}
+		else if(runEnd < 0)
+		{
+			runEnd = i;
 		}
 	}
+	flushRun(0);
+
+	for(qsizetype i = 0; i < wanted.size(); ++i)
+	{
+		placeRow(i, wanted.at(i));
+	}
+	if(nextTotal > int(m_rows.size()))
+	{
+		beginInsertRows({}, int(m_rows.size()), nextTotal - 1);
+		m_rows.resize(nextTotal);
+		endInsertRows();
+	}
+	m_pagedTotal = int(m_rows.size());
 	updatePagedRootColors();
-	if(nextTotal > 0)
-	{
-		emit dataChanged(index(0), index(nextTotal - 1));
-	}
 	updatePinnedCount();
 	if(count() != oldCount)
 	{

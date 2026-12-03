@@ -134,7 +134,6 @@ private:
 	QSet<int> m_loadingHistoryPages;
 	bool m_historyLoaded = false;
 	bool m_historyLoading = false;
-	bool m_historyResetPending = false;
 	bool m_watchAll = false;
 };
 
