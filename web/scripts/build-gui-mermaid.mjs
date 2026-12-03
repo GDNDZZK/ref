@@ -27,6 +27,18 @@ function parseArgs(argv) {
   return { input, output }
 }
 
+// Qt 6 QJSEngine implements ES2016 and rejects ES2018 Unicode property escapes (\p{L}, \p{N}) in RegExp.
+const ES2016_LETTER_DIGIT_RANGE =
+  'A-Za-z0-9\\u00C0-\\u024F\\u0370-\\u1FFF\\u2E80-\\u9FFF\\uAC00-\\uD7AF\\uF900-\\uFAFF'
+
+function downlevelUnicodePropertyEscapes(code) {
+  const lowered = code.replaceAll('\\p{L}\\p{N}', ES2016_LETTER_DIGIT_RANGE)
+  if (/\\[pP]\{[^}]+\}/.test(lowered)) {
+    throw new Error('Unhandled Unicode property escape (\\p{...}/\\P{...}) remains for QJSEngine')
+  }
+  return lowered
+}
+
 function main() {
   const { input, output } = parseArgs(process.argv.slice(2))
   const source = fs.readFileSync(input, 'utf8')
@@ -45,9 +57,10 @@ function main() {
       .join('\n')
     throw new Error(`Failed to transpile ${input} to ES2016:\n${summary}`)
   }
+  const es2016 = downlevelUnicodePropertyEscapes(result.outputText)
   fs.mkdirSync(path.dirname(output), { recursive: true })
   const tmpOutput = `${output}.tmp.${process.pid}`
-  fs.writeFileSync(tmpOutput, result.outputText, 'utf8')
+  fs.writeFileSync(tmpOutput, es2016, 'utf8')
   fs.renameSync(tmpOutput, output)
 }
 

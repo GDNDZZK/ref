@@ -71,7 +71,7 @@ Item {
 	function stackBehindContent() {
 		if (target && scroller.parent === target && target.contentItem
 				&& target.contentItem !== scroller && target.contentItem.parent === target)
-			scroller.stackBefore(target.contentItem)
+			ItemStackOrder.stackBefore(scroller, target.contentItem)
 	}
 
 	function attachToTarget() {

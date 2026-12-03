@@ -262,6 +262,7 @@ endforeach()
 refgui_add_test(tst_tool_block
 	SOURCES session_test_data.h
 		${PROJECT_SOURCE_DIR}/src/app/clipboard.h
+		${PROJECT_SOURCE_DIR}/src/app/item_stack_order.h
 		${PROJECT_SOURCE_DIR}/src/app/link_colorizer.cpp
 		${PROJECT_SOURCE_DIR}/src/app/link_colorizer.h
 		${PROJECT_SOURCE_DIR}/src/app/system_fonts.h
