@@ -107,18 +107,33 @@ describe('ToolQuestion', () => {
     wrapper.unmount()
   })
 
-  it('uses enterkeyhint="done" and Confirm label in tabbed mode and advances on submit', async () => {
+  it('uses enterkeyhint="done" and Next label in tabbed single-choice mode and advances on submit', async () => {
     const { wrapper, form } = mountCard(question(), question({ header: 'Second' }))
     await wrapper.findAll('.option')[2]!.trigger('click')
     const customForm = wrapper.get('form[data-question-form]')
     expect(customForm.get('input.field').attributes('enterkeyhint')).toBe('done')
-    expect(customForm.get('button.custom-submit').text()).toBe('Confirm')
+    expect(customForm.get('button.custom-submit').text()).toBe('Next')
     await customForm.get('input.field').setValue('Tab one custom')
     await customForm.trigger('submit')
     expect(wrapper.emitted('answer')).toBeUndefined()
     expect(form.tab).toBe(1)
     expect(form.editing).toBe(false)
     expect(form.answers()[0]).toEqual(['Tab one custom'])
+    wrapper.unmount()
+  })
+
+  it('uses enterkeyhint="done" and Done label in multiple-choice mode and keeps the current tab on submit', async () => {
+    const { wrapper, form } = mountCard(question({ multiple: true }))
+    await wrapper.findAll('.option')[2]!.trigger('click')
+    const customForm = wrapper.get('form[data-question-form]')
+    expect(customForm.get('input.field').attributes('enterkeyhint')).toBe('done')
+    expect(customForm.get('button.custom-submit').text()).toBe('Done')
+    await customForm.get('input.field').setValue('Custom choice')
+    await customForm.trigger('submit')
+    expect(wrapper.emitted('answer')).toBeUndefined()
+    expect(form.tab).toBe(0)
+    expect(form.editing).toBe(false)
+    expect(form.answers()[0]).toContain('Custom choice')
     wrapper.unmount()
   })
 

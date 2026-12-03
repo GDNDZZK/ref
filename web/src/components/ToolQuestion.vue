@@ -40,6 +40,11 @@ const question = computed(() => current.value?.questions[current.value.tab])
 const choice = computed(() => current.value?.choices[current.value.tab]) // what is chosen for `question`
 const customEmpty = computed(() => (choice.value?.customText.trim() ?? '') === '')
 const customEnterKeyHint = computed<'send' | 'done'>(() => (current.value?.tabbed ? 'done' : 'send'))
+const customSubmitLabel = computed(() => {
+  if (!current.value?.tabbed) return t('question.submit')
+  if (question.value?.multiple) return t('question.done')
+  return t('question.next')
+})
 const rows = computed(() => {
   const form = current.value
   const item = question.value
@@ -184,7 +189,7 @@ watch(
                   @keydown.enter="onFieldEnter"
                 />
                 <button type="submit" class="action primary custom-submit" :disabled="customEmpty">
-                  {{ current.tabbed ? t('question.confirm') : t('question.submit') }}
+                  {{ customSubmitLabel }}
                 </button>
               </form>
             </li>

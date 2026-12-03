@@ -528,6 +528,8 @@
     "default": "(default)",
     "confirm": "Confirm",
     "submit": "Submit",
+    "next": "Next",
+    "done": "Done",
     "dismiss": "Dismiss",
     "unanswered": "Unanswered",
     "hintSingle": "↑↓ or j/k move · 1-9, Space or Enter to pick · Esc dismiss",
