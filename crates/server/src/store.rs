@@ -1188,9 +1188,8 @@ fn fail(c: Cmd, msg: &str) {
         Cmd::ResolveId(_, r) => answer(r, Err(m)),
         Cmd::IdsByName(_, r) => answer(r, Err(m)),
         Cmd::CountExcluding { reply, .. } => answer(reply, Err(m)),
-        Cmd::PageExcluding { reply, .. }
-        | Cmd::PageForExcluding { reply, .. }
-        | Cmd::List { reply, .. } => answer(reply, Err(m)),
+        Cmd::PageExcluding { reply, .. } | Cmd::List { reply, .. } => answer(reply, Err(m)),
+        Cmd::PageForExcluding { reply, .. } => answer(reply, Err(m)),
         Cmd::Infos(_, r) => answer(r, Err(m)),
         Cmd::DeleteSession(_, r) => answer(r, Err(m)),
         Cmd::Flush(r) => answer(r, Err(m)),

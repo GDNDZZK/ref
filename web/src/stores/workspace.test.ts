@@ -19,6 +19,7 @@ const api = {
   listHistory: vi.fn(),
   listHistoryPage: vi.fn(),
   watchAll: vi.fn(),
+  setAgent: vi.fn(),
   setCwd: vi.fn(),
   listGroups: vi.fn(),
   restoreGroupMember: vi.fn(),
