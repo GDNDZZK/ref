@@ -191,19 +191,14 @@ Item {
 					return
 				lightbox.close()
 			}
-		}
-		WheelHandler {
-			target: null
-			enabled: lightbox.shown
-			blocking: true
-			acceptedDevices: PointerDevice.AllDevices
-			onWheel: event => {
-				const angleX = event.angleDelta.x
-				const angleY = event.angleDelta.y
-				const pixelX = event.pixelDelta.x
-				const pixelY = event.pixelDelta.y
-				const isCtrl = (event.modifiers & Qt.ControlModifier) !== 0
-				const isTouchpadScroll = !isCtrl && (event.phase !== Qt.NoScrollPhase || pixelX !== 0 || pixelY !== 0)
+			onWheel: wheel => {
+				const angleX = wheel.angleDelta.x
+				const angleY = wheel.angleDelta.y
+				const pixelX = wheel.pixelDelta.x
+				const pixelY = wheel.pixelDelta.y
+				const isCtrl = (wheel.modifiers & Qt.ControlModifier) !== 0
+				const hasPhase = wheel.phase !== undefined && wheel.phase !== Qt.NoScrollPhase
+				const isTouchpadScroll = !isCtrl && (hasPhase || pixelX !== 0 || pixelY !== 0)
 				if (isTouchpadScroll) {
 					if (lightbox.zoom > 1.0) {
 						const dx = pixelX !== 0 ? pixelX : (angleX / 120) * 48
@@ -211,7 +206,7 @@ Item {
 						lightbox.panX += dx
 						lightbox.panY += dy
 					}
-					event.accepted = true
+					wheel.accepted = true
 					return
 				}
 				const delta = pixelY !== 0 ? pixelY : angleY
@@ -226,7 +221,7 @@ Item {
 						lightbox.zoomBy(1 / lightbox.wheelZoomStep)
 					}
 				}
-				event.accepted = true
+				wheel.accepted = true
 			}
 		}
 	}

@@ -4016,6 +4016,9 @@ void TestMainWindow::lightboxNavigatesZoomsAndResets()
 	QCoreApplication::sendEvent(window, &touchpadPan);
 	QTRY_VERIFY(qAbs(lightbox->property("panX").toReal() - 24.0) < 0.5);
 	QVERIFY(qAbs(lightbox->property("panY").toReal() - (-18.0)) < 0.5);
+	QWheelEvent touchpadHorizPan(centerScene, centerGlobal, QPoint(16, 0), QPoint(), Qt::NoButton, Qt::NoModifier, Qt::ScrollUpdate, false);
+	QCoreApplication::sendEvent(window, &touchpadHorizPan);
+	QTRY_VERIFY(qAbs(lightbox->property("panX").toReal() - 40.0) < 0.5);
 	QVERIFY(qAbs(lightbox->property("zoom").toReal() - zoomAfterPinch) < 0.001);
 	// Ctrl+wheel (e.g., Windows Precision Touchpad pinch) zooms smoothly, then reset.
 	QWheelEvent ctrlPinch(centerScene, centerGlobal, QPoint(), QPoint(0, 120), Qt::NoButton, Qt::ControlModifier, Qt::NoScrollPhase, false);
