@@ -1358,8 +1358,29 @@ void TestToolBlock::loadOlderDoesNotChainWithoutUserScroll()
 	QSignalSpy olderSpy(view, SIGNAL(loadOlderRequested()));
 	QTRY_VERIFY(view->property("maxContentY").toReal() > view->property("minContentY").toReal() + 600.0);
 	QTRY_VERIFY(!view->property("pendingJumpToEnd").toBool());
-	const qreal minY = view->property("minContentY").toReal();
-	QVERIFY(QMetaObject::invokeMethod(view, "scrollTo", Q_ARG(QVariant, minY), Q_ARG(QVariant, false)));
+	auto scrollToSettledTop = [&] {
+		QVERIFY(QMetaObject::invokeMethod(view, "positionViewAtBeginning"));
+		QVERIFY(QMetaObject::invokeMethod(view, "forceLayout"));
+		QCoreApplication::processEvents();
+		for(int attempt = 0; attempt < 4; ++attempt)
+		{
+			const qreal minY = view->property("minContentY").toReal();
+			QVERIFY(QMetaObject::invokeMethod(view, "scrollTo", Q_ARG(QVariant, minY), Q_ARG(QVariant, false)));
+			QCoreApplication::processEvents();
+			if(std::abs(view->property("contentY").toReal() - view->property("minContentY").toReal()) <= 0.5)
+			{
+				break;
+			}
+		}
+		QVERIFY2(std::abs(view->property("contentY").toReal() - view->property("minContentY").toReal()) <= 1.0,
+		         qPrintable(u"contentY=%1 minContentY=%2"_s.arg(view->property("contentY").toReal())
+		                        .arg(view->property("minContentY").toReal())));
+	};
+	scrollToSettledTop();
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
 	QCOMPARE(olderSpy.count(), 0);
 
 	const QPointF localCenter(WindowWidth / 2.0, WindowHeight / 2.0);
@@ -1367,7 +1388,8 @@ void TestToolBlock::loadOlderDoesNotChainWithoutUserScroll()
 	QWheelEvent upAtTop(localCenter, globalCenter, QPoint(), QPoint(0, 120),
 	                    Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
 	QCoreApplication::sendEvent(&window, &upAtTop);
-	QCOMPARE(olderSpy.count(), 1);
+	QTRY_COMPARE(olderSpy.count(), 1);
+	QTRY_VERIFY(!view->property("wheeling").toBool());
 
 	// Simulate SessionController::loadOlder() completing: prependPage + synchronous loadingOlder=false.
 	view->setProperty("loadingOlder", true);
@@ -1381,14 +1403,16 @@ void TestToolBlock::loadOlderDoesNotChainWithoutUserScroll()
 	QCOMPARE(olderSpy.count(), 1);
 
 	// A deliberate upward wheel notch at the top boundary requests the next older page.
-	const qreal newMinY = view->property("minContentY").toReal();
-	QVERIFY(QMetaObject::invokeMethod(view, "scrollTo", Q_ARG(QVariant, newMinY), Q_ARG(QVariant, false)));
+	scrollToSettledTop();
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
 	QCOMPARE(olderSpy.count(), 1);
 	QWheelEvent upAgain(localCenter, globalCenter, QPoint(), QPoint(0, 120),
 	                    Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
 	QCoreApplication::sendEvent(&window, &upAgain);
-	QCOMPARE(olderSpy.count(), 2);
-
+	QTRY_COMPARE(olderSpy.count(), 2);
 	view->setProperty("session", QVariant::fromValue<QObject*>(nullptr));
 	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
 }
