@@ -1383,6 +1383,7 @@ void TestToolBlock::loadOlderDoesNotChainWithoutUserScroll()
 	// A deliberate upward wheel notch at the top boundary requests the next older page.
 	const qreal newMinY = view->property("minContentY").toReal();
 	QVERIFY(QMetaObject::invokeMethod(view, "scrollTo", Q_ARG(QVariant, newMinY), Q_ARG(QVariant, false)));
+	QCOMPARE(olderSpy.count(), 1);
 	QWheelEvent upAgain(localCenter, globalCenter, QPoint(), QPoint(0, 120),
 	                    Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
 	QCoreApplication::sendEvent(&window, &upAgain);

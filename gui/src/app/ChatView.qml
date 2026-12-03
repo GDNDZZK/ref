@@ -599,7 +599,7 @@ ListView {
 		updateScrollMetrics()
 		if (trimmingWindow || pendingJumpToEnd || pendingJumpSeq !== -2)
 			return
-		const userScrolling = scroller.active || dragging || flicking
+		const userScrolling = scroller.userScrolling || dragging || flicking
 		if (!userScrolling)
 			return
 		if (contentY < prevY)

@@ -50,6 +50,7 @@ SmoothWheelItem {
 	readonly property real arrivalThreshold: 1.0
 	readonly property real snapRemainingThreshold: 1.5
 	readonly property bool active: motion.wheeling || motion.coasting || activityTimer.running
+	readonly property bool userScrolling: motion.wheeling || motion.coasting || motion.touchScrolling
 
 	signal userScrolled()
 	signal followEngaged()
@@ -67,6 +68,7 @@ SmoothWheelItem {
 		id: motion
 		property bool wheeling: false
 		property bool coasting: false
+		property bool touchScrolling: false
 	}
 
 	function stackBehindContent() {
@@ -250,6 +252,7 @@ SmoothWheelItem {
 		}
 		if (deltaY < 0 && target.contentY <= minContentY) {
 			stopWheel()
+			followReleased()
 			boundaryOverscroll(-1)
 			return
 		}
@@ -259,10 +262,15 @@ SmoothWheelItem {
 		wheelRemaining = Math.max(minContentY - target.contentY, Math.min(maxContentY - target.contentY, desired))
 		if (Math.abs(wheelRemaining) < arrivalThreshold) {
 			stopWheel()
-			if (deltaY > 0 && target.contentY + desired >= maxContentY) {
+			if (deltaY < 0 && target.contentY + desired <= minContentY) {
+				target.contentY = minContentY
+				boundaryOverscroll(-1)
+			} else if (deltaY > 0 && target.contentY + desired >= maxContentY) {
 				target.contentY = maxContentY
 				if (canEngageFollow)
 					followEngaged()
+				else if (!followMode)
+					boundaryOverscroll(1)
 			}
 			return
 		}
@@ -351,11 +359,21 @@ SmoothWheelItem {
 		}
 		if (resetMotion && motion.coasting && deltaY * coastVelocity < 0)
 			stopCoast()
-		if (deltaY < 0 && target.contentY <= minContentY + boundEpsilon)
-			boundaryOverscroll(-1)
-		else if (deltaY > 0 && !followMode && !canEngageFollow && target.contentY >= maxContentY - boundEpsilon)
-			boundaryOverscroll(1)
-		scrollTo(target.contentY + deltaY, false)
+		const prevY = target.contentY
+		motion.touchScrolling = true
+		try {
+			scrollTo(target.contentY + deltaY, false)
+		} finally {
+			motion.touchScrolling = false
+		}
+		if (target.contentY === prevY) {
+			if (deltaY < 0 && target.contentY <= minContentY + boundEpsilon) {
+				followReleased()
+				boundaryOverscroll(-1)
+			} else if (deltaY > 0 && !followMode && !canEngageFollow && target.contentY >= maxContentY - boundEpsilon) {
+				boundaryOverscroll(1)
+			}
+		}
 		if (sampleVelocity)
 			sampleTouchVelocity(deltaY, Date.now())
 		return true
