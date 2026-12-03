@@ -224,6 +224,7 @@ fn leader(app: &mut App, k: KeyEvent) {
 }
 
 fn dialog_key(app: &mut App, k: KeyEvent) {
+    let mut check_more = false;
     match app.dialog.as_mut() {
         Some(Dialog::Help(h)) => match k.code {
             KeyCode::Up | KeyCode::Char('k') => h.scroll_by(-1),
@@ -264,11 +265,20 @@ fn dialog_key(app: &mut App, k: KeyEvent) {
                 }
             }
             KeyCode::Up => d.move_sel(-1),
-            KeyCode::Down => d.move_sel(1),
+            KeyCode::Down => {
+                d.move_sel(1);
+                check_more = d.kind == Kind::Sessions;
+            }
             KeyCode::Char('p') if k.modifiers == CTRL => d.move_sel(-1),
-            KeyCode::Char('n') if k.modifiers == CTRL => d.move_sel(1),
+            KeyCode::Char('n') if k.modifiers == CTRL => {
+                d.move_sel(1);
+                check_more = d.kind == Kind::Sessions;
+            }
             KeyCode::PageUp => d.page(-1),
-            KeyCode::PageDown => d.page(1),
+            KeyCode::PageDown => {
+                d.page(1);
+                check_more = d.kind == Kind::Sessions;
+            }
             KeyCode::Enter if k.modifiers.intersects(CTRL | ALT) && d.kind == Kind::Cd => {
                 app.cd_dialog_confirm_typed();
             }
@@ -348,6 +358,9 @@ fn dialog_key(app: &mut App, k: KeyEvent) {
             }
         }
         None => {}
+    }
+    if check_more {
+        app.maybe_load_more_sessions();
     }
 }
 
@@ -1330,12 +1343,21 @@ fn mouse(app: &mut App, me: MouseEvent) {
                 }
             }
             (Dialog::List(d), MouseEventKind::ScrollUp) => d.scroll(-1),
-            (Dialog::List(d), MouseEventKind::ScrollDown) => d.scroll(1),
+            (Dialog::List(d), MouseEventKind::ScrollDown) => {
+                d.scroll(1);
+                if d.kind == Kind::Sessions {
+                    app.maybe_load_more_sessions();
+                }
+            }
             (Dialog::List(d), MouseEventKind::Moved) => {
                 if let Some(i) = d.item_at(x, y) {
                     if d.sel != i {
+                        let down = d.kind == Kind::Sessions && i > d.sel;
                         d.sel = i;
                         d.confirm = None;
+                        if down {
+                            app.maybe_load_more_sessions();
+                        }
                     } else {
                         app.dirty = false;
                     }

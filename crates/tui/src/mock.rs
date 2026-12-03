@@ -52,6 +52,15 @@ struct StreamSpec {
     delay_ms: u64,
 }
 
+struct HistoryFilter {
+    cwd: Option<String>,
+    creator: Option<String>,
+    query: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    exclude_live: Option<bool>,
+}
+
 impl StreamSpec {
     fn text(chunk: usize, delay_ms: u64) -> Self {
         StreamSpec {
@@ -1218,9 +1227,21 @@ impl Mock {
             Request::ListHistory {
                 cwd,
                 limit,
+                offset,
+                exclude_live,
                 creator,
                 query,
-            } => self.on_list_history(request_id, cwd, creator, query, limit),
+            } => self.on_list_history(
+                request_id,
+                HistoryFilter {
+                    cwd,
+                    creator,
+                    query,
+                    limit,
+                    offset,
+                    exclude_live,
+                },
+            ),
             Request::CreateSession {
                 cwd,
                 agent,
@@ -1490,27 +1511,44 @@ impl Mock {
             .collect();
         self.ok(request_id, json!({ "sessions": list }));
     }
-    fn on_list_history(
-        &self,
-        request_id: Option<u64>,
-        cwd: Option<String>,
-        creator: Option<String>,
-        query: Option<String>,
-        limit: Option<usize>,
-    ) {
+    fn on_list_history(&self, request_id: Option<u64>, filter: HistoryFilter) {
+        let HistoryFilter {
+            cwd,
+            creator,
+            query,
+            limit,
+            offset,
+            exclude_live,
+        } = filter;
         let w = self.world();
-        let mut list: Vec<SessionInfo> = w.history.clone();
+        let exclude_live = exclude_live.unwrap_or(false);
+        let mut by_id: HashMap<String, SessionInfo> = w
+            .history
+            .iter()
+            .map(|s| (s.id.clone(), s.clone()))
+            .collect();
         for s in w.order.iter().filter_map(|i| w.sessions.get(i)) {
-            if !list.iter().any(|h| h.id == s.info.id) {
-                list.push(s.info.clone());
-            }
+            by_id.insert(s.info.id.clone(), s.info.clone());
         }
+        let mut list: Vec<SessionInfo> = if exclude_live {
+            w.history
+                .iter()
+                .filter(|h| !w.sessions.contains_key(&h.id))
+                .cloned()
+                .collect()
+        } else {
+            let mut all = w.history.clone();
+            for s in w.order.iter().filter_map(|i| w.sessions.get(i)) {
+                if !all.iter().any(|h| h.id == s.info.id) {
+                    all.push(s.info.clone());
+                }
+            }
+            all
+        };
         let cwd = normalize_filter(cwd);
         let creator = normalize_filter(creator);
         let query = normalize_filter(query);
         if cwd.is_some() || creator.is_some() || query.is_some() {
-            let by_id: HashMap<String, SessionInfo> =
-                list.iter().map(|s| (s.id.clone(), s.clone())).collect();
             let creator_lower = creator.as_deref().map(str::to_lowercase);
             let query_lower = query.as_deref().map(str::to_lowercase);
             list.retain(|s| {
@@ -1551,15 +1589,25 @@ impl Mock {
                 true
             });
         }
-        list.sort_by_key(|s| {
+        list.sort_by(|a, b| {
             (
-                std::cmp::Reverse(s.pinned_at.is_some()),
-                std::cmp::Reverse(s.pinned_at.unwrap_or(0)),
-                std::cmp::Reverse(s.updated_at),
+                std::cmp::Reverse(a.pinned_at.is_some()),
+                std::cmp::Reverse(a.pinned_at.unwrap_or(0)),
+                std::cmp::Reverse(a.updated_at),
+                std::cmp::Reverse(a.id.as_str()),
             )
+                .cmp(&(
+                    std::cmp::Reverse(b.pinned_at.is_some()),
+                    std::cmp::Reverse(b.pinned_at.unwrap_or(0)),
+                    std::cmp::Reverse(b.updated_at),
+                    std::cmp::Reverse(b.id.as_str()),
+                ))
         });
-        list.truncate(limit.unwrap_or(MOCK_HISTORY_DEFAULT_LIMIT));
-        self.ok(request_id, json!({ "sessions": list }));
+        let total = list.len();
+        let offset = offset.unwrap_or(0);
+        let limit = limit.unwrap_or(MOCK_HISTORY_DEFAULT_LIMIT);
+        let page: Vec<SessionInfo> = list.into_iter().skip(offset).take(limit).collect();
+        self.ok(request_id, json!({ "sessions": page, "total": total }));
     }
 
     fn on_create_session(

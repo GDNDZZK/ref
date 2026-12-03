@@ -681,6 +681,8 @@ async fn the_old_sessions_are_in_the_history() {
     let req = Request::ListHistory {
         cwd: None,
         limit: None,
+        offset: None,
+        exclude_live: None,
         creator: None,
         query: None,
     };
@@ -688,6 +690,7 @@ async fn the_old_sessions_are_in_the_history() {
     let stored = res["sessions"].as_array().unwrap();
     let old = stored.iter().filter(|s| s["live"] == false).count();
     assert_eq!(old, 3);
+    assert_eq!(res["total"].as_u64(), Some(stored.len() as u64));
     rig.finish().await;
 }
 

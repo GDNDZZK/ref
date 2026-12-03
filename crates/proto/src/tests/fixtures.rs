@@ -83,6 +83,8 @@ fn requests() -> Samples<ClientFrame> {
                 Request::ListHistory {
                     cwd: Some(PROJECT_DIR.into()),
                     limit: Some(50),
+                    offset: None,
+                    exclude_live: None,
                     creator: None,
                     query: None,
                 },
@@ -670,7 +672,7 @@ fn server_frames() -> Samples<ServerFrame> {
         ),
         (
             "response_list_history",
-            response(4, json!({"sessions": [failed_info()]})),
+            response(4, json!({"sessions": [failed_info()], "total": 1})),
         ),
         (
             "response_create_session",
@@ -1234,6 +1236,8 @@ fn list_history_filter_roundtrip() {
         Request::ListHistory {
             cwd: Some(PROJECT_DIR.into()),
             limit: Some(25),
+            offset: Some(50),
+            exclude_live: Some(true),
             creator: Some("user".into()),
             query: Some("parser".into()),
         },
@@ -1244,11 +1248,15 @@ fn list_history_filter_roundtrip() {
         Request::ListHistory {
             cwd,
             limit,
+            offset,
+            exclude_live,
             creator,
             query,
         } => {
             assert_eq!(cwd.as_deref(), Some(PROJECT_DIR));
             assert_eq!(limit, Some(25));
+            assert_eq!(offset, Some(50));
+            assert_eq!(exclude_live, Some(true));
             assert_eq!(creator.as_deref(), Some("user"));
             assert_eq!(query.as_deref(), Some("parser"));
         }

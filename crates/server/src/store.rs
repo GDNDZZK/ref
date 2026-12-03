@@ -117,6 +117,15 @@ type DbResult<T> = Result<T, StoreError>;
 
 type Reply<T> = mpsc::Sender<Result<T, String>>;
 
+#[derive(Debug, Default)]
+pub(crate) struct SessionQuery {
+    pub cwd: Option<String>,
+    pub creator: Option<String>,
+    pub extra_creator_ids: Vec<String>,
+    pub query: Option<String>,
+    pub exclude_ids: Vec<String>,
+}
+
 enum Cmd {
     Save(Box<Persisted>),
     Load(String, Reply<Persisted>),
@@ -149,6 +158,12 @@ enum Cmd {
         limit: usize,
         offset: usize,
         reply: Reply<Vec<SessionInfo>>,
+    },
+    PageForExcluding {
+        filter: SessionQuery,
+        limit: usize,
+        offset: usize,
+        reply: Reply<(Vec<SessionInfo>, usize)>,
     },
     List {
         cwd: Option<String>,
@@ -452,6 +467,31 @@ impl Store {
         .unwrap_or_else(|e| {
             tracing::warn!("paging history sessions failed: {e}");
             Vec::new()
+        })
+    }
+
+    pub(crate) fn page_for_excluding(
+        &self,
+        filter: SessionQuery,
+        limit: usize,
+        offset: usize,
+    ) -> (Vec<SessionInfo>, usize) {
+        let filter = SessionQuery {
+            cwd: normalize_filter(filter.cwd),
+            creator: normalize_filter(filter.creator),
+            extra_creator_ids: filter.extra_creator_ids,
+            query: normalize_filter(filter.query),
+            exclude_ids: filter.exclude_ids,
+        };
+        self.call(|reply| Cmd::PageForExcluding {
+            filter,
+            limit,
+            offset,
+            reply,
+        })
+        .unwrap_or_else(|e| {
+            tracing::warn!("paging history sessions failed: {e}");
+            (Vec::new(), 0)
         })
     }
 
@@ -967,6 +1007,14 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>) {
                         ),
                     );
                 }
+                Cmd::PageForExcluding {
+                    filter,
+                    limit,
+                    offset,
+                    reply,
+                } => {
+                    answer(reply, page_for_excluding(db, &filter, limit, offset));
+                }
                 Cmd::List {
                     cwd,
                     creator,
@@ -1140,7 +1188,9 @@ fn fail(c: Cmd, msg: &str) {
         Cmd::ResolveId(_, r) => answer(r, Err(m)),
         Cmd::IdsByName(_, r) => answer(r, Err(m)),
         Cmd::CountExcluding { reply, .. } => answer(reply, Err(m)),
-        Cmd::PageExcluding { reply, .. } | Cmd::List { reply, .. } => answer(reply, Err(m)),
+        Cmd::PageExcluding { reply, .. }
+        | Cmd::PageForExcluding { reply, .. }
+        | Cmd::List { reply, .. } => answer(reply, Err(m)),
         Cmd::Infos(_, r) => answer(r, Err(m)),
         Cmd::DeleteSession(_, r) => answer(r, Err(m)),
         Cmd::Flush(r) => answer(r, Err(m)),
@@ -1643,6 +1693,24 @@ fn count_excluding(
     Ok(n.max(0) as usize)
 }
 
+fn read_session_infos(
+    db: &Connection,
+    sql: &str,
+    params: Vec<SqlValue>,
+) -> DbResult<Vec<SessionInfo>> {
+    let mut stmt = db.prepare(sql)?;
+    let rows = stmt.query_map(params_from_iter(params), |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for r in rows {
+        let raw = r?;
+        match serde_json::from_str::<SessionInfo>(&raw) {
+            Ok(i) => out.push(i),
+            Err(e) => tracing::warn!("skipping corrupt session row: {e}"),
+        }
+    }
+    Ok(out)
+}
+
 fn page_excluding(
     db: &Connection,
     creator: Option<&str>,
@@ -1654,21 +1722,39 @@ fn page_excluding(
     let (where_sql, mut params) =
         build_session_where(None, creator, creator_ids, None, exclude_ids);
     let sql = format!(
-        "SELECT s.info FROM sessions s {where_sql} ORDER BY s.pinned_at DESC, s.updated_at DESC LIMIT ? OFFSET ?"
+        "SELECT s.info FROM sessions s {where_sql} ORDER BY s.pinned_at DESC, s.updated_at DESC, s.id DESC LIMIT ? OFFSET ?"
     );
     params.push(SqlValue::Integer(limit as i64));
     params.push(SqlValue::Integer(offset as i64));
-    let mut stmt = db.prepare(&sql)?;
-    let rows = stmt.query_map(params_from_iter(params), |r| r.get::<_, String>(0))?;
-    let mut out = Vec::new();
-    for r in rows {
-        let raw = r?;
-        match serde_json::from_str::<SessionInfo>(&raw) {
-            Ok(i) => out.push(i),
-            Err(e) => tracing::warn!("skipping corrupt session row: {e}"),
-        }
+    read_session_infos(db, &sql, params)
+}
+
+fn page_for_excluding(
+    db: &Connection,
+    filter: &SessionQuery,
+    limit: usize,
+    offset: usize,
+) -> DbResult<(Vec<SessionInfo>, usize)> {
+    let (where_sql, mut params) = build_session_where(
+        filter.cwd.as_deref(),
+        filter.creator.as_deref(),
+        &filter.extra_creator_ids,
+        filter.query.as_deref(),
+        &filter.exclude_ids,
+    );
+    let count_sql = format!("SELECT COUNT(*) FROM sessions s {where_sql}");
+    let n: i64 = db.query_row(&count_sql, params_from_iter(params.clone()), |r| r.get(0))?;
+    let total = n.max(0) as usize;
+    if limit == 0 || offset >= total {
+        return Ok((Vec::new(), total));
     }
-    Ok(out)
+    let sql = format!(
+        "SELECT s.info FROM sessions s {where_sql} ORDER BY s.pinned_at DESC, s.updated_at DESC, s.id DESC LIMIT ? OFFSET ?"
+    );
+    params.push(SqlValue::Integer(limit as i64));
+    params.push(SqlValue::Integer(offset as i64));
+    let rows = read_session_infos(db, &sql, params)?;
+    Ok((rows, total))
 }
 
 fn list(
@@ -1684,20 +1770,10 @@ fn list(
         build_session_where(cwd, creator, extra_creator_ids, query, exclude_ids);
     let limit = limit.map(|l| l as i64).unwrap_or(NO_LIMIT);
     let sql = format!(
-        "SELECT s.info FROM sessions s {where_sql} ORDER BY s.pinned_at DESC, s.updated_at DESC LIMIT ?"
+        "SELECT s.info FROM sessions s {where_sql} ORDER BY s.pinned_at DESC, s.updated_at DESC, s.id DESC LIMIT ?"
     );
     params.push(SqlValue::Integer(limit));
-    let mut stmt = db.prepare(&sql)?;
-    let rows = stmt.query_map(params_from_iter(params), |r| r.get::<_, String>(0))?;
-    let mut out = Vec::new();
-    for r in rows {
-        let raw = r?;
-        match serde_json::from_str::<SessionInfo>(&raw) {
-            Ok(i) => out.push(i),
-            Err(e) => tracing::warn!("skipping corrupt session row: {e}"),
-        }
-    }
-    Ok(out)
+    read_session_infos(db, &sql, params)
 }
 
 fn infos(db: &Connection, ids: &[String]) -> DbResult<Vec<SessionInfo>> {
@@ -3128,6 +3204,54 @@ mod tests {
         );
         assert_eq!(ids(store.list()), ["ses_mid", "ses_new", "ses_old"]);
         assert_eq!(store.load("ses_old").unwrap().info.pinned_at, None);
+
+        let _ = store.close();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn page_for_excluding_tie_breaks_and_returns_total() {
+        let dir = tmp();
+        let store = Store::new(dir.clone());
+        // Same updated_at = 100 across ses_a, ses_b, ses_c -> deterministic id DESC order.
+        store.save(persisted("ses_a", "/a", 100, vec![msg("m1", "alpha")]));
+        store.save(persisted("ses_b", "/a", 100, vec![msg("m2", "beta")]));
+        store.save(persisted("ses_c", "/a", 100, vec![msg("m3", "gamma")]));
+        store.save(persisted("ses_d", "/b", 200, vec![msg("m4", "delta")]));
+        store.flush().unwrap();
+        store.set_pinned("ses_a", Some(500)).unwrap();
+
+        let ids =
+            |items: Vec<SessionInfo>| -> Vec<String> { items.into_iter().map(|i| i.id).collect() };
+        // Global order for all: ses_a (pinned), ses_d (200), ses_c (100), ses_b (100).
+        let (p0, t0) = store.page_for_excluding(SessionQuery::default(), 2, 0);
+        assert_eq!(t0, 4);
+        assert_eq!(ids(p0), ["ses_a", "ses_d"]);
+
+        let (p1, t1) = store.page_for_excluding(SessionQuery::default(), 2, 2);
+        assert_eq!(t1, 4);
+        assert_eq!(ids(p1), ["ses_c", "ses_b"]);
+
+        // Out-of-range offset and zero limit still report total.
+        let (empty, t_over) = store.page_for_excluding(SessionQuery::default(), 2, 4);
+        assert!(empty.is_empty());
+        assert_eq!(t_over, 4);
+        let (zero, t_zero) = store.page_for_excluding(SessionQuery::default(), 0, 0);
+        assert!(zero.is_empty());
+        assert_eq!(t_zero, 4);
+
+        // Filters + exclude_ids apply consistently to both rows and total.
+        let (filtered, t_f) = store.page_for_excluding(
+            SessionQuery {
+                cwd: Some("/a".into()),
+                exclude_ids: vec!["ses_b".into()],
+                ..Default::default()
+            },
+            1,
+            1,
+        );
+        assert_eq!(t_f, 2);
+        assert_eq!(ids(filtered), ["ses_c"]);
 
         let _ = store.close();
         let _ = std::fs::remove_dir_all(dir);

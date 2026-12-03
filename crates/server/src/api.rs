@@ -56,6 +56,7 @@ impl From<&str> for ApiError {
 
 /// Sessions `ListHistory` returns when the client sets no limit.
 const HISTORY_DEFAULT_LIMIT: usize = 100;
+const HISTORY_MAX_LIMIT: usize = 1000;
 /// `ListHistory.creator` value meaning "sessions without a creator (user-created)".
 const CREATOR_USER: &str = "user";
 /// Files `ListFiles` returns by default, and at most.
@@ -181,9 +182,11 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
         Request::ListHistory {
             cwd,
             limit,
+            offset,
+            exclude_live,
             creator,
             query,
-        } => list_history(hub, cwd, creator, query, limit).await,
+        } => list_history(hub, cwd, creator, query, limit, offset, exclude_live).await,
         Request::CreateSession {
             cwd,
             agent,
@@ -520,6 +523,78 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
     }
 }
 
+fn history_sort_key(
+    s: &SessionInfo,
+) -> (
+    std::cmp::Reverse<bool>,
+    std::cmp::Reverse<i64>,
+    std::cmp::Reverse<i64>,
+    std::cmp::Reverse<&str>,
+) {
+    (
+        std::cmp::Reverse(s.pinned_at.is_some()),
+        std::cmp::Reverse(s.pinned_at.unwrap_or(0)),
+        std::cmp::Reverse(s.updated_at),
+        std::cmp::Reverse(s.id.as_str()),
+    )
+}
+
+fn cmp_history(a: &SessionInfo, b: &SessionInfo) -> std::cmp::Ordering {
+    history_sort_key(a).cmp(&history_sort_key(b))
+}
+
+/// Merges sorted `matched_live` and `db_slice` (which starts at `db_offset = offset - k`, where
+/// `k = offset.min(matched_live.len())` and `db_slice` holds up to `limit + k` items) into the exact
+/// `[offset..offset + limit]` window of the combined sorted stream.
+fn merge_history_page(
+    matched_live: Vec<SessionInfo>,
+    db_slice: Vec<SessionInfo>,
+    offset: usize,
+    limit: usize,
+) -> Vec<SessionInfo> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    if db_slice.is_empty() {
+        return matched_live.into_iter().skip(offset).take(limit).collect();
+    }
+    let k = offset.min(matched_live.len());
+    let first_db = &db_slice[0];
+    let m = matched_live.partition_point(|s| cmp_history(s, first_db) == std::cmp::Ordering::Less);
+    let drop_live = m.min(k);
+    let skip = k.saturating_sub(m);
+
+    let cap = limit.min(
+        matched_live
+            .len()
+            .saturating_sub(drop_live)
+            .saturating_add(db_slice.len()),
+    );
+    let mut live_iter = matched_live.into_iter().skip(drop_live).peekable();
+    let mut db_iter = db_slice.into_iter().peekable();
+    let mut out = Vec::with_capacity(cap);
+    let mut skipped = 0usize;
+    while out.len() < limit {
+        let take_live = match (live_iter.peek(), db_iter.peek()) {
+            (Some(l), Some(d)) => cmp_history(l, d) != std::cmp::Ordering::Greater,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        let item = if take_live {
+            live_iter.next().expect("peeked live")
+        } else {
+            db_iter.next().expect("peeked db")
+        };
+        if skipped < skip {
+            skipped += 1;
+        } else {
+            out.push(item);
+        }
+    }
+    out
+}
+
 /// Persisted and live sessions matching optional `cwd`, `creator`, and `query`, newest first.
 async fn list_history(
     hub: &Arc<Hub>,
@@ -527,11 +602,17 @@ async fn list_history(
     creator: Option<String>,
     query: Option<String>,
     limit: Option<usize>,
+    offset: Option<usize>,
+    exclude_live: Option<bool>,
 ) -> Reply {
     let cwd = crate::store::normalize_filter(cwd);
     let creator = crate::store::normalize_filter(creator);
     let query = crate::store::normalize_filter(query);
-    let limit = limit.unwrap_or(HISTORY_DEFAULT_LIMIT);
+    let limit = limit
+        .unwrap_or(HISTORY_DEFAULT_LIMIT)
+        .min(HISTORY_MAX_LIMIT);
+    let offset = offset.unwrap_or(0);
+    let exclude_live = exclude_live.unwrap_or(false);
     let live: Vec<SessionInfo> = hub.infos();
     let exclude_ids: Vec<String> = live.iter().map(|i| i.id.clone()).collect();
 
@@ -546,7 +627,27 @@ async fn list_history(
         _ => Vec::new(),
     };
 
-    let matched_live = filter_live_sessions(
+    if exclude_live {
+        let store = hub.store.clone();
+        let (db_slice, total) = tokio::task::spawn_blocking(move || {
+            store.page_for_excluding(
+                crate::store::SessionQuery {
+                    cwd,
+                    creator,
+                    extra_creator_ids,
+                    query,
+                    exclude_ids,
+                },
+                limit,
+                offset,
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        return Ok(json!({ "sessions": db_slice, "total": total }));
+    }
+
+    let mut matched_live = filter_live_sessions(
         hub,
         &live,
         cwd.as_deref(),
@@ -554,31 +655,41 @@ async fn list_history(
         query.as_deref(),
     )
     .await?;
+    matched_live.sort_by(cmp_history);
+
+    let live_len = matched_live.len();
+    let k = offset.min(live_len);
+    let db_offset = offset - k;
+    let db_limit = if limit == 0 {
+        0
+    } else {
+        limit.saturating_add(k)
+    };
 
     let store = hub.store.clone();
-    let mut list = tokio::task::spawn_blocking(move || {
-        store.list_for_excluding(
-            cwd,
-            creator,
-            extra_creator_ids,
-            query,
-            Some(limit),
-            exclude_ids,
+    let (db_slice, db_total) = tokio::task::spawn_blocking(move || {
+        store.page_for_excluding(
+            crate::store::SessionQuery {
+                cwd,
+                creator,
+                extra_creator_ids,
+                query,
+                exclude_ids,
+            },
+            db_limit,
+            db_offset,
         )
     })
     .await
     .map_err(|e| e.to_string())?;
 
-    list.extend(matched_live);
-    list.sort_by_key(|s| {
-        (
-            std::cmp::Reverse(s.pinned_at.is_some()),
-            std::cmp::Reverse(s.pinned_at.unwrap_or(0)),
-            std::cmp::Reverse(s.updated_at),
-        )
-    });
-    list.truncate(limit);
-    Ok(json!({ "sessions": list }))
+    let total = live_len + db_total;
+    let list = if limit == 0 || offset >= total {
+        Vec::new()
+    } else {
+        merge_history_page(matched_live, db_slice, offset, limit)
+    };
+    Ok(json!({ "sessions": list, "total": total }))
 }
 
 async fn filter_live_sessions(
@@ -2265,5 +2376,77 @@ mod tests {
 
         let _ = hub.store.close();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_history_page_matches_full_sort_across_all_offsets() {
+        let info = |id: &str, updated_at: i64, pinned_at: Option<i64>, live: bool| SessionInfo {
+            id: id.into(),
+            name: id.into(),
+            title: String::new(),
+            agent: "build".into(),
+            model: ref_proto::ModelRef::default(),
+            cwd: "/work".into(),
+            created_at: 1,
+            updated_at,
+            status: ref_proto::SessionStatus::Idle,
+            attached: 0,
+            live,
+            parent: None,
+            must_report: false,
+            context: ref_proto::ContextUsage::default(),
+            todos: Vec::new(),
+            busy_since: None,
+            last_error: None,
+            pinned_at,
+        };
+        let mut live_items = vec![
+            info("l_pin", 10, Some(900), true),
+            info("l_high", 80, None, true),
+            info("l_tie_b", 50, None, true),
+            info("l_low", 20, None, true),
+        ];
+        live_items.sort_by(cmp_history);
+        let mut db_items = vec![
+            info("d_pin", 5, Some(700), false),
+            info("d_top", 90, None, false),
+            info("d_tie_c", 50, None, false),
+            info("d_tie_a", 50, None, false),
+            info("d_mid", 30, None, false),
+            info("d_old", 10, None, false),
+        ];
+        db_items.sort_by(cmp_history);
+        let mut expected = live_items.clone();
+        expected.extend(db_items.clone());
+        expected.sort_by(cmp_history);
+        let expected_ids: Vec<&str> = expected.iter().map(|s| s.id.as_str()).collect();
+        let total = expected.len();
+
+        for limit in [1usize, 2, 3, 4, 15] {
+            for offset in 0..=(total + 2) {
+                let k = offset.min(live_items.len());
+                let db_offset = offset - k;
+                let db_limit = limit.saturating_add(k);
+                let db_slice: Vec<SessionInfo> = db_items
+                    .iter()
+                    .skip(db_offset)
+                    .take(db_limit)
+                    .cloned()
+                    .collect();
+                let page = if offset >= total {
+                    Vec::new()
+                } else {
+                    merge_history_page(live_items.clone(), db_slice, offset, limit)
+                };
+                let got_ids: Vec<&str> = page.iter().map(|s| s.id.as_str()).collect();
+                let end = (offset + limit).min(total);
+                let exp = if offset >= total {
+                    &[][..]
+                } else {
+                    &expected_ids[offset..end]
+                };
+                assert_eq!(got_ids, exp, "offset={offset} limit={limit}");
+            }
+        }
     }
 }

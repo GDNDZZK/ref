@@ -1138,12 +1138,18 @@ pub enum Request {
     },
     /// Live sessions. -> `{sessions: [SessionInfo]}`
     ListSessions,
-    /// Persisted sessions (newest first). -> `{sessions: [SessionInfo]}`
+    /// Persisted sessions (newest first). -> `{sessions: [SessionInfo], total: usize}`
     ListHistory {
         #[serde(default)]
         cwd: Option<String>,
         #[serde(default)]
         limit: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        offset: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        exclude_live: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional = nullable)]
         creator: Option<String>,

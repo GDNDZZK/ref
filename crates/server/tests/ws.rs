@@ -192,6 +192,8 @@ async fn ws_smoke() {
         Request::ListHistory {
             cwd: None,
             limit: None,
+            offset: None,
+            exclude_live: None,
             creator: None,
             query: None,
         },
@@ -779,6 +781,8 @@ async fn list_history_filters_by_creator_and_query() {
         Request::ListHistory {
             cwd: None,
             limit: None,
+            offset: None,
+            exclude_live: None,
             creator: Some("user".into()),
             query: None,
         },
@@ -795,6 +799,8 @@ async fn list_history_filters_by_creator_and_query() {
         Request::ListHistory {
             cwd: None,
             limit: None,
+            offset: None,
+            exclude_live: None,
             creator: Some("BOSS".into()),
             query: None,
         },
@@ -814,6 +820,8 @@ async fn list_history_filters_by_creator_and_query() {
         Request::ListHistory {
             cwd: None,
             limit: None,
+            offset: None,
+            exclude_live: None,
             creator: None,
             query: Some("orchestrator".into()),
         },
@@ -849,6 +857,8 @@ async fn list_history_filters_by_creator_and_query() {
         Request::ListHistory {
             cwd: None,
             limit: None,
+            offset: None,
+            exclude_live: None,
             creator: None,
             query: Some("solo".into()),
         },
@@ -864,6 +874,8 @@ async fn list_history_filters_by_creator_and_query() {
         Request::ListHistory {
             cwd: None,
             limit: None,
+            offset: None,
+            exclude_live: None,
             creator: None,
             query: Some("renamed-alpha".into()),
         },
@@ -1065,6 +1077,8 @@ async fn set_pinned_live_and_history_persists_and_sorts() {
         Request::ListHistory {
             cwd: None,
             limit: None,
+            offset: None,
+            exclude_live: None,
             creator: None,
             query: None,
         },
@@ -1103,6 +1117,8 @@ async fn set_pinned_live_and_history_persists_and_sorts() {
         Request::ListHistory {
             cwd: None,
             limit: None,
+            offset: None,
+            exclude_live: None,
             creator: None,
             query: None,
         },
@@ -1141,6 +1157,8 @@ async fn set_pinned_live_and_history_persists_and_sorts() {
         Request::ListHistory {
             cwd: None,
             limit: None,
+            offset: None,
+            exclude_live: None,
             creator: None,
             query: None,
         },
@@ -1164,4 +1182,231 @@ async fn set_pinned_live_and_history_persists_and_sorts() {
     let (ok, _, err) = response(&mut ws, id14, &mut other).await;
     assert!(!ok);
     assert!(err.unwrap().contains("not found"));
+}
+
+#[tokio::test]
+async fn list_history_pagination_and_exclude_live() {
+    let (r, url, work) = start("", -1).await;
+    let cwd_a = work.join("proj_a");
+    let cwd_b = work.join("proj_b");
+    std::fs::create_dir_all(&cwd_a).unwrap();
+    std::fs::create_dir_all(&cwd_b).unwrap();
+    let cwd_a_str = cwd_a.to_string_lossy().into_owned();
+    let cwd_b_str = cwd_b.to_string_lossy().into_owned();
+
+    let make_session = |cwd: &str,
+                        name: &str,
+                        updated_at: i64,
+                        pinned_at: Option<i64>,
+                        parent: Option<String>,
+                        title: &str| {
+        let hub = r.hub.clone();
+        let cwd = cwd.to_string();
+        let name = name.to_string();
+        let title = title.to_string();
+        async move {
+            let s = ref_server::ops::create_session(
+                &hub,
+                ref_server::ops::CreateOpts {
+                    cwd,
+                    agent: None,
+                    model: None,
+                    name: Some(name),
+                    unique_suffix: false,
+                    parent,
+                    must_report: false,
+                },
+            )
+            .await
+            .unwrap();
+            {
+                let mut st = s.lock();
+                st.info.title = title;
+                st.info.updated_at = updated_at;
+                st.info.pinned_at = pinned_at;
+                st.messages.push(ref_server::session::user_message(
+                    ref_proto::MessageSource::Human,
+                    "msg".into(),
+                    vec![],
+                ));
+            }
+            s
+        }
+    };
+
+    // Mix of pinned + unpinned, live + closed, plus a creator/query subset.
+    let s_live_pin =
+        make_session(&cwd_a_str, "live-pin", 100, Some(900), None, "needle alpha").await;
+    let s_live_top = make_session(&cwd_b_str, "live-top", 500, None, None, "other").await;
+    let s_live_mid = make_session(
+        &cwd_a_str,
+        "live-mid",
+        300,
+        None,
+        Some(s_live_pin.id.clone()),
+        "needle beta",
+    )
+    .await;
+
+    let s_db_pin = make_session(&cwd_a_str, "db-pin", 50, Some(700), None, "needle gamma").await;
+    let s_db_high = make_session(
+        &cwd_a_str,
+        "db-high",
+        400,
+        None,
+        Some(s_live_pin.id.clone()),
+        "needle delta",
+    )
+    .await;
+    let s_db_low = make_session(&cwd_b_str, "db-low", 200, None, None, "other").await;
+    let s_db_oldest =
+        make_session(&cwd_a_str, "db-oldest", 100, None, None, "needle epsilon").await;
+
+    for s in [&s_db_pin, &s_db_high, &s_db_low, &s_db_oldest] {
+        ref_server::ops::close_session(&r.hub, s).await;
+    }
+    r.hub.store.flush().unwrap();
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    hello(&mut ws, &work, vec![]).await;
+    let mut other = Vec::new();
+    let mut next_id = 2u64;
+    let mut req_id = || {
+        let id = next_id;
+        next_id += 1;
+        id
+    };
+    let list_ids = |res: &Value| -> Vec<String> {
+        res["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // 1. Full list establishes ground truth order (7 total: 3 live + 4 db).
+    let id_all = req_id();
+    send(
+        &mut ws,
+        id_all,
+        Request::ListHistory {
+            cwd: None,
+            limit: None,
+            offset: None,
+            exclude_live: None,
+            creator: None,
+            query: None,
+        },
+    )
+    .await;
+    let (ok, res_all, err) = response(&mut ws, id_all, &mut other).await;
+    assert!(ok, "{err:?}");
+    assert_eq!(res_all["total"].as_u64(), Some(7));
+    let expected_all = vec![
+        s_live_pin.id.clone(),
+        s_db_pin.id.clone(),
+        s_live_top.id.clone(),
+        s_db_high.id.clone(),
+        s_live_mid.id.clone(),
+        s_db_low.id.clone(),
+        s_db_oldest.id.clone(),
+    ];
+    assert_eq!(list_ids(&res_all), expected_all);
+
+    // 2. Paginate across all 7 sessions with page size 2; concatenation matches ground truth.
+    let mut paged = Vec::new();
+    for off in [0usize, 2, 4, 6] {
+        let id = req_id();
+        send(
+            &mut ws,
+            id,
+            Request::ListHistory {
+                cwd: None,
+                limit: Some(2),
+                offset: Some(off),
+                exclude_live: None,
+                creator: None,
+                query: None,
+            },
+        )
+        .await;
+        let (ok, res, err) = response(&mut ws, id, &mut other).await;
+        assert!(ok, "{err:?}");
+        assert_eq!(res["total"].as_u64(), Some(7));
+        paged.extend(list_ids(&res));
+    }
+    assert_eq!(paged, expected_all);
+
+    // 3. offset >= total and limit == 0 both return [] with accurate total.
+    for (lim, off) in [(Some(2), Some(7)), (Some(2), Some(50)), (Some(0), Some(0))] {
+        let id = req_id();
+        send(
+            &mut ws,
+            id,
+            Request::ListHistory {
+                cwd: None,
+                limit: lim,
+                offset: off,
+                exclude_live: None,
+                creator: None,
+                query: None,
+            },
+        )
+        .await;
+        let (ok, res, err) = response(&mut ws, id, &mut other).await;
+        assert!(ok, "{err:?}");
+        assert_eq!(res["total"].as_u64(), Some(7));
+        assert!(list_ids(&res).is_empty(), "{res}");
+    }
+
+    // 4. Filtered pagination (cwd + creator + query).
+    let id_fc = req_id();
+    send(
+        &mut ws,
+        id_fc,
+        Request::ListHistory {
+            cwd: Some(cwd_a_str.clone()),
+            limit: Some(1),
+            offset: Some(1),
+            exclude_live: None,
+            creator: Some("live-pin".into()),
+            query: Some("needle".into()),
+        },
+    )
+    .await;
+    let (ok, res_fc, err) = response(&mut ws, id_fc, &mut other).await;
+    assert!(ok, "{err:?}");
+    assert_eq!(res_fc["total"].as_u64(), Some(2));
+    assert_eq!(list_ids(&res_fc), vec![s_live_mid.id.clone()]);
+
+    // 5. exclude_live: Some(true) excludes live sessions from both rows and total.
+    let expected_db = vec![
+        s_db_pin.id.clone(),
+        s_db_high.id.clone(),
+        s_db_low.id.clone(),
+        s_db_oldest.id.clone(),
+    ];
+    let mut db_paged = Vec::new();
+    for off in [0usize, 2, 4] {
+        let id = req_id();
+        send(
+            &mut ws,
+            id,
+            Request::ListHistory {
+                cwd: None,
+                limit: Some(2),
+                offset: Some(off),
+                exclude_live: Some(true),
+                creator: None,
+                query: None,
+            },
+        )
+        .await;
+        let (ok, res, err) = response(&mut ws, id, &mut other).await;
+        assert!(ok, "{err:?}");
+        assert_eq!(res["total"].as_u64(), Some(4));
+        db_paged.extend(list_ids(&res));
+    }
+    assert_eq!(db_paged, expected_db);
 }

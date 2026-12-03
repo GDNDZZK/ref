@@ -106,6 +106,9 @@ pub enum Pending {
     HistoryDialog {
         creator: Option<String>,
         query: Option<String>,
+        offset: usize,
+        append: bool,
+        generation: u64,
     },
     HistoryBg,
     SwitchSession {
@@ -584,10 +587,12 @@ pub struct App {
     shell_complete_errors: HashSet<(String, String)>,
     history_loaded: bool,
     history_inflight: bool,
-    /// Latest server-filtered history response for the open `Kind::Sessions` dialog:
-    /// `(creator, query, sessions)`. Kept separate from `history_list` so filtered subsets
-    /// never erase unfiltered history or parent lookup entries.
-    history_filtered: Option<(Option<String>, Option<String>, Vec<SessionInfo>)>,
+    history_page_inflight: bool,
+    history_dialog_gen: u64,
+    /// Latest `ListHistory` (`exclude_live: Some(true)`) page state for the open `Kind::Sessions` dialog:
+    /// `(creator, query, sessions, total)`. Kept isolated from `history_list` so dialog pagination
+    /// never shrinks the background cache or mixes `total` definitions.
+    history_filtered: Option<(Option<String>, Option<String>, Vec<SessionInfo>, usize)>,
     /// Debounced `Kind::Sessions` filter query deadline.
     pub sessions_due: Option<Instant>,
     /// Sessions we've asked to attach (watch) and are waiting on.
@@ -673,8 +678,12 @@ const SHELL_COMPLETE_DEBOUNCE: Duration = Duration::from_millis(60);
 const HISTORY_QUERY_DEBOUNCE: Duration = Duration::from_millis(80);
 /// `ListHistory.creator` value meaning "sessions without a creator (user-created)".
 const CREATOR_USER: &str = "user";
-/// Rows of one history page request.
+/// Rows of one history background prefetch request.
 const HISTORY_LIST_LIMIT: usize = 200;
+/// Rows of one `/sessions` dialog history page request.
+const HISTORY_PAGE_SIZE: usize = 50;
+/// Trigger next-page prefetch when cursor is within this many rows of the end.
+const HISTORY_PREFETCH_THRESHOLD: usize = 10;
 const FILE_QUERY_LIMIT: usize = 20;
 const MAX_COMPLETIONS: usize = 50;
 const SHELL_HISTORY_MAX: usize = 5;
@@ -786,6 +795,8 @@ impl App {
             shell_complete_errors: HashSet::new(),
             history_loaded: false,
             history_inflight: false,
+            history_page_inflight: false,
+            history_dialog_gen: 0,
             history_filtered: None,
             sessions_due: None,
             attaching: HashSet::new(),
@@ -852,6 +863,7 @@ impl App {
                 Pending::HistoryBg => self.history_inflight = self.has_history_inflight(),
                 Pending::HistoryDialog { .. } => {
                     self.history_inflight = self.has_history_inflight();
+                    self.history_page_inflight = self.has_history_dialog_inflight();
                     self.toasts.warn(NOT_CONNECTED);
                 }
                 Pending::ExpandBatch { batch_id, .. } => {
@@ -1073,6 +1085,7 @@ impl App {
                 self.bin_cache.clear();
                 self.bins_inflight.clear();
                 self.history_inflight = false;
+                self.history_page_inflight = false;
                 self.sessions_due = None;
                 let cwd = self.current_cwd();
                 self.req(
@@ -1123,6 +1136,7 @@ impl App {
                 self.dirs_inflight.clear();
                 self.bins_inflight.clear();
                 self.history_inflight = false;
+                self.history_page_inflight = false;
                 self.sessions_due = None;
                 self.mcp_inflight = false;
                 self.mcp_poll_at = None;
@@ -1146,6 +1160,7 @@ impl App {
                 self.dirs_inflight.clear();
                 self.bins_inflight.clear();
                 self.history_inflight = false;
+                self.history_page_inflight = false;
                 self.sessions_due = None;
                 self.mcp_inflight = false;
                 self.mcp_poll_at = None;
@@ -1169,6 +1184,8 @@ impl App {
                 Request::ListHistory {
                     cwd: Some(self.cwd.clone()),
                     limit: Some(1),
+                    offset: None,
+                    exclude_live: None,
                     creator: None,
                     query: None,
                 },
@@ -1237,9 +1254,7 @@ impl App {
             }
             ServerFrame::HistoryChanged => {
                 if matches!(&self.dialog, Some(Dialog::List(d)) if d.kind == Kind::Sessions) {
-                    if self.session_dialog_filter() != Some((None, None)) {
-                        self.history_loaded = false;
-                    }
+                    self.history_loaded = false;
                     self.request_sessions_history();
                 } else if self.history_loaded || !self.history_list.is_empty() {
                     self.history_inflight = true;
@@ -1247,6 +1262,8 @@ impl App {
                         Request::ListHistory {
                             cwd: None,
                             limit: Some(HISTORY_LIST_LIMIT),
+                            offset: None,
+                            exclude_live: None,
                             creator: None,
                             query: None,
                         },
@@ -1337,6 +1354,7 @@ impl App {
             }
             Pending::HistoryDialog { .. } => {
                 self.history_inflight = self.has_history_inflight();
+                self.history_page_inflight = self.has_history_dialog_inflight();
                 self.toasts.error(err.message);
             }
             Pending::HistoryBg => {
@@ -1464,28 +1482,18 @@ impl App {
                 v.set_message_window_size(window_size);
                 v.load_snapshot(snap);
             }
-            Pending::HistoryDialog { creator, query } => {
+            Pending::HistoryDialog {
+                creator,
+                query,
+                offset,
+                append,
+                generation,
+            } => {
                 self.history_inflight = self.has_history_inflight();
-                match sessions_of(&result) {
-                    Ok(s) => {
-                        if creator.is_none() && query.is_none() {
-                            self.history_loaded = true;
-                            self.history_list = s;
-                            if self.session_dialog_filter() == Some((None, None)) {
-                                self.history_filtered = None;
-                            }
-                            self.refresh_session_dialog();
-                        } else if self.session_dialog_filter()
-                            == Some((creator.clone(), query.clone()))
-                        {
-                            self.history_filtered = Some((creator, query, s));
-                            self.refresh_session_dialog();
-                        }
-                    }
-                    Err(e) => self
-                        .toasts
-                        .error(format!("Malformed history response: {e}")),
-                }
+                self.history_page_inflight = self.has_history_dialog_inflight();
+                self.on_history_dialog_response(
+                    &result, creator, query, offset, append, generation,
+                );
             }
             Pending::HistoryBg => {
                 self.history_inflight = self.has_history_inflight();
@@ -1661,7 +1669,7 @@ impl App {
                     if let Some(s) = self.history_list.iter_mut().find(|s| s.id == info.id) {
                         *s = info.clone();
                     }
-                    if let Some((_, _, list)) = &mut self.history_filtered
+                    if let Some((_, _, list, _)) = &mut self.history_filtered
                         && let Some(s) = list.iter_mut().find(|s| s.id == info.id)
                     {
                         *s = info;
@@ -2876,6 +2884,52 @@ impl App {
         })
     }
 
+    fn has_history_dialog_inflight(&self) -> bool {
+        self.pending
+            .values()
+            .any(|p| matches!(p, Pending::HistoryDialog { .. }))
+    }
+
+    fn on_history_dialog_response(
+        &mut self,
+        result: &Value,
+        creator: Option<String>,
+        query: Option<String>,
+        offset: usize,
+        append: bool,
+        generation: u64,
+    ) {
+        let s = match sessions_of(result) {
+            Ok(s) => s,
+            Err(e) => {
+                self.toasts
+                    .error(format!("Malformed history response: {e}"));
+                return;
+            }
+        };
+        if generation != self.history_dialog_gen
+            || self.session_dialog_filter() != Some((creator.clone(), query.clone()))
+        {
+            return;
+        }
+        let total = history_total_of(result, offset, s.len());
+        if append {
+            if let Some((fc, fq, list, ftotal)) = &mut self.history_filtered
+                && *fc == creator
+                && *fq == query
+            {
+                *ftotal = total;
+                append_unique_sessions(list, s.clone());
+            }
+        } else {
+            self.history_filtered = Some((creator.clone(), query.clone(), s.clone(), total));
+        }
+        if creator.is_none() && query.is_none() {
+            upsert_unique_sessions(&mut self.history_list, s);
+        }
+        self.refresh_session_dialog();
+    }
+
     fn session_dialog_filter(&self) -> Option<(Option<String>, Option<String>)> {
         let Some(Dialog::List(d)) = self.dialog.as_ref() else {
             return None;
@@ -2898,15 +2952,84 @@ impl App {
             return;
         };
         self.sessions_due = None;
+        self.history_dialog_gen = self.history_dialog_gen.wrapping_add(1);
+        let generation = self.history_dialog_gen;
         self.history_inflight = true;
+        self.history_page_inflight = true;
         self.req(
             Request::ListHistory {
                 cwd: None,
-                limit: Some(HISTORY_LIST_LIMIT),
+                limit: Some(HISTORY_PAGE_SIZE),
+                offset: None,
+                exclude_live: Some(true),
                 creator: creator.clone(),
                 query: query.clone(),
             },
-            Pending::HistoryDialog { creator, query },
+            Pending::HistoryDialog {
+                creator,
+                query,
+                offset: 0,
+                append: false,
+                generation,
+            },
+        );
+    }
+
+    fn active_dialog_history_counts(
+        &self,
+        creator: &Option<String>,
+        query: &Option<String>,
+    ) -> (usize, usize) {
+        if let Some((fc, fq, list, total)) = &self.history_filtered
+            && fc == creator
+            && fq == query
+        {
+            (list.len(), *total)
+        } else {
+            (0, 0)
+        }
+    }
+
+    pub fn maybe_load_more_sessions(&mut self) {
+        let Some((creator, query)) = self.session_dialog_filter() else {
+            return;
+        };
+        if !self.connected
+            || self.sessions_due.is_some()
+            || self.history_page_inflight
+            || self.has_history_dialog_inflight()
+        {
+            return;
+        }
+        let Some(Dialog::List(d)) = self.dialog.as_ref() else {
+            return;
+        };
+        let vis_len = d.visible_len();
+        if vis_len == 0 || vis_len.saturating_sub(d.sel + 1) > HISTORY_PREFETCH_THRESHOLD {
+            return;
+        }
+        let (loaded, total) = self.active_dialog_history_counts(&creator, &query);
+        if loaded >= total {
+            return;
+        }
+        self.history_inflight = true;
+        self.history_page_inflight = true;
+        self.req(
+            Request::ListHistory {
+                cwd: None,
+                limit: Some(HISTORY_PAGE_SIZE),
+                offset: Some(loaded),
+                exclude_live: Some(true),
+                creator: creator.clone(),
+                query: query.clone(),
+            },
+            Pending::HistoryDialog {
+                creator,
+                query,
+                offset: loaded,
+                append: true,
+                generation: self.history_dialog_gen,
+            },
         );
     }
 
@@ -2937,17 +3060,20 @@ impl App {
         let Some(filter) = self.session_dialog_filter() else {
             return;
         };
-        let keep_filtered = self.history_filtered.as_ref().is_some_and(|(fc, fq, _)| {
-            filter != (None, None)
-                && *fc == filter.0
-                && fq.as_deref().is_none_or(|prev| {
-                    let prev_l = prev.to_lowercase();
-                    filter
-                        .1
-                        .as_deref()
-                        .is_some_and(|q| q.to_lowercase().contains(&prev_l))
-                })
-        });
+        let keep_filtered = self
+            .history_filtered
+            .as_ref()
+            .is_some_and(|(fc, fq, _, _)| {
+                filter != (None, None)
+                    && *fc == filter.0
+                    && fq.as_deref().is_none_or(|prev| {
+                        let prev_l = prev.to_lowercase();
+                        filter
+                            .1
+                            .as_deref()
+                            .is_some_and(|q| q.to_lowercase().contains(&prev_l))
+                    })
+            });
         if !keep_filtered && self.history_filtered.take().is_some() {
             self.refresh_session_dialog();
         }
@@ -2978,10 +3104,7 @@ impl App {
         let Some((cur_creator, cur_query)) = self.session_dialog_filter() else {
             return &self.history_list;
         };
-        if cur_creator.is_none() && cur_query.is_none() {
-            return &self.history_list;
-        }
-        if let Some((fc, fq, list)) = &self.history_filtered
+        if let Some((fc, fq, list, _)) = &self.history_filtered
             && *fc == cur_creator
             && fq.as_deref().is_none_or(|prev| {
                 let prev_l = prev.to_lowercase();
@@ -3006,7 +3129,7 @@ impl App {
         let extra_history_owned = self
             .history_filtered
             .as_ref()
-            .map(|(_, _, l)| l.clone())
+            .map(|(_, _, l, _)| l.clone())
             .unwrap_or_default();
         let Some(Dialog::List(d)) = self.dialog.as_mut() else {
             return;
@@ -3107,12 +3230,19 @@ impl App {
                 .filter(|s| !live_ids.contains(s.id.as_str()))
                 .collect()
         };
-        history.sort_by_key(|s| {
+        history.sort_by(|a, b| {
             (
-                std::cmp::Reverse(s.pinned_at.is_some()),
-                std::cmp::Reverse(s.pinned_at.unwrap_or(0)),
-                std::cmp::Reverse(s.updated_at),
+                std::cmp::Reverse(a.pinned_at.is_some()),
+                std::cmp::Reverse(a.pinned_at.unwrap_or(0)),
+                std::cmp::Reverse(a.updated_at),
+                std::cmp::Reverse(a.id.as_str()),
             )
+                .cmp(&(
+                    std::cmp::Reverse(b.pinned_at.is_some()),
+                    std::cmp::Reverse(b.pinned_at.unwrap_or(0)),
+                    std::cmp::Reverse(b.updated_at),
+                    std::cmp::Reverse(b.id.as_str()),
+                ))
         });
         for s in history {
             let title = crate::util::session_label(s);
@@ -3628,8 +3758,12 @@ impl App {
         } else if let Some(sid) = key.strip_prefix(HISTORY_KEY_PREFIX) {
             let sid = sid.to_string();
             self.history_list.retain(|s| s.id != sid);
-            if let Some((_, _, list)) = &mut self.history_filtered {
+            if let Some((_, _, list, ftotal)) = &mut self.history_filtered {
+                let f_before = list.len();
                 list.retain(|s| s.id != sid);
+                if list.len() < f_before {
+                    *ftotal = ftotal.saturating_sub(1);
+                }
             }
             self.req(
                 Request::Delete { session_id: sid },
@@ -4780,6 +4914,8 @@ impl App {
         self.history_list.clear();
         self.history_loaded = false;
         self.history_inflight = false;
+        self.history_page_inflight = false;
+        self.history_dialog_gen = self.history_dialog_gen.wrapping_add(1);
         self.history_filtered = None;
         self.sessions_due = None;
         self.attaching.clear();
@@ -5180,6 +5316,8 @@ impl App {
                 Request::ListHistory {
                     cwd: None,
                     limit: Some(HISTORY_LIST_LIMIT),
+                    offset: None,
+                    exclude_live: None,
                     creator: None,
                     query: None,
                 },
@@ -5252,6 +5390,8 @@ impl App {
                 Request::ListHistory {
                     cwd: None,
                     limit: Some(HISTORY_LIST_LIMIT),
+                    offset: None,
+                    exclude_live: None,
                     creator: None,
                     query: None,
                 },
@@ -6360,6 +6500,8 @@ impl App {
             Request::ListHistory {
                 cwd: None,
                 limit: Some(HISTORY_LIST_LIMIT),
+                offset: None,
+                exclude_live: None,
                 creator: None,
                 query: None,
             },
@@ -6833,6 +6975,7 @@ impl App {
         if !matches!(&self.dialog, Some(Dialog::List(d)) if d.kind == Kind::Sessions) {
             self.sessions_due = None;
             self.history_filtered = None;
+            self.history_page_inflight = false;
         }
         if self.mcp_poll_at.is_some_and(|at| Instant::now() >= at) {
             self.refresh_mcp();
@@ -7049,6 +7192,38 @@ fn flag_of(result: &Value, key: &str) -> bool {
 
 fn sessions_of(v: &Value) -> Result<Vec<SessionInfo>, String> {
     parse_field(v, "sessions")
+}
+
+fn history_total_of(result: &Value, offset: usize, page_len: usize) -> usize {
+    result
+        .get("total")
+        .and_then(Value::as_u64)
+        .map_or(offset + page_len, |n| n as usize)
+}
+
+fn append_unique_sessions(dst: &mut Vec<SessionInfo>, page: Vec<SessionInfo>) {
+    let seen: HashSet<String> = dst.iter().map(|s| s.id.clone()).collect();
+    for item in page {
+        if !seen.contains(&item.id) {
+            dst.push(item);
+        }
+    }
+}
+
+fn upsert_unique_sessions(dst: &mut Vec<SessionInfo>, page: Vec<SessionInfo>) {
+    let mut index: HashMap<String, usize> = dst
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.id.clone(), i))
+        .collect();
+    for item in page {
+        if let Some(&i) = index.get(&item.id) {
+            dst[i] = item;
+        } else {
+            index.insert(item.id.clone(), dst.len());
+            dst.push(item);
+        }
+    }
 }
 
 fn format_cd_dir(path: &str) -> String {

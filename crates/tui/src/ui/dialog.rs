@@ -342,6 +342,10 @@ impl ListDialog {
         self.visible.get(self.sel).and_then(|&i| self.items.get(i))
     }
 
+    pub fn visible_len(&self) -> usize {
+        self.visible.len()
+    }
+
     pub fn move_sel(&mut self, d: i32) {
         let n = self.visible.len();
         if n == 0 {

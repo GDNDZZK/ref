@@ -7731,6 +7731,8 @@ fn sessions_dialog_requests_filtered_history_without_clobbering_unfiltered_cache
             creator: None,
             query: None,
             limit: Some(_),
+            offset: None,
+            exclude_live: Some(true),
         }
     )));
 
@@ -9927,5 +9929,158 @@ fn legacy_server_retains_compaction_dimming_after_tail_eviction() {
         old_fg,
         crate::ui::theme::TEXT,
         "older messages stay dimmed after compaction eviction"
+    );
+}
+
+#[test]
+fn sessions_dialog_paginates_history_on_scroll_near_end() {
+    let (mut app, mut rx) = test_app_with_requests(false);
+    app.live.clear();
+    app.current = None;
+    let _ = drain_requests(&mut rx);
+
+    let make_hist = |idx: usize| -> SessionInfo {
+        let mut s = bg_session(
+            &format!("ses_h{idx:03}"),
+            &format!("hist-{idx:03}"),
+            SessionStatus::Idle,
+            0,
+        );
+        s.live = false;
+        s.updated_at = 10_000 - idx as i64;
+        s
+    };
+    let all_hist: Vec<SessionInfo> = (0..75).map(make_hist).collect();
+
+    app.open_sessions();
+    let page0_req = drain_requests(&mut rx)
+        .into_iter()
+        .find(|f| matches!(f.req, Request::ListHistory { .. }))
+        .expect("initial list_history sent");
+    assert!(matches!(
+        &page0_req.req,
+        Request::ListHistory {
+            cwd: None,
+            limit: Some(50),
+            offset: None,
+            exclude_live: Some(true),
+            creator: None,
+            query: None,
+        }
+    ));
+
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
+        id: page0_req.id.unwrap(),
+        ok: true,
+        result: json!({ "sessions": all_hist[..50], "total": 75 }),
+        error: None,
+        code: None,
+    }));
+    assert_eq!(app.history_list.len(), 50);
+    render(&mut app, 100, 30);
+
+    // Moving down while still > 10 items from end does not trigger prefetch yet.
+    for _ in 0..3 {
+        press(&mut app, KeyCode::PageDown);
+    }
+    assert!(
+        !drain_requests(&mut rx)
+            .iter()
+            .any(|f| matches!(f.req, Request::ListHistory { .. }))
+    );
+    if let Some(crate::ui::dialog::Dialog::List(d)) = &app.dialog {
+        assert_eq!(d.sel, 30);
+    } else {
+        panic!("expected sessions dialog");
+    }
+
+    // Crossing into the last 10 loaded rows triggers page 2 at offset = 50.
+    press(&mut app, KeyCode::PageDown);
+    let page1_req = drain_requests(&mut rx)
+        .into_iter()
+        .find(|f| matches!(f.req, Request::ListHistory { .. }))
+        .expect("second page list_history sent");
+    assert!(matches!(
+        &page1_req.req,
+        Request::ListHistory {
+            cwd: None,
+            limit: Some(50),
+            offset: Some(50),
+            exclude_live: Some(true),
+            creator: None,
+            query: None,
+        }
+    ));
+
+    // Moving further down while page 2 is inflight does not fire duplicate requests.
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    assert!(
+        !drain_requests(&mut rx)
+            .iter()
+            .any(|f| matches!(f.req, Request::ListHistory { .. }))
+    );
+    let sel_key_before = match &app.dialog {
+        Some(crate::ui::dialog::Dialog::List(d)) => {
+            assert_eq!(d.sel, 42);
+            d.selected().unwrap().key.clone()
+        }
+        _ => panic!("expected sessions dialog"),
+    };
+
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
+        id: page1_req.id.unwrap(),
+        ok: true,
+        result: json!({ "sessions": all_hist[50..], "total": 75 }),
+        error: None,
+        code: None,
+    }));
+    assert_eq!(app.history_list.len(), 75);
+    match &app.dialog {
+        Some(crate::ui::dialog::Dialog::List(d)) => {
+            assert_eq!(d.sel, 42);
+            assert_eq!(d.selected().unwrap().key, sel_key_before);
+        }
+        _ => panic!("expected sessions dialog"),
+    }
+
+    // Reaching the end once all 75 items are loaded does not send another request.
+    for _ in 0..4 {
+        press(&mut app, KeyCode::PageDown);
+    }
+    assert!(
+        !drain_requests(&mut rx)
+            .iter()
+            .any(|f| matches!(f.req, Request::ListHistory { .. }))
+    );
+}
+
+#[test]
+fn sessions_dialog_history_pagination_falls_back_when_total_omitted() {
+    let (mut app, mut rx) = test_app_with_requests(false);
+    app.live.clear();
+    app.current = None;
+    let _ = drain_requests(&mut rx);
+
+    app.open_sessions();
+    let req = drain_requests(&mut rx)
+        .into_iter()
+        .find(|f| matches!(f.req, Request::ListHistory { .. }))
+        .expect("initial list_history sent");
+    let mut s1 = bg_session("ses_legacy_1", "legacy-1", SessionStatus::Idle, 0);
+    s1.live = false;
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
+        id: req.id.unwrap(),
+        ok: true,
+        result: json!({ "sessions": [s1] }),
+        error: None,
+        code: None,
+    }));
+    assert_eq!(app.history_list.len(), 1);
+    press(&mut app, KeyCode::Down);
+    assert!(
+        !drain_requests(&mut rx)
+            .iter()
+            .any(|f| matches!(f.req, Request::ListHistory { .. }))
     );
 }

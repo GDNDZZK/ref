@@ -50,7 +50,8 @@
         ],
         "last_error": "429 Too Many Requests: rate limit exceeded"
       }
-    ]
+    ],
+    "total": 1
   },
   "error": null
 }

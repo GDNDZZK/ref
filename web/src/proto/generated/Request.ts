@@ -7,7 +7,7 @@ export type Request = { "op": "hello", client: string, version: number, cwd: str
 /**
  * Notification kinds this connection is willing to show; empty = none.
  */
-notify: Array<NotifyKind>, } | { "op": "get_config", cwd?: string | null, } | { "op": "list_sessions" } | { "op": "list_history", cwd?: string | null, limit?: number | null, creator?: string | null, query?: string | null, } | { "op": "create_session", cwd: string, agent?: string | null, model?: ModelRef | null, name?: string | null, } | { "op": "attach", session_id: string, foreground: boolean, limit?: number | null, } | { "op": "messages", session_id: string, before?: string | null, 
+notify: Array<NotifyKind>, } | { "op": "get_config", cwd?: string | null, } | { "op": "list_sessions" } | { "op": "list_history", cwd?: string | null, limit?: number | null, offset?: number | null, exclude_live?: boolean | null, creator?: string | null, query?: string | null, } | { "op": "create_session", cwd: string, agent?: string | null, model?: ModelRef | null, name?: string | null, } | { "op": "attach", session_id: string, foreground: boolean, limit?: number | null, } | { "op": "messages", session_id: string, before?: string | null, 
 /**
  * Optional 0-based inclusive start sequence for range/jump queries.
  */
