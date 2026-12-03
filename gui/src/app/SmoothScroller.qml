@@ -4,7 +4,7 @@ import RefGui
 // Reusable smooth vertical scroller for Flickable / ListView: mouse wheel glide with
 // rapid-notch boost, instant reversal, touchpad momentum coasting, and optional
 // boundary pass-through for nested scroll containers.
-Item {
+SmoothWheelItem {
 	id: scroller
 
 	property Flickable target: null
@@ -71,7 +71,7 @@ Item {
 	function stackBehindContent() {
 		if (target && scroller.parent === target && target.contentItem
 				&& target.contentItem !== scroller && target.contentItem.parent === target)
-			ItemStackOrder.stackBefore(scroller, target.contentItem)
+			scroller.stackBeforeItem(target.contentItem)
 	}
 
 	function attachToTarget() {
@@ -440,8 +440,13 @@ Item {
 	WheelHandler {
 		target: null
 		enabled: scroller.enabled
+		blocking: !scroller.propagateAtBounds
 		acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-		onWheel: event => scroller.handleWheel(event)
+		onWheel: event => {
+			event.accepted = true
+			scroller.handleWheel(event)
+			scroller.setConsumeCurrentWheel(scroller.propagateAtBounds && event.accepted)
+		}
 	}
 
 	Timer {

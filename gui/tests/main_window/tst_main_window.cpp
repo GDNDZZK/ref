@@ -3,7 +3,7 @@
 #include "app/chat_session.h"
 #include "app/clipboard.h"
 #include "app/composer_model_type.h"
-#include "app/item_stack_order.h"
+#include "app/smooth_wheel_item.h"
 #include "app/link_colorizer.h"
 #include "app/local_only_network.h"
 #include "app/notification_center_type.h"

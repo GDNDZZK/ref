@@ -1,5 +1,5 @@
 #include "app/clipboard.h"
-#include "app/item_stack_order.h"
+#include "app/smooth_wheel_item.h"
 #include "app/link_colorizer.h"
 #include "app/system_fonts.h"
 #include "app/tool_info.h"

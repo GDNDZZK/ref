@@ -23,7 +23,7 @@ qt_add_qml_module(ref-gui
 		composer_model_type.h
 		floating_ball_helper.cpp
 		floating_ball_helper.h
-		item_stack_order.h
+		smooth_wheel_item.h
 		link_colorizer.cpp
 		link_colorizer.h
 		notification_center_type.h
