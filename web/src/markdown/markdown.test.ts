@@ -1,5 +1,6 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import baseCss from '../styles/base.css?raw'
 import { renderMarkdown } from './markdown.ts'
 
 describe('renderMarkdown', () => {
@@ -65,6 +66,7 @@ describe('renderMarkdown', () => {
   })
 
   it('keeps table columns readable with min-width and horizontal scroll in base.css', () => {
+    const baseCss = readFileSync(resolve(process.cwd(), 'src/styles/base.css'), 'utf8')
     expect(baseCss).toMatch(/\.prose\s+\.table-wrap\s*\{[^}]*overflow-x:\s*auto;/s)
     expect(baseCss).toMatch(
       /\.prose\s+th,\s*\.prose\s+td\s*\{[^}]*min-width:\s*[^;]+;[^}]*overflow-wrap:\s*break-word;/s,

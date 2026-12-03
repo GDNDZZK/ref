@@ -524,7 +524,8 @@ describe('ImageLightbox', () => {
       }),
     )
     await nextTick()
-    expect(picture.style.transform).toContain('translate3d(35px, 20px, 0) scale(2)')
+    // Step 1's asymmetric pinch shifted midpoint X by +50px; step 2 adds (+35px, +20px).
+    expect(picture.style.transform).toContain('translate3d(85px, 20px, 0) scale(2)')
     picture.dispatchEvent(
       new PointerEvent('pointerup', {
         pointerId: 33,
