@@ -142,23 +142,34 @@ Item {
 		target: null
 		acceptedDevices: PointerDevice.AllDevices
 		enabled: lightbox.shown
-		property real startPanX: 0
-		property real startPanY: 0
+		// Track centroid deltas ourselves: with target: null, Qt 6 PinchHandler computes
+		// activeTranslation = scenePosition - scenePressPosition, which jumps by scenePosition
+		// on QNativeGestureEvent because native gestures have no press position.
+		property real lastCentroidX: 0
+		property real lastCentroidY: 0
 		onActiveChanged: {
 			if (active) {
-				startPanX = lightbox.panX
-				startPanY = lightbox.panY
+				lastCentroidX = centroid.scenePosition.x
+				lastCentroidY = centroid.scenePosition.y
 			}
 		}
 		onScaleChanged: delta => {
 			if (delta > 0 && delta !== 1.0)
 				lightbox.zoomBy(delta)
 		}
-		onActiveTranslationChanged: {
-			if (!active || lightbox.zoom <= 1.0)
+		onUpdated: {
+			if (!active)
 				return
-			lightbox.panX = startPanX + activeTranslation.x
-			lightbox.panY = startPanY + activeTranslation.y
+			const cx = centroid.scenePosition.x
+			const cy = centroid.scenePosition.y
+			const dx = cx - lastCentroidX
+			const dy = cy - lastCentroidY
+			lastCentroidX = cx
+			lastCentroidY = cy
+			if (lightbox.zoom > 1.0 && (dx !== 0 || dy !== 0)) {
+				lightbox.panX += dx
+				lightbox.panY += dy
+			}
 		}
 	}
 

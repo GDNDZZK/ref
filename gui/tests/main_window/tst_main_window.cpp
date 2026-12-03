@@ -4009,21 +4009,23 @@ void TestMainWindow::lightboxNavigatesZoomsAndResets()
 	QCoreApplication::sendEvent(window, &pinchZoom);
 	QCoreApplication::sendEvent(window, &pinchEnd);
 	QTRY_VERIFY(lightbox->property("zoom").toReal() > 1.45 && lightbox->property("zoom").toReal() < 1.55);
+	// Native pinch must not teleport pan via Qt PinchHandler's scenePressPosition=(0,0) quirk.
+	QVERIFY2(qAbs(lightbox->property("panX").toReal()) < 0.5
+	             && qAbs(lightbox->property("panY").toReal()) < 0.5,
+	         qPrintable(u"pinch jumped pan to (%1, %2)"_s
+	                        .arg(lightbox->property("panX").toReal())
+	                        .arg(lightbox->property("panY").toReal())));
 
 	// Touchpad two-finger scroll pans in 2D while zoomed without changing zoom.
 	const qreal zoomAfterPinch = lightbox->property("zoom").toReal();
 	QWheelEvent touchpadPan(centerScene, centerGlobal, QPoint(24, -18), QPoint(48, -36), Qt::NoButton, Qt::NoModifier, Qt::ScrollUpdate, false);
 	QCoreApplication::sendEvent(window, &touchpadPan);
 	QVERIFY2(qAbs(lightbox->property("panX").toReal() - 24.0) < 0.5,
-	         qPrintable(u"panX=%1 panY=%2 zoom=%3 accepted=%4 center=(%5,%6) lb=(%7x%8)"_s
+	         qPrintable(u"panX=%1 panY=%2 zoom=%3 accepted=%4"_s
 	                        .arg(lightbox->property("panX").toReal())
 	                        .arg(lightbox->property("panY").toReal())
 	                        .arg(lightbox->property("zoom").toReal())
-	                        .arg(touchpadPan.isAccepted())
-	                        .arg(centerScene.x())
-	                        .arg(centerScene.y())
-	                        .arg(lightbox->width())
-	                        .arg(lightbox->height())));
+	                        .arg(touchpadPan.isAccepted())));
 	QVERIFY(qAbs(lightbox->property("panY").toReal() - (-18.0)) < 0.5);
 	QWheelEvent touchpadHorizPan(centerScene, centerGlobal, QPoint(16, 0), QPoint(32, 0), Qt::NoButton, Qt::NoModifier, Qt::ScrollUpdate, false);
 	QCoreApplication::sendEvent(window, &touchpadHorizPan);
@@ -4039,7 +4041,6 @@ void TestMainWindow::lightboxNavigatesZoomsAndResets()
 	QTRY_VERIFY(lightbox->property("zoom").toReal() > zoomAfterPinch + 0.2);
 	clickCenter(zoomResetBtn);
 	QTRY_VERIFY(qFuzzyCompare(lightbox->property("zoom").toReal(), 1.0));
-
 
 	// Next / Prev navigation resets zoom and updates index & caption.
 	QTest::keyClick(window, Qt::Key_Equal);
