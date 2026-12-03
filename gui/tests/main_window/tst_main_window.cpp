@@ -4012,13 +4012,26 @@ void TestMainWindow::lightboxNavigatesZoomsAndResets()
 
 	// Touchpad two-finger scroll pans in 2D while zoomed without changing zoom.
 	const qreal zoomAfterPinch = lightbox->property("zoom").toReal();
-	QWheelEvent touchpadPan(centerScene, centerGlobal, QPoint(24, -18), QPoint(), Qt::NoButton, Qt::NoModifier, Qt::ScrollUpdate, false);
+	QWheelEvent touchpadPan(centerScene, centerGlobal, QPoint(24, -18), QPoint(48, -36), Qt::NoButton, Qt::NoModifier, Qt::ScrollUpdate, false);
 	QCoreApplication::sendEvent(window, &touchpadPan);
-	QTRY_VERIFY(qAbs(lightbox->property("panX").toReal() - 24.0) < 0.5);
+	QVERIFY2(qAbs(lightbox->property("panX").toReal() - 24.0) < 0.5,
+	         qPrintable(u"panX=%1 panY=%2 zoom=%3 accepted=%4 center=(%5,%6) lb=(%7x%8)"_s
+	                        .arg(lightbox->property("panX").toReal())
+	                        .arg(lightbox->property("panY").toReal())
+	                        .arg(lightbox->property("zoom").toReal())
+	                        .arg(touchpadPan.isAccepted())
+	                        .arg(centerScene.x())
+	                        .arg(centerScene.y())
+	                        .arg(lightbox->width())
+	                        .arg(lightbox->height())));
 	QVERIFY(qAbs(lightbox->property("panY").toReal() - (-18.0)) < 0.5);
-	QWheelEvent touchpadHorizPan(centerScene, centerGlobal, QPoint(16, 0), QPoint(), Qt::NoButton, Qt::NoModifier, Qt::ScrollUpdate, false);
+	QWheelEvent touchpadHorizPan(centerScene, centerGlobal, QPoint(16, 0), QPoint(32, 0), Qt::NoButton, Qt::NoModifier, Qt::ScrollUpdate, false);
 	QCoreApplication::sendEvent(window, &touchpadHorizPan);
-	QTRY_VERIFY(qAbs(lightbox->property("panX").toReal() - 40.0) < 0.5);
+	QVERIFY2(qAbs(lightbox->property("panX").toReal() - 40.0) < 0.5,
+	         qPrintable(u"horiz panX=%1 zoom=%2 accepted=%3"_s
+	                        .arg(lightbox->property("panX").toReal())
+	                        .arg(lightbox->property("zoom").toReal())
+	                        .arg(touchpadHorizPan.isAccepted())));
 	QVERIFY(qAbs(lightbox->property("zoom").toReal() - zoomAfterPinch) < 0.001);
 	// Ctrl+wheel (e.g., Windows Precision Touchpad pinch) zooms smoothly, then reset.
 	QWheelEvent ctrlPinch(centerScene, centerGlobal, QPoint(), QPoint(0, 120), Qt::NoButton, Qt::ControlModifier, Qt::NoScrollPhase, false);
