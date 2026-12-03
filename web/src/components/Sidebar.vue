@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // The sidebar (Sidebar.qml): running sessions, searchable history, MCP status and settings.
 // The content keeps its width and is clipped by the frame, so collapsing slides it out to the left.
-import { computed, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue'
 import type { ComponentPublicInstance } from 'vue'
 import { useI18n } from 'vue-i18n'
 import lockupDark from '../../../assets/app/ref-lockup-small-dark.svg'
@@ -94,7 +94,11 @@ const hasActiveHistoryFilter = computed(
     layout.sidebarHistoryCreatorFilter !== 'all' ||
     layout.sidebarHistoryCurrentDir,
 )
-const history = computed(() =>
+const HISTORY_ROW_HEIGHT = metrics.sidebarHistoryRowHeight
+const HISTORY_OVERSCAN = 8
+const HISTORY_FALLBACK_VISIBLE_ROWS = 30
+
+const localHistory = computed(() =>
   workspace.sidebarHistory.filter((session) => {
     if (liveIds.value.has(session.id)) return false
     if (workspace.historyCreator) {
@@ -111,6 +115,103 @@ const history = computed(() =>
   }),
 )
 
+const historyEl = useTemplateRef<HTMLElement>('historyEl')
+const historyScrollTop = ref(0)
+const historyViewportHeight = ref(0)
+const usePagedHistory = computed(() => workspace.sidebarHistorySynced)
+const totalHistoryCount = computed(() =>
+  usePagedHistory.value ? workspace.sidebarHistoryTotal : localHistory.value.length,
+)
+const historyVirtualHeight = computed(() => totalHistoryCount.value * HISTORY_ROW_HEIGHT)
+const historyWindowRange = computed(() => {
+  const total = totalHistoryCount.value
+  if (total <= 0) return { start: 0, end: 0 }
+  const viewport = historyViewportHeight.value
+  if (viewport <= 0) {
+    return { start: 0, end: Math.min(total, HISTORY_FALLBACK_VISIBLE_ROWS) }
+  }
+  const rawStart = Math.floor(historyScrollTop.value / HISTORY_ROW_HEIGHT)
+  const visibleRows = Math.ceil(viewport / HISTORY_ROW_HEIGHT) + 1
+  const start = Math.max(0, rawStart - HISTORY_OVERSCAN)
+  const end = Math.min(total, rawStart + visibleRows + HISTORY_OVERSCAN)
+  return { start, end }
+})
+
+type HistoryVirtualEntry =
+  | { kind: 'session'; index: number; key: string; info: SessionInfo }
+  | { kind: 'placeholder'; index: number; key: string }
+
+const visibleHistoryEntries = computed<HistoryVirtualEntry[]>(() => {
+  const { start, end } = historyWindowRange.value
+  if (end <= start) return []
+  const entries: HistoryVirtualEntry[] = []
+  if (usePagedHistory.value) {
+    const slots = workspace.sidebarHistorySlots
+    for (let i = start; i < end; ++i) {
+      const info = slots[i]
+      if (info) entries.push({ kind: 'session', index: i, key: info.id, info })
+      else entries.push({ kind: 'placeholder', index: i, key: `placeholder-${i}` })
+    }
+    return entries
+  }
+  const list = localHistory.value
+  for (let i = start; i < end; ++i) {
+    const info = list[i]
+    if (info) entries.push({ kind: 'session', index: i, key: info.id, info })
+  }
+  return entries
+})
+
+function syncHistoryViewport(): void {
+  const el = historyEl.value
+  if (!el) return
+  historyScrollTop.value = el.scrollTop
+  historyViewportHeight.value = el.clientHeight
+}
+
+function ensureVisibleHistoryLoaded(): void {
+  if (!workspace.sidebarHistorySynced) return
+  const { start, end } = historyWindowRange.value
+  if (end <= start) return
+  const slots = workspace.sidebarHistorySlots
+  for (let i = start; i < end; ++i) {
+    if (!slots[i]) {
+      report(workspace.ensureSidebarHistoryRange(start, end))
+      return
+    }
+  }
+}
+
+function onHistoryScroll(): void {
+  syncHistoryViewport()
+  ensureVisibleHistoryLoaded()
+}
+
+function resetHistoryScroll(): void {
+  historyScrollTop.value = 0
+  if (historyEl.value) historyEl.value.scrollTop = 0
+}
+
+watch(
+  [
+    () => workspace.historyQuery,
+    () => workspace.historyCreator,
+    () => layout.sidebarHistoryCreatorFilter,
+    () => layout.sidebarHistoryCurrentDir,
+  ],
+  resetHistoryScroll,
+)
+
+watch(
+  [historyWindowRange, () => workspace.sidebarHistorySynced, () => workspace.sidebarHistorySlots],
+  ensureVisibleHistoryLoaded,
+)
+watch(
+  () => layout.sidebarHistoryExpanded,
+  (expanded) => {
+    if (expanded) void nextTick(syncHistoryViewport)
+  },
+)
 let searchTimer: ReturnType<typeof setTimeout> | undefined
 function clearSearchTimer(): void {
   if (searchTimer === undefined) return
@@ -570,7 +671,21 @@ watch(
   },
 )
 
+let historyResizeObserver: ResizeObserver | undefined
+onMounted(() => {
+  syncHistoryViewport()
+  if (historyEl.value && typeof ResizeObserver === 'function') {
+    historyResizeObserver = new ResizeObserver(() => {
+      syncHistoryViewport()
+      ensureVisibleHistoryLoaded()
+    })
+    historyResizeObserver.observe(historyEl.value)
+  }
+})
+
 onBeforeUnmount(() => {
+  historyResizeObserver?.disconnect()
+  historyResizeObserver = undefined
   clearSearchTimer()
   endSessionDrag()
   resetDragState()
@@ -772,17 +887,32 @@ onBeforeUnmount(() => {
                   @close="filterMenuOpen = false"
                 />
               </div>
-              <div class="history" role="list">
-                <HistoryRow
-                  v-for="info in history"
-                  :key="info.id"
-                  :info="info"
-                  :creator-name="info.parent ? creatorLabel(sessionById, info.parent) : undefined"
-                  @open="open(info.id)"
-                  @remove="dialogs.open({ kind: 'deleteHistory', sessionId: info.id })"
-                  @pin="(pinned) => report(workspace.setSessionPinned(info.id, pinned))"
-                  @filter-by-creator="filterHistoryByCreator"
-                />
+              <div ref="historyEl" class="history" role="list" @scroll="onHistoryScroll">
+                <div
+                  v-if="totalHistoryCount > 0"
+                  class="history-virtual"
+                  :style="{ height: `${historyVirtualHeight}px` }"
+                >
+                  <div
+                    class="history-window"
+                    :style="{ transform: `translateY(${historyWindowRange.start * HISTORY_ROW_HEIGHT}px)` }"
+                  >
+                    <template v-for="entry in visibleHistoryEntries" :key="entry.key">
+                      <HistoryRow
+                        v-if="entry.kind === 'session'"
+                        :info="entry.info"
+                        :creator-name="
+                          entry.info.parent ? creatorLabel(sessionById, entry.info.parent) : undefined
+                        "
+                        @open="open(entry.info.id)"
+                        @remove="dialogs.open({ kind: 'deleteHistory', sessionId: entry.info.id })"
+                        @pin="(pinned) => report(workspace.setSessionPinned(entry.info.id, pinned))"
+                        @filter-by-creator="filterHistoryByCreator"
+                      />
+                      <div v-else class="history-placeholder" aria-hidden="true" />
+                    </template>
+                  </div>
+                </div>
                 <p v-if="!workspace.sidebarHistoryLoaded" class="empty">{{ t('sidebar.loading') }}</p>
               </div>
             </div>
@@ -1313,11 +1443,54 @@ onBeforeUnmount(() => {
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: 2px;
   min-height: 0;
   overflow-y: auto;
 }
 
+.history-virtual {
+  position: relative;
+  flex: none;
+  width: 100%;
+}
+
+.history-window {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.history-placeholder {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 6px;
+  height: var(--sidebar-history-row-height);
+  padding: 0 12px;
+  pointer-events: none;
+}
+
+.history-placeholder::before,
+.history-placeholder::after {
+  content: '';
+  display: block;
+  border-radius: 4px;
+  background: var(--surface-hover);
+  opacity: 0.7;
+}
+
+.history-placeholder::before {
+  width: 68%;
+  height: 11px;
+}
+
+.history-placeholder::after {
+  width: 44%;
+  height: 9px;
+}
 .empty {
   margin: 16px 0;
   color: var(--text-muted);

@@ -10,6 +10,7 @@ import CodeBlock from './CodeBlock.vue'
 import CompactionBlock from './CompactionBlock.vue'
 import ErrorBlock from './ErrorBlock.vue'
 import MarkdownBlock from './MarkdownBlock.vue'
+import MermaidBlock from './MermaidBlock.vue'
 import MetaRow from './MetaRow.vue'
 import ReasoningBlock from './ReasoningBlock.vue'
 import ToolBlock from './ToolBlock.vue'
@@ -104,6 +105,10 @@ watch(
     <UserBlock v-if="block.kind === 'user'" :block="block" :fresh="fresh" />
     <ReasoningBlock v-else-if="block.kind === 'reasoning'" :block="block" />
     <MarkdownBlock v-else-if="block.kind === 'markdown'" :block="block" />
+    <MermaidBlock
+      v-else-if="block.kind === 'code' && block.language.trim().toLowerCase() === 'mermaid'"
+      :block="block"
+    />
     <CodeBlock v-else-if="block.kind === 'code'" :block="block" />
     <ToolBlock v-else-if="block.kind === 'tool'" :block="block" />
     <MetaRow v-else-if="block.kind === 'meta'" :block="block" />

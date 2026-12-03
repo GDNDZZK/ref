@@ -51,7 +51,10 @@
   "code": {
     "plainText": "文本",
     "copy": "复制",
-    "copied": "已复制"
+    "copied": "已复制",
+    "showDiagram": "图表",
+    "showSource": "源码",
+    "mermaidError": "图表渲染失败"
   },
   "tool": {
     "input": "输入",

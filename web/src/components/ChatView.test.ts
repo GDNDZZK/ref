@@ -564,11 +564,11 @@ describe('ChatView pagination and message scrubber', () => {
     setRowsHeight(1200)
     await nextTick()
 
-    // 2 visible messages out of 10 total on a 400px track -> thumbHeight = 80px.
+    // Nominal visible estimate (400 / 120 = 3.333) over 10 total on a 400px track -> thumbHeight = 133px.
     const thumb = wrapper.get('.scrubber-thumb').element as HTMLElement
-    expect(thumb.style.height).toBe('80px')
+    expect(thumb.style.height).toBe('133px')
 
-    // Prepend off-screen older messages and double rowsHeight: thumbHeight stays 80px.
+    // Prepend off-screen older messages and double rowsHeight: thumbHeight stays 133px.
     seqMap.set('m3', 3)
     seqMap.set('m4', 4)
     session.loadedStart = 3
@@ -590,7 +590,7 @@ describe('ChatView pagination and message scrubber', () => {
     })
     setRowsHeight(2400)
     await nextTick()
-    expect(thumb.style.height).toBe('80px')
+    expect(thumb.style.height).toBe('133px')
 
     // Windowed following && !hasNewer pins thumb to the very bottom without intra-message drift.
     session.hasNewer = false
@@ -603,12 +603,127 @@ describe('ChatView pagination and message scrubber', () => {
     mockStubRects({ k8: { top: 0, bottom: 300 }, k9: { top: 300, bottom: 500 } })
     setRowsHeight(1200)
     await nextTick()
-    expect(thumb.style.height).toBe('60px')
-    expect(thumb.style.transform).toBe('translateY(340px)')
+    expect(thumb.style.height).toBe('133px')
+    expect(thumb.style.transform).toBe('translateY(267px)')
 
     await wrapper.setProps({ following: false })
     await nextTick()
-    expect(thumb.style.transform).toBe('translateY(323px)')
+    const thumbY = Number.parseFloat(thumb.style.transform.replace('translateY(', ''))
+    expect(thumbY).toBeCloseTo((8 / 8.5) * 267, 4)
+    wrapper.unmount()
+  })
+
+  it('keeps thumbHeight constant and thumbTop strictly monotonic across alternating short/tall messages', async () => {
+    const { wrapper, session, seqMap, scroller, setRowsHeight } = setupChatView({
+      clientHeight: 600,
+      rowsHeight: 2000,
+      totalMessages: 80,
+      loadedStart: 40,
+      loadedEnd: 46,
+      hasOlder: true,
+      hasNewer: true,
+      blocks: [],
+    })
+    await wrapper.setProps({ following: false })
+    const heights = [40, 600, 40, 600, 40, 600]
+    for (let i = 0; i < heights.length; ++i) {
+      seqMap.set(`m${40 + i}`, 40 + i)
+    }
+    session.blocks = heights.map((_, i) => makeBlock(`k${40 + i}`, `m${40 + i}`))
+    await nextTick()
+
+    const trackEl = wrapper.get('.scrubber-track').element as HTMLElement
+    Object.defineProperty(trackEl, 'clientHeight', { configurable: true, get: () => 600 })
+    vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 600 } as DOMRect)
+
+    const baseSpans: Array<{ top: number; bottom: number }> = []
+    let cursor = 0
+    for (const h of heights) {
+      baseSpans.push({ top: cursor, bottom: cursor + h })
+      cursor += h + 14
+    }
+    const stubEls = wrapper.findAll('.block-stub').map((w) => w.element as HTMLElement)
+    let scrollOffset = 0
+    for (let i = 0; i < stubEls.length; ++i) {
+      const base = baseSpans[i]!
+      vi.spyOn(stubEls[i]!, 'getBoundingClientRect').mockImplementation(
+        () => ({ top: base.top - scrollOffset, bottom: base.bottom - scrollOffset }) as DOMRect,
+      )
+    }
+
+    const thumb = wrapper.get('.scrubber-thumb').element as HTMLElement
+    const observedTops: number[] = []
+    const observedHeights: string[] = []
+    for (let offset = 0; offset <= 1200; offset += 30) {
+      scrollOffset = offset
+      scroller.scrollTop = offset
+      setRowsHeight(2000)
+      await nextTick()
+      observedHeights.push(thumb.style.height)
+      observedTops.push(Number.parseFloat(thumb.style.transform.replace('translateY(', '')))
+    }
+
+    // (600 / 120) / 80 * 600 = 37.5 -> rounded 38px throughout scrolling.
+    expect(new Set(observedHeights)).toEqual(new Set(['38px']))
+    for (let i = 1; i < observedTops.length; ++i) {
+      expect(observedTops[i]!).toBeGreaterThanOrEqual(observedTops[i - 1]!)
+    }
+    expect(observedTops.at(-1)!).toBeGreaterThan(observedTops[0]!)
+    wrapper.unmount()
+  })
+
+  it('reaches exact 0 at top and exact 1 at bottom in windowed mode', async () => {
+    const { wrapper, session, seqMap, scroller, setRowsHeight } = setupChatView({
+      clientHeight: 400,
+      rowsHeight: 800,
+      totalMessages: 100,
+      loadedStart: 0,
+      loadedEnd: 3,
+      hasOlder: false,
+      hasNewer: true,
+      blocks: [],
+    })
+    await wrapper.setProps({ following: false })
+    seqMap.set('m0', 0)
+    seqMap.set('m1', 1)
+    seqMap.set('m2', 2)
+    session.blocks = [makeBlock('k0', 'm0'), makeBlock('k1', 'm1'), makeBlock('k2', 'm2')]
+    await nextTick()
+
+    const trackEl = wrapper.get('.scrubber-track').element as HTMLElement
+    Object.defineProperty(trackEl, 'clientHeight', { configurable: true, get: () => 400 })
+    vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 400 } as DOMRect)
+    const topStubs = wrapper.findAll('.block-stub').map((w) => w.element as HTMLElement)
+    vi.spyOn(topStubs[0]!, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 120 } as DOMRect)
+    vi.spyOn(topStubs[1]!, 'getBoundingClientRect').mockReturnValue({ top: 134, bottom: 254 } as DOMRect)
+    vi.spyOn(topStubs[2]!, 'getBoundingClientRect').mockReturnValue({ top: 268, bottom: 500 } as DOMRect)
+    setRowsHeight(800)
+    await nextTick()
+
+    const thumb = wrapper.get('.scrubber-thumb').element as HTMLElement
+    expect(thumb.style.transform).toBe('translateY(0px)')
+
+    // Window at the very bottom (seq = total - 1 flush with viewport bottom).
+    session.loadedStart = 97
+    session.loadedEnd = 100
+    session.hasOlder = true
+    session.hasNewer = false
+    seqMap.clear()
+    seqMap.set('m97', 97)
+    seqMap.set('m98', 98)
+    seqMap.set('m99', 99)
+    session.blocks = [makeBlock('k97', 'm97'), makeBlock('k98', 'm98'), makeBlock('k99', 'm99')]
+    await nextTick()
+    const bottomStubs = wrapper.findAll('.block-stub').map((w) => w.element as HTMLElement)
+    vi.spyOn(bottomStubs[0]!, 'getBoundingClientRect').mockReturnValue({ top: -200, bottom: -10 } as DOMRect)
+    vi.spyOn(bottomStubs[1]!, 'getBoundingClientRect').mockReturnValue({ top: 4, bottom: 240 } as DOMRect)
+    vi.spyOn(bottomStubs[2]!, 'getBoundingClientRect').mockReturnValue({ top: 254, bottom: 400 } as DOMRect)
+    setRowsHeight(800)
+    await nextTick()
+
+    // thumbHeight = max(24, round(400 * (400/120)/100)) = 24px -> maxTop = 376px.
+    expect(thumb.style.height).toBe('24px')
+    expect(thumb.style.transform).toBe('translateY(376px)')
     wrapper.unmount()
   })
 

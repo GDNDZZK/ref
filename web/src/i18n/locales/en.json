@@ -51,7 +51,10 @@
   "code": {
     "plainText": "text",
     "copy": "Copy",
-    "copied": "Copied"
+    "copied": "Copied",
+    "showDiagram": "Diagram",
+    "showSource": "Source",
+    "mermaidError": "Failed to render diagram"
   },
   "tool": {
     "input": "Input",

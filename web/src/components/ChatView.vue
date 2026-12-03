@@ -46,6 +46,7 @@ const GESTURE_IDLE_MS = 150 // without scrolling, a user gesture has ended
 const AT_END_TOLERANCE = 1 // px
 const THUMB_MIN_HEIGHT = 24
 const TOOLTIP_HEIGHT = 26
+const NOMINAL_MESSAGE_HEIGHT = 120
 
 const hoveredMessageId = ref('')
 const scroller = useTemplateRef<HTMLElement>('scroller')
@@ -53,9 +54,7 @@ const rows = useTemplateRef<HTMLElement>('rows')
 const scrubberTrack = useTemplateRef<HTMLElement>('scrubberTrack')
 
 // --- Position & scrubber metrics.
-const bottomVisibleSeq = ref(0)
-const intraRatio = ref(0)
-const visibleMessageCount = ref(0)
+const windowedProgress = ref(1)
 const scrollTopRef = ref(0)
 const scrollHeightRef = ref(0)
 const clientHeightRef = ref(0)
@@ -95,8 +94,7 @@ const liveScrubberProgress = computed(() => {
     return maxScrollTop.value > 0 ? clamp(scrollTopRef.value / maxScrollTop.value, 0, 1) : 1
   }
   if (following.value && !renderedHasNewer.value) return 1
-  const seq = bottomVisibleSeq.value > 0 ? bottomVisibleSeq.value : renderedLoadedEnd.value
-  return clamp((seq - 1 + intraRatio.value) / total, 0, 1)
+  return windowedProgress.value
 })
 
 const scrubberProgress = computed(() => {
@@ -117,14 +115,8 @@ const liveThumbHeight = computed(() => {
   if (isFullyLoaded.value) {
     ratio = scrollHeightRef.value > 0 ? clientHeightRef.value / scrollHeightRef.value : 1
   } else if (totalMessages.value > 0) {
-    if (visibleMessageCount.value > 0) {
-      ratio = visibleMessageCount.value / totalMessages.value
-    } else {
-      const loadedCount = Math.max(1, renderedLoadedEnd.value - renderedLoadedStart.value)
-      const visibleFraction =
-        scrollHeightRef.value > 0 ? Math.min(1, clientHeightRef.value / scrollHeightRef.value) : 1
-      ratio = (loadedCount * visibleFraction) / totalMessages.value
-    }
+    const estimatedVisible = Math.max(1, clientHeightRef.value / NOMINAL_MESSAGE_HEIGHT)
+    ratio = estimatedVisible / totalMessages.value
   }
   return clamp(Math.round(track * ratio), THUMB_MIN_HEIGHT, Math.max(THUMB_MIN_HEIGHT, track * 0.5))
 })
@@ -210,14 +202,33 @@ function syncRenderedWindow(): void {
   renderedHasNewer.value = Boolean(props.session.hasNewer)
 }
 
+interface MessageSpan {
+  seq: number
+  top: number
+  bottom: number
+}
+
+function messageCoordAt(orderedSpans: readonly MessageSpan[], y: number): number {
+  if (orderedSpans.length === 0) return 0
+  const first = orderedSpans[0]!
+  if (y <= first.top) return first.seq
+  const last = orderedSpans[orderedSpans.length - 1]!
+  if (y >= last.bottom) return last.seq + 1
+  for (const span of orderedSpans) {
+    if (y >= span.top && y <= span.bottom) {
+      return span.seq + clamp((y - span.top) / Math.max(1, span.bottom - span.top), 0, 1)
+    }
+    if (y < span.top) return span.seq
+  }
+  return last.seq + 1
+}
+
 function updatePosition(): void {
   if (isScrubberFrozen()) return
   syncViewportMetrics()
   const total = totalMessages.value
   if (total <= 0) {
-    bottomVisibleSeq.value = 0
-    intraRatio.value = 0
-    visibleMessageCount.value = 0
+    windowedProgress.value = 0
     emitBottomSeq(0)
     return
   }
@@ -226,16 +237,14 @@ function updatePosition(): void {
   const container = rows.value
   const fallback = Math.min(total, renderedLoadedEnd.value || total)
   if (!view || !container) {
-    bottomVisibleSeq.value = fallback
-    intraRatio.value = 1
+    windowedProgress.value = clamp(fallback / total, 0, 1)
     emitBottomSeq(fallback)
     return
   }
 
   const viewRect = view.getBoundingClientRect()
   if (viewRect.bottom <= viewRect.top) {
-    bottomVisibleSeq.value = fallback
-    intraRatio.value = 1
+    windowedProgress.value = clamp(fallback / total, 0, 1)
     emitBottomSeq(fallback)
     return
   }
@@ -254,42 +263,28 @@ function updatePosition(): void {
   }
 
   if (spans.size === 0) {
-    bottomVisibleSeq.value = fallback
-    intraRatio.value = 1
+    windowedProgress.value = clamp(fallback / total, 0, 1)
     emitBottomSeq(fallback)
     return
   }
 
-  let pickedSeq: number | undefined
-  let pickedSpan: { top: number; bottom: number } | undefined
-  let firstSeq: number | undefined
-  let visibleCount = 0
-  for (const [seq, span] of spans) {
-    if (firstSeq === undefined || seq < firstSeq) firstSeq = seq
-    if (span.top < viewRect.bottom && (pickedSeq === undefined || seq > pickedSeq)) {
-      pickedSeq = seq
-      pickedSpan = span
-    }
-    if (span.bottom > viewRect.top && span.top < viewRect.bottom) {
-      const spanHeight = Math.max(1, span.bottom - span.top)
-      const visibleSpan = Math.min(span.bottom, viewRect.bottom) - Math.max(span.top, viewRect.top)
-      visibleCount += clamp(visibleSpan / spanHeight, 0, 1)
-    }
-  }
-  if (visibleCount > 0) visibleMessageCount.value = visibleCount
-  if (pickedSeq === undefined || !pickedSpan) {
-    const seq1Based = Math.min(total, (firstSeq ?? 0) + 1)
-    bottomVisibleSeq.value = seq1Based
-    intraRatio.value = 0
-    emitBottomSeq(seq1Based)
-    return
-  }
+  const orderedSpans: MessageSpan[] = [...spans.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([seq, span]) => ({ seq, top: span.top, bottom: span.bottom }))
 
-  const height = Math.max(1, pickedSpan.bottom - pickedSpan.top)
-  const visible = Math.min(height, Math.max(0, viewRect.bottom - pickedSpan.top))
-  const seq1Based = Math.min(total, pickedSeq + 1)
-  bottomVisibleSeq.value = seq1Based
-  intraRatio.value = clamp(visible / height, 0, 1)
+  const posTop = messageCoordAt(orderedSpans, viewRect.top)
+  const posBot = messageCoordAt(orderedSpans, viewRect.bottom)
+  const a = clamp(posTop, 0, total)
+  const b = clamp(total - posBot, 0, total)
+  windowedProgress.value = a + b <= 0 ? 1 : clamp(a / (a + b), 0, 1)
+
+  let pickedSeq: number | undefined
+  for (const { seq, top } of orderedSpans) {
+    if (top < viewRect.bottom && (pickedSeq === undefined || seq > pickedSeq)) {
+      pickedSeq = seq
+    }
+  }
+  const seq1Based = Math.min(total, (pickedSeq ?? orderedSpans[0]!.seq) + 1)
   emitBottomSeq(seq1Based)
 }
 

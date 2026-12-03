@@ -39,6 +39,7 @@ export interface HistoryFilterOptions {
   query?: string
 }
 const HISTORY_LIMIT = 200
+export const HISTORY_PAGE_SIZE = 50
 const ERROR_TOAST_MAX_CHARS = 200
 
 // Live sessions pinned first, then in custom order, then by creation time and id.
@@ -73,7 +74,7 @@ function sortHistory(sessions: readonly SessionInfo[]): SessionInfo[] {
       const pinDiff = (b.pinned_at ?? 0) - (a.pinned_at ?? 0)
       if (pinDiff !== 0) return pinDiff
     }
-    return b.updated_at - a.updated_at || a.id.localeCompare(b.id)
+    return b.updated_at - a.updated_at || b.id.localeCompare(a.id)
   })
 }
 
@@ -94,6 +95,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const history = shallowRef<readonly SessionInfo[]>([])
   const historyLoaded = ref(false)
   const sidebarHistory = shallowRef<readonly SessionInfo[]>([])
+  const sidebarHistoryTotal = ref(0)
+  const sidebarHistorySlots = shallowRef<readonly (SessionInfo | undefined)[]>([])
   const sidebarHistoryLoaded = ref(false)
   const sidebarHistorySynced = ref(false)
   const historyQuery = ref('')
@@ -117,10 +120,35 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const pendingRestoreOrderIds = new Set<string>()
   let historySerial = 0
   let sidebarHistorySerial = 0
-  let sidebarHistoryInFlight = 0
+  let sidebarHistoryEpoch = 0
+  let sidebarHistoryRefreshingSerial = 0
+  let activeSidebarHistoryFilter: HistoryFilterOptions = {}
+  const sidebarHistoryLoadedPages = new Set<number>()
+  const sidebarHistoryLoadingPages = new Set<number>()
   let groupsSerial = 0
   let skipConfigWatch: { cwd: string | undefined } | undefined
+  let syncingSlotsToSidebarHistory = false
 
+  function syncSidebarHistoryFromSlots(): void {
+    syncingSlotsToSidebarHistory = true
+    sidebarHistory.value = sidebarHistorySlots.value.filter(
+      (entry): entry is SessionInfo => entry !== undefined,
+    )
+    syncingSlotsToSidebarHistory = false
+  }
+
+  watch(
+    sidebarHistory,
+    (next) => {
+      if (syncingSlotsToSidebarHistory) return
+      sidebarHistoryEpoch++
+      sidebarHistoryTotal.value = next.length
+      sidebarHistorySlots.value = [...next]
+      sidebarHistoryLoadedPages.clear()
+      sidebarHistoryLoadingPages.clear()
+    },
+    { flush: 'sync' },
+  )
   function skipNextConfigWatch(targetCwd: string | undefined): void {
     const token = { cwd: targetCwd }
     skipConfigWatch = token
@@ -347,14 +375,33 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (history.value.some((session) => session.id === updated.id)) {
       history.value = replaceHistoryEntry(history.value, updated)
     }
-    if (sidebarHistory.value.some((session) => session.id === updated.id)) {
-      sidebarHistory.value = replaceHistoryEntry(sidebarHistory.value, updated)
-    }
+    updateSidebarHistoryEntry(updated)
     notices.push('info', translate('command.rename.done', { title: sessionLabel(updated) }))
   }
 
   function replaceHistoryEntry(list: readonly SessionInfo[], updated: SessionInfo): SessionInfo[] {
     return sortHistory(list.map((session) => (session.id === updated.id ? updated : session)))
+  }
+
+  function updateSidebarHistoryEntry(updated: SessionInfo): void {
+    const slots = sidebarHistorySlots.value
+    const index = slots.findIndex((session) => session?.id === updated.id)
+    if (index < 0) return
+    const hasGaps = slots.some((session) => session === undefined)
+    if (!hasGaps) {
+      const sorted = replaceHistoryEntry(
+        slots.filter((session): session is SessionInfo => session !== undefined),
+        updated,
+      )
+      sidebarHistorySlots.value = sorted
+      sidebarHistoryTotal.value = sorted.length
+      syncSidebarHistoryFromSlots()
+      return
+    }
+    const nextSlots = [...slots]
+    nextSlots[index] = updated
+    sidebarHistorySlots.value = nextSlots
+    syncSidebarHistoryFromSlots()
   }
 
   async function setSessionPinned(id: string, pinned: boolean): Promise<void> {
@@ -371,15 +418,42 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (history.value.some((session) => session.id === updated.id)) {
       history.value = replaceHistoryEntry(history.value, updated)
     }
-    if (sidebarHistory.value.some((session) => session.id === updated.id)) {
-      sidebarHistory.value = replaceHistoryEntry(sidebarHistory.value, updated)
-    }
+    updateSidebarHistoryEntry(updated)
   }
 
   async function deleteHistory(id: string): Promise<void> {
     await connection.getApi().deleteSession(id)
     history.value = history.value.filter((session) => session.id !== id)
-    sidebarHistory.value = sidebarHistory.value.filter((session) => session.id !== id)
+    const prevSlots = sidebarHistorySlots.value
+    const removedIndex = prevSlots.findIndex((session) => session?.id === id)
+    if (removedIndex >= 0) {
+      const nextSlots = [...prevSlots]
+      nextSlots.splice(removedIndex, 1)
+      const affectedFromPage = Math.floor(removedIndex / HISTORY_PAGE_SIZE)
+      for (const page of [...sidebarHistoryLoadedPages]) {
+        if (page < affectedFromPage) continue
+        const pageStart = page * HISTORY_PAGE_SIZE
+        const pageEnd = Math.min(nextSlots.length, pageStart + HISTORY_PAGE_SIZE)
+        if (
+          pageStart >= nextSlots.length ||
+          nextSlots.slice(pageStart, pageEnd).some((entry) => entry === undefined)
+        ) {
+          sidebarHistoryLoadedPages.delete(page)
+        }
+      }
+      sidebarHistoryEpoch++
+      sidebarHistoryLoadingPages.clear()
+      sidebarHistoryTotal.value = Math.max(0, sidebarHistoryTotal.value - 1)
+      sidebarHistorySlots.value = nextSlots
+      syncSidebarHistoryFromSlots()
+      return
+    }
+    const nextList = sidebarHistory.value.filter((session) => session.id !== id)
+    if (nextList.length !== sidebarHistory.value.length) {
+      syncingSlotsToSidebarHistory = true
+      sidebarHistory.value = nextList
+      syncingSlotsToSidebarHistory = false
+    }
   }
   async function setSessionCwd(id: string, path: string): Promise<void> {
     const info = await connection.getApi().setCwd(id, path)
@@ -464,13 +538,50 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
-  function hasActiveSidebarFilter(): boolean {
-    const active = currentSidebarHistoryFilter()
-    return Boolean(active.cwd || active.creator || active.query)
+  function normalizeHistoryFilter(options?: HistoryFilterOptions): HistoryFilterOptions {
+    const active = options ?? currentSidebarHistoryFilter()
+    return {
+      ...(active.cwd?.trim() ? { cwd: active.cwd.trim() } : {}),
+      ...(active.creator?.trim() ? { creator: active.creator.trim() } : {}),
+      ...(active.query?.trim() ? { query: active.query.trim() } : {}),
+    }
   }
 
   function filterKey(options: HistoryFilterOptions): string {
     return JSON.stringify([options.cwd ?? '', options.creator ?? '', options.query ?? ''])
+  }
+
+  interface HistoryFetchOptions {
+    cwd?: string
+    creator?: string
+    query?: string
+    limit?: number
+    offset?: number
+    excludeLive?: boolean
+  }
+
+  async function fetchHistoryPage(
+    options: HistoryFetchOptions,
+  ): Promise<{ sessions: SessionInfo[]; total: number; legacy?: boolean }> {
+    const api = connection.getApi() as {
+      listHistoryPage?: (
+        opts: HistoryFetchOptions,
+      ) => Promise<{ sessions: SessionInfo[]; total: number; legacy?: boolean }>
+      listHistory: (opts: HistoryFetchOptions) => Promise<SessionInfo[]>
+    }
+    if (typeof api.listHistoryPage === 'function') {
+      return api.listHistoryPage(options)
+    }
+    const sessions = await api.listHistory({
+      cwd: options.cwd,
+      creator: options.creator,
+      query: options.query,
+      limit: options.limit,
+      ...(options.offset && options.offset > 0 ? { offset: options.offset } : {}),
+      ...(options.excludeLive ? { excludeLive: true } : {}),
+    })
+    const list = sessions ?? []
+    return { sessions: list, total: (options.offset ?? 0) + list.length }
   }
 
   // Unfiltered sessions of one directory (or all), newest first. Includes the live ones.
@@ -480,50 +591,124 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (serial !== historySerial) return
     history.value = result
     historyLoaded.value = true
-    if (!forCwd && !hasActiveSidebarFilter() && sidebarHistoryInFlight === 0) {
-      sidebarHistory.value = result
-      sidebarHistoryLoaded.value = true
-      sidebarHistorySynced.value = true
-    }
   }
 
-  // Sidebar history list, scoped by the active sidebar creator/directory/search filters.
+  // Sidebar history list, scoped by the active sidebar creator/directory/search filters, paginated with excludeLive.
   async function refreshSidebarHistory(options?: HistoryFilterOptions): Promise<void> {
     const serial = ++sidebarHistorySerial
-    const active = options ?? currentSidebarHistoryFilter()
-    const normalized: HistoryFilterOptions = {
-      ...(active.cwd?.trim() ? { cwd: active.cwd.trim() } : {}),
-      ...(active.creator?.trim() ? { creator: active.creator.trim() } : {}),
-      ...(active.query?.trim() ? { query: active.query.trim() } : {}),
-    }
+    const normalized = normalizeHistoryFilter(options)
     const startedWithKey = filterKey(normalized)
-    sidebarHistoryInFlight++
+    activeSidebarHistoryFilter = normalized
+    sidebarHistoryRefreshingSerial = serial
     try {
-      const result = await connection.getApi().listHistory({
+      const api = connection.getApi() as { listHistoryPage?: unknown }
+      const hasListHistoryPage = typeof api.listHistoryPage === 'function'
+      const pageLimit: number = HISTORY_PAGE_SIZE
+      let page = await fetchHistoryPage({
         cwd: normalized.cwd,
         creator: normalized.creator,
         query: normalized.query,
-        limit: HISTORY_LIMIT,
+        limit: pageLimit,
+        offset: 0,
+        excludeLive: true,
       })
       if (serial !== sidebarHistorySerial) return
-      sidebarHistory.value = result
+      if (page.legacy && pageLimit < HISTORY_LIMIT && hasListHistoryPage) {
+        page = await fetchHistoryPage({
+          cwd: normalized.cwd,
+          creator: normalized.creator,
+          query: normalized.query,
+          limit: HISTORY_LIMIT,
+          offset: 0,
+          excludeLive: true,
+        })
+        if (serial !== sidebarHistorySerial) return
+      }
+      if (sidebarHistoryRefreshingSerial === serial) sidebarHistoryRefreshingSerial = 0
+      sidebarHistoryEpoch++
+      sidebarHistoryLoadedPages.clear()
+      sidebarHistoryLoadingPages.clear()
+      if (page.legacy) {
+        sidebarHistorySynced.value = false
+        sidebarHistory.value = [...page.sessions]
+        sidebarHistoryLoaded.value = true
+        return
+      }
+      const total = Math.max(page.total, page.sessions.length)
+      const slots = new Array<SessionInfo | undefined>(total).fill(undefined)
+      for (let i = 0; i < page.sessions.length && i < total; ++i) {
+        slots[i] = page.sessions[i]
+      }
+      sidebarHistoryLoadedPages.add(0)
+      sidebarHistoryTotal.value = total
+      sidebarHistorySlots.value = slots
+      syncSidebarHistoryFromSlots()
       sidebarHistoryLoaded.value = true
       if (options === undefined && filterKey(currentSidebarHistoryFilter()) === startedWithKey) {
         sidebarHistorySynced.value = true
       }
     } finally {
-      sidebarHistoryInFlight--
+      if (sidebarHistoryRefreshingSerial === serial) sidebarHistoryRefreshingSerial = 0
     }
   }
 
-  async function refreshAllHistory(): Promise<void> {
-    if (!hasActiveSidebarFilter()) {
-      await refreshHistory()
-      return
+  async function ensureSidebarHistoryRange(startIndex: number, endIndex: number): Promise<void> {
+    if (sidebarHistoryRefreshingSerial !== 0) return
+    const total = sidebarHistoryTotal.value
+    if (total <= 0 || !sidebarHistoryLoaded.value) return
+    const clampedStart = clamp(Math.floor(startIndex), 0, total)
+    const clampedEnd = clamp(Math.ceil(endIndex), 0, total)
+    if (clampedEnd <= clampedStart) return
+
+    const firstPage = Math.floor(clampedStart / HISTORY_PAGE_SIZE)
+    const lastPage = Math.floor((clampedEnd - 1) / HISTORY_PAGE_SIZE)
+    const pagesToLoad: number[] = []
+    for (let pageIndex = firstPage; pageIndex <= lastPage; ++pageIndex) {
+      if (sidebarHistoryLoadedPages.has(pageIndex) || sidebarHistoryLoadingPages.has(pageIndex)) continue
+      pagesToLoad.push(pageIndex)
     }
+    if (pagesToLoad.length === 0) return
+
+    const serial = sidebarHistorySerial
+    const epoch = sidebarHistoryEpoch
+    const filter = activeSidebarHistoryFilter
+    await Promise.all(
+      pagesToLoad.map(async (pageIndex) => {
+        sidebarHistoryLoadingPages.add(pageIndex)
+        const offset = pageIndex * HISTORY_PAGE_SIZE
+        try {
+          const page = await fetchHistoryPage({
+            cwd: filter.cwd,
+            creator: filter.creator,
+            query: filter.query,
+            limit: HISTORY_PAGE_SIZE,
+            offset,
+            excludeLive: true,
+          })
+          if (serial !== sidebarHistorySerial || epoch !== sidebarHistoryEpoch) return
+          const nextTotal = Math.max(page.total, offset + page.sessions.length)
+          const prevSlots = sidebarHistorySlots.value
+          const nextSlots = new Array<SessionInfo | undefined>(nextTotal).fill(undefined)
+          for (let i = 0; i < prevSlots.length && i < nextTotal; ++i) {
+            nextSlots[i] = prevSlots[i]
+          }
+          for (let i = 0; i < page.sessions.length && offset + i < nextTotal; ++i) {
+            nextSlots[offset + i] = page.sessions[i]
+          }
+          sidebarHistoryLoadedPages.add(pageIndex)
+          sidebarHistoryTotal.value = nextTotal
+          sidebarHistorySlots.value = nextSlots
+          syncSidebarHistoryFromSlots()
+        } finally {
+          if (epoch === sidebarHistoryEpoch) sidebarHistoryLoadingPages.delete(pageIndex)
+        }
+      }),
+    )
+  }
+
+  async function refreshAllHistory(): Promise<void> {
     await Promise.all([refreshHistory(), refreshSidebarHistory()])
   }
-  // --- Split view
 
   // Watches the tiles' sessions and lets go of those that no longer have a tile (keeping the hidden foreground session).
   async function syncTiles(): Promise<void> {
@@ -624,15 +809,24 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function showInfo(info: SessionInfo): void {
+    const wasLive = live.value.some((session) => session.id === info.id)
     live.value = sortLive(
       [...live.value.filter((session) => session.id !== info.id), info],
       settingsStore.settings.sidebarRunningOrder,
     )
     chats.get(info.id)?.setInfo(info)
+    if (info.live && !wasLive && sidebarHistorySlots.value.some((entry) => entry?.id === info.id)) {
+      void refreshSidebarHistory().catch(notices.pushError)
+    }
   }
 
   function setLive(sessions: readonly SessionInfo[]): void {
+    const prevLiveIds = new Set(live.value.map((session) => session.id))
     const gone = live.value.some((old) => !sessions.some((session) => session.id === old.id))
+    const resumed = sessions.some(
+      (session) =>
+        !prevLiveIds.has(session.id) && sidebarHistorySlots.value.some((entry) => entry?.id === session.id),
+    )
     const liveIds = new Set(sessions.map((session) => session.id))
     for (const id of liveIds) pendingRestoreOrderIds.delete(id)
     const currentOrder = settingsStore.settings.sidebarRunningOrder
@@ -645,6 +839,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     live.value = sortLive(sessions, pruned)
     for (const info of sessions) chats.get(info.id)?.setInfo(info)
     if (gone) void refreshAllHistory().catch(notices.pushError)
+    else if (resumed) void refreshSidebarHistory().catch(notices.pushError)
   }
 
   function preservePendingRestoreOrder(order: string[]): string[] {
@@ -864,6 +1059,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     openChain = Promise.resolve()
     historySerial++
     sidebarHistorySerial++
+    sidebarHistoryEpoch++
+    sidebarHistoryRefreshingSerial = 0
     groupsSerial++
     skipConfigWatch = undefined
     notices.clear()
@@ -872,10 +1069,17 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     attachingTiles.clear()
     detachingTiles.clear()
     pendingRestoreOrderIds.clear()
+    sidebarHistoryLoadedPages.clear()
+    sidebarHistoryLoadingPages.clear()
+    activeSidebarHistoryFilter = {}
     live.value = []
     history.value = []
     historyLoaded.value = false
+    sidebarHistoryTotal.value = 0
+    sidebarHistorySlots.value = []
+    syncingSlotsToSidebarHistory = true
     sidebarHistory.value = []
+    syncingSlotsToSidebarHistory = false
     sidebarHistoryLoaded.value = false
     sidebarHistorySynced.value = false
     groups.value = []
@@ -928,6 +1132,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     history,
     historyLoaded,
     sidebarHistory,
+    sidebarHistoryTotal,
+    sidebarHistorySlots,
     sidebarHistoryLoaded,
     sidebarHistorySynced,
     historyQuery,
@@ -970,6 +1176,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     listDirs,
     refreshHistory,
     refreshSidebarHistory,
+    ensureSidebarHistoryRange,
     moveRunningSession,
     enterSplit,
     leaveSplit,

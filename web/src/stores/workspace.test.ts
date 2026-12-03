@@ -13,11 +13,12 @@ const api = {
   attach: vi.fn(),
   detach: vi.fn(),
   close: vi.fn(),
+  deleteSession: vi.fn(),
   createSession: vi.fn(),
   listSessions: vi.fn(),
   listHistory: vi.fn(),
+  listHistoryPage: vi.fn(),
   watchAll: vi.fn(),
-  setAgent: vi.fn(),
   setCwd: vi.fn(),
   listGroups: vi.fn(),
   restoreGroupMember: vi.fn(),
@@ -56,6 +57,7 @@ beforeEach(() => {
   for (const fn of Object.values(api)) fn.mockReset().mockResolvedValue(undefined)
   api.listSessions.mockResolvedValue([])
   api.listHistory.mockResolvedValue([])
+  api.listHistoryPage.mockResolvedValue({ sessions: [], total: 0 })
   api.listGroups.mockResolvedValue([])
   connection.state = 'open'
   connection.config = { agents: [{ name: 'build' }, { name: 'plan' }, { name: 'review' }] }
@@ -430,9 +432,9 @@ describe('the history list', () => {
     await workspace.refreshHistory()
     expect(workspace.history.map((entry) => entry.id)).toEqual(['ses_all_1', 'ses_all_2'])
 
-    let resolveSlow!: (value: SessionInfo[]) => void
-    let resolveFast!: (value: SessionInfo[]) => void
-    api.listHistory
+    let resolveSlow!: (value: { sessions: SessionInfo[]; total: number }) => void
+    let resolveFast!: (value: { sessions: SessionInfo[]; total: number }) => void
+    api.listHistoryPage
       .mockImplementationOnce(
         () =>
           new Promise((resolve) => {
@@ -448,27 +450,32 @@ describe('the history list', () => {
 
     const slow = workspace.refreshSidebarHistory({ cwd: '/a', creator: 'user', query: 'first' })
     const fast = workspace.refreshSidebarHistory({ cwd: '/b', creator: 'ses_lead', query: 'second' })
-    expect(api.listHistory).toHaveBeenNthCalledWith(2, {
+    expect(api.listHistoryPage).toHaveBeenNthCalledWith(1, {
       cwd: '/a',
       creator: 'user',
       query: 'first',
-      limit: 200,
+      limit: 50,
+      offset: 0,
+      excludeLive: true,
     })
-    expect(api.listHistory).toHaveBeenNthCalledWith(3, {
+    expect(api.listHistoryPage).toHaveBeenNthCalledWith(2, {
       cwd: '/b',
       creator: 'ses_lead',
       query: 'second',
-      limit: 200,
+      limit: 50,
+      offset: 0,
+      excludeLive: true,
     })
 
-    resolveFast([session('ses_2')])
+    resolveFast({ sessions: [session('ses_2')], total: 1 })
     await fast
     expect(workspace.sidebarHistory.map((entry) => entry.id)).toEqual(['ses_2'])
+    expect(workspace.sidebarHistoryTotal).toBe(1)
     expect(workspace.sidebarHistoryLoaded).toBe(true)
     // Unfiltered workspace.history stays untouched so SessionsDialog and /session always see everything.
     expect(workspace.history.map((entry) => entry.id)).toEqual(['ses_all_1', 'ses_all_2'])
 
-    resolveSlow([session('ses_1')])
+    resolveSlow({ sessions: [session('ses_1')], total: 1 })
     await slow
     expect(workspace.sidebarHistory.map((entry) => entry.id)).toEqual(['ses_2'])
     expect(workspace.history.map((entry) => entry.id)).toEqual(['ses_all_1', 'ses_all_2'])
@@ -485,24 +492,285 @@ describe('the history list', () => {
     workspace.historyQuery = 'alpha'
     workspace.historyCreator = 'ses_lead'
     api.listHistory.mockClear()
-    api.listHistory.mockImplementation((options?: { query?: string }) =>
-      Promise.resolve(
-        options?.query ? [session('ses_filtered')] : [session('ses_all'), session('ses_filtered')],
-      ),
+    api.listHistoryPage.mockClear()
+    api.listHistory.mockResolvedValue([session('ses_all'), session('ses_filtered')])
+    api.listHistoryPage.mockImplementation((options?: { query?: string }) =>
+      Promise.resolve({
+        sessions: options?.query ? [session('ses_filtered')] : [session('ses_all'), session('ses_filtered')],
+        total: options?.query ? 1 : 2,
+      }),
     )
 
     await workspace.closeSession('ses_2')
     await vi.waitFor(() => {
       expect(api.listHistory).toHaveBeenCalledWith({ cwd: undefined, limit: 200 })
-      expect(api.listHistory).toHaveBeenCalledWith({
+      expect(api.listHistoryPage).toHaveBeenCalledWith({
         cwd: '/proj',
         creator: 'ses_lead',
         query: 'alpha',
-        limit: 200,
+        limit: 50,
+        offset: 0,
+        excludeLive: true,
       })
       expect(workspace.history.map((entry) => entry.id)).toEqual(['ses_all', 'ses_filtered'])
       expect(workspace.sidebarHistory.map((entry) => entry.id)).toEqual(['ses_filtered'])
     })
+  })
+
+  it('paginates sidebar history with sparse slots, dedupes in-flight pages, and drops stale page fetches', async () => {
+    const workspace = setup([])
+    const makePage = (offset: number, count: number) =>
+      Array.from({ length: count }, (_, idx) => session(`h_${offset + idx}`, { live: false }))
+
+    api.listHistoryPage.mockResolvedValueOnce({ sessions: makePage(0, 50), total: 250 })
+    await workspace.refreshSidebarHistory()
+    expect(api.listHistoryPage).toHaveBeenCalledTimes(1)
+    expect(api.listHistoryPage).toHaveBeenLastCalledWith({
+      cwd: undefined,
+      creator: undefined,
+      query: undefined,
+      limit: 50,
+      offset: 0,
+      excludeLive: true,
+    })
+    expect(workspace.sidebarHistoryTotal).toBe(250)
+    expect(workspace.sidebarHistorySlots).toHaveLength(250)
+    expect(workspace.sidebarHistorySlots[0]?.id).toBe('h_0')
+    expect(workspace.sidebarHistorySlots[49]?.id).toBe('h_49')
+    expect(workspace.sidebarHistorySlots[50]).toBeUndefined()
+    expect(workspace.sidebarHistory).toHaveLength(50)
+
+    // Already loaded page 0 triggers zero requests.
+    api.listHistoryPage.mockClear()
+    await workspace.ensureSidebarHistoryRange(0, 30)
+    expect(api.listHistoryPage).not.toHaveBeenCalled()
+
+    // Concurrent range calls covering page 4 dedupe into one offset=200 request.
+    let resolvePage4!: (value: { sessions: SessionInfo[]; total: number }) => void
+    api.listHistoryPage.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePage4 = resolve
+        }),
+    )
+    const reqA = workspace.ensureSidebarHistoryRange(200, 220)
+    const reqB = workspace.ensureSidebarHistoryRange(210, 240)
+    expect(api.listHistoryPage).toHaveBeenCalledTimes(1)
+    expect(api.listHistoryPage).toHaveBeenLastCalledWith({
+      cwd: undefined,
+      creator: undefined,
+      query: undefined,
+      limit: 50,
+      offset: 200,
+      excludeLive: true,
+    })
+    resolvePage4({ sessions: makePage(200, 50), total: 250 })
+    await Promise.all([reqA, reqB])
+    expect(workspace.sidebarHistorySlots[200]?.id).toBe('h_200')
+    expect(workspace.sidebarHistorySlots[249]?.id).toBe('h_249')
+    expect(workspace.sidebarHistorySlots[100]).toBeUndefined()
+    expect(workspace.sidebarHistory).toHaveLength(100)
+
+    // In-flight page 2 response arriving after a filter refresh must be discarded.
+    let resolveStalePage2!: (value: { sessions: SessionInfo[]; total: number }) => void
+    api.listHistoryPage.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveStalePage2 = resolve
+        }),
+    )
+    const stalePage2 = workspace.ensureSidebarHistoryRange(100, 120)
+    api.listHistoryPage.mockResolvedValueOnce({
+      sessions: [session('filtered_0', { live: false })],
+      total: 1,
+    })
+    await workspace.refreshSidebarHistory({ query: 'filtered' })
+    resolveStalePage2({ sessions: makePage(100, 50), total: 250 })
+    await stalePage2
+    expect(workspace.sidebarHistoryTotal).toBe(1)
+    expect(workspace.sidebarHistory.map((entry) => entry.id)).toEqual(['filtered_0'])
+  })
+
+  it('falls back to api.listHistory when api.listHistoryPage is unavailable', async () => {
+    const workspace = setup([])
+    const saved = api.listHistoryPage
+    ;(api as { listHistoryPage?: unknown }).listHistoryPage = undefined
+    try {
+      api.listHistory.mockResolvedValueOnce([session('legacy_1', { live: false })])
+      await workspace.refreshSidebarHistory({ query: 'leg' })
+      expect(api.listHistory).toHaveBeenCalledWith({
+        cwd: undefined,
+        creator: undefined,
+        query: 'leg',
+        limit: 50,
+        excludeLive: true,
+      })
+      expect(workspace.sidebarHistoryTotal).toBe(1)
+      expect(workspace.sidebarHistory.map((entry) => entry.id)).toEqual(['legacy_1'])
+    } finally {
+      api.listHistoryPage = saved
+    }
+  })
+
+  it('blocks ensureSidebarHistoryRange while refreshSidebarHistory is in flight and avoids permanent holes across concurrent refreshes', async () => {
+    const workspace = setup([])
+    const makePage = (offset: number, count: number) =>
+      Array.from({ length: count }, (_, idx) => session(`h_${offset + idx}`, { live: false }))
+
+    api.listHistoryPage.mockResolvedValueOnce({ sessions: makePage(0, 50), total: 250 })
+    await workspace.refreshSidebarHistory()
+
+    // Start page 2 fetch, then start a refresh while page 2 is still in flight.
+    let resolvePage2!: (value: { sessions: SessionInfo[]; total: number }) => void
+    let resolveRefresh2!: (value: { sessions: SessionInfo[]; total: number }) => void
+    api.listHistoryPage
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolvePage2 = resolve
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRefresh2 = resolve
+          }),
+      )
+    const inFlightPage2 = workspace.ensureSidebarHistoryRange(100, 120)
+    const refresh2 = workspace.refreshSidebarHistory()
+
+    // While refresh is in flight, existing slots remain intact and ensureSidebarHistoryRange is a no-op.
+    expect(workspace.sidebarHistorySlots[0]?.id).toBe('h_0')
+    await workspace.ensureSidebarHistoryRange(200, 220)
+    expect(api.listHistoryPage).toHaveBeenCalledTimes(3)
+
+    // Stale page 2 resolves before refresh completes -> discarded, no hole in loadedPages.
+    resolvePage2({ sessions: makePage(100, 50), total: 250 })
+    await inFlightPage2
+    expect(workspace.sidebarHistorySlots[100]).toBeUndefined()
+
+    resolveRefresh2({ sessions: makePage(0, 50), total: 250 })
+    await refresh2
+
+    api.listHistoryPage.mockResolvedValueOnce({ sessions: makePage(100, 50), total: 250 })
+    await workspace.ensureSidebarHistoryRange(100, 120)
+    expect(workspace.sidebarHistorySlots[100]?.id).toBe('h_100')
+
+    // Pre-existing page 3 resolving AFTER a newer refresh finished must also be discarded without blocking retries.
+    let resolveStalePage3!: (value: { sessions: SessionInfo[]; total: number }) => void
+    api.listHistoryPage.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveStalePage3 = resolve
+        }),
+    )
+    const stalePage3 = workspace.ensureSidebarHistoryRange(150, 170)
+    api.listHistoryPage.mockResolvedValueOnce({ sessions: makePage(0, 50), total: 250 })
+    await workspace.refreshSidebarHistory()
+    resolveStalePage3({ sessions: makePage(150, 50), total: 250 })
+    await stalePage3
+    expect(workspace.sidebarHistorySlots[150]).toBeUndefined()
+
+    api.listHistoryPage.mockResolvedValueOnce({ sessions: makePage(150, 50), total: 250 })
+    await workspace.ensureSidebarHistoryRange(150, 170)
+    expect(workspace.sidebarHistorySlots[150]?.id).toBe('h_150')
+  })
+
+  it('invalidates shifted loaded pages after deleteHistory when page-boundary gaps appear', async () => {
+    const workspace = setup([])
+    const makePage = (offset: number, count: number) =>
+      Array.from({ length: count }, (_, idx) => session(`h_${offset + idx}`, { live: false }))
+
+    api.listHistoryPage.mockResolvedValueOnce({ sessions: makePage(0, 50), total: 100 })
+    await workspace.refreshSidebarHistory()
+    expect(workspace.sidebarHistorySlots[49]?.id).toBe('h_49')
+    expect(workspace.sidebarHistorySlots[50]).toBeUndefined()
+
+    await workspace.deleteHistory('h_10')
+    expect(api.deleteSession).toHaveBeenCalledWith('h_10')
+    expect(workspace.sidebarHistoryTotal).toBe(99)
+    expect(workspace.sidebarHistorySlots[49]).toBeUndefined()
+
+    // Page 0 now has an undefined tail slot, so ensureSidebarHistoryRange must reload page 0.
+    api.listHistoryPage.mockClear()
+    const shiftedPage0 = [...makePage(0, 10), ...makePage(11, 40)]
+    api.listHistoryPage.mockResolvedValueOnce({ sessions: shiftedPage0, total: 99 })
+    await workspace.ensureSidebarHistoryRange(40, 50)
+    expect(api.listHistoryPage).toHaveBeenCalledTimes(1)
+    expect(api.listHistoryPage).toHaveBeenLastCalledWith({
+      cwd: undefined,
+      creator: undefined,
+      query: undefined,
+      limit: 50,
+      offset: 0,
+      excludeLive: true,
+    })
+    expect(workspace.sidebarHistorySlots[49]?.id).toBe('h_50')
+
+    // When page 1 is also loaded (no undefined gaps), deleting an entry keeps both pages loaded.
+    api.listHistoryPage.mockResolvedValueOnce({ sessions: makePage(51, 49), total: 99 })
+    await workspace.ensureSidebarHistoryRange(50, 99)
+    await workspace.deleteHistory('h_12')
+    api.listHistoryPage.mockClear()
+    await workspace.ensureSidebarHistoryRange(0, 98)
+    expect(api.listHistoryPage).not.toHaveBeenCalled()
+  })
+
+  it('refreshes sidebar history when a loaded history session resumes into live', async () => {
+    const workspace = setup([session('s_live')])
+    api.listHistoryPage.mockResolvedValueOnce({
+      sessions: [session('h_1', { live: false }), session('h_2', { live: false })],
+      total: 2,
+    })
+    await workspace.refreshSidebarHistory()
+    expect(workspace.sidebarHistory.map((entry) => entry.id)).toEqual(['h_1', 'h_2'])
+
+    api.listHistoryPage.mockClear()
+    api.listHistoryPage.mockResolvedValueOnce({
+      sessions: [session('h_2', { live: false })],
+      total: 1,
+    })
+    workspace.onFrame({
+      kind: 'sessions',
+      sessions: [session('s_live'), session('h_1', { live: true })],
+    })
+    await vi.waitFor(() => {
+      expect(api.listHistoryPage).toHaveBeenCalledTimes(1)
+      expect(workspace.sidebarHistory.map((entry) => entry.id)).toEqual(['h_2'])
+      expect(workspace.sidebarHistoryTotal).toBe(1)
+    })
+  })
+
+  it('upgrades legacy listHistoryPage responses without total to limit 200 and keeps local filtering', async () => {
+    const workspace = setup([])
+    const makePage = (offset: number, count: number) =>
+      Array.from({ length: count }, (_, idx) => session(`leg_${offset + idx}`, { live: false }))
+
+    api.listHistoryPage
+      .mockResolvedValueOnce({ sessions: makePage(0, 50), total: 50, legacy: true })
+      .mockResolvedValueOnce({ sessions: makePage(0, 120), total: 120, legacy: true })
+    await workspace.refreshSidebarHistory()
+    expect(api.listHistoryPage).toHaveBeenCalledTimes(2)
+    expect(api.listHistoryPage).toHaveBeenNthCalledWith(1, {
+      cwd: undefined,
+      creator: undefined,
+      query: undefined,
+      limit: 50,
+      offset: 0,
+      excludeLive: true,
+    })
+    expect(api.listHistoryPage).toHaveBeenNthCalledWith(2, {
+      cwd: undefined,
+      creator: undefined,
+      query: undefined,
+      limit: 200,
+      offset: 0,
+      excludeLive: true,
+    })
+    expect(workspace.sidebarHistory).toHaveLength(120)
+    expect(workspace.sidebarHistoryTotal).toBe(120)
+    expect(workspace.sidebarHistoryLoaded).toBe(true)
+    expect(workspace.sidebarHistorySynced).toBe(false)
   })
 })
 
@@ -972,12 +1240,15 @@ describe('session pinning', () => {
 
   it('pins and unpins history sessions and re-sorts history lists', async () => {
     const workspace = setup([])
-    api.listHistory.mockResolvedValueOnce([
+    const initialHistory = [
       session('h1', { live: false, updated_at: 200 }),
       session('h2', { live: false, updated_at: 100 }),
-    ])
-    await workspace.refreshHistory()
+    ]
+    api.listHistory.mockResolvedValueOnce(initialHistory)
+    api.listHistoryPage.mockResolvedValueOnce({ sessions: initialHistory, total: 2 })
+    await Promise.all([workspace.refreshHistory(), workspace.refreshSidebarHistory()])
     expect(workspace.history.map((entry) => entry.id)).toEqual(['h1', 'h2'])
+    expect(workspace.sidebarHistory.map((entry) => entry.id)).toEqual(['h1', 'h2'])
 
     api.setPinned.mockResolvedValueOnce(session('h2', { live: false, updated_at: 100, pinned_at: 900 }))
     await workspace.setSessionPinned('h2', true)
@@ -990,13 +1261,42 @@ describe('session pinning', () => {
     expect(workspace.sidebarHistory.map((entry) => entry.id)).toEqual(['h1', 'h2'])
   })
 
+  it('tie-breaks equal updated_at in sortHistory by id descending', async () => {
+    const workspace = setup([])
+    const initialHistory = [
+      session('h_b', { live: false, updated_at: 100 }),
+      session('h_a', { live: false, updated_at: 100 }),
+    ]
+    api.listHistory.mockResolvedValueOnce(initialHistory)
+    api.listHistoryPage.mockResolvedValueOnce({ sessions: initialHistory, total: 2 })
+    await Promise.all([workspace.refreshHistory(), workspace.refreshSidebarHistory()])
+
+    api.setPinned.mockResolvedValueOnce(session('h_a', { live: false, updated_at: 100, pinned_at: 500 }))
+    await workspace.setSessionPinned('h_a', true)
+    expect(workspace.sidebarHistory.map((entry) => entry.id)).toEqual(['h_a', 'h_b'])
+
+    api.setPinned.mockResolvedValueOnce(session('h_a', { live: false, updated_at: 100, pinned_at: null }))
+    await workspace.setSessionPinned('h_a', false)
+    expect(workspace.sidebarHistory.map((entry) => entry.id)).toEqual(['h_b', 'h_a'])
+  })
   it('refreshes history when a history_changed frame arrives', async () => {
     const workspace = setup([])
-    api.listHistory.mockResolvedValueOnce([session('h1', { live: false, pinned_at: 500 })])
+    const changed = [session('h1', { live: false, pinned_at: 500 })]
+    api.listHistory.mockResolvedValueOnce(changed)
+    api.listHistoryPage.mockResolvedValueOnce({ sessions: changed, total: 1 })
     workspace.onFrame({ kind: 'history_changed' })
     await vi.waitFor(() => {
       expect(api.listHistory).toHaveBeenCalledWith({ cwd: undefined, limit: 200 })
+      expect(api.listHistoryPage).toHaveBeenCalledWith({
+        cwd: undefined,
+        creator: undefined,
+        query: undefined,
+        limit: 50,
+        offset: 0,
+        excludeLive: true,
+      })
       expect(workspace.history.map((entry) => entry.id)).toEqual(['h1'])
+      expect(workspace.sidebarHistory.map((entry) => entry.id)).toEqual(['h1'])
     })
   })
 })

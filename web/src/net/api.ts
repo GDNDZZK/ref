@@ -24,6 +24,11 @@ export interface MessagesPage {
   start_seq: number
   end_seq: number
 }
+export interface HistoryPage {
+  sessions: SessionInfo[]
+  total: number
+  legacy?: boolean
+}
 export class RefApi {
   private readonly connection: RefConnection
 
@@ -93,20 +98,46 @@ export class RefApi {
     return this.call({ op: 'list_sessions' }, 'sessions')
   }
 
+  // Persisted and live sessions, newest first (paginated with optional total).
+  async listHistoryPage(
+    options: {
+      cwd?: string
+      creator?: string
+      query?: string
+      limit?: number
+      offset?: number
+      excludeLive?: boolean
+    } = {},
+  ): Promise<HistoryPage> {
+    const result = await this.callWhole<{ sessions?: SessionInfo[]; total?: number }>({
+      op: 'list_history',
+      cwd: options.cwd ?? null,
+      creator: options.creator ?? null,
+      query: options.query ?? null,
+      limit: options.limit ?? null,
+      ...(options.offset && options.offset > 0 ? { offset: options.offset } : {}),
+      ...(options.excludeLive ? { exclude_live: true } : {}),
+    })
+    const sessions = result.sessions ?? []
+    if (typeof result.total === 'number') {
+      return { sessions, total: result.total }
+    }
+    return { sessions, total: (options.offset ?? 0) + sessions.length, legacy: true }
+  }
+
   // Persisted and live sessions, newest first.
   async listHistory(
-    options: { cwd?: string; creator?: string; query?: string; limit?: number } = {},
+    options: {
+      cwd?: string
+      creator?: string
+      query?: string
+      limit?: number
+      offset?: number
+      excludeLive?: boolean
+    } = {},
   ): Promise<SessionInfo[]> {
-    return this.call(
-      {
-        op: 'list_history',
-        cwd: options.cwd ?? null,
-        creator: options.creator ?? null,
-        query: options.query ?? null,
-        limit: options.limit ?? null,
-      },
-      'sessions',
-    )
+    const page = await this.listHistoryPage(options)
+    return page.sessions
   }
 
   // Events of every live session follow until `enabled: false`. Returns the live sessions.

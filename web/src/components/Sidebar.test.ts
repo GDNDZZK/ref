@@ -7,8 +7,10 @@ import { info } from '../model/testMessages.ts'
 import type { Todo } from '../proto/generated'
 import { useDialogsStore } from '../stores/dialogs.ts'
 import { useLayoutStore } from '../stores/layout.ts'
+import { useConnectionStore } from '../stores/connection.ts'
 import { useWorkspaceStore } from '../stores/workspace.ts'
 import { STORAGE_KEY } from '../settings/model.ts'
+import type { RefApi } from '../net/api.ts'
 import { metrics } from '../theme/generated/theme.ts'
 import { assignRootColors, ROOT_PALETTE } from '../theme/agentColor.ts'
 import Sidebar from './Sidebar.vue'
@@ -1231,5 +1233,169 @@ describe('HistoryRow peer-name subtitle', () => {
       'proj · just now',
       'proj · just now · ⟲ lead · padded-peer',
     ])
+  })
+})
+
+describe('History virtual scrolling and pagination', () => {
+  it('fetches initial 50 rows for total=250, renders only viewport+overscan rows, and loads scrolled page on demand', async () => {
+    const makeBatch = (offset: number, count: number) =>
+      Array.from({ length: count }, (_, idx) => {
+        const n = offset + idx
+        return info({
+          id: `h_${n}`,
+          name: `peer-${n}`,
+          title: `Session ${n}`,
+          live: false,
+          updated_at: 10_000 - n,
+        })
+      })
+
+    let resolvePage4!: (value: { sessions: ReturnType<typeof info>[]; total: number }) => void
+    const listHistoryPage = vi.fn(({ offset = 0 }: { offset?: number }) => {
+      if (offset === 0) return Promise.resolve({ sessions: makeBatch(0, 50), total: 250 })
+      return new Promise<{ sessions: ReturnType<typeof info>[]; total: number }>((resolve) => {
+        resolvePage4 = resolve
+      })
+    })
+    const connection = useConnectionStore()
+    const apiSpy = vi.spyOn(connection, 'getApi').mockReturnValue({ listHistoryPage } as unknown as RefApi)
+    try {
+      const { workspace, wrapper } = mountSidebar()
+      await workspace.refreshSidebarHistory()
+      await nextTick()
+
+      expect(listHistoryPage).toHaveBeenCalledTimes(1)
+      expect(listHistoryPage).toHaveBeenLastCalledWith({
+        cwd: undefined,
+        creator: undefined,
+        query: undefined,
+        limit: 50,
+        offset: 0,
+        excludeLive: true,
+      })
+      expect(wrapper.get('.history-virtual').attributes('style')).toContain(
+        `height: ${250 * metrics.sidebarHistoryRowHeight}px`,
+      )
+      // With happy-dom clientHeight=0 fallback, renders at most 30 rows instead of all 250.
+      expect(wrapper.findAll('.history-row')).toHaveLength(30)
+
+      const historyEl = wrapper.get('.history').element as HTMLElement
+      Object.defineProperty(historyEl, 'clientHeight', { configurable: true, get: () => 440 })
+      historyEl.scrollTop = 0
+      await wrapper.get('.history').trigger('scroll')
+      await nextTick()
+      // 11 visible rows + 8 overscan = 19 rows at top.
+      expect(wrapper.findAll('.history-row')).toHaveLength(19)
+      expect(wrapper.get('.history-window').attributes('style')).toContain('translateY(0px)')
+
+      // Scroll to row 210 (9240px): window [202, 229) requests offset 200 and shows placeholders until resolved.
+      historyEl.scrollTop = 210 * metrics.sidebarHistoryRowHeight
+      await wrapper.get('.history').trigger('scroll')
+      await nextTick()
+      expect(listHistoryPage).toHaveBeenCalledTimes(2)
+      expect(listHistoryPage).toHaveBeenLastCalledWith({
+        cwd: undefined,
+        creator: undefined,
+        query: undefined,
+        limit: 50,
+        offset: 200,
+        excludeLive: true,
+      })
+      expect(wrapper.get('.history-window').attributes('style')).toContain(
+        `translateY(${202 * metrics.sidebarHistoryRowHeight}px)`,
+      )
+      expect(wrapper.findAll('.history-placeholder')).toHaveLength(27)
+      expect(wrapper.findAll('.history-row')).toHaveLength(0)
+      resolvePage4({ sessions: makeBatch(200, 50), total: 250 })
+      await vi.waitFor(() => {
+        expect(wrapper.findAll('.history-placeholder')).toHaveLength(0)
+      })
+      expect(wrapper.findAll('.history-row')).toHaveLength(27)
+      expect(wrapper.findAll('.history-row .title')[0]!.text()).toBe('Session 202')
+
+      // Changing search query resets history scrollTop back to 0.
+      await wrapper.get('.search input').setValue('Session')
+      await nextTick()
+      expect(historyEl.scrollTop).toBe(0)
+    } finally {
+      apiSpy.mockRestore()
+    }
+  })
+
+  it('automatically reloads the visible scrolled page after refreshSidebarHistory instead of leaving placeholders', async () => {
+    const makeBatch = (offset: number, count: number, prefix = 'Session') =>
+      Array.from({ length: count }, (_, idx) => {
+        const n = offset + idx
+        return info({
+          id: `h_${n}`,
+          name: `peer-${n}`,
+          title: `${prefix} ${n}`,
+          live: false,
+          updated_at: 10_000 - n,
+        })
+      })
+
+    let resolveRefreshedPage4!: (value: { sessions: ReturnType<typeof info>[]; total: number }) => void
+    let refreshCount = 0
+    const listHistoryPage = vi.fn(({ offset = 0 }: { offset?: number }) => {
+      if (offset === 0) {
+        refreshCount++
+        return Promise.resolve({ sessions: makeBatch(0, 50), total: 250 })
+      }
+      if (refreshCount === 1) {
+        return Promise.resolve({ sessions: makeBatch(200, 50), total: 250 })
+      }
+      return new Promise<{ sessions: ReturnType<typeof info>[]; total: number }>((resolve) => {
+        resolveRefreshedPage4 = resolve
+      })
+    })
+    const connection = useConnectionStore()
+    const apiSpy = vi.spyOn(connection, 'getApi').mockReturnValue({ listHistoryPage } as unknown as RefApi)
+    try {
+      const { workspace, wrapper } = mountSidebar()
+      await workspace.refreshSidebarHistory()
+      await nextTick()
+
+      const historyEl = wrapper.get('.history').element as HTMLElement
+      Object.defineProperty(historyEl, 'clientHeight', { configurable: true, get: () => 440 })
+      historyEl.scrollTop = 210 * metrics.sidebarHistoryRowHeight
+      await wrapper.get('.history').trigger('scroll')
+      await vi.waitFor(() => {
+        expect(wrapper.findAll('.history-row')).toHaveLength(27)
+      })
+      expect(wrapper.findAll('.history-row .title')[0]!.text()).toBe('Session 202')
+
+      listHistoryPage.mockClear()
+      await workspace.refreshSidebarHistory()
+      await vi.waitFor(() => {
+        expect(listHistoryPage).toHaveBeenCalledTimes(2)
+      })
+      expect(listHistoryPage).toHaveBeenNthCalledWith(1, {
+        cwd: undefined,
+        creator: undefined,
+        query: undefined,
+        limit: 50,
+        offset: 0,
+        excludeLive: true,
+      })
+      expect(listHistoryPage).toHaveBeenNthCalledWith(2, {
+        cwd: undefined,
+        creator: undefined,
+        query: undefined,
+        limit: 50,
+        offset: 200,
+        excludeLive: true,
+      })
+      expect(wrapper.findAll('.history-placeholder')).toHaveLength(27)
+
+      resolveRefreshedPage4({ sessions: makeBatch(200, 50, 'Refreshed'), total: 250 })
+      await vi.waitFor(() => {
+        expect(wrapper.findAll('.history-placeholder')).toHaveLength(0)
+      })
+      expect(wrapper.findAll('.history-row')).toHaveLength(27)
+      expect(wrapper.findAll('.history-row .title')[0]!.text()).toBe('Refreshed 202')
+    } finally {
+      apiSpy.mockRestore()
+    }
   })
 })
