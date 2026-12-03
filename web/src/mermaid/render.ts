@@ -40,6 +40,8 @@ const RE_STYLE_RX = /(?:^|;)\s*rx\s*:\s*(\d+(?:\.\d+)?)(?:px)?\s*(?=;|$)/gi
 const RE_SVG_OPEN = /<svg\b([^>]*?)(\s*\/?)>/
 const RE_HAS_FONT_FAMILY_ATTR = /\sfont-family\s*=/i
 const RE_HAS_FONT_SIZE_ATTR = /\sfont-size\s*=/i
+const RE_HAS_WIDTH_ATTR = /\swidth\s*=/i
+const RE_HAS_HEIGHT_ATTR = /\sheight\s*=/i
 
 interface RgbColor {
   r: number
@@ -179,9 +181,30 @@ function resolveColorMix(svg: string, bgHex: string): string {
   })
 }
 
-function finalizeRootSvg(svg: string, fontFamily: string, bg: string): string {
+interface SvgDimensions {
+  width: number
+  height: number
+}
+
+function finalizeRootSvg(svg: string, fontFamily: string, bg: string, dimensions?: SvgDimensions): string {
   return svg.replace(RE_SVG_OPEN, (_full, attrs: string, closing: string) => {
     let nextAttrs = attrs
+    if (
+      dimensions &&
+      Number.isFinite(dimensions.width) &&
+      dimensions.width > 0 &&
+      !RE_HAS_WIDTH_ATTR.test(nextAttrs)
+    ) {
+      nextAttrs += ` width="${Math.ceil(dimensions.width)}"`
+    }
+    if (
+      dimensions &&
+      Number.isFinite(dimensions.height) &&
+      dimensions.height > 0 &&
+      !RE_HAS_HEIGHT_ATTR.test(nextAttrs)
+    ) {
+      nextAttrs += ` height="${Math.ceil(dimensions.height)}"`
+    }
     if (!RE_HAS_FONT_FAMILY_ATTR.test(nextAttrs)) {
       nextAttrs += ` font-family="${escapeXmlAttr(fontFamily)}"`
     }
@@ -195,7 +218,11 @@ function finalizeRootSvg(svg: string, fontFamily: string, bg: string): string {
   })
 }
 
-export function postProcessMermaidSvg(svg: string, theme: MermaidThemeColors): string {
+export function postProcessMermaidSvg(
+  svg: string,
+  theme: MermaidThemeColors,
+  dimensions?: SvgDimensions,
+): string {
   const fontFamily = theme.fontFamily?.trim() || DEFAULT_FONT_FAMILY
   const vars = buildVarTable(theme)
 
@@ -235,8 +262,8 @@ export function postProcessMermaidSvg(svg: string, theme: MermaidThemeColors): s
     return cleaned === '' ? `${ws}${rxAttrs}` : `${ws}style="${cleaned}" ${rxAttrs}`
   })
 
-  // 5. Ensure root <svg> carries explicit font attributes and a solid theme backdrop for lightboxes.
-  return finalizeRootSvg(withRxAttrs, fontFamily, theme.bg)
+  // 5. Ensure root <svg> carries explicit dimensions, font attributes, and a solid theme backdrop for lightboxes.
+  return finalizeRootSvg(withRxAttrs, fontFamily, theme.bg, dimensions)
 }
 
 function buildThemeKey(theme: MermaidThemeColors): string {
@@ -282,7 +309,7 @@ export function renderMermaidSvg(source: string, theme: MermaidThemeColors): Mer
     return { ok: false, error: message || 'Failed to render diagram' }
   }
 
-  const processedSvg = postProcessMermaidSvg(rawSvg, theme)
+  const processedSvg = postProcessMermaidSvg(rawSvg, theme, { width, height })
   const dataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(processedSvg)}`
   const result: MermaidRenderResult = {
     ok: true,

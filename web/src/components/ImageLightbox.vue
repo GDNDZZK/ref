@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // A picture fitted to the window over a scrim (ImageBlock.qml) with prev/next, zoom, and pan.
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { clamp } from '../clamp.ts'
 import { Key } from '../keys.ts'
@@ -26,6 +26,9 @@ const DOUBLE_CLICK_SCALE = 2
 const DRAG_THRESHOLD_PX = 3
 const PERCENT = 100
 const CHEVRON_SIZE = 18
+const DOUBLE_TAP_DELAY_MS = 300
+const DOUBLE_TAP_MAX_DIST_PX = 32
+const TAP_MAX_MOVE_PX = 10
 
 const props = withDefaults(
   defineProps<{
@@ -69,8 +72,14 @@ interface TouchPoint {
   y: number
 }
 
+const stageRef = useTemplateRef<HTMLElement>('stageRef')
 const dragging = ref(false)
 const pinching = ref(false)
+interface TapRecord {
+  time: number
+  x: number
+  y: number
+}
 let dragPointerId: number | undefined
 let dragStartX = 0
 let dragStartY = 0
@@ -83,6 +92,12 @@ let pinchStartMidpoint: TouchPoint = { x: 0, y: 0 }
 let pinchStartScale = 1
 let pinchStartPanX = 0
 let pinchStartPanY = 0
+let tapPointerId: number | undefined
+let tapStartX = 0
+let tapStartY = 0
+let tapMoved = false
+let lastTap: TapRecord | undefined
+let lastHandledPointerEvent: Event | undefined
 let suppressScrimClick = false
 let suppressTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -120,6 +135,9 @@ function resetView(): void {
   pinching.value = false
   pinchStartDistance = 0
   activeTouchPointers.clear()
+  tapPointerId = undefined
+  tapMoved = false
+  lastTap = undefined
 }
 
 function setScale(next: number): void {
@@ -220,12 +238,27 @@ function pinchGeometry(a: TouchPoint, b: TouchPoint): { distance: number; midpoi
   }
 }
 
-function onStagePointerDown(event: PointerEvent): void {
-  if (event.pointerType !== 'touch') return
-  trySetPointerCapture(event.currentTarget as HTMLElement | null, event.pointerId)
-  activeTouchPointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
-  if (activeTouchPointers.size !== 2) return
+function claimPointerEvent(event: Event): boolean {
+  if (event === lastHandledPointerEvent) return false
+  lastHandledPointerEvent = event
+  return true
+}
+
+function startDragging(pointerId: number, clientX: number, clientY: number, initialDidDrag = false): void {
+  dragging.value = true
+  dragPointerId = pointerId
+  dragStartX = clientX
+  dragStartY = clientY
+  startPanX = panX.value
+  startPanY = panY.value
+  didDrag = initialDidDrag
+}
+
+function beginPinch(): void {
   stopDragging()
+  tapPointerId = undefined
+  tapMoved = false
+  lastTap = undefined
   const points = getPinchPoints()
   if (!points) return
   const { distance, midpoint } = pinchGeometry(points[0], points[1])
@@ -237,46 +270,75 @@ function onStagePointerDown(event: PointerEvent): void {
   pinching.value = true
 }
 
-function onStagePointerMove(event: PointerEvent): void {
-  if (event.pointerType !== 'touch') return
-  if (!activeTouchPointers.has(event.pointerId)) return
-  activeTouchPointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
-  if (activeTouchPointers.size < 2 || pinchStartDistance <= 0) return
-  const points = getPinchPoints()
-  if (!points) return
-  const { distance, midpoint } = pinchGeometry(points[0], points[1])
-  setScale(pinchStartScale * (distance / pinchStartDistance))
-  if (scale.value > 1) {
-    panX.value = pinchStartPanX + (midpoint.x - pinchStartMidpoint.x)
-    panY.value = pinchStartPanY + (midpoint.y - pinchStartMidpoint.y)
-  }
-}
+function handlePointerDown(event: PointerEvent): void {
+  if (!claimPointerEvent(event)) return
+  const captureHost = stageRef.value ?? (event.currentTarget as HTMLElement | null)
 
-function onStagePointerEnd(event: PointerEvent): void {
-  if (event.type !== 'lostpointercapture' && event.pointerType !== 'touch') return
-  tryReleasePointerCapture(event.currentTarget as HTMLElement | null, event.pointerId)
-  if (!activeTouchPointers.delete(event.pointerId)) return
-  if (activeTouchPointers.size < 2 && pinching.value) {
-    pinching.value = false
-    pinchStartDistance = 0
-    scheduleSuppressScrimClick()
+  if (event.pointerType === 'touch') {
+    trySetPointerCapture(captureHost, event.pointerId)
+    activeTouchPointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
+    if (activeTouchPointers.size === 1) {
+      tapPointerId = event.pointerId
+      tapStartX = event.clientX
+      tapStartY = event.clientY
+      tapMoved = false
+      if (scale.value > 1) {
+        startDragging(event.pointerId, event.clientX, event.clientY)
+      }
+      return
+    }
+    if (activeTouchPointers.size === 2) {
+      beginPinch()
+    }
+    return
   }
-}
 
-function onPicturePointerDown(event: PointerEvent): void {
   if (event.button !== 0 || scale.value <= 1 || pinching.value || dragging.value) return
   event.preventDefault()
-  dragging.value = true
-  dragPointerId = event.pointerId
-  dragStartX = event.clientX
-  dragStartY = event.clientY
-  startPanX = panX.value
-  startPanY = panY.value
-  didDrag = false
-  trySetPointerCapture(event.currentTarget as HTMLElement | null, event.pointerId)
+  startDragging(event.pointerId, event.clientX, event.clientY)
+  trySetPointerCapture(captureHost, event.pointerId)
 }
 
-function onPicturePointerMove(event: PointerEvent): void {
+function handlePointerMove(event: PointerEvent): void {
+  if (!claimPointerEvent(event)) return
+
+  if (event.pointerType === 'touch') {
+    if (!activeTouchPointers.has(event.pointerId)) return
+    activeTouchPointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
+    if (activeTouchPointers.size >= 2) {
+      const points = getPinchPoints()
+      if (!points) return
+      const { distance, midpoint } = pinchGeometry(points[0], points[1])
+      if (pinchStartDistance <= 0) {
+        pinchStartDistance = distance
+        pinchStartMidpoint = midpoint
+        pinchStartScale = scale.value
+        pinchStartPanX = panX.value
+        pinchStartPanY = panY.value
+        return
+      }
+      setScale(pinchStartScale * (distance / pinchStartDistance))
+      if (scale.value > 1) {
+        panX.value = pinchStartPanX + (midpoint.x - pinchStartMidpoint.x)
+        panY.value = pinchStartPanY + (midpoint.y - pinchStartMidpoint.y)
+      }
+      return
+    }
+    if (tapPointerId === event.pointerId) {
+      if (Math.hypot(event.clientX - tapStartX, event.clientY - tapStartY) > TAP_MAX_MOVE_PX) {
+        tapMoved = true
+      }
+    }
+    if (dragging.value && event.pointerId === dragPointerId) {
+      const dx = event.clientX - dragStartX
+      const dy = event.clientY - dragStartY
+      if (Math.hypot(dx, dy) > DRAG_THRESHOLD_PX) didDrag = true
+      panX.value = startPanX + dx
+      panY.value = startPanY + dy
+    }
+    return
+  }
+
   if (!dragging.value || event.pointerId !== dragPointerId) return
   const dx = event.clientX - dragStartX
   const dy = event.clientY - dragStartY
@@ -285,12 +347,64 @@ function onPicturePointerMove(event: PointerEvent): void {
   panY.value = startPanY + dy
 }
 
-function onPicturePointerEnd(event: PointerEvent): void {
-  if (!dragging.value || event.pointerId !== dragPointerId) return
-  const target = event.currentTarget as HTMLElement | null
-  if (target?.hasPointerCapture?.(event.pointerId)) {
-    target.releasePointerCapture(event.pointerId)
+function handlePointerEnd(event: PointerEvent): void {
+  if (!claimPointerEvent(event)) return
+  const captureHost = stageRef.value ?? (event.currentTarget as HTMLElement | null)
+  const isTouchCleanup = event.pointerType === 'touch' || activeTouchPointers.has(event.pointerId)
+
+  if (isTouchCleanup) {
+    tryReleasePointerCapture(captureHost, event.pointerId)
+    const removed = activeTouchPointers.delete(event.pointerId)
+    if (!removed && !(dragging.value && event.pointerId === dragPointerId)) return
+
+    if (pinching.value && activeTouchPointers.size < 2) {
+      pinching.value = false
+      pinchStartDistance = 0
+      scheduleSuppressScrimClick()
+      if (activeTouchPointers.size === 1 && scale.value > 1) {
+        const remaining = activeTouchPointers.entries().next().value
+        if (remaining) {
+          startDragging(remaining[0], remaining[1].x, remaining[1].y, true)
+        }
+      }
+      return
+    }
+
+    const hadDrag = dragging.value && event.pointerId === dragPointerId && didDrag
+    if (dragging.value && event.pointerId === dragPointerId) {
+      if (didDrag) scheduleSuppressScrimClick()
+      stopDragging()
+    }
+
+    const isQuickTap =
+      event.type === 'pointerup' &&
+      tapPointerId === event.pointerId &&
+      !tapMoved &&
+      !hadDrag &&
+      activeTouchPointers.size === 0
+    if (tapPointerId === event.pointerId) {
+      tapPointerId = undefined
+      tapMoved = false
+    }
+    if (isQuickTap) {
+      const now = Date.now()
+      const isDoubleTap =
+        lastTap !== undefined &&
+        now - lastTap.time <= DOUBLE_TAP_DELAY_MS &&
+        Math.hypot(event.clientX - lastTap.x, event.clientY - lastTap.y) <= DOUBLE_TAP_MAX_DIST_PX
+      if (isDoubleTap) {
+        lastTap = undefined
+        toggleDoubleClickZoom()
+        scheduleSuppressScrimClick()
+      } else {
+        lastTap = { time: now, x: event.clientX, y: event.clientY }
+      }
+    }
+    return
   }
+
+  if (!dragging.value || event.pointerId !== dragPointerId) return
+  tryReleasePointerCapture(captureHost, event.pointerId)
   if (didDrag) {
     scheduleSuppressScrimClick()
   }
@@ -361,6 +475,7 @@ watch(
 onBeforeUnmount(() => {
   clearSuppressTimer()
   activeTouchPointers.clear()
+  lastHandledPointerEvent = undefined
   window.removeEventListener('keydown', onKeydown, true)
 })
 </script>
@@ -439,13 +554,14 @@ onBeforeUnmount(() => {
 
         <figure class="figure" @click.self="onScrimClick">
           <div
+            ref="stageRef"
             class="stage"
             @click.self="onScrimClick"
-            @pointerdown="onStagePointerDown"
-            @pointermove="onStagePointerMove"
-            @pointerup="onStagePointerEnd"
-            @pointercancel="onStagePointerEnd"
-            @lostpointercapture="onStagePointerEnd"
+            @pointerdown="handlePointerDown"
+            @pointermove="handlePointerMove"
+            @pointerup="handlePointerEnd"
+            @pointercancel="handlePointerEnd"
+            @lostpointercapture="handlePointerEnd"
           >
             <img
               v-if="currentItem.url"
@@ -456,11 +572,11 @@ onBeforeUnmount(() => {
               draggable="false"
               :style="pictureStyle"
               @dblclick.stop="toggleDoubleClickZoom"
-              @pointerdown="onPicturePointerDown"
-              @pointermove="onPicturePointerMove"
-              @pointerup="onPicturePointerEnd"
-              @pointercancel="onPicturePointerEnd"
-              @lostpointercapture="onPicturePointerEnd"
+              @pointerdown="handlePointerDown"
+              @pointermove="handlePointerMove"
+              @pointerup="handlePointerEnd"
+              @pointercancel="handlePointerEnd"
+              @lostpointercapture="handlePointerEnd"
             />
             <div v-else class="loading-placeholder">
               <Icon icon="image-20" />
@@ -482,6 +598,7 @@ onBeforeUnmount(() => {
   place-items: center;
   background: rgb(0 0 0 / 0.72);
   overscroll-behavior: contain;
+  touch-action: none;
 }
 
 .toolbar {
@@ -574,16 +691,23 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   align-items: center;
+  justify-content: center;
   gap: 8px;
-  max-width: calc(100vw - 2 * var(--margin));
-  max-height: calc(100vh - 2 * var(--margin));
+  width: 100%;
+  height: 100%;
+  padding: var(--margin) 0;
   margin: 0;
+  touch-action: none;
 }
 
 .stage {
   display: grid;
   place-items: center;
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
   min-height: 0;
+  padding: 0 var(--margin);
   overflow: visible;
   touch-action: none;
 }
@@ -598,7 +722,15 @@ onBeforeUnmount(() => {
   user-select: none;
   touch-action: none;
   transform-origin: center center;
+  -webkit-touch-callout: none;
+  -webkit-user-drag: none;
   transition: transform var(--motion-quick) var(--motion-ease);
+}
+
+@media (max-width: 600px) {
+  .stage {
+    padding: 0 12px;
+  }
 }
 
 .picture.zoomed {

@@ -130,6 +130,8 @@ describe('renderMermaidSvg', () => {
     expect(result.svg).toContain('结束')
     expect(result.svg).not.toContain('var(--_')
     expect(result.svg).not.toContain('style="rx:')
+    expect(result.svg).toMatch(/<svg\b[^>]*\swidth="\d+"/)
+    expect(result.svg).toMatch(/<svg\b[^>]*\sheight="\d+"/)
     expect(result.dataUrl.startsWith('data:image/svg+xml;charset=utf-8,')).toBe(true)
     expect(decodeURIComponent(result.dataUrl.slice('data:image/svg+xml;charset=utf-8,'.length))).toBe(
       result.svg,

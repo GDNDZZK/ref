@@ -116,7 +116,8 @@ textarea:focus-visible {
 .prose ul,
 .prose ol,
 .prose blockquote,
-.prose table {
+.prose table,
+.prose .table-wrap {
   margin: 0 0 0.6em;
 }
 
@@ -191,16 +192,30 @@ textarea:focus-visible {
   margin: 1em 0;
 }
 
-.prose table {
-  border-collapse: collapse;
-  display: block;
+.prose .table-wrap {
+  max-width: 100%;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+}
+
+.prose .table-wrap table {
+  margin: 0;
+}
+
+.prose table {
+  width: 100%;
+  border-collapse: collapse;
 }
 
 .prose th,
 .prose td {
+  min-width: 6.5rem;
   border: 1px solid var(--border);
-  padding: 4px 10px;
+  padding: 6px 10px;
+  overflow-wrap: break-word;
+  word-break: normal;
+  vertical-align: top;
 }
 
 .prose th {

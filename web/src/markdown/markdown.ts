@@ -32,6 +32,17 @@ markdown.renderer.rules.link_open = (tokens, index, options, env, self) => {
   return defaultLinkOpen(tokens, index, options, env, self)
 }
 
+const defaultTableOpen =
+  markdown.renderer.rules.table_open ??
+  ((tokens, index, options, _env, self) => self.renderToken(tokens, index, options))
+const defaultTableClose =
+  markdown.renderer.rules.table_close ??
+  ((tokens, index, options, _env, self) => self.renderToken(tokens, index, options))
+markdown.renderer.rules.table_open = (tokens, index, options, env, self) =>
+  `<div class="table-wrap">\n${defaultTableOpen(tokens, index, options, env, self)}`
+markdown.renderer.rules.table_close = (tokens, index, options, env, self) =>
+  `${defaultTableClose(tokens, index, options, env, self)}</div>\n`
+
 // ![alt](src) -> a link to src. Remote images are blocked by the CSP anyway.
 markdown.renderer.rules.image = (tokens, index) => {
   const token = tokens[index]!

@@ -417,4 +417,167 @@ describe('ImageLightbox', () => {
 
     wrapper.unmount()
   })
+
+  it('supports stage-level touch pinch, 1-finger touch pan without capture loss, and touch double-tap zoom', async () => {
+    const wrapper = mount(ImageLightbox, {
+      props: {
+        url: 'data:image/svg+xml;charset=utf-8,<svg xmlns="http://www.w3.org/2000/svg" width="600" height="80"/>',
+        caption: 'mermaid',
+      },
+      attachTo: document.body,
+      global: { plugins: [createAppI18n(['en'])] },
+    })
+
+    const stage = document.body.querySelector('.stage') as HTMLElement
+    const picture = document.body.querySelector('img.picture') as HTMLElement
+    const zoomReset = () => document.body.querySelector('.zoom-reset')?.textContent?.trim()
+
+    // Track pointer capture to ensure picture and stage never fight over capture.
+    const capturedByStage = new Set<number>()
+    const stageSetCapture = vi.fn((id: number) => {
+      capturedByStage.add(id)
+    })
+    const pictureSetCapture = vi.fn(() => {
+      picture.dispatchEvent(new PointerEvent('lostpointercapture', { pointerId: 31, pointerType: 'touch' }))
+    })
+    stage.setPointerCapture = stageSetCapture
+    stage.hasPointerCapture = (id: number) => capturedByStage.has(id)
+    stage.releasePointerCapture = (id: number) => {
+      capturedByStage.delete(id)
+    }
+    picture.setPointerCapture = pictureSetCapture
+
+    // 1. Two-finger pinch starting on .stage (outside a thin SVG) still zooms cleanly.
+    stage.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        pointerId: 31,
+        pointerType: 'touch',
+        clientX: 80,
+        clientY: 20,
+        bubbles: true,
+      }),
+    )
+    stage.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        pointerId: 32,
+        pointerType: 'touch',
+        clientX: 180,
+        clientY: 20,
+        bubbles: true,
+      }),
+    )
+    await nextTick()
+    expect(picture.classList.contains('pinching')).toBe(true)
+    stage.dispatchEvent(
+      new PointerEvent('pointermove', {
+        pointerId: 32,
+        pointerType: 'touch',
+        clientX: 280,
+        clientY: 20,
+        bubbles: true,
+      }),
+    )
+    await nextTick()
+    expect(zoomReset()).toBe('200%')
+    stage.dispatchEvent(
+      new PointerEvent('pointerup', {
+        pointerId: 32,
+        pointerType: 'touch',
+        clientX: 280,
+        clientY: 20,
+        bubbles: true,
+      }),
+    )
+    stage.dispatchEvent(
+      new PointerEvent('pointerup', {
+        pointerId: 31,
+        pointerType: 'touch',
+        clientX: 80,
+        clientY: 20,
+        bubbles: true,
+      }),
+    )
+    await nextTick()
+    expect(picture.classList.contains('pinching')).toBe(false)
+
+    // 2. One-finger touch pan while zoomed captures only on .stage and pans smoothly.
+    picture.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        pointerId: 33,
+        pointerType: 'touch',
+        clientX: 100,
+        clientY: 100,
+        bubbles: true,
+      }),
+    )
+    await nextTick()
+    expect(pictureSetCapture).not.toHaveBeenCalled()
+    expect(stageSetCapture).toHaveBeenCalledWith(33)
+    expect(picture.classList.contains('dragging')).toBe(true)
+    picture.dispatchEvent(
+      new PointerEvent('pointermove', {
+        pointerId: 33,
+        pointerType: 'touch',
+        clientX: 135,
+        clientY: 120,
+        bubbles: true,
+      }),
+    )
+    await nextTick()
+    expect(picture.style.transform).toContain('translate3d(35px, 20px, 0) scale(2)')
+    picture.dispatchEvent(
+      new PointerEvent('pointerup', {
+        pointerId: 33,
+        pointerType: 'touch',
+        clientX: 135,
+        clientY: 120,
+        bubbles: true,
+      }),
+    )
+    await nextTick()
+    expect(picture.classList.contains('dragging')).toBe(false)
+
+    // 3. Touch double-tap toggles zoom back to 100% without closing lightbox.
+    picture.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        pointerId: 34,
+        pointerType: 'touch',
+        clientX: 120,
+        clientY: 120,
+        bubbles: true,
+      }),
+    )
+    picture.dispatchEvent(
+      new PointerEvent('pointerup', {
+        pointerId: 34,
+        pointerType: 'touch',
+        clientX: 120,
+        clientY: 120,
+        bubbles: true,
+      }),
+    )
+    picture.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        pointerId: 35,
+        pointerType: 'touch',
+        clientX: 122,
+        clientY: 121,
+        bubbles: true,
+      }),
+    )
+    picture.dispatchEvent(
+      new PointerEvent('pointerup', {
+        pointerId: 35,
+        pointerType: 'touch',
+        clientX: 122,
+        clientY: 121,
+        bubbles: true,
+      }),
+    )
+    await nextTick()
+    expect(zoomReset()).toBe('100%')
+    expect(wrapper.emitted('close')).toBeUndefined()
+
+    wrapper.unmount()
+  })
 })

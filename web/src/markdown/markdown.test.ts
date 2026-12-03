@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import baseCss from '../styles/base.css?raw'
 import { renderMarkdown } from './markdown.ts'
 
 describe('renderMarkdown', () => {
@@ -54,12 +55,20 @@ describe('renderMarkdown', () => {
     expect(renderMarkdown('~~gone~~')).toContain('<s>gone</s>')
   })
 
-  it('renders tables with alignment classes instead of style attributes', () => {
+  it('renders tables inside a horizontal scroll wrapper with alignment classes instead of style attributes', () => {
     const html = renderMarkdown('| a | b |\n|:-:|--:|\n| 1 | 2 |')
-    expect(html).toContain('<table>')
+    expect(html).toMatch(/<div class="table-wrap">\s*<table>/)
+    expect(html).toMatch(/<\/table>\s*<\/div>/)
     expect(html).toContain('<th class="align-center">a</th>')
     expect(html).toContain('<td class="align-right">2</td>')
     expect(html).not.toContain('style=')
+  })
+
+  it('keeps table columns readable with min-width and horizontal scroll in base.css', () => {
+    expect(baseCss).toMatch(/\.prose\s+\.table-wrap\s*\{[^}]*overflow-x:\s*auto;/s)
+    expect(baseCss).toMatch(
+      /\.prose\s+th,\s*\.prose\s+td\s*\{[^}]*min-width:\s*[^;]+;[^}]*overflow-wrap:\s*break-word;/s,
+    )
   })
 
   it('renders task lists as disabled checkboxes', () => {

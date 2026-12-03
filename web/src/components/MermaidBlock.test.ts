@@ -113,6 +113,36 @@ describe('MermaidBlock', () => {
     expect(lightboxImg).not.toBeNull()
     expect(lightboxImg?.getAttribute('src')).toBe(src)
 
+    const stage = document.body.querySelector('.scrim .stage') as HTMLElement
+    stage.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        pointerId: 41,
+        pointerType: 'touch',
+        clientX: 50,
+        clientY: 50,
+        bubbles: true,
+      }),
+    )
+    stage.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        pointerId: 42,
+        pointerType: 'touch',
+        clientX: 150,
+        clientY: 50,
+        bubbles: true,
+      }),
+    )
+    stage.dispatchEvent(
+      new PointerEvent('pointermove', {
+        pointerId: 42,
+        pointerType: 'touch',
+        clientX: 250,
+        clientY: 50,
+        bubbles: true,
+      }),
+    )
+    await nextTick()
+    expect(document.body.querySelector('.scrim .zoom-reset')?.textContent?.trim()).toBe('200%')
     ;(document.body.querySelector('.scrim button.close') as HTMLButtonElement).click()
     await nextTick()
     expect(document.body.querySelector('.scrim')).toBeNull()
