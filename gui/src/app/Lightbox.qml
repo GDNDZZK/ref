@@ -137,6 +137,31 @@ Item {
 		}
 	}
 
+	PinchHandler {
+		id: pinchHandler
+		target: null
+		acceptedDevices: PointerDevice.AllDevices
+		enabled: lightbox.shown
+		property real startPanX: 0
+		property real startPanY: 0
+		onActiveChanged: {
+			if (active) {
+				startPanX = lightbox.panX
+				startPanY = lightbox.panY
+			}
+		}
+		onScaleChanged: delta => {
+			if (delta > 0 && delta !== 1.0)
+				lightbox.zoomBy(delta)
+		}
+		onActiveTranslationChanged: {
+			if (!active || lightbox.zoom <= 1.0)
+				return
+			lightbox.panX = startPanX + activeTranslation.x
+			lightbox.panY = startPanY + activeTranslation.y
+		}
+	}
+
 	Rectangle {
 		id: scrimRect
 		anchors.fill: parent
@@ -166,21 +191,42 @@ Item {
 					return
 				lightbox.close()
 			}
-			onWheel: wheel => {
-				const angleY = wheel.angleDelta.y
-				const pixelY = wheel.pixelDelta.y
+		}
+		WheelHandler {
+			target: null
+			enabled: lightbox.shown
+			blocking: true
+			acceptedDevices: PointerDevice.AllDevices
+			onWheel: event => {
+				const angleX = event.angleDelta.x
+				const angleY = event.angleDelta.y
+				const pixelX = event.pixelDelta.x
+				const pixelY = event.pixelDelta.y
+				const isCtrl = (event.modifiers & Qt.ControlModifier) !== 0
+				const isTouchpadScroll = !isCtrl && (event.phase !== Qt.NoScrollPhase || pixelX !== 0 || pixelY !== 0)
+				if (isTouchpadScroll) {
+					if (lightbox.zoom > 1.0) {
+						const dx = pixelX !== 0 ? pixelX : (angleX / 120) * 48
+						const dy = pixelY !== 0 ? pixelY : (angleY / 120) * 48
+						lightbox.panX += dx
+						lightbox.panY += dy
+					}
+					event.accepted = true
+					return
+				}
 				const delta = pixelY !== 0 ? pixelY : angleY
 				if (delta !== 0) {
-					const isCtrl = (wheel.modifiers & Qt.ControlModifier) !== 0
-					const isSmooth = isCtrl || pixelY !== 0 || Math.abs(angleY) < 120
-					if (isSmooth)
-						lightbox.zoomBy(Math.exp(delta / 420))
-					else if (delta > 0)
+					const isSmooth = isCtrl || Math.abs(angleY) < 120
+					if (isSmooth) {
+						const clamped = Math.max(-120, Math.min(120, delta))
+						lightbox.zoomBy(Math.exp(clamped / 420))
+					} else if (delta > 0) {
 						lightbox.zoomBy(lightbox.wheelZoomStep)
-					else
+					} else {
 						lightbox.zoomBy(1 / lightbox.wheelZoomStep)
+					}
 				}
-				wheel.accepted = true
+				event.accepted = true
 			}
 		}
 	}
@@ -196,34 +242,6 @@ Item {
 		scale: lightbox.shown ? 1 : lightbox.closedScale
 
 		Behavior on scale { NumberAnimation { duration: Motion.standard; easing.type: Motion.ease } }
-
-		PinchHandler {
-			id: pinchHandler
-			target: null
-			acceptedDevices: PointerDevice.TouchScreen | PointerDevice.TouchPad
-			enabled: lightbox.shown
-			property real startZoom: 1.0
-			property real startPanX: 0
-			property real startPanY: 0
-			onActiveChanged: {
-				if (active) {
-					startZoom = lightbox.zoom
-					startPanX = lightbox.panX
-					startPanY = lightbox.panY
-				}
-			}
-			onActiveScaleChanged: {
-				if (!active)
-					return
-				lightbox.setZoom(startZoom * activeScale)
-			}
-			onActiveTranslationChanged: {
-				if (!active || lightbox.zoom <= 1.0)
-					return
-				lightbox.panX = startPanX + activeTranslation.x
-				lightbox.panY = startPanY + activeTranslation.y
-			}
-		}
 
 		Item {
 			id: stage
