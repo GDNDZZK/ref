@@ -13,14 +13,7 @@ import RefGui
 // touchpad, touch) or dragging the scroll bar releases it, and ending such a gesture
 // at the end re-engages it (when at the live tail, `!hasNewer`).
 //
-// Wheel: each notch adds to the relative `wheelRemaining` distance (with `wheelTarget`
-// derived from `contentY + wheelRemaining`), so fast notches add up and survive
-// contentY shifts while gliding. Flickable's own wheel animation restarts from wherever
-// the previous notch got to and drops the rest of its distance. Touchpad deltas are
-// already continuous and move the content directly.
-//
-// Both chases (following, wheel) step in whole pixels; see scrollStep().
-//
+// Smooth vertical scrolling (wheel boost, reversal, touchpad coasting) is handled by SmoothScroller.
 // Sliding window: the model holds a contiguous slice [loadedStart, loadedEnd) out of
 // `totalMessages`. Older and newer pages load on demand at the top/bottom pills or via
 // the scrubber / status-line jump popup.
@@ -46,8 +39,7 @@ ListView {
 	property string olderError
 	property string newerError
 	property int bottomVisibleSeq: 0 // 1-based message number at bottom of viewport, 0 when empty
-	property real bottomIntraRatio: 0 // 0..1 fraction of bottomVisibleSeq traversed by viewport bottom
-	property real visibleMsgCount: 0 // fractional messages intersecting the viewport
+	property real scrollProgress: 0 // 0..1 message-coordinate progress A / (A + B)
 	property bool pendingJumpToEnd: false
 	property int pendingJumpSeq: -2 // -2 = none, -1 = end, >= 0 = target seq
 	readonly property bool prepending: loadingOlder // rows added now are earlier history
@@ -77,33 +69,13 @@ ListView {
 	readonly property real boundedEnd: Math.min(naturalEnd, originY + contentHeight)
 	readonly property real followTarget: Math.max(minContentY, boundedEnd - height)
 
-	property bool wheeling: false // chasing wheelTarget; never while following
-	property real wheelRemaining: 0
-	readonly property real wheelTarget: Math.max(minContentY, Math.min(maxContentY, contentY + wheelRemaining))
-	readonly property int wheelNotch: 120 // angleDelta of one notch, per QWheelEvent
-	readonly property int wheelPixelsPerLine: 40
-	readonly property int minWheelStep: 120
-	readonly property real wheelStep: Math.max(minWheelStep, Application.styleHints.wheelScrollLines * wheelPixelsPerLine)
-	readonly property real wheelLag: 115 // ms; exponential time constant for wheel glide
-	readonly property int wheelBoostWindowMs: 200 // consecutive notches inside this window build speed
-	readonly property real wheelBoostStep: 0.4
-	readonly property real wheelMaxBoost: 3.0
-	property real wheelBoost: 1.0
-	property real lastWheelTime: 0
-	property int lastWheelDirection: 0
-
-	property bool coasting: false
-	property real coastVelocity: 0 // px/s; positive scrolls down
-	property real coastRemainder: 0 // sub-pixel accumulator for whole-pixel contentY steps
-	property real touchVelocity: 0 // smoothed px/s during ScrollUpdate
-	property real pendingTouchDelta: 0
-	property real lastTouchTime: 0
-	readonly property real touchVelocityAlpha: 0.45
-	readonly property int touchMinSampleMs: 4
-	readonly property int touchSampleTimeoutMs: 120
-	readonly property real coastStartMinVelocity: 60 // px/s minimum flick velocity to start coasting
-	readonly property real coastStopVelocity: 15 // px/s below which coasting stops
-	readonly property real coastDecay: 0.32 // s; exponential decay time constant
+	readonly property bool wheeling: scroller.wheeling
+	readonly property real wheelRemaining: scroller.wheelRemaining
+	readonly property real wheelTarget: scroller.wheelTarget
+	readonly property real wheelStep: scroller.wheelStep
+	readonly property real wheelBoost: scroller.wheelBoost
+	readonly property bool coasting: scroller.coasting
+	readonly property real coastVelocity: scroller.coastVelocity
 
 	// The follow chase below does the gliding.
 	function glideToEnd() {
@@ -120,7 +92,7 @@ ListView {
 			positionViewAtEnd()
 			contentY = followTarget
 		}
-		updateBottomVisibleSeq()
+		updateScrollMetrics()
 	}
 
 	function cancelJumpToEnd() {
@@ -169,207 +141,11 @@ ListView {
 		return Math.abs(target - contentY) < 1
 	}
 
-	function stopWheel() {
-		wheeling = false
-		wheelRemaining = 0
-	}
-
-	function stopCoast() {
-		coasting = false
-		coastVelocity = 0
-		coastRemainder = 0
-	}
-
-	function resetTouchTracker() {
-		touchVelocity = 0
-		pendingTouchDelta = 0
-		lastTouchTime = Date.now()
-	}
-
-	function sampleTouchVelocity(deltaY, now) {
-		const dtMs = lastTouchTime > 0 ? now - lastTouchTime : 0
-		if (lastTouchTime === 0 || dtMs > touchSampleTimeoutMs) {
-			touchVelocity = 0
-			pendingTouchDelta = deltaY
-			lastTouchTime = now
-			return
-		}
-		pendingTouchDelta += deltaY
-		if (dtMs < touchMinSampleMs)
-			return
-		const instant = pendingTouchDelta / (dtMs / Format.msPerSecond)
-		touchVelocity = touchVelocity === 0
-			? instant
-			: touchVelocity + touchVelocityAlpha * (instant - touchVelocity)
-		pendingTouchDelta = 0
-		lastTouchTime = now
-	}
-
-	function startCoast() {
-		const now = Date.now()
-		if (lastTouchTime > 0 && now - lastTouchTime > touchSampleTimeoutMs) {
-			touchVelocity = 0
-			pendingTouchDelta = 0
-			return
-		}
-		if (pendingTouchDelta !== 0 && lastTouchTime > 0 && now > lastTouchTime) {
-			const dtMs = Math.max(touchMinSampleMs, now - lastTouchTime)
-			const instant = pendingTouchDelta / (dtMs / Format.msPerSecond)
-			touchVelocity = touchVelocity === 0
-				? instant
-				: touchVelocity + touchVelocityAlpha * (instant - touchVelocity)
-			pendingTouchDelta = 0
-		}
-		const velocity = touchVelocity
-		touchVelocity = 0
-		pendingTouchDelta = 0
-		if (Math.abs(velocity) <= coastStartMinVelocity)
-			return
-		if (velocity < 0 && contentY <= minContentY)
-			return
-		if (velocity > 0 && (contentY >= maxContentY || following))
-			return
-		following = false
-		stopWheel()
-		coastVelocity = velocity
-		coastRemainder = 0
-		coasting = true
-		scrollActivity.restart()
-	}
-
-	function coastStep(frameTime) {
-		scrollActivity.restart()
-		const prevVelocity = coastVelocity
-		const decay = Math.exp(-frameTime / coastDecay)
-		coastVelocity = prevVelocity * decay
-		const distance = prevVelocity * coastDecay * (1 - decay)
-		const total = coastRemainder + distance
-		const step = Math.trunc(total)
-		coastRemainder = total - step
-		if (step !== 0) {
-			const next = Math.max(minContentY, Math.min(maxContentY, contentY + step))
-			contentY = next
-			if (next <= minContentY && coastVelocity < 0) {
-				stopCoast()
-				return
-			}
-			if (next >= maxContentY && coastVelocity > 0) {
-				stopCoast()
-				if (!trimmingWindow && !hasNewer)
-					following = true
-				return
-			}
-		}
-		if (Math.abs(coastVelocity) < coastStopVelocity) {
-			stopCoast()
-			if (prevVelocity > 0 && contentY >= maxContentY && !trimmingWindow && !hasNewer)
-				following = true
-		}
-	}
-
-	function scrollBy(deltaY, glide) {
-		scrollActivity.restart()
-		if (!glide) {
-			scrollTo(contentY + deltaY, false)
-			return
-		}
-		if (deltaY > 0 && (following || contentY >= maxContentY)) {
-			stopWheel()
-			if (!trimmingWindow && !hasNewer)
-				following = true
-			return
-		}
-		if (deltaY < 0 && contentY <= minContentY) {
-			stopWheel()
-			return
-		}
-		following = false
-		const base = wheeling && wheelRemaining * deltaY > 0 ? wheelRemaining : 0
-		const desired = base + deltaY
-		wheelRemaining = Math.max(minContentY - contentY, Math.min(maxContentY - contentY, desired))
-		if (Math.abs(wheelRemaining) < 1) {
-			stopWheel()
-			if (deltaY > 0 && contentY + desired >= maxContentY) {
-				contentY = maxContentY
-				if (!trimmingWindow && !hasNewer)
-					following = true
-			}
-			return
-		}
-		wheeling = true
-	}
-
-	// A user scroll to `y`: `glide` chases it (wheel notches), otherwise it applies at
-	// once (touchpad deltas). Reaching the end hands over to following, which keeps up
-	// with new content when at the tail.
-	function scrollTo(y, glide) {
-		scrollActivity.restart()
-		if (glide) {
-			scrollBy(y - contentY, true)
-			return
-		}
-		stopWheel()
-		const target = Math.max(minContentY, Math.min(maxContentY, y))
-		if (y >= contentY && target >= maxContentY && !trimmingWindow && !hasNewer) {
-			following = true
-			return
-		}
-		following = false
-		contentY = target
-	}
-
-	function wheelStepFrame(frameTime) {
-		scrollActivity.restart()
-		if (Math.abs(wheelRemaining) < 1) {
-			if (wheelRemaining > 0 && contentY + wheelRemaining >= maxContentY - 1) {
-				contentY = maxContentY
-				if (!trimmingWindow && !hasNewer)
-					following = true
-			}
-			stopWheel()
-			return
-		}
-		const sign = Math.sign(wheelRemaining)
-		const decay = Math.exp(-frameTime * Format.msPerSecond / wheelLag)
-		const rawStep = wheelRemaining * (1 - decay)
-		let step = Math.abs(wheelRemaining) <= 1.5 ? Math.round(wheelRemaining) : Math.round(rawStep)
-		if (step === 0)
-			step = sign
-		if (Math.abs(step) > Math.abs(wheelRemaining))
-			step = sign * Math.floor(Math.abs(wheelRemaining))
-		const next = Math.max(minContentY, Math.min(maxContentY, contentY + step))
-		wheelRemaining -= step
-		contentY = next
-		if (next <= minContentY && sign < 0) {
-			stopWheel()
-			return
-		}
-		if (next >= maxContentY && sign > 0) {
-			stopWheel()
-			if (!trimmingWindow && !hasNewer)
-				following = true
-			return
-		}
-		if (Math.abs(wheelRemaining) < 1) {
-			if (sign > 0 && (contentY > maxContentY - 1 || contentY + wheelRemaining >= maxContentY - 1)) {
-				contentY = maxContentY
-				if (!trimmingWindow && !hasNewer)
-					following = true
-			}
-			stopWheel()
-		}
-	}
-
-	function stopScrollMotion() {
-		stopWheel()
-		wheelBoost = 1.0
-		lastWheelTime = 0
-		lastWheelDirection = 0
-		stopCoast()
-		touchVelocity = 0
-		pendingTouchDelta = 0
-		lastTouchTime = 0
-	}
+	function stopWheel() { scroller.stopWheel() }
+	function stopCoast() { scroller.stopCoast() }
+	function scrollBy(deltaY, glide) { scroller.scrollBy(deltaY, glide) }
+	function scrollTo(y, glide) { scroller.scrollTo(y, glide) }
+	function stopScrollMotion() { scroller.stop() }
 
 	function rowNearY(y, stepDir) {
 		if (count === 0 || contentHeight <= 0)
@@ -461,7 +237,7 @@ ListView {
 		const gen = trimmingGen
 		Qt.callLater(() => {
 			if (gen === trimmingGen) {
-				updateBottomVisibleSeq()
+				updateScrollMetrics()
 				trimmingWindow = false
 				loadOlderIfNear()
 				loadNewerIfNear()
@@ -478,7 +254,7 @@ ListView {
 		const gen = trimmingGen
 		Qt.callLater(() => {
 			if (gen === trimmingGen) {
-				updateBottomVisibleSeq()
+				updateScrollMetrics()
 				trimmingWindow = false
 				loadOlderIfNear()
 				loadNewerIfNear()
@@ -486,109 +262,158 @@ ListView {
 		})
 	}
 
-	function messageBounds(seq, visibleRow) {
+	function instantiatedSeqBounds(idx, seq, firstRow, lastRow) {
+		let firstInst = idx
+		let topItem = itemAtIndex(idx)
+		while (firstInst > firstRow) {
+			const prev = itemAtIndex(firstInst - 1)
+			if (!prev || session.seqForRow(firstInst - 1) !== seq)
+				break
+			--firstInst
+			topItem = prev
+		}
+		let lastInst = idx
+		let botItem = itemAtIndex(idx)
+		while (lastInst < lastRow) {
+			const next = itemAtIndex(lastInst + 1)
+			if (!next || session.seqForRow(lastInst + 1) !== seq)
+				break
+			++lastInst
+			botItem = next
+		}
+		return { firstInst: firstInst, lastInst: lastInst, topItem: topItem, botItem: botItem }
+	}
+
+	function intraMessageCoord(idx, seq, y) {
 		const firstRow = session.firstRowForSeq(seq)
 		const seqRows = session.rowCountForSeq(seq)
 		if (firstRow < 0 || seqRows <= 0) {
-			const visItem = visibleRow >= 0 ? itemAtIndex(visibleRow) : null
-			return visItem ? { top: visItem.y, bot: visItem.y + visItem.height } : null
+			const item = itemAtIndex(idx)
+			return item ? seq + Math.max(0, Math.min(1, (y - item.y) / Math.max(1, item.height))) : seq
 		}
 		const lastRow = firstRow + seqRows - 1
-		let topItem = itemAtIndex(firstRow)
-		let firstInst = firstRow
-		for (let r = firstRow + 1; !topItem && r <= lastRow; ++r) {
-			topItem = itemAtIndex(r)
-			firstInst = r
+		const span = instantiatedSeqBounds(idx, seq, firstRow, lastRow)
+		if (span.firstInst === firstRow && span.lastInst === lastRow) {
+			const msgTop = span.topItem.y
+			const msgBot = span.botItem.y + span.botItem.height
+			return seq + Math.max(0, Math.min(1, (y - msgTop) / Math.max(1, msgBot - msgTop)))
 		}
-		let botItem = itemAtIndex(lastRow)
-		let lastInst = lastRow
-		for (let r = lastRow - 1; !botItem && r >= firstRow; --r) {
-			botItem = itemAtIndex(r)
-			lastInst = r
+		if (y <= span.topItem.y)
+			return seq + Math.max(0, Math.min(1, (span.firstInst - firstRow) / seqRows))
+		if (y >= span.botItem.y + span.botItem.height)
+			return seq + Math.max(0, Math.min(1, (span.lastInst - firstRow + 1) / seqRows))
+		for (let k = span.firstInst; k <= span.lastInst; ++k) {
+			const rowItem = itemAtIndex(k)
+			if (!rowItem)
+				continue
+			if (y < rowItem.y)
+				return seq + (k - firstRow) / seqRows
+			if (y <= rowItem.y + rowItem.height) {
+				const inRow = Math.max(0, Math.min(1, (y - rowItem.y) / Math.max(1, rowItem.height)))
+				return seq + (k - firstRow + inRow) / seqRows
+			}
 		}
-		if (!topItem || !botItem)
-			return null
-		const msgTop = topItem.y - (firstInst - firstRow) * 40
-		const msgBot = botItem.y + botItem.height + (lastRow - lastInst) * 40
-		return { top: msgTop, bot: msgBot }
+		return seq + Math.max(0, Math.min(1, (span.lastInst - firstRow + 1) / seqRows))
 	}
 
-	function computeIntraRatio(seq, visibleRow, viewBot) {
-		const bounds = messageBounds(seq, visibleRow)
-		if (!bounds)
-			return 1
-		return Math.max(0, Math.min(1, (viewBot - bounds.top) / Math.max(1, bounds.bot - bounds.top)))
+	function gapCoordBefore(idx, seq, y) {
+		const prevItem = itemAtIndex(idx - 1)
+		if (prevItem && session.seqForRow(idx - 1) === seq)
+			return intraMessageCoord(idx, seq, y)
+		return seq
 	}
 
-	function updateBottomVisibleSeq() {
+	function gapCoordAfter(idx, seq, y) {
+		const nextItem = itemAtIndex(idx + 1)
+		if (nextItem && session.seqForRow(idx + 1) === seq)
+			return intraMessageCoord(idx, seq, y)
+		return seq + 1
+	}
+
+	function messageCoordAt(y, stepDir) {
+		if (!session || count === 0 || height <= 0 || contentHeight <= 0)
+			return -1
+		const rowsTop = originY + (headerItem ? headerItem.height : 0)
+		const rowsBot = originY + contentHeight - (footerItem ? footerItem.height : 0)
+		if (y <= rowsTop)
+			return session.loadedStart ?? 0
+		if (y >= rowsBot)
+			return session.loadedEnd ?? 0
+		const clampedY = Math.max(rowsTop, Math.min(Math.max(rowsTop, rowsBot - 1), y))
+		const idx = rowNearY(clampedY, stepDir)
+		if (idx < 0)
+			return -1
+		const item = itemAtIndex(idx)
+		if (!item)
+			return -1
+		const seq = session.seqForRow(idx)
+		if (seq < 0)
+			return session.loadedEnd ?? 0
+		if (y <= item.y && idx === 0)
+			return seq
+		if (y < item.y)
+			return gapCoordBefore(idx, seq, y)
+		if (y >= item.y + item.height) {
+			if (idx === count - 1)
+				return seq + 1
+			return gapCoordAfter(idx, seq, y)
+		}
+		return intraMessageCoord(idx, seq, y)
+	}
+
+	function updateScrollMetrics() {
 		if (!session || count === 0 || height <= 0 || contentHeight <= 0) {
 			bottomVisibleSeq = 0
-			bottomIntraRatio = 0
-			visibleMsgCount = 0
+			scrollProgress = 0
 			return
 		}
+		const total = session.totalMessages ?? 0
 		const viewTop = contentY
 		const viewBot = contentY + height
 		const contentBot = originY + contentHeight - (footerItem ? footerItem.height : 0) - 1
-		let idx = rowNearY(Math.min(contentBot, viewBot - 1), -1)
+		const idx = rowNearY(Math.min(contentBot, viewBot - 1), -1)
 		let botSeq = -1
-		let botSeqRow = -1
-		let msgCount = 0
-		let lastCountedSeq = -1
 		for (let r = idx; r >= 0; --r) {
 			const item = itemAtIndex(r)
-			if (!item)
-				break
-			if (item.y + item.height <= viewTop)
+			if (!item || item.y + item.height <= viewTop)
 				break
 			if (item.y >= viewBot)
 				continue
 			const seq = session.seqForRow(r)
-			if (seq < 0)
-				continue
-			if (botSeq < 0) {
+			if (seq >= 0) {
 				botSeq = seq
-				botSeqRow = r
-			}
-			if (seq !== lastCountedSeq) {
-				const bounds = messageBounds(seq, r)
-				if (bounds) {
-					const msgHeight = Math.max(1, bounds.bot - bounds.top)
-					const overlap = Math.max(0, Math.min(bounds.bot, viewBot) - Math.max(bounds.top, viewTop))
-					msgCount += Math.min(1, overlap / msgHeight)
-				}
-				lastCountedSeq = seq
+				break
 			}
 		}
-		visibleMsgCount = msgCount
-
-		const total = session.totalMessages ?? 0
 		if (following && !hasNewer && total > 0) {
 			bottomVisibleSeq = total
-			bottomIntraRatio = 1
+			scrollProgress = 1
 			return
+		}
+		if (total > 0) {
+			const posTop = messageCoordAt(viewTop, 1)
+			const posBot = messageCoordAt(viewBot, -1)
+			if (posTop >= 0 && posBot >= 0) {
+				const a = Math.max(0, Math.min(total, posTop))
+				const b = Math.max(0, Math.min(total, total - posBot))
+				scrollProgress = (a + b <= 0) ? 1 : Math.max(0, Math.min(1, a / (a + b)))
+			}
+		} else {
+			scrollProgress = 0
 		}
 		if (botSeq >= 0) {
 			bottomVisibleSeq = botSeq + 1
-			bottomIntraRatio = computeIntraRatio(botSeq, botSeqRow, viewBot)
 			return
 		}
 		for (let r = idx; r >= 0; --r) {
 			const seq = session.seqForRow(r)
 			if (seq >= 0) {
 				bottomVisibleSeq = seq + 1
-				bottomIntraRatio = 1
 				return
 			}
 		}
 		const endSeq = session.loadedEnd ?? 0
-		if (endSeq > 0) {
-			bottomVisibleSeq = endSeq
-			bottomIntraRatio = 1
-		} else {
-			bottomVisibleSeq = 0
-			bottomIntraRatio = 0
-		}
+		bottomVisibleSeq = endSeq > 0 ? endSeq : 0
 	}
 
 	clip: true
@@ -632,7 +457,7 @@ ListView {
 			if (!view.pendingJumpToEnd)
 				return
 			if (!view.following || view.hasNewer) {
-				view.updateBottomVisibleSeq()
+				view.updateScrollMetrics()
 				view.pendingJumpToEnd = false
 				return
 			}
@@ -674,7 +499,7 @@ ListView {
 			view.positionViewAtIndex(row, mode)
 			view.forceLayout()
 			view.following = false
-			view.updateBottomVisibleSeq()
+			view.updateScrollMetrics()
 			view.pendingJumpSeq = -2
 			view.loadOlderIfNear()
 			view.loadNewerIfNear()
@@ -692,8 +517,7 @@ ListView {
 		anchorOffset = 0
 		stopScrollMotion()
 		bottomVisibleSeq = 0
-		bottomIntraRatio = 0
-		visibleMsgCount = 0
+		scrollProgress = 0
 		if (session) {
 			session.setFollowing(following)
 			scrollScrubber.resetForSession()
@@ -709,7 +533,7 @@ ListView {
 		ignoreUnknownSignals: true
 
 		function onWindowChanged() {
-			view.updateBottomVisibleSeq()
+			view.updateScrollMetrics()
 		}
 		function onAboutToTrimHead() {
 			view.prepareTrimHead()
@@ -735,7 +559,7 @@ ListView {
 			view.following = !view.hasNewer
 			if (view.count > 0 && !view.hasNewer)
 				view.scheduleJumpToEnd()
-			view.updateBottomVisibleSeq()
+			view.updateScrollMetrics()
 		}
 	}
 
@@ -752,25 +576,25 @@ ListView {
 		if (height > 0 && pendingJumpSeq !== -2)
 			jumpToSeqTimer.restart()
 		previousHeight = height
-		updateBottomVisibleSeq()
+		updateScrollMetrics()
 	}
 
 	onContentYChanged: {
-		updateBottomVisibleSeq()
+		updateScrollMetrics()
 		if (trimmingWindow || pendingJumpToEnd || pendingJumpSeq !== -2)
 			return
 		loadOlderIfNear()
 		loadNewerIfNear()
 	}
-	onCountChanged: updateBottomVisibleSeq()
-	onContentHeightChanged: updateBottomVisibleSeq()
+	onCountChanged: updateScrollMetrics()
+	onContentHeightChanged: updateScrollMetrics()
 	onMoreBeforeChanged: loadOlderIfNear()
 	onLoadingOlderChanged: loadOlderIfNear()
 	onHasNewerChanged: {
 		if (hasNewer && following)
 			following = false
 		loadNewerIfNear()
-		updateBottomVisibleSeq()
+		updateScrollMetrics()
 	}
 	onLoadingNewerChanged: loadNewerIfNear()
 
@@ -831,12 +655,15 @@ ListView {
 		property real dragFraction: 0
 		property real grabOffset: 0
 		readonly property bool hovered: scrubberHover.hovered
-		readonly property bool active: pressed || hovered || view.dragging || view.wheeling || view.coasting || scrollActivity.running
+		readonly property bool active: pressed || hovered || view.dragging || scroller.active
 		readonly property int totalMsgs: view.session ? (view.session.totalMessages ?? 0) : 0
 		readonly property int loadedStartSeq: view.session ? (view.session.loadedStart ?? 0) : 0
 		readonly property int loadedEndSeq: view.session ? (view.session.loadedEnd ?? 0) : 0
 		readonly property bool windowed: view.moreBefore || view.hasNewer
 		readonly property bool scrollable: windowed || view.contentHeight > view.height + 1
+		readonly property real nominalMessageHeight: 120
+		readonly property real minSizeRatio: 0.04
+		readonly property real maxSizeRatio: 0.85
 		readonly property int scrubTargetSeq: totalMsgs > 0
 			? Math.max(1, Math.min(totalMsgs, Math.round(dragFraction * (totalMsgs - 1)) + 1))
 			: 0
@@ -848,20 +675,18 @@ ListView {
 			? Math.max(0, Math.min(1, (view.contentY - view.minContentY) / contentSpan))
 			: (windowed ? 0.5 : 0)
 		readonly property real rawDisplayFraction: {
-			if (windowed && totalMsgs > 0) {
+			if (totalMsgs > 0) {
 				if (view.following && !view.hasNewer)
 					return 1.0
-				if (view.bottomVisibleSeq <= 0)
-					return Math.max(0, Math.min(1, loadedEndSeq / totalMsgs))
-				return Math.max(0, Math.min(1, (view.bottomVisibleSeq - 1 + view.bottomIntraRatio) / totalMsgs))
+				return view.scrollProgress
 			}
 			return localFraction
 		}
 		readonly property real rawSizeRatio: {
 			if (!scrollable)
 				return 1
-			if (windowed && totalMsgs > 0)
-				return Math.max(0.04, Math.min(1, (view.visibleMsgCount > 0 ? view.visibleMsgCount : 1) / totalMsgs))
+			if (totalMsgs > 0)
+				return Math.max(minSizeRatio, Math.min(maxSizeRatio, Math.max(1, view.height / nominalMessageHeight) / totalMsgs))
 			return Math.min(1, view.height / Math.max(1, view.contentHeight))
 		}
 		property real settledDisplayFraction: 0
@@ -888,7 +713,7 @@ ListView {
 		}
 		onFrozenChanged: {
 			if (!frozen) {
-				view.updateBottomVisibleSeq()
+				view.updateScrollMetrics()
 				settledDisplayFraction = rawDisplayFraction
 				settledSizeRatio = rawSizeRatio
 			}
@@ -1021,95 +846,22 @@ ListView {
 		}
 	}
 
-	// Takes every wheel event and tells wheel from touchpad by the deltas, not the
-	// device: on Wayland, Qt reports a mouse wheel as the seat's "touchpad" device.
-	WheelHandler {
-		acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-		onWheel: event => {
-			// Like Flickable: a scroll phase means a touchpad gesture, whose pixel deltas
-			// follow the fingers. Its Begin and End carry no delta.
-			const gesture = event.phase !== Qt.NoScrollPhase
-			if (gesture) {
-				switch (event.phase) {
-				case Qt.ScrollBegin:
-					view.stopCoast()
-					view.stopWheel()
-					view.resetTouchTracker()
-					if (event.pixelDelta.y !== 0)
-						view.scrollTo(view.contentY - event.pixelDelta.y, false)
-					return
-				case Qt.ScrollUpdate:
-					if (event.pixelDelta.y !== 0) {
-						const deltaY = -event.pixelDelta.y
-						// Fingers moving against the coast stop it at once, also when the platform
-						// sent no ScrollBegin for this gesture.
-						if (view.coasting && deltaY * view.coastVelocity < 0)
-							view.stopCoast()
-						view.scrollTo(view.contentY + deltaY, false)
-						view.sampleTouchVelocity(deltaY, Date.now())
-					}
-					return
-				case Qt.ScrollMomentum:
-					view.stopCoast()
-					view.touchVelocity = 0
-					view.pendingTouchDelta = 0
-					if (event.pixelDelta.y !== 0)
-						view.scrollTo(view.contentY - event.pixelDelta.y, false)
-					return
-				case Qt.ScrollEnd:
-					if (event.pixelDelta.y !== 0) {
-						const deltaY = -event.pixelDelta.y
-						view.scrollTo(view.contentY + deltaY, false)
-						view.sampleTouchVelocity(deltaY, Date.now())
-					}
-					view.startCoast()
-					return
-				}
-				return
-			}
-			if (event.angleDelta.y === 0) // horizontal only
-				return
-			view.stopCoast()
-			const now = Date.now()
-			const dir = Math.sign(event.angleDelta.y)
-			if (dir === view.lastWheelDirection && view.lastWheelTime > 0 && now - view.lastWheelTime <= view.wheelBoostWindowMs) {
-				const notchShare = Math.min(1, Math.abs(event.angleDelta.y) / view.wheelNotch)
-				view.wheelBoost = Math.min(view.wheelMaxBoost, view.wheelBoost + view.wheelBoostStep * notchShare)
-			} else {
-				view.wheelBoost = 1.0
-			}
-			view.lastWheelTime = now
-			// A notch against the running chase starts from where the content is: the remaining
-			// old-direction distance is dropped, so the view turns around at once.
-			const reversed = dir !== view.lastWheelDirection
-			view.lastWheelDirection = dir
-			if (reversed)
-				view.wheelRemaining = 0
-			const deltaY = -event.angleDelta.y / view.wheelNotch * view.wheelStep * view.wheelBoost
-			view.scrollBy(deltaY, true)
+	SmoothScroller {
+		id: scroller
+		parent: view
+		target: view
+		followMode: view.following
+		canEngageFollow: !view.trimmingWindow && !view.hasNewer
+		onFollowEngaged: {
+			if (!view.trimmingWindow && !view.hasNewer)
+				view.following = true
 		}
-	}
-
-	// Keeps the scroll bar shown while wheel or touchpad scrolling goes on; setting
-	// contentY directly does not make Flickable report movement.
-	Timer {
-		id: scrollActivity
-		interval: Motion.standard
-	}
-
-	FrameAnimation {
-		running: view.wheeling
-		onTriggered: view.wheelStepFrame(frameTime)
-	}
-
-	FrameAnimation {
-		running: view.coasting
-		onTriggered: view.coastStep(frameTime)
+		onFollowReleased: view.following = false
 	}
 
 	onMovementStarted: {
-		stopWheel()
-		stopCoast()
+		scroller.stopWheel()
+		scroller.stopCoast()
 		following = false
 	}
 	onMovementEnded: {
@@ -1124,9 +876,9 @@ ListView {
 			cancelJumpToEnd()
 			return
 		}
-		stopWheel()
-		stopCoast()
-		updateBottomVisibleSeq()
+		scroller.stopWheel()
+		scroller.stopCoast()
+		updateScrollMetrics()
 	}
 	FrameAnimation {
 		running: view.following && !view.hasNewer && !view.scrollArrived(view.followTarget)

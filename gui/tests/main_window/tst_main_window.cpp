@@ -154,9 +154,17 @@ private:
 			const QString cwdFilter = request.value(u"cwd"_s).toString();
 			const QString creatorFilter = request.value(u"creator"_s).toString();
 			const QString queryFilter = request.value(u"query"_s).toString();
-			QJsonArray array;
-			for(const QJsonObject& info : m_sessions.values() + m_history.values())
+			const int limit = request.value(u"limit"_s).toInt(0);
+			const int offset = std::max(0, request.value(u"offset"_s).toInt(0));
+			const bool excludeLive = request.value(u"exclude_live"_s).toBool(false);
+			QList<QJsonObject> matching;
+			const QList<QJsonObject> source = excludeLive ? m_history.values() : (m_sessions.values() + m_history.values());
+			for(const QJsonObject& info : source)
 			{
+				if(excludeLive && info.value(u"live"_s).toBool(false))
+				{
+					continue;
+				}
 				if(!cwdFilter.isEmpty() && info.value(u"cwd"_s).toString() != cwdFilter)
 				{
 					continue;
@@ -179,9 +187,44 @@ private:
 						continue;
 					}
 				}
-				array.append(info);
+				matching.append(info);
 			}
-			m_fake.respond(request, {{u"sessions"_s, array}});
+			std::ranges::sort(matching, [](const QJsonObject& a, const QJsonObject& b) {
+				const bool aPinned = a.contains(u"pinned_at"_s);
+				const bool bPinned = b.contains(u"pinned_at"_s);
+				if(aPinned != bPinned)
+				{
+					return aPinned;
+				}
+				if(aPinned)
+				{
+					const qint64 ap = a.value(u"pinned_at"_s).toInteger();
+					const qint64 bp = b.value(u"pinned_at"_s).toInteger();
+					if(ap != bp)
+					{
+						return ap > bp;
+					}
+				}
+				const qint64 au = a.value(u"updated_at"_s).toInteger(a.value(u"created_at"_s).toInteger());
+				const qint64 bu = b.value(u"updated_at"_s).toInteger(b.value(u"created_at"_s).toInteger());
+				if(au != bu)
+				{
+					return au > bu;
+				}
+				const qint64 ac = a.value(u"created_at"_s).toInteger();
+				const qint64 bc = b.value(u"created_at"_s).toInteger();
+				if(ac != bc)
+				{
+					return ac > bc;
+				}
+				return a.value(u"id"_s).toString() < b.value(u"id"_s).toString();
+			});
+			QJsonArray array;
+			for(qsizetype i = offset; i < matching.size() && (limit <= 0 || array.size() < limit); ++i)
+			{
+				array.append(matching.at(i));
+			}
+			m_fake.respond(request, {{u"sessions"_s, array}, {u"total"_s, int(matching.size())}});
 		}
 		else if(op == u"get_config"_s || op == u"reload_config"_s)
 		{

@@ -132,7 +132,10 @@ FocusScope {
 			clip: true
 
 			ScrollBar.vertical: ThemedScrollBar {}
-
+			SmoothScroller {
+				parent: scroller
+				target: scroller
+			}
 			Item {
 				id: body
 				width: scroller.width

@@ -881,7 +881,10 @@ FocusScope {
 					clip: true
 
 					ScrollBar.vertical: ThemedScrollBar {}
-
+					SmoothScroller {
+						parent: sectionScroller
+						target: sectionScroller
+					}
 					Loader {
 						id: sectionLoader
 						x: 22
@@ -917,7 +920,10 @@ FocusScope {
 
 					ScrollBar.vertical: ThemedScrollBar {}
 					ScrollBar.horizontal: ThemedScrollBar { orientation: Qt.Horizontal }
-
+					SmoothScroller {
+						parent: jsonScroller
+						target: jsonScroller
+					}
 					Rectangle {
 						id: gutterBox
 						width: Math.max(44, lineNumText.implicitWidth + 20)

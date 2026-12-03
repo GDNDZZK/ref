@@ -681,6 +681,11 @@ Rectangle {
 				}
 
 				ScrollBar.vertical: ThemedScrollBar {}
+				SmoothScroller {
+					parent: todoFlickable
+					target: todoFlickable
+					enabled: sidebar.todoExpanded
+				}
 			}
 		}
 
@@ -807,6 +812,11 @@ Rectangle {
 			}
 
 			ScrollBar.vertical: ThemedScrollBar {}
+			SmoothScroller {
+				parent: running
+				target: running
+				enabled: sidebar.runningExpanded && Workspace.settings.sidebarVisible
+			}
 		}
 
 		Item {
@@ -1077,6 +1087,22 @@ Rectangle {
 					delegate: HistoryRow {}
 
 					ScrollBar.vertical: ThemedScrollBar {}
+					SmoothScroller {
+						id: historyScroller
+						parent: history
+						target: history
+					}
+					Connections {
+						target: Workspace
+						function onHistoryFilterChanged() {
+							historyScroller.stop()
+							history.positionViewAtBeginning()
+						}
+						function onHistorySearchChanged() {
+							historyScroller.stop()
+							history.positionViewAtBeginning()
+						}
+					}
 
 					Text {
 						textFormat: Text.PlainText

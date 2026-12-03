@@ -141,6 +141,8 @@ private slots:
 	void jumpScrollRequestedPositionsTargetSeq();
 	void windowedScrubberTracksVisibleSeqAndFreezesDuringTrim();
 	void windowedScrubberStaysAnchoredWhileJumpInflight();
+	void scrubberIsMonotonicAndConstantSizeWithMixedMessageHeights();
+	void smoothScrollerHorizontalAndBoundsPropagation();
 };
 
 void TestToolBlock::initTestCase()
@@ -948,11 +950,9 @@ void TestToolBlock::windowedScrubberTracksVisibleSeqAndFreezesDuringTrim()
 	QTRY_VERIFY(view->property("following").toBool());
 	QTRY_VERIFY(qAbs(scrollBar->property("displayFraction").toReal() - 1.0) < 0.001);
 	QTRY_VERIFY(!scrollBar->property("frozen").toBool());
-	QTRY_VERIFY(view->property("visibleMsgCount").toDouble() > 0.0);
-	const qreal tailVisCount = view->property("visibleMsgCount").toDouble();
-	QVERIFY(tailVisCount > 0.0);
-	const qreal expectedTailSize = std::clamp(tailVisCount / qreal(TotalMessages), 0.04, 1.0);
-	QVERIFY(std::abs(scrollBar->property("sizeRatio").toReal() - expectedTailSize) < 0.001);
+	const qreal nominalHeight = scrollBar->property("nominalMessageHeight").toReal();
+	const qreal expectedTailSize = std::clamp(std::max(1.0, view->height() / nominalHeight) / qreal(TotalMessages), 0.04, 0.85);
+	QTRY_VERIFY(std::abs(scrollBar->property("sizeRatio").toReal() - expectedTailSize) < 0.001);
 
 	constexpr int AnchorSeq = 20;
 	const int anchorRow = model.firstRowForSeq(AnchorSeq);
@@ -969,13 +969,12 @@ void TestToolBlock::windowedScrubberTracksVisibleSeqAndFreezesDuringTrim()
 	QTRY_VERIFY(!scrollBar->property("frozen").toBool());
 
 	const int bottomSeq = view->property("bottomVisibleSeq").toInt();
-	const qreal intraRatio = view->property("bottomIntraRatio").toReal();
+	const qreal scrollProgress = view->property("scrollProgress").toReal();
 	QVERIFY(bottomSeq > 8 && bottomSeq < TotalMessages);
-	QVERIFY(intraRatio >= 0.0 && intraRatio <= 1.0);
+	QVERIFY(scrollProgress > 0.0 && scrollProgress < 1.0);
 	const qreal preTrimFraction = scrollBar->property("displayFraction").toReal();
 	const qreal preTrimSizeRatio = scrollBar->property("sizeRatio").toReal();
-	const qreal expectedFrac = std::clamp((qreal(bottomSeq - 1) + intraRatio) / qreal(TotalMessages), 0.0, 1.0);
-	QVERIFY(std::abs(preTrimFraction - expectedFrac) < 0.001);
+	QVERIFY(std::abs(preTrimFraction - scrollProgress) < 0.001);
 
 	// Trimming head freezes the scrubber until anchor restoration settles.
 	const QStringList evicted = model.trimToTail(12);
@@ -988,14 +987,14 @@ void TestToolBlock::windowedScrubberTracksVisibleSeqAndFreezesDuringTrim()
 	QTRY_VERIFY(!view->property("trimmingWindow").toBool());
 	QTRY_VERIFY(!scrollBar->property("frozen").toBool());
 	QVERIFY(std::abs(scrollBar->property("displayFraction").toReal() - preTrimFraction) < 0.01);
-	QVERIFY(std::abs(scrollBar->property("sizeRatio").toReal() - preTrimSizeRatio) <= 1.0 / qreal(TotalMessages) + 0.001);
+	QVERIFY(std::abs(scrollBar->property("sizeRatio").toReal() - preTrimSizeRatio) < 0.0001);
 
 	// Clearing the session resets settled scrubber values.
 	view->setProperty("moreBefore", false);
 	view->setProperty("session", QVariant::fromValue<QObject*>(nullptr));
 	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
 	QCOMPARE(view->property("bottomVisibleSeq").toInt(), 0);
-	QCOMPARE(view->property("visibleMsgCount").toDouble(), 0.0);
+	QCOMPARE(view->property("scrollProgress").toReal(), 0.0);
 	QTRY_VERIFY(std::abs(scrollBar->property("displayFraction").toReal()) < 0.001);
 	QTRY_VERIFY(std::abs(scrollBar->property("sizeRatio").toReal() - 1.0) < 0.001);
 }
@@ -1124,6 +1123,197 @@ void TestToolBlock::windowedScrubberStaysAnchoredWhileJumpInflight()
 
 	view->setProperty("session", QVariant::fromValue<QObject*>(nullptr));
 	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
+}
+
+void TestToolBlock::scrubberIsMonotonicAndConstantSizeWithMixedMessageHeights()
+{
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+
+	constexpr int TotalMessages = 30;
+	QList<refgui::proto::Message> messages;
+	messages.reserve(TotalMessages);
+	for(int i = 0; i < TotalMessages; ++i)
+	{
+		const QString id = u"mix_%1"_s.arg(i);
+		if(i % 2 == 0)
+		{
+			messages.append(refgui::test::user(id, u"Short %1"_s.arg(i)));
+		}
+		else
+		{
+			messages.append(refgui::test::assistant(
+				id,
+				{refgui::test::reasoning(u"Thought %1\nLine two\nLine three"_s.arg(i)),
+				 refgui::test::text(u"Body %1.\n\n```cpp\nint a = %1;\nint b = a * 2;\nint c = b + 3;\n```\n\nEnd."_s.arg(i))}));
+		}
+	}
+
+	ConversationModel model;
+	model.reset(messages);
+	StubSession stub(model);
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/ChatView.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	window.show();
+	QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* view = qobject_cast<QQuickItem*>(created.get());
+	QVERIFY(view);
+	view->setParentItem(window.contentItem());
+	view->setWidth(WindowWidth);
+	view->setHeight(WindowHeight);
+	view->setProperty("model", QVariant::fromValue<QObject*>(&model));
+	view->setProperty("session", QVariant::fromValue<QObject*>(&stub));
+
+	QQuickItem* scrollBar = nullptr;
+	for(QQuickItem* child : view->childItems())
+	{
+		if(child->objectName() == u"chatScrollBar"_s)
+		{
+			scrollBar = child;
+			break;
+		}
+	}
+	QVERIFY(scrollBar);
+
+	QTRY_VERIFY(view->property("maxContentY").toReal() > view->property("minContentY").toReal() + 1000.0);
+	const qreal nominalHeight = scrollBar->property("nominalMessageHeight").toReal();
+	const qreal expectedSizeRatio = std::clamp(std::max(1.0, view->height() / nominalHeight) / qreal(TotalMessages), 0.04, 0.85);
+	QTRY_VERIFY(std::abs(scrollBar->property("sizeRatio").toReal() - expectedSizeRatio) < 0.001);
+	const qreal initialThumbHeight = scrollBar->property("thumbHeight").toReal();
+
+	const qreal minY = view->property("minContentY").toReal();
+	const qreal maxY = view->property("maxContentY").toReal();
+	QVERIFY(QMetaObject::invokeMethod(view, "scrollTo", Q_ARG(QVariant, minY), Q_ARG(QVariant, false)));
+	QTRY_VERIFY(std::abs(scrollBar->property("displayFraction").toReal()) < 0.001);
+
+	qreal prevFraction = 0.0;
+	constexpr int Steps = 24;
+	for(int s = 1; s <= Steps; ++s)
+	{
+		const qreal y = minY + (maxY - minY) * (qreal(s) / qreal(Steps));
+		QVERIFY(QMetaObject::invokeMethod(view, "scrollTo", Q_ARG(QVariant, y), Q_ARG(QVariant, false)));
+		QCoreApplication::processEvents();
+		const qreal frac = scrollBar->property("displayFraction").toReal();
+		const qreal ratio = scrollBar->property("sizeRatio").toReal();
+		const qreal thumbH = scrollBar->property("thumbHeight").toReal();
+		QVERIFY(frac >= prevFraction - 0.0001);
+		QVERIFY(std::abs(ratio - expectedSizeRatio) < 0.0001);
+		QVERIFY(std::abs(thumbH - initialThumbHeight) < 0.01);
+		prevFraction = frac;
+	}
+	QTRY_VERIFY(std::abs(scrollBar->property("displayFraction").toReal() - 1.0) < 0.001);
+
+	view->setProperty("session", QVariant::fromValue<QObject*>(nullptr));
+	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
+}
+
+void TestToolBlock::smoothScrollerHorizontalAndBoundsPropagation()
+{
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+
+	const QByteArray qml = R"QML(
+import QtQuick
+import RefGui
+Item {
+	width: 400
+	height: 400
+	Flickable {
+		id: outerFlick
+		objectName: "outerFlick"
+		anchors.fill: parent
+		contentWidth: width
+		contentHeight: 1600
+		boundsBehavior: Flickable.StopAtBounds
+		SmoothScroller {
+			id: outerScroller
+			objectName: "outerScroller"
+			target: outerFlick
+		}
+		Item {
+			y: 200
+			width: 400
+			height: 200
+			Flickable {
+				id: innerFlick
+				objectName: "innerFlick"
+				anchors.fill: parent
+				contentWidth: width
+				contentHeight: 600
+				boundsBehavior: Flickable.StopAtBounds
+				SmoothScroller {
+					id: innerScroller
+					objectName: "innerScroller"
+					target: innerFlick
+					propagateAtBounds: true
+				}
+			}
+		}
+	}
+}
+)QML";
+	QQmlComponent component(&engine);
+	component.setData(qml, QUrl(u"qrc:/qt/qml/RefGui/SmoothScrollerTest.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	QQuickWindow window;
+	window.resize(400, 400);
+	window.show();
+	QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* root = qobject_cast<QQuickItem*>(created.get());
+	QVERIFY(root);
+	root->setParentItem(window.contentItem());
+
+	auto* outerFlick = root->findChild<QQuickItem*>(u"outerFlick"_s);
+	auto* innerFlick = root->findChild<QQuickItem*>(u"innerFlick"_s);
+	auto* outerScroller = root->findChild<QObject*>(u"outerScroller"_s);
+	auto* innerScroller = root->findChild<QObject*>(u"innerScroller"_s);
+	QVERIFY(outerFlick && innerFlick && outerScroller && innerScroller);
+
+	const QMetaObject* scrollerMeta = outerScroller->metaObject();
+	QVERIFY(!scrollerMeta->property(scrollerMeta->indexOfProperty("wheeling")).isWritable());
+	QVERIFY(!scrollerMeta->property(scrollerMeta->indexOfProperty("coasting")).isWritable());
+
+	outerFlick->setProperty("contentY", 200.0);
+	innerFlick->setProperty("contentY", 100.0);
+	const QPointF innerLocal(200.0, 100.0);
+	const QPointF innerGlobal = window.mapToGlobal(innerLocal);
+
+	// Horizontal-only wheel event must be ignored by both vertical SmoothScrollers.
+	QWheelEvent horizEv(innerLocal, innerGlobal, QPoint(), QPoint(120, 0),
+	                    Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+	QCoreApplication::sendEvent(&window, &horizEv);
+	QVERIFY(!innerScroller->property("wheeling").toBool());
+	QVERIFY(!outerScroller->property("wheeling").toBool());
+
+	// Vertical wheel inside innerFlick scrolls innerFlick without moving outerFlick.
+	QWheelEvent innerDown(innerLocal, innerGlobal, QPoint(), QPoint(0, -120),
+	                    Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+	QCoreApplication::sendEvent(&window, &innerDown);
+	QVERIFY(innerScroller->property("wheeling").toBool());
+	QVERIFY(!outerScroller->property("wheeling").toBool());
+	QTRY_VERIFY(!innerScroller->property("wheeling").toBool());
+	QCOMPARE(outerFlick->property("contentY").toReal(), 200.0);
+
+	// At innerFlick's top bound, upward wheel propagates to outerFlick.
+	innerFlick->setProperty("contentY", 0.0);
+	QWheelEvent propagateUp(innerLocal, innerGlobal, QPoint(), QPoint(0, 120),
+	                      Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+	QCoreApplication::sendEvent(&window, &propagateUp);
+	QVERIFY(!innerScroller->property("wheeling").toBool());
+	QVERIFY(outerScroller->property("wheeling").toBool());
+	QTRY_VERIFY(!outerScroller->property("wheeling").toBool());
+	QVERIFY(outerFlick->property("contentY").toReal() < 200.0);
 }
 
 QTEST_MAIN(TestToolBlock)

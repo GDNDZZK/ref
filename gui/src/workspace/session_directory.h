@@ -9,6 +9,7 @@
 #include <QHash>
 #include <QList>
 #include <QObject>
+#include <QSet>
 #include <QTimer>
 #include <optional>
 
@@ -27,7 +28,7 @@ public:
 
 	// How many persisted sessions the sidebar can search.
 	static constexpr int HistoryLimit = 200;
-
+	static constexpr int HistoryPageSize = 50;
 	explicit SessionDirectory(Connection& connection, QObject* parent = nullptr);
 
 	// The live sessions, for the sidebar's running list.
@@ -106,6 +107,7 @@ private:
 	QCoro::Task<> resubscribe();
 	QCoro::Task<> loadLive();
 	QCoro::Task<> loadHistory();
+	QCoro::Task<> loadHistoryPage(int page);
 	QCoro::Task<> loadUnfilteredHistory();
 	bool hasSidebarFilter() const;
 	void setLive(QList<proto::SessionInfo> sessions);
@@ -119,7 +121,6 @@ private:
 	SessionListModel m_choices;
 	QList<proto::SessionInfo> m_liveSessions;
 	QList<proto::SessionInfo> m_persisted; // unfiltered persisted sessions for allSessions() and choices()
-	QList<proto::SessionInfo> m_sidebarPersisted; // sidebar-filtered persisted sessions for history()
 	QHash<QString, proto::SessionInfo> m_knownSessions;
 	QTimer m_historyTimer;
 	QTimer m_historySearchTimer;
@@ -127,8 +128,13 @@ private:
 	QString m_historyCreator;
 	QString m_historyQuery;
 	int m_historyRequest = 0;
+	int m_historyEpoch = 0;
 	int m_unfilteredHistoryRequest = 0;
+	QSet<int> m_loadedHistoryPages;
+	QSet<int> m_loadingHistoryPages;
 	bool m_historyLoaded = false;
+	bool m_historyLoading = false;
+	bool m_historyResetPending = false;
 	bool m_watchAll = false;
 };
 

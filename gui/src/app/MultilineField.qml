@@ -89,6 +89,11 @@ FocusScope {
 			}
 
 			ScrollBar.vertical: ThemedScrollBar {}
+			SmoothScroller {
+				parent: scroller
+				target: scroller
+				propagateAtBounds: true
+			}
 		}
 	}
 

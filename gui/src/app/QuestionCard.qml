@@ -130,7 +130,11 @@ Rectangle {
 		boundsBehavior: Flickable.StopAtBounds
 		clip: true
 		opacity: card.prompt.busy ? card.busyOpacity : 1
-
+		SmoothScroller {
+			parent: choices
+			target: choices
+			propagateAtBounds: true
+		}
 		// Keeps the highlighted row in view when the arrows go beyond the visible rows.
 		function reveal(rowY, rowHeight) {
 			if (rowY < contentY)

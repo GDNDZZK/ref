@@ -311,7 +311,29 @@ private slots:
 		QCOMPARE(result->id, u"ses_1"_s);
 		QCOMPARE(result->title, u"Fix parser"_s);
 	}
-};
 
+	void listHistoryPageSendsOffsetExcludeLiveAndParsesTotal()
+	{
+		FakeBackend backend;
+		backend.onRequest = [&](const QJsonObject& request) {
+			QCOMPARE(request.value(u"op"_s).toString(), u"list_history"_s);
+			QCOMPARE(request.value(u"cwd"_s).toString(), u"/work"_s);
+			QCOMPARE(request.value(u"limit"_s).toInt(), 50);
+			QCOMPARE(request.value(u"offset"_s).toInt(), 100);
+			QCOMPARE(request.value(u"exclude_live"_s).toBool(), true);
+			QCOMPARE(request.value(u"creator"_s).toString(), u"user"_s);
+			QCOMPARE(request.value(u"query"_s).toString(), u"fix"_s);
+			backend.respond(request, {{u"sessions"_s, QJsonArray{sessionInfoJson(u"ses_h"_s, {.title = u"Paged"_s, .live = false})}}, {u"total"_s, 142}});
+		};
+		ServerClient client;
+		QVERIFY(open(client, backend));
+
+		const auto result = await(client.listHistoryPage(u"/work"_s, 50, 100, u"user"_s, u"fix"_s, true)).value();
+		QVERIFY(result);
+		QCOMPARE(result->total, 142);
+		QCOMPARE(result->sessions.size(), 1);
+		QCOMPARE(result->sessions.first().id, u"ses_h"_s);
+	}
+};
 QTEST_GUILESS_MAIN(TestServerClient)
 #include "tst_server_client.moc"

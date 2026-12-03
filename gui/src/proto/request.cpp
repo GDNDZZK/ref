@@ -93,11 +93,19 @@ QJsonObject listSessions()
 	return op(u"list_sessions"_s);
 }
 
-QJsonObject listHistory(const QString& cwd, int limit, const QString& creator, const QString& query)
+QJsonObject listHistory(const QString& cwd, int limit, const QString& creator, const QString& query, int offset, bool excludeLive)
 {
 	QJsonObject json = op(u"list_history"_s);
 	json.insert(u"cwd"_s, cwd);
 	json.insert(u"limit"_s, limit);
+	if(offset > 0)
+	{
+		json.insert(u"offset"_s, offset);
+	}
+	if(excludeLive)
+	{
+		json.insert(u"exclude_live"_s, true);
+	}
 	if(!creator.isEmpty())
 	{
 		json.insert(u"creator"_s, creator);

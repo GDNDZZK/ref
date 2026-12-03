@@ -46,6 +46,8 @@ refgui_add_test(tst_todo_progress LIBS refgui_proto)
 refgui_add_test(tst_command_line LIBS refgui_cli)
 
 refgui_add_test(tst_icon_provider LIBS refgui_icons Qt6::Gui)
+refgui_add_test(tst_mermaid LIBS refgui_mermaid Qt6::Gui Qt6::Quick)
+set_tests_properties(tst_mermaid PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 refgui_add_test(tst_settings LIBS refgui_workspace)
 
@@ -189,6 +191,7 @@ set(tool_block_qml_names
 	OlderPill.qml
 	NewerPill.qml
 	ScrollHandle.qml
+	SmoothScroller.qml
 	Block.qml
 	UserBlock.qml
 	ImageBlock.qml
@@ -263,7 +266,7 @@ refgui_add_test(tst_tool_block
 		${PROJECT_SOURCE_DIR}/src/app/link_colorizer.h
 		${PROJECT_SOURCE_DIR}/src/app/system_fonts.h
 		${PROJECT_SOURCE_DIR}/src/app/tool_info.h
-	LIBS refgui_session refgui_icons Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2
+	LIBS refgui_session refgui_icons refgui_mermaid Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2
 )
 qt_add_qml_module(tst_tool_block
 	URI RefGui

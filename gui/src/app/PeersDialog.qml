@@ -73,11 +73,16 @@ SessionDialog {
 			clip: true
 
 			Flickable {
+				id: outputScroller
 				anchors { fill: parent; margins: 14 }
 				contentWidth: width
 				contentHeight: output.contentHeight
 				boundsBehavior: Flickable.StopAtBounds
-
+				SmoothScroller {
+					parent: outputScroller
+					target: outputScroller
+					propagateAtBounds: true
+				}
 				TextEdit {
 					textFormat: TextEdit.PlainText
 					id: output

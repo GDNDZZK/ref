@@ -142,6 +142,10 @@ Rectangle {
 				}
 			}
 		}
+		SmoothScroller {
+			parent: view
+			target: view
+		}
 	}
 
 	Component {

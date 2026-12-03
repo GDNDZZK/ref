@@ -130,6 +130,7 @@ Item {
 			}
 
 			Flickable {
+				id: previewScroller
 				width: parent.width
 				height: Math.min(previewDiffView.height, section.maxPreviewHeight)
 				contentWidth: width
@@ -138,7 +139,11 @@ Item {
 				interactive: contentHeight > height
 				boundsBehavior: Flickable.StopAtBounds
 				clip: true
-
+				SmoothScroller {
+					parent: previewScroller
+					target: previewScroller
+					propagateAtBounds: true
+				}
 				LineView {
 					id: previewDiffView
 					width: parent.width

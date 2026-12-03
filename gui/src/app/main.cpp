@@ -1,6 +1,7 @@
 // Adapted from an early version of LightBlueCube/qutie
 #include "app/app_translator.h"
 #include "app/chat_image_provider.h"
+#include "app/chat_session.h"
 #include "app/local_only_network.h"
 #include "app/notification_center_type.h"
 #include "app/workspace.h"
@@ -8,6 +9,7 @@
 #include "icons/app_icon.h"
 #include "icons/icon_provider.h"
 #include "notify/notifier.h"
+#include "mermaid/mermaid_image_provider.h"
 #include "workspace/settings.h"
 #include "workspace/state_paths.h"
 
@@ -16,6 +18,7 @@
 #include <QGuiApplication>
 #include <QLocale>
 #include <QQmlApplicationEngine>
+#include <QQmlContext>
 #include <QQuickStyle>
 #include <QScopeGuard>
 #include <QWindow>
@@ -167,17 +170,27 @@ int main(int argc, char* argv[])
 		const auto resetNotifications = qScopeGuard([] { NotificationCenterForeign::instance = nullptr; });
 		connectNotifications(workspace, notifications);
 
-		// Outlives the engine, which asks it for its network access.
+		// Outlives the engine, which asks it for its network access and Mermaid rendering.
 		LocalOnlyNetworkAccessManagerFactory networkFactory;
+		refgui::mermaid::MermaidService mermaidService;
 		QQmlApplicationEngine engine;
 		engine.setNetworkAccessManagerFactory(&networkFactory);
 		QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed, &app, [] { QCoreApplication::exit(EXIT_FAILURE); }, Qt::QueuedConnection);
 
 		engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+		engine.addImageProvider(u"mermaid"_s, new refgui::mermaid::MermaidImageProvider(&mermaidService));
+		engine.rootContext()->setContextProperty(u"Mermaid"_s, &mermaidService);
 		auto* chatImages = new ChatImageProvider([&workspace](const QString& sessionId) { return workspace.session(sessionId); });
 		engine.addImageProvider(u"chatimage"_s, chatImages);
 		QObject::connect(&workspace, &Workspace::sessionMessagesEvicted, chatImages->cacheHost(),
 		                 [chatImages](const QString& sessionId, const QStringList& ids) { chatImages->evictMessages(sessionId, ids); });
+		QObject::connect(&workspace, &Workspace::sessionDropped, chatImages->cacheHost(),
+		                 [chatImages](ChatSession* session) {
+			                 if(session != nullptr)
+			                 {
+				                 chatImages->evictSession(session->sessionId());
+			                 }
+		                 });
 		QObject::connect(&workspace, &Workspace::clearImageCacheRequested, chatImages->cacheHost(),
 		                 [chatImages] { chatImages->clearAll(); });
 		QObject::connect(workspace.settings(), &refgui::workspace::Settings::languageChanged, &app, [&] {

@@ -85,6 +85,7 @@ private slots:
 	void liveOrderSortsRunningSessionsAndPlacesNewSessionsFirst();
 	void historyFiltersCwdResolvesLiveCreatorsDebouncesAndDropsStale();
 	void pinnedSessionsSortFirstByPinnedAtAndExposePinnedRoles();
+	void pagedHistoryModelRequestsPagesAndDropsStale();
 };
 
 void TstSessionList::sortsLiveByCreationAndHistoryByUpdate()
@@ -662,7 +663,18 @@ void TstSessionList::historyFiltersCwdResolvesLiveCreatorsDebouncesAndDropsStale
 				return;
 			}
 			QJsonObject histChild = sessionInfoJson(u"ses_hist_child"_s, {.title = u"Child task"_s, .cwd = u"/work/a"_s, .createdAt = 5, .live = false, .parent = u"ses_live_parent"_s});
-			fake.respond(request, {{u"sessions"_s, QJsonArray{histChild}}});
+			const QString reqCwd = request.value(u"cwd"_s).toString();
+			const QString reqCreator = request.value(u"creator"_s).toString();
+			const QString reqQuery = request.value(u"query"_s).toString();
+			QJsonArray sessions;
+			const bool matchesCwd = reqCwd.isEmpty() || reqCwd == u"/work/a"_s;
+			const bool matchesCreator = reqCreator.isEmpty() || reqCreator == u"ses_live_parent"_s;
+			const bool matchesQuery = reqQuery.isEmpty() || u"Child task ses_hist_child /work/a"_s.contains(reqQuery, Qt::CaseInsensitive);
+			if(matchesCwd && matchesCreator && matchesQuery)
+			{
+				sessions.append(histChild);
+			}
+			fake.respond(request, {{u"sessions"_s, sessions}, {u"total"_s, int(sessions.size())}});
 		}
 	};
 	workspace::Connection connection(Backend::Source(Backend::Mode::Remote{{fake.url(), u"token"_s}}), u"/work/a"_s);
@@ -679,11 +691,12 @@ void TstSessionList::historyFiltersCwdResolvesLiveCreatorsDebouncesAndDropsStale
 	const QJsonObject staleRequest = heldHistoryRequests.takeFirst();
 	holdHistory = false;
 	directory.setHistoryFilter(u"/work/a"_s, SessionListModel::CreatorFilter::UserCreated, {}, true);
-	QTRY_COMPARE(historyRequests.size(), 3);
+	QTRY_COMPARE(historyRequests.size(), 4);
 	QCOMPARE(historyRequests.last().value(u"cwd"_s).toString(), u"/work/a"_s);
 	QCOMPARE(historyRequests.last().value(u"creator"_s).toString(), u"user"_s);
 	QCOMPARE(historyRequests.last().value(u"query"_s).toString(), u"old"_s);
 
+	QTRY_COMPARE(directory.history().count(), 0);
 	// Responding to the stale request afterwards must not overwrite the newer empty/user-created result.
 	QJsonObject staleChild = sessionInfoJson(u"ses_stale"_s, {.title = u"Stale"_s, .cwd = u"/work/a"_s, .createdAt = 1, .live = false});
 	fake.respond(staleRequest, {{u"sessions"_s, QJsonArray{staleChild}}});
@@ -723,6 +736,158 @@ void TstSessionList::pinnedSessionsSortFirstByPinnedAtAndExposePinnedRoles()
 	history.setSessions({hOldPinned, hNewPinned, hNewestUnpinned});
 	QCOMPARE(ids(history), (QStringList{u"h_new_pinned"_s, u"h_old_pinned"_s, u"h_unpinned"_s}));
 	QCOMPARE(history.pinnedCount(), 2);
+}
+
+void TstSessionList::pagedHistoryModelRequestsPagesAndDropsStale()
+{
+	SessionListModel paged;
+	QSignalSpy pageSpy(&paged, &SessionListModel::pageNeeded);
+	paged.resetPaged(120, 50);
+	QCOMPARE(paged.count(), 120);
+	QCOMPARE(paged.index(55).data(SessionListModel::IsLoadedRole).toBool(), false);
+	QCOMPARE(paged.index(55).data(SessionListModel::DisplayTitleRole).toString(), QString());
+	// data() must not emit pageNeeded synchronously; repeated probes on the same page deduplicate.
+	QCOMPARE(pageSpy.count(), 0);
+	QVERIFY(!paged.index(60).data(SessionListModel::IsLoadedRole).toBool());
+	QCoreApplication::processEvents();
+	QCOMPARE(pageSpy.count(), 1);
+	QCOMPARE(pageSpy.first().first().toInt(), 1);
+
+	QList<proto::SessionInfo> page1;
+	for(int i = 0; i < 50; ++i)
+	{
+		page1.append(stored(u"h_%1"_s.arg(50 + i), 1000 - (50 + i)));
+	}
+	paged.setPage(1, page1, 120);
+	QVERIFY(paged.index(55).data(SessionListModel::IsLoadedRole).toBool());
+	QCOMPARE(paged.index(55).data(SessionListModel::SessionIdRole).toString(), u"h_55"_s);
+
+	proto::SessionInfo updated = page1.at(5);
+	updated.title = u"Renamed 55"_s;
+	QVERIFY(paged.updatePagedSession(updated));
+	QCOMPARE(paged.index(55).data(SessionListModel::DisplayTitleRole).toString(), u"Renamed 55"_s);
+	QVERIFY(paged.removePagedSession(u"h_55"_s));
+	QCOMPARE(paged.count(), 119);
+	QCOMPARE(paged.indexOf(u"h_55"_s), -1);
+
+	// In paged mode, updatePagedSession updates in-place without local filtering/rebuild even when fully loaded,
+	// and refreshPaged updates page 0 without modelReset while turning later pages back to placeholders.
+	SessionListModel fullPaged;
+	QSignalSpy fullResetSpy(&fullPaged, &QAbstractItemModel::modelReset);
+	QSignalSpy fullInvalidatedSpy(&fullPaged, &SessionListModel::pageInvalidated);
+	fullPaged.resetPaged(3, 2);
+	fullPaged.setFilter(u"match"_s);
+	fullPaged.setPage(0, {stored(u"p_0"_s, 30), stored(u"p_1"_s, 20)}, 3);
+	fullPaged.setPage(1, {stored(u"p_2"_s, 10)}, 3);
+	QCOMPARE(fullResetSpy.count(), 1);
+	proto::SessionInfo p0Updated = stored(u"p_0"_s, 30);
+	p0Updated.title = u"Updated title"_s;
+	QVERIFY(fullPaged.updatePagedSession(p0Updated));
+	QCOMPARE(fullPaged.count(), 3);
+	QCOMPARE(fullPaged.index(0).data(SessionListModel::DisplayTitleRole).toString(), u"Updated title"_s);
+	fullPaged.refreshPaged({stored(u"p_new"_s, 40), stored(u"p_0"_s, 30)}, 4);
+	QCOMPARE(fullResetSpy.count(), 1);
+	QCOMPARE(fullPaged.count(), 4);
+	QCOMPARE(fullPaged.index(0).data(SessionListModel::SessionIdRole).toString(), u"p_new"_s);
+	QVERIFY(!fullPaged.index(2).data(SessionListModel::IsLoadedRole).toBool());
+	QVERIFY(fullPaged.removePagedSession(u"p_new"_s));
+	QCOMPARE(fullPaged.count(), 3);
+	QVERIFY(fullInvalidatedSpy.count() >= 1);
+	QCOMPARE(fullInvalidatedSpy.first().first().toInt(), 0);
+
+	// SessionDirectory requests page 0 with exclude_live: true, limit: 50, and loads page 1 on demand.
+	FakeBackend fake;
+	QList<QJsonObject> historyRequests;
+	QList<QJsonObject> heldPageRequests;
+	bool holdPageOne = false;
+	QJsonArray allHistory;
+	for(int i = 0; i < 65; ++i)
+	{
+		allHistory.append(infoJson(u"item_%1"_s.arg(i), 500 - i, false));
+	}
+	fake.onRequest = [&](const QJsonObject& request) {
+		const QString op = request.value(u"op"_s).toString();
+		if(op == u"list_sessions"_s)
+		{
+			fake.respond(request, {{u"sessions"_s, QJsonArray{infoJson(u"live_0"_s, 999, true)}}});
+		}
+		else if(op == u"list_history"_s)
+		{
+			historyRequests.append(request);
+			const int offset = request.value(u"offset"_s).toInt(0);
+			const int limit = request.value(u"limit"_s).toInt(50);
+			if(holdPageOne && offset > 0)
+			{
+				heldPageRequests.append(request);
+				return;
+			}
+			const QString query = request.value(u"query"_s).toString();
+			QJsonArray slice;
+			int total = 0;
+			for(const QJsonValue& v : allHistory)
+			{
+				const QJsonObject obj = v.toObject();
+				if(!query.isEmpty() && !obj.value(u"id"_s).toString().contains(query))
+				{
+					continue;
+				}
+				if(total >= offset && slice.size() < limit)
+				{
+					slice.append(obj);
+				}
+				++total;
+			}
+			// Simulate an old server ignoring exclude_live on page 0 only by prepending a live session if query == "old_server".
+			if(offset == 0 && query == u"old_server"_s)
+			{
+				QJsonArray mixed;
+				mixed.append(infoJson(u"live_0"_s, 999, true));
+				mixed.append(infoJson(u"item_0"_s, 500, false));
+				fake.respond(request, {{u"sessions"_s, mixed}, {u"total"_s, 2}});
+				return;
+			}
+			fake.respond(request, {{u"sessions"_s, slice}, {u"total"_s, total}});
+		}
+	};
+	workspace::Connection connection(Backend::Source(Backend::Mode::Remote{{fake.url(), u"token"_s}}), u"/work"_s);
+	Backend& backend = connection.backend();
+	SessionDirectory directory(connection);
+	backend.start();
+	QTRY_COMPARE(directory.history().count(), 65);
+	QCOMPARE(historyRequests.first().value(u"limit"_s).toInt(), 50);
+	QCOMPARE(historyRequests.first().value(u"exclude_live"_s).toBool(), true);
+	QVERIFY(directory.history().index(0).data(SessionListModel::IsLoadedRole).toBool());
+	QVERIFY(!directory.history().index(55).data(SessionListModel::IsLoadedRole).toBool());
+	QTRY_COMPARE(directory.choices().count(), 66);
+
+	// Normal refresh preserves row 0..49 updates via refreshPaged without modelReset.
+	QSignalSpy historyResetSpy(&directory.history(), &QAbstractItemModel::modelReset);
+	QSignalSpy historyUpdatedSpy(&directory, &SessionDirectory::historyUpdated);
+	const qsizetype requestsBeforeRefresh = historyRequests.size();
+	directory.refreshHistory(true);
+	QTRY_VERIFY(historyRequests.size() >= requestsBeforeRefresh + 2);
+	QTRY_VERIFY(historyUpdatedSpy.count() >= 1);
+	QCOMPARE(historyResetSpy.count(), 0);
+	// Trigger page 1 load while held, then switch filter so the stale page 1 response is dropped.
+	holdPageOne = true;
+	QVERIFY(!directory.history().index(55).data(SessionListModel::IsLoadedRole).toBool());
+	QTRY_COMPARE(heldPageRequests.size(), 1);
+	QCOMPARE(heldPageRequests.first().value(u"offset"_s).toInt(), 50);
+	const QJsonObject stalePageReq = heldPageRequests.takeFirst();
+	holdPageOne = false;
+	directory.setHistoryQuery(u"item_1"_s);
+	QTRY_COMPARE(directory.history().count(), 11); // item_1, item_10..item_19
+	fake.respond(stalePageReq, {{u"sessions"_s, QJsonArray{infoJson(u"item_50"_s, 1, false)}}, {u"total"_s, 65}});
+	QTest::qWait(40);
+	QCOMPARE(directory.history().count(), 11);
+	QCOMPARE(directory.history().index(0).data(SessionListModel::SessionIdRole).toString(), u"item_1"_s);
+	QCOMPARE(directory.choices().count(), 66);
+
+	// Old server returning a live session despite exclude_live=true is filtered out without crashing.
+	directory.setHistoryQuery(u"old_server"_s);
+	QTRY_COMPARE(historyRequests.last().value(u"query"_s).toString(), u"old_server"_s);
+	QTRY_COMPARE(directory.history().count(), 1);
+	QCOMPARE(ids(directory.history()), (QStringList{u"item_0"_s}));
 }
 QTEST_MAIN(TstSessionList)
 #include "tst_session_list.moc"

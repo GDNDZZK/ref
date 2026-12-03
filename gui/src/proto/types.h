@@ -111,6 +111,11 @@ struct SessionInfo
 	bool isPinned() const { return pinnedAt.has_value(); }
 };
 
+struct HistoryPage
+{
+	QList<SessionInfo> sessions;
+	int total = 0;
+};
 // Image bytes are left out of messages: `data` is empty and `id` names the image for GetImage.
 struct ImageData
 {

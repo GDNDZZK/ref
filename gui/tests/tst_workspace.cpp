@@ -9,6 +9,7 @@
 #include <QTemporaryDir>
 #include <QtTest>
 
+#include <algorithm>
 #include <functional>
 #include <optional>
 #include <utility>
@@ -302,9 +303,15 @@ public:
 			const QString creatorFilter = request.value(u"creator"_s).toString();
 			const QString queryFilter = request.value(u"query"_s).toString();
 			const int limit = request.value(u"limit"_s).toInt(0);
+			const int offset = std::max(0, request.value(u"offset"_s).toInt(0));
+			const bool excludeLive = request.value(u"exclude_live"_s).toBool(false);
 			QList<QJsonObject> matching;
 			for(const QJsonObject& info : m_sessions)
 			{
+				if(excludeLive && info.value(u"live"_s).toBool(true))
+				{
+					continue;
+				}
 				if(!cwdFilter.isEmpty() && info.value(u"cwd"_s).toString() != cwdFilter)
 				{
 					continue;
@@ -330,14 +337,41 @@ public:
 				matching.append(info);
 			}
 			std::ranges::sort(matching, [](const QJsonObject& a, const QJsonObject& b) {
-				return a.value(u"created_at"_s).toInteger() > b.value(u"created_at"_s).toInteger();
+				const bool aPinned = a.contains(u"pinned_at"_s);
+				const bool bPinned = b.contains(u"pinned_at"_s);
+				if(aPinned != bPinned)
+				{
+					return aPinned;
+				}
+				if(aPinned)
+				{
+					const qint64 ap = a.value(u"pinned_at"_s).toInteger();
+					const qint64 bp = b.value(u"pinned_at"_s).toInteger();
+					if(ap != bp)
+					{
+						return ap > bp;
+					}
+				}
+				const qint64 au = a.value(u"updated_at"_s).toInteger(a.value(u"created_at"_s).toInteger());
+				const qint64 bu = b.value(u"updated_at"_s).toInteger(b.value(u"created_at"_s).toInteger());
+				if(au != bu)
+				{
+					return au > bu;
+				}
+				const qint64 ac = a.value(u"created_at"_s).toInteger();
+				const qint64 bc = b.value(u"created_at"_s).toInteger();
+				if(ac != bc)
+				{
+					return ac > bc;
+				}
+				return a.value(u"id"_s).toString() < b.value(u"id"_s).toString();
 			});
 			QJsonArray array;
-			for(qsizetype i = 0; i < matching.size() && (limit <= 0 || i < limit); ++i)
+			for(qsizetype i = offset; i < matching.size() && (limit <= 0 || array.size() < limit); ++i)
 			{
 				array.append(matching.at(i));
 			}
-			m_fake.respond(request, {{u"sessions"_s, array}});
+			m_fake.respond(request, {{u"sessions"_s, array}, {u"total"_s, int(matching.size())}});
 		}
 		else if(op == u"list_sessions"_s || op == u"watch_all"_s)
 		{
@@ -882,7 +916,7 @@ void TestWorkspace::firstConnectionAsksForTheListsBeforeAttaching()
 	{
 		ops.append(request.value(u"op"_s).toString());
 	}
-	const QStringList expected{u"hello"_s, u"list_sessions"_s, u"list_history"_s, u"get_config"_s, u"mcp_status"_s, u"list_groups"_s, u"attach"_s};
+	const QStringList expected{u"hello"_s, u"list_sessions"_s, u"list_history"_s, u"list_history"_s, u"get_config"_s, u"mcp_status"_s, u"list_groups"_s, u"attach"_s};
 	QCOMPARE(ops.mid(0, expected.size()), expected);
 }
 
@@ -2197,7 +2231,7 @@ void TestWorkspace::historyFiltersPersistAndCreatorFilterIsEphemeralAndAllImages
 	});
 	QTRY_COMPARE(f.workspace->historyLoaded(), true);
 	QTRY_COMPARE(f.workspace->history()->rowCount(), 2);
-	QCOMPARE(f.workspace->sessionChoices()->rowCount(), 4);
+	QTRY_COMPARE(f.workspace->sessionChoices()->rowCount(), 4);
 
 	// allImages collects both image block and tool block images in display order.
 	const QVariantList imgs = f.workspace->current()->allImages();

@@ -41,7 +41,11 @@ Rectangle {
 		model: strip.model
 		interactive: contentHeight > height
 		boundsBehavior: Flickable.StopAtBounds
-
+		SmoothScroller {
+			parent: list
+			target: list
+			propagateAtBounds: true
+		}
 		delegate: QueueRow {
 			rowHeight: strip.queueRowHeight
 			rowPadding: strip.rowPadding

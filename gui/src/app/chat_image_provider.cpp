@@ -80,6 +80,34 @@ public:
 		pruneStaleKeys();
 	}
 
+	void evictSession(const QString& sessionId)
+	{
+		const QString prefix = sessionId + u'/';
+		for(auto it = m_keysByMsg.begin(); it != m_keysByMsg.end();)
+		{
+			if(it.key().startsWith(prefix))
+			{
+				for(const QString& key : it.value())
+				{
+					m_cache.remove(key);
+				}
+				it = m_keysByMsg.erase(it);
+			}
+			else
+			{
+				++it;
+			}
+		}
+		const QStringList cachedKeys = m_cache.keys();
+		for(const QString& key : cachedKeys)
+		{
+			if(key.startsWith(prefix))
+			{
+				m_cache.remove(key);
+			}
+		}
+	}
+
 	void clearAll()
 	{
 		m_cache.clear();
@@ -113,6 +141,11 @@ private:
 		if(!result)
 		{
 			emit fetched(key, {}, result.error());
+			co_return;
+		}
+		if(m_lookup(sessionId) == nullptr)
+		{
+			emit fetched(key, {}, u"no such session"_s);
 			co_return;
 		}
 		m_cache.insert(key, new QByteArray(*result), static_cast<int>(result->size()));
@@ -221,6 +254,11 @@ QObject* ChatImageProvider::cacheHost() const
 void ChatImageProvider::evictMessages(const QString& sessionId, const QStringList& messageIds)
 {
 	m_host->evictMessages(sessionId, messageIds);
+}
+
+void ChatImageProvider::evictSession(const QString& sessionId)
+{
+	m_host->evictSession(sessionId);
 }
 
 void ChatImageProvider::clearAll()

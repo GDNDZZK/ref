@@ -37,6 +37,7 @@ Parsed<HelloResult> parseHelloResult(const QJsonObject& result);               /
 Parsed<SessionInfo> parseSessionResult(const QJsonObject& result);             // create_session, set_*
 Parsed<SessionSnapshot> parseAttachResult(const QJsonObject& result);          // attach
 Parsed<QList<SessionInfo>> parseSessionsResult(const QJsonObject& result);     // list_sessions, list_history, watch_all
+Parsed<HistoryPage> parseHistoryResult(const QJsonObject& result);            // list_history (paged)
 Parsed<PromptResult> parsePromptResult(const QJsonObject& result);             // prompt
 Parsed<MessagesPage> parseMessagesResult(const QJsonObject& result);           // messages
 Parsed<ImageData> parseImageResult(const QJsonObject& result);                 // get_image

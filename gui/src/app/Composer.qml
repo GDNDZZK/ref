@@ -197,6 +197,7 @@ Item {
 		}
 
 		Basic.ScrollView {
+			id: inputScroll
 			anchors {
 				left: parent.left
 				right: parent.right
@@ -532,6 +533,10 @@ Item {
 			}
 		}
 
+		SmoothScroller {
+			target: inputScroll.contentItem as Flickable
+			propagateAtBounds: true
+		}
 		ComposerTags {
 			id: tags
 			model: composer.model

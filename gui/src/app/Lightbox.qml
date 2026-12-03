@@ -30,10 +30,12 @@ Item {
 	readonly property bool shown: image !== null
 	readonly property bool hasMultiple: images.length > 1
 	readonly property string counterText: hasMultiple && currentIndex >= 0 ? (currentIndex + 1) + " / " + images.length : ""
+	readonly property bool isExternalSource: Boolean(image && image.sourceUrl)
 	readonly property string captionText: {
 		if (!image)
 			return ""
-		const parts = [counterText, image.name ?? "", ToolInfo.sizeText(image.size ?? 0)].filter(part => part !== "")
+		const sizeLabel = (image.size ?? 0) > 0 ? ToolInfo.sizeText(image.size) : ""
+		const parts = [counterText, image.name ?? "", sizeLabel].filter(part => part !== "")
 		return parts.join(" \u00b7 ")
 	}
 
@@ -67,7 +69,9 @@ Item {
 		const items = (list && list.length > 0) ? list : (picture ? [picture] : [])
 		let idx = -1
 		if (picture) {
-			idx = items.findIndex(item => item.id === picture.id)
+			idx = picture.sourceUrl
+				? items.findIndex(item => item.sourceUrl === picture.sourceUrl)
+				: items.findIndex(item => item.id === picture.id)
 			if (idx < 0) {
 				images = [picture]
 				idx = 0
@@ -232,13 +236,15 @@ Item {
 			Image {
 				id: picture
 				anchors.centerIn: parent
-				width: Math.min(viewport.width, implicitWidth / Screen.devicePixelRatio)
-				height: Math.min(viewport.height, implicitHeight / Screen.devicePixelRatio)
+				width: Math.min(viewport.width, lightbox.isExternalSource ? implicitWidth : implicitWidth / Screen.devicePixelRatio)
+				height: Math.min(viewport.height, lightbox.isExternalSource ? implicitHeight : implicitHeight / Screen.devicePixelRatio)
 				scale: lightbox.zoom
 				asynchronous: true
 				fillMode: Image.PreserveAspectFit
 				smooth: lightbox.zoom !== 1.0
-				source: lightbox.image && lightbox.image.id ? "image://chatimage/" + lightbox.sessionId + "/" + lightbox.image.id : ""
+				source: lightbox.image && lightbox.image.sourceUrl
+					? lightbox.image.sourceUrl
+					: (lightbox.image && lightbox.image.id ? "image://chatimage/" + lightbox.sessionId + "/" + lightbox.image.id : "")
 				cache: false
 			}
 

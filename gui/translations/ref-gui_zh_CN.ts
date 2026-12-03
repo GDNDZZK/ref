@@ -254,19 +254,36 @@
 <context>
     <name>CodeBlock</name>
     <message>
-        <location filename="../src/app/CodeBlock.qml" line="42"/>
+        <location filename="../src/app/CodeBlock.qml" line="78"/>
         <source>text</source>
         <translation>文本</translation>
     </message>
     <message>
-        <location filename="../src/app/CodeBlock.qml" line="52"/>
+        <location filename="../src/app/CodeBlock.qml" line="91"/>
+        <source>Diagram</source>
+        <translation>图表</translation>
+    </message>
+    <message>
+        <location filename="../src/app/CodeBlock.qml" line="91"/>
+        <source>Source</source>
+        <translation>源码</translation>
+    </message>
+    <message>
+        <location filename="../src/app/CodeBlock.qml" line="97"/>
         <source>Copied</source>
         <translation>已复制</translation>
     </message>
     <message>
-        <location filename="../src/app/CodeBlock.qml" line="52"/>
+        <location filename="../src/app/CodeBlock.qml" line="97"/>
         <source>Copy</source>
         <translation>复制</translation>
+    </message>
+    <message>
+        <location filename="../src/app/CodeBlock.qml" line="134"/>
+        <location filename="../src/app/CodeBlock.qml" line="195"/>
+        <location filename="../src/app/CodeBlock.qml" line="197"/>
+        <source>Failed to render diagram</source>
+        <translation>图表渲染失败</translation>
     </message>
 </context>
 <context>

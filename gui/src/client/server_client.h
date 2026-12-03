@@ -76,6 +76,12 @@ public:
 	QCoro::Task<Result<QList<proto::SessionInfo>>> listSessions();
 	// Persisted sessions, newest first; of every directory when `cwd` is empty.
 	QCoro::Task<Result<QList<proto::SessionInfo>>> listHistory(QString cwd, int limit, QString creator = {}, QString query = {});
+	QCoro::Task<Result<proto::HistoryPage>> listHistoryPage(QString cwd,
+	                                                        int limit,
+	                                                        int offset = 0,
+	                                                        QString creator = {},
+	                                                        QString query = {},
+	                                                        bool excludeLive = false);
 	// Subscribes to the events of every live session (split view). Answers with the live sessions.
 	QCoro::Task<Result<QList<proto::SessionInfo>>> watchAll(bool enabled);
 	QCoro::Task<Result<proto::PromptResult>> prompt(QString sessionId, QString text, QList<proto::ImageData> images = {});

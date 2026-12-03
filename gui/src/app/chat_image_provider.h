@@ -24,6 +24,7 @@ public:
 	QQuickImageResponse* requestImageResponse(const QString& id, const QSize& requestedSize) override;
 	QObject* cacheHost() const;
 	void evictMessages(const QString& sessionId, const QStringList& messageIds);
+	void evictSession(const QString& sessionId);
 	void clearAll();
 
 private:

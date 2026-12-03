@@ -1,0 +1,92 @@
+#pragma once
+
+#include "mermaid/mermaid_renderer.h"
+
+#include <QByteArray>
+#include <QCache>
+#include <QObject>
+#include <QPointer>
+#include <QQuickAsyncImageProvider>
+#include <QSet>
+#include <QSizeF>
+#include <QString>
+#include <QVariantMap>
+
+#include <mutex>
+#include <optional>
+
+namespace refgui::mermaid
+{
+
+// Owns the MermaidRenderer, bounded SVG/error caches, and pending diagram specs.
+// Exposed to QML as `Mermaid` and queried by MermaidImageProvider.
+// Must outlive the QQmlApplicationEngine that owns MermaidImageProvider.
+class MermaidService : public QObject
+{
+	Q_OBJECT
+	Q_PROPERTY(bool available READ isAvailable CONSTANT)
+
+public:
+	static constexpr int MaxCachedDiagrams = 64;
+	static constexpr int MaxPendingSpecs = 256;
+	static constexpr qsizetype KeyHexLength = 32;
+
+	struct CachedEntry
+	{
+		bool ok = false;
+		QByteArray svg;
+		QSizeF logicalSize;
+		QString error;
+	};
+
+	struct DiagramSpec
+	{
+		QString source;
+		MermaidTheme theme;
+	};
+
+	explicit MermaidService(QObject* parent = nullptr);
+	~MermaidService() override;
+
+	bool isAvailable() const;
+	qreal devicePixelRatio() const;
+	MermaidRenderer& renderer();
+
+	Q_INVOKABLE QString urlFor(const QString& source, const QVariantMap& themeColors);
+	Q_INVOKABLE QString errorFor(const QString& url) const;
+
+	std::optional<CachedEntry> lookupCached(const QString& key) const;
+	void requestRender(const QString& key);
+
+signals:
+	void diagramFailed(const QString& url, const QString& error);
+	void diagramFinished(const QString& key, bool ok, const QByteArray& svg, const QSizeF& logicalSize, const QString& error);
+
+private:
+	void completeRender(const QString& key, MermaidRenderResult result);
+
+	MermaidRenderer m_renderer;
+	qreal m_devicePixelRatio = 1.0;
+
+	mutable std::mutex m_mutex;
+	mutable QCache<QString, CachedEntry> m_cache;
+	QCache<QString, DiagramSpec> m_specs;
+	mutable QCache<QString, QString> m_errors;
+	QSet<QString> m_inFlight;
+};
+
+// Serves "image://mermaid/<hash>" asynchronously via MermaidService.
+class MermaidImageProvider : public QQuickAsyncImageProvider
+{
+public:
+	explicit MermaidImageProvider(MermaidService* service);
+	~MermaidImageProvider() override;
+
+	QQuickImageResponse* requestImageResponse(const QString& id, const QSize& requestedSize) override;
+
+private:
+	QPointer<MermaidService> m_service;
+	qreal m_devicePixelRatio = 1.0;
+};
+
+} // namespace refgui::mermaid

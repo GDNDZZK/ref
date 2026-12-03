@@ -106,7 +106,11 @@ Item {
 		boundsBehavior: Flickable.StopAtBounds
 
 		ScrollBar.vertical: ThemedScrollBar { visible: !grid.zoomed }
-
+		SmoothScroller {
+			parent: flick
+			target: flick
+			enabled: !grid.zoomed
+		}
 		Connections {
 			target: Workspace
 			function onZoomedChanged() {

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <utility>
 
 using namespace std::chrono_literals;
 
@@ -44,10 +45,7 @@ SessionDirectory::SessionDirectory(Connection& connection, QObject* parent)
 	m_historyTimer.setInterval(HistoryDelay);
 	connect(&m_historyTimer, &QTimer::timeout, this, [this] {
 		loadHistory();
-		if(hasSidebarFilter())
-		{
-			loadUnfilteredHistory();
-		}
+		loadUnfilteredHistory();
 	});
 	m_historySearchTimer.setSingleShot(true);
 	m_historySearchTimer.setInterval(HistorySearchDelay);
@@ -56,16 +54,15 @@ SessionDirectory::SessionDirectory(Connection& connection, QObject* parent)
 	connect(&connection, &Connection::connected, this, [this] {
 		loadLive();
 		loadHistory();
-		if(hasSidebarFilter())
-		{
-			loadUnfilteredHistory();
-		}
+		loadUnfilteredHistory();
 		if(m_watchAll)
 		{
 			resubscribe();
 		}
 	});
 	connect(&m_backend.client(), &client::ServerClient::frameReceived, this, &SessionDirectory::onFrame);
+	connect(&m_history, &SessionListModel::pageNeeded, this, &SessionDirectory::loadHistoryPage);
+	connect(&m_history, &SessionListModel::pageInvalidated, this, [this](int page) { m_loadedHistoryPages.remove(page); });
 }
 
 bool SessionDirectory::hasSidebarFilter() const
@@ -83,6 +80,12 @@ void SessionDirectory::setHistoryFilter(const QString& cwd, SessionListModel::Cr
 	}
 	m_historyCwd = cwd;
 	m_historyCreator = creator;
+	++m_historyRequest;
+	++m_historyEpoch;
+	m_historyLoading = false;
+	m_historyResetPending = true;
+	m_loadedHistoryPages.clear();
+	m_loadingHistoryPages.clear();
 	if(refreshNow)
 	{
 		m_historySearchTimer.stop();
@@ -99,6 +102,12 @@ void SessionDirectory::setHistoryQuery(const QString& query)
 		return;
 	}
 	m_historyQuery = trimmed;
+	++m_historyRequest;
+	++m_historyEpoch;
+	m_historyLoading = false;
+	m_historyResetPending = true;
+	m_loadedHistoryPages.clear();
+	m_loadingHistoryPages.clear();
 	m_historySearchTimer.start();
 }
 
@@ -109,10 +118,7 @@ void SessionDirectory::refreshHistory(bool immediate)
 		m_historyTimer.stop();
 		m_historySearchTimer.stop();
 		loadHistory();
-		if(hasSidebarFilter())
-		{
-			loadUnfilteredHistory();
-		}
+		loadUnfilteredHistory();
 		return;
 	}
 	m_historyTimer.start();
@@ -169,11 +175,11 @@ void SessionDirectory::setLiveOrder(const QStringList& ids)
 void SessionDirectory::forgetPersisted(const QString& sessionId)
 {
 	m_persisted.removeIf([&sessionId](const proto::SessionInfo& info) { return info.id == sessionId; });
-	m_sidebarPersisted.removeIf([&sessionId](const proto::SessionInfo& info) { return info.id == sessionId; });
 	if(!m_live.contains(sessionId))
 	{
 		m_knownSessions.remove(sessionId);
 	}
+	m_history.removePagedSession(sessionId);
 	applyHistory();
 }
 
@@ -182,14 +188,18 @@ void SessionDirectory::reset()
 	m_historyTimer.stop();
 	m_historySearchTimer.stop();
 	++m_historyRequest;
+	++m_historyEpoch;
+	m_historyLoading = false;
+	m_historyResetPending = false;
 	++m_unfilteredHistoryRequest;
+	m_loadedHistoryPages.clear();
+	m_loadingHistoryPages.clear();
 	m_liveSessions.clear();
 	m_persisted.clear();
-	m_sidebarPersisted.clear();
 	m_knownSessions.clear();
 	m_watchAll = false;
 	m_live.setSessions({});
-	m_history.setSessions({});
+	m_history.resetPaged(0, HistoryPageSize);
 	m_choices.setSessions({});
 	m_live.setKnownSessions({});
 	m_history.setKnownSessions({});
@@ -366,30 +376,47 @@ QCoro::Task<> SessionDirectory::loadHistory()
 	}
 	const QPointer<SessionDirectory> self(this);
 	const int request = ++m_historyRequest;
-	const bool filtered = hasSidebarFilter();
-	const auto sessions = co_await m_backend.client().listHistory(m_historyCwd, HistoryLimit, m_historyCreator, m_historyQuery);
-	if(!self || request != m_historyRequest)
+	const int epoch = m_historyEpoch;
+	m_historyLoading = true;
+	const auto page = co_await m_backend.client().listHistoryPage(
+		m_historyCwd, HistoryPageSize, 0, m_historyCreator, m_historyQuery, true);
+	if(!self || request != m_historyRequest || epoch != m_historyEpoch)
 	{
 		co_return;
 	}
-	if(!sessions)
+	m_historyLoading = false;
+	if(!page)
 	{
-		emit failed(sessions.error());
+		m_history.clearRequestedPage(0);
+		emit failed(page.error());
 		co_return;
 	}
-	m_sidebarPersisted = *sessions;
-	if(!filtered)
+	QList<proto::SessionInfo> shown;
+	shown.reserve(page->sessions.size());
+	for(proto::SessionInfo info : page->sessions)
 	{
-		++m_unfilteredHistoryRequest;
-		m_persisted = *sessions;
-	}
-	for(proto::SessionInfo info : std::as_const(m_sidebarPersisted))
-	{
+		info.live = false;
 		if(!m_live.contains(info.id))
 		{
-			info.live = false;
 			m_knownSessions.insert(info.id, info);
 		}
+		shown.append(std::move(info));
+	}
+	++m_historyEpoch;
+	m_loadedHistoryPages.clear();
+	m_loadingHistoryPages.clear();
+	m_loadedHistoryPages.insert(0);
+	const int total = std::max(int(shown.size()), page->total);
+	const bool resetNeeded = std::exchange(m_historyResetPending, false) || !m_history.isPaged();
+	m_history.setKnownSessions(m_knownSessions.values());
+	if(resetNeeded)
+	{
+		m_history.resetPaged(total, HistoryPageSize);
+		m_history.setPage(0, shown, total);
+	}
+	else
+	{
+		m_history.refreshPaged(shown, total);
 	}
 	applyHistory();
 	if(!m_historyLoaded)
@@ -397,6 +424,63 @@ QCoro::Task<> SessionDirectory::loadHistory()
 		m_historyLoaded = true;
 		emit historyLoadedChanged();
 	}
+}
+
+QCoro::Task<> SessionDirectory::loadHistoryPage(int page)
+{
+	if(page < 0)
+	{
+		co_return;
+	}
+	if(m_backend.state() != client::Backend::State::Connected || m_historyLoading)
+	{
+		m_history.clearRequestedPage(page);
+		co_return;
+	}
+	if(m_loadedHistoryPages.contains(page) || m_loadingHistoryPages.contains(page))
+	{
+		co_return;
+	}
+	const QPointer<SessionDirectory> self(this);
+	const int request = m_historyRequest;
+	const int epoch = m_historyEpoch;
+	const int offset = page * HistoryPageSize;
+	m_loadingHistoryPages.insert(page);
+	const auto result = co_await m_backend.client().listHistoryPage(
+		m_historyCwd, HistoryPageSize, offset, m_historyCreator, m_historyQuery, true);
+	if(!self || request != m_historyRequest || epoch != m_historyEpoch)
+	{
+		if(self && epoch == m_historyEpoch)
+		{
+			m_loadingHistoryPages.remove(page);
+			m_history.clearRequestedPage(page);
+		}
+		co_return;
+	}
+	m_loadingHistoryPages.remove(page);
+	if(!result)
+	{
+		m_history.clearRequestedPage(page);
+		emit failed(result.error());
+		co_return;
+	}
+	QList<proto::SessionInfo> shown;
+	shown.reserve(result->sessions.size());
+	for(proto::SessionInfo info : result->sessions)
+	{
+		info.live = false;
+		if(!m_live.contains(info.id))
+		{
+			m_knownSessions.insert(info.id, info);
+		}
+		shown.append(std::move(info));
+	}
+	m_loadedHistoryPages.insert(page);
+	const int filledEnd = shown.isEmpty() ? 0 : offset + int(shown.size());
+	const int total = std::max(filledEnd, result->total);
+	m_history.setKnownSessions(m_knownSessions.values());
+	m_history.setPage(page, shown, total);
+	applyHistory();
 }
 
 QCoro::Task<> SessionDirectory::loadUnfilteredHistory()
@@ -427,11 +511,6 @@ QCoro::Task<> SessionDirectory::loadUnfilteredHistory()
 		}
 	}
 	applyHistory();
-	if(!m_historyLoaded)
-	{
-		m_historyLoaded = true;
-		emit historyLoadedChanged();
-	}
 }
 
 void SessionDirectory::setLive(QList<proto::SessionInfo> sessions)
@@ -452,24 +531,22 @@ void SessionDirectory::setLive(QList<proto::SessionInfo> sessions)
 
 void SessionDirectory::applyHistory()
 {
-	const auto nonLive = [this](const QList<proto::SessionInfo>& source) {
-		QList<proto::SessionInfo> shown;
-		for(proto::SessionInfo info : source)
+	QList<proto::SessionInfo> shownAll;
+	for(proto::SessionInfo info : m_persisted)
+	{
+		if(!m_live.contains(info.id))
 		{
-			if(!m_live.contains(info.id))
-			{
-				info.live = false;
-				shown.append(std::move(info));
-			}
+			info.live = false;
+			shownAll.append(std::move(info));
 		}
-		return shown;
-	};
-	const QList<proto::SessionInfo> shownSidebar = nonLive(m_sidebarPersisted);
-	const QList<proto::SessionInfo> shownAll = nonLive(m_persisted);
+	}
 	const QList<proto::SessionInfo> known = m_knownSessions.values();
 	m_history.setKnownSessions(known);
+	for(const proto::SessionInfo& liveInfo : std::as_const(m_liveSessions))
+	{
+		m_history.removePagedSession(liveInfo.id);
+	}
 	m_choices.setKnownSessions(known);
-	m_history.setSessions(shownSidebar);
 	m_choices.setSessions(m_liveSessions + shownAll);
 	emit historyUpdated();
 }
@@ -478,20 +555,16 @@ void SessionDirectory::updatePersisted(const proto::SessionInfo& info)
 {
 	proto::SessionInfo stored = info;
 	stored.live = false;
-	const auto replaceIn = [&stored](QList<proto::SessionInfo>& list) {
-		for(proto::SessionInfo& item : list)
+	for(proto::SessionInfo& item : m_persisted)
+	{
+		if(item.id == stored.id)
 		{
-			if(item.id == stored.id)
-			{
-				item = stored;
-				return true;
-			}
+			item = stored;
+			break;
 		}
-		return false;
-	};
-	replaceIn(m_persisted);
-	replaceIn(m_sidebarPersisted);
+	}
 	m_knownSessions.insert(stored.id, stored);
+	m_history.updatePagedSession(stored);
 	applyHistory();
 }
 

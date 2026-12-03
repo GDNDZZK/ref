@@ -34,6 +34,9 @@ qt_standard_project_setup(REQUIRES ${REFGUI_QT_MIN})
 find_package(QCoro6 REQUIRED COMPONENTS Core Network WebSockets)
 
 include(cmake/CompilerOptions.cmake)
+set(REF_GUI_MERMAID_BUNDLE "" CACHE FILEPATH "Path to pele.global.js for native Mermaid rendering")
+option(REF_GUI_REQUIRE_MERMAID "Fail configure if pele.global.js is not found" OFF)
+add_subdirectory(src/mermaid)
 
 add_subdirectory(src)
 

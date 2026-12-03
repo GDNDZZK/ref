@@ -40,6 +40,16 @@ jobs:
           name: web-dist
           path: web/dist
           if-no-files-found: error
+      - name: Stage Mermaid bundle for GUI builds
+        shell: bash
+        run: |
+          mkdir -p mermaid-bundle
+          cp -L web/node_modules/pele/dist/pele.global.js mermaid-bundle/pele.global.js
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mermaid-bundle
+          path: mermaid-bundle/pele.global.js
+          if-no-files-found: error
 
   # ref, ref-server and ref-web, built once per platform. The Linux ones are built on Ubuntu
   # 22.04 (glibc 2.35), so they run on more distributions.
@@ -121,6 +131,10 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: programs-${{ matrix.target }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: mermaid-bundle
+          path: web/node_modules/pele/dist
       - name: Unpack the programs
         shell: bash
         run: |
@@ -144,7 +158,7 @@ jobs:
       # CMAKE_INSTALL_BINDIR=. puts ref-gui at the top of the install folder, see gui/cmake/Deploy.cmake.
       - uses: ./.github/actions/gui-build
         with:
-          cmake-args: -DCMAKE_INSTALL_BINDIR=. -DREF_GUI_DISPLAY_VERSION=${{ env.REF_GUI_DISPLAY_VERSION }}
+          cmake-args: -DCMAKE_INSTALL_BINDIR=. -DREF_GUI_DISPLAY_VERSION=${{ env.REF_GUI_DISPLAY_VERSION }} -DREF_GUI_REQUIRE_MERMAID=ON
 
       - name: Deploy the GUI
         shell: bash

@@ -238,6 +238,11 @@ private slots:
 		const QJsonObject filteredHistory = request::listHistory(u"/home/user/project"_s, 50, u"user"_s, u"parser"_s);
 		QCOMPARE(filteredHistory.value(u"creator"_s).toString(), u"user"_s);
 		QCOMPARE(filteredHistory.value(u"query"_s).toString(), u"parser"_s);
+		QVERIFY(!filteredHistory.contains(u"offset"_s));
+		QVERIFY(!filteredHistory.contains(u"exclude_live"_s));
+		const QJsonObject pagedHistory = request::listHistory(u"/home/user/project"_s, 50, QString(), QString(), 100, true);
+		QCOMPARE(pagedHistory.value(u"offset"_s).toInt(), 100);
+		QCOMPARE(pagedHistory.value(u"exclude_live"_s).toBool(), true);
 		QVERIFY(!request::listHistory(u"/home/user/project"_s, 50, QString(), QString()).contains(u"creator"_s));
 		QVERIFY(!request::listHistory(u"/home/user/project"_s, 50, QString(), QString()).contains(u"query"_s));
 		QCOMPARE(request::abort(u"ses_a1b2c3d4"_s), withoutId(u"abort"_s));
@@ -698,6 +703,24 @@ private slots:
 		const auto resetParsed = std::get<ResetEvent>(parsedOrFail(parseSessionEvent(resetObj)));
 		QVERIFY(resetParsed.lastCompactionSeq.has_value());
 		QCOMPARE(*resetParsed.lastCompactionSeq, quint64(9));
+	}
+
+	void parseHistoryResultReadsTotalAndFallsBack()
+	{
+		QJsonObject withTotal = fixtureObject(u"server_frame"_s, u"response_list_history"_s).value(u"result"_s).toObject();
+		const HistoryPage fallbackPage = parsedOrFail(parseHistoryResult(withTotal));
+		const int count = static_cast<int>(fallbackPage.sessions.size());
+		if(!withTotal.contains(u"total"_s))
+		{
+			QCOMPARE(fallbackPage.total, count);
+		}
+		withTotal.insert(u"total"_s, count + 75);
+		const HistoryPage paged = parsedOrFail(parseHistoryResult(withTotal));
+		QCOMPARE(paged.sessions.size(), count);
+		QCOMPARE(paged.total, count + 75);
+		withTotal.remove(u"total"_s);
+		const HistoryPage noTotal = parsedOrFail(parseHistoryResult(withTotal));
+		QCOMPARE(noTotal.total, count);
 	}
 };
 QTEST_GUILESS_MAIN(TestProto)

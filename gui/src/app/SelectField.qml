@@ -383,6 +383,10 @@ FocusScope {
 			}
 
 			ScrollBar.vertical: ThemedScrollBar {}
+			SmoothScroller {
+				parent: listView
+				target: listView
+			}
 		}
 			}
 		}

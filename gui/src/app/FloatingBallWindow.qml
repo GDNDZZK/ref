@@ -1201,6 +1201,10 @@ Item {
 					}
 
 					ScrollBar.vertical: ThemedScrollBar {}
+					SmoothScroller {
+						parent: sessionListView
+						target: sessionListView
+					}
 				}
 
 				Column {

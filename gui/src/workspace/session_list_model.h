@@ -5,6 +5,7 @@
 #include <QAbstractListModel>
 #include <QHash>
 #include <QList>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QVariantMap>
@@ -67,12 +68,20 @@ public:
 		RootColorIndexRole,
 		PinnedRole,
 		PinnedAtRole,
+		IsLoadedRole,
 	};
 	explicit SessionListModel(QObject* parent = nullptr);
 
 	// Replaces the sessions. Live ones come first, the newest created first; the others follow,
 	// the most recently updated first. Rows that stay are updated, not recreated.
 	void setSessions(const QList<proto::SessionInfo>& sessions);
+	void resetPaged(int total, int pageSize = 50);
+	void setPage(int page, const QList<proto::SessionInfo>& sessions, int total = -1);
+	void refreshPaged(const QList<proto::SessionInfo>& firstPage, int total);
+	bool updatePagedSession(const proto::SessionInfo& info);
+	bool removePagedSession(const QString& sessionId);
+	void clearRequestedPage(int page);
+	bool isPaged() const { return m_paged; }
 	void setFilter(const QString& filter);
 	const QString& filter() const { return m_filter; }
 	void setCreatorFilter(CreatorFilter filter);
@@ -112,6 +121,8 @@ signals:
 	void creatorFilterChanged();
 	void creatorIdChanged();
 	void cwdFilterChanged();
+	void pageNeeded(int page);
+	void pageInvalidated(int page);
 private:
 	// What the views show of a session; rows are compared to see whether one changed.
 	struct Row
@@ -143,6 +154,7 @@ private:
 		int rootColorIndex = -1;
 		bool pinned = false;
 		qint64 pinnedAt = 0;
+		bool loaded = false;
 		bool operator==(const Row&) const = default;
 	};
 
@@ -156,7 +168,9 @@ private:
 	qsizetype findRowFrom(qsizetype start, const QString& sessionId) const;
 	void placeRow(qsizetype i, const Row& wanted);
 	void emitRowChanged(const QString& id);
-
+	void refreshPagedKnown();
+	void updatePagedRootColors();
+	void updatePinnedCount();
 	QString m_filter;
 	CreatorFilter m_creatorFilter = CreatorFilter::All;
 	QString m_creatorId;
@@ -170,6 +184,10 @@ private:
 	QHash<QString, int> m_liveRootColorIndices;
 	QHash<QString, int> m_allRootColorIndices;
 	int m_pinnedCount = 0;
+	bool m_paged = false;
+	int m_pageSize = 50;
+	int m_pagedTotal = 0;
+	mutable QSet<int> m_requestedPages;
 };
 
 } // namespace refgui::workspace

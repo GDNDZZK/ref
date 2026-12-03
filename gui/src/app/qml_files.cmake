@@ -37,6 +37,7 @@ set(REFGUI_APP_QML_NAMES
 	DialogBody.qml
 	CancelButton.qml
 	ScrollHandle.qml
+	SmoothScroller.qml
 	IconButton.qml
 	TruncatedChip.qml
 	CopiedFlag.qml

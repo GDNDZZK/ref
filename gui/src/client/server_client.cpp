@@ -276,6 +276,11 @@ QCoro::Task<Result<QList<proto::SessionInfo>>> ServerClient::listHistory(QString
 	co_return asResult(co_await request(proto::request::listHistory(cwd, limit, creator, query)), proto::parseSessionsResult);
 }
 
+QCoro::Task<Result<proto::HistoryPage>> ServerClient::listHistoryPage(QString cwd, int limit, int offset, QString creator, QString query, bool excludeLive)
+{
+	co_return asResult(co_await request(proto::request::listHistory(cwd, limit, creator, query, offset, excludeLive)), proto::parseHistoryResult);
+}
+
 QCoro::Task<Result<proto::PromptResult>> ServerClient::prompt(QString sessionId, QString text, QList<proto::ImageData> images)
 {
 	co_return asResult(co_await request(proto::request::prompt(sessionId, text, images)), proto::parsePromptResult);

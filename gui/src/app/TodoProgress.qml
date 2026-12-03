@@ -158,7 +158,11 @@ Item {
 						interactive: contentHeight > height
 						boundsBehavior: Flickable.StopAtBounds
 						clip: true
-
+						SmoothScroller {
+							parent: list
+							target: list
+							propagateAtBounds: true
+						}
 						TodoList {
 							id: todos
 							width: list.width

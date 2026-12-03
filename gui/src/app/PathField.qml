@@ -232,7 +232,11 @@ Item {
 		boundsBehavior: Flickable.StopAtBounds
 		highlightFollowsCurrentItem: false
 		visible: path.completing
-
+		SmoothScroller {
+			parent: view
+			target: view
+			propagateAtBounds: true
+		}
 		highlight: Rectangle {
 			y: view.currentItem ? view.currentItem.y : 0
 			width: view.width

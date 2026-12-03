@@ -252,6 +252,10 @@ FocusScope {
 		}
 
 		ScrollBar.vertical: ThemedScrollBar {}
+		SmoothScroller {
+			parent: view
+			target: view
+		}
 	}
 
 	Column {

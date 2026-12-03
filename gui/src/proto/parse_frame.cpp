@@ -1,8 +1,9 @@
 #include "proto/parse.h"
 #include "proto/notify_kind.h"
 #include "proto/parse_internal.h"
+#include <algorithm>
 #include <cmath>
-
+#include <limits>
 using namespace Qt::StringLiterals;
 
 namespace refgui::proto
@@ -258,6 +259,18 @@ Parsed<SessionSnapshot> parseAttachResult(const QJsonObject& result)
 Parsed<QList<SessionInfo>> parseSessionsResult(const QJsonObject& result)
 {
 	return json::guarded([&] { return json::readSessions(json::resultFields(result)); });
+}
+
+Parsed<HistoryPage> parseHistoryResult(const QJsonObject& result)
+{
+	return json::guarded([&] {
+		const json::Fields fields = json::resultFields(result);
+		QList<SessionInfo> sessions = json::readSessions(fields);
+		const quint64 fallback = static_cast<quint64>(sessions.size());
+		const quint64 totalRaw = fields.unsignedOr("total"_L1, fallback);
+		const int total = static_cast<int>(std::min<quint64>(totalRaw, static_cast<quint64>(std::numeric_limits<int>::max())));
+		return HistoryPage{.sessions = std::move(sessions), .total = total};
+	});
 }
 
 Parsed<PromptResult> parsePromptResult(const QJsonObject& result)
