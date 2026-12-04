@@ -2,6 +2,7 @@
 
 #include <QLoggingCategory>
 #include <QPointer>
+#include <QScopedValueRollback>
 
 #include <algorithm>
 #include <chrono>
@@ -62,7 +63,14 @@ SessionDirectory::SessionDirectory(Connection& connection, QObject* parent)
 	});
 	connect(&m_backend.client(), &client::ServerClient::frameReceived, this, &SessionDirectory::onFrame);
 	connect(&m_history, &SessionListModel::pageNeeded, this, &SessionDirectory::loadHistoryPage);
-	connect(&m_history, &SessionListModel::pageInvalidated, this, [this](int page) { m_loadedHistoryPages.remove(page); });
+	connect(&m_history, &SessionListModel::pageInvalidated, this, [this](int page) {
+		m_loadedHistoryPages.remove(page);
+		m_loadingHistoryPages.remove(page);
+		if(!m_inHistoryRefresh)
+		{
+			rebuildKnownSessions();
+		}
+	});
 }
 
 bool SessionDirectory::hasSidebarFilter() const
@@ -173,11 +181,10 @@ void SessionDirectory::setLiveOrder(const QStringList& ids)
 void SessionDirectory::forgetPersisted(const QString& sessionId)
 {
 	m_persisted.removeIf([&sessionId](const proto::SessionInfo& info) { return info.id == sessionId; });
-	if(!m_live.contains(sessionId))
 	{
-		m_knownSessions.remove(sessionId);
+		const QScopedValueRollback refreshGuard(m_inHistoryRefresh, true);
+		m_history.removePagedSession(sessionId);
 	}
-	m_history.removePagedSession(sessionId);
 	applyHistory();
 }
 
@@ -393,26 +400,46 @@ QCoro::Task<> SessionDirectory::loadHistory()
 	for(proto::SessionInfo info : page->sessions)
 	{
 		info.live = false;
-		if(!m_live.contains(info.id))
-		{
-			m_knownSessions.insert(info.id, info);
-		}
 		shown.append(std::move(info));
 	}
-	++m_historyEpoch;
-	m_loadedHistoryPages.clear();
-	m_loadingHistoryPages.clear();
-	m_loadedHistoryPages.insert(0);
 	const int total = std::max(int(shown.size()), page->total);
-	m_history.setKnownSessions(m_knownSessions.values());
 	if(!m_history.isPaged())
 	{
+		++m_historyEpoch;
+		m_loadedHistoryPages.clear();
+		m_loadingHistoryPages.clear();
+		if(!shown.isEmpty() || total == 0)
+		{
+			m_loadedHistoryPages.insert(0);
+		}
 		m_history.resetPaged(total, HistoryPageSize);
 		m_history.setPage(0, shown, total);
 	}
 	else
 	{
-		m_history.refreshPaged(shown, total);
+		bool laterInvalidated = false;
+		{
+			const QScopedValueRollback refreshGuard(m_inHistoryRefresh, true);
+			laterInvalidated = m_history.refreshPaged(shown, total);
+		}
+		if(laterInvalidated)
+		{
+			++m_historyEpoch;
+			m_loadedHistoryPages.clear();
+			m_loadingHistoryPages.clear();
+			if(!shown.isEmpty() || total == 0)
+			{
+				m_loadedHistoryPages.insert(0);
+			}
+		}
+		else if(!shown.isEmpty() || total == 0)
+		{
+			m_loadedHistoryPages.insert(0);
+		}
+		else
+		{
+			m_loadedHistoryPages.remove(0);
+		}
 	}
 	applyHistory();
 	if(!m_historyLoaded)
@@ -440,13 +467,14 @@ QCoro::Task<> SessionDirectory::loadHistoryPage(int page)
 	const QPointer<SessionDirectory> self(this);
 	const int request = m_historyRequest;
 	const int epoch = m_historyEpoch;
+	const int token = ++m_historyPageToken;
 	const int offset = page * HistoryPageSize;
-	m_loadingHistoryPages.insert(page);
+	m_loadingHistoryPages.insert(page, token);
 	const auto result = co_await m_backend.client().listHistoryPage(
 		m_historyCwd, HistoryPageSize, offset, m_historyCreator, m_historyQuery, true);
-	if(!self || request != m_historyRequest || epoch != m_historyEpoch)
+	if(!self || request != m_historyRequest || epoch != m_historyEpoch || m_loadingHistoryPages.value(page, 0) != token)
 	{
-		if(self && epoch == m_historyEpoch)
+		if(self && epoch == m_historyEpoch && m_loadingHistoryPages.value(page, 0) == token)
 		{
 			m_loadingHistoryPages.remove(page);
 			m_history.clearRequestedPage(page);
@@ -465,17 +493,18 @@ QCoro::Task<> SessionDirectory::loadHistoryPage(int page)
 	for(proto::SessionInfo info : result->sessions)
 	{
 		info.live = false;
-		if(!m_live.contains(info.id))
-		{
-			m_knownSessions.insert(info.id, info);
-		}
 		shown.append(std::move(info));
 	}
-	m_loadedHistoryPages.insert(page);
+	if(!shown.isEmpty())
+	{
+		m_loadedHistoryPages.insert(page);
+	}
 	const int filledEnd = shown.isEmpty() ? 0 : offset + int(shown.size());
 	const int total = std::max(filledEnd, result->total);
-	m_history.setKnownSessions(m_knownSessions.values());
-	m_history.setPage(page, shown, total);
+	{
+		const QScopedValueRollback refreshGuard(m_inHistoryRefresh, true);
+		m_history.setPage(page, shown, total);
+	}
 	applyHistory();
 }
 
@@ -498,14 +527,6 @@ QCoro::Task<> SessionDirectory::loadUnfilteredHistory()
 		co_return;
 	}
 	m_persisted = *sessions;
-	for(proto::SessionInfo info : std::as_const(m_persisted))
-	{
-		if(!m_live.contains(info.id))
-		{
-			info.live = false;
-			m_knownSessions.insert(info.id, info);
-		}
-	}
 	applyHistory();
 }
 
@@ -517,7 +538,6 @@ void SessionDirectory::setLive(QList<proto::SessionInfo> sessions)
 	for(proto::SessionInfo& info : sessions)
 	{
 		info.live = true;
-		m_knownSessions.insert(info.id, info);
 	}
 	m_liveSessions = sessions;
 	applyHistory();
@@ -525,12 +545,45 @@ void SessionDirectory::setLive(QList<proto::SessionInfo> sessions)
 	emit liveChanged();
 }
 
+// Bounded by design: retains only live sessions, the newest HistoryLimit persisted entries,
+// and currently resident history pages to guarantee O(1) memory; uncached older parents fall back to id.
+void SessionDirectory::rebuildKnownSessions()
+{
+	m_knownSessions.clear();
+	for(proto::SessionInfo info : std::as_const(m_persisted))
+	{
+		info.live = false;
+		m_knownSessions.insert(info.id, std::move(info));
+	}
+	for(proto::SessionInfo info : m_history.cachedPagedSessions())
+	{
+		info.live = false;
+		m_knownSessions.insert(info.id, std::move(info));
+	}
+	for(proto::SessionInfo info : std::as_const(m_liveSessions))
+	{
+		info.live = true;
+		m_knownSessions.insert(info.id, std::move(info));
+	}
+}
+
 void SessionDirectory::applyHistory()
 {
-	QList<proto::SessionInfo> shownAll;
-	for(proto::SessionInfo info : m_persisted)
+	QSet<QString> liveIds;
+	liveIds.reserve(m_liveSessions.size());
 	{
-		if(!m_live.contains(info.id))
+		const QScopedValueRollback refreshGuard(m_inHistoryRefresh, true);
+		for(const proto::SessionInfo& liveInfo : std::as_const(m_liveSessions))
+		{
+			liveIds.insert(liveInfo.id);
+			m_history.removePagedSession(liveInfo.id);
+		}
+	}
+	rebuildKnownSessions();
+	QList<proto::SessionInfo> shownAll;
+	for(proto::SessionInfo info : std::as_const(m_persisted))
+	{
+		if(!liveIds.contains(info.id))
 		{
 			info.live = false;
 			shownAll.append(std::move(info));
@@ -538,10 +591,6 @@ void SessionDirectory::applyHistory()
 	}
 	const QList<proto::SessionInfo> known = m_knownSessions.values();
 	m_history.setKnownSessions(known);
-	for(const proto::SessionInfo& liveInfo : std::as_const(m_liveSessions))
-	{
-		m_history.removePagedSession(liveInfo.id);
-	}
 	m_choices.setKnownSessions(known);
 	m_choices.setSessions(m_liveSessions + shownAll);
 	emit historyUpdated();
@@ -559,7 +608,6 @@ void SessionDirectory::updatePersisted(const proto::SessionInfo& info)
 			break;
 		}
 	}
-	m_knownSessions.insert(stored.id, stored);
 	m_history.updatePagedSession(stored);
 	applyHistory();
 }

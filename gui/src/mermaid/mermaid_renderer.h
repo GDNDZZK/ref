@@ -14,6 +14,10 @@
 #include <memory>
 #include <mutex>
 
+class QPainter;
+class QRectF;
+class QSvgRenderer;
+
 namespace refgui::mermaid
 {
 
@@ -49,6 +53,31 @@ QByteArray postProcessSvg(const QString& rawSvg, const MermaidTheme& theme);
 // Rasterizes a post-processed SVG to an ARGB32 premultiplied image at `dpr`,
 // bounded by MaxRasterDim on each edge.
 QImage rasterizeMermaidSvg(const QByteArray& svg, const QSizeF& logicalSize, qreal dpr, const QSize& requestedSize);
+
+// Parsed SVG document backed by QSvgRenderer for viewport-resolution vector painting.
+class MermaidSvgDocument
+{
+public:
+	MermaidSvgDocument();
+	~MermaidSvgDocument();
+
+	MermaidSvgDocument(MermaidSvgDocument&&) noexcept;
+	MermaidSvgDocument& operator=(MermaidSvgDocument&&) noexcept;
+
+	MermaidSvgDocument(const MermaidSvgDocument&) = delete;
+	MermaidSvgDocument& operator=(const MermaidSvgDocument&) = delete;
+
+	bool load(const QByteArray& svg, const QSizeF& logicalSize);
+	void clear();
+
+	bool isValid() const;
+	QSizeF logicalSize() const;
+	void render(QPainter* painter, const QRectF& targetRect) const;
+
+private:
+	std::unique_ptr<QSvgRenderer> m_renderer;
+	QSizeF m_logicalSize;
+};
 
 // Thread-safe Mermaid diagram renderer backed by a lazily created QJSEngine
 // running on a dedicated worker thread that tears down after idle timeout.

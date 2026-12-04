@@ -382,8 +382,9 @@ FocusScope {
 				TapHandler { onTapped: field.chooseOption(optRow.modelData.value) }
 			}
 
-			ScrollBar.vertical: ThemedScrollBar {}
+			ScrollBar.vertical: ThemedScrollBar { scrollActive: listScroller.active }
 			SmoothScroller {
+				id: listScroller
 				parent: listView
 				target: listView
 			}

@@ -186,6 +186,11 @@ QString MermaidService::errorFor(const QString& url) const
 	return {};
 }
 
+QString MermaidService::keyForUrl(const QString& url)
+{
+	return url.startsWith(UrlPrefix) ? url.sliced(UrlPrefix.size()) : QString{};
+}
+
 std::optional<MermaidService::CachedEntry> MermaidService::lookupCached(const QString& key) const
 {
 	std::lock_guard lock(m_mutex);
@@ -194,6 +199,16 @@ std::optional<MermaidService::CachedEntry> MermaidService::lookupCached(const QS
 		return *entry;
 	}
 	return std::nullopt;
+}
+
+std::optional<MermaidService::CachedEntry> MermaidService::lookupCachedByUrl(const QString& url) const
+{
+	const QString key = keyForUrl(url);
+	if(key.isEmpty())
+	{
+		return std::nullopt;
+	}
+	return lookupCached(key);
 }
 
 void MermaidService::requestRender(const QString& key)
@@ -244,6 +259,16 @@ void MermaidService::requestRender(const QString& key)
 			completeRender(key, std::move(res));
 		}, Qt::QueuedConnection);
 	});
+}
+
+void MermaidService::requestRenderByUrl(const QString& url)
+{
+	const QString key = keyForUrl(url);
+	if(key.isEmpty())
+	{
+		return;
+	}
+	requestRender(key);
 }
 
 void MermaidService::completeRender(const QString& key, MermaidRenderResult result)

@@ -88,8 +88,9 @@ FocusScope {
 				wrapMode: Text.Wrap
 			}
 
-			ScrollBar.vertical: ThemedScrollBar {}
+			ScrollBar.vertical: ThemedScrollBar { scrollActive: smoothScroller.active }
 			SmoothScroller {
+				id: smoothScroller
 				parent: scroller
 				target: scroller
 				propagateAtBounds: true

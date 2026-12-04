@@ -16,6 +16,7 @@
 #include "app/workspace.h"
 #include "fake_backend.h"
 #include "icons/icon_provider.h"
+#include "mermaid/mermaid_image_provider.h"
 #include "notify/notification_center.h"
 #include "notify/notifier.h"
 #include "session_test_data.h"
@@ -29,6 +30,7 @@
 #include <QNativeGestureEvent>
 #include <QPointingDevice>
 #include <QQmlComponent>
+#include <QQmlContext>
 #include <QPointer>
 #include <QQmlEngine>
 #include <QQmlError>
@@ -795,6 +797,8 @@ private slots:
 	void messagePositionPopupSteppersAndQuickButtonsJumpCleanly();
 	void sessionRowTileBarMatchesTileRootColorInSplitView();
 	void sessionRowSplitClickTogglesTileFocusUnlessZoomed();
+	void lightboxRendersMermaidSvgWithViewportVectorRedraw();
+	void sidebarHistoryTouchpadActivatesScrollBarAndRefreshKeepsScrollPosition();
 	void cleanupTestCase();
 };
 
@@ -5645,6 +5649,204 @@ void TestMainWindow::sessionRowSplitClickTogglesTileFocusUnlessZoomed()
 	QVERIFY(!rowB->property("renaming").toBool());
 
 	QVERIFY2(warningSpy.isEmpty(), "SessionRow split click toggle test emitted QML warnings");
+}
+
+void TestMainWindow::lightboxRendersMermaidSvgWithViewportVectorRedraw()
+{
+	MainFixture f;
+	refgui::mermaid::MermaidService mermaidService;
+	if(!mermaidService.isAvailable())
+	{
+		QSKIP("Mermaid bundle not available");
+	}
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"mermaid"_s, new refgui::mermaid::MermaidImageProvider(&mermaidService));
+	engine.rootContext()->setContextProperty(u"Mermaid"_s, &mermaidService);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+
+	const QString url = mermaidService.urlFor(
+		u"flowchart LR\nA[Start] --> B[End]\nB --> C[Done]"_s,
+		QVariantMap{{u"bg"_s, u"#111111"_s}, {u"fg"_s, u"#ffffff"_s}, {u"line"_s, u"#cccccc"_s}});
+	QVERIFY(url.startsWith(u"image://mermaid/"_s));
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	const auto flushBeforeEngineTeardown = qScopeGuard([&] {
+		created.reset();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		engine.clearSingletons();
+		engine.clearComponentCache();
+		engine.collectGarbage();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+	});
+	window->resize(1100, 720);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	QQuickItem* chatView = nullptr;
+	QTRY_VERIFY([&] {
+		chatView = findByTypePrefix(window->contentItem(), "ChatView");
+		return chatView != nullptr;
+	}());
+
+	const QVariantMap mermaidImage{
+		{u"sourceUrl"_s, url},
+		{u"name"_s, u"mermaid"_s},
+		{u"mime"_s, u"image/svg+xml"_s},
+		{u"size"_s, 0},
+	};
+	QMetaObject::invokeMethod(chatView, "imageClicked", Q_ARG(QVariant, mermaidImage));
+
+	QQuickItem* lightbox = nullptr;
+	QTRY_VERIFY([&] {
+		lightbox = findByTypePrefix(window->contentItem(), "Lightbox");
+		return lightbox != nullptr && lightbox->property("shown").toBool();
+	}());
+	QTRY_VERIFY(qFuzzyCompare(lightbox->opacity(), 1.0));
+	QVERIFY(lightbox->property("isMermaidSource").toBool());
+
+	QQuickItem* mermaidSvg = findItem(lightbox, [](QQuickItem* item) { return item->objectName() == u"lightboxMermaidSvg"_s; });
+	QVERIFY(mermaidSvg);
+	QTRY_VERIFY_WITH_TIMEOUT(mermaidSvg->isVisible()
+	                             && mermaidSvg->property("ready").toBool()
+	                             && mermaidSvg->property("rasterGeneration").toInt() >= 1
+	                             && mermaidSvg->property("logicalWidth").toReal() > 0.0
+	                             && mermaidSvg->property("baseWidth").toReal() > 0.0,
+	                         15000);
+
+	QQuickItem* lightboxPicture = findItem(mermaidSvg->parentItem(), [](QQuickItem* item) {
+		return QByteArray(item->metaObject()->className()).startsWith("QQuickImage");
+	});
+	QVERIFY(lightboxPicture);
+	QVERIFY(!lightboxPicture->isVisible());
+	QVERIFY(lightboxPicture->property("source").toUrl().isEmpty());
+
+	const int genBefore = mermaidSvg->property("rasterGeneration").toInt();
+	for(int i = 0; i < 7; ++i)
+	{
+		QTest::keyClick(window, Qt::Key_Equal);
+	}
+	QTRY_VERIFY(lightbox->property("zoom").toReal() >= 4.0);
+	QTRY_VERIFY(mermaidSvg->property("rasterGeneration").toInt() > genBefore);
+	QVERIFY(mermaidSvg->width() <= lightbox->width());
+	QVERIFY(mermaidSvg->height() <= lightbox->height());
+
+	QVERIFY2(warningSpy.isEmpty(), "Mermaid Lightbox vector redraw emitted QML warnings");
+}
+
+void TestMainWindow::sidebarHistoryTouchpadActivatesScrollBarAndRefreshKeepsScrollPosition()
+{
+	MainFixture f;
+	for(int i = 0; i < 100; ++i)
+	{
+		const QString id = u"hist_%1"_s.arg(i, 3, 10, u'0');
+		f.stub.addHistory(id, sessionInfoJson(id, {.title = u"History %1"_s.arg(i), .cwd = u"/work"_s, .createdAt = 1000 + i, .live = false}));
+	}
+	f.workspace->refreshHistory();
+	QTRY_COMPARE(f.workspace->history()->rowCount(), 100);
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	const auto flushBeforeEngineTeardown = qScopeGuard([&] {
+		created.reset();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		engine.clearSingletons();
+		engine.clearComponentCache();
+		engine.collectGarbage();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+	});
+	window->resize(1100, 720);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	QQuickItem* historyList = nullptr;
+	QQuickItem* historyScrollBar = nullptr;
+	QQuickItem* historyScroller = nullptr;
+	QTRY_VERIFY([&] {
+		historyList = findItem(window->contentItem(), [](QQuickItem* item) { return item->objectName() == u"historyList"_s; });
+		if(historyList == nullptr)
+		{
+			return false;
+		}
+		historyScrollBar = findItem(historyList, [](QQuickItem* item) { return item->objectName() == u"historyScrollBar"_s; });
+		historyScroller = findItem(historyList, [](QQuickItem* item) { return item->metaObject()->indexOfProperty("coasting") >= 0; });
+		return historyScrollBar != nullptr && historyScroller != nullptr
+		       && historyList->isVisible()
+		       && historyList->width() > 20.0
+		       && historyList->height() > 50.0
+		       && historyList->property("contentHeight").toReal() > historyList->height() + 500.0
+		       && historyScrollBar->property("size").toReal() < 1.0;
+	}());
+
+	QVERIFY(!historyScrollBar->property("hovered").toBool());
+	QVERIFY(!historyScrollBar->property("handleShown").toBool());
+
+	const QPointF listCenter = historyList->mapToScene(QPointF(historyList->width() / 2.0, historyList->height() / 2.0));
+	const QPointF listGlobal = window->mapToGlobal(listCenter);
+	QWheelEvent scrollBegin(listCenter, listGlobal, QPoint(0, 0), QPoint(0, 0),
+	                        Qt::NoButton, Qt::NoModifier, Qt::ScrollBegin, false);
+	QCoreApplication::sendEvent(window, &scrollBegin);
+	for(int step = 0; step < 12; ++step)
+	{
+		QWheelEvent scrollUpdate(listCenter, listGlobal, QPoint(0, -200), QPoint(0, -400),
+		                         Qt::NoButton, Qt::NoModifier, Qt::ScrollUpdate, false);
+		QCoreApplication::sendEvent(window, &scrollUpdate);
+	}
+	QVERIFY(historyScrollBar->property("scrollActive").toBool());
+	QVERIFY(historyScrollBar->property("handleShown").toBool());
+	QWheelEvent scrollEnd(listCenter, listGlobal, QPoint(0, 0), QPoint(0, 0),
+	                      Qt::NoButton, Qt::NoModifier, Qt::ScrollEnd, false);
+	QCoreApplication::sendEvent(window, &scrollEnd);
+
+	QTRY_VERIFY(!historyScroller->property("coasting").toBool());
+	QVERIFY(historyList->property("contentY").toReal() > 2200.0);
+	QTRY_VERIFY(f.workspace->history()->cachedPageCount() >= 2);
+	const qreal yBeforeRefresh = historyList->property("contentY").toReal();
+
+	// Background refresh with unchanged page 0 structure must keep the user's scroll position.
+	QSignalSpy dataChangedSpy(f.workspace->history(), &QAbstractItemModel::dataChanged);
+	f.stub.addHistory(u"hist_099"_s, sessionInfoJson(u"hist_099"_s, {.title = u"History 99 refreshed"_s, .cwd = u"/work"_s, .createdAt = 1099, .live = false}));
+	f.workspace->refreshHistory();
+	QTRY_VERIFY(!dataChangedSpy.isEmpty());
+	QTest::qWait(50);
+	QVERIFY(qAbs(historyList->property("contentY").toReal() - yBeforeRefresh) < 1.0);
+
+	// Background refresh inserting a new top session must grow smoothly without collapsing contentY back to page 0.
+	f.stub.addHistory(u"hist_100"_s, sessionInfoJson(u"hist_100"_s, {.title = u"History 100 new"_s, .cwd = u"/work"_s, .createdAt = 2000, .live = false}));
+	f.workspace->refreshHistory();
+	QTRY_COMPARE(f.workspace->history()->rowCount(), 101);
+	QTest::qWait(50);
+	QVERIFY(qAbs(historyList->property("contentY").toReal() - yBeforeRefresh) < 1.0);
+
+	QVERIFY2(warningSpy.isEmpty(), "Sidebar history touchpad scroll and refresh emitted QML warnings");
 }
 
 QTEST_MAIN(TestMainWindow)

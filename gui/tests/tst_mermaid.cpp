@@ -1,12 +1,17 @@
 #include "mermaid/mermaid_image_provider.h"
 #include "mermaid/mermaid_renderer.h"
 
+#include <QColor>
 #include <QImage>
+#include <QPainter>
 #include <QQuickTextureFactory>
+#include <QRectF>
 #include <QSignalSpy>
 #include <QtTest>
 
 #include <memory>
+#include <optional>
+#include <utility>
 
 using namespace Qt::StringLiterals;
 using namespace refgui::mermaid;
@@ -271,6 +276,86 @@ private slots:
 		QCOMPARE(cancelSpy.count(), 1);
 		QCOMPARE(cancelled->errorString(), u"cancelled"_s);
 		QTest::qWait(50);
+	}
+
+	void svgDocumentLoadsAndRendersAtZoom4x()
+	{
+		MermaidSvgDocument doc;
+		QVERIFY(!doc.isValid());
+		QVERIFY(doc.logicalSize().isEmpty());
+		QVERIFY(!doc.load({}, {}));
+		QVERIFY(!doc.load(QByteArrayLiteral("not svg"), {}));
+		QVERIFY(!doc.isValid());
+
+		const QByteArray svg = QByteArrayLiteral(
+			"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 120 80\">"
+			"<rect width=\"120\" height=\"80\" fill=\"#ffffff\"/>"
+			"<rect x=\"40\" y=\"30\" width=\"40\" height=\"20\" fill=\"#356889\"/>"
+			"</svg>");
+		QVERIFY(doc.load(svg, {}));
+		QVERIFY(doc.isValid());
+		QCOMPARE(doc.logicalSize(), QSizeF(120.0, 80.0));
+
+		MermaidSvgDocument moved(std::move(doc));
+		QVERIFY(moved.isValid());
+		QCOMPARE(moved.logicalSize(), QSizeF(120.0, 80.0));
+
+		// Render at 4x zoom into a fixed 240x160 viewport at dpr=2.0 (480x320 physical pixels).
+		QImage viewportImg(480, 320, QImage::Format_ARGB32_Premultiplied);
+		viewportImg.setDevicePixelRatio(2.0);
+		viewportImg.fill(Qt::transparent);
+		{
+			QPainter painter(&viewportImg);
+			moved.render(&painter, QRectF(-120.0, -80.0, 480.0, 320.0));
+		}
+		QCOMPARE(viewportImg.pixelColor(240, 160), QColor(0x35, 0x68, 0x89));
+		QCOMPARE(viewportImg.pixelColor(84, 84), QColor(0x35, 0x68, 0x89));
+		QCOMPARE(viewportImg.pixelColor(76, 76), QColor(0xff, 0xff, 0xff));
+		QCOMPARE(viewportImg.pixelColor(20, 20), QColor(0xff, 0xff, 0xff));
+		QCOMPARE(viewportImg.pixelColor(460, 300), QColor(0xff, 0xff, 0xff));
+
+		QVERIFY(moved.load(svg, QSizeF(240.0, 160.0)));
+		QCOMPARE(moved.logicalSize(), QSizeF(240.0, 160.0));
+		moved.clear();
+		QVERIFY(!moved.isValid());
+		QVERIFY(moved.logicalSize().isEmpty());
+	}
+
+	void serviceUrlHelpersLookupAndRequestRenderByUrl()
+	{
+		QCOMPARE(MermaidService::keyForUrl(u"image://mermaid/abc123"_s), u"abc123"_s);
+		QVERIFY(MermaidService::keyForUrl(u"image://mermaid/"_s).isEmpty());
+		QVERIFY(MermaidService::keyForUrl(u"image://chatimage/s/1"_s).isEmpty());
+		QVERIFY(MermaidService::keyForUrl(u"abc123"_s).isEmpty());
+		QVERIFY(MermaidService::keyForUrl(QString{}).isEmpty());
+
+		MermaidService service;
+		const QVariantMap theme = themeVariantMap(lightTheme());
+		const QString url = service.urlFor(u"flowchart TD\n  Start --> End"_s, theme);
+		QVERIFY(url.startsWith(u"image://mermaid/"_s));
+		QVERIFY(!service.lookupCachedByUrl(url).has_value());
+		QVERIFY(!service.lookupCachedByUrl(u"image://chatimage/s/1"_s).has_value());
+		QVERIFY(!service.lookupCachedByUrl(QString{}).has_value());
+
+		if(!service.isAvailable())
+		{
+			QVERIFY2(qEnvironmentVariableIntValue("REF_GUI_REQUIRE_MERMAID") == 0,
+			         "Mermaid bundle pele.global.js is required when REF_GUI_REQUIRE_MERMAID is set");
+			QSKIP("Mermaid bundle pele.global.js is not embedded");
+		}
+
+		QSignalSpy finishedSpy(&service, &MermaidService::diagramFinished);
+		service.requestRenderByUrl(url);
+		QTRY_COMPARE_WITH_TIMEOUT(finishedSpy.count(), 1, AsyncWaitTimeoutMs);
+		const std::optional<MermaidService::CachedEntry> cached = service.lookupCachedByUrl(url);
+		QVERIFY(cached.has_value());
+		QVERIFY2(cached->ok, qPrintable(cached->error));
+		QVERIFY(!cached->svg.isEmpty());
+		QVERIFY(cached->logicalSize.width() > 0.0 && cached->logicalSize.height() > 0.0);
+
+		MermaidSvgDocument doc;
+		QVERIFY(doc.load(cached->svg, cached->logicalSize));
+		QVERIFY(doc.isValid());
 	}
 };
 

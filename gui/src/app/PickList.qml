@@ -251,8 +251,9 @@ FocusScope {
 			}
 		}
 
-		ScrollBar.vertical: ThemedScrollBar {}
+		ScrollBar.vertical: ThemedScrollBar { scrollActive: viewScroller.active }
 		SmoothScroller {
+			id: viewScroller
 			parent: view
 			target: view
 		}

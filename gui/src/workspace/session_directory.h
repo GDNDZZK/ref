@@ -55,6 +55,9 @@ public:
 	// Asks the backend again. Immediate when `immediate`, otherwise coalesced after burst changes.
 	void refreshHistory(bool immediate = false);
 	bool historyLoaded() const { return m_historyLoaded; }
+	int knownSessionCount() const { return int(m_knownSessions.size()); }
+	int loadedHistoryPageCount() const { return int(m_loadedHistoryPages.size()); }
+	bool isHistoryPageLoaded(int page) const { return m_loadedHistoryPages.contains(page); }
 	// Drops a persisted session from the list, e.g. after it was deleted.
 	void forgetPersisted(const QString& sessionId);
 	// Takes `info` in, e.g. the answer to a rename, without waiting for the backend's list frame.
@@ -112,6 +115,7 @@ private:
 	bool hasSidebarFilter() const;
 	void setLive(QList<proto::SessionInfo> sessions);
 	void updatePersisted(const proto::SessionInfo& info);
+	void rebuildKnownSessions();
 	void applyHistory();
 	void onFrame(const proto::ServerFrame& frame);
 
@@ -129,11 +133,13 @@ private:
 	QString m_historyQuery;
 	int m_historyRequest = 0;
 	int m_historyEpoch = 0;
+	int m_historyPageToken = 0;
 	int m_unfilteredHistoryRequest = 0;
 	QSet<int> m_loadedHistoryPages;
-	QSet<int> m_loadingHistoryPages;
+	QHash<int, int> m_loadingHistoryPages;
 	bool m_historyLoaded = false;
 	bool m_historyLoading = false;
+	bool m_inHistoryRefresh = false;
 	bool m_watchAll = false;
 };
 

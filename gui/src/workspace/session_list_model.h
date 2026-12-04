@@ -10,6 +10,8 @@
 #include <QStringList>
 #include <QVariantMap>
 
+#include <utility>
+
 namespace refgui::workspace
 {
 
@@ -70,18 +72,24 @@ public:
 		PinnedAtRole,
 		IsLoadedRole,
 	};
+	static constexpr int DefaultMaxCachedPages = 6;
+	static constexpr int MinCachedPages = 2;
 	explicit SessionListModel(QObject* parent = nullptr);
 
 	// Replaces the sessions. Live ones come first, the newest created first; the others follow,
 	// the most recently updated first. Rows that stay are updated, not recreated.
 	void setSessions(const QList<proto::SessionInfo>& sessions);
-	void resetPaged(int total, int pageSize = 50);
+	void resetPaged(int total, int pageSize = 50, int maxCachedPages = -1);
+	void setMaxCachedPages(int maxPages);
 	void setPage(int page, const QList<proto::SessionInfo>& sessions, int total = -1);
-	void refreshPaged(const QList<proto::SessionInfo>& firstPage, int total);
+	bool refreshPaged(const QList<proto::SessionInfo>& firstPage, int total);
 	bool updatePagedSession(const proto::SessionInfo& info);
 	bool removePagedSession(const QString& sessionId);
 	void clearRequestedPage(int page);
 	bool isPaged() const { return m_paged; }
+	int cachedPageCount() const { return int(m_pagedPages.size()); }
+	int maxCachedPages() const { return m_maxCachedPages; }
+	QList<proto::SessionInfo> cachedPagedSessions() const;
 	void setFilter(const QString& filter);
 	const QString& filter() const { return m_filter; }
 	void setCreatorFilter(CreatorFilter filter);
@@ -105,7 +113,7 @@ public:
 	// Whether the unfiltered list has the session.
 	bool contains(const QString& sessionId) const { return m_all.contains(sessionId); }
 	const proto::SessionInfo* find(const QString& sessionId) const;
-	int count() const { return int(m_rows.size()); }
+	int count() const { return m_paged ? m_pagedTotal : int(m_rows.size()); }
 	int pinnedCount() const { return m_pinnedCount; }
 	// All roles of the session (also when filtered out) as a map with the role names as keys; empty when unknown.
 	Q_INVOKABLE QVariantMap get(const QString& sessionId) const;
@@ -163,10 +171,15 @@ private:
 	QVariant roleData(const Row& row, int role) const;
 	bool matchesFilter(const Row& row) const;
 	bool before(const Row& a, const Row& b) const;
+	QList<Row> buildWantedRows();
 	void rebuild();
 	void removeGone(const QList<Row>& wanted);
 	qsizetype findRowFrom(qsizetype start, const QString& sessionId) const;
 	void placeRow(qsizetype i, const Row& wanted);
+	const Row& rowAtSlot(int row) const;
+	void touchPageLru(int page) const;
+	void removeUnusedFromAll(const QList<Row>& removedRows);
+	void evictExcessPages(int keepPage, QList<std::pair<int, int>>& evictedRanges);
 	void emitRowChanged(const QString& id);
 	void refreshPagedKnown();
 	void updatePagedRootColors();
@@ -180,12 +193,15 @@ private:
 	QHash<QString, int> m_liveOrder;
 	QHash<QString, proto::SessionInfo> m_all;
 	QHash<QString, proto::SessionInfo> m_known;
-	QList<Row> m_rows; // the listed ones, in order
+	QList<Row> m_rows; // the listed ones, in order (non-paged mode only)
+	QHash<int, QList<Row>> m_pagedPages;
+	mutable QList<int> m_pageLru;
 	QHash<QString, int> m_liveRootColorIndices;
 	QHash<QString, int> m_allRootColorIndices;
 	int m_pinnedCount = 0;
 	bool m_paged = false;
 	int m_pageSize = 50;
+	int m_maxCachedPages = DefaultMaxCachedPages;
 	int m_pagedTotal = 0;
 	mutable QSet<int> m_requestedPages;
 };

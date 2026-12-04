@@ -260,9 +260,34 @@ bool SessionListModel::before(const Row& a, const Row& b) const
 
 void SessionListModel::setSessions(const QList<proto::SessionInfo>& sessions)
 {
-	m_paged = false;
-	m_pagedTotal = 0;
-	m_requestedPages.clear();
+	if(m_paged)
+	{
+		const int oldCount = count();
+		const int oldPinnedCount = m_pinnedCount;
+		beginResetModel();
+		m_paged = false;
+		m_pagedTotal = 0;
+		m_pagedPages.clear();
+		m_pageLru.clear();
+		m_requestedPages.clear();
+		m_all.clear();
+		for(const proto::SessionInfo& info : sessions)
+		{
+			m_all.insert(info.id, info);
+		}
+		m_rows = buildWantedRows();
+		m_pinnedCount = static_cast<int>(std::ranges::count_if(m_rows, [](const Row& row) { return row.loaded && row.pinned; }));
+		endResetModel();
+		if(count() != oldCount)
+		{
+			emit countChanged();
+		}
+		if(m_pinnedCount != oldPinnedCount)
+		{
+			emit pinnedCountChanged();
+		}
+		return;
+	}
 	m_all.clear();
 	for(const proto::SessionInfo& info : sessions)
 	{
@@ -271,17 +296,22 @@ void SessionListModel::setSessions(const QList<proto::SessionInfo>& sessions)
 	rebuild();
 }
 
-void SessionListModel::resetPaged(int total, int pageSize)
+void SessionListModel::resetPaged(int total, int pageSize, int maxCachedPages)
 {
 	const int oldCount = count();
 	const int oldPinnedCount = m_pinnedCount;
 	beginResetModel();
 	m_paged = true;
 	m_pageSize = std::max(1, pageSize);
+	if(maxCachedPages > 0)
+	{
+		m_maxCachedPages = std::max(MinCachedPages, maxCachedPages);
+	}
 	m_pagedTotal = std::max(0, total);
 	m_all.clear();
 	m_rows.clear();
-	m_rows.resize(m_pagedTotal);
+	m_pagedPages.clear();
+	m_pageLru.clear();
 	m_requestedPages.clear();
 	m_liveRootColorIndices.clear();
 	m_allRootColorIndices.clear();
@@ -297,19 +327,149 @@ void SessionListModel::resetPaged(int total, int pageSize)
 	}
 }
 
+void SessionListModel::setMaxCachedPages(int maxPages)
+{
+	const int clamped = std::max(MinCachedPages, maxPages);
+	if(clamped == m_maxCachedPages)
+	{
+		return;
+	}
+	m_maxCachedPages = clamped;
+	if(!m_paged)
+	{
+		return;
+	}
+	QList<std::pair<int, int>> evictedRanges;
+	evictExcessPages(-1, evictedRanges);
+	if(evictedRanges.isEmpty())
+	{
+		return;
+	}
+	updatePagedRootColors();
+	for(const auto& [evictedPage, oldSize] : std::as_const(evictedRanges))
+	{
+		const int pageStart = evictedPage * m_pageSize;
+		const int pageEnd = std::min(m_pagedTotal - 1, pageStart + oldSize - 1);
+		if(pageStart >= 0 && pageStart <= pageEnd)
+		{
+			emit dataChanged(index(pageStart), index(pageEnd));
+		}
+	}
+	updatePinnedCount();
+	for(const auto& [evictedPage, oldSize] : std::as_const(evictedRanges))
+	{
+		Q_UNUSED(oldSize)
+		emit pageInvalidated(evictedPage);
+	}
+}
+
+QList<proto::SessionInfo> SessionListModel::cachedPagedSessions() const
+{
+	if(!m_paged)
+	{
+		return {};
+	}
+	return m_all.values();
+}
+
+const SessionListModel::Row& SessionListModel::rowAtSlot(int row) const
+{
+	static const Row emptyRow;
+	if(row < 0)
+	{
+		return emptyRow;
+	}
+	if(!m_paged)
+	{
+		return row < m_rows.size() ? m_rows.at(row) : emptyRow;
+	}
+	if(row >= m_pagedTotal || m_pageSize <= 0)
+	{
+		return emptyRow;
+	}
+	const int page = row / m_pageSize;
+	const int slot = row % m_pageSize;
+	const auto it = m_pagedPages.constFind(page);
+	if(it == m_pagedPages.constEnd() || slot >= it->size())
+	{
+		return emptyRow;
+	}
+	return it->at(slot);
+}
+
+void SessionListModel::touchPageLru(int page) const
+{
+	if(m_pageLru.isEmpty() || m_pageLru.back() != page)
+	{
+		m_pageLru.removeOne(page);
+		m_pageLru.append(page);
+	}
+}
+
+void SessionListModel::removeUnusedFromAll(const QList<Row>& removedRows)
+{
+	if(removedRows.isEmpty() || m_all.isEmpty())
+	{
+		return;
+	}
+	QSet<QString> stillCached;
+	for(auto it = m_pagedPages.cbegin(); it != m_pagedPages.cend(); ++it)
+	{
+		for(const Row& row : it.value())
+		{
+			if(row.loaded && !row.id.isEmpty())
+			{
+				stillCached.insert(row.id);
+			}
+		}
+	}
+	for(const Row& row : removedRows)
+	{
+		if(row.loaded && !row.id.isEmpty() && !stillCached.contains(row.id))
+		{
+			m_all.remove(row.id);
+		}
+	}
+}
+
+void SessionListModel::evictExcessPages(int keepPage, QList<std::pair<int, int>>& evictedRanges)
+{
+	while(m_pagedPages.size() > m_maxCachedPages && !m_pageLru.isEmpty())
+	{
+		int victim = -1;
+		for(int i = 0; i < m_pageLru.size(); ++i)
+		{
+			if(m_pageLru.at(i) != keepPage)
+			{
+				victim = m_pageLru.takeAt(i);
+				break;
+			}
+		}
+		if(victim < 0)
+		{
+			break;
+		}
+		const QList<Row> evictedRows = m_pagedPages.take(victim);
+		m_requestedPages.remove(victim);
+		removeUnusedFromAll(evictedRows);
+		evictedRanges.append({victim, int(evictedRows.size())});
+	}
+}
+
 void SessionListModel::setPage(int page, const QList<proto::SessionInfo>& sessions, int total)
 {
-	if(!m_paged || page < 0)
+	if(!m_paged || page < 0 || m_pageSize <= 0)
 	{
 		return;
 	}
 	const int offset = page * m_pageSize;
-	const int filledEnd = sessions.isEmpty() ? 0 : offset + int(sessions.size());
+	const int pageCount = std::min(int(sessions.size()), m_pageSize);
+	const int filledEnd = pageCount == 0 ? 0 : offset + pageCount;
 	const int nextTotal = total >= 0 ? std::max(total, filledEnd) : std::max(m_pagedTotal, filledEnd);
+	QList<int> truncatedInvalidated;
 	if(nextTotal > m_pagedTotal)
 	{
 		beginInsertRows({}, m_pagedTotal, nextTotal - 1);
-		m_rows.resize(nextTotal);
 		m_pagedTotal = nextTotal;
 		endInsertRows();
 		emit countChanged();
@@ -317,131 +477,362 @@ void SessionListModel::setPage(int page, const QList<proto::SessionInfo>& sessio
 	else if(nextTotal < m_pagedTotal)
 	{
 		beginRemoveRows({}, nextTotal, m_pagedTotal - 1);
-		for(int i = nextTotal; i < m_pagedTotal; ++i)
+		m_pagedTotal = nextTotal;
+		QList<Row> droppedRows;
+		for(auto it = m_pagedPages.begin(); it != m_pagedPages.end();)
 		{
-			if(m_rows[i].loaded)
+			const int p = it.key();
+			const int pStart = p * m_pageSize;
+			if(pStart >= m_pagedTotal)
 			{
-				m_all.remove(m_rows[i].id);
+				droppedRows.append(it.value());
+				m_pageLru.removeOne(p);
+				m_requestedPages.remove(p);
+				truncatedInvalidated.append(p);
+				it = m_pagedPages.erase(it);
+			}
+			else if(pStart + int(it->size()) > m_pagedTotal)
+			{
+				const int keepLen = m_pagedTotal - pStart;
+				for(int i = keepLen; i < it->size(); ++i)
+				{
+					droppedRows.append(it->at(i));
+				}
+				it->resize(keepLen);
+				++it;
+			}
+			else
+			{
+				++it;
 			}
 		}
-		m_rows.resize(nextTotal);
-		m_pagedTotal = nextTotal;
-		if(m_pageSize > 0)
-		{
-			const int totalPages = (m_pagedTotal + m_pageSize - 1) / m_pageSize;
-			m_requestedPages.removeIf([totalPages](int p) { return p >= totalPages; });
-		}
+		const int totalPages = (m_pagedTotal + m_pageSize - 1) / m_pageSize;
+		m_requestedPages.removeIf([totalPages](int p) { return p >= totalPages; });
+		removeUnusedFromAll(droppedRows);
 		endRemoveRows();
 		emit countChanged();
 	}
-	for(const proto::SessionInfo& info : sessions)
+	for(int i = 0; i < pageCount; ++i)
 	{
-		m_all.insert(info.id, info);
+		m_all.insert(sessions.at(i).id, sessions.at(i));
 	}
-	for(qsizetype i = 0; i < sessions.size(); ++i)
+	QList<Row> rows;
+	rows.reserve(pageCount);
+	for(int i = 0; i < pageCount; ++i)
 	{
-		const int slot = offset + int(i);
-		if(slot >= m_rows.size())
-		{
-			break;
-		}
-		m_rows[slot] = toRow(sessions.at(i));
+		rows.append(toRow(sessions.at(i)));
 	}
-	m_requestedPages.insert(page);
+	const QList<Row> oldPageRows = m_pagedPages.take(page);
+	if(!rows.isEmpty() && offset < m_pagedTotal)
+	{
+		m_pagedPages.insert(page, rows);
+		touchPageLru(page);
+		m_requestedPages.insert(page);
+	}
+	else
+	{
+		m_pageLru.removeOne(page);
+	}
+	removeUnusedFromAll(oldPageRows);
+	QList<std::pair<int, int>> evictedRanges;
+	evictExcessPages(page, evictedRanges);
 	updatePagedRootColors();
-	if(!sessions.isEmpty() && offset < m_rows.size())
+	if(!rows.isEmpty() && offset < m_pagedTotal)
 	{
-		const int lastSlot = std::min(int(m_rows.size()) - 1, offset + int(sessions.size()) - 1);
+		const int lastSlot = std::min(m_pagedTotal - 1, offset + int(rows.size()) - 1);
 		emit dataChanged(index(offset), index(lastSlot));
 	}
+	for(const auto& [evictedPage, oldSize] : std::as_const(evictedRanges))
+	{
+		const int pageStart = evictedPage * m_pageSize;
+		const int pageEnd = std::min(m_pagedTotal - 1, pageStart + oldSize - 1);
+		if(pageStart >= 0 && pageStart <= pageEnd)
+		{
+			emit dataChanged(index(pageStart), index(pageEnd));
+		}
+	}
 	updatePinnedCount();
+	std::ranges::sort(truncatedInvalidated);
+	for(const int p : std::as_const(truncatedInvalidated))
+	{
+		emit pageInvalidated(p);
+	}
+	for(const auto& [evictedPage, oldSize] : std::as_const(evictedRanges))
+	{
+		Q_UNUSED(oldSize)
+		emit pageInvalidated(evictedPage);
+	}
 }
 
-void SessionListModel::refreshPaged(const QList<proto::SessionInfo>& firstPage, int total)
+bool SessionListModel::refreshPaged(const QList<proto::SessionInfo>& firstPage, int total)
 {
 	if(!m_paged)
 	{
 		resetPaged(total, m_pageSize);
 		setPage(0, firstPage, total);
-		return;
+		return true;
 	}
-	const int oldCount = count();
-	const int nextTotal = std::max(std::max(0, total), int(firstPage.size()));
-	m_all.clear();
-	m_requestedPages.clear();
-	if(nextTotal > 0)
+	const int page0Count = std::min(int(firstPage.size()), m_pageSize);
+	const int nextTotal = std::max(std::max(0, total), page0Count);
+	if(m_pagedTotal == 0 && nextTotal == 0 && page0Count == 0)
 	{
-		m_requestedPages.insert(0);
+		return false;
+	}
+
+	auto page0It = m_pagedPages.find(0);
+	const bool sameStructure = page0It != m_pagedPages.end()
+		&& nextTotal == m_pagedTotal
+		&& page0It->size() == page0Count
+		&& [&] {
+			for(int i = 0; i < page0Count; ++i)
+			{
+				if(page0It->at(i).id != firstPage.at(i).id)
+				{
+					return false;
+				}
+			}
+			return true;
+		}();
+
+	if(sameStructure)
+	{
+		for(int i = 0; i < page0Count; ++i)
+		{
+			m_all.insert(firstPage.at(i).id, firstPage.at(i));
+		}
+		touchPageLru(0);
+		if(nextTotal > 0)
+		{
+			m_requestedPages.insert(0);
+		}
+		for(int i = 0; i < page0Count; ++i)
+		{
+			Row next = toRow(firstPage.at(i));
+			if(!next.rootId.isEmpty())
+			{
+				next.rootColorIndex = m_allRootColorIndices.value(next.rootId, -1);
+			}
+			if(page0It->at(i) != next)
+			{
+				(*page0It)[i] = std::move(next);
+				emit dataChanged(index(i), index(i));
+			}
+		}
+		updatePagedRootColors();
+		updatePinnedCount();
+		return false;
+	}
+
+	QList<std::pair<int, int>> clearedLaterPages;
+	QList<int> laterKeys;
+	for(auto it = m_pagedPages.cbegin(); it != m_pagedPages.cend(); ++it)
+	{
+		if(it.key() > 0)
+		{
+			laterKeys.append(it.key());
+		}
+	}
+	std::ranges::sort(laterKeys);
+	for(const int p : std::as_const(laterKeys))
+	{
+		const QList<Row> removed = m_pagedPages.take(p);
+		m_pageLru.removeOne(p);
+		clearedLaterPages.append({p, int(removed.size())});
+	}
+	m_requestedPages.removeIf([](int p) { return p > 0; });
+
+	m_all.clear();
+	for(int i = 0; i < page0Count; ++i)
+	{
+		m_all.insert(firstPage.at(i).id, firstPage.at(i));
 	}
 	QList<Row> wanted;
-	wanted.reserve(firstPage.size());
-	QSet<QString> keepIds;
-	keepIds.reserve(firstPage.size());
-	for(const proto::SessionInfo& info : firstPage)
+	wanted.reserve(page0Count);
+	for(int i = 0; i < page0Count; ++i)
 	{
-		m_all.insert(info.id, info);
-		keepIds.insert(info.id);
-		wanted.append(toRow(info));
+		Row row = toRow(firstPage.at(i));
+		if(!row.rootId.isEmpty())
+		{
+			row.rootColorIndex = m_allRootColorIndices.value(row.rootId, -1);
+		}
+		wanted.append(std::move(row));
 	}
 
-	// Remove non-surviving runs in batches from back to front so surviving page-0 delegates
-	// (e.g. a HistoryRow whose ContextMenu is closing) stay alive across filter refreshes.
-	QSet<QString> keptSeen;
-	keptSeen.reserve(firstPage.size());
-	qsizetype runEnd = -1;
-	const auto flushRun = [this, &runEnd](qsizetype runStart) {
-		if(runEnd < runStart)
-		{
-			return;
-		}
-		beginRemoveRows({}, int(runStart), int(runEnd));
-		m_rows.remove(runStart, runEnd - runStart + 1);
-		endRemoveRows();
-		runEnd = -1;
-	};
-	for(qsizetype i = m_rows.size() - 1; i >= 0; --i)
+	const int oldCount = m_pagedTotal;
+	if(nextTotal > m_pagedTotal)
 	{
-		const Row& row = m_rows.at(i);
-		const bool keep = row.loaded && keepIds.contains(row.id) && !keptSeen.contains(row.id);
-		if(keep)
-		{
-			flushRun(i + 1);
-			keptSeen.insert(row.id);
-		}
-		else if(runEnd < 0)
-		{
-			runEnd = i;
-		}
-	}
-	flushRun(0);
-
-	for(qsizetype i = 0; i < wanted.size(); ++i)
-	{
-		placeRow(i, wanted.at(i));
-	}
-	if(nextTotal > int(m_rows.size()))
-	{
-		beginInsertRows({}, int(m_rows.size()), nextTotal - 1);
-		m_rows.resize(nextTotal);
+		beginInsertRows({}, m_pagedTotal, nextTotal - 1);
+		m_pagedTotal = nextTotal;
 		endInsertRows();
 	}
-	m_pagedTotal = int(m_rows.size());
+
+	int clearedPage0Size = 0;
+	if(page0Count == 0)
+	{
+		const QList<Row> removedPage0 = m_pagedPages.take(0);
+		clearedPage0Size = int(removedPage0.size());
+		m_pageLru.removeOne(0);
+		m_requestedPages.remove(0);
+	}
+	{
+		if(!m_pagedPages.contains(0))
+		{
+			m_pagedPages.insert(0, wanted);
+			emit dataChanged(index(0), index(page0Count - 1));
+		}
+		else
+		{
+			QList<Row>& page0 = m_pagedPages[0];
+			const int oldP0 = int(page0.size());
+			if(oldP0 < page0Count)
+			{
+				page0.resize(page0Count);
+			}
+			for(int i = 0; i < page0Count; ++i)
+			{
+				const QString& targetId = wanted.at(i).id;
+				if(page0.at(i).id != targetId)
+				{
+					int found = -1;
+					for(int j = i + 1; j < page0.size(); ++j)
+					{
+						if(page0.at(j).loaded && page0.at(j).id == targetId)
+						{
+							found = j;
+							break;
+						}
+					}
+					if(found >= 0)
+					{
+						beginMoveRows({}, found, found, {}, i);
+						page0.move(found, i);
+						endMoveRows();
+					}
+					else
+					{
+						bool currentNeededLater = false;
+						if(page0.at(i).loaded)
+						{
+							for(int w = i + 1; w < page0Count; ++w)
+							{
+								if(wanted.at(w).id == page0.at(i).id)
+								{
+									currentNeededLater = true;
+									break;
+								}
+							}
+						}
+						if(currentNeededLater)
+						{
+							int swapIdx = -1;
+							for(int k = i + 1; k < page0.size(); ++k)
+							{
+								bool neededLater = false;
+								if(page0.at(k).loaded)
+								{
+									for(int w = i + 1; w < page0Count; ++w)
+									{
+										if(wanted.at(w).id == page0.at(k).id)
+										{
+											neededLater = true;
+											break;
+										}
+									}
+								}
+								if(!neededLater)
+								{
+									swapIdx = k;
+									break;
+								}
+							}
+							if(swapIdx >= 0)
+							{
+								beginMoveRows({}, swapIdx, swapIdx, {}, i);
+								page0.move(swapIdx, i);
+								endMoveRows();
+							}
+						}
+					}
+				}
+				if(page0.at(i) != wanted.at(i))
+				{
+					page0[i] = wanted.at(i);
+					emit dataChanged(index(i), index(i));
+				}
+			}
+			const int currentSize = int(page0.size());
+			page0.resize(page0Count);
+			if(currentSize > page0Count && page0Count < nextTotal)
+			{
+				const int tailEnd = std::min(nextTotal - 1, currentSize - 1);
+				if(page0Count <= tailEnd)
+				{
+					emit dataChanged(index(page0Count), index(tailEnd));
+				}
+			}
+		}
+		touchPageLru(0);
+		m_requestedPages.insert(0);
+	}
+
+	if(nextTotal < m_pagedTotal)
+	{
+		beginRemoveRows({}, nextTotal, m_pagedTotal - 1);
+		m_pagedTotal = nextTotal;
+		endRemoveRows();
+	}
+
+	if(clearedPage0Size > 0 && m_pagedTotal > 0)
+	{
+		const int page0End = std::min(m_pagedTotal - 1, clearedPage0Size - 1);
+		if(page0End >= 0)
+		{
+			emit dataChanged(index(0), index(page0End));
+		}
+	}
+	for(const auto& [clearedPage, oldSize] : std::as_const(clearedLaterPages))
+	{
+		const int pageStart = clearedPage * m_pageSize;
+		const int pageEnd = std::min(m_pagedTotal - 1, pageStart + oldSize - 1);
+		if(pageStart >= 0 && pageStart <= pageEnd)
+		{
+			emit dataChanged(index(pageStart), index(pageEnd));
+		}
+	}
+
 	updatePagedRootColors();
 	updatePinnedCount();
-	if(count() != oldCount)
+	if(m_pagedTotal != oldCount)
 	{
 		emit countChanged();
 	}
+	if(clearedPage0Size > 0 && m_pagedTotal > 0)
+	{
+		emit pageInvalidated(0);
+	}
+	for(const auto& [clearedPage, oldSize] : std::as_const(clearedLaterPages))
+	{
+		Q_UNUSED(oldSize)
+		emit pageInvalidated(clearedPage);
+	}
+	return true;
 }
 
 bool SessionListModel::updatePagedSession(const proto::SessionInfo& info)
 {
-	if(!m_paged || info.id.isEmpty())
+	if(!m_paged || info.id.isEmpty() || m_pageSize <= 0)
 	{
 		return false;
 	}
 	const int pos = indexOf(info.id);
 	if(pos < 0)
+	{
+		return false;
+	}
+	const int page = pos / m_pageSize;
+	const int slot = pos % m_pageSize;
+	auto it = m_pagedPages.find(page);
+	if(it == m_pagedPages.end() || slot >= it->size())
 	{
 		return false;
 	}
@@ -451,9 +842,9 @@ bool SessionListModel::updatePagedSession(const proto::SessionInfo& info)
 	{
 		next.rootColorIndex = m_allRootColorIndices.value(next.rootId, -1);
 	}
-	if(m_rows[pos] != next)
+	if(it->at(slot) != next)
 	{
-		m_rows[pos] = std::move(next);
+		(*it)[slot] = std::move(next);
 		emit dataChanged(index(pos), index(pos));
 	}
 	updatePagedRootColors();
@@ -463,7 +854,7 @@ bool SessionListModel::updatePagedSession(const proto::SessionInfo& info)
 
 bool SessionListModel::removePagedSession(const QString& sessionId)
 {
-	if(!m_paged || sessionId.isEmpty())
+	if(!m_paged || sessionId.isEmpty() || m_pageSize <= 0)
 	{
 		return false;
 	}
@@ -472,48 +863,107 @@ bool SessionListModel::removePagedSession(const QString& sessionId)
 	{
 		return false;
 	}
+	const int startPage = pos / m_pageSize;
+	const int slot = pos % m_pageSize;
+	auto startIt = m_pagedPages.find(startPage);
+	if(startIt == m_pagedPages.end() || slot >= startIt->size())
+	{
+		return false;
+	}
 	QList<int> invalidatedPages;
+	QList<int> invalidatedRangePages;
 	beginRemoveRows({}, pos, pos);
 	m_all.remove(sessionId);
-	m_rows.removeAt(pos);
-	m_pagedTotal = int(m_rows.size());
-	if(m_pageSize > 0)
+	const int oldTotal = m_pagedTotal;
+	m_pagedTotal = std::max(0, m_pagedTotal - 1);
+	int lastContig = startPage;
+	while(m_pagedPages.contains(lastContig + 1))
 	{
-		const int startPage = pos / m_pageSize;
-		const int totalPages = (m_pagedTotal + m_pageSize - 1) / m_pageSize;
-		for(int page = startPage; page < totalPages; ++page)
+		++lastContig;
+	}
+	startIt->removeAt(slot);
+	for(int p = startPage; p < lastContig; ++p)
+	{
+		QList<Row>& cur = m_pagedPages[p];
+		QList<Row>& next = m_pagedPages[p + 1];
+		if(!next.isEmpty())
 		{
-			const int pageStart = page * m_pageSize;
-			const int pageEnd = std::min(m_pagedTotal, pageStart + m_pageSize);
-			const bool hasUnloaded = std::any_of(
-				m_rows.cbegin() + pageStart,
-				m_rows.cbegin() + pageEnd,
-				[](const Row& r) { return !r.loaded; });
-			if(hasUnloaded)
-			{
-				m_requestedPages.remove(page);
-				invalidatedPages.append(page);
-			}
-		}
-		for(auto it = m_requestedPages.begin(); it != m_requestedPages.end();)
-		{
-			if(*it >= totalPages)
-			{
-				invalidatedPages.append(*it);
-				it = m_requestedPages.erase(it);
-			}
-			else
-			{
-				++it;
-			}
+			cur.append(next.takeFirst());
 		}
 	}
+	QList<Row> droppedRows;
+	const bool lastContigIsLastPage = oldTotal <= (lastContig + 1) * m_pageSize;
+	const int expectedLastContigSize = std::min(m_pageSize, std::max(0, m_pagedTotal - lastContig * m_pageSize));
+	if(lastContigIsLastPage && m_pagedPages.value(lastContig).size() == expectedLastContigSize)
+	{
+		if(m_pagedPages.value(lastContig).isEmpty())
+		{
+			m_pagedPages.remove(lastContig);
+			m_pageLru.removeOne(lastContig);
+			m_requestedPages.remove(lastContig);
+		}
+	}
+	else
+	{
+		const QList<Row> removed = m_pagedPages.take(lastContig);
+		m_pageLru.removeOne(lastContig);
+		m_requestedPages.remove(lastContig);
+		droppedRows.append(removed);
+		invalidatedPages.append(lastContig);
+		invalidatedRangePages.append(lastContig);
+	}
+	QList<int> nonContigPages;
+	for(auto it = m_pagedPages.cbegin(); it != m_pagedPages.cend(); ++it)
+	{
+		if(it.key() > lastContig)
+		{
+			nonContigPages.append(it.key());
+		}
+	}
+	std::ranges::sort(nonContigPages);
+	for(const int p : std::as_const(nonContigPages))
+	{
+		const QList<Row> removed = m_pagedPages.take(p);
+		m_pageLru.removeOne(p);
+		m_requestedPages.remove(p);
+		droppedRows.append(removed);
+		invalidatedPages.append(p);
+		invalidatedRangePages.append(p);
+	}
+	const int totalPages = (m_pagedTotal + m_pageSize - 1) / m_pageSize;
+	for(auto it = m_requestedPages.begin(); it != m_requestedPages.end();)
+	{
+		if(*it >= totalPages || (*it >= startPage && !m_pagedPages.contains(*it)))
+		{
+			if(!invalidatedPages.contains(*it))
+			{
+				invalidatedPages.append(*it);
+			}
+			it = m_requestedPages.erase(it);
+		}
+		else
+		{
+			++it;
+		}
+	}
+	removeUnusedFromAll(droppedRows);
 	endRemoveRows();
+	for(const int p : std::as_const(invalidatedRangePages))
+	{
+		const int pageStart = p * m_pageSize;
+		const int pageEnd = std::min(m_pagedTotal - 1, pageStart + m_pageSize - 1);
+		if(pageStart >= 0 && pageStart <= pageEnd)
+		{
+			emit dataChanged(index(pageStart), index(pageEnd));
+		}
+	}
+	std::ranges::sort(invalidatedPages);
 	for(const int page : std::as_const(invalidatedPages))
 	{
 		emit pageInvalidated(page);
 	}
 	emit countChanged();
+	updatePagedRootColors();
 	updatePinnedCount();
 	return true;
 }
@@ -697,11 +1147,32 @@ int SessionListModel::indexOf(const QString& sessionId) const
 	{
 		return -1;
 	}
-	for(qsizetype i = 0; i < m_rows.size(); ++i)
+	if(!m_paged)
 	{
-		if(m_rows[i].loaded && m_rows[i].id == sessionId)
+		for(qsizetype i = 0; i < m_rows.size(); ++i)
 		{
-			return int(i);
+			if(m_rows[i].loaded && m_rows[i].id == sessionId)
+			{
+				return int(i);
+			}
+		}
+		return -1;
+	}
+	if(m_pageSize <= 0)
+	{
+		return -1;
+	}
+	for(auto it = m_pagedPages.cbegin(); it != m_pagedPages.cend(); ++it)
+	{
+		const int base = it.key() * m_pageSize;
+		const QList<Row>& rows = it.value();
+		for(qsizetype i = 0; i < rows.size(); ++i)
+		{
+			if(rows[i].loaded && rows[i].id == sessionId)
+			{
+				const int pos = base + int(i);
+				return pos < m_pagedTotal ? pos : -1;
+			}
 		}
 	}
 	return -1;
@@ -709,11 +1180,13 @@ int SessionListModel::indexOf(const QString& sessionId) const
 
 bool SessionListModel::isLiveAt(int row) const
 {
-	return row >= 0 && row < m_rows.size() && m_rows[row].loaded && m_rows[row].live;
+	const Row& item = rowAtSlot(row);
+	return item.loaded && item.live;
 }
 bool SessionListModel::isPinnedAt(int row) const
 {
-	return row >= 0 && row < m_rows.size() && m_rows[row].loaded && m_rows[row].pinned;
+	const Row& item = rowAtSlot(row);
+	return item.loaded && item.pinned;
 }
 
 const proto::SessionInfo* SessionListModel::find(const QString& sessionId) const
@@ -795,9 +1268,7 @@ void SessionListModel::placeRow(qsizetype i, const Row& wanted)
 	}
 }
 
-// Brings m_rows to the wanted list with the fewest row operations: removes what is gone,
-// then goes through the wanted rows in order and moves, inserts or updates each one.
-void SessionListModel::rebuild()
+QList<SessionListModel::Row> SessionListModel::buildWantedRows()
 {
 	QList<Row> allRows;
 	allRows.reserve(m_all.size());
@@ -833,6 +1304,14 @@ void SessionListModel::rebuild()
 		}
 	}
 	std::ranges::sort(wanted, [this](const Row& a, const Row& b) { return before(a, b); });
+	return wanted;
+}
+
+// Brings m_rows to the wanted list with the fewest row operations: removes what is gone,
+// then goes through the wanted rows in order and moves, inserts or updates each one.
+void SessionListModel::rebuild()
+{
+	const QList<Row> wanted = buildWantedRows();
 
 	const int oldCount = count();
 	const int oldPinnedCount = m_pinnedCount;
@@ -855,7 +1334,31 @@ void SessionListModel::rebuild()
 void SessionListModel::updatePinnedCount()
 {
 	const int oldPinnedCount = m_pinnedCount;
-	m_pinnedCount = static_cast<int>(std::ranges::count_if(m_rows, [](const Row& row) { return row.loaded && row.pinned; }));
+	if(!m_paged)
+	{
+		m_pinnedCount = static_cast<int>(std::ranges::count_if(m_rows, [](const Row& row) { return row.loaded && row.pinned; }));
+	}
+	else
+	{
+		int pinned = 0;
+		for(auto it = m_pagedPages.cbegin(); it != m_pagedPages.cend(); ++it)
+		{
+			const int base = it.key() * m_pageSize;
+			const QList<Row>& rows = it.value();
+			for(qsizetype i = 0; i < rows.size(); ++i)
+			{
+				if(base + int(i) >= m_pagedTotal)
+				{
+					break;
+				}
+				if(rows[i].loaded && rows[i].pinned)
+				{
+					++pinned;
+				}
+			}
+		}
+		m_pinnedCount = pinned;
+	}
 	if(m_pinnedCount != oldPinnedCount)
 	{
 		emit pinnedCountChanged();
@@ -865,68 +1368,95 @@ void SessionListModel::updatePinnedCount()
 void SessionListModel::updatePagedRootColors()
 {
 	QSet<QString> rootIds;
-	for(const Row& row : std::as_const(m_rows))
+	for(auto it = m_pagedPages.cbegin(); it != m_pagedPages.cend(); ++it)
 	{
-		if(row.loaded && !row.rootId.isEmpty())
+		for(const Row& row : it.value())
 		{
-			rootIds.insert(row.rootId);
+			if(row.loaded && !row.rootId.isEmpty())
+			{
+				rootIds.insert(row.rootId);
+			}
 		}
 	}
 	m_allRootColorIndices = assignRootColorIndices(rootIds);
-	for(qsizetype i = 0; i < m_rows.size(); ++i)
+	for(auto it = m_pagedPages.begin(); it != m_pagedPages.end(); ++it)
 	{
-		if(!m_rows[i].loaded || m_rows[i].rootId.isEmpty())
+		const int base = it.key() * m_pageSize;
+		QList<Row>& rows = it.value();
+		for(qsizetype i = 0; i < rows.size(); ++i)
 		{
-			continue;
-		}
-		const int colorIdx = m_allRootColorIndices.value(m_rows[i].rootId, -1);
-		if(m_rows[i].rootColorIndex != colorIdx)
-		{
-			m_rows[i].rootColorIndex = colorIdx;
-			emit dataChanged(index(int(i)), index(int(i)), {RootColorIndexRole});
+			if(!rows[i].loaded || rows[i].rootId.isEmpty())
+			{
+				continue;
+			}
+			const int pos = base + int(i);
+			if(pos >= m_pagedTotal)
+			{
+				break;
+			}
+			const int colorIdx = m_allRootColorIndices.value(rows[i].rootId, -1);
+			if(rows[i].rootColorIndex != colorIdx)
+			{
+				rows[i].rootColorIndex = colorIdx;
+				emit dataChanged(index(pos), index(pos), {RootColorIndexRole});
+			}
 		}
 	}
 }
 
 void SessionListModel::refreshPagedKnown()
 {
-	for(qsizetype i = 0; i < m_rows.size(); ++i)
+	for(auto pageIt = m_pagedPages.begin(); pageIt != m_pagedPages.end(); ++pageIt)
 	{
-		if(!m_rows[i].loaded)
+		const int base = pageIt.key() * m_pageSize;
+		QList<Row>& rows = pageIt.value();
+		for(qsizetype i = 0; i < rows.size(); ++i)
 		{
-			continue;
-		}
-		const auto it = m_all.constFind(m_rows[i].id);
-		if(it == m_all.constEnd())
-		{
-			continue;
-		}
-		Row updated = toRow(*it);
-		updated.rootColorIndex = m_rows[i].rootColorIndex;
-		if(m_rows[i] != updated)
-		{
-			m_rows[i] = std::move(updated);
-			emit dataChanged(index(int(i)), index(int(i)));
+			if(!rows[i].loaded)
+			{
+				continue;
+			}
+			const int pos = base + int(i);
+			if(pos >= m_pagedTotal)
+			{
+				break;
+			}
+			const auto it = m_all.constFind(rows[i].id);
+			if(it == m_all.constEnd())
+			{
+				continue;
+			}
+			Row updated = toRow(*it);
+			updated.rootColorIndex = rows[i].rootColorIndex;
+			if(rows[i] != updated)
+			{
+				rows[i] = std::move(updated);
+				emit dataChanged(index(pos), index(pos));
+			}
 		}
 	}
 	updatePagedRootColors();
 }
 int SessionListModel::rowCount(const QModelIndex& parent) const
 {
-	return parent.isValid() ? 0 : int(m_rows.size());
+	return parent.isValid() ? 0 : count();
 }
 
 QVariant SessionListModel::data(const QModelIndex& index, int role) const
 {
-	if(!index.isValid() || index.row() < 0 || index.row() >= m_rows.size())
+	if(!index.isValid() || index.row() < 0 || index.row() >= count())
 	{
 		return {};
 	}
-	const Row& row = m_rows[index.row()];
-	if(m_paged && !row.loaded && m_pageSize > 0)
+	const Row& row = rowAtSlot(index.row());
+	if(m_paged && m_pageSize > 0)
 	{
 		const int page = index.row() / m_pageSize;
-		if(!m_requestedPages.contains(page))
+		if(row.loaded)
+		{
+			touchPageLru(page);
+		}
+		else if(!m_requestedPages.contains(page))
 		{
 			m_requestedPages.insert(page);
 			auto* self = const_cast<SessionListModel*>(this);
@@ -959,11 +1489,11 @@ QVariantMap SessionListModel::get(const QString& sessionId) const
 
 QVariantMap SessionListModel::rowAt(int row) const
 {
-	if(row < 0 || row >= m_rows.size())
+	if(row < 0 || row >= count())
 	{
 		return {};
 	}
-	const Row& item = m_rows[row];
+	const Row& item = rowAtSlot(row);
 	QVariantMap map;
 	const QHash<int, QByteArray> names = roleNames();
 	for(auto it = names.cbegin(); it != names.cend(); ++it)

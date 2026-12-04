@@ -5,6 +5,7 @@
 #include <QJSEngine>
 #include <QJSValue>
 #include <QPainter>
+#include <QRectF>
 #include <QRegularExpression>
 #include <QSvgRenderer>
 
@@ -436,6 +437,24 @@ MermaidRenderResult executeRender(EngineState& state, const QString& source, con
 	return {true, postProcessSvg(rawSvg, theme), logicalSize, {}};
 }
 
+QSizeF resolveSvgLogicalSize(const QSvgRenderer& renderer, const QSizeF& logicalSize)
+{
+	QSizeF baseSize = logicalSize;
+	if(!baseSize.isValid() || baseSize.isEmpty())
+	{
+		baseSize = QSizeF(renderer.defaultSize());
+	}
+	if(!baseSize.isValid() || baseSize.isEmpty())
+	{
+		baseSize = renderer.viewBoxF().size();
+	}
+	if(!baseSize.isValid() || baseSize.isEmpty())
+	{
+		return {};
+	}
+	return baseSize;
+}
+
 } // namespace
 
 QString MermaidTheme::cacheKey() const
@@ -529,20 +548,11 @@ QImage rasterizeMermaidSvg(const QByteArray& svg, const QSizeF& logicalSize, qre
 		return {};
 	}
 
-	QSizeF baseSize = logicalSize;
-	if(!baseSize.isValid() || baseSize.isEmpty())
-	{
-		baseSize = QSizeF(renderer.defaultSize());
-	}
-	if(!baseSize.isValid() || baseSize.isEmpty())
-	{
-		baseSize = renderer.viewBoxF().size();
-	}
+	const QSizeF baseSize = resolveSvgLogicalSize(renderer, logicalSize);
 	if(!baseSize.isValid() || baseSize.isEmpty())
 	{
 		return {};
 	}
-
 	const qreal safeDpr = (std::isfinite(dpr) && dpr > 0.0) ? dpr : 1.0;
 	QSizeF targetPx;
 	if(requestedSize.isValid() && !requestedSize.isEmpty())
@@ -575,6 +585,67 @@ QImage rasterizeMermaidSvg(const QByteArray& svg, const QSizeF& logicalSize, qre
 	painter.end();
 	image.setDevicePixelRatio(safeDpr);
 	return image;
+}
+
+MermaidSvgDocument::MermaidSvgDocument() = default;
+
+MermaidSvgDocument::~MermaidSvgDocument() = default;
+
+MermaidSvgDocument::MermaidSvgDocument(MermaidSvgDocument&&) noexcept = default;
+
+MermaidSvgDocument& MermaidSvgDocument::operator=(MermaidSvgDocument&&) noexcept = default;
+
+bool MermaidSvgDocument::load(const QByteArray& svg, const QSizeF& logicalSize)
+{
+	if(svg.isEmpty())
+	{
+		clear();
+		return false;
+	}
+	auto renderer = std::make_unique<QSvgRenderer>(svg);
+	if(!renderer->isValid())
+	{
+		clear();
+		return false;
+	}
+	const QSizeF resolvedSize = resolveSvgLogicalSize(*renderer, logicalSize);
+	if(!resolvedSize.isValid() || resolvedSize.isEmpty())
+	{
+		clear();
+		return false;
+	}
+	m_renderer = std::move(renderer);
+	m_logicalSize = resolvedSize;
+	return true;
+}
+
+void MermaidSvgDocument::clear()
+{
+	m_renderer.reset();
+	m_logicalSize = {};
+}
+
+bool MermaidSvgDocument::isValid() const
+{
+	return m_renderer != nullptr && m_renderer->isValid() && m_logicalSize.isValid() && !m_logicalSize.isEmpty();
+}
+
+QSizeF MermaidSvgDocument::logicalSize() const
+{
+	return m_logicalSize;
+}
+
+void MermaidSvgDocument::render(QPainter* painter, const QRectF& targetRect) const
+{
+	if(painter == nullptr || !isValid() || targetRect.isEmpty())
+	{
+		return;
+	}
+	painter->save();
+	painter->setRenderHint(QPainter::Antialiasing, true);
+	painter->setRenderHint(QPainter::TextAntialiasing, true);
+	m_renderer->render(painter, targetRect);
+	painter->restore();
 }
 
 MermaidRenderer::MermaidRenderer() = default;

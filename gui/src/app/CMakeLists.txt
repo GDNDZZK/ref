@@ -26,6 +26,8 @@ qt_add_qml_module(ref-gui
 		smooth_wheel_item.h
 		link_colorizer.cpp
 		link_colorizer.h
+		mermaid_svg_item.cpp
+		mermaid_svg_item.h
 		notification_center_type.h
 		question_prompt_type.h
 		qml_types.h

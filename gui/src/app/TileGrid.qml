@@ -105,8 +105,12 @@ Item {
 		interactive: !grid.zoomed
 		boundsBehavior: Flickable.StopAtBounds
 
-		ScrollBar.vertical: ThemedScrollBar { visible: !grid.zoomed }
+		ScrollBar.vertical: ThemedScrollBar {
+			visible: !grid.zoomed
+			scrollActive: flickScroller.active
+		}
 		SmoothScroller {
+			id: flickScroller
 			parent: flick
 			target: flick
 			enabled: !grid.zoomed

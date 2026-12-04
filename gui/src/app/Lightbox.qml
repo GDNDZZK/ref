@@ -31,6 +31,7 @@ Item {
 	readonly property bool hasMultiple: images.length > 1
 	readonly property string counterText: hasMultiple && currentIndex >= 0 ? (currentIndex + 1) + " / " + images.length : ""
 	readonly property bool isExternalSource: Boolean(image && image.sourceUrl)
+	readonly property bool isMermaidSource: Boolean(image && image.sourceUrl && image.sourceUrl.toString().startsWith("image://mermaid/"))
 	readonly property string captionText: {
 		if (!image)
 			return ""
@@ -249,26 +250,41 @@ Item {
 
 		Behavior on scale { NumberAnimation { duration: Motion.standard; easing.type: Motion.ease } }
 
+		MermaidSvgItem {
+			id: mermaidSvg
+			objectName: "lightboxMermaidSvg"
+			anchors.fill: parent
+			visible: lightbox.isMermaidSource
+			service: typeof Mermaid !== "undefined" ? Mermaid : null
+			sourceUrl: lightbox.isMermaidSource ? lightbox.image.sourceUrl.toString() : ""
+			zoom: lightbox.zoom
+			panX: lightbox.panX
+			panY: lightbox.panY
+		}
+
 		Item {
 			id: stage
 			x: (viewport.width - width) / 2 + lightbox.panX
 			y: (viewport.height - height) / 2 + lightbox.panY
-			width: picture.width * lightbox.zoom
-			height: picture.height * lightbox.zoom
+			width: (lightbox.isMermaidSource ? mermaidSvg.baseWidth : picture.width) * lightbox.zoom
+			height: (lightbox.isMermaidSource ? mermaidSvg.baseHeight : picture.height) * lightbox.zoom
 
 			// Not enlarged past its own size at 1x, one picture pixel to one device pixel.
 			Image {
 				id: picture
 				anchors.centerIn: parent
+				visible: !lightbox.isMermaidSource
 				width: Math.min(viewport.width, implicitWidth / Math.max(1, Screen.devicePixelRatio))
 				height: Math.min(viewport.height, implicitHeight / Math.max(1, Screen.devicePixelRatio))
 				scale: lightbox.zoom
 				asynchronous: true
 				fillMode: Image.PreserveAspectFit
 				smooth: lightbox.zoom !== 1.0
-				source: lightbox.image && lightbox.image.sourceUrl
-					? lightbox.image.sourceUrl
-					: (lightbox.image && lightbox.image.id ? "image://chatimage/" + lightbox.sessionId + "/" + lightbox.image.id : "")
+				source: lightbox.isMermaidSource
+					? ""
+					: (lightbox.image && lightbox.image.sourceUrl
+						? lightbox.image.sourceUrl
+						: (lightbox.image && lightbox.image.id ? "image://chatimage/" + lightbox.sessionId + "/" + lightbox.image.id : ""))
 				cache: false
 			}
 

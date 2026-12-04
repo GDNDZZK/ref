@@ -86,6 +86,9 @@ private slots:
 	void historyFiltersCwdResolvesLiveCreatorsDebouncesAndDropsStale();
 	void pinnedSessionsSortFirstByPinnedAtAndExposePinnedRoles();
 	void pagedHistoryModelRequestsPagesAndDropsStale();
+	void pagedSparseStorageAndLruEviction();
+	void refreshPagedAvoidsCollapseAndPreservesLaterPages();
+	void directoryPagedMemoryRemainsBoundedAcrossManyPages();
 };
 
 void TstSessionList::sortsLiveByCreationAndHistoryByUpdate()
@@ -790,6 +793,9 @@ void TstSessionList::pagedHistoryModelRequestsPagesAndDropsStale()
 	QCOMPARE(fullPaged.count(), 4);
 	QCOMPARE(fullPaged.index(0).data(SessionListModel::SessionIdRole).toString(), u"p_new"_s);
 	QVERIFY(!fullPaged.index(2).data(SessionListModel::IsLoadedRole).toBool());
+	QCOMPARE(fullInvalidatedSpy.count(), 1);
+	QCOMPARE(fullInvalidatedSpy.first().first().toInt(), 1);
+	fullInvalidatedSpy.clear();
 	QVERIFY(fullPaged.removePagedSession(u"p_new"_s));
 	QCOMPARE(fullPaged.count(), 3);
 	QVERIFY(fullInvalidatedSpy.count() >= 1);
@@ -888,6 +894,205 @@ void TstSessionList::pagedHistoryModelRequestsPagesAndDropsStale()
 	QTRY_COMPARE(historyRequests.last().value(u"query"_s).toString(), u"old_server"_s);
 	QTRY_COMPARE(directory.history().count(), 1);
 	QCOMPARE(ids(directory.history()), (QStringList{u"item_0"_s}));
+}
+
+void TstSessionList::pagedSparseStorageAndLruEviction()
+{
+	constexpr int HugeTotal = 100'000'000;
+	constexpr int PageSize = 50;
+	const auto makePage = [](int page) {
+		QList<proto::SessionInfo> items;
+		items.reserve(PageSize);
+		for(int i = 0; i < PageSize; ++i)
+		{
+			const int globalIdx = page * PageSize + i;
+			items.append(stored(u"s_%1_%2"_s.arg(page).arg(i), 1000000 - globalIdx));
+		}
+		return items;
+	};
+
+	SessionListModel model;
+	QSignalSpy inserted(&model, &QAbstractItemModel::rowsInserted);
+	QSignalSpy removed(&model, &QAbstractItemModel::rowsRemoved);
+	QSignalSpy invalidated(&model, &SessionListModel::pageInvalidated);
+	QSignalSpy needed(&model, &SessionListModel::pageNeeded);
+
+	model.resetPaged(HugeTotal, PageSize, 3);
+	QCOMPARE(model.count(), HugeTotal);
+	QCOMPARE(model.rowCount(), HugeTotal);
+	QCOMPARE(model.maxCachedPages(), 3);
+	QCOMPARE(model.cachedPageCount(), 0);
+
+	model.setPage(0, makePage(0), HugeTotal);
+	model.setPage(1, makePage(1), HugeTotal);
+	model.setPage(2, makePage(2), HugeTotal);
+	QCOMPARE(model.cachedPageCount(), 3);
+	QCOMPARE(invalidated.count(), 0);
+
+	// Touch page 0 so page 1 becomes the least recently used page.
+	QCOMPARE(model.index(5).data(SessionListModel::SessionIdRole).toString(), u"s_0_5"_s);
+
+	// Loading page 3 evicts page 1 without any rowsRemoved/rowsInserted jumps.
+	model.setPage(3, makePage(3), HugeTotal);
+	QCOMPARE(model.cachedPageCount(), 3);
+	QCOMPARE(invalidated.count(), 1);
+	QCOMPARE(invalidated.last().first().toInt(), 1);
+	QVERIFY(model.index(5).data(SessionListModel::IsLoadedRole).toBool());
+	QVERIFY(!model.index(55).data(SessionListModel::IsLoadedRole).toBool());
+	QCoreApplication::processEvents();
+	QCOMPARE(needed.count(), 1);
+	QCOMPARE(needed.last().first().toInt(), 1);
+
+	// Loading page 4 evicts page 2.
+	model.setPage(4, makePage(4), HugeTotal);
+	QCOMPARE(model.cachedPageCount(), 3);
+	QCOMPARE(invalidated.count(), 2);
+	QCOMPARE(invalidated.last().first().toInt(), 2);
+	QCOMPARE(model.cachedPagedSessions().size(), 150);
+	QCOMPARE(model.indexOf(u"s_1_0"_s), -1);
+	QCOMPARE(model.indexOf(u"s_2_0"_s), -1);
+	QVERIFY(!model.contains(u"s_2_0"_s));
+	QCOMPARE(removed.count(), 0);
+	QCOMPARE(inserted.count(), 0);
+
+	// Lowering maxCachedPages clamps at 2 and evicts excess pages cleanly.
+	model.setMaxCachedPages(1);
+	QCOMPARE(model.maxCachedPages(), 2);
+	QCOMPARE(model.cachedPageCount(), 2);
+	QCOMPARE(invalidated.count(), 3);
+	QCOMPARE(removed.count(), 0);
+	QCOMPARE(inserted.count(), 0);
+}
+
+void TstSessionList::refreshPagedAvoidsCollapseAndPreservesLaterPages()
+{
+	constexpr int PageSize = 50;
+	QList<proto::SessionInfo> page0;
+	QList<proto::SessionInfo> page1;
+	for(int i = 0; i < PageSize; ++i)
+	{
+		page0.append(stored(u"h_%1"_s.arg(i), 1000 - i));
+		page1.append(stored(u"h_%1"_s.arg(50 + i), 1000 - (50 + i)));
+	}
+
+	SessionListModel model;
+	model.resetPaged(120, PageSize);
+	model.setPage(0, page0, 120);
+	model.setPage(1, page1, 120);
+
+	QSignalSpy inserted(&model, &QAbstractItemModel::rowsInserted);
+	QSignalSpy removed(&model, &QAbstractItemModel::rowsRemoved);
+	QSignalSpy changed(&model, &QAbstractItemModel::dataChanged);
+	QSignalSpy invalidated(&model, &SessionListModel::pageInvalidated);
+
+	// Case A: page 0 IDs and total unchanged (only one title changed) -> fast path preserves page 1.
+	QList<proto::SessionInfo> updatedPage0 = page0;
+	updatedPage0[3].title = u"Updated 3"_s;
+	QVERIFY(!model.refreshPaged(updatedPage0, 120));
+	QCOMPARE(removed.count(), 0);
+	QCOMPARE(inserted.count(), 0);
+	QCOMPARE(invalidated.count(), 0);
+	QCOMPARE(changed.count(), 1);
+	QCOMPARE(model.index(3).data(SessionListModel::DisplayTitleRole).toString(), u"Updated 3"_s);
+	QVERIFY(model.index(55).data(SessionListModel::IsLoadedRole).toBool());
+
+	// Case B: new session prepended on top (total 120 -> 121) -> zero rowsRemoved, tail +1 insert, page 1 turns to placeholders.
+	inserted.clear();
+	removed.clear();
+	changed.clear();
+	invalidated.clear();
+	QList<proto::SessionInfo> prependedPage0;
+	prependedPage0.append(stored(u"new_top"_s, 2000));
+	for(int i = 0; i < PageSize - 1; ++i)
+	{
+		prependedPage0.append(updatedPage0.at(i));
+	}
+	QVERIFY(model.refreshPaged(prependedPage0, 121));
+	QCOMPARE(removed.count(), 0);
+	QCOMPARE(inserted.count(), 1);
+	QCOMPARE(inserted.first().at(1).toInt(), 120);
+	QCOMPARE(inserted.first().at(2).toInt(), 120);
+	QCOMPARE(model.count(), 121);
+	QCOMPARE(model.index(0).data(SessionListModel::SessionIdRole).toString(), u"new_top"_s);
+	QCOMPARE(model.index(1).data(SessionListModel::SessionIdRole).toString(), u"h_0"_s);
+	QVERIFY(!model.index(55).data(SessionListModel::IsLoadedRole).toBool());
+	QCOMPARE(invalidated.count(), 1);
+	QCOMPARE(invalidated.first().first().toInt(), 1);
+}
+
+void TstSessionList::directoryPagedMemoryRemainsBoundedAcrossManyPages()
+{
+	FakeBackend fake;
+	QList<QJsonObject> historyRequests;
+	QJsonArray allHistory;
+	for(int i = 0; i < 600; ++i)
+	{
+		allHistory.append(infoJson(u"item_%1"_s.arg(i), 10000 - i, false));
+	}
+	fake.onRequest = [&](const QJsonObject& request) {
+		const QString op = request.value(u"op"_s).toString();
+		if(op == u"list_sessions"_s)
+		{
+			fake.respond(request, {{u"sessions"_s, QJsonArray{infoJson(u"live_0"_s, 99999, true)}}});
+		}
+		else if(op == u"list_history"_s)
+		{
+			historyRequests.append(request);
+			const int offset = request.value(u"offset"_s).toInt(0);
+			const int limit = request.value(u"limit"_s).toInt(SessionDirectory::HistoryPageSize);
+			QJsonArray slice;
+			for(int i = offset; i < allHistory.size() && slice.size() < limit; ++i)
+			{
+				slice.append(allHistory.at(i));
+			}
+			fake.respond(request, {{u"sessions"_s, slice}, {u"total"_s, int(allHistory.size())}});
+		}
+	};
+
+	workspace::Connection connection(Backend::Source(Backend::Mode::Remote{{fake.url(), u"token"_s}}), u"/work"_s);
+	Backend& backend = connection.backend();
+	SessionDirectory directory(connection);
+	backend.start();
+
+	QTRY_COMPARE(directory.history().count(), 600);
+	QTRY_VERIFY(directory.choices().count() >= 200);
+	QCOMPARE(directory.history().maxCachedPages(), SessionListModel::DefaultMaxCachedPages);
+
+	// Load pages 1..11 sequentially (12 pages total > DefaultMaxCachedPages = 6).
+	for(int page = 1; page < 12; ++page)
+	{
+		const int probeRow = page * SessionDirectory::HistoryPageSize + 5;
+		QVERIFY(!directory.history().index(probeRow).data(SessionListModel::IsLoadedRole).toBool());
+		QTRY_VERIFY(directory.history().index(probeRow).data(SessionListModel::IsLoadedRole).toBool());
+	}
+
+	QCOMPARE(directory.history().cachedPageCount(), SessionListModel::DefaultMaxCachedPages);
+	QCOMPARE(directory.loadedHistoryPageCount(), SessionListModel::DefaultMaxCachedPages);
+	constexpr int MaxKnownBound = 1 + SessionDirectory::HistoryLimit
+	                            + SessionListModel::DefaultMaxCachedPages * SessionDirectory::HistoryPageSize;
+	QVERIFY(directory.knownSessionCount() <= MaxKnownBound);
+	QVERIFY(!directory.isHistoryPageLoaded(4));
+	QVERIFY(directory.findAny(u"item_205"_s) == nullptr);
+
+	// Revisiting evicted page 4 triggers a new list_history request at offset 200.
+	const qsizetype requestsBeforeRevisit = historyRequests.size();
+	QVERIFY(!directory.history().index(205).data(SessionListModel::IsLoadedRole).toBool());
+	QTRY_VERIFY(directory.history().index(205).data(SessionListModel::IsLoadedRole).toBool());
+	bool sawOffset200 = false;
+	for(qsizetype i = requestsBeforeRevisit; i < historyRequests.size(); ++i)
+	{
+		if(historyRequests.at(i).value(u"offset"_s).toInt() == 200
+		   && historyRequests.at(i).value(u"limit"_s).toInt() == SessionDirectory::HistoryPageSize)
+		{
+			sawOffset200 = true;
+			break;
+		}
+	}
+	QVERIFY(sawOffset200);
+	QVERIFY(directory.findAny(u"item_205"_s) != nullptr);
+	QCOMPARE(directory.history().cachedPageCount(), SessionListModel::DefaultMaxCachedPages);
+	QCOMPARE(directory.loadedHistoryPageCount(), SessionListModel::DefaultMaxCachedPages);
+	QVERIFY(directory.knownSessionCount() <= MaxKnownBound);
 }
 QTEST_MAIN(TstSessionList)
 #include "tst_session_list.moc"

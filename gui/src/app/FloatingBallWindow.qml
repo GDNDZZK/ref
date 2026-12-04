@@ -1200,8 +1200,9 @@ Item {
 						onReorderRequested: (sessionId, toIndex) => Workspace.moveRunningSession(sessionId, toIndex)
 					}
 
-					ScrollBar.vertical: ThemedScrollBar {}
+					ScrollBar.vertical: ThemedScrollBar { scrollActive: sessionListScroller.active }
 					SmoothScroller {
+						id: sessionListScroller
 						parent: sessionListView
 						target: sessionListView
 					}

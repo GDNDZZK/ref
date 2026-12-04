@@ -880,8 +880,9 @@ FocusScope {
 					boundsBehavior: Flickable.StopAtBounds
 					clip: true
 
-					ScrollBar.vertical: ThemedScrollBar {}
+					ScrollBar.vertical: ThemedScrollBar { scrollActive: sectionSmoothScroller.active }
 					SmoothScroller {
+						id: sectionSmoothScroller
 						parent: sectionScroller
 						target: sectionScroller
 					}
@@ -918,9 +919,10 @@ FocusScope {
 					boundsBehavior: Flickable.StopAtBounds
 					clip: true
 
-					ScrollBar.vertical: ThemedScrollBar {}
+					ScrollBar.vertical: ThemedScrollBar { scrollActive: jsonSmoothScroller.active }
 					ScrollBar.horizontal: ThemedScrollBar { orientation: Qt.Horizontal }
 					SmoothScroller {
+						id: jsonSmoothScroller
 						parent: jsonScroller
 						target: jsonScroller
 					}

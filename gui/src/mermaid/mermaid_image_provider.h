@@ -55,8 +55,12 @@ public:
 	Q_INVOKABLE QString urlFor(const QString& source, const QVariantMap& themeColors);
 	Q_INVOKABLE QString errorFor(const QString& url) const;
 
+	static QString keyForUrl(const QString& url);
+
 	std::optional<CachedEntry> lookupCached(const QString& key) const;
+	std::optional<CachedEntry> lookupCachedByUrl(const QString& url) const;
 	void requestRender(const QString& key);
+	void requestRenderByUrl(const QString& url);
 
 signals:
 	void diagramFailed(const QString& url, const QString& error);

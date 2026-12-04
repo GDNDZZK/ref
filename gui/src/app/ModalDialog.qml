@@ -131,8 +131,9 @@ FocusScope {
 			boundsBehavior: Flickable.StopAtBounds
 			clip: true
 
-			ScrollBar.vertical: ThemedScrollBar {}
+			ScrollBar.vertical: ThemedScrollBar { scrollActive: smoothScroller.active }
 			SmoothScroller {
+				id: smoothScroller
 				parent: scroller
 				target: scroller
 			}

@@ -680,8 +680,9 @@ Rectangle {
 					leftPad: Theme.listLabelInset // in line with the label
 				}
 
-				ScrollBar.vertical: ThemedScrollBar {}
+				ScrollBar.vertical: ThemedScrollBar { scrollActive: todoScroller.active }
 				SmoothScroller {
+					id: todoScroller
 					parent: todoFlickable
 					target: todoFlickable
 					enabled: sidebar.todoExpanded
@@ -811,8 +812,9 @@ Rectangle {
 				NumberAnimation { property: "y"; duration: Motion.standard; easing.type: Motion.ease }
 			}
 
-			ScrollBar.vertical: ThemedScrollBar {}
+			ScrollBar.vertical: ThemedScrollBar { scrollActive: runningScroller.active }
 			SmoothScroller {
+				id: runningScroller
 				parent: running
 				target: running
 				enabled: sidebar.runningExpanded && Workspace.settings.sidebarVisible
@@ -1086,7 +1088,10 @@ Rectangle {
 					boundsBehavior: Flickable.StopAtBounds
 					delegate: HistoryRow {}
 
-					ScrollBar.vertical: ThemedScrollBar {}
+					ScrollBar.vertical: ThemedScrollBar {
+						objectName: "historyScrollBar"
+						scrollActive: historyScroller.active
+					}
 					SmoothScroller {
 						id: historyScroller
 						parent: history

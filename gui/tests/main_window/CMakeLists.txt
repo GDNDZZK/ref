@@ -30,6 +30,8 @@ refgui_add_test(tst_main_window
 		${PROJECT_SOURCE_DIR}/src/app/link_colorizer.h
 		${PROJECT_SOURCE_DIR}/src/app/local_only_network.cpp
 		${PROJECT_SOURCE_DIR}/src/app/local_only_network.h
+		${PROJECT_SOURCE_DIR}/src/app/mermaid_svg_item.cpp
+		${PROJECT_SOURCE_DIR}/src/app/mermaid_svg_item.h
 		${PROJECT_SOURCE_DIR}/src/app/notification_center_type.h
 		${PROJECT_SOURCE_DIR}/src/app/question_prompt_type.h
 		${PROJECT_SOURCE_DIR}/src/app/qml_types.h
