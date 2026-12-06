@@ -29,7 +29,7 @@ runs:
         if [[ "$RUNNER_OS" == macOS ]]; then brew install ninja; else choco install ninja -y; fi
 
     # The Visual C++ compiler and its environment, for the dependency build and for ref-gui.
-    - uses: ilammy/msvc-dev-cmd@v1
+    - uses: TheMrMilchmann/setup-msvc-dev@v4
       if: runner.os == 'Windows'
       with:
         arch: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}

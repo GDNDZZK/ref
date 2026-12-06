@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // Providers & Models configuration section (`provider.*`).
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, toRaw, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   PROVIDER_PRESETS,
@@ -122,7 +122,7 @@ const subEditorScope = useConfigSubEditorScope(
 watch(
   () => props.doc,
   (nextDoc) => {
-    if (nextDoc === lastEmittedDoc) return
+    if (toRaw(nextDoc) === toRaw(lastEmittedDoc)) return
     const forceClear = !subEditorScope.hasHost
     optionsDrafts.reconcile((id) => extractExtraProviderOptions(providerObj(id)), forceClear)
     renames.reconcileKeys(providerIds.value, forceClear)
