@@ -73,8 +73,8 @@ const adding = ref(false)
 const chosenPresetId = ref<ProviderPresetId>('anthropic')
 const newProviderId = ref('anthropic')
 const openProviders = reactive(new Set<string>())
-const customProxyMode = reactive<Record<string, boolean>>({})
-const customProxyDrafts = reactive<Record<string, string>>({})
+const customProxyMode = reactive(new Set<string>())
+const customProxyDrafts = reactive(new Map<string, string>())
 let lastEmittedDoc: JsonObject | undefined
 
 const providersObj = computed(() => getObjectAt(props.doc, ['provider']) ?? {})
@@ -280,23 +280,24 @@ function parseProxySetting(raw: unknown): { mode: ProxyMode; url: string } {
 
 function clearCustomProxyState(id?: string): void {
   if (id !== undefined) {
-    delete customProxyMode[id]
-    delete customProxyDrafts[id]
+    customProxyMode.delete(id)
+    customProxyDrafts.delete(id)
     return
   }
-  for (const key of Object.keys(customProxyMode)) delete customProxyMode[key]
-  for (const key of Object.keys(customProxyDrafts)) delete customProxyDrafts[key]
+  customProxyMode.clear()
+  customProxyDrafts.clear()
 }
 
 function renameCustomProxyState(oldId: string, newId: string): void {
   if (oldId === newId) return
-  if (Object.hasOwn(customProxyMode, oldId)) {
-    setOwn(customProxyMode, newId, customProxyMode[oldId]!)
-    delete customProxyMode[oldId]
+  if (customProxyMode.has(oldId)) {
+    customProxyMode.delete(oldId)
+    customProxyMode.add(newId)
   }
-  if (Object.hasOwn(customProxyDrafts, oldId)) {
-    setOwn(customProxyDrafts, newId, customProxyDrafts[oldId]!)
-    delete customProxyDrafts[oldId]
+  if (customProxyDrafts.has(oldId)) {
+    const draft = customProxyDrafts.get(oldId)!
+    customProxyDrafts.delete(oldId)
+    customProxyDrafts.set(newId, draft)
   }
 }
 
@@ -306,29 +307,29 @@ function reconcileCustomProxyState(validIds: readonly string[], forceClear: bool
     return
   }
   const valid = new Set(validIds)
-  for (const key of Object.keys(customProxyMode)) {
-    if (!valid.has(key)) delete customProxyMode[key]
+  for (const key of customProxyMode) {
+    if (!valid.has(key)) customProxyMode.delete(key)
   }
-  for (const key of Object.keys(customProxyDrafts)) {
-    if (!valid.has(key)) delete customProxyDrafts[key]
+  for (const key of customProxyDrafts.keys()) {
+    if (!valid.has(key)) customProxyDrafts.delete(key)
   }
 }
 
 function readProxyMode(id: string): ProxyMode {
-  if (Object.hasOwn(customProxyMode, id) && customProxyMode[id]) return 'custom'
+  if (customProxyMode.has(id)) return 'custom'
   return parseProxySetting(getAt(providerObj(id), ['options', 'proxy'])).mode
 }
 
 function readProxyUrl(id: string): string {
-  if (Object.hasOwn(customProxyDrafts, id)) return customProxyDrafts[id]!
+  if (customProxyDrafts.has(id)) return customProxyDrafts.get(id)!
   const parsed = parseProxySetting(getAt(providerObj(id), ['options', 'proxy']))
   return parsed.mode === 'custom' ? parsed.url : ''
 }
 
 function writeProxyMode(id: string, nextMode: string): void {
   if (nextMode === 'custom') {
-    setOwn(customProxyMode, id, true)
-    const draft = (Object.hasOwn(customProxyDrafts, id) ? customProxyDrafts[id]! : readProxyUrl(id)).trim()
+    customProxyMode.add(id)
+    const draft = (customProxyDrafts.has(id) ? customProxyDrafts.get(id)! : readProxyUrl(id)).trim()
     if (draft !== '') {
       patchProvider(id, ['options', 'proxy'], draft)
     }
@@ -336,10 +337,10 @@ function writeProxyMode(id: string, nextMode: string): void {
   }
 
   const parsed = parseProxySetting(getAt(providerObj(id), ['options', 'proxy']))
-  if (!Object.hasOwn(customProxyDrafts, id) && parsed.mode === 'custom') {
-    setOwn(customProxyDrafts, id, parsed.url)
+  if (!customProxyDrafts.has(id) && parsed.mode === 'custom') {
+    customProxyDrafts.set(id, parsed.url)
   }
-  delete customProxyMode[id]
+  customProxyMode.delete(id)
 
   if (nextMode === 'none') {
     patchProvider(id, ['options', 'proxy'], 'none')
@@ -350,15 +351,15 @@ function writeProxyMode(id: string, nextMode: string): void {
 }
 
 function writeProxyUrl(id: string, value: string): void {
-  setOwn(customProxyMode, id, true)
-  setOwn(customProxyDrafts, id, value)
+  customProxyMode.add(id)
+  customProxyDrafts.set(id, value)
   const trimmed = value.trim()
   patchProvider(id, ['options', 'proxy'], trimmed === '' ? undefined : trimmed)
 }
 
 function blurProxyUrl(id: string): void {
-  if (!Object.hasOwn(customProxyDrafts, id)) return
-  setOwn(customProxyDrafts, id, customProxyDrafts[id]!.trim())
+  if (!customProxyDrafts.has(id)) return
+  customProxyDrafts.set(id, customProxyDrafts.get(id)!.trim())
 }
 
 function resetProxy(id: string): void {
