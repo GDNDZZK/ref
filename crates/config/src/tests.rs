@@ -993,3 +993,115 @@ fn retry_hint_toggles_default_override_and_warn_on_non_bool() {
         );
     }
 }
+
+#[test]
+fn provider_proxy_parsing_and_validation() {
+    let mut fx = Fx::new();
+    fx.env
+        .insert("ENV_PROXY".into(), "socks5://127.0.0.1:1080".into());
+    fx.write_global_config(
+        r#"{
+            "provider": {
+                "unset": {},
+                "p_null": {"options": {"proxy": null}},
+                "p_empty": {"options": {"proxy": "   "}},
+                "p_system": {"options": {"proxy": "System"}},
+                "p_false": {"options": {"proxy": false}},
+                "p_none": {"options": {"proxy": "NONE"}},
+                "p_direct": {"options": {"proxy": "Direct"}},
+                "p_http": {"options": {"proxy": "  http://127.0.0.1:8080  "}},
+                "p_https": {"options": {"proxy": "https://user:pass@proxy.example.com:8443/"}},
+                "p_socks4": {"options": {"proxy": "socks4://127.0.0.1:1080"}},
+                "p_socks4a": {"options": {"proxy": "socks4a://127.0.0.1:1080"}},
+                "p_socks5": {"options": {"proxy": "socks5://127.0.0.1:1080"}},
+                "p_socks5h": {"options": {"proxy": "socks5h://user:pass@[::1]:1080"}},
+                "p_env": {"options": {"proxy": "{env:ENV_PROXY}"}},
+                "p_env_missing": {"options": {"proxy": "{env:MISSING_PROXY}"}},
+                "bad_true": {"options": {"proxy": true}},
+                "bad_num": {"options": {"proxy": 8080}},
+                "bad_obj": {"options": {"proxy": {"url": "http://127.0.0.1:8080"}}},
+                "bad_scheme": {"options": {"proxy": "ftp://alice:s3cr3t@127.0.0.1:21"}},
+                "bad_host": {"options": {"proxy": "http://"}},
+                "bad_port": {"options": {"proxy": "http://127.0.0.1:70000"}},
+                "bad_ipv6": {"options": {"proxy": "socks5://[::1"}},
+                "bad_no_scheme": {"options": {"proxy": "127.0.0.1:8080"}},
+                "bad_space": {"options": {"proxy": "http://bad host:8080"}}
+            }
+        }"#,
+    );
+    let c = fx.load();
+
+    assert_eq!(c.providers["unset"].proxy, ProxyConfig::System);
+    assert_eq!(c.providers["p_null"].proxy, ProxyConfig::System);
+    assert_eq!(c.providers["p_empty"].proxy, ProxyConfig::System);
+    assert_eq!(c.providers["p_system"].proxy, ProxyConfig::System);
+    assert_eq!(c.providers["p_false"].proxy, ProxyConfig::Direct);
+    assert_eq!(c.providers["p_none"].proxy, ProxyConfig::Direct);
+    assert_eq!(c.providers["p_direct"].proxy, ProxyConfig::Direct);
+    assert_eq!(
+        c.providers["p_http"].proxy,
+        ProxyConfig::Custom("http://127.0.0.1:8080".into())
+    );
+    assert_eq!(
+        c.providers["p_https"].proxy,
+        ProxyConfig::Custom("https://user:pass@proxy.example.com:8443/".into())
+    );
+    assert_eq!(
+        c.providers["p_socks4"].proxy,
+        ProxyConfig::Custom("socks4://127.0.0.1:1080".into())
+    );
+    assert_eq!(
+        c.providers["p_socks4a"].proxy,
+        ProxyConfig::Custom("socks4a://127.0.0.1:1080".into())
+    );
+    assert_eq!(
+        c.providers["p_socks5"].proxy,
+        ProxyConfig::Custom("socks5://127.0.0.1:1080".into())
+    );
+    assert_eq!(
+        c.providers["p_socks5h"].proxy,
+        ProxyConfig::Custom("socks5h://user:pass@[::1]:1080".into())
+    );
+    assert_eq!(
+        c.providers["p_env"].proxy,
+        ProxyConfig::Custom("socks5://127.0.0.1:1080".into())
+    );
+    assert_eq!(c.providers["p_env_missing"].proxy, ProxyConfig::System);
+
+    for p in c.providers.values() {
+        assert!(
+            !p.options.contains_key("proxy"),
+            "proxy should be removed from options for {}",
+            p.id
+        );
+    }
+
+    for id in [
+        "bad_true",
+        "bad_num",
+        "bad_obj",
+        "bad_scheme",
+        "bad_host",
+        "bad_port",
+        "bad_ipv6",
+        "bad_no_scheme",
+        "bad_space",
+    ] {
+        assert!(
+            matches!(c.providers[id].proxy, ProxyConfig::Invalid(_)),
+            "expected Invalid for {id}, got {:?}",
+            c.providers[id].proxy
+        );
+        let prefix = format!("provider.{id}.options.proxy:");
+        assert!(
+            c.warnings.iter().any(|w| w.contains(&prefix)),
+            "expected warning for {id} in {:?}",
+            c.warnings
+        );
+    }
+    assert!(
+        !c.warnings.iter().any(|w| w.contains("s3cr3t")),
+        "warnings must not leak proxy password: {:?}",
+        c.warnings
+    );
+}

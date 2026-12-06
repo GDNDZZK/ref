@@ -135,7 +135,8 @@ Markdown 智能体和命令从上述全局目录以及各级 `.opencode/` 和 `.
       "apiKey": "{env:MY_KEY}",
       "headers": { "X-Org": "acme" },
       "setCacheKey": true,
-      "chunkTimeout": 300000
+      "chunkTimeout": 300000,
+      "proxy": "system"
     },
     "whitelist": ["model-a"],                // 只使用这些模型
     "blacklist": ["model-b"],                // 不使用这些模型
@@ -166,6 +167,7 @@ ref 支持三种 API。除非设置了 `api`，否则根据 `npm` 选择：
 | `options.headers` | 每个请求附加的 HTTP 头。 |
 | `options.setCacheKey` | 发送按会话区分的提示词缓存键。默认：Responses API 和 `api.openai.com` 开启。 |
 | `options.chunkTimeout` | 等待下一个流式数据块的毫秒数，超时后重试请求。默认 `300000`。 |
+| `options.proxy` | **ref** 按提供商配置的代理策略。默认：跟随系统代理设置（未设置、`null`、`""` 或 `"system"` 时，同时读取 OS 系统代理与 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`）。设为 `"none"`、`"direct"` 或 `false` 时禁用代理并直连，忽略系统代理与环境变量。也可填写自定义代理 URL，支持 `http://`、`https://`、`socks5://`、`socks5h://`、`socks4://` 和 `socks4a://`（支持可选 `user:pass@` 认证与 `{env:VAR}` 展开）。使用 `socks5h://` 或 `socks4a://` 时通过代理端解析 DNS，`socks5://` / `socks4://` 在本地解析 DNS；代理设置对 `localhost`、`127.0.0.1` 和 `::1` 同样生效，不做特殊绕过。 |
 | `whitelist` / `blacklist` | 按键过滤 `models`。 |
 
 ### 模型字段

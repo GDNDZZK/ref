@@ -581,4 +581,102 @@ describe('ImageLightbox', () => {
 
     wrapper.unmount()
   })
+
+  it('supports touchpad 2D panning, sticky latching, and pinch without wheel zoom conflict', async () => {
+    vi.useFakeTimers()
+    try {
+      const wrapper = mount(ImageLightbox, {
+        props: { url: 'https://example.invalid/pic.png', caption: 'pic' },
+        attachTo: document.body,
+        global: { plugins: [createAppI18n(['en'])] },
+      })
+
+      const picture = document.body.querySelector('img.picture') as HTMLElement
+      const zoomReset = () => document.body.querySelector('.zoom-reset')?.textContent?.trim()
+
+      // At 100%, small touchpad scroll does not accidentally zoom or pan.
+      const unzoomedScroll = new WheelEvent('wheel', {
+        deltaX: 0,
+        deltaY: 12,
+        deltaMode: 0,
+        bubbles: true,
+        cancelable: true,
+      })
+      picture.dispatchEvent(unzoomedScroll)
+      expect(unzoomedScroll.defaultPrevented).toBe(true)
+      await nextTick()
+      expect(zoomReset()).toBe('100%')
+      expect(picture.style.transform).toContain('translate3d(0px, 0px, 0) scale(1)')
+      expect(picture.classList.contains('wheel-panning')).toBe(false)
+
+      // Advance past sticky gesture window before zooming in.
+      vi.advanceTimersByTime(200)
+
+      // Double-click to 200%.
+      picture.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+      await nextTick()
+      expect(zoomReset()).toBe('200%')
+
+      // Diagonal touchpad 2-finger pan updates both axes without changing zoom.
+      picture.dispatchEvent(
+        new WheelEvent('wheel', { deltaX: 24, deltaY: -18, deltaMode: 0, bubbles: true, cancelable: true }),
+      )
+      await nextTick()
+      expect(zoomReset()).toBe('200%')
+      expect(picture.classList.contains('wheel-panning')).toBe(true)
+      expect(picture.style.transform).toContain('translate3d(-24px, 18px, 0) scale(2)')
+
+      // Purely horizontal touchpad swipe continues panning smoothly.
+      picture.dispatchEvent(
+        new WheelEvent('wheel', { deltaX: 16, deltaY: 0, deltaMode: 0, bubbles: true, cancelable: true }),
+      )
+      await nextTick()
+      expect(zoomReset()).toBe('200%')
+      expect(picture.style.transform).toContain('translate3d(-40px, 18px, 0) scale(2)')
+
+      // Fast vertical touchpad momentum frame within sticky window stays in pan mode instead of zooming.
+      picture.dispatchEvent(
+        new WheelEvent('wheel', { deltaX: 0, deltaY: 60, deltaMode: 0, bubbles: true, cancelable: true }),
+      )
+      await nextTick()
+      expect(zoomReset()).toBe('200%')
+      expect(picture.style.transform).toContain('translate3d(-40px, -42px, 0) scale(2)')
+
+      // Trackpad pinch (ctrlKey: true) clears sticky pan mode and zooms smoothly without fighting subsequent pan.
+      const pinchEvent = new WheelEvent('wheel', {
+        deltaY: -20,
+        deltaMode: 0,
+        bubbles: true,
+        cancelable: true,
+      })
+      Object.defineProperty(pinchEvent, 'ctrlKey', { value: true })
+      picture.dispatchEvent(pinchEvent)
+      await nextTick()
+      expect(zoomReset()).toBe('244%')
+      expect(picture.classList.contains('wheel-panning')).toBe(false)
+
+      // Immediate touchpad pan after pinch works cleanly at the new scale.
+      picture.dispatchEvent(
+        new WheelEvent('wheel', { deltaX: -10, deltaY: 8, deltaMode: 0, bubbles: true, cancelable: true }),
+      )
+      await nextTick()
+      expect(zoomReset()).toBe('244%')
+      expect(picture.classList.contains('wheel-panning')).toBe(true)
+      expect(picture.style.transform).toContain('translate3d(-30px, -50px, 0) scale(2.44)')
+
+      // Once sticky gesture timer expires, wheel-panning clears and mouse wheel zooms again.
+      vi.advanceTimersByTime(200)
+      await nextTick()
+      expect(picture.classList.contains('wheel-panning')).toBe(false)
+      picture.dispatchEvent(
+        new WheelEvent('wheel', { deltaX: 0, deltaY: -80, deltaMode: 0, bubbles: true, cancelable: true }),
+      )
+      await nextTick()
+      expect(zoomReset()).toBe('281%')
+
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

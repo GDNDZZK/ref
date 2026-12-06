@@ -19,7 +19,7 @@ ModalDialog {
 		case "mock":
 			return qsTr("Mock")
 		default:
-			return qsTr("Local (auto)")
+			return qsTr("Auto")
 		}
 	}
 
@@ -70,7 +70,7 @@ ModalDialog {
 	buttons: [
 		DialogButton {
 			objectName: "backendRestoreButton"
-			text: qsTr("Restore local")
+			text: qsTr("Restore default")
 			onClicked: dialog.restoreLocalDefault()
 		},
 		DialogButton {
@@ -145,7 +145,7 @@ ModalDialog {
 					objectName: "backendCurrentUrlText"
 					textFormat: Text.PlainText
 					width: parent.width
-					text: Workspace.backendUrl !== "" ? Workspace.backendUrl : qsTr("Local automatic discovery")
+					text: Workspace.backendUrl !== "" ? Workspace.backendUrl : qsTr("Auto")
 					color: Theme.text
 					font { family: Theme.monoFamily; pixelSize: Theme.smallFontSize }
 					elide: Text.ElideMiddle

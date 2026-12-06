@@ -263,6 +263,7 @@ pub(crate) const CLIENT_OPTION_KEYS: &[&str] = &[
     "baseURL",
     "baseUrl",
     "headers",
+    "proxy",
     "timeout",
     "headerTimeout",
     "chunkTimeout",
@@ -435,6 +436,7 @@ fn dump_request(payload: &[u8]) {
 
 /// POST `payload` and wait up to `idle` for the response headers.
 async fn send_request(
+    proxy: &crate::ProxySetting,
     url: &str,
     headers: HeaderMap,
     payload: Vec<u8>,
@@ -442,11 +444,8 @@ async fn send_request(
     cancel: &CancellationToken,
 ) -> Result<reqwest::Response, LlmError> {
     dump_request(&payload);
-    let request = crate::http_client(url)
-        .post(url)
-        .headers(headers)
-        .body(payload)
-        .send();
+    let client = crate::http_client_for(proxy)?;
+    let request = client.post(url).headers(headers).body(payload).send();
     tokio::select! {
         _ = cancel.cancelled() => Err(LlmError::cancelled()),
         r = tokio::time::timeout(idle, request) => match r {
@@ -492,7 +491,7 @@ pub(crate) async fn run_sse(
     let payload = serde_json::to_vec(body)
         .map_err(|e| LlmError::fatal(format!("failed to encode request: {e}")))?;
     let idle = chunk_timeout(provider);
-    let resp = send_request(url, headers, payload, idle, cancel).await?;
+    let resp = send_request(&provider.proxy, url, headers, payload, idle, cancel).await?;
 
     let status = resp.status();
     if !status.is_success() {

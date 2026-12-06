@@ -1,7 +1,7 @@
 //! Resolve a `ModelRef` from the config into `ref_llm` Provider / Model values.
 
-use ref_config::Config;
-use ref_llm::{ApiKind, Model, Provider};
+use ref_config::{Config, ProxyConfig};
+use ref_llm::{ApiKind, Model, Provider, ProxySetting};
 use ref_proto::{ContextUsage, ModelRef};
 use serde_json::{Map, Value};
 use std::time::Duration;
@@ -75,12 +75,19 @@ pub(crate) fn resolve(
         .filter(|ms| *ms > 0)
         .map(Duration::from_millis)
         .unwrap_or(DEFAULT_CHUNK_TIMEOUT);
+    let proxy = match &p.proxy {
+        ProxyConfig::System => ProxySetting::System,
+        ProxyConfig::Direct => ProxySetting::Direct,
+        ProxyConfig::Custom(url) => ProxySetting::Custom(url.clone()),
+        ProxyConfig::Invalid(reason) => ProxySetting::Invalid(reason.clone()),
+    };
     let provider = Provider {
         id: p.id.clone(),
         api,
         base_url,
         api_key: p.api_key.clone(),
         headers,
+        proxy,
         set_cache_key,
         chunk_timeout,
     };
@@ -269,5 +276,48 @@ mod tests {
         assert_eq!(m_agent.top_p, Some(0.95));
         assert_eq!(m_agent.options.get("reasoningEffort"), Some(&json!("high")));
         assert_eq!(m_agent.options.get("agentOnly"), Some(&json!(true)));
+    }
+
+    #[test]
+    fn resolve_maps_provider_proxy_variants() {
+        use ref_config::{ModelConfig, ProviderConfig};
+        use std::collections::BTreeMap;
+
+        for (cfg_proxy, expected) in [
+            (ProxyConfig::System, ProxySetting::System),
+            (ProxyConfig::Direct, ProxySetting::Direct),
+            (
+                ProxyConfig::Custom("socks5://127.0.0.1:1080".into()),
+                ProxySetting::Custom("socks5://127.0.0.1:1080".into()),
+            ),
+            (
+                ProxyConfig::Invalid("unsupported scheme".into()),
+                ProxySetting::Invalid("unsupported scheme".into()),
+            ),
+        ] {
+            let mut models = BTreeMap::new();
+            models.insert(
+                "m".into(),
+                ModelConfig {
+                    key: "m".into(),
+                    id: "m".into(),
+                    name: "M".into(),
+                    ..Default::default()
+                },
+            );
+            let mut cfg = Config::default();
+            cfg.providers.insert(
+                "p".into(),
+                ProviderConfig {
+                    id: "p".into(),
+                    name: "P".into(),
+                    proxy: cfg_proxy,
+                    models,
+                    ..Default::default()
+                },
+            );
+            let (provider, _) = resolve(&cfg, &ModelRef::parse("p/m").unwrap(), None).unwrap();
+            assert_eq!(provider.proxy, expected);
+        }
     }
 }

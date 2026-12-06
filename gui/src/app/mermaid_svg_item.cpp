@@ -436,13 +436,21 @@ bool MermaidSvgItem::rasterizeSnapshot(const QSizeF& viewportSize, qreal dpr)
 	const int pixelW = std::clamp(static_cast<int>(std::lround(std::min<qreal>(rawW, MaxSnapshotDim))), 1, MaxSnapshotDim);
 	const int pixelH = std::clamp(static_cast<int>(std::lround(std::min<qreal>(rawH, MaxSnapshotDim))), 1, MaxSnapshotDim);
 
-	QImage nextSnapshot(pixelW, pixelH, QImage::Format_ARGB32_Premultiplied);
-	if(nextSnapshot.isNull())
+	const QSize targetPixelSize(pixelW, pixelH);
+	if(m_snapshot.isNull()
+	   || m_snapshot.format() != QImage::Format_ARGB32_Premultiplied
+	   || m_snapshot.size() != targetPixelSize
+	   || !m_snapshot.isDetached())
 	{
-		return false;
+		QImage fresh(pixelW, pixelH, QImage::Format_ARGB32_Premultiplied);
+		if(fresh.isNull())
+		{
+			return false;
+		}
+		m_snapshot = std::move(fresh);
 	}
-	nextSnapshot.setDevicePixelRatio(safeDpr);
-	nextSnapshot.fill(Qt::transparent);
+	m_snapshot.setDevicePixelRatio(safeDpr);
+	m_snapshot.fill(Qt::transparent);
 
 	const qreal targetW = m_baseWidth * m_zoom;
 	const qreal targetH = m_baseHeight * m_zoom;
@@ -453,11 +461,9 @@ bool MermaidSvgItem::rasterizeSnapshot(const QSizeF& viewportSize, qreal dpr)
 		targetH);
 
 	{
-		QPainter snapPainter(&nextSnapshot);
+		QPainter snapPainter(&m_snapshot);
 		m_document.render(&snapPainter, targetRect);
 	}
-
-	m_snapshot = std::move(nextSnapshot);
 	m_snapZoom = m_zoom;
 	m_snapPanX = m_panX;
 	m_snapPanY = m_panY;

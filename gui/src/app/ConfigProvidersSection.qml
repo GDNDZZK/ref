@@ -26,7 +26,7 @@ Column {
 	readonly property var knownProviderOptionKeys: [
 		"baseURL", "baseUrl", "base_url",
 		"apiKey", "api_key",
-		"headers", "setCacheKey", "chunkTimeout"
+		"headers", "setCacheKey", "chunkTimeout", "proxy"
 	]
 
 	readonly property bool hasValidationError: {
@@ -997,6 +997,14 @@ Column {
 		property bool cardMutating: false
 		property var modelKeys: []
 		property int modelsRevision: 0
+		property string customProxyDraft: ""
+		property bool editingCustomProxy: false
+		readonly property string effectiveProxyMode: {
+			void section.editor.revision
+			if (editingCustomProxy)
+				return "custom"
+			return proxyModeFromValue(section.editor.valueAt(["provider", providerId, "options", "proxy"]))
+		}
 
 		readonly property string pendingRenameTarget: provRenameField.text.trim()
 		readonly property bool modelsHaveValidationError: {
@@ -1091,6 +1099,23 @@ Column {
 			}
 		}
 
+		function proxyModeFromValue(v) {
+			if (v === undefined || v === null)
+				return "system"
+			if (v === false)
+				return "none"
+			if (typeof v === "string") {
+				const trimmed = v.trim()
+				const lower = trimmed.toLowerCase()
+				if (trimmed === "" || lower === "system")
+					return "system"
+				if (lower === "none" || lower === "direct")
+					return "none"
+				return "custom"
+			}
+			return "custom"
+		}
+
 		function readExtraProviderOptions() {
 			const allOpts = section.editor.orderedEntriesAt(["provider", providerId, "options"])
 			return allOpts.filter(item => !section.knownProviderOptionKeys.includes(item.key))
@@ -1136,6 +1161,21 @@ Column {
 			apiKeyField.text = readApiKey()
 			envVarsEditor.values = provList(["env"])
 			chunkTimeoutField.value = provNum(["options", "chunkTimeout"])
+			const proxyVal = section.editor.valueAt(["provider", providerId, "options", "proxy"])
+			const proxyMode = proxyModeFromValue(proxyVal)
+			if (proxyMode === "custom") {
+				const proxyStr = typeof proxyVal === "string" ? proxyVal : ""
+				editingCustomProxy = false
+				customProxyDraft = proxyStr
+				proxyUrlField.text = proxyStr
+				provProxySelect.value = "custom"
+			} else if (editingCustomProxy) {
+				provProxySelect.value = "custom"
+			} else {
+				customProxyDraft = ""
+				proxyUrlField.text = ""
+				provProxySelect.value = proxyMode
+			}
 			provHeadersEditor.loadFromEntries(section.editor.orderedEntriesAt(["provider", providerId, "options", "headers"]))
 			whitelistEditor.values = provList(["whitelist"])
 			blacklistEditor.values = provList(["blacklist"])
@@ -1195,6 +1235,19 @@ Column {
 						section.editor.setValueAt(["provider", providerId, "name"], trimmedName)
 				})
 			}
+			const trimmedProxy = proxyUrlField.text.trim()
+			if (proxyUrlField.text !== trimmedProxy) {
+				proxyUrlField.text = trimmedProxy
+				customProxyDraft = trimmedProxy
+				cardMutate(() => {
+					if (trimmedProxy === "") {
+						section.editor.removeAt(["provider", providerId, "options", "proxy"], false)
+						pruneEmptyProviderOptions()
+					} else {
+						section.editor.setValueAt(["provider", providerId, "options", "proxy"], trimmedProxy)
+					}
+				})
+			}
 			if (newModelField.text.trim() !== "" && !addModel())
 				return false
 			if (!envVarsEditor.commitPending()
@@ -1218,6 +1271,9 @@ Column {
 			newModelField.text = ""
 			newModelField.errorText = ""
 			chunkTimeoutField.resetState()
+			editingCustomProxy = false
+			customProxyDraft = ""
+			proxyUrlField.text = ""
 			envVarsEditor.resetState()
 			provHeadersEditor.resetState()
 			whitelistEditor.resetState()
@@ -1614,6 +1670,92 @@ Column {
 							section.editor.setValueAt(["provider", provCard.providerId, "options", "chunkTimeout"], val)
 						}
 					})
+				}
+			}
+
+			FormRow {
+				label: qsTr("Proxy")
+				badge: "options.proxy"
+				description: qsTr("Controls how requests to this provider are routed (applies to localhost too).")
+				showDivider: true
+				showReset: { void section.editor.revision; return section.editor.contains(["provider", provCard.providerId, "options", "proxy"]) }
+				onResetClicked: {
+					section.forceActiveFocus()
+					provCard.editingCustomProxy = false
+					provCard.customProxyDraft = ""
+					proxyUrlField.text = ""
+					provProxySelect.value = "system"
+					provCard.cardMutate(() => {
+						section.editor.removeAt(["provider", provCard.providerId, "options", "proxy"], false)
+						provCard.pruneEmptyProviderOptions()
+					})
+				}
+
+				SelectField {
+					id: provProxySelect
+					objectName: "providerProxyMode_" + provCard.providerId
+					width: parent.width
+					options: [
+						{ value: "system", label: qsTr("Follow system settings (default)") },
+						{ value: "none", label: qsTr("No proxy (direct)") },
+						{ value: "custom", label: qsTr("Custom proxy") }
+					]
+					onActivated: val => provCard.cardMutate(() => {
+						if (val === "system") {
+							provCard.editingCustomProxy = false
+							section.editor.removeAt(["provider", provCard.providerId, "options", "proxy"], false)
+							provCard.pruneEmptyProviderOptions()
+						} else if (val === "none") {
+							provCard.editingCustomProxy = false
+							section.editor.setValueAt(["provider", provCard.providerId, "options", "proxy"], "none")
+						} else if (val === "custom") {
+							provCard.editingCustomProxy = true
+							const draft = provCard.customProxyDraft.trim()
+							if (draft !== "")
+								section.editor.setValueAt(["provider", provCard.providerId, "options", "proxy"], draft)
+						}
+					})
+				}
+			}
+
+			FormRow {
+				visible: provCard.effectiveProxyMode === "custom"
+				label: qsTr("Proxy URL")
+				description: qsTr("Supports http://, https://, socks5://, socks5h://, socks4://, socks4a://, and {env:VAR}. Use socks5h:// or socks4a:// to proxy DNS queries.")
+				showDivider: true
+
+				DialogField {
+					id: proxyUrlField
+					objectName: "providerProxyUrl_" + provCard.providerId
+					width: parent.width
+					placeholderText: qsTr("http://127.0.0.1:7890 or socks5h://127.0.0.1:1080")
+					onEdited: {
+						provCard.editingCustomProxy = true
+						provCard.customProxyDraft = text
+						const trimmed = text.trim()
+						provCard.cardMutate(() => {
+							if (trimmed === "") {
+								section.editor.removeAt(["provider", provCard.providerId, "options", "proxy"], false)
+								provCard.pruneEmptyProviderOptions()
+							} else {
+								section.editor.setValueAt(["provider", provCard.providerId, "options", "proxy"], trimmed)
+							}
+						})
+					}
+					onEditingFinished: {
+						const trimmed = text.trim()
+						if (text !== trimmed)
+							text = trimmed
+						provCard.customProxyDraft = trimmed
+						provCard.cardMutate(() => {
+							if (trimmed === "") {
+								section.editor.removeAt(["provider", provCard.providerId, "options", "proxy"], false)
+								provCard.pruneEmptyProviderOptions()
+							} else {
+								section.editor.setValueAt(["provider", provCard.providerId, "options", "proxy"], trimmed)
+							}
+						})
+					}
 				}
 			}
 

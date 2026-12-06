@@ -829,7 +829,7 @@ ModalDialog {
 					objectName: "settingsBackendSummary"
 					textFormat: Text.PlainText
 					width: parent.width
-					text: (Workspace.backendUrl !== "" ? Workspace.backendUrl : qsTr("Local (auto)"))
+					text: (Workspace.backendUrl !== "" ? Workspace.backendUrl : qsTr("Auto"))
 						+ (Workspace.maskedBackendToken !== "" ? " · " + Workspace.maskedBackendToken : "")
 					color: Theme.textMuted
 					font { family: Theme.monoFamily; pixelSize: Theme.smallFontSize }
@@ -847,18 +847,76 @@ ModalDialog {
 			}
 		}
 
-		TextEdit {
-			textFormat: TextEdit.PlainText
+		Item {
 			x: Theme.dialogPadding
 			width: parent.width - 2 * Theme.dialogPadding
-			topPadding: 14
-			readOnly: true
-			selectByMouse: true
-			selectionColor: Theme.selection
-			selectedTextColor: Theme.text
-			text: qsTr("ref-gui %1 · backend %2").arg(Qt.application.version).arg(Workspace.backendVersion)
-			color: Theme.textMuted
-			font.pixelSize: Theme.smallFontSize
+			height: Math.max(settingsVersionText.implicitHeight, settingsGithubButton.height) + 14
+
+			TextEdit {
+				id: settingsVersionText
+				objectName: "settingsVersionText"
+				anchors { left: parent.left; right: settingsGithubButton.left; rightMargin: 12; verticalCenter: settingsGithubButton.verticalCenter }
+				textFormat: TextEdit.PlainText
+				readOnly: true
+				selectByMouse: true
+				selectionColor: Theme.selection
+				selectedTextColor: Theme.text
+				text: Workspace.backendVersion !== "" ? qsTr("ref %1").arg(Workspace.backendVersion) : "ref"
+				color: Theme.textMuted
+				font.pixelSize: Theme.smallFontSize
+			}
+
+			Rectangle {
+				id: settingsGithubButton
+				objectName: "settingsGithubButton"
+				anchors { right: parent.right; bottom: parent.bottom }
+				width: 28
+				height: 28
+				radius: Theme.radiusSmall
+				color: githubHover.hovered || activeFocus ? Theme.surfaceHover : "transparent"
+				border.color: activeFocus ? Theme.accentText : "transparent"
+				activeFocusOnTab: true
+				Accessible.role: Accessible.Button
+				Accessible.name: qsTr("GitHub repository")
+				Accessible.onPressAction: Links.open("https://github.com/GDNDZZK/ref")
+
+				Behavior on color { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+
+				Icon {
+					anchors.centerIn: parent
+					name: "github"
+					size: 16
+					color: githubHover.hovered || settingsGithubButton.activeFocus ? Theme.text : Theme.textMuted
+				}
+
+				HoverHandler {
+					id: githubHover
+					cursorShape: Qt.PointingHandCursor
+				}
+
+				TapHandler {
+					onTapped: Links.open("https://github.com/GDNDZZK/ref")
+				}
+
+				Keys.onReturnPressed: event => {
+					Links.open("https://github.com/GDNDZZK/ref")
+					event.accepted = true
+				}
+				Keys.onEnterPressed: event => {
+					Links.open("https://github.com/GDNDZZK/ref")
+					event.accepted = true
+				}
+				Keys.onSpacePressed: event => {
+					Links.open("https://github.com/GDNDZZK/ref")
+					event.accepted = true
+				}
+
+				PlainToolTip {
+					visible: githubHover.hovered
+					text: qsTr("GitHub repository")
+					delay: 400
+				}
+			}
 		}
 	}
 }

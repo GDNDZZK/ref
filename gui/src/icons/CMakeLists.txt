@@ -27,6 +27,13 @@ qt_add_resources(refgui_icons app_icon
 		${PROJECT_SOURCE_DIR}/../assets/app/ref-lockup-small-light.svg
 )
 
+# Brand marks (assets/brand) mounted under the same ":/icons/" prefix.
+qt_add_resources(refgui_icons brand_icons
+	PREFIX /icons
+	BASE ${PROJECT_SOURCE_DIR}/../assets/brand
+	FILES ${PROJECT_SOURCE_DIR}/../assets/brand/github-16.svg
+)
+
 target_include_directories(refgui_icons PUBLIC ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(refgui_icons PUBLIC Qt6::Quick PRIVATE Qt6::Svg)
 refgui_configure_target(refgui_icons)

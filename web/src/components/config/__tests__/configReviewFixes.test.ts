@@ -5,7 +5,11 @@ import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { LOCALES, createAppI18n } from '../../../i18n/index.ts'
 import type { JsonObject } from '../../../config/jsonPatch.ts'
-import { configuredVariantOptions } from '../../../config/sectionHelpers.ts'
+import {
+  configuredVariantOptions,
+  extractExtraProviderOptions,
+  mergeExtraProviderOptions,
+} from '../../../config/sectionHelpers.ts'
 import type { ConfigFilesInfo, ModelInfo } from '../../../proto/generated'
 import { useConnectionStore } from '../../../stores/connection.ts'
 import { useDialogsStore } from '../../../stores/dialogs.ts'
@@ -903,5 +907,167 @@ describe('Narrow-screen responsive layout rules for config editor components', (
     const secret = readComponent('SecretField.vue')
     expect(secret).toMatch(/\.toggle\s*\{[^}]*white-space:\s*nowrap;/s)
     expect(secret).toMatch(/\.badge\s*\{[^}]*white-space:\s*nowrap;/s)
+  })
+})
+
+describe('Per-provider proxy option helpers and ProvidersSection proxy controls', () => {
+  it('excludes and preserves options.proxy in extractExtraProviderOptions and mergeExtraProviderOptions', () => {
+    const provider: JsonObject = {
+      options: {
+        apiKey: '{env:OPENAI_API_KEY}',
+        baseURL: 'https://api.openai.com/v1',
+        proxy: 'socks5h://127.0.0.1:1080',
+        headers: { 'X-Org': 'acme' },
+        timeout: 30000,
+      },
+    }
+
+    expect(extractExtraProviderOptions(provider)).toEqual({ timeout: 30000 })
+
+    const merged = mergeExtraProviderOptions(provider, { extraBody: { topK: 16 } })
+    expect(merged).toEqual({
+      apiKey: '{env:OPENAI_API_KEY}',
+      baseURL: 'https://api.openai.com/v1',
+      proxy: 'socks5h://127.0.0.1:1080',
+      headers: { 'X-Org': 'acme' },
+      extraBody: { topK: 16 },
+    })
+    expect(Object.keys(merged!)).toEqual(['apiKey', 'baseURL', 'proxy', 'headers', 'extraBody'])
+
+    expect(mergeExtraProviderOptions(provider, undefined)).toEqual({
+      apiKey: '{env:OPENAI_API_KEY}',
+      baseURL: 'https://api.openai.com/v1',
+      proxy: 'socks5h://127.0.0.1:1080',
+      headers: { 'X-Org': 'acme' },
+    })
+  })
+
+  it('switches proxy modes, manages custom URL drafts and validation, and resets cleanly', async () => {
+    let doc: JsonObject = {
+      provider: {
+        openai: { options: { timeout: 30000 } },
+      },
+    }
+
+    const wrapper = mount(ProvidersSection, {
+      props: {
+        doc,
+        'onUpdate:doc': (next: JsonObject) => {
+          doc = next
+          void wrapper.setProps({ doc: next })
+        },
+      },
+      global: i18nGlobal(),
+    })
+
+    await wrapper.get('.expand-btn').trigger('click')
+    const proxySelect = wrapper.get('select[aria-label="Proxy"]')
+    expect((proxySelect.element as HTMLSelectElement).value).toBe('system')
+    expect(wrapper.find('input[aria-label="Proxy URL"]').exists()).toBe(false)
+
+    // Switch to No proxy -> writes 'none'.
+    await proxySelect.setValue('none')
+    expect(((doc.provider as JsonObject).openai as JsonObject).options).toEqual({
+      timeout: 30000,
+      proxy: 'none',
+    })
+    expect((wrapper.get('select[aria-label="Proxy"]').element as HTMLSelectElement).value).toBe('none')
+    expect(wrapper.find('input[aria-label="Proxy URL"]').exists()).toBe(false)
+
+    // Switch to Custom -> shows input without writing empty string into options.proxy.
+    await proxySelect.setValue('custom')
+    expect((wrapper.get('select[aria-label="Proxy"]').element as HTMLSelectElement).value).toBe('custom')
+    const proxyUrlInput = wrapper.get('input[aria-label="Proxy URL"]')
+    expect((proxyUrlInput.element as HTMLInputElement).value).toBe('')
+    expect((((doc.provider as JsonObject).openai as JsonObject).options as JsonObject).proxy).toBe('none')
+
+    // Unsupported scheme shows inline hint; {env:...} and socks5h:// clear the hint.
+    await proxyUrlInput.setValue('127.0.0.1:7890')
+    expect(wrapper.text()).toContain('Unsupported proxy URL')
+    expect((((doc.provider as JsonObject).openai as JsonObject).options as JsonObject).proxy).toBe(
+      '127.0.0.1:7890',
+    )
+
+    await proxyUrlInput.setValue('{env:MY_PROXY}')
+    expect(wrapper.text()).not.toContain('Unsupported proxy URL')
+    expect((((doc.provider as JsonObject).openai as JsonObject).options as JsonObject).proxy).toBe(
+      '{env:MY_PROXY}',
+    )
+
+    await proxyUrlInput.setValue('  socks5h://127.0.0.1:1080  ')
+    expect(wrapper.text()).not.toContain('Unsupported proxy URL')
+    expect((((doc.provider as JsonObject).openai as JsonObject).options as JsonObject).proxy).toBe(
+      'socks5h://127.0.0.1:1080',
+    )
+
+    // Switch away to 'none' and back to 'custom' restores the previous draft.
+    await proxySelect.setValue('none')
+    expect((((doc.provider as JsonObject).openai as JsonObject).options as JsonObject).proxy).toBe('none')
+    await proxySelect.setValue('custom')
+    expect((wrapper.get('input[aria-label="Proxy URL"]').element as HTMLInputElement).value).toBe(
+      '  socks5h://127.0.0.1:1080  ',
+    )
+    expect((((doc.provider as JsonObject).openai as JsonObject).options as JsonObject).proxy).toBe(
+      'socks5h://127.0.0.1:1080',
+    )
+
+    // Clearing the URL removes options.proxy while keeping the custom input visible.
+    await wrapper.get('input[aria-label="Proxy URL"]').setValue('')
+    expect((((doc.provider as JsonObject).openai as JsonObject).options as JsonObject).proxy).toBeUndefined()
+    expect(wrapper.find('input[aria-label="Proxy URL"]').exists()).toBe(true)
+
+    // Entering a URL again enables Reset; clicking Reset removes options.proxy and clears custom state.
+    await wrapper.get('input[aria-label="Proxy URL"]').setValue('socks5h://127.0.0.1:1080')
+    const proxyRow = wrapper.findAll('.form-row').find((row) => row.text().includes('Proxy'))!
+    await proxyRow.get('.text-button').trigger('click')
+    expect(((doc.provider as JsonObject).openai as JsonObject).options).toEqual({ timeout: 30000 })
+    expect((wrapper.get('select[aria-label="Proxy"]').element as HTMLSelectElement).value).toBe('system')
+    expect(wrapper.find('input[aria-label="Proxy URL"]').exists()).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('echoes false, direct, system, and custom proxy URLs accurately and handles external doc changes', async () => {
+    const wrapper = mount(ProvidersSection, {
+      props: {
+        doc: {
+          provider: {
+            boolOff: { options: { proxy: false } },
+            directOff: { options: { proxy: 'Direct' } },
+            systemExplicit: { options: { proxy: 'SYSTEM' } },
+            customSocks: { options: { proxy: 'socks5h://127.0.0.1:1080' } },
+          },
+        },
+      },
+      global: i18nGlobal(),
+    })
+
+    const cards = wrapper.findAll('.card')
+    for (const card of cards) {
+      await card.get('.expand-btn').trigger('click')
+    }
+
+    expect((cards[0]!.get('select[aria-label="Proxy"]').element as HTMLSelectElement).value).toBe('none')
+    expect((cards[1]!.get('select[aria-label="Proxy"]').element as HTMLSelectElement).value).toBe('none')
+    expect((cards[2]!.get('select[aria-label="Proxy"]').element as HTMLSelectElement).value).toBe('system')
+    expect((cards[3]!.get('select[aria-label="Proxy"]').element as HTMLSelectElement).value).toBe('custom')
+    expect((cards[3]!.get('input[aria-label="Proxy URL"]').element as HTMLInputElement).value).toBe(
+      'socks5h://127.0.0.1:1080',
+    )
+
+    // External doc replacement clears local custom mode/draft state.
+    await cards[2]!.get('select[aria-label="Proxy"]').setValue('custom')
+    expect(cards[2]!.find('input[aria-label="Proxy URL"]').exists()).toBe(true)
+    await wrapper.setProps({
+      doc: {
+        provider: {
+          systemExplicit: {},
+        },
+      },
+    })
+    expect((wrapper.get('select[aria-label="Proxy"]').element as HTMLSelectElement).value).toBe('system')
+    expect(wrapper.find('input[aria-label="Proxy URL"]').exists()).toBe(false)
+
+    wrapper.unmount()
   })
 })

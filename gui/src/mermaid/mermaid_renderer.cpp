@@ -1,17 +1,25 @@
 #include "mermaid/mermaid_renderer.h"
 
 #include <QFile>
+#include <QFont>
+#include <QFontMetricsF>
+#include <QGuiApplication>
 #include <QHash>
 #include <QJSEngine>
 #include <QJSValue>
+#include <QObject>
 #include <QPainter>
 #include <QRectF>
 #include <QRegularExpression>
+#include <QStringList>
+#include <QStringView>
 #include <QSvgRenderer>
+#include <QXmlStreamReader>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <future>
 #include <memory>
 #include <optional>
@@ -35,8 +43,28 @@ constexpr int HexByteWidth = 2;
 constexpr double PercentScale = 100.0;
 constexpr int MaxRasterDim = 4096;
 constexpr int MinIdleTimeoutMs = 1;
+constexpr int ViewBoxFieldCount = 4;
+constexpr int ViewBoxXIndex = 0;
+constexpr int ViewBoxYIndex = 1;
+constexpr int ViewBoxWidthIndex = 2;
+constexpr int ViewBoxHeightIndex = 3;
+constexpr int SvgFormatPrecision = 10;
 // macOS worker threads default to 512 KiB; QJSEngine/V4 needs a full desktop stack for deep layout recursion.
 constexpr uint WorkerStackSizeBytes = 8u * 1024u * 1024u;
+constexpr int StyleBold = 1;
+constexpr int StyleItalic = 2;
+constexpr int StyleMono = 4;
+constexpr int StyleMask = StyleBold | StyleItalic | StyleMono;
+constexpr qsizetype MaxMeasureCacheEntries = 4096;
+constexpr double FractionalFontEpsilon = 1e-3;
+constexpr double SizeCacheQuantScale = 1000.0;
+constexpr double MaxQuantizedSizePx = 100000.0;
+constexpr double SmallerFontScale = 0.8;
+constexpr double SubBaselineShiftRatio = 0.25;
+constexpr double SuperBaselineShiftRatio = 0.35;
+constexpr int BoldWeightThreshold = 600;
+constexpr double HalfDivisor = 2.0;
+constexpr qsizetype MinQuotedLength = 2;
 
 const QString DefaultFontFamily = u"sans-serif"_s;
 const QString DefaultFontMono = u"monospace"_s;
@@ -51,18 +79,160 @@ struct RgbColor
 	int b = 0;
 };
 
+struct MeasureCacheKey
+{
+	int style = 0;
+	qint64 quantizedSize = 0;
+	QString text;
+
+	bool operator==(const MeasureCacheKey& other) const = default;
+};
+
+size_t qHash(const MeasureCacheKey& key, size_t seed = 0) noexcept
+{
+	return qHashMulti(seed, key.style, key.quantizedSize, key.text);
+}
+
+QStringList parseFontFamilies(const QString& cssFontList)
+{
+	QStringList out;
+	const QStringList parts = cssFontList.split(u',', Qt::SkipEmptyParts);
+	for(const QString& part : parts)
+	{
+		QString trimmed = part.trimmed();
+		if(trimmed.size() >= MinQuotedLength)
+		{
+			const QChar first = trimmed.front();
+			const QChar last = trimmed.back();
+			if((first == u'"' && last == u'"') || (first == u'\'' && last == u'\''))
+			{
+				trimmed = trimmed.sliced(1, trimmed.size() - MinQuotedLength).trimmed();
+			}
+		}
+		if(!trimmed.isEmpty())
+		{
+			out.push_back(trimmed);
+		}
+	}
+	return out;
+}
+
+QFont makeMermaidFont(const QStringList& families, double sizePx, bool bold, bool italic)
+{
+	const double effectivePx = std::clamp(
+		(std::isfinite(sizePx) && sizePx > 0.0) ? sizePx : static_cast<double>(DefaultFontSize),
+		1.0,
+		MaxQuantizedSizePx);
+	const int intPx = std::max(1, static_cast<int>(std::lround(effectivePx)));
+	// QFont() inherits the application default font; in Qt 6, QFontMetricsF uses a per-thread
+	// QFontCache (QThreadStorage), so font construction and measurement are thread-safe on the worker.
+	QFont font;
+	if(!families.isEmpty())
+	{
+		font.setFamilies(families);
+	}
+	font.setBold(bold);
+	font.setItalic(italic);
+	font.setPixelSize(intPx);
+	return font;
+}
+
+double measureTextWidth(const QString& text, const QStringList& families, double sizePx, bool bold, bool italic)
+{
+	if(qGuiApp == nullptr || text.isEmpty())
+	{
+		return 0.0;
+	}
+	const double effectivePx = std::clamp(
+		(std::isfinite(sizePx) && sizePx > 0.0) ? sizePx : static_cast<double>(DefaultFontSize),
+		1.0,
+		MaxQuantizedSizePx);
+	const int intPx = std::max(1, static_cast<int>(std::lround(effectivePx)));
+	const QFont font = makeMermaidFont(families, effectivePx, bold, italic);
+	const double measured = std::max(0.0, QFontMetricsF(font).horizontalAdvance(text));
+	if(std::abs(effectivePx - static_cast<double>(intPx)) > FractionalFontEpsilon)
+	{
+		return measured * (effectivePx / static_cast<double>(intPx));
+	}
+	return measured;
+}
+
+class QtTextMeasurer : public QObject
+{
+	Q_OBJECT
+
+public:
+	explicit QtTextMeasurer(QObject* parent = nullptr)
+		: QObject(parent)
+	{
+	}
+
+	void setFontFamilies(const QString& sans, const QString& mono)
+	{
+		QStringList nextSans = parseFontFamilies(sans);
+		QStringList nextMono = parseFontFamilies(mono);
+		if(nextSans == m_sansFamilies && nextMono == m_monoFamilies)
+		{
+			return;
+		}
+		m_sansFamilies = std::move(nextSans);
+		m_monoFamilies = std::move(nextMono);
+		m_cache.clear();
+	}
+
+	Q_INVOKABLE double width(const QString& text, double size, int style)
+	{
+		if(text.isEmpty())
+		{
+			return 0.0;
+		}
+		const double effectiveSize = (std::isfinite(size) && size > 0.0)
+			? size
+			: static_cast<double>(DefaultFontSize);
+		const int maskedStyle = style & StyleMask;
+		const double clampedForKey = std::clamp(effectiveSize, 0.0, MaxQuantizedSizePx);
+		const qint64 quantizedSize = static_cast<qint64>(std::llround(clampedForKey * SizeCacheQuantScale));
+		const MeasureCacheKey key{maskedStyle, quantizedSize, text};
+		if(const auto it = m_cache.constFind(key); it != m_cache.constEnd())
+		{
+			return *it;
+		}
+		const bool bold = (maskedStyle & StyleBold) != 0;
+		const bool italic = (maskedStyle & StyleItalic) != 0;
+		const bool mono = (maskedStyle & StyleMono) != 0;
+		const QStringList& families = mono ? m_monoFamilies : m_sansFamilies;
+		const double measured = measureTextWidth(text, families, effectiveSize, bold, italic);
+		if(m_cache.size() >= MaxMeasureCacheEntries)
+		{
+			m_cache.clear();
+		}
+		m_cache.insert(key, measured);
+		return measured;
+	}
+
+private:
+	QStringList m_sansFamilies;
+	QStringList m_monoFamilies;
+	QHash<MeasureCacheKey, double> m_cache;
+};
+
 struct EngineState
 {
 	std::unique_ptr<QJSEngine> engine;
+	std::unique_ptr<QtTextMeasurer> measurer;
 	QJSValue renderFn;
+	QJSValue measurerJs;
 	QString initError;
 	bool initialized = false;
 
 	void clear()
 	{
-		// QJSValue must be released before destroying the owning QJSEngine.
+		// QJSValue must be released before destroying the owning QJSEngine,
+		// and QJSEngine must be destroyed before the exposed QObject measurer.
 		renderFn = QJSValue();
+		measurerJs = QJSValue();
 		engine.reset();
+		measurer.reset();
 		initError.clear();
 		initialized = false;
 	}
@@ -101,6 +271,15 @@ QString escapeXmlAttr(const QString& value)
 	return escaped;
 }
 
+QString escapeXmlText(const QString& value)
+{
+	QString escaped = value;
+	escaped.replace(u'&', u"&amp;"_s);
+	escaped.replace(u'<', u"&lt;"_s);
+	escaped.replace(u'>', u"&gt;"_s);
+	return escaped;
+}
+
 QString cleanCssDeclarations(const QString& raw)
 {
 	static const QRegularExpression reMultiSemi(u";{2,}"_s);
@@ -109,6 +288,186 @@ QString cleanCssDeclarations(const QString& raw)
 	cleaned.replace(reMultiSemi, u";"_s);
 	cleaned.replace(reEdgeSemi, QString{});
 	return cleaned.trimmed();
+}
+
+std::optional<double> parseFiniteDouble(const QString& raw)
+{
+	bool ok = false;
+	const double val = raw.trimmed().toDouble(&ok);
+	if(!ok || !std::isfinite(val))
+	{
+		return std::nullopt;
+	}
+	return val;
+}
+
+std::optional<double> parseSvgCoordPx(const QString& raw)
+{
+	QString trimmed = raw.trimmed();
+	if(trimmed.endsWith(u"px"_s, Qt::CaseInsensitive))
+	{
+		trimmed.chop(u"px"_s.size());
+		trimmed = trimmed.trimmed();
+	}
+	return parseFiniteDouble(trimmed);
+}
+
+std::optional<QString> findStyleProperty(const QString& style, QStringView propName)
+{
+	std::optional<QString> result;
+	const QStringList decls = style.split(u';', Qt::SkipEmptyParts);
+	for(const QString& decl : decls)
+	{
+		const qsizetype colon = decl.indexOf(u':');
+		if(colon <= 0)
+		{
+			continue;
+		}
+		const QString key = decl.sliced(0, colon).trimmed();
+		if(key.compare(propName, Qt::CaseInsensitive) == 0)
+		{
+			result = decl.sliced(colon + 1).trimmed();
+		}
+	}
+	return result;
+}
+
+QString removeStyleProperty(const QString& style, QStringView propName)
+{
+	QStringList kept;
+	const QStringList decls = style.split(u';', Qt::SkipEmptyParts);
+	for(const QString& decl : decls)
+	{
+		const qsizetype colon = decl.indexOf(u':');
+		if(colon <= 0)
+		{
+			const QString trimmed = decl.trimmed();
+			if(!trimmed.isEmpty())
+			{
+				kept.push_back(trimmed);
+			}
+			continue;
+		}
+		const QString key = decl.sliced(0, colon).trimmed();
+		if(key.compare(propName, Qt::CaseInsensitive) != 0)
+		{
+			kept.push_back(decl.trimmed());
+		}
+	}
+	return kept.join(u';');
+}
+
+struct SvgAttr
+{
+	QString name;
+	QString value;
+};
+
+std::optional<QString> findAttr(const QList<SvgAttr>& attrs, QStringView name)
+{
+	for(const SvgAttr& attr : attrs)
+	{
+		if(attr.name == name)
+		{
+			return attr.value;
+		}
+	}
+	return std::nullopt;
+}
+
+void setAttr(QList<SvgAttr>& attrs, const QString& name, const QString& value)
+{
+	for(SvgAttr& attr : attrs)
+	{
+		if(attr.name == name)
+		{
+			attr.value = value;
+			return;
+		}
+	}
+	attrs.push_back(SvgAttr{name, value});
+}
+
+void removeAttr(QList<SvgAttr>& attrs, QStringView name)
+{
+	attrs.removeIf([name](const SvgAttr& attr) {
+		return attr.name == name;
+	});
+}
+
+QString serializeAttrs(const QList<SvgAttr>& attrs)
+{
+	QString out;
+	for(const SvgAttr& attr : attrs)
+	{
+		out += u" %1=\"%2\""_s.arg(attr.name, escapeXmlAttr(attr.value));
+	}
+	return out;
+}
+
+std::optional<QString> resolveSpanStyleProp(const QList<SvgAttr>& attrs, QStringView propName)
+{
+	if(const std::optional<QString> style = findAttr(attrs, u"style"_s))
+	{
+		if(const std::optional<QString> fromStyle = findStyleProperty(*style, propName))
+		{
+			return fromStyle;
+		}
+	}
+	return findAttr(attrs, propName);
+}
+
+void stripSpanStyleProp(QList<SvgAttr>& attrs, QStringView propName)
+{
+	const std::optional<QString> style = findAttr(attrs, u"style"_s);
+	if(!style.has_value())
+	{
+		return;
+	}
+	const QString nextStyle = cleanCssDeclarations(removeStyleProperty(*style, propName));
+	if(nextStyle.isEmpty())
+	{
+		removeAttr(attrs, u"style"_s);
+	}
+	else
+	{
+		setAttr(attrs, u"style"_s, nextStyle);
+	}
+}
+
+QList<SvgAttr> mergeAttributes(const QList<SvgAttr>& parentAttrs, const QXmlStreamAttributes& childAttrs)
+{
+	QList<SvgAttr> merged = parentAttrs;
+	QStringList childStyles;
+	for(const QXmlStreamAttribute& childAttr : childAttrs)
+	{
+		const QString name = childAttr.qualifiedName().toString();
+		const QString value = childAttr.value().toString();
+		if(name == u"style"_s)
+		{
+			childStyles.push_back(value);
+		}
+		else
+		{
+			setAttr(merged, name, value);
+			stripSpanStyleProp(merged, name);
+		}
+	}
+	for(const QString& childStyle : childStyles)
+	{
+		const std::optional<QString> currentStyle = findAttr(merged, u"style"_s);
+		const QString combined = currentStyle.has_value() ? (*currentStyle + u";"_s + childStyle) : childStyle;
+		const QString cleaned = cleanCssDeclarations(combined);
+		if(cleaned.isEmpty())
+		{
+			removeAttr(merged, u"style"_s);
+		}
+		else
+		{
+			setAttr(merged, u"style"_s, cleaned);
+		}
+	}
+	return merged;
 }
 
 QHash<QString, QString> buildVarTable(const MermaidTheme& theme)
@@ -225,6 +584,595 @@ QString resolveColorMix(const QString& svg, const QString& bgHex)
 	});
 }
 
+QString formatSvgNumber(double value)
+{
+	const double normalized = (value == 0.0) ? 0.0 : value;
+	return QString::number(normalized, 'g', SvgFormatPrecision);
+}
+
+QString capturedAttrValue(const QRegularExpressionMatch& match)
+{
+	constexpr int DoubleQuoteGroup = 1;
+	constexpr int SingleQuoteGroup = 2;
+	return match.captured(DoubleQuoteGroup).isNull() ? match.captured(SingleQuoteGroup) : match.captured(DoubleQuoteGroup);
+}
+
+std::optional<double> parsePositiveSvgLength(const QString& raw)
+{
+	QString trimmed = raw.trimmed();
+	if(trimmed.isEmpty() || trimmed.endsWith(u'%'))
+	{
+		return std::nullopt;
+	}
+	if(trimmed.endsWith(u"px"_s, Qt::CaseInsensitive))
+	{
+		trimmed.chop(u"px"_s.size());
+		trimmed = trimmed.trimmed();
+	}
+	bool ok = false;
+	const double value = trimmed.toDouble(&ok);
+	if(!ok || !std::isfinite(value) || value <= 0.0)
+	{
+		return std::nullopt;
+	}
+	return value;
+}
+
+std::optional<QRectF> parseSvgBackdropRect(const QString& attrs)
+{
+	static const QRegularExpression reViewBox(
+		uR"RE((?:^|\s)viewBox\s*=\s*(?:"([^"]*)"|'([^']*)'))RE"_s,
+		QRegularExpression::CaseInsensitiveOption);
+	static const QRegularExpression reWidth(
+		uR"RE((?:^|\s)width\s*=\s*(?:"([^"]*)"|'([^']*)'))RE"_s,
+		QRegularExpression::CaseInsensitiveOption);
+	static const QRegularExpression reHeight(
+		uR"RE((?:^|\s)height\s*=\s*(?:"([^"]*)"|'([^']*)'))RE"_s,
+		QRegularExpression::CaseInsensitiveOption);
+	static const QRegularExpression reViewBoxSep(u"[\\s,]+"_s);
+
+	const QRegularExpressionMatch vbMatch = reViewBox.match(attrs);
+	if(vbMatch.hasMatch())
+	{
+		const QStringList parts = capturedAttrValue(vbMatch).split(reViewBoxSep, Qt::SkipEmptyParts);
+		if(parts.size() == ViewBoxFieldCount)
+		{
+			bool okX = false;
+			bool okY = false;
+			bool okW = false;
+			bool okH = false;
+			const double x = parts.at(ViewBoxXIndex).toDouble(&okX);
+			const double y = parts.at(ViewBoxYIndex).toDouble(&okY);
+			const double w = parts.at(ViewBoxWidthIndex).toDouble(&okW);
+			const double h = parts.at(ViewBoxHeightIndex).toDouble(&okH);
+			if(okX && okY && okW && okH
+			   && std::isfinite(x) && std::isfinite(y) && std::isfinite(w) && std::isfinite(h)
+			   && w > 0.0 && h > 0.0)
+			{
+				return QRectF(x, y, w, h);
+			}
+		}
+	}
+
+	const QRegularExpressionMatch wMatch = reWidth.match(attrs);
+	const QRegularExpressionMatch hMatch = reHeight.match(attrs);
+	if(wMatch.hasMatch() && hMatch.hasMatch())
+	{
+		const std::optional<double> w = parsePositiveSvgLength(capturedAttrValue(wMatch));
+		const std::optional<double> h = parsePositiveSvgLength(capturedAttrValue(hMatch));
+		if(w.has_value() && h.has_value())
+		{
+			return QRectF(0.0, 0.0, *w, *h);
+		}
+	}
+
+	return std::nullopt;
+}
+
+bool isBoldFontWeight(const QString& raw)
+{
+	const QString trimmed = raw.trimmed();
+	if(trimmed.compare(u"bold"_s, Qt::CaseInsensitive) == 0
+	   || trimmed.compare(u"bolder"_s, Qt::CaseInsensitive) == 0)
+	{
+		return true;
+	}
+	bool ok = false;
+	const int weight = trimmed.toInt(&ok);
+	return ok && weight >= BoldWeightThreshold;
+}
+
+bool isItalicFontStyle(const QString& raw)
+{
+	const QString trimmed = raw.trimmed();
+	return trimmed.compare(u"italic"_s, Qt::CaseInsensitive) == 0
+		|| trimmed.compare(u"oblique"_s, Qt::CaseInsensitive) == 0;
+}
+
+struct TextSpan
+{
+	QString text;
+	QList<SvgAttr> attrs;
+	double fontSizePx = static_cast<double>(DefaultFontSize);
+	bool bold = false;
+	bool italic = false;
+	double yOffset = 0.0;
+};
+
+struct VisualLine
+{
+	QString baseX;
+	QString baseY;
+	QList<SvgAttr> baseAttrs;
+	QList<TextSpan> spans;
+};
+
+struct SpanStackFrame
+{
+	QList<SvgAttr> attrs;
+	double fontSizePx = static_cast<double>(DefaultFontSize);
+	double yOffset = 0.0;
+};
+
+std::optional<QString> findXmlAttr(const QXmlStreamAttributes& attrs, QStringView qualifiedName)
+{
+	for(const QXmlStreamAttribute& attr : attrs)
+	{
+		if(attr.qualifiedName() == qualifiedName)
+		{
+			return attr.value().toString();
+		}
+	}
+	return std::nullopt;
+}
+
+std::optional<double> parseFontSizeValue(const QString& raw, double parentFontSize, bool* isSmaller = nullptr)
+{
+	QString fsToken = raw.trimmed();
+	if(fsToken.compare(u"smaller"_s, Qt::CaseInsensitive) == 0)
+	{
+		if(isSmaller != nullptr)
+		{
+			*isSmaller = true;
+		}
+		return SmallerFontScale * parentFontSize;
+	}
+	if(isSmaller != nullptr)
+	{
+		*isSmaller = false;
+	}
+	if(fsToken.endsWith(u"px"_s, Qt::CaseInsensitive))
+	{
+		fsToken.chop(u"px"_s.size());
+	}
+	if(const std::optional<double> parsed = parseFiniteDouble(fsToken); parsed.has_value() && *parsed > 0.0)
+	{
+		return *parsed;
+	}
+	return std::nullopt;
+}
+
+void applySpanFontAndBaseline(SpanStackFrame& frame, const QXmlStreamAttributes& ownAttrs, double parentFontSize, double parentYOffset)
+{
+	const std::optional<QString> ownStyle = findXmlAttr(ownAttrs, u"style"_s);
+	const std::optional<QString> styleFs = ownStyle.has_value() ? findStyleProperty(*ownStyle, u"font-size"_s) : std::nullopt;
+	const std::optional<QString> attrFs = findXmlAttr(ownAttrs, u"font-size"_s);
+	const std::optional<QString> ownFs = styleFs.has_value() ? styleFs : attrFs;
+	frame.fontSizePx = parentFontSize;
+	if(ownFs.has_value())
+	{
+		bool isSmaller = false;
+		if(const std::optional<double> parsed = parseFontSizeValue(*ownFs, parentFontSize, &isSmaller))
+		{
+			frame.fontSizePx = *parsed;
+			if(isSmaller)
+			{
+				stripSpanStyleProp(frame.attrs, u"font-size"_s);
+				setAttr(frame.attrs, u"font-size"_s, formatSvgNumber(frame.fontSizePx));
+			}
+			else if(!styleFs.has_value())
+			{
+				stripSpanStyleProp(frame.attrs, u"font-size"_s);
+			}
+		}
+	}
+
+	const std::optional<QString> styleShift = ownStyle.has_value() ? findStyleProperty(*ownStyle, u"baseline-shift"_s) : std::nullopt;
+	const std::optional<QString> attrShift = findXmlAttr(ownAttrs, u"baseline-shift"_s);
+	const std::optional<QString> ownShift = styleShift.has_value() ? styleShift : attrShift;
+	double yDelta = 0.0;
+	if(ownShift.has_value())
+	{
+		const QString trimmedShift = ownShift->trimmed();
+		if(trimmedShift.compare(u"sub"_s, Qt::CaseInsensitive) == 0)
+		{
+			yDelta = SubBaselineShiftRatio * parentFontSize;
+		}
+		else if(trimmedShift.compare(u"super"_s, Qt::CaseInsensitive) == 0)
+		{
+			yDelta = -SuperBaselineShiftRatio * parentFontSize;
+		}
+	}
+	frame.yOffset = parentYOffset + yDelta;
+	removeAttr(frame.attrs, u"baseline-shift"_s);
+	stripSpanStyleProp(frame.attrs, u"baseline-shift"_s);
+}
+
+TextSpan makeTextSpan(const QString& text, const SpanStackFrame& frame)
+{
+	const std::optional<QString> weight = resolveSpanStyleProp(frame.attrs, u"font-weight"_s);
+	const std::optional<QString> fontStyle = resolveSpanStyleProp(frame.attrs, u"font-style"_s);
+	return TextSpan{
+		text,
+		frame.attrs,
+		frame.fontSizePx,
+		weight.has_value() && isBoldFontWeight(*weight),
+		fontStyle.has_value() && isItalicFontStyle(*fontStyle),
+		frame.yOffset,
+	};
+}
+
+QString emitSingleSpanLine(const VisualLine& line)
+{
+	const TextSpan& span = line.spans.front();
+	QList<SvgAttr> outAttrs = span.attrs;
+	if(!line.baseX.isEmpty() && !findAttr(outAttrs, u"x"_s).has_value())
+	{
+		setAttr(outAttrs, u"x"_s, line.baseX);
+	}
+	if(span.yOffset != 0.0)
+	{
+		if(const std::optional<double> baseYNum = parseSvgCoordPx(line.baseY))
+		{
+			setAttr(outAttrs, u"y"_s, formatSvgNumber(*baseYNum + span.yOffset));
+		}
+	}
+	else if(!line.baseY.isEmpty() && !findAttr(outAttrs, u"y"_s).has_value())
+	{
+		setAttr(outAttrs, u"y"_s, line.baseY);
+	}
+	return u"<text%1>%2</text>"_s.arg(serializeAttrs(outAttrs), escapeXmlText(span.text));
+}
+
+QString emitFallbackMultiSpanLine(const VisualLine& line)
+{
+	QList<SvgAttr> outerAttrs = line.baseAttrs;
+	if(!line.baseX.isEmpty())
+	{
+		setAttr(outerAttrs, u"x"_s, line.baseX);
+	}
+	if(!line.baseY.isEmpty())
+	{
+		setAttr(outerAttrs, u"y"_s, line.baseY);
+	}
+	removeAttr(outerAttrs, u"baseline-shift"_s);
+	stripSpanStyleProp(outerAttrs, u"baseline-shift"_s);
+	QString inner;
+	for(const TextSpan& span : line.spans)
+	{
+		QList<SvgAttr> innerAttrs = span.attrs;
+		removeAttr(innerAttrs, u"x"_s);
+		removeAttr(innerAttrs, u"y"_s);
+		inner += u"<tspan%1>%2</tspan>"_s.arg(serializeAttrs(innerAttrs), escapeXmlText(span.text));
+	}
+	return u"<text%1>%2</text>"_s.arg(serializeAttrs(outerAttrs), inner);
+}
+
+QString emitMultiSpanLine(const VisualLine& line, const QString& defaultFontFamily)
+{
+	const std::optional<double> baseXNum = parseSvgCoordPx(line.baseX);
+	if(qGuiApp == nullptr || !baseXNum.has_value())
+	{
+		return emitFallbackMultiSpanLine(line);
+	}
+
+	QList<double> widths;
+	widths.reserve(line.spans.size());
+	double totalW = 0.0;
+	for(const TextSpan& span : line.spans)
+	{
+		const std::optional<QString> fontAttr = resolveSpanStyleProp(span.attrs, u"font-family"_s);
+		const QStringList families = parseFontFamilies(fontAttr.has_value() ? *fontAttr : defaultFontFamily);
+		const double w = measureTextWidth(span.text, families, span.fontSizePx, span.bold, span.italic);
+		widths.push_back(w);
+		totalW += w;
+	}
+
+	double cursorX = *baseXNum;
+	if(const std::optional<QString> anchor = resolveSpanStyleProp(line.spans.front().attrs, u"text-anchor"_s))
+	{
+		const QString trimmedAnchor = anchor->trimmed();
+		if(trimmedAnchor.compare(u"middle"_s, Qt::CaseInsensitive) == 0)
+		{
+			cursorX -= totalW / HalfDivisor;
+		}
+		else if(trimmedAnchor.compare(u"end"_s, Qt::CaseInsensitive) == 0)
+		{
+			cursorX -= totalW;
+		}
+	}
+
+	const std::optional<double> baseYNum = parseSvgCoordPx(line.baseY);
+	QString out;
+	for(qsizetype i = 0; i < line.spans.size(); ++i)
+	{
+		const TextSpan& span = line.spans.at(i);
+		QList<SvgAttr> outAttrs = span.attrs;
+		setAttr(outAttrs, u"x"_s, formatSvgNumber(cursorX));
+		if(baseYNum.has_value())
+		{
+			setAttr(outAttrs, u"y"_s, formatSvgNumber(*baseYNum + span.yOffset));
+		}
+		else if(!line.baseY.isEmpty())
+		{
+			setAttr(outAttrs, u"y"_s, line.baseY);
+		}
+		setAttr(outAttrs, u"text-anchor"_s, u"start"_s);
+		stripSpanStyleProp(outAttrs, u"text-anchor"_s);
+		if(!span.text.isEmpty()
+		   && (span.text.front().isSpace() || span.text.back().isSpace())
+		   && !findAttr(outAttrs, u"xml:space"_s).has_value())
+		{
+			setAttr(outAttrs, u"xml:space"_s, u"preserve"_s);
+		}
+		out += u"<text%1>%2</text>"_s.arg(serializeAttrs(outAttrs), escapeXmlText(span.text));
+		cursorX += widths.at(i);
+	}
+	return out;
+}
+
+QString expandTextBlockWithTspans(const QString& block, double inheritedFontSize, const QString& inheritedFontFamily)
+{
+	if(!block.contains(u"<tspan"_s, Qt::CaseInsensitive))
+	{
+		return block;
+	}
+	QXmlStreamReader xml(block);
+	QList<SpanStackFrame> stack;
+	QList<VisualLine> lines;
+	QString rootX;
+	QString rootY;
+	QList<SvgAttr> rootAttrs;
+	bool seenRoot = false;
+	bool xmlSpacePreserve = false;
+
+	while(!xml.atEnd())
+	{
+		const QXmlStreamReader::TokenType token = xml.readNext();
+		if(token == QXmlStreamReader::StartElement)
+		{
+			if(stack.isEmpty())
+			{
+				if(xml.name() != u"text"_s)
+				{
+					return block;
+				}
+				SpanStackFrame rootFrame;
+				rootFrame.attrs = mergeAttributes({}, xml.attributes());
+				applySpanFontAndBaseline(rootFrame, xml.attributes(), inheritedFontSize, 0.0);
+				rootX = findAttr(rootFrame.attrs, u"x"_s).value_or(QString{});
+				rootY = findAttr(rootFrame.attrs, u"y"_s).value_or(QString{});
+				rootAttrs = rootFrame.attrs;
+				seenRoot = true;
+				xmlSpacePreserve = findAttr(rootFrame.attrs, u"xml:space"_s) == u"preserve"_s;
+				stack.push_back(std::move(rootFrame));
+				continue;
+			}
+			if(xml.name() != u"tspan"_s)
+			{
+				return block;
+			}
+			const SpanStackFrame& parentFrame = stack.back();
+			SpanStackFrame childFrame;
+			childFrame.attrs = mergeAttributes(parentFrame.attrs, xml.attributes());
+			applySpanFontAndBaseline(childFrame, xml.attributes(), parentFrame.fontSizePx, parentFrame.yOffset);
+			const std::optional<QString> ownX = findXmlAttr(xml.attributes(), u"x"_s);
+			const std::optional<QString> ownY = findXmlAttr(xml.attributes(), u"y"_s);
+			if(ownX.has_value() || ownY.has_value() || lines.isEmpty())
+			{
+				VisualLine line;
+				line.baseX = ownX.has_value() ? *ownX : findAttr(parentFrame.attrs, u"x"_s).value_or(rootX);
+				line.baseY = ownY.has_value() ? *ownY : findAttr(parentFrame.attrs, u"y"_s).value_or(rootY);
+				line.baseAttrs = parentFrame.attrs;
+				lines.push_back(std::move(line));
+			}
+			stack.push_back(std::move(childFrame));
+		}
+		else if(token == QXmlStreamReader::EndElement)
+		{
+			if(!stack.isEmpty())
+			{
+				stack.pop_back();
+			}
+		}
+		else if(token == QXmlStreamReader::Characters)
+		{
+			if(stack.isEmpty())
+			{
+				continue;
+			}
+			const QString chars = xml.text().toString();
+			if(stack.size() == 1)
+			{
+				const bool whitespaceOnly = chars.trimmed().isEmpty();
+				const bool keepSpace = xmlSpacePreserve && !chars.contains(u'\n') && !chars.contains(u'\r');
+				if(whitespaceOnly && !keepSpace)
+				{
+					continue;
+				}
+			}
+			if(lines.isEmpty())
+			{
+				lines.push_back(VisualLine{rootX, rootY, stack.front().attrs, {}});
+			}
+			lines.back().spans.push_back(makeTextSpan(chars, stack.back()));
+		}
+	}
+	if(xml.hasError() || !seenRoot)
+	{
+		return block;
+	}
+	QString out;
+	for(const VisualLine& line : lines)
+	{
+		if(line.spans.isEmpty())
+		{
+			continue;
+		}
+		out += (line.spans.size() == 1) ? emitSingleSpanLine(line) : emitMultiSpanLine(line, inheritedFontFamily);
+	}
+	return out.isEmpty() ? u"<text%1></text>"_s.arg(serializeAttrs(rootAttrs)) : out;
+}
+
+struct SvgFontContext
+{
+	QString tagName;
+	double fontSizePx = static_cast<double>(DefaultFontSize);
+	QString fontFamily;
+};
+
+SvgFontContext pushSvgFontContext(const QString& openTag, const QString& tagName, const SvgFontContext& parent)
+{
+	SvgFontContext next{tagName, parent.fontSizePx, parent.fontFamily};
+	QString probe = openTag;
+	if(probe.endsWith(u'>'))
+	{
+		probe.chop(1);
+		probe += u"/>"_s;
+	}
+	QXmlStreamReader xml(probe);
+	xml.setNamespaceProcessing(false);
+	if(!xml.readNextStartElement())
+	{
+		return next;
+	}
+	const QXmlStreamAttributes attrs = xml.attributes();
+	const std::optional<QString> style = findXmlAttr(attrs, u"style"_s);
+	const std::optional<QString> styleFs = style.has_value() ? findStyleProperty(*style, u"font-size"_s) : std::nullopt;
+	const std::optional<QString> attrFs = findXmlAttr(attrs, u"font-size"_s);
+	if(const std::optional<QString> ownFs = styleFs.has_value() ? styleFs : attrFs)
+	{
+		if(const std::optional<double> parsedFs = parseFontSizeValue(*ownFs, parent.fontSizePx))
+		{
+			next.fontSizePx = *parsedFs;
+		}
+	}
+	const std::optional<QString> styleFf = style.has_value() ? findStyleProperty(*style, u"font-family"_s) : std::nullopt;
+	const std::optional<QString> attrFf = findXmlAttr(attrs, u"font-family"_s);
+	if(const std::optional<QString> ownFf = styleFf.has_value() ? styleFf : attrFf)
+	{
+		const QString trimmedFf = ownFf->trimmed();
+		if(!trimmedFf.isEmpty())
+		{
+			next.fontFamily = trimmedFf;
+		}
+	}
+	return next;
+}
+
+QString expandTspansInSvg(const QString& svg, const QString& defaultFontFamily)
+{
+	static const QRegularExpression reSvgWalk(
+		uR"((<!--.*?-->)|(<text\b(?:[^>"'/]|/(?!>)|"[^"]*"|'[^']*')*>.*?</text>)|(<(svg|g)\b(?:[^>"'/]|/(?!>)|"[^"]*"|'[^']*')*>)|(</(svg|g)\s*>))"_s,
+		QRegularExpression::DotMatchesEverythingOption);
+	QList<SvgFontContext> fontStack;
+	fontStack.push_back(SvgFontContext{{}, static_cast<double>(DefaultFontSize), defaultFontFamily});
+
+	return replaceWith(svg, reSvgWalk, [&fontStack](const QRegularExpressionMatch& match) {
+		if(!match.captured(1).isNull())
+		{
+			return match.captured(0);
+		}
+		if(!match.captured(2).isNull())
+		{
+			const SvgFontContext& current = fontStack.back();
+			return expandTextBlockWithTspans(match.captured(2), current.fontSizePx, current.fontFamily);
+		}
+		if(!match.captured(3).isNull())
+		{
+			fontStack.push_back(pushSvgFontContext(match.captured(3), match.captured(4), fontStack.back()));
+			return match.captured(3);
+		}
+		const QString closeName = match.captured(6);
+		for(qsizetype i = fontStack.size() - 1; i >= 1; --i)
+		{
+			if(fontStack.at(i).tagName == closeName)
+			{
+				fontStack.resize(i);
+				break;
+			}
+		}
+		return match.captured(0);
+	});
+}
+
+QString resolveCurrentColor(const QString& svg, const QString& fg)
+{
+	const QString trimmedFg = fg.trimmed();
+	if(trimmedFg.isEmpty())
+	{
+		return svg;
+	}
+	static const QRegularExpression reSvgTag(
+		uR"((<!--.*?-->)|(<[a-zA-Z](?:[^>"']|"[^"]*"|'[^']*')*>))"_s,
+		QRegularExpression::DotMatchesEverythingOption);
+	static const QRegularExpression reCurrentColorAttr(
+		uR"((\s(?:stroke|fill)\s*=\s*)(?:"\s*currentColor\s*"|'\s*currentColor\s*'))"_s,
+		QRegularExpression::CaseInsensitiveOption);
+	static const QRegularExpression reStyleAttr(
+		uR"RE((\sstyle\s*=\s*)(?:"([^"]*)"|'([^']*)'))RE"_s,
+		QRegularExpression::CaseInsensitiveOption);
+	static const QRegularExpression reStyleCurrentColor(
+		uR"(((?:^|;)\s*(?:stroke|fill)\s*:\s*)currentColor(?=\s*(?:;|$)))"_s,
+		QRegularExpression::CaseInsensitiveOption);
+
+	const QString escapedFg = escapeXmlAttr(trimmedFg);
+	return replaceWith(svg, reSvgTag, [&escapedFg](const QRegularExpressionMatch& tagMatch) {
+		if(!tagMatch.captured(1).isNull())
+		{
+			return tagMatch.captured(0);
+		}
+		const QString attrResolved = replaceWith(
+			tagMatch.captured(2), reCurrentColorAttr, [&escapedFg](const QRegularExpressionMatch& match) {
+				return u"%1\"%2\""_s.arg(match.captured(1), escapedFg);
+			});
+		return replaceWith(attrResolved, reStyleAttr, [&escapedFg](const QRegularExpressionMatch& match) {
+			const bool isDoubleQuoted = !match.captured(2).isNull();
+			const QString quote = isDoubleQuoted ? u"\""_s : u"'"_s;
+			const QString rawStyle = isDoubleQuoted ? match.captured(2) : match.captured(3);
+			QString styleFg = escapedFg;
+			if(!isDoubleQuoted)
+			{
+				styleFg.replace(u'\'', u"&apos;"_s);
+			}
+			const QString replaced = replaceWith(rawStyle, reStyleCurrentColor, [&styleFg](const QRegularExpressionMatch& propMatch) {
+				return u"%1%2"_s.arg(propMatch.captured(1), styleFg);
+			});
+			return u"%1%2%3%2"_s.arg(match.captured(1), quote, replaced);
+		});
+	});
+}
+
+QString stripRootFontShorthand(const QString& attrs)
+{
+	static const QRegularExpression reRootStyleAttr(
+		uR"RE((\s)style\s*=\s*(?:"([^"]*)"|'([^']*)'))RE"_s,
+		QRegularExpression::CaseInsensitiveOption);
+	static const QRegularExpression reFontShorthand(
+		u"(?:^|;)\\s*font\\s*:[^;]*"_s,
+		QRegularExpression::CaseInsensitiveOption);
+
+	return replaceWith(attrs, reRootStyleAttr, [](const QRegularExpressionMatch& match) {
+		const QString ws = match.captured(1);
+		const bool isDoubleQuoted = !match.captured(2).isNull();
+		const QString quote = isDoubleQuoted ? u"\""_s : u"'"_s;
+		QString rawStyle = isDoubleQuoted ? match.captured(2) : match.captured(3);
+		rawStyle.replace(reFontShorthand, QString{});
+		const QString cleaned = cleanCssDeclarations(rawStyle);
+		return cleaned.isEmpty() ? QString{} : u"%1style=%2%3%2"_s.arg(ws, quote, cleaned);
+	});
+}
+
 QString finalizeRootSvg(const QString& svg, const QString& fontFamily, const QString& bg)
 {
 	static const QRegularExpression reSvgOpen(u"<svg\\b([^>]*?)(\\s*/?)>"_s);
@@ -236,7 +1184,7 @@ QString finalizeRootSvg(const QString& svg, const QString& fontFamily, const QSt
 	{
 		return svg;
 	}
-	QString nextAttrs = match.captured(1);
+	QString nextAttrs = stripRootFontShorthand(match.captured(1));
 	if(!reHasFontFamily.match(nextAttrs).hasMatch())
 	{
 		nextAttrs += u" font-family=\"%1\""_s.arg(escapeXmlAttr(fontFamily));
@@ -251,9 +1199,20 @@ QString finalizeRootSvg(const QString& svg, const QString& fontFamily, const QSt
 	{
 		replacement = u"<svg%1%2>"_s.arg(nextAttrs, closing);
 	}
+	else if(const std::optional<QRectF> backdrop = parseSvgBackdropRect(nextAttrs);
+	        backdrop.has_value() && !bg.trimmed().isEmpty())
+	{
+		replacement = u"<svg%1><rect x=\"%2\" y=\"%3\" width=\"%4\" height=\"%5\" fill=\"%6\" />"_s.arg(
+			nextAttrs,
+			formatSvgNumber(backdrop->x()),
+			formatSvgNumber(backdrop->y()),
+			formatSvgNumber(backdrop->width()),
+			formatSvgNumber(backdrop->height()),
+			escapeXmlAttr(bg));
+	}
 	else
 	{
-		replacement = u"<svg%1><rect width=\"100%\" height=\"100%\" fill=\"%2\" />"_s.arg(nextAttrs, escapeXmlAttr(bg));
+		replacement = u"<svg%1>"_s.arg(nextAttrs);
 	}
 	QString out;
 	out.reserve(svg.size() + replacement.size());
@@ -275,6 +1234,9 @@ void initializeEngine(EngineState& state)
 	const QString bundleCode = QString::fromUtf8(bundleFile.readAll());
 
 	state.engine = std::make_unique<QJSEngine>();
+	state.measurer = std::make_unique<QtTextMeasurer>();
+	QJSEngine::setObjectOwnership(state.measurer.get(), QJSEngine::CppOwnership);
+	state.measurerJs = state.engine->newQObject(state.measurer.get());
 	const QString polyfill = uR"JS(
 if (typeof globalThis === 'undefined') { var globalThis = this; }
 if (!String.prototype.replaceAll) {
@@ -402,14 +1364,25 @@ MermaidRenderResult executeRender(EngineState& state, const QString& source, con
 		return {false, {}, {}, err};
 	}
 
+	const QString trimmedFontFamily = theme.fontFamily.trimmed();
+	const QString trimmedFontMono = theme.fontFamilyMono.trimmed();
+	const QString effectiveFontFamily = trimmedFontFamily.isEmpty() ? DefaultFontFamily : trimmedFontFamily;
+	const QString effectiveFontMono = trimmedFontMono.isEmpty() ? DefaultFontMono : trimmedFontMono;
+
 	QJSValue options = state.engine->newObject();
-	if(!theme.fontFamily.trimmed().isEmpty())
+	if(!trimmedFontFamily.isEmpty())
 	{
-		options.setProperty(u"fontFamily"_s, theme.fontFamily.trimmed());
+		options.setProperty(u"fontFamily"_s, trimmedFontFamily);
 	}
-	if(!theme.fontFamilyMono.trimmed().isEmpty())
+	if(!trimmedFontMono.isEmpty())
 	{
-		options.setProperty(u"fontFamilyMono"_s, theme.fontFamilyMono.trimmed());
+		options.setProperty(u"fontFamilyMono"_s, trimmedFontMono);
+	}
+	options.setProperty(u"fontSize"_s, DefaultFontSize);
+	if(qGuiApp != nullptr && state.measurer != nullptr && state.measurerJs.isObject())
+	{
+		state.measurer->setFontFamilies(effectiveFontFamily, effectiveFontMono);
+		options.setProperty(u"measurer"_s, state.measurerJs);
 	}
 
 	const QJSValue rendered = state.renderFn.call({QJSValue(source), options});
@@ -532,8 +1505,14 @@ QByteArray postProcessSvg(const QString& rawSvg, const MermaidTheme& theme)
 		return cleaned.isEmpty() ? u"%1%2"_s.arg(ws, rxAttrs) : u"%1style=\"%2\" %3"_s.arg(ws, cleaned, rxAttrs);
 	});
 
-	// 5. Ensure root <svg> carries explicit font attributes and a solid theme backdrop.
-	return finalizeRootSvg(withRxAttrs, fontFamily, theme.bg).toUtf8();
+	// 5. Resolve currentColor attributes/styles against theme.fg for embedded icons and labels.
+	const QString withResolvedCurrentColor = resolveCurrentColor(withRxAttrs, theme.fg);
+
+	// 6. Expand <text> elements containing <tspan> children into standalone <text> elements.
+	const QString withExpandedTspans = expandTspansInSvg(withResolvedCurrentColor, fontFamily);
+
+	// 7. Strip root font shorthand, ensure explicit font attributes, and prepend solid theme backdrop.
+	return finalizeRootSvg(withExpandedTspans, fontFamily, theme.bg).toUtf8();
 }
 
 QImage rasterizeMermaidSvg(const QByteArray& svg, const QSizeF& logicalSize, qreal dpr, const QSize& requestedSize)
@@ -845,3 +1824,5 @@ void MermaidRenderer::workerLoop()
 }
 
 } // namespace refgui::mermaid
+
+#include "mermaid_renderer.moc"

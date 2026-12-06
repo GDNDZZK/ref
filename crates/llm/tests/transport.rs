@@ -1,6 +1,8 @@
 //! End-to-end transport tests against a minimal local HTTP server.
 
-use ref_llm::{ApiKind, ChatMessage, Model, Provider, Request, StreamEvent, UserContent};
+use ref_llm::{
+    ApiKind, ChatMessage, Model, Provider, ProxySetting, Request, StreamEvent, UserContent,
+};
 use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -69,6 +71,7 @@ fn provider(api: ApiKind, base_url: String, chunk_timeout: Duration) -> Provider
         base_url,
         api_key: Some("sk-local".into()),
         headers: BTreeMap::new(),
+        proxy: ProxySetting::Direct,
         set_cache_key: false,
         chunk_timeout,
     }
@@ -330,4 +333,152 @@ async fn sse_response_failed_ignores_echoed_instructions_tools_and_output() {
     let err = run_stream(&p, &mut sink).await.unwrap_err();
     assert!(err.retryable);
     assert_eq!(err.retry_after, None);
+}
+
+#[tokio::test]
+async fn custom_http_proxy_routes_loopback_target() {
+    let chunks = vec![
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel\"}}]}\n\n".to_string(),
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n".to_string(),
+        "data: [DONE]\n\n".to_string(),
+    ];
+    let (proxy_url, proxy_server) =
+        serve(sse_head(), chunks, Duration::from_millis(5), Duration::ZERO).await;
+    let proxy_url = proxy_url.trim_end_matches("/v1/").to_string();
+
+    let mut p = provider(
+        ApiKind::OpenAIChat,
+        "http://127.0.0.1:1/v1".into(),
+        Duration::from_secs(5),
+    );
+    p.proxy = ProxySetting::Custom(proxy_url);
+
+    let mut events = Vec::new();
+    let mut sink = |e: StreamEvent| events.push(e);
+    let res = run_stream(&p, &mut sink).await.unwrap();
+    assert_eq!(res.stop_reason, "stop");
+    assert!(matches!(&res.blocks[0], ref_llm::AssistantBlock::Text(t) if t == "Hello"));
+    let req = proxy_server.await.unwrap();
+    assert!(
+        req.starts_with("POST http://127.0.0.1:1/v1/chat/completions "),
+        "unexpected proxied request line: {req}"
+    );
+}
+
+#[tokio::test]
+async fn custom_socks5_and_socks5h_dns_behavior() {
+    async fn start_mock_socks5() -> (u16, tokio::task::JoinHandle<(u8, Option<String>)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut greeting = [0u8; 2];
+            sock.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting[0], 0x05);
+            let mut methods = vec![0u8; greeting[1] as usize];
+            sock.read_exact(&mut methods).await.unwrap();
+            sock.write_all(&[0x05, 0x00]).await.unwrap();
+
+            let mut head = [0u8; 4];
+            sock.read_exact(&mut head).await.unwrap();
+            assert_eq!(head[0], 0x05);
+            assert_eq!(head[1], 0x01); // CONNECT
+            let atyp = head[3];
+            let domain = match atyp {
+                0x01 => {
+                    let mut addr = [0u8; 4];
+                    sock.read_exact(&mut addr).await.unwrap();
+                    None
+                }
+                0x03 => {
+                    let mut len = [0u8; 1];
+                    sock.read_exact(&mut len).await.unwrap();
+                    let mut host = vec![0u8; len[0] as usize];
+                    sock.read_exact(&mut host).await.unwrap();
+                    Some(String::from_utf8_lossy(&host).to_string())
+                }
+                0x04 => {
+                    let mut addr = [0u8; 16];
+                    sock.read_exact(&mut addr).await.unwrap();
+                    None
+                }
+                other => panic!("unexpected SOCKS5 ATYP: {other:#x}"),
+            };
+            let mut dst_port = [0u8; 2];
+            sock.read_exact(&mut dst_port).await.unwrap();
+            // Reject CONNECT cleanly with connection refused (0x05) after capturing ATYP.
+            let _ = sock
+                .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
+            (atyp, domain)
+        });
+        (port, task)
+    }
+
+    // 1. socks5h:// delegates DNS resolution to the proxy (ATYP == 0x03).
+    let (socks_port, socks_task) = start_mock_socks5().await;
+    let mut p = provider(
+        ApiKind::OpenAIChat,
+        "http://proxy-dns-test.invalid/v1".into(),
+        Duration::from_secs(5),
+    );
+    p.proxy = ProxySetting::Custom(format!("socks5h://127.0.0.1:{socks_port}"));
+    let mut sink = |_e: StreamEvent| {};
+    let err = run_stream(&p, &mut sink).await.unwrap_err();
+    assert!(err.retryable, "{err:?}");
+    let (atyp, domain) = socks_task.await.unwrap();
+    assert_eq!(atyp, 0x03);
+    assert_eq!(domain.as_deref(), Some("proxy-dns-test.invalid"));
+
+    // 2. socks5:// resolves DNS locally and sends IPv4 (0x01) or IPv6 (0x04).
+    let (socks_port, socks_task) = start_mock_socks5().await;
+    let mut p = provider(
+        ApiKind::OpenAIChat,
+        "http://localhost:1/v1".into(),
+        Duration::from_secs(5),
+    );
+    p.proxy = ProxySetting::Custom(format!("socks5://127.0.0.1:{socks_port}"));
+    let err = run_stream(&p, &mut sink).await.unwrap_err();
+    assert!(err.retryable, "{err:?}");
+    let (atyp, domain) = socks_task.await.unwrap();
+    assert!(
+        atyp == 0x01 || atyp == 0x04,
+        "expected IPv4 (0x01) or IPv6 (0x04) for socks5://, got {atyp:#x} ({domain:?})"
+    );
+}
+
+#[tokio::test]
+async fn invalid_proxy_returns_non_retryable_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let accepted_flag = accepted.clone();
+    let server = tokio::spawn(async move {
+        if listener.accept().await.is_ok() {
+            accepted_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    for bad_proxy in [
+        ProxySetting::Invalid("unsupported proxy".into()),
+        ProxySetting::Custom("ftp://127.0.0.1:1080".into()),
+    ] {
+        let mut p = provider(
+            ApiKind::OpenAIChat,
+            format!("http://{addr}/v1"),
+            Duration::from_secs(5),
+        );
+        p.proxy = bad_proxy;
+        let mut sink = |_e: StreamEvent| {};
+        let err = run_stream(&p, &mut sink).await.unwrap_err();
+        assert!(!err.retryable, "{err:?}");
+        assert!(!err.cancelled, "{err:?}");
+    }
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !accepted.load(std::sync::atomic::Ordering::SeqCst),
+        "invalid proxy must never fall back to direct connection"
+    );
+    server.abort();
 }

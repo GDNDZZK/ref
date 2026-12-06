@@ -224,6 +224,7 @@ export const MANAGED_PROVIDER_OPTION_KEYS: ReadonlySet<string> = new Set([
   'api_key',
   'setCacheKey',
   'chunkTimeout',
+  'proxy',
   'headers',
 ])
 
@@ -241,7 +242,7 @@ export function extractExtraProviderOptions(provider: JsonObject): JsonObject | 
 }
 
 // Merges user-edited extra `provider.<id>.options` keys with dedicated managed keys without erasing
-// or reordering existing managed keys (`apiKey`, `baseURL`, `setCacheKey`, `chunkTimeout`, `headers`).
+// or reordering existing managed keys (`apiKey`, `baseURL`, `setCacheKey`, `chunkTimeout`, `proxy`, `headers`).
 export function mergeExtraProviderOptions(
   provider: JsonObject,
   extraOptions: JsonObject | undefined,

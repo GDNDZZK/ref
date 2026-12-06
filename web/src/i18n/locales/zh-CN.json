@@ -414,7 +414,8 @@
       "dark": "暗色",
       "english": "English",
       "chinese": "简体中文",
-      "about": "ref {version} · 协议 {protocol}",
+      "about": "ref {version}",
+      "github": "GitHub 仓库",
       "config": "配置文件",
       "editConfig": "编辑 ref.json…",
       "reloadConfig": "重新加载配置",
@@ -427,7 +428,7 @@
     "backend": {
       "title": "切换后端",
       "current": "当前后端",
-      "localAuto": "本地自动发现后端",
+      "localAuto": "自动",
       "sourceAuto": "自动",
       "sourceSaved": "已保存默认",
       "sourceTemporary": "临时切换",
@@ -443,7 +444,7 @@
       "invalidUrl": "地址必须以 ws:// 或 wss:// 开头。",
       "switchTemporary": "临时切换",
       "saveDefault": "设为默认",
-      "restoreDefault": "恢复本地默认"
+      "restoreDefault": "恢复默认"
     },
     "stash": {
       "title": "暂存分组",
@@ -691,6 +692,15 @@
         "envVarsDesc": "未设置 apiKey 时按顺序读取的环境变量名。",
         "setCacheKey": "发送缓存键 (setCacheKey)",
         "chunkTimeout": "流分块超时（毫秒）",
+        "proxy": "代理",
+        "proxyDesc": "控制此供应商的请求代理方式（对 localhost 同样生效）。",
+        "proxySystem": "跟随系统设置（默认）",
+        "proxyNone": "不走代理（直连）",
+        "proxyCustom": "自定义代理",
+        "proxyUrl": "代理地址",
+        "proxyUrlDesc": "支持 http://、https://、socks5://、socks5h://、socks4://、socks4a:// 与 {'{'}env:VAR{'}'}；使用 socks5h:// 或 socks4a:// 可通过代理查询 DNS。",
+        "proxyUrlPlaceholder": "http://127.0.0.1:7890 或 socks5h://127.0.0.1:1080",
+        "proxyUrlInvalid": "不支持的代理地址格式，请使用 http://、https://、socks5://、socks5h://、socks4://、socks4a:// 或 {'{'}env:VAR{'}'}。",
         "headers": "自定义 HTTP 请求头",
         "whitelist": "模型白名单",
         "blacklist": "模型黑名单",
@@ -715,7 +725,7 @@
         "variantOptions": "变体选项（JSON 对象）",
         "variantInvalidJson": "必须是合法的 JSON 对象",
         "extraOptions": "附加 SDK 选项（JSON 对象）",
-        "extraOptionsDesc": "提供商 options 中的其余键（如 timeout、extraBody）；apiKey、baseURL 与 headers 会自动保留。",
+        "extraOptionsDesc": "提供商 options 中的其余键（如 timeout、extraBody）；apiKey、baseURL、proxy 与 headers 会自动保留。",
         "modelOptions": "模型选项（JSON 对象）",
         "modelOptionsDesc": "传递给 SDK 的模型附加选项（如 reasoningEffort、thinking、extraBody）。"
       },

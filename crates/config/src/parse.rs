@@ -4,7 +4,7 @@ use crate::builtin;
 use crate::load::{Accum, Ctx, KEY_AGENT, KEY_COMMAND, KEY_LEGACY_MODE, Layer, accumulate};
 use crate::{
     AgentConfig, CommandConfig, CompactionConfig, Config, DEFAULT_AGENT, MODE_ALL, MODE_PRIMARY,
-    MODE_SUBAGENT, McpConfig, ModelConfig, PermissionRules, ProviderConfig,
+    MODE_SUBAGENT, McpConfig, ModelConfig, PermissionRules, ProviderConfig, ProxyConfig,
 };
 use ref_proto::ModelRef;
 use serde_json::{Map, Value};
@@ -315,6 +315,10 @@ fn provider(ctx: &mut Ctx, id: &str, p: &Map<String, Value>) -> ProviderConfig {
     if let Some(h) = options.remove("headers") {
         headers = str_map(ctx, Some(&h), &format!("provider.{id}.options.headers"));
     }
+    let mut proxy = ProxyConfig::System;
+    if let Some(v) = options.remove("proxy") {
+        proxy = parse_proxy(ctx, id, &v);
+    }
     if base_url.is_none() {
         base_url = defaults.map(|d| d.base_url.to_string());
     }
@@ -332,9 +336,119 @@ fn provider(ctx: &mut Ctx, id: &str, p: &Map<String, Value>) -> ProviderConfig {
         api_key,
         env,
         headers,
+        proxy,
         options,
         models,
     }
+}
+
+fn parse_proxy(ctx: &mut Ctx, id: &str, v: &Value) -> ProxyConfig {
+    match v {
+        Value::Null => ProxyConfig::System,
+        Value::Bool(false) => ProxyConfig::Direct,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("system") {
+                ProxyConfig::System
+            } else if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("direct")
+            {
+                ProxyConfig::Direct
+            } else {
+                match validate_proxy_url(trimmed) {
+                    Ok(()) => ProxyConfig::Custom(trimmed.to_string()),
+                    Err(err) => {
+                        ctx.warn(format!("provider.{id}.options.proxy: {err}"));
+                        ProxyConfig::Invalid(err)
+                    }
+                }
+            }
+        }
+        _ => {
+            let err =
+                "expected a proxy URL string, \"system\", \"none\", \"direct\", false, or null"
+                    .to_string();
+            ctx.warn(format!("provider.{id}.options.proxy: {err}"));
+            ProxyConfig::Invalid(err)
+        }
+    }
+}
+
+fn validate_proxy_url(raw: &str) -> Result<(), String> {
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("proxy URL must not contain whitespace or control characters".into());
+    }
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return Err(
+            "proxy URL must include a scheme (http, https, socks4, socks4a, socks5, socks5h)"
+                .into(),
+        );
+    };
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return Err("invalid proxy URL".into());
+    }
+    match scheme.to_ascii_lowercase().as_str() {
+        "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h" => {}
+        _ => return Err(format!("unsupported proxy scheme {scheme:?}")),
+    }
+    let authority = rest.split_once(['/', '?', '#']).map_or(rest, |(a, _)| a);
+    if authority.is_empty() {
+        return Err("proxy URL must include a non-empty host".into());
+    }
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if host_port.is_empty() {
+        return Err("proxy URL must include a non-empty host".into());
+    }
+    if host_port.starts_with('[') {
+        let Some(end) = host_port.find(']') else {
+            return Err("unclosed IPv6 host bracket in proxy URL".into());
+        };
+        let addr = &host_port[1..end];
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("invalid IPv6 host in proxy URL".into());
+        }
+        let after = &host_port[end + 1..];
+        if !after.is_empty() {
+            let Some(port) = after.strip_prefix(':') else {
+                return Err("invalid host/port in proxy URL".into());
+            };
+            validate_proxy_port(port)?;
+        }
+    } else {
+        if host_port.contains('[') || host_port.contains(']') {
+            return Err("invalid host brackets in proxy URL".into());
+        }
+        let (host, port_opt) = match host_port.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (host_port, None),
+        };
+        if host.is_empty() {
+            return Err("proxy URL must include a non-empty host".into());
+        }
+        if host.bytes().any(|b| {
+            matches!(
+                b,
+                b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'^' | b'`' | b'\\'
+            )
+        }) {
+            return Err("invalid character in proxy URL host".into());
+        }
+        if let Some(port) = port_opt {
+            validate_proxy_port(port)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_proxy_port(port: &str) -> Result<(), String> {
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err()
+    {
+        return Err("invalid port in proxy URL".into());
+    }
+    Ok(())
 }
 
 /// The API key from the first non-empty env var of `env`, then the SDK's conventional one.

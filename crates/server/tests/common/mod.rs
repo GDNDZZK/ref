@@ -266,6 +266,7 @@ pub fn config(base_url: &str) -> Config {
             api: Some("chat".into()),
             base_url: Some(base_url.to_string()),
             api_key: Some("test".into()),
+            proxy: ref_config::ProxyConfig::Direct,
             models,
             ..Default::default()
         },

@@ -414,7 +414,8 @@
       "dark": "Dark",
       "english": "English",
       "chinese": "简体中文",
-      "about": "ref {version} · protocol {protocol}",
+      "about": "ref {version}",
+      "github": "GitHub repository",
       "config": "Configuration",
       "editConfig": "Edit ref.json…",
       "reloadConfig": "Reload configuration",
@@ -427,7 +428,7 @@
     "backend": {
       "title": "Switch backend",
       "current": "Active backend",
-      "localAuto": "Local auto-discovered backend",
+      "localAuto": "Auto",
       "sourceAuto": "Auto",
       "sourceSaved": "Saved default",
       "sourceTemporary": "Temporary",
@@ -443,7 +444,7 @@
       "invalidUrl": "URL must start with ws:// or wss://.",
       "switchTemporary": "Switch temporarily",
       "saveDefault": "Save as default",
-      "restoreDefault": "Restore local default"
+      "restoreDefault": "Restore default"
     },
     "stash": {
       "title": "Stashed groups",
@@ -691,6 +692,15 @@
         "envVarsDesc": "Environment variable names checked in order when apiKey is unset.",
         "setCacheKey": "Send prompt cache key",
         "chunkTimeout": "Stream chunk timeout (ms)",
+        "proxy": "Proxy",
+        "proxyDesc": "Controls how requests to this provider are routed (applies to localhost too).",
+        "proxySystem": "Follow system settings (default)",
+        "proxyNone": "No proxy (direct)",
+        "proxyCustom": "Custom proxy",
+        "proxyUrl": "Proxy URL",
+        "proxyUrlDesc": "Supports http://, https://, socks5://, socks5h://, socks4://, socks4a://, and {'{'}env:VAR{'}'}. Use socks5h:// or socks4a:// to proxy DNS queries.",
+        "proxyUrlPlaceholder": "http://127.0.0.1:7890 or socks5h://127.0.0.1:1080",
+        "proxyUrlInvalid": "Unsupported proxy URL. Use http://, https://, socks5://, socks5h://, socks4://, socks4a://, or {'{'}env:VAR{'}'}.",
         "headers": "Custom HTTP headers",
         "whitelist": "Model whitelist",
         "blacklist": "Model blacklist",
@@ -715,7 +725,7 @@
         "variantOptions": "Variant options (JSON object)",
         "variantInvalidJson": "Must be a valid JSON object",
         "extraOptions": "Extra SDK options (JSON object)",
-        "extraOptionsDesc": "Additional provider options keys (e.g. timeout, extraBody); apiKey, baseURL, and headers are preserved.",
+        "extraOptionsDesc": "Additional provider options keys (e.g. timeout, extraBody); apiKey, baseURL, proxy, and headers are preserved.",
         "modelOptions": "Model options (JSON object)",
         "modelOptionsDesc": "Extra model options passed to the SDK (e.g. reasoningEffort, thinking, extraBody)."
       },

@@ -215,6 +215,7 @@ mod tests {
             base_url: String::new(),
             api_key: None,
             headers: Default::default(),
+            proxy: ref_llm::ProxySetting::Direct,
             set_cache_key: false,
             chunk_timeout: std::time::Duration::from_secs(1),
         };

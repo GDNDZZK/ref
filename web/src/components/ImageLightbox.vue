@@ -22,6 +22,8 @@ const PINCH_WHEEL_SENSITIVITY = 0.01
 const WHEEL_LINE_PX = 16
 const WHEEL_PAGE_PX = 400
 const CTRL_WHEEL_DELTA_CLAMP = 40
+const TOUCHPAD_WHEEL_MAX_STEP_PX = 40
+const WHEEL_GESTURE_IDLE_MS = 180
 const DOUBLE_CLICK_SCALE = 2
 const DRAG_THRESHOLD_PX = 3
 const PERCENT = 100
@@ -75,6 +77,7 @@ interface TouchPoint {
 const stageRef = useTemplateRef<HTMLElement>('stageRef')
 const dragging = ref(false)
 const pinching = ref(false)
+const wheelPanning = ref(false)
 interface TapRecord {
   time: number
   x: number
@@ -100,6 +103,8 @@ let lastTap: TapRecord | undefined
 let lastHandledPointerEvent: Event | undefined
 let suppressScrimClick = false
 let suppressTimer: ReturnType<typeof setTimeout> | undefined
+let wheelGestureMode: 'pan' | 'zoom' | undefined
+let wheelGestureTimer: ReturnType<typeof setTimeout> | undefined
 
 const zoomPercent = computed(() => Math.round(scale.value * PERCENT))
 const pictureStyle = computed(() => ({
@@ -127,12 +132,22 @@ function stopDragging(): void {
   didDrag = false
 }
 
+function clearWheelGesture(): void {
+  if (wheelGestureTimer !== undefined) {
+    clearTimeout(wheelGestureTimer)
+    wheelGestureTimer = undefined
+  }
+  wheelGestureMode = undefined
+  wheelPanning.value = false
+}
+
 function resetView(): void {
   scale.value = 1
   panX.value = 0
   panY.value = 0
   stopDragging()
   pinching.value = false
+  clearWheelGesture()
   pinchStartDistance = 0
   activeTouchPointers.clear()
   tapPointerId = undefined
@@ -176,26 +191,64 @@ function goNext(): void {
   emit('update:index', next)
 }
 
-function normalizeWheelDeltaY(event: WheelEvent): number {
-  if (event.deltaMode === WheelEvent.DOM_DELTA_LINE) {
-    return event.deltaY * WHEEL_LINE_PX
+function normalizeWheelDelta(delta: number, deltaMode: number): number {
+  if (deltaMode === WheelEvent.DOM_DELTA_LINE) {
+    return delta * WHEEL_LINE_PX
   }
-  if (event.deltaMode === WheelEvent.DOM_DELTA_PAGE) {
-    return event.deltaY * WHEEL_PAGE_PX
+  if (deltaMode === WheelEvent.DOM_DELTA_PAGE) {
+    return delta * WHEEL_PAGE_PX
   }
-  return event.deltaY
+  return delta
 }
 
 function onWheel(event: WheelEvent): void {
   event.preventDefault()
   event.stopPropagation()
-  if (event.deltaY === 0) return
-  if (event.ctrlKey) {
-    const clampedDelta = clamp(normalizeWheelDeltaY(event), -CTRL_WHEEL_DELTA_CLAMP, CTRL_WHEEL_DELTA_CLAMP)
+  if (event.ctrlKey || event.metaKey) {
+    clearWheelGesture()
+    if (event.deltaY === 0) return
+    const clampedDelta = clamp(
+      normalizeWheelDelta(event.deltaY, event.deltaMode),
+      -CTRL_WHEEL_DELTA_CLAMP,
+      CTRL_WHEEL_DELTA_CLAMP,
+    )
     setScale(scale.value * Math.exp(-clampedDelta * PINCH_WHEEL_SENSITIVITY))
     return
   }
-  const next = event.deltaY < 0 ? scale.value * WHEEL_ZOOM_FACTOR : scale.value / WHEEL_ZOOM_FACTOR
+
+  const dx = normalizeWheelDelta(event.deltaX, event.deltaMode)
+  const dy = normalizeWheelDelta(event.deltaY, event.deltaMode)
+  if (dx === 0 && dy === 0) return
+
+  const isPixelMode = event.deltaMode === WheelEvent.DOM_DELTA_PIXEL
+  const hasHorizontal = event.deltaX !== 0
+  const isFractional = !Number.isInteger(event.deltaX) || !Number.isInteger(event.deltaY)
+  const isFinePixelStep = isPixelMode && Math.abs(event.deltaY) < TOUCHPAD_WHEEL_MAX_STEP_PX
+  const nextMode: 'pan' | 'zoom' =
+    hasHorizontal || wheelGestureMode === 'pan' || (isPixelMode && (isFinePixelStep || isFractional))
+      ? 'pan'
+      : 'zoom'
+
+  wheelGestureMode = nextMode
+  if (wheelGestureTimer !== undefined) clearTimeout(wheelGestureTimer)
+  wheelGestureTimer = setTimeout(() => {
+    wheelGestureTimer = undefined
+    wheelGestureMode = undefined
+    wheelPanning.value = false
+  }, WHEEL_GESTURE_IDLE_MS)
+
+  if (nextMode === 'pan') {
+    if (scale.value > 1) {
+      wheelPanning.value = true
+      panX.value -= dx
+      panY.value -= dy
+    }
+    return
+  }
+
+  wheelPanning.value = false
+  if (dy === 0) return
+  const next = dy < 0 ? scale.value * WHEEL_ZOOM_FACTOR : scale.value / WHEEL_ZOOM_FACTOR
   setScale(next)
 }
 
@@ -474,6 +527,7 @@ watch(
 
 onBeforeUnmount(() => {
   clearSuppressTimer()
+  clearWheelGesture()
   activeTouchPointers.clear()
   lastHandledPointerEvent = undefined
   window.removeEventListener('keydown', onKeydown, true)
@@ -566,7 +620,7 @@ onBeforeUnmount(() => {
             <img
               v-if="currentItem.url"
               class="picture"
-              :class="{ zoomed: scale > 1, dragging, pinching }"
+              :class="{ zoomed: scale > 1, dragging, pinching, 'wheel-panning': wheelPanning }"
               :src="currentItem.url"
               :alt="currentItem.caption"
               draggable="false"
@@ -742,7 +796,8 @@ onBeforeUnmount(() => {
   transition: none;
 }
 
-.picture.pinching {
+.picture.pinching,
+.picture.wheel-panning {
   transition: none;
 }
 

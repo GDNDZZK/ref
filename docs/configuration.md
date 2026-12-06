@@ -135,7 +135,8 @@ Problems such as invalid JSON, unknown permission actions, or a missing `templat
       "apiKey": "{env:MY_KEY}",
       "headers": { "X-Org": "acme" },
       "setCacheKey": true,
-      "chunkTimeout": 300000
+      "chunkTimeout": 300000,
+      "proxy": "system"
     },
     "whitelist": ["model-a"],                // only these models
     "blacklist": ["model-b"],                // never these models
@@ -166,6 +167,7 @@ ref speaks three APIs. It picks one from `npm`, unless `api` is set:
 | `options.headers` | Extra HTTP headers for every request. |
 | `options.setCacheKey` | Send a per-session prompt cache key. Default: on for the Responses API and for `api.openai.com`. |
 | `options.chunkTimeout` | Milliseconds to wait for the next streamed chunk before the request is retried. Default `300000`. |
+| `options.proxy` | **ref** Per-provider proxy policy. Default: follow system proxy settings (when unset, `null`, `""`, or `"system"`, reading both OS system proxy settings and `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`). Set `"none"`, `"direct"`, or `false` to disable the proxy and connect directly, ignoring system and environment proxy settings. Or provide a proxy URL supporting `http://`, `https://`, `socks5://`, `socks5h://`, `socks4://`, and `socks4a://` (with optional `user:pass@` credentials and `{env:VAR}` expansion). `socks5h://` and `socks4a://` resolve DNS through the proxy, whereas `socks5://` and `socks4://` resolve DNS locally; the proxy setting also applies to `localhost`, `127.0.0.1`, and `::1` without special bypass. |
 | `whitelist` / `blacklist` | Filter the `models` map by key. |
 
 ### Model fields

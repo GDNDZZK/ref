@@ -2897,6 +2897,33 @@ void TestMainWindow::switchClicksWithHitPaddingInsideConfigFlickableAndResetButt
 	QTRY_VERIFY(headersEd->property("entries").toList().isEmpty());
 	QTRY_VERIFY(!headersReset->isVisible());
 
+	auto* proxySelect = findByName(provSection, u"providerProxyMode_p1"_s);
+	auto* proxyUrlField = findByName(provSection, u"providerProxyUrl_p1"_s);
+	auto* extraOpts = findByName(provSection, u"extraProviderOptionsEditor_p1"_s);
+	QVERIFY(proxySelect && proxyUrlField && extraOpts);
+	QCOMPARE(proxySelect->property("value").toString(), u"system"_s);
+	QVERIFY(!proxyUrlField->isVisible());
+	QMetaObject::invokeMethod(proxySelect, "chooseOption", Q_ARG(QVariant, u"none"_s));
+	QCOMPARE(f.workspace->configEditor()->valueAt({u"provider"_s, u"p1"_s, u"options"_s, u"proxy"_s}).toString(), u"none"_s);
+	QVERIFY(!proxyUrlField->isVisible());
+	QMetaObject::invokeMethod(proxySelect, "chooseOption", Q_ARG(QVariant, u"custom"_s));
+	QTRY_VERIFY(proxyUrlField->isVisible());
+	proxyUrlField->setProperty("text", u"socks5h://127.0.0.1:1080"_s);
+	QMetaObject::invokeMethod(proxyUrlField, "edited");
+	QCOMPARE(f.workspace->configEditor()->valueAt({u"provider"_s, u"p1"_s, u"options"_s, u"proxy"_s}).toString(), u"socks5h://127.0.0.1:1080"_s);
+	QVERIFY(extraOpts->property("entries").toList().isEmpty());
+	QQuickItem* proxyReset = findFormRowReset(proxySelect);
+	QVERIFY(proxyReset);
+	scrollIntoView(scroller, proxyReset);
+	QTRY_VERIFY(proxyReset->isVisible());
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+	                  proxyReset->mapToScene(QPointF(proxyReset->width() / 2.0, proxyReset->height() / 2.0)).toPoint());
+	QTRY_COMPARE(proxySelect->property("value").toString(), u"system"_s);
+	QTRY_VERIFY(!proxyUrlField->isVisible());
+	QCOMPARE(proxyUrlField->property("text").toString(), QString());
+	QVERIFY(!f.workspace->configEditor()->contains({u"provider"_s, u"p1"_s, u"options"_s, u"proxy"_s}));
+	QTRY_VERIFY(!proxyReset->isVisible());
+
 	// 3) Clearing a 1-entry delay map key without blurring then clicking Reset resets delayMode cleanly,
 	//    and switching delay modes clears stale invalid syntax on inactive sub-editors.
 	QMetaObject::invokeMethod(configDialog, "selectCategory", Q_ARG(QVariant, u"permissions"_s));
@@ -4360,10 +4387,18 @@ void TestMainWindow::backendDialogSwitchAndStatusPillActionWorkWithoutWarnings()
 	QQuickItem* scroller = findByTypePrefix(settingsDialog, "QQuickFlickable");
 	QVERIFY(scroller);
 	QQuickItem* switchBtn = nullptr;
+	QQuickItem* versionText = nullptr;
+	QQuickItem* githubBtn = nullptr;
 	QTRY_VERIFY([&] {
 		switchBtn = findItem(settingsDialog, [](QQuickItem* item) { return item->objectName() == u"settingsSwitchBackendButton"_s; });
-		return switchBtn != nullptr && switchBtn->isVisible();
+		versionText = findItem(settingsDialog, [](QQuickItem* item) { return item->objectName() == u"settingsVersionText"_s; });
+		githubBtn = findItem(settingsDialog, [](QQuickItem* item) { return item->objectName() == u"settingsGithubButton"_s; });
+		return switchBtn != nullptr && switchBtn->isVisible()
+		    && versionText != nullptr && versionText->isVisible()
+		    && githubBtn != nullptr && githubBtn->isVisible();
 	}());
+	QCOMPARE(versionText->property("text").toString(), u"ref %1"_s.arg(f.workspace->backendVersion()));
+	QCOMPARE(f.workspace->backendVersion(), refgui::test::FakeServerVersion);
 	QQuickItem* contentItem = scroller->property("contentItem").value<QQuickItem*>();
 	QVERIFY(contentItem);
 	QTRY_VERIFY(scroller->property("contentHeight").toReal() + 1.0

@@ -99,12 +99,10 @@ const languages = computed(() => [
   { value: 'zh-CN' as const, label: t('dialog.settings.chinese') },
 ])
 
-const about = computed(() =>
-  t('dialog.settings.about', {
-    version: connection.hello?.server_version ?? '',
-    protocol: connection.protocol,
-  }),
-)
+const about = computed(() => {
+  const version = connection.hello?.server_version
+  return version ? t('dialog.settings.about', { version }) : 'ref'
+})
 
 function reloadConfig(): void {
   connection
@@ -195,7 +193,30 @@ function reloadConfig(): void {
         @click="dialogs.open({ kind: 'backend' })"
       />
     </div>
-    <p class="about">{{ about }}</p>
+    <div class="about-row">
+      <p class="about">{{ about }}</p>
+      <a
+        class="github-link"
+        href="https://github.com/GDNDZZK/ref"
+        target="_blank"
+        rel="noopener noreferrer"
+        :aria-label="t('dialog.settings.github')"
+        :title="t('dialog.settings.github')"
+      >
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          width="16"
+          height="16"
+          viewBox="0 0 16 16"
+          fill="currentColor"
+          aria-hidden="true"
+        >
+          <path
+            d="M6.766 11.328c-2.063-.25-3.516-1.734-3.516-3.656 0-.781.281-1.625.75-2.188-.203-.515-.172-1.609.063-2.062.625-.078 1.468.25 1.968.703.594-.187 1.219-.281 1.985-.281.765 0 1.39.094 1.953.265.484-.437 1.344-.765 1.969-.687.218.422.25 1.515.046 2.047.5.593.766 1.39.766 2.203 0 1.922-1.453 3.375-3.547 3.64.531.344.89 1.094.89 1.954v1.625c0 .468.391.734.86.547C13.781 14.359 16 11.53 16 8.03 16 3.61 12.406 0 7.984 0 3.563 0 0 3.61 0 8.031a7.88 7.88 0 0 0 5.172 7.422c.422.156.828-.125.828-.547v-1.25c-.219.094-.5.156-.75.156-1.031 0-1.64-.562-2.078-1.609-.172-.422-.36-.672-.719-.719-.187-.015-.25-.093-.25-.187 0-.188.313-.328.625-.328.453 0 .844.281 1.25.86.313.452.64.655 1.031.655s.641-.14 1-.5c.266-.265.47-.5.657-.656"
+          />
+        </svg>
+      </a>
+    </div>
   </ModalDialog>
 </template>
 <style scoped>
@@ -347,11 +368,48 @@ function reloadConfig(): void {
   margin: 0;
 }
 
+.about-row {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 16px 0 0;
+}
+
 .about {
   flex: none;
-  margin: 16px 0 0;
+  margin: 0;
   color: var(--text-muted);
   font-size: var(--small-font-size);
   user-select: text;
+}
+
+.github-link {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-small);
+  color: var(--text-muted);
+  transition:
+    background-color var(--motion-quick) var(--motion-ease),
+    color var(--motion-quick) var(--motion-ease);
+}
+
+.github-link:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.github-link:focus-visible {
+  outline: 2px solid var(--accent-text);
+  outline-offset: 2px;
+}
+
+.github-link svg {
+  display: block;
 }
 </style>

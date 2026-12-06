@@ -34,6 +34,7 @@ fn document(llm_port: u16) -> Value {
                 "options": {
                     "baseURL": format!("http://{}:{llm_port}", ref_proto::LOOPBACK_V4),
                     "apiKey": "mock",
+                    "proxy": "none",
                 },
                 "models": {
                     MODEL_1: {

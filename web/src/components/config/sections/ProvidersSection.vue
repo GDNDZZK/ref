@@ -59,6 +59,8 @@ const API_OPTIONS = [
 ] as const
 
 const EXTRA_OPTIONS_PLACEHOLDER = '{ "timeout": 30000 }'
+const SUPPORTED_PROXY_SCHEME_RE = /^(?:https?|socks5h?|socks4a?):\/\//i
+const ENV_PLACEHOLDER_RE = /\{env:\s*[^}\s]+\s*\}/
 const props = defineProps<{
   doc: JsonObject
   envStatus?: Readonly<Record<string, boolean>>
@@ -71,6 +73,8 @@ const adding = ref(false)
 const chosenPresetId = ref<ProviderPresetId>('anthropic')
 const newProviderId = ref('anthropic')
 const openProviders = reactive(new Set<string>())
+const customProxyMode = reactive<Record<string, boolean>>({})
+const customProxyDrafts = reactive<Record<string, string>>({})
 let lastEmittedDoc: JsonObject | undefined
 
 const providersObj = computed(() => getObjectAt(props.doc, ['provider']) ?? {})
@@ -101,6 +105,7 @@ const renames = useInlineRenameDrafts({
       openProviders.add(target)
     }
     optionsDrafts.renameKey(oldId, target)
+    renameCustomProxyState(oldId, target)
     emitDoc(setAt(props.doc, ['provider'], renamed))
   },
 })
@@ -121,6 +126,7 @@ watch(
     const forceClear = !subEditorScope.hasHost
     optionsDrafts.reconcile((id) => extractExtraProviderOptions(providerObj(id)), forceClear)
     renames.reconcileKeys(providerIds.value, forceClear)
+    reconcileCustomProxyState(providerIds.value, forceClear)
   },
 )
 
@@ -128,12 +134,19 @@ if (subEditorScope.resetVersion) {
   watch(subEditorScope.resetVersion, () => {
     optionsDrafts.clearAll()
     renames.clearAll()
+    clearCustomProxyState()
   })
 }
 
 const presetOptions = computed(() =>
   PROVIDER_PRESETS.map((preset) => ({ value: preset.id, label: preset.label })),
 )
+
+const proxyModeOptions = computed(() => [
+  { value: 'system', label: t('config.editor.providers.proxySystem') },
+  { value: 'none', label: t('config.editor.providers.proxyNone') },
+  { value: 'custom', label: t('config.editor.providers.proxyCustom') },
+])
 
 function startAddProvider(): void {
   adding.value = true
@@ -185,6 +198,7 @@ function removeProvider(id: string): void {
   openProviders.delete(id)
   renames.remove(id)
   optionsDrafts.remove(id)
+  clearCustomProxyState(id)
   emitDoc(setAt(props.doc, ['provider', id], undefined))
 }
 
@@ -249,6 +263,118 @@ function updateExtraOptionsText(id: string, text: string): void {
 function resetExtraOptions(id: string): void {
   optionsDrafts.remove(id)
   patchProvider(id, ['options'], mergeExtraProviderOptions(providerObj(id), undefined))
+}
+
+type ProxyMode = 'system' | 'none' | 'custom'
+
+function parseProxySetting(raw: unknown): { mode: ProxyMode; url: string } {
+  if (raw === false) return { mode: 'none', url: '' }
+  if (typeof raw !== 'string') return { mode: 'system', url: '' }
+  const trimmed = raw.trim()
+  if (trimmed === '') return { mode: 'system', url: '' }
+  const lower = trimmed.toLowerCase()
+  if (lower === 'system') return { mode: 'system', url: '' }
+  if (lower === 'none' || lower === 'direct') return { mode: 'none', url: '' }
+  return { mode: 'custom', url: trimmed }
+}
+
+function clearCustomProxyState(id?: string): void {
+  if (id !== undefined) {
+    delete customProxyMode[id]
+    delete customProxyDrafts[id]
+    return
+  }
+  for (const key of Object.keys(customProxyMode)) delete customProxyMode[key]
+  for (const key of Object.keys(customProxyDrafts)) delete customProxyDrafts[key]
+}
+
+function renameCustomProxyState(oldId: string, newId: string): void {
+  if (oldId === newId) return
+  if (Object.hasOwn(customProxyMode, oldId)) {
+    setOwn(customProxyMode, newId, customProxyMode[oldId]!)
+    delete customProxyMode[oldId]
+  }
+  if (Object.hasOwn(customProxyDrafts, oldId)) {
+    setOwn(customProxyDrafts, newId, customProxyDrafts[oldId]!)
+    delete customProxyDrafts[oldId]
+  }
+}
+
+function reconcileCustomProxyState(validIds: readonly string[], forceClear: boolean): void {
+  if (forceClear) {
+    clearCustomProxyState()
+    return
+  }
+  const valid = new Set(validIds)
+  for (const key of Object.keys(customProxyMode)) {
+    if (!valid.has(key)) delete customProxyMode[key]
+  }
+  for (const key of Object.keys(customProxyDrafts)) {
+    if (!valid.has(key)) delete customProxyDrafts[key]
+  }
+}
+
+function readProxyMode(id: string): ProxyMode {
+  if (Object.hasOwn(customProxyMode, id) && customProxyMode[id]) return 'custom'
+  return parseProxySetting(getAt(providerObj(id), ['options', 'proxy'])).mode
+}
+
+function readProxyUrl(id: string): string {
+  if (Object.hasOwn(customProxyDrafts, id)) return customProxyDrafts[id]!
+  const parsed = parseProxySetting(getAt(providerObj(id), ['options', 'proxy']))
+  return parsed.mode === 'custom' ? parsed.url : ''
+}
+
+function writeProxyMode(id: string, nextMode: string): void {
+  if (nextMode === 'custom') {
+    setOwn(customProxyMode, id, true)
+    const draft = (Object.hasOwn(customProxyDrafts, id) ? customProxyDrafts[id]! : readProxyUrl(id)).trim()
+    if (draft !== '') {
+      patchProvider(id, ['options', 'proxy'], draft)
+    }
+    return
+  }
+
+  const parsed = parseProxySetting(getAt(providerObj(id), ['options', 'proxy']))
+  if (!Object.hasOwn(customProxyDrafts, id) && parsed.mode === 'custom') {
+    setOwn(customProxyDrafts, id, parsed.url)
+  }
+  delete customProxyMode[id]
+
+  if (nextMode === 'none') {
+    patchProvider(id, ['options', 'proxy'], 'none')
+    return
+  }
+
+  patchProvider(id, ['options', 'proxy'], undefined)
+}
+
+function writeProxyUrl(id: string, value: string): void {
+  setOwn(customProxyMode, id, true)
+  setOwn(customProxyDrafts, id, value)
+  const trimmed = value.trim()
+  patchProvider(id, ['options', 'proxy'], trimmed === '' ? undefined : trimmed)
+}
+
+function blurProxyUrl(id: string): void {
+  if (!Object.hasOwn(customProxyDrafts, id)) return
+  setOwn(customProxyDrafts, id, customProxyDrafts[id]!.trim())
+}
+
+function resetProxy(id: string): void {
+  clearCustomProxyState(id)
+  patchProvider(id, ['options', 'proxy'], undefined)
+}
+
+function isSupportedProxyUrl(trimmed: string): boolean {
+  return SUPPORTED_PROXY_SCHEME_RE.test(trimmed) || ENV_PLACEHOLDER_RE.test(trimmed)
+}
+
+function proxyUrlError(id: string): string | undefined {
+  if (readProxyMode(id) !== 'custom') return undefined
+  const trimmed = readProxyUrl(id).trim()
+  if (trimmed === '' || isSupportedProxyUrl(trimmed)) return undefined
+  return t('config.editor.providers.proxyUrlInvalid')
 }
 
 function patchHeaders(id: string, headers: Record<string, string>): void {
@@ -460,6 +586,38 @@ function baseUrlPlaceholderFor(id: string): string {
             :step="1000"
             placeholder="120000"
             @update:model-value="patchProvider(id, ['options', 'chunkTimeout'], $event)"
+          />
+        </FormRow>
+
+        <FormRow
+          :label="t('config.editor.providers.proxy')"
+          :description="t('config.editor.providers.proxyDesc')"
+          :can-reset="getAt(providerObj(id), ['options', 'proxy']) !== undefined"
+          @reset="resetProxy(id)"
+        >
+          <SelectField
+            :model-value="readProxyMode(id)"
+            :options="proxyModeOptions"
+            :label="t('config.editor.providers.proxy')"
+            @update:model-value="writeProxyMode(id, $event)"
+          />
+        </FormRow>
+
+        <FormRow
+          v-if="readProxyMode(id) === 'custom'"
+          :label="t('config.editor.providers.proxyUrl')"
+          :description="t('config.editor.providers.proxyUrlDesc')"
+          :error="proxyUrlError(id)"
+        >
+          <input
+            :value="readProxyUrl(id)"
+            type="text"
+            class="text-input mono"
+            spellcheck="false"
+            :placeholder="t('config.editor.providers.proxyUrlPlaceholder')"
+            :aria-label="t('config.editor.providers.proxyUrl')"
+            @input="writeProxyUrl(id, ($event.target as HTMLInputElement).value)"
+            @blur="blurProxyUrl(id)"
           />
         </FormRow>
 

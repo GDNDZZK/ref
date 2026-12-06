@@ -1,6 +1,9 @@
 //! Fixtures shared by the unit tests.
 
-use crate::{ApiKind, AssistantBlock, ChatMessage, Model, Provider, Request, ToolDef, UserContent};
+use crate::{
+    ApiKind, AssistantBlock, ChatMessage, Model, Provider, ProxySetting, Request, ToolDef,
+    UserContent,
+};
 use ref_proto::ImageData;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -13,6 +16,7 @@ pub(crate) fn provider(id: &str, api: ApiKind, base_url: &str) -> Provider {
         base_url: base_url.into(),
         api_key: Some("sk-test".into()),
         headers: BTreeMap::new(),
+        proxy: ProxySetting::Direct,
         set_cache_key: false,
         chunk_timeout: Duration::from_secs(5),
     }

@@ -143,16 +143,20 @@ describe('connection store through ref-web', () => {
     connection.onBeforeSwitch(beforeSwitch)
     connection.start('ws://ref-web/ws')
     await until(() => connection.state === 'open')
+    expect(connection.backendSource).toBe('auto')
+    expect(connection.activeBackendUrl).toBe('')
 
     connection.switchBackend({ mode: 'temporary', url: 'ws://temp-host:9000/ws', token: 'secret-99' })
     expect(beforeSwitch).toHaveBeenCalledTimes(1)
     expect(connection.backendSource).toBe('temporary')
+    expect(connection.activeBackendUrl).toBe('ws://temp-host:9000/ws')
     expect(connection.maskedBackendToken).toBe('••••t-99')
     expect(localStorage.getItem(BACKEND_STORAGE_KEY)).toBeNull()
     await until(() => connection.state === 'open')
 
     connection.switchBackend({ mode: 'saveDefault', url: 'wss://saved-host:9443/ws', token: 'tok-saved' })
     expect(connection.backendSource).toBe('saved')
+    expect(connection.activeBackendUrl).toBe('wss://saved-host:9443/ws')
     expect(JSON.parse(localStorage.getItem(BACKEND_STORAGE_KEY)!)).toEqual({
       url: 'wss://saved-host:9443/ws',
       token: 'tok-saved',
@@ -161,6 +165,7 @@ describe('connection store through ref-web', () => {
 
     connection.switchBackend({ mode: 'restoreDefault' })
     expect(connection.backendSource).toBe('auto')
+    expect(connection.activeBackendUrl).toBe('')
     expect(localStorage.getItem(BACKEND_STORAGE_KEY)).toBeNull()
     await until(() => connection.state === 'open')
   })
@@ -190,7 +195,7 @@ describe('connection store through ref-web', () => {
     connection.start('ws://ref-web/ws')
     await until(() => connection.state === 'open')
     expect(connection.backendSource).toBe('auto')
-
+    expect(connection.activeBackendUrl).toBe('')
     const nextPayload = JSON.stringify({ url: 'ws://other-tab:9000/ws', token: 'tab-tok' })
     localStorage.setItem(BACKEND_STORAGE_KEY, nextPayload)
     window.dispatchEvent(new StorageEvent('storage', { key: BACKEND_STORAGE_KEY, newValue: nextPayload }))

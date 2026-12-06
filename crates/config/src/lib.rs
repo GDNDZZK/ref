@@ -128,6 +128,15 @@ impl Default for Config {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ProxyConfig {
+    #[default]
+    System,
+    Direct,
+    Custom(String),
+    Invalid(String),
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProviderConfig {
     pub id: String,
@@ -141,6 +150,7 @@ pub struct ProviderConfig {
     /// `env: [..]` names of env vars to read the API key from (first non-empty wins).
     pub env: Vec<String>,
     pub headers: BTreeMap<String, String>,
+    pub proxy: ProxyConfig,
     /// Remaining `options` keys (setCacheKey, timeout, chunkTimeout, ...).
     pub options: Map<String, Value>,
     pub models: BTreeMap<String, ModelConfig>,

@@ -6,9 +6,13 @@
 #include <QPainter>
 #include <QQuickTextureFactory>
 #include <QRectF>
+#include <QSet>
 #include <QSignalSpy>
+#include <QStringList>
+#include <QXmlStreamReader>
 #include <QtTest>
 
+#include <cmath>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -22,6 +26,9 @@ namespace
 constexpr int IdleReclaimTimeoutMs = 80;
 constexpr int LongIdleTimeoutMs = 5000;
 constexpr int AsyncWaitTimeoutMs = 5000;
+constexpr int LargeBackdropWidth = 600;
+constexpr int LargeBackdropHeight = 400;
+constexpr int CornerInsetPx = 10;
 
 MermaidTheme lightTheme()
 {
@@ -61,6 +68,42 @@ QString keyFromUrl(const QString& url)
 {
 	const QString prefix = u"image://mermaid/"_s;
 	return url.startsWith(prefix) ? url.sliced(prefix.size()) : url;
+}
+
+struct ParsedSvgText
+{
+	QString text;
+	QString x;
+	QString y;
+	QString textAnchor;
+	QString fill;
+	QString fontWeight;
+	QString fontSize;
+	QString style;
+};
+
+QList<ParsedSvgText> parseSvgTexts(const QByteArray& svg)
+{
+	QList<ParsedSvgText> items;
+	QXmlStreamReader xml(svg);
+	while(!xml.atEnd())
+	{
+		if(xml.readNext() == QXmlStreamReader::StartElement && xml.name() == u"text"_s)
+		{
+			const QXmlStreamAttributes attrs = xml.attributes();
+			ParsedSvgText item;
+			item.x = attrs.value(u"x"_s).toString();
+			item.y = attrs.value(u"y"_s).toString();
+			item.textAnchor = attrs.value(u"text-anchor"_s).toString();
+			item.fill = attrs.value(u"fill"_s).toString();
+			item.fontWeight = attrs.value(u"font-weight"_s).toString();
+			item.fontSize = attrs.value(u"font-size"_s).toString();
+			item.style = attrs.value(u"style"_s).toString();
+			item.text = xml.readElementText(QXmlStreamReader::IncludeChildElements);
+			items.push_back(std::move(item));
+		}
+	}
+	return items;
 }
 
 } // namespace
@@ -121,8 +164,52 @@ private slots:
 		QVERIFY(out.contains(u"<rect x=\"1\" y=\"1\" width=\"8\" height=\"8\" style=\"fill:#fff\" rx=\"8\" ry=\"8\" />"_s));
 		QVERIFY(out.contains(u"font-family=\"%1\""_s.arg(theme.fontFamily)));
 		QVERIFY(out.contains(u"font-size=\"16\""_s));
-		const QString backdrop = u"<rect width=\"100%\" height=\"100%\" fill=\"%1\" />"_s.arg(theme.bg);
+		const QString backdrop = u"<rect x=\"0\" y=\"0\" width=\"100\" height=\"50\" fill=\"%1\" />"_s.arg(theme.bg);
 		QCOMPARE(out.count(backdrop), 1);
+		QVERIFY(!out.contains(u"width=\"100%\""_s));
+	}
+
+	void largeSvgBackdropFillsFullCanvasWithout100x100Artifact()
+	{
+		const MermaidTheme theme = lightTheme();
+		const QColor expectedBg(theme.bg);
+		const QString viewBoxRaw =
+			u"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 600 400\">"_s
+			u"<circle cx=\"300\" cy=\"200\" r=\"20\" fill=\"#356889\" />"_s
+			u"</svg>"_s;
+		const QByteArray viewBoxSvg = postProcessSvg(viewBoxRaw, theme);
+		const QString viewBoxOut = QString::fromUtf8(viewBoxSvg);
+		QVERIFY(!viewBoxOut.contains(u"width=\"100%\""_s));
+		QVERIFY(viewBoxOut.contains(u"<rect x=\"0\" y=\"0\" width=\"600\" height=\"400\" fill=\"%1\" />"_s.arg(theme.bg)));
+
+		const QImage viewBoxImg = rasterizeMermaidSvg(
+			viewBoxSvg, QSizeF(LargeBackdropWidth, LargeBackdropHeight), 1.0, {});
+		QCOMPARE(viewBoxImg.size(), QSize(LargeBackdropWidth, LargeBackdropHeight));
+		QCOMPARE(viewBoxImg.pixelColor(CornerInsetPx, CornerInsetPx), expectedBg);
+		QCOMPARE(viewBoxImg.pixelColor(LargeBackdropWidth - CornerInsetPx, LargeBackdropHeight - CornerInsetPx), expectedBg);
+
+		const QString pxSizeRaw =
+			u"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"600px\" height=\"400px\">"_s
+			u"<circle cx=\"300\" cy=\"200\" r=\"20\" fill=\"#356889\" />"_s
+			u"</svg>"_s;
+		const QByteArray pxSizeSvg = postProcessSvg(pxSizeRaw, theme);
+		const QString pxSizeOut = QString::fromUtf8(pxSizeSvg);
+		QVERIFY(!pxSizeOut.contains(u"width=\"100%\""_s));
+		QVERIFY(pxSizeOut.contains(u"<rect x=\"0\" y=\"0\" width=\"600\" height=\"400\" fill=\"%1\" />"_s.arg(theme.bg)));
+
+		const QImage pxSizeImg = rasterizeMermaidSvg(
+			pxSizeSvg, QSizeF(LargeBackdropWidth, LargeBackdropHeight), 1.0, {});
+		QCOMPARE(pxSizeImg.size(), QSize(LargeBackdropWidth, LargeBackdropHeight));
+		QCOMPARE(pxSizeImg.pixelColor(CornerInsetPx, CornerInsetPx), expectedBg);
+		QCOMPARE(pxSizeImg.pixelColor(LargeBackdropWidth - CornerInsetPx, LargeBackdropHeight - CornerInsetPx), expectedBg);
+
+		const QString unknownSizeRaw =
+			u"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100%\" height=\"100%\">"_s
+			u"<circle cx=\"50\" cy=\"50\" r=\"10\" fill=\"#356889\" />"_s
+			u"</svg>"_s;
+		const QString unknownOut = QString::fromUtf8(postProcessSvg(unknownSizeRaw, theme));
+		QVERIFY(!unknownOut.contains(u"<rect "_s));
+		QVERIFY(!unknownOut.contains(u"height=\"100%\" fill="_s));
 	}
 
 	void rendersChineseFlowchartAndSequenceDiagram()
@@ -356,6 +443,310 @@ private slots:
 		MermaidSvgDocument doc;
 		QVERIFY(doc.load(cached->svg, cached->logicalSize));
 		QVERIFY(doc.isValid());
+	}
+
+	void postProcessSvgSplitsMultilineTspansAndNormalizesInlineStyles()
+	{
+		const MermaidTheme theme = lightTheme();
+		const QString raw =
+			u"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 400 260\" "
+			"style=\"max-width:100%;height:auto;font:16px sans-serif;font-family:Inter, sans-serif\">"
+			"<text x=\"100\" y=\"40\" text-anchor=\"middle\" fill=\"#1d1d1f\">"
+			"<tspan x=\"100\" y=\"30\">第一行 &amp; A</tspan>"
+			"<tspan x=\"100\" y=\"50\">第二行 &lt;B&gt;</tspan>"
+			"</text>"
+			"<text x=\"100\" y=\"80\" text-anchor=\"middle\">"
+			"<tspan x=\"100\" y=\"80\">Hello </tspan><tspan font-weight=\"bold\">World</tspan>"
+			"</text>"
+			"<text x=\"100\" y=\"110\" text-anchor=\"middle\">"
+			"<tspan x=\"24\" y=\"110\" text-anchor=\"start\">IconLabel</tspan>"
+			"</text>"
+			"<text x=\"50\" y=\"150\" font-size=\"16\">"
+			"<tspan x=\"50\" y=\"150\" baseline-shift=\"sub\" font-size=\"smaller\">sub</tspan>"
+			"<tspan x=\"50\" y=\"180\" baseline-shift=\"super\" font-size=\"smaller\">sup</tspan>"
+			"</text>"
+			"<svg class=\"pele-icon\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\">"
+			"<path d=\"M0 0L10 10\" />"
+			"</svg>"
+			"</svg>"_s;
+
+		const QByteArray svgBytes = postProcessSvg(raw, theme);
+		const QString out = QString::fromUtf8(svgBytes);
+
+		QVERIFY(!out.contains(u"<tspan"_s));
+		QVERIFY(!out.contains(u"baseline-shift"_s));
+		QVERIFY(!out.contains(u"smaller"_s));
+		QVERIFY(!out.contains(u"font:16px sans-serif"_s));
+		QVERIFY(out.contains(u"max-width:100%;height:auto"_s));
+		QVERIFY(out.contains(u"font-family:Inter, sans-serif"_s));
+		QVERIFY(!out.contains(u"currentColor"_s));
+		QVERIFY(out.contains(u"stroke=\"%1\""_s.arg(theme.fg)));
+		QVERIFY(out.contains(u"第一行 &amp; A"_s));
+		QVERIFY(out.contains(u"第二行 &lt;B&gt;"_s));
+		QVERIFY(out.contains(u"font-size=\"12.8\""_s));
+
+		const QList<ParsedSvgText> texts = parseSvgTexts(svgBytes);
+		QCOMPARE(texts.size(), static_cast<qsizetype>(7));
+		QCOMPARE(texts.at(0).text, u"第一行 & A"_s);
+		QCOMPARE(texts.at(0).x, u"100"_s);
+		QCOMPARE(texts.at(0).y, u"30"_s);
+		QCOMPARE(texts.at(0).textAnchor, u"middle"_s);
+		QCOMPARE(texts.at(0).fill, u"#1d1d1f"_s);
+		QCOMPARE(texts.at(1).text, u"第二行 <B>"_s);
+		QCOMPARE(texts.at(1).x, u"100"_s);
+		QCOMPARE(texts.at(1).y, u"50"_s);
+		QCOMPARE(texts.at(1).textAnchor, u"middle"_s);
+		QCOMPARE(texts.at(1).fill, u"#1d1d1f"_s);
+
+		QCOMPARE(texts.at(2).text, u"Hello "_s);
+		QCOMPARE(texts.at(2).textAnchor, u"start"_s);
+		QCOMPARE(texts.at(3).text, u"World"_s);
+		QCOMPARE(texts.at(3).textAnchor, u"start"_s);
+		QCOMPARE(texts.at(3).fontWeight, u"bold"_s);
+		bool okX1 = false;
+		bool okX2 = false;
+		const double x1 = texts.at(2).x.toDouble(&okX1);
+		const double x2 = texts.at(3).x.toDouble(&okX2);
+		QVERIFY(okX1 && okX2);
+		QVERIFY(x2 > x1);
+
+		QCOMPARE(texts.at(4).text, u"IconLabel"_s);
+		QCOMPARE(texts.at(4).x, u"24"_s);
+		QCOMPARE(texts.at(4).y, u"110"_s);
+		QCOMPARE(texts.at(4).textAnchor, u"start"_s);
+
+		QCOMPARE(texts.at(5).text, u"sub"_s);
+		QCOMPARE(texts.at(5).fontSize, u"12.8"_s);
+		QCOMPARE(texts.at(5).y, u"154"_s);
+		QCOMPARE(texts.at(6).text, u"sup"_s);
+		QCOMPARE(texts.at(6).fontSize, u"12.8"_s);
+		QCOMPARE(texts.at(6).y, u"174.4"_s);
+
+		const QImage img = rasterizeMermaidSvg(svgBytes, QSizeF(400.0, 260.0), 1.0, {});
+		QVERIFY(!img.isNull());
+	}
+
+	void rendersMultilineChineseNodeWithoutTspanCollapse()
+	{
+		MermaidRenderer renderer;
+		if(!renderer.isAvailable())
+		{
+			QVERIFY2(qEnvironmentVariableIntValue("REF_GUI_REQUIRE_MERMAID") == 0,
+			         "Mermaid bundle pele.global.js is required when REF_GUI_REQUIRE_MERMAID is set");
+			QSKIP("Mermaid bundle pele.global.js is not embedded");
+		}
+
+		const MermaidTheme theme = lightTheme();
+		const MermaidRenderResult explicitRes = renderer.renderSync(
+			u"flowchart TD\n  A[\"第一行中文标题<br/>第二行补充说明<br/>第三行结束\"] --> B[完成]"_s,
+			theme);
+		QVERIFY2(explicitRes.ok, qPrintable(explicitRes.error));
+		const QString explicitSvg = QString::fromUtf8(explicitRes.svg);
+		QVERIFY(!explicitSvg.contains(u"<tspan"_s));
+		QVERIFY(explicitSvg.contains(u"第一行中文标题"_s));
+		QVERIFY(explicitSvg.contains(u"第二行补充说明"_s));
+		QVERIFY(explicitSvg.contains(u"第三行结束"_s));
+		QVERIFY(explicitSvg.contains(u"完成"_s));
+
+		const QList<ParsedSvgText> explicitTexts = parseSvgTexts(explicitRes.svg);
+		QList<double> explicitYs;
+		const QStringList expectedLines = {u"第一行中文标题"_s, u"第二行补充说明"_s, u"第三行结束"_s};
+		for(const QString& expected : expectedLines)
+		{
+			double foundY = 0.0;
+			bool found = false;
+			for(const ParsedSvgText& item : explicitTexts)
+			{
+				if(item.text.trimmed() == expected)
+				{
+					bool okY = false;
+					foundY = item.y.toDouble(&okY);
+					found = okY && std::isfinite(foundY);
+					break;
+				}
+			}
+			QVERIFY2(found, qPrintable(expected));
+			explicitYs.push_back(foundY);
+		}
+		QCOMPARE(explicitYs.size(), static_cast<qsizetype>(3));
+		QVERIFY(explicitYs.at(0) < explicitYs.at(1));
+		QVERIFY(explicitYs.at(1) < explicitYs.at(2));
+
+		const QImage explicitImg = rasterizeMermaidSvg(explicitRes.svg, explicitRes.logicalSize, 1.0, {});
+		QVERIFY(!explicitImg.isNull());
+		QVERIFY(explicitImg.width() > 0 && explicitImg.height() > 0);
+
+		const MermaidRenderResult wrappedRes = renderer.renderSync(
+			u"flowchart TD\n  A[\"这是一个用于验证中文自动换行与字体宽度测量一致性的超长节点标签文本内容示例\"] --> B[完成]"_s,
+			theme);
+		QVERIFY2(wrappedRes.ok, qPrintable(wrappedRes.error));
+		const QString wrappedSvg = QString::fromUtf8(wrappedRes.svg);
+		QVERIFY(!wrappedSvg.contains(u"<tspan"_s));
+		QVERIFY(wrappedSvg.contains(u"完成"_s));
+
+		const QList<ParsedSvgText> wrappedTexts = parseSvgTexts(wrappedRes.svg);
+		QSet<QString> wrappedYs;
+		for(const ParsedSvgText& item : wrappedTexts)
+		{
+			const QString trimmed = item.text.trimmed();
+			if(!trimmed.isEmpty() && trimmed != u"完成"_s && !item.y.isEmpty())
+			{
+				wrappedYs.insert(item.y);
+			}
+		}
+		QVERIFY(wrappedYs.size() >= 2);
+
+		const QImage wrappedImg = rasterizeMermaidSvg(wrappedRes.svg, wrappedRes.logicalSize, 1.0, {});
+		QVERIFY(!wrappedImg.isNull());
+		QVERIFY(wrappedImg.width() > 0 && wrappedImg.height() > 0);
+	}
+
+	void postProcessSvgResolvesChainedCurrentColorAndPreservesTextContent()
+	{
+		const MermaidTheme theme = lightTheme();
+		const QString raw =
+			u"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 100\">"_s
+			u"<path style=\"fill:currentColor;stroke:currentColor\" d=\"M0 0L10 10\" />"_s
+			u"<text x=\"10\" y=\"20\" fill=\"currentColor\">set stroke='currentColor'</text>"_s
+			u"</svg>"_s;
+
+		const QByteArray svgBytes = postProcessSvg(raw, theme);
+		const QString out = QString::fromUtf8(svgBytes);
+		QVERIFY(out.contains(u"style=\"fill:%1;stroke:%1\""_s.arg(theme.fg)));
+		QVERIFY(out.contains(u"fill=\"%1\""_s.arg(theme.fg)));
+		QVERIFY(out.contains(u">set stroke='currentColor'</text>"_s));
+		QVERIFY(!out.contains(u"style=\"fill:currentColor"_s));
+
+		QXmlStreamReader xml(svgBytes);
+		while(!xml.atEnd())
+		{
+			xml.readNext();
+		}
+		QVERIFY2(!xml.hasError(), qPrintable(xml.errorString()));
+		const QImage img = rasterizeMermaidSvg(svgBytes, QSizeF(200.0, 100.0), 1.0, {});
+		QVERIFY(!img.isNull());
+	}
+
+	void postProcessSvgPreservesSingleQuotesWhenStrippingRootFontShorthand()
+	{
+		const MermaidTheme theme = lightTheme();
+		const QString raw =
+			u"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 100\" "_s
+			u"style='font:16px sans-serif;font-family:\"Noto Sans\", sans-serif'>"_s
+			u"<circle cx=\"20\" cy=\"20\" r=\"5\" fill=\"#356889\" />"_s
+			u"</svg>"_s;
+
+		const QByteArray svgBytes = postProcessSvg(raw, theme);
+		const QString out = QString::fromUtf8(svgBytes);
+		QVERIFY(!out.contains(u"font:16px sans-serif"_s));
+		QVERIFY(out.contains(u"style='font-family:\"Noto Sans\", sans-serif'"_s));
+
+		QXmlStreamReader xml(svgBytes);
+		while(!xml.atEnd())
+		{
+			xml.readNext();
+		}
+		QVERIFY2(!xml.hasError(), qPrintable(xml.errorString()));
+		const QImage img = rasterizeMermaidSvg(svgBytes, QSizeF(200.0, 100.0), 1.0, {});
+		QVERIFY(!img.isNull());
+	}
+
+	void postProcessSvgInheritsGroupFontSizeAndOverridesParentStyle()
+	{
+		const MermaidTheme theme = lightTheme();
+		const QString group14Raw =
+			u"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 100\">"_s
+			u"<g font-size=\"14\">"_s
+			u"<text x=\"50\" y=\"20\" text-anchor=\"middle\"><tspan x=\"50\" y=\"20\">A </tspan><tspan font-weight=\"bold\">B</tspan></text>"_s
+			u"<text x=\"50\" y=\"40\"><tspan x=\"50\" y=\"40\" baseline-shift=\"sub\" font-size=\"smaller\">sub</tspan></text>"_s
+			u"</g>"_s
+			u"</svg>"_s;
+		const QString default16Raw =
+			u"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 100\">"_s
+			u"<text x=\"50\" y=\"20\" text-anchor=\"middle\"><tspan x=\"50\" y=\"20\">A </tspan><tspan font-weight=\"bold\">B</tspan></text>"_s
+			u"</svg>"_s;
+
+		const QList<ParsedSvgText> texts14 = parseSvgTexts(postProcessSvg(group14Raw, theme));
+		const QList<ParsedSvgText> texts16 = parseSvgTexts(postProcessSvg(default16Raw, theme));
+		QCOMPARE(texts14.size(), static_cast<qsizetype>(3));
+		QCOMPARE(texts16.size(), static_cast<qsizetype>(2));
+		QCOMPARE(texts14.at(0).text, u"A "_s);
+		QCOMPARE(texts14.at(1).text, u"B"_s);
+		QCOMPARE(texts14.at(1).fontWeight, u"bold"_s);
+		QCOMPARE(texts14.at(2).text, u"sub"_s);
+		QCOMPARE(texts14.at(2).fontSize, u"11.2"_s);
+
+		bool ok14A = false;
+		bool ok14B = false;
+		bool ok16A = false;
+		bool ok16B = false;
+		const double x14A = texts14.at(0).x.toDouble(&ok14A);
+		const double x14B = texts14.at(1).x.toDouble(&ok14B);
+		const double x16A = texts16.at(0).x.toDouble(&ok16A);
+		const double x16B = texts16.at(1).x.toDouble(&ok16B);
+		QVERIFY(ok14A && ok14B && ok16A && ok16B);
+		QVERIFY((x14B - x14A) > 0.0);
+		QVERIFY((x14B - x14A) < (x16B - x16A));
+		QVERIFY(x14A > x16A);
+
+		const QString styleOverrideRaw =
+			u"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 240 160\">"_s
+			u"<text x=\"20\" y=\"30\" style=\"fill:#ff0000\"><tspan fill=\"#0000ff\">Blue</tspan></text>"_s
+			u"<text x=\"20\" y=\"60\" style=\"fill:#ff0000;font-weight:bold\"><tspan x=\"20\" y=\"60\" fill=\"#0000ff\">Blue </tspan><tspan>Red</tspan></text>"_s
+			u"<text x=\"10\" y=\"80\"><tspan x=\"50\" y=\"90\"><tspan y=\"110\">Nested</tspan></tspan></text>"_s
+			u"<text x=\"50px\" y=\"130px\" text-anchor=\"middle\"><tspan x=\"50px\" y=\"130px\">A </tspan><tspan font-weight=\"bold\">B</tspan></text>"_s
+			u"</svg>"_s;
+		const QByteArray overrideBytes = postProcessSvg(styleOverrideRaw, theme);
+		const QString overrideOut = QString::fromUtf8(overrideBytes);
+		QVERIFY(!overrideOut.contains(u"<tspan"_s));
+		const QList<ParsedSvgText> overrideTexts = parseSvgTexts(overrideBytes);
+		QCOMPARE(overrideTexts.size(), static_cast<qsizetype>(6));
+		QCOMPARE(overrideTexts.at(0).text, u"Blue"_s);
+		QCOMPARE(overrideTexts.at(0).fill, u"#0000ff"_s);
+		QVERIFY(!overrideTexts.at(0).style.contains(u"fill:"_s, Qt::CaseInsensitive));
+		QCOMPARE(overrideTexts.at(1).text, u"Blue "_s);
+		QCOMPARE(overrideTexts.at(1).fill, u"#0000ff"_s);
+		QVERIFY(!overrideTexts.at(1).style.contains(u"fill:"_s, Qt::CaseInsensitive));
+		QVERIFY(overrideTexts.at(1).style.contains(u"font-weight:bold"_s, Qt::CaseInsensitive));
+		QCOMPARE(overrideTexts.at(2).text, u"Red"_s);
+		QVERIFY(overrideTexts.at(2).fill.isEmpty());
+		QVERIFY(overrideTexts.at(2).style.contains(u"fill:#ff0000"_s, Qt::CaseInsensitive));
+		QCOMPARE(overrideTexts.at(3).text, u"Nested"_s);
+		QCOMPARE(overrideTexts.at(3).x, u"50"_s);
+		QCOMPARE(overrideTexts.at(3).y, u"110"_s);
+		QCOMPARE(overrideTexts.at(4).text, u"A "_s);
+		QCOMPARE(overrideTexts.at(4).y, u"130"_s);
+		QCOMPARE(overrideTexts.at(5).text, u"B"_s);
+		QCOMPARE(overrideTexts.at(5).y, u"130"_s);
+		QCOMPARE(overrideTexts.at(5).fontWeight, u"bold"_s);
+
+		const QString fallbackRaw =
+			u"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 100\">"_s
+			u"<text x=\"50%\" y=\"20\"><tspan font-weight=\"bold\">Bold </tspan><tspan>Normal</tspan></text>"_s
+			u"</svg>"_s;
+		const QByteArray fallbackBytes = postProcessSvg(fallbackRaw, theme);
+		QXmlStreamReader fallbackXml(fallbackBytes);
+		QString outerWeight;
+		QStringList spanWeights;
+		while(!fallbackXml.atEnd())
+		{
+			if(fallbackXml.readNext() == QXmlStreamReader::StartElement)
+			{
+				if(fallbackXml.name() == u"text"_s)
+				{
+					outerWeight = fallbackXml.attributes().value(u"font-weight"_s).toString();
+				}
+				else if(fallbackXml.name() == u"tspan"_s)
+				{
+					spanWeights.push_back(fallbackXml.attributes().value(u"font-weight"_s).toString());
+				}
+			}
+		}
+		QVERIFY2(!fallbackXml.hasError(), qPrintable(fallbackXml.errorString()));
+		QVERIFY(outerWeight.isEmpty());
+		QCOMPARE(spanWeights.size(), static_cast<qsizetype>(2));
+		QCOMPARE(spanWeights.at(0), u"bold"_s);
+		QVERIFY(spanWeights.at(1).isEmpty());
 	}
 };
 

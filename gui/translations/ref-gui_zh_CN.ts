@@ -80,8 +80,9 @@
     </message>
     <message>
         <location filename="../src/app/BackendDialog.qml" line="22"/>
-        <source>Local (auto)</source>
-        <translation>本地（自动）</translation>
+        <location filename="../src/app/BackendDialog.qml" line="148"/>
+        <source>Auto</source>
+        <translation>自动</translation>
     </message>
     <message>
         <location filename="../src/app/BackendDialog.qml" line="29"/>
@@ -100,8 +101,8 @@
     </message>
     <message>
         <location filename="../src/app/BackendDialog.qml" line="73"/>
-        <source>Restore local</source>
-        <translation>恢复本地默认</translation>
+        <source>Restore default</source>
+        <translation>恢复默认</translation>
     </message>
     <message>
         <location filename="../src/app/BackendDialog.qml" line="84"/>
@@ -112,11 +113,6 @@
         <location filename="../src/app/BackendDialog.qml" line="118"/>
         <source>Current backend</source>
         <translation>当前后端</translation>
-    </message>
-    <message>
-        <location filename="../src/app/BackendDialog.qml" line="148"/>
-        <source>Local automatic discovery</source>
-        <translation>本地自动发现</translation>
     </message>
     <message>
         <location filename="../src/app/BackendDialog.qml" line="158"/>
@@ -2114,6 +2110,46 @@ $ARGUMENTS</translation>
         <translation>空闲流触发重试前的毫秒数（默认 300000）。</translation>
     </message>
     <message>
+        <location filename="../src/app/ConfigProvidersSection.qml" line="1677"/>
+        <source>Proxy</source>
+        <translation>代理</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigProvidersSection.qml" line="1679"/>
+        <source>Controls how requests to this provider are routed (applies to localhost too).</source>
+        <translation>控制发往此提供商的请求如何路由（同样适用于 localhost）。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigProvidersSection.qml" line="1699"/>
+        <source>Follow system settings (default)</source>
+        <translation>跟随系统设置（默认）</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigProvidersSection.qml" line="1700"/>
+        <source>No proxy (direct)</source>
+        <translation>不使用代理（直连）</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigProvidersSection.qml" line="1701"/>
+        <source>Custom proxy</source>
+        <translation>自定义代理</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigProvidersSection.qml" line="1723"/>
+        <source>Proxy URL</source>
+        <translation>代理地址</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigProvidersSection.qml" line="1724"/>
+        <source>Supports http://, https://, socks5://, socks5h://, socks4://, socks4a://, and {env:VAR}. Use socks5h:// or socks4a:// to proxy DNS queries.</source>
+        <translation>支持 http://、https://、socks5://、socks5h://、socks4://、socks4a:// 以及 {env:VAR}。如需代理 DNS 解析，请使用 socks5h:// 或 socks4a://。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigProvidersSection.qml" line="1731"/>
+        <source>http://127.0.0.1:7890 or socks5h://127.0.0.1:1080</source>
+        <translation>http://127.0.0.1:7890 或 socks5h://127.0.0.1:1080</translation>
+    </message>
+    <message>
         <location filename="../src/app/ConfigProvidersSection.qml" line="1627"/>
         <source>HTTP headers</source>
         <translation>HTTP 请求头</translation>
@@ -3790,8 +3826,8 @@ $ARGUMENTS</translation>
     </message>
     <message>
         <location filename="../src/app/SettingsDialog.qml" line="127"/>
-        <source>ref-gui %1 · backend %2</source>
-        <translation>ref-gui %1 · 后端 %2</translation>
+        <source>ref %1</source>
+        <translation>ref %1</translation>
     </message>
     <message>
         <location filename="../src/app/SettingsDialog.qml" line="293"/>
@@ -3805,13 +3841,19 @@ $ARGUMENTS</translation>
     </message>
     <message>
         <location filename="../src/app/SettingsDialog.qml" line="316"/>
-        <source>Local (auto)</source>
-        <translation>本地（自动）</translation>
+        <source>Auto</source>
+        <translation>自动</translation>
     </message>
     <message>
         <location filename="../src/app/SettingsDialog.qml" line="329"/>
         <source>Switch backend…</source>
         <translation>切换后端…</translation>
+    </message>
+    <message>
+        <location filename="../src/app/SettingsDialog.qml" line="880"/>
+        <location filename="../src/app/SettingsDialog.qml" line="916"/>
+        <source>GitHub repository</source>
+        <translation>GitHub 仓库</translation>
     </message>
 </context>
 <context>

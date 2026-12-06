@@ -43,6 +43,7 @@ fn multi_model_config(url: &str, default_model: &str, models: &[(&str, u64, &[&s
             api: Some("chat".into()),
             base_url: Some(url.into()),
             api_key: Some("k".into()),
+            proxy: ref_config::ProxyConfig::Direct,
             models: map,
             ..Default::default()
         },

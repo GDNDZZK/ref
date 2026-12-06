@@ -1,6 +1,12 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { nextTick } from 'vue'
+import { createAppI18n } from '../../i18n/index.ts'
+import { useConnectionStore } from '../../stores/connection.ts'
+import SettingsDialog from './SettingsDialog.vue'
 
 describe('SettingsDialog responsive layout styles', () => {
   it('prevents row flex-shrinking, fixed-height overlap, and button character wrapping on narrow screens', () => {
@@ -14,6 +20,7 @@ describe('SettingsDialog responsive layout styles', () => {
     expect(rowRule).not.toMatch(/(?:^|[\s;])height:\s*\d/)
 
     expect(source).toMatch(/\.notifications\s*\{[^}]*flex:\s*none;/s)
+    expect(source).toMatch(/\.about-row\s*\{[^}]*flex:\s*none;/s)
     expect(source).toMatch(/\.about\s*\{[^}]*flex:\s*none;/s)
     expect(source).toMatch(/\.row\s+:deep\(\.dialog-button\)\s*\{[^}]*flex:\s*none;/s)
     expect(source).toMatch(/\.row\s+:deep\(\.dialog-button\s+\.face\)\s*\{[^}]*white-space:\s*nowrap;/s)
@@ -21,5 +28,40 @@ describe('SettingsDialog responsive layout styles', () => {
     expect(source).toMatch(/\.config-actions\s*\{[^}]*flex-wrap:\s*wrap;/s)
     expect(source).toMatch(/\.window-info\s*\{[^}]*min-width:\s*0;/s)
     expect(source).toMatch(/\.backend-info\s*\{[^}]*min-width:\s*0;/s)
+  })
+})
+
+describe('SettingsDialog footer and backend summary', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: () => {} }))
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('shows backend version, GitHub link, and Auto backend label', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const connection = useConnectionStore()
+    const wrapper = mount(SettingsDialog, {
+      global: { plugins: [pinia, createAppI18n(['en'])] },
+    })
+
+    expect(wrapper.get('.about').text()).toBe('ref')
+    expect(wrapper.get('.backend-detail').text()).toBe('Auto')
+
+    const githubLink = wrapper.get('a.github-link')
+    expect(githubLink.attributes('href')).toBe('https://github.com/GDNDZZK/ref')
+    expect(githubLink.attributes('target')).toBe('_blank')
+    expect(githubLink.attributes('rel')).toBe('noopener noreferrer')
+    expect(githubLink.attributes('aria-label')).toBe('GitHub repository')
+    expect(githubLink.find('svg').exists()).toBe(true)
+
+    connection.hello = { server_version: '0.2.6-rc.11', protocol: 1, cwd: '/work' }
+    await nextTick()
+    expect(wrapper.get('.about').text()).toBe('ref 0.2.6-rc.11')
+    wrapper.unmount()
   })
 })
