@@ -1328,6 +1328,73 @@ if (!Array.prototype.flatMap) {
 		return this.map(fn, thisArg).flat(1);
 	};
 }
+(function(global) {
+	var typedArraySort = function(comparefn) {
+		if (this == null) {
+			throw new TypeError('%TypedArray%.prototype.sort called on null or undefined');
+		}
+		if (comparefn !== undefined && typeof comparefn !== 'function') {
+			throw new TypeError('The comparison function must be either a function or undefined');
+		}
+		var len = this.length >>> 0;
+		if (len <= 1) { return this; }
+		var vals = new Array(len);
+		for (var i = 0; i < len; ++i) { vals[i] = this[i]; }
+		if (comparefn === undefined) {
+			vals.sort(function(a, b) {
+				if (a !== a && b !== b) { return 0; }
+				if (a !== a) { return 1; }
+				if (b !== b) { return -1; }
+				if (a < b) { return -1; }
+				if (a > b) { return 1; }
+				if (a === 0 && b === 0) {
+					var invA = 1 / a;
+					var invB = 1 / b;
+					if (invA === invB) { return 0; }
+					return invA < invB ? -1 : 1;
+				}
+				return 0;
+			});
+			for (var j = 0; j < len; ++j) { this[j] = vals[j]; }
+		} else {
+			var idx = new Array(len);
+			for (var k = 0; k < len; ++k) { idx[k] = k; }
+			idx.sort(function(a, b) {
+				var c = Number(comparefn(vals[a], vals[b]));
+				return (c === 0 || c !== c) ? (a - b) : c;
+			});
+			for (var m = 0; m < len; ++m) { this[m] = vals[idx[m]]; }
+		}
+		return this;
+	};
+	var installSort = function(proto) {
+		if (proto && typeof proto.sort !== 'function') {
+			Object.defineProperty(proto, 'sort', {
+				value: typedArraySort,
+				writable: true,
+				enumerable: false,
+				configurable: true
+			});
+		}
+	};
+	if (typeof Int8Array === 'function' && Int8Array.prototype) {
+		var intrinsicProto = Object.getPrototypeOf(Int8Array.prototype);
+		if (intrinsicProto && intrinsicProto !== Object.prototype) {
+			installSort(intrinsicProto);
+		}
+	}
+	var names = [
+		'Int8Array', 'Uint8Array', 'Uint8ClampedArray',
+		'Int16Array', 'Uint16Array', 'Int32Array',
+		'Uint32Array', 'Float32Array', 'Float64Array'
+	];
+	for (var n = 0; n < names.length; ++n) {
+		var ctor = global[names[n]];
+		if (typeof ctor === 'function' && ctor.prototype) {
+			installSort(ctor.prototype);
+		}
+	}
+})(typeof globalThis !== 'undefined' ? globalThis : this);
 )JS"_s;
 
 	const QJSValue polyRes = state.engine->evaluate(polyfill, u"mermaid-polyfill.js"_s);
