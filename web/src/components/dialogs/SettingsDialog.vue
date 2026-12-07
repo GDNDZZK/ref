@@ -100,7 +100,12 @@ const languages = computed(() => [
 ])
 
 const about = computed(() => {
-  const version = connection.hello?.server_version
+  const client = connection.serverInfo?.version ?? ''
+  const backend = connection.hello?.server_version ?? ''
+  if (client && backend && client !== backend) {
+    return t('dialog.settings.aboutMismatch', { client, backend })
+  }
+  const version = backend || client
   return version ? t('dialog.settings.about', { version }) : 'ref'
 })
 

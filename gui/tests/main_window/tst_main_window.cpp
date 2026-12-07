@@ -4397,8 +4397,15 @@ void TestMainWindow::backendDialogSwitchAndStatusPillActionWorkWithoutWarnings()
 		    && versionText != nullptr && versionText->isVisible()
 		    && githubBtn != nullptr && githubBtn->isVisible();
 	}());
-	QCOMPARE(versionText->property("text").toString(), u"ref %1"_s.arg(f.workspace->backendVersion()));
 	QCOMPARE(f.workspace->backendVersion(), refgui::test::FakeServerVersion);
+	const QString prevAppVersion = QCoreApplication::applicationVersion();
+	const auto restoreAppVersion = qScopeGuard([&] { QCoreApplication::setApplicationVersion(prevAppVersion); });
+	QCOMPARE(versionText->property("text").toString(), u"ref %1"_s.arg(refgui::test::FakeServerVersion));
+	QCoreApplication::setApplicationVersion(refgui::test::FakeServerVersion);
+	QTRY_COMPARE(versionText->property("text").toString(), u"ref %1"_s.arg(refgui::test::FakeServerVersion));
+	QCoreApplication::setApplicationVersion(u"0.2.6-client"_s);
+	QTRY_COMPARE(versionText->property("text").toString(), u"ref-gui 0.2.6-client · backend %1"_s.arg(refgui::test::FakeServerVersion));
+	QCoreApplication::setApplicationVersion(prevAppVersion);
 	QQuickItem* contentItem = scroller->property("contentItem").value<QQuickItem*>();
 	QVERIFY(contentItem);
 	QTRY_VERIFY(scroller->property("contentHeight").toReal() + 1.0

@@ -3825,9 +3825,14 @@ $ARGUMENTS</translation>
         <translation>编辑 ref.json…</translation>
     </message>
     <message>
-        <location filename="../src/app/SettingsDialog.qml" line="127"/>
+        <location filename="../src/app/SettingsDialog.qml" line="871"/>
         <source>ref %1</source>
         <translation>ref %1</translation>
+    </message>
+    <message>
+        <location filename="../src/app/SettingsDialog.qml" line="868"/>
+        <source>ref-gui %1 · backend %2</source>
+        <translation>ref-gui %1 · 后端 %2</translation>
     </message>
     <message>
         <location filename="../src/app/SettingsDialog.qml" line="293"/>

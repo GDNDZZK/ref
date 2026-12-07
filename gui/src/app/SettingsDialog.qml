@@ -861,7 +861,15 @@ ModalDialog {
 				selectByMouse: true
 				selectionColor: Theme.selection
 				selectedTextColor: Theme.text
-				text: Workspace.backendVersion !== "" ? qsTr("ref %1").arg(Workspace.backendVersion) : "ref"
+				text: {
+					const client = Qt.application.version
+					const backend = Workspace.backendVersion
+					if (client !== "" && backend !== "" && client !== backend) {
+						return qsTr("ref-gui %1 · backend %2").arg(client).arg(backend)
+					}
+					const version = backend !== "" ? backend : client
+					return version !== "" ? qsTr("ref %1").arg(version) : "ref"
+				}
 				color: Theme.textMuted
 				font.pixelSize: Theme.smallFontSize
 			}

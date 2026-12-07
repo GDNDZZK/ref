@@ -59,9 +59,36 @@ describe('SettingsDialog footer and backend summary', () => {
     expect(githubLink.attributes('aria-label')).toBe('GitHub repository')
     expect(githubLink.find('svg').exists()).toBe(true)
 
-    connection.hello = { server_version: '0.2.6-rc.11', protocol: 1, cwd: '/work' }
+    connection.hello = { server_version: '0.2.6-rc.12', protocol: 1, cwd: '/work' }
     await nextTick()
-    expect(wrapper.get('.about').text()).toBe('ref 0.2.6-rc.11')
+    expect(wrapper.get('.about').text()).toBe('ref 0.2.6-rc.12')
+
+    connection.serverInfo = { version: '0.2.6-rc.12', cwd: '/work', mock: false }
+    await nextTick()
+    expect(wrapper.get('.about').text()).toBe('ref 0.2.6-rc.12')
+
+    connection.serverInfo = { version: '0.2.6', cwd: '/work', mock: false }
+    connection.hello = { server_version: '0.2.5', protocol: 1, cwd: '/work' }
+    await nextTick()
+    expect(wrapper.get('.about').text()).toBe('ref-web 0.2.6 · backend 0.2.5')
+
+    connection.hello = undefined
+    await nextTick()
+    expect(wrapper.get('.about').text()).toBe('ref 0.2.6')
+    wrapper.unmount()
+  })
+
+  it('formats mismatched client and backend versions in zh-CN', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const connection = useConnectionStore()
+    connection.serverInfo = { version: '0.2.6', cwd: '/work', mock: false }
+    connection.hello = { server_version: '0.2.5', protocol: 1, cwd: '/work' }
+
+    const wrapper = mount(SettingsDialog, {
+      global: { plugins: [pinia, createAppI18n(['zh-CN'])] },
+    })
+    expect(wrapper.get('.about').text()).toBe('ref-web 0.2.6 · 后端 0.2.5')
     wrapper.unmount()
   })
 })

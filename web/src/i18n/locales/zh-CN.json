@@ -415,6 +415,7 @@
       "english": "English",
       "chinese": "简体中文",
       "about": "ref {version}",
+      "aboutMismatch": "ref-web {client} · 后端 {backend}",
       "github": "GitHub 仓库",
       "config": "配置文件",
       "editConfig": "编辑 ref.json…",
