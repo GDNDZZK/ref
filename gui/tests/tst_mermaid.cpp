@@ -847,19 +847,20 @@ private slots:
 			QSKIP("Mermaid bundle pele.global.js is not embedded");
 		}
 
-		const QString source = uR"MERMAID(flowchart TD
-    A["用户发起对话请求<br/>包含多行显式换行与中英文 Mixed Text 展示"] --> B["这是一段故意写得很长的连续中文节点文本用于触发自动换行并验证字体宽度测量与边框居中对齐效果"]
-    B -->|"**路由判断**: 检查 *proxy* 配置"| C{"代理策略选择<br/>system / none / custom"}
-    C -->|"系统默认"| D["跟随系统代理与环境变量<br/>支持 HTTP 与 SOCKS5h"]
-    C -->|"直连模式"| E["绕过所有系统与环境变量代理<br/>直接建立目标连接"]
-    C -->|"自定义 URL"| F["使用指定代理地址<br/>socks5h://127.0.0.1:1080"]
-
-    subgraph Renderer["GUI Mermaid SVG 渲染管线"]
-        D --> G["QJSEngine + pele@1.13.0<br/>注入 QFontMetricsF 文本测量"]
-        E --> G
-        F --> G
-        G --> H["postProcessSvg 归一化<br/>展开多行 tspan · 修正背景矩形"]
-    end)MERMAID"_s;
+		const QString source =
+			u"flowchart TD\n"_s
+			u"    A[\"用户发起对话请求<br/>包含多行显式换行与中英文 Mixed Text 展示\"] --> B[\"这是一段故意写得很长的连续中文节点文本用于触发自动换行并验证字体宽度测量与边框居中对齐效果\"]\n"_s
+			u"    B -->|\"**路由判断**: 检查 *proxy* 配置\"| C{\"代理策略选择<br/>system / none / custom\"}\n"_s
+			u"    C -->|\"系统默认\"| D[\"跟随系统代理与环境变量<br/>支持 HTTP 与 SOCKS5h\"]\n"_s
+			u"    C -->|\"直连模式\"| E[\"绕过所有系统与环境变量代理<br/>直接建立目标连接\"]\n"_s
+			u"    C -->|\"自定义 URL\"| F[\"使用指定代理地址<br/>socks5h://127.0.0.1:1080\"]\n"_s
+			u"\n"_s
+			u"    subgraph Renderer[\"GUI Mermaid SVG 渲染管线\"]\n"_s
+			u"        D --> G[\"QJSEngine + pele@1.13.0<br/>注入 QFontMetricsF 文本测量\"]\n"_s
+			u"        E --> G\n"_s
+			u"        F --> G\n"_s
+			u"        G --> H[\"postProcessSvg 归一化<br/>展开多行 tspan · 修正背景矩形\"]\n"_s
+			u"    end"_s;
 
 		for(const MermaidTheme& theme : {lightTheme(), darkTheme()})
 		{
