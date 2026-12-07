@@ -222,7 +222,7 @@ export class Transcript {
         const prevStart = this._loadedStart
         this._loadedStart = 0
         this.reindexEntries()
-        this._totalMessages = this.entries.length
+        this._totalMessages = Math.max(this.entries.length, this._totalMessages - prevStart)
         if (this._lastCompactionSeq !== undefined) {
           this._lastCompactionSeq =
             this._lastCompactionSeq >= prevStart
@@ -281,8 +281,7 @@ export class Transcript {
       this.entries.push(added)
       appended = true
     }
-    if (this.loadedEnd > this._totalMessages) this._totalMessages = this.loadedEnd
-    if (reachedEnd || messages.length === 0) {
+    if (reachedEnd || messages.length === 0 || this.loadedEnd >= this._totalMessages) {
       this._totalMessages = this.loadedEnd
       this.seenExternalIds.clear()
     }

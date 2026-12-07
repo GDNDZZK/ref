@@ -444,8 +444,9 @@ QList<Block> metaBlocks(const MessageHeader& header)
 	block.agent = header.agent.value_or(QString());
 	if(header.model)
 	{
-		block.modelId = header.model->model;
-		block.variant = header.model->variant.value_or(QString());
+		const auto& ref = *header.model;
+		block.modelId = (!ref.provider.isEmpty() && !ref.model.isEmpty()) ? ref.provider + u'/' + ref.model : ref.model;
+		block.variant = ref.variant.value_or(QString());
 	}
 	if(header.usage)
 	{

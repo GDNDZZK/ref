@@ -216,11 +216,16 @@ pub fn truncate_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static
 }
 
 fn model_name(models: &[ModelInfo], m: &ref_proto::ModelRef) -> String {
-    models
+    let base = models
         .iter()
         .find(|x| x.provider == m.provider && x.id == m.model)
-        .map(|x| x.name.clone())
-        .unwrap_or_else(|| m.model.clone())
+        .map(|x| x.name.as_str())
+        .unwrap_or(&m.model);
+    if !m.provider.is_empty() && !base.is_empty() {
+        format!("{}/{base}", m.provider)
+    } else {
+        base.to_string()
+    }
 }
 
 fn titlecase(s: &str) -> String {
@@ -1604,4 +1609,87 @@ pub(crate) fn styled_diff_lines(
         }
     }
     (rows, lines.len() - shown)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ref_proto::ModelRef;
+
+    fn info(provider: &str, id: &str, name: &str) -> ModelInfo {
+        ModelInfo {
+            provider: provider.into(),
+            provider_name: provider.into(),
+            id: id.into(),
+            name: name.into(),
+            context: 128_000,
+            output: 0,
+            images: true,
+            reasoning: true,
+            variants: vec![],
+        }
+    }
+
+    #[test]
+    fn model_name_formats_provider_prefix() {
+        let models = vec![
+            info("dgn", "claude-opus-5.5", "Claude Opus 5.5"),
+            info("", "local-m", "Local Model"),
+        ];
+        assert_eq!(
+            model_name(
+                &models,
+                &ModelRef {
+                    provider: "dgn".into(),
+                    model: "claude-opus-5.5".into(),
+                    variant: None,
+                }
+            ),
+            "dgn/Claude Opus 5.5"
+        );
+        assert_eq!(
+            model_name(
+                &models,
+                &ModelRef {
+                    provider: "openrouter".into(),
+                    model: "anthropic/claude-sonnet-4".into(),
+                    variant: None,
+                }
+            ),
+            "openrouter/anthropic/claude-sonnet-4"
+        );
+        assert_eq!(
+            model_name(
+                &models,
+                &ModelRef {
+                    provider: String::new(),
+                    model: "local-m".into(),
+                    variant: None,
+                }
+            ),
+            "Local Model"
+        );
+        assert_eq!(
+            model_name(
+                &models,
+                &ModelRef {
+                    provider: String::new(),
+                    model: "raw-local".into(),
+                    variant: None,
+                }
+            ),
+            "raw-local"
+        );
+        assert_eq!(
+            model_name(
+                &models,
+                &ModelRef {
+                    provider: "dgn".into(),
+                    model: String::new(),
+                    variant: None,
+                }
+            ),
+            ""
+        );
+    }
 }

@@ -92,7 +92,7 @@ struct Fixture
 	void attach()
 	{
 		QVERIFY(await(controller.attach(u"ses_1"_s)));
-		QTRY_COMPARE(composer.modelName(), u"Model M"_s); // the configuration arrived
+		QTRY_COMPARE(composer.modelName(), u"p/Model M"_s); // the configuration arrived
 	}
 
 	void answer(const QJsonObject& request)
@@ -261,6 +261,7 @@ class TestComposerModel : public QObject
 
 private slots:
 	void labelsFollowTheSessionAndTheConfiguration();
+	void modelNameFormatsProviderPrefixAndBoundaries();
 	void agentMissingFromTheConfigurationHasNoIndex();
 	void sendsThePromptAndEmptiesTheDraft();
 	void failedPromptComesBack();
@@ -303,10 +304,29 @@ void TestComposerModel::labelsFollowTheSessionAndTheConfiguration()
 	QCOMPARE(f.composer.agentName(), u"plan"_s);
 	QCOMPARE(f.composer.agentColor(), u"#112233"_s);
 	QCOMPARE(f.composer.agentIndex(), 1);
-	QCOMPARE(f.composer.modelName(), u"Model M"_s);
+	QCOMPARE(f.composer.modelName(), u"p/Model M"_s);
 	QCOMPARE(f.composer.variant(), u"high"_s);
 	QVERIFY(f.composer.variantAvailable());
 	QVERIFY(f.composer.isReady());
+}
+
+void TestComposerModel::modelNameFormatsProviderPrefixAndBoundaries()
+{
+	Fixture f;
+	auto sendModel = [&f](const QString& provider, const QString& modelId) {
+		QJsonObject info = infoJson();
+		info.insert(u"model"_s, QJsonObject{{u"provider"_s, provider}, {u"model"_s, modelId}});
+		f.fake.send({{u"kind"_s, u"event"_s}, {u"session_id"_s, u"ses_1"_s}, {u"event"_s, QJsonObject{{u"type"_s, u"info"_s}, {u"info"_s, info}}}});
+	};
+
+	sendModel({}, u"local-m"_s);
+	QTRY_COMPARE(f.composer.modelName(), u"local-m"_s);
+
+	sendModel(u"openrouter"_s, u"anthropic/claude-sonnet-4"_s);
+	QTRY_COMPARE(f.composer.modelName(), u"openrouter/anthropic/claude-sonnet-4"_s);
+
+	sendModel(u"p"_s, {});
+	QTRY_COMPARE(f.composer.modelName(), QString());
 }
 
 void TestComposerModel::agentMissingFromTheConfigurationHasNoIndex()

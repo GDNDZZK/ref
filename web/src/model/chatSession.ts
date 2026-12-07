@@ -21,6 +21,7 @@ import type {
   QuestionRequest,
   SessionEvent,
   SessionInfo,
+  SessionSnapshot,
   ToastLevel,
 } from '../proto/generated'
 import type { Block } from './blocks.ts'
@@ -280,13 +281,9 @@ export class ChatSession {
     const snapshot = await this.deps.api().attach(this.id, foreground, this.transcript.pageSize)
     this.cancelWindowLoads()
     this.transcript = markRaw(this.newTranscript())
-    this.messageImages.clear()
-    this.clearCompactionStream()
-    this.recordMessageImages(snapshot.messages)
-    this.transcript.load(snapshot)
     this.state.attachment = foreground ? 'foreground' : 'watching'
     this.state.loaded = true
-    this.showHistory()
+    this.applySnapshot(snapshot)
   }
 
   // Moves between foreground and watching. While the window already receives the session's events
@@ -364,11 +361,7 @@ export class ChatSession {
       .api()
       .attach(this.id, this.state.attachment === 'foreground', this.transcript.pageSize)
     this.cancelWindowLoads()
-    this.clearCompactionStream()
-    this.messageImages.clear()
-    this.recordMessageImages(snapshot.messages)
-    this.transcript.load(snapshot)
-    this.showHistory()
+    this.applySnapshot(snapshot)
   }
 
   async send(text: string): Promise<void> {
@@ -419,10 +412,15 @@ export class ChatSession {
     this.state.newerError = ''
     try {
       const page = await this.deps.api().messagesRange(this.id, startSeq, endSeq, endSeq - startSeq)
-      if (generation !== this.state.generation || serial !== this.windowSerial) return { trimmedCount: 0 }
+      if (
+        generation !== this.state.generation ||
+        serial !== this.windowSerial ||
+        this.transcript.loadedEnd !== startSeq
+      ) {
+        return { trimmedCount: 0 }
+      }
       this.recordMessageImages(page.messages)
-      const reachedEnd =
-        page.messages.length === 0 || (typeof page.end_seq === 'number' && page.end_seq < endSeq)
+      const reachedEnd = page.messages.length === 0
       const { evictedIds, trimmedCount } = this.transcript.appendPage(
         page.messages,
         page.start_seq ?? startSeq,
@@ -464,11 +462,27 @@ export class ChatSession {
 
   // Jumps directly to the newest page of messages.
   async jumpToLatest(): Promise<void> {
-    if (!this.state.hasNewer) return
-    const total = this.transcript.totalMessages
-    const endSeq = total
-    const startSeq = Math.max(0, endSeq - this.transcript.pageSize)
-    await this.replaceWithRange(startSeq, endSeq, total)
+    if (this.state.attachment === 'detached' || !this.state.hasNewer) return
+    const generation = this.state.generation
+    const serial = ++this.windowSerial
+    this.state.loadingOlder = false
+    this.state.loadingNewer = false
+    this.state.jumping = true
+    this.state.olderError = ''
+    this.state.newerError = ''
+    try {
+      const snapshot = await this.deps
+        .api()
+        .attach(this.id, this.state.attachment === 'foreground', this.transcript.pageSize)
+      if (generation !== this.state.generation || serial !== this.windowSerial) return
+      this.applySnapshot(snapshot)
+    } catch (error) {
+      if (generation === this.state.generation && serial === this.windowSerial) {
+        this.state.newerError = describeError(error)
+      }
+    } finally {
+      if (serial === this.windowSerial) this.state.jumping = false
+    }
   }
 
   private async replaceWithRange(
@@ -656,6 +670,14 @@ export class ChatSession {
     const transcript = new Transcript({ reportError: (message) => this.deps.notify('error', message) })
     transcript.setWindowSize(this.windowSize)
     return transcript
+  }
+
+  private applySnapshot(snapshot: SessionSnapshot): void {
+    this.messageImages.clear()
+    this.clearCompactionStream()
+    this.recordMessageImages(snapshot.messages)
+    this.transcript.load(snapshot)
+    this.showHistory()
   }
 
   private showHistory(): void {

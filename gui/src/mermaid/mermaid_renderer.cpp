@@ -1515,21 +1515,49 @@ QByteArray postProcessSvg(const QString& rawSvg, const MermaidTheme& theme)
 	return finalizeRootSvg(withExpandedTspans, fontFamily, theme.bg).toUtf8();
 }
 
-QImage rasterizeMermaidSvg(const QByteArray& svg, const QSizeF& logicalSize, qreal dpr, const QSize& requestedSize)
+QImage rasterizeMermaidSvg(const QByteArray& svg, const QSizeF& logicalSize, qreal dpr, const QSize& requestedSize, QString* errorOut)
 {
+	auto setError = [errorOut](const QString& message) {
+		if(errorOut != nullptr)
+		{
+			*errorOut = message;
+		}
+	};
+	if(errorOut != nullptr)
+	{
+		errorOut->clear();
+	}
 	if(svg.isEmpty())
 	{
+		setError(u"Empty Mermaid SVG"_s);
 		return {};
 	}
 	QSvgRenderer renderer(svg);
 	if(!renderer.isValid())
 	{
+		QXmlStreamReader xml(svg);
+		while(!xml.atEnd())
+		{
+			xml.readNext();
+		}
+		if(xml.hasError())
+		{
+			setError(u"Invalid Mermaid SVG XML at line %1, column %2: %3"_s
+				.arg(xml.lineNumber())
+				.arg(xml.columnNumber())
+				.arg(xml.errorString()));
+		}
+		else
+		{
+			setError(u"QSvgRenderer rejected Mermaid SVG"_s);
+		}
 		return {};
 	}
 
 	const QSizeF baseSize = resolveSvgLogicalSize(renderer, logicalSize);
 	if(!baseSize.isValid() || baseSize.isEmpty())
 	{
+		setError(u"Mermaid SVG has empty logical size"_s);
 		return {};
 	}
 	const qreal safeDpr = (std::isfinite(dpr) && dpr > 0.0) ? dpr : 1.0;
@@ -1554,6 +1582,7 @@ QImage rasterizeMermaidSvg(const QByteArray& svg, const QSizeF& logicalSize, qre
 	QImage image(pixelSize, QImage::Format_ARGB32_Premultiplied);
 	if(image.isNull())
 	{
+		setError(u"Failed to allocate Mermaid raster image"_s);
 		return {};
 	}
 	image.fill(Qt::transparent);

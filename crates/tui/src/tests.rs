@@ -338,7 +338,7 @@ fn chat_view_snapshot() {
     // Copy buttons (user + assistant).
     assert_eq!(s.matches("⧉ copy").count(), 2);
     // Footer and prompt.
-    assert!(s.contains("Build · claude-opus-5.5"));
+    assert!(s.contains("Build · dgn/claude-opus-5.5"));
     assert!(s.contains("42.1k/1.0M (4%)"));
     assert!(s.contains("ctrl+p commands"));
 }
@@ -402,7 +402,7 @@ fn click_copy_and_toggle_hits() {
     let lines: Vec<&str> = s.lines().collect();
     let y = lines
         .iter()
-        .position(|l| l.contains("Build · claude") && l.contains("⧉ copy"))
+        .position(|l| l.contains("Build · dgn/claude") && l.contains("⧉ copy"))
         .expect("footer") as u16;
     let mut x = 0u16;
     while x < 100 && buf[(x, y)].symbol() != "⧉" {
@@ -1399,7 +1399,7 @@ fn copy_button_copies_raw_markdown() {
     app.screen = ratatui::layout::Rect::new(0, 0, 100, 30);
     let y = s
         .lines()
-        .position(|l| l.contains("Build · claude") && l.contains("⧉ copy"))
+        .position(|l| l.contains("Build · dgn/claude") && l.contains("⧉ copy"))
         .unwrap() as u16;
     let x = find_col(&term, y, "⧉").unwrap();
     crate::input::handle(
@@ -3498,7 +3498,7 @@ fn compaction_divider_keeps_hit_zones_and_undo_of_old_messages() {
     let cx = find_col(&term, uy, "⧉").unwrap();
     let ay = lines
         .iter()
-        .position(|l| l.contains("Build · claude") && l.contains("14:02:13"))
+        .position(|l| l.contains("Build · dgn/claude") && l.contains("14:02:13"))
         .expect("old assistant footer") as u16;
     let ax = find_col(&term, ay, "⧉").unwrap();
     let cdx = find_col(&term, dy as u16, "⧉").unwrap();
@@ -10083,4 +10083,39 @@ fn sessions_dialog_history_pagination_falls_back_when_total_omitted() {
             .iter()
             .any(|f| matches!(f.req, Request::ListHistory { .. }))
     );
+}
+
+#[test]
+fn assistant_footer_formats_provider_prefix_with_and_without_provider() {
+    let mut app = test_app(false);
+    {
+        let v = app.views.get_mut(TEST_SESSION).unwrap();
+        if let Some(m) = v.message_at_mut(1) {
+            m.model = Some(ModelRef {
+                provider: "openrouter".into(),
+                model: "anthropic/claude-sonnet-4".into(),
+                variant: None,
+            });
+            v.versions[1] += 1000;
+        }
+    }
+    let (_, s) = render(&mut app, 120, 30);
+    assert!(
+        s.contains("Build · openrouter/anthropic/claude-sonnet-4"),
+        "{s}"
+    );
+
+    {
+        let v = app.views.get_mut(TEST_SESSION).unwrap();
+        if let Some(m) = v.message_at_mut(1) {
+            m.model = Some(ModelRef {
+                provider: String::new(),
+                model: "local-model".into(),
+                variant: None,
+            });
+            v.versions[1] += 1000;
+        }
+    }
+    let (_, s) = render(&mut app, 120, 30);
+    assert!(s.contains("Build · local-model"), "{s}");
 }

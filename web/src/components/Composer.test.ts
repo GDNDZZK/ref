@@ -11,7 +11,7 @@ import type { ComposerApi, ComposerHost } from '../composer/sessionComposer.ts'
 import { createAppI18n } from '../i18n/index.ts'
 import type { ChatSession } from '../model/chatSession.ts'
 import { info, userMessage } from '../model/testMessages.ts'
-import type { Message } from '../proto/generated'
+import type { Message, SessionInfo } from '../proto/generated'
 import { useConnectionStore } from '../stores/connection.ts'
 import { useDialogsStore } from '../stores/dialogs.ts'
 import Composer from './Composer.vue'
@@ -29,6 +29,7 @@ function setup(
     history?: string[]
     attached?: boolean
     extraCommands?: SlashCommand[]
+    model?: SessionInfo['model']
   } = {},
 ) {
   const api = {
@@ -64,7 +65,7 @@ function setup(
     id: 's1',
     busy: options.busy ?? false,
     queued: options.queued ?? [],
-    info: info({ id: 's1' }),
+    info: info({ id: 's1', ...(options.model ? { model: options.model } : {}) }),
   }) as unknown as ChatSession
   const pinia = createPinia()
   const wrapper = mount(Composer, {
@@ -334,6 +335,50 @@ describe('Composer', () => {
     const pills = wrapper.findAll('.tags button')
     await pills[2]!.trigger('click')
     expect(dialogs.current).toEqual({ kind: 'variants', sessionId: 's1' })
+  })
+
+  it('formats the model pill label with a provider prefix when present', async () => {
+    const defaultMount = setup()
+    expect(defaultMount.wrapper.findAll('.tags button')[1]!.get('.text').text()).toBe('p/m')
+    defaultMount.wrapper.unmount()
+
+    const configuredMount = setup({ model: { provider: 'anthropic', model: 'claude-sonnet-4-5' } })
+    const connection = useConnectionStore(configuredMount.pinia)
+    connection.config = {
+      agents: [],
+      models: [
+        {
+          provider: 'anthropic',
+          provider_name: 'Anthropic',
+          id: 'claude-sonnet-4-5',
+          name: 'Claude Sonnet 4.5',
+          context: 200000,
+          images: true,
+          reasoning: true,
+          variants: [],
+        },
+      ],
+      commands: [],
+    } as never
+    await flushPromises()
+    expect(configuredMount.wrapper.findAll('.tags button')[1]!.get('.text').text()).toBe(
+      'anthropic/Claude Sonnet 4.5',
+    )
+    configuredMount.wrapper.unmount()
+
+    const slashMount = setup({ model: { provider: 'openrouter', model: 'anthropic/claude-sonnet-4' } })
+    expect(slashMount.wrapper.findAll('.tags button')[1]!.get('.text').text()).toBe(
+      'openrouter/anthropic/claude-sonnet-4',
+    )
+    slashMount.wrapper.unmount()
+
+    const noProviderMount = setup({ model: { provider: '', model: 'local-model' } })
+    expect(noProviderMount.wrapper.findAll('.tags button')[1]!.get('.text').text()).toBe('local-model')
+    noProviderMount.wrapper.unmount()
+
+    const emptyModelMount = setup({ model: { provider: 'p', model: '' } })
+    expect(emptyModelMount.wrapper.findAll('.tags button')[1]!.get('.text').text()).toBe('')
+    emptyModelMount.wrapper.unmount()
   })
 
   it('never cycles agent on Tab in shell mode and enforces free-form Enter on shell and /cd completions', async () => {

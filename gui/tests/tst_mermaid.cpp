@@ -47,6 +47,23 @@ MermaidTheme lightTheme()
 	};
 }
 
+MermaidTheme darkTheme()
+{
+	return {
+		.bg = u"#16171a"_s,
+		.fg = u"#e6e6e9"_s,
+		.line = u"#e6e6e9"_s,
+		.accent = u"#7aa2f7"_s,
+		.muted = u"#8e909a"_s,
+		.surface = u"#1f2024"_s,
+		.surfaceAlt = u"#292a2f"_s,
+		.border = u"#2d2f35"_s,
+		.error = u"#ec6f73"_s,
+		.fontFamily = u"Inter, sans-serif"_s,
+		.fontFamilyMono = u"JetBrains Mono, monospace"_s,
+	};
+}
+
 QVariantMap themeVariantMap(const MermaidTheme& theme)
 {
 	return {
@@ -747,6 +764,130 @@ private slots:
 		QCOMPARE(spanWeights.size(), static_cast<qsizetype>(2));
 		QCOMPARE(spanWeights.at(0), u"bold"_s);
 		QVERIFY(spanWeights.at(1).isEmpty());
+	}
+
+	void rasterizeDiagnosticsAndUnknownKeyErrorPropagation()
+	{
+		QString error;
+		const QImage emptyImg = rasterizeMermaidSvg({}, QSizeF(100.0, 50.0), 1.0, {}, &error);
+		QVERIFY(emptyImg.isNull());
+		QCOMPARE(error, u"Empty Mermaid SVG"_s);
+
+		error.clear();
+		const QImage invalidXmlImg = rasterizeMermaidSvg(
+			QByteArrayLiteral("<svg><rect></svg>"), QSizeF(100.0, 50.0), 1.0, {}, &error);
+		QVERIFY(invalidXmlImg.isNull());
+		QVERIFY(!error.isEmpty());
+
+		error.clear();
+		const QImage rejectedXmlImg = rasterizeMermaidSvg(
+			QByteArrayLiteral("<notSvg/>"), QSizeF(100.0, 50.0), 1.0, {}, &error);
+		QVERIFY(rejectedXmlImg.isNull());
+		QVERIFY(!error.isEmpty());
+
+		error.clear();
+		const QImage emptySizeImg = rasterizeMermaidSvg(
+			QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"0\" height=\"0\" viewBox=\"0 0 0 0\"/>"),
+			{},
+			1.0,
+			{},
+			&error);
+		QVERIFY(emptySizeImg.isNull());
+		QVERIFY(!error.isEmpty());
+
+		error = u"stale error"_s;
+		const QImage validImg = rasterizeMermaidSvg(
+			QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 10\"><rect width=\"20\" height=\"10\" fill=\"#ffffff\"/></svg>"),
+			QSizeF(20.0, 10.0),
+			1.0,
+			{},
+			&error);
+		QVERIFY(!validImg.isNull());
+		QVERIFY(error.isEmpty());
+
+		MermaidService service;
+		MermaidImageProvider provider(&service);
+		QSignalSpy failedSpy(&service, &MermaidService::diagramFailed);
+
+		const QString unknownKey = u"0123456789abcdef0123456789abcdef"_s;
+		const QString unknownUrl = u"image://mermaid/"_s + unknownKey;
+		std::unique_ptr<QQuickImageResponse> unknownResp(provider.requestImageResponse(unknownKey, QSize()));
+		QVERIFY(unknownResp != nullptr);
+		QSignalSpy unknownSpy(unknownResp.get(), &QQuickImageResponse::finished);
+		QTRY_COMPARE_WITH_TIMEOUT(unknownSpy.count(), 1, AsyncWaitTimeoutMs);
+		QVERIFY(!unknownResp->errorString().isEmpty());
+		QVERIFY(!service.errorFor(unknownUrl).isEmpty());
+		QCOMPARE(service.errorFor(unknownUrl), unknownResp->errorString());
+		QCOMPARE(failedSpy.count(), 1);
+		QVERIFY(!service.lookupCachedByUrl(unknownUrl).has_value());
+
+		if(!service.isAvailable())
+		{
+			QVERIFY2(qEnvironmentVariableIntValue("REF_GUI_REQUIRE_MERMAID") == 0,
+			         "Mermaid bundle pele.global.js is required when REF_GUI_REQUIRE_MERMAID is set");
+			QSKIP("Mermaid bundle pele.global.js is not embedded");
+		}
+
+		const QString validUrl = service.urlFor(u"flowchart TD\n  A --> B"_s, themeVariantMap(lightTheme()));
+		std::unique_ptr<QQuickImageResponse> validResp(provider.requestImageResponse(keyFromUrl(validUrl), QSize()));
+		QVERIFY(validResp != nullptr);
+		QSignalSpy validSpy(validResp.get(), &QQuickImageResponse::finished);
+		QTRY_COMPARE_WITH_TIMEOUT(validSpy.count(), 1, AsyncWaitTimeoutMs);
+		QVERIFY2(validResp->errorString().isEmpty(), qPrintable(validResp->errorString()));
+		QVERIFY(service.errorFor(validUrl).isEmpty());
+	}
+
+	void rendersReportedFlowchartWithWrappingSubgraphAndThemes()
+	{
+		MermaidRenderer renderer;
+		if(!renderer.isAvailable())
+		{
+			QVERIFY2(qEnvironmentVariableIntValue("REF_GUI_REQUIRE_MERMAID") == 0,
+			         "Mermaid bundle pele.global.js is required when REF_GUI_REQUIRE_MERMAID is set");
+			QSKIP("Mermaid bundle pele.global.js is not embedded");
+		}
+
+		const QString source = uR"MERMAID(flowchart TD
+    A["用户发起对话请求<br/>包含多行显式换行与中英文 Mixed Text 展示"] --> B["这是一段故意写得很长的连续中文节点文本用于触发自动换行并验证字体宽度测量与边框居中对齐效果"]
+    B -->|"**路由判断**: 检查 *proxy* 配置"| C{"代理策略选择<br/>system / none / custom"}
+    C -->|"系统默认"| D["跟随系统代理与环境变量<br/>支持 HTTP 与 SOCKS5h"]
+    C -->|"直连模式"| E["绕过所有系统与环境变量代理<br/>直接建立目标连接"]
+    C -->|"自定义 URL"| F["使用指定代理地址<br/>socks5h://127.0.0.1:1080"]
+
+    subgraph Renderer["GUI Mermaid SVG 渲染管线"]
+        D --> G["QJSEngine + pele@1.13.0<br/>注入 QFontMetricsF 文本测量"]
+        E --> G
+        F --> G
+        G --> H["postProcessSvg 归一化<br/>展开多行 tspan · 修正背景矩形"]
+    end)MERMAID"_s;
+
+		for(const MermaidTheme& theme : {lightTheme(), darkTheme()})
+		{
+			const MermaidRenderResult res = renderer.renderSync(source, theme);
+			QVERIFY2(res.ok, qPrintable(res.error));
+
+			QXmlStreamReader xml(res.svg);
+			while(!xml.atEnd())
+			{
+				xml.readNext();
+			}
+			QVERIFY2(!xml.hasError(),
+			         qPrintable(u"XML error at line %1, column %2: %3"_s
+			                    .arg(xml.lineNumber())
+			                    .arg(xml.columnNumber())
+			                    .arg(xml.errorString())));
+
+			const QString svg = QString::fromUtf8(res.svg);
+			QVERIFY(!svg.contains(u"<tspan"_s));
+			QVERIFY(!svg.contains(u"var(--_"_s));
+			QVERIFY(!svg.contains(u"color-mix("_s));
+
+			QString rasterError;
+			const QImage img = rasterizeMermaidSvg(res.svg, res.logicalSize, 2.0, {}, &rasterError);
+			QVERIFY2(!img.isNull(), qPrintable(rasterError));
+			QVERIFY(img.width() > 0 && img.height() > 0);
+			QCOMPARE(img.devicePixelRatio(), 2.0);
+		}
 	}
 };
 

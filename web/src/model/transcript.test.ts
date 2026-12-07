@@ -368,12 +368,32 @@ describe('Transcript: message footers', () => {
       messageId: 'a1',
       timeEnd: 1210,
       agent: 'build',
-      model: 'm',
+      model: 'p/m',
       variant: 'high',
       tokensIn: 134,
       tokensOut: 20,
       interrupted: false,
     })
+  })
+
+  it('formats meta model refs with optional provider and slashes in model id', () => {
+    const { transcript } = setup()
+    transcript.load(
+      snapshot([
+        assistantMessage('a1', [textPart('no provider')], {
+          model: { provider: '', model: 'local-m' },
+        }),
+        assistantMessage('a2', [textPart('nested slash')], {
+          model: { provider: 'openrouter', model: 'anthropic/claude-sonnet-4' },
+        }),
+        assistantMessage('a3', [textPart('empty model')], {
+          model: { provider: 'p', model: '' },
+        }),
+      ]),
+    )
+    transcript.flush(0)
+    const metas = transcript.blocks.filter((block) => block.kind === 'meta')
+    expect(metas.map((meta) => meta.model)).toEqual(['local-m', 'openrouter/anthropic/claude-sonnet-4', null])
   })
 
   it('marks an interrupted reply instead of showing an error', () => {
@@ -816,6 +836,41 @@ describe('Transcript: continuous sliding window and pagination', () => {
     transcript.appendPage([userMessage('m3', 'three')], 3, true)
     expect(transcript.loadedEnd).toBe(4)
     expect(transcript.totalMessages).toBe(4)
+    expect(transcript.hasNewer).toBe(false)
+  })
+
+  it('preserves unloaded tail totalMessages when prependPage receives an empty page with moreBefore=false', () => {
+    const { transcript } = setup()
+    transcript.replaceRange([userMessage('m2', 'two'), userMessage('m3', 'three')], 2, 10)
+    expect(transcript.hasOlder).toBe(true)
+    expect(transcript.hasNewer).toBe(true)
+
+    transcript.prependPage([], 0, false)
+    expect(transcript.loadedStart).toBe(0)
+    expect(transcript.loadedEnd).toBe(2)
+    expect(transcript.totalMessages).toBe(8)
+    expect(transcript.hasOlder).toBe(false)
+    expect(transcript.hasNewer).toBe(true)
+    expect(transcript.seqOf('m2')).toBe(0)
+    expect(transcript.seqOf('m3')).toBe(1)
+  })
+
+  it('preserves totalMessages on partial appendPage and clears external ids once loadedEnd reaches totalMessages', () => {
+    const { transcript } = setup()
+    transcript.replaceRange([userMessage('m1', 'one'), userMessage('m2', 'two')], 1, 5)
+    transcript.apply({ type: 'message', message: assistantMessage('a5', [textPart('hi')]) }, 0)
+    expect(transcript.totalMessages).toBe(6)
+
+    // Partial page (e.g. byte-capped) keeps totalMessages=6 and hasNewer=true.
+    transcript.appendPage([userMessage('m3', 'three')], 3, false)
+    expect(transcript.loadedEnd).toBe(4)
+    expect(transcript.totalMessages).toBe(6)
+    expect(transcript.hasNewer).toBe(true)
+
+    // Reaching known totalMessages clears seenExternalIds even with reachedEnd=false.
+    transcript.appendPage([userMessage('m4', 'four'), userMessage('m5', 'five')], 4, false)
+    expect(transcript.loadedEnd).toBe(6)
+    expect(transcript.totalMessages).toBe(6)
     expect(transcript.hasNewer).toBe(false)
   })
 })

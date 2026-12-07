@@ -26,6 +26,12 @@ const model = computed(() =>
     (m) => m.provider === info.value?.model.provider && m.id === info.value?.model.model,
   ),
 )
+const modelLabel = computed(() => {
+  const current = info.value
+  if (!current) return ''
+  const base = model.value?.name ?? current.model.model
+  return current.model.provider && base ? `${current.model.provider}/${base}` : base
+})
 const variants = computed(() => model.value?.variants ?? [])
 const variantLabel = computed(() => info.value?.model.variant ?? t('composer.tags.defaultVariant'))
 const modelTooltip = computed(() => {
@@ -51,7 +57,7 @@ const modelTooltip = computed(() => {
       <TagPill
         shown
         icon="model-16"
-        :label="model?.name ?? info.model.model"
+        :label="modelLabel"
         :tooltip="modelTooltip"
         clickable
         @click="$emit('modelClicked')"

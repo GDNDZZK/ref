@@ -367,7 +367,7 @@ describe('ChatSession', () => {
 
     // Jump to latest -> [16, 20).
     await session.jumpToLatest()
-    expect(messagesRange).toHaveBeenLastCalledWith('ses_1', 16, 20, 4)
+    expect(api.attach).toHaveBeenLastCalledWith('ses_1', true, 4)
     expect(session.loadedStart).toBe(16)
     expect(session.loadedEnd).toBe(20)
     expect(session.hasNewer).toBe(false)
@@ -440,5 +440,219 @@ describe('ChatSession', () => {
     expect(session.loadedStart).toBe(4258)
     expect(session.loadedEnd).toBe(4268)
     expect(session.seqOf('m4258')).toBe(4258)
+  })
+
+  it('keeps totalMessages and hasNewer when loadNewer gets a byte-truncated page before endSeq', async () => {
+    const { api, session } = setup()
+    session.setWindowSize(4) // pageSize=4, effectiveWindow=8
+    const tail = Array.from({ length: 4 }, (_, i) => userMessage(`m${8 + i}`, `msg ${8 + i}`))
+    api.attach.mockResolvedValue(snapshot(tail, { more_before: true, start_seq: 8, total_messages: 12 }))
+    const messagesRange = vi
+      .fn()
+      // Initial jumpToMessage(1) -> [0, 4)
+      .mockResolvedValueOnce({
+        messages: Array.from({ length: 4 }, (_, i) => userMessage(`m${i}`, `msg ${i}`)),
+        more_before: false,
+        start_seq: 0,
+        end_seq: 4,
+      })
+      // First loadNewer [4, 8): 1 MiB byte cap returns only 2 messages [4, 6), end_seq = 6 < 8
+      .mockResolvedValueOnce({
+        messages: [userMessage('m4', 'msg 4'), userMessage('m5', 'msg 5')],
+        more_before: true,
+        start_seq: 4,
+        end_seq: 6,
+      })
+      // Second loadNewer [6, 10): returns [6, 10)
+      .mockResolvedValueOnce({
+        messages: Array.from({ length: 4 }, (_, i) => userMessage(`m${6 + i}`, `msg ${6 + i}`)),
+        more_before: true,
+        start_seq: 6,
+        end_seq: 10,
+      })
+      // Final loadNewer [10, 12): returns [10, 12)
+      .mockResolvedValueOnce({
+        messages: [userMessage('m10', 'msg 10'), userMessage('m11', 'msg 11')],
+        more_before: true,
+        start_seq: 10,
+        end_seq: 12,
+      })
+    Object.assign(api, { messagesRange })
+    await session.attach(true)
+
+    await session.jumpToMessage(1)
+    expect(session.loadedStart).toBe(0)
+    expect(session.loadedEnd).toBe(4)
+    expect(session.totalMessages).toBe(12)
+    expect(session.hasNewer).toBe(true)
+
+    await session.loadNewer()
+    expect(messagesRange).toHaveBeenNthCalledWith(2, 'ses_1', 4, 8, 4)
+    expect(session.loadedEnd).toBe(6)
+    expect(session.totalMessages).toBe(12)
+    expect(session.hasNewer).toBe(true)
+
+    await session.loadNewer()
+    expect(messagesRange).toHaveBeenNthCalledWith(3, 'ses_1', 6, 10, 4)
+    expect(session.loadedEnd).toBe(10)
+    expect(session.totalMessages).toBe(12)
+    expect(session.hasNewer).toBe(true)
+
+    await session.loadNewer()
+    expect(messagesRange).toHaveBeenNthCalledWith(4, 'ses_1', 10, 12, 2)
+    expect(session.loadedEnd).toBe(12)
+    expect(session.totalMessages).toBe(12)
+    expect(session.hasNewer).toBe(false)
+  })
+
+  it('clamps totalMessages to loadedEnd when loadNewer receives an empty page', async () => {
+    const { api, session } = setup()
+    session.setWindowSize(4)
+    const tail = Array.from({ length: 4 }, (_, i) => userMessage(`m${8 + i}`, `msg ${8 + i}`))
+    api.attach.mockResolvedValue(snapshot(tail, { more_before: true, start_seq: 8, total_messages: 12 }))
+    const messagesRange = vi
+      .fn()
+      .mockResolvedValueOnce({
+        messages: Array.from({ length: 4 }, (_, i) => userMessage(`m${i}`, `msg ${i}`)),
+        more_before: false,
+        start_seq: 0,
+        end_seq: 4,
+      })
+      .mockResolvedValueOnce({
+        messages: [],
+        more_before: true,
+        start_seq: 4,
+        end_seq: 4,
+      })
+    Object.assign(api, { messagesRange })
+    await session.attach(true)
+    await session.jumpToMessage(1)
+    expect(session.hasNewer).toBe(true)
+
+    await session.loadNewer()
+    expect(session.loadedEnd).toBe(4)
+    expect(session.totalMessages).toBe(4)
+    expect(session.hasNewer).toBe(false)
+  })
+
+  it('jumpToLatest fetches authoritative attach snapshot and drops superseded responses', async () => {
+    const { api, session } = setup()
+    session.setWindowSize(4)
+    api.attach.mockResolvedValueOnce(
+      snapshot(
+        Array.from({ length: 4 }, (_, i) => userMessage(`m${6 + i}`, `msg ${6 + i}`)),
+        { more_before: true, start_seq: 6, total_messages: 10 },
+      ),
+    )
+    const messagesRange = vi.fn().mockResolvedValueOnce({
+      messages: Array.from({ length: 4 }, (_, i) => userMessage(`m${i}`, `msg ${i}`)),
+      more_before: false,
+      start_seq: 0,
+      end_seq: 4,
+    })
+    Object.assign(api, { messagesRange })
+    await session.attach(true)
+    await session.jumpToMessage(1)
+    expect(session.totalMessages).toBe(10)
+    expect(session.hasNewer).toBe(true)
+    const prevGeneration = session.generation
+
+    // Server has grown to 15 messages and attach returns a byte-capped 2-message tail [13, 15).
+    api.attach.mockResolvedValueOnce(
+      snapshot([userMessage('m13', 'msg 13'), userMessage('m14', 'msg 14')], {
+        more_before: true,
+        start_seq: 13,
+        total_messages: 15,
+      }),
+    )
+    await session.jumpToLatest()
+    expect(api.attach).toHaveBeenLastCalledWith('ses_1', true, 4)
+    expect(messagesRange).toHaveBeenCalledTimes(1) // jumpToLatest did not call messagesRange
+    expect(session.loadedStart).toBe(13)
+    expect(session.loadedEnd).toBe(15)
+    expect(session.totalMessages).toBe(15)
+    expect(session.hasNewer).toBe(false)
+    expect(session.jumping).toBe(false)
+    expect(session.generation).toBe(prevGeneration + 1)
+    expect(session.seqOf('m14')).toBe(14)
+
+    // Concurrent cancellation: supersede in-flight jumpToLatest with undo.
+    messagesRange.mockResolvedValueOnce({
+      messages: Array.from({ length: 4 }, (_, i) => userMessage(`m${i}`, `msg ${i}`)),
+      more_before: false,
+      start_seq: 0,
+      end_seq: 4,
+    })
+    await session.jumpToMessage(1)
+    let resolveStaleAttach!: (v: unknown) => void
+    api.attach.mockReturnValueOnce(new Promise((resolve) => (resolveStaleAttach = resolve)))
+    const undo = vi.fn().mockResolvedValue({ text: '', images: [] })
+    Object.assign(api, { undo })
+    const jumping = session.jumpToLatest()
+    expect(session.jumping).toBe(true)
+    await session.undo('m3')
+    expect(session.jumping).toBe(false)
+    resolveStaleAttach(
+      snapshot([userMessage('stale', 'stale')], { more_before: false, start_seq: 0, total_messages: 999 }),
+    )
+    await jumping
+    expect(session.totalMessages).toBe(15)
+    expect(session.loadedStart).toBe(0)
+    expect(session.jumping).toBe(false)
+  })
+
+  it('records newerError and clears jumping when jumpToLatest fails', async () => {
+    const { api, session } = setup()
+    session.setWindowSize(4)
+    api.attach.mockResolvedValueOnce(
+      snapshot(
+        Array.from({ length: 4 }, (_, i) => userMessage(`m${6 + i}`, `msg ${6 + i}`)),
+        { more_before: true, start_seq: 6, total_messages: 10 },
+      ),
+    )
+    const messagesRange = vi.fn().mockResolvedValueOnce({
+      messages: Array.from({ length: 4 }, (_, i) => userMessage(`m${i}`, `msg ${i}`)),
+      more_before: false,
+      start_seq: 0,
+      end_seq: 4,
+    })
+    Object.assign(api, { messagesRange })
+    await session.attach(true)
+    await session.jumpToMessage(1)
+
+    api.attach.mockRejectedValueOnce(new Error('offline'))
+    await session.jumpToLatest()
+    expect(session.newerError).toBe('offline')
+    expect(session.jumping).toBe(false)
+    expect(session.hasNewer).toBe(true)
+  })
+
+  it('does not call api.attach when jumpToLatest is called while detached', async () => {
+    const { api, session } = setup()
+    session.setWindowSize(4)
+    api.attach.mockResolvedValueOnce(
+      snapshot(
+        Array.from({ length: 4 }, (_, i) => userMessage(`m${6 + i}`, `msg ${6 + i}`)),
+        { more_before: true, start_seq: 6, total_messages: 10 },
+      ),
+    )
+    const messagesRange = vi.fn().mockResolvedValueOnce({
+      messages: Array.from({ length: 4 }, (_, i) => userMessage(`m${i}`, `msg ${i}`)),
+      more_before: false,
+      start_seq: 0,
+      end_seq: 4,
+    })
+    Object.assign(api, { messagesRange })
+    await session.attach(true)
+    await session.jumpToMessage(1)
+    await session.detach()
+    expect(session.attachment).toBe('detached')
+    expect(session.hasNewer).toBe(true)
+    expect(api.attach).toHaveBeenCalledTimes(1)
+
+    await session.jumpToLatest()
+    expect(api.attach).toHaveBeenCalledTimes(1)
+    expect(session.jumping).toBe(false)
+    expect(session.hasNewer).toBe(true)
   })
 })

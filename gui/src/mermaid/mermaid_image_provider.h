@@ -61,6 +61,7 @@ public:
 	std::optional<CachedEntry> lookupCachedByUrl(const QString& url) const;
 	void requestRender(const QString& key);
 	void requestRenderByUrl(const QString& url);
+	void recordError(const QString& key, const QString& error);
 
 signals:
 	void diagramFailed(const QString& url, const QString& error);

@@ -20,6 +20,8 @@ namespace
 const QString UrlPrefix = u"image://mermaid/"_s;
 const QString DefaultFontFamily = u"sans-serif"_s;
 const QString DefaultFontMono = u"monospace"_s;
+const QString DefaultRenderError = u"Failed to render diagram"_s;
+const QString DefaultRasterError = u"Failed to rasterize Mermaid SVG"_s;
 
 QString keyFromUrlOrId(const QString& urlOrId)
 {
@@ -56,8 +58,9 @@ class MermaidImageResponse : public QQuickImageResponse
 	Q_OBJECT
 
 public:
-	MermaidImageResponse(QString key, QSize requestedSize, qreal dpr)
-		: m_key(std::move(key))
+	MermaidImageResponse(QPointer<MermaidService> service, QString key, QSize requestedSize, qreal dpr)
+		: m_service(std::move(service))
+		, m_key(std::move(key))
 		, m_requestedSize(requestedSize)
 		, m_dpr(dpr)
 	{
@@ -94,7 +97,7 @@ public:
 		m_image = std::move(image);
 		if(m_error.isEmpty() && m_image.isNull())
 		{
-			m_error = u"Failed to rasterize Mermaid SVG"_s;
+			m_error = DefaultRasterError;
 		}
 		emit finished();
 	}
@@ -108,14 +111,25 @@ public slots:
 		}
 		if(!ok)
 		{
-			deliver({}, error.isEmpty() ? u"Failed to render diagram"_s : error);
+			deliver({}, error.isEmpty() ? DefaultRenderError : error);
 			return;
 		}
-		QImage image = rasterizeMermaidSvg(svg, logicalSize, m_dpr, m_requestedSize);
+		QString rasterError;
+		QImage image = rasterizeMermaidSvg(svg, logicalSize, m_dpr, m_requestedSize, &rasterError);
+		if(image.isNull())
+		{
+			if(m_service)
+			{
+				m_service->recordError(m_key, rasterError);
+			}
+			deliver({}, rasterError);
+			return;
+		}
 		deliver(std::move(image), {});
 	}
 
 private:
+	QPointer<MermaidService> m_service;
 	QString m_key;
 	QSize m_requestedSize;
 	qreal m_dpr = 1.0;
@@ -167,6 +181,10 @@ QString MermaidService::urlFor(const QString& source, const QVariantMap& themeCo
 	{
 		std::lock_guard lock(m_mutex);
 		m_specs.insert(key, new DiagramSpec{source, theme}, 1);
+		if(!m_cache.contains(key))
+		{
+			m_errors.remove(key);
+		}
 	}
 	return UrlPrefix + key;
 }
@@ -216,6 +234,7 @@ void MermaidService::requestRender(const QString& key)
 	std::optional<DiagramSpec> specCopy;
 	std::optional<CachedEntry> cachedCopy;
 	bool missingSpec = false;
+	const QString missingSpecError = u"Unknown Mermaid diagram key"_s;
 
 	{
 		std::lock_guard lock(m_mutex);
@@ -235,6 +254,7 @@ void MermaidService::requestRender(const QString& key)
 		else
 		{
 			missingSpec = true;
+			m_errors.insert(key, new QString(missingSpecError), 1);
 		}
 	}
 
@@ -248,8 +268,9 @@ void MermaidService::requestRender(const QString& key)
 
 	if(missingSpec || !specCopy.has_value())
 	{
-		QMetaObject::invokeMethod(this, [this, key]() {
-			emit diagramFinished(key, false, {}, {}, u"Unknown Mermaid diagram key"_s);
+		QMetaObject::invokeMethod(this, [this, key, missingSpecError]() {
+			emit diagramFailed(UrlPrefix + key, missingSpecError);
+			emit diagramFinished(key, false, {}, {}, missingSpecError);
 		}, Qt::QueuedConnection);
 		return;
 	}
@@ -294,6 +315,17 @@ void MermaidService::completeRender(const QString& key, MermaidRenderResult resu
 	emit diagramFinished(key, result.ok, result.svg, result.logicalSize, result.error);
 }
 
+void MermaidService::recordError(const QString& key, const QString& error)
+{
+	{
+		std::lock_guard lock(m_mutex);
+		m_errors.insert(key, new QString(error), 1);
+	}
+	QMetaObject::invokeMethod(this, [this, key, error]() {
+		emit diagramFailed(UrlPrefix + key, error);
+	}, Qt::QueuedConnection);
+}
+
 MermaidImageProvider::MermaidImageProvider(MermaidService* service)
 	: QQuickAsyncImageProvider()
 	, m_service(service)
@@ -305,7 +337,7 @@ MermaidImageProvider::~MermaidImageProvider() = default;
 
 QQuickImageResponse* MermaidImageProvider::requestImageResponse(const QString& id, const QSize& requestedSize)
 {
-	auto* response = new MermaidImageResponse(id, requestedSize, m_devicePixelRatio);
+	auto* response = new MermaidImageResponse(m_service, id, requestedSize, m_devicePixelRatio);
 	if(!m_service)
 	{
 		QMetaObject::invokeMethod(response, [response]() {
@@ -316,12 +348,22 @@ QQuickImageResponse* MermaidImageProvider::requestImageResponse(const QString& i
 
 	if(const std::optional<MermaidService::CachedEntry> cached = m_service->lookupCached(id))
 	{
-		QImage image = cached->ok
-			? rasterizeMermaidSvg(cached->svg, cached->logicalSize, m_devicePixelRatio, requestedSize)
-			: QImage{};
-		const QString error = cached->ok
-			? QString{}
-			: (cached->error.isEmpty() ? u"Failed to render diagram"_s : cached->error);
+		QImage image;
+		QString error;
+		if(cached->ok)
+		{
+			QString rasterError;
+			image = rasterizeMermaidSvg(cached->svg, cached->logicalSize, m_devicePixelRatio, requestedSize, &rasterError);
+			if(image.isNull())
+			{
+				error = rasterError;
+				m_service->recordError(id, error);
+			}
+		}
+		else
+		{
+			error = cached->error.isEmpty() ? DefaultRenderError : cached->error;
+		}
 		QMetaObject::invokeMethod(response, [response, img = std::move(image), error]() mutable {
 			response->deliver(std::move(img), error);
 		}, Qt::QueuedConnection);

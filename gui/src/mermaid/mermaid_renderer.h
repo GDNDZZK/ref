@@ -52,7 +52,7 @@ QByteArray postProcessSvg(const QString& rawSvg, const MermaidTheme& theme);
 
 // Rasterizes a post-processed SVG to an ARGB32 premultiplied image at `dpr`,
 // bounded by MaxRasterDim on each edge.
-QImage rasterizeMermaidSvg(const QByteArray& svg, const QSizeF& logicalSize, qreal dpr, const QSize& requestedSize);
+QImage rasterizeMermaidSvg(const QByteArray& svg, const QSizeF& logicalSize, qreal dpr, const QSize& requestedSize, QString* errorOut = nullptr);
 
 // Parsed SVG document backed by QSvgRenderer for viewport-resolution vector painting.
 class MermaidSvgDocument

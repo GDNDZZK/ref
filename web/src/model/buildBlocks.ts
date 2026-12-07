@@ -7,7 +7,7 @@
 //   compaction message    -> one compaction block
 //   every other message   -> ends with a meta block
 
-import type { Message, PermissionRequest, QuestionRequest } from '../proto/generated'
+import type { Message, ModelRef, PermissionRequest, QuestionRequest } from '../proto/generated'
 import { isFinalToolState } from './blocks.ts'
 import type {
   Block,
@@ -87,6 +87,11 @@ function compactionBlock(message: Message, context: BuildContext): CompactionBlo
   }
 }
 
+function formatModelRef(ref: ModelRef): string {
+  if (!ref.model) return ''
+  return ref.provider ? `${ref.provider}/${ref.model}` : ref.model
+}
+
 function metaBlock(message: Message, context: BuildContext, open: boolean): MetaBlock {
   const { usage } = message
   return {
@@ -100,7 +105,7 @@ function metaBlock(message: Message, context: BuildContext, open: boolean): Meta
     time: message.time,
     timeEnd: message.time_end,
     agent: message.agent,
-    model: message.model?.model ?? null,
+    model: (message.model && formatModelRef(message.model)) || null,
     variant: message.model?.variant ?? null,
     tokensIn: usage ? usage.input + usage.cache_read + usage.cache_write : 0,
     tokensOut: usage?.output ?? 0,

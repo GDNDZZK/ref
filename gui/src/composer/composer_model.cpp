@@ -458,7 +458,9 @@ int ComposerModel::agentIndex() const
 QString ComposerModel::modelName() const
 {
 	const proto::ModelInfo* model = modelInfo();
-	return model ? model->name : m_controller.info().model.model;
+	const proto::ModelRef& ref = m_controller.info().model;
+	const QString base = model ? model->name : ref.model;
+	return (!ref.provider.isEmpty() && !base.isEmpty()) ? ref.provider + u'/' + base : base;
 }
 
 QString ComposerModel::modelDescription() const

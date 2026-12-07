@@ -57,6 +57,7 @@ private slots:
 	void ignoresUnknownMessages();
 	void replacingAMessageKeepsRowIdentity();
 	void everyMessageEndsWithAMetaLine();
+	void formatsMetaModelIdWithOptionalProvider();
 	void marksMessagesBeforeTheLastCompaction();
 	void keepsTheTailErrorLast();
 	void hidesTheTailErrorTheLastMessageShows();
@@ -469,7 +470,7 @@ void TestConversationModel::everyMessageEndsWithAMetaLine()
 	QVERIFY(model.index(userMeta).data(ConversationModel::HumanRole).toBool());
 	QVERIFY(!model.index(replyMeta).data(ConversationModel::HumanRole).toBool());
 	QCOMPARE(model.index(replyMeta).data(ConversationModel::AgentRole).toString(), u"build"_s);
-	QCOMPARE(model.index(replyMeta).data(ConversationModel::ModelIdRole).toString(), u"m1"_s);
+	QCOMPARE(model.index(replyMeta).data(ConversationModel::ModelIdRole).toString(), u"p/m1"_s);
 	QCOMPARE(model.index(replyMeta).data(ConversationModel::VariantRole).toString(), u"high"_s);
 	QCOMPARE(model.index(replyMeta).data(ConversationModel::TokensInRole).toULongLong(), 111ULL);
 	QCOMPARE(model.index(replyMeta).data(ConversationModel::TokensOutRole).toULongLong(), 5ULL);
@@ -485,6 +486,29 @@ void TestConversationModel::everyMessageEndsWithAMetaLine()
 	QVERIFY(model.index(stoppedMeta).data(ConversationModel::InterruptedRole).toBool());
 	QVERIFY(!model.index(stoppedMeta).data(ConversationModel::ErroredRole).toBool());
 	QCOMPARE(rowOfKind(model, u"error"_s), -1);
+}
+
+void TestConversationModel::formatsMetaModelIdWithOptionalProvider()
+{
+	ConversationModel model;
+	QAbstractItemModelTester tester(&model, QAbstractItemModelTester::FailureReportingMode::QtTest);
+
+	auto replyWithModel = [](const QString& id, const QString& provider, const QString& modelId) {
+		refgui::proto::Message reply = assistant(id, {text(u"ok"_s)});
+		reply.model = refgui::proto::ModelRef{.provider = provider, .model = modelId};
+		return reply;
+	};
+
+	model.setMessage(replyWithModel(u"a1"_s, {}, u"local-m"_s));
+	model.setMessage(replyWithModel(u"a2"_s, u"openrouter"_s, u"anthropic/claude-sonnet-4"_s));
+	model.setMessage(replyWithModel(u"a3"_s, u"p"_s, {}));
+
+	const int meta0 = rowOfKind(model, kindName(Block::Kind::Meta), 0);
+	const int meta1 = rowOfKind(model, kindName(Block::Kind::Meta), 1);
+	const int meta2 = rowOfKind(model, kindName(Block::Kind::Meta), 2);
+	QCOMPARE(model.index(meta0).data(ConversationModel::ModelIdRole).toString(), u"local-m"_s);
+	QCOMPARE(model.index(meta1).data(ConversationModel::ModelIdRole).toString(), u"openrouter/anthropic/claude-sonnet-4"_s);
+	QCOMPARE(model.index(meta2).data(ConversationModel::ModelIdRole).toString(), QString());
 }
 
 void TestConversationModel::marksMessagesBeforeTheLastCompaction()
