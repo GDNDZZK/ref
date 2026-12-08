@@ -856,6 +856,20 @@ Item {
 					return
 				if (root.confirmCloseShown || root.activeSession.answerKeysActive || root.activeSession.question.editing)
 					return
+				if (root.activeSession.answerKey(event.key, event.text, event.modifiers, event.isAutoRepeat)) {
+					event.accepted = true
+					return
+				}
+				const plainEsc = event.key === Qt.Key_Escape
+					&& (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier | Qt.ShiftModifier)) === 0
+				if (plainEsc && root.activeSession.lastToolDelayed) {
+					if (!event.isAutoRepeat) {
+						root.activeSession.cancelDelayedTool()
+						Workspace.showToast(ToastLevel.info, qsTr("Cancelled the delayed tool call"))
+					}
+					event.accepted = true
+					return
+				}
 				if ((event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) !== 0)
 					return
 				const isEnter = event.key === Qt.Key_Return || event.key === Qt.Key_Enter

@@ -229,13 +229,138 @@ describe('keys in split view', () => {
     workspaceStub.focusedId = 'ses_2'
     const host = mountKeys()
     await vi.advanceTimersByTimeAsync(PERMISSION_GUARD_MS * 2)
-    press('a')
-    press('Enter')
+    press('Enter', document.body, { ctrlKey: true })
+    press('Escape')
     expect(permissionReply).not.toHaveBeenCalled()
     workspaceStub.focusedId = 'ses_1'
-    await vi.advanceTimersByTimeAsync(PERMISSION_GUARD_MS)
-    press('a')
+    await flushPromises()
+    press('Enter', document.body, { ctrlKey: true })
     expect(permissionReply).toHaveBeenCalledWith('ses_1', 'p1', true, false)
+    host.unmount()
+  })
+})
+
+describe('keys for a pending permission', () => {
+  async function askPermission(id = 'ses_1') {
+    workspaceStub.focusedId = id
+    const permissionReply = vi.fn().mockResolvedValue(undefined)
+    const request = {
+      session_id: id,
+      message_id: 'a1',
+      call_id: 'p1',
+      tool: 'bash',
+      purpose: '',
+      input: {},
+      time: 1,
+    }
+    const api = {
+      attach: vi
+        .fn()
+        .mockResolvedValue(snapshot([userMessage('u1', 'hi')], { pending_permissions: [request] })),
+      permissionReply,
+    }
+    const session = chatSessionWith(api, id)
+    await session.attach(true)
+    sessions.set(id, session)
+    const host = mountKeys()
+    await flushPromises()
+    return { permissionReply, session, host }
+  }
+
+  it('answers immediately without waiting 350ms on Ctrl/Cmd+Enter, Ctrl/Cmd+Shift+Enter, and Esc', async () => {
+    const cases: [KeyboardEventInit, [boolean, boolean]][] = [
+      [{ ctrlKey: true }, [true, false]],
+      [{ metaKey: true }, [true, false]],
+      [{ ctrlKey: true, shiftKey: true }, [true, true]],
+      [{ metaKey: true, shiftKey: true }, [true, true]],
+    ]
+    for (const [init, expected] of cases) {
+      const { permissionReply, host } = await askPermission()
+      const event = press('Enter', document.body, init)
+      expect(event.defaultPrevented).toBe(true)
+      expect(permissionReply).toHaveBeenCalledWith('ses_1', 'p1', ...expected)
+      host.unmount()
+    }
+
+    const { permissionReply, host } = await askPermission()
+    const escEvent = press('Escape')
+    expect(escEvent.defaultPrevented).toBe(true)
+    expect(permissionReply).toHaveBeenCalledWith('ses_1', 'p1', false, false)
+    host.unmount()
+  })
+
+  it('lets a/s/d, plain Enter, and IME composing keys pass through without preventDefault', async () => {
+    const { permissionReply, host } = await askPermission()
+    expect(press('a').defaultPrevented).toBe(false)
+    expect(press('s').defaultPrevented).toBe(false)
+    expect(press('d').defaultPrevented).toBe(false)
+    expect(press('x').defaultPrevented).toBe(false)
+    expect(press('Enter').defaultPrevented).toBe(false)
+    expect(press('Enter', document.body, { ctrlKey: true, isComposing: true }).defaultPrevented).toBe(false)
+    expect(press('Escape', document.body, { keyCode: 229 }).defaultPrevented).toBe(false)
+    expect(permissionReply).not.toHaveBeenCalled()
+    host.unmount()
+  })
+
+  it('defers Esc to the composer when a completion listbox or shell mode is active', async () => {
+    const composer = document.createElement('div')
+    composer.className = 'composer'
+    const listbox = document.createElement('div')
+    listbox.setAttribute('role', 'listbox')
+    const textarea = document.createElement('textarea')
+    composer.append(listbox, textarea)
+    document.body.append(composer)
+
+    const first = await askPermission()
+    expect(press('Escape', textarea).defaultPrevented).toBe(false)
+    expect(first.permissionReply).not.toHaveBeenCalled()
+    listbox.remove()
+    composer.setAttribute('data-shell-mode', 'true')
+    expect(press('Escape', textarea).defaultPrevented).toBe(false)
+    expect(first.permissionReply).not.toHaveBeenCalled()
+    composer.removeAttribute('data-shell-mode')
+    expect(press('Escape', textarea).defaultPrevented).toBe(true)
+    expect(first.permissionReply).toHaveBeenCalledWith('ses_1', 'p1', false, false)
+    composer.remove()
+    first.host.unmount()
+  })
+})
+
+describe('keys for a delayed tool', () => {
+  it('triggers session.runDelayedTool(callId) on Ctrl+Enter and stops on Esc outside composer', async () => {
+    workspaceStub.focusedId = 'ses_1'
+    const runToolNow = vi.fn().mockResolvedValue(true)
+    const abort = vi.fn().mockResolvedValue(undefined)
+    const api = {
+      attach: vi
+        .fn()
+        .mockResolvedValue(
+          snapshot([userMessage('u1', 'hi'), assistantMessage('a1', [toolPart('c_del', 'delayed')])]),
+        ),
+      runToolNow,
+      abort,
+    }
+    const session = chatSessionWith(api, 'ses_1')
+    await session.attach(true)
+    sessions.set('ses_1', session)
+    const host = mountKeys()
+    await flushPromises()
+
+    const runEvent = press('Enter', document.body, { ctrlKey: true })
+    expect(runEvent.defaultPrevented).toBe(true)
+    expect(runToolNow).toHaveBeenCalledWith('ses_1', 'c_del')
+
+    const composer = document.createElement('div')
+    composer.className = 'composer'
+    const textarea = document.createElement('textarea')
+    composer.append(textarea)
+    document.body.append(composer)
+    expect(press('Escape', textarea).defaultPrevented).toBe(false)
+    expect(abort).not.toHaveBeenCalled()
+
+    expect(press('Escape', document.body).defaultPrevented).toBe(true)
+    expect(abort).toHaveBeenCalledTimes(1)
+    composer.remove()
     host.unmount()
   })
 })

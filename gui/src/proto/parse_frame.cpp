@@ -345,6 +345,13 @@ Parsed<RetryNowResult> parseRetryNowResult(const QJsonObject& result)
 	});
 }
 
+Parsed<RunToolNowResult> parseRunToolNowResult(const QJsonObject& result)
+{
+	return json::guarded([&] {
+		return RunToolNowResult{.ran = json::resultFields(result).booleanOr("ran"_L1, false)};
+	});
+}
+
 Parsed<QList<StashGroup>> parseGroupsResult(const QJsonObject& result)
 {
 	return json::guarded([&] {

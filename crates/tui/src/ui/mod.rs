@@ -59,6 +59,10 @@ pub enum Hit {
     Unqueue { key: u64 },
     /// Immediately end retry backoff wait and trigger the next attempt.
     RetryNow,
+    /// Immediately end the pre-execution delay of a delayed tool call and run it now.
+    RunToolNow { call_id: String },
+    /// Cancel a delayed tool call before it starts running.
+    CancelDelayedTool,
 }
 
 impl Hit {
@@ -70,6 +74,8 @@ impl Hit {
                 | Hit::Undo { .. }
                 | Hit::Unqueue { .. }
                 | Hit::RetryNow
+                | Hit::RunToolNow { .. }
+                | Hit::CancelDelayedTool
         )
     }
 }

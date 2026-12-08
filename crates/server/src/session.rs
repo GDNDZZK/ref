@@ -39,6 +39,12 @@ pub struct PendingQuestion {
     pub tx: Option<oneshot::Sender<crate::question::Reply>>,
 }
 
+/// A delayed tool call waiting out its pre-execution timer (can be woken early to run now).
+pub struct PendingDelay {
+    pub call_id: String,
+    pub tx: oneshot::Sender<()>,
+}
+
 pub struct SessionState {
     pub info: SessionInfo,
     pub messages: Vec<Message>,
@@ -47,6 +53,7 @@ pub struct SessionState {
     pub run: Option<RunHandle>,
     pub perms: Vec<PendingPerm>,
     pub questions: Vec<PendingQuestion>,
+    pub pending_delay: Option<PendingDelay>,
     /// Tools allowed for the rest of the session ("always").
     pub always: HashSet<String>,
     pub cfg: Arc<Config>,
@@ -106,6 +113,7 @@ impl Session {
                 run: None,
                 perms: Vec::new(),
                 questions: Vec::new(),
+                pending_delay: None,
                 always: HashSet::new(),
                 cfg,
                 system: None,

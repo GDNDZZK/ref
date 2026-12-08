@@ -131,6 +131,7 @@ class TestToolBlock : public QObject
 private slots:
 	void initTestCase();
 	void expandsAndCollapsesToolCard();
+	void delayedToolBlockShowsDelayButtonsAndEmitsRunNowAndCancel();
 	void shrinkingContentKeepsExactPagePaddingFooter();
 	void wheelAccumulatesAndBoostsSpeed();
 	void wheelReversalTurnsAroundAtOnce();
@@ -1414,6 +1415,94 @@ void TestToolBlock::loadOlderDoesNotChainWithoutUserScroll()
 	QCoreApplication::sendEvent(&window, &upAgain);
 	QTRY_COMPARE(olderSpy.count(), 2);
 	view->setProperty("session", QVariant::fromValue<QObject*>(nullptr));
+	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
+}
+
+void TestToolBlock::delayedToolBlockShowsDelayButtonsAndEmitsRunNowAndCancel()
+{
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+
+	ConversationModel model;
+	model.reset({
+		refgui::test::user(u"u1"_s, u"Run sleep"_s),
+		refgui::test::assistant(u"a1"_s, {refgui::test::tool(u"bash"_s, u"Sleep briefly"_s, ToolState::Delayed)}, false),
+	});
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/ChatView.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	window.show();
+	QVERIFY(QTest::qWaitForWindowExposed(&window));
+	window.requestActivate();
+	QTRY_VERIFY(window.isActive());
+
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* view = qobject_cast<QQuickItem*>(created.get());
+	QVERIFY(view);
+	view->setParentItem(window.contentItem());
+	view->setWidth(WindowWidth);
+	view->setHeight(WindowHeight);
+	view->setProperty("model", QVariant::fromValue<QObject*>(&model));
+
+	int toolRow = -1;
+	for(int row = 0; row < model.rowCount(); ++row)
+	{
+		if(model.index(row).data(ConversationModel::KindRole).toString() == u"tool"_s)
+		{
+			toolRow = row;
+			break;
+		}
+	}
+	QVERIFY(toolRow >= 0);
+
+	QQuickItem* toolBlock = nullptr;
+	QTRY_VERIFY([&] {
+		QMetaObject::invokeMethod(view, "itemAtIndex", Q_RETURN_ARG(QQuickItem*, toolBlock), Q_ARG(int, toolRow));
+		return toolBlock != nullptr;
+	}());
+	QVERIFY(!toolBlock->property("open").toBool()); // delaySection opens without expanding ToolBody
+
+	const auto findByName = [](QQuickItem* root, const QString& name) -> QQuickItem* {
+		const std::function<QQuickItem*(QQuickItem*)> walk = [&](QQuickItem* item) -> QQuickItem* {
+			if(!item)
+				return nullptr;
+			if(item->objectName() == name)
+				return item;
+			for(QQuickItem* child : item->childItems())
+			{
+				if(QQuickItem* found = walk(child))
+					return found;
+			}
+			return nullptr;
+		};
+		return walk(root);
+	};
+	QQuickItem* runNowBtn = nullptr;
+	QQuickItem* cancelBtn = nullptr;
+	QTRY_VERIFY([&] {
+		runNowBtn = findByName(toolBlock, u"toolDelayRunNowButton"_s);
+		cancelBtn = findByName(toolBlock, u"toolDelayCancelButton"_s);
+		return runNowBtn != nullptr && cancelBtn != nullptr && runNowBtn->isVisible() && cancelBtn->isVisible();
+	}());
+
+	QSignalSpy runNowSpy(view, SIGNAL(runNowRequested(QString)));
+	QSignalSpy cancelSpy(view, SIGNAL(cancelRequested()));
+	const QPoint runNowPt = runNowBtn->mapToScene(QPointF(runNowBtn->width() / 2.0, runNowBtn->height() / 2.0)).toPoint();
+	QTest::mouseClick(&window, Qt::LeftButton, Qt::NoModifier, runNowPt);
+	QTRY_COMPARE(runNowSpy.size(), 1);
+	QCOMPARE(runNowSpy.first().first().toString(), u"call-bash"_s);
+
+	const QPoint cancelPt = cancelBtn->mapToScene(QPointF(cancelBtn->width() / 2.0, cancelBtn->height() / 2.0)).toPoint();
+	QTest::mouseClick(&window, Qt::LeftButton, Qt::NoModifier, cancelPt);
+	QTRY_COMPARE(cancelSpy.size(), 1);
+
+	model.setPart(u"a1"_s, 0, refgui::test::tool(u"bash"_s, u"Sleep briefly"_s, ToolState::Done, u"ok"_s));
+	QTRY_VERIFY(!runNowBtn->isVisible());
+	QTRY_VERIFY(!cancelBtn->isVisible());
 	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
 }
 

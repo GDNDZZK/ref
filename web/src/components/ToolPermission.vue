@@ -27,11 +27,42 @@ watch(
 const command = computed(() => stringArg(shown.value?.input, 'command'))
 const path = computed(() => stringArg(shown.value?.input, 'path'))
 const preview = computed(() => shown.value?.preview ?? undefined)
-const CHOICES = [
-  { tone: 'success', icon: 'check-16', label: 'tool.allow', key: 'a', allow: true, always: false },
-  { tone: 'accent', icon: 'check-all-16', label: 'tool.allowSession', key: 's', allow: true, always: true },
-  { tone: 'danger', icon: 'close-16', label: 'tool.deny', key: 'd', allow: false, always: false },
-] as const
+function isMacPlatform(): boolean {
+  return (
+    typeof navigator !== 'undefined' &&
+    /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '')
+  )
+}
+
+const choices = computed(() => {
+  const mac = isMacPlatform()
+  return [
+    {
+      tone: 'success',
+      icon: 'check-16',
+      label: 'tool.allow',
+      key: mac ? '⌘↵' : 'Ctrl+↵',
+      allow: true,
+      always: false,
+    },
+    {
+      tone: 'accent',
+      icon: 'check-all-16',
+      label: 'tool.allowSession',
+      key: mac ? '⌘⇧↵' : 'Ctrl+⇧↵',
+      allow: true,
+      always: true,
+    },
+    {
+      tone: 'danger',
+      icon: 'close-16',
+      label: 'tool.deny',
+      key: 'Esc',
+      allow: false,
+      always: false,
+    },
+  ] as const
+})
 </script>
 
 <template>
@@ -50,8 +81,8 @@ const CHOICES = [
         </ToolSection>
         <div class="choices">
           <button
-            v-for="choice in CHOICES"
-            :key="choice.key"
+            v-for="choice in choices"
+            :key="choice.label"
             type="button"
             class="choice"
             :class="choice.tone"
@@ -150,13 +181,15 @@ const CHOICES = [
 kbd {
   display: grid;
   place-items: center;
-  width: 18px;
+  min-width: 18px;
+  width: auto;
   height: 18px;
+  padding: 0 5px;
   border-radius: 4px;
   box-shadow: inset 0 0 0 1px var(--tone-text);
   font: 11px var(--font-mono);
+  white-space: nowrap;
 }
-
 .more {
   margin-left: auto;
   color: var(--text-muted);

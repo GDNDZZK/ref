@@ -148,8 +148,8 @@ impl PermissionView {
             return;
         }
         let inner_right = inner.x + inner.width;
-        const PERM_FULL_BTNS_MIN_W: u16 = 45;
-        const PERM_SHORT_BTNS_MIN_W: u16 = 31;
+        const PERM_FULL_BTNS_MIN_W: u16 = 58;
+        const PERM_SHORT_BTNS_MIN_W: u16 = 35;
         let (btns, gap): (
             [(&str, &str, PermissionAction, ratatui::style::Color); 3],
             u16,
@@ -157,41 +157,46 @@ impl PermissionView {
             (
                 [
                     (
-                        " a ",
+                        " ^↵/^Y ",
                         " Allow once ",
                         PermissionAction::AllowOnce,
                         theme::SUCCESS,
                     ),
                     (
-                        " s ",
+                        " ^⇧↵/^S ",
                         " Always allow ",
                         PermissionAction::AllowAlways,
                         theme::INFO,
                     ),
-                    (" d ", " Deny ", PermissionAction::Deny, theme::ERROR),
+                    (" esc ", " Deny ", PermissionAction::Deny, theme::ERROR),
                 ],
                 2,
             )
         } else if inner.width >= PERM_SHORT_BTNS_MIN_W {
             (
                 [
-                    (" a ", " Once ", PermissionAction::AllowOnce, theme::SUCCESS),
                     (
-                        " s ",
+                        " ^Y ",
+                        " Once ",
+                        PermissionAction::AllowOnce,
+                        theme::SUCCESS,
+                    ),
+                    (
+                        " ^S ",
                         " Always ",
                         PermissionAction::AllowAlways,
                         theme::INFO,
                     ),
-                    (" d ", " Deny ", PermissionAction::Deny, theme::ERROR),
+                    (" esc ", " Deny ", PermissionAction::Deny, theme::ERROR),
                 ],
                 1,
             )
         } else {
             (
                 [
-                    (" a ", "", PermissionAction::AllowOnce, theme::SUCCESS),
-                    (" s ", "", PermissionAction::AllowAlways, theme::INFO),
-                    (" d ", "", PermissionAction::Deny, theme::ERROR),
+                    (" ^Y ", "", PermissionAction::AllowOnce, theme::SUCCESS),
+                    (" ^S ", "", PermissionAction::AllowAlways, theme::INFO),
+                    (" esc ", "", PermissionAction::Deny, theme::ERROR),
                 ],
                 1,
             )

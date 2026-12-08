@@ -468,7 +468,7 @@ defineExpose({ focus: () => input.value?.focus() })
 </script>
 
 <template>
-  <div class="composer">
+  <div class="composer" :data-shell-mode="draft.shell || undefined">
     <QueueStrip
       :messages="session.queued"
       :removing="composer.removingQueued"

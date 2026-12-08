@@ -4,8 +4,8 @@
 use crate::convert::{parse_tool_input, partial_purpose, to_chat};
 use crate::hub::Hub;
 use crate::session::{
-    PendingPerm, PermReply, REMINDER_PREFIX, RunHandle, Session, SessionState, cancel_unfinished,
-    new_message, user_message,
+    PendingDelay, PendingPerm, PermReply, REMINDER_PREFIX, RunHandle, Session, SessionState,
+    cancel_unfinished, new_message, user_message,
 };
 use crate::toolset::{self, Entry, Kind};
 use crate::util::lock;
@@ -18,7 +18,7 @@ use ref_proto::{
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) const CANCELLED_OUTPUT: &str = "Cancelled by user.";
@@ -211,6 +211,25 @@ pub fn retry_now(s: &Session) -> bool {
     r.retry_now.notify_one();
     true
 }
+
+/// Immediately end the pre-execution delay of a delayed tool call and run it now.
+pub fn run_tool_now(s: &Session, call_id: Option<&str>) -> bool {
+    let mut st = s.lock();
+    if st.run.as_ref().is_none_or(|r| r.cancel.is_cancelled()) {
+        return false;
+    }
+    let matches = st
+        .pending_delay
+        .as_ref()
+        .is_some_and(|p| call_id.is_none_or(|id| p.call_id == id));
+    if !matches {
+        return false;
+    }
+    st.pending_delay
+        .take()
+        .is_some_and(|p| p.tx.send(()).is_ok())
+}
+
 /// Abort the current run (Esc). Pending permissions resolve as denied.
 pub fn abort(hub: &Arc<Hub>, s: &Arc<Session>, by_user: bool) {
     let mut st = s.lock();
@@ -220,6 +239,7 @@ pub fn abort(hub: &Arc<Hub>, s: &Arc<Session>, by_user: bool) {
     if by_user {
         st.user_aborted = true;
     }
+    st.pending_delay = None;
     let perms: Vec<PendingPerm> = std::mem::take(&mut st.perms);
     for mut p in perms {
         if let Some(tx) = p.tx.take() {
@@ -361,6 +381,7 @@ fn finish_run(hub: &Arc<Hub>, s: &Arc<Session>, id: u64, completed: bool) {
             );
         }
         crate::question::clear(hub, s, &mut st);
+        st.pending_delay = None;
         st.pending_compact = None;
         if std::mem::take(&mut st.notice_pending) {
             // Aborted / failed before the notice was delivered: allow it again later.
@@ -1439,12 +1460,56 @@ impl CallCtx<'_> {
             return true;
         }
         let d = Duration::from_secs_f64(delay.min(MAX_TOOL_DELAY_SECS));
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut st = self.s.lock();
+            st.pending_delay = Some(PendingDelay {
+                call_id: self.call.call_id.clone(),
+                tx,
+            });
+        }
+        struct DelayGuard<'a> {
+            s: &'a Session,
+            call_id: &'a str,
+        }
+        impl Drop for DelayGuard<'_> {
+            fn drop(&mut self) {
+                let mut st = self.s.lock();
+                if st
+                    .pending_delay
+                    .as_ref()
+                    .is_some_and(|p| p.call_id == self.call_id)
+                {
+                    st.pending_delay = None;
+                }
+            }
+        }
+        let _guard = DelayGuard {
+            s: self.s,
+            call_id: &self.call.call_id,
+        };
         self.set_state(ToolState::Delayed, Some(now_ms() + d.as_millis() as i64));
         tokio::select! {
-            _ = tokio::time::sleep(d) => true,
+            biased;
             _ = self.cancel.cancelled() => {
                 self.finish_cancelled();
                 false
+            }
+            _ = tokio::time::sleep(d) => {
+                if self.cancel.is_cancelled() {
+                    self.finish_cancelled();
+                    false
+                } else {
+                    true
+                }
+            }
+            res = rx => {
+                if self.cancel.is_cancelled() || res.is_err() {
+                    self.finish_cancelled();
+                    false
+                } else {
+                    true
+                }
             }
         }
     }

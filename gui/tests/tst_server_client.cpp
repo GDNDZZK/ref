@@ -334,6 +334,31 @@ private slots:
 		QCOMPARE(result->sessions.size(), 1);
 		QCOMPARE(result->sessions.first().id, u"ses_h"_s);
 	}
+
+	void runToolNowSendsRequestAndParsesResult()
+	{
+		FakeBackend backend;
+		backend.onRequest = [&](const QJsonObject& request) {
+			QCOMPARE(request.value(u"op"_s).toString(), u"run_tool_now"_s);
+			QCOMPARE(request.value(u"session_id"_s).toString(), u"ses_1"_s);
+			const bool hasCallId = request.contains(u"call_id"_s);
+			if(hasCallId)
+			{
+				QCOMPARE(request.value(u"call_id"_s).toString(), u"call_9"_s);
+			}
+			backend.respond(request, {{u"ran"_s, hasCallId}});
+		};
+		ServerClient client;
+		QVERIFY(open(client, backend));
+
+		const auto withCallId = await(client.runToolNow(u"ses_1"_s, u"call_9"_s)).value();
+		QVERIFY(withCallId);
+		QVERIFY(withCallId->ran);
+
+		const auto withoutCallId = await(client.runToolNow(u"ses_1"_s)).value();
+		QVERIFY(withoutCallId);
+		QVERIFY(!withoutCallId->ran);
+	}
 };
 QTEST_GUILESS_MAIN(TestServerClient)
 #include "tst_server_client.moc"

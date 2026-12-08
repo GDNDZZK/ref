@@ -470,6 +470,13 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             let s = live(hub, &session_id)?;
             Ok(json!({ "retried": crate::engine::retry_now(&s) }))
         }
+        Request::RunToolNow {
+            session_id,
+            call_id,
+        } => {
+            let s = live(hub, &session_id)?;
+            Ok(json!({ "ran": crate::engine::run_tool_now(&s, call_id.as_deref()) }))
+        }
         Request::ListGroups => crate::stash::list_groups(hub).await,
         Request::StashAll { name } => crate::stash::stash_all(hub, name).await,
         Request::CreateGroup {

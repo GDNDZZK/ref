@@ -198,6 +198,8 @@ pub enum Pending {
     },
     /// `RetryNow` response.
     RetryNow,
+    /// `RunToolNow` response.
+    RunToolNow,
     /// Stash group list / mutation response carrying `{ groups }`.
     Groups {
         ok: Option<String>,
@@ -1744,6 +1746,13 @@ impl App {
                     self.toasts.info("Retrying now…");
                 } else {
                     self.toasts.warn("Session is not waiting to retry");
+                }
+            }
+            Pending::RunToolNow => {
+                if flag_of(&result, "ran") {
+                    self.toasts.info("Running tool now…");
+                } else {
+                    self.toasts.warn("Tool is not delayed");
                 }
             }
             Pending::Groups { ok } => self.on_groups_response(&result, ok),
@@ -4427,6 +4436,16 @@ impl App {
                 session_id: sid.to_string(),
             },
             Pending::RetryNow,
+        );
+    }
+
+    pub fn run_tool_now(&mut self, sid: &str, call_id: Option<String>) {
+        self.req(
+            Request::RunToolNow {
+                session_id: sid.to_string(),
+                call_id,
+            },
+            Pending::RunToolNow,
         );
     }
 

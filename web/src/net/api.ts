@@ -334,6 +334,13 @@ export class RefApi {
     return this.call({ op: 'retry_now', session_id: sessionId }, 'retried')
   }
 
+  async runToolNow(sessionId: string, callId?: string): Promise<boolean> {
+    return this.call(
+      { op: 'run_tool_now', session_id: sessionId, ...(callId ? { call_id: callId } : {}) },
+      'ran',
+    )
+  }
+
   async permissionReply(sessionId: string, callId: string, allow: boolean, always: boolean): Promise<void> {
     await this.connection.request({
       op: 'permission_reply',

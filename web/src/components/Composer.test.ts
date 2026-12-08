@@ -191,10 +191,12 @@ describe('Composer', () => {
     const { wrapper, api } = setup()
     await press(wrapper, '!')
     expect(wrapper.get('.box').classes()).toContain('shell')
+    expect(wrapper.get('.composer').attributes('data-shell-mode')).toBe('true')
     await type(wrapper, 'ls')
     await press(wrapper, 'Enter')
     expect(api.shell).toHaveBeenCalledWith('s1', 'ls')
     expect(wrapper.get('.box').classes()).not.toContain('shell')
+    expect(wrapper.get('.composer').attributes('data-shell-mode')).toBeUndefined()
   })
 
   it('leaves shell mode with Backspace on the empty box and with Esc', async () => {

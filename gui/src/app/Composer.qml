@@ -521,6 +521,10 @@ Item {
 						return
 					}
 					input.preSnapCursor = -1
+					if (event.key === Qt.Key_Escape && (popup.open || composer.model.shellMode)) {
+						handleEscape(event)
+						return
+					}
 					composer.keyOffered(event)
 					if (event.accepted)
 						return

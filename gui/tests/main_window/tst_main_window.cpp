@@ -583,6 +583,10 @@ private:
 			                         {u"start_seq"_s, startIdx},
 			                         {u"end_seq"_s, beforeIdx}});
 		}
+		else if(op == u"run_tool_now"_s)
+		{
+			m_fake.respond(request, {{u"ran"_s, true}});
+		}
 		else
 		{
 			m_fake.respond(request, {});
@@ -799,6 +803,7 @@ private slots:
 	void sessionRowSplitClickTogglesTileFocusUnlessZoomed();
 	void lightboxRendersMermaidSvgWithViewportVectorRedraw();
 	void sidebarHistoryTouchpadActivatesScrollBarAndRefreshKeepsScrollPosition();
+	void delayedToolButtonsAndComposerEscPriorityWorkCleanly();
 	void cleanupTestCase();
 };
 
@@ -5889,6 +5894,81 @@ void TestMainWindow::sidebarHistoryTouchpadActivatesScrollBarAndRefreshKeepsScro
 	QVERIFY(qAbs(historyList->property("contentY").toReal() - yBeforeRefresh) < 1.0);
 
 	QVERIFY2(warningSpy.isEmpty(), "Sidebar history touchpad scroll and refresh emitted QML warnings");
+}
+
+void TestMainWindow::delayedToolButtonsAndComposerEscPriorityWorkCleanly()
+{
+	MainFixture f;
+	const QJsonObject delayedPart{{u"type"_s, u"tool"_s},
+	                              {u"call_id"_s, u"call_delay_mw"_s},
+	                              {u"name"_s, u"bash"_s},
+	                              {u"input"_s, QJsonObject{{u"command"_s, u"sleep 5"_s}}},
+	                              {u"state"_s, u"delayed"_s},
+	                              {u"run_at"_s, 9999999999999LL}};
+	f.stub.setMessages(u"ses_a"_s, {QJsonObject{{u"id"_s, u"m_delay"_s}, {u"role"_s, u"assistant"_s}, {u"time"_s, 10}, {u"parts"_s, QJsonArray{delayedPart}}}});
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	QQuickItem* runNowBtn = nullptr;
+	QQuickItem* cancelBtn = nullptr;
+	QTRY_VERIFY([&] {
+		runNowBtn = findItem(window->contentItem(), [](QQuickItem* item) { return item->objectName() == u"toolDelayRunNowButton"_s; });
+		cancelBtn = findItem(window->contentItem(), [](QQuickItem* item) { return item->objectName() == u"toolDelayCancelButton"_s; });
+		return runNowBtn != nullptr && cancelBtn != nullptr && runNowBtn->isVisible() && cancelBtn->isVisible();
+	}());
+	const QPoint runNowPt = runNowBtn->mapToScene(QPointF(runNowBtn->width() / 2.0, runNowBtn->height() / 2.0)).toPoint();
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, runNowPt);
+	const auto findRequests = [&](const QString& op) {
+		QList<QJsonObject> out;
+		for(const QJsonObject& req : f.fake.requests())
+		{
+			if(req.value(u"op"_s).toString() == op)
+			{
+				out.append(req);
+			}
+		}
+		return out;
+	};
+	QTRY_COMPARE(findRequests(u"run_tool_now"_s).size(), 1);
+	QCOMPARE(findRequests(u"run_tool_now"_s).first().value(u"call_id"_s).toString(), u"call_delay_mw"_s);
+
+	// Esc exits shellMode in Composer before denying a pending permission request.
+	const QJsonObject permPart{{u"type"_s, u"tool"_s}, {u"call_id"_s, u"call_perm_mw"_s}, {u"name"_s, u"edit"_s}, {u"input"_s, QJsonObject()}, {u"state"_s, u"awaiting_permission"_s}};
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_a"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"message"_s},
+	                                      {u"message"_s, QJsonObject{{u"id"_s, u"m_perm"_s}, {u"role"_s, u"assistant"_s}, {u"time"_s, 11}, {u"parts"_s, QJsonArray{permPart}}}}}}});
+	QTRY_COMPARE(f.workspace->current()->permissionCount(), 1);
+	QQuickItem* composerItem = findByTypePrefix(window->contentItem(), "Composer");
+	QVERIFY(composerItem);
+	QMetaObject::invokeMethod(composerItem, "focusInput");
+	auto* composerModel = f.workspace->current()->composer();
+	composerModel->edit(u"!"_s, 1);
+	QVERIFY(composerModel->shellMode());
+	QTest::keyClick(window, Qt::Key_Escape);
+	QTRY_VERIFY(!composerModel->shellMode());
+	QCOMPARE(findRequests(u"permission_reply"_s).size(), 0);
+
+	// A second Esc with no popup or shellMode immediately denies the permission request.
+	QTest::keyClick(window, Qt::Key_Escape);
+	QTRY_COMPARE(findRequests(u"permission_reply"_s).size(), 1);
+	QVERIFY(!findRequests(u"permission_reply"_s).first().value(u"allow"_s).toBool());
+	QCOMPARE(findRequests(u"permission_reply"_s).first().value(u"call_id"_s).toString(), u"call_perm_mw"_s);
+	QVERIFY2(warningSpy.isEmpty(), "Delayed tool buttons and composer Esc priority emitted QML warnings");
 }
 
 QTEST_MAIN(TestMainWindow)

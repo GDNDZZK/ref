@@ -337,7 +337,7 @@ ConversationModel::ConversationModel(QObject* parent)
 {
 	// Tool states change through row updates of any kind; the summary follows all of them.
 	connect(this, &QAbstractItemModel::dataChanged, this, [this](const QModelIndex&, const QModelIndex&, const QList<int>& roles) {
-		if(roles.isEmpty() || roles.contains(ToolStateRole))
+		if(roles.isEmpty() || roles.contains(ToolStateRole) || roles.contains(CallIdRole))
 		{
 			refreshToolSummary();
 		}
@@ -361,6 +361,10 @@ void ConversationModel::refreshToolSummary()
 		if(!lastToolSeen)
 		{
 			summary.lastToolDelayed = block.toolStateKind == proto::ToolState::Delayed;
+			if(summary.lastToolDelayed)
+			{
+				summary.lastDelayedCallId = block.callId;
+			}
 			lastToolSeen = true;
 		}
 		if(block.toolStateKind == proto::ToolState::AwaitingPermission)

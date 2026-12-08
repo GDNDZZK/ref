@@ -130,6 +130,10 @@ void checkResponseResult(const QString& name, const QJsonObject& result)
 	{
 		QVERIFY(parseRetryNowResult(result));
 	}
+	else if(name == u"response_run_tool_now")
+	{
+		QVERIFY(parseRunToolNowResult(result));
+	}
 	else if(name == u"response_stash_all")
 	{
 		QVERIFY(parseStashAllResult(result));
@@ -304,6 +308,9 @@ private slots:
 		QCOMPARE(request::messages(u"ses_a1b2c3d4"_s, u"msg_user_01"_s, 100), withoutId(u"messages"_s));
 		QCOMPARE(request::messagesRange(u"ses_a1b2c3d4"_s, 0, 50, 50), withoutId(u"messages_range"_s));
 		QCOMPARE(request::retryNow(u"ses_a1b2c3d4"_s), withoutId(u"retry_now"_s));
+		QCOMPARE(request::runToolNow(u"ses_a1b2c3d4"_s, u"call_9x8y7z"_s), withoutId(u"run_tool_now"_s));
+		QCOMPARE(request::runToolNow(u"ses_a1b2c3d4"_s),
+		         (QJsonObject{{u"op"_s, u"run_tool_now"_s}, {u"session_id"_s, u"ses_a1b2c3d4"_s}}));
 		QCOMPARE(request::listGroups(), withoutId(u"list_groups"_s));
 		QCOMPARE(request::stashAll(u"Parser investigation"_s), withoutId(u"stash_all"_s));
 		QVERIFY(!request::stashAll().contains(u"name"_s));
@@ -621,6 +628,10 @@ private slots:
 
 		const auto retry = parsedOrFail(parseRetryNowResult(fixtureObject(u"server_frame"_s, u"response_retry_now"_s).value(u"result"_s).toObject()));
 		QVERIFY(retry.retried);
+		const auto runToolNowTrue = parsedOrFail(parseRunToolNowResult(fixtureObject(u"server_frame"_s, u"response_run_tool_now"_s).value(u"result"_s).toObject()));
+		QVERIFY(runToolNowTrue.ran);
+		const auto runToolNowFalse = parsedOrFail(parseRunToolNowResult({{u"ran"_s, false}}));
+		QVERIFY(!runToolNowFalse.ran);
 
 		const auto groupsFrame = parsedOrFail(parseServerFrame(fixtureObject(u"server_frame"_s, u"groups_changed"_s)));
 		const auto& groupsChanged = std::get<GroupsChangedFrame>(groupsFrame);

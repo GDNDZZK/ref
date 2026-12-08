@@ -56,6 +56,23 @@ Item {
 		updateKeyFocus()
 	}
 	onSessionChanged: armKeys()
+	Keys.onPressed: event => {
+		if (!pane.keysEnabled || !pane.session)
+			return
+		if (pane.session.answerKey(event.key, event.text, event.modifiers, event.isAutoRepeat)) {
+			event.accepted = true
+			return
+		}
+		const plainEsc = event.key === Qt.Key_Escape
+			&& (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier | Qt.ShiftModifier)) === 0
+		if (plainEsc && pane.session.lastToolDelayed) {
+			if (!event.isAutoRepeat) {
+				pane.session.cancelDelayedTool()
+				Workspace.showToast(ToastLevel.info, qsTr("Cancelled the delayed tool call"))
+			}
+			event.accepted = true
+		}
+	}
 
 	// The rows are deleted inside the destructor of the ChatView, when its QML part is already gone, and the rows'
 	// bindings that read the view then run against a half-destroyed object (TypeErrors). Dropping the rows first, while
@@ -92,14 +109,15 @@ Item {
 				lightboxLoader.active = true
 		}
 		onCancelRequested: pane.session.cancelDelayedTool()
+		onRunNowRequested: callId => pane.session.runDelayedTool(callId)
 		onUndoRequested: messageId => pane.session.undo(messageId)
 		onCopyRequested: messageId => pane.session.copyMessage(messageId)
 		onPermissionAnswered: (callId, allow, always) => pane.session.permissionReply(callId, allow, always)
 	}
 
-	// Takes the keyboard from the input box once the keys may answer a permission request
-	// (the user may be typing when it appears), and hands it back when none is left. The input
-	// box also offers its keys (onKeyOffered), so a click into it does not turn them off.
+	// Takes the keyboard from the input box only while a question card is active (answerKeysActive),
+	// and hands it back afterwards. Permission and delayed-tool shortcuts go through Composer.keyOffered
+	// and Keys.onPressed instead so ordinary typing in the input box is unaffected.
 	Item {
 		id: permissionKeys
 

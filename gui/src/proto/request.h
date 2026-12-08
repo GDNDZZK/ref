@@ -71,6 +71,7 @@ QJsonObject messagesRange(const QString& sessionId, quint64 startSeq, quint64 en
 // The bytes of an image the messages only name.
 QJsonObject getImage(const QString& sessionId, const QString& imageId);
 QJsonObject retryNow(const QString& sessionId);
+QJsonObject runToolNow(const QString& sessionId, const QString& callId = {});
 QJsonObject listGroups();
 QJsonObject stashAll(const std::optional<QString>& name = {});
 QJsonObject createGroup(const std::optional<QString>& name, const QStringList& sessionIds, bool stashLive);

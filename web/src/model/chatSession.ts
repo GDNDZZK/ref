@@ -93,6 +93,7 @@ export class ChatSession {
     olderError: '',
     newerError: '',
     lastToolDelayed: false,
+    lastDelayedCallId: undefined as string | undefined,
     thinkingExpanded: false,
     detailsExpanded: false,
     compactionStream: emptyCompactionStream(),
@@ -232,6 +233,10 @@ export class ChatSession {
 
   get lastToolDelayed(): boolean {
     return this.state.lastToolDelayed
+  }
+
+  get lastDelayedCallId(): string | undefined {
+    return this.state.lastDelayedCallId
   }
 
   seqOf(messageId: string): number | undefined {
@@ -587,6 +592,11 @@ export class ChatSession {
     return this.deps.api().retryNow(this.id)
   }
 
+  async runDelayedTool(callId?: string): Promise<boolean> {
+    const targetCallId = callId ?? this.lastDelayedCallId
+    return this.deps.api().runToolNow(this.id, targetCallId)
+  }
+
   // The request leaves at once, so a second key press cannot answer it twice; it comes back
   // when the answer was not sent.
   async answerPermission(callId: string, allow: boolean, always: boolean): Promise<void> {
@@ -707,6 +717,7 @@ export class ChatSession {
     this.state.hasOlder = this.transcript.hasOlder
     this.state.hasNewer = this.transcript.hasNewer
     this.state.lastToolDelayed = this.transcript.lastToolDelayed
+    this.state.lastDelayedCallId = this.transcript.lastDelayedCallId
     this.state.permissions = [...this.transcript.permissions.values()]
     this.state.questions = [...this.transcript.questions.values()]
     this.forgetAnsweredQuestions()

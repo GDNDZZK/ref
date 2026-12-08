@@ -461,6 +461,10 @@ public:
 		{
 			m_fake.fail(request, m_permissionError, m_permissionCode);
 		}
+		else if(op == u"run_tool_now"_s)
+		{
+			m_fake.respond(request, {{u"ran"_s, true}});
+		}
 		else if(op == u"get_image"_s)
 		{
 			m_fake.respond(request, {{u"image"_s, QJsonObject{{u"mime"_s, u"image/png"_s}, {u"data"_s, m_imageData}}}});
@@ -755,6 +759,17 @@ QJsonArray awaitingPermission()
 	return {QJsonObject{{u"id"_s, u"msg_1"_s}, {u"role"_s, u"assistant"_s}, {u"time"_s, 1}, {u"parts"_s, QJsonArray{tool}}}};
 }
 
+QJsonArray delayedTool(const QString& callId = u"call_delay"_s)
+{
+	const QJsonObject tool{{u"type"_s, u"tool"_s},
+	                       {u"call_id"_s, callId},
+	                       {u"name"_s, u"bash"_s},
+	                       {u"input"_s, QJsonObject{{u"command"_s, u"ls"_s}}},
+	                       {u"state"_s, u"delayed"_s},
+	                       {u"run_at"_s, 9999999999999LL}};
+	return {QJsonObject{{u"id"_s, u"msg_1"_s}, {u"role"_s, u"assistant"_s}, {u"time"_s, 1}, {u"parts"_s, QJsonArray{tool}}}};
+}
+
 // The model asks a question with two options (the first is the default) and a custom answer.
 QJsonObject questionRequest()
 {
@@ -852,6 +867,7 @@ private slots:
 	void anotherTileGetsTheFocusWhenTheFocusedOneCloses();
 	void theSidebarMarksTheFocusedTileAndTheTiles();
 	void permissionKeysComeAfterTheGuardAndTakeTheTyping();
+	void delayedToolCtrlEnterRunsToolNow();
 	void closingTheCurrentSessionLetsGoOfItBeforeItIsDeleted();
 	void theSessionInFrontIsTheCurrentOneOrTheFocusedTile();
 	void destroyingTheWorkspaceWhileLeavingSplitViewIsSafe();
@@ -1445,8 +1461,8 @@ void TestWorkspace::theSidebarMarksTheFocusedTileAndTheTiles()
 	QVERIFY(!rowFlag(*f.workspace, u"ses_b"_s, Model::IsTileRole));
 }
 
-// As in the TUI and the WebUI: after the guard time the request owns a, Enter, s, d and Esc and all other typing;
-// before it, and for shortcuts and editing keys, the input box keeps the keys.
+// Permissions answer immediately (no 350ms guard) via Ctrl+Enter, Ctrl+Shift+Enter, and Esc;
+// all plain typing (a/s/d/plain Enter) returns false so the input box keeps it.
 void TestWorkspace::permissionKeysComeAfterTheGuardAndTakeTheTyping()
 {
 	Fixture f(2, false, awaitingPermission());
@@ -1455,23 +1471,89 @@ void TestWorkspace::permissionKeysComeAfterTheGuardAndTakeTheTyping()
 	const auto replies = [&] { return f.stub.requests(u"permission_reply"_s); };
 
 	QVERIFY(!session->answerKeysActive());
-	QVERIFY(!session->answerKey(Qt::Key_A, u"a"_s, Qt::NoModifier, false)); // typed into the box
-	QTRY_VERIFY(session->answerKeysActive());
-	QCOMPARE(replies().size(), 0);
-
-	QVERIFY(session->answerKey(Qt::Key_X, u"x"_s, Qt::NoModifier, false)); // not for the box
-	QVERIFY(session->answerKey(Qt::Key_A, u"A"_s, Qt::ShiftModifier, false)); // shifted letters do not answer
-	QVERIFY(session->answerKey(Qt::Key_A, u"a"_s, Qt::NoModifier, true) && replies().isEmpty()); // nor a held key
+	QVERIFY(!session->answerKey(Qt::Key_A, u"a"_s, Qt::NoModifier, false)); // does not intercept typing
+	QVERIFY(!session->answerKey(Qt::Key_S, u"s"_s, Qt::NoModifier, false));
+	QVERIFY(!session->answerKey(Qt::Key_D, u"d"_s, Qt::NoModifier, false));
+	QVERIFY(!session->answerKey(Qt::Key_X, u"x"_s, Qt::NoModifier, false));
+	QVERIFY(!session->answerKey(Qt::Key_Return, QString(), Qt::NoModifier, false)); // plain Enter stays in composer
+	QVERIFY(!session->answerKey(Qt::Key_Enter, QString(), Qt::NoModifier, false));
 	QVERIFY(!session->answerKey(Qt::Key_A, u"\x01"_s, Qt::ControlModifier, false)); // Ctrl+A selects all
 	QVERIFY(!session->answerKey(Qt::Key_Backspace, u"\b"_s, Qt::NoModifier, false));
 	QVERIFY(!session->answerKey(Qt::Key_Left, QString(), Qt::NoModifier, false));
+	QVERIFY(!session->answerKey(Qt::Key_Escape, QString(), Qt::ControlModifier, false)); // modified Esc does not deny
 	QCOMPARE(replies().size(), 0);
 
-	QVERIFY(session->answerKey(Qt::Key_S, u"s"_s, Qt::NoModifier, false));
+	// Auto-repeat Ctrl+Enter is consumed without sending a reply.
+	QVERIFY(session->answerKey(Qt::Key_Return, QString(), Qt::ControlModifier, true));
+	QCOMPARE(replies().size(), 0);
+
+	// Ctrl+Enter immediately allows once (no 350ms wait).
+	QVERIFY(session->answerKey(Qt::Key_Return, QString(), Qt::ControlModifier, false));
 	QTRY_COMPARE(replies().size(), 1);
-	QVERIFY(replies().first().value(u"allow"_s).toBool());
-	QVERIFY(replies().first().value(u"always"_s).toBool());
-	QCOMPARE(replies().first().value(u"call_id"_s).toString(), u"call_1"_s);
+	QVERIFY(replies().last().value(u"allow"_s).toBool());
+	QVERIFY(!replies().last().value(u"always"_s).toBool());
+	QCOMPARE(replies().last().value(u"call_id"_s).toString(), u"call_1"_s);
+
+	// Second permission: Ctrl+Shift+Enter allows for session immediately.
+	const auto sendPerm = [&](const QString& msgId, const QString& callId) {
+		const QJsonObject tool{{u"type"_s, u"tool"_s}, {u"call_id"_s, callId}, {u"name"_s, u"edit"_s}, {u"input"_s, QJsonObject()}, {u"state"_s, u"awaiting_permission"_s}};
+		f.fake.send({{u"kind"_s, u"event"_s},
+		             {u"session_id"_s, u"ses_a"_s},
+		             {u"event"_s, QJsonObject{{u"type"_s, u"message"_s},
+		                                      {u"message"_s, QJsonObject{{u"id"_s, msgId}, {u"role"_s, u"assistant"_s}, {u"time"_s, 2}, {u"parts"_s, QJsonArray{tool}}}}}}});
+	};
+	sendPerm(u"msg_2"_s, u"call_2"_s);
+	QTRY_COMPARE(session->permissionCount(), 2);
+	f.fake.send({{u"kind"_s, u"event"_s}, {u"session_id"_s, u"ses_a"_s}, {u"event"_s, QJsonObject{{u"type"_s, u"permission_resolved"_s}, {u"call_id"_s, u"call_1"_s}}}});
+	// Simulate part state transition to done for call_1 so oldest becomes call_2.
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_a"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"part"_s},
+	                                      {u"message_id"_s, u"msg_1"_s},
+	                                      {u"index"_s, 0},
+	                                      {u"part"_s, QJsonObject{{u"type"_s, u"tool"_s}, {u"call_id"_s, u"call_1"_s}, {u"name"_s, u"edit"_s}, {u"input"_s, QJsonObject()}, {u"state"_s, u"done"_s}}}}}});
+	QTRY_COMPARE(session->permissionCount(), 1);
+	QVERIFY(session->answerKey(Qt::Key_Return, QString(), Qt::ControlModifier | Qt::ShiftModifier, false));
+	QTRY_COMPARE(replies().size(), 2);
+	QVERIFY(replies().last().value(u"allow"_s).toBool());
+	QVERIFY(replies().last().value(u"always"_s).toBool());
+	QCOMPARE(replies().last().value(u"call_id"_s).toString(), u"call_2"_s);
+
+	// Third permission: Esc immediately denies.
+	sendPerm(u"msg_3"_s, u"call_3"_s);
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_a"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"part"_s},
+	                                      {u"message_id"_s, u"msg_2"_s},
+	                                      {u"index"_s, 0},
+	                                      {u"part"_s, QJsonObject{{u"type"_s, u"tool"_s}, {u"call_id"_s, u"call_2"_s}, {u"name"_s, u"edit"_s}, {u"input"_s, QJsonObject()}, {u"state"_s, u"done"_s}}}}}});
+	QTRY_COMPARE(session->permissionCount(), 1);
+	QVERIFY(session->answerKey(Qt::Key_Escape, QString(), Qt::NoModifier, false));
+	QTRY_COMPARE(replies().size(), 3);
+	QVERIFY(!replies().last().value(u"allow"_s).toBool());
+	QVERIFY(!replies().last().value(u"always"_s).toBool());
+	QCOMPARE(replies().last().value(u"call_id"_s).toString(), u"call_3"_s);
+}
+
+void TestWorkspace::delayedToolCtrlEnterRunsToolNow()
+{
+	Fixture f(2, false, delayedTool(u"call_delay_42"_s));
+	ChatSession* session = f.workspace->current();
+	QTRY_VERIFY(session->lastToolDelayed());
+	const auto runs = [&] { return f.stub.requests(u"run_tool_now"_s); };
+
+	QVERIFY(!session->answerKeysActive());
+	QVERIFY(!session->answerKey(Qt::Key_A, u"a"_s, Qt::NoModifier, false));
+	QVERIFY(!session->answerKey(Qt::Key_Return, QString(), Qt::NoModifier, false));
+	QVERIFY(!session->answerKey(Qt::Key_Escape, QString(), Qt::NoModifier, false)); // handled by Composer/SessionPane
+	QVERIFY(!session->answerKey(Qt::Key_Return, QString(), Qt::ControlModifier | Qt::ShiftModifier, false));
+	QVERIFY(session->answerKey(Qt::Key_Return, QString(), Qt::ControlModifier, true)); // auto-repeat consumed without sending
+	QCOMPARE(runs().size(), 0);
+
+	QVERIFY(session->answerKey(Qt::Key_Return, QString(), Qt::ControlModifier, false));
+	QTRY_COMPARE(runs().size(), 1);
+	QCOMPARE(runs().first().value(u"session_id"_s).toString(), u"ses_a"_s);
+	QCOMPARE(runs().first().value(u"call_id"_s).toString(), u"call_delay_42"_s);
 }
 
 // The card takes the keys by the same route and guard as a permission request.
@@ -1657,21 +1739,24 @@ void TestWorkspace::aReplyThatFailsLateLeavesTheNextQuestionAlone()
 	QTRY_VERIFY(!session->question()->isBusy());
 }
 
-// The guard time starts again when the pane gets the keyboard, for a question and for a permission request.
+// The guard time starts again when the pane gets the keyboard, for a question (permissions have no guard).
 void TestWorkspace::gettingTheKeyboardStartsTheGuardAgain()
 {
 	Fixture f(2, false, awaitingPermission());
 	ChatSession* session = f.workspace->current();
-	QTRY_VERIFY(session->answerKeysActive());
+	QTRY_COMPARE(session->permissionCount(), 1);
+	QVERIFY(!session->answerKeysActive());
 
 	session->restartAnswerGuard();
 
 	QVERIFY(!session->answerKeysActive());
 	QVERIFY(!session->answerKey(Qt::Key_A, u"a"_s, Qt::NoModifier, false));
-	QTRY_VERIFY(session->answerKeysActive());
+	QVERIFY(session->answerKey(Qt::Key_Return, QString(), Qt::ControlModifier, false)); // permissions answer immediately
+	QTRY_COMPARE(f.stub.requests(u"permission_reply"_s).size(), 1);
 
 	f.fake.send(questionEvent());
 	QTRY_VERIFY(session->question()->isActive());
+	QVERIFY(!session->answerKeysActive()); // 350ms guard active for question
 	QTRY_VERIFY(session->answerKeysActive());
 	session->restartAnswerGuard();
 	QVERIFY(!session->answerKeysActive());

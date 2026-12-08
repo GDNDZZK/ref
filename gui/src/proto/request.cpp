@@ -479,6 +479,16 @@ QJsonObject retryNow(const QString& sessionId)
 	return sessionOp(u"retry_now"_s, sessionId);
 }
 
+QJsonObject runToolNow(const QString& sessionId, const QString& callId)
+{
+	QJsonObject json = sessionOp(u"run_tool_now"_s, sessionId);
+	if(!callId.isEmpty())
+	{
+		json.insert(u"call_id"_s, callId);
+	}
+	return json;
+}
+
 QJsonObject listGroups()
 {
 	return op(u"list_groups"_s);

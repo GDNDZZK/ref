@@ -188,9 +188,13 @@ export class Transcript {
 
   // Whether the newest tool call still waits for its delay to pass.
   get lastToolDelayed(): boolean {
+    return this.lastDelayedCallId !== undefined
+  }
+
+  get lastDelayedCallId(): string | undefined {
     const reply = this.entries.findLast(({ entry }) => entry.message.role === 'assistant')
     const tool = reply?.entry.message.parts.findLast((part) => part.type === 'tool')
-    return tool?.state === 'delayed'
+    return tool?.type === 'tool' && tool.state === 'delayed' ? tool.call_id : undefined
   }
 
   // The text of the message as the copy button gives it.

@@ -95,6 +95,7 @@ const REQUEST_OPS = [
   'list_binaries',
   'complete_shell',
   'retry_now',
+  'run_tool_now',
   'list_groups',
   'stash_all',
   'create_group',

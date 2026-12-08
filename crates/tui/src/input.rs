@@ -104,46 +104,64 @@ fn key(app: &mut App, k: KeyEvent) {
         app.leader = Some(Instant::now());
         return;
     }
-    // Permission modal has priority.
-    if let Some((sid, req, _)) = app.active_permission() {
-        if ctrl_char(&k, 'c') {
-            exit_or_arm(app);
+    // Permission modal shortcuts; other keys pass through to normal editing / shortcuts.
+    if app.dialog.is_none()
+        && let Some((sid, req, _)) = app.active_permission()
+    {
+        let m = k.modifiers;
+        let alt = m.contains(ALT);
+        if (k.code == KeyCode::Enter && m.contains(CTRL) && m.contains(SHIFT) && !alt)
+            || ctrl_char(&k, 's')
+        {
+            app.reply_permission(&sid, &req.call_id, true, true);
             return;
         }
-        // Ignore keys right after the modal appears (they were meant for the prompt).
-        // Plain typing still lands in the editor instead of being lost (or answering the modal).
-        if app
-            .perm
-            .as_ref()
-            .is_none_or(|p| p.opened.elapsed() < MODAL_GRACE)
+        if (k.code == KeyCode::Enter && m.contains(CTRL) && !m.contains(SHIFT) && !alt)
+            || ctrl_char(&k, 'y')
         {
-            if matches!(k.code, KeyCode::Char(_) | KeyCode::Backspace)
-                && k.modifiers.difference(SHIFT).is_empty()
-            {
-                let ed = target_editor(app);
-                if edit_key(ed, &k, false) {
-                    app.history.reset();
+            app.reply_permission(&sid, &req.call_id, true, false);
+            return;
+        }
+        if is(&k, KeyCode::Esc, KeyModifiers::NONE) {
+            if app.ac.is_some() {
+                app.dismiss_autocomplete();
+            } else if app.active_shell_mode() {
+                match app.mode {
+                    Mode::Chat => app.exit_shell_mode(),
+                    Mode::Watch => {
+                        if let Some(f) = app.watch.focus.clone() {
+                            app.exit_watch_shell_mode(&f);
+                        }
+                    }
                 }
+            } else {
+                app.reply_permission(&sid, &req.call_id, false, false);
             }
             return;
         }
         match k.code {
-            KeyCode::Char('a') | KeyCode::Enter => {
-                app.reply_permission(&sid, &req.call_id, true, false)
+            KeyCode::PageUp if !m.intersects(CTRL | ALT) => {
+                scroll_perm(app, -PAGE_ROWS);
+                return;
             }
-            KeyCode::Char('s') => app.reply_permission(&sid, &req.call_id, true, true),
-            KeyCode::Char('d') | KeyCode::Esc => {
-                app.reply_permission(&sid, &req.call_id, false, false)
+            KeyCode::PageDown if !m.intersects(CTRL | ALT) => {
+                scroll_perm(app, PAGE_ROWS);
+                return;
             }
-            KeyCode::Up | KeyCode::Char('k') => scroll_perm(app, -1),
-            KeyCode::Down | KeyCode::Char('j') => scroll_perm(app, 1),
-            KeyCode::PageUp => scroll_perm(app, -PAGE_ROWS),
-            KeyCode::PageDown => scroll_perm(app, PAGE_ROWS),
+            KeyCode::Up if editor_empty && m.is_empty() => {
+                scroll_perm(app, -1);
+                return;
+            }
+            KeyCode::Down if editor_empty && m.is_empty() => {
+                scroll_perm(app, 1);
+                return;
+            }
             _ => {}
         }
-        return;
     }
-    if let Some((sid, req)) = app.active_question() {
+    if app.active_permission().is_none()
+        && let Some((sid, req)) = app.active_question()
+    {
         question_key(app, &sid, &req.call_id, k);
         return;
     }
@@ -540,6 +558,13 @@ fn chat_key(app: &mut App, k: KeyEvent) {
     if app.ac.is_some() && handle_ac_key(app, &k) {
         return;
     }
+    if (ctrl_char(&k, 'y') || is(&k, KeyCode::Enter, CTRL))
+        && let Some(sid) = app.current.clone()
+        && let Some(call_id) = app.views.get(&sid).and_then(delayed_tool_call_id)
+    {
+        app.run_tool_now(&sid, Some(call_id));
+        return;
+    }
     let before = app.editor.text.clone();
     let before_cursor = app.editor.cursor;
     match k.code {
@@ -550,7 +575,7 @@ fn chat_key(app: &mut App, k: KeyEvent) {
                 app.editor.select_mode(false);
             } else if app.shell_mode {
                 app.exit_shell_mode();
-            } else if app.cur().is_some_and(has_delayed_tool) {
+            } else if app.cur().is_some_and(|v| delayed_tool_call_id(v).is_some()) {
                 // "runs in Ns · esc to cancel": a single esc stops the turn before the tool runs.
                 if let Some(sid) = app.current.clone() {
                     app.abort(&sid);
@@ -639,16 +664,15 @@ fn chat_key(app: &mut App, k: KeyEvent) {
     }
 }
 
-fn has_delayed_tool(v: &crate::state::SessionView) -> bool {
-    v.last_message().is_some_and(|m| {
-        m.parts.iter().any(|p| {
-            matches!(
-                p,
-                ref_proto::Part::Tool {
-                    state: ref_proto::ToolState::Delayed,
-                    ..
-                }
-            )
+fn delayed_tool_call_id(v: &crate::state::SessionView) -> Option<String> {
+    v.last_message().and_then(|m| {
+        m.parts.iter().find_map(|p| match p {
+            ref_proto::Part::Tool {
+                call_id,
+                state: ref_proto::ToolState::Delayed,
+                ..
+            } => Some(call_id.clone()),
+            _ => None,
         })
     })
 }
@@ -825,8 +849,8 @@ fn target_editor(app: &mut App) -> &mut Editor {
     &mut app.editor
 }
 
-/// The question modal. Like the permission modal it ignores Enter, digits and Esc right after
-/// it opens (those keys were meant for the prompt), and lets plain typing land in the editor.
+/// The question modal. Unlike the permission modal, it still ignores Enter, digits and Esc right
+/// after it opens (those keys were meant for the prompt), and lets plain typing land in the editor.
 fn question_key(app: &mut App, sid: &str, call_id: &str, k: KeyEvent) {
     if ctrl_char(&k, 'c') {
         exit_or_arm(app);
@@ -1101,6 +1125,13 @@ fn watch_key(app: &mut App, k: KeyEvent) {
         return;
     }
     if app.ac.is_some() && handle_ac_key(app, &k) {
+        return;
+    }
+    if (ctrl_char(&k, 'y') || is(&k, KeyCode::Enter, CTRL))
+        && let Some(sid) = app.watch.focus.clone()
+        && let Some(call_id) = app.views.get(&sid).and_then(delayed_tool_call_id)
+    {
+        app.run_tool_now(&sid, Some(call_id));
         return;
     }
     match k.code {
@@ -1614,6 +1645,11 @@ fn mouse(app: &mut App, me: MouseEvent) {
                 Some(Hit::Undo { msg }) => app.undo_message(&sid, &msg),
                 Some(Hit::Unqueue { key }) => app.unqueue(&sid, key),
                 Some(Hit::RetryNow) => app.retry_now(&sid),
+                Some(Hit::RunToolNow { call_id }) => app.run_tool_now(&sid, Some(call_id)),
+                Some(Hit::CancelDelayedTool) => {
+                    app.abort(&sid);
+                    app.toasts.info("Cancelled delayed tool call");
+                }
                 None => {}
             }
         }
@@ -1906,6 +1942,15 @@ fn watch_mouse_down(app: &mut App, tile: Option<(String, Rect)>, x: u16, y: u16)
         }
         Some(Hit::RetryNow) => {
             app.retry_now(&sid);
+            true
+        }
+        Some(Hit::RunToolNow { call_id }) => {
+            app.run_tool_now(&sid, Some(call_id));
+            true
+        }
+        Some(Hit::CancelDelayedTool) => {
+            app.abort(&sid);
+            app.toasts.info("Cancelled delayed tool call");
             true
         }
         _ => false,

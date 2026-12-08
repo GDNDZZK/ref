@@ -174,6 +174,7 @@ private slots:
 	void attachSendsLimitAndPaginatesWithHysteresis();
 	void jumpToMessageInAndOutOfWindowAndJumpToLatest();
 	void retryNowRequestsBackend();
+	void runDelayedToolRequestsBackend();
 	void unlimitedWindowUses100PerPageAndNeverEvicts();
 	void liveMessagesWhileBrowsingHistoryIncrementTotalOnly();
 	void offWindowRepeatedMessageAndRemovedAndLoadNewerEnd();
@@ -746,6 +747,28 @@ void TestSessionController::retryNowRequestsBackend()
 	QVERIFY(res && res->has_value());
 	QVERIFY((*res)->retried);
 	QVERIFY(sawRetryNow);
+}
+
+void TestSessionController::runDelayedToolRequestsBackend()
+{
+	Fixture f;
+	QVERIFY(await(f.controller.attach(u"ses_1"_s)));
+	bool sawRunToolNow = false;
+	f.fake.onRequest = [&](const QJsonObject& request) {
+		if(request.value(u"op"_s).toString() == u"run_tool_now"_s)
+		{
+			sawRunToolNow = true;
+			QCOMPARE(request.value(u"session_id"_s).toString(), u"ses_1"_s);
+			QCOMPARE(request.value(u"call_id"_s).toString(), u"call_delay_1"_s);
+			f.fake.respond(request, {{u"ran"_s, true}});
+			return;
+		}
+		f.answer(request);
+	};
+	const auto res = await(f.controller.runDelayedTool(u"call_delay_1"_s));
+	QVERIFY(res && res->has_value());
+	QVERIFY((*res)->ran);
+	QVERIFY(sawRunToolNow);
 }
 
 void TestSessionController::unlimitedWindowUses100PerPageAndNeverEvicts()

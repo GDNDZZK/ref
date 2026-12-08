@@ -30,6 +30,7 @@ struct World {
     subs: HashSet<String>,
     watch_all: bool,
     perm_waiters: HashMap<String, oneshot::Sender<bool>>,
+    delay_waiters: HashMap<(String, String), oneshot::Sender<()>>,
     history: Vec<SessionInfo>,
     /// When the first MCP status was asked for (simulates a slow-connecting server).
     mcp_started: i64,
@@ -471,6 +472,27 @@ impl Mock {
                 return false;
             }
             tokio::time::sleep(Duration::from_millis(ABORT_POLL_MS)).await;
+        }
+        !self.tx.is_closed() && !self.aborted(sid)
+    }
+
+    async fn sleep_delay_or_abort(
+        &self,
+        sid: &str,
+        ms: u64,
+        mut wake: oneshot::Receiver<()>,
+    ) -> bool {
+        let steps = ms / ABORT_POLL_MS;
+        for _ in 0..steps.max(1) {
+            if self.tx.is_closed() || self.aborted(sid) {
+                return false;
+            }
+            tokio::select! {
+                res = &mut wake => {
+                    return res.is_ok() && !self.tx.is_closed() && !self.aborted(sid);
+                }
+                _ = tokio::time::sleep(Duration::from_millis(ABORT_POLL_MS)) => {}
+            }
         }
         !self.tx.is_closed() && !self.aborted(sid)
     }
@@ -1004,7 +1026,17 @@ impl Mock {
             *run_at = Some(now_ms() + BASH_START_MS as i64);
         }
         self.set_part(sid, mid, PART_BASH, part);
-        if !self.sleep_or_abort(sid, BASH_START_MS).await {
+        let (delay_tx, delay_rx) = oneshot::channel();
+        self.world()
+            .delay_waiters
+            .insert((sid.to_string(), "call_bash".to_string()), delay_tx);
+        let skipped = self
+            .sleep_delay_or_abort(sid, BASH_START_MS, delay_rx)
+            .await;
+        self.world()
+            .delay_waiters
+            .remove(&(sid.to_string(), "call_bash".to_string()));
+        if !skipped {
             return false;
         }
         self.set_tool_state(sid, mid, PART_BASH, ToolState::Running);
@@ -1420,6 +1452,10 @@ impl Mock {
             Request::GetImage { .. } => self.err(request_id, "Image not found"),
             Request::McpStatus { .. } => self.on_mcp_status(request_id),
             Request::RetryNow { session_id } => self.on_retry_now(request_id, &session_id),
+            Request::RunToolNow {
+                session_id,
+                call_id,
+            } => self.on_run_tool_now(request_id, &session_id, call_id.as_deref()),
             Request::ListGroups => {
                 let groups = self.world().groups.clone();
                 self.ok(request_id, json!({ "groups": groups }));
@@ -2004,6 +2040,25 @@ impl Mock {
             self.set_status(sid, SessionStatus::Busy);
         }
         self.ok(request_id, json!({ "retried": retried }));
+    }
+
+    fn on_run_tool_now(&self, request_id: Option<u64>, sid: &str, call_id: Option<&str>) {
+        let mut w = self.world();
+        if !w.sessions.contains_key(sid) {
+            drop(w);
+            self.err(request_id, "no such session");
+            return;
+        }
+        let key = w
+            .delay_waiters
+            .keys()
+            .find(|(s, cid)| s == sid && call_id.is_none_or(|id| cid == id))
+            .cloned();
+        let ran = key
+            .and_then(|k| w.delay_waiters.remove(&k))
+            .is_some_and(|tx| tx.send(()).is_ok());
+        drop(w);
+        self.ok(request_id, json!({ "ran": ran }));
     }
 
     fn stash_live_session(&self, sid: &str) -> Option<SessionInfo> {

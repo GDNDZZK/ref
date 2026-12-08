@@ -443,6 +443,11 @@ QCoro::Task<Result<proto::RetryNowResult>> ServerClient::retryNow(QString sessio
 	co_return asResult(co_await request(proto::request::retryNow(sessionId)), proto::parseRetryNowResult);
 }
 
+QCoro::Task<Result<proto::RunToolNowResult>> ServerClient::runToolNow(QString sessionId, QString callId)
+{
+	co_return asResult(co_await request(proto::request::runToolNow(sessionId, callId)), proto::parseRunToolNowResult);
+}
+
 QCoro::Task<Result<QList<proto::StashGroup>>> ServerClient::listGroups()
 {
 	co_return asResult(co_await request(proto::request::listGroups()), proto::parseGroupsResult);

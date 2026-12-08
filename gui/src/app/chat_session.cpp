@@ -456,20 +456,10 @@ int ChatSession::permissionCount() const
 	return static_cast<int>(m_controller.model().toolSummary().awaitingPermission);
 }
 
-// The question is shown first, else the oldest permission request. A new target restarts the guard;
-// the keys are off until it runs out.
+// Only questions use the 350ms guard timer; a new question target restarts the guard.
 void ChatSession::trackAnswerTarget()
 {
-	const QString& oldest = m_controller.model().toolSummary().oldestAwaitingCallId;
-	QString target;
-	if(m_question.isActive())
-	{
-		target = u"question:"_s + m_question.callId();
-	}
-	else if(!oldest.isEmpty())
-	{
-		target = u"permission:"_s + oldest;
-	}
+	const QString target = m_question.isActive() ? (u"question:"_s + m_question.callId()) : QString();
 	if(target != m_guardedTarget)
 	{
 		m_guardedTarget = target;
@@ -502,29 +492,51 @@ void ChatSession::syncQuestion()
 
 void ChatSession::answerOldestPermission(bool allow, bool always)
 {
-	if(!answerKeysActive() || m_question.isActive())
+	if(m_question.isActive())
 	{
 		return;
 	}
-	permissionReply(m_controller.model().toolSummary().oldestAwaitingCallId, allow, always);
+	const QString& callId = m_controller.model().toolSummary().oldestAwaitingCallId;
+	if(callId.isEmpty())
+	{
+		return;
+	}
+	permissionReply(callId, allow, always);
 }
 
 bool ChatSession::answerKey(int key, const QString& text, int modifiers, bool autoRepeat)
 {
-	if(!answerKeysActive())
-	{
-		return false;
-	}
 	const Qt::KeyboardModifiers held(modifiers);
-	if(held.testAnyFlags(Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier))
-	{
-		return false; // shortcuts stay shortcuts
-	}
 	if(m_question.isActive())
 	{
+		if(!answerKeysActive())
+		{
+			return false;
+		}
+		if(held.testAnyFlags(Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier))
+		{
+			return false; // shortcuts stay shortcuts
+		}
 		return questionKey(key, text, held, autoRepeat);
 	}
-	return permissionKey(key, text, held, autoRepeat);
+	if(permissionCount() > 0)
+	{
+		return permissionKey(key, held, autoRepeat);
+	}
+	if(lastToolDelayed())
+	{
+		const bool isEnter = key == Qt::Key_Return || key == Qt::Key_Enter;
+		const bool ctrlOnly = held.testFlag(Qt::ControlModifier) && !held.testAnyFlags(Qt::ShiftModifier | Qt::AltModifier | Qt::MetaModifier);
+		if(isEnter && ctrlOnly)
+		{
+			if(!autoRepeat)
+			{
+				runDelayedTool(m_controller.model().toolSummary().lastDelayedCallId);
+			}
+			return true;
+		}
+	}
+	return false;
 }
 
 bool ChatSession::isTypedText(const QString& text)
@@ -550,46 +562,28 @@ bool ChatSession::questionKey(int key, const QString& text, Qt::KeyboardModifier
 	return isTypedText(text);
 }
 
-bool ChatSession::permissionKey(int key, const QString& text, Qt::KeyboardModifiers held, bool autoRepeat)
+bool ChatSession::permissionKey(int key, Qt::KeyboardModifiers held, bool autoRepeat)
 {
-	struct Answer
+	const bool isEnter = key == Qt::Key_Return || key == Qt::Key_Enter;
+	const bool hasCtrl = held.testFlag(Qt::ControlModifier) && !held.testAnyFlags(Qt::AltModifier | Qt::MetaModifier);
+	if(isEnter && hasCtrl)
 	{
-		bool allow;
-		bool always;
-	};
-	// A letter answers only unshifted; Enter and Esc answer with any modifier.
-	const bool shifted = held.testFlag(Qt::ShiftModifier);
-	std::optional<Answer> answer;
-	switch(key)
-	{
-	case Qt::Key_Return:
-	case Qt::Key_Enter:
-		answer = Answer{true, false};
-		break;
-	case Qt::Key_Escape:
-		answer = Answer{false, false};
-		break;
-	case Qt::Key_A:
-		answer = shifted ? std::nullopt : std::optional(Answer{true, false});
-		break;
-	case Qt::Key_S:
-		answer = shifted ? std::nullopt : std::optional(Answer{true, true});
-		break;
-	case Qt::Key_D:
-		answer = shifted ? std::nullopt : std::optional(Answer{false, false});
-		break;
-	default:
-		break;
+		if(!autoRepeat) // a held key must not answer the next request as well
+		{
+			answerOldestPermission(true, held.testFlag(Qt::ShiftModifier));
+		}
+		return true;
 	}
-	if(!answer)
+	const bool plain = !held.testAnyFlags(Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier | Qt::ShiftModifier);
+	if(key == Qt::Key_Escape && plain)
 	{
-		return isTypedText(text);
+		if(!autoRepeat)
+		{
+			answerOldestPermission(false, false);
+		}
+		return true;
 	}
-	if(!autoRepeat) // a held key must not answer the next request as well
-	{
-		answerOldestPermission(answer->allow, answer->always);
-	}
-	return true;
+	return false;
 }
 
 void ChatSession::undo(const QString& messageId)
@@ -625,6 +619,16 @@ QCoro::Task<> ChatSession::sendUndo(std::optional<QString> messageId)
 void ChatSession::cancelDelayedTool()
 {
 	stop();
+}
+
+void ChatSession::runDelayedTool(const QString& callId)
+{
+	if(!isReady())
+	{
+		return;
+	}
+	const QString targetCallId = callId.isEmpty() ? m_controller.model().toolSummary().lastDelayedCallId : callId;
+	sendRunDelayedTool(targetCallId);
 }
 
 void ChatSession::permissionReply(const QString& callId, bool allow, bool always)
@@ -673,6 +677,11 @@ QCoro::Task<> ChatSession::sendAbort()
 QCoro::Task<> ChatSession::sendRetryNow()
 {
 	co_await awaitAndReport(m_controller.retryNow());
+}
+
+QCoro::Task<> ChatSession::sendRunDelayedTool(QString callId)
+{
+	co_await awaitAndReport(m_controller.runDelayedTool(callId));
 }
 
 QCoro::Task<> ChatSession::sendPermission(QString callId, bool allow, bool always)

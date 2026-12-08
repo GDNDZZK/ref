@@ -88,6 +88,7 @@
     "denied": "denied",
     "cancelledState": "cancelled",
     "cancel": "Cancel",
+    "runNow": "Run now",
     "needsAnswer": "Waiting for your answer"
   },
   "theme": {

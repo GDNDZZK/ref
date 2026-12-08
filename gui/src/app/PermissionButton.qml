@@ -7,7 +7,7 @@ Item {
 
 	required property string iconName
 	required property string label
-	required property string keyName
+	property string keyName: ""
 	required property color tint // hover and pressed fill, border
 	required property color textTint // icon, key cap
 
@@ -51,14 +51,16 @@ Item {
 			font.pixelSize: Theme.compactFontSize
 		}
 		Rectangle {
+			visible: button.keyName !== ""
 			anchors.verticalCenter: parent.verticalCenter
-			width: button.keyCapSize
+			width: Math.max(button.keyCapSize, keyCapText.implicitWidth + 10)
 			height: button.keyCapSize
 			radius: 4
 			color: "transparent"
 			border.color: button.textTint
 
 			Text {
+				id: keyCapText
 				textFormat: Text.PlainText
 				anchors.centerIn: parent
 				text: button.keyName

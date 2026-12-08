@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { RefApi } from '../net/api.ts'
 import { RefError } from '../net/connection.ts'
 import { ChatSession } from './chatSession.ts'
-import { assistantMessage, info, snapshot, userMessage } from './testMessages.ts'
+import { assistantMessage, info, snapshot, toolPart, userMessage } from './testMessages.ts'
 import { DEFAULT_MESSAGE_WINDOW_SIZE } from './transcript.ts'
 
 const FRAME_WAIT_MS = 60 // the session shows changes on the next animation frame
@@ -232,6 +232,22 @@ describe('ChatSession', () => {
       await expect(session.answerPermission('c1', true, false)).resolves.toBeUndefined()
       expect(session.pendingPermission).toBeUndefined()
     }
+  })
+
+  it('exposes lastDelayedCallId and runs a delayed tool now', async () => {
+    const { api, session } = setup()
+    const runToolNow = vi.fn().mockResolvedValue(true)
+    Object.assign(api, { runToolNow })
+    api.attach.mockResolvedValue(
+      snapshot([userMessage('u1', 'hi'), assistantMessage('a1', [toolPart('c1', 'delayed')])]),
+    )
+    await session.attach(true)
+    expect(session.lastToolDelayed).toBe(true)
+    expect(session.lastDelayedCallId).toBe('c1')
+    await expect(session.runDelayedTool()).resolves.toBe(true)
+    expect(runToolNow).toHaveBeenCalledWith('ses_1', 'c1')
+    await expect(session.runDelayedTool('c_other')).resolves.toBe(true)
+    expect(runToolNow).toHaveBeenLastCalledWith('ses_1', 'c_other')
   })
 
   it('hands the prompt it takes back to the composer', async () => {

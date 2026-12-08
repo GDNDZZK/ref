@@ -58,6 +58,7 @@ ListView {
 	signal loadNewerRequested()
 	signal imageClicked(var image) // a thumbnail, to be shown large
 	signal cancelRequested() // the Cancel button of a delayed tool call
+	signal runNowRequested(string callId) // the Run now button of a delayed tool call
 	signal permissionAnswered(string callId, bool allow, bool always) // from a tool card that asks for permission
 
 	// Where the content ends. The footer sits right after the last row.

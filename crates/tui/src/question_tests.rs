@@ -609,8 +609,7 @@ fn a_permission_request_goes_first() {
     let s = screen(&mut app);
     assert!(s.contains("Permission required"), "{s}");
     assert!(!s.contains("First file"), "{s}");
-    app.perm.as_mut().unwrap().opened -= PAST_GRACE;
-    press(&mut app, KeyCode::Char('d'));
+    press(&mut app, KeyCode::Esc);
     assert!(app.active_permission().is_none());
     let _ = sent(&mut rx);
     let s = screen(&mut app);

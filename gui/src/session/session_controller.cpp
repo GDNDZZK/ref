@@ -426,6 +426,12 @@ QCoro::Task<SessionController::Result<proto::RetryNowResult>> SessionController:
 	co_return co_await m_backend.client().retryNow(m_sessionId);
 }
 
+QCoro::Task<SessionController::Result<proto::RunToolNowResult>> SessionController::runDelayedTool(QString callId)
+{
+	Q_ASSERT(hasSession());
+	co_return co_await m_backend.client().runToolNow(m_sessionId, std::move(callId));
+}
+
 QCoro::Task<SessionController::Result<proto::RemovedPrompt>> SessionController::undo(std::optional<QString> messageId)
 {
 	Q_ASSERT(hasSession());

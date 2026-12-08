@@ -51,7 +51,7 @@ REF_DUMP_REQUESTS=/tmp/dump ref-server ...                     # 导出 LLM 请�
 
 协议类型定义在 `crates/proto` 中。由它们生成并提交到仓库的文件有两组：`crates/proto/fixtures/` 中每种帧的 JSON 样例（GUI 和 Web 前端的测试会逐个解析），以及 `web/src/proto/generated/` 中的 TypeScript 类型。生成文件过期时，`cargo test -p ref-proto` 会失败；`REF_UPDATE_FIXTURES=1 cargo test -p ref-proto` 会重写它们。`.gitattributes` 让这两个目录保持 LF 换行。
 
-TUI、GUI 和 Web 前端均通过 WebSocket 与后端交换 JSON 帧（当前 `PROTOCOL_VERSION` 为 `6`）。收到 `Hello` 时，服务器要求 `version == PROTOCOL_VERSION`，不匹配会返回 `code: "protocol_mismatch"` 并拒绝连接（供 `--stop` 和 `--status` 使用的 `ref-server-cli` 控制客户端不受此限制）。只有发生不兼容变更或需要强制统一新基线时才递增协议版本号；第 6 版新增按序号范围分页（`Messages` 的 `start_seq` / `end_seq`）、`RetryNow`，以及暂存组请求（`ListGroups`、`StashAll`、`CreateGroup`、`RenameGroup`、`SetGroupLocked`、`DeleteGroup`、`AddToGroup`、`MoveGroupMember`、`RemoveFromGroup`、`MergeGroups`、`RestoreGroup`、`RestoreGroupMember`）和 `ServerFrame::GroupsChanged`。`SessionSnapshot` 和 `SessionEvent::Reset` 还包含 `layout_metas`（服务端已不再扫描或下发，字段保留为空以兼容旧客户端）以及向后兼容的可选字段 `last_compaction_seq`（用于跟踪压缩边界）。
+TUI、GUI 和 Web 前端均通过 WebSocket 与后端交换 JSON 帧（当前 `PROTOCOL_VERSION` 为 `6`）。收到 `Hello` 时，服务器要求 `version == PROTOCOL_VERSION`，不匹配会返回 `code: "protocol_mismatch"` 并拒绝连接（供 `--stop` 和 `--status` 使用的 `ref-server-cli` 控制客户端不受此限制）。只有发生不兼容变更或需要强制统一新基线时才递增协议版本号；第 6 版新增按序号范围分页（`Messages` 的 `start_seq` / `end_seq`）、`RetryNow`、`RunToolNow`，以及暂存组请求（`ListGroups`、`StashAll`、`CreateGroup`、`RenameGroup`、`SetGroupLocked`、`DeleteGroup`、`AddToGroup`、`MoveGroupMember`、`RemoveFromGroup`、`MergeGroups`、`RestoreGroup`、`RestoreGroupMember`）和 `ServerFrame::GroupsChanged`。`SessionSnapshot` 和 `SessionEvent::Reset` 还包含 `layout_metas`（服务端已不再扫描或下发，字段保留为空以兼容旧客户端）以及向后兼容的可选字段 `last_compaction_seq`（用于跟踪压缩边界）。
 
 `ServerFrame::Response` 在 `ok: false` 时可附带机器可读的 `code` 字段供客户端分支判断（`no_pending_question`、`no_pending_permission`、`not_found`、`protocol_mismatch`、`dir_not_found`），人类可读的 `error` 文本则保留以作兜底。前端以真实连续窗口分页获取历史（而非全局占位虚拟化）：`Attach` 返回最新消息，`Messages` 返回指定消息之前的一页或 `[start_seq, end_seq)` 序号区间，均按 `limit` 截断（服务端默认 `100`、上限 `1000`、单页约 `1 MiB` 字节上限），三端客户端默认窗口均为 `50` 条，按需加载相邻页或区间跳转。图片以占位存根发给前端（MIME 类型、尺寸和 `id`，不含字节数据），`GetImage` 按 `id` 返回图片字节。
 历史会话列表（`Request::ListHistory`）新增可选的 `offset` 与 `exclude_live` 字段（在 `PROTOCOL_VERSION = 6` 内向后兼容；`limit` 默认 `100`、上限 `1000`），响应返回 `{ sessions, total }`，由服务端通过 SQLite `COUNT(*) + LIMIT/OFFSET`（含确定性 `id DESC` 排序）精确分页并返回匹配总数。
@@ -88,8 +88,8 @@ sleep 3600 | ref-server --mock      # stdout 只打印一行 {"port":N,"token":"
 | `slow` | 极慢的流式输出，约一分钟，用于逐帧检查 |
 | `tools` | `read`、读取不存在的文件（触发出错）、`grep`、`find`、需要批准的 `edit`（带 diff）、成功的 `bash` 和以 3 退出的 `bash` |
 | `stream-args` | 参数慢速流式生成的 `write` |
-| `permission` | 等待批准的 `edit`：`a` 允许、`s` 本会话内允许、`d` 拒绝 |
-| `delay` | 带 5 秒倒计时的 `delete`（`esc` 取消） |
+| `permission` | 等待批准的 `edit`：`ctrl+enter`（TUI 中亦可用 `ctrl+y`，macOS 上为 `⌘↵`）允许、`ctrl+shift+enter`（TUI 中亦可用 `ctrl+s`，macOS 上为 `⌘⇧↵`）本会话内允许、`esc` 拒绝 |
+| `delay` | 带 5 秒倒计时的 `delete`（`ctrl+enter` / TUI 中 `ctrl+y` / macOS `⌘↵` 立即执行，`esc` 取消） |
 | `running` | 持续输出 8 秒的 `bash` 命令 |
 | `longrun` | 一条 `bash` 命令，200 秒内每 10 秒输出一行 `step N/20: tests::parser_NN ... ok`，最后回答 `All 20 tests pass.`（按 `esc` 取消）。没有窗口打开时其输出也会保留 |
 | `bash-fail` | 以 1 退出的 `bash` 命令 |

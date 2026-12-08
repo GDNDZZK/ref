@@ -2563,6 +2563,11 @@ $ARGUMENTS</translation>
         <source>No session open</source>
         <translation>未打开会话</translation>
     </message>
+    <message>
+        <location filename="../src/app/FloatingBallWindow.qml" line="868"/>
+        <source>Cancelled the delayed tool call</source>
+        <translation>已取消延迟中的工具调用</translation>
+    </message>
 </context>
 <context>
     <name>FormRow</name>
@@ -3598,6 +3603,11 @@ $ARGUMENTS</translation>
         <source>Jump to latest</source>
         <translation>跳到最新</translation>
     </message>
+    <message>
+        <location filename="../src/app/SessionPane.qml" line="71"/>
+        <source>Cancelled the delayed tool call</source>
+        <translation>已取消延迟中的工具调用</translation>
+    </message>
 </context>
 <context>
     <name>SessionRow</name>
@@ -4307,7 +4317,12 @@ $ARGUMENTS</translation>
         <translation>已取消</translation>
     </message>
     <message>
-        <location filename="../src/app/ToolBlock.qml" line="215"/>
+        <location filename="../src/app/ToolBlock.qml" line="411"/>
+        <source>Run now</source>
+        <translation>立即执行</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ToolBlock.qml" line="420"/>
         <source>Cancel</source>
         <translation>取消</translation>
     </message>

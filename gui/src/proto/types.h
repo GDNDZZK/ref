@@ -636,6 +636,11 @@ struct RetryNowResult
 	bool retried = false;
 };
 
+struct RunToolNowResult
+{
+	bool ran = false;
+};
+
 struct StashGroupResult
 {
 	std::optional<StashGroup> group{};

@@ -132,6 +132,7 @@ public:
 	                                                       std::optional<int> limit = {});
 	QCoro::Task<Result<proto::ImageData>> getImage(QString sessionId, QString imageId);
 	QCoro::Task<Result<proto::RetryNowResult>> retryNow(QString sessionId);
+	QCoro::Task<Result<proto::RunToolNowResult>> runToolNow(QString sessionId, QString callId = {});
 	QCoro::Task<Result<QList<proto::StashGroup>>> listGroups();
 	QCoro::Task<Result<proto::StashGroupResult>> stashAll(std::optional<QString> name = {});
 	QCoro::Task<Result<proto::StashGroupResult>> createGroup(std::optional<QString> name, QStringList sessionIds, bool stashLive);

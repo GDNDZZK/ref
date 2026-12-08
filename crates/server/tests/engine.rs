@@ -3394,3 +3394,182 @@ async fn title_generation_skips_session_variant_and_agent_options_and_respects_s
     assert!(title3.get("temperature").is_none(), "{title3}");
     assert!(title3.get("top_p").is_none(), "{title3}");
 }
+
+#[tokio::test]
+async fn run_tool_now_skips_long_delay_and_checks_call_id_and_state() {
+    let m = mock(Arc::new(|n, _| match n {
+        0 => Reply::Tools(vec![tool(
+            "c1",
+            "bash",
+            json!({"purpose": "p", "command": "echo skipped"}),
+        )]),
+        _ => Reply::Text("ok".into()),
+    }))
+    .await;
+    let mut cfg = config(&m.url);
+    cfg.delay = vec![("bash".into(), 30.0)];
+    let (hub, work) = hub(cfg, "run-tool-now");
+    let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
+    let conn = hello_conn(&hub);
+
+    // Non-delayed (idle) session returns ran: false.
+    let idle_res = call(
+        &hub,
+        &conn,
+        Request::RunToolNow {
+            session_id: s.id.clone(),
+            call_id: None,
+        },
+    )
+    .await;
+    assert_eq!(idle_res["ran"], false);
+
+    // Missing / non-live session returns an error.
+    let missing_err = ref_server::api::handle(
+        &hub,
+        &conn,
+        Request::RunToolNow {
+            session_id: "ses_missing".into(),
+            call_id: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(missing_err.message.contains("not live"), "{missing_err}");
+
+    let start = std::time::Instant::now();
+    prompt(&hub, &s, "go");
+    wait_tool_state(&s, ToolState::Delayed).await;
+
+    // Mismatched call_id returns ran: false and keeps the tool delayed.
+    let mismatch = call(
+        &hub,
+        &conn,
+        Request::RunToolNow {
+            session_id: s.id.clone(),
+            call_id: Some("wrong_call".into()),
+        },
+    )
+    .await;
+    assert_eq!(mismatch["ran"], false);
+    assert!(matches!(
+        &tool_parts(&s)[0],
+        Part::Tool {
+            state: ToolState::Delayed,
+            ..
+        }
+    ));
+
+    // Matching call_id skips the 30s delay immediately and completes execution.
+    let matched = call(
+        &hub,
+        &conn,
+        Request::RunToolNow {
+            session_id: s.id.clone(),
+            call_id: Some("c1".into()),
+        },
+    )
+    .await;
+    assert_eq!(matched["ran"], true);
+
+    // Duplicate call returns ran: false.
+    let dup = call(
+        &hub,
+        &conn,
+        Request::RunToolNow {
+            session_id: s.id.clone(),
+            call_id: Some("c1".into()),
+        },
+    )
+    .await;
+    assert_eq!(dup["ran"], false);
+
+    wait_idle(&s).await;
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "RunToolNow should skip the 30s delay: {:?}",
+        start.elapsed()
+    );
+    assert!(matches!(
+        &tool_parts(&s)[0],
+        Part::Tool {
+            state: ToolState::Done,
+            ..
+        }
+    ));
+    assert_eq!(last_text(&s), "ok");
+
+    // Idle again after completion returns ran: false.
+    let after = call(
+        &hub,
+        &conn,
+        Request::RunToolNow {
+            session_id: s.id.clone(),
+            call_id: None,
+        },
+    )
+    .await;
+    assert_eq!(after["ran"], false);
+}
+
+#[tokio::test]
+async fn run_tool_now_returns_false_after_cancel_and_supports_wildcard_call_id() {
+    let m = mock(Arc::new(|n, _| match n {
+        0 | 1 => Reply::Tools(vec![tool(
+            "c_cancel",
+            "bash",
+            json!({"purpose": "p", "command": "echo hi"}),
+        )]),
+        _ => Reply::Text("done".into()),
+    }))
+    .await;
+    let mut cfg = config(&m.url);
+    cfg.delay = vec![("bash".into(), 30.0)];
+    let (hub, work) = hub(cfg, "run-tool-now-cancel");
+    let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
+    let conn = hello_conn(&hub);
+
+    // 1. Cancelled tool: run_tool_now returns false immediately after abort and after idle.
+    prompt(&hub, &s, "go");
+    wait_tool_state(&s, ToolState::Delayed).await;
+    ref_server::engine::abort(&hub, &s, true);
+    let right_after_abort = call(
+        &hub,
+        &conn,
+        Request::RunToolNow {
+            session_id: s.id.clone(),
+            call_id: Some("c_cancel".into()),
+        },
+    )
+    .await;
+    assert_eq!(right_after_abort["ran"], false);
+    wait_idle(&s).await;
+    let after_idle = call(
+        &hub,
+        &conn,
+        Request::RunToolNow {
+            session_id: s.id.clone(),
+            call_id: None,
+        },
+    )
+    .await;
+    assert_eq!(after_idle["ran"], false);
+
+    // 2. Wildcard call_id: None skips whichever delayed tool is active.
+    let start = std::time::Instant::now();
+    prompt(&hub, &s, "again");
+    wait_tool_state(&s, ToolState::Delayed).await;
+    let wildcard = call(
+        &hub,
+        &conn,
+        Request::RunToolNow {
+            session_id: s.id.clone(),
+            call_id: None,
+        },
+    )
+    .await;
+    assert_eq!(wildcard["ran"], true);
+    wait_idle(&s).await;
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert_eq!(last_text(&s), "done");
+}

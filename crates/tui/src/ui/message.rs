@@ -10,7 +10,7 @@ use serde_json::Value;
 use ref_proto::TodoStatus;
 
 use super::todo::{parse_todos, todo_rows};
-use super::{Hit, Row, markdown, theme};
+use super::{Hit, Row, Zone, markdown, theme};
 use crate::text::{self, width};
 use crate::util::ABORTED_ERROR;
 
@@ -614,6 +614,7 @@ fn render_assistant(m: &Message, cx: &Ctx<'_>, w: usize) -> Vec<Row> {
             }
             Part::Reasoning { .. } => render_reasoning(m, idx, part, cx, inner),
             Part::Tool {
+                call_id,
                 name,
                 purpose,
                 input,
@@ -628,6 +629,7 @@ fn render_assistant(m: &Message, cx: &Ctx<'_>, w: usize) -> Vec<Row> {
                 ..
             } => {
                 let call = ToolCall {
+                    call_id,
                     name,
                     purpose,
                     input,
@@ -1007,6 +1009,7 @@ fn box_body(spans: Vec<Span<'static>>, iw: usize, soft: bool) -> Row {
 
 /// The fields of a `Part::Tool` that `render_tool` reads.
 struct ToolCall<'a> {
+    call_id: &'a str,
     name: &'a str,
     purpose: &'a str,
     input: &'a Value,
@@ -1026,11 +1029,13 @@ fn render_tool(m: &Message, idx: usize, t: &ToolCall<'_>, cx: &Ctx<'_>, w: usize
         msg: m.id.clone(),
         part: idx,
     };
-    let mut rows = vec![
-        Row::new(tool_header(t, cx, w, expanded))
-            .hit(hit.clone())
-            .decor(),
-    ];
+    let (header_line, zones) = tool_header(t, cx, w, expanded);
+    let mut header_row = Row::new(header_line).decor();
+    for z in zones {
+        header_row = header_row.zone(z.x0, z.x1, z.hit);
+    }
+    header_row = header_row.hit(hit.clone());
+    let mut rows = vec![header_row];
     // Todo lists are always shown inline (like opencode's todo block).
     if t.name == "todo" {
         let todos = parse_todos(t.input);
@@ -1107,7 +1112,12 @@ fn render_tool(m: &Message, idx: usize, t: &ToolCall<'_>, cx: &Ctx<'_>, w: usize
 }
 
 /// The one-line header of a tool call: state icon, name, purpose, detail and status.
-fn tool_header(t: &ToolCall<'_>, cx: &Ctx<'_>, w: usize, expanded: bool) -> Line<'static> {
+fn tool_header(
+    t: &ToolCall<'_>,
+    cx: &Ctx<'_>,
+    w: usize,
+    expanded: bool,
+) -> (Line<'static>, Vec<Zone>) {
     let (icon, icolor) = match t.state {
         ToolState::Streaming | ToolState::Running => {
             (theme::spinner(cx.tick).to_string(), theme::PRIMARY)
@@ -1147,16 +1157,39 @@ fn tool_header(t: &ToolCall<'_>, cx: &Ctx<'_>, w: usize, expanded: bool) -> Line
         left.push(Span::styled(format!("  {detail}"), theme::fg(theme::DIM)));
     }
 
-    let mut right = tool_status_spans(t, cx);
+    let (mut right, rel_zones) = tool_status_spans(t, cx, w);
     if cx.compact && w < COMPACT_HIDE_STATUS_BELOW {
         right.clear();
     }
-    compose(left, right, w).0
+    let rw = text::spans_width(&right);
+    let (line, rx) = compose(left, right, w);
+    let zones = if rw > 0 && rw <= w {
+        rel_zones
+            .into_iter()
+            .map(|(x0, x1, hit)| Zone {
+                x0: (rx + x0) as u16,
+                x1: (rx + x1) as u16,
+                hit,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    (line, zones)
 }
 
-/// Right side of the header: status + duration + start time.
-fn tool_status_spans(t: &ToolCall<'_>, cx: &Ctx<'_>) -> Vec<Span<'static>> {
+const DELAY_MIN_LEFT_BUTTONS: usize = 12;
+const DELAY_MIN_LEFT_CLOCK: usize = 16;
+const DELAY_MIN_LEFT_FALLBACK: usize = 8;
+
+/// Right side of the header: status + action buttons / duration + start time.
+fn tool_status_spans(
+    t: &ToolCall<'_>,
+    cx: &Ctx<'_>,
+    w: usize,
+) -> (Vec<Span<'static>>, Vec<(usize, usize, Hit)>) {
     let mut right: Vec<Span<'static>> = Vec::new();
+    let mut zones: Vec<(usize, usize, Hit)> = Vec::new();
     match t.state {
         ToolState::Streaming => right.push(Span::styled("writing…", theme::muted())),
         ToolState::AwaitingPermission => right.push(Span::styled(
@@ -1165,10 +1198,81 @@ fn tool_status_spans(t: &ToolCall<'_>, cx: &Ctx<'_>) -> Vec<Span<'static>> {
         )),
         ToolState::Delayed => {
             let secs = t.run_at.map(|r| text::ceil_secs(r - cx.now)).unwrap_or(0);
-            right.push(Span::styled(
-                format!("runs in {secs}s · esc to cancel"),
-                theme::fg(theme::WARNING),
-            ));
+            if cx.compact {
+                right.push(Span::styled(
+                    format!("runs in {secs}s · esc to cancel"),
+                    theme::fg(theme::WARNING),
+                ));
+                return (right, zones);
+            }
+            let build_buttons =
+                |include_clock: bool| -> (Vec<Span<'static>>, Vec<(usize, usize, Hit)>) {
+                    let mut spans = vec![
+                        Span::styled(format!("runs in {secs}s"), theme::fg(theme::WARNING)),
+                        Span::raw("  "),
+                    ];
+                    let mut z = Vec::new();
+                    let run_x0 = text::spans_width(&spans);
+                    spans.push(Span::styled(
+                        " ^Y ",
+                        Style::new()
+                            .fg(theme::PANEL)
+                            .bg(theme::SUCCESS)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    spans.push(Span::styled(
+                        " Run now ",
+                        Style::new().fg(theme::TEXT).bg(theme::PANEL_HOVER),
+                    ));
+                    let run_x1 = text::spans_width(&spans);
+                    z.push((
+                        run_x0,
+                        run_x1,
+                        Hit::RunToolNow {
+                            call_id: t.call_id.to_string(),
+                        },
+                    ));
+                    spans.push(Span::raw(" "));
+                    let cancel_x0 = text::spans_width(&spans);
+                    spans.push(Span::styled(
+                        " esc ",
+                        Style::new()
+                            .fg(theme::PANEL)
+                            .bg(theme::ERROR)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    spans.push(Span::styled(
+                        " Cancel ",
+                        Style::new().fg(theme::TEXT).bg(theme::PANEL_HOVER),
+                    ));
+                    let cancel_x1 = text::spans_width(&spans);
+                    z.push((cancel_x0, cancel_x1, Hit::CancelDelayedTool));
+                    if include_clock && t.time > 0 {
+                        spans.push(Span::styled(
+                            format!("  {}", text::fmt_clock(t.time)),
+                            theme::fg(theme::DIM),
+                        ));
+                    }
+                    (spans, z)
+                };
+            if t.time > 0 {
+                let (with_clock, z_clock) = build_buttons(true);
+                if text::spans_width(&with_clock) + DELAY_MIN_LEFT_CLOCK <= w {
+                    return (with_clock, z_clock);
+                }
+            }
+            let (plain_btns, z_plain) = build_buttons(false);
+            if text::spans_width(&plain_btns) + DELAY_MIN_LEFT_BUTTONS <= w {
+                return (plain_btns, z_plain);
+            }
+            let full_fallback = format!("runs in {secs}s · esc to cancel");
+            let label = if width(&full_fallback) + DELAY_MIN_LEFT_FALLBACK <= w {
+                full_fallback
+            } else {
+                format!("runs in {secs}s")
+            };
+            right.push(Span::styled(label, theme::fg(theme::WARNING)));
+            return (right, zones);
         }
         ToolState::Running => right.push(Span::styled(
             format!("running {}", text::fmt_elapsed(cx.now - t.time)),
@@ -1197,7 +1301,7 @@ fn tool_status_spans(t: &ToolCall<'_>, cx: &Ctx<'_>) -> Vec<Span<'static>> {
             theme::fg(theme::DIM),
         ));
     }
-    right
+    (right, zones)
 }
 
 /// Errors: the first output line under the collapsed header.

@@ -77,14 +77,14 @@ class ChatSession : public QObject
 	Q_PROPERTY(int loadedEnd READ loadedEnd NOTIFY windowChanged)
 	Q_PROPERTY(bool thinkingExpanded READ thinkingExpanded NOTIFY expansionChanged)
 	Q_PROPERTY(bool detailsExpanded READ detailsExpanded NOTIFY expansionChanged)
-	// The newest tool call waits out its start delay; Esc in the input box cancels it.
+	// The newest tool call waits out its start delay; Ctrl+Enter runs it now, Esc cancels it.
 	Q_PROPERTY(bool lastToolDelayed READ lastToolDelayed NOTIFY toolsChanged)
 	// Tool calls waiting for the user's permission, the oldest first.
 	Q_PROPERTY(int permissionCount READ permissionCount NOTIFY toolsChanged)
 	// The card for the model's question, if it asks one.
 	Q_PROPERTY(refgui::session::QuestionPrompt* question READ question CONSTANT)
-	// The keys may answer what the user is asked (the question, else the oldest permission request): it has been shown
-	// for PermissionGuard, and the card's text field is not being typed in.
+	// The keys may answer the question: it has been shown for PermissionGuard, and the card's text
+	// field is not being typed in.
 	Q_PROPERTY(bool answerKeysActive READ answerKeysActive NOTIFY answerChanged)
 
 public:
@@ -156,7 +156,7 @@ public:
 	bool lastToolDelayed() const;
 	int permissionCount() const;
 	refgui::session::QuestionPrompt* question() { return &m_question; }
-	bool answerKeysActive() const { return m_guardPassed && !m_question.isEditing(); }
+	bool answerKeysActive() const { return m_question.isActive() && m_guardPassed && !m_question.isEditing(); }
 
 	// Precondition: !busy and `text` is not blank.
 	Q_INVOKABLE void send(const QString& text);
@@ -169,13 +169,14 @@ public:
 	// Starts the guard time again for what the user is asked now, if anything: the view calls it when this session
 	// gets the keyboard (focus, zoom, being shown), so that a key meant for something else does not answer.
 	Q_INVOKABLE void restartAnswerGuard();
-	// Offers a key press to what the user is asked, as the TUI and the WebUI do. For a permission request, a,
-	// Enter, s, d and Esc answer it; for a question, the keys of the card (QuestionPrompt::handleKey) do. Any
-	// other typing is theirs until it is answered. True when the key is used.
-	// Always false while the keys are not active, so the input box takes the typing meanwhile.
+	// Offers a key press to what the user is asked or a delayed tool call. For a question, the keys of
+	// the card (QuestionPrompt::handleKey) apply once answerKeysActive() is true; for a permission
+	// request, Ctrl+Enter / Ctrl+Shift+Enter / Esc answer immediately without a guard delay; for a
+	// delayed tool call, Ctrl+Enter runs it now. Any other key returns false so the input box keeps it.
 	Q_INVOKABLE bool answerKey(int key, const QString& text, int modifiers, bool autoRepeat);
-	// The same as the Cancel button on a delayed tool call.
+	// The same as the Cancel and Run now buttons on a delayed tool call.
 	Q_INVOKABLE void cancelDelayedTool();
+	Q_INVOKABLE void runDelayedTool(const QString& callId = {});
 	// Takes back a message of the user and everything after it; the text and pictures return to
 	// the input box (draftRestored).
 	Q_INVOKABLE void undo(const QString& messageId);
@@ -242,6 +243,7 @@ private:
 	QCoro::Task<> sendPrompt(QString text);
 	QCoro::Task<> sendAbort();
 	QCoro::Task<> sendRetryNow();
+	QCoro::Task<> sendRunDelayedTool(QString callId);
 	QCoro::Task<> fetchOlder();
 	QCoro::Task<> fetchNewer();
 	QCoro::Task<> runJumpToMessage(int target1Based);
@@ -254,11 +256,11 @@ private:
 	void beginJump();
 	void endJump();
 	QCoro::Task<> sendQuestionReply(QString callId, std::optional<QList<QStringList>> answers);
-	// Answers the oldest request by the keys. Does nothing unless answerKeysActive and no question is asked.
+	// Answers the oldest permission request by the keys. Does nothing if a question is asked.
 	void answerOldestPermission(bool allow, bool always);
 	void syncQuestion();
 	void trackAnswerTarget();
-	bool permissionKey(int key, const QString& text, Qt::KeyboardModifiers held, bool autoRepeat);
+	bool permissionKey(int key, Qt::KeyboardModifiers held, bool autoRepeat);
 	bool questionKey(int key, const QString& text, Qt::KeyboardModifiers held, bool autoRepeat);
 	// The key press typed a printable character.
 	static bool isTypedText(const QString& text);

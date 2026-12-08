@@ -55,6 +55,7 @@ Parsed<RemovedPrompt> parseUndoResult(const QJsonObject& result);              /
 Parsed<QStringList> parseFilesResult(const QJsonObject& result);               // list_files
 Parsed<QList<NamedImage>> parseNamedImages(const QJsonValue& images);          // `images` of remove_queued and undo
 Parsed<RetryNowResult> parseRetryNowResult(const QJsonObject& result);         // retry_now
+Parsed<RunToolNowResult> parseRunToolNowResult(const QJsonObject& result);   // run_tool_now
 Parsed<QList<StashGroup>> parseGroupsResult(const QJsonObject& result);        // list_groups, rename/lock/delete/add/move/remove/merge
 Parsed<StashGroupResult> parseStashAllResult(const QJsonObject& result);       // stash_all
 Parsed<StashGroupResult> parseCreateGroupResult(const QJsonObject& result);    // create_group

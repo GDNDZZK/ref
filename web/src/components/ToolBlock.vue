@@ -24,7 +24,6 @@ import { useNoticesStore } from '../stores/notices.ts'
 import Chevron from './Chevron.vue'
 import DiffView from './DiffView.vue'
 import Icon from './Icon.vue'
-import TextButton from './TextButton.vue'
 import TodoList from './TodoList.vue'
 import ToolBody from './ToolBody.vue'
 import ToolPermission from './ToolPermission.vue'
@@ -55,6 +54,11 @@ const delayFraction = computed(() =>
   countdown.total.value > 0 ? countdown.remaining.value / countdown.total.value : 0,
 )
 
+const runNowKey = computed(() =>
+  typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '')
+    ? '⌘↵'
+    : 'Ctrl+↵',
+)
 const isTodo = computed(() => props.block.name === 'todo')
 const todos = computed(() => (isTodo.value ? parseTodos(props.block.input) : []))
 const detail = computed(() => toolDetail(props.block.name, props.block.input))
@@ -87,6 +91,7 @@ const expanded = computed(() => {
 const showPermission = ref(false) // once a request was there, the section stays to fold away
 const showQuestion = ref(false) // the same for the questions
 const bodyBuilt = ref(false) // built on first open, so a long list stays cheap
+const showDelayed = ref(false) // once delayed, the bar stays to fold away
 
 watch(
   () => props.block.permission,
@@ -99,6 +104,13 @@ watch(
   () => props.block.question,
   (request) => {
     if (request) showQuestion.value = true
+  },
+  { immediate: true },
+)
+watch(
+  delayed,
+  (isDelayed) => {
+    if (isDelayed) showDelayed.value = true
   },
   { immediate: true },
 )
@@ -166,6 +178,10 @@ function answerQuestion(answers: string[][] | null): void {
 function cancel(): void {
   session.stop().catch((error) => notices.pushError(error))
 }
+
+function runNow(): void {
+  session.runDelayedTool(props.block.callId).catch((error) => notices.pushError(error))
+}
 </script>
 
 <template>
@@ -197,7 +213,6 @@ function cancel(): void {
         <span v-if="block.purpose" class="purpose">{{ block.purpose }}</span>
         <span v-if="detail" class="detail">{{ detail }}</span>
       </span>
-      <span v-if="delayed" @click.stop><TextButton :label="t('tool.cancel')" @click="cancel" /></span>
       <span class="status" :class="[state, { 'awaiting-answer': awaitingAnswer }]">{{ statusText }}</span>
       <span v-if="block.time > 0" class="clock">{{ formatClock(block.time) }}</span>
       <Chevron class="chevron" :class="{ open: expanded, hidden: !hasContent || awaitingPermission }" />
@@ -247,6 +262,24 @@ function cancel(): void {
       :waiting="Math.max(0, session.permissions.length - 1)"
       @answer="answer"
     />
+    <div v-if="showDelayed" class="delay-bar" :class="{ open: delayed }">
+      <div class="fold">
+        <div class="section">
+          <div class="choices">
+            <button type="button" class="choice success" data-delay-action="run-now" @click="runNow">
+              <Icon icon="check-16" />
+              <span class="label">{{ t('tool.runNow') }}</span>
+              <kbd>{{ runNowKey }}</kbd>
+            </button>
+            <button type="button" class="choice danger" data-delay-action="cancel" @click="cancel">
+              <Icon icon="close-16" />
+              <span class="label">{{ t('tool.cancel') }}</span>
+              <kbd>Esc</kbd>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
     <span class="outline" />
   </div>
 </template>
@@ -474,5 +507,76 @@ function cancel(): void {
   font-size: var(--small-font-size);
   line-height: 18px;
   overflow-wrap: anywhere;
+}
+
+.delay-bar {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows var(--motion-standard) var(--motion-ease);
+}
+
+.delay-bar.open {
+  grid-template-rows: 1fr;
+}
+
+.section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border);
+}
+
+.choices {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.choice {
+  --tone: var(--accent);
+  --tone-text: var(--accent-text);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--radius-small);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tone) 50%, transparent);
+  color: var(--tone-text);
+  font-size: var(--small-font-size);
+  transition: background-color var(--motion-quick) var(--motion-ease);
+}
+
+.choice.success {
+  --tone: var(--success);
+  --tone-text: var(--success-text);
+}
+
+.choice.danger {
+  --tone: var(--danger);
+  --tone-text: var(--danger-text);
+}
+
+.choice:hover {
+  background: color-mix(in srgb, var(--tone) 12%, transparent);
+}
+
+.choice:active {
+  background: color-mix(in srgb, var(--tone) 22%, transparent);
+}
+
+kbd {
+  display: grid;
+  place-items: center;
+  min-width: 18px;
+  width: auto;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 4px;
+  box-shadow: inset 0 0 0 1px var(--tone-text);
+  font: 11px var(--font-mono);
+  white-space: nowrap;
 }
 </style>

@@ -407,3 +407,53 @@ fn snapshot_and_reset_last_compaction_seq_optional_and_roundtrips() {
         other => panic!("not reset: {other:?}"),
     }
 }
+
+#[test]
+fn run_tool_now_optional_call_id_and_roundtrip() {
+    let without_call_id: ClientFrame = serde_json::from_value(json!({
+        "id": 61,
+        "op": "run_tool_now",
+        "session_id": "ses_1"
+    }))
+    .unwrap();
+    match &without_call_id.req {
+        Request::RunToolNow {
+            session_id,
+            call_id,
+        } => {
+            assert_eq!(session_id, "ses_1");
+            assert_eq!(*call_id, None);
+        }
+        other => panic!("not run_tool_now: {other:?}"),
+    }
+    let omitted_val = serde_json::to_value(&without_call_id).unwrap();
+    assert_eq!(
+        omitted_val,
+        json!({
+            "id": 61,
+            "op": "run_tool_now",
+            "session_id": "ses_1"
+        })
+    );
+
+    let with_call_id = ClientFrame {
+        id: Some(62),
+        req: Request::RunToolNow {
+            session_id: "ses_1".into(),
+            call_id: Some("call_1".into()),
+        },
+    };
+    let encoded = serde_json::to_string(&with_call_id).unwrap();
+    assert!(encoded.contains("\"call_id\":\"call_1\""), "{encoded}");
+    let back: ClientFrame = serde_json::from_str(&encoded).unwrap();
+    match back.req {
+        Request::RunToolNow {
+            session_id,
+            call_id,
+        } => {
+            assert_eq!(session_id, "ses_1");
+            assert_eq!(call_id.as_deref(), Some("call_1"));
+        }
+        other => panic!("not run_tool_now: {other:?}"),
+    }
+}

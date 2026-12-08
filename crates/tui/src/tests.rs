@@ -628,10 +628,13 @@ impl MockApp {
         render(&mut self.app, 100, 30);
     }
 
-    /// Keys right after the modal opens are ignored; wait then answer it.
-    async fn answer_permission(&mut self, key: char) {
-        tokio::time::sleep(PAST_GRACE).await;
-        press(&mut self.app, KeyCode::Char(key));
+    /// Answer the active permission modal (`true` = allow once, `false` = deny).
+    async fn answer_permission(&mut self, allow: bool) {
+        if allow {
+            press_with(&mut self.app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        } else {
+            press(&mut self.app, KeyCode::Esc);
+        }
         assert!(self.app.active_permission().is_none());
     }
 
@@ -639,7 +642,7 @@ impl MockApp {
     async fn start_allowed() -> Self {
         let mut m = Self::start().await;
         m.wait_for_permission().await;
-        m.answer_permission('a').await;
+        m.answer_permission(true).await;
         m
     }
 
@@ -698,7 +701,7 @@ async fn mock_first_turn_streams_and_asks_permission() {
     assert!(s.contains("Permission required"));
     assert!(s.contains("Allow once"));
 
-    m.answer_permission('a').await;
+    m.answer_permission(true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -869,7 +872,7 @@ async fn mock_watch_mode_tiles_focus_and_back_to_chat() {
         s_perm.contains("Permission required · Draft the design doc"),
         "{s_perm}"
     );
-    m.answer_permission('d').await;
+    m.answer_permission(false).await;
     assert!(m.app.watch.focus.is_none(), "no auto-focus");
     type_text(&mut m.app, "x");
     assert!(m.app.watch.inputs.values().all(|e| e.is_empty()));
@@ -918,7 +921,6 @@ async fn permission_modal_keys_then_quit() {
         }
     }
     assert!(app.active_permission().is_some());
-    tokio::time::sleep(PAST_GRACE).await;
     for k in [
         key(KeyCode::Char('x'), KeyModifiers::CONTROL),
         key(KeyCode::Char('w'), KeyModifiers::NONE),
@@ -1535,19 +1537,17 @@ fn keys_typed_as_permission_opens_go_to_editor() {
         s.contains("Permission required") && s.contains("$ ls -la"),
         "{s}"
     );
-    // Within the grace period: 'a' / 'd' must not answer the modal; they are typed text.
-    type_text(&mut app, "ad");
-    press(&mut app, KeyCode::Enter);
+    // Permission modal has no grace period, and plain typing goes straight to the editor.
+    type_text(&mut app, "asd");
     assert!(
         app.active_permission().is_some(),
-        "modal not answered by early keys"
+        "plain a/s/d must not answer the permission modal"
     );
-    assert_eq!(app.editor.text, "ad");
-    // After the grace period the modal reacts.
-    app.perm.as_mut().unwrap().opened -= PAST_GRACE;
-    press(&mut app, KeyCode::Char('a'));
+    assert_eq!(app.editor.text, "asd");
+    // Ctrl+Y immediately answers the permission modal without waiting for grace.
+    press_with(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
     assert!(app.active_permission().is_none());
-    assert_eq!(app.editor.text, "ad");
+    assert_eq!(app.editor.text, "asd");
     // The modal is sized to its content, not the full screen height.
     let mut app = test_app(false);
     let req = PermissionRequest {
@@ -6682,21 +6682,24 @@ fn single_line_editor_horizontal_scroll_and_help_and_narrow_permission() {
             preview: None,
         },
     });
-    render(&mut app, 80, 22);
-    app.perm.as_mut().unwrap().opened -= PAST_GRACE;
     let (_, wide_s) = render(&mut app, 80, 22);
     assert!(
-        wide_s.contains("Allow once") && wide_s.contains("Always allow"),
+        wide_s.contains("^↵/^Y")
+            && wide_s.contains("Allow once")
+            && wide_s.contains("^⇧↵/^S")
+            && wide_s.contains("Always allow")
+            && wide_s.contains("esc")
+            && wide_s.contains("Deny"),
         "{wide_s}"
     );
-    let (_, mid_s) = render(&mut app, 40, 22);
+    let (_, mid_s) = render(&mut app, 44, 22);
     assert!(
         mid_s.contains("Once") && mid_s.contains("Always") && mid_s.contains("Deny"),
         "{mid_s}"
     );
-    let (_, narrow_s) = render(&mut app, 22, 22);
+    let (_, narrow_s) = render(&mut app, 24, 22);
     assert!(
-        narrow_s.contains(" a ") && narrow_s.contains(" s ") && narrow_s.contains(" d "),
+        narrow_s.contains(" ^Y ") && narrow_s.contains(" ^S ") && narrow_s.contains(" esc "),
         "{narrow_s}"
     );
 }
@@ -10118,4 +10121,222 @@ fn assistant_footer_formats_provider_prefix_with_and_without_provider() {
     }
     let (_, s) = render(&mut app, 120, 30);
     assert!(s.contains("Build · local-model"), "{s}");
+}
+
+#[test]
+fn delayed_tool_buttons_click_and_shortcuts_work() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let (mut app, mut rx) = test_app_with_requests(false);
+    let now = ref_proto::now_ms();
+    let mut part = tool(
+        "call_delay_1",
+        "bash",
+        "Run checks",
+        json!({"command": "cargo test"}),
+        ToolState::Delayed,
+        None,
+        now,
+        None,
+    );
+    if let Part::Tool { run_at, .. } = &mut part {
+        *run_at = Some(now + 12_000);
+    }
+    let delay_msg = Message {
+        id: "m_delay".into(),
+        role: Role::Assistant,
+        time: now,
+        time_end: None,
+        source: MessageSource::Human,
+        parts: vec![part],
+        model: None,
+        agent: Some("build".into()),
+        usage: None,
+        error: None,
+    };
+    app.views
+        .get_mut(TEST_SESSION)
+        .unwrap()
+        .apply(SessionEvent::Message {
+            message: delay_msg.clone(),
+        });
+
+    let (_, s) = render(&mut app, 110, 30);
+    assert!(
+        s.contains("^Y") && s.contains("Run now") && s.contains("esc") && s.contains("Cancel"),
+        "{s}"
+    );
+    let y = row_of(&s, "Run now") as u16;
+    let line = s.lines().nth(y as usize).unwrap();
+    let run_x = text::width(&line[..line.find("Run now").unwrap()]) as u16;
+    let cancel_x = text::width(&line[..line.find("Cancel").unwrap()]) as u16;
+    app.screen = ratatui::layout::Rect::new(0, 0, 110, 30);
+    let _ = drain_requests(&mut rx);
+
+    // Clicking `Run now` sends Request::RunToolNow with call_id and does NOT toggle expansion.
+    send_mouse(&mut app, MouseEventKind::Down(MouseButton::Left), run_x, y);
+    send_mouse(&mut app, MouseEventKind::Up(MouseButton::Left), run_x, y);
+    let sent = drain_requests(&mut rx);
+    assert!(
+        sent.iter().any(|f| matches!(
+            &f.req,
+            Request::RunToolNow { session_id, call_id }
+            if session_id == TEST_SESSION && call_id.as_deref() == Some("call_delay_1")
+        )),
+        "{sent:?}"
+    );
+    assert!(
+        app.views[TEST_SESSION]
+            .chat
+            .toggled
+            .get("m_delay")
+            .is_none_or(|t| t.is_empty()),
+        "clicking Run now button must not toggle tool expansion"
+    );
+
+    // Clicking `Cancel` sends Request::Abort and does NOT toggle expansion.
+    send_mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        cancel_x,
+        y,
+    );
+    send_mouse(&mut app, MouseEventKind::Up(MouseButton::Left), cancel_x, y);
+    let sent = drain_requests(&mut rx);
+    assert!(
+        sent.iter()
+            .any(|f| matches!(&f.req, Request::Abort { session_id } if session_id == TEST_SESSION)),
+        "{sent:?}"
+    );
+    assert!(
+        app.views[TEST_SESSION]
+            .chat
+            .toggled
+            .get("m_delay")
+            .is_none_or(|t| t.is_empty())
+    );
+
+    // Ctrl+Y and Ctrl+Enter in chat send RunToolNow with call_id.
+    press_with(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+    let sent = drain_requests(&mut rx);
+    assert!(sent.iter().any(|f| matches!(
+        &f.req,
+        Request::RunToolNow { session_id, call_id }
+        if session_id == TEST_SESSION && call_id.as_deref() == Some("call_delay_1")
+    )));
+    press_with(&mut app, KeyCode::Enter, KeyModifiers::CONTROL);
+    let sent = drain_requests(&mut rx);
+    assert!(sent.iter().any(|f| matches!(
+        &f.req,
+        Request::RunToolNow { session_id, call_id }
+        if session_id == TEST_SESSION && call_id.as_deref() == Some("call_delay_1")
+    )));
+
+    // Watch mode focused tile also sends RunToolNow on Ctrl+Y / Ctrl+Enter.
+    app.mode = Mode::Watch;
+    let bg = bg_session("ses_bg_delay", "bg-delay", SessionStatus::Running, 0);
+    let mut bg_view = SessionView::new(bg.clone(), false);
+    bg_view.apply(SessionEvent::Message { message: delay_msg });
+    app.live.push(bg);
+    app.views.insert("ses_bg_delay".into(), bg_view);
+    app.watch.focus = Some("ses_bg_delay".into());
+    let _ = drain_requests(&mut rx);
+    press_with(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+    assert!(drain_requests(&mut rx).iter().any(|f| matches!(
+        &f.req,
+        Request::RunToolNow { session_id, call_id }
+        if session_id == "ses_bg_delay" && call_id.as_deref() == Some("call_delay_1")
+    )));
+    press_with(&mut app, KeyCode::Enter, KeyModifiers::CONTROL);
+    assert!(drain_requests(&mut rx).iter().any(|f| matches!(
+        &f.req,
+        Request::RunToolNow { session_id, call_id }
+        if session_id == "ses_bg_delay" && call_id.as_deref() == Some("call_delay_1")
+    )));
+}
+
+#[test]
+fn permission_modal_new_shortcuts_immediate_and_typing_passthrough() {
+    let (mut app, mut rx) = test_app_with_requests(false);
+    let push_perm = |app: &mut App, cid: &str| {
+        app.views
+            .get_mut(TEST_SESSION)
+            .unwrap()
+            .apply(SessionEvent::Permission {
+                request: PermissionRequest {
+                    session_id: TEST_SESSION.into(),
+                    message_id: "m_p".into(),
+                    call_id: cid.into(),
+                    tool: "bash".into(),
+                    purpose: "Run test".into(),
+                    input: json!({"command": "cargo test"}),
+                    time: 0,
+                    preview: None,
+                },
+            });
+    };
+
+    // 1. Ctrl+Enter immediately allows once (no 350ms grace).
+    push_perm(&mut app, "c_enter");
+    render(&mut app, 100, 30);
+    let _ = drain_requests(&mut rx);
+    // Plain a/s/d type into editor while modal stays open.
+    type_text(&mut app, "asd");
+    assert_eq!(app.editor.text, "asd");
+    assert!(app.active_permission().is_some());
+    press_with(&mut app, KeyCode::Enter, KeyModifiers::CONTROL);
+    assert!(app.active_permission().is_none());
+    assert!(drain_requests(&mut rx).iter().any(|f| matches!(
+        &f.req,
+        Request::PermissionReply { call_id, allow: true, always: false, .. } if call_id == "c_enter"
+    )));
+
+    // 2. Ctrl+Y immediately allows once.
+    push_perm(&mut app, "c_y");
+    let _ = drain_requests(&mut rx);
+    press_with(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+    assert!(app.active_permission().is_none());
+    assert!(drain_requests(&mut rx).iter().any(|f| matches!(
+        &f.req,
+        Request::PermissionReply { call_id, allow: true, always: false, .. } if call_id == "c_y"
+    )));
+
+    // 3. Ctrl+Shift+Enter and Ctrl+S immediately allow always.
+    push_perm(&mut app, "c_shift_enter");
+    let _ = drain_requests(&mut rx);
+    press_with(
+        &mut app,
+        KeyCode::Enter,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
+    assert!(app.active_permission().is_none());
+    assert!(drain_requests(&mut rx).iter().any(|f| matches!(
+        &f.req,
+        Request::PermissionReply { call_id, allow: true, always: true, .. } if call_id == "c_shift_enter"
+    )));
+
+    push_perm(&mut app, "c_s");
+    let _ = drain_requests(&mut rx);
+    press_with(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    assert!(app.active_permission().is_none());
+    assert!(drain_requests(&mut rx).iter().any(|f| matches!(
+        &f.req,
+        Request::PermissionReply { call_id, allow: true, always: true, .. } if call_id == "c_s"
+    )));
+
+    // 4. Esc immediately denies (after dismissing shell mode if active).
+    push_perm(&mut app, "c_esc");
+    app.shell_mode = true;
+    let _ = drain_requests(&mut rx);
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.shell_mode);
+    assert!(
+        app.active_permission().is_some(),
+        "first esc exits shell mode"
+    );
+    press(&mut app, KeyCode::Esc);
+    assert!(app.active_permission().is_none());
+    assert!(drain_requests(&mut rx).iter().any(|f| matches!(
+        &f.req,
+        Request::PermissionReply { call_id, allow: false, always: false, .. } if call_id == "c_esc"
+    )));
 }

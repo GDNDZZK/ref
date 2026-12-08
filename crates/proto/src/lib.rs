@@ -1427,6 +1427,15 @@ pub enum Request {
     RetryNow {
         session_id: String,
     },
+    /// Immediately end the pre-execution delay of a delayed tool call and run it now.
+    /// When `call_id` is given, only skips if that specific call is currently delayed.
+    /// -> `{ran: bool}`
+    RunToolNow {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        call_id: Option<String>,
+    },
     /// List all stash groups ordered by recency. -> `{groups: [StashGroup]}`
     ListGroups,
     /// Stash every currently live session into a new group. -> `{group: Option<StashGroup>, groups: [StashGroup]}`

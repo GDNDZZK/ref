@@ -478,6 +478,16 @@ fn requests() -> Samples<ClientFrame> {
             "retry_now",
             frame(46, Request::RetryNow { session_id: sid() }),
         ),
+        (
+            "run_tool_now",
+            frame(
+                61,
+                Request::RunToolNow {
+                    session_id: sid(),
+                    call_id: Some(CALL_ID.into()),
+                },
+            ),
+        ),
         ("list_groups", frame(47, Request::ListGroups)),
         (
             "stash_all",
@@ -803,6 +813,7 @@ fn server_frames() -> Samples<ServerFrame> {
             ),
         ),
         ("response_retry_now", response(46, json!({"retried": true}))),
+        ("response_run_tool_now", response(61, json!({"ran": true}))),
         (
             "response_list_groups",
             response(47, json!({"groups": [stash_group()]})),

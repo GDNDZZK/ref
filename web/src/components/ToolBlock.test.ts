@@ -45,6 +45,7 @@ function mountToolBlock(block: ToolBlockModel, detailsExpanded = false) {
     answerPermission: vi.fn().mockResolvedValue(undefined),
     answerQuestion: vi.fn().mockResolvedValue(undefined),
     stop: vi.fn().mockResolvedValue(undefined),
+    runDelayedTool: vi.fn().mockResolvedValue(true),
     questionForm: vi.fn(),
   })
 
@@ -126,5 +127,35 @@ describe('ToolBlock', () => {
     expect(wrapper.text()).toContain('src/parser.rs')
     expect(wrapper.text()).toContain('Output')
     expect(wrapper.text()).toContain('Edited src/parser.rs')
+  })
+
+  it('renders bottom .delay-bar with Run now and Cancel buttons when delayed', async () => {
+    const delayedBlock: ToolBlockModel = {
+      ...blockFromPart(editWarningsPart as unknown as ToolPart),
+      callId: 'c_delay',
+      state: 'delayed',
+      runAt: Date.now() + 5000,
+    }
+    const wrapper = mountToolBlock(delayedBlock, false)
+
+    expect(wrapper.find('.header button').exists()).toBe(false)
+    expect(wrapper.find('.delay-bar.open').exists()).toBe(true)
+    expect(wrapper.find('.body.open').exists()).toBe(false)
+
+    const runNowBtn = wrapper.get('[data-delay-action="run-now"]')
+    const cancelBtn = wrapper.get('[data-delay-action="cancel"]')
+    const expectedKey = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '')
+      ? '⌘↵'
+      : 'Ctrl+↵'
+    expect(runNowBtn.text()).toContain('Run now')
+    expect(runNowBtn.get('kbd').text()).toBe(expectedKey)
+    expect(cancelBtn.text()).toContain('Cancel')
+    expect(cancelBtn.get('kbd').text()).toBe('Esc')
+
+    await runNowBtn.trigger('click')
+    expect(wrapper.session.runDelayedTool).toHaveBeenCalledWith('c_delay')
+
+    await cancelBtn.trigger('click')
+    expect(wrapper.session.stop).toHaveBeenCalledTimes(1)
   })
 })

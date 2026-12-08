@@ -636,6 +636,7 @@ describe('Transcript: session error', () => {
     const { transcript } = setup()
     transcript.load(snapshot([assistantMessage('a1', [toolPart('c1', 'delayed')])]))
     expect(transcript.lastToolDelayed).toBe(true)
+    expect(transcript.lastDelayedCallId).toBe('c1')
   })
 })
 

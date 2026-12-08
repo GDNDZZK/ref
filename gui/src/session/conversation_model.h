@@ -93,6 +93,7 @@ public:
 		qsizetype awaitingPermission = 0;
 		QString oldestAwaitingCallId; // the request the keys answer
 		bool lastToolDelayed = false; // the newest tool call waits out its start delay
+		QString lastDelayedCallId;    // the delayed tool call when lastToolDelayed is true
 
 		bool operator==(const ToolSummary&) const = default;
 	};

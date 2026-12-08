@@ -652,6 +652,7 @@ void TestConversationModel::summarisesWhatToolsAskOfTheUser()
 	QCOMPARE(model.toolSummary().awaitingPermission, 2);
 	QCOMPARE(model.toolSummary().oldestAwaitingCallId, u"c1"_s);
 	QVERIFY(model.toolSummary().lastToolDelayed);
+	QCOMPARE(model.toolSummary().lastDelayedCallId, u"c3"_s);
 	QVERIFY(changed.count() >= 1);
 
 	model.setPart(u"a1"_s, 0, call(u"c1"_s, ToolState::Running));
@@ -660,10 +661,12 @@ void TestConversationModel::summarisesWhatToolsAskOfTheUser()
 
 	model.setPart(u"a1"_s, 2, call(u"c3"_s, ToolState::Running));
 	QVERIFY(!model.toolSummary().lastToolDelayed);
+	QVERIFY(model.toolSummary().lastDelayedCallId.isEmpty());
 
 	model.reset({});
 	QCOMPARE(model.toolSummary().awaitingPermission, 0);
 	QVERIFY(model.toolSummary().oldestAwaitingCallId.isEmpty());
+	QVERIFY(model.toolSummary().lastDelayedCallId.isEmpty());
 }
 
 void TestConversationModel::showsMarkdownWithoutImagesOrTags()

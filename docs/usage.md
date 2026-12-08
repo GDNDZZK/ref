@@ -188,17 +188,19 @@ Agents with `can_spawn` enabled (the `build` agent by default) can start backgro
 
 When a tool call needs permission, the TUI shows the call and asks:
 
-- `a`: allow this call
-- `s`: allow every call of this tool for the rest of the session
-- `d`: deny; the model is told and continues
+- `ctrl+enter` or `ctrl+y`: allow this call
+- `ctrl+shift+enter` or `ctrl+s`: allow every call of this tool for the rest of the session
+- `esc`: deny; the model is told and continues (closes an open completion popup or exits shell mode first)
+
+Permission keys act immediately without a guard delay and leave normal typing in the input box unaffected (`page up`/`page down`, or `↑`/`↓` when the input box is empty, scroll the modal).
 
 For `edit` and `write`, the request includes a preview diff of what will change before you answer (computed when the request is created; the file may change if you wait).
 
-When a tool has a delay, a countdown is shown before it runs, and `esc` cancels the call. Both are set in the configuration: see [Permissions](configuration.md#permissions) and [Tool delays](configuration.md#tool-delays).
+When a tool has a delay, a countdown is shown before it runs, with *Run now* (`ctrl+enter`, `ctrl+y`, or clicking `Run now`) to skip the remaining wait and run immediately, and *Cancel* (`esc`, or clicking `Cancel`) to cancel the call. Both are set in the configuration: see [Permissions](configuration.md#permissions) and [Tool delays](configuration.md#tool-delays).
 
 ## Questions from the model
 
-The model can ask you to choose with the [`question` tool](tools.md#question). The TUI shows a dialog and the session waits for your answer; a session with an open question shows `? waiting for your answer` in the status line, in every window. Background sessions ask too: they show up in the session list like a pending permission and send a notification. Like a permission request, the dialog ignores `enter`, digits and `esc` for a moment after it opens, so a key you were typing does not answer it.
+The model can ask you to choose with the [`question` tool](tools.md#question). The TUI shows a dialog and the session waits for your answer; a session with an open question shows `? waiting for your answer` in the status line, in every window. Background sessions ask too: they show up in the session list like a pending permission and send a notification. The dialog ignores `enter`, digits and `esc` for a moment after it opens, so a key you were typing does not answer it.
 
 For one single-choice question the dialog is a list:
 

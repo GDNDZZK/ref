@@ -115,6 +115,7 @@ public:
 	QCoro::Task<Result<proto::PromptResult>> send(QString text, QList<proto::ImageData> images = {});
 	QCoro::Task<Result<void>> abort();
 	QCoro::Task<Result<proto::RetryNowResult>> retryNow();
+	QCoro::Task<Result<proto::RunToolNowResult>> runDelayedTool(QString callId = {});
 	QCoro::Task<Result<void>> permissionReply(QString callId, bool allow, bool always);
 	// One list of answers per question, in order (empty: not answered); none dismisses the questions. The
 	// question stays pending until the backend reports it resolved.

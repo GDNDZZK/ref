@@ -166,7 +166,7 @@ Item {
 					id: allow
 					iconName: "check"
 					label: qsTr("Allow")
-					keyName: "a"
+					keyName: Qt.platform.os === "osx" ? "⌘↵" : "Ctrl+↵"
 					tint: Theme.success
 					textTint: Theme.successText
 					onClicked: section.answered(true, false)
@@ -174,7 +174,7 @@ Item {
 				PermissionButton {
 					iconName: "check-all"
 					label: qsTr("Allow for session")
-					keyName: "s"
+					keyName: Qt.platform.os === "osx" ? "⌘⇧↵" : "Ctrl+⇧↵"
 					tint: Theme.accent
 					textTint: Theme.accentText
 					onClicked: section.answered(true, true)
@@ -182,7 +182,7 @@ Item {
 				PermissionButton {
 					iconName: "close"
 					label: qsTr("Deny")
-					keyName: "d"
+					keyName: "Esc"
 					tint: Theme.danger
 					textTint: Theme.dangerText
 					onClicked: section.answered(false, false)

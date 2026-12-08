@@ -7,7 +7,7 @@ import RefGui
 
 // A tool call: its state, what it does and, on demand, its input and output. A call that
 // waits for permission opens and asks for it in the card; one that waits to start can be
-// cancelled from the card.
+// run now or cancelled from the card.
 Block {
 	id: block
 
@@ -53,7 +53,7 @@ Block {
 	readonly property string firstOutputLine: ToolInfo.firstLine(output)
 
 	property bool ready: false
-	folding: failureAnim.running || previewAnim.running || bodyAnim.running || permission.animating
+	folding: failureAnim.running || previewAnim.running || bodyAnim.running || permission.animating || delayAnim.running
 	Component.onCompleted: ready = true
 
 	// What the right end of the header says, and in which color.
@@ -102,7 +102,7 @@ Block {
 	Rectangle {
 		id: card
 		width: block.columnWidth
-		height: header.height + failure.height + previewBox.height + body.height + permission.height
+		height: header.height + failure.height + previewBox.height + body.height + permission.height + delaySection.height
 		radius: Theme.radius
 		color: hover.hovered && block.hasDetails ? Theme.surfaceHover : Theme.surface
 		border.color: block.needsAttention ? Qt.alpha(Theme.warning, block.attentionBorderOpacity) : Theme.border
@@ -209,11 +209,6 @@ Block {
 						font.family: Theme.monoFamily
 						font.pixelSize: Theme.smallFontSize
 					}
-				}
-				TextButton {
-					visible: block.delayed
-					text: qsTr("Cancel")
-					onClicked: block.chat.cancelRequested()
 				}
 				Text {
 					textFormat: Text.PlainText
@@ -373,6 +368,62 @@ Block {
 			preview: block.permissionPreview
 			othersWaiting: block.chat.permissionCount - 1
 			onAnswered: (allow, always) => block.chat.permissionAnswered(block.callId, allow, always)
+		}
+
+		Item {
+			id: delaySection
+
+			readonly property int padding: 14
+			readonly property int rowSpacing: 8
+			readonly property int dividerHeight: 1
+			readonly property int topGap: 2
+			readonly property int bottomTrim: 4
+			readonly property real contentHeight: delayRow.y + delayRow.height + padding - bottomTrim
+			property real openProgress: block.delayed ? 1 : 0
+
+			y: header.height + failure.height + previewBox.height + body.height + permission.height
+			width: parent.width
+			height: openProgress === 1 ? contentHeight : Math.round(contentHeight * openProgress)
+			visible: height > 0
+			enabled: block.delayed
+			clip: true
+
+			Behavior on openProgress {
+				enabled: block.ready
+				NumberAnimation { id: delayAnim; duration: Motion.standard; easing.type: Motion.ease }
+			}
+
+			Rectangle {
+				width: parent.width
+				height: delaySection.dividerHeight
+				color: Theme.border
+			}
+
+			Row {
+				id: delayRow
+				x: delaySection.padding
+				y: delaySection.dividerHeight + delaySection.rowSpacing + delaySection.topGap
+				spacing: delaySection.rowSpacing
+
+				PermissionButton {
+					objectName: "toolDelayRunNowButton"
+					iconName: "check"
+					label: qsTr("Run now")
+					keyName: Qt.platform.os === "osx" ? "⌘↵" : "Ctrl+↵"
+					tint: Theme.success
+					textTint: Theme.successText
+					onClicked: block.chat.runNowRequested(block.callId)
+				}
+				PermissionButton {
+					objectName: "toolDelayCancelButton"
+					iconName: "close"
+					label: qsTr("Cancel")
+					keyName: "Esc"
+					tint: Theme.danger
+					textTint: Theme.dangerText
+					onClicked: block.chat.cancelRequested()
+				}
+			}
 		}
 	}
 

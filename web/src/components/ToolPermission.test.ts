@@ -54,4 +54,12 @@ describe('ToolPermission', () => {
     expect(wrapper.get('.removed').text()).toBe('-5')
     expect(wrapper.get('.chip').text()).toBe('truncated')
   })
+
+  it('shows updated modifier and Esc keycaps on the permission buttons', () => {
+    const wrapper = mountPermission(BASE_REQUEST)
+    const expected = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '')
+      ? ['⌘↵', '⌘⇧↵', 'Esc']
+      : ['Ctrl+↵', 'Ctrl+⇧↵', 'Esc']
+    expect(wrapper.findAll('.choice kbd').map((node) => node.text())).toEqual(expected)
+  })
 })
