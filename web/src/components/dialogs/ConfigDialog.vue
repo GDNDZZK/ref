@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // Graphical and raw JSONC editor for global `ref.json` and `ref.json.<n>.bak` profiles.
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { parseJsoncObject } from '../../config/jsonc.ts'
 import { cloneJson, formatJson, isPlainObject, type JsonObject } from '../../config/jsonPatch.ts'
@@ -17,6 +17,7 @@ import Chevron from '../Chevron.vue'
 import DialogButton from '../DialogButton.vue'
 import Icon from '../Icon.vue'
 import Segmented from '../Segmented.vue'
+import ScrollTrack from '../ScrollTrack.vue'
 import ToggleSwitch from '../ToggleSwitch.vue'
 import { TextAreaField } from '../config/index.ts'
 import AgentsSection from '../config/sections/AgentsSection.vue'
@@ -52,6 +53,8 @@ const notices = useNoticesStore()
 
 const activeSection = ref<ConfigSectionId>(props.section ?? 'general')
 const editorMode = ref<EditorMode>('visual')
+const paneEl = useTemplateRef<HTMLElement>('paneEl')
+const jsonPaneEl = useTemplateRef<HTMLElement>('jsonPaneEl')
 const loading = ref(true)
 const busy = ref(false)
 const actionError = ref<string | null>(null)
@@ -542,56 +545,62 @@ onBeforeUnmount(() => {
         </button>
       </nav>
 
-      <div class="pane content">
-        <GeneralSection
-          v-if="activeSection === 'general'"
-          :doc="doc"
-          :server-models="connection.config?.models ?? []"
-          :server-agents="connection.config?.agents ?? []"
-          @update:doc="onUpdateDoc"
-        />
-        <ProvidersSection
-          v-else-if="activeSection === 'providers'"
-          :doc="doc"
-          :env-status="filesInfo?.env_status"
-          @update:doc="onUpdateDoc"
-        />
-        <AgentsSection
-          v-else-if="activeSection === 'agents'"
-          :doc="doc"
-          :server-models="connection.config?.models ?? []"
-          @update:doc="onUpdateDoc"
-        />
-        <PermissionsSection
-          v-else-if="activeSection === 'permissions'"
-          :doc="doc"
-          @update:doc="onUpdateDoc"
-        />
-        <McpSection
-          v-else-if="activeSection === 'mcp'"
-          :doc="doc"
-          :env-status="filesInfo?.env_status"
-          @update:doc="onUpdateDoc"
-        />
-        <CommandsSection
-          v-else-if="activeSection === 'commands'"
-          :doc="doc"
-          :server-models="connection.config?.models ?? []"
-          :server-agents="connection.config?.agents ?? []"
-          @update:doc="onUpdateDoc"
-        />
+      <div class="pane-wrap">
+        <div ref="paneEl" class="pane content">
+          <GeneralSection
+            v-if="activeSection === 'general'"
+            :doc="doc"
+            :server-models="connection.config?.models ?? []"
+            :server-agents="connection.config?.agents ?? []"
+            @update:doc="onUpdateDoc"
+          />
+          <ProvidersSection
+            v-else-if="activeSection === 'providers'"
+            :doc="doc"
+            :env-status="filesInfo?.env_status"
+            @update:doc="onUpdateDoc"
+          />
+          <AgentsSection
+            v-else-if="activeSection === 'agents'"
+            :doc="doc"
+            :server-models="connection.config?.models ?? []"
+            @update:doc="onUpdateDoc"
+          />
+          <PermissionsSection
+            v-else-if="activeSection === 'permissions'"
+            :doc="doc"
+            @update:doc="onUpdateDoc"
+          />
+          <McpSection
+            v-else-if="activeSection === 'mcp'"
+            :doc="doc"
+            :env-status="filesInfo?.env_status"
+            @update:doc="onUpdateDoc"
+          />
+          <CommandsSection
+            v-else-if="activeSection === 'commands'"
+            :doc="doc"
+            :server-models="connection.config?.models ?? []"
+            :server-agents="connection.config?.agents ?? []"
+            @update:doc="onUpdateDoc"
+          />
+        </div>
+        <ScrollTrack :target="paneEl" />
       </div>
     </div>
 
-    <div v-else class="json-pane content">
-      <TextAreaField
-        monospace
-        :rows="18"
-        :model-value="rawText"
-        :label="t('config.editor.modeJson')"
-        :disabled="busy"
-        @update:model-value="onUpdateRawText"
-      />
+    <div v-else class="json-pane-wrap">
+      <div ref="jsonPaneEl" class="json-pane content">
+        <TextAreaField
+          monospace
+          :rows="18"
+          :model-value="rawText"
+          :label="t('config.editor.modeJson')"
+          :disabled="busy"
+          @update:model-value="onUpdateRawText"
+        />
+      </div>
+      <ScrollTrack :target="jsonPaneEl" />
     </div>
 
     <footer class="footer">
@@ -904,12 +913,32 @@ onBeforeUnmount(() => {
   flex: none;
 }
 
+.pane-wrap {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
 .pane {
   flex: 1;
   min-width: 0;
   min-height: 0;
   padding: 14px 22px 22px;
   overflow-y: auto;
+}
+
+.pane.overlay-scroll-active {
+  padding-right: 32px;
+}
+
+.json-pane-wrap {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
 }
 
 .json-pane {
@@ -919,6 +948,10 @@ onBeforeUnmount(() => {
   min-height: 0;
   padding: 14px 18px;
   overflow-y: auto;
+}
+
+.json-pane.overlay-scroll-active {
+  padding-right: 28px;
 }
 
 .json-pane :deep(.textarea-field),

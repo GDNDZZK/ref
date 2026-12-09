@@ -27,6 +27,9 @@ private slots:
 	void goesBackToTextAfterCode();
 	void codeSpansDoNotCrossParagraphs();
 	void leavesNoImageForTheRendererWhateverTheText();
+	void convertsInlineMathToUnicode();
+	void ignoresCurrencyAndCodeForInlineMath();
+	void fallsBackGracefullyOnDeepOrLongInlineMath();
 };
 
 void TestMarkdownText::turnsImagesIntoLinks()
@@ -171,6 +174,41 @@ void TestMarkdownText::leavesNoImageForTheRendererWhateverTheText()
 		}
 		QVERIFY2(imagesRendered(markdownForDisplay(text)) == 0, qPrintable(u"%1: %2"_s.arg(i).arg(QString(text).replace(u'\n', u"\\n"_s))));
 	}
+}
+
+void TestMarkdownText::convertsInlineMathToUnicode()
+{
+	QCOMPARE(markdownForDisplay(u"$\\alpha + \\beta \\leq \\gamma$"_s), u"α + β ≤ γ"_s);
+	QCOMPARE(markdownForDisplay(u"\\(E = mc^2\\)"_s), u"E = mc²"_s);
+	QCOMPARE(markdownForDisplay(u"$\\sum_{i=1}^{n} x_i$"_s), u"∑ᵢ₌₁ⁿ xᵢ"_s);
+	QCOMPARE(markdownForDisplay(u"$\\frac{a+b}{c}$"_s), u"(a+b)/c"_s);
+	QCOMPARE(markdownForDisplay(u"$\\sqrt{x^2 + 1}$"_s), u"√(x² + 1)"_s);
+	QCOMPARE(markdownForDisplay(u"$x \\in \\mathbb{R}^n$"_s), u"x ∈ ℝⁿ"_s);
+	QCOMPARE(markdownForDisplay(u"当$x > 0$时"_s), u"当x > 0时"_s);
+	QCOMPARE(markdownForDisplay(u"$a<b$ and $x_{max}$"_s), u"a\\<b and xₘₐₓ"_s);
+	QCOMPARE(markdownForDisplay(u"$x_{yz}$"_s), u"x\\_(yz)"_s);
+}
+
+void TestMarkdownText::ignoresCurrencyAndCodeForInlineMath()
+{
+	QCOMPARE(markdownForDisplay(u"$5 and $10"_s), u"$5 and $10"_s);
+	QCOMPARE(markdownForDisplay(u"costs $5-$10."_s), u"costs $5-$10."_s);
+	QCOMPARE(markdownForDisplay(u"\\$x^2\\$"_s), u"\\$x^2\\$"_s);
+	QCOMPARE(markdownForDisplay(u"`$x^2$` and `\\(\\alpha\\)`"_s), u"`$x^2$` and `\\(\\alpha\\)`"_s);
+	QCOMPARE(markdownForDisplay(u"```latex\n$\\alpha + \\beta$\n```\n"_s), u"```latex\n$\\alpha + \\beta$\n```\n"_s);
+	QCOMPARE(markdownForDisplay(u"Example:\n\n    $\\alpha + \\beta$\n"_s), u"Example:\n\n    $\\alpha + \\beta$\n"_s);
+}
+
+void TestMarkdownText::fallsBackGracefullyOnDeepOrLongInlineMath()
+{
+	const QString deepBraces = QString(128, u'{') + u"x"_s + QString(128, u'}');
+	QCOMPARE(markdownForDisplay(u'$' + deepBraces + u'$'), deepBraces);
+
+	const QString deepFrac = u"\\frac{1}{"_s.repeated(80) + u"2"_s + QString(80, u'}');
+	QCOMPARE(markdownForDisplay(u'$' + deepFrac + u'$'), deepFrac);
+
+	const QString overlong = u"\\alpha+"_s.repeated(800) + u"\\beta"_s;
+	QCOMPARE(markdownForDisplay(u'$' + overlong + u'$'), overlong);
 }
 
 QTEST_MAIN(TestMarkdownText)

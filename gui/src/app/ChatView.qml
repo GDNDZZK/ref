@@ -953,6 +953,7 @@ ListView {
 		DelegateChoice { roleValue: "markdown"; MarkdownBlock {} }
 		DelegateChoice { roleValue: "table"; TableBlock {} }
 		DelegateChoice { roleValue: "code"; CodeBlock {} }
+		DelegateChoice { roleValue: "math"; MathBlock {} }
 		DelegateChoice { roleValue: "tool"; ToolBlock {} }
 		DelegateChoice { roleValue: "error"; ErrorBlock {} }
 		DelegateChoice { roleValue: "meta"; MetaBlock {} }

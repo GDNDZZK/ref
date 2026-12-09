@@ -1,0 +1,98 @@
+#pragma once
+
+#include "math/math_renderer.h"
+
+#include <QByteArray>
+#include <QCache>
+#include <QObject>
+#include <QPointer>
+#include <QQuickAsyncImageProvider>
+#include <QSet>
+#include <QSizeF>
+#include <QString>
+
+#include <mutex>
+#include <optional>
+
+namespace refgui::math
+{
+
+// Owns MathRenderer, byte-bounded SVG/error caches, and pending formula specs.
+// Exposed to QML as `MathRenderer` and queried by MathImageProvider.
+// Must outlive the QQmlApplicationEngine that owns MathImageProvider.
+class MathService : public QObject
+{
+	Q_OBJECT
+	Q_PROPERTY(bool available READ isAvailable CONSTANT)
+
+public:
+	static constexpr qsizetype MaxCachedBytes = 4 * 1024 * 1024;
+	static constexpr int MaxPendingSpecs = 256;
+	static constexpr qsizetype KeyHexLength = 32;
+
+	struct CachedEntry
+	{
+		bool ok = false;
+		QByteArray svg;
+		QSizeF logicalSize;
+		QString error;
+	};
+
+	struct FormulaSpec
+	{
+		QString tex;
+		QString fgColorHex;
+		qreal fontSizePx = 16.0;
+		bool display = true;
+	};
+
+	explicit MathService(QObject* parent = nullptr);
+	~MathService() override;
+
+	bool isAvailable() const;
+	qreal devicePixelRatio() const;
+	MathRenderer& renderer();
+
+	Q_INVOKABLE QString urlFor(const QString& tex, const QString& fgColor, qreal fontSizePx);
+	Q_INVOKABLE QString errorFor(const QString& url) const;
+
+	static QString keyForUrl(const QString& url);
+
+	std::optional<CachedEntry> lookupCached(const QString& key) const;
+	std::optional<CachedEntry> lookupCachedByUrl(const QString& url) const;
+	void requestRender(const QString& key);
+	void requestRenderByUrl(const QString& url);
+	void recordError(const QString& key, const QString& error);
+
+signals:
+	void formulaFailed(const QString& url, const QString& error);
+	void formulaFinished(const QString& key, bool ok, const QByteArray& svg, const QSizeF& logicalSize, const QString& error);
+
+private:
+	void completeRender(const QString& key, MathRenderResult result);
+
+	MathRenderer m_renderer;
+	qreal m_devicePixelRatio = 1.0;
+
+	mutable std::mutex m_mutex;
+	mutable QCache<QString, CachedEntry> m_cache;
+	QCache<QString, FormulaSpec> m_specs;
+	mutable QCache<QString, QString> m_errors;
+	QSet<QString> m_inFlight;
+};
+
+// Serves "image://math/<hash>" asynchronously via MathService.
+class MathImageProvider : public QQuickAsyncImageProvider
+{
+public:
+	explicit MathImageProvider(MathService* service);
+	~MathImageProvider() override;
+
+	QQuickImageResponse* requestImageResponse(const QString& id, const QSize& requestedSize) override;
+
+private:
+	QPointer<MathService> m_service;
+	qreal m_devicePixelRatio = 1.0;
+};
+
+} // namespace refgui::math

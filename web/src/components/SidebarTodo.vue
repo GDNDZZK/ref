@@ -1,11 +1,13 @@
 <script setup lang="ts">
 // The to-do list of the session on screen, at the top of the sidebar (the TUI's Todo section).
 // It grows with the list up to a third of the sidebar, then scrolls inside.
-import { computed } from 'vue'
+import { computed, useTemplateRef } from 'vue'
+import type { ComponentPublicInstance } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { Todo } from '../proto/generated'
 import { todoProgress } from '../shell/sessionRow.ts'
 import Chevron from './Chevron.vue'
+import ScrollTrack from './ScrollTrack.vue'
 import TodoList from './TodoList.vue'
 
 const props = withDefaults(
@@ -23,6 +25,11 @@ const emit = defineEmits<{ toggle: [] }>()
 const { t } = useI18n()
 const progress = computed(() => todoProgress(props.todos))
 const list = computed(() => [...(props.todos ?? [])])
+const listRef = useTemplateRef<ComponentPublicInstance>('listRef')
+const listTarget = computed(() => {
+  const el = listRef.value?.$el
+  return el instanceof HTMLElement ? el : undefined
+})
 const customHeight = computed(() => props.height > 0)
 const slotStyle = computed(() => {
   if (!customHeight.value && !props.maxHeight) return undefined
@@ -55,7 +62,10 @@ const slotStyle = computed(() => {
           </h2>
           <div class="todo-body" :class="{ open: expanded }" :inert="!expanded || undefined">
             <div class="todo-body-fold">
-              <TodoList class="list" :todos="list" />
+              <div class="list-wrap">
+                <TodoList ref="listRef" class="list" :todos="list" />
+                <ScrollTrack :target="listTarget" />
+              </div>
             </div>
           </div>
         </section>
@@ -195,10 +205,22 @@ const slotStyle = computed(() => {
   overflow: hidden;
 }
 
+.list-wrap {
+  position: relative;
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
 .todo-section .list {
   min-height: 0;
   padding: 0 4px 2px 10px;
   overflow-y: auto;
   border-top: 0;
+}
+
+.todo-section .list.overlay-scroll-active {
+  padding-right: 16px;
 }
 </style>

@@ -9,6 +9,7 @@ import type { Todo } from '../proto/generated'
 import { placeInPane } from '../shell/popoverPlacement.ts'
 import { currentTodo, todoProgress } from '../shell/sessionRow.ts'
 import Icon from './Icon.vue'
+import ScrollTrack from './ScrollTrack.vue'
 import TodoList from './TodoList.vue'
 import TodoMarker from './TodoMarker.vue'
 import { Key } from '../keys.ts'
@@ -22,6 +23,7 @@ const EDGE_MARGIN = 8
 const { t } = useI18n()
 const button = useTemplateRef<HTMLElement>('button')
 const popover = useTemplateRef<HTMLElement>('popover')
+const popoverScroll = useTemplateRef<HTMLElement>('popoverScroll')
 const open = ref(false)
 const position = ref({ left: 0, width: POPOVER_WIDTH, bottom: 0 })
 
@@ -130,7 +132,12 @@ onBeforeUnmount(unlisten)
           }"
         >
           <div class="head">{{ t('todo.title', { done: progress.done, total: progress.total }) }}</div>
-          <TodoList :todos="list" />
+          <div class="popover-scroll-wrap">
+            <div ref="popoverScroll" class="popover-scroll">
+              <TodoList :todos="list" />
+            </div>
+            <ScrollTrack :target="popoverScroll" />
+          </div>
         </div>
       </Transition>
     </Teleport>
@@ -186,8 +193,10 @@ onBeforeUnmount(unlisten)
 .todo-popover {
   position: fixed;
   z-index: 20;
+  display: flex;
+  flex-direction: column;
   max-height: 50vh;
-  overflow-y: auto;
+  overflow: hidden;
   border-radius: var(--radius);
   background: var(--surface);
   box-shadow:
@@ -196,8 +205,27 @@ onBeforeUnmount(unlisten)
 }
 
 .head {
+  flex: none;
   padding: 10px 14px 6px;
   font-weight: 600;
+}
+
+.popover-scroll-wrap {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.popover-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.popover-scroll.overlay-scroll-active {
+  padding-right: 16px;
 }
 
 .todo-popover :deep(.todos) {

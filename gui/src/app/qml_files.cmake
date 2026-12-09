@@ -121,6 +121,7 @@ set(REFGUI_APP_QML_NAMES
 	MarkdownBlock.qml
 	TableBlock.qml
 	CodeBlock.qml
+	MathBlock.qml
 	ReasoningBlock.qml
 	CompactionStreamBlock.qml
 	ToolBlock.qml

@@ -5,6 +5,7 @@ import { computed, nextTick, ref, useTemplateRef, watch } from 'vue'
 import { createPointerGuard } from '../composables/pointerGuard.ts'
 import type { PickItem } from '../composables/usePickSelection.ts'
 import { metrics } from '../theme/generated/theme.ts'
+import ScrollTrack from './ScrollTrack.vue'
 const SECTION_HEIGHT_PX = metrics.sidebarSectionHeight
 
 const props = defineProps<{
@@ -80,44 +81,50 @@ watch(
     <p class="empty">{{ empty }}</p>
     <slot name="empty-action" />
   </div>
-  <div
-    v-else
-    ref="scroller"
-    class="scroller"
-    :style="{ maxHeight: `${maxRows * rowHeight}px` }"
-    role="listbox"
-  >
-    <div class="rows" :style="{ height: `${listHeight}px` }">
-      <span
-        v-if="highlight"
-        class="highlight"
-        :class="{ ready: highlightReady }"
-        :style="{ height: `${rowHeight}px`, translate: `0 ${highlight.top}px` }"
-      />
-      <template v-for="row in layout" :key="row.item.key">
-        <h3 v-if="row.label" class="section" :style="{ top: `${row.top - SECTION_HEIGHT_PX}px` }">
-          {{ row.label }}
-        </h3>
-        <div
-          class="row"
-          role="option"
-          :aria-selected="row.item.key === selected"
-          :aria-disabled="row.item.disabled"
-          :class="{ disabled: row.item.disabled }"
-          :style="{ top: `${row.top}px`, height: `${rowHeight}px` }"
-          @mousemove="onRowHover(row.item, $event)"
-          @click="!row.item.disabled && emit('pick', row.item.key)"
-        >
-          <slot name="row" :item="row.item" :selected="row.item.key === selected" />
-        </div>
-      </template>
+  <div v-else class="scroller-wrap">
+    <div ref="scroller" class="scroller" :style="{ maxHeight: `${maxRows * rowHeight}px` }" role="listbox">
+      <div class="rows" :style="{ height: `${listHeight}px` }">
+        <span
+          v-if="highlight"
+          class="highlight"
+          :class="{ ready: highlightReady }"
+          :style="{ height: `${rowHeight}px`, translate: `0 ${highlight.top}px` }"
+        />
+        <template v-for="row in layout" :key="row.item.key">
+          <h3 v-if="row.label" class="section" :style="{ top: `${row.top - SECTION_HEIGHT_PX}px` }">
+            {{ row.label }}
+          </h3>
+          <div
+            class="row"
+            role="option"
+            :aria-selected="row.item.key === selected"
+            :aria-disabled="row.item.disabled"
+            :class="{ disabled: row.item.disabled }"
+            :style="{ top: `${row.top}px`, height: `${rowHeight}px` }"
+            @mousemove="onRowHover(row.item, $event)"
+            @click="!row.item.disabled && emit('pick', row.item.key)"
+          >
+            <slot name="row" :item="row.item" :selected="row.item.key === selected" />
+          </div>
+        </template>
+      </div>
     </div>
+    <ScrollTrack :target="scroller" />
   </div>
 </template>
 
 <style scoped>
+.scroller-wrap {
+  position: relative;
+  min-height: 0;
+}
+
 .scroller {
   overflow-y: auto;
+}
+
+.scroller.overlay-scroll-active {
+  padding-right: 20px;
 }
 
 .rows {

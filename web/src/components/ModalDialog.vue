@@ -1,13 +1,16 @@
 <script setup lang="ts">
 // The frame of a dialog (ModalDialog.qml): header with title and close button, scrolling content and
 // an optional footer for the buttons. The scrim and the entrance belong to DialogHost.
+import { useTemplateRef } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AnimatedIcon from './AnimatedIcon.vue'
+import ScrollTrack from './ScrollTrack.vue'
 
 withDefaults(defineProps<{ title: string; width?: 'normal' | 'wide' | 'settings' }>(), { width: 'normal' })
 const emit = defineEmits<{ close: [] }>()
 
 const { t } = useI18n()
+const contentEl = useTemplateRef<HTMLElement>('contentEl')
 </script>
 
 <template>
@@ -18,7 +21,10 @@ const { t } = useI18n()
         <AnimatedIcon name="close" />
       </button>
     </header>
-    <div class="content"><slot /></div>
+    <div class="content-wrap">
+      <div ref="contentEl" class="content"><slot /></div>
+      <ScrollTrack :target="contentEl" />
+    </div>
     <footer v-if="$slots['footer']" class="footer"><slot name="footer" /></footer>
   </section>
 </template>
@@ -83,6 +89,14 @@ const { t } = useI18n()
   scale: 0.94;
 }
 
+.content-wrap {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
 .content {
   display: flex;
   flex: 1;
@@ -90,6 +104,10 @@ const { t } = useI18n()
   min-height: 0;
   padding: 0 22px 20px;
   overflow-y: auto;
+}
+
+.content.overlay-scroll-active {
+  padding-right: 32px;
 }
 
 .footer {

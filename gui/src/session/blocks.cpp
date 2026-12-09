@@ -94,10 +94,50 @@ void applyTableEvent(QList<Block>& blocks, const TableSplitter::Event& event, co
 	blocks.last().content += std::get<TableSplitter::TextAppended>(event).text;
 }
 
+void applyMathEvent(QList<Block>& blocks, TextSplitter& splitter, const MathSplitter::Event& event, const Block& identity)
+{
+	if(std::holds_alternative<MathSplitter::MathOpened>(event))
+	{
+		for(const TableSplitter::Event& tableEvent : splitter.table.finish())
+		{
+			applyTableEvent(blocks, tableEvent, identity);
+		}
+		splitter.inMath = true;
+		Block math = identity;
+		math.kind = Block::Kind::Math;
+		startBlock(blocks, std::move(math));
+		return;
+	}
+	if(std::holds_alternative<MathSplitter::MathClosed>(event))
+	{
+		splitter.inMath = false;
+		if(!blocks.isEmpty() && blocks.last().kind == Block::Kind::Math)
+		{
+			blocks.last().streaming = false;
+		}
+		return;
+	}
+
+	const QString& text = std::get<MathSplitter::TextAppended>(event).text;
+	if(splitter.inMath)
+	{
+		blocks.last().content += text;
+		return;
+	}
+	for(const TableSplitter::Event& tableEvent : splitter.table.feed(text))
+	{
+		applyTableEvent(blocks, tableEvent, identity);
+	}
+}
+
 void applySplitEvent(QList<Block>& blocks, TextSplitter& splitter, const FenceSplitter::Event& event, const Block& identity)
 {
 	if(const auto* opened = std::get_if<FenceSplitter::CodeOpened>(&event))
 	{
+		for(const MathSplitter::Event& mathEvent : splitter.math.finish())
+		{
+			applyMathEvent(blocks, splitter, mathEvent, identity);
+		}
 		for(const TableSplitter::Event& tableEvent : splitter.table.finish())
 		{
 			applyTableEvent(blocks, tableEvent, identity);
@@ -122,9 +162,9 @@ void applySplitEvent(QList<Block>& blocks, TextSplitter& splitter, const FenceSp
 		blocks.last().content += text;
 		return;
 	}
-	for(const TableSplitter::Event& tableEvent : splitter.table.feed(text))
+	for(const MathSplitter::Event& mathEvent : splitter.math.feed(text))
 	{
-		applyTableEvent(blocks, tableEvent, identity);
+		applyMathEvent(blocks, splitter, mathEvent, identity);
 	}
 }
 Block::ImageRef imageRef(const proto::ImageData& image, const QString& name = {})
@@ -194,6 +234,10 @@ QList<Block> textBlocks(const MessageHeader& header, qsizetype index, const QStr
 		for(const FenceSplitter::Event& event : splitter.fence.finish())
 		{
 			applySplitEvent(blocks, splitter, event, identity);
+		}
+		for(const MathSplitter::Event& mathEvent : splitter.math.finish())
+		{
+			applyMathEvent(blocks, splitter, mathEvent, identity);
 		}
 		for(const TableSplitter::Event& tableEvent : splitter.table.finish())
 		{
@@ -331,6 +375,8 @@ QString kindName(Block::Kind kind)
 		return u"table"_s;
 	case Block::Kind::Code:
 		return u"code"_s;
+	case Block::Kind::Math:
+		return u"math"_s;
 	case Block::Kind::Tool:
 		return u"tool"_s;
 	case Block::Kind::Error:

@@ -37,6 +37,9 @@ include(cmake/CompilerOptions.cmake)
 set(REF_GUI_MERMAID_BUNDLE "" CACHE FILEPATH "Path to pele.global.js for native Mermaid rendering")
 option(REF_GUI_REQUIRE_MERMAID "Fail configure if pele.global.js is not found" OFF)
 add_subdirectory(src/mermaid)
+set(REF_GUI_MATH_BUNDLE "" CACHE FILEPATH "Path to mathjax-svg.global.js for native LaTeX math rendering")
+option(REF_GUI_REQUIRE_MATH "Fail configure if mathjax-svg.global.js is not found" OFF)
+add_subdirectory(src/math)
 
 add_subdirectory(src)
 

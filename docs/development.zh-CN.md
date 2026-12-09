@@ -119,7 +119,7 @@ sleep 3600 | ref-server --mock      # stdout 只打印一行 {"port":N,"token":"
 
 ## GUI
 
-`ref-gui` 位于 `gui/` 目录（C++23、Qt Quick、CMake），与 Rust 工作区分开构建。需要支持 C++23 的编译器（GCC 13、较新的 Clang 或 Visual Studio 2022）、CMake 3.25 和 Ninja。依赖库由 `gui/scripts/` 中的两个脚本安装（CI 也会运行它们）；版本号固定在 `gui/scripts/versions.sh`（Qt 6.12.0 通过 aqtinstall 安装官方预编译包，已包含 Mermaid 渲染所需的 `Qt6::Svg` 与 `Qt6::Qml`；extra-cmake-modules、KSyntaxHighlighting、QCoro 以及 Linux 下的 `fcitx5-qt` Qt 6 输入法插件从源码编译）。启用原生 Mermaid 图表渲染时，CMake 还会嵌入 `web/node_modules/pele/dist/pele.global.js`（通过在 `web/` 中运行 `pnpm install` 获取，或通过 `-DREF_GUI_MERMAID_BUNDLE=<路径>` 指定）；传入 `-DREF_GUI_REQUIRE_MERMAID=ON`（CI 与发布构建均开启）时若缺少该文件会直接报错中止，否则回退为语法高亮源码：
+`ref-gui` 位于 `gui/` 目录（C++23、Qt Quick、CMake），与 Rust 工作区分开构建。需要支持 C++23 的编译器（GCC 13、较新的 Clang 或 Visual Studio 2022）、CMake 3.25 和 Ninja。依赖库由 `gui/scripts/` 中的两个脚本安装（CI 也会运行它们）；版本号固定在 `gui/scripts/versions.sh`（Qt 6.12.0 通过 aqtinstall 安装官方预编译包，已包含 Mermaid 与 LaTeX 数学公式渲染所需的 `Qt6::Svg` 与 `Qt6::Qml`；extra-cmake-modules、KSyntaxHighlighting、QCoro 以及 Linux 下的 `fcitx5-qt` Qt 6 输入法插件从源码编译）。启用原生 Mermaid 图表渲染时，CMake 还会嵌入 `web/node_modules/pele/dist/pele.global.js`（通过在 `web/` 中运行 `pnpm install` 获取，或通过 `-DREF_GUI_MERMAID_BUNDLE=<路径>` 指定）；传入 `-DREF_GUI_REQUIRE_MERMAID=ON`（CI 与发布构建均开启）时若缺少该文件会直接报错中止，否则回退为语法高亮源码。启用原生 LaTeX 数学公式渲染时，CMake 会通过 `web/scripts/build-gui-math.mjs` 构建并嵌入 `mathjax-svg.global.js`（需要 `node` 与在 `web/` 中运行 `pnpm install` 获取的 `mathjax-full`，或通过 `-DREF_GUI_MATH_BUNDLE=<路径>` 指定预构建包）；传入 `-DREF_GUI_REQUIRE_MATH=ON`（CI 与发布构建均开启）时若无法找到或构建该包会直接报错中止，否则回退为 LaTeX 源码：
 
 ```bash
 export REF_DEPS_DIR=$HOME/ref-deps                 # 默认：gui/.deps

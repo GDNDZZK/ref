@@ -199,6 +199,7 @@ bool ConversationModel::isExpandedByDefault(const Block& block) const
 	case Block::Kind::Markdown:
 	case Block::Kind::Table:
 	case Block::Kind::Code:
+	case Block::Kind::Math:
 	case Block::Kind::Error:
 	case Block::Kind::Image:
 	case Block::Kind::Meta:

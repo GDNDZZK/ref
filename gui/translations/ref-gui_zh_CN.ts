@@ -2983,6 +2983,43 @@ $ARGUMENTS</translation>
     </message>
 </context>
 <context>
+    <name>MathBlock</name>
+    <message>
+        <location filename="../src/app/MathBlock.qml" line="149"/>
+        <location filename="../src/app/MathBlock.qml" line="189"/>
+        <source>Copied</source>
+        <translation>已复制</translation>
+    </message>
+    <message>
+        <location filename="../src/app/MathBlock.qml" line="149"/>
+        <location filename="../src/app/MathBlock.qml" line="189"/>
+        <source>Copy</source>
+        <translation>复制</translation>
+    </message>
+    <message>
+        <location filename="../src/app/MathBlock.qml" line="114"/>
+        <location filename="../src/app/MathBlock.qml" line="239"/>
+        <location filename="../src/app/MathBlock.qml" line="241"/>
+        <source>Failed to render formula</source>
+        <translation>公式渲染失败</translation>
+    </message>
+    <message>
+        <location filename="../src/app/MathBlock.qml" line="183"/>
+        <source>Formula</source>
+        <translation>公式</translation>
+    </message>
+    <message>
+        <location filename="../src/app/MathBlock.qml" line="170"/>
+        <source>LaTeX</source>
+        <translation>LaTeX</translation>
+    </message>
+    <message>
+        <location filename="../src/app/MathBlock.qml" line="143"/>
+        <source>Source</source>
+        <translation>源码</translation>
+    </message>
+</context>
+<context>
     <name>McpDialog</name>
     <message>
         <location filename="../src/app/McpDialog.qml" line="8"/>

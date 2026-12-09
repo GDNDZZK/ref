@@ -1,12 +1,14 @@
 <script setup lang="ts">
 // The prompts waiting for the session's next safe point, above the input box. Your own can be
 // taken back; messages from other sessions and reminders only show who sent them.
-import { computed } from 'vue'
+import { computed, useTemplateRef } from 'vue'
+import type { ComponentPublicInstance } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { collapseWhitespace } from '../model/oneLine.ts'
 import type { Message } from '../proto/generated'
 import { components } from '../theme/generated/components.ts'
 import Icon from './Icon.vue'
+import ScrollTrack from './ScrollTrack.vue'
 
 const QUEUE_MAX_ROWS = components.queueStrip.queueMaxRows
 
@@ -17,6 +19,11 @@ const props = withDefaults(
 defineEmits<{ remove: [messageId: string] }>()
 
 const { t } = useI18n()
+const rowsRef = useTemplateRef<ComponentPublicInstance>('rowsRef')
+const rowsTarget = computed(() => {
+  const el = rowsRef.value?.$el
+  return el instanceof HTMLElement ? el : undefined
+})
 
 interface Row {
   id: string
@@ -58,29 +65,38 @@ const rows = computed<Row[]>(() =>
 <template>
   <div class="queue" :class="{ shown: rows.length > 0, 'compact-bottom': compactBottom }">
     <div class="queue-inner">
-      <TransitionGroup tag="ul" name="row" class="rows" :style="{ '--max-rows': QUEUE_MAX_ROWS }">
-        <li v-for="row in rows" :key="row.id" class="row" :class="{ removing: removing.has(row.id) }">
-          <div class="row-clip">
-            <div class="row-content">
-              <Icon icon="clock-16" class="muted" />
-              <span class="text">{{ row.text }}</span>
-              <span v-if="row.imageCount > 0" class="muted images">
-                <Icon icon="image-16" />{{ row.imageCount }}
-              </span>
-              <span v-if="row.sender" class="muted sender">{{ row.sender }}</span>
-              <button
-                v-if="row.removable"
-                type="button"
-                class="recall"
-                :disabled="removing.has(row.id)"
-                @click="$emit('remove', row.id)"
-              >
-                <Icon icon="recall-16" />{{ t('composer.queue.remove') }}
-              </button>
+      <div class="rows-wrap">
+        <TransitionGroup
+          ref="rowsRef"
+          tag="ul"
+          name="row"
+          class="rows"
+          :style="{ '--max-rows': QUEUE_MAX_ROWS }"
+        >
+          <li v-for="row in rows" :key="row.id" class="row" :class="{ removing: removing.has(row.id) }">
+            <div class="row-clip">
+              <div class="row-content">
+                <Icon icon="clock-16" class="muted" />
+                <span class="text">{{ row.text }}</span>
+                <span v-if="row.imageCount > 0" class="muted images">
+                  <Icon icon="image-16" />{{ row.imageCount }}
+                </span>
+                <span v-if="row.sender" class="muted sender">{{ row.sender }}</span>
+                <button
+                  v-if="row.removable"
+                  type="button"
+                  class="recall"
+                  :disabled="removing.has(row.id)"
+                  @click="$emit('remove', row.id)"
+                >
+                  <Icon icon="recall-16" />{{ t('composer.queue.remove') }}
+                </button>
+              </div>
             </div>
-          </div>
-        </li>
-      </TransitionGroup>
+          </li>
+        </TransitionGroup>
+        <ScrollTrack :target="rowsTarget" />
+      </div>
     </div>
   </div>
 </template>
@@ -109,21 +125,30 @@ const rows = computed<Row[]>(() =>
   overflow: hidden;
 }
 
+.rows-wrap {
+  position: relative;
+  margin: 0 0 var(--queue-gap);
+  transition: margin-bottom var(--motion-standard) var(--motion-ease);
+}
+
+.queue.compact-bottom .rows-wrap {
+  margin-bottom: 0;
+}
+
 .rows {
   box-sizing: content-box;
   max-height: calc(var(--max-rows) * (var(--row-height) + 1px));
   overflow-y: auto;
-  margin: 0 0 var(--queue-gap);
+  margin: 0;
   padding: 0;
   list-style: none;
   border-radius: var(--radius);
   background: var(--surface);
   box-shadow: inset 0 0 0 1px var(--border);
-  transition: margin-bottom var(--motion-standard) var(--motion-ease);
 }
 
-.queue.compact-bottom .rows {
-  margin-bottom: 0;
+.rows.overlay-scroll-active .row-content {
+  padding-right: 32px;
 }
 
 .row {

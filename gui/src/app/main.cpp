@@ -10,6 +10,7 @@
 #include "icons/icon_provider.h"
 #include "notify/notifier.h"
 #include "mermaid/mermaid_image_provider.h"
+#include "math/math_image_provider.h"
 #include "workspace/settings.h"
 #include "workspace/state_paths.h"
 
@@ -173,6 +174,7 @@ int main(int argc, char* argv[])
 		// Outlives the engine, which asks it for its network access and Mermaid rendering.
 		LocalOnlyNetworkAccessManagerFactory networkFactory;
 		refgui::mermaid::MermaidService mermaidService;
+		refgui::math::MathService mathService;
 		QQmlApplicationEngine engine;
 		engine.setNetworkAccessManagerFactory(&networkFactory);
 		QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed, &app, [] { QCoreApplication::exit(EXIT_FAILURE); }, Qt::QueuedConnection);
@@ -180,6 +182,8 @@ int main(int argc, char* argv[])
 		engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
 		engine.addImageProvider(u"mermaid"_s, new refgui::mermaid::MermaidImageProvider(&mermaidService));
 		engine.rootContext()->setContextProperty(u"Mermaid"_s, &mermaidService);
+		engine.addImageProvider(u"math"_s, new refgui::math::MathImageProvider(&mathService));
+		engine.rootContext()->setContextProperty(u"MathRenderer"_s, &mathService);
 		auto* chatImages = new ChatImageProvider([&workspace](const QString& sessionId) { return workspace.session(sessionId); });
 		engine.addImageProvider(u"chatimage"_s, chatImages);
 		QObject::connect(&workspace, &Workspace::sessionMessagesEvicted, chatImages->cacheHost(),

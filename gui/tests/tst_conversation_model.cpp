@@ -75,6 +75,7 @@ private slots:
 	void trimSignalsAndUnendedExemption();
 	void marksEarlierWindowStaleWhenLastCompactionSeqIsOutsideWindow();
 	void preservesLastCompactionSeqAcrossEvictionAndFallbackScan();
+	void splitsMathBlocksAndStreamsRows();
 };
 
 void TestConversationModel::splitsAssistantTextIntoBlocks()
@@ -1062,6 +1063,53 @@ void TestConversationModel::preservesLastCompactionSeqAcrossEvictionAndFallbackS
 	{
 		QVERIFY(roleOf(model, row, ConversationModel::StaleRole).toBool());
 	}
+}
+
+void TestConversationModel::splitsMathBlocksAndStreamsRows()
+{
+	ConversationModel model;
+	QAbstractItemModelTester tester(&model, QAbstractItemModelTester::FailureReportingMode::QtTest);
+
+	model.setMessage(assistant(u"a1"_s, {text(
+		u"Intro:\n\n"
+		"$$E = mc^2$$\n\n"
+		"$$\n\\sum_{k=0}^{63} 2^k = 2^{64} - 1\n$$\n\n"
+		"\\[\n\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}\n\\]\n\n"
+		"```latex\n$$\nx = 1\n$$\n```\n\n"
+		"Price is $5 and $10."_s)}));
+
+	QCOMPARE(render(model).size(), 6);
+	QCOMPARE(roleOf(model, 0, ConversationModel::KindRole).toString(), u"markdown"_s);
+	QCOMPARE(roleOf(model, 0, ConversationModel::ContentRole).toString(), u"Intro:"_s);
+	QCOMPARE(roleOf(model, 1, ConversationModel::KindRole).toString(), u"math"_s);
+	QCOMPARE(roleOf(model, 1, ConversationModel::ContentRole).toString(), u"E = mc^2"_s);
+	QCOMPARE(roleOf(model, 2, ConversationModel::KindRole).toString(), u"math"_s);
+	QCOMPARE(roleOf(model, 2, ConversationModel::ContentRole).toString(), u"\\sum_{k=0}^{63} 2^k = 2^{64} - 1"_s);
+	QCOMPARE(roleOf(model, 3, ConversationModel::KindRole).toString(), u"math"_s);
+	QCOMPARE(roleOf(model, 3, ConversationModel::ContentRole).toString(), u"\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}"_s);
+	QCOMPARE(roleOf(model, 4, ConversationModel::KindRole).toString(), u"code"_s);
+	QCOMPARE(roleOf(model, 4, ConversationModel::LanguageRole).toString(), u"latex"_s);
+	QCOMPARE(roleOf(model, 4, ConversationModel::ContentRole).toString(), u"$$\nx = 1\n$$"_s);
+	QCOMPARE(roleOf(model, 5, ConversationModel::KindRole).toString(), u"markdown"_s);
+	QCOMPARE(roleOf(model, 5, ConversationModel::ContentRole).toString(), u"Price is $5 and $10."_s);
+
+	// Streaming a multi-line math block followed by prose.
+	model.setMessage(assistant(u"a2"_s, {}, false));
+	model.appendDelta(u"a2"_s, 0, {Delta::Kind::Text, u"Before\n$$\n"_s});
+	const int mathRow = contentRowCount(model) - 1;
+	QCOMPARE(roleOf(model, mathRow - 1, ConversationModel::KindRole).toString(), u"markdown"_s);
+	QCOMPARE(roleOf(model, mathRow - 1, ConversationModel::ContentRole).toString(), u"Before"_s);
+	QCOMPARE(roleOf(model, mathRow, ConversationModel::KindRole).toString(), u"math"_s);
+	QVERIFY(roleOf(model, mathRow, ConversationModel::StreamingRole).toBool());
+
+	model.appendDelta(u"a2"_s, 0, {Delta::Kind::Text, u"a = 1\n"_s});
+	QCOMPARE(roleOf(model, mathRow, ConversationModel::ContentRole).toString(), u"a = 1"_s);
+	QVERIFY(roleOf(model, mathRow, ConversationModel::StreamingRole).toBool());
+
+	model.appendDelta(u"a2"_s, 0, {Delta::Kind::Text, u"$$\nAfter"_s});
+	QVERIFY(!roleOf(model, mathRow, ConversationModel::StreamingRole).toBool());
+	QCOMPARE(roleOf(model, mathRow + 1, ConversationModel::KindRole).toString(), u"markdown"_s);
+	QCOMPARE(roleOf(model, mathRow + 1, ConversationModel::ContentRole).toString(), u"After"_s);
 }
 
 QTEST_GUILESS_MAIN(TestConversationModel)

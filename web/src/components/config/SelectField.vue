@@ -5,6 +5,7 @@ import { computed, nextTick, onBeforeUnmount, ref, useTemplateRef, watch } from 
 import { Key } from '../../keys.ts'
 import Chevron from '../Chevron.vue'
 import Icon from '../Icon.vue'
+import ScrollTrack from '../ScrollTrack.vue'
 
 export interface SelectOption {
   value: string
@@ -58,6 +59,7 @@ const resolvedOptions = computed<SelectOption[]>(() => {
 const rootEl = useTemplateRef<HTMLElement>('rootEl')
 const inputEl = useTemplateRef<HTMLInputElement>('inputEl')
 const listboxEl = useTemplateRef<HTMLElement>('listboxEl')
+const dropdownWrapEl = useTemplateRef<HTMLElement>('dropdownWrapEl')
 
 const open = ref(false)
 const isFiltering = ref(false)
@@ -286,7 +288,7 @@ function onOptionHover(index: number, option: SelectOption): void {
 function onPointerDown(event: PointerEvent): void {
   const target = event.target as Node | null
   if (!target) return
-  if (rootEl.value?.contains(target) || listboxEl.value?.contains(target)) return
+  if (rootEl.value?.contains(target) || dropdownWrapEl.value?.contains(target)) return
   closeDropdown()
 }
 
@@ -409,35 +411,36 @@ onBeforeUnmount(unlisten)
     <Teleport to="body">
       <div
         v-if="open && filteredOptions.length > 0"
-        ref="listboxEl"
-        class="dropdown"
-        role="listbox"
-        :aria-label="label"
+        ref="dropdownWrapEl"
+        class="dropdown-wrap"
         :style="popupStyle"
         @mousedown.prevent
       >
-        <button
-          v-for="(option, index) in filteredOptions"
-          :key="option.value"
-          type="button"
-          role="option"
-          tabindex="-1"
-          class="option"
-          :class="{
-            mono: monospace,
-            active: index === highlightedIndex,
-            selected: option.value === modelValue,
-            disabled: option.disabled,
-          }"
-          :aria-selected="option.value === modelValue"
-          :aria-disabled="option.disabled || undefined"
-          @mousemove="onOptionHover(index, option)"
-          @mousedown.prevent
-          @click="pickOption(option)"
-        >
-          <span class="option-label">{{ option.label }}</span>
-          <Icon v-if="option.value === modelValue" icon="check-16" class="option-check" />
-        </button>
+        <div ref="listboxEl" class="dropdown" role="listbox" :aria-label="label">
+          <button
+            v-for="(option, index) in filteredOptions"
+            :key="option.value"
+            type="button"
+            role="option"
+            tabindex="-1"
+            class="option"
+            :class="{
+              mono: monospace,
+              active: index === highlightedIndex,
+              selected: option.value === modelValue,
+              disabled: option.disabled,
+            }"
+            :aria-selected="option.value === modelValue"
+            :aria-disabled="option.disabled || undefined"
+            @mousemove="onOptionHover(index, option)"
+            @mousedown.prevent
+            @click="pickOption(option)"
+          >
+            <span class="option-label">{{ option.label }}</span>
+            <Icon v-if="option.value === modelValue" icon="check-16" class="option-check" />
+          </button>
+        </div>
+        <ScrollTrack :target="listboxEl" />
       </div>
     </Teleport>
   </div>
@@ -555,16 +558,29 @@ onBeforeUnmount(unlisten)
   rotate: -90deg;
 }
 
-.dropdown {
+.dropdown-wrap {
   position: fixed;
   z-index: 40;
-  overflow-y: auto;
-  padding: 4px;
+  display: flex;
+  flex-direction: column;
   border-radius: var(--radius);
   background: var(--surface);
   box-shadow:
     inset 0 0 0 1px var(--border),
     0 6px 20px #0000002e;
+}
+
+.dropdown {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: inherit;
+  overflow-y: auto;
+  padding: 4px;
+  border-radius: var(--radius);
+}
+
+.dropdown.overlay-scroll-active {
+  padding-right: 22px;
 }
 
 .option {

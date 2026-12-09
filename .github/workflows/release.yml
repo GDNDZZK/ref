@@ -50,6 +50,16 @@ jobs:
           name: mermaid-bundle
           path: mermaid-bundle/pele.global.js
           if-no-files-found: error
+      - name: Stage ES2016 Math bundle for GUI builds
+        shell: bash
+        run: |
+          mkdir -p math-bundle
+          node web/scripts/build-gui-math.mjs math-bundle/mathjax-svg.global.js
+      - uses: actions/upload-artifact@v7
+        with:
+          name: math-bundle
+          path: math-bundle/mathjax-svg.global.js
+          if-no-files-found: error
 
   # ref, ref-server and ref-web, built once per platform. The Linux ones are built on Ubuntu
   # 22.04 (glibc 2.35), so they run on more distributions.
@@ -135,13 +145,17 @@ jobs:
         with:
           name: mermaid-bundle
           path: mermaid-bundle
+      - uses: actions/download-artifact@v8
+        with:
+          name: math-bundle
+          path: math-bundle
       - name: Unpack the programs
         shell: bash
         run: |
           mkdir programs
           tar -xzf programs.tar.gz -C programs
 
-      - name: Compute GUI display version and Mermaid bundle path
+      - name: Compute GUI display version and JS bundle paths
         shell: bash
         run: |
           set -euo pipefail
@@ -153,15 +167,20 @@ jobs:
             display_version="${cargo_version}-dev.${GITHUB_SHA::7}"
           fi
           mermaid_bundle="$PWD/mermaid-bundle/pele.global.js"
-          [[ "$RUNNER_OS" == Windows ]] && mermaid_bundle="$(cygpath -m "$mermaid_bundle")"
+          math_bundle="$PWD/math-bundle/mathjax-svg.global.js"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            mermaid_bundle="$(cygpath -m "$mermaid_bundle")"
+            math_bundle="$(cygpath -m "$math_bundle")"
+          fi
           echo "REF_GUI_DISPLAY_VERSION=$display_version" >> "$GITHUB_ENV"
           echo "REF_GUI_MERMAID_BUNDLE=$mermaid_bundle" >> "$GITHUB_ENV"
+          echo "REF_GUI_MATH_BUNDLE=$math_bundle" >> "$GITHUB_ENV"
 
       - uses: ./.github/actions/gui-deps
       # CMAKE_INSTALL_BINDIR=. puts ref-gui at the top of the install folder, see gui/cmake/Deploy.cmake.
       - uses: ./.github/actions/gui-build
         with:
-          cmake-args: -DCMAKE_INSTALL_BINDIR=. -DREF_GUI_DISPLAY_VERSION=${{ env.REF_GUI_DISPLAY_VERSION }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_MERMAID_BUNDLE=${{ env.REF_GUI_MERMAID_BUNDLE }}
+          cmake-args: -DCMAKE_INSTALL_BINDIR=. -DREF_GUI_DISPLAY_VERSION=${{ env.REF_GUI_DISPLAY_VERSION }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_MERMAID_BUNDLE=${{ env.REF_GUI_MERMAID_BUNDLE }} -DREF_GUI_REQUIRE_MATH=ON -DREF_GUI_MATH_BUNDLE=${{ env.REF_GUI_MATH_BUNDLE }}
       - name: Deploy the GUI
         shell: bash
         run: cmake --install "$REF_GUI_BUILD_DIR" --prefix "${RUNNER_TEMP//\\//}/gui-stage"

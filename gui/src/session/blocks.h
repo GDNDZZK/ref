@@ -2,6 +2,7 @@
 
 #include "proto/types.h"
 #include "session/fence_splitter.h"
+#include "session/math_splitter.h"
 #include "session/table_splitter.h"
 #include <QJsonObject>
 #include <QList>
@@ -23,6 +24,7 @@ struct Block
 		Markdown,
 		Table,
 		Code,
+		Math,
 		Tool,
 		Error,
 		Image,
@@ -132,6 +134,8 @@ struct TextSplitter
 	FenceSplitter fence{false};
 	TableSplitter table{};
 	bool inCode = false;
+	MathSplitter math{};
+	bool inMath = false;
 };
 
 // All blocks of an assistant part. `splitter` is fresh and left in the state that

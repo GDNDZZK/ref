@@ -75,6 +75,14 @@ textarea:focus-visible {
   scrollbar-color: var(--scroll-handle) transparent;
 }
 
+.overlay-scroll-host {
+  scrollbar-width: none;
+}
+
+.overlay-scroll-host::-webkit-scrollbar {
+  display: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   :root {
     --motion-quick: 0ms;
@@ -232,6 +240,40 @@ textarea:focus-visible {
 
 .prose .align-right {
   text-align: right;
+}
+
+.prose .math-block {
+  display: block;
+  max-width: 100%;
+  margin: 0.75em 0;
+  padding: 0.25em 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  text-align: center;
+  font-size: 1.05em;
+  line-height: 1.4;
+  color: inherit;
+}
+
+.prose > .math-block:first-child {
+  margin-top: 0;
+}
+
+.prose > .math-block:last-child {
+  margin-bottom: 0;
+}
+
+.prose .math-block math,
+.prose .math-inline math {
+  color: inherit;
+}
+
+.prose .math-inline {
+  display: inline;
+  font-size: 1em;
+  color: inherit;
 }
 
 /* Theme switch (useTheme.ts): the old look fades out over the new one. The toggle is its own

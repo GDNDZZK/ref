@@ -36,7 +36,7 @@ class ConversationModel : public QAbstractListModel
 public:
 	enum Role
 	{
-		KindRole = Qt::UserRole + 1, // "user", "reasoning", "markdown", "table", "code", "tool", "error", "image" or "meta"
+		KindRole = Qt::UserRole + 1, // "user", "reasoning", "markdown", "table", "math", "code", "tool", "error", "image" or "meta"
 		ContentRole,                 // text; for a tool block, its title; for an image, its name; for a table, raw markdown
 		LanguageRole,                // code blocks: the fence's language, may be empty
 		TableHeadersRole,            // table blocks: header cell strings (markdownForDisplay)

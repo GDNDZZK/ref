@@ -925,4 +925,52 @@ describe('ChatView pagination and message scrubber', () => {
     expect(session.loadOlder).toHaveBeenCalledTimes(2)
     wrapper.unmount()
   })
+
+  it('syncs scroller.scrollTop live during pointermove when fully loaded and clears drag on lostpointercapture', async () => {
+    const { wrapper, session, scroller, setRowsHeight } = setupChatView({
+      clientHeight: 400,
+      rowsHeight: 1200,
+      totalMessages: 10,
+      loadedStart: 0,
+      loadedEnd: 10,
+      hasOlder: false,
+      hasNewer: false,
+    })
+    setRowsHeight(1200)
+    await nextTick()
+
+    const trackEl = wrapper.get('.scrubber-track').element as HTMLElement
+    Object.defineProperty(trackEl, 'clientHeight', { configurable: true, get: () => 400 })
+    vi.spyOn(trackEl, 'getBoundingClientRect').mockReturnValue({
+      top: 0,
+      bottom: 400,
+      height: 400,
+      left: 0,
+      right: 32,
+      width: 32,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    })
+
+    trackEl.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 4, clientY: 20 }))
+    await nextTick()
+    expect(wrapper.get('.scrubber-track').classes()).toContain('dragging')
+    expect(session.jumpToMessage).not.toHaveBeenCalled()
+    expect(scroller.scrollTop).toBe(0)
+
+    // Move to the middle of the track -> scroller.scrollTop updates live with zero network calls.
+    trackEl.dispatchEvent(new PointerEvent('pointermove', { pointerId: 4, clientY: 200 }))
+    await nextTick()
+    expect(session.jumpToMessage).not.toHaveBeenCalled()
+    expect(scroller.scrollTop).toBeGreaterThan(0)
+    expect(scroller.scrollTop).toBeLessThan(1200 + PAGE_PADDING - 400)
+
+    // Matching lostpointercapture cleans up dragging state even without pointerup.
+    trackEl.dispatchEvent(new PointerEvent('lostpointercapture', { pointerId: 4 }))
+    await nextTick()
+    expect(wrapper.get('.scrubber-track').classes()).not.toContain('dragging')
+    expect(wrapper.find('.scrubber-tooltip').exists()).toBe(false)
+    wrapper.unmount()
+  })
 })

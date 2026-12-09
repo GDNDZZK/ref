@@ -18,6 +18,7 @@ function textEnd(): CaretAnchor | undefined {
   const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT)
   let last: Text | undefined
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (node.parentElement?.closest('annotation')) continue
     if (node.textContent?.trim()) last = node as Text
   }
   if (!last) return undefined

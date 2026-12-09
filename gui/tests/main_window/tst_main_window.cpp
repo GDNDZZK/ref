@@ -16,6 +16,7 @@
 #include "app/workspace.h"
 #include "fake_backend.h"
 #include "icons/icon_provider.h"
+#include "math/math_image_provider.h"
 #include "mermaid/mermaid_image_provider.h"
 #include "notify/notification_center.h"
 #include "notify/notifier.h"
@@ -802,6 +803,7 @@ private slots:
 	void sessionRowTileBarMatchesTileRootColorInSplitView();
 	void sessionRowSplitClickTogglesTileFocusUnlessZoomed();
 	void lightboxRendersMermaidSvgWithViewportVectorRedraw();
+	void mathBlockRendersFormulaAndTogglesSource();
 	void sidebarHistoryTouchpadActivatesScrollBarAndRefreshKeepsScrollPosition();
 	void delayedToolButtonsAndComposerEscPriorityWorkCleanly();
 	void cleanupTestCase();
@@ -5983,6 +5985,136 @@ void TestMainWindow::delayedToolButtonsAndComposerEscPriorityWorkCleanly()
 	QVERIFY(!findRequests(u"permission_reply"_s).first().value(u"allow"_s).toBool());
 	QCOMPARE(findRequests(u"permission_reply"_s).first().value(u"call_id"_s).toString(), u"call_perm_mw"_s);
 	QVERIFY2(warningSpy.isEmpty(), "Delayed tool buttons and composer Esc priority emitted QML warnings");
+}
+
+void TestMainWindow::mathBlockRendersFormulaAndTogglesSource()
+{
+	MainFixture f;
+	refgui::math::MathService mathService;
+	if(!mathService.isAvailable())
+	{
+		QVERIFY2(qEnvironmentVariableIntValue("REF_GUI_REQUIRE_MATH") == 0,
+		         "Math bundle mathjax-svg.global.js is required when REF_GUI_REQUIRE_MATH is set");
+		QSKIP("Math bundle mathjax-svg.global.js is not embedded");
+	}
+
+	f.stub.setMessages(u"ses_b"_s, QJsonArray{
+		QJsonObject{{u"id"_s, u"u1"_s}, {u"role"_s, u"user"_s}, {u"time"_s, 1},
+		            {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Show math"_s}, {u"time"_s, 1}}}}},
+		QJsonObject{{u"id"_s, u"a1"_s}, {u"role"_s, u"assistant"_s}, {u"time"_s, 2}, {u"time_end"_s, 3},
+		            {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"$$E=mc^2$$\n\n$$\\frac{1$$"_s}, {u"time"_s, 2}}}}},
+	});
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_VERIFY(f.workspace->current() != nullptr && f.workspace->current()->sessionId() == u"ses_b"_s);
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"math"_s, new refgui::math::MathImageProvider(&mathService));
+	engine.rootContext()->setContextProperty(u"MathRenderer"_s, &mathService);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	const auto flushBeforeEngineTeardown = qScopeGuard([&] {
+		created.reset();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		engine.clearSingletons();
+		engine.clearComponentCache();
+		engine.collectGarbage();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+	});
+	window->resize(1100, 720);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	QQuickItem* validBlock = nullptr;
+	QQuickItem* invalidBlock = nullptr;
+	QTRY_VERIFY([&] {
+		validBlock = nullptr;
+		invalidBlock = nullptr;
+		findItem(window->contentItem(), [&](QQuickItem* item) {
+			if(QByteArray(item->metaObject()->className()).startsWith("MathBlock_QMLTYPE"))
+			{
+				const QString content = item->property("content").toString();
+				if(content == u"E=mc^2"_s)
+				{
+					validBlock = item;
+				}
+				else if(content == u"\\frac{1"_s)
+				{
+					invalidBlock = item;
+				}
+			}
+			return false;
+		});
+		return validBlock != nullptr && invalidBlock != nullptr;
+	}());
+
+	QQuickItem* formulaImage = findItem(validBlock, [](QQuickItem* item) {
+		return QByteArray(item->metaObject()->className()).startsWith("QQuickImage");
+	});
+	QVERIFY(formulaImage);
+	constexpr int ReadyImageStatus = 1; // QQuickImageBase::Ready
+	QTRY_VERIFY_WITH_TIMEOUT(validBlock->property("showFormula").toBool()
+	                             && validBlock->property("mathError").toString().isEmpty()
+	                             && formulaImage->isVisible()
+	                             && formulaImage->property("status").toInt() == ReadyImageStatus
+	                             && formulaImage->property("implicitWidth").toReal() > 0.0
+	                             && formulaImage->property("implicitHeight").toReal() > 0.0,
+	                         15000);
+
+	QTRY_VERIFY_WITH_TIMEOUT(!invalidBlock->property("mathError").toString().isEmpty(), 15000);
+	QVERIFY(!invalidBlock->property("showFormula").toBool());
+	QQuickItem* invalidSourceEdit = findItem(invalidBlock, [](QQuickItem* item) {
+		return QByteArray(item->metaObject()->className()).startsWith("QQuickTextEdit");
+	});
+	QVERIFY(invalidSourceEdit);
+	QVERIFY(invalidSourceEdit->isVisible());
+
+	QQuickItem* sourceBtn = findItem(validBlock, [](QQuickItem* item) {
+		return QByteArray(item->metaObject()->className()).startsWith("TextButton_QMLTYPE")
+		       && item->property("text").toString() == u"Source"_s;
+	});
+	QQuickItem* formulaBtn = findItem(validBlock, [](QQuickItem* item) {
+		return QByteArray(item->metaObject()->className()).startsWith("TextButton_QMLTYPE")
+		       && item->property("text").toString() == u"Formula"_s;
+	});
+	QQuickItem* validSourceEdit = findItem(validBlock, [](QQuickItem* item) {
+		return QByteArray(item->metaObject()->className()).startsWith("QQuickTextEdit");
+	});
+	QVERIFY(sourceBtn);
+	QVERIFY(formulaBtn);
+	QVERIFY(validSourceEdit);
+
+	const QPoint sourceBtnPt = sourceBtn->mapToScene(QPointF(sourceBtn->width() / 2.0, sourceBtn->height() / 2.0)).toPoint();
+	QTest::mouseMove(window, sourceBtnPt);
+	QTRY_VERIFY(sourceBtn->isVisible() && sourceBtn->width() > 0.0 && sourceBtn->height() > 0.0);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, sourceBtnPt);
+	QTRY_VERIFY(validBlock->property("showSource").toBool());
+	QVERIFY(!validBlock->property("showFormula").toBool());
+	QVERIFY(validSourceEdit->isVisible());
+	QCOMPARE(validSourceEdit->property("text").toString(), u"E=mc^2"_s);
+
+	QTRY_VERIFY(formulaBtn->isVisible());
+	const QPoint formulaBtnPt = formulaBtn->mapToScene(QPointF(formulaBtn->width() / 2.0, formulaBtn->height() / 2.0)).toPoint();
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, formulaBtnPt);
+	QTRY_VERIFY(!validBlock->property("showSource").toBool());
+	QVERIFY(validBlock->property("showFormula").toBool());
+	QVERIFY(formulaImage->isVisible());
+
+	QVERIFY2(warningSpy.isEmpty(), "MathBlock rendering and toggle emitted QML warnings");
 }
 
 QTEST_MAIN(TestMainWindow)

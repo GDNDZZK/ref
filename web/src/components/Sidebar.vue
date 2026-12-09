@@ -35,6 +35,7 @@ import HistoryRow from './HistoryRow.vue'
 import Icon from './Icon.vue'
 import McpDots from './McpDots.vue'
 import SidebarRow from './SidebarRow.vue'
+import ScrollTrack from './ScrollTrack.vue'
 import SidebarTodo from './SidebarTodo.vue'
 const LOCKUP_WIDTH = 60
 const LOCKUP_HEIGHT = 24
@@ -526,6 +527,7 @@ function runningListElement(): HTMLElement | undefined {
   const el = runningRef.value?.$el
   return el instanceof HTMLElement ? el : undefined
 }
+const runningTarget = computed(() => runningListElement())
 
 function stopAutoScroll(): void {
   if (scrollFrameId === undefined) return
@@ -791,29 +793,32 @@ onBeforeUnmount(() => {
             :inert="!layout.sidebarRunningExpanded || undefined"
           >
             <div class="fold">
-              <TransitionGroup ref="running" tag="div" name="session" class="running" role="list">
-                <SidebarRow
-                  v-for="info in workspace.live"
-                  :key="info.id"
-                  :info="info"
-                  :current="info.id === workspace.focusedId"
-                  :tile="workspace.mode === 'split' && workspace.tileIds.includes(info.id)"
-                  :root-tint="rootTintOf(info)"
-                  :can-detach="workspace.mode === 'single' && info.id === workspace.currentId"
-                  :reorderable="dragBounds(info.id) !== undefined"
-                  :dragging="draggingId === info.id"
-                  :drag-offset="draggingId === info.id ? dragOffset : 0"
-                  @open="open(info.id)"
-                  @detach="report(workspace.detachCurrent())"
-                  @close="close(info.id)"
-                  @rename="(title) => report(workspace.renameSession(info.id, title))"
-                  @pin="(pinned) => report(workspace.setSessionPinned(info.id, pinned))"
-                  @drag-start="(y) => startSessionDrag(info.id, y)"
-                  @drag-move="moveSessionDrag"
-                  @drag-end="endSessionDrag"
-                  @filter-spawned="filterHistoryByCreator(info.id)"
-                />
-              </TransitionGroup>
+              <div class="running-wrap">
+                <TransitionGroup ref="running" tag="div" name="session" class="running" role="list">
+                  <SidebarRow
+                    v-for="info in workspace.live"
+                    :key="info.id"
+                    :info="info"
+                    :current="info.id === workspace.focusedId"
+                    :tile="workspace.mode === 'split' && workspace.tileIds.includes(info.id)"
+                    :root-tint="rootTintOf(info)"
+                    :can-detach="workspace.mode === 'single' && info.id === workspace.currentId"
+                    :reorderable="dragBounds(info.id) !== undefined"
+                    :dragging="draggingId === info.id"
+                    :drag-offset="draggingId === info.id ? dragOffset : 0"
+                    @open="open(info.id)"
+                    @detach="report(workspace.detachCurrent())"
+                    @close="close(info.id)"
+                    @rename="(title) => report(workspace.renameSession(info.id, title))"
+                    @pin="(pinned) => report(workspace.setSessionPinned(info.id, pinned))"
+                    @drag-start="(y) => startSessionDrag(info.id, y)"
+                    @drag-move="moveSessionDrag"
+                    @drag-end="endSessionDrag"
+                    @filter-spawned="filterHistoryByCreator(info.id)"
+                  />
+                </TransitionGroup>
+                <ScrollTrack :target="runningTarget" />
+              </div>
             </div>
           </div>
           <div
@@ -887,33 +892,36 @@ onBeforeUnmount(() => {
                   @close="filterMenuOpen = false"
                 />
               </div>
-              <div ref="historyEl" class="history" role="list" @scroll="onHistoryScroll">
-                <div
-                  v-if="totalHistoryCount > 0"
-                  class="history-virtual"
-                  :style="{ height: `${historyVirtualHeight}px` }"
-                >
+              <div class="history-wrap">
+                <div ref="historyEl" class="history" role="list" @scroll="onHistoryScroll">
                   <div
-                    class="history-window"
-                    :style="{ transform: `translateY(${historyWindowRange.start * HISTORY_ROW_HEIGHT}px)` }"
+                    v-if="totalHistoryCount > 0"
+                    class="history-virtual"
+                    :style="{ height: `${historyVirtualHeight}px` }"
                   >
-                    <template v-for="entry in visibleHistoryEntries" :key="entry.key">
-                      <HistoryRow
-                        v-if="entry.kind === 'session'"
-                        :info="entry.info"
-                        :creator-name="
-                          entry.info.parent ? creatorLabel(sessionById, entry.info.parent) : undefined
-                        "
-                        @open="open(entry.info.id)"
-                        @remove="dialogs.open({ kind: 'deleteHistory', sessionId: entry.info.id })"
-                        @pin="(pinned) => report(workspace.setSessionPinned(entry.info.id, pinned))"
-                        @filter-by-creator="filterHistoryByCreator"
-                      />
-                      <div v-else class="history-placeholder" aria-hidden="true" />
-                    </template>
+                    <div
+                      class="history-window"
+                      :style="{ transform: `translateY(${historyWindowRange.start * HISTORY_ROW_HEIGHT}px)` }"
+                    >
+                      <template v-for="entry in visibleHistoryEntries" :key="entry.key">
+                        <HistoryRow
+                          v-if="entry.kind === 'session'"
+                          :info="entry.info"
+                          :creator-name="
+                            entry.info.parent ? creatorLabel(sessionById, entry.info.parent) : undefined
+                          "
+                          @open="open(entry.info.id)"
+                          @remove="dialogs.open({ kind: 'deleteHistory', sessionId: entry.info.id })"
+                          @pin="(pinned) => report(workspace.setSessionPinned(entry.info.id, pinned))"
+                          @filter-by-creator="filterHistoryByCreator"
+                        />
+                        <div v-else class="history-placeholder" aria-hidden="true" />
+                      </template>
+                    </div>
                   </div>
+                  <p v-if="!workspace.sidebarHistoryLoaded" class="empty">{{ t('sidebar.loading') }}</p>
                 </div>
-                <p v-if="!workspace.sidebarHistoryLoaded" class="empty">{{ t('sidebar.loading') }}</p>
+                <ScrollTrack :target="historyEl" />
               </div>
             </div>
           </div>
@@ -1314,6 +1322,14 @@ onBeforeUnmount(() => {
   flex: 1 1 auto;
 }
 
+.running-wrap {
+  position: relative;
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
 .running {
   /* Running keeps its rows and scrolls only when History would get fewer than the minimum rows. */
   display: flex;
@@ -1324,6 +1340,12 @@ onBeforeUnmount(() => {
   overflow-y: auto;
 }
 
+.running.overlay-scroll-active {
+  padding-right: 20px;
+}
+
+.running-slot.open.custom-height .running-wrap,
+.lists.history-collapsed .running-slot.open .running-wrap,
 .running-slot.open.custom-height .running,
 .lists.history-collapsed .running-slot.open .running {
   flex: 1 1 auto;
@@ -1439,12 +1461,24 @@ onBeforeUnmount(() => {
   opacity: 1;
 }
 
+.history-wrap {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
 .history {
   display: flex;
   flex: 1;
   flex-direction: column;
   min-height: 0;
   overflow-y: auto;
+}
+
+.history.overlay-scroll-active {
+  padding-right: 20px;
 }
 
 .history-virtual {

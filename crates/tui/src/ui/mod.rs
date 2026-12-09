@@ -5,6 +5,7 @@ pub mod editor;
 pub mod footer;
 pub mod highlight;
 pub mod markdown;
+pub mod math;
 pub mod mcp;
 pub mod message;
 pub mod permission;

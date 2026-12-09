@@ -124,13 +124,14 @@ jobs:
 
       - uses: ./.github/actions/gui-build
         with:
-          cmake-args: -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON
+          cmake-args: -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
 
       - name: Test
         shell: bash
         env:
           QT_QPA_PLATFORM: offscreen
           REF_GUI_REQUIRE_MERMAID: "1"
+          REF_GUI_REQUIRE_MATH: "1"
         run: |
           set -o pipefail
           # Windows has no rpath: the DLLs are found through PATH. A path with a drive letter
@@ -198,13 +199,14 @@ jobs:
       - uses: ./.github/actions/gui-build
         with:
           build-type: Debug
-          cmake-args: -DREFGUI_SANITIZE=ON -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON
+          cmake-args: -DREFGUI_SANITIZE=ON -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
 
       # Any ASan, UBSan or LeakSanitizer report ends the test that hit it with an error.
       - name: Test
         env:
           QT_QPA_PLATFORM: offscreen
           REF_GUI_REQUIRE_MERMAID: "1"
+          REF_GUI_REQUIRE_MATH: "1"
           ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |

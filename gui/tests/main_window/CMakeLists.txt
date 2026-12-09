@@ -47,7 +47,7 @@ refgui_add_test(tst_main_window
 		${PROJECT_SOURCE_DIR}/src/app/workspace_requests.cpp
 		${PROJECT_SOURCE_DIR}/src/app/workspace_split.cpp
 		${PROJECT_SOURCE_DIR}/src/app/workspace.h
-	LIBS refgui_workspace refgui_session refgui_composer refgui_notify refgui_cli refgui_icons refgui_mermaid Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2
+	LIBS refgui_workspace refgui_session refgui_composer refgui_notify refgui_cli refgui_icons refgui_mermaid refgui_math Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2
 )
 if(WIN32)
 	target_link_libraries(tst_main_window PRIVATE user32)

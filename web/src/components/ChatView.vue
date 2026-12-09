@@ -78,6 +78,9 @@ const isFullyLoaded = computed(
   () => renderedLoadedStart.value === 0 && renderedLoadedEnd.value === totalMessages.value,
 )
 const maxScrollTop = computed(() => Math.max(0, scrollHeightRef.value - clientHeightRef.value))
+const canLiveScrollScrubber = computed(
+  () => isFullyLoaded.value && !renderedHasOlder.value && !renderedHasNewer.value,
+)
 const showScrubber = computed(
   () =>
     totalMessages.value > 0 && (maxScrollTop.value > 0 || renderedHasOlder.value || renderedHasNewer.value),
@@ -609,6 +612,10 @@ function onScrubberPointerDown(event: PointerEvent): void {
   const progress = progressFromPointer(event.clientY)
   dragProgress.value = progress
   dragTargetSeq.value = targetSeqFromProgress(progress)
+  if (canLiveScrollScrubber.value && scroller.value) {
+    scroller.value.scrollTop = progress * maxScrollTop.value
+    updatePosition()
+  }
 }
 
 function onScrubberPointerMove(event: PointerEvent): void {
@@ -616,13 +623,17 @@ function onScrubberPointerMove(event: PointerEvent): void {
   const progress = progressFromPointer(event.clientY)
   dragProgress.value = progress
   dragTargetSeq.value = targetSeqFromProgress(progress)
+  if (canLiveScrollScrubber.value && scroller.value) {
+    scroller.value.scrollTop = progress * maxScrollTop.value
+    updatePosition()
+  }
 }
 
 function onScrubberPointerUp(event: PointerEvent): void {
   if (!scrubberDragging.value || event.pointerId !== scrubberPointerId) return
   const progress = progressFromPointer(event.clientY)
   const target = targetSeqFromProgress(progress)
-  if (!isFullyLoaded.value) freezeScrubber(progress)
+  if (!canLiveScrollScrubber.value) freezeScrubber(progress)
   scrubberDragging.value = false
   scrubberPointerId = undefined
   const track = scrubberTrack.value
@@ -630,7 +641,7 @@ function onScrubberPointerUp(event: PointerEvent): void {
     track.releasePointerCapture?.(event.pointerId)
   }
 
-  if (isFullyLoaded.value && scroller.value) {
+  if (canLiveScrollScrubber.value && scroller.value) {
     scroller.value.scrollTop = progress * maxScrollTop.value
     following.value = atEnd()
     updatePosition()
@@ -645,6 +656,14 @@ function onScrubberPointerUp(event: PointerEvent): void {
 
 function onScrubberPointerCancel(event: PointerEvent): void {
   if (!scrubberDragging.value || event.pointerId !== scrubberPointerId) return
+  scrubberDragging.value = false
+  scrubberPointerId = undefined
+  following.value = atEnd()
+}
+
+function onScrubberLostPointerCapture(event: PointerEvent): void {
+  if (!scrubberDragging.value) return
+  if (scrubberPointerId !== undefined && event.pointerId !== scrubberPointerId) return
   scrubberDragging.value = false
   scrubberPointerId = undefined
   following.value = atEnd()
@@ -929,6 +948,7 @@ onBeforeUnmount(() => {
       @pointermove="onScrubberPointerMove"
       @pointerup="onScrubberPointerUp"
       @pointercancel="onScrubberPointerCancel"
+      @lostpointercapture="onScrubberLostPointerCapture"
     >
       <div
         class="scrubber-thumb"
@@ -1008,9 +1028,9 @@ onBeforeUnmount(() => {
 .scrubber-track {
   position: absolute;
   top: 4px;
-  right: 2px;
+  right: 0;
   bottom: 4px;
-  width: 14px;
+  width: 32px;
   z-index: 5;
   cursor: pointer;
   touch-action: none;
@@ -1020,21 +1040,20 @@ onBeforeUnmount(() => {
 .scrubber-thumb {
   position: absolute;
   top: 0;
-  right: 4px;
+  right: 2px;
   width: 4px;
   border-radius: 999px;
   background: var(--scroll-handle);
   opacity: 0.72;
   transition:
     width var(--motion-quick) var(--motion-ease),
-    right var(--motion-quick) var(--motion-ease),
     opacity var(--motion-quick) var(--motion-ease),
     background-color var(--motion-quick) var(--motion-ease);
 }
 
 .scrubber-track:hover .scrubber-thumb,
 .scrubber-track.dragging .scrubber-thumb {
-  right: 3px;
+  right: 2px;
   width: 6px;
   opacity: 1;
 }

@@ -34,6 +34,10 @@ const PAYLOADS = [
   '![alt](x" onerror="window.__xss=1)',
   '<div style="background:url(javascript:1)">styled</div>',
   '```html\n<script>window.__xss = 1</script>\n```',
+  '$\\href{javascript:alert(1)}{x}$',
+  '$\\text{<img src=x onerror=alert(1)>}$',
+  '$$\\href{javascript:alert(1)}{x}$$',
+  '$$\\pmb{x} + \\fcolorbox{red}{blue}{y}$$',
 ]
 
 // Anything that could run or load something. The app's own icons are SVG (Icon.vue, Chevron.vue).
@@ -185,6 +189,25 @@ describe('rendered text', () => {
       const wrapper = mountWith(ToolBody, { block })
       expectInert(wrapper.element, payload)
       wrapper.unmount()
+    }
+  })
+
+  it('renders math XSS payloads safely without style attributes or dangerous URLs', () => {
+    const mathPayloads = [
+      '$\\href{javascript:alert(1)}{x}$',
+      '$\\text{<img src=x onerror=alert(1)>}$',
+      '$$\\url{javascript:alert(1)}$$',
+      '$$\\htmlStyle{color:red}{x}$$',
+      '$$\\pmb{x} + \\fcolorbox{red}{blue}{y}$$',
+    ]
+    for (const payload of mathPayloads) {
+      const host = document.createElement('div')
+      host.innerHTML = renderMarkdown(payload)
+      expectInert(host, payload)
+      for (const el of host.querySelectorAll('[href], [src]')) {
+        const url = el.getAttribute('href') ?? el.getAttribute('src') ?? ''
+        expect(SCRIPT_URL.test(url), `${payload}: ${url}`).toBe(false)
+      }
     }
   })
 })

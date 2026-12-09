@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // The /peers commands in one dialog: other sessions, this session's name, inbox and outbox.
-import { computed, ref, watch } from 'vue'
+import { computed, ref, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { PeersTab } from '../../stores/dialogs.ts'
 import { useDialogsStore } from '../../stores/dialogs.ts'
@@ -8,6 +8,7 @@ import { useWorkspaceStore } from '../../stores/workspace.ts'
 import DialogButton from '../DialogButton.vue'
 import ModalDialog from '../ModalDialog.vue'
 import Segmented from '../Segmented.vue'
+import ScrollTrack from '../ScrollTrack.vue'
 import TextField from '../TextField.vue'
 import { describeError } from '../../errorMessage.ts'
 
@@ -25,6 +26,7 @@ const dialogs = useDialogsStore()
 const workspace = useWorkspaceStore()
 
 const tab = ref<PeersTab>(props.tab)
+const outputEl = useTemplateRef<HTMLElement>('outputEl')
 const text = ref<string>()
 const failed = ref(false)
 const newName = ref(workspace.infoOf(props.sessionId)?.name ?? '')
@@ -73,11 +75,14 @@ async function setName(): Promise<void> {
 <template>
   <ModalDialog :title="t('dialog.peers.title')" width="wide" @close="dialogs.close()">
     <Segmented v-model="tab" :options="tabs" :label="t('dialog.peers.title')" class="tabs" />
-    <Transition name="swap" mode="out-in">
-      <pre :key="`${tab}:${text}`" class="output" :class="{ failed }">{{
-        text ?? t('dialog.peers.loading')
-      }}</pre>
-    </Transition>
+    <div class="output-wrap">
+      <Transition name="swap" mode="out-in">
+        <pre ref="outputEl" :key="`${tab}:${text}`" class="output" :class="{ failed }">{{
+          text ?? t('dialog.peers.loading')
+        }}</pre>
+      </Transition>
+      <ScrollTrack :target="outputEl" />
+    </div>
     <div v-if="tab === 'name'" class="name">
       <TextField v-model="newName" :label="t('dialog.peers.nameLabel')" :error="nameError" @enter="setName" />
       <DialogButton
@@ -95,6 +100,14 @@ async function setName(): Promise<void> {
   margin-bottom: 12px;
 }
 
+.output-wrap {
+  position: relative;
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
 .output {
   box-sizing: border-box;
   min-height: 200px;
@@ -107,6 +120,10 @@ async function setName(): Promise<void> {
   font: var(--code-font-size) / 1.45 var(--font-mono);
   white-space: pre-wrap;
   user-select: text;
+}
+
+.output.overlay-scroll-active {
+  padding-right: 28px;
 }
 
 .output.failed {

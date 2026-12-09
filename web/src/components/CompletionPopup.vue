@@ -5,6 +5,7 @@ import type { Completion } from '../composer/completion.ts'
 import { createPointerGuard } from '../composables/pointerGuard.ts'
 import { components } from '../theme/generated/components.ts'
 import Icon from './Icon.vue'
+import ScrollTrack from './ScrollTrack.vue'
 
 const {
   popupMaxRows: POPUP_MAX_ROWS,
@@ -71,39 +72,42 @@ function splitPath(path: string): [string, string] {
 <template>
   <Transition name="popup">
     <div v-if="completion" class="popup" role="listbox" :style="{ height: `${height}px` }">
-      <div ref="list" class="list">
-        <div
-          class="highlight"
-          :class="{ ready: highlightReady }"
-          :style="{ translate: `0 ${completion.selected * POPUP_ROW_HEIGHT}px` }"
-        />
-        <div
-          v-for="(item, index) in completion.items"
-          :key="`${index}:${item.value}`"
-          class="row"
-          role="option"
-          :aria-selected="index === completion.selected"
-          @mousemove="onRowHover(index, $event)"
-          @mousedown.prevent="emit('pick', index)"
-        >
-          <template v-if="completion.kind === 'file' || completion.kind === 'path'">
-            <Icon
-              :icon="item.label.endsWith('/') || item.label.endsWith('\\') ? 'folder-16' : 'file-16'"
-              class="muted"
-            />
-            <span class="path">
-              <span v-if="splitPath(item.label)[0]" class="path-dir muted"
-                ><bdi>{{ splitPath(item.label)[0] }}</bdi></span
-              ><span class="path-name">{{ splitPath(item.label)[1] }}</span>
-            </span>
-            <span v-if="item.description" class="description muted">{{ item.description }}</span>
-          </template>
-          <template v-else>
-            <Icon :icon="item.icon ?? 'slash-16'" class="muted" />
-            <span class="label">{{ item.label }}</span>
-            <span class="description muted">{{ item.description }}</span>
-          </template>
+      <div class="list-wrap">
+        <div ref="list" class="list">
+          <div
+            class="highlight"
+            :class="{ ready: highlightReady }"
+            :style="{ translate: `0 ${completion.selected * POPUP_ROW_HEIGHT}px` }"
+          />
+          <div
+            v-for="(item, index) in completion.items"
+            :key="`${index}:${item.value}`"
+            class="row"
+            role="option"
+            :aria-selected="index === completion.selected"
+            @mousemove="onRowHover(index, $event)"
+            @mousedown.prevent="emit('pick', index)"
+          >
+            <template v-if="completion.kind === 'file' || completion.kind === 'path'">
+              <Icon
+                :icon="item.label.endsWith('/') || item.label.endsWith('\\') ? 'folder-16' : 'file-16'"
+                class="muted"
+              />
+              <span class="path">
+                <span v-if="splitPath(item.label)[0]" class="path-dir muted"
+                  ><bdi>{{ splitPath(item.label)[0] }}</bdi></span
+                ><span class="path-name">{{ splitPath(item.label)[1] }}</span>
+              </span>
+              <span v-if="item.description" class="description muted">{{ item.description }}</span>
+            </template>
+            <template v-else>
+              <Icon :icon="item.icon ?? 'slash-16'" class="muted" />
+              <span class="label">{{ item.label }}</span>
+              <span class="description muted">{{ item.description }}</span>
+            </template>
+          </div>
         </div>
+        <ScrollTrack :target="list" />
       </div>
     </div>
   </Transition>
@@ -124,10 +128,23 @@ function splitPath(path: string): [string, string] {
   transition: height var(--motion-standard) var(--motion-ease);
 }
 
+.list-wrap {
+  position: relative;
+  height: 100%;
+}
+
 .list {
   position: relative;
   height: 100%;
   overflow-y: auto;
+}
+
+.list.overlay-scroll-active {
+  padding-right: 20px;
+}
+
+.list.overlay-scroll-active .highlight {
+  right: 20px;
 }
 
 .highlight {

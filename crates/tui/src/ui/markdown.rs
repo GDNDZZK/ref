@@ -4,7 +4,9 @@ use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, T
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::{Row, highlight, theme};
+use std::borrow::Cow;
+
+use super::{Row, highlight, math, theme};
 use crate::text::{self, width};
 
 /// Narrowest width anything is rendered at.
@@ -50,10 +52,12 @@ struct MarkdownRenderer {
 pub fn render(src: &str, width: usize, base: Style) -> Vec<Row> {
     let width = width.max(MIN_WIDTH);
     let src = text::sanitize(src);
+    let src = preprocess_math_delimiters(&src);
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_TASKLISTS);
+    opts.insert(Options::ENABLE_MATH);
     let mut r = MarkdownRenderer {
         width,
         base,
@@ -260,9 +264,13 @@ impl MarkdownRenderer {
                 let st = Style::new().fg(theme::MD_CODE);
                 self.push_text(&t, st);
             }
-            Event::InlineMath(t) | Event::DisplayMath(t) => {
-                let st = Style::new().fg(theme::MD_CODE);
-                self.push_text(&t, st);
+            Event::InlineMath(t) => {
+                let rendered = math::render_inline(&t);
+                let st = self.style().fg(theme::INFO);
+                self.push_text(&rendered, st);
+            }
+            Event::DisplayMath(t) => {
+                self.display_math(&t);
             }
             Event::Html(t) | Event::InlineHtml(t) => {
                 let st = theme::muted();
@@ -273,8 +281,10 @@ impl MarkdownRenderer {
                 }
             }
             Event::SoftBreak => {
-                let st = self.style();
-                self.push_text(" ", st);
+                if !self.inline.is_empty() {
+                    let st = self.style();
+                    self.push_text(" ", st);
+                }
             }
             Event::HardBreak => {
                 let st = self.style();
@@ -637,6 +647,702 @@ impl MarkdownRenderer {
         p.extend(border("└", "┴", "┘"));
         self.rows.push(Row::new(Line::from(p)).decor());
     }
+
+    fn display_math(&mut self, tex: &str) {
+        if self.table.is_some() {
+            let rendered = math::render_inline(tex);
+            let st = self.style().fg(theme::INFO);
+            self.push_text(&rendered, st);
+            return;
+        }
+        while let Some(line) = self.inline.last_mut() {
+            while let Some(last_sp) = line.last_mut() {
+                let trimmed = last_sp.content.trim_end_matches(' ');
+                if trimmed.is_empty() {
+                    line.pop();
+                } else {
+                    last_sp.content = trimmed.to_string().into();
+                    break;
+                }
+            }
+            if line.is_empty() {
+                self.inline.pop();
+            } else {
+                break;
+            }
+        }
+        self.flush();
+
+        let pw = self.prefix_width();
+        let avail_total = self.width.saturating_sub(pw);
+        if avail_total == 0 {
+            return;
+        }
+        let use_bar = avail_total >= 4;
+        let indent_w = if use_bar { 2 } else { 0 };
+        let math_avail = avail_total.saturating_sub(indent_w);
+        let lines = math::render_display(tex, math_avail);
+        if lines.is_empty() {
+            return;
+        }
+        let bar_st = theme::fg(theme::BORDER);
+        let math_st = self.style().fg(theme::INFO);
+        for line in lines {
+            let mut spans = self.prefix(true);
+            if use_bar {
+                spans.push(Span::styled("│ ", bar_st));
+            }
+            spans.push(Span::styled(line, math_st));
+            let row = Row::new(Line::from(spans)).skip((pw + indent_w) as u16);
+            self.rows.push(row);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MathBlockKind {
+    Dollar,
+    Bracket,
+}
+
+struct MathBlock<'a> {
+    kind: MathBlockKind,
+    open_prefix: String,
+    quote_depth: usize,
+    parts: Vec<&'a str>,
+    raw_lines: Vec<&'a str>,
+}
+
+/// Converts `\(...\)` and block-level `\[...\]` into `$...$` / `$$...$$`, normalizes
+/// multi-line `$$...$$` blocks onto a single paragraph line, and skips fenced/indented
+/// code blocks (including inside quotes/lists) and inline code spans.
+fn preprocess_math_delimiters(src: &str) -> Cow<'_, str> {
+    if !src.contains("\\(")
+        && !src.contains("\\[")
+        && !src.contains("$$")
+        && !src.contains("-$")
+        && !src.contains("/$")
+        && !src.contains(":$")
+    {
+        return Cow::Borrowed(src);
+    }
+    let mut out = String::with_capacity(src.len());
+    // (fence_char, fence_len, quote_depth, max_indent)
+    let mut fence: Option<(u8, usize, usize, usize)> = None;
+    let mut math_block: Option<MathBlock<'_>> = None;
+    let mut normal_start: Option<usize> = None;
+    let mut prev_allows_indented_code = true;
+    let mut i = 0usize;
+
+    let flush_normal = |end: usize, normal_start: &mut Option<usize>, out: &mut String| {
+        if let Some(start) = normal_start.take() {
+            preprocess_inline_run(&src[start..end], out);
+        }
+    };
+
+    let flush_unclosed_math = |block: MathBlock<'_>, out: &mut String| {
+        for raw in block.raw_lines {
+            preprocess_inline_run(raw, out);
+            out.push('\n');
+        }
+    };
+
+    while i < src.len() {
+        let line_end = src[i..].find('\n').map_or(src.len(), |p| i + p);
+        let has_nl = line_end < src.len();
+        let next_i = if has_nl { line_end + 1 } else { line_end };
+        let line = &src[i..line_end];
+
+        // 1. Inside a fenced code block.
+        if let Some((fc, flen, f_qdepth, f_max_indent)) = fence {
+            if let Some((_, rest_in_quote)) = strip_n_quotes(line, f_qdepth) {
+                if is_closing_fence_with_indent(rest_in_quote, fc, flen, f_max_indent) {
+                    fence = None;
+                    prev_allows_indented_code = true;
+                }
+                out.push_str(line);
+                if has_nl {
+                    out.push('\n');
+                }
+                i = next_i;
+                continue;
+            }
+            // Quote ended before fence closed: exit fence and reprocess this line.
+            fence = None;
+            prev_allows_indented_code = true;
+        }
+
+        // 2. Inside a multi-line `$$...$$` or `\[...\]` math block.
+        if let Some(mut block) = math_block.take() {
+            if let Some((_, content)) = strip_n_quotes(line, block.quote_depth) {
+                let is_blank = content.trim().is_empty();
+                let is_fence = !is_blank && parse_opening_fence(content).is_some();
+                if !is_blank && !is_fence {
+                    match block.kind {
+                        MathBlockKind::Dollar => {
+                            if let Some(close_idx) = find_unescaped_double_dollar_in_math(content) {
+                                let before = content[..close_idx].trim();
+                                if !before.is_empty() {
+                                    block.parts.push(before);
+                                }
+                                let after = &content[close_idx + 2..];
+                                preprocess_inline_run(&block.open_prefix, &mut out);
+                                out.push_str("$$ ");
+                                out.push_str(&block.parts.join(" "));
+                                out.push_str(" $$");
+                                preprocess_inline_run(after, &mut out);
+                                if has_nl {
+                                    out.push('\n');
+                                }
+                                prev_allows_indented_code = false;
+                                i = next_i;
+                                continue;
+                            }
+                            let trimmed = content.trim();
+                            if !trimmed.is_empty() {
+                                block.parts.push(trimmed);
+                            }
+                            block.raw_lines.push(line);
+                            math_block = Some(block);
+                            i = next_i;
+                            continue;
+                        }
+                        MathBlockKind::Bracket => {
+                            if let Some(close_idx) = find_unescaped_close_bracket(content)
+                                && content[close_idx + 2..].trim().is_empty()
+                            {
+                                let before = content[..close_idx].trim();
+                                if !before.is_empty() {
+                                    block.parts.push(before);
+                                }
+                                out.push_str(&block.open_prefix);
+                                out.push_str("$$ ");
+                                out.push_str(&block.parts.join(" "));
+                                out.push_str(" $$");
+                                out.push_str(&content[close_idx + 2..]);
+                                if has_nl {
+                                    out.push('\n');
+                                }
+                                prev_allows_indented_code = false;
+                                i = next_i;
+                                continue;
+                            }
+                            let trimmed = content.trim();
+                            if !trimmed.is_empty() {
+                                block.parts.push(trimmed);
+                            }
+                            block.raw_lines.push(line);
+                            math_block = Some(block);
+                            i = next_i;
+                            continue;
+                        }
+                    }
+                }
+            }
+            // Quote ended, blank line, or fence encountered before closing delimiter:
+            // flush buffered raw lines without joining and reprocess current line.
+            flush_unclosed_math(block, &mut out);
+            prev_allows_indented_code = true;
+        }
+
+        let (prefix, rest, quote_depth, had_list_marker) = strip_container_prefixes(line);
+
+        // 3. Blank line (outside fence / math block).
+        if rest.trim().is_empty() {
+            flush_normal(i, &mut normal_start, &mut out);
+            out.push_str(line);
+            if has_nl {
+                out.push('\n');
+            }
+            prev_allows_indented_code = true;
+            i = next_i;
+            continue;
+        }
+
+        // 4. Indented code block line (4+ leading spaces or leading tab).
+        if is_indented_code_line(rest, had_list_marker, prev_allows_indented_code) {
+            flush_normal(i, &mut normal_start, &mut out);
+            out.push_str(line);
+            if has_nl {
+                out.push('\n');
+            }
+            prev_allows_indented_code = true;
+            i = next_i;
+            continue;
+        }
+
+        // 5. Opening code fence (including inside blockquote / list item).
+        if let Some((fc, flen)) = parse_opening_fence(rest) {
+            flush_normal(i, &mut normal_start, &mut out);
+            let max_indent = if had_list_marker { 4 } else { 3 };
+            fence = Some((fc, flen, quote_depth, max_indent));
+            out.push_str(line);
+            if has_nl {
+                out.push('\n');
+            }
+            prev_allows_indented_code = true;
+            i = next_i;
+            continue;
+        }
+
+        // 6. Single-line block `\[ ... \]`.
+        if let Some((lead, inner, trail)) = parse_single_line_bracket_math(rest) {
+            flush_normal(i, &mut normal_start, &mut out);
+            out.push_str(prefix);
+            out.push_str(lead);
+            out.push_str("$$ ");
+            out.push_str(inner);
+            out.push_str(" $$");
+            out.push_str(trail);
+            if has_nl {
+                out.push('\n');
+            }
+            prev_allows_indented_code = false;
+            i = next_i;
+            continue;
+        }
+
+        // 7. Standalone `\[` opening a multi-line block.
+        if rest.trim() == "\\[" {
+            flush_normal(i, &mut normal_start, &mut out);
+            math_block = Some(MathBlock {
+                kind: MathBlockKind::Bracket,
+                open_prefix: prefix.to_string(),
+                quote_depth,
+                parts: Vec::new(),
+                raw_lines: vec![line],
+            });
+            prev_allows_indented_code = false;
+            i = next_i;
+            continue;
+        }
+
+        // 8. Unclosed `$$` on this line opening a multi-line `$$...$$` block.
+        if let Some(rel_dd) = find_unclosed_double_dollar_outside_code(rest) {
+            flush_normal(i, &mut normal_start, &mut out);
+            let abs_dd = prefix.len() + rel_dd;
+            let first_part = line[abs_dd + 2..].trim();
+            let mut parts = Vec::new();
+            if !first_part.is_empty() {
+                parts.push(first_part);
+            }
+            math_block = Some(MathBlock {
+                kind: MathBlockKind::Dollar,
+                open_prefix: line[..abs_dd].to_string(),
+                quote_depth,
+                parts,
+                raw_lines: vec![line],
+            });
+            prev_allows_indented_code = false;
+            i = next_i;
+            continue;
+        }
+
+        // 9. Normal paragraph / heading / list line: accumulate contiguous run.
+        if normal_start.is_none() {
+            normal_start = Some(i);
+        }
+        prev_allows_indented_code = is_atx_heading_or_thematic_break(rest);
+        i = next_i;
+    }
+
+    flush_normal(src.len(), &mut normal_start, &mut out);
+    if let Some(block) = math_block {
+        let len = block.raw_lines.len();
+        for (idx, raw) in block.raw_lines.into_iter().enumerate() {
+            preprocess_inline_run(raw, &mut out);
+            if idx + 1 < len || src.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+    }
+
+    Cow::Owned(out)
+}
+
+fn preprocess_inline_run(run: &str, out: &mut String) {
+    if !run.contains("\\(") && !run.contains("-$") && !run.contains("/$") && !run.contains(":$") {
+        out.push_str(run);
+        return;
+    }
+    let bytes = run.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'`' => {
+                let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+                if let Some(close_start) = find_closing_backticks(bytes, i + ticks, ticks) {
+                    let end = close_start + ticks;
+                    out.push_str(&run[i..end]);
+                    i = end;
+                } else {
+                    out.push_str(&run[i..i + ticks]);
+                    i += ticks;
+                }
+            }
+            b'\\' => match bytes.get(i + 1).copied() {
+                Some(b'\\') => {
+                    out.push_str("\\\\");
+                    i += 2;
+                }
+                Some(b'`') => {
+                    out.push_str("\\`");
+                    i += 2;
+                }
+                Some(b'$') => {
+                    out.push_str("\\$");
+                    i += 2;
+                }
+                Some(b'(') => {
+                    if let Some(close) = find_closing_latex_paren(run, i + 2) {
+                        let inner =
+                            run[i + 2..close].trim_matches(|c: char| c.is_ascii_whitespace());
+                        if !inner.is_empty() {
+                            out.push('$');
+                            out.push_str(inner);
+                            out.push('$');
+                            i = close + 2;
+                            continue;
+                        }
+                    }
+                    out.push_str("\\(");
+                    i += 2;
+                }
+                _ => {
+                    out.push('\\');
+                    i += 1;
+                }
+            },
+            b'$' => {
+                if bytes.get(i + 1) == Some(&b'$') {
+                    if let Some(rel_close) = find_unescaped_double_dollar_in_math(&run[i + 2..]) {
+                        let end = i + 2 + rel_close + 2;
+                        out.push_str(&run[i..end]);
+                        i = end;
+                    } else {
+                        out.push_str("$$");
+                        i += 2;
+                    }
+                } else if let Some(close_dollar) = match_m2_currency_or_env(run, i) {
+                    out.push_str("\\$");
+                    out.push_str(&run[i + 1..close_dollar]);
+                    out.push_str("\\$");
+                    i = close_dollar + 1;
+                } else {
+                    out.push('$');
+                    i += 1;
+                }
+            }
+            _ => {
+                let ch = run[i..].chars().next().expect("valid utf8 boundary");
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+}
+
+/// Escapes `$...$` false positives such as `$5-$10`, `$HOME/$USER`, `$PATH:$HOME` where a single `$`
+/// immediately precedes `-`, `/` or `:` followed by `$<alnum>` with no spaces, braces or backslashes.
+fn match_m2_currency_or_env(run: &str, open_dollar: usize) -> Option<usize> {
+    let bytes = run.as_bytes();
+    let start = open_dollar + 1;
+    if start >= bytes.len() || bytes[start].is_ascii_whitespace() {
+        return None;
+    }
+    let mut j = start;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if matches!(b, b'\n' | b'\\' | b'{' | b'}' | b'`') || b.is_ascii_whitespace() {
+            return None;
+        }
+        if b == b'$' {
+            if bytes.get(j + 1) == Some(&b'$') {
+                return None;
+            }
+            if j > start + 1
+                && matches!(bytes[j - 1], b'-' | b'/' | b':')
+                && bytes
+                    .get(j + 1)
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            {
+                return Some(j);
+            }
+            return None;
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Strips leading blockquote (`>`) and list-item (`- `, `+ `, `* `, `1. `, `1) `) container prefixes.
+fn strip_container_prefixes(line: &str) -> (&str, &str, usize, bool) {
+    let bytes = line.as_bytes();
+    let mut pos = 0usize;
+    let mut quote_depth = 0usize;
+    let mut had_list_marker = false;
+    loop {
+        if bytes.get(pos) == Some(&b'\t') {
+            break;
+        }
+        let indent = bytes[pos..].iter().take_while(|&&b| b == b' ').count();
+        if indent > 3 {
+            break;
+        }
+        let after = pos + indent;
+        if bytes.get(after) == Some(&b'>') {
+            quote_depth += 1;
+            pos = after + 1;
+            if bytes.get(pos) == Some(&b' ') {
+                pos += 1;
+            }
+            continue;
+        }
+        if matches!(bytes.get(after), Some(b'-' | b'+' | b'*'))
+            && matches!(bytes.get(after + 1), Some(b' ' | b'\t'))
+        {
+            pos = after + 2;
+            had_list_marker = true;
+            continue;
+        }
+        let digits = bytes[after..]
+            .iter()
+            .take(10)
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if (1..=9).contains(&digits)
+            && matches!(bytes.get(after + digits), Some(b'.' | b')'))
+            && matches!(bytes.get(after + digits + 1), Some(b' ' | b'\t'))
+        {
+            pos = after + digits + 2;
+            had_list_marker = true;
+            continue;
+        }
+        break;
+    }
+    (&line[..pos], &line[pos..], quote_depth, had_list_marker)
+}
+
+fn strip_n_quotes(line: &str, n: usize) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    let mut pos = 0usize;
+    for _ in 0..n {
+        let indent = bytes[pos..].iter().take_while(|&&b| b == b' ').count();
+        if indent > 3 || bytes.get(pos + indent) != Some(&b'>') {
+            return None;
+        }
+        pos += indent + 1;
+        if bytes.get(pos) == Some(&b' ') {
+            pos += 1;
+        }
+    }
+    Some((&line[..pos], &line[pos..]))
+}
+
+fn strip_up_to_n_spaces(line: &str, max_spaces: usize) -> &str {
+    let spaces = line
+        .bytes()
+        .take(max_spaces)
+        .take_while(|&b| b == b' ')
+        .count();
+    &line[spaces..]
+}
+
+fn strip_up_to_3_spaces(line: &str) -> &str {
+    strip_up_to_n_spaces(line, 3)
+}
+
+fn is_indented_code_line(rest: &str, had_list_marker: bool, prev_allows: bool) -> bool {
+    let leading_sp = rest.bytes().take_while(|&b| b == b' ').count();
+    let starts_indented = leading_sp >= 4 || rest.starts_with('\t');
+    starts_indented && (prev_allows || had_list_marker)
+}
+
+fn is_atx_heading_or_thematic_break(rest: &str) -> bool {
+    let trimmed = strip_up_to_3_spaces(rest);
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes)
+        && matches!(trimmed.as_bytes().get(hashes), None | Some(b' ' | b'\t'))
+    {
+        return true;
+    }
+    let mut marker: Option<u8> = None;
+    let mut count = 0usize;
+    for &b in trimmed.as_bytes() {
+        if b == b' ' || b == b'\t' {
+            continue;
+        }
+        if matches!(b, b'-' | b'*' | b'_') {
+            match marker {
+                None => {
+                    marker = Some(b);
+                    count = 1;
+                }
+                Some(m) if m == b => count += 1,
+                _ => return false,
+            }
+        } else {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn parse_opening_fence(line: &str) -> Option<(u8, usize)> {
+    let rest = strip_up_to_3_spaces(line);
+    let fc = rest.bytes().next()?;
+    if fc != b'`' && fc != b'~' {
+        return None;
+    }
+    let flen = rest.bytes().take_while(|&b| b == fc).count();
+    if flen < 3 {
+        return None;
+    }
+    if fc == b'`' && rest[flen..].contains('`') {
+        return None;
+    }
+    Some((fc, flen))
+}
+
+fn is_closing_fence_with_indent(line: &str, fc: u8, flen: usize, max_indent: usize) -> bool {
+    let rest = strip_up_to_n_spaces(line, max_indent);
+    let n = rest.bytes().take_while(|&b| b == fc).count();
+    n >= flen && rest[n..].trim_matches(' ').is_empty()
+}
+
+fn find_unescaped_close_bracket(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut j = 0usize;
+    while j + 1 < bytes.len() {
+        if bytes[j] == b'\\' {
+            if bytes[j + 1] == b'\\' {
+                j += 2;
+                continue;
+            }
+            if bytes[j + 1] == b']' {
+                return Some(j);
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+fn parse_single_line_bracket_math(rest: &str) -> Option<(&str, &str, &str)> {
+    let trimmed_start_len = rest.len() - rest.trim_start().len();
+    let lead = &rest[..trimmed_start_len];
+    let trimmed = rest.trim();
+    if !trimmed.starts_with("\\[") || trimmed.len() < 4 {
+        return None;
+    }
+    let close = find_unescaped_close_bracket(&trimmed[2..])?;
+    if 2 + close + 2 != trimmed.len() {
+        return None;
+    }
+    let inner = trimmed[2..2 + close].trim();
+    let trail = &rest[trimmed_start_len + trimmed.len()..];
+    Some((lead, inner, trail))
+}
+
+fn find_unescaped_double_dollar_in_math(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut j = 0usize;
+    while j + 1 < bytes.len() {
+        if bytes[j] == b'\\' {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == b'$' && bytes[j + 1] == b'$' {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
+fn find_unclosed_double_dollar_outside_code(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += if i + 1 < bytes.len() { 2 } else { 1 };
+            }
+            b'`' => {
+                let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+                if let Some(close) = find_closing_backticks(bytes, i + ticks, ticks) {
+                    i = close + ticks;
+                } else {
+                    i += ticks;
+                }
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'$') => {
+                if let Some(rel_close) = find_unescaped_double_dollar_in_math(&s[i + 2..]) {
+                    i = i + 2 + rel_close + 2;
+                } else {
+                    return Some(i);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn find_closing_backticks(bytes: &[u8], start: usize, ticks: usize) -> Option<usize> {
+    let mut j = start;
+    while j < bytes.len() {
+        if bytes[j] == b'\n' {
+            let next = &bytes[j + 1..];
+            let line_end = next.iter().position(|&b| b == b'\n').unwrap_or(next.len());
+            if next[..line_end].iter().all(|&b| b == b' ') {
+                return None;
+            }
+            j += 1;
+            continue;
+        }
+        if bytes[j] == b'`' {
+            let n = bytes[j..].iter().take_while(|&&b| b == b'`').count();
+            if n == ticks {
+                return Some(j);
+            }
+            j += n;
+            continue;
+        }
+        j += 1;
+    }
+    None
+}
+
+fn find_closing_latex_paren(src: &str, start: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let mut j = start;
+    while j < bytes.len() {
+        if bytes[j] == b'\n' {
+            let next_start = j + 1;
+            let line_end = src[next_start..]
+                .find('\n')
+                .map_or(src.len(), |p| next_start + p);
+            let next_line = &src[next_start..line_end];
+            if next_line.trim().is_empty() || parse_opening_fence(next_line).is_some() {
+                return None;
+            }
+            j += 1;
+            continue;
+        }
+        if bytes[j] == b'\\' {
+            match bytes.get(j + 1).copied() {
+                Some(b'\\') => {
+                    j += 2;
+                    continue;
+                }
+                Some(b')') => return Some(j),
+                _ => {}
+            }
+        }
+        j += 1;
+    }
+    None
 }
 
 /// Columns taken by the borders of a grid table: "│ a │ b │" = 3 per column + 1.
@@ -749,6 +1455,115 @@ mod tests {
                     text::line_text(&r.line)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn inline_and_display_math() {
+        let out = plain("Euler: $e^{i\\pi} + 1 = 0$ and \\(2^{64}\\).", 60);
+        assert_eq!(out, vec!["Euler: e^(iπ) + 1 = 0 and 2⁶⁴."]);
+        let disp = plain(
+            "$$\\frac{10^{303}}{1.8\\times10^{19}} \\approx 5.4\\times10^{283}$$",
+            60,
+        );
+        assert!(disp.iter().any(|l| l.contains("──────── ≈ 5.4×10²⁸³")));
+
+        let multi = plain("$$\n\\sum_{k=0}^{63} 2^k = 2^{64} - 1\n$$", 60);
+        assert!(multi.iter().any(|l| l.contains("63")));
+        assert!(multi.iter().any(|l| l.contains("∑")));
+        assert!(multi.iter().any(|l| l.contains("k=0")));
+
+        let bracket = plain(
+            "\\[\n\\begin{pmatrix} 1 & 2 \\\\ 3 & 4 \\end{pmatrix}\n\\]",
+            40,
+        );
+        assert!(bracket.iter().any(|l| l.contains("⎛")));
+        assert!(bracket.iter().any(|l| l.contains("⎝")));
+    }
+
+    #[test]
+    fn math_ignores_currency_and_code() {
+        let currency = plain("Total is $5 and $10 today.", 40);
+        assert_eq!(currency, vec!["Total is $5 and $10 today."]);
+
+        let inline_code = plain("Use `$$x^2$$` and `\\(a+b\\)` literally.", 60);
+        assert_eq!(inline_code, vec!["Use $$x^2$$ and \\(a+b\\) literally."]);
+
+        let fenced = plain("```tex\n$$\\frac{1}{2}$$\n\\[\nx^2\n\\]\n```", 40);
+        assert!(fenced.iter().any(|l| l.contains(r"$$\frac{1}{2}$$")));
+        assert!(fenced.iter().any(|l| l.contains(r"\[")));
+    }
+
+    #[test]
+    fn math_never_exceeds_narrow_width() {
+        let src = "Formula: $\\frac{10^{303}}{1.8\\times10^{19}}$\n\n$$\n\\sum_{k=0}^{63} 2^k = 2^{64} - 1 = 18{,}446{,}744{,}073{,}709{,}551{,}615 \\approx 1.8\\times10^{19}\n$$\n\n> $$\\begin{pmatrix} 100 & 200 \\\\ 300 & 400 \\end{pmatrix}$$";
+        for w in [4usize, 6, 10, 17, 25, 40] {
+            for r in render(src, w, theme::text()) {
+                assert!(
+                    text::line_width(&r.line) <= w,
+                    "w={w} {:?}",
+                    text::line_text(&r.line)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn container_fenced_and_indented_code_do_not_rewrite_math() {
+        let quoted_fence = plain("> ```tex\n> \\(a + b\\)\n> \\[\n> x^2\n> \\]\n> ```", 50);
+        assert!(quoted_fence.iter().any(|l| l.contains(r"\(a + b\)")));
+        assert!(quoted_fence.iter().any(|l| l.contains(r"\[")));
+
+        let list_fence = plain("- item\n  ```tex\n  \\(a + b\\)\n  \\[x^2\\]\n  ```", 50);
+        assert!(list_fence.iter().any(|l| l.contains(r"\(a + b\)")));
+        assert!(list_fence.iter().any(|l| l.contains(r"\[x^2\]")));
+
+        let indented = plain(
+            "Text.\n\n    let x = \\(a + b\\);\n    let y = \\[1\\];",
+            60,
+        );
+        assert!(indented.iter().any(|l| l.contains(r"\(a + b\)")));
+        assert!(indented.iter().any(|l| l.contains(r"\[1\]")));
+    }
+
+    #[test]
+    fn inline_brackets_preserved_and_block_brackets_rendered() {
+        let prose = plain("See \\[1\\], arr\\[0\\], and \\[ERROR\\] here.", 60);
+        assert_eq!(prose, vec!["See [1], arr[0], and [ERROR] here."]);
+        assert!(!prose.iter().any(|l| l.contains("│")));
+
+        let multi_prose = plain("\\[1\\] and \\[2\\]", 40);
+        assert_eq!(multi_prose, vec!["[1] and [2]"]);
+
+        let single_block = plain("  \\[ \\frac{1}{2} \\]  ", 40);
+        assert!(single_block.iter().any(|l| l.contains("─")));
+    }
+
+    #[test]
+    fn multiline_display_math_aligned_with_list_like_continuations() {
+        let src = "$$\n\\begin{aligned}\na &= 1 \\\\\n- b &= 2 \\\\\n+ c &= 3 \\\\\n> d &= 4\n\\end{aligned}\n$$";
+        let out = plain(src, 60);
+        assert!(!out.iter().any(|l| l.contains("•")));
+        assert!(out.iter().any(|l| l.contains("- b = 2")));
+        assert!(out.iter().any(|l| l.contains("+ c = 3")));
+        assert!(out.iter().any(|l| l.contains("> d = 4")));
+        assert!(out.iter().all(|l| l.starts_with("│ ")));
+    }
+
+    #[test]
+    fn currency_and_env_vars_not_misread_as_math() {
+        assert_eq!(plain("Range is $5-$10.", 40), vec!["Range is $5-$10."]);
+        assert_eq!(plain("Path: $HOME/$USER", 40), vec!["Path: $HOME/$USER"]);
+        assert_eq!(plain("Cost $5 and $10", 40), vec!["Cost $5 and $10"]);
+        assert_eq!(plain("Escaped \\$x\\$ here", 40), vec!["Escaped $x$ here"]);
+        assert_eq!(plain("当$x > 0$时, $x$,", 40), vec!["当x > 0时, x,"]);
+    }
+
+    #[test]
+    fn display_math_avail_total_zero_does_not_panic() {
+        let out = render("> > $$\\frac{1}{2}$$", 4, theme::text());
+        for r in out {
+            assert!(text::line_width(&r.line) <= 4);
         }
     }
 }
