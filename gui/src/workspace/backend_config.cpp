@@ -168,9 +168,10 @@ QCoro::Task<client::Result<proto::ReloadConfigResult>> BackendConfig::reload(std
 
 QCoro::Task<> BackendConfig::load()
 {
+	const QPointer<BackendConfig> self(this);
 	const int serial = ++m_configSerial;
 	const auto config = co_await m_backend.client().getConfig(optionalCwd());
-	if(serial != m_configSerial)
+	if(!self || serial != m_configSerial)
 	{
 		co_return;
 	}
@@ -188,9 +189,10 @@ QCoro::Task<> BackendConfig::load()
 
 QCoro::Task<> BackendConfig::loadMcp()
 {
+	const QPointer<BackendConfig> self(this);
 	const int serial = ++m_mcpSerial;
 	const auto servers = co_await m_backend.client().mcpStatus(optionalCwd());
-	if(serial != m_mcpSerial)
+	if(!self || serial != m_mcpSerial)
 	{
 		co_return;
 	}

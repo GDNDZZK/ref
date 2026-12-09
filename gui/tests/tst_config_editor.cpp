@@ -8,6 +8,7 @@
 #include <QJsonObject>
 #include <QSignalSpy>
 #include <QtTest>
+#include <memory>
 #include <optional>
 #include <utility>
 
@@ -41,6 +42,7 @@ public:
 	QList<QJsonObject> m_requests;
 	bool m_holdReload = false;
 	std::optional<QJsonObject> m_heldReload;
+	bool m_holdConfigAndMcp = false;
 
 	void releaseReload()
 	{
@@ -122,6 +124,10 @@ private:
 		const QString op = request.value(u"op"_s).toString();
 		if(op == u"get_config"_s)
 		{
+			if(m_holdConfigAndMcp)
+			{
+				return;
+			}
 			m_fake.respond(request, {{u"config"_s, QJsonObject{
 				{u"default_agent"_s, u"build"_s},
 				{u"agents"_s, QJsonArray{QJsonObject{{u"name"_s, u"build"_s}, {u"description"_s, u"Builds"_s}}}},
@@ -136,6 +142,10 @@ private:
 		}
 		else if(op == u"mcp_status"_s)
 		{
+			if(m_holdConfigAndMcp)
+			{
+				return;
+			}
 			m_fake.respond(request, {{u"servers"_s, QJsonArray()}});
 		}
 		else if(op == u"get_config_files"_s)
@@ -638,6 +648,36 @@ private slots:
 		QVERIFY(f.editor.variantOptions(u"noslash"_s).isEmpty());
 		QVERIFY(f.editor.variantOptions(u"anthropic/"_s).isEmpty());
 		QVERIFY(f.editor.variantOptions(u"/model"_s).isEmpty());
+	}
+
+	void backendConfigDestructionWhileLoadAndLoadMcpInFlightDoesNotCrash()
+	{
+		FakeBackend fake;
+		StubConfigServer stub(fake);
+		stub.m_holdConfigAndMcp = true;
+		workspace::Connection connection(Backend::Source(Backend::Mode::Remote{{fake.url(), u"token"_s}}), u"/work"_s);
+		auto backendConfig = std::make_unique<workspace::BackendConfig>(connection);
+		backendConfig->setCwd(u"/work"_s);
+		connection.start();
+		QTRY_VERIFY(connection.isConnected());
+
+		const auto hasOp = [&](const QString& op) {
+			for(const QJsonObject& req : std::as_const(stub.m_requests))
+			{
+				if(req.value(u"op"_s).toString() == op)
+				{
+					return true;
+				}
+			}
+			return false;
+		};
+		QTRY_VERIFY(hasOp(u"get_config"_s) && hasOp(u"mcp_status"_s));
+
+		// Destroy BackendConfig while both load() and loadMcp() are suspended, then close the connection
+		// so ServerClient::failPending() resumes both coroutines synchronously against the freed pointer.
+		backendConfig.reset();
+		connection.backend().client().close();
+		QCoreApplication::processEvents();
 	}
 };
 
