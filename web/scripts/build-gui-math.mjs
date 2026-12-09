@@ -119,7 +119,7 @@ async function bundleMathJax() {
   try {
     const generated = await bundle.generate({
       format: 'iife',
-      minify: true,
+      minify: false,
       comments: { legal: false },
     })
     const chunk = generated.output.find((item) => item.type === 'chunk')
@@ -132,11 +132,13 @@ async function bundleMathJax() {
   }
 }
 
-function transpileToEs2016(code) {
+function transpileForQjsEngine(code) {
   const result = ts.transpileModule(code, {
     compilerOptions: {
-      target: ts.ScriptTarget.ES2016,
+      target: ts.ScriptTarget.ES5,
       allowJs: true,
+      removeComments: true,
+      ignoreDeprecations: '6.0',
     },
     reportDiagnostics: true,
   })
@@ -146,7 +148,7 @@ function transpileToEs2016(code) {
       .slice(0, 5)
       .map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n'))
       .join('\n')
-    throw new Error(`Failed to transpile MathJax bundle to ES2016:\n${summary}`)
+    throw new Error(`Failed to transpile MathJax bundle to ES5:\n${summary}`)
   }
   return downlevelUnicodePropertyEscapes(result.outputText)
 }
@@ -154,10 +156,10 @@ function transpileToEs2016(code) {
 async function main() {
   const { output } = parseArgs(process.argv.slice(2))
   const bundled = await bundleMathJax()
-  const es2016 = transpileToEs2016(bundled)
+  const es5 = transpileForQjsEngine(bundled)
   fs.mkdirSync(path.dirname(output), { recursive: true })
   const tmpOutput = `${output}.tmp.${process.pid}`
-  fs.writeFileSync(tmpOutput, es2016, 'utf8')
+  fs.writeFileSync(tmpOutput, es5, 'utf8')
   fs.renameSync(tmpOutput, output)
 }
 

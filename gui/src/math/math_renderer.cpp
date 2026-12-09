@@ -384,14 +384,14 @@ if (!Array.prototype.flatMap) {
 	const QJSValue polyRes = state.engine->evaluate(polyfill, u"math-polyfill.js"_s);
 	if(polyRes.isError())
 	{
-		state.initError = polyRes.toString();
+		state.initError = u"%1 (line %2)"_s.arg(polyRes.toString(), polyRes.property(u"lineNumber"_s).toString());
 		return;
 	}
 
 	const QJSValue evalRes = state.engine->evaluate(bundleCode, u"mathjax-svg.global.js"_s);
 	if(evalRes.isError())
 	{
-		state.initError = evalRes.toString();
+		state.initError = u"%1 (line %2)"_s.arg(evalRes.toString(), evalRes.property(u"lineNumber"_s).toString());
 		return;
 	}
 

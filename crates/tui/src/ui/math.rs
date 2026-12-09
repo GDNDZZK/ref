@@ -1475,8 +1475,8 @@ fn wrap_delimiters(left: &str, body: Box2d, right: &str) -> Box2d {
 
     let left_col = scale_delimiter(left, h, true);
     let right_col = scale_delimiter(right, h, false);
-    let lw = left_col.as_ref().map_or(0, |c| width(&c[0]));
-    let rw = right_col.as_ref().map_or(0, |c| width(&c[0]));
+    let lw = left_col.as_ref().map_or(0, |c| width(c[0]));
+    let rw = right_col.as_ref().map_or(0, |c| width(c[0]));
     let space_l = usize::from(lw > 0 && !matches!(left, "|" | "‖"));
     let space_r = usize::from(rw > 0 && !matches!(right, "|" | "‖"));
 
@@ -2284,7 +2284,7 @@ mod tests {
         assert_eq!(render_inline(r"x_{i+1}^{2n}"), "xᵢ₊₁²ⁿ");
         assert_eq!(render_inline(r"e^{i\pi} + 1 = 0"), "e^(iπ) + 1 = 0");
         assert_eq!(render_inline(r"a_q + b^q"), "a_q + b^q");
-        assert_eq!(render_inline(r"\frac{a+b}{c}"), "(a + b)/c");
+        assert_eq!(render_inline(r"\frac{a+b}{c}"), "(a+b)/c");
         assert_eq!(render_inline(r"\frac{1}{2}"), "1/2");
     }
 

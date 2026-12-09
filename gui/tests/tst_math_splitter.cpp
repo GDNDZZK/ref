@@ -129,7 +129,7 @@ void TestMathSplitter::holdsPotentialOpener()
 	QCOMPARE(render(splitter.feed(u"$")), QString());
 	QCOMPARE(render(splitter.feed(u"$")), QString());
 	QCOMPARE(render(splitter.feed(u"x")), QString());
-	QCOMPARE(render(splitter.feed(u"\nnext")), u"$$x\nnext"_s);
+	QCOMPARE(render(splitter.feed(u"\nnext\n")), u"$$x\nnext\n"_s);
 
 	QCOMPARE(render(splitter.feed(u"$")), QString());
 	QCOMPARE(render(splitter.feed(u"$\n")), u"[math]"_s);

@@ -62,7 +62,7 @@ describe('renderMarkdown', () => {
     expect(html).toMatch(/<\/table>\s*<\/div>/)
     expect(html).toContain('<th class="align-center">a</th>')
     expect(html).toContain('<td class="align-right">2</td>')
-    expect(html).not.toContain('style=')
+    expect(html).not.toMatch(/\sstyle=/i)
   })
 
   it('keeps table columns readable with min-width and horizontal scroll in base.css', () => {
@@ -98,24 +98,24 @@ describe('renderMarkdown', () => {
       expect(html).toContain('<div class="math-block">')
       expect(html).toContain('<math')
       expect(html).toContain('display="block"')
-      expect(html).not.toContain('style=')
+      expect(html).not.toMatch(/\sstyle=/i)
     }
   })
   it('renders multi-line $$...$$ and \\[...\\] block formulas without interfering with fenced code', () => {
     const multiline = renderMarkdown('$$\n\\begin{aligned}\na &= b + c \\\\\nd &= e\n\\end{aligned}\n$$')
     expect(multiline).toContain('<div class="math-block">')
     expect(multiline).toContain('<math')
-    expect(multiline).not.toContain('style=')
+    expect(multiline).not.toMatch(/\sstyle=/i)
 
     const bracketSingle = renderMarkdown('\\[E = mc^2\\]')
     expect(bracketSingle).toContain('<div class="math-block">')
     expect(bracketSingle).toContain('<math')
-    expect(bracketSingle).not.toContain('style=')
+    expect(bracketSingle).not.toMatch(/\sstyle=/i)
 
     const bracketMulti = renderMarkdown('\\[\n\\int_0^1 x^2 \\, dx = \\frac{1}{3}\n\\]')
     expect(bracketMulti).toContain('<div class="math-block">')
     expect(bracketMulti).toContain('<math')
-    expect(bracketMulti).not.toContain('style=')
+    expect(bracketMulti).not.toMatch(/\sstyle=/i)
 
     const fenced = renderMarkdown('```tex\n$$x^2$$\n\\[y^2\\]\n```')
     expect(fenced).not.toContain('math-block')
@@ -127,7 +127,7 @@ describe('renderMarkdown', () => {
     const inlineDollar = renderMarkdown('Given $x^2 + y^2 = z^2$ and $n=1$.')
     expect(inlineDollar).toContain('<span class="math-inline">')
     expect(inlineDollar).toContain('<math')
-    expect(inlineDollar).not.toContain('style=')
+    expect(inlineDollar).not.toMatch(/\sstyle=/i)
 
     const inlineCjk = renderMarkdown('当$x > 0$时成立，($x$), $x$.')
     expect(inlineCjk).toContain('<span class="math-inline">')
@@ -138,7 +138,7 @@ describe('renderMarkdown', () => {
     const inlineParen = renderMarkdown('Compute \\(a + b = c\\) here.')
     expect(inlineParen).toContain('<span class="math-inline">')
     expect(inlineParen).toContain('<math')
-    expect(inlineParen).not.toContain('style=')
+    expect(inlineParen).not.toMatch(/\sstyle=/i)
 
     const currency = renderMarkdown('It costs $5 and $10 or $5-$10 today.')
     expect(currency).not.toContain('math-inline')
@@ -164,19 +164,19 @@ describe('renderMarkdown', () => {
     expect(badBlock).toContain('<div class="math-block">')
     expect(badBlock).toContain('$$\\frac{1}{$$')
     expect(badBlock).not.toContain('<math')
-    expect(badBlock).not.toContain('style=')
+    expect(badBlock).not.toMatch(/\sstyle=/i)
 
     const badInline = renderMarkdown('Bad $\\frac{1}{$ inline')
     expect(badInline).toContain('<span class="math-inline">')
     expect(badInline).toContain('$\\frac{1}{$')
     expect(badInline).not.toContain('<math')
-    expect(badInline).not.toContain('style=')
+    expect(badInline).not.toMatch(/\sstyle=/i)
   })
 
   it('keeps math layout and overflow rules in base.css without stripping style guarantee', () => {
     const pmb = renderMarkdown('$$\\pmb{x} + \\fcolorbox{red}{blue}{y}$$')
     expect(pmb).toContain('<math')
-    expect(pmb).not.toContain('style=')
+    expect(pmb).not.toMatch(/\sstyle=/i)
     const baseCss = readFileSync(resolve(process.cwd(), 'src/styles/base.css'), 'utf8')
     expect(baseCss).toMatch(/\.prose\s+\.math-block\s*\{[^}]*overflow-x:\s*auto;/s)
     expect(baseCss).toMatch(/\.prose\s+\.math-inline\s*\{/)
