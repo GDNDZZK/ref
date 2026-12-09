@@ -6197,7 +6197,7 @@ void TestMainWindow::customProviderModelBooleanSwitchesAndResetOperateByRealMous
 		QQuickItem* slot = control ? control->parentItem() : nullptr;
 		QQuickItem* formRow = slot ? slot->parentItem() : nullptr;
 		QVERIFY(formRow);
-		QTRY_VERIFY(formRow->isVisible() && formRow->height() > 0.0
+		QTRY_VERIFY(formRow->isVisible() && formRow->y() > 0.0 && formRow->height() > 0.0
 		            && scroller->property("contentHeight").toReal()
 		                   >= formRow->mapToItem(contentItem, QPointF(0.0, 0.0)).y() + formRow->height());
 	};
@@ -6216,7 +6216,11 @@ void TestMainWindow::customProviderModelBooleanSwitchesAndResetOperateByRealMous
 	QQuickItem* customIdField = findByName(provSection, u"customProviderIdField"_s);
 	QQuickItem* confirmCustomBtn = findByName(provSection, u"confirmCustomProviderButton"_s);
 	QVERIFY(customIdField && confirmCustomBtn);
-	QTRY_VERIFY(customIdField->isVisible() && confirmCustomBtn->isVisible());
+	QQuickItem* customRow = customIdField->parentItem();
+	QVERIFY(customRow);
+	QTRY_VERIFY(customRow->isVisible() && customRow->y() > 0.0 && customIdField->isVisible() && confirmCustomBtn->isVisible()
+	            && confirmCustomBtn->mapToItem(provSection, QPointF(0.0, 0.0)).y()
+	                   > toggleCustomBtn->mapToItem(provSection, QPointF(0.0, 0.0)).y());
 	scrollIntoView(scroller, customIdField);
 	auto* customIdInput = qobject_cast<QQuickItem*>(customIdField->property("inputItem").value<QObject*>());
 	QVERIFY(customIdInput);
@@ -6225,8 +6229,19 @@ void TestMainWindow::customProviderModelBooleanSwitchesAndResetOperateByRealMous
 	QTest::keyClick(window, Qt::Key_1);
 	QCOMPARE(customIdField->property("text").toString(), u"1"_s);
 	scrollIntoView(scroller, confirmCustomBtn);
-	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, centerOf(confirmCustomBtn));
-	QTRY_VERIFY(f.workspace->configEditor()->contains({u"provider"_s, u"1"_s}));
+	const QPoint confirmPos = centerOf(confirmCustomBtn);
+	QTest::mouseMove(window, confirmPos);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, confirmPos);
+	QTRY_VERIFY2(f.workspace->configEditor()->contains({u"provider"_s, u"1"_s}),
+	             qPrintable(u"showingCustomInput=%1 text=%2 error=%3 btn=(%4,%5 %6x%7) raw=%8"_s
+	                            .arg(provSection->property("showingCustomInput").toBool())
+	                            .arg(customIdField->property("text").toString())
+	                            .arg(customIdField->property("errorText").toString())
+	                            .arg(confirmPos.x())
+	                            .arg(confirmPos.y())
+	                            .arg(confirmCustomBtn->width())
+	                            .arg(confirmCustomBtn->height())
+	                            .arg(f.workspace->configEditor()->rawText())));
 
 	// Add model "2" under custom provider "1".
 	QQuickItem* newModelField = nullptr;
@@ -6234,7 +6249,8 @@ void TestMainWindow::customProviderModelBooleanSwitchesAndResetOperateByRealMous
 	QTRY_VERIFY([&] {
 		newModelField = findByName(provSection, u"newModelField_1"_s);
 		addModelBtn = findByName(provSection, u"addModelButton_1"_s);
-		return newModelField != nullptr && addModelBtn != nullptr && newModelField->isVisible() && addModelBtn->isVisible();
+		return newModelField != nullptr && addModelBtn != nullptr && newModelField->isVisible() && addModelBtn->isVisible()
+		       && newModelField->parentItem() != nullptr && newModelField->parentItem()->y() > 0.0;
 	}());
 	scrollIntoView(scroller, newModelField);
 	auto* newModelInput = qobject_cast<QQuickItem*>(newModelField->property("inputItem").value<QObject*>());
@@ -6244,7 +6260,9 @@ void TestMainWindow::customProviderModelBooleanSwitchesAndResetOperateByRealMous
 	QTest::keyClick(window, Qt::Key_2);
 	QCOMPARE(newModelField->property("text").toString(), u"2"_s);
 	scrollIntoView(scroller, addModelBtn);
-	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, centerOf(addModelBtn));
+	const QPoint addModelPos = centerOf(addModelBtn);
+	QTest::mouseMove(window, addModelPos);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, addModelPos);
 	QTRY_VERIFY(f.workspace->configEditor()->contains({u"provider"_s, u"1"_s, u"models"_s, u"2"_s}));
 
 	// Exercise modelAttachmentSwitch_1_2 (false -> true -> false) and modelAttachmentRow_1_2_reset via real mouse clicks.
