@@ -6114,7 +6114,17 @@ void TestMainWindow::mathBlockRendersFormulaAndTogglesSource()
 	QVERIFY(validBlock->property("showFormula").toBool());
 	QVERIFY(formulaImage->isVisible());
 
-	QVERIFY2(warningSpy.isEmpty(), "MathBlock rendering and toggle emitted QML warnings");
+	// Only the intentional invalid formula block may emit a QQuickImage load-error warning.
+	for(const QVariantList& entry : warningSpy)
+	{
+		const auto warnings = entry.at(0).value<QList<QQmlError>>();
+		for(const QQmlError& err : warnings)
+		{
+			const QString msg = err.toString();
+			QVERIFY2(msg.contains(u"MathBlock.qml"_s) && msg.contains(u"Missing close brace"_s),
+			         qPrintable(u"Unexpected QML warning: %1"_s.arg(msg)));
+		}
+	}
 }
 
 QTEST_MAIN(TestMainWindow)
