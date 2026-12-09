@@ -71,7 +71,7 @@ describe('config reload & config_changed coordination', () => {
     vi.stubGlobal('Notification', undefined)
   })
 
-  it('deduplicates warnings when config_changed arrives during local reloadConfig or saveConfigFile, and reloads on external broadcasts', async () => {
+  it('deduplicates warnings during local reloadConfig, keeps saveConfigFile non-reloading, and reacts to external config_changed broadcasts', async () => {
     await boot()
     const connection = useConnectionStore()
     const notices = useNoticesStore()
@@ -104,21 +104,36 @@ describe('config reload & config_changed coordination', () => {
     expect(sent.filter((r) => r['op'] === 'get_config')).toHaveLength(0)
     expect(notices.notices.map((n) => [n.level, n.text, n.repeats])).toEqual([['warn', 'bad model', 0]])
 
-    // 2. saveConfigFile('ref.json'): server broadcasts config_changed BEFORE responding -> warning toasted ONCE & get_config refreshed!
+    // 2. saveConfigFile('ref.json'): does NOT trigger get_config and does NOT swallow concurrent external config_changed!
     sent.length = 0
     notices.notices.splice(0)
     const saving = connection.saveConfigFile('ref.json', '{}\n', '/proj')
     const saveReq = sent.find((r) => r['op'] === 'save_config_file')!
-    handlers!.message(JSON.stringify({ kind: 'config_changed', warnings: ['save warning'] }))
-    respond(saveReq['id'], { ...SAMPLE_FILES, warnings: ['save warning'] })
+    handlers!.message(JSON.stringify({ kind: 'config_changed', warnings: ['concurrent external'] }))
     await vi.waitFor(() => expect(sent.some((r) => r['op'] === 'get_config')).toBe(true))
-    const getCfgReq = sent.find((r) => r['op'] === 'get_config')!
-    expect(getCfgReq).toMatchObject({ op: 'get_config', cwd: '/proj' })
-    respond(getCfgReq['id'], { config: { ...EMPTY_CONFIG, warnings: ['save warning'] } })
+    expect(sent.some((r) => r['op'] === 'mcp_status')).toBe(true)
+    const concurrentGetCfg = sent.find((r) => r['op'] === 'get_config')!
+    respond(concurrentGetCfg['id'], { config: EMPTY_CONFIG })
+    respond(saveReq['id'], { ...SAMPLE_FILES, warnings: ['save warning'] })
     await saving
-    expect(notices.notices.map((n) => [n.level, n.text, n.repeats])).toEqual([['warn', 'save warning', 0]])
+    expect(notices.notices.map((n) => [n.level, n.text, n.repeats])).toEqual([
+      ['warn', 'concurrent external', 0],
+      ['warn', 'save warning', 0],
+    ])
 
-    // 3. External config_changed broadcast outside local mutations triggers get_config + mcp_status and toasts warning!
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    // 3. saveConfigFile('ref.json') on its own pushes info.warnings without sending get_config or mcp_status.
+    sent.length = 0
+    notices.notices.splice(0)
+    const quietSave = connection.saveConfigFile('ref.json', '{}\n', '/proj')
+    const quietSaveReq = sent.find((r) => r['op'] === 'save_config_file')!
+    respond(quietSaveReq['id'], { ...SAMPLE_FILES, warnings: ['file warning'] })
+    expect(await quietSave).toEqual({ ...SAMPLE_FILES, warnings: ['file warning'] })
+    expect(sent.filter((r) => r['op'] === 'get_config')).toHaveLength(0)
+    expect(sent.filter((r) => r['op'] === 'mcp_status')).toHaveLength(0)
+    expect(notices.notices.map((n) => [n.level, n.text, n.repeats])).toEqual([['warn', 'file warning', 0]])
+
+    // 4. External config_changed broadcast triggers get_config + mcp_status and toasts warning!
     sent.length = 0
     notices.notices.splice(0)
     handlers!.message(JSON.stringify({ kind: 'config_changed', warnings: ['external warning'] }))

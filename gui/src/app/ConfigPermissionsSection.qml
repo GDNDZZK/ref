@@ -137,7 +137,7 @@ Column {
 		badge: "permission"
 		stacked: true
 		showDivider: true
-		showReset: { void section.editor.revision; return section.editor.contains(["permission"]) }
+		showReset: section.editor.revision >= 0 && section.editor.contains(["permission"])
 		onResetClicked: {
 			section.forceActiveFocus()
 			section.editor.removeAt(["permission"])
@@ -175,8 +175,8 @@ Column {
 		label: qsTr("Delay mode")
 		badge: "delay"
 		stacked: true
-		showDivider: { void section.editor.revision; return section.editor.contains(["tools"]) }
-		showReset: { void section.editor.revision; return section.editor.contains(["delay"]) }
+		showDivider: section.editor.revision >= 0 && section.editor.contains(["tools"])
+		showReset: section.editor.revision >= 0 && section.editor.contains(["delay"])
 		onResetClicked: {
 			section.forceActiveFocus()
 			section.editor.removeAt(["delay"])
@@ -241,7 +241,7 @@ Column {
 	}
 
 	FormRow {
-		visible: { void section.editor.revision; return section.editor.contains(["tools"]) }
+		visible: section.editor.revision >= 0 && section.editor.contains(["tools"])
 		label: qsTr("Legacy tools map")
 		badge: "tools"
 		description: qsTr("Older opencode boolean map (e.g. {\"bash\": false}). Prefer permission rules above.")

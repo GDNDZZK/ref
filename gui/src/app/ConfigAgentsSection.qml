@@ -26,8 +26,8 @@ Column {
 	readonly property var builtinNames: ["build", "plan", "general", "explore", "ref", "compaction"]
 
 	readonly property bool hasValidationError: {
-		void cardsRevision
-		void customAgentKeys
+		if (cardsRevision < 0 || customAgentKeys.length < 0)
+			return false
 		if (newAgentField.hasError)
 			return true
 		for (let i = 0; i < builtinRepeater.count; ++i) {
@@ -44,8 +44,8 @@ Column {
 	}
 
 	readonly property bool hasPendingChanges: {
-		void cardsRevision
-		void customAgentKeys
+		if (cardsRevision < 0 || customAgentKeys.length < 0)
+			return false
 		if (newAgentField.text.trim() !== "")
 			return true
 		for (let i = 0; i < builtinRepeater.count; ++i) {
@@ -177,10 +177,7 @@ Column {
 		property string builtinSummary: ""
 		readonly property string expandKey: (isBuiltin ? "builtin:" : "custom:") + agentName
 		readonly property bool expanded: section.isExpanded(expandKey)
-		readonly property bool customized: {
-			void section.editor.revision
-			return section.editor.contains(["agent", agentName])
-		}
+		readonly property bool customized: section.editor.revision >= 0 && section.editor.contains(["agent", agentName])
 		property bool cardMutating: false
 		// "inherit" | "number" | "map"
 		property string delayMode: "inherit"
@@ -227,18 +224,12 @@ Column {
 		}
 
 		function boolField(key, fallback) {
-			const v = section.editor.valueAt(["agent", agentName, key])
-			return typeof v === "boolean" ? v : fallback
+			return section.editor.boolAt(["agent", agentName, key], fallback)
 		}
 
 		function boolFieldWithAlias(primaryKey, aliasKey, fallback) {
-			const primary = section.editor.valueAt(["agent", agentName, primaryKey])
-			if (typeof primary === "boolean")
-				return primary
-			const alias = section.editor.valueAt(["agent", agentName, aliasKey])
-			if (typeof alias === "boolean")
-				return alias
-			return fallback
+			return section.editor.boolAt(["agent", agentName, primaryKey],
+				section.editor.boolAt(["agent", agentName, aliasKey], fallback))
 		}
 
 		function setAgentStringField(key, val) {
@@ -414,10 +405,7 @@ Column {
 					width: 10
 					height: 10
 					radius: 5
-					color: {
-						void section.editor.revision
-						return Theme.agentColor(card.strField("color"), 0)
-					}
+					color: section.editor.revision >= 0 ? Theme.agentColor(card.strField("color"), 0) : Theme.text
 				}
 
 				Text {
@@ -459,7 +447,8 @@ Column {
 						verticalCenter: parent.verticalCenter
 					}
 					text: {
-						void section.editor.revision
+						if (section.editor.revision < 0)
+							return ""
 						const d = card.strField("description")
 						return d !== "" ? d : card.builtinSummary
 					}
@@ -545,7 +534,7 @@ Column {
 				label: qsTr("Description")
 				badge: "description"
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(["agent", card.agentName, "description"]) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(["agent", card.agentName, "description"])
 				onResetClicked: card.resetKey("description")
 
 				DialogField {
@@ -566,7 +555,7 @@ Column {
 				label: qsTr("Default model")
 				badge: "model"
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(["agent", card.agentName, "model"]) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(["agent", card.agentName, "model"])
 				onResetClicked: {
 					card.resetKey("model")
 					modelSelect.value = ""
@@ -589,7 +578,7 @@ Column {
 				label: qsTr("Default variant")
 				badge: "variant"
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(["agent", card.agentName, "variant"]) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(["agent", card.agentName, "variant"])
 				onResetClicked: {
 					card.resetKey("variant")
 					variantSelect.value = ""
@@ -612,7 +601,7 @@ Column {
 				badge: "mode"
 				description: qsTr("opencode compatibility mode (primary, subagent, all).")
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(["agent", card.agentName, "mode"]) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(["agent", card.agentName, "mode"])
 				onResetClicked: card.resetKey("mode")
 
 				SelectField {
@@ -635,7 +624,7 @@ Column {
 				badge: "color"
 				stacked: true
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(["agent", card.agentName, "color"]) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(["agent", card.agentName, "color"])
 				onResetClicked: {
 					card.resetKey("color")
 					colorPicker.resetState()
@@ -654,12 +643,12 @@ Column {
 				description: qsTr("Allow other sessions to create sessions with this agent.")
 				controlWidth: 0
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(["agent", card.agentName, "creatable"]) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(["agent", card.agentName, "creatable"])
 				onResetClicked: card.resetKey("creatable")
 
 				Switch {
 					accessibleName: qsTr("Creatable by peers")
-					checked: { void section.editor.revision; return card.boolField("creatable", card.agentName !== "compaction") }
+					checked: section.editor.revision >= 0 && card.boolField("creatable", card.agentName !== "compaction")
 					onToggled: val => card.cardMutate(() => section.editor.setValueAt(["agent", card.agentName, "creatable"], val))
 				}
 			}
@@ -670,20 +659,13 @@ Column {
 				description: qsTr("Grants create_session, resume_session, and close_session tools.")
 				controlWidth: 0
 				showDivider: true
-				showReset: {
-					void section.editor.revision
-					return section.editor.contains(["agent", card.agentName, "can_spawn"])
-						|| section.editor.contains(["agent", card.agentName, "spawn"])
-				}
+				showReset: section.editor.revision >= 0 && (section.editor.contains(["agent", card.agentName, "can_spawn"]) || section.editor.contains(["agent", card.agentName, "spawn"]))
 				onResetClicked: card.resetKeyAndAlias("can_spawn", "spawn")
 
 				Switch {
 					objectName: "agentCanSpawnSwitch_" + card.agentName
 					accessibleName: qsTr("Can spawn sessions")
-					checked: {
-						void section.editor.revision
-						return card.boolFieldWithAlias("can_spawn", "spawn", card.agentName === "build")
-					}
+					checked: section.editor.revision >= 0 && card.boolFieldWithAlias("can_spawn", "spawn", card.agentName === "build")
 					onToggled: val => card.cardMutate(() => {
 						section.editor.removeAt(["agent", card.agentName, "spawn"], false)
 						section.editor.setValueAt(["agent", card.agentName, "can_spawn"], val)
@@ -697,12 +679,12 @@ Column {
 				description: qsTr("Hide from agent picker and peer session lists.")
 				controlWidth: 0
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(["agent", card.agentName, "hidden"]) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(["agent", card.agentName, "hidden"])
 				onResetClicked: card.resetKey("hidden")
 
 				Switch {
 					accessibleName: qsTr("Hidden")
-					checked: { void section.editor.revision; return card.boolField("hidden", card.agentName === "compaction") }
+					checked: section.editor.revision >= 0 && card.boolField("hidden", card.agentName === "compaction")
 					onToggled: val => card.cardMutate(() => section.editor.setValueAt(["agent", card.agentName, "hidden"], val))
 				}
 			}
@@ -713,20 +695,13 @@ Column {
 				description: qsTr("Remove this agent from runtime availability.")
 				controlWidth: 0
 				showDivider: true
-				showReset: {
-					void section.editor.revision
-					return section.editor.contains(["agent", card.agentName, "disable"])
-						|| section.editor.contains(["agent", card.agentName, "disabled"])
-				}
+				showReset: section.editor.revision >= 0 && (section.editor.contains(["agent", card.agentName, "disable"]) || section.editor.contains(["agent", card.agentName, "disabled"]))
 				onResetClicked: card.resetKeyAndAlias("disable", "disabled")
 
 				Switch {
 					objectName: "agentDisableSwitch_" + card.agentName
 					accessibleName: qsTr("Disable agent")
-					checked: {
-						void section.editor.revision
-						return card.boolFieldWithAlias("disable", "disabled", false)
-					}
+					checked: section.editor.revision >= 0 && card.boolFieldWithAlias("disable", "disabled", false)
 					onToggled: val => card.cardMutate(() => {
 						section.editor.removeAt(["agent", card.agentName, "disabled"], false)
 						section.editor.setValueAt(["agent", card.agentName, "disable"], val)
@@ -739,7 +714,7 @@ Column {
 				badge: "temperature"
 				controlWidth: 180
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(["agent", card.agentName, "temperature"]) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(["agent", card.agentName, "temperature"])
 				onResetClicked: {
 					card.resetKey("temperature")
 					tempField.resetState()
@@ -767,7 +742,7 @@ Column {
 				badge: "top_p"
 				controlWidth: 180
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(["agent", card.agentName, "top_p"]) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(["agent", card.agentName, "top_p"])
 				onResetClicked: {
 					card.resetKey("top_p")
 					topPField.resetState()
@@ -796,7 +771,7 @@ Column {
 				description: qsTr("Placed at the start of the system prompt. Use {file:./prompts/name.md} for external files.")
 				stacked: true
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(["agent", card.agentName, "prompt"]) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(["agent", card.agentName, "prompt"])
 				onResetClicked: card.resetKey("prompt")
 
 				MultilineField {
@@ -814,7 +789,7 @@ Column {
 				description: qsTr("Extra JSON request body fields merged over model options.")
 				stacked: true
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(["agent", card.agentName, "options"]) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(["agent", card.agentName, "options"])
 				onResetClicked: {
 					card.resetKey("options")
 					optionsEditor.resetState()
@@ -840,7 +815,7 @@ Column {
 				description: qsTr("Evaluated after global permissions (takes priority over global rules).")
 				stacked: true
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(["agent", card.agentName, "permission"]) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(["agent", card.agentName, "permission"])
 				onResetClicked: {
 					card.resetKey("permission")
 					agentPermEditor.resetState()
@@ -862,7 +837,7 @@ Column {
 				badge: "delay"
 				description: qsTr("Checked before global delays.")
 				stacked: true
-				showReset: { void section.editor.revision; return section.editor.contains(["agent", card.agentName, "delay"]) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(["agent", card.agentName, "delay"])
 				onResetClicked: {
 					card.resetKey("delay")
 					card.delayMode = "inherit"

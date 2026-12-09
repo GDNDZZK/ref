@@ -61,8 +61,6 @@ export const useConnectionStore = defineStore('connection', () => {
   let opened = false
 
   let reloadingCount = 0
-  let mutatingCount = 0
-  let sawConfigChangedDuringMutation = false
   let configSerial = 0
   const address = shallowRef<{ url: string; cwd: string | undefined; direct?: boolean; token?: string }>()
   let keyOutcome: ((accepted: boolean) => void) | undefined
@@ -157,8 +155,6 @@ export const useConnectionStore = defineStore('connection', () => {
     api = undefined
     opened = false
     reloadingCount = 0
-    mutatingCount = 0
-    sawConfigChangedDuringMutation = false
     configSerial++
     config.value = undefined
     hello.value = undefined
@@ -244,46 +240,22 @@ export const useConnectionStore = defineStore('connection', () => {
     }
   }
 
-  // Classifies an incoming `config_changed` broadcast so local reloads/mutations never toast twice.
-  function noteConfigChanged(): 'ignored' | 'mutating' | 'external' {
-    if (reloadingCount > 0) return 'ignored'
-    if (mutatingCount > 0) {
-      sawConfigChangedDuringMutation = true
-      return 'mutating'
-    }
-    return 'external'
-  }
-
-  async function mutateConfigFile(
-    cwd: string | undefined,
-    touchesActive: boolean,
-    action: (client: RefApi) => Promise<ConfigFilesInfo>,
-  ): Promise<ConfigFilesInfo> {
-    mutatingCount++
-    try {
-      const info = await action(getApi())
-      pushWarnings(info.warnings)
-      const shouldRefresh = (sawConfigChangedDuringMutation || touchesActive) && mutatingCount === 1
-      if (shouldRefresh) {
-        sawConfigChangedDuringMutation = false
-        await loadConfig(cwd, { silentWarnings: true })
-      }
-      return info
-    } finally {
-      mutatingCount--
-      if (mutatingCount === 0) sawConfigChangedDuringMutation = false
-    }
+  // Classifies an incoming `config_changed` broadcast so local reloads never toast twice.
+  function noteConfigChanged(): 'ignored' | 'external' {
+    return reloadingCount > 0 ? 'ignored' : 'external'
   }
 
   function getConfigFiles(file?: string, cwd?: string): Promise<ConfigFilesInfo> {
     return getApi().getConfigFiles(file, cwd)
   }
 
-  function saveConfigFile(file: string, content: string, cwd?: string): Promise<ConfigFilesInfo> {
-    return mutateConfigFile(cwd, file === 'ref.json', (client) => client.saveConfigFile(file, content, cwd))
+  async function saveConfigFile(file: string, content: string, cwd?: string): Promise<ConfigFilesInfo> {
+    const info = await getApi().saveConfigFile(file, content, cwd)
+    pushWarnings(info.warnings)
+    return info
   }
 
-  function createConfigFile(
+  async function createConfigFile(
     options: {
       label?: string
       cloneCurrent?: boolean
@@ -291,15 +263,21 @@ export const useConnectionStore = defineStore('connection', () => {
       cwd?: string
     } = {},
   ): Promise<ConfigFilesInfo> {
-    return mutateConfigFile(options.cwd, true, (client) => client.createConfigFile(options))
+    const info = await getApi().createConfigFile(options)
+    pushWarnings(info.warnings)
+    return info
   }
 
-  function selectConfigFile(file: string, cwd?: string): Promise<ConfigFilesInfo> {
-    return mutateConfigFile(cwd, true, (client) => client.selectConfigFile(file, cwd))
+  async function selectConfigFile(file: string, cwd?: string): Promise<ConfigFilesInfo> {
+    const info = await getApi().selectConfigFile(file, cwd)
+    pushWarnings(info.warnings)
+    return info
   }
 
-  function deleteConfigFile(file: string, cwd?: string): Promise<ConfigFilesInfo> {
-    return mutateConfigFile(cwd, file === 'ref.json', (client) => client.deleteConfigFile(file, cwd))
+  async function deleteConfigFile(file: string, cwd?: string): Promise<ConfigFilesInfo> {
+    const info = await getApi().deleteConfigFile(file, cwd)
+    pushWarnings(info.warnings)
+    return info
   }
 
   function listBinaries(query: string, limit?: number): Promise<string[]> {

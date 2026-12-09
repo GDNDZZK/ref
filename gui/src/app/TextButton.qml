@@ -40,6 +40,8 @@ Item {
 	}
 	TapHandler {
 		id: tap
+		gesturePolicy: TapHandler.ReleaseWithinBounds
+		grabPermissions: PointerHandler.CanTakeOverFromItems | PointerHandler.CanTakeOverFromHandlersOfSameType
 		onTapped: button.clicked()
 	}
 

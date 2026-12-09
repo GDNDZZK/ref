@@ -2,10 +2,12 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createAppI18n } from '../../i18n/index.ts'
+import { RefError } from '../../net/connection.ts'
 import type { ConfigFilesInfo } from '../../proto/generated'
 import { useConnectionStore } from '../../stores/connection.ts'
 import { useDialogsStore } from '../../stores/dialogs.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
+import { useNoticesStore } from '../../stores/notices.ts'
 import ConfigDialog from './ConfigDialog.vue'
 
 function makeInfo(overrides: Partial<ConfigFilesInfo> = {}): ConfigFilesInfo {
@@ -62,10 +64,18 @@ describe('ConfigDialog', () => {
   async function setup(initial = makeInfo(), section?: 'providers' | 'agents' | 'mcp') {
     const connection = useConnectionStore()
     const dialogs = useDialogsStore()
+    const notices = useNoticesStore()
     const workspace = useWorkspaceStore()
     workspace.cwd = '/work'
 
-    const getConfigFiles = vi.spyOn(connection, 'getConfigFiles').mockResolvedValue(initial)
+    const getConfigFiles = vi.spyOn(connection, 'getConfigFiles').mockImplementation(async (file) => {
+      if (!file || file === initial.selected_file) return initial
+      return makeInfo({
+        selected_file: file,
+        raw_text: '{\n  "$name": "Personal"\n}\n',
+        parsed: { $name: 'Personal' },
+      })
+    })
     const saveConfigFile = vi
       .spyOn(connection, 'saveConfigFile')
       .mockImplementation(async (file, content) =>
@@ -99,6 +109,7 @@ describe('ConfigDialog', () => {
     return {
       wrapper,
       dialogs,
+      notices,
       getConfigFiles,
       saveConfigFile,
       createConfigFile,
@@ -185,8 +196,16 @@ describe('ConfigDialog', () => {
     wrapper.unmount()
   })
 
-  it('guards Esc, scrim click, and profile switching when dirty until Discard is confirmed', async () => {
-    const { wrapper, dialogs, selectConfigFile, createConfigFile, deleteConfigFile } = await setup()
+  it('guards Esc, scrim click, profile switching, and activation when dirty until Discard is confirmed', async () => {
+    const {
+      wrapper,
+      dialogs,
+      notices,
+      getConfigFiles,
+      selectConfigFile,
+      createConfigFile,
+      deleteConfigFile,
+    } = await setup()
     const nameInput = wrapper.get('input[placeholder="e.g. Work, Local"]')
     await nameInput.setValue('UnsavedName')
 
@@ -203,10 +222,28 @@ describe('ConfigDialog', () => {
       .trigger('click')
     expect(wrapper.find('.prompt-bar').exists()).toBe(false)
 
-    // Profile switch while dirty triggers unsaved prompt; Discard proceeds with selectConfigFile
+    // Profile switch while dirty triggers unsaved prompt; Discard loads backup via getConfigFiles without calling selectConfigFile
     const select = wrapper.get('select.profile-select')
     ;(select.element as HTMLSelectElement).value = 'ref.json.1.bak'
     await select.trigger('change')
+    expect(getConfigFiles).toHaveBeenCalledTimes(1)
+    expect(selectConfigFile).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('Unsaved changes')
+
+    await wrapper
+      .findAll('.prompt-bar button')
+      .find((b) => b.text() === 'Discard')!
+      .trigger('click')
+    await flushPromises()
+    expect(getConfigFiles).toHaveBeenCalledWith('ref.json.1.bak', '/work')
+    expect(selectConfigFile).not.toHaveBeenCalled()
+    expect(wrapper.get('.file-path').text()).toBe('/home/user/.config/ref/ref.json.1.bak')
+
+    // Set active button is shown for non-active backup profiles and respects dirty guard
+    const setActiveBtn = wrapper.findAll('button').find((b) => b.text() === 'Set active')
+    expect(setActiveBtn?.exists()).toBe(true)
+    await wrapper.get('input[placeholder="e.g. Work, Local"]').setValue('EditedPersonal')
+    await setActiveBtn!.trigger('click')
     expect(selectConfigFile).not.toHaveBeenCalled()
     expect(wrapper.text()).toContain('Unsaved changes')
 
@@ -216,6 +253,8 @@ describe('ConfigDialog', () => {
       .trigger('click')
     await flushPromises()
     expect(selectConfigFile).toHaveBeenCalledWith('ref.json.1.bak', '/work')
+    expect(notices.notices.map((n) => n.text)).toContain('Activated profile — click Reload to apply')
+    expect(wrapper.findAll('button').find((b) => b.text() === 'Set active')).toBeUndefined()
 
     // + New profile and Delete profile
     await wrapper.find('button[title="New"]').trigger('click')
@@ -235,6 +274,109 @@ describe('ConfigDialog', () => {
       .trigger('click')
     await flushPromises()
     expect(deleteConfigFile).toHaveBeenCalledWith('ref.json', '/work')
+    wrapper.unmount()
+  })
+
+  it('shows distinct notices for backup creation, active vs backup save/delete, and reloads active configuration', async () => {
+    const { wrapper, notices, getConfigFiles, createConfigFile, deleteConfigFile, reloadConfig } =
+      await setup()
+
+    // Creating a profile when ref.json already exists creates a numbered backup without overwriting ref.json
+    createConfigFile.mockResolvedValueOnce(
+      makeInfo({
+        selected_file: 'ref.json.2.bak',
+        files: [
+          ...makeInfo().files,
+          {
+            file: 'ref.json.2.bak',
+            active: false,
+            exists: true,
+            label: 'Lab',
+            summary: 'empty',
+            modified_at: 1100,
+            size: 18,
+          },
+        ],
+        raw_text: '{\n  "$name": "Lab"\n}\n',
+        parsed: { $name: 'Lab' },
+      }),
+    )
+    await wrapper.find('button[title="New"]').trigger('click')
+    await wrapper.get('.inline-input').setValue('Lab')
+    await wrapper
+      .findAll('.prompt-bar button')
+      .find((b) => b.text() === 'Create')!
+      .trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.file-path').text()).toBe('/home/user/.config/ref/ref.json.2.bak')
+    expect(notices.notices.map((n) => n.text)).toContain(
+      'Created backup profile ref.json.2.bak (active config unchanged)',
+    )
+
+    // Saving the backup profile shows backup-specific toast
+    notices.clear()
+    await wrapper.get('input[placeholder="e.g. Work, Local"]').setValue('Lab Edited')
+    await wrapper
+      .findAll('.footer-actions button')
+      .find((b) => b.text() === 'Save')!
+      .trigger('click')
+    await flushPromises()
+    expect(notices.notices.map((n) => n.text)).toEqual(['Saved backup profile ref.json.2.bak'])
+
+    // Reload button refreshes current backup view (or falls back to active ref.json if backup disappeared)
+    notices.clear()
+    const reloadBtn = wrapper.get('button[aria-label="Reload and apply active configuration"]')
+    await reloadBtn.trigger('click')
+    await flushPromises()
+    expect(reloadConfig).toHaveBeenCalledWith('/work')
+    expect(getConfigFiles).toHaveBeenCalledWith('ref.json.2.bak', '/work')
+    expect(notices.notices.map((n) => n.text)).toEqual(['Configuration reloaded'])
+
+    notices.clear()
+    getConfigFiles.mockRejectedValueOnce(
+      new RefError('Config profile not found: ref.json.2.bak', 'not_found'),
+    )
+    getConfigFiles.mockResolvedValueOnce(makeInfo())
+    await reloadBtn.trigger('click')
+    await flushPromises()
+    expect(getConfigFiles).toHaveBeenLastCalledWith(undefined, '/work')
+    expect(wrapper.get('.file-path').text()).toBe('/home/user/.config/ref/ref.json')
+    expect(notices.notices.map((n) => n.text)).toEqual(['Configuration reloaded'])
+
+    // Saving active ref.json prompts user to click Reload to apply
+    notices.clear()
+    await wrapper.get('input[placeholder="e.g. Work, Local"]').setValue('Work v2')
+    await wrapper
+      .findAll('.footer-actions button')
+      .find((b) => b.text() === 'Save')!
+      .trigger('click')
+    await flushPromises()
+    expect(notices.notices.map((n) => n.text)).toEqual(['Saved ref.json — click Reload to apply'])
+
+    // Deleting active ref.json vs deleting a backup profile show distinct toasts
+    notices.clear()
+    await wrapper.find('button[title="Delete"]').trigger('click')
+    await wrapper
+      .findAll('.prompt-bar button')
+      .find((b) => b.text() === 'Delete')!
+      .trigger('click')
+    await flushPromises()
+    expect(notices.notices.map((n) => n.text)).toEqual(['Deleted ref.json — click Reload to apply'])
+
+    const select = wrapper.get('select.profile-select')
+    ;(select.element as HTMLSelectElement).value = 'ref.json.1.bak'
+    await select.trigger('change')
+    await flushPromises()
+    notices.clear()
+    deleteConfigFile.mockResolvedValueOnce(makeInfo())
+    await wrapper.find('button[title="Delete"]').trigger('click')
+    await wrapper
+      .findAll('.prompt-bar button')
+      .find((b) => b.text() === 'Delete')!
+      .trigger('click')
+    await flushPromises()
+    expect(deleteConfigFile).toHaveBeenLastCalledWith('ref.json.1.bak', '/work')
+    expect(notices.notices.map((n) => n.text)).toEqual(['Deleted ref.json.1.bak'])
     wrapper.unmount()
   })
 

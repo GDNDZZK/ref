@@ -342,7 +342,10 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     workspace.cwd = '/work'
 
     const initial = makeConfigInfo(parsed)
-    vi.spyOn(connection, 'getConfigFiles').mockResolvedValue(initial)
+    const getConfigFiles = vi.spyOn(connection, 'getConfigFiles').mockImplementation(async (file) => {
+      if (!file || file === initial.selected_file) return initial
+      return { ...initial, selected_file: file }
+    })
     const saveConfigFile = vi
       .spyOn(connection, 'saveConfigFile')
       .mockImplementation(async (_file, content) => makeConfigInfo(JSON.parse(content) as JsonObject))
@@ -357,7 +360,7 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
       global: { plugins: [pinia, createAppI18n(['en'])] },
     })
     await flushPromises()
-    return { wrapper, dialogs, saveConfigFile, selectConfigFile }
+    return { wrapper, dialogs, getConfigFiles, saveConfigFile, selectConfigFile }
   }
 
   it('edits provider, model, and agent options JSON losslessly while preserving apiKey/baseURL/headers, blocks Save on invalid JSON, and resets on Discard', async () => {
@@ -594,7 +597,7 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
   })
 
   it('resets provider extra options without losing managed keys and clears invalid variant drafts on profile switch', async () => {
-    const { wrapper, selectConfigFile } = await mountConfigDialog(
+    const { wrapper, getConfigFiles, selectConfigFile } = await mountConfigDialog(
       {
         provider: {
           openai: {
@@ -650,7 +653,8 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
       .find((btn) => btn.text() === 'Discard')!
       .trigger('click')
     await flushPromises()
-    expect(selectConfigFile).toHaveBeenCalledWith('ref.json.1.bak', '/work')
+    expect(getConfigFiles).toHaveBeenCalledWith('ref.json.1.bak', '/work')
+    expect(selectConfigFile).not.toHaveBeenCalled()
     expect(wrapper.text()).not.toContain('Must be a valid JSON object')
     wrapper.unmount()
   })

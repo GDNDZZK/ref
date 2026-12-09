@@ -7,6 +7,7 @@ import { cloneJson, formatJson, isPlainObject, type JsonObject } from '../../con
 import { provideConfigSubEditorHost } from '../../config/subEditorState.ts'
 import { describeError } from '../../errorMessage.ts'
 import type { IconKey } from '../../icons/generated/icons.ts'
+import { RefError } from '../../net/connection.ts'
 import type { ConfigFileEntry, ConfigFilesInfo } from '../../proto/generated'
 import { useConnectionStore } from '../../stores/connection.ts'
 import { useDialogsStore, type ConfigSectionId } from '../../stores/dialogs.ts'
@@ -30,7 +31,11 @@ import ProvidersSection from '../config/sections/ProvidersSection.vue'
 type EditorMode = 'visual' | 'json'
 
 type PendingDirtyAction =
-  { kind: 'close' } | { kind: 'select'; file: string } | { kind: 'reload' } | { kind: 'openCreate' }
+  | { kind: 'close' }
+  | { kind: 'select'; file: string }
+  | { kind: 'activate'; file: string }
+  | { kind: 'reload' }
+  | { kind: 'openCreate' }
 
 const NAV_ITEMS: readonly { id: ConfigSectionId; icon: IconKey }[] = [
   { id: 'general', icon: 'file-text-16' },
@@ -55,6 +60,7 @@ const activeSection = ref<ConfigSectionId>(props.section ?? 'general')
 const editorMode = ref<EditorMode>('visual')
 const paneEl = useTemplateRef<HTMLElement>('paneEl')
 const jsonPaneEl = useTemplateRef<HTMLElement>('jsonPaneEl')
+const profileSelectEl = useTemplateRef<HTMLSelectElement>('profileSelectEl')
 const loading = ref(true)
 const busy = ref(false)
 const actionError = ref<string | null>(null)
@@ -98,6 +104,7 @@ const modeOptions = computed(() => [
 const files = computed<readonly ConfigFileEntry[]>(() => filesInfo.value?.files ?? [])
 const selectedFile = computed(() => filesInfo.value?.selected_file ?? 'ref.json')
 const activeEntry = computed(() => files.value.find((entry) => entry.active))
+const selectedEntry = computed(() => files.value.find((entry) => entry.file === selectedFile.value))
 const backupCount = computed(() => files.value.filter((entry) => !entry.active).length)
 const canDelete = computed(() => (activeEntry.value?.exists ?? false) || backupCount.value > 0)
 
@@ -219,6 +226,10 @@ async function confirmDiscardAndProceed(): Promise<void> {
   }
   discardEdits()
   if (action.kind === 'select') {
+    await loadProfile(action.file)
+    return
+  }
+  if (action.kind === 'activate') {
     await activateProfile(action.file)
     return
   }
@@ -237,7 +248,28 @@ function onProfileSelectChange(event: Event): void {
     select.value = selectedFile.value
     return
   }
-  void activateProfile(targetFile)
+  void loadProfile(targetFile)
+}
+
+async function loadProfile(file: string): Promise<void> {
+  busy.value = true
+  actionError.value = null
+  try {
+    const info = await connection.getConfigFiles(file, workspace.effectiveCwd)
+    applyFilesInfo(info)
+  } catch (error) {
+    actionError.value = describeError(error)
+    if (profileSelectEl.value) profileSelectEl.value.value = selectedFile.value
+  } finally {
+    busy.value = false
+  }
+}
+
+function requestActivateProfile(): void {
+  const target = selectedEntry.value
+  if (!target || target.active) return
+  if (!guardDirty({ kind: 'activate', file: target.file })) return
+  void activateProfile(target.file)
 }
 
 async function activateProfile(file: string): Promise<void> {
@@ -246,6 +278,7 @@ async function activateProfile(file: string): Promise<void> {
   try {
     const info = await connection.selectConfigFile(file, workspace.effectiveCwd)
     applyFilesInfo(info)
+    notices.push('info', t('config.editor.activated'))
   } catch (error) {
     actionError.value = describeError(error)
   } finally {
@@ -272,6 +305,12 @@ async function submitCreateProfile(): Promise<void> {
       cwd: workspace.effectiveCwd,
     })
     applyFilesInfo(info)
+    notices.push(
+      'info',
+      info.selected_file === 'ref.json'
+        ? t('config.editor.createdActive')
+        : t('config.editor.createdBackup', { file: info.selected_file }),
+    )
   } catch (error) {
     actionError.value = describeError(error)
   } finally {
@@ -289,9 +328,16 @@ function requestDeleteProfile(): void {
 async function confirmDeleteProfile(): Promise<void> {
   busy.value = true
   actionError.value = null
+  const targetFile = selectedFile.value
   try {
-    const info = await connection.deleteConfigFile(selectedFile.value, workspace.effectiveCwd)
+    const info = await connection.deleteConfigFile(targetFile, workspace.effectiveCwd)
     applyFilesInfo(info)
+    notices.push(
+      'info',
+      targetFile === 'ref.json'
+        ? t('config.editor.deletedActive')
+        : t('config.editor.deletedBackup', { file: targetFile }),
+    )
   } catch (error) {
     actionError.value = describeError(error)
   } finally {
@@ -304,12 +350,24 @@ function requestReload(): void {
   void reloadAll()
 }
 
+async function refreshFilesAfterReload(currentFile: string): Promise<ConfigFilesInfo> {
+  try {
+    return await connection.getConfigFiles(currentFile, workspace.effectiveCwd)
+  } catch (error) {
+    if (currentFile !== 'ref.json' && error instanceof RefError && error.code === 'not_found') {
+      return connection.getConfigFiles(undefined, workspace.effectiveCwd)
+    }
+    throw error
+  }
+}
+
 async function reloadAll(): Promise<void> {
   busy.value = true
   actionError.value = null
+  const currentFile = selectedFile.value
   try {
     await connection.reloadConfig(workspace.effectiveCwd)
-    const info = await connection.getConfigFiles(undefined, workspace.effectiveCwd)
+    const info = await refreshFilesAfterReload(currentFile)
     applyFilesInfo(info)
     notices.push('info', t('command.reload.done'))
   } catch (error) {
@@ -331,14 +389,16 @@ async function save(): Promise<void> {
   jsonParseError.value = null
   busy.value = true
   actionError.value = null
+  const targetFile = filesInfo.value.selected_file
   try {
-    const info = await connection.saveConfigFile(
-      filesInfo.value.selected_file,
-      rawText.value,
-      workspace.effectiveCwd,
-    )
+    const info = await connection.saveConfigFile(targetFile, rawText.value, workspace.effectiveCwd)
     applyFilesInfo(info)
-    notices.push('info', t('config.editor.saved'))
+    notices.push(
+      'info',
+      targetFile === 'ref.json'
+        ? t('config.editor.saved')
+        : t('config.editor.savedBackup', { file: targetFile }),
+    )
   } catch (error) {
     actionError.value = describeError(error)
   } finally {
@@ -371,6 +431,7 @@ onBeforeUnmount(() => {
       <div class="profile-group">
         <div class="profile-select-wrap">
           <select
+            ref="profileSelectEl"
             class="profile-select"
             :value="selectedFile"
             :disabled="loading || busy || files.length === 0"
@@ -384,6 +445,16 @@ onBeforeUnmount(() => {
           <Chevron :size="12" class="select-chevron" />
         </div>
 
+        <button
+          v-if="selectedEntry && !selectedEntry.active"
+          type="button"
+          class="tool-btn primary"
+          :disabled="loading || busy"
+          :title="t('config.editor.setActiveHint')"
+          @click="requestActivateProfile"
+        >
+          <span>{{ t('config.editor.setActive') }}</span>
+        </button>
         <button
           type="button"
           class="tool-btn"
@@ -653,6 +724,7 @@ onBeforeUnmount(() => {
 .profile-group {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   flex: 1 1 320px;
   min-width: 0;
   gap: 6px;
@@ -722,6 +794,17 @@ onBeforeUnmount(() => {
 .tool-btn:not(:disabled):hover {
   background: var(--surface-hover);
   color: var(--text);
+}
+.tool-btn.primary {
+  background: var(--accent);
+  box-shadow: none;
+  color: var(--on-accent);
+}
+
+.tool-btn.primary:not(:disabled):hover {
+  background: var(--accent);
+  color: var(--on-accent);
+  filter: brightness(1.08);
 }
 
 .tool-btn.danger:not(:disabled):hover {

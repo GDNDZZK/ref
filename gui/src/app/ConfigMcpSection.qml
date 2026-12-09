@@ -14,8 +14,8 @@ Column {
 	property int cardsRevision: 0
 
 	readonly property bool hasValidationError: {
-		void cardsRevision
-		void serverKeys
+		if (cardsRevision < 0 || serverKeys.length < 0)
+			return false
 		if (newServerField.hasError)
 			return true
 		for (let i = 0; i < serverRepeater.count; ++i) {
@@ -26,8 +26,8 @@ Column {
 		return false
 	}
 	readonly property bool hasPendingChanges: {
-		void cardsRevision
-		void serverKeys
+		if (cardsRevision < 0 || serverKeys.length < 0)
+			return false
 		if (newServerField.text.trim() !== "")
 			return true
 		for (let i = 0; i < serverRepeater.count; ++i) {
@@ -158,7 +158,8 @@ Column {
 		property bool cardMutating: false
 
 		readonly property string effectiveType: {
-			void section.editor.revision
+			if (section.editor.revision < 0)
+				return "local"
 			const t = section.editor.valueAt(["mcp", serverName, "type"])
 			if (typeof t === "string") {
 				const lower = t.trim().toLowerCase()
@@ -171,11 +172,7 @@ Column {
 			return typeof url === "string" && url !== "" ? "remote" : "local"
 		}
 
-		readonly property bool isEnabled: {
-			void section.editor.revision
-			const e = section.editor.valueAt(["mcp", serverName, "enabled"])
-			return typeof e === "boolean" ? e : true
-		}
+		readonly property bool isEnabled: section.editor.revision >= 0 && section.editor.boolAt(["mcp", serverName, "enabled"], true)
 
 		readonly property string pendingRenameTarget: renameInput.text.trim()
 		readonly property bool missingExecutable: effectiveType === "local"
@@ -502,7 +499,7 @@ Column {
 				badge: "enabled"
 				controlWidth: 0
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(["mcp", serverCard.serverName, "enabled"]) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(["mcp", serverCard.serverName, "enabled"])
 				onResetClicked: {
 					section.forceActiveFocus()
 					section.editor.removeAt(["mcp", serverCard.serverName, "enabled"], false)
@@ -521,7 +518,7 @@ Column {
 				description: qsTr("Milliseconds allowed for starting and listing tools (default 30000).")
 				controlWidth: 200
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(["mcp", serverCard.serverName, "timeout"]) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(["mcp", serverCard.serverName, "timeout"])
 				onResetClicked: {
 					section.forceActiveFocus()
 					section.editor.removeAt(["mcp", serverCard.serverName, "timeout"], false)
@@ -555,10 +552,7 @@ Column {
 					objectName: "mcpCommandEditor_" + serverCard.serverName
 					width: parent.width
 					spacing: 4
-					readonly property var values: {
-						void section.editor.revision
-						return serverCard.readCommandArray()
-					}
+					readonly property var values: section.editor.revision >= 0 ? serverCard.readCommandArray() : []
 
 					FormRow {
 						label: qsTr("Paste full command")
@@ -692,7 +686,7 @@ Column {
 					label: qsTr("Working directory")
 					badge: "cwd"
 					showDivider: true
-					showReset: { void section.editor.revision; return section.editor.contains(["mcp", serverCard.serverName, "cwd"]) }
+					showReset: section.editor.revision >= 0 && section.editor.contains(["mcp", serverCard.serverName, "cwd"])
 					onResetClicked: {
 						section.forceActiveFocus()
 						section.editor.removeAt(["mcp", serverCard.serverName, "cwd"], false)
@@ -727,11 +721,7 @@ Column {
 					badge: "environment"
 					description: qsTr("Passed to the local MCP process. Supports {env:VAR} and {file:…}.")
 					stacked: true
-					showReset: {
-						void section.editor.revision
-						return section.editor.contains(["mcp", serverCard.serverName, "environment"])
-							|| section.editor.contains(["mcp", serverCard.serverName, "env"])
-					}
+					showReset: section.editor.revision >= 0 && (section.editor.contains(["mcp", serverCard.serverName, "environment"]) || section.editor.contains(["mcp", serverCard.serverName, "env"]))
 					onResetClicked: {
 						section.forceActiveFocus()
 						section.editor.removeAt(["mcp", serverCard.serverName, "environment"], false)
@@ -785,7 +775,7 @@ Column {
 					badge: "headers"
 					description: qsTr("Extra headers sent with Streamable HTTP requests. Supports {env:VAR}.")
 					stacked: true
-					showReset: { void section.editor.revision; return section.editor.contains(["mcp", serverCard.serverName, "headers"]) }
+					showReset: section.editor.revision >= 0 && section.editor.contains(["mcp", serverCard.serverName, "headers"])
 					onResetClicked: {
 						section.forceActiveFocus()
 						section.editor.removeAt(["mcp", serverCard.serverName, "headers"], false)

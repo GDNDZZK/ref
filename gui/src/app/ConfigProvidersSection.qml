@@ -30,8 +30,8 @@ Column {
 	]
 
 	readonly property bool hasValidationError: {
-		void cardsRevision
-		void providerKeys
+		if (cardsRevision < 0 || providerKeys.length < 0)
+			return false
 		if (showingCustomInput && customProviderIdField.hasError)
 			return true
 		for (let i = 0; i < provRepeater.count; ++i) {
@@ -43,8 +43,8 @@ Column {
 	}
 
 	readonly property bool hasPendingChanges: {
-		void cardsRevision
-		void providerKeys
+		if (cardsRevision < 0 || providerKeys.length < 0)
+			return false
 		if (showingCustomInput && customProviderIdField.text.trim() !== "")
 			return true
 		for (let i = 0; i < provRepeater.count; ++i) {
@@ -285,8 +285,8 @@ Column {
 
 		readonly property string pendingModelRenameTarget: modelRenameField.text.trim()
 		readonly property bool variantsHaveValidationError: {
-			void variantsRevision
-			void variantKeys
+			if (variantsRevision < 0 || variantKeys.length < 0)
+				return false
 			for (let i = 0; i < varRepeater.count; ++i) {
 				const v = varRepeater.itemAt(i) as VariantCard
 				if (v && v.hasValidationError)
@@ -295,8 +295,8 @@ Column {
 			return false
 		}
 		readonly property bool variantsHavePendingChanges: {
-			void variantsRevision
-			void variantKeys
+			if (variantsRevision < 0 || variantKeys.length < 0)
+				return false
 			for (let i = 0; i < varRepeater.count; ++i) {
 				const v = varRepeater.itemAt(i) as VariantCard
 				if (v && v.hasPendingChanges)
@@ -350,8 +350,7 @@ Column {
 		}
 
 		function mBool(tail, fallback) {
-			const v = section.editor.valueAt(mPath(tail))
-			return typeof v === "boolean" ? v : fallback
+			return section.editor.boolAt(mPath(tail), fallback)
 		}
 
 		function hasImageModality() {
@@ -359,9 +358,7 @@ Column {
 		}
 
 		function readAttachment() {
-			if (section.editor.contains(mPath(["attachment"])))
-				return mBool(["attachment"], false) || hasImageModality()
-			return hasImageModality()
+			return section.editor.boolAt(mPath(["attachment"]), false) || hasImageModality()
 		}
 
 		function stripImageModality() {
@@ -379,13 +376,7 @@ Column {
 		}
 
 		function readReasoning() {
-			const primary = section.editor.valueAt(mPath(["reasoning"]))
-			if (typeof primary === "boolean")
-				return primary
-			const alias = section.editor.valueAt(mPath(["thinking"]))
-			if (typeof alias === "boolean")
-				return alias
-			return false
+			return section.editor.boolAt(mPath(["reasoning"]), section.editor.boolAt(mPath(["thinking"]), false))
 		}
 
 		function pruneEmptyModelLimit() {
@@ -557,22 +548,16 @@ Column {
 					textFormat: Text.PlainText
 					anchors { left: mChev.right; leftMargin: 8; verticalCenter: parent.verticalCenter }
 					text: modelCard.modelKey
-					color: {
-						void section.editor.revision
-						return modelCard.mBool(["disabled"], false) ? Theme.textMuted : Theme.text
-					}
+					color: section.editor.revision >= 0 && modelCard.mBool(["disabled"], false) ? Theme.textMuted : Theme.text
 					font { family: Theme.monoFamily; pixelSize: Theme.codeFontSize; bold: true }
 				}
 
 				Text {
 					textFormat: Text.PlainText
 					anchors { left: mKeyLabel.right; leftMargin: 8; right: parent.right; rightMargin: 8; verticalCenter: parent.verticalCenter }
-					text: {
-						void section.editor.revision
-						if (modelCard.mBool(["disabled"], false))
-							return qsTr("(disabled)")
-						return modelCard.mStr(["name"])
-					}
+					text: section.editor.revision >= 0
+						? (modelCard.mBool(["disabled"], false) ? qsTr("(disabled)") : modelCard.mStr(["name"]))
+						: ""
 					color: Theme.textMuted
 					font.pixelSize: Theme.smallFontSize
 					elide: Text.ElideRight
@@ -638,7 +623,7 @@ Column {
 				badge: "id"
 				description: qsTr("Sent in API requests (defaults to the model key).")
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(modelCard.mPath(["id"])) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(modelCard.mPath(["id"]))
 				onResetClicked: { section.forceActiveFocus(); section.editor.removeAt(modelCard.mPath(["id"]), false) }
 
 				DialogField {
@@ -663,7 +648,7 @@ Column {
 				label: qsTr("Display name")
 				badge: "name"
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(modelCard.mPath(["name"])) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(modelCard.mPath(["name"]))
 				onResetClicked: { section.forceActiveFocus(); section.editor.removeAt(modelCard.mPath(["name"]), false) }
 
 				DialogField {
@@ -691,14 +676,12 @@ Column {
 			}
 
 			FormRow {
+				objectName: "modelAttachmentRow_" + modelCard.providerId + "_" + modelCard.modelKey
 				label: qsTr("Accepts image attachments")
 				badge: "attachment"
 				controlWidth: 0
 				showDivider: true
-				showReset: {
-					void section.editor.revision
-					return section.editor.contains(modelCard.mPath(["attachment"])) || modelCard.hasImageModality()
-				}
+				showReset: section.editor.revision >= 0 && (section.editor.contains(modelCard.mPath(["attachment"])) || modelCard.hasImageModality())
 				onResetClicked: {
 					section.forceActiveFocus()
 					modelCard.mMutate(() => {
@@ -710,7 +693,7 @@ Column {
 				Switch {
 					objectName: "modelAttachmentSwitch_" + modelCard.providerId + "_" + modelCard.modelKey
 					accessibleName: qsTr("Accepts image attachments")
-					checked: { void section.editor.revision; return modelCard.readAttachment() }
+					checked: section.editor.revision >= 0 && modelCard.readAttachment()
 					onToggled: val => modelCard.mMutate(() => {
 						if (!val)
 							modelCard.stripImageModality()
@@ -720,15 +703,12 @@ Column {
 			}
 
 			FormRow {
+				objectName: "modelReasoningRow_" + modelCard.providerId + "_" + modelCard.modelKey
 				label: qsTr("Reasoning model")
 				badge: "reasoning"
 				controlWidth: 0
 				showDivider: true
-				showReset: {
-					void section.editor.revision
-					return section.editor.contains(modelCard.mPath(["reasoning"]))
-						|| section.editor.contains(modelCard.mPath(["thinking"]))
-				}
+				showReset: section.editor.revision >= 0 && (section.editor.contains(modelCard.mPath(["reasoning"])) || section.editor.contains(modelCard.mPath(["thinking"])))
 				onResetClicked: {
 					section.forceActiveFocus()
 					modelCard.mMutate(() => {
@@ -740,7 +720,7 @@ Column {
 				Switch {
 					objectName: "modelReasoningSwitch_" + modelCard.providerId + "_" + modelCard.modelKey
 					accessibleName: qsTr("Reasoning model")
-					checked: { void section.editor.revision; return modelCard.readReasoning() }
+					checked: section.editor.revision >= 0 && modelCard.readReasoning()
 					onToggled: val => modelCard.mMutate(() => {
 						section.editor.removeAt(modelCard.mPath(["thinking"]), false)
 						section.editor.setValueAt(modelCard.mPath(["reasoning"]), val)
@@ -753,12 +733,12 @@ Column {
 				badge: "disabled"
 				controlWidth: 0
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(modelCard.mPath(["disabled"])) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(modelCard.mPath(["disabled"]))
 				onResetClicked: { section.forceActiveFocus(); section.editor.removeAt(modelCard.mPath(["disabled"]), false) }
 
 				Switch {
 					accessibleName: qsTr("Disable model")
-					checked: { void section.editor.revision; return modelCard.mBool(["disabled"], false) }
+					checked: section.editor.revision >= 0 && modelCard.mBool(["disabled"], false)
 					onToggled: val => modelCard.mMutate(() => section.editor.setValueAt(modelCard.mPath(["disabled"]), val))
 				}
 			}
@@ -768,7 +748,7 @@ Column {
 				badge: "limit.context"
 				controlWidth: 200
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(modelCard.mPath(["limit", "context"])) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(modelCard.mPath(["limit", "context"]))
 				onResetClicked: modelCard.resetLimit("context", ctxLimitField)
 
 				NumberField {
@@ -787,7 +767,7 @@ Column {
 				badge: "limit.output"
 				controlWidth: 200
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(modelCard.mPath(["limit", "output"])) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(modelCard.mPath(["limit", "output"]))
 				onResetClicked: modelCard.resetLimit("output", outLimitField)
 
 				NumberField {
@@ -805,7 +785,7 @@ Column {
 				badge: "limit.compact"
 				controlWidth: 200
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(modelCard.mPath(["limit", "compact"])) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(modelCard.mPath(["limit", "compact"]))
 				onResetClicked: modelCard.resetLimit("compact", compactLimitField)
 
 				NumberField {
@@ -823,7 +803,7 @@ Column {
 				badge: "limit.threshold"
 				controlWidth: 200
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(modelCard.mPath(["limit", "threshold"])) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(modelCard.mPath(["limit", "threshold"]))
 				onResetClicked: modelCard.resetLimit("threshold", threshLimitField)
 
 				NumberField {
@@ -844,7 +824,7 @@ Column {
 				badge: "temperature"
 				controlWidth: 180
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(modelCard.mPath(["temperature"])) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(modelCard.mPath(["temperature"]))
 				onResetClicked: {
 					section.forceActiveFocus()
 					section.editor.removeAt(modelCard.mPath(["temperature"]), false)
@@ -873,7 +853,7 @@ Column {
 				badge: "top_p"
 				controlWidth: 180
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(modelCard.mPath(["top_p"])) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(modelCard.mPath(["top_p"]))
 				onResetClicked: {
 					section.forceActiveFocus()
 					section.editor.removeAt(modelCard.mPath(["top_p"]), false)
@@ -1000,7 +980,8 @@ Column {
 		property string customProxyDraft: ""
 		property bool editingCustomProxy: false
 		readonly property string effectiveProxyMode: {
-			void section.editor.revision
+			if (section.editor.revision < 0)
+				return "system"
 			if (editingCustomProxy)
 				return "custom"
 			return proxyModeFromValue(section.editor.valueAt(["provider", providerId, "options", "proxy"]))
@@ -1008,8 +989,8 @@ Column {
 
 		readonly property string pendingRenameTarget: provRenameField.text.trim()
 		readonly property bool modelsHaveValidationError: {
-			void modelsRevision
-			void modelKeys
+			if (modelsRevision < 0 || modelKeys.length < 0)
+				return false
 			for (let i = 0; i < modelRepeater.count; ++i) {
 				const m = modelRepeater.itemAt(i) as ModelCard
 				if (m && m.hasValidationError)
@@ -1018,8 +999,8 @@ Column {
 			return false
 		}
 		readonly property bool modelsHavePendingChanges: {
-			void modelsRevision
-			void modelKeys
+			if (modelsRevision < 0 || modelKeys.length < 0)
+				return false
 			for (let i = 0; i < modelRepeater.count; ++i) {
 				const m = modelRepeater.itemAt(i) as ModelCard
 				if (m && m.hasPendingChanges)
@@ -1358,7 +1339,8 @@ Column {
 					textFormat: Text.PlainText
 					anchors { left: modelCountPill.right; leftMargin: 10; right: parent.right; rightMargin: 8; verticalCenter: parent.verticalCenter }
 					text: {
-						void section.editor.revision
+						if (section.editor.revision < 0)
+							return ""
 						const disp = provCard.provStr(["name"])
 						const url = provCard.readBaseUrl()
 						if (disp !== "" && url !== "")
@@ -1431,7 +1413,7 @@ Column {
 				label: qsTr("Display name")
 				badge: "name"
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(["provider", provCard.providerId, "name"]) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(["provider", provCard.providerId, "name"])
 				onResetClicked: {
 					section.forceActiveFocus()
 					section.editor.removeAt(["provider", provCard.providerId, "name"], false)
@@ -1466,7 +1448,7 @@ Column {
 				badge: "api"
 				description: qsTr("chat, responses, anthropic, or an http(s):// base URL.")
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(["provider", provCard.providerId, "api"]) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(["provider", provCard.providerId, "api"])
 				onResetClicked: {
 					section.forceActiveFocus()
 					section.editor.removeAt(["provider", provCard.providerId, "api"], false)
@@ -1498,7 +1480,7 @@ Column {
 				badge: "npm"
 				description: qsTr("opencode SDK selector when api is unset.")
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(["provider", provCard.providerId, "npm"]) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(["provider", provCard.providerId, "npm"])
 				onResetClicked: {
 					section.forceActiveFocus()
 					section.editor.removeAt(["provider", provCard.providerId, "npm"], false)
@@ -1530,12 +1512,7 @@ Column {
 				label: qsTr("Base URL")
 				badge: "options.baseURL"
 				showDivider: true
-				showReset: {
-					void section.editor.revision
-					return section.editor.contains(["provider", provCard.providerId, "options", "baseURL"])
-						|| section.editor.contains(["provider", provCard.providerId, "options", "baseUrl"])
-						|| section.editor.contains(["provider", provCard.providerId, "options", "base_url"])
-				}
+				showReset: section.editor.revision >= 0 && (section.editor.contains(["provider", provCard.providerId, "options", "baseURL"]) || section.editor.contains(["provider", provCard.providerId, "options", "baseUrl"]) || section.editor.contains(["provider", provCard.providerId, "options", "base_url"]))
 				onResetClicked: {
 					section.forceActiveFocus()
 					provCard.cardMutate(() => provCard.setProviderOptionString("baseURL", ["baseUrl", "base_url"], ""))
@@ -1562,11 +1539,7 @@ Column {
 				badge: "options.apiKey"
 				description: qsTr("Literal key, {env:VAR}, or {file:…} secret path.")
 				showDivider: true
-				showReset: {
-					void section.editor.revision
-					return section.editor.contains(["provider", provCard.providerId, "options", "apiKey"])
-						|| section.editor.contains(["provider", provCard.providerId, "options", "api_key"])
-				}
+				showReset: section.editor.revision >= 0 && (section.editor.contains(["provider", provCard.providerId, "options", "apiKey"]) || section.editor.contains(["provider", provCard.providerId, "options", "api_key"]))
 				onResetClicked: {
 					section.forceActiveFocus()
 					apiKeyField.revealed = false
@@ -1590,7 +1563,7 @@ Column {
 				description: qsTr("Checked in order when options.apiKey is unset.")
 				stacked: true
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(["provider", provCard.providerId, "env"]) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(["provider", provCard.providerId, "env"])
 				onResetClicked: {
 					section.forceActiveFocus()
 					section.editor.removeAt(["provider", provCard.providerId, "env"], false)
@@ -1617,7 +1590,7 @@ Column {
 				badge: "options.setCacheKey"
 				controlWidth: 0
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(["provider", provCard.providerId, "options", "setCacheKey"]) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(["provider", provCard.providerId, "options", "setCacheKey"])
 				onResetClicked: {
 					section.forceActiveFocus()
 					provCard.cardMutate(() => {
@@ -1628,11 +1601,7 @@ Column {
 
 				Switch {
 					accessibleName: qsTr("Send prompt cache key")
-					checked: {
-						void section.editor.revision
-						const v = section.editor.valueAt(["provider", provCard.providerId, "options", "setCacheKey"])
-						return typeof v === "boolean" ? v : false
-					}
+					checked: section.editor.revision >= 0 && section.editor.boolAt(["provider", provCard.providerId, "options", "setCacheKey"], false)
 					onToggled: val => provCard.cardMutate(() => section.editor.setValueAt(["provider", provCard.providerId, "options", "setCacheKey"], val))
 				}
 			}
@@ -1643,7 +1612,7 @@ Column {
 				description: qsTr("Milliseconds before an idle stream is retried (default 300000).")
 				controlWidth: 200
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(["provider", provCard.providerId, "options", "chunkTimeout"]) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(["provider", provCard.providerId, "options", "chunkTimeout"])
 				onResetClicked: {
 					section.forceActiveFocus()
 					provCard.cardMutate(() => {
@@ -1678,7 +1647,7 @@ Column {
 				badge: "options.proxy"
 				description: qsTr("Controls how requests to this provider are routed (applies to localhost too).")
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(["provider", provCard.providerId, "options", "proxy"]) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(["provider", provCard.providerId, "options", "proxy"])
 				onResetClicked: {
 					section.forceActiveFocus()
 					provCard.editingCustomProxy = false
@@ -1764,7 +1733,7 @@ Column {
 				badge: "options.headers"
 				stacked: true
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(["provider", provCard.providerId, "options", "headers"]) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(["provider", provCard.providerId, "options", "headers"])
 				onResetClicked: {
 					section.forceActiveFocus()
 					provCard.cardMutate(() => {
@@ -1796,7 +1765,7 @@ Column {
 				badge: "whitelist"
 				stacked: true
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(["provider", provCard.providerId, "whitelist"]) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(["provider", provCard.providerId, "whitelist"])
 				onResetClicked: {
 					section.forceActiveFocus()
 					section.editor.removeAt(["provider", provCard.providerId, "whitelist"], false)
@@ -1823,7 +1792,7 @@ Column {
 				badge: "blacklist"
 				stacked: true
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(["provider", provCard.providerId, "blacklist"]) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(["provider", provCard.providerId, "blacklist"])
 				onResetClicked: {
 					section.forceActiveFocus()
 					section.editor.removeAt(["provider", provCard.providerId, "blacklist"], false)

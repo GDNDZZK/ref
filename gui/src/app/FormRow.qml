@@ -40,8 +40,8 @@ Item {
 		id: labelColumn
 		anchors {
 			left: parent.left
-			right: row.stacked ? (resetButton.visible ? resetButton.left : parent.right) : controlSlot.left
-			rightMargin: row.stacked ? (resetButton.visible ? 12 : 0) : 16
+			right: resetButton.visible ? resetButton.left : (row.stacked ? parent.right : controlSlot.left)
+			rightMargin: row.stacked ? (resetButton.visible ? 12 : 0) : (resetButton.visible ? 8 : 16)
 			top: row.stacked ? parent.top : undefined
 			topMargin: row.stacked ? 10 : 0
 			verticalCenter: row.stacked ? undefined : parent.verticalCenter
@@ -101,6 +101,7 @@ Item {
 
 	TextButton {
 		id: resetButton
+		objectName: row.objectName !== "" ? (row.objectName + "_reset") : ""
 		visible: row.showReset
 		anchors {
 			right: row.stacked ? parent.right : controlSlot.left

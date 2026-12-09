@@ -83,8 +83,6 @@ Workspace::Workspace(refgui::cli::LaunchOptions options, QString settingsPath, Q
 	});
 	connect(&m_config, &refgui::workspace::BackendConfig::mcpChanged, this, &Workspace::mcpServersChanged);
 	connect(&m_config, &refgui::workspace::BackendConfig::failed, this, [this](const QString& reason) { toast(refgui::workspace::ToastLevel::Error, reason); });
-	connect(&m_configEditor, &refgui::workspace::ConfigEditorController::mutationStarted, this, &Workspace::beginLocalConfigMutation);
-	connect(&m_configEditor, &refgui::workspace::ConfigEditorController::mutationFinished, this, &Workspace::endLocalConfigMutation);
 	connect(&m_configEditor, &refgui::workspace::ConfigEditorController::toastRequested, this, &Workspace::toast);
 	connect(&m_stash, &refgui::workspace::StashController::toastRequested, this, &Workspace::toast);
 	connect(&m_stash, &refgui::workspace::StashController::restoreGroupMemberFinished, this, [this](const QString& sessionId, bool restored) {
@@ -452,10 +450,7 @@ void Workspace::onConfigChanged(const QStringList& warnings)
 		return;
 	}
 	m_config.refresh();
-	if(m_localMutationsInFlight == 0)
-	{
-		toastWarnings(warnings);
-	}
+	toastWarnings(warnings);
 }
 
 QCoro::Task<> Workspace::detachUnwaited(ChatSession* session)

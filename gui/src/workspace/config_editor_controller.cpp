@@ -430,6 +430,12 @@ QVariant ConfigEditorController::valueAt(const QStringList& path) const
 	return val.isUndefined() ? QVariant() : val.toVariant();
 }
 
+bool ConfigEditorController::boolAt(const QStringList& path, bool fallback) const
+{
+	const OrderedJsonValue val = m_patcher.orderedValueAt(path);
+	return val.isBool() ? val.toBool() : fallback;
+}
+
 bool ConfigEditorController::contains(const QStringList& path) const
 {
 	return m_patcher.contains(path);
@@ -1131,13 +1137,11 @@ QCoro::Task<> ConfigEditorController::saveTask(QString fileName, QString content
 	const int epoch = m_mutationEpoch;
 	const QPointer<ConfigEditorController> self(this);
 	setSaving(true);
-	emit mutationStarted();
 	const auto result = co_await m_connection.backend().client().saveConfigFile(fileName, std::move(content), optionalCwd());
 	if(!self || epoch != m_mutationEpoch)
 	{
 		co_return;
 	}
-	emit mutationFinished();
 	setSaving(false);
 	if(!result)
 	{
@@ -1146,7 +1150,10 @@ QCoro::Task<> ConfigEditorController::saveTask(QString fileName, QString content
 	}
 	applyServerInfo(*result, false);
 	emit saved();
-	emit toastRequested(ToastLevel::Info, tr("Saved %1").arg(m_selectedFile));
+	emit toastRequested(ToastLevel::Info,
+	                    m_selectedFileActive
+	                        ? tr("Saved %1 — click Reload to apply").arg(m_selectedFile)
+	                        : tr("Saved backup profile %1").arg(m_selectedFile));
 	if(!result->warnings.isEmpty())
 	{
 		emit toastRequested(ToastLevel::Warn, toastText(result->warnings.join(u"; "_s)));
@@ -1159,13 +1166,11 @@ QCoro::Task<> ConfigEditorController::createTask(std::optional<QString> label, b
 	const int epoch = m_mutationEpoch;
 	const QPointer<ConfigEditorController> self(this);
 	setSaving(true);
-	emit mutationStarted();
 	const auto result = co_await m_connection.backend().client().createConfigFile(std::move(label), cloneCurrent, std::nullopt, optionalCwd());
 	if(!self || epoch != m_mutationEpoch)
 	{
 		co_return;
 	}
-	emit mutationFinished();
 	setSaving(false);
 	if(!result)
 	{
@@ -1173,7 +1178,10 @@ QCoro::Task<> ConfigEditorController::createTask(std::optional<QString> label, b
 		co_return;
 	}
 	applyServerInfo(*result, true);
-	emit toastRequested(ToastLevel::Info, tr("Created new active configuration profile"));
+	emit toastRequested(ToastLevel::Info,
+	                    m_selectedFileActive
+	                        ? tr("Created %1 — click Reload to apply").arg(m_selectedFile)
+	                        : tr("Created backup profile %1").arg(m_selectedFile));
 	if(!result->warnings.isEmpty())
 	{
 		emit toastRequested(ToastLevel::Warn, toastText(result->warnings.join(u"; "_s)));
@@ -1186,13 +1194,11 @@ QCoro::Task<> ConfigEditorController::activateTask(QString fileName)
 	const int epoch = m_mutationEpoch;
 	const QPointer<ConfigEditorController> self(this);
 	setSaving(true);
-	emit mutationStarted();
 	const auto result = co_await m_connection.backend().client().selectConfigFile(fileName, optionalCwd());
 	if(!self || epoch != m_mutationEpoch)
 	{
 		co_return;
 	}
-	emit mutationFinished();
 	setSaving(false);
 	if(!result)
 	{
@@ -1200,7 +1206,7 @@ QCoro::Task<> ConfigEditorController::activateTask(QString fileName)
 		co_return;
 	}
 	applyServerInfo(*result, false);
-	emit toastRequested(ToastLevel::Info, tr("Activated configuration profile"));
+	emit toastRequested(ToastLevel::Info, tr("Activated configuration profile — click Reload to apply"));
 	if(!result->warnings.isEmpty())
 	{
 		emit toastRequested(ToastLevel::Warn, toastText(result->warnings.join(u"; "_s)));
@@ -1213,13 +1219,11 @@ QCoro::Task<> ConfigEditorController::deleteTask(QString fileName)
 	const int epoch = m_mutationEpoch;
 	const QPointer<ConfigEditorController> self(this);
 	setSaving(true);
-	emit mutationStarted();
 	const auto result = co_await m_connection.backend().client().deleteConfigFile(fileName, optionalCwd());
 	if(!self || epoch != m_mutationEpoch)
 	{
 		co_return;
 	}
-	emit mutationFinished();
 	setSaving(false);
 	if(!result)
 	{
@@ -1227,7 +1231,10 @@ QCoro::Task<> ConfigEditorController::deleteTask(QString fileName)
 		co_return;
 	}
 	applyServerInfo(*result, false);
-	emit toastRequested(ToastLevel::Info, tr("Deleted %1").arg(fileName));
+	emit toastRequested(ToastLevel::Info,
+	                    fileName == u"ref.json"_s
+	                        ? tr("Deleted %1 — click Reload to apply").arg(fileName)
+	                        : tr("Deleted %1").arg(fileName));
 	if(!result->warnings.isEmpty())
 	{
 		emit toastRequested(ToastLevel::Warn, toastText(result->warnings.join(u"; "_s)));
@@ -1251,10 +1258,18 @@ QCoro::Task<> ConfigEditorController::reloadTask()
 		co_return;
 	}
 	const std::optional<QString> targetFile = m_selectedFile.isEmpty() ? std::nullopt : std::optional<QString>(m_selectedFile);
-	const auto filesResult = co_await m_connection.backend().client().getConfigFiles(targetFile, optionalCwd());
+	auto filesResult = co_await m_connection.backend().client().getConfigFiles(targetFile, optionalCwd());
 	if(!self || serial != m_fetchSerial)
 	{
 		co_return;
+	}
+	if(!filesResult && targetFile && *targetFile != "ref.json"_L1 && filesResult.error().code == "not_found"_L1)
+	{
+		filesResult = co_await m_connection.backend().client().getConfigFiles(std::nullopt, optionalCwd());
+		if(!self || serial != m_fetchSerial)
+		{
+			co_return;
+		}
 	}
 	setLoading(false);
 	if(!filesResult)

@@ -171,7 +171,8 @@ FocusScope {
 	}
 
 	function categoryBadge(catId) {
-		void editor.revision
+		if (editor.revision < 0)
+			return ""
 		if (catId === "providers") {
 			const n = editor.keysAt(["provider"]).length
 			return n > 0 ? String(n) : ""
@@ -560,8 +561,8 @@ FocusScope {
 						iconName: "retry"
 						iconSize: 16
 						enabled: !dialog.editor.busy
-						tooltipText: qsTr("Reload configuration from disk")
-						Accessible.name: qsTr("Reload configuration from disk")
+						tooltipText: qsTr("Reload and apply active configuration")
+						Accessible.name: qsTr("Reload and apply active configuration")
 						onClicked: dialog.guardOrRun({ type: "reload" })
 					}
 
@@ -1082,8 +1083,8 @@ FocusScope {
 							if (dialog.hasBlockingError && dialog.editor.mode === "visual")
 								return qsTr("Fix highlighted validation errors before saving")
 							if (dialog.effectiveDirty)
-								return qsTr("Modified — save to apply across live sessions")
-							return qsTr("Changes apply live on save")
+								return qsTr("Modified — save to disk (click Reload to apply)")
+							return qsTr("Save writes to disk — click Reload to apply")
 						}
 						color: (dialog.hasBlockingError && dialog.editor.mode === "visual") ? Theme.dangerText : Theme.textMuted
 						font.pixelSize: Theme.smallFontSize

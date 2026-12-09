@@ -74,17 +74,17 @@ public:
 	Q_INVOKABLE void open(const QString& targetCwd = {});
 	// Loads a specific profile (`"ref.json"` or `"ref.json.<n>.bak"`) without swapping it into active.
 	Q_INVOKABLE void loadFile(const QString& fileName);
-	// Saves the currently selected profile via atomic copy-on-write on the backend.
+	// Saves the currently selected profile via atomic copy-on-write on the backend (click Reload to apply).
 	Q_INVOKABLE void save();
 	// Reverts unsaved Visual / JSON edits back to the last loaded or saved state.
 	Q_INVOKABLE void discard();
 	// Clears all editor state and cancels pending fetches (e.g. on backend switch).
 	void reset();
-	// Creates a new active `ref.json` (backing up the current one when it exists).
+	// Creates a new profile: `ref.json` when absent, or a backup `ref.json.<n>.bak` when `ref.json` already exists.
 	Q_INVOKABLE void createProfile(const QString& label, bool cloneCurrent);
-	// Swaps `fileName` (`ref.json.<n>.bak`) into active `ref.json`.
+	// Swaps `fileName` (`ref.json.<n>.bak`) into active `ref.json` (click Reload to apply).
 	Q_INVOKABLE void activateProfile(const QString& fileName);
-	// Deletes `fileName` (promoting newest backup when `fileName == "ref.json"`).
+	// Deletes `fileName` (promoting newest backup when `fileName == "ref.json"`; click Reload to apply).
 	Q_INVOKABLE void deleteProfile(const QString& fileName);
 	// Reloads runtime config across live sessions/MCP and re-reads the selected profile from disk.
 	Q_INVOKABLE void reloadFromDisk();
@@ -97,6 +97,7 @@ public:
 
 	// Lossless ConfigJsonPatcher operations for Visual mode.
 	Q_INVOKABLE QVariant valueAt(const QStringList& path) const;
+	Q_INVOKABLE bool boolAt(const QStringList& path, bool fallback = false) const;
 	Q_INVOKABLE bool contains(const QStringList& path) const;
 	Q_INVOKABLE QStringList keysAt(const QStringList& path) const;
 	Q_INVOKABLE QVariantList orderedEntriesAt(const QStringList& path) const;
@@ -133,8 +134,6 @@ signals:
 	void parseErrorChanged();
 	void dirtyChanged();
 	void saved();
-	void mutationStarted();
-	void mutationFinished();
 	void toastRequested(const QString& level, const QString& text);
 
 private:

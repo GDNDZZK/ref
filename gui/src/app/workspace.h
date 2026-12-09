@@ -214,14 +214,6 @@ public:
 	Q_INVOKABLE void setHistoryFilter(const QString& creatorFilter, bool currentDir, const QString& creatorId = {});
 	Q_INVOKABLE void setHistorySearch(const QString& query);
 	Q_INVOKABLE void filterHistoryByCreator(const QString& sessionId);
-	void beginLocalConfigMutation() { ++m_localMutationsInFlight; }
-	void endLocalConfigMutation()
-	{
-		if(m_localMutationsInFlight > 0)
-		{
-			--m_localMutationsInFlight;
-		}
-	}
 
 	Q_INVOKABLE void toggleSplit();
 	Q_INVOKABLE void setSplitFilter(const QString& filter);
@@ -407,7 +399,6 @@ private:
 	QString m_lastHistoryCreatorLabel;
 	QString m_historySearch;
 	bool m_updatingHistoryFilter = false;
-	int m_localMutationsInFlight = 0;
 	std::optional<refgui::client::Endpoint> m_temporaryBackend;
 	bool m_cliRemoteSource = false;
 	bool m_cliMockSource = false;

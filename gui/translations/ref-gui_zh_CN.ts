@@ -1232,10 +1232,10 @@ $ARGUMENTS</translation>
         <translation>删除配置档</translation>
     </message>
     <message>
-        <location filename="../src/app/ConfigDialog.qml" line="563"/>
         <location filename="../src/app/ConfigDialog.qml" line="564"/>
-        <source>Reload configuration from disk</source>
-        <translation>从磁盘重新加载配置</translation>
+        <location filename="../src/app/ConfigDialog.qml" line="565"/>
+        <source>Reload and apply active configuration</source>
+        <translation>重新加载并应用当前配置</translation>
     </message>
     <message>
         <location filename="../src/app/ConfigDialog.qml" line="575"/>
@@ -1347,14 +1347,14 @@ $ARGUMENTS</translation>
         <translation>请先修复高亮显示的校验错误后再保存</translation>
     </message>
     <message>
-        <location filename="../src/app/ConfigDialog.qml" line="1077"/>
-        <source>Modified — save to apply across live sessions</source>
-        <translation>已修改——保存后立即应用到运行中的会话</translation>
+        <location filename="../src/app/ConfigDialog.qml" line="1086"/>
+        <source>Modified — save to disk (click Reload to apply)</source>
+        <translation>已修改——保存到磁盘（点击“重新加载”生效）</translation>
     </message>
     <message>
-        <location filename="../src/app/ConfigDialog.qml" line="1078"/>
-        <source>Changes apply live on save</source>
-        <translation>保存后立即实时生效</translation>
+        <location filename="../src/app/ConfigDialog.qml" line="1087"/>
+        <source>Save writes to disk — click Reload to apply</source>
+        <translation>保存仅写入磁盘——点击“重新加载”生效</translation>
     </message>
     <message>
         <location filename="../src/app/ConfigDialog.qml" line="1091"/>
@@ -4852,23 +4852,38 @@ $ARGUMENTS</translation>
         <translation>配置根节点必须是 JSON 对象。</translation>
     </message>
     <message>
-        <location filename="../src/workspace/config_editor_controller.cpp" line="1105"/>
-        <location filename="../tests/tst_app_translator.cpp" line="78"/>
-        <source>Saved %1</source>
-        <translation>已保存 %1</translation>
+        <location filename="../src/workspace/config_editor_controller.cpp" line="1155"/>
+        <location filename="../tests/tst_app_translator.cpp" line="106"/>
+        <source>Saved %1 — click Reload to apply</source>
+        <translation>已保存 %1 — 点击“重新加载”生效</translation>
     </message>
     <message>
-        <location filename="../src/workspace/config_editor_controller.cpp" line="1131"/>
-        <source>Created new active configuration profile</source>
-        <translation>已创建新的当前配置档</translation>
-    </message>
-    <message>
-        <location filename="../src/workspace/config_editor_controller.cpp" line="1157"/>
-        <source>Activated configuration profile</source>
-        <translation>已切换当前生效的配置档</translation>
+        <location filename="../src/workspace/config_editor_controller.cpp" line="1156"/>
+        <source>Saved backup profile %1</source>
+        <translation>已保存备份配置档 %1</translation>
     </message>
     <message>
         <location filename="../src/workspace/config_editor_controller.cpp" line="1183"/>
+        <source>Created %1 — click Reload to apply</source>
+        <translation>已创建 %1 — 点击“重新加载”生效</translation>
+    </message>
+    <message>
+        <location filename="../src/workspace/config_editor_controller.cpp" line="1184"/>
+        <source>Created backup profile %1</source>
+        <translation>已创建备份配置档 %1</translation>
+    </message>
+    <message>
+        <location filename="../src/workspace/config_editor_controller.cpp" line="1209"/>
+        <source>Activated configuration profile — click Reload to apply</source>
+        <translation>已切换当前生效的配置档 — 点击“重新加载”生效</translation>
+    </message>
+    <message>
+        <location filename="../src/workspace/config_editor_controller.cpp" line="1236"/>
+        <source>Deleted %1 — click Reload to apply</source>
+        <translation>已删除 %1 — 点击“重新加载”生效</translation>
+    </message>
+    <message>
+        <location filename="../src/workspace/config_editor_controller.cpp" line="1237"/>
         <source>Deleted %1</source>
         <translation>已删除 %1</translation>
     </message>

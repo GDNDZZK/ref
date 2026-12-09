@@ -342,7 +342,6 @@ void Workspace::applyBackendSwitch(refgui::client::Backend::Source source)
 	m_leaving.clear();
 	m_tileAttaching.clear();
 	m_unzooming.clear();
-	m_localMutationsInFlight = 0;
 	if(!m_failure.isEmpty())
 	{
 		m_failure.clear();

@@ -644,7 +644,7 @@ pub(crate) async fn save_config_file(
     cwd: String,
 ) -> Result<Value, ApiError> {
     let config_dir = require_config_dir(hub)?;
-    let profile = parse_profile_name(&file)?;
+    parse_profile_name(&file)?;
     require_object(&content)?;
 
     let _guard = hub.config_files_lock.lock().await;
@@ -655,9 +655,6 @@ pub(crate) async fn save_config_file(
         .map_err(|e| ApiError::from(format!("saving config failed: {e}")))?
         .map_err(ApiError::from)?;
 
-    if profile == ProfileName::Active {
-        crate::ops::reload_all(hub, Some(&cwd)).await?;
-    }
     build_info(hub, config_dir, file, cwd).await
 }
 
@@ -672,7 +669,7 @@ pub(crate) async fn create_config_file(
     let _guard = hub.config_files_lock.lock().await;
     let dir_for_write = config_dir.clone();
 
-    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+    let selected = tokio::task::spawn_blocking(move || -> Result<String, ApiError> {
         verify_regular_config_dir(&dir_for_write)?;
         let active_path = dir_for_write.join(ACTIVE_FILE);
         let active_meta = regular_metadata_opt(&active_path, ACTIVE_FILE)?;
@@ -713,19 +710,21 @@ pub(crate) async fn create_config_file(
             serde_json::to_string_pretty(&Value::Object(map)).expect("object serializes");
         new_text.push('\n');
 
-        if let Some(old_bytes) = existing_bytes {
+        if existing_bytes.is_some() {
             let next = next_backup_num(&dir_for_write)?;
-            let bak_path = dir_for_write.join(format!("{BAK_PREFIX}{next}{BAK_SUFFIX}"));
-            write_cow_json(&bak_path, &old_bytes)?;
+            let new_name = format!("{BAK_PREFIX}{next}{BAK_SUFFIX}");
+            let bak_path = dir_for_write.join(&new_name);
+            write_cow_json(&bak_path, new_text.as_bytes())?;
+            Ok(new_name)
+        } else {
+            write_cow_json(&active_path, new_text.as_bytes())?;
+            Ok(ACTIVE_FILE.to_string())
         }
-        write_cow_json(&active_path, new_text.as_bytes())?;
-        Ok(())
     })
     .await
     .map_err(|e| ApiError::from(format!("creating config failed: {e}")))??;
 
-    crate::ops::reload_all(hub, Some(&cwd)).await?;
-    build_info(hub, config_dir, ACTIVE_FILE.to_string(), cwd).await
+    build_info(hub, config_dir, selected, cwd).await
 }
 
 pub(crate) async fn select_config_file(
@@ -775,7 +774,6 @@ pub(crate) async fn select_config_file(
     .await
     .map_err(|e| ApiError::from(format!("selecting config failed: {e}")))??;
 
-    crate::ops::reload_all(hub, Some(&cwd)).await?;
     build_info(hub, config_dir, ACTIVE_FILE.to_string(), cwd).await
 }
 
@@ -818,7 +816,7 @@ pub(crate) async fn delete_config_file(
 
     let dir_for_del = config_dir.clone();
     let target_name = file.clone();
-    let reload_needed = tokio::task::spawn_blocking(move || -> Result<bool, ApiError> {
+    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
         let dir_exists = verify_regular_config_dir(&dir_for_del)?;
         match profile {
             ProfileName::Backup(_) => {
@@ -832,11 +830,11 @@ pub(crate) async fn delete_config_file(
                 regular_metadata_req(&bak_path, &target_name)?;
                 std::fs::remove_file(&bak_path)
                     .map_err(|e| ApiError::from(format!("Cannot remove {target_name}: {e}")))?;
-                Ok(false)
+                Ok(())
             }
             ProfileName::Active => {
                 if !dir_exists {
-                    return Ok(false);
+                    return Ok(());
                 }
                 let active_path = dir_for_del.join(ACTIVE_FILE);
                 let active_exists = regular_metadata_opt(&active_path, ACTIVE_FILE)?.is_some();
@@ -845,23 +843,17 @@ pub(crate) async fn delete_config_file(
                     write_cow_json(&active_path, &cand.bytes)?;
                     std::fs::remove_file(cand.path)
                         .map_err(|e| ApiError::from(format!("Cannot remove {}: {e}", cand.name)))?;
-                    Ok(true)
                 } else if active_exists {
                     std::fs::remove_file(&active_path)
                         .map_err(|e| ApiError::from(format!("Cannot remove {ACTIVE_FILE}: {e}")))?;
-                    Ok(true)
-                } else {
-                    Ok(false)
                 }
+                Ok(())
             }
         }
     })
     .await
     .map_err(|e| ApiError::from(format!("deleting config failed: {e}")))??;
 
-    if reload_needed {
-        crate::ops::reload_all(hub, Some(&cwd)).await?;
-    }
     build_info(hub, config_dir, ACTIVE_FILE.to_string(), cwd).await
 }
 

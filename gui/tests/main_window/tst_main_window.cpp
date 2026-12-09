@@ -806,6 +806,7 @@ private slots:
 	void mathBlockRendersFormulaAndTogglesSource();
 	void sidebarHistoryTouchpadActivatesScrollBarAndRefreshKeepsScrollPosition();
 	void delayedToolButtonsAndComposerEscPriorityWorkCleanly();
+	void customProviderModelBooleanSwitchesAndResetOperateByRealMouseClicks();
 	void cleanupTestCase();
 };
 
@@ -6125,6 +6126,181 @@ void TestMainWindow::mathBlockRendersFormulaAndTogglesSource()
 			         qPrintable(u"Unexpected QML warning: %1"_s.arg(msg)));
 		}
 	}
+}
+
+void TestMainWindow::customProviderModelBooleanSwitchesAndResetOperateByRealMouseClicks()
+{
+	MainFixture f;
+	f.stub.setConfigRawText(u"{\n  \"$name\": \"test\"\n}\n"_s);
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	const auto findByName = [](QQuickItem* root, const QString& name) {
+		return findItem(root, [&name](QQuickItem* item) { return item->objectName() == name; });
+	};
+	const auto centerOf = [](QQuickItem* item) -> QPoint {
+		return item->mapToScene(QPointF(item->width() / 2.0, item->height() / 2.0)).toPoint();
+	};
+	const auto scrollIntoView = [window](QQuickItem* scroller, QQuickItem* target) {
+		QQuickItem* contentItem = scroller->property("contentItem").value<QQuickItem*>();
+		QVERIFY(contentItem);
+		QTRY_VERIFY(scroller->property("contentHeight").toReal() + 1.0
+		            >= target->mapToItem(contentItem, QPointF(0.0, 0.0)).y() + target->height());
+		const QPointF inContent = target->mapToItem(contentItem, QPointF(0.0, 0.0));
+		const qreal viewH = scroller->height();
+		const qreal maxY = std::max(0.0, scroller->property("contentHeight").toReal() - viewH);
+		scroller->setProperty("contentY", std::clamp(inContent.y() - viewH / 2.0 + target->height() / 2.0, 0.0, maxY));
+		QCoreApplication::processEvents();
+		const QPointF targetCenter = target->mapToScene(QPointF(target->width() / 2.0, target->height() / 2.0));
+		const qreal scrollerTop = scroller->mapToScene(QPointF(0.0, 0.0)).y();
+		const qreal scrollerBottom = scrollerTop + viewH;
+		QVERIFY(targetCenter.y() > scrollerTop && targetCenter.y() < scrollerBottom);
+		QVERIFY(targetCenter.y() >= 0.0 && targetCenter.y() < window->height());
+	};
+
+	f.workspace->commands()->run(u"config"_s);
+	QQuickItem* configDialog = nullptr;
+	QTRY_VERIFY([&] {
+		configDialog = findByName(window->contentItem(), u"configDialog"_s);
+		return configDialog != nullptr && !f.workspace->configEditor()->isLoading();
+	}());
+	QQuickItem* panel = findByName(configDialog, u"configDialogPanel"_s);
+	QVERIFY(panel);
+	QTRY_VERIFY(panel->property("shown").toBool() && qFuzzyCompare(panel->scale(), 1.0));
+	QCOMPARE(f.workspace->configEditor()->valueAt({u"$name"_s}).toString(), u"test"_s);
+	QQuickItem* scroller = findByTypePrefix(configDialog, "QQuickFlickable");
+	QVERIFY(scroller);
+	const auto waitFormRow = [scroller](QQuickItem* control) {
+		QQuickItem* contentItem = scroller->property("contentItem").value<QQuickItem*>();
+		QVERIFY(contentItem);
+		QQuickItem* slot = control ? control->parentItem() : nullptr;
+		QQuickItem* formRow = slot ? slot->parentItem() : nullptr;
+		QVERIFY(formRow);
+		QTRY_VERIFY(formRow->isVisible() && formRow->height() > 0.0
+		            && scroller->property("contentHeight").toReal()
+		                   >= formRow->mapToItem(contentItem, QPointF(0.0, 0.0)).y() + formRow->height());
+	};
+
+	// Switch to Providers category and add custom provider "1".
+	QMetaObject::invokeMethod(configDialog, "selectCategory", Q_ARG(QVariant, u"providers"_s));
+	QCoreApplication::processEvents();
+	QQuickItem* provSection = findByName(configDialog, u"configProvidersSection"_s);
+	QVERIFY(provSection);
+
+	QQuickItem* toggleCustomBtn = findByName(provSection, u"toggleCustomProviderButton"_s);
+	QVERIFY(toggleCustomBtn);
+	scrollIntoView(scroller, toggleCustomBtn);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, centerOf(toggleCustomBtn));
+
+	QQuickItem* customIdField = findByName(provSection, u"customProviderIdField"_s);
+	QQuickItem* confirmCustomBtn = findByName(provSection, u"confirmCustomProviderButton"_s);
+	QVERIFY(customIdField && confirmCustomBtn);
+	QTRY_VERIFY(customIdField->isVisible() && confirmCustomBtn->isVisible());
+	scrollIntoView(scroller, customIdField);
+	auto* customIdInput = qobject_cast<QQuickItem*>(customIdField->property("inputItem").value<QObject*>());
+	QVERIFY(customIdInput);
+	customIdInput->forceActiveFocus();
+	QTRY_VERIFY(customIdInput->hasActiveFocus());
+	QTest::keyClick(window, Qt::Key_1);
+	QCOMPARE(customIdField->property("text").toString(), u"1"_s);
+	scrollIntoView(scroller, confirmCustomBtn);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, centerOf(confirmCustomBtn));
+	QTRY_VERIFY(f.workspace->configEditor()->contains({u"provider"_s, u"1"_s}));
+
+	// Add model "2" under custom provider "1".
+	QQuickItem* newModelField = nullptr;
+	QQuickItem* addModelBtn = nullptr;
+	QTRY_VERIFY([&] {
+		newModelField = findByName(provSection, u"newModelField_1"_s);
+		addModelBtn = findByName(provSection, u"addModelButton_1"_s);
+		return newModelField != nullptr && addModelBtn != nullptr && newModelField->isVisible() && addModelBtn->isVisible();
+	}());
+	scrollIntoView(scroller, newModelField);
+	auto* newModelInput = qobject_cast<QQuickItem*>(newModelField->property("inputItem").value<QObject*>());
+	QVERIFY(newModelInput);
+	newModelInput->forceActiveFocus();
+	QTRY_VERIFY(newModelInput->hasActiveFocus());
+	QTest::keyClick(window, Qt::Key_2);
+	QCOMPARE(newModelField->property("text").toString(), u"2"_s);
+	scrollIntoView(scroller, addModelBtn);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, centerOf(addModelBtn));
+	QTRY_VERIFY(f.workspace->configEditor()->contains({u"provider"_s, u"1"_s, u"models"_s, u"2"_s}));
+
+	// Exercise modelAttachmentSwitch_1_2 (false -> true -> false) and modelAttachmentRow_1_2_reset via real mouse clicks.
+	QQuickItem* attachSwitch = nullptr;
+	QQuickItem* attachReset = nullptr;
+	QTRY_VERIFY([&] {
+		attachSwitch = findByName(provSection, u"modelAttachmentSwitch_1_2"_s);
+		attachReset = findByName(provSection, u"modelAttachmentRow_1_2_reset"_s);
+		return attachSwitch != nullptr && attachReset != nullptr;
+	}());
+	waitFormRow(attachSwitch);
+	QVERIFY(!attachSwitch->property("checked").toBool());
+	QVERIFY(!attachReset->isVisible());
+	QVERIFY(!f.workspace->configEditor()->contains({u"provider"_s, u"1"_s, u"models"_s, u"2"_s, u"attachment"_s}));
+
+	scrollIntoView(scroller, attachSwitch);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, centerOf(attachSwitch));
+	QTRY_VERIFY(attachSwitch->property("checked").toBool());
+	QVERIFY(f.workspace->configEditor()->boolAt({u"provider"_s, u"1"_s, u"models"_s, u"2"_s, u"attachment"_s}, false));
+	QTRY_VERIFY(attachReset->isVisible());
+
+	scrollIntoView(scroller, attachSwitch);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, centerOf(attachSwitch));
+	QTRY_VERIFY(!attachSwitch->property("checked").toBool());
+	QVERIFY(f.workspace->configEditor()->contains({u"provider"_s, u"1"_s, u"models"_s, u"2"_s, u"attachment"_s}));
+	QVERIFY(!f.workspace->configEditor()->boolAt({u"provider"_s, u"1"_s, u"models"_s, u"2"_s, u"attachment"_s}, true));
+	QTRY_VERIFY(attachReset->isVisible());
+
+	scrollIntoView(scroller, attachReset);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, centerOf(attachReset));
+	QTRY_VERIFY(!f.workspace->configEditor()->contains({u"provider"_s, u"1"_s, u"models"_s, u"2"_s, u"attachment"_s}));
+	QTRY_VERIFY(!attachSwitch->property("checked").toBool());
+	QTRY_VERIFY(!attachReset->isVisible());
+
+	// Repeat full click cycle for modelReasoningSwitch_1_2 and modelReasoningRow_1_2_reset.
+	QQuickItem* reasonSwitch = findByName(provSection, u"modelReasoningSwitch_1_2"_s);
+	QQuickItem* reasonReset = findByName(provSection, u"modelReasoningRow_1_2_reset"_s);
+	QVERIFY(reasonSwitch && reasonReset);
+	waitFormRow(reasonSwitch);
+	QVERIFY(!reasonSwitch->property("checked").toBool());
+	QVERIFY(!reasonReset->isVisible());
+	QVERIFY(!f.workspace->configEditor()->contains({u"provider"_s, u"1"_s, u"models"_s, u"2"_s, u"reasoning"_s}));
+
+	scrollIntoView(scroller, reasonSwitch);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, centerOf(reasonSwitch));
+	QTRY_VERIFY(reasonSwitch->property("checked").toBool());
+	QVERIFY(f.workspace->configEditor()->boolAt({u"provider"_s, u"1"_s, u"models"_s, u"2"_s, u"reasoning"_s}, false));
+	QTRY_VERIFY(reasonReset->isVisible());
+
+	scrollIntoView(scroller, reasonSwitch);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, centerOf(reasonSwitch));
+	QTRY_VERIFY(!reasonSwitch->property("checked").toBool());
+	QVERIFY(f.workspace->configEditor()->contains({u"provider"_s, u"1"_s, u"models"_s, u"2"_s, u"reasoning"_s}));
+	QVERIFY(!f.workspace->configEditor()->boolAt({u"provider"_s, u"1"_s, u"models"_s, u"2"_s, u"reasoning"_s}, true));
+	QTRY_VERIFY(reasonReset->isVisible());
+
+	scrollIntoView(scroller, reasonReset);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, centerOf(reasonReset));
+	QTRY_VERIFY(!f.workspace->configEditor()->contains({u"provider"_s, u"1"_s, u"models"_s, u"2"_s, u"reasoning"_s}));
+	QTRY_VERIFY(!reasonSwitch->property("checked").toBool());
+	QTRY_VERIFY(!reasonReset->isVisible());
+
+	QVERIFY2(warningSpy.isEmpty(), "Custom provider model switch and reset clicks emitted QML warnings");
 }
 
 QTEST_MAIN(TestMainWindow)

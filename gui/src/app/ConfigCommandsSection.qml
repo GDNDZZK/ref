@@ -14,8 +14,8 @@ Column {
 	property int cardsRevision: 0
 
 	readonly property bool hasValidationError: {
-		void cardsRevision
-		void commandKeys
+		if (cardsRevision < 0 || commandKeys.length < 0)
+			return false
 		if (newCommandField.hasError)
 			return true
 		for (let i = 0; i < cmdRepeater.count; ++i) {
@@ -26,8 +26,8 @@ Column {
 		return false
 	}
 	readonly property bool hasPendingChanges: {
-		void cardsRevision
-		void commandKeys
+		if (cardsRevision < 0 || commandKeys.length < 0)
+			return false
 		if (newCommandField.text.trim() !== "" || instructionsEditor.hasUncommittedEdit || skillsEditor.hasUncommittedEdit)
 			return true
 		for (let i = 0; i < cmdRepeater.count; ++i) {
@@ -306,7 +306,8 @@ Column {
 					textFormat: Text.PlainText
 					anchors { left: cmdTitle.right; leftMargin: 10; right: parent.right; rightMargin: 8; verticalCenter: parent.verticalCenter }
 					text: {
-						void section.editor.revision
+						if (section.editor.revision < 0)
+							return ""
 						const d = section.editor.valueAt(["command", cmdCard.cmdName, "description"])
 						return typeof d === "string" ? d : ""
 					}
@@ -374,7 +375,7 @@ Column {
 				label: qsTr("Description")
 				badge: "description"
 				showDivider: true
-				showReset: { void section.editor.revision; return section.editor.contains(["command", cmdCard.cmdName, "description"]) }
+				showReset: section.editor.revision >= 0 && section.editor.contains(["command", cmdCard.cmdName, "description"])
 				onResetClicked: {
 					section.forceActiveFocus()
 					section.editor.removeAt(["command", cmdCard.cmdName, "description"], false)
@@ -499,7 +500,7 @@ Column {
 		description: qsTr("Paths or globs (relative, ~/…, or absolute) appended to the system prompt.")
 		stacked: true
 		showDivider: true
-		showReset: { void section.editor.revision; return section.editor.contains(["instructions"]) }
+		showReset: section.editor.revision >= 0 && section.editor.contains(["instructions"])
 		onResetClicked: {
 			section.forceActiveFocus()
 			section.editor.removeAt(["instructions"])
@@ -522,7 +523,7 @@ Column {
 		badge: "skills"
 		description: qsTr("Directories containing SKILL.md files offered to the model.")
 		stacked: true
-		showReset: { void section.editor.revision; return section.editor.contains(["skills"]) }
+		showReset: section.editor.revision >= 0 && section.editor.contains(["skills"])
 		onResetClicked: {
 			section.forceActiveFocus()
 			section.editor.removeAt(["skills"])

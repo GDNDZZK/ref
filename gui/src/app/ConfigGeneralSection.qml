@@ -40,8 +40,7 @@ Column {
 	}
 
 	function boolAt(path, fallback) {
-		const v = editor.valueAt(path)
-		return typeof v === "boolean" ? v : fallback
+		return editor.boolAt(path, fallback)
 	}
 
 	function listAt(path) {
@@ -192,7 +191,7 @@ Column {
 		badge: "$name"
 		description: qsTr("Friendly name shown in the profile switcher; ignored by the runtime.")
 		showDivider: true
-		showReset: { void section.editor.revision; return section.editor.contains(["$name"]) }
+		showReset: section.editor.revision >= 0 && section.editor.contains(["$name"])
 		onResetClicked: section.resetPath(["$name"])
 
 		DialogField {
@@ -215,7 +214,7 @@ Column {
 		badge: "model"
 		description: qsTr("Model for agents that do not specify one (provider/model).")
 		showDivider: true
-		showReset: { void section.editor.revision; return section.editor.contains(["model"]) }
+		showReset: section.editor.revision >= 0 && section.editor.contains(["model"])
 		onResetClicked: section.resetPath(["model"])
 
 		SelectField {
@@ -235,7 +234,7 @@ Column {
 		badge: "small_model"
 		description: qsTr("Lightweight model used to generate session titles.")
 		showDivider: true
-		showReset: { void section.editor.revision; return section.editor.contains(["small_model"]) }
+		showReset: section.editor.revision >= 0 && section.editor.contains(["small_model"])
 		onResetClicked: section.resetPath(["small_model"])
 
 		SelectField {
@@ -256,7 +255,7 @@ Column {
 		badge: "small_model#variant"
 		description: qsTr("Optional thinking effort / variant for title generation.")
 		showDivider: true
-		showReset: { void section.editor.revision; return section.splitModelRef(section.strAt(["small_model"])).variant !== "" }
+		showReset: section.editor.revision >= 0 && section.splitModelRef(section.strAt(["small_model"])).variant !== ""
 		onResetClicked: section.setSmallModelVariant("")
 
 		SelectField {
@@ -277,7 +276,7 @@ Column {
 		badge: "default_agent"
 		description: qsTr("Agent selected when starting a new session.")
 		showDivider: true
-		showReset: { void section.editor.revision; return section.editor.contains(["default_agent"]) }
+		showReset: section.editor.revision >= 0 && section.editor.contains(["default_agent"])
 		onResetClicked: section.resetPath(["default_agent"])
 
 		SelectField {
@@ -308,13 +307,13 @@ Column {
 		description: qsTr("Automatically summarize older turns when context reaches the threshold.")
 		controlWidth: 0
 		showDivider: true
-		showReset: { void section.editor.revision; return section.editor.contains(["compaction", "auto"]) }
+		showReset: section.editor.revision >= 0 && section.editor.contains(["compaction", "auto"])
 		onResetClicked: section.resetPath(["compaction", "auto"])
 
 		Switch {
 			objectName: "compactionAutoSwitch"
 			accessibleName: qsTr("Automatic compaction")
-			checked: { void section.editor.revision; return section.boolAt(["compaction", "auto"], true) }
+			checked: section.editor.revision >= 0 && section.editor.boolAt(["compaction", "auto"], true)
 			onToggled: val => section.mutate(() => section.editor.setValueAt(["compaction", "auto"], val))
 		}
 	}
@@ -325,7 +324,7 @@ Column {
 		description: qsTr("Fraction (≤ 1, default 0.6) or token count (> 1) advised to the model.")
 		controlWidth: 200
 		showDivider: true
-		showReset: { void section.editor.revision; return section.editor.contains(["compaction", "recommend"]) }
+		showReset: section.editor.revision >= 0 && section.editor.contains(["compaction", "recommend"])
 		onResetClicked: { section.resetPath(["compaction", "recommend"]); compactionRecommendField.resetState() }
 
 		NumberField {
@@ -347,7 +346,7 @@ Column {
 		description: qsTr("Fraction (≤ 1, default 0.9) or token count (> 1) that triggers compaction.")
 		controlWidth: 200
 		showDivider: true
-		showReset: { void section.editor.revision; return section.editor.contains(["compaction", "threshold"]) }
+		showReset: section.editor.revision >= 0 && section.editor.contains(["compaction", "threshold"])
 		onResetClicked: { section.resetPath(["compaction", "threshold"]); compactionThresholdField.resetState() }
 
 		NumberField {
@@ -379,7 +378,7 @@ Column {
 		description: qsTr("Cap in seconds for exponential backoff when retrying failed LLM requests.")
 		controlWidth: 200
 		showDivider: true
-		showReset: { void section.editor.revision; return section.editor.contains(["retry", "max_delay"]) }
+		showReset: section.editor.revision >= 0 && section.editor.contains(["retry", "max_delay"])
 		onResetClicked: { section.resetPath(["retry", "max_delay"]); retryMaxDelayField.resetState() }
 
 		NumberField {
@@ -400,13 +399,13 @@ Column {
 		description: qsTr("Honor Retry-After and rate-limit reset headers from upstream responses (highest precedence).")
 		controlWidth: 0
 		showDivider: true
-		showReset: { void section.editor.revision; return section.editor.contains(["retry", "respect_headers"]) }
+		showReset: section.editor.revision >= 0 && section.editor.contains(["retry", "respect_headers"])
 		onResetClicked: section.resetPath(["retry", "respect_headers"])
 
 		Switch {
 			objectName: "retryRespectHeadersSwitch"
 			accessibleName: qsTr("Respect retry response headers")
-			checked: { void section.editor.revision; return section.boolAt(["retry", "respect_headers"], true) }
+			checked: section.editor.revision >= 0 && section.editor.boolAt(["retry", "respect_headers"], true)
 			onToggled: val => section.mutate(() => section.editor.setValueAt(["retry", "respect_headers"], val))
 		}
 	}
@@ -417,13 +416,13 @@ Column {
 		description: qsTr("Honor structured retry_after and retryDelay fields in JSON or SSE error payloads.")
 		controlWidth: 0
 		showDivider: true
-		showReset: { void section.editor.revision; return section.editor.contains(["retry", "respect_body_fields"]) }
+		showReset: section.editor.revision >= 0 && section.editor.contains(["retry", "respect_body_fields"])
 		onResetClicked: section.resetPath(["retry", "respect_body_fields"])
 
 		Switch {
 			objectName: "retryRespectBodyFieldsSwitch"
 			accessibleName: qsTr("Respect retry body fields")
-			checked: { void section.editor.revision; return section.boolAt(["retry", "respect_body_fields"], true) }
+			checked: section.editor.revision >= 0 && section.editor.boolAt(["retry", "respect_body_fields"], true)
 			onToggled: val => section.mutate(() => section.editor.setValueAt(["retry", "respect_body_fields"], val))
 		}
 	}
@@ -434,13 +433,13 @@ Column {
 		description: qsTr("Extract retry wait durations from free-form error messages when no higher-precedence hint is present.")
 		controlWidth: 0
 		showDivider: true
-		showReset: { void section.editor.revision; return section.editor.contains(["retry", "parse_error_text"]) }
+		showReset: section.editor.revision >= 0 && section.editor.contains(["retry", "parse_error_text"])
 		onResetClicked: section.resetPath(["retry", "parse_error_text"])
 
 		Switch {
 			objectName: "retryParseErrorTextSwitch"
 			accessibleName: qsTr("Parse retry hints from error text")
-			checked: { void section.editor.revision; return section.boolAt(["retry", "parse_error_text"], true) }
+			checked: section.editor.revision >= 0 && section.editor.boolAt(["retry", "parse_error_text"], true)
 			onToggled: val => section.mutate(() => section.editor.setValueAt(["retry", "parse_error_text"], val))
 		}
 	}
@@ -451,12 +450,12 @@ Column {
 		description: qsTr("Downscale and recompress read, fetched, and pasted images for models.")
 		controlWidth: 0
 		showDivider: true
-		showReset: { void section.editor.revision; return section.editor.contains(["images", "auto_resize"]) }
+		showReset: section.editor.revision >= 0 && section.editor.contains(["images", "auto_resize"])
 		onResetClicked: section.resetPath(["images", "auto_resize"])
 
 		Switch {
 			accessibleName: qsTr("Auto-resize images")
-			checked: { void section.editor.revision; return section.boolAt(["images", "auto_resize"], true) }
+			checked: section.editor.revision >= 0 && section.editor.boolAt(["images", "auto_resize"], true)
 			onToggled: val => section.mutate(() => section.editor.setValueAt(["images", "auto_resize"], val))
 		}
 	}
@@ -467,12 +466,12 @@ Column {
 		description: qsTr("Initial sidebar visibility in TUI sessions.")
 		controlWidth: 0
 		showDivider: true
-		showReset: { void section.editor.revision; return section.editor.contains(["tui", "sidebar"]) }
+		showReset: section.editor.revision >= 0 && section.editor.contains(["tui", "sidebar"])
 		onResetClicked: section.resetPath(["tui", "sidebar"])
 
 		Switch {
 			accessibleName: qsTr("Show sidebar by default")
-			checked: { void section.editor.revision; return section.boolAt(["tui", "sidebar"], true) }
+			checked: section.editor.revision >= 0 && section.editor.boolAt(["tui", "sidebar"], true)
 			onToggled: val => section.mutate(() => section.editor.setValueAt(["tui", "sidebar"], val))
 		}
 	}
@@ -483,12 +482,12 @@ Column {
 		description: qsTr("Expand reasoning blocks initially in new sessions.")
 		controlWidth: 0
 		showDivider: true
-		showReset: { void section.editor.revision; return section.editor.contains(["tui", "thinking"]) }
+		showReset: section.editor.revision >= 0 && section.editor.contains(["tui", "thinking"])
 		onResetClicked: section.resetPath(["tui", "thinking"])
 
 		Switch {
 			accessibleName: qsTr("Expand thinking by default")
-			checked: { void section.editor.revision; return section.boolAt(["tui", "thinking"], false) }
+			checked: section.editor.revision >= 0 && section.editor.boolAt(["tui", "thinking"], false)
 			onToggled: val => section.mutate(() => section.editor.setValueAt(["tui", "thinking"], val))
 		}
 	}
@@ -499,12 +498,12 @@ Column {
 		description: qsTr("Expand tool call inputs and outputs initially in new sessions.")
 		controlWidth: 0
 		showDivider: true
-		showReset: { void section.editor.revision; return section.editor.contains(["tui", "details"]) }
+		showReset: section.editor.revision >= 0 && section.editor.contains(["tui", "details"])
 		onResetClicked: section.resetPath(["tui", "details"])
 
 		Switch {
 			accessibleName: qsTr("Expand tool details by default")
-			checked: { void section.editor.revision; return section.boolAt(["tui", "details"], false) }
+			checked: section.editor.revision >= 0 && section.editor.boolAt(["tui", "details"], false)
 			onToggled: val => section.mutate(() => section.editor.setValueAt(["tui", "details"], val))
 		}
 	}
@@ -525,7 +524,7 @@ Column {
 		description: qsTr("When non-empty, only these provider IDs are loaded.")
 		stacked: true
 		showDivider: true
-		showReset: { void section.editor.revision; return section.editor.contains(["enabled_providers"]) }
+		showReset: section.editor.revision >= 0 && section.editor.contains(["enabled_providers"])
 		onResetClicked: { section.resetPath(["enabled_providers"]); enabledProvidersEditor.resetState() }
 
 		StringListEditor {
@@ -544,7 +543,7 @@ Column {
 		badge: "disabled_providers"
 		description: qsTr("Provider IDs listed here are skipped even if configured or in environment.")
 		stacked: true
-		showReset: { void section.editor.revision; return section.editor.contains(["disabled_providers"]) }
+		showReset: section.editor.revision >= 0 && section.editor.contains(["disabled_providers"])
 		onResetClicked: { section.resetPath(["disabled_providers"]); disabledProvidersEditor.resetState() }
 
 		StringListEditor {

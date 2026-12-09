@@ -68,12 +68,19 @@ private:
 			parseErr = parsedPatcher.error().message;
 		}
 
+		const auto labelOf = [](const QString& text) -> QString {
+			if(const auto p = workspace::ConfigJsonPatcher::parseJsonc(text))
+			{
+				return p->root().value(u"$name"_s).toString();
+			}
+			return {};
+		};
 		QJsonArray files;
 		files.append(QJsonObject{
 			{u"file"_s, u"ref.json"_s},
 			{u"active"_s, true},
 			{u"exists"_s, m_activeExists},
-			{u"label"_s, u"Work"_s},
+			{u"label"_s, m_activeExists ? labelOf(m_activeRaw) : QString()},
 			{u"summary"_s, u"1 provider · anthropic/claude-sonnet-4"_s},
 			{u"modified_at"_s, 1760000060000LL},
 			{u"size"_s, m_activeRaw.size()},
@@ -84,7 +91,7 @@ private:
 				{u"file"_s, u"ref.json.1.bak"_s},
 				{u"active"_s, false},
 				{u"exists"_s, true},
-				{u"label"_s, u"Experiment"_s},
+				{u"label"_s, labelOf(m_backupRaw)},
 				{u"summary"_s, u"openai/gpt-5"_s},
 				{u"modified_at"_s, 1760000000000LL},
 				{u"size"_s, m_backupRaw.size()},
@@ -134,6 +141,11 @@ private:
 		else if(op == u"get_config_files"_s)
 		{
 			const QString file = request.value(u"file"_s).toString(u"ref.json"_s);
+			if(file != u"ref.json"_s && !(file == u"ref.json.1.bak"_s && m_hasBackup))
+			{
+				m_fake.fail(request, u"Configuration file not found"_s, u"not_found"_s);
+				return;
+			}
 			m_fake.respond(request, buildFilesResponse(file));
 		}
 		else if(op == u"save_config_file"_s)
@@ -153,8 +165,6 @@ private:
 		}
 		else if(op == u"create_config_file"_s)
 		{
-			m_backupRaw = m_activeRaw;
-			m_hasBackup = true;
 			const bool cloneCurrent = request.value(u"clone_current"_s).toBool();
 			const QString label = request.value(u"label"_s).toString();
 			QJsonObject obj;
@@ -169,8 +179,21 @@ private:
 			{
 				obj.insert(u"$name"_s, label);
 			}
-			m_activeRaw = QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Indented));
-			m_fake.respond(request, buildFilesResponse(u"ref.json"_s));
+			const QString createdRaw = QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Indented));
+			QString selected;
+			if(m_activeExists)
+			{
+				m_backupRaw = createdRaw;
+				m_hasBackup = true;
+				selected = u"ref.json.1.bak"_s;
+			}
+			else
+			{
+				m_activeRaw = createdRaw;
+				m_activeExists = true;
+				selected = u"ref.json"_s;
+			}
+			m_fake.respond(request, buildFilesResponse(selected));
 		}
 		else if(op == u"select_config_file"_s)
 		{
@@ -180,7 +203,20 @@ private:
 		else if(op == u"delete_config_file"_s)
 		{
 			const QString file = request.value(u"file"_s).toString();
-			if(file == u"ref.json.1.bak"_s)
+			if(file == u"ref.json"_s)
+			{
+				if(m_hasBackup)
+				{
+					m_activeRaw = m_backupRaw;
+					m_hasBackup = false;
+				}
+				else
+				{
+					m_activeRaw = u"{}\n"_s;
+					m_activeExists = false;
+				}
+			}
+			else if(file == u"ref.json.1.bak"_s)
 			{
 				m_hasBackup = false;
 			}
@@ -250,11 +286,18 @@ private slots:
 		         u"{env:ANTHROPIC_API_KEY}"_s);
 		QCOMPARE(f.editor.valueAt({u"provider"_s, u"anthropic"_s, u"options"_s, u"extraBody"_s, u"custom"_s}).toInt(), 42);
 		QCOMPARE(f.editor.valueAt({u"unknownFutureKey"_s, u"keep"_s}).toBool(), true);
+		QCOMPARE(f.editor.boolAt({u"unknownFutureKey"_s, u"keep"_s}, false), true);
+		QCOMPARE(f.editor.boolAt({u"compaction"_s, u"auto"_s}, true), false);
+		QCOMPARE(f.editor.boolAt({u"model"_s}, false), false);
+		QCOMPARE(f.editor.boolAt({u"model"_s}, true), true);
+		QCOMPARE(f.editor.boolAt({u"provider"_s, u"anthropic"_s, u"options"_s, u"extraBody"_s, u"custom"_s}, true), true);
 
 		// Discard restores clean baseline.
 		f.editor.discard();
 		QVERIFY(!f.editor.isDirty());
 		QVERIFY(!f.editor.contains({u"compaction"_s, u"auto"_s}));
+		QCOMPARE(f.editor.boolAt({u"compaction"_s, u"auto"_s}, true), true);
+		QCOMPARE(f.editor.boolAt({u"compaction"_s, u"auto"_s}, false), false);
 	}
 
 	void modeSwitchingValidatesJsoncAndBlocksBrokenSyntax()
@@ -291,6 +334,7 @@ private slots:
 		QTRY_VERIFY(!f.editor.isLoading());
 
 		QSignalSpy savedSpy(&f.editor, &workspace::ConfigEditorController::saved);
+		QSignalSpy toastSpy(&f.editor, &workspace::ConfigEditorController::toastRequested);
 		f.editor.setStringAt({u"default_agent"_s}, u"plan"_s);
 		QVERIFY(f.editor.isDirty());
 
@@ -298,27 +342,67 @@ private slots:
 		QTRY_COMPARE(savedSpy.count(), 1);
 		QVERIFY(!f.editor.isDirty());
 		QVERIFY(f.stub.m_activeRaw.contains(u"\"default_agent\": \"plan\""_s));
+		QCOMPARE(toastSpy.last().at(1).toString(), u"Saved ref.json — click Reload to apply"_s);
 
-		// Load backup without activating.
+		// Load backup without activating and save a backup edit.
 		f.editor.loadFile(u"ref.json.1.bak"_s);
 		QTRY_COMPARE(f.editor.selectedFile(), u"ref.json.1.bak"_s);
 		QVERIFY(!f.editor.isSelectedFileActive());
 		QCOMPARE(f.editor.valueAt({u"model"_s}).toString(), u"openai/gpt-5"_s);
+		f.editor.setStringAt({u"default_agent"_s}, u"build"_s);
+		f.editor.save();
+		QTRY_COMPARE(savedSpy.count(), 2);
+		QCOMPARE(toastSpy.last().at(1).toString(), u"Saved backup profile ref.json.1.bak"_s);
 
-		// Activate backup -> swaps into ref.json.
+		// Activate backup -> swaps into ref.json without triggering reload_config.
+		toastSpy.clear();
 		f.editor.activateProfile(u"ref.json.1.bak"_s);
 		QTRY_COMPARE(f.editor.selectedFile(), u"ref.json"_s);
 		QVERIFY(f.editor.isSelectedFileActive());
 		QCOMPARE(f.editor.valueAt({u"model"_s}).toString(), u"openai/gpt-5"_s);
+		QTRY_COMPARE(toastSpy.count(), 1);
+		QCOMPARE(toastSpy.last().at(1).toString(), u"Activated configuration profile — click Reload to apply"_s);
 
-		// Create new profile cloning current.
+		// Create new profile when ref.json exists -> creates a .bak profile without overwriting ref.json.
+		const QString activeBeforeCreate = f.stub.m_activeRaw;
+		toastSpy.clear();
 		f.editor.createProfile(u"Fresh Clone"_s, true);
-		QTRY_COMPARE(f.editor.valueAt({u"$name"_s}).toString(), u"Fresh Clone"_s);
+		QTRY_COMPARE(f.editor.selectedFile(), u"ref.json.1.bak"_s);
+		QVERIFY(!f.editor.isSelectedFileActive());
+		QCOMPARE(f.editor.valueAt({u"$name"_s}).toString(), u"Fresh Clone"_s);
 		QCOMPARE(f.editor.valueAt({u"model"_s}).toString(), u"openai/gpt-5"_s);
+		QCOMPARE(f.stub.m_activeRaw, activeBeforeCreate);
+		QTRY_COMPARE(toastSpy.count(), 1);
+		QCOMPARE(toastSpy.last().at(1).toString(), u"Created backup profile ref.json.1.bak"_s);
 
 		// Delete backup profile.
+		toastSpy.clear();
 		f.editor.deleteProfile(u"ref.json.1.bak"_s);
 		QTRY_COMPARE(f.editor.files().size(), 1);
+		QTRY_COMPARE(toastSpy.count(), 1);
+		QCOMPARE(toastSpy.last().at(1).toString(), u"Deleted ref.json.1.bak"_s);
+
+		// Delete active ref.json when no backup remains, then create a new profile -> creates ref.json directly.
+		toastSpy.clear();
+		f.editor.deleteProfile(u"ref.json"_s);
+		QTRY_VERIFY(!f.editor.selectedFileExists());
+		QTRY_COMPARE(toastSpy.count(), 1);
+		QCOMPARE(toastSpy.last().at(1).toString(), u"Deleted ref.json — click Reload to apply"_s);
+
+		toastSpy.clear();
+		f.editor.createProfile(u"Bootstrap"_s, false);
+		QTRY_VERIFY(f.editor.selectedFileExists());
+		QCOMPARE(f.editor.selectedFile(), u"ref.json"_s);
+		QVERIFY(f.editor.isSelectedFileActive());
+		QCOMPARE(f.editor.valueAt({u"$name"_s}).toString(), u"Bootstrap"_s);
+		QTRY_COMPARE(toastSpy.count(), 1);
+		QCOMPARE(toastSpy.last().at(1).toString(), u"Created ref.json — click Reload to apply"_s);
+
+		// None of save/create/activate/delete auto-reload live runtime configuration.
+		for(const QJsonObject& req : std::as_const(f.stub.m_requests))
+		{
+			QVERIFY(req.value(u"op"_s).toString() != u"reload_config"_s);
+		}
 	}
 
 	void brokenDiskFileOpensDirectlyInJsonMode()
@@ -467,6 +551,30 @@ private slots:
 		QCOMPARE(countConfigFilesOps(), filesOpsBeforeSwitch + 1);
 		QCOMPARE(f.editor.selectedFile(), u"ref.json.1.bak"_s);
 		QCOMPARE(f.editor.valueAt({u"model"_s}).toString(), u"openai/gpt-5"_s);
+	}
+
+	void reloadFromDiskFallsBackToActiveWhenSelectedBackupDeletedExternally()
+	{
+		EditorFixture f;
+		QTRY_VERIFY(f.connection.isConnected());
+		f.editor.open(u"/work"_s);
+		QTRY_VERIFY(!f.editor.isLoading());
+
+		f.editor.loadFile(u"ref.json.1.bak"_s);
+		QTRY_COMPARE(f.editor.selectedFile(), u"ref.json.1.bak"_s);
+		QVERIFY(!f.editor.isSelectedFileActive());
+
+		// Simulate external deletion of the selected .bak file before clicking Reload.
+		f.stub.m_hasBackup = false;
+		QSignalSpy toastSpy(&f.editor, &workspace::ConfigEditorController::toastRequested);
+		f.editor.reloadFromDisk();
+		QTRY_VERIFY(!f.editor.isLoading());
+		QVERIFY(f.editor.errorText().isEmpty());
+		QCOMPARE(f.editor.selectedFile(), u"ref.json"_s);
+		QVERIFY(f.editor.isSelectedFileActive());
+		QCOMPARE(f.editor.valueAt({u"model"_s}).toString(), u"anthropic/claude-sonnet-4"_s);
+		QCOMPARE(toastSpy.count(), 1);
+		QCOMPARE(toastSpy.last().at(1).toString(), u"Configuration reloaded"_s);
 	}
 
 	void variantOptionsMergesEditedAndBackendVariantsAndFallsBackToTopLevelModel()

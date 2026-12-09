@@ -137,9 +137,13 @@ async fn config_profiles_crud_raw_jsonc_overrides_and_broadcast() {
         vec![proj_override.to_string_lossy().into_owned()]
     );
 
-    // 2. SaveConfigFile preserves JSONC comments and does NOT expand {env:...} or {file:...}.
+    let s = session(&hub, &work, "cfg-sess", BUILD).await;
+    assert_eq!(s.info().model, ModelRef::default());
+
+    // 2. SaveConfigFile preserves JSONC comments and does NOT expand {env:...} or {file:...},
+    // and never broadcasts ConfigChanged or hot-reloads running sessions.
     let raw_with_comments = format!(
-        "// active profile\n{{\n  \"$name\": \"Primary\",\n  \"model\": \"p/m1\",\n  \"provider\": {{\n    \"p\": {{\n      \"api\": \"chat\",\n      \"options\": {{ \"baseURL\": \"{}\", \"apiKey\": \"{{env:PATH}}\", \"extra\": \"{{file:nonexistent.txt}}\" }},\n      \"models\": {{ \"m1\": {{ \"name\": \"M1\" }} }},\n    }},\n  }},\n}}\n",
+        "// active profile\n{{\n  \"$name\": \"Primary\",\n  \"model\": \"p/m1\",\n  \"provider\": {{\n    \"p\": {{\n      \"api\": \"chat\",\n      \"options\": {{ \"baseURL\": \"{}\", \"apiKey\": \"{{env:PATH}}\", \"extra\": \"{{file:nonexistent.txt}}\" }},\n      \"models\": {{ \"m1\": {{ \"name\": \"M1\" }}, \"m2\": {{ \"name\": \"M2\" }} }},\n    }},\n  }},\n}}\n",
         m.url
     );
     let _ = conn.out.drain();
@@ -170,11 +174,17 @@ async fn config_profiles_crud_raw_jsonc_overrides_and_broadcast() {
     );
     assert_eq!(saved.env_status.get("PATH"), Some(&true));
     assert!(
-        conn.out
+        !conn
+            .out
             .drain()
             .iter()
             .any(|f| matches!(f, ServerFrame::ConfigChanged { .. })),
-        "saving ref.json broadcasts ConfigChanged"
+        "saving ref.json must not broadcast ConfigChanged"
+    );
+    assert_eq!(
+        s.info().model,
+        ModelRef::default(),
+        "saving ref.json must not hot-reload running sessions"
     );
 
     // Invalid JSONC and non-object JSON are rejected without touching ref.json.
@@ -197,7 +207,20 @@ async fn config_profiles_crud_raw_jsonc_overrides_and_broadcast() {
         raw_with_comments
     );
 
-    // 3. CreateConfigFile backs up ref.json -> ref.json.1.bak and writes new active ref.json.
+    // Explicit ReloadConfig reloads the config, broadcasts ConfigChanged, and updates running sessions.
+    let _ = conn.out.drain();
+    let _ = call(&hub, &conn, Request::ReloadConfig { cwd: None }).await;
+    assert!(
+        conn.out
+            .drain()
+            .iter()
+            .any(|f| matches!(f, ServerFrame::ConfigChanged { .. })),
+        "explicit ReloadConfig broadcasts ConfigChanged"
+    );
+    assert_eq!(s.info().model.key(), "p/m1");
+
+    // 3. CreateConfigFile when ref.json exists keeps ref.json untouched and creates ref.json.1.bak.
+    let _ = conn.out.drain();
     let created: ConfigFilesInfo = serde_json::from_value(
         call(
             &hub,
@@ -212,13 +235,29 @@ async fn config_profiles_crud_raw_jsonc_overrides_and_broadcast() {
         .await,
     )
     .unwrap();
+    assert_eq!(created.selected_file, "ref.json.1.bak");
     assert_eq!(created.files.len(), 2);
     assert_eq!(created.files[0].file, "ref.json");
-    assert_eq!(created.files[0].label.as_deref(), Some("Secondary"));
+    assert_eq!(created.files[0].label.as_deref(), Some("Primary"));
     assert_eq!(created.files[1].file, "ref.json.1.bak");
-    assert_eq!(created.files[1].label.as_deref(), Some("Primary"));
+    assert_eq!(created.files[1].label.as_deref(), Some("Secondary"));
+    assert_eq!(created.parsed["$name"], "Secondary");
+    assert_eq!(created.parsed["model"], "p/m1");
+    assert_eq!(
+        std::fs::read_to_string(cfg_dir.join("ref.json")).unwrap(),
+        raw_with_comments
+    );
+    assert!(
+        !conn
+            .out
+            .drain()
+            .iter()
+            .any(|f| matches!(f, ServerFrame::ConfigChanged { .. })),
+        "creating a config profile must not broadcast ConfigChanged"
+    );
+    assert_eq!(s.info().model.key(), "p/m1");
 
-    // Reading missing backup returns ERR_NOT_FOUND; existing backup returns its raw content.
+    // Reading missing backup returns ERR_NOT_FOUND; existing backup returns its content.
     let not_found = ref_server::api::handle(
         &hub,
         &conn,
@@ -244,9 +283,98 @@ async fn config_profiles_crud_raw_jsonc_overrides_and_broadcast() {
     )
     .unwrap();
     assert_eq!(bak_view.selected_file, "ref.json.1.bak");
-    assert_eq!(bak_view.raw_text, raw_with_comments);
+    assert_eq!(bak_view.parsed["$name"], "Secondary");
+    assert_eq!(bak_view.parsed["model"], "p/m1");
 
-    // 4. SelectConfigFile swaps ref.json.1.bak into ref.json and backs up Secondary -> ref.json.2.bak.
+    // Edit Secondary (ref.json.1.bak) to use p/m2 so ReloadConfig after SelectConfigFile is observable.
+    let mut secondary_doc = bak_view.parsed.clone();
+    secondary_doc["model"] = json!("p/m2");
+    let _ = conn.out.drain();
+    let saved_bak: ConfigFilesInfo = serde_json::from_value(
+        call(
+            &hub,
+            &conn,
+            Request::SaveConfigFile {
+                file: "ref.json.1.bak".into(),
+                content: format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&secondary_doc).unwrap()
+                ),
+                cwd: None,
+            },
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(saved_bak.selected_file, "ref.json.1.bak");
+    assert_eq!(saved_bak.parsed["model"], "p/m2");
+    assert!(
+        !conn
+            .out
+            .drain()
+            .iter()
+            .any(|f| matches!(f, ServerFrame::ConfigChanged { .. })),
+        "saving backup profile must not broadcast ConfigChanged"
+    );
+    assert_eq!(s.info().model.key(), "p/m1");
+
+    // Creating a non-cloned backup when ref.json exists creates ref.json.2.bak without touching ref.json;
+    // deleting that backup leaves ref.json and running sessions untouched.
+    let _ = conn.out.drain();
+    let blank_bak: ConfigFilesInfo = serde_json::from_value(
+        call(
+            &hub,
+            &conn,
+            Request::CreateConfigFile {
+                label: Some("Blank".into()),
+                clone_current: false,
+                content: None,
+                cwd: None,
+            },
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(blank_bak.selected_file, "ref.json.2.bak");
+    assert_eq!(blank_bak.parsed, json!({ "$name": "Blank" }));
+    assert_eq!(
+        std::fs::read_to_string(cfg_dir.join("ref.json")).unwrap(),
+        raw_with_comments
+    );
+    assert!(
+        !conn
+            .out
+            .drain()
+            .iter()
+            .any(|f| matches!(f, ServerFrame::ConfigChanged { .. })),
+        "creating non-cloned backup must not broadcast ConfigChanged"
+    );
+    let after_bak_del: ConfigFilesInfo = serde_json::from_value(
+        call(
+            &hub,
+            &conn,
+            Request::DeleteConfigFile {
+                file: "ref.json.2.bak".into(),
+                cwd: None,
+            },
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(after_bak_del.files.len(), 2);
+    assert!(
+        !conn
+            .out
+            .drain()
+            .iter()
+            .any(|f| matches!(f, ServerFrame::ConfigChanged { .. })),
+        "deleting backup profile must not broadcast ConfigChanged"
+    );
+    assert_eq!(s.info().model.key(), "p/m1");
+
+    // 4. SelectConfigFile swaps ref.json.1.bak into ref.json and backs up Primary -> ref.json.2.bak,
+    // without broadcasting ConfigChanged or hot-reloading running sessions until explicit ReloadConfig.
+    let _ = conn.out.drain();
     let selected: ConfigFilesInfo = serde_json::from_value(
         call(
             &hub,
@@ -259,10 +387,30 @@ async fn config_profiles_crud_raw_jsonc_overrides_and_broadcast() {
         .await,
     )
     .unwrap();
+    assert_eq!(selected.selected_file, "ref.json");
     assert_eq!(selected.files.len(), 2);
-    assert_eq!(selected.files[0].label.as_deref(), Some("Primary"));
+    assert_eq!(selected.files[0].label.as_deref(), Some("Secondary"));
     assert_eq!(selected.files[1].file, "ref.json.2.bak");
-    assert_eq!(selected.files[1].label.as_deref(), Some("Secondary"));
+    assert_eq!(selected.files[1].label.as_deref(), Some("Primary"));
+    assert!(
+        !conn
+            .out
+            .drain()
+            .iter()
+            .any(|f| matches!(f, ServerFrame::ConfigChanged { .. })),
+        "selecting a config profile must not broadcast ConfigChanged"
+    );
+    assert_eq!(s.info().model.key(), "p/m1");
+
+    let _ = call(&hub, &conn, Request::ReloadConfig { cwd: None }).await;
+    assert!(
+        conn.out
+            .drain()
+            .iter()
+            .any(|f| matches!(f, ServerFrame::ConfigChanged { .. })),
+        "explicit ReloadConfig after SelectConfigFile broadcasts ConfigChanged"
+    );
+    assert_eq!(s.info().model.key(), "p/m2");
 
     // ref.jsonc override detection.
     std::fs::write(cfg_dir.join("ref.jsonc"), "{}\n").unwrap();
@@ -281,6 +429,8 @@ async fn config_profiles_crud_raw_jsonc_overrides_and_broadcast() {
     assert!(with_jsonc.has_jsonc_override);
 
     // 5. DeleteConfigFile on ref.json promotes newest .bak (ref.json.2.bak); second delete clears ref.json.
+    // Neither broadcasts ConfigChanged nor hot-reloads running sessions.
+    let _ = conn.out.drain();
     let promoted: ConfigFilesInfo = serde_json::from_value(
         call(
             &hub,
@@ -294,7 +444,16 @@ async fn config_profiles_crud_raw_jsonc_overrides_and_broadcast() {
     )
     .unwrap();
     assert_eq!(promoted.files.len(), 1);
-    assert_eq!(promoted.files[0].label.as_deref(), Some("Secondary"));
+    assert_eq!(promoted.files[0].label.as_deref(), Some("Primary"));
+    assert!(
+        !conn
+            .out
+            .drain()
+            .iter()
+            .any(|f| matches!(f, ServerFrame::ConfigChanged { .. })),
+        "deleting ref.json (promoting backup) must not broadcast ConfigChanged"
+    );
+    assert_eq!(s.info().model.key(), "p/m2");
 
     let emptied: ConfigFilesInfo = serde_json::from_value(
         call(
@@ -310,6 +469,57 @@ async fn config_profiles_crud_raw_jsonc_overrides_and_broadcast() {
     .unwrap();
     assert!(!emptied.files[0].exists);
     assert_eq!(emptied.raw_text, "{}\n");
+    assert!(
+        !conn
+            .out
+            .drain()
+            .iter()
+            .any(|f| matches!(f, ServerFrame::ConfigChanged { .. })),
+        "deleting final ref.json must not broadcast ConfigChanged"
+    );
+    assert_eq!(s.info().model.key(), "p/m2");
+
+    // 6. CreateConfigFile when ref.json does not exist writes ref.json directly without reloading.
+    let _ = conn.out.drain();
+    let created_active: ConfigFilesInfo = serde_json::from_value(
+        call(
+            &hub,
+            &conn,
+            Request::CreateConfigFile {
+                label: Some("Fresh".into()),
+                clone_current: false,
+                content: Some(raw_with_comments),
+                cwd: None,
+            },
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(created_active.selected_file, "ref.json");
+    assert_eq!(created_active.files.len(), 1);
+    assert_eq!(created_active.files[0].file, "ref.json");
+    assert!(created_active.files[0].exists);
+    assert_eq!(created_active.files[0].label.as_deref(), Some("Fresh"));
+    assert_eq!(created_active.parsed["model"], "p/m1");
+    assert!(
+        !conn
+            .out
+            .drain()
+            .iter()
+            .any(|f| matches!(f, ServerFrame::ConfigChanged { .. })),
+        "creating initial ref.json must not broadcast ConfigChanged"
+    );
+    assert_eq!(s.info().model.key(), "p/m2");
+
+    let _ = call(&hub, &conn, Request::ReloadConfig { cwd: None }).await;
+    assert!(
+        conn.out
+            .drain()
+            .iter()
+            .any(|f| matches!(f, ServerFrame::ConfigChanged { .. })),
+        "explicit ReloadConfig after creating ref.json broadcasts ConfigChanged"
+    );
+    assert_eq!(s.info().model.key(), "p/m1");
 }
 
 #[tokio::test]
@@ -339,6 +549,7 @@ async fn mock_mode_isolates_config_profiles_and_hides_host_env() {
     let mut doc = info.parsed.clone();
     doc["$name"] = json!("Mock Edited");
     doc["tui"] = json!({ "hint": "{env:PATH}" });
+    let _ = conn.out.drain();
     let updated: ConfigFilesInfo = serde_json::from_value(
         call(
             &hub,
@@ -353,7 +564,14 @@ async fn mock_mode_isolates_config_profiles_and_hides_host_env() {
     )
     .unwrap();
     assert_eq!(updated.env_status.get("PATH"), Some(&false));
-
+    assert!(
+        !conn
+            .out
+            .drain()
+            .iter()
+            .any(|f| matches!(f, ServerFrame::ConfigChanged { .. })),
+        "saving ref.json in mock mode must not broadcast ConfigChanged"
+    );
     // Dynamic loader in mock mode reflects tui update on GetConfig immediately.
     let cfg_res = call(&hub, &conn, Request::GetConfig { cwd: None }).await;
     assert_eq!(cfg_res["config"]["tui"], json!({ "hint": "" }));
@@ -983,7 +1201,8 @@ async fn config_files_resilience_corrupt_backups_symlink_dir_and_noop_delete() {
     );
     assert!(bad_selected.raw_text.contains("broken"));
 
-    // 3. DeleteConfigFile(ref.json) skips corrupt backups (2 & 3) and promotes valid ref.json.1.bak!
+    // 3. DeleteConfigFile(ref.json) skips corrupt backups (2 & 3) and promotes valid ref.json.1.bak without ConfigChanged!
+    let _ = conn.out.drain();
     let promoted: ConfigFilesInfo = serde_json::from_value(
         call(
             &hub,
@@ -1000,7 +1219,14 @@ async fn config_files_resilience_corrupt_backups_symlink_dir_and_noop_delete() {
     assert!(!cfg_dir.join("ref.json.1.bak").exists());
     assert!(cfg_dir.join("ref.json.2.bak").exists());
     assert!(cfg_dir.join("ref.json.3.bak").exists());
-
+    assert!(
+        !conn
+            .out
+            .drain()
+            .iter()
+            .any(|f| matches!(f, ServerFrame::ConfigChanged { .. })),
+        "promoting backup on active delete must not broadcast ConfigChanged"
+    );
     // 4. Symlinked config_dir is rejected on GetConfigFiles and DeleteConfigFile without traversing.
     #[cfg(unix)]
     {
