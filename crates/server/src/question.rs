@@ -43,14 +43,10 @@ pub(crate) const ANSWERED_SUFFIX: &str = ".";
 
 fn description() -> String {
     format!(
-        "Ask the user one or more questions during execution and wait for the answers. Use it to gather preferences or requirements, clarify ambiguous instructions, get decisions on implementation choices, or offer choices about what direction to take.
-
-Usage notes:
-- When `custom` is enabled (the default), a \"Type your own answer\" option is added automatically; don't include \"Other\" or catch-all options
-- Answers come back as the labels the user picked or the text they typed; set `multiple: true` to allow more than one
-- Mark the option you recommend with `default: true`; it is preselected. In a single choice mark at most one
-- Ask at most {MAX_QUESTIONS} questions per call, each with at most {MAX_OPTIONS} options
-- The user may dismiss the questions; continue without them then"
+        "Ask the user 1–{MAX_QUESTIONS} questions (max {MAX_OPTIONS} options each) and wait for answers.
+- When `custom` is true (default), a \"Type your own answer\" option is added automatically; omit \"Other\"/catch-all options.
+- Mark at most one `default: true` in single-choice questions.
+- If the user dismisses the prompt, continue without answers."
     )
 }
 

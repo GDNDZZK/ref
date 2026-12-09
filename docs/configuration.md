@@ -229,6 +229,7 @@ An agent is a system prompt plus settings: a default model, permissions and dela
 | `plan` | Read-only analysis and planning. | `edit`, `write`, `delete` denied; `bash` asks. |
 | `general` | Multi-step tasks in a session of its own. | None. |
 | `explore` | Fast, read-only codebase exploration. | `edit`, `write`, `delete` denied. |
+| `ref` | Built-in self-configuration assistant for `ref.json`, skills, MCP servers, providers, permissions, delays, agents, and commands. | `mode: all`. Has `question`, `reload_config`, and `mcp_status` enabled by default. |
 | `compaction` | Hidden. Writes the summary when a session is compacted. | Cannot run a session. |
 
 You can change any built-in agent by defining an agent with the same name; only the fields you set change. `"disable": true` removes an agent. Setting `model` on `compaction` makes summaries use that model instead of the session's model.
@@ -331,7 +332,9 @@ A pattern ending in ` *` also matches the bare command: `"git *"` matches `git` 
 
 **Tool aliases.** opencode's tool names are mapped to ref's: `edit` covers `edit`, `write` and `delete`; `write`, `patch`, `multiedit` and `apply_patch` cover `write` and `edit`; `glob`, `list` and `ls` mean `find`; `shell` means `bash`; `fetch` and `web_fetch` mean `webfetch`.
 
-**The `question` tool.** Like in opencode, `question` is allowed for the built-in `build` and `plan` agents and denied for every other agent, custom agents included, so those do not get the tool. Any rule for `question` in the global `permission` (with or without a pattern) or a `"*"` rule overrides this per-agent default and applies to every agent, while a rule in an agent's own `permission` takes precedence over both. `"ask"` asks for permission first and then shows the question. For example, `"agent": {"general": {"permission": {"question": "allow"}}}` lets `general` ask. See [question](tools.md#question).
+**The `question` tool.** Like in opencode, `question` is allowed for the built-in `build`, `plan`, and `ref` agents and denied for every other agent, custom agents included, so those do not get the tool. Any rule for `question` in the global `permission` (with or without a pattern) or a `"*"` rule overrides this per-agent default and applies to every agent, while a rule in an agent's own `permission` takes precedence over both. `"ask"` asks for permission first and then shows the question. For example, `"agent": {"general": {"permission": {"question": "allow"}}}` lets `general` ask. See [question](tools.md#question).
+
+**`reload_config` and `mcp_status`.** By default, these two configuration tools are allowed only for the built-in `ref` agent and denied (so not offered) for all other built-in and custom agents. Like `question`, any matching rule in global `permission` (or `"*"`) overrides this default for all agents, and an agent's own `permission` rules take precedence over both.
 
 **Disabled tools.** When a tool's last `"*"` rule is `deny` and no pattern rule allows or asks for it, the tool is not offered to the model at all. The older form `"tools": {"bash": false}` does the same.
 
@@ -466,13 +469,13 @@ Review this diff and list problems:
 "instructions": ["docs/CONTRIBUTING.md", "~/notes/style-*.md"]
 ```
 
-**Skills** are directories containing a `SKILL.md` file whose frontmatter has a `name` and a `description`. The system prompt lists each skill's name, description and path, and the model reads the `SKILL.md` with `read` when a task matches. ref looks for skills in:
+**Skills** are directories containing a `SKILL.md` file whose frontmatter has a non-empty `description` (and an optional `name`, defaulting to the directory name). The system prompt lists each skill's name, description and path, and the model reads the `SKILL.md` with `read` when a task matches. ref scans skill roots in three tiers from lowest to highest priority (explicit `skills` > project > global; within each tier, `ref > opencode > .agents > .claude`):
 
-- `skill/` and `skills/` in the global config directories and in every project `.opencode/` and `.ref/` directory
-- `~/.claude/skills`, `~/.agents/skills`, and `.claude/skills` and `.agents/skills` in every project directory
-- the directories in `skills` (`"skills": ["path"]` or `"skills": {"paths": ["path"]}`), relative to the config file that lists them
+1. **Global**: `~/.claude/skills`, `~/.agents/skills`, then `skill/` and `skills/` in the global config directories (`~/.config/opencode/` or `$OPENCODE_CONFIG_DIR`, followed by `~/.config/ref/`)
+2. **Project** (from project root down to working directory): `.claude/skills`, `.agents/skills`, `.opencode/skill`, `.opencode/skills`, `.ref/skill`, `.ref/skills` in each directory
+3. **Explicit**: the directories in `skills` (`"skills": ["path"]` or `"skills": {"paths": ["path"]}`), relative to the config file that lists them
 
-When two skills have the same name, the one found later in this list is used.
+When two skills have the same name, the one found later in this order wins.
 
 ## Full example
 

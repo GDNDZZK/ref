@@ -259,38 +259,39 @@ struct Skill {
 /// Discover skills (later roots override earlier ones by name), sorted by name.
 fn skills(cfg: &Config, cwd: &Path, home: Option<&Path>) -> Vec<Skill> {
     let mut roots: Vec<PathBuf> = Vec::new();
-    let pdirs = project_dirs(cwd, cfg.project_root.as_deref());
-    for d in &cfg.config_dirs {
-        // Plain project directories are in config_dirs too; only scan dedicated config dirs.
-        if cwd.starts_with(d) {
-            continue;
-        }
-        roots.push(d.join("skill"));
-        roots.push(d.join("skills"));
-    }
+    // 1. Global: ~/.claude/skills, ~/.agents/skills, then global config dirs (opencode -> ref).
     if let Some(h) = home {
         roots.push(h.join(".claude/skills"));
         roots.push(h.join(".agents/skills"));
     }
+    for d in &cfg.global_config_dirs {
+        roots.push(d.join("skill"));
+        roots.push(d.join("skills"));
+    }
+    // 2. Project (root -> cwd): .claude -> .agents -> .opencode -> .ref.
+    let pdirs = project_dirs(cwd, cfg.project_root.as_deref());
     for d in &pdirs {
-        for sub in [".opencode", ".ref"] {
-            let c = d.join(sub);
-            if !cfg.config_dirs.contains(&c) {
-                roots.push(c.join("skill"));
-                roots.push(c.join("skills"));
-            }
-        }
         roots.push(d.join(".claude/skills"));
         roots.push(d.join(".agents/skills"));
-    }
-    roots.extend(cfg.skill_paths.iter().cloned());
-    let mut seen_roots = Vec::new();
-    let mut by_name: BTreeMap<String, Skill> = BTreeMap::new();
-    for r in roots {
-        if !r.is_dir() || seen_roots.contains(&r) {
-            continue;
+        for sub in [".opencode", ".ref"] {
+            let c = d.join(sub);
+            roots.push(c.join("skill"));
+            roots.push(c.join("skills"));
         }
-        seen_roots.push(r.clone());
+    }
+    // 3. Explicit `skills` / `skills.paths` from config.
+    roots.extend(cfg.skill_paths.iter().cloned());
+    // Keep the LAST (highest-priority) occurrence when the same root appears in multiple tiers
+    // (e.g. cwd == $HOME or $OPENCODE_CONFIG_DIR pointing at a project `.opencode`).
+    let mut deduped = Vec::new();
+    for r in roots.into_iter().rev() {
+        if r.is_dir() && !deduped.contains(&r) {
+            deduped.push(r);
+        }
+    }
+    deduped.reverse();
+    let mut by_name: BTreeMap<String, Skill> = BTreeMap::new();
+    for r in deduped {
         for s in scan_skills(&r) {
             by_name.insert(s.name.clone(), s);
         }
@@ -440,5 +441,143 @@ mod tests {
             text.contains("inner rules") && !text.contains("outer rules"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn skills_priority_layers_and_global_cwd() {
+        let dir =
+            std::env::temp_dir().join(format!("ref-skills-prio-{}", crate::util::random_hex(8)));
+        let home = dir.join("home");
+        let g_oc = home.join(".config/opencode");
+        let g_ref = home.join(".config/ref");
+        let proj = dir.join("proj");
+        let sub = proj.join("sub");
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        std::fs::create_dir_all(&g_oc).unwrap();
+        std::fs::create_dir_all(&g_ref).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let write_skill = |base: &Path, name: &str, desc: &str| {
+            let p = base.join(name);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(
+                p.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {desc}\n---\nbody"),
+            )
+            .unwrap();
+        };
+
+        // Global tier: ref > opencode > .agents > .claude.
+        write_skill(&home.join(".claude/skills"), "g-only", "from global claude");
+        write_skill(&home.join(".agents/skills"), "g-only", "from global agents");
+        write_skill(&g_oc.join("skills"), "g-only", "from global opencode");
+        write_skill(&g_ref.join("skills"), "g-only", "from global ref");
+
+        write_skill(&home.join(".claude/skills"), "g-oc", "from global claude");
+        write_skill(&home.join(".agents/skills"), "g-oc", "from global agents");
+        write_skill(&g_oc.join("skills"), "g-oc", "from global opencode");
+
+        write_skill(&home.join(".claude/skills"), "g-ag", "from global claude");
+        write_skill(&home.join(".agents/skills"), "g-ag", "from global agents");
+
+        write_skill(&home.join(".claude/skills"), "g-cl", "from global claude");
+
+        // Project .claude overrides global ~/.config/ref.
+        write_skill(
+            &g_ref.join("skills"),
+            "proj-beats-global",
+            "from global ref",
+        );
+        write_skill(
+            &proj.join(".claude/skills"),
+            "proj-beats-global",
+            "from proj claude",
+        );
+
+        // Project tier: ref > opencode > .agents > .claude, and child overrides parent.
+        write_skill(&proj.join(".claude/skills"), "p-tier", "from proj claude");
+        write_skill(&proj.join(".agents/skills"), "p-tier", "from proj agents");
+        write_skill(
+            &proj.join(".opencode/skills"),
+            "p-tier",
+            "from proj opencode",
+        );
+        write_skill(&proj.join(".ref/skills"), "p-tier", "from proj ref");
+
+        write_skill(
+            &proj.join(".ref/skills"),
+            "sub-beats-parent",
+            "from proj ref",
+        );
+        write_skill(
+            &sub.join(".claude/skills"),
+            "sub-beats-parent",
+            "from sub claude",
+        );
+
+        // Explicit cfg.skill_paths overrides project .ref/skills.
+        let explicit_dir = dir.join("explicit_skills");
+        write_skill(&proj.join(".ref/skills"), "explicit-wins", "from proj ref");
+        write_skill(&sub.join(".ref/skills"), "explicit-wins", "from sub ref");
+        write_skill(&explicit_dir, "explicit-wins", "from explicit");
+        std::fs::write(
+            proj.join("ref.json"),
+            serde_json::json!({"skills": [explicit_dir]}).to_string(),
+        )
+        .unwrap();
+
+        let globals = [g_oc.clone(), g_ref.clone()];
+        let cfg = ref_config::load_in(Some(&home), &globals, None, &sub, &|_| None);
+        let found: BTreeMap<String, String> = skills(&cfg, &sub, Some(&home))
+            .into_iter()
+            .map(|s| (s.name, s.description))
+            .collect();
+
+        assert_eq!(found["g-only"], "from global ref");
+        assert_eq!(found["g-oc"], "from global opencode");
+        assert_eq!(found["g-ag"], "from global agents");
+        assert_eq!(found["g-cl"], "from global claude");
+        assert_eq!(found["proj-beats-global"], "from proj claude");
+        assert_eq!(found["p-tier"], "from proj ref");
+        assert_eq!(found["sub-beats-parent"], "from sub claude");
+        assert_eq!(found["explicit-wins"], "from explicit");
+
+        // cwd == ~/.config/ref still loads global ~/.config/ref/skills.
+        let cfg_in_gref = ref_config::load_in(Some(&home), &globals, None, &g_ref, &|_| None);
+        let found_in_gref: BTreeMap<String, String> = skills(&cfg_in_gref, &g_ref, Some(&home))
+            .into_iter()
+            .map(|s| (s.name, s.description))
+            .collect();
+        assert_eq!(found_in_gref["g-only"], "from global ref");
+        assert_eq!(found_in_gref["g-oc"], "from global opencode");
+
+        // Duplicate root dedup keeps the LAST (highest-priority) occurrence:
+        // 1) cwd == $HOME with no git root: project ~/.claude/skills and ~/.agents/skills
+        //    keep their project-tier order above global ~/.config/ref/skills.
+        let cfg_in_home = ref_config::load_in(Some(&home), &globals, None, &home, &|_| None);
+        let found_in_home: BTreeMap<String, String> = skills(&cfg_in_home, &home, Some(&home))
+            .into_iter()
+            .map(|s| (s.name, s.description))
+            .collect();
+        assert_eq!(found_in_home["g-only"], "from global agents");
+        assert_eq!(found_in_home["g-cl"], "from global claude");
+
+        // 2) $OPENCODE_CONFIG_DIR pointing at <proj>/.opencode keeps its project-tier priority
+        // above <proj>/.claude/skills.
+        write_skill(&proj.join(".claude/skills"), "dup-oc", "from proj claude");
+        write_skill(
+            &proj.join(".opencode/skills"),
+            "dup-oc",
+            "from proj opencode",
+        );
+        let globals_dup_oc = [proj.join(".opencode"), g_ref.clone()];
+        let cfg_dup_oc = ref_config::load_in(Some(&home), &globals_dup_oc, None, &proj, &|_| None);
+        let found_dup_oc: BTreeMap<String, String> = skills(&cfg_dup_oc, &proj, Some(&home))
+            .into_iter()
+            .map(|s| (s.name, s.description))
+            .collect();
+        assert_eq!(found_dup_oc["dup-oc"], "from proj opencode");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

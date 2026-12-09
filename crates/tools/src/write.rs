@@ -14,16 +14,15 @@ pub(crate) const NAME: &str = "write";
 pub fn spec() -> ToolSpec {
     ToolSpec {
         name: NAME,
-        description: "Create a new file or overwrite an existing one with `content` (parent directories are created). \
-Prefer `edit` for changing existing files; use `write` for new files or full rewrites.\n\
-`content` is the raw file text (no `N:` prefixes). An existing file keeps its line-ending style (CRLF/LF) and BOM.\n\
-Returns a `[path#TAG]` header; you can `edit` the written file directly with that TAG and the line numbers of your content."
+        description: "Create or overwrite a file with `content` (creates parent dirs). Prefer `edit` for existing files; use `write` for new files or full rewrites.\n\
+`content` is raw text (no `N:` prefixes). Existing files keep their line endings (CRLF/LF) and BOM.\n\
+Returns `[path#TAG]`, usable directly with `edit` and your content's line numbers."
             .to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "File path (relative to the working directory, or absolute)."},
-                "content": {"type": "string", "description": "Complete file content."}
+                "path": {"type": "string", "description": "File path (relative to cwd or absolute)."},
+                "content": {"type": "string", "description": "Complete raw file content."}
             },
             "required": ["path", "content"]
         }),

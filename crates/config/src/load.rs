@@ -100,12 +100,14 @@ pub fn load_in(
     };
     let mut layers: Vec<Layer> = Vec::new();
     let mut config_dirs: Vec<PathBuf> = Vec::new();
+    let mut global_config_dirs: Vec<PathBuf> = Vec::new();
 
     // 1-2. Global dirs.
     for dir in global_dirs {
         if !dir.is_dir() {
             continue;
         }
+        push_dir(&mut global_config_dirs, dir);
         push_dir(&mut config_dirs, dir);
         for f in GLOBAL_FILES {
             load_file(&mut ctx, &dir.join(f), &mut layers);
@@ -148,6 +150,7 @@ pub fn load_in(
 
     let mut cfg = parse::build(&mut ctx, &layers);
     cfg.config_dirs = config_dirs;
+    cfg.global_config_dirs = global_config_dirs;
     cfg.project_root = project_root.map(Path::to_path_buf);
     cfg.warnings = ctx.warnings;
     cfg

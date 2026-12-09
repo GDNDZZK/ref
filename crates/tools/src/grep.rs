@@ -32,22 +32,20 @@ pub fn spec() -> ToolSpec {
     ToolSpec {
         name: NAME,
         description: format!(
-            "Search file contents with a regular expression (Rust regex syntax; set `literal` for plain text). \
-Searches a file or a directory tree; respects .gitignore, includes hidden files, skips .git, binary files and files over {max_file_mb}MB.\n\
-Output is grouped by file in hashline format: `[path#TAG]` header, then `*N:line` for matching lines and ` N:line` for context lines, \
-`...` between non-adjacent rows. TAG and line numbers can be used directly with `edit` for the rows shown (no re-read needed).\n\
-`glob` filters files: `*.rs` matches at any depth, `src/**/*.ts` is relative to the search path. Lines are matched one at a time (no multi-line matches)."
+            "Search line by line with Rust regex (`literal: true` for plain text; no multi-line matches) in a file or directory tree. Respects .gitignore, includes hidden files, skips .git, binary files, and files >{max_file_mb}MB.\n\
+Output groups by file: `[path#TAG]` header, `*N:line` (match), ` N:line` (context), `...` between gaps; shown rows can be passed directly to `edit` without re-reading.\n\
+`glob` filters files (`*.rs` at any depth, `src/**/*.ts` relative to search path)."
         ),
         parameters: json!({
             "type": "object",
             "properties": {
-                "pattern": {"type": "string", "description": "Regex (Rust syntax), or plain text if `literal` is true."},
-                "path": {"type": "string", "description": "File or directory to search (default: working directory)."},
-                "glob": {"type": "string", "description": "Only search files matching this glob, e.g. `*.rs` or `src/**/*.ts`."},
-                "ignore_case": {"type": "boolean", "description": "Case-insensitive search (default false)."},
-                "literal": {"type": "boolean", "description": "Treat `pattern` as a literal string (default false)."},
-                "context": {"type": "integer", "minimum": 0, "description": format!("Context lines before and after each match (default 0, max {MAX_CONTEXT}).")},
-                "limit": {"type": "integer", "minimum": 1, "description": format!("Maximum matching lines to return (default {DEFAULT_LIMIT}, max {MAX_LIMIT}).")}
+                "pattern": {"type": "string", "description": "Rust regex, or literal text when `literal` is true."},
+                "path": {"type": "string", "description": "File or directory to search (default: cwd)."},
+                "glob": {"type": "string", "description": "File filter glob (e.g. `*.rs`, `src/**/*.ts`)."},
+                "ignore_case": {"type": "boolean", "description": "Case-insensitive (default false)."},
+                "literal": {"type": "boolean", "description": "Plain-text match (default false)."},
+                "context": {"type": "integer", "minimum": 0, "description": format!("Context lines before/after each match (default 0, max {MAX_CONTEXT}).")},
+                "limit": {"type": "integer", "minimum": 1, "description": format!("Max matching lines (default {DEFAULT_LIMIT}, max {MAX_LIMIT}).")}
             },
             "required": ["pattern"]
         }),

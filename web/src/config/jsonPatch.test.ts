@@ -173,8 +173,8 @@ describe('extractEnvRefs & isSecretPlaceholder', () => {
 })
 
 describe('BUILTIN_AGENTS & PROVIDER_PRESETS', () => {
-  it('lists all 5 built-in agents and 6 provider presets matching docs/configuration.md', () => {
-    expect(BUILTIN_AGENTS).toEqual(['build', 'plan', 'general', 'explore', 'compaction'])
+  it('lists all 6 built-in agents and 6 provider presets matching docs/configuration.md', () => {
+    expect(BUILTIN_AGENTS).toEqual(['build', 'plan', 'general', 'explore', 'ref', 'compaction'])
     expect(BUILTIN_AGENT_META.map((item) => item.name)).toEqual([...BUILTIN_AGENTS])
 
     expect(PROVIDER_PRESETS.map((preset) => preset.id)).toEqual([

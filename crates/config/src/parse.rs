@@ -65,7 +65,7 @@ pub(crate) fn build(ctx: &mut Ctx, layers: &[Layer]) -> Config {
     }
     cfg.tui = merged.get("tui").cloned().unwrap_or(Value::Null);
     cfg.agents = agents(ctx, &merged, agent_permission);
-    builtin::question_defaults(&mut cfg);
+    builtin::tool_defaults(&mut cfg);
 
     cfg.default_agent = default_agent(ctx, &merged, &cfg.agents);
     cfg

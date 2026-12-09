@@ -50,19 +50,19 @@ pub fn spec() -> ToolSpec {
     ToolSpec {
         name: NAME,
         description: format!(
-            "Fetch a URL (http/https) and return its content. Read-only; no JavaScript is run.\n\
-- HTML becomes markdown (default), plain text (`format: \"text\"`) or stays HTML (`format: \"html\"`). For markdown and text, the main content is extracted when the page reads like an article (the header says so); pass `full_page: true` for everything (navigation, sidebars, comments).\n\
-- Markdown / plain text / JSON (pretty-printed) / XML are returned as text, RSS and Atom feeds as a list of entries, images (png, jpeg, gif, webp up to {image_mb}MB) as an image you can see. Other binary files (PDFs included) are not shown: download them with bash (`curl -L -o`).\n\
-- GitHub file pages return the raw file; GitHub issues and pull requests return the conversation (from the API).\n\
-- Output starts with a header (URL, Content-Type, Title, notes) and `---`. Content over {inline_kb}KB or {inline_lines} lines is cut; the full content is saved to a file you can `read` with offset/limit or `grep`.\n\
-- `timeout` in seconds (default {DEFAULT_TIMEOUT_SECS}, max {MAX_TIMEOUT_SECS}). Responses over {body_mb}MB are refused. HTTP errors return the status and the start of the error page."
+            "Fetch an http/https URL (read-only, no JS).\n\
+- HTML becomes `markdown` (default), `text`, or `html`. Articles extract main content (noted in header) unless `full_page: true` (includes nav/sidebars/comments).\n\
+- Markdown/text/pretty JSON/XML return as text; RSS/Atom as entry lists; png/jpeg/gif/webp <={image_mb}MB as images. Other binaries (including PDFs) are not shown—use bash (`curl -L -o`).\n\
+- GitHub files return raw content; issues/PRs return API threads.\n\
+- Output begins with a header (URL, Content-Type, Title, notes) and `---`. Content >{inline_kb}KB or {inline_lines} lines is cut and saved to a file for `read` (offset/limit) or `grep`.\n\
+- `timeout`: default {DEFAULT_TIMEOUT_SECS}s, max {MAX_TIMEOUT_SECS}s. Refuses >{body_mb}MB responses; HTTP errors return status and error-page prefix."
         ),
         parameters: json!({
             "type": "object",
             "properties": {
-                "url": {"type": "string", "description": "URL to fetch (http or https; `https://` is assumed when missing)."},
-                "format": {"type": "string", "enum": ["markdown", "text", "html"], "description": "Output format for HTML pages (default markdown)."},
-                "full_page": {"type": "boolean", "description": "Convert the whole page instead of only its main content (default false)."},
+                "url": {"type": "string", "description": "http/https URL (`https://` assumed if omitted)."},
+                "format": {"type": "string", "enum": ["markdown", "text", "html"], "description": "HTML output format (default: markdown)."},
+                "full_page": {"type": "boolean", "description": "Convert whole page instead of only main content (default false)."},
                 "timeout": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_SECS, "description": format!("Timeout in seconds (default {DEFAULT_TIMEOUT_SECS}, max {MAX_TIMEOUT_SECS}).")}
             },
             "required": ["url"]

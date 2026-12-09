@@ -905,6 +905,7 @@ QVariantList ConfigEditorController::agentOptions() const
 		{u"plan"_s, tr("Read-only analysis and planning")},
 		{u"general"_s, tr("Multi-step tasks")},
 		{u"explore"_s, tr("Fast read-only exploration")},
+		{u"ref"_s, tr("Self-configuration assistant for ref")},
 	};
 	for(const BuiltinDef& builtin : builtins)
 	{

@@ -11,6 +11,7 @@
 - [webfetch](#webfetch)
 - [图片](#图片)
 - [上下文工具](#上下文工具)
+- [配置工具](#配置工具)
 - [question](#question)
 - [跨会话工具](#跨会话工具)
 - [MCP 工具](#mcp-工具)
@@ -87,6 +88,13 @@
 
 参见[上下文压缩](configuration.zh-CN.md#上下文压缩)。
 
+## 配置工具
+
+默认仅对内置的 `ref` 智能体启用（参见[权限](configuration.zh-CN.md#权限)）：
+
+- `reload_config`：为所有运行中的会话重新加载 `ref.json` 与项目配置，同步对账 MCP 服务器，并返回当前生效配置摘要与警告列表。
+- `mcp_status`：返回所有已配置 MCP 服务器的状态（`connected`、`connecting`、`failed` 或 `disabled`）、错误信息以及暴露给模型的工具名称列表。
+
 ## question
 
 `question` 让模型向你提出一个或多个问题并等待回答（例如询问偏好、在几种做法之间做选择、需要澄清的地方）。它是 opencode 中的同名工具，多了一项功能。
@@ -97,7 +105,7 @@
 - 你的回答会作为结果返回给模型。你驳回问题时，模型会得到通知并继续；中断回合会取消问题。
 - 等待回答的会话在所有窗口（包括会话列表）里都会显示为等待状态，并像权限请求一样发出 "question" 通知。
 
-默认只有 `build` 和 `plan` 智能体可以提问，参见[`question` 权限](configuration.zh-CN.md#权限)。
+默认只有 `build`、`plan` 和 `ref` 智能体可以提问，参见[`question` 权限](configuration.zh-CN.md#权限)。
 
 ## 跨会话工具
 

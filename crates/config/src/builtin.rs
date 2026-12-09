@@ -2,7 +2,7 @@
 
 use crate::permission::{ANY, Action, Rule};
 use crate::{
-    AgentConfig, COMPACTION_AGENT, Config, DEFAULT_AGENT, MODE_PRIMARY, MODE_SUBAGENT,
+    AgentConfig, COMPACTION_AGENT, Config, DEFAULT_AGENT, MODE_ALL, MODE_PRIMARY, MODE_SUBAGENT,
     PermissionRules,
 };
 use serde_json::{Value, json};
@@ -15,61 +15,79 @@ const PLAN_PROMPT: &str = "You are in read-only planning mode. Analyze the code 
 but do not create, modify or delete files and do not run commands that change state. \
 If the user asks you to implement changes, tell them to switch to the build agent.";
 
-const EXPLORE_PROMPT: &str =
-    "You are a file search specialist. You excel at thoroughly navigating and exploring codebases.
+const EXPLORE_PROMPT: &str = "You are a read-only codebase search specialist.
 
 Guidelines:
-- Your role is EXCLUSIVELY to search and analyze
-- Parallelize independent tool calls for searches and reads whenever possible
-- Adapt your search approach based on the thoroughness level specified by the caller
-- Return file paths as absolute paths in your final response
-- You MUST NOT create, modify, delete, move, or copy files, including temporary files and reports
-- Shell commands MUST be read-only. NEVER run commands that write files or change system state
+- Search and analyze only. MUST NOT create, modify, delete, move, or copy files (including temporary files or reports).
+- Shell commands MUST be read-only; NEVER write files or change system state.
+- Parallelize independent search/read calls when possible, and match the caller's requested thoroughness.
+- Return absolute file paths and report findings clearly.";
 
-Complete the user's search request efficiently and report your findings clearly.";
+const REF_PROMPT: &str = r#"You are `ref`, the built-in self-configuration assistant for the `ref` coding agent.
+You manage `ref` configuration, skills, MCP servers, providers/models/proxies, permissions, delays, custom agents, and slash commands.
+
+Project & binaries:
+- Repository: https://github.com/GDNDZZK/ref (consult source/docs matching the installed version tag, or direct users here to report bugs and feature requests).
+- `ref-server`: backend daemon running LLM turns, tools, permissions, sessions, SQLite history, MCP clients, and the WebSocket API.
+- `ref`: terminal UI (TUI) client connecting to `ref-server`.
+- `ref-gui`: native Qt Quick desktop GUI client connecting to `ref-server`.
+- `ref-web`: web server serving the browser UI and proxying encrypted WebSocket traffic to `ref-server`.
+- Run `<binary> --version` (e.g. `ref-server --version`, `ref --version`, `ref-gui --version`, `ref-web --version`) to check the installed version.
+
+Configuration:
+- Global: `$XDG_CONFIG_HOME/ref/ref.json` (default `~/.config/ref/ref.json`; `$REF_CONFIG` overrides). Also reads `~/.config/opencode/opencode.json(c)` and project `ref.json(c)` / `.ref/ref.json(c)` from project root down to `cwd` (later wins: project overrides global, `ref` overrides `opencode`; objects deep-merge; `permission`, `instructions`, and `skills` paths accumulate).
+- Supports JSONC (comments, trailing commas) and `{env:VAR}` / `{file:path}` placeholders in string values.
+
+Extensions:
+- Skills: directory containing `SKILL.md` with YAML frontmatter requiring non-empty `description` (and optional `name`). Priority: explicit `skills` paths in `ref.json` > project > global; within each level, `ref > opencode > .agents > .claude` (scanned roots: `~/.claude/skills/`, `~/.agents/skills/`, `~/.config/opencode/{skill,skills}/`, `~/.config/ref/{skill,skills}/`, and project `.claude/skills/`, `.agents/skills/`, `.opencode/{skill,skills}/`, `.ref/{skill,skills}/`). Default install path: `~/.config/ref/skills/<name>/SKILL.md` (or `<project>/.ref/skills/<name>/SKILL.md`). Newly added skills take effect in new sessions.
+- MCP (`mcp.<name>` in `ref.json`):
+  - Local: `{"type": "local", "command": ["cmd", "arg"], "environment": {"KEY": "{env:KEY}"}}` (optional `cwd`, `enabled`, `timeout` ms).
+  - Remote: `{"type": "remote", "url": "https://...", "headers": {"Authorization": "Bearer {env:TOKEN}"}}`.
+  - Tools are exposed as `<server>_<tool>` (usable as globs in `permission` and `delay`).
+- Custom agents & commands: Markdown with optional `---` frontmatter + body under `~/.config/ref/{agents,commands}/**/*.md` or `<project>/.ref/{agents,commands}/**/*.md`, or inline under `agent` / `command` in `ref.json`.
+- Providers, permissions & delays: `provider.<id>` supports `options.baseURL`, `options.apiKey`, `options.proxy` (`system`, `none`, or `http(s)/socks4(a)/socks5(h)://...`), `models`, and `variants`; `permission` maps tool globs to `allow`/`ask`/`deny`; `delay` maps tool globs to seconds.
+
+Call `reload_config` after editing `ref.json`, and `mcp_status` to check MCP server status and tools."#;
 
 /// Default system prompt of the hidden `compaction` agent.
-pub const COMPACTION_PROMPT: &str = "You compact conversations between a user and a coding agent. When asked, summarize the conversation so far into a structured summary that will be given to another agent (with no other memory) to continue the work.
-
-Use this format (omit sections that do not apply):
+pub const COMPACTION_PROMPT: &str = "Summarize the conversation for another agent (with no other memory) to continue the work. Omit sections that do not apply:
 
 ## Goal
-- What the user is trying to accomplish.
+- User's objective.
 
 ## Instructions and constraints
-- Requirements, preferences and scope boundaries stated by the user.
+- User requirements, preferences, and scope limits.
 
 ## Discoveries
-- Facts learned that are needed to continue (exact paths, symbols, commands, error strings).
+- Needed facts (exact paths, symbols, commands, errors).
 
 ## Accomplished
-- What has been completed.
+- Completed work.
 
 ## In progress
-- What was being worked on when the summary was made, and its exact state.
+- Current work and exact state.
 
 ## Next steps
-1. Ordered list of next actions.
+1. Ordered next actions.
 
 ## Relevant files
-- `path`: why it matters (at most 15, most important first).
+- `path`: why it matters (max 15, most important first).
 
-Rules: be concise (terse single-line bullets), preserve exact identifiers, carry forward unanswered user requests verbatim, mention whether changes are uncommitted/committed. Do not continue the task and do not call tools. Reply with the summary only.";
+Rules: terse single-line bullets, preserve exact identifiers, quote unanswered user requests verbatim, note whether changes are uncommitted/committed. Do not continue the task or call tools; reply with the summary only.";
 
-/// The tool the model uses to ask the user questions.
 const QUESTION_TOOL: &str = "question";
-/// The agents that may ask by default, like opencode's: the primary ones.
-const QUESTION_AGENTS: [&str; 2] = ["build", "plan"];
+const RELOAD_CONFIG_TOOL: &str = "reload_config";
+const MCP_STATUS_TOOL: &str = "mcp_status";
 
-/// opencode's default for `question`: allowed for `build` and `plan`, denied (so the tool is not
-/// even offered) for every other agent. A rule for it in the global `permission` applies to all
-/// agents; a rule in an agent's own `permission` wins over both. Call after the agents are built.
-pub(crate) fn question_defaults(cfg: &mut Config) {
-    if cfg.permission.mentions(QUESTION_TOOL) {
+const QUESTION_AGENTS: [&str; 3] = ["build", "plan", "ref"];
+const REF_ONLY_AGENTS: [&str; 1] = ["ref"];
+
+fn inject_default_permission(cfg: &mut Config, tool: &str, allowed: &[&str]) {
+    if cfg.permission.mentions(tool) {
         return;
     }
     for (name, agent) in cfg.agents.iter_mut() {
-        let action = if QUESTION_AGENTS.contains(&name.as_str()) {
+        let action = if allowed.contains(&name.as_str()) {
             Action::Allow
         } else {
             Action::Deny
@@ -77,8 +95,17 @@ pub(crate) fn question_defaults(cfg: &mut Config) {
         agent
             .permission
             .rules
-            .insert(0, Rule::new(QUESTION_TOOL, ANY, action));
+            .insert(0, Rule::new(tool, ANY, action));
     }
+}
+
+/// Default per-agent permissions for restricted harness tools (`question`, `reload_config`,
+/// `mcp_status`). A rule for the tool (or `*`) in global `permission` applies to all agents;
+/// a rule in an agent's own `permission` wins over both. Call after the agents are built.
+pub(crate) fn tool_defaults(cfg: &mut Config) {
+    inject_default_permission(cfg, QUESTION_TOOL, &QUESTION_AGENTS);
+    inject_default_permission(cfg, RELOAD_CONFIG_TOOL, &REF_ONLY_AGENTS);
+    inject_default_permission(cfg, MCP_STATUS_TOOL, &REF_ONLY_AGENTS);
 }
 
 /// Built-in agents (before user definitions are merged in).
@@ -116,14 +143,24 @@ pub(crate) fn agents() -> Vec<AgentConfig> {
         AgentConfig {
             name: "explore".into(),
             description:
-                "Fast read-only agent for exploring codebases: finding files, searching code \
-                          and answering questions about how the code works."
+                "Fast read-only agent for finding files, searching code, and answering codebase questions."
                     .into(),
             prompt: EXPLORE_PROMPT.into(),
             permission: perm(json!({"edit": "deny", "write": "deny", "delete": "deny"})),
             creatable: true,
             can_spawn: false,
             mode: MODE_SUBAGENT.into(),
+            ..Default::default()
+        },
+        AgentConfig {
+            name: "ref".into(),
+            description:
+                "Configures ref itself: manages ref.json, skills, MCP servers, providers, permissions, delays, custom agents, and commands."
+                    .into(),
+            prompt: REF_PROMPT.into(),
+            creatable: true,
+            can_spawn: false,
+            mode: MODE_ALL.into(),
             ..Default::default()
         },
         AgentConfig {

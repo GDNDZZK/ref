@@ -41,38 +41,32 @@ pub fn spec() -> ToolSpec {
     ToolSpec {
         name: NAME,
         description: format!(
-            "Edit an existing text file by line number. Create new files with `write`.\n\
-\n\
-- `tag`: the 4-hex TAG from the `[path#TAG]` header of the LATEST `read`, `grep`, `write` or `edit` output for this file. Never invent it.\n\
-- Line numbers are the `N` of the `N:content` rows in that output, i.e. they refer to the file version identified by `tag`. All edits in one call are applied simultaneously against that version, so never shift numbers to account for earlier edits in the same call.\n\
-- Ops:\n\
-  {{\"op\":\"{OP_REPLACE}\",\"start\":N,\"end\":M,\"lines\":[...]}} replaces lines N..M inclusive (omit `end` for one line); `lines` may have any length.\n\
-  {{\"op\":\"{OP_DELETE}\",\"start\":N,\"end\":M}} deletes lines N..M.\n\
-  {{\"op\":\"{OP_INSERT_AFTER}\",\"line\":N,\"lines\":[...]}} inserts after line N (N=0 = top of file).\n\
-  {{\"op\":\"{OP_INSERT_BEFORE}\",\"line\":N,\"lines\":[...]}} inserts before line N.\n\
-- `lines` are complete raw lines WITHOUT the `N:` prefix and without trailing newlines; indentation must be exact. Use `[\"\"]` for one blank line.\n\
-- Ranges must not overlap; use one replace per contiguous region and only touch lines you saw in full.\n\
-- On success the output shows the new `[path#TAG]` header and the changed region with new line numbers. Use that new tag (and those numbers) for the next edit; the old tag is stale.\n\
-- If rejected because the file changed, use the current lines shown in the error or re-read the file.\n\
-- Line endings, BOM and the final newline of the file are preserved."
+            "Edit an existing text file by line number (use `write` for new files).\n\
+- `tag`: 4-hex TAG from the latest `[path#TAG]` header of `read`, `grep`, `write`, or `edit` for this file (never invent it).\n\
+- Line numbers (`N` in `N:content` rows) refer to `tag`'s version. All edits in one call apply simultaneously—never shift numbers for earlier edits.\n\
+- Ops: `{OP_REPLACE}` (`start`, optional `end`, `lines` of any length), `{OP_DELETE}` (`start`, optional `end`), `{OP_INSERT_AFTER}` (`line`, `lines`; `line: 0` = top of file), `{OP_INSERT_BEFORE}` (`line`, `lines`).\n\
+- `lines`: raw lines without `N:` prefixes or trailing newlines, exact indentation; use `[\"\"]` for a blank line.\n\
+- Ranges must not overlap; use one replace per contiguous region and only touch lines seen in full.\n\
+- Success returns a new `[path#TAG]` and updated line numbers (old tag becomes stale). If rejected due to file changes, use the current lines in the error or re-read.\n\
+- Preserves line endings, BOM, and final newline."
         ),
         parameters: json!({
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "File to edit."},
-                "tag": {"type": "string", "description": "4-hex TAG from the file's latest [path#TAG] header."},
+                "path": {"type": "string", "description": "File path."},
+                "tag": {"type": "string", "description": "4-hex TAG from latest [path#TAG] header."},
                 "edits": {
                     "type": "array",
                     "minItems": 1,
-                    "description": "Edits, all addressed by line numbers of the tagged version.",
+                    "description": "Non-overlapping edits against the tagged version.",
                     "items": {
                         "type": "object",
                         "properties": {
                             "op": {"type": "string", "enum": [OP_REPLACE, OP_DELETE, OP_INSERT_BEFORE, OP_INSERT_AFTER]},
-                            "start": {"type": "integer", "minimum": 1, "description": "replace/delete: first line of the range."},
-                            "end": {"type": "integer", "minimum": 1, "description": "replace/delete: last line of the range, inclusive (default = start)."},
+                            "start": {"type": "integer", "minimum": 1, "description": "replace/delete: first line."},
+                            "end": {"type": "integer", "minimum": 1, "description": "replace/delete: last line, inclusive (default: start)."},
                             "line": {"type": "integer", "minimum": 0, "description": "insert_before/insert_after: anchor line (insert_after 0 = top of file)."},
-                            "lines": {"type": "array", "items": {"type": "string"}, "description": "replace/insert: new lines, verbatim, without N: prefixes."}
+                            "lines": {"type": "array", "items": {"type": "string"}, "description": "replace/insert: raw lines without N: prefix."}
                         },
                         "required": ["op"]
                     }

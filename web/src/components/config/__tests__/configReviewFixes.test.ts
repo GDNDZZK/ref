@@ -4,7 +4,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { LOCALES, createAppI18n } from '../../../i18n/index.ts'
-import type { JsonObject } from '../../../config/jsonPatch.ts'
+import { BUILTIN_AGENTS, type JsonObject } from '../../../config/jsonPatch.ts'
 import {
   configuredVariantOptions,
   extractExtraProviderOptions,
@@ -490,7 +490,7 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     )
 
     // Expand custom agent `alpha`.
-    const customCards = wrapper.findAll('.card').slice(5)
+    const customCards = wrapper.findAll('.card').slice(BUILTIN_AGENTS.length)
     expect(customCards).toHaveLength(2)
     await customCards[0]!.get('.expand-btn').trigger('click')
 
@@ -518,14 +518,14 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     expect(wrapper.text()).not.toContain('An entry with this name already exists')
 
     // Valid non-colliding rename commits automatically on @blur!
-    const refreshedInput = wrapper.findAll('.card').slice(5)[0]!.get('.rename-row input')
+    const refreshedInput = wrapper.findAll('.card').slice(BUILTIN_AGENTS.length)[0]!.get('.rename-row input')
     await refreshedInput.setValue('gamma')
     await refreshedInput.trigger('blur')
     await flushPromises()
     expect(
       wrapper
         .findAll('.card')
-        .slice(5)
+        .slice(BUILTIN_AGENTS.length)
         .map((card) => card.get('.card-id').text()),
     ).toEqual(['gamma', 'beta'])
 

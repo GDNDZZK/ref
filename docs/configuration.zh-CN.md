@@ -229,6 +229,7 @@ ref 支持三种 API。除非设置了 `api`，否则根据 `npm` 选择：
 | `plan` | 只读的分析与规划。 | 禁止 `edit`、`write`、`delete`；`bash` 需经询问。 |
 | `general` | 在独立会话中执行多步骤任务。 | 无。 |
 | `explore` | 快速、只读地探索代码库。 | 禁止 `edit`、`write`、`delete`。 |
+| `ref` | 内置自配置助手，负责管理 `ref.json`、技能、MCP 服务器、提供商、权限、延迟、智能体与命令。 | `mode: all`；默认启用 `question`、`reload_config` 和 `mcp_status`。 |
 | `compaction` | 隐藏。在会话压缩时撰写摘要。 | 不能运行会话。 |
 
 定义一个同名智能体即可修改内置智能体，且只有你设置的字段会改变。`"disable": true` 会移除该智能体。为 `compaction` 设置 `model` 后，摘要会使用该模型而非当前会话的模型。
@@ -331,7 +332,9 @@ ref 在 `~/.config/opencode/`、`~/.config/ref/` 以及每个项目的 `.opencod
 
 **工具别名。** opencode 的工具名会映射到 ref 的对应工具：`edit` 涵盖 `edit`、`write` 和 `delete`；`write`、`patch`、`multiedit` 和 `apply_patch` 涵盖 `write` 和 `edit`；`glob`、`list` 和 `ls` 对应 `find`；`shell` 对应 `bash`；`fetch` 和 `web_fetch` 对应 `webfetch`。
 
-**`question` 工具。** 与 opencode 一样，`question` 默认仅对内置的 `build` 和 `plan` 智能体允许，对其他所有智能体（包括自定义智能体）均拒绝，因此这些智能体不会获得该工具。全局 `permission` 里的任何 `question` 规则（无论是否带模式）或 `"*"` 规则都会关闭这一按智能体区分的默认策略并对所有智能体生效；智能体自己 `permission` 里的规则优先于两者。`"ask"` 表示先请求权限，再显示问题。例如 `"agent": {"general": {"permission": {"question": "allow"}}}` 让 `general` 可以提问。参见 [question](tools.zh-CN.md#question)。
+**`question` 工具。** `question` 默认仅对内置的 `build`、`plan` 和 `ref` 智能体允许，对其他所有智能体（包括自定义智能体）均拒绝，因此这些智能体不会获得该工具。全局 `permission` 里的任何 `question` 规则（无论是否带模式）或 `"*"` 规则都会关闭这一按智能体区分的默认策略并对所有智能体生效；智能体自己 `permission` 里的规则优先于两者。`"ask"` 表示先请求权限，再显示问题。例如 `"agent": {"general": {"permission": {"question": "allow"}}}` 让 `general` 可以提问。参见 [question](tools.zh-CN.md#question)。
+
+**`reload_config` 与 `mcp_status`。** 默认情况下，这两个配置管理工具仅对内置的 `ref` 智能体允许，对其他所有内置和自定义智能体均拒绝（即不会提供给模型）。与 `question` 一样，全局 `permission` 中匹配该工具或 `"*"` 的规则会覆盖默认策略并对所有智能体生效，而智能体自身的 `permission` 规则优先于两者。
 
 **禁用的工具。** 当一个工具的最后一条 `"*"` 规则是 `deny`，并且没有模式规则允许或询问它时，该工具不会提供给模型。旧写法 `"tools": {"bash": false}` 效果相同。
 
@@ -466,13 +469,13 @@ Review this diff and list problems:
 "instructions": ["docs/CONTRIBUTING.md", "~/notes/style-*.md"]
 ```
 
-**技能**是包含 `SKILL.md` 文件的目录，`SKILL.md` 的 frontmatter 中包含 `name` 和 `description`。系统提示词会列出每个技能的名称、描述和路径，任务匹配时模型用 `read` 读取对应的 `SKILL.md`。ref 在以下位置查找技能：
+**技能**是包含 `SKILL.md` 文件的目录，`SKILL.md` 的 frontmatter 中包含非空 `description`（以及可选的 `name`，省略时默认为目录名）。系统提示词会列出每个技能的名称、描述和路径，任务匹配时模型用 `read` 读取对应的 `SKILL.md`。ref 按从低到高的三层顺序扫描技能目录（显式 `skills` > 项目 > 全局；同级内 `ref > opencode > .agents > .claude`）：
 
-- 全局配置目录以及每个项目 `.opencode/` 和 `.ref/` 目录中的 `skill/` 和 `skills/`
-- `~/.claude/skills`、`~/.agents/skills`，以及每个项目目录中的 `.claude/skills` 和 `.agents/skills`
-- `skills` 中列出的目录（`"skills": ["path"]` 或 `"skills": {"paths": ["path"]}`），相对于列出它们的配置文件
+1. **全局**：`~/.claude/skills`、`~/.agents/skills`，随后是全局配置目录（先 `~/.config/opencode/` 或 `$OPENCODE_CONFIG_DIR`，后 `~/.config/ref/`）中的 `skill/` 和 `skills/`
+2. **项目**（从项目根目录到工作目录）：每个目录中的 `.claude/skills`、`.agents/skills`、`.opencode/skill`、`.opencode/skills`、`.ref/skill`、`.ref/skills`
+3. **显式配置**：`skills` 中列出的目录（`"skills": ["path"]` 或 `"skills": {"paths": ["path"]}`），相对于列出它们的配置文件
 
-两个技能同名时，使用此列表中后找到的那个。
+两个技能同名时，按此顺序后找到的覆盖先找到的。
 
 ## 完整示例
 

@@ -737,6 +737,11 @@
     </message>
     <message>
         <location filename="../src/app/ConfigAgentsSection.qml" line="23"/>
+        <source>Self-configuration assistant for ref, skills, and MCP servers.</source>
+        <translation>用于管理 ref 配置、技能与 MCP 服务器的自配置助手。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigAgentsSection.qml" line="24"/>
         <source>Hidden summarizer used during context compaction.</source>
         <translation>上下文压缩时使用的隐藏摘要智能体。</translation>
     </message>
@@ -4798,6 +4803,11 @@ $ARGUMENTS</translation>
         <location filename="../src/workspace/config_editor_controller.cpp" line="907"/>
         <source>Fast read-only exploration</source>
         <translation>快速只读探索</translation>
+    </message>
+    <message>
+        <location filename="../src/workspace/config_editor_controller.cpp" line="908"/>
+        <source>Self-configuration assistant for ref</source>
+        <translation>ref 自配置助手</translation>
     </message>
     <message>
         <location filename="../src/workspace/config_editor_controller.cpp" line="989"/>

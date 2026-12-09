@@ -15,7 +15,8 @@ use tokio_util::sync::CancellationToken;
 /// Key of the argument every tool call carries to say why it is made.
 pub(crate) const PURPOSE_KEY: &str = "purpose";
 
-const PURPOSE_DESC: &str = "One short sentence saying why you are calling this tool, in the language of the user's messages.";
+const PURPOSE_DESC: &str =
+    "Short sentence explaining why you call this tool (in the user's language).";
 
 /// Name of the builtin shell tool.
 pub(crate) const BASH: &str = "bash";
@@ -24,6 +25,8 @@ pub(crate) const BASH: &str = "bash";
 pub(crate) const CONTEXT_WINDOW: &str = "context_window";
 pub(crate) const TODO: &str = ref_proto::TOOL_TODO;
 pub(crate) const COMPACT_CONTEXT: &str = "compact_context";
+pub(crate) const RELOAD_CONFIG: &str = "reload_config";
+pub(crate) const MCP_STATUS: &str = "mcp_status";
 
 /// Longest tool name providers accept.
 const MAX_TOOL_NAME_CHARS: usize = 64;
@@ -116,19 +119,19 @@ fn harness_defs() -> Vec<ToolDef> {
     vec![
         def(
             CONTEXT_WINDOW,
-            "Show how much of the context window is used (tokens used / max), the recommended compaction point and the automatic compaction threshold. Pass `session` (name or id) to inspect another live session.",
+            "Show context window usage (used / max tokens) plus recommended and automatic compaction thresholds.",
             json!({"type": "object", "properties": {
-                "session": {"type": "string", "description": "Name or id of another live session (default: this session)."}
+                "session": {"type": "string", "description": "Live session name or id (default: current)."}
             }}),
         ),
         def(
             TODO,
-            "Maintain a todo list for multi-step work. Each call REPLACES the whole list, so always send every item. Mark items completed as soon as they are done, and add follow-ups when discovered. Skip it for trivial single-step tasks.",
+            "Maintain a todo list for multi-step work (skip for trivial tasks). Each call replaces the full list; update statuses promptly and add follow-ups.",
             json!({"type": "object", "properties": {
-                "todos": {"type": "array", "description": "The complete, updated list.", "items": {
+                "todos": {"type": "array", "description": "Full updated todo list.", "items": {
                     "type": "object",
                     "properties": {
-                        "content": {"type": "string", "description": "Short imperative description."},
+                        "content": {"type": "string", "description": "Short imperative task."},
                         "status": {"type": "string", "enum": TodoStatus::ALL.map(TodoStatus::as_str)}
                     },
                     "required": ["content", "status"]
@@ -137,10 +140,20 @@ fn harness_defs() -> Vec<ToolDef> {
         ),
         def(
             COMPACT_CONTEXT,
-            "Drop the conversation history from your context and continue with only the given summary. Use when the context is large (see context_window) or the history is no longer relevant. The summary must contain everything needed to continue: the user's goals and constraints, decisions made, current state, files touched, and next steps.",
+            "Replace conversation history with `summary` when context is large (`context_window`) or stale. Include everything needed to continue: goals, constraints, decisions, current state, files touched, and next steps.",
             json!({"type": "object", "properties": {
-                "summary": {"type": "string", "description": "Complete summary that replaces the conversation history in your context."}
+                "summary": {"type": "string", "description": "Self-contained summary replacing prior history."}
             }, "required": ["summary"]}),
+        ),
+        def(
+            RELOAD_CONFIG,
+            "Reload ref.json and project configs for all live sessions, reconcile MCP servers, and return effective config summary and warnings.",
+            json!({"type": "object", "properties": {}}),
+        ),
+        def(
+            MCP_STATUS,
+            "Show status, errors, and exposed tool names for all configured MCP servers in this session.",
+            json!({"type": "object", "properties": {}}),
         ),
         crate::question::definition(),
     ]
@@ -245,7 +258,7 @@ pub(crate) async fn dispatch(
             };
             ref_tools::execute(&name, input, &ctx).await
         }
-        Kind::Harness => harness(&hub, &s, &name, &input),
+        Kind::Harness => harness(&hub, &s, &name, &input).await,
         Kind::Peer | Kind::Spawn => crate::peers::run(&hub, &s, &name, &input).await,
         Kind::Mcp { server, tool } => {
             let Some(client) = server.client() else {
@@ -297,11 +310,13 @@ fn str_field<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
     input.get(key).and_then(Value::as_str).map(str::trim)
 }
 
-fn harness(hub: &Arc<Hub>, s: &Arc<Session>, name: &str, input: &Value) -> ToolOutput {
+async fn harness(hub: &Arc<Hub>, s: &Arc<Session>, name: &str, input: &Value) -> ToolOutput {
     match name {
         CONTEXT_WINDOW => context_window_tool(hub, s, input),
         TODO => todo_tool(hub, s, input),
         COMPACT_CONTEXT => compact_context_tool(s, input),
+        RELOAD_CONFIG => reload_config_tool(hub, s).await,
+        MCP_STATUS => mcp_status_tool(hub, s),
         _ => ToolOutput::err(format!("Unknown tool: {name}")),
     }
 }
@@ -380,6 +395,82 @@ fn compact_context_tool(s: &Arc<Session>, input: &Value) -> ToolOutput {
     }
     s.lock().pending_compact = Some(summary);
     ToolOutput::ok("After this batch of tool calls your context will be replaced by your summary.")
+}
+
+async fn reload_config_tool(hub: &Arc<Hub>, s: &Arc<Session>) -> ToolOutput {
+    let cwd = s.lock().info.cwd.clone();
+    let warnings = match crate::ops::reload_all(hub, Some(&cwd)).await {
+        Ok(w) => w,
+        Err(e) => return ToolOutput::err(format!("Reload failed: {e}")),
+    };
+    let cfg = s.lock().cfg.clone();
+    let model = cfg
+        .model
+        .as_ref()
+        .map_or_else(|| "none".to_string(), ref_proto::ModelRef::key);
+    let providers: Vec<&str> = cfg.providers.keys().map(String::as_str).collect();
+    let providers_text = if providers.is_empty() {
+        "none".to_string()
+    } else {
+        providers.join(", ")
+    };
+    let agents: Vec<&str> = cfg
+        .agents
+        .values()
+        .filter(|a| !a.hidden)
+        .map(|a| a.name.as_str())
+        .collect();
+    let agents_text = if agents.is_empty() {
+        "none".to_string()
+    } else {
+        agents.join(", ")
+    };
+    let mcp_lines = hub.mcp.status_lines(&cfg);
+    let mcp_text = if mcp_lines.is_empty() {
+        "none".to_string()
+    } else {
+        mcp_lines
+            .iter()
+            .map(|(name, status)| format!("{name} ({status})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut out = format!(
+        "Config reloaded.\ndefault_agent: {}\nmodel: {model}\nproviders ({}): {providers_text}\nagents ({}): {agents_text}\nmcp ({}): {mcp_text}\n",
+        cfg.default_agent,
+        providers.len(),
+        agents.len(),
+        mcp_lines.len(),
+    );
+    if warnings.is_empty() {
+        out.push_str("warnings: none");
+    } else {
+        out.push_str("warnings:");
+        for w in &warnings {
+            out.push_str(&format!("\n- {w}"));
+        }
+    }
+    ToolOutput::ok(out)
+}
+
+fn mcp_status_tool(hub: &Arc<Hub>, s: &Arc<Session>) -> ToolOutput {
+    let cfg = s.lock().cfg.clone();
+    let statuses = hub.mcp.status(&cfg);
+    if statuses.is_empty() {
+        return ToolOutput::ok("No MCP servers configured.");
+    }
+    let mut lines = Vec::new();
+    for st in statuses {
+        let mut head = format!("- {}: {}", st.name, st.status);
+        if let Some(err) = &st.error {
+            head.push_str(&format!(": {err}"));
+        }
+        lines.push(head);
+        if !st.tools.is_empty() {
+            lines.push(format!("  tools: {}", st.tools.join(", ")));
+        }
+    }
+    ToolOutput::ok(lines.join("\n"))
 }
 
 /// The todo statuses as prose: "pending, in_progress, completed or cancelled".
@@ -522,6 +613,163 @@ mod tests {
             "{}",
             out.text
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_session(id: &str, agent: &str, cwd: &str, cfg: Config) -> Arc<Session> {
+        Session::new(
+            ref_proto::SessionInfo {
+                id: id.into(),
+                name: id.into(),
+                title: String::new(),
+                agent: agent.into(),
+                model: ref_proto::ModelRef::default(),
+                cwd: cwd.into(),
+                created_at: 0,
+                updated_at: 0,
+                status: ref_proto::SessionStatus::Idle,
+                attached: 0,
+                live: true,
+                parent: None,
+                must_report: false,
+                context: Default::default(),
+                todos: Vec::new(),
+                busy_since: None,
+                last_error: None,
+                pinned_at: None,
+            },
+            Vec::new(),
+            Arc::new(cfg),
+            false,
+            false,
+        )
+    }
+
+    #[test]
+    fn ref_agent_gets_reload_config_and_mcp_status_only_by_default() {
+        let dir =
+            std::env::temp_dir().join(format!("ref-toolset-cfg-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = ref_config::load_in(None, &[], Some(&dir), &dir, &|_| None);
+        let names = |agent: &str| -> Vec<String> {
+            assemble(&cfg, agent, &[])
+                .into_iter()
+                .map(|e| e.def.name)
+                .collect()
+        };
+        let ref_tools = names("ref");
+        assert!(ref_tools.contains(&RELOAD_CONFIG.to_string()));
+        assert!(ref_tools.contains(&MCP_STATUS.to_string()));
+        for other in ["build", "plan", "explore"] {
+            let tools = names(other);
+            assert!(!tools.contains(&RELOAD_CONFIG.to_string()), "{other}");
+            assert!(!tools.contains(&MCP_STATUS.to_string()), "{other}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reload_config_tool_reloads_disk_changes_and_reports_warnings() {
+        let dir =
+            std::env::temp_dir().join(format!("ref-toolset-reload-{}", crate::util::random_hex(8)));
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("ref.json"), r#"{"default_agent": "build"}"#).unwrap();
+
+        let mut opts = crate::HubOptions::new(dir.join("data"));
+        opts.home = None;
+        let root = work.clone();
+        opts.config_loader =
+            Arc::new(move |cwd| ref_config::load_in(None, &[], Some(&root), cwd, &|_| None));
+        let hub = Hub::new(opts);
+        let init_cfg = hub.load_config(&work);
+        assert_eq!(init_cfg.default_agent, "build");
+        let s = test_session("ses_reload", "ref", &work.to_string_lossy(), init_cfg);
+        hub.insert_session(s.clone());
+
+        std::fs::write(
+            work.join("ref.json"),
+            r#"{"default_agent": "plan", "permission": {"bash": "maybe"}}"#,
+        )
+        .unwrap();
+
+        let out = dispatch(
+            hub.clone(),
+            s.clone(),
+            Kind::Harness,
+            RELOAD_CONFIG.into(),
+            json!({}),
+            CancellationToken::new(),
+            None,
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.text);
+        assert!(out.text.contains("Config reloaded."), "{}", out.text);
+        assert!(out.text.contains("default_agent: plan"), "{}", out.text);
+        assert!(out.text.contains("warnings:\n- "), "{}", out.text);
+        assert!(out.text.contains("maybe"), "{}", out.text);
+        assert_eq!(s.lock().cfg.default_agent, "plan");
+
+        drop(s);
+        drop(hub);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_status_tool_reports_empty_and_disabled_servers() {
+        let dir =
+            std::env::temp_dir().join(format!("ref-toolset-mcp-{}", crate::util::random_hex(8)));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut opts = crate::HubOptions::new(dir.join("data"));
+        opts.home = None;
+        let hub = Hub::new(opts);
+        let s = test_session("ses_mcp", "ref", "/tmp", Config::default());
+
+        let empty = dispatch(
+            hub.clone(),
+            s.clone(),
+            Kind::Harness,
+            MCP_STATUS.into(),
+            json!({}),
+            CancellationToken::new(),
+            None,
+        )
+        .await;
+        assert!(!empty.is_error, "{}", empty.text);
+        assert_eq!(empty.text, "No MCP servers configured.");
+
+        let mut cfg = Config::default();
+        cfg.mcp.insert(
+            "disabled_srv".into(),
+            ref_config::McpConfig::Local {
+                command: vec!["echo".into()],
+                environment: Default::default(),
+                cwd: None,
+                enabled: false,
+                timeout_ms: None,
+            },
+        );
+        s.lock().cfg = Arc::new(cfg);
+
+        let with_disabled = dispatch(
+            hub.clone(),
+            s.clone(),
+            Kind::Harness,
+            MCP_STATUS.into(),
+            json!({}),
+            CancellationToken::new(),
+            None,
+        )
+        .await;
+        assert!(!with_disabled.is_error, "{}", with_disabled.text);
+        assert!(
+            with_disabled.text.contains("- disabled_srv: disabled"),
+            "{}",
+            with_disabled.text
+        );
+
+        drop(s);
+        drop(hub);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

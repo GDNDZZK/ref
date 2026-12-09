@@ -73,28 +73,28 @@ pub(crate) fn peer_defs() -> Vec<ToolDef> {
     vec![
         def(
             LIST_SESSIONS,
-            "List sessions in this backend: name, id, agent, status, foreground/background, directory, title, and creator. By default lists live sessions only; set history: true to include closed history sessions, creator to filter by \"user\" or creator name/id, and page/page_size to paginate.",
+            "List sessions (name, id, agent, status, foreground/background, cwd, title, creator). Lists live sessions by default.",
             json!({"type": "object", "properties": {
-                "history": {"type": "boolean", "description": "Also include closed history sessions (newest first; live wins on duplicate id)."},
-                "creator": {"type": "string", "description": "Filter by creator: \"user\" for user-created sessions, or a creator session's name or id."},
-                "page": {"type": "integer", "minimum": 1, "description": "Page number, 1-based (default 1)."},
+                "history": {"type": "boolean", "description": "Include closed history sessions (newest first; live wins on duplicate id)."},
+                "creator": {"type": "string", "description": "Filter by \"user\" or a creator session's name or id."},
+                "page": {"type": "integer", "minimum": 1, "description": "1-based page number (default 1)."},
                 "page_size": {"type": "integer", "minimum": 1, "maximum": LIST_PAGE_SIZE_MAX,
                     "description": format!("Sessions per page (default {LIST_PAGE_SIZE_DEFAULT}, max {LIST_PAGE_SIZE_MAX}).")}
             }}),
         ),
         def(
             SEND_MESSAGE,
-            "Send a plain-text message to another live session, including while it is busy (it is read after its current step). The message arrives as a user message; the recipient can reply with send_message. Resolve the target with list_sessions first if unsure.",
+            "Send a plain-text message to another live session (read after its current step if busy); arrives as a user message and the recipient can reply with send_message.",
             json!({"type": "object", "properties": {
-                "to": {"type": "string", "description": "Session name or id (see list_sessions)."},
+                "to": {"type": "string", "description": "Target session name or id (see list_sessions)."},
                 "message": {"type": "string", "description": "Plain-text message body."}
             }, "required": ["to", "message"]}),
         ),
         def(
             MESSAGE_STATUS,
-            "Check whether a message sent with send_message is still queued, delivered into the recipient's context, or already read (the recipient responded since).",
+            "Check if a sent message is queued, delivered, or read (recipient responded since).",
             json!({"type": "object", "properties": {
-                "message_id": {"type": "string", "description": "Message id returned by send_message."}
+                "message_id": {"type": "string", "description": "Message id from send_message."}
             }, "required": ["message_id"]}),
         ),
         def(
@@ -114,28 +114,28 @@ pub(crate) fn spawn_defs() -> Vec<ToolDef> {
     vec![
         def(
             CREATE_SESSION,
-            "Create a new background session running another agent (see the list of available agents in the system prompt) and give it a task. It starts working immediately in parallel with you. With must_report (default true) it is required to report its result back to you with send_message.",
+            "Spawn a parallel background session running an available agent from the system prompt. With must_report (default true), it must report back via send_message.",
             json!({"type": "object", "properties": {
-                "name": {"type": "string", "description": "Peer name for the new session (any language; made unique automatically)."},
-                "agent": {"type": "string", "description": "Agent to run in the new session."},
-                "prompt": {"type": "string", "description": "Complete task description; the new session has none of your context."},
+                "name": {"type": "string", "description": "Peer name (made unique automatically)."},
+                "agent": {"type": "string", "description": "Agent to run."},
+                "prompt": {"type": "string", "description": "Complete task description (no shared context)."},
                 "cwd": {"type": "string", "description": "Working directory (default: yours; relative paths resolve against yours)."},
-                "must_report": {"type": "boolean", "description": "Require the session to report back to you with send_message (default true)."}
+                "must_report": {"type": "boolean", "description": "Require reporting back via send_message (default true)."}
             }, "required": ["name", "agent", "prompt"]}),
         ),
         def(
             CLOSE_SESSION,
-            "Stop and close a background session (for example one you created that has finished). Sessions a user is attached to (foreground) cannot be closed. The session stays in history.",
+            "Stop and close a background session (keeps history). Foreground sessions with an attached user cannot be closed.",
             json!({"type": "object", "properties": {
                 "session": {"type": "string", "description": "Session name or id."}
             }, "required": ["session"]}),
         ),
         def(
             RESUME_SESSION,
-            "Resume a closed history session so it becomes live again (or report its status if already live). Optionally send it a prompt message.",
+            "Make a closed history session live again (or return status if already live).",
             json!({"type": "object", "properties": {
                 "session": {"type": "string", "description": "Session name or id (see list_sessions with history: true)."},
-                "prompt": {"type": "string", "description": "Optional plain-text prompt message to send to the resumed session."}
+                "prompt": {"type": "string", "description": "Optional plain-text message to send after resuming."}
             }, "required": ["session"]}),
         ),
     ]

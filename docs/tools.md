@@ -11,6 +11,7 @@ Tool errors are returned to the model as results. They never end the session's t
 - [webfetch](#webfetch)
 - [Images](#images)
 - [Context tools](#context-tools)
+- [Configuration tools](#configuration-tools)
 - [question](#question)
 - [Cross-session tools](#cross-session-tools)
 - [MCP tools](#mcp-tools)
@@ -87,6 +88,13 @@ When a provider rejects a request with a stricter image limit in the error messa
 
 See [Context compaction](configuration.md#context-compaction).
 
+## Configuration tools
+
+Enabled only for the built-in `ref` agent by default (see [Permissions](configuration.md#permissions)):
+
+- `reload_config`: reloads `ref.json` and project configuration across all live sessions, reconciles MCP servers, and returns a summary of the effective config and any warnings.
+- `mcp_status`: returns each configured MCP server's status (`connected`, `connecting`, `failed`, or `disabled`), any connection error, and its exposed tool names.
+
 ## question
 
 `question` lets the model ask you one or more questions and wait for the answers: preferences, a decision between approaches, a clarification. It is opencode's tool of the same name, with one addition.
@@ -97,7 +105,7 @@ See [Context compaction](configuration.md#context-compaction).
 - The model gets your answers as the result. If you dismiss the question, the model is notified and continues. Interrupting the turn cancels the question.
 - A session waiting for an answer is shown as such in every window, in the session list too, and sends the "question" notification like a permission request does.
 
-Only the `build` and `plan` agents may ask by default; see [the `question` permission](configuration.md#permissions).
+Only the `build`, `plan`, and `ref` agents may ask by default; see [the `question` permission](configuration.md#permissions).
 
 ## Cross-session tools
 

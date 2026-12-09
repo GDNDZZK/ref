@@ -20,9 +20,10 @@ Column {
 		{ name: "plan", summary: qsTr("Read-only analysis and planning (edits denied, bash asks).") },
 		{ name: "general", summary: qsTr("Multi-step tasks in an independent session.") },
 		{ name: "explore", summary: qsTr("Fast, read-only codebase exploration.") },
+		{ name: "ref", summary: qsTr("Self-configuration assistant for ref, skills, and MCP servers.") },
 		{ name: "compaction", summary: qsTr("Hidden summarizer used during context compaction.") }
 	]
-	readonly property var builtinNames: ["build", "plan", "general", "explore", "compaction"]
+	readonly property var builtinNames: ["build", "plan", "general", "explore", "ref", "compaction"]
 
 	readonly property bool hasValidationError: {
 		void cardsRevision

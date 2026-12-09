@@ -94,6 +94,8 @@ pub struct Config {
     pub tui: Value,
     /// Directories that were scanned for config (for skills / agents discovery).
     pub config_dirs: Vec<PathBuf>,
+    /// Global directories that were scanned for config (lowest priority first).
+    pub global_config_dirs: Vec<PathBuf>,
     /// Top of the project when it was set explicitly instead of found by the git root.
     pub project_root: Option<PathBuf>,
     /// Non-fatal problems found while loading (shown to the user).
@@ -122,6 +124,7 @@ impl Default for Config {
             images_auto_resize: false,
             tui: Value::Null,
             config_dirs: Vec::new(),
+            global_config_dirs: Vec::new(),
             project_root: None,
             warnings: Vec::new(),
         }

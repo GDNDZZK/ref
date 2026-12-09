@@ -39,20 +39,20 @@ pub fn spec() -> ToolSpec {
     ToolSpec {
         name: NAME,
         description: format!(
-            "Run a shell command with `bash -c` (non-interactive, stdin closed) and return combined stdout+stderr.\n\
-- Each call runs in a fresh shell: use `cwd` instead of `cd`, and `&&` to chain dependent commands.\n\
-- `timeout` in seconds (default {DEFAULT_TIMEOUT_SECS}, max {MAX_TIMEOUT_SECS}; 0 = no timeout). On timeout the whole process group is killed.\n\
-- Output over {inline_kb}KB or {inline_lines} lines is truncated in the middle; the full output is saved to a file you can `read`.\n\
-- Prefer the dedicated tools for files: `read` (not cat/head/tail), `grep`, `find`, `edit`/`write` (not sed/echo redirection).\n\
-- Non-zero exit codes are reported as `[exit code N]`. Background jobs (`cmd &`) must redirect their output (e.g. `> log 2>&1 &`), otherwise it is lost once the command returns.\n\
-- Color is disabled (NO_COLOR=1, TERM=dumb) and pagers are set to `cat`."
+            "Run a non-interactive shell command via `bash -c` (stdin closed), returning combined stdout+stderr.\n\
+- Fresh shell per call: use `cwd` instead of `cd`, and `&&` to chain dependent commands.\n\
+- `timeout`: default {DEFAULT_TIMEOUT_SECS}s, max {MAX_TIMEOUT_SECS}s (0 = none); timeout kills the whole process group.\n\
+- Output >{inline_kb}KB or {inline_lines} lines is middle-truncated; full output is saved to a file for `read`.\n\
+- Prefer dedicated tools for files: `read` (not cat/head/tail), `grep`, `find`, `edit`/`write` (not sed/echo redirection).\n\
+- Non-zero exits report `[exit code N]`. Background jobs (`cmd &`) must redirect output (e.g. `> log 2>&1 &`) or it is lost.\n\
+- Sets `NO_COLOR=1`, `TERM=dumb`, and `PAGER=cat`."
         ),
         parameters: json!({
             "type": "object",
             "properties": {
-                "command": {"type": "string", "description": "Shell command to execute."},
-                "timeout": {"type": "integer", "minimum": 0, "description": format!("Timeout in seconds (default {DEFAULT_TIMEOUT_SECS}, max {MAX_TIMEOUT_SECS}; 0 disables the timeout).")},
-                "cwd": {"type": "string", "description": "Working directory, relative to the session directory (default: session directory)."}
+                "command": {"type": "string", "description": "Shell command to run."},
+                "timeout": {"type": "integer", "minimum": 0, "description": format!("Timeout in seconds (default {DEFAULT_TIMEOUT_SECS}, max {MAX_TIMEOUT_SECS}, 0 = none).")},
+                "cwd": {"type": "string", "description": "Working directory, relative to session cwd (default: session cwd)."}
             },
             "required": ["command"]
         }),

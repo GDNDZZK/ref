@@ -93,10 +93,16 @@ fn empty_config_has_builtins() {
     assert!(c.warnings.is_empty(), "{:?}", c.warnings);
     assert_eq!(c.default_agent, "build");
     let names: Vec<_> = c.agents.keys().cloned().collect();
-    assert_eq!(names, ["build", "compaction", "explore", "general", "plan"]);
+    assert_eq!(
+        names,
+        ["build", "compaction", "explore", "general", "plan", "ref"]
+    );
     let build = &c.agents["build"];
     assert!(build.can_spawn && build.creatable);
     assert!(!c.agents["plan"].can_spawn);
+    let ref_agent = &c.agents["ref"];
+    assert_eq!(ref_agent.mode, "all");
+    assert!(ref_agent.creatable && !ref_agent.can_spawn);
     assert!(c.providers.is_empty());
     assert_eq!(c.retry_max_delay, 600);
     assert!(c.retry_respect_headers);
@@ -106,6 +112,11 @@ fn empty_config_has_builtins() {
     assert!(c.compaction.auto);
     assert!(c.config_dirs.contains(&fx.home().join(".config/opencode")));
     assert!(c.config_dirs.contains(&fx.proj()));
+    assert!(
+        c.global_config_dirs
+            .contains(&fx.home().join(".config/opencode"))
+    );
+    assert!(!c.global_config_dirs.contains(&fx.proj()));
 }
 
 #[test]
@@ -749,11 +760,15 @@ fn real_config_sanity() {
     println!("warnings={:?}", c.warnings);
 }
 
-fn question_state(c: &Config, agent: &str) -> (bool, Action) {
+fn tool_state(c: &Config, agent: &str, tool: &str) -> (bool, Action) {
     (
-        c.tool_disabled(agent, "question"),
-        c.permission_for(agent, "question", ""),
+        c.tool_disabled(agent, tool),
+        c.permission_for(agent, tool, ""),
     )
+}
+
+fn question_state(c: &Config, agent: &str) -> (bool, Action) {
+    tool_state(c, agent, "question")
 }
 
 #[test]
@@ -763,9 +778,64 @@ fn question_is_allowed_for_build_and_plan_only() {
     let c = fx.load();
     assert_eq!(question_state(&c, "build"), (false, Action::Allow));
     assert_eq!(question_state(&c, "plan"), (false, Action::Allow));
+    assert_eq!(question_state(&c, "ref"), (false, Action::Allow));
     for denied in ["general", "explore", "compaction", "helper"] {
         assert_eq!(question_state(&c, denied), (true, Action::Deny), "{denied}");
     }
+}
+
+#[test]
+fn reload_config_and_mcp_status_are_allowed_for_ref_only_by_default() {
+    let fx = Fx::new();
+    fx.write_global_config(r#"{"agent": {"helper": {"mode": "subagent"}}}"#);
+    let c = fx.load();
+    for tool in ["reload_config", "mcp_status"] {
+        assert_eq!(
+            tool_state(&c, "ref", tool),
+            (false, Action::Allow),
+            "{tool}"
+        );
+        for denied in [
+            "build",
+            "plan",
+            "general",
+            "explore",
+            "compaction",
+            "helper",
+        ] {
+            assert_eq!(
+                tool_state(&c, denied, tool),
+                (true, Action::Deny),
+                "{denied} {tool}"
+            );
+        }
+    }
+
+    fx.write_global_config(r#"{"permission": {"reload_config": "allow", "mcp_status": "deny"}}"#);
+    let c = fx.load();
+    assert_eq!(
+        tool_state(&c, "build", "reload_config"),
+        (false, Action::Allow)
+    );
+    assert_eq!(tool_state(&c, "ref", "mcp_status"), (true, Action::Deny));
+
+    fx.write_global_config(
+        r#"{
+            "permission": {"mcp_status": "deny"},
+            "agent": {
+                "build": {"permission": {"reload_config": "allow", "mcp_status": "ask"}},
+                "ref": {"permission": {"reload_config": "deny"}}
+            }
+        }"#,
+    );
+    let c = fx.load();
+    assert_eq!(
+        tool_state(&c, "build", "reload_config"),
+        (false, Action::Allow)
+    );
+    assert_eq!(tool_state(&c, "build", "mcp_status"), (false, Action::Ask));
+    assert_eq!(tool_state(&c, "ref", "reload_config"), (true, Action::Deny));
+    assert_eq!(tool_state(&c, "ref", "mcp_status"), (true, Action::Deny));
 }
 
 #[test]

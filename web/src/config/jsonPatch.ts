@@ -182,12 +182,12 @@ export function isSecretPlaceholder(value: string): boolean {
   return SECRET_PLACEHOLDER.test(value)
 }
 
-export const BUILTIN_AGENTS = ['build', 'plan', 'general', 'explore', 'compaction'] as const
+export const BUILTIN_AGENTS = ['build', 'plan', 'general', 'explore', 'ref', 'compaction'] as const
 export type BuiltinAgentName = (typeof BUILTIN_AGENTS)[number]
 
 export interface BuiltinAgentMeta {
   name: BuiltinAgentName
-  mode: 'primary' | 'subagent'
+  mode: 'primary' | 'subagent' | 'all'
   hidden: boolean
   canSpawnDefault: boolean
 }
@@ -197,6 +197,7 @@ export const BUILTIN_AGENT_META: readonly BuiltinAgentMeta[] = [
   { name: 'plan', mode: 'primary', hidden: false, canSpawnDefault: false },
   { name: 'general', mode: 'subagent', hidden: false, canSpawnDefault: false },
   { name: 'explore', mode: 'subagent', hidden: false, canSpawnDefault: false },
+  { name: 'ref', mode: 'all', hidden: false, canSpawnDefault: false },
   { name: 'compaction', mode: 'primary', hidden: true, canSpawnDefault: false },
 ]
 
