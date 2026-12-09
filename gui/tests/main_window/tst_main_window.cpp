@@ -5905,8 +5905,11 @@ void TestMainWindow::delayedToolButtonsAndComposerEscPriorityWorkCleanly()
 	                              {u"input"_s, QJsonObject{{u"command"_s, u"sleep 5"_s}}},
 	                              {u"state"_s, u"delayed"_s},
 	                              {u"run_at"_s, 9999999999999LL}};
-	f.stub.setMessages(u"ses_a"_s, {QJsonObject{{u"id"_s, u"m_delay"_s}, {u"role"_s, u"assistant"_s}, {u"time"_s, 10}, {u"parts"_s, QJsonArray{delayedPart}}}});
-
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_a"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"message"_s},
+	                                      {u"message"_s, QJsonObject{{u"id"_s, u"m_delay"_s}, {u"role"_s, u"assistant"_s}, {u"time"_s, 100}, {u"parts"_s, QJsonArray{delayedPart}}}}}}});
+	QTRY_VERIFY(f.workspace->current()->lastToolDelayed());
 	QQmlEngine engine;
 	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
 	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
@@ -5928,7 +5931,18 @@ void TestMainWindow::delayedToolButtonsAndComposerEscPriorityWorkCleanly()
 	QTRY_VERIFY([&] {
 		runNowBtn = findItem(window->contentItem(), [](QQuickItem* item) { return item->objectName() == u"toolDelayRunNowButton"_s; });
 		cancelBtn = findItem(window->contentItem(), [](QQuickItem* item) { return item->objectName() == u"toolDelayCancelButton"_s; });
-		return runNowBtn != nullptr && cancelBtn != nullptr && runNowBtn->isVisible() && cancelBtn->isVisible();
+		if(!runNowBtn || !cancelBtn || !runNowBtn->isVisible() || !cancelBtn->isVisible())
+		{
+			return false;
+		}
+		if(runNowBtn->width() <= 0 || runNowBtn->height() <= 0)
+		{
+			return false;
+		}
+		QQuickItem* composer = findByTypePrefix(window->contentItem(), "Composer");
+		const qreal bottomLimit = composer ? composer->mapToScene(QPointF(0, 0)).y() : window->height();
+		const QPointF pt = runNowBtn->mapToScene(QPointF(runNowBtn->width() / 2.0, runNowBtn->height() / 2.0));
+		return pt.y() > 0 && pt.y() < bottomLimit;
 	}());
 	const QPoint runNowPt = runNowBtn->mapToScene(QPointF(runNowBtn->width() / 2.0, runNowBtn->height() / 2.0)).toPoint();
 	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, runNowPt);

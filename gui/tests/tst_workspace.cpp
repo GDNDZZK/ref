@@ -1521,6 +1521,8 @@ void TestWorkspace::permissionKeysComeAfterTheGuardAndTakeTheTyping()
 
 	// Third permission: Esc immediately denies.
 	sendPerm(u"msg_3"_s, u"call_3"_s);
+	QTRY_COMPARE(session->permissionCount(), 2);
+	f.fake.send({{u"kind"_s, u"event"_s}, {u"session_id"_s, u"ses_a"_s}, {u"event"_s, QJsonObject{{u"type"_s, u"permission_resolved"_s}, {u"call_id"_s, u"call_2"_s}}}});
 	f.fake.send({{u"kind"_s, u"event"_s},
 	             {u"session_id"_s, u"ses_a"_s},
 	             {u"event"_s, QJsonObject{{u"type"_s, u"part"_s},

@@ -1189,7 +1189,6 @@ fn tool_status_spans(
     w: usize,
 ) -> (Vec<Span<'static>>, Vec<(usize, usize, Hit)>) {
     let mut right: Vec<Span<'static>> = Vec::new();
-    let mut zones: Vec<(usize, usize, Hit)> = Vec::new();
     match t.state {
         ToolState::Streaming => right.push(Span::styled("writing…", theme::muted())),
         ToolState::AwaitingPermission => right.push(Span::styled(
@@ -1203,7 +1202,7 @@ fn tool_status_spans(
                     format!("runs in {secs}s · esc to cancel"),
                     theme::fg(theme::WARNING),
                 ));
-                return (right, zones);
+                return (right, Vec::new());
             }
             let build_buttons =
                 |include_clock: bool| -> (Vec<Span<'static>>, Vec<(usize, usize, Hit)>) {
@@ -1272,7 +1271,7 @@ fn tool_status_spans(
                 format!("runs in {secs}s")
             };
             right.push(Span::styled(label, theme::fg(theme::WARNING)));
-            return (right, zones);
+            return (right, Vec::new());
         }
         ToolState::Running => right.push(Span::styled(
             format!("running {}", text::fmt_elapsed(cx.now - t.time)),
@@ -1301,7 +1300,7 @@ fn tool_status_spans(
             theme::fg(theme::DIM),
         ));
     }
-    (right, zones)
+    (right, Vec::new())
 }
 
 /// Errors: the first output line under the collapsed header.

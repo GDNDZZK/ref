@@ -6682,6 +6682,8 @@ fn single_line_editor_horizontal_scroll_and_help_and_narrow_permission() {
             preview: None,
         },
     });
+    render(&mut app, 80, 22);
+    app.perm.as_mut().unwrap().opened -= crate::ui::dialog::OPEN_SETTLE;
     let (_, wide_s) = render(&mut app, 80, 22);
     assert!(
         wide_s.contains("^↵/^Y")
