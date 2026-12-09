@@ -6158,17 +6158,24 @@ void TestMainWindow::customProviderModelBooleanSwitchesAndResetOperateByRealMous
 	const auto scrollIntoView = [window](QQuickItem* scroller, QQuickItem* target) {
 		QQuickItem* contentItem = scroller->property("contentItem").value<QQuickItem*>();
 		QVERIFY(contentItem);
-		QTRY_VERIFY(scroller->property("contentHeight").toReal() + 1.0
-		            >= target->mapToItem(contentItem, QPointF(0.0, 0.0)).y() + target->height());
+		QTRY_VERIFY(target->isVisible() && target->width() > 0.0 && target->height() > 0.0
+		            && target->mapToItem(contentItem, QPointF(0.0, 0.0)).x() + target->width() <= scroller->width() + 1.0
+		            && scroller->property("contentHeight").toReal() + 1.0
+		                   >= target->mapToItem(contentItem, QPointF(0.0, 0.0)).y() + target->height());
 		const QPointF inContent = target->mapToItem(contentItem, QPointF(0.0, 0.0));
 		const qreal viewH = scroller->height();
 		const qreal maxY = std::max(0.0, scroller->property("contentHeight").toReal() - viewH);
 		scroller->setProperty("contentY", std::clamp(inContent.y() - viewH / 2.0 + target->height() / 2.0, 0.0, maxY));
 		QCoreApplication::processEvents();
 		const QPointF targetCenter = target->mapToScene(QPointF(target->width() / 2.0, target->height() / 2.0));
-		const qreal scrollerTop = scroller->mapToScene(QPointF(0.0, 0.0)).y();
+		const QPointF scrollerTopLeft = scroller->mapToScene(QPointF(0.0, 0.0));
+		const qreal scrollerTop = scrollerTopLeft.y();
 		const qreal scrollerBottom = scrollerTop + viewH;
+		const qreal scrollerLeft = scrollerTopLeft.x();
+		const qreal scrollerRight = scrollerLeft + scroller->width();
+		QVERIFY(targetCenter.x() > scrollerLeft && targetCenter.x() < scrollerRight);
 		QVERIFY(targetCenter.y() > scrollerTop && targetCenter.y() < scrollerBottom);
+		QVERIFY(targetCenter.x() >= 0.0 && targetCenter.x() < window->width());
 		QVERIFY(targetCenter.y() >= 0.0 && targetCenter.y() < window->height());
 	};
 
