@@ -10342,3 +10342,327 @@ fn permission_modal_new_shortcuts_immediate_and_typing_passthrough() {
         Request::PermissionReply { call_id, allow: false, always: false, .. } if call_id == "c_esc"
     )));
 }
+
+#[test]
+fn strip_session_envelope_handles_peer_spawn_and_fallbacks() {
+    use crate::ui::message::strip_session_envelope;
+    let peer = MessageSource::Peer {
+        from_id: "ses_w1".into(),
+        from_name: "worker-1".into(),
+        msg_id: "pm_1".into(),
+    };
+    let spawn = MessageSource::Spawn {
+        from_id: "ses_parent".into(),
+        from_name: "main".into(),
+    };
+
+    // Peer: strips header and footer plus outer blank lines, preserves internal blank lines.
+    let peer_raw = "[Message from session \"worker-1\" (id ses_w1)]\n\nFirst paragraph\n\nSecond paragraph\n\n[Reply with send_message to \"ses_w1\" if a reply is needed.]";
+    assert_eq!(
+        strip_session_envelope(&peer, peer_raw),
+        "First paragraph\n\nSecond paragraph"
+    );
+
+    // Spawn: strips header and report reminder footer.
+    let spawn_raw = "[Session created by \"main\" (id ses_parent)]\nImplement feature X\n[When you finish or get blocked, report the result to \"main\" with send_message (to: \"ses_parent\").]";
+    assert_eq!(
+        strip_session_envelope(&spawn, spawn_raw),
+        "Implement feature X"
+    );
+
+    // Spawn without footer (must_report: false).
+    let spawn_no_footer = "[Session created by \"main\" (id ses_parent)]\nOnly header";
+    assert_eq!(
+        strip_session_envelope(&spawn, spawn_no_footer),
+        "Only header"
+    );
+
+    // No envelope: preserves original text.
+    assert_eq!(strip_session_envelope(&peer, "plain body"), "plain body");
+    assert_eq!(
+        strip_session_envelope(&MessageSource::Human, peer_raw),
+        peer_raw
+    );
+
+    // Fallback to raw when stripping leaves empty / whitespace-only body.
+    let empty_after_strip = "[Message from session \"worker-1\" (id ses_w1)]\n   \n[Reply with send_message to \"ses_w1\" if a reply is needed.]";
+    assert_eq!(
+        strip_session_envelope(&peer, empty_after_strip),
+        empty_after_strip
+    );
+
+    // Empty input: returns empty string untouched.
+    assert_eq!(strip_session_envelope(&peer, ""), "");
+    assert_eq!(strip_session_envelope(&spawn, ""), "");
+    assert_eq!(strip_session_envelope(&MessageSource::Human, ""), "");
+
+    // CRLF line endings: strips envelope and normalizes retained lines with `\n`.
+    let peer_crlf = "[Message from session \"worker-1\" (id ses_w1)]\r\n\r\nLine 1\r\nLine 2\r\n\r\n[Reply with send_message to \"ses_w1\" if a reply is needed.]\r\n";
+    assert_eq!(strip_session_envelope(&peer, peer_crlf), "Line 1\nLine 2");
+    let spawn_crlf = "[Session created by \"main\" (id ses_parent)]\r\nTask line\r\n[When you finish or get blocked, report the result to \"main\" with send_message (to: \"ses_parent\").]\r\n";
+    assert_eq!(strip_session_envelope(&spawn, spawn_crlf), "Task line");
+}
+
+#[test]
+fn peer_and_spawn_collapse_by_default_click_name_opens_session_and_toggle_renders_rich_text() {
+    use crate::ui::Hit;
+    use crossterm::event::{MouseButton, MouseEventKind};
+
+    let peer_src = MessageSource::Peer {
+        from_id: "ses_worker".into(),
+        from_name: "worker-1".into(),
+        msg_id: "pm_1".into(),
+    };
+    let spawn_src = MessageSource::Spawn {
+        from_id: "ses_parent".into(),
+        from_name: "main".into(),
+    };
+    let peer_raw = "[Message from session \"worker-1\" (id ses_worker)]\n**Important** $x^2$\n\n```rust\nlet x = 1;\n```\n[Reply with send_message to \"ses_worker\" if a reply is needed.]";
+    let spawn_raw = "[Session created by \"main\" (id ses_parent)]\nTask *details*\n[When you finish or get blocked, report the result to \"main\" with send_message (to: \"ses_parent\").]";
+
+    let make_app = || {
+        let (mut app, mut rx) = test_app_with_requests(false);
+        let inf = app.views[TEST_SESSION].info.clone();
+        let msgs = vec![
+            msg("p1", Role::User, peer_src.clone(), ts(14, 5, 0), peer_raw),
+            msg("s1", Role::User, spawn_src.clone(), ts(14, 5, 5), spawn_raw),
+        ];
+        app.views
+            .get_mut(TEST_SESSION)
+            .unwrap()
+            .load_snapshot(SessionSnapshot {
+                info: inf,
+                messages: msgs,
+                more_before: false,
+                total_messages: 2,
+                start_seq: 0,
+                layout_metas: vec![],
+                last_compaction_seq: None,
+                pending_permissions: vec![],
+                pending_questions: vec![],
+                queued: vec![],
+            });
+        let _ = drain_requests(&mut rx);
+        (app, rx)
+    };
+
+    // 1. Default collapsed state: only header lines shown; body, envelope, and meta hidden.
+    let (mut app, mut rx) = make_app();
+    let (term, s) = render(&mut app, 100, 40);
+    assert!(s.contains("▸ ↘ message from \"worker-1\""), "{s}");
+    assert!(s.contains("▸ ↘ created by \"main\""), "{s}");
+    assert!(!s.contains("Important"), "{s}");
+    assert!(!s.contains("let x = 1;"), "{s}");
+    assert!(!s.contains("Task details"), "{s}");
+    assert!(!s.contains("[Message from session"), "{s}");
+    assert!(!s.contains("[Reply with send_message"), "{s}");
+    assert!(!s.contains("[Session created by"), "{s}");
+    assert!(!s.contains("[When you finish or get blocked"), "{s}");
+    assert!(!s.contains("⧉ copy"), "{s}");
+
+    // Check hit zones on the Peer header: name hits OpenSession (is_button), surrounding hits Toggle.
+    let peer_y = s
+        .lines()
+        .position(|l| l.contains("▸ ↘ message from \"worker-1\""))
+        .expect("peer header row") as u16;
+    let peer_line = s.lines().nth(peer_y as usize).unwrap();
+    let open_quote_x = text::width(peer_line.split("\"worker-1\"").next().unwrap()) as u16;
+    let name_x = open_quote_x + 1;
+    let name_end_x = open_quote_x + text::width("worker-1") as u16;
+    let close_quote_x = name_end_x + 1;
+    {
+        let v = app.views.get_mut(TEST_SESSION).unwrap();
+        assert!(matches!(
+            v.chat.hit_at(name_x, peer_y),
+            Some(ref h) if matches!(h, Hit::OpenSession { session_id } if session_id == "ses_worker") && h.is_button()
+        ));
+        assert_eq!(
+            v.chat.hit_at(name_end_x, peer_y),
+            Some(Hit::OpenSession {
+                session_id: "ses_worker".into(),
+            })
+        );
+        assert_eq!(
+            v.chat.hit_at(open_quote_x, peer_y),
+            Some(Hit::Toggle {
+                msg: "p1".into(),
+                part: 0,
+            })
+        );
+        assert_eq!(
+            v.chat.hit_at(close_quote_x, peer_y),
+            Some(Hit::Toggle {
+                msg: "p1".into(),
+                part: 0,
+            })
+        );
+    }
+    let _ = term;
+
+    // Clicking the sender name switches to the source session.
+    crate::input::handle(
+        &mut app,
+        mouse(MouseEventKind::Down(MouseButton::Left), name_x, peer_y),
+    );
+    crate::input::handle(
+        &mut app,
+        mouse(MouseEventKind::Up(MouseButton::Left), name_x, peer_y),
+    );
+    assert_eq!(app.current.as_deref(), Some("ses_worker"));
+    assert!(drain_requests(&mut rx).iter().any(|f| matches!(
+        &f.req,
+        Request::Attach { session_id, foreground: true, .. } if session_id == "ses_worker"
+    )));
+
+    // 2. Clicking outside the sender name toggles expansion and renders stripped rich text.
+    let (mut app, _rx) = make_app();
+    let (term, s) = render(&mut app, 100, 40);
+    let peer_y = s
+        .lines()
+        .position(|l| l.contains("▸ ↘ message from \"worker-1\""))
+        .unwrap() as u16;
+    let arrow_x = find_col(&term, peer_y, "▸").unwrap();
+    crate::input::handle(
+        &mut app,
+        mouse(MouseEventKind::Down(MouseButton::Left), arrow_x, peer_y),
+    );
+    crate::input::handle(
+        &mut app,
+        mouse(MouseEventKind::Up(MouseButton::Left), arrow_x, peer_y),
+    );
+    let (term, s) = render(&mut app, 100, 40);
+    assert!(s.contains("▾ ↘ message from \"worker-1\""), "{s}");
+    assert!(s.contains("Important") && s.contains("x²"), "{s}");
+    assert!(s.contains("let x = 1;"), "{s}");
+    assert!(s.contains("⧉ copy"), "{s}");
+    assert!(!s.contains("[Message from session"), "{s}");
+    assert!(!s.contains("[Reply with send_message"), "{s}");
+    // Bubble fills background on text spans while code blocks keep theme::ELEMENT.
+    let text_y = s.lines().position(|l| l.contains("Important")).unwrap() as u16;
+    let text_x = find_col(&term, text_y, "I").unwrap();
+    assert_eq!(
+        term.backend().buffer()[(text_x, text_y)].bg,
+        crate::ui::theme::PANEL
+    );
+    let code_y = s.lines().position(|l| l.contains("let x = 1;")).unwrap() as u16;
+    let code_x = find_col(&term, code_y, "l").unwrap();
+    assert_eq!(
+        term.backend().buffer()[(code_x, code_y)].bg,
+        crate::ui::theme::ELEMENT
+    );
+    // Stored raw message text remains untouched for copying.
+    assert_eq!(
+        app.views[TEST_SESSION].message_at(0).unwrap().raw_text(),
+        peer_raw
+    );
+
+    // 3. Compact (split-tile) rendering also strips envelopes.
+    let cx = crate::ui::message::Ctx {
+        agents: &[],
+        models: &[],
+        toggled: None,
+        show_all: None,
+        details: false,
+        thinking: false,
+        now: 0,
+        tick: 0,
+        compact: true,
+        session_agent: "build",
+        stale: false,
+        context_start: false,
+    };
+    let compact_rows =
+        crate::ui::message::render(app.views[TEST_SESSION].message_at(0).unwrap(), &cx, 60);
+    let compact_text: String = compact_rows
+        .iter()
+        .map(|r| {
+            r.line
+                .spans
+                .iter()
+                .map(|sp| sp.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(compact_text.contains("**Important**"), "{compact_text}");
+    assert!(
+        !compact_text.contains("[Message from session"),
+        "{compact_text}"
+    );
+    assert!(
+        !compact_text.contains("[Reply with send_message"),
+        "{compact_text}"
+    );
+}
+
+#[test]
+fn session_source_header_narrow_truncation_clamps_or_drops_open_session_zone() {
+    use crate::ui::Hit;
+    let long_name = "very-long-worker-session-name";
+    let m = msg(
+        "p_narrow",
+        Role::User,
+        MessageSource::Peer {
+            from_id: "ses_worker".into(),
+            from_name: long_name.into(),
+            msg_id: "pm_1".into(),
+        },
+        ts(14, 6, 0),
+        "body",
+    );
+    let cx = crate::ui::message::Ctx {
+        agents: &[],
+        models: &[],
+        toggled: None,
+        show_all: None,
+        details: false,
+        thinking: false,
+        now: 0,
+        tick: 0,
+        compact: false,
+        session_agent: "build",
+        stale: false,
+        context_start: false,
+    };
+
+    // Partially truncated `from_name`: OpenSession zone stays within rendered width `w`.
+    let w = 26usize;
+    let rows = crate::ui::message::render(&m, &cx, w);
+    let row = &rows[0];
+    let open_zones: Vec<_> = row
+        .hits
+        .iter()
+        .filter(|z| matches!(z.hit, Hit::OpenSession { .. }))
+        .collect();
+    assert_eq!(open_zones.len(), 1);
+    assert!(open_zones[0].x1 > open_zones[0].x0);
+    assert!(
+        open_zones[0].x1 as usize <= w,
+        "zone {:?} exceeds {w}",
+        open_zones[0]
+    );
+    assert!(matches!(
+        row.hit_at(open_zones[0].x0),
+        Some(Hit::OpenSession { session_id }) if session_id == "ses_worker"
+    ));
+    assert!(matches!(
+        row.hit_at(open_zones[0].x1),
+        Some(Hit::Toggle { msg, part: 0 }) if msg == "p_narrow"
+    ));
+
+    // Very narrow width (`w = 20`): `from_name` is truncated away completely, so no OpenSession zone is emitted.
+    let narrow_rows = crate::ui::message::render(&m, &cx, 20);
+    let narrow_row = &narrow_rows[0];
+    assert!(
+        !narrow_row
+            .hits
+            .iter()
+            .any(|z| matches!(z.hit, Hit::OpenSession { .. })),
+        "unexpected OpenSession zone when from_name is truncated away: {:?}",
+        narrow_row.hits
+    );
+    assert!(matches!(
+        narrow_row.hit_at(3),
+        Some(Hit::Toggle { msg, part: 0 }) if msg == "p_narrow"
+    ));
+}

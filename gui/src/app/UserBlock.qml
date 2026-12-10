@@ -8,9 +8,9 @@ import RefGui
 // shell command added in the middle of a turn. Short messages hug their text.
 //
 // What the message is shows in its bubble: the user's own is tinted, messages from other
-// sessions carry an info bar and a header, reminders and shell output a warning bar. The
-// summary that replaces the history after a compaction is a divider with a pill that
-// unfolds it.
+// sessions carry an info bar and a header with a clickable source link and collapsible
+// rich body, reminders and shell output a warning bar. The summary that replaces the
+// history after a compaction is a divider with a pill that unfolds it.
 Block {
 	id: block
 
@@ -18,19 +18,22 @@ Block {
 	required property bool opensTurn
 	required property string source
 	required property string sender
+	required property string senderId
 	required property real time
 	required property bool expanded
-	required rawContent
+	required property var richBlocks
 
 	readonly property bool isCompaction: source === MessageSource.compaction
 	readonly property bool isShell: source === MessageSource.shell
+	readonly property bool isSessionMessage: source === MessageSource.peer || source === MessageSource.spawn
+	readonly property bool hasSessionLink: isSessionMessage && senderId !== ""
 	readonly property bool hasMarker: source !== MessageSource.human && !isCompaction
 	readonly property int markerBarWidth: 3
 	readonly property int markerGap: 10
 	readonly property int headerGap: 6
 
 	property bool ready: false
-	folding: summaryAnim.running
+	folding: summaryAnim.running || sessionBodyAnim.running
 	Component.onCompleted: ready = true
 
 	// Who the message is from, as its header says it, by source.
@@ -190,23 +193,25 @@ Block {
 
 				sourceComponent: Item {
 					width: summaryLoader.width
-					height: summaryText.height
+					height: summaryContent.height
 
 					Rectangle {
 						width: summary.barWidth
-						height: summaryText.height
+						height: summaryContent.height
 						radius: width / 2
 						color: Theme.accent
 					}
-					ProseText {
-						id: summaryText
+					RichContent {
+						id: summaryContent
 						x: summary.barWidth + summary.textGap
-						width: parent.width - x
-						textFormat: TextEdit.MarkdownText
-						text: block.content
-						rawMarkdown: block.rawContent
-						color: Theme.textMuted
-						font.pixelSize: Theme.compactFontSize
+						contentWidth: parent.width - x
+						segments: block.richBlocks
+						textColor: Theme.textMuted
+						fontSize: Theme.compactFontSize
+						onImageClicked: image => {
+							if (block.chat)
+								block.chat.imageClicked(image)
+						}
 					}
 				}
 			}
@@ -218,11 +223,14 @@ Block {
 			readonly property int horizontalPadding: 14
 			readonly property int verticalPadding: 9
 			readonly property real markerIndent: block.hasMarker ? block.markerBarWidth + block.markerGap : 0
+			readonly property real contentWidth: Math.max(0, block.columnWidth - 2 * horizontalPadding - markerIndent)
 			readonly property real textWidth: Math.max(message.width, markerRow.visible ? markerRow.width : 0)
 
 			visible: !block.isCompaction
-			width: markerIndent + textWidth + 2 * horizontalPadding
-			height: (markerRow.visible ? markerRow.height + block.headerGap : 0) + message.height + 2 * verticalPadding
+			width: block.isSessionMessage ? block.columnWidth : (markerIndent + textWidth + 2 * horizontalPadding)
+			height: block.isSessionMessage
+				? (sessionHeader.height + sessionBody.height + 2 * verticalPadding)
+				: ((markerRow.visible ? markerRow.height + block.headerGap : 0) + message.height + 2 * verticalPadding)
 			radius: Theme.radiusLarge
 			color: block.bubbleColor()
 			border.color: block.hasMarker ? Theme.border : Theme.userBubbleBorder
@@ -232,14 +240,14 @@ Block {
 				x: bubble.horizontalPadding
 				y: bubble.verticalPadding
 				width: block.markerBarWidth
-				height: bubble.height - 2 * bubble.verticalPadding
+				height: Math.max(0, bubble.height - 2 * bubble.verticalPadding)
 				radius: width / 2
 				color: block.marker.color
 			}
 
 			Row {
 				id: markerRow
-				visible: block.hasMarker
+				visible: block.hasMarker && !block.isSessionMessage
 				x: bubble.horizontalPadding + bubble.markerIndent
 				y: bubble.verticalPadding
 				spacing: 6
@@ -262,13 +270,159 @@ Block {
 
 			ProseText {
 				id: message
+				visible: !block.isCompaction && !block.isSessionMessage
 				x: bubble.horizontalPadding + bubble.markerIndent
 				y: bubble.verticalPadding + (markerRow.visible ? markerRow.height + block.headerGap : 0)
-				width: Math.min(implicitWidth, block.columnWidth - 2 * bubble.horizontalPadding - bubble.markerIndent)
+				width: Math.min(implicitWidth, bubble.contentWidth)
 				textFormat: block.isShell ? TextEdit.MarkdownText : TextEdit.PlainText
-				text: block.isCompaction ? "" : block.content
-				highlightImageTokens: !block.isShell && !block.isCompaction
+				text: block.isCompaction || block.isSessionMessage ? "" : block.content
+				highlightImageTokens: !block.isShell && !block.isCompaction && !block.isSessionMessage
 				font.family: block.isShell ? Theme.monoFamily : font.family
+			}
+
+			Item {
+				id: sessionHeader
+				visible: block.isSessionMessage
+				enabled: block.isSessionMessage
+				x: bubble.horizontalPadding + bubble.markerIndent
+				y: bubble.verticalPadding
+				width: bubble.contentWidth
+				height: Math.max(senderLinkRow.implicitHeight, sessionChevron.implicitHeight)
+
+				Item {
+					id: senderLink
+					objectName: "sessionMessageSenderLink"
+					property bool tipWanted: false
+					anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
+					width: Math.min(senderIcon.width + senderLinkRow.spacing + senderTitle.implicitWidth, Math.max(0, sessionHeader.width - sessionChevron.implicitWidth - 8))
+					Accessible.role: Accessible.Button
+					Accessible.name: block.marker.title
+					Accessible.description: block.senderId !== "" ? qsTr("Jump to source session") : ""
+
+					Row {
+						id: senderLinkRow
+						anchors.verticalCenter: parent.verticalCenter
+						spacing: 6
+
+						Icon {
+							id: senderIcon
+							anchors.verticalCenter: parent.verticalCenter
+							name: block.marker.icon
+							size: 16
+							color: block.marker.textColor
+						}
+						Text {
+							id: senderTitle
+							textFormat: Text.PlainText
+							anchors.verticalCenter: parent.verticalCenter
+							width: Math.max(0, senderLink.width - senderIcon.width - senderLinkRow.spacing)
+							elide: Text.ElideRight
+							text: block.marker.title
+							color: block.marker.textColor
+							font.pixelSize: Theme.smallFontSize
+							font.bold: true
+							font.underline: block.hasSessionLink && senderLinkHover.hovered
+						}
+					}
+
+					HoverHandler {
+						id: senderLinkHover
+						enabled: block.hasSessionLink
+						cursorShape: block.hasSessionLink ? Qt.PointingHandCursor : Qt.ArrowCursor
+						onHoveredChanged: {
+							if (hovered && block.hasSessionLink)
+								senderLink.tipWanted = true
+						}
+					}
+					TapHandler {
+						enabled: block.hasSessionLink
+						onTapped: {
+							if (block.chat && block.senderId !== "")
+								block.chat.sessionRequested(block.senderId)
+						}
+					}
+					Loader {
+						active: block.hasSessionLink && senderLink.tipWanted
+						sourceComponent: PlainToolTip {
+							parent: senderLink
+							visible: block.hasSessionLink && senderLinkHover.hovered
+							text: qsTr("Jump to source session")
+						}
+					}
+				}
+
+				Item {
+					id: sessionToggle
+					objectName: "sessionMessageToggle"
+					anchors {
+						left: block.hasSessionLink ? senderLink.right : parent.left
+						right: parent.right
+						top: parent.top
+						bottom: parent.bottom
+					}
+
+					Chevron {
+						id: sessionChevron
+						anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+						rotation: block.expanded ? 90 : 0
+						Behavior on rotation { NumberAnimation { duration: Motion.standard; easing.type: Motion.ease } }
+					}
+
+					HoverHandler { cursorShape: Qt.PointingHandCursor }
+					TapHandler { onTapped: block.toggleExpanded() }
+					Accessible.role: Accessible.Button
+					Accessible.name: block.marker.title
+				}
+			}
+
+			Item {
+				id: sessionBody
+
+				property bool bodyLoaded: false
+				property real openProgress: block.isSessionMessage && block.expanded && bodyLoaded ? 1 : 0
+				readonly property real contentHeight: sessionBodyLoader.item && (sessionBodyLoader.item as Item).height > 0
+					? (sessionBodyLoader.item as Item).height + block.headerGap
+					: 0
+
+				visible: block.isSessionMessage && (block.expanded || openProgress > 0)
+				x: bubble.horizontalPadding + bubble.markerIndent
+				y: bubble.verticalPadding + sessionHeader.height
+				width: bubble.contentWidth
+				height: openProgress === 1 ? contentHeight : Math.round(contentHeight * openProgress)
+				clip: true
+
+				Behavior on openProgress {
+					enabled: block.ready
+					NumberAnimation { id: sessionBodyAnim; duration: Motion.standard; easing.type: Motion.ease }
+				}
+
+				Loader {
+					id: sessionBodyLoader
+					y: block.headerGap
+					width: parent.width
+					active: block.isSessionMessage && (block.expanded || sessionBody.openProgress > 0)
+
+					sourceComponent: RichContent {
+						contentWidth: sessionBodyLoader.width
+						segments: block.richBlocks
+						onImageClicked: image => {
+							if (block.chat)
+								block.chat.imageClicked(image)
+						}
+					}
+					onLoaded: {
+						if (!block.ready) {
+							sessionBody.bodyLoaded = true
+							return
+						}
+						Qt.callLater(() => {
+							if (!sessionBodyLoader || !sessionBodyLoader.item || !block || !block.expanded)
+								return
+							sessionBody.bodyLoaded = true
+						})
+					}
+					onActiveChanged: if (!active) sessionBody.bodyLoaded = false
+				}
 			}
 		}
 	}

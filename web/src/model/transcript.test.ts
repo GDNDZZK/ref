@@ -109,6 +109,7 @@ describe('Transcript: loading', () => {
     const users = transcript.blocks.flatMap((block) => (block.kind === 'user' ? [block] : []))
     expect(users.map((b) => b.opensTurn)).toEqual([false, false, false, true])
     expect(users[3]?.senderName).toBe('other')
+    expect(users[3]?.senderId).toBe('x')
   })
 
   it('reset replaces the history', () => {

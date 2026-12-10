@@ -76,6 +76,8 @@ private slots:
 	void marksEarlierWindowStaleWhenLastCompactionSeqIsOutsideWindow();
 	void preservesLastCompactionSeqAcrossEvictionAndFallbackScan();
 	void splitsMathBlocksAndStreamsRows();
+	void stripsSessionEnvelopesAndParsesRichBlocks();
+	void exposesSenderIdAndRichBlocksAndFoldsSessionMessages();
 };
 
 void TestConversationModel::splitsAssistantTextIntoBlocks()
@@ -1115,6 +1117,162 @@ void TestConversationModel::splitsMathBlocksAndStreamsRows()
 	QVERIFY(!roleOf(model, mathRow, ConversationModel::StreamingRole).toBool());
 	QCOMPARE(roleOf(model, mathRow + 1, ConversationModel::KindRole).toString(), u"markdown"_s);
 	QCOMPARE(roleOf(model, mathRow + 1, ConversationModel::ContentRole).toString(), u"After"_s);
+}
+
+void TestConversationModel::stripsSessionEnvelopesAndParsesRichBlocks()
+{
+	using Kind = refgui::proto::MessageSource::Kind;
+	using refgui::session::parseRichBlocks;
+	using refgui::session::stripSessionEnvelope;
+
+	const QString peerRaw = u"[Message from session \"helper\" (id ses_p)]\n\nHello **world**!\n\n[Reply with send_message to \"ses_p\" if needed.]"_s;
+	QCOMPARE(stripSessionEnvelope(Kind::Peer, peerRaw), u"Hello **world**!"_s);
+
+	const QString peerHeaderWithBodyCrlf = u"[Message from session \"x\" (id y)]\r\n\r\nhi\r\n"_s;
+	QCOMPARE(stripSessionEnvelope(Kind::Peer, peerHeaderWithBodyCrlf), u"hi"_s);
+
+	const QString peerMultiLineCrlf = u"[Message from session \"x\" (id y)]\r\n\r\nline1\r\n\r\nline2\r\n\r\n[Reply with send_message to \"y\"]\r\n"_s;
+	QCOMPARE(stripSessionEnvelope(Kind::Peer, peerMultiLineCrlf), u"line1\n\nline2"_s);
+
+	const QString spawnRaw = u"[Session created by \"main\" (id ses_m)]\nDo the work\n[When you finish or get blocked, report to \"main\".]"_s;
+	QCOMPARE(stripSessionEnvelope(Kind::Spawn, spawnRaw), u"Do the work"_s);
+
+	const QString envelopeOnly = u"[Message from session \"x\" (id y)]\n\n[Reply with send_message to \"y\"]"_s;
+	QCOMPARE(stripSessionEnvelope(Kind::Peer, envelopeOnly), envelopeOnly);
+	QCOMPARE(stripSessionEnvelope(Kind::Spawn, u"[Session created by \"x\"]\n[When you finish or get blocked]"_s),
+	         u"[Session created by \"x\"]\n[When you finish or get blocked]"_s);
+	const QString peerOnlyHeader = u"[Message from session \"x\" (id y)]\n\n"_s;
+	QCOMPARE(stripSessionEnvelope(Kind::Peer, peerOnlyHeader), peerOnlyHeader);
+	const QString spawnOnlyHeader = u"[Session created by \"x\" (id y)]"_s;
+	QCOMPARE(stripSessionEnvelope(Kind::Spawn, spawnOnlyHeader), spawnOnlyHeader);
+	const QString peerOnlyFooter = u"\n[Reply with send_message to \"y\"]\n"_s;
+	QCOMPARE(stripSessionEnvelope(Kind::Peer, peerOnlyFooter), peerOnlyFooter);
+	const QString spawnOnlyFooter = u"[When you finish or get blocked, report.]"_s;
+	QCOMPARE(stripSessionEnvelope(Kind::Spawn, spawnOnlyFooter), spawnOnlyFooter);
+	const QString peerWhitespaceBetween = u"[Message from session \"x\" (id y)]\n   \n\t\r\n[Reply with send_message to \"y\"]"_s;
+	QCOMPARE(stripSessionEnvelope(Kind::Peer, peerWhitespaceBetween), peerWhitespaceBetween);
+	const QString spawnWhitespaceBetween = u"[Session created by \"x\"]\r\n  \r\n[When you finish or get blocked]"_s;
+	QCOMPARE(stripSessionEnvelope(Kind::Spawn, spawnWhitespaceBetween), spawnWhitespaceBetween);
+	QCOMPARE(stripSessionEnvelope(Kind::Compaction, peerRaw), peerRaw);
+
+	const QString rich = u"Intro $a+b$\n\n```cpp\nint n = 1;\n```\n\n```mermaid\nflowchart LR\nA-->B\n```\n\n$$E = mc^2$$\n\n| Col | Val |\n| :--- | ---: |\n| x | 1 |"_s;
+	const QList<Block> parsed = parseRichBlocks(rich);
+	QCOMPARE(parsed.size(), 5);
+	QCOMPARE(parsed.at(0).kind, Block::Kind::Markdown);
+	QCOMPARE(parsed.at(0).content, u"Intro $a+b$"_s);
+	QCOMPARE(parsed.at(1).kind, Block::Kind::Code);
+	QCOMPARE(parsed.at(1).language, u"cpp"_s);
+	QCOMPARE(parsed.at(1).content, u"int n = 1;"_s);
+	QCOMPARE(parsed.at(2).kind, Block::Kind::Code);
+	QCOMPARE(parsed.at(2).language, u"mermaid"_s);
+	QCOMPARE(parsed.at(3).kind, Block::Kind::Math);
+	QCOMPARE(parsed.at(3).content, u"E = mc^2"_s);
+	QCOMPARE(parsed.at(4).kind, Block::Kind::Table);
+	QCOMPARE(parsed.at(4).tableHeaders, (QStringList{u"Col"_s, u"Val"_s}));
+	QCOMPARE(parsed.at(4).tableAlignments, (QStringList{u"left"_s, u"right"_s}));
+	QCOMPARE(parsed.at(4).tableRows, (QList<QStringList>{{u"x"_s, u"1"_s}}));
+	for(const Block& b : parsed)
+	{
+		QVERIFY(!b.streaming);
+	}
+}
+
+void TestConversationModel::exposesSenderIdAndRichBlocksAndFoldsSessionMessages()
+{
+	ConversationModel model;
+	QAbstractItemModelTester tester(&model, QAbstractItemModelTester::FailureReportingMode::QtTest);
+	using Kind = refgui::proto::MessageSource::Kind;
+
+	const QString peerText = u"[Message from session \"alpha\" (id ses_a)]\n\n"
+	                         u"See ![img](https://example.com/a.png) and $x^2$\n\n"
+	                         u"```cpp\nint v = 42;\n```\n\n"
+	                         u"```mermaid\nflowchart TD\nA-->B\n```\n\n"
+	                         u"$$\\frac{1}{2}$$\n\n"
+	                         u"| H1 | H2 |\n| :--- | :---: |\n| ![t](https://example.com/b.png) | **ok** |\n\n"
+	                         u"[Reply with send_message to \"ses_a\" if needed.]"_s;
+	const QString spawnText = u"[Session created by \"orch\" (id ses_o)]\n\nTask *ready*\n\n[When you finish or get blocked, report.]"_s;
+	const QString compText = u"Summary line\n\n```sh\necho ok\n```"_s;
+
+	model.setMessage(user(u"u_human"_s, u"plain prompt"_s));
+	model.setMessage(user(u"u_peer"_s, peerText, {.kind = Kind::Peer, .fromId = u"ses_a"_s, .fromName = u"alpha"_s, .msgId = u"m1"_s}));
+	model.setMessage(user(u"u_spawn"_s, spawnText, {.kind = Kind::Spawn, .fromId = u"ses_o"_s, .fromName = u"orch"_s}));
+	model.setMessage(user(u"u_comp"_s, compText, {.kind = Kind::Compaction}));
+
+	// contentRowCount indices: 0 = human, 1 = peer, 2 = spawn, 3 = compaction.
+	QCOMPARE(roleOf(model, 0, ConversationModel::SenderIdRole).toString(), QString());
+	QCOMPARE(roleOf(model, 1, ConversationModel::SenderIdRole).toString(), u"ses_a"_s);
+	QCOMPARE(roleOf(model, 2, ConversationModel::SenderIdRole).toString(), u"ses_o"_s);
+	QCOMPARE(roleOf(model, 3, ConversationModel::SenderIdRole).toString(), QString());
+
+	// Peer and spawn start collapsed by default and toggle cleanly.
+	QVERIFY(!roleOf(model, 1, ConversationModel::ExpandedRole).toBool());
+	QVERIFY(!roleOf(model, 2, ConversationModel::ExpandedRole).toBool());
+	const int peerModelRow = rowOfKind(model, kindName(Block::Kind::User), 1);
+	const int spawnModelRow = rowOfKind(model, kindName(Block::Kind::User), 2);
+	QVERIFY(peerModelRow >= 0 && spawnModelRow >= 0);
+
+	QSignalSpy changedSpy(&model, &QAbstractItemModel::dataChanged);
+	model.toggleExpanded(peerModelRow);
+	QVERIFY(model.index(peerModelRow).data(ConversationModel::ExpandedRole).toBool());
+	QVERIFY(!model.index(spawnModelRow).data(ConversationModel::ExpandedRole).toBool());
+	QCOMPARE(changedSpy.count(), 1);
+	QVERIFY(changedSpy.first().at(2).value<QList<int>>().contains(ConversationModel::ExpandedRole));
+
+	// Default expansion reset emits ExpandedRole for Peer/Spawn/Compaction and clears overrides.
+	model.setDefaultExpansion(false, false);
+	QVERIFY(!model.index(peerModelRow).data(ConversationModel::ExpandedRole).toBool());
+	model.toggleExpanded(spawnModelRow);
+	QVERIFY(model.index(spawnModelRow).data(ConversationModel::ExpandedRole).toBool());
+	model.toggleExpanded(spawnModelRow);
+	QVERIFY(!model.index(spawnModelRow).data(ConversationModel::ExpandedRole).toBool());
+
+	// Non-foldable blocks return empty richBlocks.
+	QVERIFY(roleOf(model, 0, ConversationModel::RichBlocksRole).toList().isEmpty());
+	const int firstMeta = rowOfKind(model, kindName(Block::Kind::Meta), 0);
+	QVERIFY(model.index(firstMeta).data(ConversationModel::RichBlocksRole).toList().isEmpty());
+
+	// Peer richBlocks: envelope stripped, markdown/table sanitized, code/math raw.
+	const QVariantList peerSegments = model.index(peerModelRow).data(ConversationModel::RichBlocksRole).toList();
+	QCOMPARE(peerSegments.size(), 5);
+	const QVariantMap mdSeg = peerSegments.at(0).toMap();
+	QCOMPARE(mdSeg.value(u"kind"_s).toString(), u"markdown"_s);
+	QVERIFY(!mdSeg.value(u"content"_s).toString().contains(u"[Message from session"_s));
+	QVERIFY(!mdSeg.value(u"content"_s).toString().contains(u"[Reply with send_message"_s));
+	QVERIFY(mdSeg.value(u"content"_s).toString().contains(u"[img](https://example.com/a.png)"_s));
+	QVERIFY(mdSeg.value(u"rawContent"_s).toString().contains(u"![img](https://example.com/a.png)"_s));
+	QVERIFY(mdSeg.value(u"rawContent"_s).toString().contains(u"$x^2$"_s));
+
+	const QVariantMap cppSeg = peerSegments.at(1).toMap();
+	QCOMPARE(cppSeg.value(u"kind"_s).toString(), u"code"_s);
+	QCOMPARE(cppSeg.value(u"language"_s).toString(), u"cpp"_s);
+	QCOMPARE(cppSeg.value(u"content"_s).toString(), u"int v = 42;"_s);
+
+	const QVariantMap mermaidSeg = peerSegments.at(2).toMap();
+	QCOMPARE(mermaidSeg.value(u"kind"_s).toString(), u"code"_s);
+	QCOMPARE(mermaidSeg.value(u"language"_s).toString(), u"mermaid"_s);
+	QCOMPARE(mermaidSeg.value(u"content"_s).toString(), u"flowchart TD\nA-->B"_s);
+
+	const QVariantMap mathSeg = peerSegments.at(3).toMap();
+	QCOMPARE(mathSeg.value(u"kind"_s).toString(), u"math"_s);
+	QCOMPARE(mathSeg.value(u"content"_s).toString(), u"\\frac{1}{2}"_s);
+
+	const QVariantMap tableSeg = peerSegments.at(4).toMap();
+	QCOMPARE(tableSeg.value(u"kind"_s).toString(), u"table"_s);
+	QCOMPARE(tableSeg.value(u"tableHeaders"_s).toStringList(), (QStringList{u"H1"_s, u"H2"_s}));
+	QCOMPARE(tableSeg.value(u"tableAlignments"_s).toStringList(), (QStringList{u"left"_s, u"center"_s}));
+	QCOMPARE(tableSeg.value(u"tableRows"_s).toList().at(0).toStringList(), (QStringList{u"[t](https://example.com/b.png)"_s, u"**ok**"_s}));
+	QCOMPARE(tableSeg.value(u"rawTableRows"_s).toList().at(0).toStringList(), (QStringList{u"![t](https://example.com/b.png)"_s, u"**ok**"_s}));
+
+	// Spawn and Compaction richBlocks.
+	const QVariantList spawnSegments = model.index(spawnModelRow).data(ConversationModel::RichBlocksRole).toList();
+	QCOMPARE(spawnSegments.size(), 1);
+	QCOMPARE(spawnSegments.at(0).toMap().value(u"content"_s).toString(), u"Task *ready*"_s);
+
+	const QVariantList compSegments = roleOf(model, 3, ConversationModel::RichBlocksRole).toList();
+	QCOMPARE(compSegments.size(), 2);
+	QCOMPARE(compSegments.at(0).toMap().value(u"kind"_s).toString(), u"markdown"_s);
+	QCOMPARE(compSegments.at(1).toMap().value(u"kind"_s).toString(), u"code"_s);
+	QCOMPARE(compSegments.at(1).toMap().value(u"language"_s).toString(), u"sh"_s);
 }
 
 QTEST_GUILESS_MAIN(TestConversationModel)

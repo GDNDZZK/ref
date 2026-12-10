@@ -42,12 +42,29 @@ const PAYLOADS = [
 ]
 
 // Anything that could run or load something. The app's own icons are SVG (Icon.vue, Chevron.vue).
-const DANGEROUS = 'script, iframe, object, embed, style, [onerror], [onclick], [onload], [style]'
+const DANGEROUS = 'script, iframe, object, embed, style, [onerror], [onclick], [onload]'
+const SHIKI_STYLE_PROP = /^--shiki-(light|dark)(?:-[a-z-]+)?$/
+const UNSAFE_STYLE_VALUE = /url\s*\(|expression\s*\(|javascript:/i
 const SCRIPT_URL = /^\s*javascript:/i
 const SVG_DATA_URI_PREFIX = 'data:image/svg+xml;charset=utf-8,'
 
 function expectInert(root: Element, what: string): void {
   expect(root.querySelector(DANGEROUS), what).toBeNull()
+  for (const el of root.querySelectorAll('[style]')) {
+    expect(el.matches('span.token'), `${what}: unexpected style on ${el.tagName}`).toBe(true)
+    const style = el.getAttribute('style') ?? ''
+    expect(UNSAFE_STYLE_VALUE.test(style), `${what}: unsafe style ${style}`).toBe(false)
+    for (const decl of style.split(';')) {
+      const trimmed = decl.trim()
+      if (!trimmed) continue
+      const colon = trimmed.indexOf(':')
+      expect(colon, `${what}: malformed style ${style}`).toBeGreaterThan(0)
+      const prop = trimmed.slice(0, colon).trim()
+      const val = trimmed.slice(colon + 1).trim()
+      expect(SHIKI_STYLE_PROP.test(prop), `${what}: unexpected style property ${prop}`).toBe(true)
+      expect(val.length, `${what}: empty style value for ${prop}`).toBeGreaterThan(0)
+    }
+  }
   const foreignSvg = [...root.querySelectorAll('svg')].filter(
     (svg) => !svg.classList.contains('chevron') && !svg.parentElement?.classList.contains('icon'),
   )
@@ -168,11 +185,37 @@ describe('rendered text', () => {
           kind: 'user',
           text: payload,
           source,
+          senderId: undefined,
           senderName: undefined,
           opensTurn: false,
           images: [],
         }
         const wrapper = mountWith(UserBlockView, { block, fresh: false })
+        expectInert(wrapper.element, `${source}: ${payload}`)
+        wrapper.unmount()
+      }
+    }
+  })
+  it('peer and spawn messages render safely after expanding', async () => {
+    for (const source of ['peer', 'spawn'] as const) {
+      for (const payload of PAYLOADS) {
+        const rawText =
+          source === 'peer'
+            ? `[Message from session "worker" (id ses_p)]\n${payload}\n[Reply with send_message to "ses_p"]`
+            : `[Session created by "main" (id ses_s)]\n${payload}\n[When you finish or get blocked, report back.]`
+        const block: UserBlock = {
+          ...base,
+          key: `k-${source}`,
+          kind: 'user',
+          text: rawText,
+          source,
+          senderId: source === 'peer' ? 'ses_p' : 'ses_s',
+          senderName: source === 'peer' ? 'worker' : 'main',
+          opensTurn: true,
+          images: [],
+        }
+        const wrapper = mountWith(UserBlockView, { block, fresh: false })
+        await wrapper.get('button.fold-toggle').trigger('click')
         expectInert(wrapper.element, `${source}: ${payload}`)
         wrapper.unmount()
       }
@@ -222,6 +265,23 @@ describe('rendered text', () => {
         const url = el.getAttribute('href') ?? el.getAttribute('src') ?? ''
         expect(SCRIPT_URL.test(url), `${payload}: ${url}`).toBe(false)
       }
+    }
+  })
+  it('allows only Shiki CSS custom properties on span.token style attributes', () => {
+    const valid = document.createElement('div')
+    valid.innerHTML =
+      '<pre class="source"><span class="token" style="--shiki-light: #0057ae; --shiki-dark: #27aeae;">x</span></pre>'
+    expectInert(valid, 'valid shiki token style')
+
+    for (const html of [
+      '<div style="color: red">x</div>',
+      '<span class="token" style="color: red">x</span>',
+      '<span class="token" style="--shiki-light: url(javascript:1)">x</span>',
+      '<span class="token" style="--shiki-dark: expression(alert(1))">x</span>',
+    ]) {
+      const host = document.createElement('div')
+      host.innerHTML = html
+      expect(() => expectInert(host, html), html).toThrow()
     }
   })
 })

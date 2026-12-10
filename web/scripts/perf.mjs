@@ -60,6 +60,7 @@ function measure({
         kind: 'user',
         text: `Question ${i}: ${sentence}`,
         source: 'human',
+        senderId: undefined,
         senderName: undefined,
         opensTurn: i > 0,
         images: [],

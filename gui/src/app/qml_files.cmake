@@ -126,6 +126,10 @@ set(REFGUI_APP_QML_NAMES
 	CompactionStreamBlock.qml
 	ToolBlock.qml
 	ProseText.qml
+	TableCard.qml
+	CodeCard.qml
+	MathCard.qml
+	RichContent.qml
 	StreamCaret.qml
 	ToolStateSlot.qml
 	CountdownRing.qml

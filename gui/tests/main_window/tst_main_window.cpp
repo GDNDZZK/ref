@@ -822,6 +822,7 @@ private slots:
 	void proseLinkHoverShowsTargetUrlAndMarksBlockedSchemes();
 	void metaBlockAgentColorMatchesAgentPickerAndComposerTags();
 	void undoRemovesTailRowsInOneBatchAndSettlesAtTheNewEnd();
+	void sessionMessagesFoldRenderRichContentAndJumpToSource();
 	void cleanupTestCase();
 };
 
@@ -6137,7 +6138,7 @@ void TestMainWindow::mathBlockRendersFormulaAndTogglesSource()
 		for(const QQmlError& err : warnings)
 		{
 			const QString msg = err.toString();
-			QVERIFY2(msg.contains(u"MathBlock.qml"_s) && msg.contains(u"Missing close brace"_s),
+			QVERIFY2(msg.contains(u"MathCard.qml"_s) && msg.contains(u"Missing close brace"_s),
 			         qPrintable(u"Unexpected QML warning: %1"_s.arg(msg)));
 		}
 	}
@@ -6920,6 +6921,247 @@ void TestMainWindow::undoRemovesTailRowsInOneBatchAndSettlesAtTheNewEnd()
 	QVERIFY(!QTest::currentTestFailed());
 
 	QVERIFY2(warningSpy.isEmpty(), "Undo removal emitted QML warnings");
+}
+
+void TestMainWindow::sessionMessagesFoldRenderRichContentAndJumpToSource()
+{
+	MainFixture f;
+	refgui::mermaid::MermaidService mermaidService;
+	refgui::math::MathService mathService;
+
+	const QString spawnText = u"[Session created by \"alpha\" (id ses_a)]\n\nSpawn **task** body\n\n[When you finish or get blocked, report to \"alpha\".]"_s;
+	const QString peerText = u"[Message from session \"alpha\" (id ses_a)]\n\n"
+	                         u"Hello **peer** with $a^2$ and ![pic](https://example.com/a.png)\n\n"
+	                         u"```cpp\nint x = 1;\n```\n\n"
+	                         u"```mermaid\nflowchart LR\nA-->B\n```\n\n"
+	                         u"$$E = mc^2$$\n\n"
+	                         u"| K | V |\n| :--- | ---: |\n| A | 1 |\n\n"
+	                         u"[Reply with send_message to \"ses_a\" if a reply is needed.]"_s;
+
+	f.stub.setMessages(u"ses_b"_s, QJsonArray{
+		QJsonObject{{u"id"_s, u"u_spawn"_s},
+		            {u"role"_s, u"user"_s},
+		            {u"time"_s, 1},
+		            {u"source"_s, QJsonObject{{u"kind"_s, u"spawn"_s}, {u"from_id"_s, u"ses_a"_s}, {u"from_name"_s, u"alpha"_s}}},
+		            {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, spawnText}, {u"time"_s, 1}}}}},
+		QJsonObject{{u"id"_s, u"u_peer"_s},
+		            {u"role"_s, u"user"_s},
+		            {u"time"_s, 2},
+		            {u"source"_s, QJsonObject{{u"kind"_s, u"peer"_s}, {u"from_id"_s, u"ses_a"_s}, {u"from_name"_s, u"alpha"_s}, {u"msg_id"_s, u"msg_1"_s}}},
+		            {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, peerText}, {u"time"_s, 2}}}}},
+	});
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_VERIFY(f.workspace->current() != nullptr && f.workspace->current()->sessionId() == u"ses_b"_s);
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"mermaid"_s, new refgui::mermaid::MermaidImageProvider(&mermaidService));
+	engine.rootContext()->setContextProperty(u"Mermaid"_s, &mermaidService);
+	engine.addImageProvider(u"math"_s, new refgui::math::MathImageProvider(&mathService));
+	engine.rootContext()->setContextProperty(u"MathRenderer"_s, &mathService);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	const auto flushBeforeEngineTeardown = qScopeGuard([&] {
+		created.reset();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		engine.clearSingletons();
+		engine.clearComponentCache();
+		engine.collectGarbage();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+	});
+	window->resize(1100, 720);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	auto findUserBlockBySource = [&](const QString& source) {
+		return findItem(window->contentItem(), [&source](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("UserBlock_QMLTYPE")
+			       && item->property("source").toString() == source;
+		});
+	};
+	QQuickItem* spawnBlock = nullptr;
+	QQuickItem* peerBlock = nullptr;
+	QTRY_VERIFY([&] {
+		spawnBlock = findUserBlockBySource(u"spawn"_s);
+		peerBlock = findUserBlockBySource(u"peer"_s);
+		return spawnBlock != nullptr && peerBlock != nullptr;
+	}());
+
+	// Both peer and spawn start collapsed: only header is visible, RichContent is not mounted.
+	QVERIFY(!spawnBlock->property("expanded").toBool());
+	QVERIFY(!peerBlock->property("expanded").toBool());
+	QVERIFY(findByTypePrefix(spawnBlock, "RichContent_QMLTYPE") == nullptr);
+	QVERIFY(findByTypePrefix(peerBlock, "RichContent_QMLTYPE") == nullptr);
+
+	auto findByName = [](QQuickItem* root, const QString& name) {
+		return findItem(root, [&name](QQuickItem* item) { return item->objectName() == name; });
+	};
+	QQuickItem* peerToggle = findByName(peerBlock, u"sessionMessageToggle"_s);
+	QQuickItem* peerSenderLink = findByName(peerBlock, u"sessionMessageSenderLink"_s);
+	QQuickItem* spawnToggle = findByName(spawnBlock, u"sessionMessageToggle"_s);
+	QVERIFY(peerToggle && peerSenderLink && spawnToggle);
+	QVERIFY(peerToggle->isVisible() && peerSenderLink->isVisible() && spawnToggle->isVisible());
+
+	QQuickItem* chatView = nullptr;
+	QTRY_VERIFY([&] {
+		chatView = findByTypePrefix(window->contentItem(), "ChatView");
+		return chatView != nullptr;
+	}());
+	auto* chatContentItem = chatView->property("contentItem").value<QQuickItem*>();
+	QVERIFY(chatContentItem);
+	auto ensureVisiblePoint = [&](QQuickItem* target, const QPointF& localPt) {
+		const auto inChatViewport = [&] {
+			const qreal chatTop = chatView->mapToScene(QPointF(0.0, 0.0)).y();
+			const qreal chatBottom = chatTop + chatView->height();
+			const qreal ptY = target->mapToScene(localPt).y();
+			return ptY >= chatTop + 4.0 && ptY <= chatBottom - 4.0;
+		};
+		if(!inChatViewport() || (chatView->property("following").toBool() && !chatView->property("atYEnd").toBool()))
+		{
+			const qreal targetY = target->mapToItem(chatContentItem, QPointF(0.0, 0.0)).y();
+			const qreal minY = chatView->property("minContentY").toReal();
+			const qreal maxY = chatView->property("maxContentY").toReal();
+			const qreal desiredY = std::clamp(targetY - 24.0, minY, maxY);
+			QMetaObject::invokeMethod(chatView, "scrollTo", Q_ARG(QVariant, desiredY), Q_ARG(QVariant, false));
+			QTRY_VERIFY(!chatView->property("following").toBool());
+		}
+		QTRY_VERIFY(inChatViewport());
+		return target->mapToScene(localPt).toPoint();
+	};
+
+	// Expand peer message by clicking toggle and verify rich content without envelope lines.
+	const QPoint peerTogglePt = ensureVisiblePoint(peerToggle, QPointF(peerToggle->width() - 8.0, peerToggle->height() / 2.0));
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, peerTogglePt);
+	QTRY_VERIFY(peerBlock->property("expanded").toBool());
+	QTRY_VERIFY(!peerBlock->property("folding").toBool());
+	QQuickItem* peerRich = nullptr;
+	QTRY_VERIFY([&] {
+		peerRich = findByTypePrefix(peerBlock, "RichContent_QMLTYPE");
+		return peerRich != nullptr && peerRich->isVisible() && peerRich->height() > 0.0;
+	}());
+
+	QList<QQuickItem*> proseItems;
+	findItem(peerRich, [&](QQuickItem* item) {
+		if(QByteArray(item->metaObject()->className()).startsWith("ProseText_QMLTYPE"))
+		{
+			proseItems.append(item);
+		}
+		return false;
+	});
+	QVERIFY(!proseItems.isEmpty());
+	const QString firstProse = proseItems.first()->property("text").toString();
+	QVERIFY(firstProse.contains(u"Hello"_s));
+	QVERIFY(firstProse.contains(u"[pic](https://example.com/a.png)"_s));
+	QVERIFY(!firstProse.contains(u"[Message from session"_s));
+	QVERIFY(!firstProse.contains(u"[Reply with send_message"_s));
+
+	QList<QQuickItem*> codeCards;
+	findItem(peerRich, [&](QQuickItem* item) {
+		if(QByteArray(item->metaObject()->className()).startsWith("CodeCard_QMLTYPE"))
+		{
+			codeCards.append(item);
+		}
+		return false;
+	});
+	QCOMPARE(codeCards.size(), 2);
+	QCOMPARE(codeCards.at(0)->property("language").toString(), u"cpp"_s);
+	QCOMPARE(codeCards.at(0)->property("content").toString(), u"int x = 1;"_s);
+	QCOMPARE(codeCards.at(1)->property("language").toString(), u"mermaid"_s);
+	if(mermaidService.isAvailable())
+	{
+		QQuickItem* diagramImg = findItem(codeCards.at(1), [](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("QQuickImage");
+		});
+		QVERIFY(diagramImg);
+		QTRY_VERIFY_WITH_TIMEOUT(diagramImg->property("status").toInt() == 1, 15000);
+	}
+
+	QQuickItem* mathCard = findByTypePrefix(peerRich, "MathCard_QMLTYPE");
+	QVERIFY(mathCard);
+	QCOMPARE(mathCard->property("content").toString(), u"E = mc^2"_s);
+	if(mathService.isAvailable())
+	{
+		QQuickItem* formulaImg = findItem(mathCard, [](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("QQuickImage");
+		});
+		QVERIFY(formulaImg);
+		QTRY_VERIFY_WITH_TIMEOUT(formulaImg->property("status").toInt() == 1, 15000);
+	}
+
+	QQuickItem* tableCard = findByTypePrefix(peerRich, "TableCard_QMLTYPE");
+	QVERIFY(tableCard && tableCard->height() > 0.0);
+
+	// Collapse peer back and verify RichContent is unmounted.
+	const QPoint peerCollapsePt = ensureVisiblePoint(peerToggle, QPointF(peerToggle->width() - 8.0, peerToggle->height() / 2.0));
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, peerCollapsePt);
+	QTRY_VERIFY(!peerBlock->property("expanded").toBool());
+	QTRY_VERIFY(!peerBlock->property("folding").toBool());
+	QTRY_VERIFY(findByTypePrefix(peerBlock, "RichContent_QMLTYPE") == nullptr);
+
+	// Expand spawn message and verify envelope stripped.
+	const QPoint spawnTogglePt = ensureVisiblePoint(spawnToggle, QPointF(spawnToggle->width() - 8.0, spawnToggle->height() / 2.0));
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, spawnTogglePt);
+	QTRY_VERIFY(spawnBlock->property("expanded").toBool());
+	QTRY_VERIFY(!spawnBlock->property("folding").toBool());
+	QQuickItem* spawnRich = nullptr;
+	QTRY_VERIFY([&] {
+		spawnRich = findByTypePrefix(spawnBlock, "RichContent_QMLTYPE");
+		return spawnRich != nullptr && spawnRich->isVisible() && spawnRich->height() > 0.0;
+	}());
+	QQuickItem* spawnProse = findByTypePrefix(spawnRich, "ProseText_QMLTYPE");
+	QVERIFY(spawnProse);
+	QVERIFY(spawnProse->property("text").toString().contains(u"Spawn"_s));
+	QVERIFY(!spawnProse->property("text").toString().contains(u"[Session created by"_s));
+	QVERIFY(!spawnProse->property("text").toString().contains(u"[When you finish or get blocked"_s));
+
+	// Click source link in peerBlock: opens ses_a via attach without toggling peerBlock's expansion.
+	auto* sesBModel = f.workspace->session(u"ses_b"_s)->blocks();
+	QVERIFY(sesBModel);
+	int peerModelRow = -1;
+	for(int r = 0; r < sesBModel->rowCount(); ++r)
+	{
+		if(sesBModel->index(r, 0).data(refgui::session::ConversationModel::KindRole).toString() == u"user"_s
+		   && sesBModel->index(r, 0).data(refgui::session::ConversationModel::SourceRole).toString() == u"peer"_s)
+		{
+			peerModelRow = r;
+			break;
+		}
+	}
+	QVERIFY(peerModelRow >= 0);
+	QVERIFY(!sesBModel->index(peerModelRow, 0).data(refgui::session::ConversationModel::ExpandedRole).toBool());
+
+	const auto countAttachTo = [&](const QString& sid) {
+		int count = 0;
+		for(const QJsonObject& req : f.fake.requests())
+		{
+			if(req.value(u"op"_s).toString() == u"attach"_s && req.value(u"session_id"_s).toString() == sid)
+			{
+				++count;
+			}
+		}
+		return count;
+	};
+	const int attachBefore = countAttachTo(u"ses_a"_s);
+	const QPoint linkPt = ensureVisiblePoint(peerSenderLink, QPointF(peerSenderLink->width() / 2.0, peerSenderLink->height() / 2.0));
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, linkPt);
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_a"_s);
+	QCOMPARE(countAttachTo(u"ses_a"_s), attachBefore + 1);
+	QVERIFY(!sesBModel->index(peerModelRow, 0).data(refgui::session::ConversationModel::ExpandedRole).toBool());
+	QVERIFY2(warningSpy.isEmpty(), "Session message fold/rich/jump emitted QML warnings");
 }
 
 QTEST_MAIN(TestMainWindow)

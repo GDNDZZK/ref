@@ -18,6 +18,16 @@ namespace
 
 using SourceKind = proto::MessageSource::Kind;
 
+bool isSessionSource(std::optional<SourceKind> kind)
+{
+	return kind == SourceKind::Peer || kind == SourceKind::Spawn;
+}
+
+bool isFoldableUser(const Block& block)
+{
+	return block.kind == Block::Kind::User && (block.sourceKind == SourceKind::Compaction || isSessionSource(block.sourceKind));
+}
+
 // Whether the views draw the content as Markdown: they then must not get it raw.
 bool rendersMarkdown(const Block& block)
 {
@@ -62,6 +72,8 @@ QList<int> changedRoles(const Block& before, const Block& after)
 		{Role::RawContentRole, before.content != after.content},
 		{Role::RawTableHeadersRole, before.tableHeaders != after.tableHeaders},
 		{Role::RawTableRowsRole, before.tableRows != after.tableRows},
+		{Role::RichBlocksRole, (isFoldableUser(before) || isFoldableUser(after))
+			&& (before.kind != after.kind || before.sourceKind != after.sourceKind || before.content != after.content)},
 		{Role::StreamingRole, before.streaming != after.streaming},
 		{Role::OutputRole, before.output != after.output},
 		{Role::FailedRole, before.failed != after.failed},
@@ -69,6 +81,7 @@ QList<int> changedRoles(const Block& before, const Block& after)
 		{Role::PartIndexRole, before.partIndex != after.partIndex},
 		{Role::SourceRole, before.sourceKind != after.sourceKind},
 		{Role::SenderRole, before.sender != after.sender},
+		{Role::SenderIdRole, before.senderId != after.senderId},
 		{Role::OpensTurnRole, before.kind != after.kind || before.sourceKind != after.sourceKind},
 		{Role::TimeRole, before.time != after.time},
 		{Role::ToolNameRole, before.toolName != after.toolName},
@@ -177,6 +190,72 @@ void ensureTableCache(const Block& block)
 	}
 }
 
+void ensureRichBlocksCache(const Block& block)
+{
+	if(!isFoldableUser(block))
+	{
+		return;
+	}
+	const bool valid = block.richBlocksCache.sourceKind == block.sourceKind && block.richBlocksCache.source == block.content;
+	if(valid)
+	{
+		return;
+	}
+	block.richBlocksCache.sourceKind = block.sourceKind;
+	block.richBlocksCache.source = block.content;
+	block.richBlocksCache.segments.clear();
+
+	const QString sourceText = isSessionSource(block.sourceKind) ? stripSessionEnvelope(*block.sourceKind, block.content) : block.content;
+	const QList<Block> parsed = parseRichBlocks(sourceText);
+	block.richBlocksCache.segments.reserve(parsed.size());
+	for(const Block& seg : parsed)
+	{
+		QVariantMap entry;
+		entry.insert(u"kind"_s, kindName(seg.kind));
+		entry.insert(u"content"_s, seg.kind == Block::Kind::Markdown ? markdownForDisplay(seg.content) : seg.content);
+		entry.insert(u"rawContent"_s, seg.content);
+		entry.insert(u"language"_s, seg.language);
+		if(seg.kind == Block::Kind::Table)
+		{
+			QStringList renderedHeaders;
+			renderedHeaders.reserve(seg.tableHeaders.size());
+			for(const QString& cell : seg.tableHeaders)
+			{
+				renderedHeaders.append(markdownForDisplay(cell));
+			}
+			QVariantList renderedRows;
+			renderedRows.reserve(seg.tableRows.size());
+			QVariantList rawRows;
+			rawRows.reserve(seg.tableRows.size());
+			for(const QStringList& row : seg.tableRows)
+			{
+				QStringList renderedRow;
+				renderedRow.reserve(row.size());
+				for(const QString& cell : row)
+				{
+					renderedRow.append(markdownForDisplay(cell));
+				}
+				renderedRows.append(renderedRow);
+				rawRows.append(row);
+			}
+			entry.insert(u"tableHeaders"_s, renderedHeaders);
+			entry.insert(u"tableAlignments"_s, seg.tableAlignments);
+			entry.insert(u"tableRows"_s, renderedRows);
+			entry.insert(u"rawTableHeaders"_s, seg.tableHeaders);
+			entry.insert(u"rawTableRows"_s, rawRows);
+		}
+		else
+		{
+			entry.insert(u"tableHeaders"_s, QStringList{});
+			entry.insert(u"tableAlignments"_s, QStringList{});
+			entry.insert(u"tableRows"_s, QVariantList{});
+			entry.insert(u"rawTableHeaders"_s, QStringList{});
+			entry.insert(u"rawTableRows"_s, QVariantList{});
+		}
+		block.richBlocksCache.segments.append(std::move(entry));
+	}
+}
+
 } // namespace
 
 int ConversationModel::rowCount(const QModelIndex& parent) const
@@ -213,8 +292,7 @@ bool ConversationModel::isExpandedByDefault(const Block& block) const
 
 bool ConversationModel::isExpanded(const Block& block) const
 {
-	const bool isCompaction = block.kind == Block::Kind::User && block.sourceKind == SourceKind::Compaction;
-	const bool foldable = isCompaction || block.kind == Block::Kind::Reasoning || block.kind == Block::Kind::Tool;
+	const bool foldable = isFoldableUser(block) || block.kind == Block::Kind::Reasoning || block.kind == Block::Kind::Tool;
 	if(!foldable)
 	{
 		return false;
@@ -270,6 +348,13 @@ QVariant ConversationModel::data(const QModelIndex& index, int role) const
 		}
 		return rows;
 	}
+	case RichBlocksRole:
+		if(!isFoldableUser(block))
+		{
+			return QVariantList{};
+		}
+		ensureRichBlocksCache(block);
+		return block.richBlocksCache.segments;
 	case StreamingRole:
 		return block.streaming;
 	case OutputRole:
@@ -284,6 +369,8 @@ QVariant ConversationModel::data(const QModelIndex& index, int role) const
 		return sourceName(block.sourceKind);
 	case SenderRole:
 		return block.sender;
+	case SenderIdRole:
+		return block.senderId;
 	case OpensTurnRole:
 		return index.row() > 0 && opensTurn(block);
 	case TimeRole:
@@ -410,6 +497,7 @@ QHash<int, QByteArray> ConversationModel::roleNames() const
 		{RawContentRole, "rawContent"},
 		{RawTableHeadersRole, "rawTableHeaders"},
 		{RawTableRowsRole, "rawTableRows"},
+		{RichBlocksRole, "richBlocks"},
 		{StreamingRole, "streaming"},
 		{OutputRole, "output"},
 		{FailedRole, "failed"},
@@ -417,6 +505,7 @@ QHash<int, QByteArray> ConversationModel::roleNames() const
 		{PartIndexRole, "partIndex"},
 		{SourceRole, "source"},
 		{SenderRole, "sender"},
+		{SenderIdRole, "senderId"},
 		{OpensTurnRole, "opensTurn"},
 		{TimeRole, "time"},
 		{ToolNameRole, "toolName"},
@@ -1166,8 +1255,7 @@ void ConversationModel::setDefaultExpansion(bool reasoning, bool tools)
 	for(qsizetype row = 0; row < m_rows.size(); ++row)
 	{
 		const Block& block = m_rows.at(row);
-		const bool isCompaction = block.kind == Block::Kind::User && block.sourceKind == SourceKind::Compaction;
-		if(isCompaction || block.kind == Block::Kind::Reasoning || block.kind == Block::Kind::Tool)
+		if(isFoldableUser(block) || block.kind == Block::Kind::Reasoning || block.kind == Block::Kind::Tool)
 		{
 			emitRoleChanged(row, ExpandedRole);
 		}
@@ -1480,6 +1568,10 @@ void ConversationModel::replaceRows(qsizetype first, qsizetype oldCount, const Q
 		if(row.tableHeaders == previous.tableHeaders && row.tableRows == previous.tableRows)
 		{
 			row.tableCache = previous.tableCache;
+		}
+		if(row.kind == previous.kind && row.sourceKind == previous.sourceKind && row.content == previous.content)
+		{
+			row.richBlocksCache = previous.richBlocksCache;
 		}
 		const QList<int> roles = changedRoles(previous, row);
 		if(roles.isEmpty())

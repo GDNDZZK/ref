@@ -209,6 +209,10 @@ set(tool_block_qml_names
 	MetaBlock.qml
 	ThemedScrollBar.qml
 	ProseText.qml
+	TableCard.qml
+	CodeCard.qml
+	MathCard.qml
+	RichContent.qml
 	StreamCaret.qml
 	ImageStrip.qml
 	Thumbnail.qml

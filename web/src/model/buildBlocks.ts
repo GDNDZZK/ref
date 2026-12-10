@@ -56,6 +56,8 @@ function imageRef(image: {
 function userBlock(message: Message, context: BuildContext): UserBlock {
   const text = messageText(message)
   const source = message.source.kind
+  const senderId =
+    message.source.kind === 'peer' || message.source.kind === 'spawn' ? message.source.from_id : undefined
   const senderName =
     message.source.kind === 'peer' || message.source.kind === 'spawn' ? message.source.from_name : undefined
   const isOldestRow = context.isFirst && !context.hasOlderRows
@@ -68,6 +70,7 @@ function userBlock(message: Message, context: BuildContext): UserBlock {
     stale: context.stale,
     text,
     source,
+    senderId,
     senderName,
     opensTurn: startsTurn,
     images: message.parts.flatMap((part) => (part.type === 'image' ? [imageRef(part)] : [])),

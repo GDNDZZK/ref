@@ -1150,9 +1150,9 @@ fn style_hover_target(buf: &mut Buffer, chat: &ChatState, row: &Row, y: u16, hc:
         }
         return;
     }
-    // Brighten the disclosure arrow (first non-blank cell).
+    // Brighten the disclosure arrow (first non-blank cell after any leading skip/bar columns).
     let lw = (text::line_width(&row.line) as u16).min(cw as u16);
-    let arrow = (0..lw).find(|&x| {
+    let arrow = (row.skip..lw).find(|&x| {
         buf.cell((chat.content_x + x, y))
             .is_some_and(|c| !c.symbol().trim().is_empty())
     });

@@ -27,6 +27,7 @@ export interface UserBlock extends BlockBase {
   kind: 'user'
   text: string
   source: UserSource
+  senderId: string | undefined // other sessions' messages
   senderName: string | undefined // other sessions' messages
   opensTurn: boolean // draws the divider above it
   images: ImageRef[]

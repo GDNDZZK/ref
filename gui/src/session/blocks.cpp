@@ -29,6 +29,7 @@ Block makeBlock(Block::Kind kind, const MessageHeader& header, qsizetype partInd
 		.partIndex = partIndex,
 		.sourceKind = fromUser ? std::optional(header.source.kind) : std::nullopt,
 		.sender = namesSender ? header.source.fromName : QString(),
+		.senderId = namesSender ? header.source.fromId : QString(),
 		.time = header.time,
 	};
 }
@@ -550,6 +551,80 @@ QString partialPurpose(const QString& rawInput)
 		}
 	}
 	return purpose;
+}
+
+QString stripSessionEnvelope(proto::MessageSource::Kind source, const QString& text)
+{
+	QLatin1StringView headerPrefix;
+	QLatin1StringView footerPrefix;
+	switch(source)
+	{
+	case proto::MessageSource::Kind::Peer:
+		headerPrefix = "[Message from session"_L1;
+		footerPrefix = "[Reply with send_message"_L1;
+		break;
+	case proto::MessageSource::Kind::Spawn:
+		headerPrefix = "[Session created by"_L1;
+		footerPrefix = "[When you finish or get blocked"_L1;
+		break;
+	default:
+		return text;
+	}
+
+	const QStringList lines = text.split(u'\n');
+	const auto trimCr = [](QStringView line) {
+		return line.endsWith(u'\r') ? line.chopped(1) : line;
+	};
+	const auto isBlank = [&trimCr](QStringView line) {
+		return trimCr(line).trimmed().isEmpty();
+	};
+
+	qsizetype first = 0;
+	while(first < lines.size() && isBlank(lines.at(first)))
+	{
+		++first;
+	}
+	if(first < lines.size() && trimCr(lines.at(first)).trimmed().startsWith(headerPrefix))
+	{
+		++first;
+	}
+
+	qsizetype last = lines.size();
+	while(last > first && isBlank(lines.at(last - 1)))
+	{
+		--last;
+	}
+	if(last > first && trimCr(lines.at(last - 1)).trimmed().startsWith(footerPrefix))
+	{
+		--last;
+	}
+
+	while(first < last && isBlank(lines.at(first)))
+	{
+		++first;
+	}
+	while(last > first && isBlank(lines.at(last - 1)))
+	{
+		--last;
+	}
+
+	if(first >= last)
+	{
+		return text;
+	}
+	QStringList kept;
+	kept.reserve(last - first);
+	for(qsizetype i = first; i < last; ++i)
+	{
+		kept.append(trimCr(lines.at(i)).toString());
+	}
+	return kept.join(u'\n');
+}
+
+QList<Block> parseRichBlocks(const QString& text)
+{
+	TextSplitter splitter;
+	return textBlocks(MessageHeader{}, 0, text, false, splitter);
 }
 
 } // namespace refgui::session

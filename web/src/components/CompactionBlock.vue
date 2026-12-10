@@ -1,23 +1,20 @@
 <script setup lang="ts">
 // The message that summarizes the earlier conversation: a divider with a pill in the middle.
 // A click unfolds the summary.
-import { computed, ref } from 'vue'
+import { ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useTheme } from '../composables/useTheme.ts'
-import { renderMarkdown } from '../markdown/markdown.ts'
 import type { CompactionBlock } from '../model/blocks.ts'
 import { formatClock } from '../model/format.ts'
 import Chevron from './Chevron.vue'
 import CopyArea from './CopyArea.vue'
 import Icon from './Icon.vue'
+import RichContent from './RichContent.vue'
 
-const props = defineProps<{ block: CompactionBlock }>()
+defineProps<{ block: CompactionBlock }>()
 
 const { t } = useI18n()
-const { isDark } = useTheme()
 const expanded = ref(false)
 const opened = ref(false) // the summary is rendered on first unfold
-const html = computed(() => (opened.value ? renderMarkdown(props.block.text, isDark.value) : ''))
 function toggle(): void {
   expanded.value = !expanded.value
   opened.value ||= expanded.value
@@ -39,8 +36,15 @@ function toggle(): void {
     <div class="summary" :class="{ open: expanded }">
       <div class="fold">
         <CopyArea :text="block.text">
-          <!-- eslint-disable-next-line vue/no-v-html -->
-          <div class="prose text" v-html="html" />
+          <div class="text">
+            <RichContent
+              v-if="opened"
+              :text="block.text"
+              :key-prefix="block.key"
+              :message-id="block.messageId"
+              :stale="block.stale"
+            />
+          </div>
         </CopyArea>
       </div>
     </div>

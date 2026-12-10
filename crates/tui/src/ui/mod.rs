@@ -64,6 +64,8 @@ pub enum Hit {
     RunToolNow { call_id: String },
     /// Cancel a delayed tool call before it starts running.
     CancelDelayedTool,
+    /// Switch to / open another session (e.g. sender of a Peer/Spawn message).
+    OpenSession { session_id: String },
 }
 
 impl Hit {
@@ -77,6 +79,7 @@ impl Hit {
                 | Hit::RetryNow
                 | Hit::RunToolNow { .. }
                 | Hit::CancelDelayedTool
+                | Hit::OpenSession { .. }
         )
     }
 }

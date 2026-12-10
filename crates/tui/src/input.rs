@@ -1650,6 +1650,7 @@ fn mouse(app: &mut App, me: MouseEvent) {
                     app.abort(&sid);
                     app.toasts.info("Cancelled delayed tool call");
                 }
+                Some(Hit::OpenSession { session_id }) => app.switch_to_session(&session_id),
                 None => {}
             }
         }

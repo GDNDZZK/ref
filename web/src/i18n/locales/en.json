@@ -118,7 +118,10 @@
     "fromPeer": "message from \"{name}\"",
     "createdBy": "created by \"{name}\"",
     "reminder": "reminder",
-    "shell": "shell"
+    "shell": "shell",
+    "openSourceSession": "Open source session",
+    "expand": "Expand message",
+    "collapse": "Collapse message"
   },
   "command": {
     "group": {

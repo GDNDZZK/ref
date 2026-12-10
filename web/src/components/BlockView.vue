@@ -2,6 +2,7 @@
 // One conversation row: the frame, and the component for the block's kind.
 import { onBeforeUnmount, onMounted, useTemplateRef, watch } from 'vue'
 import type { Block } from '../model/blocks.ts'
+import { isMermaidLanguage } from '../model/richSegments.ts'
 import { cssEasing } from '../motion/cssEasing.ts'
 import { prefersReducedMotion } from '../motion/reducedMotion.ts'
 import { motion } from '../theme/generated/motion.ts'
@@ -119,10 +120,7 @@ watch(
     <UserBlock v-if="block.kind === 'user'" :block="block" :fresh="fresh" />
     <ReasoningBlock v-else-if="block.kind === 'reasoning'" :block="block" />
     <MarkdownBlock v-else-if="block.kind === 'markdown'" :block="block" />
-    <MermaidBlock
-      v-else-if="block.kind === 'code' && block.language.trim().toLowerCase() === 'mermaid'"
-      :block="block"
-    />
+    <MermaidBlock v-else-if="block.kind === 'code' && isMermaidLanguage(block.language)" :block="block" />
     <CodeBlock v-else-if="block.kind === 'code'" :block="block" />
     <ToolBlock v-else-if="block.kind === 'tool'" :block="block" />
     <MetaRow v-else-if="block.kind === 'meta'" :block="block" />

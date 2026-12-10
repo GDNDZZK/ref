@@ -116,6 +116,7 @@ Item {
 		onRunNowRequested: callId => pane.session.runDelayedTool(callId)
 		onUndoRequested: messageId => pane.session.undo(messageId)
 		onCopyRequested: messageId => pane.session.copyMessage(messageId)
+		onSessionRequested: sessionId => Workspace.openSession(sessionId)
 		onPermissionAnswered: (callId, allow, always) => pane.session.permissionReply(callId, allow, always)
 	}
 

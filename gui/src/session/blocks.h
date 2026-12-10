@@ -7,6 +7,7 @@
 #include <QJsonObject>
 #include <QList>
 #include <QString>
+#include <QVariantList>
 
 #include <optional>
 
@@ -54,6 +55,7 @@ struct Block
 	qsizetype partIndex = 0;
 	std::optional<proto::MessageSource::Kind> sourceKind{}; // user blocks only
 	QString sender{}; // peer and spawn: the name of the session that sent it
+	QString senderId{}; // peer and spawn: the id of the session that sent it
 	qint64 time = 0;
 
 	// Tool blocks.
@@ -107,6 +109,16 @@ struct Block
 	};
 	TableCache tableCache{};
 
+	struct RichBlocksCache
+	{
+		mutable QString source{};
+		mutable std::optional<proto::MessageSource::Kind> sourceKind{};
+		mutable QVariantList segments{};
+
+		bool operator==(const RichBlocksCache&) const { return true; }
+	};
+	RichBlocksCache richBlocksCache{};
+
 	bool operator==(const Block&) const = default;
 };
 
@@ -118,6 +130,13 @@ bool isTurnSourceKind(std::optional<proto::MessageSource::Kind> kind);
 bool isTurnSourceKindName(QStringView name);
 // The wire name of the state, e.g. "awaiting_permission"; empty for none.
 QString toolStateName(std::optional<proto::ToolState> state);
+// Strips the leading header and trailing instruction lines added by the peer/spawn
+// protocol envelope; returns the original text unchanged if stripping leaves nothing.
+QString stripSessionEnvelope(proto::MessageSource::Kind source, const QString& text);
+
+// Splits complete Markdown text through FenceSplitter -> MathSplitter -> TableSplitter
+// (`streaming = false`), matching assistant reply parsing.
+QList<Block> parseRichBlocks(const QString& text);
 
 // A message without its parts: what the blocks of its parts have in common.
 using MessageHeader = proto::Message;

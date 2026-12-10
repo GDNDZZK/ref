@@ -277,6 +277,65 @@ pub fn shimmer(label: &str, tick: u64, base: Color, hi: Color) -> Vec<Span<'stat
 // user messages
 // ---------------------------------------------------------------------------
 
+/// Prefix of the envelope header line added to messages from another session.
+const PEER_HEADER_PREFIX: &str = "[Message from session";
+/// Prefix of the envelope footer line added to messages from another session.
+const PEER_FOOTER_PREFIX: &str = "[Reply with send_message";
+/// Prefix of the envelope header line added to the initial prompt of a created session.
+const SPAWN_HEADER_PREFIX: &str = "[Session created by";
+/// Prefix of the envelope footer line reminding a created session to report back.
+const REPORT_REMINDER_PREFIX: &str = "[When you finish or get blocked";
+
+/// Shared rich-text rendering entry point (Markdown, inline/display LaTeX math, syntect code
+/// blocks, tables).
+fn render_rich_text(src: &str, width: usize, base: Style) -> Vec<Row> {
+    markdown::render(src, width, base)
+}
+
+/// Renders rich text inside a user bubble, filling the bubble background on spans without one.
+fn bubble_rich_text_rows(src: &str, inner: usize, bubble: &Bubble) -> Vec<Row> {
+    let bg = bubble.bg;
+    let body_style = Style::new().fg(theme::TEXT).bg(bg);
+    let mut rows = Vec::new();
+    for mut r in render_rich_text(src, inner, body_style) {
+        for s in &mut r.line.spans {
+            if s.style.bg.is_none() {
+                s.style = s.style.bg(bg);
+            }
+        }
+        rows.push(bubble.wrap(r));
+    }
+    rows
+}
+
+/// Strips server-added `[Message from session ...]` / `[Session created by ...]` envelope lines
+/// from `Peer` / `Spawn` message bodies for display, falling back to `raw` if nothing remains.
+pub(crate) fn strip_session_envelope(source: &MessageSource, raw: &str) -> String {
+    let (head_prefix, foot_prefix) = match source {
+        MessageSource::Peer { .. } => (PEER_HEADER_PREFIX, PEER_FOOTER_PREFIX),
+        MessageSource::Spawn { .. } => (SPAWN_HEADER_PREFIX, REPORT_REMINDER_PREFIX),
+        _ => return raw.to_string(),
+    };
+    let mut lines: Vec<&str> = raw.lines().collect();
+    if lines.first().is_some_and(|l| l.starts_with(head_prefix)) {
+        lines.remove(0);
+    }
+    if lines.last().is_some_and(|l| l.starts_with(foot_prefix)) {
+        lines.pop();
+    }
+    while lines.first().is_some_and(|l| l.trim().is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        raw.to_string()
+    } else {
+        lines.join("\n")
+    }
+}
+
 fn render_user(m: &Message, cx: &Ctx<'_>, w: usize) -> Vec<Row> {
     let agent = m.agent.as_deref().unwrap_or(cx.session_agent);
     let bar_color = match &m.source {
@@ -301,6 +360,30 @@ fn render_user(m: &Message, cx: &Ctx<'_>, w: usize) -> Vec<Row> {
         w,
     };
     let inner = w.saturating_sub(USER_BOX_CHROME).max(1);
+    if let MessageSource::Peer {
+        from_id, from_name, ..
+    }
+    | MessageSource::Spawn { from_id, from_name } = &m.source
+    {
+        let is_spawn = matches!(m.source, MessageSource::Spawn { .. });
+        let expanded = cx.expanded(0, false);
+        let mut rows = vec![session_source_header_row(
+            &m.id,
+            from_id,
+            from_name,
+            is_spawn,
+            expanded,
+            w.saturating_sub(BUBBLE_INSET).max(1),
+            &bubble,
+        )];
+        if !expanded {
+            return rows;
+        }
+        rows.extend(user_body_rows(m, &raw, inner, &bubble));
+        rows.extend(image_badge_row(m, inner, &bubble));
+        rows.push(user_meta_row(m, inner, &bubble));
+        return rows;
+    }
     let mut rows = vec![bubble.wrap(Row::new(user_header(&m.source, bg))).decor()];
     rows.extend(user_body_rows(m, &raw, inner, &bubble));
     rows.extend(image_badge_row(m, inner, &bubble));
@@ -324,7 +407,7 @@ fn compaction_rows(m: &Message, cx: &Ctx<'_>, raw: &str, w: usize) -> Vec<Row> {
         );
     }
     if expanded {
-        for r in markdown::render(raw, w.saturating_sub(PAD + 4), theme::muted()) {
+        for r in render_rich_text(raw, w.saturating_sub(PAD + 4), theme::muted()) {
             rows.push(r.indent(vec![
                 Span::raw(" ".repeat(PAD)),
                 Span::styled("│ ", theme::fg(theme::ACCENT)),
@@ -360,43 +443,91 @@ impl Bubble {
     }
 }
 
+/// Collapsible header row for a `Peer` / `Spawn` message, with a clickable session link on `from_name`.
+fn session_source_header_row(
+    msg_id: &str,
+    from_id: &str,
+    from_name: &str,
+    is_spawn: bool,
+    expanded: bool,
+    max_w: usize,
+    bubble: &Bubble,
+) -> Row {
+    let bg = bubble.bg;
+    let arrow = if expanded { "▾ " } else { "▸ " };
+    let prefix = if is_spawn {
+        "↘ created by \""
+    } else {
+        "↘ message from \""
+    };
+    let base = theme::bold(theme::INFO).bg(bg);
+    let name = text::one_line(from_name);
+    let mut spans = vec![
+        Span::styled(arrow, theme::fg(theme::DIM).bg(bg)),
+        Span::styled(prefix, base),
+    ];
+    let x0 = text::spans_width(&spans) as u16;
+    let link_style = if !from_id.is_empty() && !name.is_empty() {
+        base.add_modifier(Modifier::UNDERLINED)
+    } else {
+        base
+    };
+    spans.push(Span::styled(name, link_style));
+    let x1 = text::spans_width(&spans) as u16;
+    spans.push(Span::styled("\"", base));
+    let spans = truncate_spans(spans, max_w);
+    let actual_w = text::spans_width(&spans) as u16;
+    let x1 = x1.min(actual_w);
+    let mut row = Row::new(Line::from(spans)).decor();
+    if !from_id.is_empty() && x1 > x0 {
+        row = row.zone(
+            x0,
+            x1,
+            Hit::OpenSession {
+                session_id: from_id.to_string(),
+            },
+        );
+    }
+    row = row.hit(Hit::Toggle {
+        msg: msg_id.to_string(),
+        part: 0,
+    });
+    bubble.wrap(row)
+}
+
 /// Header line of a message that came from somewhere else; empty for the user's own.
 fn user_header(source: &MessageSource, bg: Color) -> Line<'static> {
     let header = match source {
-        MessageSource::Human | MessageSource::Compaction => return Line::default(),
-        MessageSource::Peer { from_name, .. } => Span::styled(
-            format!("↘ message from \"{from_name}\""),
-            theme::bold(theme::INFO).bg(bg),
-        ),
-        MessageSource::Spawn { from_name, .. } => Span::styled(
-            format!("↘ created by \"{from_name}\""),
-            theme::bold(theme::INFO).bg(bg),
-        ),
+        MessageSource::Human
+        | MessageSource::Compaction
+        | MessageSource::Peer { .. }
+        | MessageSource::Spawn { .. } => return Line::default(),
         MessageSource::Reminder => Span::styled("⟳ reminder", theme::bold(theme::WARNING).bg(bg)),
         MessageSource::Shell => Span::styled("$ shell", theme::bold(theme::WARNING).bg(bg)),
     };
     Line::from(header)
 }
 
-/// The text of a user message (markdown for shell output), one bubble row per wrapped line.
+/// The text of a user message (rich text for shell/peer/spawn), one bubble row per wrapped line.
 fn user_body_rows(m: &Message, raw: &str, inner: usize, bubble: &Bubble) -> Vec<Row> {
     let bg = bubble.bg;
     let body_style = Style::new().fg(theme::TEXT).bg(bg);
-    let mut rows = Vec::new();
-    if m.source == MessageSource::Shell {
-        for mut r in markdown::render(raw, inner, body_style) {
-            for s in &mut r.line.spans {
-                if s.style.bg.is_none() {
-                    s.style = s.style.bg(bg);
-                }
-            }
-            rows.push(bubble.wrap(r));
+    let has_image = m.parts.iter().any(|p| matches!(p, Part::Image { .. }));
+    if matches!(
+        m.source,
+        MessageSource::Shell | MessageSource::Peer { .. } | MessageSource::Spawn { .. }
+    ) {
+        let display = strip_session_envelope(&m.source, raw);
+        let mut rows = bubble_rich_text_rows(&display, inner, bubble);
+        if rows.is_empty() && !has_image {
+            let empty = Span::styled("(empty)", theme::muted().bg(bg));
+            rows.push(bubble.wrap(Row::new(Line::from(empty))));
         }
         return rows;
     }
+    let mut rows = Vec::new();
     let clean = text::sanitize(raw);
     let clean = clean.trim_matches('\n');
-    let has_image = m.parts.iter().any(|p| matches!(p, Part::Image { .. }));
     if clean.is_empty() {
         if !has_image {
             let empty = Span::styled("(empty)", theme::muted().bg(bg));
@@ -527,7 +658,7 @@ fn render_user_compact(m: &Message, w: usize, color: Color) -> Vec<Row> {
         MessageSource::Compaction => unreachable!("returned above"),
         MessageSource::Shell => "shell".into(),
     };
-    let raw = text::sanitize(&m.raw_text());
+    let raw = text::sanitize(&strip_session_envelope(&m.source, &m.raw_text()));
     let mut rows = Vec::new();
     let head = vec![
         Span::styled("┃ ", theme::fg(color)),
@@ -606,7 +737,7 @@ fn render_assistant(m: &Message, cx: &Ctx<'_>, w: usize) -> Vec<Row> {
         prev_single = Some(bottom);
         let part_rows = match part {
             Part::Text { text: t, .. } => {
-                let mut r = markdown::render(t, inner, theme::text());
+                let mut r = render_rich_text(t, inner, theme::text());
                 if is_streaming_tail {
                     append_cursor(&mut r, cx.tick, inner);
                 }
@@ -871,7 +1002,7 @@ fn render_reasoning(m: &Message, idx: usize, part: &Part, cx: &Ctx<'_>, w: usize
     if expanded && !cx.compact {
         let mut rows = vec![Row::new(Line::from(head)).decor().hit(hit)];
         let st = theme::muted().add_modifier(Modifier::ITALIC);
-        for r in markdown::render(t, w.saturating_sub(2), st) {
+        for r in render_rich_text(t, w.saturating_sub(2), st) {
             rows.push(r.indent(vec![Span::styled("│ ", theme::fg(theme::BORDER))]));
         }
         return rows;

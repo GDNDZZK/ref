@@ -5296,7 +5296,7 @@ impl App {
         );
     }
 
-    fn switch_to_session(&mut self, sid: &str) {
+    pub(crate) fn switch_to_session(&mut self, sid: &str) {
         if self.current.as_deref() != Some(sid) {
             self.attach_fg(sid);
         } else if self.mode == Mode::Watch {

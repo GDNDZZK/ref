@@ -118,7 +118,10 @@
     "fromPeer": "来自“{name}”的消息",
     "createdBy": "由“{name}”创建",
     "reminder": "提醒",
-    "shell": "命令行"
+    "shell": "命令行",
+    "openSourceSession": "跳转到来源会话",
+    "expand": "展开消息",
+    "collapse": "折叠消息"
   },
   "command": {
     "group": {

@@ -61,6 +61,7 @@ ListView {
 	signal errorOutOfSight() // an error block arrived while the user was reading further up
 	signal undoRequested(string messageId)
 	signal copyRequested(string messageId)
+	signal sessionRequested(string sessionId)
 	signal loadOlderRequested()
 	signal loadNewerRequested()
 	signal imageClicked(var image) // a thumbnail, to be shown large

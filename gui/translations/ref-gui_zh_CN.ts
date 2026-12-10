@@ -283,6 +283,41 @@
     </message>
 </context>
 <context>
+    <name>CodeCard</name>
+    <message>
+        <location filename="../src/app/CodeCard.qml" line="78"/>
+        <source>text</source>
+        <translation>文本</translation>
+    </message>
+    <message>
+        <location filename="../src/app/CodeCard.qml" line="91"/>
+        <source>Diagram</source>
+        <translation>图表</translation>
+    </message>
+    <message>
+        <location filename="../src/app/CodeCard.qml" line="91"/>
+        <source>Source</source>
+        <translation>源码</translation>
+    </message>
+    <message>
+        <location filename="../src/app/CodeCard.qml" line="97"/>
+        <source>Copied</source>
+        <translation>已复制</translation>
+    </message>
+    <message>
+        <location filename="../src/app/CodeCard.qml" line="97"/>
+        <source>Copy</source>
+        <translation>复制</translation>
+    </message>
+    <message>
+        <location filename="../src/app/CodeCard.qml" line="140"/>
+        <location filename="../src/app/CodeCard.qml" line="233"/>
+        <location filename="../src/app/CodeCard.qml" line="235"/>
+        <source>Failed to render diagram</source>
+        <translation>图表渲染失败</translation>
+    </message>
+</context>
+<context>
     <name>ColorSwatchPicker</name>
     <message>
         <location filename="../src/app/ColorSwatchPicker.qml" line="15"/>
@@ -3030,6 +3065,43 @@ $ARGUMENTS</translation>
     </message>
 </context>
 <context>
+    <name>MathCard</name>
+    <message>
+        <location filename="../src/app/MathCard.qml" line="150"/>
+        <location filename="../src/app/MathCard.qml" line="190"/>
+        <source>Copied</source>
+        <translation>已复制</translation>
+    </message>
+    <message>
+        <location filename="../src/app/MathCard.qml" line="150"/>
+        <location filename="../src/app/MathCard.qml" line="190"/>
+        <source>Copy</source>
+        <translation>复制</translation>
+    </message>
+    <message>
+        <location filename="../src/app/MathCard.qml" line="115"/>
+        <location filename="../src/app/MathCard.qml" line="239"/>
+        <location filename="../src/app/MathCard.qml" line="241"/>
+        <source>Failed to render formula</source>
+        <translation>公式渲染失败</translation>
+    </message>
+    <message>
+        <location filename="../src/app/MathCard.qml" line="184"/>
+        <source>Formula</source>
+        <translation>公式</translation>
+    </message>
+    <message>
+        <location filename="../src/app/MathCard.qml" line="171"/>
+        <source>LaTeX</source>
+        <translation>LaTeX</translation>
+    </message>
+    <message>
+        <location filename="../src/app/MathCard.qml" line="144"/>
+        <source>Source</source>
+        <translation>源码</translation>
+    </message>
+</context>
+<context>
     <name>McpDialog</name>
     <message>
         <location filename="../src/app/McpDialog.qml" line="8"/>
@@ -4427,6 +4499,11 @@ $ARGUMENTS</translation>
         <location filename="../src/app/UserBlock.qml" line="158"/>
         <source>Copy</source>
         <translation>复制</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UserBlock.qml" line="337"/>
+        <source>Jump to source session</source>
+        <translation>跳转到来源会话</translation>
     </message>
     <message>
         <source>Messages above stay visible but are no longer sent to the model</source>

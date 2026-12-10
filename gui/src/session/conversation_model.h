@@ -45,6 +45,7 @@ public:
 		RawContentRole,              // unrendered markdown source for inline math decoration
 		RawTableHeadersRole,         // table blocks: raw header cell strings
 		RawTableRowsRole,            // table blocks: raw row cell string lists
+		RichBlocksRole,              // peer, spawn and compaction blocks: parsed rich content segments
 		StreamingRole,               // still receiving content; for a tool block, not finished
 		OutputRole,                  // tool blocks
 		FailedRole,                  // tool blocks
@@ -52,6 +53,7 @@ public:
 		PartIndexRole, // index of the part in its message, -1 for a block of the message itself
 		SourceRole,    // user blocks, see Block::source
 		SenderRole,
+		SenderIdRole,
 		OpensTurnRole, // a user block that starts a new turn, with a gap above it
 		TimeRole,      // unix epoch milliseconds
 		ToolNameRole,
@@ -77,7 +79,7 @@ public:
 		HumanRole,
 		StaleRole,        // before the last compaction
 		ContextStartRole, // the last compaction, with older messages above it
-		ExpandedRole,     // reasoning, tool and compaction blocks: unfolded
+		ExpandedRole,     // reasoning, tool, compaction, peer and spawn blocks: unfolded
 		ShowAllRole,      // tool blocks: the whole output instead of a preview
 		SeqRole,          // 0-based absolute message sequence index in the session
 	};

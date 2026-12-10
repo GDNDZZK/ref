@@ -1,10 +1,14 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { mount } from '@vue/test-utils'
-import { createPinia } from 'pinia'
-import { describe, expect, it } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
+import { beforeAll, describe, expect, it, vi } from 'vitest'
+import { chatSessionKey } from '../composables/chatSessionContext.ts'
 import { createAppI18n } from '../i18n/index.ts'
+import { preloadMathEngine } from '../markdown/math.ts'
 import type { UserBlock as UserBlockModel } from '../model/blocks.ts'
+import { useNoticesStore } from '../stores/notices.ts'
+import { useWorkspaceStore } from '../stores/workspace.ts'
 import UserBlock from './UserBlock.vue'
 
 function makeBlock(overrides: Partial<UserBlockModel> = {}): UserBlockModel {
@@ -16,6 +20,7 @@ function makeBlock(overrides: Partial<UserBlockModel> = {}): UserBlockModel {
     stale: false,
     text: 'Check [Image 1] and [Image 2] please',
     source: 'human',
+    senderId: undefined,
     senderName: undefined,
     opensTurn: false,
     images: [],
@@ -23,7 +28,22 @@ function makeBlock(overrides: Partial<UserBlockModel> = {}): UserBlockModel {
   }
 }
 
+function mountUserBlock(block: UserBlockModel) {
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  const workspace = useWorkspaceStore(pinia)
+  const notices = useNoticesStore(pinia)
+  const wrapper = mount(UserBlock, {
+    props: { block, fresh: false },
+    global: { plugins: [pinia, createAppI18n(['en'])] },
+  })
+  return { wrapper, workspace, notices }
+}
 describe('UserBlock', () => {
+  beforeAll(async () => {
+    await preloadMathEngine()
+  })
+
   it('highlights [Image N] tokens with .image-token span and preserves plain text without v-html', () => {
     const wrapper = mount(UserBlock, {
       props: {
@@ -56,5 +76,159 @@ describe('UserBlock', () => {
 
     expect(wrapper.find('.text.shell.prose').exists()).toBe(true)
     expect(wrapper.find('.image-token').exists()).toBe(false)
+  })
+  it('folds peer messages by default, strips envelope and renders rich content on expand', async () => {
+    const rawText = [
+      '[Message from session "worker-1" (id ses_peer)]',
+      'Summary **ready** with [docs](https://example.invalid/doc) and $x^2$:',
+      '',
+      '$$y = a + b$$',
+      '',
+      '| col | val |',
+      '| --- | --- |',
+      '| k | 1 |',
+      '',
+      '```ts',
+      'const answer = 42',
+      '```',
+      '',
+      '```mermaid',
+      'flowchart TD',
+      '  A[Start] --> B[End]',
+      '```',
+      '[Reply with send_message to "ses_peer" if a reply is needed.]',
+    ].join('\n')
+
+    const { wrapper } = mountUserBlock(
+      makeBlock({
+        key: 'peer-1:user',
+        messageId: 'peer-1',
+        source: 'peer',
+        senderId: 'ses_peer',
+        senderName: 'worker-1',
+        text: rawText,
+      }),
+    )
+
+    expect(wrapper.find('.session-header').text()).toContain('message from "worker-1"')
+    expect(wrapper.find('.session-body.open').exists()).toBe(false)
+    expect(wrapper.find('.rich-content').exists()).toBe(false)
+    expect(wrapper.get('button.fold-toggle').attributes('aria-expanded')).toBe('false')
+
+    await wrapper.get('button.fold-toggle').trigger('click')
+
+    expect(wrapper.get('button.fold-toggle').attributes('aria-expanded')).toBe('true')
+    expect(wrapper.find('.session-body.open').exists()).toBe(true)
+    expect(wrapper.find('.rich-content').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('[Message from session')
+    expect(wrapper.text()).not.toContain('[Reply with send_message')
+    expect(wrapper.find('strong').text()).toBe('ready')
+    expect(wrapper.find('a[href="https://example.invalid/doc"]').attributes('title')).toBe(
+      'https://example.invalid/doc',
+    )
+    expect(wrapper.find('table').exists()).toBe(true)
+    expect(wrapper.find('img.math-inline-svg').exists()).toBe(true)
+    expect(wrapper.find('img.math-block-svg').exists()).toBe(true)
+    expect(wrapper.find('.code .language').text()).toBe('ts')
+    expect(wrapper.find('.code .source').text()).toContain('const answer = 42')
+    expect(wrapper.find('.mermaid-block img.diagram').exists()).toBe(true)
+
+    await wrapper.get('.session-header').trigger('click')
+    expect(wrapper.get('button.fold-toggle').attributes('aria-expanded')).toBe('false')
+    expect(wrapper.find('.session-body.open').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('folds spawn messages by default, strips envelope on expand, and jumps to sender session without toggling fold', async () => {
+    const rawText = [
+      '[Session created by "main" (id ses_main)]',
+      'Investigate **issue**.',
+      '[When you finish or get blocked, report the result to "main" with send_message (to: "ses_main").]',
+    ].join('\n')
+
+    const { wrapper, workspace } = mountUserBlock(
+      makeBlock({
+        key: 'spawn-1:user',
+        messageId: 'spawn-1',
+        source: 'spawn',
+        senderId: 'ses_main',
+        senderName: 'main',
+        text: rawText,
+      }),
+    )
+    const openSpy = vi.spyOn(workspace, 'openSession').mockResolvedValue(undefined)
+
+    expect(wrapper.find('.session-header').text()).toContain('created by "main"')
+    expect(wrapper.find('.rich-content').exists()).toBe(false)
+
+    await wrapper.get('button.sender-link').trigger('click')
+    expect(openSpy).toHaveBeenCalledTimes(1)
+    expect(openSpy).toHaveBeenCalledWith('ses_main')
+    expect(wrapper.get('button.fold-toggle').attributes('aria-expanded')).toBe('false')
+    expect(wrapper.find('.rich-content').exists()).toBe(false)
+
+    await wrapper.get('button.fold-toggle').trigger('click')
+    expect(wrapper.get('button.fold-toggle').attributes('aria-expanded')).toBe('true')
+    expect(wrapper.text()).toContain('Investigate issue.')
+    expect(wrapper.text()).not.toContain('[Session created by')
+    expect(wrapper.text()).not.toContain('[When you finish or get blocked')
+    wrapper.unmount()
+  })
+
+  it('renders plain sender label when senderId is absent', () => {
+    const { wrapper } = mountUserBlock(
+      makeBlock({
+        source: 'peer',
+        senderId: undefined,
+        senderName: 'other',
+        text: 'hello',
+      }),
+    )
+    expect(wrapper.find('button.sender-link').exists()).toBe(false)
+    expect(wrapper.find('.sender-label').text()).toContain('message from "other"')
+    wrapper.unmount()
+  })
+
+  it('keeps ImageThumbs inside folded content for session messages and outside for human messages', async () => {
+    const imageUrl = vi.fn((id: string) => Promise.resolve(`data:image/png;base64,${id}`))
+    const sessionMount = (block: UserBlockModel) => {
+      const pinia = createPinia()
+      setActivePinia(pinia)
+      return mount(UserBlock, {
+        props: { block, fresh: false },
+        global: {
+          plugins: [pinia, createAppI18n(['en'])],
+          provide: { [chatSessionKey as symbol]: { imageUrl } },
+        },
+      })
+    }
+
+    const peerWrapper = sessionMount(
+      makeBlock({
+        source: 'peer',
+        senderId: 'ses_peer',
+        senderName: 'worker-1',
+        text: 'Check attached image',
+        images: [{ id: 'img_peer', name: 'peer.png', mime: 'image/png', size: 120 }],
+      }),
+    )
+    expect(peerWrapper.find('.thumbs').exists()).toBe(false)
+    expect(imageUrl).not.toHaveBeenCalled()
+    await peerWrapper.get('button.fold-toggle').trigger('click')
+    expect(peerWrapper.find('.session-content .thumbs').exists()).toBe(true)
+    expect(imageUrl).toHaveBeenCalledWith('img_peer')
+    peerWrapper.unmount()
+
+    const humanWrapper = sessionMount(
+      makeBlock({
+        source: 'human',
+        text: 'Human attached image',
+        images: [{ id: 'img_human', name: 'human.png', mime: 'image/png', size: 240 }],
+      }),
+    )
+    expect(humanWrapper.find('.thumbs').exists()).toBe(true)
+    expect(humanWrapper.find('.bubble .thumbs').exists()).toBe(false)
+    expect(imageUrl).toHaveBeenCalledWith('img_human')
+    humanWrapper.unmount()
   })
 })
