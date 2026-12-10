@@ -22,6 +22,7 @@ export const motion = {
   toastErrorMs: 8000,
   interruptWindow: 1500,
   enterDrop: 48,
+  exitDrop: 8,
   followLag: 70,
   chaseSnap: 0.5,
 } as const

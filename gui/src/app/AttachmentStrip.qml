@@ -17,7 +17,7 @@ ListView {
 	readonly property int removeInset: 4
 	readonly property int tipDelay: 600
 	readonly property real hoverDim: 0.12
-	readonly property int cornerIcon: 16
+	readonly property int cornerIcon: 20
 	function scaledPx(n) { return Math.max(1, Math.round(n * UiScale.factor)) }
 
 	signal removeRequested(int row)
@@ -64,7 +64,7 @@ ListView {
 				Behavior on color { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
 
 				Icon {
-					anchors { right: parent.right; bottom: parent.bottom; margins: 3 }
+					anchors { right: parent.right; bottom: parent.bottom; margins: 4 }
 					size: strip.cornerIcon
 					name: "maximize"
 					color: "white"

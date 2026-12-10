@@ -358,10 +358,17 @@ Item {
 		}
 		Connections {
 			target: lightboxLoader.item
-			function onClosed() { pane.focusInput() }
-			function onVisibleChanged() {
+			function onClosed() {
+				pane.focusInput()
+				lightboxLoader.pendingImage = null
 				if (lightboxLoader.item && !lightboxLoader.item.visible && !lightboxLoader.item.shown)
 					lightboxLoader.active = false
+			}
+			function onVisibleChanged() {
+				if (lightboxLoader.item && !lightboxLoader.item.visible && !lightboxLoader.item.shown) {
+					lightboxLoader.pendingImage = null
+					lightboxLoader.active = false
+				}
 			}
 		}
 	}

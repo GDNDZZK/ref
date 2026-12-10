@@ -43,6 +43,7 @@ const MOTION_UNITS: Record<string, Unit> = {
   calmPulse: 'ms',
   copiedFeedbackMs: 'ms',
   enterDrop: 'px',
+  exitDrop: 'px',
   followLag: 'ms',
   chaseSnap: 'px',
   interruptWindow: 'ms',

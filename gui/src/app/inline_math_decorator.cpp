@@ -345,7 +345,7 @@ void InlineMathDecorator::applySpanImage(qsizetype index, const QString& key, co
 
 	const qreal dpr = effectiveDpr();
 	const int dprPercent = std::max(100, static_cast<int>(std::lround(dpr * 100.0)));
-	const QString resName = u"inline-math-%1-%2.png"_s.arg(key).arg(dprPercent);
+	const QString resName = u"inlinemath:///inline-math-%1-%2.png"_s.arg(key).arg(dprPercent);
 	if(span.replaced && span.appliedResName == resName)
 	{
 		return;

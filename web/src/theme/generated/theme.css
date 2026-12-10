@@ -130,6 +130,7 @@
   --motion-toast-error-ms: 8000ms;
   --motion-interrupt-window: 1500ms;
   --motion-enter-drop: 48px;
+  --motion-exit-drop: 8px;
   --motion-follow-lag: 70ms;
   --motion-chase-snap: 0.5px;
   --motion-ease: var(--easing-out-expo);

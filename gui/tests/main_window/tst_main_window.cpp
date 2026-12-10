@@ -250,7 +250,11 @@ private:
 		{
 			++m_setAgentCalls;
 			m_sessions[id][u"agent"_s] = request.value(u"agent"_s);
-			m_fake.respond(request, {{u"session"_s, m_sessions.value(id)}});
+			const QJsonObject updated = m_sessions.value(id);
+			m_fake.respond(request, {{u"session"_s, updated}});
+			m_fake.send({{u"kind"_s, u"event"_s},
+			             {u"session_id"_s, id},
+			             {u"event"_s, QJsonObject{{u"type"_s, u"info"_s}, {u"info"_s, updated}}}});
 		}
 		else if(op == u"set_title"_s)
 		{
@@ -6432,7 +6436,7 @@ void TestMainWindow::inlineMathRendersSvgAndFallsBackOnErrorAndThemeSwitch()
 	}(), 15000);
 	for(const QTextImageFormat& fmt : lightImages)
 	{
-		QVERIFY(fmt.name().startsWith(u"inline-math-"_s));
+		QVERIFY(fmt.name().startsWith(u"inlinemath:///inline-math-"_s));
 		QCOMPARE(fmt.verticalAlignment(), QTextCharFormat::AlignMiddle);
 		QVERIFY(fmt.width() > 0.0 && fmt.height() > 0.0);
 		QVERIFY(!doc->resource(QTextDocument::ImageResource, QUrl(fmt.name())).isNull());

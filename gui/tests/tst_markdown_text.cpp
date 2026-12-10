@@ -217,7 +217,8 @@ void TestMarkdownText::fallsBackGracefullyOnDeepOrLongInlineMath()
 void TestMarkdownText::preparesInlineMathWithMarkersAndSkipsCode()
 {
 	QVERIFY(prepareInlineMath(u"plain text $5 and $10"_s).spans.isEmpty());
-	QVERIFY(prepareInlineMath(u"`$x^2$` and ```\n\\(\\alpha\\)\n```"_s).spans.isEmpty());
+	QVERIFY(prepareInlineMath(u"`$x^2$` and `\\(\\alpha\\)`"_s).spans.isEmpty());
+	QVERIFY(prepareInlineMath(u"`$x^2$`\n\n```\n\\(\\alpha\\)\n```\n"_s).spans.isEmpty());
 
 	const QString md = u"Let $x^2$ and \\(\\alpha + \\beta\\) and $$a_1$$ with `$ignored$` and $5."_s;
 	const PreparedInlineMath prep = prepareInlineMath(md);
