@@ -24,6 +24,8 @@ qt_add_qml_module(ref-gui
 		floating_ball_helper.cpp
 		floating_ball_helper.h
 		smooth_wheel_item.h
+		inline_math_decorator.cpp
+		inline_math_decorator.h
 		link_colorizer.cpp
 		link_colorizer.h
 		mermaid_svg_item.cpp

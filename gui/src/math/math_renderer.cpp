@@ -31,9 +31,12 @@ constexpr double MinFontSizePx = 1.0;
 constexpr double MaxFontSizePx = 256.0;
 constexpr double MathJaxUnitsPerEm = 1000.0;
 constexpr double MathJaxExPerEm = 0.442;
+constexpr double MathJaxAxisY = -250.0;
 constexpr int MaxRasterDim = 4096;
 constexpr int MinIdleTimeoutMs = 1;
 constexpr int ViewBoxFieldCount = 4;
+constexpr int ViewBoxMinXIndex = 0;
+constexpr int ViewBoxMinYIndex = 1;
 constexpr int ViewBoxWidthIndex = 2;
 constexpr int ViewBoxHeightIndex = 3;
 constexpr int SvgNumberPrecision = 8;
@@ -193,6 +196,45 @@ std::optional<QSizeF> parseViewBoxLogicalSize(const QString& viewBox, double fon
 		return std::nullopt;
 	}
 	return QSizeF((*w / MathJaxUnitsPerEm) * fontSizePx, (*h / MathJaxUnitsPerEm) * fontSizePx);
+}
+
+void padViewBoxAroundMathAxis(QList<SvgAttr>& attrs)
+{
+	const std::optional<QString> viewBox = findAttr(attrs, u"viewBox"_s);
+	if(!viewBox.has_value())
+	{
+		return;
+	}
+	static const QRegularExpression reWhitespace(u"\\s+"_s);
+	const QStringList parts = viewBox->trimmed().split(reWhitespace, Qt::SkipEmptyParts);
+	if(parts.size() != ViewBoxFieldCount)
+	{
+		return;
+	}
+	const std::optional<double> minX = parseFiniteDouble(parts.at(ViewBoxMinXIndex));
+	const std::optional<double> minY = parseFiniteDouble(parts.at(ViewBoxMinYIndex));
+	const std::optional<double> width = parseFiniteDouble(parts.at(ViewBoxWidthIndex));
+	const std::optional<double> height = parseFiniteDouble(parts.at(ViewBoxHeightIndex));
+	if(!minX.has_value() || !minY.has_value() || !width.has_value() || !height.has_value()
+	   || *width <= 0.0 || *height <= 0.0)
+	{
+		return;
+	}
+	const double topExtent = std::max(0.0, MathJaxAxisY - *minY);
+	const double bottomExtent = std::max(0.0, (*minY + *height) - MathJaxAxisY);
+	const double halfH = std::max(topExtent, bottomExtent);
+	if(halfH <= 0.0)
+	{
+		return;
+	}
+	const double newMinY = MathJaxAxisY - halfH;
+	const double newHeight = 2.0 * halfH;
+	setAttr(attrs, u"viewBox"_s,
+	        u"%1 %2 %3 %4"_s.arg(
+	            QString::number(*minX, 'g', SvgNumberPrecision),
+	            QString::number(newMinY, 'g', SvgNumberPrecision),
+	            QString::number(*width, 'g', SvgNumberPrecision),
+	            QString::number(newHeight, 'g', SvgNumberPrecision)));
 }
 
 std::optional<double> parseSvgLengthPx(const QString& raw, double fontSizePx)
@@ -438,13 +480,13 @@ MathRenderResult executeRender(EngineState& state, const QString& tex, const QSt
 	}
 
 	QSizeF logicalSize;
-	QByteArray processed = postProcessMathSvg(rawSvg, fgColorHex, fontSizePx, &logicalSize);
+	QByteArray processed = postProcessMathSvg(rawSvg, fgColorHex, fontSizePx, &logicalSize, !display);
 	return {true, std::move(processed), logicalSize, {}};
 }
 
 } // namespace
 
-QByteArray postProcessMathSvg(const QString& rawSvg, const QString& fgColorHex, qreal fontSizePx, QSizeF* logicalSizeOut)
+QByteArray postProcessMathSvg(const QString& rawSvg, const QString& fgColorHex, qreal fontSizePx, QSizeF* logicalSizeOut, bool centerMathAxis)
 {
 	static const QRegularExpression reSvgOpen(u"<svg\\b([^>]*?)(\\s*/?)>"_s);
 	static const QRegularExpression reVerticalAlign(
@@ -468,6 +510,10 @@ QByteArray postProcessMathSvg(const QString& rawSvg, const QString& fgColorHex, 
 	}
 
 	QList<SvgAttr> attrs = parseSvgAttributes(svgMatch.captured(1));
+	if(centerMathAxis)
+	{
+		padViewBoxAroundMathAxis(attrs);
+	}
 	const QSizeF logicalSize = computeLogicalSize(attrs, effectiveFontSize);
 	if(logicalSizeOut != nullptr)
 	{

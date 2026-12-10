@@ -4,23 +4,33 @@ import { useI18n } from 'vue-i18n'
 import type { Attachment } from '../composer/draft.ts'
 import { dataUrl } from '../composer/images.ts'
 import AnimatedIcon from './AnimatedIcon.vue'
+import Icon from './Icon.vue'
 
 defineProps<{ attachments: readonly Attachment[] }>()
-defineEmits<{ remove: [token: string] }>()
+const emit = defineEmits<{ remove: [token: string]; preview: [index: number] }>()
 
 const { t } = useI18n()
 </script>
 
 <template>
   <TransitionGroup tag="div" name="thumb" class="strip">
-    <div v-for="attachment in attachments" :key="attachment.token" class="thumb">
-      <img :src="dataUrl(attachment.image)" :alt="attachment.name ?? attachment.token" />
+    <div v-for="(attachment, index) in attachments" :key="attachment.token" class="thumb">
+      <button
+        type="button"
+        class="preview-btn"
+        :title="attachment.name ?? attachment.token"
+        :aria-label="t('composer.attachments.preview', { name: attachment.name ?? attachment.token })"
+        @click="emit('preview', index)"
+      >
+        <img :src="dataUrl(attachment.image)" :alt="attachment.name ?? attachment.token" />
+        <span class="hover" aria-hidden="true"><Icon icon="maximize-20" /></span>
+      </button>
       <button
         type="button"
         class="remove"
-        :title="attachment.name ?? attachment.token"
+        :title="t('composer.attachments.remove', { name: attachment.name ?? attachment.token })"
         :aria-label="t('composer.attachments.remove', { name: attachment.name ?? attachment.token })"
-        @click="$emit('remove', attachment.token)"
+        @click="emit('remove', attachment.token)"
       >
         <AnimatedIcon name="close" :size="16" class="cross" />
       </button>
@@ -49,6 +59,51 @@ const { t } = useI18n()
   overflow: hidden;
 }
 
+.preview-btn {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: zoom-in;
+}
+
+.preview-btn::after {
+  position: absolute;
+  inset: 0;
+  background: rgb(0 0 0 / 0.16);
+  content: '';
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--motion-quick) var(--motion-ease);
+}
+
+.hover {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  color: white;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--motion-quick) var(--motion-ease);
+}
+
+.preview-btn:hover::after,
+.preview-btn:hover .hover,
+.preview-btn:focus-visible::after,
+.preview-btn:focus-visible .hover {
+  opacity: 1;
+}
+
+.preview-btn:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--accent-text);
+}
+
 img {
   display: block;
   width: 100%;
@@ -60,6 +115,7 @@ img {
   position: absolute;
   top: 4px;
   right: 4px;
+  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: center;

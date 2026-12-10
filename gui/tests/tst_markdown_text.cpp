@@ -9,6 +9,8 @@
 
 using namespace Qt::StringLiterals;
 using refgui::session::markdownForDisplay;
+using refgui::session::prepareInlineMath;
+using refgui::session::PreparedInlineMath;
 
 class TestMarkdownText : public QObject
 {
@@ -30,6 +32,7 @@ private slots:
 	void convertsInlineMathToUnicode();
 	void ignoresCurrencyAndCodeForInlineMath();
 	void fallsBackGracefullyOnDeepOrLongInlineMath();
+	void preparesInlineMathWithMarkersAndSkipsCode();
 };
 
 void TestMarkdownText::turnsImagesIntoLinks()
@@ -209,6 +212,31 @@ void TestMarkdownText::fallsBackGracefullyOnDeepOrLongInlineMath()
 
 	const QString overlong = u"\\alpha+"_s.repeated(800) + u"\\beta"_s;
 	QCOMPARE(markdownForDisplay(u'$' + overlong + u'$'), overlong);
+}
+
+void TestMarkdownText::preparesInlineMathWithMarkersAndSkipsCode()
+{
+	QVERIFY(prepareInlineMath(u"plain text $5 and $10"_s).spans.isEmpty());
+	QVERIFY(prepareInlineMath(u"`$x^2$` and ```\n\\(\\alpha\\)\n```"_s).spans.isEmpty());
+
+	const QString md = u"Let $x^2$ and \\(\\alpha + \\beta\\) and $$a_1$$ with `$ignored$` and $5."_s;
+	const PreparedInlineMath prep = prepareInlineMath(md);
+	QCOMPARE(prep.spans.size(), 3);
+	QCOMPARE(prep.spans.at(0).tex, u"x^2"_s);
+	QCOMPARE(prep.spans.at(1).tex, u"\\alpha + \\beta"_s);
+	QCOMPARE(prep.spans.at(2).tex, u"a_1"_s);
+	QVERIFY(prep.markedMarkdown.contains(prep.spans.at(0).marker));
+	QVERIFY(prep.markedMarkdown.contains(prep.spans.at(1).marker));
+	QVERIFY(prep.markedMarkdown.contains(prep.spans.at(2).marker));
+	QVERIFY(prep.markedMarkdown.contains(u"`$ignored$`"_s));
+	QVERIFY(prep.markedMarkdown.contains(u"$5."_s));
+
+	QTextDocument realDoc;
+	realDoc.setMarkdown(markdownForDisplay(md));
+	QTextDocument probeDoc;
+	probeDoc.setMarkdown(prep.markedMarkdown);
+	QVERIFY(probeDoc.toPlainText().contains(prep.spans.at(0).marker));
+	QVERIFY(!realDoc.toPlainText().contains(QChar(0xE000)));
 }
 
 QTEST_MAIN(TestMarkdownText)

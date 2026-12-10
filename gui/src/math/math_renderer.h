@@ -29,7 +29,7 @@ struct MathRenderResult
 // Rewrites MathJax SVG output into standalone SVG compatible with QSvgRenderer:
 // resolves currentColor against fgColorHex, ensures SVG/xlink namespaces, converts
 // viewBox/ex sizing to explicit px width/height, and cleans unsupported attributes.
-QByteArray postProcessMathSvg(const QString& rawSvg, const QString& fgColorHex, qreal fontSizePx, QSizeF* logicalSizeOut = nullptr);
+QByteArray postProcessMathSvg(const QString& rawSvg, const QString& fgColorHex, qreal fontSizePx, QSizeF* logicalSizeOut = nullptr, bool centerMathAxis = false);
 
 // Rasterizes a post-processed math SVG to an ARGB32 premultiplied image at `dpr`,
 // bounded by MaxRasterDim on each edge.

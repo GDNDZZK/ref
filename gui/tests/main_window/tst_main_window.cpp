@@ -45,6 +45,9 @@
 #include <QTemporaryDir>
 #include <QTextBlock>
 #include <QTextDocument>
+#include <QTextCharFormat>
+#include <QTextFragment>
+#include <QTextImageFormat>
 #include <QTextLayout>
 #include <QWheelEvent>
 #include <QtTest>
@@ -89,6 +92,7 @@ public:
 	QStringList shellCommands() const { return m_shellCommands; }
 	QList<QJsonObject> listDirsRequests() const { return m_listDirsRequests; }
 	void setModels(const QJsonArray& models) { m_models = models; }
+	void setAgents(const QJsonArray& agents) { m_agents = agents; }
 	QList<QJsonObject> setVariantRequests() const { return m_setVariantRequests; }
 	void setFiles(const QStringList& files) { m_files = files; }
 	void setPagedMessages(const QString& id, const QJsonArray& allMessages, int startSeq, const QJsonArray& layoutMetas)
@@ -237,8 +241,7 @@ private:
 			m_fake.respond(request,
 			               {{u"config"_s,
 			                 QJsonObject{{u"default_agent"_s, u"build"_s},
-			                             {u"agents"_s, QJsonArray{QJsonObject{{u"name"_s, u"build"_s}, {u"description"_s, u"Build"_s}},
-			                                                      QJsonObject{{u"name"_s, u"plan"_s}, {u"description"_s, u"Plan"_s}}}},
+			                             {u"agents"_s, m_agents},
 			                             {u"models"_s, m_models},
 			                             {u"commands"_s, QJsonArray{QJsonObject{{u"name"_s, u"review"_s}, {u"description"_s, u"Review diff"_s}, {u"source"_s, u"config"_s}}}}}},
 			                {u"warnings"_s, QJsonArray()}});
@@ -609,6 +612,8 @@ private:
 	QStringList m_shellCommands;
 	QList<QJsonObject> m_listDirsRequests;
 	QJsonArray m_models;
+	QJsonArray m_agents{QJsonObject{{u"name"_s, u"build"_s}, {u"description"_s, u"Build"_s}},
+	                    QJsonObject{{u"name"_s, u"plan"_s}, {u"description"_s, u"Plan"_s}}};
 	QList<QJsonObject> m_setVariantRequests;
 	QStringList m_files;
 	QJsonArray m_groups;
@@ -807,6 +812,12 @@ private slots:
 	void sidebarHistoryTouchpadActivatesScrollBarAndRefreshKeepsScrollPosition();
 	void delayedToolButtonsAndComposerEscPriorityWorkCleanly();
 	void customProviderModelBooleanSwitchesAndResetOperateByRealMouseClicks();
+	void inlineMathRendersSvgAndFallsBackOnErrorAndThemeSwitch();
+	void composerAttachmentOpensLightboxAndRemoveDoesNot();
+	void configDialogGeneralDefaultModelVariantSelectsPersistsAndResets();
+	void proseLinkHoverShowsTargetUrlAndMarksBlockedSchemes();
+	void metaBlockAgentColorMatchesAgentPickerAndComposerTags();
+	void undoRemovesTailRowsInOneBatchAndSettlesAtTheNewEnd();
 	void cleanupTestCase();
 };
 
@@ -6326,6 +6337,585 @@ void TestMainWindow::customProviderModelBooleanSwitchesAndResetOperateByRealMous
 	QTRY_VERIFY(!reasonReset->isVisible());
 
 	QVERIFY2(warningSpy.isEmpty(), "Custom provider model switch and reset clicks emitted QML warnings");
+}
+
+void TestMainWindow::inlineMathRendersSvgAndFallsBackOnErrorAndThemeSwitch()
+{
+	MainFixture f;
+	refgui::math::MathService mathService;
+	if(!mathService.isAvailable())
+	{
+		QVERIFY2(qEnvironmentVariableIntValue("REF_GUI_REQUIRE_MATH") == 0,
+		         "Math bundle mathjax-svg.global.js is required when REF_GUI_REQUIRE_MATH is set");
+		QSKIP("Math bundle mathjax-svg.global.js is not embedded");
+	}
+	f.workspace->settings()->setTheme(u"light"_s);
+
+	f.stub.setMessages(u"ses_b"_s, QJsonArray{
+		QJsonObject{{u"id"_s, u"u1"_s}, {u"role"_s, u"user"_s}, {u"time"_s, 1},
+		            {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Inline math"_s}, {u"time"_s, 1}}}}},
+		QJsonObject{{u"id"_s, u"a1"_s}, {u"role"_s, u"assistant"_s}, {u"time"_s, 2}, {u"time_end"_s, 3},
+		            {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s},
+		                                               {u"text"_s, u"Valid $E=mc^2$ and \\(\\alpha + \\beta\\) and invalid $\\frac{1$."_s},
+		                                               {u"time"_s, 2}}}}},
+	});
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_VERIFY(f.workspace->current() != nullptr && f.workspace->current()->sessionId() == u"ses_b"_s);
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"math"_s, new refgui::math::MathImageProvider(&mathService));
+	engine.rootContext()->setContextProperty(u"MathRenderer"_s, &mathService);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	const auto flushBeforeEngineTeardown = qScopeGuard([&] {
+		created.reset();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		engine.clearSingletons();
+		engine.clearComponentCache();
+		engine.collectGarbage();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+	});
+	window->resize(1100, 720);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	QQuickItem* markdownBlock = nullptr;
+	QTRY_VERIFY([&] {
+		markdownBlock = findItem(window->contentItem(), [](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("MarkdownBlock_QMLTYPE")
+			       && item->property("rawContent").toString().contains(u"$E=mc^2$"_s);
+		});
+		return markdownBlock != nullptr;
+	}());
+	QQuickItem* prose = findItem(markdownBlock, [](QQuickItem* item) {
+		return QByteArray(item->metaObject()->className()).startsWith("ProseText_QMLTYPE");
+	});
+	QVERIFY(prose);
+	auto* docWrapper = prose->property("textDocument").value<QQuickTextDocument*>();
+	QVERIFY(docWrapper && docWrapper->textDocument());
+	QTextDocument* doc = docWrapper->textDocument();
+
+	const auto collectImages = [doc]() {
+		QList<QTextImageFormat> list;
+		for(QTextBlock block = doc->begin(); block.isValid(); block = block.next())
+		{
+			for(auto it = block.begin(); !it.atEnd(); ++it)
+			{
+				if(it.fragment().charFormat().isImageFormat())
+				{
+					list.append(it.fragment().charFormat().toImageFormat());
+				}
+			}
+		}
+		return list;
+	};
+
+	QList<QTextImageFormat> lightImages;
+	QTRY_VERIFY_WITH_TIMEOUT([&] {
+		lightImages = collectImages();
+		return lightImages.size() == 2;
+	}(), 15000);
+	for(const QTextImageFormat& fmt : lightImages)
+	{
+		QVERIFY(fmt.name().startsWith(u"inline-math-"_s));
+		QCOMPARE(fmt.verticalAlignment(), QTextCharFormat::AlignMiddle);
+		QVERIFY(fmt.width() > 0.0 && fmt.height() > 0.0);
+		QVERIFY(!doc->resource(QTextDocument::ImageResource, QUrl(fmt.name())).isNull());
+	}
+	QVERIFY(doc->toPlainText().contains(u"invalid \\frac{1."_s));
+
+	f.workspace->settings()->setTheme(u"dark"_s);
+	QList<QTextImageFormat> darkImages;
+	QTRY_VERIFY_WITH_TIMEOUT([&] {
+		darkImages = collectImages();
+		return darkImages.size() == 2
+		       && darkImages.at(0).name() != lightImages.at(0).name()
+		       && darkImages.at(1).name() != lightImages.at(1).name();
+	}(), 15000);
+	for(const QTextImageFormat& fmt : darkImages)
+	{
+		QVERIFY(!doc->resource(QTextDocument::ImageResource, QUrl(fmt.name())).isNull());
+	}
+	QVERIFY2(warningSpy.isEmpty(), "Inline math rendering or theme switch emitted QML warnings");
+}
+
+void TestMainWindow::composerAttachmentOpensLightboxAndRemoveDoesNot()
+{
+	MainFixture f;
+	f.workspace->openSession(u"ses_a"_s);
+	QTRY_VERIFY(f.workspace->current() != nullptr && f.workspace->current()->sessionId() == u"ses_a"_s);
+
+	QTemporaryDir dir;
+	QVERIFY(dir.isValid());
+	const QString img1Path = dir.filePath(u"attach_one.png"_s);
+	const QString img2Path = dir.filePath(u"attach_two.png"_s);
+	QImage img1(12, 12, QImage::Format_RGBA8888);
+	img1.fill(Qt::red);
+	QVERIFY(img1.save(img1Path, "PNG"));
+	QImage img2(16, 16, QImage::Format_RGBA8888);
+	img2.fill(Qt::blue);
+	QVERIFY(img2.save(img2Path, "PNG"));
+
+	composer::ComposerModel* composer = f.workspace->current()->composer();
+	QVERIFY(composer != nullptr);
+	composer->attachUrls({QUrl::fromLocalFile(img1Path), QUrl::fromLocalFile(img2Path)});
+	QCOMPARE(composer->attachments()->rowCount(), 2);
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	window->resize(1100, 720);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	QList<QQuickItem*> previewAreas;
+	QList<QQuickItem*> removeAreas;
+	QTRY_VERIFY([&] {
+		previewAreas.clear();
+		removeAreas.clear();
+		findItem(window->contentItem(), [&](QQuickItem* item) {
+			if(item->objectName() == u"attachmentPreviewArea"_s && item->isVisible())
+			{
+				previewAreas.append(item);
+			}
+			else if(item->objectName() == u"attachmentRemoveArea"_s)
+			{
+				removeAreas.append(item);
+			}
+			return false;
+		});
+		return previewAreas.size() == 2 && removeAreas.size() == 2;
+	}());
+	std::ranges::sort(previewAreas, [](QQuickItem* a, QQuickItem* b) {
+		return a->mapToScene(QPointF()).x() < b->mapToScene(QPointF()).x();
+	});
+	std::ranges::sort(removeAreas, [](QQuickItem* a, QQuickItem* b) {
+		return a->mapToScene(QPointF()).x() < b->mapToScene(QPointF()).x();
+	});
+
+	const QPoint firstThumbPt = previewAreas.at(0)->mapToScene(QPointF(previewAreas.at(0)->width() / 2.0, previewAreas.at(0)->height() / 2.0)).toPoint();
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, firstThumbPt);
+	QQuickItem* lightbox = nullptr;
+	QTRY_VERIFY([&] {
+		lightbox = findByTypePrefix(window->contentItem(), "Lightbox");
+		return lightbox != nullptr && lightbox->property("shown").toBool();
+	}());
+	QCOMPARE(lightbox->property("currentIndex").toInt(), 0);
+	QCOMPARE(lightbox->property("images").toList().size(), 2);
+	QTRY_COMPARE(lightbox->property("captionText").toString().contains(u"attach_one.png"_s), true);
+
+	QMetaObject::invokeMethod(lightbox, "close");
+	QTRY_VERIFY(!lightbox->property("shown").toBool());
+	QTRY_VERIFY(findByTypePrefix(window->contentItem(), "Lightbox") == nullptr);
+
+	const QPoint secondThumbPt = previewAreas.at(1)->mapToScene(QPointF(previewAreas.at(1)->width() / 2.0, previewAreas.at(1)->height() / 2.0)).toPoint();
+	QTest::mouseMove(window, secondThumbPt);
+	QTRY_VERIFY(removeAreas.at(1)->parentItem()->isVisible());
+	const QPoint secondRemovePt = removeAreas.at(1)->mapToScene(QPointF(removeAreas.at(1)->width() / 2.0, removeAreas.at(1)->height() / 2.0)).toPoint();
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, secondRemovePt);
+	QTRY_COMPARE(composer->attachments()->rowCount(), 1);
+	QCoreApplication::processEvents();
+	QVERIFY(findByTypePrefix(window->contentItem(), "Lightbox") == nullptr);
+	QVERIFY2(warningSpy.isEmpty(), "Composer attachment lightbox or remove emitted QML warnings");
+}
+
+void TestMainWindow::configDialogGeneralDefaultModelVariantSelectsPersistsAndResets()
+{
+	MainFixture f;
+	f.stub.setConfigRawText(u"{\n  \"model\": \"anthropic/claude-sonnet-4#medium\"\n}\n"_s);
+	f.stub.setModels(QJsonArray{
+		QJsonObject{{u"provider"_s, u"anthropic"_s}, {u"provider_name"_s, u"Anthropic"_s}, {u"id"_s, u"claude-sonnet-4"_s}, {u"name"_s, u"Claude Sonnet 4"_s}, {u"variants"_s, QJsonArray{u"low"_s, u"medium"_s, u"high"_s}}},
+		QJsonObject{{u"provider"_s, u"openai"_s}, {u"provider_name"_s, u"OpenAI"_s}, {u"id"_s, u"gpt-5"_s}, {u"name"_s, u"GPT-5"_s}, {u"variants"_s, QJsonArray{u"high"_s}}},
+		QJsonObject{{u"provider"_s, u"openai"_s}, {u"provider_name"_s, u"OpenAI"_s}, {u"id"_s, u"gpt-4o"_s}, {u"name"_s, u"GPT-4o"_s}},
+	});
+	f.workspace->reloadConfig();
+	QTRY_COMPARE(f.workspace->config()->models().size(), 3);
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	window->resize(1100, 720);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	f.workspace->commands()->run(u"config"_s);
+	QQuickItem* configDialog = nullptr;
+	QTRY_VERIFY([&] {
+		configDialog = findItem(window->contentItem(), [](QQuickItem* item) { return item->objectName() == u"configDialog"_s; });
+		return configDialog != nullptr && !f.workspace->configEditor()->isLoading();
+	}());
+	QQuickItem* generalSection = findItem(configDialog, [](QQuickItem* item) { return item->objectName() == u"configGeneralSection"_s; });
+	QQuickItem* modelSelect = findItem(configDialog, [](QQuickItem* item) { return item->objectName() == u"generalModelSelect"_s; });
+	QQuickItem* variantSelect = findItem(configDialog, [](QQuickItem* item) { return item->objectName() == u"generalModelVariantSelect"_s; });
+	QQuickItem* variantReset = findItem(configDialog, [](QQuickItem* item) { return item->objectName() == u"generalModelVariantRow_reset"_s; });
+	QVERIFY(generalSection && modelSelect && variantSelect && variantReset);
+
+	QTRY_COMPARE(modelSelect->property("value").toString(), u"anthropic/claude-sonnet-4"_s);
+	QCOMPARE(variantSelect->property("value").toString(), u"medium"_s);
+	QVERIFY(variantSelect->isEnabled());
+	QVERIFY(variantReset->isVisible());
+
+	QMetaObject::invokeMethod(variantSelect, "chooseOption", Q_ARG(QVariant, u"high"_s));
+	QCOMPARE(variantSelect->property("value").toString(), u"high"_s);
+	QCOMPARE(f.workspace->configEditor()->valueAt({u"model"_s}).toString(), u"anthropic/claude-sonnet-4#high"_s);
+
+	// Switching to a model that supports "high" keeps it; switching to one that does not clears it.
+	QMetaObject::invokeMethod(modelSelect, "chooseOption", Q_ARG(QVariant, u"openai/gpt-5"_s));
+	QCOMPARE(modelSelect->property("value").toString(), u"openai/gpt-5"_s);
+	QCOMPARE(variantSelect->property("value").toString(), u"high"_s);
+	QCOMPARE(f.workspace->configEditor()->valueAt({u"model"_s}).toString(), u"openai/gpt-5#high"_s);
+
+	QMetaObject::invokeMethod(modelSelect, "chooseOption", Q_ARG(QVariant, u"openai/gpt-4o"_s));
+	QCOMPARE(modelSelect->property("value").toString(), u"openai/gpt-4o"_s);
+	QCOMPARE(variantSelect->property("value").toString(), QString());
+	QCOMPARE(f.workspace->configEditor()->valueAt({u"model"_s}).toString(), u"openai/gpt-4o"_s);
+	QVERIFY(!variantReset->isVisible());
+
+	// Re-selecting a variant and clicking Reset strips only the #variant suffix.
+	QMetaObject::invokeMethod(modelSelect, "chooseOption", Q_ARG(QVariant, u"anthropic/claude-sonnet-4"_s));
+	QMetaObject::invokeMethod(variantSelect, "chooseOption", Q_ARG(QVariant, u"low"_s));
+	QCOMPARE(f.workspace->configEditor()->valueAt({u"model"_s}).toString(), u"anthropic/claude-sonnet-4#low"_s);
+	QTRY_VERIFY(variantReset->isVisible());
+	QQuickItem* scroller = findByTypePrefix(configDialog, "QQuickFlickable");
+	QVERIFY(scroller);
+	QQuickItem* contentItem = scroller->property("contentItem").value<QQuickItem*>();
+	QVERIFY(contentItem);
+	const QPointF resetInContent = variantReset->mapToItem(contentItem, QPointF(0.0, 0.0));
+	const qreal viewH = scroller->height();
+	const qreal maxY = std::max(0.0, scroller->property("contentHeight").toReal() - viewH);
+	scroller->setProperty("contentY", std::clamp(resetInContent.y() - viewH / 2.0 + variantReset->height() / 2.0, 0.0, maxY));
+	QCoreApplication::processEvents();
+	const QPoint resetPt = variantReset->mapToScene(QPointF(variantReset->width() / 2.0, variantReset->height() / 2.0)).toPoint();
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, resetPt);
+	QTRY_COMPARE(f.workspace->configEditor()->valueAt({u"model"_s}).toString(), u"anthropic/claude-sonnet-4"_s);
+	QCOMPARE(variantSelect->property("value").toString(), QString());
+	QTRY_VERIFY(!variantReset->isVisible());
+	QVERIFY2(warningSpy.isEmpty(), "Default model variant selection or reset emitted QML warnings");
+}
+
+void TestMainWindow::proseLinkHoverShowsTargetUrlAndMarksBlockedSchemes()
+{
+	MainFixture f;
+	f.stub.setMessages(u"ses_b"_s, QJsonArray{
+		QJsonObject{{u"id"_s, u"u1"_s}, {u"role"_s, u"user"_s}, {u"time"_s, 1},
+		            {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Links"_s}, {u"time"_s, 1}}}}},
+		QJsonObject{{u"id"_s, u"a1"_s}, {u"role"_s, u"assistant"_s}, {u"time"_s, 2}, {u"time_end"_s, 3},
+		            {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s},
+		                                               {u"text"_s, u"Read [the docs](https://example.com/docs) or [this file](file:///etc/hosts) now."_s},
+		                                               {u"time"_s, 2}}}}},
+	});
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_VERIFY(f.workspace->current() != nullptr && f.workspace->current()->sessionId() == u"ses_b"_s);
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	window->resize(1100, 720);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	QQuickItem* prose = nullptr;
+	QTRY_VERIFY([&] {
+		QQuickItem* block = findItem(window->contentItem(), [](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("MarkdownBlock_QMLTYPE")
+			       && item->property("rawContent").toString().contains(u"the docs"_s);
+		});
+		prose = block ? findByTypePrefix(block, "ProseText_QMLTYPE") : nullptr;
+		return prose != nullptr;
+	}());
+	auto* docWrapper = prose->property("textDocument").value<QQuickTextDocument*>();
+	QVERIFY(docWrapper && docWrapper->textDocument());
+	QTextDocument* doc = docWrapper->textDocument();
+	QTRY_VERIFY(doc->toPlainText().contains(u"this file"_s));
+
+	const auto middleOf = [&](const QString& label) {
+		const int position = int(doc->toPlainText().indexOf(label) + label.size() / 2);
+		QRectF rect;
+		QMetaObject::invokeMethod(prose, "positionToRectangle", Q_RETURN_ARG(QRectF, rect), Q_ARG(int, position));
+		return prose->mapToScene(rect.center()).toPoint();
+	};
+	const QPoint away(2, 2);
+
+	QTest::mouseMove(window, away);
+	// The tip is made when the first link is hovered, not for every text.
+	auto* tipLoader = prose->findChild<QQuickItem*>(u"linkPreviewTipLoader"_s);
+	QVERIFY(tipLoader);
+	QVERIFY(!tipLoader->property("active").toBool());
+	QVERIFY(!tipLoader->property("item").value<QObject*>());
+
+	// An allowed link shows its target, beside the pointer and inside the text's width.
+	const QPoint docsPoint = middleOf(u"the docs"_s);
+	QTest::mouseMove(window, docsPoint);
+	QTRY_COMPARE(prose->property("hoveredLink").toString(), u"https://example.com/docs"_s);
+	QTRY_VERIFY(tipLoader->property("item").value<QObject*>() != nullptr);
+	QObject* tip = tipLoader->property("item").value<QObject*>();
+	QCOMPARE(tip->objectName(), u"linkPreviewTip"_s);
+	QTRY_VERIFY(tip->property("opened").toBool());
+	QCOMPARE(tip->property("text").toString(), u"https://example.com/docs"_s);
+	const qreal uiScale = tip->property("uiScale").toReal();
+	const qreal tipX = tip->property("x").toReal();
+	const qreal tipY = tip->property("y").toReal();
+	const qreal tipWidth = tip->property("implicitWidth").toReal() / uiScale;
+	const qreal tipHeight = tip->property("implicitHeight").toReal() / uiScale;
+	const QPointF pointer = prose->mapFromScene(QPointF(docsPoint));
+	QVERIFY(tipX >= 0.0 && tipX + tipWidth <= prose->width() + 0.5);
+	QVERIFY(tipX <= pointer.x() + 1.0 && pointer.x() <= tipX + tipWidth + 1.0);
+	QVERIFY2(tipY + tipHeight <= pointer.y() || tipY >= pointer.y(), "The tooltip covers the hovered link");
+
+	// A link that cannot be opened says so.
+	QTest::mouseMove(window, away);
+	QTRY_VERIFY(!tip->property("opened").toBool());
+	QTest::mouseMove(window, middleOf(u"this file"_s));
+	QTRY_COMPARE(prose->property("hoveredLink").toString(), u"file:///etc/hosts"_s);
+	QTRY_VERIFY(tip->property("opened").toBool());
+	QCOMPARE(tip->property("text").toString(), u"Blocked link: file:///etc/hosts"_s);
+
+	QTest::mouseMove(window, away);
+	QTRY_VERIFY(!tip->property("opened").toBool());
+	QVERIFY2(warningSpy.isEmpty(), "Hovering links emitted QML warnings");
+}
+
+void TestMainWindow::metaBlockAgentColorMatchesAgentPickerAndComposerTags()
+{
+	MainFixture f;
+	f.stub.setAgents(QJsonArray{
+		QJsonObject{{u"name"_s, u"build"_s}, {u"description"_s, u"Build"_s}},
+		QJsonObject{{u"name"_s, u"plan"_s}, {u"description"_s, u"Plan"_s}},
+		QJsonObject{{u"name"_s, u"explore"_s}, {u"description"_s, u"Explore"_s}},
+		QJsonObject{{u"name"_s, u"review"_s}, {u"description"_s, u"Review"_s}},
+		QJsonObject{{u"name"_s, u"styled"_s}, {u"description"_s, u"Styled"_s}, {u"color"_s, u"#336699"_s}},
+	});
+	f.workspace->reloadConfig();
+	QTRY_COMPARE(f.workspace->config()->agents().size(), 5);
+	f.stub.setSession(u"ses_b"_s, sessionInfoJson(u"ses_b"_s, {.title = u"Session ses_b"_s, .agent = u"review"_s, .createdAt = 2}));
+
+	const auto reply = [](const QString& id, qint64 time, const QString& agent) {
+		return QJsonObject{{u"id"_s, id}, {u"role"_s, u"assistant"_s}, {u"time"_s, time}, {u"time_end"_s, time + 1}, {u"agent"_s, agent},
+		                   {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Reply from "_s + agent}, {u"time"_s, time}}}}};
+	};
+	f.stub.setMessages(u"ses_b"_s, QJsonArray{
+		QJsonObject{{u"id"_s, u"u1"_s}, {u"role"_s, u"user"_s}, {u"time"_s, 1},
+		            {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Colors"_s}, {u"time"_s, 1}}}}},
+		reply(u"a1"_s, 2, u"review"_s),
+		reply(u"a2"_s, 4, u"styled"_s),
+		reply(u"a3"_s, 6, u"ghost"_s),
+	});
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_VERIFY(f.workspace->current() != nullptr && f.workspace->current()->sessionId() == u"ses_b"_s);
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	window->resize(1100, 720);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	QObject* theme = engine.singletonInstance<QObject*>("RefGui", "Theme");
+	QVERIFY(theme);
+	const auto paletteColor = [theme](const QString& spec, int index) {
+		QVariant result;
+		QMetaObject::invokeMethod(theme, "agentColor", Q_RETURN_ARG(QVariant, result), Q_ARG(QVariant, spec), Q_ARG(QVariant, index));
+		return qvariant_cast<QColor>(result);
+	};
+	const auto hashedColor = [theme](const QString& key) {
+		QVariant result;
+		QMetaObject::invokeMethod(theme, "hashColor", Q_RETURN_ARG(QVariant, result), Q_ARG(QVariant, key));
+		return qvariant_cast<QColor>(result);
+	};
+	// `review` is the fourth agent and has no color: the palette entry of its place. `styled` names its own.
+	const QColor reviewColor = paletteColor(QString(), 3);
+	const QColor styledColor = paletteColor(u"#336699"_s, 4);
+	QVERIFY(reviewColor.isValid() && styledColor.isValid());
+
+	const auto metaColor = [&](const QString& agent) {
+		QQuickItem* meta = findItem(window->contentItem(), [&](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("MetaBlock_QMLTYPE")
+			       && item->property("agent").toString() == agent;
+		});
+		return meta ? qvariant_cast<QColor>(meta->property("agentColor")) : QColor();
+	};
+	const auto composerColor = [&] {
+		QQuickItem* chip = findItem(window->contentItem(), [](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("ComposerChip")
+			       && item->property("iconName").toString() == u"agent"_s;
+		});
+		return chip ? qvariant_cast<QColor>(chip->property("iconColor")) : QColor();
+	};
+
+	QTRY_COMPARE(metaColor(u"review"_s), reviewColor);
+	QTRY_COMPARE(composerColor(), reviewColor);
+	QTRY_COMPARE(metaColor(u"styled"_s), styledColor);
+	QTRY_COMPARE(metaColor(u"ghost"_s), hashedColor(u"ghost"_s));
+
+	f.workspace->setAgent(u"ses_b"_s, u"styled"_s);
+	QTRY_COMPARE(composerColor(), styledColor);
+
+	f.workspace->commands()->run(u"agents"_s);
+	QQuickItem* agentsDialog = nullptr;
+	QTRY_VERIFY([&] {
+		agentsDialog = findByTypePrefix(window->contentItem(), "AgentsDialog_QMLTYPE");
+		return agentsDialog != nullptr;
+	}());
+	const auto dotColors = [&] {
+		QList<QColor> colors;
+		findItem(agentsDialog, [&](QQuickItem* item) {
+			const bool isDot = QByteArray(item->metaObject()->className()).startsWith("QQuickRectangle")
+			                   && qFuzzyCompare(item->width(), 8.0) && qFuzzyCompare(item->height(), 8.0);
+			if(isDot)
+			{
+				colors.append(qvariant_cast<QColor>(item->property("color")));
+			}
+			return false;
+		});
+		return colors;
+	};
+	QTRY_VERIFY(dotColors().contains(reviewColor) && dotColors().contains(styledColor));
+
+	QVERIFY2(warningSpy.isEmpty(), "Agent colors emitted QML warnings");
+}
+
+void TestMainWindow::undoRemovesTailRowsInOneBatchAndSettlesAtTheNewEnd()
+{
+	MainFixture f;
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_VERIFY(f.workspace->current() != nullptr && f.workspace->current()->sessionId() == u"ses_b"_s);
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	window->resize(1100, 720);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	QQuickItem* chat = nullptr;
+	QTRY_VERIFY([&] {
+		chat = findItem(window->contentItem(), [](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("ChatView")
+			       && item->property("sessionId").toString() == u"ses_b"_s;
+		});
+		return chat != nullptr && chat->property("count").toInt() > 0;
+	}());
+	auto* contentItem = chat->property("contentItem").value<QQuickItem*>();
+	QVERIFY(contentItem);
+
+	const auto atEnd = [chat] {
+		return chat->property("following").toBool()
+		       && std::abs(chat->property("contentY").toReal() - chat->property("followTarget").toReal()) <= 1.5;
+	};
+	// No row that was removed stays behind holding its place (ListView.delayRemove).
+	const auto noRemovedRowLeft = [contentItem] {
+		for(QQuickItem* child : contentItem->childItems())
+		{
+			const bool isRow = QByteArray(child->metaObject()->className()).contains("Block_QMLTYPE");
+			if(isRow && child->property("index").toInt() < 0)
+			{
+				return false;
+			}
+		}
+		return true;
+	};
+	QTRY_VERIFY_WITH_TIMEOUT(atEnd(), 10000);
+
+	// Undoes the prompts from pair `firstPair` to `lastPair`: the backend removes their messages newest first.
+	const auto undoFrom = [&](int firstPair, int lastPair, bool expectLargeJump) {
+		QSignalSpy batchSpy(chat, SIGNAL(batchRemovingChanged()));
+		QSignalSpy settleSpy(chat, SIGNAL(undoSettlingChanged()));
+		const int rowsBefore = chat->property("count").toInt();
+		for(int pair = lastPair; pair >= firstPair; --pair)
+		{
+			for(const QString& id : {u"a%1"_s.arg(pair), u"u%1"_s.arg(pair)})
+			{
+				f.fake.send({{u"kind"_s, u"event"_s},
+				             {u"session_id"_s, u"ses_b"_s},
+				             {u"event"_s, QJsonObject{{u"type"_s, u"removed"_s}, {u"message_id"_s, id}}}});
+			}
+		}
+		QTRY_VERIFY(chat->property("count").toInt() < rowsBefore);
+		QTRY_VERIFY(batchSpy.count() >= 2 && !chat->property("batchRemoving").toBool());
+		if(expectLargeJump)
+		{
+			// The settle starts in a Qt.callLater after the batch ends; wait for it before waiting for it to end.
+			QTRY_VERIFY(settleSpy.count() >= 2);
+		}
+		QTRY_VERIFY(!chat->property("undoSettling").toBool());
+		QTRY_COMPARE(contentItem->opacity(), 1.0);
+		QTRY_VERIFY_WITH_TIMEOUT(atEnd(), 10000);
+		QTRY_VERIFY(noRemovedRowLeft());
+	};
+
+	// One prompt at the end: the view glides a short way to the new end.
+	undoFrom(23, 23, false);
+	QVERIFY(!QTest::currentTestFailed());
+	// Many prompts: the new end is over a screen away, so the rows dissolve and the view cuts there.
+	undoFrom(9, 22, true);
+	QVERIFY(!QTest::currentTestFailed());
+
+	QVERIFY2(warningSpy.isEmpty(), "Undo removal emitted QML warnings");
 }
 
 QTEST_MAIN(TestMainWindow)

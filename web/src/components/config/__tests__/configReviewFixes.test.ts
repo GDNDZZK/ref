@@ -830,6 +830,79 @@ describe('Agents Default variant dropdown from configured and server model varia
       document.body.innerHTML = ''
     }
   })
+
+  it('splits and edits GeneralSection Default model#variant like small_model#variant', async () => {
+    let doc: JsonObject = {
+      model: 'anthropic/claude-sonnet-4-5#high',
+      small_model: 'openai/gpt-5#minimal',
+      provider: {
+        openai: { models: { 'gpt-5': { variants: { minimal: {}, reasoning: {} } } } },
+      },
+    }
+
+    const wrapper = mount(GeneralSection, {
+      props: {
+        doc,
+        serverModels,
+        'onUpdate:doc': (next: JsonObject) => {
+          doc = next
+          void wrapper.setProps({ doc: next })
+        },
+      },
+      attachTo: document.body,
+      global: i18nGlobal(),
+    })
+
+    try {
+      const modelInput = wrapper.get('input[role="combobox"][aria-label="Default model"]')
+      const modelVariantRow = wrapper
+        .findAll('.form-row')
+        .find((row) => row.text().includes('Default model variant'))!
+      const modelVariantInput = modelVariantRow.get(
+        'input[role="combobox"][aria-label="Default model variant"]',
+      )
+      const smallModelInput = wrapper.get('input[role="combobox"][aria-label="Small / title model"]')
+      const smallVariantInput = wrapper.get('input[role="combobox"][aria-label="Small model variant"]')
+
+      expect((modelInput.element as HTMLInputElement).value).toBe('anthropic/claude-sonnet-4-5')
+      expect((modelVariantInput.element as HTMLInputElement).value).toBe('high')
+      expect((smallModelInput.element as HTMLInputElement).value).toBe('openai/gpt-5')
+      expect((smallVariantInput.element as HTMLInputElement).value).toBe('minimal')
+
+      await modelVariantRow.get('button.toggle').trigger('click')
+      const listbox = document.body.querySelector('[role="listbox"][aria-label="Default model variant"]')
+      expect(listbox).not.toBeNull()
+      expect([...listbox!.querySelectorAll('[role="option"]')].map((o) => o.textContent?.trim())).toEqual([
+        'medium',
+        'high',
+        'max',
+      ])
+      ;(listbox!.querySelectorAll('[role="option"]')[2] as HTMLElement).click()
+      await wrapper.vm.$nextTick()
+      expect(doc.model).toBe('anthropic/claude-sonnet-4-5#max')
+      expect((modelVariantInput.element as HTMLInputElement).value).toBe('max')
+
+      // Resetting Default model variant strips #variant while preserving the base model.
+      await modelVariantRow.get('.text-button').trigger('click')
+      expect(doc.model).toBe('anthropic/claude-sonnet-4-5')
+      expect((modelVariantInput.element as HTMLInputElement).value).toBe('')
+
+      // Entering a model#variant string in Default model splits base and variant cleanly.
+      await modelInput.setValue('openai/gpt-5#reasoning')
+      expect(doc.model).toBe('openai/gpt-5#reasoning')
+      await modelInput.trigger('blur')
+      expect((modelInput.element as HTMLInputElement).value).toBe('openai/gpt-5')
+      expect((modelVariantInput.element as HTMLInputElement).value).toBe('reasoning')
+
+      // Clearing Default model clears doc.model and disables Default model variant.
+      await modelInput.setValue('')
+      expect(doc.model).toBeUndefined()
+      expect((modelVariantInput.element as HTMLInputElement).disabled).toBe(true)
+    } finally {
+      wrapper.unmount()
+      document.body.innerHTML = ''
+    }
+  })
 })
 
 describe('Narrow-screen responsive layout rules for config editor components', () => {

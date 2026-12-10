@@ -16,7 +16,10 @@ import ReasoningBlock from './ReasoningBlock.vue'
 import ToolBlock from './ToolBlock.vue'
 import UserBlock from './UserBlock.vue'
 
-const props = defineProps<{ block: Block; fresh: boolean; leaving: boolean }>()
+const props = withDefaults(
+  defineProps<{ block: Block; fresh: boolean; leaving: boolean; fadeOnly?: boolean }>(),
+  { fadeOnly: false },
+)
 const emit = defineEmits<{ gone: [] }>()
 
 const frame = useTemplateRef<InstanceType<typeof BlockFrame>>('frame')
@@ -47,21 +50,32 @@ async function runExit(): Promise<void> {
     return
   }
   try {
-    const marginTop = getComputedStyle(element).marginTop
-    activeAnimation = element.animate([{ opacity: 1 }, { opacity: 0 }], {
-      duration: motion.quick,
-      fill: 'forwards',
-    })
-    await activeAnimation.finished
-    if (!mounted || run !== exitRun) return
-    activeAnimation = element.animate(
-      [
-        { height: `${element.offsetHeight}px`, marginTop },
-        { height: '0px', marginTop: '0px' },
-      ],
-      { duration: motion.standard, easing: cssEasing('--motion-ease'), fill: 'forwards' },
-    )
-    await activeAnimation.finished
+    if (props.fadeOnly) {
+      activeAnimation = element.animate(
+        [
+          { opacity: 1, transform: 'translateY(0px)' },
+          { opacity: 0, transform: 'translateY(8px)' },
+        ],
+        { duration: motion.quick, easing: cssEasing('--motion-ease'), fill: 'forwards' },
+      )
+      await activeAnimation.finished
+    } else {
+      const marginTop = getComputedStyle(element).marginTop
+      activeAnimation = element.animate([{ opacity: 1 }, { opacity: 0 }], {
+        duration: motion.quick,
+        fill: 'forwards',
+      })
+      await activeAnimation.finished
+      if (!mounted || run !== exitRun) return
+      activeAnimation = element.animate(
+        [
+          { height: `${element.offsetHeight}px`, marginTop },
+          { height: '0px', marginTop: '0px' },
+        ],
+        { duration: motion.standard, easing: cssEasing('--motion-ease'), fill: 'forwards' },
+      )
+      await activeAnimation.finished
+    }
   } catch (error) {
     if (!(error instanceof DOMException && error.name === 'AbortError')) throw error
   } finally {

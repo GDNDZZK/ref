@@ -151,13 +151,27 @@ QtObject {
 		return index < 0 ? textMuted : agentPalette[index % agentPalette.length]
 	}
 
-	// Deterministic palette color from an arbitrary id (root session, agent name).
-	function hashColor(key) {
+	// Deterministic palette position from an arbitrary id (root session, agent name).
+	function hashIndex(key) {
 		const multiplier = 31
 		const modulus = 1000003
 		let hash = 0
 		for (let i = 0; i < key.length; ++i)
 			hash = (hash * multiplier + key.charCodeAt(i)) % modulus
-		return agentColor("", hash)
+		return hash
+	}
+
+	// Deterministic palette color from an arbitrary id (root session, agent name).
+	function hashColor(key) {
+		return agentColor("", hashIndex(key))
+	}
+
+	// The color of the agent called `name`, as the agent picker and the composer show it: by its
+	// place in `agents`. An agent that is not listed (deleted, or not saved yet) falls back to its
+	// name's hash. `spec` replaces the configured color, e.g. an edit that is not saved yet.
+	function agentColorByName(agents, name, spec) {
+		const position = agents ? agents.findIndex(agent => agent.name === name) : -1
+		const configured = spec ?? (position < 0 ? "" : (agents[position].color ?? ""))
+		return agentColor(configured, position < 0 ? hashIndex(name) : position)
 	}
 }

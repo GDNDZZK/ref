@@ -2,6 +2,7 @@
 #include "client/backend.h"
 #include "compose/prompt_history.h"
 #include "composer/composer_model.h"
+#include "composer/attachment_model.h"
 #include "coro_test.h"
 #include "workspace/session_directory.h"
 #include "fake_backend.h"
@@ -9,6 +10,7 @@
 #include <QBuffer>
 #include <QClipboard>
 #include <QGuiApplication>
+#include <QFileInfo>
 #include <QImage>
 #include <QJsonArray>
 #include <QMimeData>
@@ -297,6 +299,7 @@ private slots:
 	void undoRedoSyncShellModeCanPasteAndUserEdited();
 	void shellArgCompleteShellTrailingSpaceCacheAndFallbackWork();
 	void explicitCommandSpansBindSnapDeleteUndoAndExpandReliably();
+	void attachmentModelExposesSizeAndLightboxItems();
 };
 void TestComposerModel::labelsFollowTheSessionAndTheConfiguration()
 {
@@ -1444,6 +1447,45 @@ void TestComposerModel::explicitCommandSpansBindSnapDeleteUndoAndExpandReliably(
 	QTRY_COMPARE(f.requestsOf(u"prompt"_s).size(), 3);
 	QCOMPARE(f.requestsOf(u"prompt"_s).last().value(u"text"_s).toString(), u"please REV and TST plus /review [Image 1]"_s);
 	QCOMPARE(f.requestsOf(u"prompt"_s).last().value(u"images"_s).toArray().size(), 1);
+}
+
+void TestComposerModel::attachmentModelExposesSizeAndLightboxItems()
+{
+	Fixture f;
+	QTemporaryDir dir;
+	QVERIFY(dir.isValid());
+	const QString firstPath = dir.filePath(u"first.png"_s);
+	const QString secondPath = dir.filePath(u"second.png"_s);
+	QImage firstImg(4, 4, QImage::Format_RGBA8888);
+	firstImg.fill(Qt::red);
+	QVERIFY(firstImg.save(firstPath, "PNG"));
+	QImage secondImg(8, 8, QImage::Format_RGBA8888);
+	secondImg.fill(Qt::blue);
+	QVERIFY(secondImg.save(secondPath, "PNG"));
+
+	f.composer.attachUrls({QUrl::fromLocalFile(firstPath), QUrl::fromLocalFile(secondPath)});
+	auto* model = qobject_cast<composer::AttachmentModel*>(f.composer.attachments());
+	QVERIFY(model != nullptr);
+	QCOMPARE(model->rowCount(), 2);
+	QCOMPARE(model->roleNames().value(composer::AttachmentModel::SizeRole), QByteArray("size"));
+
+	const qint64 firstExpectedSize = QFileInfo(firstPath).size();
+	const qint64 secondExpectedSize = QFileInfo(secondPath).size();
+	QCOMPARE(model->index(0, 0).data(composer::AttachmentModel::SizeRole).toLongLong(), firstExpectedSize);
+	QCOMPARE(model->index(1, 0).data(composer::AttachmentModel::SizeRole).toLongLong(), secondExpectedSize);
+
+	const QVariantList items = model->lightboxItems();
+	QCOMPARE(items.size(), 2);
+	const QVariantMap firstItem = items.at(0).toMap();
+	const QVariantMap secondItem = items.at(1).toMap();
+	QCOMPARE(firstItem.value(u"name"_s).toString(), u"first.png"_s);
+	QCOMPARE(firstItem.value(u"size"_s).toLongLong(), firstExpectedSize);
+	QCOMPARE(firstItem.value(u"token"_s).toString(), u"[Image 1]"_s);
+	QVERIFY(firstItem.value(u"sourceUrl"_s).toString().startsWith(u"data:image/png;base64,"_s));
+	QCOMPARE(secondItem.value(u"name"_s).toString(), u"second.png"_s);
+	QCOMPARE(secondItem.value(u"size"_s).toLongLong(), secondExpectedSize);
+	QCOMPARE(secondItem.value(u"token"_s).toString(), u"[Image 2]"_s);
+	QVERIFY(secondItem.value(u"sourceUrl"_s).toString().startsWith(u"data:image/png;base64,"_s));
 }
 
 QTEST_MAIN(TestComposerModel)

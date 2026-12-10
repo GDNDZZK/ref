@@ -12,6 +12,7 @@ Column {
 	property bool mutating: false
 	property var modelOpts: []
 	property var agentOpts: []
+	property var modelVariantOpts: []
 	property var smallModelVariantOpts: []
 
 	readonly property bool hasValidationError: compactionRecommendField.hasValidationError
@@ -64,6 +65,69 @@ Column {
 			base: trimmed.slice(0, hash).trim(),
 			variant: trimmed.slice(hash + 1).trim()
 		}
+	}
+
+	function refreshModelVariantOptions() {
+		const base = modelSelect.value.trim()
+		modelVariantOpts = base !== "" ? editor.variantOptions(base) : []
+	}
+
+	function setDefaultModel(raw) {
+		const trimmed = String(raw ?? "").trim()
+		if (trimmed === "") {
+			mutate(() => editor.removeAt(["model"]))
+			modelSelect.value = ""
+			modelVariantSelect.value = ""
+			refreshModelVariantOptions()
+			return
+		}
+		if (trimmed.indexOf("#") >= 0) {
+			const parts = splitModelRef(trimmed)
+			if (parts.base === "") {
+				mutate(() => editor.removeAt(["model"]))
+				modelSelect.value = ""
+				modelVariantSelect.value = ""
+				refreshModelVariantOptions()
+				return
+			}
+			const value = parts.variant !== "" ? (parts.base + "#" + parts.variant) : parts.base
+			mutate(() => editor.setStringAt(["model"], value))
+			modelSelect.value = parts.base
+			modelVariantSelect.value = parts.variant
+			refreshModelVariantOptions()
+			return
+		}
+		const current = splitModelRef(strAt(["model"]))
+		let keepVariant = ""
+		if (current.variant !== "") {
+			if (current.base === trimmed) {
+				keepVariant = current.variant
+			} else {
+				const opts = editor.variantOptions(trimmed)
+				for (let i = 0; i < opts.length; ++i) {
+					const v = typeof opts[i] === "string" ? opts[i] : String(opts[i].value ?? "")
+					if (v === current.variant) {
+						keepVariant = current.variant
+						break
+					}
+				}
+			}
+		}
+		const value = keepVariant !== "" ? (trimmed + "#" + keepVariant) : trimmed
+		mutate(() => editor.setStringAt(["model"], value))
+		modelSelect.value = trimmed
+		modelVariantSelect.value = keepVariant
+		refreshModelVariantOptions()
+	}
+
+	function setDefaultModelVariant(raw) {
+		const base = modelSelect.value.trim()
+		if (base === "")
+			return
+		const variant = String(raw ?? "").trim()
+		const value = variant !== "" ? (base + "#" + variant) : base
+		mutate(() => editor.setStringAt(["model"], value))
+		modelVariantSelect.value = variant
 	}
 
 	function refreshSmallModelVariantOptions() {
@@ -119,7 +183,10 @@ Column {
 		modelOpts = editor.modelOptions()
 		agentOpts = editor.agentOptions()
 		nameField.text = strAt(["$name"])
-		modelSelect.value = strAt(["model"])
+		const modelParts = splitModelRef(strAt(["model"]))
+		modelSelect.value = modelParts.base
+		modelVariantSelect.value = modelParts.variant
+		refreshModelVariantOptions()
 		const smallParts = splitModelRef(strAt(["small_model"]))
 		smallModelSelect.value = smallParts.base
 		smallModelVariantSelect.value = smallParts.variant
@@ -160,11 +227,13 @@ Column {
 	Connections {
 		target: section.editor
 		function onParsedChanged() {
-			if (!section.mutating)
+			if (!section.mutating) {
 				section.syncControls()
-			else {
+			} else {
 				section.modelOpts = section.editor.modelOptions()
 				section.agentOpts = section.editor.agentOptions()
+				section.refreshModelVariantOptions()
+				section.refreshSmallModelVariantOptions()
 			}
 		}
 	}
@@ -174,6 +243,8 @@ Column {
 		function onChanged() {
 			section.modelOpts = section.editor.modelOptions()
 			section.agentOpts = section.editor.agentOptions()
+			section.refreshModelVariantOptions()
+			section.refreshSmallModelVariantOptions()
 		}
 	}
 
@@ -210,6 +281,7 @@ Column {
 	}
 
 	FormRow {
+		objectName: "generalModelRow"
 		label: qsTr("Default model")
 		badge: "model"
 		description: qsTr("Model for agents that do not specify one (provider/model).")
@@ -225,7 +297,30 @@ Column {
 			clearable: true
 			options: section.modelOpts
 			placeholderText: qsTr("provider/model")
-			onActivated: val => section.mutate(() => section.editor.setStringAt(["model"], val))
+			onValueChanged: section.refreshModelVariantOptions()
+			onActivated: val => section.setDefaultModel(val)
+		}
+	}
+
+	FormRow {
+		objectName: "generalModelVariantRow"
+		label: qsTr("Default model variant")
+		badge: "model#variant"
+		description: qsTr("Optional thinking effort / variant for the default model.")
+		showDivider: true
+		showReset: section.editor.revision >= 0 && section.splitModelRef(section.strAt(["model"])).variant !== ""
+		onResetClicked: section.setDefaultModelVariant("")
+
+		SelectField {
+			id: modelVariantSelect
+			objectName: "generalModelVariantSelect"
+			width: parent.width
+			enabled: modelSelect.value.trim() !== ""
+			editable: true
+			clearable: true
+			options: section.modelVariantOpts
+			placeholderText: qsTr("None")
+			onActivated: val => section.setDefaultModelVariant(val)
 		}
 	}
 

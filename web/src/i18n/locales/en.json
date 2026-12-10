@@ -26,6 +26,7 @@
       "shell": "Shell"
     },
     "attachments": {
+      "preview": "Preview {name}",
       "remove": "Remove {name}"
     },
     "queue": {
@@ -651,6 +652,9 @@
         "profileNamePlaceholder": "e.g. Work, Local",
         "model": "Default model",
         "modelDesc": "Fallback model (provider/model) when an agent has no model override.",
+        "modelVariant": "Default model variant",
+        "modelVariantDesc": "Optional thinking effort / variant for the default model.",
+        "modelVariantPlaceholder": "None",
         "smallModel": "Small / title model",
         "smallModelDesc": "Optional lightweight model used for session title generation.",
         "smallModelVariant": "Small model variant",

@@ -43,6 +43,8 @@ const { t } = useI18n()
 
 const modelOptions = computed(() => configuredModelOptions(props.doc, props.serverModels))
 const agentOptions = computed(() => configuredAgentOptions(props.doc, props.serverAgents, false))
+type ModelRefKey = 'model' | 'small_model'
+
 function splitModelRef(raw: string): { base: string; variant: string } {
   const trimmed = raw.trim()
   if (trimmed === '') return { base: '', variant: '' }
@@ -51,38 +53,52 @@ function splitModelRef(raw: string): { base: string; variant: string } {
   return { base: trimmed.slice(0, hash).trim(), variant: trimmed.slice(hash + 1).trim() }
 }
 
-const smallModelParts = computed(() => splitModelRef(getStringAt(props.doc, ['small_model']) ?? ''))
+function modelRefParts(key: ModelRefKey): { base: string; variant: string } {
+  return splitModelRef(getStringAt(props.doc, [key]) ?? '')
+}
+
+const modelParts = computed(() => modelRefParts('model'))
+const modelVariantOptions = computed(() =>
+  modelParts.value.base !== ''
+    ? configuredVariantOptions(props.doc, modelParts.value.base, props.serverModels)
+    : [],
+)
+
+const smallModelParts = computed(() => modelRefParts('small_model'))
 const smallModelVariantOptions = computed(() =>
   smallModelParts.value.base !== ''
     ? configuredVariantOptions(props.doc, smallModelParts.value.base, props.serverModels)
     : [],
 )
 
-function updateSmallModel(raw: string): void {
+function updateModelRef(key: ModelRefKey, current: { base: string; variant: string }, raw: string): void {
   const trimmed = raw.trim()
   if (trimmed === '') {
-    patch(['small_model'], undefined)
+    patch([key], undefined)
     return
   }
   if (trimmed.includes('#')) {
     const parts = splitModelRef(trimmed)
     if (parts.base === '') {
-      patch(['small_model'], undefined)
+      patch([key], undefined)
       return
     }
-    patch(['small_model'], parts.variant !== '' ? `${parts.base}#${parts.variant}` : parts.base)
+    patch([key], parts.variant !== '' ? `${parts.base}#${parts.variant}` : parts.base)
     return
   }
-  const current = smallModelParts.value
   const next = current.base === trimmed && current.variant !== '' ? `${trimmed}#${current.variant}` : trimmed
-  patch(['small_model'], next)
+  patch([key], next)
 }
 
-function updateSmallModelVariant(raw: string): void {
-  const base = smallModelParts.value.base
+function updateModelRefVariant(
+  key: ModelRefKey,
+  current: { base: string; variant: string },
+  raw: string,
+): void {
+  const base = current.base
   if (base === '') return
   const variant = raw.trim()
-  patch(['small_model'], variant !== '' ? `${base}#${variant}` : base)
+  patch([key], variant !== '' ? `${base}#${variant}` : base)
 }
 const triOptions = computed(() => [
   { value: 'default' as const, label: t('config.editor.triDefault') },
@@ -153,10 +169,28 @@ function writeTri(path: readonly string[], state: TriState): void {
       @reset="patch(['model'], undefined)"
     >
       <ModelField
-        :model-value="getStringAt(doc, ['model']) ?? ''"
+        :model-value="modelParts.base"
         :options="modelOptions"
         :label="t('config.editor.general.model')"
-        @update:model-value="patchString(['model'], $event)"
+        @update:model-value="updateModelRef('model', modelParts, $event)"
+      />
+    </FormRow>
+
+    <FormRow
+      :label="t('config.editor.general.modelVariant')"
+      :description="t('config.editor.general.modelVariantDesc')"
+      :can-reset="modelParts.variant !== ''"
+      @reset="updateModelRefVariant('model', modelParts, '')"
+    >
+      <SelectField
+        :model-value="modelParts.variant"
+        :options="modelVariantOptions"
+        :disabled="modelParts.base === ''"
+        :placeholder="t('config.editor.general.modelVariantPlaceholder')"
+        :label="t('config.editor.general.modelVariant')"
+        editable
+        monospace
+        @update:model-value="updateModelRefVariant('model', modelParts, $event)"
       />
     </FormRow>
 
@@ -170,7 +204,7 @@ function writeTri(path: readonly string[], state: TriState): void {
         :model-value="smallModelParts.base"
         :options="modelOptions"
         :label="t('config.editor.general.smallModel')"
-        @update:model-value="updateSmallModel($event)"
+        @update:model-value="updateModelRef('small_model', smallModelParts, $event)"
       />
     </FormRow>
 
@@ -178,7 +212,7 @@ function writeTri(path: readonly string[], state: TriState): void {
       :label="t('config.editor.general.smallModelVariant')"
       :description="t('config.editor.general.smallModelVariantDesc')"
       :can-reset="smallModelParts.variant !== ''"
-      @reset="updateSmallModelVariant('')"
+      @reset="updateModelRefVariant('small_model', smallModelParts, '')"
     >
       <SelectField
         :model-value="smallModelParts.variant"
@@ -188,7 +222,7 @@ function writeTri(path: readonly string[], state: TriState): void {
         :label="t('config.editor.general.smallModelVariant')"
         editable
         monospace
-        @update:model-value="updateSmallModelVariant($event)"
+        @update:model-value="updateModelRefVariant('small_model', smallModelParts, $event)"
       />
     </FormRow>
 

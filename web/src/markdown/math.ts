@@ -1,10 +1,20 @@
-// LaTeX math plugin for markdown-it using KaTeX MathML-only output (zero inline styles).
+// LaTeX math plugin for markdown-it using lazy-loaded MathJax SVG images (zero inline styles).
 
-import katex from 'katex'
+import { ref } from 'vue'
 import type { MarkdownIt, StateBlock, StateInline } from 'markdown-it'
+import { colors, metrics } from '../theme/generated/theme.ts'
 
 type RuleBlock = (state: StateBlock, startLine: number, endLine: number, silent: boolean) => boolean
 type RuleInline = (state: StateInline, silent: boolean) => boolean
+
+interface MathEngine {
+  renderMathSvg(
+    tex: string,
+    fgColor: string,
+    fontSizePx: number,
+    display: boolean,
+  ): { svg: string; width: number; height: number } | null
+}
 
 const BLOCK_MAX_INDENT = 4
 const CHAR_DOLLAR = 0x24
@@ -18,20 +28,40 @@ const CHAR_UPPER_Z = 0x5a
 const CHAR_LOWER_A = 0x61
 const CHAR_LOWER_Z = 0x7a
 
-const KATEX_OPTIONS = {
-  output: 'mathml' as const,
-  strict: 'ignore' as const,
-  throwOnError: true,
-  trust: false,
-  maxExpand: 1000,
-  maxSize: 10,
-}
+const INLINE_FONT_SIZE_PX = metrics.fontSize
+const BLOCK_FONT_SIZE_PX = 16
+const DEFAULT_MATH_COLOR = colors.light.text
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/
 
 const MATH_CACHE_MAX = 256
 const mathCache = new Map<string, string | null>()
 
-const SAFE_URL_SCHEME = /^(https?|mailto):/i
+export const mathEngineVersion = ref(0)
 
+let engine: MathEngine | null = null
+let loadingPromise: Promise<void> | null = null
+let engineLoadFailed = false
+
+export function ensureMathEngine(): Promise<void> {
+  if (engine || engineLoadFailed) return Promise.resolve()
+  if (!loadingPromise) {
+    loadingPromise = import('./mathEngine.ts')
+      .then((mod) => {
+        engine = mod
+        mathEngineVersion.value++
+      })
+      .catch((error: unknown) => {
+        engineLoadFailed = true
+        loadingPromise = null
+        console.warn('Failed to load math engine:', error)
+      })
+  }
+  return loadingPromise
+}
+
+export async function preloadMathEngine(): Promise<void> {
+  await ensureMathEngine()
+}
 function isWhitespaceCode(code: number): boolean {
   return (
     code === 0x20 ||
@@ -80,29 +110,6 @@ function findSingleLineClose(afterOpen: string, closeDelim: '$$' | '\\]'): numbe
   return -1
 }
 
-function sanitizeKatexMarkup(markup: string): string {
-  return markup.replace(/<([a-zA-Z][\w:-]*)([^>]*)>/g, (_full, tag: string, attrs: string) => {
-    if (!attrs) return `<${tag}>`
-    const cleaned = attrs
-      .replace(/\s+style\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-      .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-      .replace(
-        /\s+(href|src|xlink:href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
-        (
-          attrMatch,
-          _name: string,
-          dq: string | undefined,
-          sq: string | undefined,
-          bare: string | undefined,
-        ) => {
-          const url = (dq ?? sq ?? bare ?? '').trim()
-          return SAFE_URL_SCHEME.test(url) ? attrMatch : ''
-        },
-      )
-    return `<${tag}${cleaned}>`
-  })
-}
-
 function setCachedMath(key: string, value: string | null): void {
   if (mathCache.size >= MATH_CACHE_MAX) {
     const oldest = mathCache.keys().next().value
@@ -111,20 +118,35 @@ function setCachedMath(key: string, value: string | null): void {
   mathCache.set(key, value)
 }
 
-function renderMath(md: MarkdownIt, tex: string, raw: string, displayMode: boolean): string {
-  const key = `${displayMode ? '1' : '0'}:${tex}`
+function renderMath(md: MarkdownIt, tex: string, raw: string, displayMode: boolean, fgColor: string): string {
+  if (!engine) {
+    void ensureMathEngine()
+    return md.utils.escapeHtml(raw)
+  }
+  const color = HEX_COLOR_RE.test(fgColor) ? fgColor : DEFAULT_MATH_COLOR
+  const key = `${displayMode ? '1' : '0'}:${color}:${tex}`
   const cached = mathCache.get(key)
   if (cached !== undefined) {
+    if (cached !== null) {
+      mathCache.delete(key)
+      mathCache.set(key, cached)
+    }
     return cached ?? md.utils.escapeHtml(raw)
   }
-  try {
-    const rendered = sanitizeKatexMarkup(katex.renderToString(tex, { ...KATEX_OPTIONS, displayMode }))
-    setCachedMath(key, rendered)
-    return rendered
-  } catch {
+  const fontSizePx = displayMode ? BLOCK_FONT_SIZE_PX : INLINE_FONT_SIZE_PX
+  const rendered = engine.renderMathSvg(tex, color, fontSizePx, displayMode)
+  if (!rendered) {
     setCachedMath(key, null)
     return md.utils.escapeHtml(raw)
   }
+  const dataUri = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(rendered.svg)}`
+  const width = Math.max(1, Math.ceil(rendered.width))
+  const height = Math.max(1, Math.ceil(rendered.height))
+  const alt = md.utils.escapeHtml(tex)
+  const cls = displayMode ? 'math-block-svg' : 'math-inline-svg'
+  const img = `<img class="${cls}" src="${dataUri}" width="${width}" height="${height}" alt="${alt}">`
+  setCachedMath(key, img)
+  return img
 }
 
 const mathBlock: RuleBlock = (state, startLine, endLine, silent) => {
@@ -166,10 +188,11 @@ const mathBlock: RuleBlock = (state, startLine, endLine, silent) => {
     return true
   }
 
+  const minIndent = Math.min(state.sCount[startLine]!, state.blkIndent)
   let nextLine = startLine + 1
   let closingLineTrimmed: string | undefined
   while (nextLine < endLine) {
-    if (state.sCount[nextLine]! < state.blkIndent) break
+    if (state.sCount[nextLine]! < minIndent) break
     const lineStart = state.bMarks[nextLine]! + state.tShift[nextLine]!
     const lineEnd = state.eMarks[nextLine]!
     const trimmed = state.src.slice(lineStart, lineEnd).trimEnd()
@@ -187,13 +210,13 @@ const mathBlock: RuleBlock = (state, startLine, endLine, silent) => {
   const firstBody = firstLine.slice(openDelim.length)
   if (firstBody.trim() !== '') parts.push(firstBody)
   if (nextLine > startLine + 1) {
-    parts.push(state.getLines(startLine + 1, nextLine, state.blkIndent, false))
+    parts.push(state.getLines(startLine + 1, nextLine, minIndent, false))
   }
   const lastBody = closingLineTrimmed.slice(0, -closeDelim.length)
   if (lastBody.trim() !== '') parts.push(lastBody)
 
   const tex = parts.join('\n').trim()
-  const raw = state.getLines(startLine, nextLine + 1, state.blkIndent, false).trimEnd()
+  const raw = state.getLines(startLine, nextLine + 1, minIndent, false).trimEnd()
 
   state.line = nextLine + 1
   const token = state.push('math_block', 'div', 0)
@@ -291,21 +314,31 @@ const mathInline: RuleInline = (state, silent) => {
   return false
 }
 
+function mathColorFromEnv(env: unknown): string {
+  if (typeof env === 'object' && env !== null && 'mathColor' in env) {
+    const color = (env as { mathColor?: unknown }).mathColor
+    if (typeof color === 'string' && HEX_COLOR_RE.test(color)) {
+      return color
+    }
+  }
+  return DEFAULT_MATH_COLOR
+}
+
 export function mathPlugin(md: MarkdownIt): void {
   md.block.ruler.after('fence', 'math_block', mathBlock, {
     alt: ['paragraph', 'reference', 'blockquote', 'list'],
   })
   md.inline.ruler.before('escape', 'math_inline', mathInline)
 
-  md.renderer.rules.math_block = (tokens, idx) => {
+  md.renderer.rules.math_block = (tokens, idx, _options, env) => {
     const token = tokens[idx]!
     const raw = typeof token.meta?.raw === 'string' ? token.meta.raw : `$$${token.content}$$`
-    return `<div class="math-block">${renderMath(md, token.content, raw, true)}</div>\n`
+    return `<div class="math-block">${renderMath(md, token.content, raw, true, mathColorFromEnv(env))}</div>\n`
   }
 
-  md.renderer.rules.math_inline = (tokens, idx) => {
+  md.renderer.rules.math_inline = (tokens, idx, _options, env) => {
     const token = tokens[idx]!
     const raw = typeof token.meta?.raw === 'string' ? token.meta.raw : `$${token.content}$`
-    return `<span class="math-inline">${renderMath(md, token.content, raw, false)}</span>`
+    return `<span class="math-inline">${renderMath(md, token.content, raw, false, mathColorFromEnv(env))}</span>`
   }
 }

@@ -50,6 +50,13 @@ ListView {
 	readonly property bool prepending: loadingOlder // rows added now are earlier history
 	readonly property bool appendingPage: loadingNewer // rows added now are newer history page
 	property int permissionCount: 0 // tool calls waiting for the user's answer
+	property var agents: [] // the configured agents, for the colors of the reply lines
+	property bool batchRemoving: false // rows at the tail are leaving (undo): they fade out in place while the view moves to the new end
+	property bool batchLargeJump: false // the new end is over a screen away: the rows dissolve and the view cuts there
+	property int batchRemovalGen: 0
+	property bool undoSettling: false // the calm reveal after a large jump
+	readonly property real batchGlideMinDistance: 1 // px; a shorter way is not scrolled
+	readonly property real settleStartOpacity: 0.2
 
 	signal errorOutOfSight() // an error block arrived while the user was reading further up
 	signal undoRequested(string messageId)
@@ -266,6 +273,71 @@ ListView {
 				trimmingWindow = false
 			}
 		})
+	}
+
+	// Where the content ends once row `first` and the rows after it are gone; null if the row before them is not instantiated.
+	function endAfterRemoving(first) {
+		const footerHeight = footerItem ? footerItem.height : 0
+		if (first === 0)
+			return originY + (headerItem ? headerItem.height : 0) + footerHeight
+		const lastKept = itemAtIndex(first - 1)
+		return lastKept ? lastKept.y + lastKept.height + footerHeight : null
+	}
+
+	// Rows at the tail leave (undo). They fade out at their height while the view glides to the
+	// new end, so no row shrinks against the layout. A new end over a screen away is not glided to across blank
+	// space: the rows dissolve, then the view cuts to the end and fades in.
+	function startBatchRemoval(first) {
+		cancelBatchRemoval()
+		cancelJumpToEnd()
+		stopScrollMotion()
+
+		const endY = endAfterRemoving(first)
+		const endUnknown = endY === null
+		const targetY = endUnknown ? contentY : Math.max(minContentY, endY - height)
+		const scrollDistance = Math.max(0, contentY - targetY)
+		batchLargeJump = endUnknown || scrollDistance > height
+		batchRemoving = true
+
+		if (!batchLargeJump && scrollDistance > batchGlideMinDistance) {
+			undoGlideAnim.from = contentY
+			undoGlideAnim.to = targetY
+			undoGlideAnim.restart()
+			return
+		}
+		batchFinishTimer.restart()
+	}
+
+	// The rows are released to go; a large jump then cuts to the new end.
+	function finishBatchRemoval() {
+		if (!batchRemoving)
+			return
+		const largeJump = batchLargeJump
+		const gen = batchRemovalGen
+		batchRemoving = false
+		batchLargeJump = false
+		lastScrollContentY = contentY
+		updateScrollMetrics()
+		if (!largeJump)
+			return
+		Qt.callLater(() => {
+			if (gen !== batchRemovalGen)
+				return
+			jumpToEnd()
+			undoSettling = true
+			settleRevealAnim.restart()
+		})
+	}
+
+	function cancelBatchRemoval() {
+		++batchRemovalGen
+		batchLargeJump = false
+		batchRemoving = false // before the animations stop: their finished signal must find nothing to finish
+		batchFinishTimer.stop()
+		undoGlideAnim.stop()
+		settleRevealAnim.stop()
+		undoSettling = false
+		contentItem.opacity = 1
 	}
 
 	function instantiatedSeqBounds(idx, seq, firstRow, lastRow) {
@@ -511,6 +583,33 @@ ListView {
 		}
 	}
 
+	Timer {
+		id: batchFinishTimer
+		interval: Motion.quick
+		repeat: false
+		onTriggered: view.finishBatchRemoval()
+	}
+
+	NumberAnimation {
+		id: undoGlideAnim
+		target: view
+		property: "contentY"
+		duration: Motion.standard
+		easing.type: Easing.OutCubic
+		onFinished: view.finishBatchRemoval()
+	}
+
+	NumberAnimation {
+		id: settleRevealAnim
+		target: view.contentItem
+		property: "opacity"
+		from: view.settleStartOpacity
+		to: 1
+		duration: Motion.standard
+		easing.type: Easing.OutCubic
+		onFinished: view.undoSettling = false
+	}
+
 	onSessionChanged: {
 		following = !hasNewer
 		pendingJumpSeq = -2
@@ -526,6 +625,7 @@ ListView {
 		anchorRowOffset = 0
 		anchorOffset = 0
 		stopScrollMotion()
+		cancelBatchRemoval()
 		bottomVisibleSeq = 0
 		scrollProgress = 0
 		if (session) {
@@ -564,7 +664,21 @@ ListView {
 
 	Connections {
 		target: view.model ? view.model : null
+		// Removing the rows at the end is an undo; rows elsewhere (the agent-switch reminder, a rewritten history
+		// replacing rows in the middle) keep the row's own exit.
+		function onRowsAboutToBeRemoved(removedParent, first, last) {
+			if (view.trimmingWindow || view.prepending || view.settlingPrepend || view.appendingPage)
+				return
+			if (last === view.count - 1)
+				view.startBatchRemoval(first)
+		}
+		// A rewritten history removes rows and inserts new ones at once; the rows' own exit suits that.
+		function onRowsInserted() {
+			if (view.batchRemoving)
+				view.cancelBatchRemoval()
+		}
 		function onModelReset() {
+			view.cancelBatchRemoval()
 			view.stopScrollMotion()
 			++view.settlePrependGen
 			++view.settleAppendGen
@@ -721,7 +835,7 @@ ListView {
 			: 0
 
 		readonly property bool sessionJumping: view.session ? (view.session.jumping === true) : false
-		readonly property bool frozen: view.trimmingWindow || view.prepending || view.settlingPrepend || view.pendingJumpToEnd || view.pendingJumpSeq !== -2 || sessionJumping
+		readonly property bool frozen: view.trimmingWindow || view.prepending || view.settlingPrepend || view.pendingJumpToEnd || view.pendingJumpSeq !== -2 || sessionJumping || view.batchRemoving || view.undoSettling
 		readonly property real contentSpan: Math.max(1, view.maxContentY - view.minContentY)
 		readonly property real localFraction: view.contentHeight > view.height + 1
 			? Math.max(0, Math.min(1, (view.contentY - view.minContentY) / contentSpan))
@@ -939,7 +1053,7 @@ ListView {
 		updateScrollMetrics()
 	}
 	FrameAnimation {
-		running: view.following && !view.hasNewer && !view.scrollArrived(view.followTarget)
+		running: view.following && !view.hasNewer && !view.batchRemoving && !view.scrollArrived(view.followTarget)
 		onTriggered: view.scrollStep(view.followTarget, frameTime)
 	}
 

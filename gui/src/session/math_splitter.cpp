@@ -11,6 +11,8 @@ namespace
 
 constexpr qsizetype TabWidth = 4;
 constexpr qsizetype MaxMathIndent = 3;
+// A `$$text` or `\[text` line is held back until its closer; a paragraph that is still open after this many lines is prose.
+constexpr qsizetype MaxBufferedMathLines = 64;
 
 QStringView stripTrailingCr(QStringView line)
 {
@@ -134,13 +136,51 @@ void MathSplitter::endLine(QList<Event>& events, bool endOfInput)
 		const QStringView clean = stripTrailingCr(line);
 		const QStringView trimmed = clean.trimmed();
 		const QStringView closeToken = *m_openDelimiter == Delimiter::Dollar ? QStringView(u"$$") : QStringView(u"\\]");
+		const bool isClosingToken = trimmed == closeToken;
+		const bool endsWithClosingToken = !isClosingToken && trimmed.endsWith(closeToken) && isUnescaped(trimmed, trimmed.size() - closeToken.size());
 
-		if(trimmed == closeToken)
+		if(m_buffered)
+		{
+			m_bufferedProse.append(line);
+			if(!endOfInput)
+			{
+				m_bufferedProse.append(u'\n');
+			}
+			if(isClosingToken || endsWithClosingToken)
+			{
+				events.append(MathOpened{});
+				for(const QString& mathLine : m_bufferedMathLines)
+				{
+					emitMathLine(mathLine, events);
+				}
+				if(endsWithClosingToken)
+				{
+					const QStringView body = trimmed.chopped(closeToken.size()).trimmed();
+					if(!body.isEmpty())
+					{
+						emitMathLine(body, events);
+					}
+				}
+				closeMath(events);
+				return;
+			}
+			const bool paragraphBreak = trimmed.isEmpty();
+			const bool overLineCap = m_bufferedMathLines.size() >= MaxBufferedMathLines;
+			if(endOfInput || paragraphBreak || overLineCap)
+			{
+				abandonBufferedMath(events);
+				return;
+			}
+			m_bufferedMathLines.append(clean.toString());
+			return;
+		}
+
+		if(isClosingToken)
 		{
 			closeMath(events);
 			return;
 		}
-		if(trimmed.endsWith(closeToken) && isUnescaped(trimmed, trimmed.size() - closeToken.size()))
+		if(endsWithClosingToken)
 		{
 			const QStringView body = trimmed.chopped(closeToken.size()).trimmed();
 			if(!body.isEmpty())
@@ -202,6 +242,21 @@ void MathSplitter::endLine(QList<Event>& events, bool endOfInput)
 					}
 				}
 			}
+			else if(!endOfInput)
+			{
+				m_openDelimiter = Delimiter::Dollar;
+				m_mathHasContent = false;
+				m_mathPendingBreaks = 0;
+				m_buffered = true;
+				m_bufferedProse = line + u'\n';
+				m_bufferedMathLines.clear();
+				const QStringView firstBody = rest.trimmed();
+				if(!firstBody.isEmpty())
+				{
+					m_bufferedMathLines.append(firstBody.toString());
+				}
+				return;
+			}
 		}
 		else if(trimmed == "\\["_L1)
 		{
@@ -231,6 +286,21 @@ void MathSplitter::endLine(QList<Event>& events, bool endOfInput)
 						return;
 					}
 				}
+			}
+			else if(!endOfInput)
+			{
+				m_openDelimiter = Delimiter::Bracket;
+				m_mathHasContent = false;
+				m_mathPendingBreaks = 0;
+				m_buffered = true;
+				m_bufferedProse = line + u'\n';
+				m_bufferedMathLines.clear();
+				const QStringView firstBody = rest.trimmed();
+				if(!firstBody.isEmpty())
+				{
+					m_bufferedMathLines.append(firstBody.toString());
+				}
+				return;
 			}
 		}
 	}
@@ -271,7 +341,22 @@ void MathSplitter::closeMath(QList<Event>& events)
 	m_openDelimiter.reset();
 	m_mathHasContent = false;
 	m_mathPendingBreaks = 0;
+	m_buffered = false;
+	m_bufferedProse.clear();
+	m_bufferedMathLines.clear();
 	events.append(MathClosed{});
+}
+
+// Gives the lines held back for an opener that never closed to the prose, as they were written.
+void MathSplitter::abandonBufferedMath(QList<Event>& events)
+{
+	appendProseText(m_bufferedProse, events);
+	m_openDelimiter.reset();
+	m_mathHasContent = false;
+	m_mathPendingBreaks = 0;
+	m_buffered = false;
+	m_bufferedProse.clear();
+	m_bufferedMathLines.clear();
 }
 
 void MathSplitter::appendProseText(QStringView text, QList<Event>& events)

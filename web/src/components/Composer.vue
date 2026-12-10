@@ -7,6 +7,7 @@
 //   ↑ ↓ history · `/` commands · `@` files · `!` shell · paste or drop images
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { dataUrl } from '../composer/images.ts'
 import { fileUriToPath, parseFileUris } from '../composer/sessionComposer.ts'
 import type { SessionComposer } from '../composer/sessionComposer.ts'
 import type { ChatSession } from '../model/chatSession.ts'
@@ -22,6 +23,8 @@ import { motion } from '../theme/generated/motion.ts'
 import AttachmentStrip from './AttachmentStrip.vue'
 import CompletionPopup from './CompletionPopup.vue'
 import ComposerTags from './ComposerTags.vue'
+import ImageLightbox from './ImageLightbox.vue'
+import type { LightboxItem } from './ImageLightbox.vue'
 import QueueStrip from './QueueStrip.vue'
 import SendButton from './SendButton.vue'
 import { Key } from '../keys.ts'
@@ -76,6 +79,41 @@ const placeholder = computed(() => {
   return props.session.busy ? t('composer.placeholderQueue') : t('composer.placeholder')
 })
 
+const lightboxEverOpened = ref(false)
+const lightboxIndex = ref(-1)
+const lightboxImages = computed<LightboxItem[]>(() =>
+  draft.value.attachments.map((attachment) => ({
+    url: dataUrl(attachment.image),
+    caption: attachment.name ?? attachment.token,
+  })),
+)
+
+function openAttachmentPreview(index: number): void {
+  if (index < 0 || index >= draft.value.attachments.length) return
+  lightboxEverOpened.value = true
+  lightboxIndex.value = index
+}
+
+watch(
+  () => draft.value.attachments.length,
+  (len) => {
+    if (lightboxIndex.value < 0) return
+    if (len === 0) {
+      lightboxIndex.value = -1
+      return
+    }
+    if (lightboxIndex.value >= len) {
+      lightboxIndex.value = len - 1
+    }
+  },
+)
+
+watch(
+  () => props.composer,
+  () => {
+    lightboxIndex.value = -1
+  },
+)
 function syncBackdropScroll(): void {
   if (backdrop.value && input.value) {
     backdrop.value.scrollTop = input.value.scrollTop
@@ -500,6 +538,7 @@ defineExpose({ focus: () => input.value?.focus() })
           <div class="strip-slot" :style="{ height: `${stripHeight}px` }">
             <AttachmentStrip
               :attachments="draft.attachments"
+              @preview="openAttachmentPreview"
               @remove="(token) => composer.removeAttachment(token)"
             />
           </div>
@@ -552,6 +591,13 @@ defineExpose({ focus: () => input.value?.focus() })
         </div>
       </div>
     </div>
+    <ImageLightbox
+      v-if="lightboxEverOpened"
+      v-model:index="lightboxIndex"
+      :open="lightboxIndex >= 0 && lightboxImages.length > 0"
+      :images="lightboxImages"
+      @close="lightboxIndex = -1"
+    />
   </div>
 </template>
 

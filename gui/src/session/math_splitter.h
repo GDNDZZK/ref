@@ -2,6 +2,7 @@
 
 #include <QList>
 #include <QString>
+#include <QStringList>
 #include <QStringView>
 
 #include <optional>
@@ -41,6 +42,7 @@ private:
 	void endLine(QList<Event>& events, bool endOfInput);
 	void emitMathLine(QStringView line, QList<Event>& events);
 	void closeMath(QList<Event>& events);
+	void abandonBufferedMath(QList<Event>& events);
 	static void appendProseText(QStringView text, QList<Event>& events);
 	static bool mayBecomeMathOpener(QStringView partialLine);
 
@@ -49,6 +51,9 @@ private:
 	bool m_lineReleased = false;
 	bool m_mathHasContent = false;
 	qsizetype m_mathPendingBreaks = 0;
+	bool m_buffered = false;
+	QString m_bufferedProse;
+	QStringList m_bufferedMathLines;
 };
 
 } // namespace refgui::session

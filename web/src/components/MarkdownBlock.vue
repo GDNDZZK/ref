@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // Assistant prose, rendered as Markdown while it streams (MarkdownBlock.qml).
 import { computed, useTemplateRef } from 'vue'
+import { useTheme } from '../composables/useTheme.ts'
 import { renderMarkdown } from '../markdown/markdown.ts'
 import type { MarkdownBlock } from '../model/blocks.ts'
 import StreamCaret from './StreamCaret.vue'
@@ -8,9 +9,9 @@ import type { CaretAnchor } from './StreamCaret.vue'
 
 const props = defineProps<{ block: MarkdownBlock }>()
 
+const { isDark } = useTheme()
 const root = useTemplateRef<HTMLElement>('root')
-const html = computed(() => renderMarkdown(props.block.text))
-
+const html = computed(() => renderMarkdown(props.block.text, isDark.value))
 // Where the last character of the text ends, relative to the block.
 function textEnd(): CaretAnchor | undefined {
   const host = root.value

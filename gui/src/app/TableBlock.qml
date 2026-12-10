@@ -12,6 +12,8 @@ Block {
 	required property var tableHeaders
 	required property var tableAlignments
 	required property var tableRows
+	required property var rawTableHeaders
+	required property var rawTableRows
 
 	readonly property int cellPadH: 12
 	readonly property int cellPadV: 7
@@ -195,6 +197,7 @@ Block {
 									width: Math.max(0, parent.width - 2 * block.cellPadH)
 									textFormat: TextEdit.MarkdownText
 									text: headerCell.modelData
+									rawMarkdown: block.rawTableHeaders && headerCell.index < block.rawTableHeaders.length ? block.rawTableHeaders[headerCell.index] : headerCell.modelData
 									streaming: block.streaming
 									font.bold: true
 									horizontalAlignment: block.alignmentFor(headerCell.index)
@@ -266,6 +269,7 @@ Block {
 										width: Math.max(0, parent.width - 2 * block.cellPadH)
 										textFormat: TextEdit.MarkdownText
 										text: bodyCell.modelData
+										rawMarkdown: block.rawTableRows && bodyRow.rowIndex < block.rawTableRows.length && bodyCell.index < block.rawTableRows[bodyRow.rowIndex].length ? block.rawTableRows[bodyRow.rowIndex][bodyCell.index] : bodyCell.modelData
 										streaming: block.streaming
 										horizontalAlignment: block.alignmentFor(bodyCell.index)
 									}

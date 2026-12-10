@@ -5,6 +5,8 @@ import { nextTick } from 'vue'
 import { createAppI18n } from '../../i18n/index.ts'
 import { info } from '../../model/testMessages.ts'
 import { useDialogsStore } from '../../stores/dialogs.ts'
+import { useConnectionStore } from '../../stores/connection.ts'
+import { agentColor } from '../../theme/agentColor.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import SessionsDialog from './SessionsDialog.vue'
 import AgentsDialog from './AgentsDialog.vue'
@@ -155,5 +157,36 @@ describe('SessionsDialog', () => {
     expect(rowNames(wrapper)).toEqual(['Hist Title'])
     await input.setValue('Live Title')
     expect(rowNames(wrapper)).toEqual(['Live Title'])
+  })
+
+  it('assigns palette colors by index to unconfigured agents in AgentsDialog', () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const connection = useConnectionStore()
+    connection.config = {
+      agents: [
+        { name: 'build', description: '', model: null, creatable: true, can_spawn: true, color: null },
+        { name: 'plan', description: '', model: null, creatable: true, can_spawn: false, color: '' },
+        { name: 'hidden', description: '', model: null, creatable: false, can_spawn: false, color: null },
+        { name: 'review', description: '', model: null, creatable: true, can_spawn: false, color: null },
+        { name: 'custom', description: '', model: null, creatable: true, can_spawn: false, color: 'blue' },
+      ],
+      default_agent: 'build',
+      models: [],
+      commands: [],
+      mcp: [],
+      tui: null,
+      warnings: [],
+    }
+    const wrapper = mount(AgentsDialog, {
+      props: { sessionId: 's1' },
+      global: { plugins: [pinia, createAppI18n(['en'])] },
+    })
+    const icons = wrapper.findAll('[role="option"] [data-icon="agent-16"]')
+    expect(icons).toHaveLength(4)
+    expect((icons[0]!.element as HTMLElement).style.color).toBe(agentColor('', 0))
+    expect((icons[1]!.element as HTMLElement).style.color).toBe(agentColor('', 1))
+    expect((icons[2]!.element as HTMLElement).style.color).toBe(agentColor('', 3))
+    expect((icons[3]!.element as HTMLElement).style.color).toBe(agentColor('blue', 4))
   })
 })

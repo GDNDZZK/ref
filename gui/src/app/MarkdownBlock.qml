@@ -6,12 +6,15 @@ import RefGui
 Block {
 	id: block
 
+	required rawContent
+
 	ProseText {
 		id: prose
 		width: block.columnWidth
 		streaming: block.streaming
 		textFormat: TextEdit.MarkdownText
 		text: block.content
+		rawMarkdown: block.rawContent
 
 		StreamCaret {
 			visible: block.streaming

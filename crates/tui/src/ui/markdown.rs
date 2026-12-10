@@ -902,14 +902,23 @@ fn preprocess_math_delimiters(src: &str) -> Cow<'_, str> {
             continue;
         }
 
-        // 7. Standalone `\[` opening a multi-line block.
-        if rest.trim() == "\\[" {
+        // 7. `\[` (standalone or with opening content) opening a multi-line block.
+        let trimmed = rest.trim();
+        if let Some(after_open) = trimmed.strip_prefix("\\[")
+            && find_unescaped_close_bracket(after_open).is_none()
+        {
             flush_normal(i, &mut normal_start, &mut out);
+            let lead_len = rest.len() - rest.trim_start().len();
+            let first_part = after_open.trim();
+            let mut parts = Vec::new();
+            if !first_part.is_empty() {
+                parts.push(first_part);
+            }
             math_block = Some(MathBlock {
                 kind: MathBlockKind::Bracket,
-                open_prefix: prefix.to_string(),
+                open_prefix: line[..prefix.len() + lead_len].to_string(),
                 quote_depth,
-                parts: Vec::new(),
+                parts,
                 raw_lines: vec![line],
             });
             prev_allows_indented_code = false;
@@ -1565,5 +1574,58 @@ mod tests {
         for r in out {
             assert!(text::line_width(&r.line) <= 4);
         }
+    }
+
+    #[test]
+    fn multiline_bracket_math_with_opening_content() {
+        let src = "\\[\\begin{aligned}\na &= 1 \\\\\nb &= 2\n\\end{aligned}\\]";
+        assert_eq!(
+            preprocess_math_delimiters(src),
+            "$$ \\begin{aligned} a &= 1 \\\\ b &= 2 \\end{aligned} $$"
+        );
+        let out = plain(src, 60);
+        assert!(out.iter().any(|l| l.contains("a = 1")));
+        assert!(out.iter().any(|l| l.contains("b = 2")));
+        assert!(out.iter().all(|l| l.starts_with("│ ")));
+    }
+
+    #[test]
+    fn multiline_bracket_math_in_numbered_list() {
+        let src = "1. First step:\n\n   \\[\\begin{aligned}\n   a &= 1 \\\\\n   b &= 2\n   \\end{aligned}\\]";
+        assert_eq!(
+            preprocess_math_delimiters(src),
+            "1. First step:\n\n   $$ \\begin{aligned} a &= 1 \\\\ b &= 2 \\end{aligned} $$"
+        );
+        let out = plain(src, 60);
+        assert!(out.iter().any(|l| l == "1. First step:"));
+        assert!(
+            out.iter()
+                .any(|l| l.starts_with("   │ ") && l.contains("a = 1"))
+        );
+        assert!(
+            out.iter()
+                .any(|l| l.starts_with("   │ ") && l.contains("b = 2"))
+        );
+    }
+
+    #[test]
+    fn unclosed_bracket_math_with_content_degrades_safely() {
+        let at_eof = "\\[ foo\nbar";
+        assert_eq!(preprocess_math_delimiters(at_eof), at_eof);
+        assert_eq!(plain(at_eof, 40), vec!["[ foo bar"]);
+
+        let at_blank = "\\[ foo\n\nnext";
+        assert_eq!(preprocess_math_delimiters(at_blank), at_blank);
+        assert_eq!(plain(at_blank, 40), vec!["[ foo", "", "next"]);
+
+        let at_fence = "\\[ foo\n```rs\nlet x = 1;\n```";
+        assert_eq!(preprocess_math_delimiters(at_fence), at_fence);
+        let fenced_out = plain(at_fence, 40);
+        assert_eq!(fenced_out[0], "[ foo");
+        assert!(fenced_out.iter().any(|l| l.contains("let x = 1;")));
+
+        let prose = "\\[1\\] and \\[2\\]\nbar";
+        assert_eq!(preprocess_math_delimiters(prose), prose);
+        assert_eq!(plain(prose, 40), vec!["[1] and [2] bar"]);
     }
 }

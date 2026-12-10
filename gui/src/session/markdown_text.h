@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QString>
+#include <QList>
 
 namespace refgui::session
 {
@@ -12,5 +13,23 @@ namespace refgui::session
 // math notation. Code is left as it is: spans, fenced blocks (``` and ~~~, also one that is not
 // closed yet) and indented blocks.
 QString markdownForDisplay(const QString& markdown);
+
+struct InlineMathSpan
+{
+	QString tex;
+	QString fallbackMarkdown;
+	QString marker;
+};
+
+struct PreparedInlineMath
+{
+	QString markedMarkdown;
+	QList<InlineMathSpan> spans;
+};
+
+// Extracts inline LaTeX formulas outside code blocks/spans and replaces them in
+// `markedMarkdown` with Private Use Area sentinel markers so QTextDocument offsets can
+// be located unambiguously against `markdownForDisplay(markdown)`.
+PreparedInlineMath prepareInlineMath(const QString& markdown);
 
 } // namespace refgui::session

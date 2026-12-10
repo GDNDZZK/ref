@@ -8,6 +8,7 @@ TextEdit {
 
 	property bool streaming: false
 	property bool highlightImageTokens: false
+	property string rawMarkdown: ""
 
 	readOnly: true
 	textFormat: TextEdit.PlainText // Markdown items say so; text from outside is never read as markup
@@ -27,7 +28,56 @@ TextEdit {
 		highlightImageTokens: prose.highlightImageTokens
 	}
 
+	InlineMathDecorator {
+		document: prose.textDocument
+		sourceMarkdown: prose.rawMarkdown
+		mathService: typeof MathRenderer !== "undefined" ? MathRenderer : null
+		color: prose.color
+		fontSize: prose.font.pixelSize
+		streaming: prose.streaming
+		devicePixelRatio: Math.max(1, (prose.Screen.devicePixelRatio || 1) * UiScale.factor)
+	}
+
 	HoverHandler {
+		id: linkHover
 		cursorShape: prose.hoveredLink ? Qt.PointingHandCursor : Qt.IBeamCursor
+	}
+
+	// Shows where a link leads before it is clicked, so its label cannot hide the target. Most texts
+	// (every table cell among them) are never hovered over a link, so the tip is made when the first
+	// link is hovered and kept after that.
+	property bool linkTipWanted: false
+	onHoveredLinkChanged: {
+		if (hoveredLink !== "")
+			linkTipWanted = true
+	}
+
+	Loader {
+		id: linkTipLoader
+		objectName: "linkPreviewTipLoader"
+		active: prose.linkTipWanted
+
+		sourceComponent: PlainToolTip {
+			id: linkTip
+			objectName: "linkPreviewTip"
+
+			readonly property int gapAbove: 10
+			readonly property int gapBelow: 20
+			// The tip's size in this text's coordinates: the window's zoom scales them, not the popup.
+			readonly property real tipWidth: implicitWidth / uiScale
+			readonly property real tipHeight: implicitHeight / uiScale
+			readonly property point pointer: linkHover.point.position
+			readonly property bool fitsAbove: pointer.y >= tipHeight + gapAbove
+
+			parent: prose // a popup in a Loader is not a visual child of anything
+			visible: prose.hoveredLink !== ""
+			delay: 0
+			text: {
+				const link = prose.hoveredLink.trim()
+				return Links.isAllowed(link) ? link : qsTr("Blocked link: %1").arg(link)
+			}
+			x: Math.max(0, Math.min(Math.max(0, prose.width - tipWidth), pointer.x - tipWidth / 2))
+			y: fitsAbove ? pointer.y - tipHeight - gapAbove : pointer.y + gapBelow
+		}
 	}
 }

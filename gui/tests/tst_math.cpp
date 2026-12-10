@@ -58,6 +58,14 @@ private slots:
 		QVERIFY(!out.contains(u"role="_s));
 		QVERIFY(!out.contains(u"focusable="_s));
 		QVERIFY(!out.contains(u"vertical-align"_s));
+
+		const QString asymmetricRaw = u"<svg viewBox=\"0 -800 1000 800\"><path d=\"M0 0\"/></svg>"_s;
+		QSizeF inlineSize;
+		const QString inlineOut = QString::fromUtf8(postProcessMathSvg(asymmetricRaw, u"#1d1d1f"_s, 16.0, &inlineSize, true));
+		QVERIFY(qFuzzyCompare(inlineSize.width(), 16.0));
+		QVERIFY(qFuzzyCompare(inlineSize.height(), 17.6));
+		QVERIFY(inlineOut.contains(u"viewBox=\"0 -800 1000 1100\""_s));
+		QVERIFY(inlineOut.contains(u"height=\"17.6px\""_s));
 	}
 
 	void rasterizeSvgProducesDprImageAndBoundsDimensions()
@@ -222,6 +230,11 @@ private slots:
 		QCOMPARE(cancelSpy.count(), 1);
 		QCOMPARE(cancelled->errorString(), u"cancelled"_s);
 		QTest::qWait(50);
+		const QString blockUrl = service.urlFor(u"x^2"_s, u"#1d1d1f"_s, 16.0, true);
+		const QString inlineUrl = service.urlFor(u"x^2"_s, u"#1d1d1f"_s, 16.0, false);
+		QVERIFY(blockUrl != inlineUrl);
+		const QString inlineKey = service.keyFor(u"x^2"_s, u"#1d1d1f"_s, 16.0, false);
+		QCOMPARE(MathService::keyForUrl(inlineUrl), inlineKey);
 	}
 };
 

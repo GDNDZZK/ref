@@ -102,7 +102,7 @@ Markdown 智能体和命令从上述全局目录以及各级 `.opencode/` 和 `.
 | 键 | 类型 | 默认值 | 含义 |
 |---|---|---|---|
 | `$name` | string | 无 | **ref** 可选的配置方案名称，显示在图形化配置切换器中。 |
-| `model` | `"provider/model"` | 第一个已配置的模型 | 未设置模型的智能体使用的模型。 |
+| `model` | `"provider/model"` 或 `"provider/model#variant"` | 第一个已配置的模型 | 未设置模型的智能体使用的默认模型（及可选默认变体；桌面 GUI 与 Web 界面配置面板均提供联动的 `model#variant` 选择器）。 |
 | `small_model` | `"provider/model"` 或 `"provider/model#variant"` | 会话模型（不继承其推理变体） | 仅用于自动生成会话标题（桌面 GUI 与 Web 界面配置面板均提供联动变体选择器）。标题须通过专用 `set_title` 工具调用提交，纯文本回复会被忽略。 |
 | `default_agent` | string | `"build"` | 新会话使用的智能体。 |
 | `provider` | object | 根据环境变量添加的内置提供商 | [提供商与模型](#提供商与模型)。 |

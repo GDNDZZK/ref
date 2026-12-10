@@ -42,6 +42,9 @@ public:
 		TableHeadersRole,            // table blocks: header cell strings (markdownForDisplay)
 		TableAlignmentsRole,         // table blocks: "left", "center" or "right" per column
 		TableRowsRole,               // table blocks: list of row cell string lists (markdownForDisplay)
+		RawContentRole,              // unrendered markdown source for inline math decoration
+		RawTableHeadersRole,         // table blocks: raw header cell strings
+		RawTableRowsRole,            // table blocks: raw row cell string lists
 		StreamingRole,               // still receiving content; for a tool block, not finished
 		OutputRole,                  // tool blocks
 		FailedRole,                  // tool blocks

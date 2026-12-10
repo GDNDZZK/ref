@@ -405,7 +405,7 @@ Column {
 					width: 10
 					height: 10
 					radius: 5
-					color: section.editor.revision >= 0 ? Theme.agentColor(card.strField("color"), 0) : Theme.text
+					color: section.editor.revision >= 0 ? Theme.agentColorByName(Workspace.config.agents, card.agentName, card.strField("color")) : Theme.text
 				}
 
 				Text {

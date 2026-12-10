@@ -102,7 +102,7 @@ Problems such as invalid JSON, unknown permission actions, or a missing `templat
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `$name` | string | none | **ref** Optional profile label shown in the graphical configuration switcher. |
-| `model` | `"provider/model"` | first configured model | Model for agents that do not set one. |
+| `model` | `"provider/model"` or `"provider/model#variant"` | first configured model | Model (and optional default variant) for agents that do not set one (the desktop GUI and Web UI configuration panels provide a linked `model#variant` selector). |
 | `small_model` | `"provider/model"` or `"provider/model#variant"` | session model (without inheriting its reasoning variant) | Used only to automatically generate session titles (the desktop GUI and Web UI configuration panels provide a linked variant selector). Titles are submitted via a dedicated `set_title` tool call (plain-text replies are ignored). |
 | `default_agent` | string | `"build"` | Agent for new sessions. |
 | `provider` | object | built-ins from env vars | [Providers and models](#providers-and-models). |

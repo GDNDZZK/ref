@@ -267,6 +267,8 @@ refgui_add_test(tst_tool_block
 	SOURCES session_test_data.h
 		${PROJECT_SOURCE_DIR}/src/app/clipboard.h
 		${PROJECT_SOURCE_DIR}/src/app/smooth_wheel_item.h
+		${PROJECT_SOURCE_DIR}/src/app/inline_math_decorator.cpp
+		${PROJECT_SOURCE_DIR}/src/app/inline_math_decorator.h
 		${PROJECT_SOURCE_DIR}/src/app/link_colorizer.cpp
 		${PROJECT_SOURCE_DIR}/src/app/link_colorizer.h
 		${PROJECT_SOURCE_DIR}/src/app/system_fonts.h

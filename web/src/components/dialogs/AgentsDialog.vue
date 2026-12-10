@@ -21,15 +21,13 @@ const notices = useNoticesStore()
 interface AgentItem {
   key: string
   agent: AgentInfo
-  color: string | undefined
+  color: string
 }
 
 // The color comes from the agent's position in the whole list, like in the chat.
 const items = computed<AgentItem[]>(() =>
   (connection.config?.agents ?? []).flatMap((agent, index) =>
-    agent.creatable
-      ? [{ key: agent.name, agent, color: agent.color ? agentColor(agent.color, index) : undefined }]
-      : [],
+    agent.creatable ? [{ key: agent.name, agent, color: agentColor(agent.color ?? '', index) }] : [],
   ),
 )
 
@@ -72,6 +70,5 @@ function openConfiguration(): void {
 <style scoped>
 .icon {
   flex: none;
-  color: var(--text-muted);
 }
 </style>

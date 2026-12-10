@@ -3,6 +3,7 @@
 // divider that separates it from the previous reply. Short messages hug their text.
 import { computed, onMounted, useTemplateRef } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useTheme } from '../composables/useTheme.ts'
 import { renderMarkdown } from '../markdown/markdown.ts'
 import { cssEasing } from '../motion/cssEasing.ts'
 import { prefersReducedMotion } from '../motion/reducedMotion.ts'
@@ -16,8 +17,8 @@ import { USER_THUMBNAIL_HEIGHT } from './toolLimits.ts'
 const props = defineProps<{ block: UserBlock; fresh: boolean }>()
 
 const { t } = useI18n()
+const { isDark } = useTheme()
 const divider = useTemplateRef<HTMLElement>('divider')
-
 // Messages that are not what the user typed say where they come from.
 const caption = computed(() => {
   const { source, senderName } = props.block
@@ -29,7 +30,9 @@ const caption = computed(() => {
   if (source === 'shell') return { icon: 'terminal-16', text: t('message.shell') } as const
   return undefined
 })
-const shellHtml = computed(() => (props.block.source === 'shell' ? renderMarkdown(props.block.text) : ''))
+const shellHtml = computed(() =>
+  props.block.source === 'shell' ? renderMarkdown(props.block.text, isDark.value) : '',
+)
 const textSegments = computed(() =>
   props.block.source === 'shell' ? [] : splitImageTokens(props.block.text),
 )

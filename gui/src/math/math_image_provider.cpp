@@ -158,23 +158,31 @@ MathRenderer& MathService::renderer()
 	return m_renderer;
 }
 
-QString MathService::urlFor(const QString& tex, const QString& fgColor, qreal fontSizePx)
+QString MathService::keyFor(const QString& tex, const QString& fgColor, qreal fontSizePx, bool display)
 {
 	const QString effectiveFg = normalizeFgColor(fgColor);
 	const qreal effectiveSize = normalizeFontSize(fontSizePx);
-	const QByteArray payload = effectiveFg.toUtf8() + '\0' + QByteArray::number(effectiveSize, 'f', 2) + '\0' + tex.toUtf8();
+	const QByteArray payload = effectiveFg.toUtf8()
+		+ '\0' + QByteArray::number(effectiveSize, 'f', 2)
+		+ '\0' + (display ? QByteArrayLiteral("1") : QByteArrayLiteral("0"))
+		+ '\0' + tex.toUtf8();
 	const QByteArray digestHex = QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex().left(KeyHexLength);
 	const QString key = QString::fromLatin1(digestHex);
 
 	{
 		std::lock_guard lock(m_mutex);
-		m_specs.insert(key, new FormulaSpec{tex, effectiveFg, effectiveSize, true}, 1);
+		m_specs.insert(key, new FormulaSpec{tex, effectiveFg, effectiveSize, display}, 1);
 		if(!m_cache.contains(key))
 		{
 			m_errors.remove(key);
 		}
 	}
-	return UrlPrefix + key;
+	return key;
+}
+
+QString MathService::urlFor(const QString& tex, const QString& fgColor, qreal fontSizePx, bool display)
+{
+	return UrlPrefix + keyFor(tex, fgColor, fontSizePx, display);
 }
 
 QString MathService::errorFor(const QString& url) const

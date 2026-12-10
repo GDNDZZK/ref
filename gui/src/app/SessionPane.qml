@@ -50,6 +50,18 @@ Item {
 		if (keysEnabled && session)
 			session.restartAnswerGuard()
 	}
+	function openLightbox(image, list) {
+		if (!image)
+			return
+		const items = (list && list.length > 0) ? list : [image]
+		lightboxLoader.pendingSessionId = pane.session.sessionId
+		lightboxLoader.pendingImage = image
+		lightboxLoader.pendingImages = items
+		if (lightboxLoader.item)
+			(lightboxLoader.item as Lightbox).open(pane.session.sessionId, image, items)
+		else
+			lightboxLoader.active = true
+	}
 
 	onKeysEnabledChanged: {
 		armKeys()
@@ -89,6 +101,7 @@ Item {
 		sidePadding: pane.columnPadding
 		sessionId: pane.session.sessionId
 		session: pane.session
+		agents: Workspace.config.agents
 		permissionCount: pane.session.permissionCount
 		moreBefore: pane.session.moreBefore
 		hasNewer: pane.session.hasNewer
@@ -98,16 +111,7 @@ Item {
 		newerError: pane.session.newerError
 		onLoadOlderRequested: pane.session.loadOlder()
 		onLoadNewerRequested: pane.session.loadNewer()
-		onImageClicked: image => {
-			const list = pane.session.allImages()
-			lightboxLoader.pendingSessionId = pane.session.sessionId
-			lightboxLoader.pendingImage = image
-			lightboxLoader.pendingImages = list
-			if (lightboxLoader.item)
-				(lightboxLoader.item as Lightbox).open(pane.session.sessionId, image, list)
-			else
-				lightboxLoader.active = true
-		}
+		onImageClicked: image => pane.openLightbox(image, pane.session.allImages())
 		onCancelRequested: pane.session.cancelDelayedTool()
 		onRunNowRequested: callId => pane.session.runDelayedTool(callId)
 		onUndoRequested: messageId => pane.session.undo(messageId)
@@ -334,6 +338,7 @@ Item {
 			}
 			// With a request pending, its keys come before the input box, wherever the caret is.
 			onKeyOffered: event => event.accepted = pane.keysEnabled && pane.session.answerKey(event.key, event.text, event.modifiers, event.isAutoRepeat)
+			onAttachmentClicked: (image, list) => pane.openLightbox(image, list)
 		}
 	}
 

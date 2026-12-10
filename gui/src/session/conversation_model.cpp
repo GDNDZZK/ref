@@ -59,6 +59,9 @@ QList<int> changedRoles(const Block& before, const Block& after)
 		{Role::TableHeadersRole, before.tableHeaders != after.tableHeaders},
 		{Role::TableAlignmentsRole, before.tableAlignments != after.tableAlignments},
 		{Role::TableRowsRole, before.tableRows != after.tableRows},
+		{Role::RawContentRole, before.content != after.content},
+		{Role::RawTableHeadersRole, before.tableHeaders != after.tableHeaders},
+		{Role::RawTableRowsRole, before.tableRows != after.tableRows},
 		{Role::StreamingRole, before.streaming != after.streaming},
 		{Role::OutputRole, before.output != after.output},
 		{Role::FailedRole, before.failed != after.failed},
@@ -254,6 +257,19 @@ QVariant ConversationModel::data(const QModelIndex& index, int role) const
 	case TableRowsRole:
 		ensureTableCache(block);
 		return block.tableCache.renderedRows;
+	case RawContentRole:
+		return block.content;
+	case RawTableHeadersRole:
+		return block.tableHeaders;
+	case RawTableRowsRole: {
+		QVariantList rows;
+		rows.reserve(block.tableRows.size());
+		for(const QStringList& row : block.tableRows)
+		{
+			rows.append(row);
+		}
+		return rows;
+	}
 	case StreamingRole:
 		return block.streaming;
 	case OutputRole:
@@ -391,6 +407,9 @@ QHash<int, QByteArray> ConversationModel::roleNames() const
 		{TableHeadersRole, "tableHeaders"},
 		{TableAlignmentsRole, "tableAlignments"},
 		{TableRowsRole, "tableRows"},
+		{RawContentRole, "rawContent"},
+		{RawTableHeadersRole, "rawTableHeaders"},
+		{RawTableRowsRole, "rawTableRows"},
 		{StreamingRole, "streaming"},
 		{OutputRole, "output"},
 		{FailedRole, "failed"},

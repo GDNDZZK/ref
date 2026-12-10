@@ -3,6 +3,7 @@
 // A click unfolds the summary.
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useTheme } from '../composables/useTheme.ts'
 import { renderMarkdown } from '../markdown/markdown.ts'
 import type { CompactionBlock } from '../model/blocks.ts'
 import { formatClock } from '../model/format.ts'
@@ -13,10 +14,10 @@ import Icon from './Icon.vue'
 const props = defineProps<{ block: CompactionBlock }>()
 
 const { t } = useI18n()
+const { isDark } = useTheme()
 const expanded = ref(false)
 const opened = ref(false) // the summary is rendered on first unfold
-const html = computed(() => (opened.value ? renderMarkdown(props.block.text) : ''))
-
+const html = computed(() => (opened.value ? renderMarkdown(props.block.text, isDark.value) : ''))
 function toggle(): void {
   expanded.value = !expanded.value
   opened.value ||= expanded.value

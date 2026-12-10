@@ -7,6 +7,7 @@ import RefGui
 Block {
 	id: block
 
+	required rawContent
 	required property bool expanded
 	property bool ready: false
 
@@ -125,6 +126,7 @@ Block {
 						streaming: block.streaming
 						textFormat: TextEdit.MarkdownText
 						text: block.content
+						rawMarkdown: block.rawContent
 						color: Theme.textMuted
 						font.pixelSize: Theme.secondaryFontSize
 					}

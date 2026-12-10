@@ -1405,6 +1405,16 @@ $ARGUMENTS</translation>
         <translation>provider/model</translation>
     </message>
     <message>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="283"/>
+        <source>Default model variant</source>
+        <translation>默认模型思考强度</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="285"/>
+        <source>Optional thinking effort / variant for the default model.</source>
+        <translation>用于默认模型的可选模型变体 / 思考强度。</translation>
+    </message>
+    <message>
         <location filename="../src/app/ConfigGeneralSection.qml" line="168"/>
         <source>Small model</source>
         <translation>轻量模型</translation>
@@ -3447,6 +3457,14 @@ $ARGUMENTS</translation>
         <location filename="../src/app/PickList.qml" line="175"/>
         <source>Clear search</source>
         <translation>清除搜索</translation>
+    </message>
+</context>
+<context>
+    <name>ProseText</name>
+    <message>
+        <location filename="../src/app/ProseText.qml" line="63"/>
+        <source>Blocked link: %1</source>
+        <translation>已拦截的链接：%1</translation>
     </message>
 </context>
 <context>

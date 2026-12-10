@@ -1,4 +1,5 @@
 import { mount } from '@vue/test-utils'
+import { createPinia } from 'pinia'
 import { describe, expect, it, vi } from 'vitest'
 import { nextTick, ref, shallowReactive } from 'vue'
 import { chatScrollKey } from '../composables/chatScroll.ts'
@@ -26,7 +27,7 @@ function mountReasoningBlock(options: { streaming?: boolean; thinkingExpanded?: 
   const wrapper = mount(ReasoningBlock, {
     props: { block: makeBlock(options.streaming ?? false) },
     global: {
-      plugins: [createAppI18n(['en'])],
+      plugins: [createPinia(), createAppI18n(['en'])],
       provide: {
         [chatSessionKey as symbol]: session as unknown as ChatSession,
         [chatScrollKey as symbol]: {

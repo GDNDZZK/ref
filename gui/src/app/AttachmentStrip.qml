@@ -16,9 +16,12 @@ ListView {
 	readonly property real enterScale: 0.8
 	readonly property int removeInset: 4
 	readonly property int tipDelay: 600
+	readonly property real hoverDim: 0.12
+	readonly property int cornerIcon: 16
 	function scaledPx(n) { return Math.max(1, Math.round(n * UiScale.factor)) }
 
 	signal removeRequested(int row)
+	signal previewRequested(int row)
 
 	implicitHeight: thumbSize
 	orientation: ListView.Horizontal
@@ -51,16 +54,44 @@ ListView {
 				asynchronous: true
 				sourceSize: Qt.size(strip.scaledPx(strip.thumbSize), strip.scaledPx(strip.thumbSize))
 			}
+
+			Rectangle {
+				anchors.fill: parent
+				radius: frame.radius
+				color: Qt.rgba(0, 0, 0, hover.hovered ? strip.hoverDim : 0)
+				border.color: Theme.border
+
+				Behavior on color { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+
+				Icon {
+					anchors { right: parent.right; bottom: parent.bottom; margins: 3 }
+					size: strip.cornerIcon
+					name: "maximize"
+					color: "white"
+					opacity: hover.hovered ? 1 : 0
+
+					Behavior on opacity { NumberAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+				}
+			}
+
+			MouseArea {
+				id: previewArea
+				objectName: "attachmentPreviewArea"
+				anchors.fill: parent
+				hoverEnabled: true
+				cursorShape: Qt.PointingHandCursor
+				onClicked: strip.previewRequested(thumb.index)
+			}
 		}
 
 		HoverHandler {
 			id: hover
-			cursorShape: Qt.ArrowCursor
 		}
 
 		Rectangle {
 			id: remove
-			readonly property bool shown: hover.hovered || removeTap.pressed
+			readonly property bool shown: hover.hovered || removeMouse.pressed
+			z: 1
 			anchors { top: parent.top; right: parent.right; margins: strip.removeInset }
 			width: strip.attachmentRemoveSize
 			height: strip.attachmentRemoveSize
@@ -88,9 +119,13 @@ ListView {
 				}
 			}
 
-			TapHandler {
-				id: removeTap
-				onTapped: strip.removeRequested(thumb.index)
+			MouseArea {
+				id: removeMouse
+				objectName: "attachmentRemoveArea"
+				anchors.fill: parent
+				hoverEnabled: true
+				cursorShape: Qt.PointingHandCursor
+				onClicked: strip.removeRequested(thumb.index)
 			}
 			Accessible.role: Accessible.Button
 			Accessible.name: qsTr("Remove %1").arg(thumb.name)

@@ -16,9 +16,9 @@ function makeBlock(): Block {
   }
 }
 
-function mountBlockView(leaving = false, onGone?: () => void) {
+function mountBlockView(leaving = false, onGone?: () => void, fadeOnly = false) {
   return mount(BlockView, {
-    props: { block: makeBlock(), fresh: false, leaving, ...(onGone ? { onGone } : {}) },
+    props: { block: makeBlock(), fresh: false, leaving, fadeOnly, ...(onGone ? { onGone } : {}) },
     global: {
       provide: {
         [chatScrollKey as symbol]: {
@@ -233,6 +233,43 @@ describe('BlockView leaving', () => {
     await nextTick()
     expect(animateSpy).toHaveBeenCalledTimes(2)
     expect(onGone).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('runs a single opacity+transform animation and emits gone when fadeOnly is true', async () => {
+    setDocumentHidden(false)
+    const fade = mockAnimation()
+    const wrapper = mountBlockView(false, undefined, true)
+    const animateSpy = vi.spyOn(wrapper.element as HTMLElement, 'animate').mockReturnValueOnce(fade.animation)
+
+    await wrapper.setProps({ leaving: true })
+    await nextTick()
+
+    expect(animateSpy).toHaveBeenCalledTimes(1)
+    expect(animateSpy.mock.calls[0]?.[0]).toEqual([
+      { opacity: 1, transform: 'translateY(0px)' },
+      { opacity: 0, transform: 'translateY(8px)' },
+    ])
+    expect(wrapper.emitted('gone')).toBeUndefined()
+
+    fade.resolve()
+    await Promise.resolve()
+    await nextTick()
+    expect(animateSpy).toHaveBeenCalledTimes(1)
+    expect(wrapper.emitted('gone')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('emits gone immediately without animating when fadeOnly is true and document.hidden is true', async () => {
+    setDocumentHidden(true)
+    const wrapper = mountBlockView(false, undefined, true)
+    const animateSpy = vi.spyOn(wrapper.element as HTMLElement, 'animate')
+
+    await wrapper.setProps({ leaving: true })
+    await nextTick()
+
+    expect(animateSpy).not.toHaveBeenCalled()
+    expect(wrapper.emitted('gone')).toHaveLength(1)
     wrapper.unmount()
   })
 })

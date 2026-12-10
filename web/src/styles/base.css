@@ -265,15 +265,26 @@ textarea:focus-visible {
   margin-bottom: 0;
 }
 
-.prose .math-block math,
-.prose .math-inline math {
-  color: inherit;
+.prose .math-block-svg {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: none;
+  margin: 0 auto;
 }
 
 .prose .math-inline {
   display: inline;
   font-size: 1em;
   color: inherit;
+}
+
+.prose .math-inline-svg {
+  display: inline-block;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  vertical-align: middle;
 }
 
 /* Theme switch (useTheme.ts): the old look fades out over the new one. The toggle is its own

@@ -70,9 +70,11 @@ Item {
 		const items = (list && list.length > 0) ? list : (picture ? [picture] : [])
 		let idx = -1
 		if (picture) {
-			idx = picture.sourceUrl
-				? items.findIndex(item => item.sourceUrl === picture.sourceUrl)
-				: items.findIndex(item => item.id === picture.id)
+			idx = picture.token
+				? items.findIndex(item => item.token === picture.token)
+				: (picture.sourceUrl
+					? items.findIndex(item => item.sourceUrl === picture.sourceUrl)
+					: items.findIndex(item => item.id === picture.id))
 			if (idx < 0) {
 				images = [picture]
 				idx = 0

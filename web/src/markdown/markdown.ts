@@ -2,13 +2,13 @@
 //
 // CommonMark plus GFM tables, strikethrough, task lists and bare-URL autolinks (what Qt's
 // GitHub dialect gives the GUI). Raw HTML in the source is shown as text, never rendered. The
-// output carries no `style` attributes and no images, so it also passes a strict CSP:
-// table alignment becomes a class and an image becomes a link to its source.
+// output carries no `style` attributes and no remote images, so it also passes a strict CSP:
+// table alignment becomes a class, Markdown images become links, and math becomes SVG data URLs.
 
 import MarkdownIt from 'markdown-it'
 import type { Token } from 'markdown-it'
-import { mathPlugin } from './math.ts'
-
+import { colors } from '../theme/generated/theme.ts'
+import { mathEngineVersion, mathPlugin } from './math.ts'
 const TASK_MARKER = /^\[([ xX])\] +/
 const ALIGN_STYLE = /^text-align:\s*(left|center|right)$/
 
@@ -24,6 +24,10 @@ markdown.validateLink = (url) => defaultValidateLink(url) && LINK_SCHEMES.test(u
 function addLinkAttributes(token: Token): void {
   token.attrSet('target', '_blank')
   token.attrSet('rel', 'noopener noreferrer')
+  const href = token.attrGet('href')
+  if (href) {
+    token.attrSet('title', href)
+  }
 }
 
 const defaultLinkOpen =
@@ -51,7 +55,7 @@ markdown.renderer.rules.image = (tokens, index) => {
   const source = String(token.attrGet('src') ?? '')
   const href = markdown.utils.escapeHtml(source)
   const label = markdown.utils.escapeHtml(token.content || source)
-  return `<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`
+  return `<a href="${href}" target="_blank" rel="noopener noreferrer" title="${href}">${label}</a>`
 }
 
 // `- [x] done` -> a disabled checkbox in front of the item's text.
@@ -94,6 +98,8 @@ function alignmentClasses(state: { tokens: Token[] }): void {
 }
 markdown.core.ruler.push('align-classes', alignmentClasses)
 
-export function renderMarkdown(source: string): string {
-  return markdown.render(source)
+export function renderMarkdown(source: string, dark = false): string {
+  void mathEngineVersion.value
+  const mathColor = dark ? colors.dark.text : colors.light.text
+  return markdown.render(source, { mathColor })
 }

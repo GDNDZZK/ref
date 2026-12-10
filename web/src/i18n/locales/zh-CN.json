@@ -26,6 +26,7 @@
       "shell": "Shell"
     },
     "attachments": {
+      "preview": "预览 {name}",
       "remove": "移除 {name}"
     },
     "queue": {
@@ -651,6 +652,9 @@
         "profileNamePlaceholder": "例如 Work、本地",
         "model": "默认模型",
         "modelDesc": "智能体未单独指定模型时使用的默认模型（provider/model）。",
+        "modelVariant": "默认模型思考强度",
+        "modelVariantDesc": "默认模型使用的可选变体 / 思考强度。",
+        "modelVariantPlaceholder": "不设置",
         "smallModel": "轻量 / 标题模型",
         "smallModelDesc": "用于生成会话标题的可选轻量模型。",
         "smallModelVariant": "轻量模型思考强度",

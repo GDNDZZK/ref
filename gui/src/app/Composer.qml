@@ -31,6 +31,8 @@ Item {
 	signal submitted()
 	// A key press, before the input box handles it; accepting the event keeps it from the box.
 	signal keyOffered(var event)
+	// An attached image thumbnail was clicked for full-size preview.
+	signal attachmentClicked(var image, var list)
 
 	function focusInput() {
 		input.forceActiveFocus()
@@ -194,6 +196,11 @@ Item {
 			model: composer.model.attachments
 			visible: box.attachmentBlock > 0
 			onRemoveRequested: row => composer.model.removeAttachment(row)
+			onPreviewRequested: row => {
+				const list = composer.model.attachments.lightboxItems()
+				if (row >= 0 && row < list.length)
+					composer.attachmentClicked(list[row], list)
+			}
 		}
 
 		Basic.ScrollView {

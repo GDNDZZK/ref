@@ -24,7 +24,10 @@ import type { ChatSession } from '../model/chatSession.ts'
 import { findLeaving, prependedCount, withLeaving } from '../model/rowDiff.ts'
 import type { LeavingRow } from '../model/rowDiff.ts'
 import { scrollArrived, scrollStep } from '../motion/chase.ts'
+import { cssEasing } from '../motion/cssEasing.ts'
+import { prefersReducedMotion } from '../motion/reducedMotion.ts'
 import { useFrame } from '../motion/useFrame.ts'
+import { motion } from '../theme/generated/motion.ts'
 import AnimatedIcon from './AnimatedIcon.vue'
 import BlockView from './BlockView.vue'
 import CompactionStreamBlock from './CompactionStreamBlock.vue'
@@ -47,7 +50,9 @@ const AT_END_TOLERANCE = 1 // px
 const THUMB_MIN_HEIGHT = 24
 const TOOLTIP_HEIGHT = 26
 const NOMINAL_MESSAGE_HEIGHT = 120
-
+const UNDO_SCROLL_EPSILON = 1 // px
+const UNDO_REVEAL_OFFSET_PX = 8
+const UNDO_REVEAL_START_OPACITY = 0.25
 const hoveredMessageId = ref('')
 const scroller = useTemplateRef<HTMLElement>('scroller')
 const rows = useTemplateRef<HTMLElement>('rows')
@@ -291,6 +296,7 @@ function updatePosition(): void {
 // play their exit and are kept until it is over.
 const freshKeys = shallowRef<ReadonlySet<string>>(new Set())
 const leaving = shallowRef<readonly LeavingRow[]>([])
+const batchFadeOnly = ref(false)
 let knownBlocks: readonly Block[] = props.session.blocks
 let loadedGeneration = props.session.generation
 let knownLoadedStart = props.session.loadedStart ?? 0
@@ -299,10 +305,204 @@ let knownHasNewer = Boolean(props.session.hasNewer)
 let anchor: { messageId: string; element: Element; top: number } | undefined
 let pendingScrollTarget: { kind: 'seq'; seq: number } | { kind: 'end' } | undefined
 
+type UndoCase = 'none' | 'fade' | 'glide' | 'snap' | 'reveal'
+let undoCase: UndoCase = 'none'
+let undoTransitioning = false
+let glideActive = false
+let undoSerial = 0
+let undoScrollFrame = 0
+let undoRevealAnimation: Animation | undefined
+const pendingFadeKeys = new Set<string>()
+
 const rowList = computed(() => withLeaving(blocks.value, leaving.value))
 
+function collectRowElements(container: HTMLElement): Map<string, HTMLElement> {
+  const elements = new Map<string, HTMLElement>()
+  for (const el of container.querySelectorAll<HTMLElement>('[data-key]')) {
+    const key = el.dataset.key
+    if (key) elements.set(key, el)
+  }
+  return elements
+}
+
+function filterVisibleLeaving(
+  rowsToCheck: readonly LeavingRow[],
+  rowElements: ReadonlyMap<string, HTMLElement>,
+  viewRect: DOMRect,
+): LeavingRow[] {
+  return rowsToCheck.filter((row) => {
+    const el = rowElements.get(row.block.key)
+    if (!el) return false
+    const rect = el.getBoundingClientRect()
+    return rect.bottom > viewRect.top && rect.top < viewRect.bottom
+  })
+}
+
+function measureUndoScrollDist(
+  view: HTMLElement,
+  viewRect: DOMRect,
+  rowElements: ReadonlyMap<string, HTMLElement>,
+  current: readonly Block[],
+  addedLeaving: readonly LeavingRow[],
+): { newMaxScrollTop: number; scrollDist: number } {
+  const lastKept = current[current.length - 1]
+  const lastKeptEl = lastKept ? rowElements.get(lastKept.key) : undefined
+  let remainingScrollHeight: number
+
+  if (lastKeptEl) {
+    const lastRect = lastKeptEl.getBoundingClientRect()
+    const footerHeight = view.querySelector<HTMLElement>('.footer')?.offsetHeight ?? 0
+    remainingScrollHeight = lastRect.bottom - viewRect.top + view.scrollTop + footerHeight
+  } else if (current.length === 0) {
+    remainingScrollHeight = 0
+  } else {
+    let totalRemovedHeight = 0
+    for (const row of addedLeaving) {
+      const el = rowElements.get(row.block.key)
+      if (!el) continue
+      const rect = el.getBoundingClientRect()
+      totalRemovedHeight += Math.max(0, rect.bottom - rect.top)
+    }
+    remainingScrollHeight = Math.max(0, view.scrollHeight - totalRemovedHeight)
+  }
+
+  const newMaxScrollTop = Math.max(0, remainingScrollHeight - view.clientHeight)
+  const scrollDist = Math.max(0, view.scrollTop - newMaxScrollTop)
+  return { newMaxScrollTop, scrollDist }
+}
+
+function cancelUndoTransition(): void {
+  undoSerial += 1
+  if (undoScrollFrame !== 0) {
+    cancelAnimationFrame(undoScrollFrame)
+    undoScrollFrame = 0
+  }
+  if (undoRevealAnimation) {
+    undoRevealAnimation.cancel()
+    undoRevealAnimation = undefined
+  }
+  const container = rows.value
+  if (container) {
+    container.style.opacity = ''
+    container.style.transform = ''
+  }
+  if (undoCase === 'glide') {
+    leaving.value = leaving.value.filter((row) => pendingFadeKeys.has(row.block.key))
+  }
+  undoCase = 'none'
+  glideActive = false
+  undoTransitioning = false
+  if (leaving.value.length === 0) batchFadeOnly.value = false
+}
+
+// Leaving rows are already cleared here but still in the DOM until Vue flushes, so read `atEnd()` after nextTick.
+function settleUndoCompletion(serial: number): void {
+  undoCase = 'none'
+  undoTransitioning = false
+  batchFadeOnly.value = false
+  void nextTick(() => {
+    if (serial !== undoSerial || undoTransitioning) return
+    following.value = !props.session.hasNewer && atEnd()
+    updatePosition()
+  })
+}
+
+function finishUndoGlide(serial: number): void {
+  if (serial !== undoSerial) return
+  undoScrollFrame = 0
+  glideActive = false
+  leaving.value = leaving.value.filter((row) => pendingFadeKeys.has(row.block.key))
+  if (leaving.value.length === 0) settleUndoCompletion(serial)
+}
+
+function startUndoGlide(serial: number, targetTop: number): void {
+  if (serial !== undoSerial || undoCase !== 'glide') return
+  const view = scroller.value
+  if (!view) {
+    finishUndoGlide(serial)
+    return
+  }
+  const startTop = view.scrollTop
+  const clampedTarget = clamp(targetTop, 0, Math.max(0, view.scrollHeight - view.clientHeight))
+  const skipGlide =
+    prefersReducedMotion() || document.hidden || Math.abs(startTop - clampedTarget) <= UNDO_SCROLL_EPSILON
+  if (skipGlide) {
+    view.scrollTop = clampedTarget
+    lastScrollTop = view.scrollTop
+    finishUndoGlide(serial)
+    return
+  }
+
+  let startTime: number | undefined
+  const step = (now: number) => {
+    if (serial !== undoSerial) return
+    if (startTime === undefined) startTime = now
+    const t = clamp((now - startTime) / motion.standard, 0, 1)
+    const inv = 1 - t
+    const eased = 1 - inv * inv * inv
+    view.scrollTop = startTop + (clampedTarget - startTop) * eased
+    lastScrollTop = view.scrollTop
+    if (t < 1) {
+      undoScrollFrame = requestAnimationFrame(step)
+      return
+    }
+    finishUndoGlide(serial)
+  }
+  undoScrollFrame = requestAnimationFrame(step)
+}
+
+async function runUndoSnapAndReveal(serial: number): Promise<void> {
+  if (serial !== undoSerial || undoCase !== 'snap') return
+  undoCase = 'reveal'
+  await nextTick()
+  if (serial !== undoSerial) return
+
+  const view = scroller.value
+  if (view) {
+    view.scrollTop = Math.max(0, view.scrollHeight - view.clientHeight)
+    lastScrollTop = view.scrollTop
+    following.value = !props.session.hasNewer && atEnd()
+  }
+
+  const container = rows.value
+  if (container && !prefersReducedMotion() && !document.hidden) {
+    undoRevealAnimation = container.animate(
+      [
+        { opacity: UNDO_REVEAL_START_OPACITY, transform: `translateY(-${UNDO_REVEAL_OFFSET_PX}px)` },
+        { opacity: 1, transform: 'translateY(0px)' },
+      ],
+      { duration: motion.standard, easing: cssEasing('--motion-ease') },
+    )
+    try {
+      await undoRevealAnimation.finished
+    } catch (error) {
+      if (!(error instanceof DOMException && error.name === 'AbortError')) throw error
+    } finally {
+      if (serial === undoSerial) undoRevealAnimation = undefined
+    }
+  }
+
+  if (serial !== undoSerial) return
+  undoCase = 'none'
+  undoTransitioning = false
+  batchFadeOnly.value = false
+  updatePosition()
+}
+
 function onGone(key: string): void {
+  pendingFadeKeys.delete(key)
+  if (undoCase === 'glide' && glideActive) return
+
   leaving.value = leaving.value.filter((row) => row.block.key !== key)
+  if (leaving.value.length > 0) return
+
+  if (undoCase === 'snap') {
+    void runUndoSnapAndReveal(undoSerial)
+    return
+  }
+
+  batchFadeOnly.value = false
+  if (undoCase === 'fade' || undoCase === 'glide') settleUndoCompletion(undoSerial)
 }
 
 watch(
@@ -354,8 +554,72 @@ watch(
         addedLeaving = findLeaving(knownBlocks, currentKeys)
       }
     }
-    const staying = leaving.value.filter((row) => !currentKeys.has(row.block.key))
-    leaving.value = isLoad ? [] : [...staying, ...addedLeaving]
+
+    const lastKnown = knownBlocks[knownBlocks.length - 1]
+    const removedTail =
+      !headTrimmed && !tailTrimmed && lastKnown !== undefined && !currentKeys.has(lastKnown.key)
+    const isBatchOrTailRemoval =
+      !isLoad && appeared.length === 0 && addedLeaving.length > 0 && (addedLeaving.length > 1 || removedTail)
+
+    if (isLoad || isBatchOrTailRemoval || appeared.length > 0 || addedLeaving.length > 0) {
+      cancelUndoTransition()
+    }
+
+    if (isLoad) {
+      pendingFadeKeys.clear()
+      batchFadeOnly.value = false
+      leaving.value = []
+    } else {
+      const staying = leaving.value.filter((row) => !currentKeys.has(row.block.key))
+      const view = scroller.value
+      const container = rows.value
+      const viewRect = view?.getBoundingClientRect()
+      const hasRealLayout = Boolean(view && container && viewRect && viewRect.bottom > viewRect.top)
+
+      if (isBatchOrTailRemoval && hasRealLayout && view && container && viewRect) {
+        const rowElements = collectRowElements(container)
+        const visibleLeaving = filterVisibleLeaving(addedLeaving, rowElements, viewRect)
+        const { newMaxScrollTop, scrollDist } = measureUndoScrollDist(
+          view,
+          viewRect,
+          rowElements,
+          current,
+          addedLeaving,
+        )
+        leaving.value = [...staying, ...visibleLeaving]
+        pendingFadeKeys.clear()
+        for (const row of leaving.value) pendingFadeKeys.add(row.block.key)
+        batchFadeOnly.value = leaving.value.length > 0
+
+        const undoRun = ++undoSerial
+        if (scrollDist <= UNDO_SCROLL_EPSILON) {
+          if (leaving.value.length > 0) {
+            undoCase = 'fade'
+            undoTransitioning = true
+          } else {
+            batchFadeOnly.value = false
+          }
+        } else if (scrollDist <= view.clientHeight) {
+          undoCase = 'glide'
+          glideActive = true
+          undoTransitioning = true
+          void nextTick(() => startUndoGlide(undoRun, newMaxScrollTop))
+        } else {
+          undoCase = 'snap'
+          undoTransitioning = true
+          if (leaving.value.length === 0) {
+            void nextTick(() => void runUndoSnapAndReveal(undoRun))
+          }
+        }
+      } else {
+        leaving.value = [...staying, ...addedLeaving]
+        if (isBatchOrTailRemoval) {
+          batchFadeOnly.value = true
+        } else if (addedLeaving.length > 0 || leaving.value.length === 0) {
+          batchFadeOnly.value = false
+        }
+      }
+    }
     freshKeys.value = new Set(appeared.map((block) => block.key))
 
     if (isLoad) {
@@ -674,12 +938,13 @@ const chasing = ref(false)
 let gesturing = false
 
 function chaseEnd(): void {
+  if (undoTransitioning) return
   if (following.value && !gesturing && !props.session.hasNewer) chasing.value = true
 }
 
 useFrame(chasing, (frameSeconds) => {
   const view = scroller.value
-  if (!view || !following.value || gesturing || props.session.hasNewer) {
+  if (!view || !following.value || gesturing || undoTransitioning || props.session.hasNewer) {
     chasing.value = false
     return
   }
@@ -700,6 +965,7 @@ watch(following, (isFollowing) => {
 // A viewport that changes size (the window, or the input box unfolding below) keeps the end in
 // view in the same frame; rows that change size (streaming text, folding bodies) are chased.
 function pinToEnd(): void {
+  if (undoTransitioning) return
   const view = scroller.value
   if (!view) return
   view.scrollTop = Math.max(0, view.scrollHeight - view.clientHeight)
@@ -708,7 +974,7 @@ function pinToEnd(): void {
 }
 
 const sizeObserver = new ResizeObserver((entries) => {
-  if (isScrubberFrozen()) return
+  if (isScrubberFrozen() || undoTransitioning) return
   const viewportResized = entries.some((entry) => entry.target === scroller.value)
   if (following.value && !gesturing && !props.session.hasNewer && viewportResized) {
     pinToEnd()
@@ -722,6 +988,7 @@ const sizeObserver = new ResizeObserver((entries) => {
 let gestureTimer: ReturnType<typeof setTimeout> | undefined
 
 function beginGesture(): void {
+  cancelUndoTransition()
   gesturing = true
   chasing.value = false
   scheduleGestureEnd()
@@ -773,8 +1040,10 @@ function onScroll(): void {
   const prevTop = lastScrollTop
   lastScrollTop = view.scrollTop
   updatePosition()
-  if (view.scrollTop < prevTop) loadOlderIfNear()
-  else if (view.scrollTop > prevTop) loadNewerIfNear()
+  if (!undoTransitioning) {
+    if (view.scrollTop < prevTop) loadOlderIfNear()
+    else if (view.scrollTop > prevTop) loadNewerIfNear()
+  }
   if (!gesturing) return
   following.value = atEnd()
   scheduleGestureEnd()
@@ -888,6 +1157,7 @@ onBeforeUnmount(() => {
   holdObserver.disconnect()
   clearTimeout(gestureTimer)
   cancelMetadataSync()
+  cancelUndoTransition()
 })
 </script>
 
@@ -914,6 +1184,8 @@ onBeforeUnmount(() => {
           :block="row.block"
           :fresh="freshKeys.has(row.block.key)"
           :leaving="row.leaving"
+          :fade-only="batchFadeOnly"
+          :data-key="row.block.key"
           :data-message="row.block.messageId"
           :data-seq="row.leaving ? undefined : session.seqOf?.(row.block.messageId)"
           :data-leaving="row.leaving ? 'true' : undefined"

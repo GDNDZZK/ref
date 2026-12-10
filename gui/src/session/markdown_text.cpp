@@ -828,9 +828,36 @@ qsizetype escapeBackticks(const QString& markdown, qsizetype from, QString& out)
 	return from + fenceLength;
 }
 
+QString makeInlineMathMarker(qsizetype index)
+{
+	QString marker;
+	marker += QChar(0xE000);
+	quint64 value = static_cast<quint64>(index);
+	do
+	{
+		marker += QChar(0xE010 + static_cast<int>(value & 0xF));
+		value >>= 4;
+	} while(value > 0);
+	marker += QChar(0xE001);
+	return marker;
+}
+
+void appendInlineMath(QStringView inner, QList<InlineMathSpan>* spansOut, QString& out)
+{
+	const QString fallbackMd = sanitizeMathForMarkdown(latexToUnicode(inner));
+	if(spansOut != nullptr)
+	{
+		const QString marker = makeInlineMathMarker(spansOut->size());
+		spansOut->append(InlineMathSpan{inner.toString(), fallbackMd, marker});
+		out += marker;
+		return;
+	}
+	out += fallbackMd;
+}
+
 // Escapes tags, turns images into links, and converts inline LaTeX math into Unicode in running
-// text; code spans stay as they are.
-QString displayInline(const QString& markdown)
+// text (or sentinel markers when `spansOut` is non-null); code spans stay as they are.
+QString displayInline(const QString& markdown, QList<InlineMathSpan>* spansOut = nullptr)
 {
 	QString out;
 	out.reserve(markdown.size());
@@ -848,7 +875,7 @@ QString displayInline(const QString& markdown)
 				const QStringView inner = QStringView(markdown).sliced(i + 2, close - (i + 2));
 				if(!inner.trimmed().isEmpty())
 				{
-					out += sanitizeMathForMarkdown(latexToUnicode(inner));
+					appendInlineMath(inner, spansOut, out);
 					i = close + 2;
 					continue;
 				}
@@ -875,7 +902,7 @@ QString displayInline(const QString& markdown)
 					const QStringView inner = QStringView(markdown).sliced(i + 2, close - (i + 2));
 					if(!inner.trimmed().isEmpty())
 					{
-						out += sanitizeMathForMarkdown(latexToUnicode(inner));
+						appendInlineMath(inner, spansOut, out);
 						i = close + 2;
 						continue;
 					}
@@ -890,7 +917,7 @@ QString displayInline(const QString& markdown)
 				const QStringView inner = QStringView(markdown).sliced(i + 1, close - (i + 1));
 				if(!inner.trimmed().isEmpty())
 				{
-					out += sanitizeMathForMarkdown(latexToUnicode(inner));
+					appendInlineMath(inner, spansOut, out);
 					i = close + 1;
 					continue;
 				}
@@ -1124,22 +1151,46 @@ QList<Segment> splitCode(const QString& markdown)
 	return segments;
 }
 
-} // namespace
-
-QString markdownForDisplay(const QString& markdown)
+QString renderMarkdownDisplay(const QString& markdown, QList<InlineMathSpan>* spansOut)
 {
 	QString out;
 	out.reserve(markdown.size());
 	for(const Segment& segment : splitCode(markdown))
 	{
 		const QString part = markdown.mid(segment.start, segment.end - segment.start);
-		out += segment.code ? part : displayInline(part);
+		out += segment.code ? part : displayInline(part, spansOut);
 	}
 	// What is left of image syntax is in code, as far as the analysis above can tell. The renderer has
 	// the last word on that: if it still makes a picture of it, nothing stays.
 	if(out.contains(u"!["_s) && rendersImage(out))
 		return out.replace(u"!["_s, u"!\\["_s);
 	return out;
+}
+
+} // namespace
+
+QString markdownForDisplay(const QString& markdown)
+{
+	return renderMarkdownDisplay(markdown, nullptr);
+}
+
+PreparedInlineMath prepareInlineMath(const QString& markdown)
+{
+	if(!markdown.contains(u'$') && !markdown.contains(u"\\("_s))
+	{
+		return {};
+	}
+	if(markdown.contains(QChar(0xE000)) || markdown.contains(QChar(0xE001)))
+	{
+		return {};
+	}
+	PreparedInlineMath prepared;
+	prepared.markedMarkdown = renderMarkdownDisplay(markdown, &prepared.spans);
+	if(prepared.spans.isEmpty())
+	{
+		prepared.markedMarkdown.clear();
+	}
+	return prepared;
 }
 
 } // namespace refgui::session

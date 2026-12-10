@@ -34,6 +34,7 @@ QtObject {
 	readonly property int interruptWindow: 1500 // ms in which a second Esc interrupts the session
 
 	readonly property real enterDrop: 48 // px a new block drops into place while it fades in
+	readonly property real exitDrop: 8 // px a block sinks while it fades out in a batch removal
 
 	// Exponential chases track targets that keep moving: the scroll following the end
 	// or a wheel target, a block's growing height. Each frame covers

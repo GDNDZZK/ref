@@ -5,6 +5,7 @@ import { useI18n } from 'vue-i18n'
 import { useChatScroll } from '../composables/chatScroll.ts'
 import { useChatSession } from '../composables/chatSessionContext.ts'
 import { useStuck } from '../composables/useStuck.ts'
+import { useTheme } from '../composables/useTheme.ts'
 import { renderMarkdown } from '../markdown/markdown.ts'
 import type { ReasoningBlock } from '../model/blocks.ts'
 import { PULSE_DIMMED, usePulse } from '../motion/usePulse.ts'
@@ -14,6 +15,7 @@ import Chevron from './Chevron.vue'
 const props = defineProps<{ block: ReasoningBlock }>()
 
 const { t } = useI18n()
+const { isDark } = useTheme()
 const chatScroll = useChatScroll()
 const session = useChatSession()
 const root = useTemplateRef<HTMLElement>('root')
@@ -26,8 +28,7 @@ const stuck = useStuck(sentinel)
 const flipped = ref(false)
 const expanded = computed(() => (props.block.streaming || session.thinkingExpanded) !== flipped.value)
 const streaming = computed(() => props.block.streaming)
-const html = computed(() => renderMarkdown(props.block.text))
-
+const html = computed(() => renderMarkdown(props.block.text, isDark.value))
 usePulse(title, streaming, { dimmed: PULSE_DIMMED, period: motion.calmPulse })
 
 function toggle(): void {

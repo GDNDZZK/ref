@@ -4,13 +4,14 @@
 
 import { mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { ref } from 'vue'
 import type { Component } from 'vue'
 import { chatScrollKey } from '../composables/chatScroll.ts'
 import { chatSessionKey } from '../composables/chatSessionContext.ts'
 import { createAppI18n } from '../i18n/index.ts'
 import { renderMarkdown } from '../markdown/markdown.ts'
+import { preloadMathEngine } from '../markdown/math.ts'
 import type { CompactionBlock, MarkdownBlock, ReasoningBlock, ToolBlock, UserBlock } from '../model/blocks.ts'
 import CompactionBlockView from './CompactionBlock.vue'
 import MarkdownBlockView from './MarkdownBlock.vue'
@@ -43,6 +44,7 @@ const PAYLOADS = [
 // Anything that could run or load something. The app's own icons are SVG (Icon.vue, Chevron.vue).
 const DANGEROUS = 'script, iframe, object, embed, style, [onerror], [onclick], [onload], [style]'
 const SCRIPT_URL = /^\s*javascript:/i
+const SVG_DATA_URI_PREFIX = 'data:image/svg+xml;charset=utf-8,'
 
 function expectInert(root: Element, what: string): void {
   expect(root.querySelector(DANGEROUS), what).toBeNull()
@@ -53,6 +55,14 @@ function expectInert(root: Element, what: string): void {
   for (const link of root.querySelectorAll('a[href], img[src]')) {
     const url = link.getAttribute('href') ?? link.getAttribute('src') ?? ''
     expect(SCRIPT_URL.test(url), `${what}: ${url}`).toBe(false)
+    if (link.tagName === 'IMG' && url.startsWith(SVG_DATA_URI_PREFIX)) {
+      const decoded = decodeURIComponent(url.slice(SVG_DATA_URI_PREFIX.length))
+      expect(decoded, `${what}: script in svg`).not.toMatch(/<script\b/i)
+      expect(decoded, `${what}: foreignObject in svg`).not.toMatch(/<foreignObject\b/i)
+      expect(decoded, `${what}: event attr in svg`).not.toMatch(/\son[a-z]+\s*=/i)
+      expect(decoded, `${what}: javascript url in svg`).not.toMatch(/javascript:/i)
+      expect(decoded, `${what}: style attr in svg`).not.toMatch(/\sstyle\s*=/i)
+    }
   }
   expect(window.__xss, what).toBeUndefined()
 }
@@ -87,6 +97,10 @@ afterEach(() => {
 })
 
 describe('rendered text', () => {
+  beforeAll(async () => {
+    await preloadMathEngine()
+  })
+
   it('the check itself notices a payload that became an element', () => {
     for (const payload of PAYLOADS.slice(0, 5)) {
       const host = document.createElement('div')

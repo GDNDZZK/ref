@@ -20,6 +20,7 @@ Block {
 	required property string sender
 	required property real time
 	required property bool expanded
+	required rawContent
 
 	readonly property bool isCompaction: source === MessageSource.compaction
 	readonly property bool isShell: source === MessageSource.shell
@@ -203,6 +204,7 @@ Block {
 						width: parent.width - x
 						textFormat: TextEdit.MarkdownText
 						text: block.content
+						rawMarkdown: block.rawContent
 						color: Theme.textMuted
 						font.pixelSize: Theme.compactFontSize
 					}

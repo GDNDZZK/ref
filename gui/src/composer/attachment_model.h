@@ -3,6 +3,7 @@
 #include "compose/prompt_draft.h"
 
 #include <QAbstractListModel>
+#include <QVariantList>
 
 namespace refgui::composer
 {
@@ -18,12 +19,14 @@ public:
 		TokenRole = Qt::UserRole + 1, // "[Image 2]"
 		NameRole,                     // the file name, or the token for a pasted image
 		SourceRole,                   // a data: URL the Image item can show
+		SizeRole,                     // decoded byte size of the attached image
 	};
 
 	explicit AttachmentModel(QObject* parent = nullptr);
 
 	// Brings the rows in line with the attachments, by their tokens: rows come and go, none is replaced.
 	void setAttachments(const QList<compose::PromptDraft::Attachment>& attachments);
+	Q_INVOKABLE QVariantList lightboxItems() const;
 
 	int rowCount(const QModelIndex& parent = {}) const override;
 	QVariant data(const QModelIndex& index, int role) const override;

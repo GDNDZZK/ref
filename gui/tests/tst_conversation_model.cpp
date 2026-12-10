@@ -755,6 +755,10 @@ void TestConversationModel::splitsMarkdownTablesAndStreamsRows()
 	QCOMPARE(rows.size(), 2);
 	QCOMPARE(rows.at(0).toStringList(), (QStringList{u"Alice"_s, u"**Dev**"_s, u"10"_s}));
 	QCOMPARE(rows.at(1).toStringList(), (QStringList{u"Bob"_s, u"[x](http://example.com/a.png)"_s, u"`a | b`"_s}));
+	QCOMPARE(roleOf(model, 1, ConversationModel::RawTableHeadersRole).toStringList(), (QStringList{u"Name"_s, u"Role"_s, u"Score"_s}));
+	const QVariantList rawRows = roleOf(model, 1, ConversationModel::RawTableRowsRole).toList();
+	QCOMPARE(rawRows.size(), 2);
+	QCOMPARE(rawRows.at(1).toStringList(), (QStringList{u"Bob"_s, u"![x](http://example.com/a.png)"_s, u"`a | b`"_s}));
 	QCOMPARE(roleOf(model, 2, ConversationModel::KindRole).toString(), u"markdown"_s);
 	QCOMPARE(roleOf(model, 2, ConversationModel::ContentRole).toString(), u"Outro"_s);
 
@@ -1092,6 +1096,7 @@ void TestConversationModel::splitsMathBlocksAndStreamsRows()
 	QCOMPARE(roleOf(model, 4, ConversationModel::ContentRole).toString(), u"$$\nx = 1\n$$"_s);
 	QCOMPARE(roleOf(model, 5, ConversationModel::KindRole).toString(), u"markdown"_s);
 	QCOMPARE(roleOf(model, 5, ConversationModel::ContentRole).toString(), u"Price is $5 and $10."_s);
+	QCOMPARE(roleOf(model, 5, ConversationModel::RawContentRole).toString(), u"Price is $5 and $10."_s);
 
 	// Streaming a multi-line math block followed by prose.
 	model.setMessage(assistant(u"a2"_s, {}, false));

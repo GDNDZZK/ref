@@ -20,6 +20,7 @@ Item {
 	id: block
 
 	required property string content
+	property string rawContent: ""
 	required property bool streaming
 	required property bool stale // before the context window's start: the model no longer sees it
 	required property int index
@@ -48,12 +49,34 @@ Item {
 		added()
 	}
 
-	// A removed row (undo, a rewritten history) fades out, then its space closes.
+	// A removed row (undo, a rewritten history) fades out, then its space closes. Rows that leave together with the
+	// tail (undo) keep their height while they fade and are let go once the view has moved on (ChatView.batchRemoving).
+	// A row out of sight leaves at once.
 	ListView.onRemove: {
 		releaseHeader()
-		if (chat && chat.trimmingWindow)
+		if (!chat || chat.trimmingWindow)
 			return
-		exit.start()
+		const outOfSight = y + height < chat.contentY || y > chat.contentY + chat.height
+		if (outOfSight)
+			return
+		if (chat.batchRemoving)
+			batchExit.start()
+		else
+			exit.start()
+	}
+
+	property bool batchFaded: false // the batch exit has finished fading the row out
+
+	// Lets a faded row go once the batch removal is over, so a removed row never stays behind.
+	function releaseBatchRemoved() {
+		const batchOver = !chat || !chat.batchRemoving
+		if (batchFaded && batchOver)
+			ListView.delayRemove = false
+	}
+
+	Connections {
+		target: block.chat
+		function onBatchRemovingChanged() { block.releaseBatchRemoved() }
 	}
 
 	function toggleExpanded() {
@@ -111,6 +134,15 @@ Item {
 		NumberAnimation { target: block; property: "opacity"; to: 0; duration: Motion.quick; easing.type: Motion.ease }
 		NumberAnimation { target: block; property: "height"; to: 0; duration: Motion.standard; easing.type: Motion.ease }
 		PropertyAction { target: block; property: "ListView.delayRemove"; value: false }
+	}
+	SequentialAnimation {
+		id: batchExit
+		PropertyAction { target: block; property: "ListView.delayRemove"; value: true }
+		ParallelAnimation {
+			NumberAnimation { target: block; property: "opacity"; to: 0; duration: Motion.quick; easing.type: Motion.ease }
+			NumberAnimation { target: entryShift; property: "y"; to: Motion.exitDrop; duration: Motion.quick; easing.type: Motion.ease }
+		}
+		ScriptAction { script: { block.batchFaded = true; block.releaseBatchRemoved() } }
 	}
 
 	FrameAnimation {

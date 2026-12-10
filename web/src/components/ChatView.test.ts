@@ -95,13 +95,14 @@ function setupChatView(
       plugins: [createAppI18n(['en'])],
       stubs: {
         BlockView: {
-          props: ['block', 'fresh', 'leaving'],
+          props: ['block', 'fresh', 'leaving', 'fadeOnly'],
           emits: ['gone'],
           setup() {
             chatScroll = useChatScroll()
             return {}
           },
-          template: '<div class="block-stub" :data-key="block.key" @click="$emit(\'gone\')" />',
+          template:
+            '<div class="block-stub" :data-key="block.key" :data-fade-only="fadeOnly ? \'true\' : undefined" @click="$emit(\'gone\')" />',
         },
         OlderMessages: true,
       },
@@ -136,6 +137,12 @@ function setupChatView(
       if (notify) resizeObserver.trigger([scroller])
     },
   }
+}
+
+function readRowStates(wrapper: VueWrapper): Array<Array<string | undefined>> {
+  return wrapper
+    .findAll('.block-stub')
+    .map((el) => [el.attributes('data-key'), el.attributes('data-leaving'), el.attributes('data-fade-only')])
 }
 
 describe('ChatView scroll geometry', () => {
@@ -247,6 +254,187 @@ describe('ChatView scroll geometry', () => {
       ['b1', undefined],
       ['b3', undefined],
     ])
+    wrapper.unmount()
+  })
+
+  it('sets fadeOnly on batch or tail removal and clears it for non-tail single removal', async () => {
+    const { wrapper, session } = setupChatView({
+      clientHeight: 800,
+      rowsHeight: 1000,
+      blocks: [makeBlock('b1'), makeBlock('b2'), makeBlock('b3')],
+    })
+
+    session.blocks = [makeBlock('b1')]
+    await nextTick()
+    expect(readRowStates(wrapper)).toEqual([
+      ['b1', undefined, 'true'],
+      ['b2', 'true', 'true'],
+      ['b3', 'true', 'true'],
+    ])
+
+    await wrapper.get('.block-stub[data-key="b2"]').trigger('click')
+    await wrapper.get('.block-stub[data-key="b3"]').trigger('click')
+    await nextTick()
+    expect(readRowStates(wrapper)).toEqual([['b1', undefined, undefined]])
+
+    // Removing a single non-tail block keeps fadeOnly=false (2-stage fade + collapse).
+    session.blocks = [makeBlock('b1'), makeBlock('b2'), makeBlock('b3')]
+    await nextTick()
+    session.blocks = [makeBlock('b1'), makeBlock('b3')]
+    await nextTick()
+    expect(readRowStates(wrapper)).toEqual([
+      ['b1', undefined, undefined],
+      ['b2', 'true', undefined],
+      ['b3', undefined, undefined],
+    ])
+    wrapper.unmount()
+  })
+
+  it('filters off-screen leaving rows and holds Case B glide until fade and glide both finish', async () => {
+    const { wrapper, session, scroller } = setupChatView({
+      clientHeight: 400,
+      rowsHeight: 1200,
+      blocks: [makeBlock('b1'), makeBlock('b2'), makeBlock('b3'), makeBlock('b4')],
+    })
+    scroller.scrollTop = 500
+    vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 400 } as DOMRect)
+    const stubs = wrapper.findAll('.block-stub').map((w) => w.element as HTMLElement)
+    const rects: Record<string, { top: number; bottom: number }> = {
+      b1: { top: -200, bottom: 100 },
+      b2: { top: 100, bottom: 350 },
+      b3: { top: 350, bottom: 450 },
+      b4: { top: 500, bottom: 700 },
+    }
+    for (const el of stubs) {
+      const key = el.dataset.key ?? ''
+      vi.spyOn(el, 'getBoundingClientRect').mockReturnValue(rects[key]! as DOMRect)
+    }
+
+    session.blocks = [makeBlock('b1')]
+    await nextTick()
+
+    // Off-screen b4 disappears immediately; visible b2 and b3 remain as fadeOnly leaving rows.
+    expect(readRowStates(wrapper)).toEqual([
+      ['b1', undefined, 'true'],
+      ['b2', 'true', 'true'],
+      ['b3', 'true', 'true'],
+    ])
+
+    // Emitting gone before the glide completes holds leaving rows until the glide finishes.
+    await wrapper.get('.block-stub[data-key="b2"]').trigger('click')
+    await wrapper.get('.block-stub[data-key="b3"]').trigger('click')
+    await nextTick()
+    expect(wrapper.findAll('.block-stub').map((el) => el.attributes('data-key'))).toEqual(['b1', 'b2', 'b3'])
+
+    vi.advanceTimersByTime(320)
+    await nextTick()
+    expect(scroller.scrollTop).toBe(200)
+    expect(wrapper.findAll('.block-stub').map((el) => el.attributes('data-key'))).toEqual(['b1'])
+    wrapper.unmount()
+  })
+
+  it('skips the undo batch transition when blocks are removed and appended in the same frame', async () => {
+    const { wrapper, session, scroller, rows } = setupChatView({
+      clientHeight: 400,
+      rowsHeight: 2000,
+      blocks: [makeBlock('b1'), makeBlock('b2'), makeBlock('b3')],
+    })
+    scroller.scrollTop = 1200
+    vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 400 } as DOMRect)
+    const rects: Record<string, { top: number; bottom: number }> = {
+      b1: { top: -1100, bottom: -900 },
+      b2: { top: 100, bottom: 250 },
+      b3: { top: 250, bottom: 400 },
+    }
+    for (const w of wrapper.findAll('.block-stub')) {
+      const el = w.element as HTMLElement
+      vi.spyOn(el, 'getBoundingClientRect').mockReturnValue(rects[el.dataset.key ?? '']! as DOMRect)
+    }
+    const animateSpy = vi.spyOn(rows, 'animate')
+
+    // b2 and b3 are removed while b4 appears in the same frame (e.g. undo followed by resend).
+    session.blocks = [makeBlock('b1'), makeBlock('b4')]
+    await nextTick()
+
+    const states = new Map(
+      readRowStates(wrapper).map(([key, leaving, fadeOnly]) => [key, { leaving, fadeOnly }]),
+    )
+    expect(states.get('b2')).toEqual({ leaving: 'true', fadeOnly: undefined })
+    expect(states.get('b3')).toEqual({ leaving: 'true', fadeOnly: undefined })
+    expect(states.get('b4')?.leaving).toBeUndefined()
+    expect(animateSpy).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('runs Case C settle-in reveal after huge undo and cancels cleanly on user gesture or reload', async () => {
+    const { wrapper, session, scroller, rows, setRowsHeight } = setupChatView({
+      clientHeight: 400,
+      rowsHeight: 2000,
+      blocks: [makeBlock('b1'), makeBlock('b2'), makeBlock('b3')],
+    })
+    scroller.scrollTop = 1200
+    vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 400 } as DOMRect)
+    const rects: Record<string, { top: number; bottom: number }> = {
+      b1: { top: -1100, bottom: -900 },
+      b2: { top: -500, bottom: -100 },
+      b3: { top: 100, bottom: 400 },
+    }
+    for (const w of wrapper.findAll('.block-stub')) {
+      const el = w.element as HTMLElement
+      vi.spyOn(el, 'getBoundingClientRect').mockReturnValue(rects[el.dataset.key ?? '']! as DOMRect)
+    }
+
+    let rejectReveal!: (reason?: unknown) => void
+    const cancelReveal = vi.fn(() => rejectReveal(new DOMException('cancelled', 'AbortError')))
+    const animateSpy = vi.spyOn(rows, 'animate').mockReturnValue({
+      finished: new Promise<Animation>((_res, rej) => {
+        rejectReveal = rej
+      }),
+      cancel: cancelReveal,
+    } as unknown as Animation)
+
+    session.blocks = [makeBlock('b1')]
+    await nextTick()
+    expect(wrapper.findAll('.block-stub').map((el) => el.attributes('data-key'))).toEqual(['b1', 'b3'])
+    expect(scroller.scrollTop).toBe(1200)
+    expect(animateSpy).not.toHaveBeenCalled()
+
+    setRowsHeight(300, false)
+    await wrapper.get('.block-stub[data-key="b3"]').trigger('click')
+    await nextTick()
+    await nextTick()
+    expect(scroller.scrollTop).toBe(0)
+    expect(animateSpy).toHaveBeenCalledTimes(1)
+
+    // User scroll gesture cancels the reveal animation and clears inline styles.
+    await wrapper.get('.scroller').trigger('wheel', { deltaY: -40 })
+    await Promise.resolve()
+    await nextTick()
+    expect(cancelReveal).toHaveBeenCalledTimes(1)
+    expect(rows.style.opacity).toBe('')
+    expect(rows.style.transform).toBe('')
+
+    // Session reload (generation change) cancels an in-flight Case B scroll tween cleanly.
+    session.generation += 1
+    session.blocks = [makeBlock('c1'), makeBlock('c2')]
+    setRowsHeight(1000, false)
+    await nextTick()
+    await nextTick()
+    scroller.scrollTop = 500
+    const cStubs = wrapper.findAll('.block-stub').map((w) => w.element as HTMLElement)
+    vi.spyOn(cStubs[0]!, 'getBoundingClientRect').mockReturnValue({ top: -200, bottom: 200 } as DOMRect)
+    vi.spyOn(cStubs[1]!, 'getBoundingClientRect').mockReturnValue({ top: 200, bottom: 500 } as DOMRect)
+    const cancelRafSpy = vi.spyOn(window, 'cancelAnimationFrame')
+    session.blocks = [makeBlock('c1')]
+    await nextTick()
+    expect(wrapper.findAll('.block-stub[data-leaving="true"]')).toHaveLength(1)
+
+    session.generation += 1
+    session.blocks = [makeBlock('d1')]
+    await nextTick()
+    await nextTick()
+    expect(cancelRafSpy).toHaveBeenCalled()
+    expect(wrapper.findAll('.block-stub[data-leaving="true"]')).toHaveLength(0)
     wrapper.unmount()
   })
 })
@@ -770,7 +958,7 @@ describe('ChatView pagination and message scrubber', () => {
         plugins: [createAppI18n(['en'])],
         stubs: {
           BlockView: {
-            props: ['block', 'fresh', 'leaving'],
+            props: ['block', 'fresh', 'leaving', 'fadeOnly'],
             setup() {
               onMounted(() => {
                 if (

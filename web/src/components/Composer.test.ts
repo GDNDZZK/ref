@@ -668,4 +668,50 @@ describe('Composer', () => {
     expect(wrapper.find('.input-backdrop').exists()).toBe(false)
     wrapper.unmount()
   })
+
+  it('opens ImageLightbox when clicking an attachment thumbnail, keeps remove separate, and clamps/closes on removal', async () => {
+    const { wrapper, composer } = setup({ attached: true })
+    try {
+      const png1 = new File([new Uint8Array([1, 2, 3])], 'first.png', { type: 'image/png' })
+      const png2 = new File([new Uint8Array([4, 5, 6])], 'second.png', { type: 'image/png' })
+      await composer.attachFiles([png1, png2])
+      await vi.waitFor(() => expect(wrapper.findAll('.thumb')).toHaveLength(2))
+
+      expect(document.body.querySelector('.scrim')).toBeNull()
+
+      // Clicking remove deletes an attachment without opening the lightbox.
+      await wrapper.findAll('.thumb .remove')[0]!.trigger('click')
+      await flushPromises()
+      expect(wrapper.findAll('.thumb')).toHaveLength(1)
+      expect(document.body.querySelector('.scrim')).toBeNull()
+
+      // Re-attach so we have two images, then click the second thumbnail to preview at index 1.
+      await composer.attachFiles([png1])
+      await vi.waitFor(() => expect(wrapper.findAll('.thumb')).toHaveLength(2))
+      await wrapper.findAll('.thumb .preview-btn')[1]!.trigger('click')
+      await flushPromises()
+
+      const scrim = document.body.querySelector('.scrim')
+      expect(scrim).not.toBeNull()
+      expect(scrim!.querySelector('.counter')?.textContent?.trim()).toBe('2 / 2')
+      expect(scrim!.querySelector('.caption')?.textContent?.trim()).toBe('first.png')
+
+      // Removing the second attachment clamps the open lightbox back to index 0.
+      await wrapper.findAll('.thumb .remove')[1]!.trigger('click')
+      await flushPromises()
+      expect(wrapper.findAll('.thumb')).toHaveLength(1)
+      expect(document.body.querySelector('.scrim')).not.toBeNull()
+      expect(document.body.querySelector('.scrim .counter')).toBeNull()
+      expect(document.body.querySelector('.scrim .caption')?.textContent?.trim()).toBe('second.png')
+
+      // Removing the final attachment closes the lightbox.
+      await wrapper.findAll('.thumb .remove')[0]!.trigger('click')
+      await flushPromises()
+      expect(wrapper.findAll('.thumb')).toHaveLength(0)
+      expect(document.body.querySelector('.scrim')).toBeNull()
+    } finally {
+      wrapper.unmount()
+      document.body.innerHTML = ''
+    }
+  })
 })

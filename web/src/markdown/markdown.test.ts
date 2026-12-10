@@ -1,7 +1,9 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { beforeAll, describe, expect, it } from 'vitest'
+import { colors } from '../theme/generated/theme.ts'
 import { renderMarkdown } from './markdown.ts'
+import { preloadMathEngine } from './math.ts'
 
 describe('renderMarkdown', () => {
   it('renders CommonMark', () => {
@@ -41,10 +43,20 @@ describe('renderMarkdown', () => {
     }
   })
 
-  it('opens links in a new tab without opener', () => {
+  it('opens links in a new tab without opener and previews destination URL in title', () => {
     expect(renderMarkdown('[a](https://example.com)')).toContain(
-      '<a href="https://example.com" target="_blank" rel="noopener noreferrer">a</a>',
+      '<a href="https://example.com" target="_blank" rel="noopener noreferrer" title="https://example.com">a</a>',
     )
+  })
+
+  it('overwrites attacker-crafted link titles with the real destination URL', () => {
+    const html = renderMarkdown('[Bank](https://evil.example/phish "https://bank.example")')
+    const host = document.createElement('div')
+    host.innerHTML = html
+    const anchor = host.querySelector('a')
+    expect(anchor?.getAttribute('href')).toBe('https://evil.example/phish')
+    expect(anchor?.getAttribute('title')).toBe('https://evil.example/phish')
+    expect(html).not.toContain('https://bank.example')
   })
 
   it('links bare URLs but not bare domains', () => {
@@ -82,103 +94,189 @@ describe('renderMarkdown', () => {
     expect(html).toContain('<li>plain</li>')
   })
 
-  it('turns images into links', () => {
-    expect(renderMarkdown('![logo](https://example.com/a.png)')).toContain(
-      '<a href="https://example.com/a.png"',
+  it('turns images into links with destination URL preview title', () => {
+    const html = renderMarkdown('![logo](https://example.com/a.png)')
+    expect(html).toContain(
+      '<a href="https://example.com/a.png" target="_blank" rel="noopener noreferrer" title="https://example.com/a.png">logo</a>',
     )
-    expect(renderMarkdown('![logo](https://example.com/a.png)')).not.toContain('<img')
+    expect(html).not.toContain('<img')
+
+    const spoofed = renderMarkdown('![pic](https://evil.example/a.png "https://bank.example")')
+    expect(spoofed).toContain('title="https://evil.example/a.png"')
+    expect(spoofed).not.toContain('https://bank.example')
   })
 
-  it('renders single-line $$...$$ block formulas as MathML without style attributes', () => {
-    const f1 = renderMarkdown(
-      '$$\\sum_{k=0}^{63} 2^k = 2^{64} - 1 = 18{,}446{,}744{,}073{,}709{,}551{,}615 \\approx 1.8\\times10^{19}$$',
-    )
-    const f2 = renderMarkdown('$$\\frac{10^{303}}{1.8\\times10^{19}} \\approx 5.4\\times10^{283}$$')
-    for (const html of [f1, f2]) {
-      expect(html).toContain('<div class="math-block">')
-      expect(html).toContain('<math')
-      expect(html).toContain('display="block"')
-      expect(html).not.toMatch(/\sstyle=/i)
+  describe('math rendering', () => {
+    const SVG_PREFIX = 'data:image/svg+xml;charset=utf-8,'
+
+    function extractSvgPayloads(html: string): string[] {
+      const host = document.createElement('div')
+      host.innerHTML = html
+      return [...host.querySelectorAll('img')]
+        .map((img) => img.getAttribute('src') ?? '')
+        .filter((src) => src.startsWith(SVG_PREFIX))
+        .map((src) => decodeURIComponent(src.slice(SVG_PREFIX.length)))
     }
-  })
-  it('renders multi-line $$...$$ and \\[...\\] block formulas without interfering with fenced code', () => {
-    const multiline = renderMarkdown('$$\n\\begin{aligned}\na &= b + c \\\\\nd &= e\n\\end{aligned}\n$$')
-    expect(multiline).toContain('<div class="math-block">')
-    expect(multiline).toContain('<math')
-    expect(multiline).not.toMatch(/\sstyle=/i)
 
-    const bracketSingle = renderMarkdown('\\[E = mc^2\\]')
-    expect(bracketSingle).toContain('<div class="math-block">')
-    expect(bracketSingle).toContain('<math')
-    expect(bracketSingle).not.toMatch(/\sstyle=/i)
+    beforeAll(async () => {
+      await preloadMathEngine()
+    })
 
-    const bracketMulti = renderMarkdown('\\[\n\\int_0^1 x^2 \\, dx = \\frac{1}{3}\n\\]')
-    expect(bracketMulti).toContain('<div class="math-block">')
-    expect(bracketMulti).toContain('<math')
-    expect(bracketMulti).not.toMatch(/\sstyle=/i)
+    it('renders single-line $$...$$ block formulas as CSP-safe SVG images without style attributes', () => {
+      const f1 = renderMarkdown(
+        '$$\\sum_{k=0}^{63} 2^k = 2^{64} - 1 = 18{,}446{,}744{,}073{,}709{,}551{,}615 \\approx 1.8\\times10^{19}$$',
+      )
+      const f2 = renderMarkdown('$$\\frac{10^{303}}{1.8\\times10^{19}} \\approx 5.4\\times10^{283}$$')
+      for (const html of [f1, f2]) {
+        expect(html).toContain('<div class="math-block">')
+        expect(html).toContain('<img class="math-block-svg"')
+        expect(html).toContain(`src="${SVG_PREFIX}`)
+        expect(html).not.toMatch(/\sstyle=/i)
+        const svgs = extractSvgPayloads(html)
+        expect(svgs).toHaveLength(1)
+        expect(svgs[0]).toContain('<svg')
+        expect(svgs[0]).toContain('xmlns="http://www.w3.org/2000/svg"')
+        expect(svgs[0]).not.toMatch(/\sstyle=/i)
+        expect(svgs[0]).not.toContain('currentColor')
+        expect(svgs[0]).toContain(colors.light.text)
+      }
+    })
 
-    const fenced = renderMarkdown('```tex\n$$x^2$$\n\\[y^2\\]\n```')
-    expect(fenced).not.toContain('math-block')
-    expect(fenced).not.toContain('<math')
-    expect(fenced).toContain('$$x^2$$')
-  })
+    it('uses light and dark foreground colors in rendered SVG math', () => {
+      const lightHtml = renderMarkdown('$E = mc^2$', false)
+      const darkHtml = renderMarkdown('$E = mc^2$', true)
+      const [lightSvg] = extractSvgPayloads(lightHtml)
+      const [darkSvg] = extractSvgPayloads(darkHtml)
+      expect(lightSvg).toBeDefined()
+      expect(darkSvg).toBeDefined()
+      expect(lightSvg).toContain(colors.light.text)
+      expect(lightSvg).not.toContain(colors.dark.text)
+      expect(darkSvg).toContain(colors.dark.text)
+      expect(darkSvg).not.toContain(colors.light.text)
+    })
 
-  it('renders inline $...$ and \\(...\\) formulas while ignoring currency, shell vars, code, and escapes', () => {
-    const inlineDollar = renderMarkdown('Given $x^2 + y^2 = z^2$ and $n=1$.')
-    expect(inlineDollar).toContain('<span class="math-inline">')
-    expect(inlineDollar).toContain('<math')
-    expect(inlineDollar).not.toMatch(/\sstyle=/i)
+    it('renders multi-line $$...$$ and \\[...\\] block formulas including inside numbered lists without interfering with fenced code', () => {
+      const multiline = renderMarkdown('$$\n\\begin{aligned}\na &= b + c \\\\\nd &= e\n\\end{aligned}\n$$')
+      expect(multiline).toContain('<div class="math-block">')
+      expect(multiline).toContain('<img class="math-block-svg"')
+      expect(multiline).not.toMatch(/\sstyle=/i)
 
-    const inlineCjk = renderMarkdown('当$x > 0$时成立，($x$), $x$.')
-    expect(inlineCjk).toContain('<span class="math-inline">')
-    expect(inlineCjk).toContain('<math')
-    expect(inlineCjk).toContain('当<span class="math-inline">')
-    expect(inlineCjk).toContain('</span>时成立')
+      const bracketSingle = renderMarkdown('\\[E = mc^2\\]')
+      expect(bracketSingle).toContain('<div class="math-block">')
+      expect(bracketSingle).toContain('<img class="math-block-svg"')
+      expect(bracketSingle).not.toMatch(/\sstyle=/i)
 
-    const inlineParen = renderMarkdown('Compute \\(a + b = c\\) here.')
-    expect(inlineParen).toContain('<span class="math-inline">')
-    expect(inlineParen).toContain('<math')
-    expect(inlineParen).not.toMatch(/\sstyle=/i)
+      const bracketMulti = renderMarkdown('\\[\n\\int_0^1 x^2 \\, dx = \\frac{1}{3}\n\\]')
+      expect(bracketMulti).toContain('<div class="math-block">')
+      expect(bracketMulti).toContain('<img class="math-block-svg"')
+      expect(bracketMulti).not.toMatch(/\sstyle=/i)
 
-    const currency = renderMarkdown('It costs $5 and $10 or $5-$10 today.')
-    expect(currency).not.toContain('math-inline')
-    expect(currency).not.toContain('<math')
-    expect(currency).toContain('$5 and $10 or $5-$10')
+      const inNumberedList = renderMarkdown(
+        [
+          '1. First derivation:',
+          '',
+          '   $$',
+          '   \\begin{aligned}',
+          '   a &= b + c \\\\',
+          '   d &= e',
+          '   \\end{aligned}',
+          '   $$',
+          '',
+          '2. Second derivation:',
+          '',
+          '   \\[',
+          '   \\begin{aligned}',
+          '   f &= g + h \\\\',
+          '   i &= j',
+          '   \\end{aligned}',
+          '   \\]',
+        ].join('\n'),
+      )
+      expect(inNumberedList).toContain('<ol>')
+      expect(inNumberedList).toContain('<li>')
+      expect(extractSvgPayloads(inNumberedList)).toHaveLength(2)
+      expect(inNumberedList).not.toContain('$$')
+      expect(inNumberedList).not.toContain('\\[')
 
-    const shell = renderMarkdown('Echo $HOME and $HOME/$USER and $$ and $ x$ and $x $ and \\$y$.')
-    expect(shell).not.toContain('math-inline')
-    expect(shell).not.toContain('<math')
-    expect(shell).toContain('$HOME')
-    expect(shell).toContain('$HOME/$USER')
-    expect(shell).toContain('$$')
-    expect(shell).toContain('$y$')
+      const fenced = renderMarkdown('```tex\n$$x^2$$\n\\[y^2\\]\n```')
+      expect(fenced).not.toContain('math-block')
+      expect(fenced).not.toContain('<img')
+      expect(fenced).toContain('$$x^2$$')
+    })
 
-    const code = renderMarkdown('Keep `$x$` literal in code.')
-    expect(code).not.toContain('math-inline')
-    expect(code).not.toContain('<math')
-    expect(code).toContain('<code>$x$</code>')
-  })
+    it('renders inline $...$ and \\(...\\) formulas centered around y=-250 while ignoring currency, shell vars, code, and escapes', () => {
+      const inlineDollar = renderMarkdown('Given $x^2 + y^2 = z^2$ and $n=1$.')
+      expect(inlineDollar).toContain('<span class="math-inline">')
+      expect(inlineDollar).toContain('<img class="math-inline-svg"')
+      expect(inlineDollar).not.toMatch(/\sstyle=/i)
+      const inlineSvgs = extractSvgPayloads(inlineDollar)
+      expect(inlineSvgs).toHaveLength(2)
+      for (const svg of inlineSvgs) {
+        const vbMatch = /viewBox="([^"]+)"/.exec(svg)
+        expect(vbMatch).not.toBeNull()
+        const parts = vbMatch![1]!.split(/\s+/).map(Number)
+        expect(parts).toHaveLength(4)
+        expect(parts[1]! + parts[3]! / 2).toBeCloseTo(-250, 3)
+      }
 
-  it('falls back safely to escaped source on invalid LaTeX without style attributes', () => {
-    const badBlock = renderMarkdown('$$\\frac{1}{$$')
-    expect(badBlock).toContain('<div class="math-block">')
-    expect(badBlock).toContain('$$\\frac{1}{$$')
-    expect(badBlock).not.toContain('<math')
-    expect(badBlock).not.toMatch(/\sstyle=/i)
+      const inlineCjk = renderMarkdown('当$x > 0$时成立，($x$), $x$.')
+      expect(inlineCjk).toContain('<span class="math-inline">')
+      expect(inlineCjk).toContain('<img class="math-inline-svg"')
+      expect(inlineCjk).toContain('当<span class="math-inline">')
+      expect(inlineCjk).toContain('</span>时成立')
 
-    const badInline = renderMarkdown('Bad $\\frac{1}{$ inline')
-    expect(badInline).toContain('<span class="math-inline">')
-    expect(badInline).toContain('$\\frac{1}{$')
-    expect(badInline).not.toContain('<math')
-    expect(badInline).not.toMatch(/\sstyle=/i)
-  })
+      const inlineParen = renderMarkdown('Compute \\(a + b = c\\) here.')
+      expect(inlineParen).toContain('<span class="math-inline">')
+      expect(inlineParen).toContain('<img class="math-inline-svg"')
+      expect(inlineParen).not.toMatch(/\sstyle=/i)
 
-  it('keeps math layout and overflow rules in base.css without stripping style guarantee', () => {
-    const pmb = renderMarkdown('$$\\pmb{x} + \\fcolorbox{red}{blue}{y}$$')
-    expect(pmb).toContain('<math')
-    expect(pmb).not.toMatch(/\sstyle=/i)
-    const baseCss = readFileSync(resolve(process.cwd(), 'src/styles/base.css'), 'utf8')
-    expect(baseCss).toMatch(/\.prose\s+\.math-block\s*\{[^}]*overflow-x:\s*auto;/s)
-    expect(baseCss).toMatch(/\.prose\s+\.math-inline\s*\{/)
+      const currency = renderMarkdown('It costs $5 and $10 or $5-$10 today.')
+      expect(currency).not.toContain('math-inline')
+      expect(currency).not.toContain('<img')
+      expect(currency).toContain('$5 and $10 or $5-$10')
+
+      const shell = renderMarkdown('Echo $HOME and $HOME/$USER and $$ and $ x$ and $x $ and \\$y$.')
+      expect(shell).not.toContain('math-inline')
+      expect(shell).not.toContain('<img')
+      expect(shell).toContain('$HOME')
+      expect(shell).toContain('$HOME/$USER')
+      expect(shell).toContain('$$')
+      expect(shell).toContain('$y$')
+
+      const code = renderMarkdown('Keep `$x$` literal in code.')
+      expect(code).not.toContain('math-inline')
+      expect(code).not.toContain('<img')
+      expect(code).toContain('<code>$x$</code>')
+    })
+
+    it('falls back safely to escaped source on invalid LaTeX without style attributes', () => {
+      const badBlock = renderMarkdown('$$\\frac{1}{$$')
+      expect(badBlock).toContain('<div class="math-block">')
+      expect(badBlock).toContain('$$\\frac{1}{$$')
+      expect(badBlock).not.toContain('<img')
+      expect(badBlock).not.toContain('<svg')
+      expect(badBlock).not.toMatch(/\sstyle=/i)
+
+      const badInline = renderMarkdown('Bad $\\frac{1}{$ inline')
+      expect(badInline).toContain('<span class="math-inline">')
+      expect(badInline).toContain('$\\frac{1}{$')
+      expect(badInline).not.toContain('<img')
+      expect(badInline).not.toContain('<svg')
+      expect(badInline).not.toMatch(/\sstyle=/i)
+    })
+
+    it('keeps math layout and SVG rules in base.css without style attributes', () => {
+      const pmb = renderMarkdown('$$\\pmb{x} + \\fcolorbox{red}{blue}{y}$$')
+      expect(pmb).toContain('<img class="math-block-svg"')
+      expect(pmb).not.toMatch(/\sstyle=/i)
+      const [svg] = extractSvgPayloads(pmb)
+      expect(svg).toBeDefined()
+      expect(svg).not.toMatch(/\sstyle=/i)
+      const baseCss = readFileSync(resolve(process.cwd(), 'src/styles/base.css'), 'utf8')
+      expect(baseCss).toMatch(/\.prose\s+\.math-block\s*\{[^}]*overflow-x:\s*auto;/s)
+      expect(baseCss).toMatch(/\.prose\s+\.math-block-svg\s*\{[^}]*display:\s*block;/s)
+      expect(baseCss).toMatch(/\.prose\s+\.math-inline\s*\{/)
+      expect(baseCss).toMatch(/\.prose\s+\.math-inline-svg\s*\{[^}]*vertical-align:\s*middle;/s)
+    })
   })
 })
