@@ -6441,7 +6441,7 @@ void TestMainWindow::inlineMathRendersSvgAndFallsBackOnErrorAndThemeSwitch()
 		QVERIFY(fmt.width() > 0.0 && fmt.height() > 0.0);
 		QVERIFY(!doc->resource(QTextDocument::ImageResource, QUrl(fmt.name())).isNull());
 	}
-	QVERIFY(doc->toPlainText().contains(u"invalid \\frac{1."_s));
+	QVERIFY(doc->toPlainText().contains(u"invalid 1/."_s)); // \frac{1 falls back to Unicode "1/"
 
 	f.workspace->settings()->setTheme(u"dark"_s);
 	QList<QTextImageFormat> darkImages;
