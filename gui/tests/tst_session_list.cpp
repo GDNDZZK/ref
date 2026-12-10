@@ -21,8 +21,11 @@ using refgui::workspace::SessionListModel;
 namespace
 {
 
-constexpr int RefetchTimeoutMs = 3000;   // the history is refetched a second after a change
+constexpr int RefetchTimeoutMs = 3000;   // the history is refetched a second after a change, at once when a live session closes
 constexpr int ReconnectTimeoutMs = 8000; // the backend retries after a second
+constexpr int BeforeDebounceMs = 800;    // shorter than the history's one second debounce
+constexpr int DebounceWaitMs = 600;      // between the two frames of the debounce test
+constexpr int OneDebounceMs = 800;       // the first change's debounce ends 400 ms after the wait
 
 proto::SessionInfo session(const QString& id, qint64 created, qint64 updated = 0)
 {
@@ -79,6 +82,8 @@ private slots:
 	void marksCurrentAndTiles();
 	void directoryLoadsAndFollowsFrames();
 	void directoryHistoryHidesLiveSessions();
+	void directoryRefreshesHistoryAtOnceWhenALiveSessionCloses();
+	void directoryHistoryDebounceIsNotPostponedByLaterFrames();
 	void watchAllIsSentAgainAfterAReconnect();
 	void connectionKnowsWhetherTheBackendIsLocal();
 	void configLoadsAgentsModelsAndMcp();
@@ -506,6 +511,75 @@ void TstSessionList::directoryHistoryHidesLiveSessions()
 	QTRY_COMPARE(directory.history().count(), 1);
 	fake.send({{u"kind"_s, u"sessions"_s}, {u"sessions"_s, QJsonArray()}});
 	QTRY_COMPARE_WITH_TIMEOUT(directory.history().count(), 2, RefetchTimeoutMs);
+}
+
+void TstSessionList::directoryRefreshesHistoryAtOnceWhenALiveSessionCloses()
+{
+	FakeBackend fake;
+	QJsonArray live{infoJson(u"s1"_s, 1, true), infoJson(u"s2"_s, 2, true)};
+	QJsonArray history{infoJson(u"old"_s, 0, false)};
+	qsizetype historyRequests = 0;
+	fake.onRequest = [&](const QJsonObject& request) {
+		const QString op = request.value(u"op"_s).toString();
+		if(op == u"list_sessions"_s)
+		{
+			fake.respond(request, {{u"sessions"_s, live}});
+		}
+		else if(op == u"list_history"_s)
+		{
+			++historyRequests;
+			fake.respond(request, {{u"sessions"_s, history}});
+		}
+	};
+	workspace::Connection connection(Backend::Source(Backend::Mode::Remote{{fake.url(), u"token"_s}}), u"/work"_s);
+	Backend& backend = connection.backend();
+	SessionDirectory directory(connection);
+	backend.start();
+	QTRY_COMPARE(directory.live().count(), 2);
+	QTRY_COMPARE(directory.history().count(), 1);
+
+	// s2 closes: the history is asked for at once and shows it.
+	history = QJsonArray{infoJson(u"s2"_s, 2, false), infoJson(u"old"_s, 0, false)};
+	fake.send({{u"kind"_s, u"sessions"_s}, {u"sessions"_s, QJsonArray{infoJson(u"s1"_s, 1, true)}}});
+	QTRY_COMPARE_WITH_TIMEOUT(directory.history().count(), 2, BeforeDebounceMs);
+
+	// history_changed also asks at once.
+	const qsizetype requestsBeforeChange = historyRequests;
+	fake.send({{u"kind"_s, u"history_changed"_s}});
+	QTRY_VERIFY_WITH_TIMEOUT(historyRequests > requestsBeforeChange, BeforeDebounceMs);
+}
+
+void TstSessionList::directoryHistoryDebounceIsNotPostponedByLaterFrames()
+{
+	FakeBackend fake;
+	qsizetype historyRequests = 0;
+	fake.onRequest = [&](const QJsonObject& request) {
+		const QString op = request.value(u"op"_s).toString();
+		if(op == u"list_sessions"_s)
+		{
+			fake.respond(request, {{u"sessions"_s, QJsonArray{infoJson(u"s1"_s, 1, true)}}});
+		}
+		else if(op == u"list_history"_s)
+		{
+			++historyRequests;
+			fake.respond(request, {{u"sessions"_s, QJsonArray()}});
+		}
+	};
+	workspace::Connection connection(Backend::Source(Backend::Mode::Remote{{fake.url(), u"token"_s}}), u"/work"_s);
+	Backend& backend = connection.backend();
+	SessionDirectory directory(connection);
+	backend.start();
+	QTRY_COMPARE(directory.live().count(), 1);
+	QTRY_VERIFY(historyRequests > 0);
+	const qsizetype requestsBefore = historyRequests;
+
+	// A session joining restarts nothing: later frames join the first change's debounce.
+	const QJsonArray bothLive{infoJson(u"s1"_s, 1, true), infoJson(u"s2"_s, 2, true)};
+	const QJsonObject joined{{u"kind"_s, u"sessions"_s}, {u"sessions"_s, bothLive}};
+	fake.send(joined);
+	QTest::qWait(DebounceWaitMs);
+	fake.send(joined);
+	QTRY_VERIFY_WITH_TIMEOUT(historyRequests > requestsBefore, OneDebounceMs);
 }
 
 void TstSessionList::watchAllIsSentAgainAfterAReconnect()

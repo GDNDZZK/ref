@@ -244,7 +244,7 @@ pub fn persist(hub: &Hub, s: &Session) {
     hub.store.save(s.persisted());
 }
 
-/// Abort, persist and unload a live session.
+/// Abort, persist and unload a live session; clients learn of the new history entry.
 pub async fn close_session(hub: &Arc<Hub>, s: &Arc<Session>) {
     crate::engine::abort(hub, s, true);
     crate::engine::wait_idle(s, SESSION_STOP_WAIT).await;
@@ -252,6 +252,7 @@ pub async fn close_session(hub: &Arc<Hub>, s: &Arc<Session>) {
     persist(hub, s);
     hub.emit(&s.id, SessionEvent::Closed);
     hub.remove_session(&s.id);
+    hub.broadcast_history_changed();
     tracing::info!(session = %s.id, "session closed");
 }
 

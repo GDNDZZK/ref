@@ -429,7 +429,9 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             Ok(json!({}))
         }
         Request::Delete { session_id } => {
-            if let Some(s) = hub.session(&session_id) {
+            let live_session = hub.session(&session_id);
+            let was_live = live_session.is_some();
+            if let Some(s) = live_session {
                 crate::ops::close_session(hub, &s).await;
             }
             let _guard = hub.stash_lock.lock().await;
@@ -438,6 +440,10 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
                 tokio::task::spawn_blocking(move || store.delete_session(&session_id))
                     .await
                     .map_err(|e| e.to_string())??;
+            if was_live {
+                // close_session announced the entry before it was deleted.
+                hub.broadcast_history_changed();
+            }
             if groups_changed {
                 let groups = crate::stash::list_groups_hydrated(hub).await?;
                 hub.broadcast_groups_changed(groups);
@@ -2380,6 +2386,112 @@ mod tests {
         }
         let uncomp_reset_val = serde_json::to_value(&uncomp_reset).unwrap();
         assert!(uncomp_reset_val.get("last_compaction_seq").is_none());
+
+        let _ = hub.store.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn closing_or_deleting_live_session_broadcasts_history_changed() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!(
+                "ref-api-close-history-{}",
+                crate::util::random_hex(8)
+            ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut opts = crate::HubOptions::new(dir.clone());
+        opts.home = None;
+        let hub = Hub::new(opts);
+
+        for id in ["ses_close_history", "ses_delete_history"] {
+            hub.store.save(crate::store::Persisted {
+                info: SessionInfo {
+                    id: id.into(),
+                    name: id.into(),
+                    title: String::new(),
+                    agent: "build".into(),
+                    model: Default::default(),
+                    cwd: "/tmp".into(),
+                    created_at: 1,
+                    updated_at: 2,
+                    status: ref_proto::SessionStatus::Idle,
+                    attached: 0,
+                    live: false,
+                    parent: None,
+                    must_report: false,
+                    context: Default::default(),
+                    todos: Vec::new(),
+                    busy_since: None,
+                    last_error: None,
+                    pinned_at: None,
+                },
+                messages: vec![Message {
+                    id: "m0".into(),
+                    role: Role::User,
+                    time: 1,
+                    time_end: None,
+                    source: MessageSource::Human,
+                    parts: vec![Part::Text {
+                        text: "hello".into(),
+                        time: 1,
+                    }],
+                    model: None,
+                    agent: None,
+                    usage: None,
+                    error: None,
+                }],
+                reported: false,
+                context_notice: false,
+                model_explicit: false,
+                window_start_seq: 0,
+                force_persist: false,
+            });
+        }
+        hub.store.flush().unwrap();
+
+        let conn = hub.add_conn();
+        conn.lock().hello = true;
+        let history_changed_count = || {
+            conn.out
+                .drain()
+                .iter()
+                .filter(|f| matches!(f, ref_proto::ServerFrame::HistoryChanged))
+                .count()
+        };
+
+        for (session_id, closes_with_delete) in
+            [("ses_close_history", false), ("ses_delete_history", true)]
+        {
+            handle(
+                &hub,
+                &conn,
+                Request::Attach {
+                    session_id: session_id.into(),
+                    foreground: true,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(hub.session(session_id).is_some());
+            let _ = conn.out.drain();
+
+            let request = if closes_with_delete {
+                Request::Delete {
+                    session_id: session_id.into(),
+                }
+            } else {
+                Request::Close {
+                    session_id: session_id.into(),
+                }
+            };
+            handle(&hub, &conn, request).await.unwrap();
+
+            // Delete announces twice: once when closed, once after the store row is gone.
+            let expected = if closes_with_delete { 2 } else { 1 };
+            assert_eq!(history_changed_count(), expected, "{session_id}");
+        }
 
         let _ = hub.store.close();
         let _ = std::fs::remove_dir_all(&dir);

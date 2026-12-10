@@ -127,7 +127,10 @@ void SessionDirectory::refreshHistory(bool immediate)
 		loadUnfilteredHistory();
 		return;
 	}
-	m_historyTimer.start();
+	if(!m_historyTimer.isActive())
+	{
+		m_historyTimer.start();
+	}
 }
 
 QList<proto::SessionInfo> SessionDirectory::allSessions() const
@@ -616,8 +619,17 @@ void SessionDirectory::onFrame(const proto::ServerFrame& frame)
 {
 	if(const auto* sessions = std::get_if<proto::SessionsFrame>(&frame))
 	{
+		const auto isGone = [sessions](const proto::SessionInfo& live) {
+			const auto hasSameId = [&live](const proto::SessionInfo& info) {
+				return info.id == live.id;
+			};
+			return !std::ranges::any_of(sessions->sessions, hasSameId);
+		};
+		// Immediate for servers that send no history_changed on close; with newer ones the extra
+		// request's older response is dropped by the request counter.
+		const bool sessionClosed = std::ranges::any_of(m_liveSessions, isGone);
 		setLive(sessions->sessions);
-		refreshHistory();
+		refreshHistory(sessionClosed);
 		return;
 	}
 	if(std::holds_alternative<proto::HistoryChangedFrame>(frame))
