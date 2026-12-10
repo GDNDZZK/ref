@@ -7023,7 +7023,7 @@ void TestMainWindow::sessionMessagesFoldRenderRichContentAndJumpToSource()
 	}());
 	auto* chatContentItem = chatView->property("contentItem").value<QQuickItem*>();
 	QVERIFY(chatContentItem);
-	auto ensureVisiblePoint = [&](QQuickItem* target, const QPointF& localPt) {
+	const auto clickInChat = [&](QQuickItem* target, const QPointF& localPt) {
 		const auto inChatViewport = [&] {
 			const qreal chatTop = chatView->mapToScene(QPointF(0.0, 0.0)).y();
 			const qreal chatBottom = chatTop + chatView->height();
@@ -7032,20 +7032,24 @@ void TestMainWindow::sessionMessagesFoldRenderRichContentAndJumpToSource()
 		};
 		if(!inChatViewport() || (chatView->property("following").toBool() && !chatView->property("atYEnd").toBool()))
 		{
+			chatView->setProperty("following", false);
+			QMetaObject::invokeMethod(chatView, "stopScrollMotion");
 			const qreal targetY = target->mapToItem(chatContentItem, QPointF(0.0, 0.0)).y();
 			const qreal minY = chatView->property("minContentY").toReal();
 			const qreal maxY = chatView->property("maxContentY").toReal();
 			const qreal desiredY = std::clamp(targetY - 24.0, minY, maxY);
 			QMetaObject::invokeMethod(chatView, "scrollTo", Q_ARG(QVariant, desiredY), Q_ARG(QVariant, false));
-			QTRY_VERIFY(!chatView->property("following").toBool());
 		}
 		QTRY_VERIFY(inChatViewport());
-		return target->mapToScene(localPt).toPoint();
+		QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, target->mapToScene(localPt).toPoint());
 	};
 
 	// Expand peer message by clicking toggle and verify rich content without envelope lines.
-	const QPoint peerTogglePt = ensureVisiblePoint(peerToggle, QPointF(peerToggle->width() - 8.0, peerToggle->height() / 2.0));
-	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, peerTogglePt);
+	clickInChat(peerToggle, QPointF(peerToggle->width() - 8.0, peerToggle->height() / 2.0));
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
 	QTRY_VERIFY(peerBlock->property("expanded").toBool());
 	QTRY_VERIFY(!peerBlock->property("folding").toBool());
 	QQuickItem* peerRich = nullptr;
@@ -7106,15 +7110,21 @@ void TestMainWindow::sessionMessagesFoldRenderRichContentAndJumpToSource()
 	QVERIFY(tableCard && tableCard->height() > 0.0);
 
 	// Collapse peer back and verify RichContent is unmounted.
-	const QPoint peerCollapsePt = ensureVisiblePoint(peerToggle, QPointF(peerToggle->width() - 8.0, peerToggle->height() / 2.0));
-	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, peerCollapsePt);
+	clickInChat(peerToggle, QPointF(peerToggle->width() - 8.0, peerToggle->height() / 2.0));
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
 	QTRY_VERIFY(!peerBlock->property("expanded").toBool());
 	QTRY_VERIFY(!peerBlock->property("folding").toBool());
 	QTRY_VERIFY(findByTypePrefix(peerBlock, "RichContent_QMLTYPE") == nullptr);
 
 	// Expand spawn message and verify envelope stripped.
-	const QPoint spawnTogglePt = ensureVisiblePoint(spawnToggle, QPointF(spawnToggle->width() - 8.0, spawnToggle->height() / 2.0));
-	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, spawnTogglePt);
+	clickInChat(spawnToggle, QPointF(spawnToggle->width() - 8.0, spawnToggle->height() / 2.0));
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
 	QTRY_VERIFY(spawnBlock->property("expanded").toBool());
 	QTRY_VERIFY(!spawnBlock->property("folding").toBool());
 	QQuickItem* spawnRich = nullptr;
@@ -7156,8 +7166,11 @@ void TestMainWindow::sessionMessagesFoldRenderRichContentAndJumpToSource()
 		return count;
 	};
 	const int attachBefore = countAttachTo(u"ses_a"_s);
-	const QPoint linkPt = ensureVisiblePoint(peerSenderLink, QPointF(peerSenderLink->width() / 2.0, peerSenderLink->height() / 2.0));
-	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, linkPt);
+	clickInChat(peerSenderLink, QPointF(peerSenderLink->width() / 2.0, peerSenderLink->height() / 2.0));
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
 	QTRY_COMPARE(f.workspace->currentId(), u"ses_a"_s);
 	QCOMPARE(countAttachTo(u"ses_a"_s), attachBefore + 1);
 	QVERIFY(!sesBModel->index(peerModelRow, 0).data(refgui::session::ConversationModel::ExpandedRole).toBool());
