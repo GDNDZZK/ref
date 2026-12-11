@@ -167,24 +167,20 @@ export interface PeerTarget {
 
 function outputSessionId(toolName: string, outputText: string): string | undefined {
   if (!outputText) return undefined
-  let match: RegExpExecArray | null = null
   switch (toolName) {
     case SEND_MESSAGE:
-      match = /^Delivered to "[^"\n]*" \(([^)\s]+)\)/.exec(outputText)
-      break
+      return /^Delivered to "[^"\n]*" \(([^)\s]+)\)/.exec(outputText)?.[1]?.trim() || undefined
     case CREATE_SESSION:
-      match = /^Created session "[^"\n]*" \(id ([^)\s]+)\)/.exec(outputText)
-      break
-    case RESUME_SESSION:
-      match = /^(?:Resumed session|Session) "[^"\n]*" \(id ([^)\s]+)\)/.exec(outputText)
-      break
+      return /^Created session "[^"\n]*" \(id ([^)\s]+)\)/.exec(outputText)?.[1]?.trim() || undefined
+    case RESUME_SESSION: {
+      const match = /^(?:Resumed session|Session) "[^"\n]*" \(id ([^)\s]+)\)/.exec(outputText)
+      return match?.[1]?.trim() || undefined
+    }
     case CLOSE_SESSION:
-      match = /^Closed session "[^"\n]*" \(([^)\s]+)\)/.exec(outputText)
-      break
+      return /^Closed session "[^"\n]*" \(([^)\s]+)\)/.exec(outputText)?.[1]?.trim() || undefined
     default:
       return undefined
   }
-  return match?.[1]?.trim() || undefined
 }
 
 function outputMessageId(toolName: string, outputText: string): string | undefined {

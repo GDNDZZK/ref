@@ -10698,6 +10698,7 @@ fn session_source_header_narrow_truncation_clamps_or_drops_open_session_zone() {
 #[test]
 fn nonexistent_sessions_have_no_underline_or_open_session_hit_and_invalidate_updates() {
     use crate::ui::Hit;
+    use crossterm::event::{MouseButton, MouseEventKind};
     use ratatui::style::Modifier;
 
     let (mut app, mut rx) = test_app_with_requests(false);
@@ -11613,11 +11614,8 @@ fn attach_snapshot_with_cross_session_links_loads_history_for_clickability() {
         }),
     );
     assert!(drain_requests(&mut rx).is_empty());
-    assert!(!app.history_inflight);
 
-    // Snapshot with Peer/Spawn/cross-session tool triggers ensure_history_loaded once.
-    app.switch_to_session("ses_chat");
-    let _ = drain_requests(&mut rx);
+    // Snapshot with Peer/Spawn/cross-session tool triggers ListHistory once.
     let peer_msg = msg(
         "p_hist",
         Role::User,
@@ -11629,13 +11627,11 @@ fn attach_snapshot_with_cross_session_links_loads_history_for_clickability() {
         ts(14, 0, 0),
         "[Message from session \"old-peer\" (id ses_closed_peer)]\nHi",
     );
-    respond(
-        &mut app,
-        |p| matches!(p, Pending::Attach { sid, .. } if sid == "ses_chat"),
+    let make_peer_snapshot = |sid: &str, name: &str| {
         json!({
             "snapshot": {
-                "info": bg_session("ses_chat", "chat", SessionStatus::Idle, 1),
-                "messages": [peer_msg],
+                "info": bg_session(sid, name, SessionStatus::Idle, 1),
+                "messages": [peer_msg.clone()],
                 "more_before": false,
                 "total_messages": 1,
                 "start_seq": 0,
@@ -11644,7 +11640,15 @@ fn attach_snapshot_with_cross_session_links_loads_history_for_clickability() {
                 "pending_questions": [],
                 "queued": []
             }
-        }),
+        })
+    };
+
+    app.switch_to_session("ses_chat");
+    let _ = drain_requests(&mut rx);
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::Attach { sid, .. } if sid == "ses_chat"),
+        make_peer_snapshot("ses_chat", "chat"),
     );
     let reqs = drain_requests(&mut rx);
     assert!(
@@ -11652,8 +11656,44 @@ fn attach_snapshot_with_cross_session_links_loads_history_for_clickability() {
             .any(|f| matches!(f.req, Request::ListHistory { .. })),
         "expected ListHistory after Attach with Peer message, got: {reqs:?}"
     );
-    assert!(app.history_inflight);
 
+    // Before history responds, link is not yet underlined or clickable, and a second Attach
+    // with cross-session links does not send a duplicate ListHistory while inflight.
+    let (term, s) = render(&mut app, 100, 30);
+    let peer_y = s
+        .lines()
+        .position(|l| l.contains("▸ ↘ message from \"old-peer\""))
+        .unwrap() as u16;
+    let peer_x = find_text_col(&s, peer_y, "\"old-peer\"").unwrap() + 1;
+    assert!(
+        !term.backend().buffer()[(peer_x, peer_y)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    );
+    assert!(!matches!(
+        app.views["ses_chat"].chat.hit_at(peer_x, peer_y),
+        Some(Hit::OpenSession { .. })
+    ));
+
+    app.switch_to_session("ses_chat_inflight");
+    let _ = drain_requests(&mut rx);
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::Attach { sid, .. } if sid == "ses_chat_inflight"),
+        make_peer_snapshot("ses_chat_inflight", "chat-inflight"),
+    );
+    assert!(drain_requests(&mut rx).is_empty());
+
+    app.switch_to_session("ses_chat");
+    let _ = drain_requests(&mut rx);
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::Attach { sid, .. } if sid == "ses_chat"),
+        make_peer_snapshot("ses_chat", "chat"),
+    );
+    assert!(drain_requests(&mut rx).is_empty());
+
+    // Once ListHistory resolves, the peer link becomes underlined and clickable.
     let mut closed_peer = bg_session("ses_closed_peer", "old-peer", SessionStatus::Idle, 0);
     closed_peer.live = false;
     respond(
@@ -11661,8 +11701,7 @@ fn attach_snapshot_with_cross_session_links_loads_history_for_clickability() {
         |p| matches!(p, Pending::HistoryBg),
         json!({ "sessions": [closed_peer] }),
     );
-    assert!(app.history_loaded);
-    assert!(!app.history_inflight);
+    assert!(drain_requests(&mut rx).is_empty());
 
     let (term, s) = render(&mut app, 100, 30);
     let peer_y = s
@@ -11679,6 +11718,16 @@ fn attach_snapshot_with_cross_session_links_loads_history_for_clickability() {
         app.views["ses_chat"].chat.hit_at(peer_x, peer_y),
         Some(Hit::OpenSession { session_id, .. }) if session_id == "ses_closed_peer"
     ));
+
+    // Subsequent Attach with cross-session links reuses loaded history without re-requesting ListHistory.
+    app.switch_to_session("ses_chat_after");
+    let _ = drain_requests(&mut rx);
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::Attach { sid, .. } if sid == "ses_chat_after"),
+        make_peer_snapshot("ses_chat_after", "chat-after"),
+    );
+    assert!(drain_requests(&mut rx).is_empty());
 }
 
 #[test]

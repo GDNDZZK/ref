@@ -104,11 +104,14 @@ function openPeer(): void {
   const id = resolvedPeerId.value
   const info = target.value
   if (!id || !info) return
-  const run = info.messageId
-    ? workspace.openSession(id, { messageId: info.messageId })
-    : info.fallbackFirstMessage
-      ? workspace.openSession(id, { seq: 0 })
-      : workspace.openSession(id)
+  let run: Promise<void>
+  if (info.messageId) {
+    run = workspace.openSession(id, { messageId: info.messageId })
+  } else if (info.fallbackFirstMessage) {
+    run = workspace.openSession(id, { seq: 0 })
+  } else {
+    run = workspace.openSession(id)
+  }
   run.catch((error) => notices.pushError(error))
 }
 function open(target: string): void {

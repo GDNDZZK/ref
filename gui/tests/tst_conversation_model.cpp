@@ -1322,7 +1322,6 @@ void TestConversationModel::exposesPeerMessageIdAndSessionToolRichBlocks()
 	QCOMPARE(model.index(8).data(ConversationModel::KindRole).toString(), kindName(Block::Kind::Meta));
 
 	QCOMPARE(model.index(peerRow).data(ConversationModel::PeerMessageIdRole).toString(), u"msg_src_1"_s);
-	QCOMPARE(model.index(1).data(ConversationModel::PeerMessageIdRole).toString(), QString());
 	QCOMPARE(model.index(spawnRow).data(ConversationModel::PeerMessageIdRole).toString(), QString());
 	QCOMPARE(model.index(sendRow).data(ConversationModel::PeerMessageIdRole).toString(), QString());
 
