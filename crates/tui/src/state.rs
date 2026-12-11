@@ -4,10 +4,11 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use ref_proto::{
-    ImageData, Message, MessageSource, Part, PermissionRequest, QuestionRequest, Role,
-    SessionEvent, SessionInfo, SessionSnapshot, SessionStatus,
+    ImageData, Message, MessageLayoutMeta, MessageSource, Part, PermissionRequest, QuestionRequest,
+    Role, SessionEvent, SessionInfo, SessionSnapshot, SessionStatus,
 };
 
+use crate::ui::JumpTarget;
 use crate::ui::chat::ChatState;
 use crate::util::apply_delta;
 
@@ -102,6 +103,20 @@ impl CompactionStreamState {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct JumpProbeState {
+    pub target: JumpTarget,
+    /// Candidate 0-based `seq` values in descending order (newest first), or `None` when
+    /// `older_meta` was absent and we scan backwards sequentially from `next_end`.
+    pub candidates: Option<Vec<u64>>,
+    /// Next exclusive upper bound for sequential backwards fallback.
+    pub next_end: u64,
+    /// Number of probe `Request::Messages` already sent.
+    pub probes_sent: u8,
+    /// Single candidate `seq` to retry `[seq, seq + 1)` if a page was byte-truncated before it.
+    pub force_single: Option<u64>,
+}
+
 pub struct SessionView {
     pub info: SessionInfo,
     /// Contiguous loaded window `[loaded_start .. loaded_end())`.
@@ -140,6 +155,12 @@ pub struct SessionView {
     pub needs_anchor_restore: bool,
     /// Pending jump target (0-based sequence) to scroll to after the next layout pass.
     pub pending_jump_seq: Option<u64>,
+    /// Metadata for older messages before `loaded_start` (from `Snapshot.layout_metas` / `Reset`).
+    pub older_meta: Vec<MessageLayoutMeta>,
+    /// Pending semantic jump target resolved once the snapshot/window is ready.
+    pub pending_jump_target: Option<JumpTarget>,
+    /// Active backwards/candidate probe state for locating an older jump target.
+    pub jump_probe: Option<JumpProbeState>,
     /// Bumped whenever the message window is replaced; stale page responses are dropped.
     pub history_gen: u64,
     /// Client-side resident message window size (`0` = unlimited / no eviction).
@@ -177,6 +198,9 @@ impl SessionView {
             range_halted: false,
             needs_anchor_restore: false,
             pending_jump_seq: None,
+            older_meta: Vec::new(),
+            pending_jump_target: None,
+            jump_probe: None,
             history_gen: 0,
             message_window_size: DEFAULT_MESSAGE_WINDOW_SIZE,
             compaction_stream: CompactionStreamState::default(),
@@ -295,6 +319,7 @@ impl SessionView {
         self.compaction_stream.clear();
         self.set_info(snap.info);
         self.set_queued(snap.queued);
+        self.older_meta = snap.layout_metas;
         self.set_window(
             snap.messages,
             snap.more_before,
@@ -326,6 +351,7 @@ impl SessionView {
         self.range_halted = false;
         self.needs_anchor_restore = false;
         self.pending_jump_seq = None;
+        self.jump_probe = None;
         self.history_gen += 1;
         self.off_window_ids.clear();
         let scanned = scan_last_compaction(self.loaded_start, &self.messages);
@@ -349,6 +375,7 @@ impl SessionView {
         self.range_halted = false;
         self.needs_anchor_restore = false;
         self.pending_jump_seq = None;
+        self.jump_probe = None;
         self.history_gen += 1;
         self.chat.sel = None;
         self.chat.last_total = 0;
@@ -675,9 +702,10 @@ impl SessionView {
                 more_before,
                 total_messages,
                 start_seq,
-                layout_metas: _,
+                layout_metas,
                 last_compaction_seq,
             } => {
+                self.older_meta = layout_metas;
                 self.set_window(
                     messages,
                     more_before,

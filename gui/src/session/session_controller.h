@@ -15,6 +15,14 @@
 namespace refgui::session
 {
 
+struct MessageJumpTarget
+{
+	std::optional<int> seq{};
+	QString messageId{};
+	QString toolMatchKind{};
+	QString toolMatchNeedle{};
+};
+
 // One session on the backend: attaches to it, keeps the conversation model in step with
 // its events, and sends the user's actions. Creating one per session is fine; nothing is
 // shared between controllers.
@@ -102,9 +110,10 @@ public:
 	// Jumps to 1-based message `target1Based`. If in the window, requests scroll immediately;
 	// otherwise fetches a centered page around it and resets the window.
 	QCoro::Task<Result<void>> jumpToMessage(int target1Based);
+	// Locates the message described by `target` (in window or via older layout metadata) and jumps to it.
+	QCoro::Task<Result<void>> locateAndJump(MessageJumpTarget target);
 	// Jumps to the newest tail of the conversation.
 	QCoro::Task<Result<void>> jumpToLatest();
-
 	bool isCompactingActive() const { return m_compactingActive; }
 	const QString& compactingText() const { return m_compactingText; }
 	const QString& compactingReasoning() const { return m_compactingReasoning; }
@@ -206,6 +215,7 @@ private:
 	bool m_following = true;
 	quint64 m_pageGen = 0;
 	QSet<QString> m_offWindowMessageIds;
+	QList<proto::MessageLayoutMeta> m_olderMeta;
 };
 
 } // namespace refgui::session

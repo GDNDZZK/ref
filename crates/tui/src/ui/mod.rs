@@ -45,6 +45,19 @@ pub struct Zone {
     pub hit: Hit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolMatchKind {
+    PeerMessage,
+    SpawnChild,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JumpTarget {
+    MessageId(String),
+    Seq(u64),
+    ToolMatch { kind: ToolMatchKind, needle: String },
+}
+
 /// Click targets inside the transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Hit {
@@ -64,8 +77,11 @@ pub enum Hit {
     RunToolNow { call_id: String },
     /// Cancel a delayed tool call before it starts running.
     CancelDelayedTool,
-    /// Switch to / open another session (e.g. sender of a Peer/Spawn message).
-    OpenSession { session_id: String },
+    /// Switch to / open another session (e.g. sender of a Peer/Spawn message or tool target).
+    OpenSession {
+        session_id: String,
+        target: Option<JumpTarget>,
+    },
 }
 
 impl Hit {

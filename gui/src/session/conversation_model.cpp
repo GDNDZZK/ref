@@ -4,7 +4,7 @@
 #include "session/markdown_text.h"
 
 #include <QDateTime>
-
+#include <QJsonDocument>
 #include <algorithm>
 #include <limits>
 #include <utility>
@@ -26,6 +26,80 @@ bool isSessionSource(std::optional<SourceKind> kind)
 bool isFoldableUser(const Block& block)
 {
 	return block.kind == Block::Kind::User && (block.sourceKind == SourceKind::Compaction || isSessionSource(block.sourceKind));
+}
+
+bool isRichSessionTool(const Block& block)
+{
+	return block.kind == Block::Kind::Tool
+	       && (block.toolName == u"send_message"_s || block.toolName == u"create_session"_s || block.toolName == u"resume_session"_s);
+}
+
+bool hasRichBlocks(const Block& block)
+{
+	return isFoldableUser(block) || isRichSessionTool(block);
+}
+
+QString extractRichToolText(const QString& inputJson)
+{
+	if(inputJson.isEmpty())
+	{
+		return {};
+	}
+	const QJsonDocument doc = QJsonDocument::fromJson(inputJson.toUtf8());
+	if(!doc.isObject())
+	{
+		return {};
+	}
+	const QJsonObject obj = doc.object();
+	for(const QLatin1StringView key : {"message"_L1, "prompt"_L1})
+	{
+		const QJsonValue val = obj.value(key);
+		if(val.isString())
+		{
+			const QString text = val.toString();
+			if(!text.isEmpty())
+			{
+				return text;
+			}
+		}
+	}
+	return {};
+}
+
+bool partMatchesToolTarget(const proto::ToolPart& tool, QStringView kind, QStringView needle)
+{
+	if(needle.isEmpty())
+	{
+		return false;
+	}
+	const QString needleStr = needle.toString();
+	if(kind == u"peer_msg")
+	{
+		if(tool.name != u"send_message"_s && tool.name != u"resume_session"_s)
+		{
+			return false;
+		}
+		const QJsonObject meta = tool.meta.toObject();
+		if(meta.value(u"message_id"_s).toString() == needleStr)
+		{
+			return true;
+		}
+		return tool.output && tool.output->contains(needleStr);
+	}
+	if(kind == u"spawn_child")
+	{
+		if(tool.name != u"create_session"_s)
+		{
+			return false;
+		}
+		const QJsonObject meta = tool.meta.toObject();
+		if(meta.value(u"session_id"_s).toString() == needleStr)
+		{
+			return true;
+		}
+		return tool.output && tool.output->contains(needleStr);
+	}
+	return false;
 }
 
 // Whether the views draw the content as Markdown: they then must not get it raw.
@@ -72,8 +146,9 @@ QList<int> changedRoles(const Block& before, const Block& after)
 		{Role::RawContentRole, before.content != after.content},
 		{Role::RawTableHeadersRole, before.tableHeaders != after.tableHeaders},
 		{Role::RawTableRowsRole, before.tableRows != after.tableRows},
-		{Role::RichBlocksRole, (isFoldableUser(before) || isFoldableUser(after))
-			&& (before.kind != after.kind || before.sourceKind != after.sourceKind || before.content != after.content)},
+		{Role::RichBlocksRole, (hasRichBlocks(before) || hasRichBlocks(after))
+			&& (before.kind != after.kind || before.sourceKind != after.sourceKind || before.content != after.content
+			    || before.toolName != after.toolName || before.inputJson != after.inputJson)},
 		{Role::StreamingRole, before.streaming != after.streaming},
 		{Role::OutputRole, before.output != after.output},
 		{Role::FailedRole, before.failed != after.failed},
@@ -82,6 +157,7 @@ QList<int> changedRoles(const Block& before, const Block& after)
 		{Role::SourceRole, before.sourceKind != after.sourceKind},
 		{Role::SenderRole, before.sender != after.sender},
 		{Role::SenderIdRole, before.senderId != after.senderId},
+		{Role::PeerMessageIdRole, before.peerMessageId != after.peerMessageId},
 		{Role::OpensTurnRole, before.kind != after.kind || before.sourceKind != after.sourceKind},
 		{Role::TimeRole, before.time != after.time},
 		{Role::ToolNameRole, before.toolName != after.toolName},
@@ -192,22 +268,36 @@ void ensureTableCache(const Block& block)
 
 void ensureRichBlocksCache(const Block& block)
 {
-	if(!isFoldableUser(block))
+	const bool foldableUser = isFoldableUser(block);
+	const bool richTool = isRichSessionTool(block);
+	if(!foldableUser && !richTool)
 	{
 		return;
 	}
-	const bool valid = block.richBlocksCache.sourceKind == block.sourceKind && block.richBlocksCache.source == block.content;
+	const QString& cacheSource = richTool ? block.inputJson : block.content;
+	const bool valid = block.richBlocksCache.populated && block.richBlocksCache.kind == block.kind
+	                   && (richTool ? (block.richBlocksCache.toolName == block.toolName)
+	                                : (block.richBlocksCache.sourceKind == block.sourceKind))
+	                   && block.richBlocksCache.source == cacheSource;
 	if(valid)
 	{
 		return;
 	}
+	block.richBlocksCache.populated = true;
+	block.richBlocksCache.kind = block.kind;
 	block.richBlocksCache.sourceKind = block.sourceKind;
-	block.richBlocksCache.source = block.content;
+	block.richBlocksCache.toolName = block.toolName;
+	block.richBlocksCache.source = cacheSource;
 	block.richBlocksCache.segments.clear();
 
-	const QString sourceText = isSessionSource(block.sourceKind) ? stripSessionEnvelope(*block.sourceKind, block.content) : block.content;
+	const QString sourceText = richTool
+	    ? extractRichToolText(block.inputJson)
+	    : (isSessionSource(block.sourceKind) ? stripSessionEnvelope(*block.sourceKind, block.content) : block.content);
+	if(sourceText.isEmpty())
+	{
+		return;
+	}
 	const QList<Block> parsed = parseRichBlocks(sourceText);
-	block.richBlocksCache.segments.reserve(parsed.size());
 	for(const Block& seg : parsed)
 	{
 		QVariantMap entry;
@@ -349,7 +439,7 @@ QVariant ConversationModel::data(const QModelIndex& index, int role) const
 		return rows;
 	}
 	case RichBlocksRole:
-		if(!isFoldableUser(block))
+		if(!hasRichBlocks(block))
 		{
 			return QVariantList{};
 		}
@@ -371,6 +461,8 @@ QVariant ConversationModel::data(const QModelIndex& index, int role) const
 		return block.sender;
 	case SenderIdRole:
 		return block.senderId;
+	case PeerMessageIdRole:
+		return block.peerMessageId;
 	case OpensTurnRole:
 		return index.row() > 0 && opensTurn(block);
 	case TimeRole:
@@ -506,6 +598,7 @@ QHash<int, QByteArray> ConversationModel::roleNames() const
 		{SourceRole, "source"},
 		{SenderRole, "sender"},
 		{SenderIdRole, "senderId"},
+		{PeerMessageIdRole, "peerMessageId"},
 		{OpensTurnRole, "opensTurn"},
 		{TimeRole, "time"},
 		{ToolNameRole, "toolName"},
@@ -1400,6 +1493,47 @@ qsizetype ConversationModel::indexOf(const QString& messageId) const
 	return -1;
 }
 
+std::optional<quint64> ConversationModel::seqOfMessage(const QString& messageId) const
+{
+	if(messageId.isEmpty())
+	{
+		return std::nullopt;
+	}
+	const qsizetype idx = indexOf(messageId);
+	if(idx < 0)
+	{
+		return std::nullopt;
+	}
+	return m_loadedStart + static_cast<quint64>(idx);
+}
+
+std::optional<quint64> ConversationModel::findToolMatchSeq(const QString& kind, const QString& needle) const
+{
+	if(kind.isEmpty() || needle.isEmpty())
+	{
+		return std::nullopt;
+	}
+	for(qsizetype i = m_messages.size() - 1; i >= 0; --i)
+	{
+		const MessageNode& node = m_messages.at(i);
+		if(node.header.role != proto::Role::Assistant)
+		{
+			continue;
+		}
+		for(qsizetype p = node.parts.size() - 1; p >= 0; --p)
+		{
+			if(const auto* tool = std::get_if<proto::ToolPart>(&node.parts.at(p).part))
+			{
+				if(partMatchesToolTarget(*tool, kind, needle))
+				{
+					return m_loadedStart + static_cast<quint64>(i);
+				}
+			}
+		}
+	}
+	return std::nullopt;
+}
+
 qsizetype ConversationModel::firstRowOf(qsizetype messageIndex) const
 {
 	qsizetype first = m_rows.size();
@@ -1569,7 +1703,8 @@ void ConversationModel::replaceRows(qsizetype first, qsizetype oldCount, const Q
 		{
 			row.tableCache = previous.tableCache;
 		}
-		if(row.kind == previous.kind && row.sourceKind == previous.sourceKind && row.content == previous.content)
+		if(row.kind == previous.kind && row.sourceKind == previous.sourceKind && row.content == previous.content
+		   && row.toolName == previous.toolName && row.inputJson == previous.inputJson)
 		{
 			row.richBlocksCache = previous.richBlocksCache;
 		}
@@ -1620,6 +1755,25 @@ QVariantList ConversationModel::allImages() const
 		}
 	}
 	return list;
+}
+
+bool messageMatchesToolTarget(const proto::Message& message, QStringView kind, QStringView needle)
+{
+	if(message.role != proto::Role::Assistant || kind.isEmpty() || needle.isEmpty())
+	{
+		return false;
+	}
+	for(qsizetype i = message.parts.size() - 1; i >= 0; --i)
+	{
+		if(const auto* tool = std::get_if<proto::ToolPart>(&message.parts.at(i)))
+		{
+			if(partMatchesToolTarget(*tool, kind, needle))
+			{
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 } // namespace refgui::session

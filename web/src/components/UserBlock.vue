@@ -1,8 +1,9 @@
 <script setup lang="ts">
 // The user's message (UserBlock.qml). It opens a turn: every message but the first sits below a
 // divider that separates it from the previous reply. Short messages hug their text.
-import { computed, onMounted, ref, useTemplateRef, watch } from 'vue'
+import { computed, inject, onMounted, ref, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { chatSessionKey } from '../composables/chatSessionContext.ts'
 import { useTheme } from '../composables/useTheme.ts'
 import { renderMarkdown } from '../markdown/markdown.ts'
 import { cssEasing } from '../motion/cssEasing.ts'
@@ -12,6 +13,7 @@ import { splitImageTokens } from '../model/imageTokens.ts'
 import { stripSessionEnvelope } from '../model/sessionEnvelope.ts'
 import { useNoticesStore } from '../stores/notices.ts'
 import { useWorkspaceStore } from '../stores/workspace.ts'
+import type { SessionJumpTarget } from '../stores/workspace.ts'
 import { motion } from '../theme/generated/motion.ts'
 import Chevron from './Chevron.vue'
 import Icon from './Icon.vue'
@@ -25,6 +27,7 @@ const { t } = useI18n()
 const { isDark } = useTheme()
 const workspace = useWorkspaceStore()
 const notices = useNoticesStore()
+const currentSession = inject(chatSessionKey, undefined)
 const divider = useTemplateRef<HTMLElement>('divider')
 const isSessionMessage = computed(() => props.block.source === 'peer' || props.block.source === 'spawn')
 const expanded = ref(false)
@@ -40,10 +43,20 @@ function toggle(): void {
   expanded.value = !expanded.value
   opened.value ||= expanded.value
 }
+const resolvedSenderId = computed(() =>
+  props.block.senderId && workspace.hasSession(props.block.senderId) ? props.block.senderId : undefined,
+)
 function openSender(): void {
-  const senderId = props.block.senderId
+  const senderId = resolvedSenderId.value
   if (!senderId) return
-  workspace.openSession(senderId).catch((error) => notices.pushError(error))
+  let target: SessionJumpTarget | undefined
+  if (props.block.source === 'peer' && props.block.peerMessageId) {
+    target = { toolMatch: { kind: 'peer_msg', needle: props.block.peerMessageId } }
+  } else if (props.block.source === 'spawn' && currentSession?.id) {
+    target = { toolMatch: { kind: 'spawn_child', needle: currentSession.id } }
+  }
+  const run = target ? workspace.openSession(senderId, target) : workspace.openSession(senderId)
+  run.catch((error) => notices.pushError(error))
 }
 // Messages that are not what the user typed say where they come from.
 const caption = computed(() => {
@@ -79,7 +92,7 @@ onMounted(() => {
     <div class="bubble" :class="{ session: isSessionMessage }">
       <div v-if="isSessionMessage && caption" class="caption session-header" @click="toggle">
         <button
-          v-if="block.senderId"
+          v-if="resolvedSenderId"
           type="button"
           class="sender-link"
           :title="t('message.openSourceSession')"

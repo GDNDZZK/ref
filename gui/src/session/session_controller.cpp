@@ -5,7 +5,10 @@
 #include <QPointer>
 
 #include <algorithm>
+#include <functional>
 #include <utility>
+
+using namespace Qt::StringLiterals;
 
 namespace refgui::session
 {
@@ -346,6 +349,148 @@ QCoro::Task<SessionController::Result<void>> SessionController::jumpToMessage(in
 	co_return Result<void>();
 }
 
+QCoro::Task<SessionController::Result<void>> SessionController::locateAndJump(MessageJumpTarget target)
+{
+	if(!hasSession())
+	{
+		co_return Result<void>();
+	}
+	if(target.seq)
+	{
+		if(*target.seq >= 0)
+		{
+			co_return co_await jumpToMessage(*target.seq + 1);
+		}
+		co_return Result<void>();
+	}
+	if(!target.messageId.isEmpty())
+	{
+		if(const std::optional<quint64> seq = m_model.seqOfMessage(target.messageId))
+		{
+			co_return co_await jumpToMessage(static_cast<int>(*seq) + 1);
+		}
+		for(const proto::MessageLayoutMeta& meta : std::as_const(m_olderMeta))
+		{
+			if(meta.id == target.messageId)
+			{
+				co_return co_await jumpToMessage(static_cast<int>(meta.seq) + 1);
+			}
+		}
+		co_return Result<void>();
+	}
+	if(target.toolMatchKind.isEmpty() || target.toolMatchNeedle.isEmpty())
+	{
+		co_return Result<void>();
+	}
+	if(const std::optional<quint64> seq = m_model.findToolMatchSeq(target.toolMatchKind, target.toolMatchNeedle))
+	{
+		co_return co_await jumpToMessage(static_cast<int>(*seq) + 1);
+	}
+
+	const auto matchesToolKind = [&target](const proto::PartLayoutMeta& part) {
+		if(part.kind != u"tool"_s || !part.tool)
+		{
+			return false;
+		}
+		if(target.toolMatchKind == u"peer_msg"_s)
+		{
+			return *part.tool == u"send_message"_s || *part.tool == u"resume_session"_s;
+		}
+		if(target.toolMatchKind == u"spawn_child"_s)
+		{
+			return *part.tool == u"create_session"_s;
+		}
+		return false;
+	};
+	QList<quint64> candidates;
+	for(qsizetype i = m_olderMeta.size() - 1; i >= 0; --i)
+	{
+		const proto::MessageLayoutMeta& meta = m_olderMeta.at(i);
+		if(meta.role == proto::Role::Assistant && !m_model.containsSeq(meta.seq) && std::ranges::any_of(meta.parts, matchesToolKind))
+		{
+			candidates.append(meta.seq);
+		}
+	}
+	if(candidates.isEmpty())
+	{
+		co_return Result<void>();
+	}
+	std::ranges::sort(candidates, std::greater<>{});
+
+	constexpr int MaxProbeRequests = 8;
+	const quint64 pageLenU = static_cast<quint64>(std::max<qsizetype>(1, m_model.pageSize()));
+	const QPointer<SessionController> self(this);
+	const QString sessionId = m_sessionId;
+	const quint64 gen = m_pageGen;
+	qsizetype cursor = 0;
+	bool singleProbeCurrent = false;
+	int requests = 0;
+	while(cursor < candidates.size() && requests < MaxProbeRequests)
+	{
+		const quint64 targetSeq = candidates.at(cursor);
+		quint64 startSeq = targetSeq;
+		if(!singleProbeCurrent)
+		{
+			const quint64 minStart = targetSeq + 1 > pageLenU ? targetSeq + 1 - pageLenU : 0;
+			for(qsizetype j = cursor + 1; j < candidates.size(); ++j)
+			{
+				if(candidates.at(j) < minStart)
+				{
+					break;
+				}
+				startSeq = candidates.at(j);
+			}
+		}
+		const int limit = singleProbeCurrent ? 1 : static_cast<int>(pageLenU);
+		++requests;
+		const auto page = co_await m_backend.client().messagesRange(sessionId, startSeq, targetSeq + 1, limit);
+		if(!self)
+		{
+			co_return std::unexpected(destroyedError());
+		}
+		if(!page)
+		{
+			co_return std::unexpected(page.error());
+		}
+		if(!m_attached || sessionId != m_sessionId || gen != m_pageGen)
+		{
+			co_return Result<void>();
+		}
+		for(qsizetype i = page->messages.size() - 1; i >= 0; --i)
+		{
+			if(messageMatchesToolTarget(page->messages.at(i), target.toolMatchKind, target.toolMatchNeedle))
+			{
+				const quint64 matchedSeq = page->startSeq + static_cast<quint64>(i);
+				co_return co_await jumpToMessage(static_cast<int>(matchedSeq) + 1);
+			}
+		}
+		if(page->messages.isEmpty())
+		{
+			singleProbeCurrent = false;
+			++cursor;
+			continue;
+		}
+		const quint64 coveredStart = page->startSeq;
+		const quint64 coveredEnd = page->startSeq + static_cast<quint64>(page->messages.size());
+		if(coveredEnd > targetSeq)
+		{
+			singleProbeCurrent = false;
+			while(cursor < candidates.size() && candidates.at(cursor) >= coveredStart)
+			{
+				++cursor;
+			}
+		}
+		else
+		{
+			candidates.erase(std::remove_if(candidates.begin() + cursor + 1, candidates.end(), [coveredStart, coveredEnd](quint64 seq) {
+				return seq >= coveredStart && seq < coveredEnd;
+			}), candidates.end());
+			singleProbeCurrent = true;
+		}
+	}
+	co_return Result<void>();
+}
+
 QCoro::Task<SessionController::Result<void>> SessionController::jumpToLatest()
 {
 	Q_ASSERT(hasSession());
@@ -537,6 +682,7 @@ void SessionController::adopt(const proto::SessionSnapshot& snapshot)
 	setLoadingOlder(false);
 	setLoadingNewer(false);
 	clearCompactionStream();
+	m_olderMeta = snapshot.layoutMetas;
 	m_feed.reset(snapshot.messages, snapshot.totalMessages, snapshot.startSeq, snapshot.lastCompactionSeq);
 	m_model.setPendingPermissions(snapshot.pendingPermissions);
 	setQueued(snapshot.queued);
@@ -659,6 +805,7 @@ void SessionController::onEvent(const proto::SessionEvent& event)
 		setLoadingOlder(false);
 		setLoadingNewer(false);
 		m_offWindowMessageIds.clear();
+		m_olderMeta = reset->layoutMetas;
 		m_feed.apply(event);
 		setMoreBefore(reset->moreBefore || reset->startSeq > 0);
 		clearCompactionStream();

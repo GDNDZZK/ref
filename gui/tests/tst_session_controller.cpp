@@ -179,6 +179,7 @@ private slots:
 	void liveMessagesWhileBrowsingHistoryIncrementTotalOnly();
 	void offWindowRepeatedMessageAndRemovedAndLoadNewerEnd();
 	void preservesLastCompactionSeqAcrossJumpAndOffWindowCompaction();
+	void locateAndJumpResolvesInWindowAndOlderMeta();
 };
 
 void TestSessionController::createShowsTheSnapshot()
@@ -1070,6 +1071,127 @@ void TestSessionController::preservesLastCompactionSeqAcrossJumpAndOffWindowComp
 	{
 		QVERIFY(roleOf(f.controller.model(), row, ConversationModel::StaleRole).toBool());
 	}
+}
+
+void TestSessionController::locateAndJumpResolvesInWindowAndOlderMeta()
+{
+	Fixture f;
+	f.controller.setMessageWindowSize(10);
+	constexpr int Total = 30;
+	constexpr int StartSeq = 20;
+
+	const auto toolMsg = [](const QString& id, const QString& toolName, const QJsonObject& meta, const QString& output) {
+		return QJsonObject{{u"id"_s, id},
+		                   {u"role"_s, u"assistant"_s},
+		                   {u"time"_s, 1},
+		                   {u"time_end"_s, 2},
+		                   {u"source"_s, QJsonObject{{u"kind"_s, u"human"_s}}},
+		                   {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"tool"_s},
+		                                                      {u"call_id"_s, u"call_"_s + id},
+		                                                      {u"name"_s, toolName},
+		                                                      {u"input"_s, QJsonObject{}},
+		                                                      {u"state"_s, u"done"_s},
+		                                                      {u"output"_s, output},
+		                                                      {u"meta"_s, meta},
+		                                                      {u"time"_s, 1}}}}};
+	};
+
+	QList<QJsonObject> all;
+	QJsonArray layoutMetas;
+	for(int i = 0; i < Total; ++i)
+	{
+		QJsonObject msg;
+		QString partTool;
+		if(i == 2)
+		{
+			partTool = u"create_session"_s;
+			msg = toolMsg(u"m_2"_s, partTool, QJsonObject{{u"session_id"_s, u"ses_child_target"_s}}, u"Created"_s);
+		}
+		else if(i == 4)
+		{
+			partTool = u"send_message"_s;
+			msg = toolMsg(u"m_4"_s, partTool, QJsonObject{{u"message_id"_s, u"peer_old_target"_s}}, u"Delivered"_s);
+		}
+		else if(i == 16)
+		{
+			partTool = u"send_message"_s;
+			msg = toolMsg(u"m_16"_s, partTool, QJsonObject{{u"message_id"_s, u"peer_other"_s}}, u"Delivered"_s);
+		}
+		else if(i == 25)
+		{
+			partTool = u"send_message"_s;
+			msg = toolMsg(u"m_25"_s, partTool, QJsonObject{{u"message_id"_s, u"peer_in_win"_s}}, u"Delivered"_s);
+		}
+		else
+		{
+			msg = messageJson(u"m_%1"_s.arg(i), i % 2 == 0 ? u"user"_s : u"assistant"_s, u"body_%1"_s.arg(i), true);
+		}
+		all.append(msg);
+		if(i < StartSeq)
+		{
+			QJsonObject partMeta{{u"kind"_s, partTool.isEmpty() ? u"text"_s : u"tool"_s}};
+			if(!partTool.isEmpty())
+			{
+				partMeta.insert(u"tool"_s, partTool);
+			}
+			layoutMetas.append(QJsonObject{{u"seq"_s, i},
+			                               {u"id"_s, msg.value(u"id"_s)},
+			                               {u"role"_s, msg.value(u"role"_s)},
+			                               {u"parts"_s, QJsonArray{partMeta}}});
+		}
+	}
+	QJsonArray tail;
+	for(int i = StartSeq; i < Total; ++i)
+	{
+		tail.append(all.at(i));
+	}
+	f.snapshot = {{u"snapshot"_s,
+	               QJsonObject{{u"info"_s, infoJson(u"ses_1"_s, u"idle"_s)},
+	                           {u"messages"_s, tail},
+	                           {u"more_before"_s, true},
+	                           {u"total_messages"_s, Total},
+	                           {u"start_seq"_s, StartSeq},
+	                           {u"layout_metas"_s, layoutMetas}}}};
+	QVERIFY(await(f.controller.attach(u"ses_1"_s)));
+
+	f.fake.onRequest = [&](const QJsonObject& request) {
+		if(request.value(u"op"_s).toString() == u"messages"_s)
+		{
+			const int s = static_cast<int>(request.value(u"start_seq"_s).toInteger());
+			const int e = std::min(Total, static_cast<int>(request.value(u"end_seq"_s).toInteger()));
+			const int limit = request.value(u"limit"_s).toInt(10);
+			const int clampedEnd = std::min(e, s + std::max(1, limit));
+			QJsonArray payload;
+			for(int k = s; k < clampedEnd; ++k)
+			{
+				payload.append(all.at(k));
+			}
+			f.fake.respond(request, {{u"messages"_s, payload}, {u"more_before"_s, s > 0}, {u"start_seq"_s, s}, {u"end_seq"_s, clampedEnd}});
+			return;
+		}
+		f.answer(request);
+	};
+
+	QSignalSpy jumpSpy(&f.controller, &SessionController::jumpScrollRequested);
+	// 1. In-window messageId & toolMatchKind resolve without RPC.
+	const qsizetype reqBefore = f.fake.requests().size();
+	QVERIFY(await(f.controller.locateAndJump({.messageId = u"m_24"_s})));
+	QCOMPARE(f.fake.requests().size(), reqBefore);
+	QCOMPARE(jumpSpy.last().at(0).toInt(), 24);
+	QVERIFY(await(f.controller.locateAndJump({.toolMatchKind = u"peer_msg"_s, .toolMatchNeedle = u"peer_in_win"_s})));
+	QCOMPARE(f.fake.requests().size(), reqBefore);
+	QCOMPARE(jumpSpy.last().at(0).toInt(), 25);
+
+	// 2. Off-window peer_msg probes m_olderMeta and jumps to seq 4.
+	QVERIFY(await(f.controller.locateAndJump({.toolMatchKind = u"peer_msg"_s, .toolMatchNeedle = u"peer_old_target"_s})));
+	QCOMPARE(jumpSpy.last().at(0).toInt(), 4);
+	QVERIFY(f.controller.model().containsMessage(u"m_4"_s));
+
+	// 3. Off-window messageId and spawn_child resolve via m_olderMeta too.
+	QVERIFY(await(f.controller.locateAndJump({.messageId = u"m_7"_s})));
+	QCOMPARE(jumpSpy.last().at(0).toInt(), 7);
+	QVERIFY(await(f.controller.locateAndJump({.toolMatchKind = u"spawn_child"_s, .toolMatchNeedle = u"ses_child_target"_s})));
+	QCOMPARE(jumpSpy.last().at(0).toInt(), 2);
 }
 
 QTEST_GUILESS_MAIN(TestSessionController)

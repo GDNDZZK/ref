@@ -187,6 +187,7 @@ describe('rendered text', () => {
           source,
           senderId: undefined,
           senderName: undefined,
+          peerMessageId: undefined,
           opensTurn: false,
           images: [],
         }
@@ -211,6 +212,7 @@ describe('rendered text', () => {
           source,
           senderId: source === 'peer' ? 'ses_p' : 'ses_s',
           senderName: source === 'peer' ? 'worker' : 'main',
+          peerMessageId: undefined,
           opensTurn: true,
           images: [],
         }
@@ -245,6 +247,33 @@ describe('rendered text', () => {
       }
       const wrapper = mountWith(ToolBody, { block })
       expectInert(wrapper.element, payload)
+      wrapper.unmount()
+    }
+  })
+
+  it('peer tool quotes and labels render safely with RichContent', () => {
+    for (const payload of PAYLOADS) {
+      const block: ToolBlock = {
+        ...base,
+        key: 'k-peer',
+        kind: 'tool',
+        callId: 'c-peer',
+        name: 'send_message',
+        purpose: 'Send message',
+        state: 'done',
+        input: { to: payload, message: payload },
+        rawInput: '',
+        output: payload,
+        meta: null,
+        time: 0,
+        timeEnd: 1,
+        runAt: null,
+        permission: undefined,
+        question: undefined,
+        images: [],
+      }
+      const wrapper = mountWith(ToolBody, { block })
+      expectInert(wrapper.element, `peer tool: ${payload}`)
       wrapper.unmount()
     }
   })

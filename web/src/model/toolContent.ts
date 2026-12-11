@@ -11,7 +11,9 @@ const DETAIL_ARG_MAX_COLUMNS = 40
 const DETAIL_ARG_MAX_COUNT = 3
 
 const SEND_MESSAGE = 'send_message'
+const MESSAGE_STATUS = 'message_status'
 const CREATE_SESSION = 'create_session'
+const RESUME_SESSION = 'resume_session'
 const READ_SESSION = 'read_session'
 const CLOSE_SESSION = 'close_session'
 const DIRECTORY_PREFIX = 'Directory '
@@ -29,8 +31,9 @@ const TOOL_ICONS: Record<string, IconKey> = {
   webfetch: 'globe-16',
   todo: 'todo-16',
   [CREATE_SESSION]: 'chat-plus-16',
+  [RESUME_SESSION]: 'chat-plus-16',
   [SEND_MESSAGE]: 'chat-send-16',
-  message_status: 'chat-send-16',
+  [MESSAGE_STATUS]: 'chat-send-16',
   list_sessions: 'chat-list-16',
   [CLOSE_SESSION]: 'chat-x-16',
   [READ_SESSION]: 'chat-16',
@@ -110,6 +113,7 @@ function detailOf(
       return arg('name') === undefined ? undefined : `${arg('name')} (${arg('agent') ?? ''})`
     case READ_SESSION:
     case CLOSE_SESSION:
+    case RESUME_SESSION:
     case 'context_window':
       return arg('session')
     case 'todo': {
@@ -149,8 +153,89 @@ export function isWebUrl(target: string): boolean {
 export function peerName(name: string, input: JsonValue | null | undefined): string | undefined {
   if (name === SEND_MESSAGE) return stringArg(input, 'to')
   if (name === CREATE_SESSION) return stringArg(input, 'name')
-  if ([READ_SESSION, CLOSE_SESSION, 'message_status'].includes(name)) return stringArg(input, 'session')
+  if ([READ_SESSION, CLOSE_SESSION, RESUME_SESSION, MESSAGE_STATUS].includes(name))
+    return stringArg(input, 'session')
   return undefined
+}
+
+export interface PeerTarget {
+  sessionQuery?: string
+  sessionId?: string
+  messageId?: string
+  fallbackFirstMessage?: boolean
+}
+
+function outputSessionId(toolName: string, outputText: string): string | undefined {
+  if (!outputText) return undefined
+  let match: RegExpExecArray | null = null
+  switch (toolName) {
+    case SEND_MESSAGE:
+      match = /^Delivered to "[^"\n]*" \(([^)\s]+)\)/.exec(outputText)
+      break
+    case CREATE_SESSION:
+      match = /^Created session "[^"\n]*" \(id ([^)\s]+)\)/.exec(outputText)
+      break
+    case RESUME_SESSION:
+      match = /^(?:Resumed session|Session) "[^"\n]*" \(id ([^)\s]+)\)/.exec(outputText)
+      break
+    case CLOSE_SESSION:
+      match = /^Closed session "[^"\n]*" \(([^)\s]+)\)/.exec(outputText)
+      break
+    default:
+      return undefined
+  }
+  return match?.[1]?.trim() || undefined
+}
+
+function outputMessageId(toolName: string, outputText: string): string | undefined {
+  if (!outputText) return undefined
+  if (toolName === SEND_MESSAGE) {
+    return (
+      /^Delivered to "[^"\n]*" \([^)\s]+\)\.\s*Message id ([^.\s]+)\./.exec(outputText)?.[1]?.trim() ||
+      undefined
+    )
+  }
+  if (toolName === RESUME_SESSION) {
+    return (
+      /^(?:Resumed session|Session) "[^"\n]*" \(id [^)\s]+\)[^\n]*?\bDelivered prompt \(message id ([^)\s]+)\)\./
+        .exec(outputText)?.[1]
+        ?.trim() || undefined
+    )
+  }
+  return undefined
+}
+
+export function peerTarget(
+  toolName: string,
+  input: JsonValue | null | undefined,
+  output: string | null | undefined,
+  meta: JsonValue | null | undefined,
+): PeerTarget {
+  const outputText = typeof output === 'string' ? output : ''
+  const sessionId = metaString(meta, 'session_id')?.trim() || outputSessionId(toolName, outputText)
+
+  let sessionQuery =
+    toolName === CREATE_SESSION && !sessionId ? undefined : peerName(toolName, input)?.trim() || undefined
+  if (!sessionQuery && toolName === MESSAGE_STATUS) {
+    const recipient = /^Message\s+\S+\s+to\s+"([^"\n]+)"/.exec(outputText)?.[1]?.trim()
+    if (recipient) sessionQuery = recipient
+  }
+
+  let messageId = metaString(meta, 'message_id')?.trim() || undefined
+  if (!messageId) {
+    if (toolName === MESSAGE_STATUS) {
+      messageId = stringArg(input, 'message_id')?.trim() || undefined
+    } else if (toolName === SEND_MESSAGE || toolName === RESUME_SESSION) {
+      messageId = outputMessageId(toolName, outputText)
+    }
+  }
+
+  const result: PeerTarget = {}
+  if (sessionQuery) result.sessionQuery = sessionQuery
+  if (sessionId) result.sessionId = sessionId
+  if (messageId) result.messageId = messageId
+  if (toolName === CREATE_SESSION && sessionId && !messageId) result.fallbackFirstMessage = true
+  return result
 }
 
 // ---- meta -----------------------------------------------------------------------------------

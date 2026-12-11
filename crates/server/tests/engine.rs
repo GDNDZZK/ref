@@ -854,10 +854,12 @@ async fn peer_send_message_between_sessions() {
     assert!(matches!(&bm[0].source, MessageSource::Peer { from_name, .. } if from_name == "alice"));
     assert!(bm[0].raw_text().contains("hello bob"));
     assert!(bm[0].raw_text().contains(&format!("(id {})", alice.id)));
-    let out = match &tool_parts(&alice)[0] {
+    let (out, meta) = match &tool_parts(&alice)[0] {
         Part::Tool {
-            output: Some(o), ..
-        } => o.clone(),
+            output: Some(o),
+            meta,
+            ..
+        } => (o.clone(), meta.clone()),
         _ => panic!(),
     };
     assert!(out.starts_with("Delivered to \"ボブ\""), "{out}");
@@ -871,6 +873,10 @@ async fn peer_send_message_between_sessions() {
         .unwrap()
         .trim()
         .to_string();
+    assert_eq!(
+        meta,
+        Some(json!({"session_id": bob.id, "message_id": msg_id}))
+    );
     let st = ref_server::peers::run(
         &hub,
         &alice,
@@ -879,10 +885,15 @@ async fn peer_send_message_between_sessions() {
     )
     .await;
     assert!(st.text.contains("read"), "{}", st.text);
+    assert_eq!(
+        st.meta,
+        Some(json!({"session_id": bob.id, "message_id": msg_id}))
+    );
     // list_sessions + read_session.
     let ls = ref_server::peers::run(&hub, &alice, "list_sessions", &json!({})).await;
     assert!(ls.text.starts_with("2 live session(s):"));
     assert!(ls.text.contains("\"alice\" (id") && ls.text.contains("(you)"));
+    assert!(ls.meta.is_none());
     let rs = ref_server::peers::run(
         &hub,
         &alice,
@@ -897,6 +908,7 @@ async fn peer_send_message_between_sessions() {
         rs.text
     );
     assert!(rs.text.contains("bob got it"));
+    assert_eq!(rs.meta, Some(json!({"session_id": bob.id})));
     // Self target and unknown target errors.
     let e = ref_server::peers::run(
         &hub,
@@ -3572,4 +3584,215 @@ async fn run_tool_now_returns_false_after_cancel_and_supports_wildcard_call_id()
     wait_idle(&s).await;
     assert!(start.elapsed() < Duration::from_secs(5));
     assert_eq!(last_text(&s), "done");
+}
+
+#[tokio::test]
+async fn peer_tool_outputs_include_structured_meta() {
+    let m = mock(Arc::new(|_, _| Reply::Text("ok".into()))).await;
+    let (hub, work) = hub(config(&m.url), "peers-meta");
+    let boss = session(&hub, &work, "boss", BUILD).await;
+    let peer = session(&hub, &work, "peer", BUILD).await;
+
+    // list_sessions: meta remains None.
+    let ls = ref_server::peers::run(&hub, &boss, "list_sessions", &json!({})).await;
+    assert!(!ls.is_error, "{}", ls.text);
+    assert!(ls.meta.is_none());
+    assert!(ls.text.starts_with("2 live session(s):"));
+
+    // send_message: meta has session_id and message_id.
+    let sent = ref_server::peers::run(
+        &hub,
+        &boss,
+        "send_message",
+        &json!({"to": "peer", "message": "hello peer"}),
+    )
+    .await;
+    assert!(!sent.is_error, "{}", sent.text);
+    let sent_meta = sent.meta.as_ref().expect("send_message meta");
+    assert_eq!(sent_meta["session_id"], peer.id);
+    let sent_msg_id = sent_meta["message_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        sent.text,
+        format!(
+            "Delivered to \"peer\" ({}). Message id {sent_msg_id}.",
+            peer.id
+        )
+    );
+    wait_idle(&peer).await;
+    assert!(
+        messages(&peer)
+            .iter()
+            .any(|m| m.id == sent_msg_id && m.raw_text().contains("hello peer"))
+    );
+
+    // message_status: meta has session_id and message_id.
+    let status = ref_server::peers::run(
+        &hub,
+        &boss,
+        "message_status",
+        &json!({"message_id": sent_msg_id}),
+    )
+    .await;
+    assert!(!status.is_error, "{}", status.text);
+    assert_eq!(
+        status.meta,
+        Some(json!({"session_id": peer.id, "message_id": sent_msg_id}))
+    );
+    assert_eq!(
+        status.text,
+        format!("Message {sent_msg_id} to \"peer\": read (the recipient has responded since).")
+    );
+
+    // create_session: meta has child session_id and Spawn message_id.
+    let created = ref_server::peers::run(
+        &hub,
+        &boss,
+        "create_session",
+        &json!({"name": "worker-1", "agent": WORKER, "prompt": "task one", "must_report": false}),
+    )
+    .await;
+    assert!(!created.is_error, "{}", created.text);
+    let created_meta = created.meta.as_ref().expect("create_session meta");
+    let child1_id = created_meta["session_id"].as_str().unwrap().to_string();
+    let spawn_msg_id = created_meta["message_id"].as_str().unwrap().to_string();
+    assert_eq!(created_meta.as_object().unwrap().len(), 2);
+    assert!(created.text.starts_with(&format!(
+        "Created session \"worker-1\" (id {child1_id}) with agent {WORKER}"
+    )));
+    let child1 = hub.session(&child1_id).unwrap();
+    wait_idle(&child1).await;
+    let child1_msgs = messages(&child1);
+    assert_eq!(child1_msgs[0].id, spawn_msg_id);
+    assert!(matches!(child1_msgs[0].source, MessageSource::Spawn { .. }));
+
+    // read_session (live branch): meta has session_id.
+    let read_live =
+        ref_server::peers::run(&hub, &boss, "read_session", &json!({"session": "worker-1"})).await;
+    assert!(!read_live.is_error, "{}", read_live.text);
+    assert_eq!(read_live.meta, Some(json!({"session_id": child1_id})));
+    assert!(read_live.text.starts_with("Session \"worker-1\":"));
+
+    // resume_session (already-live branch, without prompt): meta has session_id only.
+    let res_live_no_prompt = ref_server::peers::run(
+        &hub,
+        &boss,
+        "resume_session",
+        &json!({"session": "worker-1", "prompt": "   "}),
+    )
+    .await;
+    assert!(!res_live_no_prompt.is_error, "{}", res_live_no_prompt.text);
+    assert_eq!(
+        res_live_no_prompt.meta,
+        Some(json!({"session_id": child1_id}))
+    );
+    assert!(res_live_no_prompt.text.contains("is already live"));
+
+    // resume_session (already-live branch, with prompt): meta has session_id and message_id.
+    let res_live_prompt = ref_server::peers::run(
+        &hub,
+        &boss,
+        "resume_session",
+        &json!({"session": "worker-1", "prompt": "live follow up"}),
+    )
+    .await;
+    assert!(!res_live_prompt.is_error, "{}", res_live_prompt.text);
+    let live_prompt_meta = res_live_prompt.meta.as_ref().expect("resume live meta");
+    assert_eq!(live_prompt_meta["session_id"], child1_id);
+    let live_prompt_msg_id = live_prompt_meta["message_id"].as_str().unwrap().to_string();
+    assert!(res_live_prompt.text.contains(&format!(
+        "Delivered prompt (message id {live_prompt_msg_id})."
+    )));
+    wait_idle(&child1).await;
+    assert!(
+        messages(&child1)
+            .iter()
+            .any(|m| m.id == live_prompt_msg_id && m.raw_text().contains("live follow up"))
+    );
+
+    // close_session: meta has session_id.
+    let closed1 = ref_server::peers::run(
+        &hub,
+        &boss,
+        "close_session",
+        &json!({"session": "worker-1"}),
+    )
+    .await;
+    assert!(!closed1.is_error, "{}", closed1.text);
+    assert_eq!(closed1.meta, Some(json!({"session_id": child1_id})));
+    assert_eq!(
+        closed1.text,
+        format!("Closed session \"worker-1\" ({child1_id}). It remains in history.")
+    );
+
+    // read_session (history branch): meta has session_id.
+    let read_hist =
+        ref_server::peers::run(&hub, &boss, "read_session", &json!({"session": "worker-1"})).await;
+    assert!(!read_hist.is_error, "{}", read_hist.text);
+    assert_eq!(read_hist.meta, Some(json!({"session_id": child1_id})));
+    assert!(read_hist.text.starts_with("Session \"worker-1\":"));
+
+    // resume_session (history branch, without prompt): meta has session_id only.
+    let res_hist_no_prompt = ref_server::peers::run(
+        &hub,
+        &boss,
+        "resume_session",
+        &json!({"session": "worker-1"}),
+    )
+    .await;
+    assert!(!res_hist_no_prompt.is_error, "{}", res_hist_no_prompt.text);
+    assert_eq!(
+        res_hist_no_prompt.meta,
+        Some(json!({"session_id": child1_id}))
+    );
+    assert!(
+        res_hist_no_prompt
+            .text
+            .starts_with(&format!("Resumed session \"worker-1\" (id {child1_id})"))
+    );
+
+    // resume_session (history branch, with prompt): meta has session_id and message_id.
+    let created2 = ref_server::peers::run(
+        &hub,
+        &boss,
+        "create_session",
+        &json!({"name": "worker-2", "agent": WORKER, "prompt": "task two", "must_report": false}),
+    )
+    .await;
+    assert!(!created2.is_error, "{}", created2.text);
+    let child2_id = created2.meta.as_ref().unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let child2 = hub.session(&child2_id).unwrap();
+    wait_idle(&child2).await;
+    let closed2 =
+        ref_server::peers::run(&hub, &boss, "close_session", &json!({"session": child2_id})).await;
+    assert!(!closed2.is_error, "{}", closed2.text);
+
+    let res_hist_prompt = ref_server::peers::run(
+        &hub,
+        &boss,
+        "resume_session",
+        &json!({"session": "worker-2", "prompt": "history follow up"}),
+    )
+    .await;
+    assert!(!res_hist_prompt.is_error, "{}", res_hist_prompt.text);
+    let hist_prompt_meta = res_hist_prompt.meta.as_ref().expect("resume history meta");
+    assert_eq!(hist_prompt_meta["session_id"], child2_id);
+    let hist_prompt_msg_id = hist_prompt_meta["message_id"].as_str().unwrap().to_string();
+    assert!(
+        res_hist_prompt
+            .text
+            .starts_with(&format!("Resumed session \"worker-2\" (id {child2_id})"))
+    );
+    assert!(res_hist_prompt.text.contains(&format!(
+        "Delivered prompt (message id {hist_prompt_msg_id})."
+    )));
+    let child2_live = hub.session(&child2_id).unwrap();
+    wait_idle(&child2_live).await;
+    assert!(
+        messages(&child2_live)
+            .iter()
+            .any(|m| m.id == hist_prompt_msg_id && m.raw_text().contains("history follow up"))
+    );
 }

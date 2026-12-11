@@ -31,7 +31,13 @@ ChatSession::ChatSession(Backend& backend, const refgui::workspace::BackendConfi
 	, m_composer(config, m_controller, refgui::composer::sharedPromptHistory(), nullptr, directory)
 	, m_directory(directory)
 {
-	connect(&m_controller, &refgui::session::SessionController::connectionChanged, this, &ChatSession::readyChanged);
+	connect(&m_controller, &refgui::session::SessionController::connectionChanged, this, [this] {
+		if(!m_controller.isConnected())
+		{
+			m_deferredJumpTarget.reset();
+		}
+		emit readyChanged();
+	});
 	connect(&m_controller, &refgui::session::SessionController::turnInProgressChanged, this, &ChatSession::busyChanged);
 	connect(&m_controller, &refgui::session::SessionController::activelyWorkingChanged, this, &ChatSession::activelyWorkingChanged);
 	connect(&m_controller, &refgui::session::SessionController::infoChanged, this, [this] {
@@ -72,7 +78,14 @@ ChatSession::ChatSession(Backend& backend, const refgui::workspace::BackendConfi
 	connect(&m_controller, &refgui::session::SessionController::aboutToTrimTail, this, &ChatSession::aboutToTrimTail);
 	connect(&m_controller, &refgui::session::SessionController::trimmedTail, this, &ChatSession::trimmedTail);
 	connect(&m_controller, &refgui::session::SessionController::messagesEvicted, this, &ChatSession::messagesEvicted);
-	connect(&m_controller, &refgui::session::SessionController::jumpScrollRequested, this, &ChatSession::jumpScrollRequested);
+	connect(&m_controller, &refgui::session::SessionController::jumpScrollRequested, this, [this](int seq) {
+		if(m_activeTargetJumpSerial.has_value())
+		{
+			m_pendingJumpSeq = seq;
+			emit pendingJumpSeqChanged();
+		}
+		emit jumpScrollRequested(seq);
+	});
 	m_permissionGuard.setSingleShot(true);
 	m_permissionGuard.setInterval(PermissionGuard);
 	connect(&m_permissionGuard, &QTimer::timeout, this, [this] {
@@ -101,6 +114,17 @@ QCoro::Task<refgui::client::Result<void>> ChatSession::attach(bool foreground)
 	}
 	clearPageErrors();
 	emit readyChanged();
+	if(result && m_controller.isAttached() && m_controller.hasSession())
+	{
+		if(auto deferred = std::exchange(m_deferredJumpTarget, std::nullopt))
+		{
+			runJumpToTarget(std::move(*deferred));
+		}
+	}
+	else if(!result)
+	{
+		m_deferredJumpTarget.reset();
+	}
 	co_return result;
 }
 
@@ -112,6 +136,9 @@ QCoro::Task<refgui::client::Result<QByteArray>> ChatSession::fetchImage(QString 
 QCoro::Task<refgui::client::Result<void>> ChatSession::detach()
 {
 	const QPointer<ChatSession> self(this); // the session can be gone when the answer arrives
+	m_deferredJumpTarget.reset();
+	m_activeTargetJumpSerial.reset();
+	clearPendingJumpSeq();
 	const auto result = co_await m_controller.detach();
 	if(!self)
 	{
@@ -326,12 +353,53 @@ void ChatSession::loadNewer()
 
 void ChatSession::jumpToMessage(int target1Based)
 {
+	m_deferredJumpTarget.reset();
 	runJumpToMessage(target1Based);
 }
 
 void ChatSession::jumpToLatest()
 {
+	m_deferredJumpTarget.reset();
 	runJumpToLatest();
+}
+
+void ChatSession::clearPendingJumpSeq(int seq)
+{
+	if(m_pendingJumpSeq == -2)
+	{
+		return;
+	}
+	if(seq == -2 || m_pendingJumpSeq == seq)
+	{
+		m_pendingJumpSeq = -2;
+		emit pendingJumpSeqChanged();
+	}
+}
+
+void ChatSession::jumpToTarget(const QVariantMap& target)
+{
+	refgui::session::MessageJumpTarget parsed;
+	if(target.contains(u"seq"_s))
+	{
+		const QVariant seqVar = target.value(u"seq"_s);
+		const int typeId = seqVar.metaType().id();
+		const bool numeric = typeId == QMetaType::Int || typeId == QMetaType::UInt || typeId == QMetaType::LongLong
+		                     || typeId == QMetaType::ULongLong || typeId == QMetaType::Double;
+		bool ok = false;
+		const int seq = seqVar.toInt(&ok);
+		if(numeric && ok && seq >= 0)
+		{
+			parsed.seq = seq;
+		}
+	}
+	parsed.messageId = target.value(u"messageId"_s).toString().trimmed();
+	parsed.toolMatchKind = target.value(u"toolMatchKind"_s).toString().trimmed();
+	parsed.toolMatchNeedle = target.value(u"toolMatchNeedle"_s).toString().trimmed();
+	if(!parsed.seq && parsed.messageId.isEmpty() && (parsed.toolMatchKind.isEmpty() || parsed.toolMatchNeedle.isEmpty()))
+	{
+		return;
+	}
+	runJumpToTarget(std::move(parsed));
 }
 
 QCoro::Task<> ChatSession::fetchOlder()
@@ -384,6 +452,8 @@ void ChatSession::endJump()
 
 QCoro::Task<> ChatSession::runJumpToMessage(int target1Based)
 {
+	m_activeTargetJumpSerial.reset();
+	clearPendingJumpSeq();
 	beginJump();
 	const QPointer<ChatSession> self(this);
 	const auto guard = qScopeGuard([self] {
@@ -399,8 +469,40 @@ QCoro::Task<> ChatSession::runJumpToMessage(int target1Based)
 	}
 }
 
+QCoro::Task<> ChatSession::runJumpToTarget(refgui::session::MessageJumpTarget target)
+{
+	if(!m_controller.isAttached() || !m_controller.hasSession())
+	{
+		m_deferredJumpTarget = std::move(target);
+		co_return;
+	}
+	m_deferredJumpTarget.reset();
+	clearPendingJumpSeq();
+	beginJump();
+	const quint64 targetSerial = ++m_targetJumpSerial;
+	m_activeTargetJumpSerial = targetSerial;
+	const QPointer<ChatSession> self(this);
+	const auto guard = qScopeGuard([self, targetSerial] {
+		if(self)
+		{
+			if(self->m_activeTargetJumpSerial == targetSerial)
+			{
+				self->m_activeTargetJumpSerial.reset();
+			}
+			self->endJump();
+		}
+	});
+	setFailure({});
+	if(co_await awaitAndReport(m_controller.locateAndJump(std::move(target))))
+	{
+		clearPageErrors();
+	}
+}
+
 QCoro::Task<> ChatSession::runJumpToLatest()
 {
+	m_activeTargetJumpSerial.reset();
+	clearPendingJumpSeq();
 	beginJump();
 	const QPointer<ChatSession> self(this);
 	const auto guard = qScopeGuard([self] {

@@ -9,6 +9,7 @@ import {
   parseSourceListing,
   parseTodos,
   peerName,
+  peerTarget,
   tailLines,
   toolDetail,
   toolIcon,
@@ -79,7 +80,96 @@ describe('toolIcon and peerName', () => {
   it('names the session a cross-session tool talks to', () => {
     expect(peerName('send_message', { to: 'a' })).toBe('a')
     expect(peerName('read_session', { session: 'b' })).toBe('b')
+    expect(peerName('resume_session', { session: 'c' })).toBe('c')
+    expect(peerName('message_status', { session: 'd' })).toBe('d')
     expect(peerName('bash', { command: 'x' })).toBeUndefined()
+  })
+
+  it('maps resume_session icon and detail consistently', () => {
+    expect(toolIcon('resume_session')).toBe('chat-plus-16')
+    expect(toolDetail('resume_session', { session: 'worker-1' })).toBe('worker-1')
+  })
+
+  it('extracts peerTarget from meta and output fallbacks across cross-session tools', () => {
+    expect(
+      peerTarget(
+        'send_message',
+        { to: 'worker-1', message: 'hi' },
+        'Delivered to "worker-1" (ses_fallback). Message id msg_fallback.',
+        { session_id: 'ses_meta', message_id: 'msg_meta' },
+      ),
+    ).toEqual({ sessionQuery: 'worker-1', sessionId: 'ses_meta', messageId: 'msg_meta' })
+
+    expect(
+      peerTarget(
+        'create_session',
+        { name: 'helper', prompt: 'go' },
+        'Created session "helper" (id ses_child).',
+        null,
+      ),
+    ).toEqual({ sessionQuery: 'helper', sessionId: 'ses_child', fallbackFirstMessage: true })
+
+    expect(
+      peerTarget(
+        'create_session',
+        { name: 'helper', prompt: 'go' },
+        'Created session "helper" (id ses_child) with agent build in /repo. It runs in the background.',
+        { session_id: 'ses_child', message_id: 'msg_spawn' },
+      ),
+    ).toEqual({ sessionQuery: 'helper', sessionId: 'ses_child', messageId: 'msg_spawn' })
+
+    expect(
+      peerTarget('create_session', { name: 'helper', prompt: 'go' }, 'Error: unknown agent "bad".', null),
+    ).toEqual({})
+
+    expect(
+      peerTarget(
+        'resume_session',
+        { session: 'helper', prompt: 'go' },
+        'Resumed session "helper" (id ses_child) (agent build, cwd /repo). Delivered prompt (message id msg_res).',
+        null,
+      ),
+    ).toEqual({ sessionQuery: 'helper', sessionId: 'ses_child', messageId: 'msg_res' })
+
+    expect(
+      peerTarget(
+        'resume_session',
+        { session: 'helper', prompt: 'go' },
+        'Session "helper" (id ses_child) is already live (status: idle). Delivered prompt (message id msg_live).',
+        null,
+      ),
+    ).toEqual({ sessionQuery: 'helper', sessionId: 'ses_child', messageId: 'msg_live' })
+
+    expect(
+      peerTarget(
+        'read_session',
+        { session: 'helper' },
+        'Session "helper": messages 1–1 of 1 (page 1/1, newest first)\n\n#1 [12:00] user:\nhi',
+        { session_id: 'ses_child' },
+      ),
+    ).toEqual({ sessionQuery: 'helper', sessionId: 'ses_child' })
+
+    expect(
+      peerTarget(
+        'read_session',
+        { session: 'helper' },
+        'Session "helper": messages 1–1 of 1 (page 1/1, newest first)\n\n#1 [12:00] assistant:\n  → send_message(hi)\n    Delivered to "x" (ses_other). Message id msg_other.',
+        null,
+      ),
+    ).toEqual({ sessionQuery: 'helper' })
+
+    expect(
+      peerTarget(
+        'close_session',
+        { session: 'helper' },
+        'Closed session "helper" (ses_child). It remains in history. Message id msg_ignored.',
+        null,
+      ),
+    ).toEqual({ sessionQuery: 'helper', sessionId: 'ses_child' })
+
+    expect(
+      peerTarget('message_status', { message_id: 'msg_7' }, 'Message msg_7 to "helper": queued.', null),
+    ).toEqual({ sessionQuery: 'helper', messageId: 'msg_7' })
   })
 })
 

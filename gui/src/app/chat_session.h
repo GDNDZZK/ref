@@ -17,6 +17,7 @@
 #include <QStringList>
 #include <QTimer>
 #include <QVariantList>
+#include <QVariantMap>
 #include <QtQmlIntegration>
 
 #include <chrono>
@@ -70,6 +71,7 @@ class ChatSession : public QObject
 	Q_PROPERTY(bool loadingOlder READ isLoadingOlder NOTIFY loadingOlderChanged)
 	Q_PROPERTY(bool loadingNewer READ isLoadingNewer NOTIFY loadingNewerChanged)
 	Q_PROPERTY(bool jumping READ isJumping NOTIFY jumpingChanged)
+	Q_PROPERTY(int pendingJumpSeq READ pendingJumpSeq NOTIFY pendingJumpSeqChanged)
 	Q_PROPERTY(QString olderError READ olderError NOTIFY olderErrorChanged) // why the last older page did not load
 	Q_PROPERTY(QString newerError READ newerError NOTIFY newerErrorChanged) // why the last newer page did not load
 	Q_PROPERTY(int totalMessages READ totalMessages NOTIFY windowChanged)
@@ -146,6 +148,7 @@ public:
 	bool isLoadingOlder() const { return m_controller.isLoadingOlder(); }
 	bool isLoadingNewer() const { return m_controller.isLoadingNewer(); }
 	bool isJumping() const { return m_jumpInflight > 0; }
+	int pendingJumpSeq() const { return m_pendingJumpSeq; }
 	const QString& olderError() const { return m_olderError; }
 	const QString& newerError() const { return m_newerError; }
 	int totalMessages() const { return m_controller.totalMessages(); }
@@ -190,6 +193,8 @@ public:
 	Q_INVOKABLE void jumpToMessage(int target1Based);
 	// Jumps to the newest tail of the conversation.
 	Q_INVOKABLE void jumpToLatest();
+	Q_INVOKABLE void clearPendingJumpSeq(int seq = -2);
+	void jumpToTarget(const QVariantMap& target);
 	// Puts the text of a message on the clipboard.
 	Q_INVOKABLE void copyMessage(const QString& messageId);
 	// For the commands copy, thinking and details.
@@ -231,6 +236,7 @@ signals:
 	void trimmedTail();
 	void messagesEvicted(const QStringList& messageIds);
 	void jumpScrollRequested(int seq);
+	void pendingJumpSeqChanged();
 
 private:
 	// How long a request or question is shown before the keys answer it: the user may still be typing.
@@ -247,6 +253,7 @@ private:
 	QCoro::Task<> fetchOlder();
 	QCoro::Task<> fetchNewer();
 	QCoro::Task<> runJumpToMessage(int target1Based);
+	QCoro::Task<> runJumpToTarget(refgui::session::MessageJumpTarget target);
 	QCoro::Task<> runJumpToLatest();
 	QCoro::Task<> sendUndo(std::optional<QString> messageId);
 	QCoro::Task<> sendPermission(QString callId, bool allow, bool always);
@@ -280,4 +287,8 @@ private:
 	QTimer m_permissionGuard;
 	bool m_guardPassed = false;
 	int m_jumpInflight = 0;
+	int m_pendingJumpSeq = -2;
+	std::optional<refgui::session::MessageJumpTarget> m_deferredJumpTarget;
+	quint64 m_targetJumpSerial = 0;
+	std::optional<quint64> m_activeTargetJumpSerial;
 };

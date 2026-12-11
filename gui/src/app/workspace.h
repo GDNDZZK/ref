@@ -62,6 +62,7 @@ class Workspace : public QObject
 	Q_PROPERTY(refgui::workspace::SessionListModel* history READ history CONSTANT)
 	// Live and persisted sessions in one list with a filter of its own, for the session picker.
 	Q_PROPERTY(refgui::workspace::SessionListModel* sessionChoices READ sessionChoices CONSTANT)
+	Q_PROPERTY(QVariantMap knownSessions READ knownSessions NOTIFY knownSessionsChanged)
 	Q_PROPERTY(bool historyLoaded READ historyLoaded NOTIFY historyLoadedChanged)
 	Q_PROPERTY(QString historyCreatorFilter READ historyCreatorFilter NOTIFY historyFilterChanged)
 	Q_PROPERTY(QString historyCreatorId READ historyCreatorId NOTIFY historyFilterChanged)
@@ -141,6 +142,7 @@ public:
 	refgui::workspace::SessionListModel* sessions() { return &m_directory.live(); }
 	refgui::workspace::SessionListModel* history() { return &m_directory.history(); }
 	refgui::workspace::SessionListModel* sessionChoices() { return &m_directory.choices(); }
+	QVariantMap knownSessions() const;
 	bool historyLoaded() const { return m_directory.historyLoaded(); }
 	const QString& historyCreatorFilter() const { return m_historyCreatorFilter; }
 	const QString& historyCreatorId() const { return m_historyCreatorId; }
@@ -178,7 +180,7 @@ public:
 	Q_INVOKABLE ChatSession* session(const QString& sessionId);
 
 	// Opens a session (live or from history) and makes it current. In split view it also gets the focus.
-	Q_INVOKABLE void openSession(const QString& sessionId);
+	Q_INVOKABLE void openSession(const QString& sessionId, const QVariantMap& target = {});
 	// A new session in `cwd` (the window's directory when empty), made current.
 	Q_INVOKABLE void newSession(const QString& cwd = {}, const QJSValue& cb = {});
 	// Moves the open session to the background without closing it.
@@ -252,6 +254,7 @@ signals:
 	void windowActiveChanged();
 	void mcpServersChanged();
 	void historyLoadedChanged();
+	void knownSessionsChanged();
 	void historyFilterChanged();
 	void historySearchChanged();
 	void splitViewChanged();
@@ -336,8 +339,9 @@ private:
 
 	// Split view and backend switching.
 	QCoro::Task<> enterSplit();
-	QCoro::Task<> leaveSplit(bool adoptZoomed = true, QString openId = {});
+	QCoro::Task<> leaveSplit(bool adoptZoomed = true, QString openId = {}, QVariantMap target = {});
 	QCoro::Task<> attachTile(ChatSession* tile);
+	static bool hasJumpTarget(const QVariantMap& target);
 	QCoro::Task<> zoomTask(QString sessionId);
 	QCoro::Task<> unzoomTask();
 	void syncTiles();

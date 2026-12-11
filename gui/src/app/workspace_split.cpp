@@ -54,7 +54,7 @@ QCoro::Task<> Workspace::enterSplit()
 }
 
 // The current session (or the zoomed tile, or `openId`) comes back to the foreground; the others are let go.
-QCoro::Task<> Workspace::leaveSplit(bool adoptZoomed, QString openId)
+QCoro::Task<> Workspace::leaveSplit(bool adoptZoomed, QString openId, QVariantMap target)
 {
 	ChatSession* handedOver = adoptZoomed && openId.isEmpty() && !m_zoomed.isEmpty() && !m_leaving.contains(m_zoomed)
 	                              ? session(m_zoomed)
@@ -84,10 +84,11 @@ QCoro::Task<> Workspace::leaveSplit(bool adoptZoomed, QString openId)
 	emit visibleSessionIdsChanged();
 	updateCommandContext();
 
+	bool openOk = true;
 	if(!openId.isEmpty() && openId != currentId())
 	{
 		const Result<void> shown = co_await show(openId);
-		toastFailure(shown);
+		openOk = !toastFailure(shown);
 	}
 	if(m_split)
 	{
@@ -96,11 +97,18 @@ QCoro::Task<> Workspace::leaveSplit(bool adoptZoomed, QString openId)
 	if(m_current != nullptr && !m_current->isForeground())
 	{
 		const Result<void> resumed = co_await m_current->attach(true);
-		toastFailure(resumed);
+		if(toastFailure(resumed) && m_current != nullptr && m_current->sessionId() == openId)
+		{
+			openOk = false;
+		}
 	}
 	if(m_split)
 	{
 		co_return;
+	}
+	if(openOk && !openId.isEmpty() && hasJumpTarget(target) && m_current != nullptr && m_current->sessionId() == openId)
+	{
+		m_current->jumpToTarget(target);
 	}
 	const Result<void> watching = co_await m_directory.setWatchAll(false);
 	toastFailure(watching);

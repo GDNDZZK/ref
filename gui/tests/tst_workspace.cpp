@@ -49,6 +49,7 @@ public:
 	{
 		m_sessions.insert(id, sessionInfoJson(id, {.title = u"Title "_s + id, .cwd = cwd, .createdAt = created, .live = false, .parent = parent}));
 	}
+	void setName(const QString& id, const QString& name) { m_sessions[id][u"name"_s] = name; }
 	void setState(const QString& id, const QString& state)
 	{
 		m_sessions[id][u"status"_s] = QJsonObject{{u"state"_s, state}};
@@ -906,6 +907,7 @@ private slots:
 	void pinningSortsSessionsRefreshesHistoryAndClampsLiveReorder();
 	void splitViewThrottlesTileAttachesAndSkipsNoOpVisibleBroadcasts();
 	void restoreStashedSessionAtPreservesOrderAcrossBroadcastsRollsBackAndClampsPins();
+	void knownSessionsResolvesUniqueNamesAndPrefersLive();
 };
 
 void TestWorkspace::opensTheSessionFromTheCommandLine()
@@ -2673,6 +2675,43 @@ void TestWorkspace::restoreStashedSessionAtPreservesOrderAcrossBroadcastsRollsBa
 	QTRY_COMPARE(liveIds(), (QStringList{u"ses_p1"_s, u"ses_p2"_s, u"ses_a"_s, u"ses_e"_s, u"ses_d"_s, u"ses_b"_s, u"ses_c"_s}));
 	QTest::qWait(QuietMs);
 	QCOMPARE(liveIds(), (QStringList{u"ses_p1"_s, u"ses_p2"_s, u"ses_a"_s, u"ses_e"_s, u"ses_d"_s, u"ses_b"_s, u"ses_c"_s}));
+}
+
+void TestWorkspace::knownSessionsResolvesUniqueNamesAndPrefersLive()
+{
+	Fixture f(refgui::proto::ProtocolVersion, true, {}, [](StubServer& stub) {
+		stub.setName(u"ses_a"_s, u"shared"_s);
+		stub.setName(u"ses_b"_s, u"beta"_s);
+		stub.addHistory(u"ses_h1"_s, 3);
+		stub.setName(u"ses_h1"_s, u"shared"_s); // same name as live ses_a: live must win
+		stub.addHistory(u"ses_h2"_s, 4);
+		stub.setName(u"ses_h2"_s, u"hist_only"_s);
+		stub.addHistory(u"ses_h3"_s, 5);
+		stub.setName(u"ses_h3"_s, u"dup_hist"_s);
+		stub.addHistory(u"ses_h4"_s, 6);
+		stub.setName(u"ses_h4"_s, u"dup_hist"_s);
+		stub.add(u"ses_c"_s, 7);
+		stub.setName(u"ses_c"_s, u"dup_live"_s);
+		stub.add(u"ses_d"_s, 8);
+		stub.setName(u"ses_d"_s, u"dup_live"_s);
+	});
+	QTRY_COMPARE(f.workspace->historyLoaded(), true);
+	QTRY_VERIFY([&] {
+		const QVariantMap known = f.workspace->knownSessions();
+		const QVariantMap ids = known.value(u"ids"_s).toMap();
+		return ids.contains(u"ses_a"_s) && ids.contains(u"ses_h4"_s) && ids.contains(u"ses_d"_s);
+	}());
+	const QVariantMap known = f.workspace->knownSessions();
+	const QVariantMap ids = known.value(u"ids"_s).toMap();
+	const QVariantMap names = known.value(u"names"_s).toMap();
+	QVERIFY(ids.value(u"ses_a"_s).toBool());
+	QVERIFY(ids.value(u"ses_h1"_s).toBool());
+	QVERIFY(ids.value(u"ses_h2"_s).toBool());
+	QCOMPARE(names.value(u"shared"_s).toString(), u"ses_a"_s); // live ses_a takes priority over persisted ses_h1
+	QCOMPARE(names.value(u"beta"_s).toString(), u"ses_b"_s);
+	QCOMPARE(names.value(u"hist_only"_s).toString(), u"ses_h2"_s);
+	QVERIFY(!names.contains(u"dup_hist"_s)); // ambiguous persisted name omitted
+	QVERIFY(!names.contains(u"dup_live"_s)); // ambiguous live name omitted
 }
 QTEST_MAIN(TestWorkspace)
 #include "tst_workspace.moc"

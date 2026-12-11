@@ -153,7 +153,7 @@ std::optional<QString> toolDetail(const QString& toolName, const QVariantMap& in
 		return recipientDetail(input);
 	if(toolName == u"create_session"_s)
 		return createSessionDetail(input);
-	if(toolName == u"read_session"_s || toolName == u"close_session"_s || toolName == u"context_window"_s)
+	if(toolName == u"read_session"_s || toolName == u"close_session"_s || toolName == u"resume_session"_s || toolName == u"context_window"_s)
 		return optionalText(input, u"session"_s);
 	if(toolName == u"todo"_s)
 		return todoDetail(input);
@@ -340,6 +340,7 @@ QString iconName(const QString& toolName)
 		{u"webfetch"_s, u"globe"_s},
 		{u"todo"_s, u"todo"_s},
 		{u"create_session"_s, u"chat-plus"_s},
+		{u"resume_session"_s, u"chat-plus"_s},
 		{u"send_message"_s, u"chat-send"_s},
 		{u"message_status"_s, u"chat-send"_s},
 		{u"list_sessions"_s, u"chat-list"_s},

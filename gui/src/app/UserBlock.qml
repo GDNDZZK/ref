@@ -19,6 +19,7 @@ Block {
 	required property string source
 	required property string sender
 	required property string senderId
+	required property string peerMessageId
 	required property real time
 	required property bool expanded
 	required property var richBlocks
@@ -26,7 +27,8 @@ Block {
 	readonly property bool isCompaction: source === MessageSource.compaction
 	readonly property bool isShell: source === MessageSource.shell
 	readonly property bool isSessionMessage: source === MessageSource.peer || source === MessageSource.spawn
-	readonly property bool hasSessionLink: isSessionMessage && senderId !== ""
+	readonly property string resolvedSenderId: isSessionMessage && block.chat ? block.chat.resolveSessionId(block.senderId) : ""
+	readonly property bool hasSessionLink: isSessionMessage && resolvedSenderId !== ""
 	readonly property bool hasMarker: source !== MessageSource.human && !isCompaction
 	readonly property int markerBarWidth: 3
 	readonly property int markerGap: 10
@@ -295,9 +297,9 @@ Block {
 					property bool tipWanted: false
 					anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
 					width: Math.min(senderIcon.width + senderLinkRow.spacing + senderTitle.implicitWidth, Math.max(0, sessionHeader.width - sessionChevron.implicitWidth - 8))
-					Accessible.role: Accessible.Button
+					Accessible.role: block.hasSessionLink ? Accessible.Button : Accessible.StaticText
 					Accessible.name: block.marker.title
-					Accessible.description: block.senderId !== "" ? qsTr("Jump to source session") : ""
+					Accessible.description: block.hasSessionLink ? qsTr("Jump to source session") : ""
 
 					Row {
 						id: senderLinkRow
@@ -337,8 +339,12 @@ Block {
 					TapHandler {
 						enabled: block.hasSessionLink
 						onTapped: {
-							if (block.chat && block.senderId !== "")
-								block.chat.sessionRequested(block.senderId)
+							if (block.chat && block.resolvedSenderId !== "") {
+								const target = block.source === MessageSource.peer
+									? ({ toolMatchKind: "peer_msg", toolMatchNeedle: block.peerMessageId })
+									: ({ toolMatchKind: "spawn_child", toolMatchNeedle: block.chat.sessionId })
+								block.chat.sessionRequested(block.resolvedSenderId, target)
+							}
 						}
 					}
 					Loader {

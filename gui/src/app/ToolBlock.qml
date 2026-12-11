@@ -29,6 +29,7 @@ Block {
 	required property var warnings
 	required property var permissionPreview
 	required property var images
+	required property var richBlocks
 
 	readonly property var inputObject: ToolInfo.parse(inputJson)
 	readonly property string detail: ToolInfo.detail(toolName, inputObject)

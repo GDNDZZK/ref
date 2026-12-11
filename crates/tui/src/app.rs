@@ -7,14 +7,16 @@ use ratatui::layout::Rect;
 use ratatui::style::Color;
 use ref_client::BackendTarget;
 use ref_proto::{
-    ImageData, Message, ModelRef, Request, ServerConfigInfo, ServerFrame, SessionEvent,
+    ImageData, Message, ModelRef, Part, Request, Role, ServerConfigInfo, ServerFrame, SessionEvent,
     SessionInfo, SessionSnapshot, SessionStatus, StashGroup,
 };
 use serde_json::Value;
 
 use crate::net::{Client, NetEvent};
 use crate::prefs::{BackendSource, TuiPrefs};
-use crate::state::{DEFAULT_MESSAGE_WINDOW_SIZE, Queued, RANGE_DEBOUNCE, SessionView};
+use crate::state::{
+    DEFAULT_MESSAGE_WINDOW_SIZE, JumpProbeState, Queued, RANGE_DEBOUNCE, SessionView,
+};
 use crate::text;
 pub use crate::ui::autocomplete::{AcKind, Autocomplete};
 use crate::ui::autocomplete::{
@@ -32,6 +34,7 @@ use crate::ui::question::QuestionView;
 use crate::ui::stash::{StashCommand, StashDialog};
 use crate::ui::theme;
 use crate::ui::toast::Toasts;
+use crate::ui::{JumpTarget, ToolMatchKind};
 use crate::util::{cmd, placeholder_info};
 
 /// What to do at first connect.
@@ -87,6 +90,7 @@ pub enum RangeKind {
         follow: bool,
         retried: bool,
     },
+    JumpProbe,
 }
 
 #[derive(Debug)]
@@ -1294,6 +1298,8 @@ impl App {
                         v.closed = true;
                         v.info.live = false;
                         v.info.status = SessionStatus::Idle;
+                        v.pending_jump_target = None;
+                        v.jump_probe = None;
                     }
                     if empty {
                         self.views.remove(&sid);
@@ -1305,6 +1311,10 @@ impl App {
                         ));
                     }
                 } else if fg {
+                    if let Some(v) = self.views.get_mut(&sid) {
+                        v.pending_jump_target = None;
+                        v.jump_probe = None;
+                    }
                     self.toasts.error(format!("Cannot open session: {err}"));
                 } else {
                     self.views.remove(&sid);
@@ -1321,6 +1331,7 @@ impl App {
                 {
                     v.range_pending = None;
                     v.range_halted = true;
+                    v.jump_probe = None;
                 }
             }
             Pending::Prompt { sid, text, key, .. } => {
@@ -1485,11 +1496,18 @@ impl App {
                 // Keep an existing view's flag: it may have changed while the request was in flight
                 // (e.g. a background tile was zoomed while its attach was in flight).
                 let window_size = self.message_window_size;
+                let needs_history = snapshot_has_cross_session_links(&snap);
                 let v = self.views.entry(sid.clone()).or_insert_with(|| {
                     SessionView::new(snap.info.clone(), fg).with_message_window_size(window_size)
                 });
                 v.set_message_window_size(window_size);
                 v.load_snapshot(snap);
+                if needs_history {
+                    self.ensure_history_loaded();
+                }
+                if fg || self.current.as_deref() == Some(sid.as_str()) {
+                    self.resolve_pending_jump_target(&sid);
+                }
             }
             Pending::HistoryDialog {
                 creator,
@@ -1712,9 +1730,11 @@ impl App {
                 sid,
                 generation,
                 start_seq,
+                end_seq,
                 kind,
-                ..
-            } => self.on_messages_range_response(&sid, generation, start_seq, kind, &result),
+            } => {
+                self.on_messages_range_response(&sid, generation, start_seq, end_seq, kind, &result)
+            }
             Pending::Unqueue { sid, key } => self.on_unqueue_response(&sid, key, &result),
             Pending::Mcp => {
                 self.mcp_inflight = false;
@@ -1965,6 +1985,7 @@ impl App {
         sid: &str,
         generation: u64,
         requested_start: usize,
+        requested_end: usize,
         kind: RangeKind,
         result: &Value,
     ) {
@@ -1986,6 +2007,7 @@ impl App {
                     .filter(|v| v.history_gen == generation)
                 {
                     v.range_pending = None;
+                    v.jump_probe = None;
                 }
                 self.toasts.error(format!("Malformed history page: {e}"));
                 return;
@@ -2002,6 +2024,9 @@ impl App {
             v.range_halted = false;
             (v.total_messages, v.page_size() as u64)
         };
+        if msgs.iter().any(message_has_cross_session_links) {
+            self.ensure_history_loaded();
+        }
         match kind {
             RangeKind::Prepend => {
                 if let Some(v) = self.views.get_mut(sid) {
@@ -2062,6 +2087,65 @@ impl App {
                         v.pending_jump_seq = Some(seq);
                         v.chat.follow = false;
                     }
+                }
+            }
+            RangeKind::JumpProbe => {
+                let matched_seq = self
+                    .views
+                    .get(sid)
+                    .and_then(|v| v.jump_probe.as_ref())
+                    .and_then(|probe| match &probe.target {
+                        JumpTarget::MessageId(id) => msgs
+                            .iter()
+                            .position(|m| m.id == *id)
+                            .map(|i| actual_start as u64 + i as u64),
+                        JumpTarget::ToolMatch { kind, needle } => {
+                            find_matching_tool_seq(actual_start as u64, &msgs, *kind, needle)
+                        }
+                        JumpTarget::Seq(_) => None,
+                    });
+                if let Some(seq) = matched_seq {
+                    if let Some(v) = self.views.get_mut(sid) {
+                        v.jump_probe = None;
+                        v.replace_range(msgs, actual_start as u64);
+                    }
+                    self.jump_to_message(sid, seq + 1);
+                    return;
+                }
+                let has_more = if let Some(v) = self.views.get_mut(sid)
+                    && let Some(probe) = v.jump_probe.as_mut()
+                {
+                    if let Some(cands) = &mut probe.candidates {
+                        let got_start = actual_start as u64;
+                        let got_end = got_start + msgs.len() as u64;
+                        let req_start = requested_start as u64;
+                        let req_end = requested_end as u64;
+                        if msgs.is_empty() {
+                            cands.retain(|&c| c < req_start || c >= req_end);
+                        } else {
+                            let top = cands.first().copied();
+                            cands.retain(|&c| c < got_start || c >= got_end);
+                            if let Some(t) = top
+                                && cands.first() == Some(&t)
+                            {
+                                if req_start == t && req_end == t + 1 {
+                                    cands.remove(0);
+                                } else {
+                                    probe.force_single = Some(t);
+                                }
+                            }
+                        }
+                        !cands.is_empty() && probe.probes_sent < MAX_JUMP_PROBES
+                    } else {
+                        probe.next_end > 0 && probe.probes_sent < MAX_JUMP_PROBES
+                    }
+                } else {
+                    false
+                };
+                if has_more {
+                    self.send_next_jump_probe(sid);
+                } else if let Some(v) = self.views.get_mut(sid) {
+                    v.jump_probe = None;
                 }
             }
         }
@@ -2182,6 +2266,7 @@ impl App {
                 TOAST_ERROR_MAX_CHARS,
             ));
         }
+        let needs_history = event_has_cross_session_links(&ev);
         v.apply(ev);
         if closed {
             if self.watch.scrub_tile.as_deref() == Some(sid.as_str()) {
@@ -2196,6 +2281,8 @@ impl App {
             } else if !self.views.get(&sid).is_some_and(|v| v.foreground) {
                 self.views.remove(&sid);
             }
+        } else if needs_history {
+            self.ensure_history_loaded();
         }
     }
 
@@ -4830,6 +4917,7 @@ impl App {
             },
         }
         let Some(plan) = self.views.get_mut(sid).and_then(|v| {
+            v.jump_probe = None;
             if v.total_messages == 0 {
                 return None;
             }
@@ -5301,6 +5389,190 @@ impl App {
             self.attach_fg(sid);
         } else if self.mode == Mode::Watch {
             self.resume_current();
+        }
+    }
+
+    pub(crate) fn switch_to_session_target(&mut self, sid: &str, target: Option<JumpTarget>) {
+        self.switch_to_session(sid);
+        let Some(target) = target else {
+            if let Some(v) = self.views.get_mut(sid) {
+                v.pending_jump_target = None;
+                v.jump_probe = None;
+            }
+            return;
+        };
+        let ready = {
+            let Some(v) = self.views.get_mut(sid) else {
+                return;
+            };
+            v.pending_jump_target = Some(target);
+            v.jump_probe = None;
+            v.loaded && !self.attaching.contains(sid)
+        };
+        if ready {
+            self.resolve_pending_jump_target(sid);
+        }
+    }
+
+    fn resolve_pending_jump_target(&mut self, sid: &str) {
+        enum Action {
+            Done,
+            Jump(u64),
+            StartProbe(JumpProbeState),
+        }
+        let Some(action) = self.views.get_mut(sid).and_then(|v| {
+            let target = v.pending_jump_target.take()?;
+            v.jump_probe = None;
+            match &target {
+                JumpTarget::Seq(seq) => Some(Action::Jump(seq + 1)),
+                JumpTarget::MessageId(id) => {
+                    if id.is_empty() {
+                        return Some(Action::Done);
+                    }
+                    if let Some(local) = v.find(id) {
+                        let seq = v.loaded_start + local as u64;
+                        return Some(Action::Jump(seq + 1));
+                    }
+                    if let Some(seq) = v.older_meta.iter().find(|m| m.id == *id).map(|m| m.seq) {
+                        return Some(Action::Jump(seq + 1));
+                    }
+                    if v.older_meta.is_empty() && v.loaded_start > 0 {
+                        return Some(Action::StartProbe(JumpProbeState {
+                            target,
+                            candidates: None,
+                            next_end: v.loaded_start,
+                            probes_sent: 0,
+                            force_single: None,
+                        }));
+                    }
+                    Some(Action::Done)
+                }
+                JumpTarget::ToolMatch { kind, needle } => {
+                    if needle.is_empty() {
+                        return Some(Action::Done);
+                    }
+                    if let Some(seq) =
+                        find_matching_tool_seq(v.loaded_start, &v.messages, *kind, needle)
+                    {
+                        return Some(Action::Jump(seq + 1));
+                    }
+                    if v.loaded_start == 0 {
+                        return Some(Action::Done);
+                    }
+                    if !v.older_meta.is_empty() {
+                        let mut cands: Vec<u64> = v
+                            .older_meta
+                            .iter()
+                            .filter(|m| {
+                                m.seq < v.loaded_start
+                                    && m.role == Role::Assistant
+                                    && m.parts.iter().any(|p| {
+                                        p.kind == ref_proto::PART_KIND_TOOL
+                                            && tool_matches_kind(p.tool.as_deref(), *kind)
+                                    })
+                            })
+                            .map(|m| m.seq)
+                            .collect();
+                        cands.sort_unstable_by(|a, b| b.cmp(a));
+                        cands.dedup();
+                        if cands.is_empty() {
+                            return Some(Action::Done);
+                        }
+                        return Some(Action::StartProbe(JumpProbeState {
+                            target,
+                            candidates: Some(cands),
+                            next_end: v.loaded_start,
+                            probes_sent: 0,
+                            force_single: None,
+                        }));
+                    }
+                    Some(Action::StartProbe(JumpProbeState {
+                        target,
+                        candidates: None,
+                        next_end: v.loaded_start,
+                        probes_sent: 0,
+                        force_single: None,
+                    }))
+                }
+            }
+        }) else {
+            return;
+        };
+        match action {
+            Action::Done => {}
+            Action::Jump(target_1based) => self.jump_to_message(sid, target_1based),
+            Action::StartProbe(probe) => {
+                if let Some(v) = self.views.get_mut(sid) {
+                    v.jump_probe = Some(probe);
+                }
+                self.send_next_jump_probe(sid);
+            }
+        }
+    }
+
+    fn send_next_jump_probe(&mut self, sid: &str) {
+        let Some((generation, start, end, limit)) = self.views.get_mut(sid).and_then(|v| {
+            let page = (v.page_size() as u64).max(1);
+            let (start, end) = {
+                let probe = v.jump_probe.as_mut()?;
+                if probe.probes_sent >= MAX_JUMP_PROBES {
+                    v.jump_probe = None;
+                    return None;
+                }
+                let (start, end) = if let Some(cands) = &probe.candidates {
+                    let Some(&cand) = cands.first() else {
+                        v.jump_probe = None;
+                        return None;
+                    };
+                    if probe.force_single == Some(cand) {
+                        (cand, cand + 1)
+                    } else {
+                        let end = cand + 1;
+                        let start = end.saturating_sub(page);
+                        (start, end)
+                    }
+                } else {
+                    if probe.next_end == 0 {
+                        v.jump_probe = None;
+                        return None;
+                    }
+                    let end = probe.next_end;
+                    let start = end.saturating_sub(page);
+                    probe.next_end = start;
+                    (start, end)
+                };
+                probe.probes_sent += 1;
+                probe.force_single = None;
+                (start, end)
+            };
+            v.range_due = None;
+            if v.range_pending.is_some() {
+                v.history_gen += 1;
+                v.range_pending = None;
+            }
+            Some((v.history_gen, start, end, page as u32))
+        }) else {
+            return;
+        };
+        if self.req(
+            Request::Messages {
+                session_id: sid.to_string(),
+                before: None,
+                start_seq: Some(start),
+                end_seq: Some(end),
+                limit: Some(limit),
+            },
+            Pending::MessagesRange {
+                sid: sid.to_string(),
+                generation,
+                start_seq: start as usize,
+                end_seq: end as usize,
+                kind: RangeKind::JumpProbe,
+            },
+        ) && let Some(v) = self.views.get_mut(sid)
+            && v.history_gen == generation
+        {
+            v.range_pending = Some((generation, start as usize, end as usize));
         }
     }
 
@@ -7339,4 +7611,104 @@ fn is_tilde_or_rooted_path(p: &str) -> bool {
         || p.starts_with("~/")
         || p.starts_with("~\\")
         || has_drive_root_prefix(p)
+}
+
+const MAX_JUMP_PROBES: u8 = 8;
+
+fn tool_matches_kind(tool_name: Option<&str>, kind: ToolMatchKind) -> bool {
+    match kind {
+        ToolMatchKind::PeerMessage => matches!(tool_name, Some("send_message" | "resume_session")),
+        ToolMatchKind::SpawnChild => matches!(tool_name, Some("create_session")),
+    }
+}
+
+fn find_matching_tool_seq(
+    loaded_start: u64,
+    messages: &[Message],
+    kind: ToolMatchKind,
+    needle: &str,
+) -> Option<u64> {
+    if needle.is_empty() {
+        return None;
+    }
+    for (i, m) in messages.iter().enumerate().rev() {
+        if m.role != Role::Assistant {
+            continue;
+        }
+        for p in &m.parts {
+            let Part::Tool {
+                name, output, meta, ..
+            } = p
+            else {
+                continue;
+            };
+            if !tool_matches_kind(Some(name.as_str()), kind) {
+                continue;
+            }
+            let meta_key = match kind {
+                ToolMatchKind::PeerMessage => "message_id",
+                ToolMatchKind::SpawnChild => "session_id",
+            };
+            let meta_match = meta
+                .as_ref()
+                .and_then(|x| x.get(meta_key))
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.trim() == needle);
+            let out_match = output.as_deref().is_some_and(|o| o.contains(needle));
+            if meta_match || out_match {
+                return Some(loaded_start + i as u64);
+            }
+        }
+    }
+    None
+}
+
+fn part_is_cross_session_tool(part: &Part) -> bool {
+    matches!(
+        part,
+        Part::Tool { name, .. } if crate::ui::message::is_cross_session_tool(name)
+    )
+}
+
+fn message_has_cross_session_links(m: &Message) -> bool {
+    matches!(
+        m.source,
+        ref_proto::MessageSource::Peer { .. } | ref_proto::MessageSource::Spawn { .. }
+    ) || m.parts.iter().any(part_is_cross_session_tool)
+}
+
+fn layout_meta_has_cross_session_links(meta: &ref_proto::MessageLayoutMeta) -> bool {
+    matches!(
+        meta.source_kind.as_str(),
+        ref_proto::SOURCE_KIND_PEER | ref_proto::SOURCE_KIND_SPAWN
+    ) || meta.parts.iter().any(|p| {
+        p.kind == ref_proto::PART_KIND_TOOL
+            && p.tool
+                .as_deref()
+                .is_some_and(crate::ui::message::is_cross_session_tool)
+    })
+}
+
+fn snapshot_has_cross_session_links(snap: &SessionSnapshot) -> bool {
+    snap.messages.iter().any(message_has_cross_session_links)
+        || snap
+            .layout_metas
+            .iter()
+            .any(layout_meta_has_cross_session_links)
+}
+
+fn event_has_cross_session_links(ev: &SessionEvent) -> bool {
+    match ev {
+        SessionEvent::Message { message } => message_has_cross_session_links(message),
+        SessionEvent::Part { part, .. } => part_is_cross_session_tool(part),
+        SessionEvent::Reset {
+            messages,
+            layout_metas,
+            ..
+        } => {
+            messages.iter().any(message_has_cross_session_links)
+                || layout_metas.iter().any(layout_meta_has_cross_session_links)
+        }
+        _ => false,
+    }
 }

@@ -7,6 +7,7 @@ import { chatSessionKey } from '../composables/chatSessionContext.ts'
 import { createAppI18n } from '../i18n/index.ts'
 import { preloadMathEngine } from '../markdown/math.ts'
 import type { UserBlock as UserBlockModel } from '../model/blocks.ts'
+import { info } from '../model/testMessages.ts'
 import { useNoticesStore } from '../stores/notices.ts'
 import { useWorkspaceStore } from '../stores/workspace.ts'
 import UserBlock from './UserBlock.vue'
@@ -22,6 +23,7 @@ function makeBlock(overrides: Partial<UserBlockModel> = {}): UserBlockModel {
     source: 'human',
     senderId: undefined,
     senderName: undefined,
+    peerMessageId: undefined,
     opensTurn: false,
     images: [],
     ...overrides,
@@ -156,6 +158,8 @@ describe('UserBlock', () => {
         text: rawText,
       }),
     )
+    workspace.onFrame({ kind: 'sessions', sessions: [info({ id: 'ses_main', name: 'main' })] })
+    await wrapper.vm.$nextTick()
     const openSpy = vi.spyOn(workspace, 'openSession').mockResolvedValue(undefined)
 
     expect(wrapper.find('.session-header').text()).toContain('created by "main"')
@@ -173,6 +177,72 @@ describe('UserBlock', () => {
     expect(wrapper.text()).not.toContain('[Session created by')
     expect(wrapper.text()).not.toContain('[When you finish or get blocked')
     wrapper.unmount()
+  })
+
+  it('passes toolMatch target when jumping from peer or spawn messages and disables link for deleted senders', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const workspace = useWorkspaceStore(pinia)
+    workspace.onFrame({ kind: 'sessions', sessions: [info({ id: 'ses_peer', name: 'worker-1' })] })
+    workspace.history = [info({ id: 'ses_main', name: 'main', live: false })]
+    const openSpy = vi.spyOn(workspace, 'openSession').mockResolvedValue(undefined)
+
+    const peerWrapper = mount(UserBlock, {
+      props: {
+        block: makeBlock({
+          source: 'peer',
+          senderId: 'ses_peer',
+          senderName: 'worker-1',
+          peerMessageId: 'msg_peer_7',
+          text: 'reply',
+        }),
+        fresh: false,
+      },
+      global: { plugins: [pinia, createAppI18n(['en'])] },
+    })
+    await peerWrapper.get('button.sender-link').trigger('click')
+    expect(openSpy).toHaveBeenLastCalledWith('ses_peer', {
+      toolMatch: { kind: 'peer_msg', needle: 'msg_peer_7' },
+    })
+    peerWrapper.unmount()
+
+    const spawnWrapper = mount(UserBlock, {
+      props: {
+        block: makeBlock({
+          source: 'spawn',
+          senderId: 'ses_main',
+          senderName: 'main',
+          text: 'task',
+        }),
+        fresh: false,
+      },
+      global: {
+        plugins: [pinia, createAppI18n(['en'])],
+        provide: { [chatSessionKey as symbol]: { id: 'ses_child' } },
+      },
+    })
+    await spawnWrapper.get('button.sender-link').trigger('click')
+    expect(openSpy).toHaveBeenLastCalledWith('ses_main', {
+      toolMatch: { kind: 'spawn_child', needle: 'ses_child' },
+    })
+    spawnWrapper.unmount()
+
+    const deletedWrapper = mount(UserBlock, {
+      props: {
+        block: makeBlock({
+          source: 'peer',
+          senderId: 'ses_deleted',
+          senderName: 'ghost',
+          peerMessageId: 'msg_gone',
+          text: 'hi',
+        }),
+        fresh: false,
+      },
+      global: { plugins: [pinia, createAppI18n(['en'])] },
+    })
+    expect(deletedWrapper.find('button.sender-link').exists()).toBe(false)
+    expect(deletedWrapper.find('.sender-label').text()).toContain('message from "ghost"')
+    deletedWrapper.unmount()
   })
 
   it('renders plain sender label when senderId is absent', () => {

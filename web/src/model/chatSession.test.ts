@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { RefApi } from '../net/api.ts'
 import { RefError } from '../net/connection.ts'
+import type { MessageLayoutMeta, Part } from '../proto/generated'
 import { ChatSession } from './chatSession.ts'
 import { assistantMessage, info, snapshot, toolPart, userMessage } from './testMessages.ts'
 import { DEFAULT_MESSAGE_WINDOW_SIZE } from './transcript.ts'
@@ -670,5 +671,159 @@ describe('ChatSession', () => {
     expect(api.attach).toHaveBeenCalledTimes(1)
     expect(session.jumping).toBe(false)
     expect(session.hasNewer).toBe(true)
+  })
+
+  it('tracks pendingScrollSeq across jumpToMessage and clears it on attach, resync, jumpToLatest, and dispose', async () => {
+    const { api, session } = setup()
+    const messagesRange = vi.fn().mockResolvedValue({
+      messages: [userMessage('m0', 'zero')],
+      more_before: false,
+      start_seq: 0,
+      end_seq: 1,
+    })
+    Object.assign(api, { messagesRange })
+    session.setWindowSize(2)
+    api.attach.mockResolvedValue(
+      snapshot([userMessage('m2', 'two'), userMessage('m3', 'three')], {
+        more_before: true,
+        start_seq: 2,
+        total_messages: 4,
+      }),
+    )
+    await session.attach(true)
+
+    session.requestScrollToSeq(0)
+    expect(session.pendingScrollSeq).toBe(0)
+    await session.jumpToMessage(1)
+    expect(session.pendingScrollSeq).toBe(0)
+    expect(session.consumePendingScrollSeq()).toBe(0)
+    expect(session.pendingScrollSeq).toBeUndefined()
+
+    session.requestScrollToSeq(1)
+    await session.jumpToLatest()
+    expect(session.pendingScrollSeq).toBeUndefined()
+
+    session.requestScrollToSeq(2)
+    await session.resync()
+    expect(session.pendingScrollSeq).toBeUndefined()
+
+    session.requestScrollToSeq(3)
+    await session.attach(true)
+    expect(session.pendingScrollSeq).toBeUndefined()
+
+    session.requestScrollToSeq(1)
+    session.dispose()
+    expect(session.pendingScrollSeq).toBeUndefined()
+  })
+
+  it('resolveMessageSeq resolves seq, messageId, and toolMatch via in-window, olderMeta, and legacy scans', async () => {
+    const { api, session } = setup()
+    session.setWindowSize(4)
+    const layoutMeta = (seq: number, id: string, tool?: string): MessageLayoutMeta => ({
+      seq,
+      id,
+      role: tool ? 'assistant' : 'user',
+      source_kind: 'human',
+      has_error: false,
+      parts: tool
+        ? [
+            {
+              kind: 'tool',
+              chars: 0,
+              lines: 0,
+              code_blocks: 0,
+              code_lines: 0,
+              tables: 0,
+              tool,
+              tool_lines: 0,
+            },
+          ]
+        : [{ kind: 'text', chars: 2, lines: 1, code_blocks: 0, code_lines: 0, tables: 0, tool_lines: 0 }],
+    })
+    const peerTool = (name: string, meta: Record<string, string>, output: string): Part => ({
+      ...toolPart('c1', 'done'),
+      name,
+      meta,
+      output,
+    })
+
+    api.attach.mockResolvedValueOnce(
+      snapshot(
+        [
+          userMessage('m4', 'four'),
+          assistantMessage('m5', [peerTool('send_message', { message_id: 'msg_in_window' }, 'ok')]),
+        ],
+        {
+          more_before: true,
+          start_seq: 4,
+          total_messages: 6,
+          layout_metas: [
+            layoutMeta(0, 'm0'),
+            layoutMeta(1, 'm1', 'create_session'),
+            layoutMeta(2, 'm2', 'send_message'),
+            layoutMeta(3, 'm3', 'resume_session'),
+          ],
+        },
+      ),
+    )
+    const messagesRange = vi.fn(async (_id: string, start: number, end: number) => {
+      if (start <= 3 && end > 3) {
+        return {
+          messages: [
+            assistantMessage('m3', [peerTool('resume_session', {}, 'Resumed (message id msg_older)')]),
+          ],
+          more_before: true,
+          start_seq: 3,
+          end_seq: 4,
+        }
+      }
+      return {
+        messages: [
+          assistantMessage('m1', [peerTool('create_session', { session_id: 'ses_child' }, 'Created')]),
+          assistantMessage('m2', [peerTool('send_message', { message_id: 'msg_two' }, 'Delivered')]),
+        ],
+        more_before: true,
+        start_seq: 1,
+        end_seq: 3,
+      }
+    })
+    Object.assign(api, { messagesRange })
+    await session.attach(true)
+
+    await expect(session.resolveMessageSeq({ seq: 2 })).resolves.toBe(2)
+    await expect(session.resolveMessageSeq({ messageId: 'm4' })).resolves.toBe(4)
+    await expect(session.resolveMessageSeq({ messageId: 'm1' })).resolves.toBe(1)
+    await expect(
+      session.resolveMessageSeq({ toolMatch: { kind: 'peer_msg', needle: 'msg_in_window' } }),
+    ).resolves.toBe(5)
+    expect(messagesRange).not.toHaveBeenCalled()
+
+    await expect(
+      session.resolveMessageSeq({ toolMatch: { kind: 'peer_msg', needle: 'msg_older' } }),
+    ).resolves.toBe(3)
+    expect(messagesRange).toHaveBeenCalledTimes(1)
+    await expect(
+      session.resolveMessageSeq({ toolMatch: { kind: 'spawn_child', needle: 'ses_child' } }),
+    ).resolves.toBe(1)
+    expect(messagesRange).toHaveBeenCalledTimes(2) // probes candidate 1 (0, 2)
+    await expect(
+      session.resolveMessageSeq({ toolMatch: { kind: 'peer_msg', needle: 'missing' } }),
+    ).resolves.toBeUndefined()
+
+    // Legacy backend without layout_metas falls back to bounded backward scan (max 8 requests).
+    api.attach.mockResolvedValueOnce(
+      snapshot([userMessage('m40', 'forty')], { more_before: true, start_seq: 40, total_messages: 41 }),
+    )
+    messagesRange.mockReset().mockImplementation(async (_id: string, start: number, end: number) => ({
+      messages: Array.from({ length: end - start }, (_, i) =>
+        userMessage(`m${start + i}`, `msg ${start + i}`),
+      ),
+      more_before: start > 0,
+      start_seq: start,
+      end_seq: end,
+    }))
+    await session.attach(true)
+    await expect(session.resolveMessageSeq({ messageId: 'm0' })).resolves.toBeUndefined()
+    expect(messagesRange).toHaveBeenCalledTimes(8)
   })
 })

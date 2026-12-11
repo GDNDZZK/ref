@@ -12,6 +12,7 @@ import { crossfade } from '../composables/crossfade.ts'
 import { emitDraftRestored } from '../composer/draftBus.ts'
 import { translate } from '../i18n/index.ts'
 import { ChatSession } from '../model/chatSession.ts'
+import type { SessionJumpTarget } from '../model/chatSession.ts'
 import { collapseWhitespace } from '../model/oneLine.ts'
 import type { EventFrame } from '../net/connection.ts'
 import { writeLocation } from '../net/location.ts'
@@ -25,6 +26,7 @@ import { useNoticesStore } from './notices.ts'
 import { useSettingsStore } from './settings.ts'
 export type ViewMode = 'single' | 'split'
 export type SplitFilter = string // 'all' | 'user' | <creator session id>
+export type { SessionJumpTarget }
 
 export interface NewSessionOptions {
   cwd?: string // default: the workspace's directory
@@ -256,34 +258,104 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return chats.get(id)?.info ?? live.value.find((session) => session.id === id)
   }
 
+  function resolveSessionId(idOrName: string | undefined): string | undefined {
+    const query = idOrName?.trim()
+    if (!query) return undefined
+    if (live.value.some((session) => session.id === query)) return query
+    if (history.value.some((session) => session.id === query)) return query
+    const liveMatches = live.value.filter((session) => session.name === query)
+    if (liveMatches.length === 1) return liveMatches[0]!.id
+    if (liveMatches.length > 1) return undefined
+    const historyMatches = history.value.filter((session) => session.name === query)
+    return historyMatches.length === 1 ? historyMatches[0]!.id : undefined
+  }
+
+  function hasSession(id: string | undefined): boolean {
+    const query = id?.trim()
+    if (!query) return false
+    return (
+      live.value.some((session) => session.id === query) ||
+      history.value.some((session) => session.id === query)
+    )
+  }
+
   // Makes `id` the open session, attached in the foreground. The one shown before is detached.
   // Opens run one after the other. Of several quick clicks only the last one counts: the earlier
   // ones either do not start or undo their own attach, so no session stays attached by mistake.
-  function openSession(id: string): Promise<void> {
+  function openSession(id: string, target?: SessionJumpTarget): Promise<void> {
     const mine = ++latestOpen
     latestOpenTarget = id
-    const run = openChain.then(() => (mode.value === 'split' ? openFromSplit(id, mine) : openOne(id, mine)))
+    const run = openChain.then(() =>
+      mode.value === 'split' ? openFromSplit(id, mine, target) : openOne(id, mine, target),
+    )
     openChain = run.catch(() => undefined)
     return run
   }
 
-  async function openOne(id: string, mine: number): Promise<void> {
+  async function applyJumpTarget(
+    session: ChatSession,
+    target: SessionJumpTarget | undefined,
+    mine: number,
+    detachOnCancel: boolean,
+  ): Promise<boolean> {
+    if (!target) return true
+    const seq = await session.resolveMessageSeq(target)
+    if (mine !== latestOpen) {
+      session.consumePendingScrollSeq()
+      if (detachOnCancel) {
+        const stillWanted = session.id === latestOpenTarget || session.id === currentId.value
+        if (!stillWanted) await session.detach()
+      }
+      return false
+    }
+    if (seq === undefined) return true
+    session.requestScrollToSeq(seq)
+    try {
+      await session.jumpToMessage(seq + 1)
+    } catch (error) {
+      session.consumePendingScrollSeq()
+      throw error
+    }
+    if (mine !== latestOpen) {
+      session.consumePendingScrollSeq()
+      if (detachOnCancel) {
+        const stillWanted = session.id === latestOpenTarget || session.id === currentId.value
+        if (!stillWanted) await session.detach()
+      }
+      return false
+    }
+    if (seq < session.loadedStart || seq >= session.loadedEnd) {
+      session.consumePendingScrollSeq()
+    }
+    return true
+  }
+
+  async function openOne(id: string, mine: number, target?: SessionJumpTarget): Promise<void> {
     if (mine !== latestOpen) return // a later click replaced this one before it began
     const session = chat(id)
-    await session.attach(true)
-    if (mine !== latestOpen) {
-      const stillWanted = id === latestOpenTarget || id === currentId.value
-      if (!stillWanted) await session.detach()
-      return
+    const alreadyCurrent =
+      currentId.value === id &&
+      mode.value === 'single' &&
+      session.attachment === 'foreground' &&
+      session.loaded
+    if (!alreadyCurrent) {
+      await session.attach(true)
+      if (mine !== latestOpen) {
+        const stillWanted = id === latestOpenTarget || id === currentId.value
+        if (!stillWanted) await session.detach()
+        return
+      }
     }
     if (session.info?.live) showInfo(session.info)
+    if (!(await applyJumpTarget(session, target, mine, !alreadyCurrent))) return
+    if (alreadyCurrent) return
     const previousId = currentId.value
     await crossfade(() => (currentId.value = id), 'standard')
     if (previousId === undefined || previousId === id) return
     await chat(previousId).detach()
   }
 
-  async function openFromSplit(id: string, mine: number): Promise<void> {
+  async function openFromSplit(id: string, mine: number, target?: SessionJumpTarget): Promise<void> {
     if (mine !== latestOpen) return
     const session = chat(id)
     if (session.attachment !== 'foreground') await session.setForeground(true)
@@ -293,6 +365,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       return
     }
     if (session.info?.live) showInfo(session.info)
+    if (!(await applyJumpTarget(session, target, mine, true))) return
     const previousId = currentId.value
     currentId.value = id
     mode.value = 'single'
@@ -1156,6 +1229,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     infoOf,
     onGone,
     openSession,
+    resolveSessionId,
+    hasSession,
     newSession,
     detachCurrent,
     closeSession,

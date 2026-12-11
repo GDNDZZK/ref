@@ -3724,6 +3724,15 @@ $ARGUMENTS</translation>
     </message>
 </context>
 <context>
+    <name>SessionBody</name>
+    <message>
+        <location filename="../src/app/SessionBody.qml" line="43"/>
+        <location filename="../src/app/SessionBody.qml" line="77"/>
+        <source>Jump to session</source>
+        <translation>跳转到目标会话</translation>
+    </message>
+</context>
+<context>
     <name>SessionPane</name>
     <message>
         <location filename="../src/app/SessionPane.qml" line="114"/>

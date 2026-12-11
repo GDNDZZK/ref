@@ -29,6 +29,7 @@ export interface UserBlock extends BlockBase {
   source: UserSource
   senderId: string | undefined // other sessions' messages
   senderName: string | undefined // other sessions' messages
+  peerMessageId: string | undefined // sender session's message id for peer messages
   opensTurn: boolean // draws the divider above it
   images: ImageRef[]
 }

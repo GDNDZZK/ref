@@ -14,13 +14,17 @@ import {
   parseFound,
   parseSourceListing,
   peerName,
+  peerTarget,
   stringArg,
 } from '../model/toolContent.ts'
+import { useNoticesStore } from '../stores/notices.ts'
+import { useWorkspaceStore } from '../stores/workspace.ts'
 import CommandBox from './CommandBox.vue'
 import DiffView from './DiffView.vue'
 import FoundList from './FoundList.vue'
 import Icon from './Icon.vue'
 import ImageThumbs from './ImageThumbs.vue'
+import RichContent from './RichContent.vue'
 import SourceLines from './SourceLines.vue'
 import ToolChip from './ToolChip.vue'
 import ToolOutput from './ToolOutput.vue'
@@ -34,6 +38,7 @@ const HTTP_BAD_REQUEST = 400
 const PEER_ICONS = {
   send_message: 'chat-send-16',
   create_session: 'chat-plus-16',
+  resume_session: 'chat-plus-16',
   read_session: 'chat-16',
   list_sessions: 'chat-list-16',
   message_status: 'chat-send-16',
@@ -42,6 +47,8 @@ const PEER_ICONS = {
 
 const { t } = useI18n()
 
+const workspace = useWorkspaceStore()
+const notices = useNoticesStore()
 const name = computed(() => props.block.name)
 const meta = computed(() => props.block.meta)
 const output = computed(() => props.block.output ?? '')
@@ -81,6 +88,29 @@ const status = computed(() => metaNumber(meta.value, 'status'))
 const truncated = computed(() => metaFlag(meta.value, 'truncated'))
 const warnings = computed(() => metaStrings(meta.value, 'warnings'))
 const countOf = (key: string) => metaNumber(meta.value, key) ?? 0
+const target = computed(() =>
+  layout.value === 'peer'
+    ? peerTarget(name.value, props.block.input, props.block.output, props.block.meta)
+    : undefined,
+)
+const peerLabel = computed(() => peer.value ?? target.value?.sessionQuery ?? target.value?.sessionId)
+const resolvedPeerId = computed(() => {
+  const info = target.value
+  if (!info) return undefined
+  if (info.sessionId) return workspace.hasSession(info.sessionId) ? info.sessionId : undefined
+  return workspace.resolveSessionId(info.sessionQuery)
+})
+function openPeer(): void {
+  const id = resolvedPeerId.value
+  const info = target.value
+  if (!id || !info) return
+  const run = info.messageId
+    ? workspace.openSession(id, { messageId: info.messageId })
+    : info.fallbackFirstMessage
+      ? workspace.openSession(id, { seq: 0 })
+      : workspace.openSession(id)
+  run.catch((error) => notices.pushError(error))
+}
 function open(target: string): void {
   if (!isWebUrl(target)) return
   window.open(target, '_blank', 'noopener,noreferrer')
@@ -159,9 +189,25 @@ function open(target: string): void {
       <ToolSection>
         <div class="peer">
           <Icon :icon="peerIcon!" class="info" />
-          <span class="info strong">{{ peer }}</span>
+          <button
+            v-if="resolvedPeerId"
+            type="button"
+            class="peer-link info strong"
+            :title="t('tool.openSession')"
+            @click="openPeer"
+          >
+            {{ peerLabel }}
+          </button>
+          <span v-else class="info strong">{{ peerLabel }}</span>
         </div>
-        <blockquote v-if="message" class="quote">{{ message }}</blockquote>
+        <blockquote v-if="message" class="quote">
+          <RichContent
+            :text="message"
+            :key-prefix="`${block.key}:peer`"
+            :message-id="block.messageId"
+            :stale="block.stale"
+          />
+        </blockquote>
       </ToolSection>
       <ToolOutput :block="block" />
     </template>
@@ -245,12 +291,26 @@ function open(target: string): void {
   font-weight: bold;
 }
 
+.peer-link {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.peer-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .quote {
   margin: 8px 0 0;
   padding-left: 10px;
   border-left: 3px solid var(--info);
   font-size: 13px;
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 </style>

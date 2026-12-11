@@ -51,6 +51,7 @@ ListView {
 	readonly property bool appendingPage: loadingNewer // rows added now are newer history page
 	property int permissionCount: 0 // tool calls waiting for the user's answer
 	property var agents: [] // the configured agents, for the colors of the reply lines
+	property var knownSessions: ({})
 	property bool batchRemoving: false // rows at the tail are leaving (undo): they fade out in place while the view moves to the new end
 	property bool batchLargeJump: false // the new end is over a screen away: the rows dissolve and the view cuts there
 	property int batchRemovalGen: 0
@@ -61,7 +62,7 @@ ListView {
 	signal errorOutOfSight() // an error block arrived while the user was reading further up
 	signal undoRequested(string messageId)
 	signal copyRequested(string messageId)
-	signal sessionRequested(string sessionId)
+	signal sessionRequested(string sessionId, var target)
 	signal loadOlderRequested()
 	signal loadNewerRequested()
 	signal imageClicked(var image) // a thumbnail, to be shown large
@@ -135,6 +136,32 @@ ListView {
 		following = false
 		pendingJumpSeq = seq
 		jumpToSeqTimer.restart()
+	}
+	function resolveSessionId(idOrName) {
+		if (typeof idOrName !== "string")
+			return ""
+		const key = idOrName.trim()
+		if (key === "")
+			return ""
+		const known = knownSessions ?? ({})
+		const ids = known.ids
+		if (ids && Fields.has(ids, key) && ids[key] === true)
+			return key
+		const names = known.names
+		if (names && Fields.has(names, key) && typeof names[key] === "string" && names[key] !== "")
+			return names[key]
+		return ""
+	}
+
+	function consumePendingJump() {
+		if (!session || typeof session.pendingJumpSeq !== "number")
+			return
+		const seq = session.pendingJumpSeq
+		if (seq < -1)
+			return
+		if (typeof session.clearPendingJumpSeq === "function")
+			session.clearPendingJumpSeq(seq)
+		scrollToSeq(seq)
 	}
 
 	// One frame of a scroll chase toward `target`, in whole pixels and at least one per
@@ -633,6 +660,7 @@ ListView {
 			session.setFollowing(following)
 			scrollScrubber.resetForSession()
 			scheduleJumpToEnd()
+			consumePendingJump()
 		} else {
 			cancelJumpToEnd()
 			scrollScrubber.resetForSession()
@@ -659,6 +687,8 @@ ListView {
 			view.finishTrimTail()
 		}
 		function onJumpScrollRequested(seq) {
+			if (view.session && typeof view.session.clearPendingJumpSeq === "function")
+				view.session.clearPendingJumpSeq(seq)
 			view.scrollToSeq(seq)
 		}
 	}
@@ -686,13 +716,18 @@ ListView {
 			view.settlingPrepend = false
 			view.settlingAppend = false
 			view.lastScrollContentY = view.contentY
-			view.following = !view.hasNewer
-			if (view.count > 0 && !view.hasNewer)
-				view.scheduleJumpToEnd()
+			if (view.pendingJumpSeq === -2) {
+				view.following = !view.hasNewer
+				if (view.count > 0 && !view.hasNewer)
+					view.scheduleJumpToEnd()
+			}
+			view.consumePendingJump()
 			view.updateScrollMetrics()
 		}
 	}
 
+	Component.onCompleted: consumePendingJump()
+	onModelChanged: consumePendingJump()
 	onHeightChanged: {
 		if (previousHeight > 0) {
 			const boundedMax = Math.max(minContentY, originY + contentHeight - height)

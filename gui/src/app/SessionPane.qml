@@ -102,6 +102,7 @@ Item {
 		sessionId: pane.session.sessionId
 		session: pane.session
 		agents: Workspace.config.agents
+		knownSessions: Workspace.knownSessions
 		permissionCount: pane.session.permissionCount
 		moreBefore: pane.session.moreBefore
 		hasNewer: pane.session.hasNewer
@@ -116,7 +117,7 @@ Item {
 		onRunNowRequested: callId => pane.session.runDelayedTool(callId)
 		onUndoRequested: messageId => pane.session.undo(messageId)
 		onCopyRequested: messageId => pane.session.copyMessage(messageId)
-		onSessionRequested: sessionId => Workspace.openSession(sessionId)
+		onSessionRequested: (sessionId, target) => Workspace.openSession(sessionId, target ?? ({}))
 		onPermissionAnswered: (callId, allow, always) => pane.session.permissionReply(callId, allow, always)
 	}
 

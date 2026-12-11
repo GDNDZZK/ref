@@ -62,6 +62,7 @@ function measure({
         source: 'human',
         senderId: undefined,
         senderName: undefined,
+        peerMessageId: undefined,
         opensTurn: i > 0,
         images: [],
       })

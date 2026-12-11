@@ -174,6 +174,7 @@ describe('ImageLightbox', () => {
           source: 'human',
           senderId: undefined,
           senderName: undefined,
+          peerMessageId: undefined,
           opensTurn: false,
           images: [{ id: 'img_1', name: 'a.png', mime: 'image/png', size: 120 }],
         },
@@ -187,6 +188,7 @@ describe('ImageLightbox', () => {
           source: 'human',
           senderId: undefined,
           senderName: undefined,
+          peerMessageId: undefined,
           opensTurn: true,
           images: [{ id: 'img_2', name: 'b.png', mime: 'image/png', size: 240 }],
         },
@@ -200,6 +202,7 @@ describe('ImageLightbox', () => {
         loadingOlder: false,
         olderError: '',
         loadOlder: vi.fn(),
+        consumePendingScrollSeq: (): number | undefined => undefined,
         imageUrl: vi.fn((id: string) => Promise.resolve(`data:image/png;base64,${id}`)),
       })
       const wrapper = mount(ChatView, {

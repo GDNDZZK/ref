@@ -82,6 +82,12 @@ function setupChatView(
     olderError: '',
     newerError: '',
     seqOf: (id: string) => seqMap.get(id),
+    pendingScrollSeq: undefined as number | undefined,
+    consumePendingScrollSeq(): number | undefined {
+      const seq = session.pendingScrollSeq
+      session.pendingScrollSeq = undefined
+      return seq
+    },
     loadOlder: vi.fn(),
     loadNewer: vi.fn(),
     jumpToMessage: vi.fn(),
@@ -941,6 +947,12 @@ describe('ChatView pagination and message scrubber', () => {
       olderError: '',
       newerError: '',
       seqOf: (id: string) => seqMap.get(id),
+      pendingScrollSeq: undefined as number | undefined,
+      consumePendingScrollSeq(): number | undefined {
+        const seq = session.pendingScrollSeq
+        session.pendingScrollSeq = undefined
+        return seq
+      },
       loadOlder: vi.fn(),
       loadNewer: vi.fn(),
       jumpToMessage: vi.fn(() => new Promise<void>((resolve) => (resolveJump = resolve))),
@@ -1159,6 +1171,144 @@ describe('ChatView pagination and message scrubber', () => {
     await nextTick()
     expect(wrapper.get('.scrubber-track').classes()).not.toContain('dragging')
     expect(wrapper.find('.scrubber-tooltip').exists()).toBe(false)
+    wrapper.unmount()
+  })
+})
+
+describe('ChatView pendingScrollSeq target scroll', () => {
+  const originalResizeObserver = globalThis.ResizeObserver
+
+  beforeEach(() => {
+    MockResizeObserver.instances = []
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    globalThis.ResizeObserver = originalResizeObserver
+  })
+
+  it('consumes pendingScrollSeq on mount, disables following, and skips jumpToEnd', () => {
+    const blocks = [makeBlock('k0', 'm0'), makeBlock('k1', 'm1')]
+    const seqMap = new Map<string, number>([
+      ['m0', 0],
+      ['m1', 1],
+    ])
+    const session = shallowReactive({
+      blocks: blocks as readonly Block[],
+      activity: 'idle' as Activity,
+      busy: false,
+      generation: 1,
+      totalMessages: 2,
+      loadedStart: 0,
+      loadedEnd: 2,
+      hasOlder: false,
+      moreBefore: false,
+      hasNewer: false,
+      loadingOlder: false,
+      loadingNewer: false,
+      jumping: false,
+      olderError: '',
+      newerError: '',
+      pendingScrollSeq: 0 as number | undefined,
+      seqOf: (id: string) => seqMap.get(id),
+      consumePendingScrollSeq(): number | undefined {
+        const seq = session.pendingScrollSeq
+        session.pendingScrollSeq = undefined
+        return seq
+      },
+      loadOlder: vi.fn(),
+      loadNewer: vi.fn(),
+      jumpToMessage: vi.fn(),
+      jumpToLatest: vi.fn(),
+    })
+    const wrapper = mount(ChatView, {
+      props: { session: session as unknown as ChatSession, following: true },
+      global: {
+        plugins: [createAppI18n(['en'])],
+        stubs: {
+          BlockView: {
+            props: ['block', 'fresh', 'leaving', 'fadeOnly'],
+            template: '<div class="block-stub" :data-key="block.key" />',
+          },
+          OlderMessages: true,
+        },
+      },
+    })
+    const scrollerEl = wrapper.get('.scroller').element as HTMLElement
+    expect(session.pendingScrollSeq).toBeUndefined()
+    expect(scrollerEl.scrollTop).toBe(0)
+    expect(wrapper.emitted('update:following')?.at(-1)).toEqual([false])
+    wrapper.unmount()
+  })
+
+  it('scrolls to in-window pendingScrollSeq without generation change and honors pendingScrollSeq on generation load', async () => {
+    const blocks = [makeBlock('k0', 'm0'), makeBlock('k1', 'm1'), makeBlock('k2', 'm2')]
+    const { wrapper, session, seqMap, scroller } = setupChatView({
+      clientHeight: 400,
+      rowsHeight: 1800,
+      totalMessages: 3,
+      loadedStart: 0,
+      loadedEnd: 3,
+      blocks,
+    })
+    seqMap.set('m0', 0)
+    seqMap.set('m1', 1)
+    seqMap.set('m2', 2)
+    await wrapper.setProps({ following: true })
+    scroller.scrollTop = 0
+    vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 400 } as DOMRect)
+    for (const [index, el] of wrapper.findAll('.block-stub').entries()) {
+      vi.spyOn(el.element, 'getBoundingClientRect').mockReturnValue({
+        top: index * 600,
+        bottom: (index + 1) * 600,
+      } as DOMRect)
+    }
+
+    // Generation load with pendingScrollSeq scrolls to target instead of jumping to end (1824).
+    session.pendingScrollSeq = 0
+    session.generation += 1
+    session.blocks = [makeBlock('k0b', 'm0'), makeBlock('k1b', 'm1'), makeBlock('k2b', 'm2')]
+    await nextTick()
+    await nextTick()
+    expect(session.pendingScrollSeq).toBeUndefined()
+    expect(scroller.scrollTop).toBe(0)
+    expect(wrapper.emitted('update:following')?.at(-1)).toEqual([false])
+
+    // In-window jump without generation change scrolls to seq 2 and keeps following=false.
+    for (const [index, el] of wrapper.findAll('.block-stub').entries()) {
+      vi.spyOn(el.element, 'getBoundingClientRect').mockReturnValue({
+        top: index * 600,
+        bottom: (index + 1) * 600,
+      } as DOMRect)
+    }
+    session.pendingScrollSeq = 2
+    await nextTick()
+    await nextTick()
+    expect(session.pendingScrollSeq).toBeUndefined()
+    expect(scroller.scrollTop).toBeGreaterThan(0)
+    expect(scroller.scrollTop).toBeLessThan(1200)
+    expect(wrapper.emitted('update:following')?.at(-1)).toEqual([false])
+    wrapper.unmount()
+  })
+
+  it('keeps following false when scrollToSeq runs before scroller has measured clientHeight', async () => {
+    const { wrapper, session, seqMap, scroller, setClientHeight } = setupChatView({
+      clientHeight: 0,
+      rowsHeight: 0,
+      totalMessages: 2,
+      loadedStart: 0,
+      loadedEnd: 2,
+      blocks: [makeBlock('k0', 'm0'), makeBlock('k1', 'm1')],
+    })
+    seqMap.set('m0', 0)
+    seqMap.set('m1', 1)
+    setClientHeight(0, false)
+    session.pendingScrollSeq = 0
+    await nextTick()
+    await nextTick()
+    expect(scroller.scrollTop).toBe(0)
+    expect(wrapper.emitted('update:following')?.at(-1)).toEqual([false])
     wrapper.unmount()
   })
 })

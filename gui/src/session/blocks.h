@@ -56,6 +56,7 @@ struct Block
 	std::optional<proto::MessageSource::Kind> sourceKind{}; // user blocks only
 	QString sender{}; // peer and spawn: the name of the session that sent it
 	QString senderId{}; // peer and spawn: the id of the session that sent it
+	QString peerMessageId{}; // peer: the id of the message in the source session
 	qint64 time = 0;
 
 	// Tool blocks.
@@ -111,8 +112,11 @@ struct Block
 
 	struct RichBlocksCache
 	{
-		mutable QString source{};
+		mutable bool populated = false;
+		mutable Block::Kind kind = Block::Kind::Markdown;
 		mutable std::optional<proto::MessageSource::Kind> sourceKind{};
+		mutable QString toolName{};
+		mutable QString source{};
 		mutable QVariantList segments{};
 
 		bool operator==(const RichBlocksCache&) const { return true; }

@@ -569,6 +569,12 @@ watch(
       pendingFadeKeys.clear()
       batchFadeOnly.value = false
       leaving.value = []
+      const scrollSeq = props.session.consumePendingScrollSeq()
+      if (scrollSeq !== undefined) {
+        following.value = false
+        chasing.value = false
+        pendingScrollTarget = { kind: 'seq', seq: scrollSeq }
+      }
     } else {
       const staying = leaving.value.filter((row) => !currentKeys.has(row.block.key))
       const view = scroller.value
@@ -714,9 +720,27 @@ function scrollToSeq(seq: number): void {
   const limit = Math.max(0, view.scrollHeight - view.clientHeight)
   view.scrollTop = Math.min(limit, targetScrollTop)
   lastScrollTop = view.scrollTop
-  following.value = !props.session.hasNewer && atEnd()
+  following.value = view.clientHeight > 0 ? !props.session.hasNewer && atEnd() : false
   updatePosition()
 }
+
+watch(
+  () => props.session.pendingScrollSeq,
+  (seq) => {
+    if (seq === undefined) return
+    if (props.session.jumping) return
+    const start = props.session.loadedStart ?? 0
+    const end = props.session.loadedEnd ?? 0
+    if (end > start && (seq < start || seq >= end)) return
+    const consumed = props.session.consumePendingScrollSeq()
+    if (consumed === undefined) return
+    following.value = false
+    chasing.value = false
+    syncViewportMetrics()
+    scrollToSeq(consumed)
+  },
+  { flush: 'post' },
+)
 
 // --- Older & newer pagination.
 function loadOlderIfNear(): void {
@@ -1143,7 +1167,13 @@ onMounted(() => {
   window.addEventListener('keydown', onKeydown)
   if (rows.value) sizeObserver.observe(rows.value)
   if (scroller.value) sizeObserver.observe(scroller.value)
-  if (blocks.value.length > 0 && following.value && !props.session.hasNewer) {
+  const pendingSeq = props.session.consumePendingScrollSeq()
+  if (pendingSeq !== undefined) {
+    following.value = false
+    chasing.value = false
+    syncViewportMetrics()
+    scrollToSeq(pendingSeq)
+  } else if (blocks.value.length > 0 && following.value && !props.session.hasNewer) {
     jumpToEnd()
   } else {
     if (scroller.value) lastScrollTop = scroller.value.scrollTop

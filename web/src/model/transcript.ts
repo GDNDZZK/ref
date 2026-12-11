@@ -186,6 +186,14 @@ export class Transcript {
     return this.byId.get(messageId)?.seq
   }
 
+  findMessageSeq(predicate: (message: Message) => boolean): number | undefined {
+    for (let i = this.entries.length - 1; i >= 0; i--) {
+      const item = this.entries[i]!
+      if (predicate(item.entry.message)) return item.seq
+    }
+    return undefined
+  }
+
   // Whether the newest tool call still waits for its delay to pass.
   get lastToolDelayed(): boolean {
     return this.lastDelayedCallId !== undefined

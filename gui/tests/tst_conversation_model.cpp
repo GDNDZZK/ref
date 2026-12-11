@@ -78,6 +78,8 @@ private slots:
 	void splitsMathBlocksAndStreamsRows();
 	void stripsSessionEnvelopesAndParsesRichBlocks();
 	void exposesSenderIdAndRichBlocksAndFoldsSessionMessages();
+	void exposesPeerMessageIdAndSessionToolRichBlocks();
+	void looksUpSeqOfMessageAndToolMatches();
 };
 
 void TestConversationModel::splitsAssistantTextIntoBlocks()
@@ -1273,6 +1275,142 @@ void TestConversationModel::exposesSenderIdAndRichBlocksAndFoldsSessionMessages(
 	QCOMPARE(compSegments.at(0).toMap().value(u"kind"_s).toString(), u"markdown"_s);
 	QCOMPARE(compSegments.at(1).toMap().value(u"kind"_s).toString(), u"code"_s);
 	QCOMPARE(compSegments.at(1).toMap().value(u"language"_s).toString(), u"sh"_s);
+}
+
+void TestConversationModel::exposesPeerMessageIdAndSessionToolRichBlocks()
+{
+	ConversationModel model;
+	QAbstractItemModelTester tester(&model, QAbstractItemModelTester::FailureReportingMode::QtTest);
+	using Kind = refgui::proto::MessageSource::Kind;
+	using refgui::proto::ToolPart;
+
+	const auto sessionTool = [](const QString& callId, const QString& name, const QJsonObject& input, const QString& output = {}, const QJsonObject& meta = {}) {
+		return ToolPart{.callId = callId,
+		                .name = name,
+		                .purpose = u"cross-session"_s,
+		                .input = input,
+		                .state = ToolState::Done,
+		                .output = output.isEmpty() ? std::nullopt : std::optional<QString>(output),
+		                .meta = meta,
+		                .time = StartTime};
+	};
+
+	const QString richPayload = u"Hello **peer** and $a^2$\n\n```cpp\nint x = 1;\n```\n\n```mermaid\nflowchart LR\nA-->B\n```\n\n$$E = mc^2$$\n\n| K | V |\n| :--- | ---: |\n| A | 1 |"_s;
+	model.setMessage(user(u"u_peer"_s, u"hi"_s, {.kind = Kind::Peer, .fromId = u"ses_a"_s, .fromName = u"alpha"_s, .msgId = u"msg_src_1"_s}));
+	model.setMessage(user(u"u_spawn"_s, u"go"_s, {.kind = Kind::Spawn, .fromId = u"ses_a"_s, .fromName = u"alpha"_s}));
+	model.setMessage(assistant(u"a1"_s, {
+		sessionTool(u"c1"_s, u"send_message"_s, QJsonObject{{u"to"_s, u"alpha"_s}, {u"message"_s, richPayload}}),
+		sessionTool(u"c2"_s, u"create_session"_s, QJsonObject{{u"name"_s, u"worker"_s}, {u"prompt"_s, u"Task *one*"_s}}),
+		sessionTool(u"c3"_s, u"resume_session"_s, QJsonObject{{u"session"_s, u"worker"_s}, {u"prompt"_s, u"Resume **now**"_s}}),
+		tool(u"bash"_s, u"ls"_s, ToolState::Done, u"ok"_s),
+	}));
+
+	const int peerRow = rowOfKind(model, kindName(Block::Kind::User), 0);
+	const int spawnRow = rowOfKind(model, kindName(Block::Kind::User), 1);
+	const int sendRow = rowOfKind(model, kindName(Block::Kind::Tool), 0);
+	const int createRow = rowOfKind(model, kindName(Block::Kind::Tool), 1);
+	const int resumeRow = rowOfKind(model, kindName(Block::Kind::Tool), 2);
+	const int bashRow = rowOfKind(model, kindName(Block::Kind::Tool), 3);
+	QCOMPARE(peerRow, 0);
+	QCOMPARE(model.index(1).data(ConversationModel::KindRole).toString(), kindName(Block::Kind::Meta));
+	QCOMPARE(spawnRow, 2);
+	QCOMPARE(model.index(3).data(ConversationModel::KindRole).toString(), kindName(Block::Kind::Meta));
+	QCOMPARE(sendRow, 4);
+	QCOMPARE(createRow, 5);
+	QCOMPARE(resumeRow, 6);
+	QCOMPARE(bashRow, 7);
+	QCOMPARE(model.index(8).data(ConversationModel::KindRole).toString(), kindName(Block::Kind::Meta));
+
+	QCOMPARE(model.index(peerRow).data(ConversationModel::PeerMessageIdRole).toString(), u"msg_src_1"_s);
+	QCOMPARE(model.index(1).data(ConversationModel::PeerMessageIdRole).toString(), QString());
+	QCOMPARE(model.index(spawnRow).data(ConversationModel::PeerMessageIdRole).toString(), QString());
+	QCOMPARE(model.index(sendRow).data(ConversationModel::PeerMessageIdRole).toString(), QString());
+
+	const QVariantList sendSegs = model.index(sendRow).data(ConversationModel::RichBlocksRole).toList();
+	QCOMPARE(sendSegs.size(), 5);
+	QCOMPARE(sendSegs.at(0).toMap().value(u"kind"_s).toString(), u"markdown"_s);
+	QCOMPARE(sendSegs.at(1).toMap().value(u"kind"_s).toString(), u"code"_s);
+	QCOMPARE(sendSegs.at(1).toMap().value(u"language"_s).toString(), u"cpp"_s);
+	QCOMPARE(sendSegs.at(2).toMap().value(u"kind"_s).toString(), u"code"_s);
+	QCOMPARE(sendSegs.at(2).toMap().value(u"language"_s).toString(), u"mermaid"_s);
+	QCOMPARE(sendSegs.at(3).toMap().value(u"kind"_s).toString(), u"math"_s);
+	QCOMPARE(sendSegs.at(4).toMap().value(u"kind"_s).toString(), u"table"_s);
+
+	const QVariantList createSegs = model.index(createRow).data(ConversationModel::RichBlocksRole).toList();
+	QCOMPARE(createSegs.size(), 1);
+	QCOMPARE(createSegs.at(0).toMap().value(u"content"_s).toString(), u"Task *one*"_s);
+
+	const QVariantList resumeSegs = model.index(resumeRow).data(ConversationModel::RichBlocksRole).toList();
+	QCOMPARE(resumeSegs.size(), 1);
+	QCOMPARE(resumeSegs.at(0).toMap().value(u"content"_s).toString(), u"Resume **now**"_s);
+
+	QVERIFY(model.index(bashRow).data(ConversationModel::RichBlocksRole).toList().isEmpty());
+
+	// Updating a streaming send_message input notifies RichBlocksRole and updates segments.
+	model.setMessage(assistant(u"a2"_s, {sessionTool(u"c4"_s, u"send_message"_s, QJsonObject{})}, false));
+	const int streamToolRow = rowOfKind(model, kindName(Block::Kind::Tool), 4);
+	QVERIFY(streamToolRow >= 0);
+	QVERIFY(model.index(streamToolRow).data(ConversationModel::RichBlocksRole).toList().isEmpty());
+	QSignalSpy changedSpy(&model, &QAbstractItemModel::dataChanged);
+	QVERIFY(model.setPart(u"a2"_s, 0, sessionTool(u"c4"_s, u"send_message"_s, QJsonObject{{u"to"_s, u"beta"_s}, {u"message"_s, u"Updated **body**"_s}})));
+	bool sawRichChange = false;
+	for(const QList<QVariant>& call : changedSpy)
+	{
+		const QList<int> roles = call.at(2).value<QList<int>>();
+		if(roles.isEmpty() || roles.contains(ConversationModel::RichBlocksRole))
+		{
+			sawRichChange = true;
+			break;
+		}
+	}
+	QVERIFY(sawRichChange);
+	const QVariantList updatedSegs = model.index(streamToolRow).data(ConversationModel::RichBlocksRole).toList();
+	QCOMPARE(updatedSegs.size(), 1);
+	QCOMPARE(updatedSegs.at(0).toMap().value(u"content"_s).toString(), u"Updated **body**"_s);
+}
+
+void TestConversationModel::looksUpSeqOfMessageAndToolMatches()
+{
+	ConversationModel model;
+	QAbstractItemModelTester tester(&model, QAbstractItemModelTester::FailureReportingMode::QtTest);
+	using refgui::proto::ToolPart;
+
+	const auto sessionTool = [](const QString& callId, const QString& name, const QJsonObject& input, const QString& output, const QJsonObject& meta) {
+		return ToolPart{.callId = callId,
+		                .name = name,
+		                .input = input,
+		                .state = ToolState::Done,
+		                .output = output.isEmpty() ? std::nullopt : std::optional<QString>(output),
+		                .meta = meta,
+		                .time = StartTime};
+	};
+
+	model.reset({
+		user(u"u0"_s, u"hi"_s),
+		assistant(u"a0"_s, {
+			sessionTool(u"c1"_s, u"send_message"_s, QJsonObject{{u"to"_s, u"b"_s}, {u"message"_s, u"m1"_s}}, u"Delivered"_s, QJsonObject{{u"session_id"_s, u"ses_b"_s}, {u"message_id"_s, u"m_peer_1"_s}}),
+			sessionTool(u"c2"_s, u"create_session"_s, QJsonObject{{u"name"_s, u"w"_s}, {u"prompt"_s, u"p"_s}}, u"Created"_s, QJsonObject{{u"session_id"_s, u"ses_child_1"_s}}),
+			sessionTool(u"c3"_s, u"send_message"_s, QJsonObject{{u"to"_s, u"b"_s}, {u"message"_s, u"dup"_s}}, u"Delivered"_s, QJsonObject{{u"message_id"_s, u"m_dup"_s}}),
+		}),
+		user(u"u1"_s, u"next"_s),
+		assistant(u"a1"_s, {
+			sessionTool(u"c4"_s, u"resume_session"_s, QJsonObject{{u"session"_s, u"w"_s}, {u"prompt"_s, u"go"_s}}, u"Resumed session \"w\" (id ses_child_2). Delivered prompt (message id m_peer_2)."_s, QJsonObject{}),
+			sessionTool(u"c5"_s, u"send_message"_s, QJsonObject{{u"to"_s, u"b"_s}, {u"message"_s, u"dup2"_s}}, u"Delivered"_s, QJsonObject{{u"message_id"_s, u"m_dup"_s}}),
+		}),
+	}, 10, 5);
+
+	QCOMPARE(model.seqOfMessage(u"u0"_s), std::optional<quint64>(5));
+	QCOMPARE(model.seqOfMessage(u"a0"_s), std::optional<quint64>(6));
+	QCOMPARE(model.seqOfMessage(u"a1"_s), std::optional<quint64>(8));
+	QVERIFY(!model.seqOfMessage(u"missing"_s));
+	QVERIFY(!model.seqOfMessage(QString()));
+
+	QCOMPARE(model.findToolMatchSeq(u"peer_msg"_s, u"m_peer_1"_s), std::optional<quint64>(6));
+	QCOMPARE(model.findToolMatchSeq(u"peer_msg"_s, u"m_peer_2"_s), std::optional<quint64>(8));
+	QCOMPARE(model.findToolMatchSeq(u"spawn_child"_s, u"ses_child_1"_s), std::optional<quint64>(6));
+	QCOMPARE(model.findToolMatchSeq(u"peer_msg"_s, u"m_dup"_s), std::optional<quint64>(8)); // reverse scan finds newest
+	QVERIFY(!model.findToolMatchSeq(u"peer_msg"_s, u"nope"_s));
+	QVERIFY(!model.findToolMatchSeq(QString(), u"m_peer_1"_s));
 }
 
 QTEST_GUILESS_MAIN(TestConversationModel)

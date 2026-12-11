@@ -60,6 +60,7 @@ function userBlock(message: Message, context: BuildContext): UserBlock {
     message.source.kind === 'peer' || message.source.kind === 'spawn' ? message.source.from_id : undefined
   const senderName =
     message.source.kind === 'peer' || message.source.kind === 'spawn' ? message.source.from_name : undefined
+  const peerMessageId = message.source.kind === 'peer' ? message.source.msg_id || undefined : undefined
   const isOldestRow = context.isFirst && !context.hasOlderRows
   const startsTurn = TURN_OPENING_SOURCES.includes(source) && !isOldestRow
   return {
@@ -72,6 +73,7 @@ function userBlock(message: Message, context: BuildContext): UserBlock {
     source,
     senderId,
     senderName,
+    peerMessageId,
     opensTurn: startsTurn,
     images: message.parts.flatMap((part) => (part.type === 'image' ? [imageRef(part)] : [])),
   }

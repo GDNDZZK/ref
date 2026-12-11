@@ -2,7 +2,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import { createAppI18n } from '../i18n/index.ts'
-import { info, snapshot, userMessage } from '../model/testMessages.ts'
+import { assistantMessage, info, snapshot, toolPart, userMessage } from '../model/testMessages.ts'
 import type { SessionInfo } from '../proto/generated'
 import type { ConnectionState } from '../net/connection.ts'
 import { STORAGE_KEY } from '../settings/model.ts'
@@ -26,6 +26,7 @@ const api = {
   setPinned: vi.fn(),
   setTitle: vi.fn(),
   peerCommand: vi.fn(),
+  messagesRange: vi.fn(),
 }
 const connection = {
   getApi: () => api,
@@ -1349,5 +1350,120 @@ describe('renameSession, setPeerName, and background error toast', () => {
       'named-bg: bad two',
       'ses_missing: bad three',
     ])
+  })
+})
+
+describe('session resolution and target jumps', () => {
+  it('resolves session ids and unique names prioritizing live over history and checks hasSession', async () => {
+    const workspace = setup([
+      session('ses_live', { name: 'worker' }),
+      session('ses_dup1', { name: 'dup' }),
+      session('ses_dup2', { name: 'dup' }),
+    ])
+    workspace.history = [
+      session('ses_hist_same', { name: 'worker', live: false }),
+      session('ses_hist', { name: 'helper', live: false }),
+      session('ses_hdup1', { name: 'hdup', live: false }),
+      session('ses_hdup2', { name: 'hdup', live: false }),
+    ]
+    // Touch a chat cache entry for a deleted session to verify it is ignored.
+    workspace.chat('ses_deleted')
+
+    expect(workspace.hasSession('ses_live')).toBe(true)
+    expect(workspace.hasSession('ses_hist')).toBe(true)
+    expect(workspace.hasSession('ses_deleted')).toBe(false)
+    expect(workspace.hasSession('')).toBe(false)
+
+    expect(workspace.resolveSessionId('ses_hist')).toBe('ses_hist')
+    expect(workspace.resolveSessionId('worker')).toBe('ses_live')
+    expect(workspace.resolveSessionId('helper')).toBe('ses_hist')
+    expect(workspace.resolveSessionId('dup')).toBeUndefined()
+    expect(workspace.resolveSessionId('hdup')).toBeUndefined()
+    expect(workspace.resolveSessionId('ses_deleted')).toBeUndefined()
+  })
+
+  it('openSession resolves target message, jumps and sets pendingScrollSeq across switches and in-session jumps', async () => {
+    const workspace = setup([session('ses_1'), session('ses_2')])
+    api.attach.mockImplementation((id: string) => {
+      if (id === 'ses_2') {
+        return Promise.resolve(
+          snapshot(
+            [
+              userMessage('u_old', 'zero'),
+              assistantMessage('a_target', [
+                {
+                  ...toolPart('c1', 'done'),
+                  name: 'send_message',
+                  meta: { message_id: 'msg_9' },
+                  output: 'ok',
+                },
+              ]),
+              userMessage('u_new', 'two'),
+            ],
+            { info: session('ses_2') },
+          ),
+        )
+      }
+      return Promise.resolve(snapshot([userMessage('u1', 'hi')], { info: session(id) }))
+    })
+
+    await workspace.openSession('ses_1')
+    api.attach.mockClear()
+    await workspace.openSession('ses_2', { toolMatch: { kind: 'peer_msg', needle: 'msg_9' } })
+    expect(workspace.currentId).toBe('ses_2')
+    expect(workspace.chat('ses_2').pendingScrollSeq).toBe(1)
+    expect(workspace.chat('ses_2').consumePendingScrollSeq()).toBe(1)
+
+    // Already current foreground session jumps in place without re-attaching.
+    api.attach.mockClear()
+    await workspace.openSession('ses_2', { seq: 0 })
+    expect(api.attach).not.toHaveBeenCalled()
+    expect(workspace.chat('ses_2').pendingScrollSeq).toBe(0)
+    expect(workspace.chat('ses_2').consumePendingScrollSeq()).toBe(0)
+  })
+
+  it('clears pendingScrollSeq when jumpToMessage fails or openSession is superseded', async () => {
+    const workspace = setup([session('ses_1'), session('ses_2'), session('ses_3')])
+    api.attach.mockImplementation((id: string) => {
+      if (id === 'ses_2' || id === 'ses_3') {
+        return Promise.resolve(
+          snapshot([userMessage('u4', 'four'), userMessage('u5', 'five')], {
+            info: session(id),
+            more_before: true,
+            start_seq: 4,
+            total_messages: 6,
+          }),
+        )
+      }
+      return Promise.resolve(snapshot([userMessage('u1', 'hi')], { info: session(id) }))
+    })
+
+    // 1. jumpToMessage fails via notify without throwing -> pendingScrollSeq must be cleared.
+    api.messagesRange.mockRejectedValueOnce(new Error('range failed'))
+    await workspace.openSession('ses_2', { seq: 1 })
+    expect(workspace.currentId).toBe('ses_2')
+    expect(workspace.chat('ses_2').pendingScrollSeq).toBeUndefined()
+    expect(useNoticesStore().notices.map((n) => n.text)).toContain('range failed')
+
+    // 2. openSession is superseded while jumpToMessage is in flight -> pendingScrollSeq must be cleared.
+    let resolveRange!: (value: unknown) => void
+    api.messagesRange.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveRange = resolve
+        }),
+    )
+    const openingTwo = workspace.openSession('ses_3', { seq: 1 })
+    await vi.waitFor(() => expect(api.messagesRange).toHaveBeenCalledTimes(2))
+    const openingOne = workspace.openSession('ses_1')
+    resolveRange({
+      messages: [userMessage('u0', 'zero'), userMessage('u1b', 'one')],
+      more_before: false,
+      start_seq: 0,
+      end_seq: 2,
+    })
+    await Promise.all([openingTwo, openingOne])
+    expect(workspace.currentId).toBe('ses_1')
+    expect(workspace.chat('ses_3').pendingScrollSeq).toBeUndefined()
   })
 })

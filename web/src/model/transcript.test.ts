@@ -110,6 +110,7 @@ describe('Transcript: loading', () => {
     expect(users.map((b) => b.opensTurn)).toEqual([false, false, false, true])
     expect(users[3]?.senderName).toBe('other')
     expect(users[3]?.senderId).toBe('x')
+    expect(users[3]?.peerMessageId).toBe('m')
   })
 
   it('reset replaces the history', () => {
@@ -874,5 +875,22 @@ describe('Transcript: continuous sliding window and pagination', () => {
     expect(transcript.loadedEnd).toBe(6)
     expect(transcript.totalMessages).toBe(6)
     expect(transcript.hasNewer).toBe(false)
+  })
+
+  it('findMessageSeq scans in reverse and returns global seq including loadedStart offset', () => {
+    const { transcript } = setup()
+    transcript.load(
+      snapshot(
+        [
+          userMessage('u1', 'first'),
+          assistantMessage('a1', [toolPart('c1', 'done')]),
+          assistantMessage('a2', [toolPart('c2', 'done')]),
+        ],
+        { more_before: true, start_seq: 10, total_messages: 13 },
+      ),
+    )
+    expect(transcript.findMessageSeq((m) => m.role === 'assistant')).toBe(12)
+    expect(transcript.findMessageSeq((m) => m.id === 'a1')).toBe(11)
+    expect(transcript.findMessageSeq((m) => m.id === 'missing')).toBeUndefined()
   })
 })

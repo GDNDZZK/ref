@@ -22,7 +22,8 @@ constexpr QLatin1StringView LiveOutputKey = "live_output"_L1;
 Block makeBlock(Block::Kind kind, const MessageHeader& header, qsizetype partIndex)
 {
 	const bool fromUser = header.role == proto::Role::User;
-	const bool namesSender = header.source.kind == proto::MessageSource::Kind::Peer || header.source.kind == proto::MessageSource::Kind::Spawn;
+	const bool isPeer = header.source.kind == proto::MessageSource::Kind::Peer;
+	const bool namesSender = isPeer || header.source.kind == proto::MessageSource::Kind::Spawn;
 	return {
 		.kind = kind,
 		.messageId = header.id,
@@ -30,6 +31,7 @@ Block makeBlock(Block::Kind kind, const MessageHeader& header, qsizetype partInd
 		.sourceKind = fromUser ? std::optional(header.source.kind) : std::nullopt,
 		.sender = namesSender ? header.source.fromName : QString(),
 		.senderId = namesSender ? header.source.fromId : QString(),
+		.peerMessageId = isPeer ? header.source.msgId : QString(),
 		.time = header.time,
 	};
 }

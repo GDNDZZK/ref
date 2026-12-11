@@ -227,6 +227,14 @@ pub fn resolve(hub: &Hub, q: &str, exclude: Option<&str>) -> Result<Arc<Session>
 fn resolve_history_id(store: &crate::store::Store, q: &str) -> Result<String, String> {
     store.resolve_id(q)
 }
+fn ok_with_meta(text: String, meta: Value) -> ToolOutput {
+    ToolOutput {
+        text,
+        meta: Some(meta),
+        ..Default::default()
+    }
+}
+
 pub async fn run(hub: &Arc<Hub>, s: &Arc<Session>, name: &str, input: &Value) -> ToolOutput {
     let r = match name {
         LIST_SESSIONS => list_sessions(hub, s, input).await,
@@ -239,7 +247,7 @@ pub async fn run(hub: &Arc<Hub>, s: &Arc<Session>, name: &str, input: &Value) ->
         _ => Err(format!("Unknown tool: {name}")),
     };
     match r {
-        Ok(t) => ToolOutput::ok(t),
+        Ok(out) => out,
         Err(e) => ToolOutput::err(e),
     }
 }
@@ -251,7 +259,11 @@ fn str_arg<'a>(input: &'a Value, k: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("Error: missing required string parameter `{k}`."))
 }
 
-async fn list_sessions(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> Result<String, String> {
+async fn list_sessions(
+    hub: &Arc<Hub>,
+    s: &Arc<Session>,
+    input: &Value,
+) -> Result<ToolOutput, String> {
     let include_history = input
         .get("history")
         .and_then(Value::as_bool)
@@ -453,7 +465,7 @@ async fn list_sessions(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> Resul
     }
     let me = s.lock().info.name.clone();
     out.push_str(&format!("You are \"{me}\" (id {}).", s.id));
-    Ok(out)
+    Ok(ToolOutput::ok(out))
 }
 /// Deliver a peer message from `from` to `target`. Returns (message id, queued).
 pub fn deliver(
@@ -495,7 +507,7 @@ pub fn deliver(
     (id, queued)
 }
 
-fn send_message(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> Result<String, String> {
+fn send_message(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> Result<ToolOutput, String> {
     let to = str_arg(input, "to")?;
     let text = str_arg(input, "message")?;
     if text.trim().is_empty() {
@@ -512,10 +524,13 @@ fn send_message(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> Result<Strin
     if queued {
         out.push_str(" They are busy; it will be read after their current step.");
     }
-    Ok(out)
+    Ok(ok_with_meta(
+        out,
+        json!({ "session_id": target.id, "message_id": id }),
+    ))
 }
 
-fn message_status(hub: &Arc<Hub>, input: &Value) -> Result<String, String> {
+fn message_status(hub: &Arc<Hub>, input: &Value) -> Result<ToolOutput, String> {
     let id = str_arg(input, "message_id")?.trim();
     let rec = lock(&hub.peer_msgs).get(id).cloned();
     let Some(rec) = rec else {
@@ -525,7 +540,10 @@ fn message_status(hub: &Arc<Hub>, input: &Value) -> Result<String, String> {
         .session(&rec.to_id)
         .map_or_else(|| rec.to_name.clone(), |t| t.lock().info.name.clone());
     let status = delivery_status(hub, &rec, id);
-    Ok(format!("Message {id} to \"{name}\": {status}."))
+    Ok(ok_with_meta(
+        format!("Message {id} to \"{name}\": {status}."),
+        json!({ "session_id": rec.to_id, "message_id": id }),
+    ))
 }
 
 /// Where a sent message is now, as a phrase (without the final period).
@@ -572,7 +590,11 @@ fn role_label(m: &Message) -> String {
     }
 }
 
-async fn read_session(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> Result<String, String> {
+async fn read_session(
+    hub: &Arc<Hub>,
+    s: &Arc<Session>,
+    input: &Value,
+) -> Result<ToolOutput, String> {
     let q = str_arg(input, "session")?;
     let page = input
         .get("page")
@@ -611,17 +633,19 @@ async fn read_session(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> Result
         } else {
             mem_msgs
         };
-        return format_session_messages(&name, &all, page, size);
+        let text = format_session_messages(&name, &all, page, size)?;
+        return Ok(ok_with_meta(text, json!({ "session_id": target.id })));
     }
     let store = hub.store.clone();
     let q = q.to_string();
-    let persisted = tokio::task::spawn_blocking(move || {
+    let (id, persisted) = tokio::task::spawn_blocking(move || {
         let id = resolve_history_id(&store, &q)?;
-        store.load(&id)
+        store.load(&id).map(|p| (id, p))
     })
     .await
     .map_err(|e| format!("reading session failed: {e}"))??;
-    format_session_messages(&persisted.info.name, &persisted.messages, page, size)
+    let text = format_session_messages(&persisted.info.name, &persisted.messages, page, size)?;
+    Ok(ok_with_meta(text, json!({ "session_id": id })))
 }
 
 fn format_session_messages(
@@ -710,7 +734,11 @@ fn format_session_messages(
     Ok(out.trim_end().to_string())
 }
 
-async fn create_session(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> Result<String, String> {
+async fn create_session(
+    hub: &Arc<Hub>,
+    s: &Arc<Session>,
+    input: &Value,
+) -> Result<ToolOutput, String> {
     let name = str_arg(input, "name")?;
     let agent = str_arg(input, "agent")?.trim().to_string();
     let prompt = str_arg(input, "prompt")?;
@@ -799,6 +827,7 @@ async fn create_session(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> Resu
         text,
         vec![],
     );
+    let msg_id = msg.id.clone();
     crate::engine::submit(hub, &child, msg);
     let cname = child.lock().info.name.clone();
     let mut out = format!(
@@ -810,9 +839,16 @@ async fn create_session(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> Resu
     } else {
         out.push('.');
     }
-    Ok(out)
+    Ok(ok_with_meta(
+        out,
+        json!({ "session_id": child.id, "message_id": msg_id }),
+    ))
 }
-async fn resume_session(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> Result<String, String> {
+async fn resume_session(
+    hub: &Arc<Hub>,
+    s: &Arc<Session>,
+    input: &Value,
+) -> Result<ToolOutput, String> {
     let (agent, can_spawn) = {
         let st = s.lock();
         let a = st.info.agent.clone();
@@ -854,7 +890,7 @@ async fn resume_session(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> Resu
             target.id,
             status_word(&status),
         );
-        if let Some(text) = prompt {
+        let meta = if let Some(text) = prompt {
             if target.id == s.id {
                 return Err("Error: that is your own session; choose another session.".into());
             }
@@ -863,8 +899,11 @@ async fn resume_session(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> Resu
             if queued {
                 out.push_str(" They are busy; it will be read after their current step.");
             }
-        }
-        return Ok(out);
+            json!({ "session_id": target.id, "message_id": msg_id })
+        } else {
+            json!({ "session_id": target.id })
+        };
+        return Ok(ok_with_meta(out, meta));
     }
     let store = hub.store.clone();
     let q_owned = q.to_string();
@@ -884,17 +923,24 @@ async fn resume_session(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> Resu
         "Resumed session \"{name}\" (id {}) (agent {r_agent}, cwd {cwd}).",
         resumed.id
     );
-    if let Some(text) = prompt {
+    let meta = if let Some(text) = prompt {
         let (msg_id, queued) = deliver(hub, s, &resumed, text);
         out.push_str(&format!(" Delivered prompt (message id {msg_id})."));
         if queued {
             out.push_str(" They are busy; it will be read after their current step.");
         }
-    }
-    Ok(out)
+        json!({ "session_id": resumed.id, "message_id": msg_id })
+    } else {
+        json!({ "session_id": resumed.id })
+    };
+    Ok(ok_with_meta(out, meta))
 }
 
-async fn close_session(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> Result<String, String> {
+async fn close_session(
+    hub: &Arc<Hub>,
+    s: &Arc<Session>,
+    input: &Value,
+) -> Result<ToolOutput, String> {
     let q = str_arg(input, "session")?;
     let target = resolve(hub, q, Some(&s.id))?;
     let (name, attached) = {
@@ -907,9 +953,12 @@ async fn close_session(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> Resul
         ));
     }
     crate::ops::close_session(hub, &target).await;
-    Ok(format!(
-        "Closed session \"{name}\" ({}). It remains in history.",
-        target.id
+    Ok(ok_with_meta(
+        format!(
+            "Closed session \"{name}\" ({}). It remains in history.",
+            target.id
+        ),
+        json!({ "session_id": target.id }),
     ))
 }
 

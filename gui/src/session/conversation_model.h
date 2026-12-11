@@ -45,7 +45,7 @@ public:
 		RawContentRole,              // unrendered markdown source for inline math decoration
 		RawTableHeadersRole,         // table blocks: raw header cell strings
 		RawTableRowsRole,            // table blocks: raw row cell string lists
-		RichBlocksRole,              // peer, spawn and compaction blocks: parsed rich content segments
+		RichBlocksRole,              // peer, spawn, compaction and cross-session tool blocks: parsed rich content segments
 		StreamingRole,               // still receiving content; for a tool block, not finished
 		OutputRole,                  // tool blocks
 		FailedRole,                  // tool blocks
@@ -54,6 +54,7 @@ public:
 		SourceRole,    // user blocks, see Block::source
 		SenderRole,
 		SenderIdRole,
+		PeerMessageIdRole,
 		OpensTurnRole, // a user block that starts a new turn, with a gap above it
 		TimeRole,      // unix epoch milliseconds
 		ToolNameRole,
@@ -184,7 +185,8 @@ public:
 	// The id of the oldest message in the window, empty when there is none.
 	QString firstMessageId() const;
 	bool containsMessage(const QString& messageId) const { return indexOf(messageId) >= 0; }
-
+	std::optional<quint64> seqOfMessage(const QString& messageId) const;
+	std::optional<quint64> findToolMatchSeq(const QString& kind, const QString& needle) const;
 	// The text of a text or reasoning part as shown, if there is one.
 	std::optional<QString> partText(const QString& messageId, qsizetype index) const;
 	// Number of parts of a message, -1 when it is unknown.
@@ -289,5 +291,7 @@ private:
 	quint64 m_totalMessages = 0;
 	std::optional<quint64> m_lastCompactionSeq = std::nullopt;
 };
+
+bool messageMatchesToolTarget(const proto::Message& message, QStringView kind, QStringView needle);
 
 } // namespace refgui::session

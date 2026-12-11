@@ -90,7 +90,8 @@
     "cancelledState": "cancelled",
     "cancel": "Cancel",
     "runNow": "Run now",
-    "needsAnswer": "Waiting for your answer"
+    "needsAnswer": "Waiting for your answer",
+    "openSession": "Open session"
   },
   "theme": {
     "switchToLight": "Switch to light theme",

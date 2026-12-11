@@ -6,7 +6,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ref_proto::{AgentInfo, Message, ModelInfo, SessionStatus};
+use ref_proto::{AgentInfo, Message, ModelInfo, SessionInfo, SessionStatus};
 
 use super::message::{self, Ctx};
 use super::selection::{self, Selection};
@@ -17,6 +17,8 @@ use crate::text::{self, width};
 pub struct Env<'a> {
     pub agents: &'a [AgentInfo],
     pub models: &'a [ModelInfo],
+    pub live: &'a [SessionInfo],
+    pub history: &'a [SessionInfo],
     pub details: bool,
     pub thinking: bool,
     pub tick: u64,
@@ -419,6 +421,30 @@ struct Slot {
     context_start: bool,
 }
 
+fn sessions_signature(live: &[SessionInfo], history: &[SessionInfo]) -> u64 {
+    let mut h: u64 = FNV_OFFSET;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(FNV_PRIME);
+    };
+    for s in live {
+        if s.live {
+            feed(s.id.as_bytes());
+            feed(s.name.as_bytes());
+        }
+    }
+    feed(b"|");
+    for s in history {
+        feed(s.id.as_bytes());
+        feed(s.name.as_bytes());
+    }
+    h
+}
+
 /// Hash of everything that decides how message `id` renders.
 fn cache_key(
     chat: &ChatState,
@@ -427,6 +453,7 @@ fn cache_key(
     slot: &Slot,
     w: usize,
     compact: bool,
+    sessions_sig: u64,
 ) -> u64 {
     let (tog, all) = (chat.toggled.get(id), chat.show_all.get(id));
     let anim = if slot.live { env.tick } else { 0 };
@@ -446,6 +473,7 @@ fn cache_key(
             secs,
             slot.stale as u64,
             (slot.index > 0 || !chat.head.is_empty()) as u64,
+            sessions_sig,
             COMPACT_KEY_SALT,
         ]);
     }
@@ -460,6 +488,7 @@ fn cache_key(
         secs,
         slot.stale as u64,
         slot.context_start as u64,
+        sessions_sig,
         FULL_KEY_SALT,
     ])
 }
@@ -468,6 +497,7 @@ fn cache_key(
 /// `compact` selects the split-tile rendering (own cache; tools / reasoning one-line).
 fn layout(view: &mut SessionView, env: &Env<'_>, w: usize, compact: bool) {
     let busy = !view.info.status.is_idle();
+    let sessions_sig = sessions_signature(env.live, env.history);
     let SessionView {
         messages,
         loaded_start,
@@ -501,11 +531,14 @@ fn layout(view: &mut SessionView, env: &Env<'_>, w: usize, compact: bool) {
             stale,
             context_start,
         };
-        let key = cache_key(chat, env, id, &slot, w, compact);
+        let key = cache_key(chat, env, id, &slot, w, compact, sessions_sig);
         if !chat.cache(compact).get(id).is_some_and(|c| c.key == key) {
             let cx = Ctx {
                 agents: env.agents,
                 models: env.models,
+                session_id: &info.id,
+                live: env.live,
+                history: env.history,
                 toggled: chat.toggled.get(id),
                 show_all: chat.show_all.get(id),
                 details: env.details && !compact,
@@ -1505,6 +1538,8 @@ mod scroll_tests {
         Env {
             agents: &[],
             models: &[],
+            live: &[],
+            history: &[],
             details: false,
             thinking: false,
             tick: 0,

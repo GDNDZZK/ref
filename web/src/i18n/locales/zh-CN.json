@@ -90,7 +90,8 @@
     "cancelledState": "已取消",
     "cancel": "取消",
     "runNow": "立即执行",
-    "needsAnswer": "等待你的回答"
+    "needsAnswer": "等待你的回答",
+    "openSession": "跳转到目标会话"
   },
   "theme": {
     "switchToLight": "切换到浅色主题",

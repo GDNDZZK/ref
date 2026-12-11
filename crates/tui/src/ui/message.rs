@@ -4,13 +4,13 @@ use std::collections::BTreeSet;
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ref_proto::{AgentInfo, Message, MessageSource, ModelInfo, Part, Role, ToolState};
+use ref_proto::{AgentInfo, Message, MessageSource, ModelInfo, Part, Role, SessionInfo, ToolState};
 use serde_json::Value;
 
 use ref_proto::TodoStatus;
 
 use super::todo::{parse_todos, todo_rows};
-use super::{Hit, Row, Zone, markdown, theme};
+use super::{Hit, JumpTarget, Row, ToolMatchKind, Zone, markdown, theme};
 use crate::text::{self, width};
 use crate::util::ABORTED_ERROR;
 
@@ -22,6 +22,12 @@ const DIFF_PREVIEW_LINES: usize = 8;
 pub struct Ctx<'a> {
     pub agents: &'a [AgentInfo],
     pub models: &'a [ModelInfo],
+    /// ID of the session being rendered (used for Spawn back-links).
+    pub session_id: &'a str,
+    /// Known live sessions (gates clickable session links and name resolution).
+    pub live: &'a [SessionInfo],
+    /// Known history sessions (gates clickable session links and name resolution).
+    pub history: &'a [SessionInfo],
     /// Part indices whose expansion is toggled relative to the default.
     pub toggled: Option<&'a BTreeSet<usize>>,
     /// Part indices whose full output is shown.
@@ -360,18 +366,36 @@ fn render_user(m: &Message, cx: &Ctx<'_>, w: usize) -> Vec<Row> {
         w,
     };
     let inner = w.saturating_sub(USER_BOX_CHROME).max(1);
-    if let MessageSource::Peer {
-        from_id, from_name, ..
-    }
-    | MessageSource::Spawn { from_id, from_name } = &m.source
-    {
-        let is_spawn = matches!(m.source, MessageSource::Spawn { .. });
+    if let Some((from_id, from_name, is_spawn, target)) = match &m.source {
+        MessageSource::Peer {
+            from_id,
+            from_name,
+            msg_id,
+        } => {
+            let target = (!msg_id.is_empty()).then(|| JumpTarget::ToolMatch {
+                kind: ToolMatchKind::PeerMessage,
+                needle: msg_id.clone(),
+            });
+            Some((from_id.as_str(), from_name.as_str(), false, target))
+        }
+        MessageSource::Spawn { from_id, from_name } => {
+            let target = (!cx.session_id.is_empty()).then(|| JumpTarget::ToolMatch {
+                kind: ToolMatchKind::SpawnChild,
+                needle: cx.session_id.to_string(),
+            });
+            Some((from_id.as_str(), from_name.as_str(), true, target))
+        }
+        _ => None,
+    } {
+        let clickable = session_exists(cx, from_id);
         let expanded = cx.expanded(0, false);
         let mut rows = vec![session_source_header_row(
             &m.id,
             from_id,
             from_name,
             is_spawn,
+            clickable,
+            target,
             expanded,
             w.saturating_sub(BUBBLE_INSET).max(1),
             &bubble,
@@ -444,11 +468,14 @@ impl Bubble {
 }
 
 /// Collapsible header row for a `Peer` / `Spawn` message, with a clickable session link on `from_name`.
+#[allow(clippy::too_many_arguments)]
 fn session_source_header_row(
     msg_id: &str,
     from_id: &str,
     from_name: &str,
     is_spawn: bool,
+    clickable: bool,
+    target: Option<JumpTarget>,
     expanded: bool,
     max_w: usize,
     bubble: &Bubble,
@@ -467,7 +494,7 @@ fn session_source_header_row(
         Span::styled(prefix, base),
     ];
     let x0 = text::spans_width(&spans) as u16;
-    let link_style = if !from_id.is_empty() && !name.is_empty() {
+    let link_style = if clickable && !name.is_empty() {
         base.add_modifier(Modifier::UNDERLINED)
     } else {
         base
@@ -479,12 +506,13 @@ fn session_source_header_row(
     let actual_w = text::spans_width(&spans) as u16;
     let x1 = x1.min(actual_w);
     let mut row = Row::new(Line::from(spans)).decor();
-    if !from_id.is_empty() && x1 > x0 {
+    if clickable && x1 > x0 {
         row = row.zone(
             x0,
             x1,
             Hit::OpenSession {
                 session_id: from_id.to_string(),
+                target,
             },
         );
     }
@@ -1054,7 +1082,9 @@ fn tool_detail(name: &str, input: &Value) -> String {
         "create_session" => {
             string_arg("name").map(|n| format!("{n} ({})", string_arg("agent").unwrap_or_default()))
         }
-        "read_session" | "close_session" | "context_window" => string_arg("session"),
+        "read_session" | "resume_session" | "close_session" | "context_window" => {
+            string_arg("session")
+        }
         "todo" => {
             let t = parse_todos(input);
             (!t.is_empty()).then(|| {
@@ -1192,7 +1222,7 @@ fn render_tool(m: &Message, idx: usize, t: &ToolCall<'_>, cx: &Ctx<'_>, w: usize
     }
     let block = ToolBlock::new(&m.id, idx, cx.shows_full_output(idx), w);
     let mut block_rows = vec![block.section("input", true)];
-    block_rows.extend(block.input_rows(t));
+    block_rows.extend(block.input_rows(t, cx));
     // Diff (edit/write).
     if let Some(diff) = t
         .meta
@@ -1690,11 +1720,14 @@ impl<'a> ToolBlock<'a> {
         n - shown
     }
 
-    fn input_rows(&self, t: &ToolCall<'_>) -> Vec<Row> {
+    fn input_rows(&self, t: &ToolCall<'_>, cx: &Ctx<'_>) -> Vec<Row> {
         let raw_input_only = t.input.is_null()
             || (t.input.as_object().is_some_and(|o| o.is_empty())
                 && !t.raw_input.trim().is_empty()
                 && t.raw_input.trim() != "{}");
+        if !raw_input_only && is_cross_session_tool(t.name) {
+            return self.cross_session_input_rows(t, cx);
+        }
         let input_text = if raw_input_only {
             t.raw_input.to_string()
         } else {
@@ -1710,6 +1743,91 @@ impl<'a> ToolBlock<'a> {
         );
         if hidden > 0 {
             rows.push(self.show_all_row(hidden));
+        }
+        rows
+    }
+
+    fn cross_session_input_rows(&self, t: &ToolCall<'_>, cx: &Ctx<'_>) -> Vec<Row> {
+        let resolved = resolve_cross_session_target(t, cx);
+        let prefix = "→ ";
+        let prefix_w = cells_width(&[Span::raw(prefix)]);
+        let who_raw = if resolved.who.is_empty() {
+            "(unknown)".to_string()
+        } else {
+            text::one_line(&resolved.who)
+        };
+        let avail_who = self.iw.saturating_sub(prefix_w);
+        let who_fit = text::truncate(&who_raw, avail_who);
+        let who_w = cells_width(&[Span::raw(who_fit.as_str())]);
+        let clickable_sid = resolved.session_id.filter(|_| who_w > 0);
+        let who_style = if clickable_sid.is_some() {
+            theme::bold(theme::INFO).add_modifier(Modifier::UNDERLINED)
+        } else {
+            theme::fg(theme::INFO)
+        };
+        let mut spans = vec![
+            Span::styled(prefix, theme::fg(theme::INFO)),
+            Span::styled(who_fit, who_style),
+        ];
+        if let Some(det) = &resolved.detail {
+            let used = prefix_w + who_w;
+            let rem = self.iw.saturating_sub(used);
+            if rem > 2 {
+                let det_text = format!("  {}", text::one_line(det));
+                let det_fit = text::truncate(&det_text, rem);
+                if cells_width(&[Span::raw(det_fit.as_str())]) <= rem && !det_fit.trim().is_empty()
+                {
+                    spans.push(Span::styled(det_fit, theme::muted()));
+                }
+            }
+        }
+        let mut header_row = self.body(spans, false);
+        if let Some(session_id) = clickable_sid {
+            // `box_body` prepends `│ ` (2 cols); `Row::indent` shifts for outer indents.
+            let x0 = (2 + prefix_w) as u16;
+            let x1 = x0 + who_w as u16;
+            header_row = header_row.zone(
+                x0,
+                x1,
+                Hit::OpenSession {
+                    session_id,
+                    target: resolved.jump_target,
+                },
+            );
+        }
+        let mut rows = vec![header_row];
+        if let Some(body) = resolved.body {
+            let rich_w = self.iw.saturating_sub(2).max(1);
+            let mut rich_rows = render_rich_text(&body, rich_w, theme::text());
+            let hidden = if let Some(limit) = self.preview_limit()
+                && rich_rows.len() > limit
+            {
+                let h = rich_rows.len() - limit;
+                rich_rows.truncate(limit);
+                h
+            } else {
+                0
+            };
+            for r in rich_rows {
+                let line_spans = if cells_width(&r.line.spans) > rich_w {
+                    truncate_spans_cells(r.line.spans, rich_w)
+                } else {
+                    r.line.spans
+                };
+                let mut spans = vec![Span::styled("┃ ", theme::fg(theme::INFO))];
+                spans.extend(line_spans);
+                let mut row = self.body(spans, r.soft);
+                row.soft_space = r.soft_space;
+                row.decor = r.decor;
+                row.skip = 4 + r.skip;
+                if let Some(e) = r.end {
+                    row.end = Some((4 + e).min((2 + self.iw) as u16));
+                }
+                rows.push(row);
+            }
+            if hidden > 0 {
+                rows.push(self.show_all_row(hidden));
+            }
         }
         rows
     }
@@ -1843,6 +1961,315 @@ pub(crate) fn styled_diff_lines(
         }
     }
     (rows, lines.len() - shown)
+}
+
+fn session_exists(cx: &Ctx<'_>, sid: &str) -> bool {
+    !sid.is_empty()
+        && (cx.live.iter().any(|s| s.live && s.id == sid) || cx.history.iter().any(|s| s.id == sid))
+}
+
+fn lookup_unique_session_id(cx: &Ctx<'_>, q: &str) -> Option<String> {
+    let q = q.trim();
+    if q.is_empty() {
+        return None;
+    }
+    if let Some(s) = cx
+        .live
+        .iter()
+        .filter(|s| s.live)
+        .chain(cx.history.iter())
+        .find(|s| s.id == q)
+    {
+        return Some(s.id.clone());
+    }
+    let mut matched_id: Option<&str> = None;
+    for s in cx.live.iter().filter(|s| s.live).chain(cx.history.iter()) {
+        if s.name == q {
+            match matched_id {
+                None => matched_id = Some(s.id.as_str()),
+                Some(prev) if prev == s.id => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    matched_id.map(str::to_string)
+}
+
+fn session_name_by_id(cx: &Ctx<'_>, sid: &str) -> Option<String> {
+    cx.live
+        .iter()
+        .filter(|s| s.live)
+        .chain(cx.history.iter())
+        .find(|s| s.id == sid)
+        .map(|s| s.name.clone())
+        .filter(|n| !n.trim().is_empty())
+}
+
+pub(crate) fn is_cross_session_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "send_message"
+            | "create_session"
+            | "resume_session"
+            | "read_session"
+            | "close_session"
+            | "message_status"
+    )
+}
+
+struct CrossSessionTarget {
+    who: String,
+    detail: Option<String>,
+    session_id: Option<String>,
+    jump_target: Option<JumpTarget>,
+    body: Option<String>,
+}
+
+fn input_trimmed_str(input: &Value, key: &str) -> Option<String> {
+    input
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn input_non_empty_raw(input: &Value, key: &str) -> Option<String> {
+    input
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+}
+
+fn meta_trimmed_str(meta: Option<&Value>, key: &str) -> Option<String> {
+    meta.and_then(|m| m.get(key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn extract_after_quoted_name(
+    out: &str,
+    prefix: &str,
+    id_prefix: &str,
+) -> Option<(Option<String>, Option<String>)> {
+    let idx = out.find(prefix)?;
+    let after_prefix = &out[idx + prefix.len()..];
+    let marker = format!("\" ({id_prefix}");
+    let close_idx = after_prefix.find(&marker)?;
+    let name = after_prefix[..close_idx].trim();
+    let after_marker = &after_prefix[close_idx + marker.len()..];
+    let end_paren = after_marker.find(')')?;
+    let sid = after_marker[..end_paren].trim();
+    let sid = (!sid.is_empty() && !sid.chars().any(char::is_whitespace)).then(|| sid.to_string());
+    let name = (!name.is_empty()).then(|| name.to_string());
+    Some((name, sid))
+}
+
+fn extract_quoted_session_name(out: &str, prefix: &str) -> Option<String> {
+    let idx = out.find(prefix)?;
+    let after_prefix = &out[idx + prefix.len()..];
+    let end_quote = after_prefix.find('"')?;
+    let name = after_prefix[..end_quote].trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+fn extract_message_status_output(out: &str) -> Option<(Option<String>, Option<String>)> {
+    let rest = out.trim_start().strip_prefix("Message ")?;
+    let to_idx = rest.find(" to \"")?;
+    let msg_id = rest[..to_idx].trim();
+    let after_to = &rest[to_idx + " to \"".len()..];
+    let end_quote = after_to.find("\":")?;
+    let name = after_to[..end_quote].trim();
+    Some((
+        (!name.is_empty()).then(|| name.to_string()),
+        (!msg_id.is_empty() && !msg_id.chars().any(char::is_whitespace))
+            .then(|| msg_id.to_string()),
+    ))
+}
+
+fn extract_output_message_id(out: &str) -> Option<String> {
+    for needle in ["Message id ", "message id "] {
+        if let Some(idx) = out.find(needle) {
+            let rest = out[idx + needle.len()..].trim_start();
+            let id: String = rest
+                .chars()
+                .take_while(|c| !c.is_whitespace() && !matches!(c, '.' | ')' | ',' | ';'))
+                .collect();
+            if !id.is_empty() {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn extract_output_session(tool_name: &str, out: &str) -> (Option<String>, Option<String>) {
+    match tool_name {
+        "send_message" => extract_after_quoted_name(out, "Delivered to \"", "").unwrap_or_default(),
+        "create_session" => {
+            extract_after_quoted_name(out, "Created session \"", "id ").unwrap_or_default()
+        }
+        "resume_session" => extract_after_quoted_name(out, "Resumed session \"", "id ")
+            .or_else(|| extract_after_quoted_name(out, "Session \"", "id "))
+            .unwrap_or_default(),
+        "close_session" => {
+            extract_after_quoted_name(out, "Closed session \"", "").unwrap_or_default()
+        }
+        "read_session" => (extract_quoted_session_name(out, "Session \""), None),
+        "message_status" => (
+            extract_message_status_output(out).and_then(|(name, _)| name),
+            None,
+        ),
+        _ => (None, None),
+    }
+}
+
+fn resolve_cross_session_target(t: &ToolCall<'_>, cx: &Ctx<'_>) -> CrossSessionTarget {
+    let (out_name, out_sid) = t
+        .output
+        .map(|o| extract_output_session(t.name, o))
+        .unwrap_or((None, None));
+    let meta_sid = meta_trimmed_str(t.meta, "session_id");
+    let meta_msg_id = meta_trimmed_str(t.meta, "message_id");
+    let out_msg_id = t.output.and_then(extract_output_message_id);
+
+    let (input_who, detail, body, jump_target) = match t.name {
+        "send_message" => {
+            let who = input_trimmed_str(t.input, "to");
+            let body = input_non_empty_raw(t.input, "message");
+            let msg_id = meta_msg_id.or(out_msg_id);
+            (who, None, body, msg_id.map(JumpTarget::MessageId))
+        }
+        "create_session" => {
+            let who = input_trimmed_str(t.input, "name");
+            let agent = input_trimmed_str(t.input, "agent").map(|a| format!("({a})"));
+            let body = input_non_empty_raw(t.input, "prompt");
+            let msg_id = meta_msg_id.or(out_msg_id);
+            let jump = Some(msg_id.map_or(JumpTarget::Seq(0), JumpTarget::MessageId));
+            (who, agent, body, jump)
+        }
+        "resume_session" => {
+            let who = input_trimmed_str(t.input, "session");
+            let body = input_non_empty_raw(t.input, "prompt");
+            let msg_id = meta_msg_id.or(out_msg_id);
+            (who, None, body, msg_id.map(JumpTarget::MessageId))
+        }
+        "read_session" => {
+            let who = input_trimmed_str(t.input, "session");
+            let page = t
+                .input
+                .get("page")
+                .and_then(Value::as_u64)
+                .map(|p| format!("page {p}"));
+            (who, page, None, None)
+        }
+        "close_session" => {
+            let who = input_trimmed_str(t.input, "session");
+            (who, None, None, None)
+        }
+        "message_status" => {
+            let input_msg_id = input_trimmed_str(t.input, "message_id");
+            let out_status_msg_id = t
+                .output
+                .and_then(extract_message_status_output)
+                .and_then(|(_, mid)| mid);
+            let msg_id = meta_msg_id.or(input_msg_id).or(out_status_msg_id);
+            (
+                None,
+                msg_id.clone(),
+                None,
+                msg_id.map(JumpTarget::MessageId),
+            )
+        }
+        _ => (None, None, None, None),
+    };
+
+    let session_id = meta_sid.or(out_sid).or_else(|| {
+        if t.name == "create_session" {
+            return None;
+        }
+        input_who
+            .as_deref()
+            .and_then(|q| lookup_unique_session_id(cx, q))
+            .or_else(|| {
+                out_name
+                    .as_deref()
+                    .and_then(|q| lookup_unique_session_id(cx, q))
+            })
+    });
+
+    let clickable = session_id
+        .as_deref()
+        .is_some_and(|sid| session_exists(cx, sid));
+
+    let (who, detail) = if t.name == "message_status" {
+        let resolved_who = out_name
+            .or_else(|| {
+                session_id
+                    .as_deref()
+                    .and_then(|sid| session_name_by_id(cx, sid))
+            })
+            .or_else(|| session_id.clone());
+        match resolved_who {
+            Some(w) => (w, detail),
+            None => (detail.unwrap_or_default(), None),
+        }
+    } else {
+        let w = input_who
+            .or(out_name)
+            .or_else(|| {
+                session_id
+                    .as_deref()
+                    .and_then(|sid| session_name_by_id(cx, sid))
+            })
+            .or_else(|| session_id.clone())
+            .unwrap_or_default();
+        (w, detail)
+    };
+
+    CrossSessionTarget {
+        who,
+        detail,
+        session_id: clickable.then_some(session_id).flatten(),
+        jump_target: clickable.then_some(jump_target).flatten(),
+        body,
+    }
+}
+
+fn truncate_spans_cells(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
+    use unicode_segmentation::UnicodeSegmentation;
+    if cells_width(&spans) <= max {
+        return spans;
+    }
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for s in spans {
+        let sw = cells_width(std::slice::from_ref(&s));
+        if used + sw <= max {
+            used += sw;
+            out.push(s);
+        } else {
+            let avail = max.saturating_sub(used);
+            let mut buf = String::new();
+            let mut w = 0usize;
+            for g in s.content.graphemes(true) {
+                let gw = text::gwidth(g);
+                if w + gw > avail {
+                    break;
+                }
+                w += gw;
+                buf.push_str(g);
+            }
+            if !buf.is_empty() {
+                out.push(Span::styled(buf, s.style));
+            }
+            break;
+        }
+    }
+    out
 }
 
 #[cfg(test)]

@@ -304,6 +304,8 @@ fn env<'a>(app: &'a App, now: i64, tick: u64) -> Env<'a> {
     Env {
         agents: app.agents(),
         models: app.models(),
+        live: &app.live,
+        history: &app.history_list,
         details: app.details,
         thinking: app.thinking,
         tick,

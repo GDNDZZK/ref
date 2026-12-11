@@ -1299,6 +1299,13 @@ fn find_col(term: &Terminal<TestBackend>, y: u16, sym: &str) -> Option<u16> {
     (0..buf.area.width).find(|&x| buf[(x, y)].symbol() == sym)
 }
 
+/// Column of the first occurrence of `needle` on row `y` of a `dump` string.
+fn find_text_col(s: &str, y: u16, needle: &str) -> Option<u16> {
+    let line = s.lines().nth(y as usize)?;
+    let idx = line.find(needle)?;
+    Some(text::width(&line[..idx]) as u16)
+}
+
 #[test]
 fn drag_selection_across_wrapped_cjk_lines() {
     use crossterm::event::{MouseButton, MouseEventKind};
@@ -1596,6 +1603,9 @@ fn ctx<'a>(details: bool) -> crate::ui::message::Ctx<'a> {
     crate::ui::message::Ctx {
         agents: &[],
         models: &[],
+        session_id: TEST_SESSION,
+        live: &[],
+        history: &[],
         toggled: None,
         show_all: None,
         details,
@@ -10427,6 +10437,10 @@ fn peer_and_spawn_collapse_by_default_click_name_opens_session_and_toggle_render
             msg("p1", Role::User, peer_src.clone(), ts(14, 5, 0), peer_raw),
             msg("s1", Role::User, spawn_src.clone(), ts(14, 5, 5), spawn_raw),
         ];
+        app.live = vec![
+            bg_session("ses_worker", "worker-1", SessionStatus::Idle, 0),
+            bg_session("ses_parent", "main", SessionStatus::Idle, 0),
+        ];
         app.views
             .get_mut(TEST_SESSION)
             .unwrap()
@@ -10471,15 +10485,22 @@ fn peer_and_spawn_collapse_by_default_click_name_opens_session_and_toggle_render
     let name_end_x = open_quote_x + text::width("worker-1") as u16;
     let close_quote_x = name_end_x + 1;
     {
+        let expected_target = Some(crate::ui::JumpTarget::ToolMatch {
+            kind: crate::ui::ToolMatchKind::PeerMessage,
+            needle: "pm_1".into(),
+        });
         let v = app.views.get_mut(TEST_SESSION).unwrap();
         assert!(matches!(
             v.chat.hit_at(name_x, peer_y),
-            Some(ref h) if matches!(h, Hit::OpenSession { session_id } if session_id == "ses_worker") && h.is_button()
+            Some(ref h)
+                if matches!(h, Hit::OpenSession { session_id, target } if session_id == "ses_worker" && *target == expected_target)
+                    && h.is_button()
         ));
         assert_eq!(
             v.chat.hit_at(name_end_x, peer_y),
             Some(Hit::OpenSession {
                 session_id: "ses_worker".into(),
+                target: expected_target,
             })
         );
         assert_eq!(
@@ -10560,6 +10581,9 @@ fn peer_and_spawn_collapse_by_default_click_name_opens_session_and_toggle_render
     let cx = crate::ui::message::Ctx {
         agents: &[],
         models: &[],
+        session_id: TEST_SESSION,
+        live: &[],
+        history: &[],
         toggled: None,
         show_all: None,
         details: false,
@@ -10610,9 +10634,13 @@ fn session_source_header_narrow_truncation_clamps_or_drops_open_session_zone() {
         ts(14, 6, 0),
         "body",
     );
+    let live = vec![bg_session("ses_worker", long_name, SessionStatus::Idle, 0)];
     let cx = crate::ui::message::Ctx {
         agents: &[],
         models: &[],
+        session_id: TEST_SESSION,
+        live: &live,
+        history: &[],
         toggled: None,
         show_all: None,
         details: false,
@@ -10643,7 +10671,7 @@ fn session_source_header_narrow_truncation_clamps_or_drops_open_session_zone() {
     );
     assert!(matches!(
         row.hit_at(open_zones[0].x0),
-        Some(Hit::OpenSession { session_id }) if session_id == "ses_worker"
+        Some(Hit::OpenSession { session_id, .. }) if session_id == "ses_worker"
     ));
     assert!(matches!(
         row.hit_at(open_zones[0].x1),
@@ -10665,4 +10693,1061 @@ fn session_source_header_narrow_truncation_clamps_or_drops_open_session_zone() {
         narrow_row.hit_at(3),
         Some(Hit::Toggle { msg, part: 0 }) if msg == "p_narrow"
     ));
+}
+
+#[test]
+fn nonexistent_sessions_have_no_underline_or_open_session_hit_and_invalidate_updates() {
+    use crate::ui::Hit;
+    use ratatui::style::Modifier;
+
+    let (mut app, mut rx) = test_app_with_requests(false);
+    app.details = true;
+    let inf = app.views[TEST_SESSION].info.clone();
+    let send_part = tool(
+        "c_send",
+        "send_message",
+        "Ping worker",
+        json!({"to": "worker-1", "message": "hello"}),
+        ToolState::Done,
+        Some("Delivered to \"worker-1\" (ses_worker). Message id msg_w1."),
+        ts(14, 1, 0),
+        Some(ts(14, 1, 1)),
+    );
+    let peer_msg = msg(
+        "p_missing",
+        Role::User,
+        MessageSource::Peer {
+            from_id: "ses_worker".into(),
+            from_name: "worker-1".into(),
+            msg_id: "msg_w0".into(),
+        },
+        ts(14, 0, 0),
+        "[Message from session \"worker-1\" (id ses_worker)]\nHi\n[Reply with send_message to \"ses_worker\"]",
+    );
+    let spawn_msg = msg(
+        "s_missing",
+        Role::User,
+        MessageSource::Spawn {
+            from_id: "ses_parent".into(),
+            from_name: "main".into(),
+        },
+        ts(14, 0, 1),
+        "[Session created by \"main\" (id ses_parent)]\nTask",
+    );
+    let assistant_msg = Message {
+        id: "a_send".into(),
+        role: Role::Assistant,
+        time: ts(14, 1, 0),
+        time_end: Some(ts(14, 1, 1)),
+        source: MessageSource::Human,
+        parts: vec![send_part],
+        model: None,
+        agent: None,
+        usage: None,
+        error: None,
+    };
+    app.views
+        .get_mut(TEST_SESSION)
+        .unwrap()
+        .load_snapshot(SessionSnapshot {
+            info: inf,
+            messages: vec![peer_msg, spawn_msg, assistant_msg],
+            more_before: false,
+            total_messages: 3,
+            start_seq: 0,
+            layout_metas: vec![],
+            last_compaction_seq: None,
+            pending_permissions: vec![],
+            pending_questions: vec![],
+            queued: vec![],
+        });
+    let _ = drain_requests(&mut rx);
+
+    // 1. Unknown sessions: neither Peer/Spawn headers nor send_message card get underline or Hit::OpenSession.
+    let (term, s) = render(&mut app, 100, 40);
+    assert!(s.contains("▸ ↘ message from \"worker-1\""), "{s}");
+    assert!(s.contains("▸ ↘ created by \"main\""), "{s}");
+    assert!(s.contains("→ worker-1"), "{s}");
+
+    let peer_y = s
+        .lines()
+        .position(|l| l.contains("▸ ↘ message from \"worker-1\""))
+        .unwrap() as u16;
+    let peer_x = find_text_col(&s, peer_y, "\"worker-1\"").unwrap() + 1;
+    assert_eq!(term.backend().buffer()[(peer_x, peer_y)].symbol(), "w");
+    assert!(
+        !term.backend().buffer()[(peer_x, peer_y)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    );
+
+    let spawn_y = s
+        .lines()
+        .position(|l| l.contains("▸ ↘ created by \"main\""))
+        .unwrap() as u16;
+    let spawn_x = find_text_col(&s, spawn_y, "\"main\"").unwrap() + 1;
+    assert_eq!(term.backend().buffer()[(spawn_x, spawn_y)].symbol(), "m");
+    assert!(
+        !term.backend().buffer()[(spawn_x, spawn_y)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    );
+
+    let tool_y = s.lines().position(|l| l.contains("→ worker-1")).unwrap() as u16;
+    let tool_x = find_text_col(&s, tool_y, "→ worker-1").unwrap() + text::width("→ ") as u16;
+    assert_eq!(term.backend().buffer()[(tool_x, tool_y)].symbol(), "w");
+    assert!(
+        !term.backend().buffer()[(tool_x, tool_y)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    );
+    {
+        let v = &app.views[TEST_SESSION];
+        assert!(!matches!(
+            v.chat.hit_at(peer_x, peer_y),
+            Some(Hit::OpenSession { .. })
+        ));
+        assert!(!matches!(
+            v.chat.hit_at(spawn_x, spawn_y),
+            Some(Hit::OpenSession { .. })
+        ));
+        assert_eq!(v.chat.hit_at(tool_x, tool_y), None);
+    }
+
+    // Clicking non-existent session name does not switch or send Attach.
+    crate::input::handle(
+        &mut app,
+        mouse(MouseEventKind::Down(MouseButton::Left), tool_x, tool_y),
+    );
+    crate::input::handle(
+        &mut app,
+        mouse(MouseEventKind::Up(MouseButton::Left), tool_x, tool_y),
+    );
+    assert_eq!(app.current.as_deref(), Some(TEST_SESSION));
+    assert!(drain_requests(&mut rx).is_empty());
+
+    // 2. When history loads `ses_worker` via HistoryBg, cache invalidates and `worker-1` becomes underlined & clickable.
+    let mut hist_worker = bg_session("ses_worker", "worker-1", SessionStatus::Idle, 0);
+    hist_worker.live = false;
+    app.req(
+        Request::ListHistory {
+            cwd: None,
+            limit: None,
+            offset: None,
+            exclude_live: None,
+            creator: None,
+            query: None,
+        },
+        crate::app::Pending::HistoryBg,
+    );
+    respond(
+        &mut app,
+        |p| matches!(p, crate::app::Pending::HistoryBg),
+        json!({ "sessions": [hist_worker] }),
+    );
+    let (term, s) = render(&mut app, 100, 40);
+    let peer_y = s
+        .lines()
+        .position(|l| l.contains("▸ ↘ message from \"worker-1\""))
+        .unwrap() as u16;
+    let peer_x = find_text_col(&s, peer_y, "\"worker-1\"").unwrap() + 1;
+    assert_eq!(term.backend().buffer()[(peer_x, peer_y)].symbol(), "w");
+    assert!(
+        term.backend().buffer()[(peer_x, peer_y)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    );
+    assert!(matches!(
+        app.views[TEST_SESSION].chat.hit_at(peer_x, peer_y),
+        Some(Hit::OpenSession { session_id, .. }) if session_id == "ses_worker"
+    ));
+    let tool_y = s.lines().position(|l| l.contains("→ worker-1")).unwrap() as u16;
+    let tool_x = find_text_col(&s, tool_y, "→ worker-1").unwrap() + text::width("→ ") as u16;
+    assert_eq!(term.backend().buffer()[(tool_x, tool_y)].symbol(), "w");
+    assert!(
+        term.backend().buffer()[(tool_x, tool_y)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    );
+    assert!(matches!(
+        app.views[TEST_SESSION].chat.hit_at(tool_x, tool_y),
+        Some(Hit::OpenSession { session_id, target })
+            if session_id == "ses_worker"
+                && target == Some(crate::ui::JumpTarget::MessageId("msg_w1".into()))
+    ));
+
+    // 3. When live/history removes the session, clickability is cleared on next render.
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Sessions {
+        sessions: vec![bg_session("ses_parent", "main", SessionStatus::Idle, 0)],
+    }));
+    let (term, s) = render(&mut app, 100, 40);
+    let spawn_y = s
+        .lines()
+        .position(|l| l.contains("▸ ↘ created by \"main\""))
+        .unwrap() as u16;
+    let spawn_x = find_text_col(&s, spawn_y, "\"main\"").unwrap() + 1;
+    assert_eq!(term.backend().buffer()[(spawn_x, spawn_y)].symbol(), "m");
+    assert!(
+        term.backend().buffer()[(spawn_x, spawn_y)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    );
+    assert!(matches!(
+        app.views[TEST_SESSION].chat.hit_at(spawn_x, spawn_y),
+        Some(Hit::OpenSession { session_id, .. }) if session_id == "ses_parent"
+    ));
+
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Sessions {
+        sessions: vec![],
+    }));
+    let (term, s) = render(&mut app, 100, 40);
+    let spawn_y = s
+        .lines()
+        .position(|l| l.contains("▸ ↘ created by \"main\""))
+        .unwrap() as u16;
+    let spawn_x = find_text_col(&s, spawn_y, "\"main\"").unwrap() + 1;
+    assert_eq!(term.backend().buffer()[(spawn_x, spawn_y)].symbol(), "m");
+    assert!(
+        !term.backend().buffer()[(spawn_x, spawn_y)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    );
+    assert!(!matches!(
+        app.views[TEST_SESSION].chat.hit_at(spawn_x, spawn_y),
+        Some(Hit::OpenSession { .. })
+    ));
+}
+
+#[test]
+fn cross_session_tools_render_rich_text_alignment_and_target_resolution() {
+    use crate::ui::{Hit, JumpTarget};
+    use ratatui::style::Modifier;
+
+    let live = vec![
+        bg_session("ses_w1", "worker-1", SessionStatus::Idle, 0),
+        bg_session("ses_c1", "child-1", SessionStatus::Idle, 0),
+        bg_session("ses_r1", "resumed-1", SessionStatus::Idle, 0),
+    ];
+    let mut hist_closed = bg_session("ses_closed", "old-worker", SessionStatus::Idle, 0);
+    hist_closed.live = false;
+    let history = vec![hist_closed];
+
+    let cx = crate::ui::message::Ctx {
+        agents: &[],
+        models: &[],
+        session_id: TEST_SESSION,
+        live: &live,
+        history: &history,
+        toggled: None,
+        show_all: None,
+        details: true,
+        thinking: false,
+        now: ref_proto::now_ms(),
+        tick: 0,
+        compact: false,
+        session_agent: "build",
+        stale: false,
+        context_start: false,
+    };
+
+    // Rich markdown + LaTeX + syntect code block + table in send_message.
+    let send_md =
+        "**Summary** $x^2$\n\n```rust\nlet v = 42;\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |";
+    let send_part = tool(
+        "t_send",
+        "send_message",
+        "Send report",
+        json!({"to": "worker-1", "message": send_md}),
+        ToolState::Done,
+        Some("Delivered to \"worker-1\" (ses_w1). Message id msg_s1."),
+        ts(14, 2, 0),
+        Some(ts(14, 2, 1)),
+    );
+    // Legacy create_session without meta or message_id -> defaults to JumpTarget::Seq(0).
+    let create_part = tool(
+        "t_create",
+        "create_session",
+        "Spawn child",
+        json!({"name": "child-1", "agent": "worker", "prompt": "Check **tests**"}),
+        ToolState::Done,
+        Some(
+            "Created session \"child-1\" (id ses_c1) with agent worker in /repo. It runs in the background; it will report back via a message.",
+        ),
+        ts(14, 2, 2),
+        Some(ts(14, 2, 3)),
+    );
+    // resume_session with prompt -> tool_detail shows session name, input_rows parses Delivered prompt (message id ...).
+    let resume_part = tool(
+        "t_resume",
+        "resume_session",
+        "Resume helper",
+        json!({"session": "resumed-1", "prompt": "Continue work"}),
+        ToolState::Done,
+        Some(
+            "Resumed session \"resumed-1\" (id ses_r1) (agent build, cwd /repo). Delivered prompt (message id msg_r1).",
+        ),
+        ts(14, 2, 4),
+        Some(ts(14, 2, 5)),
+    );
+    // read_session + close_session + message_status (resolving closed history session).
+    let read_part = tool(
+        "t_read",
+        "read_session",
+        "Read child",
+        json!({"session": "child-1", "page": 2}),
+        ToolState::Done,
+        Some("Session \"child-1\": messages 1–2 of 2 (page 2/2, newest first)"),
+        ts(14, 2, 6),
+        Some(ts(14, 2, 7)),
+    );
+    let close_part = tool(
+        "t_close",
+        "close_session",
+        "Close old",
+        json!({"session": "old-worker"}),
+        ToolState::Done,
+        Some("Closed session \"old-worker\" (ses_closed). It remains in history."),
+        ts(14, 2, 8),
+        Some(ts(14, 2, 9)),
+    );
+    let status_part = tool(
+        "t_status",
+        "message_status",
+        "Check status",
+        json!({"message_id": "msg_s1"}),
+        ToolState::Done,
+        Some("Message msg_s1 to \"worker-1\": read (the recipient has responded since)."),
+        ts(14, 2, 10),
+        Some(ts(14, 2, 11)),
+    );
+
+    let m = Message {
+        id: "m_tools".into(),
+        role: Role::Assistant,
+        time: ts(14, 2, 0),
+        time_end: Some(ts(14, 2, 11)),
+        source: MessageSource::Human,
+        parts: vec![
+            send_part,
+            create_part,
+            resume_part,
+            read_part,
+            close_part,
+            status_part,
+        ],
+        model: None,
+        agent: None,
+        usage: None,
+        error: None,
+    };
+
+    for w in [40usize, 80, 100] {
+        let rows = crate::ui::message::render(&m, &cx, w);
+        let texts: Vec<String> = rows.iter().map(|r| text::line_text(&r.line)).collect();
+        let joined = texts.join("\n");
+        assert!(
+            joined.contains("resume_session  Resume helper  resumed-1"),
+            "{joined}"
+        );
+        assert!(!joined.contains("\"message\":"), "{joined}");
+        assert!(!joined.contains("\"prompt\":"), "{joined}");
+        assert!(joined.contains("┃ Summary"), "{joined}");
+        assert!(joined.contains("x²"), "{joined}");
+        assert!(joined.contains("let v = 42;"), "{joined}");
+        assert!(joined.contains("┃ Check tests"), "{joined}");
+        assert!(joined.contains("→ worker-1"), "{joined}");
+        assert!(joined.contains("→ child-1"), "{joined}");
+        assert!(joined.contains("→ resumed-1"), "{joined}");
+        assert!(joined.contains("→ old-worker"), "{joined}");
+
+        // Every box row's right border aligns identically.
+        let drawn = box_rows(&rows, w as u16 + 4);
+        let mut idx = 0;
+        while idx < rows.len() {
+            if text::line_text(&rows[idx].line).contains('╭') {
+                let end = (idx..rows.len())
+                    .find(|&j| text::line_text(&rows[j].line).contains('╯'))
+                    .expect("box bottom");
+                let col0 = drawn[idx].1.expect("top right border");
+                for j in idx..=end {
+                    assert_eq!(
+                        drawn[j].1,
+                        Some(col0),
+                        "w={w} row {j} misaligned: {:?}",
+                        drawn[j].0
+                    );
+                }
+                idx = end + 1;
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    // Check exact Hit::OpenSession column offsets & JumpTargets at w=100.
+    let rows = crate::ui::message::render(&m, &cx, 100);
+    let open_hits: Vec<(usize, &crate::ui::Zone)> = rows
+        .iter()
+        .enumerate()
+        .flat_map(|(ri, r)| {
+            r.hits
+                .iter()
+                .filter(|z| matches!(z.hit, Hit::OpenSession { .. }))
+                .map(move |z| (ri, z))
+        })
+        .collect();
+    assert_eq!(
+        open_hits.len(),
+        6,
+        "expected 6 clickable tool rows: {open_hits:?}"
+    );
+    let expected = [
+        ("ses_w1", Some(JumpTarget::MessageId("msg_s1".into()))),
+        ("ses_c1", Some(JumpTarget::Seq(0))),
+        ("ses_r1", Some(JumpTarget::MessageId("msg_r1".into()))),
+        ("ses_c1", None),
+        ("ses_closed", None),
+        ("ses_w1", Some(JumpTarget::MessageId("msg_s1".into()))),
+    ];
+    for ((ri, zone), (exp_sid, exp_target)) in open_hits.iter().zip(expected.iter()) {
+        assert_eq!(
+            zone.hit,
+            Hit::OpenSession {
+                session_id: (*exp_sid).into(),
+                target: exp_target.clone(),
+            }
+        );
+        // Column immediately before x0 (`→ `) and at x1 must NOT trigger OpenSession.
+        assert_eq!(rows[*ri].hit_at(zone.x0 - 1), None);
+        assert_eq!(rows[*ri].hit_at(zone.x0), Some(&zone.hit));
+        assert_eq!(rows[*ri].hit_at(zone.x1 - 1), Some(&zone.hit));
+        assert_eq!(rows[*ri].hit_at(zone.x1), None);
+        // Underline modifier present on the target span.
+        assert!(
+            rows[*ri]
+                .line
+                .spans
+                .iter()
+                .any(|sp| sp.style.add_modifier.contains(Modifier::UNDERLINED))
+        );
+    }
+
+    // meta.session_id and meta.message_id override output parsing.
+    let mut meta_part = tool(
+        "t_meta",
+        "create_session",
+        "Spawn with meta",
+        json!({"name": "child-1", "agent": "worker", "prompt": "go"}),
+        ToolState::Done,
+        Some("Created session \"child-1\" (id ses_c1)."),
+        ts(14, 2, 12),
+        Some(ts(14, 2, 13)),
+    );
+    if let Part::Tool { meta, .. } = &mut meta_part {
+        *meta = Some(json!({"session_id": "ses_w1", "message_id": "msg_from_meta"}));
+    }
+    let meta_msg = Message {
+        id: "m_meta".into(),
+        role: Role::Assistant,
+        time: ts(14, 2, 12),
+        time_end: Some(ts(14, 2, 13)),
+        source: MessageSource::Human,
+        parts: vec![meta_part],
+        model: None,
+        agent: None,
+        usage: None,
+        error: None,
+    };
+    let meta_rows = crate::ui::message::render(&meta_msg, &cx, 80);
+    let meta_zone = meta_rows
+        .iter()
+        .flat_map(|r| r.hits.iter())
+        .find(|z| matches!(z.hit, Hit::OpenSession { .. }))
+        .expect("meta OpenSession zone");
+    assert_eq!(
+        meta_zone.hit,
+        Hit::OpenSession {
+            session_id: "ses_w1".into(),
+            target: Some(JumpTarget::MessageId("msg_from_meta".into())),
+        }
+    );
+
+    // Long rich-text body (> 200 lines) triggers preview_limit + ShowAll, then full view expands it.
+    let long_body = (1..=210)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let long_msg = Message {
+        id: "m_long".into(),
+        role: Role::Assistant,
+        time: 0,
+        time_end: Some(1),
+        source: MessageSource::Human,
+        parts: vec![tool(
+            "t_long",
+            "send_message",
+            "Long msg",
+            json!({"to": "worker-1", "message": long_body}),
+            ToolState::Done,
+            Some("Delivered to \"worker-1\" (ses_w1). Message id msg_l."),
+            0,
+            Some(1),
+        )],
+        model: None,
+        agent: None,
+        usage: None,
+        error: None,
+    };
+    let preview_rows = crate::ui::message::render(&long_msg, &cx, 80);
+    let preview_joined: String = preview_rows
+        .iter()
+        .map(|r| text::line_text(&r.line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        preview_joined.contains("10 more lines (click to show all)"),
+        "{preview_joined}"
+    );
+    assert!(!preview_joined.contains("line 210"), "{preview_joined}");
+    let mut all_set = std::collections::BTreeSet::new();
+    all_set.insert(0usize);
+    let mut cx_all = cx;
+    cx_all.show_all = Some(&all_set);
+    let full_rows = crate::ui::message::render(&long_msg, &cx_all, 80);
+    let full_joined: String = full_rows
+        .iter()
+        .map(|r| text::line_text(&r.line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(full_joined.contains("line 210"), "{full_joined}");
+    assert!(!full_joined.contains("click to show all"), "{full_joined}");
+}
+
+#[test]
+fn switch_to_session_target_resolves_in_window_older_meta_and_tool_probes() {
+    use crate::app::Pending;
+    use crate::ui::{JumpTarget, ToolMatchKind};
+    use ref_proto::{MessageLayoutMeta, PartLayoutMeta};
+
+    let make_user =
+        |id: &str, text_body: &str| msg(id, Role::User, MessageSource::Human, 1, text_body);
+    let make_meta = |seq: u64, id: &str, role: Role, tool_name: Option<&str>| MessageLayoutMeta {
+        seq,
+        id: id.into(),
+        role,
+        source_kind: "human".into(),
+        has_error: false,
+        parts: tool_name
+            .map(|tn| PartLayoutMeta {
+                kind: ref_proto::PART_KIND_TOOL.into(),
+                chars: 0,
+                lines: 0,
+                code_blocks: 0,
+                code_lines: 0,
+                tables: 0,
+                tool: Some(tn.into()),
+                tool_lines: 0,
+                width: None,
+                height: None,
+            })
+            .into_iter()
+            .collect(),
+    };
+
+    // 1. Forward JumpTarget::MessageId hitting inside snapshot window.
+    let (mut app, mut rx) = test_app_with_requests(false);
+    let _ = drain_requests(&mut rx);
+    app.switch_to_session_target("ses_w1", Some(JumpTarget::MessageId("m1".into())));
+    assert_eq!(app.current.as_deref(), Some("ses_w1"));
+    let msgs_w1: Vec<Message> = (0..5)
+        .map(|i| make_user(&format!("m{i}"), &format!("msg {i}")))
+        .collect();
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::Attach { sid, .. } if sid == "ses_w1"),
+        json!({
+            "snapshot": {
+                "info": bg_session("ses_w1", "worker-1", SessionStatus::Idle, 1),
+                "messages": msgs_w1,
+                "more_before": false,
+                "total_messages": 5,
+                "start_seq": 0,
+                "layout_metas": [],
+                "pending_permissions": [],
+                "pending_questions": [],
+                "queued": []
+            }
+        }),
+    );
+    assert_eq!(app.views["ses_w1"].pending_jump_seq, Some(1));
+    assert!(!app.views["ses_w1"].chat.follow);
+
+    // 2. Forward JumpTarget::MessageId found in `older_meta` -> sends Request::Messages and jumps.
+    let (mut app, mut rx) = test_app_with_requests(false);
+    let _ = drain_requests(&mut rx);
+    app.switch_to_session_target("ses_w2", Some(JumpTarget::MessageId("old_2".into())));
+    let older: Vec<MessageLayoutMeta> = (0..20)
+        .map(|i| make_meta(i, &format!("old_{i}"), Role::User, None))
+        .collect();
+    let tail_msgs: Vec<Message> = (20..30)
+        .map(|i| make_user(&format!("m{i}"), &format!("msg {i}")))
+        .collect();
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::Attach { sid, .. } if sid == "ses_w2"),
+        json!({
+            "snapshot": {
+                "info": bg_session("ses_w2", "worker-2", SessionStatus::Idle, 1),
+                "messages": tail_msgs,
+                "more_before": true,
+                "total_messages": 30,
+                "start_seq": 20,
+                "layout_metas": older,
+                "pending_permissions": [],
+                "pending_questions": [],
+                "queued": []
+            }
+        }),
+    );
+    let reqs = drain_requests(&mut rx);
+    assert!(
+        reqs.iter().any(|f| matches!(
+            &f.req,
+            Request::Messages { session_id, start_seq: Some(s), end_seq: Some(e), .. }
+                if session_id == "ses_w2" && *s <= 2 && 2 < *e
+        )),
+        "expected Messages request covering seq 2, got: {reqs:?}"
+    );
+    let page_0_20: Vec<Message> = (0..20)
+        .map(|i| make_user(&format!("old_{i}"), &format!("old {i}")))
+        .collect();
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::MessagesRange { sid, .. } if sid == "ses_w2"),
+        json!({ "messages": page_0_20, "more_before": false, "start_seq": 0 }),
+    );
+    assert_eq!(app.views["ses_w2"].pending_jump_seq, Some(2));
+    assert!(!app.views["ses_w2"].chat.follow);
+
+    // 3. Backward JumpTarget::ToolMatch::PeerMessage probing `older_meta` candidates (reverse order).
+    let (app, mut rx) = test_app_with_requests(false);
+    let mut app = app.with_message_window_size(5); // page_size = 5
+    let _ = drain_requests(&mut rx);
+    app.switch_to_session_target(
+        "ses_src",
+        Some(JumpTarget::ToolMatch {
+            kind: ToolMatchKind::PeerMessage,
+            needle: "msg_target".into(),
+        }),
+    );
+    // older_meta has [0..20): bash at 18, send_message at 16 (wrong needle), send_message at 3 (right needle!).
+    let mut older_src: Vec<MessageLayoutMeta> = (0..20)
+        .map(|i| make_meta(i, &format!("s_{i}"), Role::User, None))
+        .collect();
+    older_src[3] = make_meta(3, "s_3", Role::Assistant, Some("send_message"));
+    older_src[16] = make_meta(16, "s_16", Role::Assistant, Some("send_message"));
+    older_src[18] = make_meta(18, "s_18", Role::Assistant, Some("bash"));
+    let tail_src: Vec<Message> = (20..25)
+        .map(|i| make_user(&format!("s_{i}"), &format!("tail {i}")))
+        .collect();
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::Attach { sid, .. } if sid == "ses_src"),
+        json!({
+            "snapshot": {
+                "info": bg_session("ses_src", "main", SessionStatus::Idle, 1),
+                "messages": tail_src,
+                "more_before": true,
+                "total_messages": 25,
+                "start_seq": 20,
+                "layout_metas": older_src,
+                "pending_permissions": [],
+                "pending_questions": [],
+                "queued": []
+            }
+        }),
+    );
+    // First probe covers candidate seq 16 ([12..17)), skipping bash at 18!
+    let reqs1 = drain_requests(&mut rx);
+    assert!(
+        reqs1.iter().any(|f| matches!(
+            &f.req,
+            Request::Messages { session_id, start_seq: Some(12), end_seq: Some(17), .. }
+                if session_id == "ses_src"
+        )),
+        "expected first probe around seq 16, got: {reqs1:?}"
+    );
+    let wrong_page: Vec<Message> = (12..17)
+        .map(|i| {
+            if i == 16 {
+                Message {
+                    id: "s_16".into(),
+                    role: Role::Assistant,
+                    time: 0,
+                    time_end: Some(1),
+                    source: MessageSource::Human,
+                    parts: vec![tool(
+                        "c_other",
+                        "send_message",
+                        "other",
+                        json!({"to": "w", "message": "x"}),
+                        ToolState::Done,
+                        Some("Delivered to \"w\" (ses_w). Message id msg_other."),
+                        0,
+                        Some(1),
+                    )],
+                    model: None,
+                    agent: None,
+                    usage: None,
+                    error: None,
+                }
+            } else {
+                make_user(&format!("s_{i}"), "nope")
+            }
+        })
+        .collect();
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::MessagesRange { sid, .. } if sid == "ses_src"),
+        json!({ "messages": wrong_page, "more_before": true, "start_seq": 12 }),
+    );
+    // Second probe covers candidate seq 3 ([0..4)).
+    let reqs2 = drain_requests(&mut rx);
+    assert!(
+        reqs2.iter().any(|f| matches!(
+            &f.req,
+            Request::Messages { session_id, start_seq: Some(0), end_seq: Some(4), .. }
+                if session_id == "ses_src"
+        )),
+        "expected second probe around seq 3, got: {reqs2:?}"
+    );
+    let match_page: Vec<Message> = (0..4)
+        .map(|i| {
+            if i == 3 {
+                Message {
+                    id: "s_3".into(),
+                    role: Role::Assistant,
+                    time: 0,
+                    time_end: Some(1),
+                    source: MessageSource::Human,
+                    parts: vec![tool(
+                        "c_hit",
+                        "send_message",
+                        "hit",
+                        json!({"to": "w", "message": "x"}),
+                        ToolState::Done,
+                        Some("Delivered to \"w\" (ses_w). Message id msg_target."),
+                        0,
+                        Some(1),
+                    )],
+                    model: None,
+                    agent: None,
+                    usage: None,
+                    error: None,
+                }
+            } else {
+                make_user(&format!("s_{i}"), "nope")
+            }
+        })
+        .collect();
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::MessagesRange { sid, .. } if sid == "ses_src"),
+        json!({ "messages": match_page, "more_before": false, "start_seq": 0 }),
+    );
+    assert_eq!(app.views["ses_src"].loaded_start, 0);
+    assert_eq!(app.views["ses_src"].pending_jump_seq, Some(3));
+    assert!(!app.views["ses_src"].chat.follow);
+    // 4. Backward JumpTarget::ToolMatch::SpawnChild matching create_session in current window.
+    let spawn_msg = Message {
+        id: "s_spawn".into(),
+        role: Role::Assistant,
+        time: 0,
+        time_end: Some(1),
+        source: MessageSource::Human,
+        parts: vec![tool(
+            "c_spawn",
+            "create_session",
+            "Spawn child",
+            json!({"name": "kid", "agent": "worker", "prompt": "go"}),
+            ToolState::Done,
+            Some("Created session \"kid\" (id ses_kid) with agent worker in /repo."),
+            0,
+            Some(1),
+        )],
+        model: None,
+        agent: None,
+        usage: None,
+        error: None,
+    };
+    app.views.get_mut("ses_src").unwrap().replace_range(
+        vec![make_user("u0", "hi"), spawn_msg, make_user("u2", "next")],
+        0,
+    );
+    app.switch_to_session_target(
+        "ses_src",
+        Some(JumpTarget::ToolMatch {
+            kind: ToolMatchKind::SpawnChild,
+            needle: "ses_kid".into(),
+        }),
+    );
+    assert_eq!(app.views["ses_src"].pending_jump_seq, Some(1));
+    assert!(!app.views["ses_src"].chat.follow);
+
+    // 5. JumpTarget::Seq(0) (legacy create_session) fetches seq 0 when loaded_start > 0.
+    app.switch_to_session_target("ses_seq0", Some(JumpTarget::Seq(0)));
+    let tail_seq0: Vec<Message> = (10..15)
+        .map(|i| make_user(&format!("q_{i}"), &format!("q {i}")))
+        .collect();
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::Attach { sid, .. } if sid == "ses_seq0"),
+        json!({
+            "snapshot": {
+                "info": bg_session("ses_seq0", "seq0", SessionStatus::Idle, 1),
+                "messages": tail_seq0,
+                "more_before": true,
+                "total_messages": 15,
+                "start_seq": 10,
+                "layout_metas": [],
+                "pending_permissions": [],
+                "pending_questions": [],
+                "queued": []
+            }
+        }),
+    );
+    let seq0_reqs = drain_requests(&mut rx);
+    assert!(seq0_reqs.iter().any(|f| matches!(
+        &f.req,
+        Request::Messages { session_id, start_seq: Some(0), .. } if session_id == "ses_seq0"
+    )));
+    let page_seq0: Vec<Message> = (0..5)
+        .map(|i| make_user(&format!("q_{i}"), &format!("q {i}")))
+        .collect();
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::MessagesRange { sid, .. } if sid == "ses_seq0"),
+        json!({ "messages": page_seq0, "more_before": false, "start_seq": 0 }),
+    );
+    assert_eq!(app.views["ses_seq0"].loaded_start, 0);
+    assert_eq!(app.views["ses_seq0"].pending_jump_seq, Some(0));
+    assert!(!app.views["ses_seq0"].chat.follow);
+
+    // 6. Unmatched ToolMatch probe stops after exhausting candidates and stays at current position.
+    let mut miss_meta: Vec<MessageLayoutMeta> = (0..10)
+        .map(|i| make_meta(i, &format!("ms_{i}"), Role::User, None))
+        .collect();
+    miss_meta[4] = make_meta(4, "ms_4", Role::Assistant, Some("send_message"));
+    app.switch_to_session_target(
+        "ses_miss",
+        Some(JumpTarget::ToolMatch {
+            kind: ToolMatchKind::PeerMessage,
+            needle: "msg_missing".into(),
+        }),
+    );
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::Attach { sid, .. } if sid == "ses_miss"),
+        json!({
+            "snapshot": {
+                "info": bg_session("ses_miss", "miss", SessionStatus::Idle, 1),
+                "messages": (10..15).map(|i| make_user(&format!("ms_{i}"), "tail")).collect::<Vec<_>>(),
+                "more_before": true,
+                "total_messages": 15,
+                "start_seq": 10,
+                "layout_metas": miss_meta,
+                "pending_permissions": [],
+                "pending_questions": [],
+                "queued": []
+            }
+        }),
+    );
+    let miss_reqs = drain_requests(&mut rx);
+    assert!(miss_reqs.iter().any(|f| matches!(
+        &f.req,
+        Request::Messages { session_id, start_seq: Some(0), end_seq: Some(5), .. }
+            if session_id == "ses_miss"
+    )));
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::MessagesRange { sid, .. } if sid == "ses_miss"),
+        json!({
+            "messages": (0..5).map(|i| make_user(&format!("ms_{i}"), "miss")).collect::<Vec<_>>(),
+            "more_before": false,
+            "start_seq": 0
+        }),
+    );
+    assert!(drain_requests(&mut rx).is_empty());
+    assert_eq!(app.views["ses_miss"].loaded_start, 10);
+    assert!(app.views["ses_miss"].jump_probe.is_none());
+    assert_eq!(app.views["ses_miss"].pending_jump_seq, None);
+}
+
+#[test]
+fn attach_snapshot_with_cross_session_links_loads_history_for_clickability() {
+    use crate::app::Pending;
+    use crate::ui::Hit;
+    use ratatui::style::Modifier;
+
+    let (mut app, mut rx) = test_app_with_requests(false);
+    let _ = drain_requests(&mut rx);
+
+    // Plain snapshot without Peer/Spawn/cross-session tools does not trigger ListHistory.
+    app.switch_to_session("ses_plain");
+    let _ = drain_requests(&mut rx);
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::Attach { sid, .. } if sid == "ses_plain"),
+        json!({
+            "snapshot": {
+                "info": bg_session("ses_plain", "plain", SessionStatus::Idle, 1),
+                "messages": [msg("u1", Role::User, MessageSource::Human, 1, "hi")],
+                "more_before": false,
+                "total_messages": 1,
+                "start_seq": 0,
+                "layout_metas": [],
+                "pending_permissions": [],
+                "pending_questions": [],
+                "queued": []
+            }
+        }),
+    );
+    assert!(drain_requests(&mut rx).is_empty());
+    assert!(!app.history_inflight);
+
+    // Snapshot with Peer/Spawn/cross-session tool triggers ensure_history_loaded once.
+    app.switch_to_session("ses_chat");
+    let _ = drain_requests(&mut rx);
+    let peer_msg = msg(
+        "p_hist",
+        Role::User,
+        MessageSource::Peer {
+            from_id: "ses_closed_peer".into(),
+            from_name: "old-peer".into(),
+            msg_id: "pm_hist".into(),
+        },
+        ts(14, 0, 0),
+        "[Message from session \"old-peer\" (id ses_closed_peer)]\nHi",
+    );
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::Attach { sid, .. } if sid == "ses_chat"),
+        json!({
+            "snapshot": {
+                "info": bg_session("ses_chat", "chat", SessionStatus::Idle, 1),
+                "messages": [peer_msg],
+                "more_before": false,
+                "total_messages": 1,
+                "start_seq": 0,
+                "layout_metas": [],
+                "pending_permissions": [],
+                "pending_questions": [],
+                "queued": []
+            }
+        }),
+    );
+    let reqs = drain_requests(&mut rx);
+    assert!(
+        reqs.iter()
+            .any(|f| matches!(f.req, Request::ListHistory { .. })),
+        "expected ListHistory after Attach with Peer message, got: {reqs:?}"
+    );
+    assert!(app.history_inflight);
+
+    let mut closed_peer = bg_session("ses_closed_peer", "old-peer", SessionStatus::Idle, 0);
+    closed_peer.live = false;
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::HistoryBg),
+        json!({ "sessions": [closed_peer] }),
+    );
+    assert!(app.history_loaded);
+    assert!(!app.history_inflight);
+
+    let (term, s) = render(&mut app, 100, 30);
+    let peer_y = s
+        .lines()
+        .position(|l| l.contains("▸ ↘ message from \"old-peer\""))
+        .unwrap() as u16;
+    let peer_x = find_text_col(&s, peer_y, "\"old-peer\"").unwrap() + 1;
+    assert!(
+        term.backend().buffer()[(peer_x, peer_y)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    );
+    assert!(matches!(
+        app.views["ses_chat"].chat.hit_at(peer_x, peer_y),
+        Some(Hit::OpenSession { session_id, .. }) if session_id == "ses_closed_peer"
+    ));
+}
+
+#[test]
+fn failed_create_session_does_not_fallback_to_existing_session_by_name() {
+    use crate::ui::Hit;
+    use ratatui::style::Modifier;
+
+    let live = vec![bg_session(
+        "ses_existing",
+        "worker-1",
+        SessionStatus::Idle,
+        0,
+    )];
+    let cx = crate::ui::message::Ctx {
+        agents: &[],
+        models: &[],
+        session_id: TEST_SESSION,
+        live: &live,
+        history: &[],
+        toggled: None,
+        show_all: None,
+        details: true,
+        thinking: false,
+        now: ref_proto::now_ms(),
+        tick: 0,
+        compact: false,
+        session_agent: "build",
+        stale: false,
+        context_start: false,
+    };
+    let failed_create = tool(
+        "c_fail",
+        "create_session",
+        "Spawn duplicate",
+        json!({"name": "worker-1", "agent": "worker", "prompt": "hi"}),
+        ToolState::Error,
+        Some("Session named \"worker-1\" already exists"),
+        ts(14, 2, 0),
+        Some(ts(14, 2, 1)),
+    );
+    let m = Message {
+        id: "m_fail_create".into(),
+        role: Role::Assistant,
+        time: ts(14, 2, 0),
+        time_end: Some(ts(14, 2, 1)),
+        source: MessageSource::Human,
+        parts: vec![failed_create],
+        model: None,
+        agent: None,
+        usage: None,
+        error: None,
+    };
+    let rows = crate::ui::message::render(&m, &cx, 100);
+    assert!(
+        !rows
+            .iter()
+            .flat_map(|r| r.hits.iter())
+            .any(|z| matches!(z.hit, Hit::OpenSession { .. })),
+        "failed create_session without meta/output id must not link to existing session by name"
+    );
+    let header = rows
+        .iter()
+        .find(|r| text::line_text(&r.line).contains("→ worker-1"))
+        .expect("create_session input row");
+    assert!(
+        !header
+            .line
+            .spans
+            .iter()
+            .any(|sp| sp.style.add_modifier.contains(Modifier::UNDERLINED))
+    );
 }

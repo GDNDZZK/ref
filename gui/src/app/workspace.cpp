@@ -68,9 +68,13 @@ Workspace::Workspace(refgui::cli::LaunchOptions options, QString settingsPath, Q
 	connect(&m_connection, &refgui::workspace::Connection::toastReceived, this, &Workspace::toastFrom);
 	connect(&m_connection, &refgui::workspace::Connection::configChangedReceived, this, &Workspace::onConfigChanged);
 	connect(&m_directory, &refgui::workspace::SessionDirectory::liveChanged, this, &Workspace::onLiveChanged);
+	connect(&m_directory, &refgui::workspace::SessionDirectory::liveChanged, this, &Workspace::knownSessionsChanged);
 	connect(&m_directory, &refgui::workspace::SessionDirectory::historyLoadedChanged, this, &Workspace::historyLoadedChanged);
+	connect(&m_directory, &refgui::workspace::SessionDirectory::historyLoadedChanged, this, &Workspace::knownSessionsChanged);
+	connect(&m_directory, &refgui::workspace::SessionDirectory::sessionUpdated, this, &Workspace::knownSessionsChanged);
 	connect(&m_directory, &refgui::workspace::SessionDirectory::historyUpdated, this, [this] {
 		updateHistoryCreatorLabel();
+		emit knownSessionsChanged();
 		emit splitCreatorsChanged();
 		if(m_splitFilter != u"all"_s && m_splitFilter != u"user"_s)
 		{
@@ -181,6 +185,57 @@ Workspace* Workspace::create(QQmlEngine*, QJSEngine* jsEngine)
 QString Workspace::currentId() const
 {
 	return m_current == nullptr ? QString() : m_current->sessionId();
+}
+
+QVariantMap Workspace::knownSessions() const
+{
+	QVariantMap ids;
+	QHash<QString, int> liveCounts;
+	QHash<QString, QString> liveIds;
+	QHash<QString, int> persistedCounts;
+	QHash<QString, QString> persistedIds;
+	QSet<QString> allNames;
+	for(const refgui::proto::SessionInfo& info : m_directory.allSessions())
+	{
+		if(info.id.isEmpty())
+		{
+			continue;
+		}
+		ids.insert(info.id, true);
+		const QString name = info.name.trimmed();
+		if(name.isEmpty())
+		{
+			continue;
+		}
+		allNames.insert(name);
+		if(info.live)
+		{
+			liveCounts[name] += 1;
+			liveIds[name] = info.id;
+		}
+		else
+		{
+			persistedCounts[name] += 1;
+			persistedIds[name] = info.id;
+		}
+	}
+	QVariantMap names;
+	for(const QString& name : std::as_const(allNames))
+	{
+		const int liveCount = liveCounts.value(name, 0);
+		if(liveCount == 1)
+		{
+			names.insert(name, liveIds.value(name));
+		}
+		else if(liveCount == 0 && persistedCounts.value(name, 0) == 1)
+		{
+			names.insert(name, persistedIds.value(name));
+		}
+	}
+	return {
+		{u"ids"_s, ids},
+		{u"names"_s, names},
+	};
 }
 
 QString Workspace::effectiveCwd() const
@@ -753,7 +808,25 @@ void Workspace::setCurrent(ChatSession* session)
 	updateCommandContext();
 }
 
-void Workspace::openSession(const QString& sessionId)
+bool Workspace::hasJumpTarget(const QVariantMap& target)
+{
+	if(target.isEmpty())
+	{
+		return false;
+	}
+	if(target.contains(u"seq"_s) && !target.value(u"seq"_s).isNull())
+	{
+		return true;
+	}
+	if(!target.value(u"messageId"_s).toString().trimmed().isEmpty())
+	{
+		return true;
+	}
+	return !target.value(u"toolMatchKind"_s).toString().trimmed().isEmpty()
+	       && !target.value(u"toolMatchNeedle"_s).toString().trimmed().isEmpty();
+}
+
+void Workspace::openSession(const QString& sessionId, const QVariantMap& target)
 {
 	if(sessionId.isEmpty())
 	{
@@ -771,19 +844,37 @@ void Workspace::openSession(const QString& sessionId)
 			{
 				focusTile(sessionId);
 			}
+			if(hasJumpTarget(target))
+			{
+				if(ChatSession* tile = findSession(sessionId))
+				{
+					tile->jumpToTarget(target);
+				}
+			}
 			return;
 		}
-		leaveSplit(false, sessionId);
+		leaveSplit(false, sessionId, target);
 		return;
 	}
 	if(sessionId == currentId())
 	{
+		if(hasJumpTarget(target) && m_current != nullptr)
+		{
+			m_current->jumpToTarget(target);
+		}
 		return;
 	}
-	[](Workspace* self, QString id) -> QCoro::Task<> {
-		const Result<void> shown = co_await self->show(std::move(id));
-		self->toastFailure(shown);
-	}(this, sessionId);
+	[](QPointer<Workspace> self, QString id, QVariantMap jumpTarget) -> QCoro::Task<> {
+		const Result<void> shown = co_await self->show(id);
+		if(!self)
+		{
+			co_return;
+		}
+		if(!self->toastFailure(shown) && hasJumpTarget(jumpTarget) && self->m_current != nullptr && self->m_current->sessionId() == id)
+		{
+			self->m_current->jumpToTarget(jumpTarget);
+		}
+	}(QPointer<Workspace>(this), sessionId, target);
 }
 
 // Makes the session current: attaches it and puts it on screen.

@@ -16,6 +16,7 @@ import { RefError } from '../net/connection.ts'
 import type { RefApi } from '../net/api.ts'
 import type {
   Message,
+  MessageLayoutMeta,
   NamedImage,
   PermissionRequest,
   QuestionRequest,
@@ -26,6 +27,7 @@ import type {
 } from '../proto/generated'
 import type { Block } from './blocks.ts'
 import { QuestionForm } from './questionForm.ts'
+import { metaString } from './toolContent.ts'
 import { DEFAULT_MESSAGE_WINDOW_SIZE, Transcript } from './transcript.ts'
 
 // How this window is attached: `foreground` counts as a direct connection, `watching` only
@@ -53,6 +55,34 @@ export interface ChatSessionDeps {
   notify(level: ToastLevel, text: string): void
   // Undo took a prompt back: the composer of the session gets its text and pictures.
   draftRestored(sessionId: string, text: string, images: NamedImage[]): void
+}
+
+export interface SessionJumpTarget {
+  messageId?: string
+  seq?: number
+  toolMatch?: {
+    kind: 'peer_msg' | 'spawn_child'
+    needle: string
+  }
+}
+
+const MAX_RESOLVE_REQUESTS = 8
+const PEER_MSG_TOOLS = ['send_message', 'resume_session']
+const SPAWN_CHILD_TOOLS = ['create_session']
+
+function matchesToolTarget(
+  message: Message,
+  toolMatch: NonNullable<SessionJumpTarget['toolMatch']>,
+): boolean {
+  if (message.role !== 'assistant' || !toolMatch.needle) return false
+  const toolNames = toolMatch.kind === 'peer_msg' ? PEER_MSG_TOOLS : SPAWN_CHILD_TOOLS
+  const metaKey = toolMatch.kind === 'peer_msg' ? 'message_id' : 'session_id'
+  for (const part of message.parts) {
+    if (part.type !== 'tool' || !toolNames.includes(part.name)) continue
+    if (metaString(part.meta, metaKey) === toolMatch.needle) return true
+    if (typeof part.output === 'string' && part.output.includes(toolMatch.needle)) return true
+  }
+  return false
 }
 
 // The backend's answer to a reply for a question or permission nobody waits for any more.
@@ -97,6 +127,7 @@ export class ChatSession {
     thinkingExpanded: false,
     detailsExpanded: false,
     compactionStream: emptyCompactionStream(),
+    pendingScrollSeq: undefined as number | undefined,
   })
   private readonly deps: ChatSessionDeps
   private readonly scope: EffectScope = effectScope()
@@ -107,6 +138,7 @@ export class ChatSession {
   private readonly forms = new Map<string, QuestionForm>() // call id -> what the user chose so far
   private windowSerial = 0
   private windowSize = DEFAULT_MESSAGE_WINDOW_SIZE
+  private olderMeta: MessageLayoutMeta[] = []
 
   // `info` is what the session list already knows, so the session can be shown before it is attached.
   constructor(id: string, deps: ChatSessionDeps, info?: SessionInfo) {
@@ -243,6 +275,46 @@ export class ChatSession {
     return this.transcript.seqOf(messageId)
   }
 
+  get pendingScrollSeq(): number | undefined {
+    return this.state.pendingScrollSeq
+  }
+
+  requestScrollToSeq(seq: number): void {
+    this.state.pendingScrollSeq = seq
+  }
+
+  consumePendingScrollSeq(): number | undefined {
+    const seq = this.state.pendingScrollSeq
+    this.state.pendingScrollSeq = undefined
+    return seq
+  }
+
+  async resolveMessageSeq(target: SessionJumpTarget): Promise<number | undefined> {
+    if (target.seq !== undefined) return target.seq
+    if (target.messageId) {
+      const inWindow = this.transcript.seqOf(target.messageId)
+      if (inWindow !== undefined) return inWindow
+      const inOlder = this.olderMeta.find((entry) => entry.id === target.messageId)?.seq
+      if (inOlder !== undefined) return inOlder
+      if (this.olderMeta.length === 0 && this.transcript.loadedStart > 0) {
+        return this.scanBackwardForSeq((message) => message.id === target.messageId)
+      }
+      return undefined
+    }
+    if (target.toolMatch) {
+      const toolMatch = target.toolMatch
+      const inWindow = this.transcript.findMessageSeq((message) => matchesToolTarget(message, toolMatch))
+      if (inWindow !== undefined) return inWindow
+      if (this.olderMeta.length > 0) {
+        return this.probeOlderMetaForTool(toolMatch)
+      }
+      if (this.transcript.loadedStart > 0) {
+        return this.scanBackwardForSeq((message) => matchesToolTarget(message, toolMatch))
+      }
+    }
+    return undefined
+  }
+
   get pendingPermission(): PermissionRequest | undefined {
     return this.state.permissions[0]
   }
@@ -285,6 +357,7 @@ export class ChatSession {
   async attach(foreground: boolean): Promise<void> {
     const snapshot = await this.deps.api().attach(this.id, foreground, this.transcript.pageSize)
     this.cancelWindowLoads()
+    this.state.pendingScrollSeq = undefined
     this.transcript = markRaw(this.newTranscript())
     this.state.attachment = foreground ? 'foreground' : 'watching'
     this.state.loaded = true
@@ -347,6 +420,7 @@ export class ChatSession {
     if (event.type === 'message') this.recordMessageImages([event.message])
     else if (event.type === 'reset') {
       this.cancelWindowLoads()
+      this.olderMeta = event.layout_metas ?? []
       this.messageImages.clear()
       this.recordMessageImages(event.messages)
       this.clearCompactionStream()
@@ -366,6 +440,7 @@ export class ChatSession {
       .api()
       .attach(this.id, this.state.attachment === 'foreground', this.transcript.pageSize)
     this.cancelWindowLoads()
+    this.state.pendingScrollSeq = undefined
     this.applySnapshot(snapshot)
   }
 
@@ -475,6 +550,7 @@ export class ChatSession {
     this.state.jumping = true
     this.state.olderError = ''
     this.state.newerError = ''
+    this.state.pendingScrollSeq = undefined
     try {
       const snapshot = await this.deps
         .api()
@@ -631,6 +707,8 @@ export class ChatSession {
 
   dispose(): void {
     this.cancelWindowLoads()
+    this.state.pendingScrollSeq = undefined
+    this.olderMeta = []
     this.images.clear()
     this.messageImages.clear()
     this.scope.stop()
@@ -683,6 +761,7 @@ export class ChatSession {
   }
 
   private applySnapshot(snapshot: SessionSnapshot): void {
+    this.olderMeta = snapshot.layout_metas ?? []
     this.messageImages.clear()
     this.clearCompactionStream()
     this.recordMessageImages(snapshot.messages)
@@ -759,5 +838,77 @@ export class ChatSession {
     const cur = this.state.compactionStream
     if (!cur.active && !cur.text && !cur.reasoning && !cur.model && !cur.note) return
     this.state.compactionStream = emptyCompactionStream()
+  }
+
+  private async probeOlderMetaForTool(
+    toolMatch: NonNullable<SessionJumpTarget['toolMatch']>,
+  ): Promise<number | undefined> {
+    const api = this.deps.api()
+    const toolNames = toolMatch.kind === 'peer_msg' ? PEER_MSG_TOOLS : SPAWN_CHILD_TOOLS
+    const candidates: number[] = []
+    for (let i = this.olderMeta.length - 1; i >= 0; i--) {
+      const meta = this.olderMeta[i]!
+      if (meta.seq >= this.transcript.loadedStart && meta.seq < this.transcript.loadedEnd) continue
+      if (meta.role !== 'assistant') continue
+      if (
+        meta.parts.some((part) => part.kind === 'tool' && part.tool != null && toolNames.includes(part.tool))
+      ) {
+        candidates.push(meta.seq)
+      }
+    }
+    if (candidates.length === 0) return undefined
+    const generation = this.state.generation
+    const pageSize = this.transcript.pageSize
+    const covered: Array<{ start: number; end: number }> = []
+    const probedExact = new Set<number>()
+    let requests = 0
+    for (const candidateSeq of candidates) {
+      if (requests >= MAX_RESOLVE_REQUESTS || generation !== this.state.generation) break
+      if (covered.some((range) => candidateSeq >= range.start && candidateSeq < range.end)) continue
+      const endSeq = Math.max(1, candidateSeq + 1)
+      const startSeq = Math.max(0, endSeq - pageSize)
+      requests += 1
+      const page = await api.messagesRange(this.id, startSeq, endSeq, endSeq - startSeq)
+      if (generation !== this.state.generation) return undefined
+      const actualStart = page.start_seq ?? startSeq
+      const actualEnd = actualStart + page.messages.length
+      if (page.messages.length > 0) covered.push({ start: actualStart, end: actualEnd })
+      for (let i = page.messages.length - 1; i >= 0; i--) {
+        if (matchesToolTarget(page.messages[i]!, toolMatch)) return actualStart + i
+      }
+      if (candidateSeq >= actualEnd && requests < MAX_RESOLVE_REQUESTS && !probedExact.has(candidateSeq)) {
+        probedExact.add(candidateSeq)
+        requests += 1
+        const exactPage = await api.messagesRange(this.id, candidateSeq, candidateSeq + 1, 1)
+        if (generation !== this.state.generation) return undefined
+        const exactStart = exactPage.start_seq ?? candidateSeq
+        for (let i = exactPage.messages.length - 1; i >= 0; i--) {
+          if (matchesToolTarget(exactPage.messages[i]!, toolMatch)) return exactStart + i
+        }
+      }
+    }
+    return undefined
+  }
+
+  private async scanBackwardForSeq(predicate: (message: Message) => boolean): Promise<number | undefined> {
+    const api = this.deps.api()
+    const generation = this.state.generation
+    const pageSize = this.transcript.pageSize
+    let cursor = this.transcript.loadedStart
+    let requests = 0
+    while (cursor > 0 && requests < MAX_RESOLVE_REQUESTS && generation === this.state.generation) {
+      const startSeq = Math.max(0, cursor - pageSize)
+      requests += 1
+      const page = await api.messagesRange(this.id, startSeq, cursor, cursor - startSeq)
+      if (generation !== this.state.generation) return undefined
+      if (page.messages.length === 0) break
+      const actualStart = page.start_seq ?? startSeq
+      for (let i = page.messages.length - 1; i >= 0; i--) {
+        if (predicate(page.messages[i]!)) return actualStart + i
+      }
+      if (actualStart >= cursor) break
+      cursor = actualStart
+    }
+    return undefined
   }
 }
