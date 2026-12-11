@@ -35,7 +35,7 @@
 - **原生 Qt 桌面 GUI（`ref-gui`），而非 Electron 套壳。** `ref-gui` 直接基于 Qt 6 / Qt Quick 原生渲染，不内嵌浏览器外壳，在高并发分屏视图下依然流畅跟手，并提供原生两态置顶悬浮球与系统通知。配套的 `ref-web` 内嵌轻量 Vue 3 前端（支持可选 HTTPS 与 XChaCha20-Poly1305 信道加密），便于跨设备、手机与局域网访问。
 - **彻底的服务端-界面分离。** `ref-server` 负责运行会话、智能体循环、LLM 调用、工具与权限；`ref`、`ref-gui` 和 `ref-web` 共用同一后端，支持交互式热切换本地或远程后端（可临时切换或设为默认），终端、桌面 GUI 与浏览器可同时打开同一会话并无缝接力。按需拉起的本地 `ref-server` 会在最后一个窗口断开时退出；自行启动 `ref-server` 即可在无窗口打开时持续运行会话。
 - **原生多会话编排与分屏监控。** 子会话拥有独立身份（唯一 Peer 名称、创建者与根任务归属）及后端跨会话协作原语（`create_session`、`send_message`、`message_status`、`read_session`、`resume_session`、`close_session`、`list_sessions`）。分屏视图实时平铺全部后台会话，支持同源根任务色标、按直接父会话筛选、二次点击取消聚焦以及选中卡片随时人工接管；可通过暂存组（Stash）批量保存与恢复运行中的会话工作集。
-- **面向大型仓库与超长会话的工程细节。** Hashline 锚定编辑（`[path#TAG]`）会在文件视图过期时校验或重映射行号，避免写坏文件；细粒度工具权限（按命令、路径与 URL 模式配置允许/询问/拒绝）结合编辑预览 diff 与执行前可取消倒计时，兼顾效率与安全；依托 SQLite 区间按需加载与连续消息滑动窗口（默认 50 条），上万条消息的超长会话也能秒开并流畅浏览；此外，ref 还内置右侧零请求拖拽预览滑块、`N / 总数` 快捷跳转、自动上下文压缩、限流与服务中断无限重试，以及跨提供商图片自动缩放。
+- **面向大型仓库与超长会话的工程细节。** Hashline 锚定编辑（`[path#TAG]`）会在文件视图过期时校验或重映射行号，避免写坏文件；细粒度工具权限（按命令、路径与 URL 模式配置允许/询问/拒绝）结合编辑预览 diff 与执行前可取消倒计时，兼顾效率与安全；依托 SQLite 区间按需加载与连续消息滑动窗口（默认 50 条），上万条消息的超长会话也能秒开并流畅浏览；此外，ref 还支持 Mermaid 图表、LaTeX 数学公式与 CJK 友好 Markdown 渲染，并内置右侧零请求拖拽预览滑块、`N / 总数` 快捷跳转、自动上下文压缩、限流与服务中断无限重试，以及跨提供商图片自动缩放。
 - **多模型中立、可视化配置与 MCP。** 原生支持 Anthropic Messages、OpenAI Responses 及任意兼容 OpenAI 的 Chat Completions 端点（支持按智能体与 `small_model` 独立配置推理变体；无原生 Gemini 或 Bedrock 客户端），支持 stdio 与 Streamable HTTP 的 MCP 服务器，内置支持热重载的图形化 `ref.json` 多方案配置编辑器与完整中英双语界面。
 - **支持 Linux、macOS 与 Windows**（x86_64 与 arm64）。
 
@@ -47,7 +47,7 @@
 
 <img src="docs/images/gui-permission-card-zh.png" alt="ref-gui：一次编辑正在等待授权" width="720">
 
-<sub><b>桌面 GUI</b>（<code>ref-gui</code>）。工具正在等待授权：允许（a）、本会话内允许（s）或拒绝（d）。</sub>
+<sub><b>桌面 GUI</b>（<code>ref-gui</code>）。工具正在等待授权：允许（<code>Ctrl+Enter</code> / <code>Cmd+Enter</code>）、本会话内允许（<code>Ctrl+Shift+Enter</code> / <code>Cmd+Shift+Enter</code>）或拒绝（<code>Esc</code>）。</sub>
 
 <img src="docs/images/web-split-view-zh.png" alt="ref-web：浏览器中的分屏视图" width="720">
 
@@ -81,7 +81,7 @@
 | Windows x86_64 | `x86_64-pc-windows-msvc.zip` |
 | Windows arm64 | `aarch64-pc-windows-msvc.zip` |
 
-例如 `ref-tui-v0.2.6-x86_64-unknown-linux-gnu.tar.gz`。解压后，请将程序放到 `PATH` 中的**同一个目录**下；每个界面都会在自身所在目录中查找 `ref-server`：
+例如 `ref-tui-v0.2.7-x86_64-unknown-linux-gnu.tar.gz`。解压后，请将程序放到 `PATH` 中的**同一个目录**下；每个界面都会在自身所在目录中查找 `ref-server`：
 
 ```bash
 tar -xzf ref-tui-*.tar.gz
@@ -151,7 +151,7 @@ GUI 使用 CMake 和 Qt 单独构建，参见[开发](docs/development.zh-CN.md#
 ## 致谢
 
 - TUI 参考了 [anomalyco/opencode](https://github.com/anomalyco/opencode)。
-- 部分工具参考了 anomalyco/opencode 和 [can1357/oh-my-pi](https://github.com/can1357/oh-my-pi)。
+- 部分工具参考了 [anomalyco/opencode](https://github.com/anomalyco/opencode) 和 [can1357/oh-my-pi](https://github.com/can1357/oh-my-pi)。
 - GUI 改编自 LightBlueCube/qutie 的早期版本。
 
 ## 许可证

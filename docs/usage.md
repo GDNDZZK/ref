@@ -73,8 +73,10 @@ When you start `ref`, it resolves the backend from `--server`, then any saved de
 ## Reading the transcript
 
 - Every message shows its time: your prompts, each reply (start, end, duration and tokens) and each tool call (start and duration).
-- A collapsed tool call shows the tool name and the `purpose` the model gave. Click it to see the input and output. `ctrl+x d` expands all of them.
+- A collapsed tool call shows the tool name and the `purpose` the model gave. Click it to see the input and output (`ctrl+x d` expands all of them). Expanded `bash` cards show the effective `timeout` (`no timeout` when `0`, capped at `3600s`, defaulting to `120s` while running or waiting) and `cwd` even before the command finishes.
 - Collapsed reasoning shows its latest characters on one line, updated live. `ctrl+x t` expands it.
+- Replies, cross-session messages, and cross-session tool cards share unified rich-text rendering: CJK-friendly CommonMark emphasis (such as `**“...”**` next to CJK punctuation), syntax-highlighted code blocks, tables, and zero-dependency LaTeX math (inline Unicode symbols and 2D terminal layout for display `$$...$$` / `\[...\]` blocks).
+- Messages from another session (`message from "..."`) or a parent session (`created by "..."`) strip their transport envelope lines and start collapsed to their header row (click to expand); when the source session exists (checked against live sessions, history, and on-demand backend lookup via `resolve_sessions`), only the quoted session name is underlined and clickable to jump directly to the originating message or call in that session. Cross-session tool cards (`send_message`, `create_session`, `resume_session`, `read_session`, `close_session`, `message_status`) provide the same rich-text rendering and target-session jump links.
 - The view follows the end of the conversation while new output arrives. Scroll up (mouse wheel, `page up` or `shift+↑`) to stop following; scrolling back to the bottom (`end` or `ctrl+alt+g`) follows again.
 - Select text with the mouse: drag, double click for a word, triple click for a line. Selecting does not copy. Copy with `ctrl+c` or a right click (`y` also copies a transcript selection). Typing replaces a selection in the input box.
 - `⧉ copy` under a message copies its raw markdown. `ctrl+x y` copies the last reply.

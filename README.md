@@ -35,7 +35,7 @@ Multiple sessions work side by side, coordinate via cross-session primitives, an
 - **Native Qt desktop (`ref-gui`), not Electron.** Built directly on Qt 6 / Qt Quick instead of a bundled browser shell, `ref-gui` stays responsive under high-concurrency split views and provides a native two-state always-on-top floating ball and system notifications. Alongside it, `ref-web` serves an embedded lightweight Vue 3 UI (with optional HTTPS and XChaCha20-Poly1305 channel sealing) for cross-device, mobile, and LAN access.
 - **Complete server–interface separation.** `ref-server` runs sessions, the agent loop, LLM calls, tools, and permissions; `ref`, `ref-gui`, and `ref-web` share the same backend, support interactive hot-switching between local and remote endpoints (temporary or saved default), and let terminal, desktop, and browser view and hand off the same session simultaneously. A lazily started local `ref-server` exits when the last window disconnects; start `ref-server` yourself to keep sessions running with no window open.
 - **First-class multi-session orchestration & split monitoring.** Sub-sessions have independent identities (unique peer names, creators, and root-task tracking) and backend cross-session primitives (`create_session`, `send_message`, `message_status`, `read_session`, `resume_session`, `close_session`, `list_sessions`). Split view tiles all background sessions live with root-task color coding, direct-parent creator filtering, click-again unfocus, and instant takeover on the focused tile; stash groups save and restore working sets of live sessions in bulk.
-- **Engineered for large repositories & ultra-long sessions.** Hashline-anchored edits (`[path#TAG]`) detect or remap stale file views instead of corrupting files; per-tool permissions (`allow` / `ask` / `deny` by command, path, and URL patterns) pair with edit/write preview diffs and cancellable pre-execution countdowns; SQLite range loading plus a continuous sliding message window (default 50 messages) lets transcripts with tens of thousands of messages open instantaneously; ref also includes a zero-request drag scrubber, `N / total` jump navigation, automatic context compaction, unlimited retries for rate limits and outages, and automatic image downscaling.
+- **Engineered for large repositories & ultra-long sessions.** Hashline-anchored edits (`[path#TAG]`) detect or remap stale file views instead of corrupting files; per-tool permissions (`allow` / `ask` / `deny` by command, path, and URL patterns) pair with edit/write preview diffs and cancellable pre-execution countdowns; SQLite range loading plus a continuous sliding message window (default 50 messages) lets transcripts with tens of thousands of messages open instantaneously; ref also renders Mermaid diagrams, LaTeX math, and CJK-friendly Markdown, and includes a zero-request drag scrubber, `N / total` jump navigation, automatic context compaction, unlimited retries for rate limits and outages, and automatic image downscaling.
 - **Open multi-provider stack, visual config & MCP.** Supports Anthropic Messages, OpenAI Responses, and any OpenAI-compatible Chat Completions endpoint (with per-agent and `small_model` reasoning variants; no native Gemini or Bedrock client), MCP servers over stdio and Streamable HTTP, a built-in visual `ref.json` multi-profile editor with hot reload, and full English / Simplified Chinese UI.
 - **Linux, macOS, and Windows**, on x86_64 and arm64.
 
@@ -47,7 +47,7 @@ All three show the same sessions, and a session can be open in several of them a
 
 <img src="docs/images/gui-permission-card.png" alt="ref-gui: an edit waits for permission" width="720">
 
-<sub><b>Desktop GUI</b> (<code>ref-gui</code>). A tool waits for permission: allow (a), allow for the session (s), or deny (d).</sub>
+<sub><b>Desktop GUI</b> (<code>ref-gui</code>). A tool waits for permission: allow (<code>Ctrl+Enter</code> / <code>Cmd+Enter</code>), allow for the session (<code>Ctrl+Shift+Enter</code> / <code>Cmd+Shift+Enter</code>), or deny (<code>Esc</code>).</sub>
 
 <img src="docs/images/web-split-view.png" alt="ref-web: the split view in a browser" width="720">
 
@@ -81,7 +81,7 @@ Pick an interface, then get the archive for your system from the [latest release
 | Windows x86_64 | `x86_64-pc-windows-msvc.zip` |
 | Windows arm64 | `aarch64-pc-windows-msvc.zip` |
 
-For example, `ref-tui-v0.2.6-x86_64-unknown-linux-gnu.tar.gz`. Unpack it and put the programs **in the same directory** on your `PATH`; each interface looks for `ref-server` next to itself:
+For example, `ref-tui-v0.2.7-x86_64-unknown-linux-gnu.tar.gz`. Unpack it and put the programs **in the same directory** on your `PATH`; each interface looks for `ref-server` next to itself:
 
 ```bash
 tar -xzf ref-tui-*.tar.gz
@@ -151,7 +151,7 @@ Keys in the terminal UI:
 ## Acknowledgements
 
 - The TUI is modeled on [anomalyco/opencode](https://github.com/anomalyco/opencode).
-- Some tools are modeled on anomalyco/opencode and [can1357/oh-my-pi](https://github.com/can1357/oh-my-pi).
+- Some tools are modeled on [anomalyco/opencode](https://github.com/anomalyco/opencode) and [can1357/oh-my-pi](https://github.com/can1357/oh-my-pi).
 - The GUI is adapted from an early version of LightBlueCube/qutie.
 
 ## License

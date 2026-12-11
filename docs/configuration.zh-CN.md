@@ -300,7 +300,7 @@ ref 在 `~/.config/opencode/`、`~/.config/ref/` 以及每个项目的 `.opencod
 每次工具调用在运行前都会按权限规则检查，结果是以下之一：
 
 - `allow`：运行。
-- `ask`：由界面提示确认。`a` 允许本次调用，`s` 在本会话剩余时间内允许该工具的所有调用，`d` 拒绝。
+- `ask`：由界面提示确认。`ctrl+enter`（macOS 上为 `cmd+enter`，TUI 中亦可用 `ctrl+y`）允许本次调用，`ctrl+shift+enter`（macOS 上为 `cmd+shift+enter`，TUI 中亦可用 `ctrl+s`）在本会话剩余时间内允许该工具的所有调用，`esc` 拒绝。
 - `deny`：拒绝。模型会收到错误并继续工作。
 
 `auto`、`yes` 和 `true` 也表示 allow；`confirm` 和 `prompt` 表示 ask；`reject`、`no` 和 `false` 表示 deny。
@@ -340,7 +340,7 @@ ref 在 `~/.config/opencode/`、`~/.config/ref/` 以及每个项目的 `.opencod
 
 ## 工具延迟
 
-**ref** 工具延迟使 ref 在运行工具调用前等待一段时间，以便你先审阅内容。界面会显示倒计时，倒计时期间按 `esc` 可取消该调用。
+**ref** 工具延迟使 ref 在运行工具调用前等待一段时间，以便你先审阅内容。界面会显示倒计时：*立即执行*（`ctrl+enter`，macOS 上为 `cmd+enter`，TUI 中亦可用 `ctrl+y`）可跳过剩余等待并立即运行，按 `esc` 则取消该调用。
 
 ```jsonc
 "delay": { "*": 0, "bash": 2, "delete": 5, "mcp_*": 1 }

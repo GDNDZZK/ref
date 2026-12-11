@@ -43,7 +43,7 @@ Some tests start `python3` (a fake MCP server) and `bash`. The end-to-end script
 | `mcp` | MCP client over stdio and Streamable HTTP. |
 | `sys` | Operating-system layer: processes, signals, Windows specifics. |
 | `client` | Finds the running backend through the instance files or starts the `ref-server` next to the program, or a private `ref-server --mock`. Shared by `ref` and `ref-web`. |
-| `server` | `ref-server`: sessions, the agent loop, permissions, compaction, storage (SQLite schema v3 with `sessions_fts` FTS5 index and stash groups), cross-session messaging, WebSocket API. |
+| `server` | `ref-server`: sessions, the agent loop, permissions, compaction, storage (SQLite schema v5 with `closed_at`, composite `COALESCE(closed_at, updated_at)` indexes, `sessions_fts` FTS5 index, and stash groups), cross-session messaging, WebSocket API. |
 | `tui` | `ref`: the terminal UI (ratatui). |
 | `web` | `ref-web`: serves the web frontend from `web/` (embedded, pre-compressed), signs browsers in, and forwards their WebSocket frames to `ref-server`. See [Web UI](web.md). |
 
@@ -51,13 +51,14 @@ Some tests start `python3` (a fake MCP server) and `bash`. The end-to-end script
 
 The protocol types are in `crates/proto`. Two sets of files are generated from them and checked into the repository: JSON samples of every frame in `crates/proto/fixtures/` (the GUI and the web frontend parse each one in their tests) and the TypeScript types in `web/src/proto/generated/`. `cargo test -p ref-proto` fails when they are out of date; `REF_UPDATE_FIXTURES=1 cargo test -p ref-proto` rewrites them. Both directories are kept on LF line endings by `.gitattributes`.
 
-The TUI, GUI and web frontend exchange JSON frames over WebSocket (`PROTOCOL_VERSION` is currently `6`). On `Hello`, the server checks `version == PROTOCOL_VERSION` and refuses mismatches with `code: "protocol_mismatch"` (the `ref-server-cli` control client used by `--stop` and `--status` is exempt). The protocol version is bumped only for incompatible changes or when a new baseline is enforced; version 6 adds sequence range paging (`start_seq` / `end_seq` on `Messages`), `RetryNow`, `RunToolNow`, and Stash group requests (`ListGroups`, `StashAll`, `CreateGroup`, `RenameGroup`, `SetGroupLocked`, `DeleteGroup`, `AddToGroup`, `MoveGroupMember`, `RemoveFromGroup`, `MergeGroups`, `RestoreGroup`, `RestoreGroupMember`) plus `ServerFrame::GroupsChanged`. `SessionSnapshot` and `SessionEvent::Reset` also carry `layout_metas` (which the server no longer scans or emits, keeping it empty for compatibility with older clients) and an optional, backward-compatible `last_compaction_seq` field to track the compaction boundary.
+The TUI, GUI and web frontend exchange JSON frames over WebSocket (`PROTOCOL_VERSION` is currently `6`). On `Hello`, the server checks `version == PROTOCOL_VERSION` and refuses mismatches with `code: "protocol_mismatch"` (the `ref-server-cli` control client used by `--stop` and `--status` is exempt). The protocol version is bumped only for incompatible changes or when a new baseline is enforced; version 6 adds sequence range paging (`start_seq` / `end_seq` on `Messages`), `RetryNow`, `RunToolNow`, `ResolveSessions`, and Stash group requests (`ListGroups`, `StashAll`, `CreateGroup`, `RenameGroup`, `SetGroupLocked`, `DeleteGroup`, `AddToGroup`, `MoveGroupMember`, `RemoveFromGroup`, `MergeGroups`, `RestoreGroup`, `RestoreGroupMember`) plus `ServerFrame::GroupsChanged` and `ServerFrame::HistoryChanged`. `SessionSnapshot` and `SessionEvent::Reset` also carry `layout_metas` (which the server no longer scans or emits, keeping it empty for compatibility with older clients) and an optional, backward-compatible `last_compaction_seq` field to track compaction boundaries even when the divider sits outside the loaded window.
 
 `ServerFrame::Response` may carry an optional machine-readable `code` on `ok: false` when clients need to branch on an error (`no_pending_question`, `no_pending_permission`, `not_found`, `protocol_mismatch`, `dir_not_found`); the human-readable `error` text remains as a fallback. Frontends fetch history page by page as a real contiguous window (rather than global placeholder virtualization): `Attach` returns the newest messages and `Messages` returns a page before a given message or a `[start_seq, end_seq)` sequence range according to `limit` (server default `100`, maximum `1000`, and a ~1 MiB per-page byte cap), while all three frontends default to a `50`-message window and load adjacent pages or range jumps on demand. Images reach frontends as stubs (MIME type, size, and an `id`, no bytes); `GetImage` returns the bytes for an id.
-Session history listing (`Request::ListHistory`) supports optional `offset` and `exclude_live` fields (backward-compatible within `PROTOCOL_VERSION = 6`; `limit` defaults to `100`, capped at `1000`) and returns `{ sessions, total }` with the exact matching count via SQLite `COUNT(*) + LIMIT/OFFSET` using deterministic `id DESC` tie-breaking.
+Session history listing (`Request::ListHistory`) supports optional `offset` and `exclude_live` fields (backward-compatible within `PROTOCOL_VERSION = 6`; `limit` defaults to `100`, capped at `1000`) and returns `{ sessions, total }` with the exact matching count via SQLite `COUNT(*) + LIMIT/OFFSET` (ordered by `pinned_at DESC, COALESCE(closed_at, updated_at) DESC, id DESC`, with reverse-paging optimization for tail offsets `offset > total / 2`). `SessionInfo.closed_at` tracks closure independently without altering `updated_at` (cleared on resume), `HistoryChange` (`Upserted` / `Deleted` / `Pinned` / `Reload`) and `ServerFrame::HistoryChanged { change, total }` push incremental history updates to clients, and `Request::ResolveSessions { queries }` batch-resolves live and persisted session IDs or exact names (`-> { resolved: { [query]: session_id | null } }`).
 
 Additional optional metadata used by clients:
 - `Part::Tool.meta.warnings`: array of warning strings on successful `edit` results (e.g. remapped line numbers or stripped `N:` prefixes); omitted when empty.
+- `Part::Tool.meta.session_id` and `Part::Tool.meta.message_id`: structured target session and message IDs attached by cross-session tools (`send_message`, `create_session`, `resume_session`, `read_session`, `close_session`, `message_status`) for validated links and direct target-message jumping.
 - `PermissionRequest.preview`: optional `EditPreview` (`{ diff, added, removed, truncated }`) on built-in `edit` and `write` permission requests, computed by a dry run when asked (capped at 64 KiB diff text, 400 lines, and 2 MiB source file size; omitted on failure or above the limit).
 
 ## The mock backend
@@ -146,13 +147,13 @@ Pass `-DREF_GUI_BUILD_TESTS=OFF` at configure time to skip building the GUI test
 cmake -S gui -B gui/build -G Ninja -DCMAKE_INSTALL_BINDIR=. -DCMAKE_PREFIX_PATH=…
 cmake --build gui/build
 cmake --install gui/build --prefix stage
-scripts/package.sh --version v0.2.6 --target x86_64-unknown-linux-gnu \
+scripts/package.sh --version v0.2.7 --target x86_64-unknown-linux-gnu \
   --bin-dir target/release --out dist --gui-dir stage      # needs the Rust build, see above
 ```
 
 `cmake --install` also removes the Qt Quick Controls styles other than Basic (`gui/cmake/PruneControlsStyles.cmake`): `ref-gui` sets the Basic style, and the scan for QML imports would otherwise deploy all five.
 
-- **Linux**: libraries go in `lib/` and the program has the run path `$ORIGIN/lib`; `qt.conf` points Qt to `plugins/` and `qml/`. `qwayland` is included explicitly alongside `libqxcb.so` (with its `wayland-*` helpers) so Qt picks native Wayland when `WAYLAND_DISPLAY` is set and falls back to `xcb`, and the bundled `fcitx5-qt` plugin lets `QT_IM_MODULE=fcitx` work on both. Plugins that a desktop does not use (QML debugging, embedded displays) are left out.
+- **Linux**: libraries go in `lib/` and the program has the run path `$ORIGIN/lib`; `qt.conf` points Qt to `plugins/` and `qml/`. `qwayland` is included explicitly alongside `libqxcb.so` (with its `wayland-*` helpers) so Qt picks native Wayland when `WAYLAND_DISPLAY` is set and falls back to `xcb`, and the bundled `fcitx5-qt` plugin lets `QT_IM_MODULE=fcitx` work on both. `gui/cmake/FixLinuxRpath.cmake` runs `patchelf` at install time to rewrite missing or build-machine-absolute RPATH/RUNPATH entries on deployed shared libraries (such as `KF6::SyntaxHighlighting` and its QML plugin) to `$ORIGIN`-relative paths into `lib/`. Plugins that a desktop does not use (QML debugging, embedded displays) are left out.
 - **macOS**: `macdeployqt` builds `ref-gui.app`. `package.sh` renames it to `ref.app`, puts `ref-server` into `Contents/MacOS` and runs `scripts/sign-macos-app.sh`, which signs everything again, inner files first, with an ad-hoc signature (there is no developer certificate) and checks it with `codesign --verify --deep --strict`. The `all` archive links its `ref-server` to the one in the app.
 - **Windows**: `windeployqt` copies the DLLs and the Visual C++ runtime next to `ref-gui.exe`, without the software OpenGL fallback. The program uses the GUI subsystem (no console window) and has an icon and version resource.
 
@@ -164,8 +165,8 @@ scripts/package.sh --version v0.2.6 --target x86_64-unknown-linux-gnu \
 
 Two GitHub Actions workflows live in `.github/workflows/`. Both build the frontend first with the actions in `.github/actions/` (Node 24, pnpm with a cached store, `pnpm install --frozen-lockfile`, `pnpm build`).
 
-- **`ci.yml`** runs on every push and pull request: `cargo fmt --check` and `cargo clippy -D warnings` on Linux, `cargo test` on Linux, macOS (Apple Silicon) and Windows, `pnpm check` for the frontend, the GUI build with its tests (`ctest`) on the same three systems, and `gui tests with ASan and UBSan` (`gui-sanitizers`) on Linux. The GUI libraries come from `gui/scripts` and are cached by the hash of those scripts, and the GUI C++ compilation is cached with `ccache`. When tests or the frontend check fail, their output is repeated in the run summary.
-- **`release.yml`** runs when a `v*` tag is pushed. Its jobs: build the frontend once; in parallel, build `ref`, `ref-server` and `ref-web` for six targets on native runners (`build`, one `cargo build --release --workspace` per target) and build and deploy the GUI for each target (`gui`, with `-DREF_GUI_BUILD_TESTS=OFF`); pack the four archives with `scripts/package.sh` and check the GUI archive with `scripts/verify-gui-package.sh`; write the `SHA256SUMS` file and, for tags, publish a GitHub Release. Every package job lists the archive sizes in the run summary.
+- **`ci.yml`** runs on every push and pull request: `cargo fmt --check` and `cargo clippy -D warnings` on Linux, `cargo test` on Linux, macOS (Apple Silicon) and Windows, `pnpm check` for the frontend, the GUI build with its tests (`ctest`) on the same three systems (`ubuntu-24.04`, `windows-2025`, `macos-15`), and `gui tests with ASan and UBSan` (`gui-sanitizers`) on Linux. The GUI libraries come from `gui/scripts` and are cached by the hash of those scripts, and the GUI C++ compilation is cached with `ccache` (using MSVC `Embedded` debug info on Windows). When tests or the frontend check fail, their output is repeated in the run summary.
+- **`release.yml`** runs when a `v*` tag is pushed. Its jobs: build the frontend once; in parallel, build `ref`, `ref-server` and `ref-web` for six targets on native runners (`build`, one `cargo build --release --workspace` per target) and build and deploy the GUI for each target (`gui`, with `-DREF_GUI_BUILD_TESTS=OFF` and `ccache`); pack the four archives with `scripts/package.sh` and check the GUI archive with `scripts/verify-gui-package.sh`; write the `SHA256SUMS` file and, for tags, publish a GitHub Release. Every package job lists the archive sizes in the run summary.
 
 | Target | Runner (Linux GUI and packaging) | Archive |
 |---|---|---|
@@ -188,7 +189,7 @@ Each target gets four archives. Every archive holds one folder of the same name 
 To pack by hand after `cargo build --release`:
 
 ```bash
-scripts/package.sh --version v0.2.6 --target x86_64-unknown-linux-gnu \
+scripts/package.sh --version v0.2.7 --target x86_64-unknown-linux-gnu \
   --bin-dir target/release --out dist [--gui-dir stage]
 ```
 
@@ -199,14 +200,14 @@ To make a release:
 ```bash
 # 1. Set the version in Cargo.toml ([workspace.package] version) and run
 #    `cargo update --workspace` to refresh Cargo.lock (CI builds with --locked).
-#    Write the release text in .github/release-notes/v0.2.6.md. Commit and push.
+#    Write the release text in .github/release-notes/v0.2.7.md. Commit and push.
 # 2. Tag and push the tag:
-git tag v0.2.6
-git push origin v0.2.6
+git tag v0.2.7
+git push origin v0.2.7
 ```
 
 The `ref-gui` version, the Windows and macOS metadata and the archive names follow from the tag and `Cargo.toml`. The first job of the workflow fails when the tag and the version in `Cargo.toml` differ. The release text is the file `.github/release-notes/<tag>.md`; when it does not exist, GitHub generates the text from the commits.
 
-When building, `release.yml` automatically injects the display version derived from the Git tag by stripping its leading `v` (for example `v0.2.6-rc.4` becomes `0.2.6-rc.4`, whereas manual `workflow_dispatch` runs use `<cargo_version>-dev.<sha>`): Rust binaries receive `REF_VERSION` at compile time (exposed as `ref_proto::APP_VERSION`), and the GUI CMake build receives `-DREF_GUI_DISPLAY_VERSION=...`, setting the `REF_GUI_VERSION` macro, macOS `CFBundleShortVersionString`, and Windows `ProductVersion`.
+When building, `release.yml` automatically injects the display version derived from the Git tag by stripping its leading `v` (for example `v0.2.7-rc.4` becomes `0.2.7-rc.4`, whereas manual `workflow_dispatch` runs use `<cargo_version>-dev.<sha>`): Rust binaries receive `REF_VERSION` at compile time (exposed as `ref_proto::APP_VERSION`), and the GUI CMake build receives `-DREF_GUI_DISPLAY_VERSION=...`, setting the `REF_GUI_VERSION` macro, macOS `CFBundleShortVersionString`, and Windows `ProductVersion`.
 
 Running the Release workflow by hand (Actions → Release → Run workflow) builds the archives and `SHA256SUMS` and attaches them to the run, without publishing.

@@ -300,7 +300,7 @@ ref looks for these files in `agent/`, `agents/`, `mode/` and `modes/` (includin
 Each tool call is checked against the permission rules before it runs. The result is one of:
 
 - `allow`: run it.
-- `ask`: the UI prompts for confirmation. `a` allows this call, `s` allows every call of this tool for the rest of the session, and `d` denies it.
+- `ask`: the UI prompts for confirmation. `ctrl+enter` (`cmd+enter` on macOS; `ctrl+y` also works in TUI) allows this call, `ctrl+shift+enter` (`cmd+shift+enter` on macOS; `ctrl+s` also works in TUI) allows every call of this tool for the rest of the session, and `esc` denies it.
 - `deny`: refuse it. The model gets an error and continues.
 
 `auto`, `yes` and `true` also mean allow; `confirm` and `prompt` mean ask; `reject`, `no` and `false` mean deny.
@@ -340,7 +340,7 @@ A pattern ending in ` *` also matches the bare command: `"git *"` matches `git` 
 
 ## Tool delays
 
-**ref** A delay makes ref wait before running a tool call, so you can read it first. The UI shows a countdown, and `esc` during the countdown cancels the call.
+**ref** A delay makes ref wait before running a tool call, so you can read it first. The UI shows a countdown: *Run now* (`ctrl+enter`, `cmd+enter` on macOS, or `ctrl+y` in TUI) skips the remaining wait and runs the call immediately, while `esc` cancels it.
 
 ```jsonc
 "delay": { "*": 0, "bash": 2, "delete": 5, "mcp_*": 1 }

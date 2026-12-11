@@ -43,7 +43,7 @@ REF_DUMP_REQUESTS=/tmp/dump ref-server ...                     # 导出 LLM 请�
 | `mcp` | 基于 stdio 和 Streamable HTTP 的 MCP 客户端。 |
 | `sys` | 操作系统层：进程、信号、Windows 相关处理。 |
 | `client` | 通过实例文件查找运行中的后端，或启动程序同目录的 `ref-server`，或启动私有的 `ref-server --mock`。由 `ref` 和 `ref-web` 共用。 |
-| `server` | `ref-server`：会话、智能体循环、权限、上下文压缩、存储（SQLite v3 模式，含 `sessions_fts` FTS5 索引与暂存组）、跨会话消息、WebSocket API。 |
+| `server` | `ref-server`：会话、智能体循环、权限、上下文压缩、存储（SQLite v5 模式，含 `closed_at` 列、`COALESCE(closed_at, updated_at)` 复合索引、`sessions_fts` FTS5 索引与暂存组）、跨会话消息、WebSocket API。 |
 | `tui` | `ref`：终端界面（ratatui）。 |
 | `web` | `ref-web`：提供 `web/` 中的前端（嵌入并预压缩）、为浏览器完成登录，并将浏览器的 WebSocket 帧转发给 `ref-server`。见 [Web 界面](web.zh-CN.md)。 |
 
@@ -51,13 +51,14 @@ REF_DUMP_REQUESTS=/tmp/dump ref-server ...                     # 导出 LLM 请�
 
 协议类型定义在 `crates/proto` 中。由它们生成并提交到仓库的文件有两组：`crates/proto/fixtures/` 中每种帧的 JSON 样例（GUI 和 Web 前端的测试会逐个解析），以及 `web/src/proto/generated/` 中的 TypeScript 类型。生成文件过期时，`cargo test -p ref-proto` 会失败；`REF_UPDATE_FIXTURES=1 cargo test -p ref-proto` 会重写它们。`.gitattributes` 让这两个目录保持 LF 换行。
 
-TUI、GUI 和 Web 前端均通过 WebSocket 与后端交换 JSON 帧（当前 `PROTOCOL_VERSION` 为 `6`）。收到 `Hello` 时，服务器要求 `version == PROTOCOL_VERSION`，不匹配会返回 `code: "protocol_mismatch"` 并拒绝连接（供 `--stop` 和 `--status` 使用的 `ref-server-cli` 控制客户端不受此限制）。只有发生不兼容变更或需要强制统一新基线时才递增协议版本号；第 6 版新增按序号范围分页（`Messages` 的 `start_seq` / `end_seq`）、`RetryNow`、`RunToolNow`，以及暂存组请求（`ListGroups`、`StashAll`、`CreateGroup`、`RenameGroup`、`SetGroupLocked`、`DeleteGroup`、`AddToGroup`、`MoveGroupMember`、`RemoveFromGroup`、`MergeGroups`、`RestoreGroup`、`RestoreGroupMember`）和 `ServerFrame::GroupsChanged`。`SessionSnapshot` 和 `SessionEvent::Reset` 还包含 `layout_metas`（服务端已不再扫描或下发，字段保留为空以兼容旧客户端）以及向后兼容的可选字段 `last_compaction_seq`（用于跟踪压缩边界）。
+TUI、GUI 和 Web 前端均通过 WebSocket 与后端交换 JSON 帧（当前 `PROTOCOL_VERSION` 为 `6`）。收到 `Hello` 时，服务器要求 `version == PROTOCOL_VERSION`，不匹配会返回 `code: "protocol_mismatch"` 并拒绝连接（供 `--stop` 和 `--status` 使用的 `ref-server-cli` 控制客户端不受此限制）。只有发生不兼容变更或需要强制统一新基线时才递增协议版本号；第 6 版新增按序号范围分页（`Messages` 的 `start_seq` / `end_seq`）、`RetryNow`、`RunToolNow`、`ResolveSessions`，以及暂存组请求（`ListGroups`、`StashAll`、`CreateGroup`、`RenameGroup`、`SetGroupLocked`、`DeleteGroup`、`AddToGroup`、`MoveGroupMember`、`RemoveFromGroup`、`MergeGroups`、`RestoreGroup`、`RestoreGroupMember`）和 `ServerFrame::GroupsChanged`、`ServerFrame::HistoryChanged`。`SessionSnapshot` 和 `SessionEvent::Reset` 还包含 `layout_metas`（服务端已不再扫描或下发，字段保留为空以兼容旧客户端）以及向后兼容的可选字段 `last_compaction_seq`（用于跟踪压缩边界）。
 
 `ServerFrame::Response` 在 `ok: false` 时可附带机器可读的 `code` 字段供客户端分支判断（`no_pending_question`、`no_pending_permission`、`not_found`、`protocol_mismatch`、`dir_not_found`），人类可读的 `error` 文本则保留以作兜底。前端以真实连续窗口分页获取历史（而非全局占位虚拟化）：`Attach` 返回最新消息，`Messages` 返回指定消息之前的一页或 `[start_seq, end_seq)` 序号区间，均按 `limit` 截断（服务端默认 `100`、上限 `1000`、单页约 `1 MiB` 字节上限），三端客户端默认窗口均为 `50` 条，按需加载相邻页或区间跳转。图片以占位存根发给前端（MIME 类型、尺寸和 `id`，不含字节数据），`GetImage` 按 `id` 返回图片字节。
-历史会话列表（`Request::ListHistory`）新增可选的 `offset` 与 `exclude_live` 字段（在 `PROTOCOL_VERSION = 6` 内向后兼容；`limit` 默认 `100`、上限 `1000`），响应返回 `{ sessions, total }`，由服务端通过 SQLite `COUNT(*) + LIMIT/OFFSET`（含确定性 `id DESC` 排序）精确分页并返回匹配总数。
+历史会话列表（`Request::ListHistory`）支持可选的 `offset` 与 `exclude_live` 字段（在 `PROTOCOL_VERSION = 6` 内向后兼容；`limit` 默认 `100`、上限 `1000`），响应返回 `{ sessions, total }`，由服务端通过 SQLite `COUNT(*) + LIMIT/OFFSET`（按 `pinned_at DESC, COALESCE(closed_at, updated_at) DESC, id DESC` 排序，并在后半段偏移 `offset > total / 2` 时启用反向翻页优化）精确分页并返回匹配总数。`SessionInfo.closed_at` 独立记录关闭时间而不改动 `updated_at`（恢复时自动清除），`HistoryChange`（`Upserted` / `Deleted` / `Pinned` / `Reload`）与 `ServerFrame::HistoryChanged { change, total }` 向前端推送增量历史更新，`Request::ResolveSessions { queries }` 用于按需批量查库解析在线及持久化会话 ID 或精确名称（返回 `{ resolved: { [query]: session_id | null } }`）。
 
 客户端使用的其他可选元数据：
 - `Part::Tool.meta.warnings`：成功的 `edit` 结果中的警告字符串数组（例如行号已重映射或剥离了 `N:` 前缀）；为空时省略。
+- `Part::Tool.meta.session_id` 与 `Part::Tool.meta.message_id`：跨会话工具（`send_message`、`create_session`、`resume_session`、`read_session`、`close_session`、`message_status`）附加的结构化目标会话与消息 ID，用于会话链接校验和直接跳转到目标消息。
 - `PermissionRequest.preview`：内置 `edit` 和 `write` 授权请求中的可选 `EditPreview`（`{ diff, added, removed, truncated }`），在发出授权请求时通过预演计算（diff 文本上限 64 KiB、400 行，源文件上限 2 MiB；失败或超限时省略）。
 
 ## Mock 后端
@@ -146,13 +147,13 @@ QT_QPA_PLATFORM=offscreen QML_IMPORT_PATH=$REF_DEPS_DIR/prefix/lib/qml \
 cmake -S gui -B gui/build -G Ninja -DCMAKE_INSTALL_BINDIR=. -DCMAKE_PREFIX_PATH=…
 cmake --build gui/build
 cmake --install gui/build --prefix stage
-scripts/package.sh --version v0.2.6 --target x86_64-unknown-linux-gnu \
+scripts/package.sh --version v0.2.7 --target x86_64-unknown-linux-gnu \
   --bin-dir target/release --out dist --gui-dir stage      # 需要先完成 Rust 构建，见上文
 ```
 
 `cmake --install` 还会删掉 Basic 以外的 Qt Quick Controls 样式（`gui/cmake/PruneControlsStyles.cmake`）：`ref-gui` 自己设置 Basic 样式，否则对 QML import 的扫描会把五种样式都部署进去。
 
-- **Linux**：库放在 `lib/`，程序的运行路径是 `$ORIGIN/lib`；`qt.conf` 让 Qt 到 `plugins/` 和 `qml/` 中查找。部署时显式包含 `qwayland`（及其 `wayland-*` 辅助插件）与 `libqxcb.so` 一起打包，因此设置 `WAYLAND_DISPLAY` 时 Qt 会自动使用原生 Wayland，否则回退到 `xcb`；内置的 `fcitx5-qt` 插件也让 `QT_IM_MODULE=fcitx` 在两种模式下都能工作。桌面用不到的插件（QML 调试、嵌入式显示）不会部署。
+- **Linux**：库放在 `lib/`，程序的运行路径是 `$ORIGIN/lib`；`qt.conf` 让 Qt 到 `plugins/` 和 `qml/` 中查找。部署时显式包含 `qwayland`（及其 `wayland-*` 辅助插件）与 `libqxcb.so` 一起打包，因此设置 `WAYLAND_DISPLAY` 时 Qt 会自动使用原生 Wayland，否则回退到 `xcb`；内置的 `fcitx5-qt` 插件也让 `QT_IM_MODULE=fcitx` 在两种模式下都能工作。安装阶段还会运行 `gui/cmake/FixLinuxRpath.cmake`，通过 `patchelf` 将已部署共享库（如 `KF6::SyntaxHighlighting` 及其 QML 插件）缺失或指向构建机绝对路径的 RPATH/RUNPATH 重写为指向 `lib/` 的 `$ORIGIN` 相对路径，确保压缩包在干净机器上可自包含运行。桌面用不到的插件（QML 调试、嵌入式显示）不会部署。
 - **macOS**：`macdeployqt` 生成 `ref-gui.app`。`package.sh` 把它改名为 `ref.app`，把 `ref-server` 放进 `Contents/MacOS`，再运行 `scripts/sign-macos-app.sh`：由内向外重新做 ad-hoc 签名（没有开发者证书），并用 `codesign --verify --deep --strict` 检查。`all` 压缩包里的 `ref-server` 是指向 app 内那一份的符号链接。
 - **Windows**：`windeployqt` 把 DLL 和 Visual C++ 运行库复制到 `ref-gui.exe` 旁边，不含软件 OpenGL 后备。程序使用 GUI 子系统（不弹控制台窗口），并带有图标和版本资源。
 
@@ -164,8 +165,8 @@ scripts/package.sh --version v0.2.6 --target x86_64-unknown-linux-gnu \
 
 `.github/workflows/` 中有两个 GitHub Actions 工作流。两者都先用 `.github/actions/` 中的 action 构建前端（Node 24、带缓存的 pnpm、`pnpm install --frozen-lockfile`、`pnpm build`）。
 
-- **`ci.yml`** 在每次推送和 Pull Request 时运行：在 Linux 上执行 `cargo fmt --check` 和 `cargo clippy -D warnings`，在 Linux、macOS（Apple Silicon）和 Windows 上执行 `cargo test`，运行前端的 `pnpm check`，在同样三个系统上构建 GUI 并运行它的测试（`ctest`），并在 Linux 上运行 `gui tests with ASan and UBSan`（`gui-sanitizers`）。GUI 的依赖库来自 `gui/scripts`，按这些脚本的哈希缓存，GUI 的 C++ 编译通过 `ccache` 缓存。测试或前端检查失败时，失败输出会在运行摘要中再显示一次。
-- **`release.yml`** 在推送 `v*` 标签时运行。它的任务包括：构建一次前端；随后并行在原生 runner 上为六个目标构建 `ref`、`ref-server` 和 `ref-web`（`build`，每个目标执行一次 `cargo build --release --workspace`）以及为每个目标构建并部署 GUI（`gui`，传入 `-DREF_GUI_BUILD_TESTS=OFF` 跳过测试）；接着用 `scripts/package.sh` 打出四个压缩包，并用 `scripts/verify-gui-package.sh` 检查 GUI 压缩包；最后生成 `SHA256SUMS` 文件，标签触发时发布 GitHub Release。每个打包任务都会在运行摘要中列出各压缩包的体积。
+- **`ci.yml`** 在每次推送和 Pull Request 时运行：在 Linux 上执行 `cargo fmt --check` 和 `cargo clippy -D warnings`，在 Linux、macOS（Apple Silicon）和 Windows 上执行 `cargo test`，运行前端的 `pnpm check`，在同样三个系统（`ubuntu-24.04`、`windows-2025`、`macos-15`）上构建 GUI 并运行它的测试（`ctest`），并在 Linux 上运行 `gui tests with ASan and UBSan`（`gui-sanitizers`）。GUI 的依赖库来自 `gui/scripts`，按这些脚本的哈希缓存，GUI 的 C++ 编译通过 `ccache` 缓存（Windows 上配合 MSVC `Embedded` 调试信息）。测试或前端检查失败时，失败输出会在运行摘要中再显示一次。
+- **`release.yml`** 在推送 `v*` 标签时运行。它的任务包括：构建一次前端；随后并行在原生 runner 上为六个目标构建 `ref`、`ref-server` 和 `ref-web`（`build`，每个目标执行一次 `cargo build --release --workspace`）以及为每个目标构建并部署 GUI（`gui`，传入 `-DREF_GUI_BUILD_TESTS=OFF` 跳过测试并启用 `ccache`）；接着用 `scripts/package.sh` 打出四个压缩包，并用 `scripts/verify-gui-package.sh` 检查 GUI 压缩包；最后生成 `SHA256SUMS` 文件，标签触发时发布 GitHub Release。每个打包任务都会在运行摘要中列出各压缩包的体积。
 
 | 目标 | Runner（Linux 的 GUI 与打包） | 压缩包 |
 |---|---|---|
@@ -188,7 +189,7 @@ scripts/package.sh --version v0.2.6 --target x86_64-unknown-linux-gnu \
 在 `cargo build --release` 之后手动打包：
 
 ```bash
-scripts/package.sh --version v0.2.6 --target x86_64-unknown-linux-gnu \
+scripts/package.sh --version v0.2.7 --target x86_64-unknown-linux-gnu \
   --bin-dir target/release --out dist [--gui-dir stage]
 ```
 
@@ -199,14 +200,14 @@ scripts/package.sh --version v0.2.6 --target x86_64-unknown-linux-gnu \
 ```bash
 # 1. 修改 Cargo.toml 中的版本（[workspace.package] version），并运行
 #    `cargo update --workspace` 刷新 Cargo.lock（CI 用 --locked 构建）。
-#    把发布说明写进 .github/release-notes/v0.2.6.md。提交并推送。
+#    把发布说明写进 .github/release-notes/v0.2.7.md。提交并推送。
 # 2. 打标签并推送标签：
-git tag v0.2.6
-git push origin v0.2.6
+git tag v0.2.7
+git push origin v0.2.7
 ```
 
 `ref-gui` 的版本、Windows 和 macOS 的元数据以及压缩包名称都由标签和 `Cargo.toml` 决定。标签与 `Cargo.toml` 中的版本不一致时，工作流的第一个任务会失败。发布说明取自文件 `.github/release-notes/<tag>.md`；文件不存在时，由 GitHub 根据提交自动生成。
 
-构建时，`release.yml` 会自动去掉 Git 标签的前导 `v` 并注入展示版本号（例如 `v0.2.6-rc.4` 变为 `0.2.6-rc.4`，手动触发 `workflow_dispatch` 则为 `<cargo_version>-dev.<sha>`）：Rust 构建通过 `REF_VERSION` 环境变量在编译期注入（即 `ref_proto::APP_VERSION`），GUI 的 CMake 构建则通过 `-DREF_GUI_DISPLAY_VERSION=...` 注入，同时写入 `REF_GUI_VERSION` 宏、macOS 的 `CFBundleShortVersionString` 与 Windows 的 `ProductVersion`。
+构建时，`release.yml` 会自动去掉 Git 标签的前导 `v` 并注入展示版本号（例如 `v0.2.7-rc.4` 变为 `0.2.7-rc.4`，手动触发 `workflow_dispatch` 则为 `<cargo_version>-dev.<sha>`）：Rust 构建通过 `REF_VERSION` 环境变量在编译期注入（即 `ref_proto::APP_VERSION`），GUI 的 CMake 构建则通过 `-DREF_GUI_DISPLAY_VERSION=...` 注入，同时写入 `REF_GUI_VERSION` 宏、macOS 的 `CFBundleShortVersionString` 与 Windows 的 `ProductVersion`。
 
 手动运行 Release 工作流（Actions → Release → Run workflow）会构建压缩包和 `SHA256SUMS` 并附加到该次运行，但不会发布。
