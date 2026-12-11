@@ -110,3 +110,9 @@ install(CODE "
 	set(REF_GUI_DEPLOY_ROOT \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}\")
 	include(\"${CMAKE_CURRENT_LIST_DIR}/PruneControlsStyles.cmake\")
 ")
+if(UNIX AND NOT APPLE)
+	install(CODE "
+		set(REF_GUI_DEPLOY_ROOT \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}\")
+		include(\"${CMAKE_CURRENT_LIST_DIR}/FixLinuxRpath.cmake\")
+	")
+endif()
