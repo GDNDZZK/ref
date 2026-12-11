@@ -235,6 +235,18 @@ private slots:
 		QVERIFY(blockUrl != inlineUrl);
 		const QString inlineKey = service.keyFor(u"x^2"_s, u"#1d1d1f"_s, 16.0, false);
 		QCOMPARE(MathService::keyForUrl(inlineUrl), inlineKey);
+
+		const QString scaledUrl = service.urlFor(u"x^2"_s, u"#1d1d1f"_s, 16.0, true, 2.5);
+		QVERIFY(scaledUrl.contains(u"?dpr=2.500"_s));
+		QCOMPARE(MathService::keyForUrl(scaledUrl), MathService::keyForUrl(blockUrl));
+		std::unique_ptr<QQuickImageResponse> scaledResp(provider.requestImageResponse(keyFromUrl(scaledUrl), QSize()));
+		QVERIFY(scaledResp != nullptr);
+		QSignalSpy scaledSpy(scaledResp.get(), &QQuickImageResponse::finished);
+		QTRY_COMPARE_WITH_TIMEOUT(scaledSpy.count(), 1, AsyncWaitTimeoutMs);
+		QVERIFY2(scaledResp->errorString().isEmpty(), qPrintable(scaledResp->errorString()));
+		std::unique_ptr<QQuickTextureFactory> scaledTex(scaledResp->textureFactory());
+		QVERIFY(scaledTex != nullptr);
+		QCOMPARE(scaledTex->image().devicePixelRatio(), 2.5);
 	}
 };
 

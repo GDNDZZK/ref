@@ -52,7 +52,7 @@ public:
 	qreal devicePixelRatio() const;
 	MermaidRenderer& renderer();
 
-	Q_INVOKABLE QString urlFor(const QString& source, const QVariantMap& themeColors);
+	Q_INVOKABLE QString urlFor(const QString& source, const QVariantMap& themeColors, qreal dpr = 0.0);
 	Q_INVOKABLE QString errorFor(const QString& url) const;
 
 	static QString keyForUrl(const QString& url);

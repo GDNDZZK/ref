@@ -11,6 +11,7 @@
 #include <QVariantMap>
 
 #include <utility>
+#include <optional>
 
 namespace refgui::workspace
 {
@@ -83,10 +84,14 @@ public:
 	void setMaxCachedPages(int maxPages);
 	void setPage(int page, const QList<proto::SessionInfo>& sessions, int total = -1);
 	bool refreshPaged(const QList<proto::SessionInfo>& firstPage, int total);
+	void setPagedTotal(int total);
 	bool updatePagedSession(const proto::SessionInfo& info);
-	bool removePagedSession(const QString& sessionId);
+	bool upsertPagedSession(const proto::SessionInfo& info, std::optional<int> authoritativeTotal = std::nullopt);
+	bool removePagedSession(const QString& sessionId, std::optional<int> authoritativeTotal = std::nullopt);
 	void clearRequestedPage(int page);
 	bool isPaged() const { return m_paged; }
+	bool isPageCached(int page) const { return m_paged && m_pagedPages.contains(page); }
+	bool matchesSession(const proto::SessionInfo& info) const;
 	int cachedPageCount() const { return int(m_pagedPages.size()); }
 	int maxCachedPages() const { return m_maxCachedPages; }
 	QList<proto::SessionInfo> cachedPagedSessions() const;
@@ -148,6 +153,7 @@ private:
 		qint64 busySince = 0;
 		qint64 updatedAt = 0;
 		qint64 createdAt = 0;
+		qint64 closedAt = 0;
 		int todoDone = 0;
 		int todoTotal = 0;
 		QString lastError;
@@ -183,6 +189,7 @@ private:
 	void emitRowChanged(const QString& id);
 	void refreshPagedKnown();
 	void updatePagedRootColors();
+	int contiguousCachedPageCount() const;
 	void updatePinnedCount();
 	QString m_filter;
 	CreatorFilter m_creatorFilter = CreatorFilter::All;

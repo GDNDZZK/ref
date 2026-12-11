@@ -948,7 +948,47 @@ fn server_frames() -> Samples<ServerFrame> {
                 groups: vec![stash_group()],
             },
         ),
-        ("history_changed", ServerFrame::HistoryChanged),
+        (
+            "history_changed",
+            ServerFrame::HistoryChanged {
+                change: None,
+                total: None,
+            },
+        ),
+        (
+            "history_changed_upserted",
+            ServerFrame::HistoryChanged {
+                change: Some(HistoryChange::Upserted {
+                    session: closed_info(),
+                }),
+                total: Some(1),
+            },
+        ),
+        (
+            "history_changed_deleted",
+            ServerFrame::HistoryChanged {
+                change: Some(HistoryChange::Deleted {
+                    session_id: SESSION_ID.into(),
+                }),
+                total: Some(0),
+            },
+        ),
+        (
+            "history_changed_pinned",
+            ServerFrame::HistoryChanged {
+                change: Some(HistoryChange::Pinned {
+                    session: pinned_closed_info(),
+                }),
+                total: Some(1),
+            },
+        ),
+        (
+            "history_changed_reload",
+            ServerFrame::HistoryChanged {
+                change: Some(HistoryChange::Reload),
+                total: Some(1),
+            },
+        ),
         (
             "response_resolve_sessions",
             response(

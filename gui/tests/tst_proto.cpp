@@ -668,8 +668,47 @@ private slots:
 		const QJsonObject unpinReq = request::setPinned(u"ses_a1b2c3d4"_s, false);
 		QCOMPARE(unpinReq, (QJsonObject{{u"op"_s, u"set_pinned"_s}, {u"session_id"_s, u"ses_a1b2c3d4"_s}, {u"pinned"_s, false}}));
 
+		infoJson.insert(u"closed_at"_s, QJsonValue::Null);
+		QVERIFY(!parsedOrFail(parseSessionInfo(infoJson)).closedAt.has_value());
+		infoJson.insert(u"closed_at"_s, qint64(1700000999000));
+		const SessionInfo closed = parsedOrFail(parseSessionInfo(infoJson));
+		QVERIFY(closed.closedAt.has_value());
+		QCOMPARE(*closed.closedAt, qint64(1700000999000));
+
 		const auto historyChanged = parsedOrFail(parseServerFrame({{u"kind"_s, u"history_changed"_s}}));
-		QVERIFY(std::holds_alternative<HistoryChangedFrame>(historyChanged));
+		const auto& legacyHistory = std::get<HistoryChangedFrame>(historyChanged);
+		QVERIFY(!legacyHistory.change.has_value());
+		QVERIFY(!legacyHistory.total.has_value());
+
+		const auto upserted = std::get<HistoryChangedFrame>(parsedOrFail(parseServerFrame(fixtureObject(u"server_frame"_s, u"history_changed_upserted"_s))));
+		QVERIFY(upserted.change.has_value());
+		QCOMPARE(upserted.change->kind, HistoryChange::Kind::Upserted);
+		QVERIFY(upserted.change->session.has_value());
+		QCOMPARE(upserted.change->session->closedAt, std::optional<qint64>(qint64(1760000095000)));
+		QCOMPARE(upserted.total, std::optional<int>(1));
+
+		const auto deleted = std::get<HistoryChangedFrame>(parsedOrFail(parseServerFrame(fixtureObject(u"server_frame"_s, u"history_changed_deleted"_s))));
+		QVERIFY(deleted.change.has_value());
+		QCOMPARE(deleted.change->kind, HistoryChange::Kind::Deleted);
+		QCOMPARE(deleted.change->sessionId, u"ses_a1b2c3d4"_s);
+		QCOMPARE(deleted.total, std::optional<int>(0));
+
+		const auto pinnedChange = std::get<HistoryChangedFrame>(parsedOrFail(parseServerFrame(fixtureObject(u"server_frame"_s, u"history_changed_pinned"_s))));
+		QVERIFY(pinnedChange.change.has_value());
+		QCOMPARE(pinnedChange.change->kind, HistoryChange::Kind::Pinned);
+		QVERIFY(pinnedChange.change->session.has_value());
+		QVERIFY(pinnedChange.change->session->isPinned());
+		QCOMPARE(pinnedChange.total, std::optional<int>(1));
+
+		const auto reload = std::get<HistoryChangedFrame>(parsedOrFail(parseServerFrame(fixtureObject(u"server_frame"_s, u"history_changed_reload"_s))));
+		QVERIFY(reload.change.has_value());
+		QCOMPARE(reload.change->kind, HistoryChange::Kind::Reload);
+		QCOMPARE(reload.total, std::optional<int>(1));
+
+		const auto unknownChange = parseServerFrame({{u"kind"_s, u"history_changed"_s}, {u"change"_s, QJsonObject{{u"kind"_s, u"future_kind"_s}}}});
+		QVERIFY(!unknownChange);
+		QVERIFY(unknownChange.error().unknown);
+		QVERIFY(!parseServerFrame({{u"kind"_s, u"history_changed"_s}, {u"total"_s, -1}}));
 	}
 
 	void lastCompactionSeqParsesAndFallsBackWhenMissingOrInvalid()

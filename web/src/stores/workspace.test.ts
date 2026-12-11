@@ -8,7 +8,7 @@ import type { ConnectionState } from '../net/connection.ts'
 import { STORAGE_KEY } from '../settings/model.ts'
 import { useNoticesStore } from './notices.ts'
 import { useSettingsStore } from './settings.ts'
-import { errorToast, sortLive, useWorkspaceStore } from './workspace.ts'
+import { errorToast, sortHistory, sortLive, useWorkspaceStore } from './workspace.ts'
 const api = {
   attach: vi.fn(),
   detach: vi.fn(),
@@ -106,6 +106,33 @@ describe('sortLive', () => {
       ['ses_4', 'ses_1', 'ses_2', 'ses_3'],
     )
     expect(sorted.map((entry) => entry.id)).toEqual(['ses_1', 'ses_2', 'ses_4', 'ses_3'])
+  })
+})
+describe('sortHistory', () => {
+  it('orders pinned_at DESC first, then (closed_at ?? updated_at) DESC, then id DESC', () => {
+    const sorted = sortHistory([
+      session('h_updated_only_a', { live: false, updated_at: 300 }),
+      session('h_closed_newer', { live: false, updated_at: 100, closed_at: 400 }),
+      session('h_updated_only_b', { live: false, updated_at: 300 }),
+      session('h_closed_older', { live: false, updated_at: 500, closed_at: 200 }),
+      session('h_pin_low', { live: false, updated_at: 50, closed_at: 60, pinned_at: 1000 }),
+      session('h_pin_high', { live: false, updated_at: 10, closed_at: 20, pinned_at: 2000 }),
+    ])
+    expect(sorted.map((entry) => entry.id)).toEqual([
+      'h_pin_high',
+      'h_pin_low',
+      'h_closed_newer',
+      'h_updated_only_b',
+      'h_updated_only_a',
+      'h_closed_older',
+    ])
+  })
+  it('tie-breaks equal timestamps by UTF-16 codepoint descending instead of locale order', () => {
+    const sorted = sortHistory([
+      session('ses_Z', { live: false, updated_at: 100 }),
+      session('ses_a', { live: false, updated_at: 100 }),
+    ])
+    expect(sorted.map((entry) => entry.id)).toEqual(['ses_a', 'ses_Z'])
   })
 })
 
@@ -720,29 +747,31 @@ describe('the history list', () => {
     expect(api.listHistoryPage).not.toHaveBeenCalled()
   })
 
-  it('refreshes sidebar history when a loaded history session resumes into live', async () => {
+  it('removes a resumed history session from history and sidebarHistory in-place without extra RPCs and does not reload on gone sessions frames', async () => {
     const workspace = setup([session('s_live')])
-    api.listHistoryPage.mockResolvedValueOnce({
-      sessions: [session('h_1', { live: false }), session('h_2', { live: false })],
-      total: 2,
-    })
-    await workspace.refreshSidebarHistory()
+    const h1 = session('h_1', { live: false, updated_at: 200 })
+    const h2 = session('h_2', { live: false, updated_at: 100 })
+    api.listHistory.mockResolvedValueOnce([h1, h2])
+    api.listHistoryPage.mockResolvedValueOnce({ sessions: [h1, h2], total: 2 })
+    await Promise.all([workspace.refreshHistory(), workspace.refreshSidebarHistory()])
     expect(workspace.sidebarHistory.map((entry) => entry.id)).toEqual(['h_1', 'h_2'])
 
+    api.listHistory.mockClear()
     api.listHistoryPage.mockClear()
-    api.listHistoryPage.mockResolvedValueOnce({
-      sessions: [session('h_2', { live: false })],
-      total: 1,
-    })
     workspace.onFrame({
       kind: 'sessions',
       sessions: [session('s_live'), session('h_1', { live: true })],
     })
-    await vi.waitFor(() => {
-      expect(api.listHistoryPage).toHaveBeenCalledTimes(1)
-      expect(workspace.sidebarHistory.map((entry) => entry.id)).toEqual(['h_2'])
-      expect(workspace.sidebarHistoryTotal).toBe(1)
-    })
+    expect(api.listHistory).not.toHaveBeenCalled()
+    expect(api.listHistoryPage).not.toHaveBeenCalled()
+    expect(workspace.history.map((entry) => entry.id)).toEqual(['h_2'])
+    expect(workspace.sidebarHistory.map((entry) => entry.id)).toEqual(['h_2'])
+    expect(workspace.sidebarHistoryTotal).toBe(1)
+
+    // A live session disappearing in a sessions frame waits for history_changed rather than reloading history.
+    workspace.onFrame({ kind: 'sessions', sessions: [session('s_live')] })
+    expect(api.listHistory).not.toHaveBeenCalled()
+    expect(api.listHistoryPage).not.toHaveBeenCalled()
   })
 
   it('upgrades legacy listHistoryPage responses without total to limit 200 and keeps local filtering', async () => {
@@ -1301,6 +1330,273 @@ describe('session pinning', () => {
       })
       expect(workspace.history.map((entry) => entry.id)).toEqual(['h1'])
       expect(workspace.sidebarHistory.map((entry) => entry.id)).toEqual(['h1'])
+    })
+  })
+  it('triggers full refresh on reload history_changed change kind', async () => {
+    const workspace = setup([])
+    const changed = [session('h_reloaded', { live: false, closed_at: 900 })]
+    api.listHistory.mockResolvedValueOnce(changed)
+    api.listHistoryPage.mockResolvedValueOnce({ sessions: changed, total: 1 })
+    workspace.onFrame({ kind: 'history_changed', change: { kind: 'reload' }, total: 1 })
+    await vi.waitFor(() => {
+      expect(api.listHistory).toHaveBeenCalledWith({ cwd: undefined, limit: 200 })
+      expect(api.listHistoryPage).toHaveBeenCalledWith({
+        cwd: undefined,
+        creator: undefined,
+        query: undefined,
+        limit: 50,
+        offset: 0,
+        excludeLive: true,
+      })
+      expect(workspace.history.map((entry) => entry.id)).toEqual(['h_reloaded'])
+      expect(workspace.sidebarHistory.map((entry) => entry.id)).toEqual(['h_reloaded'])
+    })
+  })
+
+  it('applies incremental history_changed (upserted/pinned/deleted) at top without extra RPCs and preserves cached pages', async () => {
+    const workspace = setup([])
+    const makeBatch = (offset: number, count: number) =>
+      Array.from({ length: count }, (_, idx) => {
+        const n = offset + idx
+        return session(`h_${n}`, { live: false, closed_at: 10_000 - n, updated_at: 10_000 - n })
+      })
+    const page0 = makeBatch(0, 50)
+    const page1 = makeBatch(50, 50)
+    api.listHistory.mockResolvedValueOnce([...page0, ...page1])
+    api.listHistoryPage.mockResolvedValueOnce({ sessions: page0, total: 100 })
+    await Promise.all([workspace.refreshHistory(), workspace.refreshSidebarHistory()])
+    api.listHistoryPage.mockResolvedValueOnce({ sessions: page1, total: 100 })
+    await workspace.ensureSidebarHistoryRange(50, 100)
+    expect(workspace.sidebarHistory).toHaveLength(100)
+
+    api.listHistory.mockClear()
+    api.listHistoryPage.mockClear()
+
+    const closed = session('h_new', { live: false, closed_at: 20_000, updated_at: 15_000 })
+    workspace.onFrame({ kind: 'history_changed', change: { kind: 'upserted', session: closed }, total: 101 })
+    expect(api.listHistory).not.toHaveBeenCalled()
+    expect(api.listHistoryPage).not.toHaveBeenCalled()
+    expect(workspace.history[0]?.id).toBe('h_new')
+    expect(workspace.sidebarHistoryTotal).toBe(101)
+    expect(workspace.sidebarHistorySlots[0]?.id).toBe('h_new')
+    expect(workspace.sidebarHistorySlots[1]?.id).toBe('h_0')
+    expect(workspace.sidebarHistorySlots[50]?.id).toBe('h_49')
+    expect(workspace.sidebarHistorySlots[100]?.id).toBe('h_99')
+    // Subsequent cached page 1 stays valid with zero extra RPCs.
+    await workspace.ensureSidebarHistoryRange(50, 100)
+    expect(api.listHistoryPage).not.toHaveBeenCalled()
+
+    const pinned = session('h_5', { live: false, closed_at: 9_995, updated_at: 9_995, pinned_at: 30_000 })
+    workspace.onFrame({ kind: 'history_changed', change: { kind: 'pinned', session: pinned }, total: 101 })
+    expect(api.listHistory).not.toHaveBeenCalled()
+    expect(api.listHistoryPage).not.toHaveBeenCalled()
+    expect(workspace.history[0]?.id).toBe('h_5')
+    expect(workspace.sidebarHistorySlots[0]?.id).toBe('h_5')
+    expect(workspace.sidebarHistorySlots[1]?.id).toBe('h_new')
+    expect(workspace.sidebarHistory.filter((entry) => entry.id === 'h_5')).toHaveLength(1)
+
+    workspace.onFrame({
+      kind: 'history_changed',
+      change: { kind: 'deleted', session_id: 'h_new' },
+      total: 100,
+    })
+    expect(api.listHistory).not.toHaveBeenCalled()
+    expect(api.listHistoryPage).not.toHaveBeenCalled()
+    expect(workspace.history.some((entry) => entry.id === 'h_new')).toBe(false)
+    expect(workspace.sidebarHistoryTotal).toBe(100)
+    expect(workspace.sidebarHistorySlots[0]?.id).toBe('h_5')
+    expect(workspace.sidebarHistorySlots[1]?.id).toBe('h_0')
+    await workspace.ensureSidebarHistoryRange(0, 100)
+    expect(api.listHistoryPage).not.toHaveBeenCalled()
+  })
+
+  it('defers visible updates when not at top, updates total and historyStaleTop, and silently refreshes page 0 on return to top', async () => {
+    const workspace = setup([])
+    const makeBatch = (offset: number, count: number) =>
+      Array.from({ length: count }, (_, idx) => {
+        const n = offset + idx
+        return session(`h_${n}`, { live: false, closed_at: 10_000 - n, updated_at: 10_000 - n })
+      })
+    api.listHistory.mockResolvedValueOnce(makeBatch(0, 50))
+    api.listHistoryPage.mockResolvedValueOnce({ sessions: makeBatch(0, 50), total: 250 })
+    await Promise.all([workspace.refreshHistory(), workspace.refreshSidebarHistory()])
+    api.listHistoryPage.mockResolvedValueOnce({ sessions: makeBatch(200, 50), total: 250 })
+    await workspace.ensureSidebarHistoryRange(200, 250)
+
+    workspace.setHistoryAtTop(false)
+    expect(workspace.historyAtTop).toBe(false)
+    api.listHistory.mockClear()
+    api.listHistoryPage.mockClear()
+
+    const fresh = session('h_fresh', { live: false, closed_at: 20_000, updated_at: 20_000 })
+    workspace.onFrame({ kind: 'history_changed', change: { kind: 'upserted', session: fresh }, total: 251 })
+    expect(api.listHistory).not.toHaveBeenCalled()
+    expect(api.listHistoryPage).not.toHaveBeenCalled()
+    expect(workspace.history[0]?.id).toBe('h_fresh')
+    expect(workspace.historyStaleTop).toBe(true)
+    expect(workspace.sidebarHistoryTotal).toBe(251)
+    expect(workspace.sidebarHistorySlots[0]?.id).toBe('h_0')
+    expect(workspace.sidebarHistorySlots[200]?.id).toBe('h_200')
+
+    // Returning to top clears historyStaleTop and silently refreshes page 0 without calling listHistory(200).
+    api.listHistoryPage.mockResolvedValueOnce({ sessions: [fresh, ...makeBatch(0, 49)], total: 251 })
+    workspace.setHistoryAtTop(true)
+    expect(workspace.historyAtTop).toBe(true)
+    expect(workspace.historyStaleTop).toBe(false)
+    await vi.waitFor(() => {
+      expect(api.listHistoryPage).toHaveBeenCalledTimes(1)
+      expect(workspace.sidebarHistorySlots[0]?.id).toBe('h_fresh')
+    })
+    expect(api.listHistory).not.toHaveBeenCalled()
+  })
+
+  it('resets historyStaleTop when history filters or search query change and ignores unfiltered total on filtered changes', async () => {
+    const workspace = setup([])
+    const matched = session('h_match', { live: false, cwd: '/proj', title: 'Match', closed_at: 500 })
+    api.listHistoryPage.mockResolvedValueOnce({ sessions: [matched], total: 1 })
+    workspace.historyQuery = 'Match'
+    await workspace.refreshSidebarHistory()
+
+    workspace.setHistoryAtTop(false)
+    api.listHistory.mockClear()
+    api.listHistoryPage.mockClear()
+    const unmatched = session('h_other', { live: false, cwd: '/other', title: 'Other', closed_at: 900 })
+    workspace.onFrame({
+      kind: 'history_changed',
+      change: { kind: 'upserted', session: unmatched },
+      total: 99,
+    })
+    expect(workspace.historyStaleTop).toBe(true)
+    expect(workspace.sidebarHistoryTotal).toBe(1)
+    expect(api.listHistory).not.toHaveBeenCalled()
+    expect(api.listHistoryPage).not.toHaveBeenCalled()
+
+    // Changing search query resets historyStaleTop synchronously.
+    workspace.historyQuery = 'Next'
+    expect(workspace.historyStaleTop).toBe(false)
+    workspace.setHistoryAtTop(true)
+    expect(api.listHistoryPage).not.toHaveBeenCalled()
+
+    // At top with an active filter, non-matching upserted updates cost 0 RPCs and matching upserted updates in-place.
+    api.listHistoryPage.mockResolvedValueOnce({ sessions: [matched], total: 1 })
+    workspace.historyQuery = 'Match'
+    await workspace.refreshSidebarHistory()
+    api.listHistoryPage.mockClear()
+    workspace.onFrame({
+      kind: 'history_changed',
+      change: { kind: 'upserted', session: unmatched },
+      total: 100,
+    })
+    expect(workspace.sidebarHistoryTotal).toBe(1)
+    expect(api.listHistoryPage).not.toHaveBeenCalled()
+
+    const matched2 = session('h_match_2', { live: false, cwd: '/proj', title: 'Match 2', closed_at: 1000 })
+    workspace.onFrame({
+      kind: 'history_changed',
+      change: { kind: 'upserted', session: matched2 },
+      total: 101,
+    })
+    expect(workspace.sidebarHistory.map((entry) => entry.id)).toEqual(['h_match_2', 'h_match'])
+    expect(workspace.sidebarHistoryTotal).toBe(2)
+    expect(api.listHistoryPage).not.toHaveBeenCalled()
+  })
+
+  it('deduplicates shifted page fetches when historyStaleTop is true without re-fetching that page', async () => {
+    const workspace = setup([])
+    const makeBatch = (offset: number, count: number) =>
+      Array.from({ length: count }, (_, idx) => {
+        const n = offset + idx
+        return session(`h_${n}`, { live: false, closed_at: 10_000 - n, updated_at: 10_000 - n })
+      })
+    api.listHistoryPage.mockResolvedValueOnce({ sessions: makeBatch(0, 50), total: 100 })
+    await workspace.refreshSidebarHistory()
+
+    workspace.setHistoryAtTop(false)
+    const fresh = session('h_fresh', { live: false, closed_at: 20_000, updated_at: 20_000 })
+    workspace.onFrame({ kind: 'history_changed', change: { kind: 'upserted', session: fresh }, total: 101 })
+    expect(workspace.historyStaleTop).toBe(true)
+
+    // Server shifted page 1 by +1 so h_49 appears at offset 50 as well as slot 49.
+    api.listHistoryPage.mockClear()
+    api.listHistoryPage.mockResolvedValueOnce({ sessions: makeBatch(49, 50), total: 101 })
+    await workspace.ensureSidebarHistoryRange(50, 100)
+    expect(api.listHistoryPage).toHaveBeenCalledTimes(1)
+    const ids = workspace.sidebarHistory.map((entry) => entry.id)
+    expect(new Set(ids).size).toBe(ids.length)
+    expect(ids.filter((id) => id === 'h_49')).toHaveLength(1)
+    expect(workspace.sidebarHistorySlots[49]?.id).toBe('h_49')
+    expect(workspace.sidebarHistorySlots[50]?.id).toBe('h_50')
+    expect(workspace.sidebarHistorySlots[98]?.id).toBe('h_98')
+    expect(workspace.sidebarHistorySlots[99]).toBeUndefined()
+
+    // Page 1 is marked loaded so scrolling around the boundary does not re-fetch it.
+    await workspace.ensureSidebarHistoryRange(50, 100)
+    expect(api.listHistoryPage).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps historyStaleTop true when refresh fails so returning to top retries', async () => {
+    const workspace = setup([])
+    api.listHistoryPage.mockResolvedValueOnce({ sessions: [session('h_0', { live: false })], total: 1 })
+    await workspace.refreshSidebarHistory()
+
+    workspace.setHistoryAtTop(false)
+    const fresh = session('h_fresh', { live: false, closed_at: 20_000, updated_at: 20_000 })
+    workspace.onFrame({ kind: 'history_changed', change: { kind: 'upserted', session: fresh }, total: 2 })
+    expect(workspace.historyStaleTop).toBe(true)
+
+    // Direct refreshSidebarHistory failure keeps historyStaleTop true.
+    api.listHistoryPage.mockRejectedValueOnce(new Error('network down'))
+    await expect(workspace.refreshSidebarHistory()).rejects.toThrow('network down')
+    expect(workspace.historyStaleTop).toBe(true)
+
+    // Returning to top when refresh fails restores historyStaleTop so the next return retries.
+    api.listHistoryPage.mockRejectedValueOnce(new Error('still down'))
+    workspace.setHistoryAtTop(true)
+    await vi.waitFor(() => {
+      expect(useNoticesStore().notices.map((notice) => notice.text)).toContain('still down')
+    })
+    expect(workspace.historyStaleTop).toBe(true)
+
+    workspace.setHistoryAtTop(false)
+    api.listHistoryPage.mockResolvedValueOnce({
+      sessions: [fresh, session('h_0', { live: false })],
+      total: 2,
+    })
+    workspace.setHistoryAtTop(true)
+    await vi.waitFor(() => {
+      expect(workspace.sidebarHistory.map((entry) => entry.id)).toEqual(['h_fresh', 'h_0'])
+    })
+    expect(workspace.historyStaleTop).toBe(false)
+  })
+
+  it('invalidates cached non-first pages and refreshes when authoritativeTotal jumps by more than 1', async () => {
+    const workspace = setup([])
+    const makeBatch = (offset: number, count: number) =>
+      Array.from({ length: count }, (_, idx) => {
+        const n = offset + idx
+        return session(`h_${n}`, { live: false, closed_at: 10_000 - n, updated_at: 10_000 - n })
+      })
+    api.listHistoryPage.mockResolvedValueOnce({ sessions: makeBatch(0, 50), total: 150 })
+    await workspace.refreshSidebarHistory()
+    api.listHistoryPage.mockResolvedValueOnce({ sessions: makeBatch(100, 50), total: 150 })
+    await workspace.ensureSidebarHistoryRange(100, 150)
+    expect(workspace.sidebarHistorySlots[100]?.id).toBe('h_100')
+
+    const batchA = session('h_batch_a', { live: false, closed_at: 20_000, updated_at: 20_000 })
+    const batchB = session('h_batch_b', { live: false, closed_at: 21_000, updated_at: 21_000 })
+    api.listHistoryPage.mockClear()
+    api.listHistoryPage.mockResolvedValueOnce({
+      sessions: [batchB, batchA, ...makeBatch(0, 48)],
+      total: 152,
+    })
+    workspace.onFrame({ kind: 'history_changed', change: { kind: 'upserted', session: batchB }, total: 152 })
+    expect(workspace.sidebarHistoryTotal).toBe(152)
+    expect(workspace.sidebarHistorySlots[100]).toBeUndefined()
+
+    await vi.waitFor(() => {
+      expect(api.listHistoryPage).toHaveBeenCalledTimes(1)
+      expect(workspace.sidebarHistorySlots[0]?.id).toBe('h_batch_b')
+      expect(workspace.sidebarHistorySlots[1]?.id).toBe('h_batch_a')
     })
   })
 })

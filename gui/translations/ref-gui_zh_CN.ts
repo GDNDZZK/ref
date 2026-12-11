@@ -181,6 +181,18 @@
         <source>cancelled</source>
         <translation>已取消</translation>
     </message>
+    <message>
+        <source>no timeout</source>
+        <translation>无超时限制</translation>
+    </message>
+    <message>
+        <source>timeout %1s</source>
+        <translation>超时 %1 秒</translation>
+    </message>
+    <message>
+        <source>cwd %1</source>
+        <translation>工作目录 %1</translation>
+    </message>
 </context>
 <context>
     <name>CancelButton</name>
@@ -2685,6 +2697,30 @@ $ARGUMENTS</translation>
         <translation>
             <numerusform>%n 个文件</numerusform>
         </translation>
+    </message>
+    <message>
+        <source>path %1</source>
+        <translation>路径 %1</translation>
+    </message>
+    <message>
+        <source>glob %1</source>
+        <translation>通配 %1</translation>
+    </message>
+    <message>
+        <source>literal</source>
+        <translation>字面匹配</translation>
+    </message>
+    <message>
+        <source>ignore case</source>
+        <translation>忽略大小写</translation>
+    </message>
+    <message>
+        <source>context %1</source>
+        <translation>上下文 %1 行</translation>
+    </message>
+    <message>
+        <source>limit %1</source>
+        <translation>上限 %1 条</translation>
     </message>
 </context>
 <context>

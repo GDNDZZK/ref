@@ -826,6 +826,7 @@ mod tests {
             busy_since: None,
             last_error: None,
             pinned_at: None,
+            closed_at: None,
         }
     }
 

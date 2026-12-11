@@ -1293,7 +1293,7 @@ impl App {
                 self.groups_loaded = true;
                 self.sync_stash_dialog();
             }
-            ServerFrame::HistoryChanged => {
+            ServerFrame::HistoryChanged { .. } => {
                 self.invalidate_resolved_sessions();
                 if matches!(&self.dialog, Some(Dialog::List(d)) if d.kind == Kind::Sessions) {
                     self.history_loaded = false;
@@ -3426,13 +3426,13 @@ impl App {
             (
                 std::cmp::Reverse(a.pinned_at.is_some()),
                 std::cmp::Reverse(a.pinned_at.unwrap_or(0)),
-                std::cmp::Reverse(a.updated_at),
+                std::cmp::Reverse(a.closed_at.unwrap_or(a.updated_at)),
                 std::cmp::Reverse(a.id.as_str()),
             )
                 .cmp(&(
                     std::cmp::Reverse(b.pinned_at.is_some()),
                     std::cmp::Reverse(b.pinned_at.unwrap_or(0)),
-                    std::cmp::Reverse(b.updated_at),
+                    std::cmp::Reverse(b.closed_at.unwrap_or(b.updated_at)),
                     std::cmp::Reverse(b.id.as_str()),
                 ))
         });

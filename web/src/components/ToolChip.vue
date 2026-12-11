@@ -9,11 +9,16 @@ defineProps<{ danger?: boolean }>()
 
 <style scoped>
 .chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
   padding: 0 6px;
   border-radius: 4px;
   box-shadow: inset 0 0 0 1px var(--border);
   color: var(--text-muted);
   font: 11px / 16px var(--font-mono);
+  overflow-wrap: anywhere;
 }
 
 .danger {

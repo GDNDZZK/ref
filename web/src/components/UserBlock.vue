@@ -72,13 +72,34 @@ function openSender(): void {
   const run = target ? workspace.openSession(senderId, target) : workspace.openSession(senderId)
   run.catch((error) => notices.pushError(error))
 }
+const SENDER_PLACEHOLDER = '\u0000'
+
+interface SessionCaption {
+  icon: 'chat-send-16' | 'chat-plus-16'
+  prefix: string
+  name: string
+  suffix: string
+}
+
+const sessionCaption = computed<SessionCaption | undefined>(() => {
+  const { source, senderName } = props.block
+  if (source !== 'peer' && source !== 'spawn') return undefined
+  const key = source === 'peer' ? 'message.fromPeer' : 'message.createdBy'
+  const template = t(key, { name: SENDER_PLACEHOLDER })
+  const placeholderIndex = template.indexOf(SENDER_PLACEHOLDER)
+  const prefix = placeholderIndex >= 0 ? template.slice(0, placeholderIndex) : ''
+  const suffix = placeholderIndex >= 0 ? template.slice(placeholderIndex + SENDER_PLACEHOLDER.length) : ''
+  return {
+    icon: source === 'peer' ? 'chat-send-16' : 'chat-plus-16',
+    prefix,
+    name: senderName ?? '',
+    suffix,
+  }
+})
+
 // Messages that are not what the user typed say where they come from.
 const caption = computed(() => {
-  const { source, senderName } = props.block
-  if (source === 'peer')
-    return { icon: 'chat-send-16', text: t('message.fromPeer', { name: senderName ?? '' }) } as const
-  if (source === 'spawn')
-    return { icon: 'chat-plus-16', text: t('message.createdBy', { name: senderName ?? '' }) } as const
+  const { source } = props.block
   if (source === 'reminder') return { icon: 'retry-16', text: t('message.reminder') } as const
   if (source === 'shell') return { icon: 'terminal-16', text: t('message.shell') } as const
   return undefined
@@ -104,20 +125,17 @@ onMounted(() => {
   <div class="user" :class="[`source-${block.source}`, { later: block.opensTurn }]">
     <div v-if="block.opensTurn" ref="divider" class="divider" />
     <div class="bubble" :class="{ session: isSessionMessage }">
-      <div v-if="isSessionMessage && caption" class="caption session-header" @click="toggle">
-        <button
-          v-if="resolvedSenderId"
-          type="button"
-          class="sender-link"
-          :title="t('message.openSourceSession')"
-          @click.stop="openSender"
-        >
-          <Icon :icon="caption.icon" />
-          <span class="sender-text">{{ caption.text }}</span>
-        </button>
-        <span v-else class="sender-label">
-          <Icon :icon="caption.icon" />
-          <span class="sender-text">{{ caption.text }}</span>
+      <div v-if="isSessionMessage && sessionCaption" class="caption session-header" @click="toggle">
+        <span class="sender-label">
+          <Icon :icon="sessionCaption.icon" class="sender-icon" />
+          <!-- prettier-ignore -->
+          <span class="sender-text"><span v-if="sessionCaption.prefix" class="sender-affix">{{ sessionCaption.prefix }}</span><button
+              v-if="resolvedSenderId && sessionCaption.name"
+              type="button"
+              class="sender-link"
+              :title="t('message.openSourceSession')"
+              @click.stop="openSender"
+            >{{ sessionCaption.name }}</button><span v-else class="sender-name">{{ sessionCaption.name }}</span><span v-if="sessionCaption.suffix" class="sender-affix">{{ sessionCaption.suffix }}</span></span>
         </span>
         <button
           type="button"
@@ -242,7 +260,6 @@ onMounted(() => {
   user-select: none;
 }
 
-.sender-link,
 .sender-label {
   display: inline-flex;
   align-items: center;
@@ -252,13 +269,37 @@ onMounted(() => {
   text-align: left;
 }
 
+.sender-icon {
+  flex: none;
+}
+
 .sender-text {
+  display: inline-flex;
+  align-items: baseline;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sender-affix {
+  flex: none;
+  white-space: pre;
+}
+
+.sender-link,
+.sender-name {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.sender-link:hover .sender-text {
+.sender-link {
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+.sender-link:hover {
   text-decoration: underline;
   text-underline-offset: 2px;
 }

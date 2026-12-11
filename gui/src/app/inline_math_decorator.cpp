@@ -344,18 +344,20 @@ void InlineMathDecorator::applySpanImage(qsizetype index, const QString& key, co
 	}
 
 	const qreal dpr = effectiveDpr();
-	const int dprPercent = std::max(100, static_cast<int>(std::lround(dpr * 100.0)));
+	const qreal renderDpr = std::max<qreal>(2.0, dpr);
+	const int dprPercent = std::max(100, static_cast<int>(std::lround(renderDpr * 100.0)));
 	const QString resName = u"inlinemath:///inline-math-%1-%2.png"_s.arg(key).arg(dprPercent);
 	if(span.replaced && span.appliedResName == resName)
 	{
 		return;
 	}
 
-	const QImage image = refgui::math::rasterizeMathSvg(svg, logicalSize, dpr, {});
+	QImage image = refgui::math::rasterizeMathSvg(svg, logicalSize, renderDpr, {});
 	if(image.isNull())
 	{
 		return;
 	}
+	image.setDevicePixelRatio(renderDpr);
 
 	const QScopedValueRollback guard(m_applying, true);
 	m_textDocument->addResource(QTextDocument::ImageResource, QUrl(resName), image);
@@ -368,11 +370,8 @@ void InlineMathDecorator::applySpanImage(qsizetype index, const QString& key, co
 		fmt.setAnchorHref(prevFmt.anchorHref());
 	}
 	fmt.setName(resName);
-	if(logicalSize.isValid() && !logicalSize.isEmpty())
-	{
-		fmt.setWidth(logicalSize.width());
-		fmt.setHeight(logicalSize.height());
-	}
+	fmt.setWidth(static_cast<qreal>(image.width()) / renderDpr);
+	fmt.setHeight(static_cast<qreal>(image.height()) / renderDpr);
 	fmt.setVerticalAlignment(QTextCharFormat::AlignMiddle);
 
 	span.cursor.beginEditBlock();

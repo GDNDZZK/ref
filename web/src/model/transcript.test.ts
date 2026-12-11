@@ -74,6 +74,48 @@ describe('Transcript: loading', () => {
     expect(transcript.blocks.every((block) => !block.streaming)).toBe(true)
   })
 
+  it('splits top-level math blocks while leaving fenced and quoted math untouched', () => {
+    const { transcript } = setup()
+    transcript.load(
+      snapshot([
+        userMessage('u1', 'Derive'),
+        assistantMessage(
+          'a1',
+          [textPart('Intro:\n\n$$E = mc^2$$\n\n\\[\n\\frac{1}{2}\n\\]\n\n```tex\n$$x$$\n```\n\n> $$q$$')],
+          { time_end: 1 },
+        ),
+      ]),
+    )
+    transcript.flush(0)
+    expect(kinds(transcript.blocks)).toEqual(['user', 'markdown', 'math', 'math', 'code', 'markdown'])
+    expect(texts(transcript.blocks)).toEqual([
+      'Derive',
+      'Intro:',
+      'E = mc^2',
+      '\\frac{1}{2}',
+      '$$x$$',
+      '> $$q$$',
+    ])
+  })
+
+  it('marks streaming math blocks as closed once the closing delimiter arrives', () => {
+    const { transcript } = setup()
+    transcript.load(snapshot([userMessage('u1', 'go')], { info: info({ status: { state: 'busy' } }) }))
+    transcript.flush(0)
+    transcript.apply({ type: 'message', message: assistantMessage('a1', [textPart('')]) }, 0)
+    transcript.apply(textDelta('a1', 0, 'Before\n$$\na = 1'), 0)
+    transcript.flush(LATER)
+    expect(kinds(transcript.blocks)).toEqual(['user', 'markdown', 'math'])
+    expect(transcript.blocks.find((b) => b.kind === 'math')).toMatchObject({ streaming: true, text: '' })
+
+    transcript.apply(textDelta('a1', 0, '\n$$\nAfter'), LATER)
+    transcript.flush(LATER * 2)
+    expect(kinds(transcript.blocks)).toEqual(['user', 'markdown', 'math', 'markdown'])
+    expect(transcript.blocks.find((b) => b.kind === 'math')).toMatchObject({
+      streaming: false,
+      text: 'a = 1',
+    })
+  })
   it('puts a divider before every prompt but the first, and before the first when older rows exist', () => {
     const { transcript } = setup()
     transcript.load(

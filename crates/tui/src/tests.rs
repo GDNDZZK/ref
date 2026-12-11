@@ -1717,6 +1717,178 @@ fn expanded_tool_box_right_borders_align() {
 }
 
 #[test]
+fn bash_expanded_card_shows_timeout_and_cwd_across_states() {
+    let render_bash = |input: serde_json::Value, state: ToolState, w: usize| -> Vec<String> {
+        let part = tool(
+            "c_bash",
+            "bash",
+            "Run command",
+            input,
+            state,
+            (state == ToolState::Done).then_some("ok"),
+            ts(14, 2, 15),
+            (state == ToolState::Done).then_some(ts(14, 2, 16)),
+        );
+        let msg = Message {
+            id: "m_bash".into(),
+            role: Role::Assistant,
+            time: 0,
+            time_end: None,
+            source: MessageSource::Human,
+            parts: vec![part],
+            model: None,
+            agent: None,
+            usage: None,
+            error: None,
+        };
+        crate::ui::message::render(&msg, &ctx(true), w)
+            .iter()
+            .map(|r| text::line_text(&r.line))
+            .collect()
+    };
+
+    for state in [
+        ToolState::AwaitingPermission,
+        ToolState::Delayed,
+        ToolState::Running,
+    ] {
+        let lines = render_bash(json!({"command": "cargo test"}), state, 80);
+        let joined = lines.join("\n");
+        assert!(joined.contains("timeout 120s"), "state={state:?}: {joined}");
+    }
+
+    let running_explicit = render_bash(
+        json!({"command": "cargo test", "timeout": 30, "cwd": "crates/server"}),
+        ToolState::Running,
+        80,
+    );
+    let joined_explicit = running_explicit.join("\n");
+    assert!(joined_explicit.contains("timeout 30s"));
+    assert!(joined_explicit.contains("cwd crates/server"));
+
+    let running_zero = render_bash(
+        json!({"command": "sleep 10", "timeout": 0}),
+        ToolState::Running,
+        80,
+    );
+    assert!(running_zero.join("\n").contains("no timeout"));
+
+    let running_float = render_bash(
+        json!({"command": "echo hi", "timeout": 45.0}),
+        ToolState::Running,
+        80,
+    );
+    assert!(running_float.join("\n").contains("timeout 45s"));
+
+    let done_default = render_bash(json!({"command": "echo hi"}), ToolState::Done, 80).join("\n");
+    assert!(!done_default.contains("timeout 120s"));
+    assert!(!done_default.contains("cwd "));
+
+    let done_explicit = render_bash(
+        json!({"command": "echo hi", "timeout": 60, "cwd": "crates/tui"}),
+        ToolState::Done,
+        80,
+    )
+    .join("\n");
+    assert!(done_explicit.contains("timeout 60s"));
+    assert!(done_explicit.contains("cwd crates/tui"));
+
+    let done_zero = render_bash(
+        json!({"command": "echo hi", "timeout": 0}),
+        ToolState::Done,
+        80,
+    )
+    .join("\n");
+    assert!(done_zero.contains("no timeout"));
+
+    // Narrow width wraps without breaking box borders.
+    for w in [40usize, 80] {
+        let part = tool(
+            "c_bash_align",
+            "bash",
+            "Run command",
+            json!({"command": "echo hi", "timeout": 30, "cwd": "crates/server/src"}),
+            ToolState::Running,
+            None,
+            ts(14, 2, 15),
+            None,
+        );
+        let msg = Message {
+            id: "m_bash_align".into(),
+            role: Role::Assistant,
+            time: 0,
+            time_end: None,
+            source: MessageSource::Human,
+            parts: vec![part],
+            model: None,
+            agent: None,
+            usage: None,
+            error: None,
+        };
+        let rows = crate::ui::message::render(&msg, &ctx(true), w);
+        let top = rows
+            .iter()
+            .position(|r| text::line_text(&r.line).contains('╭'))
+            .unwrap();
+        let bot = rows
+            .iter()
+            .position(|r| text::line_text(&r.line).contains('╯'))
+            .unwrap();
+        let blk = &rows[top..=bot];
+        let drawn = box_rows(blk, w as u16 + 4);
+        let width0 = text::line_width(&blk[0].line);
+        let col0 = drawn[0].1.expect("border");
+        for (r, (_, col)) in blk.iter().zip(&drawn) {
+            assert_eq!(text::line_width(&r.line), width0);
+            assert_eq!(*col, Some(col0));
+        }
+    }
+}
+
+#[test]
+fn bash_timeout_parses_strings_and_clamps_to_max() {
+    let render_line = |input: serde_json::Value| -> String {
+        let part = tool(
+            "c_bash_str",
+            "bash",
+            "Run command",
+            input,
+            ToolState::Running,
+            None,
+            ts(14, 2, 15),
+            None,
+        );
+        let msg = Message {
+            id: "m_bash_str".into(),
+            role: Role::Assistant,
+            time: 0,
+            time_end: None,
+            source: MessageSource::Human,
+            parts: vec![part],
+            model: None,
+            agent: None,
+            usage: None,
+            error: None,
+        };
+        crate::ui::message::render(&msg, &ctx(true), 80)
+            .iter()
+            .map(|r| text::line_text(&r.line))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    assert!(render_line(json!({"command": "echo hi", "timeout": " 30 "})).contains("timeout 30s"));
+    assert!(render_line(json!({"command": "echo hi", "timeout": "0"})).contains("no timeout"));
+    assert!(render_line(json!({"command": "echo hi", "timeout": 7200})).contains("timeout 3600s"));
+    assert!(
+        render_line(json!({"command": "echo hi", "timeout": "9000"})).contains("timeout 3600s")
+    );
+    assert!(
+        render_line(json!({"command": "echo hi", "timeout": "invalid"})).contains("timeout 120s")
+    );
+}
+
+#[test]
 fn write_and_edit_show_collapsed_diff_preview_and_expanded_input_output() {
     let diff: String = (1..=12)
         .map(|i| format!("+line {i}"))
@@ -8899,12 +9071,40 @@ fn pin_command_toggles_current_and_named_sessions() {
 }
 
 #[test]
+fn sessions_dialog_sorts_history_by_closed_at_fallback_updated_at() {
+    use crate::ui::dialog::Dialog;
+    let (mut app, _rx) = test_app_with_requests(false);
+    let mut h_older_closed_newer = bg_session("ses_h1", "h1", SessionStatus::Idle, 0);
+    h_older_closed_newer.live = false;
+    h_older_closed_newer.updated_at = 100;
+    h_older_closed_newer.closed_at = Some(900);
+    let mut h_newer_pre_v5 = bg_session("ses_h2", "h2", SessionStatus::Idle, 0);
+    h_newer_pre_v5.live = false;
+    h_newer_pre_v5.updated_at = 500;
+    h_newer_pre_v5.closed_at = None;
+    let mut h_closed_earlier = bg_session("ses_h3", "h3", SessionStatus::Idle, 0);
+    h_closed_earlier.live = false;
+    h_closed_earlier.updated_at = 800;
+    h_closed_earlier.closed_at = Some(200);
+    app.history_list = vec![h_closed_earlier, h_newer_pre_v5, h_older_closed_newer];
+    app.open_sessions();
+    let Some(Dialog::List(d)) = app.dialog.as_ref() else {
+        panic!("expected sessions dialog");
+    };
+    let keys: Vec<&str> = d.items.iter().map(|i| i.key.as_str()).collect();
+    assert_eq!(keys, vec!["hist:ses_h1", "hist:ses_h2", "hist:ses_h3"]);
+}
+
+#[test]
 fn history_changed_frame_triggers_list_history_refresh() {
     let (mut app, mut rx) = test_app_with_requests(false);
     app.history_list = vec![bg_session("ses_h1", "h1", SessionStatus::Idle, 0)];
     let _ = drain_requests(&mut rx);
 
-    app.on_net(crate::net::NetEvent::Frame(ServerFrame::HistoryChanged));
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::HistoryChanged {
+        change: None,
+        total: None,
+    }));
     assert!(
         drain_requests(&mut rx)
             .iter()
@@ -8915,7 +9115,10 @@ fn history_changed_frame_triggers_list_history_refresh() {
     app.history_list.clear();
     app.open_sessions();
     let _ = drain_requests(&mut rx);
-    app.on_net(crate::net::NetEvent::Frame(ServerFrame::HistoryChanged));
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::HistoryChanged {
+        change: None,
+        total: None,
+    }));
     assert!(
         drain_requests(&mut rx)
             .iter()
@@ -12124,7 +12327,10 @@ fn history_changed_invalidates_resolved_sessions_and_clears_deleted_session_link
     ));
 
     // HistoryChanged invalidates resolved_sessions and re-issues ResolveSessions.
-    app.on_net(crate::net::NetEvent::Frame(ServerFrame::HistoryChanged));
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::HistoryChanged {
+        change: None,
+        total: None,
+    }));
     let reqs = drain_requests(&mut rx);
     assert!(
         reqs.iter()
@@ -12274,7 +12480,10 @@ fn resolve_sessions_error_degrades_silently_without_toast_or_retry_loop() {
     );
     assert!(drain_requests(&mut rx).is_empty());
 
-    app.on_net(crate::net::NetEvent::Frame(ServerFrame::HistoryChanged));
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::HistoryChanged {
+        change: None,
+        total: None,
+    }));
     let hc_reqs = drain_requests(&mut rx);
     assert!(
         !hc_reqs

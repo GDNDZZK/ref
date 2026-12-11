@@ -153,15 +153,16 @@ function toolBlock(part: ToolPart, key: string, base: BlockBase, context: BuildC
 
 function segmentBlocks(view: PartView, key: string, streaming: boolean, base: BlockBase): Block[] {
   return view.segments.map((segment, segmentIndex) => {
+    const isLast = segmentIndex === view.segments.length - 1
     const segmentBase = {
       ...base,
       key: `${key}:${segmentIndex}`,
-      streaming: streaming && segmentIndex === view.segments.length - 1,
+      streaming: streaming && isLast && !segment.closed,
       text: segment.text,
     }
-    return segment.kind === 'code'
-      ? { ...segmentBase, kind: 'code', language: segment.language }
-      : { ...segmentBase, kind: 'markdown' }
+    if (segment.kind === 'code') return { ...segmentBase, kind: 'code', language: segment.language }
+    if (segment.kind === 'math') return { ...segmentBase, kind: 'math' }
+    return { ...segmentBase, kind: 'markdown' }
   })
 }
 

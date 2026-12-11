@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import {
+  DEFAULT_BASH_TIMEOUT_SECS,
+  MAX_BASH_TIMEOUT_SECS,
   isWebUrl,
   limitLines,
   metaStrings,
+  parseBashOptions,
   parseDiff,
   parseFound,
+  parseGrepFilters,
   parseQuestionAnswers,
   parseSourceListing,
   parseTodos,
@@ -292,5 +296,70 @@ describe('parseQuestionAnswers', () => {
       { header: 'Checks?', answer: 'Tests, Fmt' },
     ])
     expect(parseQuestionAnswers({ questions: [{ header: 'Loop' }] }, null)).toEqual([])
+  })
+})
+
+describe('parseGrepFilters and parseBashOptions', () => {
+  it('extracts grep filter flags and omits blank optional strings or zero context', () => {
+    expect(
+      parseGrepFilters({
+        pattern: 'foo(',
+        path: ' src/ ',
+        glob: '*.ts',
+        literal: true,
+        ignore_case: true,
+        context: 2,
+        limit: 50,
+      }),
+    ).toEqual({
+      pattern: 'foo(',
+      path: 'src/',
+      glob: '*.ts',
+      literal: true,
+      ignoreCase: true,
+      context: 2,
+      limit: 50,
+    })
+    expect(parseGrepFilters({ pattern: 'bar', path: '  ', glob: '', context: 0, limit: 0 })).toEqual({
+      pattern: 'bar',
+      literal: false,
+      ignoreCase: false,
+      context: 0,
+    })
+    expect(parseGrepFilters({ pattern: 'bar', limit: -5 })).toEqual({
+      pattern: 'bar',
+      literal: false,
+      ignoreCase: false,
+      context: 0,
+    })
+    expect(parseGrepFilters({ pattern: 'bar', limit: 0.5 })).toEqual({
+      pattern: 'bar',
+      literal: false,
+      ignoreCase: false,
+      context: 0,
+    })
+    expect(parseGrepFilters({})).toBeUndefined()
+  })
+
+  it('extracts bash timeout (defaulting to 120s only while active) and non-empty cwd', () => {
+    expect(parseBashOptions({ command: 'ls' }, true)).toEqual({ timeout: DEFAULT_BASH_TIMEOUT_SECS })
+    expect(parseBashOptions({ command: 'ls' }, false)).toEqual({})
+    expect(parseBashOptions({ command: 'ls', timeout: 0, cwd: ' web/ ' }, false)).toEqual({
+      timeout: 0,
+      cwd: 'web/',
+    })
+    expect(parseBashOptions({ command: 'ls', timeout: 30, cwd: '   ' }, true)).toEqual({ timeout: 30 })
+    expect(parseBashOptions({ command: 'ls', timeout: '30' }, false)).toEqual({ timeout: 30 })
+    expect(parseBashOptions({ command: 'ls', timeout: ' 0 ' }, false)).toEqual({ timeout: 0 })
+    expect(parseBashOptions({ command: 'ls', timeout: 7200 }, false)).toEqual({
+      timeout: MAX_BASH_TIMEOUT_SECS,
+    })
+    expect(parseBashOptions({ command: 'ls', timeout: '9999' }, true)).toEqual({
+      timeout: MAX_BASH_TIMEOUT_SECS,
+    })
+    expect(parseBashOptions({ command: 'ls', timeout: -5 }, false)).toEqual({})
+    expect(parseBashOptions({ command: 'ls', timeout: '' }, true)).toEqual({
+      timeout: DEFAULT_BASH_TIMEOUT_SECS,
+    })
   })
 })

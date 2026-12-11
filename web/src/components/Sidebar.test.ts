@@ -1398,4 +1398,87 @@ describe('History virtual scrolling and pagination', () => {
       apiSpy.mockRestore()
     }
   })
+  it('tracks historyAtTop on scroll, defers stale top updates, and silently refreshes page 0 when scrolled back to top', async () => {
+    const makeBatch = (offset: number, count: number, prefix = 'Session') =>
+      Array.from({ length: count }, (_, idx) => {
+        const n = offset + idx
+        return info({
+          id: `h_${n}`,
+          name: `peer-${n}`,
+          title: `${prefix} ${n}`,
+          live: false,
+          closed_at: 10_000 - n,
+          updated_at: 10_000 - n,
+        })
+      })
+
+    const listHistoryPage = vi.fn(({ offset = 0 }: { offset?: number }) => {
+      if (offset === 0) return Promise.resolve({ sessions: makeBatch(0, 50), total: 100 })
+      return Promise.resolve({ sessions: makeBatch(50, 50), total: 100 })
+    })
+    const connection = useConnectionStore()
+    const apiSpy = vi.spyOn(connection, 'getApi').mockReturnValue({ listHistoryPage } as unknown as RefApi)
+    try {
+      const { workspace, wrapper } = mountSidebar()
+      const setAtTopSpy = vi.spyOn(workspace, 'setHistoryAtTop')
+      const historyEl = wrapper.get('.history').element as HTMLElement
+      Object.defineProperty(historyEl, 'clientHeight', { configurable: true, get: () => 440 })
+
+      // Empty list always reports atTop = true even if scrollTop > 0.
+      historyEl.scrollTop = metrics.sidebarHistoryRowHeight * 3
+      await wrapper.get('.history').trigger('scroll')
+      expect(setAtTopSpy).toHaveBeenLastCalledWith(true)
+      expect(workspace.historyAtTop).toBe(true)
+
+      await workspace.refreshSidebarHistory()
+      await nextTick()
+      listHistoryPage.mockClear()
+      setAtTopSpy.mockClear()
+
+      // Scroll past HISTORY_ROW_HEIGHT -> setHistoryAtTop(false).
+      historyEl.scrollTop = metrics.sidebarHistoryRowHeight + 1
+      await wrapper.get('.history').trigger('scroll')
+      await nextTick()
+      expect(setAtTopSpy).toHaveBeenLastCalledWith(false)
+      expect(workspace.historyAtTop).toBe(false)
+
+      // Scroll down to page 1 and receive an incremental update while away from top.
+      historyEl.scrollTop = 60 * metrics.sidebarHistoryRowHeight
+      await wrapper.get('.history').trigger('scroll')
+      await vi.waitFor(() => {
+        expect(wrapper.findAll('.history-row')).toHaveLength(27)
+      })
+      const firstVisibleTitle = wrapper.findAll('.history-row .title')[0]!.text()
+      listHistoryPage.mockClear()
+
+      const fresh = info({
+        id: 'h_fresh',
+        name: 'peer-fresh',
+        title: 'Fresh Session',
+        live: false,
+        closed_at: 20_000,
+        updated_at: 20_000,
+      })
+      workspace.onFrame({ kind: 'history_changed', change: { kind: 'upserted', session: fresh }, total: 101 })
+      await nextTick()
+      expect(workspace.historyStaleTop).toBe(true)
+      expect(workspace.sidebarHistoryTotal).toBe(101)
+      expect(wrapper.findAll('.history-row .title')[0]!.text()).toBe(firstVisibleTitle)
+      expect(listHistoryPage).not.toHaveBeenCalled()
+
+      // Scroll back within HISTORY_ROW_HEIGHT -> setHistoryAtTop(true) and silent page 0 refresh.
+      listHistoryPage.mockResolvedValueOnce({ sessions: [fresh, ...makeBatch(0, 49)], total: 101 })
+      historyEl.scrollTop = metrics.sidebarHistoryRowHeight
+      await wrapper.get('.history').trigger('scroll')
+      expect(setAtTopSpy).toHaveBeenLastCalledWith(true)
+      expect(workspace.historyAtTop).toBe(true)
+      expect(workspace.historyStaleTop).toBe(false)
+      await vi.waitFor(() => {
+        expect(listHistoryPage).toHaveBeenCalledTimes(1)
+        expect(wrapper.findAll('.history-row .title')[0]!.text()).toBe('Fresh Session')
+      })
+    } finally {
+      apiSpy.mockRestore()
+    }
+  })
 })

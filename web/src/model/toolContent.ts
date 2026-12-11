@@ -53,6 +53,85 @@ export function stringArg(input: JsonValue | null | undefined, key: string): str
   return typeof value === 'string' ? value : undefined
 }
 
+export function numberArg(input: JsonValue | null | undefined, key: string): number | undefined {
+  const value = asObject(input)?.[key]
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+export function booleanArg(input: JsonValue | null | undefined, key: string): boolean | undefined {
+  const value = asObject(input)?.[key]
+  return typeof value === 'boolean' ? value : undefined
+}
+
+export interface GrepFilters {
+  pattern: string
+  path?: string
+  glob?: string
+  literal: boolean
+  ignoreCase: boolean
+  context: number
+  limit?: number
+}
+
+function nonNegativeIntArg(input: JsonValue | null | undefined, key: string): number | undefined {
+  const value = asObject(input)?.[key]
+  if (typeof value === 'number') {
+    return Number.isInteger(value) && value >= 0 ? value : undefined
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!/^\d+$/.test(trimmed)) return undefined
+    const parsed = Number(trimmed)
+    return Number.isFinite(parsed) ? parsed : undefined
+  }
+  return undefined
+}
+
+export function parseGrepFilters(input: JsonValue | null | undefined): GrepFilters | undefined {
+  const pattern = stringArg(input, 'pattern')
+  if (pattern === undefined) return undefined
+  const path = stringArg(input, 'path')?.trim() || undefined
+  const glob = stringArg(input, 'glob')?.trim() || undefined
+  const literal = booleanArg(input, 'literal') === true
+  const ignoreCase = booleanArg(input, 'ignore_case') === true
+  const rawContext = numberArg(input, 'context')
+  const context = rawContext !== undefined && rawContext > 0 ? Math.floor(rawContext) : 0
+  const rawLimit = numberArg(input, 'limit')
+  const flooredLimit = rawLimit !== undefined ? Math.floor(rawLimit) : undefined
+  const limit = flooredLimit !== undefined && flooredLimit > 0 ? flooredLimit : undefined
+  return {
+    pattern,
+    ...(path !== undefined ? { path } : {}),
+    ...(glob !== undefined ? { glob } : {}),
+    literal,
+    ignoreCase,
+    context,
+    ...(limit !== undefined ? { limit } : {}),
+  }
+}
+
+export const DEFAULT_BASH_TIMEOUT_SECS = 120
+export const MAX_BASH_TIMEOUT_SECS = 3600
+
+export interface BashOptions {
+  timeout?: number
+  cwd?: string
+}
+
+export function parseBashOptions(input: JsonValue | null | undefined, active: boolean): BashOptions {
+  const rawTimeout = nonNegativeIntArg(input, 'timeout')
+  let timeout: number | undefined
+  if (rawTimeout !== undefined) {
+    timeout = Math.min(rawTimeout, MAX_BASH_TIMEOUT_SECS)
+  } else if (active) {
+    timeout = DEFAULT_BASH_TIMEOUT_SECS
+  }
+  const cwd = stringArg(input, 'cwd')?.trim() || undefined
+  return {
+    ...(timeout !== undefined ? { timeout } : {}),
+    ...(cwd !== undefined ? { cwd } : {}),
+  }
+}
 function firstLine(text: string): string {
   return text.split('\n')[0] ?? ''
 }

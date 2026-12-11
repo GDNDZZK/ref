@@ -9,6 +9,7 @@ TextEdit {
 	property bool streaming: false
 	property bool highlightImageTokens: false
 	property string rawMarkdown: ""
+	readonly property real effectiveDpr: Math.max(1, (Screen.devicePixelRatio || 1) * UiScale.factor)
 
 	readOnly: true
 	textFormat: TextEdit.PlainText // Markdown items say so; text from outside is never read as markup
@@ -18,6 +19,23 @@ TextEdit {
 	selectionColor: Theme.selection
 	selectedTextColor: Theme.text
 	font.pixelSize: Theme.fontSize
+
+	function copySelection() {
+		if (selectedText.length === 0)
+			return
+		if (textFormat === TextEdit.PlainText) {
+			copy()
+			return
+		}
+		Clipboard.setText(selectedText.replace(/[\u2028\u2029]/g, "\n"))
+	}
+
+	Keys.onPressed: event => {
+		if (event.matches(StandardKey.Copy) && selectedText.length > 0) {
+			copySelection()
+			event.accepted = true
+		}
+	}
 
 	onLinkActivated: link => Links.open(link)
 
@@ -35,7 +53,7 @@ TextEdit {
 		color: prose.color
 		fontSize: prose.font.pixelSize
 		streaming: prose.streaming
-		devicePixelRatio: Math.max(1, (prose.Screen.devicePixelRatio || 1) * UiScale.factor)
+		devicePixelRatio: prose.effectiveDpr
 	}
 
 	HoverHandler {

@@ -4,7 +4,7 @@
 use crate::hub::Hub;
 use crate::session::{Session, cancel_unfinished};
 use ref_config::Config;
-use ref_proto::{ModelRef, SessionEvent, SessionInfo, SessionStatus};
+use ref_proto::{HistoryChange, ModelRef, SessionEvent, SessionInfo, SessionStatus};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -185,6 +185,7 @@ pub async fn create_session(
         busy_since: None,
         last_error: None,
         pinned_at: None,
+        closed_at: None,
     };
     let cfg = Arc::new(cfg);
     // Start connecting MCP servers in the background.
@@ -214,9 +215,11 @@ pub async fn get_or_load(hub: &Arc<Hub>, id: &str) -> Result<Arc<Session>, Strin
     if let Some(s) = hub.session(id) {
         return Ok(s);
     }
+    let had_closed_at = p.info.closed_at.is_some();
     p.info.live = true;
     p.info.status = SessionStatus::Idle;
     p.info.attached = 0;
+    p.info.closed_at = None;
     p.info.name = unique_name(hub, &p.info.name, Some(&p.info.id));
     hub.mcp.start_servers(&cfg);
     let s = Session::new(
@@ -233,7 +236,7 @@ pub async fn get_or_load(hub: &Arc<Hub>, id: &str) -> Result<Arc<Session>, Strin
         apply_reloaded_config(hub, &mut st, cfg)
     };
     hub.insert_session(s.clone());
-    if info_changed || explicit_changed {
+    if info_changed || explicit_changed || had_closed_at {
         persist(hub, &s);
     }
     Ok(s)
@@ -248,11 +251,35 @@ pub fn persist(hub: &Hub, s: &Session) {
 pub async fn close_session(hub: &Arc<Hub>, s: &Arc<Session>) {
     crate::engine::abort(hub, s, true);
     crate::engine::wait_idle(s, SESSION_STOP_WAIT).await;
-    s.lock().closed = true;
-    persist(hub, s);
+    let persisted = {
+        let mut st = s.lock();
+        st.closed = true;
+        st.info.closed_at = Some(ref_proto::now_ms());
+        drop(st);
+        s.persisted()
+    };
+    let closed_info = persisted.info.clone();
+    hub.store.save(persisted);
     hub.emit(&s.id, SessionEvent::Closed);
     hub.remove_session(&s.id);
-    hub.broadcast_history_changed();
+    let live_ids: Vec<String> = hub.infos().into_iter().map(|i| i.id).collect();
+    let store = hub.store.clone();
+    let sid = s.id.clone();
+    if let Ok((saved, total)) = tokio::task::spawn_blocking(move || {
+        let saved = store.exists(&sid);
+        let total = store.total_history_sessions(&live_ids);
+        (saved, total)
+    })
+    .await
+        && saved
+    {
+        hub.broadcast_history_changed(
+            Some(HistoryChange::Upserted {
+                session: closed_info,
+            }),
+            total,
+        );
+    }
     tracing::info!(session = %s.id, "session closed");
 }
 

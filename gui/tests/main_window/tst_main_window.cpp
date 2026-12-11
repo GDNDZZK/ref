@@ -5928,6 +5928,7 @@ void TestMainWindow::sidebarHistoryTouchpadActivatesScrollBarAndRefreshKeepsScro
 
 	QVERIFY(!historyScrollBar->property("hovered").toBool());
 	QVERIFY(!historyScrollBar->property("handleShown").toBool());
+	QVERIFY(historyList->property("atTop").toBool());
 
 	const QPointF listCenter = historyList->mapToScene(QPointF(historyList->width() / 2.0, historyList->height() / 2.0));
 	const QPointF listGlobal = window->mapToGlobal(listCenter);
@@ -5948,6 +5949,7 @@ void TestMainWindow::sidebarHistoryTouchpadActivatesScrollBarAndRefreshKeepsScro
 
 	QTRY_VERIFY(!historyScroller->property("coasting").toBool());
 	QVERIFY(historyList->property("contentY").toReal() > 2200.0);
+	QVERIFY(!historyList->property("atTop").toBool());
 	QTRY_VERIFY(f.workspace->history()->cachedPageCount() >= 2);
 	const qreal yBeforeRefresh = historyList->property("contentY").toReal();
 
@@ -6138,6 +6140,9 @@ void TestMainWindow::mathBlockRendersFormulaAndTogglesSource()
 	});
 	QVERIFY(formulaImage);
 	constexpr int ReadyImageStatus = 1; // QQuickImageBase::Ready
+	QQuickItem* mathCard = findByTypePrefix(validBlock, "MathCard_QMLTYPE");
+	QVERIFY(mathCard);
+	QCOMPARE(mathCard->property("color").value<QColor>(), QColor(Qt::transparent));
 	QTRY_VERIFY_WITH_TIMEOUT(validBlock->property("showFormula").toBool()
 	                             && validBlock->property("mathError").toString().isEmpty()
 	                             && formulaImage->isVisible()
@@ -6145,7 +6150,6 @@ void TestMainWindow::mathBlockRendersFormulaAndTogglesSource()
 	                             && formulaImage->property("implicitWidth").toReal() > 0.0
 	                             && formulaImage->property("implicitHeight").toReal() > 0.0,
 	                         15000);
-
 	QTRY_VERIFY_WITH_TIMEOUT(!invalidBlock->property("mathError").toString().isEmpty(), 15000);
 	QVERIFY(!invalidBlock->property("showFormula").toBool());
 	QQuickItem* invalidSourceEdit = findItem(invalidBlock, [](QQuickItem* item) {
@@ -6175,6 +6179,7 @@ void TestMainWindow::mathBlockRendersFormulaAndTogglesSource()
 	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, sourceBtnPt);
 	QTRY_VERIFY(validBlock->property("showSource").toBool());
 	QVERIFY(!validBlock->property("showFormula").toBool());
+	QVERIFY(mathCard->property("color").value<QColor>() != QColor(Qt::transparent));
 	QVERIFY(validSourceEdit->isVisible());
 	QCOMPARE(validSourceEdit->property("text").toString(), u"E=mc^2"_s);
 
@@ -6183,8 +6188,8 @@ void TestMainWindow::mathBlockRendersFormulaAndTogglesSource()
 	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, formulaBtnPt);
 	QTRY_VERIFY(!validBlock->property("showSource").toBool());
 	QVERIFY(validBlock->property("showFormula").toBool());
+	QCOMPARE(mathCard->property("color").value<QColor>(), QColor(Qt::transparent));
 	QVERIFY(formulaImage->isVisible());
-
 	// Only the intentional invalid formula block may emit a QQuickImage load-error warning.
 	for(const QVariantList& entry : warningSpy)
 	{
@@ -7308,11 +7313,16 @@ void TestMainWindow::sessionMessagesFoldRenderRichContentAndJumpToSource()
 	QVERIFY(findByTypePrefix(peerBlock, "RichContent_QMLTYPE") == nullptr);
 
 	QQuickItem* peerToggle = findByName(peerBlock, u"sessionMessageToggle"_s);
+	QQuickItem* peerPrefix = findByName(peerBlock, u"sessionMessagePrefix"_s);
+	QQuickItem* peerSuffix = findByName(peerBlock, u"sessionMessageSuffix"_s);
 	QQuickItem* peerSenderLink = findByName(peerBlock, u"sessionMessageSenderLink"_s);
 	QQuickItem* missingPeerSenderLink = findByName(missingPeerBlock, u"sessionMessageSenderLink"_s);
 	QQuickItem* spawnToggle = findByName(spawnBlock, u"sessionMessageToggle"_s);
-	QVERIFY(peerToggle && peerSenderLink && missingPeerSenderLink && spawnToggle);
-	QVERIFY(peerToggle->isVisible() && peerSenderLink->isVisible() && missingPeerSenderLink->isVisible() && spawnToggle->isVisible());
+	QVERIFY(peerToggle && peerPrefix && peerSuffix && peerSenderLink && missingPeerSenderLink && spawnToggle);
+	QVERIFY(peerToggle->isVisible() && peerPrefix->isVisible() && peerSuffix->isVisible() && peerSenderLink->isVisible() && missingPeerSenderLink->isVisible() && spawnToggle->isVisible());
+	QQuickItem* peerSenderText = findByTypePrefix(peerSenderLink, "QQuickText");
+	QVERIFY(peerSenderText);
+	QCOMPARE(peerSenderText->property("text").toString(), u"alpha"_s);
 
 	// Clicking a non-existent source session link does nothing.
 	const int attachMissingBefore = countAttachTo(u"ses_missing"_s);
@@ -7325,7 +7335,31 @@ void TestMainWindow::sessionMessagesFoldRenderRichContentAndJumpToSource()
 	QCOMPARE(f.workspace->currentId(), u"ses_b"_s);
 	QCOMPARE(countAttachTo(u"ses_missing"_s), attachMissingBefore);
 
-	// Expand peer message and verify RichContent without envelope lines.
+	// Clicking prefix/suffix expands/collapses the message without jumping to source session.
+	clickInChat(peerPrefix, QPointF(peerPrefix->width() / 2.0, peerPrefix->height() / 2.0));
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+	QTRY_VERIFY(peerBlock->property("expanded").toBool());
+	QTRY_VERIFY(!peerBlock->property("folding").toBool());
+	QCOMPARE(f.workspace->currentId(), u"ses_b"_s);
+	verifyRichContentTree(peerBlock, true);
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+	clickInChat(peerSuffix, QPointF(peerSuffix->width() / 2.0, peerSuffix->height() / 2.0));
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+	QTRY_VERIFY(!peerBlock->property("expanded").toBool());
+	QTRY_VERIFY(!peerBlock->property("folding").toBool());
+	QCOMPARE(f.workspace->currentId(), u"ses_b"_s);
+	QTRY_VERIFY(findByTypePrefix(peerBlock, "RichContent_QMLTYPE") == nullptr);
+
+	// Clicking right-side toggle also expands/collapses cleanly.
 	clickInChat(peerToggle, QPointF(peerToggle->width() - 8.0, peerToggle->height() / 2.0));
 	if(QTest::currentTestFailed())
 	{
@@ -7333,11 +7367,6 @@ void TestMainWindow::sessionMessagesFoldRenderRichContentAndJumpToSource()
 	}
 	QTRY_VERIFY(peerBlock->property("expanded").toBool());
 	QTRY_VERIFY(!peerBlock->property("folding").toBool());
-	verifyRichContentTree(peerBlock, true);
-	if(QTest::currentTestFailed())
-	{
-		return;
-	}
 	clickInChat(peerToggle, QPointF(peerToggle->width() - 8.0, peerToggle->height() / 2.0));
 	if(QTest::currentTestFailed())
 	{
@@ -7346,7 +7375,6 @@ void TestMainWindow::sessionMessagesFoldRenderRichContentAndJumpToSource()
 	QTRY_VERIFY(!peerBlock->property("expanded").toBool());
 	QTRY_VERIFY(!peerBlock->property("folding").toBool());
 	QTRY_VERIFY(findByTypePrefix(peerBlock, "RichContent_QMLTYPE") == nullptr);
-
 	// Expand spawn message and verify envelope stripped.
 	clickInChat(spawnToggle, QPointF(spawnToggle->width() - 8.0, spawnToggle->height() / 2.0));
 	if(QTest::currentTestFailed())

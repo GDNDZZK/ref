@@ -37,4 +37,8 @@ last_error?: string | null,
 /**
  * When the session was pinned (epoch ms); `None` when not pinned.
  */
-pinned_at?: number | null, };
+pinned_at?: number | null, 
+/**
+ * When the session was last closed (epoch ms); `None` while live or for pre-v5 records.
+ */
+closed_at?: number | null, };

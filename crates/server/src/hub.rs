@@ -7,8 +7,8 @@ use crate::store::Store;
 use crate::util::lock;
 use ref_config::Config;
 use ref_proto::{
-    IDLE_EXIT_NOW, IDLE_NEVER, InstanceInfo, Message, NotifyKind, ServerFrame, SessionEvent,
-    SessionInfo, SessionStatus,
+    HistoryChange, IDLE_EXIT_NOW, IDLE_NEVER, InstanceInfo, Message, NotifyKind, ServerFrame,
+    SessionEvent, SessionInfo, SessionStatus,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -437,10 +437,13 @@ impl Hub {
         }
     }
 
-    pub fn broadcast_history_changed(&self) {
+    pub fn broadcast_history_changed(&self, change: Option<HistoryChange>, total: Option<usize>) {
         for c in self.conns() {
             if c.lock().hello {
-                c.send(ServerFrame::HistoryChanged);
+                c.send(ServerFrame::HistoryChanged {
+                    change: change.clone(),
+                    total,
+                });
             }
         }
     }

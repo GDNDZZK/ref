@@ -760,6 +760,14 @@ async fn list_history_filters_by_creator_and_query() {
     ref_server::ops::close_session(&r.hub, &closed_child).await;
     ref_server::ops::close_session(&r.hub, &boss).await;
     r.hub.store.flush().unwrap();
+    for (sid, expected_updated) in [(&closed_child.id, 200i64), (&boss_id, 100i64)] {
+        let mut p = r.hub.store.load(sid).unwrap();
+        assert!(p.info.closed_at.is_some());
+        assert_eq!(p.info.updated_at, expected_updated);
+        p.info.closed_at = Some(expected_updated);
+        r.hub.store.save(p);
+    }
+    r.hub.store.flush().unwrap();
 
     let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
     hello(&mut ws, &work, vec![]).await;
@@ -1047,7 +1055,10 @@ async fn set_pinned_live_and_history_persists_and_sorts() {
     assert!(ok, "{err:?}");
     assert!(res["session"]["pinned_at"].is_null());
 
-    for sid in [&old_id, &new_id] {
+    for (idx, sid) in [&old_id, &new_id].into_iter().enumerate() {
+        if idx > 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
         let id = req_id();
         send(
             &mut ws,
@@ -1103,12 +1114,17 @@ async fn set_pinned_live_and_history_persists_and_sorts() {
     let (ok, res, err) = response(&mut ws, id10, &mut other).await;
     assert!(ok, "{err:?}");
     assert!(res["session"]["pinned_at"].as_i64().is_some());
-    assert!(
-        other
-            .iter()
-            .any(|f| matches!(f, ServerFrame::HistoryChanged)),
-        "expected HistoryChanged broadcast: {other:?}"
-    );
+    let frames = &other;
+    let has_pinned = frames.iter().any(|f| {
+        matches!(
+            f,
+            ServerFrame::HistoryChanged {
+                change: Some(ref_proto::HistoryChange::Pinned { session }),
+                total: Some(2),
+            } if session.id == old_id && session.pinned_at.is_some()
+        )
+    });
+    assert!(has_pinned, "expected HistoryChanged broadcast: {frames:?}");
 
     let id11 = req_id();
     send(
@@ -1143,11 +1159,19 @@ async fn set_pinned_live_and_history_persists_and_sorts() {
     let (ok, res, err) = response(&mut ws, id12, &mut other).await;
     assert!(ok, "{err:?}");
     assert!(res["session"]["pinned_at"].is_null());
+    let frames = &other;
+    let has_unpinned = frames.iter().any(|f| {
+        matches!(
+            f,
+            ServerFrame::HistoryChanged {
+                change: Some(ref_proto::HistoryChange::Pinned { session }),
+                total: Some(2),
+            } if session.id == old_id && session.pinned_at.is_none()
+        )
+    });
     assert!(
-        other
-            .iter()
-            .any(|f| matches!(f, ServerFrame::HistoryChanged)),
-        "expected HistoryChanged broadcast on unpin: {other:?}"
+        has_unpinned,
+        "expected HistoryChanged broadcast on unpin: {frames:?}"
     );
 
     let id13 = req_id();
@@ -1264,6 +1288,13 @@ async fn list_history_pagination_and_exclude_live() {
 
     for s in [&s_db_pin, &s_db_high, &s_db_low, &s_db_oldest] {
         ref_server::ops::close_session(&r.hub, s).await;
+    }
+    r.hub.store.flush().unwrap();
+    for s in [&s_db_pin, &s_db_high, &s_db_low, &s_db_oldest] {
+        let mut p = r.hub.store.load(&s.id).unwrap();
+        assert!(p.info.closed_at.is_some());
+        p.info.closed_at = Some(p.info.updated_at);
+        r.hub.store.save(p);
     }
     r.hub.store.flush().unwrap();
 

@@ -275,6 +275,8 @@ refgui_add_test(tst_tool_block
 		${PROJECT_SOURCE_DIR}/src/app/inline_math_decorator.h
 		${PROJECT_SOURCE_DIR}/src/app/link_colorizer.cpp
 		${PROJECT_SOURCE_DIR}/src/app/link_colorizer.h
+		${PROJECT_SOURCE_DIR}/src/app/shimmer_text_item.cpp
+		${PROJECT_SOURCE_DIR}/src/app/shimmer_text_item.h
 		${PROJECT_SOURCE_DIR}/src/app/system_fonts.h
 		${PROJECT_SOURCE_DIR}/src/app/tool_info.h
 	LIBS refgui_session refgui_icons refgui_mermaid refgui_math Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2
@@ -285,6 +287,20 @@ qt_add_qml_module(tst_tool_block
 )
 target_include_directories(tst_tool_block PRIVATE ${PROJECT_SOURCE_DIR}/src/app)
 set_tests_properties(tst_tool_block PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QML_IMPORT_PATH=${qml_import_path}")
+
+refgui_add_test(tst_prose_text
+	SOURCES
+		${PROJECT_SOURCE_DIR}/src/app/clipboard.h
+		${PROJECT_SOURCE_DIR}/src/app/inline_math_decorator.cpp
+		${PROJECT_SOURCE_DIR}/src/app/inline_math_decorator.h
+		${PROJECT_SOURCE_DIR}/src/app/link_colorizer.cpp
+		${PROJECT_SOURCE_DIR}/src/app/link_colorizer.h
+		${PROJECT_SOURCE_DIR}/src/app/system_fonts.h
+	LIBS refgui_session refgui_math Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2
+	DEFINITIONS REF_QML_DIR="${PROJECT_SOURCE_DIR}/src/app"
+)
+target_include_directories(tst_prose_text PRIVATE ${PROJECT_SOURCE_DIR}/src/app)
+set_tests_properties(tst_prose_text PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QML_IMPORT_PATH=${qml_import_path}")
 
 add_subdirectory(main_window)
 # A test that needs a bus starts its own, like tst_dbus_notifier.

@@ -4,6 +4,7 @@
 // shows its input and output as they are.
 import { computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { isFinalToolState } from '../model/blocks.ts'
 import type { ToolBlock } from '../model/blocks.ts'
 import {
   isWebUrl,
@@ -11,7 +12,9 @@ import {
   metaNumber,
   metaString,
   metaStrings,
+  parseBashOptions,
   parseFound,
+  parseGrepFilters,
   parseSourceListing,
   peerName,
   peerTarget,
@@ -55,6 +58,12 @@ const output = computed(() => props.block.output ?? '')
 const diff = computed(() => metaString(meta.value, 'diff'))
 const showsDiff = computed(() => ['edit', 'write'].includes(name.value) && !!diff.value?.trim())
 const command = computed(() => stringArg(props.block.input, 'command'))
+const bashOptions = computed(() =>
+  name.value === 'bash'
+    ? parseBashOptions(props.block.input, !isFinalToolState(props.block.state))
+    : undefined,
+)
+const grepFilters = computed(() => (name.value === 'grep' ? parseGrepFilters(props.block.input) : undefined))
 const listing = computed(() =>
   ['read', 'grep'].includes(name.value) ? parseSourceListing(output.value) : undefined,
 )
@@ -70,6 +79,7 @@ const url = computed(() => metaString(meta.value, 'url') ?? stringArg(props.bloc
 const layout = computed(() => {
   if (showsDiff.value) return 'diff'
   if (name.value === 'bash' && command.value !== undefined) return 'bash'
+  if (name.value === 'grep' && (grepFilters.value || listing.value)) return 'grep'
   if (listing.value) return name.value
   if (found.value) return 'find'
   if (name.value === 'webfetch' && url.value) return 'webfetch'
@@ -156,7 +166,25 @@ function open(target: string): void {
     </template>
 
     <template v-else-if="layout === 'bash'">
-      <ToolSection><CommandBox :command="command!" /></ToolSection>
+      <ToolSection>
+        <CommandBox :command="command!" />
+        <div
+          v-if="bashOptions && (bashOptions.timeout !== undefined || bashOptions.cwd)"
+          class="meta-chips bash-meta"
+        >
+          <ToolChip v-if="bashOptions.timeout !== undefined" class="bash-timeout">
+            {{
+              bashOptions.timeout === 0
+                ? t('tool.bash.noTimeout')
+                : t('tool.bash.timeout', { seconds: bashOptions.timeout })
+            }}
+          </ToolChip>
+          <ToolChip v-if="bashOptions.cwd" class="bash-cwd">
+            <span class="chip-key">{{ t('tool.bash.cwd') }}</span>
+            <span class="chip-val">{{ bashOptions.cwd }}</span>
+          </ToolChip>
+        </div>
+      </ToolSection>
       <ToolOutput :block="block">
         <template #chips>
           <ToolChip v-if="exitCode !== undefined" :danger="exitCode !== 0">exit {{ exitCode }}</ToolChip>
@@ -167,15 +195,59 @@ function open(target: string): void {
       </ToolOutput>
     </template>
 
-    <template v-else-if="layout === 'read' || layout === 'grep'">
+    <template v-else-if="layout === 'read'">
       <ToolSection v-for="file in listing!.files" :key="file.path">
-        <SourceLines :file="file" :grep="layout === 'grep'" />
+        <SourceLines :file="file" :grep="false" />
       </ToolSection>
       <div v-for="note in listing!.notes" :key="note" class="note">{{ note }}</div>
-      <ToolSection v-if="layout === 'grep'">
-        <ToolChip>{{ t('tool.matches', { matches: countOf('matches'), files: countOf('files') }) }}</ToolChip>
-        <ToolChip v-if="truncated">{{ t('tool.truncated') }}</ToolChip>
+    </template>
+
+    <template v-else-if="layout === 'grep'">
+      <ToolSection v-if="grepFilters">
+        <div class="meta-chips grep-filters">
+          <ToolChip class="pattern-chip">
+            <span class="chip-key">{{ t('tool.grep.pattern') }}</span>
+            <span class="pattern-value">{{ grepFilters!.pattern }}</span>
+          </ToolChip>
+          <ToolChip v-if="grepFilters!.path" class="filter-chip">
+            <span class="chip-key">{{ t('tool.grep.path') }}</span>
+            <span class="chip-val">{{ grepFilters!.path }}</span>
+          </ToolChip>
+          <ToolChip v-if="grepFilters!.glob" class="filter-chip">
+            <span class="chip-key">{{ t('tool.grep.glob') }}</span>
+            <span class="chip-val">{{ grepFilters!.glob }}</span>
+          </ToolChip>
+          <ToolChip v-if="grepFilters!.literal">{{ t('tool.grep.literal') }}</ToolChip>
+          <ToolChip v-if="grepFilters!.ignoreCase">{{ t('tool.grep.ignoreCase') }}</ToolChip>
+          <ToolChip v-if="grepFilters!.context > 0">
+            {{ t('tool.grep.context', { count: grepFilters!.context }) }}
+          </ToolChip>
+          <ToolChip v-if="grepFilters!.limit !== undefined">
+            {{ t('tool.grep.limit', { count: grepFilters!.limit }) }}
+          </ToolChip>
+        </div>
       </ToolSection>
+      <template v-if="listing">
+        <ToolSection v-for="file in listing.files" :key="file.path">
+          <SourceLines :file="file" :grep="true" />
+        </ToolSection>
+        <div v-for="note in listing.notes" :key="note" class="note">{{ note }}</div>
+        <ToolSection>
+          <div class="meta-chips">
+            <ToolChip>
+              {{ t('tool.matches', { matches: countOf('matches'), files: countOf('files') }) }}
+            </ToolChip>
+            <ToolChip v-if="truncated">{{ t('tool.truncated') }}</ToolChip>
+          </div>
+        </ToolSection>
+      </template>
+      <ToolOutput v-else :block="block">
+        <template v-if="metaNumber(meta, 'matches') !== undefined" #chips>
+          <ToolChip>
+            {{ t('tool.matches', { matches: countOf('matches'), files: countOf('files') }) }}
+          </ToolChip>
+        </template>
+      </ToolOutput>
     </template>
 
     <template v-else-if="layout === 'find'">
@@ -330,5 +402,34 @@ function open(target: string): void {
   border-left: 3px solid var(--info);
   font-size: 13px;
   overflow-wrap: anywhere;
+}
+
+.meta-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.bash-meta {
+  margin-top: 8px;
+}
+
+.pattern-chip {
+  background: var(--code-background);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--info) 45%, transparent);
+}
+
+.pattern-value {
+  color: var(--info-text);
+  font-weight: 600;
+}
+
+.chip-key {
+  color: var(--text-muted);
+}
+
+.chip-val {
+  color: var(--text);
 }
 </style>

@@ -31,8 +31,9 @@ Rectangle {
 		fontFamily: Qt.application.font.family,
 		fontFamilyMono: Theme.monoFamily
 	})
+	readonly property real effectiveDpr: Math.max(1, (Screen.devicePixelRatio || 1) * UiScale.factor)
 	readonly property string diagramUrl: isMermaid && mermaidAvailable && !streaming
-		? Mermaid.urlFor(content, mermaidTheme)
+		? Mermaid.urlFor(content, mermaidTheme, effectiveDpr)
 		: ""
 	readonly property real bodyHeight: showMermaidDiagram
 		? diagramContainer.height
@@ -129,15 +130,16 @@ Rectangle {
 		Image {
 			id: diagramImage
 			anchors.centerIn: parent
-			readonly property real dpr: Math.max(1, Screen.devicePixelRatio)
+			readonly property real dpr: card.effectiveDpr
 			readonly property real logicalWidth: implicitWidth / dpr
 			readonly property real logicalHeight: implicitHeight / dpr
 			readonly property real maxDiagramWidth: Math.max(0, card.width - 28)
 			width: logicalWidth > 0 ? Math.min(logicalWidth, maxDiagramWidth) : 0
 			height: logicalWidth > 0 ? width * (logicalHeight / logicalWidth) : 0
 			asynchronous: true
+			retainWhileLoading: true
 			fillMode: Image.PreserveAspectFit
-			smooth: width !== logicalWidth
+			smooth: width !== logicalWidth || Math.abs((Screen.devicePixelRatio || 1) * UiScale.factor - dpr) > 0.001
 			source: card.showMermaidDiagram ? card.diagramUrl : ""
 			onStatusChanged: {
 				if (status === Image.Error && card.mermaidAvailable) {

@@ -3,21 +3,24 @@
 
 import { FenceSplitter } from './fenceSplitter.ts'
 import type { FenceEvent } from './fenceSplitter.ts'
+import { MathSplitter } from './mathSplitter.ts'
+import type { MathEvent } from './mathSplitter.ts'
 
 export interface Segment {
-  kind: 'markdown' | 'code'
+  kind: 'markdown' | 'code' | 'math'
   language: string
   text: string
+  closed?: boolean
 }
 
 export class PartView {
   private shownText = ''
   private readonly splitsFences: boolean
   private splitter = new FenceSplitter()
+  private mathSplitter = new MathSplitter()
   private readonly cut: Segment[] = []
   private open: Segment | undefined // the segment further text goes to
   private finished = false // the splitter's held-back line was released
-
   constructor(splitsFences: boolean) {
     this.splitsFences = splitsFences
   }
@@ -34,6 +37,7 @@ export class PartView {
   setText(text: string): void {
     this.shownText = ''
     this.splitter = new FenceSplitter()
+    this.mathSplitter = new MathSplitter()
     this.cut.length = 0
     this.open = undefined
     this.finished = false
@@ -55,18 +59,38 @@ export class PartView {
     if (this.finished || !this.splitsFences) return
     this.finished = true
     this.place(this.splitter.finish())
+    this.placeMath(this.mathSplitter.finish())
   }
 
   private place(events: FenceEvent[]): void {
     for (const event of events) {
       if (event.type === 'codeOpened') {
-        this.open = { kind: 'code', language: event.language, text: '' }
+        this.placeMath(this.mathSplitter.finish())
+        this.open = { kind: 'code', language: event.language, text: '', closed: false }
         this.cut.push(this.open)
       } else if (event.type === 'codeClosed') {
+        if (this.open?.kind === 'code') this.open.closed = true
         this.open = undefined
+      } else if (this.open?.kind === 'code') {
+        this.open.text += event.text
       } else {
-        // Prose after a closed fence starts a new markdown segment.
-        if (!this.open) {
+        this.placeMath(this.mathSplitter.feed(event.text))
+      }
+    }
+  }
+
+  private placeMath(events: MathEvent[]): void {
+    for (const event of events) {
+      if (event.type === 'mathOpened') {
+        this.open = { kind: 'math', language: '', text: '', closed: false }
+        this.cut.push(this.open)
+      } else if (event.type === 'mathClosed') {
+        if (this.open?.kind === 'math') this.open.closed = true
+        this.open = undefined
+      } else if (this.open?.kind === 'math') {
+        this.open.text += event.text
+      } else {
+        if (this.open?.kind !== 'markdown') {
           this.open = { kind: 'markdown', language: '', text: '' }
           this.cut.push(this.open)
         }

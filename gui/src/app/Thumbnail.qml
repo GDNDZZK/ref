@@ -17,6 +17,7 @@ Item {
 	readonly property bool failed: picture.status === Image.Error
 	readonly property real hoverDim: 0.12
 	readonly property int cornerIcon: 20
+	// Qt multiplies sourceSize by effectiveDevicePixelRatio() for image:// URLs, so scale by UiScale.factor only.
 	function scaledPx(n) { return Math.max(1, Math.round(n * UiScale.factor)) }
 
 	width: ready ? picture.paintedWidth : maxWidth

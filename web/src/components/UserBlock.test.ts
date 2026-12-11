@@ -33,14 +33,14 @@ function makeBlock(overrides: Partial<UserBlockModel> = {}): UserBlockModel {
   }
 }
 
-function mountUserBlock(block: UserBlockModel) {
+function mountUserBlock(block: UserBlockModel, locale: 'en' | 'zh-CN' = 'en') {
   const pinia = createPinia()
   setActivePinia(pinia)
   const workspace = useWorkspaceStore(pinia)
   const notices = useNoticesStore(pinia)
   const wrapper = mount(UserBlock, {
     props: { block, fresh: false },
-    global: { plugins: [pinia, createAppI18n(['en'])] },
+    global: { plugins: [pinia, createAppI18n([locale])] },
   })
   return { wrapper, workspace, notices }
 }
@@ -353,5 +353,75 @@ describe('UserBlock', () => {
     await nextTick()
     expect(resolveSessions).toHaveBeenCalledTimes(2)
     wrapper.unmount()
+  })
+
+  it('makes only the quoted session name clickable and toggles fold on prefix/suffix/icon clicks', async () => {
+    const { wrapper, workspace } = mountUserBlock(
+      makeBlock({
+        source: 'peer',
+        senderId: 'ses_peer',
+        senderName: 'worker-1',
+        text: 'hello',
+      }),
+      'en',
+    )
+    workspace.onFrame({ kind: 'sessions', sessions: [info({ id: 'ses_peer', name: 'worker-1' })] })
+    await nextTick()
+    const openSpy = vi.spyOn(workspace, 'openSession').mockResolvedValue(undefined)
+
+    const link = wrapper.get('button.sender-link')
+    expect(link.text()).toBe('worker-1')
+    expect(link.attributes('title')).toBe('Jump to source session')
+    expect(wrapper.get('.sender-label').text()).toBe('message from "worker-1"')
+    expect(wrapper.findAll('.sender-affix').map((el) => el.text())).toEqual(['message from "', '"'])
+
+    // Clicking prefix/suffix/icon toggles fold without jumping to source session.
+    await wrapper.findAll('.sender-affix')[0]!.trigger('click')
+    expect(openSpy).not.toHaveBeenCalled()
+    expect(wrapper.get('button.fold-toggle').attributes('aria-expanded')).toBe('true')
+    await wrapper.get('.sender-icon').trigger('click')
+    expect(openSpy).not.toHaveBeenCalled()
+    expect(wrapper.get('button.fold-toggle').attributes('aria-expanded')).toBe('false')
+
+    // Clicking the quoted session name jumps without toggling fold.
+    await link.trigger('click')
+    expect(openSpy).toHaveBeenCalledTimes(1)
+    expect(openSpy).toHaveBeenCalledWith('ses_peer')
+    expect(wrapper.get('button.fold-toggle').attributes('aria-expanded')).toBe('false')
+    wrapper.unmount()
+
+    // Chinese word order ("来自“{name}”的消息" / "由“{name}”创建") also keeps only {name} clickable with no extra whitespace.
+    const zhPeer = mountUserBlock(
+      makeBlock({
+        source: 'peer',
+        senderId: 'ses_peer',
+        senderName: 'worker-1',
+        text: 'hi',
+      }),
+      'zh-CN',
+    )
+    zhPeer.workspace.onFrame({ kind: 'sessions', sessions: [info({ id: 'ses_peer', name: 'worker-1' })] })
+    await nextTick()
+    expect(zhPeer.wrapper.get('button.sender-link').text()).toBe('worker-1')
+    expect(zhPeer.wrapper.get('button.sender-link').attributes('title')).toBe('跳转到源会话')
+    expect(zhPeer.wrapper.get('.sender-label').text()).toBe('来自“worker-1”的消息')
+    expect(zhPeer.wrapper.findAll('.sender-affix').map((el) => el.text())).toEqual(['来自“', '”的消息'])
+    zhPeer.wrapper.unmount()
+
+    const zhSpawn = mountUserBlock(
+      makeBlock({
+        source: 'spawn',
+        senderId: 'ses_main',
+        senderName: 'main',
+        text: 'task',
+      }),
+      'zh-CN',
+    )
+    zhSpawn.workspace.onFrame({ kind: 'sessions', sessions: [info({ id: 'ses_main', name: 'main' })] })
+    await nextTick()
+    expect(zhSpawn.wrapper.get('button.sender-link').text()).toBe('main')
+    expect(zhSpawn.wrapper.get('.sender-label').text()).toBe('由“main”创建')
+    expect(zhSpawn.wrapper.findAll('.sender-affix').map((el) => el.text())).toEqual(['由“', '”创建'])
+    zhSpawn.wrapper.unmount()
   })
 })

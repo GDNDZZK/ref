@@ -14,8 +14,9 @@ Rectangle {
 	property string mathError: ""
 	readonly property bool showFormula: mathAvailable && !streaming && !showSource && mathError === ""
 	readonly property int mathFontSize: Theme.fontSize + 1
+	readonly property real effectiveDpr: Math.max(1, (Screen.devicePixelRatio || 1) * UiScale.factor)
 	readonly property string formulaUrl: mathAvailable && !streaming
-		? MathRenderer.urlFor(content, Theme.text.toString(), mathFontSize)
+		? MathRenderer.urlFor(content, Theme.text.toString(), mathFontSize, true, effectiveDpr)
 		: ""
 
 	readonly property int padX: 16
@@ -62,8 +63,9 @@ Rectangle {
 	implicitHeight: showFormula ? formulaAreaHeight : sourceAreaHeight
 	height: implicitHeight
 	radius: Theme.radius
-	color: Theme.codeBackground
-	border.color: Theme.border
+	color: showFormula ? "transparent" : Theme.codeBackground
+	border.color: showFormula ? "transparent" : Theme.border
+	border.width: showFormula ? 0 : 1
 	clip: true
 
 	HoverHandler {
@@ -96,7 +98,7 @@ Rectangle {
 			Image {
 				id: formulaImage
 
-				readonly property real dpr: Math.max(1, Screen.devicePixelRatio)
+				readonly property real dpr: card.effectiveDpr
 				readonly property real logicalWidth: implicitWidth / dpr
 				readonly property real logicalHeight: implicitHeight / dpr
 
@@ -105,8 +107,9 @@ Rectangle {
 				width: logicalWidth
 				height: logicalHeight
 				asynchronous: true
+				retainWhileLoading: true
 				fillMode: Image.PreserveAspectFit
-				smooth: false
+				smooth: Math.abs((Screen.devicePixelRatio || 1) * UiScale.factor - dpr) > 0.001
 				source: card.showFormula ? card.formulaUrl : ""
 				onStatusChanged: {
 					if (status === Image.Error && card.mathAvailable) {

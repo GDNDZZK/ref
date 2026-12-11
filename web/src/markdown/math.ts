@@ -33,11 +33,21 @@ const BLOCK_FONT_SIZE_PX = 16
 const DEFAULT_MATH_COLOR = colors.light.text
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/
 
+interface CachedSvg {
+  src: string
+  width: number
+  height: number
+}
+
+export type MathBlockRenderResult =
+  | { status: 'loading' }
+  | { status: 'ready'; src: string; width: number; height: number }
+  | { status: 'error' }
+
 const MATH_CACHE_MAX = 256
-const mathCache = new Map<string, string | null>()
+const mathCache = new Map<string, CachedSvg | null>()
 
 export const mathEngineVersion = ref(0)
-
 let engine: MathEngine | null = null
 let loadingPromise: Promise<void> | null = null
 let engineLoadFailed = false
@@ -110,7 +120,7 @@ function findSingleLineClose(afterOpen: string, closeDelim: '$$' | '\\]'): numbe
   return -1
 }
 
-function setCachedMath(key: string, value: string | null): void {
+function setCachedMath(key: string, value: CachedSvg | null): void {
   if (mathCache.size >= MATH_CACHE_MAX) {
     const oldest = mathCache.keys().next().value
     if (oldest !== undefined) mathCache.delete(oldest)
@@ -118,10 +128,11 @@ function setCachedMath(key: string, value: string | null): void {
   mathCache.set(key, value)
 }
 
-function renderMath(md: MarkdownIt, tex: string, raw: string, displayMode: boolean, fgColor: string): string {
+function renderMathCached(tex: string, displayMode: boolean, fgColor: string): MathBlockRenderResult {
   if (!engine) {
+    if (engineLoadFailed) return { status: 'error' }
     void ensureMathEngine()
-    return md.utils.escapeHtml(raw)
+    return { status: 'loading' }
   }
   const color = HEX_COLOR_RE.test(fgColor) ? fgColor : DEFAULT_MATH_COLOR
   const key = `${displayMode ? '1' : '0'}:${color}:${tex}`
@@ -130,23 +141,37 @@ function renderMath(md: MarkdownIt, tex: string, raw: string, displayMode: boole
     if (cached !== null) {
       mathCache.delete(key)
       mathCache.set(key, cached)
+      return { status: 'ready', ...cached }
     }
-    return cached ?? md.utils.escapeHtml(raw)
+    return { status: 'error' }
   }
   const fontSizePx = displayMode ? BLOCK_FONT_SIZE_PX : INLINE_FONT_SIZE_PX
   const rendered = engine.renderMathSvg(tex, color, fontSizePx, displayMode)
   if (!rendered) {
     setCachedMath(key, null)
-    return md.utils.escapeHtml(raw)
+    return { status: 'error' }
   }
-  const dataUri = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(rendered.svg)}`
-  const width = Math.max(1, Math.ceil(rendered.width))
-  const height = Math.max(1, Math.ceil(rendered.height))
+  const entry: CachedSvg = {
+    src: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(rendered.svg)}`,
+    width: Math.max(1, Math.ceil(rendered.width)),
+    height: Math.max(1, Math.ceil(rendered.height)),
+  }
+  setCachedMath(key, entry)
+  return { status: 'ready', ...entry }
+}
+
+export function renderMathBlock(tex: string, dark = false): MathBlockRenderResult {
+  void mathEngineVersion.value
+  const fgColor = dark ? colors.dark.text : colors.light.text
+  return renderMathCached(tex, true, fgColor)
+}
+
+function renderMath(md: MarkdownIt, tex: string, raw: string, displayMode: boolean, fgColor: string): string {
+  const result = renderMathCached(tex, displayMode, fgColor)
+  if (result.status !== 'ready') return md.utils.escapeHtml(raw)
   const alt = md.utils.escapeHtml(tex)
   const cls = displayMode ? 'math-block-svg' : 'math-inline-svg'
-  const img = `<img class="${cls}" src="${dataUri}" width="${width}" height="${height}" alt="${alt}">`
-  setCachedMath(key, img)
-  return img
+  return `<img class="${cls}" src="${result.src}" width="${result.width}" height="${result.height}" alt="${alt}">`
 }
 
 const mathBlock: RuleBlock = (state, startLine, endLine, silent) => {

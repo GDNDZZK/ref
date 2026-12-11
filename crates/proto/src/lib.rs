@@ -225,6 +225,9 @@ pub struct SessionInfo {
     /// When the session was pinned (epoch ms); `None` when not pinned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_at: Option<i64>,
+    /// When the session was last closed (epoch ms); `None` while live or for pre-v5 records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, TS)]
@@ -1570,8 +1573,24 @@ pub enum ServerFrame {
     },
     /// Stash groups changed (sent to every client).
     GroupsChanged { groups: Vec<StashGroup> },
-    /// Persisted history metadata changed (e.g. a history session was pinned or unpinned).
-    HistoryChanged,
+    /// Persisted history metadata changed (e.g. closed, deleted, pinned, or unpinned).
+    HistoryChanged {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        change: Option<HistoryChange>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        total: Option<usize>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HistoryChange {
+    Upserted { session: SessionInfo },
+    Deleted { session_id: String },
+    Pinned { session: SessionInfo },
+    Reload,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

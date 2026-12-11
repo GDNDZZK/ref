@@ -51,11 +51,14 @@
   },
   "code": {
     "plainText": "text",
+    "latex": "LaTeX",
     "copy": "Copy",
     "copied": "Copied",
     "showDiagram": "Diagram",
+    "showFormula": "Formula",
     "showSource": "Source",
-    "mermaidError": "Failed to render diagram"
+    "mermaidError": "Failed to render diagram",
+    "mathError": "Failed to render formula"
   },
   "tool": {
     "input": "Input",
@@ -91,7 +94,21 @@
     "cancel": "Cancel",
     "runNow": "Run now",
     "needsAnswer": "Waiting for your answer",
-    "openSession": "Open session"
+    "openSession": "Open session",
+    "grep": {
+      "pattern": "pattern",
+      "path": "path",
+      "glob": "glob",
+      "literal": "literal",
+      "ignoreCase": "ignore case",
+      "context": "context {count}",
+      "limit": "limit {count}"
+    },
+    "bash": {
+      "timeout": "timeout {seconds}s",
+      "noTimeout": "no timeout",
+      "cwd": "cwd"
+    }
   },
   "theme": {
     "switchToLight": "Switch to light theme",
@@ -120,7 +137,7 @@
     "createdBy": "created by \"{name}\"",
     "reminder": "reminder",
     "shell": "shell",
-    "openSourceSession": "Open source session",
+    "openSourceSession": "Jump to source session",
     "expand": "Expand message",
     "collapse": "Collapse message"
   },

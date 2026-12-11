@@ -29,11 +29,21 @@ Block {
 	readonly property bool isSessionMessage: source === MessageSource.peer || source === MessageSource.spawn
 	readonly property string resolvedSenderId: isSessionMessage && block.chat ? block.chat.resolveSessionId(block.senderId) : ""
 	readonly property bool hasSessionLink: isSessionMessage && resolvedSenderId !== ""
+	readonly property bool canJumpToSender: hasSessionLink && sender !== ""
 	readonly property bool hasMarker: source !== MessageSource.human && !isCompaction
 	readonly property int markerBarWidth: 3
 	readonly property int markerGap: 10
 	readonly property int headerGap: 6
-
+	readonly property string senderTemplate: source === MessageSource.peer
+		? qsTr("message from \"%1\"")
+		: (source === MessageSource.spawn ? qsTr("created by \"%1\"") : "")
+	readonly property int senderPlaceholderIndex: senderTemplate.indexOf("%1")
+	readonly property string senderPrefix: senderPlaceholderIndex >= 0
+		? senderTemplate.slice(0, senderPlaceholderIndex)
+		: senderTemplate
+	readonly property string senderSuffix: senderPlaceholderIndex >= 0
+		? senderTemplate.slice(senderPlaceholderIndex + 2)
+		: ""
 	property bool ready: false
 	folding: summaryAnim.running || sessionBodyAnim.running
 	function ensureSenderLookup() {
@@ -305,71 +315,123 @@ Block {
 				x: bubble.horizontalPadding + bubble.markerIndent
 				y: bubble.verticalPadding
 				width: bubble.contentWidth
-				height: Math.max(senderLinkRow.implicitHeight, sessionChevron.implicitHeight)
+				height: Math.max(senderIcon.height, prefixText.implicitHeight, senderTitle.implicitHeight, suffixText.implicitHeight, sessionChevron.implicitHeight)
 
-				Item {
-					id: senderLink
-					objectName: "sessionMessageSenderLink"
-					property bool tipWanted: false
+				readonly property real maxHeaderRowWidth: Math.max(0, width - sessionChevron.implicitWidth - 8)
+				readonly property real maxSenderWidth: Math.max(
+					0,
+					maxHeaderRowWidth - senderPrefixArea.implicitWidth - senderSuffixArea.implicitWidth
+				)
+
+				Row {
+					id: headerRow
 					anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
-					width: Math.min(senderIcon.width + senderLinkRow.spacing + senderTitle.implicitWidth, Math.max(0, sessionHeader.width - sessionChevron.implicitWidth - 8))
-					Accessible.role: block.hasSessionLink ? Accessible.Button : Accessible.StaticText
-					Accessible.name: block.marker.title
-					Accessible.description: block.hasSessionLink ? qsTr("Jump to source session") : ""
+					width: Math.min(senderPrefixArea.implicitWidth + senderNameLink.width + senderSuffixArea.implicitWidth, sessionHeader.maxHeaderRowWidth)
+					clip: true
 
-					Row {
-						id: senderLinkRow
-						anchors.verticalCenter: parent.verticalCenter
-						spacing: 6
+					Item {
+						id: senderPrefixArea
+						objectName: "sessionMessagePrefix"
+						implicitWidth: senderIcon.width + block.headerGap + prefixText.implicitWidth
+						width: implicitWidth
+						height: headerRow.height
 
-						Icon {
-							id: senderIcon
+						Row {
 							anchors.verticalCenter: parent.verticalCenter
-							name: block.marker.icon
-							size: 16
-							color: block.marker.textColor
+							spacing: block.headerGap
+
+							Icon {
+								id: senderIcon
+								anchors.verticalCenter: parent.verticalCenter
+								name: block.marker.icon
+								size: 16
+								color: block.marker.textColor
+							}
+							Text {
+								id: prefixText
+								textFormat: Text.PlainText
+								anchors.verticalCenter: parent.verticalCenter
+								text: block.senderPrefix
+								color: block.marker.textColor
+								font.pixelSize: Theme.smallFontSize
+								font.bold: true
+							}
 						}
+
+						HoverHandler { cursorShape: Qt.PointingHandCursor }
+						TapHandler { onTapped: block.toggleExpanded() }
+					}
+
+					Item {
+						id: senderNameLink
+						objectName: "sessionMessageSenderLink"
+						property bool tipWanted: false
+						width: Math.min(senderTitle.implicitWidth, sessionHeader.maxSenderWidth)
+						height: headerRow.height
+						Accessible.role: block.canJumpToSender ? Accessible.Button : Accessible.StaticText
+						Accessible.name: block.sender !== "" ? block.sender : block.marker.title
+						Accessible.description: block.canJumpToSender ? qsTr("Jump to source session") : ""
+
 						Text {
 							id: senderTitle
 							textFormat: Text.PlainText
 							anchors.verticalCenter: parent.verticalCenter
-							width: Math.max(0, senderLink.width - senderIcon.width - senderLinkRow.spacing)
+							width: parent.width
 							elide: Text.ElideRight
-							text: block.marker.title
+							text: block.sender
 							color: block.marker.textColor
 							font.pixelSize: Theme.smallFontSize
 							font.bold: true
-							font.underline: block.hasSessionLink && senderLinkHover.hovered
+							font.underline: block.canJumpToSender && senderLinkHover.hovered
 						}
-					}
-
-					HoverHandler {
-						id: senderLinkHover
-						enabled: block.hasSessionLink
-						cursorShape: block.hasSessionLink ? Qt.PointingHandCursor : Qt.ArrowCursor
-						onHoveredChanged: {
-							if (hovered && block.hasSessionLink)
-								senderLink.tipWanted = true
+						HoverHandler {
+							id: senderLinkHover
+							cursorShape: Qt.PointingHandCursor
+							onHoveredChanged: {
+								if (hovered && block.canJumpToSender)
+									senderNameLink.tipWanted = true
+							}
 						}
-					}
-					TapHandler {
-						enabled: block.hasSessionLink
-						onTapped: {
-							if (block.chat && block.resolvedSenderId !== "") {
-								const target = block.source === MessageSource.peer
-									? ({ toolMatchKind: "peer_msg", toolMatchNeedle: block.peerMessageId })
-									: ({ toolMatchKind: "spawn_child", toolMatchNeedle: block.chat.sessionId })
-								block.chat.sessionRequested(block.resolvedSenderId, target)
+						TapHandler {
+							onTapped: {
+								if (block.canJumpToSender && block.chat && block.resolvedSenderId !== "") {
+									const target = block.source === MessageSource.peer
+										? ({ toolMatchKind: "peer_msg", toolMatchNeedle: block.peerMessageId })
+										: ({ toolMatchKind: "spawn_child", toolMatchNeedle: block.chat.sessionId })
+									block.chat.sessionRequested(block.resolvedSenderId, target)
+								} else {
+									block.toggleExpanded()
+								}
+							}
+						}
+						Loader {
+							active: block.canJumpToSender && senderNameLink.tipWanted
+							sourceComponent: PlainToolTip {
+								parent: senderNameLink
+								visible: block.canJumpToSender && senderLinkHover.hovered
+								text: qsTr("Jump to source session")
 							}
 						}
 					}
-					Loader {
-						active: block.hasSessionLink && senderLink.tipWanted
-						sourceComponent: PlainToolTip {
-							parent: senderLink
-							visible: block.hasSessionLink && senderLinkHover.hovered
-							text: qsTr("Jump to source session")
+
+					Item {
+						id: senderSuffixArea
+						objectName: "sessionMessageSuffix"
+						implicitWidth: suffixText.implicitWidth
+						width: implicitWidth
+						height: headerRow.height
+
+						Text {
+							id: suffixText
+							textFormat: Text.PlainText
+							anchors.verticalCenter: parent.verticalCenter
+							text: block.senderSuffix
+							color: block.marker.textColor
+							font.pixelSize: Theme.smallFontSize
+							font.bold: true
 						}
+						HoverHandler { cursorShape: Qt.PointingHandCursor }
+						TapHandler { onTapped: block.toggleExpanded() }
 					}
 				}
 
@@ -377,7 +439,7 @@ Block {
 					id: sessionToggle
 					objectName: "sessionMessageToggle"
 					anchors {
-						left: block.hasSessionLink ? senderLink.right : parent.left
+						left: headerRow.right
 						right: parent.right
 						top: parent.top
 						bottom: parent.bottom
@@ -389,7 +451,6 @@ Block {
 						rotation: block.expanded ? 90 : 0
 						Behavior on rotation { NumberAnimation { duration: Motion.standard; easing.type: Motion.ease } }
 					}
-
 					HoverHandler { cursorShape: Qt.PointingHandCursor }
 					TapHandler { onTapped: block.toggleExpanded() }
 					Accessible.role: Accessible.Button

@@ -16,11 +16,11 @@ import type { SessionJumpTarget } from '../model/chatSession.ts'
 import { collapseWhitespace } from '../model/oneLine.ts'
 import type { EventFrame } from '../net/connection.ts'
 import { writeLocation } from '../net/location.ts'
-import { isWorkingSession, sessionLabel } from '../shell/sessionRow.ts'
+import { creatorKeywords, isWorkingSession, matchesQuery, sessionLabel } from '../shell/sessionRow.ts'
 import { neighbor } from '../shell/tileLayout.ts'
 import type { Rect } from '../shell/tileLayout.ts'
 import type { Startup } from '../net/startup.ts'
-import type { ModelRef, SessionInfo, StashGroup } from '../proto/generated'
+import type { HistoryChange, ModelRef, SessionInfo, StashGroup } from '../proto/generated'
 import { useConnectionStore } from './connection.ts'
 import { useNoticesStore } from './notices.ts'
 import { useSettingsStore } from './settings.ts'
@@ -68,17 +68,27 @@ export function sortLive(sessions: readonly SessionInfo[], order: readonly strin
   })
 }
 
-function sortHistory(sessions: readonly SessionInfo[]): SessionInfo[] {
-  return [...sessions].sort((a, b) => {
-    const aPinned = a.pinned_at != null
-    const bPinned = b.pinned_at != null
-    if (aPinned !== bPinned) return aPinned ? -1 : 1
-    if (aPinned && bPinned) {
-      const pinDiff = (b.pinned_at ?? 0) - (a.pinned_at ?? 0)
-      if (pinDiff !== 0) return pinDiff
-    }
-    return b.updated_at - a.updated_at || b.id.localeCompare(a.id)
-  })
+function historyTimestamp(session: SessionInfo): number {
+  return session.closed_at ?? session.updated_at
+}
+
+function compareHistory(a: SessionInfo, b: SessionInfo): number {
+  const aPinned = a.pinned_at != null
+  const bPinned = b.pinned_at != null
+  if (aPinned !== bPinned) return aPinned ? -1 : 1
+  if (aPinned && bPinned) {
+    const pinDiff = (b.pinned_at ?? 0) - (a.pinned_at ?? 0)
+    if (pinDiff !== 0) return pinDiff
+  }
+  const timeDiff = historyTimestamp(b) - historyTimestamp(a)
+  if (timeDiff !== 0) return timeDiff
+  if (a.id < b.id) return 1
+  if (a.id > b.id) return -1
+  return 0
+}
+
+export function sortHistory(sessions: readonly SessionInfo[]): SessionInfo[] {
+  return [...sessions].sort(compareHistory)
 }
 
 // "name: the error on one line", cut at 200 characters with an ellipsis (the TUI's toast for a
@@ -102,6 +112,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const sidebarHistorySlots = shallowRef<readonly (SessionInfo | undefined)[]>([])
   const sidebarHistoryLoaded = ref(false)
   const sidebarHistorySynced = ref(false)
+  const historyAtTop = ref(true)
+  const historyStaleTop = ref(false)
   const historyQuery = ref('')
   const historyCreator = ref<string>()
   const groups = shallowRef<readonly StashGroup[]>([])
@@ -230,6 +242,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     ],
     () => {
       sidebarHistorySynced.value = false
+      historyStaleTop.value = false
     },
     { flush: 'sync' },
   )
@@ -238,6 +251,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     skipConfigWatch = undefined
     if (sidebarHistoryLoaded.value && settingsStore.settings.sidebarHistoryCurrentDir) {
       sidebarHistorySynced.value = false
+      historyStaleTop.value = false
       void refreshSidebarHistory().catch(notices.pushError)
     }
     if (skipped && nextCwd === skipped.cwd) return
@@ -587,7 +601,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     chats.delete(id)
     for (const listener of goneListeners) listener(id)
     live.value = live.value.filter((session) => session.id !== id)
-    void refreshAllHistory().catch(notices.pushError)
+    if (historyAtTop.value) {
+      void refreshAllHistory().catch(notices.pushError)
+    } else {
+      historyStaleTop.value = true
+      void refreshHistory().catch(notices.pushError)
+    }
     if (zoomedId.value === id) zoomedId.value = undefined
     if (currentId.value !== id) return
     currentId.value = undefined
@@ -615,6 +634,222 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return sortHistory(list.map((session) => (session.id === updated.id ? updated : session)))
   }
 
+  function hasActiveHistoryFilter(filter: HistoryFilterOptions): boolean {
+    return Boolean(filter.cwd || filter.creator || filter.query)
+  }
+
+  function activeOrCurrentHistoryFilter(): HistoryFilterOptions {
+    return sidebarHistorySynced.value ? activeSidebarHistoryFilter : currentSidebarHistoryFilter()
+  }
+
+  function syncLoadedPagesFromSlots(slots: readonly (SessionInfo | undefined)[], total: number): void {
+    sidebarHistoryLoadedPages.clear()
+    if (total <= 0) return
+    const pageCount = Math.ceil(total / HISTORY_PAGE_SIZE)
+    for (let page = 0; page < pageCount; ++page) {
+      const start = page * HISTORY_PAGE_SIZE
+      const end = Math.min(total, start + HISTORY_PAGE_SIZE)
+      let full = start < end
+      for (let i = start; i < end; ++i) {
+        if (slots[i] === undefined) {
+          full = false
+          break
+        }
+      }
+      if (full) sidebarHistoryLoadedPages.add(page)
+    }
+  }
+
+  function resizeSlots(slots: (SessionInfo | undefined)[], total: number): (SessionInfo | undefined)[] {
+    if (slots.length > total) {
+      slots.length = total
+    } else {
+      while (slots.length < total) slots.push(undefined)
+    }
+    return slots
+  }
+
+  function contiguousLoadedLength(slots: readonly (SessionInfo | undefined)[]): number {
+    let len = 0
+    while (len < slots.length && slots[len] !== undefined) len++
+    return len
+  }
+
+  function findInsertIndex(
+    slots: readonly (SessionInfo | undefined)[],
+    start: number,
+    end: number,
+    session: SessionInfo,
+  ): number {
+    for (let i = start; i < end; ++i) {
+      const existing = slots[i]
+      if (existing && compareHistory(session, existing) <= 0) return i
+    }
+    return end
+  }
+
+  function applySidebarSlotsUpdate(nextSlots: (SessionInfo | undefined)[], nextTotal: number): void {
+    resizeSlots(nextSlots, nextTotal)
+    syncLoadedPagesFromSlots(nextSlots, nextTotal)
+    sidebarHistoryEpoch++
+    sidebarHistoryLoadingPages.clear()
+    sidebarHistoryTotal.value = nextTotal
+    sidebarHistorySlots.value = nextSlots
+    syncSidebarHistoryFromSlots()
+  }
+
+  function removeSidebarHistoryEntry(id: string, authoritativeTotal?: number | null): void {
+    const prevSlots = sidebarHistorySlots.value
+    const removedIndex = prevSlots.findIndex((session) => session?.id === id)
+    if (removedIndex >= 0) {
+      const nextSlots = [...prevSlots]
+      nextSlots.splice(removedIndex, 1)
+      const nextTotal = Math.max(0, authoritativeTotal ?? Math.max(0, sidebarHistoryTotal.value - 1))
+      applySidebarSlotsUpdate(nextSlots, nextTotal)
+      return
+    }
+    if (authoritativeTotal != null) {
+      const nextTotal = Math.max(0, authoritativeTotal)
+      const nextSlots = [...prevSlots]
+      if (nextTotal < prevSlots.length) {
+        const firstGap = nextSlots.findIndex((entry) => entry === undefined)
+        if (firstGap >= 0 && nextSlots.slice(firstGap).some((entry) => entry !== undefined)) {
+          nextSlots.fill(undefined, firstGap)
+        }
+      }
+      applySidebarSlotsUpdate(nextSlots, nextTotal)
+      return
+    }
+    const nextList = sidebarHistory.value.filter((session) => session.id !== id)
+    if (nextList.length !== sidebarHistory.value.length) {
+      syncingSlotsToSidebarHistory = true
+      sidebarHistory.value = nextList
+      syncingSlotsToSidebarHistory = false
+    }
+  }
+
+  function upsertSidebarHistoryEntry(session: SessionInfo, authoritativeTotal?: number | null): void {
+    if (session.live) {
+      removeSidebarHistoryEntry(session.id, authoritativeTotal)
+      return
+    }
+    const prevSlots = sidebarHistorySlots.value
+    const prevTotal = sidebarHistoryTotal.value
+    const oldIndex = prevSlots.findIndex((entry) => entry?.id === session.id)
+    const contiguousLen = contiguousLoadedLength(prevSlots)
+    const nextSlots = [...prevSlots]
+
+    if (oldIndex >= 0) {
+      const nextTotal = Math.max(0, authoritativeTotal ?? prevTotal)
+      if (oldIndex < contiguousLen) {
+        nextSlots.splice(oldIndex, 1)
+        const prefixLen = contiguousLen - 1
+        const prefixTail = prefixLen > 0 ? nextSlots[prefixLen - 1] : undefined
+        if (
+          prefixLen === nextTotal - 1 ||
+          (prefixTail !== undefined && compareHistory(session, prefixTail) <= 0)
+        ) {
+          const insertIdx = findInsertIndex(nextSlots, 0, prefixLen, session)
+          nextSlots.splice(insertIdx, 0, session)
+          applySidebarSlotsUpdate(nextSlots, nextTotal)
+          return
+        }
+        nextSlots.splice(prefixLen, 0, undefined)
+        if (prefixLen + 1 < nextSlots.length) nextSlots.fill(undefined, prefixLen + 1)
+        applySidebarSlotsUpdate(nextSlots, nextTotal)
+        return
+      }
+
+      const prefixTail = contiguousLen > 0 ? nextSlots[contiguousLen - 1] : undefined
+      if (
+        (contiguousLen === 0 && nextTotal <= 1) ||
+        (prefixTail !== undefined && compareHistory(session, prefixTail) <= 0)
+      ) {
+        nextSlots.splice(oldIndex, 1)
+        const insertIdx = findInsertIndex(nextSlots, 0, contiguousLen, session)
+        nextSlots.splice(insertIdx, 0, session)
+        applySidebarSlotsUpdate(nextSlots, nextTotal)
+        return
+      }
+
+      const page = Math.floor(oldIndex / HISTORY_PAGE_SIZE)
+      const pStart = page * HISTORY_PAGE_SIZE
+      const pEnd = Math.min(nextTotal, pStart + HISTORY_PAGE_SIZE)
+      const pageFull = pStart < pEnd && nextSlots.slice(pStart, pEnd).every((entry) => entry !== undefined)
+      if (pageFull) {
+        const first = oldIndex === pStart ? nextSlots[pStart + 1] : nextSlots[pStart]
+        const last = oldIndex === pEnd - 1 ? nextSlots[pEnd - 2] : nextSlots[pEnd - 1]
+        const afterFirst = first === undefined || compareHistory(session, first) >= 0
+        const beforeLast = last === undefined || compareHistory(session, last) <= 0
+        if (afterFirst && beforeLast) {
+          nextSlots.splice(oldIndex, 1)
+          const insertIdx = findInsertIndex(nextSlots, pStart, pEnd - 1, session)
+          nextSlots.splice(insertIdx, 0, session)
+          applySidebarSlotsUpdate(nextSlots, nextTotal)
+          return
+        }
+      }
+      if (pStart < nextSlots.length) nextSlots.fill(undefined, pStart)
+      applySidebarSlotsUpdate(nextSlots, nextTotal)
+      return
+    }
+
+    if (authoritativeTotal != null && authoritativeTotal - prevTotal > 1) {
+      if (HISTORY_PAGE_SIZE < nextSlots.length) nextSlots.fill(undefined, HISTORY_PAGE_SIZE)
+      const insertLen = Math.min(contiguousLen, HISTORY_PAGE_SIZE)
+      const prefixTail = insertLen > 0 ? nextSlots[insertLen - 1] : undefined
+      if (insertLen === prevTotal || (prefixTail !== undefined && compareHistory(session, prefixTail) <= 0)) {
+        const insertIdx = findInsertIndex(nextSlots, 0, insertLen, session)
+        nextSlots.splice(insertIdx, 0, session)
+      }
+      applySidebarSlotsUpdate(nextSlots, Math.max(0, authoritativeTotal))
+      void refreshSidebarHistory().catch(notices.pushError)
+      return
+    }
+
+    const isAddition = authoritativeTotal == null ? true : authoritativeTotal > prevTotal
+    const nextTotal = Math.max(0, authoritativeTotal ?? prevTotal + 1)
+    const prefixTail = contiguousLen > 0 ? nextSlots[contiguousLen - 1] : undefined
+    if (
+      contiguousLen === prevTotal ||
+      (prefixTail !== undefined && compareHistory(session, prefixTail) <= 0)
+    ) {
+      const insertIdx = findInsertIndex(nextSlots, 0, contiguousLen, session)
+      nextSlots.splice(insertIdx, 0, session)
+      if (!isAddition && contiguousLen + 1 < nextSlots.length) {
+        nextSlots.fill(undefined, contiguousLen + 1)
+      }
+      applySidebarSlotsUpdate(nextSlots, nextTotal)
+      return
+    }
+
+    if (!isAddition) {
+      if (contiguousLen < nextSlots.length) nextSlots.fill(undefined, contiguousLen)
+      applySidebarSlotsUpdate(nextSlots, nextTotal)
+      return
+    }
+
+    const totalPages = Math.ceil(prevSlots.length / HISTORY_PAGE_SIZE)
+    for (let page = Math.floor(contiguousLen / HISTORY_PAGE_SIZE); page < totalPages; ++page) {
+      const pStart = page * HISTORY_PAGE_SIZE
+      if (pStart < contiguousLen) continue
+      const pEnd = Math.min(prevSlots.length, pStart + HISTORY_PAGE_SIZE)
+      if (!nextSlots.slice(pStart, pEnd).every((entry) => entry !== undefined)) continue
+      const first = nextSlots[pStart]
+      const last = nextSlots[pEnd - 1]
+      if (first && compareHistory(session, first) < 0) {
+        nextSlots.splice(pStart, 0, undefined)
+        break
+      }
+      if (last && compareHistory(session, last) <= 0) {
+        const insertIdx = findInsertIndex(nextSlots, pStart, pEnd, session)
+        nextSlots.splice(insertIdx, 0, session)
+        break
+      }
+    }
+    applySidebarSlotsUpdate(nextSlots, nextTotal)
+  }
+
   function updateSidebarHistoryEntry(updated: SessionInfo): void {
     const slots = sidebarHistorySlots.value
     const index = slots.findIndex((session) => session?.id === updated.id)
@@ -628,6 +863,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       sidebarHistorySlots.value = sorted
       sidebarHistoryTotal.value = sorted.length
       syncSidebarHistoryFromSlots()
+      return
+    }
+    if (!updated.live && !hasActiveHistoryFilter(activeOrCurrentHistoryFilter()) && historyAtTop.value) {
+      upsertSidebarHistoryEntry(updated, sidebarHistoryTotal.value)
       return
     }
     const nextSlots = [...slots]
@@ -657,36 +896,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     await connection.getApi().deleteSession(id)
     history.value = history.value.filter((session) => session.id !== id)
     invalidateResolvedSessions()
-    const prevSlots = sidebarHistorySlots.value
-    const removedIndex = prevSlots.findIndex((session) => session?.id === id)
-    if (removedIndex >= 0) {
-      const nextSlots = [...prevSlots]
-      nextSlots.splice(removedIndex, 1)
-      const affectedFromPage = Math.floor(removedIndex / HISTORY_PAGE_SIZE)
-      for (const page of [...sidebarHistoryLoadedPages]) {
-        if (page < affectedFromPage) continue
-        const pageStart = page * HISTORY_PAGE_SIZE
-        const pageEnd = Math.min(nextSlots.length, pageStart + HISTORY_PAGE_SIZE)
-        if (
-          pageStart >= nextSlots.length ||
-          nextSlots.slice(pageStart, pageEnd).some((entry) => entry === undefined)
-        ) {
-          sidebarHistoryLoadedPages.delete(page)
-        }
-      }
-      sidebarHistoryEpoch++
-      sidebarHistoryLoadingPages.clear()
-      sidebarHistoryTotal.value = Math.max(0, sidebarHistoryTotal.value - 1)
-      sidebarHistorySlots.value = nextSlots
-      syncSidebarHistoryFromSlots()
-      return
-    }
-    const nextList = sidebarHistory.value.filter((session) => session.id !== id)
-    if (nextList.length !== sidebarHistory.value.length) {
-      syncingSlotsToSidebarHistory = true
-      sidebarHistory.value = nextList
-      syncingSlotsToSidebarHistory = false
-    }
+    removeSidebarHistoryEntry(id)
   }
   async function setSessionCwd(id: string, path: string): Promise<void> {
     const info = await connection.getApi().setCwd(id, path)
@@ -865,6 +1075,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         sidebarHistorySynced.value = false
         sidebarHistory.value = [...page.sessions]
         sidebarHistoryLoaded.value = true
+        historyStaleTop.value = false
         return
       }
       const total = Math.max(page.total, page.sessions.length)
@@ -877,6 +1088,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       sidebarHistorySlots.value = slots
       syncSidebarHistoryFromSlots()
       sidebarHistoryLoaded.value = true
+      historyStaleTop.value = false
       if (options === undefined && filterKey(currentSidebarHistoryFilter()) === startedWithKey) {
         sidebarHistorySynced.value = true
       }
@@ -922,11 +1134,21 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           const nextTotal = Math.max(page.total, offset + page.sessions.length)
           const prevSlots = sidebarHistorySlots.value
           const nextSlots = new Array<SessionInfo | undefined>(nextTotal).fill(undefined)
+          const pageEnd = Math.min(nextTotal, offset + HISTORY_PAGE_SIZE)
+          const seenIds = new Set<string>()
           for (let i = 0; i < prevSlots.length && i < nextTotal; ++i) {
-            nextSlots[i] = prevSlots[i]
+            if (i >= offset && i < pageEnd) continue
+            const existing = prevSlots[i]
+            if (!existing || seenIds.has(existing.id)) continue
+            seenIds.add(existing.id)
+            nextSlots[i] = existing
           }
-          for (let i = 0; i < page.sessions.length && offset + i < nextTotal; ++i) {
-            nextSlots[offset + i] = page.sessions[i]
+          let writeIdx = offset
+          for (let i = 0; i < page.sessions.length && writeIdx < pageEnd; ++i) {
+            const entry = page.sessions[i]
+            if (!entry || seenIds.has(entry.id)) continue
+            seenIds.add(entry.id)
+            nextSlots[writeIdx++] = entry
           }
           sidebarHistoryLoadedPages.add(pageIndex)
           sidebarHistoryTotal.value = nextTotal
@@ -1041,6 +1263,162 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     tileRects.value = rects
   }
 
+  function setHistoryAtTop(atTop: boolean): void {
+    historyAtTop.value = atTop
+    if (atTop && historyStaleTop.value) {
+      historyStaleTop.value = false
+      const expectedSerial = sidebarHistorySerial + 1
+      void refreshSidebarHistory().catch((error) => {
+        if (sidebarHistorySerial === expectedSerial) historyStaleTop.value = true
+        notices.pushError(error)
+      })
+    }
+  }
+
+  function removeResumedFromHistory(ids: readonly string[]): void {
+    if (ids.length === 0) return
+    const idSet = new Set(ids)
+    const knownNonLiveIds = new Set(history.value.filter((entry) => !entry.live).map((entry) => entry.id))
+    if (history.value.some((entry) => idSet.has(entry.id))) {
+      history.value = history.value.filter((entry) => !idSet.has(entry.id))
+    }
+    const inSlotsIds = ids.filter((id) => sidebarHistorySlots.value.some((entry) => entry?.id === id))
+    const nonLiveMissingIds =
+      sidebarHistoryLoaded.value && !hasActiveHistoryFilter(activeOrCurrentHistoryFilter())
+        ? ids.filter((id) => !inSlotsIds.includes(id) && knownNonLiveIds.has(id))
+        : []
+    if (inSlotsIds.length === 0 && nonLiveMissingIds.length === 0) return
+    if (!historyAtTop.value) {
+      historyStaleTop.value = true
+      return
+    }
+    for (const id of inSlotsIds) {
+      removeSidebarHistoryEntry(id)
+    }
+    for (const id of nonLiveMissingIds) {
+      removeSidebarHistoryEntry(id, Math.max(0, sidebarHistoryTotal.value - 1))
+    }
+  }
+
+  function applyHotHistoryChange(change: HistoryChange): void {
+    if (change.kind === 'deleted') {
+      history.value = history.value.filter((session) => session.id !== change.session_id)
+      return
+    }
+    if (change.kind === 'upserted' || change.kind === 'pinned') {
+      history.value = sortHistory([
+        ...history.value.filter((session) => session.id !== change.session.id),
+        change.session,
+      ]).slice(0, HISTORY_LIMIT)
+    }
+  }
+
+  function matchesSidebarHistoryFilter(
+    session: SessionInfo,
+    filter: HistoryFilterOptions,
+  ): boolean | 'uncertain' {
+    if (session.live) return false
+    if (filter.cwd && session.cwd !== filter.cwd) return false
+    const byId = new Map<string, SessionInfo>()
+    for (const entry of history.value) byId.set(entry.id, entry)
+    for (const entry of sidebarHistory.value) byId.set(entry.id, entry)
+    for (const entry of live.value) byId.set(entry.id, entry)
+    if (filter.creator) {
+      if (filter.creator === 'user') {
+        if (session.parent) return false
+      } else if (session.parent !== filter.creator) {
+        if (!session.parent) return false
+        const parent = byId.get(session.parent)
+        if (!parent) return 'uncertain'
+        if (parent.name.toLowerCase() !== filter.creator.toLowerCase()) return false
+      }
+    }
+    if (filter.query) {
+      const creator = creatorKeywords(byId, session)
+      if (matchesQuery(session, filter.query, creator)) return true
+      if (session.parent && !byId.has(session.parent)) return 'uncertain'
+      return false
+    }
+    return true
+  }
+
+  function applyHistoryChange(change: HistoryChange, total?: number | null): void {
+    applyHotHistoryChange(change)
+    if (!sidebarHistoryLoaded.value) return
+
+    const filter = activeOrCurrentHistoryFilter()
+    const filtered = hasActiveHistoryFilter(filter)
+
+    if (!historyAtTop.value) {
+      if (!filtered && total != null) {
+        sidebarHistoryTotal.value = Math.max(0, total)
+      }
+      historyStaleTop.value = true
+      return
+    }
+
+    if (!filtered) {
+      if (change.kind === 'deleted') {
+        removeSidebarHistoryEntry(change.session_id, total)
+      } else if (change.kind === 'upserted' || change.kind === 'pinned') {
+        upsertSidebarHistoryEntry(change.session, total)
+      }
+      return
+    }
+
+    if (change.kind === 'deleted') {
+      const inSlots = sidebarHistorySlots.value.some((entry) => entry?.id === change.session_id)
+      if (inSlots) {
+        removeSidebarHistoryEntry(change.session_id, null)
+        return
+      }
+      const contiguousLen = contiguousLoadedLength(sidebarHistorySlots.value)
+      if (sidebarHistoryTotal.value > contiguousLen) {
+        void refreshSidebarHistory().catch(notices.pushError)
+      }
+      return
+    }
+
+    if (change.kind === 'upserted' || change.kind === 'pinned') {
+      const session = change.session
+      const oldIndex = sidebarHistorySlots.value.findIndex((entry) => entry?.id === session.id)
+      const matched = matchesSidebarHistoryFilter(session, filter)
+      if (matched === false) {
+        if (oldIndex >= 0) removeSidebarHistoryEntry(session.id, null)
+        return
+      }
+      if (matched === 'uncertain') {
+        void refreshSidebarHistory().catch(notices.pushError)
+        return
+      }
+      const contiguousLen = contiguousLoadedLength(sidebarHistorySlots.value)
+      if (oldIndex >= 0) {
+        if (oldIndex < contiguousLen) {
+          const tailIndex = oldIndex === contiguousLen - 1 ? contiguousLen - 2 : contiguousLen - 1
+          const prefixTail = tailIndex >= 0 ? sidebarHistorySlots.value[tailIndex] : undefined
+          if (
+            contiguousLen === sidebarHistoryTotal.value ||
+            (prefixTail !== undefined && compareHistory(session, prefixTail) <= 0)
+          ) {
+            upsertSidebarHistoryEntry(session, sidebarHistoryTotal.value)
+            return
+          }
+        }
+        void refreshSidebarHistory().catch(notices.pushError)
+        return
+      }
+      if (change.kind === 'upserted') {
+        upsertSidebarHistoryEntry(session, sidebarHistoryTotal.value + 1)
+        return
+      }
+      if (contiguousLen === sidebarHistoryTotal.value) {
+        upsertSidebarHistoryEntry(session, sidebarHistoryTotal.value + 1)
+        return
+      }
+      void refreshSidebarHistory().catch(notices.pushError)
+    }
+  }
+
   function showInfo(info: SessionInfo): void {
     const wasLive = live.value.some((session) => session.id === info.id)
     live.value = sortLive(
@@ -1048,19 +1426,17 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       settingsStore.settings.sidebarRunningOrder,
     )
     chats.get(info.id)?.setInfo(info)
-    if (info.live && !wasLive && sidebarHistorySlots.value.some((entry) => entry?.id === info.id)) {
-      void refreshSidebarHistory().catch(notices.pushError)
+    if (info.live && !wasLive) {
+      removeResumedFromHistory([info.id])
     }
   }
 
   function setLive(sessions: readonly SessionInfo[]): void {
     const prevLive = live.value
     const prevLiveIds = new Set(prevLive.map((session) => session.id))
-    const gone = prevLive.some((old) => !sessions.some((session) => session.id === old.id))
-    const resumed = sessions.some(
-      (session) =>
-        !prevLiveIds.has(session.id) && sidebarHistorySlots.value.some((entry) => entry?.id === session.id),
-    )
+    const newlyLiveIds = sessions
+      .filter((session) => !prevLiveIds.has(session.id))
+      .map((session) => session.id)
     const liveIds = new Set(sessions.map((session) => session.id))
     for (const id of liveIds) pendingRestoreOrderIds.delete(id)
     const currentOrder = settingsStore.settings.sidebarRunningOrder
@@ -1073,8 +1449,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     live.value = sortLive(sessions, pruned)
     if (liveIdentityChanged(prevLive, live.value)) invalidateResolvedSessions()
     for (const info of sessions) chats.get(info.id)?.setInfo(info)
-    if (gone) void refreshAllHistory().catch(notices.pushError)
-    else if (resumed) void refreshSidebarHistory().catch(notices.pushError)
+    removeResumedFromHistory(newlyLiveIds)
   }
 
   function preservePendingRestoreOrder(order: string[]): string[] {
@@ -1137,7 +1512,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (frame.kind === 'groups_changed') groups.value = frame.groups
     if (frame.kind === 'history_changed') {
       invalidateResolvedSessions()
-      void refreshAllHistory().catch(notices.pushError)
+      if (frame.change && frame.change.kind !== 'reload') {
+        applyHistoryChange(frame.change, frame.total)
+      } else {
+        void refreshAllHistory().catch(notices.pushError)
+      }
     }
   }
 
@@ -1322,6 +1701,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     syncingSlotsToSidebarHistory = false
     sidebarHistoryLoaded.value = false
     sidebarHistorySynced.value = false
+    historyAtTop.value = true
+    historyStaleTop.value = false
     groups.value = []
     currentId.value = undefined
     zoomedId.value = undefined
@@ -1378,6 +1759,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     sidebarHistorySlots,
     sidebarHistoryLoaded,
     sidebarHistorySynced,
+    historyAtTop,
+    historyStaleTop,
     historyQuery,
     historyCreator,
     historyCurrentDir,
@@ -1423,6 +1806,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     refreshHistory,
     refreshSidebarHistory,
     ensureSidebarHistoryRange,
+    setHistoryAtTop,
     moveRunningSession,
     enterSplit,
     leaveSplit,

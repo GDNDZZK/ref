@@ -53,7 +53,7 @@ public:
 	qreal devicePixelRatio() const;
 	MathRenderer& renderer();
 
-	Q_INVOKABLE QString urlFor(const QString& tex, const QString& fgColor, qreal fontSizePx, bool display = true);
+	Q_INVOKABLE QString urlFor(const QString& tex, const QString& fgColor, qreal fontSizePx, bool display = true, qreal dpr = 0.0);
 	Q_INVOKABLE QString errorFor(const QString& url) const;
 
 	QString keyFor(const QString& tex, const QString& fgColor, qreal fontSizePx, bool display = true);

@@ -215,6 +215,7 @@ public:
 	Q_INVOKABLE void reloadConfig(const QJSValue& cb = {});
 	Q_INVOKABLE void refreshMcp() { m_config.refreshMcp(); }
 	Q_INVOKABLE void refreshHistory() { m_directory.refreshHistory(true); }
+	Q_INVOKABLE void setHistoryAtTop(bool atTop) { m_directory.setHistoryAtTop(atTop); }
 	Q_INVOKABLE void setHistoryFilter(const QString& creatorFilter, bool currentDir, const QString& creatorId = {});
 	Q_INVOKABLE void setHistorySearch(const QString& query);
 	Q_INVOKABLE void filterHistoryByCreator(const QString& sessionId);

@@ -2,12 +2,16 @@
 // Renders arbitrary complete text with the same Markdown, math, code highlighting and Mermaid
 // pipeline used for assistant messages.
 import { computed } from 'vue'
-import type { CodeBlock as CodeBlockModel, MarkdownBlock as MarkdownBlockModel } from '../model/blocks.ts'
+import type {
+  CodeBlock as CodeBlockModel,
+  MarkdownBlock as MarkdownBlockModel,
+  MathBlock as MathBlockModel,
+} from '../model/blocks.ts'
 import { isMermaidLanguage, splitRichSegments } from '../model/richSegments.ts'
 import CodeBlock from './CodeBlock.vue'
 import MarkdownBlock from './MarkdownBlock.vue'
+import MathBlock from './MathBlock.vue'
 import MermaidBlock from './MermaidBlock.vue'
-
 const props = withDefaults(
   defineProps<{
     text: string
@@ -21,7 +25,7 @@ const props = withDefaults(
   },
 )
 
-type RichBlock = MarkdownBlockModel | CodeBlockModel
+type RichBlock = MarkdownBlockModel | CodeBlockModel | MathBlockModel
 
 const blocks = computed<RichBlock[]>(() =>
   splitRichSegments(props.text).map((segment, index) => {
@@ -32,9 +36,9 @@ const blocks = computed<RichBlock[]>(() =>
       stale: props.stale,
       text: segment.text,
     }
-    return segment.kind === 'code'
-      ? { ...base, kind: 'code', language: segment.language }
-      : { ...base, kind: 'markdown' }
+    if (segment.kind === 'code') return { ...base, kind: 'code', language: segment.language }
+    if (segment.kind === 'math') return { ...base, kind: 'math' }
+    return { ...base, kind: 'markdown' }
   }),
 )
 </script>
@@ -43,6 +47,7 @@ const blocks = computed<RichBlock[]>(() =>
   <div class="rich-content">
     <template v-for="block in blocks" :key="block.key">
       <MarkdownBlock v-if="block.kind === 'markdown'" :block="block" />
+      <MathBlock v-else-if="block.kind === 'math'" :block="block" />
       <MermaidBlock v-else-if="isMermaidLanguage(block.language)" :block="block" />
       <CodeBlock v-else :block="block" />
     </template>

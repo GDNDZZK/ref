@@ -7,6 +7,7 @@ export type { ConfigFilesInfo } from "./ConfigFilesInfo";
 export type { ContextUsage } from "./ContextUsage";
 export type { Delta } from "./Delta";
 export type { EditPreview } from "./EditPreview";
+export type { HistoryChange } from "./HistoryChange";
 export type { ImageData } from "./ImageData";
 export type { InstanceInfo } from "./InstanceInfo";
 export type { McpServerStatus } from "./McpServerStatus";

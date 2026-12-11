@@ -496,3 +496,45 @@ fn resolve_sessions_roundtrips() {
         other => panic!("not resolve_sessions: {other:?}"),
     }
 }
+
+/// Legacy `{ "kind": "history_changed" }` without `change`/`total` and `SessionInfo` without `closed_at` still parse.
+#[test]
+fn history_changed_and_closed_at_compat() {
+    let legacy_frame: ServerFrame =
+        serde_json::from_value(json!({ "kind": "history_changed" })).unwrap();
+    match legacy_frame {
+        ServerFrame::HistoryChanged { change, total } => {
+            assert_eq!(change, None);
+            assert_eq!(total, None);
+        }
+        other => panic!("not history_changed: {other:?}"),
+    }
+
+    let mut info_val = serde_json::to_value(super::samples::closed_info()).unwrap();
+    let removed = info_val.as_object_mut().unwrap().remove("closed_at");
+    assert!(removed.is_some());
+    let legacy_info: SessionInfo = serde_json::from_value(info_val).unwrap();
+    assert_eq!(legacy_info.closed_at, None);
+
+    let rich = ServerFrame::HistoryChanged {
+        change: Some(HistoryChange::Upserted {
+            session: super::samples::closed_info(),
+        }),
+        total: Some(42),
+    };
+    let json = serde_json::to_string(&rich).unwrap();
+    assert!(json.contains("\"closed_at\":"), "{json}");
+    let back: ServerFrame = serde_json::from_str(&json).unwrap();
+    match back {
+        ServerFrame::HistoryChanged { change, total } => {
+            assert_eq!(total, Some(42));
+            match change {
+                Some(HistoryChange::Upserted { session }) => {
+                    assert!(session.closed_at.is_some());
+                }
+                other => panic!("unexpected change: {other:?}"),
+            }
+        }
+        other => panic!("not history_changed: {other:?}"),
+    }
+}

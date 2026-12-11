@@ -5,6 +5,7 @@
 #include <QImage>
 #include <QMetaObject>
 #include <QQuickTextureFactory>
+#include <QUrlQuery>
 
 #include <algorithm>
 #include <cmath>
@@ -24,9 +25,37 @@ const QString UrlPrefix = u"image://math/"_s;
 const QString DefaultRenderError = u"Failed to render formula"_s;
 const QString DefaultRasterError = u"Failed to rasterize math SVG"_s;
 
+QString stripQuery(const QString& value)
+{
+	const qsizetype q = value.indexOf(u'?');
+	return q >= 0 ? value.sliced(0, q) : value;
+}
+
 QString keyFromUrlOrId(const QString& urlOrId)
 {
-	return urlOrId.startsWith(UrlPrefix) ? urlOrId.sliced(UrlPrefix.size()) : urlOrId;
+	const QString trimmed = stripQuery(urlOrId);
+	return trimmed.startsWith(UrlPrefix) ? trimmed.sliced(UrlPrefix.size()) : trimmed;
+}
+
+qreal dprFromId(const QString& id, qreal fallbackDpr)
+{
+	const qsizetype q = id.indexOf(u'?');
+	if(q < 0)
+	{
+		return fallbackDpr;
+	}
+	const QString dprStr = QUrlQuery(id.sliced(q + 1)).queryItemValue(u"dpr"_s);
+	if(dprStr.isEmpty())
+	{
+		return fallbackDpr;
+	}
+	bool ok = false;
+	const qreal parsed = dprStr.toDouble(&ok);
+	if(!ok || !std::isfinite(parsed) || parsed <= 0.0)
+	{
+		return fallbackDpr;
+	}
+	return std::max<qreal>(1.0, parsed);
 }
 
 QString normalizeFgColor(const QString& fgColor)
@@ -180,9 +209,14 @@ QString MathService::keyFor(const QString& tex, const QString& fgColor, qreal fo
 	return key;
 }
 
-QString MathService::urlFor(const QString& tex, const QString& fgColor, qreal fontSizePx, bool display)
+QString MathService::urlFor(const QString& tex, const QString& fgColor, qreal fontSizePx, bool display, qreal dpr)
 {
-	return UrlPrefix + keyFor(tex, fgColor, fontSizePx, display);
+	const QString baseUrl = UrlPrefix + keyFor(tex, fgColor, fontSizePx, display);
+	if(std::isfinite(dpr) && dpr > 0.0)
+	{
+		return baseUrl + u"?dpr=%1"_s.arg(std::max<qreal>(1.0, dpr), 0, 'f', 3);
+	}
+	return baseUrl;
 }
 
 QString MathService::errorFor(const QString& url) const
@@ -202,7 +236,7 @@ QString MathService::errorFor(const QString& url) const
 
 QString MathService::keyForUrl(const QString& url)
 {
-	return url.startsWith(UrlPrefix) ? url.sliced(UrlPrefix.size()) : QString{};
+	return url.startsWith(UrlPrefix) ? stripQuery(url.sliced(UrlPrefix.size())) : QString{};
 }
 
 std::optional<MathService::CachedEntry> MathService::lookupCached(const QString& key) const
@@ -334,7 +368,9 @@ MathImageProvider::~MathImageProvider() = default;
 
 QQuickImageResponse* MathImageProvider::requestImageResponse(const QString& id, const QSize& requestedSize)
 {
-	auto* response = new MathImageResponse(m_service, id, requestedSize, m_devicePixelRatio);
+	const QString key = keyFromUrlOrId(id);
+	const qreal effectiveDpr = dprFromId(id, m_devicePixelRatio);
+	auto* response = new MathImageResponse(m_service, key, requestedSize, effectiveDpr);
 	if(!m_service)
 	{
 		QMetaObject::invokeMethod(response, [response]() {
@@ -343,18 +379,18 @@ QQuickImageResponse* MathImageProvider::requestImageResponse(const QString& id, 
 		return response;
 	}
 
-	if(const std::optional<MathService::CachedEntry> cached = m_service->lookupCached(id))
+	if(const std::optional<MathService::CachedEntry> cached = m_service->lookupCached(key))
 	{
 		QImage image;
 		QString error;
 		if(cached->ok)
 		{
 			QString rasterError;
-			image = rasterizeMathSvg(cached->svg, cached->logicalSize, m_devicePixelRatio, requestedSize, &rasterError);
+			image = rasterizeMathSvg(cached->svg, cached->logicalSize, effectiveDpr, requestedSize, &rasterError);
 			if(image.isNull())
 			{
 				error = rasterError;
-				m_service->recordError(id, error);
+				m_service->recordError(key, error);
 			}
 		}
 		else
@@ -368,7 +404,7 @@ QQuickImageResponse* MathImageProvider::requestImageResponse(const QString& id, 
 	}
 
 	QObject::connect(m_service, &MathService::formulaFinished, response, &MathImageResponse::onFormulaFinished, Qt::QueuedConnection);
-	m_service->requestRender(id);
+	m_service->requestRender(key);
 	return response;
 }
 

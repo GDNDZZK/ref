@@ -1525,16 +1525,21 @@ impl Mock {
             self.reply_with_session(request_id, sid, info);
             return;
         }
-        let hist_info = {
+        let (hist_info, total) = {
             let mut w = self.world();
-            w.history.iter_mut().find(|h| h.id == sid).map(|h| {
+            let total = w.history.len();
+            let info = w.history.iter_mut().find(|h| h.id == sid).map(|h| {
                 h.pinned_at = pinned_at;
                 h.clone()
-            })
+            });
+            (info, total)
         };
         if let Some(info) = hist_info {
             self.ok(request_id, json!({ "session": info }));
-            self.send(ServerFrame::HistoryChanged);
+            self.send(ServerFrame::HistoryChanged {
+                change: Some(ref_proto::HistoryChange::Pinned { session: info }),
+                total: Some(total),
+            });
         } else {
             self.err(request_id, "no such session");
         }
@@ -1632,13 +1637,13 @@ impl Mock {
             (
                 std::cmp::Reverse(a.pinned_at.is_some()),
                 std::cmp::Reverse(a.pinned_at.unwrap_or(0)),
-                std::cmp::Reverse(a.updated_at),
+                std::cmp::Reverse(a.closed_at.unwrap_or(a.updated_at)),
                 std::cmp::Reverse(a.id.as_str()),
             )
                 .cmp(&(
                     std::cmp::Reverse(b.pinned_at.is_some()),
                     std::cmp::Reverse(b.pinned_at.unwrap_or(0)),
-                    std::cmp::Reverse(b.updated_at),
+                    std::cmp::Reverse(b.closed_at.unwrap_or(b.updated_at)),
                     std::cmp::Reverse(b.id.as_str()),
                 ))
         });

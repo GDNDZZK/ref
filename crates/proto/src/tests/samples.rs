@@ -70,6 +70,7 @@ pub fn info() -> SessionInfo {
         busy_since: Some(T0 + 60 * SECOND),
         last_error: None,
         pinned_at: None,
+        closed_at: None,
     }
 }
 
@@ -490,6 +491,24 @@ pub fn failed_info() -> SessionInfo {
         busy_since: None,
         last_error: Some(RATE_LIMIT_ERROR.into()),
         ..info()
+    }
+}
+
+pub fn closed_info() -> SessionInfo {
+    SessionInfo {
+        status: SessionStatus::Idle,
+        attached: 0,
+        live: false,
+        busy_since: None,
+        closed_at: Some(T0 + 95 * SECOND),
+        ..info()
+    }
+}
+
+pub fn pinned_closed_info() -> SessionInfo {
+    SessionInfo {
+        pinned_at: Some(T0 + 96 * SECOND),
+        ..closed_info()
     }
 }
 

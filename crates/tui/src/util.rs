@@ -100,6 +100,7 @@ pub(crate) fn placeholder_info(sid: &str, cwd: &str) -> SessionInfo {
         busy_since: None,
         last_error: None,
         pinned_at: None,
+        closed_at: None,
     }
 }
 

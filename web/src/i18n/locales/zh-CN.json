@@ -51,11 +51,14 @@
   },
   "code": {
     "plainText": "文本",
+    "latex": "LaTeX",
     "copy": "复制",
     "copied": "已复制",
     "showDiagram": "图表",
+    "showFormula": "公式",
     "showSource": "源码",
-    "mermaidError": "图表渲染失败"
+    "mermaidError": "图表渲染失败",
+    "mathError": "公式渲染失败"
   },
   "tool": {
     "input": "输入",
@@ -91,7 +94,21 @@
     "cancel": "取消",
     "runNow": "立即执行",
     "needsAnswer": "等待你的回答",
-    "openSession": "跳转到目标会话"
+    "openSession": "跳转到目标会话",
+    "grep": {
+      "pattern": "模式",
+      "path": "路径",
+      "glob": "文件",
+      "literal": "纯文本",
+      "ignoreCase": "忽略大小写",
+      "context": "上下文 {count} 行",
+      "limit": "上限 {count}"
+    },
+    "bash": {
+      "timeout": "超时 {seconds}s",
+      "noTimeout": "无超时",
+      "cwd": "工作目录"
+    }
   },
   "theme": {
     "switchToLight": "切换到浅色主题",
@@ -120,7 +137,7 @@
     "createdBy": "由“{name}”创建",
     "reminder": "提醒",
     "shell": "命令行",
-    "openSourceSession": "跳转到来源会话",
+    "openSourceSession": "跳转到源会话",
     "expand": "展开消息",
     "collapse": "折叠消息"
   },

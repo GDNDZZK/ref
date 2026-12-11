@@ -1225,6 +1225,7 @@ fn render_tool(m: &Message, idx: usize, t: &ToolCall<'_>, cx: &Ctx<'_>, w: usize
     let block = ToolBlock::new(&m.id, idx, cx.shows_full_output(idx), w);
     let mut block_rows = vec![block.section("input", true)];
     block_rows.extend(block.input_rows(t, cx));
+    block_rows.extend(block.bash_config_rows(t));
     // Diff (edit/write).
     if let Some(diff) = t
         .meta
@@ -1920,6 +1921,71 @@ impl<'a> ToolBlock<'a> {
         }
         rows
     }
+
+    /// Effective `timeout` and `cwd` for `bash` calls, visible before and after completion.
+    fn bash_config_rows(&self, t: &ToolCall<'_>) -> Vec<Row> {
+        if t.name != "bash" {
+            return Vec::new();
+        }
+        let mut bits = Vec::new();
+        let timeout_label = match t.input.get("timeout").and_then(parse_bash_timeout) {
+            Some(0) => Some("no timeout".to_string()),
+            Some(n) => Some(format!("timeout {n}s")),
+            None if matches!(
+                t.state,
+                ToolState::AwaitingPermission | ToolState::Delayed | ToolState::Running
+            ) =>
+            {
+                Some(format!("timeout {BASH_DEFAULT_TIMEOUT_SECS}s"))
+            }
+            None => None,
+        };
+        if let Some(tl) = timeout_label {
+            bits.push(tl);
+        }
+        if let Some(cwd) = t
+            .input
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(text::sanitize)
+            .map(|s| text::one_line(&s))
+            .filter(|s| !s.trim().is_empty())
+        {
+            bits.push(format!("cwd {cwd}"));
+        }
+        if bits.is_empty() {
+            return Vec::new();
+        }
+        let joined = bits.join("  ·  ");
+        text::wrap_spans(&[Span::styled(joined, theme::muted())], self.iw)
+            .into_iter()
+            .enumerate()
+            .map(|(i, wl)| self.body(wl.spans, i > 0))
+            .collect()
+    }
+}
+
+const BASH_DEFAULT_TIMEOUT_SECS: u64 = 120;
+const BASH_MAX_TIMEOUT_SECS: u64 = 3600;
+
+fn parse_bash_timeout(v: &Value) -> Option<u64> {
+    let n = match v {
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                u
+            } else {
+                let f = n.as_f64()?;
+                if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= u64::MAX as f64 {
+                    f as u64
+                } else {
+                    return None;
+                }
+            }
+        }
+        Value::String(s) => s.trim().parse::<u64>().ok()?,
+        _ => return None,
+    };
+    Some(n.min(BASH_MAX_TIMEOUT_SECS))
 }
 
 /// Styles and wraps a unified diff into `(spans, is_wrapped_continuation)` rows, optionally

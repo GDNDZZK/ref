@@ -37,13 +37,13 @@ function makeToolBlock(overrides: Partial<ToolBlock> = {}): ToolBlock {
   }
 }
 
-function mountToolBody(block: ToolBlock) {
+function mountToolBody(block: ToolBlock, locale: 'en' | 'zh-CN' = 'en') {
   const pinia = createPinia()
   setActivePinia(pinia)
   const workspace = useWorkspaceStore(pinia)
   const wrapper = mount(ToolBody, {
     props: { block },
-    global: { plugins: [pinia, createAppI18n(['en'])] },
+    global: { plugins: [pinia, createAppI18n([locale])] },
   })
   return { wrapper, workspace }
 }
@@ -333,5 +333,180 @@ describe('ToolBody peer layout', () => {
     expect(notices.notices).toEqual([])
     expect(wrapper.find('button.peer-link').exists()).toBe(false)
     wrapper.unmount()
+  })
+})
+
+describe('ToolBody grep and bash layouts', () => {
+  it('renders full grep filter chips at the top for running, 0-match, and matched calls', () => {
+    const fullInput = {
+      pattern: 'renderMath',
+      path: 'web/src',
+      glob: '*.ts',
+      literal: true,
+      ignore_case: true,
+      context: 2,
+      limit: 50,
+    }
+
+    // Running grep without output still uses grep layout and shows filters (not raw JSON).
+    const running = mountToolBody(
+      makeToolBlock({
+        name: 'grep',
+        state: 'running',
+        input: fullInput,
+        output: null,
+        meta: null,
+      }),
+    )
+    const runningFilters = running.wrapper.get('.grep-filters').text()
+    expect(runningFilters).toContain('pattern')
+    expect(runningFilters).toContain('renderMath')
+    expect(runningFilters).toContain('path')
+    expect(runningFilters).toContain('web/src')
+    expect(runningFilters).toContain('glob')
+    expect(runningFilters).toContain('*.ts')
+    expect(runningFilters).toContain('literal')
+    expect(runningFilters).toContain('ignore case')
+    expect(runningFilters).toContain('context 2')
+    expect(runningFilters).toContain('limit 50')
+    expect(running.wrapper.find('.section .label').exists()).toBe(false)
+    running.wrapper.unmount()
+
+    // 0-match grep shows filters + No matches found + 0 matches chip.
+    const empty = mountToolBody(
+      makeToolBlock({
+        name: 'grep',
+        state: 'done',
+        input: fullInput,
+        output: 'No matches found.',
+        meta: { matches: 0, files: 0 },
+      }),
+      'zh-CN',
+    )
+    const zhFilters = empty.wrapper.get('.grep-filters').text()
+    expect(zhFilters).toContain('模式')
+    expect(zhFilters).toContain('renderMath')
+    expect(zhFilters).toContain('路径')
+    expect(zhFilters).toContain('文件')
+    expect(zhFilters).toContain('纯文本')
+    expect(zhFilters).toContain('忽略大小写')
+    expect(zhFilters).toContain('上下文 2 行')
+    expect(zhFilters).toContain('上限 50')
+    expect(empty.wrapper.text()).toContain('No matches found.')
+    expect(empty.wrapper.text()).toContain('0 个文件中有 0 处匹配')
+    empty.wrapper.unmount()
+
+    // Matched grep shows filters above SourceLines.
+    const matched = mountToolBody(
+      makeToolBlock({
+        name: 'grep',
+        state: 'done',
+        input: { pattern: 'foo' },
+        output: '[a.ts#AB12]\n*1:foo()',
+        meta: { matches: 1, files: 1 },
+      }),
+    )
+    const filterEl = matched.wrapper.get('.grep-filters').element
+    const listingEl = matched.wrapper.get('.rows').element
+    expect(filterEl.compareDocumentPosition(listingEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(matched.wrapper.get('.grep-filters').text()).toContain('foo')
+    matched.wrapper.unmount()
+
+    // Grep output without filters (e.g. missing pattern) renders SourceLines safely without crashing.
+    const noFilters = mountToolBody(
+      makeToolBlock({
+        name: 'grep',
+        state: 'done',
+        input: {},
+        output: '[a.ts#AB12]\\n*1:foo()',
+        meta: { matches: 1, files: 1 },
+      }),
+    )
+    expect(noFilters.wrapper.find('.grep-filters').exists()).toBe(false)
+    expect(noFilters.wrapper.find('.rows').exists()).toBe(true)
+    noFilters.wrapper.unmount()
+
+    // Non-positive grep limit is omitted.
+    const zeroLimit = mountToolBody(
+      makeToolBlock({
+        name: 'grep',
+        state: 'done',
+        input: { pattern: 'foo', limit: 0 },
+        output: 'No matches found.',
+        meta: { matches: 0, files: 0 },
+      }),
+    )
+    expect(zeroLimit.wrapper.get('.grep-filters').text()).not.toContain('limit')
+    zeroLimit.wrapper.unmount()
+  })
+
+  it('renders bash timeout and cwd chips before completion and explicit timeout after completion', () => {
+    for (const state of ['streaming', 'awaiting_permission', 'delayed', 'running'] as const) {
+      const active = mountToolBody(
+        makeToolBlock({
+          name: 'bash',
+          state,
+          input: { command: 'pnpm test', cwd: 'web' },
+          output: null,
+          meta: null,
+        }),
+      )
+      expect(active.wrapper.get('.bash-timeout').text()).toBe('timeout 120s')
+      expect(active.wrapper.get('.bash-cwd').text()).toContain('web')
+      active.wrapper.unmount()
+    }
+
+    // Completed without explicit timeout hides the default 120s chip, but keeps cwd.
+    const doneDefault = mountToolBody(
+      makeToolBlock({
+        name: 'bash',
+        state: 'done',
+        input: { command: 'echo ok', cwd: 'crates/server' },
+        output: 'ok',
+        meta: { exit_code: 0 },
+      }),
+    )
+    expect(doneDefault.wrapper.find('.bash-timeout').exists()).toBe(false)
+    expect(doneDefault.wrapper.get('.bash-cwd').text()).toContain('crates/server')
+    doneDefault.wrapper.unmount()
+
+    // Explicit timeout=0 and timeout>0 stay visible in both active and final states.
+    const noTimeout = mountToolBody(
+      makeToolBlock({
+        name: 'bash',
+        state: 'done',
+        input: { command: 'tail -f log', timeout: 0 },
+        output: '',
+        meta: { exit_code: 0 },
+      }),
+      'zh-CN',
+    )
+    expect(noTimeout.wrapper.get('.bash-timeout').text()).toBe('无超时')
+    noTimeout.wrapper.unmount()
+
+    const explicitTimeout = mountToolBody(
+      makeToolBlock({
+        name: 'bash',
+        state: 'done',
+        input: { command: 'sleep 1', timeout: 30 },
+        output: '',
+        meta: { exit_code: 0 },
+      }),
+      'zh-CN',
+    )
+    expect(explicitTimeout.wrapper.get('.bash-timeout').text()).toBe('超时 30s')
+    explicitTimeout.wrapper.unmount()
+
+    const clampedTimeout = mountToolBody(
+      makeToolBlock({
+        name: 'bash',
+        state: 'done',
+        input: { command: 'sleep 1', timeout: '7200' },
+        output: '',
+        meta: { exit_code: 0 },
+      }),
+    )
+    expect(clampedTimeout.wrapper.get('.bash-timeout').text()).toBe('timeout 3600s')
+    clampedTimeout.wrapper.unmount()
   })
 })

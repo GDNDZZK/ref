@@ -96,6 +96,8 @@ QImage IconProvider::requestImage(const QString& id, QSize* size, const QSize& r
 	QImage image(deviceSize, QImage::Format_ARGB32_Premultiplied);
 	image.fill(Qt::transparent);
 	QPainter painter(&image);
+	painter.setRenderHint(QPainter::Antialiasing, true);
+	painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
 	// SVG has no #aarrggbb colours, so the alpha is applied when painting.
 	painter.setOpacity(request.color.alphaF());
 	renderer.render(&painter);

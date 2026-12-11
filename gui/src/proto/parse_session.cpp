@@ -226,6 +226,7 @@ SessionInfo readSessionInfo(const Fields& fields)
 	info.busySince = fields.optionalInteger("busy_since"_L1);
 	info.lastError = fields.optionalString("last_error"_L1);
 	info.pinnedAt = fields.optionalInteger("pinned_at"_L1);
+	info.closedAt = fields.optionalInteger("closed_at"_L1);
 	return info;
 }
 Part readPart(const Fields& fields)

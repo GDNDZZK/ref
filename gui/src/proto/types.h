@@ -108,7 +108,7 @@ struct SessionInfo
 	std::optional<qint64> busySince{}; // when the current run started
 	std::optional<QString> lastError{}; // the last run ended with this error
 	std::optional<qint64> pinnedAt{};   // epoch ms; nullopt when unpinned
-
+	std::optional<qint64> closedAt{};   // epoch ms; nullopt while live or pre-v5
 	bool isPinned() const { return pinnedAt.has_value(); }
 };
 
@@ -596,8 +596,25 @@ struct GroupsChangedFrame
 	QList<StashGroup> groups{};
 };
 
+struct HistoryChange
+{
+	enum class Kind
+	{
+		Upserted,
+		Deleted,
+		Pinned,
+		Reload,
+	};
+
+	Kind kind = Kind::Reload;
+	std::optional<SessionInfo> session{};
+	QString sessionId{};
+};
+
 struct HistoryChangedFrame
 {
+	std::optional<HistoryChange> change{};
+	std::optional<int> total{};
 };
 
 using ServerFrame = std::variant<ResponseFrame, EventFrame, SessionsFrame, ToastFrame, NotifyFrame, ConfigChangedFrame, GroupsChangedFrame, HistoryChangedFrame>;

@@ -151,6 +151,28 @@ QList<SessionInfo> readSessions(const Fields& fields)
 	return fields.list<SessionInfo>("sessions"_L1, readSessionInfo);
 }
 
+HistoryChange readHistoryChange(const Fields& fields)
+{
+	const QString kind = fields.string("kind"_L1);
+	if(kind == "upserted"_L1)
+	{
+		return HistoryChange{.kind = HistoryChange::Kind::Upserted, .session = readSessionInfo(fields.child("session"_L1))};
+	}
+	if(kind == "deleted"_L1)
+	{
+		return HistoryChange{.kind = HistoryChange::Kind::Deleted, .sessionId = fields.string("session_id"_L1)};
+	}
+	if(kind == "pinned"_L1)
+	{
+		return HistoryChange{.kind = HistoryChange::Kind::Pinned, .session = readSessionInfo(fields.child("session"_L1))};
+	}
+	if(kind == "reload"_L1)
+	{
+		return HistoryChange{.kind = HistoryChange::Kind::Reload};
+	}
+	failUnknown(fields.childPath("kind"_L1), u"unknown history change kind \"%1\""_s.arg(kind));
+}
+
 ServerFrame readServerFrame(const Fields& fields)
 {
 	const QString kind = fields.string("kind"_L1);
@@ -202,7 +224,20 @@ ServerFrame readServerFrame(const Fields& fields)
 	}
 	if(kind == "history_changed"_L1)
 	{
-		return HistoryChangedFrame{};
+		HistoryChangedFrame out;
+		if(const std::optional<Fields> change = fields.optionalChild("change"_L1))
+		{
+			out.change = readHistoryChange(*change);
+		}
+		if(const std::optional<qint64> totalRaw = fields.optionalInteger("total"_L1))
+		{
+			if(*totalRaw < 0)
+			{
+				fail(fields.childPath("total"_L1), u"expected a non-negative integer"_s);
+			}
+			out.total = static_cast<int>(std::min<qint64>(*totalRaw, static_cast<qint64>(std::numeric_limits<int>::max())));
+		}
+		return out;
 	}
 	failUnknown(fields.childPath("kind"_L1), u"unknown frame kind \"%1\""_s.arg(kind));
 }

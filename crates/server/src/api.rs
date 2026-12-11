@@ -4,7 +4,7 @@ use crate::hub::{Conn, Hub};
 use crate::session::{PermReply, REMINDER_PREFIX, Session, user_message};
 use crate::util::lock;
 use ref_proto::{
-    AgentInfo, CommandInfo, Message, MessageSource, ModelInfo, Part, Request, Role,
+    AgentInfo, CommandInfo, HistoryChange, Message, MessageSource, ModelInfo, Part, Request, Role,
     ServerConfigInfo, SessionInfo, SessionSnapshot,
 };
 use serde_json::{Value, json};
@@ -392,13 +392,23 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             } else {
                 let store = hub.store.clone();
                 let sid = session_id.clone();
-                let info = tokio::task::spawn_blocking(move || store.set_pinned(&sid, pinned_at))
-                    .await
-                    .map_err(|e| e.to_string())??;
+                let live_ids: Vec<String> = hub.infos().into_iter().map(|i| i.id).collect();
+                let (info, total) = tokio::task::spawn_blocking(move || {
+                    let info = store.set_pinned(&sid, pinned_at)?;
+                    let total = store.total_history_sessions(&live_ids);
+                    Ok::<_, String>((info, total))
+                })
+                .await
+                .map_err(|e| e.to_string())??;
                 let Some(info) = info else {
                     return Err(format!("Session {session_id} not found").into());
                 };
-                hub.broadcast_history_changed();
+                hub.broadcast_history_changed(
+                    Some(HistoryChange::Pinned {
+                        session: info.clone(),
+                    }),
+                    total,
+                );
                 Ok(json!({ "session": info }))
             }
         }
@@ -431,21 +441,21 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             Ok(json!({}))
         }
         Request::Delete { session_id } => {
-            let live_session = hub.session(&session_id);
-            let was_live = live_session.is_some();
-            if let Some(s) = live_session {
+            if let Some(s) = hub.session(&session_id) {
                 crate::ops::close_session(hub, &s).await;
             }
             let _guard = hub.stash_lock.lock().await;
             let store = hub.store.clone();
-            let groups_changed =
-                tokio::task::spawn_blocking(move || store.delete_session(&session_id))
-                    .await
-                    .map_err(|e| e.to_string())??;
-            if was_live {
-                // close_session announced the entry before it was deleted.
-                hub.broadcast_history_changed();
-            }
+            let sid = session_id.clone();
+            let live_ids: Vec<String> = hub.infos().into_iter().map(|i| i.id).collect();
+            let (groups_changed, total) = tokio::task::spawn_blocking(move || {
+                let groups_changed = store.delete_session(&sid)?;
+                let total = store.total_history_sessions(&live_ids);
+                Ok::<_, String>((groups_changed, total))
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            hub.broadcast_history_changed(Some(HistoryChange::Deleted { session_id }), total);
             if groups_changed {
                 let groups = crate::stash::list_groups_hydrated(hub).await?;
                 hub.broadcast_groups_changed(groups);
@@ -550,7 +560,7 @@ fn history_sort_key(
     (
         std::cmp::Reverse(s.pinned_at.is_some()),
         std::cmp::Reverse(s.pinned_at.unwrap_or(0)),
-        std::cmp::Reverse(s.updated_at),
+        std::cmp::Reverse(s.closed_at.unwrap_or(s.updated_at)),
         std::cmp::Reverse(s.id.as_str()),
     )
 }
@@ -2196,6 +2206,7 @@ mod tests {
             busy_since: None,
             last_error: None,
             pinned_at: None,
+            closed_at: None,
         };
         hub.store.save(crate::store::Persisted {
             info,
@@ -2310,6 +2321,7 @@ mod tests {
             busy_since: None,
             last_error: None,
             pinned_at: None,
+            closed_at: None,
         };
 
         let mut compacted_msgs = vec![
@@ -2496,6 +2508,7 @@ mod tests {
                     busy_since: None,
                     last_error: None,
                     pinned_at: None,
+                    closed_at: None,
                 },
                 messages: vec![Message {
                     id: "m0".into(),
@@ -2527,7 +2540,7 @@ mod tests {
             conn.out
                 .drain()
                 .iter()
-                .filter(|f| matches!(f, ref_proto::ServerFrame::HistoryChanged))
+                .filter(|f| matches!(f, ref_proto::ServerFrame::HistoryChanged { .. }))
                 .count()
         };
 
@@ -2568,6 +2581,170 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn history_changed_broadcasts_exact_change_total_and_closed_at_lifecycle() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!(
+                "ref-api-history-delta-{}",
+                crate::util::random_hex(8)
+            ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut opts = crate::HubOptions::new(dir.clone());
+        opts.home = None;
+        let hub = Hub::new(opts);
+
+        let mk_persisted = |id: &str, updated_at: i64| crate::store::Persisted {
+            info: SessionInfo {
+                id: id.into(),
+                name: id.into(),
+                title: String::new(),
+                agent: "build".into(),
+                model: Default::default(),
+                cwd: "/tmp".into(),
+                created_at: 1,
+                updated_at,
+                status: ref_proto::SessionStatus::Idle,
+                attached: 0,
+                live: false,
+                parent: None,
+                must_report: false,
+                context: Default::default(),
+                todos: Vec::new(),
+                busy_since: None,
+                last_error: None,
+                pinned_at: None,
+                closed_at: Some(updated_at),
+            },
+            messages: vec![Message {
+                id: "m0".into(),
+                role: Role::User,
+                time: 1,
+                time_end: None,
+                source: MessageSource::Human,
+                parts: vec![Part::Text {
+                    text: "hello".into(),
+                    time: 1,
+                }],
+                model: None,
+                agent: None,
+                usage: None,
+                error: None,
+            }],
+            reported: false,
+            context_notice: false,
+            model_explicit: false,
+            window_start_seq: 0,
+            force_persist: false,
+        };
+        hub.store.save(mk_persisted("ses_h1", 100));
+        hub.store.save(mk_persisted("ses_h2", 200));
+        hub.store.flush().unwrap();
+
+        let conn = hub.add_conn();
+        conn.lock().hello = true;
+        let take_history_frames = || -> Vec<(Option<HistoryChange>, Option<usize>)> {
+            conn.out
+                .drain()
+                .into_iter()
+                .filter_map(|f| match f {
+                    ref_proto::ServerFrame::HistoryChanged { change, total } => {
+                        Some((change, total))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Attaching clears closed_at without mutating updated_at and persists it.
+        handle(
+            &hub,
+            &conn,
+            Request::Attach {
+                session_id: "ses_h1".into(),
+                foreground: true,
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+        let live_h1 = hub.session("ses_h1").unwrap();
+        assert_eq!(live_h1.info().closed_at, None);
+        assert_eq!(live_h1.info().updated_at, 100);
+        hub.store.flush().unwrap();
+        assert_eq!(hub.store.load("ses_h1").unwrap().info.closed_at, None);
+        let _ = conn.out.drain();
+
+        // Closing sets closed_at without mutating updated_at and broadcasts Upserted + total=2.
+        handle(
+            &hub,
+            &conn,
+            Request::Close {
+                session_id: "ses_h1".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let frames = take_history_frames();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].1, Some(2));
+        match &frames[0].0 {
+            Some(HistoryChange::Upserted { session }) => {
+                assert_eq!(session.id, "ses_h1");
+                assert_eq!(session.updated_at, 100);
+                assert!(session.closed_at.is_some());
+            }
+            other => panic!("expected Upserted, got {other:?}"),
+        }
+        assert_eq!(hub.store.load("ses_h1").unwrap().info.updated_at, 100);
+        assert!(hub.store.load("ses_h1").unwrap().info.closed_at.is_some());
+
+        // Pinning a history session broadcasts Pinned + total=2.
+        handle(
+            &hub,
+            &conn,
+            Request::SetPinned {
+                session_id: "ses_h2".into(),
+                pinned: true,
+            },
+        )
+        .await
+        .unwrap();
+        let frames = take_history_frames();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].1, Some(2));
+        match &frames[0].0 {
+            Some(HistoryChange::Pinned { session }) => {
+                assert_eq!(session.id, "ses_h2");
+                assert!(session.pinned_at.is_some());
+            }
+            other => panic!("expected Pinned, got {other:?}"),
+        }
+
+        // Deleting a history-only session broadcasts Deleted + total=1.
+        handle(
+            &hub,
+            &conn,
+            Request::Delete {
+                session_id: "ses_h2".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let frames = take_history_frames();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].1, Some(1));
+        assert_eq!(
+            frames[0].0,
+            Some(HistoryChange::Deleted {
+                session_id: "ses_h2".into(),
+            })
+        );
+
+        let _ = hub.store.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn merge_history_page_matches_full_sort_across_all_offsets() {
         let info = |id: &str, updated_at: i64, pinned_at: Option<i64>, live: bool| SessionInfo {
@@ -2589,6 +2766,7 @@ mod tests {
             busy_since: None,
             last_error: None,
             pinned_at,
+            closed_at: None,
         };
         let mut live_items = vec![
             info("l_pin", 10, Some(900), true),

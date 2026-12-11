@@ -16,7 +16,7 @@ Image {
 
 	width: size
 	height: size
-	// Scaled by UiScale.factor so the SVG renders at exact zoomed physical resolution.
+	// Qt multiplies sourceSize by effectiveDevicePixelRatio() for image:// URLs, so scale by UiScale.factor only.
 	sourceSize: Qt.size(Math.max(1, Math.round(size * UiScale.factor)), Math.max(1, Math.round(size * UiScale.factor)))
 	source: name === "" ? "" : "image://icons/" + name + "-" + size + "?color=" + colorHex
 	fillMode: Image.Stretch

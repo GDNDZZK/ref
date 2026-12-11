@@ -33,6 +33,8 @@ qt_add_qml_module(ref-gui
 		notification_center_type.h
 		question_prompt_type.h
 		qml_types.h
+		shimmer_text_item.cpp
+		shimmer_text_item.h
 		system_fonts.h
 		text_edit_support.h
 		tool_info.h

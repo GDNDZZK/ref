@@ -21,6 +21,26 @@ Q_LOGGING_CATEGORY(lcDirectory, "refgui.workspace.directory")
 // Session changes come in bursts (a turn ends, the title changes); fetch the history once.
 constexpr auto HistoryDelay = 1000ms;
 constexpr auto HistorySearchDelay = 150ms;
+constexpr auto CloseHistoryFallbackDelay = 150ms;
+
+bool historySessionBefore(const proto::SessionInfo& a, const proto::SessionInfo& b)
+{
+	if(a.isPinned() != b.isPinned())
+	{
+		return a.isPinned();
+	}
+	if(a.isPinned() && b.isPinned() && a.pinnedAt != b.pinnedAt)
+	{
+		return a.pinnedAt.value_or(0) > b.pinnedAt.value_or(0);
+	}
+	const qint64 timeA = a.closedAt.value_or(0) > 0 ? *a.closedAt : a.updatedAt;
+	const qint64 timeB = b.closedAt.value_or(0) > 0 ? *b.closedAt : b.updatedAt;
+	if(timeA != timeB)
+	{
+		return timeA > timeB;
+	}
+	return a.id > b.id;
+}
 
 QString creatorWireValue(SessionListModel::CreatorFilter filter, const QString& creatorId)
 {
@@ -51,9 +71,26 @@ SessionDirectory::SessionDirectory(Connection& connection, QObject* parent)
 	m_historySearchTimer.setSingleShot(true);
 	m_historySearchTimer.setInterval(HistorySearchDelay);
 	connect(&m_historySearchTimer, &QTimer::timeout, this, &SessionDirectory::loadHistory);
+	m_closeFallbackTimer.setSingleShot(true);
+	m_closeFallbackTimer.setInterval(CloseHistoryFallbackDelay);
+	connect(&m_closeFallbackTimer, &QTimer::timeout, this, [this] {
+		m_awaitingCloseHistoryIds.clear();
+		if(m_historyAtTop)
+		{
+			refreshHistory(true);
+		}
+		else
+		{
+			m_historyStaleTop = true;
+			loadUnfilteredHistory();
+		}
+	});
 	// Through the Connection, like the window's other handlers, so they run in the order they were connected.
 	connect(&connection, &Connection::connected, this, [this] {
 		loadLive();
+		m_closeFallbackTimer.stop();
+		m_pendingClosedHistoryIds.clear();
+		m_awaitingCloseHistoryIds.clear();
 		loadHistory();
 		loadUnfilteredHistory();
 		if(m_watchAll)
@@ -93,6 +130,7 @@ void SessionDirectory::setHistoryFilter(const QString& cwd, SessionListModel::Cr
 	m_historyLoading = false;
 	m_loadedHistoryPages.clear();
 	m_loadingHistoryPages.clear();
+	m_historyStaleTop = false;
 	if(refreshNow)
 	{
 		m_historySearchTimer.stop();
@@ -114,7 +152,42 @@ void SessionDirectory::setHistoryQuery(const QString& query)
 	m_historyLoading = false;
 	m_loadedHistoryPages.clear();
 	m_loadingHistoryPages.clear();
+	m_historyStaleTop = false;
 	m_historySearchTimer.start();
+}
+
+void SessionDirectory::setHistoryAtTop(bool atTop)
+{
+	if(atTop == m_historyAtTop)
+	{
+		return;
+	}
+	m_historyAtTop = atTop;
+	if(m_historyAtTop && m_historyStaleTop)
+	{
+		m_historyStaleTop = false;
+		refreshHistoryPage0();
+	}
+}
+
+void SessionDirectory::refreshHistoryPage0()
+{
+	m_historyTimer.stop();
+	m_historySearchTimer.stop();
+	loadHistory();
+}
+
+void SessionDirectory::markHistoryTopStale()
+{
+	if(m_historyAtTop)
+	{
+		m_historyStaleTop = false;
+		refreshHistoryPage0();
+	}
+	else
+	{
+		m_historyStaleTop = true;
+	}
 }
 
 void SessionDirectory::refreshHistory(bool immediate)
@@ -196,6 +269,10 @@ void SessionDirectory::reset()
 {
 	m_historyTimer.stop();
 	m_historySearchTimer.stop();
+	m_closeFallbackTimer.stop();
+	m_pendingClosedHistoryIds.clear();
+	m_awaitingCloseHistoryIds.clear();
+	m_historyStaleTop = false;
 	++m_historyRequest;
 	++m_historyEpoch;
 	m_historyLoading = false;
@@ -263,7 +340,6 @@ QCoro::Task<SessionDirectory::Result<proto::SessionInfo>> SessionDirectory::setP
 		else
 		{
 			updatePersisted(*updated);
-			refreshHistory(true);
 		}
 	}
 	co_return updated;
@@ -580,16 +656,31 @@ void SessionDirectory::rebuildKnownSessions()
 	}
 }
 
-void SessionDirectory::applyHistory()
+void SessionDirectory::applyHistory(bool syncPaged)
 {
 	QSet<QString> liveIds;
 	liveIds.reserve(m_liveSessions.size());
+	for(const proto::SessionInfo& liveInfo : std::as_const(m_liveSessions))
+	{
+		liveIds.insert(liveInfo.id);
+	}
+	if(syncPaged && m_history.isPaged())
 	{
 		const QScopedValueRollback refreshGuard(m_inHistoryRefresh, true);
 		for(const proto::SessionInfo& liveInfo : std::as_const(m_liveSessions))
 		{
-			liveIds.insert(liveInfo.id);
-			m_history.removePagedSession(liveInfo.id);
+			if(m_pendingClosedHistoryIds.contains(liveInfo.id))
+			{
+				continue;
+			}
+			if(m_historyAtTop)
+			{
+				m_history.removePagedSession(liveInfo.id);
+			}
+			else if(m_history.indexOf(liveInfo.id) >= 0)
+			{
+				markHistoryTopStale();
+			}
 		}
 	}
 	rebuildKnownSessions();
@@ -609,43 +700,299 @@ void SessionDirectory::applyHistory()
 	emit historyUpdated();
 }
 
+void SessionDirectory::upsertPersistedSorted(proto::SessionInfo info)
+{
+	info.live = false;
+	m_persisted.removeIf([&info](const proto::SessionInfo& item) { return item.id == info.id; });
+	const auto pos = std::ranges::lower_bound(m_persisted, info, historySessionBefore);
+	m_persisted.insert(pos, std::move(info));
+	if(m_persisted.size() > HistoryLimit)
+	{
+		m_persisted.resize(HistoryLimit);
+	}
+}
+
+void SessionDirectory::removePersistedById(const QString& sessionId)
+{
+	m_persisted.removeIf([&sessionId](const proto::SessionInfo& item) { return item.id == sessionId; });
+}
+
 void SessionDirectory::updatePersisted(const proto::SessionInfo& info)
 {
 	proto::SessionInfo stored = info;
 	stored.live = false;
-	for(proto::SessionInfo& item : m_persisted)
+	++m_unfilteredHistoryRequest;
+	upsertPersistedSorted(stored);
+	if(m_history.isPaged())
 	{
-		if(item.id == stored.id)
+		if(m_historyAtTop)
 		{
-			item = stored;
-			break;
+			const bool matches = !hasSidebarFilter() || m_history.matchesSession(stored);
+			const bool inLoaded = m_history.indexOf(stored.id) >= 0;
+			if(matches)
+			{
+				const QScopedValueRollback refreshGuard(m_inHistoryRefresh, true);
+				m_history.upsertPagedSession(stored, std::nullopt);
+				if(m_history.isPageCached(0))
+				{
+					m_loadedHistoryPages.insert(0);
+				}
+				if(hasSidebarFilter() && !inLoaded && m_history.count() > HistoryPageSize)
+				{
+					markHistoryTopStale();
+				}
+			}
+			else if(inLoaded)
+			{
+				const QScopedValueRollback refreshGuard(m_inHistoryRefresh, true);
+				m_history.removePagedSession(stored.id);
+				if(m_history.count() == 0)
+				{
+					m_loadedHistoryPages.insert(0);
+				}
+			}
+		}
+		else
+		{
+			markHistoryTopStale();
 		}
 	}
-	m_history.updatePagedSession(stored);
-	applyHistory();
+	applyHistory(false);
+}
+
+void SessionDirectory::handleHistoryChanged(const proto::HistoryChangedFrame& frame)
+{
+	emit historyInvalidated();
+
+	if(!frame.change.has_value())
+	{
+		m_closeFallbackTimer.stop();
+		m_awaitingCloseHistoryIds.clear();
+		m_historyStaleTop = false;
+		refreshHistory(true);
+		return;
+	}
+
+	const proto::HistoryChange& change = *frame.change;
+	using Kind = proto::HistoryChange::Kind;
+	if(change.kind == Kind::Reload
+	   || ((change.kind == Kind::Upserted || change.kind == Kind::Pinned) && !change.session.has_value())
+	   || (change.kind == Kind::Deleted && change.sessionId.isEmpty()))
+	{
+		m_closeFallbackTimer.stop();
+		m_awaitingCloseHistoryIds.clear();
+		m_historyStaleTop = false;
+		refreshHistory(true);
+		return;
+	}
+
+	++m_unfilteredHistoryRequest;
+
+	if(change.kind == Kind::Deleted)
+	{
+		if(m_awaitingCloseHistoryIds.remove(change.sessionId) && m_awaitingCloseHistoryIds.isEmpty())
+		{
+			m_closeFallbackTimer.stop();
+		}
+		std::optional<proto::SessionInfo> prevPersisted;
+		for(const proto::SessionInfo& item : std::as_const(m_persisted))
+		{
+			if(item.id == change.sessionId)
+			{
+				prevPersisted = item;
+				break;
+			}
+		}
+		removePersistedById(change.sessionId);
+		if(m_live.contains(change.sessionId))
+		{
+			m_pendingClosedHistoryIds.insert(change.sessionId);
+		}
+		if(m_history.isPaged())
+		{
+			if(!hasSidebarFilter())
+			{
+				if(m_historyAtTop)
+				{
+					const QScopedValueRollback refreshGuard(m_inHistoryRefresh, true);
+					m_history.removePagedSession(change.sessionId, frame.total);
+					if(m_history.count() == 0)
+					{
+						m_loadedHistoryPages.insert(0);
+					}
+				}
+				else
+				{
+					if(frame.total.has_value())
+					{
+						const QScopedValueRollback refreshGuard(m_inHistoryRefresh, true);
+						m_history.setPagedTotal(*frame.total);
+					}
+					markHistoryTopStale();
+				}
+			}
+			else
+			{
+				if(m_historyAtTop)
+				{
+					const QScopedValueRollback refreshGuard(m_inHistoryRefresh, true);
+					const bool removed = m_history.removePagedSession(change.sessionId);
+					if(!removed && prevPersisted.has_value() && m_history.matchesSession(*prevPersisted) && m_history.count() > 0)
+					{
+						m_history.setPagedTotal(m_history.count() - 1);
+					}
+					else if(!removed && !prevPersisted.has_value())
+					{
+						markHistoryTopStale();
+					}
+					if(m_history.count() == 0)
+					{
+						m_loadedHistoryPages.insert(0);
+					}
+				}
+				else
+				{
+					markHistoryTopStale();
+				}
+			}
+		}
+		applyHistory(false);
+		return;
+	}
+
+	proto::SessionInfo stored = *change.session;
+	stored.live = false;
+	if(change.kind == Kind::Upserted)
+	{
+		if(m_awaitingCloseHistoryIds.remove(stored.id) && m_awaitingCloseHistoryIds.isEmpty())
+		{
+			m_closeFallbackTimer.stop();
+		}
+		if(m_live.contains(stored.id))
+		{
+			m_pendingClosedHistoryIds.insert(stored.id);
+		}
+	}
+	upsertPersistedSorted(stored);
+	if(m_history.isPaged())
+	{
+		if(!hasSidebarFilter())
+		{
+			if(m_historyAtTop)
+			{
+				const QScopedValueRollback refreshGuard(m_inHistoryRefresh, true);
+				m_history.upsertPagedSession(stored, frame.total);
+				if(m_history.isPageCached(0))
+				{
+					m_loadedHistoryPages.insert(0);
+				}
+			}
+			else
+			{
+				if(frame.total.has_value())
+				{
+					const QScopedValueRollback refreshGuard(m_inHistoryRefresh, true);
+					m_history.setPagedTotal(*frame.total);
+				}
+				markHistoryTopStale();
+			}
+		}
+		else
+		{
+			if(m_historyAtTop)
+			{
+				const bool matches = m_history.matchesSession(stored);
+				const bool inLoaded = m_history.indexOf(stored.id) >= 0;
+				if(matches)
+				{
+					const QScopedValueRollback refreshGuard(m_inHistoryRefresh, true);
+					m_history.upsertPagedSession(stored, std::nullopt);
+					if(m_history.isPageCached(0))
+					{
+						m_loadedHistoryPages.insert(0);
+					}
+					if(!inLoaded && m_history.count() > HistoryPageSize)
+					{
+						markHistoryTopStale();
+					}
+				}
+				else if(inLoaded)
+				{
+					const QScopedValueRollback refreshGuard(m_inHistoryRefresh, true);
+					m_history.removePagedSession(stored.id);
+					if(m_history.count() == 0)
+					{
+						m_loadedHistoryPages.insert(0);
+					}
+				}
+			}
+			else
+			{
+				markHistoryTopStale();
+			}
+		}
+	}
+	applyHistory(false);
 }
 
 void SessionDirectory::onFrame(const proto::ServerFrame& frame)
 {
 	if(const auto* sessions = std::get_if<proto::SessionsFrame>(&frame))
 	{
-		const auto isGone = [sessions](const proto::SessionInfo& live) {
-			const auto hasSameId = [&live](const proto::SessionInfo& info) {
-				return info.id == live.id;
-			};
-			return !std::ranges::any_of(sessions->sessions, hasSameId);
-		};
-		// Immediate for servers that send no history_changed on close; with newer ones the extra
-		// request's older response is dropped by the request counter.
-		const bool sessionClosed = std::ranges::any_of(m_liveSessions, isGone);
+		QSet<QString> oldLiveIds;
+		oldLiveIds.reserve(m_liveSessions.size());
+		for(const proto::SessionInfo& live : std::as_const(m_liveSessions))
+		{
+			oldLiveIds.insert(live.id);
+		}
+		QSet<QString> newLiveIds;
+		newLiveIds.reserve(sessions->sessions.size());
+		bool sessionAdded = false;
+		for(const proto::SessionInfo& info : sessions->sessions)
+		{
+			newLiveIds.insert(info.id);
+			m_pendingClosedHistoryIds.remove(info.id);
+			m_awaitingCloseHistoryIds.remove(info.id);
+			if(!oldLiveIds.contains(info.id))
+			{
+				sessionAdded = true;
+			}
+		}
+		bool sessionClosed = false;
+		bool unnotifiedClose = false;
+		for(const QString& oldId : std::as_const(oldLiveIds))
+		{
+			if(!newLiveIds.contains(oldId))
+			{
+				sessionClosed = true;
+				if(!m_pendingClosedHistoryIds.remove(oldId))
+				{
+					m_awaitingCloseHistoryIds.insert(oldId);
+					unnotifiedClose = true;
+				}
+			}
+		}
 		setLive(sessions->sessions);
-		refreshHistory(sessionClosed);
+		if(unnotifiedClose)
+		{
+			m_closeFallbackTimer.start();
+		}
+		else
+		{
+			if(m_awaitingCloseHistoryIds.isEmpty())
+			{
+				m_closeFallbackTimer.stop();
+			}
+			if(!sessionClosed && !sessionAdded)
+			{
+				refreshHistory(false);
+			}
+		}
 		return;
 	}
-	if(std::holds_alternative<proto::HistoryChangedFrame>(frame))
+	if(const auto* historyChanged = std::get_if<proto::HistoryChangedFrame>(&frame))
 	{
-		emit historyInvalidated();
-		refreshHistory(true);
+		handleHistoryChanged(*historyChanged);
 	}
 }
 

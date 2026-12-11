@@ -52,6 +52,9 @@ public:
 	// Sets the history search keyword. Filters SessionListModel immediately and debounces backend re-query.
 	void setHistoryQuery(const QString& query);
 	QString sessionLabel(const QString& sessionId) const { return m_history.displayName(sessionId); }
+	void setHistoryAtTop(bool atTop);
+	bool isHistoryAtTop() const { return m_historyAtTop; }
+	bool isHistoryStaleTop() const { return m_historyStaleTop; }
 	// Asks the backend again. Immediate when `immediate`, otherwise coalesced after burst changes.
 	void refreshHistory(bool immediate = false);
 	bool historyLoaded() const { return m_historyLoaded; }
@@ -114,11 +117,16 @@ private:
 	QCoro::Task<> loadHistory();
 	QCoro::Task<> loadHistoryPage(int page);
 	QCoro::Task<> loadUnfilteredHistory();
+	void refreshHistoryPage0();
+	void markHistoryTopStale();
 	bool hasSidebarFilter() const;
 	void setLive(QList<proto::SessionInfo> sessions);
 	void updatePersisted(const proto::SessionInfo& info);
+	void upsertPersistedSorted(proto::SessionInfo info);
+	void removePersistedById(const QString& sessionId);
 	void rebuildKnownSessions();
-	void applyHistory();
+	void applyHistory(bool syncPaged = true);
+	void handleHistoryChanged(const proto::HistoryChangedFrame& frame);
 	void onFrame(const proto::ServerFrame& frame);
 
 	client::Backend& m_backend;
@@ -130,6 +138,7 @@ private:
 	QHash<QString, proto::SessionInfo> m_knownSessions;
 	QTimer m_historyTimer;
 	QTimer m_historySearchTimer;
+	QTimer m_closeFallbackTimer;
 	QString m_historyCwd;
 	QString m_historyCreator;
 	QString m_historyQuery;
@@ -139,11 +148,15 @@ private:
 	int m_unfilteredHistoryRequest = 0;
 	QSet<int> m_loadedHistoryPages;
 	QHash<int, int> m_loadingHistoryPages;
+	QSet<QString> m_pendingClosedHistoryIds;
+	QSet<QString> m_awaitingCloseHistoryIds;
 	bool m_historyLoaded = false;
 	bool m_historyLoading = false;
 	bool m_inHistoryRefresh = false;
 	bool m_watchAll = false;
 	bool m_inLiveUpdate = false;
+	bool m_historyAtTop = true;
+	bool m_historyStaleTop = false;
 };
 
 } // namespace refgui::workspace

@@ -319,6 +319,7 @@ Rectangle {
 				y: (parent.height - height) / 2
 				width: sidebar.lockupWidth
 				height: sidebar.lockupHeight
+				// Qt multiplies sourceSize by effectiveDevicePixelRatio() for .svg URLs, so scale by UiScale.factor only.
 				sourceSize: Qt.size(Math.max(1, Math.round(width * UiScale.factor)), Math.max(1, Math.round(height * UiScale.factor)))
 				source: "qrc:/app/ref-lockup-small-" + (Theme.dark ? ThemeName.dark : ThemeName.light) + ".svg"
 				smooth: UiScale.factor !== 1
@@ -1087,6 +1088,9 @@ Rectangle {
 					clip: true
 					boundsBehavior: Flickable.StopAtBounds
 					delegate: HistoryRow {}
+					readonly property bool atTop: count === 0 || contentY <= originY + Theme.sidebarHistoryRowHeight
+					onAtTopChanged: Workspace.setHistoryAtTop(atTop)
+					Component.onCompleted: Workspace.setHistoryAtTop(atTop)
 
 					ScrollBar.vertical: ThemedScrollBar {
 						objectName: "historyScrollBar"

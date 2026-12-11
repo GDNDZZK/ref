@@ -94,6 +94,10 @@ private slots:
 	void pagedSparseStorageAndLruEviction();
 	void refreshPagedAvoidsCollapseAndPreservesLaterPages();
 	void directoryPagedMemoryRemainsBoundedAcrossManyPages();
+	void sortsHistoryByClosedAtWithUpdatedAtFallbackAndIdDescTieBreak();
+	void incrementalHistoryChangedUpdatesAtTopWithoutExtraRpcOrClearingLaterPages();
+	void nonTopHistoryChangedPreservesVisibleRowsAndRefreshesPage0OnReturnToTop();
+	void sessionsFrameResumeAndCloseCoordinateWithoutDuplicateHistoryRpc();
 };
 
 void TstSessionList::sortsLiveByCreationAndHistoryByUpdate()
@@ -573,12 +577,12 @@ void TstSessionList::directoryHistoryDebounceIsNotPostponedByLaterFrames()
 	QTRY_VERIFY(historyRequests > 0);
 	const qsizetype requestsBefore = historyRequests;
 
-	// A session joining restarts nothing: later frames join the first change's debounce.
-	const QJsonArray bothLive{infoJson(u"s1"_s, 1, true), infoJson(u"s2"_s, 2, true)};
-	const QJsonObject joined{{u"kind"_s, u"sessions"_s}, {u"sessions"_s, bothLive}};
-	fake.send(joined);
+	// Status-only updates restart nothing: later frames join the first change's debounce.
+	const QJsonObject runningFrame{{u"kind"_s, u"sessions"_s}, {u"sessions"_s, QJsonArray{sessionInfoJson(u"s1"_s, {.title = u"T s1"_s, .createdAt = 1, .state = u"running"_s, .live = true})}}};
+	const QJsonObject idleFrame{{u"kind"_s, u"sessions"_s}, {u"sessions"_s, QJsonArray{infoJson(u"s1"_s, 1, true)}}};
+	fake.send(runningFrame);
 	QTest::qWait(DebounceWaitMs);
-	fake.send(joined);
+	fake.send(idleFrame);
 	QTRY_VERIFY_WITH_TIMEOUT(historyRequests > requestsBefore, OneDebounceMs);
 }
 
@@ -1167,6 +1171,306 @@ void TstSessionList::directoryPagedMemoryRemainsBoundedAcrossManyPages()
 	QCOMPARE(directory.history().cachedPageCount(), SessionListModel::DefaultMaxCachedPages);
 	QCOMPARE(directory.loadedHistoryPageCount(), SessionListModel::DefaultMaxCachedPages);
 	QVERIFY(directory.knownSessionCount() <= MaxKnownBound);
+}
+
+void TstSessionList::sortsHistoryByClosedAtWithUpdatedAtFallbackAndIdDescTieBreak()
+{
+	SessionListModel history;
+	proto::SessionInfo closedLater = stored(u"ses_a"_s, 1, 100);
+	closedLater.closedAt = 500;
+	proto::SessionInfo updatedHigherButClosedEarlier = stored(u"ses_b"_s, 2, 900);
+	updatedHigherButClosedEarlier.closedAt = 400;
+	proto::SessionInfo noClosedAt = stored(u"ses_c"_s, 3, 450); // falls back to updatedAt = 450
+	proto::SessionInfo tieLowId = stored(u"ses_d"_s, 4, 300);
+	tieLowId.closedAt = 350;
+	proto::SessionInfo tieHighId = stored(u"ses_e"_s, 5, 300);
+	tieHighId.closedAt = 350;
+	proto::SessionInfo pinnedOld = stored(u"ses_p"_s, 6, 10);
+	pinnedOld.closedAt = 10;
+	pinnedOld.pinnedAt = 1000;
+
+	history.setSessions({tieLowId, updatedHigherButClosedEarlier, noClosedAt, closedLater, pinnedOld, tieHighId});
+	QCOMPARE(ids(history), (QStringList{u"ses_p"_s, u"ses_a"_s, u"ses_c"_s, u"ses_b"_s, u"ses_e"_s, u"ses_d"_s}));
+}
+
+void TstSessionList::incrementalHistoryChangedUpdatesAtTopWithoutExtraRpcOrClearingLaterPages()
+{
+	FakeBackend fake;
+	QList<QJsonObject> historyRequests;
+	QJsonArray allHistory;
+	for(int i = 0; i < 100; ++i)
+	{
+		allHistory.append(sessionInfoJson(u"item_%1"_s.arg(i, 3, 10, u'0'), {.title = u"Item %1"_s.arg(i), .cwd = u"/work/main"_s, .createdAt = 1000 - i, .live = false, .closedAt = 2000 - i}));
+	}
+	fake.onRequest = [&](const QJsonObject& request) {
+		const QString op = request.value(u"op"_s).toString();
+		if(op == u"list_sessions"_s)
+		{
+			fake.respond(request, {{u"sessions"_s, QJsonArray()}});
+		}
+		else if(op == u"list_history"_s)
+		{
+			historyRequests.append(request);
+			const int offset = request.value(u"offset"_s).toInt(0);
+			const int limit = request.value(u"limit"_s).toInt(SessionDirectory::HistoryPageSize);
+			const QString query = request.value(u"query"_s).toString();
+			QJsonArray slice;
+			int total = 0;
+			for(const QJsonValue& v : allHistory)
+			{
+				const QJsonObject obj = v.toObject();
+				if(!query.isEmpty() && !obj.value(u"title"_s).toString().contains(query, Qt::CaseInsensitive))
+				{
+					continue;
+				}
+				if(total >= offset && slice.size() < limit)
+				{
+					slice.append(obj);
+				}
+				++total;
+			}
+			fake.respond(request, {{u"sessions"_s, slice}, {u"total"_s, total}});
+		}
+	};
+
+	workspace::Connection connection(Backend::Source(Backend::Mode::Remote{{fake.url(), u"token"_s}}), u"/work/main"_s);
+	Backend& backend = connection.backend();
+	SessionDirectory directory(connection);
+	backend.start();
+
+	QTRY_COMPARE(directory.history().count(), 100);
+	// Load page 1 as well so both page 0 and page 1 are cached.
+	QVERIFY(!directory.history().index(55).data(SessionListModel::IsLoadedRole).toBool());
+	QTRY_VERIFY(directory.history().index(55).data(SessionListModel::IsLoadedRole).toBool());
+	QCOMPARE(directory.history().cachedPageCount(), 2);
+	QCOMPARE(directory.history().index(55).data(SessionListModel::SessionIdRole).toString(), u"item_055"_s);
+
+	const qsizetype requestsBeforeIncremental = historyRequests.size();
+	QSignalSpy historyResetSpy(&directory.history(), &QAbstractItemModel::modelReset);
+	QSignalSpy invalidatedSpy(&directory.history(), &SessionListModel::pageInvalidated);
+	QSignalSpy invalidationSignalSpy(&directory, &SessionDirectory::historyInvalidated);
+
+	// 1. Upserted inserts a new top session: shifts page 0 & page 1 smoothly without clearing page 1 or issuing RPCs.
+	const QJsonObject newTop = sessionInfoJson(u"item_new"_s, {.title = u"Freshly closed"_s, .cwd = u"/work/main"_s, .createdAt = 500, .live = false, .closedAt = 5000});
+	fake.send({{u"kind"_s, u"history_changed"_s},
+	           {u"change"_s, QJsonObject{{u"kind"_s, u"upserted"_s}, {u"session"_s, newTop}}},
+	           {u"total"_s, 101}});
+	QTRY_COMPARE(directory.history().count(), 101);
+	QCOMPARE(invalidationSignalSpy.count(), 1);
+	QCOMPARE(directory.history().index(0).data(SessionListModel::SessionIdRole).toString(), u"item_new"_s);
+	QCOMPARE(directory.history().index(1).data(SessionListModel::SessionIdRole).toString(), u"item_000"_s);
+	QVERIFY(directory.history().index(55).data(SessionListModel::IsLoadedRole).toBool());
+	QCOMPARE(directory.history().index(55).data(SessionListModel::SessionIdRole).toString(), u"item_054"_s);
+	QCOMPARE(directory.history().cachedPageCount(), 2);
+	QCOMPARE(invalidatedSpy.count(), 0);
+	QCOMPARE(historyResetSpy.count(), 0);
+	QVERIFY(directory.choices().contains(u"item_new"_s));
+
+	// 2. Pinned moves an existing cached session from row 10 to row 0 without changing total.
+	const QJsonObject pinnedRow = sessionInfoJson(u"item_009"_s, {.title = u"Item 9"_s, .cwd = u"/work/main"_s, .createdAt = 991, .live = false, .pinnedAt = 9000, .closedAt = 1991});
+	fake.send({{u"kind"_s, u"history_changed"_s},
+	           {u"change"_s, QJsonObject{{u"kind"_s, u"pinned"_s}, {u"session"_s, pinnedRow}}},
+	           {u"total"_s, 101}});
+	QTRY_COMPARE(directory.history().index(0).data(SessionListModel::SessionIdRole).toString(), u"item_009"_s);
+	QCOMPARE(directory.history().count(), 101);
+	QVERIFY(directory.history().isPinnedAt(0));
+	QCOMPARE(directory.history().index(1).data(SessionListModel::SessionIdRole).toString(), u"item_new"_s);
+	QCOMPARE(directory.history().cachedPageCount(), 2);
+
+	// 3. Deleted removes a cached row cleanly and applies authoritative total = 100 (fitting in 2 cached pages).
+	fake.send({{u"kind"_s, u"history_changed"_s},
+	           {u"change"_s, QJsonObject{{u"kind"_s, u"deleted"_s}, {u"session_id"_s, u"item_009"_s}}},
+	           {u"total"_s, 100}});
+	QTRY_COMPARE(directory.history().count(), 100);
+	QCOMPARE(directory.history().indexOf(u"item_009"_s), -1);
+	QVERIFY(!directory.choices().contains(u"item_009"_s));
+	QCOMPARE(directory.history().index(0).data(SessionListModel::SessionIdRole).toString(), u"item_new"_s);
+
+	// Wait slightly to verify 0 extra list_history RPCs were sent across all 3 incremental frames.
+	QTest::qWait(50);
+	QCOMPARE(historyRequests.size(), requestsBeforeIncremental);
+
+	// 4. Filtered mode at top: ignores non-matching, inserts matching without leaking unfiltered total.
+	directory.setHistoryQuery(u"Freshly"_s);
+	QTRY_COMPARE(historyRequests.size(), requestsBeforeIncremental + 1);
+	QTRY_COMPARE(directory.history().count(), 0);
+	const qsizetype requestsAfterFilter = historyRequests.size();
+
+	const QJsonObject nonMatching = sessionInfoJson(u"item_other"_s, {.title = u"Unrelated"_s, .cwd = u"/work/main"_s, .createdAt = 600, .live = false, .closedAt = 6000});
+	fake.send({{u"kind"_s, u"history_changed"_s},
+	           {u"change"_s, QJsonObject{{u"kind"_s, u"upserted"_s}, {u"session"_s, nonMatching}}},
+	           {u"total"_s, 101}});
+	QTest::qWait(30);
+	QCOMPARE(directory.history().count(), 0);
+
+	fake.send({{u"kind"_s, u"history_changed"_s},
+	           {u"change"_s, QJsonObject{{u"kind"_s, u"upserted"_s}, {u"session"_s, newTop}}},
+	           {u"total"_s, 102}});
+	QTRY_COMPARE(directory.history().count(), 1);
+	QCOMPARE(directory.history().index(0).data(SessionListModel::SessionIdRole).toString(), u"item_new"_s);
+
+	fake.send({{u"kind"_s, u"history_changed"_s},
+	           {u"change"_s, QJsonObject{{u"kind"_s, u"deleted"_s}, {u"session_id"_s, u"item_new"_s}}},
+	           {u"total"_s, 101}});
+	QTRY_COMPARE(directory.history().count(), 0);
+	QTest::qWait(30);
+	QCOMPARE(historyRequests.size(), requestsAfterFilter);
+}
+
+void TstSessionList::nonTopHistoryChangedPreservesVisibleRowsAndRefreshesPage0OnReturnToTop()
+{
+	FakeBackend fake;
+	QList<QJsonObject> historyRequests;
+	QList<QJsonObject> allHistory;
+	for(int i = 0; i < 120; ++i)
+	{
+		allHistory.append(sessionInfoJson(u"item_%1"_s.arg(i, 3, 10, u'0'), {.title = u"Item %1"_s.arg(i), .cwd = u"/work"_s, .createdAt = 1000 - i, .live = false, .closedAt = 2000 - i}));
+	}
+	fake.onRequest = [&](const QJsonObject& request) {
+		const QString op = request.value(u"op"_s).toString();
+		if(op == u"list_sessions"_s)
+		{
+			fake.respond(request, {{u"sessions"_s, QJsonArray()}});
+		}
+		else if(op == u"list_history"_s)
+		{
+			historyRequests.append(request);
+			const int offset = request.value(u"offset"_s).toInt(0);
+			const int limit = request.value(u"limit"_s).toInt(SessionDirectory::HistoryPageSize);
+			QJsonArray slice;
+			for(int i = offset; i < allHistory.size() && slice.size() < limit; ++i)
+			{
+				slice.append(allHistory.at(i));
+			}
+			fake.respond(request, {{u"sessions"_s, slice}, {u"total"_s, int(allHistory.size())}});
+		}
+	};
+
+	workspace::Connection connection(Backend::Source(Backend::Mode::Remote{{fake.url(), u"token"_s}}), u"/work"_s);
+	Backend& backend = connection.backend();
+	SessionDirectory directory(connection);
+	backend.start();
+
+	QTRY_COMPARE(directory.history().count(), 120);
+	QVERIFY(directory.isHistoryAtTop());
+	QVERIFY(!directory.isHistoryStaleTop());
+
+	// Scroll down to page 1 and mark history as not at top.
+	QVERIFY(!directory.history().index(60).data(SessionListModel::IsLoadedRole).toBool());
+	QTRY_VERIFY(directory.history().index(60).data(SessionListModel::IsLoadedRole).toBool());
+	directory.setHistoryAtTop(false);
+	QVERIFY(!directory.isHistoryAtTop());
+
+	const qsizetype requestsBeforeNonTop = historyRequests.size();
+	QSignalSpy rowsMovedSpy(&directory.history(), &QAbstractItemModel::rowsMoved);
+
+	// Upserted while scrolled down: must NOT shift visible rows on page 1, updates total & marks staleTop.
+	const QJsonObject newTop = sessionInfoJson(u"item_top"_s, {.title = u"New Top"_s, .cwd = u"/work"_s, .createdAt = 3000, .live = false, .closedAt = 3000});
+	allHistory.prepend(newTop);
+	fake.send({{u"kind"_s, u"history_changed"_s},
+	           {u"change"_s, QJsonObject{{u"kind"_s, u"upserted"_s}, {u"session"_s, newTop}}},
+	           {u"total"_s, 121}});
+	QTRY_COMPARE(directory.history().count(), 121);
+	QVERIFY(directory.isHistoryStaleTop());
+	QCOMPARE(directory.history().index(0).data(SessionListModel::SessionIdRole).toString(), u"item_000"_s);
+	QCOMPARE(directory.history().index(60).data(SessionListModel::SessionIdRole).toString(), u"item_060"_s);
+	QCOMPARE(rowsMovedSpy.count(), 0);
+	QVERIFY(directory.choices().contains(u"item_top"_s));
+
+	// Deleted while scrolled down: shrinks trailing total without moving visible rows on page 1.
+	allHistory.removeAt(1);
+	fake.send({{u"kind"_s, u"history_changed"_s},
+	           {u"change"_s, QJsonObject{{u"kind"_s, u"deleted"_s}, {u"session_id"_s, u"item_000"_s}}},
+	           {u"total"_s, 120}});
+	QTRY_COMPARE(directory.history().count(), 120);
+	QCOMPARE(directory.history().index(60).data(SessionListModel::SessionIdRole).toString(), u"item_060"_s);
+	QTest::qWait(50);
+	QCOMPARE(historyRequests.size(), requestsBeforeNonTop);
+
+	// Returning to top clears staleTop and silently refreshes page 0.
+	directory.setHistoryAtTop(true);
+	QVERIFY(!directory.isHistoryStaleTop());
+	QTRY_COMPARE(historyRequests.size(), requestsBeforeNonTop + 1);
+	QCOMPARE(historyRequests.last().value(u"offset"_s).toInt(), 0);
+	QTRY_COMPARE(directory.history().index(0).data(SessionListModel::SessionIdRole).toString(), u"item_top"_s);
+	QCOMPARE(directory.history().index(1).data(SessionListModel::SessionIdRole).toString(), u"item_001"_s);
+
+	// Filter/query change clears staleTop.
+	directory.setHistoryAtTop(false);
+	fake.send({{u"kind"_s, u"history_changed"_s},
+	           {u"change"_s, QJsonObject{{u"kind"_s, u"deleted"_s}, {u"session_id"_s, u"item_001"_s}}},
+	           {u"total"_s, 119}});
+	QTRY_VERIFY(directory.isHistoryStaleTop());
+	directory.setHistoryFilter(u"/work"_s, SessionListModel::CreatorFilter::UserCreated, {}, false);
+	QVERIFY(!directory.isHistoryStaleTop());
+}
+
+void TstSessionList::sessionsFrameResumeAndCloseCoordinateWithoutDuplicateHistoryRpc()
+{
+	FakeBackend fake;
+	QList<QJsonObject> historyRequests;
+	const QJsonObject h1 = sessionInfoJson(u"ses_h1"_s, {.title = u"H1"_s, .createdAt = 10, .live = false, .closedAt = 100});
+	const QJsonObject h2 = sessionInfoJson(u"ses_h2"_s, {.title = u"H2"_s, .createdAt = 20, .live = false, .closedAt = 200});
+	const QJsonObject live1 = sessionInfoJson(u"ses_l1"_s, {.title = u"L1"_s, .createdAt = 30, .live = true});
+	fake.onRequest = [&](const QJsonObject& request) {
+		const QString op = request.value(u"op"_s).toString();
+		if(op == u"list_sessions"_s)
+		{
+			fake.respond(request, {{u"sessions"_s, QJsonArray{live1}}});
+		}
+		else if(op == u"list_history"_s)
+		{
+			historyRequests.append(request);
+			fake.respond(request, {{u"sessions"_s, QJsonArray{h2, h1}}, {u"total"_s, 2}});
+		}
+	};
+
+	workspace::Connection connection(Backend::Source(Backend::Mode::Remote{{fake.url(), u"token"_s}}), u"/work"_s);
+	Backend& backend = connection.backend();
+	SessionDirectory directory(connection);
+	backend.start();
+
+	QTRY_COMPARE(directory.live().count(), 1);
+	QTRY_COMPARE(directory.history().count(), 2);
+	const qsizetype requestsAfterInit = historyRequests.size();
+
+	// 1. Resuming ses_h2 sends only SessionsFrame (no HistoryChanged) -> removes ses_h2 from history with 0 RPCs.
+	const QJsonObject h2Live = sessionInfoJson(u"ses_h2"_s, {.title = u"H2"_s, .createdAt = 20, .live = true});
+	fake.send({{u"kind"_s, u"sessions"_s}, {u"sessions"_s, QJsonArray{live1, h2Live}}});
+	QTRY_COMPARE(directory.live().count(), 2);
+	QCOMPARE(ids(directory.history()), (QStringList{u"ses_h1"_s}));
+	QTest::qWait(200);
+	QCOMPARE(historyRequests.size(), requestsAfterInit);
+
+	// 2. Closing ses_h2: SessionsFrame followed by HistoryChanged(Upserted) -> 0 list_history RPCs.
+	const QJsonObject h2Closed = sessionInfoJson(u"ses_h2"_s, {.title = u"H2"_s, .createdAt = 20, .live = false, .closedAt = 400});
+	fake.send({{u"kind"_s, u"sessions"_s}, {u"sessions"_s, QJsonArray{live1}}});
+	fake.send({{u"kind"_s, u"history_changed"_s},
+	           {u"change"_s, QJsonObject{{u"kind"_s, u"upserted"_s}, {u"session"_s, h2Closed}}},
+	           {u"total"_s, 2}});
+	QTRY_COMPARE(directory.history().count(), 2);
+	QCOMPARE(ids(directory.history()), (QStringList{u"ses_h2"_s, u"ses_h1"_s}));
+	QTest::qWait(200);
+	QCOMPARE(historyRequests.size(), requestsAfterInit);
+
+	// 3. Reversed arrival order: HistoryChanged(Upserted) arrives 1ms before SessionsFrame on close -> 0 RPCs and session stays in history!
+	const QJsonObject l1Closed = sessionInfoJson(u"ses_l1"_s, {.title = u"L1"_s, .createdAt = 30, .live = false, .closedAt = 500});
+	fake.send({{u"kind"_s, u"history_changed"_s},
+	           {u"change"_s, QJsonObject{{u"kind"_s, u"upserted"_s}, {u"session"_s, l1Closed}}},
+	           {u"total"_s, 3}});
+	QTRY_COMPARE(directory.history().count(), 3);
+	fake.send({{u"kind"_s, u"sessions"_s}, {u"sessions"_s, QJsonArray()}});
+	QTRY_COMPARE(directory.live().count(), 0);
+	QTest::qWait(200);
+	QCOMPARE(ids(directory.history()), (QStringList{u"ses_l1"_s, u"ses_h2"_s, u"ses_h1"_s}));
+	QCOMPARE(historyRequests.size(), requestsAfterInit);
+
+	// 4. Reload and legacy (nullopt change) HistoryChanged frames still trigger full refresh fallback.
+	fake.send({{u"kind"_s, u"history_changed"_s}, {u"change"_s, QJsonObject{{u"kind"_s, u"reload"_s}}}});
+	QTRY_VERIFY(historyRequests.size() >= requestsAfterInit + 2);
+	const qsizetype requestsAfterReload = historyRequests.size();
+	fake.send({{u"kind"_s, u"history_changed"_s}});
+	QTRY_VERIFY(historyRequests.size() >= requestsAfterReload + 2);
 }
 QTEST_MAIN(TstSessionList)
 #include "tst_session_list.moc"

@@ -110,6 +110,15 @@ private slots:
 		QCOMPARE(QCoreApplication::translate("MessagePositionButton", "Go"), u"跳转"_s);
 		QCOMPARE(QCoreApplication::translate("Format", "MMM d"), u"M月d日"_s);
 		QCOMPARE(QCoreApplication::translate("Format", "MMM d, yyyy"), u"yyyy年M月d日"_s);
+		QCOMPARE(QCoreApplication::translate("BashBody", "no timeout"), u"无超时限制"_s);
+		QCOMPARE(QCoreApplication::translate("BashBody", "timeout %1s").arg(120), u"超时 120 秒"_s);
+		QCOMPARE(QCoreApplication::translate("BashBody", "cwd %1").arg(u"/tmp"_s), u"工作目录 /tmp"_s);
+		QCOMPARE(QCoreApplication::translate("GrepBody", "path %1").arg(u"src"_s), u"路径 src"_s);
+		QCOMPARE(QCoreApplication::translate("GrepBody", "glob %1").arg(u"*.rs"_s), u"通配 *.rs"_s);
+		QCOMPARE(QCoreApplication::translate("GrepBody", "literal"), u"字面匹配"_s);
+		QCOMPARE(QCoreApplication::translate("GrepBody", "ignore case"), u"忽略大小写"_s);
+		QCOMPARE(QCoreApplication::translate("GrepBody", "context %1").arg(2), u"上下文 2 行"_s);
+		QCOMPARE(QCoreApplication::translate("GrepBody", "limit %1").arg(50), u"上限 50 条"_s);
 	}
 
 	void changingTheLanguageTakesEffectAtOnce()

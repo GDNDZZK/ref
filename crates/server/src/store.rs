@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 /// Database file name inside the data directory.
 const DB_FILE: &str = "ref.db";
@@ -169,6 +169,10 @@ enum Cmd {
         limit: usize,
         offset: usize,
         reply: Reply<(Vec<SessionInfo>, usize)>,
+    },
+    TotalExcluding {
+        exclude_ids: Vec<String>,
+        reply: Reply<usize>,
     },
     List {
         cwd: Option<String>,
@@ -516,13 +520,24 @@ impl Store {
         })
     }
 
-    /// All persisted session infos, pinned first (`pinned_at` desc) then newest `updated_at` first.
+    pub(crate) fn total_history_sessions(&self, exclude_ids: &[String]) -> Option<usize> {
+        let exclude_ids = exclude_ids.to_vec();
+        match self.call(|reply| Cmd::TotalExcluding { exclude_ids, reply }) {
+            Ok(total) => Some(total),
+            Err(e) => {
+                tracing::warn!("counting history total failed: {e}");
+                None
+            }
+        }
+    }
+
+    /// All persisted session infos, pinned first (`pinned_at` desc) then newest `COALESCE(closed_at, updated_at)` first.
     pub fn list(&self) -> Vec<SessionInfo> {
         self.list_for(None, None, None, None)
     }
 
     /// Persisted session infos matching optional `cwd`, `creator`, and `query`, pinned first
-    /// (`pinned_at` desc) then newest `updated_at` first, at most `limit`.
+    /// (`pinned_at` desc) then newest `COALESCE(closed_at, updated_at)` first, at most `limit`.
     pub(crate) fn list_for(
         &self,
         cwd: Option<String>,
@@ -917,6 +932,21 @@ fn migrate(conn: &Connection) -> DbResult<()> {
         )
         .map_err(|e| format!("migrating the schema to v4 failed: {e}"))?;
     }
+    if v < 5 {
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE sessions ADD COLUMN closed_at INTEGER;
+             DROP INDEX IF EXISTS sessions_pinned;
+             DROP INDEX IF EXISTS sessions_cwd;
+             DROP INDEX IF EXISTS sessions_parent;
+             CREATE INDEX sessions_pinned ON sessions(pinned_at DESC, COALESCE(closed_at, updated_at) DESC, id DESC);
+             CREATE INDEX sessions_cwd ON sessions(cwd, pinned_at DESC, COALESCE(closed_at, updated_at) DESC, id DESC);
+             CREATE INDEX sessions_parent ON sessions(parent, pinned_at DESC, COALESCE(closed_at, updated_at) DESC, id DESC);
+             PRAGMA user_version = 5;
+             COMMIT;",
+        )
+        .map_err(|e| format!("migrating the schema to v5 failed: {e}"))?;
+    }
     Ok(())
 }
 
@@ -933,6 +963,14 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>) {
     {
         tracing::warn!("importing legacy JSON sessions failed: {e}");
     }
+    let mut total_sessions: usize = conn
+        .as_ref()
+        .and_then(|c| {
+            c.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get::<_, i64>(0))
+                .ok()
+        })
+        .map(|n| n.max(0) as usize)
+        .unwrap_or(0);
     let mut cache: HashMap<String, Cached> = HashMap::new();
     while let Ok(first) = rx.recv() {
         // Coalesce: of several queued saves for the same session only the last one matters
@@ -950,7 +988,7 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>) {
             match c {
                 Cmd::Save(_) if skip => {}
                 Cmd::Save(p) => {
-                    if let Err(e) = save(db, &mut cache, &p) {
+                    if let Err(e) = save(db, &mut cache, &mut total_sessions, &p) {
                         tracing::warn!(session = %p.info.id, "persisting session failed: {e}");
                         cache.remove(&p.info.id);
                     }
@@ -1012,7 +1050,13 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>) {
                 } => {
                     answer(
                         reply,
-                        count_excluding(db, creator.as_deref(), &creator_ids, &exclude_ids),
+                        count_excluding(
+                            db,
+                            total_sessions,
+                            creator.as_deref(),
+                            &creator_ids,
+                            &exclude_ids,
+                        ),
                     );
                 }
                 Cmd::PageExcluding {
@@ -1027,6 +1071,7 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>) {
                         reply,
                         page_excluding(
                             db,
+                            total_sessions,
                             creator.as_deref(),
                             &creator_ids,
                             &exclude_ids,
@@ -1041,7 +1086,13 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>) {
                     offset,
                     reply,
                 } => {
-                    answer(reply, page_for_excluding(db, &filter, limit, offset));
+                    answer(
+                        reply,
+                        page_for_excluding(db, total_sessions, &filter, limit, offset),
+                    );
+                }
+                Cmd::TotalExcluding { exclude_ids, reply } => {
+                    answer(reply, total_history(db, total_sessions, &exclude_ids));
                 }
                 Cmd::List {
                     cwd,
@@ -1070,7 +1121,7 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>) {
                 }
                 Cmd::DeleteSession(id, r) => {
                     cache.remove(&id);
-                    answer(r, delete(db, &id));
+                    answer(r, delete(db, &mut total_sessions, &id));
                 }
                 Cmd::SetPinned(id, pinned_at, r) => {
                     cache.remove(&id);
@@ -1217,6 +1268,7 @@ fn fail(c: Cmd, msg: &str) {
         Cmd::IdsByName(_, r) => answer(r, Err(m)),
         Cmd::ResolveSessions { reply, .. } => answer(reply, Err(m)),
         Cmd::CountExcluding { reply, .. } => answer(reply, Err(m)),
+        Cmd::TotalExcluding { reply, .. } => answer(reply, Err(m)),
         Cmd::PageExcluding { reply, .. } | Cmd::List { reply, .. } => answer(reply, Err(m)),
         Cmd::PageForExcluding { reply, .. } => answer(reply, Err(m)),
         Cmd::Infos(_, r) => answer(r, Err(m)),
@@ -1247,7 +1299,12 @@ fn exists(db: &Connection, id: &str) -> DbResult<bool> {
     Ok(row.is_some())
 }
 
-fn save(db: &mut Connection, cache: &mut HashMap<String, Cached>, p: &Persisted) -> DbResult<()> {
+fn save(
+    db: &mut Connection,
+    cache: &mut HashMap<String, Cached>,
+    total_sessions: &mut usize,
+    p: &Persisted,
+) -> DbResult<()> {
     let id = p.info.id.as_str();
     let extra = Extra {
         reported: p.reported,
@@ -1256,12 +1313,8 @@ fn save(db: &mut Connection, cache: &mut HashMap<String, Cached>, p: &Persisted)
     };
     let info_hash = hash_json(&(&p.info, &extra));
     let known = cache.contains_key(id);
-    if !known
-        && p.messages.is_empty()
-        && !p.force_persist
-        && p.window_start_seq == 0
-        && !exists(db, id)?
-    {
+    let already_exists = known || exists(db, id)?;
+    if !already_exists && p.messages.is_empty() && !p.force_persist && p.window_start_seq == 0 {
         // Never persisted and still empty: nothing worth keeping.
         return Ok(());
     }
@@ -1273,11 +1326,12 @@ fn save(db: &mut Connection, cache: &mut HashMap<String, Cached>, p: &Persisted)
         let info = serde_json::to_string(&p.info)?;
         let extra = serde_json::to_string(&extra)?;
         tx.execute(
-            "INSERT INTO sessions (id, info, cwd, title, name, created_at, updated_at, extra, parent, pinned_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO sessions (id, info, cwd, title, name, created_at, updated_at, extra, parent, pinned_at, closed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET info = excluded.info, cwd = excluded.cwd, title = excluded.title,
                  name = excluded.name, created_at = excluded.created_at, updated_at = excluded.updated_at,
-                 extra = excluded.extra, parent = excluded.parent, pinned_at = excluded.pinned_at",
+                 extra = excluded.extra, parent = excluded.parent, pinned_at = excluded.pinned_at,
+                 closed_at = excluded.closed_at",
             params![
                 id,
                 info,
@@ -1288,7 +1342,8 @@ fn save(db: &mut Connection, cache: &mut HashMap<String, Cached>, p: &Persisted)
                 p.info.updated_at,
                 extra,
                 p.info.parent,
-                p.info.pinned_at
+                p.info.pinned_at,
+                p.info.closed_at
             ],
         )?;
     }
@@ -1318,6 +1373,9 @@ fn save(db: &mut Connection, cache: &mut HashMap<String, Cached>, p: &Persisted)
         )?;
     }
     tx.commit()?;
+    if !already_exists {
+        *total_sessions += 1;
+    }
     entry.info = info_hash;
     entry.window_start_seq = p.window_start_seq;
     entry.msgs = hashes;
@@ -1746,12 +1804,49 @@ fn build_session_where(
     (where_sql, params)
 }
 
+fn count_present(db: &Connection, ids: &[String]) -> DbResult<usize> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let mut unique = Vec::with_capacity(ids.len());
+    let mut seen = HashSet::with_capacity(ids.len());
+    for id in ids {
+        if seen.insert(id.as_str()) {
+            unique.push(id.as_str());
+        }
+    }
+    let mut count = 0usize;
+    for chunk in unique.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!("SELECT COUNT(*) FROM sessions WHERE id IN ({placeholders})");
+        let params: Vec<SqlValue> = chunk
+            .iter()
+            .map(|id| SqlValue::Text((*id).to_string()))
+            .collect();
+        let n: i64 = db.query_row(&sql, params_from_iter(params), |r| r.get(0))?;
+        count += n.max(0) as usize;
+    }
+    Ok(count)
+}
+
+fn total_history(
+    db: &Connection,
+    total_sessions: usize,
+    exclude_ids: &[String],
+) -> DbResult<usize> {
+    Ok(total_sessions.saturating_sub(count_present(db, exclude_ids)?))
+}
+
 fn count_excluding(
     db: &Connection,
+    total_sessions: usize,
     creator: Option<&str>,
     creator_ids: &[String],
     exclude_ids: &[String],
 ) -> DbResult<usize> {
+    if creator.is_none() {
+        return total_history(db, total_sessions, exclude_ids);
+    }
     let (where_sql, params) = build_session_where(None, creator, creator_ids, None, exclude_ids);
     let sql = format!("SELECT COUNT(*) FROM sessions s {where_sql}");
     let n: i64 = db.query_row(&sql, params_from_iter(params), |r| r.get(0))?;
@@ -1776,49 +1871,81 @@ fn read_session_infos(
     Ok(out)
 }
 
-fn page_excluding(
+fn query_page(
     db: &Connection,
-    creator: Option<&str>,
-    creator_ids: &[String],
-    exclude_ids: &[String],
+    where_sql: &str,
+    mut params: Vec<SqlValue>,
+    total: usize,
     limit: usize,
     offset: usize,
 ) -> DbResult<Vec<SessionInfo>> {
-    let (where_sql, mut params) =
-        build_session_where(None, creator, creator_ids, None, exclude_ids);
+    if limit == 0 || offset >= total {
+        return Ok(Vec::new());
+    }
+    if offset > total / 2 {
+        let take = limit.min(total - offset);
+        let rev_offset = total - (offset + take);
+        let sql = format!(
+            "SELECT s.info FROM sessions s {where_sql} \
+             ORDER BY s.pinned_at ASC, COALESCE(s.closed_at, s.updated_at) ASC, s.id ASC \
+             LIMIT ? OFFSET ?"
+        );
+        params.push(SqlValue::Integer(take as i64));
+        params.push(SqlValue::Integer(rev_offset as i64));
+        let mut rows = read_session_infos(db, &sql, params)?;
+        rows.reverse();
+        return Ok(rows);
+    }
     let sql = format!(
-        "SELECT s.info FROM sessions s {where_sql} ORDER BY s.pinned_at DESC, s.updated_at DESC, s.id DESC LIMIT ? OFFSET ?"
+        "SELECT s.info FROM sessions s {where_sql} \
+         ORDER BY s.pinned_at DESC, COALESCE(s.closed_at, s.updated_at) DESC, s.id DESC \
+         LIMIT ? OFFSET ?"
     );
     params.push(SqlValue::Integer(limit as i64));
     params.push(SqlValue::Integer(offset as i64));
     read_session_infos(db, &sql, params)
 }
 
+fn page_excluding(
+    db: &Connection,
+    total_sessions: usize,
+    creator: Option<&str>,
+    creator_ids: &[String],
+    exclude_ids: &[String],
+    limit: usize,
+    offset: usize,
+) -> DbResult<Vec<SessionInfo>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let total = count_excluding(db, total_sessions, creator, creator_ids, exclude_ids)?;
+    let (where_sql, params) = build_session_where(None, creator, creator_ids, None, exclude_ids);
+    query_page(db, &where_sql, params, total, limit, offset)
+}
+
 fn page_for_excluding(
     db: &Connection,
+    total_sessions: usize,
     filter: &SessionQuery,
     limit: usize,
     offset: usize,
 ) -> DbResult<(Vec<SessionInfo>, usize)> {
-    let (where_sql, mut params) = build_session_where(
+    let has_filters = filter.cwd.is_some() || filter.creator.is_some() || filter.query.is_some();
+    let (where_sql, params) = build_session_where(
         filter.cwd.as_deref(),
         filter.creator.as_deref(),
         &filter.extra_creator_ids,
         filter.query.as_deref(),
         &filter.exclude_ids,
     );
-    let count_sql = format!("SELECT COUNT(*) FROM sessions s {where_sql}");
-    let n: i64 = db.query_row(&count_sql, params_from_iter(params.clone()), |r| r.get(0))?;
-    let total = n.max(0) as usize;
-    if limit == 0 || offset >= total {
-        return Ok((Vec::new(), total));
-    }
-    let sql = format!(
-        "SELECT s.info FROM sessions s {where_sql} ORDER BY s.pinned_at DESC, s.updated_at DESC, s.id DESC LIMIT ? OFFSET ?"
-    );
-    params.push(SqlValue::Integer(limit as i64));
-    params.push(SqlValue::Integer(offset as i64));
-    let rows = read_session_infos(db, &sql, params)?;
+    let total = if has_filters {
+        let count_sql = format!("SELECT COUNT(*) FROM sessions s {where_sql}");
+        let n: i64 = db.query_row(&count_sql, params_from_iter(params.clone()), |r| r.get(0))?;
+        n.max(0) as usize
+    } else {
+        total_history(db, total_sessions, &filter.exclude_ids)?
+    };
+    let rows = query_page(db, &where_sql, params, total, limit, offset)?;
     Ok((rows, total))
 }
 
@@ -1835,7 +1962,7 @@ fn list(
         build_session_where(cwd, creator, extra_creator_ids, query, exclude_ids);
     let limit = limit.map(|l| l as i64).unwrap_or(NO_LIMIT);
     let sql = format!(
-        "SELECT s.info FROM sessions s {where_sql} ORDER BY s.pinned_at DESC, s.updated_at DESC, s.id DESC LIMIT ?"
+        "SELECT s.info FROM sessions s {where_sql} ORDER BY s.pinned_at DESC, COALESCE(s.closed_at, s.updated_at) DESC, s.id DESC LIMIT ?"
     );
     params.push(SqlValue::Integer(limit));
     read_session_infos(db, &sql, params)
@@ -1856,7 +1983,7 @@ fn infos(db: &Connection, ids: &[String]) -> DbResult<Vec<SessionInfo>> {
     Ok(out)
 }
 
-fn delete(db: &mut Connection, id: &str) -> DbResult<bool> {
+fn delete(db: &mut Connection, total_sessions: &mut usize, id: &str) -> DbResult<bool> {
     let tx = db.transaction()?;
     let affected_groups: Vec<String> = {
         let mut stmt =
@@ -1879,6 +2006,7 @@ fn delete(db: &mut Connection, id: &str) -> DbResult<bool> {
         }
     }
     tx.commit()?;
+    *total_sessions = total_sessions.saturating_sub(n);
     if n == 0 {
         Err(format!("Session not found: {id}").into())
     } else {
@@ -2319,8 +2447,8 @@ fn import_json(db: &mut Connection, data_dir: &Path) -> DbResult<()> {
             model_explicit: p.model_explicit,
         };
         tx.execute(
-            "INSERT INTO sessions (id, info, cwd, title, name, created_at, updated_at, extra, parent, pinned_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO sessions (id, info, cwd, title, name, created_at, updated_at, extra, parent, pinned_at, closed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 p.info.id,
                 serde_json::to_string(&p.info)?,
@@ -2331,7 +2459,8 @@ fn import_json(db: &mut Connection, data_dir: &Path) -> DbResult<()> {
                 p.info.updated_at,
                 serde_json::to_string(&extra)?,
                 p.info.parent,
-                p.info.pinned_at
+                p.info.pinned_at,
+                p.info.closed_at
             ],
         )?;
         for (seq, m) in p.messages.iter().enumerate() {
@@ -2395,6 +2524,7 @@ mod tests {
             busy_since: None,
             last_error: None,
             pinned_at: None,
+            closed_at: None,
         }
     }
 
@@ -3406,6 +3536,260 @@ mod tests {
         assert_eq!(res.get("ses_missing"), Some(&None));
 
         let _ = store.close();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn schema_v4_to_v5_migration_preserves_rows_and_falls_back_to_updated_at() {
+        let dir = tmp();
+        let db_path = dir.join(DB_FILE);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                     id TEXT PRIMARY KEY,
+                     info TEXT NOT NULL,
+                     cwd TEXT,
+                     title TEXT,
+                     name TEXT,
+                     created_at INTEGER,
+                     updated_at INTEGER,
+                     extra TEXT,
+                     parent TEXT,
+                     stashed_resume TEXT,
+                     pinned_at INTEGER
+                 );
+                 CREATE INDEX sessions_updated ON sessions(updated_at DESC);
+                 CREATE INDEX sessions_cwd ON sessions(cwd, updated_at DESC);
+                 CREATE INDEX sessions_parent ON sessions(parent, updated_at DESC);
+                 CREATE INDEX sessions_name_nocase ON sessions(name COLLATE NOCASE);
+                 CREATE INDEX sessions_pinned ON sessions(pinned_at DESC, updated_at DESC);
+                 CREATE TABLE messages (
+                     session_id TEXT NOT NULL,
+                     seq INTEGER NOT NULL,
+                     id TEXT NOT NULL,
+                     time INTEGER,
+                     data TEXT NOT NULL,
+                     layout_meta TEXT,
+                     PRIMARY KEY (session_id, seq)
+                 );
+                 CREATE VIRTUAL TABLE sessions_fts USING fts5(
+                     id UNINDEXED, title, name, cwd, session_id, parent, tokenize='trigram'
+                 );
+                 CREATE TABLE session_groups (
+                     id TEXT PRIMARY KEY, name TEXT NOT NULL, locked INTEGER NOT NULL DEFAULT 0,
+                     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE session_group_members (
+                     group_id TEXT NOT NULL REFERENCES session_groups(id) ON DELETE CASCADE,
+                     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                     position INTEGER NOT NULL, PRIMARY KEY (group_id, session_id)
+                 );
+                 PRAGMA user_version = 4;",
+            )
+            .unwrap();
+            for (id, updated) in [("ses_v4_a", 100i64), ("ses_v4_b", 300i64)] {
+                let inf = info(id, "/work/v4", updated);
+                conn.execute(
+                    "INSERT INTO sessions (id, info, cwd, title, name, created_at, updated_at, extra, parent, pinned_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![
+                        inf.id,
+                        serde_json::to_string(&inf).unwrap(),
+                        inf.cwd,
+                        inf.title,
+                        inf.name,
+                        inf.created_at,
+                        inf.updated_at,
+                        "{}",
+                        Option::<String>::None,
+                        Option::<i64>::None,
+                    ],
+                )
+                .unwrap();
+            }
+        }
+
+        let store = Store::new(dir.clone());
+        let mut p_c = persisted("ses_v5_c", "/work/v4", 200, vec![msg("m1", "c")]);
+        p_c.info.closed_at = Some(500);
+        store.save(p_c);
+        store.flush().unwrap();
+
+        let loaded_a = store.load("ses_v4_a").unwrap();
+        assert_eq!(loaded_a.info.closed_at, None);
+        let ids: Vec<String> = store.list().into_iter().map(|i| i.id).collect();
+        assert_eq!(ids, ["ses_v5_c", "ses_v4_b", "ses_v4_a"]);
+        store.close().unwrap();
+
+        let conn = Connection::open(&db_path).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let closed_col: Option<i64> = conn
+            .query_row(
+                "SELECT closed_at FROM sessions WHERE id = 'ses_v5_c'",
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(closed_col, Some(500));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn page_for_excluding_reverse_matches_forward_across_boundaries() {
+        let dir = tmp();
+        let store = Store::new(dir.clone());
+        let specs = [
+            ("ses_pin_hi", "/a", 10, Some(900), Some(100)),
+            ("ses_pin_lo", "/a", 20, Some(800), None),
+            ("ses_live", "/a", 999, None, None),
+            ("ses_c500", "/a", 50, None, Some(500)),
+            ("ses_u400", "/a", 400, None, None),
+            ("ses_tie_b", "/a", 100, None, Some(300)),
+            ("ses_tie_a", "/b", 300, None, None),
+            ("ses_c200", "/a", 150, None, Some(200)),
+            ("ses_u100", "/a", 100, None, None),
+        ];
+        for (id, cwd, updated, pinned, closed) in specs {
+            let mut p = persisted(id, cwd, updated, vec![msg("m1", id)]);
+            p.info.pinned_at = pinned;
+            p.info.closed_at = closed;
+            store.save(p);
+        }
+        store.flush().unwrap();
+
+        let exclude = vec!["ses_live".to_string()];
+        let full = store.list_for_excluding(None, None, Vec::new(), None, None, exclude.clone());
+        let full_ids: Vec<String> = full.into_iter().map(|i| i.id).collect();
+        assert_eq!(
+            full_ids,
+            [
+                "ses_pin_hi",
+                "ses_pin_lo",
+                "ses_c500",
+                "ses_u400",
+                "ses_tie_b",
+                "ses_tie_a",
+                "ses_c200",
+                "ses_u100",
+            ]
+        );
+        let total = full_ids.len();
+        for limit in [1usize, 2, 3, 5, 10] {
+            for offset in 0..=(total + 2) {
+                let (page, got_total) = store.page_for_excluding(
+                    SessionQuery {
+                        exclude_ids: exclude.clone(),
+                        ..Default::default()
+                    },
+                    limit,
+                    offset,
+                );
+                assert_eq!(got_total, total);
+                let got_ids: Vec<String> = page.into_iter().map(|i| i.id).collect();
+                let expected_slice: Vec<String> = if offset >= total {
+                    Vec::new()
+                } else {
+                    full_ids[offset..(offset + limit).min(total)].to_vec()
+                };
+                assert_eq!(got_ids, expected_slice, "limit={limit} offset={offset}");
+            }
+        }
+
+        // Filtered reverse paging also matches full filtered list.
+        let filtered_full: Vec<String> = store
+            .list_for_excluding(
+                Some("/a".into()),
+                None,
+                Vec::new(),
+                None,
+                None,
+                exclude.clone(),
+            )
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        let ft = filtered_full.len();
+        for offset in 0..=(ft + 1) {
+            let (page, got_total) = store.page_for_excluding(
+                SessionQuery {
+                    cwd: Some("/a".into()),
+                    exclude_ids: exclude.clone(),
+                    ..Default::default()
+                },
+                2,
+                offset,
+            );
+            assert_eq!(got_total, ft);
+            let got_ids: Vec<String> = page.into_iter().map(|i| i.id).collect();
+            let expected: Vec<String> = if offset >= ft {
+                Vec::new()
+            } else {
+                filtered_full[offset..(offset + 2).min(ft)].to_vec()
+            };
+            assert_eq!(got_ids, expected, "filtered offset={offset}");
+        }
+
+        let _ = store.close();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn total_sessions_counter_tracks_insert_update_delete() {
+        let dir = tmp();
+        let store = Store::new(dir.clone());
+        let actual_count = || -> usize {
+            let conn = Connection::open(&store.path).unwrap();
+            conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get::<_, i64>(0))
+                .unwrap() as usize
+        };
+
+        assert_eq!(store.total_history_sessions(&[]), Some(0));
+        // Empty save is skipped and must not increment counter.
+        store.save(persisted("ses_empty", "/a", 1, Vec::new()));
+        store.flush().unwrap();
+        assert_eq!(store.total_history_sessions(&[]), Some(actual_count()));
+        assert_eq!(store.total_history_sessions(&[]), Some(0));
+
+        // Inserts increment; updates to existing rows do not.
+        store.save(persisted("ses_1", "/a", 10, vec![msg("m1", "one")]));
+        store.save(persisted("ses_2", "/a", 20, vec![msg("m1", "two")]));
+        store.save(persisted(
+            "ses_1",
+            "/a",
+            30,
+            vec![msg("m1", "one"), msg("m2", "more")],
+        ));
+        store.flush().unwrap();
+        assert_eq!(actual_count(), 2);
+        assert_eq!(store.total_history_sessions(&[]), Some(2));
+        assert_eq!(
+            store.total_history_sessions(&["ses_1".into(), "ses_missing".into()]),
+            Some(1)
+        );
+
+        // Evict cache via set_pinned, then save again -> still counts as update, not insert.
+        store.set_pinned("ses_2", Some(500)).unwrap();
+        let mut p2 = store.load("ses_2").unwrap();
+        p2.info.title = "updated".into();
+        store.save(p2);
+        store.flush().unwrap();
+        assert_eq!(actual_count(), 2);
+        assert_eq!(store.total_history_sessions(&[]), Some(2));
+
+        // Deletes decrement accurately; missing delete leaves counter untouched.
+        store.delete("ses_1").unwrap();
+        assert!(store.delete("ses_missing").is_err());
+        assert_eq!(actual_count(), 1);
+        assert_eq!(store.total_history_sessions(&[]), Some(1));
+        store.delete("ses_2").unwrap();
+        assert_eq!(actual_count(), 0);
+        assert_eq!(store.total_history_sessions(&[]), Some(0));
+
+        store.close().unwrap();
+        assert_eq!(store.total_history_sessions(&[]), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

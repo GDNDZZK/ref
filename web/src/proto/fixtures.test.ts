@@ -9,7 +9,7 @@ import { describe, expect, it } from 'vitest'
 import { RefConnection } from '../net/connection.ts'
 import type { TransportHandlers } from '../net/transport.ts'
 import { Transcript } from '../model/transcript.ts'
-import type { ClientFrame, ServerFrame, SessionEvent, SessionSnapshot } from './generated'
+import type { ClientFrame, HistoryChange, ServerFrame, SessionEvent, SessionSnapshot } from './generated'
 
 const FIXTURES = fileURLToPath(new URL('../../../crates/proto/fixtures', import.meta.url))
 const LATER = 100_000
@@ -50,6 +50,13 @@ const SERVER_FRAME_KINDS = {
   groups_changed: 0,
   history_changed: 0,
 } satisfies Record<ServerFrame['kind'], 0>
+const HISTORY_CHANGE_KINDS = {
+  upserted: 0,
+  deleted: 0,
+  pinned: 0,
+  reload: 0,
+} satisfies Record<HistoryChange['kind'], 0>
+
 const REQUEST_OPS = [
   'hello',
   'get_config',
@@ -125,6 +132,45 @@ describe('server frame samples', () => {
 
   it('cover every kind', () => {
     expect(new Set(samples.map(([, frame]) => frame.kind))).toEqual(new Set(Object.keys(SERVER_FRAME_KINDS)))
+  })
+  it('cover every history change kind', () => {
+    const changeKinds = samples.flatMap(([, frame]) =>
+      frame.kind === 'history_changed' && frame.change ? [frame.change.kind] : [],
+    )
+    expect(new Set(changeKinds)).toEqual(new Set(Object.keys(HISTORY_CHANGE_KINDS)))
+  })
+
+  it('validates history_changed change payloads, total, and SessionInfo.closed_at', () => {
+    const byName = new Map(samples)
+    expect(byName.get('history_changed.json')).toEqual({ kind: 'history_changed' })
+
+    const upserted = byName.get('history_changed_upserted.json')
+    if (upserted?.kind === 'history_changed' && upserted.change?.kind === 'upserted') {
+      expect(upserted.total).toBe(1)
+      expect(typeof upserted.change.session.closed_at).toBe('number')
+    } else {
+      expect.fail('expected upserted history_changed fixture')
+    }
+
+    const pinned = byName.get('history_changed_pinned.json')
+    if (pinned?.kind === 'history_changed' && pinned.change?.kind === 'pinned') {
+      expect(pinned.total).toBe(1)
+      expect(typeof pinned.change.session.pinned_at).toBe('number')
+      expect(typeof pinned.change.session.closed_at).toBe('number')
+    } else {
+      expect.fail('expected pinned history_changed fixture')
+    }
+
+    expect(byName.get('history_changed_deleted.json')).toEqual({
+      kind: 'history_changed',
+      change: { kind: 'deleted', session_id: 'ses_a1b2c3d4' },
+      total: 0,
+    })
+    expect(byName.get('history_changed_reload.json')).toEqual({
+      kind: 'history_changed',
+      change: { kind: 'reload' },
+      total: 1,
+    })
   })
 
   it.each(samples)('%s is read by the connection without complaint', (_name, frame) => {

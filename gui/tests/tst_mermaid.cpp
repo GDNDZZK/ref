@@ -362,6 +362,17 @@ private slots:
 		QVERIFY(secondTex != nullptr);
 		QVERIFY(!secondTex->image().isNull());
 
+		const QString scaledUrl = service.urlFor(u"flowchart TD\n  Start --> End"_s, theme, 2.5);
+		QVERIFY(scaledUrl.contains(u"?dpr=2.500"_s));
+		QCOMPARE(MermaidService::keyForUrl(scaledUrl), id);
+		std::unique_ptr<QQuickImageResponse> scaledResp(provider.requestImageResponse(keyFromUrl(scaledUrl), QSize()));
+		QVERIFY(scaledResp != nullptr);
+		QSignalSpy scaledSpy(scaledResp.get(), &QQuickImageResponse::finished);
+		QTRY_COMPARE_WITH_TIMEOUT(scaledSpy.count(), 1, AsyncWaitTimeoutMs);
+		QVERIFY2(scaledResp->errorString().isEmpty(), qPrintable(scaledResp->errorString()));
+		std::unique_ptr<QQuickTextureFactory> scaledTex(scaledResp->textureFactory());
+		QVERIFY(scaledTex != nullptr);
+		QCOMPARE(scaledTex->image().devicePixelRatio(), 2.5);
 		// Invalid Mermaid source emits diagramFailed and populates errorFor().
 		QSignalSpy failedSpy(&service, &MermaidService::diagramFailed);
 		const QString badUrl = service.urlFor(u"not a valid mermaid diagram %%%%"_s, theme);

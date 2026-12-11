@@ -50,6 +50,10 @@ export interface CodeBlock extends BlockBase {
   text: string
 }
 
+export interface MathBlock extends BlockBase {
+  kind: 'math'
+  text: string
+}
 export interface ToolBlock extends BlockBase {
   kind: 'tool'
   callId: string
@@ -104,6 +108,7 @@ export type Block =
   | ReasoningBlock
   | MarkdownBlock
   | CodeBlock
+  | MathBlock
   | ToolBlock
   | ErrorBlock
   | MetaBlock

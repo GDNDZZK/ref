@@ -31,6 +31,7 @@ struct SessionJson
 	bool live = true;
 	std::optional<QString> parent{};
 	std::optional<qint64> pinnedAt{};
+	std::optional<qint64> closedAt{};
 };
 // A `SessionInfo` as the backend sends it.
 inline QJsonObject sessionInfoJson(const QString& id, const SessionJson& fields = {})
@@ -53,6 +54,10 @@ inline QJsonObject sessionInfoJson(const QString& id, const SessionJson& fields 
 	if(fields.pinnedAt)
 	{
 		obj.insert(QStringLiteral("pinned_at"), *fields.pinnedAt);
+	}
+	if(fields.closedAt)
+	{
+		obj.insert(QStringLiteral("closed_at"), *fields.closedAt);
 	}
 	return obj;
 }

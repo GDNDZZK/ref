@@ -6,7 +6,10 @@
 #include <QImage>
 #include <QMetaObject>
 #include <QQuickTextureFactory>
+#include <QUrlQuery>
 
+#include <algorithm>
+#include <cmath>
 #include <utility>
 
 using namespace Qt::StringLiterals;
@@ -23,9 +26,37 @@ const QString DefaultFontMono = u"monospace"_s;
 const QString DefaultRenderError = u"Failed to render diagram"_s;
 const QString DefaultRasterError = u"Failed to rasterize Mermaid SVG"_s;
 
+QString stripQuery(const QString& value)
+{
+	const qsizetype q = value.indexOf(u'?');
+	return q >= 0 ? value.sliced(0, q) : value;
+}
+
 QString keyFromUrlOrId(const QString& urlOrId)
 {
-	return urlOrId.startsWith(UrlPrefix) ? urlOrId.sliced(UrlPrefix.size()) : urlOrId;
+	const QString trimmed = stripQuery(urlOrId);
+	return trimmed.startsWith(UrlPrefix) ? trimmed.sliced(UrlPrefix.size()) : trimmed;
+}
+
+qreal dprFromId(const QString& id, qreal fallbackDpr)
+{
+	const qsizetype q = id.indexOf(u'?');
+	if(q < 0)
+	{
+		return fallbackDpr;
+	}
+	const QString dprStr = QUrlQuery(id.sliced(q + 1)).queryItemValue(u"dpr"_s);
+	if(dprStr.isEmpty())
+	{
+		return fallbackDpr;
+	}
+	bool ok = false;
+	const qreal parsed = dprStr.toDouble(&ok);
+	if(!ok || !std::isfinite(parsed) || parsed <= 0.0)
+	{
+		return fallbackDpr;
+	}
+	return std::max<qreal>(1.0, parsed);
 }
 
 MermaidTheme themeFromVariantMap(const QVariantMap& map)
@@ -171,7 +202,7 @@ MermaidRenderer& MermaidService::renderer()
 	return m_renderer;
 }
 
-QString MermaidService::urlFor(const QString& source, const QVariantMap& themeColors)
+QString MermaidService::urlFor(const QString& source, const QVariantMap& themeColors, qreal dpr)
 {
 	const MermaidTheme theme = themeFromVariantMap(themeColors);
 	const QByteArray payload = theme.cacheKey().toUtf8() + '\0' + source.toUtf8();
@@ -186,7 +217,12 @@ QString MermaidService::urlFor(const QString& source, const QVariantMap& themeCo
 			m_errors.remove(key);
 		}
 	}
-	return UrlPrefix + key;
+	const QString baseUrl = UrlPrefix + key;
+	if(std::isfinite(dpr) && dpr > 0.0)
+	{
+		return baseUrl + u"?dpr=%1"_s.arg(std::max<qreal>(1.0, dpr), 0, 'f', 3);
+	}
+	return baseUrl;
 }
 
 QString MermaidService::errorFor(const QString& url) const
@@ -206,7 +242,7 @@ QString MermaidService::errorFor(const QString& url) const
 
 QString MermaidService::keyForUrl(const QString& url)
 {
-	return url.startsWith(UrlPrefix) ? url.sliced(UrlPrefix.size()) : QString{};
+	return url.startsWith(UrlPrefix) ? stripQuery(url.sliced(UrlPrefix.size())) : QString{};
 }
 
 std::optional<MermaidService::CachedEntry> MermaidService::lookupCached(const QString& key) const
@@ -337,7 +373,9 @@ MermaidImageProvider::~MermaidImageProvider() = default;
 
 QQuickImageResponse* MermaidImageProvider::requestImageResponse(const QString& id, const QSize& requestedSize)
 {
-	auto* response = new MermaidImageResponse(m_service, id, requestedSize, m_devicePixelRatio);
+	const QString key = keyFromUrlOrId(id);
+	const qreal effectiveDpr = dprFromId(id, m_devicePixelRatio);
+	auto* response = new MermaidImageResponse(m_service, key, requestedSize, effectiveDpr);
 	if(!m_service)
 	{
 		QMetaObject::invokeMethod(response, [response]() {
@@ -346,18 +384,18 @@ QQuickImageResponse* MermaidImageProvider::requestImageResponse(const QString& i
 		return response;
 	}
 
-	if(const std::optional<MermaidService::CachedEntry> cached = m_service->lookupCached(id))
+	if(const std::optional<MermaidService::CachedEntry> cached = m_service->lookupCached(key))
 	{
 		QImage image;
 		QString error;
 		if(cached->ok)
 		{
 			QString rasterError;
-			image = rasterizeMermaidSvg(cached->svg, cached->logicalSize, m_devicePixelRatio, requestedSize, &rasterError);
+			image = rasterizeMermaidSvg(cached->svg, cached->logicalSize, effectiveDpr, requestedSize, &rasterError);
 			if(image.isNull())
 			{
 				error = rasterError;
-				m_service->recordError(id, error);
+				m_service->recordError(key, error);
 			}
 		}
 		else
@@ -371,7 +409,7 @@ QQuickImageResponse* MermaidImageProvider::requestImageResponse(const QString& i
 	}
 
 	QObject::connect(m_service, &MermaidService::diagramFinished, response, &MermaidImageResponse::onDiagramFinished, Qt::QueuedConnection);
-	m_service->requestRender(id);
+	m_service->requestRender(key);
 	return response;
 }
 

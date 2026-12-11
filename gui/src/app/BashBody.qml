@@ -6,9 +6,20 @@ import RefGui
 ToolBodyBase {
 	id: body
 
+	readonly property int defaultTimeoutSeconds: 120
+	readonly property int maxTimeoutSeconds: 3600
 	readonly property var meta: call.meta
-	readonly property string command: Fields.stringOf(call.inputObject, "command")
+	readonly property var input: call.inputObject
+	readonly property string command: Fields.stringOf(input, "command")
+	readonly property string cwd: Fields.stringOf(input, "cwd")
 	readonly property bool running: call.toolState === ToolState.running
+	readonly property bool active: call.toolState === ToolState.streaming
+		|| call.toolState === ToolState.awaitingPermission
+		|| call.toolState === ToolState.delayed
+		|| call.toolState === ToolState.running
+	readonly property bool hasExplicitTimeout: Fields.hasNumber(input, "timeout") && input.timeout >= 0
+	readonly property int explicitTimeout: hasExplicitTimeout ? Math.min(Math.floor(input.timeout), maxTimeoutSeconds) : -1
+	readonly property bool showTimeoutChip: hasExplicitTimeout || active
 	readonly property int liveTailLines: 20
 	readonly property var liveLines: call.liveOutput === "" ? [] : call.liveOutput.split("\n")
 	readonly property int earlierLines: Math.max(0, liveLines.length - liveTailLines)
@@ -25,6 +36,28 @@ ToolBodyBase {
 		copyable: true
 	}
 
+	Flow {
+		id: configFlow
+		objectName: "bashConfigFlow"
+		visible: body.showTimeoutChip || body.cwd !== ""
+		width: body.contentWidth
+		spacing: 6
+
+		ToolChip {
+			objectName: "bashTimeoutChip"
+			visible: body.showTimeoutChip
+			text: body.explicitTimeout === 0
+				? qsTr("no timeout")
+				: qsTr("timeout %1s").arg(body.hasExplicitTimeout ? body.explicitTimeout : body.defaultTimeoutSeconds)
+		}
+		ToolChip {
+			objectName: "bashCwdChip"
+			visible: body.cwd !== ""
+			text: qsTr("cwd %1").arg(body.cwd)
+			maxWidth: body.contentWidth
+			elideMode: Text.ElideMiddle
+		}
+	}
 	ToolSection {
 		visible: body.running && body.liveLines.length > 0
 		width: body.contentWidth

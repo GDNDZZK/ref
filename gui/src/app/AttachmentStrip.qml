@@ -18,7 +18,8 @@ ListView {
 	readonly property int tipDelay: 600
 	readonly property real hoverDim: 0.12
 	readonly property int cornerIcon: 20
-	function scaledPx(n) { return Math.max(1, Math.round(n * UiScale.factor)) }
+	// data:image/... URLs are not treated as scalable by Qt, so sourceSize must include Screen.devicePixelRatio.
+	function scaledPx(n) { return Math.max(1, Math.round(n * (Screen.devicePixelRatio || 1) * UiScale.factor)) }
 
 	signal removeRequested(int row)
 	signal previewRequested(int row)

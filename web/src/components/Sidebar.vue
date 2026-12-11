@@ -163,6 +163,12 @@ const visibleHistoryEntries = computed<HistoryVirtualEntry[]>(() => {
   return entries
 })
 
+function isHistoryAtTop(): boolean {
+  const el = historyEl.value
+  if (!el || totalHistoryCount.value <= 0) return true
+  return el.scrollTop <= HISTORY_ROW_HEIGHT
+}
+
 function syncHistoryViewport(): void {
   const el = historyEl.value
   if (!el) return
@@ -185,14 +191,15 @@ function ensureVisibleHistoryLoaded(): void {
 
 function onHistoryScroll(): void {
   syncHistoryViewport()
+  workspace.setHistoryAtTop(isHistoryAtTop())
   ensureVisibleHistoryLoaded()
 }
 
 function resetHistoryScroll(): void {
   historyScrollTop.value = 0
   if (historyEl.value) historyEl.value.scrollTop = 0
+  workspace.setHistoryAtTop(true)
 }
-
 watch(
   [
     () => workspace.historyQuery,

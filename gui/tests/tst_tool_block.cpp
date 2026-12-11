@@ -8,6 +8,7 @@
 #include "session_test_data.h"
 
 #include <QCoreApplication>
+#include <QJsonObject>
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QQuickItem>
@@ -18,6 +19,7 @@
 #include <QtTest>
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <memory>
 #include <utility>
 
@@ -146,6 +148,8 @@ private slots:
 	void scrubberIsMonotonicAndConstantSizeWithMixedMessageHeights();
 	void smoothScrollerHorizontalAndBoundsPropagation();
 	void loadOlderDoesNotChainWithoutUserScroll();
+	void grepBodyShowsFilterChipsWhileRunningAndWithoutMatches();
+	void bashBodyShowsTimeoutAndCwdBeforeCompletion();
 };
 
 void TestToolBlock::initTestCase()
@@ -1505,7 +1509,215 @@ void TestToolBlock::delayedToolBlockShowsDelayButtonsAndEmitsRunNowAndCancel()
 	QTRY_VERIFY(!cancelBtn->isVisible());
 	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
 }
+void TestToolBlock::grepBodyShowsFilterChipsWhileRunningAndWithoutMatches()
+{
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
 
+	const auto grepPart = [](ToolState state, const std::optional<QString>& output, const QJsonValue& meta) {
+		return refgui::proto::ToolPart{
+			.callId = u"call-grep"_s,
+			.name = u"grep"_s,
+			.purpose = u"Search symbol"_s,
+			.input = QJsonObject{
+				{u"pattern"_s, u"foo("_s},
+				{u"path"_s, u"gui/src/app"_s},
+				{u"glob"_s, u"*.qml"_s},
+				{u"literal"_s, true},
+				{u"ignore_case"_s, true},
+				{u"context"_s, 2},
+				{u"limit"_s, 50},
+			},
+			.state = state,
+			.output = output,
+			.meta = meta,
+			.time = refgui::test::StartTime,
+		};
+	};
+
+	ConversationModel model;
+	model.reset({
+		refgui::test::user(u"u1"_s, u"Find foo("_s),
+		refgui::test::assistant(u"a1"_s, {grepPart(ToolState::Running, std::nullopt, {})}, false),
+	});
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/ChatView.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	window.show();
+
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* view = qobject_cast<QQuickItem*>(created.get());
+	QVERIFY(view);
+	view->setParentItem(window.contentItem());
+	view->setWidth(WindowWidth);
+	view->setHeight(WindowHeight);
+	view->setProperty("model", QVariant::fromValue<QObject*>(&model));
+
+	int toolRow = -1;
+	for(int row = 0; row < model.rowCount(); ++row)
+	{
+		if(model.index(row).data(ConversationModel::KindRole).toString() == u"tool"_s)
+		{
+			toolRow = row;
+			break;
+		}
+	}
+	QVERIFY(toolRow >= 0);
+
+	QQuickItem* toolBlock = nullptr;
+	QTRY_VERIFY([&] {
+		QMetaObject::invokeMethod(view, "itemAtIndex", Q_RETURN_ARG(QQuickItem*, toolBlock), Q_ARG(int, toolRow));
+		return toolBlock != nullptr;
+	}());
+	QVERIFY(QMetaObject::invokeMethod(toolBlock, "toggleExpanded"));
+	QVERIFY(toolBlock->property("open").toBool());
+
+	const auto findByName = [](QQuickItem* root, const QString& name) -> QQuickItem* {
+		const std::function<QQuickItem*(QQuickItem*)> walk = [&](QQuickItem* item) -> QQuickItem* {
+			if(!item)
+				return nullptr;
+			if(item->objectName() == name)
+				return item;
+			for(QQuickItem* child : item->childItems())
+			{
+				if(QQuickItem* found = walk(child))
+					return found;
+			}
+			return nullptr;
+		};
+		return walk(root);
+	};
+
+	QQuickItem* filtersFlow = nullptr;
+	QTRY_VERIFY([&] {
+		filtersFlow = findByName(toolBlock, u"grepFiltersFlow"_s);
+		return filtersFlow != nullptr && filtersFlow->isVisible();
+	}());
+	const auto chipText = [&](const QString& objName) -> QString {
+		QQuickItem* chip = findByName(filtersFlow, objName);
+		return (chip && chip->isVisible()) ? chip->property("text").toString() : QString();
+	};
+	QCOMPARE(chipText(u"grepPatternChip"_s), u"foo("_s);
+	QCOMPARE(chipText(u"grepPathChip"_s), u"path gui/src/app"_s);
+	QCOMPARE(chipText(u"grepGlobChip"_s), u"glob *.qml"_s);
+	QCOMPARE(chipText(u"grepLiteralChip"_s), u"literal"_s);
+	QCOMPARE(chipText(u"grepIgnoreCaseChip"_s), u"ignore case"_s);
+	QCOMPARE(chipText(u"grepContextChip"_s), u"context 2"_s);
+	QCOMPARE(chipText(u"grepLimitChip"_s), u"limit 50"_s);
+
+	model.setPart(u"a1"_s, 0, grepPart(ToolState::Done, u"No matches found."_s, QJsonObject{{u"matches"_s, 0}, {u"files"_s, 0}}));
+	QTRY_VERIFY(filtersFlow->isVisible());
+	QCOMPARE(chipText(u"grepPatternChip"_s), u"foo("_s);
+	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
+}
+
+void TestToolBlock::bashBodyShowsTimeoutAndCwdBeforeCompletion()
+{
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+
+	const auto bashPart = [](ToolState state, const QJsonObject& input, const std::optional<QString>& output = std::nullopt) {
+		return refgui::proto::ToolPart{
+			.callId = u"call-bash"_s,
+			.name = u"bash"_s,
+			.purpose = u"Run command"_s,
+			.input = input,
+			.state = state,
+			.output = output,
+			.time = refgui::test::StartTime,
+		};
+	};
+
+	ConversationModel model;
+	model.reset({
+		refgui::test::user(u"u1"_s, u"Run sleep"_s),
+		refgui::test::assistant(u"a1"_s, {bashPart(ToolState::Running, QJsonObject{{u"command"_s, u"sleep 1"_s}})}, false),
+	});
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/ChatView.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	window.show();
+
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* view = qobject_cast<QQuickItem*>(created.get());
+	QVERIFY(view);
+	view->setParentItem(window.contentItem());
+	view->setWidth(WindowWidth);
+	view->setHeight(WindowHeight);
+	view->setProperty("model", QVariant::fromValue<QObject*>(&model));
+
+	int toolRow = -1;
+	for(int row = 0; row < model.rowCount(); ++row)
+	{
+		if(model.index(row).data(ConversationModel::KindRole).toString() == u"tool"_s)
+		{
+			toolRow = row;
+			break;
+		}
+	}
+	QVERIFY(toolRow >= 0);
+
+	QQuickItem* toolBlock = nullptr;
+	QTRY_VERIFY([&] {
+		QMetaObject::invokeMethod(view, "itemAtIndex", Q_RETURN_ARG(QQuickItem*, toolBlock), Q_ARG(int, toolRow));
+		return toolBlock != nullptr;
+	}());
+	QVERIFY(QMetaObject::invokeMethod(toolBlock, "toggleExpanded"));
+	QVERIFY(toolBlock->property("open").toBool());
+
+	const auto findByName = [](QQuickItem* root, const QString& name) -> QQuickItem* {
+		const std::function<QQuickItem*(QQuickItem*)> walk = [&](QQuickItem* item) -> QQuickItem* {
+			if(!item)
+				return nullptr;
+			if(item->objectName() == name)
+				return item;
+			for(QQuickItem* child : item->childItems())
+			{
+				if(QQuickItem* found = walk(child))
+					return found;
+			}
+			return nullptr;
+		};
+		return walk(root);
+	};
+
+	QQuickItem* configFlow = nullptr;
+	QQuickItem* timeoutChip = nullptr;
+	QQuickItem* cwdChip = nullptr;
+	QTRY_VERIFY([&] {
+		configFlow = findByName(toolBlock, u"bashConfigFlow"_s);
+		timeoutChip = findByName(toolBlock, u"bashTimeoutChip"_s);
+		cwdChip = findByName(toolBlock, u"bashCwdChip"_s);
+		return configFlow != nullptr && timeoutChip != nullptr && cwdChip != nullptr && timeoutChip->isVisible();
+	}());
+	QCOMPARE(timeoutChip->property("text").toString(), u"timeout 120s"_s);
+	QVERIFY(!cwdChip->isVisible());
+
+	// Once done without explicit timeout, the default timeout chip hides.
+	model.setPart(u"a1"_s, 0, bashPart(ToolState::Done, QJsonObject{{u"command"_s, u"sleep 1"_s}}, u"ok"_s));
+	QTRY_VERIFY(!timeoutChip->isVisible());
+	QVERIFY(!configFlow->isVisible());
+
+	// Explicit timeout=0 and cwd remain visible across running and done states.
+	model.setPart(u"a1"_s, 0, bashPart(ToolState::Running, QJsonObject{{u"command"_s, u"sleep 1"_s}, {u"timeout"_s, 0}, {u"cwd"_s, u"/tmp/work"_s}}));
+	QTRY_VERIFY(timeoutChip->isVisible() && cwdChip->isVisible());
+	QCOMPARE(timeoutChip->property("text").toString(), u"no timeout"_s);
+	QCOMPARE(cwdChip->property("text").toString(), u"cwd /tmp/work"_s);
+
+	model.setPart(u"a1"_s, 0, bashPart(ToolState::Done, QJsonObject{{u"command"_s, u"sleep 1"_s}, {u"timeout"_s, 45}, {u"cwd"_s, u"/tmp/work"_s}}, u"ok"_s));
+	QTRY_VERIFY(timeoutChip->isVisible() && cwdChip->isVisible());
+	QCOMPARE(timeoutChip->property("text").toString(), u"timeout 45s"_s);
+	QCOMPARE(cwdChip->property("text").toString(), u"cwd /tmp/work"_s);
+	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
+}
 
 QTEST_MAIN(TestToolBlock)
 #include "tst_tool_block.moc"
