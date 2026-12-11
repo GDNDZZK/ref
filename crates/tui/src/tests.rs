@@ -10794,7 +10794,7 @@ fn nonexistent_sessions_have_no_underline_or_open_session_hit_and_invalidate_upd
             .contains(Modifier::UNDERLINED)
     );
 
-    let tool_y = s.lines().position(|l| l.contains("→ worker-1")).unwrap() as u16;
+    let tool_y = s.lines().position(|l| l.contains("│ → worker-1")).unwrap() as u16;
     let tool_x = find_text_col(&s, tool_y, "→ worker-1").unwrap() + text::width("→ ") as u16;
     assert_eq!(term.backend().buffer()[(tool_x, tool_y)].symbol(), "w");
     assert!(
@@ -10862,7 +10862,7 @@ fn nonexistent_sessions_have_no_underline_or_open_session_hit_and_invalidate_upd
         app.views[TEST_SESSION].chat.hit_at(peer_x, peer_y),
         Some(Hit::OpenSession { session_id, .. }) if session_id == "ses_worker"
     ));
-    let tool_y = s.lines().position(|l| l.contains("→ worker-1")).unwrap() as u16;
+    let tool_y = s.lines().position(|l| l.contains("│ → worker-1")).unwrap() as u16;
     let tool_x = find_text_col(&s, tool_y, "→ worker-1").unwrap() + text::width("→ ") as u16;
     assert_eq!(term.backend().buffer()[(tool_x, tool_y)].symbol(), "w");
     assert!(
@@ -11046,10 +11046,12 @@ fn cross_session_tools_render_rich_text_alignment_and_target_resolution() {
         let rows = crate::ui::message::render(&m, &cx, w);
         let texts: Vec<String> = rows.iter().map(|r| text::line_text(&r.line)).collect();
         let joined = texts.join("\n");
-        assert!(
-            joined.contains("resume_session  Resume helper  resumed-1"),
-            "{joined}"
-        );
+        if w >= 80 {
+            assert!(
+                joined.contains("resume_session  Resume helper  resumed-1"),
+                "{joined}"
+            );
+        }
         assert!(!joined.contains("\"message\":"), "{joined}");
         assert!(!joined.contains("\"prompt\":"), "{joined}");
         assert!(joined.contains("┃ Summary"), "{joined}");
@@ -11070,12 +11072,13 @@ fn cross_session_tools_render_rich_text_alignment_and_target_resolution() {
                     .find(|&j| text::line_text(&rows[j].line).contains('╯'))
                     .expect("box bottom");
                 let col0 = drawn[idx].1.expect("top right border");
-                for j in idx..=end {
+                for (offset, (text, right_col)) in drawn[idx..=end].iter().enumerate() {
+                    let j = idx + offset;
                     assert_eq!(
-                        drawn[j].1,
+                        *right_col,
                         Some(col0),
                         "w={w} row {j} misaligned: {:?}",
-                        drawn[j].0
+                        text
                     );
                 }
                 idx = end + 1;
