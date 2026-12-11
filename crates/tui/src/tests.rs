@@ -12073,6 +12073,7 @@ fn history_changed_invalidates_resolved_sessions_and_clears_deleted_session_link
         .unwrap()
         .load_snapshot(SessionSnapshot {
             info,
+            messages: vec![peer_msg, assistant_msg],
             more_before: false,
             total_messages: 2,
             start_seq: 0,

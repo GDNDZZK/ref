@@ -607,7 +607,7 @@ pub struct App {
     history_inflight: bool,
     history_page_inflight: bool,
     /// Cached cross-session query resolutions (`query -> Some(session_id) | None`).
-    resolved_sessions: HashMap<String, Option<String>>,
+    pub(crate) resolved_sessions: HashMap<String, Option<String>>,
     /// Queries currently in flight via `Request::ResolveSessions`.
     resolving_sessions: HashSet<String>,
     /// Generation counter for invalidating stale `ResolveSessions` responses.

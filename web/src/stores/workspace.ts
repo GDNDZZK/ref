@@ -284,15 +284,19 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     ) {
       return true
     }
-    const message =
-      error instanceof Error
-        ? error.message
-        : typeof error === 'object' &&
-            error !== null &&
-            'message' in error &&
-            typeof (error as { message?: unknown }).message === 'string'
-          ? (error as { message: string }).message
-          : String(error)
+    let message: string
+    if (error instanceof Error) {
+      message = error.message
+    } else if (
+      typeof error === 'object' &&
+      error !== null &&
+      'message' in error &&
+      typeof (error as { message?: unknown }).message === 'string'
+    ) {
+      message = (error as { message: string }).message
+    } else {
+      message = String(error)
+    }
     const lower = message.toLowerCase()
     return lower.includes('unknown variant') && lower.includes('resolve_sessions')
   }
