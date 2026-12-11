@@ -7,10 +7,10 @@
   </picture>
 </h1>
 
-**A coding agent harness with a pure Rust backend and terminal (`ref-server`, `ref`), a native Qt desktop GUI (`ref-gui`), and a lightweight browser UI (`ref-web`).**
+**A coding agent harness with a pure Rust backend and terminal frontend (`ref-server`, `ref`), a native Qt desktop GUI (`ref-gui`), and a lightweight WebUI (`ref-web`).**
 
-Sessions run inside `ref-server` with SQLite persistence, separate from the interfaces that display them.
-Multiple sessions work side by side, coordinate via cross-session primitives, and stay open for seamless handoff across terminal, desktop, and browser.
+Sessions run inside the `ref-server` backend with SQLite persistence, completely separate from the frontends that display them.
+Multiple sessions work side by side, coordinate via cross-session primitives, and stay open for seamless handoff across Terminal (TUI), Desktop (GUI), and WebUI.
 
 [![CI](https://github.com/GDNDZZK/ref/actions/workflows/ci.yml/badge.svg)](https://github.com/GDNDZZK/ref/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/GDNDZZK/ref?sort=semver)](https://github.com/GDNDZZK/ref/releases/latest)
@@ -32,16 +32,17 @@ Multiple sessions work side by side, coordinate via cross-session primitives, an
 ## Features
 
 - **Pure Rust backend & terminal (`ref-server`, `ref`, `ref-web`).** Unlike Node/Bun-based harnesses, `ref-server`, `ref`, and `ref-web` are native Rust binaries with zero runtime dependencies, fast cold starts, and low resident memory—backed by incremental SQLite persistence (`ref.db`) for hosting many concurrent sessions over long runs.
-- **Native Qt desktop (`ref-gui`), not Electron.** Built directly on Qt 6 / Qt Quick instead of a bundled browser shell, `ref-gui` stays responsive under high-concurrency split views and provides a native two-state always-on-top floating ball and system notifications. Alongside it, `ref-web` serves an embedded lightweight Vue 3 UI (with optional HTTPS and XChaCha20-Poly1305 channel sealing) for cross-device, mobile, and LAN access.
-- **Complete server–interface separation.** `ref-server` runs sessions, the agent loop, LLM calls, tools, and permissions; `ref`, `ref-gui`, and `ref-web` share the same backend, support interactive hot-switching between local and remote endpoints (temporary or saved default), and let terminal, desktop, and browser view and hand off the same session simultaneously. A lazily started local `ref-server` exits when the last window disconnects; start `ref-server` yourself to keep sessions running with no window open.
-- **First-class multi-session orchestration & split monitoring.** Sub-sessions have independent identities (unique peer names, creators, and root-task tracking) and backend cross-session primitives (`create_session`, `send_message`, `message_status`, `read_session`, `resume_session`, `close_session`, `list_sessions`). Split view tiles all background sessions live with root-task color coding, direct-parent creator filtering, click-again unfocus, and instant takeover on the focused tile; stash groups save and restore working sets of live sessions in bulk.
+- **Native Qt desktop GUI (`ref-gui`), not Electron.** Built directly on Qt 6 / Qt Quick instead of a bundled browser shell, `ref-gui` stays responsive under high-concurrency split views and provides a native two-state always-on-top floating ball and system notifications.
+- **Lightweight WebUI (`ref-web`).** A single Rust binary embeds a lightweight Vue 3 WebUI with no separate frontend server to deploy, supporting optional HTTPS and XChaCha20-Poly1305 channel sealing for phone, tablet, cross-device, and LAN access.
+- **Complete backend–frontend separation.** The `ref-server` backend runs sessions, the agent loop, LLM calls, tools, and permissions; Terminal (TUI), Desktop (GUI), and WebUI are independent frontends sharing the same backend, with interactive hot-switching between local and remote backends (temporary or saved default) and simultaneous multi-frontend handoff on the same session. A lazily started local `ref-server` exits when the last frontend disconnects; start `ref-server` yourself to keep sessions running with no frontend attached.
+- **First-class multi-session orchestration, split monitoring & session stashing.** Sub-sessions have independent identities (unique peer names, creators, and root-task tracking) and backend cross-session primitives (`create_session`, `send_message`, `message_status`, `read_session`, `resume_session`, `close_session`, `list_sessions`). Split view tiles all background sessions live with root-task color coding, direct-parent creator filtering, click-again unfocus, and instant takeover on the focused tile; built-in **Stash groups** let you pack a whole working set of live sessions under a name to clear the workspace and restore the entire group in one click later.
 - **Engineered for large repositories & ultra-long sessions.** Hashline-anchored edits (`[path#TAG]`) detect or remap stale file views instead of corrupting files; per-tool permissions (`allow` / `ask` / `deny` by command, path, and URL patterns) pair with edit/write preview diffs and cancellable pre-execution countdowns; SQLite range loading plus a continuous sliding message window (default 50 messages) lets transcripts with tens of thousands of messages open instantaneously; ref also renders Mermaid diagrams, LaTeX math, and CJK-friendly Markdown, and includes a zero-request drag scrubber, `N / total` jump navigation, automatic context compaction, unlimited retries for rate limits and outages, and automatic image downscaling.
 - **Open multi-provider stack, visual config & MCP.** Supports Anthropic Messages, OpenAI Responses, and any OpenAI-compatible Chat Completions endpoint (with per-agent and `small_model` reasoning variants; no native Gemini or Bedrock client), MCP servers over stdio and Streamable HTTP, a built-in visual `ref.json` multi-profile editor with hot reload, and full English / Simplified Chinese UI.
 - **Linux, macOS, and Windows**, on x86_64 and arm64.
 
-## Interfaces
+## Frontends
 
-All three show the same sessions, and a session can be open in several of them at once.
+All three frontends show the same sessions from one backend, and a session can be open in several of them at once.
 
 <div align="center">
 
@@ -49,13 +50,13 @@ All three show the same sessions, and a session can be open in several of them a
 
 <sub><b>Desktop GUI</b> (<code>ref-gui</code>). A tool waits for permission: allow (<code>Ctrl+Enter</code> / <code>Cmd+Enter</code>), allow for the session (<code>Ctrl+Shift+Enter</code> / <code>Cmd+Shift+Enter</code>), or deny (<code>Esc</code>).</sub>
 
-<img src="docs/images/web-split-view.png" alt="ref-web: the split view in a browser" width="720">
+<img src="docs/images/web-split-view.png" alt="ref-web: the split view in the WebUI" width="720">
 
-<sub><b>Browser</b> (<code>ref-web</code>). The same interface, here with the split view.</sub>
+<sub><b>WebUI</b> (<code>ref-web</code>). Consistent layout in the browser, here showing split view.</sub>
 
 <img src="docs/images/tui-main.png" alt="ref in the terminal" width="960">
 
-<sub><b>Terminal</b> (<code>ref</code>). Tool calls, replies, and the input box; the sidebar shows the session, its to-do list, and live sessions.</sub>
+<sub><b>Terminal (TUI)</b> (<code>ref</code>). Tool calls, replies, and the input box; the sidebar shows the session, its to-do list, and live sessions.</sub>
 
 </div>
 
@@ -63,13 +64,13 @@ All three show the same sessions, and a session can be open in several of them a
 
 ### Download
 
-Pick an interface, then get the archive for your system from the [latest release](https://github.com/GDNDZZK/ref/releases/latest). Every archive includes the interface, `ref-server` (the backend), both READMEs, the license, and `docs/`.
+Pick a frontend, then get the archive for your system from the [latest release](https://github.com/GDNDZZK/ref/releases/latest). Every archive includes that frontend, `ref-server` (the backend), both READMEs, the license, and `docs/`.
 
-| Interface | Archive | Contents |
+| Frontend | Archive | Contents |
 |---|---|---|
 | Terminal (TUI) | `ref-tui-<version>-<platform>` | `ref`, `ref-server` |
 | Desktop (GUI) | `ref-gui-<version>-<platform>` | `ref-gui` (on macOS `ref.app`), the libraries it needs, `ref-server` |
-| Browser (Web) | `ref-web-<version>-<platform>` | `ref-web`, `ref-server` |
+| WebUI | `ref-web-<version>-<platform>` | `ref-web`, `ref-server` |
 | All | `ref-all-<version>-<platform>` | `ref`, `ref-gui`, `ref-web`, `ref-server` |
 
 | System | `<platform>` and file type |
@@ -81,7 +82,7 @@ Pick an interface, then get the archive for your system from the [latest release
 | Windows x86_64 | `x86_64-pc-windows-msvc.zip` |
 | Windows arm64 | `aarch64-pc-windows-msvc.zip` |
 
-For example, `ref-tui-v0.2.7-x86_64-unknown-linux-gnu.tar.gz`. Unpack it and put the programs **in the same directory** on your `PATH`; each interface looks for `ref-server` next to itself:
+For example, `ref-tui-v0.2.7-x86_64-unknown-linux-gnu.tar.gz`. Unpack it and put the programs **in the same directory** on your `PATH`; each frontend looks for `ref-server` next to itself:
 
 ```bash
 tar -xzf ref-tui-*.tar.gz
@@ -90,7 +91,7 @@ install -m 755 ref-tui-*/ref ref-tui-*/ref-server ~/.local/bin/
 
 The GUI archives are folders that must stay intact: `ref-gui` looks for its libraries, plugins, and `ref-server` in its own folder. Unpack the folder where you want to keep it and run `ref-gui` from there.
 
-All interfaces share one backend. If you install several, any of them connects to the already running backend.
+All frontends share one backend. If you install several, any of them connects to the already running backend.
 
 - **Linux**: `ref`, `ref-web`, and `ref-server` need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, RHEL 10, Arch, and newer). NixOS needs `programs.nix-ld.enable = true`.
 - **Linux GUI**: requires glibc 2.38 and the C++ runtime of GCC 13 (`libstdc++` with `CXXABI_1.3.14`): Ubuntu 24.04, Debian 13, Fedora 39, Arch, and newer. It does not start on Ubuntu 22.04 or Debian 12; in the `ref-all` archive only the GUI is affected there. It runs natively on Wayland when `WAYLAND_DISPLAY` is set and falls back to X11 (or XWayland). It requires these system libraries, most of which are already installed on desktop systems: `libwayland-client0`, `libwayland-cursor0`, `libwayland-egl1`, `libxcb-cursor0`, `libxkbcommon-x11-0`, `libxcb-icccm4`, `libxcb-image0`, `libxcb-keysyms1`, `libxcb-randr0`, `libxcb-render-util0`, `libxcb-shape0`, `libxcb-xkb1`, `libegl1`, `libfontconfig1`, and `libdbus-1-3` (Debian and Ubuntu package names). To add `ref` to your application menu (required on Wayland for the window icon), copy the desktop file and the icon, and link the program into your `PATH`:
@@ -123,9 +124,9 @@ The GUI is built separately with CMake and Qt; see [Development](docs/developmen
 2. Run `ref` in your project directory.
 3. Type a task and press `enter`.
 
-To use a desktop window instead, run `ref-gui` in your project directory ([Desktop GUI](docs/gui.md)); for the browser, run `ref-web` ([Web UI](docs/web.md)) to open the page.
+To use the desktop frontend, run `ref-gui` in your project directory ([Desktop GUI](docs/gui.md)); for the WebUI, run `ref-web` ([WebUI](docs/web.md)) to open the page.
 
-Keys in the terminal UI:
+Keys in the Terminal (TUI):
 
 | Key | Action |
 |---|---|
@@ -140,12 +141,11 @@ Keys in the terminal UI:
 
 | Document | Contents |
 |---|---|
-| [Using ref](docs/usage.md) | Sessions, the screen, prompts, keybindings, slash commands, split view, working with several sessions |
+| [Using ref](docs/usage.md) | Sessions, the TUI frontend, prompts, keybindings, slash commands, split view, stash groups, and multi-session collaboration |
 | [Configuration](docs/configuration.md) | Visual editor, profiles, and hot reload; every configuration key: providers and models, agents, permissions, delays, compaction, MCP, commands, instructions, and skills |
 | [Tools](docs/tools.md) | What the model can do: file tools, bash, webfetch, image handling, context, and cross-session tools |
 | [Desktop GUI](docs/gui.md) | `ref-gui`: installing, starting, the window, split view, conversation, shortcuts, settings, notifications |
-| [Web UI](docs/web.md) | `ref-web`: starting, signing in, opening it to the network, using the page, shortcuts, notifications, developing the page |
-| [Command line](docs/cli.md) | `ref`, `ref-gui`, `ref-web`, and `ref-server` options, remote backends, files, and environment variables |
+| [WebUI](docs/web.md) | `ref-web`: starting, signing in, opening it to the network, using the page, shortcuts, notifications, developing the page |
 | [Development](docs/development.md) | Building, tests, crate layout, CI and releases |
 
 ## Acknowledgements
