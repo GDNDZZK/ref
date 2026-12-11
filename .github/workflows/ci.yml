@@ -100,7 +100,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025, macos-15-intel]
+        os: [ubuntu-24.04, windows-2025, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -124,6 +124,7 @@ jobs:
 
       - uses: ./.github/actions/gui-build
         with:
+          cache-key: ci
           cmake-args: -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
 
       - name: Test
@@ -199,6 +200,7 @@ jobs:
       - uses: ./.github/actions/gui-build
         with:
           build-type: Debug
+          cache-key: ci-asan
           cmake-args: -DREFGUI_SANITIZE=ON -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
 
       # Any ASan, UBSan or LeakSanitizer report ends the test that hit it with an error.

@@ -134,6 +134,8 @@ QT_QPA_PLATFORM=offscreen QML_IMPORT_PATH=$REF_DEPS_DIR/prefix/lib/qml \
   ctest --test-dir gui/build --output-on-failure
 ```
 
+Pass `-DREF_GUI_BUILD_TESTS=OFF` at configure time to skip building the GUI test suite.
+
 `ref-gui` loads KSyntaxHighlighting's QML module at run time. It sits in `$REF_DEPS_DIR/prefix/lib/qml`, so that directory must be in `QML_IMPORT_PATH` when you run the program from the build folder. A deployed package carries the module itself.
 
 ### Deploying
@@ -162,8 +164,8 @@ scripts/package.sh --version v0.2.6 --target x86_64-unknown-linux-gnu \
 
 Two GitHub Actions workflows live in `.github/workflows/`. Both build the frontend first with the actions in `.github/actions/` (Node 24, pnpm with a cached store, `pnpm install --frozen-lockfile`, `pnpm build`).
 
-- **`ci.yml`** runs on every push and pull request: `cargo fmt --check` and `cargo clippy -D warnings` on Linux, `cargo test` on Linux, macOS (Intel) and Windows, `pnpm check` for the frontend, the GUI build with its tests (`ctest`) on the same three systems, and `gui tests with ASan and UBSan` (`gui-sanitizers`) on Linux. The GUI libraries come from `gui/scripts` and are cached by the hash of those scripts. When tests or the frontend check fail, their output is repeated in the run summary.
-- **`release.yml`** runs when a `v*` tag is pushed. Its jobs, in order: build the frontend once; build `ref`, `ref-server` and `ref-web` for six targets on native runners (one `cargo build --release --workspace` per target); build and deploy the GUI for each target and pack the four archives with `scripts/package.sh`, then check the GUI archive with `scripts/verify-gui-package.sh`; write the `SHA256SUMS` file and, for tags, publish a GitHub Release. Every package job lists the archive sizes in the run summary.
+- **`ci.yml`** runs on every push and pull request: `cargo fmt --check` and `cargo clippy -D warnings` on Linux, `cargo test` on Linux, macOS (Apple Silicon) and Windows, `pnpm check` for the frontend, the GUI build with its tests (`ctest`) on the same three systems, and `gui tests with ASan and UBSan` (`gui-sanitizers`) on Linux. The GUI libraries come from `gui/scripts` and are cached by the hash of those scripts, and the GUI C++ compilation is cached with `ccache`. When tests or the frontend check fail, their output is repeated in the run summary.
+- **`release.yml`** runs when a `v*` tag is pushed. Its jobs: build the frontend once; in parallel, build `ref`, `ref-server` and `ref-web` for six targets on native runners (`build`, one `cargo build --release --workspace` per target) and build and deploy the GUI for each target (`gui`, with `-DREF_GUI_BUILD_TESTS=OFF`); pack the four archives with `scripts/package.sh` and check the GUI archive with `scripts/verify-gui-package.sh`; write the `SHA256SUMS` file and, for tags, publish a GitHub Release. Every package job lists the archive sizes in the run summary.
 
 | Target | Runner (Linux GUI and packaging) | Archive |
 |---|---|---|

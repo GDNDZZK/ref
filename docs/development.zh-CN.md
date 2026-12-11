@@ -134,6 +134,8 @@ QT_QPA_PLATFORM=offscreen QML_IMPORT_PATH=$REF_DEPS_DIR/prefix/lib/qml \
   ctest --test-dir gui/build --output-on-failure
 ```
 
+配置时传入 `-DREF_GUI_BUILD_TESTS=OFF` 可跳过构建 GUI 测试套件。
+
 `ref-gui` 在运行时加载 KSyntaxHighlighting 的 QML 模块。它位于 `$REF_DEPS_DIR/prefix/lib/qml`，所以从构建目录运行程序时，这个目录必须在 `QML_IMPORT_PATH` 中。部署后的包自带这个模块。
 
 ### 部署
@@ -162,8 +164,8 @@ scripts/package.sh --version v0.2.6 --target x86_64-unknown-linux-gnu \
 
 `.github/workflows/` 中有两个 GitHub Actions 工作流。两者都先用 `.github/actions/` 中的 action 构建前端（Node 24、带缓存的 pnpm、`pnpm install --frozen-lockfile`、`pnpm build`）。
 
-- **`ci.yml`** 在每次推送和 Pull Request 时运行：在 Linux 上执行 `cargo fmt --check` 和 `cargo clippy -D warnings`，在 Linux、macOS（Intel）和 Windows 上执行 `cargo test`，运行前端的 `pnpm check`，在同样三个系统上构建 GUI 并运行它的测试（`ctest`），并在 Linux 上运行 `gui tests with ASan and UBSan`（`gui-sanitizers`）。GUI 的依赖库来自 `gui/scripts`，按这些脚本的哈希缓存。测试或前端检查失败时，失败输出会在运行摘要中再显示一次。
-- **`release.yml`** 在推送 `v*` 标签时运行。它的任务依次是：构建一次前端；在原生 runner 上为六个目标构建 `ref`、`ref-server` 和 `ref-web`（每个目标执行一次 `cargo build --release --workspace`）；为每个目标构建并部署 GUI，用 `scripts/package.sh` 打出四个压缩包，再用 `scripts/verify-gui-package.sh` 检查 GUI 压缩包；生成 `SHA256SUMS` 文件，标签触发时发布 GitHub Release。每个打包任务都会在运行摘要中列出各压缩包的体积。
+- **`ci.yml`** 在每次推送和 Pull Request 时运行：在 Linux 上执行 `cargo fmt --check` 和 `cargo clippy -D warnings`，在 Linux、macOS（Apple Silicon）和 Windows 上执行 `cargo test`，运行前端的 `pnpm check`，在同样三个系统上构建 GUI 并运行它的测试（`ctest`），并在 Linux 上运行 `gui tests with ASan and UBSan`（`gui-sanitizers`）。GUI 的依赖库来自 `gui/scripts`，按这些脚本的哈希缓存，GUI 的 C++ 编译通过 `ccache` 缓存。测试或前端检查失败时，失败输出会在运行摘要中再显示一次。
+- **`release.yml`** 在推送 `v*` 标签时运行。它的任务包括：构建一次前端；随后并行在原生 runner 上为六个目标构建 `ref`、`ref-server` 和 `ref-web`（`build`，每个目标执行一次 `cargo build --release --workspace`）以及为每个目标构建并部署 GUI（`gui`，传入 `-DREF_GUI_BUILD_TESTS=OFF` 跳过测试）；接着用 `scripts/package.sh` 打出四个压缩包，并用 `scripts/verify-gui-package.sh` 检查 GUI 压缩包；最后生成 `SHA256SUMS` 文件，标签触发时发布 GitHub Release。每个打包任务都会在运行摘要中列出各压缩包的体积。
 
 | 目标 | Runner（Linux 的 GUI 与打包） | 压缩包 |
 |---|---|---|

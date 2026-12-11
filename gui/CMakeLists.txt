@@ -21,9 +21,15 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(QT_QML_GENERATE_QMLLS_INI ON)
 
+option(REF_GUI_BUILD_TESTS "Build the ref-gui test suite" ON)
+
 # 6.10 is the floor imposed by KSyntaxHighlighting.
 set(REFGUI_QT_MIN 6.10)
-find_package(Qt6 ${REFGUI_QT_MIN} REQUIRED COMPONENTS Core Gui Network WebSockets Qml Quick QuickControls2 Svg LinguistTools Test)
+set(REFGUI_QT_COMPONENTS Core Gui Network WebSockets Qml Quick QuickControls2 Svg LinguistTools)
+if(REF_GUI_BUILD_TESTS)
+	list(APPEND REFGUI_QT_COMPONENTS Test)
+endif()
+find_package(Qt6 ${REFGUI_QT_MIN} REQUIRED COMPONENTS ${REFGUI_QT_COMPONENTS})
 if(UNIX AND NOT APPLE)
 	# System notifications talk to the desktop over D-Bus.
 	find_package(Qt6 ${REFGUI_QT_MIN} REQUIRED COMPONENTS DBus)
@@ -43,5 +49,7 @@ add_subdirectory(src/math)
 
 add_subdirectory(src)
 
-enable_testing()
-add_subdirectory(tests)
+if(REF_GUI_BUILD_TESTS)
+	enable_testing()
+	add_subdirectory(tests)
+endif()
