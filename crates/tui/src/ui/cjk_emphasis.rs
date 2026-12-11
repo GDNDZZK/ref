@@ -574,20 +574,20 @@ fn match_math_span(run: &str, start: usize) -> Option<usize> {
 
 fn match_angle_autolink_or_html(run: &str, start: usize) -> Option<usize> {
     let tail = &run[start..];
-    if tail.starts_with("<!--") {
-        if tail.as_bytes().get(4) == Some(&b'>') {
+    if let Some(rest) = tail.strip_prefix("<!--") {
+        if rest.starts_with('>') {
             return Some(start + 5);
         }
-        if tail[4..].starts_with("->") {
+        if rest.starts_with("->") {
             return Some(start + 6);
         }
-        return tail[4..].find("-->").map(|p| start + 4 + p + 3);
+        return rest.find("-->").map(|p| start + 4 + p + 3);
     }
-    if tail.starts_with("<?") {
-        return tail[2..].find("?>").map(|p| start + 2 + p + 2);
+    if let Some(rest) = tail.strip_prefix("<?") {
+        return rest.find("?>").map(|p| start + 2 + p + 2);
     }
-    if tail.starts_with("<![CDATA[") {
-        return tail[9..].find("]]>").map(|p| start + 9 + p + 3);
+    if let Some(rest) = tail.strip_prefix("<![CDATA[") {
+        return rest.find("]]>").map(|p| start + 9 + p + 3);
     }
 
     let bytes = run.as_bytes();
@@ -668,7 +668,8 @@ fn is_uri_autolink(inner: &str) -> bool {
     let Some(first) = chars.next() else {
         return false;
     };
-    (MIN_AUTOLINK_SCHEME_LEN..=MAX_AUTOLINK_SCHEME_LEN).contains(&scheme.len())
+    first.is_ascii_alphabetic()
+        && (MIN_AUTOLINK_SCHEME_LEN..=MAX_AUTOLINK_SCHEME_LEN).contains(&scheme.len())
         && chars.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 

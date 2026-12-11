@@ -1745,7 +1745,7 @@ mod tests {
         let spans = all_spans(src, 80);
         for s in &spans {
             assert!(
-                !super::cjk_emphasis::SENTINEL_CANDIDATES
+                !crate::ui::cjk_emphasis::SENTINEL_CANDIDATES
                     .iter()
                     .any(|&cand| s.content.contains(cand)),
                 "sentinel leaked into span: {:?}",
