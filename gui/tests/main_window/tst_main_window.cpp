@@ -7313,8 +7313,15 @@ void TestMainWindow::sessionMessagesFoldRenderRichContentAndJumpToSource()
 		createRich = findByTypePrefix(createOkBlock, "RichContent_QMLTYPE");
 		return createRich != nullptr && createRich->isVisible() && createRich->height() > 0.0;
 	}());
-	QQuickItem* createProse = findByTypePrefix(createRich, "ProseText_QMLTYPE");
-	QVERIFY(createProse && createProse->property("text").toString().contains(u"Initial **spawn** prompt"_s));
+	QQuickItem* createProse = nullptr;
+	QTRY_VERIFY([&] {
+		createProse = findByTypePrefix(createRich, "ProseText_QMLTYPE");
+		return createProse != nullptr;
+	}());
+	auto* createDoc = createProse->property("textDocument").value<QQuickTextDocument*>();
+	QVERIFY(createDoc && createDoc->textDocument());
+	QCOMPARE(createProse->property("rawMarkdown").toString(), u"Initial **spawn** prompt"_s);
+	QVERIFY(createDoc->textDocument()->toPlainText().contains(u"Initial spawn prompt"_s));
 
 	QQuickItem* sendMissingBody = findByTypePrefix(sendMissingBlock, "SessionBody_QMLTYPE");
 	QQuickItem* sendMissingLink = findByName(sendMissingBlock, u"sessionToolTargetLink"_s);
