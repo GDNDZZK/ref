@@ -14,11 +14,16 @@ Image {
 	// Hex without '#': the provider takes it from the URL, where '#' would start a fragment.
 	readonly property string colorHex: String(color).replace("#", "")
 
+	// image:// URLs without a .svg extension are not treated as scalable by Qt, so sourceSize must include Screen.devicePixelRatio.
+	readonly property real effectiveDpr: Math.max(1, (Screen.devicePixelRatio || 1) * UiScale.factor)
+	readonly property int pixelSize: Math.max(1, Math.round(size * effectiveDpr))
+
+	implicitWidth: size
+	implicitHeight: size
 	width: size
 	height: size
-	// Qt multiplies sourceSize by effectiveDevicePixelRatio() for image:// URLs, so scale by UiScale.factor only.
-	sourceSize: Qt.size(Math.max(1, Math.round(size * UiScale.factor)), Math.max(1, Math.round(size * UiScale.factor)))
+	sourceSize: Qt.size(pixelSize, pixelSize)
 	source: name === "" ? "" : "image://icons/" + name + "-" + size + "?color=" + colorHex
 	fillMode: Image.Stretch
-	smooth: UiScale.factor !== 1
+	smooth: true
 }

@@ -12,7 +12,6 @@ Item {
 	required property string sender
 	required property bool removable
 	required property bool removing
-	property bool entered: false
 
 	// Set by the strip.
 	property int rowHeight: 0
@@ -20,24 +19,42 @@ Item {
 	property int iconSize: 0
 	property real removingOpacity: 1
 
+	// Driven only by ListView.onAdd / onRemove so scroll-created delegates start at full height.
+	property real heightScale: 1
+	property real enterOpacity: 1
+	property real baseOpacity: removing ? row.removingOpacity : 1
+
 	signal withdrawRequested()
 
-	width: ListView.view.width
-	height: entered ? row.rowHeight : 0
-	opacity: entered ? (removing ? row.removingOpacity : 1) : 0
+	width: ListView.view ? ListView.view.width : 0
+	height: row.rowHeight * heightScale
+	opacity: baseOpacity * enterOpacity
 	clip: true
 
-	Behavior on height { NumberAnimation { duration: Motion.standard; easing.type: Motion.ease } }
-	Behavior on opacity { NumberAnimation { duration: Motion.standard; easing.type: Motion.ease } }
+	Behavior on baseOpacity { NumberAnimation { duration: Motion.quick; easing.type: Motion.ease } }
 
-	Component.onCompleted: entered = true
+	ListView.onAdd: addAnimation.restart()
 	// The row stays until the animation has folded it away.
-	ListView.onRemove: removeAnimation.start()
+	ListView.onRemove: {
+		addAnimation.stop()
+		const view = row.ListView.view
+		if (!view || y + height <= view.contentY || y >= view.contentY + view.height)
+			return
+		removeAnimation.restart()
+	}
+
+	ParallelAnimation {
+		id: addAnimation
+		NumberAnimation { target: row; property: "heightScale"; from: 0; to: 1; duration: Motion.standard; easing.type: Motion.ease }
+		NumberAnimation { target: row; property: "enterOpacity"; from: 0; to: 1; duration: Motion.standard; easing.type: Motion.ease }
+	}
 	SequentialAnimation {
 		id: removeAnimation
 		PropertyAction { target: row; property: "ListView.delayRemove"; value: true }
-		ScriptAction { script: row.entered = false }
-		PauseAnimation { duration: Motion.standard }
+		ParallelAnimation {
+			NumberAnimation { target: row; property: "heightScale"; to: 0; duration: Motion.standard; easing.type: Motion.ease }
+			NumberAnimation { target: row; property: "enterOpacity"; to: 0; duration: Motion.standard; easing.type: Motion.ease }
+		}
 		PropertyAction { target: row; property: "ListView.delayRemove"; value: false }
 	}
 

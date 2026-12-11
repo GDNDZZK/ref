@@ -17,8 +17,8 @@ Item {
 	readonly property bool failed: picture.status === Image.Error
 	readonly property real hoverDim: 0.12
 	readonly property int cornerIcon: 20
-	// Qt multiplies sourceSize by effectiveDevicePixelRatio() for image:// URLs, so scale by UiScale.factor only.
-	function scaledPx(n) { return Math.max(1, Math.round(n * UiScale.factor)) }
+	// image:// URLs without a .svg extension are not treated as scalable by Qt, so sourceSize must include Screen.devicePixelRatio.
+	function scaledPx(n) { return Math.max(1, Math.round(n * (Screen.devicePixelRatio || 1) * UiScale.factor)) }
 
 	width: ready ? picture.paintedWidth : maxWidth
 	height: ready ? picture.paintedHeight : maxHeight

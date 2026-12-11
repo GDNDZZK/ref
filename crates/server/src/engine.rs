@@ -1668,6 +1668,40 @@ fn live_output_sink(
 // Title
 // ---------------------------------------------------------------------------
 
+/// Return the text used to derive a session title, stripping the spawn transport envelope
+/// (`[Session created by ...]` / `[When you finish or get blocked ...]`) for spawned child
+/// sessions while leaving human prompts untouched.
+fn title_source_text(msg: &Message) -> String {
+    let raw = msg.raw_text();
+    if !matches!(msg.source, MessageSource::Spawn { .. }) {
+        return raw;
+    }
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut slice = lines.as_slice();
+    while let Some((&first, rest)) = slice.split_first() {
+        let trimmed = first.trim();
+        if trimmed.is_empty() || trimmed.starts_with(crate::peers::SPAWN_HEADER_PREFIX) {
+            slice = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = slice.split_last() {
+        let trimmed = last.trim();
+        if trimmed.is_empty() || trimmed.starts_with(crate::peers::REPORT_REMINDER_PREFIX) {
+            slice = rest;
+        } else {
+            break;
+        }
+    }
+    let stripped = slice.join("\n");
+    if stripped.trim().is_empty() {
+        raw
+    } else {
+        stripped
+    }
+}
+
 fn maybe_title(hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState, msg: &Message) {
     if st.title_started
         || !matches!(
@@ -1677,7 +1711,7 @@ fn maybe_title(hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState, msg: &Me
     {
         return;
     }
-    let text = msg.raw_text();
+    let text = title_source_text(msg);
     let Some(first) = text.lines().map(str::trim).find(|l| !l.is_empty()) else {
         return;
     };
@@ -1689,9 +1723,12 @@ fn maybe_title(hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState, msg: &Me
 
 #[cfg(test)]
 mod tests {
-    use super::effective_retry_after;
+    use super::{effective_retry_after, title_source_text};
+    use crate::peers::{REPORT_REMINDER_PREFIX, spawn_header};
+    use crate::session::user_message;
     use ref_config::Config;
     use ref_llm::RetryHints;
+    use ref_proto::MessageSource;
     use std::time::Duration;
 
     #[test]
@@ -1729,5 +1766,53 @@ mod tests {
             effective_retry_after(&cfg, &hints),
             Some(Duration::from_secs(5))
         );
+    }
+
+    #[test]
+    fn title_source_text_strips_spawn_envelope_and_preserves_body() {
+        let spawn = || MessageSource::Spawn {
+            from_id: "ses_parent".into(),
+            from_name: "workspace-9a7a".into(),
+        };
+        let wrapped = format!(
+            "{}\n\nFix parser off-by-one bug\nInspect src/parser.rs\n\n{REPORT_REMINDER_PREFIX}, report the result to \"workspace-9a7a\" with send_message (to: \"ses_parent\").]",
+            spawn_header("workspace-9a7a", "ses_parent")
+        );
+        let msg = user_message(spawn(), wrapped, vec![]);
+        assert_eq!(
+            title_source_text(&msg),
+            "Fix parser off-by-one bug\nInspect src/parser.rs"
+        );
+
+        // Spawn without report reminder (must_report = false).
+        let no_reminder = format!(
+            "{}\nAudit auth middleware",
+            spawn_header("workspace-9a7a", "ses_parent")
+        );
+        let msg_no_reminder = user_message(spawn(), no_reminder, vec![]);
+        assert_eq!(title_source_text(&msg_no_reminder), "Audit auth middleware");
+
+        // Envelope-only text falls back gracefully to the original text.
+        let empty_body = format!(
+            "{}\n{REPORT_REMINDER_PREFIX}, report back.]",
+            spawn_header("workspace-9a7a", "ses_parent")
+        );
+        let msg_empty = user_message(spawn(), empty_body.clone(), vec![]);
+        assert_eq!(title_source_text(&msg_empty), empty_body);
+    }
+
+    #[test]
+    fn title_source_text_preserves_human_prompt_untouched() {
+        let plain = "Investigate timeout in worker pool\nSee logs";
+        let msg = user_message(MessageSource::Human, plain.into(), vec![]);
+        assert_eq!(title_source_text(&msg), plain);
+
+        // Even if a human types text starting with the spawn header prefix, keep it verbatim.
+        let spoofed = format!(
+            "{}\nActual text\n{REPORT_REMINDER_PREFIX}, report back.]",
+            spawn_header("workspace-9a7a", "ses_parent")
+        );
+        let msg_spoofed = user_message(MessageSource::Human, spoofed.clone(), vec![]);
+        assert_eq!(title_source_text(&msg_spoofed), spoofed);
     }
 }

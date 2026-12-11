@@ -44,6 +44,7 @@ Item {
 		color: shimmer.color
 		highlight: shimmer.highlight
 		phase: shimmer.phase
-		contentsScale: Math.max(1, UiScale.factor)
+		// Qt multiplies textureSize by effectiveDevicePixelRatio() in default mode while keeping paint() in logical coordinates.
+		textureSize: Qt.size(Math.max(1, Math.ceil(width * Math.max(1, UiScale.factor))), Math.max(1, Math.ceil(height * Math.max(1, UiScale.factor))))
 	}
 }

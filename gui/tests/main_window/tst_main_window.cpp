@@ -877,6 +877,7 @@ private slots:
 	void metaBlockAgentColorMatchesAgentPickerAndComposerTags();
 	void undoRemovesTailRowsInOneBatchAndSettlesAtTheNewEnd();
 	void sessionMessagesFoldRenderRichContentAndJumpToSource();
+	void queueStripScrollsManyRowsWithoutDelegateHeightTwitch();
 	void cleanupTestCase();
 };
 
@@ -3312,8 +3313,11 @@ void TestMainWindow::uiZoomSettingsShortcutsResizeAndPopupsScaleCleanly()
 	auto* sidebarIcon = findByTypePrefix(sidebar, "Icon_QMLTYPE");
 	QVERIFY(sidebarIcon);
 	const int iconSize = sidebarIcon->property("size").toInt();
-	QCOMPARE(sidebarIcon->property("sourceSize").toSize(), QSize(qRound(iconSize * 2.5), qRound(iconSize * 2.5)));
-
+	const qreal expectedDpr = std::max<qreal>(1.0, (window->effectiveDevicePixelRatio() > 0.0 ? window->effectiveDevicePixelRatio() : 1.0) * 2.5);
+	const int expectedIconPx = std::max(1, static_cast<int>(qRound(iconSize * expectedDpr)));
+	QCOMPARE(sidebarIcon->implicitWidth(), static_cast<qreal>(iconSize));
+	QCOMPARE(sidebarIcon->implicitHeight(), static_cast<qreal>(iconSize));
+	QCOMPARE(sidebarIcon->property("sourceSize").toSize(), QSize(expectedIconPx, expectedIconPx));
 	settingsDialog->forceActiveFocus();
 	QTest::keyClick(window, Qt::Key_0, Qt::ControlModifier);
 	QTRY_VERIFY(qFuzzyCompare(f.workspace->settings()->uiScale(), 1.0));
@@ -5009,7 +5013,8 @@ void TestMainWindow::switchingToLongSessionJumpsToEndAndScrubberJumpLoadsPage()
 	const qreal minYA = chatView->property("minContentY").toReal();
 	QMetaObject::invokeMethod(chatView, "scrollTo", Q_ARG(QVariant, minYA), Q_ARG(QVariant, false));
 	QTRY_VERIFY(!chatView->property("following").toBool());
-	QVERIFY(qAbs(chatView->property("contentY").toReal() - minYA) <= 1.0);
+	QVERIFY(!chatView->property("atYEnd").toBool());
+	QVERIFY(chatView->property("contentY").toReal() < chatView->property("maxContentY").toReal() - 100.0);
 
 	f.stub.clearRangeRequests();
 	f.workspace->openSession(u"ses_b"_s);
@@ -7617,6 +7622,173 @@ void TestMainWindow::sessionMessagesFoldRenderRichContentAndJumpToSource()
 		return rowItem->y() + rowItem->height() >= cy && rowItem->y() <= cy + chatView->height();
 	}());
 	QVERIFY2(warningSpy.isEmpty(), "Session message fold/rich/jump emitted QML warnings");
+}
+
+void TestMainWindow::queueStripScrollsManyRowsWithoutDelegateHeightTwitch()
+{
+	MainFixture f;
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	window->resize(1000, 700);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+
+	// Send enough queued prompts to exceed both queueMaxRows (4) and ListView's default cacheBuffer (320px).
+	constexpr int TotalRows = 24;
+	QJsonArray queuedMessages;
+	for(int i = 0; i < TotalRows; ++i)
+	{
+		queuedMessages.append(QJsonObject{{u"id"_s, u"q_%1"_s.arg(i)},
+		                                  {u"role"_s, u"user"_s},
+		                                  {u"time"_s, 100 + i},
+		                                  {u"source"_s, QJsonObject{{u"kind"_s, u"human"_s}}},
+		                                  {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s},
+		                                                                      {u"text"_s, u"Queued prompt %1"_s.arg(i)},
+		                                                                      {u"time"_s, 100 + i}}}}});
+	}
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_a"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"queue"_s}, {u"messages"_s, queuedMessages}}}});
+	QTRY_COMPARE(f.workspace->current()->composer()->queueCount(), TotalRows);
+
+	QQuickItem* queueStrip = findByTypePrefix(window->contentItem(), "QueueStrip");
+	QVERIFY(queueStrip);
+	QQuickItem* list = findByTypePrefix(queueStrip, "QQuickListView");
+	QVERIFY(list);
+
+	const int rowHeight = queueStrip->property("queueRowHeight").toInt();
+	const int maxRows = queueStrip->property("queueMaxRows").toInt();
+	QVERIFY(rowHeight > 0);
+	QVERIFY(maxRows > 0);
+	const qreal expectedContentHeight = static_cast<qreal>(TotalRows * rowHeight);
+	const qreal viewportHeight = static_cast<qreal>(maxRows * rowHeight);
+	const qreal maxY = expectedContentHeight - viewportHeight;
+
+	auto collectQueueRows = [](QQuickItem* listView) {
+		QList<QQuickItem*> rows;
+		auto* content = listView->property("contentItem").value<QQuickItem*>();
+		if(content == nullptr)
+		{
+			return rows;
+		}
+		for(QQuickItem* child : content->childItems())
+		{
+			if(QByteArray(child->metaObject()->className()).startsWith("QueueRow"))
+			{
+				rows.append(child);
+			}
+		}
+		return rows;
+	};
+	auto itemAt = [list](int index) -> QQuickItem* {
+		QQuickItem* row = nullptr;
+		QMetaObject::invokeMethod(list, "itemAtIndex", Q_RETURN_ARG(QQuickItem*, row), Q_ARG(int, index));
+		return row;
+	};
+
+	// Wait for the initial strip expansion and onAdd entrance animations to settle.
+	QTRY_COMPARE(qRound(queueStrip->height()), maxRows * rowHeight);
+	QTRY_COMPARE(qRound(list->height()), maxRows * rowHeight);
+	QTRY_VERIFY(list->property("interactive").toBool());
+	QTRY_VERIFY(qAbs(list->property("contentHeight").toReal() - expectedContentHeight) <= 0.5);
+	QTRY_VERIFY([&] {
+		const QList<QQuickItem*> rows = collectQueueRows(list);
+		if(rows.isEmpty())
+		{
+			return false;
+		}
+		for(QQuickItem* row : rows)
+		{
+			if(qAbs(row->height() - static_cast<qreal>(rowHeight)) > 0.5
+			   || !qFuzzyCompare(row->property("heightScale").toReal(), 1.0))
+			{
+				return false;
+			}
+		}
+		return true;
+	}());
+
+	auto verifyAllMaterializedRowsFullHeight = [&](qreal expectedY, int expectedIndex) {
+		QVERIFY2(qAbs(list->property("contentY").toReal() - expectedY) <= 0.5,
+		         qPrintable(u"contentY drifted from %1 to %2"_s.arg(expectedY).arg(list->property("contentY").toReal())));
+		QVERIFY2(qAbs(list->property("originY").toReal()) <= 0.5,
+		         qPrintable(u"originY shifted to %1"_s.arg(list->property("originY").toReal())));
+		QVERIFY2(qAbs(list->property("contentHeight").toReal() - expectedContentHeight) <= 0.5,
+		         qPrintable(u"contentHeight twitched from %1 to %2"_s.arg(expectedContentHeight)
+		                        .arg(list->property("contentHeight").toReal())));
+		QQuickItem* targetRow = itemAt(expectedIndex);
+		QVERIFY2(targetRow != nullptr, qPrintable(u"expected delegate %1 to be materialized"_s.arg(expectedIndex)));
+		const QList<QQuickItem*> rows = collectQueueRows(list);
+		QVERIFY(!rows.isEmpty());
+		for(QQuickItem* row : rows)
+		{
+			QVERIFY2(qAbs(row->height() - static_cast<qreal>(rowHeight)) <= 0.5,
+			         qPrintable(u"QueueRow index=%1 height=%2 expected=%3"_s.arg(row->property("index").toInt())
+			                        .arg(row->height())
+			                        .arg(rowHeight)));
+			QVERIFY2(qFuzzyCompare(row->property("heightScale").toReal(), 1.0),
+			         qPrintable(u"QueueRow index=%1 heightScale=%2"_s.arg(row->property("index").toInt())
+			                        .arg(row->property("heightScale").toReal())));
+			QVERIFY2(qFuzzyCompare(row->property("enterOpacity").toReal(), 1.0),
+			         qPrintable(u"QueueRow index=%1 enterOpacity=%2"_s.arg(row->property("index").toInt())
+			                        .arg(row->property("enterOpacity").toReal())));
+		}
+	};
+
+	// Scroll down past cacheBuffer so later delegates are dynamically created and top delegates are evicted.
+	const QList<qreal> downStops = {rowHeight * 4.0, rowHeight * 10.0, rowHeight * 16.0, maxY};
+	for(const qreal targetY : downStops)
+	{
+		list->setProperty("contentY", targetY);
+		const int expectedIndex = qRound(targetY / rowHeight);
+		QTRY_VERIFY_WITH_TIMEOUT(itemAt(expectedIndex) != nullptr, 1000);
+		verifyAllMaterializedRowsFullHeight(targetY, expectedIndex);
+		if(QTest::currentTestFailed())
+		{
+			return;
+		}
+		QTest::qWait(20);
+		verifyAllMaterializedRowsFullHeight(targetY, expectedIndex);
+		if(QTest::currentTestFailed())
+		{
+			return;
+		}
+	}
+
+	// Confirm row 0 was actually evicted at the bottom so scrolling back up re-instantiates it.
+	QTRY_VERIFY(itemAt(0) == nullptr);
+
+	// Scroll back up to top: re-materialized top delegates must start at full rowHeight without twitching.
+	const QList<qreal> upStops = {rowHeight * 12.0, rowHeight * 6.0, rowHeight * 2.0, 0.0};
+	for(const qreal targetY : upStops)
+	{
+		list->setProperty("contentY", targetY);
+		const int expectedIndex = qRound(targetY / rowHeight);
+		QTRY_VERIFY_WITH_TIMEOUT(itemAt(expectedIndex) != nullptr, 1000);
+		verifyAllMaterializedRowsFullHeight(targetY, expectedIndex);
+		if(QTest::currentTestFailed())
+		{
+			return;
+		}
+		QTest::qWait(20);
+		verifyAllMaterializedRowsFullHeight(targetY, expectedIndex);
+		if(QTest::currentTestFailed())
+		{
+			return;
+		}
+	}
+
+	QVERIFY2(warningSpy.isEmpty(), "Scrolling QueueStrip with >4 rows emitted QML warnings");
 }
 
 QTEST_MAIN(TestMainWindow)

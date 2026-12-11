@@ -136,10 +136,9 @@ async fn serve(mut stream: TcpStream, attempts: &Attempts) -> std::io::Result<()
     let prompt_tokens = estimate_tokens(&req.body);
     match analyze(&req.body, &req.session_id, attempt) {
         Task::Title(text) => {
-            let words: Vec<&str> = text.split_whitespace().take(TITLE_WORDS).collect();
             let round = Round::new().raw_tool(
                 crate::title::TITLE_TOOL_NAME,
-                json!({ "title": words.join(" ") }),
+                json!({ "title": format_mock_title(&text) }),
             );
             stream_round(&mut stream, round, Pace::NORMAL, prompt_tokens).await
         }
@@ -186,6 +185,56 @@ async fn reply(
 
 fn estimate_tokens(body: &Value) -> u64 {
     ((body.to_string().len() / CHARS_PER_TOKEN) as u64).max(MIN_PROMPT_TOKENS)
+}
+
+/// Produce a clean session title in mock mode: map scripted child-session prompts to readable
+/// task titles, strip `orchestrate`/`orchestrate-long` trigger prefixes when followed by a task
+/// description, and otherwise take the first `TITLE_WORDS` words.
+fn format_mock_title(text: &str) -> String {
+    let trimmed = text.trim();
+    let first = trimmed
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_alphanumeric() && c != '-')
+        .to_ascii_lowercase();
+    let mapped = match first.as_str() {
+        "orch-scout" | "orch-long-scout" => Some("Find parser bug"),
+        "orch-fixer" | "orch-long-fixer" => Some("Fix off-by-one bug"),
+        "orch-tester" | "orch-long-tester" => Some("Test parser fix"),
+        "orch-docs" | "orch-long-docs" => Some("Update changelog docs"),
+        "orch-review" | "orch-long-review" => Some("Review parser fix"),
+        "peer-child" => Some("Check helper task"),
+        _ => None,
+    };
+    if let Some(title) = mapped {
+        return title.to_string();
+    }
+    let strip_prefix = matches!(first.as_str(), "orchestrate" | "orchestrate-long");
+    let body = if strip_prefix {
+        trimmed
+            .split_once(char::is_whitespace)
+            .map(|(_, rest)| rest.trim())
+            .filter(|rest| !rest.is_empty())
+            .unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let words: Vec<&str> = body.split_whitespace().take(TITLE_WORDS).collect();
+    let joined = words.join(" ");
+    if strip_prefix && body != trimmed {
+        capitalize_first(&joined)
+    } else {
+        joined
+    }
+}
+
+fn capitalize_first(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
 }
 
 async fn write_error(stream: &mut TcpStream, status: u16, message: &str) -> std::io::Result<()> {
@@ -319,5 +368,35 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("body is not JSON"), "{err}");
         client.await.unwrap();
+    }
+
+    #[test]
+    fn format_mock_title_maps_child_scripts_and_cleans_orchestrate_prompts() {
+        for (input, expected) in [
+            ("orch-scout ses_01a1ea3b", "Find parser bug"),
+            ("orch-long-scout ses_01a1ea3b", "Find parser bug"),
+            ("orch-fixer ses_01a1ea3b", "Fix off-by-one bug"),
+            ("orch-long-fixer ses_01a1ea3b", "Fix off-by-one bug"),
+            ("orch-tester ses_01a1ea3b", "Test parser fix"),
+            ("orch-long-tester ses_01a1ea3b", "Test parser fix"),
+            ("orch-docs ses_01a1ea3b", "Update changelog docs"),
+            ("orch-long-docs ses_01a1ea3b", "Update changelog docs"),
+            ("orch-review ses_01a1ea3b", "Review parser fix"),
+            ("orch-long-review ses_01a1ea3b", "Review parser fix"),
+            ("peer-child ses_01a1ea3b", "Check helper task"),
+            ("orchestrate: fix the parser bug", "Fix the parser bug"),
+            (
+                "orchestrate-long: fix the parser bug with one worker per job",
+                "Fix the parser bug with one",
+            ),
+            ("orchestrate", "orchestrate"),
+            (
+                "one two three four five six seven eight",
+                "one two three four five six",
+            ),
+            ("hello world", "hello world"),
+        ] {
+            assert_eq!(format_mock_title(input), expected, "input: {input:?}");
+        }
     }
 }
