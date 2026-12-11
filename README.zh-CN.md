@@ -35,7 +35,8 @@
 - **原生 Qt 桌面 GUI（`ref-gui`），而非 Electron 套壳。** `ref-gui` 直接基于 Qt 6 / Qt Quick 原生渲染，不内嵌浏览器外壳，在高并发分屏视图下依然流畅跟手，并提供原生两态置顶悬浮球与系统通知。
 - **轻量网页前端（`ref-web`）。** 单一 Rust 二进制内置轻量 Vue 3 WebUI，无需额外部署前端服务，支持可选 HTTPS 与 XChaCha20-Poly1305 信道加密，便于手机、平板、跨设备与局域网访问。
 - **彻底的前后端分离。** `ref-server` 后端负责运行会话、智能体循环、LLM 调用、工具与权限；终端（TUI）、桌面（GUI）与网页（WebUI）三个独立前端共用同一后端，支持交互式热切换本地或远程后端（可临时切换或设为默认），并可同时打开同一会话无缝接力。按需拉起的本地 `ref-server` 会在最后一个前端断开时退出；自行启动 `ref-server` 即可在无前端连接时持续运行会话。
-- **原生多会话编排、分屏监控与会话暂存。** 子会话拥有独立身份（唯一 Peer 名称、创建者与根任务归属）及后端跨会话协作原语（`create_session`、`send_message`、`message_status`、`read_session`、`resume_session`、`close_session`、`list_sessions`）。分屏视图实时平铺全部后台会话，支持同源根任务色标、按直接父会话筛选、二次点击取消聚焦以及选中卡片随时人工接管；内置**会话暂存组（Stash）**可将当前一批并行运行的会话打包命名一键暂存、腾出工作区，后续随时按组完整恢复继续推进。
+- **原生多会话编排与分屏监控。** 子会话拥有独立身份（唯一 Peer 名称、创建者与根任务归属）及后端跨会话协作原语（`create_session`、`send_message`、`message_status`、`read_session`、`resume_session`、`close_session`、`list_sessions`）。分屏视图实时平铺全部后台会话，支持同源根任务色标、按直接父会话筛选、二次点击取消聚焦以及选中卡片随时人工接管。
+- **会话暂存组（Stash）。** 可将当前一批并行运行的会话打包命名一键暂存，瞬间清空活跃工作区以切换其他任务；后续随时按组完整恢复所有成员会话，无缝继续推进。
 - **面向大型仓库与超长会话的工程细节。** Hashline 锚定编辑（`[path#TAG]`）会在文件视图过期时校验或重映射行号，避免写坏文件；细粒度工具权限（按命令、路径与 URL 模式配置允许/询问/拒绝）结合编辑预览 diff 与执行前可取消倒计时，兼顾效率与安全；依托 SQLite 区间按需加载与连续消息滑动窗口（默认 50 条），上万条消息的超长会话也能秒开并流畅浏览；此外，ref 还支持 Mermaid 图表、LaTeX 数学公式与 CJK 友好 Markdown 渲染，并内置右侧零请求拖拽预览滑块、`N / 总数` 快捷跳转、自动上下文压缩、限流与服务中断无限重试，以及跨提供商图片自动缩放。
 - **多模型中立、可视化配置与 MCP。** 原生支持 Anthropic Messages、OpenAI Responses 及任意兼容 OpenAI 的 Chat Completions 端点（支持按智能体与 `small_model` 独立配置推理变体；无原生 Gemini 或 Bedrock 客户端），支持 stdio 与 Streamable HTTP 的 MCP 服务器，内置支持热重载的图形化 `ref.json` 多方案配置编辑器与完整中英双语前端。
 - **支持 Linux、macOS 与 Windows**（x86_64 与 arm64）。
