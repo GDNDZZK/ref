@@ -11178,7 +11178,7 @@ fn cross_session_tools_render_rich_text_alignment_and_target_resolution() {
 
     // Long rich-text body (> 200 lines) triggers preview_limit + ShowAll, then full view expands it.
     let long_body = (1..=210)
-        .map(|i| format!("line {i}"))
+        .map(|i| format!("- line {i}"))
         .collect::<Vec<_>>()
         .join("\n");
     let long_msg = Message {
