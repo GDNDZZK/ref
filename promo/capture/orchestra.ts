@@ -54,7 +54,7 @@ export const ORCHESTRA_SCENARIOS: Scenario[] = [
       await time.until(8.2)
       await ui.clickSidebarRow(FIXER)
       await ui.pause(900)
-      await ui.key('a')
+      await ui.key('Ctrl+Enter')
       await ui.pause(300)
       await ui.clickText(MAIN_SESSION_ROW)
 

@@ -22,7 +22,7 @@ const WHEEL_NOTCH = 120 // angle delta of one wheel step
 const GRAB_DIR = join(import.meta.dirname, '..', '..', '.cache', 'grab')
 
 function qtChord(chord: string): string {
-  return chord === 'Enter' ? 'Return' : chord
+  return chord.replace(/\bEnter\b/, 'Return')
 }
 
 export class GuiUi implements Ui {

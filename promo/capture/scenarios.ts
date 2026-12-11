@@ -124,7 +124,7 @@ export const SCENARIOS: Scenario[] = [
       await ui.waitText(ui.text('status.waitingPermission'))
       await ui.pause(AFTER_CARD_MS)
       await ui.shot('tools-permission')
-      await ui.key('a')
+      await ui.key('Ctrl+Enter')
       await ui.waitText(TOOLS_DONE)
       await ui.shot('main', { readme: true })
       await ui.clickText('Fix the off-by-one')

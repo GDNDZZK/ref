@@ -39,10 +39,9 @@ async function withTui(body: (tui: TuiSession) => Promise<void>, size: Size = { 
 }
 
 // `pathRow`: the last row is the status line with the random mock workspace path (not in the split view).
-async function still(browser: Browser, output: string, name: string, readme: boolean, pathRow = true, size: Size = README_SIZE): Promise<void> {
+async function still(browser: Browser, output: string, name: string, readme: boolean, pathRow = false, size: Size = README_SIZE): Promise<void> {
   const png = await renderTerminalStill(browser, size, output)
   if (!pathRow) return publishImage(png, name, { readme })
-  // The README shows the copy without the status line.
   await publishImage(png, name, { readme: false })
   await publishWithoutFooter(name, { readme })
 }
@@ -61,7 +60,7 @@ async function captureTools(browser: Browser): Promise<void> {
     await tui.waitForText('Permission required')
     await tui.pause(DIALOG_SETTLE_MS)
     const permission = tui.outputSoFar()
-    tui.send('a')
+    tui.send(KEYS.ctrl('y'))
 
     await tui.waitForText('Done.')
     await tui.pause(DIALOG_SETTLE_MS)
