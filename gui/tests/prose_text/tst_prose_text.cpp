@@ -6,6 +6,7 @@
 #include "session/markdown_text.h"
 
 #include <QClipboard>
+#include <QFont>
 #include <QGuiApplication>
 #include <QImage>
 #include <QQmlComponent>
@@ -29,6 +30,7 @@
 #include <optional>
 
 using namespace Qt::StringLiterals;
+using refgui::session::CjkEmphasisSentinel;
 
 namespace
 {
@@ -55,6 +57,43 @@ std::optional<QTextImageFormat> findFirstImageFormat(const QTextDocument* doc)
 		}
 	}
 	return std::nullopt;
+}
+
+bool hasWeightOver(const QTextDocument* doc, const QString& needle, bool expectedBold, qsizetype from = 0)
+{
+	if(!doc || needle.isEmpty())
+	{
+		return false;
+	}
+	const QString plain = doc->toPlainText();
+	const qsizetype start = plain.indexOf(needle, from);
+	if(start < 0)
+	{
+		return false;
+	}
+	const qsizetype end = start + needle.size();
+	qsizetype checked = 0;
+	for(QTextBlock block = doc->begin(); block.isValid(); block = block.next())
+	{
+		for(QTextBlock::iterator it = block.begin(); !it.atEnd(); ++it)
+		{
+			const QTextFragment fragment = it.fragment();
+			const qsizetype fragStart = fragment.position();
+			const qsizetype fragEnd = fragStart + fragment.length();
+			const qsizetype overlapStart = std::max(start, fragStart);
+			const qsizetype overlapEnd = std::min(end, fragEnd);
+			if(overlapStart < overlapEnd)
+			{
+				const bool isBold = fragment.charFormat().fontWeight() >= QFont::Bold;
+				if(isBold != expectedBold)
+				{
+					return false;
+				}
+				checked += overlapEnd - overlapStart;
+			}
+		}
+	}
+	return checked == needle.size();
 }
 
 struct ProseFixture
@@ -165,6 +204,9 @@ private slots:
 	void multiParagraphCopyNormalizesParagraphSeparator();
 	void plainTextCopyUnchanged();
 	void inlineMathRasterizesAtLeast2xAndAlignsFormatToDevicePixels();
+	void cjkFriendlyEmphasisRendersAndCopiesCleanly();
+	void cjkFriendlyEmphasisCleansWhileStreamingAndRespectsPlainAndSentinel();
+	void cjkFriendlyBoldAndInlineMathCooperate();
 };
 
 void TestProseText::initTestCase()
@@ -350,6 +392,106 @@ void TestProseText::inlineMathRasterizesAtLeast2xAndAlignsFormatToDevicePixels()
 	QCOMPARE(scaledImg.devicePixelRatio(), scaledExpectedDpr);
 	QCOMPARE(scaledFmt->width(), static_cast<qreal>(scaledImg.width()) / scaledExpectedDpr);
 	QCOMPARE(scaledFmt->height(), static_cast<qreal>(scaledImg.height()) / scaledExpectedDpr);
+	QVERIFY2(f.warningSpy->isEmpty(), "ProseText emitted unexpected QML warnings");
+}
+
+void TestProseText::cjkFriendlyEmphasisRendersAndCopiesCleanly()
+{
+	ProseFixture f;
+	QVERIFY(f.create(MarkdownProseQml));
+
+	const QString raw1 = u"想要**“除浏览器外一切照常自动打开”**且不想被更新覆盖"_s;
+	f.prose->setProperty("rawMarkdown", raw1);
+	f.prose->setProperty("text", refgui::session::markdownForDisplay(raw1));
+
+	const QString expected1 = u"想要“除浏览器外一切照常自动打开”且不想被更新覆盖"_s;
+	QCOMPARE(f.doc->toPlainText(), expected1);
+	QVERIFY(!f.doc->toPlainText().contains(CjkEmphasisSentinel));
+	QVERIFY(hasWeightOver(f.doc, u"想要"_s, false));
+	QVERIFY(hasWeightOver(f.doc, u"“除浏览器外一切照常自动打开”"_s, true));
+	QVERIFY(hasWeightOver(f.doc, u"且不想被更新覆盖"_s, false));
+
+	const QString quoteSpan = u"“除浏览器外一切照常自动打开”"_s;
+	f.selectSubstring(quoteSpan);
+	QGuiApplication::clipboard()->setText(u"sentinel"_s);
+	QTest::keyClick(&f.window, Qt::Key_C, Qt::ControlModifier);
+	QCOMPARE(QGuiApplication::clipboard()->text(), quoteSpan);
+	QVERIFY(!QGuiApplication::clipboard()->text().contains(CjkEmphasisSentinel));
+
+	QVERIFY(QMetaObject::invokeMethod(f.prose, "selectAll"));
+	QGuiApplication::clipboard()->setText(u"sentinel"_s);
+	QTest::keyClick(&f.window, Qt::Key_C, Qt::ControlModifier);
+	QCOMPARE(QGuiApplication::clipboard()->text(), expected1);
+
+	const QString raw2 = u"想要**“一”**和**“二”**吗"_s;
+	f.prose->setProperty("rawMarkdown", raw2);
+	f.prose->setProperty("text", refgui::session::markdownForDisplay(raw2));
+	QCOMPARE(f.doc->toPlainText(), u"想要“一”和“二”吗"_s);
+	QVERIFY(!f.doc->toPlainText().contains(CjkEmphasisSentinel));
+	QVERIFY(hasWeightOver(f.doc, u"“一”"_s, true));
+	QVERIFY(hasWeightOver(f.doc, u"和"_s, false));
+	QVERIFY(hasWeightOver(f.doc, u"“二”"_s, true));
+	QVERIFY2(f.warningSpy->isEmpty(), "ProseText emitted unexpected QML warnings");
+}
+
+void TestProseText::cjkFriendlyEmphasisCleansWhileStreamingAndRespectsPlainAndSentinel()
+{
+	{
+		ProseFixture f;
+		QVERIFY(f.create(MarkdownProseQml));
+		f.prose->setProperty("streaming", true);
+		const QString raw = u"想要**“流式”**测试"_s;
+		f.prose->setProperty("rawMarkdown", raw);
+		f.prose->setProperty("text", refgui::session::markdownForDisplay(raw));
+		QCOMPARE(f.doc->toPlainText(), u"想要“流式”测试"_s);
+		QVERIFY(!f.doc->toPlainText().contains(CjkEmphasisSentinel));
+		QVERIFY(hasWeightOver(f.doc, u"“流式”"_s, true));
+		QVERIFY2(f.warningSpy->isEmpty(), "ProseText emitted unexpected QML warnings");
+	}
+	{
+		ProseFixture f;
+		QVERIFY(f.create(PlainProseQml));
+		const QString plainWithSentinel = u"原样"_s + CjkEmphasisSentinel + u"文本"_s;
+		f.prose->setProperty("text", plainWithSentinel);
+		QCOMPARE(f.doc->toPlainText(), plainWithSentinel);
+		QVERIFY2(f.warningSpy->isEmpty(), "ProseText emitted unexpected QML warnings");
+	}
+	{
+		ProseFixture f;
+		QVERIFY(f.create(MarkdownProseQml));
+		const QString rawWithSentinel = u"想要**“一”**"_s + CjkEmphasisSentinel + u"吗"_s;
+		f.prose->setProperty("rawMarkdown", rawWithSentinel);
+		f.prose->setProperty("text", refgui::session::markdownForDisplay(rawWithSentinel));
+		QVERIFY(f.doc->toPlainText().contains(CjkEmphasisSentinel));
+		QVERIFY2(f.warningSpy->isEmpty(), "ProseText emitted unexpected QML warnings");
+	}
+}
+
+void TestProseText::cjkFriendlyBoldAndInlineMathCooperate()
+{
+	refgui::math::MathService service;
+	if(!service.isAvailable())
+	{
+		QVERIFY2(qEnvironmentVariableIntValue("REF_GUI_REQUIRE_MATH") == 0,
+		         "Math bundle mathjax-svg.global.js is required when REF_GUI_REQUIRE_MATH is set");
+		QSKIP("Math bundle mathjax-svg.global.js is not embedded");
+	}
+
+	ProseFixture f;
+	QVERIFY(f.create(MarkdownProseQml, &service));
+	const QString rawMarkdown = u"想要**“$x^2$”**吗"_s;
+	f.prose->setProperty("rawMarkdown", rawMarkdown);
+	f.prose->setProperty("text", refgui::session::markdownForDisplay(rawMarkdown));
+
+	std::optional<QTextImageFormat> imgFmt;
+	QTRY_VERIFY_WITH_TIMEOUT((imgFmt = findFirstImageFormat(f.doc)).has_value(), MathWaitTimeoutMs);
+	const QString plain = f.doc->toPlainText();
+	QVERIFY(!plain.contains(CjkEmphasisSentinel));
+	QCOMPARE(plain, u"想要“\uFFFC”吗"_s);
+	QVERIFY(hasWeightOver(f.doc, u"想要"_s, false));
+	QVERIFY(hasWeightOver(f.doc, u"“"_s, true));
+	QVERIFY(hasWeightOver(f.doc, u"”"_s, true));
+	QVERIFY(hasWeightOver(f.doc, u"吗"_s, false));
 	QVERIFY2(f.warningSpy->isEmpty(), "ProseText emitted unexpected QML warnings");
 }
 

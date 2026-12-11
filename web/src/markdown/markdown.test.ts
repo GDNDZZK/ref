@@ -279,4 +279,71 @@ describe('renderMarkdown', () => {
       expect(baseCss).toMatch(/\.prose\s+\.math-inline-svg\s*\{[^}]*vertical-align:\s*middle;/s)
     })
   })
+
+  describe('CJK-friendly emphasis', () => {
+    it('renders bold around quoted CJK phrases and multiple adjacent quoted bolds', () => {
+      expect(renderMarkdown('想要**“除浏览器外一切照常自动打开”**且不想被更新覆盖')).toBe(
+        '<p>想要<strong>“除浏览器外一切照常自动打开”</strong>且不想被更新覆盖</p>\n',
+      )
+      expect(renderMarkdown('想要**“一”**和**“二”**吗')).toBe(
+        '<p>想要<strong>“一”</strong>和<strong>“二”</strong>吗</p>\n',
+      )
+    })
+
+    it('handles one-sided CJK punctuation across Chinese, Korean, Japanese, and mixed ASCII', () => {
+      expect(renderMarkdown('**注意，**这里要改')).toBe('<p><strong>注意，</strong>这里要改</p>\n')
+      expect(renderMarkdown('**这句话。**这句话')).toBe('<p><strong>这句话。</strong>这句话</p>\n')
+      expect(renderMarkdown('**一，**二**三**')).toBe('<p><strong>一，</strong>二<strong>三</strong></p>\n')
+      expect(renderMarkdown('**(이 문장)**이 문장')).toBe('<p><strong>(이 문장)</strong>이 문장</p>\n')
+      expect(renderMarkdown('**この文。**この文')).toBe('<p><strong>この文。</strong>この文</p>\n')
+      expect(renderMarkdown('a**「b」**c')).toBe('<p>a<strong>「b」</strong>c</p>\n')
+    })
+
+    it('supports single italic, triple bold-italic, and GFM strikethrough with CJK quotes', () => {
+      expect(renderMarkdown('想要*“旧方案”*且保留')).toBe('<p>想要<em>“旧方案”</em>且保留</p>\n')
+      expect(renderMarkdown('想要***“重要”***且保留')).toBe(
+        '<p>想要<em><strong>“重要”</strong></em>且保留</p>\n',
+      )
+      expect(renderMarkdown('想要~~“旧方案”~~且保留')).toBe('<p>想要<s>“旧方案”</s>且保留</p>\n')
+    })
+
+    it('supports IVS, ambiguous quotes with U+FE01, and CJK pseudo-emoji', () => {
+      expect(renderMarkdown('葛\u{E0101}**(a)**')).toBe('<p>葛\u{E0101}<strong>(a)</strong></p>\n')
+      expect(renderMarkdown('**(\u{201D}\u{FE01}**a')).toBe('<p><strong>(\u{201D}\u{FE01}</strong>a</p>\n')
+      expect(renderMarkdown('**(\u{201D}**a')).toBe('<p>**(\u{201D}**a</p>\n')
+      expect(renderMarkdown('**a”\u{FE01}**b')).toBe('<p><strong>a”\u{FE01}</strong>b</p>\n')
+      expect(renderMarkdown('**a”\u{FE00}**b')).toBe('<p>**a”\u{FE00}**b</p>\n')
+      expect(renderMarkdown('**\u{2018}a\u{2019}\u{FE01}**b')).toBe(
+        '<p><strong>\u{2018}a\u{2019}\u{FE01}</strong>b</p>\n',
+      )
+      expect(renderMarkdown('\u{201C}\u{FE01}**(a)**')).toBe('<p>\u{201C}\u{FE01}<strong>(a)</strong></p>\n')
+      expect(renderMarkdown('x \u{FE01}**(a)**')).toBe('<p>x \u{FE01}**(a)**</p>\n')
+      for (const ch of ['〰', '㊗', '㊙', '🈂', '🈷']) {
+        expect(renderMarkdown(`a**${ch}**b`), ch).toBe(`<p>a<strong>${ch}</strong>b</p>\n`)
+      }
+    })
+
+    it('preserves non-CJK CommonMark 0.31.2 delimiter rules', () => {
+      expect(renderMarkdown('a**"b"**c')).toBe('<p>a**&quot;b&quot;**c</p>\n')
+      expect(renderMarkdown('a*b*c')).toBe('<p>a<em>b</em>c</p>\n')
+      expect(renderMarkdown('foo_bar_baz')).toBe('<p>foo_bar_baz</p>\n')
+      expect(renderMarkdown('🚀**(a)**🚀')).toBe('<p>🚀<strong>(a)</strong>🚀</p>\n')
+      expect(renderMarkdown('a**🚀**b')).toBe('<p>a**🚀**b</p>\n')
+      expect(renderMarkdown('*a**「b」*')).toBe('<p><em>a**「b」</em></p>\n')
+    })
+
+    it('does not alter code spans, fenced blocks, escaped markers, link URLs, or inline math', async () => {
+      expect(renderMarkdown('`想要**“一”**`')).toBe('<p><code>想要**“一”**</code></p>\n')
+      expect(renderMarkdown('```\n想要**“一”**\n```')).toBe('<pre><code>想要**“一”**\n</code></pre>\n')
+      expect(renderMarkdown('想要\\*\\*“一”\\*\\*吗')).toBe('<p>想要**“一”**吗</p>\n')
+      expect(renderMarkdown('想要\\*“一”\\*吗')).toBe('<p>想要*“一”*吗</p>\n')
+      expect(renderMarkdown('[想要**“一”**吗](https://example.com/a**b**c)')).toBe(
+        '<p><a href="https://example.com/a**b**c" target="_blank" rel="noopener noreferrer" title="https://example.com/a**b**c">想要<strong>“一”</strong>吗</a></p>\n',
+      )
+      await preloadMathEngine()
+      const mathHtml = renderMarkdown('想要**“$x^2$”**吗')
+      expect(mathHtml).toContain('想要<strong>“<span class="math-inline"><img class="math-inline-svg"')
+      expect(mathHtml).toContain('”</strong>吗')
+    })
+  })
 })

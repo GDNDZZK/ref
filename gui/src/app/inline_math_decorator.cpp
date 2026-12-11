@@ -231,6 +231,7 @@ void InlineMathDecorator::rebuildAndRender()
 
 	QTextDocument probeDoc;
 	probeDoc.setMarkdown(prepared.markedMarkdown);
+	refgui::session::stripCjkEmphasisSentinel(&probeDoc, m_sourceMarkdown);
 	const QString probeText = probeDoc.toPlainText();
 	const QString realText = m_textDocument->toPlainText();
 

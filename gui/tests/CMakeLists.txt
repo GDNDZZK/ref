@@ -269,6 +269,8 @@ endforeach()
 
 refgui_add_test(tst_tool_block
 	SOURCES session_test_data.h
+		${PROJECT_SOURCE_DIR}/src/app/cjk_emphasis_cleaner.cpp
+		${PROJECT_SOURCE_DIR}/src/app/cjk_emphasis_cleaner.h
 		${PROJECT_SOURCE_DIR}/src/app/clipboard.h
 		${PROJECT_SOURCE_DIR}/src/app/smooth_wheel_item.h
 		${PROJECT_SOURCE_DIR}/src/app/inline_math_decorator.cpp

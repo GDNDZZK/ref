@@ -1,5 +1,6 @@
 pub mod autocomplete;
 pub mod chat;
+mod cjk_emphasis;
 pub mod dialog;
 pub mod editor;
 pub mod footer;

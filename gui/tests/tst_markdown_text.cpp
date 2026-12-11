@@ -1,5 +1,6 @@
 #include "session/markdown_text.h"
 
+#include <QFont>
 #include <QGuiApplication>
 #include <QRandomGenerator>
 #include <QTextBlock>
@@ -7,10 +8,15 @@
 #include <QTextFragment>
 #include <QtTest>
 
+#include <algorithm>
+#include <functional>
+
 using namespace Qt::StringLiterals;
+using refgui::session::CjkEmphasisSentinel;
 using refgui::session::markdownForDisplay;
 using refgui::session::prepareInlineMath;
 using refgui::session::PreparedInlineMath;
+using refgui::session::stripCjkEmphasisSentinel;
 
 class TestMarkdownText : public QObject
 {
@@ -33,6 +39,10 @@ private slots:
 	void ignoresCurrencyAndCodeForInlineMath();
 	void fallsBackGracefullyOnDeepOrLongInlineMath();
 	void preparesInlineMathWithMarkersAndSkipsCode();
+	void cjkFriendlyEmphasisBoldAndMultiSpan();
+	void cjkFriendlyItalicBoldItalicAndStrikethrough();
+	void cjkFriendlyIvsAmbiguousAndPseudoEmoji();
+	void cjkFriendlyPreservesCommonMarkAndSpecialSyntax();
 };
 
 void TestMarkdownText::turnsImagesIntoLinks()
@@ -238,6 +248,350 @@ void TestMarkdownText::preparesInlineMathWithMarkersAndSkipsCode()
 	probeDoc.setMarkdown(prep.markedMarkdown);
 	QVERIFY(probeDoc.toPlainText().contains(prep.spans.at(0).marker));
 	QVERIFY(!realDoc.toPlainText().contains(QChar(0xE000)));
+}
+
+namespace
+{
+
+void renderMarkdownDocument(QTextDocument& doc, const QString& rawMarkdown)
+{
+	doc.setMarkdown(markdownForDisplay(rawMarkdown));
+	stripCjkEmphasisSentinel(&doc, rawMarkdown);
+}
+
+bool hasFormatOver(
+	const QTextDocument& doc,
+	const QString& needle,
+	const std::function<bool(const QTextCharFormat&)>& predicate,
+	qsizetype from = 0)
+{
+	const QString plain = doc.toPlainText();
+	const qsizetype start = plain.indexOf(needle, from);
+	if(start < 0 || needle.isEmpty())
+	{
+		return false;
+	}
+	const qsizetype end = start + needle.size();
+	qsizetype checked = 0;
+	for(QTextBlock block = doc.begin(); block.isValid(); block = block.next())
+	{
+		for(QTextBlock::iterator it = block.begin(); !it.atEnd(); ++it)
+		{
+			const QTextFragment fragment = it.fragment();
+			const qsizetype fragStart = fragment.position();
+			const qsizetype fragEnd = fragStart + fragment.length();
+			const qsizetype overlapStart = std::max(start, fragStart);
+			const qsizetype overlapEnd = std::min(end, fragEnd);
+			if(overlapStart < overlapEnd)
+			{
+				if(!predicate(fragment.charFormat()))
+				{
+					return false;
+				}
+				checked += overlapEnd - overlapStart;
+			}
+		}
+	}
+	return checked == needle.size();
+}
+
+bool isBoldAt(const QTextDocument& doc, const QString& needle, qsizetype from = 0)
+{
+	return hasFormatOver(doc, needle, [](const QTextCharFormat& fmt) { return fmt.fontWeight() >= QFont::Bold; }, from);
+}
+
+bool isItalicAt(const QTextDocument& doc, const QString& needle, qsizetype from = 0)
+{
+	return hasFormatOver(doc, needle, [](const QTextCharFormat& fmt) { return fmt.fontItalic(); }, from);
+}
+
+bool isStrikeAt(const QTextDocument& doc, const QString& needle, qsizetype from = 0)
+{
+	return hasFormatOver(doc, needle, [](const QTextCharFormat& fmt) { return fmt.fontStrikeOut(); }, from);
+}
+
+bool isPlainAt(const QTextDocument& doc, const QString& needle, qsizetype from = 0)
+{
+	return hasFormatOver(
+		doc,
+		needle,
+		[](const QTextCharFormat& fmt) {
+			return fmt.fontWeight() < QFont::Bold && !fmt.fontItalic() && !fmt.fontStrikeOut();
+		},
+		from);
+}
+
+QString anchorHrefAt(const QTextDocument& doc, const QString& needle)
+{
+	const qsizetype pos = doc.toPlainText().indexOf(needle);
+	if(pos < 0)
+	{
+		return {};
+	}
+	for(QTextBlock block = doc.begin(); block.isValid(); block = block.next())
+	{
+		for(QTextBlock::iterator it = block.begin(); !it.atEnd(); ++it)
+		{
+			const QTextFragment fragment = it.fragment();
+			if(fragment.position() <= pos && pos < fragment.position() + fragment.length())
+			{
+				return fragment.charFormat().anchorHref();
+			}
+		}
+	}
+	return {};
+}
+
+} // namespace
+
+void TestMarkdownText::cjkFriendlyEmphasisBoldAndMultiSpan()
+{
+	QTextDocument doc;
+	{
+		const QString raw = u"想要**“除浏览器外一切照常自动打开”**且不想被更新覆盖"_s;
+		renderMarkdownDocument(doc, raw);
+		QCOMPARE(doc.toPlainText(), u"想要“除浏览器外一切照常自动打开”且不想被更新覆盖"_s);
+		QVERIFY(!doc.toPlainText().contains(CjkEmphasisSentinel));
+		QVERIFY(isPlainAt(doc, u"想要"_s));
+		QVERIFY(isBoldAt(doc, u"“除浏览器外一切照常自动打开”"_s));
+		QVERIFY(isPlainAt(doc, u"且不想被更新覆盖"_s));
+	}
+	{
+		const QString raw = u"想要**“一”**和**“二”**吗"_s;
+		renderMarkdownDocument(doc, raw);
+		QCOMPARE(doc.toPlainText(), u"想要“一”和“二”吗"_s);
+		QVERIFY(isPlainAt(doc, u"想要"_s));
+		QVERIFY(isBoldAt(doc, u"“一”"_s));
+		QVERIFY(isPlainAt(doc, u"和"_s));
+		QVERIFY(isBoldAt(doc, u"“二”"_s));
+		QVERIFY(isPlainAt(doc, u"吗"_s));
+	}
+	{
+		const QString raw = u"**一，**二**三**"_s;
+		renderMarkdownDocument(doc, raw);
+		QCOMPARE(doc.toPlainText(), u"一，二三"_s);
+		QVERIFY(isBoldAt(doc, u"一，"_s));
+		QVERIFY(isPlainAt(doc, u"二"_s));
+		QVERIFY(isBoldAt(doc, u"三"_s));
+	}
+	{
+		renderMarkdownDocument(doc, u"**注意，**这里要改"_s);
+		QCOMPARE(doc.toPlainText(), u"注意，这里要改"_s);
+		QVERIFY(isBoldAt(doc, u"注意，"_s));
+		QVERIFY(isPlainAt(doc, u"这里要改"_s));
+	}
+	{
+		renderMarkdownDocument(doc, u"**这句话。**这句话"_s);
+		QCOMPARE(doc.toPlainText(), u"这句话。这句话"_s);
+		QVERIFY(isBoldAt(doc, u"这句话。"_s));
+		QVERIFY(isPlainAt(doc, u"这句话"_s, 4));
+	}
+	{
+		renderMarkdownDocument(doc, u"**(이 문장)**이 문장"_s);
+		QCOMPARE(doc.toPlainText(), u"(이 문장)이 문장"_s);
+		QVERIFY(isBoldAt(doc, u"(이 문장)"_s));
+		QVERIFY(isPlainAt(doc, u"이 문장"_s, 6));
+	}
+	{
+		renderMarkdownDocument(doc, u"**この文。**この文"_s);
+		QCOMPARE(doc.toPlainText(), u"この文。この文"_s);
+		QVERIFY(isBoldAt(doc, u"この文。"_s));
+		QVERIFY(isPlainAt(doc, u"この文"_s, 4));
+	}
+	{
+		renderMarkdownDocument(doc, u"a**「b」**c"_s);
+		QCOMPARE(doc.toPlainText(), u"a「b」c"_s);
+		QVERIFY(isPlainAt(doc, u"a"_s));
+		QVERIFY(isBoldAt(doc, u"「b」"_s));
+		QVERIFY(isPlainAt(doc, u"c"_s));
+	}
+}
+
+void TestMarkdownText::cjkFriendlyItalicBoldItalicAndStrikethrough()
+{
+	QTextDocument doc;
+	{
+		renderMarkdownDocument(doc, u"想要*“一”*和*“二”*吗"_s);
+		QCOMPARE(doc.toPlainText(), u"想要“一”和“二”吗"_s);
+		QVERIFY(isPlainAt(doc, u"想要"_s));
+		QVERIFY(isItalicAt(doc, u"“一”"_s));
+		QVERIFY(isPlainAt(doc, u"和"_s));
+		QVERIFY(isItalicAt(doc, u"“二”"_s));
+		QVERIFY(isPlainAt(doc, u"吗"_s));
+	}
+	{
+		renderMarkdownDocument(doc, u"想要***“一”***吗"_s);
+		QCOMPARE(doc.toPlainText(), u"想要“一”吗"_s);
+		QVERIFY(isBoldAt(doc, u"“一”"_s));
+		QVERIFY(isItalicAt(doc, u"“一”"_s));
+		QVERIFY(isPlainAt(doc, u"想要"_s));
+		QVERIFY(isPlainAt(doc, u"吗"_s));
+	}
+	{
+		renderMarkdownDocument(doc, u"想要~~“一”~~和~~“二”~~吗"_s);
+		QCOMPARE(doc.toPlainText(), u"想要“一”和“二”吗"_s);
+		QVERIFY(isStrikeAt(doc, u"“一”"_s));
+		QVERIFY(isPlainAt(doc, u"和"_s));
+		QVERIFY(isStrikeAt(doc, u"“二”"_s));
+	}
+	{
+		const QString approx1 = u"大约10~20个"_s;
+		QCOMPARE(markdownForDisplay(approx1), approx1);
+		renderMarkdownDocument(doc, approx1);
+		QCOMPARE(doc.toPlainText(), approx1);
+		QVERIFY(isPlainAt(doc, approx1));
+
+		const QString approx2 = u"（约~5分钟）"_s;
+		QCOMPARE(markdownForDisplay(approx2), approx2);
+		renderMarkdownDocument(doc, approx2);
+		QCOMPARE(doc.toPlainText(), approx2);
+		QVERIFY(isPlainAt(doc, approx2));
+	}
+}
+
+void TestMarkdownText::cjkFriendlyIvsAmbiguousAndPseudoEmoji()
+{
+	QTextDocument doc;
+	{
+		const QString raw = u"**葛\U000E0101**(b)c"_s;
+		renderMarkdownDocument(doc, raw);
+		QCOMPARE(doc.toPlainText(), u"葛\U000E0101(b)c"_s);
+		QVERIFY(isBoldAt(doc, u"葛\U000E0101"_s));
+		QVERIFY(isPlainAt(doc, u"(b)c"_s));
+	}
+	{
+		const QString raw = u"**a”\uFE01**(b)"_s;
+		renderMarkdownDocument(doc, raw);
+		QCOMPARE(doc.toPlainText(), u"a”\uFE01(b)"_s);
+		QVERIFY(isBoldAt(doc, u"a”\uFE01"_s));
+		QVERIFY(isPlainAt(doc, u"(b)"_s));
+	}
+	{
+		const QString raw = u"“\uFE01**(a)**"_s;
+		renderMarkdownDocument(doc, raw);
+		QCOMPARE(doc.toPlainText(), u"“\uFE01(a)"_s);
+		QVERIFY(isPlainAt(doc, u"“\uFE01"_s));
+		QVERIFY(isBoldAt(doc, u"(a)"_s));
+	}
+	{
+		const QString raw = u"a**“\uFE01b”**c"_s;
+		QCOMPARE(markdownForDisplay(raw), raw);
+		renderMarkdownDocument(doc, raw);
+		QCOMPARE(doc.toPlainText(), raw);
+		QVERIFY(isPlainAt(doc, raw));
+	}
+	{
+		const QString raw = u"“\uFE00**(a)**"_s;
+		QCOMPARE(markdownForDisplay(raw), raw);
+		renderMarkdownDocument(doc, raw);
+		QCOMPARE(doc.toPlainText(), raw);
+		QVERIFY(isPlainAt(doc, raw));
+	}
+	{
+		const QString raw = u"x \uFE01**(a)**"_s;
+		QCOMPARE(markdownForDisplay(raw), raw);
+		renderMarkdownDocument(doc, raw);
+		QCOMPARE(doc.toPlainText(), raw);
+		QVERIFY(isPlainAt(doc, raw));
+	}
+	{
+		renderMarkdownDocument(doc, u"**〰**中文"_s);
+		QCOMPARE(doc.toPlainText(), u"〰中文"_s);
+		QVERIFY(isBoldAt(doc, u"〰"_s));
+		QVERIFY(isPlainAt(doc, u"中文"_s));
+	}
+	{
+		renderMarkdownDocument(doc, u"**中文**〰"_s);
+		QCOMPARE(doc.toPlainText(), u"中文〰"_s);
+		QVERIFY(isBoldAt(doc, u"中文"_s));
+		QVERIFY(isPlainAt(doc, u"〰"_s));
+	}
+	{
+		renderMarkdownDocument(doc, u"**㊗**中文"_s);
+		QCOMPARE(doc.toPlainText(), u"㊗中文"_s);
+		QVERIFY(isBoldAt(doc, u"㊗"_s));
+		QVERIFY(isPlainAt(doc, u"中文"_s));
+	}
+	{
+		renderMarkdownDocument(doc, u"**中文**㊙"_s);
+		QCOMPARE(doc.toPlainText(), u"中文㊙"_s);
+		QVERIFY(isBoldAt(doc, u"中文"_s));
+		QVERIFY(isPlainAt(doc, u"㊙"_s));
+	}
+	{
+		renderMarkdownDocument(doc, u"a**㊗**b"_s);
+		QCOMPARE(doc.toPlainText(), u"a㊗b"_s);
+		QVERIFY(isPlainAt(doc, u"a"_s));
+		QVERIFY(isBoldAt(doc, u"㊗"_s));
+		QVERIFY(isPlainAt(doc, u"b"_s));
+	}
+}
+
+void TestMarkdownText::cjkFriendlyPreservesCommonMarkAndSpecialSyntax()
+{
+	QTextDocument doc;
+	{
+		renderMarkdownDocument(doc, u"a**\"b\"**c"_s);
+		QCOMPARE(doc.toPlainText(), u"a**\"b\"**c"_s);
+		QVERIFY(isPlainAt(doc, u"a**\"b\"**c"_s));
+	}
+	{
+		renderMarkdownDocument(doc, u"foo_bar_baz"_s);
+		QCOMPARE(doc.toPlainText(), u"foo_bar_baz"_s);
+		QVERIFY(isPlainAt(doc, u"foo_bar_baz"_s));
+	}
+	{
+		const QString emojiRaw = u"a**🚀**b"_s;
+		QCOMPARE(markdownForDisplay(emojiRaw), emojiRaw);
+		renderMarkdownDocument(doc, emojiRaw);
+		QCOMPARE(doc.toPlainText(), emojiRaw);
+		QVERIFY(isPlainAt(doc, emojiRaw));
+	}
+	{
+		renderMarkdownDocument(doc, u"*a**「b」*"_s);
+		QCOMPARE(doc.toPlainText(), u"a**「b」"_s);
+		QVERIFY(hasFormatOver(doc, u"a**「b」"_s, [](const QTextCharFormat& fmt) {
+			return fmt.fontItalic() && fmt.fontWeight() < QFont::Bold;
+		}));
+	}
+	{
+		const QString codeSpan = u"`想要**“一”**吗`"_s;
+		QCOMPARE(markdownForDisplay(codeSpan), codeSpan);
+		const QString fenced = u"```\n想要**“一”**吗\n```\n"_s;
+		QCOMPARE(markdownForDisplay(fenced), fenced);
+		const QString indented = u"    想要**“一”**吗\n"_s;
+		QCOMPARE(markdownForDisplay(indented), indented);
+		const QString escapedDouble = u"想要\\*\\*“一”\\*\\*吗"_s;
+		QVERIFY(!markdownForDisplay(escapedDouble).contains(CjkEmphasisSentinel));
+		const QString escapedSingle = u"想要\\*“一”\\*吗"_s;
+		QVERIFY(!markdownForDisplay(escapedSingle).contains(CjkEmphasisSentinel));
+	}
+	{
+		const QString linkMd = u"[想要**“链接”**吗](https://example.com/a**“b”**c)"_s;
+		const QString displayed = markdownForDisplay(linkMd);
+		QVERIFY(!displayed.mid(displayed.indexOf(u"]("_s)).contains(CjkEmphasisSentinel));
+		renderMarkdownDocument(doc, linkMd);
+		QCOMPARE(doc.toPlainText(), u"想要“链接”吗"_s);
+		QVERIFY(isBoldAt(doc, u"“链接”"_s));
+		QCOMPARE(anchorHrefAt(doc, u"“链接”"_s), u"https://example.com/a**“b”**c"_s);
+	}
+	{
+		const QString bareUrl = u"https://example.com/a**“b”**c"_s;
+		QVERIFY(!markdownForDisplay(bareUrl).contains(CjkEmphasisSentinel));
+		const QString linkRef = u"[ref]: https://example.com/a**“b”**c"_s;
+		QVERIFY(!markdownForDisplay(linkRef).contains(CjkEmphasisSentinel));
+		const QString boldQuotedUrl = u"**“https://a.com”**后"_s;
+		renderMarkdownDocument(doc, boldQuotedUrl);
+		QCOMPARE(doc.toPlainText(), u"“https://a.com”后"_s);
+		QVERIFY(isBoldAt(doc, u"“https://a.com”"_s));
+		QVERIFY(isPlainAt(doc, u"后"_s));
+	}
+	{
+		const QString withSentinel = u"想要**“一”**\u2CF9吗"_s;
+		QCOMPARE(markdownForDisplay(withSentinel), withSentinel);
+		renderMarkdownDocument(doc, withSentinel);
+		QVERIFY(doc.toPlainText().contains(CjkEmphasisSentinel));
+	}
 }
 
 QTEST_MAIN(TestMarkdownText)

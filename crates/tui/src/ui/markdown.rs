@@ -6,6 +6,10 @@ use ratatui::text::{Line, Span};
 
 use std::borrow::Cow;
 
+use super::cjk_emphasis::{
+    find_closing_backticks, is_atx_heading_or_thematic_break, is_closing_fence_with_indent,
+    is_indented_code_line, parse_opening_fence, strip_container_prefixes, strip_n_quotes,
+};
 use super::{Row, highlight, math, theme};
 use crate::text::{self, width};
 
@@ -46,6 +50,7 @@ struct MarkdownRenderer {
     heading: Option<HeadingLevel>,
     link: Vec<String>,
     table: Option<Table>,
+    cjk_sentinel: Option<char>,
 }
 
 /// Renders markdown into rows of at most `width` columns using `base` as the text style.
@@ -53,6 +58,7 @@ pub fn render(src: &str, width: usize, base: Style) -> Vec<Row> {
     let width = width.max(MIN_WIDTH);
     let src = text::sanitize(src);
     let src = preprocess_math_delimiters(&src);
+    let (src, cjk_sentinel) = super::cjk_emphasis::preprocess(&src);
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
@@ -71,6 +77,7 @@ pub fn render(src: &str, width: usize, base: Style) -> Vec<Row> {
         heading: None,
         link: Vec::new(),
         table: None,
+        cjk_sentinel,
     };
     for ev in Parser::new_ext(&src, opts) {
         r.event(ev);
@@ -89,7 +96,18 @@ pub fn render(src: &str, width: usize, base: Style) -> Vec<Row> {
     r.rows
 }
 
+fn strip_sentinel_char(sentinel: Option<char>, t: &str) -> Cow<'_, str> {
+    match sentinel {
+        Some(s) if t.contains(s) => Cow::Owned(t.chars().filter(|&c| c != s).collect()),
+        _ => Cow::Borrowed(t),
+    }
+}
+
 impl MarkdownRenderer {
+    fn strip_sentinel<'a>(&self, t: &'a str) -> Cow<'a, str> {
+        strip_sentinel_char(self.cjk_sentinel, t)
+    }
+
     fn style(&self) -> Style {
         *self.styles.last().unwrap_or(&self.base)
     }
@@ -231,17 +249,18 @@ impl MarkdownRenderer {
         }
         let mut lines = std::mem::take(&mut self.inline);
         // Drop a trailing empty logical line produced by a final newline.
-        while lines.len() > 1 && lines.last().is_some_and(|l| l.is_empty()) {
+        while lines.len() > 1 && lines.last().is_some_and(Vec::is_empty) {
             lines.pop();
         }
         self.emit_wrapped(lines, false);
     }
 
     fn event(&mut self, ev: Event<'_>) {
+        let sentinel = self.cjk_sentinel;
         if let Some((_, code)) = self.code.as_mut() {
             match ev {
                 Event::Text(t) => {
-                    code.push_str(&t);
+                    code.push_str(&strip_sentinel_char(sentinel, &t));
                     return;
                 }
                 Event::End(TagEnd::CodeBlock) => {
@@ -258,22 +277,27 @@ impl MarkdownRenderer {
             Event::End(tag) => self.end(tag),
             Event::Text(t) => {
                 let st = self.style();
+                let t = self.strip_sentinel(&t);
                 self.push_text(&t, st);
             }
             Event::Code(t) => {
                 let st = Style::new().fg(theme::MD_CODE);
+                let t = self.strip_sentinel(&t);
                 self.push_text(&t, st);
             }
             Event::InlineMath(t) => {
+                let t = self.strip_sentinel(&t);
                 let rendered = math::render_inline(&t);
                 let st = self.style().fg(theme::INFO);
                 self.push_text(&rendered, st);
             }
             Event::DisplayMath(t) => {
+                let t = self.strip_sentinel(&t);
                 self.display_math(&t);
             }
             Event::Html(t) | Event::InlineHtml(t) => {
                 let st = theme::muted();
+                let t = self.strip_sentinel(&t);
                 self.push_text(t.trim_end_matches('\n'), st);
                 let ends_block = t.ends_with('\n');
                 if ends_block {
@@ -307,6 +331,7 @@ impl MarkdownRenderer {
             }
             Event::FootnoteReference(n) => {
                 let st = theme::muted();
+                let n = self.strip_sentinel(&n);
                 self.push_text(&format!("[^{n}]"), st);
             }
         }
@@ -338,7 +363,7 @@ impl MarkdownRenderer {
             Tag::CodeBlock(kind) => {
                 self.block_start();
                 let lang = match kind {
-                    CodeBlockKind::Fenced(l) => l.to_string(),
+                    CodeBlockKind::Fenced(l) => self.strip_sentinel(&l).into_owned(),
                     CodeBlockKind::Indented => String::new(),
                 };
                 self.code = Some((lang, String::new()));
@@ -376,11 +401,11 @@ impl MarkdownRenderer {
             Tag::Strikethrough => self.push_style(|s| s.add_modifier(Modifier::CROSSED_OUT)),
             Tag::Superscript | Tag::Subscript => self.push_style(|s| s),
             Tag::Link { dest_url, .. } => {
-                self.link.push(dest_url.to_string());
+                self.link.push(self.strip_sentinel(&dest_url).into_owned());
                 self.push_style(|s| s.fg(theme::MD_LINK_TEXT).add_modifier(Modifier::UNDERLINED));
             }
             Tag::Image { dest_url, .. } => {
-                self.link.push(dest_url.to_string());
+                self.link.push(self.strip_sentinel(&dest_url).into_owned());
                 let st = theme::muted();
                 self.push_text("[image: ", st);
                 self.push_style(|_| theme::muted());
@@ -553,7 +578,7 @@ impl MarkdownRenderer {
     }
 
     fn render_table(&mut self, t: Table) {
-        let ncols = t.rows.iter().map(|r| r.len()).max().unwrap_or(0);
+        let ncols = t.rows.iter().map(Vec::len).max().unwrap_or(0);
         if ncols == 0 {
             return;
         }
@@ -619,7 +644,7 @@ impl MarkdownRenderer {
                 .collect();
             let h = cells
                 .iter()
-                .map(|c| c.len())
+                .map(Vec::len)
                 .max()
                 .expect("a table has at least one column");
             for li in 0..h {
@@ -1084,141 +1109,6 @@ fn match_m2_currency_or_env(run: &str, open_dollar: usize) -> Option<usize> {
     None
 }
 
-/// Strips leading blockquote (`>`) and list-item (`- `, `+ `, `* `, `1. `, `1) `) container prefixes.
-fn strip_container_prefixes(line: &str) -> (&str, &str, usize, bool) {
-    let bytes = line.as_bytes();
-    let mut pos = 0usize;
-    let mut quote_depth = 0usize;
-    let mut had_list_marker = false;
-    loop {
-        if bytes.get(pos) == Some(&b'\t') {
-            break;
-        }
-        let indent = bytes[pos..].iter().take_while(|&&b| b == b' ').count();
-        if indent > 3 {
-            break;
-        }
-        let after = pos + indent;
-        if bytes.get(after) == Some(&b'>') {
-            quote_depth += 1;
-            pos = after + 1;
-            if bytes.get(pos) == Some(&b' ') {
-                pos += 1;
-            }
-            continue;
-        }
-        if matches!(bytes.get(after), Some(b'-' | b'+' | b'*'))
-            && matches!(bytes.get(after + 1), Some(b' ' | b'\t'))
-        {
-            pos = after + 2;
-            had_list_marker = true;
-            continue;
-        }
-        let digits = bytes[after..]
-            .iter()
-            .take(10)
-            .take_while(|b| b.is_ascii_digit())
-            .count();
-        if (1..=9).contains(&digits)
-            && matches!(bytes.get(after + digits), Some(b'.' | b')'))
-            && matches!(bytes.get(after + digits + 1), Some(b' ' | b'\t'))
-        {
-            pos = after + digits + 2;
-            had_list_marker = true;
-            continue;
-        }
-        break;
-    }
-    (&line[..pos], &line[pos..], quote_depth, had_list_marker)
-}
-
-fn strip_n_quotes(line: &str, n: usize) -> Option<(&str, &str)> {
-    let bytes = line.as_bytes();
-    let mut pos = 0usize;
-    for _ in 0..n {
-        let indent = bytes[pos..].iter().take_while(|&&b| b == b' ').count();
-        if indent > 3 || bytes.get(pos + indent) != Some(&b'>') {
-            return None;
-        }
-        pos += indent + 1;
-        if bytes.get(pos) == Some(&b' ') {
-            pos += 1;
-        }
-    }
-    Some((&line[..pos], &line[pos..]))
-}
-
-fn strip_up_to_n_spaces(line: &str, max_spaces: usize) -> &str {
-    let spaces = line
-        .bytes()
-        .take(max_spaces)
-        .take_while(|&b| b == b' ')
-        .count();
-    &line[spaces..]
-}
-
-fn strip_up_to_3_spaces(line: &str) -> &str {
-    strip_up_to_n_spaces(line, 3)
-}
-
-fn is_indented_code_line(rest: &str, had_list_marker: bool, prev_allows: bool) -> bool {
-    let leading_sp = rest.bytes().take_while(|&b| b == b' ').count();
-    let starts_indented = leading_sp >= 4 || rest.starts_with('\t');
-    starts_indented && (prev_allows || had_list_marker)
-}
-
-fn is_atx_heading_or_thematic_break(rest: &str) -> bool {
-    let trimmed = strip_up_to_3_spaces(rest);
-    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-    if (1..=6).contains(&hashes)
-        && matches!(trimmed.as_bytes().get(hashes), None | Some(b' ' | b'\t'))
-    {
-        return true;
-    }
-    let mut marker: Option<u8> = None;
-    let mut count = 0usize;
-    for &b in trimmed.as_bytes() {
-        if b == b' ' || b == b'\t' {
-            continue;
-        }
-        if matches!(b, b'-' | b'*' | b'_') {
-            match marker {
-                None => {
-                    marker = Some(b);
-                    count = 1;
-                }
-                Some(m) if m == b => count += 1,
-                _ => return false,
-            }
-        } else {
-            return false;
-        }
-    }
-    count >= 3
-}
-
-fn parse_opening_fence(line: &str) -> Option<(u8, usize)> {
-    let rest = strip_up_to_3_spaces(line);
-    let fc = rest.bytes().next()?;
-    if fc != b'`' && fc != b'~' {
-        return None;
-    }
-    let flen = rest.bytes().take_while(|&b| b == fc).count();
-    if flen < 3 {
-        return None;
-    }
-    if fc == b'`' && rest[flen..].contains('`') {
-        return None;
-    }
-    Some((fc, flen))
-}
-
-fn is_closing_fence_with_indent(line: &str, fc: u8, flen: usize, max_indent: usize) -> bool {
-    let rest = strip_up_to_n_spaces(line, max_indent);
-    let n = rest.bytes().take_while(|&b| b == fc).count();
-    n >= flen && rest[n..].trim_matches(' ').is_empty()
-}
-
 fn find_unescaped_close_bracket(s: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut j = 0usize;
@@ -1294,31 +1184,6 @@ fn find_unclosed_double_dollar_outside_code(s: &str) -> Option<usize> {
             }
             _ => i += 1,
         }
-    }
-    None
-}
-
-fn find_closing_backticks(bytes: &[u8], start: usize, ticks: usize) -> Option<usize> {
-    let mut j = start;
-    while j < bytes.len() {
-        if bytes[j] == b'\n' {
-            let next = &bytes[j + 1..];
-            let line_end = next.iter().position(|&b| b == b'\n').unwrap_or(next.len());
-            if next[..line_end].iter().all(|&b| b == b' ') {
-                return None;
-            }
-            j += 1;
-            continue;
-        }
-        if bytes[j] == b'`' {
-            let n = bytes[j..].iter().take_while(|&&b| b == b'`').count();
-            if n == ticks {
-                return Some(j);
-            }
-            j += n;
-            continue;
-        }
-        j += 1;
     }
     None
 }
@@ -1627,5 +1492,265 @@ mod tests {
         let prose = "\\[1\\] and \\[2\\]\nbar";
         assert_eq!(preprocess_math_delimiters(prose), prose);
         assert_eq!(plain(prose, 40), vec!["[1] and [2] bar"]);
+    }
+
+    fn all_spans(src: &str, w: usize) -> Vec<Span<'static>> {
+        render(src, w, theme::text())
+            .into_iter()
+            .flat_map(|r| r.line.spans)
+            .collect()
+    }
+
+    fn has_mod(spans: &[Span<'_>], needle: &str, m: Modifier) -> bool {
+        spans
+            .iter()
+            .any(|s| s.content.as_ref() == needle && s.style.add_modifier.contains(m))
+    }
+
+    fn has_no_mod(spans: &[Span<'_>], needle: &str, m: Modifier) -> bool {
+        spans
+            .iter()
+            .any(|s| s.content.as_ref() == needle && !s.style.add_modifier.contains(m))
+    }
+
+    #[test]
+    fn cjk_emphasis_user_repro_and_adjacent_quotes() {
+        let repro = "想要**“除浏览器外一切照常自动打开”**且不想被更新覆盖";
+        assert_eq!(
+            plain(repro, 120),
+            vec!["想要“除浏览器外一切照常自动打开”且不想被更新覆盖"]
+        );
+        let spans = all_spans(repro, 120);
+        assert!(has_no_mod(&spans, "想要", Modifier::BOLD));
+        assert!(has_mod(
+            &spans,
+            "“除浏览器外一切照常自动打开”",
+            Modifier::BOLD
+        ));
+        assert!(has_no_mod(&spans, "且不想被更新覆盖", Modifier::BOLD));
+
+        let multi = "想要**“一”**和**“二”**吗";
+        assert_eq!(plain(multi, 120), vec!["想要“一”和“二”吗"]);
+        let spans = all_spans(multi, 120);
+        assert!(has_mod(&spans, "“一”", Modifier::BOLD));
+        assert!(has_no_mod(&spans, "和", Modifier::BOLD));
+        assert!(has_mod(&spans, "“二”", Modifier::BOLD));
+
+        let alt = "**一，**二**三**";
+        assert_eq!(plain(alt, 120), vec!["一，二三"]);
+        let spans = all_spans(alt, 120);
+        assert!(has_mod(&spans, "一，", Modifier::BOLD));
+        assert!(has_no_mod(&spans, "二", Modifier::BOLD));
+        assert!(has_mod(&spans, "三", Modifier::BOLD));
+    }
+
+    #[test]
+    fn cjk_emphasis_one_sided_punctuation_across_cjk_scripts() {
+        for (src, bold_part, plain_part) in [
+            ("**注意，**这里要改", "注意，", "这里要改"),
+            ("**这句话。**这句话", "这句话。", "这句话"),
+            ("**(이 문장)**이 문장", "(이 문장)", "이 문장"),
+            ("**この文。**この文", "この文。", "この文"),
+        ] {
+            assert_eq!(plain(src, 120), vec![format!("{bold_part}{plain_part}")]);
+            let spans = all_spans(src, 120);
+            assert!(has_mod(&spans, bold_part, Modifier::BOLD), "{src}");
+            assert!(has_no_mod(&spans, plain_part, Modifier::BOLD), "{src}");
+        }
+
+        let wrapped = "a**「b」**c";
+        assert_eq!(plain(wrapped, 120), vec!["a「b」c"]);
+        let spans = all_spans(wrapped, 120);
+        assert!(has_no_mod(&spans, "a", Modifier::BOLD));
+        assert!(has_mod(&spans, "「b」", Modifier::BOLD));
+        assert!(has_no_mod(&spans, "c", Modifier::BOLD));
+    }
+
+    #[test]
+    fn cjk_emphasis_italic_triple_strikethrough_and_single_tilde() {
+        let italic = "想要*“一”*吗";
+        assert_eq!(plain(italic, 120), vec!["想要“一”吗"]);
+        let spans = all_spans(italic, 120);
+        assert!(has_mod(&spans, "“一”", Modifier::ITALIC));
+        assert!(has_no_mod(&spans, "“一”", Modifier::BOLD));
+
+        let triple = "想要***“一”***吗";
+        assert_eq!(plain(triple, 120), vec!["想要“一”吗"]);
+        let spans = all_spans(triple, 120);
+        assert!(has_mod(&spans, "“一”", Modifier::BOLD | Modifier::ITALIC));
+
+        let strike = "想要~~“旧方案”~~且保留";
+        assert_eq!(plain(strike, 120), vec!["想要“旧方案”且保留"]);
+        let spans = all_spans(strike, 120);
+        assert!(has_mod(&spans, "“旧方案”", Modifier::CROSSED_OUT));
+        assert!(has_no_mod(&spans, "想要", Modifier::CROSSED_OUT));
+        assert!(has_no_mod(&spans, "且保留", Modifier::CROSSED_OUT));
+
+        for raw in ["大约10~20个", "（约~5分钟）"] {
+            assert_eq!(plain(raw, 120), vec![raw]);
+            let spans = all_spans(raw, 120);
+            assert!(
+                !spans
+                    .iter()
+                    .any(|s| s.style.add_modifier.contains(Modifier::CROSSED_OUT))
+            );
+        }
+    }
+
+    #[test]
+    fn cjk_emphasis_ivs_ambiguous_vs_and_pseudo_emoji() {
+        let ivs = "葛\u{E0101}**(a)**";
+        assert_eq!(plain(ivs, 120), vec!["葛\u{E0101}(a)"]);
+        assert!(has_mod(&all_spans(ivs, 120), "(a)", Modifier::BOLD));
+
+        let vs1_open = "”\u{FE01}**(a)**";
+        assert_eq!(plain(vs1_open, 120), vec!["”\u{FE01}(a)"]);
+        assert!(has_mod(&all_spans(vs1_open, 120), "(a)", Modifier::BOLD));
+
+        let vs1_close = "**a”\u{FE01}**b";
+        assert_eq!(plain(vs1_close, 120), vec!["a”\u{FE01}b"]);
+        let spans = all_spans(vs1_close, 120);
+        assert!(has_mod(&spans, "a”\u{FE01}", Modifier::BOLD));
+        assert!(has_no_mod(&spans, "b", Modifier::BOLD));
+
+        for ch in ['〰', '㊗', '㊙', '🈂', '🈷'] {
+            let src = format!("{ch}**(a)**");
+            assert_eq!(plain(&src, 120), vec![format!("{ch}(a)")]);
+            assert!(has_mod(&all_spans(&src, 120), "(a)", Modifier::BOLD));
+        }
+    }
+
+    #[test]
+    fn cjk_emphasis_preserves_non_cjk_commonmark_and_rule_of_3() {
+        let ascii_quotes = r#"a**"b"**c"#;
+        assert_eq!(plain(ascii_quotes, 120), vec![ascii_quotes]);
+        assert!(
+            !all_spans(ascii_quotes, 120)
+                .iter()
+                .any(|s| s.style.add_modifier.contains(Modifier::BOLD))
+        );
+
+        let snake = "foo_bar_baz";
+        assert_eq!(plain(snake, 120), vec![snake]);
+        assert!(
+            !all_spans(snake, 120)
+                .iter()
+                .any(|s| s.style.add_modifier.contains(Modifier::ITALIC))
+        );
+
+        let emoji = "a**🚀**b";
+        assert_eq!(plain(emoji, 120), vec![emoji]);
+        assert!(
+            !all_spans(emoji, 120)
+                .iter()
+                .any(|s| s.style.add_modifier.contains(Modifier::BOLD))
+        );
+
+        let pseudo_emoji = "a**㊗**b";
+        assert_eq!(plain(pseudo_emoji, 120), vec!["a㊗b"]);
+        let spans = all_spans(pseudo_emoji, 120);
+        assert!(has_no_mod(&spans, "a", Modifier::BOLD));
+        assert!(has_mod(&spans, "㊗", Modifier::BOLD));
+        assert!(has_no_mod(&spans, "b", Modifier::BOLD));
+
+        let rule3 = "*a**「b」*";
+        assert_eq!(plain(rule3, 120), vec!["a**「b」"]);
+        let spans = all_spans(rule3, 120);
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.style.add_modifier.contains(Modifier::ITALIC))
+        );
+        assert!(
+            !spans
+                .iter()
+                .any(|s| s.style.add_modifier.contains(Modifier::BOLD))
+        );
+    }
+
+    #[test]
+    fn cjk_emphasis_skips_code_and_escapes() {
+        let inline_code = "想要`想要**“代码”**吗`吗";
+        assert_eq!(plain(inline_code, 120), vec!["想要想要**“代码”**吗吗"]);
+        assert!(has_no_mod(
+            &all_spans(inline_code, 120),
+            "想要**“代码”**吗",
+            Modifier::BOLD
+        ));
+
+        let fenced = "```\n想要**“代码块”**吗\n```";
+        assert_eq!(plain(fenced, 120), vec!["  想要**“代码块”**吗"]);
+
+        let indented = "正文\n\n    想要**“缩进”**吗";
+        let out = plain(indented, 120);
+        assert!(out.iter().any(|l| l.contains("想要**“缩进”**吗")));
+
+        let escaped_both = r"想要\*\*“转义”\*\*吗";
+        assert_eq!(plain(escaped_both, 120), vec!["想要**“转义”**吗"]);
+        assert!(!all_spans(escaped_both, 120).iter().any(|s| {
+            s.style.add_modifier.contains(Modifier::BOLD)
+                || s.style.add_modifier.contains(Modifier::ITALIC)
+        }));
+
+        let escaped_single = r"想要\*“转义”\*吗";
+        assert_eq!(plain(escaped_single, 120), vec!["想要*“转义”*吗"]);
+        assert!(!all_spans(escaped_single, 120).iter().any(|s| {
+            s.style.add_modifier.contains(Modifier::BOLD)
+                || s.style.add_modifier.contains(Modifier::ITALIC)
+        }));
+
+        let escaped_one = r"想要\**“转义”**吗";
+        assert_eq!(plain(escaped_one, 120), vec!["想要**“转义”**吗"]);
+        assert!(!all_spans(escaped_one, 120).iter().any(|s| {
+            s.style.add_modifier.contains(Modifier::BOLD)
+                || s.style.add_modifier.contains(Modifier::ITALIC)
+        }));
+    }
+
+    #[test]
+    fn cjk_emphasis_links_tables_math_and_sentinel_collision() {
+        let link = "[想要**“链接”**吗](https://example.com/a**“b”**c)";
+        assert_eq!(
+            plain(link, 120),
+            vec!["想要“链接”吗 (https://example.com/a**“b”**c)"]
+        );
+        let spans = all_spans(link, 120);
+        assert!(has_mod(&spans, "“链接”", Modifier::BOLD));
+
+        let table = "| col |\n|---|\n| **“甲”**乙 |";
+        let out = plain(table, 120);
+        assert!(out.iter().any(|l| l.contains("│ “甲”乙 │")));
+        let spans = all_spans(table, 120);
+        assert!(has_mod(&spans, "“甲”", Modifier::BOLD));
+        assert!(has_no_mod(&spans, "乙", Modifier::BOLD));
+        let math = "想要**“$x^2$”**吗";
+        assert_eq!(plain(math, 120), vec!["想要“x²”吗"]);
+        let spans = all_spans(math, 120);
+        assert!(has_mod(&spans, "“", Modifier::BOLD));
+        assert!(has_mod(&spans, "x²", Modifier::BOLD));
+        assert!(has_mod(&spans, "”", Modifier::BOLD));
+
+        let collision = "\u{2CF9}想要**“一”**吗";
+        assert_eq!(plain(collision, 120), vec!["\u{2CF9}想要“一”吗"]);
+        let spans = all_spans(collision, 120);
+        assert!(has_mod(&spans, "“一”", Modifier::BOLD));
+        assert!(!spans.iter().any(|s| s.content.contains('\u{2E30}')));
+    }
+
+    #[test]
+    fn cjk_emphasis_never_leaks_sentinel_on_block_divergence() {
+        let src = "- 步骤\n    ```\n    echo \"**成功**\"\n    ```";
+        let out = plain(src, 80);
+        assert!(out.iter().any(|l| l.contains("echo \"**成功**\"")));
+        let spans = all_spans(src, 80);
+        for s in &spans {
+            assert!(
+                !super::cjk_emphasis::SENTINEL_CANDIDATES
+                    .iter()
+                    .any(|&cand| s.content.contains(cand)),
+                "sentinel leaked into span: {:?}",
+                s.content
+            );
+        }
     }
 }

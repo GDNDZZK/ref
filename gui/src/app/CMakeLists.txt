@@ -19,6 +19,8 @@ qt_add_qml_module(ref-gui
 		chat_session.h
 		circular_reveal_item.cpp
 		circular_reveal_item.h
+		cjk_emphasis_cleaner.cpp
+		cjk_emphasis_cleaner.h
 		clipboard.h
 		composer_model_type.h
 		floating_ball_helper.cpp

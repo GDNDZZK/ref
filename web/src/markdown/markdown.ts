@@ -8,12 +8,14 @@
 import MarkdownIt from 'markdown-it'
 import type { Token } from 'markdown-it'
 import { colors } from '../theme/generated/theme.ts'
+import { cjkFriendlyPlugin } from './cjkFriendly.ts'
 import { mathEngineVersion, mathPlugin } from './math.ts'
 const TASK_MARKER = /^\[([ xX])\] +/
 const ALIGN_STYLE = /^text-align:\s*(left|center|right)$/
 
 const markdown = new MarkdownIt({ html: false, linkify: true, typographer: false })
 markdown.linkify.set({ fuzzyLink: false, fuzzyEmail: false })
+markdown.use(cjkFriendlyPlugin)
 markdown.use(mathPlugin)
 
 // The GUI opens the same schemes (Links.qml); anything else stays plain text.

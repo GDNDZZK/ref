@@ -39,6 +39,12 @@ TextEdit {
 
 	onLinkActivated: link => Links.open(link)
 
+	CjkEmphasisCleaner {
+		document: prose.textDocument
+		enabled: prose.textFormat !== TextEdit.PlainText
+		sourceMarkdown: prose.rawMarkdown
+	}
+
 	LinkColorizer {
 		document: prose.textDocument
 		color: Theme.accentText

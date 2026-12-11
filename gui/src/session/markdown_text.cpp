@@ -6,10 +6,12 @@
 #include <QList>
 #include <QStringView>
 #include <QTextBlock>
+#include <QTextCursor>
 #include <QTextDocument>
 #include <QTextFragment>
 
 #include <algorithm>
+#include <iterator>
 #include <optional>
 
 using namespace Qt::StringLiterals;
@@ -1151,14 +1153,476 @@ QList<Segment> splitCode(const QString& markdown)
 	return segments;
 }
 
+struct CodePointRange
+{
+	char32_t start;
+	char32_t end;
+};
+
+// Sorted inclusive Unicode 18 CJK ranges matching tats-u/markdown-cjk-friendly (ranges.md).
+constexpr CodePointRange CjkRanges[] = {
+	{0x1100, 0x11FF},   {0x20A9, 0x20A9},   {0x2329, 0x232A},   {0x2630, 0x2637},
+	{0x268A, 0x268F},   {0x2E80, 0x2E99},   {0x2E9B, 0x2EF3},   {0x2F00, 0x2FD5},
+	{0x2FF0, 0x303E},   {0x3041, 0x3096},   {0x3099, 0x30FF},   {0x3105, 0x312F},
+	{0x3131, 0x318E},   {0x3190, 0x31E5},   {0x31EF, 0x321E},   {0x3220, 0x3247},
+	{0x3250, 0xA48C},   {0xA490, 0xA4C6},   {0xA960, 0xA97C},   {0xAC00, 0xD7A3},
+	{0xD7B0, 0xD7C6},   {0xD7CB, 0xD7FB},   {0xF900, 0xFAFF},   {0xFE10, 0xFE19},
+	{0xFE30, 0xFE52},   {0xFE54, 0xFE66},   {0xFE68, 0xFE6B},   {0xFF01, 0xFFBE},
+	{0xFFC2, 0xFFC7},   {0xFFCA, 0xFFCF},   {0xFFD2, 0xFFD7},   {0xFFDA, 0xFFDC},
+	{0xFFE0, 0xFFE6},   {0xFFE8, 0xFFEE},   {0x16FE0, 0x16FE4}, {0x16FF0, 0x16FF6},
+	{0x17000, 0x18CDA}, {0x18CFF, 0x18D20}, {0x18D80, 0x18DF2}, {0x18E00, 0x19191},
+	{0x191A0, 0x191D2}, {0x1AFF0, 0x1AFF3}, {0x1AFF5, 0x1AFFB}, {0x1AFFD, 0x1AFFE},
+	{0x1B000, 0x1B128}, {0x1B132, 0x1B132}, {0x1B150, 0x1B152}, {0x1B155, 0x1B155},
+	{0x1B164, 0x1B168}, {0x1B170, 0x1B2FB}, {0x1D300, 0x1D356}, {0x1D360, 0x1D376},
+	{0x1F1AE, 0x1F1AE}, {0x1F200, 0x1F200}, {0x1F202, 0x1F202}, {0x1F210, 0x1F219},
+	{0x1F21B, 0x1F22E}, {0x1F230, 0x1F231}, {0x1F237, 0x1F237}, {0x1F23B, 0x1F23B},
+	{0x1F240, 0x1F248}, {0x1F260, 0x1F265}, {0x1F7DA, 0x1F7DA}, {0x20000, 0x3FFFD},
+};
+
+struct PrevCodePoint
+{
+	char32_t cp;
+	qsizetype startPos;
+};
+
+struct NextCodePoint
+{
+	char32_t cp;
+	qsizetype endPos;
+};
+
+PrevCodePoint prevCodePoint(QStringView text, qsizetype pos)
+{
+	if(pos <= 0)
+	{
+		return {U'\n', 0};
+	}
+	const QChar low = text.at(pos - 1);
+	if(low.isLowSurrogate() && pos >= 2 && text.at(pos - 2).isHighSurrogate())
+	{
+		return {QChar::surrogateToUcs4(text.at(pos - 2), low), pos - 2};
+	}
+	return {low.unicode(), pos - 1};
+}
+
+NextCodePoint nextCodePoint(QStringView text, qsizetype pos)
+{
+	if(pos >= text.size())
+	{
+		return {U'\n', pos};
+	}
+	const QChar high = text.at(pos);
+	if(high.isHighSurrogate() && pos + 1 < text.size() && text.at(pos + 1).isLowSurrogate())
+	{
+		return {QChar::surrogateToUcs4(high, text.at(pos + 1)), pos + 2};
+	}
+	return {high.unicode(), pos + 1};
+}
+
+bool isCjkCodePoint(char32_t cp)
+{
+	if(cp < 0x1100)
+	{
+		return false;
+	}
+	const auto it = std::upper_bound(
+		std::begin(CjkRanges),
+		std::end(CjkRanges),
+		cp,
+		[](char32_t value, const CodePointRange& range) { return value < range.start; });
+	if(it == std::begin(CjkRanges))
+	{
+		return false;
+	}
+	return cp <= std::prev(it)->end;
+}
+
+bool isIdeographicVS(char32_t cp)
+{
+	return cp >= 0xE0100 && cp <= 0xE01EF;
+}
+
+bool isNonEmojiGeneralUseVS(char32_t cp)
+{
+	return cp >= 0xFE00 && cp <= 0xFE0E;
+}
+
+constexpr char32_t FullwidthFormVS = 0xFE01;
+constexpr char32_t LeftSingleQuote = 0x2018;
+constexpr char32_t RightSingleQuote = 0x2019;
+constexpr char32_t LeftDoubleQuote = 0x201C;
+constexpr char32_t RightDoubleQuote = 0x201D;
+
+bool isAmbiguousQuote(char32_t cp)
+{
+	return cp == LeftSingleQuote || cp == RightSingleQuote || cp == LeftDoubleQuote || cp == RightDoubleQuote;
+}
+
+bool isCjkAmbiguousPunctuation(char32_t base, char32_t vs)
+{
+	return vs == FullwidthFormVS && isAmbiguousQuote(base);
+}
+
+bool isUnicodeWhitespace(char32_t cp)
+{
+	return cp == U' ' || cp == U'\t' || cp == U'\n' || cp == U'\r' || cp == U'\f' || cp == U'\v'
+	       || QChar::category(cp) == QChar::Separator_Space;
+}
+
+bool isAsciiPunct(char32_t cp)
+{
+	return (cp >= 0x21 && cp <= 0x2F)
+	       || (cp >= 0x3A && cp <= 0x40)
+	       || (cp >= 0x5B && cp <= 0x60)
+	       || (cp >= 0x7B && cp <= 0x7E);
+}
+
+bool isUnicodePunct(char32_t cp)
+{
+	return isAsciiPunct(cp) || QChar::isPunct(cp) || QChar::isSymbol(cp);
+}
+
+bool mayNeedCjkEmphasis(QStringView text)
+{
+	if(!text.contains(u'*') && !text.contains(u"~~"_s))
+	{
+		return false;
+	}
+	return std::any_of(text.begin(), text.end(), [](QChar ch) { return ch.unicode() >= 0x80; });
+}
+
+qsizetype linkRefDefLineEnd(QStringView text, qsizetype lineStart)
+{
+	qsizetype pos = lineStart;
+	qsizetype spaces = 0;
+	while(pos < text.size() && text.at(pos) == u' ' && spaces < 3)
+	{
+		++pos;
+		++spaces;
+	}
+	if(pos >= text.size() || text.at(pos) != u'[')
+	{
+		return -1;
+	}
+	++pos;
+	bool hasNonSpace = false;
+	while(pos < text.size())
+	{
+		const QChar ch = text.at(pos);
+		if(ch == u'\\' && pos + 1 < text.size() && isAsciiPunct(text.at(pos + 1).unicode()))
+		{
+			hasNonSpace = true;
+			pos += 2;
+			continue;
+		}
+		if(ch == u'[' || ch == u'\n')
+		{
+			return -1;
+		}
+		if(ch == u']')
+		{
+			break;
+		}
+		if(!ch.isSpace())
+		{
+			hasNonSpace = true;
+		}
+		++pos;
+	}
+	if(!hasNonSpace || pos + 1 >= text.size() || text.at(pos) != u']' || text.at(pos + 1) != u':')
+	{
+		return -1;
+	}
+	pos += 2;
+	while(pos < text.size() && (text.at(pos) == u' ' || text.at(pos) == u'\t'))
+	{
+		++pos;
+	}
+	if(pos >= text.size() || text.at(pos) == u'\n')
+	{
+		return -1;
+	}
+	const qsizetype eol = text.indexOf(u'\n', pos);
+	return eol < 0 ? text.size() : eol;
+}
+
+bool onlyWhitespace(QStringView slice)
+{
+	return std::all_of(slice.begin(), slice.end(), [](QChar ch) { return ch == u' ' || ch == u'\t' || ch == u'\n'; });
+}
+
+qsizetype linkDestinationEnd(QStringView text, qsizetype openParenPos)
+{
+	qsizetype pos = openParenPos + 1;
+	int parenDepth = 1;
+	bool inAngle = false;
+	QChar quoteChar;
+	bool afterNewline = false;
+
+	while(pos < text.size())
+	{
+		const QChar ch = text.at(pos);
+		if(ch == u'\\' && pos + 1 < text.size() && isAsciiPunct(text.at(pos + 1).unicode()))
+		{
+			afterNewline = false;
+			pos += 2;
+			continue;
+		}
+		if(ch == u'\n')
+		{
+			if(afterNewline || inAngle)
+			{
+				return -1;
+			}
+			afterNewline = true;
+			++pos;
+			continue;
+		}
+		if(ch != u' ' && ch != u'\t')
+		{
+			afterNewline = false;
+		}
+		if(!quoteChar.isNull())
+		{
+			if(ch == quoteChar)
+			{
+				quoteChar = {};
+			}
+			++pos;
+			continue;
+		}
+		if(inAngle)
+		{
+			if(ch == u'>')
+			{
+				inAngle = false;
+			}
+			else if(ch == u'<')
+			{
+				return -1;
+			}
+			++pos;
+			continue;
+		}
+		if(ch == u'<' && parenDepth == 1 && onlyWhitespace(text.sliced(openParenPos + 1, pos - openParenPos - 1)))
+		{
+			inAngle = true;
+			++pos;
+			continue;
+		}
+		if(ch == u'"' || ch == u'\'')
+		{
+			quoteChar = ch;
+		}
+		else if(ch == u'(')
+		{
+			++parenDepth;
+		}
+		else if(ch == u')')
+		{
+			--parenDepth;
+			if(parenDepth == 0)
+			{
+				return pos + 1;
+			}
+		}
+		++pos;
+	}
+	return -1;
+}
+
+bool isAsciiAlnum(QChar ch)
+{
+	const char16_t u = ch.unicode();
+	return (u >= u'a' && u <= u'z') || (u >= u'A' && u <= u'Z') || (u >= u'0' && u <= u'9');
+}
+
+qsizetype bareUrlEnd(QStringView text, qsizetype pos)
+{
+	if(pos > 0 && isAsciiAlnum(text.at(pos - 1)))
+	{
+		return -1;
+	}
+	const QStringView tail = text.sliced(pos);
+	qsizetype prefixLen = 0;
+	if(tail.startsWith(u"https://"_s, Qt::CaseInsensitive))
+	{
+		prefixLen = 8;
+	}
+	else if(tail.startsWith(u"http://"_s, Qt::CaseInsensitive) || tail.startsWith(u"mailto:"_s, Qt::CaseInsensitive))
+	{
+		prefixLen = 7;
+	}
+	else
+	{
+		return -1;
+	}
+	qsizetype end = pos + prefixLen;
+	int parenDepth = 0;
+	while(end < text.size())
+	{
+		const QChar ch = text.at(end);
+		if(ch.isSpace() || ch.unicode() >= 0x7F || ch == u'<' || ch == u'>' || ch == u'"')
+		{
+			break;
+		}
+		if(ch == u'(')
+		{
+			++parenDepth;
+		}
+		else if(ch == u')')
+		{
+			if(parenDepth == 0)
+			{
+				break;
+			}
+			--parenDepth;
+		}
+		++end;
+	}
+	return end > pos + prefixLen ? end : -1;
+}
+
+bool isPrevCjkContext(QStringView text, const PrevCodePoint& prev1)
+{
+	if(isCjkCodePoint(prev1.cp))
+	{
+		return true;
+	}
+	if(isNonEmojiGeneralUseVS(prev1.cp) || isIdeographicVS(prev1.cp))
+	{
+		const PrevCodePoint prev2 = prevCodePoint(text, prev1.startPos);
+		if(!isUnicodeWhitespace(prev2.cp))
+		{
+			return isCjkCodePoint(prev2.cp) || isCjkAmbiguousPunctuation(prev2.cp, prev1.cp);
+		}
+	}
+	return false;
+}
+
+bool isNextCjkContext(const NextCodePoint& next1)
+{
+	return isCjkCodePoint(next1.cp);
+}
+
+// Injects CjkEmphasisSentinel before or after `*` / `~~` runs where CommonMark 0.31.2 differs
+// from CJK-friendly emphasis (tats-u/markdown-cjk-friendly) so MD4C computes (T, T) flanking.
+QString applyCjkFriendlyEmphasis(const QString& text)
+{
+	QString out;
+	out.reserve(text.size() + 16);
+	qsizetype i = 0;
+	while(i < text.size())
+	{
+		if(i == 0 || text.at(i - 1) == u'\n')
+		{
+			const qsizetype refEnd = linkRefDefLineEnd(text, i);
+			if(refEnd >= 0)
+			{
+				out += QStringView(text).sliced(i, refEnd - i);
+				i = refEnd;
+				continue;
+			}
+		}
+		const QChar ch = text.at(i);
+		if(ch == u'\\' && i + 1 < text.size() && isAsciiPunct(text.at(i + 1).unicode()))
+		{
+			out += QStringView(text).sliced(i, 2);
+			i += 2;
+			continue;
+		}
+		if(ch == u'`')
+		{
+			const qsizetype fenceLen = runLength(text, i, u'`');
+			const qsizetype spanEnd = codeSpanEnd(text, i, fenceLen, false);
+			const qsizetype end = spanEnd >= 0 ? spanEnd : i + fenceLen;
+			out += QStringView(text).sliced(i, end - i);
+			i = end;
+			continue;
+		}
+		if(ch == u']' && i + 1 < text.size() && text.at(i + 1) == u'(')
+		{
+			const qsizetype destEnd = linkDestinationEnd(text, i + 1);
+			if(destEnd >= 0)
+			{
+				out += QStringView(text).sliced(i, destEnd - i);
+				i = destEnd;
+				continue;
+			}
+		}
+		if(ch == u'h' || ch == u'H' || ch == u'm' || ch == u'M')
+		{
+			const qsizetype urlEnd = bareUrlEnd(text, i);
+			if(urlEnd >= 0)
+			{
+				out += QStringView(text).sliced(i, urlEnd - i);
+				i = urlEnd;
+				continue;
+			}
+		}
+		if(ch == u'*' || ch == u'~')
+		{
+			const qsizetype runLen = runLength(text, i, ch);
+			const qsizetype runEnd = i + runLen;
+			if(ch == u'~' && runLen != 2)
+			{
+				out += QStringView(text).sliced(i, runLen);
+				i = runEnd;
+				continue;
+			}
+			const PrevCodePoint prev1 = prevCodePoint(text, i);
+			const NextCodePoint next1 = nextCodePoint(text, runEnd);
+			if(isUnicodeWhitespace(prev1.cp) || isUnicodeWhitespace(next1.cp))
+			{
+				out += QStringView(text).sliced(i, runLen);
+				i = runEnd;
+				continue;
+			}
+			const bool isEitherCjk = isPrevCjkContext(text, prev1) || isNextCjkContext(next1);
+			const bool md4cPrevIsPunct = isUnicodePunct(prev1.cp);
+			const bool nextIsPunct = isUnicodePunct(next1.cp);
+			if(isEitherCjk && !md4cPrevIsPunct && nextIsPunct)
+			{
+				out += CjkEmphasisSentinel;
+				out += QStringView(text).sliced(i, runLen);
+			}
+			else if(isEitherCjk && md4cPrevIsPunct && !nextIsPunct)
+			{
+				out += QStringView(text).sliced(i, runLen);
+				out += CjkEmphasisSentinel;
+			}
+			else
+			{
+				out += QStringView(text).sliced(i, runLen);
+			}
+			i = runEnd;
+			continue;
+		}
+		out += ch;
+		++i;
+	}
+	return out;
+}
+
 QString renderMarkdownDisplay(const QString& markdown, QList<InlineMathSpan>* spansOut)
 {
+	const bool allowCjkEmphasis = !markdown.contains(CjkEmphasisSentinel);
 	QString out;
 	out.reserve(markdown.size());
 	for(const Segment& segment : splitCode(markdown))
 	{
 		const QString part = markdown.mid(segment.start, segment.end - segment.start);
-		out += segment.code ? part : displayInline(part, spansOut);
+		if(segment.code)
+		{
+			out += part;
+			continue;
+		}
+		QString inlinePart = displayInline(part, spansOut);
+		if(allowCjkEmphasis && mayNeedCjkEmphasis(inlinePart))
+		{
+			inlinePart = applyCjkFriendlyEmphasis(inlinePart);
+		}
+		out += inlinePart;
 	}
 	// What is left of image syntax is in code, as far as the analysis above can tell. The renderer has
 	// the last word on that: if it still makes a picture of it, nothing stays.
@@ -1191,6 +1655,42 @@ PreparedInlineMath prepareInlineMath(const QString& markdown)
 		prepared.markedMarkdown.clear();
 	}
 	return prepared;
+}
+
+void stripCjkEmphasisSentinel(QTextDocument* document, const QString& sourceMarkdown)
+{
+	if(!document || sourceMarkdown.contains(CjkEmphasisSentinel))
+	{
+		return;
+	}
+	QList<int> positions;
+	for(QTextBlock block = document->begin(); block.isValid(); block = block.next())
+	{
+		for(QTextBlock::iterator it = block.begin(); !it.atEnd(); ++it)
+		{
+			const QTextFragment fragment = it.fragment();
+			const QString text = fragment.text();
+			const int basePos = fragment.position();
+			qsizetype idx = text.indexOf(CjkEmphasisSentinel);
+			while(idx >= 0)
+			{
+				positions.append(basePos + static_cast<int>(idx));
+				idx = text.indexOf(CjkEmphasisSentinel, idx + 1);
+			}
+		}
+	}
+	if(positions.isEmpty())
+	{
+		return;
+	}
+	QTextCursor cursor(document);
+	cursor.beginEditBlock();
+	for(qsizetype i = positions.size() - 1; i >= 0; --i)
+	{
+		cursor.setPosition(positions.at(i));
+		cursor.deleteChar();
+	}
+	cursor.endEditBlock();
 }
 
 } // namespace refgui::session
