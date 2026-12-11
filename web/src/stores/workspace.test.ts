@@ -1528,7 +1528,7 @@ describe('session resolution and target jumps', () => {
   })
 
   it('invalidates resolvedSessions on history_changed, deleteHistory, and live identity changes', async () => {
-    const workspace = setup([session('ses_1', { name: 'one', status: 'idle' })])
+    const workspace = setup([session('ses_1', { name: 'one', status: { state: 'idle' } })])
     await workspace.refreshHistory()
 
     api.resolveSessions.mockResolvedValueOnce({ ses_old: 'ses_old' })
@@ -1540,14 +1540,14 @@ describe('session resolution and target jumps', () => {
     // Status-only sessions frame must NOT invalidate resolved cache.
     workspace.onFrame({
       kind: 'sessions',
-      sessions: [session('ses_1', { name: 'one', status: 'running' })],
+      sessions: [session('ses_1', { name: 'one', status: { state: 'running' } })],
     })
     expect(workspace.hasSession('ses_old')).toBe(true)
 
     // Live name/id set change invalidates resolved cache.
     workspace.onFrame({
       kind: 'sessions',
-      sessions: [session('ses_1', { name: 'renamed', status: 'running' })],
+      sessions: [session('ses_1', { name: 'renamed', status: { state: 'running' } })],
     })
     expect(workspace.hasSession('ses_old')).toBe(false)
     expect(workspace.resolvedSessions).toEqual({})
