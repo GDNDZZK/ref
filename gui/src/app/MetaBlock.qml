@@ -23,7 +23,7 @@ Block {
 	readonly property real restingOpacity: 0.6
 	readonly property int rowHeight: Theme.metaLineHeight
 	readonly property int itemSpacing: 8
-	pullUp: 8 // brings the line closer to its message than rows are apart
+	pullUp: 10 // brings the line closer to its message than rows are apart
 	readonly property real replyTime: timeEnd > 0 ? timeEnd - time : 0
 	readonly property real tokensPerSecond: replyTime > 0 ? tokensOut / (replyTime / Format.msPerSecond) : 0
 	readonly property int maxPlausibleTokensPerSecond: 100000

@@ -115,7 +115,7 @@ export const metrics = {
   pagePadding: 24,
   metaLineHeight: 24,
   blockSpacing: 14,
-  turnGap: 18,
+  turnGap: 14,
   contentWidth: 760,
   windowMinWidth: 640,
   windowMinHeight: 420,
@@ -166,4 +166,4 @@ export const themedStrings = {
   syntaxTheme: { light: 'Breeze Light', dark: 'Breeze Dark' },
 } as const
 
-export const agentPalette = ['agentBlue', 'agentPurple', 'agentGreen', 'agentOrange', 'agentRed'] as const satisfies readonly ColorName[]
+export const agentPalette = ['agentBlue', 'agentPurple', 'agentGreen', 'agentOrange', 'agentRed', 'agentCyan', 'agentYellow'] as const satisfies readonly ColorName[]

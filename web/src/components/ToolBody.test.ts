@@ -348,7 +348,7 @@ describe('ToolBody grep and bash layouts', () => {
       limit: 50,
     }
 
-    // Running grep without output still uses grep layout and shows filters (not raw JSON).
+    // Running grep without output still uses grep layout and shows single-row QueryBox (not raw JSON).
     const running = mountToolBody(
       makeToolBlock({
         name: 'grep',
@@ -358,17 +358,26 @@ describe('ToolBody grep and bash layouts', () => {
         meta: null,
       }),
     )
+    expect(running.wrapper.find('.grep-filters .query-scroll.has-copy').exists()).toBe(true)
+    expect(running.wrapper.get('.grep-filters .query-pattern').text()).toBe('renderMath')
+    expect(running.wrapper.find('.grep-filters button.copy').exists()).toBe(true)
+    expect(running.wrapper.findAll('.grep-filters .meta-sep')).toHaveLength(6)
+    expect(running.wrapper.findAll('.grep-filters .meta-flag').map((el) => el.text())).toEqual([
+      'literal',
+      'ignore case',
+    ])
     const runningFilters = running.wrapper.get('.grep-filters').text()
-    expect(runningFilters).toContain('pattern')
     expect(runningFilters).toContain('renderMath')
     expect(runningFilters).toContain('path')
     expect(runningFilters).toContain('web/src')
-    expect(runningFilters).toContain('glob')
+    expect(runningFilters).toContain('files')
     expect(runningFilters).toContain('*.ts')
     expect(runningFilters).toContain('literal')
     expect(runningFilters).toContain('ignore case')
-    expect(runningFilters).toContain('context 2')
-    expect(runningFilters).toContain('limit 50')
+    expect(runningFilters).toContain('context')
+    expect(runningFilters).toContain('2')
+    expect(runningFilters).toContain('limit')
+    expect(runningFilters).toContain('50')
     expect(running.wrapper.find('.section .label').exists()).toBe(false)
     running.wrapper.unmount()
 
@@ -384,19 +393,20 @@ describe('ToolBody grep and bash layouts', () => {
       'zh-CN',
     )
     const zhFilters = empty.wrapper.get('.grep-filters').text()
-    expect(zhFilters).toContain('模式')
     expect(zhFilters).toContain('renderMath')
     expect(zhFilters).toContain('路径')
     expect(zhFilters).toContain('文件')
     expect(zhFilters).toContain('纯文本')
     expect(zhFilters).toContain('忽略大小写')
-    expect(zhFilters).toContain('上下文 2 行')
-    expect(zhFilters).toContain('上限 50')
+    expect(zhFilters).toContain('上下文')
+    expect(zhFilters).toContain('2')
+    expect(zhFilters).toContain('上限')
+    expect(zhFilters).toContain('50')
     expect(empty.wrapper.text()).toContain('No matches found.')
     expect(empty.wrapper.text()).toContain('0 个文件中有 0 处匹配')
     empty.wrapper.unmount()
 
-    // Matched grep shows filters above SourceLines.
+    // Matched grep shows filters above SourceLines, with no separator when pattern is alone.
     const matched = mountToolBody(
       makeToolBlock({
         name: 'grep',
@@ -409,7 +419,8 @@ describe('ToolBody grep and bash layouts', () => {
     const filterEl = matched.wrapper.get('.grep-filters').element
     const listingEl = matched.wrapper.get('.rows').element
     expect(filterEl.compareDocumentPosition(listingEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    expect(matched.wrapper.get('.grep-filters').text()).toContain('foo')
+    expect(matched.wrapper.get('.grep-filters .query-pattern').text()).toBe('foo')
+    expect(matched.wrapper.findAll('.grep-filters .meta-sep')).toHaveLength(0)
     matched.wrapper.unmount()
 
     // Grep output without filters (e.g. missing pattern) renders SourceLines safely without crashing.
@@ -438,6 +449,184 @@ describe('ToolBody grep and bash layouts', () => {
     )
     expect(zeroLimit.wrapper.get('.grep-filters').text()).not.toContain('limit')
     zeroLimit.wrapper.unmount()
+  })
+
+  it('renders single-row find query box for running, 0-match, and matched calls', () => {
+    const fullInput = {
+      pattern: '*.ts',
+      path: 'web/src',
+      type: 'file',
+      limit: 100,
+    }
+
+    // Running find without output still uses find layout and shows single-row QueryBox (not raw JSON).
+    const running = mountToolBody(
+      makeToolBlock({
+        name: 'find',
+        state: 'running',
+        input: fullInput,
+        output: null,
+        meta: null,
+      }),
+    )
+    expect(running.wrapper.find('.find-filters .query-scroll.has-copy').exists()).toBe(true)
+    expect(running.wrapper.get('.find-filters .query-pattern').text()).toBe('*.ts')
+    expect(running.wrapper.find('.find-filters button.copy').exists()).toBe(true)
+    expect(running.wrapper.findAll('.find-filters .meta-sep')).toHaveLength(3)
+    const runningText = running.wrapper.get('.find-filters').text()
+    expect(runningText).toContain('path')
+    expect(runningText).toContain('web/src')
+    expect(runningText).toContain('type')
+    expect(runningText).toContain('files only')
+    expect(runningText).toContain('limit')
+    expect(runningText).toContain('100')
+    expect(running.wrapper.find('.section .label').exists()).toBe(false)
+    running.wrapper.unmount()
+
+    // 0-match find renders localized filters + output message + 0 results chip.
+    const empty = mountToolBody(
+      makeToolBlock({
+        name: 'find',
+        state: 'done',
+        input: fullInput,
+        output: 'No files found matching `*.ts` in web/src',
+        meta: { count: 0 },
+      }),
+      'zh-CN',
+    )
+    const zhFilters = empty.wrapper.get('.find-filters').text()
+    expect(zhFilters).toContain('*.ts')
+    expect(zhFilters).toContain('路径')
+    expect(zhFilters).toContain('web/src')
+    expect(zhFilters).toContain('类型')
+    expect(zhFilters).toContain('仅文件')
+    expect(zhFilters).toContain('上限')
+    expect(zhFilters).toContain('100')
+    expect(empty.wrapper.text()).toContain('No files found matching `*.ts` in web/src')
+    expect(empty.wrapper.text()).toContain('0 个结果')
+    empty.wrapper.unmount()
+
+    // Matched find renders QueryBox above FoundList.
+    const matched = mountToolBody(
+      makeToolBlock({
+        name: 'find',
+        state: 'done',
+        input: { pattern: '*.ts', path: 'web/src' },
+        output: 'web/src/a.ts\nweb/src/dir/\n\n[Showing 2 of 2 results.]',
+        meta: { count: 2 },
+      }),
+    )
+    const filterEl = matched.wrapper.get('.find-filters').element
+    const listEl = matched.wrapper.get('.paths').element
+    expect(filterEl.compareDocumentPosition(listEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(matched.wrapper.text()).toContain('2 results')
+    matched.wrapper.unmount()
+
+    // Find with dir/any types and no pattern omits copy button and leading separator.
+    const dirOnlyEn = mountToolBody(
+      makeToolBlock({
+        name: 'find',
+        state: 'done',
+        input: { path: 'src', type: 'dir' },
+        output: 'src/lib/',
+        meta: { count: 1 },
+      }),
+    )
+    expect(dirOnlyEn.wrapper.find('.find-filters .query-scroll').exists()).toBe(true)
+    expect(dirOnlyEn.wrapper.find('.find-filters .query-scroll.has-copy').exists()).toBe(false)
+    expect(dirOnlyEn.wrapper.find('.find-filters .query-pattern').exists()).toBe(false)
+    expect(dirOnlyEn.wrapper.find('.find-filters button.copy').exists()).toBe(false)
+    expect(dirOnlyEn.wrapper.findAll('.find-filters .meta-sep')).toHaveLength(1)
+    expect(dirOnlyEn.wrapper.get('.find-filters').text()).toContain('dirs only')
+    dirOnlyEn.wrapper.unmount()
+
+    const anyZh = mountToolBody(
+      makeToolBlock({
+        name: 'find',
+        state: 'done',
+        input: { path: 'src', type: 'any', limit: 0 },
+        output: 'src/a.ts',
+        meta: { count: 1 },
+      }),
+      'zh-CN',
+    )
+    expect(anyZh.wrapper.get('.find-filters').text()).toContain('全部')
+    expect(anyZh.wrapper.get('.find-filters').text()).not.toContain('上限')
+    anyZh.wrapper.unmount()
+
+    // Find without filters renders FoundList safely without crashing.
+    const noFilters = mountToolBody(
+      makeToolBlock({
+        name: 'find',
+        state: 'done',
+        input: {},
+        output: 'a.ts',
+        meta: { count: 1 },
+      }),
+    )
+    expect(noFilters.wrapper.find('.find-filters').exists()).toBe(false)
+    expect(noFilters.wrapper.find('.paths').exists()).toBe(true)
+    noFilters.wrapper.unmount()
+  })
+
+  it('renders ToolOutput with danger tone when grep or find errors, and falls back on unknown find type', () => {
+    const grepError = mountToolBody(
+      makeToolBlock({
+        name: 'grep',
+        state: 'error',
+        input: { pattern: '[unclosed', path: 'web/src' },
+        output: 'regex parse error:\n    [unclosed\n    ^\nerror: unclosed character class',
+        meta: null,
+      }),
+    )
+    expect(grepError.wrapper.find('.grep-filters').exists()).toBe(true)
+    expect(grepError.wrapper.find('.rows').exists()).toBe(false)
+    expect(grepError.wrapper.get('pre.text.danger').text()).toContain('unclosed character class')
+    grepError.wrapper.unmount()
+
+    const findError = mountToolBody(
+      makeToolBlock({
+        name: 'find',
+        state: 'error',
+        input: { pattern: '*.ts', path: 'missing' },
+        output: 'Not a directory: missing',
+        meta: null,
+      }),
+    )
+    expect(findError.wrapper.find('.find-filters').exists()).toBe(true)
+    expect(findError.wrapper.find('.paths').exists()).toBe(false)
+    expect(findError.wrapper.get('pre.text.danger').text()).toBe('Not a directory: missing')
+    expect(findError.wrapper.text()).not.toContain('results')
+    findError.wrapper.unmount()
+
+    const findInvalidType = mountToolBody(
+      makeToolBlock({
+        name: 'find',
+        state: 'error',
+        input: { path: 'src', type: 'SYMLINK' },
+        output: 'invalid `type` "symlink" (expected file, dir or any)',
+        meta: null,
+      }),
+    )
+    expect(findInvalidType.wrapper.find('.find-filters').exists()).toBe(true)
+    expect(findInvalidType.wrapper.get('.find-filters').text()).toContain('symlink')
+    expect(findInvalidType.wrapper.find('.paths').exists()).toBe(false)
+    expect(findInvalidType.wrapper.get('pre.text.danger').text()).toBe(
+      'invalid `type` "symlink" (expected file, dir or any)',
+    )
+    findInvalidType.wrapper.unmount()
+
+    const unknownTypeDone = mountToolBody(
+      makeToolBlock({
+        name: 'find',
+        state: 'done',
+        input: { path: 'src', type: 'Socket' },
+        output: 'src/a.sock',
+        meta: { count: 1 },
+      }),
+    )
+    expect(unknownTypeDone.wrapper.get('.find-filters').text()).toContain('socket')
+    unknownTypeDone.wrapper.unmount()
   })
 
   it('renders bash timeout and cwd chips before completion and explicit timeout after completion', () => {

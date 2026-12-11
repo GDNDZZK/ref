@@ -7,8 +7,10 @@
 #include "session/conversation_model.h"
 #include "session_test_data.h"
 
+#include <QColor>
 #include <QCoreApplication>
 #include <QJsonObject>
+#include <QJsonValue>
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QQuickItem>
@@ -21,6 +23,7 @@
 #include <cmath>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <utility>
 
 using namespace Qt::StringLiterals;
@@ -149,6 +152,8 @@ private slots:
 	void smoothScrollerHorizontalAndBoundsPropagation();
 	void loadOlderDoesNotChainWithoutUserScroll();
 	void grepBodyShowsFilterChipsWhileRunningAndWithoutMatches();
+	void findBodyShowsQueryBoxAndHorizontallyScrollsLongCriteria();
+	void findBodyShowsOutputTextOnErrorAndZeroMatches();
 	void bashBodyShowsTimeoutAndCwdBeforeCompletion();
 };
 
@@ -1514,31 +1519,32 @@ void TestToolBlock::grepBodyShowsFilterChipsWhileRunningAndWithoutMatches()
 	QQmlEngine engine;
 	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
 
-	const auto grepPart = [](ToolState state, const std::optional<QString>& output, const QJsonValue& meta) {
+	const auto grepPart = [](ToolState state, const QJsonObject& input, const std::optional<QString>& output, const QJsonValue& meta) {
 		return refgui::proto::ToolPart{
 			.callId = u"call-grep"_s,
 			.name = u"grep"_s,
 			.purpose = u"Search symbol"_s,
-			.input = QJsonObject{
-				{u"pattern"_s, u"foo("_s},
-				{u"path"_s, u"gui/src/app"_s},
-				{u"glob"_s, u"*.qml"_s},
-				{u"literal"_s, true},
-				{u"ignore_case"_s, true},
-				{u"context"_s, 2},
-				{u"limit"_s, 50},
-			},
+			.input = input,
 			.state = state,
 			.output = output,
 			.meta = meta,
 			.time = refgui::test::StartTime,
 		};
 	};
+	const QJsonObject initialInput{
+		{u"pattern"_s, u"foo("_s},
+		{u"path"_s, u"gui/src/app"_s},
+		{u"glob"_s, u"*.qml"_s},
+		{u"literal"_s, true},
+		{u"ignore_case"_s, true},
+		{u"context"_s, 2},
+		{u"limit"_s, 50},
+	};
 
 	ConversationModel model;
 	model.reset({
 		refgui::test::user(u"u1"_s, u"Find foo("_s),
-		refgui::test::assistant(u"a1"_s, {grepPart(ToolState::Running, std::nullopt, {})}, false),
+		refgui::test::assistant(u"a1"_s, {grepPart(ToolState::Running, initialInput, std::nullopt, {})}, false),
 	});
 
 	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/ChatView.qml"_s));
@@ -1592,26 +1598,335 @@ void TestToolBlock::grepBodyShowsFilterChipsWhileRunningAndWithoutMatches()
 		return walk(root);
 	};
 
-	QQuickItem* filtersFlow = nullptr;
+	QQuickItem* queryBox = nullptr;
 	QTRY_VERIFY([&] {
-		filtersFlow = findByName(toolBlock, u"grepFiltersFlow"_s);
-		return filtersFlow != nullptr && filtersFlow->isVisible();
+		queryBox = findByName(toolBlock, u"grepQueryBox"_s);
+		return queryBox != nullptr && queryBox->isVisible();
 	}());
-	const auto chipText = [&](const QString& objName) -> QString {
-		QQuickItem* chip = findByName(filtersFlow, objName);
-		return (chip && chip->isVisible()) ? chip->property("text").toString() : QString();
-	};
-	QCOMPARE(chipText(u"grepPatternChip"_s), u"foo("_s);
-	QCOMPARE(chipText(u"grepPathChip"_s), u"path gui/src/app"_s);
-	QCOMPARE(chipText(u"grepGlobChip"_s), u"glob *.qml"_s);
-	QCOMPARE(chipText(u"grepLiteralChip"_s), u"literal"_s);
-	QCOMPARE(chipText(u"grepIgnoreCaseChip"_s), u"ignore case"_s);
-	QCOMPARE(chipText(u"grepContextChip"_s), u"context 2"_s);
-	QCOMPARE(chipText(u"grepLimitChip"_s), u"limit 50"_s);
+	QTRY_VERIFY(toolBlock->height() >= HeaderHeight + queryBox->height() && !toolBlock->property("folding").toBool());
 
-	model.setPart(u"a1"_s, 0, grepPart(ToolState::Done, u"No matches found."_s, QJsonObject{{u"matches"_s, 0}, {u"files"_s, 0}}));
-	QTRY_VERIFY(filtersFlow->isVisible());
-	QCOMPARE(chipText(u"grepPatternChip"_s), u"foo("_s);
+	QQuickItem* patternText = findByName(queryBox, u"queryPatternText"_s);
+	QVERIFY(patternText != nullptr && patternText->isVisible());
+	QCOMPARE(patternText->property("text").toString(), u"foo("_s);
+	QCOMPARE(patternText->property("truncated").toBool(), false);
+
+	const auto filterKey = [&](const QString& objName) -> QString {
+		QQuickItem* item = findByName(queryBox, objName);
+		return (item && item->isVisible()) ? item->property("keyText").toString() : QString();
+	};
+	const auto filterValue = [&](const QString& objName) -> QString {
+		QQuickItem* item = findByName(queryBox, objName);
+		return (item && item->isVisible()) ? item->property("valueText").toString() : QString();
+	};
+	const auto filterLabel = [&](const QString& objName) -> QString {
+		QQuickItem* item = findByName(queryBox, objName);
+		return (item && item->isVisible()) ? item->property("labelText").toString() : QString();
+	};
+	QTRY_COMPARE(filterKey(u"grepPathFilter"_s), u"path"_s);
+	QCOMPARE(filterValue(u"grepPathFilter"_s), u"gui/src/app"_s);
+	QCOMPARE(filterKey(u"grepGlobFilter"_s), u"files"_s);
+	QCOMPARE(filterValue(u"grepGlobFilter"_s), u"*.qml"_s);
+	QCOMPARE(filterLabel(u"grepLiteralFilter"_s), u"literal"_s);
+	QCOMPARE(filterLabel(u"grepIgnoreCaseFilter"_s), u"ignore case"_s);
+	QCOMPARE(filterKey(u"grepContextFilter"_s), u"context"_s);
+	QCOMPARE(filterValue(u"grepContextFilter"_s), u"2"_s);
+	QCOMPARE(filterKey(u"grepLimitFilter"_s), u"limit"_s);
+	QCOMPARE(filterValue(u"grepLimitFilter"_s), u"50"_s);
+
+	model.setPart(u"a1"_s, 0, grepPart(ToolState::Done, initialInput, u"No matches found."_s, QJsonObject{{u"matches"_s, 0}, {u"files"_s, 0}}));
+	QTRY_VERIFY(queryBox->isVisible());
+	QCOMPARE(patternText->property("text").toString(), u"foo("_s);
+
+	// Long pattern and long path stay untruncated and scroll horizontally.
+	const QString longPattern = u"(?:veryLongRegexIdentifierAlpha|veryLongRegexIdentifierBeta|veryLongRegexIdentifierGamma|veryLongRegexIdentifierDelta)_suffix[0-9]+"_s;
+	const QString longPath = u"/home/example/very/deeply/nested/workspace/packages/core/src/components/search/submodules"_s;
+	model.setPart(u"a1"_s, 0, grepPart(ToolState::Done, QJsonObject{
+		{u"pattern"_s, longPattern},
+		{u"path"_s, longPath},
+		{u"limit"_s, 0},
+	}, u"No matches found."_s, QJsonObject{{u"matches"_s, 0}, {u"files"_s, 0}}));
+	QTRY_COMPARE(patternText->property("text").toString(), longPattern);
+	QCOMPARE(patternText->property("truncated").toBool(), false);
+	QTRY_COMPARE(filterValue(u"grepPathFilter"_s), longPath);
+	QTRY_VERIFY(findByName(queryBox, u"grepLimitFilter"_s) == nullptr);
+	QQuickItem* flick = findByName(queryBox, u"queryBoxFlick"_s);
+	QVERIFY(flick);
+	QTRY_VERIFY(flick->property("contentWidth").toReal() > flick->width());
+	QVERIFY(flick->property("interactive").toBool());
+	QCOMPARE(flick->property("contentX").toReal(), 0.0);
+
+	const QPointF flickCenter = flick->mapToScene(QPointF(flick->width() / 2.0, flick->height() / 2.0));
+	QWheelEvent wheelHoriz(flickCenter, window.mapToGlobal(flickCenter), QPoint(), QPoint(-120, 0),
+	                       Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+	QCoreApplication::sendEvent(&window, &wheelHoriz);
+	QQuickItem* copyBtn = findByName(queryBox, u"queryCopyButton"_s);
+	QVERIFY(copyBtn != nullptr);
+	QCOMPARE(copyBtn->property("text").toString(), longPattern);
+	QTRY_VERIFY(flick->property("contentX").toReal() > 0.0);
+	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
+}
+
+void TestToolBlock::findBodyShowsQueryBoxAndHorizontallyScrollsLongCriteria()
+{
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+
+	const auto findPart = [](ToolState state, const QJsonObject& input, const std::optional<QString>& output, const QJsonValue& meta) {
+		return refgui::proto::ToolPart{
+			.callId = u"call-find"_s,
+			.name = u"find"_s,
+			.purpose = u"Find QML files"_s,
+			.input = input,
+			.state = state,
+			.output = output,
+			.meta = meta,
+			.time = refgui::test::StartTime,
+		};
+	};
+	const QJsonObject initialInput{
+		{u"pattern"_s, u"*.qml"_s},
+		{u"path"_s, u"gui/src/app"_s},
+		{u"type"_s, u"file"_s},
+		{u"limit"_s, 25},
+	};
+
+	ConversationModel model;
+	model.reset({
+		refgui::test::user(u"u1"_s, u"Find QML files"_s),
+		refgui::test::assistant(u"a1"_s, {findPart(ToolState::Running, initialInput, std::nullopt, {})}, false),
+	});
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/ChatView.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	window.show();
+
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* view = qobject_cast<QQuickItem*>(created.get());
+	QVERIFY(view);
+	view->setParentItem(window.contentItem());
+	view->setWidth(WindowWidth);
+	view->setHeight(WindowHeight);
+	view->setProperty("model", QVariant::fromValue<QObject*>(&model));
+
+	int toolRow = -1;
+	for(int row = 0; row < model.rowCount(); ++row)
+	{
+		if(model.index(row).data(ConversationModel::KindRole).toString() == u"tool"_s)
+		{
+			toolRow = row;
+			break;
+		}
+	}
+	QVERIFY(toolRow >= 0);
+
+	QQuickItem* toolBlock = nullptr;
+	QTRY_VERIFY([&] {
+		QMetaObject::invokeMethod(view, "itemAtIndex", Q_RETURN_ARG(QQuickItem*, toolBlock), Q_ARG(int, toolRow));
+		return toolBlock != nullptr;
+	}());
+	QVERIFY(QMetaObject::invokeMethod(toolBlock, "toggleExpanded"));
+	QVERIFY(toolBlock->property("open").toBool());
+
+	const auto findByName = [](QQuickItem* root, const QString& name) -> QQuickItem* {
+		const std::function<QQuickItem*(QQuickItem*)> walk = [&](QQuickItem* item) -> QQuickItem* {
+			if(!item)
+				return nullptr;
+			if(item->objectName() == name)
+				return item;
+			for(QQuickItem* child : item->childItems())
+			{
+				if(QQuickItem* found = walk(child))
+					return found;
+			}
+			return nullptr;
+		};
+		return walk(root);
+	};
+
+	QQuickItem* queryBox = nullptr;
+	QTRY_VERIFY([&] {
+		queryBox = findByName(toolBlock, u"findQueryBox"_s);
+		return queryBox != nullptr && queryBox->isVisible();
+	}());
+	QTRY_VERIFY(toolBlock->height() >= HeaderHeight + queryBox->height() && !toolBlock->property("folding").toBool());
+
+	QQuickItem* patternText = findByName(queryBox, u"queryPatternText"_s);
+	QVERIFY(patternText != nullptr && patternText->isVisible());
+	QCOMPARE(patternText->property("text").toString(), u"*.qml"_s);
+	QCOMPARE(patternText->property("truncated").toBool(), false);
+
+	const auto filterKey = [&](const QString& objName) -> QString {
+		QQuickItem* item = findByName(queryBox, objName);
+		return (item && item->isVisible()) ? item->property("keyText").toString() : QString();
+	};
+	const auto filterValue = [&](const QString& objName) -> QString {
+		QQuickItem* item = findByName(queryBox, objName);
+		return (item && item->isVisible()) ? item->property("valueText").toString() : QString();
+	};
+	QTRY_COMPARE(filterKey(u"findPathFilter"_s), u"path"_s);
+	QCOMPARE(filterValue(u"findPathFilter"_s), u"gui/src/app"_s);
+	QCOMPARE(filterKey(u"findTypeFilter"_s), u"type"_s);
+	QCOMPARE(filterValue(u"findTypeFilter"_s), u"files only"_s);
+	QCOMPARE(filterKey(u"findLimitFilter"_s), u"limit"_s);
+	QCOMPARE(filterValue(u"findLimitFilter"_s), u"25"_s);
+
+	model.setPart(u"a1"_s, 0, findPart(ToolState::Done, initialInput, u"gui/src/app/QueryBox.qml\ngui/src/app/GrepBody.qml\n"_s, QJsonObject{{u"count"_s, 2}}));
+	QTRY_VERIFY(queryBox->isVisible());
+	QCOMPARE(patternText->property("text").toString(), u"*.qml"_s);
+
+	// Long pattern and long path stay untruncated and scroll horizontally.
+	const QString longPattern = u"**/*very_long_component_or_controller_implementation_pattern_that_exceeds_card_width*.qml"_s;
+	const QString longPath = u"/home/example/workspace/services/platform/modules/search/nested/directory/tree/components"_s;
+	model.setPart(u"a1"_s, 0, findPart(ToolState::Done, QJsonObject{
+		{u"pattern"_s, longPattern},
+		{u"path"_s, longPath},
+		{u"type"_s, u"dir"_s},
+	}, u""_s, QJsonObject{{u"count"_s, 0}}));
+	QTRY_COMPARE(patternText->property("text").toString(), longPattern);
+	QCOMPARE(patternText->property("truncated").toBool(), false);
+	QTRY_COMPARE(filterValue(u"findPathFilter"_s), longPath);
+	QTRY_COMPARE(filterValue(u"findTypeFilter"_s), u"dirs only"_s);
+	QTRY_VERIFY(findByName(queryBox, u"findLimitFilter"_s) == nullptr);
+	QQuickItem* flick = findByName(queryBox, u"queryBoxFlick"_s);
+	QVERIFY(flick);
+	QTRY_VERIFY(flick->property("contentWidth").toReal() > flick->width());
+	QVERIFY(flick->property("interactive").toBool());
+	QCOMPARE(flick->property("contentX").toReal(), 0.0);
+
+	const QPointF flickCenter = flick->mapToScene(QPointF(flick->width() / 2.0, flick->height() / 2.0));
+	QWheelEvent wheelHoriz(flickCenter, window.mapToGlobal(flickCenter), QPoint(), QPoint(-120, 0),
+	                       Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+	QCoreApplication::sendEvent(&window, &wheelHoriz);
+	QQuickItem* copyBtn = findByName(queryBox, u"queryCopyButton"_s);
+	QVERIFY(copyBtn != nullptr);
+	QCOMPARE(copyBtn->property("text").toString(), longPattern);
+	QTRY_VERIFY(flick->property("contentX").toReal() > 0.0);
+	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
+}
+
+void TestToolBlock::findBodyShowsOutputTextOnErrorAndZeroMatches()
+{
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+
+	const auto findPart = [](ToolState state, const QJsonObject& input, const std::optional<QString>& output, const QJsonValue& meta) {
+		return refgui::proto::ToolPart{
+			.callId = u"call-find-status"_s,
+			.name = u"find"_s,
+			.purpose = u"Find QML files"_s,
+			.input = input,
+			.state = state,
+			.output = output,
+			.meta = meta,
+			.time = refgui::test::StartTime,
+		};
+	};
+	const QJsonObject input{
+		{u"pattern"_s, u"*.qml"_s},
+		{u"path"_s, u"gui/src/app"_s},
+	};
+
+	ConversationModel model;
+	model.reset({
+		refgui::test::user(u"u1"_s, u"Find QML files"_s),
+		refgui::test::assistant(u"a1"_s, {findPart(ToolState::Error, input, u"Not a directory: missing"_s, {})}),
+	});
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/ChatView.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	window.show();
+
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* view = qobject_cast<QQuickItem*>(created.get());
+	QVERIFY(view);
+	view->setParentItem(window.contentItem());
+	view->setWidth(WindowWidth);
+	view->setHeight(WindowHeight);
+	view->setProperty("model", QVariant::fromValue<QObject*>(&model));
+
+	int toolRow = -1;
+	for(int row = 0; row < model.rowCount(); ++row)
+	{
+		if(model.index(row).data(ConversationModel::KindRole).toString() == u"tool"_s)
+		{
+			toolRow = row;
+			break;
+		}
+	}
+	QVERIFY(toolRow >= 0);
+
+	QQuickItem* toolBlock = nullptr;
+	QTRY_VERIFY([&] {
+		QMetaObject::invokeMethod(view, "itemAtIndex", Q_RETURN_ARG(QQuickItem*, toolBlock), Q_ARG(int, toolRow));
+		return toolBlock != nullptr;
+	}());
+	QVERIFY(QMetaObject::invokeMethod(toolBlock, "toggleExpanded"));
+	QVERIFY(toolBlock->property("open").toBool());
+
+	const auto findByName = [](QQuickItem* root, const QString& name) -> QQuickItem* {
+		const std::function<QQuickItem*(QQuickItem*)> walk = [&](QQuickItem* item) -> QQuickItem* {
+			if(!item)
+				return nullptr;
+			if(item->objectName() == name)
+				return item;
+			for(QQuickItem* child : item->childItems())
+			{
+				if(QQuickItem* found = walk(child))
+					return found;
+			}
+			return nullptr;
+		};
+		return walk(root);
+	};
+
+	QQuickItem* queryBox = nullptr;
+	QQuickItem* pathsColumn = nullptr;
+	QQuickItem* outputText = nullptr;
+	QTRY_VERIFY([&] {
+		queryBox = findByName(toolBlock, u"findQueryBox"_s);
+		pathsColumn = findByName(toolBlock, u"findPathsColumn"_s);
+		outputText = findByName(toolBlock, u"findOutputText"_s);
+		return queryBox != nullptr && queryBox->isVisible() && pathsColumn != nullptr && outputText != nullptr;
+	}());
+	QTRY_VERIFY(!toolBlock->property("folding").toBool());
+
+	QObject* pathsRepeater = pathsColumn->findChild<QObject*>(u"findPathsRepeater"_s);
+	QVERIFY(pathsRepeater != nullptr);
+
+	// Error state: QueryBox stays visible, paths column stays empty, and OutputText renders the error in danger color.
+	QVERIFY(queryBox->isVisible());
+	QVERIFY(!pathsColumn->isVisible());
+	QCOMPARE(pathsRepeater->property("count").toInt(), 0);
+	QVERIFY(outputText->isVisible());
+	QCOMPARE(outputText->property("text").toString(), u"Not a directory: missing"_s);
+	const QColor errorColor = outputText->property("textColor").value<QColor>();
+	QVERIFY(errorColor.isValid());
+
+	// Zero-match state: QueryBox and OutputText render the no-matches message in muted color without fake path rows.
+	const QString noMatchText = u"No files found matching `*.qml` in gui/src/app"_s;
+	model.setPart(u"a1"_s, 0, findPart(ToolState::Done, input, noMatchText, QJsonObject{{u"count"_s, 0}}));
+	QTRY_COMPARE(outputText->property("text").toString(), noMatchText);
+	QVERIFY(queryBox->isVisible());
+	QVERIFY(!pathsColumn->isVisible());
+	QCOMPARE(pathsRepeater->property("count").toInt(), 0);
+	QVERIFY(outputText->isVisible());
+	QTRY_VERIFY(outputText->property("textColor").value<QColor>() != errorColor);
+
+	// Populated results switch back to the paths column and hide OutputText.
+	model.setPart(u"a1"_s, 0, findPart(ToolState::Done, input, u"gui/src/app/FindBody.qml\ngui/src/app/QueryBox.qml\n"_s, QJsonObject{{u"count"_s, 2}}));
+	QTRY_VERIFY(pathsColumn->isVisible());
+	QCOMPARE(pathsRepeater->property("count").toInt(), 2);
+	QVERIFY(!outputText->isVisible());
+	QVERIFY(queryBox->isVisible());
+
 	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
 }
 

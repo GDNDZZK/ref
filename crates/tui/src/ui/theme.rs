@@ -50,7 +50,7 @@ pub const DIFF_REMOVED_BG: Color = rgb(0x37222c);
 pub const DIFF_CONTEXT: Color = rgb(0x828bb8);
 
 /// Default agent colours (opencode categorical palette).
-const AGENT_PALETTE: [Color; 5] = [SECONDARY, ACCENT, SUCCESS, PRIMARY, ERROR];
+const AGENT_PALETTE: [Color; 7] = [SECONDARY, ACCENT, SUCCESS, PRIMARY, ERROR, INFO, WARNING];
 /// Categorical root-task colours in split view (distinct from PRIMARY, WARNING and ERROR).
 pub const ROOT_TASK_PALETTE: [Color; 8] = [
     SECONDARY,     // cornflower blue

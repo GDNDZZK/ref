@@ -248,6 +248,7 @@ set(tool_block_qml_names
 	TodoList.qml
 	TodoProgress.qml
 	CommandBox.qml
+	QueryBox.qml
 	LineView.qml
 	ToolChip.qml
 	ToolSection.qml

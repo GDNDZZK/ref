@@ -2529,6 +2529,30 @@ $ARGUMENTS</translation>
             <numerusform>%n 个结果</numerusform>
         </translation>
     </message>
+    <message>
+        <source>files only</source>
+        <translation>仅文件</translation>
+    </message>
+    <message>
+        <source>dirs only</source>
+        <translation>仅目录</translation>
+    </message>
+    <message>
+        <source>any</source>
+        <translation>全部</translation>
+    </message>
+    <message>
+        <source>path</source>
+        <translation>路径</translation>
+    </message>
+    <message>
+        <source>type</source>
+        <translation>类型</translation>
+    </message>
+    <message>
+        <source>limit</source>
+        <translation>上限</translation>
+    </message>
 </context>
 <context>
     <name>FloatingBallWindow</name>
@@ -2699,28 +2723,28 @@ $ARGUMENTS</translation>
         </translation>
     </message>
     <message>
-        <source>path %1</source>
-        <translation>路径 %1</translation>
+        <source>path</source>
+        <translation>路径</translation>
     </message>
     <message>
-        <source>glob %1</source>
-        <translation>通配 %1</translation>
+        <source>files</source>
+        <translation>文件</translation>
     </message>
     <message>
         <source>literal</source>
-        <translation>字面匹配</translation>
+        <translation>纯文本</translation>
     </message>
     <message>
         <source>ignore case</source>
         <translation>忽略大小写</translation>
     </message>
     <message>
-        <source>context %1</source>
-        <translation>上下文 %1 行</translation>
+        <source>context</source>
+        <translation>上下文</translation>
     </message>
     <message>
-        <source>limit %1</source>
-        <translation>上限 %1 条</translation>
+        <source>limit</source>
+        <translation>上限</translation>
     </message>
 </context>
 <context>

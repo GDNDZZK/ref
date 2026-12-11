@@ -59,7 +59,7 @@ QtObject {
 	readonly property color agentYellow: dark ? "#f5a742" : "#c98312"
 	readonly property color agentGreen: dark ? "#7fd88f" : "#2e9d5b"
 	readonly property color agentCyan: dark ? "#56b6c2" : "#2a8f9c"
-	readonly property var agentPalette: [agentBlue, agentPurple, agentGreen, agentOrange, agentRed] // for agents without a color, by position
+	readonly property var agentPalette: [agentBlue, agentPurple, agentGreen, agentOrange, agentRed, agentCyan, agentYellow] // for agents without a color, by position
 
 	readonly property string syntaxTheme: dark ? "Breeze Dark" : "Breeze Light" // KSyntaxHighlighting theme names
 
@@ -83,7 +83,7 @@ QtObject {
 	readonly property int pagePadding: 24
 	readonly property int metaLineHeight: 24 // a line of the meta row under a message
 	readonly property int blockSpacing: 14
-	readonly property int turnGap: 18 // extra space around the divider that opens a turn
+	readonly property int turnGap: 14 // space below the divider that opens a turn (matches blockSpacing above)
 	readonly property int contentWidth: 760 // reading column
 
 	// Window shell: sidebar, command palette, dialogs, split view, toasts, banner.

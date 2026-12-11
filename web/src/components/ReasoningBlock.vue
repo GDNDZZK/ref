@@ -134,7 +134,7 @@ function onFolded(event: TransitionEvent): void {
 
 .thoughts {
   position: relative;
-  padding: 0 0 6px 18px;
+  padding: 0 0 0 18px;
   color: var(--text-muted);
   font-size: calc(var(--font-size) - 1px);
 }
@@ -142,7 +142,7 @@ function onFolded(event: TransitionEvent): void {
 .rule {
   position: absolute;
   top: 0;
-  bottom: 6px;
+  bottom: 0;
   left: 5px;
   width: 2px;
   border-radius: 1px;

@@ -113,12 +113,18 @@ private slots:
 		QCOMPARE(QCoreApplication::translate("BashBody", "no timeout"), u"无超时限制"_s);
 		QCOMPARE(QCoreApplication::translate("BashBody", "timeout %1s").arg(120), u"超时 120 秒"_s);
 		QCOMPARE(QCoreApplication::translate("BashBody", "cwd %1").arg(u"/tmp"_s), u"工作目录 /tmp"_s);
-		QCOMPARE(QCoreApplication::translate("GrepBody", "path %1").arg(u"src"_s), u"路径 src"_s);
-		QCOMPARE(QCoreApplication::translate("GrepBody", "glob %1").arg(u"*.rs"_s), u"通配 *.rs"_s);
-		QCOMPARE(QCoreApplication::translate("GrepBody", "literal"), u"字面匹配"_s);
+		QCOMPARE(QCoreApplication::translate("GrepBody", "path"), u"路径"_s);
+		QCOMPARE(QCoreApplication::translate("GrepBody", "files"), u"文件"_s);
+		QCOMPARE(QCoreApplication::translate("GrepBody", "literal"), u"纯文本"_s);
 		QCOMPARE(QCoreApplication::translate("GrepBody", "ignore case"), u"忽略大小写"_s);
-		QCOMPARE(QCoreApplication::translate("GrepBody", "context %1").arg(2), u"上下文 2 行"_s);
-		QCOMPARE(QCoreApplication::translate("GrepBody", "limit %1").arg(50), u"上限 50 条"_s);
+		QCOMPARE(QCoreApplication::translate("GrepBody", "context"), u"上下文"_s);
+		QCOMPARE(QCoreApplication::translate("GrepBody", "limit"), u"上限"_s);
+		QCOMPARE(QCoreApplication::translate("FindBody", "path"), u"路径"_s);
+		QCOMPARE(QCoreApplication::translate("FindBody", "type"), u"类型"_s);
+		QCOMPARE(QCoreApplication::translate("FindBody", "files only"), u"仅文件"_s);
+		QCOMPARE(QCoreApplication::translate("FindBody", "dirs only"), u"仅目录"_s);
+		QCOMPARE(QCoreApplication::translate("FindBody", "any"), u"全部"_s);
+		QCOMPARE(QCoreApplication::translate("FindBody", "limit"), u"上限"_s);
 	}
 
 	void changingTheLanguageTakesEffectAtOnce()

@@ -85,7 +85,7 @@ Block {
 
 			property bool bodyLoaded: false
 			property real openProgress: block.expanded && bodyLoaded ? 1 : 0
-			readonly property real contentHeight: bodyLoader.item ? (bodyLoader.item as Item).height + 6 : 0
+			readonly property real contentHeight: bodyLoader.item ? (bodyLoader.item as Item).height : 0
 
 			y: header.height
 			width: parent.width

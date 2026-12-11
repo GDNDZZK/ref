@@ -96,13 +96,20 @@
     "needsAnswer": "等待你的回答",
     "openSession": "跳转到目标会话",
     "grep": {
-      "pattern": "模式",
       "path": "路径",
       "glob": "文件",
       "literal": "纯文本",
       "ignoreCase": "忽略大小写",
-      "context": "上下文 {count} 行",
-      "limit": "上限 {count}"
+      "context": "上下文",
+      "limit": "上限"
+    },
+    "find": {
+      "path": "路径",
+      "type": "类型",
+      "typeFile": "仅文件",
+      "typeDir": "仅目录",
+      "typeAny": "全部",
+      "limit": "上限"
     },
     "bash": {
       "timeout": "超时 {seconds}s",

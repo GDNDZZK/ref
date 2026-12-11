@@ -105,8 +105,8 @@ function toggleView(): void {
 .formula-scroll {
   display: flex;
   align-items: center;
-  min-height: 48px;
-  padding: 14px 16px;
+  min-height: 36px;
+  padding: 6px 16px;
   overflow-x: auto;
   overflow-y: hidden;
   -webkit-overflow-scrolling: touch;

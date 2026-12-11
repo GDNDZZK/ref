@@ -15,9 +15,24 @@ ToolBodyBase {
 	readonly property bool ignoreCase: input.ignore_case === true
 	readonly property bool hasContext: Fields.hasNumber(input, "context") && input.context > 0
 	readonly property int contextLines: hasContext ? Math.floor(input.context) : 0
-	readonly property bool hasLimit: Fields.hasNumber(input, "limit")
+	readonly property bool hasLimit: Fields.hasNumber(input, "limit") && Math.floor(input.limit) > 0
 	readonly property int limitCount: hasLimit ? Math.floor(input.limit) : 0
-	readonly property bool hasFilters: pattern !== "" || path !== "" || glob !== "" || literal || ignoreCase || hasContext || hasLimit
+	readonly property var filterItems: {
+		const list = []
+		if (path !== "")
+			list.push({ key: qsTr("path"), value: path, objectName: "grepPathFilter" })
+		if (glob !== "")
+			list.push({ key: qsTr("files"), value: glob, objectName: "grepGlobFilter" })
+		if (literal)
+			list.push({ flag: true, label: qsTr("literal"), objectName: "grepLiteralFilter" })
+		if (ignoreCase)
+			list.push({ flag: true, label: qsTr("ignore case"), objectName: "grepIgnoreCaseFilter" })
+		if (hasContext)
+			list.push({ key: qsTr("context"), value: String(contextLines), objectName: "grepContextFilter" })
+		if (hasLimit)
+			list.push({ key: qsTr("limit"), value: String(limitCount), objectName: "grepLimitFilter" })
+		return list
+	}
 	readonly property var groups: ToolInfo.listing(call.output)
 	readonly property var meta: call.meta
 	// The counts come with the finished result; a running call or one cut short has none.
@@ -25,54 +40,13 @@ ToolBodyBase {
 	readonly property int matchCount: hasCounts ? meta.matches : 0 // only shown when hasCounts
 	readonly property int fileCount: hasCounts ? meta.files : 0
 
-	Flow {
-		id: filtersFlow
-		objectName: "grepFiltersFlow"
-		visible: body.hasFilters
+	QueryBox {
+		id: queryBox
+		objectName: "grepQueryBox"
 		width: body.contentWidth
-		spacing: 6
-
-		ToolChip {
-			objectName: "grepPatternChip"
-			visible: body.pattern !== ""
-			text: body.pattern
-			tint: Theme.accentText
-			textTint: Theme.accentText
-			maxWidth: body.contentWidth
-		}
-		ToolChip {
-			objectName: "grepPathChip"
-			visible: body.path !== ""
-			text: qsTr("path %1").arg(body.path)
-			maxWidth: body.contentWidth
-			elideMode: Text.ElideMiddle
-		}
-		ToolChip {
-			objectName: "grepGlobChip"
-			visible: body.glob !== ""
-			text: qsTr("glob %1").arg(body.glob)
-			maxWidth: body.contentWidth
-		}
-		ToolChip {
-			objectName: "grepLiteralChip"
-			visible: body.literal
-			text: qsTr("literal")
-		}
-		ToolChip {
-			objectName: "grepIgnoreCaseChip"
-			visible: body.ignoreCase
-			text: qsTr("ignore case")
-		}
-		ToolChip {
-			objectName: "grepContextChip"
-			visible: body.hasContext
-			text: qsTr("context %1").arg(body.contextLines)
-		}
-		ToolChip {
-			objectName: "grepLimitChip"
-			visible: body.hasLimit
-			text: qsTr("limit %1").arg(body.limitCount)
-		}
+		iconName: "search"
+		pattern: body.pattern
+		items: body.filterItems
 	}
 
 	Repeater {

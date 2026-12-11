@@ -73,6 +73,19 @@ export interface GrepFilters {
   limit?: number
 }
 
+export interface FindFilters {
+  pattern?: string
+  path?: string
+  type?: string
+  limit?: number
+}
+
+function positiveIntArg(input: JsonValue | null | undefined, key: string): number | undefined {
+  const raw = numberArg(input, key)
+  const floored = raw !== undefined ? Math.floor(raw) : undefined
+  return floored !== undefined && floored > 0 ? floored : undefined
+}
+
 function nonNegativeIntArg(input: JsonValue | null | undefined, key: string): number | undefined {
   const value = asObject(input)?.[key]
   if (typeof value === 'number') {
@@ -96,9 +109,7 @@ export function parseGrepFilters(input: JsonValue | null | undefined): GrepFilte
   const ignoreCase = booleanArg(input, 'ignore_case') === true
   const rawContext = numberArg(input, 'context')
   const context = rawContext !== undefined && rawContext > 0 ? Math.floor(rawContext) : 0
-  const rawLimit = numberArg(input, 'limit')
-  const flooredLimit = rawLimit !== undefined ? Math.floor(rawLimit) : undefined
-  const limit = flooredLimit !== undefined && flooredLimit > 0 ? flooredLimit : undefined
+  const limit = positiveIntArg(input, 'limit')
   return {
     pattern,
     ...(path !== undefined ? { path } : {}),
@@ -106,6 +117,22 @@ export function parseGrepFilters(input: JsonValue | null | undefined): GrepFilte
     literal,
     ignoreCase,
     context,
+    ...(limit !== undefined ? { limit } : {}),
+  }
+}
+
+export function parseFindFilters(input: JsonValue | null | undefined): FindFilters | undefined {
+  const pattern = stringArg(input, 'pattern')?.trim() || undefined
+  const path = stringArg(input, 'path')?.trim() || undefined
+  const type = stringArg(input, 'type')?.trim().toLowerCase() || undefined
+  const limit = positiveIntArg(input, 'limit')
+  if (pattern === undefined && path === undefined && type === undefined && limit === undefined) {
+    return undefined
+  }
+  return {
+    ...(pattern !== undefined ? { pattern } : {}),
+    ...(path !== undefined ? { path } : {}),
+    ...(type !== undefined ? { type } : {}),
     ...(limit !== undefined ? { limit } : {}),
   }
 }

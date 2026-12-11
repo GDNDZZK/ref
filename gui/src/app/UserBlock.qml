@@ -85,7 +85,6 @@ Block {
 
 	Column {
 		width: block.columnWidth
-		topPadding: block.opensTurn ? Theme.turnGap : 0
 		spacing: Theme.turnGap
 
 		Rectangle {

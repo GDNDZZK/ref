@@ -122,7 +122,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="user" :class="[`source-${block.source}`, { later: block.opensTurn }]">
+  <div class="user" :class="`source-${block.source}`">
     <div v-if="block.opensTurn" ref="divider" class="divider" />
     <div class="bubble" :class="{ session: isSessionMessage }">
       <div v-if="isSessionMessage && sessionCaption" class="caption session-header" @click="toggle">
@@ -191,10 +191,6 @@ onMounted(() => {
   flex-direction: column;
   align-items: flex-start;
   gap: var(--turn-gap);
-}
-
-.user.later {
-  padding-top: var(--turn-gap);
 }
 
 .divider {

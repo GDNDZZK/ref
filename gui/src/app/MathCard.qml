@@ -20,12 +20,12 @@ Rectangle {
 		: ""
 
 	readonly property int padX: 16
-	readonly property int padY: 14
+	readonly property int padY: 6
 	readonly property int horizontalBarReserve: 8
 	readonly property real availWidth: Math.max(0, width - 2 * padX)
 	readonly property bool overflowsHorizontally: formulaImage.logicalWidth > availWidth
 	readonly property real formulaAreaHeight: Math.max(
-		48,
+		36,
 		(formulaImage.logicalHeight > 0 ? formulaImage.logicalHeight : 20)
 			+ 2 * padY
 			+ (overflowsHorizontally ? horizontalBarReserve : 0)

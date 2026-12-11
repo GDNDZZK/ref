@@ -150,6 +150,7 @@ set(REFGUI_APP_QML_NAMES
 	TodoList.qml
 	TodoProgress.qml
 	CommandBox.qml
+	QueryBox.qml
 	LineView.qml
 	ToolChip.qml
 	ToolSection.qml

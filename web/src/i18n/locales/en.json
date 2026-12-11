@@ -96,13 +96,20 @@
     "needsAnswer": "Waiting for your answer",
     "openSession": "Open session",
     "grep": {
-      "pattern": "pattern",
       "path": "path",
-      "glob": "glob",
+      "glob": "files",
       "literal": "literal",
       "ignoreCase": "ignore case",
-      "context": "context {count}",
-      "limit": "limit {count}"
+      "context": "context",
+      "limit": "limit"
+    },
+    "find": {
+      "path": "path",
+      "type": "type",
+      "typeFile": "files only",
+      "typeDir": "dirs only",
+      "typeAny": "any",
+      "limit": "limit"
     },
     "bash": {
       "timeout": "timeout {seconds}s",

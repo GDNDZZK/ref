@@ -13,6 +13,7 @@ import {
   metaString,
   metaStrings,
   parseBashOptions,
+  parseFindFilters,
   parseFound,
   parseGrepFilters,
   parseSourceListing,
@@ -27,6 +28,8 @@ import DiffView from './DiffView.vue'
 import FoundList from './FoundList.vue'
 import Icon from './Icon.vue'
 import ImageThumbs from './ImageThumbs.vue'
+import QueryBox from './QueryBox.vue'
+import type { QueryFilterItem } from './QueryBox.vue'
 import RichContent from './RichContent.vue'
 import SourceLines from './SourceLines.vue'
 import ToolChip from './ToolChip.vue'
@@ -64,10 +67,42 @@ const bashOptions = computed(() =>
     : undefined,
 )
 const grepFilters = computed(() => (name.value === 'grep' ? parseGrepFilters(props.block.input) : undefined))
+const grepQueryItems = computed<QueryFilterItem[]>(() => {
+  const f = grepFilters.value
+  if (!f) return []
+  const items: QueryFilterItem[] = []
+  if (f.path) items.push({ key: t('tool.grep.path'), value: f.path })
+  if (f.glob) items.push({ key: t('tool.grep.glob'), value: f.glob })
+  if (f.literal) items.push({ flag: true, label: t('tool.grep.literal') })
+  if (f.ignoreCase) items.push({ flag: true, label: t('tool.grep.ignoreCase') })
+  if (f.context > 0) items.push({ key: t('tool.grep.context'), value: String(f.context) })
+  if (f.limit !== undefined) items.push({ key: t('tool.grep.limit'), value: String(f.limit) })
+  return items
+})
+const findFilters = computed(() => (name.value === 'find' ? parseFindFilters(props.block.input) : undefined))
+function findTypeLabel(type: string): string {
+  if (type === 'file') return t('tool.find.typeFile')
+  if (type === 'dir') return t('tool.find.typeDir')
+  if (type === 'any') return t('tool.find.typeAny')
+  return type
+}
+const findQueryItems = computed<QueryFilterItem[]>(() => {
+  const f = findFilters.value
+  if (!f) return []
+  const items: QueryFilterItem[] = []
+  if (f.path) items.push({ key: t('tool.find.path'), value: f.path })
+  if (f.type) items.push({ key: t('tool.find.type'), value: findTypeLabel(f.type) })
+  if (f.limit !== undefined) items.push({ key: t('tool.find.limit'), value: String(f.limit) })
+  return items
+})
 const listing = computed(() =>
   ['read', 'grep'].includes(name.value) ? parseSourceListing(output.value) : undefined,
 )
-const found = computed(() => (name.value === 'find' && output.value ? parseFound(output.value) : undefined))
+const found = computed(() =>
+  name.value === 'find' && props.block.state !== 'error' && output.value
+    ? parseFound(output.value)
+    : undefined,
+)
 const peerIcon = computed(() => PEER_ICONS[name.value as keyof typeof PEER_ICONS])
 const peer = computed(() => peerName(name.value, props.block.input))
 const message = computed(
@@ -81,7 +116,7 @@ const layout = computed(() => {
   if (name.value === 'bash' && command.value !== undefined) return 'bash'
   if (name.value === 'grep' && (grepFilters.value || listing.value)) return 'grep'
   if (listing.value) return name.value
-  if (found.value) return 'find'
+  if (name.value === 'find' && (findFilters.value || found.value)) return 'find'
   if (name.value === 'webfetch' && url.value) return 'webfetch'
   if (peerIcon.value && name.value !== 'list_sessions') return 'peer'
   return 'generic'
@@ -204,28 +239,12 @@ function open(target: string): void {
 
     <template v-else-if="layout === 'grep'">
       <ToolSection v-if="grepFilters">
-        <div class="meta-chips grep-filters">
-          <ToolChip class="pattern-chip">
-            <span class="chip-key">{{ t('tool.grep.pattern') }}</span>
-            <span class="pattern-value">{{ grepFilters!.pattern }}</span>
-          </ToolChip>
-          <ToolChip v-if="grepFilters!.path" class="filter-chip">
-            <span class="chip-key">{{ t('tool.grep.path') }}</span>
-            <span class="chip-val">{{ grepFilters!.path }}</span>
-          </ToolChip>
-          <ToolChip v-if="grepFilters!.glob" class="filter-chip">
-            <span class="chip-key">{{ t('tool.grep.glob') }}</span>
-            <span class="chip-val">{{ grepFilters!.glob }}</span>
-          </ToolChip>
-          <ToolChip v-if="grepFilters!.literal">{{ t('tool.grep.literal') }}</ToolChip>
-          <ToolChip v-if="grepFilters!.ignoreCase">{{ t('tool.grep.ignoreCase') }}</ToolChip>
-          <ToolChip v-if="grepFilters!.context > 0">
-            {{ t('tool.grep.context', { count: grepFilters!.context }) }}
-          </ToolChip>
-          <ToolChip v-if="grepFilters!.limit !== undefined">
-            {{ t('tool.grep.limit', { count: grepFilters!.limit }) }}
-          </ToolChip>
-        </div>
+        <QueryBox
+          class="grep-filters"
+          icon="search-16"
+          :pattern="grepFilters.pattern"
+          :items="grepQueryItems"
+        />
       </ToolSection>
       <template v-if="listing">
         <ToolSection v-for="file in listing.files" :key="file.path">
@@ -251,14 +270,32 @@ function open(target: string): void {
     </template>
 
     <template v-else-if="layout === 'find'">
-      <ToolSection>
-        <FoundList :paths="found!.paths" />
-        <div v-for="note in found!.notes" :key="note" class="note">{{ note }}</div>
+      <ToolSection v-if="findFilters">
+        <QueryBox
+          class="find-filters"
+          icon="folder-search-16"
+          :pattern="findFilters.pattern"
+          :items="findQueryItems"
+        />
       </ToolSection>
-      <ToolSection>
-        <ToolChip>{{ t('tool.results', { count: countOf('count') }) }}</ToolChip>
-        <ToolChip v-if="truncated">{{ t('tool.truncated') }}</ToolChip>
-      </ToolSection>
+      <template v-if="found && (found.paths.length > 0 || found.notes.length > 0)">
+        <ToolSection>
+          <FoundList v-if="found.paths.length > 0" :paths="found.paths" />
+          <div v-for="note in found.notes" :key="note" class="note">{{ note }}</div>
+        </ToolSection>
+        <ToolSection>
+          <div class="meta-chips">
+            <ToolChip>{{ t('tool.results', { count: countOf('count') }) }}</ToolChip>
+            <ToolChip v-if="truncated">{{ t('tool.truncated') }}</ToolChip>
+          </div>
+        </ToolSection>
+      </template>
+      <ToolOutput v-else :block="block">
+        <template v-if="metaNumber(meta, 'count') !== undefined" #chips>
+          <ToolChip>{{ t('tool.results', { count: countOf('count') }) }}</ToolChip>
+          <ToolChip v-if="truncated">{{ t('tool.truncated') }}</ToolChip>
+        </template>
+      </ToolOutput>
     </template>
 
     <template v-else-if="layout === 'webfetch'">
@@ -413,16 +450,6 @@ function open(target: string): void {
 
 .bash-meta {
   margin-top: 8px;
-}
-
-.pattern-chip {
-  background: var(--code-background);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--info) 45%, transparent);
-}
-
-.pattern-value {
-  color: var(--info-text);
-  font-weight: 600;
 }
 
 .chip-key {
