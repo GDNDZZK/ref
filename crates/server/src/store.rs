@@ -3630,6 +3630,7 @@ mod tests {
         let closed_col: Option<i64> = conn
             .query_row(
                 "SELECT closed_at FROM sessions WHERE id = 'ses_v5_c'",
+                [],
                 |r| r.get(0),
             )
             .unwrap();

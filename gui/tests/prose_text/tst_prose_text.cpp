@@ -8,7 +8,6 @@
 #include <QClipboard>
 #include <QGuiApplication>
 #include <QImage>
-#include <QJSEngine>
 #include <QQmlComponent>
 #include <QQmlContext>
 #include <QQmlEngine>
@@ -171,20 +170,6 @@ private slots:
 void TestProseText::initTestCase()
 {
 	QQuickStyle::setStyle(u"Basic"_s);
-	const QString qmlDir = QStringLiteral(REF_QML_DIR);
-	qmlRegisterSingletonType<Clipboard>("RefGui", 1, 0, "Clipboard", [](QQmlEngine*, QJSEngine*) -> QObject* {
-		return new Clipboard;
-	});
-	qmlRegisterSingletonType<SystemFonts>("RefGui", 1, 0, "SystemFonts", [](QQmlEngine*, QJSEngine*) -> QObject* {
-		return new SystemFonts;
-	});
-	qmlRegisterType<LinkColorizer>("RefGui", 1, 0, "LinkColorizer");
-	qmlRegisterType<InlineMathDecorator>("RefGui", 1, 0, "InlineMathDecorator");
-	qmlRegisterSingletonType(QUrl::fromLocalFile(qmlDir + u"/Theme.qml"_s), "RefGui", 1, 0, "Theme");
-	qmlRegisterSingletonType(QUrl::fromLocalFile(qmlDir + u"/Links.qml"_s), "RefGui", 1, 0, "Links");
-	qmlRegisterSingletonType(QUrl::fromLocalFile(qmlDir + u"/UiScale.qml"_s), "RefGui", 1, 0, "UiScale");
-	qmlRegisterType(QUrl::fromLocalFile(qmlDir + u"/PlainToolTip.qml"_s), "RefGui", 1, 0, "PlainToolTip");
-	qmlRegisterType(QUrl::fromLocalFile(qmlDir + u"/ProseText.qml"_s), "RefGui", 1, 0, "ProseText");
 }
 
 void TestProseText::orderedListItemCopyHasNoLeadingNewline()
