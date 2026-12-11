@@ -2559,7 +2559,7 @@ void TestMainWindow::sidebarSectionsCollapseExpandAndResizeWithoutOscillation()
 	clickCenter(runningHeader);
 	QVERIFY(f.workspace->settings()->sidebarRunningExpanded());
 	QTRY_VERIFY(runningList->isVisible());
-	QTRY_COMPARE(qRound(runningList->height()), qRound(runningHeightWithHistory));
+	QTRY_VERIFY(qAbs(runningList->height() - runningHeightWithHistory) <= 1.0);
 
 	// Keyboard focus and Return / Enter / Space toggle on SectionHeader, plus visible focus border.
 	auto* runningBg = findByTypePrefix(runningHeader, "QQuickRectangle");

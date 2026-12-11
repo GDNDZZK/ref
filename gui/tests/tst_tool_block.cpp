@@ -1553,7 +1553,7 @@ void TestToolBlock::grepBodyShowsFilterChipsWhileRunningAndWithoutMatches()
 	QQuickWindow window;
 	window.resize(WindowWidth, WindowHeight);
 	window.show();
-
+	QVERIFY(QTest::qWaitForWindowExposed(&window));
 	std::unique_ptr<QObject> created(component.create());
 	QVERIFY2(created, qPrintable(component.errorString()));
 	auto* view = qobject_cast<QQuickItem*>(created.get());
@@ -1651,18 +1651,21 @@ void TestToolBlock::grepBodyShowsFilterChipsWhileRunningAndWithoutMatches()
 	QTRY_VERIFY(findByName(queryBox, u"grepLimitFilter"_s) == nullptr);
 	QQuickItem* flick = findByName(queryBox, u"queryBoxFlick"_s);
 	QVERIFY(flick);
-	QTRY_VERIFY(flick->property("contentWidth").toReal() > flick->width());
+	QTRY_VERIFY(flick->width() > 0.0 && flick->height() > 0.0 && flick->property("contentWidth").toReal() > flick->width());
 	QVERIFY(flick->property("interactive").toBool());
 	QCOMPARE(flick->property("contentX").toReal(), 0.0);
+	QTRY_VERIFY(!toolBlock->property("folding").toBool() && !toolBlock->property("easing").toBool());
 
-	const QPointF flickCenter = flick->mapToScene(QPointF(flick->width() / 2.0, flick->height() / 2.0));
-	QWheelEvent wheelHoriz(flickCenter, window.mapToGlobal(flickCenter), QPoint(), QPoint(-120, 0),
-	                       Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
-	QCoreApplication::sendEvent(&window, &wheelHoriz);
 	QQuickItem* copyBtn = findByName(queryBox, u"queryCopyButton"_s);
 	QVERIFY(copyBtn != nullptr);
 	QCOMPARE(copyBtn->property("text").toString(), longPattern);
-	QTRY_VERIFY(flick->property("contentX").toReal() > 0.0);
+	QTRY_VERIFY([&] {
+		const QPointF flickCenter = flick->mapToScene(QPointF(flick->width() / 2.0, flick->height() / 2.0));
+		QWheelEvent wheelHoriz(flickCenter, window.mapToGlobal(flickCenter), QPoint(), QPoint(-120, 0),
+		                       Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+		QCoreApplication::sendEvent(&window, &wheelHoriz);
+		return flick->property("contentX").toReal() > 0.0;
+	}());
 	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
 }
 
@@ -1702,7 +1705,7 @@ void TestToolBlock::findBodyShowsQueryBoxAndHorizontallyScrollsLongCriteria()
 	QQuickWindow window;
 	window.resize(WindowWidth, WindowHeight);
 	window.show();
-
+	QVERIFY(QTest::qWaitForWindowExposed(&window));
 	std::unique_ptr<QObject> created(component.create());
 	QVERIFY2(created, qPrintable(component.errorString()));
 	auto* view = qobject_cast<QQuickItem*>(created.get());
@@ -1793,18 +1796,21 @@ void TestToolBlock::findBodyShowsQueryBoxAndHorizontallyScrollsLongCriteria()
 	QTRY_VERIFY(findByName(queryBox, u"findLimitFilter"_s) == nullptr);
 	QQuickItem* flick = findByName(queryBox, u"queryBoxFlick"_s);
 	QVERIFY(flick);
-	QTRY_VERIFY(flick->property("contentWidth").toReal() > flick->width());
+	QTRY_VERIFY(flick->width() > 0.0 && flick->height() > 0.0 && flick->property("contentWidth").toReal() > flick->width());
 	QVERIFY(flick->property("interactive").toBool());
 	QCOMPARE(flick->property("contentX").toReal(), 0.0);
+	QTRY_VERIFY(!toolBlock->property("folding").toBool() && !toolBlock->property("easing").toBool());
 
-	const QPointF flickCenter = flick->mapToScene(QPointF(flick->width() / 2.0, flick->height() / 2.0));
-	QWheelEvent wheelHoriz(flickCenter, window.mapToGlobal(flickCenter), QPoint(), QPoint(-120, 0),
-	                       Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
-	QCoreApplication::sendEvent(&window, &wheelHoriz);
 	QQuickItem* copyBtn = findByName(queryBox, u"queryCopyButton"_s);
 	QVERIFY(copyBtn != nullptr);
 	QCOMPARE(copyBtn->property("text").toString(), longPattern);
-	QTRY_VERIFY(flick->property("contentX").toReal() > 0.0);
+	QTRY_VERIFY([&] {
+		const QPointF flickCenter = flick->mapToScene(QPointF(flick->width() / 2.0, flick->height() / 2.0));
+		QWheelEvent wheelHoriz(flickCenter, window.mapToGlobal(flickCenter), QPoint(), QPoint(-120, 0),
+		                       Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+		QCoreApplication::sendEvent(&window, &wheelHoriz);
+		return flick->property("contentX").toReal() > 0.0;
+	}());
 	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
 }
 
