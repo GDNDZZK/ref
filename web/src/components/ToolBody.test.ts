@@ -418,7 +418,7 @@ describe('ToolBody grep and bash layouts', () => {
         name: 'grep',
         state: 'done',
         input: {},
-        output: '[a.ts#AB12]\\n*1:foo()',
+        output: '[a.ts#AB12]\n*1:foo()',
         meta: { matches: 1, files: 1 },
       }),
     )
