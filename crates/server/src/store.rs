@@ -16,7 +16,7 @@
 use ref_proto::{Message, SessionInfo, compute_layout_meta};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hasher;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -145,6 +145,11 @@ enum Cmd {
     Exists(String, Reply<bool>),
     ResolveId(String, Reply<String>),
     IdsByName(String, Reply<Vec<String>>),
+    ResolveSessions {
+        queries: Vec<String>,
+        exclude_live_ids: HashSet<String>,
+        reply: Reply<HashMap<String, Option<String>>>,
+    },
     CountExcluding {
         creator: Option<String>,
         creator_ids: Vec<String>,
@@ -422,6 +427,22 @@ impl Store {
         self.call(|r| Cmd::IdsByName(name, r)).unwrap_or_else(|e| {
             tracing::warn!("resolving session ids by name failed: {e}");
             Vec::new()
+        })
+    }
+
+    pub(crate) fn resolve_sessions(
+        &self,
+        queries: &[String],
+        exclude_live_ids: HashSet<String>,
+    ) -> Result<HashMap<String, Option<String>>, String> {
+        if queries.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let queries = queries.to_vec();
+        self.call(|reply| Cmd::ResolveSessions {
+            queries,
+            exclude_live_ids,
+            reply,
         })
     }
 
@@ -976,6 +997,13 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>) {
                 Cmd::IdsByName(name, r) => {
                     answer(r, ids_by_name(db, &name));
                 }
+                Cmd::ResolveSessions {
+                    queries,
+                    exclude_live_ids,
+                    reply,
+                } => {
+                    answer(reply, resolve_sessions(db, &queries, &exclude_live_ids));
+                }
                 Cmd::CountExcluding {
                     creator,
                     creator_ids,
@@ -1187,6 +1215,7 @@ fn fail(c: Cmd, msg: &str) {
         Cmd::Exists(_, r) => answer(r, Err(m)),
         Cmd::ResolveId(_, r) => answer(r, Err(m)),
         Cmd::IdsByName(_, r) => answer(r, Err(m)),
+        Cmd::ResolveSessions { reply, .. } => answer(reply, Err(m)),
         Cmd::CountExcluding { reply, .. } => answer(reply, Err(m)),
         Cmd::PageExcluding { reply, .. } | Cmd::List { reply, .. } => answer(reply, Err(m)),
         Cmd::PageForExcluding { reply, .. } => answer(reply, Err(m)),
@@ -1590,6 +1619,43 @@ fn ids_by_name(db: &Connection, name: &str) -> DbResult<Vec<String>> {
     let mut out = Vec::new();
     for r in rows {
         out.push(r?);
+    }
+    Ok(out)
+}
+
+fn resolve_sessions(
+    db: &Connection,
+    queries: &[String],
+    exclude_live_ids: &HashSet<String>,
+) -> DbResult<HashMap<String, Option<String>>> {
+    let mut by_id = db.prepare_cached("SELECT id FROM sessions WHERE id = ?1 LIMIT 1")?;
+    let mut by_name =
+        db.prepare_cached("SELECT id, name FROM sessions WHERE name = ?1 COLLATE NOCASE")?;
+    let mut out = HashMap::with_capacity(queries.len());
+    for q in queries {
+        if q.is_empty() {
+            out.insert(q.clone(), None);
+            continue;
+        }
+        if let Some(id) = by_id.query_row([q], |r| r.get::<_, String>(0)).optional()? {
+            out.insert(q.clone(), Some(id));
+            continue;
+        }
+        let mut exact_match: Option<String> = None;
+        let mut ambiguous = false;
+        let mut rows = by_name.query([q])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            if name == *q && !exclude_live_ids.contains(&id) {
+                if exact_match.is_some() {
+                    ambiguous = true;
+                    break;
+                }
+                exact_match = Some(id);
+            }
+        }
+        out.insert(q.clone(), if ambiguous { None } else { exact_match });
     }
     Ok(out)
 }
@@ -3251,6 +3317,93 @@ mod tests {
         );
         assert_eq!(t_f, 2);
         assert_eq!(ids(filtered), ["ses_c"]);
+
+        let _ = store.close();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resolve_sessions_handles_ids_names_ambiguity_exclude_live_and_many_history() {
+        let dir = tmp();
+        let store = Store::new(dir.clone());
+
+        // Persist >250 history sessions so queries must hit SQLite indexes rather than any small page.
+        for i in 0..260usize {
+            let id = format!("ses_hist_{i:03}");
+            let mut p = persisted(&id, "/a", i as i64, vec![msg("m0", "hi")]);
+            p.info.name = format!("hist-name-{i:03}");
+            store.save(p);
+        }
+
+        let mut unique = persisted("ses_unique", "/a", 300, vec![msg("m0", "hi")]);
+        unique.info.name = "UniqueWorker".into();
+        store.save(unique);
+
+        for id in ["ses_dup_1", "ses_dup_2"] {
+            let mut dup = persisted(id, "/a", 301, vec![msg("m0", "hi")]);
+            dup.info.name = "DupWorker".into();
+            store.save(dup);
+        }
+
+        // A live session whose old name is still in SQLite must be excluded when resolving by name.
+        let mut live_stale = persisted("ses_live_renamed", "/a", 302, vec![msg("m0", "hi")]);
+        live_stale.info.name = "StaleLiveName".into();
+        store.save(live_stale);
+
+        // A history session and a live session share "SharedName"; excluding the live id lets history resolve uniquely.
+        let mut hist_shared = persisted("ses_hist_shared", "/a", 303, vec![msg("m0", "hi")]);
+        hist_shared.info.name = "SharedName".into();
+        store.save(hist_shared);
+        let mut live_shared = persisted("ses_live_shared", "/a", 304, vec![msg("m0", "hi")]);
+        live_shared.info.name = "SharedName".into();
+        store.save(live_shared);
+
+        store.flush().unwrap();
+
+        assert!(
+            store
+                .resolve_sessions(&[], HashSet::new())
+                .unwrap()
+                .is_empty()
+        );
+
+        let exclude_live_ids: HashSet<String> = [
+            "ses_live_renamed".to_string(),
+            "ses_live_shared".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let queries = vec![
+            "ses_hist_000".to_string(),
+            "ses_hist_259".to_string(),
+            "UniqueWorker".to_string(),
+            "uniqueworker".to_string(),
+            "DupWorker".to_string(),
+            "StaleLiveName".to_string(),
+            "SharedName".to_string(),
+            "ses_missing".to_string(),
+        ];
+        let res = store.resolve_sessions(&queries, exclude_live_ids).unwrap();
+        assert_eq!(
+            res.get("ses_hist_000"),
+            Some(&Some("ses_hist_000".to_string()))
+        );
+        assert_eq!(
+            res.get("ses_hist_259"),
+            Some(&Some("ses_hist_259".to_string()))
+        );
+        assert_eq!(
+            res.get("UniqueWorker"),
+            Some(&Some("ses_unique".to_string()))
+        );
+        assert_eq!(res.get("uniqueworker"), Some(&None));
+        assert_eq!(res.get("DupWorker"), Some(&None));
+        assert_eq!(res.get("StaleLiveName"), Some(&None));
+        assert_eq!(
+            res.get("SharedName"),
+            Some(&Some("ses_hist_shared".to_string()))
+        );
+        assert_eq!(res.get("ses_missing"), Some(&None));
 
         let _ = store.close();
         let _ = std::fs::remove_dir_all(dir);

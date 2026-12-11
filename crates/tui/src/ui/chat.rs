@@ -19,6 +19,7 @@ pub struct Env<'a> {
     pub models: &'a [ModelInfo],
     pub live: &'a [SessionInfo],
     pub history: &'a [SessionInfo],
+    pub resolved_sessions: &'a HashMap<String, Option<String>>,
     pub details: bool,
     pub thinking: bool,
     pub tick: u64,
@@ -421,7 +422,11 @@ struct Slot {
     context_start: bool,
 }
 
-fn sessions_signature(live: &[SessionInfo], history: &[SessionInfo]) -> u64 {
+fn sessions_signature(
+    live: &[SessionInfo],
+    history: &[SessionInfo],
+    resolved: &HashMap<String, Option<String>>,
+) -> u64 {
     let mut h: u64 = FNV_OFFSET;
     let mut feed = |bytes: &[u8]| {
         for &b in bytes {
@@ -441,6 +446,22 @@ fn sessions_signature(live: &[SessionInfo], history: &[SessionInfo]) -> u64 {
     for s in history {
         feed(s.id.as_bytes());
         feed(s.name.as_bytes());
+    }
+    feed(b"|");
+    let mut entries: Vec<(&str, Option<&str>)> = resolved
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_deref()))
+        .collect();
+    entries.sort_unstable_by_key(|&(k, _)| k);
+    for (k, v) in entries {
+        feed(k.as_bytes());
+        match v {
+            Some(id) => {
+                feed(b"1");
+                feed(id.as_bytes());
+            }
+            None => feed(b"0"),
+        }
     }
     h
 }
@@ -497,7 +518,7 @@ fn cache_key(
 /// `compact` selects the split-tile rendering (own cache; tools / reasoning one-line).
 fn layout(view: &mut SessionView, env: &Env<'_>, w: usize, compact: bool) {
     let busy = !view.info.status.is_idle();
-    let sessions_sig = sessions_signature(env.live, env.history);
+    let sessions_sig = sessions_signature(env.live, env.history, env.resolved_sessions);
     let SessionView {
         messages,
         loaded_start,
@@ -539,6 +560,7 @@ fn layout(view: &mut SessionView, env: &Env<'_>, w: usize, compact: bool) {
                 session_id: &info.id,
                 live: env.live,
                 history: env.history,
+                resolved_sessions: env.resolved_sessions,
                 toggled: chat.toggled.get(id),
                 show_all: chat.show_all.get(id),
                 details: env.details && !compact,
@@ -1535,11 +1557,14 @@ mod scroll_tests {
     }
 
     fn test_env() -> Env<'static> {
+        static EMPTY_RESOLVED: std::sync::LazyLock<HashMap<String, Option<String>>> =
+            std::sync::LazyLock::new(HashMap::new);
         Env {
             agents: &[],
             models: &[],
             live: &[],
             history: &[],
+            resolved_sessions: &EMPTY_RESOLVED,
             details: false,
             thinking: false,
             tick: 0,

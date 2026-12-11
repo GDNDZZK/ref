@@ -1515,6 +1515,11 @@ pub enum Request {
         session_id: String,
         pinned: bool,
     },
+    /// Resolve session ids or exact names against live sessions and persisted history.
+    /// -> `{resolved: { [query]: string | null }}`
+    ResolveSessions {
+        queries: Vec<String>,
+    },
 }
 
 // ---------------------------------------------------------------------------

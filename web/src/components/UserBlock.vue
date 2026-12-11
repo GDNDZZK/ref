@@ -46,6 +46,20 @@ function toggle(): void {
 const resolvedSenderId = computed(() =>
   props.block.senderId && workspace.hasSession(props.block.senderId) ? props.block.senderId : undefined,
 )
+watch(
+  [
+    isSessionMessage,
+    () => props.block.senderId,
+    () => workspace.historyLoaded,
+    () => workspace.resolvedSessions,
+  ],
+  ([sessionMsg, senderId]) => {
+    const trimmed = senderId?.trim()
+    if (!sessionMsg || !trimmed) return
+    if (!workspace.hasSession(trimmed)) workspace.ensureSessionResolved(trimmed)
+  },
+  { immediate: true },
+)
 function openSender(): void {
   const senderId = resolvedSenderId.value
   if (!senderId) return

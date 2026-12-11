@@ -622,6 +622,15 @@ fn requests() -> Samples<ClientFrame> {
                 },
             ),
         ),
+        (
+            "resolve_sessions",
+            frame(
+                62,
+                Request::ResolveSessions {
+                    queries: vec![sid(), "worker".into(), "ses_missing".into()],
+                },
+            ),
+        ),
     ]
 }
 
@@ -940,6 +949,13 @@ fn server_frames() -> Samples<ServerFrame> {
             },
         ),
         ("history_changed", ServerFrame::HistoryChanged),
+        (
+            "response_resolve_sessions",
+            response(
+                62,
+                json!({"resolved": {"ses_a1b2c3d4": SESSION_ID, "ses_missing": null, "worker": SESSION_ID}}),
+            ),
+        ),
     ]
 }
 

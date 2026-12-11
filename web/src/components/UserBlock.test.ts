@@ -4,10 +4,13 @@ import { mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { chatSessionKey } from '../composables/chatSessionContext.ts'
+import { nextTick } from 'vue'
 import { createAppI18n } from '../i18n/index.ts'
 import { preloadMathEngine } from '../markdown/math.ts'
 import type { UserBlock as UserBlockModel } from '../model/blocks.ts'
 import { info } from '../model/testMessages.ts'
+import type { RefApi } from '../net/api.ts'
+import { useConnectionStore } from '../stores/connection.ts'
 import { useNoticesStore } from '../stores/notices.ts'
 import { useWorkspaceStore } from '../stores/workspace.ts'
 import UserBlock from './UserBlock.vue'
@@ -300,5 +303,55 @@ describe('UserBlock', () => {
     expect(humanWrapper.find('.bubble .thumbs').exists()).toBe(false)
     expect(imageUrl).toHaveBeenCalledWith('img_human')
     humanWrapper.unmount()
+  })
+
+  it('resolves senders beyond the 200-entry history cache, avoids repeat RPC on null, and re-resolves on history_changed', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const connection = useConnectionStore(pinia)
+    const workspace = useWorkspaceStore(pinia)
+    connection.state = 'open'
+    const resolveSessions = vi.fn().mockResolvedValueOnce({ ses_old_peer: 'ses_old_peer' })
+    vi.spyOn(connection, 'getApi').mockReturnValue({
+      resolveSessions,
+      listHistory: vi.fn().mockResolvedValue([]),
+      listHistoryPage: vi.fn().mockResolvedValue({ sessions: [], total: 0 }),
+    } as unknown as RefApi)
+    await workspace.refreshHistory()
+
+    const openSpy = vi.spyOn(workspace, 'openSession').mockResolvedValue(undefined)
+    const wrapper = mount(UserBlock, {
+      props: {
+        block: makeBlock({
+          source: 'peer',
+          senderId: 'ses_old_peer',
+          senderName: 'old-worker',
+          peerMessageId: 'msg_old_1',
+          text: 'hello from old session',
+        }),
+        fresh: false,
+      },
+      global: { plugins: [pinia, createAppI18n(['en'])] },
+    })
+
+    await vi.waitFor(() => expect(resolveSessions).toHaveBeenCalledTimes(1))
+    expect(resolveSessions).toHaveBeenCalledWith(['ses_old_peer'])
+    await nextTick()
+    await wrapper.get('button.sender-link').trigger('click')
+    expect(openSpy).toHaveBeenCalledWith('ses_old_peer', {
+      toolMatch: { kind: 'peer_msg', needle: 'msg_old_1' },
+    })
+
+    // history_changed invalidates the cache and re-resolves; null miss disables link without looping.
+    resolveSessions.mockResolvedValueOnce({ ses_old_peer: null })
+    workspace.onFrame({ kind: 'history_changed' })
+    await vi.waitFor(() => expect(resolveSessions).toHaveBeenCalledTimes(2))
+    await nextTick()
+    expect(wrapper.find('button.sender-link').exists()).toBe(false)
+    expect(wrapper.find('.sender-label').exists()).toBe(true)
+    await Promise.resolve()
+    await nextTick()
+    expect(resolveSessions).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
   })
 })

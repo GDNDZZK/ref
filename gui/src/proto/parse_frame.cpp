@@ -273,6 +273,33 @@ Parsed<HistoryPage> parseHistoryResult(const QJsonObject& result)
 	});
 }
 
+Parsed<ResolveSessionsResult> parseResolveSessionsResult(const QJsonObject& result)
+{
+	return json::guarded([&] {
+		const json::Fields fields = json::resultFields(result);
+		const QJsonObject resolvedObj = fields.object("resolved"_L1);
+		ResolveSessionsResult out;
+		out.resolved.reserve(resolvedObj.size());
+		for(auto it = resolvedObj.constBegin(); it != resolvedObj.constEnd(); ++it)
+		{
+			const QJsonValue& value = it.value();
+			if(value.isString())
+			{
+				out.resolved.insert(it.key(), value.toString());
+			}
+			else if(value.isNull())
+			{
+				out.resolved.insert(it.key(), std::nullopt);
+			}
+			else
+			{
+				json::fail(fields.childPath("resolved"_L1) + u'.' + it.key(), u"expected a string or null"_s);
+			}
+		}
+		return out;
+	});
+}
+
 Parsed<PromptResult> parsePromptResult(const QJsonObject& result)
 {
 	return json::guarded([&] {

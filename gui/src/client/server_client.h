@@ -82,6 +82,7 @@ public:
 	                                                        QString creator = {},
 	                                                        QString query = {},
 	                                                        bool excludeLive = false);
+	QCoro::Task<Result<proto::ResolveSessionsResult>> resolveSessions(QStringList queries);
 	// Subscribes to the events of every live session (split view). Answers with the live sessions.
 	QCoro::Task<Result<QList<proto::SessionInfo>>> watchAll(bool enabled);
 	QCoro::Task<Result<proto::PromptResult>> prompt(QString sessionId, QString text, QList<proto::ImageData> images = {});

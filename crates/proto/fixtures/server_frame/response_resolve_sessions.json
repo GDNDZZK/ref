@@ -1,0 +1,13 @@
+{
+  "kind": "response",
+  "id": 62,
+  "ok": true,
+  "result": {
+    "resolved": {
+      "ses_a1b2c3d4": "ses_a1b2c3d4",
+      "ses_missing": null,
+      "worker": "ses_a1b2c3d4"
+    }
+  },
+  "error": null
+}

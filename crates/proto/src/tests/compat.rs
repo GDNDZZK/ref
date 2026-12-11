@@ -457,3 +457,42 @@ fn run_tool_now_optional_call_id_and_roundtrip() {
         other => panic!("not run_tool_now: {other:?}"),
     }
 }
+
+#[test]
+fn resolve_sessions_roundtrips() {
+    let parsed: ClientFrame = serde_json::from_value(json!({
+        "id": 62,
+        "op": "resolve_sessions",
+        "queries": ["ses_1", "worker"]
+    }))
+    .unwrap();
+    match &parsed.req {
+        Request::ResolveSessions { queries } => {
+            assert_eq!(queries, &["ses_1", "worker"]);
+        }
+        other => panic!("not resolve_sessions: {other:?}"),
+    }
+    let encoded = serde_json::to_string(&parsed).unwrap();
+    let back: ClientFrame = serde_json::from_str(&encoded).unwrap();
+    match back.req {
+        Request::ResolveSessions { queries } => {
+            assert_eq!(queries, vec!["ses_1", "worker"]);
+        }
+        other => panic!("not resolve_sessions: {other:?}"),
+    }
+
+    let empty = ClientFrame {
+        id: Some(63),
+        req: Request::ResolveSessions { queries: vec![] },
+    };
+    let empty_val = serde_json::to_value(&empty).unwrap();
+    assert_eq!(
+        empty_val,
+        json!({"id": 63, "op": "resolve_sessions", "queries": []})
+    );
+    let empty_back: ClientFrame = serde_json::from_value(empty_val).unwrap();
+    match empty_back.req {
+        Request::ResolveSessions { queries } => assert!(queries.is_empty()),
+        other => panic!("not resolve_sessions: {other:?}"),
+    }
+}

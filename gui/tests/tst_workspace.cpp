@@ -174,6 +174,9 @@ public:
 			respondRestoreGroupMember(req);
 		}
 	}
+	void addExtraResolved(const QString& query, std::optional<QString> sessionId) { m_extraResolved.insert(query, std::move(sessionId)); }
+	void clearExtraResolved() { m_extraResolved.clear(); }
+	void failResolveSessions(const QString& error, const QString& code = {}) { m_resolveError = error; m_resolveCode = code; }
 	QJsonArray list() const
 	{
 		QJsonArray array;
@@ -676,6 +679,63 @@ public:
 			}
 			respondRestoreGroupMember(request);
 		}
+		else if(op == u"resolve_sessions"_s)
+		{
+			if(!m_resolveError.isEmpty())
+			{
+				m_fake.fail(request, m_resolveError, m_resolveCode);
+				return;
+			}
+			QJsonObject resolved;
+			for(const QJsonValue& val : request.value(u"queries"_s).toArray())
+			{
+				const QString query = val.toString().trimmed();
+				if(query.isEmpty())
+				{
+					continue;
+				}
+				if(m_extraResolved.contains(query))
+				{
+					const std::optional<QString>& mapped = m_extraResolved.value(query);
+					resolved.insert(query, mapped ? QJsonValue(*mapped) : QJsonValue::Null);
+					continue;
+				}
+				if(m_sessions.contains(query))
+				{
+					resolved.insert(query, query);
+					continue;
+				}
+				QStringList liveMatches;
+				QStringList persistedMatches;
+				for(auto it = m_sessions.cbegin(); it != m_sessions.cend(); ++it)
+				{
+					if(it.value().value(u"name"_s).toString().trimmed() == query)
+					{
+						if(it.value().value(u"live"_s).toBool(true))
+						{
+							liveMatches.append(it.key());
+						}
+						else
+						{
+							persistedMatches.append(it.key());
+						}
+					}
+				}
+				if(liveMatches.size() == 1)
+				{
+					resolved.insert(query, liveMatches.first());
+				}
+				else if(liveMatches.isEmpty() && persistedMatches.size() == 1)
+				{
+					resolved.insert(query, persistedMatches.first());
+				}
+				else
+				{
+					resolved.insert(query, QJsonValue::Null);
+				}
+			}
+			m_fake.respond(request, {{u"resolved"_s, resolved}});
+		}
 		else
 		{
 			m_fake.respond(request, {});
@@ -747,6 +807,9 @@ public:
 	bool m_holdRestoreGroupMember = false;
 	QList<QJsonObject> m_heldRestoreGroupMembers;
 	QString m_restoreGroupMemberError;
+	QHash<QString, std::optional<QString>> m_extraResolved;
+	QString m_resolveError;
+	QString m_resolveCode;
 };
 
 // An assistant message whose only tool call waits for the user's permission.
@@ -908,6 +971,9 @@ private slots:
 	void splitViewThrottlesTileAttachesAndSkipsNoOpVisibleBroadcasts();
 	void restoreStashedSessionAtPreservesOrderAcrossBroadcastsRollsBackAndClampsPins();
 	void knownSessionsResolvesUniqueNamesAndPrefersLive();
+	void resolveSessionsBatchesSameFrameQueriesAndCachesNull();
+	void resolveSessionsInvalidatesOnHistoryChangedAndLiveNameChange();
+	void resolveSessionsDegradesSilentlyOnUnsupportedServer();
 };
 
 void TestWorkspace::opensTheSessionFromTheCommandLine()
@@ -2712,6 +2778,158 @@ void TestWorkspace::knownSessionsResolvesUniqueNamesAndPrefersLive()
 	QCOMPARE(names.value(u"hist_only"_s).toString(), u"ses_h2"_s);
 	QVERIFY(!names.contains(u"dup_hist"_s)); // ambiguous persisted name omitted
 	QVERIFY(!names.contains(u"dup_live"_s)); // ambiguous live name omitted
+}
+
+void TestWorkspace::resolveSessionsBatchesSameFrameQueriesAndCachesNull()
+{
+	Fixture f(refgui::proto::ProtocolVersion, false, {}, [](StubServer& stub) {
+		stub.addExtraResolved(u"ses_old"_s, u"ses_old"_s);
+		stub.addExtraResolved(u"old_worker"_s, u"ses_old"_s);
+		stub.addExtraResolved(u"ses_missing"_s, std::nullopt);
+		for(int i = 0; i < 105; ++i)
+		{
+			const QString q = u"ses_bulk_%1"_s.arg(i, 3, 10, QChar(u'0'));
+			stub.addExtraResolved(q, q);
+		}
+	});
+	QTRY_COMPARE(f.workspace->historyLoaded(), true);
+	QTRY_VERIFY(f.workspace->knownSessions().value(u"ids"_s).toMap().contains(u"ses_a"_s));
+
+	QSignalSpy knownSpy(f.workspace.get(), &Workspace::knownSessionsChanged);
+	f.workspace->requestSessionResolution(u"  ses_old  "_s);
+	f.workspace->requestSessionResolution(u"old_worker"_s);
+	f.workspace->requestSessionResolution(u"ses_missing"_s);
+	f.workspace->requestSessionResolution(u"ses_old"_s);    // duplicate in same frame
+	f.workspace->requestSessionResolution(u"ses_a"_s);      // already in local knownSessions
+	f.workspace->requestSessionResolution(u"   "_s);        // blank
+	QTRY_COMPARE(f.stub.requests(u"resolve_sessions"_s).size(), 1);
+	const QJsonArray sentQueries = f.stub.requests(u"resolve_sessions"_s).first().value(u"queries"_s).toArray();
+	QCOMPARE(sentQueries, (QJsonArray{u"old_worker"_s, u"ses_missing"_s, u"ses_old"_s}));
+
+	QTRY_VERIFY([&] {
+		const QVariantMap known = f.workspace->knownSessions();
+		return known.value(u"ids"_s).toMap().value(u"ses_old"_s).toBool()
+		       && known.value(u"names"_s).toMap().value(u"old_worker"_s).toString() == u"ses_old"_s;
+	}());
+	QVERIFY(!f.workspace->knownSessions().value(u"ids"_s).toMap().contains(u"ses_missing"_s));
+	QVERIFY(knownSpy.count() >= 1);
+
+	// Cached null and resolved entries do not re-query.
+	f.workspace->requestSessionResolution(u"ses_missing"_s);
+	f.workspace->requestSessionResolution(u"ses_old"_s);
+	f.workspace->requestSessionResolution(u"old_worker"_s);
+	QTest::qWait(QuietMs);
+	QCOMPARE(f.stub.requests(u"resolve_sessions"_s).size(), 1);
+
+	// More than 100 pending queries are chunked into batches of at most 100.
+	for(int i = 0; i < 105; ++i)
+	{
+		f.workspace->requestSessionResolution(u"ses_bulk_%1"_s.arg(i, 3, 10, QChar(u'0')));
+	}
+	QTRY_COMPARE(f.stub.requests(u"resolve_sessions"_s).size(), 3);
+	QCOMPARE(f.stub.requests(u"resolve_sessions"_s).at(1).value(u"queries"_s).toArray().size(), 100);
+	QCOMPARE(f.stub.requests(u"resolve_sessions"_s).at(2).value(u"queries"_s).toArray().size(), 5);
+	QTRY_VERIFY(f.workspace->knownSessions().value(u"ids"_s).toMap().value(u"ses_bulk_104"_s).toBool());
+}
+
+void TestWorkspace::resolveSessionsInvalidatesOnHistoryChangedAndLiveNameChange()
+{
+	Fixture f(refgui::proto::ProtocolVersion, false, {}, [](StubServer& stub) {
+		stub.addExtraResolved(u"ses_old"_s, u"ses_old"_s);
+		stub.addExtraResolved(u"ses_late"_s, std::nullopt);
+	});
+	QTRY_COMPARE(f.workspace->historyLoaded(), true);
+	QTRY_VERIFY(f.workspace->knownSessions().value(u"ids"_s).toMap().contains(u"ses_a"_s));
+
+	f.workspace->requestSessionResolution(u"ses_old"_s);
+	f.workspace->requestSessionResolution(u"ses_late"_s);
+	QTRY_COMPARE(f.stub.requests(u"resolve_sessions"_s).size(), 1);
+	QTRY_VERIFY(f.workspace->knownSessions().value(u"ids"_s).toMap().value(u"ses_old"_s).toBool());
+	QVERIFY(!f.workspace->knownSessions().value(u"ids"_s).toMap().contains(u"ses_late"_s));
+
+	// Status-only live update (including the 1s delayed history refresh) does not invalidate resolved sessions.
+	const qsizetype historyCallsBefore = f.stub.requests(u"list_history"_s).size();
+	f.stub.setState(u"ses_a"_s, u"running"_s);
+	QTest::qWait(1300);
+	QVERIFY(f.stub.requests(u"list_history"_s).size() > historyCallsBefore);
+	f.workspace->requestSessionResolution(u"ses_old"_s);
+	f.workspace->requestSessionResolution(u"ses_late"_s);
+	QTest::qWait(QuietMs);
+	QCOMPARE(f.stub.requests(u"resolve_sessions"_s).size(), 1);
+	QVERIFY(f.workspace->knownSessions().value(u"ids"_s).toMap().value(u"ses_old"_s).toBool());
+
+	// HistoryChanged clears resolved cache (including cached null) so re-query sees updated backend state.
+	f.stub.addExtraResolved(u"ses_old"_s, std::nullopt);
+	f.stub.addExtraResolved(u"ses_late"_s, u"ses_late"_s);
+	QSignalSpy knownSpy(f.workspace.get(), &Workspace::knownSessionsChanged);
+	f.stub.pushHistoryChanged();
+	QTRY_VERIFY(!f.workspace->knownSessions().value(u"ids"_s).toMap().contains(u"ses_old"_s));
+	QVERIFY(!knownSpy.isEmpty());
+
+	f.workspace->requestSessionResolution(u"ses_old"_s);
+	f.workspace->requestSessionResolution(u"ses_late"_s);
+	QTRY_COMPARE(f.stub.requests(u"resolve_sessions"_s).size(), 2);
+	QTRY_VERIFY(f.workspace->knownSessions().value(u"ids"_s).toMap().value(u"ses_late"_s).toBool());
+	QVERIFY(!f.workspace->knownSessions().value(u"ids"_s).toMap().contains(u"ses_old"_s));
+
+	// Live name change invalidates resolved cache as well.
+	f.stub.addExtraResolved(u"ses_late"_s, std::nullopt);
+	f.stub.setName(u"ses_a"_s, u"alpha"_s);
+	f.stub.broadcast();
+	QTRY_VERIFY(!f.workspace->knownSessions().value(u"ids"_s).toMap().contains(u"ses_late"_s));
+	QCOMPARE(f.workspace->knownSessions().value(u"names"_s).toMap().value(u"alpha"_s).toString(), u"ses_a"_s);
+
+	// Reconnecting when historyLoaded is already true emits knownSessionsChanged so offline lookups retry.
+	f.stub.addExtraResolved(u"ses_old"_s, u"ses_old"_s);
+	f.fake.socket()->close();
+	QTRY_VERIFY(f.workspace->connectionState() != u"connected"_s);
+	QSignalSpy reconnectKnownSpy(f.workspace.get(), &Workspace::knownSessionsChanged);
+	QTRY_COMPARE_WITH_TIMEOUT(f.workspace->connectionState(), u"connected"_s, ReconnectTimeoutMs);
+	QVERIFY(!reconnectKnownSpy.isEmpty());
+	f.workspace->requestSessionResolution(u"ses_old"_s);
+	QTRY_VERIFY(f.workspace->knownSessions().value(u"ids"_s).toMap().value(u"ses_old"_s).toBool());
+}
+
+void TestWorkspace::resolveSessionsDegradesSilentlyOnUnsupportedServer()
+{
+	Fixture f;
+	// Generic invalid_request errors do not permanently disable resolve_sessions.
+	f.stub.failResolveSessions(u"Temporary failure"_s, u"invalid_request"_s);
+	QTRY_COMPARE(f.workspace->historyLoaded(), true);
+	QTRY_VERIFY(f.workspace->knownSessions().value(u"ids"_s).toMap().contains(u"ses_a"_s));
+
+	QSignalSpy toastSpy(f.workspace.get(), &Workspace::toastRequested);
+	f.workspace->requestSessionResolution(u"ses_old"_s);
+	QTRY_COMPARE(f.stub.requests(u"resolve_sessions"_s).size(), 1);
+	QTest::qWait(QuietMs);
+	QVERIFY(toastSpy.isEmpty());
+	QVERIFY(!f.workspace->knownSessions().value(u"ids"_s).toMap().contains(u"ses_old"_s));
+
+	// Unknown-op / unknown-variant failure for resolve_sessions disables it silently on this connection.
+	f.stub.failResolveSessions(u"Invalid request: unknown variant `resolve_sessions`"_s);
+	f.workspace->requestSessionResolution(u"ses_old"_s);
+	QTRY_COMPARE(f.stub.requests(u"resolve_sessions"_s).size(), 2);
+	QTest::qWait(QuietMs);
+	QVERIFY(toastSpy.isEmpty());
+	QVERIFY(!f.workspace->knownSessions().value(u"ids"_s).toMap().contains(u"ses_old"_s));
+
+	// Once marked unsupported, later queries do not hit the backend.
+	f.workspace->requestSessionResolution(u"ses_other"_s);
+	QTest::qWait(QuietMs);
+	QCOMPARE(f.stub.requests(u"resolve_sessions"_s).size(), 2);
+	QVERIFY(toastSpy.isEmpty());
+
+	// Switching / reconnecting to a backend that supports resolve_sessions clears unsupported state.
+	FakeBackend secondFake;
+	StubServer secondStub(secondFake);
+	secondStub.add(u"ses_new_host"_s, 10);
+	secondStub.addExtraResolved(u"ses_other"_s, u"ses_other"_s);
+	QVERIFY(f.workspace->switchBackend(secondFake.url().toString(), u"tok"_s, false));
+	QTRY_COMPARE(f.workspace->connectionState(), u"connected"_s);
+	QTRY_COMPARE(f.workspace->historyLoaded(), true);
+	f.workspace->requestSessionResolution(u"ses_other"_s);
+	QTRY_COMPARE(secondStub.requests(u"resolve_sessions"_s).size(), 1);
+	QTRY_VERIFY(f.workspace->knownSessions().value(u"ids"_s).toMap().value(u"ses_other"_s).toBool());
 }
 QTEST_MAIN(TestWorkspace)
 #include "tst_workspace.moc"

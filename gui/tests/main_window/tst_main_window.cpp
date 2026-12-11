@@ -82,6 +82,7 @@ public:
 
 	void setSession(const QString& id, const QJsonObject& info) { m_sessions.insert(id, info); }
 	void addHistory(const QString& id, const QJsonObject& info) { m_history.insert(id, info); }
+	void addArchivedHistory(const QString& id, const QJsonObject& info) { m_archivedSessions.insert(id, info); }
 	void broadcastSessions() { m_fake.send({{u"kind"_s, u"sessions"_s}, {u"sessions"_s, list()}}); }
 	void setMessages(const QString& id, const QJsonArray& messages) { m_messages.insert(id, messages); }
 	void setTodos(const QString& id, const QJsonArray& todos) { m_sessions[id][u"todos"_s] = todos; }
@@ -130,6 +131,10 @@ private:
 		if(op == u"attach"_s)
 		{
 			QJsonObject info = m_sessions.value(id);
+			if(info.isEmpty() && m_archivedSessions.contains(id))
+			{
+				info = m_archivedSessions.value(id);
+			}
 			info[u"attached"_s] = request.value(u"foreground"_s).toBool() ? 1 : 0;
 			m_sessions[id] = info;
 			QJsonObject snap{{u"info"_s, info},
@@ -595,6 +600,54 @@ private:
 		{
 			m_fake.respond(request, {{u"ran"_s, true}});
 		}
+		else if(op == u"resolve_sessions"_s)
+		{
+			QJsonObject resolved;
+			const QList<QJsonObject> all = m_sessions.values() + m_history.values() + m_archivedSessions.values();
+			for(const QJsonValue& val : request.value(u"queries"_s).toArray())
+			{
+				const QString query = val.toString().trimmed();
+				if(query.isEmpty())
+				{
+					continue;
+				}
+				if(m_sessions.contains(query) || m_history.contains(query) || m_archivedSessions.contains(query))
+				{
+					resolved.insert(query, query);
+					continue;
+				}
+				QStringList liveMatches;
+				QStringList persistedMatches;
+				for(const QJsonObject& info : all)
+				{
+					if(info.value(u"name"_s).toString().trimmed() == query)
+					{
+						const QString sid = info.value(u"id"_s).toString();
+						if(info.value(u"live"_s).toBool(false))
+						{
+							liveMatches.append(sid);
+						}
+						else
+						{
+							persistedMatches.append(sid);
+						}
+					}
+				}
+				if(liveMatches.size() == 1)
+				{
+					resolved.insert(query, liveMatches.first());
+				}
+				else if(liveMatches.isEmpty() && persistedMatches.size() == 1)
+				{
+					resolved.insert(query, persistedMatches.first());
+				}
+				else
+				{
+					resolved.insert(query, QJsonValue::Null);
+				}
+			}
+			m_fake.respond(request, {{u"resolved"_s, resolved}});
+		}
 		else
 		{
 			m_fake.respond(request, {});
@@ -604,6 +657,7 @@ private:
 	FakeBackend& m_fake;
 	QMap<QString, QJsonObject> m_sessions;
 	QMap<QString, QJsonObject> m_history;
+	QMap<QString, QJsonObject> m_archivedSessions;
 	QMap<QString, QJsonArray> m_messages;
 	QMap<QString, QJsonArray> m_fullMessages;
 	QMap<QString, int> m_pagedStartSeq;
@@ -6945,6 +6999,23 @@ void TestMainWindow::sessionMessagesFoldRenderRichContentAndJumpToSource()
 	f.stub.broadcastSessions();
 	QTRY_VERIFY(f.workspace->knownSessions().value(u"ids"_s).toMap().contains(u"ses_a"_s));
 	QTRY_COMPARE(f.workspace->knownSessions().value(u"names"_s).toMap().value(u"alpha"_s).toString(), u"ses_a"_s);
+	f.stub.addArchivedHistory(u"ses_old_hist"_s, sessionInfoJson(u"ses_old_hist"_s, {.name = u"old_worker"_s, .title = u"Old archived session"_s, .createdAt = 0, .live = false}));
+	QJsonArray oldHistMessages{
+		QJsonObject{{u"id"_s, u"m_old_target"_s},
+		            {u"role"_s, u"user"_s},
+		            {u"time"_s, 1},
+		            {u"source"_s, QJsonObject{{u"kind"_s, u"human"_s}}},
+		            {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Archived target prompt"_s}, {u"time"_s, 1}}}}},
+	};
+	for(int i = 1; i < 16; ++i)
+	{
+		oldHistMessages.append(QJsonObject{{u"id"_s, u"m_old_%1"_s.arg(i)},
+		                                   {u"role"_s, i % 2 == 0 ? u"user"_s : u"assistant"_s},
+		                                   {u"time"_s, 1 + i},
+		                                   {u"source"_s, QJsonObject{{u"kind"_s, u"human"_s}}},
+		                                   {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Archived filler %1\nSecond line"_s.arg(i)}, {u"time"_s, 1 + i}}}}});
+	}
+	f.stub.setMessages(u"ses_old_hist"_s, oldHistMessages);
 
 	const auto makeToolPart = [](const QString& callId, const QString& name, const QJsonObject& input, const QString& output, const QJsonObject& meta) {
 		return QJsonObject{{u"type"_s, u"tool"_s},
@@ -7030,6 +7101,11 @@ void TestMainWindow::sessionMessagesFoldRenderRichContentAndJumpToSource()
 		            {u"time"_s, 3},
 		            {u"source"_s, QJsonObject{{u"kind"_s, u"peer"_s}, {u"from_id"_s, u"ses_missing"_s}, {u"from_name"_s, u"ghost"_s}, {u"msg_id"_s, u"msg_gone"_s}}},
 		            {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, missingPeerText}, {u"time"_s, 3}}}}},
+		QJsonObject{{u"id"_s, u"u_peer_old"_s},
+		            {u"role"_s, u"user"_s},
+		            {u"time"_s, 4},
+		            {u"source"_s, QJsonObject{{u"kind"_s, u"peer"_s}, {u"from_id"_s, u"ses_old_hist"_s}, {u"from_name"_s, u"old_worker"_s}, {u"msg_id"_s, u"m_old_src"_s}}},
+		            {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"[Message from session \"old_worker\" (id ses_old_hist)]\n\nFrom archived session\n\n[Reply with send_message to \"ses_old_hist\" if a reply is needed.]"_s}, {u"time"_s, 4}}}}},
 	};
 	for(int i = 0; i < 8; ++i)
 	{
@@ -7058,6 +7134,10 @@ void TestMainWindow::sessionMessagesFoldRenderRichContentAndJumpToSource()
 			             QJsonObject{{u"to"_s, u"ses_missing"_s}, {u"message"_s, u"Nobody here"_s}},
 			             u"Delivered to \"ses_missing\" (ses_missing). Message id msg_x."_s,
 			             QJsonObject{{u"session_id"_s, u"ses_missing"_s}, {u"message_id"_s, u"msg_x"_s}}),
+			makeToolPart(u"c_send_old"_s, u"send_message"_s,
+			             QJsonObject{{u"to"_s, u"ses_old_hist"_s}, {u"message"_s, u"Ping old archived session"_s}},
+			             u"Delivered to \"old_worker\" (ses_old_hist). Message id m_old_target."_s,
+			             QJsonObject{{u"session_id"_s, u"ses_old_hist"_s}, {u"message_id"_s, u"m_old_target"_s}}),
 		}}});
 	f.stub.setMessages(u"ses_b"_s, sesBMessages);
 	f.workspace->openSession(u"ses_b"_s);
@@ -7441,6 +7521,66 @@ void TestMainWindow::sessionMessagesFoldRenderRichContentAndJumpToSource()
 	QTRY_VERIFY([&] {
 		QQuickItem* rowItem = nullptr;
 		QMetaObject::invokeMethod(chatView, "itemAtIndex", Q_RETURN_ARG(QQuickItem*, rowItem), Q_ARG(int, oldSendRow));
+		if(rowItem == nullptr)
+		{
+			return false;
+		}
+		const qreal cy = chatView->property("contentY").toReal();
+		return rowItem->y() + rowItem->height() >= cy && rowItem->y() <= cy + chatView->height();
+	}());
+	// 4. Old session outside top-200 history cache is resolved on demand via resolve_sessions, while ses_missing remains non-clickable.
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_b"_s);
+	QTRY_COMPARE(chatView->property("sessionId").toString(), u"ses_b"_s);
+	QQuickItem* oldPeerBlock = nullptr;
+	QQuickItem* sendOldBlock = nullptr;
+	QTRY_VERIFY([&] {
+		oldPeerBlock = findUserBlockBySender(u"peer"_s, u"ses_old_hist"_s);
+		sendOldBlock = findToolBlockByCallId(u"c_send_old"_s);
+		missingPeerBlock = findUserBlockBySender(u"peer"_s, u"ses_missing"_s);
+		return oldPeerBlock != nullptr && sendOldBlock != nullptr && missingPeerBlock != nullptr;
+	}());
+	QTRY_VERIFY(oldPeerBlock->property("hasSessionLink").toBool());
+	QVERIFY(!missingPeerBlock->property("hasSessionLink").toBool());
+	if(!sendOldBlock->property("open").toBool())
+	{
+		QVERIFY(QMetaObject::invokeMethod(sendOldBlock, "toggleExpanded"));
+	}
+	QTRY_VERIFY(sendOldBlock->property("open").toBool() && !sendOldBlock->property("folding").toBool());
+	QQuickItem* sendOldBody = findByTypePrefix(sendOldBlock, "SessionBody_QMLTYPE");
+	QQuickItem* sendOldLink = findByName(sendOldBlock, u"sessionToolTargetLink"_s);
+	QVERIFY(sendOldBody && sendOldLink);
+	QTRY_VERIFY(sendOldBody->property("hasTargetLink").toBool());
+	const auto hasResolveQuery = [&f](const QString& target) {
+		return std::ranges::any_of(f.fake.requests(), [&target](const QJsonObject& req) {
+			return req.value(u"op"_s).toString() == u"resolve_sessions"_s
+			       && req.value(u"queries"_s).toArray().contains(target);
+		});
+	};
+	QTRY_VERIFY(hasResolveQuery(u"ses_old_hist"_s));
+	QTRY_VERIFY(hasResolveQuery(u"ses_missing"_s));
+	QVERIFY(!missingPeerBlock->property("hasSessionLink").toBool());
+	const qsizetype resolveRequestsBeforeWait = std::ranges::count_if(f.fake.requests(), [](const QJsonObject& req) {
+		return req.value(u"op"_s).toString() == u"resolve_sessions"_s;
+	});
+	QTest::qWait(200);
+	const qsizetype resolveRequestsAfterWait = std::ranges::count_if(f.fake.requests(), [](const QJsonObject& req) {
+		return req.value(u"op"_s).toString() == u"resolve_sessions"_s;
+	});
+	QCOMPARE(resolveRequestsAfterWait, resolveRequestsBeforeWait);
+	clickInChat(sendOldLink, QPointF(sendOldLink->width() / 2.0, sendOldLink->height() / 2.0));
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_old_hist"_s);
+	QTRY_COMPARE(chatView->property("sessionId").toString(), u"ses_old_hist"_s);
+	QTRY_VERIFY(!chatView->property("following").toBool());
+	const int oldTargetRow = f.workspace->current()->firstRowForSeq(0);
+	QVERIFY(oldTargetRow >= 0);
+	QTRY_VERIFY([&] {
+		QQuickItem* rowItem = nullptr;
+		QMetaObject::invokeMethod(chatView, "itemAtIndex", Q_RETURN_ARG(QQuickItem*, rowItem), Q_ARG(int, oldTargetRow));
 		if(rowItem == nullptr)
 		{
 			return false;

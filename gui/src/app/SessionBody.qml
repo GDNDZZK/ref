@@ -20,6 +20,20 @@ ToolBodyBase {
 	readonly property int barWidth: 3
 	readonly property int barGap: 10
 
+	function ensureTargetLookup() {
+		if (rawTarget !== "" && !hasTargetLink && call && call.chat && typeof call.chat.requestSessionLookup === "function")
+			call.chat.requestSessionLookup(rawTarget)
+	}
+
+	Component.onCompleted: ensureTargetLookup()
+	onRawTargetChanged: ensureTargetLookup()
+	Connections {
+		target: body.call ? body.call.chat : null
+		function onKnownSessionsChanged() {
+			body.ensureTargetLookup()
+		}
+	}
+
 	Row {
 		id: targetRow
 		visible: body.who !== ""

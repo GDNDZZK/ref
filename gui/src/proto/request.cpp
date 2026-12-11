@@ -117,6 +117,13 @@ QJsonObject listHistory(const QString& cwd, int limit, const QString& creator, c
 	return json;
 }
 
+QJsonObject resolveSessions(const QStringList& queries)
+{
+	QJsonObject json = op(u"resolve_sessions"_s);
+	json.insert(u"queries"_s, QJsonArray::fromStringList(queries));
+	return json;
+}
+
 QJsonObject prompt(const QString& sessionId, const QString& text, const QList<ImageData>& images)
 {
 	QJsonArray imagesJson;

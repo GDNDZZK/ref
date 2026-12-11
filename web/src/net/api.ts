@@ -98,6 +98,10 @@ export class RefApi {
     return this.call({ op: 'list_sessions' }, 'sessions')
   }
 
+  async resolveSessions(queries: string[]): Promise<Record<string, string | null>> {
+    return this.call({ op: 'resolve_sessions', queries }, 'resolved')
+  }
+
   // Persisted and live sessions, newest first (paginated with optional total).
   async listHistoryPage(
     options: {

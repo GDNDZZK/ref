@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QList>
@@ -657,6 +658,11 @@ struct RestoreGroupMemberResult
 {
 	bool restored = false;
 	QList<StashGroup> groups{};
+};
+
+struct ResolveSessionsResult
+{
+	QHash<QString, std::optional<QString>> resolved;
 };
 
 } // namespace refgui::proto

@@ -46,6 +46,16 @@ QString maskSecretToken(const QString& token)
 	return u"••••"_s + token.right(4);
 }
 
+bool isUnknownOpFailure(const refgui::client::Failure& failure)
+{
+	if(failure.code == u"unknown_op"_s)
+	{
+		return true;
+	}
+	const QString lower = failure.message.toLower();
+	return lower.contains(u"unknown variant"_s) && lower.contains(u"resolve_sessions"_s);
+}
+
 } // namespace
 
 Workspace::Workspace(refgui::cli::LaunchOptions options, QString settingsPath, QObject* parent)
@@ -59,7 +69,15 @@ Workspace::Workspace(refgui::cli::LaunchOptions options, QString settingsPath, Q
 	, m_cliRemoteSource(std::holds_alternative<refgui::client::Backend::Mode::Remote>(m_options.source))
 	, m_cliMockSource(std::holds_alternative<refgui::client::Backend::Mode::Mock>(m_options.source))
 {
+	m_resolveBatchTimer.setSingleShot(true);
+	m_resolveBatchTimer.setInterval(0);
+	connect(&m_resolveBatchTimer, &QTimer::timeout, this, &Workspace::flushSessionResolution);
 	connect(&m_connection, &refgui::workspace::Connection::stateChanged, this, [this] {
+		if(!m_connection.isConnected())
+		{
+			const bool hadResolved = invalidateResolvedSessions();
+			rebuildKnownSessions(hadResolved);
+		}
 		emit connectionChanged();
 		emit backendChanged();
 		updateCommandContext();
@@ -68,17 +86,26 @@ Workspace::Workspace(refgui::cli::LaunchOptions options, QString settingsPath, Q
 	connect(&m_connection, &refgui::workspace::Connection::toastReceived, this, &Workspace::toastFrom);
 	connect(&m_connection, &refgui::workspace::Connection::configChangedReceived, this, &Workspace::onConfigChanged);
 	connect(&m_directory, &refgui::workspace::SessionDirectory::liveChanged, this, &Workspace::onLiveChanged);
-	connect(&m_directory, &refgui::workspace::SessionDirectory::liveChanged, this, &Workspace::knownSessionsChanged);
-	connect(&m_directory, &refgui::workspace::SessionDirectory::historyLoadedChanged, this, &Workspace::historyLoadedChanged);
-	connect(&m_directory, &refgui::workspace::SessionDirectory::historyLoadedChanged, this, &Workspace::knownSessionsChanged);
-	connect(&m_directory, &refgui::workspace::SessionDirectory::sessionUpdated, this, &Workspace::knownSessionsChanged);
+	connect(&m_directory, &refgui::workspace::SessionDirectory::historyLoadedChanged, this, [this] {
+		emit historyLoadedChanged();
+		rebuildKnownSessions(m_directory.historyLoaded());
+	});
 	connect(&m_directory, &refgui::workspace::SessionDirectory::historyUpdated, this, [this] {
 		updateHistoryCreatorLabel();
-		emit knownSessionsChanged();
+		if(!m_directory.isUpdatingLive())
+		{
+			syncKnownSessionsFromDirectory();
+		}
 		emit splitCreatorsChanged();
 		if(m_splitFilter != u"all"_s && m_splitFilter != u"user"_s)
 		{
 			emit splitFilterChanged();
+		}
+	});
+	connect(&m_directory, &refgui::workspace::SessionDirectory::historyInvalidated, this, [this] {
+		if(invalidateResolvedSessions())
+		{
+			rebuildKnownSessions(true);
 		}
 	});
 	connect(&m_directory, &refgui::workspace::SessionDirectory::failed, this, [this](const QString& reason) { toast(refgui::workspace::ToastLevel::Error, reason); });
@@ -151,6 +178,7 @@ Workspace::Workspace(refgui::cli::LaunchOptions options, QString settingsPath, Q
 	applyHistoryFilter(false);
 	registerCommands();
 	m_connection.start();
+	rebuildKnownSessions();
 }
 
 // Closing the connection fails every request that is out and so resumes the coroutines waiting for them
@@ -160,6 +188,7 @@ Workspace::Workspace(refgui::cli::LaunchOptions options, QString settingsPath, Q
 // and goes before the children do, so they are deleted here.
 Workspace::~Workspace()
 {
+	invalidateResolvedSessions();
 	m_connection.shutdown();
 	qDeleteAll(findChildren<ChatSession*>(Qt::FindDirectChildrenOnly));
 }
@@ -188,6 +217,36 @@ QString Workspace::currentId() const
 }
 
 QVariantMap Workspace::knownSessions() const
+{
+	return m_knownSessions;
+}
+
+QHash<QString, QString> Workspace::collectLocalNames() const
+{
+	QHash<QString, QString> names;
+	for(const refgui::proto::SessionInfo& info : m_directory.allSessions())
+	{
+		if(!info.id.isEmpty())
+		{
+			names.insert(info.id, info.name.trimmed());
+		}
+	}
+	return names;
+}
+
+void Workspace::syncKnownSessionsFromDirectory()
+{
+	QHash<QString, QString> localNames = collectLocalNames();
+	bool hadResolved = false;
+	if(localNames != m_knownLocalNames)
+	{
+		m_knownLocalNames = std::move(localNames);
+		hadResolved = invalidateResolvedSessions();
+	}
+	rebuildKnownSessions(hadResolved);
+}
+
+void Workspace::rebuildKnownSessions(bool forceEmit)
 {
 	QVariantMap ids;
 	QHash<QString, int> liveCounts;
@@ -220,6 +279,7 @@ QVariantMap Workspace::knownSessions() const
 		}
 	}
 	QVariantMap names;
+	QSet<QString> ambiguousLiveNames;
 	for(const QString& name : std::as_const(allNames))
 	{
 		const int liveCount = liveCounts.value(name, 0);
@@ -227,15 +287,176 @@ QVariantMap Workspace::knownSessions() const
 		{
 			names.insert(name, liveIds.value(name));
 		}
-		else if(liveCount == 0 && persistedCounts.value(name, 0) == 1)
+		else if(liveCount > 1)
+		{
+			ambiguousLiveNames.insert(name);
+		}
+		else if(persistedCounts.value(name, 0) == 1)
 		{
 			names.insert(name, persistedIds.value(name));
 		}
 	}
-	return {
+	for(auto it = m_resolvedSessions.cbegin(); it != m_resolvedSessions.cend(); ++it)
+	{
+		if(!it.value().has_value() || it.value()->isEmpty())
+		{
+			continue;
+		}
+		const QString& query = it.key();
+		const QString& resolvedId = *it.value();
+		ids.insert(resolvedId, true);
+		if(query != resolvedId && !ambiguousLiveNames.contains(query) && !names.contains(query))
+		{
+			names.insert(query, resolvedId);
+		}
+	}
+	const QVariantMap next{
 		{u"ids"_s, ids},
 		{u"names"_s, names},
 	};
+	if(next != m_knownSessions || forceEmit)
+	{
+		m_knownSessions = next;
+		emit knownSessionsChanged();
+	}
+}
+
+void Workspace::requestSessionResolution(const QString& query)
+{
+	const QString trimmed = query.trimmed();
+	if(trimmed.isEmpty() || m_resolveUnsupported || !m_connection.isConnected() || !m_directory.historyLoaded())
+	{
+		return;
+	}
+	const QVariantMap ids = m_knownSessions.value(u"ids"_s).toMap();
+	const QVariantMap names = m_knownSessions.value(u"names"_s).toMap();
+	if(ids.value(trimmed).toBool() || !names.value(trimmed).toString().isEmpty())
+	{
+		return;
+	}
+	if(m_resolvedSessions.contains(trimmed) || m_resolvingSessions.contains(trimmed) || m_pendingResolveQueries.contains(trimmed))
+	{
+		return;
+	}
+	m_pendingResolveQueries.insert(trimmed);
+	if(!m_resolveBatchTimer.isActive())
+	{
+		m_resolveBatchTimer.start();
+	}
+}
+
+void Workspace::flushSessionResolution()
+{
+	if(m_resolveUnsupported || !m_connection.isConnected() || m_pendingResolveQueries.isEmpty())
+	{
+		return;
+	}
+	const QVariantMap ids = m_knownSessions.value(u"ids"_s).toMap();
+	const QVariantMap names = m_knownSessions.value(u"names"_s).toMap();
+	const auto alreadyKnown = [&ids, &names, this](const QString& query) {
+		return ids.value(query).toBool()
+		       || !names.value(query).toString().isEmpty()
+		       || m_resolvedSessions.contains(query)
+		       || m_resolvingSessions.contains(query);
+	};
+	constexpr int MaxBatchSize = 100;
+	QStringList batch;
+	batch.reserve(std::min<qsizetype>(MaxBatchSize, m_pendingResolveQueries.size()));
+	for(auto it = m_pendingResolveQueries.begin(); it != m_pendingResolveQueries.end() && batch.size() < MaxBatchSize;)
+	{
+		const QString query = *it;
+		it = m_pendingResolveQueries.erase(it);
+		if(alreadyKnown(query))
+		{
+			continue;
+		}
+		batch.append(query);
+		m_resolvingSessions.insert(query);
+	}
+	std::ranges::sort(batch);
+	if(!m_pendingResolveQueries.isEmpty() && !m_resolveBatchTimer.isActive())
+	{
+		m_resolveBatchTimer.start();
+	}
+	if(!batch.isEmpty())
+	{
+		runResolveSessions(std::move(batch), m_resolveGeneration);
+	}
+}
+
+QCoro::Task<> Workspace::runResolveSessions(QStringList batch, int generation)
+{
+	const QPointer<Workspace> self(this);
+	const Result<refgui::proto::ResolveSessionsResult> result = co_await m_connection.backend().client().resolveSessions(batch);
+	if(!self || generation != self->m_resolveGeneration)
+	{
+		co_return;
+	}
+	for(const QString& query : batch)
+	{
+		self->m_resolvingSessions.remove(query);
+	}
+	if(!result)
+	{
+		if(isUnknownOpFailure(result.error()))
+		{
+			self->m_resolveUnsupported = true;
+			self->m_pendingResolveQueries.clear();
+			self->m_resolveBatchTimer.stop();
+		}
+		co_return;
+	}
+	bool changed = false;
+	bool hasResolvedId = false;
+	for(auto it = result->resolved.cbegin(); it != result->resolved.cend(); ++it)
+	{
+		const QString query = it.key().trimmed();
+		if(query.isEmpty())
+		{
+			continue;
+		}
+		std::optional<QString> resolvedId;
+		if(it.value().has_value())
+		{
+			const QString trimmedId = it.value()->trimmed();
+			if(!trimmedId.isEmpty())
+			{
+				resolvedId = trimmedId;
+				hasResolvedId = true;
+			}
+		}
+		const auto existing = self->m_resolvedSessions.constFind(query);
+		if(existing == self->m_resolvedSessions.constEnd() || *existing != resolvedId)
+		{
+			self->m_resolvedSessions.insert(query, resolvedId);
+			changed = true;
+		}
+	}
+	for(const QString& query : batch)
+	{
+		if(!self->m_resolvedSessions.contains(query))
+		{
+			self->m_resolvedSessions.insert(query, std::nullopt);
+			changed = true;
+		}
+	}
+	if(hasResolvedId || changed)
+	{
+		self->rebuildKnownSessions();
+	}
+}
+
+bool Workspace::invalidateResolvedSessions()
+{
+	const bool hadEntries = !m_resolvedSessions.isEmpty()
+	                        || !m_resolvingSessions.isEmpty()
+	                        || !m_pendingResolveQueries.isEmpty();
+	++m_resolveGeneration;
+	m_resolvedSessions.clear();
+	m_resolvingSessions.clear();
+	m_pendingResolveQueries.clear();
+	m_resolveBatchTimer.stop();
+	return hadEntries;
 }
 
 QString Workspace::effectiveCwd() const
@@ -453,6 +674,9 @@ void Workspace::retranslate()
 
 void Workspace::onBackendConnected()
 {
+	m_resolveUnsupported = false;
+	const bool hadResolved = invalidateResolvedSessions();
+	rebuildKnownSessions(hadResolved || m_directory.historyLoaded());
 	emit backendChanged();
 	if(!m_started)
 	{
@@ -1215,6 +1439,7 @@ void Workspace::onLiveChanged()
 	}
 	const QHash<QString, QString> before = std::exchange(m_seenLive, now);
 	m_pinnedLive = std::move(nowPinned);
+	syncKnownSessionsFromDirectory();
 	for(auto it = before.cbegin(); it != before.cend(); ++it)
 	{
 		if(!now.contains(it.key()))

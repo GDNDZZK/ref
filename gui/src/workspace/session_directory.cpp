@@ -189,6 +189,7 @@ void SessionDirectory::forgetPersisted(const QString& sessionId)
 		m_history.removePagedSession(sessionId);
 	}
 	applyHistory();
+	emit historyInvalidated();
 }
 
 void SessionDirectory::reset()
@@ -309,7 +310,13 @@ QCoro::Task<SessionDirectory::Result<void>> SessionDirectory::close(QString sess
 
 QCoro::Task<SessionDirectory::Result<void>> SessionDirectory::remove(QString sessionId)
 {
-	return m_backend.client().deleteSession(std::move(sessionId));
+	const QPointer<SessionDirectory> self(this);
+	const Result<void> deleted = co_await m_backend.client().deleteSession(std::move(sessionId));
+	if(self && deleted)
+	{
+		emit historyInvalidated();
+	}
+	co_return deleted;
 }
 
 QCoro::Task<SessionDirectory::Result<proto::SessionInfo>> SessionDirectory::create(QString cwd, std::optional<QString> agent, std::optional<proto::ModelRef> model)
@@ -543,7 +550,10 @@ void SessionDirectory::setLive(QList<proto::SessionInfo> sessions)
 		info.live = true;
 	}
 	m_liveSessions = sessions;
-	applyHistory();
+	{
+		const QScopedValueRollback liveGuard(m_inLiveUpdate, true);
+		applyHistory();
+	}
 	m_live.setSessions(sessions);
 	emit liveChanged();
 }
@@ -634,6 +644,7 @@ void SessionDirectory::onFrame(const proto::ServerFrame& frame)
 	}
 	if(std::holds_alternative<proto::HistoryChangedFrame>(frame))
 	{
+		emit historyInvalidated();
 		refreshHistory(true);
 	}
 }

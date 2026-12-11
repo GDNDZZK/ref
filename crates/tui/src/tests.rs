@@ -1599,6 +1599,9 @@ fn model_filter_shows_provider() {
 // Tool box alignment, undo button, closing sessions, animation, title, exit, todos
 // ---------------------------------------------------------------------------
 
+static EMPTY_RESOLVED: std::sync::LazyLock<std::collections::HashMap<String, Option<String>>> =
+    std::sync::LazyLock::new(std::collections::HashMap::new);
+
 fn ctx<'a>(details: bool) -> crate::ui::message::Ctx<'a> {
     crate::ui::message::Ctx {
         agents: &[],
@@ -1606,6 +1609,7 @@ fn ctx<'a>(details: bool) -> crate::ui::message::Ctx<'a> {
         session_id: TEST_SESSION,
         live: &[],
         history: &[],
+        resolved_sessions: &EMPTY_RESOLVED,
         toggled: None,
         show_all: None,
         details,
@@ -10584,6 +10588,7 @@ fn peer_and_spawn_collapse_by_default_click_name_opens_session_and_toggle_render
         session_id: TEST_SESSION,
         live: &[],
         history: &[],
+        resolved_sessions: &EMPTY_RESOLVED,
         toggled: None,
         show_all: None,
         details: false,
@@ -10641,6 +10646,7 @@ fn session_source_header_narrow_truncation_clamps_or_drops_open_session_zone() {
         session_id: TEST_SESSION,
         live: &live,
         history: &[],
+        resolved_sessions: &EMPTY_RESOLVED,
         toggled: None,
         show_all: None,
         details: false,
@@ -10939,6 +10945,7 @@ fn cross_session_tools_render_rich_text_alignment_and_target_resolution() {
         session_id: TEST_SESSION,
         live: &live,
         history: &history,
+        resolved_sessions: &EMPTY_RESOLVED,
         toggled: None,
         show_all: None,
         details: true,
@@ -11750,6 +11757,7 @@ fn failed_create_session_does_not_fallback_to_existing_session_by_name() {
         session_id: TEST_SESSION,
         live: &live,
         history: &[],
+        resolved_sessions: &EMPTY_RESOLVED,
         toggled: None,
         show_all: None,
         details: true,
@@ -11802,4 +11810,486 @@ fn failed_create_session_does_not_fallback_to_existing_session_by_name() {
             .iter()
             .any(|sp| sp.style.add_modifier.contains(Modifier::UNDERLINED))
     );
+}
+
+#[test]
+fn resolve_sessions_beyond_history_limit_makes_links_clickable_and_caches_null() {
+    use crate::app::Pending;
+    use crate::ui::{Hit, JumpTarget};
+    use crossterm::event::{MouseButton, MouseEventKind};
+    use ratatui::style::Modifier;
+
+    let (mut app, mut rx) = test_app_with_requests(false);
+    app.details = true;
+    let _ = drain_requests(&mut rx);
+
+    let peer_msg = msg(
+        "p_old",
+        Role::User,
+        MessageSource::Peer {
+            from_id: "ses_very_old".into(),
+            from_name: "ancient-peer".into(),
+            msg_id: "pm_old".into(),
+        },
+        ts(14, 0, 0),
+        "[Message from session \"ancient-peer\" (id ses_very_old)]\nHello from afar",
+    );
+    let send_found = tool(
+        "c_send_old",
+        "send_message",
+        "Ping ancient worker",
+        json!({"to": "ancient-worker", "message": "ping"}),
+        ToolState::Done,
+        Some("Delivered to \"ancient-worker\" (ses_very_old). Message id msg_old1."),
+        ts(14, 1, 0),
+        Some(ts(14, 1, 1)),
+    );
+    let send_missing = tool(
+        "c_send_missing",
+        "send_message",
+        "Ping deleted worker",
+        json!({"to": "deleted-worker", "message": "gone"}),
+        ToolState::Done,
+        Some("Delivered to \"deleted-worker\" (ses_missing_old). Message id msg_missing1."),
+        ts(14, 1, 2),
+        Some(ts(14, 1, 3)),
+    );
+    let assistant_msg = Message {
+        id: "a_old_tools".into(),
+        role: Role::Assistant,
+        time: ts(14, 1, 0),
+        time_end: Some(ts(14, 1, 3)),
+        source: MessageSource::Human,
+        parts: vec![send_found, send_missing],
+        model: None,
+        agent: None,
+        usage: None,
+        error: None,
+    };
+
+    app.switch_to_session("ses_chat");
+    let _ = drain_requests(&mut rx);
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::Attach { sid, .. } if sid == "ses_chat"),
+        json!({
+            "snapshot": {
+                "info": bg_session("ses_chat", "chat", SessionStatus::Idle, 2),
+                "messages": [peer_msg, assistant_msg],
+                "more_before": false,
+                "total_messages": 2,
+                "start_seq": 0,
+                "layout_metas": [],
+                "pending_permissions": [],
+                "pending_questions": [],
+                "queued": []
+            }
+        }),
+    );
+    let reqs = drain_requests(&mut rx);
+    assert!(
+        reqs.iter()
+            .any(|f| matches!(f.req, Request::ListHistory { .. })),
+        "expected ListHistory first after Attach, got: {reqs:?}"
+    );
+    assert!(
+        !reqs
+            .iter()
+            .any(|f| matches!(f.req, Request::ResolveSessions { .. })),
+        "expected no ResolveSessions before HistoryBg returns, got: {reqs:?}"
+    );
+
+    // Simulate HistoryBg returning recent sessions that do NOT include the >200-old sessions.
+    let mut recent_hist = bg_session("ses_recent_1", "recent-1", SessionStatus::Idle, 0);
+    recent_hist.live = false;
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::HistoryBg),
+        json!({ "sessions": [recent_hist] }),
+    );
+    let reqs = drain_requests(&mut rx);
+    let resolve_reqs: Vec<&Vec<String>> = reqs
+        .iter()
+        .filter_map(|f| match &f.req {
+            Request::ResolveSessions { queries } => Some(queries),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        resolve_reqs.len(),
+        1,
+        "expected 1 batch ResolveSessions, got: {reqs:?}"
+    );
+    assert_eq!(
+        resolve_reqs[0],
+        &vec!["ses_very_old".to_string(), "ses_missing_old".to_string()]
+    );
+
+    // Before ResolveSessions responds, neither link is underlined or clickable.
+    let (term, s) = render(&mut app, 100, 40);
+    let peer_y = s
+        .lines()
+        .position(|l| l.contains("▸ ↘ message from \"ancient-peer\""))
+        .unwrap() as u16;
+    let peer_x = find_text_col(&s, peer_y, "\"ancient-peer\"").unwrap() + 1;
+    assert!(
+        !term.backend().buffer()[(peer_x, peer_y)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    );
+    assert!(!matches!(
+        app.views["ses_chat"].chat.hit_at(peer_x, peer_y),
+        Some(Hit::OpenSession { .. })
+    ));
+
+    // Respond with ses_very_old resolved and ses_missing_old -> null.
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::ResolveSessions { .. }),
+        json!({
+            "resolved": {
+                "ses_very_old": "ses_very_old",
+                "ses_missing_old": null
+            }
+        }),
+    );
+    assert!(drain_requests(&mut rx).is_empty());
+
+    let (term, s) = render(&mut app, 100, 40);
+    let peer_y = s
+        .lines()
+        .position(|l| l.contains("▸ ↘ message from \"ancient-peer\""))
+        .unwrap() as u16;
+    let peer_x = find_text_col(&s, peer_y, "\"ancient-peer\"").unwrap() + 1;
+    assert!(
+        term.backend().buffer()[(peer_x, peer_y)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    );
+    assert!(matches!(
+        app.views["ses_chat"].chat.hit_at(peer_x, peer_y),
+        Some(Hit::OpenSession { session_id, .. }) if session_id == "ses_very_old"
+    ));
+
+    let found_y = s
+        .lines()
+        .position(|l| l.contains("│ → ancient-worker"))
+        .unwrap() as u16;
+    let found_x =
+        find_text_col(&s, found_y, "→ ancient-worker").unwrap() + text::width("→ ") as u16;
+    assert!(
+        term.backend().buffer()[(found_x, found_y)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    );
+    assert!(matches!(
+        app.views["ses_chat"].chat.hit_at(found_x, found_y),
+        Some(Hit::OpenSession { session_id, target })
+            if session_id == "ses_very_old"
+                && target == Some(JumpTarget::MessageId("msg_old1".into()))
+    ));
+
+    let miss_y = s
+        .lines()
+        .position(|l| l.contains("│ → deleted-worker"))
+        .unwrap() as u16;
+    let miss_x = find_text_col(&s, miss_y, "→ deleted-worker").unwrap() + text::width("→ ") as u16;
+    assert!(
+        !term.backend().buffer()[(miss_x, miss_y)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    );
+    assert_eq!(app.views["ses_chat"].chat.hit_at(miss_x, miss_y), None);
+
+    // Clicking the resolved old link attaches to `ses_very_old`, and does not re-query null entries.
+    crate::input::handle(
+        &mut app,
+        mouse(MouseEventKind::Down(MouseButton::Left), found_x, found_y),
+    );
+    crate::input::handle(
+        &mut app,
+        mouse(MouseEventKind::Up(MouseButton::Left), found_x, found_y),
+    );
+    assert_eq!(app.current.as_deref(), Some("ses_very_old"));
+    let click_reqs = drain_requests(&mut rx);
+    assert!(click_reqs.iter().any(|f| matches!(
+        &f.req,
+        Request::Attach { session_id, foreground: true, .. } if session_id == "ses_very_old"
+    )));
+    assert!(
+        !click_reqs
+            .iter()
+            .any(|f| matches!(f.req, Request::ResolveSessions { .. })),
+        "null entry must remain cached without duplicate ResolveSessions"
+    );
+}
+
+#[test]
+fn history_changed_invalidates_resolved_sessions_and_clears_deleted_session_link() {
+    use crate::app::Pending;
+    use crate::ui::Hit;
+    use ratatui::style::Modifier;
+
+    let (mut app, mut rx) = test_app_with_requests(false);
+    app.details = true;
+    let _ = drain_requests(&mut rx);
+
+    let peer_msg = msg(
+        "p_old",
+        Role::User,
+        MessageSource::Peer {
+            from_id: "ses_very_old".into(),
+            from_name: "ancient-peer".into(),
+            msg_id: "pm_old".into(),
+        },
+        ts(14, 0, 0),
+        "[Message from session \"ancient-peer\" (id ses_very_old)]\nHi",
+    );
+    let send_part = tool(
+        "c_send_old",
+        "send_message",
+        "Ping ancient worker",
+        json!({"to": "ancient-worker", "message": "ping"}),
+        ToolState::Done,
+        Some("Delivered to \"ancient-worker\" (ses_very_old). Message id msg_old1."),
+        ts(14, 1, 0),
+        Some(ts(14, 1, 1)),
+    );
+    let assistant_msg = Message {
+        id: "a_old".into(),
+        role: Role::Assistant,
+        time: ts(14, 1, 0),
+        time_end: Some(ts(14, 1, 1)),
+        source: MessageSource::Human,
+        parts: vec![send_part],
+        model: None,
+        agent: None,
+        usage: None,
+        error: None,
+    };
+    let info = app.views[TEST_SESSION].info.clone();
+    app.views
+        .get_mut(TEST_SESSION)
+        .unwrap()
+        .load_snapshot(SessionSnapshot {
+            info,
+            more_before: false,
+            total_messages: 2,
+            start_seq: 0,
+            layout_metas: vec![],
+            last_compaction_seq: None,
+            pending_permissions: vec![],
+            pending_questions: vec![],
+            queued: vec![],
+        });
+    app.req(
+        Request::ListHistory {
+            cwd: None,
+            limit: None,
+            offset: None,
+            exclude_live: None,
+            creator: None,
+            query: None,
+        },
+        Pending::HistoryBg,
+    );
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::HistoryBg),
+        json!({ "sessions": [] }),
+    );
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::ResolveSessions { .. }),
+        json!({ "resolved": { "ses_very_old": "ses_very_old" } }),
+    );
+    let _ = drain_requests(&mut rx);
+
+    // Initially clickable via resolved_sessions.
+    let (term, s) = render(&mut app, 100, 40);
+    let peer_y = s
+        .lines()
+        .position(|l| l.contains("▸ ↘ message from \"ancient-peer\""))
+        .unwrap() as u16;
+    let peer_x = find_text_col(&s, peer_y, "\"ancient-peer\"").unwrap() + 1;
+    assert!(
+        term.backend().buffer()[(peer_x, peer_y)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    );
+    assert!(matches!(
+        app.views[TEST_SESSION].chat.hit_at(peer_x, peer_y),
+        Some(Hit::OpenSession { session_id, .. }) if session_id == "ses_very_old"
+    ));
+
+    // HistoryChanged invalidates resolved_sessions and re-issues ResolveSessions.
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::HistoryChanged));
+    let reqs = drain_requests(&mut rx);
+    assert!(
+        reqs.iter()
+            .any(|f| matches!(f.req, Request::ListHistory { .. }))
+    );
+    assert!(reqs.iter().any(|f| matches!(
+        &f.req,
+        Request::ResolveSessions { queries } if queries.iter().any(|q| q == "ses_very_old")
+    )));
+
+    // HistoryBg returns empty (no duplicate ResolveSessions while inflight), then ResolveSessions returns null.
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::HistoryBg),
+        json!({ "sessions": [] }),
+    );
+    assert!(drain_requests(&mut rx).is_empty());
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::ResolveSessions { .. }),
+        json!({ "resolved": { "ses_very_old": null } }),
+    );
+
+    let (term, s) = render(&mut app, 100, 40);
+    let peer_y = s
+        .lines()
+        .position(|l| l.contains("▸ ↘ message from \"ancient-peer\""))
+        .unwrap() as u16;
+    let peer_x = find_text_col(&s, peer_y, "\"ancient-peer\"").unwrap() + 1;
+    assert!(
+        !term.backend().buffer()[(peer_x, peer_y)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    );
+    assert!(!matches!(
+        app.views[TEST_SESSION].chat.hit_at(peer_x, peer_y),
+        Some(Hit::OpenSession { .. })
+    ));
+    let tool_y = s
+        .lines()
+        .position(|l| l.contains("│ → ancient-worker"))
+        .unwrap() as u16;
+    let tool_x = find_text_col(&s, tool_y, "→ ancient-worker").unwrap() + text::width("→ ") as u16;
+    assert!(
+        !term.backend().buffer()[(tool_x, tool_y)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    );
+    assert_eq!(app.views[TEST_SESSION].chat.hit_at(tool_x, tool_y), None);
+}
+
+#[test]
+fn resolve_sessions_error_degrades_silently_without_toast_or_retry_loop() {
+    use crate::app::Pending;
+    use crate::ui::Hit;
+    use ratatui::style::Modifier;
+
+    let (mut app, mut rx) = test_app_with_requests(false);
+    let _ = drain_requests(&mut rx);
+
+    let peer_msg = msg(
+        "p_old",
+        Role::User,
+        MessageSource::Peer {
+            from_id: "ses_very_old".into(),
+            from_name: "ancient-peer".into(),
+            msg_id: "pm_old".into(),
+        },
+        ts(14, 0, 0),
+        "[Message from session \"ancient-peer\" (id ses_very_old)]\nHi",
+    );
+    app.switch_to_session("ses_chat");
+    let _ = drain_requests(&mut rx);
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::Attach { sid, .. } if sid == "ses_chat"),
+        json!({
+            "snapshot": {
+                "info": bg_session("ses_chat", "chat", SessionStatus::Idle, 1),
+                "messages": [peer_msg.clone()],
+                "more_before": false,
+                "total_messages": 1,
+                "start_seq": 0,
+                "layout_metas": [],
+                "pending_permissions": [],
+                "pending_questions": [],
+                "queued": []
+            }
+        }),
+    );
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::HistoryBg),
+        json!({ "sessions": [] }),
+    );
+    let reqs = drain_requests(&mut rx);
+    assert!(
+        reqs.iter()
+            .any(|f| matches!(f.req, Request::ResolveSessions { .. }))
+    );
+
+    fail_pending(
+        &mut app,
+        |p| matches!(p, Pending::ResolveSessions { .. }),
+        "Invalid request: unknown variant `resolve_sessions`, expected one of ...",
+    );
+    assert!(
+        app.toasts.items.is_empty(),
+        "must not show toast on ResolveSessions error"
+    );
+
+    let (term, s) = render(&mut app, 100, 30);
+    let peer_y = s
+        .lines()
+        .position(|l| l.contains("▸ ↘ message from \"ancient-peer\""))
+        .unwrap() as u16;
+    let peer_x = find_text_col(&s, peer_y, "\"ancient-peer\"").unwrap() + 1;
+    assert!(
+        !term.backend().buffer()[(peer_x, peer_y)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    );
+    assert!(!matches!(
+        app.views["ses_chat"].chat.hit_at(peer_x, peer_y),
+        Some(Hit::OpenSession { .. })
+    ));
+
+    // Subsequent attach, HistoryChanged, and live-session updates do not retry ResolveSessions.
+    app.switch_to_session("ses_chat_2");
+    let _ = drain_requests(&mut rx);
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::Attach { sid, .. } if sid == "ses_chat_2"),
+        json!({
+            "snapshot": {
+                "info": bg_session("ses_chat_2", "chat-2", SessionStatus::Idle, 1),
+                "messages": [peer_msg],
+                "more_before": false,
+                "total_messages": 1,
+                "start_seq": 0,
+                "layout_metas": [],
+                "pending_permissions": [],
+                "pending_questions": [],
+                "queued": []
+            }
+        }),
+    );
+    assert!(drain_requests(&mut rx).is_empty());
+
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::HistoryChanged));
+    let hc_reqs = drain_requests(&mut rx);
+    assert!(
+        !hc_reqs
+            .iter()
+            .any(|f| matches!(f.req, Request::ResolveSessions { .. }))
+    );
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::HistoryBg),
+        json!({ "sessions": [] }),
+    );
+    assert!(drain_requests(&mut rx).is_empty());
+
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Sessions {
+        sessions: vec![bg_session("ses_live_1", "live-1", SessionStatus::Idle, 0)],
+    }));
+    assert!(drain_requests(&mut rx).is_empty());
+    assert!(app.toasts.items.is_empty());
 }

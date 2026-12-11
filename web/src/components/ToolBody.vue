@@ -2,7 +2,7 @@
 // The expanded part of a tool card, laid out by tool: a diff for edits, the command and its exit
 // status for bash, numbered lines for read and grep, paths for find, and so on. Anything else
 // shows its input and output as they are.
-import { computed } from 'vue'
+import { computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { ToolBlock } from '../model/blocks.ts'
 import {
@@ -100,6 +100,21 @@ const resolvedPeerId = computed(() => {
   if (info.sessionId) return workspace.hasSession(info.sessionId) ? info.sessionId : undefined
   return workspace.resolveSessionId(info.sessionQuery)
 })
+const rawPeerTarget = computed(() => target.value?.sessionId || target.value?.sessionQuery)
+watch(
+  [rawPeerTarget, () => workspace.historyLoaded, () => workspace.resolvedSessions],
+  ([peerTarget]) => {
+    const trimmed = peerTarget?.trim()
+    if (!trimmed) return
+    const info = target.value
+    if (info?.sessionId) {
+      if (!workspace.hasSession(trimmed)) workspace.ensureSessionResolved(trimmed)
+      return
+    }
+    if (!workspace.resolveSessionId(trimmed)) workspace.ensureSessionResolved(trimmed)
+  },
+  { immediate: true },
+)
 function openPeer(): void {
   const id = resolvedPeerId.value
   const info = target.value

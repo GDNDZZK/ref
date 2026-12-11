@@ -43,6 +43,7 @@ export interface HistoryFilterOptions {
 const HISTORY_LIMIT = 200
 export const HISTORY_PAGE_SIZE = 50
 const ERROR_TOAST_MAX_CHARS = 200
+const RESOLVE_BATCH_LIMIT = 100
 
 // Live sessions pinned first, then in custom order, then by creation time and id.
 export function sortLive(sessions: readonly SessionInfo[], order: readonly string[] = []): SessionInfo[] {
@@ -130,6 +131,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   let groupsSerial = 0
   let skipConfigWatch: { cwd: string | undefined } | undefined
   let syncingSlotsToSidebarHistory = false
+  const resolvedSessions = ref<Record<string, string | null>>({})
+  const readonlyResolvedSessions = computed(
+    (): Readonly<Record<string, string | null>> => resolvedSessions.value,
+  )
+  const resolvingQueries = new Set<string>()
+  const queuedResolveQueries = new Set<string>()
+  let resolveFlushScheduled = false
+  let resolveGeneration = 0
+  let resolveUnsupported = false
 
   function syncSidebarHistoryFromSlots(): void {
     syncingSlotsToSidebarHistory = true
@@ -235,6 +245,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       void connection.loadConfig(nextCwd, { silentWarnings: true }).catch(notices.pushError)
     }
   })
+  watch(
+    () => connection.state,
+    (next, prev) => {
+      if (prev === 'open' && next !== 'open') invalidateResolvedSessions()
+    },
+    { flush: 'sync' },
+  )
   // The session's object; made on first use, without any request.
   function chat(id: string): ChatSession {
     const existing = chats.get(id)
@@ -258,25 +275,163 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return chats.get(id)?.info ?? live.value.find((session) => session.id === id)
   }
 
+  function isUnsupportedResolveError(error: unknown): boolean {
+    if (
+      typeof error === 'object' &&
+      error !== null &&
+      'code' in error &&
+      (error as { code?: unknown }).code === 'unknown_op'
+    ) {
+      return true
+    }
+    const message =
+      error instanceof Error
+        ? error.message
+        : typeof error === 'object' &&
+            error !== null &&
+            'message' in error &&
+            typeof (error as { message?: unknown }).message === 'string'
+          ? (error as { message: string }).message
+          : String(error)
+    const lower = message.toLowerCase()
+    return lower.includes('unknown variant') && lower.includes('resolve_sessions')
+  }
+
+  function liveIdentityChanged(prev: readonly SessionInfo[], next: readonly SessionInfo[]): boolean {
+    if (prev.length !== next.length) return true
+    const prevNames = new Map<string, string>()
+    for (const session of prev) prevNames.set(session.id, session.name)
+    if (prevNames.size !== next.length) return true
+    for (const session of next) {
+      if (!prevNames.has(session.id)) return true
+      if (prevNames.get(session.id) !== session.name) return true
+    }
+    return false
+  }
+
+  function invalidateResolvedSessions(): void {
+    const hadInflightOrQueued = resolvingQueries.size > 0 || queuedResolveQueries.size > 0
+    resolveGeneration++
+    resolvingQueries.clear()
+    queuedResolveQueries.clear()
+    if (Object.keys(resolvedSessions.value).length > 0 || hadInflightOrQueued) {
+      resolvedSessions.value = {}
+    }
+  }
+
+  function isLocallyResolvedOrAmbiguous(query: string): boolean {
+    if (live.value.some((session) => session.id === query || session.name === query)) return true
+    return history.value.some((session) => session.id === query || session.name === query)
+  }
+
+  async function resolveBatch(
+    batch: readonly string[],
+    generation: number,
+    resolveFn: (queries: string[]) => Promise<Record<string, string | null>>,
+  ): Promise<void> {
+    try {
+      const result = await resolveFn([...batch])
+      if (generation !== resolveGeneration) return
+      const next: Record<string, string | null> = { ...resolvedSessions.value }
+      for (const query of batch) {
+        const value = result && Object.hasOwn(result, query) ? result[query] : null
+        const normalized = typeof value === 'string' && value.length > 0 ? value : null
+        Object.defineProperty(next, query, {
+          value: normalized,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        })
+      }
+      resolvedSessions.value = next
+    } catch (error) {
+      if (generation === resolveGeneration && isUnsupportedResolveError(error)) {
+        resolveUnsupported = true
+      }
+    } finally {
+      if (generation === resolveGeneration) {
+        for (const query of batch) resolvingQueries.delete(query)
+      }
+    }
+  }
+
+  async function flushResolveQueue(): Promise<void> {
+    resolveFlushScheduled = false
+    if (queuedResolveQueries.size === 0) return
+    if (resolveUnsupported || connection.state !== 'open' || !historyLoaded.value) {
+      queuedResolveQueries.clear()
+      return
+    }
+    let resolveFn: ((queries: string[]) => Promise<Record<string, string | null>>) | undefined
+    try {
+      const api = connection.getApi() as {
+        resolveSessions?: (queries: string[]) => Promise<Record<string, string | null>>
+      }
+      if (typeof api.resolveSessions === 'function') {
+        resolveFn = api.resolveSessions.bind(api)
+      }
+    } catch {
+      queuedResolveQueries.clear()
+      return
+    }
+    if (!resolveFn) {
+      queuedResolveQueries.clear()
+      return
+    }
+    const queries = [...queuedResolveQueries]
+    queuedResolveQueries.clear()
+    const generation = resolveGeneration
+    const batches: string[][] = []
+    for (let i = 0; i < queries.length; i += RESOLVE_BATCH_LIMIT) {
+      batches.push(queries.slice(i, i + RESOLVE_BATCH_LIMIT))
+    }
+    for (const query of queries) resolvingQueries.add(query)
+    await Promise.all(batches.map((batch) => resolveBatch(batch, generation, resolveFn)))
+  }
+
+  function ensureSessionResolved(query: string | undefined): void {
+    const trimmed = query?.trim()
+    if (!trimmed) return
+    if (resolveUnsupported || connection.state !== 'open' || !historyLoaded.value) return
+    if (isLocallyResolvedOrAmbiguous(trimmed)) return
+    if (Object.hasOwn(resolvedSessions.value, trimmed)) return
+    if (resolvingQueries.has(trimmed) || queuedResolveQueries.has(trimmed)) return
+    queuedResolveQueries.add(trimmed)
+    if (!resolveFlushScheduled) {
+      resolveFlushScheduled = true
+      queueMicrotask(() => {
+        void flushResolveQueue()
+      })
+    }
+  }
+
   function resolveSessionId(idOrName: string | undefined): string | undefined {
     const query = idOrName?.trim()
     if (!query) return undefined
     if (live.value.some((session) => session.id === query)) return query
-    if (history.value.some((session) => session.id === query)) return query
     const liveMatches = live.value.filter((session) => session.name === query)
     if (liveMatches.length === 1) return liveMatches[0]!.id
     if (liveMatches.length > 1) return undefined
+    if (history.value.some((session) => session.id === query)) return query
     const historyMatches = history.value.filter((session) => session.name === query)
-    return historyMatches.length === 1 ? historyMatches[0]!.id : undefined
+    if (historyMatches.length === 1) return historyMatches[0]!.id
+    if (historyMatches.length > 1) return undefined
+    if (Object.hasOwn(resolvedSessions.value, query)) {
+      const resolved = resolvedSessions.value[query]
+      return typeof resolved === 'string' && resolved !== '' ? resolved : undefined
+    }
+    return undefined
   }
 
   function hasSession(id: string | undefined): boolean {
     const query = id?.trim()
     if (!query) return false
-    return (
-      live.value.some((session) => session.id === query) ||
-      history.value.some((session) => session.id === query)
-    )
+    if (live.value.some((session) => session.id === query)) return true
+    if (history.value.some((session) => session.id === query)) return true
+    if (Object.hasOwn(resolvedSessions.value, query)) {
+      return resolvedSessions.value[query] === query
+    }
+    return false
   }
 
   // Makes `id` the open session, attached in the foreground. The one shown before is detached.
@@ -497,6 +652,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   async function deleteHistory(id: string): Promise<void> {
     await connection.getApi().deleteSession(id)
     history.value = history.value.filter((session) => session.id !== id)
+    invalidateResolvedSessions()
     const prevSlots = sidebarHistorySlots.value
     const removedIndex = prevSlots.findIndex((session) => session?.id === id)
     if (removedIndex >= 0) {
@@ -894,8 +1050,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function setLive(sessions: readonly SessionInfo[]): void {
-    const prevLiveIds = new Set(live.value.map((session) => session.id))
-    const gone = live.value.some((old) => !sessions.some((session) => session.id === old.id))
+    const prevLive = live.value
+    const prevLiveIds = new Set(prevLive.map((session) => session.id))
+    const gone = prevLive.some((old) => !sessions.some((session) => session.id === old.id))
     const resumed = sessions.some(
       (session) =>
         !prevLiveIds.has(session.id) && sidebarHistorySlots.value.some((entry) => entry?.id === session.id),
@@ -910,6 +1067,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       })
     }
     live.value = sortLive(sessions, pruned)
+    if (liveIdentityChanged(prevLive, live.value)) invalidateResolvedSessions()
     for (const info of sessions) chats.get(info.id)?.setInfo(info)
     if (gone) void refreshAllHistory().catch(notices.pushError)
     else if (resumed) void refreshSidebarHistory().catch(notices.pushError)
@@ -973,7 +1131,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (frame.kind === 'sessions') setLive(frame.sessions)
     if (frame.kind === 'event') onSessionEvent(frame)
     if (frame.kind === 'groups_changed') groups.value = frame.groups
-    if (frame.kind === 'history_changed') void refreshAllHistory().catch(notices.pushError)
+    if (frame.kind === 'history_changed') {
+      invalidateResolvedSessions()
+      void refreshAllHistory().catch(notices.pushError)
+    }
   }
 
   function setSplitFilter(filter: SplitFilter): void {
@@ -1148,6 +1309,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     live.value = []
     history.value = []
     historyLoaded.value = false
+    resolveUnsupported = false
+    invalidateResolvedSessions()
     sidebarHistoryTotal.value = 0
     sidebarHistorySlots.value = []
     syncingSlotsToSidebarHistory = true
@@ -1166,6 +1329,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   // Called when the connection opens. The first time, opens the requested session if given.
   async function onConnected(isReconnect: boolean, start: Startup): Promise<void> {
+    resolveUnsupported = false
+    invalidateResolvedSessions()
     const api = connection.getApi()
     if (isReconnect) {
       await connection.loadConfig(effectiveCwd.value)
@@ -1231,6 +1396,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     openSession,
     resolveSessionId,
     hasSession,
+    resolvedSessions: readonlyResolvedSessions,
+    ensureSessionResolved,
     newSession,
     detachCurrent,
     closeSession,

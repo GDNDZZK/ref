@@ -63,6 +63,7 @@ ListView {
 	signal undoRequested(string messageId)
 	signal copyRequested(string messageId)
 	signal sessionRequested(string sessionId, var target)
+	signal sessionLookupRequested(string query)
 	signal loadOlderRequested()
 	signal loadNewerRequested()
 	signal imageClicked(var image) // a thumbnail, to be shown large
@@ -151,6 +152,13 @@ ListView {
 		if (names && Fields.has(names, key) && typeof names[key] === "string" && names[key] !== "")
 			return names[key]
 		return ""
+	}
+	function requestSessionLookup(rawQuery) {
+		if (typeof rawQuery !== "string")
+			return
+		const key = rawQuery.trim()
+		if (key !== "" && resolveSessionId(key) === "")
+			sessionLookupRequested(key)
 	}
 
 	function consumePendingJump() {

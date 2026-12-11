@@ -359,6 +359,28 @@ private slots:
 		QVERIFY(withoutCallId);
 		QVERIFY(!withoutCallId->ran);
 	}
+
+	void resolveSessionsSendsQueriesAndParsesResult()
+	{
+		FakeBackend backend;
+		backend.onRequest = [&](const QJsonObject& request) {
+			QCOMPARE(request.value(u"op"_s).toString(), u"resolve_sessions"_s);
+			QCOMPARE(request.value(u"queries"_s).toArray(), (QJsonArray{u"ses_a1b2c3d4"_s, u"worker"_s, u"ses_missing"_s}));
+			backend.respond(request, {{u"resolved"_s, QJsonObject{{u"ses_a1b2c3d4"_s, u"ses_a1b2c3d4"_s},
+			                                                      {u"ses_missing"_s, QJsonValue::Null},
+			                                                      {u"worker"_s, u"ses_a1b2c3d4"_s}}}});
+		};
+		ServerClient client;
+		QVERIFY(open(client, backend));
+
+		const auto result = await(client.resolveSessions({u"ses_a1b2c3d4"_s, u"worker"_s, u"ses_missing"_s})).value();
+		QVERIFY(result);
+		QCOMPARE(result->resolved.size(), 3);
+		QCOMPARE(result->resolved.value(u"ses_a1b2c3d4"_s), std::optional<QString>(u"ses_a1b2c3d4"_s));
+		QVERIFY(result->resolved.contains(u"ses_missing"_s));
+		QVERIFY(!result->resolved.value(u"ses_missing"_s).has_value());
+		QCOMPARE(result->resolved.value(u"worker"_s), std::optional<QString>(u"ses_a1b2c3d4"_s));
+	}
 };
 QTEST_GUILESS_MAIN(TestServerClient)
 #include "tst_server_client.moc"

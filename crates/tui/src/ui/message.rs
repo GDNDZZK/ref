@@ -1,6 +1,6 @@
 //! Renders one `Message` into rows (cached by the chat view).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -28,6 +28,8 @@ pub struct Ctx<'a> {
     pub live: &'a [SessionInfo],
     /// Known history sessions (gates clickable session links and name resolution).
     pub history: &'a [SessionInfo],
+    /// Cached cross-session resolutions (`query -> Some(session_id) | None`) for older history.
+    pub resolved_sessions: &'a HashMap<String, Option<String>>,
     /// Part indices whose expansion is toggled relative to the default.
     pub toggled: Option<&'a BTreeSet<usize>>,
     /// Part indices whose full output is shown.
@@ -1721,10 +1723,7 @@ impl<'a> ToolBlock<'a> {
     }
 
     fn input_rows(&self, t: &ToolCall<'_>, cx: &Ctx<'_>) -> Vec<Row> {
-        let raw_input_only = t.input.is_null()
-            || (t.input.as_object().is_some_and(|o| o.is_empty())
-                && !t.raw_input.trim().is_empty()
-                && t.raw_input.trim() != "{}");
+        let raw_input_only = is_raw_input_only(t.input, t.raw_input);
         if !raw_input_only && is_cross_session_tool(t.name) {
             return self.cross_session_input_rows(t, cx);
         }
@@ -1965,7 +1964,17 @@ pub(crate) fn styled_diff_lines(
 
 fn session_exists(cx: &Ctx<'_>, sid: &str) -> bool {
     !sid.is_empty()
-        && (cx.live.iter().any(|s| s.live && s.id == sid) || cx.history.iter().any(|s| s.id == sid))
+        && (cx.live.iter().any(|s| s.live && s.id == sid)
+            || cx.history.iter().any(|s| s.id == sid)
+            || cx
+                .resolved_sessions
+                .get(sid)
+                .and_then(|v| v.as_deref())
+                .is_some_and(|found| !found.is_empty() && found == sid)
+            || cx
+                .resolved_sessions
+                .values()
+                .any(|v| v.as_deref() == Some(sid)))
 }
 
 fn lookup_unique_session_id(cx: &Ctx<'_>, q: &str) -> Option<String> {
@@ -1982,17 +1991,37 @@ fn lookup_unique_session_id(cx: &Ctx<'_>, q: &str) -> Option<String> {
     {
         return Some(s.id.clone());
     }
-    let mut matched_id: Option<&str> = None;
-    for s in cx.live.iter().filter(|s| s.live).chain(cx.history.iter()) {
+    let mut live_match: Option<&str> = None;
+    for s in cx.live.iter().filter(|s| s.live) {
         if s.name == q {
-            match matched_id {
-                None => matched_id = Some(s.id.as_str()),
+            match live_match {
+                None => live_match = Some(s.id.as_str()),
                 Some(prev) if prev == s.id => {}
                 Some(_) => return None,
             }
         }
     }
-    matched_id.map(str::to_string)
+    if let Some(id) = live_match {
+        return Some(id.to_string());
+    }
+    let mut hist_match: Option<&str> = None;
+    for s in cx.history {
+        if s.name == q {
+            match hist_match {
+                None => hist_match = Some(s.id.as_str()),
+                Some(prev) if prev == s.id => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    if let Some(id) = hist_match {
+        return Some(id.to_string());
+    }
+    cx.resolved_sessions
+        .get(q)
+        .and_then(|v| v.as_deref())
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
 }
 
 fn session_name_by_id(cx: &Ctx<'_>, sid: &str) -> Option<String> {
@@ -2127,53 +2156,72 @@ fn extract_output_session(tool_name: &str, out: &str) -> (Option<String>, Option
     }
 }
 
-fn resolve_cross_session_target(t: &ToolCall<'_>, cx: &Ctx<'_>) -> CrossSessionTarget {
-    let (out_name, out_sid) = t
-        .output
-        .map(|o| extract_output_session(t.name, o))
-        .unwrap_or((None, None));
-    let meta_sid = meta_trimmed_str(t.meta, "session_id");
-    let meta_msg_id = meta_trimmed_str(t.meta, "message_id");
-    let out_msg_id = t.output.and_then(extract_output_message_id);
+fn is_raw_input_only(input: &Value, raw_input: &str) -> bool {
+    input.is_null()
+        || (input.as_object().is_some_and(|o| o.is_empty())
+            && !raw_input.trim().is_empty()
+            && raw_input.trim() != "{}")
+}
 
-    let (input_who, detail, body, jump_target) = match t.name {
+struct CrossSessionToolExtracted {
+    meta_sid: Option<String>,
+    out_sid: Option<String>,
+    input_who: Option<String>,
+    out_name: Option<String>,
+    detail: Option<String>,
+    body: Option<String>,
+    jump_target: Option<JumpTarget>,
+}
+
+fn extract_cross_session_tool(
+    name: &str,
+    input: &Value,
+    output: Option<&str>,
+    meta: Option<&Value>,
+) -> CrossSessionToolExtracted {
+    let (out_name, out_sid) = output
+        .map(|o| extract_output_session(name, o))
+        .unwrap_or((None, None));
+    let meta_sid = meta_trimmed_str(meta, "session_id");
+    let meta_msg_id = meta_trimmed_str(meta, "message_id");
+    let out_msg_id = output.and_then(extract_output_message_id);
+
+    let (input_who, detail, body, jump_target) = match name {
         "send_message" => {
-            let who = input_trimmed_str(t.input, "to");
-            let body = input_non_empty_raw(t.input, "message");
+            let who = input_trimmed_str(input, "to");
+            let body = input_non_empty_raw(input, "message");
             let msg_id = meta_msg_id.or(out_msg_id);
             (who, None, body, msg_id.map(JumpTarget::MessageId))
         }
         "create_session" => {
-            let who = input_trimmed_str(t.input, "name");
-            let agent = input_trimmed_str(t.input, "agent").map(|a| format!("({a})"));
-            let body = input_non_empty_raw(t.input, "prompt");
+            let who = input_trimmed_str(input, "name");
+            let agent = input_trimmed_str(input, "agent").map(|a| format!("({a})"));
+            let body = input_non_empty_raw(input, "prompt");
             let msg_id = meta_msg_id.or(out_msg_id);
             let jump = Some(msg_id.map_or(JumpTarget::Seq(0), JumpTarget::MessageId));
             (who, agent, body, jump)
         }
         "resume_session" => {
-            let who = input_trimmed_str(t.input, "session");
-            let body = input_non_empty_raw(t.input, "prompt");
+            let who = input_trimmed_str(input, "session");
+            let body = input_non_empty_raw(input, "prompt");
             let msg_id = meta_msg_id.or(out_msg_id);
             (who, None, body, msg_id.map(JumpTarget::MessageId))
         }
         "read_session" => {
-            let who = input_trimmed_str(t.input, "session");
-            let page = t
-                .input
+            let who = input_trimmed_str(input, "session");
+            let page = input
                 .get("page")
                 .and_then(Value::as_u64)
                 .map(|p| format!("page {p}"));
             (who, page, None, None)
         }
         "close_session" => {
-            let who = input_trimmed_str(t.input, "session");
+            let who = input_trimmed_str(input, "session");
             (who, None, None, None)
         }
         "message_status" => {
-            let input_msg_id = input_trimmed_str(t.input, "message_id");
-            let out_status_msg_id = t
-                .output
+            let input_msg_id = input_trimmed_str(input, "message_id");
+            let out_status_msg_id = output
                 .and_then(extract_message_status_output)
                 .and_then(|(_, mid)| mid);
             let msg_id = meta_msg_id.or(input_msg_id).or(out_status_msg_id);
@@ -2187,6 +2235,76 @@ fn resolve_cross_session_target(t: &ToolCall<'_>, cx: &Ctx<'_>) -> CrossSessionT
         _ => (None, None, None, None),
     };
 
+    CrossSessionToolExtracted {
+        meta_sid,
+        out_sid,
+        input_who,
+        out_name,
+        detail,
+        body,
+        jump_target,
+    }
+}
+
+pub(crate) fn message_session_queries(m: &Message) -> Vec<String> {
+    let mut queries = Vec::new();
+    let mut push_unique = |q: String| {
+        let trimmed = q.trim();
+        if !trimmed.is_empty() && !queries.iter().any(|x| x == trimmed) {
+            queries.push(trimmed.to_string());
+        }
+    };
+    match m.role {
+        Role::User => match &m.source {
+            MessageSource::Peer { from_id, .. } | MessageSource::Spawn { from_id, .. } => {
+                push_unique(from_id.clone());
+            }
+            _ => {}
+        },
+        Role::Assistant => {
+            for p in &m.parts {
+                let Part::Tool {
+                    name,
+                    input,
+                    raw_input,
+                    output,
+                    meta,
+                    ..
+                } = p
+                else {
+                    continue;
+                };
+                if is_raw_input_only(input, raw_input) || !is_cross_session_tool(name) {
+                    continue;
+                }
+                let extracted =
+                    extract_cross_session_tool(name, input, output.as_deref(), meta.as_ref());
+                if let Some(sid) = extracted.meta_sid.or(extracted.out_sid) {
+                    push_unique(sid);
+                } else if name != "create_session" {
+                    if let Some(who) = extracted.input_who {
+                        push_unique(who);
+                    }
+                    if let Some(out_name) = extracted.out_name {
+                        push_unique(out_name);
+                    }
+                }
+            }
+        }
+    }
+    queries
+}
+
+fn resolve_cross_session_target(t: &ToolCall<'_>, cx: &Ctx<'_>) -> CrossSessionTarget {
+    let CrossSessionToolExtracted {
+        meta_sid,
+        out_sid,
+        input_who,
+        out_name,
+        detail,
+        body,
+        jump_target,
+    } = extract_cross_session_tool(t.name, t.input, t.output, t.meta);
     let session_id = meta_sid.or(out_sid).or_else(|| {
         if t.name == "create_session" {
             return None;

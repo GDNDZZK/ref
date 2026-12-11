@@ -156,6 +156,10 @@ void checkResponseResult(const QString& name, const QJsonObject& result)
 	{
 		QVERIFY(parseRestoreGroupMemberResult(result));
 	}
+	else if(name == u"response_resolve_sessions")
+	{
+		QVERIFY(parseResolveSessionsResult(result));
+	}
 }
 } // namespace
 
@@ -327,6 +331,7 @@ private slots:
 		QCOMPARE(request::mergeGroups(u"grp_e5f6a7b8"_s, u"grp_a1b2c3d4"_s), withoutId(u"merge_groups"_s));
 		QCOMPARE(request::restoreGroup(u"grp_a1b2c3d4"_s), withoutId(u"restore_group"_s));
 		QCOMPARE(request::restoreGroupMember(u"grp_a1b2c3d4"_s, u"ses_a1b2c3d4"_s), withoutId(u"restore_group_member"_s));
+		QCOMPARE(request::resolveSessions({u"ses_a1b2c3d4"_s, u"worker"_s, u"ses_missing"_s}), withoutId(u"resolve_sessions"_s));
 	}
 	void configResult()
 	{
@@ -732,6 +737,24 @@ private slots:
 		withTotal.remove(u"total"_s);
 		const HistoryPage noTotal = parsedOrFail(parseHistoryResult(withTotal));
 		QCOMPARE(noTotal.total, count);
+	}
+
+	void resolveSessionsResultParsesIdsNullsAndRejectsInvalid()
+	{
+		const QJsonObject result = fixtureObject(u"server_frame"_s, u"response_resolve_sessions"_s).value(u"result"_s).toObject();
+		const ResolveSessionsResult parsed = parsedOrFail(parseResolveSessionsResult(result));
+		QCOMPARE(parsed.resolved.size(), 3);
+		QCOMPARE(parsed.resolved.value(u"ses_a1b2c3d4"_s), std::optional<QString>(u"ses_a1b2c3d4"_s));
+		QVERIFY(parsed.resolved.contains(u"ses_missing"_s));
+		QVERIFY(!parsed.resolved.value(u"ses_missing"_s).has_value());
+		QCOMPARE(parsed.resolved.value(u"worker"_s), std::optional<QString>(u"ses_a1b2c3d4"_s));
+
+		QVERIFY(!parseResolveSessionsResult({}));
+		QVERIFY(!parseResolveSessionsResult({{u"resolved"_s, QJsonArray{}}}));
+		QVERIFY(!parseResolveSessionsResult({{u"resolved"_s, QJsonObject{{u"bad"_s, 123}}}}));
+		QVERIFY(!parseResolveSessionsResult({{u"resolved"_s, QJsonObject{{u"bad"_s, true}}}}));
+		QVERIFY(!parseResolveSessionsResult({{u"resolved"_s, QJsonObject{{u"bad"_s, QJsonArray{}}}}}));
+		QVERIFY(!parseResolveSessionsResult({{u"resolved"_s, QJsonObject{{u"bad"_s, QJsonObject{}}}}}));
 	}
 };
 QTEST_GUILESS_MAIN(TestProto)

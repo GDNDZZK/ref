@@ -3796,3 +3796,138 @@ async fn peer_tool_outputs_include_structured_meta() {
             .any(|m| m.id == hist_prompt_msg_id && m.raw_text().contains("history follow up"))
     );
 }
+
+#[tokio::test]
+async fn resolve_sessions_checks_live_and_history_with_ambiguity_and_deletes() {
+    let m = mock(Arc::new(|_, _| Reply::Text("ok".into()))).await;
+    let (hub, work) = hub(config(&m.url), "resolve-sessions");
+    let conn = hello_conn(&hub);
+
+    // Live sessions: unique name, duplicate name, and live override over same-named history.
+    let live_alpha = session(&hub, &work, "live-alpha", BUILD).await;
+    let live_dup1 = session(&hub, &work, "dup-live", BUILD).await;
+    let live_dup2 = session(&hub, &work, "dup-live-tmp", BUILD).await;
+    live_dup2.lock().info.name = "dup-live".into();
+    let live_override = session(&hub, &work, "shared-name", BUILD).await;
+
+    // Persist >205 history sessions (210 total), plus duplicate history, live-override history, and live-dup history fallback check.
+    let template = session(&hub, &work, "template-hist", BUILD).await;
+    let base = template.persisted();
+    ref_server::ops::close_session(&hub, &template).await;
+
+    for i in 0..210usize {
+        let mut p = base.clone();
+        p.info.id = format!("ses_hist_{i:03}");
+        p.info.name = format!("hist-unique-{i:03}");
+        p.info.created_at = i as i64;
+        p.info.updated_at = i as i64;
+        p.force_persist = true;
+        hub.store.save(p);
+    }
+    for id in ["ses_hdup_1", "ses_hdup_2"] {
+        let mut p = base.clone();
+        p.info.id = id.into();
+        p.info.name = "dup-hist".into();
+        p.info.updated_at = 500;
+        p.force_persist = true;
+        hub.store.save(p);
+    }
+    {
+        let mut p = base.clone();
+        p.info.id = "ses_hist_shared".into();
+        p.info.name = "shared-name".into();
+        p.info.updated_at = 501;
+        p.force_persist = true;
+        hub.store.save(p);
+    }
+    {
+        let mut p = base.clone();
+        p.info.id = "ses_hist_dup_live".into();
+        p.info.name = "dup-live".into();
+        p.info.updated_at = 502;
+        p.force_persist = true;
+        hub.store.save(p);
+    }
+    hub.store.flush().unwrap();
+
+    // Session that will be deleted after persisting.
+    let to_delete = session(&hub, &work, "to-delete", BUILD).await;
+    let to_delete_id = to_delete.id.clone();
+    to_delete.lock().force_persist = true;
+    ref_server::ops::close_session(&hub, &to_delete).await;
+    hub.store.flush().unwrap();
+
+    let res = call(
+        &hub,
+        &conn,
+        Request::ResolveSessions {
+            queries: vec![
+                live_alpha.id.clone(),
+                "  live-alpha  ".into(),
+                "live-alpha".into(),
+                "".into(),
+                "   ".into(),
+                live_dup1.id.clone(),
+                "dup-live".into(),
+                "ses_hist_000".into(),
+                "hist-unique-000".into(),
+                "HIST-UNIQUE-000".into(),
+                "dup-hist".into(),
+                "shared-name".into(),
+                "ses_hist_shared".into(),
+                to_delete_id.clone(),
+                "to-delete".into(),
+                "ses_never_existed".into(),
+            ],
+        },
+    )
+    .await;
+    let resolved = res["resolved"].as_object().expect("resolved map");
+    assert_eq!(resolved[&live_alpha.id], json!(live_alpha.id));
+    assert_eq!(resolved["live-alpha"], json!(live_alpha.id));
+    assert_eq!(resolved[&live_dup1.id], json!(live_dup1.id));
+    // Live ambiguity must not fall back to history.
+    assert!(resolved["dup-live"].is_null());
+    // Oldest of >205 persisted history sessions resolves by id and unique name (exact case).
+    assert_eq!(resolved["ses_hist_000"], json!("ses_hist_000"));
+    assert_eq!(resolved["hist-unique-000"], json!("ses_hist_000"));
+    assert!(resolved["HIST-UNIQUE-000"].is_null());
+    // History ambiguity returns null.
+    assert!(resolved["dup-hist"].is_null());
+    // Live session wins over same-named history, while history session still resolves by id.
+    assert_eq!(resolved["shared-name"], json!(live_override.id));
+    assert_eq!(resolved["ses_hist_shared"], json!("ses_hist_shared"));
+    // Persisted session resolves before deletion.
+    assert_eq!(resolved[&to_delete_id], json!(to_delete_id));
+    assert_eq!(resolved["to-delete"], json!(to_delete_id));
+    assert!(resolved["ses_never_existed"].is_null());
+    assert!(!resolved.contains_key(""));
+
+    // Deleting removes it from subsequent ResolveSessions calls.
+    call(
+        &hub,
+        &conn,
+        Request::Delete {
+            session_id: to_delete_id.clone(),
+        },
+    )
+    .await;
+    let after_delete = call(
+        &hub,
+        &conn,
+        Request::ResolveSessions {
+            queries: vec![to_delete_id.clone(), "to-delete".into()],
+        },
+    )
+    .await;
+    assert!(after_delete["resolved"][&to_delete_id].is_null());
+    assert!(after_delete["resolved"]["to-delete"].is_null());
+
+    // Queries are capped at 100 unique non-empty items.
+    let many: Vec<String> = (0..105).map(|i| format!("ses_hist_{i:03}")).collect();
+    let capped = call(&hub, &conn, Request::ResolveSessions { queries: many }).await;
+    let capped_map = capped["resolved"].as_object().expect("capped resolved map");
+    assert_eq!(capped_map.len(), 100);
+    assert_eq!(capped_map["ses_hist_099"], json!("ses_hist_099"));
+    assert!(!capped_map.contains_key("ses_hist_100"));
+}

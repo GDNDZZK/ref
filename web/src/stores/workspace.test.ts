@@ -27,6 +27,7 @@ const api = {
   setTitle: vi.fn(),
   peerCommand: vi.fn(),
   messagesRange: vi.fn(),
+  resolveSessions: vi.fn(),
 }
 const connection = {
   getApi: () => api,
@@ -61,6 +62,7 @@ beforeEach(() => {
   api.listHistory.mockResolvedValue([])
   api.listHistoryPage.mockResolvedValue({ sessions: [], total: 0 })
   api.listGroups.mockResolvedValue([])
+  api.resolveSessions.mockResolvedValue({})
   connection.state = 'open'
   connection.config = { agents: [{ name: 'build' }, { name: 'plan' }, { name: 'review' }] }
   connection.loadConfig.mockReset().mockResolvedValue(undefined)
@@ -1465,5 +1467,138 @@ describe('session resolution and target jumps', () => {
     await Promise.all([openingTwo, openingOne])
     expect(workspace.currentId).toBe('ses_1')
     expect(workspace.chat('ses_3').pendingScrollSeq).toBeUndefined()
+  })
+
+  it('batches remote resolution via microtask, chunks at 100, and caches null misses safely', async () => {
+    const workspace = setup([session('ses_live', { name: 'live-worker' })])
+    api.listHistory.mockResolvedValueOnce([session('ses_hist', { name: 'hist-worker', live: false })])
+    await workspace.refreshHistory()
+
+    api.resolveSessions.mockResolvedValueOnce({
+      ses_old_1: 'ses_old_1',
+      'old-worker': 'ses_old_2',
+      ses_missing: null,
+      __proto__: null,
+      constructor: null,
+    })
+
+    workspace.ensureSessionResolved('ses_live')
+    workspace.ensureSessionResolved('hist-worker')
+    workspace.ensureSessionResolved('ses_old_1')
+    workspace.ensureSessionResolved('  ses_old_1  ')
+    workspace.ensureSessionResolved('old-worker')
+    workspace.ensureSessionResolved('ses_missing')
+    workspace.ensureSessionResolved('__proto__')
+    workspace.ensureSessionResolved('constructor')
+    expect(api.resolveSessions).not.toHaveBeenCalled()
+
+    await Promise.resolve()
+    await nextTick()
+    expect(api.resolveSessions).toHaveBeenCalledTimes(1)
+    expect(api.resolveSessions).toHaveBeenCalledWith([
+      'ses_old_1',
+      'old-worker',
+      'ses_missing',
+      '__proto__',
+      'constructor',
+    ])
+    expect(workspace.hasSession('ses_old_1')).toBe(true)
+    expect(workspace.resolveSessionId('old-worker')).toBe('ses_old_2')
+    expect(workspace.hasSession('ses_missing')).toBe(false)
+    expect(workspace.resolveSessionId('ses_missing')).toBeUndefined()
+    expect(workspace.resolveSessionId('__proto__')).toBeUndefined()
+    expect(workspace.hasSession('constructor')).toBe(false)
+
+    // Cached null misses do not trigger duplicate RPCs.
+    workspace.ensureSessionResolved('ses_missing')
+    await Promise.resolve()
+    expect(api.resolveSessions).toHaveBeenCalledTimes(1)
+
+    // More than 100 queries are split into batches of at most 100.
+    api.resolveSessions.mockClear()
+    api.resolveSessions.mockResolvedValue({})
+    for (let i = 0; i < 105; i++) {
+      workspace.ensureSessionResolved(`ses_bulk_${i}`)
+    }
+    await Promise.resolve()
+    await nextTick()
+    expect(api.resolveSessions).toHaveBeenCalledTimes(2)
+    expect(api.resolveSessions.mock.calls[0]?.[0]).toHaveLength(100)
+    expect(api.resolveSessions.mock.calls[1]?.[0]).toHaveLength(5)
+  })
+
+  it('invalidates resolvedSessions on history_changed, deleteHistory, and live identity changes', async () => {
+    const workspace = setup([session('ses_1', { name: 'one', status: 'idle' })])
+    await workspace.refreshHistory()
+
+    api.resolveSessions.mockResolvedValueOnce({ ses_old: 'ses_old' })
+    workspace.ensureSessionResolved('ses_old')
+    await Promise.resolve()
+    await nextTick()
+    expect(workspace.hasSession('ses_old')).toBe(true)
+
+    // Status-only sessions frame must NOT invalidate resolved cache.
+    workspace.onFrame({
+      kind: 'sessions',
+      sessions: [session('ses_1', { name: 'one', status: 'running' })],
+    })
+    expect(workspace.hasSession('ses_old')).toBe(true)
+
+    // Live name/id set change invalidates resolved cache.
+    workspace.onFrame({
+      kind: 'sessions',
+      sessions: [session('ses_1', { name: 'renamed', status: 'running' })],
+    })
+    expect(workspace.hasSession('ses_old')).toBe(false)
+    expect(workspace.resolvedSessions).toEqual({})
+
+    // Re-resolve and verify history_changed invalidation.
+    api.resolveSessions.mockResolvedValueOnce({ ses_old: 'ses_old' })
+    workspace.ensureSessionResolved('ses_old')
+    await Promise.resolve()
+    await nextTick()
+    expect(workspace.hasSession('ses_old')).toBe(true)
+
+    workspace.onFrame({ kind: 'history_changed' })
+    expect(workspace.hasSession('ses_old')).toBe(false)
+    expect(workspace.resolvedSessions).toEqual({})
+
+    // Re-resolve and verify deleteHistory invalidation.
+    api.resolveSessions.mockResolvedValueOnce({ ses_old: 'ses_old' })
+    workspace.ensureSessionResolved('ses_old')
+    await Promise.resolve()
+    await nextTick()
+    expect(workspace.hasSession('ses_old')).toBe(true)
+
+    await workspace.deleteHistory('ses_old')
+    expect(workspace.hasSession('ses_old')).toBe(false)
+    expect(workspace.resolvedSessions).toEqual({})
+  })
+
+  it('silently degrades on unknown op errors without toasting and resets support on reconnect', async () => {
+    const workspace = setup([])
+    await workspace.refreshHistory()
+
+    api.resolveSessions.mockRejectedValueOnce(
+      new Error('Invalid request: unknown variant `resolve_sessions`'),
+    )
+    workspace.ensureSessionResolved('ses_old_1')
+    await Promise.resolve()
+    await nextTick()
+    expect(useNoticesStore().notices).toEqual([])
+    expect(workspace.hasSession('ses_old_1')).toBe(false)
+
+    // Marked unsupported until reconnect.
+    workspace.ensureSessionResolved('ses_old_2')
+    await Promise.resolve()
+    expect(api.resolveSessions).toHaveBeenCalledTimes(1)
+
+    await workspace.onConnected(true, { url: 'ws://x/ws', cwd: '/work', sessionId: undefined, split: false })
+    api.resolveSessions.mockResolvedValueOnce({ ses_old_2: 'ses_old_2' })
+    workspace.ensureSessionResolved('ses_old_2')
+    await Promise.resolve()
+    await nextTick()
+    expect(api.resolveSessions).toHaveBeenCalledTimes(2)
+    expect(workspace.hasSession('ses_old_2')).toBe(true)
   })
 })

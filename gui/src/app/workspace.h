@@ -19,10 +19,12 @@
 #include <QJSValue>
 #include <QObject>
 #include <QSet>
+#include <QTimer>
 #include <QVariantMap>
 #include <QtQmlIntegration>
 
 #include <functional>
+#include <optional>
 
 class QJSEngine;
 class QQmlEngine;
@@ -233,6 +235,7 @@ public:
 	Q_INVOKABLE void showToast(const QString& level, const QString& text) { toast(level, text); }
 	// The row of a live or listed session as a map (see SessionList), empty when unknown.
 	Q_INVOKABLE QVariantMap info(const QString& sessionId) const { return m_directory.choices().get(sessionId); }
+	Q_INVOKABLE void requestSessionResolution(const QString& query);
 
 	Q_INVOKABLE void openDialog(const QString& id, const QVariantMap& args = {});
 	Q_INVOKABLE void closeDialog();
@@ -307,6 +310,12 @@ private:
 	QString nameOf(const QString& sessionId) const;
 	QString targetId(const QString& sessionId) const;
 	void onBackendConnected();
+	QHash<QString, QString> collectLocalNames() const;
+	void syncKnownSessionsFromDirectory();
+	void rebuildKnownSessions(bool forceEmit = false);
+	bool invalidateResolvedSessions();
+	void flushSessionResolution();
+	QCoro::Task<> runResolveSessions(QStringList batch, int generation);
 
 	// Management requests.
 	Reply wrap(const QJSValue& cb) const;
@@ -380,6 +389,14 @@ private:
 	QSet<QString> m_pendingRestoreOrderIds;
 	QSet<QString> m_leaving; // closed sessions that the backend may still list; they must not come back
 	QString m_failure;
+	QVariantMap m_knownSessions;
+	QHash<QString, QString> m_knownLocalNames;
+	QHash<QString, std::optional<QString>> m_resolvedSessions;
+	QSet<QString> m_resolvingSessions;
+	QSet<QString> m_pendingResolveQueries;
+	QTimer m_resolveBatchTimer;
+	int m_resolveGeneration = 0;
+	bool m_resolveUnsupported = false;
 	QString m_dialog;
 	QVariantMap m_dialogArgs;
 	QString m_focusedTile;

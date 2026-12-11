@@ -55,6 +55,7 @@ const REQUEST_OPS = [
   'get_config',
   'list_sessions',
   'list_history',
+  'resolve_sessions',
   'create_session',
   'attach',
   'messages',

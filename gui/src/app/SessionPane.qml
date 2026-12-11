@@ -118,6 +118,7 @@ Item {
 		onUndoRequested: messageId => pane.session.undo(messageId)
 		onCopyRequested: messageId => pane.session.copyMessage(messageId)
 		onSessionRequested: (sessionId, target) => Workspace.openSession(sessionId, target ?? ({}))
+		onSessionLookupRequested: query => Workspace.requestSessionResolution(query)
 		onPermissionAnswered: (callId, allow, always) => pane.session.permissionReply(callId, allow, always)
 	}
 

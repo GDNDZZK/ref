@@ -56,6 +56,7 @@ public:
 	void refreshHistory(bool immediate = false);
 	bool historyLoaded() const { return m_historyLoaded; }
 	int knownSessionCount() const { return int(m_knownSessions.size()); }
+	bool isUpdatingLive() const { return m_inLiveUpdate; }
 	int loadedHistoryPageCount() const { return int(m_loadedHistoryPages.size()); }
 	bool isHistoryPageLoaded(int page) const { return m_loadedHistoryPages.contains(page); }
 	// Drops a persisted session from the list, e.g. after it was deleted.
@@ -99,6 +100,7 @@ signals:
 	void liveChanged();
 	void historyLoadedChanged();
 	void historyUpdated();
+	void historyInvalidated();
 	void sessionUpdated(const proto::SessionInfo& info);
 	// A request for the lists failed.
 	void failed(const QString& reason);
@@ -141,6 +143,7 @@ private:
 	bool m_historyLoading = false;
 	bool m_inHistoryRefresh = false;
 	bool m_watchAll = false;
+	bool m_inLiveUpdate = false;
 };
 
 } // namespace refgui::workspace

@@ -1,10 +1,14 @@
 import { mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
+import { nextTick } from 'vue'
 import { createAppI18n } from '../i18n/index.ts'
 import { preloadMathEngine } from '../markdown/math.ts'
 import type { ToolBlock } from '../model/blocks.ts'
 import { info } from '../model/testMessages.ts'
+import type { RefApi } from '../net/api.ts'
+import { useConnectionStore } from '../stores/connection.ts'
+import { useNoticesStore } from '../stores/notices.ts'
 import { useWorkspaceStore } from '../stores/workspace.ts'
 import ToolBody from './ToolBody.vue'
 
@@ -226,5 +230,108 @@ describe('ToolBody peer layout', () => {
     await statusMount.wrapper.get('button.peer-link').trigger('click')
     expect(statusSpy).toHaveBeenCalledWith('ses_worker', { messageId: 'msg_42' })
     statusMount.wrapper.unmount()
+  })
+
+  it('batches remote peer targets beyond 200-entry history in one RPC, caches null misses, and re-resolves on history_changed', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const connection = useConnectionStore(pinia)
+    const workspace = useWorkspaceStore(pinia)
+    connection.state = 'open'
+    const resolveSessions = vi.fn().mockResolvedValueOnce({
+      ses_old_id: 'ses_old_id',
+      'old-named': 'ses_old_named',
+    })
+    vi.spyOn(connection, 'getApi').mockReturnValue({
+      resolveSessions,
+      listHistory: vi.fn().mockResolvedValue([]),
+      listHistoryPage: vi.fn().mockResolvedValue({ sessions: [], total: 0 }),
+    } as unknown as RefApi)
+    await workspace.refreshHistory()
+
+    const openSpy = vi.spyOn(workspace, 'openSession').mockResolvedValue(undefined)
+    const idWrapper = mount(ToolBody, {
+      props: {
+        block: makeToolBlock({
+          key: 'a1:0',
+          name: 'send_message',
+          input: { to: 'old-peer', message: 'ping' },
+          output: 'Delivered to "old-peer" (ses_old_id). Message id msg_10.',
+          meta: { session_id: 'ses_old_id', message_id: 'msg_10' },
+        }),
+      },
+      global: { plugins: [pinia, createAppI18n(['en'])] },
+    })
+    const nameWrapper = mount(ToolBody, {
+      props: {
+        block: makeToolBlock({
+          key: 'a1:1',
+          name: 'read_session',
+          input: { session: 'old-named' },
+          output: 'raw',
+          meta: null,
+        }),
+      },
+      global: { plugins: [pinia, createAppI18n(['en'])] },
+    })
+
+    await vi.waitFor(() => expect(resolveSessions).toHaveBeenCalledTimes(1))
+    expect(resolveSessions).toHaveBeenCalledWith(['ses_old_id', 'old-named'])
+    await nextTick()
+
+    await idWrapper.get('button.peer-link').trigger('click')
+    expect(openSpy).toHaveBeenLastCalledWith('ses_old_id', { messageId: 'msg_10' })
+    await nameWrapper.get('button.peer-link').trigger('click')
+    expect(openSpy).toHaveBeenLastCalledWith('ses_old_named')
+
+    // history_changed clears cache; null response disables link without repeat RPCs.
+    resolveSessions.mockResolvedValueOnce({ ses_old_id: null, 'old-named': null })
+    workspace.onFrame({ kind: 'history_changed' })
+    await vi.waitFor(() => expect(resolveSessions).toHaveBeenCalledTimes(2))
+    await nextTick()
+    expect(idWrapper.find('button.peer-link').exists()).toBe(false)
+    expect(nameWrapper.find('button.peer-link').exists()).toBe(false)
+    await Promise.resolve()
+    await nextTick()
+    expect(resolveSessions).toHaveBeenCalledTimes(2)
+    idWrapper.unmount()
+    nameWrapper.unmount()
+  })
+
+  it('degrades silently without error toast when backend does not support resolve_sessions', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const connection = useConnectionStore(pinia)
+    const workspace = useWorkspaceStore(pinia)
+    const notices = useNoticesStore(pinia)
+    connection.state = 'open'
+    const resolveSessions = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Invalid request: unknown variant `resolve_sessions`'))
+    vi.spyOn(connection, 'getApi').mockReturnValue({
+      resolveSessions,
+      listHistory: vi.fn().mockResolvedValue([]),
+      listHistoryPage: vi.fn().mockResolvedValue({ sessions: [], total: 0 }),
+    } as unknown as RefApi)
+    await workspace.refreshHistory()
+
+    const wrapper = mount(ToolBody, {
+      props: {
+        block: makeToolBlock({
+          name: 'close_session',
+          input: { session: 'ses_legacy' },
+          output: 'Closed session "legacy" (ses_legacy).',
+          meta: { session_id: 'ses_legacy' },
+        }),
+      },
+      global: { plugins: [pinia, createAppI18n(['en'])] },
+    })
+
+    await vi.waitFor(() => expect(resolveSessions).toHaveBeenCalledTimes(1))
+    await Promise.resolve()
+    await nextTick()
+    expect(notices.notices).toEqual([])
+    expect(wrapper.find('button.peer-link').exists()).toBe(false)
+    wrapper.unmount()
   })
 })

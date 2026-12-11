@@ -20,6 +20,7 @@ QJsonObject attach(const QString& sessionId, bool foreground, std::optional<int>
 QJsonObject detach(const QString& sessionId);
 QJsonObject listSessions();
 QJsonObject listHistory(const QString& cwd, int limit, const QString& creator = {}, const QString& query = {}, int offset = 0, bool excludeLive = false);
+QJsonObject resolveSessions(const QStringList& queries);
 QJsonObject prompt(const QString& sessionId, const QString& text, const QList<ImageData>& images = {});
 QJsonObject removeQueued(const QString& sessionId, const QString& messageId);
 // Takes back the last human prompt and what came after it, or with `messageId` that message and what followed.

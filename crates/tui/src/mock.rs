@@ -1274,6 +1274,9 @@ impl Mock {
                     exclude_live,
                 },
             ),
+            Request::ResolveSessions { queries } => {
+                self.on_resolve_sessions(request_id, queries);
+            }
             Request::CreateSession {
                 cwd,
                 agent,
@@ -1644,6 +1647,58 @@ impl Mock {
         let limit = limit.unwrap_or(MOCK_HISTORY_DEFAULT_LIMIT);
         let page: Vec<SessionInfo> = list.into_iter().skip(offset).take(limit).collect();
         self.ok(request_id, json!({ "sessions": page, "total": total }));
+    }
+    fn on_resolve_sessions(&self, request_id: Option<u64>, queries: Vec<String>) {
+        let w = self.world();
+        let live_sessions: Vec<&SessionInfo> = w
+            .order
+            .iter()
+            .filter_map(|i| w.sessions.get(i))
+            .map(|s| &s.info)
+            .filter(|s| s.live)
+            .collect();
+        let resolve_one = |raw: &str| -> Option<String> {
+            let q = raw.trim();
+            if q.is_empty() {
+                return None;
+            }
+            if let Some(s) = live_sessions.iter().find(|s| s.id == q) {
+                return Some(s.id.clone());
+            }
+            let mut live_match: Option<&str> = None;
+            for s in &live_sessions {
+                if s.name == q {
+                    match live_match {
+                        None => live_match = Some(s.id.as_str()),
+                        Some(prev) if prev == s.id => {}
+                        Some(_) => return None,
+                    }
+                }
+            }
+            if let Some(id) = live_match {
+                return Some(id.to_string());
+            }
+            if let Some(s) = w.history.iter().find(|s| s.id == q) {
+                return Some(s.id.clone());
+            }
+            let mut hist_match: Option<&str> = None;
+            for s in &w.history {
+                if s.name == q {
+                    match hist_match {
+                        None => hist_match = Some(s.id.as_str()),
+                        Some(prev) if prev == s.id => {}
+                        Some(_) => return None,
+                    }
+                }
+            }
+            hist_match.map(str::to_string)
+        };
+        let mut resolved = serde_json::Map::new();
+        for q in queries {
+            let val = resolve_one(&q).map_or(Value::Null, Value::String);
+            resolved.insert(q, val);
+        }
+        self.ok(request_id, json!({ "resolved": resolved }));
     }
 
     fn on_create_session(

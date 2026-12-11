@@ -1,6 +1,6 @@
 //! App state, server-frame handling and actions.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use ratatui::layout::Rect;
@@ -218,6 +218,11 @@ pub enum Pending {
     },
     /// `SetPinned` response carrying `{ session }`.
     SetPinned,
+    /// `ResolveSessions` batch query for cross-session references outside `live` and `history_list`.
+    ResolveSessions {
+        queries: Vec<String>,
+        generation: u64,
+    },
 }
 
 /// Error from a `ServerFrame::Response` with `ok: false`.
@@ -601,6 +606,14 @@ pub struct App {
     history_loaded: bool,
     history_inflight: bool,
     history_page_inflight: bool,
+    /// Cached cross-session query resolutions (`query -> Some(session_id) | None`).
+    resolved_sessions: HashMap<String, Option<String>>,
+    /// Queries currently in flight via `Request::ResolveSessions`.
+    resolving_sessions: HashSet<String>,
+    /// Generation counter for invalidating stale `ResolveSessions` responses.
+    resolve_sessions_gen: u64,
+    /// Backend returned an unsupported/unknown error for `ResolveSessions`; stop retrying until reconnect.
+    resolve_sessions_unsupported: bool,
     history_dialog_gen: u64,
     /// Latest `ListHistory` (`exclude_live: Some(true)`) page state for the open `Kind::Sessions` dialog:
     /// `(creator, query, sessions, total)`. Kept isolated from `history_list` so dialog pagination
@@ -698,6 +711,8 @@ const HISTORY_PAGE_SIZE: usize = 50;
 /// Trigger next-page prefetch when cursor is within this many rows of the end.
 const HISTORY_PREFETCH_THRESHOLD: usize = 10;
 const FILE_QUERY_LIMIT: usize = 20;
+/// Max queries sent in one `Request::ResolveSessions` RPC batch.
+const RESOLVE_SESSIONS_BATCH_SIZE: usize = 100;
 const MAX_COMPLETIONS: usize = 50;
 const SHELL_HISTORY_MAX: usize = 5;
 /// Slash-command typo thresholds: words of at least `TYPO_LONG_WORD_CHARS` allow edit distance 2.
@@ -809,6 +824,10 @@ impl App {
             history_loaded: false,
             history_inflight: false,
             history_page_inflight: false,
+            resolved_sessions: HashMap::new(),
+            resolving_sessions: HashSet::new(),
+            resolve_sessions_gen: 0,
+            resolve_sessions_unsupported: false,
             history_dialog_gen: 0,
             history_filtered: None,
             sessions_due: None,
@@ -874,6 +893,11 @@ impl App {
                     self.shell_complete_inflight.remove(&(cwd, line));
                 }
                 Pending::HistoryBg => self.history_inflight = self.has_history_inflight(),
+                Pending::ResolveSessions { queries, .. } => {
+                    for q in queries {
+                        self.resolving_sessions.remove(&q);
+                    }
+                }
                 Pending::HistoryDialog { .. } => {
                     self.history_inflight = self.has_history_inflight();
                     self.history_page_inflight = self.has_history_dialog_inflight();
@@ -1091,6 +1115,8 @@ impl App {
                 self.watch.subscribed = false;
                 // A restarted backend may support McpStatus now.
                 self.mcp_fallback = false;
+                self.resolve_sessions_unsupported = false;
+                self.invalidate_resolved_sessions();
                 self.mcp_inflight = false;
                 self.mcp_poll_at = None;
                 self.dir_cache.clear();
@@ -1153,6 +1179,7 @@ impl App {
                 self.sessions_due = None;
                 self.mcp_inflight = false;
                 self.mcp_poll_at = None;
+                self.invalidate_resolved_sessions();
             }
             NetEvent::Refused(reason) => {
                 if self.connected {
@@ -1177,6 +1204,7 @@ impl App {
                 self.sessions_due = None;
                 self.mcp_inflight = false;
                 self.mcp_poll_at = None;
+                self.invalidate_resolved_sessions();
             }
             NetEvent::Frame(f) => self.on_frame(f),
         }
@@ -1266,6 +1294,7 @@ impl App {
                 self.sync_stash_dialog();
             }
             ServerFrame::HistoryChanged => {
+                self.invalidate_resolved_sessions();
                 if matches!(&self.dialog, Some(Dialog::List(d)) if d.kind == Kind::Sessions) {
                     self.history_loaded = false;
                     self.request_sessions_history();
@@ -1282,6 +1311,9 @@ impl App {
                         },
                         Pending::HistoryBg,
                     );
+                }
+                if self.history_loaded {
+                    self.request_resolve_sessions_for_loaded_views();
                 }
             }
         }
@@ -1379,6 +1411,22 @@ impl App {
             }
             Pending::HistoryBg => {
                 self.history_inflight = self.has_history_inflight();
+            }
+            Pending::ResolveSessions {
+                queries,
+                generation,
+            } => {
+                if generation == self.resolve_sessions_gen {
+                    for q in &queries {
+                        self.resolving_sessions.remove(q);
+                    }
+                }
+                let lower = err.message.to_ascii_lowercase();
+                if err.code.as_deref() == Some("unknown_op")
+                    || (lower.contains("unknown variant") && lower.contains("resolve_sessions"))
+                {
+                    self.resolve_sessions_unsupported = true;
+                }
             }
             Pending::SwitchSession { query } => {
                 self.history_inflight = self.has_history_inflight();
@@ -1502,7 +1550,12 @@ impl App {
                 });
                 v.set_message_window_size(window_size);
                 v.load_snapshot(snap);
-                if needs_history {
+                if self.history_loaded {
+                    if let Some(v) = self.views.get(&sid) {
+                        let queries = self.collect_unresolved_session_queries(v.messages.iter());
+                        self.send_resolve_sessions(queries);
+                    }
+                } else if needs_history {
                     self.ensure_history_loaded();
                 }
                 if fg || self.current.as_deref() == Some(sid.as_str()) {
@@ -1529,6 +1582,7 @@ impl App {
                     self.history_list = s;
                     self.update_autocomplete();
                     self.refresh_session_dialog();
+                    self.request_resolve_sessions_for_loaded_views();
                 }
             }
             Pending::SwitchSession { query } => {
@@ -1536,6 +1590,7 @@ impl App {
                 if let Ok(s) = sessions_of(&result) {
                     self.history_loaded = true;
                     self.history_list = s;
+                    self.request_resolve_sessions_for_loaded_views();
                 }
                 self.switch_session_by_query(&query, true);
             }
@@ -1544,6 +1599,7 @@ impl App {
                 if let Ok(s) = sessions_of(&result) {
                     self.history_loaded = true;
                     self.history_list = s;
+                    self.request_resolve_sessions_for_loaded_views();
                 }
                 self.pin_session_by_query(&query, true);
             }
@@ -1820,6 +1876,10 @@ impl App {
                 self.on_groups_response(&result, Some(msg));
                 self.req(Request::ListSessions, Pending::LiveList);
             }
+            Pending::ResolveSessions {
+                queries,
+                generation,
+            } => self.on_resolve_sessions_response(queries, generation, &result),
         }
     }
     fn on_config_response(&mut self, result: &Value, toast_warnings: bool) {
@@ -2024,7 +2084,9 @@ impl App {
             v.range_halted = false;
             (v.total_messages, v.page_size() as u64)
         };
-        if msgs.iter().any(message_has_cross_session_links) {
+        if self.history_loaded {
+            self.request_resolve_sessions_for(&msgs);
+        } else if msgs.iter().any(message_has_cross_session_links) {
             self.ensure_history_loaded();
         }
         match kind {
@@ -2282,7 +2344,14 @@ impl App {
                 self.views.remove(&sid);
             }
         } else if needs_history {
-            self.ensure_history_loaded();
+            if self.history_loaded {
+                if let Some(v) = self.views.get(&sid) {
+                    let queries = self.collect_unresolved_session_queries(v.messages.iter());
+                    self.send_resolve_sessions(queries);
+                }
+            } else {
+                self.ensure_history_loaded();
+            }
         }
     }
 
@@ -2293,7 +2362,25 @@ impl App {
                 v.set_info(s.clone());
             }
         }
+        let live_changed = self.live.len() != sessions.len() || {
+            let prev: BTreeMap<&str, (&str, bool)> = self
+                .live
+                .iter()
+                .map(|s| (s.id.as_str(), (s.name.as_str(), s.live)))
+                .collect();
+            let next: BTreeMap<&str, (&str, bool)> = sessions
+                .iter()
+                .map(|s| (s.id.as_str(), (s.name.as_str(), s.live)))
+                .collect();
+            prev != next
+        };
         self.live = sessions;
+        if live_changed {
+            self.invalidate_resolved_sessions();
+            if self.history_loaded {
+                self.request_resolve_sessions_for_loaded_views();
+            }
+        }
         self.sync_watch();
         self.refresh_session_dialog();
     }
@@ -3870,12 +3957,16 @@ impl App {
                     cache.total = cache.total.saturating_sub(1);
                 }
             }
+            self.invalidate_resolved_sessions();
             self.req(
                 Request::Delete { session_id: sid },
                 Pending::Simple {
                     ok: "Session deleted".into(),
                 },
             );
+            if self.history_loaded {
+                self.request_resolve_sessions_for_loaded_views();
+            }
             self.refresh_session_dialog();
         }
     }
@@ -6807,6 +6898,120 @@ impl App {
             },
             Pending::HistoryBg,
         );
+    }
+
+    fn is_session_query_known_or_inflight(&self, q: &str) -> bool {
+        if q.is_empty() {
+            return true;
+        }
+        self.live
+            .iter()
+            .any(|s| s.live && (s.id == q || s.name == q))
+            || self.history_list.iter().any(|s| s.id == q || s.name == q)
+            || self.resolved_sessions.contains_key(q)
+            || self.resolving_sessions.contains(q)
+    }
+
+    fn collect_unresolved_session_queries<'a>(
+        &self,
+        msgs: impl IntoIterator<Item = &'a Message>,
+    ) -> Vec<String> {
+        let mut queries = Vec::new();
+        let mut seen = HashSet::new();
+        for m in msgs {
+            for q in crate::ui::message::message_session_queries(m) {
+                if seen.insert(q.clone()) && !self.is_session_query_known_or_inflight(&q) {
+                    queries.push(q);
+                }
+            }
+        }
+        queries
+    }
+
+    fn send_resolve_sessions(&mut self, queries: Vec<String>) {
+        if queries.is_empty() || !self.connected || self.resolve_sessions_unsupported {
+            return;
+        }
+        let generation = self.resolve_sessions_gen;
+        for chunk in queries.chunks(RESOLVE_SESSIONS_BATCH_SIZE) {
+            let batch = chunk.to_vec();
+            for q in &batch {
+                self.resolving_sessions.insert(q.clone());
+            }
+            if !self.req(
+                Request::ResolveSessions {
+                    queries: batch.clone(),
+                },
+                Pending::ResolveSessions {
+                    queries: batch.clone(),
+                    generation,
+                },
+            ) {
+                for q in &batch {
+                    self.resolving_sessions.remove(q);
+                }
+            }
+        }
+    }
+
+    fn request_resolve_sessions_for(&mut self, msgs: &[Message]) {
+        if !self.connected || self.resolve_sessions_unsupported {
+            return;
+        }
+        let queries = self.collect_unresolved_session_queries(msgs.iter());
+        self.send_resolve_sessions(queries);
+    }
+
+    fn request_resolve_sessions_for_loaded_views(&mut self) {
+        if !self.connected || self.resolve_sessions_unsupported {
+            return;
+        }
+        let mut keys: Vec<&str> = self.views.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let queries = self.collect_unresolved_session_queries(
+            keys.into_iter()
+                .filter_map(|k| self.views.get(k))
+                .flat_map(|v| v.messages.iter()),
+        );
+        self.send_resolve_sessions(queries);
+    }
+
+    fn on_resolve_sessions_response(
+        &mut self,
+        queries: Vec<String>,
+        generation: u64,
+        result: &Value,
+    ) {
+        if generation != self.resolve_sessions_gen {
+            return;
+        }
+        for q in &queries {
+            self.resolving_sessions.remove(q);
+        }
+        if let Some(map) = result.get("resolved").and_then(Value::as_object) {
+            for (k, v) in map {
+                let resolved_id = v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if let Some(id) = &resolved_id {
+                    self.resolved_sessions
+                        .entry(id.clone())
+                        .or_insert_with(|| Some(id.clone()));
+                }
+                self.resolved_sessions.insert(k.clone(), resolved_id);
+            }
+        }
+        for q in queries {
+            self.resolved_sessions.entry(q).or_insert(None);
+        }
+    }
+
+    fn invalidate_resolved_sessions(&mut self) {
+        self.resolved_sessions.clear();
+        self.resolving_sessions.clear();
+        self.resolve_sessions_gen = self.resolve_sessions_gen.wrapping_add(1);
     }
 
     fn request_dirs(&mut self, key: DirKey) {

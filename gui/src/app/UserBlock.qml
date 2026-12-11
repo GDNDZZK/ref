@@ -36,7 +36,23 @@ Block {
 
 	property bool ready: false
 	folding: summaryAnim.running || sessionBodyAnim.running
-	Component.onCompleted: ready = true
+	function ensureSenderLookup() {
+		if (isSessionMessage && senderId !== "" && !hasSessionLink && block.chat && typeof block.chat.requestSessionLookup === "function")
+			block.chat.requestSessionLookup(senderId)
+	}
+
+	Component.onCompleted: {
+		ready = true
+		ensureSenderLookup()
+	}
+	onSenderIdChanged: ensureSenderLookup()
+	onIsSessionMessageChanged: ensureSenderLookup()
+	Connections {
+		target: block.chat
+		function onKnownSessionsChanged() {
+			block.ensureSenderLookup()
+		}
+	}
 
 	// Who the message is from, as its header says it, by source.
 	readonly property var markers: ({

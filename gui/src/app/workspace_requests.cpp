@@ -348,6 +348,10 @@ void Workspace::applyBackendSwitch(refgui::client::Backend::Source source)
 		emit failureTextChanged();
 	}
 
+	m_resolveUnsupported = false;
+	m_knownLocalNames.clear();
+	const bool hadResolved = invalidateResolvedSessions();
+	rebuildKnownSessions(hadResolved);
 	m_directory.reset();
 	m_config.reset();
 	m_configEditor.reset();

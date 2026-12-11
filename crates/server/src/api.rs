@@ -57,6 +57,8 @@ impl From<&str> for ApiError {
 /// Sessions `ListHistory` returns when the client sets no limit.
 const HISTORY_DEFAULT_LIMIT: usize = 100;
 const HISTORY_MAX_LIMIT: usize = 1000;
+/// Maximum number of queries accepted by `ResolveSessions`.
+const RESOLVE_SESSIONS_MAX: usize = 100;
 /// `ListHistory.creator` value meaning "sessions without a creator (user-created)".
 const CREATOR_USER: &str = "user";
 /// Files `ListFiles` returns by default, and at most.
@@ -533,6 +535,7 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             group_id,
             session_id,
         } => crate::stash::restore_group_member(hub, group_id, session_id).await,
+        Request::ResolveSessions { queries } => resolve_sessions(hub, queries).await,
     }
 }
 
@@ -703,6 +706,74 @@ async fn list_history(
         merge_history_page(matched_live, db_slice, offset, limit)
     };
     Ok(json!({ "sessions": list, "total": total }))
+}
+
+async fn resolve_sessions(hub: &Arc<Hub>, queries: Vec<String>) -> Reply {
+    use std::collections::{BTreeMap, HashSet};
+
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::new();
+    for raw in queries {
+        let q = raw.trim();
+        if q.is_empty() {
+            continue;
+        }
+        if seen.insert(q.to_string()) {
+            normalized.push(q.to_string());
+            if normalized.len() >= RESOLVE_SESSIONS_MAX {
+                break;
+            }
+        }
+    }
+
+    if normalized.is_empty() {
+        return Ok(json!({ "resolved": BTreeMap::<String, Option<String>>::new() }));
+    }
+
+    let live = hub.infos();
+    let live_ids: HashSet<String> = live.iter().map(|s| s.id.clone()).collect();
+    let mut resolved: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut remaining = Vec::new();
+
+    for q in normalized {
+        if live_ids.contains(&q) {
+            resolved.insert(q.clone(), Some(q));
+            continue;
+        }
+        let mut matched_id: Option<&str> = None;
+        let mut ambiguous = false;
+        for s in &live {
+            if s.name == q {
+                if matched_id.is_some() {
+                    ambiguous = true;
+                    break;
+                }
+                matched_id = Some(s.id.as_str());
+            }
+        }
+        if ambiguous {
+            resolved.insert(q, None);
+        } else if let Some(id) = matched_id {
+            resolved.insert(q, Some(id.to_string()));
+        } else {
+            remaining.push(q);
+        }
+    }
+
+    if !remaining.is_empty() {
+        let store = hub.store.clone();
+        let db_queries = remaining.clone();
+        let db_resolved =
+            tokio::task::spawn_blocking(move || store.resolve_sessions(&db_queries, live_ids))
+                .await
+                .map_err(|e| e.to_string())??;
+        for q in remaining {
+            resolved.insert(q, None);
+        }
+        resolved.extend(db_resolved);
+    }
+
+    Ok(json!({ "resolved": resolved }))
 }
 
 async fn filter_live_sessions(
