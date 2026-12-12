@@ -62,7 +62,8 @@
   --page-padding: 24px;
   --meta-line-height: 20px;
   --meta-gap: 4px;
-  --meta-after-gap: 10px;
+  --meta-after-gap: 2px;
+  --reasoning-gap: 4px;
   --block-spacing: 14px;
   --turn-gap: 14px;
   --content-width: 760px;

@@ -103,7 +103,7 @@ Block {
 	Rectangle {
 		id: card
 		width: block.columnWidth
-		height: header.height + failure.height + previewBox.height + body.height + permission.height + delaySection.height
+		height: header.height + sectionsViewport.totalHeight
 		radius: Theme.radius
 		color: hover.hovered && block.hasDetails ? Theme.surfaceHover : Theme.surface
 		border.color: block.needsAttention ? Qt.alpha(Theme.warning, block.attentionBorderOpacity) : Theme.border
@@ -122,31 +122,14 @@ Block {
 			width: parent.width
 			height: block.headerHeight
 
-			// Hides the output under the pinned header. Inside the card's border; its
-			// corners follow the card's where the header nears the card's top or end.
+			// Bottom divider while pinned; sectionsViewport clips body content below this line so stale opacity never bleeds through.
 			Rectangle {
-				readonly property real inner: card.radius - card.border.width
 				readonly property real toEnd: card.height - header.offset - header.height
 
-				anchors {
-					fill: parent
-					leftMargin: card.border.width
-					rightMargin: card.border.width
-					topMargin: Math.max(0, card.border.width - header.offset)
-					bottomMargin: Math.max(0, card.border.width - toEnd)
-				}
-				topLeftRadius: Math.max(0, inner - header.offset)
-				topRightRadius: topLeftRadius
-				bottomLeftRadius: Math.max(0, inner - toEnd)
-				bottomRightRadius: bottomLeftRadius
-				color: card.color
-
-				Rectangle {
-					anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
-					height: 1
-					color: Theme.border
-					visible: header.offset > 0 && parent.toEnd > 0 // at rest, the body's divider is here
-				}
+				anchors { left: parent.left; right: parent.right; leftMargin: card.border.width; rightMargin: card.border.width; bottom: parent.bottom }
+				height: 1
+				color: Theme.border
+				visible: header.offset > 0 && toEnd > 0 // at rest, the body's divider is here
 			}
 
 			HoverHandler {
@@ -236,193 +219,213 @@ Block {
 			}
 		}
 
-		// Why a failed call failed, without opening the card.
+		// Clips the sections below the pinned header so stale opacity never lets output bleed through it.
 		Item {
-			id: failure
+			id: sectionsViewport
 
-			readonly property bool shown: block.toolState === ToolState.error && !block.open && block.firstOutputLine !== ""
+			readonly property real totalHeight: failure.height + previewBox.height + body.height + permission.height + delaySection.height
 
-			y: header.height
+			y: header.offset + header.height
 			width: parent.width
-			height: shown ? 26 : 0
+			height: Math.max(0, totalHeight - header.offset)
 			clip: true
 
-			Behavior on height {
-				enabled: block.ready
-				NumberAnimation { id: failureAnim; duration: Motion.standard; easing.type: Motion.ease }
-			}
-			Text {
-				textFormat: Text.PlainText
-				anchors { left: parent.left; leftMargin: block.cardPadding; right: parent.right; rightMargin: block.cardPadding; top: parent.top }
-				text: "\u2514 " + block.firstOutputLine
-				elide: Text.ElideRight
-				color: Theme.dangerText
-				font.family: Theme.monoFamily
-				font.pixelSize: Theme.smallFontSize
-			}
-		}
-
-		// Compact preview for edit/write diffs and answered questions while collapsed.
-		Item {
-			id: previewBox
-
-			readonly property bool shown: !block.open && !block.awaitingPermission && (block.hasDiffPreview || block.hasQuestionSummary)
-			property real openProgress: shown ? 1 : 0
-			readonly property real contentHeight: previewLoader.item ? (previewLoader.item as Item).height : 0
-
-			y: header.height + failure.height
-			width: parent.width
-			height: openProgress === 1 ? contentHeight : Math.round(contentHeight * openProgress)
-			clip: true
-
-			Behavior on openProgress {
-				enabled: block.ready
-				NumberAnimation { id: previewAnim; duration: Motion.standard; easing.type: Motion.ease }
-			}
-
-			Rectangle {
-				readonly property real cornerRadius: Theme.radius
-				readonly property real belowCornerCenter: Math.max(0, cornerRadius - previewBox.height)
-				readonly property real inset: cornerRadius - Math.sqrt(cornerRadius * cornerRadius - belowCornerCenter * belowCornerCenter)
-
-				visible: body.height === 0
-				x: inset
-				width: parent.width - 2 * inset
-				height: 1
-				color: Theme.border
-			}
-
-			Loader {
-				id: previewLoader
+			Item {
+				id: sections
+				y: -header.offset
 				width: parent.width
-				active: previewBox.shown || previewBox.openProgress > 0
-				sourceComponent: block.hasDiffPreview ? diffPreviewComponent : (block.hasQuestionSummary ? questionPreviewComponent : null)
-			}
-		}
+				height: sectionsViewport.totalHeight
 
-		Item {
-			id: body
+				// Why a failed call failed, without opening the card.
+				Item {
+					id: failure
 
-			property bool bodyLoaded: false
-			property real openProgress: block.open && bodyLoaded ? 1 : 0
-			readonly property real contentHeight: bodyLoader.item ? (bodyLoader.item as Item).height : 0
+					readonly property bool shown: block.toolState === ToolState.error && !block.open && block.firstOutputLine !== ""
 
-			y: header.height + failure.height + previewBox.height
-			width: parent.width
-			height: openProgress === 1 ? contentHeight : Math.round(contentHeight * openProgress)
-			clip: true
+					y: 0
+					width: parent.width
+					height: shown ? 26 : 0
+					clip: true
 
-			Behavior on openProgress {
-				enabled: block.ready
-				NumberAnimation {
-					id: bodyAnim
-					duration: Motion.standard
-					easing.type: Motion.ease
-					onRunningChanged: if (!running) block.releaseHeader()
-				}
-			}
-
-			// While the body is shorter than the card's corner radius, the divider lies
-			// within the rounded bottom corners; inset it to the arc so its ends do not
-			// stick out past them. Collapsed, it matches the straight part of the bottom edge.
-			Rectangle {
-				readonly property real cornerRadius: Theme.radius
-				readonly property real belowCornerCenter: Math.max(0, cornerRadius - body.height)
-				readonly property real inset: cornerRadius - Math.sqrt(cornerRadius * cornerRadius - belowCornerCenter * belowCornerCenter)
-
-				x: inset
-				width: parent.width - 2 * inset
-				height: 1
-				color: Theme.border
-			}
-
-			// Kept while the body folds away, so it does not vanish before it closes.
-			Loader {
-				id: bodyLoader
-				width: parent.width
-				active: block.open || body.openProgress > 0
-
-				sourceComponent: ToolBody {
-					call: block
-					onShowAllRequested: block.chat.model.toggleShowAll(block.index)
-				}
-				onLoaded: {
-					if (!block.ready) {
-						body.bodyLoaded = true
-						return
+					Behavior on height {
+						enabled: block.ready
+						NumberAnimation { id: failureAnim; duration: Motion.standard; easing.type: Motion.ease }
 					}
-					Qt.callLater(() => {
-						if (!bodyLoader || !bodyLoader.item || !block || !block.open)
-							return
-						body.bodyLoaded = true
-					})
+					Text {
+						textFormat: Text.PlainText
+						anchors { left: parent.left; leftMargin: block.cardPadding; right: parent.right; rightMargin: block.cardPadding; top: parent.top }
+						text: "\u2514 " + block.firstOutputLine
+						elide: Text.ElideRight
+						color: Theme.dangerText
+						font.family: Theme.monoFamily
+						font.pixelSize: Theme.smallFontSize
+					}
 				}
-				onActiveChanged: if (!active) body.bodyLoaded = false
-			}
-		}
 
-		PermissionSection {
-			id: permission
-			y: header.height + failure.height + previewBox.height + body.height
-			input: block.inputObject
-			open: block.awaitingPermission
-			preview: block.permissionPreview
-			othersWaiting: block.chat.permissionCount - 1
-			onAnswered: (allow, always) => block.chat.permissionAnswered(block.callId, allow, always)
-		}
+				// Compact preview for edit/write diffs and answered questions while collapsed.
+				Item {
+					id: previewBox
 
-		Item {
-			id: delaySection
+					readonly property bool shown: !block.open && !block.awaitingPermission && (block.hasDiffPreview || block.hasQuestionSummary)
+					property real openProgress: shown ? 1 : 0
+					readonly property real contentHeight: previewLoader.item ? (previewLoader.item as Item).height : 0
 
-			readonly property int padding: 14
-			readonly property int rowSpacing: 8
-			readonly property int dividerHeight: 1
-			readonly property int topGap: 2
-			readonly property int bottomTrim: 4
-			readonly property real contentHeight: delayRow.y + delayRow.height + padding - bottomTrim
-			property real openProgress: block.delayed ? 1 : 0
+					y: failure.height
+					width: parent.width
+					height: openProgress === 1 ? contentHeight : Math.round(contentHeight * openProgress)
+					clip: true
 
-			y: header.height + failure.height + previewBox.height + body.height + permission.height
-			width: parent.width
-			height: openProgress === 1 ? contentHeight : Math.round(contentHeight * openProgress)
-			visible: height > 0
-			enabled: block.delayed
-			clip: true
+					Behavior on openProgress {
+						enabled: block.ready
+						NumberAnimation { id: previewAnim; duration: Motion.standard; easing.type: Motion.ease }
+					}
 
-			Behavior on openProgress {
-				enabled: block.ready
-				NumberAnimation { id: delayAnim; duration: Motion.standard; easing.type: Motion.ease }
-			}
+					Rectangle {
+						readonly property real cornerRadius: Theme.radius
+						readonly property real belowCornerCenter: Math.max(0, cornerRadius - previewBox.height)
+						readonly property real inset: cornerRadius - Math.sqrt(cornerRadius * cornerRadius - belowCornerCenter * belowCornerCenter)
 
-			Rectangle {
-				width: parent.width
-				height: delaySection.dividerHeight
-				color: Theme.border
-			}
+						visible: body.height === 0
+						x: inset
+						width: parent.width - 2 * inset
+						height: 1
+						color: Theme.border
+					}
 
-			Row {
-				id: delayRow
-				x: delaySection.padding
-				y: delaySection.dividerHeight + delaySection.rowSpacing + delaySection.topGap
-				spacing: delaySection.rowSpacing
-
-				PermissionButton {
-					objectName: "toolDelayRunNowButton"
-					iconName: "check"
-					label: qsTr("Run now")
-					keyName: Qt.platform.os === "osx" ? "⌘↵" : "Ctrl+↵"
-					tint: Theme.success
-					textTint: Theme.successText
-					onClicked: block.chat.runNowRequested(block.callId)
+					Loader {
+						id: previewLoader
+						width: parent.width
+						active: previewBox.shown || previewBox.openProgress > 0
+						sourceComponent: block.hasDiffPreview ? diffPreviewComponent : (block.hasQuestionSummary ? questionPreviewComponent : null)
+					}
 				}
-				PermissionButton {
-					objectName: "toolDelayCancelButton"
-					iconName: "close"
-					label: qsTr("Cancel")
-					keyName: "Esc"
-					tint: Theme.danger
-					textTint: Theme.dangerText
-					onClicked: block.chat.cancelRequested()
+
+				Item {
+					id: body
+					objectName: "toolCardBody"
+
+					property bool bodyLoaded: false
+					property real openProgress: block.open && bodyLoaded ? 1 : 0
+					readonly property real contentHeight: bodyLoader.item ? (bodyLoader.item as Item).height : 0
+
+					y: failure.height + previewBox.height
+					width: parent.width
+					height: openProgress === 1 ? contentHeight : Math.round(contentHeight * openProgress)
+					clip: true
+
+					Behavior on openProgress {
+						enabled: block.ready
+						NumberAnimation {
+							id: bodyAnim
+							duration: Motion.standard
+							easing.type: Motion.ease
+							onRunningChanged: if (!running) block.releaseHeader()
+						}
+					}
+
+					// While the body is shorter than the card's corner radius, the divider lies
+					// within the rounded bottom corners; inset it to the arc so its ends do not
+					// stick out past them. Collapsed, it matches the straight part of the bottom edge.
+					Rectangle {
+						readonly property real cornerRadius: Theme.radius
+						readonly property real belowCornerCenter: Math.max(0, cornerRadius - body.height)
+						readonly property real inset: cornerRadius - Math.sqrt(cornerRadius * cornerRadius - belowCornerCenter * belowCornerCenter)
+
+						x: inset
+						width: parent.width - 2 * inset
+						height: 1
+						color: Theme.border
+					}
+
+					// Kept while the body folds away, so it does not vanish before it closes.
+					Loader {
+						id: bodyLoader
+						width: parent.width
+						active: block.open || body.openProgress > 0
+
+						sourceComponent: ToolBody {
+							call: block
+							onShowAllRequested: block.chat.model.toggleShowAll(block.index)
+						}
+						onLoaded: {
+							if (!block.ready) {
+								body.bodyLoaded = true
+								return
+							}
+							Qt.callLater(() => {
+								if (!bodyLoader || !bodyLoader.item || !block || !block.open)
+									return
+								body.bodyLoaded = true
+							})
+						}
+						onActiveChanged: if (!active) body.bodyLoaded = false
+					}
+				}
+
+				PermissionSection {
+					id: permission
+					y: failure.height + previewBox.height + body.height
+					input: block.inputObject
+					open: block.awaitingPermission
+					preview: block.permissionPreview
+					othersWaiting: block.chat.permissionCount - 1
+					onAnswered: (allow, always) => block.chat.permissionAnswered(block.callId, allow, always)
+				}
+
+				Item {
+					id: delaySection
+
+					readonly property int padding: 14
+					readonly property int rowSpacing: 8
+					readonly property int dividerHeight: 1
+					readonly property int topGap: 2
+					readonly property int bottomTrim: 4
+					readonly property real contentHeight: delayRow.y + delayRow.height + padding - bottomTrim
+					property real openProgress: block.delayed ? 1 : 0
+
+					y: failure.height + previewBox.height + body.height + permission.height
+					width: parent.width
+					height: openProgress === 1 ? contentHeight : Math.round(contentHeight * openProgress)
+					visible: height > 0
+					enabled: block.delayed
+					clip: true
+
+					Behavior on openProgress {
+						enabled: block.ready
+						NumberAnimation { id: delayAnim; duration: Motion.standard; easing.type: Motion.ease }
+					}
+
+					Rectangle {
+						width: parent.width
+						height: delaySection.dividerHeight
+						color: Theme.border
+					}
+
+					Row {
+						id: delayRow
+						x: delaySection.padding
+						y: delaySection.dividerHeight + delaySection.rowSpacing + delaySection.topGap
+						spacing: delaySection.rowSpacing
+
+						PermissionButton {
+							objectName: "toolDelayRunNowButton"
+							iconName: "check"
+							label: qsTr("Run now")
+							keyName: Qt.platform.os === "osx" ? "⌘↵" : "Ctrl+↵"
+							tint: Theme.success
+							textTint: Theme.successText
+							onClicked: block.chat.runNowRequested(block.callId)
+						}
+						PermissionButton {
+							objectName: "toolDelayCancelButton"
+							iconName: "close"
+							label: qsTr("Cancel")
+							keyName: "Esc"
+							tint: Theme.danger
+							textTint: Theme.dangerText
+							onClicked: block.chat.cancelRequested()
+						}
+					}
 				}
 			}
 		}

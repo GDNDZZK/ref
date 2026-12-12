@@ -12,6 +12,7 @@ Block {
 	property bool ready: false
 
 	folding: foldAnim.running
+	defaultBottomGap: Theme.reasoningGap
 	Component.onCompleted: ready = true
 
 	Item {
@@ -30,18 +31,13 @@ Block {
 			width: headerRow.width
 			height: headerRow.implicitHeight
 
-			// Hides the thoughts under the pinned header, across the whole column.
+			// Bottom border under the pinned header; bodyViewport clips thoughts below it so stale opacity never bleeds through.
 			Rectangle {
+				y: parent.height + header.pinnedBottomPadding - 1
 				width: block.columnWidth
-				height: parent.height + header.pinnedBottomPadding
-				color: Theme.background
+				height: 1
+				color: Theme.border
 				visible: header.offset > 0
-
-				Rectangle {
-					anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
-					height: 1
-					color: Theme.border
-				}
 			}
 
 			Row {
@@ -79,72 +75,84 @@ Block {
 			}
 		}
 
+		// Clips thoughts below the pinned header so stale opacity never lets them bleed through it.
 		Item {
-			id: body
+			id: bodyViewport
 
-			readonly property int topGap: 4
-			property bool bodyLoaded: false
-			property real openProgress: block.expanded && bodyLoaded ? 1 : 0
-			readonly property real contentHeight: bodyLoader.item ? (bodyLoader.item as Item).height : 0
+			readonly property real clipTop: header.offset > 0 ? header.offset + header.pinnedBottomPadding : 0
 
-			y: header.height
+			y: header.height + clipTop
 			width: parent.width
-			height: openProgress === 1 ? contentHeight : Math.round(contentHeight * openProgress)
+			height: Math.max(0, body.height - clipTop)
 			clip: true
 
-			Behavior on openProgress {
-				enabled: block.ready
-				NumberAnimation {
-					id: foldAnim
-					duration: Motion.standard
-					easing.type: Motion.ease
-					onRunningChanged: if (!running) block.releaseHeader()
-				}
-			}
+			Item {
+				id: body
 
-			Loader {
-				id: bodyLoader
+				readonly property int topGap: 4
+				property bool bodyLoaded: false
+				property real openProgress: block.expanded && bodyLoaded ? 1 : 0
+				readonly property real contentHeight: bodyLoader.item ? (bodyLoader.item as Item).height : 0
+
+				y: -bodyViewport.clipTop
 				width: parent.width
-				active: block.expanded || body.openProgress > 0
+				height: openProgress === 1 ? contentHeight : Math.round(contentHeight * openProgress)
+				clip: true
 
-				sourceComponent: Item {
-					width: bodyLoader.width
-					height: thoughts.height + body.topGap
-
-					Rectangle {
-						x: 5
-						y: body.topGap
-						width: 2
-						height: thoughts.height
-						radius: 1
-						color: Theme.border
-					}
-
-					ProseText {
-						id: thoughts
-						x: 18
-						y: body.topGap
-						width: parent.width - x
-						streaming: block.streaming
-						textFormat: TextEdit.MarkdownText
-						text: block.content
-						rawMarkdown: block.rawContent
-						color: Theme.textMuted
-						font.pixelSize: Theme.secondaryFontSize
+				Behavior on openProgress {
+					enabled: block.ready
+					NumberAnimation {
+						id: foldAnim
+						duration: Motion.standard
+						easing.type: Motion.ease
+						onRunningChanged: if (!running) block.releaseHeader()
 					}
 				}
-				onLoaded: {
-					if (!block.ready) {
-						body.bodyLoaded = true
-						return
+
+				Loader {
+					id: bodyLoader
+					width: parent.width
+					active: block.expanded || body.openProgress > 0
+
+					sourceComponent: Item {
+						width: bodyLoader.width
+						height: thoughts.height + body.topGap
+
+						Rectangle {
+							x: 5
+							y: body.topGap
+							width: 2
+							height: thoughts.height
+							radius: 1
+							color: Theme.border
+						}
+
+						ProseText {
+							id: thoughts
+							x: 18
+							y: body.topGap
+							width: parent.width - x
+							streaming: block.streaming
+							textFormat: TextEdit.MarkdownText
+							text: block.content
+							rawMarkdown: block.rawContent
+							color: Theme.textMuted
+							font.pixelSize: Theme.secondaryFontSize
+						}
 					}
-					Qt.callLater(() => {
-						if (!bodyLoader || !bodyLoader.item || !block || !block.expanded)
+					onLoaded: {
+						if (!block.ready) {
+							body.bodyLoaded = true
 							return
-						body.bodyLoaded = true
-					})
+						}
+						Qt.callLater(() => {
+							if (!bodyLoader || !bodyLoader.item || !block || !block.expanded)
+								return
+							body.bodyLoaded = true
+						})
+					}
+					onActiveChanged: if (!active) body.bodyLoaded = false
 				}
-				onActiveChanged: if (!active) body.bodyLoaded = false
 			}
 		}
 	}

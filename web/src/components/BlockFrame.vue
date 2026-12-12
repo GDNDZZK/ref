@@ -13,7 +13,13 @@ import { cssEasing } from '../motion/cssEasing.ts'
 import { prefersReducedMotion } from '../motion/reducedMotion.ts'
 import { useFrame } from '../motion/useFrame.ts'
 import { motion } from '../theme/generated/motion.ts'
-const props = defineProps<{ streaming: boolean; fresh: boolean; stale: boolean; meta: boolean }>()
+const props = defineProps<{
+  streaming: boolean
+  fresh: boolean
+  stale: boolean
+  meta: boolean
+  reasoning: boolean
+}>()
 
 const frame = useTemplateRef<HTMLElement>('frame')
 const column = useTemplateRef<HTMLElement>('column')
@@ -68,7 +74,7 @@ function enter(element: HTMLElement): void {
 </script>
 
 <template>
-  <div ref="frame" class="frame" :class="{ stale, meta }">
+  <div ref="frame" class="frame" :class="{ stale, meta, reasoning }">
     <div ref="column" class="column"><slot /></div>
   </div>
 </template>
@@ -81,6 +87,11 @@ function enter(element: HTMLElement): void {
 
 .frame:has(+ .frame) {
   margin-bottom: var(--block-spacing);
+}
+
+/* Reasoning sits close above the tool card or reply that follows it. */
+.frame.reasoning:has(+ .frame) {
+  margin-bottom: var(--reasoning-gap);
 }
 
 /* A message's last content block sits close above its meta row. */

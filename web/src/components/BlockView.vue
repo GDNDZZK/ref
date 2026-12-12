@@ -117,6 +117,7 @@ watch(
     :fresh="fresh"
     :stale="block.stale"
     :meta="block.kind === 'meta'"
+    :reasoning="block.kind === 'reasoning'"
   >
     <UserBlock v-if="block.kind === 'user'" :block="block" :fresh="fresh" />
     <ReasoningBlock v-else-if="block.kind === 'reasoning'" :block="block" />

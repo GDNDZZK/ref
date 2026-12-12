@@ -219,10 +219,8 @@ void TestToolBlock::expandsAndCollapsesToolCard()
 	QQuickItem* card = column->childItems().first();
 	QCOMPARE(card->width(), columnWidth);
 
-	// ToolBlock's card children: header, failure, previewBox, body, permission.
-	const QList<QQuickItem*> cardChildren = card->childItems();
-	QVERIFY(cardChildren.size() >= 4);
-	QQuickItem* body = cardChildren.at(3);
+	QQuickItem* body = card->findChild<QQuickItem*>(u"toolCardBody"_s);
+	QVERIFY(body);
 	QQuickItem* bodyLoader = findLoader(body);
 	QVERIFY(bodyLoader);
 
