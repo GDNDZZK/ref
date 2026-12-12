@@ -83,9 +83,9 @@ function undo(): void {
       <span v-if="block.interrupted" class="fact interrupted">{{ t('meta.interrupted') }}</span>
     </div>
     <div v-else class="facts">
-      <span v-if="isHuman" class="fact agent" :style="{ '--agent': 'var(--accent-text)' }">
-        <StatusDot :running="false" :failed="false" color="var(--accent)" />
-        <span>{{ t('meta.you') }}</span>
+      <span v-if="isHuman" class="fact human">
+        <span class="human-ring" aria-hidden="true" />
+        <span class="human-name">{{ t('meta.you') }}</span>
       </span>
       <span class="fact" :title="fullDate">
         <span v-if="isHuman" class="sep">·</span>
@@ -151,6 +151,26 @@ function undo(): void {
 
 .agent-name {
   text-transform: capitalize;
+}
+
+.human {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+}
+
+.human-ring {
+  width: var(--status-dot-size);
+  height: var(--status-dot-size);
+  border-radius: 50%;
+  border: 1.5px solid currentColor;
+  box-sizing: border-box;
+  flex: none;
+}
+
+.human-name {
+  font-weight: 600;
 }
 
 .variant,
