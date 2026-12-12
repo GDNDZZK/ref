@@ -7216,7 +7216,8 @@ void TestMainWindow::sessionMessagesFoldRenderRichContentAndJumpToSource()
 			const qreal chatTop = chatView->mapToScene(QPointF(0.0, 0.0)).y();
 			const qreal chatBottom = chatTop + chatView->height();
 			const qreal ptY = target->mapToScene(localPt).y();
-			return ptY >= chatTop + 4.0 && ptY <= chatBottom - 4.0;
+			const qreal minVisibleY = chatView->property("atYBeginning").toBool() ? 4.0 : 48.0;
+			return ptY >= chatTop + minVisibleY && ptY <= chatBottom - 4.0;
 		};
 		if(!inChatViewport() || (chatView->property("following").toBool() && !chatView->property("atYEnd").toBool()))
 		{
@@ -7225,7 +7226,7 @@ void TestMainWindow::sessionMessagesFoldRenderRichContentAndJumpToSource()
 			const qreal targetY = target->mapToItem(chatContentItem, QPointF(0.0, 0.0)).y();
 			const qreal minY = chatView->property("minContentY").toReal();
 			const qreal maxY = chatView->property("maxContentY").toReal();
-			const qreal desiredY = std::clamp(targetY - 24.0, minY, maxY);
+			const qreal desiredY = std::clamp(targetY - 64.0, minY, maxY);
 			QMetaObject::invokeMethod(chatView, "scrollTo", Q_ARG(QVariant, desiredY), Q_ARG(QVariant, false));
 		}
 		QTRY_VERIFY(inChatViewport());

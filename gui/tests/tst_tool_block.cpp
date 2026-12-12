@@ -1091,7 +1091,7 @@ void TestToolBlock::windowedScrubberStaysAnchoredWhileJumpInflight()
 	QTRY_VERIFY(!scrollBar->property("frozen").toBool());
 
 	const QPoint handleCenter = handle->mapToScene(QPointF(handle->width() / 2.0, handle->height() / 2.0)).toPoint();
-	const QPoint barTarget = scrollBar->mapToScene(QPointF(scrollBar->width() / 2.0, handle->height() / 2.0 + 30.0)).toPoint();
+	const QPoint barTarget = scrollBar->mapToScene(QPointF(scrollBar->width() / 2.0, handle->height() / 2.0 + 80.0)).toPoint();
 	QTest::mouseMove(&window, handleCenter);
 	QTest::mousePress(&window, Qt::LeftButton, Qt::NoModifier, handleCenter);
 	QTRY_VERIFY(scrollBar->property("pressed").toBool());
