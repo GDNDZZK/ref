@@ -28,6 +28,7 @@ const now = useNow()
 const lit = computed(() => hoveredMessageId.value === props.block.messageId)
 const assistant = computed(() => props.block.role === 'assistant')
 const isHuman = computed(() => !assistant.value && props.block.source === 'human')
+const agentName = computed(() => props.block.agent ?? '')
 const color = computed(() =>
   props.block.failed
     ? 'var(--text-muted)'

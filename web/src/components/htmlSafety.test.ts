@@ -189,6 +189,8 @@ describe('rendered text', () => {
           senderName: undefined,
           peerMessageId: undefined,
           opensTurn: false,
+          time: 0,
+          copyable: true,
           images: [],
         }
         const wrapper = mountWith(UserBlockView, { block, fresh: false })
@@ -214,6 +216,8 @@ describe('rendered text', () => {
           senderName: source === 'peer' ? 'worker' : 'main',
           peerMessageId: undefined,
           opensTurn: true,
+          time: 0,
+          copyable: true,
           images: [],
         }
         const wrapper = mountWith(UserBlockView, { block, fresh: false })

@@ -176,6 +176,8 @@ describe('ImageLightbox', () => {
           senderName: undefined,
           peerMessageId: undefined,
           opensTurn: false,
+          time: 0,
+          copyable: true,
           images: [{ id: 'img_1', name: 'a.png', mime: 'image/png', size: 120 }],
         },
         {
@@ -190,6 +192,8 @@ describe('ImageLightbox', () => {
           senderName: undefined,
           peerMessageId: undefined,
           opensTurn: true,
+          time: 0,
+          copyable: true,
           images: [{ id: 'img_2', name: 'b.png', mime: 'image/png', size: 240 }],
         },
       ]
