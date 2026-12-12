@@ -215,7 +215,7 @@ describe('UpdateDialog', () => {
     })
 
     expect(wrapper.find('.apply-btn').exists()).toBe(false)
-    expect(wrapper.get('.check-btn').exists()).toBe(true)
+    expect(wrapper.find('.check-btn').exists()).toBe(true)
     expect(wrapper.get('.github-btn').attributes('target')).toBe('_blank')
     expect(wrapper.get('.github-btn').attributes('rel')).toBe('noopener noreferrer')
     expect(wrapper.text()).toContain('Development build')
