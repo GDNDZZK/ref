@@ -50,6 +50,7 @@ pub mod cmd {
     pub const WINDOW: &str = "window";
     pub const PIN: &str = "pin";
     pub const JUMP: &str = "jump";
+    pub const UPDATE: &str = "update";
 }
 
 fn cwd_basename(cwd: &str) -> Option<&str> {

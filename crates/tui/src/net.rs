@@ -30,6 +30,14 @@ pub enum NetEvent {
     Status(String),
     /// Non-fatal transport warning (e.g. malformed server frame).
     Warn(String),
+    /// Broadcast update status or progress.
+    UpdateStatus(ref_proto::UpdateStatusInfo),
+    /// Server is about to replace binaries and restart/relaunch.
+    UpdateApplying {
+        from_version: String,
+        to_version: String,
+        relaunch: bool,
+    },
     Frame(ServerFrame),
 }
 /// Handle used by the app to send frames and switch backend targets.
@@ -210,7 +218,22 @@ async fn pump(
                             }
                         }
                         Ok(Some(Incoming::Frame(frame))) => {
-                            if events.send(NetEvent::Frame(*frame)).is_err() {
+                            let ev = match *frame {
+                                ServerFrame::UpdateStatus { status } => {
+                                    NetEvent::UpdateStatus(status)
+                                }
+                                ServerFrame::UpdateApplying {
+                                    from_version,
+                                    to_version,
+                                    relaunch,
+                                } => NetEvent::UpdateApplying {
+                                    from_version,
+                                    to_version,
+                                    relaunch,
+                                },
+                                other => NetEvent::Frame(other),
+                            };
+                            if events.send(ev).is_err() {
                                 return PumpExit::Stop;
                             }
                         }
@@ -345,6 +368,11 @@ pub async fn run_with_control(
                 cwd: cwd.clone(),
                 token: backend.endpoint.token.clone(),
                 notify: Vec::new(),
+                client_pid: Some(std::process::id()),
+                relaunch_args: Some(std::env::args().skip(1).collect()),
+                client_cwd: std::env::current_dir()
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned()),
             },
         };
         let txt = match serde_json::to_string(&hello) {

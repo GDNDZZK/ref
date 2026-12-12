@@ -1,0 +1,6 @@
+{
+  "kind": "update_applying",
+  "from_version": "0.2.6",
+  "to_version": "0.2.7",
+  "relaunch": true
+}

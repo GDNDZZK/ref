@@ -110,6 +110,7 @@ fn empty_config_has_builtins() {
     assert!(c.retry_parse_error_text);
     assert!(c.images_auto_resize);
     assert!(c.compaction.auto);
+    assert_eq!(c.update, UpdateConfig::default());
     assert!(c.config_dirs.contains(&fx.home().join(".config/opencode")));
     assert!(c.config_dirs.contains(&fx.proj()));
     assert!(
@@ -1362,4 +1363,125 @@ fn project_config_overrides_top_level_proxy() {
     let c = fx.load();
     assert_eq!(c.proxy, ProxyConfig::System);
     assert_eq!(c.providers["p"].proxy, ProxyConfig::System);
+}
+
+#[test]
+fn update_config_defaults_values_and_case_insensitive_check() {
+    let fx = Fx::new();
+    let c = fx.load();
+    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    assert_eq!(c.update.check, UpdateCheckMode::Startup);
+    assert!(!c.update.prerelease);
+    assert!(!c.update.auto_download);
+
+    fx.write_global_config(
+        r#"{"update": {"check": "manual", "prerelease": true, "auto_download": true}}"#,
+    );
+    let c = fx.load();
+    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    assert_eq!(c.update.check, UpdateCheckMode::Manual);
+    assert!(c.update.prerelease);
+    assert!(c.update.auto_download);
+
+    for (raw, expected) in [
+        ("STARTUP", UpdateCheckMode::Startup),
+        ("Manual", UpdateCheckMode::Manual),
+        ("  oFf ", UpdateCheckMode::Off),
+    ] {
+        fx.write_global_config(&format!(r#"{{"update": {{"check": "{raw}"}}}}"#));
+        let c = fx.load();
+        assert!(c.warnings.is_empty(), "{raw}: {:?}", c.warnings);
+        assert_eq!(c.update.check, expected, "{raw}");
+    }
+
+    fx.write_global_config(
+        r#"{"update": {"check": null, "prerelease": null, "auto_download": null}}"#,
+    );
+    let c = fx.load();
+    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    assert_eq!(c.update, UpdateConfig::default());
+
+    fx.write_global_config(r#"{"update": null}"#);
+    let c = fx.load();
+    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    assert_eq!(c.update, UpdateConfig::default());
+}
+
+#[test]
+fn update_config_invalid_values_warn_and_keep_defaults() {
+    let fx = Fx::new();
+    fx.write_global_config(r#"{"update": "startup"}"#);
+    let c = fx.load();
+    assert_eq!(c.update, UpdateConfig::default());
+    assert!(
+        c.warnings.iter().any(|w| w == "update: expected an object"),
+        "{:?}",
+        c.warnings
+    );
+
+    fx.write_global_config(
+        r#"{"update": {"check": "weekly", "prerelease": "yes", "auto_download": 1}}"#,
+    );
+    let c = fx.load();
+    assert_eq!(c.update, UpdateConfig::default());
+    assert!(
+        c.warnings
+            .iter()
+            .any(|w| w == r#"update.check: expected "startup", "manual", or "off""#),
+        "{:?}",
+        c.warnings
+    );
+    assert!(
+        c.warnings
+            .iter()
+            .any(|w| w == "update.prerelease must be true or false"),
+        "{:?}",
+        c.warnings
+    );
+    assert!(
+        c.warnings
+            .iter()
+            .any(|w| w == "update.auto_download must be true or false"),
+        "{:?}",
+        c.warnings
+    );
+
+    fx.write_global_config(r#"{"update": {"check": 123}}"#);
+    let c = fx.load();
+    assert_eq!(c.update.check, UpdateCheckMode::Startup);
+    assert!(
+        c.warnings
+            .iter()
+            .any(|w| w == r#"update.check: expected "startup", "manual", or "off""#),
+        "{:?}",
+        c.warnings
+    );
+}
+
+#[test]
+fn project_config_overrides_top_level_update() {
+    let fx = Fx::new();
+    fx.write(
+        "home/.config/ref/ref.json",
+        r#"{"update": {"check": "manual", "prerelease": true, "auto_download": false}}"#,
+    );
+    fx.write(
+        "proj/ref.json",
+        r#"{"update": {"check": "off", "auto_download": true}}"#,
+    );
+    let c = fx.load();
+    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    assert_eq!(c.update.check, UpdateCheckMode::Off);
+    assert!(c.update.prerelease);
+    assert!(c.update.auto_download);
+
+    fx.write(
+        "proj/ref.json",
+        r#"{"update": {"check": null, "prerelease": null}}"#,
+    );
+    let c = fx.load();
+    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    assert_eq!(c.update.check, UpdateCheckMode::Startup);
+    assert!(!c.update.prerelease);
+    assert!(!c.update.auto_download);
 }

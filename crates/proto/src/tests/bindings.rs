@@ -23,6 +23,8 @@ fn export(cfg: &Config) {
     McpServerStatus::export_all(cfg).expect("McpServerStatus");
     NamedImage::export_all(cfg).expect("NamedImage");
     InstanceInfo::export_all(cfg).expect("InstanceInfo");
+    UpdateStatusInfo::export_all(cfg).expect("UpdateStatusInfo");
+    ReleaseListPage::export_all(cfg).expect("ReleaseListPage");
 }
 
 /// `index.ts`: one re-export per generated type, plus the protocol version.

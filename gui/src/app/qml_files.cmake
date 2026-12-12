@@ -110,6 +110,7 @@ set(REFGUI_APP_QML_NAMES
 	DeleteHistoryDialog.qml
 	StashDialog.qml
 	BackendDialog.qml
+	UpdateDialog.qml
 	FloatingBallWindow.qml
 	Icon.qml
 	Theme.qml

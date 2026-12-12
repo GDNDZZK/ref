@@ -118,6 +118,7 @@ CommandRegistry::CommandRegistry(QObject* parent)
 		{.id = u"help"_s, .title = QT_TRANSLATE_NOOP("Commands", "Keybindings and commands"), .slash = {u"help"_s}, .shortcut = u"Ctrl+Shift+H"_s, .category = Help, .icon = u"info-16"_s, .needs = Need::Nothing},
 		{.id = u"settings"_s, .title = QT_TRANSLATE_NOOP("Commands", "Settings"), .shortcut = u"Ctrl+Shift+S"_s, .category = Help, .icon = u"sliders-20"_s, .needs = Need::Nothing},
 		{.id = u"backend"_s, .title = QT_TRANSLATE_NOOP("Commands", "Switch backend…"), .slash = {u"backend"_s, u"server"_s}, .category = Help, .icon = u"globe-16"_s, .needs = Need::Nothing},
+		{.id = u"update"_s, .title = QT_TRANSLATE_NOOP("Commands", "Updates & Release Notes"), .slash = {u"update"_s, u"updates"_s}, .category = Help, .icon = u"info-16"_s, .needs = Connected},
 		{.id = u"palette"_s, .title = QT_TRANSLATE_NOOP("Commands", "Command palette"), .shortcut = u"Ctrl+P"_s, .category = Help, .icon = u"command-20"_s, .needs = Need::Nothing},
 	};
 	for(Entry entry : builtins)

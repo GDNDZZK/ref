@@ -382,6 +382,9 @@ async fn late_question_reply_over_websocket_carries_error_code() {
             cwd: work.to_string_lossy().into(),
             token: None,
             notify: vec![],
+            client_pid: None,
+            relaunch_args: None,
+            client_cwd: None,
         },
     )
     .await;

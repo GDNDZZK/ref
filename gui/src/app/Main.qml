@@ -96,7 +96,7 @@ Window {
 	onWidthChanged: if (restored && visibility === Window.Windowed) Workspace.settings.windowWidth = width
 	onHeightChanged: if (restored && visibility === Window.Windowed) Workspace.settings.windowHeight = height
 	onClosing: close => {
-		if (Workspace.smoke || window.allowDirtyWindowClose)
+		if (Workspace.smoke || window.allowDirtyWindowClose || Workspace.updateApplying)
 			return
 		if (!dialogs.requestWindowClose())
 			close.accepted = false

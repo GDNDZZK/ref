@@ -173,6 +173,62 @@ HistoryChange readHistoryChange(const Fields& fields)
 	failUnknown(fields.childPath("kind"_L1), u"unknown history change kind \"%1\""_s.arg(kind));
 }
 
+std::optional<quint64> readOptionalUnsigned(const Fields& fields, QLatin1StringView key)
+{
+	const std::optional<qint64> raw = fields.optionalInteger(key);
+	if(!raw)
+	{
+		return std::nullopt;
+	}
+	if(*raw < 0)
+	{
+		fail(fields.childPath(key), u"expected a non-negative integer"_s);
+	}
+	return static_cast<quint64>(*raw);
+}
+
+std::optional<quint32> readOptionalU32(const Fields& fields, QLatin1StringView key)
+{
+	const std::optional<quint64> raw = readOptionalUnsigned(fields, key);
+	if(!raw)
+	{
+		return std::nullopt;
+	}
+	return static_cast<quint32>(std::min<quint64>(*raw, std::numeric_limits<quint32>::max()));
+}
+
+UpdateStatusInfo readUpdateStatusInfo(const Fields& fields)
+{
+	return {.currentVersion = fields.string("current_version"_L1),
+	        .isReleaseBuild = fields.booleanOr("is_release_build"_L1, false),
+	        .releaseTarget = fields.optionalString("release_target"_L1),
+	        .latestVersion = fields.optionalString("latest_version"_L1),
+	        .latestTag = fields.optionalString("latest_tag"_L1),
+	        .latestUrl = fields.optionalString("latest_url"_L1),
+	        .latestPrerelease = fields.booleanOr("latest_prerelease"_L1, false),
+	        .hasUpdate = fields.booleanOr("has_update"_L1, false),
+	        .canApplyUpdate = fields.booleanOr("can_apply_update"_L1, false),
+	        .cannotApplyReason = fields.optionalString("cannot_apply_reason"_L1),
+	        .phase = fields.optionalString("phase"_L1).value_or(u"idle"_s),
+	        .downloadedBytes = readOptionalUnsigned(fields, "downloaded_bytes"_L1).value_or(0),
+	        .totalBytes = readOptionalUnsigned(fields, "total_bytes"_L1),
+	        .error = fields.optionalString("error"_L1),
+	        .checkedAt = fields.optionalInteger("checked_at"_L1),
+	        .justUpdatedFrom = fields.optionalString("just_updated_from"_L1)};
+}
+
+ReleaseSummary readReleaseSummary(const Fields& fields)
+{
+	return {.tag = fields.string("tag"_L1),
+	        .name = fields.optionalString("name"_L1).value_or(QString()),
+	        .body = fields.optionalString("body"_L1).value_or(QString()),
+	        .publishedAt = fields.optionalString("published_at"_L1).value_or(QString()),
+	        .htmlUrl = fields.optionalString("html_url"_L1).value_or(QString()),
+	        .prerelease = fields.booleanOr("prerelease"_L1, false),
+	        .isCurrent = fields.booleanOr("is_current"_L1, false),
+	        .hasMatchingAsset = fields.booleanOr("has_matching_asset"_L1, false)};
+}
+
 ServerFrame readServerFrame(const Fields& fields)
 {
 	const QString kind = fields.string("kind"_L1);
@@ -238,6 +294,16 @@ ServerFrame readServerFrame(const Fields& fields)
 			out.total = static_cast<int>(std::min<qint64>(*totalRaw, static_cast<qint64>(std::numeric_limits<int>::max())));
 		}
 		return out;
+	}
+	if(kind == "update_status"_L1)
+	{
+		return UpdateStatusFrame{.status = readUpdateStatusInfo(fields.child("status"_L1))};
+	}
+	if(kind == "update_applying"_L1)
+	{
+		return UpdateApplyingFrame{.fromVersion = fields.string("from_version"_L1),
+		                           .toVersion = fields.string("to_version"_L1),
+		                           .relaunch = fields.booleanOr("relaunch"_L1, false)};
 	}
 	failUnknown(fields.childPath("kind"_L1), u"unknown frame kind \"%1\""_s.arg(kind));
 }
@@ -469,6 +535,23 @@ Parsed<RestoreGroupMemberResult> parseRestoreGroupMemberResult(const QJsonObject
 		const json::Fields fields = json::resultFields(result);
 		return RestoreGroupMemberResult{.restored = fields.booleanOr("restored"_L1, false),
 		                                .groups = fields.listOrEmpty<StashGroup>("groups"_L1, json::readStashGroup)};
+	});
+}
+
+Parsed<UpdateStatusInfo> parseUpdateStatusResult(const QJsonObject& result)
+{
+	return json::guarded([&] { return json::readUpdateStatusInfo(json::resultFields(result).child("status"_L1)); });
+}
+
+Parsed<ReleaseListPage> parseReleaseListResult(const QJsonObject& result)
+{
+	return json::guarded([&] {
+		const json::Fields fields = json::resultFields(result);
+		return ReleaseListPage{.releases = fields.listOrEmpty<ReleaseSummary>("releases"_L1, json::readReleaseSummary),
+		                       .page = json::readOptionalU32(fields, "page"_L1).value_or(1),
+		                       .nextPage = json::readOptionalU32(fields, "next_page"_L1),
+		                       .hasMore = fields.booleanOr("has_more"_L1, false),
+		                       .includePrerelease = fields.booleanOr("include_prerelease"_L1, false)};
 	});
 }
 

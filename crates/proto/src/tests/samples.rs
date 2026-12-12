@@ -626,3 +626,55 @@ pub fn stash_group() -> StashGroup {
         }],
     }
 }
+
+pub fn update_status_info() -> UpdateStatusInfo {
+    UpdateStatusInfo {
+        current_version: "0.2.6".into(),
+        is_release_build: true,
+        release_target: Some("x86_64-unknown-linux-gnu".into()),
+        latest_version: Some("0.2.7".into()),
+        latest_tag: Some("v0.2.7".into()),
+        latest_url: Some("https://github.com/GDNDZZK/ref/releases/tag/v0.2.7".into()),
+        latest_prerelease: false,
+        has_update: true,
+        can_apply_update: true,
+        cannot_apply_reason: None,
+        phase: UpdatePhase::Idle,
+        downloaded_bytes: 0,
+        total_bytes: None,
+        error: None,
+        checked_at: Some(T0 + 120 * SECOND),
+        just_updated_from: None,
+    }
+}
+
+pub fn release_list_page() -> ReleaseListPage {
+    ReleaseListPage {
+        releases: vec![
+            ReleaseSummary {
+                tag: "v0.2.7".into(),
+                name: "v0.2.7".into(),
+                body: "### Highlights\n- Built-in updater and proxy support.".into(),
+                published_at: "2026-03-01T12:00:00Z".into(),
+                html_url: "https://github.com/GDNDZZK/ref/releases/tag/v0.2.7".into(),
+                prerelease: false,
+                is_current: false,
+                has_matching_asset: true,
+            },
+            ReleaseSummary {
+                tag: "v0.2.6".into(),
+                name: "v0.2.6".into(),
+                body: "### Highlights\n- Initial release notes.".into(),
+                published_at: "2026-02-15T08:30:00Z".into(),
+                html_url: "https://github.com/GDNDZZK/ref/releases/tag/v0.2.6".into(),
+                prerelease: false,
+                is_current: true,
+                has_matching_asset: true,
+            },
+        ],
+        page: 1,
+        next_page: Some(2),
+        has_more: true,
+        include_prerelease: false,
+    }
+}

@@ -2,6 +2,9 @@
 
 #include "client/instance_files.h"
 
+#include <QCoreApplication>
+#include <QDir>
+
 #include <utility>
 
 using namespace Qt::StringLiterals;
@@ -186,7 +189,14 @@ QCoro::Task<std::expected<Endpoint, QString>> Backend::connectOnce(quint64 gener
 QCoro::Task<launcher::ConnectAttempt> Backend::tryConnect(const Endpoint& endpoint, std::chrono::milliseconds timeout)
 {
 	m_helloNotifyKinds = m_notifyKinds;
-	const Result<proto::HelloResult> hello = co_await m_client.open(endpoint, m_cwd, timeout, m_helloNotifyKinds);
+	const std::optional<qint64> clientPid = QCoreApplication::instance() != nullptr
+	    ? std::optional<qint64>(QCoreApplication::applicationPid())
+	    : std::nullopt;
+	const QStringList relaunchArgs = QCoreApplication::instance() != nullptr
+	    ? QCoreApplication::arguments().mid(1)
+	    : QStringList{};
+	const QString clientCwd = QDir::currentPath();
+	const Result<proto::HelloResult> hello = co_await m_client.open(endpoint, m_cwd, timeout, m_helloNotifyKinds, clientPid, relaunchArgs, clientCwd);
 	if(!hello)
 	{
 		co_return std::unexpected(hello.error());

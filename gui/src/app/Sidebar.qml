@@ -1147,6 +1147,30 @@ Rectangle {
 				spacing: 4
 
 				IconButton {
+					id: sidebarUpdateButton
+					objectName: "sidebarUpdateButton"
+					visible: Workspace.hasUpdate
+					buttonSize: 32
+					iconName: "info"
+					iconSize: 16
+					iconColor: Theme.accentText
+					tooltipText: (Workspace.updateStatus.latestVersion ?? "") !== ""
+						? qsTr("Update available: %1").arg(Workspace.updateStatus.latestVersion)
+						: qsTr("Update available")
+					Accessible.name: qsTr("Updates & Release Notes")
+					onClicked: Workspace.openDialog(DialogId.update)
+
+					Rectangle {
+						anchors { top: parent.top; right: parent.right; topMargin: 4; rightMargin: 4 }
+						width: 7
+						height: 7
+						radius: 3.5
+						color: Theme.accent
+						border.width: 1
+						border.color: Theme.surface
+					}
+				}
+				IconButton {
 					buttonSize: 32
 					iconName: "retry"
 					iconSize: 16

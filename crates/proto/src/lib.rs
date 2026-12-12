@@ -22,11 +22,22 @@ use ts_rs::TS;
 pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Display version of the ref build: `REF_VERSION` env var (injected by CI from the git tag,
-/// e.g. `0.2.6-rc.4`) when non-empty, else `CARGO_PKG_VERSION`.
+/// e.g. `0.2.6-rc.4`) when non-empty, else `<CARGO_PKG_VERSION>-dev`.
 pub const APP_VERSION: &str = match option_env!("REF_VERSION") {
     Some(v) if !v.is_empty() => v,
-    _ => env!("CARGO_PKG_VERSION"),
+    _ => concat!(env!("CARGO_PKG_VERSION"), "-dev"),
 };
+
+/// Target triple injected by CI on tag releases (`REF_RELEASE_TARGET`), or `None` for local/dev builds.
+pub const RELEASE_TARGET: Option<&str> = match option_env!("REF_RELEASE_TARGET") {
+    Some(v) if !v.is_empty() => Some(v),
+    _ => None,
+};
+
+/// True when built from a release tag with a known `REF_RELEASE_TARGET` and non-`-dev` version.
+pub fn is_release_build() -> bool {
+    RELEASE_TARGET.is_some() && !APP_VERSION.contains("-dev")
+}
 
 /// The error of a `QuestionReply` for a question that is not pending (answered elsewhere
 /// already). Clients compare with `ERR_NO_PENDING_QUESTION` first, falling back to this text.
@@ -1132,6 +1143,12 @@ pub enum Request {
         /// Notification kinds this connection is willing to show; empty = none.
         #[serde(default)]
         notify: Vec<NotifyKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_pid: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relaunch_args: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_cwd: Option<String>,
     },
     /// -> `{config: ServerConfigInfo}`
     GetConfig {
@@ -1523,6 +1540,33 @@ pub enum Request {
     ResolveSessions {
         queries: Vec<String>,
     },
+    // Current update checker / updater status. -> `{status: UpdateStatusInfo}`
+    GetUpdateStatus,
+    // Trigger an update check against GitHub releases. -> `{status: UpdateStatusInfo}`
+    CheckUpdate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        force: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_prerelease: Option<bool>,
+    },
+    // Paginated GitHub release list. -> `ReleaseListPage`
+    ListReleases {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        per_page: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_prerelease: Option<bool>,
+    },
+    // Download, verify, and apply a release update. -> `{status: UpdateStatusInfo}`
+    ApplyUpdate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_prerelease: Option<bool>,
+    },
+    // Clear the post-update banner marker (`just_updated_from`). -> `{status: UpdateStatusInfo}`
+    AckUpdated,
 }
 
 // ---------------------------------------------------------------------------
@@ -1553,9 +1597,14 @@ pub enum ServerFrame {
         event: SessionEvent,
     },
     /// Live session list changed (sent to every client).
-    Sessions { sessions: Vec<SessionInfo> },
+    Sessions {
+        sessions: Vec<SessionInfo>,
+    },
     /// Transient notice for the user.
-    Toast { level: ToastLevel, text: String },
+    Toast {
+        level: ToastLevel,
+        text: String,
+    },
     /// A system notification for a connection that asked for `notify_kind` and whose user is not
     /// looking at the session. `detail`: tool name (permission), error text (turn_error),
     /// null (turn_done). Clients build the notification text themselves.
@@ -1572,7 +1621,9 @@ pub enum ServerFrame {
         warnings: Vec<String>,
     },
     /// Stash groups changed (sent to every client).
-    GroupsChanged { groups: Vec<StashGroup> },
+    GroupsChanged {
+        groups: Vec<StashGroup>,
+    },
     /// Persisted history metadata changed (e.g. closed, deleted, pinned, or unpinned).
     HistoryChanged {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1581,6 +1632,16 @@ pub enum ServerFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional = nullable)]
         total: Option<usize>,
+    },
+    // Broadcast when update status or download progress changes.
+    UpdateStatus {
+        status: UpdateStatusInfo,
+    },
+    // Broadcast right before the server replaces binaries and restarts/relaunches.
+    UpdateApplying {
+        from_version: String,
+        to_version: String,
+        relaunch: bool,
     },
 }
 
@@ -1591,6 +1652,64 @@ pub enum HistoryChange {
     Deleted { session_id: String },
     Pinned { session: SessionInfo },
     Reload,
+}
+
+// Update phase reported in UpdateStatusInfo.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdatePhase {
+    #[default]
+    Idle,
+    Checking,
+    Downloading,
+    Verifying,
+    Extracting,
+    Applying,
+    Error,
+}
+
+// Summary of one GitHub release entry in ReleaseListPage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ReleaseSummary {
+    pub tag: String,
+    pub name: String,
+    pub body: String,
+    pub published_at: String,
+    pub html_url: String,
+    pub prerelease: bool,
+    pub is_current: bool,
+    pub has_matching_asset: bool,
+}
+
+// Paginated release list returned by Request::ListReleases.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ReleaseListPage {
+    pub releases: Vec<ReleaseSummary>,
+    pub page: u32,
+    pub next_page: Option<u32>,
+    pub has_more: bool,
+    pub include_prerelease: bool,
+}
+
+// Current update status returned by update RPCs and ServerFrame::UpdateStatus.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct UpdateStatusInfo {
+    pub current_version: String,
+    pub is_release_build: bool,
+    pub release_target: Option<String>,
+    pub latest_version: Option<String>,
+    pub latest_tag: Option<String>,
+    pub latest_url: Option<String>,
+    pub latest_prerelease: bool,
+    pub has_update: bool,
+    pub can_apply_update: bool,
+    pub cannot_apply_reason: Option<String>,
+    pub phase: UpdatePhase,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub error: Option<String>,
+    pub checked_at: Option<i64>,
+    pub just_updated_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

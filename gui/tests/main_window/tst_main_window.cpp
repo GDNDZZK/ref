@@ -110,6 +110,17 @@ public:
 	}
 	QList<std::pair<quint64, quint64>> rangeRequests() const { return m_rangeRequests; }
 	void clearRangeRequests() { m_rangeRequests.clear(); }
+	void setUpdateStatus(const QJsonObject& status) { m_updateStatus = status; }
+	void setReleasesPage(int page, const QJsonObject& payload) { m_releasesPages.insert(page, payload); }
+	void pushUpdateStatus(const QJsonObject& status) { m_fake.send({{u"kind"_s, u"update_status"_s}, {u"status"_s, status}}); }
+	void pushUpdateApplying(const QString& fromVersion, const QString& toVersion, bool relaunch)
+	{
+		m_fake.send({{u"kind"_s, u"update_applying"_s},
+		             {u"from_version"_s, fromVersion},
+		             {u"to_version"_s, toVersion},
+		             {u"relaunch"_s, relaunch}});
+	}
+	QList<QJsonObject> updateRequests() const { return m_updateRequests; }
 private:
 	QJsonArray list() const
 	{
@@ -648,10 +659,65 @@ private:
 			}
 			m_fake.respond(request, {{u"resolved"_s, resolved}});
 		}
+		else if(op == u"get_update_status"_s)
+		{
+			m_updateRequests.append(request);
+			m_fake.respond(request, {{u"status"_s, currentUpdateStatus()}});
+		}
+		else if(op == u"check_update"_s)
+		{
+			m_updateRequests.append(request);
+			m_fake.respond(request, {{u"status"_s, currentUpdateStatus()}});
+		}
+		else if(op == u"list_releases"_s)
+		{
+			m_updateRequests.append(request);
+			const int page = request.value(u"page"_s).toInt(1);
+			const bool includePrerelease = request.value(u"include_prerelease"_s).toBool(false);
+			QJsonObject payload = m_releasesPages.value(page);
+			if(payload.isEmpty())
+			{
+				payload = QJsonObject{{u"releases"_s, QJsonArray{}}, {u"page"_s, page}, {u"has_more"_s, false}, {u"include_prerelease"_s, includePrerelease}};
+			}
+			else if(!payload.contains(u"include_prerelease"_s))
+			{
+				payload.insert(u"include_prerelease"_s, includePrerelease);
+			}
+			m_fake.respond(request, payload);
+		}
+		else if(op == u"apply_update"_s)
+		{
+			m_updateRequests.append(request);
+			QJsonObject st = currentUpdateStatus();
+			st[u"phase"_s] = u"downloading"_s;
+			m_updateStatus = st;
+			m_fake.respond(request, {{u"status"_s, st}});
+		}
+		else if(op == u"ack_updated"_s)
+		{
+			m_updateRequests.append(request);
+			QJsonObject st = currentUpdateStatus();
+			st.remove(u"just_updated_from"_s);
+			m_updateStatus = st;
+			m_fake.respond(request, {{u"status"_s, st}});
+		}
 		else
 		{
 			m_fake.respond(request, {});
 		}
+	}
+	QJsonObject currentUpdateStatus() const
+	{
+		if(!m_updateStatus.isEmpty())
+		{
+			return m_updateStatus;
+		}
+		return QJsonObject{{u"current_version"_s, u"0.24.0"_s},
+		                   {u"is_release_build"_s, true},
+		                   {u"has_update"_s, false},
+		                   {u"can_apply_update"_s, true},
+		                   {u"phase"_s, u"idle"_s},
+		                   {u"downloaded_bytes"_s, 0}};
 	}
 
 	FakeBackend& m_fake;
@@ -676,6 +742,9 @@ private:
 	QStringList m_files;
 	QJsonArray m_groups;
 	int m_groupSeq = 0;
+	QJsonObject m_updateStatus;
+	QMap<int, QJsonObject> m_releasesPages;
+	QList<QJsonObject> m_updateRequests;
 };
 
 QJsonArray manyMessagesJson()
@@ -878,6 +947,7 @@ private slots:
 	void undoRemovesTailRowsInOneBatchAndSettlesAtTheNewEnd();
 	void sessionMessagesFoldRenderRichContentAndJumpToSource();
 	void queueStripScrollsManyRowsWithoutDelegateHeightTwitch();
+	void updateDialogSidebarBadgeSettingsAndConfigUpdateSectionWorkWithoutWarnings();
 	void cleanupTestCase();
 };
 
@@ -7832,6 +7902,197 @@ void TestMainWindow::queueStripScrollsManyRowsWithoutDelegateHeightTwitch()
 	}
 
 	QVERIFY2(warningSpy.isEmpty(), "Scrolling QueueStrip with >4 rows emitted QML warnings");
+}
+
+void TestMainWindow::updateDialogSidebarBadgeSettingsAndConfigUpdateSectionWorkWithoutWarnings()
+{
+	MainFixture f;
+	f.workspace->setQuitOnUpdateApplying(false);
+	f.stub.setReleasesPage(1, QJsonObject{{u"releases"_s, QJsonArray{QJsonObject{{u"tag"_s, u"v0.25.0"_s},
+	                                                                             {u"name"_s, u"ref v0.25.0"_s},
+	                                                                             {u"body"_s, u"## What's New\n\n- Built-in updater\n\n```sh\nref --version\n```"_s},
+	                                                                             {u"published_at"_s, u"2026-12-10T10:00:00Z"_s},
+	                                                                             {u"html_url"_s, u"https://github.com/GDNDZZK/ref/releases/tag/v0.25.0"_s},
+	                                                                             {u"prerelease"_s, false},
+	                                                                             {u"is_current"_s, false},
+	                                                                             {u"has_matching_asset"_s, true}}}},
+	                                      {u"page"_s, 1},
+	                                      {u"next_page"_s, 2},
+	                                      {u"has_more"_s, true}});
+	f.stub.setReleasesPage(2, QJsonObject{{u"releases"_s, QJsonArray{QJsonObject{{u"tag"_s, u"v0.24.0"_s},
+	                                                                             {u"name"_s, u"ref v0.24.0"_s},
+	                                                                             {u"body"_s, u"Initial baseline"_s},
+	                                                                             {u"published_at"_s, u"2026-11-20T10:00:00Z"_s},
+	                                                                             {u"html_url"_s, u"https://github.com/GDNDZZK/ref/releases/tag/v0.24.0"_s},
+	                                                                             {u"prerelease"_s, false},
+	                                                                             {u"is_current"_s, true},
+	                                                                             {u"has_matching_asset"_s, true}}}},
+	                                      {u"page"_s, 2},
+	                                      {u"has_more"_s, false}});
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	refgui::mermaid::MermaidService mermaidService;
+	refgui::math::MathService mathService;
+	engine.addImageProvider(u"mermaid"_s, new refgui::mermaid::MermaidImageProvider(&mermaidService));
+	engine.rootContext()->setContextProperty(u"Mermaid"_s, &mermaidService);
+	engine.addImageProvider(u"math"_s, new refgui::math::MathImageProvider(&mathService));
+	engine.rootContext()->setContextProperty(u"MathRenderer"_s, &mathService);
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window != nullptr);
+	window->resize(1100, 720);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	const auto findByName = [](QQuickItem* root, const QString& name) {
+		return findItem(root, [&name](QQuickItem* item) { return item->objectName() == name; });
+	};
+	const auto clickCenter = [&](QQuickItem* item) {
+		const QPoint pt = item->mapToScene(QPointF(item->width() / 2.0, item->height() / 2.0)).toPoint();
+		QTest::mouseMove(window, pt);
+		QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, pt);
+	};
+
+	// Sidebar update badge starts hidden, then appears when UpdateStatusFrame announces a newer release.
+	auto* sidebarBadge = findByName(window->contentItem(), u"sidebarUpdateButton"_s);
+	QVERIFY(sidebarBadge != nullptr);
+	QVERIFY(!sidebarBadge->isVisible());
+
+	const QJsonObject availableStatus{{u"current_version"_s, u"0.24.0"_s},
+	                                  {u"is_release_build"_s, true},
+	                                  {u"release_target"_s, u"x86_64-unknown-linux-gnu"_s},
+	                                  {u"latest_version"_s, u"0.25.0"_s},
+	                                  {u"latest_tag"_s, u"v0.25.0"_s},
+	                                  {u"latest_url"_s, u"https://github.com/GDNDZZK/ref/releases/tag/v0.25.0"_s},
+	                                  {u"has_update"_s, true},
+	                                  {u"can_apply_update"_s, true},
+	                                  {u"phase"_s, u"idle"_s},
+	                                  {u"downloaded_bytes"_s, 0}};
+	f.stub.setUpdateStatus(availableStatus);
+	f.stub.pushUpdateStatus(availableStatus);
+	QTRY_VERIFY(sidebarBadge->isVisible());
+
+	// SettingsDialog displays the Updates section and summary.
+	f.workspace->openDialog(u"settings"_s);
+	QTRY_VERIFY(findByName(window->contentItem(), u"settingsUpdateRow"_s) != nullptr);
+	auto* settingsSummary = findByName(window->contentItem(), u"settingsUpdateSummary"_s);
+	QVERIFY(settingsSummary != nullptr);
+	QVERIFY(settingsSummary->property("text").toString().contains(u"0.25.0"_s));
+	QVERIFY(findByName(window->contentItem(), u"settingsCheckUpdateButton"_s) != nullptr);
+	QVERIFY(findByName(window->contentItem(), u"settingsOpenUpdateDialogButton"_s) != nullptr);
+
+	// UpdateDialog renders status topbar, left release catalog, right RichContent notes, Load More, and direct apply.
+	f.workspace->openDialog(u"update"_s);
+	QQuickItem* updateDialog = nullptr;
+	QQuickItem* updatePanel = nullptr;
+	QTRY_VERIFY([&] {
+		updateDialog = findByName(window->contentItem(), u"updateDialog"_s);
+		updatePanel = updateDialog ? findByName(updateDialog, u"updateDialogPanel"_s) : nullptr;
+		return updateDialog != nullptr && updatePanel != nullptr
+		       && updatePanel->property("shown").toBool()
+		       && qFuzzyCompare(updatePanel->scale(), 1.0)
+		       && qFuzzyCompare(updatePanel->property("dropOffset").toReal() + 1.0, 1.0);
+	}());
+	QTRY_COMPARE(f.workspace->releases().size(), 1);
+	QQuickItem* catalogItem25 = nullptr;
+	QTRY_VERIFY([&] {
+		catalogItem25 = findByName(window->contentItem(), u"releaseCatalogItem_v0.25.0"_s);
+		return catalogItem25 != nullptr && catalogItem25->isVisible() && catalogItem25->height() > 0.0;
+	}());
+	auto* selectedRichContent = findByName(window->contentItem(), u"updateSelectedRichContent"_s);
+	auto* checkBtn = findByName(window->contentItem(), u"updateCheckButton"_s);
+	auto* applyBtn = findByName(window->contentItem(), u"updateApplyButton"_s);
+	auto* prereleaseSwitch = findByName(window->contentItem(), u"updatePrereleaseSwitch"_s);
+	auto* loadMoreBtn = findByName(window->contentItem(), u"updateLoadMoreButton"_s);
+	QVERIFY(selectedRichContent != nullptr);
+	QVERIFY(checkBtn != nullptr);
+	QVERIFY(applyBtn != nullptr);
+	QVERIFY(prereleaseSwitch != nullptr);
+	QVERIFY(loadMoreBtn != nullptr);
+	QTRY_COMPARE(updateDialog->property("selectedTag").toString(), u"v0.25.0"_s);
+	QTRY_VERIFY(selectedRichContent->isVisible() && selectedRichContent->height() > 0.0);
+	QTRY_VERIFY(findItem(selectedRichContent, [](QQuickItem* item) {
+		return QByteArray(item->metaObject()->className()).startsWith("ProseText_QMLTYPE")
+		       && item->property("text").toString().contains(u"Built-in updater"_s);
+	}) != nullptr);
+
+	// Load page 2, keep selection on v0.25.0, then switch to v0.24.0 and verify RichContent updates cleanly.
+	QTRY_VERIFY(loadMoreBtn->isVisible() && loadMoreBtn->width() > 0.0 && loadMoreBtn->height() > 0.0);
+	clickCenter(loadMoreBtn);
+	QTRY_COMPARE(f.workspace->releases().size(), 2);
+	QQuickItem* catalogItem24 = nullptr;
+	QTRY_VERIFY([&] {
+		catalogItem24 = findByName(window->contentItem(), u"releaseCatalogItem_v0.24.0"_s);
+		return catalogItem24 != nullptr && catalogItem24->isVisible() && catalogItem24->height() > 0.0;
+	}());
+	QCOMPARE(updateDialog->property("selectedTag").toString(), u"v0.25.0"_s);
+	clickCenter(catalogItem24);
+	QTRY_COMPARE(updateDialog->property("selectedTag").toString(), u"v0.24.0"_s);
+	QTRY_VERIFY(findItem(selectedRichContent, [](QQuickItem* item) {
+		return QByteArray(item->metaObject()->className()).startsWith("ProseText_QMLTYPE")
+		       && item->property("text").toString().contains(u"Initial baseline"_s);
+	}) != nullptr);
+
+	// Clicking Update now triggers apply_update directly with no confirmation banner.
+	QVERIFY(applyBtn->isVisible() && applyBtn->isEnabled());
+	clickCenter(applyBtn);
+	QCOMPARE(findByName(window->contentItem(), u"updateWorkingConfirmBanner"_s), nullptr);
+	QTRY_VERIFY([&] {
+		for(const QJsonObject& req : f.stub.updateRequests())
+		{
+			if(req.value(u"op"_s).toString() == u"apply_update"_s)
+			{
+				return true;
+			}
+		}
+		return false;
+	}());
+
+	// ConfigDialog General section exposes update.check, update.prerelease, and update.auto_download.
+	f.workspace->openDialog(u"config"_s);
+	QTRY_VERIFY(!f.workspace->configEditor()->isLoading() && f.workspace->configEditor()->revision() >= 0);
+	QTRY_VERIFY(findByName(window->contentItem(), u"generalUpdateCheckSelect"_s) != nullptr);
+	auto* updateCheckSelect = findByName(window->contentItem(), u"generalUpdateCheckSelect"_s);
+	auto* updatePrereleaseSwitch = findByName(window->contentItem(), u"generalUpdatePrereleaseSwitch"_s);
+	auto* updateAutoDownloadSwitch = findByName(window->contentItem(), u"generalUpdateAutoDownloadSwitch"_s);
+	QVERIFY(updateCheckSelect != nullptr);
+	QVERIFY(updatePrereleaseSwitch != nullptr);
+	QVERIFY(updateAutoDownloadSwitch != nullptr);
+	f.workspace->configEditor()->setStringAt({u"update"_s, u"check"_s}, u"manual"_s);
+	f.workspace->configEditor()->setValueAt({u"update"_s, u"prerelease"_s}, true);
+	f.workspace->configEditor()->setValueAt({u"update"_s, u"auto_download"_s}, true);
+	QVERIFY(f.workspace->configEditor()->isDirty());
+	QTRY_COMPARE(updateCheckSelect->property("value").toString(), u"manual"_s);
+	QTRY_COMPARE(updatePrereleaseSwitch->property("checked").toBool(), true);
+	QTRY_COMPARE(updateAutoDownloadSwitch->property("checked").toBool(), true);
+
+	// UpdateApplyingFrame bypasses the dirty-config close guard so the window exits silently for relaunch.
+	const QByteArray prevStateDir = qgetenv("REF_STATE_DIR");
+	qputenv("REF_STATE_DIR", f.dir.path().toUtf8());
+	const auto restoreEnv = qScopeGuard([&prevStateDir] {
+		if(prevStateDir.isEmpty())
+		{
+			qunsetenv("REF_STATE_DIR");
+		}
+		else
+		{
+			qputenv("REF_STATE_DIR", prevStateDir);
+		}
+	});
+	f.stub.pushUpdateApplying(u"0.24.0"_s, u"0.25.0"_s, true);
+	QTRY_VERIFY(f.workspace->isUpdateApplying());
+	QVERIFY(window->close());
+	QVERIFY2(warningSpy.isEmpty(), "Updater UI (Sidebar/Settings/UpdateDialog/ConfigDialog) emitted QML warnings");
 }
 
 QTEST_MAIN(TestMainWindow)

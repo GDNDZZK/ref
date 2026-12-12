@@ -56,6 +56,10 @@ signals:
 	void toastReceived(const proto::ToastFrame& toast);
 	// Configuration was reloaded or modified on the backend.
 	void configChangedReceived(const QStringList& warnings);
+	// Backend update status changed or was pushed.
+	void updateStatusReceived(const proto::UpdateStatusInfo& status);
+	// Backend is applying an update and shutting down for relaunch.
+	void updateApplyingReceived(const proto::UpdateApplyingFrame& applying);
 
 private:
 	void onFrame(const proto::ServerFrame& frame);

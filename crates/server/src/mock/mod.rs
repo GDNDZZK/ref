@@ -262,6 +262,8 @@ async fn start_in(
     opts.idle_timeout = idle_timeout;
     opts.retry_base = retry_base;
     opts.sandbox_cwd = Some(workspace);
+    opts.is_mock = true;
+    opts.state_dir = Some(root.join("state"));
     let allow = vec![ref_proto::LOOPBACK_V4.to_string()];
     let (auth, _) = ws::resolve_hosts(&allow, token);
     crate::start(opts, ref_proto::LOOPBACK_V4, port, auth).await

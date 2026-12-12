@@ -43,7 +43,10 @@ public:
 	QCoro::Task<Result<proto::HelloResult>> open(Endpoint endpoint,
 	                                             QString cwd,
 	                                             std::chrono::milliseconds timeout,
-	                                             QList<proto::NotifyFrame::Kind> notify = {});
+	                                             QList<proto::NotifyFrame::Kind> notify = {},
+	                                             std::optional<qint64> clientPid = std::nullopt,
+	                                             QStringList relaunchArgs = {},
+	                                             QString clientCwd = {});
 	void close();
 	bool isOpen() const;
 
@@ -153,6 +156,11 @@ public:
 	QCoro::Task<Result<QList<proto::StashGroup>>> mergeGroups(QString sourceGroupId, QString targetGroupId);
 	QCoro::Task<Result<proto::RestoreGroupResult>> restoreGroup(QString groupId);
 	QCoro::Task<Result<proto::RestoreGroupMemberResult>> restoreGroupMember(QString groupId, QString sessionId);
+	QCoro::Task<Result<proto::UpdateStatusInfo>> getUpdateStatus();
+	QCoro::Task<Result<proto::UpdateStatusInfo>> checkUpdate(bool force = false, std::optional<bool> includePrerelease = std::nullopt);
+	QCoro::Task<Result<proto::ReleaseListPage>> listReleases(int page = 1, int perPage = 10, std::optional<bool> includePrerelease = std::nullopt);
+	QCoro::Task<Result<proto::UpdateStatusInfo>> applyUpdate(QString tag = {}, std::optional<bool> includePrerelease = std::nullopt);
+	QCoro::Task<Result<proto::UpdateStatusInfo>> ackUpdated();
 	QCoro::Task<Result<void>> shutdown();
 signals:
 	// Every frame but responses, in arrival order.

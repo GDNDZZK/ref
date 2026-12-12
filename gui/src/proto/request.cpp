@@ -46,7 +46,13 @@ QJsonArray toJson(const QList<NotifyFrame::Kind>& kinds)
 
 } // namespace
 
-QJsonObject hello(const QString& client, const QString& cwd, const QString& token, const QList<NotifyFrame::Kind>& notify)
+QJsonObject hello(const QString& client,
+                  const QString& cwd,
+                  const QString& token,
+                  const QList<NotifyFrame::Kind>& notify,
+                  std::optional<qint64> clientPid,
+                  const QStringList& relaunchArgs,
+                  const QString& clientCwd)
 {
 	QJsonObject json = op(u"hello"_s);
 	json.insert(u"client"_s, client);
@@ -54,6 +60,18 @@ QJsonObject hello(const QString& client, const QString& cwd, const QString& toke
 	json.insert(u"cwd"_s, cwd);
 	json.insert(u"token"_s, token);
 	json.insert(u"notify"_s, toJson(notify));
+	if(clientPid)
+	{
+		json.insert(u"client_pid"_s, *clientPid);
+	}
+	if(!relaunchArgs.isEmpty())
+	{
+		json.insert(u"relaunch_args"_s, QJsonArray::fromStringList(relaunchArgs));
+	}
+	if(!clientCwd.isEmpty())
+	{
+		json.insert(u"client_cwd"_s, clientCwd);
+	}
 	return json;
 }
 
@@ -606,6 +624,59 @@ QJsonObject restoreGroupMember(const QString& groupId, const QString& sessionId)
 	json.insert(u"group_id"_s, groupId);
 	json.insert(u"session_id"_s, sessionId);
 	return json;
+}
+
+QJsonObject getUpdateStatus()
+{
+	return op(u"get_update_status"_s);
+}
+
+QJsonObject checkUpdate(bool force, std::optional<bool> includePrerelease)
+{
+	QJsonObject json = op(u"check_update"_s);
+	json.insert(u"force"_s, force);
+	if(includePrerelease)
+	{
+		json.insert(u"include_prerelease"_s, *includePrerelease);
+	}
+	return json;
+}
+
+QJsonObject listReleases(int page, int perPage, std::optional<bool> includePrerelease)
+{
+	QJsonObject json = op(u"list_releases"_s);
+	if(page > 0)
+	{
+		json.insert(u"page"_s, page);
+	}
+	if(perPage > 0)
+	{
+		json.insert(u"per_page"_s, perPage);
+	}
+	if(includePrerelease)
+	{
+		json.insert(u"include_prerelease"_s, *includePrerelease);
+	}
+	return json;
+}
+
+QJsonObject applyUpdate(const QString& tag, std::optional<bool> includePrerelease)
+{
+	QJsonObject json = op(u"apply_update"_s);
+	if(!tag.isEmpty())
+	{
+		json.insert(u"tag"_s, tag);
+	}
+	if(includePrerelease)
+	{
+		json.insert(u"include_prerelease"_s, *includePrerelease);
+	}
+	return json;
+}
+
+QJsonObject ackUpdated()
+{
+	return op(u"ack_updated"_s);
 }
 
 QJsonObject shutdown()

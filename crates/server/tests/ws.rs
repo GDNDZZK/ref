@@ -91,6 +91,9 @@ async fn ws_smoke() {
             cwd: work.to_string_lossy().into(),
             token: Some("sekret".into()),
             notify: Vec::new(),
+            client_pid: None,
+            relaunch_args: None,
+            client_cwd: None,
         },
     )
     .await;
@@ -261,6 +264,9 @@ async fn ws_first_frame_must_be_hello_and_idle_zero_shuts_down() {
             cwd: work.to_string_lossy().into(),
             token: None,
             notify: Vec::new(),
+            client_pid: None,
+            relaunch_args: None,
+            client_cwd: None,
         },
     )
     .await;
@@ -282,6 +288,9 @@ async fn hello(ws: &mut Ws, cwd: &std::path::Path, notify: Vec<NotifyKind>) -> V
         cwd: cwd.to_string_lossy().into(),
         token: None,
         notify,
+        client_pid: None,
+        relaunch_args: None,
+        client_cwd: None,
     };
     send(ws, 1, req).await;
     let (ok, result, err) = response(ws, 1, &mut Vec::new()).await;
@@ -590,6 +599,9 @@ async fn hello_version_mismatch_is_refused_and_does_not_mark_frontend_joined() {
                 cwd: work.to_string_lossy().into(),
                 token: None,
                 notify: Vec::new(),
+                client_pid: None,
+                relaunch_args: None,
+                client_cwd: None,
             },
         )
         .await;
@@ -628,6 +640,9 @@ async fn hello_version_mismatch_is_refused_and_does_not_mark_frontend_joined() {
             cwd: work.to_string_lossy().into(),
             token: Some("wrong".into()),
             notify: Vec::new(),
+            client_pid: None,
+            relaunch_args: None,
+            client_cwd: None,
         },
     )
     .await;
@@ -649,6 +664,9 @@ async fn hello_version_mismatch_is_refused_and_does_not_mark_frontend_joined() {
             cwd: work.to_string_lossy().into(),
             token: None,
             notify: Vec::new(),
+            client_pid: None,
+            relaunch_args: None,
+            client_cwd: None,
         },
     )
     .await;

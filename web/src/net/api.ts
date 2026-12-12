@@ -9,11 +9,13 @@ import type {
   ModelRef,
   NamedImage,
   NotifyKind,
+  ReleaseListPage,
   Request,
   ServerConfigInfo,
   SessionInfo,
   SessionSnapshot,
   StashGroup,
+  UpdateStatusInfo,
 } from '../proto/generated'
 import type { RefConnection } from './connection.ts'
 
@@ -480,5 +482,48 @@ export class RefApi {
     sessionId: string,
   ): Promise<{ restored: boolean; groups: StashGroup[] }> {
     return this.callWhole({ op: 'restore_group_member', group_id: groupId, session_id: sessionId })
+  }
+
+  async getUpdateStatus(): Promise<UpdateStatusInfo> {
+    return this.call({ op: 'get_update_status' }, 'status')
+  }
+
+  async checkUpdate(
+    options: { force?: boolean; includePrerelease?: boolean } = {},
+  ): Promise<UpdateStatusInfo> {
+    return this.call(
+      {
+        op: 'check_update',
+        ...(options.force !== undefined ? { force: options.force } : {}),
+        ...(options.includePrerelease !== undefined ? { include_prerelease: options.includePrerelease } : {}),
+      },
+      'status',
+    )
+  }
+
+  async listReleases(
+    options: { page?: number; perPage?: number; includePrerelease?: boolean } = {},
+  ): Promise<ReleaseListPage> {
+    return this.callWhole({
+      op: 'list_releases',
+      ...(options.page !== undefined ? { page: options.page } : {}),
+      ...(options.perPage !== undefined ? { per_page: options.perPage } : {}),
+      ...(options.includePrerelease !== undefined ? { include_prerelease: options.includePrerelease } : {}),
+    })
+  }
+
+  async applyUpdate(options: { tag?: string; includePrerelease?: boolean } = {}): Promise<UpdateStatusInfo> {
+    return this.call(
+      {
+        op: 'apply_update',
+        ...(options.tag !== undefined ? { tag: options.tag } : {}),
+        ...(options.includePrerelease !== undefined ? { include_prerelease: options.includePrerelease } : {}),
+      },
+      'status',
+    )
+  }
+
+  async ackUpdated(): Promise<UpdateStatusInfo> {
+    return this.call({ op: 'ack_updated' }, 'status')
   }
 }

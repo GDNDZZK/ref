@@ -49,6 +49,14 @@ pub struct HubOptions {
     pub idle_timeout: i64,
     /// Mock mode: every working directory a client asks for is replaced by this one.
     pub(crate) sandbox_cwd: Option<PathBuf>,
+    /// CLI arguments originally passed to `ref-server` (used to relaunch after update).
+    pub server_args: Vec<String>,
+    /// Working directory `ref-server` was started in (used to relaunch after update).
+    pub server_cwd: Option<PathBuf>,
+    /// True when running in `--mock` mode (disables auto-update).
+    pub is_mock: bool,
+    /// Runtime state directory (`<state_dir>` for update cache/resume/instance files).
+    pub state_dir: Option<PathBuf>,
 }
 
 impl HubOptions {
@@ -63,6 +71,10 @@ impl HubOptions {
             mcp_wait: Duration::from_secs(30),
             idle_timeout: IDLE_NEVER,
             sandbox_cwd: None,
+            server_args: Vec::new(),
+            server_cwd: None,
+            is_mock: false,
+            state_dir: None,
         }
     }
 }
@@ -153,6 +165,16 @@ pub struct ConnState {
     /// Counts for the idle timeout (false for `ref-server --status/--stop` control clients).
     pub frontend: bool,
     pub(crate) authed: bool,
+    /// Whether the peer connected over a local loopback interface.
+    pub is_local: bool,
+    /// Client identifier from `Hello.client` (e.g. `ref-tui`, `ref-web`, `ref-gui`).
+    pub client: String,
+    /// Optional client process id from `Hello.client_pid`.
+    pub client_pid: Option<u32>,
+    /// Optional CLI arguments to relaunch this client after an update.
+    pub relaunch_args: Vec<String>,
+    /// Optional working directory of this client process.
+    pub client_cwd: Option<String>,
     pub cwd: String,
     pub fg: HashSet<String>,
     pub watch: HashSet<String>,
@@ -245,6 +267,7 @@ pub struct Hub {
     /// Serializes queries to the lazy persistent shell completion coprocess.
     pub(crate) shell_completer: tokio::sync::Mutex<crate::shell_complete::ShellCompleter>,
     pub instance: Mutex<Option<InstanceInfo>>,
+    pub update: Arc<crate::update::UpdateManager>,
 }
 
 impl Hub {
@@ -252,6 +275,10 @@ impl Hub {
         if let Some(dir) = opts.config_dir.as_deref() {
             crate::config_files::cleanup_incomplete(dir);
         }
+        let update = Arc::new(crate::update::UpdateManager::new(
+            opts.is_mock,
+            opts.state_dir.clone(),
+        ));
         let hub = Arc::new(Hub {
             store: Store::new(opts.data_dir.clone()),
             opts,
@@ -273,6 +300,7 @@ impl Hub {
                 crate::shell_complete::ShellCompleter::default(),
             ),
             instance: Mutex::new(None),
+            update,
         });
         tokio::spawn(broadcaster(Arc::downgrade(&hub)));
         hub
@@ -443,6 +471,37 @@ impl Hub {
                 c.send(ServerFrame::HistoryChanged {
                     change: change.clone(),
                     total,
+                });
+            }
+        }
+    }
+
+    pub fn broadcast_update_status(&self, status: &ref_proto::UpdateStatusInfo) {
+        for c in self.conns() {
+            let (hello, is_local) = {
+                let st = c.lock();
+                (st.hello, st.is_local)
+            };
+            if hello {
+                c.send(ServerFrame::UpdateStatus {
+                    status: crate::update::status_for_connection(status, is_local),
+                });
+            }
+        }
+    }
+
+    pub fn broadcast_update_applying(
+        &self,
+        from_version: String,
+        to_version: String,
+        relaunch: bool,
+    ) {
+        for c in self.conns() {
+            if c.lock().hello {
+                c.send(ServerFrame::UpdateApplying {
+                    from_version: from_version.clone(),
+                    to_version: to_version.clone(),
+                    relaunch,
                 });
             }
         }

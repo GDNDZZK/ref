@@ -115,7 +115,10 @@ void ServerClient::finishConnecting(bool connected)
 QCoro::Task<Result<proto::HelloResult>> ServerClient::open(Endpoint endpoint,
                                                            QString cwd,
                                                            std::chrono::milliseconds timeout,
-                                                           QList<proto::NotifyFrame::Kind> notify)
+                                                           QList<proto::NotifyFrame::Kind> notify,
+                                                           std::optional<qint64> clientPid,
+                                                           QStringList relaunchArgs,
+                                                           QString clientCwd)
 {
 	if(m_socket.state() != QAbstractSocket::UnconnectedState)
 	{
@@ -133,7 +136,7 @@ QCoro::Task<Result<proto::HelloResult>> ServerClient::open(Endpoint endpoint,
 	// Also a backend that never answers Hello is given up on.
 	m_silence.start();
 	m_heartbeatTimer.start(m_heartbeat.tick);
-	const Result<QJsonObject> response = co_await request(proto::request::hello(ClientName, cwd, endpoint.token, notify));
+	const Result<QJsonObject> response = co_await request(proto::request::hello(ClientName, cwd, endpoint.token, notify, clientPid, relaunchArgs, clientCwd));
 	const Result<proto::HelloResult> hello = asResult(response, proto::parseHelloResult);
 	if(!hello)
 	{
@@ -519,6 +522,31 @@ QCoro::Task<Result<proto::RestoreGroupResult>> ServerClient::restoreGroup(QStrin
 QCoro::Task<Result<proto::RestoreGroupMemberResult>> ServerClient::restoreGroupMember(QString groupId, QString sessionId)
 {
 	co_return asResult(co_await request(proto::request::restoreGroupMember(groupId, sessionId)), proto::parseRestoreGroupMemberResult);
+}
+
+QCoro::Task<Result<proto::UpdateStatusInfo>> ServerClient::getUpdateStatus()
+{
+	co_return asResult(co_await request(proto::request::getUpdateStatus()), proto::parseUpdateStatusResult);
+}
+
+QCoro::Task<Result<proto::UpdateStatusInfo>> ServerClient::checkUpdate(bool force, std::optional<bool> includePrerelease)
+{
+	co_return asResult(co_await request(proto::request::checkUpdate(force, includePrerelease)), proto::parseUpdateStatusResult);
+}
+
+QCoro::Task<Result<proto::ReleaseListPage>> ServerClient::listReleases(int page, int perPage, std::optional<bool> includePrerelease)
+{
+	co_return asResult(co_await request(proto::request::listReleases(page, perPage, includePrerelease)), proto::parseReleaseListResult);
+}
+
+QCoro::Task<Result<proto::UpdateStatusInfo>> ServerClient::applyUpdate(QString tag, std::optional<bool> includePrerelease)
+{
+	co_return asResult(co_await request(proto::request::applyUpdate(tag, includePrerelease)), proto::parseUpdateStatusResult);
+}
+
+QCoro::Task<Result<proto::UpdateStatusInfo>> ServerClient::ackUpdated()
+{
+	co_return asResult(co_await request(proto::request::ackUpdated()), proto::parseUpdateStatusResult);
 }
 
 QCoro::Task<Result<void>> ServerClient::shutdown()

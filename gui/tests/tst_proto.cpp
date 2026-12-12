@@ -160,6 +160,14 @@ void checkResponseResult(const QString& name, const QJsonObject& result)
 	{
 		QVERIFY(parseResolveSessionsResult(result));
 	}
+	else if(name == u"response_get_update_status" || name == u"response_check_update" || name == u"response_apply_update" || name == u"response_ack_updated")
+	{
+		QVERIFY(parseUpdateStatusResult(result));
+	}
+	else if(name == u"response_list_releases")
+	{
+		QVERIFY(parseReleaseListResult(result));
+	}
 }
 } // namespace
 
@@ -332,6 +340,24 @@ private slots:
 		QCOMPARE(request::restoreGroup(u"grp_a1b2c3d4"_s), withoutId(u"restore_group"_s));
 		QCOMPARE(request::restoreGroupMember(u"grp_a1b2c3d4"_s, u"ses_a1b2c3d4"_s), withoutId(u"restore_group_member"_s));
 		QCOMPARE(request::resolveSessions({u"ses_a1b2c3d4"_s, u"worker"_s, u"ses_missing"_s}), withoutId(u"resolve_sessions"_s));
+		QCOMPARE(request::getUpdateStatus(), withoutId(u"get_update_status"_s));
+		QCOMPARE(request::checkUpdate(true, false), withoutId(u"check_update"_s));
+		QVERIFY(!request::checkUpdate(false).contains(u"include_prerelease"_s));
+		QCOMPARE(request::listReleases(1, 10, false), withoutId(u"list_releases"_s));
+		QVERIFY(!request::listReleases(1, 10).contains(u"include_prerelease"_s));
+		QCOMPARE(request::applyUpdate(u"v0.2.7"_s), withoutId(u"apply_update"_s));
+		QVERIFY(!request::applyUpdate().contains(u"tag"_s));
+		QCOMPARE(request::applyUpdate(u"v0.2.7-rc.1"_s, true).value(u"include_prerelease"_s).toBool(), true);
+		QCOMPARE(request::ackUpdated(), withoutId(u"ack_updated"_s));
+
+		const QJsonObject helloWithRelaunch = request::hello(u"ref-gui"_s, u"/home/user/project"_s, u"3f9c1d2e"_s, {}, 4242, {u"--watch"_s, u"/work"_s}, u"/launch/dir"_s);
+		QCOMPARE(helloWithRelaunch.value(u"client_pid"_s).toInteger(), qint64(4242));
+		QCOMPARE(helloWithRelaunch.value(u"relaunch_args"_s).toArray(), (QJsonArray{u"--watch"_s, u"/work"_s}));
+		QCOMPARE(helloWithRelaunch.value(u"client_cwd"_s).toString(), u"/launch/dir"_s);
+		const QJsonObject defaultHello = request::hello(u"ref-gui"_s, u"/home/user/project"_s, u"3f9c1d2e"_s);
+		QVERIFY(!defaultHello.contains(u"client_pid"_s));
+		QVERIFY(!defaultHello.contains(u"relaunch_args"_s));
+		QVERIFY(!defaultHello.contains(u"client_cwd"_s));
 	}
 	void configResult()
 	{
@@ -794,6 +820,65 @@ private slots:
 		QVERIFY(!parseResolveSessionsResult({{u"resolved"_s, QJsonObject{{u"bad"_s, true}}}}));
 		QVERIFY(!parseResolveSessionsResult({{u"resolved"_s, QJsonObject{{u"bad"_s, QJsonArray{}}}}}));
 		QVERIFY(!parseResolveSessionsResult({{u"resolved"_s, QJsonObject{{u"bad"_s, QJsonObject{}}}}}));
+	}
+
+	void updateFramesAndResults()
+	{
+		const auto statusFrame = parsedOrFail(parseServerFrame(fixtureObject(u"server_frame"_s, u"update_status"_s)));
+		const auto& status = std::get<UpdateStatusFrame>(statusFrame).status;
+		QCOMPARE(status.currentVersion, u"0.2.6"_s);
+		QVERIFY(status.isReleaseBuild);
+		QCOMPARE(status.releaseTarget, std::optional<QString>(u"x86_64-unknown-linux-gnu"_s));
+		QCOMPARE(status.latestVersion, std::optional<QString>(u"0.2.7"_s));
+		QCOMPARE(status.latestTag, std::optional<QString>(u"v0.2.7"_s));
+		QCOMPARE(status.latestUrl, std::optional<QString>(u"https://github.com/GDNDZZK/ref/releases/tag/v0.2.7"_s));
+		QVERIFY(!status.latestPrerelease);
+		QVERIFY(status.hasUpdate);
+		QVERIFY(status.canApplyUpdate);
+		QVERIFY(!status.cannotApplyReason.has_value());
+		QCOMPARE(status.phase, u"idle"_s);
+		QCOMPARE(status.downloadedBytes, quint64(0));
+		QVERIFY(!status.totalBytes.has_value());
+		QVERIFY(!status.error.has_value());
+		QCOMPARE(status.checkedAt, std::optional<qint64>(qint64(1760000120000)));
+		QVERIFY(!status.justUpdatedFrom.has_value());
+
+		const auto applyingFrame = parsedOrFail(parseServerFrame(fixtureObject(u"server_frame"_s, u"update_applying"_s)));
+		const auto& applying = std::get<UpdateApplyingFrame>(applyingFrame);
+		QCOMPARE(applying.fromVersion, u"0.2.6"_s);
+		QCOMPARE(applying.toVersion, u"0.2.7"_s);
+		QVERIFY(applying.relaunch);
+
+		const QJsonObject applyRes = fixtureObject(u"server_frame"_s, u"response_apply_update"_s).value(u"result"_s).toObject();
+		const UpdateStatusInfo applyingStatus = parsedOrFail(parseUpdateStatusResult(applyRes));
+		QCOMPARE(applyingStatus.phase, u"downloading"_s);
+		QCOMPARE(applyingStatus.downloadedBytes, quint64(1048576));
+		QCOMPARE(applyingStatus.totalBytes, std::optional<quint64>(quint64(8388608)));
+
+		const QJsonObject getRes = fixtureObject(u"server_frame"_s, u"response_get_update_status"_s).value(u"result"_s).toObject();
+		QCOMPARE(parsedOrFail(parseUpdateStatusResult(getRes)), status);
+		const QJsonObject checkRes = fixtureObject(u"server_frame"_s, u"response_check_update"_s).value(u"result"_s).toObject();
+		QCOMPARE(parsedOrFail(parseUpdateStatusResult(checkRes)), status);
+		const QJsonObject ackRes = fixtureObject(u"server_frame"_s, u"response_ack_updated"_s).value(u"result"_s).toObject();
+		QCOMPARE(parsedOrFail(parseUpdateStatusResult(ackRes)), status);
+
+		const QJsonObject listRes = fixtureObject(u"server_frame"_s, u"response_list_releases"_s).value(u"result"_s).toObject();
+		const ReleaseListPage page = parsedOrFail(parseReleaseListResult(listRes));
+		QCOMPARE(page.releases.size(), 2);
+		QCOMPARE(page.page, quint32(1));
+		QCOMPARE(page.nextPage, std::optional<quint32>(quint32(2)));
+		QVERIFY(page.hasMore);
+		QVERIFY(!page.includePrerelease);
+		QCOMPARE(page.releases.at(0).tag, u"v0.2.7"_s);
+		QVERIFY(!page.releases.at(0).isCurrent);
+		QVERIFY(page.releases.at(0).hasMatchingAsset);
+		QCOMPARE(page.releases.at(1).tag, u"v0.2.6"_s);
+		QVERIFY(page.releases.at(1).isCurrent);
+
+		QVERIFY(!parseUpdateStatusResult({}));
+		QVERIFY(!parseUpdateStatusResult({{u"status"_s, QJsonObject{{u"current_version"_s, u"0.2.6"_s}, {u"total_bytes"_s, -1}}}}));
+		QVERIFY(!parseReleaseListResult({{u"releases"_s, QJsonArray{QJsonObject{{u"name"_s, u"missing tag"_s}}}}}));
+		QVERIFY(!parseReleaseListResult({{u"page"_s, -1}}));
 	}
 };
 QTEST_GUILESS_MAIN(TestProto)

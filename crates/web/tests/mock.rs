@@ -214,6 +214,9 @@ async fn ref_web_keeps_an_already_running_backend_alive_when_other_frontends_lea
             cwd: "/tmp".into(),
             token: Some(info.token),
             notify: Vec::new(),
+            client_pid: None,
+            relaunch_args: None,
+            client_cwd: None,
         },
     };
     gui_ws

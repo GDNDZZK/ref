@@ -229,18 +229,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long an idle pooled connection is kept.
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
-const APP_VERSION: &str = match option_env!("REF_VERSION") {
-    Some(v) if !v.is_empty() => v,
-    _ => env!("CARGO_PKG_VERSION"),
-};
-
 const MAX_CUSTOM_CLIENTS: usize = 32;
 
 fn base_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-        .user_agent(format!("ref/{APP_VERSION}"))
+        .user_agent(format!("ref/{}", ref_proto::APP_VERSION))
 }
 
 fn system_client() -> &'static reqwest::Client {

@@ -24,6 +24,8 @@ export type { PermissionRequest } from "./PermissionRequest";
 export type { Question } from "./Question";
 export type { QuestionOption } from "./QuestionOption";
 export type { QuestionRequest } from "./QuestionRequest";
+export type { ReleaseListPage } from "./ReleaseListPage";
+export type { ReleaseSummary } from "./ReleaseSummary";
 export type { Request } from "./Request";
 export type { Role } from "./Role";
 export type { ServerConfigInfo } from "./ServerConfigInfo";
@@ -38,6 +40,8 @@ export type { ToastLevel } from "./ToastLevel";
 export type { Todo } from "./Todo";
 export type { TodoStatus } from "./TodoStatus";
 export type { ToolState } from "./ToolState";
+export type { UpdatePhase } from "./UpdatePhase";
+export type { UpdateStatusInfo } from "./UpdateStatusInfo";
 export type { Usage } from "./Usage";
 export type { JsonValue } from "./serde_json/JsonValue";
 

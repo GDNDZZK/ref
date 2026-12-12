@@ -90,6 +90,14 @@ void Connection::onFrame(const proto::ServerFrame& frame)
 	{
 		emit configChangedReceived(changed->warnings);
 	}
+	else if(const auto* updateStatus = std::get_if<proto::UpdateStatusFrame>(&frame))
+	{
+		emit updateStatusReceived(updateStatus->status);
+	}
+	else if(const auto* applying = std::get_if<proto::UpdateApplyingFrame>(&frame))
+	{
+		emit updateApplyingReceived(*applying);
+	}
 }
 
 } // namespace refgui::workspace

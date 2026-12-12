@@ -117,6 +117,7 @@ Problems such as invalid JSON, unknown permission actions, or a missing `templat
 | `retry` | object | `max_delay` 600, all hint toggles `true` | **ref** [Retries](#retries-images-and-tui-defaults). |
 | `images` | object | `{"auto_resize": true}` | **ref** [Images](#retries-images-and-tui-defaults). |
 | `tui` | object | | **ref** [TUI defaults](#retries-images-and-tui-defaults). |
+| `update` | object | `{"check": "startup", "prerelease": false, "auto_download": false}` | **ref** Built-in update checker settings: `check` (`"startup"` \| `"manual"` \| `"off"`), `prerelease` (include prereleases), and `auto_download` (reserved for background download). |
 | `mcp` | object | none | [MCP servers](#mcp-servers). |
 | `command` | object | none | [Custom commands](#custom-commands). |
 | `instructions` | string[] | none | Extra instruction files or globs. |

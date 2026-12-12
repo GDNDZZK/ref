@@ -94,6 +94,8 @@ pub struct Config {
     pub images_auto_resize: bool,
     /// `tui` key passthrough.
     pub tui: Value,
+    /// Top-level `update` settings (check cadence, prerelease channel, auto-download).
+    pub update: UpdateConfig,
     /// Directories that were scanned for config (for skills / agents discovery).
     pub config_dirs: Vec<PathBuf>,
     /// Global directories that were scanned for config (lowest priority first).
@@ -126,6 +128,7 @@ impl Default for Config {
             retry_parse_error_text: true,
             images_auto_resize: false,
             tui: Value::Null,
+            update: UpdateConfig::default(),
             config_dirs: Vec::new(),
             global_config_dirs: Vec::new(),
             project_root: None,
@@ -141,6 +144,21 @@ pub enum ProxyConfig {
     Direct,
     Custom(String),
     Invalid(String),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UpdateCheckMode {
+    #[default]
+    Startup,
+    Manual,
+    Off,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdateConfig {
+    pub check: UpdateCheckMode,
+    pub prerelease: bool,
+    pub auto_download: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

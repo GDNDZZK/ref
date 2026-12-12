@@ -15,10 +15,7 @@ mod stdio;
 
 pub use client::McpClient;
 
-const APP_VERSION: &str = match option_env!("REF_VERSION") {
-    Some(v) if !v.is_empty() => v,
-    _ => env!("CARGO_PKG_VERSION"),
-};
+pub(crate) use ref_proto::APP_VERSION;
 
 #[derive(Debug, Clone)]
 pub enum Transport {

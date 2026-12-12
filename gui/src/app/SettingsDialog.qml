@@ -847,6 +847,73 @@ ModalDialog {
 			}
 		}
 
+		Rectangle { x: Theme.dialogPadding; width: parent.width - 2 * Theme.dialogPadding; height: 1; color: Theme.border }
+
+		SectionLabel { text: qsTr("Updates") }
+
+		Item {
+			objectName: "settingsUpdateRow"
+			width: parent.width
+			height: 54
+
+			Column {
+				anchors { left: parent.left; leftMargin: Theme.dialogPadding; right: updateButtons.left; rightMargin: 12; verticalCenter: parent.verticalCenter }
+				spacing: 2
+
+				Text {
+					textFormat: Text.PlainText
+					width: parent.width
+					text: qsTr("Software updates")
+					color: Theme.text
+					font.pixelSize: Theme.fontSize
+					elide: Text.ElideRight
+				}
+
+				Text {
+					objectName: "settingsUpdateSummary"
+					textFormat: Text.PlainText
+					width: parent.width
+					text: {
+						const status = Workspace.updateStatus
+						const latest = String(status.latestVersion ?? "")
+						const current = String(status.currentVersion ?? "") !== "" ? String(status.currentVersion) : (Workspace.backendVersion !== "" ? Workspace.backendVersion : Qt.application.version)
+						if (Workspace.hasUpdate && latest !== "")
+							return qsTr("Update available: %1").arg(latest)
+						if (Workspace.updateBusy)
+							return qsTr("Checking for updates…")
+						if (latest !== "" && current !== "")
+							return qsTr("Up to date (%1)").arg(current)
+						return qsTr("View release notes and check for updates")
+					}
+					color: Workspace.hasUpdate ? Theme.accentText : Theme.textMuted
+					font.pixelSize: Theme.smallFontSize
+					elide: Text.ElideRight
+				}
+			}
+
+			Row {
+				id: updateButtons
+				anchors { right: parent.right; rightMargin: Theme.dialogPadding; verticalCenter: parent.verticalCenter }
+				spacing: 8
+
+				DialogButton {
+					objectName: "settingsCheckUpdateButton"
+					small: true
+					text: qsTr("Check")
+					enabled: Workspace.connectionState === "connected" && !Workspace.updateBusy
+					onClicked: Workspace.checkForUpdates(true)
+				}
+				DialogButton {
+					objectName: "settingsOpenUpdateDialogButton"
+					small: true
+					kind: Workspace.hasUpdate ? DialogButton.Primary : DialogButton.Secondary
+					text: Workspace.hasUpdate ? qsTr("Update…") : qsTr("Release notes…")
+					enabled: Workspace.connectionState === "connected"
+					onClicked: Workspace.openDialog(DialogId.update)
+				}
+			}
+		}
+
 		Item {
 			x: Theme.dialogPadding
 			width: parent.width - 2 * Theme.dialogPadding

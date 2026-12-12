@@ -88,6 +88,14 @@ enum ConnectOutcome {
     Stop,
 }
 
+/// Optional client process metadata sent in `Request::Hello` for update relaunch coordination.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HelloMeta {
+    pub client_pid: Option<u32>,
+    pub relaunch_args: Option<Vec<String>>,
+    pub client_cwd: Option<String>,
+}
+
 /// Async Protocol v6 client supporting typed RPCs and runtime backend hot-switching.
 #[derive(Clone)]
 pub struct RefClient {
@@ -102,6 +110,17 @@ impl RefClient {
         cwd: impl Into<String>,
         notify: Vec<NotifyKind>,
     ) -> (Self, mpsc::UnboundedReceiver<ClientEvent>) {
+        Self::connect_with_meta(target, client_name, cwd, notify, HelloMeta::default())
+    }
+
+    /// Spawns the transport task targeting `target` with explicit `Hello` relaunch metadata.
+    pub fn connect_with_meta(
+        target: BackendTarget,
+        client_name: impl Into<String>,
+        cwd: impl Into<String>,
+        notify: Vec<NotifyKind>,
+        hello_meta: HelloMeta,
+    ) -> (Self, mpsc::UnboundedReceiver<ClientEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         tokio::spawn(run_driver(
@@ -109,6 +128,7 @@ impl RefClient {
             client_name.into(),
             cwd.into(),
             notify,
+            hello_meta,
             rx,
             ev_tx,
         ));
@@ -455,6 +475,7 @@ async fn run_driver(
     client_name: String,
     cwd: String,
     notify: Vec<NotifyKind>,
+    hello_meta: HelloMeta,
     mut rx: mpsc::UnboundedReceiver<Cmd>,
     events: mpsc::UnboundedSender<ClientEvent>,
 ) {
@@ -522,6 +543,9 @@ async fn run_driver(
                 cwd: cwd.clone(),
                 token: ep.token.clone(),
                 notify: notify.clone(),
+                client_pid: hello_meta.client_pid,
+                relaunch_args: hello_meta.relaunch_args.clone(),
+                client_cwd: hello_meta.client_cwd.clone(),
             },
         };
         let hello_txt = match serde_json::to_string(&hello) {

@@ -110,6 +110,7 @@ refgui_add_test(tst_workspace SOURCES fake_backend.h
 	${PROJECT_SOURCE_DIR}/src/app/workspace_commands.cpp
 	${PROJECT_SOURCE_DIR}/src/app/workspace_requests.cpp
 	${PROJECT_SOURCE_DIR}/src/app/workspace_split.cpp
+	${PROJECT_SOURCE_DIR}/src/app/workspace_update.cpp
 	${PROJECT_SOURCE_DIR}/src/app/workspace.h
 	${PROJECT_SOURCE_DIR}/src/app/chat_session.cpp
 	${PROJECT_SOURCE_DIR}/src/app/chat_session.h

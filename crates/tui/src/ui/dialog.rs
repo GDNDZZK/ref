@@ -1024,6 +1024,25 @@ impl HelpDialog {
         }
     }
 
+    /// Read-only markdown viewer rendered via the TUI markdown pipeline.
+    pub fn markdown(title: &str, src: &str, width: u16) -> Self {
+        let dialog_w = width.clamp(40, 110);
+        let inner_w = dialog_w.saturating_sub(4).max(16) as usize;
+        let lines: Vec<Line<'static>> = super::markdown::render(src, inner_w, theme::text())
+            .into_iter()
+            .map(|r| r.line)
+            .collect();
+        HelpDialog {
+            scroll: 0,
+            opened: Instant::now(),
+            rect: Rect::default(),
+            lines,
+            max_scroll: 0,
+            title: title.to_string(),
+            width: dialog_w,
+        }
+    }
+
     pub fn scroll_by(&mut self, d: i32) {
         self.scroll = (self.scroll as i32 + d).clamp(0, self.max_scroll as i32) as usize;
     }

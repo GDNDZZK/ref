@@ -1509,6 +1509,11 @@ impl Mock {
                 group_id,
                 session_id,
             } => self.on_restore_group_member(request_id, &group_id, &session_id),
+            Request::GetUpdateStatus
+            | Request::CheckUpdate { .. }
+            | Request::ListReleases { .. }
+            | Request::ApplyUpdate { .. }
+            | Request::AckUpdated => self.err(request_id, "Not implemented in mock mode"),
         }
     }
 

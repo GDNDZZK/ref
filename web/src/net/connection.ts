@@ -216,6 +216,8 @@ export class RefConnection {
       case 'config_changed':
       case 'groups_changed':
       case 'history_changed':
+      case 'update_status':
+      case 'update_applying':
         for (const listener of [...this.frameListeners]) this.callListener(() => listener(frame))
         return
       default:

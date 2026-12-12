@@ -58,6 +58,9 @@ struct Cli {
         conflicts_with_all = ["status", "stop", "host", "allow_host", "token", "log"]
     )]
     mock: bool,
+    /// Internal: apply a staged update plan and relaunch.
+    #[arg(long, hide = true)]
+    apply_update: Option<PathBuf>,
 }
 
 fn is_loopback(h: &str) -> bool {
@@ -87,6 +90,16 @@ fn init_logging(path: &PathBuf) -> anyhow::Result<()> {
 
 fn main() {
     let cli = Cli::parse();
+    if let Some(plan_path) = cli.apply_update {
+        let code = match ref_server::update::run_apply_update(&plan_path) {
+            Ok(()) => instance::EXIT_OK,
+            Err(e) => {
+                eprintln!("ref-server --apply-update: {e:#}");
+                instance::EXIT_FAILURE
+            }
+        };
+        std::process::exit(code);
+    }
     #[cfg(unix)]
     if cli.status || cli.stop.is_some() {
         // Behave like a normal CLI when piped into `head` etc. (exit quietly on EPIPE).
@@ -192,7 +205,13 @@ async fn serve(cli: Cli) -> anyhow::Result<()> {
     opts.config_dir = ref_server::default_config_dir();
     let idle_timeout = cli.idle_timeout.unwrap_or(ref_proto::IDLE_NEVER);
     opts.idle_timeout = idle_timeout;
+    opts.server_args = std::env::args().skip(1).collect();
+    opts.server_cwd = std::env::current_dir().ok();
+    opts.is_mock = false;
+    opts.state_dir = ref_proto::state_dir().ok();
+    ref_server::update::cleanup_stale_artifacts();
     let running = ref_server::start(opts, &bind, port, auth).await?;
+    ref_server::update::restore_after_update(&running.hub).await;
     let info = InstanceInfo {
         pid,
         port: running.addr.port(),
@@ -213,6 +232,7 @@ async fn serve(cli: Cli) -> anyhow::Result<()> {
     );
 
     let hub = running.hub.clone();
+    ref_server::update::spawn_startup_check(hub.clone());
     let mut signals = StopSignals::new()?;
     tokio::select! {
         _ = hub.shutdown.cancelled() => {}

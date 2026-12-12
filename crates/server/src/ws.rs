@@ -173,7 +173,11 @@ async fn handle_conn(hub: Arc<Hub>, stream: TcpStream, peer: SocketAddr, auth: A
     };
     let authed = query_ok || auth.token.is_empty();
     let conn = hub.add_conn();
-    conn.lock().authed = authed;
+    {
+        let mut st = conn.lock();
+        st.authed = authed;
+        st.is_local = peer.ip().to_canonical().is_loopback();
+    }
     tracing::info!(%peer, conn = conn.id, "connection opened");
     let (sink, source) = ws.split();
     let writer = spawn_writer(conn.clone(), sink);
@@ -347,6 +351,9 @@ async fn handle_hello(hub: &Arc<Hub>, conn: &Arc<Conn>, auth: &Auth, frame: Clie
         cwd,
         token,
         notify,
+        client_pid,
+        relaunch_args,
+        client_cwd,
     } = frame.req
     else {
         reject_frame(conn, frame.id, "first frame must be hello".into()).await;
@@ -378,6 +385,10 @@ async fn handle_hello(hub: &Arc<Hub>, conn: &Arc<Conn>, auth: &Auth, frame: Clie
         st.frontend = client != CONTROL_CLIENT;
         st.cwd = cwd.clone();
         st.notify = notify.into_iter().collect();
+        st.client = client.clone();
+        st.client_pid = client_pid;
+        st.relaunch_args = relaunch_args.unwrap_or_default();
+        st.client_cwd = client_cwd;
     }
     if client != CONTROL_CLIENT {
         hub.frontend_joined();

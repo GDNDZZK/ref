@@ -613,6 +613,11 @@
         <source>Switch backend…</source>
         <translation>切换后端…</translation>
     </message>
+    <message>
+        <location filename="../src/workspace/command_registry.cpp" line="121"/>
+        <source>Updates &amp; Release Notes</source>
+        <translation>更新与发布说明</translation>
+    </message>
 </context>
 <context>
     <name>CompactionStreamBlock</name>
@@ -1723,6 +1728,58 @@ $ARGUMENTS</translation>
         <location filename="../src/app/ConfigGeneralSection.qml" line="468"/>
         <source>No providers disabled</source>
         <translation>未禁用任何提供商</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="769"/>
+        <source>Updates</source>
+        <translation>更新</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="776"/>
+        <source>Update checks</source>
+        <translation>更新检查</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="778"/>
+        <source>When ref checks GitHub Releases for newer versions.</source>
+        <translation>设置 ref 何时检查 GitHub Releases 是否有新版本。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="791"/>
+        <source>On startup (default)</source>
+        <translation>启动时检查（默认）</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="792"/>
+        <source>Manual only</source>
+        <translation>仅手动检查</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="793"/>
+        <source>Disabled</source>
+        <translation>已禁用</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="806"/>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="816"/>
+        <source>Include prereleases</source>
+        <translation>包含预发布版本</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="808"/>
+        <source>Check for and offer pre-release versions in addition to stable releases.</source>
+        <translation>除正式版外，同时检查并提供预发布版本。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="824"/>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="834"/>
+        <source>Auto-download updates</source>
+        <translation>自动下载更新</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="826"/>
+        <source>Download update archives in the background before applying.</source>
+        <translation>在应用更新前于后台自动下载更新包。</translation>
     </message>
 </context>
 <context>
@@ -4136,6 +4193,51 @@ $ARGUMENTS</translation>
         <source>GitHub repository</source>
         <translation>GitHub 仓库</translation>
     </message>
+    <message>
+        <location filename="../src/app/SettingsDialog.qml" line="852"/>
+        <source>Updates</source>
+        <translation>更新</translation>
+    </message>
+    <message>
+        <location filename="../src/app/SettingsDialog.qml" line="866"/>
+        <source>Software updates</source>
+        <translation>软件更新</translation>
+    </message>
+    <message>
+        <location filename="../src/app/SettingsDialog.qml" line="882"/>
+        <source>Update available: %1</source>
+        <translation>发现新版本：%1</translation>
+    </message>
+    <message>
+        <location filename="../src/app/SettingsDialog.qml" line="884"/>
+        <source>Checking for updates…</source>
+        <translation>正在检查更新…</translation>
+    </message>
+    <message>
+        <location filename="../src/app/SettingsDialog.qml" line="886"/>
+        <source>Up to date (%1)</source>
+        <translation>已是最新版本 (%1)</translation>
+    </message>
+    <message>
+        <location filename="../src/app/SettingsDialog.qml" line="887"/>
+        <source>View release notes and check for updates</source>
+        <translation>查看发布说明并检查更新</translation>
+    </message>
+    <message>
+        <location filename="../src/app/SettingsDialog.qml" line="903"/>
+        <source>Check</source>
+        <translation>检查</translation>
+    </message>
+    <message>
+        <location filename="../src/app/SettingsDialog.qml" line="911"/>
+        <source>Update…</source>
+        <translation>更新…</translation>
+    </message>
+    <message>
+        <location filename="../src/app/SettingsDialog.qml" line="911"/>
+        <source>Release notes…</source>
+        <translation>发布说明…</translation>
+    </message>
 </context>
 <context>
     <name>Sidebar</name>
@@ -4254,6 +4356,21 @@ $ARGUMENTS</translation>
         <location filename="../src/app/Sidebar.qml" line="456"/>
         <source>Stash all running sessions</source>
         <translation>暂存全部运行中会话</translation>
+    </message>
+    <message>
+        <location filename="../src/app/Sidebar.qml" line="1158"/>
+        <source>Update available: %1</source>
+        <translation>发现新版本：%1</translation>
+    </message>
+    <message>
+        <location filename="../src/app/Sidebar.qml" line="1159"/>
+        <source>Update available</source>
+        <translation>发现新版本</translation>
+    </message>
+    <message>
+        <location filename="../src/app/Sidebar.qml" line="1160"/>
+        <source>Updates &amp; Release Notes</source>
+        <translation>更新与发布说明</translation>
     </message>
 </context>
 <context>
@@ -4599,6 +4716,181 @@ $ARGUMENTS</translation>
         <location filename="../src/app/TruncatedChip.qml" line="9"/>
         <source>truncated</source>
         <translation>已截断</translation>
+    </message>
+</context>
+<context>
+    <name>UpdateDialog</name>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="70"/>
+        <source>No release notes provided.</source>
+        <translation>未提供发布说明。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="96"/>
+        <source>Checking for updates…</source>
+        <translation>正在检查更新…</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="98"/>
+        <source>Downloading update…</source>
+        <translation>正在下载更新…</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="100"/>
+        <source>Verifying checksum…</source>
+        <translation>正在校验完整性…</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="102"/>
+        <source>Extracting archive…</source>
+        <translation>正在解压更新包…</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="104"/>
+        <source>Applying update and restarting…</source>
+        <translation>正在应用更新并重启…</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="106"/>
+        <source>Updating…</source>
+        <translation>正在更新…</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="218"/>
+        <source>Updates &amp; Release Notes</source>
+        <translation>更新与发布说明</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="229"/>
+        <location filename="../src/app/UpdateDialog.qml" line="1059"/>
+        <source>Close</source>
+        <translation>关闭</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="271"/>
+        <source>Updated from %1 to %2</source>
+        <translation>已从 %1 更新到 %2</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="298"/>
+        <source>Current version: %1</source>
+        <translation>当前版本：%1</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="299"/>
+        <source>Current version: unknown</source>
+        <translation>当前版本：未知</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="332"/>
+        <source>Update available: %1</source>
+        <translation>发现新版本：%1</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="334"/>
+        <source>You are up to date</source>
+        <translation>已是最新版本</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="335"/>
+        <source>Check for updates to see the latest release</source>
+        <translation>检查更新以查看最新版本</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="346"/>
+        <source>Last checked %1</source>
+        <translation>上次检查：%1</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="360"/>
+        <source>Checking…</source>
+        <translation>检查中…</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="360"/>
+        <source>Check for updates</source>
+        <translation>检查更新</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="368"/>
+        <source>View on GitHub</source>
+        <translation>在 GitHub 上查看</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="377"/>
+        <source>Update now</source>
+        <translation>立即更新</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="412"/>
+        <source>%1 / %2</source>
+        <translation>%1 / %2</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="494"/>
+        <source>GitHub Releases</source>
+        <translation>GitHub Releases</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="559"/>
+        <location filename="../src/app/UpdateDialog.qml" line="569"/>
+        <source>Include prereleases</source>
+        <translation>包含预发布版本</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="609"/>
+        <location filename="../src/app/UpdateDialog.qml" line="833"/>
+        <source>Retry</source>
+        <translation>重试</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="621"/>
+        <location filename="../src/app/UpdateDialog.qml" line="1029"/>
+        <source>Loading release notes…</source>
+        <translation>正在加载发布说明…</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="621"/>
+        <location filename="../src/app/UpdateDialog.qml" line="1031"/>
+        <source>No releases found</source>
+        <translation>未找到发布版本</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="734"/>
+        <location filename="../src/app/UpdateDialog.qml" line="941"/>
+        <source>Current</source>
+        <translation>当前</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="752"/>
+        <source>Latest</source>
+        <translation>最新</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="770"/>
+        <location filename="../src/app/UpdateDialog.qml" line="960"/>
+        <source>Pre-release</source>
+        <translation>预发布</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="845"/>
+        <source>Loading…</source>
+        <translation>加载中…</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="845"/>
+        <source>Load more</source>
+        <translation>加载更多</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="973"/>
+        <source>Open on GitHub</source>
+        <translation>在 GitHub 上打开</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UpdateDialog.qml" line="1032"/>
+        <source>Select a release to view its notes.</source>
+        <translation>请选择一个版本以查看发布说明。</translation>
     </message>
 </context>
 <context>

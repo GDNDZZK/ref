@@ -62,5 +62,7 @@ Parsed<StashGroupResult> parseStashAllResult(const QJsonObject& result);       /
 Parsed<StashGroupResult> parseCreateGroupResult(const QJsonObject& result);    // create_group
 Parsed<RestoreGroupResult> parseRestoreGroupResult(const QJsonObject& result); // restore_group
 Parsed<RestoreGroupMemberResult> parseRestoreGroupMemberResult(const QJsonObject& result); // restore_group_member
+Parsed<UpdateStatusInfo> parseUpdateStatusResult(const QJsonObject& result); // get_update_status, check_update, apply_update, ack_updated
+Parsed<ReleaseListPage> parseReleaseListResult(const QJsonObject& result);   // list_releases
 
 } // namespace refgui::proto

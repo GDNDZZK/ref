@@ -18,7 +18,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 pub use mock::MockBackend;
 pub use ref_proto::PROTOCOL_VERSION;
-pub use rpc::{ClientError, ClientEvent, MessagesPage, RefClient};
+pub use rpc::{ClientError, ClientEvent, HelloMeta, MessagesPage, RefClient};
 /// Timeout for connecting to an instance found through its instance file.
 const DISCOVERED_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Timeout for connecting to an explicit `--url`.

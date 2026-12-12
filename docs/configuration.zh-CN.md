@@ -117,6 +117,7 @@ Markdown 智能体和命令从上述全局目录以及各级 `.opencode/` 和 `.
 | `retry` | object | `max_delay` 600，提示开关均为 `true` | **ref** [重试](#重试图片与-tui-默认值)。 |
 | `images` | object | `{"auto_resize": true}` | **ref** [图片](#重试图片与-tui-默认值)。 |
 | `tui` | object | | **ref** [TUI 默认值](#重试图片与-tui-默认值)。 |
+| `update` | object | `{"check": "startup", "prerelease": false, "auto_download": false}` | **ref** 内置更新检查配置：`check`（`"startup"` \| `"manual"` \| `"off"`）、`prerelease`（是否包含预发布版）与 `auto_download`（是否自动下载）。 |
 | `mcp` | object | 无 | [MCP 服务器](#mcp-服务器)。 |
 | `command` | object | 无 | [自定义命令](#自定义命令)。 |
 | `instructions` | string[] | 无 | 额外的指令文件或 glob。 |

@@ -63,6 +63,9 @@ fn requests() -> Samples<ClientFrame> {
                         NotifyKind::TurnDone,
                         NotifyKind::TurnError,
                     ],
+                    client_pid: None,
+                    relaunch_args: None,
+                    client_cwd: None,
                 },
             ),
         ),
@@ -631,6 +634,39 @@ fn requests() -> Samples<ClientFrame> {
                 },
             ),
         ),
+        ("get_update_status", frame(63, Request::GetUpdateStatus)),
+        (
+            "check_update",
+            frame(
+                64,
+                Request::CheckUpdate {
+                    force: Some(true),
+                    include_prerelease: Some(false),
+                },
+            ),
+        ),
+        (
+            "list_releases",
+            frame(
+                65,
+                Request::ListReleases {
+                    page: Some(1),
+                    per_page: Some(10),
+                    include_prerelease: Some(false),
+                },
+            ),
+        ),
+        (
+            "apply_update",
+            frame(
+                66,
+                Request::ApplyUpdate {
+                    tag: Some("v0.2.7".into()),
+                    include_prerelease: None,
+                },
+            ),
+        ),
+        ("ack_updated", frame(67, Request::AckUpdated)),
     ]
 }
 
@@ -995,6 +1031,51 @@ fn server_frames() -> Samples<ServerFrame> {
                 62,
                 json!({"resolved": {"ses_a1b2c3d4": SESSION_ID, "ses_missing": null, "worker": SESSION_ID}}),
             ),
+        ),
+        (
+            "response_get_update_status",
+            response(63, json!({"status": update_status_info()})),
+        ),
+        (
+            "response_check_update",
+            response(64, json!({"status": update_status_info()})),
+        ),
+        (
+            "response_list_releases",
+            response(
+                65,
+                serde_json::to_value(release_list_page()).expect("release_list_page"),
+            ),
+        ),
+        (
+            "response_apply_update",
+            response(
+                66,
+                json!({"status": UpdateStatusInfo {
+                    phase: UpdatePhase::Downloading,
+                    downloaded_bytes: 1_048_576,
+                    total_bytes: Some(8_388_608),
+                    ..update_status_info()
+                }}),
+            ),
+        ),
+        (
+            "response_ack_updated",
+            response(67, json!({"status": update_status_info()})),
+        ),
+        (
+            "update_status",
+            ServerFrame::UpdateStatus {
+                status: update_status_info(),
+            },
+        ),
+        (
+            "update_applying",
+            ServerFrame::UpdateApplying {
+                from_version: "0.2.6".into(),
+                to_version: "0.2.7".into(),
+                relaunch: true,
+            },
         ),
     ]
 }

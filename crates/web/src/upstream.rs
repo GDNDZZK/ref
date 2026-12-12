@@ -16,6 +16,8 @@ const KEEPALIVE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const KEEPALIVE_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 const KEEPALIVE_HELLO_ID: u64 = 1;
 const KEEPALIVE_CLIENT_NAME: &str = "ref-web";
+/// Delay before shutting down `ref-web` on `UpdateApplying` so browser frames flush cleanly.
+const UPDATE_APPLYING_FLUSH_GRACE: Duration = Duration::from_millis(250);
 
 pub enum Upstream {
     /// Local `Target::Auto` mode with a lightweight keepalive frontend connection.
@@ -285,7 +287,7 @@ async fn step_connected(
             Some(cmd) => handle_cmd_when_connected(cmd, &conn.url, cwd, shutdown).await,
             None => ConnectedStep::Shutdown,
         },
-        frame = conn.ws.next() => handle_server_frame(conn, frame).await,
+        frame = conn.ws.next() => handle_server_frame(conn, frame, shutdown).await,
     }
 }
 
@@ -357,8 +359,29 @@ async fn next_step(next: Option<ActiveKeepalive>, shutdown: &CancellationToken) 
 async fn handle_server_frame(
     conn: &mut ActiveKeepalive,
     frame: Option<Result<WsMessage, tokio_tungstenite::tungstenite::Error>>,
+    shutdown: &CancellationToken,
 ) -> ConnectedStep {
     match frame {
+        Some(Ok(WsMessage::Text(txt))) => {
+            if let Ok(ServerFrame::UpdateApplying {
+                from_version,
+                to_version,
+                ..
+            }) = serde_json::from_str::<ServerFrame>(txt.as_str())
+            {
+                tracing::info!(
+                    from = %from_version,
+                    to = %to_version,
+                    "backend applying update; shutting down ref-web for relaunch"
+                );
+                // Browser sessions proxy directly to ref-server and receive `UpdateApplying`
+                // directly; wait briefly so their frames flush before tearing down tunnels.
+                tokio::time::sleep(UPDATE_APPLYING_FLUSH_GRACE).await;
+                shutdown.cancel();
+                return ConnectedStep::Shutdown;
+            }
+            ConnectedStep::Stay
+        }
         Some(Ok(WsMessage::Ping(payload))) => {
             if let Err(e) = conn.ws.send(WsMessage::Pong(payload)).await {
                 tracing::debug!("keepalive pong failed: {e}");
@@ -439,6 +462,11 @@ async fn send_keepalive_hello(ws: &mut Ws, cwd: &str, token: Option<String>) -> 
             cwd: cwd.to_string(),
             token,
             notify: Vec::new(),
+            client_pid: Some(std::process::id()),
+            relaunch_args: Some(std::env::args().skip(1).collect()),
+            client_cwd: std::env::current_dir()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned()),
         },
     };
     let text = serde_json::to_string(&hello)?;
@@ -598,16 +626,21 @@ mod tests {
                 cwd,
                 token,
                 notify,
+                client_pid,
+                relaunch_args,
+                client_cwd,
             } => {
                 assert_eq!(client, KEEPALIVE_CLIENT_NAME);
                 assert_eq!(version, ref_proto::PROTOCOL_VERSION);
                 assert_eq!(cwd, "/tmp/ref-web-ka-test");
                 assert_eq!(token.as_deref(), Some("secret-token"));
                 assert!(notify.is_empty());
+                assert_eq!(client_pid, Some(std::process::id()));
+                assert!(relaunch_args.is_some());
+                assert!(client_cwd.is_some());
             }
             other => panic!("expected Hello, got {other:?}"),
         }
-
         keepalive.ensure(endpoint).await;
         assert_eq!(accept_count.load(Ordering::SeqCst), 1);
 
@@ -710,6 +743,53 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        keepalive.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn keepalive_triggers_graceful_shutdown_on_update_applying() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let Some(Ok(WsMessage::Text(txt))) = ws.next().await else {
+                panic!("expected Hello");
+            };
+            let frame: ClientFrame = serde_json::from_str(txt.as_str()).unwrap();
+            let resp = ServerFrame::Response {
+                id: frame.id.unwrap_or(0),
+                ok: true,
+                result: json!({ "protocol": ref_proto::PROTOCOL_VERSION }),
+                error: None,
+                code: None,
+            };
+            ws.send(WsMessage::text(serde_json::to_string(&resp).unwrap()))
+                .await
+                .unwrap();
+            let applying = ServerFrame::UpdateApplying {
+                from_version: "0.2.6".into(),
+                to_version: "0.2.7".into(),
+                relaunch: true,
+            };
+            ws.send(WsMessage::text(serde_json::to_string(&applying).unwrap()))
+                .await
+                .unwrap();
+            // Keep socket open briefly while ref-web flushes and closes.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+
+        let shutdown = CancellationToken::new();
+        let keepalive = Keepalive::new("/tmp/ref-web-ka-update".into(), shutdown.clone());
+        keepalive
+            .ensure(Endpoint {
+                url: format!("ws://{addr}/"),
+                token: None,
+            })
+            .await;
+        tokio::time::timeout(TEST_WAIT, shutdown.cancelled())
+            .await
+            .expect("shutdown should be cancelled on UpdateApplying");
         keepalive.shutdown().await;
     }
 }

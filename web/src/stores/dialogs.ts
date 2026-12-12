@@ -26,6 +26,7 @@ export type DialogRequest =
   | { kind: 'backend' }
   | { kind: 'stash' }
   | { kind: 'config'; section?: ConfigSectionId }
+  | { kind: 'update'; highlightCurrent?: boolean }
 
 export const useDialogsStore = defineStore('dialogs', () => {
   const current = shallowRef<DialogRequest>()

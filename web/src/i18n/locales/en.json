@@ -304,7 +304,9 @@
     "resizeRunning": "Resize Running section",
     "stashAll": "Stash all running sessions",
     "stashAllHint": "Stash all running sessions (right-click to manage groups)",
-    "stashed": "Stashed groups"
+    "stashed": "Stashed groups",
+    "updates": "Updates & Release Notes",
+    "updateAvailable": "Update available"
   },
   "workspace": {
     "empty": "No session open"
@@ -454,7 +456,8 @@
       "switchBackend": "Switch Backend…",
       "messageWindow": "Message window",
       "messageWindowHint": "Messages fetched per page; 0 = unlimited (no eviction)",
-      "reset": "Reset"
+      "reset": "Reset",
+      "updates": "Updates & Release Notes…"
     },
     "backend": {
       "title": "Switch backend",
@@ -718,6 +721,16 @@
         "proxyUrlDesc": "Supports http://, https://, socks5://, socks5h://, socks4://, socks4a://, and {'{'}env:VAR{'}'}. Use socks5h:// or socks4a:// to proxy DNS queries.",
         "proxyUrlPlaceholder": "http://127.0.0.1:7890 or socks5h://127.0.0.1:1080",
         "proxyUrlInvalid": "Unsupported proxy URL. Use http://, https://, socks5://, socks5h://, socks4://, socks4a://, or {'{'}env:VAR{'}'}.",
+        "updateHeading": "Updates",
+        "updateCheck": "Update check",
+        "updateCheckDesc": "When to check GitHub for new releases of ref.",
+        "updateCheckStartup": "On startup (default)",
+        "updateCheckManual": "Manual only",
+        "updateCheckOff": "Disabled",
+        "updatePrerelease": "Include pre-releases",
+        "updatePrereleaseDesc": "Include alpha, beta, and release-candidate builds when checking for updates.",
+        "updateAutoDownload": "Auto-download updates",
+        "updateAutoDownloadDesc": "Download available update archives in the background before applying.",
         "tuiHeading": "UI defaults (tui)",
         "tuiSidebar": "Show sidebar by default",
         "tuiThinking": "Expand thinking blocks",
@@ -863,5 +876,38 @@
         "skillsPlaceholder": "e.g. ~/.ref/skills, ./skills"
       }
     }
+  },
+  "update": {
+    "title": "Updates & Release Notes",
+    "currentVersion": "Current: v{version}",
+    "statusUnknown": "Not checked yet",
+    "statusUpToDate": "Up to date",
+    "statusAvailable": "Update available: v{latest}",
+    "statusDevBuild": "Development build — self-update disabled",
+    "checkNow": "Check for updates",
+    "checking": "Checking…",
+    "viewOnGithub": "View on GitHub",
+    "updateNow": "Update now",
+    "badgeNew": "New",
+    "phaseDownloading": "Downloading update…",
+    "phaseDownloadingBytes": "Downloading update… {downloaded} / {total} ({percent}%)",
+    "phaseVerifying": "Verifying checksum…",
+    "phaseExtracting": "Extracting update…",
+    "phaseApplying": "Applying update…",
+    "includePrerelease": "Include prereleases",
+    "catalogLabel": "Release versions",
+    "loadingReleases": "Loading releases…",
+    "emptyReleases": "No releases found",
+    "retry": "Retry",
+    "loadMore": "Load more",
+    "loadingMore": "Loading…",
+    "pillCurrent": "Current",
+    "pillLatest": "Latest",
+    "pillPrerelease": "Pre-release",
+    "noNotes": "No release notes provided for this version.",
+    "selectRelease": "Select a version to read its release notes.",
+    "applyingTitle": "Updating ref",
+    "applyingHeading": "Updating ref v{from} → v{to}…",
+    "applyingBody": "Restarting automatically. This page will reload when ready."
   }
 }

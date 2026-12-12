@@ -35,6 +35,7 @@ import { useNoticesStore } from './stores/notices.ts'
 import { useNotificationsStore } from './stores/notifications.ts'
 import { useSettingsStore } from './stores/settings.ts'
 import { useWorkspaceStore } from './stores/workspace.ts'
+import { useUpdateStore } from './stores/update.ts'
 
 const { t, te } = useI18n()
 const connection = useConnectionStore()
@@ -46,6 +47,21 @@ const SPLIT_FILTER_MENU_GAP_PX = 6
 const notices = useNoticesStore()
 const notifications = useNotificationsStore()
 const settings = useSettingsStore()
+const update = useUpdateStore()
+const offUpdateOpen = connection.onOpen(() => {
+  if (connection.backendTooOld) return
+  void update.refreshStatus()
+})
+const offUpdateFrame = connection.onFrame((frame) => {
+  if (frame.kind === 'update_status') {
+    update.handleUpdateStatus(frame.status)
+  } else if (frame.kind === 'update_applying') {
+    update.handleUpdateApplying(frame.from_version, frame.to_version)
+  }
+})
+const offUpdateBeforeSwitch = connection.onBeforeSwitch(() => {
+  update.reset()
+})
 registerBuiltinCommands()
 installCustomCommands()
 useShortcuts()
@@ -229,7 +245,12 @@ onMounted(() => {
   }
   updateSplitFilterPosition()
 })
-onBeforeUnmount(() => splitFilterObserver?.disconnect())
+onBeforeUnmount(() => {
+  splitFilterObserver?.disconnect()
+  offUpdateOpen()
+  offUpdateFrame()
+  offUpdateBeforeSwitch()
+})
 watch(
   [
     showSplitFilter,
@@ -259,7 +280,7 @@ const splitFilterStyle = computed(() =>
 <template>
   <KeyEntry v-if="connection.keyRequired" />
   <div v-else class="app">
-    <div class="shell" :inert="dialogs.current !== undefined">
+    <div class="shell" :inert="dialogs.current !== undefined || update.applyingOverlay !== null">
       <Sidebar />
       <Transition name="fade">
         <div
@@ -406,6 +427,29 @@ const splitFilterStyle = computed(() =>
       <NoticeList />
     </div>
     <DialogHost />
+    <Transition name="fade">
+      <div
+        v-if="update.applyingOverlay"
+        class="update-overlay"
+        role="alertdialog"
+        aria-modal="true"
+        aria-live="assertive"
+        :aria-label="t('update.applyingTitle')"
+      >
+        <div class="update-overlay-card">
+          <span class="update-spinner" aria-hidden="true" />
+          <h2 class="update-overlay-title">
+            {{
+              t('update.applyingHeading', {
+                from: update.applyingOverlay.fromVersion,
+                to: update.applyingOverlay.toVersion,
+              })
+            }}
+          </h2>
+          <p class="update-overlay-body">{{ t('update.applyingBody') }}</p>
+        </div>
+      </div>
+    </Transition>
   </div>
 </template>
 
@@ -598,5 +642,69 @@ const splitFilterStyle = computed(() =>
 .split-fade-enter-from,
 .split-fade-leave-to {
   opacity: 0;
+}
+
+.update-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--scrim);
+  backdrop-filter: blur(4px);
+}
+
+.update-overlay-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  width: min(420px, 100%);
+  padding: 28px 26px;
+  border-radius: var(--radius-large);
+  background: var(--surface);
+  box-shadow:
+    inset 0 0 0 1px var(--border),
+    0 14px 42px #00000040;
+  text-align: center;
+}
+
+.update-spinner {
+  width: 28px;
+  height: 28px;
+  border: 2.5px solid var(--border);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: update-spin 0.9s linear infinite;
+}
+
+@keyframes update-spin {
+  to {
+    rotate: 360deg;
+  }
+}
+
+.update-overlay-title {
+  margin: 0;
+  color: var(--text);
+  font-size: calc(var(--font-size) + 1px);
+  font-weight: 600;
+}
+
+.update-overlay-body {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--secondary-font-size);
+  line-height: 1.5;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .update-spinner {
+    animation: none;
+    border-color: var(--accent);
+    opacity: 0.7;
+  }
 }
 </style>

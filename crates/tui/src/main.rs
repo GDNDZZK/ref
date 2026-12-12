@@ -88,6 +88,15 @@ const MAX_COALESCED_NET_EVENTS: usize = 512;
 const DETACH_GRACE: Duration = Duration::from_millis(30);
 /// How long background tasks get to finish when the runtime shuts down.
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
+/// How the TUI exited: normal exit screen or update reload/exit.
+enum ExitAction {
+    Normal(Option<String>),
+    UpdateApplying {
+        from_version: String,
+        to_version: String,
+        relaunch: bool,
+    },
+}
 
 fn setup_terminal() -> std::io::Result<()> {
     enable_raw_mode()?;
@@ -267,14 +276,111 @@ fn main() -> anyhow::Result<()> {
     ));
     let restored = restore_terminal();
     rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
-    let exit_text = res?;
+    let exit_action = res?;
     restored?;
-    // Exit screen (logo + how to resume), printed to the normal screen like opencode does.
-    if let Some(text) = exit_text {
-        let mut out = std::io::stdout();
-        out.write_all(text.as_bytes())?;
-        out.flush()?;
+    match exit_action {
+        ExitAction::Normal(exit_text) => {
+            // Exit screen (logo + how to resume), printed to the normal screen like opencode does.
+            if let Some(text) = exit_text {
+                let mut out = std::io::stdout();
+                out.write_all(text.as_bytes())?;
+                out.flush()?;
+            }
+        }
+        ExitAction::UpdateApplying {
+            from_version,
+            to_version,
+            relaunch,
+        } => {
+            handle_update_relaunch(&from_version, &to_version, relaunch)?;
+        }
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn handle_update_relaunch(
+    from_version: &str,
+    to_version: &str,
+    relaunch: bool,
+) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::process::CommandExt;
+
+    let mut out = std::io::stdout();
+    writeln!(out, "Updating ref {from_version} -> {to_version}...")?;
+    out.flush()?;
+    if !relaunch {
+        return Ok(());
+    }
+
+    let exe = std::env::current_exe()?;
+    let orig_id = std::fs::metadata(&exe)
+        .ok()
+        .map(|m| (m.dev(), m.ino(), m.modified().ok()));
+    let instances_dir = ref_proto::instances_dir().ok();
+    let started_wait = ref_proto::now_ms();
+    let start_instant = std::time::Instant::now();
+    let deadline = start_instant + Duration::from_secs(15);
+
+    while std::time::Instant::now() < deadline {
+        let binary_replaced = std::fs::metadata(&exe)
+            .ok()
+            .map(|m| (m.dev(), m.ino(), m.modified().ok()))
+            .is_some_and(|cur| orig_id.as_ref() != Some(&cur));
+        let server_ready = instances_dir
+            .as_deref()
+            .is_some_and(|dir| has_fresh_instance(dir, to_version, started_wait));
+        if server_ready && (binary_replaced || start_instant.elapsed() >= Duration::from_secs(3)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let err = std::process::Command::new(&exe).args(args).exec();
+    Err(anyhow::anyhow!("failed to reload {}: {err}", exe.display()))
+}
+
+#[cfg(unix)]
+fn has_fresh_instance(dir: &std::path::Path, target_version: &str, started_wait_ms: i64) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read(p) else {
+            continue;
+        };
+        let Ok(info) = serde_json::from_slice::<ref_proto::InstanceInfo>(&raw) else {
+            continue;
+        };
+        if !ref_sys::pid_alive(info.pid) {
+            continue;
+        }
+        if info.version == target_version || info.started_at >= started_wait_ms.saturating_sub(2000)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(unix))]
+fn handle_update_relaunch(
+    from_version: &str,
+    to_version: &str,
+    _relaunch: bool,
+) -> anyhow::Result<()> {
+    let mut out = std::io::stdout();
+    writeln!(
+        out,
+        "Updating ref {from_version} -> {to_version}. Re-run `ref` after update completes to resume your session."
+    )?;
+    out.flush()?;
     Ok(())
 }
 
@@ -309,7 +415,7 @@ async fn run(
     prefs_warn: Option<String>,
     cwd: String,
     plan: InitPlan,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<ExitAction> {
     let (out_tx, out_rx) = mpsc::unbounded_channel();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let client = if mock {
@@ -420,6 +526,17 @@ async fn run(
         }
         app.housekeeping();
     }
+    if let Some((from_version, to_version, relaunch)) = app.pending_update_relaunch.take() {
+        if app.last_title.is_some() {
+            execute!(std::io::stdout(), crossterm::terminal::SetTitle(""))?;
+        }
+        return Ok(ExitAction::UpdateApplying {
+            from_version,
+            to_version,
+            relaunch,
+        });
+    }
+
     // Detach politely (server counts frontends; idle-timeout handles the rest).
     if let Some(sid) = app.current.clone() {
         app.client
@@ -430,7 +547,7 @@ async fn run(
     if app.last_title.is_some() {
         execute!(std::io::stdout(), crossterm::terminal::SetTitle(""))?;
     }
-    Ok(app.epilogue())
+    Ok(ExitAction::Normal(app.epilogue()))
 }
 
 #[cfg(test)]

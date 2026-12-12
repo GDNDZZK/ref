@@ -102,6 +102,17 @@ class Workspace : public QObject
 	Q_PROPERTY(QString editableBackendUrl READ editableBackendUrl NOTIFY backendChanged)
 	Q_PROPERTY(bool hasEditableBackendToken READ hasEditableBackendToken NOTIFY backendChanged)
 	Q_PROPERTY(QString maskedEditableBackendToken READ maskedEditableBackendToken NOTIFY backendChanged)
+	// Built-in updater and release notes.
+	Q_PROPERTY(QVariantMap updateStatus READ updateStatus NOTIFY updateStatusChanged)
+	Q_PROPERTY(bool hasUpdate READ hasUpdate NOTIFY updateStatusChanged)
+	Q_PROPERTY(bool canApplyUpdate READ canApplyUpdate NOTIFY updateStatusChanged)
+	Q_PROPERTY(bool updateBusy READ updateBusy NOTIFY updateStatusChanged)
+	Q_PROPERTY(bool updateApplying READ isUpdateApplying NOTIFY updateApplyingChanged)
+	Q_PROPERTY(QVariantList releases READ releases NOTIFY releasesChanged)
+	Q_PROPERTY(bool releasesLoading READ releasesLoading NOTIFY releasesChanged)
+	Q_PROPERTY(bool releasesHasMore READ releasesHasMore NOTIFY releasesChanged)
+	Q_PROPERTY(bool releasesIncludePrerelease READ releasesIncludePrerelease NOTIFY releasesChanged)
+	Q_PROPERTY(QString releasesError READ releasesError NOTIFY releasesChanged)
 public:
 	// `settingsPath` is the file the settings are kept in.
 	Workspace(refgui::cli::LaunchOptions options, QString settingsPath, QObject* parent = nullptr);
@@ -176,6 +187,17 @@ public:
 	QString editableBackendUrl() const;
 	bool hasEditableBackendToken() const;
 	QString maskedEditableBackendToken() const;
+	QVariantMap updateStatus() const;
+	bool hasUpdate() const { return m_updateStatus.hasUpdate; }
+	bool canApplyUpdate() const { return m_updateStatus.canApplyUpdate; }
+	bool updateBusy() const;
+	bool isUpdateApplying() const { return m_updateApplying; }
+	const QVariantList& releases() const { return m_releases; }
+	bool releasesLoading() const { return m_releasesLoading; }
+	bool releasesHasMore() const { return m_releasesHasMore; }
+	bool releasesIncludePrerelease() const { return m_releasesIncludePrerelease; }
+	const QString& releasesError() const { return m_releasesError; }
+	void setQuitOnUpdateApplying(bool quit) { m_quitOnUpdateApplying = quit; }
 	// The chat session for `sessionId`, or null when not opened yet. Never creates or attaches.
 	Q_INVOKABLE ChatSession* findSession(const QString& sessionId) const;
 	// The chat session for `sessionId`, or null when not opened yet.
@@ -246,6 +268,13 @@ public:
 	Q_INVOKABLE bool isValidBackendUrl(const QString& url) const;
 	Q_INVOKABLE bool switchBackend(const QString& url, const QString& token, bool saveAsDefault, bool keepExistingToken = false);
 	Q_INVOKABLE void restoreDefaultBackend();
+	Q_INVOKABLE QVariantList parseRichContent(const QString& markdown) const;
+	Q_INVOKABLE void checkForUpdates(bool force = true);
+	Q_INVOKABLE void loadReleases(bool reset = true);
+	Q_INVOKABLE void loadMoreReleases();
+	Q_INVOKABLE void setReleasesIncludePrerelease(bool enabled);
+	Q_INVOKABLE void applyUpdate(const QString& tag = {});
+	Q_INVOKABLE void ackUpdated();
 	void retranslate();
 
 signals:
@@ -274,6 +303,10 @@ signals:
 	void floatingModeChanged();
 	void dialogChanged();
 	void backendChanged();
+	void updateStatusChanged();
+	void updateApplyingChanged();
+	void updateApplyingQuitRequested(const QString& fromVersion, const QString& toVersion, bool relaunch);
+	void releasesChanged();
 	void themeChangeRequested(const QString& theme);
 	// A message for the user that is not about one session. `level` is info, warn or error.
 	void toastRequested(const QString& level, const QString& text);
@@ -361,6 +394,28 @@ private:
 	QStringList collectTileIds(bool applyFilter) const;
 	void setFocusedTile(const QString& sessionId);
 	void applyBackendSwitch(refgui::client::Backend::Source source);
+	// Built-in updater and graceful view save/restore.
+	struct UpdateViewSnapshot
+	{
+		QString currentSessionId;
+		QString focusedTileId;
+		bool splitView = false;
+		QString zoomedId;
+		bool floatingMode = false;
+	};
+	void resetUpdateState();
+	void fetchUpdateStatus();
+	QCoro::Task<> runFetchUpdateStatus(int generation);
+	QCoro::Task<> runCheckUpdate(bool force, int generation);
+	QCoro::Task<> runLoadReleases(int page, bool includePrerelease, int generation);
+	QCoro::Task<> runApplyUpdate(QString tag, std::optional<bool> includePrerelease, int generation);
+	QCoro::Task<> runAckUpdated(int generation);
+	QCoro::Task<> claimAndOpenPostUpdateReleaseNotes(QString fromVersion, QString toVersion, int generation);
+	void applyUpdateStatus(const refgui::proto::UpdateStatusInfo& status, bool forceEmit = false);
+	void maybeAutoOpenPostUpdateReleaseNotes();
+	void onUpdateApplying(const refgui::proto::UpdateApplyingFrame& applying);
+	void saveUpdateViewSnapshot() const;
+	void claimUpdateViewSnapshot();
 
 	// Commands.
 	void registerCommands();
@@ -424,4 +479,20 @@ private:
 	std::optional<refgui::client::Endpoint> m_temporaryBackend;
 	bool m_cliRemoteSource = false;
 	bool m_cliMockSource = false;
+	refgui::proto::UpdateStatusInfo m_updateStatus;
+	bool m_updateRequestInFlight = false;
+	bool m_updateApplying = false;
+	bool m_quitOnUpdateApplying = true;
+	int m_updateGeneration = 0;
+	bool m_postUpdateHandled = false;
+	bool m_postUpdateClaimInFlight = false;
+	QVariantList m_releases;
+	int m_releasesPage = 1;
+	int m_releasesNextPage = 1;
+	bool m_releasesHasMore = false;
+	bool m_releasesLoading = false;
+	bool m_releasesIncludePrerelease = false;
+	QString m_releasesError;
+	int m_releasesGeneration = 0;
+	std::optional<UpdateViewSnapshot> m_pendingUpdateViewRestore;
 };

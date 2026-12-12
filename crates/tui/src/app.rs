@@ -7,8 +7,9 @@ use ratatui::layout::Rect;
 use ratatui::style::Color;
 use ref_client::BackendTarget;
 use ref_proto::{
-    ImageData, Message, ModelRef, Part, Request, Role, ServerConfigInfo, ServerFrame, SessionEvent,
-    SessionInfo, SessionSnapshot, SessionStatus, StashGroup,
+    ImageData, Message, ModelRef, Part, ReleaseListPage, Request, Role, ServerConfigInfo,
+    ServerFrame, SessionEvent, SessionInfo, SessionSnapshot, SessionStatus, StashGroup,
+    UpdatePhase, UpdateStatusInfo,
 };
 use serde_json::Value;
 
@@ -223,6 +224,18 @@ pub enum Pending {
         queries: Vec<String>,
         generation: u64,
     },
+    /// `GetUpdateStatus` or `CheckUpdate` response (`{ status }`).
+    UpdateStatus {
+        verbose: bool,
+    },
+    /// `ListReleases` response for `/update notes [tag]`.
+    UpdateNotes {
+        tag: Option<String>,
+    },
+    /// `ApplyUpdate` response (`{ status }`).
+    ApplyUpdate,
+    /// `AckUpdated` response (`{ status }`).
+    AckUpdated,
 }
 
 /// Error from a `ServerFrame::Response` with `ok: false`.
@@ -482,6 +495,13 @@ pub const COMMANDS: &[Cmd] = &[
         requires_args: false,
     },
     Cmd {
+        name: cmd::UPDATE,
+        aliases: &[],
+        desc: "Check, view notes, or apply updates (/update [check|notes [tag]|apply [tag]])",
+        key: "",
+        requires_args: false,
+    },
+    Cmd {
         name: cmd::JUMP,
         aliases: &["j", "goto"],
         desc: "Jump to message #N (/jump <N|first|last>)",
@@ -665,6 +685,10 @@ pub struct App {
     pub message_window_size: usize,
     /// Optional override path for `tui.json` (used in unit tests).
     pub prefs_path: Option<std::path::PathBuf>,
+    /// Latest update status reported by the backend.
+    pub update_status: Option<UpdateStatusInfo>,
+    /// Set when `ServerFrame::UpdateApplying` arrives so `main.rs` can reload or exit cleanly.
+    pub pending_update_relaunch: Option<(String, String, bool)>,
 }
 /// Poll interval for MCP status while any server is connecting.
 const MCP_POLL: Duration = Duration::from_secs(5);
@@ -857,6 +881,8 @@ impl App {
             status_jump_rect: None,
             message_window_size: DEFAULT_MESSAGE_WINDOW_SIZE,
             prefs_path: None,
+            update_status: None,
+            pending_update_relaunch: None,
         }
     }
 
@@ -1136,6 +1162,10 @@ impl App {
                 self.req(Request::ListSessions, Pending::LiveList);
                 self.req(Request::ListGroups, Pending::Groups { ok: None });
                 self.refresh_mcp();
+                self.req(
+                    Request::GetUpdateStatus,
+                    Pending::UpdateStatus { verbose: false },
+                );
                 self.update_autocomplete();
                 if reconnect {
                     self.toasts.info("Reconnected");
@@ -1206,6 +1236,12 @@ impl App {
                 self.mcp_poll_at = None;
                 self.invalidate_resolved_sessions();
             }
+            NetEvent::UpdateStatus(status) => self.on_update_status_event(status),
+            NetEvent::UpdateApplying {
+                from_version,
+                to_version,
+                relaunch,
+            } => self.on_update_applying(from_version, to_version, relaunch),
             NetEvent::Frame(f) => self.on_frame(f),
         }
     }
@@ -1316,6 +1352,12 @@ impl App {
                     self.request_resolve_sessions_for_loaded_views();
                 }
             }
+            ServerFrame::UpdateStatus { status } => self.on_update_status_event(status),
+            ServerFrame::UpdateApplying {
+                from_version,
+                to_version,
+                relaunch,
+            } => self.on_update_applying(from_version, to_version, relaunch),
         }
     }
 
@@ -1487,6 +1529,7 @@ impl App {
                     .unwrap_or_else(|| "command".into());
                 self.fail_expand_batch(batch_id, format!("Failed to expand {cmd_name}: {err}"));
             }
+            Pending::UpdateStatus { verbose: false } | Pending::AckUpdated => {}
             _ => self.toasts.error(err.message),
         }
     }
@@ -1880,6 +1923,14 @@ impl App {
                 queries,
                 generation,
             } => self.on_resolve_sessions_response(queries, generation, &result),
+            Pending::UpdateStatus { verbose } => self.on_update_status_response(&result, verbose),
+            Pending::UpdateNotes { tag } => self.on_update_notes_response(tag, result),
+            Pending::ApplyUpdate => self.on_apply_update_response(&result),
+            Pending::AckUpdated => {
+                if let Ok(status) = parse_field::<UpdateStatusInfo>(&result, "status") {
+                    self.update_status = Some(status);
+                }
+            }
         }
     }
     fn on_config_response(&mut self, result: &Value, toast_warnings: bool) {
@@ -4597,6 +4648,7 @@ impl App {
                 let cwd = self.current_cwd();
                 self.req(Request::ReloadConfig { cwd }, Pending::ReloadConfig);
             }
+            cmd::UPDATE => self.run_update_command(args),
             cmd::EDITOR => self.run_editor = true,
             cmd::HELP => self.open_help(),
             cmd::MCP => {
@@ -4615,6 +4667,233 @@ impl App {
             },
             Pending::RetryNow,
         );
+    }
+
+    pub fn update_footer_hint(&self) -> Option<String> {
+        let st = self.update_status.as_ref()?;
+        match st.phase {
+            UpdatePhase::Downloading => {
+                if let Some(total) = st.total_bytes
+                    && total > 0
+                {
+                    let pct = st.downloaded_bytes.saturating_mul(100) / total;
+                    return Some(format!("↓ {}%", pct.min(100)));
+                }
+                Some("↓ updating".into())
+            }
+            UpdatePhase::Verifying | UpdatePhase::Extracting | UpdatePhase::Applying => {
+                Some("↓ updating".into())
+            }
+            UpdatePhase::Idle | UpdatePhase::Checking | UpdatePhase::Error => {
+                if st.has_update {
+                    let ver = st
+                        .latest_tag
+                        .as_deref()
+                        .or(st.latest_version.as_deref())
+                        .unwrap_or("update");
+                    Some(format!("↑ {ver}"))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn run_update_command(&mut self, args: &str) {
+        let trimmed = args.trim();
+        let (sub, rest) = match trimmed.split_once(char::is_whitespace) {
+            Some((a, b)) => (a, b.trim()),
+            None => (trimmed, ""),
+        };
+        match sub.to_ascii_lowercase().as_str() {
+            "" | "check" => {
+                self.toasts.info("Checking for updates…");
+                self.req(
+                    Request::CheckUpdate {
+                        force: Some(true),
+                        include_prerelease: None,
+                    },
+                    Pending::UpdateStatus { verbose: true },
+                );
+            }
+            "notes" => {
+                let tag = (!rest.is_empty()).then(|| rest.to_string());
+                let include_prerelease =
+                    tag.as_deref().and_then(|t| t.contains('-').then_some(true));
+                self.req(
+                    Request::ListReleases {
+                        page: Some(1),
+                        per_page: Some(15),
+                        include_prerelease,
+                    },
+                    Pending::UpdateNotes { tag },
+                );
+            }
+            "apply" => {
+                let tag = (!rest.is_empty()).then(|| rest.to_string());
+                let include_prerelease =
+                    tag.as_deref().and_then(|t| t.contains('-').then_some(true));
+                self.req(
+                    Request::ApplyUpdate {
+                        tag,
+                        include_prerelease,
+                    },
+                    Pending::ApplyUpdate,
+                );
+            }
+            _ => {
+                self.toasts
+                    .warn("Usage: /update [check | notes [tag] | apply [tag]]");
+            }
+        }
+    }
+
+    fn on_update_status_event(&mut self, status: UpdateStatusInfo) {
+        let prev_phase = self.update_status.as_ref().map(|s| s.phase);
+        if status.phase == UpdatePhase::Error
+            && prev_phase != Some(UpdatePhase::Error)
+            && let Some(err) = &status.error
+        {
+            self.toasts.error(format!("Update failed: {err}"));
+        }
+        self.update_status = Some(status);
+    }
+
+    fn on_update_applying(&mut self, from_version: String, to_version: String, relaunch: bool) {
+        self.pending_update_relaunch = Some((from_version, to_version, relaunch));
+        self.quit = true;
+    }
+
+    fn on_update_status_response(&mut self, result: &Value, verbose: bool) {
+        let status = match parse_field::<UpdateStatusInfo>(result, "status") {
+            Ok(s) => s,
+            Err(e) => {
+                if verbose {
+                    self.toasts
+                        .error(format!("Malformed update status response: {e}"));
+                }
+                return;
+            }
+        };
+        if !verbose {
+            if let Some(from) = &status.just_updated_from {
+                self.toasts
+                    .info(format!("Updated ref {from} → {}", status.current_version));
+                self.req(Request::AckUpdated, Pending::AckUpdated);
+            } else if status.phase == UpdatePhase::Error
+                && let Some(err) = &status.error
+            {
+                self.toasts.error(format!("Update failed: {err}"));
+            }
+            self.update_status = Some(status);
+            return;
+        }
+        if status.phase == UpdatePhase::Error
+            && let Some(err) = &status.error
+        {
+            self.toasts.error(format!("Update check failed: {err}"));
+        } else if status.has_update {
+            let latest = status
+                .latest_tag
+                .as_deref()
+                .or(status.latest_version.as_deref())
+                .unwrap_or("newer version");
+            if status.can_apply_update {
+                self.toasts.info(format!(
+                    "Update available: {} → {latest}. Run /update apply or /update notes",
+                    status.current_version
+                ));
+            } else {
+                let reason = status
+                    .cannot_apply_reason
+                    .as_deref()
+                    .unwrap_or("auto-update unavailable");
+                if let Some(url) = &status.latest_url {
+                    self.toasts.info(format!(
+                        "Update available: {} → {latest} ({reason}) — {url}",
+                        status.current_version
+                    ));
+                } else {
+                    self.toasts.info(format!(
+                        "Update available: {} → {latest} ({reason})",
+                        status.current_version
+                    ));
+                }
+            }
+        } else {
+            self.toasts
+                .info(format!("ref {} is up to date", status.current_version));
+        }
+        self.update_status = Some(status);
+    }
+
+    fn on_update_notes_response(&mut self, tag: Option<String>, result: Value) {
+        let page: ReleaseListPage = match serde_json::from_value(result) {
+            Ok(p) => p,
+            Err(e) => {
+                self.toasts
+                    .error(format!("Malformed release list response: {e}"));
+                return;
+            }
+        };
+        let selected = match tag.as_deref() {
+            Some(wanted) => {
+                let wanted_norm = wanted
+                    .strip_prefix('v')
+                    .or_else(|| wanted.strip_prefix('V'))
+                    .unwrap_or(wanted);
+                page.releases.iter().find(|r| {
+                    let r_norm = r
+                        .tag
+                        .strip_prefix('v')
+                        .or_else(|| r.tag.strip_prefix('V'))
+                        .unwrap_or(&r.tag);
+                    r.tag == wanted || r_norm == wanted_norm
+                })
+            }
+            None => page.releases.first(),
+        };
+        let Some(rel) = selected else {
+            let label = tag.unwrap_or_else(|| "latest".into());
+            self.toasts.warn(format!("Release {label} not found"));
+            return;
+        };
+        let mut md = format!("# {}\n", rel.name);
+        if !rel.published_at.is_empty() {
+            md.push_str(&format!("*Published: {}*", rel.published_at));
+            if rel.prerelease {
+                md.push_str(" · *Pre-release*");
+            }
+            md.push('\n');
+        }
+        if !rel.html_url.is_empty() {
+            md.push_str(&format!("{}\n", rel.html_url));
+        }
+        md.push('\n');
+        if rel.body.trim().is_empty() {
+            md.push_str("_No release notes provided._");
+        } else {
+            md.push_str(rel.body.trim());
+        }
+        let width = self.screen.width.saturating_sub(6).clamp(40, 100);
+        self.dialog = Some(Dialog::Help(HelpDialog::markdown(
+            &format!("Release Notes — {}", rel.tag),
+            &md,
+            width,
+        )));
+    }
+
+    fn on_apply_update_response(&mut self, result: &Value) {
+        match parse_field::<UpdateStatusInfo>(result, "status") {
+            Ok(status) => {
+                self.update_status = Some(status);
+                self.toasts.info("Downloading update…");
+            }
+            Err(e) => {
+                self.toasts
+                    .error(format!("Malformed apply_update response: {e}"));
+            }
+        }
     }
 
     pub fn run_tool_now(&mut self, sid: &str, call_id: Option<String>) {

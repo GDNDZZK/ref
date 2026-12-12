@@ -14,7 +14,13 @@ namespace refgui::proto::request
 {
 
 // `notify`: the kinds of system notification this connection wants (none by default).
-QJsonObject hello(const QString& client, const QString& cwd, const QString& token, const QList<NotifyFrame::Kind>& notify = {});
+QJsonObject hello(const QString& client,
+                  const QString& cwd,
+                  const QString& token,
+                  const QList<NotifyFrame::Kind>& notify = {},
+                  std::optional<qint64> clientPid = std::nullopt,
+                  const QStringList& relaunchArgs = {},
+                  const QString& clientCwd = {});
 QJsonObject createSession(const QString& cwd, const std::optional<QString>& agent, const std::optional<ModelRef>& model);
 QJsonObject attach(const QString& sessionId, bool foreground, std::optional<int> limit = std::nullopt);
 QJsonObject detach(const QString& sessionId);
@@ -89,6 +95,11 @@ QJsonObject removeFromGroup(const QString& groupId, const QString& sessionId);
 QJsonObject mergeGroups(const QString& sourceGroupId, const QString& targetGroupId);
 QJsonObject restoreGroup(const QString& groupId);
 QJsonObject restoreGroupMember(const QString& groupId, const QString& sessionId);
+QJsonObject getUpdateStatus();
+QJsonObject checkUpdate(bool force = false, std::optional<bool> includePrerelease = std::nullopt);
+QJsonObject listReleases(int page = 1, int perPage = 10, std::optional<bool> includePrerelease = std::nullopt);
+QJsonObject applyUpdate(const QString& tag = {}, std::optional<bool> includePrerelease = std::nullopt);
+QJsonObject ackUpdated();
 QJsonObject shutdown();
 QJsonObject ping();
 

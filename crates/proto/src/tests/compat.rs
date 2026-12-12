@@ -538,3 +538,139 @@ fn history_changed_and_closed_at_compat() {
         other => panic!("not history_changed: {other:?}"),
     }
 }
+
+#[test]
+fn hello_relaunch_fields_optional_and_roundtrip() {
+    let minimal: ClientFrame = serde_json::from_value(json!({
+        "id": 1,
+        "op": "hello",
+        "client": "ref-tui",
+        "version": PROTOCOL_VERSION,
+        "cwd": "/home/user/project",
+        "token": "secret",
+        "notify": [],
+    }))
+    .expect("minimal hello parses");
+    match &minimal.req {
+        Request::Hello {
+            client_pid,
+            relaunch_args,
+            client_cwd,
+            ..
+        } => {
+            assert_eq!(*client_pid, None);
+            assert_eq!(*relaunch_args, None);
+            assert_eq!(*client_cwd, None);
+        }
+        other => panic!("not hello: {other:?}"),
+    }
+    let minimal_val = serde_json::to_value(&minimal).unwrap();
+    assert!(minimal_val.get("client_pid").is_none());
+    assert!(minimal_val.get("relaunch_args").is_none());
+    assert!(minimal_val.get("client_cwd").is_none());
+
+    let full = ClientFrame {
+        id: Some(2),
+        req: Request::Hello {
+            client: "ref-tui".into(),
+            version: PROTOCOL_VERSION,
+            cwd: "/home/user/project".into(),
+            token: Some("secret".into()),
+            notify: vec![NotifyKind::TurnDone],
+            client_pid: Some(4242),
+            relaunch_args: Some(vec!["--attach".into(), "ses_1".into()]),
+            client_cwd: Some("/home/user/work".into()),
+        },
+    };
+    let encoded = serde_json::to_string(&full).unwrap();
+    assert!(encoded.contains("\"client_pid\":4242"), "{encoded}");
+    assert!(encoded.contains("\"relaunch_args\":"), "{encoded}");
+    assert!(encoded.contains("\"client_cwd\":"), "{encoded}");
+    let back: ClientFrame = serde_json::from_str(&encoded).unwrap();
+    match back.req {
+        Request::Hello {
+            client_pid,
+            relaunch_args,
+            client_cwd,
+            ..
+        } => {
+            assert_eq!(client_pid, Some(4242));
+            assert_eq!(
+                relaunch_args,
+                Some(vec!["--attach".to_string(), "ses_1".to_string()])
+            );
+            assert_eq!(client_cwd.as_deref(), Some("/home/user/work"));
+        }
+        other => panic!("not hello: {other:?}"),
+    }
+}
+
+#[test]
+fn update_requests_and_frames_roundtrip() {
+    let check: ClientFrame = serde_json::from_value(json!({
+        "id": 64,
+        "op": "check_update",
+    }))
+    .unwrap();
+    match &check.req {
+        Request::CheckUpdate {
+            force,
+            include_prerelease,
+        } => {
+            assert_eq!(*force, None);
+            assert_eq!(*include_prerelease, None);
+        }
+        other => panic!("not check_update: {other:?}"),
+    }
+    assert_eq!(
+        serde_json::to_value(&check).unwrap(),
+        json!({"id": 64, "op": "check_update"})
+    );
+
+    let list: ClientFrame = serde_json::from_value(json!({
+        "id": 65,
+        "op": "list_releases",
+    }))
+    .unwrap();
+    match &list.req {
+        Request::ListReleases {
+            page,
+            per_page,
+            include_prerelease,
+        } => {
+            assert_eq!(*page, None);
+            assert_eq!(*per_page, None);
+            assert_eq!(*include_prerelease, None);
+        }
+        other => panic!("not list_releases: {other:?}"),
+    }
+    assert_eq!(
+        serde_json::to_value(&list).unwrap(),
+        json!({"id": 65, "op": "list_releases"})
+    );
+
+    let apply: ClientFrame = serde_json::from_value(json!({
+        "id": 66,
+        "op": "apply_update",
+    }))
+    .unwrap();
+    match &apply.req {
+        Request::ApplyUpdate {
+            tag,
+            include_prerelease,
+        } => {
+            assert_eq!(*tag, None);
+            assert_eq!(*include_prerelease, None);
+        }
+        other => panic!("not apply_update: {other:?}"),
+    }
+    assert_eq!(
+        serde_json::to_value(&apply).unwrap(),
+        json!({"id": 66, "op": "apply_update"})
+    );
+
+    assert_eq!(
+        is_release_build(),
+        RELEASE_TARGET.is_some() && !APP_VERSION.contains("-dev")
+    );
+}

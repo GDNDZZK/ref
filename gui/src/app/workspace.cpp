@@ -85,6 +85,8 @@ Workspace::Workspace(refgui::cli::LaunchOptions options, QString settingsPath, Q
 	connect(&m_connection, &refgui::workspace::Connection::connected, this, &Workspace::onBackendConnected);
 	connect(&m_connection, &refgui::workspace::Connection::toastReceived, this, &Workspace::toastFrom);
 	connect(&m_connection, &refgui::workspace::Connection::configChangedReceived, this, &Workspace::onConfigChanged);
+	connect(&m_connection, &refgui::workspace::Connection::updateStatusReceived, this, [this](const refgui::proto::UpdateStatusInfo& status) { applyUpdateStatus(status); });
+	connect(&m_connection, &refgui::workspace::Connection::updateApplyingReceived, this, &Workspace::onUpdateApplying);
 	connect(&m_directory, &refgui::workspace::SessionDirectory::liveChanged, this, &Workspace::onLiveChanged);
 	connect(&m_directory, &refgui::workspace::SessionDirectory::historyLoadedChanged, this, [this] {
 		emit historyLoadedChanged();
@@ -177,6 +179,10 @@ Workspace::Workspace(refgui::cli::LaunchOptions options, QString settingsPath, Q
 	m_config.setCwd(m_effectiveCwd);
 	applyHistoryFilter(false);
 	registerCommands();
+	if(!m_options.smoke)
+	{
+		claimUpdateViewSnapshot();
+	}
 	m_connection.start();
 	rebuildKnownSessions();
 }
@@ -683,6 +689,7 @@ void Workspace::onBackendConnected()
 		m_started = true;
 		openFirstSession();
 	}
+	fetchUpdateStatus();
 }
 
 void Workspace::toastFrom(const refgui::proto::ToastFrame& frame)
@@ -769,6 +776,36 @@ void Workspace::closeDialog()
 // Opens what the command line asked for.
 QCoro::Task<> Workspace::openFirstSession()
 {
+	if(m_pendingUpdateViewRestore.has_value())
+	{
+		const UpdateViewSnapshot snap = std::exchange(m_pendingUpdateViewRestore, std::nullopt).value();
+		if(snap.floatingMode)
+		{
+			setFloatingMode(true);
+		}
+		if(!snap.currentSessionId.isEmpty())
+		{
+			const Result<void> shown = co_await show(snap.currentSessionId);
+			if(!shown)
+			{
+				qCWarning(lcWorkspace).noquote() << "could not restore pre-update session" << snap.currentSessionId << ":" << shown.error();
+			}
+		}
+		if(snap.splitView)
+		{
+			co_await enterSplit();
+			if(!snap.focusedTileId.isEmpty() && m_tiles.indexOf(snap.focusedTileId) >= 0)
+			{
+				focusTile(snap.focusedTileId);
+			}
+			if(!snap.zoomedId.isEmpty() && m_tiles.indexOf(snap.zoomedId) >= 0)
+			{
+				co_await zoomTask(snap.zoomedId);
+			}
+		}
+		emit opened(currentId());
+		co_return;
+	}
 	using Kind = refgui::cli::SessionStart::Kind;
 	const refgui::cli::SessionStart& start = m_options.start;
 

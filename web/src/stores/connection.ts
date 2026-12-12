@@ -294,17 +294,26 @@ export const useConnectionStore = defineStore('connection', () => {
     return getApi().shutdown()
   }
 
-  function onFrame(listener: (frame: EventFrame) => void): void {
+  function onFrame(listener: (frame: EventFrame) => void): () => void {
     frameListeners.add(listener)
+    return () => {
+      frameListeners.delete(listener)
+    }
   }
 
   // Called each time the connection opens, with true when it is a reconnect.
-  function onOpen(listener: (isReconnect: boolean) => void): void {
+  function onOpen(listener: (isReconnect: boolean) => void): () => void {
     openListeners.add(listener)
+    return () => {
+      openListeners.delete(listener)
+    }
   }
 
-  function onBeforeSwitch(listener: () => void): void {
+  function onBeforeSwitch(listener: () => void): () => void {
     beforeSwitchListeners.add(listener)
+    return () => {
+      beforeSwitchListeners.delete(listener)
+    }
   }
 
   function stop(): void {

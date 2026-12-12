@@ -1,0 +1,6 @@
+{
+  "id": 64,
+  "op": "check_update",
+  "force": true,
+  "include_prerelease": false
+}

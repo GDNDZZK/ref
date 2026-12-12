@@ -43,6 +43,9 @@ async fn connect(mock: &Mock) -> Client {
         cwd: CWD.into(),
         token: Some(TOKEN.into()),
         notify: Vec::new(),
+        client_pid: None,
+        relaunch_args: None,
+        client_cwd: None,
     };
     client.call(hello).await.unwrap();
     client

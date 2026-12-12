@@ -32,6 +32,8 @@ pub struct StatusCtx<'a> {
     pub watch_filter_pill: Option<(String, bool)>,
     /// Bottom-most visible message 1-based index and total messages: `(cur, total)`.
     pub message_pos: Option<(u64, u64)>,
+    /// Subtle compact update indicator (e.g. `↑ v0.2.7` or `↓ updating`).
+    pub update_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -209,6 +211,10 @@ pub fn draw_status(buf: &mut Buffer, area: Rect, cx: &StatusCtx<'_>) -> StatusRe
                 right.push(Span::raw("  "));
             }
         }
+    }
+    if let Some(hint) = &cx.update_hint {
+        right.push(Span::styled(hint.clone(), theme::fg(theme::PRIMARY)));
+        right.push(Span::raw("  "));
     }
     right.push(Span::styled("ctrl+p ", theme::text()));
     right.push(Span::styled("commands ", theme::muted()));

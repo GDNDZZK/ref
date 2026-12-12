@@ -293,57 +293,7 @@ void ensureRichBlocksCache(const Block& block)
 	const QString sourceText = richTool
 	    ? extractRichToolText(block.inputJson)
 	    : (isSessionSource(block.sourceKind) ? stripSessionEnvelope(*block.sourceKind, block.content) : block.content);
-	if(sourceText.isEmpty())
-	{
-		return;
-	}
-	const QList<Block> parsed = parseRichBlocks(sourceText);
-	for(const Block& seg : parsed)
-	{
-		QVariantMap entry;
-		entry.insert(u"kind"_s, kindName(seg.kind));
-		entry.insert(u"content"_s, seg.kind == Block::Kind::Markdown ? markdownForDisplay(seg.content) : seg.content);
-		entry.insert(u"rawContent"_s, seg.content);
-		entry.insert(u"language"_s, seg.language);
-		if(seg.kind == Block::Kind::Table)
-		{
-			QStringList renderedHeaders;
-			renderedHeaders.reserve(seg.tableHeaders.size());
-			for(const QString& cell : seg.tableHeaders)
-			{
-				renderedHeaders.append(markdownForDisplay(cell));
-			}
-			QVariantList renderedRows;
-			renderedRows.reserve(seg.tableRows.size());
-			QVariantList rawRows;
-			rawRows.reserve(seg.tableRows.size());
-			for(const QStringList& row : seg.tableRows)
-			{
-				QStringList renderedRow;
-				renderedRow.reserve(row.size());
-				for(const QString& cell : row)
-				{
-					renderedRow.append(markdownForDisplay(cell));
-				}
-				renderedRows.append(renderedRow);
-				rawRows.append(row);
-			}
-			entry.insert(u"tableHeaders"_s, renderedHeaders);
-			entry.insert(u"tableAlignments"_s, seg.tableAlignments);
-			entry.insert(u"tableRows"_s, renderedRows);
-			entry.insert(u"rawTableHeaders"_s, seg.tableHeaders);
-			entry.insert(u"rawTableRows"_s, rawRows);
-		}
-		else
-		{
-			entry.insert(u"tableHeaders"_s, QStringList{});
-			entry.insert(u"tableAlignments"_s, QStringList{});
-			entry.insert(u"tableRows"_s, QVariantList{});
-			entry.insert(u"rawTableHeaders"_s, QStringList{});
-			entry.insert(u"rawTableRows"_s, QVariantList{});
-		}
-		block.richBlocksCache.segments.append(std::move(entry));
-	}
+	block.richBlocksCache.segments = buildRichSegments(sourceText);
 }
 
 } // namespace

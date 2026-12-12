@@ -5,6 +5,7 @@ use crate::load::{Accum, Ctx, KEY_AGENT, KEY_COMMAND, KEY_LEGACY_MODE, Layer, ac
 use crate::{
     AgentConfig, CommandConfig, CompactionConfig, Config, DEFAULT_AGENT, MODE_ALL, MODE_PRIMARY,
     MODE_SUBAGENT, McpConfig, ModelConfig, PermissionRules, ProviderConfig, ProxyConfig,
+    UpdateCheckMode, UpdateConfig,
 };
 use ref_proto::ModelRef;
 use serde_json::{Map, Value};
@@ -67,6 +68,7 @@ pub(crate) fn build(ctx: &mut Ctx, layers: &[Layer]) -> Config {
         }
     }
     cfg.tui = merged.get("tui").cloned().unwrap_or(Value::Null);
+    cfg.update = update(ctx, merged.get("update"));
     cfg.agents = agents(ctx, &merged, agent_permission);
     builtin::tool_defaults(&mut cfg);
 
@@ -230,6 +232,42 @@ fn compaction(ctx: &mut Ctx, v: Option<&Value>) -> CompactionConfig {
         Some(_) => ctx.warn("compaction: expected an object"),
     }
     c
+}
+
+fn update(ctx: &mut Ctx, v: Option<&Value>) -> UpdateConfig {
+    let mut u = UpdateConfig::default();
+    match v {
+        Some(Value::Object(m)) => {
+            if let Some(val) = m.get("check") {
+                match val {
+                    Value::Null => {}
+                    Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                        "startup" => u.check = UpdateCheckMode::Startup,
+                        "manual" => u.check = UpdateCheckMode::Manual,
+                        "off" => u.check = UpdateCheckMode::Off,
+                        _ => ctx.warn(r#"update.check: expected "startup", "manual", or "off""#),
+                    },
+                    _ => ctx.warn(r#"update.check: expected "startup", "manual", or "off""#),
+                }
+            }
+            for (key, dst) in [
+                ("prerelease", &mut u.prerelease),
+                ("auto_download", &mut u.auto_download),
+            ] {
+                if let Some(val) = m.get(key)
+                    && !val.is_null()
+                {
+                    match val.as_bool() {
+                        Some(b) => *dst = b,
+                        None => ctx.warn(format!("update.{key} must be true or false")),
+                    }
+                }
+            }
+        }
+        None | Some(Value::Null) => {}
+        Some(_) => ctx.warn("update: expected an object"),
+    }
+    u
 }
 
 // ---------------------------------------------------------------------------

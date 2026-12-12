@@ -373,6 +373,7 @@ fn draw_chat_mode(
         page: None,
         watch_filter_pill: None,
         message_pos: view.and_then(SessionView::visible_message_pos),
+        update_hint: app.update_footer_hint(),
     };
     app.status_jump_rect = footer::draw_status(buf, lay.status, &sc).jump_rect;
     cursor
@@ -1125,6 +1126,7 @@ fn draw_watch_mode(
         page: Some((app.watch.page, pages)),
         watch_filter_pill: Some(app.watch_filter_pill()),
         message_pos: None,
+        update_hint: app.update_footer_hint(),
     };
     app.watch.filter_pill_rect = footer::draw_status(buf, status, &sc).filter_pill_rect;
     cursor

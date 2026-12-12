@@ -141,6 +141,8 @@ QString stripSessionEnvelope(proto::MessageSource::Kind source, const QString& t
 // Splits complete Markdown text through FenceSplitter -> MathSplitter -> TableSplitter
 // (`streaming = false`), matching assistant reply parsing.
 QList<Block> parseRichBlocks(const QString& text);
+// Converts Markdown into the segment list expected by `RichContent.qml`.
+QVariantList buildRichSegments(const QString& sourceText);
 
 // A message without its parts: what the blocks of its parts have in common.
 using MessageHeader = proto::Message;

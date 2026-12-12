@@ -249,6 +249,8 @@ Column {
 			generalProxyUrlField.text = ""
 			generalProxyModeSelect.value = proxyMode
 		}
+		const rawUpdateCheck = strAt(["update", "check"]).trim().toLowerCase()
+		updateCheckSelect.value = (rawUpdateCheck === "manual" || rawUpdateCheck === "off") ? rawUpdateCheck : "startup"
 	}
 
 	function commitPending() {
@@ -756,6 +758,82 @@ Column {
 						section.editor.setValueAt(["proxy"], trimmed)
 				})
 			}
+		}
+	}
+
+	Text {
+		textFormat: Text.PlainText
+		width: parent.width
+		topPadding: 14
+		bottomPadding: 4
+		text: qsTr("Updates")
+		color: Theme.text
+		font { pixelSize: Theme.fontSize; bold: true }
+	}
+
+	FormRow {
+		objectName: "generalUpdateCheckRow"
+		label: qsTr("Update checks")
+		badge: "update.check"
+		description: qsTr("When ref checks GitHub Releases for newer versions.")
+		showDivider: true
+		showReset: section.editor.revision >= 0 && section.editor.contains(["update", "check"])
+		onResetClicked: {
+			section.resetPath(["update", "check"])
+			updateCheckSelect.value = "startup"
+		}
+
+		SelectField {
+			id: updateCheckSelect
+			objectName: "generalUpdateCheckSelect"
+			width: parent.width
+			options: [
+				{ value: "startup", label: qsTr("On startup (default)") },
+				{ value: "manual", label: qsTr("Manual only") },
+				{ value: "off", label: qsTr("Disabled") }
+			]
+			onActivated: val => section.mutate(() => {
+				if (val === "startup")
+					section.editor.removeAt(["update", "check"])
+				else
+					section.editor.setStringAt(["update", "check"], val)
+			})
+		}
+	}
+
+	FormRow {
+		objectName: "generalUpdatePrereleaseRow"
+		label: qsTr("Include prereleases")
+		badge: "update.prerelease"
+		description: qsTr("Check for and offer pre-release versions in addition to stable releases.")
+		controlWidth: 0
+		showDivider: true
+		showReset: section.editor.revision >= 0 && section.editor.contains(["update", "prerelease"])
+		onResetClicked: section.resetPath(["update", "prerelease"])
+
+		Switch {
+			objectName: "generalUpdatePrereleaseSwitch"
+			accessibleName: qsTr("Include prereleases")
+			checked: section.editor.revision >= 0 && section.editor.boolAt(["update", "prerelease"], false)
+			onToggled: val => section.mutate(() => section.editor.setValueAt(["update", "prerelease"], val))
+		}
+	}
+
+	FormRow {
+		objectName: "generalUpdateAutoDownloadRow"
+		label: qsTr("Auto-download updates")
+		badge: "update.auto_download"
+		description: qsTr("Download update archives in the background before applying.")
+		controlWidth: 0
+		showDivider: true
+		showReset: section.editor.revision >= 0 && section.editor.contains(["update", "auto_download"])
+		onResetClicked: section.resetPath(["update", "auto_download"])
+
+		Switch {
+			objectName: "generalUpdateAutoDownloadSwitch"
+			accessibleName: qsTr("Auto-download updates")
+			checked: section.editor.revision >= 0 && section.editor.boolAt(["update", "auto_download"], false)
+			onToggled: val => section.mutate(() => section.editor.setValueAt(["update", "auto_download"], val))
 		}
 	}
 

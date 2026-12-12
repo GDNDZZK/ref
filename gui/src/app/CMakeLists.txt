@@ -48,6 +48,7 @@ qt_add_qml_module(ref-gui
 		workspace_commands.cpp
 		workspace_requests.cpp
 		workspace_split.cpp
+		workspace_update.cpp
 		workspace.h
 	QML_FILES
 		${REFGUI_APP_QML_NAMES}

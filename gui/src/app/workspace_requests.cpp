@@ -356,6 +356,7 @@ void Workspace::applyBackendSwitch(refgui::client::Backend::Source source)
 	m_config.reset();
 	m_configEditor.reset();
 	m_stash.reset();
+	resetUpdateState();
 	m_started = false;
 	syncConfigCwd();
 	emit clearImageCacheRequested();

@@ -26,6 +26,7 @@ import { useLayoutStore } from '../stores/layout.ts'
 import { useMcpStore } from '../stores/mcp.ts'
 import { useNoticesStore } from '../stores/notices.ts'
 import { useWorkspaceStore } from '../stores/workspace.ts'
+import { useUpdateStore } from '../stores/update.ts'
 import AnimatedIcon from './AnimatedIcon.vue'
 import Chevron from './Chevron.vue'
 import CircleButton from './CircleButton.vue'
@@ -58,6 +59,7 @@ const dialogs = useDialogsStore()
 const layout = useLayoutStore()
 const mcp = useMcpStore()
 const notices = useNoticesStore()
+const update = useUpdateStore()
 
 const HISTORY_SEARCH_DEBOUNCE_MS = 150
 const query = computed({
@@ -967,6 +969,31 @@ onBeforeUnmount(() => {
           >
             <AnimatedIcon name="retry" :size="16" />
           </CircleButton>
+          <span class="update-action">
+            <CircleButton
+              class="icon-button"
+              :size="32"
+              :tone="update.hasUpdate ? 'accent' : 'neutral'"
+              :label="update.hasUpdate ? t('sidebar.updateAvailable') : t('sidebar.updates')"
+              @click="dialogs.open({ kind: 'update' })"
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="16"
+                height="16"
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M8 2.75v7.5M5.25 7.5L8 10.25 10.75 7.5M3.25 12.75h9.5" />
+              </svg>
+            </CircleButton>
+            <span v-if="update.hasUpdate" class="update-dot" aria-hidden="true" />
+          </span>
           <CircleButton
             class="icon-button"
             :size="32"
@@ -1564,5 +1591,23 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.update-action {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+}
+
+.update-dot {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--surface);
+  pointer-events: none;
 }
 </style>

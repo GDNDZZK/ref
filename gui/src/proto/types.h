@@ -617,7 +617,66 @@ struct HistoryChangedFrame
 	std::optional<int> total{};
 };
 
-using ServerFrame = std::variant<ResponseFrame, EventFrame, SessionsFrame, ToastFrame, NotifyFrame, ConfigChangedFrame, GroupsChangedFrame, HistoryChangedFrame>;
+struct UpdateStatusInfo
+{
+	QString currentVersion;
+	bool isReleaseBuild = false;
+	std::optional<QString> releaseTarget{};
+	std::optional<QString> latestVersion{};
+	std::optional<QString> latestTag{};
+	std::optional<QString> latestUrl{};
+	bool latestPrerelease = false;
+	bool hasUpdate = false;
+	bool canApplyUpdate = false;
+	std::optional<QString> cannotApplyReason{};
+	QString phase{QStringLiteral("idle")}; // "idle" | "checking" | "downloading" | "verifying" | "extracting" | "applying" | "error"
+	quint64 downloadedBytes = 0;
+	std::optional<quint64> totalBytes{};
+	std::optional<QString> error{};
+	std::optional<qint64> checkedAt{};
+	std::optional<QString> justUpdatedFrom{};
+
+	bool operator==(const UpdateStatusInfo&) const = default;
+};
+
+struct ReleaseSummary
+{
+	QString tag;
+	QString name;
+	QString body;
+	QString publishedAt;
+	QString htmlUrl;
+	bool prerelease = false;
+	bool isCurrent = false;
+	bool hasMatchingAsset = false;
+
+	bool operator==(const ReleaseSummary&) const = default;
+};
+
+struct ReleaseListPage
+{
+	QList<ReleaseSummary> releases{};
+	quint32 page = 1;
+	std::optional<quint32> nextPage{};
+	bool hasMore = false;
+	bool includePrerelease = false;
+
+	bool operator==(const ReleaseListPage&) const = default;
+};
+
+struct UpdateStatusFrame
+{
+	UpdateStatusInfo status;
+};
+
+struct UpdateApplyingFrame
+{
+	QString fromVersion;
+	QString toVersion;
+	bool relaunch = false;
+};
+
+using ServerFrame = std::variant<ResponseFrame, EventFrame, SessionsFrame, ToastFrame, NotifyFrame, ConfigChangedFrame, GroupsChangedFrame, HistoryChangedFrame, UpdateStatusFrame, UpdateApplyingFrame>;
 
 // ---- Results of requests --------------------------------------------------------------
 

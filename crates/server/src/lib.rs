@@ -23,6 +23,7 @@ pub mod stash;
 mod store;
 pub mod title;
 mod toolset;
+pub mod update;
 pub mod util;
 pub mod ws;
 

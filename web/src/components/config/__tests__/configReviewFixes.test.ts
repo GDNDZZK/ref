@@ -1286,3 +1286,73 @@ describe('Global proxy controls in GeneralSection', () => {
     wrapper.unmount()
   })
 })
+
+describe('Update settings controls in GeneralSection', () => {
+  it('defaults update.check to startup, writes manual/off, removes key on startup/reset, and toggles prerelease & auto_download', async () => {
+    let doc: JsonObject = {}
+
+    const wrapper = mount(GeneralSection, {
+      props: {
+        doc,
+        'onUpdate:doc': (next: JsonObject) => {
+          doc = next
+          void wrapper.setProps({ doc: next })
+        },
+      },
+      global: i18nGlobal(),
+    })
+
+    const checkSelect = wrapper.get('select[aria-label="Update check"]')
+    const prereleaseSwitch = wrapper.get('button[role="switch"][aria-label="Include pre-releases"]')
+    const autoDownloadSwitch = wrapper.get('button[role="switch"][aria-label="Auto-download updates"]')
+
+    expect((checkSelect.element as HTMLSelectElement).value).toBe('startup')
+    expect(prereleaseSwitch.attributes('aria-checked')).toBe('false')
+    expect(autoDownloadSwitch.attributes('aria-checked')).toBe('false')
+
+    // Selecting manual / off writes update.check.
+    await checkSelect.setValue('manual')
+    expect((doc.update as JsonObject).check).toBe('manual')
+    await checkSelect.setValue('off')
+    expect((doc.update as JsonObject).check).toBe('off')
+
+    // Selecting default 'startup' removes update.check (and prunes empty update object).
+    await checkSelect.setValue('startup')
+    expect(doc.update).toBeUndefined()
+
+    // Reset button on update.check removes the configured value.
+    await checkSelect.setValue('manual')
+    expect((doc.update as JsonObject).check).toBe('manual')
+    const checkRow = wrapper.findAll('.form-row').find((row) => row.text().includes('Update check'))!
+    await checkRow.get('.text-button').trigger('click')
+    expect(doc.update).toBeUndefined()
+    expect((wrapper.get('select[aria-label="Update check"]').element as HTMLSelectElement).value).toBe(
+      'startup',
+    )
+
+    // Toggling prerelease and auto_download writes booleans and supports Reset.
+    await prereleaseSwitch.trigger('click')
+    expect((doc.update as JsonObject).prerelease).toBe(true)
+    expect(prereleaseSwitch.attributes('aria-checked')).toBe('true')
+
+    await autoDownloadSwitch.trigger('click')
+    expect((doc.update as JsonObject).auto_download).toBe(true)
+    expect(autoDownloadSwitch.attributes('aria-checked')).toBe('true')
+
+    const prereleaseRow = wrapper
+      .findAll('.form-row')
+      .find((row) => row.text().includes('Include pre-releases'))!
+    await prereleaseRow.get('.text-button').trigger('click')
+    expect(doc.update).toEqual({ auto_download: true })
+    expect(prereleaseSwitch.attributes('aria-checked')).toBe('false')
+
+    const autoDownloadRow = wrapper
+      .findAll('.form-row')
+      .find((row) => row.text().includes('Auto-download updates'))!
+    await autoDownloadRow.get('.text-button').trigger('click')
+    expect(doc.update).toBeUndefined()
+    expect(autoDownloadSwitch.attributes('aria-checked')).toBe('false')
+
+    wrapper.unmount()
+  })
+})

@@ -7,6 +7,11 @@
 #include <QJsonValue>
 #include <QSignalSpy>
 #include <QTemporaryDir>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QJsonDocument>
+#include <QScopeGuard>
 #include <QtTest>
 
 #include <algorithm>
@@ -157,6 +162,17 @@ public:
 		broadcast();
 	}
 
+	void setUpdateStatus(const QJsonObject& status) { m_updateStatus = status; }
+	void setCheckUpdateStatus(const QJsonObject& status) { m_checkUpdateStatus = status; }
+	void setReleasesPage(int page, const QJsonObject& payload) { m_releasesPages.insert(page, payload); }
+	void pushUpdateStatus(const QJsonObject& status) { m_fake.send({{u"kind"_s, u"update_status"_s}, {u"status"_s, status}}); }
+	void pushUpdateApplying(const QString& fromVersion, const QString& toVersion, bool relaunch)
+	{
+		m_fake.send({{u"kind"_s, u"update_applying"_s},
+		             {u"from_version"_s, fromVersion},
+		             {u"to_version"_s, toVersion},
+		             {u"relaunch"_s, relaunch}});
+	}
 	void pushGroups(const QJsonArray& groups)
 	{
 		m_groups = groups;
@@ -736,6 +752,47 @@ public:
 			}
 			m_fake.respond(request, {{u"resolved"_s, resolved}});
 		}
+		else if(op == u"get_update_status"_s)
+		{
+			m_fake.respond(request, {{u"status"_s, currentUpdateStatus()}});
+		}
+		else if(op == u"check_update"_s)
+		{
+			if(!m_checkUpdateStatus.isEmpty())
+			{
+				m_updateStatus = m_checkUpdateStatus;
+			}
+			m_fake.respond(request, {{u"status"_s, currentUpdateStatus()}});
+		}
+		else if(op == u"list_releases"_s)
+		{
+			const int page = request.value(u"page"_s).toInt(1);
+			const bool includePrerelease = request.value(u"include_prerelease"_s).toBool(false);
+			QJsonObject payload = m_releasesPages.value(page);
+			if(payload.isEmpty())
+			{
+				payload = QJsonObject{{u"releases"_s, QJsonArray{}}, {u"page"_s, page}, {u"has_more"_s, false}, {u"include_prerelease"_s, includePrerelease}};
+			}
+			else if(!payload.contains(u"include_prerelease"_s))
+			{
+				payload.insert(u"include_prerelease"_s, includePrerelease);
+			}
+			m_fake.respond(request, payload);
+		}
+		else if(op == u"apply_update"_s)
+		{
+			QJsonObject st = currentUpdateStatus();
+			st[u"phase"_s] = u"downloading"_s;
+			m_updateStatus = st;
+			m_fake.respond(request, {{u"status"_s, st}});
+		}
+		else if(op == u"ack_updated"_s)
+		{
+			QJsonObject st = currentUpdateStatus();
+			st.remove(u"just_updated_from"_s);
+			m_updateStatus = st;
+			m_fake.respond(request, {{u"status"_s, st}});
+		}
 		else
 		{
 			m_fake.respond(request, {});
@@ -774,6 +831,19 @@ public:
 		                                                            {u"more_before"_s, false}}}});
 		broadcast();
 	}
+	QJsonObject currentUpdateStatus() const
+	{
+		if(!m_updateStatus.isEmpty())
+		{
+			return m_updateStatus;
+		}
+		return QJsonObject{{u"current_version"_s, u"0.24.0"_s},
+		                   {u"is_release_build"_s, true},
+		                   {u"has_update"_s, false},
+		                   {u"can_apply_update"_s, true},
+		                   {u"phase"_s, u"idle"_s},
+		                   {u"downloaded_bytes"_s, 0}};
+	}
 
 	FakeBackend& m_fake;
 	QMap<QString, QJsonObject> m_sessions;
@@ -810,6 +880,9 @@ public:
 	QHash<QString, std::optional<QString>> m_extraResolved;
 	QString m_resolveError;
 	QString m_resolveCode;
+	QJsonObject m_updateStatus;
+	QJsonObject m_checkUpdateStatus;
+	QMap<int, QJsonObject> m_releasesPages;
 };
 
 // An assistant message whose only tool call waits for the user's permission.
@@ -974,6 +1047,9 @@ private slots:
 	void resolveSessionsBatchesSameFrameQueriesAndCachesNull();
 	void resolveSessionsInvalidatesOnHistoryChangedAndLiveNameChange();
 	void resolveSessionsDegradesSilentlyOnUnsupportedServer();
+	void updateStatusReleasesPaginationAndParseRichContent();
+	void postUpdateReleaseNotesAutoOpensOnceAcrossMultipleWindows();
+	void updateApplyingSavesViewSnapshotSilentlyAndRestoresOnNextStartup();
 };
 
 void TestWorkspace::opensTheSessionFromTheCommandLine()
@@ -2930,6 +3006,233 @@ void TestWorkspace::resolveSessionsDegradesSilentlyOnUnsupportedServer()
 	f.workspace->requestSessionResolution(u"ses_other"_s);
 	QTRY_COMPARE(secondStub.requests(u"resolve_sessions"_s).size(), 1);
 	QTRY_VERIFY(f.workspace->knownSessions().value(u"ids"_s).toMap().value(u"ses_other"_s).toBool());
+}
+
+void TestWorkspace::updateStatusReleasesPaginationAndParseRichContent()
+{
+	const QJsonObject initialStatus{{u"current_version"_s, u"0.24.0"_s},
+	                                {u"is_release_build"_s, true},
+	                                {u"release_target"_s, u"x86_64-unknown-linux-gnu"_s},
+	                                {u"has_update"_s, false},
+	                                {u"can_apply_update"_s, true},
+	                                {u"phase"_s, u"idle"_s},
+	                                {u"downloaded_bytes"_s, 0}};
+	const QJsonObject availableStatus{{u"current_version"_s, u"0.24.0"_s},
+	                                  {u"is_release_build"_s, true},
+	                                  {u"release_target"_s, u"x86_64-unknown-linux-gnu"_s},
+	                                  {u"latest_version"_s, u"0.25.0"_s},
+	                                  {u"latest_tag"_s, u"v0.25.0"_s},
+	                                  {u"latest_url"_s, u"https://github.com/GDNDZZK/ref/releases/tag/v0.25.0"_s},
+	                                  {u"has_update"_s, true},
+	                                  {u"can_apply_update"_s, true},
+	                                  {u"phase"_s, u"idle"_s},
+	                                  {u"downloaded_bytes"_s, 0}};
+	Fixture f(refgui::proto::ProtocolVersion, false, {}, [&](StubServer& stub) {
+		stub.setUpdateStatus(initialStatus);
+		stub.setCheckUpdateStatus(availableStatus);
+		stub.setReleasesPage(1, QJsonObject{{u"releases"_s, QJsonArray{QJsonObject{{u"tag"_s, u"v0.25.0"_s},
+		                                                                           {u"name"_s, u"v0.25.0"_s},
+		                                                                           {u"body"_s, u"## Highlights\n\n- Built-in updater"_s},
+		                                                                           {u"published_at"_s, u"2026-12-10T10:00:00Z"_s},
+		                                                                           {u"html_url"_s, u"https://github.com/GDNDZZK/ref/releases/tag/v0.25.0"_s},
+		                                                                           {u"prerelease"_s, false},
+		                                                                           {u"is_current"_s, false},
+		                                                                           {u"has_matching_asset"_s, true}}}},
+		                                    {u"page"_s, 1},
+		                                    {u"next_page"_s, 2},
+		                                    {u"has_more"_s, true}});
+		stub.setReleasesPage(2, QJsonObject{{u"releases"_s, QJsonArray{QJsonObject{{u"tag"_s, u"v0.24.0"_s},
+		                                                                           {u"name"_s, u"v0.24.0"_s},
+		                                                                           {u"body"_s, u"Previous release"_s},
+		                                                                           {u"published_at"_s, u"2026-11-20T10:00:00Z"_s},
+		                                                                           {u"html_url"_s, u"https://github.com/GDNDZZK/ref/releases/tag/v0.24.0"_s},
+		                                                                           {u"prerelease"_s, false},
+		                                                                           {u"is_current"_s, true},
+		                                                                           {u"has_matching_asset"_s, true}}}},
+		                                    {u"page"_s, 2},
+		                                    {u"has_more"_s, false}});
+	});
+	QTRY_COMPARE(f.workspace->updateStatus().value(u"currentVersion"_s).toString(), u"0.24.0"_s);
+	QVERIFY(!f.workspace->hasUpdate());
+	QVERIFY(f.workspace->canApplyUpdate());
+	QVERIFY(!f.workspace->updateBusy());
+
+	f.workspace->checkForUpdates(true);
+	QTRY_VERIFY(f.workspace->hasUpdate());
+	QCOMPARE(f.workspace->updateStatus().value(u"latestVersion"_s).toString(), u"0.25.0"_s);
+	QCOMPARE(f.stub.requests(u"check_update"_s).size(), 1);
+	QVERIFY(f.stub.requests(u"check_update"_s).first().value(u"force"_s).toBool());
+
+	f.workspace->loadReleases(true);
+	QTRY_COMPARE(f.workspace->releases().size(), 1);
+	QVERIFY(f.workspace->releasesHasMore());
+	QCOMPARE(f.workspace->releases().first().toMap().value(u"tag"_s).toString(), u"v0.25.0"_s);
+
+	f.workspace->loadMoreReleases();
+	QTRY_COMPARE(f.workspace->releases().size(), 2);
+	QVERIFY(!f.workspace->releasesHasMore());
+	QCOMPARE(f.workspace->releases().at(1).toMap().value(u"tag"_s).toString(), u"v0.24.0"_s);
+
+	f.workspace->setReleasesIncludePrerelease(true);
+	QTRY_VERIFY(f.workspace->releasesIncludePrerelease());
+	QTRY_COMPARE(f.stub.requests(u"list_releases"_s).size(), 3);
+	QVERIFY(f.stub.requests(u"list_releases"_s).last().value(u"include_prerelease"_s).toBool());
+
+	f.workspace->applyUpdate(u"v0.25.0"_s);
+	QTRY_COMPARE(f.stub.requests(u"apply_update"_s).size(), 1);
+	QCOMPARE(f.stub.requests(u"apply_update"_s).first().value(u"tag"_s).toString(), u"v0.25.0"_s);
+	QTRY_VERIFY(f.workspace->updateBusy());
+
+	QJsonObject progress = availableStatus;
+	progress[u"phase"_s] = u"downloading"_s;
+	progress[u"downloaded_bytes"_s] = 4096;
+	progress[u"total_bytes"_s] = 8192;
+	f.stub.pushUpdateStatus(progress);
+	QTRY_COMPARE(f.workspace->updateStatus().value(u"downloadedBytes"_s).toLongLong(), qint64(4096));
+	QCOMPARE(f.workspace->updateStatus().value(u"totalBytes"_s).toLongLong(), qint64(8192));
+
+	const QVariantList segments = f.workspace->parseRichContent(u"## Notes\n\n```cpp\nint x = 1;\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |\n"_s);
+	QStringList kinds;
+	for(const QVariant& item : segments)
+	{
+		kinds.append(item.toMap().value(u"kind"_s).toString());
+	}
+	QVERIFY(kinds.contains(u"markdown"_s));
+	QVERIFY(kinds.contains(u"code"_s));
+	QVERIFY(kinds.contains(u"table"_s));
+}
+
+void TestWorkspace::postUpdateReleaseNotesAutoOpensOnceAcrossMultipleWindows()
+{
+	QTemporaryDir stateDir;
+	QVERIFY(stateDir.isValid());
+	const QByteArray prevStateDir = qgetenv("REF_STATE_DIR");
+	qputenv("REF_STATE_DIR", stateDir.path().toUtf8());
+	const auto restoreEnv = qScopeGuard([&prevStateDir] {
+		if(prevStateDir.isEmpty())
+		{
+			qunsetenv("REF_STATE_DIR");
+		}
+		else
+		{
+			qputenv("REF_STATE_DIR", prevStateDir);
+		}
+	});
+
+	FakeBackend fake;
+	StubServer stub(fake);
+	stub.add(u"ses_a"_s, 1);
+	stub.setUpdateStatus(QJsonObject{{u"current_version"_s, u"0.25.0"_s},
+	                                 {u"is_release_build"_s, true},
+	                                 {u"has_update"_s, false},
+	                                 {u"can_apply_update"_s, true},
+	                                 {u"phase"_s, u"idle"_s},
+	                                 {u"downloaded_bytes"_s, 0},
+	                                 {u"just_updated_from"_s, u"0.24.0"_s}});
+
+	refgui::cli::LaunchOptions opts;
+	opts.directory = u"/work"_s;
+	opts.source = Backend::Mode::Remote{{fake.url(), u"tok"_s}};
+	opts.start = {.kind = refgui::cli::SessionStart::Kind::None};
+
+	Workspace w1(opts, stateDir.filePath(u"gui1.json"_s));
+	QTRY_COMPARE(w1.dialog(), u"update"_s);
+	QVERIFY(w1.dialogArgs().value(u"autoOpened"_s).toBool());
+	QVERIFY(w1.dialogArgs().value(u"highlightCurrent"_s).toBool());
+	QCOMPARE(w1.dialogArgs().value(u"fromVersion"_s).toString(), u"0.24.0"_s);
+	QTRY_COMPARE(stub.requests(u"ack_updated"_s).size(), 1);
+
+	// Even if a second relaunched window receives the un-acked just_updated_from status, the claim lock prevents duplicate auto-open.
+	stub.setUpdateStatus(QJsonObject{{u"current_version"_s, u"0.25.0"_s},
+	                                 {u"is_release_build"_s, true},
+	                                 {u"has_update"_s, false},
+	                                 {u"can_apply_update"_s, true},
+	                                 {u"phase"_s, u"idle"_s},
+	                                 {u"downloaded_bytes"_s, 0},
+	                                 {u"just_updated_from"_s, u"0.24.0"_s}});
+	Workspace w2(opts, stateDir.filePath(u"gui2.json"_s));
+	QTRY_COMPARE(w2.connectionState(), u"connected"_s);
+	QTest::qWait(QuietMs);
+	QVERIFY(w2.dialog().isEmpty());
+}
+
+void TestWorkspace::updateApplyingSavesViewSnapshotSilentlyAndRestoresOnNextStartup()
+{
+	QTemporaryDir stateDir;
+	QVERIFY(stateDir.isValid());
+	const QByteArray prevStateDir = qgetenv("REF_STATE_DIR");
+	qputenv("REF_STATE_DIR", stateDir.path().toUtf8());
+	const auto restoreEnv = qScopeGuard([&prevStateDir] {
+		if(prevStateDir.isEmpty())
+		{
+			qunsetenv("REF_STATE_DIR");
+		}
+		else
+		{
+			qputenv("REF_STATE_DIR", prevStateDir);
+		}
+	});
+
+	FakeBackend fake;
+	StubServer stub(fake);
+	stub.add(u"ses_a"_s, 1);
+	stub.add(u"ses_b"_s, 2);
+
+	refgui::cli::LaunchOptions opts;
+	opts.directory = u"/work"_s;
+	opts.source = Backend::Mode::Remote{{fake.url(), u"tok"_s}};
+	opts.start = {.kind = refgui::cli::SessionStart::Kind::Attach, .sessionId = u"ses_a"_s};
+
+	{
+		Workspace w1(opts, stateDir.filePath(u"gui.json"_s));
+		w1.setQuitOnUpdateApplying(false);
+		QTRY_COMPARE(w1.currentId(), u"ses_a"_s);
+		w1.toggleSplit();
+		QTRY_VERIFY(w1.isSplitView());
+		w1.setFloatingMode(true);
+		QVERIFY(w1.isFloatingMode());
+
+		QSignalSpy quitSpy(&w1, &Workspace::updateApplyingQuitRequested);
+		stub.pushUpdateApplying(u"0.24.0"_s, u"0.25.0"_s, true);
+		QTRY_COMPARE(quitSpy.count(), 1);
+		QVERIFY(w1.isUpdateApplying());
+		QCOMPARE(quitSpy.first().at(0).toString(), u"0.24.0"_s);
+		QCOMPARE(quitSpy.first().at(1).toString(), u"0.25.0"_s);
+		QCOMPARE(quitSpy.first().at(2).toBool(), true);
+	}
+
+	const QDir dir(stateDir.path());
+	const QStringList savedFiles = dir.entryList({u"gui-update-view-*.json"_s}, QDir::Files);
+	QCOMPARE(savedFiles.size(), 1);
+
+	// Relaunched window claims & deletes the snapshot and restores session, split view, and floating mode.
+	refgui::cli::LaunchOptions relaunchOpts;
+	relaunchOpts.directory = u"/work"_s;
+	relaunchOpts.source = Backend::Mode::Remote{{fake.url(), u"tok"_s}};
+	relaunchOpts.start = {.kind = refgui::cli::SessionStart::Kind::None};
+	Workspace w2(relaunchOpts, stateDir.filePath(u"gui.json"_s));
+	QTRY_COMPARE(w2.currentId(), u"ses_a"_s);
+	QTRY_VERIFY(w2.isSplitView());
+	QVERIFY(w2.isFloatingMode());
+	QVERIFY(dir.entryList({u"gui-update-view-*.json"_s}, QDir::Files).isEmpty());
+
+	// Expired snapshot (> 10 minutes old) is discarded and deleted without restoring.
+	QFile expired(dir.filePath(u"gui-update-view-999999.json"_s));
+	QVERIFY(expired.open(QIODevice::WriteOnly | QIODevice::Truncate));
+	const QJsonObject stalePayload{{u"currentSessionId"_s, u"ses_b"_s},
+	                               {u"splitView"_s, true},
+	                               {u"floatingMode"_s, true},
+	                               {u"timestamp"_s, QDateTime::currentMSecsSinceEpoch() - 15 * 60 * 1000}};
+	expired.write(QJsonDocument(stalePayload).toJson(QJsonDocument::Compact));
+	expired.close();
+
+	Workspace w3(relaunchOpts, stateDir.filePath(u"gui.json"_s));
+	QTRY_COMPARE(w3.connectionState(), u"connected"_s);
+	QTest::qWait(settleMs);
+	QVERIFY(w3.currentId().isEmpty());
+	QVERIFY(!w3.isSplitView());
+	QVERIFY(!w3.isFloatingMode());
+	QVERIFY(dir.entryList({u"gui-update-view-*.json"_s}, QDir::Files).isEmpty());
 }
 QTEST_MAIN(TestWorkspace)
 #include "tst_workspace.moc"

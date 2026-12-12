@@ -49,6 +49,8 @@ const SERVER_FRAME_KINDS = {
   config_changed: 0,
   groups_changed: 0,
   history_changed: 0,
+  update_status: 0,
+  update_applying: 0,
 } satisfies Record<ServerFrame['kind'], 0>
 const HISTORY_CHANGE_KINDS = {
   upserted: 0,
@@ -118,6 +120,11 @@ const REQUEST_OPS = [
   'restore_group_member',
   'shutdown',
   'ping',
+  'get_update_status',
+  'check_update',
+  'list_releases',
+  'apply_update',
+  'ack_updated',
 ] satisfies ClientFrame['op'][]
 describe('request samples', () => {
   const samples = fixtures<ClientFrame>('request')

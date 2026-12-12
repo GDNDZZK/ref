@@ -546,6 +546,66 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             session_id,
         } => crate::stash::restore_group_member(hub, group_id, session_id).await,
         Request::ResolveSessions { queries } => resolve_sessions(hub, queries).await,
+        Request::GetUpdateStatus => {
+            let is_local = conn.lock().is_local;
+            let status = hub.update.status_for(is_local);
+            Ok(json!({ "status": status }))
+        }
+        Request::CheckUpdate {
+            force,
+            include_prerelease,
+        } => {
+            let (is_local, cwd) = {
+                let st = conn.lock();
+                (st.is_local, st.cwd.clone())
+            };
+            let status = hub
+                .update
+                .check_update(
+                    hub,
+                    &cwd,
+                    force.unwrap_or(false),
+                    include_prerelease,
+                    is_local,
+                )
+                .await?;
+            Ok(json!({ "status": status }))
+        }
+        Request::ListReleases {
+            page,
+            per_page,
+            include_prerelease,
+        } => {
+            let cwd = conn.lock().cwd.clone();
+            let list = hub
+                .update
+                .list_releases(hub, &cwd, page, per_page, include_prerelease)
+                .await?;
+            serde_json::to_value(list)
+                .map_err(|e| format!("failed to serialize release list: {e}").into())
+        }
+        Request::ApplyUpdate {
+            tag,
+            include_prerelease,
+        } => {
+            let (is_local, cwd) = {
+                let st = conn.lock();
+                (st.is_local, st.cwd.clone())
+            };
+            if !is_local {
+                return Err("Updates can only be applied from a local connection.".into());
+            }
+            let status = hub
+                .update
+                .apply_update(hub, &cwd, tag, include_prerelease)
+                .await?;
+            Ok(json!({ "status": status }))
+        }
+        Request::AckUpdated => {
+            let is_local = conn.lock().is_local;
+            let status = hub.update.ack_updated(hub, is_local);
+            Ok(json!({ "status": status }))
+        }
     }
 }
 

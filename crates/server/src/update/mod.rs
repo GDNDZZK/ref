@@ -1,0 +1,725 @@
+//! Built-in update engine: version comparison, GitHub release checker, paginated catalog,
+//! silent session suspend/resume, and multi-frontend auto-updater (`--apply-update`).
+
+pub mod apply;
+pub mod github;
+pub mod install;
+pub mod resume;
+pub mod semver;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ref_config::{Config, UpdateCheckMode};
+use ref_proto::{ReleaseListPage, ToastLevel, UpdatePhase, UpdateStatusInfo};
+
+use crate::api::ApiError;
+use crate::hub::Hub;
+use crate::util::lock;
+
+pub use apply::{cleanup_stale_artifacts, run_apply_update};
+pub use resume::restore_after_update;
+
+/// Pause after broadcasting `ServerFrame::UpdateApplying` so WebSocket frames flush before exit.
+const APPLY_FLUSH_GRACE: Duration = Duration::from_millis(200);
+
+const WRITABLE_UNKNOWN: u8 = 0;
+const WRITABLE_FALSE: u8 = 1;
+const WRITABLE_TRUE: u8 = 2;
+
+#[derive(Debug, Clone, Default)]
+struct UpdateState {
+    latest_release: Option<github::GithubRelease>,
+    checked_at: Option<i64>,
+    phase: UpdatePhase,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+    error: Option<String>,
+    just_updated_from: Option<String>,
+}
+/// Coordinates update checks, release catalog queries, and single-flight binary updates.
+pub struct UpdateManager {
+    state: Mutex<UpdateState>,
+    is_mock: bool,
+    state_dir: Option<PathBuf>,
+    layout: Option<install::InstallLayout>,
+    api_base: Option<String>,
+    writable_cache: AtomicU8,
+}
+
+impl UpdateManager {
+    pub fn new(is_mock: bool, state_dir: Option<PathBuf>) -> Self {
+        let layout = if is_mock {
+            None
+        } else {
+            install::detect_install_layout()
+        };
+        Self {
+            state: Mutex::new(UpdateState::default()),
+            is_mock,
+            state_dir,
+            layout,
+            api_base: None,
+            writable_cache: AtomicU8::new(WRITABLE_UNKNOWN),
+        }
+    }
+
+    fn cached_writable(&self) -> Option<bool> {
+        match self.writable_cache.load(Ordering::Relaxed) {
+            WRITABLE_FALSE => Some(false),
+            WRITABLE_TRUE => Some(true),
+            _ => None,
+        }
+    }
+
+    fn set_cached_writable(&self, writable: bool) {
+        self.writable_cache.store(
+            if writable {
+                WRITABLE_TRUE
+            } else {
+                WRITABLE_FALSE
+            },
+            Ordering::Relaxed,
+        );
+    }
+
+    fn clear_cached_writable(&self) {
+        self.writable_cache
+            .store(WRITABLE_UNKNOWN, Ordering::Relaxed);
+    }
+
+    pub fn set_just_updated_from(&self, from: Option<String>) {
+        lock(&self.state).just_updated_from = from;
+    }
+
+    pub fn set_post_update_error(&self, err: String) {
+        let mut st = lock(&self.state);
+        st.phase = UpdatePhase::Error;
+        st.error = Some(err);
+    }
+
+    /// Returns current status tailored to whether the requesting connection is local loopback.
+    pub fn status_for(&self, is_local: bool) -> UpdateStatusInfo {
+        let st = lock(&self.state).clone();
+        self.build_status(&st, is_local)
+    }
+
+    /// Clears `just_updated_from`, broadcasts updated status, and returns the status for this connection.
+    pub fn ack_updated(&self, hub: &Hub, is_local: bool) -> UpdateStatusInfo {
+        let (local_status, conn_status) = {
+            let mut st = lock(&self.state);
+            st.just_updated_from = None;
+            (
+                self.build_status(&st, true),
+                self.build_status(&st, is_local),
+            )
+        };
+        hub.broadcast_update_status(&local_status);
+        conn_status
+    }
+
+    fn build_status(&self, st: &UpdateState, is_local: bool) -> UpdateStatusInfo {
+        let current_version = ref_proto::APP_VERSION.to_string();
+        let is_release_build = ref_proto::is_release_build();
+        let release_target = ref_proto::RELEASE_TARGET.map(str::to_string);
+
+        let (latest_version, latest_tag, latest_url, latest_prerelease, has_update, has_assets) =
+            match &st.latest_release {
+                Some(rel) => {
+                    let norm = semver::normalize_version(&rel.tag_name);
+                    let newer = semver::is_newer(&rel.tag_name, &current_version);
+                    let has_assets = match (ref_proto::RELEASE_TARGET, &self.layout) {
+                        (Some(t), Some(layout)) => install::release_has_matching_assets(
+                            &rel.assets,
+                            layout.kind,
+                            &rel.tag_name,
+                            t,
+                        ),
+                        _ => false,
+                    };
+                    (
+                        Some(norm),
+                        Some(rel.tag_name.clone()),
+                        Some(rel.html_url.clone()),
+                        rel.prerelease,
+                        newer,
+                        has_assets,
+                    )
+                }
+                None => (None, None, None, false, false, false),
+            };
+
+        let should_probe_writable = has_update && is_release_build && !self.is_mock && has_assets;
+        let writable = if !should_probe_writable {
+            false
+        } else if Self::is_busy_phase(st.phase) {
+            self.cached_writable().unwrap_or(true)
+        } else if let Some(cached) = self.cached_writable() {
+            cached
+        } else {
+            let ok = self
+                .layout
+                .as_ref()
+                .is_some_and(|l| install::probe_writable(&l.install_dir).is_ok());
+            self.set_cached_writable(ok);
+            ok
+        };
+        let (can_apply_update, cannot_apply_reason) =
+            install::evaluate_eligibility(&install::EligibilityInput {
+                current_version: &current_version,
+                target_tag: latest_tag.as_deref(),
+                explicit_tag: false,
+                is_release_build,
+                is_mock: self.is_mock,
+                is_local,
+                layout: self.layout.as_ref(),
+                writable,
+                has_matching_assets: has_assets,
+            });
+
+        UpdateStatusInfo {
+            current_version,
+            is_release_build,
+            release_target,
+            latest_version,
+            latest_tag,
+            latest_url,
+            latest_prerelease,
+            has_update,
+            can_apply_update,
+            cannot_apply_reason,
+            phase: st.phase,
+            downloaded_bytes: st.downloaded_bytes,
+            total_bytes: st.total_bytes,
+            error: st.error.clone(),
+            checked_at: st.checked_at,
+            just_updated_from: st.just_updated_from.clone(),
+        }
+    }
+
+    fn is_busy_phase(phase: UpdatePhase) -> bool {
+        matches!(
+            phase,
+            UpdatePhase::Downloading
+                | UpdatePhase::Verifying
+                | UpdatePhase::Extracting
+                | UpdatePhase::Applying
+        )
+    }
+
+    /// Startup background check (called once on non-mock server startup when `update.check == Startup`).
+    /// If `cfg.update.auto_download` is enabled and eligible, pre-downloads and verifies in background
+    /// without applying until the user confirms.
+    pub async fn startup_check(&self, hub: &Arc<Hub>, cfg: &Config) {
+        if self.is_mock || cfg.update.check != UpdateCheckMode::Startup {
+            return;
+        }
+        let base = github::api_base_url(self.api_base.as_deref());
+        let res = github::check_latest_release(
+            &base,
+            &cfg.proxy,
+            self.state_dir.as_deref(),
+            false,
+            cfg.update.prerelease,
+            ref_proto::now_ms(),
+        )
+        .await;
+        match res {
+            Ok((release, checked_at)) => {
+                let status = {
+                    let mut st = lock(&self.state);
+                    st.latest_release = release.clone();
+                    st.checked_at = Some(checked_at);
+                    if !Self::is_busy_phase(st.phase)
+                        && st.phase != UpdatePhase::Error
+                        && st.phase != UpdatePhase::Checking
+                    {
+                        st.phase = UpdatePhase::Idle;
+                        self.clear_cached_writable();
+                    }
+                    self.build_status(&st, true)
+                };
+                hub.broadcast_update_status(&status);
+
+                if cfg.update.auto_download
+                    && status.can_apply_update
+                    && let (Some(rel), Some(layout), Some(target)) =
+                        (release, self.layout.clone(), ref_proto::RELEASE_TARGET)
+                {
+                    self.predownload_in_background(hub, &rel, &layout, target, &cfg.proxy)
+                        .await;
+                }
+            }
+            Err(e) => {
+                tracing::debug!("startup update check failed: {e:#}");
+            }
+        }
+    }
+
+    async fn predownload_in_background(
+        &self,
+        hub: &Arc<Hub>,
+        release: &github::GithubRelease,
+        layout: &install::InstallLayout,
+        target: &str,
+        proxy: &ref_config::ProxyConfig,
+    ) {
+        {
+            let mut st = lock(&self.state);
+            if Self::is_busy_phase(st.phase) {
+                return;
+            }
+            st.phase = UpdatePhase::Downloading;
+            st.downloaded_bytes = 0;
+            st.total_bytes = None;
+            st.error = None;
+        }
+        let status = self.status_for(true);
+        hub.broadcast_update_status(&status);
+
+        let archive_name = layout.expected_archive_name(&release.tag_name, target);
+        let dl = apply::download_and_verify(release, layout, target, proxy, |done, total| {
+            let local_status = {
+                let mut st = lock(&self.state);
+                st.downloaded_bytes = done;
+                st.total_bytes = total;
+                self.build_status(&st, true)
+            };
+            hub.broadcast_update_status(&local_status);
+        })
+        .await;
+
+        let (archive_path, expected_sha) = match dl {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!("background update pre-download failed: {e:#}");
+                let local_status = {
+                    let mut st = lock(&self.state);
+                    st.phase = UpdatePhase::Idle;
+                    st.downloaded_bytes = 0;
+                    st.total_bytes = None;
+                    self.build_status(&st, true)
+                };
+                hub.broadcast_update_status(&local_status);
+                return;
+            }
+        };
+
+        {
+            let mut st = lock(&self.state);
+            st.phase = UpdatePhase::Verifying;
+        }
+        hub.broadcast_update_status(&self.status_for(true));
+
+        if let Err(e) = apply::verify_staged_archive(
+            &archive_path,
+            &release.tag_name,
+            &archive_name,
+            &expected_sha,
+        )
+        .await
+        {
+            tracing::warn!("background update pre-download verification failed: {e:#}");
+        }
+
+        // Return to Idle; user still confirms before applying.
+        let local_status = {
+            let mut st = lock(&self.state);
+            st.phase = UpdatePhase::Idle;
+            self.build_status(&st, true)
+        };
+        hub.broadcast_update_status(&local_status);
+    }
+
+    /// Triggers an update check against GitHub Releases.
+    pub async fn check_update(
+        &self,
+        hub: &Arc<Hub>,
+        cwd: &str,
+        force: bool,
+        include_prerelease: Option<bool>,
+        is_local: bool,
+    ) -> Result<UpdateStatusInfo, ApiError> {
+        let cfg = crate::ops::load_config(hub, cwd).await?;
+        let include_pre = include_prerelease.unwrap_or(cfg.update.prerelease);
+
+        let busy = {
+            let mut st = lock(&self.state);
+            if Self::is_busy_phase(st.phase) {
+                true
+            } else {
+                st.phase = UpdatePhase::Checking;
+                st.error = None;
+                false
+            }
+        };
+        if busy {
+            return Ok(self.status_for(is_local));
+        }
+        hub.broadcast_update_status(&self.status_for(true));
+
+        let base = github::api_base_url(self.api_base.as_deref());
+        let res = github::check_latest_release(
+            &base,
+            &cfg.proxy,
+            self.state_dir.as_deref(),
+            force,
+            include_pre,
+            ref_proto::now_ms(),
+        )
+        .await;
+
+        match res {
+            Ok((release, checked_at)) => {
+                let (local_status, conn_status) = {
+                    let mut st = lock(&self.state);
+                    st.latest_release = release;
+                    st.checked_at = Some(checked_at);
+                    if st.phase == UpdatePhase::Checking {
+                        st.phase = UpdatePhase::Idle;
+                        st.error = None;
+                        self.clear_cached_writable();
+                    }
+                    (
+                        self.build_status(&st, true),
+                        self.build_status(&st, is_local),
+                    )
+                };
+                hub.broadcast_update_status(&local_status);
+                Ok(conn_status)
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                let (local_status, conn_status) = {
+                    let mut st = lock(&self.state);
+                    if st.phase == UpdatePhase::Checking {
+                        st.phase = UpdatePhase::Error;
+                        st.error = Some(msg);
+                    }
+                    (
+                        self.build_status(&st, true),
+                        self.build_status(&st, is_local),
+                    )
+                };
+                hub.broadcast_update_status(&local_status);
+                Ok(conn_status)
+            }
+        }
+    }
+
+    /// Returns a paginated GitHub release list.
+    pub async fn list_releases(
+        &self,
+        hub: &Arc<Hub>,
+        cwd: &str,
+        page: Option<u32>,
+        per_page: Option<u32>,
+        include_prerelease: Option<bool>,
+    ) -> Result<ReleaseListPage, ApiError> {
+        let cfg = crate::ops::load_config(hub, cwd).await?;
+        let include_pre = include_prerelease.unwrap_or(cfg.update.prerelease);
+        let base = github::api_base_url(self.api_base.as_deref());
+        let kind = self.layout.as_ref().map(|l| l.kind);
+        github::list_releases(
+            &base,
+            &cfg.proxy,
+            page,
+            per_page,
+            include_pre,
+            ref_proto::APP_VERSION,
+            ref_proto::RELEASE_TARGET,
+            kind,
+        )
+        .await
+        .map_err(|e| format!("{e:#}").into())
+    }
+
+    /// Starts downloading, verifying, extracting, and applying an update in a single-flight task.
+    pub async fn apply_update(
+        &self,
+        hub: &Arc<Hub>,
+        cwd: &str,
+        tag: Option<String>,
+        include_prerelease: Option<bool>,
+    ) -> Result<UpdateStatusInfo, ApiError> {
+        // Single-flight guard: return current status if an update is already in progress.
+        {
+            let st = lock(&self.state);
+            if Self::is_busy_phase(st.phase) {
+                return Ok(self.build_status(&st, true));
+            }
+        }
+
+        if self.is_mock {
+            return Err("Auto-update is disabled in mock mode.".into());
+        }
+        let Some(target) = ref_proto::RELEASE_TARGET else {
+            return Err("Auto-update is only supported in official release builds.".into());
+        };
+        if !ref_proto::is_release_build() {
+            return Err("Auto-update is only supported in official release builds.".into());
+        }
+        let Some(layout) = self.layout.clone() else {
+            return Err("Cannot detect installation layout for auto-update.".into());
+        };
+        let writable = install::probe_writable(&layout.install_dir).is_ok();
+        self.set_cached_writable(writable);
+        if !writable {
+            return Err(format!(
+                "Installation directory {} is not writable.",
+                layout.install_dir.display()
+            )
+            .into());
+        }
+
+        let cfg = crate::ops::load_config(hub, cwd).await?;
+        let include_pre = include_prerelease.unwrap_or(cfg.update.prerelease);
+        let base = github::api_base_url(self.api_base.as_deref());
+
+        let explicit_tag = tag.as_deref().is_some_and(|t| !t.trim().is_empty());
+        let release = if let Some(ref explicit) = tag
+            && !explicit.trim().is_empty()
+        {
+            github::fetch_release_by_tag(&base, &cfg.proxy, explicit.trim())
+                .await
+                .map_err(|e| format!("{e:#}"))?
+        } else {
+            let cached = lock(&self.state).latest_release.clone();
+            match cached {
+                Some(r) => r,
+                None => {
+                    let (rel, checked_at) = github::check_latest_release(
+                        &base,
+                        &cfg.proxy,
+                        self.state_dir.as_deref(),
+                        true,
+                        include_pre,
+                        ref_proto::now_ms(),
+                    )
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
+                    let mut st = lock(&self.state);
+                    st.latest_release = rel.clone();
+                    st.checked_at = Some(checked_at);
+                    rel.ok_or_else(|| ApiError::from("No release found on GitHub."))?
+                }
+            }
+        };
+
+        let has_assets = install::release_has_matching_assets(
+            &release.assets,
+            layout.kind,
+            &release.tag_name,
+            target,
+        );
+        let (eligible, reason) = install::evaluate_eligibility(&install::EligibilityInput {
+            current_version: ref_proto::APP_VERSION,
+            target_tag: Some(&release.tag_name),
+            explicit_tag,
+            is_release_build: ref_proto::is_release_build(),
+            is_mock: self.is_mock,
+            is_local: true,
+            layout: Some(&layout),
+            writable,
+            has_matching_assets: has_assets,
+        });
+        if !eligible {
+            return Err(reason
+                .unwrap_or_else(|| "Update is not eligible.".into())
+                .into());
+        }
+
+        let archive_name = layout.expected_archive_name(&release.tag_name, target);
+        let total_hint = release
+            .assets
+            .iter()
+            .find(|a| a.name == archive_name)
+            .and_then(|a| (a.size > 0).then_some(a.size));
+
+        let state_dir = self
+            .state_dir
+            .clone()
+            .or_else(|| ref_proto::state_dir().ok())
+            .ok_or_else(|| ApiError::from("Cannot locate ref state directory."))?;
+
+        // Transition atomically to Downloading (re-checking single-flight under lock).
+        let initial_status = {
+            let mut st = lock(&self.state);
+            if Self::is_busy_phase(st.phase) {
+                return Ok(self.build_status(&st, true));
+            }
+            st.phase = UpdatePhase::Downloading;
+            st.downloaded_bytes = 0;
+            st.total_bytes = total_hint;
+            st.error = None;
+            self.build_status(&st, true)
+        };
+        hub.broadcast_update_status(&initial_status);
+
+        let hub_clone = hub.clone();
+        let proxy = cfg.proxy.clone();
+        tokio::spawn(async move {
+            if let Err(e) =
+                run_apply_pipeline(&hub_clone, &release, &layout, target, &proxy, &state_dir).await
+            {
+                let msg = format!("{e:#}");
+                tracing::error!("update failed: {msg}");
+                let status = {
+                    let mut st = lock(&hub_clone.update.state);
+                    st.phase = UpdatePhase::Error;
+                    st.error = Some(msg.clone());
+                    hub_clone.update.build_status(&st, true)
+                };
+                hub_clone.broadcast_update_status(&status);
+                hub_clone.toast(ToastLevel::Error, format!("Update failed: {msg}"));
+            }
+        });
+
+        Ok(initial_status)
+    }
+}
+
+/// Spawns the background startup update check task for a non-mock server.
+pub fn spawn_startup_check(hub: Arc<Hub>) {
+    if hub.update.is_mock {
+        return;
+    }
+    tokio::spawn(async move {
+        let cwd = hub
+            .opts
+            .server_cwd
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let cfg = tokio::task::spawn_blocking({
+            let hub_cfg = hub.clone();
+            move || hub_cfg.load_config(&cwd)
+        })
+        .await
+        .ok();
+        if let Some(cfg) = cfg {
+            hub.update.startup_check(&hub, &cfg).await;
+        }
+    });
+}
+
+async fn run_apply_pipeline(
+    hub: &Arc<Hub>,
+    release: &github::GithubRelease,
+    layout: &install::InstallLayout,
+    target: &str,
+    proxy: &ref_config::ProxyConfig,
+    state_dir: &std::path::Path,
+) -> anyhow::Result<()> {
+    let archive_name = layout.expected_archive_name(&release.tag_name, target);
+    let expected_folder = format!(
+        "{}-{}-{target}",
+        layout.kind.asset_prefix(),
+        release.tag_name
+    );
+
+    // 1. Download archive + SHA256SUMS.
+    let (archive_path, expected_sha) =
+        apply::download_and_verify(release, layout, target, proxy, |done, total| {
+            let status = {
+                let mut st = lock(&hub.update.state);
+                st.downloaded_bytes = done;
+                st.total_bytes = total;
+                hub.update.build_status(&st, true)
+            };
+            hub.broadcast_update_status(&status);
+        })
+        .await?;
+
+    // 2. Verify SHA-256.
+    {
+        let mut st = lock(&hub.update.state);
+        st.phase = UpdatePhase::Verifying;
+    }
+    hub.broadcast_update_status(&hub.update.status_for(true));
+    apply::verify_staged_archive(
+        &archive_path,
+        &release.tag_name,
+        &archive_name,
+        &expected_sha,
+    )
+    .await?;
+
+    // 3. Extract safely with Zip-Slip validation.
+    {
+        let mut st = lock(&hub.update.state);
+        st.phase = UpdatePhase::Extracting;
+    }
+    hub.broadcast_update_status(&hub.update.status_for(true));
+    let ap = archive_path.clone();
+    let macos_app_only = layout.macos_app_only;
+    let staging_root = tokio::task::spawn_blocking(move || {
+        apply::extract_archive(&ap, &expected_folder, macos_app_only)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("extraction task failed: {e}"))??;
+
+    // 4. Build update plan and spawn detached updater helper.
+    {
+        let mut st = lock(&hub.update.state);
+        st.phase = UpdatePhase::Applying;
+    }
+    hub.broadcast_update_status(&hub.update.status_for(true));
+
+    let server_exe = std::env::current_exe()?;
+    let server_cwd = hub
+        .opts
+        .server_cwd
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| layout.install_dir.clone());
+    let from_version = ref_proto::APP_VERSION.to_string();
+    let to_version = semver::normalize_version(&release.tag_name);
+
+    let plan = apply::UpdatePlan {
+        server_pid: std::process::id(),
+        server_exe,
+        server_args: hub.opts.server_args.clone(),
+        server_cwd,
+        clients: apply::collect_local_clients(hub, layout),
+        install_dir: layout.install_dir.clone(),
+        staging_root,
+        backup_dir: layout.install_dir.join(apply::BACKUP_DIR_NAME),
+        macos_app_only: layout.macos_app_only,
+        state_dir: state_dir.to_path_buf(),
+        from_version: from_version.clone(),
+        to_version: to_version.clone(),
+    };
+
+    // Suspend live sessions to update-resume.json before spawning updater & exiting.
+    let suspended = resume::suspend_live_sessions(hub, state_dir, &from_version, &to_version)?;
+
+    // Spawn the detached temp updater binary. On failure, restore queues and remove resume file.
+    if let Err(e) = apply::spawn_updater_process(&plan) {
+        let _ = std::fs::remove_file(resume::resume_path(state_dir));
+        resume::restore_suspended_queues(hub, suspended.sessions);
+        return Err(e);
+    }
+    // Broadcast UpdateApplying to every connected client and give WS frames time to flush.
+    hub.broadcast_update_applying(from_version, to_version, true);
+    tokio::time::sleep(APPLY_FLUSH_GRACE).await;
+
+    // Trigger graceful server shutdown (`ops::shutdown_all`).
+    hub.shutdown.cancel();
+    Ok(())
+}
+
+/// Tailors a precomputed local `UpdateStatusInfo` for a specific connection's locality.
+pub fn status_for_connection(base: &UpdateStatusInfo, is_local: bool) -> UpdateStatusInfo {
+    if is_local {
+        return base.clone();
+    }
+    let mut s = base.clone();
+    s.can_apply_update = false;
+    if base.has_update && base.can_apply_update {
+        s.cannot_apply_reason = Some("Remote connection".into());
+    }
+    s
+}

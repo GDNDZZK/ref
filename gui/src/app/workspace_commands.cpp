@@ -387,6 +387,7 @@ void Workspace::registerCommands()
 	on(u"config"_s, openDialogCommand(u"config"_s));
 	on(u"help"_s, openDialogCommand(u"help"_s));
 	on(u"settings"_s, openDialogCommand(u"settings"_s));
+	on(u"update"_s, openDialogCommand(u"update"_s));
 	on(u"backend"_s, [this](const QString& args, const QString&) {
 		const QString trimmed = args.trimmed();
 		if(trimmed.isEmpty())

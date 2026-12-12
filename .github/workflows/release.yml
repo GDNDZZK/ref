@@ -97,12 +97,13 @@ jobs:
           set -euo pipefail
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
             app_version="${GITHUB_REF_NAME#v}"
+            REF_VERSION="$app_version" REF_RELEASE_TARGET="${{ matrix.target }}" cargo build --release --locked --workspace --target ${{ matrix.target }}
           else
             cargo_version=$(tr -d '\r' < Cargo.toml | sed -n 's/^version = "\([0-9.]*\)"$/\1/p' | head -n 1)
             [[ -n "$cargo_version" ]] || { echo "::error::No workspace version found in Cargo.toml"; exit 1; }
             app_version="${cargo_version}-dev.${GITHUB_SHA::7}"
+            REF_VERSION="$app_version" cargo build --release --locked --workspace --target ${{ matrix.target }}
           fi
-          REF_VERSION="$app_version" cargo build --release --locked --workspace --target ${{ matrix.target }}
 
       # A tar file, because artifacts lose the executable bit of their files.
       - name: Collect the programs

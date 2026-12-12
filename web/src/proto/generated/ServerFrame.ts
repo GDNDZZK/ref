@@ -5,6 +5,7 @@ import type { SessionEvent } from "./SessionEvent";
 import type { SessionInfo } from "./SessionInfo";
 import type { StashGroup } from "./StashGroup";
 import type { ToastLevel } from "./ToastLevel";
+import type { UpdateStatusInfo } from "./UpdateStatusInfo";
 import type { JsonValue } from "./serde_json/JsonValue";
 
 export type ServerFrame = { "kind": "response", id: number, ok: boolean, result: JsonValue, error: string | null, 
@@ -16,4 +17,4 @@ code?: string | null, } | { "kind": "event", session_id: string, event: SessionE
 /**
  * Not called `kind`: that is the tag of `ServerFrame`.
  */
-notify_kind: NotifyKind, session_title: string, detail: string | null, } | { "kind": "config_changed", warnings: Array<string>, } | { "kind": "groups_changed", groups: Array<StashGroup>, } | { "kind": "history_changed", change?: HistoryChange | null, total?: number | null, };
+notify_kind: NotifyKind, session_title: string, detail: string | null, } | { "kind": "config_changed", warnings: Array<string>, } | { "kind": "groups_changed", groups: Array<StashGroup>, } | { "kind": "history_changed", change?: HistoryChange | null, total?: number | null, } | { "kind": "update_status", status: UpdateStatusInfo, } | { "kind": "update_applying", from_version: string, to_version: string, relaunch: boolean, };

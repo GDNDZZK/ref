@@ -22,6 +22,7 @@ import RenameDialog from './dialogs/RenameDialog.vue'
 import SessionsDialog from './dialogs/SessionsDialog.vue'
 import SettingsDialog from './dialogs/SettingsDialog.vue'
 import StashDialog from './dialogs/StashDialog.vue'
+import UpdateDialog from './dialogs/UpdateDialog.vue'
 import VariantsDialog from './dialogs/VariantsDialog.vue'
 import { Key } from '../keys.ts'
 
@@ -96,6 +97,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
           <ConfigDialog v-else-if="shown.kind === 'config'" :section="shown.section" />
           <BackendDialog v-else-if="shown.kind === 'backend'" />
           <StashDialog v-else-if="shown.kind === 'stash'" />
+          <UpdateDialog v-else-if="shown.kind === 'update'" :highlight-current="shown.highlightCurrent" />
         </div>
       </Transition>
     </div>

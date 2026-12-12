@@ -142,6 +142,20 @@ const proxyModeOptions = computed(() => [
   { value: 'custom', label: t('config.editor.general.proxyCustom') },
 ])
 
+const updateCheckOptions = computed(() => [
+  { value: 'startup', label: t('config.editor.general.updateCheckStartup') },
+  { value: 'manual', label: t('config.editor.general.updateCheckManual') },
+  { value: 'off', label: t('config.editor.general.updateCheckOff') },
+])
+
+const updateCheckMode = computed(() => {
+  const raw = getStringAt(props.doc, ['update', 'check'])?.trim()
+  if (!raw) return 'startup'
+  const lower = raw.toLowerCase()
+  if (lower === 'startup' || lower === 'manual' || lower === 'off') return lower
+  return raw
+})
+
 const parsedProxy = computed(() => parseGlobalProxySetting(getAt(props.doc, ['proxy'])))
 
 const proxyMode = computed<GlobalProxyMode>(() => (customProxyMode.value ? 'custom' : parsedProxy.value.mode))
@@ -205,6 +219,15 @@ function blurProxyUrl(): void {
 function resetProxy(): void {
   clearCustomProxyState()
   patch(['proxy'], undefined)
+}
+
+function writeUpdateCheck(value: string): void {
+  const trimmed = value.trim()
+  if (trimmed === '' || trimmed === 'startup') {
+    patch(['update', 'check'], undefined)
+    return
+  }
+  patch(['update', 'check'], trimmed)
 }
 
 function patchProseString(path: readonly string[], value: string): void {
@@ -496,6 +519,52 @@ function writeTri(path: readonly string[], state: TriState): void {
         @input="writeProxyUrl(($event.target as HTMLInputElement).value)"
         @blur="blurProxyUrl"
       />
+    </FormRow>
+
+    <h3 class="sub-heading">{{ t('config.editor.general.updateHeading') }}</h3>
+
+    <FormRow
+      :label="t('config.editor.general.updateCheck')"
+      :description="t('config.editor.general.updateCheckDesc')"
+      :can-reset="getAt(doc, ['update', 'check']) !== undefined"
+      @reset="patch(['update', 'check'], undefined)"
+    >
+      <SelectField
+        :model-value="updateCheckMode"
+        :options="updateCheckOptions"
+        :label="t('config.editor.general.updateCheck')"
+        @update:model-value="writeUpdateCheck"
+      />
+    </FormRow>
+
+    <FormRow
+      :label="t('config.editor.general.updatePrerelease')"
+      :description="t('config.editor.general.updatePrereleaseDesc')"
+      :can-reset="getAt(doc, ['update', 'prerelease']) !== undefined"
+      @reset="patch(['update', 'prerelease'], undefined)"
+    >
+      <div class="switch-wrap">
+        <ToggleSwitch
+          :model-value="getBooleanAt(doc, ['update', 'prerelease']) ?? false"
+          :label="t('config.editor.general.updatePrerelease')"
+          @update:model-value="patch(['update', 'prerelease'], $event)"
+        />
+      </div>
+    </FormRow>
+
+    <FormRow
+      :label="t('config.editor.general.updateAutoDownload')"
+      :description="t('config.editor.general.updateAutoDownloadDesc')"
+      :can-reset="getAt(doc, ['update', 'auto_download']) !== undefined"
+      @reset="patch(['update', 'auto_download'], undefined)"
+    >
+      <div class="switch-wrap">
+        <ToggleSwitch
+          :model-value="getBooleanAt(doc, ['update', 'auto_download']) ?? false"
+          :label="t('config.editor.general.updateAutoDownload')"
+          @update:model-value="patch(['update', 'auto_download'], $event)"
+        />
+      </div>
     </FormRow>
 
     <h3 class="sub-heading">{{ t('config.editor.general.tuiHeading') }}</h3>
