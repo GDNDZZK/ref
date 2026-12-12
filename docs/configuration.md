@@ -105,6 +105,7 @@ Problems such as invalid JSON, unknown permission actions, or a missing `templat
 | `model` | `"provider/model"` or `"provider/model#variant"` | first configured model | Model (and optional default variant) for agents that do not set one (the desktop GUI and Web UI configuration panels provide a linked `model#variant` selector). |
 | `small_model` | `"provider/model"` or `"provider/model#variant"` | session model (without inheriting its reasoning variant) | Used only to automatically generate session titles (the desktop GUI and Web UI configuration panels provide a linked variant selector). Titles are submitted via a dedicated `set_title` tool call (plain-text replies are ignored). |
 | `default_agent` | string | `"build"` | Agent for new sessions. |
+| `proxy` | string, `false`, or `null` | `"system"` | **ref** Global outbound proxy inherited by providers (unless overridden), `webfetch`, and remote MCP servers (loopback MCP endpoints always connect directly). Accepts `"system"`, `"none"` / `"direct"` / `false`, or an `http(s)` / `socks4(a)` / `socks5(h)` URL. |
 | `provider` | object | built-ins from env vars | [Providers and models](#providers-and-models). |
 | `enabled_providers` | string[] | all | Only these provider ids are loaded. |
 | `disabled_providers` | string[] | none | These provider ids are skipped. |
@@ -167,7 +168,7 @@ ref speaks three APIs. It picks one from `npm`, unless `api` is set:
 | `options.headers` | Extra HTTP headers for every request. |
 | `options.setCacheKey` | Send a per-session prompt cache key. Default: on for the Responses API and for `api.openai.com`. |
 | `options.chunkTimeout` | Milliseconds to wait for the next streamed chunk before the request is retried. Default `300000`. |
-| `options.proxy` | **ref** Per-provider proxy policy. Default: follow system proxy settings (when unset, `null`, `""`, or `"system"`, reading both OS system proxy settings and `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`). Set `"none"`, `"direct"`, or `false` to disable the proxy and connect directly, ignoring system and environment proxy settings. Or provide a proxy URL supporting `http://`, `https://`, `socks5://`, `socks5h://`, `socks4://`, and `socks4a://` (with optional `user:pass@` credentials and `{env:VAR}` expansion). `socks5h://` and `socks4a://` resolve DNS through the proxy, whereas `socks5://` and `socks4://` resolve DNS locally; the proxy setting also applies to `localhost`, `127.0.0.1`, and `::1` without special bypass. |
+| `options.proxy` | **ref** Per-provider proxy override. Default: inherit top-level `proxy` (when unset, `null`, `""`, or `"inherit"`). Set `"system"` to explicitly follow OS system proxy settings and `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`; set `"none"`, `"direct"`, or `false` to connect directly; or provide a proxy URL supporting `http://`, `https://`, `socks5://`, `socks5h://`, `socks4://`, and `socks4a://` (with optional `user:pass@` credentials and `{env:VAR}` expansion). `socks5h://` and `socks4a://` resolve DNS through the proxy, whereas `socks5://` and `socks4://` resolve DNS locally; the proxy setting also applies to `localhost`, `127.0.0.1`, and `::1` without special bypass. |
 | `whitelist` / `blacklist` | Filter the `models` map by key. |
 
 ### Model fields

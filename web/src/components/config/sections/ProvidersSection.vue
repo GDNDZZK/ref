@@ -20,11 +20,14 @@ import {
 } from '../../../config/jsonPatch.ts'
 import {
   extractExtraProviderOptions,
+  isSupportedProxyUrl,
   mergeExtraProviderOptions,
   normalizeProseInput,
   normalizeTrimmedString,
+  parseProviderProxySetting,
   renameObjectKey,
   uniqueObjectKey,
+  type ProviderProxyMode,
 } from '../../../config/sectionHelpers.ts'
 import {
   useConfigSubEditorScope,
@@ -59,8 +62,6 @@ const API_OPTIONS = [
 ] as const
 
 const EXTRA_OPTIONS_PLACEHOLDER = '{ "timeout": 30000 }'
-const SUPPORTED_PROXY_SCHEME_RE = /^(?:https?|socks5h?|socks4a?):\/\//i
-const ENV_PLACEHOLDER_RE = /\{env:\s*[^}\s]+\s*\}/
 const props = defineProps<{
   doc: JsonObject
   envStatus?: Readonly<Record<string, boolean>>
@@ -143,6 +144,7 @@ const presetOptions = computed(() =>
 )
 
 const proxyModeOptions = computed(() => [
+  { value: 'inherit', label: t('config.editor.providers.proxyInherit') },
   { value: 'system', label: t('config.editor.providers.proxySystem') },
   { value: 'none', label: t('config.editor.providers.proxyNone') },
   { value: 'custom', label: t('config.editor.providers.proxyCustom') },
@@ -265,19 +267,6 @@ function resetExtraOptions(id: string): void {
   patchProvider(id, ['options'], mergeExtraProviderOptions(providerObj(id), undefined))
 }
 
-type ProxyMode = 'system' | 'none' | 'custom'
-
-function parseProxySetting(raw: unknown): { mode: ProxyMode; url: string } {
-  if (raw === false) return { mode: 'none', url: '' }
-  if (typeof raw !== 'string') return { mode: 'system', url: '' }
-  const trimmed = raw.trim()
-  if (trimmed === '') return { mode: 'system', url: '' }
-  const lower = trimmed.toLowerCase()
-  if (lower === 'system') return { mode: 'system', url: '' }
-  if (lower === 'none' || lower === 'direct') return { mode: 'none', url: '' }
-  return { mode: 'custom', url: trimmed }
-}
-
 function clearCustomProxyState(id?: string): void {
   if (id !== undefined) {
     customProxyMode.delete(id)
@@ -315,14 +304,14 @@ function reconcileCustomProxyState(validIds: readonly string[], forceClear: bool
   }
 }
 
-function readProxyMode(id: string): ProxyMode {
+function readProxyMode(id: string): ProviderProxyMode {
   if (customProxyMode.has(id)) return 'custom'
-  return parseProxySetting(getAt(providerObj(id), ['options', 'proxy'])).mode
+  return parseProviderProxySetting(getAt(providerObj(id), ['options', 'proxy'])).mode
 }
 
 function readProxyUrl(id: string): string {
   if (customProxyDrafts.has(id)) return customProxyDrafts.get(id)!
-  const parsed = parseProxySetting(getAt(providerObj(id), ['options', 'proxy']))
+  const parsed = parseProviderProxySetting(getAt(providerObj(id), ['options', 'proxy']))
   return parsed.mode === 'custom' ? parsed.url : ''
 }
 
@@ -336,11 +325,16 @@ function writeProxyMode(id: string, nextMode: string): void {
     return
   }
 
-  const parsed = parseProxySetting(getAt(providerObj(id), ['options', 'proxy']))
+  const parsed = parseProviderProxySetting(getAt(providerObj(id), ['options', 'proxy']))
   if (!customProxyDrafts.has(id) && parsed.mode === 'custom') {
     customProxyDrafts.set(id, parsed.url)
   }
   customProxyMode.delete(id)
+
+  if (nextMode === 'system') {
+    patchProvider(id, ['options', 'proxy'], 'system')
+    return
+  }
 
   if (nextMode === 'none') {
     patchProvider(id, ['options', 'proxy'], 'none')
@@ -365,10 +359,6 @@ function blurProxyUrl(id: string): void {
 function resetProxy(id: string): void {
   clearCustomProxyState(id)
   patchProvider(id, ['options', 'proxy'], undefined)
-}
-
-function isSupportedProxyUrl(trimmed: string): boolean {
-  return SUPPORTED_PROXY_SCHEME_RE.test(trimmed) || ENV_PLACEHOLDER_RE.test(trimmed)
 }
 
 function proxyUrlError(id: string): string | undefined {

@@ -5,11 +5,12 @@ edition.workspace = true
 
 [dependencies]
 ref-proto.workspace = true
+ref-config.workspace = true
 ref-sys.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 futures-util.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["socks", "system-proxy"] }
 serde_json.workspace = true
 anyhow.workspace = true
 tracing.workspace = true

@@ -600,3 +600,76 @@ fn helpers() {
     let (_, md) = format_github_issue(&issue, Some(&json!({"unexpected": true}))).unwrap();
     assert!(md.contains("comments unavailable"), "{md}");
 }
+
+#[tokio::test]
+async fn proxy_invalid_direct_and_custom_routing() {
+    use ref_config::ProxyConfig;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Invalid proxy fails closed without reaching the server.
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = hits.clone();
+    let base = serve(move |_| {
+        hits_srv.fetch_add(1, Ordering::SeqCst);
+        ok("text/plain", "direct body")
+    })
+    .await;
+    let d = temp_dir("webfetch-proxy-invalid");
+    let mut c = ctx(&d);
+    c.proxy = ProxyConfig::Invalid("unsupported scheme".into());
+    let o = crate::execute("webfetch", json!({"url": format!("{base}/p")}), &c).await;
+    assert!(o.is_error, "{}", o.text);
+    assert!(
+        o.text
+            .contains("invalid proxy configuration: unsupported scheme"),
+        "{}",
+        o.text
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // Direct proxy reaches the local server directly.
+    c.proxy = ProxyConfig::Direct;
+    let o = crate::execute("webfetch", json!({"url": format!("{base}/p")}), &c).await;
+    assert!(!o.is_error, "{}", o.text);
+    assert_eq!(body(&o), "direct body");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Custom proxy routes an unresolvable host through the local mock HTTP proxy.
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_srv = seen.clone();
+    let proxy_base = serve(move |r| {
+        seen_srv.lock().unwrap().push(r.path.clone());
+        ok("text/plain", "via proxy")
+    })
+    .await;
+    c.proxy = ProxyConfig::Custom(proxy_base);
+    let o = crate::execute(
+        "webfetch",
+        json!({"url": "http://webfetch-proxy-test.invalid/hello"}),
+        &c,
+    )
+    .await;
+    assert!(!o.is_error, "{}", o.text);
+    assert_eq!(body(&o), "via proxy");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec!["http://webfetch-proxy-test.invalid/hello".to_string()]
+    );
+
+    // Invalid custom proxy URL fails closed without leaking credentials.
+    for bad in [
+        "ftp://alice:s3cr3t@127.0.0.1:21",
+        "http://alice:s3cr3t@",
+        "http://alice:s3cr3t@127.0.0.1:99999",
+    ] {
+        c.proxy = ProxyConfig::Custom(bad.into());
+        let o = crate::execute("webfetch", json!({"url": format!("{base}/p")}), &c).await;
+        assert!(o.is_error, "{bad}: {}", o.text);
+        assert!(
+            !o.text.contains("s3cr3t"),
+            "error must not leak proxy password for {bad}: {}",
+            o.text
+        );
+    }
+}

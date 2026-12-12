@@ -981,7 +981,7 @@ Column {
 		property bool editingCustomProxy: false
 		readonly property string effectiveProxyMode: {
 			if (section.editor.revision < 0)
-				return "system"
+				return "inherit"
 			if (editingCustomProxy)
 				return "custom"
 			return proxyModeFromValue(section.editor.valueAt(["provider", providerId, "options", "proxy"]))
@@ -1082,19 +1082,32 @@ Column {
 
 		function proxyModeFromValue(v) {
 			if (v === undefined || v === null)
-				return "system"
+				return "inherit"
 			if (v === false)
 				return "none"
 			if (typeof v === "string") {
 				const trimmed = v.trim()
 				const lower = trimmed.toLowerCase()
-				if (trimmed === "" || lower === "system")
+				if (trimmed === "" || lower === "inherit")
+					return "inherit"
+				if (lower === "system")
 					return "system"
 				if (lower === "none" || lower === "direct")
 					return "none"
 				return "custom"
 			}
-			return "custom"
+			return "inherit"
+		}
+
+		function isSupportedProxyUrl(trimmed) {
+			return /^(?:https?|socks5h?|socks4a?):\/\//i.test(trimmed) || /\{env:\s*[^}\s]+\s*\}/.test(trimmed)
+		}
+
+		function proxyUrlError(raw) {
+			const trimmed = String(raw ?? "").trim()
+			if (trimmed === "" || isSupportedProxyUrl(trimmed))
+				return ""
+			return qsTr("Unsupported proxy URL. Use http://, https://, socks5://, socks5h://, socks4://, socks4a://, or {env:VAR}.")
 		}
 
 		function readExtraProviderOptions() {
@@ -1645,7 +1658,7 @@ Column {
 			FormRow {
 				label: qsTr("Proxy")
 				badge: "options.proxy"
-				description: qsTr("Controls how requests to this provider are routed (applies to localhost too).")
+				description: qsTr("Overrides the global proxy for requests to this provider (applies to localhost too).")
 				showDivider: true
 				showReset: section.editor.revision >= 0 && section.editor.contains(["provider", provCard.providerId, "options", "proxy"])
 				onResetClicked: {
@@ -1653,7 +1666,7 @@ Column {
 					provCard.editingCustomProxy = false
 					provCard.customProxyDraft = ""
 					proxyUrlField.text = ""
-					provProxySelect.value = "system"
+					provProxySelect.value = "inherit"
 					provCard.cardMutate(() => {
 						section.editor.removeAt(["provider", provCard.providerId, "options", "proxy"], false)
 						provCard.pruneEmptyProviderOptions()
@@ -1665,15 +1678,19 @@ Column {
 					objectName: "providerProxyMode_" + provCard.providerId
 					width: parent.width
 					options: [
-						{ value: "system", label: qsTr("Follow system settings (default)") },
+						{ value: "inherit", label: qsTr("Inherit global proxy (default)") },
+						{ value: "system", label: qsTr("Follow system settings") },
 						{ value: "none", label: qsTr("No proxy (direct)") },
 						{ value: "custom", label: qsTr("Custom proxy") }
 					]
 					onActivated: val => provCard.cardMutate(() => {
-						if (val === "system") {
+						if (val === "inherit") {
 							provCard.editingCustomProxy = false
 							section.editor.removeAt(["provider", provCard.providerId, "options", "proxy"], false)
 							provCard.pruneEmptyProviderOptions()
+						} else if (val === "system") {
+							provCard.editingCustomProxy = false
+							section.editor.setValueAt(["provider", provCard.providerId, "options", "proxy"], "system")
 						} else if (val === "none") {
 							provCard.editingCustomProxy = false
 							section.editor.setValueAt(["provider", provCard.providerId, "options", "proxy"], "none")
@@ -1698,6 +1715,7 @@ Column {
 					objectName: "providerProxyUrl_" + provCard.providerId
 					width: parent.width
 					placeholderText: qsTr("http://127.0.0.1:7890 or socks5h://127.0.0.1:1080")
+					errorText: provCard.effectiveProxyMode === "custom" ? provCard.proxyUrlError(text) : ""
 					onEdited: {
 						provCard.editingCustomProxy = true
 						provCard.customProxyDraft = text

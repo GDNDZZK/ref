@@ -1,7 +1,7 @@
 //! MCP manager: one shared client per (server name, config); status tracking; tool lists.
 
 use crate::util::lock;
-use ref_config::{Config, McpConfig};
+use ref_config::{Config, McpConfig, ProxyConfig};
 use ref_mcp::{McpClient, McpTool, ServerConfig, Transport};
 use ref_proto::{MCP_CONNECTED, MCP_CONNECTING, MCP_DISABLED, MCP_FAILED};
 use std::collections::HashMap;
@@ -28,6 +28,7 @@ struct McpState {
 pub struct McpServer {
     pub name: String,
     cfg: McpConfig,
+    proxy: Option<ProxyConfig>,
     state: Mutex<McpState>,
     ready: tokio::sync::watch::Sender<bool>,
     cancel: CancellationToken,
@@ -67,14 +68,21 @@ pub struct McpManager {
     servers: Mutex<HashMap<String, Arc<McpServer>>>,
 }
 
-fn key(name: &str, cfg: &McpConfig) -> String {
-    format!("{name}\u{0}{cfg:?}")
+fn effective_proxy(sc: &McpConfig, global_proxy: &ProxyConfig) -> Option<ProxyConfig> {
+    match sc {
+        McpConfig::Local { .. } => None,
+        McpConfig::Remote { .. } => Some(global_proxy.clone()),
+    }
+}
+
+fn key(name: &str, cfg: &McpConfig, proxy: Option<&ProxyConfig>) -> String {
+    format!("{name}\u{0}{cfg:?}\u{0}{proxy:?}")
 }
 
 /// Request timeout of a server whose config sets none.
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
-fn server_config(name: &str, cfg: &McpConfig) -> ServerConfig {
+fn server_config(name: &str, cfg: &McpConfig, proxy: &ProxyConfig) -> ServerConfig {
     let (transport, timeout_ms) = match cfg {
         McpConfig::Local {
             command,
@@ -99,6 +107,7 @@ fn server_config(name: &str, cfg: &McpConfig) -> ServerConfig {
             Transport::Remote {
                 url: url.clone(),
                 headers: headers.clone(),
+                proxy: proxy.clone(),
             },
             *timeout_ms,
         ),
@@ -158,7 +167,8 @@ impl McpManager {
             if !sc.enabled() {
                 continue;
             }
-            let k = key(name, sc);
+            let proxy = effective_proxy(sc, &cfg.proxy);
+            let k = key(name, sc, proxy.as_ref());
             if let Some(s) = map.get(&k) {
                 out.push(s.clone());
                 continue;
@@ -167,6 +177,7 @@ impl McpManager {
             let server = Arc::new(McpServer {
                 name: name.clone(),
                 cfg: sc.clone(),
+                proxy,
                 state: Mutex::new(McpState {
                     status: McpStatus::Connecting,
                     client: None,
@@ -178,7 +189,7 @@ impl McpManager {
             });
             map.insert(k, server.clone());
             out.push(server.clone());
-            let conf = server_config(name, sc);
+            let conf = server_config(name, sc, &cfg.proxy);
             tokio::spawn(connect(server, conf));
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -228,9 +239,10 @@ impl McpManager {
                     return false;
                 }
                 let wanted = configs.iter().any(|cfg| {
-                    cfg.mcp
-                        .get(&s.name)
-                        .is_some_and(|sc| sc.enabled() && sc == &s.cfg)
+                    cfg.mcp.get(&s.name).is_some_and(|sc| {
+                        let expected_proxy = effective_proxy(sc, &cfg.proxy);
+                        sc.enabled() && sc == &s.cfg && expected_proxy == s.proxy
+                    })
                 });
                 if !wanted {
                     to_close.push(s.clone());
@@ -333,5 +345,129 @@ async fn connect(server: Arc<McpServer>, conf: ServerConfig) {
             Ok(t) => server.lock().tools = t,
             Err(e) => tracing::warn!(server = %server.name, "MCP tools refresh failed: {e:#}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn proxy_affects_remote_key_and_config_only() {
+        let local = McpConfig::Local {
+            command: vec!["echo".into()],
+            environment: BTreeMap::new(),
+            cwd: None,
+            enabled: true,
+            timeout_ms: None,
+        };
+        let remote = McpConfig::Remote {
+            url: "https://example.com/mcp".into(),
+            headers: BTreeMap::new(),
+            enabled: true,
+            timeout_ms: None,
+        };
+        let p1 = ProxyConfig::System;
+        let p2 = ProxyConfig::Custom("http://127.0.0.1:8080".into());
+
+        assert_eq!(
+            key("l", &local, effective_proxy(&local, &p1).as_ref()),
+            key("l", &local, effective_proxy(&local, &p2).as_ref()),
+        );
+        assert_ne!(
+            key("r", &remote, effective_proxy(&remote, &p1).as_ref()),
+            key("r", &remote, effective_proxy(&remote, &p2).as_ref()),
+        );
+        match server_config("r", &remote, &p2).transport {
+            Transport::Remote { proxy, .. } => assert_eq!(proxy, p2),
+            other => panic!("expected Remote transport, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_reconnects_remote_on_proxy_change_without_disturbing_local() {
+        let local = McpConfig::Local {
+            command: vec!["echo".into()],
+            environment: BTreeMap::new(),
+            cwd: None,
+            enabled: true,
+            timeout_ms: None,
+        };
+        let remote = McpConfig::Remote {
+            url: "http://mcp-proxy-test.invalid/mcp".into(),
+            headers: BTreeMap::new(),
+            enabled: true,
+            timeout_ms: None,
+        };
+        let mgr = McpManager::default();
+        let (tx1, _) = tokio::sync::watch::channel(true);
+        let local_srv = Arc::new(McpServer {
+            name: "local".into(),
+            cfg: local.clone(),
+            proxy: None,
+            state: Mutex::new(McpState {
+                status: McpStatus::Connected,
+                client: None,
+                tools: Vec::new(),
+                closed: false,
+            }),
+            ready: tx1,
+            cancel: CancellationToken::new(),
+        });
+        let (tx2, _) = tokio::sync::watch::channel(true);
+        let old_remote = Arc::new(McpServer {
+            name: "remote".into(),
+            cfg: remote.clone(),
+            proxy: Some(ProxyConfig::System),
+            state: Mutex::new(McpState {
+                status: McpStatus::Connected,
+                client: None,
+                tools: Vec::new(),
+                closed: false,
+            }),
+            ready: tx2,
+            cancel: CancellationToken::new(),
+        });
+        {
+            let mut map = lock(&mgr.servers);
+            map.insert(key("local", &local, None), local_srv.clone());
+            map.insert(
+                key("remote", &remote, Some(&ProxyConfig::System)),
+                old_remote.clone(),
+            );
+        }
+
+        let mut next_cfg = Config {
+            proxy: ProxyConfig::Invalid("reconcile test".into()),
+            ..Config::default()
+        };
+        next_cfg.mcp.insert("local".into(), local.clone());
+        next_cfg.mcp.insert("remote".into(), remote.clone());
+        mgr.reconcile(&[next_cfg]);
+
+        assert!(!local_srv.lock().closed);
+        assert!(!local_srv.cancel.is_cancelled());
+        assert!(old_remote.lock().closed);
+        assert!(old_remote.cancel.is_cancelled());
+        {
+            let map = lock(&mgr.servers);
+            let kept_local = map.get(&key("local", &local, None)).expect("local kept");
+            assert!(Arc::ptr_eq(kept_local, &local_srv));
+            assert!(!map.contains_key(&key("remote", &remote, Some(&ProxyConfig::System))));
+            let new_remote = map
+                .get(&key(
+                    "remote",
+                    &remote,
+                    Some(&ProxyConfig::Invalid("reconcile test".into())),
+                ))
+                .expect("new remote inserted");
+            assert!(!Arc::ptr_eq(new_remote, &old_remote));
+            assert_eq!(
+                new_remote.proxy,
+                Some(ProxyConfig::Invalid("reconcile test".into()))
+            );
+        }
+        mgr.close_all().await;
     }
 }

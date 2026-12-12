@@ -31,7 +31,10 @@ pub(crate) fn build(ctx: &mut Ctx, layers: &[Layer]) -> Config {
         ..Default::default()
     };
 
-    cfg.providers = providers(ctx, &merged);
+    if let Some(v) = merged.get("proxy") {
+        cfg.proxy = parse_proxy(ctx, "proxy", v, None);
+    }
+    cfg.providers = providers(ctx, &merged, &cfg.proxy);
     cfg.model = model_ref(ctx, merged.get("model"), "model");
     cfg.small_model = model_ref(ctx, merged.get("small_model"), "small_model");
     cfg.delay = delay_list(ctx, merged.get("delay"), "delay");
@@ -233,7 +236,11 @@ fn compaction(ctx: &mut Ctx, v: Option<&Value>) -> CompactionConfig {
 // Providers
 // ---------------------------------------------------------------------------
 
-fn providers(ctx: &mut Ctx, merged: &Map<String, Value>) -> BTreeMap<String, ProviderConfig> {
+fn providers(
+    ctx: &mut Ctx,
+    merged: &Map<String, Value>,
+    global_proxy: &ProxyConfig,
+) -> BTreeMap<String, ProviderConfig> {
     let disabled = str_list(ctx, merged.get("disabled_providers"), "disabled_providers");
     let enabled = merged
         .get("enabled_providers")
@@ -251,7 +258,7 @@ fn providers(ctx: &mut Ctx, merged: &Map<String, Value>) -> BTreeMap<String, Pro
                 }
                 match p {
                     Value::Object(p) => {
-                        out.insert(id.clone(), provider(ctx, id, p));
+                        out.insert(id.clone(), provider(ctx, id, p, global_proxy));
                     }
                     _ => ctx.warn(format!("provider.{id}: expected an object")),
                 }
@@ -265,12 +272,17 @@ fn providers(ctx: &mut Ctx, merged: &Map<String, Value>) -> BTreeMap<String, Pro
             continue;
         }
         let p = def.as_object().expect("catalog entries are objects");
-        out.insert(id.to_string(), provider(ctx, id, p));
+        out.insert(id.to_string(), provider(ctx, id, p, global_proxy));
     }
     out
 }
 
-fn provider(ctx: &mut Ctx, id: &str, p: &Map<String, Value>) -> ProviderConfig {
+fn provider(
+    ctx: &mut Ctx,
+    id: &str,
+    p: &Map<String, Value>,
+    global_proxy: &ProxyConfig,
+) -> ProviderConfig {
     let defaults = builtin::provider_defaults(id);
     let npm = get_str(p, "npm").or_else(|| defaults.map(|d| d.npm.to_string()));
     let mut base_url = None;
@@ -315,9 +327,14 @@ fn provider(ctx: &mut Ctx, id: &str, p: &Map<String, Value>) -> ProviderConfig {
     if let Some(h) = options.remove("headers") {
         headers = str_map(ctx, Some(&h), &format!("provider.{id}.options.headers"));
     }
-    let mut proxy = ProxyConfig::System;
+    let mut proxy = global_proxy.clone();
     if let Some(v) = options.remove("proxy") {
-        proxy = parse_proxy(ctx, id, &v);
+        proxy = parse_proxy(
+            ctx,
+            &format!("provider.{id}.options.proxy"),
+            &v,
+            Some(global_proxy),
+        );
     }
     if base_url.is_none() {
         base_url = defaults.map(|d| d.base_url.to_string());
@@ -342,13 +359,19 @@ fn provider(ctx: &mut Ctx, id: &str, p: &Map<String, Value>) -> ProviderConfig {
     }
 }
 
-fn parse_proxy(ctx: &mut Ctx, id: &str, v: &Value) -> ProxyConfig {
+fn parse_proxy(ctx: &mut Ctx, what: &str, v: &Value, inherit: Option<&ProxyConfig>) -> ProxyConfig {
     match v {
-        Value::Null => ProxyConfig::System,
+        Value::Null => inherit.cloned().unwrap_or(ProxyConfig::System),
         Value::Bool(false) => ProxyConfig::Direct,
         Value::String(s) => {
             let trimmed = s.trim();
-            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("system") {
+            if trimmed.is_empty() {
+                inherit.cloned().unwrap_or(ProxyConfig::System)
+            } else if let Some(base) = inherit
+                && trimmed.eq_ignore_ascii_case("inherit")
+            {
+                base.clone()
+            } else if trimmed.eq_ignore_ascii_case("system") {
                 ProxyConfig::System
             } else if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("direct")
             {
@@ -357,17 +380,20 @@ fn parse_proxy(ctx: &mut Ctx, id: &str, v: &Value) -> ProxyConfig {
                 match validate_proxy_url(trimmed) {
                     Ok(()) => ProxyConfig::Custom(trimmed.to_string()),
                     Err(err) => {
-                        ctx.warn(format!("provider.{id}.options.proxy: {err}"));
+                        ctx.warn(format!("{what}: {err}"));
                         ProxyConfig::Invalid(err)
                     }
                 }
             }
         }
         _ => {
-            let err =
+            let err = if inherit.is_some() {
+                "expected a proxy URL string, \"inherit\", \"system\", \"none\", \"direct\", false, or null"
+            } else {
                 "expected a proxy URL string, \"system\", \"none\", \"direct\", false, or null"
-                    .to_string();
-            ctx.warn(format!("provider.{id}.options.proxy: {err}"));
+            }
+            .to_string();
+            ctx.warn(format!("{what}: {err}"));
             ProxyConfig::Invalid(err)
         }
     }

@@ -3,13 +3,15 @@
 
 use anyhow::{Result, anyhow, bail};
 use encoding_rs::Encoding;
+use ref_config::ProxyConfig;
 use regex::Regex;
 use reqwest::header::{
     ACCEPT, ACCEPT_LANGUAGE, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, USER_AGENT,
 };
 use reqwest::{Client, StatusCode, Url};
+use std::collections::VecDeque;
 use std::net::IpAddr;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -23,6 +25,8 @@ const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MIN_REMAINING: Duration = Duration::from_millis(1);
 /// Bytes of a page searched for a charset declaration.
 const CHARSET_SNIFF_BYTES: usize = 4096;
+
+const MAX_CUSTOM_CLIENTS: usize = 16;
 
 pub struct Fetched {
     /// After redirects.
@@ -100,11 +104,15 @@ pub fn accept_language_for(loc: &str) -> String {
     }
 }
 
-fn build(direct: bool) -> Result<Client, String> {
-    let mut b = Client::builder()
+fn base_builder() -> reqwest::ClientBuilder {
+    Client::builder()
         .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
         .connect_timeout(CONNECT_TIMEOUT)
-        .pool_idle_timeout(POOL_IDLE_TIMEOUT);
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+}
+
+fn build(direct: bool) -> Result<Client, String> {
+    let mut b = base_builder();
     if direct {
         b = b.no_proxy();
     }
@@ -126,6 +134,95 @@ fn client(direct: bool) -> Result<&'static Client> {
         })
     };
     c.as_ref().map_err(|e| anyhow!("{e}"))
+}
+
+fn validate_proxy_url(raw: &str) -> Result<Url> {
+    let url = Url::parse(raw).map_err(|e| anyhow!("invalid proxy URL: {e}"))?;
+    if !matches!(
+        url.scheme(),
+        "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
+    ) {
+        bail!("unsupported proxy scheme {:?}", url.scheme());
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        bail!("proxy URL must include a non-empty host");
+    }
+    Ok(url)
+}
+
+fn redact_proxy_url(url: &Url) -> String {
+    if url.username().is_empty() && url.password().is_none() {
+        return url.to_string();
+    }
+    let mut redacted = url.clone();
+    if !url.username().is_empty() {
+        let _ = redacted.set_username("***");
+    }
+    if url.password().is_some() {
+        let _ = redacted.set_password(Some("***"));
+    }
+    redacted.to_string()
+}
+
+fn custom_client(raw: &str) -> Result<Client> {
+    static CUSTOM_CLIENTS: LazyLock<Mutex<VecDeque<(String, Client)>>> =
+        LazyLock::new(|| Mutex::new(VecDeque::new()));
+
+    let url = validate_proxy_url(raw)?;
+    let key = url.as_str().to_string();
+
+    {
+        let mut cache = CUSTOM_CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = cache.iter().position(|(k, _)| k == &key) {
+            let entry = cache
+                .remove(pos)
+                .expect("position from iter().position() is in bounds");
+            let c = entry.1.clone();
+            cache.push_back(entry);
+            return Ok(c);
+        }
+    }
+
+    let redacted = redact_proxy_url(&url);
+    let req_proxy = reqwest::Proxy::all(url)
+        .map_err(|e| anyhow!("invalid proxy {redacted}: {}", e.without_url()))?;
+    let c = base_builder()
+        .no_proxy()
+        .proxy(req_proxy)
+        .build()
+        .map_err(|e| {
+            anyhow!(
+                "failed to build HTTP client for proxy {redacted}: {}",
+                e.without_url()
+            )
+        })?;
+
+    let mut cache = CUSTOM_CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = cache.iter().position(|(k, _)| k == &key) {
+        let entry = cache
+            .remove(pos)
+            .expect("position from iter().position() is in bounds");
+        let existing = entry.1.clone();
+        cache.push_back(entry);
+        return Ok(existing);
+    }
+    if cache.len() >= MAX_CUSTOM_CLIENTS {
+        cache.pop_front();
+    }
+    cache.push_back((key, c.clone()));
+    Ok(c)
+}
+
+fn client_for(url: &Url, proxy: &ProxyConfig) -> Result<Client> {
+    match proxy {
+        ProxyConfig::System => {
+            let direct = url.host_str().is_some_and(bypass_proxy);
+            Ok(client(direct)?.clone())
+        }
+        ProxyConfig::Direct => Ok(client(true)?.clone()),
+        ProxyConfig::Custom(raw) => custom_client(raw),
+        ProxyConfig::Invalid(reason) => bail!("invalid proxy configuration: {reason}"),
+    }
 }
 
 /// Local and private hosts are fetched without a proxy, as are hosts matching a wildcard
@@ -190,9 +287,9 @@ pub async fn get(
     extra: &HeaderMap,
     deadline: Instant,
     cancel: &CancellationToken,
+    proxy: &ProxyConfig,
 ) -> Result<Fetched> {
-    let direct = url.host_str().is_some_and(bypass_proxy);
-    let c = client(direct)?;
+    let c = client_for(url, proxy)?;
     let send = |ua: String| {
         let left = deadline
             .saturating_duration_since(Instant::now())

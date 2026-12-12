@@ -275,9 +275,14 @@ impl McpClient {
                 Transport::Local { command, env, cwd } => Conn::Stdio(Box::new(
                     StdioTransport::spawn(&cfg.name, command, env, cwd.as_deref(), shared.clone())?,
                 )),
-                Transport::Remote { url, headers } => Conn::Http(Box::new(HttpTransport::new(
+                Transport::Remote {
                     url,
                     headers,
+                    proxy,
+                } => Conn::Http(Box::new(HttpTransport::new(
+                    url,
+                    headers,
+                    proxy,
                     shared.clone(),
                     cfg.timeout,
                 )?)),

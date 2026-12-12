@@ -14,6 +14,15 @@ Column {
 	property var agentOpts: []
 	property var modelVariantOpts: []
 	property var smallModelVariantOpts: []
+	property string customProxyDraft: ""
+	property bool editingCustomProxy: false
+	readonly property string effectiveProxyMode: {
+		if (editor.revision < 0)
+			return "system"
+		if (editingCustomProxy)
+			return "custom"
+		return proxyModeFromValue(editor.valueAt(["proxy"]))
+	}
 
 	readonly property bool hasValidationError: compactionRecommendField.hasValidationError
 		|| compactionThresholdField.hasValidationError
@@ -52,6 +61,34 @@ Column {
 	function resetPath(path) {
 		section.forceActiveFocus()
 		editor.removeAt(path)
+	}
+
+	function proxyModeFromValue(v) {
+		if (v === undefined || v === null)
+			return "system"
+		if (v === false)
+			return "none"
+		if (typeof v === "string") {
+			const trimmed = v.trim()
+			const lower = trimmed.toLowerCase()
+			if (trimmed === "" || lower === "system")
+				return "system"
+			if (lower === "none" || lower === "direct")
+				return "none"
+			return "custom"
+		}
+		return "system"
+	}
+
+	function isSupportedProxyUrl(trimmed) {
+		return /^(?:https?|socks5h?|socks4a?):\/\//i.test(trimmed) || /\{env:\s*[^}\s]+\s*\}/.test(trimmed)
+	}
+
+	function proxyUrlError(raw) {
+		const trimmed = String(raw ?? "").trim()
+		if (trimmed === "" || isSupportedProxyUrl(trimmed))
+			return ""
+		return qsTr("Unsupported proxy URL. Use http://, https://, socks5://, socks5h://, socks4://, socks4a://, or {env:VAR}.")
 	}
 
 	function splitModelRef(raw) {
@@ -197,6 +234,21 @@ Column {
 		retryMaxDelayField.value = numAt(["retry", "max_delay"])
 		enabledProvidersEditor.values = listAt(["enabled_providers"])
 		disabledProvidersEditor.values = listAt(["disabled_providers"])
+		const proxyVal = editor.valueAt(["proxy"])
+		const proxyMode = proxyModeFromValue(proxyVal)
+		if (proxyMode === "custom") {
+			const proxyStr = typeof proxyVal === "string" ? proxyVal : ""
+			editingCustomProxy = false
+			customProxyDraft = proxyStr
+			generalProxyUrlField.text = proxyStr
+			generalProxyModeSelect.value = "custom"
+		} else if (editingCustomProxy) {
+			generalProxyModeSelect.value = "custom"
+		} else {
+			customProxyDraft = ""
+			generalProxyUrlField.text = ""
+			generalProxyModeSelect.value = proxyMode
+		}
 	}
 
 	function commitPending() {
@@ -204,6 +256,17 @@ Column {
 		if (nameField.text !== trimmedName) {
 			nameField.text = trimmedName
 			mutate(() => editor.setStringAt(["$name"], trimmedName))
+		}
+		const trimmedProxy = generalProxyUrlField.text.trim()
+		if (generalProxyUrlField.text !== trimmedProxy) {
+			generalProxyUrlField.text = trimmedProxy
+			customProxyDraft = trimmedProxy
+			mutate(() => {
+				if (trimmedProxy === "")
+					editor.removeAt(["proxy"])
+				else
+					editor.setValueAt(["proxy"], trimmedProxy)
+			})
 		}
 		const okEnabled = enabledProvidersEditor.commitPending()
 		const okDisabled = disabledProvidersEditor.commitPending()
@@ -214,6 +277,9 @@ Column {
 		compactionRecommendField.resetState()
 		compactionThresholdField.resetState()
 		retryMaxDelayField.resetState()
+		editingCustomProxy = false
+		customProxyDraft = ""
+		generalProxyUrlField.text = ""
 		enabledProvidersEditor.resetState()
 		disabledProvidersEditor.resetState()
 		syncControls()
@@ -600,6 +666,96 @@ Column {
 			accessibleName: qsTr("Expand tool details by default")
 			checked: section.editor.revision >= 0 && section.editor.boolAt(["tui", "details"], false)
 			onToggled: val => section.mutate(() => section.editor.setValueAt(["tui", "details"], val))
+		}
+	}
+
+	Text {
+		textFormat: Text.PlainText
+		width: parent.width
+		topPadding: 14
+		bottomPadding: 4
+		text: qsTr("Network")
+		color: Theme.text
+		font { pixelSize: Theme.fontSize; bold: true }
+	}
+
+	FormRow {
+		objectName: "generalProxyRow"
+		label: qsTr("Global proxy")
+		badge: "proxy"
+		description: qsTr("Default proxy for providers (unless overridden), webfetch, remote MCP servers (excluding localhost), and updates.")
+		showDivider: true
+		showReset: section.editor.revision >= 0 && section.editor.contains(["proxy"])
+		onResetClicked: {
+			section.forceActiveFocus()
+			section.editingCustomProxy = false
+			section.customProxyDraft = ""
+			generalProxyUrlField.text = ""
+			generalProxyModeSelect.value = "system"
+			section.mutate(() => section.editor.removeAt(["proxy"]))
+		}
+
+		SelectField {
+			id: generalProxyModeSelect
+			objectName: "generalProxyModeSelect"
+			width: parent.width
+			options: [
+				{ value: "system", label: qsTr("Follow system settings (default)") },
+				{ value: "none", label: qsTr("No proxy (direct)") },
+				{ value: "custom", label: qsTr("Custom proxy") }
+			]
+			onActivated: val => section.mutate(() => {
+				if (val === "system") {
+					section.editingCustomProxy = false
+					section.editor.removeAt(["proxy"])
+				} else if (val === "none") {
+					section.editingCustomProxy = false
+					section.editor.setValueAt(["proxy"], "none")
+				} else if (val === "custom") {
+					section.editingCustomProxy = true
+					const draft = section.customProxyDraft.trim()
+					if (draft !== "")
+						section.editor.setValueAt(["proxy"], draft)
+				}
+			})
+		}
+	}
+
+	FormRow {
+		visible: section.effectiveProxyMode === "custom"
+		label: qsTr("Proxy URL")
+		description: qsTr("Supports http://, https://, socks5://, socks5h://, socks4://, socks4a://, and {env:VAR}. Use socks5h:// or socks4a:// to proxy DNS queries.")
+		showDivider: true
+
+		DialogField {
+			id: generalProxyUrlField
+			objectName: "generalProxyUrlField"
+			width: parent.width
+			placeholderText: qsTr("http://127.0.0.1:7890 or socks5h://127.0.0.1:1080")
+			errorText: section.effectiveProxyMode === "custom" ? section.proxyUrlError(text) : ""
+			onEdited: {
+				section.editingCustomProxy = true
+				section.customProxyDraft = text
+				const trimmed = text.trim()
+				section.mutate(() => {
+					if (trimmed === "")
+						section.editor.removeAt(["proxy"])
+					else
+						section.editor.setValueAt(["proxy"], trimmed)
+				})
+			}
+			onEditingFinished: {
+				const trimmed = text.trim()
+				if (text !== trimmed)
+					text = trimmed
+				section.customProxyDraft = trimmed
+				section.mutate(() => {
+					if (trimmed === "")
+						section.editor.removeAt(["proxy"])
+					else
+						section.editor.setValueAt(["proxy"], trimmed)
+				})
+			}
 		}
 	}
 

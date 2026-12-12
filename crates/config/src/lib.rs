@@ -58,6 +58,8 @@ pub use permission::{Action, PermissionRules};
 /// Fully resolved configuration (for one working directory).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
+    /// Top-level outbound proxy (`proxy` key; default `system`). Inherited by providers (when unset), webfetch, remote MCP, and updater.
+    pub proxy: ProxyConfig,
     pub providers: BTreeMap<String, ProviderConfig>,
     /// Agents by name (built-ins merged with user definitions; disabled ones removed).
     pub agents: BTreeMap<String, AgentConfig>,
@@ -105,6 +107,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            proxy: ProxyConfig::System,
             providers: BTreeMap::new(),
             agents: BTreeMap::new(),
             default_agent: String::new(),

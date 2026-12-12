@@ -3203,6 +3203,7 @@ version = "0.2.7"
 dependencies = [
  "anyhow",
  "futures-util",
+ "ref-config",
  "ref-proto",
  "ref-sys",
  "reqwest",
@@ -3282,6 +3283,7 @@ dependencies = [
  "ignore",
  "image",
  "quick-xml 0.42.0",
+ "ref-config",
  "ref-proto",
  "ref-sys",
  "regex",

@@ -45,7 +45,7 @@ Extensions:
   - Remote: `{"type": "remote", "url": "https://...", "headers": {"Authorization": "Bearer {env:TOKEN}"}}`.
   - Tools are exposed as `<server>_<tool>` (usable as globs in `permission` and `delay`).
 - Custom agents & commands: Markdown with optional `---` frontmatter + body under `~/.config/ref/{agents,commands}/**/*.md` or `<project>/.ref/{agents,commands}/**/*.md`, or inline under `agent` / `command` in `ref.json`.
-- Providers, permissions & delays: `provider.<id>` supports `options.baseURL`, `options.apiKey`, `options.proxy` (`system`, `none`, or `http(s)/socks4(a)/socks5(h)://...`), `models`, and `variants`; `permission` maps tool globs to `allow`/`ask`/`deny`; `delay` maps tool globs to seconds.
+- Providers, proxies, permissions & delays: top-level `proxy` (`system`, `none`/`direct`, `false`, or `http(s)/socks4(a)/socks5(h)://...`) sets the default outbound proxy inherited by providers, `webfetch`, and remote MCP; `provider.<id>` supports `options.baseURL`, `options.apiKey`, `options.proxy` (overrides top-level `proxy`; `inherit`/`null` inherits), `models`, and `variants`; `permission` maps tool globs to `allow`/`ask`/`deny`; `delay` maps tool globs to seconds.
 
 Call `reload_config` after editing `ref.json`, and `mcp_status` to check MCP server status and tools."#;
 

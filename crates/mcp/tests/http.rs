@@ -1,6 +1,7 @@
 //! Integration tests for the Streamable HTTP and legacy HTTP+SSE transports
 //! against a minimal in-process HTTP/1.1 server.
 
+use ref_config::ProxyConfig;
 use ref_mcp::{McpClient, ServerConfig, Transport};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -348,6 +349,7 @@ fn remote(url: &str) -> ServerConfig {
         transport: Transport::Remote {
             url: url.into(),
             headers: BTreeMap::from([("Authorization".to_string(), "Bearer secret".to_string())]),
+            proxy: ProxyConfig::System,
         },
         timeout: STEP_TIMEOUT,
     }
@@ -460,6 +462,7 @@ async fn streamable_auth_error() {
     cfg.transport = Transport::Remote {
         url,
         headers: BTreeMap::new(),
+        proxy: ProxyConfig::System,
     };
     let err = McpClient::connect(&cfg).await.err().unwrap();
     assert!(format!("{err:#}").contains("401"), "{err:#}");
@@ -554,6 +557,7 @@ async fn legacy_sse_fallback() {
     cfg.transport = Transport::Remote {
         url: format!("http://{addr}/sse"),
         headers: BTreeMap::new(),
+        proxy: ProxyConfig::System,
     };
     let c = McpClient::connect(&cfg).await.unwrap();
     assert_eq!(c.instructions(), None);
@@ -581,4 +585,160 @@ async fn legacy_sse_fallback() {
         ]
     );
     c.close().await;
+}
+
+#[tokio::test]
+async fn loopback_remote_mcp_stays_direct_regardless_of_proxy() {
+    let (url, _srv) = start_streamable(false).await;
+    for proxy in [
+        ProxyConfig::Custom("http://127.0.0.1:1".into()),
+        ProxyConfig::Invalid("bad".into()),
+    ] {
+        let cfg = ServerConfig {
+            name: "http-loopback".into(),
+            transport: Transport::Remote {
+                url: url.clone(),
+                headers: BTreeMap::from([(
+                    "Authorization".to_string(),
+                    "Bearer secret".to_string(),
+                )]),
+                proxy,
+            },
+            timeout: STEP_TIMEOUT,
+        };
+        let c = McpClient::connect(&cfg).await.unwrap();
+        let tools = c.list_tools().await.unwrap();
+        assert_eq!(tools.len(), 2);
+        c.close().await;
+    }
+}
+
+#[tokio::test]
+async fn non_loopback_remote_mcp_fails_closed_on_invalid_proxy() {
+    let cfg = ServerConfig {
+        name: "http-invalid".into(),
+        transport: Transport::Remote {
+            url: "http://mcp-proxy-test.invalid/mcp".into(),
+            headers: BTreeMap::new(),
+            proxy: ProxyConfig::Invalid("bad proxy value".into()),
+        },
+        timeout: STEP_TIMEOUT,
+    };
+    let err = McpClient::connect(&cfg).await.err().unwrap();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("invalid proxy configuration: bad proxy value"),
+        "{msg}"
+    );
+
+    let cfg = ServerConfig {
+        name: "http-bad-custom".into(),
+        transport: Transport::Remote {
+            url: "http://mcp-proxy-test.invalid/mcp".into(),
+            headers: BTreeMap::new(),
+            proxy: ProxyConfig::Custom("ftp://alice:s3cr3t@127.0.0.1:21".into()),
+        },
+        timeout: STEP_TIMEOUT,
+    };
+    let err = McpClient::connect(&cfg).await.err().unwrap();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("unsupported proxy scheme"), "{msg}");
+    assert!(
+        !msg.contains("s3cr3t"),
+        "must not leak proxy password: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn non_loopback_remote_mcp_routes_through_custom_http_proxy() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let seen = seen_srv.clone();
+            tokio::spawn(async move {
+                let Some(req) = read_req(&mut s).await else {
+                    return;
+                };
+                seen.lock()
+                    .unwrap()
+                    .push((req.method.clone(), req.path.clone()));
+                if req.method == "GET" {
+                    respond(&mut s, "405 Method Not Allowed", &[], "", "").await;
+                    return;
+                }
+                if req.method == "DELETE" {
+                    respond(&mut s, "200 OK", &[], "", "").await;
+                    return;
+                }
+                assert_eq!(req.method, "POST");
+                assert_eq!(req.path, "http://mcp-proxy-test.invalid/mcp");
+                let msg: Value = serde_json::from_slice(&req.body).unwrap();
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                match method {
+                    "initialize" => {
+                        let body = ok(
+                            &id,
+                            json!({
+                                "protocolVersion": "2025-06-18",
+                                "capabilities": {"tools": {}},
+                                "serverInfo": {"name": "proxied", "version": "1"}
+                            }),
+                        );
+                        respond(
+                            &mut s,
+                            "200 OK",
+                            &[("Mcp-Session-Id", "proxy-sess-1".to_string())],
+                            "application/json",
+                            &body.to_string(),
+                        )
+                        .await;
+                    }
+                    "notifications/initialized" => {
+                        respond(&mut s, "202 Accepted", &[], "", "").await;
+                    }
+                    "tools/list" => {
+                        let body = ok(
+                            &id,
+                            json!({"tools": [{"name": "ping", "description": "P"}]}),
+                        );
+                        respond(&mut s, "200 OK", &[], "application/json", &body.to_string()).await;
+                    }
+                    "tools/call" => {
+                        let body = ok(&id, text("pong via proxy"));
+                        respond(&mut s, "200 OK", &[], "application/json", &body.to_string()).await;
+                    }
+                    other => panic!("unexpected method {other}"),
+                }
+            });
+        }
+    });
+
+    let cfg = ServerConfig {
+        name: "http-proxied".into(),
+        transport: Transport::Remote {
+            url: "http://mcp-proxy-test.invalid/mcp".into(),
+            headers: BTreeMap::new(),
+            proxy: ProxyConfig::Custom(format!("http://{proxy_addr}")),
+        },
+        timeout: STEP_TIMEOUT,
+    };
+    let c = McpClient::connect(&cfg).await.unwrap();
+    let tools = c.list_tools().await.unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "ping");
+    let tok = CancellationToken::new();
+    let res = c.call_tool("ping", json!({}), &tok).await.unwrap();
+    assert_eq!(res.text, "pong via proxy");
+    c.close().await;
+
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen.iter()
+            .any(|(m, p)| m == "POST" && p == "http://mcp-proxy-test.invalid/mcp"),
+        "expected proxy to receive POST to target URL, got {seen:?}"
+    );
 }

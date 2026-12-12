@@ -508,6 +508,7 @@ pub mod test_support {
             cancel: CancellationToken::new(),
             on_output: None,
             resize_images: true,
+            proxy: ref_config::ProxyConfig::System,
         }
     }
 }

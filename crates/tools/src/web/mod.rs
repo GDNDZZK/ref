@@ -187,7 +187,15 @@ pub async fn run(input: Value, ctx: &ToolCtx) -> Result<ToolOutput> {
         Format::Text => "text/plain;q=1.0, text/markdown;q=0.9, text/html;q=0.8, */*;q=0.1",
         Format::Html => "text/html;q=1.0, application/xhtml+xml;q=0.9, text/plain;q=0.8, */*;q=0.1",
     };
-    let f = fetch::get(&target, accept, &HeaderMap::new(), deadline, &ctx.cancel).await?;
+    let f = fetch::get(
+        &target,
+        accept,
+        &HeaderMap::new(),
+        deadline,
+        &ctx.cancel,
+        &ctx.proxy,
+    )
+    .await?;
     let mut out = Out {
         requested: target,
         url: f.url.clone(),
@@ -319,6 +327,7 @@ async fn convert_html(
             &HeaderMap::new(),
             deadline,
             &ctx.cancel,
+            &ctx.proxy,
         )
         .await
         && m.status.is_success()
@@ -511,6 +520,7 @@ async fn github_issue(
                 &h,
                 deadline,
                 &ctx.cancel,
+                &ctx.proxy,
             )
             .await?;
             if !f.status.is_success() {

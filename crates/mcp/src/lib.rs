@@ -32,6 +32,7 @@ pub enum Transport {
     Remote {
         url: String,
         headers: BTreeMap<String, String>,
+        proxy: ref_config::ProxyConfig,
     },
 }
 

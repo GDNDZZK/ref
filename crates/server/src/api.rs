@@ -1703,13 +1703,17 @@ async fn config_info(hub: &Arc<Hub>, cwd: &str) -> Result<ServerConfigInfo, Stri
 }
 
 async fn run_shell(hub: Arc<Hub>, s: Arc<Session>, command: String) {
-    let cwd = s.lock().info.cwd.clone();
+    let (cwd, proxy) = {
+        let st = s.lock();
+        (st.info.cwd.clone(), st.cfg.proxy.clone())
+    };
     let ctx = ref_tools::ToolCtx {
         cwd: cwd.into(),
         store: s.hashes.clone(),
         cancel: hub.shutdown.child_token(),
         on_output: None,
         resize_images: false,
+        proxy,
     };
     let out = ref_tools::execute(
         crate::toolset::BASH,

@@ -5,6 +5,7 @@ use crate::client::{
     METHOD_INITIALIZE, NOTIFY_INITIALIZED, Shared, contains_response, notification, rpc_error,
 };
 use anyhow::{Context, Result, anyhow, bail};
+use ref_config::ProxyConfig;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{StatusCode, Url};
 use serde_json::{Value, json};
@@ -198,6 +199,34 @@ fn is_loopback(url: &Url) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+fn validate_proxy_url(raw: &str) -> Result<Url> {
+    let url = Url::parse(raw).map_err(|e| anyhow!("invalid proxy URL: {e}"))?;
+    if !matches!(
+        url.scheme(),
+        "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
+    ) {
+        bail!("unsupported proxy scheme {:?}", url.scheme());
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        bail!("proxy URL must include a non-empty host");
+    }
+    Ok(url)
+}
+
+fn redact_proxy_url(url: &Url) -> String {
+    if url.username().is_empty() && url.password().is_none() {
+        return url.to_string();
+    }
+    let mut redacted = url.clone();
+    if !url.username().is_empty() {
+        let _ = redacted.set_username("***");
+    }
+    if url.password().is_some() {
+        let _ = redacted.set_password(Some("***"));
+    }
+    redacted.to_string()
+}
+
 fn content_type(resp: &reqwest::Response) -> String {
     resp.headers()
         .get(CONTENT_TYPE)
@@ -234,6 +263,7 @@ impl HttpTransport {
     pub(crate) fn new(
         url: &str,
         headers: &BTreeMap<String, String>,
+        proxy: &ProxyConfig,
         shared: Arc<Shared>,
         timeout: Duration,
     ) -> Result<Self> {
@@ -251,8 +281,27 @@ impl HttpTransport {
             .user_agent(format!("ref/{}", crate::APP_VERSION));
         if is_loopback(&url) {
             builder = builder.no_proxy();
+        } else {
+            match proxy {
+                ProxyConfig::System => {}
+                ProxyConfig::Direct => {
+                    builder = builder.no_proxy();
+                }
+                ProxyConfig::Custom(raw) => {
+                    let proxy_url = validate_proxy_url(raw)?;
+                    let redacted = redact_proxy_url(&proxy_url);
+                    let req_proxy = reqwest::Proxy::all(proxy_url)
+                        .map_err(|e| anyhow!("invalid proxy {redacted}: {}", e.without_url()))?;
+                    builder = builder.no_proxy().proxy(req_proxy);
+                }
+                ProxyConfig::Invalid(reason) => {
+                    bail!("invalid proxy configuration: {reason}");
+                }
+            }
         }
-        let client = builder.build().context("building HTTP client")?;
+        let client = builder
+            .build()
+            .map_err(|e| anyhow!("building HTTP client: {}", e.without_url()))?;
         Ok(HttpTransport {
             client,
             url,

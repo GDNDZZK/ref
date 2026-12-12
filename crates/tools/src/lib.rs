@@ -50,6 +50,8 @@ pub struct ToolCtx {
     pub on_output: Option<OutputSink>,
     /// Downscale / recompress images for the model (`images.auto_resize`, see [`imgfit`]).
     pub resize_images: bool,
+    /// Outbound proxy configuration (used by `webfetch`).
+    pub proxy: ref_config::ProxyConfig,
 }
 
 #[derive(Debug, Clone, Default)]

@@ -245,9 +245,13 @@ pub(crate) async fn dispatch(
 ) -> ToolOutput {
     match kind {
         Kind::Builtin => {
-            let (cwd, resize_images) = {
+            let (cwd, resize_images, proxy) = {
                 let st = s.lock();
-                (st.info.cwd.clone(), st.cfg.images_auto_resize)
+                (
+                    st.info.cwd.clone(),
+                    st.cfg.images_auto_resize,
+                    st.cfg.proxy.clone(),
+                )
             };
             let ctx = ref_tools::ToolCtx {
                 cwd: cwd.into(),
@@ -255,6 +259,7 @@ pub(crate) async fn dispatch(
                 cancel,
                 on_output,
                 resize_images,
+                proxy,
             };
             ref_tools::execute(&name, input, &ctx).await
         }
@@ -292,9 +297,13 @@ pub(crate) async fn preview(
     input: &Value,
     cancel: &CancellationToken,
 ) -> Option<ref_proto::EditPreview> {
-    let (cwd, resize_images) = {
+    let (cwd, resize_images, proxy) = {
         let st = s.lock();
-        (st.info.cwd.clone(), st.cfg.images_auto_resize)
+        (
+            st.info.cwd.clone(),
+            st.cfg.images_auto_resize,
+            st.cfg.proxy.clone(),
+        )
     };
     let ctx = ref_tools::ToolCtx {
         cwd: cwd.into(),
@@ -302,6 +311,7 @@ pub(crate) async fn preview(
         cancel: cancel.clone(),
         on_output: None,
         resize_images,
+        proxy,
     };
     ref_tools::preview(name, input.clone(), &ctx).await
 }

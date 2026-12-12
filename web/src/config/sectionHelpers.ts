@@ -271,3 +271,37 @@ export function mergeExtraProviderOptions(
 
   return Object.keys(merged).length > 0 ? merged : undefined
 }
+
+export type GlobalProxyMode = 'system' | 'none' | 'custom'
+export type ProviderProxyMode = 'inherit' | 'system' | 'none' | 'custom'
+
+const SUPPORTED_PROXY_SCHEME_RE = /^(?:https?|socks5h?|socks4a?):\/\//i
+const ENV_PLACEHOLDER_RE = /\{env:\s*[^}\s]+\s*\}/
+
+export function isSupportedProxyUrl(value: string): boolean {
+  const trimmed = value.trim()
+  return SUPPORTED_PROXY_SCHEME_RE.test(trimmed) || ENV_PLACEHOLDER_RE.test(trimmed)
+}
+
+export function parseGlobalProxySetting(raw: unknown): { mode: GlobalProxyMode; url: string } {
+  if (raw === false) return { mode: 'none', url: '' }
+  if (typeof raw !== 'string') return { mode: 'system', url: '' }
+  const trimmed = raw.trim()
+  if (trimmed === '') return { mode: 'system', url: '' }
+  const lower = trimmed.toLowerCase()
+  if (lower === 'system') return { mode: 'system', url: '' }
+  if (lower === 'none' || lower === 'direct') return { mode: 'none', url: '' }
+  return { mode: 'custom', url: trimmed }
+}
+
+export function parseProviderProxySetting(raw: unknown): { mode: ProviderProxyMode; url: string } {
+  if (raw === false) return { mode: 'none', url: '' }
+  if (typeof raw !== 'string') return { mode: 'inherit', url: '' }
+  const trimmed = raw.trim()
+  if (trimmed === '') return { mode: 'inherit', url: '' }
+  const lower = trimmed.toLowerCase()
+  if (lower === 'inherit') return { mode: 'inherit', url: '' }
+  if (lower === 'system') return { mode: 'system', url: '' }
+  if (lower === 'none' || lower === 'direct') return { mode: 'none', url: '' }
+  return { mode: 'custom', url: trimmed }
+}

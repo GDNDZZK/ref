@@ -2980,8 +2980,13 @@ void TestMainWindow::switchClicksWithHitPaddingInsideConfigFlickableAndResetButt
 	auto* proxyUrlField = findByName(provSection, u"providerProxyUrl_p1"_s);
 	auto* extraOpts = findByName(provSection, u"extraProviderOptionsEditor_p1"_s);
 	QVERIFY(proxySelect && proxyUrlField && extraOpts);
-	QCOMPARE(proxySelect->property("value").toString(), u"system"_s);
+	QCOMPARE(proxySelect->property("value").toString(), u"inherit"_s);
 	QVERIFY(!proxyUrlField->isVisible());
+	QMetaObject::invokeMethod(proxySelect, "chooseOption", Q_ARG(QVariant, u"system"_s));
+	QCOMPARE(f.workspace->configEditor()->valueAt({u"provider"_s, u"p1"_s, u"options"_s, u"proxy"_s}).toString(), u"system"_s);
+	QVERIFY(!proxyUrlField->isVisible());
+	QMetaObject::invokeMethod(proxySelect, "chooseOption", Q_ARG(QVariant, u"inherit"_s));
+	QVERIFY(!f.workspace->configEditor()->contains({u"provider"_s, u"p1"_s, u"options"_s, u"proxy"_s}));
 	QMetaObject::invokeMethod(proxySelect, "chooseOption", Q_ARG(QVariant, u"none"_s));
 	QCOMPARE(f.workspace->configEditor()->valueAt({u"provider"_s, u"p1"_s, u"options"_s, u"proxy"_s}).toString(), u"none"_s);
 	QVERIFY(!proxyUrlField->isVisible());
@@ -2997,7 +3002,7 @@ void TestMainWindow::switchClicksWithHitPaddingInsideConfigFlickableAndResetButt
 	QTRY_VERIFY(proxyReset->isVisible());
 	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
 	                  proxyReset->mapToScene(QPointF(proxyReset->width() / 2.0, proxyReset->height() / 2.0)).toPoint());
-	QTRY_COMPARE(proxySelect->property("value").toString(), u"system"_s);
+	QTRY_COMPARE(proxySelect->property("value").toString(), u"inherit"_s);
 	QTRY_VERIFY(!proxyUrlField->isVisible());
 	QCOMPARE(proxyUrlField->property("text").toString(), QString());
 	QVERIFY(!f.workspace->configEditor()->contains({u"provider"_s, u"p1"_s, u"options"_s, u"proxy"_s}));
@@ -6694,6 +6699,43 @@ void TestMainWindow::configDialogGeneralDefaultModelVariantSelectsPersistsAndRes
 	QTRY_COMPARE(f.workspace->configEditor()->valueAt({u"model"_s}).toString(), u"anthropic/claude-sonnet-4"_s);
 	QCOMPARE(variantSelect->property("value").toString(), QString());
 	QTRY_VERIFY(!variantReset->isVisible());
+
+	// Global proxy defaults to "system", writes "none" or custom URL, validates URL, and resets cleanly.
+	QQuickItem* generalProxySelect = findItem(generalSection, [](QQuickItem* item) { return item->objectName() == u"generalProxyModeSelect"_s; });
+	QQuickItem* generalProxyUrlField = findItem(generalSection, [](QQuickItem* item) { return item->objectName() == u"generalProxyUrlField"_s; });
+	QQuickItem* generalProxyReset = findItem(generalSection, [](QQuickItem* item) { return item->objectName() == u"generalProxyRow_reset"_s; });
+	QVERIFY(generalProxySelect && generalProxyUrlField && generalProxyReset);
+	QCOMPARE(generalProxySelect->property("value").toString(), u"system"_s);
+	QVERIFY(!generalProxyUrlField->isVisible());
+	QVERIFY(!generalProxyReset->isVisible());
+
+	QMetaObject::invokeMethod(generalProxySelect, "chooseOption", Q_ARG(QVariant, u"none"_s));
+	QCOMPARE(f.workspace->configEditor()->valueAt({u"proxy"_s}).toString(), u"none"_s);
+	QVERIFY(!generalProxyUrlField->isVisible());
+	QTRY_VERIFY(generalProxyReset->isVisible());
+
+	QMetaObject::invokeMethod(generalProxySelect, "chooseOption", Q_ARG(QVariant, u"custom"_s));
+	QTRY_VERIFY(generalProxyUrlField->isVisible());
+	generalProxyUrlField->setProperty("text", u"127.0.0.1:7890"_s);
+	QMetaObject::invokeMethod(generalProxyUrlField, "edited");
+	QVERIFY(generalProxyUrlField->property("hasError").toBool());
+	generalProxyUrlField->setProperty("text", u"socks5h://127.0.0.1:1080"_s);
+	QMetaObject::invokeMethod(generalProxyUrlField, "edited");
+	QVERIFY(!generalProxyUrlField->property("hasError").toBool());
+	QCOMPARE(f.workspace->configEditor()->valueAt({u"proxy"_s}).toString(), u"socks5h://127.0.0.1:1080"_s);
+
+	QCoreApplication::processEvents();
+	const QPointF proxyResetInContent = generalProxyReset->mapToItem(contentItem, QPointF(0.0, 0.0));
+	const qreal proxyMaxY = std::max(0.0, scroller->property("contentHeight").toReal() - viewH);
+	scroller->setProperty("contentY", std::clamp(proxyResetInContent.y() - viewH / 2.0 + generalProxyReset->height() / 2.0, 0.0, proxyMaxY));
+	QCoreApplication::processEvents();
+	const QPoint proxyResetPt = generalProxyReset->mapToScene(QPointF(generalProxyReset->width() / 2.0, generalProxyReset->height() / 2.0)).toPoint();
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, proxyResetPt);
+	QTRY_COMPARE(generalProxySelect->property("value").toString(), u"system"_s);
+	QTRY_VERIFY(!generalProxyUrlField->isVisible());
+	QCOMPARE(generalProxyUrlField->property("text").toString(), QString());
+	QVERIFY(!f.workspace->configEditor()->contains({u"proxy"_s}));
+	QTRY_VERIFY(!generalProxyReset->isVisible());
 	QVERIFY2(warningSpy.isEmpty(), "Default model variant selection or reset emitted QML warnings");
 }
 

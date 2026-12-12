@@ -105,6 +105,7 @@ Markdown 智能体和命令从上述全局目录以及各级 `.opencode/` 和 `.
 | `model` | `"provider/model"` 或 `"provider/model#variant"` | 第一个已配置的模型 | 未设置模型的智能体使用的默认模型（及可选默认变体；桌面 GUI 与 Web 界面配置面板均提供联动的 `model#variant` 选择器）。 |
 | `small_model` | `"provider/model"` 或 `"provider/model#variant"` | 会话模型（不继承其推理变体） | 仅用于自动生成会话标题（桌面 GUI 与 Web 界面配置面板均提供联动变体选择器）。标题须通过专用 `set_title` 工具调用提交，纯文本回复会被忽略。 |
 | `default_agent` | string | `"build"` | 新会话使用的智能体。 |
+| `proxy` | string、`false` 或 `null` | `"system"` | **ref** 全局出站代理，由未单独配置的提供商、`webfetch` 和远程 MCP 服务器（本地回环 MCP 始终直连）继承。支持 `"system"`、`"none"` / `"direct"` / `false`，或 `http(s)` / `socks4(a)` / `socks5(h)` 代理地址。 |
 | `provider` | object | 根据环境变量添加的内置提供商 | [提供商与模型](#提供商与模型)。 |
 | `enabled_providers` | string[] | 全部 | 只加载这些提供商 id。 |
 | `disabled_providers` | string[] | 无 | 跳过这些提供商 id。 |
@@ -167,7 +168,7 @@ ref 支持三种 API。除非设置了 `api`，否则根据 `npm` 选择：
 | `options.headers` | 每个请求附加的 HTTP 头。 |
 | `options.setCacheKey` | 发送按会话区分的提示词缓存键。默认：Responses API 和 `api.openai.com` 开启。 |
 | `options.chunkTimeout` | 等待下一个流式数据块的毫秒数，超时后重试请求。默认 `300000`。 |
-| `options.proxy` | **ref** 按提供商配置的代理策略。默认：跟随系统代理设置（未设置、`null`、`""` 或 `"system"` 时，同时读取 OS 系统代理与 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`）。设为 `"none"`、`"direct"` 或 `false` 时禁用代理并直连，忽略系统代理与环境变量。也可填写自定义代理 URL，支持 `http://`、`https://`、`socks5://`、`socks5h://`、`socks4://` 和 `socks4a://`（支持可选 `user:pass@` 认证与 `{env:VAR}` 展开）。使用 `socks5h://` 或 `socks4a://` 时通过代理端解析 DNS，`socks5://` / `socks4://` 在本地解析 DNS；代理设置对 `localhost`、`127.0.0.1` 和 `::1` 同样生效，不做特殊绕过。 |
+| `options.proxy` | **ref** 按提供商覆盖的代理策略。默认：继承顶层 `proxy`（未设置、`null`、`""` 或 `"inherit"` 时生效）。设为 `"system"` 时显式跟随 OS 系统代理与 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`；设为 `"none"`、`"direct"` 或 `false` 时禁用代理并直连；也可填写自定义代理 URL，支持 `http://`、`https://`、`socks5://`、`socks5h://`、`socks4://` 和 `socks4a://`（支持可选 `user:pass@` 认证与 `{env:VAR}` 展开）。使用 `socks5h://` 或 `socks4a://` 时通过代理端解析 DNS，`socks5://` / `socks4://` 在本地解析 DNS；代理设置对 `localhost`、`127.0.0.1` 和 `::1` 同样生效，不做特殊绕过。 |
 | `whitelist` / `blacklist` | 按键过滤 `models`。 |
 
 ### 模型字段

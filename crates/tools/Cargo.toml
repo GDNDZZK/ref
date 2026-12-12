@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 ref-proto.workspace = true
+ref-config.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 serde_json.workspace = true
@@ -19,7 +20,7 @@ ref-sys.workspace = true
 dirs.workspace = true
 tracing.workspace = true
 # webfetch
-reqwest = { workspace = true, features = ["gzip", "brotli", "deflate", "zstd", "socks"] }
+reqwest = { workspace = true, features = ["gzip", "brotli", "deflate", "zstd", "socks", "system-proxy"] }
 dom_query.workspace = true
 dom_smoothie.workspace = true
 encoding_rs.workspace = true

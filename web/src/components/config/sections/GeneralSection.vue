@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // General configuration section: `$name`, `model`, `small_model`, `default_agent`, `compaction.*`,
 // `retry.*`, `images.auto_resize`, `tui.{sidebar,thinking,details}`, and provider filters.
-import { computed } from 'vue'
+import { computed, ref, toRaw, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   getAt,
@@ -16,9 +16,13 @@ import {
   configuredAgentOptions,
   configuredModelOptions,
   configuredVariantOptions,
+  isSupportedProxyUrl,
   normalizeProseInput,
   normalizeTrimmedString,
+  parseGlobalProxySetting,
+  type GlobalProxyMode,
 } from '../../../config/sectionHelpers.ts'
+import { useConfigSubEditorReset } from '../../../config/subEditorState.ts'
 import type { AgentInfo, ModelInfo } from '../../../proto/generated'
 import Segmented from '../../Segmented.vue'
 import ToggleSwitch from '../../ToggleSwitch.vue'
@@ -106,8 +110,101 @@ const triOptions = computed(() => [
   { value: 'off' as const, label: t('config.editor.triOff') },
 ])
 
+const customProxyMode = ref(false)
+const customProxyDraft = ref<string | undefined>(undefined)
+let lastEmittedDoc: JsonObject | undefined
+const { hasHost, resetVersion } = useConfigSubEditorReset()
+
+function clearCustomProxyState(): void {
+  customProxyMode.value = false
+  customProxyDraft.value = undefined
+}
+
+watch(
+  () => props.doc,
+  (nextDoc) => {
+    if (toRaw(nextDoc) === toRaw(lastEmittedDoc)) return
+    if (!hasHost) {
+      clearCustomProxyState()
+    }
+  },
+)
+
+if (resetVersion) {
+  watch(resetVersion, () => {
+    clearCustomProxyState()
+  })
+}
+
+const proxyModeOptions = computed(() => [
+  { value: 'system', label: t('config.editor.general.proxySystem') },
+  { value: 'none', label: t('config.editor.general.proxyNone') },
+  { value: 'custom', label: t('config.editor.general.proxyCustom') },
+])
+
+const parsedProxy = computed(() => parseGlobalProxySetting(getAt(props.doc, ['proxy'])))
+
+const proxyMode = computed<GlobalProxyMode>(() => (customProxyMode.value ? 'custom' : parsedProxy.value.mode))
+
+const proxyUrl = computed(() => {
+  if (customProxyDraft.value !== undefined) return customProxyDraft.value
+  return parsedProxy.value.mode === 'custom' ? parsedProxy.value.url : ''
+})
+
+const proxyUrlError = computed(() => {
+  if (proxyMode.value !== 'custom') return undefined
+  const trimmed = proxyUrl.value.trim()
+  if (trimmed === '' || isSupportedProxyUrl(trimmed)) return undefined
+  return t('config.editor.general.proxyUrlInvalid')
+})
+
+function emitDoc(next: JsonObject): void {
+  lastEmittedDoc = next
+  emit('update:doc', next)
+}
+
 function patch(path: readonly string[], value: unknown): void {
-  emit('update:doc', setAt(props.doc, path, value))
+  emitDoc(setAt(props.doc, path, value))
+}
+
+function writeProxyMode(nextMode: string): void {
+  if (nextMode === 'custom') {
+    customProxyMode.value = true
+    const draft = (customProxyDraft.value ?? proxyUrl.value).trim()
+    if (draft !== '') {
+      patch(['proxy'], draft)
+    }
+    return
+  }
+
+  if (customProxyDraft.value === undefined && parsedProxy.value.mode === 'custom') {
+    customProxyDraft.value = parsedProxy.value.url
+  }
+  customProxyMode.value = false
+
+  if (nextMode === 'none') {
+    patch(['proxy'], 'none')
+    return
+  }
+
+  patch(['proxy'], undefined)
+}
+
+function writeProxyUrl(value: string): void {
+  customProxyMode.value = true
+  customProxyDraft.value = value
+  const trimmed = value.trim()
+  patch(['proxy'], trimmed === '' ? undefined : trimmed)
+}
+
+function blurProxyUrl(): void {
+  if (customProxyDraft.value === undefined) return
+  customProxyDraft.value = customProxyDraft.value.trim()
+}
+
+function resetProxy(): void {
+  clearCustomProxyState()
+  patch(['proxy'], undefined)
 }
 
 function patchProseString(path: readonly string[], value: string): void {
@@ -368,6 +465,39 @@ function writeTri(path: readonly string[], state: TriState): void {
       </div>
     </FormRow>
 
+    <FormRow
+      :label="t('config.editor.general.proxy')"
+      :description="t('config.editor.general.proxyDesc')"
+      :can-reset="getAt(doc, ['proxy']) !== undefined"
+      @reset="resetProxy"
+    >
+      <SelectField
+        :model-value="proxyMode"
+        :options="proxyModeOptions"
+        :label="t('config.editor.general.proxy')"
+        @update:model-value="writeProxyMode"
+      />
+    </FormRow>
+
+    <FormRow
+      v-if="proxyMode === 'custom'"
+      :label="t('config.editor.general.proxyUrl')"
+      :description="t('config.editor.general.proxyUrlDesc')"
+      :error="proxyUrlError"
+    >
+      <input
+        :value="proxyUrl"
+        type="text"
+        class="text-input mono"
+        spellcheck="false"
+        autocomplete="off"
+        :placeholder="t('config.editor.general.proxyUrlPlaceholder')"
+        :aria-label="t('config.editor.general.proxyUrl')"
+        @input="writeProxyUrl(($event.target as HTMLInputElement).value)"
+        @blur="blurProxyUrl"
+      />
+    </FormRow>
+
     <h3 class="sub-heading">{{ t('config.editor.general.tuiHeading') }}</h3>
 
     <FormRow :label="t('config.editor.general.tuiSidebar')">
@@ -457,6 +587,11 @@ function writeTri(path: readonly string[], state: TriState): void {
   color: var(--text);
   font: inherit;
   transition: box-shadow var(--motion-standard) var(--motion-ease);
+}
+
+.text-input.mono {
+  font-family: var(--font-mono);
+  font-size: var(--code-font-size);
 }
 
 .text-input:focus {

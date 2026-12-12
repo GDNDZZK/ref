@@ -1175,3 +1175,191 @@ fn provider_proxy_parsing_and_validation() {
         c.warnings
     );
 }
+
+#[test]
+fn top_level_proxy_parsing_and_validation() {
+    // Unset defaults to System without warnings.
+    let fx = Fx::new();
+    let c = fx.load();
+    assert_eq!(c.proxy, ProxyConfig::System);
+    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+
+    for (json, expected) in [
+        (r#"{"proxy": null}"#, ProxyConfig::System),
+        (r#"{"proxy": ""}"#, ProxyConfig::System),
+        (r#"{"proxy": "   "}"#, ProxyConfig::System),
+        (r#"{"proxy": "System"}"#, ProxyConfig::System),
+        (r#"{"proxy": false}"#, ProxyConfig::Direct),
+        (r#"{"proxy": "NONE"}"#, ProxyConfig::Direct),
+        (r#"{"proxy": "Direct"}"#, ProxyConfig::Direct),
+        (
+            r#"{"proxy": "  http://127.0.0.1:8080  "}"#,
+            ProxyConfig::Custom("http://127.0.0.1:8080".into()),
+        ),
+        (
+            r#"{"proxy": "socks5h://user:pass@[::1]:1080"}"#,
+            ProxyConfig::Custom("socks5h://user:pass@[::1]:1080".into()),
+        ),
+        (r#"{"proxy": "{env:MISSING_PROXY}"}"#, ProxyConfig::System),
+    ] {
+        let fx = Fx::new();
+        fx.write_global_config(json);
+        let c = fx.load();
+        assert_eq!(c.proxy, expected, "{json}");
+        assert!(c.warnings.is_empty(), "{json}: {:?}", c.warnings);
+    }
+
+    // Env substitution resolves to Custom.
+    let mut fx = Fx::new();
+    fx.env
+        .insert("GLOBAL_PROXY".into(), "socks5://127.0.0.1:1080".into());
+    fx.write_global_config(r#"{"proxy": "{env:GLOBAL_PROXY}"}"#);
+    let c = fx.load();
+    assert_eq!(
+        c.proxy,
+        ProxyConfig::Custom("socks5://127.0.0.1:1080".into())
+    );
+    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+
+    // Invalid top-level values produce Invalid + warning and never leak credentials.
+    for json in [
+        r#"{"proxy": true}"#,
+        r#"{"proxy": 8080}"#,
+        r#"{"proxy": {"url": "http://127.0.0.1:8080"}}"#,
+        r#"{"proxy": "inherit"}"#,
+        r#"{"proxy": "ftp://alice:s3cr3t@127.0.0.1:21"}"#,
+        r#"{"proxy": "http://"}"#,
+        r#"{"proxy": "127.0.0.1:8080"}"#,
+    ] {
+        let fx = Fx::new();
+        fx.write_global_config(json);
+        let c = fx.load();
+        assert!(
+            matches!(c.proxy, ProxyConfig::Invalid(_)),
+            "expected Invalid for {json}, got {:?}",
+            c.proxy
+        );
+        assert!(
+            c.warnings.iter().any(|w| w.starts_with("proxy:")),
+            "expected top-level proxy warning for {json}, got {:?}",
+            c.warnings
+        );
+        assert!(
+            !c.warnings.iter().any(|w| w.contains("s3cr3t")),
+            "warnings must not leak proxy password for {json}: {:?}",
+            c.warnings
+        );
+    }
+}
+
+#[test]
+fn provider_proxy_inherits_top_level_and_allows_overrides() {
+    // Top-level Custom inherited by unset/null/empty/inherit/missing-env and catalog providers.
+    let mut fx = Fx::new();
+    fx.env.insert("OPENAI_API_KEY".into(), "sk-test".into());
+    fx.write_global_config(
+        r#"{
+            "proxy": "socks5h://127.0.0.1:1080",
+            "provider": {
+                "unset": {},
+                "p_null": {"options": {"proxy": null}},
+                "p_empty": {"options": {"proxy": "   "}},
+                "p_inherit": {"options": {"proxy": "Inherit"}},
+                "p_env_missing": {"options": {"proxy": "{env:MISSING_PROXY}"}},
+                "p_system": {"options": {"proxy": "system"}},
+                "p_none": {"options": {"proxy": "none"}},
+                "p_direct": {"options": {"proxy": "direct"}},
+                "p_false": {"options": {"proxy": false}},
+                "p_custom": {"options": {"proxy": "http://127.0.0.1:8080"}}
+            }
+        }"#,
+    );
+    let c = fx.load();
+    let expected_global = ProxyConfig::Custom("socks5h://127.0.0.1:1080".into());
+    assert_eq!(c.proxy, expected_global);
+    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    for id in [
+        "unset",
+        "p_null",
+        "p_empty",
+        "p_inherit",
+        "p_env_missing",
+        "openai",
+    ] {
+        assert_eq!(c.providers[id].proxy, expected_global, "{id}");
+    }
+    assert_eq!(c.providers["p_system"].proxy, ProxyConfig::System);
+    assert_eq!(c.providers["p_none"].proxy, ProxyConfig::Direct);
+    assert_eq!(c.providers["p_direct"].proxy, ProxyConfig::Direct);
+    assert_eq!(c.providers["p_false"].proxy, ProxyConfig::Direct);
+    assert_eq!(
+        c.providers["p_custom"].proxy,
+        ProxyConfig::Custom("http://127.0.0.1:8080".into())
+    );
+
+    // Top-level Direct inherited, with explicit system override.
+    let fx = Fx::new();
+    fx.write_global_config(
+        r#"{
+            "proxy": "direct",
+            "provider": {
+                "unset": {},
+                "p_inherit": {"options": {"proxy": "inherit"}},
+                "p_system": {"options": {"proxy": "system"}}
+            }
+        }"#,
+    );
+    let c = fx.load();
+    assert_eq!(c.proxy, ProxyConfig::Direct);
+    assert_eq!(c.providers["unset"].proxy, ProxyConfig::Direct);
+    assert_eq!(c.providers["p_inherit"].proxy, ProxyConfig::Direct);
+    assert_eq!(c.providers["p_system"].proxy, ProxyConfig::System);
+
+    // Top-level Invalid propagates to inheriting providers while explicit overrides still work.
+    let fx = Fx::new();
+    fx.write_global_config(
+        r#"{
+            "proxy": "ftp://alice:s3cr3t@127.0.0.1:21",
+            "provider": {
+                "unset": {},
+                "p_null": {"options": {"proxy": null}},
+                "p_inherit": {"options": {"proxy": "inherit"}},
+                "p_direct": {"options": {"proxy": "none"}},
+                "p_custom": {"options": {"proxy": "http://127.0.0.1:9090"}}
+            }
+        }"#,
+    );
+    let c = fx.load();
+    assert!(matches!(c.proxy, ProxyConfig::Invalid(_)));
+    for id in ["unset", "p_null", "p_inherit"] {
+        assert_eq!(c.providers[id].proxy, c.proxy, "{id}");
+    }
+    assert_eq!(c.providers["p_direct"].proxy, ProxyConfig::Direct);
+    assert_eq!(
+        c.providers["p_custom"].proxy,
+        ProxyConfig::Custom("http://127.0.0.1:9090".into())
+    );
+    assert!(!c.warnings.iter().any(|w| w.contains("s3cr3t")));
+}
+
+#[test]
+fn project_config_overrides_top_level_proxy() {
+    let fx = Fx::new();
+    fx.write(
+        "home/.config/ref/ref.json",
+        r#"{
+            "proxy": "http://127.0.0.1:8080",
+            "provider": {"p": {}}
+        }"#,
+    );
+    fx.write("proj/ref.json", r#"{"proxy": "direct"}"#);
+    let c = fx.load();
+    assert_eq!(c.proxy, ProxyConfig::Direct);
+    assert_eq!(c.providers["p"].proxy, ProxyConfig::Direct);
+
+    // Project null resets top-level proxy back to System.
+    fx.write("proj/ref.json", r#"{"proxy": null}"#);
+    let c = fx.load();
+    assert_eq!(c.proxy, ProxyConfig::System);
+    assert_eq!(c.providers["p"].proxy, ProxyConfig::System);
+}

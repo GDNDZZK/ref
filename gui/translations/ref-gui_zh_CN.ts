@@ -1630,6 +1630,56 @@ $ARGUMENTS</translation>
         <translation>在新会话中默认展开工具调用的输入与输出。</translation>
     </message>
     <message>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="90"/>
+        <source>Unsupported proxy URL. Use http://, https://, socks5://, socks5h://, socks4://, socks4a://, or {env:VAR}.</source>
+        <translation>不支持的代理地址格式，请使用 http://、https://、socks5://、socks5h://、socks4://、socks4a:// 或 {env:VAR}。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="676"/>
+        <source>Network</source>
+        <translation>网络</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="683"/>
+        <source>Global proxy</source>
+        <translation>全局代理</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="685"/>
+        <source>Default proxy for providers (unless overridden), webfetch, remote MCP servers (excluding localhost), and updates.</source>
+        <translation>全局默认代理，适用于所有提供商（未单独覆盖时）、webfetch、远程 MCP 服务器（不含 localhost）及更新检查。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="702"/>
+        <source>Follow system settings (default)</source>
+        <translation>跟随系统设置（默认）</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="703"/>
+        <source>No proxy (direct)</source>
+        <translation>不走代理（直连）</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="704"/>
+        <source>Custom proxy</source>
+        <translation>自定义代理</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="724"/>
+        <source>Proxy URL</source>
+        <translation>代理地址</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="725"/>
+        <source>Supports http://, https://, socks5://, socks5h://, socks4://, socks4a://, and {env:VAR}. Use socks5h:// or socks4a:// to proxy DNS queries.</source>
+        <translation>支持 http://、https://、socks5://、socks5h://、socks4://、socks4a:// 以及 {env:VAR}。如需代理 DNS 解析，请使用 socks5h:// 或 socks4a://。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigGeneralSection.qml" line="732"/>
+        <source>http://127.0.0.1:7890 or socks5h://127.0.0.1:1080</source>
+        <translation>http://127.0.0.1:7890 或 socks5h://127.0.0.1:1080</translation>
+    </message>
+    <message>
         <location filename="../src/app/ConfigGeneralSection.qml" line="429"/>
         <source>Provider Filters</source>
         <translation>提供商过滤</translation>
@@ -2172,42 +2222,52 @@ $ARGUMENTS</translation>
         <translation>空闲流触发重试前的毫秒数（默认 300000）。</translation>
     </message>
     <message>
-        <location filename="../src/app/ConfigProvidersSection.qml" line="1677"/>
+        <location filename="../src/app/ConfigProvidersSection.qml" line="1110"/>
+        <source>Unsupported proxy URL. Use http://, https://, socks5://, socks5h://, socks4://, socks4a://, or {env:VAR}.</source>
+        <translation>不支持的代理地址格式，请使用 http://、https://、socks5://、socks5h://、socks4://、socks4a:// 或 {env:VAR}。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigProvidersSection.qml" line="1659"/>
         <source>Proxy</source>
         <translation>代理</translation>
     </message>
     <message>
-        <location filename="../src/app/ConfigProvidersSection.qml" line="1679"/>
-        <source>Controls how requests to this provider are routed (applies to localhost too).</source>
-        <translation>控制发往此提供商的请求如何路由（同样适用于 localhost）。</translation>
+        <location filename="../src/app/ConfigProvidersSection.qml" line="1661"/>
+        <source>Overrides the global proxy for requests to this provider (applies to localhost too).</source>
+        <translation>覆盖此提供商的全局代理设置（同样适用于 localhost）。</translation>
     </message>
     <message>
-        <location filename="../src/app/ConfigProvidersSection.qml" line="1699"/>
-        <source>Follow system settings (default)</source>
-        <translation>跟随系统设置（默认）</translation>
+        <location filename="../src/app/ConfigProvidersSection.qml" line="1681"/>
+        <source>Inherit global proxy (default)</source>
+        <translation>跟随全局代理（默认）</translation>
     </message>
     <message>
-        <location filename="../src/app/ConfigProvidersSection.qml" line="1700"/>
+        <location filename="../src/app/ConfigProvidersSection.qml" line="1682"/>
+        <source>Follow system settings</source>
+        <translation>跟随系统设置</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigProvidersSection.qml" line="1683"/>
         <source>No proxy (direct)</source>
-        <translation>不使用代理（直连）</translation>
+        <translation>不走代理（直连）</translation>
     </message>
     <message>
-        <location filename="../src/app/ConfigProvidersSection.qml" line="1701"/>
+        <location filename="../src/app/ConfigProvidersSection.qml" line="1684"/>
         <source>Custom proxy</source>
         <translation>自定义代理</translation>
     </message>
     <message>
-        <location filename="../src/app/ConfigProvidersSection.qml" line="1723"/>
+        <location filename="../src/app/ConfigProvidersSection.qml" line="1709"/>
         <source>Proxy URL</source>
         <translation>代理地址</translation>
     </message>
     <message>
-        <location filename="../src/app/ConfigProvidersSection.qml" line="1724"/>
+        <location filename="../src/app/ConfigProvidersSection.qml" line="1710"/>
         <source>Supports http://, https://, socks5://, socks5h://, socks4://, socks4a://, and {env:VAR}. Use socks5h:// or socks4a:// to proxy DNS queries.</source>
         <translation>支持 http://、https://、socks5://、socks5h://、socks4://、socks4a:// 以及 {env:VAR}。如需代理 DNS 解析，请使用 socks5h:// 或 socks4a://。</translation>
     </message>
     <message>
-        <location filename="../src/app/ConfigProvidersSection.qml" line="1731"/>
+        <location filename="../src/app/ConfigProvidersSection.qml" line="1717"/>
         <source>http://127.0.0.1:7890 or socks5h://127.0.0.1:1080</source>
         <translation>http://127.0.0.1:7890 或 socks5h://127.0.0.1:1080</translation>
     </message>

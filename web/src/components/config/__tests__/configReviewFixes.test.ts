@@ -1039,8 +1039,24 @@ describe('Per-provider proxy option helpers and ProvidersSection proxy controls'
 
     await wrapper.get('.expand-btn').trigger('click')
     const proxySelect = wrapper.get('select[aria-label="Proxy"]')
-    expect((proxySelect.element as HTMLSelectElement).value).toBe('system')
+    expect((proxySelect.element as HTMLSelectElement).value).toBe('inherit')
     expect(wrapper.find('input[aria-label="Proxy URL"]').exists()).toBe(false)
+
+    // Switch to Follow system settings -> writes explicit 'system'.
+    await proxySelect.setValue('system')
+    expect(((doc.provider as JsonObject).openai as JsonObject).options).toEqual({
+      timeout: 30000,
+      proxy: 'system',
+    })
+    expect((wrapper.get('select[aria-label="Proxy"]').element as HTMLSelectElement).value).toBe('system')
+    expect(wrapper.find('input[aria-label="Proxy URL"]').exists()).toBe(false)
+
+    // Switch back to Inherit global proxy -> removes options.proxy.
+    await proxySelect.setValue('inherit')
+    expect(((doc.provider as JsonObject).openai as JsonObject).options).toEqual({
+      timeout: 30000,
+    })
+    expect((wrapper.get('select[aria-label="Proxy"]').element as HTMLSelectElement).value).toBe('inherit')
 
     // Switch to No proxy -> writes 'none'.
     await proxySelect.setValue('none')
@@ -1093,18 +1109,18 @@ describe('Per-provider proxy option helpers and ProvidersSection proxy controls'
     expect((((doc.provider as JsonObject).openai as JsonObject).options as JsonObject).proxy).toBeUndefined()
     expect(wrapper.find('input[aria-label="Proxy URL"]').exists()).toBe(true)
 
-    // Entering a URL again enables Reset; clicking Reset removes options.proxy and clears custom state.
+    // Entering a URL again enables Reset; clicking Reset removes options.proxy and restores inherit.
     await wrapper.get('input[aria-label="Proxy URL"]').setValue('socks5h://127.0.0.1:1080')
     const proxyRow = wrapper.findAll('.form-row').find((row) => row.text().includes('Proxy'))!
     await proxyRow.get('.text-button').trigger('click')
     expect(((doc.provider as JsonObject).openai as JsonObject).options).toEqual({ timeout: 30000 })
-    expect((wrapper.get('select[aria-label="Proxy"]').element as HTMLSelectElement).value).toBe('system')
+    expect((wrapper.get('select[aria-label="Proxy"]').element as HTMLSelectElement).value).toBe('inherit')
     expect(wrapper.find('input[aria-label="Proxy URL"]').exists()).toBe(false)
 
     wrapper.unmount()
   })
 
-  it('echoes false, direct, system, and custom proxy URLs accurately and handles external doc changes', async () => {
+  it('echoes inherit, false, direct, system, and custom proxy URLs accurately and handles external doc changes', async () => {
     const wrapper = mount(ProvidersSection, {
       props: {
         doc: {
@@ -1112,6 +1128,7 @@ describe('Per-provider proxy option helpers and ProvidersSection proxy controls'
             boolOff: { options: { proxy: false } },
             directOff: { options: { proxy: 'Direct' } },
             systemExplicit: { options: { proxy: 'SYSTEM' } },
+            inheritExplicit: { options: { proxy: 'INHERIT' } },
             customSocks: { options: { proxy: 'socks5h://127.0.0.1:1080' } },
           },
         },
@@ -1127,12 +1144,13 @@ describe('Per-provider proxy option helpers and ProvidersSection proxy controls'
     expect((cards[0]!.get('select[aria-label="Proxy"]').element as HTMLSelectElement).value).toBe('none')
     expect((cards[1]!.get('select[aria-label="Proxy"]').element as HTMLSelectElement).value).toBe('none')
     expect((cards[2]!.get('select[aria-label="Proxy"]').element as HTMLSelectElement).value).toBe('system')
-    expect((cards[3]!.get('select[aria-label="Proxy"]').element as HTMLSelectElement).value).toBe('custom')
-    expect((cards[3]!.get('input[aria-label="Proxy URL"]').element as HTMLInputElement).value).toBe(
+    expect((cards[3]!.get('select[aria-label="Proxy"]').element as HTMLSelectElement).value).toBe('inherit')
+    expect((cards[4]!.get('select[aria-label="Proxy"]').element as HTMLSelectElement).value).toBe('custom')
+    expect((cards[4]!.get('input[aria-label="Proxy URL"]').element as HTMLInputElement).value).toBe(
       'socks5h://127.0.0.1:1080',
     )
 
-    // External doc replacement clears local custom mode/draft state.
+    // External doc replacement clears local custom mode/draft state and falls back to inherit.
     await cards[2]!.get('select[aria-label="Proxy"]').setValue('custom')
     expect(cards[2]!.find('input[aria-label="Proxy URL"]').exists()).toBe(true)
     await wrapper.setProps({
@@ -1142,7 +1160,127 @@ describe('Per-provider proxy option helpers and ProvidersSection proxy controls'
         },
       },
     })
-    expect((wrapper.get('select[aria-label="Proxy"]').element as HTMLSelectElement).value).toBe('system')
+    expect((wrapper.get('select[aria-label="Proxy"]').element as HTMLSelectElement).value).toBe('inherit')
+    expect(wrapper.find('input[aria-label="Proxy URL"]').exists()).toBe(false)
+
+    wrapper.unmount()
+  })
+})
+
+describe('Global proxy controls in GeneralSection', () => {
+  it('defaults to system, writes none/custom with draft preservation and validation, and resets cleanly', async () => {
+    let doc: JsonObject = {}
+
+    const wrapper = mount(GeneralSection, {
+      props: {
+        doc,
+        'onUpdate:doc': (next: JsonObject) => {
+          doc = next
+          void wrapper.setProps({ doc: next })
+        },
+      },
+      global: i18nGlobal(),
+    })
+
+    const proxySelect = wrapper.get('select[aria-label="Global proxy"]')
+    expect((proxySelect.element as HTMLSelectElement).value).toBe('system')
+    expect(wrapper.find('input[aria-label="Proxy URL"]').exists()).toBe(false)
+
+    // Switch to No proxy -> writes 'none'.
+    await proxySelect.setValue('none')
+    expect(doc.proxy).toBe('none')
+    expect((wrapper.get('select[aria-label="Global proxy"]').element as HTMLSelectElement).value).toBe('none')
+    expect(wrapper.find('input[aria-label="Proxy URL"]').exists()).toBe(false)
+
+    // Switch to Custom -> reveals input without overwriting doc.proxy with empty string.
+    await proxySelect.setValue('custom')
+    expect((wrapper.get('select[aria-label="Global proxy"]').element as HTMLSelectElement).value).toBe(
+      'custom',
+    )
+    const proxyUrlInput = wrapper.get('input[aria-label="Proxy URL"]')
+    expect((proxyUrlInput.element as HTMLInputElement).value).toBe('')
+    expect(doc.proxy).toBe('none')
+
+    // Invalid URL shows inline hint; {env:VAR} and supported schemes clear it.
+    await proxyUrlInput.setValue('127.0.0.1:7890')
+    expect(wrapper.text()).toContain('Unsupported proxy URL')
+    expect(doc.proxy).toBe('127.0.0.1:7890')
+
+    await proxyUrlInput.setValue('{env:GLOBAL_PROXY}')
+    expect(wrapper.text()).not.toContain('Unsupported proxy URL')
+    expect(doc.proxy).toBe('{env:GLOBAL_PROXY}')
+
+    await proxyUrlInput.setValue('  socks5h://127.0.0.1:1080  ')
+    expect(wrapper.text()).not.toContain('Unsupported proxy URL')
+    expect(doc.proxy).toBe('socks5h://127.0.0.1:1080')
+
+    // Switching away and back preserves draft.
+    await proxySelect.setValue('none')
+    expect(doc.proxy).toBe('none')
+    await proxySelect.setValue('custom')
+    expect((wrapper.get('input[aria-label="Proxy URL"]').element as HTMLInputElement).value).toBe(
+      '  socks5h://127.0.0.1:1080  ',
+    )
+    expect(doc.proxy).toBe('socks5h://127.0.0.1:1080')
+
+    // Clearing the URL removes top-level proxy while keeping the custom input visible.
+    await wrapper.get('input[aria-label="Proxy URL"]').setValue('')
+    expect(doc.proxy).toBeUndefined()
+    expect(wrapper.find('input[aria-label="Proxy URL"]').exists()).toBe(true)
+
+    // Entering a URL enables Reset; clicking Reset removes proxy and returns to system.
+    await wrapper.get('input[aria-label="Proxy URL"]').setValue('http://127.0.0.1:7890')
+    expect(doc.proxy).toBe('http://127.0.0.1:7890')
+    const proxyRow = wrapper.findAll('.form-row').find((row) => row.text().includes('Global proxy'))!
+    await proxyRow.get('.text-button').trigger('click')
+    expect(doc.proxy).toBeUndefined()
+    expect((wrapper.get('select[aria-label="Global proxy"]').element as HTMLSelectElement).value).toBe(
+      'system',
+    )
+    expect(wrapper.find('input[aria-label="Proxy URL"]').exists()).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('echoes false, Direct, SYSTEM, and custom proxy URLs accurately and resets local state on external doc updates', async () => {
+    const wrapper = mount(GeneralSection, {
+      props: {
+        doc: { proxy: false },
+      },
+      global: i18nGlobal(),
+    })
+
+    expect((wrapper.get('select[aria-label="Global proxy"]').element as HTMLSelectElement).value).toBe('none')
+
+    await wrapper.setProps({ doc: { proxy: 'Direct' } })
+    expect((wrapper.get('select[aria-label="Global proxy"]').element as HTMLSelectElement).value).toBe('none')
+
+    await wrapper.setProps({ doc: { proxy: 'SYSTEM' } })
+    expect((wrapper.get('select[aria-label="Global proxy"]').element as HTMLSelectElement).value).toBe(
+      'system',
+    )
+
+    await wrapper.setProps({ doc: { proxy: 'socks5h://127.0.0.1:1080' } })
+    expect((wrapper.get('select[aria-label="Global proxy"]').element as HTMLSelectElement).value).toBe(
+      'custom',
+    )
+    expect((wrapper.get('input[aria-label="Proxy URL"]').element as HTMLInputElement).value).toBe(
+      'socks5h://127.0.0.1:1080',
+    )
+
+    // Switch to custom locally, then replace doc externally -> clears custom draft/mode.
+    await wrapper.setProps({ doc: {} })
+    expect((wrapper.get('select[aria-label="Global proxy"]').element as HTMLSelectElement).value).toBe(
+      'system',
+    )
+    expect(wrapper.find('input[aria-label="Proxy URL"]').exists()).toBe(false)
+
+    await wrapper.get('select[aria-label="Global proxy"]').setValue('custom')
+    expect(wrapper.find('input[aria-label="Proxy URL"]').exists()).toBe(true)
+    await wrapper.setProps({ doc: {} })
+    expect((wrapper.get('select[aria-label="Global proxy"]').element as HTMLSelectElement).value).toBe(
+      'system',
+    )
     expect(wrapper.find('input[aria-label="Proxy URL"]').exists()).toBe(false)
 
     wrapper.unmount()
