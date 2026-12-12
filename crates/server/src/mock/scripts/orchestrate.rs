@@ -144,6 +144,7 @@ fn orchestrate(ctx: &Ctx) -> Round {
 pub(super) fn directing(ctx: &Ctx, prefix: &str) -> Round {
     match ctx.round {
         0 => Round::new()
+            .reasoning("Split the parser bug into four parallel tracks—scout, fixer, tester, docs—and track them in the todo list.")
             .text("The parser bug has four parts: find it, fix it, test it, update the docs. I'll hand them out.\n")
             .tool(TOOL_TODO, "Plan the work", plan_todos(&MAIN_STEPS, 0)),
         r if r <= CREW.len() => create(ctx, r, prefix),
@@ -181,6 +182,7 @@ pub(super) fn report(ctx: &Ctx) -> Round {
     match k {
         0 => Round::new().text("A report arrived."),
         1..CREW_REPORTS if first_round => Round::new()
+            .reasoning("Record this helper's report and update the todo checklist.")
             .text(format!(
                 "Report {k} of {CREW_REPORTS} from {}.\n",
                 sender_name(&ctx.prompt)
@@ -228,9 +230,26 @@ pub(super) fn step(
         .tool(name, purpose, input)
 }
 
+/// A helper's tool round preceded by a short reasoning trace.
+fn reasoned_step(
+    reasoning: &str,
+    text: &str,
+    pause_ms: u64,
+    name: &'static str,
+    purpose: &str,
+    input: Value,
+) -> Round {
+    Round::new()
+        .reasoning(reasoning)
+        .text(text)
+        .pause(pause_ms)
+        .tool(name, purpose, input)
+}
+
 fn scout(ctx: &Ctx) -> Round {
     match ctx.round {
-        0 => step(
+        0 => reasoned_step(
+            "Locate every call site of `parse_items` before inspecting `src/parser.rs`.",
             "Searching for the callers of parse_items.\n",
             SCOUT_THINK_MS,
             TOOL_GREP,
@@ -250,8 +269,16 @@ fn scout(ctx: &Ctx) -> Round {
 
 fn fixer(ctx: &Ctx) -> Round {
     match ctx.round {
-        0 => step("Reading the parser.\n", FIXER_THINK_MS, TOOL_READ, "Read the parser", read("src/parser.rs")),
-        1 => step(
+        0 => reasoned_step(
+            "Read `src/parser.rs` to confirm the off-by-one loop and grab the current line tag.",
+            "Reading the parser.\n",
+            FIXER_THINK_MS,
+            TOOL_READ,
+            "Read the parser",
+            read("src/parser.rs"),
+        ),
+        1 => reasoned_step(
+            "Line 20 uses `0..=items.len()`; switch to `0..items.len()` and wait for approval.",
             "The loop needs one fewer step. Editing it.\n",
             FIXER_EDIT_PAUSE_MS,
             TOOL_EDIT,
@@ -299,6 +326,7 @@ fn tester(ctx: &Ctx) -> Round {
     );
     match ctx.round {
         0 => Round::new()
+            .reasoning("Record the failing baseline first so we can compare after the fix lands.")
             .text("I'll record how the tests behave before the fix.\n")
             .tool(TOOL_TODO, "Plan the test run", plan(0)),
         r @ (1 | 2) => {
@@ -327,7 +355,8 @@ fn tester(ctx: &Ctx) -> Round {
 
 fn docs(ctx: &Ctx) -> Round {
     match ctx.round {
-        0 => step(
+        0 => reasoned_step(
+            "Check the README and call sites so the changelog entry matches the code.",
             "Reading the README.\n",
             DOCS_THINK_MS,
             TOOL_READ,

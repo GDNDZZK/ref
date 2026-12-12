@@ -23,7 +23,8 @@ Block {
 	readonly property real restingOpacity: 0.6
 	readonly property int rowHeight: Theme.metaLineHeight
 	readonly property int itemSpacing: 8
-	pullUp: 10 // brings the line closer to its message than rows are apart
+	pullUp: 12 // brings the line closer to its message than rows are apart (14 - 12 = 2 px)
+	pullNext: fromUser ? 7 : 0 // pulls the reply closer under a user's right-aligned meta row (14 - 7 = 7 px)
 	readonly property real replyTime: timeEnd > 0 ? timeEnd - time : 0
 	readonly property real tokensPerSecond: replyTime > 0 ? tokensOut / (replyTime / Format.msPerSecond) : 0
 	readonly property int maxPlausibleTokensPerSecond: 100000

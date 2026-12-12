@@ -97,7 +97,7 @@ function onFolded(event: TransitionEvent): void {
   align-items: center;
   gap: 6px;
   width: 100%;
-  height: 28px;
+  height: 20px;
   background: var(--background);
   box-shadow: 0 1px 0 transparent;
   color: var(--text-muted);

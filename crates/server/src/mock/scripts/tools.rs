@@ -168,6 +168,7 @@ pub(super) fn tools_round(ctx: &Ctx, round: usize) -> Round {
             .tool(TOOL_GREP, "Find the users of parse_items", json!({"pattern": "parse_items", "context": 1}))
             .tool(TOOL_FIND, "List the Rust files", json!({"pattern": "**/*.rs", "type": "file"})),
         1 => Round::new()
+            .reasoning("The loop uses an inclusive range `0..=items.len()`, which panics on the last iteration. Replace it with `0..items.len()`.")
             .text("The loop runs one step too far: `0..=items.len()` indexes past the end. Fixing it:\n")
             .tool(
                 TOOL_EDIT,
@@ -175,6 +176,7 @@ pub(super) fn tools_round(ctx: &Ctx, round: usize) -> Round {
                 parser_fix(results),
             ),
         2 => Round::new()
+            .reasoning("The edit succeeded; now run a passing test command and a failing command to verify the output.")
             .text("Now a quick check of the result.\n")
             .tool(TOOL_BASH, "Print the test result", bash("echo \"cargo test: 12 passed\""))
             .tool(TOOL_BASH, "Run a command that fails", bash("echo \"error: build failed\" >&2; exit 3")),
@@ -210,17 +212,21 @@ fn stream_args(ctx: &Ctx) -> Round {
 fn permission(ctx: &Ctx) -> Round {
     match ctx.round {
         0 => Round::new()
+            .reasoning("First inspect `src/lib.rs` to find the exact doc comment line and file tag before proposing an edit.")
             .text("I'll improve a doc comment in `src/lib.rs`.\n")
             .tool(TOOL_READ, "Read the library", read("src/lib.rs")),
         1 => {
             let found = tag_and_line(&ctx.tool_results, "src/lib.rs", "/// Greets");
             let polite = ctx.tool_results.iter().any(|r| r.contains(POLITE_DOC));
             let new_line = if polite { SHORT_DOC } else { POLITE_DOC };
-            Round::new().text("This edit needs your approval.\n").tool(
-                TOOL_EDIT,
-                "Reword the doc comment",
-                replace_line("src/lib.rs", found, new_line),
-            )
+            Round::new()
+                .reasoning("Found the doc comment on `greet`; prepare a single-line replacement and wait for approval.")
+                .text("This edit needs your approval.\n")
+                .tool(
+                    TOOL_EDIT,
+                    "Reword the doc comment",
+                    replace_line("src/lib.rs", found, new_line),
+                )
         }
         _ => Round::new().text("That is it: the comment now reads as requested."),
     }
@@ -347,11 +353,10 @@ const TODO_NEXT_TICK_MS: u64 = 1800;
 pub(super) fn todo_round(round: usize, first_tick_ms: u64, next_tick_ms: u64) -> Round {
     let plan = |done: usize| plan_todos(&STEPS, done);
     match round {
-        0 => Round::new().text("I'll plan this in three steps.\n").tool(
-            TOOL_TODO,
-            "Plan the work",
-            plan(0),
-        ),
+        0 => Round::new()
+            .reasoning("Break the task into three short steps and track progress in the sidebar.")
+            .text("I'll plan this in three steps.\n")
+            .tool(TOOL_TODO, "Plan the work", plan(0)),
         1 => Round::new().tool(TOOL_READ, "Read the README", read("README.md")),
         2 => Round::new()
             .pause(first_tick_ms)

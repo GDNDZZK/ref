@@ -27,7 +27,7 @@ Block {
 			y: offset
 			z: 1 // above the thoughts
 			width: headerRow.width
-			height: 28
+			height: 20
 
 			// Hides the thoughts under the pinned header, across the whole column.
 			Rectangle {

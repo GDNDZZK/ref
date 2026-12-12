@@ -97,7 +97,7 @@ function undo(): void {
 
 <style scoped>
 .meta {
-  --row-height: 24px;
+  --row-height: var(--meta-line-height);
 
   display: flex;
   align-items: center;

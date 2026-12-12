@@ -32,14 +32,15 @@ Item {
 	default property alias body: column.data
 
 	property real pullUp: 0 // how far the content moves up into the gap above the row
-	readonly property real naturalHeight: column.childrenRect.height - pullUp
+	property real pullNext: 0 // how far the row below moves up into the gap after this row
+	readonly property real naturalHeight: Math.max(0, column.childrenRect.height - pullUp - pullNext)
 	property real easedHeight: 0
 	property bool easing: false // from the start of streaming until caught up after it ends
 	property bool folding: false // child fold animation owns height directly to avoid double-easing
 
 	width: chat.width
 	height: easing && !folding ? easedHeight : naturalHeight
-	clip: pullUp === 0
+	clip: pullUp === 0 && pullNext === 0
 	transform: Translate { id: entryShift }
 
 	ListView.onAdd: {
