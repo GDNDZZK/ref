@@ -202,7 +202,7 @@ ListView {
 			return -1
 		const minY = originY
 		const maxY = originY + Math.max(0, contentHeight - 1)
-		const step = spacing + 2
+		const step = Math.max(spacing, Theme.blockSpacing) + 2
 		const probes = [y, y + stepDir * step, y - stepDir * step]
 		for (let i = 0; i < probes.length; ++i) {
 			const py = Math.max(minY, Math.min(maxY, probes[i]))
@@ -531,7 +531,7 @@ ListView {
 	}
 
 	clip: true
-	spacing: Theme.blockSpacing
+	spacing: 0 // each Block owns its bottom gap (Theme.blockSpacing, or Theme.metaGap before its meta row)
 	topMargin: Theme.pagePadding
 	cacheBuffer: retainedDistance
 	boundsBehavior: Flickable.StopAtBounds

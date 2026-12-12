@@ -6,8 +6,10 @@ Block {
 	id: block
 
 	required property var images
+	required property string source
 
 	ImageStrip {
+		x: block.source === MessageSource.human ? Math.max(0, block.columnWidth - width) : 0
 		images: block.images
 		sessionId: block.chat.sessionId
 		onImageClicked: image => block.chat.imageClicked(image)

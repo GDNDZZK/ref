@@ -31,6 +31,8 @@ export interface UserBlock extends BlockBase {
   senderName: string | undefined // other sessions' messages
   peerMessageId: string | undefined // sender session's message id for peer messages
   opensTurn: boolean // draws the divider above it
+  time: number // unix epoch milliseconds
+  copyable: boolean // the message has text to copy
   images: ImageRef[]
 }
 

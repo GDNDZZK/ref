@@ -23,8 +23,6 @@ Block {
 	readonly property real restingOpacity: 0.6
 	readonly property int rowHeight: Theme.metaLineHeight
 	readonly property int itemSpacing: 8
-	pullUp: 12 // brings the line closer to its message than rows are apart (14 - 12 = 2 px)
-	pullNext: fromUser ? 7 : 0 // pulls the reply closer under a user's right-aligned meta row (14 - 7 = 7 px)
 	readonly property real replyTime: timeEnd > 0 ? timeEnd - time : 0
 	readonly property real tokensPerSecond: replyTime > 0 ? tokensOut / (replyTime / Format.msPerSecond) : 0
 	readonly property int maxPlausibleTokensPerSecond: 100000
@@ -49,6 +47,14 @@ Block {
 		Behavior on opacity { NumberAnimation { duration: Motion.quick; easing.type: Motion.ease } }
 
 		HoverHandler { id: hover }
+		// Shell/reminder time sits on the left so the bottom-left stays balanced with right-aligned Copy.
+		MetaText {
+			visible: block.fromUser && !block.human
+			anchors.left: parent.left
+			text: Format.clock(block.time)
+			PlainToolTip { text: new Date(block.time).toLocaleString(); visible: userTimeHover.hovered }
+			HoverHandler { id: userTimeHover }
+		}
 
 		// The reply's facts, left. A fact that does not fit before the actions wraps below the line and is
 		// cut off with all that follows it, so the facts never run under the actions.
@@ -118,9 +124,8 @@ Block {
 			id: actions
 			anchors { right: parent.right; verticalCenter: parent.verticalCenter }
 			spacing: block.itemSpacing
-
 			MetaText {
-				visible: block.fromUser
+				visible: block.human
 				text: Format.clock(block.time)
 			}
 			MetaAction {

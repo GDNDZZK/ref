@@ -25,6 +25,7 @@ Block {
 	required property var richBlocks
 
 	readonly property bool isCompaction: source === MessageSource.compaction
+	readonly property bool isHuman: source === MessageSource.human
 	readonly property bool isShell: source === MessageSource.shell
 	readonly property bool isSessionMessage: source === MessageSource.peer || source === MessageSource.spawn
 	readonly property string resolvedSenderId: isSessionMessage && block.chat ? block.chat.resolveSessionId(block.senderId) : ""
@@ -63,6 +64,7 @@ Block {
 			block.ensureSenderLookup()
 		}
 	}
+	CopiedFlag { id: sessionCopied }
 
 	// Who the message is from, as its header says it, by source.
 	readonly property var markers: ({
@@ -254,6 +256,7 @@ Block {
 			readonly property real textWidth: Math.max(message.width, markerRow.visible ? markerRow.width : 0)
 
 			visible: !block.isCompaction
+			x: block.isHuman ? (block.columnWidth - width) : 0
 			width: block.isSessionMessage ? block.columnWidth : (markerIndent + textWidth + 2 * horizontalPadding)
 			height: block.isSessionMessage
 				? (sessionHeader.height + sessionBody.height + 2 * verticalPadding)
@@ -314,14 +317,17 @@ Block {
 				x: bubble.horizontalPadding + bubble.markerIndent
 				y: bubble.verticalPadding
 				width: bubble.contentWidth
-				height: Math.max(senderIcon.height, prefixText.implicitHeight, senderTitle.implicitHeight, suffixText.implicitHeight, sessionChevron.implicitHeight)
+				height: Math.max(senderIcon.height, prefixText.implicitHeight, senderTitle.implicitHeight, suffixText.implicitHeight, sessionCopy.visible ? sessionCopy.implicitHeight : 0, sessionChevron.implicitHeight)
 
-				readonly property real maxHeaderRowWidth: Math.max(0, width - sessionChevron.implicitWidth - 8)
+				readonly property bool showsSessionTime: block.time > 0 && width >= 360
+				readonly property real sessionRightWidth: sessionChevron.implicitWidth
+					+ (sessionCopy.visible ? sessionCopy.implicitWidth + 8 : 0)
+					+ (sessionTime.visible ? sessionTime.implicitWidth + 8 : 0)
+				readonly property real maxHeaderRowWidth: Math.max(0, width - sessionRightWidth - 8)
 				readonly property real maxSenderWidth: Math.max(
 					0,
 					maxHeaderRowWidth - senderPrefixArea.implicitWidth - senderSuffixArea.implicitWidth
 				)
-
 				Row {
 					id: headerRow
 					anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
@@ -444,6 +450,30 @@ Block {
 						bottom: parent.bottom
 					}
 
+					Text {
+						id: sessionTime
+						textFormat: Text.PlainText
+						visible: sessionHeader.showsSessionTime
+						anchors { right: sessionCopy.visible ? sessionCopy.left : sessionChevron.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
+						text: Format.clock(block.time)
+						color: Theme.textMuted
+						font.pixelSize: Theme.smallFontSize
+						opacity: 0.75
+					}
+					MetaAction {
+						id: sessionCopy
+						visible: block.content !== ""
+						z: 1
+						anchors { right: sessionChevron.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
+						opacity: hovered ? 1 : 0.75
+						iconName: sessionCopied.copied ? "check" : "copy"
+						label: qsTr("Copy")
+						onTriggered: {
+							block.chat.copyRequested(block.messageId)
+							sessionCopied.flash()
+						}
+						Behavior on opacity { NumberAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+					}
 					Chevron {
 						id: sessionChevron
 						anchors { right: parent.right; verticalCenter: parent.verticalCenter }

@@ -82,6 +82,7 @@ QtObject {
 	readonly property int toolBodyBottomExtra: 2 // the body has this much more below than above
 	readonly property int pagePadding: 24
 	readonly property int metaLineHeight: 20 // a line of the meta row under a message
+	readonly property int metaGap: 4 // space between a message's last block and its meta row
 	readonly property int blockSpacing: 14
 	readonly property int turnGap: 14 // space below the divider that opens a turn (matches blockSpacing above)
 	readonly property int contentWidth: 760 // reading column

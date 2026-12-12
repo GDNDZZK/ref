@@ -523,6 +523,8 @@ QVariant ConversationModel::data(const QModelIndex& index, int role) const
 		return m_shownAll.contains({block.messageId, block.partIndex});
 	case SeqRole:
 		return static_cast<qulonglong>(block.seq);
+	case TightAfterRole:
+		return index.row() + 1 < m_rows.size() && m_rows.at(index.row() + 1).kind == Block::Kind::Meta;
 	default:
 		return {};
 	}
@@ -532,14 +534,35 @@ ConversationModel::ConversationModel(QObject* parent)
 	: QAbstractListModel(parent)
 {
 	// Tool states change through row updates of any kind; the summary follows all of them.
-	connect(this, &QAbstractItemModel::dataChanged, this, [this](const QModelIndex&, const QModelIndex&, const QList<int>& roles) {
+	connect(this, &QAbstractItemModel::dataChanged, this, [this](const QModelIndex& topLeft, const QModelIndex& bottomRight, const QList<int>& roles) {
 		if(roles.isEmpty() || roles.contains(ToolStateRole) || roles.contains(CallIdRole))
 		{
 			refreshToolSummary();
 		}
+		if(!roles.contains(TightAfterRole) && (roles.isEmpty() || roles.contains(KindRole)))
+		{
+			const int from = std::max(0, topLeft.row() - 1);
+			const int to = std::min(static_cast<int>(m_rows.size()) - 1, bottomRight.row() - 1);
+			if(from <= to)
+			{
+				emit dataChanged(index(from), index(to), {TightAfterRole});
+			}
+		}
 	});
-	connect(this, &QAbstractItemModel::rowsInserted, this, &ConversationModel::refreshToolSummary);
-	connect(this, &QAbstractItemModel::rowsRemoved, this, &ConversationModel::refreshToolSummary);
+	connect(this, &QAbstractItemModel::rowsInserted, this, [this](const QModelIndex&, int first, int) {
+		refreshToolSummary();
+		if(first > 0 && first - 1 < rowCount())
+		{
+			emitRoleChanged(first - 1, TightAfterRole);
+		}
+	});
+	connect(this, &QAbstractItemModel::rowsRemoved, this, [this](const QModelIndex&, int first, int) {
+		refreshToolSummary();
+		if(first > 0 && first - 1 < rowCount())
+		{
+			emitRoleChanged(first - 1, TightAfterRole);
+		}
+	});
 	connect(this, &QAbstractItemModel::modelReset, this, &ConversationModel::refreshToolSummary);
 }
 
@@ -627,6 +650,7 @@ QHash<int, QByteArray> ConversationModel::roleNames() const
 		{ExpandedRole, "expanded"},
 		{ShowAllRole, "showAll"},
 		{SeqRole, "seq"},
+		{TightAfterRole, "tightAfter"},
 	};
 }
 

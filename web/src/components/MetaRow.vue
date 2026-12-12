@@ -27,7 +27,7 @@ const now = useNow()
 
 const lit = computed(() => hoveredMessageId.value === props.block.messageId)
 const assistant = computed(() => props.block.role === 'assistant')
-const agentName = computed(() => props.block.agent ?? '')
+const isHuman = computed(() => !assistant.value && props.block.source === 'human')
 const color = computed(() =>
   props.block.failed
     ? 'var(--text-muted)'
@@ -47,7 +47,7 @@ function undo(): void {
 </script>
 
 <template>
-  <div class="meta" :class="{ lit, user: !assistant }">
+  <div class="meta" :class="{ lit, user: isHuman, 'user-split': !assistant && !isHuman }">
     <div v-if="assistant" class="facts">
       <span class="fact agent" :style="{ '--agent': color }">
         <StatusDot :running="block.streaming" :failed="false" :color="color" />
@@ -81,7 +81,7 @@ function undo(): void {
       }}</span>
       <span v-if="block.interrupted" class="fact interrupted">{{ t('meta.interrupted') }}</span>
     </div>
-    <template v-else>
+    <template v-else-if="isHuman">
       <span :title="fullDate">{{ formatClock(block.time) }}</span>
       <template v-if="block.canUndo">
         <span>·</span>
@@ -91,6 +91,7 @@ function undo(): void {
       </template>
       <span>·</span>
     </template>
+    <span v-else :title="fullDate">{{ formatClock(block.time) }}</span>
     <MetaCopy v-if="block.copyable" class="copy" :message-id="block.messageId" />
   </div>
 </template>
@@ -116,6 +117,10 @@ function undo(): void {
 
 .meta.user {
   justify-content: flex-end;
+}
+
+.meta.user-split {
+  justify-content: space-between;
 }
 
 /* The reply's facts, left. A fact that does not fit wraps below the row and is clipped with all

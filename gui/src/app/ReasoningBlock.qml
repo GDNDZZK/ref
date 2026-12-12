@@ -22,17 +22,18 @@ Block {
 		Item {
 			id: header
 
+			readonly property int pinnedBottomPadding: 4
 			readonly property real offset: block.pinOffset(height)
 
 			y: offset
 			z: 1 // above the thoughts
 			width: headerRow.width
-			height: 20
+			height: headerRow.implicitHeight
 
 			// Hides the thoughts under the pinned header, across the whole column.
 			Rectangle {
 				width: block.columnWidth
-				height: parent.height
+				height: parent.height + header.pinnedBottomPadding
 				color: Theme.background
 				visible: header.offset > 0
 
@@ -45,9 +46,7 @@ Block {
 
 			Row {
 				id: headerRow
-				anchors.verticalCenter: parent.verticalCenter
 				spacing: 6
-
 				Chevron {
 					anchors.verticalCenter: parent.verticalCenter
 					rotation: block.expanded ? 90 : 0
@@ -83,6 +82,7 @@ Block {
 		Item {
 			id: body
 
+			readonly property int topGap: 4
 			property bool bodyLoaded: false
 			property real openProgress: block.expanded && bodyLoaded ? 1 : 0
 			readonly property real contentHeight: bodyLoader.item ? (bodyLoader.item as Item).height : 0
@@ -109,10 +109,11 @@ Block {
 
 				sourceComponent: Item {
 					width: bodyLoader.width
-					height: thoughts.height
+					height: thoughts.height + body.topGap
 
 					Rectangle {
 						x: 5
+						y: body.topGap
 						width: 2
 						height: thoughts.height
 						radius: 1
@@ -122,6 +123,7 @@ Block {
 					ProseText {
 						id: thoughts
 						x: 18
+						y: body.topGap
 						width: parent.width - x
 						streaming: block.streaming
 						textFormat: TextEdit.MarkdownText

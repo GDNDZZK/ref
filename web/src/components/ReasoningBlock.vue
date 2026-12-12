@@ -97,7 +97,8 @@ function onFolded(event: TransitionEvent): void {
   align-items: center;
   gap: 6px;
   width: 100%;
-  height: 20px;
+  line-height: 1.3;
+  padding: 0;
   background: var(--background);
   box-shadow: 0 1px 0 transparent;
   color: var(--text-muted);
@@ -106,6 +107,7 @@ function onFolded(event: TransitionEvent): void {
 }
 
 .header.stuck {
+  padding-bottom: 4px;
   box-shadow: 0 1px 0 var(--border);
 }
 
@@ -134,14 +136,14 @@ function onFolded(event: TransitionEvent): void {
 
 .thoughts {
   position: relative;
-  padding: 0 0 0 18px;
+  padding: 4px 0 0 18px;
   color: var(--text-muted);
   font-size: calc(var(--font-size) - 1px);
 }
 
 .rule {
   position: absolute;
-  top: 0;
+  top: 4px;
   bottom: 0;
   left: 5px;
   width: 2px;

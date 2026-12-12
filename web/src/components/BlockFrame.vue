@@ -13,10 +13,7 @@ import { cssEasing } from '../motion/cssEasing.ts'
 import { prefersReducedMotion } from '../motion/reducedMotion.ts'
 import { useFrame } from '../motion/useFrame.ts'
 import { motion } from '../theme/generated/motion.ts'
-const props = withDefaults(
-  defineProps<{ streaming: boolean; fresh: boolean; stale: boolean; tight: boolean; userMeta?: boolean }>(),
-  { userMeta: false },
-)
+const props = defineProps<{ streaming: boolean; fresh: boolean; stale: boolean; meta: boolean }>()
 
 const frame = useTemplateRef<HTMLElement>('frame')
 const column = useTemplateRef<HTMLElement>('column')
@@ -71,7 +68,7 @@ function enter(element: HTMLElement): void {
 </script>
 
 <template>
-  <div ref="frame" class="frame" :class="{ stale, tight, 'user-meta': userMeta }">
+  <div ref="frame" class="frame" :class="{ stale, meta }">
     <div ref="column" class="column"><slot /></div>
   </div>
 </template>
@@ -82,18 +79,13 @@ function enter(element: HTMLElement): void {
   transition: opacity var(--motion-standard) var(--motion-ease);
 }
 
-.frame + .frame {
-  margin-top: var(--block-spacing);
+.frame:has(+ .frame) {
+  margin-bottom: var(--block-spacing);
 }
 
-/* A message's footer sits close under it. */
-.frame + .frame.tight {
-  margin-top: 2px;
-}
-
-/* A user's right-aligned meta row leaves the left side blank; pull the reply closer under it. */
-.frame.user-meta + .frame {
-  margin-top: 7px;
+/* A message's last content block sits close above its meta row. */
+.frame:has(+ .frame.meta) {
+  margin-bottom: var(--meta-gap);
 }
 
 /* Before the last compaction: no longer sent to the model. */

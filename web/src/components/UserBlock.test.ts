@@ -28,6 +28,8 @@ function makeBlock(overrides: Partial<UserBlockModel> = {}): UserBlockModel {
     senderName: undefined,
     peerMessageId: undefined,
     opensTurn: false,
+    time: 0,
+    copyable: true,
     images: [],
     ...overrides,
   }

@@ -75,6 +75,8 @@ function userBlock(message: Message, context: BuildContext): UserBlock {
     senderName,
     peerMessageId,
     opensTurn: startsTurn,
+    time: message.time,
+    copyable: text !== '',
     images: message.parts.flatMap((part) => (part.type === 'image' ? [imageRef(part)] : [])),
   }
 }
@@ -214,5 +216,6 @@ export function buildBlocks(entry: MessageEntry, context: BuildContext): Block[]
   const { message } = entry
   if (message.role === 'assistant') return assistantBlocks(entry, context)
   if (message.source.kind === 'compaction') return [compactionBlock(message, context)]
+  if (message.source.kind === 'peer' || message.source.kind === 'spawn') return [userBlock(message, context)]
   return [userBlock(message, context), metaBlock(message, context, false)]
 }

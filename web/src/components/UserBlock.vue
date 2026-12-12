@@ -4,11 +4,13 @@
 import { computed, inject, onMounted, ref, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { chatSessionKey } from '../composables/chatSessionContext.ts'
+import { useCopyFeedback } from '../composables/useCopyFeedback.ts'
 import { useTheme } from '../composables/useTheme.ts'
 import { renderMarkdown } from '../markdown/markdown.ts'
 import { cssEasing } from '../motion/cssEasing.ts'
 import { prefersReducedMotion } from '../motion/reducedMotion.ts'
 import type { UserBlock } from '../model/blocks.ts'
+import { formatClock } from '../model/format.ts'
 import { splitImageTokens } from '../model/imageTokens.ts'
 import { stripSessionEnvelope } from '../model/sessionEnvelope.ts'
 import { useNoticesStore } from '../stores/notices.ts'
@@ -30,6 +32,11 @@ const notices = useNoticesStore()
 const currentSession = inject(chatSessionKey, undefined)
 const divider = useTemplateRef<HTMLElement>('divider')
 const isSessionMessage = computed(() => props.block.source === 'peer' || props.block.source === 'spawn')
+const fullDate = computed(() => new Date(props.block.time).toLocaleString())
+const { copied, copy } = useCopyFeedback(
+  () => currentSession?.copyMessage(props.block.messageId) ?? Promise.resolve(),
+  motion.slow,
+)
 const expanded = ref(false)
 const opened = ref(false) // session message body is rendered on first unfold
 watch(
@@ -137,15 +144,23 @@ onMounted(() => {
               @click.stop="openSender"
             >{{ sessionCaption.name }}</button><span v-else class="sender-name">{{ sessionCaption.name }}</span><span v-if="sessionCaption.suffix" class="sender-affix">{{ sessionCaption.suffix }}</span></span>
         </span>
-        <button
-          type="button"
-          class="fold-toggle"
-          :aria-expanded="expanded"
-          :aria-label="expanded ? t('message.collapse') : t('message.expand')"
-          @click.stop="toggle"
-        >
-          <Chevron class="chevron" :class="{ open: expanded }" />
-        </button>
+        <span class="session-actions">
+          <span v-if="block.time > 0" class="session-time" :title="fullDate">{{
+            formatClock(block.time)
+          }}</span>
+          <button v-if="block.copyable" type="button" class="session-copy" @click.stop="copy">
+            <Icon :icon="copied ? 'check-16' : 'copy-16'" />{{ t('meta.copy') }}
+          </button>
+          <button
+            type="button"
+            class="fold-toggle"
+            :aria-expanded="expanded"
+            :aria-label="expanded ? t('message.collapse') : t('message.expand')"
+            @click.stop="toggle"
+          >
+            <Chevron class="chevron" :class="{ open: expanded }" />
+          </button>
+        </span>
       </div>
       <div v-else-if="caption" class="caption">
         <Icon :icon="caption.icon" />
@@ -193,6 +208,9 @@ onMounted(() => {
   gap: var(--turn-gap);
 }
 
+.user.source-human {
+  align-items: flex-end;
+}
 .divider {
   align-self: stretch;
   height: 1px;
@@ -298,6 +316,35 @@ onMounted(() => {
 .sender-link:hover {
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+.session-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  font-weight: normal;
+  color: var(--text-muted);
+}
+
+.session-time {
+  opacity: 0.75;
+}
+
+.session-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: inherit;
+  opacity: 0.75;
+  transition:
+    color var(--motion-quick) var(--motion-ease),
+    opacity var(--motion-quick) var(--motion-ease);
+}
+
+.session-copy:hover {
+  color: var(--text);
+  opacity: 1;
 }
 
 .fold-toggle {

@@ -484,7 +484,9 @@ QList<Block> errorBlocks(const MessageHeader& header)
 
 QList<Block> metaBlocks(const MessageHeader& header)
 {
-	if(header.source.kind == proto::MessageSource::Kind::Compaction)
+	if(header.source.kind == proto::MessageSource::Kind::Compaction
+	   || header.source.kind == proto::MessageSource::Kind::Peer
+	   || header.source.kind == proto::MessageSource::Kind::Spawn)
 	{
 		return {};
 	}

@@ -62,7 +62,7 @@ async function runExit(): Promise<void> {
       )
       await activeAnimation.finished
     } else {
-      const marginTop = getComputedStyle(element).marginTop
+      const marginBottom = getComputedStyle(element).marginBottom
       activeAnimation = element.animate([{ opacity: 1 }, { opacity: 0 }], {
         duration: motion.quick,
         fill: 'forwards',
@@ -71,8 +71,8 @@ async function runExit(): Promise<void> {
       if (!mounted || run !== exitRun) return
       activeAnimation = element.animate(
         [
-          { height: `${element.offsetHeight}px`, marginTop },
-          { height: '0px', marginTop: '0px' },
+          { height: `${element.offsetHeight}px`, marginBottom },
+          { height: '0px', marginBottom: '0px' },
         ],
         { duration: motion.standard, easing: cssEasing('--motion-ease'), fill: 'forwards' },
       )
@@ -116,8 +116,7 @@ watch(
     :streaming="block.streaming && !leaving"
     :fresh="fresh"
     :stale="block.stale"
-    :tight="block.kind === 'meta'"
-    :user-meta="block.kind === 'meta' && block.role === 'user'"
+    :meta="block.kind === 'meta'"
   >
     <UserBlock v-if="block.kind === 'user'" :block="block" :fresh="fresh" />
     <ReasoningBlock v-else-if="block.kind === 'reasoning'" :block="block" />

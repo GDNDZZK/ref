@@ -1312,14 +1312,16 @@ void TestConversationModel::exposesPeerMessageIdAndSessionToolRichBlocks()
 	const int resumeRow = rowOfKind(model, kindName(Block::Kind::Tool), 2);
 	const int bashRow = rowOfKind(model, kindName(Block::Kind::Tool), 3);
 	QCOMPARE(peerRow, 0);
-	QCOMPARE(model.index(1).data(ConversationModel::KindRole).toString(), kindName(Block::Kind::Meta));
-	QCOMPARE(spawnRow, 2);
-	QCOMPARE(model.index(3).data(ConversationModel::KindRole).toString(), kindName(Block::Kind::Meta));
-	QCOMPARE(sendRow, 4);
-	QCOMPARE(createRow, 5);
-	QCOMPARE(resumeRow, 6);
-	QCOMPARE(bashRow, 7);
-	QCOMPARE(model.index(8).data(ConversationModel::KindRole).toString(), kindName(Block::Kind::Meta));
+	QCOMPARE(spawnRow, 1);
+	QCOMPARE(sendRow, 2);
+	QCOMPARE(createRow, 3);
+	QCOMPARE(resumeRow, 4);
+	QCOMPARE(bashRow, 5);
+	QCOMPARE(model.index(6).data(ConversationModel::KindRole).toString(), kindName(Block::Kind::Meta));
+	QVERIFY(!model.index(peerRow).data(ConversationModel::TightAfterRole).toBool());
+	QVERIFY(!model.index(spawnRow).data(ConversationModel::TightAfterRole).toBool());
+	QVERIFY(!model.index(sendRow).data(ConversationModel::TightAfterRole).toBool());
+	QVERIFY(model.index(bashRow).data(ConversationModel::TightAfterRole).toBool());
 
 	QCOMPARE(model.index(peerRow).data(ConversationModel::PeerMessageIdRole).toString(), u"msg_src_1"_s);
 	QCOMPARE(model.index(spawnRow).data(ConversationModel::PeerMessageIdRole).toString(), QString());

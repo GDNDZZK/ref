@@ -31,16 +31,18 @@ Item {
 	readonly property real columnWidth: chat.columnWidth
 	default property alias body: column.data
 
-	property real pullUp: 0 // how far the content moves up into the gap above the row
-	property real pullNext: 0 // how far the row below moves up into the gap after this row
-	readonly property real naturalHeight: Math.max(0, column.childrenRect.height - pullUp - pullNext)
+	required property bool tightAfter // followed directly by its message's meta row
+	readonly property real bottomGap: (chat && index < chat.count - 1)
+		? (tightAfter ? Theme.metaGap : Theme.blockSpacing)
+		: 0
+	readonly property real naturalHeight: column.childrenRect.height + bottomGap
 	property real easedHeight: 0
 	property bool easing: false // from the start of streaming until caught up after it ends
 	property bool folding: false // child fold animation owns height directly to avoid double-easing
 
 	width: chat.width
 	height: easing && !folding ? easedHeight : naturalHeight
-	clip: pullUp === 0 && pullNext === 0
+	clip: true
 	transform: Translate { id: entryShift }
 
 	ListView.onAdd: {
@@ -88,7 +90,7 @@ Item {
 	// view while the rest of the block scrolls past: pinned to the view's top, until
 	// it meets the block's end. 0 while the block's top is in view.
 	function pinOffset(headerHeight) {
-		return Math.max(0, Math.min(chat.contentY - y, height - headerHeight))
+		return Math.max(0, Math.min(chat.contentY - y, (height - bottomGap) - headerHeight))
 	}
 
 	// Folding the body under a pinned header would carry the header up out of view with
@@ -108,7 +110,7 @@ Item {
 	onHeightChanged: {
 		if (heldHeaderHeight === 0 || !chat || chat.trimmingWindow)
 			return
-		const pinLimit = y + height - heldHeaderHeight // furthest contentY that keeps the header pinned
+		const pinLimit = y + (height - bottomGap) - heldHeaderHeight // furthest contentY that keeps the header pinned
 		if (chat.contentY > pinLimit)
 			chat.scrollTo(pinLimit, false)
 	}
@@ -160,7 +162,6 @@ Item {
 	Item {
 		id: column
 		x: (block.width - block.columnWidth) / 2
-		y: -block.pullUp
 		width: block.columnWidth
 		opacity: block.stale ? Theme.staleOpacity : 1
 
