@@ -23,6 +23,7 @@ Block {
 	readonly property real restingOpacity: 0.6
 	readonly property int rowHeight: Theme.metaLineHeight
 	readonly property int itemSpacing: 8
+	defaultBottomGap: Theme.metaAfterGap
 	readonly property real replyTime: timeEnd > 0 ? timeEnd - time : 0
 	readonly property real tokensPerSecond: replyTime > 0 ? tokensOut / (replyTime / Format.msPerSecond) : 0
 	readonly property int maxPlausibleTokensPerSecond: 100000
@@ -47,13 +48,37 @@ Block {
 		Behavior on opacity { NumberAnimation { duration: Motion.quick; easing.type: Motion.ease } }
 
 		HoverHandler { id: hover }
-		// Shell/reminder time sits on the left so the bottom-left stays balanced with right-aligned Copy.
-		MetaText {
-			visible: block.fromUser && !block.human
+		// User message facts, left: "● You  HH:MM:SS" for human prompts, "HH:MM:SS" for shell/reminder.
+		Row {
+			visible: block.fromUser
 			anchors.left: parent.left
-			text: Format.clock(block.time)
-			PlainToolTip { text: new Date(block.time).toLocaleString(); visible: userTimeHover.hovered }
-			HoverHandler { id: userTimeHover }
+			height: block.rowHeight
+			spacing: block.itemSpacing
+
+			Item {
+				visible: block.human
+				width: 8
+				height: block.rowHeight
+
+				Rectangle {
+					anchors.centerIn: parent
+					width: Theme.statusDotSize
+					height: Theme.statusDotSize
+					radius: width / 2
+					color: Theme.accent
+				}
+			}
+			MetaText {
+				visible: block.human
+				text: qsTr("You")
+				color: Theme.accentText
+				font.bold: true
+			}
+			MetaText {
+				text: Format.clock(block.time)
+				PlainToolTip { text: new Date(block.time).toLocaleString(); visible: userTimeHover.hovered }
+				HoverHandler { id: userTimeHover }
+			}
 		}
 
 		// The reply's facts, left. A fact that does not fit before the actions wraps below the line and is
@@ -124,10 +149,6 @@ Block {
 			id: actions
 			anchors { right: parent.right; verticalCenter: parent.verticalCenter }
 			spacing: block.itemSpacing
-			MetaText {
-				visible: block.human
-				text: Format.clock(block.time)
-			}
 			MetaAction {
 				visible: block.human
 				iconName: "undo"

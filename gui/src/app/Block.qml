@@ -32,8 +32,9 @@ Item {
 	default property alias body: column.data
 
 	required property bool tightAfter // followed directly by its message's meta row
+	property real defaultBottomGap: Theme.blockSpacing
 	readonly property real bottomGap: (chat && index < chat.count - 1)
-		? (tightAfter ? Theme.metaGap : Theme.blockSpacing)
+		? (tightAfter ? Theme.metaGap : defaultBottomGap)
 		: 0
 	readonly property real naturalHeight: column.childrenRect.height + bottomGap
 	property real easedHeight: 0

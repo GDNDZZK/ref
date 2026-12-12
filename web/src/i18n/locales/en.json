@@ -530,6 +530,7 @@
     "unmuteTooltip": "Notifications muted (click to enable)"
   },
   "meta": {
+    "you": "You",
     "undo": "Undo",
     "copy": "Copy",
     "interrupted": "interrupted",

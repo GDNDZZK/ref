@@ -207,10 +207,6 @@ onMounted(() => {
   align-items: flex-start;
   gap: var(--turn-gap);
 }
-
-.user.source-human {
-  align-items: flex-end;
-}
 .divider {
   align-self: stretch;
   height: 1px;

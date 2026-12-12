@@ -48,7 +48,7 @@ function undo(): void {
 </script>
 
 <template>
-  <div class="meta" :class="{ lit, user: isHuman, 'user-split': !assistant && !isHuman }">
+  <div class="meta" :class="{ lit }">
     <div v-if="assistant" class="facts">
       <span class="fact agent" :style="{ '--agent': color }">
         <StatusDot :running="block.streaming" :failed="false" :color="color" />
@@ -82,17 +82,19 @@ function undo(): void {
       }}</span>
       <span v-if="block.interrupted" class="fact interrupted">{{ t('meta.interrupted') }}</span>
     </div>
-    <template v-else-if="isHuman">
-      <span :title="fullDate">{{ formatClock(block.time) }}</span>
-      <template v-if="block.canUndo">
-        <span>·</span>
-        <button type="button" class="action" @click="undo">
-          <Icon icon="undo-16" />{{ t('meta.undo') }}
-        </button>
-      </template>
-      <span>·</span>
-    </template>
-    <span v-else :title="fullDate">{{ formatClock(block.time) }}</span>
+    <div v-else class="facts">
+      <span v-if="isHuman" class="fact agent" :style="{ '--agent': 'var(--accent-text)' }">
+        <StatusDot :running="false" :failed="false" color="var(--accent)" />
+        <span>{{ t('meta.you') }}</span>
+      </span>
+      <span class="fact" :title="fullDate">
+        <span v-if="isHuman" class="sep">·</span>
+        <span>{{ formatClock(block.time) }}</span>
+      </span>
+    </div>
+    <button v-if="block.canUndo" type="button" class="action" @click="undo">
+      <Icon icon="undo-16" />{{ t('meta.undo') }}
+    </button>
     <MetaCopy v-if="block.copyable" class="copy" :message-id="block.messageId" />
   </div>
 </template>
@@ -115,15 +117,6 @@ function undo(): void {
 .meta.lit {
   opacity: 1;
 }
-
-.meta.user {
-  justify-content: flex-end;
-}
-
-.meta.user-split {
-  justify-content: space-between;
-}
-
 /* The reply's facts, left. A fact that does not fit wraps below the row and is clipped with all
    that follow it (as in the GUI), so a fact never breaks inside and never runs under the actions. */
 .facts {

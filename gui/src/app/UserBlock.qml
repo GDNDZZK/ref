@@ -25,7 +25,6 @@ Block {
 	required property var richBlocks
 
 	readonly property bool isCompaction: source === MessageSource.compaction
-	readonly property bool isHuman: source === MessageSource.human
 	readonly property bool isShell: source === MessageSource.shell
 	readonly property bool isSessionMessage: source === MessageSource.peer || source === MessageSource.spawn
 	readonly property string resolvedSenderId: isSessionMessage && block.chat ? block.chat.resolveSessionId(block.senderId) : ""
@@ -256,7 +255,6 @@ Block {
 			readonly property real textWidth: Math.max(message.width, markerRow.visible ? markerRow.width : 0)
 
 			visible: !block.isCompaction
-			x: block.isHuman ? (block.columnWidth - width) : 0
 			width: block.isSessionMessage ? block.columnWidth : (markerIndent + textWidth + 2 * horizontalPadding)
 			height: block.isSessionMessage
 				? (sessionHeader.height + sessionBody.height + 2 * verticalPadding)

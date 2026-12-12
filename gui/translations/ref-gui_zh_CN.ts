@@ -3231,6 +3231,11 @@ $ARGUMENTS</translation>
         <source>Copy</source>
         <translation>复制</translation>
     </message>
+    <message>
+        <location filename="../src/app/MetaBlock.qml" line="70"/>
+        <source>You</source>
+        <translation>你</translation>
+    </message>
 </context>
 <context>
     <name>ModalDialog</name>

@@ -88,6 +88,11 @@ function enter(element: HTMLElement): void {
   margin-bottom: var(--meta-gap);
 }
 
+/* A meta row's line height already adds breathing room below its text. */
+.frame.meta:has(+ .frame) {
+  margin-bottom: var(--meta-after-gap);
+}
+
 /* Before the last compaction: no longer sent to the model. */
 .frame.stale {
   opacity: var(--stale-opacity);

@@ -530,6 +530,7 @@
     "unmuteTooltip": "通知已静音（点击开启）"
   },
   "meta": {
+    "you": "你",
     "undo": "撤销",
     "copy": "复制",
     "interrupted": "已中断",

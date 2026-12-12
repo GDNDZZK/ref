@@ -115,6 +115,7 @@ export const metrics = {
   pagePadding: 24,
   metaLineHeight: 20,
   metaGap: 4,
+  metaAfterGap: 10,
   blockSpacing: 14,
   turnGap: 14,
   contentWidth: 760,
