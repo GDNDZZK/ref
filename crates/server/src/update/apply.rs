@@ -731,14 +731,8 @@ fn wait_for_processes_to_exit(plan: &UpdatePlan) -> Result<()> {
     }
 }
 fn is_retryable_rename_err(e: &std::io::Error) -> bool {
-    if e.kind() == std::io::ErrorKind::PermissionDenied {
-        return true;
-    }
-    #[cfg(windows)]
-    if matches!(e.raw_os_error(), Some(5 | 32)) {
-        return true;
-    }
-    false
+    let win_lock = cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32));
+    e.kind() == std::io::ErrorKind::PermissionDenied || win_lock
 }
 
 fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
