@@ -1,0 +1,154 @@
+{
+  "tag": "v0.2.7-rc.12",
+  "name": "v0.2.7-rc.12",
+  "published_at": "2026-12-13T18:00:23Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.7-rc.12",
+  "body": "# ref 0.2.7-rc.12\n\nChanges since `v0.2.7-rc.11`:\n\n- **Static `release-meta` metadata branch & faster, rate-limit-free update checks (`ref-server`, `.github/`).**\n  - Added `.github/scripts/sync-release-meta.py`, `.github/scripts/publish-release-meta.sh`, `.github/workflows/release-meta.yml`, and a `sync-meta` job in `release.yml` to publish a minimal SemVer-sorted `index.json` plus nested per-release JSON files (`releases/{major}/{minor}/{patch}/{release|<pre>}.json`) with embedded `SHA256SUMS` digests to the orphan `release-meta` branch.\n  - Migrated `crates/server/src/update/github.rs` (and `install.rs` / `apply.rs`) to read directly from `raw.githubusercontent.com/GDNDZZK/ref/release-meta` with 60s in-memory index/ETag caching, concurrent on-demand page fetching, O(1) tag lookup, and embedded SHA-256 verification — eliminating GitHub REST API 60 req/hr unauthenticated rate limits.\n- **Live progress streaming for `ref_update(action=\"apply\")` & reliable post-update session auto-resume (`ref-server`, `ref-gui`).**\n  - `ref_update(action=\"apply\")` now streams live download/verify/extract/apply progress to the tool card via `liveOutput`, fails immediately on pre-restart errors, and settles the tool call across server restart (`Done` on version match, `Error` on rollback/failure) before resuming the run.\n  - Refactored `crates/server/src/update/resume.rs` to capture live session states on shutdown (`Continue` for active runs, `Reprompt` for permission/question waits, `None` for idle/queued) and automatically resume interrupted sessions after restart.\n  - Enabled generic `liveOutput` rendering for running tools in `gui/src/app/ToolBlock.qml` and `OutputSection.qml` (matching WebUI and TUI).\n- **Prevented `QT_SCALE_FACTOR` compounding across self-updates (`ref-gui`).**\n  - `gui/src/client/launcher.cpp` now strips GUI-owned `QT_SCALE_FACTOR` / `REF_GUI_QT_SCALE_BASE` from the spawned `ref-server` environment, and `gui/src/app/main.cpp` preserves the original external scale base once into `REF_GUI_QT_SCALE_BASE` so restarting `ref-gui` after self-update no longer multiplies UI scaling (e.g. `1.2 × 1.2 = 1.44`).\n- **Cleaner `grep` tool header & clickable TUI update indicator (`ref-gui`, `ref-web`, `ref` TUI).**\n  - Simplified `grep` tool card header detail across GUI, WebUI, and TUI to display only the search expression (`pattern`), removing redundant quotes and `in <path>` suffix.\n  - Made the TUI footer update indicator (`↑ <tag>` / `↓ ...`) clickable in both Chat and Watch modes to open the interactive Release Notes dialog directly.\n\n---\n\n# ref 0.2.7-rc.12（简体中文）\n\n相比 `v0.2.7-rc.11` 的本次改动：\n\n- **静态 `release-meta` 元数据分支，告别 GitHub API 匿名限流（`ref-server`、`.github/`）。**\n  - 新增 `.github/scripts/sync-release-meta.py`、`.github/scripts/publish-release-meta.sh`、`.github/workflows/release-meta.yml` 及 `release.yml` 的 `sync-meta` 任务：每次发版自动将严格 SemVer 降序排列的极简索引 `index.json` 与分级单版本 JSON（`releases/{major}/{minor}/{patch}/{release|<pre>}.json`，内嵌 `SHA256SUMS` 校验和）同步至独立的 `release-meta` 孤儿分支。\n  - `crates/server/src/update/github.rs`、`install.rs`、`apply.rs` 全面切换至 `raw.githubusercontent.com/GDNDZZK/ref/release-meta`，配合 60 秒内存/ETag 缓存、按需并发拉取分页、O(1) 单版本直查与内嵌 SHA-256 校验，彻底规避 GitHub REST API 60 次/小时的未认证限流。\n- **`ref_update(action=\"apply\")` 实时流式进度与重启后会话自动恢复（`ref-server`、`ref-gui`）。**\n  - `ref_update(action=\"apply\")` 现已通过 `liveOutput` 实时输出下载/校验/解压/应用进度，重启前失败立即报错，重启完成后自动将挂起的 `ref_update` 工具结算为成功或失败并续跑当前会话。\n  - 重构 `crates/server/src/update/resume.rs`，复用挂起恢复语义区分运行中（`Continue`）、等待权限/提问（`Reprompt`）与队列中会话，在服务端自更新重启后自动恢复所有被打断的会话。\n  - `gui/src/app/ToolBlock.qml` 与 `OutputSection.qml` 补齐通用运行中工具的 `liveOutput` 实时输出渲染（与 WebUI / TUI 一致）。\n- **修复自更新重启后 GUI 缩放累乘（`ref-gui`）。**\n  - `gui/src/client/launcher.cpp` 在拉起 `ref-server` 时剥离 GUI 私有缩放环境变量，`gui/src/app/main.cpp` 将原始外部缩放基准记录至 `REF_GUI_QT_SCALE_BASE`，修复通过更新重启 `ref-gui` 后 `QT_SCALE_FACTOR` 发生 `1.2 × 1.2 = 1.44` 累乘导致界面异常放大的问题。\n- **精简 `grep` 工具标题栏 & TUI 状态栏更新提示支持点击（`ref-gui`、`ref-web`、`ref` TUI）。**\n  - GUI / WebUI / TUI 三端统一将 `grep` 工具卡片标题栏右侧 detail 精简为仅显示表达式 `pattern`（去掉引号与 `，在 <path>` / `in <path>`）。\n  - TUI 底部状态栏右侧更新提示（`↑ <tag>` / `↓ ...`）现已在 Chat 与 Watch 模式下均支持鼠标左键点击，直接打开版本与发行说明弹窗。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.2.7-rc.12-aarch64-apple-darwin.tar.gz",
+      "size": 73194491,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.12/ref-all-v0.2.7-rc.12-aarch64-apple-darwin.tar.gz",
+      "sha256": "78de1c83914d0e9b75bf289a7763927ba11f3086b3eea733a29a53710f4c8cf5"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.12-aarch64-pc-windows-msvc.zip",
+      "size": 64177515,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.12/ref-all-v0.2.7-rc.12-aarch64-pc-windows-msvc.zip",
+      "sha256": "77e741b8ad51071427580b7165b089db087aefa6f6edc904dc17688d8e160fc1"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.12-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 78303619,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.12/ref-all-v0.2.7-rc.12-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "fcca07a6f1a79697e1fdc8ea957591f897bcb94e0cdb546d12c7aa78621861e3"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.12-x86_64-apple-darwin.tar.gz",
+      "size": 75081928,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.12/ref-all-v0.2.7-rc.12-x86_64-apple-darwin.tar.gz",
+      "sha256": "f2e90c2e67eeae28d6ba872702f9d3c43e9efa97145544e5dd0a3619db8af3df"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.12-x86_64-pc-windows-msvc.zip",
+      "size": 62260564,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.12/ref-all-v0.2.7-rc.12-x86_64-pc-windows-msvc.zip",
+      "sha256": "cfaeef213563b4229875b0f8bb58155be6d3a18f5fe7f10ca9464909d4a84b01"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.12-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 79523885,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.12/ref-all-v0.2.7-rc.12-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "eafe33c7c03119a87225aff10c0b8a8f4b896045f58a569eda10347e77c52809"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.12-aarch64-apple-darwin.tar.gz",
+      "size": 61743922,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.12/ref-gui-v0.2.7-rc.12-aarch64-apple-darwin.tar.gz",
+      "sha256": "33d129d38455d6a5f4cd8cf9bff6547af8795faf84e785d9f4ad317d47466d81"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.12-aarch64-pc-windows-msvc.zip",
+      "size": 53129590,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.12/ref-gui-v0.2.7-rc.12-aarch64-pc-windows-msvc.zip",
+      "sha256": "c72a99355815cb250ac60c83900f6316df9308621d551503b6bd29a7b3f9d237"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.12-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 66360479,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.12/ref-gui-v0.2.7-rc.12-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "138c612ca2d2b8552f25ec24b332e18f063e557d6be5c5fb6fd4320bc815af50"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.12-x86_64-apple-darwin.tar.gz",
+      "size": 63039297,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.12/ref-gui-v0.2.7-rc.12-x86_64-apple-darwin.tar.gz",
+      "sha256": "2662f7ca3bdf667cc8c27c372bc0f93640894b4dcfe494c0ffa68f913e9c5066"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.12-x86_64-pc-windows-msvc.zip",
+      "size": 50935906,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.12/ref-gui-v0.2.7-rc.12-x86_64-pc-windows-msvc.zip",
+      "sha256": "b1c8f579080f622b2b6297bd99152259d467d3b5f084ae346ed8e40fc7f943fd"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.12-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 67058017,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.12/ref-gui-v0.2.7-rc.12-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "e4b276667d3b9bc53d96f4e44b8e7bc7ca8c5867de7408ab0572c424dc4324e0"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.12-aarch64-apple-darwin.tar.gz",
+      "size": 15011390,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.12/ref-tui-v0.2.7-rc.12-aarch64-apple-darwin.tar.gz",
+      "sha256": "1f3ce9cf80793f93d0634364f317105b197c599840c4af6f58c0f4a78516aafa"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.12-aarch64-pc-windows-msvc.zip",
+      "size": 14672337,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.12/ref-tui-v0.2.7-rc.12-aarch64-pc-windows-msvc.zip",
+      "sha256": "82f270b2bfaa274573823578758e3a4938782ec452bdae8fb188893990119332"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.12-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 15687457,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.12/ref-tui-v0.2.7-rc.12-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "001ce8685cfaf6f376175f21975dfafbd683ae052dfa4e7c4ab811bcada1ba55"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.12-x86_64-apple-darwin.tar.gz",
+      "size": 16101636,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.12/ref-tui-v0.2.7-rc.12-x86_64-apple-darwin.tar.gz",
+      "sha256": "effbdd34ea16dc963d69ef43f9b80d52aeaaca9515d4972b7a2adad1ecd3f39e"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.12-x86_64-pc-windows-msvc.zip",
+      "size": 15587222,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.12/ref-tui-v0.2.7-rc.12-x86_64-pc-windows-msvc.zip",
+      "sha256": "3ed7bc32cc6b06f61655ff9d9e2e9fafb71f58d089de17be1b97b9f32e605b98"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.12-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 16699052,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.12/ref-tui-v0.2.7-rc.12-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "01c3f1d955a55bfb93776aacee57ed515ca26e78378e2da863a04779a45a515f"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.12-aarch64-apple-darwin.tar.gz",
+      "size": 19422742,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.12/ref-web-v0.2.7-rc.12-aarch64-apple-darwin.tar.gz",
+      "sha256": "5c8c45ec412796f2cee4b92c8ad0b6e1a95cf4d384dc307f489b05a570981b54"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.12-aarch64-pc-windows-msvc.zip",
+      "size": 19019204,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.12/ref-web-v0.2.7-rc.12-aarch64-pc-windows-msvc.zip",
+      "sha256": "c4098cc961453a45a7ef2cb52ce4b4e5223bcb5c55960687d7927d599df3fdc7"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.12-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 19654197,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.12/ref-web-v0.2.7-rc.12-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "d16b2b90a9f1c0a28eb307f2f8f088524fab7d2270cf93f1a81522802a2ea693"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.12-x86_64-apple-darwin.tar.gz",
+      "size": 20282155,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.12/ref-web-v0.2.7-rc.12-x86_64-apple-darwin.tar.gz",
+      "sha256": "f4551d231288ac0af0d40e816deb2550c0e45e903a345840617e5b7630a53608"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.12-x86_64-pc-windows-msvc.zip",
+      "size": 19809052,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.12/ref-web-v0.2.7-rc.12-x86_64-pc-windows-msvc.zip",
+      "sha256": "e518c00e0959052f9a8a911569c2eae9e687255275bee5c44f0a1f2405b7c72e"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.12-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 20680791,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.12/ref-web-v0.2.7-rc.12-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "76c749f45a46413c75e6ef1671c02d87d15b9a215b974ad0919dac95fb790687"
+    }
+  ]
+}

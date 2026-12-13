@@ -1,0 +1,154 @@
+{
+  "tag": "v0.2.7-rc.4",
+  "name": "v0.2.7-rc.4",
+  "published_at": "2026-12-11T14:03:32Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.7-rc.4",
+  "body": "# ref 0.2.7-rc.4\n\nChanges since `v0.2.7-rc.3`:\n\n- **Smooth incremental history updates & independent `closed_at` sorting (`ref-proto`, `ref-server`, `ref`, `ref-gui`, `ref-web`).**\n  - Added optional `SessionInfo.closed_at`, `HistoryChange` (`upserted` / `deleted` / `pinned` / `reload`), and backwards-compatible `ServerFrame::HistoryChanged { change, total }` (`PROTOCOL_VERSION = 6` unchanged).\n  - Upgraded SQLite schema to v5 with a dedicated `closed_at` column and 3 expression composite indexes `(..., pinned_at DESC, COALESCE(closed_at, updated_at) DESC, id DESC)`; closing a session sets `closed_at` without touching `updated_at`, and resuming clears `closed_at`.\n  - Added reverse-paging optimization for tail offsets (`offset > total / 2`) and O(1) `total_sessions` counter tracking in the DB thread.\n  - **GUI** and **WebUI** apply single-row incremental history updates at the top without redundant `ListHistory` RPCs or page cache resets, freeze visible rows while scrolled away (updating count only and silently refreshing page 0 on return to top), and align client history sorting to `closed_at ?? updated_at`.\n- **Unified borderless block math across GUI and WebUI (`ref-gui`, `ref-web`).**\n  - GUI `MathCard` and WebUI `MathBlock` now share a borderless, transparent centered SVG formula presentation with a hover top-right **Source / Formula** toggle and **Copy** toolbar, switching to a framed source card when viewing LaTeX source or on render errors.\n- **GUI sharpness, HiDPI, and copy fixes (`ref-gui`).**\n  - Replaced Canvas-based `ShimmerText` with a native `QPainter` `QQuickPaintedItem` (`ShimmerTextItem`) using native `QFont` and `QLinearGradient`.\n  - Fixed `ProseText` `Screen.devicePixelRatio` binding and inline math rasterization (`>= 2x` pixel-grid-aligned `QTextImageFormat`), added `UiScale`-aware `?dpr=` rasterization with `retainWhileLoading` for Math and Mermaid diagrams, added DPR scaling for `AttachmentStrip` data-URL thumbnails, and enabled antialiasing in `IconProvider`.\n  - Fixed `ProseText` list-item selection copy (`Ctrl+C`) inserting a spurious leading newline due to Qt's `QTextDocumentFragment` list handling, with dedicated regression tests (`tst_prose_text`).\n- **Session header links aligned with TUI (`ref-gui`, `ref-web`).**\n  - Split peer/spawn headers (`message from \"...\"` / `created by \"...\"`) so only the quoted session name acts as a jump link; clicking the icon, prefix, suffix, or header space toggles folding.\n- **Richer `grep` and `bash` tool cards (`ref-gui`, `ref-web`, `ref`).**\n  - Expanded `grep` cards in GUI and WebUI now display full search filter criteria (`pattern`, `path`, `glob`, `literal`, `ignore_case`, `context`, `limit`) including while running or with zero matches.\n  - Expanded `bash` cards across GUI, WebUI, and TUI now show configured `timeout` (clamped to `3600s`, `0` as `no timeout`, default `120s` while running/waiting) and `cwd` before command completion.\n- **CI & release pipeline improvements.**\n  - Enabled `ccache`, MSVC `Embedded` debug info, skipped GUI tests during release packaging (`REF_GUI_BUILD_TESTS=OFF`), parallelized GUI/binary release jobs, and moved CI macOS GUI runs to `macos-15`.\n\n---\n\n# ref 0.2.7-rc.4（简体中文）\n\n相比 `v0.2.7-rc.3` 的本次改动：\n\n- **历史列表丝滑增量更新与独立 `closed_at` 排序（`ref-proto`、`ref-server`、`ref`、`ref-gui`、`ref-web`）。**\n  - 向后兼容扩展协议（保持 `PROTOCOL_VERSION = 6` 不变）：`SessionInfo` 新增 `closed_at`，新增 `HistoryChange`（`upserted` / `deleted` / `pinned` / `reload`）与 `ServerFrame::HistoryChanged { change, total }`。\n  - SQLite 升级至 Schema v5，新增独立 `closed_at` 列与 3 条表达式复合索引（`pinned_at DESC, COALESCE(closed_at, updated_at) DESC, id DESC`）；关闭会话记录 `closed_at` 且不改 `updated_at`，恢复会话自动清除 `closed_at`。\n  - 服务端新增后半段反向翻页优化（`offset > total / 2`）与数据库线程 O(1) `total_sessions` 行数缓存。\n  - **GUI** 与 **WebUI** 在历史列表顶部时执行单行原地增量插删改（零多余 `ListHistory` RPC、不清空后续已缓存页），滚动离开顶部时冻结当前可见行仅更新总数并在回到顶部时静默刷新首页，排序键同步对齐 `closed_at ?? updated_at`。\n- **块级数学公式统一为无边框风格（`ref-gui`、`ref-web`）。**\n  - GUI `MathCard` 与 WebUI `MathBlock` 统一为公式态无常驻边框、透明居中 SVG 展示，悬停右上角浮现「源码 / 公式」切换与「复制」工具栏；切到源码态或渲染失败回退时展示带边框的源码卡片。\n- **GUI 全量清晰度与列表复制 Bug 修复（`ref-gui`）。**\n  - 将模糊的 Canvas 版 `ShimmerText` 重写为原生 `QPainter` `QQuickPaintedItem`（`ShimmerTextItem`），原生字体与渐变 1:1 锐利绘制。\n  - 修复 `ProseText` 的 `Screen.devicePixelRatio` 绑定与行内公式 ≥2x 像素网格对齐；Math / Mermaid 卡片支持 `UiScale` 联动 `?dpr=` 光栅化与 `retainWhileLoading` 防闪烁；补齐 `AttachmentStrip` `data:` 缩略图 DPR 与 `IconProvider` 抗锯齿。\n  - 修复 `ProseText` 选中 Markdown 有序/无序列表项按 `Ctrl+C` 复制时开头多出换行符的问题，并新增独立回归单测 `tst_prose_text`。\n- **跨会话消息来源仅引号内会话名可点击（`ref-gui`、`ref-web`）。**\n  - 拆分 peer/spawn 标题条（`来自“%1”的消息` / `由“%1”创建`），仅引号内会话名响应跳转与下划线提示，点击图标、前后缀及标题空白均触发折叠/展开，与 TUI 保持一致。\n- **`grep` 与 `bash` 工具展开卡片信息增强（`ref-gui`、`ref-web`、`ref`）。**\n  - GUI 与 WebUI 的 `grep` 展开卡片顶部新增完整筛选条件展示（`pattern`、`path`、`glob`、`literal`、`ignore_case`、`context`、`limit`），运行中与 0 匹配状态同样可见。\n  - GUI、WebUI、TUI 三端 `bash` 展开卡片在运行结束前即可展示生效的 `timeout`（上限 `3600s`，`0` 显示无超时，运行/等待中未显式传值时显示默认 `120s`）与 `cwd`。\n- **CI 与发布构建提速。**\n  - 启用 `ccache` 与 MSVC `Embedded` 调试信息、发布打包跳过 GUI 测试（`REF_GUI_BUILD_TESTS=OFF`）、并行化发布矩阵并将 CI macOS GUI 迁移至 `macos-15`。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.2.7-rc.4-aarch64-apple-darwin.tar.gz",
+      "size": 72178295,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.4/ref-all-v0.2.7-rc.4-aarch64-apple-darwin.tar.gz",
+      "sha256": "e889b1d33014429b479daa3c931240c6d9417085844d3a6f7755bae6b11c9f44"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.4-aarch64-pc-windows-msvc.zip",
+      "size": 63257492,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.4/ref-all-v0.2.7-rc.4-aarch64-pc-windows-msvc.zip",
+      "sha256": "02a2f1fbd6484b92afff8cf4a61729f89563d3004f923805d2ac56221f7122a9"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.4-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 76988475,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.4/ref-all-v0.2.7-rc.4-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "44718735dbc5de74fc784d035301435b35373b98a9d143be3439e37249892cd1"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.4-x86_64-apple-darwin.tar.gz",
+      "size": 74026356,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.4/ref-all-v0.2.7-rc.4-x86_64-apple-darwin.tar.gz",
+      "sha256": "2a92c7601b269d4c5994f2498c087d928f27376d82df274e3d2186d55cfdceb9"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.4-x86_64-pc-windows-msvc.zip",
+      "size": 61233152,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.4/ref-all-v0.2.7-rc.4-x86_64-pc-windows-msvc.zip",
+      "sha256": "e0a2ba9a9debf8f0ee9734ca24fe12afb2b67f6203877cab5d73771b4bbd836f"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.4-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 78136499,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.4/ref-all-v0.2.7-rc.4-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "c166a9cd440d40b1aa380fb15cf027cfaf433b1ac4cba77f1989afff20c64c79"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.4-aarch64-apple-darwin.tar.gz",
+      "size": 60830020,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.4/ref-gui-v0.2.7-rc.4-aarch64-apple-darwin.tar.gz",
+      "sha256": "3a47a46a15d4b89049072cfc672c2662266ede619d332aa151af1993609fed3e"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.4-aarch64-pc-windows-msvc.zip",
+      "size": 52279435,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.4/ref-gui-v0.2.7-rc.4-aarch64-pc-windows-msvc.zip",
+      "sha256": "ce140b7f0c9c6d0577ee15de2ba9dec48d1dc5490a5bcbcb560c81371b227da7"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.4-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 65146182,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.4/ref-gui-v0.2.7-rc.4-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "b3584a695b121ff2c169c5b015a2937b43584cf0300b2d45b2f552e545a8e5fe"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.4-x86_64-apple-darwin.tar.gz",
+      "size": 62110318,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.4/ref-gui-v0.2.7-rc.4-x86_64-apple-darwin.tar.gz",
+      "sha256": "d35dfc150c447fccba99b3d27c16d7e55224d3e3c46e008b5608828a67fb0b9c"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.4-x86_64-pc-windows-msvc.zip",
+      "size": 49973186,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.4/ref-gui-v0.2.7-rc.4-x86_64-pc-windows-msvc.zip",
+      "sha256": "67c1da079d6752c8e6718b134c2ebfd8654b9a6582b606734b66edf3f4d60c7d"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.4-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 65786795,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.4/ref-gui-v0.2.7-rc.4-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "13e5269d8222394d01bbff486ffbf0623a62313c854f7ea3588568173f2c33e7"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.4-aarch64-apple-darwin.tar.gz",
+      "size": 14413703,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.4/ref-tui-v0.2.7-rc.4-aarch64-apple-darwin.tar.gz",
+      "sha256": "e3e680455b71f163d78b578e23000ea53b53998079c81a2dc9b7e091adfb1606"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.4-aarch64-pc-windows-msvc.zip",
+      "size": 14093541,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.4/ref-tui-v0.2.7-rc.4-aarch64-pc-windows-msvc.zip",
+      "sha256": "fd84d7c67f551ce40be3fcb78771dba81b335b42d7dc23a79fc12f50cce7ce03"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.4-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 15119603,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.4/ref-tui-v0.2.7-rc.4-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "a1481cbc860a511a24971423efe22f901ef2f4b70c7b6a3e7f62edf2c5077da3"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.4-x86_64-apple-darwin.tar.gz",
+      "size": 15506905,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.4/ref-tui-v0.2.7-rc.4-x86_64-apple-darwin.tar.gz",
+      "sha256": "f41c53df5ce397b6d1191fe0851f583c2b9fb60e7cd8ba48c213c6b1620ce265"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.4-x86_64-pc-windows-msvc.zip",
+      "size": 14931588,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.4/ref-tui-v0.2.7-rc.4-x86_64-pc-windows-msvc.zip",
+      "sha256": "0198812225bdb2e41e8bab13fa51cb1cfb74a9b181c22aa36fa793e4c2839843"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.4-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 16043883,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.4/ref-tui-v0.2.7-rc.4-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "8cbda72a67874c80d0cef6ae8a323e4a51ba2b4c44b9ec4f95a430cff68cf623"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.4-aarch64-apple-darwin.tar.gz",
+      "size": 18882900,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.4/ref-web-v0.2.7-rc.4-aarch64-apple-darwin.tar.gz",
+      "sha256": "0985c07f5011659ddddb2925739f047c877a5ce0a39ce13751f37efb583502be"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.4-aarch64-pc-windows-msvc.zip",
+      "size": 18469798,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.4/ref-web-v0.2.7-rc.4-aarch64-pc-windows-msvc.zip",
+      "sha256": "40b2117e7c94a3802880dd49cb927f882f7a179afda1d656bc6f9d8411348aed"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.4-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 19155919,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.4/ref-web-v0.2.7-rc.4-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "deb01302386a4fb9b6887980f0c758523a873e8af8de150bbf04f8e1c1a84b85"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.4-x86_64-apple-darwin.tar.gz",
+      "size": 19761667,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.4/ref-web-v0.2.7-rc.4-x86_64-apple-darwin.tar.gz",
+      "sha256": "06c1acfd78c237c82ec7c5271f984745b9427dd772ad79d9b2a2e465570a7779"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.4-x86_64-pc-windows-msvc.zip",
+      "size": 19173268,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.4/ref-web-v0.2.7-rc.4-x86_64-pc-windows-msvc.zip",
+      "sha256": "d4dde2085f4d80d0599a55a0e5a498e44e6936c24955e825b388bcfbc2a639a6"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.4-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 20100630,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.4/ref-web-v0.2.7-rc.4-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "4233c77b9b8e0b4134125c0ed0af2dc1738f734be684ec36f6c9efcca2b5cd11"
+    }
+  ]
+}

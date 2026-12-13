@@ -1,0 +1,154 @@
+{
+  "tag": "v0.2.3-rc.6",
+  "name": "v0.2.3-rc.6",
+  "published_at": "2026-11-25T06:17:16Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.3-rc.6",
+  "body": "# ref 0.2.3\n\nA feature and performance release introducing a lossless graphical `ref.json` editor with crash-safe multi-profile switching, full live configuration hot reload, universal slash and `!` shell completions, manual session startup with detach-to-background in GUI and WebUI, `list_sessions` pagination, and 60fps streaming and split-view polish across all three interfaces.\n\n## Before you update\n\n- **Protocol version 5.** `ref-server`, `ref`, `ref-gui`, and `ref-web` now speak wire protocol v5 (`ReloadConfig`, `GetConfigFiles` / `SaveConfigFile` / `CreateConfigFile` / `SelectConfigFile` / `DeleteConfigFile`, `ListBinaries`, `CompleteShell`, `ListDirs` file and per-session `cwd` support, and `ConfigChanged` broadcasts). Update all binaries together and restart any running `0.2.2` `ref-server` (`ref-server --stop` works across protocol versions; a local `ref-server` started automatically by a client exits once all old client windows close).\n\n## Graphical Configuration Editor & Multi-Profile Management (`ref-gui` & `ref-web`)\n\n- **Visual & JSONC editor (`/config`).** Open from `/config` (`/configuration`), Command Palette → *Configuration*, the sidebar footer button, or *Settings* → *Edit ref.json…*. The 860 px dialog provides both raw JSONC editing and six structured visual sections — *General*, *Providers & Models* (provider presets, nested models, variants, and request options), *Agents* (built-in overrides with reset plus custom agents), *Permissions & Delays* (ordered glob/pattern rules and tool-delay tables), *MCP Servers* (local stdio and remote HTTP), and *Commands & Skills* — with `Ctrl+S` (`Cmd+S` on macOS) save and unsaved-edit confirmation guards.\n- **Lossless JSON patching & secret safety.** Visual edits patch the raw unexpanded JSON object in place so untouched keys, `extraBody`, and `{env:VAR}` / `{file:...}` placeholders remain intact. Secret fields mask literal API keys (`•••`) with a show/hide toggle while keeping `{env:VAR}` and `{file:...}` visible in plain text alongside live `{VAR} set` / `{VAR} unset` badges (never exposing expanded secret values), and display override banners when `ref.jsonc`, `$REF_CONFIG` / `$OPENCODE_CONFIG`, or project-level config files take precedence over `ref.json`.\n- **Crash-safe multi-profile rotation.** Manage active `ref.json` and numbered `ref.json.<n>.bak` profiles in `~/.config/ref/` with optional top-level `\"$name\"` labels. Mutations are serialized on `ref-server` and written via sibling `.tmp.json` + `fsync` + atomic rename (`0700` directory / `0600` files on Unix) so no crash point loses a profile; incomplete `*.tmp.json` regular files are cleaned up on server startup.\n\n## Full Hot Configuration Reload (`ref-server`, TUI, GUI, WebUI)\n\n- **Live session & MCP reconciliation.** `/reload` (`/reload-config`) on any client — as well as saving, creating, switching, or deleting profiles in `/config` — reloads configuration without restarting `ref-server`: tracks explicit vs. default session models (`model_explicit`), falls back removed agents, models, or variants, recalculates context window limits, refreshes system prompts on the next step without interrupting in-flight turns, reconciles MCP servers (retrying failed servers and closing removed, disabled, or modified ones without leaking stdio child processes), and broadcasts `ConfigChanged` (with non-fatal warnings) to all connected clients.\n\n## Universal Completions, Slash Guards & `!` Shell Mode (TUI, GUI, WebUI)\n\n- **Slash argument completions, aliases & typo guard.** Added singular aliases `/model` and `/agent`, direct arguments on `/models <m>`, `/agents <a>`, `/variant <v|default>`, `/sessions <s>`, and `/close-session <s…>`, an interactive `/cd` directory picker in TUI, direct dialog routing from `Ctrl+P` in GUI and WebUI (`Esc` in custom-command argument prompts returns to the command list), mid-text `/` completion after whitespace in GUI and WebUI, standalone slash completion without a trailing space on `Tab` with direct execution on `Enter` (keeping a space only on `/rename `), and argument completions across `/cd`, `/export`, `/models`, `/agents`, `/variant`, `/sessions`, `/close-session`, `/mcp` (TUI), and `@file` in custom command arguments. Unknown single-word `/foo` inputs are blocked from sending as LLM prompts with a warning toast and closest-command suggestion.\n- **`!` shell mode completions.** Command tokens (at line start, after `|`, `&&`, `||`, `;`, or after `VAR=val` assignments and command wrappers such as `sudo`, `doas`, `env`, `nice`, `ionice`, `timeout`, `chrt`, `taskset`, `xargs`, etc., including path-prefixed binaries and short-flag clusters) complete from `!` prompt history (at line start) and `$PATH` executables (including `PATHEXT` on Windows), or paths when typing `/`, `\\`, `.`, `~`, or Windows drive letters; argument tokens complete files and directories in the session directory with `Tab` directory drill-down and a zero-flicker parent-directory cache. In shell mode, `Tab` / `Shift+Tab` never cycle the agent, `↑` / `↓` filter to `!` history entries, and `Enter` in `/cd`, `/export`, and `!` shell mode runs typed text as-is unless a completion was explicitly selected with `↑` / `↓`.\n\n## Manual Session Startup & Detach-to-Background (`ref-gui` & `ref-web`)\n\n- **No auto-created blank session on startup or close.** Starting `ref-gui` (without `-c` / `--continue` or `-s` / `--session`) or opening `ref-web` (without `?session=<id>`), as well as closing the last open session, now lands on the empty workspace state (*No session open*) with *New session in folder…* and *New session* (`DIR`, `--agent`, and `--model` set defaults for manual creation, creating a session in a folder updates the workspace default `cwd`, and `ref-gui --smoke` prints `ready` when no session flag is passed).\n- **Move open session to background (`detachCurrent`).** Clicking the already-open session row in *Running* (in single view), choosing *Move to background* from its context menu, or running `/detach` (`/background`, `/leave`) detaches the session to the background (`attached: 0`) without stopping it.\n\n## UI, 60fps Performance, Split View & Tooling\n\n- **Removed artificial bottom blank space.** Removed the `25%` `heldSpace` / `Hold` bottom spacer across GUI (`ChatView.qml`), WebUI (`ChatView.vue`), and TUI (`chat.rs`), keeping only sticky-header fold compensation (`holdHeader`) in GUI and WebUI.\n- **Desktop GUI streaming, tables & UX polish.** Added dedicated `TableBlock` cards (`TableSplitter` + independent cell `ProseText` so table selection stays glitch-free and wide tables scroll horizontally), atomic `[Image N]` placeholder cursor/selection/deletion, a Canvas-rendered `ShimmerText` sweep that works across Software and GPU backends, `Ctrl+T` (`Cmd+T`) model variant cycling, collapsible *Todo*, *Running*, and *History* sidebar sections (`todoExpanded` / `runningExpanded` / `historyExpanded` saved to `gui.json`) with a non-oscillating draggable resizable sidebar (210–480 px, double-click reset), blur-fade transitions during split-tile width resizes, non-focusing *Jump to latest* clicks on unfocused split tiles, fixed `PickList` / `CompletionPopup` hover coordinates on scrolled lists, removed `grabToImage` session-switch stalls and eager `Composer` / `Lightbox` instantiations, tightened `ChatView` cache margins (`2400` / `800` px) with immediate split-tile sync, wired `Ctrl+Shift+R` reasoning fold toggle, and added busy-session close confirmation on sidebar and dialog close actions.\n- **WebUI collapsible sidebar sections, transitions & reduced motion.** Added collapsible *Todo*, *Running*, and *History* sidebar sections (`sidebarTodoExpanded` / `sidebarRunningExpanded` / `sidebarHistoryExpanded` saved to `localStorage`) with dynamic vertical space redistribution and a draggable resizable sidebar on wide windows (210–480 px, double-click reset), polished `SplitView` enter/leave/zoom transitions and scroll compensation, added in-place `DialogHost` crossfades, stationary-pointer hover guards, reconnect/cwd/MCP configuration sync, and full `prefers-reduced-motion: reduce` support.\n- **Running session drag reorder (`ref-gui` & `ref-web`):** 280 ms long-press vertical drag reordering with auto-scroll, smooth displacement transitions, and persistence (`sidebar.runningOrder` in `gui.json`, placing new sessions at the top; `sidebarRunningOrder` in `localStorage`, appending unordered sessions by creation time).\n- **Interface zoom in `ref-gui` (`50%`–`400%`) & crisp vector/HiDPI rendering:** `5%` shortcut/button increments (`Ctrl+=` / `Ctrl++` / `Ctrl+-` / `Ctrl+0`, `Cmd` on macOS), direct custom `%` input in *Settings*, native startup `QT_SCALE_FACTOR` applied from `gui.json` `uiScale`, vector `Rectangle` rendering for `Chevron` and `WindowControls`, scaled SVG/thumbnail/layer textures, native `Text` + `MultiEffect` GPU `ShimmerText` (with DPR/scale-aware `Canvas` software fallback), and Linux bold-monospace fallback avoiding corrupted CFF `.ttc` SDF glyph atlases.\n- **Sidebar section vertical drag resize (`ref-gui` & `ref-web`):** drag the horizontal dividers between *Todo* ↔ *Running* and *Running* ↔ *History* to adjust section heights (double-click to reset to automatic sizing), persisted in `gui.json` (`sidebar.todoHeight` / `sidebar.runningHeight`) and `localStorage` (`sidebarTodoHeight` / `sidebarRunningHeight`).\n- **GUI & WebUI polish (`v0.2.3-pre4`):** expanded `Switch` hit padding with `ReleaseWithinBounds` and fixed `Config*Section` reset/state sync; upgraded Agent *Default variant* to a selectable + editable dropdown (`ConfigAgentsSection` & `AgentsSection`); highlighted `[Image N]` tokens with accent text color (no background) across GUI and WebUI composers and user bubbles; fixed scrolled `SelectField` / `PathField` hover index offsets, split-tile enlarge post-animation width-reflow flash, unfocused split-tile bottom blank space after folding the composer, tile header elided-title width binding loops, and off-screen `Pulse` animations when the sidebar is collapsed.\n- **TUI split view, watch-mode completions & selection.** Replaced dashed/double split borders with solid rounded borders (`╭─╮│╰─╯`), tinted unfocused sub-session borders and `⟲ <root>` chips with a deterministic 8-color root-task palette, highlighted tiles with pending `question` calls in `WARNING`, added full `/`, `@`, and `!` shell-mode autocompletion and mouse-drag transcript selection + copy inside split-view watch tiles, and fixed tiny-terminal (`< 6×4`) underflows, `[Image N]` cursor atomicity, single-line horizontal input scrolling, dialog scrollbars, `HelpDialog` navigation keys, and SSH OSC52 copy toasts.\n- **`list_sessions` pagination.** Added optional `page` (`>= 1`, default `1`) and `page_size` (`1..=100`, default `50`) parameters, matched `creator` against full session history before slicing, and capped sanitized single-line titles at 80 characters.\n- **Unified per-draft `[Image N]` numbering & undo/redo sync (GUI, TUI, WebUI).** `[Image N]` counters (and TUI `[Pasted ...]` counters) now track each input box independently—resetting to `1` once no attachments remain, avoiding collisions with recalled or literal `[Image N]` tokens, and keeping attachments, numbering, and `!` shell mode synchronized across undo/redo (including the GUI `TextArea` right-click menu).\n- **Retry-After hints in error bodies & SSE stream errors (`crates/llm`, `crates/server`).** Parse and honor `retry-after` / `retryDelay` hints inside HTTP error bodies, 2xx JSON error payloads, and SSE stream error events (scoped to error fields so echoed prompts/outputs never trigger false delays), capped by `retry.max_delay`.\n- **SQL-side history filtering, smooth animations, IME & Lightbox polish (`v0.2.3-pre5`):** Added SQLite v2 `parent` column/index and `Request::ListHistory` `creator` + `query` filtering across `ref-server`, TUI, GUI, and WebUI (without affecting unfiltered `/session` and `SessionsDialog` pickers); added a compact history search-bar filter menu (`All`, `User-created`, ephemeral `By <creator>`, `Only current directory`) and `· ⟲ <creator>` labels + right-click creator filters; fixed VS Code-style smooth sidebar section collapse/expand transitions with custom heights and smooth split-tile composer fold/unfold animations + `QueueStrip` non-overlap/bottom-gap fixes; moved GUI composer `[Image N]` coloring to a non-IME sibling `TextEdit` overlay so `fcitx5` preedit highlights never shift onto `[Image 1]`; fixed GUI `QueueStrip` delegate instantiation when queuing while hidden; and added session-wide prev/next navigation, zoom toolbar/wheel/keyboard shortcuts, double-click zoom toggle, and drag-to-pan in both GUI `Lightbox` and WebUI `ImageLightbox`.\n- **Real `!` shell completion & GUI/WebUI polish (`v0.2.3-pre6`):** Added `Request::CompleteShell` across `ref-server` (pure-Rust tokenizer, lazy persistent `bash` / `zsh` / `fish` / Git Bash coprocesses with no static command dictionary, 400 ms query timeout + circuit-breaker fallback, and generic file-spec filtering so `ListDirs` handles plain paths), TUI, GUI, and WebUI (with `ListDirs` fallback on empty non-flag responses); rendered recommend/auto compaction threshold ticks on GUI and WebUI `StatusLine` context bars; fixed GUI `historyFilterMenu` and `ContextMenu` modal click-through over history rows; and fixed GUI split-view tile `MultiEffect` blur/fade transitions during sidebar expand/collapse.\n\n## Verification & Known Risks\n\n- **Verification suites (local & GitHub Actions CI):** Rust `fmt` & `clippy` on Ubuntu and `cargo test` across Ubuntu, macOS, and Windows; Web `pnpm check`, `pnpm build`, and `pnpm audit --prod`; and GUI `ctest` (including `ref-gui_qmllint`) across Ubuntu, macOS, Windows, and Linux ASan/UBSan under `QT_QPA_PLATFORM=offscreen`.\n- **Unverified before tag CI / desktop smoke:** Native interactive desktop windowing, IME, and DPI behavior, and 6-target release packaging archives (`release.yml` and `scripts/verify-gui-package.sh` run on tag push).\n\n---\n\n# ref 0.2.3（简体中文）\n\n0.2.3 是功能与性能增强版本，新增支持防崩溃多方案切换的无损图形化 `ref.json` 配置编辑器、全量实时配置热重载、全端斜杠参数与 `!` Shell 补全、GUI 与 WebUI 手动创建会话及挂到后台模式、`list_sessions` 分页，以及三端 60fps 流式渲染与分屏交互打磨。\n\n## 更新前请注意\n\n- **通信协议升至第 5 版。** `ref-server`、`ref`、`ref-gui` 与 `ref-web` 现使用第 5 版协议（新增 `ReloadConfig`、`GetConfigFiles` / `SaveConfigFile` / `CreateConfigFile` / `SelectConfigFile` / `DeleteConfigFile`、`ListBinaries`、`CompleteShell`、`ListDirs` 文件与按会话 `cwd` 支持，以及 `ConfigChanged` 广播）。升级时请一并更新全部二进制文件，并重启运行中的 `0.2.2` 版 `ref-server`（`ref-server --stop` 支持跨协议版本执行；由客户端自动拉起的本地 `ref-server` 会在旧版窗口全部关闭后自动退出）。\n\n## 图形化配置编辑器与多方案管理（`ref-gui` 与 `ref-web`）\n\n- **可视化与 JSONC 双模式编辑器（`/config`）。** 可通过 `/config`（`/configuration`）、命令面板 → *配置*、侧边栏底部配置按钮或*设置* → *编辑 ref.json…* 打开。860 px 宽的对话框同时提供原始 JSONC 文本编辑与六个结构化可视化分区——*通用*、*提供商与模型*（内置预设、嵌套模型、变体与请求选项）、*智能体*（内置覆盖与重置、自定义智能体）、*权限与延迟*（有序 glob/模式规则表与工具延迟表）、*MCP 服务器*（本地 stdio 与远程 HTTP）以及*命令与技能*——支持 `Ctrl+S`（macOS 上为 `Cmd+S`）保存及未保存修改防丢确认。\n- **无损 JSON 补丁与密钥保护。** 可视化修改直接在未展开的原始 JSON 对象上打补丁，未触碰的键、`extraBody` 以及 `{env:VAR}` / `{file:...}` 占位符均原样保留。密钥输入框对明文密钥做掩码处理（`•••`）并提供显示/隐藏切换，同时保持 `{env:VAR}` 与 `{file:...}` 明文可见并实时显示 `{VAR} 已设置` / `{VAR} 未设置` 状态徽标（绝不向前端暴露展开后的密钥值）；当 `ref.jsonc`、`$REF_CONFIG` / `$OPENCODE_CONFIG` 或项目级配置覆盖 `ref.json` 时顶部会显示提示横幅。\n- **防崩溃多方案轮转。** 在 `~/.config/ref/` 下管理当前 `ref.json` 与编号备份方案 `ref.json.<n>.bak`，支持可选顶层 `\"$name\"` 方案标签。所有写入在 `ref-server` 串行执行，采用同目录 `.tmp.json` 临时文件 + `fsync` + 原子重命名（Unix 下目录 `0700`、文件 `0600`），确保任何崩溃点都不会丢失方案；`ref-server` 启动时自动清理残留的 `*.tmp.json` 普通文件。\n\n## 全量配置热重载（`ref-server`、TUI、GUI、WebUI）\n\n- **运行中会话与 MCP 实时对账。** 在任意客户端执行 `/reload`（`/reload-config`），或在 `/config` 中保存、新建、切换、删除配置方案，均无需重启 `ref-server` 即可热重载配置：区分显式固定模型与默认模型（`model_explicit`），在智能体、模型或变体被移除时自动回退，重新计算上下文窗口上限，在下一步刷新系统提示词而不打断正在执行的步骤，同步对账 MCP 服务器（重试此前连接失败的服务器，并关闭已移除、已禁用或配置变更的服务器，不泄漏 stdio 子进程），并向所有已连接客户端广播 `ConfigChanged`（含非致命配置警告）。\n\n## 全局补全、斜杠防误发与 `!` Shell 模式（TUI、GUI、WebUI）\n\n- **斜杠参数补全、别名与拼写防误发。** 新增单数别名 `/model` 与 `/agent`，支持 `/models <m>`、`/agents <a>`、`/variant <v|default>`、`/sessions <s>`、`/close-session <s…>` 直接带参执行，新增 TUI 无参 `/cd` 交互式目录选择器以及 GUI / WebUI 命令面板直达专用对话框（自定义命令参数输入页按 `Esc` 返回命令列表），支持 GUI 与 WebUI 光标位于文本中部空白后的 `/` 补全、可单独运行斜杠命令按 `Tab` 补全不追加空格并按 `Enter` 直接执行（仅 `/rename ` 保留空格），并为 `/cd`、`/export`、`/models`、`/agents`、`/variant`、`/sessions`、`/close-session`、`/mcp`（TUI）及自定义命令中的 `@file` 提供参数补全。未知的单个斜杠词 `/foo` 会被拦截并弹出警告与最接近的命令建议，防止误发给 LLM。\n- **`!` Shell 模式补全。** 命令词（行首、`|`、`&&`、`||`、`;` 之后，或 `VAR=val` 赋值与 `sudo`、`doas`、`env`、`nice`、`ionice`、`timeout`、`chrt`、`taskset`、`xargs` 等包装命令及其路径前缀/组合短参数之后）合并补全 `!` 提示历史（仅行首）与 `$PATH` 可执行程序（含 Windows `PATHEXT`），输入 `/`、`\\`、`.`、`~` 或盘符时自动切换为路径补全；参数词补全会话目录下的文件与目录，支持按 `Tab` 逐级进入子目录及无闪烁父目录缓存。Shell 模式下 `Tab` / `Shift+Tab` 不再误触发智能体切换，`↑` / `↓` 仅筛选 `!` 历史记录；在 `/cd`、`/export` 与 `!` Shell 模式下，除非已用 `↑` / `↓` 显式选中补全项，否则按 `Enter` 直接执行输入原文。\n\n## 手动创建会话与挂到后台（`ref-gui` 与 `ref-web`）\n\n- **启动与关闭不再自动新建空白会话。** 启动 `ref-gui`（未传 `-c` / `--continue` 或 `-s` / `--session`）、打开 `ref-web`（未带 `?session=<id>`）或关闭最后一个打开的会话时，现在进入空白工作区（*未打开会话*），提供*选择文件夹新建会话…*与*新建会话*（`DIR`、`--agent`、`--model` 作为手动新建会话的默认值，选择文件夹新建会话会同步更新工作区默认 `cwd`，`ref-gui --smoke` 在未传会话参数时输出 `ready`）。\n- **将已打开会话挂到后台（`detachCurrent`）。** 在单会话视图下再次点击侧栏*运行中*里当前打开的会话、在右键菜单选择*挂到后台*，或执行 `/detach`（`/background`、`/leave`），即可在不停止会话运行的情况下将其转为后台状态（`attached: 0`）。\n\n## 界面、60fps 性能、分屏打磨与工具改进\n\n- **移除对话底部人为留白。** 移除 GUI（`ChatView.qml`）、WebUI（`ChatView.vue`）与 TUI（`chat.rs`）中最高 `25%` 视口高度的 `heldSpace` / `Hold` 底部空白占位，仅保留 GUI 与 WebUI 吸顶块折叠时的滚动锚定补偿（`holdHeader`）。\n- **桌面 GUI 流式渲染、表格与交互打磨。** 新增独立 `TableBlock` 表格卡片（`TableSplitter` + 单元格独立 `ProseText`，彻底解决表内选中文字导致上方行渲染异常，支持宽表格横向滚动与悬停复制）、`[Image N]` 图片令牌原子光标/选区/整枚删除、在软件与 GPU 渲染器下均稳定可见的 Canvas `ShimmerText` 渐变扫描动画、`Ctrl+T`（`Cmd+T`）快速切换模型变体、可折叠/展开的侧栏*待办*/*运行中*/*历史*分区（`todoExpanded` / `runningExpanded` / `historyExpanded` 持久化到 `gui.json`）及无抖动可拖拽调节侧边栏宽度（210–480 px、双击还原）、分屏窗口缩放时的模糊渐隐/渐显过渡、未聚焦分块点击*跳到最新*不再误打开输入框，并修复滚动后 `PickList` / `CompletionPopup` 悬停坐标偏移、移除切会话时的 `grabToImage` 停顿与预加载开销、收紧 `ChatView` 缓存边距（`2400` / `800` px）并立即同步分屏分块、接通 `Ctrl+Shift+R` 思考折叠快捷键，为侧栏与会话弹窗关闭按钮补齐忙碌会话确认提示。\n- **WebUI 侧边栏折叠与调宽、过渡动画及减弱动态支持。** 新增可折叠/展开的侧栏*待办*/*运行中*/*历史*分区（`sidebarTodoExpanded` / `sidebarRunningExpanded` / `sidebarHistoryExpanded` 持久化到 `localStorage`，动态分配其余展开分区高度）与宽屏下可拖拽调节左侧栏宽度（210–480 px、双击还原），打磨 `SplitView` 进出与缩放过渡及滚动位置补偿，支持 `DialogHost` 原地交叉淡入淡出、静止鼠标悬停防护、重连/目录切换/MCP 配置状态同步，以及完整的 `prefers-reduced-motion: reduce` 支持。\n- **运行中会话拖拽排序（`ref-gui` 与 `ref-web`）：** 支持 280 ms 长按后上下拖拽排序，带自动滚动与平滑让位过渡，并持久化保存自定义顺序（`gui.json` 的 `sidebar.runningOrder`，新建会话置于顶部；`localStorage` 的 `sidebarRunningOrder`，未排序会话按创建时间排在自定义顺序之后）。\n- **`ref-gui` 界面缩放（`50%`–`400%`）与清晰矢量/高分屏渲染：** 快捷键与按钮支持 `5%` 步进（`Ctrl+=` / `Ctrl++` / `Ctrl+-` / `Ctrl+0`，macOS 上为 `Cmd`），支持在*设置*直接输入任意百分比数值，启动时读取 `gui.json` 的 `uiScale` 应用原生 `QT_SCALE_FACTOR`；`Chevron` 与 `WindowControls` 改为纯矢量 `Rectangle` 绘制，SVG 图标/Logo/缩略图与图层纹理按缩放与 DPI 倍率采样，`ShimmerText` 在 GPU 下使用原生 `Text` + `MultiEffect`（软件后端兜底高分屏 `Canvas`），并修复 Linux 下等宽粗体 CFF `.ttc` 字体导致 SDF 字形图集花屏的问题。\n- **侧边栏三栏垂直拖动调高（`ref-gui` 与 `ref-web`）：** 可上下拖动*待办 ↔ 运行中*与*运行中 ↔ 历史*分隔条调整各分区高度（双击恢复自动分配），持久化保存在 `gui.json`（`sidebar.todoHeight` / `sidebar.runningHeight`）与 `localStorage`（`sidebarTodoHeight` / `sidebarRunningHeight`）。\n- **GUI 与 WebUI 交互与视觉修复：** 在可滚动配置弹窗内扩大 `Switch` 点击热区并改为 `ReleaseWithinBounds` 触发，修复各 `Config*Section` 状态同步；智能体*默认变体*升级为可选择可输入的下拉框；为 GUI 与 WebUI 输入框及用户消息气泡中的 `[Image N]` 令牌添加仅文字配色高亮（无背景色）；修复 `SelectField` / `PathField` 滚动后的悬停坐标错位、分屏分块放大动画结束时的重排闪烁、分屏失焦折叠输入框后的底部留白、分块标题省略宽度绑定循环及侧栏收起后的后台 `Pulse` 动画空耗。\n- **TUI 分屏、后台模式补全与文本选择。** 分屏边框统一改为实线圆角边框（`╭─╮│╰─╯`），使用固定 8 色根任务调色板为未聚焦子会话边框与 `⟲ <根会话>` 标签着色，待回答 `question` 的分块以 `WARNING` 高亮，为分屏后台模式补齐 `/`、`@`、`!` Shell 补全与鼠标拖拽选中复制，并修复超小终端（`< 6×4`）无符号下溢、单行输入框横向滚动、弹窗滚动条、`HelpDialog` 导航键误关及 SSH OSC52 复制提示。\n- **`list_sessions` 分页支持。** 新增可选参数 `page`（`>= 1`，默认 `1`）与 `page_size`（`1..=100`，默认 `50`），在分页切片前针对全量历史执行 `creator` 过滤，并将净化后的单行会话标题截断上限设为 80 个字符。\n- **三端统一按输入框计数 `[Image N]` 与撤销/重做同步（GUI、TUI、WebUI）。** `[Image N]`（及 TUI `[Pasted ...]`）编号改为按当前输入框独立计数——当框内无附件时归零从 `1` 开始，自动避开历史召回或手写的 `[Image N]` 文本冲突，并在撤销/重做时同步恢复或移除附件、编号及 `!` Shell 模式（含 GUI 右键上下文菜单与剪贴板图片粘贴）。\n- **遵守错误体与流式错误中的 `retry-after` 提示（`crates/llm`、`crates/server`）。** 除 HTTP `Retry-After` 响应头外，新增解析并遵守 HTTP 错误响应体、2xx JSON 错误载荷与 SSE 流式错误事件中的 `retry-after` / `retryDelay` 等待提示（严格限定在错误字段子树内解析，避免误匹配回显的提示词或模型输出），受 `retry.max_delay` 上限约束。\n- **SQL 历史过滤、平滑动画、输入法修复与图片灯箱升级（`v0.2.3-pre5`）：** 升级 SQLite 至 v2 schema（新增 `parent` 列与索引）并在 `ref-server`、TUI、GUI 与 WebUI 统一支持 `Request::ListHistory` 的 `creator` 与 `query` 后端 SQL 过滤（同时保持 `/session` 与会话选择器列表全量未过滤）；侧栏历史搜索栏新增紧凑筛选按钮与菜单（*全部*、*用户创建*、临时*按创建者*、*仅当前目录*）及 `· ⟲ <创建者>` 副标题与右键快捷筛选；修复侧栏自定义高度分区与分屏分块输入框在选中/取消选中时的平滑折叠/展开动画及队列条遮挡/底部留白问题；将 GUI 输入框 `[Image N]` 令牌着色移至非输入法兄弟 `TextEdit` 覆盖层，彻底解决 `fcitx5` 预编辑高亮串位问题；修复 GUI `QueueStrip` 初始高度为 0 导致无法显示队列项的问题；并为 GUI `Lightbox` 与 WebUI `ImageLightbox` 补齐跨会话上一张/下一张切换、工具栏/滚轮/快捷键缩放、双击放大还原及拖拽平移。\n- **真实 `!` Shell 子命令/参数补全与 GUI/WebUI 打磨（`v0.2.3-pre6`）：** 新增 `Request::CompleteShell`，在 `ref-server` 通过纯 Rust 分词器与懒加载持久 Shell 协进程（支持 Linux `bash` / `zsh` / `fish`、macOS `zsh` / `fish` / Homebrew `bash-completion` 及 Windows Git Bash，无静态命令词典，支持 400 ms 超时熔断降级并过滤通用文件兜底规则）为 TUI、GUI 与 WebUI 提供真实命令/参数/选项补全（非 `-` 参数返回空时自动回退到 `ListDirs` 路径补全）；在 GUI 与 WebUI `StatusLine` 上下文进度条标注推荐压缩与自动压缩阈值刻度线；修复 GUI 历史筛选菜单与 `ContextMenu` 穿透点击底层会话行的问题；并修复分屏模式下展开/收起侧边栏时分块内容 `MultiEffect` 模糊渐隐/渐显过渡失效的问题。\n\n## 验证与已知风险\n\n- **验证套件（本地与 GitHub Actions CI）：** Ubuntu 下 Rust `fmt` 与 `clippy`、覆盖 Ubuntu、macOS 与 Windows 的 Rust `test`，Web `pnpm check`、`pnpm build` 与 `pnpm audit --prod`，以及 Ubuntu、macOS、Windows 与 Linux ASan/UBSan 下 `QT_QPA_PLATFORM=offscreen` 的 GUI `ctest` 套件（含 `ref-gui_qmllint`）。\n- **待标签 CI / 桌面真机验证项：** 原生交互式桌面窗口、输入法与 DPI 表现，以及 6 个目标平台的发布安装包产物（将在推送标签时由 `release.yml` 与 `scripts/verify-gui-package.sh` 执行验证）。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.2.3-rc.6-aarch64-apple-darwin.tar.gz",
+      "size": 65691766,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.3-rc.6/ref-all-v0.2.3-rc.6-aarch64-apple-darwin.tar.gz",
+      "sha256": "f031742c175001b5444120e538cde63200577f44e3ada0ebb5b55f4b3c57fa1a"
+    },
+    {
+      "name": "ref-all-v0.2.3-rc.6-aarch64-pc-windows-msvc.zip",
+      "size": 57049123,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.3-rc.6/ref-all-v0.2.3-rc.6-aarch64-pc-windows-msvc.zip",
+      "sha256": "f95e089f749a2131c0287aefa7d3513368eebf1707cf564ee3aac15418416b26"
+    },
+    {
+      "name": "ref-all-v0.2.3-rc.6-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 69269816,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.3-rc.6/ref-all-v0.2.3-rc.6-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "5b79ac4f18503213a8e44697639a8cec99e4ca861ab0e91546e9f19c00f22a1b"
+    },
+    {
+      "name": "ref-all-v0.2.3-rc.6-x86_64-apple-darwin.tar.gz",
+      "size": 67358961,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.3-rc.6/ref-all-v0.2.3-rc.6-x86_64-apple-darwin.tar.gz",
+      "sha256": "0cf11ef87436b3e3911123de027957d930eb6f989ccb9e1a4490f33d5dadd28f"
+    },
+    {
+      "name": "ref-all-v0.2.3-rc.6-x86_64-pc-windows-msvc.zip",
+      "size": 54895360,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.3-rc.6/ref-all-v0.2.3-rc.6-x86_64-pc-windows-msvc.zip",
+      "sha256": "b4317af9000fe2efc22ea3ebf6462f5bfc819715fd24a03268d97bb9de0f75c9"
+    },
+    {
+      "name": "ref-all-v0.2.3-rc.6-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 70365280,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.3-rc.6/ref-all-v0.2.3-rc.6-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "ceeddd9b951fdc277b95ad50795d8cc833a33f1bcd5c00ad8768ee0b3c706f45"
+    },
+    {
+      "name": "ref-gui-v0.2.3-rc.6-aarch64-apple-darwin.tar.gz",
+      "size": 57446225,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.3-rc.6/ref-gui-v0.2.3-rc.6-aarch64-apple-darwin.tar.gz",
+      "sha256": "59e90db8c593376d32b8149dc311375ad27856f16141b896a1ded66f34e8fb9b"
+    },
+    {
+      "name": "ref-gui-v0.2.3-rc.6-aarch64-pc-windows-msvc.zip",
+      "size": 49147545,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.3-rc.6/ref-gui-v0.2.3-rc.6-aarch64-pc-windows-msvc.zip",
+      "sha256": "5db24d4add711fbf74bb497951a0a84d5889f75201e3f45347bcdb71ce0942c0"
+    },
+    {
+      "name": "ref-gui-v0.2.3-rc.6-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 60503224,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.3-rc.6/ref-gui-v0.2.3-rc.6-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "3b6d33a411574e89f486e8efd1f201ed6ed4b8289b5cc3f5159b383277b21af4"
+    },
+    {
+      "name": "ref-gui-v0.2.3-rc.6-x86_64-apple-darwin.tar.gz",
+      "size": 58545207,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.3-rc.6/ref-gui-v0.2.3-rc.6-x86_64-apple-darwin.tar.gz",
+      "sha256": "705f8972f29570a755974d0fd268536f3464f8df896cdbe7031d9084ecea91ef"
+    },
+    {
+      "name": "ref-gui-v0.2.3-rc.6-x86_64-pc-windows-msvc.zip",
+      "size": 46749665,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.3-rc.6/ref-gui-v0.2.3-rc.6-x86_64-pc-windows-msvc.zip",
+      "sha256": "8c7a0b6306d6fb4d88a99bf18db64d8d3728bb9e5de6039cc6481fa83ea9e205"
+    },
+    {
+      "name": "ref-gui-v0.2.3-rc.6-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 61159628,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.3-rc.6/ref-gui-v0.2.3-rc.6-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "d4a7a6b0072931e71f75d317ff6ee4694afc4862d46ecbb442b45f572a9c0ccc"
+    },
+    {
+      "name": "ref-tui-v0.2.3-rc.6-aarch64-apple-darwin.tar.gz",
+      "size": 13541326,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.3-rc.6/ref-tui-v0.2.3-rc.6-aarch64-apple-darwin.tar.gz",
+      "sha256": "e80dfef74a680ab72dc9e0edcabc521e69686c2814f8605549b5fdb365626454"
+    },
+    {
+      "name": "ref-tui-v0.2.3-rc.6-aarch64-pc-windows-msvc.zip",
+      "size": 13160204,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.3-rc.6/ref-tui-v0.2.3-rc.6-aarch64-pc-windows-msvc.zip",
+      "sha256": "002a5a1e66b423a097f2a91bbb04bea539701d98d0b83a00e8348dd02405cdb6"
+    },
+    {
+      "name": "ref-tui-v0.2.3-rc.6-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 14209503,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.3-rc.6/ref-tui-v0.2.3-rc.6-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "c68dd1b79ebefe424d56595c07a98c41430e8b07ee4bc4a1dc905bd7ca9ac668"
+    },
+    {
+      "name": "ref-tui-v0.2.3-rc.6-x86_64-apple-darwin.tar.gz",
+      "size": 14549196,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.3-rc.6/ref-tui-v0.2.3-rc.6-x86_64-apple-darwin.tar.gz",
+      "sha256": "c24dcb61ca0e0369e2c748762c9a8e26457917af9d13470fb3e1e143851f5f97"
+    },
+    {
+      "name": "ref-tui-v0.2.3-rc.6-x86_64-pc-windows-msvc.zip",
+      "size": 13977916,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.3-rc.6/ref-tui-v0.2.3-rc.6-x86_64-pc-windows-msvc.zip",
+      "sha256": "b5e7c43b4e9a800f4d3b4b304f4c6b3449d530967176656dce9c43b2169e1554"
+    },
+    {
+      "name": "ref-tui-v0.2.3-rc.6-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 15083572,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.3-rc.6/ref-tui-v0.2.3-rc.6-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "77692834de371954457101afe7537a2b4d1cb4a9f2447abd175eef16296a295d"
+    },
+    {
+      "name": "ref-web-v0.2.3-rc.6-aarch64-apple-darwin.tar.gz",
+      "size": 15508759,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.3-rc.6/ref-web-v0.2.3-rc.6-aarch64-apple-darwin.tar.gz",
+      "sha256": "8712be60020671941c7e5e09cdacd6388a78e816994ae6df841e7eddc1739623"
+    },
+    {
+      "name": "ref-web-v0.2.3-rc.6-aarch64-pc-windows-msvc.zip",
+      "size": 15086632,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.3-rc.6/ref-web-v0.2.3-rc.6-aarch64-pc-windows-msvc.zip",
+      "sha256": "8b3f7a9d1c95606c4efc583b4752fd4661dde00a580c9295587ab304481d27ee"
+    },
+    {
+      "name": "ref-web-v0.2.3-rc.6-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 15756723,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.3-rc.6/ref-web-v0.2.3-rc.6-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "b00715b4155cd8c88dc4e149e83a630d4f895409f2f13ea7477949e11c6da11b"
+    },
+    {
+      "name": "ref-web-v0.2.3-rc.6-x86_64-apple-darwin.tar.gz",
+      "size": 16319880,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.3-rc.6/ref-web-v0.2.3-rc.6-x86_64-apple-darwin.tar.gz",
+      "sha256": "857813675799e4770d8777a785bfcf2be682c4c3336ee766699b8310c0d6bed2"
+    },
+    {
+      "name": "ref-web-v0.2.3-rc.6-x86_64-pc-windows-msvc.zip",
+      "size": 15788629,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.3-rc.6/ref-web-v0.2.3-rc.6-x86_64-pc-windows-msvc.zip",
+      "sha256": "591a8498ff0fbf97fd6a2e4897c74144146e16422a984f092b2c953e63417036"
+    },
+    {
+      "name": "ref-web-v0.2.3-rc.6-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 16662880,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.3-rc.6/ref-web-v0.2.3-rc.6-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "5c38fc683d87900df8bdb59a5465528a80272b064988c92097d170ee427dc71a"
+    }
+  ]
+}

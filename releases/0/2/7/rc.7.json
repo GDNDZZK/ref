@@ -1,0 +1,154 @@
+{
+  "tag": "v0.2.7-rc.7",
+  "name": "v0.2.7-rc.7",
+  "published_at": "2026-12-12T22:01:05Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.7-rc.7",
+  "body": "# ref 0.2.7-rc.7\n\nChanges since `v0.2.7-rc.6`:\n\n- **Global outbound `proxy` setting & full inheritance (`ref-config`, `ref-server`, `ref-tools`, `ref-mcp`, `ref-gui`, `ref-web`).**\n  - Added top-level `proxy` in `ref.json` (default `\"system\"`), supporting `\"system\"`, `\"none\"` / `\"direct\"` / `false`, or `http(s)` / `socks4(a)` / `socks5(h)` URLs (with optional credentials and `{env:VAR}` expansion).\n  - Automatically inherited by providers whose `options.proxy` is unset / `null` / empty / `\"inherit\"` (explicit `\"system\"`, `\"none\"`, `\"direct\"`, `false`, or custom URL still overrides per provider), `webfetch`, remote MCP HTTP servers (loopback `localhost` / `127.0.0.1` / `::1` MCP endpoints always stay direct), and the built-in updater.\n  - Changing top-level `proxy` and running `/reload` cleanly reconnects affected remote MCP servers without disturbing local stdio MCP servers.\n  - Added Global Proxy controls in the General configuration section of both `ref-gui` and `ref-web`, and updated per-provider proxy defaults to **Inherit global proxy (default)**.\n- **Built-in update checker, paginated Release Notes catalog & 3-client auto-updater (`ref-proto`, `ref-config`, `ref-server`, `ref-gui`, `ref-web`, `ref`).**\n  - **Development vs. release build metadata**: local/source builds and manual workflow artifacts now report `-dev` versions and hide self-update buttons while keeping update checks, release notes browsing, and GitHub Releases links available. Official tag releases embed `REF_RELEASE_TARGET` and `SHA256SUMS` verification.\n  - **Strict SemVer 2.0.0 & pagination protection**: stable checks query GitHub `/releases/latest` directly; prerelease checks merge recent releases with `/releases/latest`; `ListReleases` automatically skips all-prerelease pages when browsing stable releases; ETag (`If-None-Match`) caching enforces a 6-hour startup check cooldown while manual checks refresh immediately.\n  - **Unified Release Notes browser**: added `UpdateDialog` in both `ref-gui` and `ref-web` with a left-side paginated version catalog (switch between any historical release, load more pages, toggle prereleases) and right-side Markdown viewer reusing `RichContent`, plus `/update [check | notes [tag] | apply [tag]]` and status-bar hints in the `ref` TUI.\n  - **Silent graceful suspend/resume & multi-frontend coordination**: before swapping files, `ref-server` silently saves live session IDs, pending queues, and each frontend's view state, records original startup arguments and working directories for `ref-server` and all local same-directory frontends, verifies SHA-256 and archive path safety, performs atomic backup/swap with automatic rollback on failure, passively waits for the relaunched `ref-server` instance file (never triggering `--idle-timeout 0`), relaunches local `ref-web` / `ref-gui` windows (auto-reloading browser tabs, `exec()`-reloading Unix TUI, and cleanly releasing locks on Windows), and opens the new version's Release Notes once.\n  - Added top-level `update` settings (`update.check`: `\"startup\"` / `\"manual\"` / `\"off\"`, `update.prerelease`, `update.auto_download`) in `ref.json`, `ref-gui`, and `ref-web`.\n\n---\n\n# ref 0.2.7-rc.7（简体中文）\n\n相比 `v0.2.7-rc.6` 的本次改动：\n\n- **全局出站代理配置与全链路继承（`ref-config`、`ref-server`、`ref-tools`、`ref-mcp`、`ref-gui`、`ref-web`）。**\n  - 在 `ref.json` 新增顶层 `proxy` 配置（默认 `\"system\"` 跟随系统），支持 `\"system\"`、`\"none\"` / `\"direct\"` / `false` 以及 `http(s)` / `socks4(a)` / `socks5(h)` 代理地址（支持鉴权信息与 `{env:VAR}` 展开）。\n  - 未单独配置 `options.proxy`（或为 `null` / 空字符串 / `\"inherit\"`）的提供商、`webfetch` 工具、远程 HTTP MCP 服务器（本地回环 `localhost` / `127.0.0.1` / `::1` MCP 始终强制直连）以及内置更新器均自动继承顶层全局代理；各提供商仍可单独覆盖为 `\"system\"`、`\"none\"` 或自定义代理地址。\n  - 修改顶层 `proxy` 并执行 `/reload` 热重载时，会自动重连受影响的远程 MCP 服务器，且不干扰本地 stdio MCP 进程。\n  - `ref-gui` 与 `ref-web` 通用设置新增「全局代理」配置项，提供商代理默认改为「跟随全局代理（默认）」。\n- **内置更新检测、可分页切换目录的更新日志与三端自动更新（`ref-proto`、`ref-config`、`ref-server`、`ref-gui`、`ref-web`、`ref`）。**\n  - **开发版与正式发布版区分**：本地源码编译与手动构建默认带有 `-dev` 版本标识，自动隐藏一键更新按钮（保留检查更新、版本目录与 GitHub Releases 链接）；正式 Tag 发布包注入目标平台并强制校验 `SHA256SUMS`。\n  - **严格 SemVer 2.0.0 与分页保护**：正式版检查直连 GitHub `/releases/latest`，预览版检查合并拉取并按严格 SemVer 排序；正式版分页浏览自动跳过整页均为预览版的页码；内置 `ETag` 缓存与启动 6 小时冷却，手动检查不受冷却限制。\n  - **可切换版本目录的更新日志弹窗**：`ref-gui` 与 `ref-web` 新增统一更新弹窗，左侧提供分页版本目录（支持切换查看任意历史版本、加载更多、切换是否包含预览版），右侧复用 `RichContent` 渲染完整 Markdown 更新日志；TUI 新增 `/update [check | notes [tag] | apply [tag]]` 与状态栏更新提示。\n  - **静默优雅挂起恢复与多前端协同重启**：应用更新前静默落盘全部活跃会话、待发队列与前端窗口视图，完整记录 `ref-server` 与各本机同目录前端的启动参数和工作目录；下载校验 SHA-256 并防 Zip-Slip 解压后，通过独立更新器等待目标进程退出、原子备份替换（任一环节失败自动全量回滚），被动轮询实例文件确认新版 `ref-server` 就绪（不误触 `--idle-timeout 0`），按原参数依次重拉本机 `ref-web` 与 `ref-gui`（浏览器自动刷新、Unix TUI 原地 `exec()` 重载、Windows 优雅释放文件锁），并在重启后单窗自动展示新版 Release Notes。\n  - `ref.json`、`ref-gui` 与 `ref-web` 通用配置新增 `update` 更新设置（`update.check`、`update.prerelease`、`update.auto_download`）。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.2.7-rc.7-aarch64-apple-darwin.tar.gz",
+      "size": 72928229,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.7/ref-all-v0.2.7-rc.7-aarch64-apple-darwin.tar.gz",
+      "sha256": "5488fa204d143f584b6e13ac6313ce813bebc22b6bf825ff86091bb85bae04ac"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.7-aarch64-pc-windows-msvc.zip",
+      "size": 63890956,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.7/ref-all-v0.2.7-rc.7-aarch64-pc-windows-msvc.zip",
+      "sha256": "4287a0b0aac7337c92754a75a1dc877365bae7a4bd31dbeb9fde302ec1b6fbbd"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.7-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 77997261,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.7/ref-all-v0.2.7-rc.7-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "258e6b6d1a3b57713b05902f4a7f903e9e5114a2e27cef67519f3d8999f22bf5"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.7-x86_64-apple-darwin.tar.gz",
+      "size": 74787749,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.7/ref-all-v0.2.7-rc.7-x86_64-apple-darwin.tar.gz",
+      "sha256": "f8847016a52508a5d8da1c75ef40aed203d14d635674b661a6b54dc00b36ec72"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.7-x86_64-pc-windows-msvc.zip",
+      "size": 61919977,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.7/ref-all-v0.2.7-rc.7-x86_64-pc-windows-msvc.zip",
+      "sha256": "7713d8488b975d468aeb5ef6c36a82cc297f65867603b529ab6fbf7d15efa957"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.7-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 79154188,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.7/ref-all-v0.2.7-rc.7-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "52d4296c28653820c394649cbc91c74efd0e29440805a1b2f124de9c7ac0268d"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.7-aarch64-apple-darwin.tar.gz",
+      "size": 61500344,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.7/ref-gui-v0.2.7-rc.7-aarch64-apple-darwin.tar.gz",
+      "sha256": "0cd7436cc5b5e69f4415d3859e471cbabb459ed5767d551445cb20d20e3d2de4"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.7-aarch64-pc-windows-msvc.zip",
+      "size": 52868882,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.7/ref-gui-v0.2.7-rc.7-aarch64-pc-windows-msvc.zip",
+      "sha256": "d83fd0d6a9efddf8d10eaa98c418ddf5d9be7da30a369ea24f58d9bb839615c8"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.7-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 66074456,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.7/ref-gui-v0.2.7-rc.7-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "0e4b0f455257ddd7af1f53d170b1a6699cbb645a5c1febcaf3d868dc07e3f1e2"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.7-x86_64-apple-darwin.tar.gz",
+      "size": 62792213,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.7/ref-gui-v0.2.7-rc.7-x86_64-apple-darwin.tar.gz",
+      "sha256": "aa41d0d2937acb98d9a995ee6be614ec1a53883240a518e77d48c0f1608860be"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.7-x86_64-pc-windows-msvc.zip",
+      "size": 50620220,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.7/ref-gui-v0.2.7-rc.7-x86_64-pc-windows-msvc.zip",
+      "sha256": "bcac7240b5614928a464174712e55697086521eef666c834a77d2969836515ec"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.7-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 66721686,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.7/ref-gui-v0.2.7-rc.7-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "b430e97a4df20290bb0c3200a3cf5204f7cb9c778d7a83dbe0313c07dc647720"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.7-aarch64-apple-darwin.tar.gz",
+      "size": 14793798,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.7/ref-tui-v0.2.7-rc.7-aarch64-apple-darwin.tar.gz",
+      "sha256": "6d2da69ab89ca8167c04a1aaa03035496f422a926b06e0fb2b6f52598a119c10"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.7-aarch64-pc-windows-msvc.zip",
+      "size": 14429700,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.7/ref-tui-v0.2.7-rc.7-aarch64-pc-windows-msvc.zip",
+      "sha256": "a7011447758c96c628fbb2e5bfc670ec62f3569e8a52e91e9fd5baa8c324fc99"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.7-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 15453594,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.7/ref-tui-v0.2.7-rc.7-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "64059a102a0cceb532306c846100a2f479f3dcd870de9e207534f407eba5b6d3"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.7-x86_64-apple-darwin.tar.gz",
+      "size": 15867384,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.7/ref-tui-v0.2.7-rc.7-x86_64-apple-darwin.tar.gz",
+      "sha256": "2249ae9713408687c58697d83f28637ef8114cb6a761ef4fa076304f5f3f80e9"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.7-x86_64-pc-windows-msvc.zip",
+      "size": 15295105,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.7/ref-tui-v0.2.7-rc.7-x86_64-pc-windows-msvc.zip",
+      "sha256": "a4809b1664e37e99b02738ad47325041a631782a2ae9bbb009624abecb80b49f"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.7-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 16418128,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.7/ref-tui-v0.2.7-rc.7-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "943213fdd6c15bc0deb04200eb772779d847b25fcde637e1aba48b0896565819"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.7-aarch64-apple-darwin.tar.gz",
+      "size": 19221441,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.7/ref-web-v0.2.7-rc.7-aarch64-apple-darwin.tar.gz",
+      "sha256": "44d15c4790864f7ca153afd195bf957c7542c380b4dd087e34011164b31f1670"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.7-aarch64-pc-windows-msvc.zip",
+      "size": 18792580,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.7/ref-web-v0.2.7-rc.7-aarch64-pc-windows-msvc.zip",
+      "sha256": "41b6c9e29fb22f1b778a5288de73c57605dc6a0a85ec806396941e480d2e26fe"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.7-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 19443090,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.7/ref-web-v0.2.7-rc.7-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "8068d0d846e8bb9f8d35d1209c5e39aa6498e3899262ff4952df1d4d59440253"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.7-x86_64-apple-darwin.tar.gz",
+      "size": 20087260,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.7/ref-web-v0.2.7-rc.7-x86_64-apple-darwin.tar.gz",
+      "sha256": "a881a1f733555b21176b4c4ed01c44e7684d4551cb5a9cb4e8660f2f8dced211"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.7-x86_64-pc-windows-msvc.zip",
+      "size": 19532270,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.7/ref-web-v0.2.7-rc.7-x86_64-pc-windows-msvc.zip",
+      "sha256": "6c87b9b3d08964b24b3320df3e8afc2d29942b2167fd72b122c775862e24e437"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.7-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 20428268,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.7/ref-web-v0.2.7-rc.7-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "96cff8aaebff89380f61110a510d7d9ffcd7d163502128f06a276a7302c33cf9"
+    }
+  ]
+}

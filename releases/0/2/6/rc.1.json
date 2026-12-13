@@ -1,0 +1,154 @@
+{
+  "tag": "v0.2.6-rc.1",
+  "name": "v0.2.6-rc.1",
+  "published_at": "2026-12-01T20:39:33Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.6-rc.1",
+  "body": "# ref 0.2.6\n\nA performance, navigation, and narrow-viewport release replacing global chat virtualization with a continuous real-message pagination window across all three clients, removing server-side `layout_metas` attach overhead, adding a unified right-side scrubber and clickable message jump controls, making `StatusLine` horizontally scrollable, streamlining the desktop floating mini-panel, and fixing WebUI mobile/portrait settings & config layouts.\n\n## Continuous Pagination, Right-Side Scrubber & Jump Navigation (`ref-server`, `ref`, `ref-gui`, `ref-web`)\n\n- **Server attach/load bottleneck removed (`ref-server`).** Stopped scanning and transmitting full-session `layout_metas` during `get_or_load`, `Attach`, and `Reset` while keeping O(1) `total_messages` tracking and full wire compatibility (`PROTOCOL_VERSION = 6`).\n- **Real-message sliding window (`ref`, `ref-gui`, `ref-web`).** Removed global placeholder virtualization (`SkeletonBlock`, height/line estimators, placeholder slots, and virtual spacers) in favor of a continuous resident window `[loadedStart, loadedEnd)` + `totalMessages`. Page size now follows `messageWindowSize` (`min(W, 1000)` when `W > 0`, `100` when `W = 0`; default `100`, step `50`) with `2 × W` hysteresis eviction to avoid boundary ping-pong.\n- **Unified right-side scrubber with zero-request preview.** Uses exact pixel/row ratios when the full conversation is loaded and sequence-interpolated positioning on partial windows. Dragging displays a lightweight `X / Y` preview bubble without issuing network requests and jumps to the target range on release (preserving the 6 px frameless window resize edge in GUI).\n- **Clickable `N / total` message jump.** Added a message position indicator immediately left of the context meter in GUI/WebUI `StatusLine` and the TUI footer; clicking opens a jump-to-message popover in GUI/WebUI or pre-fills `/jump ` in TUI (backed by the new `/jump <N>` command).\n\n## Horizontally Scrollable StatusLine (`ref-gui`, `ref-web`)\n\n- **Narrow-viewport horizontal scrolling.** `StatusLine` in both GUI (`StatusLine.qml`) and WebUI (`StatusLine.vue`) now scrolls horizontally with wheel/pointer interaction and edge fade indicators when viewport width is tight, keeping status chips, message jump, and context usage accessible without clipping or line wrapping.\n\n## Floating Mini-Panel Streamlining (`ref-gui`)\n\n- **Unified dismissed-composer chrome (`FloatingBallWindow.qml`).** Removed the standalone bottom summon bar when the composer is dismissed, aligning the floating mini-panel with split-view tiles so only `StatusLine` remains at the bottom; clicking non-interactive areas of `StatusLine` or typing summons the composer.\n\n## WebUI Mobile / Portrait Settings & Config Editor Fixes (`ref-web`)\n\n- **Responsive settings and configuration forms.** Fixed narrow/portrait wrapping, overlapping controls, and vertical single-character text squeezing across `SettingsDialog.vue`, `FormRow.vue`, `ProvidersSection.vue`, `AgentsSection.vue`, and config sub-editors.\n\n## Verification\n\n- **GitHub Actions CI (9/9 jobs passed):** `fmt + clippy` (Ubuntu), `web (types, lint, tests, generated files)` (Ubuntu), `test` (`ubuntu-24.04`, `macos-15`, `windows-2025`), `gui` (`ubuntu-24.04`, `windows-2025`, `macos-15-intel`), and `gui tests with ASan and UBSan` (Ubuntu).\n\n---\n\n# ref 0.2.6（简体中文）\n\n0.2.6 聚焦长会话性能、消息导航与窄屏/移动端布局打磨：全三端取消全局占位虚拟化并切换为连续真实消息分页窗口，消除服务端 `Attach`/`Reset` 的全量 `layout_metas` 扫描开销，提供统一的右侧单滑块拖拽预览与点击跳转入口，为 GUI/WebUI `StatusLine` 补齐横向滚动，精简桌面悬浮小窗底栏，并修复 WebUI 设置面板与配置编辑器在手机竖屏下的排版问题。\n\n## 连续分页窗口、右侧单滑块与消息跳转（`ref-server`、`ref`、`ref-gui`、`ref-web`）\n\n- **消除服务端加载与附着瓶颈（`ref-server`）。** `get_or_load`、`Attach` 与 `Reset` 不再扫描和下发全量 `layout_metas`，保留 O(1) `total_messages` 计数与协议完全兼容（`PROTOCOL_VERSION = 6`）。\n- **连续真实消息滑动窗口（`ref`、`ref-gui`、`ref-web`）。** 移除全局占位虚拟化（`SkeletonBlock`、高度/行数估算器、占位槽与虚拟撑高块），改为维护连续真实消息窗口 `[loadedStart, loadedEnd)` 与 `totalMessages`。单次拉取量跟随 `messageWindowSize`（`W > 0` 时为 `min(W, 1000)`，`W = 0` 时为 `100`；默认 `100`，步进 `50`），并通过 `2 × W` 迟滞回收避免边界频繁抖动。\n- **右侧单滑块与零请求拖拽预览。** 会话完整加载时按精确像素/行比例映射，部分加载时按序号与块内进度平滑映射；拖拽期间仅展示 `X / Y` 悬浮气泡而不发请求，松手后直接跳转目标消息区间（GUI 同步保留右侧 6px 无边框窗口缩放热区）。\n- **可点击 `N / 总数` 快捷跳转。** 在 GUI/WebUI `StatusLine` 及 TUI 底栏的上下文用量左侧新增当前可见最底消息序号与总数指示器：GUI/WebUI 点击弹出跳转输入框，TUI 点击预填 `/jump `（配套新增 `/jump <N>` 命令）。\n\n## StatusLine 横向滚动（`ref-gui`、`ref-web`）\n\n- **窄屏防裁切与滚轮横移。** GUI（`StatusLine.qml`）与 WebUI（`StatusLine.vue`）在窄视口下支持横向滚动与边缘渐隐提示，避免状态胶囊、跳转按钮与上下文用量被截断或错位换行。\n\n## 悬浮迷你面板底栏精简（`ref-gui`）\n\n- **与分屏卡片一致的收起态（`FloatingBallWindow.qml`）。** 移除输入框收起时独立的底部“显示输入框”条，收起后仅保留 `StatusLine`，点击 `StatusLine` 非按钮区域或直接键入字符即可唤起输入框。\n\n## WebUI 手机竖屏设置与配置编辑器修复（`ref-web`）\n\n- **窄屏表单排版优化。** 修复 `SettingsDialog.vue`、`FormRow.vue`、`ProvidersSection.vue`、`AgentsSection.vue` 等配置子编辑器在手机竖屏下的换行重叠与窄列单字竖排挤压问题。\n\n## 验证\n\n- **GitHub Actions CI（9/9 任务全部通过）：** `fmt + clippy`（Ubuntu）、`web (types, lint, tests, generated files)`（Ubuntu）、`test`（`ubuntu-24.04`、`macos-15`、`windows-2025`）、`gui`（`ubuntu-24.04`、`windows-2025`、`macos-15-intel`）以及 `gui tests with ASan and UBSan`（Ubuntu）。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.2.6-rc.1-aarch64-apple-darwin.tar.gz",
+      "size": 67591134,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.1/ref-all-v0.2.6-rc.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "fa4826851f2e037da8991f502eea9bcd212509176aacfb26c5b19dcc89b09129"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.1-aarch64-pc-windows-msvc.zip",
+      "size": 58846848,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.1/ref-all-v0.2.6-rc.1-aarch64-pc-windows-msvc.zip",
+      "sha256": "9746843977dc156cec566419d024c05df763c9297f2af33acc962e2bdb67e3b4"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 72301298,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.1/ref-all-v0.2.6-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "689661a7e0c15267a8d1d05e581f78e5156135379feddff9acf0aa975aa8e3e3"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.1-x86_64-apple-darwin.tar.gz",
+      "size": 69430605,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.1/ref-all-v0.2.6-rc.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "9e804072024c4447db7ec31e7439632664d71c248d0deb188fa5e68e2554b154"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.1-x86_64-pc-windows-msvc.zip",
+      "size": 56710504,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.1/ref-all-v0.2.6-rc.1-x86_64-pc-windows-msvc.zip",
+      "sha256": "c768482b52fc13bc5cfd64aa8b8a743bb4ccb32f2daec1f4118f13616c31a4da"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 73363759,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.1/ref-all-v0.2.6-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "c4c3a0100ba5cd8122f1c6e4b3bdfe256b9b87b335002dda6b334fa44051a156"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.1-aarch64-apple-darwin.tar.gz",
+      "size": 59064697,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.1/ref-gui-v0.2.6-rc.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "0f770a091f62b799b2acadbea29a67b9c4a852ea3ee0c571b4c405d6ef5dc42b"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.1-aarch64-pc-windows-msvc.zip",
+      "size": 50612835,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.1/ref-gui-v0.2.6-rc.1-aarch64-pc-windows-msvc.zip",
+      "sha256": "365f959afa2294ee678d7e70a16fcf2f33a435772fcbaa1461f76ab4a28231f9"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 63219574,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.1/ref-gui-v0.2.6-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "bede3546f549cfdfb924f429ad76f8ad4dc8f8cf0b34d5fb2372cda74005b5d2"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.1-x86_64-apple-darwin.tar.gz",
+      "size": 60316148,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.1/ref-gui-v0.2.6-rc.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "42b77656a6c95ed8688ac874cc8d1368d29e2e784b6ed5f515f65142b4062711"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.1-x86_64-pc-windows-msvc.zip",
+      "size": 48237131,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.1/ref-gui-v0.2.6-rc.1-x86_64-pc-windows-msvc.zip",
+      "sha256": "35e95ae5a5d45715b697dc49525e66d36822663560b53fe1f8043f701418d54b"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 63836226,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.1/ref-gui-v0.2.6-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "117a671057dc4006ccc976b3a9e84363f32178800e5be9ec8062288444b15c56"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.1-aarch64-apple-darwin.tar.gz",
+      "size": 14075319,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.1/ref-tui-v0.2.6-rc.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "2a1b7d437977ffe8112ccdb3cbffe8709afaaf1379acbfc894f776ecdc1026e0"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.1-aarch64-pc-windows-msvc.zip",
+      "size": 13784818,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.1/ref-tui-v0.2.6-rc.1-aarch64-pc-windows-msvc.zip",
+      "sha256": "b533748902ebeef8317f0361184bc57901388a694d019effef3775646cf23f05"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 14811821,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.1/ref-tui-v0.2.6-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "340b9b300194842328c83a0385bfb8dc2ddcdc9c508d1f6d15feb4ff7eacec26"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.1-x86_64-apple-darwin.tar.gz",
+      "size": 15184327,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.1/ref-tui-v0.2.6-rc.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "b7539f2f634a631958beb3bee184ea508dee18ee3e689fbed2826f0766152cd0"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.1-x86_64-pc-windows-msvc.zip",
+      "size": 14554877,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.1/ref-tui-v0.2.6-rc.1-x86_64-pc-windows-msvc.zip",
+      "sha256": "8ad9617e824710b54e48519f37aa22cf67f428f1882725e3309ac28de73565e9"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 15692698,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.1/ref-tui-v0.2.6-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "81be3fd077458cdf25287f4b0ad1b92a49eb9fe3eab703453890b57ebfc47cc2"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.1-aarch64-apple-darwin.tar.gz",
+      "size": 16000029,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.1/ref-web-v0.2.6-rc.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "f19b4c8c1fbcda024f86174f2699d5c4ebdbc9b8ae2b2585d34c40dcb2bcb74f"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.1-aarch64-pc-windows-msvc.zip",
+      "size": 15644787,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.1/ref-web-v0.2.6-rc.1-aarch64-pc-windows-msvc.zip",
+      "sha256": "e6b12cd73f362884109731eafd1d2df814da7bca6462ae4af3df9485161ed780"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 16292748,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.1/ref-web-v0.2.6-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "e6554cd558b041d63bc53c24b403b222c64a7b7c44daa7ef3749d43d6261e537"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.1-x86_64-apple-darwin.tar.gz",
+      "size": 16899861,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.1/ref-web-v0.2.6-rc.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "17fd72c1d1f512f5e32bfe687f733c22d2b2a1230c041ec018a30c940dc2a34c"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.1-x86_64-pc-windows-msvc.zip",
+      "size": 16291568,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.1/ref-web-v0.2.6-rc.1-x86_64-pc-windows-msvc.zip",
+      "sha256": "2b6b9ed41b31bb81331d183a4ad5ecf4a80063021e65f507664ff770628556eb"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 17210816,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.1/ref-web-v0.2.6-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "090aceda5ce53583c60f969c0c7ba439457b400f1e22c0111c88a11b4c83042f"
+    }
+  ]
+}

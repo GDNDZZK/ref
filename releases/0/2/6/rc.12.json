@@ -1,0 +1,154 @@
+{
+  "tag": "v0.2.6-rc.12",
+  "name": "v0.2.6-rc.12",
+  "published_at": "2026-12-07T06:20:25Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.6-rc.12",
+  "body": "# ref 0.2.6-rc.12\n\nChanges since `v0.2.6-rc.11`:\n\n- **Display `<provider>/` prefix on model labels (`ref-gui`, `ref-web`, `ref-tui`).**\n  - Prefixed non-empty provider IDs (`<provider>/<model>`) on assistant message metadata rows across GUI, WebUI, and TUI, as well as the composer model chip in GUI and WebUI (matching TUI's existing composer footer provider display).\n  - Preserves models without a provider as-is without a leading slash, and preserves model IDs that already contain `/` (e.g. `openrouter/anthropic/claude-sonnet-4`).\n- **Fix WebUI message window pagination lock-up and `jumpToLatest()` truncation (`ref-web`).**\n  - Fixed `ChatSession.loadNewer()` misinterpreting server `PAGE_BYTES` (`1 MiB`) forward-page truncation (`page.end_seq < endSeq`) as reaching the end of the session, which previously overwrote `totalMessages` with `loadedEnd` and permanently hid newer messages and scrollbar/jump ranges.\n  - Updated `ChatSession.jumpToLatest()` to re-attach via `api.attach()` (matching `ref-gui`) so jumping to the latest messages always loads the newest tail page and authoritative `total_messages` without being truncated mid-way by `PAGE_BYTES`, with a `detached` guard to avoid leaking subscriptions.\n  - Fixed `Transcript.prependPage()`'s empty-page head-alignment branch so it preserves unloaded tail message counts instead of resetting `totalMessages` to resident length.\n- **Fix GUI Mermaid flowchart layout failure (`%TypedArray%.prototype.sort` polyfill) and propagate rasterization/spec diagnostics (`ref-gui`).**\n  - Added an ECMA-262-compliant `%TypedArray%.prototype.sort` polyfill (supporting both numeric default ordering and stable comparator sorting, including `subarray` views) to the Qt `QJSEngine` initialization in `mermaid_renderer.cpp`, resolving the `Property 'sort' of object ... is not a function` failure during `pele@1.13.0` layout of flowcharts (such as `flowchart TD` diagrams with `subgraph`s).\n  - Extended `rasterizeMermaidSvg()` to report explicit failure reasons (empty SVG, XML/SVG parse diagnostics, empty logical size, or raster allocation failure) and propagate them through `MermaidService` (`m_errors` / `diagramFailed`) without poisoning cached SVGs, so `CodeBlock` displays the exact error detail instead of a bare fallback banner.\n  - Added regression test coverage in `tst_mermaid` for rasterization diagnostics, unknown-key propagation, and multi-line Chinese `flowchart TD` diagrams with subgraphs and edge labels across light and dark themes.\n\n---\n\n# ref 0.2.6-rc.12（简体中文）\n\n相比 `v0.2.6-rc.11` 的本次改动：\n\n- **统一在模型名称前显示 `<provider>/` 供应商前缀（`ref-gui`、`ref-web`、`ref-tui`）。**\n  - 在 GUI、WebUI、TUI 的助手消息元信息行，以及 GUI、WebUI 的输入框模型标签中，对非空供应商统一前缀显示 `<provider>/<model>`（TUI 底部输入框栏此前已显示供应商）。\n  - 无供应商时保持原样不加斜杠；模型 ID 本身含 `/` 时仍完整保留供应商前缀（如 `openrouter/anthropic/claude-sonnet-4`）。\n- **修复 WebUI 长会话消息窗口总数锁死与跳到最新截断问题（`ref-web`）。**\n  - 修复 `ChatSession.loadNewer()` 将服务端 `PAGE_BYTES`（`1 MiB`）字节上限提前截断（`page.end_seq < endSeq`）误判为已到会话末尾的问题；此前该误判会用 `loadedEnd` 覆写 `totalMessages`，导致新消息永久不可见、滚动条与跳转弹窗锁死在旧总数。\n  - 将 `ChatSession.jumpToLatest()` 改为与 `ref-gui` 一致的 `api.attach()` 拉取方式，直接获取最新尾部消息与权威 `total_messages`，不再被正向切片的 `1 MiB` 上限截断在半路，并补充 `detached` 守卫防止状态错位。\n  - 修复 `Transcript.prependPage()` 空页对齐分支在存在未加载尾部消息时错误丢弃尾部总数的问题。\n- **修复 GUI Mermaid 流程图布局失败（补齐 `%TypedArray%.prototype.sort` polyfill）并完善光栅化与缺失 spec 错误回传（`ref-gui`）。**\n  - 在 `mermaid_renderer.cpp` 的 Qt `QJSEngine` 初始化 polyfill 中补齐符合 ECMA-262 语义的 `%TypedArray%.prototype.sort`（涵盖数值默认排序与稳定比较器排序，支持 `subarray` 视图），解决 `pele@1.13.0` 在布局流程图（如含 `subgraph` 的 `flowchart TD`）时因 V4 缺少 `TypedArray.prototype.sort` 而触发 `Property 'sort' of object ... is not a function` 的渲染失败根因。\n  - 为 `rasterizeMermaidSvg()` 补充具体失败诊断信息（空 SVG、XML/SVG 解析报错、空逻辑尺寸、图像分配失败），并在 `MermaidService` 中回传至 `m_errors` 与 `diagramFailed`（且不污染已缓存的有效 SVG），避免 `CodeBlock` 仅显示裸文案「图表渲染失败」而缺少具体原因。\n  - 在 `tst_mermaid` 中补充光栅化诊断、未知 key 错误传播，以及含 `subgraph`、边标签与中文多行换行的 `flowchart TD` 明暗主题回归测试。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.2.6-rc.12-aarch64-apple-darwin.tar.gz",
+      "size": 69241059,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.12/ref-all-v0.2.6-rc.12-aarch64-apple-darwin.tar.gz",
+      "sha256": "e9707c68035c4de097a152f79fb3563461cd11e4c99dea0b4ac914c3add1baa4"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.12-aarch64-pc-windows-msvc.zip",
+      "size": 60486799,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.12/ref-all-v0.2.6-rc.12-aarch64-pc-windows-msvc.zip",
+      "sha256": "5aaa1322547396c496f63f00be62a559d844654a0febb295fda6aae91efa61af"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.12-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 74024038,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.12/ref-all-v0.2.6-rc.12-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "96d569147d2e52ef2037e43ab327886acd3ad7828670d817e9c9a100620fd357"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.12-x86_64-apple-darwin.tar.gz",
+      "size": 71111855,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.12/ref-all-v0.2.6-rc.12-x86_64-apple-darwin.tar.gz",
+      "sha256": "c29563755988e47e0354d98745e50870438f68d6dc1d4c790d1b34bec1823894"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.12-x86_64-pc-windows-msvc.zip",
+      "size": 58366801,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.12/ref-all-v0.2.6-rc.12-x86_64-pc-windows-msvc.zip",
+      "sha256": "2ab949f0e59696ba8571f6d5b77b872a975d3d9a7add72589fe3dee00605c546"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.12-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 75137860,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.12/ref-all-v0.2.6-rc.12-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "b48a8284dab698d0e724001e89afec2b8ff38599d85ec18707e7aba54f7b3289"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.12-aarch64-apple-darwin.tar.gz",
+      "size": 59735505,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.12/ref-gui-v0.2.6-rc.12-aarch64-apple-darwin.tar.gz",
+      "sha256": "b26d02647e3172bc1e50b3f6ff09859aa1dac70384e7443ab038fda99857b1c9"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.12-aarch64-pc-windows-msvc.zip",
+      "size": 51273634,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.12/ref-gui-v0.2.6-rc.12-aarch64-pc-windows-msvc.zip",
+      "sha256": "c38ae019ad24e212f9033ee1fda3a881cb95ba2f70f680bad131c95e8bdd8bd1"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.12-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 63997958,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.12/ref-gui-v0.2.6-rc.12-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "216ea41d358ed0d61a0b27a7809a02c6fe830f9ed484fb2079e91f8b325fa446"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.12-x86_64-apple-darwin.tar.gz",
+      "size": 61000852,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.12/ref-gui-v0.2.6-rc.12-x86_64-apple-darwin.tar.gz",
+      "sha256": "c8d8f4434eca7a728012aae0b3c14818c6ba1c72a89f583d013884cb4c8deba5"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.12-x86_64-pc-windows-msvc.zip",
+      "size": 48911620,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.12/ref-gui-v0.2.6-rc.12-x86_64-pc-windows-msvc.zip",
+      "sha256": "5a2b60177957c9fcdf0ea73bc3659f9df1dac69639d59e724b352872829b8192"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.12-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 64615685,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.12/ref-gui-v0.2.6-rc.12-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "bcceb7eb5e7a807022be150718152d7da4132676cb629593dbd481c2e3d774cf"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.12-aarch64-apple-darwin.tar.gz",
+      "size": 14221804,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.12/ref-tui-v0.2.6-rc.12-aarch64-apple-darwin.tar.gz",
+      "sha256": "2055f7e4d8072f6e89bee283279078ab946a390dc622395999cb309ef70fc2a8"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.12-aarch64-pc-windows-msvc.zip",
+      "size": 13945764,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.12/ref-tui-v0.2.6-rc.12-aarch64-pc-windows-msvc.zip",
+      "sha256": "bbc50cda858fd027504f8b35ee0885b0a12934850e4d090b05ea6778646f6ed8"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.12-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 14928752,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.12/ref-tui-v0.2.6-rc.12-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "77a04d83498a6873bf1a2736a1fa128178acb09a4eef3a19f34819e6b72a742e"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.12-x86_64-apple-darwin.tar.gz",
+      "size": 15323186,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.12/ref-tui-v0.2.6-rc.12-x86_64-apple-darwin.tar.gz",
+      "sha256": "29b0da0abdc6949b8e310d1919db16ab748c813a94f2ca2aeba45132c8ca3593"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.12-x86_64-pc-windows-msvc.zip",
+      "size": 14713830,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.12/ref-tui-v0.2.6-rc.12-x86_64-pc-windows-msvc.zip",
+      "sha256": "6dc3bcec0c8764e6ae329038c45a5a40fdde96599e6636fce76b782cb89c9b77"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.12-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 15834463,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.12/ref-tui-v0.2.6-rc.12-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "b7b5dc9f8ceac8e89a6415bae603984da0c1333c40c6b21f9c43d739187a1fc6"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.12-aarch64-apple-darwin.tar.gz",
+      "size": 17054993,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.12/ref-web-v0.2.6-rc.12-aarch64-apple-darwin.tar.gz",
+      "sha256": "902bc9af7f9eac124bb9196b75b7c0dc303f4ee14e7ed4effc55730ad543df3e"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.12-aarch64-pc-windows-msvc.zip",
+      "size": 16737211,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.12/ref-web-v0.2.6-rc.12-aarch64-pc-windows-msvc.zip",
+      "sha256": "78fe5443347779cf96f88b2e253a35e8aa8ef7d734fbe5c1a6c6ba333519696c"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.12-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 17349422,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.12/ref-web-v0.2.6-rc.12-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "0daa9f034db7cf7540a9642f2f070c8af8df949ef9cd2f585b4f7bcbf4e38e35"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.12-x86_64-apple-darwin.tar.gz",
+      "size": 17972617,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.12/ref-web-v0.2.6-rc.12-x86_64-apple-darwin.tar.gz",
+      "sha256": "3213de0c17ff1d41bc0931ef3a43f998cfa4456162e7ca61446bb5af38f1c3ce"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.12-x86_64-pc-windows-msvc.zip",
+      "size": 17389699,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.12/ref-web-v0.2.6-rc.12-x86_64-pc-windows-msvc.zip",
+      "sha256": "5b8ee1deba18b6d5225d2c173fecce4a8471c84ae8a21c4106ebadd193521c31"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.12-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 18284715,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.12/ref-web-v0.2.6-rc.12-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "cd86034429ac125cf8108392b028aa1e75f649384167c607fcdf0f2bf461717f"
+    }
+  ]
+}

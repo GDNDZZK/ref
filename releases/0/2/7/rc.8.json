@@ -1,0 +1,154 @@
+{
+  "tag": "v0.2.7-rc.8",
+  "name": "v0.2.7-rc.8",
+  "published_at": "2026-12-13T07:50:52Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.7-rc.8",
+  "body": "# ref 0.2.7-rc.8\n\nChanges since `v0.2.7-rc.7`:\n\n- **`ref_update` harness tool for the built-in `ref` agent (`ref-config`, `ref-server`).**\n  - Added restricted `ref_update` tool (`status`, `check`, `releases`, `notes`, `apply`) visible only to `ref` by default.\n  - Supports reading full release notes and changelogs for any historical or current version (`action=\"notes\"` with leading-`v` normalization) and paginated release browsing (`action=\"releases\"`).\n  - Enforces explicit user confirmation before self-update via both `REF_PROMPT` guidance and a default `Ask` permission rule on `ref_update` (`action=\"apply\"`).\n- **TUI `/update` two-level autocomplete & interactive Release Notes browser (`ref`).**\n  - Added two-level slash-argument autocomplete for `/update ` (`check` / `notes` / `apply`) and `/update notes|apply <tag>`, with cached release tags, failure backoff, and deferred submit on `apply` so `Enter` completes without immediately triggering an update.\n  - `/update notes` now opens an interactive release catalog (`Kind::Releases`) with `Stable` / `Pre-release` / `Current` / `Latest` labels, `Tab` prerelease toggle (auto-enabled on prerelease builds), `Load more releases…` pagination, `Enter` to read Markdown release notes, and `Esc` to return to the catalog; displays `fmt_ago` relative dates in the list and localized full `MMM d, yyyy HH:mm:ss` timestamps in the detail header.\n- **Update dialog, sidebar & settings polish and GUI/WebUI parity (`ref-gui`, `ref-web`).**\n  - Fixed GUI Release Notes **Load more** resetting the catalog scrollbar to the top by switching `UpdateDialog.qml` to an incrementally synced `ListModel`.\n  - Defaulted **Include prereleases** ON when running a prerelease build (`0.2.7-rc.*`, excluding `-dev`), unified default selection across all three clients (select the current version if on page 1, else the newest visible release under the active filter; re-select on prerelease toggle; preserve selection on **Load more**), fixed the `Latest` badge to track the newest visible release, and added `Stable` / `正式版` pills alongside `Pre-release` / `预发布`.\n  - Unified release dates across GUI and WebUI: the left catalog reuses app-wide bilingual relative time (`just now` / `刚刚`, `Yesterday` / `昨天`, `Nov 27` / `11月27日`, etc.), and the right detail header shows localized full 24-hour date & time (`Dec 12, 2026 20:15:30` / `2026年12月12日 20:15:30`).\n  - Aligned WebUI Sidebar footer and Settings dialog with GUI: the sidebar update button now appears only when an update is available (matching icon order), Settings adds a dedicated Updates section with status summary, **Check** (respecting prerelease builds and `ref.json` `update.prerelease`), and **Release notes… / Update…**, and unified Chinese wording (`更新与发布说明`).\n- **Chat spacing, full-viewport Lightbox zoom, running-session row & GUI history pagination fixes (`ref-gui`, `ref-web`, `CI`).**\n  - Unified bottom gaps for self-contained `peer`/`spawn` cards and `compaction` dividers (`6 px`) and matched `turnGap` (`6 px`) so turn dividers sit symmetrically above and below with pure bottom-margin ownership.\n  - Allowed zoomed Lightbox images and Mermaid SVGs (`MermaidSvgItem` viewport-level vector rendering) to expand across the entire modal viewport with controls and a contrasted caption pill layered cleanly on top (`z: 10` / `z-index: 2`).\n  - Moved the hover **Close** button on running session sidebar rows to the second line (right of the subtitle) so the **Pin** button and todo status stay stationary on row 1, preventing accidental closes.\n  - Fixed GUI `loadOlder` (`prependPage`) jumping to the top of newly loaded pages and overlapping ghost delegates by performing an atomic window reset with model detach across `prependPage` (working around Qt 6 `ListView` + `header` phantom row-0 overlap) and restoring the scroll anchor precisely on the previously viewed message.\n  - Configured Windows GUI CTest targets to emit first-run QtTest logs directly (`-o -,txt` plus per-test log file) and removed the CI Windows rerun loop.\n\n---\n\n# ref 0.2.7-rc.8（简体中文）\n\n相比 `v0.2.7-rc.7` 的本次改动：\n\n- **内置 `ref` 智能体新增 `ref_update` 更新工具（`ref-config`、`ref-server`）。**\n  - 新增受限内置工具 `ref_update`（支持 `status`、`check`、`releases`、`notes`、`apply`），默认仅对 `ref` 智能体可见。\n  - 支持查询任意历史版本或当前版本的完整更新日志（`action=\"notes\"` 自动规范化前导 `v`），以及分页浏览发行版列表（`action=\"releases\"`）。\n  - 通过 `REF_PROMPT` 提示词规范与默认 `Ask` 权限规则（针对 `ref_update` 的 `action=\"apply\"`）双重保障自更新前必须获得用户明确确认。\n- **TUI `/update` 两级自动补全与交互式更新日志浏览器（`ref`）。**\n  - 为 `/update `（`check` / `notes` / `apply`）与 `/update notes|apply <tag>` 新增两级斜杠参数自动补全，内置版本标签缓存、失败退避机制，并对 `apply` 延迟提交，确保按 `Enter` 补全版本号时不会误触发更新。\n  - `/update notes` 现改为打开交互式发行版目录（`Kind::Releases`），展示 `Stable` / `Pre-release` / `Current` / `Latest` 标签，支持按 `Tab` 切换是否包含预览版（预览版构建默认开启）、`Load more releases…` 分页加载、按 `Enter` 阅读 Markdown 更新日志、按 `Esc` 返回目录；列表使用 `fmt_ago` 相对时间，详情标题栏展示本地化完整 `MMM d, yyyy HH:mm:ss` 时间戳。\n- **更新弹窗、侧边栏与设置页打磨及 GUI / WebUI 对齐（`ref-gui`、`ref-web`）。**\n  - 修复 GUI 更新日志点击「加载更多」时左侧列表滚动条跳回顶部的问题，将 `UpdateDialog.qml` 改为增量同步的 `ListModel`。\n  - 运行预览版构建（`0.2.7-rc.*`，不含 `-dev`）时默认开启「包含预览版」；统一三端默认选中策略（当前版本在第一页时选中当前版本，否则选中当前筛选下的最新版本；切换预览版开关时重新选中；点击「加载更多」时保留当前选中项）；修复 `Latest` 徽标使其始终跟随当前可见列表中的最新版本，并在 `Pre-release` / `预发布` 旁补齐 `Stable` / `正式版` 标签。\n  - 统一 GUI 与 WebUI 的版本日期显示：左侧目录复用全局中英相对时间格式（`just now` / `刚刚`、`Yesterday` / `昨天`、`Nov 27` / `11月27日` 等），右侧详情标题栏显示本地化完整 24 小时日期时间（`Dec 12, 2026 20:15:30` / `2026年12月12日 20:15:30`）。\n  - 对齐 WebUI 侧边栏底部与设置弹窗至 GUI：侧边栏更新按钮仅在有可用更新时显示（图标顺序一致）；设置页新增独立「更新与发布说明」区块，包含状态摘要、**检查更新**（遵循预览版构建及 `ref.json` 的 `update.prerelease` 配置）和 **查看更新日志… / 更新…** 入口，并统一中文文案。\n- **对话间距、全视口灯箱缩放、运行中会话行与 GUI 历史分页修复（`ref-gui`、`ref-web`、`CI`）。**\n  - 统一独立 `peer` / `spawn` 卡片与 `compaction` 压缩分隔线的底部间距（`6 px`），并将 `turnGap` 对齐为 `6 px`，以纯底边距归属确保轮次分隔线上下对称。\n  - 允许灯箱中放大的图片与 Mermaid SVG（`MermaidSvgItem` 视口级矢量渲染）铺满整个模态视口，顶部控制栏与高对比度标题胶囊清晰悬浮于最上层（`z: 10` / `z-index: 2`）。\n  - 将侧边栏运行中会话行的悬停 **关闭** 按钮移至第二行（副标题右侧），使第一行的 **置顶** 按钮与待办状态保持静止，防止误触关闭。\n  - 修复 GUI `loadOlder`（`prependPage`）加载更早历史时跳回新页顶部及委托重叠残影的问题：在 `prependPage` 期间通过模型解绑执行原子窗口重置（规避 Qt 6 `ListView` + `header` 的第 0 行幽灵重叠问题），并精确将滚动锚点恢复到先前查看的消息。\n  - 配置 Windows GUI CTest 目标在首轮运行时直接输出 QtTest 日志（`-o -,txt` 及逐测试日志文件），并移除 CI 中的 Windows 重跑循环。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.2.7-rc.8-aarch64-apple-darwin.tar.gz",
+      "size": 73017291,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.8/ref-all-v0.2.7-rc.8-aarch64-apple-darwin.tar.gz",
+      "sha256": "2f395bb66d8fefacf7aaf4a67a66bef19a332d724e9ba7d4eb37f746ff7ac896"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.8-aarch64-pc-windows-msvc.zip",
+      "size": 63962874,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.8/ref-all-v0.2.7-rc.8-aarch64-pc-windows-msvc.zip",
+      "sha256": "7466e37aebb83eda49ce99272d7cda3d6e87d5df53bae78b637101c5dfcba5f5"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.8-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 78066975,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.8/ref-all-v0.2.7-rc.8-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "448c3fcf0aa9a7833d8132a4735262092ff4a601a42f73b2fb37d4ecfa796d9a"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.8-x86_64-apple-darwin.tar.gz",
+      "size": 74895314,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.8/ref-all-v0.2.7-rc.8-x86_64-apple-darwin.tar.gz",
+      "sha256": "0bd2fbd14b7eaa0c15cf5aba1c2e668545704627ee6a9c29fcda82af588941d6"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.8-x86_64-pc-windows-msvc.zip",
+      "size": 62032294,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.8/ref-all-v0.2.7-rc.8-x86_64-pc-windows-msvc.zip",
+      "sha256": "79bc258c285a216c9997f749a145aaeca342c3ff41e8db8e2204066c50feb427"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.8-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 79264793,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.8/ref-all-v0.2.7-rc.8-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "e3642677fa877c8d24dcccbdc008fe02911db86873237c68954e0020b5a0f7c9"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.8-aarch64-apple-darwin.tar.gz",
+      "size": 61562371,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.8/ref-gui-v0.2.7-rc.8-aarch64-apple-darwin.tar.gz",
+      "sha256": "885a6644b12ff6b0abb4b937d4c0dec03765a87c1e5953635cb4db122eec903c"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.8-aarch64-pc-windows-msvc.zip",
+      "size": 52906689,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.8/ref-gui-v0.2.7-rc.8-aarch64-pc-windows-msvc.zip",
+      "sha256": "5357ba06889b1a90053f604aff4c0a2ea6a90135154c8a88c2effa4125a1c7b3"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.8-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 66118077,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.8/ref-gui-v0.2.7-rc.8-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "fc215db2e179d896698624971f383497c3b6198396e2ea914aadf3be4d294e65"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.8-x86_64-apple-darwin.tar.gz",
+      "size": 62848658,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.8/ref-gui-v0.2.7-rc.8-x86_64-apple-darwin.tar.gz",
+      "sha256": "e49119630d44fff4fbc42e63c95b74457d9338a8aa35fc61b2bcb44d74b54f9b"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.8-x86_64-pc-windows-msvc.zip",
+      "size": 50696692,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.8/ref-gui-v0.2.7-rc.8-x86_64-pc-windows-msvc.zip",
+      "sha256": "658511ba052a98bf03ffeb0d51bacd2af250f7674c8c825844e2ca59b982dd82"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.8-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 66799366,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.8/ref-gui-v0.2.7-rc.8-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "fe761bad7dfbfe15cd1c91eb8b52618a3af795412b7f4dc3dd32366e52a23b55"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.8-aarch64-apple-darwin.tar.gz",
+      "size": 14868739,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.8/ref-tui-v0.2.7-rc.8-aarch64-apple-darwin.tar.gz",
+      "sha256": "3eb452f7392ea633ac43acf198bdd2bde2d12642118642aae6fe7ffed0beeb0f"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.8-aarch64-pc-windows-msvc.zip",
+      "size": 14486266,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.8/ref-tui-v0.2.7-rc.8-aarch64-pc-windows-msvc.zip",
+      "sha256": "add15d6043f05c799b4fb50a958ffe55686162f552b4a2ff74fde83ebe77ed88"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.8-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 15498841,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.8/ref-tui-v0.2.7-rc.8-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "c198b08158b356f30076f7c3f83acfb763047429d578ad27d04434bc4f7f26a9"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.8-x86_64-apple-darwin.tar.gz",
+      "size": 15956064,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.8/ref-tui-v0.2.7-rc.8-x86_64-apple-darwin.tar.gz",
+      "sha256": "f259f555a661f9eb53ff50dcbf2272038d5c4930e690394338917e6512764e40"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.8-x86_64-pc-windows-msvc.zip",
+      "size": 15390714,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.8/ref-tui-v0.2.7-rc.8-x86_64-pc-windows-msvc.zip",
+      "sha256": "61675541dfad8798351cabcf3886a58851dc76dc9c6570adafa78d1504716962"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.8-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 16487820,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.8/ref-tui-v0.2.7-rc.8-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "62dd4d0b4fb505e12a3b948a7f8e2a36208e85a704807584d506a040b03fe3cf"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.8-aarch64-apple-darwin.tar.gz",
+      "size": 19264427,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.8/ref-web-v0.2.7-rc.8-aarch64-apple-darwin.tar.gz",
+      "sha256": "23430ed168f1aafdf403556efab322e093a6aa127139986852ad574b176a7c96"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.8-aarch64-pc-windows-msvc.zip",
+      "size": 18820347,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.8/ref-web-v0.2.7-rc.8-aarch64-pc-windows-msvc.zip",
+      "sha256": "377da354bb31925b2cc10cf4c75a9077229cd5476a2447ea9031b27f62fb37f5"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.8-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 19465503,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.8/ref-web-v0.2.7-rc.8-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "c682477a5cc7d464c18bf1af93a2ff065cc5d4d8e336907b79ca81b67f4c2125"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.8-x86_64-apple-darwin.tar.gz",
+      "size": 20121016,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.8/ref-web-v0.2.7-rc.8-x86_64-apple-darwin.tar.gz",
+      "sha256": "290928af378f76f313b3cc87b4706dd5560616f299211ad2325064515d9b38cd"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.8-x86_64-pc-windows-msvc.zip",
+      "size": 19596582,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.8/ref-web-v0.2.7-rc.8-x86_64-pc-windows-msvc.zip",
+      "sha256": "b164e09e0ce595f2a8793e685b6ad3c47497974a0428d7801eed3eea04a55ca9"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.8-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 20466836,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.8/ref-web-v0.2.7-rc.8-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "872be9c0981962bfe4881a59834d6274fceac0f1029bc202e6a34211072d9612"
+    }
+  ]
+}

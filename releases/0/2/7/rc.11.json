@@ -1,0 +1,154 @@
+{
+  "tag": "v0.2.7-rc.11",
+  "name": "v0.2.7-rc.11",
+  "published_at": "2026-12-13T14:32:45Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.7-rc.11",
+  "body": "# ref 0.2.7-rc.11\n\nChanges since `v0.2.7-rc.10`:\n\n- **Strict SemVer sorting for GitHub release catalog (`ref-server`, reflected in `ref-gui`, `ref-web`, `ref`, and `ref_update`).**\n  - Updated `crates/server/src/update/github.rs` (`list_releases`) to fetch up to 5 pages of 100 releases (`500` total), filter drafts/prereleases, deduplicate by `tag_name`, and sort globally by strict SemVer 2.0.0 descending (with `published_at` and `tag_name` tie-breakers) before slicing the requested page.\n  - Fixes GitHub Releases API same-day lexicographical ordering quirks (e.g. `v0.2.7-rc.9`, `v0.2.7-rc.8`, `v0.2.7-rc.10`), ensuring the newest version always ranks first and matches the **Latest** badge across all frontends without cross-page inversions.\n  - Increased `PRERELEASE_CHECK_PER_PAGE` from `15` to `30` in `check_latest_release` for higher same-day pre-release resilience, and added unit tests covering SemVer sorting, deduplication, and multi-page slicing.\n\n---\n\n# ref 0.2.7-rc.11（简体中文）\n\n相比 `v0.2.7-rc.10` 的本次改动：\n\n- **修复更新与发布说明列表排序错乱（`ref-server`，同步生效于 `ref-gui`、`ref-web`、`ref` TUI 与 `ref_update`）。**\n  - 重构 `crates/server/src/update/github.rs` 的 `list_releases`：按每页 100 条（上限 5 页，共 500 条）拉取后过滤草稿/预发布并按 `tag_name` 去重，全局按严格 SemVer 2.0.0 降序（同版本再按 `published_at`、`tag_name` 降序）排列后再切出当前页。\n  - 修复 GitHub Releases API 同日预发布按标签字典序返回（如 `v0.2.7-rc.9`、`v0.2.7-rc.8`、`v0.2.7-rc.10`）导致的列表乱序、跨页错位以及「最新」标签与顶部检测结果不一致问题。\n  - 将 `check_latest_release` 的预发布探测页宽从 `15` 提升至 `30`，并补充 SemVer 降序排序、去重与分页切片单元测试。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.2.7-rc.11-aarch64-apple-darwin.tar.gz",
+      "size": 73174561,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.11/ref-all-v0.2.7-rc.11-aarch64-apple-darwin.tar.gz",
+      "sha256": "e57fc9df02236753e0d9774a543d1751c094a104145bf44ad1c1bc8f152f58ca"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.11-aarch64-pc-windows-msvc.zip",
+      "size": 64140719,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.11/ref-all-v0.2.7-rc.11-aarch64-pc-windows-msvc.zip",
+      "sha256": "af097d0834e8fc96f98aef75e3cdf45d4b6294a327a5fc4dba298cc70892e567"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.11-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 78263263,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.11/ref-all-v0.2.7-rc.11-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "acab583a286d014cd013da9d53daea1264a5942629a4d387cd5fc426ae034277"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.11-x86_64-apple-darwin.tar.gz",
+      "size": 75027105,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.11/ref-all-v0.2.7-rc.11-x86_64-apple-darwin.tar.gz",
+      "sha256": "6bc3d729184d501ad1ce0356678b17e6891d1075475bd951b6b66ce9ab75c61f"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.11-x86_64-pc-windows-msvc.zip",
+      "size": 62191239,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.11/ref-all-v0.2.7-rc.11-x86_64-pc-windows-msvc.zip",
+      "sha256": "4ccbf6bfb1f69cddc7fa5a816ed761c481900661e97cda373f49dbb219c734fe"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.11-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 79470311,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.11/ref-all-v0.2.7-rc.11-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "4056b6178c238e4993c9997b76b8ff90ad4075acdc9c6c562365297fe4df2d94"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.11-aarch64-apple-darwin.tar.gz",
+      "size": 61709852,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.11/ref-gui-v0.2.7-rc.11-aarch64-apple-darwin.tar.gz",
+      "sha256": "a876e9616a02983aa2e9d2aeeac860922bf7d66c497eae6f23ecbe63ffe0a719"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.11-aarch64-pc-windows-msvc.zip",
+      "size": 53081078,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.11/ref-gui-v0.2.7-rc.11-aarch64-pc-windows-msvc.zip",
+      "sha256": "5e936bc6933e5ccf41f040ae988f489cdefe896f1e3794f5a8433f7e9db86a73"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.11-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 66321160,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.11/ref-gui-v0.2.7-rc.11-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "9448248e3ce6e8781ac220b73e552e09fc97f07690b61498522636b3435d6a57"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.11-x86_64-apple-darwin.tar.gz",
+      "size": 62983755,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.11/ref-gui-v0.2.7-rc.11-x86_64-apple-darwin.tar.gz",
+      "sha256": "bf99af7dc6446c8c99baec25a7fce8ed74333a110765dccccf2d3a5daa2259dc"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.11-x86_64-pc-windows-msvc.zip",
+      "size": 50851848,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.11/ref-gui-v0.2.7-rc.11-x86_64-pc-windows-msvc.zip",
+      "sha256": "3494379c1bb865fa8184ca12582346b3bd1f88aa90a0dde3ef9ec458008d4bf0"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.11-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 67009545,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.11/ref-gui-v0.2.7-rc.11-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "5913894f38927fbbf9a1a992fe5dd55a5202fcbd75225a5b5f71f2d2dac02b6b"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.11-aarch64-apple-darwin.tar.gz",
+      "size": 14988391,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.11/ref-tui-v0.2.7-rc.11-aarch64-apple-darwin.tar.gz",
+      "sha256": "47d96eacdb45bcede82a1b57dba30a8e26792cd6b877ebad85d8a144d0fa3453"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.11-aarch64-pc-windows-msvc.zip",
+      "size": 14632725,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.11/ref-tui-v0.2.7-rc.11-aarch64-pc-windows-msvc.zip",
+      "sha256": "1950a1c39ee29e9a2cd5dd865f602708ca2439f5955fb30ff3583cf4e57e6317"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.11-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 15650755,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.11/ref-tui-v0.2.7-rc.11-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "fc40f8de74ea57080d82dbbac5e2bb00b2c35370f5450a592201d754b723f2c7"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.11-x86_64-apple-darwin.tar.gz",
+      "size": 16054374,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.11/ref-tui-v0.2.7-rc.11-x86_64-apple-darwin.tar.gz",
+      "sha256": "a8784a07ec445d2328fa53af968dce5baaa361b63e844f49649ee65d7862d1cc"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.11-x86_64-pc-windows-msvc.zip",
+      "size": 15519881,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.11/ref-tui-v0.2.7-rc.11-x86_64-pc-windows-msvc.zip",
+      "sha256": "fbd9cc151c0f16192c3412346b87f1fb5dae5a749ec440cab19925d812e60afb"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.11-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 16650377,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.11/ref-tui-v0.2.7-rc.11-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "e1d9c1bcaa2db567099498c5da2aa11fba752d02c41d2716a99db84a7d834af8"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.11-aarch64-apple-darwin.tar.gz",
+      "size": 19388881,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.11/ref-web-v0.2.7-rc.11-aarch64-apple-darwin.tar.gz",
+      "sha256": "7aa5f97749db921c8d687195e9cdc52af0b3c49a72a8e89f8985c13776bccca7"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.11-aarch64-pc-windows-msvc.zip",
+      "size": 18970256,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.11/ref-web-v0.2.7-rc.11-aarch64-pc-windows-msvc.zip",
+      "sha256": "37ce22786e2d76e78898e8a7f7a7ecf983ec1d6381e6101083ab4535f4afd850"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.11-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 19621659,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.11/ref-web-v0.2.7-rc.11-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "3ee1a7ad206ca88a7b884db67617deab2ce4874aa5bde85e59a780c74e229476"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.11-x86_64-apple-darwin.tar.gz",
+      "size": 20233723,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.11/ref-web-v0.2.7-rc.11-x86_64-apple-darwin.tar.gz",
+      "sha256": "31a4e2d7afb8c5940ff18e89c0ae4443962cc833474887fe29923e44aa3f56fd"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.11-x86_64-pc-windows-msvc.zip",
+      "size": 19729366,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.11/ref-web-v0.2.7-rc.11-x86_64-pc-windows-msvc.zip",
+      "sha256": "5a716ac0d8d77b36c6ec3fe464b521538691608c1138810bf0d40cd25e424003"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.11-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 20631971,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.11/ref-web-v0.2.7-rc.11-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "22d2ef4fa425dbbc4ba9e029b6d357640d8573b637316441c816db6a9692858a"
+    }
+  ]
+}

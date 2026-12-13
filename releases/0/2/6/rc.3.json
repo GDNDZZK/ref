@@ -1,0 +1,154 @@
+{
+  "tag": "v0.2.6-rc.3",
+  "name": "v0.2.6-rc.3",
+  "published_at": "2026-12-02T08:59:23Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.6-rc.3",
+  "body": "# ref 0.2.6\n\nA performance, navigation, and polish release replacing global chat virtualization with a continuous real-message pagination window across all three clients, removing server-side `layout_metas` attach overhead, adding a unified right-side scrubber and clickable message jump controls, unifying session titles across all surfaces with `/peername` and tool-based title generation, making `StatusLine` horizontally scrollable, streamlining the desktop floating mini-panel, and fixing WebUI mobile/portrait settings & config layouts.\n\n## Continuous Pagination, Right-Side Scrubber & Jump Navigation (`ref-server`, `ref`, `ref-gui`, `ref-web`)\n\n- **Server attach/load bottleneck removed (`ref-server`).** Stopped scanning and transmitting full-session `layout_metas` during `get_or_load`, `Attach`, and `Reset` while keeping O(1) `total_messages` tracking and full wire compatibility (`PROTOCOL_VERSION = 6`).\n- **Real-message sliding window (`ref`, `ref-gui`, `ref-web`).** Removed global placeholder virtualization (`SkeletonBlock`, height/line estimators, placeholder slots, and virtual spacers) in favor of a continuous resident window `[loadedStart, loadedEnd)` + `totalMessages`. Page size now follows `messageWindowSize` (`min(W, 1000)` when `W > 0`, `100` when `W = 0`; default `100`, step `50`) with `2 × W` hysteresis eviction to avoid boundary ping-pong.\n- **Unified right-side scrubber with zero-request preview & anti-jitter stabilization.** Uses exact pixel/row ratios when the full conversation is loaded, and stabilizes partial-window progress and thumb size using visible message sequence + fractional overlap while freezing updates across pagination anchor restoration and jumps. Dragging displays a lightweight `X / Y` preview bubble without issuing network requests and jumps to the target range on release (preserving the 6 px frameless window resize edge in GUI).\n- **Clickable `N / total` message jump with stepper & quick actions.** Added a message position indicator immediately left of the context meter in GUI/WebUI `StatusLine` and the TUI footer; clicking opens a jump popover with a `−`/`+` numeric stepper, `Top`/`Bottom` quick buttons, and a primary `Go` action in GUI/WebUI, or pre-fills `/jump ` in TUI (backed by the new `/jump <N>` command).\n\n## Unified Session Titles, `/peername` & Tool-Based Title Generation (`ref-server`, `ref`, `ref-gui`, `ref-web`)\n\n- **Single title rule across live and history surfaces, with peer name on live sidebar rows.** Unified all client surfaces (sidebar, split tiles, floating mini-panel, browser tab, TUI status/welcome/dialogs, notifications) to display `oneLine(title) || name || dir || id`, eliminating live-vs-history label flips. Live sidebar rows in GUI and WebUI append distinct `peer-name` on line 2 after `dir · elapsed` when no urgent status is shown.\n- **`/rename` edits session title (`Request::SetTitle`); `/peername` edits peer name.** UI rename actions and `/rename` now update `title` (non-unique, persists across history, and guarded by `title_manual` against in-flight auto-title overwrites). Added `/peername [name]` across all three clients and the server (keeping `/peers-name` as an alias) for manually updating unique peer names.\n- **Tool-based title generation (`set_title`) & non-inheriting `small_model` thinking effort.** Automatic title generation now requires the model to submit titles via the `set_title` tool call, ignoring conversational plain-text chatter and preserving the initial prompt-based title if the tool is not called. Title generation no longer inherits session model variants or agent options/reasoning effort when unset; GUI (`ConfigGeneralSection.qml`) and WebUI (`GeneralSection.vue`) now provide a linked variant selector that reads and writes `small_model` in the existing `provider/model#variant` format.\n\n## Horizontally Scrollable StatusLine (`ref-gui`, `ref-web`)\n\n- **Narrow-viewport horizontal scrolling.** `StatusLine` in both GUI (`StatusLine.qml`) and WebUI (`StatusLine.vue`) now scrolls horizontally with wheel/pointer interaction and edge fade indicators when viewport width is tight, keeping status chips, message jump, and context usage accessible without clipping or line wrapping.\n\n## Floating Mini-Panel Streamlining (`ref-gui`)\n\n- **Unified dismissed-composer chrome (`FloatingBallWindow.qml`).** Removed the standalone bottom summon bar when the composer is dismissed, aligning the floating mini-panel with split-view tiles so only `StatusLine` remains at the bottom; clicking non-interactive areas of `StatusLine` or typing summons the composer.\n\n## WebUI Mobile / Portrait Settings & Config Editor Fixes (`ref-web`)\n\n- **Responsive settings and configuration forms.** Fixed narrow/portrait wrapping, overlapping controls, and vertical single-character text squeezing across `SettingsDialog.vue`, `FormRow.vue`, `ProvidersSection.vue`, `AgentsSection.vue`, and config sub-editors.\n- **Button hover animation & notification prompt polish.** Moved ancestor-hover rules in `AnimatedIcon.vue` out of `<style scoped>` (preventing `@vue/compiler-sfc` `:global(...)` selector stripping from applying bell animations to every WebUI `<button>`), and shortened the desktop notification prompt copy.\n\n## Verification\n\n- **GitHub Actions CI (9/9 jobs passed):** `fmt + clippy` (Ubuntu), `web (types, lint, tests, generated files)` (Ubuntu), `test` (`ubuntu-24.04`, `macos-15`, `windows-2025`), `gui` (`ubuntu-24.04`, `windows-2025`, `macos-15-intel`), and `gui tests with ASan and UBSan` (Ubuntu).\n\n---\n\n# ref 0.2.6（简体中文）\n\n0.2.6 聚焦长会话性能、消息导航与交互一致性打磨：全三端取消全局占位虚拟化并切换为连续真实消息分页窗口，消除服务端 `Attach`/`Reset` 的全量 `layout_metas` 扫描开销，提供统一的右侧单滑块拖拽预览与点击跳转入口，全端统一会话标题展示与 `/peername` 命令并改为工具调用生成标题，为 GUI/WebUI `StatusLine` 补齐横向滚动，精简桌面悬浮小窗底栏，并修复 WebUI 设置面板与配置编辑器在手机竖屏下的排版问题。\n\n## 连续分页窗口、右侧单滑块与消息跳转（`ref-server`、`ref`、`ref-gui`、`ref-web`）\n\n- **消除服务端加载与附着瓶颈（`ref-server`）。** `get_or_load`、`Attach` 与 `Reset` 不再扫描和下发全量 `layout_metas`，保留 O(1) `total_messages` 计数与协议完全兼容（`PROTOCOL_VERSION = 6`）。\n- **连续真实消息滑动窗口（`ref`、`ref-gui`、`ref-web`）。** 移除全局占位虚拟化（`SkeletonBlock`、高度/行数估算器、占位槽与虚拟撑高块），改为维护连续真实消息窗口 `[loadedStart, loadedEnd)` 与 `totalMessages`。单次拉取量跟随 `messageWindowSize`（`W > 0` 时为 `min(W, 1000)`，`W = 0` 时为 `100`；默认 `100`，步进 `50`），并通过 `2 × W` 迟滞回收避免边界频繁抖动。\n- **右侧单滑块、零请求拖拽预览与翻页防抖。** 会话完整加载时按精确像素/行比例映射；部分加载时改由视口可见消息序号、行内比例与可见消息分数稳定计算进度和滑块高度，并在翻页锚点恢复与跳转期间冻结更新以消除抖动。拖拽期间仅展示 `X / Y` 悬浮气泡而不发请求，松手后直接跳转目标消息区间（GUI 同步保留右侧 6px 无边框窗口缩放热区）。\n- **可点击 `N / 总数` 快捷跳转（含步进器与到顶/到底）。** 在 GUI/WebUI `StatusLine` 及 TUI 底栏的上下文用量左侧新增当前可见最底消息序号与总数指示器：GUI/WebUI 点击弹出包含 `−`/`+` 数字步进器、“到顶/到底”快捷按钮与主“跳转”按钮的弹层，TUI 点击预填 `/jump `（配套新增 `/jump <N>` 命令）。\n\n## 会话标题统一、`/peername` 与工具调用生成标题（`ref-server`、`ref`、`ref-gui`、`ref-web`）\n\n- **活跃与历史全端统一主标题，侧栏活跃行第二行附带 Peer 名称。** 全三端所有会话标题位（侧栏、分屏卡片、桌面悬浮球、浏览器标签页、TUI 状态栏/欢迎页/弹窗、系统通知）统一按 `oneLine(title) || name || dir || id` 显示，彻底消除活跃/历史名称倒挂与悬浮球不同步；GUI/WebUI 侧边栏活跃行在无紧急状态时于第二行 `目录 · 耗时` 末尾附带不同于标题的 `peer-name`。\n- **`/rename` 修改标题（`Request::SetTitle`），`/peername` 修改 Peer 名称。** UI 重命名与 `/rename` 统一改为修改会话 `title`（不限制唯一性，并通过 `title_manual` 防止异步自动标题覆盖手改结果）；全三端与服务端新增 `/peername [name]` 命令（保留 `/peers-name` 别名）用于手动修改唯一 Peer 名称。\n- **工具调用提交标题（`set_title`）与 `small_model` 思考强度隔离。** 自动生成会话标题改为要求模型调用 `set_title` 工具提交，模型未调用工具而输出寒暄废话时直接丢弃并保留首行标题；未显式配置思考强度时不再继承会话模型变体或会话 Agent 的推理选项，同时在 GUI（`ConfigGeneralSection.qml`）与 WebUI（`GeneralSection.vue`）配置面板新增联动变体下拉框，直接按原有 `provider/model#variant` 格式读写 `small_model`。\n\n## StatusLine 横向滚动（`ref-gui`、`ref-web`）\n\n- **窄屏防裁切与滚轮横移。** GUI（`StatusLine.qml`）与 WebUI（`StatusLine.vue`）在窄视口下支持横向滚动与边缘渐隐提示，避免状态胶囊、跳转按钮与上下文用量被截断或错位换行。\n\n## 悬浮迷你面板底栏精简（`ref-gui`）\n\n- **与分屏卡片一致的收起态（`FloatingBallWindow.qml`）。** 移除输入框收起时独立的底部“显示输入框”条，收起后仅保留 `StatusLine`，点击 `StatusLine` 非按钮区域或直接键入字符即可唤起输入框。\n\n## WebUI 手机竖屏设置与配置编辑器修复（`ref-web`）\n\n- **窄屏表单排版优化。** 修复 `SettingsDialog.vue`、`FormRow.vue`、`ProvidersSection.vue`、`AgentsSection.vue` 等配置子编辑器在手机竖屏下的换行重叠与窄列单字竖排挤压问题。\n- **按钮悬停动效与桌面通知文案修复。** 将 `AnimatedIcon.vue` 的祖先悬停触发规则移出 `<style scoped>`，修复 `@vue/compiler-sfc` 裁剪 `:global(...)` 后代选择器导致全站按钮悬停异常放大淡出再闪现的问题，并精简桌面通知提示文案。\n\n## 验证\n\n- **GitHub Actions CI（9/9 任务全部通过）：** `fmt + clippy`（Ubuntu）、`web (types, lint, tests, generated files)`（Ubuntu）、`test`（`ubuntu-24.04`、`macos-15`、`windows-2025`）、`gui`（`ubuntu-24.04`、`windows-2025`、`macos-15-intel`）以及 `gui tests with ASan and UBSan`（Ubuntu）。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.2.6-rc.3-aarch64-apple-darwin.tar.gz",
+      "size": 67642050,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.3/ref-all-v0.2.6-rc.3-aarch64-apple-darwin.tar.gz",
+      "sha256": "265b8ea3353fec6c4017680076cd9cbf0273e82f290e0d9e00a3a3940a042c8d"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.3-aarch64-pc-windows-msvc.zip",
+      "size": 58839754,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.3/ref-all-v0.2.6-rc.3-aarch64-pc-windows-msvc.zip",
+      "sha256": "8bf744ee58f068c3aab9425f01c765e4407a09eb266935a321f8633f2ceb5d5d"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.3-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 72342236,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.3/ref-all-v0.2.6-rc.3-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "e68e5ba2411ab0ebfb0d3def466765f0a5e8bed37308fd844c7c00afc96f536c"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.3-x86_64-apple-darwin.tar.gz",
+      "size": 69439096,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.3/ref-all-v0.2.6-rc.3-x86_64-apple-darwin.tar.gz",
+      "sha256": "cdc361683c514898c8ca50cf6c54da1b787e872ee2963d9ed8beaff302e44092"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.3-x86_64-pc-windows-msvc.zip",
+      "size": 56719414,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.3/ref-all-v0.2.6-rc.3-x86_64-pc-windows-msvc.zip",
+      "sha256": "988b1b72a4f3ba936cd1953753246ff503e5ea0051f2a552e0eecb7500ba4a9d"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.3-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 73417261,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.3/ref-all-v0.2.6-rc.3-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "90aad1d101927558cda890180e80e046fc663b6bbac3b1a700c102d115958842"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.3-aarch64-apple-darwin.tar.gz",
+      "size": 59109798,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.3/ref-gui-v0.2.6-rc.3-aarch64-apple-darwin.tar.gz",
+      "sha256": "499f83417c0ef90ca07378a110fc58cc67e6e94830cbe8213f43f23c3f5e035b"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.3-aarch64-pc-windows-msvc.zip",
+      "size": 50626806,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.3/ref-gui-v0.2.6-rc.3-aarch64-pc-windows-msvc.zip",
+      "sha256": "bef12b8a53cf6fa2d3368f565b908de61d47539e711ccac808b9d6c5d1a4b00b"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.3-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 63250655,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.3/ref-gui-v0.2.6-rc.3-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "345899079411d9606d48e957fb864cdf00f8c095239c1459bebeaed30d839824"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.3-x86_64-apple-darwin.tar.gz",
+      "size": 60326750,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.3/ref-gui-v0.2.6-rc.3-x86_64-apple-darwin.tar.gz",
+      "sha256": "0923147ff5a7d3cc75f6e149c0e252a13ebd69d0ab36040931bd8f85c5119b3d"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.3-x86_64-pc-windows-msvc.zip",
+      "size": 48249387,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.3/ref-gui-v0.2.6-rc.3-x86_64-pc-windows-msvc.zip",
+      "sha256": "ace792934dddb4a7da879864feba020b575182a67dab3d4f0c6a96906c51483d"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.3-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 63869229,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.3/ref-gui-v0.2.6-rc.3-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "98a7f85b890e74923d9b3692936903a882a27afb3c8f6a61ce37331fe46bd90a"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.3-aarch64-apple-darwin.tar.gz",
+      "size": 14090578,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.3/ref-tui-v0.2.6-rc.3-aarch64-apple-darwin.tar.gz",
+      "sha256": "a8bc2a9917662f3889634e6f329aae0cb8ec9635f9e170b8bde60824fa23de8a"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.3-aarch64-pc-windows-msvc.zip",
+      "size": 13746623,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.3/ref-tui-v0.2.6-rc.3-aarch64-pc-windows-msvc.zip",
+      "sha256": "d1ce2ec2a9e718e54aafd5d37ac5516a32fca9c0d0287a0025ea0742b37ca820"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.3-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 14798334,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.3/ref-tui-v0.2.6-rc.3-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "031cafab79459db173e4da0b141d04a6331e8c173684d167a81c5132288e6b27"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.3-x86_64-apple-darwin.tar.gz",
+      "size": 15163855,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.3/ref-tui-v0.2.6-rc.3-x86_64-apple-darwin.tar.gz",
+      "sha256": "359d8ebbe3330aa46b3c8f4d72c60e908806654691b8777c43c304dd762afb6e"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.3-x86_64-pc-windows-msvc.zip",
+      "size": 14534019,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.3/ref-tui-v0.2.6-rc.3-x86_64-pc-windows-msvc.zip",
+      "sha256": "efee585132ecea8817bcf7cf7cb5123a4b8903670e0fede7b59f672e433b4f21"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.3-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 15696015,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.3/ref-tui-v0.2.6-rc.3-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "c33c46805a1141512be404c3747a984375b1c622c706b508286413736c816594"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.3-aarch64-apple-darwin.tar.gz",
+      "size": 16021660,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.3/ref-web-v0.2.6-rc.3-aarch64-apple-darwin.tar.gz",
+      "sha256": "19b9cf640c45ebbdca95ec06de0cb4525401abcb33cfcbb5f67eaaf54b4b2fd5"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.3-aarch64-pc-windows-msvc.zip",
+      "size": 15640625,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.3/ref-web-v0.2.6-rc.3-aarch64-pc-windows-msvc.zip",
+      "sha256": "a9c39fd551ef7ffa56106437f9ac00b92c7c8754c3b4a6eff5a4c8bb5309474d"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.3-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 16291516,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.3/ref-web-v0.2.6-rc.3-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "1c56b6bf22ed6db5aca3074cb0cfbbed2447141c8637274c00460229d9709275"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.3-x86_64-apple-darwin.tar.gz",
+      "size": 16891063,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.3/ref-web-v0.2.6-rc.3-x86_64-apple-darwin.tar.gz",
+      "sha256": "4b40132ef51ac155ccf4ea6153276fea612c02e4858cd6d0e283cf8008a748be"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.3-x86_64-pc-windows-msvc.zip",
+      "size": 16286926,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.3/ref-web-v0.2.6-rc.3-x86_64-pc-windows-msvc.zip",
+      "sha256": "8bb4fa4b112e5b04628f0c5f04780941bd5fb968a84464e3abfdbf764fc9027f"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.3-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 17216034,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.3/ref-web-v0.2.6-rc.3-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "8f144fe4e9a3d89c0ead508dcbf21f64ad8c65f71d800a815a82bcdbde74f7e5"
+    }
+  ]
+}

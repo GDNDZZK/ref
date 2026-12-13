@@ -1,0 +1,154 @@
+{
+  "tag": "v0.2.7-rc.6",
+  "name": "v0.2.7-rc.6",
+  "published_at": "2026-12-12T15:56:09Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.7-rc.6",
+  "body": "# ref 0.2.7-rc.6\n\nChanges since `v0.2.7-rc.5`:\n\n- **Left-aligned user bubbles with neutral hollow-ring `○ You` meta row (`ref-gui`, `ref-web`).**\n  - Restored left alignment for human user bubbles and attached thumbnails.\n  - Updated human user meta rows to mirror assistant rows with `○ You  HH:MM:SS` (`○ 你  HH:MM:SS`) on the left and **Undo** / **Copy** on the right, using a neutral text-colored hollow ring and bold label so user turns stay visually distinct from every agent color.\n- **Tighter post-meta and reasoning spacing (`ref-gui`, `ref-web`).**\n  - Added `Theme.metaAfterGap: 2 px` (~6 px visual including the 20 px meta-row internal padding) and `Theme.reasoningGap: 4 px` (~6 px visual below collapsed `Thought` headers), keeping `Theme.blockSpacing: 14 px` unchanged between regular blocks and tool cards.\n- **Compacted sticky-header bleed-through fix (`ref-gui`).**\n  - Replaced opaque background backing rectangles on pinned `ToolBlock` and `ReasoningBlock` headers with top-clipped body viewports (`clip: true` below the pinned header), fixing semi-transparent text bleed-through on compacted (`staleOpacity: 0.55`) messages in Qt Quick.\n- **Refreshed GUI & WebUI README screenshots (`docs`, `promo`).**\n  - Re-captured all 12 GUI and WebUI README screenshots (English & Simplified Chinese) with the updated spacing and `○ You` / `○ 你` styling.\n\n---\n\n# ref 0.2.7-rc.6（简体中文）\n\n相比 `v0.2.7-rc.5` 的本次改动：\n\n- **用户气泡恢复左对齐，左下角新增中性空心圆环 `○ 你` 标识（`ref-gui`、`ref-web`）。**\n  - 恢复普通用户消息气泡与附件缩略图左对齐。\n  - 用户消息底部信息栏改为与助手对称的「左信息 + 右操作」结构：左侧展示主文字色空心圆环与粗体 `○ 你  HH:MM:SS`（英文 `○ You`），右侧放置「撤销 / 复制」，在形状与色彩上与各色实心圆点智能体清晰区分。\n- **收紧信息栏后与「已思考」下方视觉间距（`ref-gui`、`ref-web`）。**\n  - 新增 `Theme.metaAfterGap: 2 px`（叠加 20 px 信息栏行内底留白后视觉约 6 px）与 `Theme.reasoningGap: 4 px`（叠加字形底留白后「已思考」到下方工具卡片视觉约 6 px），普通块/工具卡片之间仍保持 `blockSpacing: 14 px` 不变。\n- **修复已压缩上下文吸顶顶栏透底问题（`ref-gui`）。**\n  - 将 `ToolBlock` 与 `ReasoningBlock` 的吸顶遮挡方式从顶栏背景矩形改为正文区从吸顶顶栏下沿 `clip: true` 裁切，解决 Qt Quick 在 `staleOpacity: 0.55` 下旧消息正文透过吸顶顶栏的问题。\n- **刷新 GUI 与 WebUI 中英文截图（`docs`、`promo`）。**\n  - 基于最新间距与 `○ 你` / `○ You` 样式重新生成 12 张 GUI / WebUI README 截图。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.2.7-rc.6-aarch64-apple-darwin.tar.gz",
+      "size": 72310672,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.6/ref-all-v0.2.7-rc.6-aarch64-apple-darwin.tar.gz",
+      "sha256": "00a130a7f582e9496bab0c808e31bdeaa08ae4b69d92d6abee515be20a50cb49"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.6-aarch64-pc-windows-msvc.zip",
+      "size": 63388498,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.6/ref-all-v0.2.7-rc.6-aarch64-pc-windows-msvc.zip",
+      "sha256": "8dfaddf73f5333faadc6c049172987e016800840bfa929842d08ee1c995fbf1c"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.6-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 77214300,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.6/ref-all-v0.2.7-rc.6-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "69b166bee0664b101e2ff3df9406e9a8be1c67dd3fd068099feceb040771a188"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.6-x86_64-apple-darwin.tar.gz",
+      "size": 74199632,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.6/ref-all-v0.2.7-rc.6-x86_64-apple-darwin.tar.gz",
+      "sha256": "d275716f9e5166c0458bf32b5f975d5cfe2d200117b263448d0cb06b82d4a36b"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.6-x86_64-pc-windows-msvc.zip",
+      "size": 61343967,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.6/ref-all-v0.2.7-rc.6-x86_64-pc-windows-msvc.zip",
+      "sha256": "84607ae1bfa4aa53e247706431f2a4a361d0819e6df3146eea72c55352d6e985"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.6-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 78351267,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.6/ref-all-v0.2.7-rc.6-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "31265038ecb642296a96735bd973a7bffbfa079fe2067f92b279e1c0b03e8126"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.6-aarch64-apple-darwin.tar.gz",
+      "size": 60950479,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.6/ref-gui-v0.2.7-rc.6-aarch64-apple-darwin.tar.gz",
+      "sha256": "b4ab16352a31f5f202638e037118ae4c64e7d440462fcd41d4f6e86e34afb9d8"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.6-aarch64-pc-windows-msvc.zip",
+      "size": 52407056,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.6/ref-gui-v0.2.7-rc.6-aarch64-pc-windows-msvc.zip",
+      "sha256": "c53f25736e3c0ad013650e5178dcb6be03004456b9ca612d147cef6c40c50395"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.6-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 65349503,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.6/ref-gui-v0.2.7-rc.6-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "e5071d5bb931328347282489ff78192e0d5a266711c43a2c5912c02abe8416e7"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.6-x86_64-apple-darwin.tar.gz",
+      "size": 62245381,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.6/ref-gui-v0.2.7-rc.6-x86_64-apple-darwin.tar.gz",
+      "sha256": "753f72d517686a63310646ecde67723b42484eff1bda5a8325dd49a1e43b61b1"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.6-x86_64-pc-windows-msvc.zip",
+      "size": 50090723,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.6/ref-gui-v0.2.7-rc.6-x86_64-pc-windows-msvc.zip",
+      "sha256": "7893b598b324d69fedac005f6504bd3173cf80b28781ce7c9a4a829dbc987e9f"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.6-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 65975781,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.6/ref-gui-v0.2.7-rc.6-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "406e10af255274d840bc787ee56a804f0ac26606e9ed039dbd82e2ee1a72bcd1"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.6-aarch64-apple-darwin.tar.gz",
+      "size": 14458621,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.6/ref-tui-v0.2.7-rc.6-aarch64-apple-darwin.tar.gz",
+      "sha256": "af164e83769d11e35651f2955e9b8142d6dc9748fc767e1a9862a1bd4f841d3c"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.6-aarch64-pc-windows-msvc.zip",
+      "size": 14147549,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.6/ref-tui-v0.2.7-rc.6-aarch64-pc-windows-msvc.zip",
+      "sha256": "88b5a16f0fb5a7c95b4bcbcf551e5987e65b5d313fc24da07940c69314bafbc9"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.6-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 15185934,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.6/ref-tui-v0.2.7-rc.6-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "bfef7d3515f9b9bdca52578053fa85225224761036d0adef5c8e1d6388972c6c"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.6-x86_64-apple-darwin.tar.gz",
+      "size": 15568356,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.6/ref-tui-v0.2.7-rc.6-x86_64-apple-darwin.tar.gz",
+      "sha256": "058ccb49aac3e26f996c82ed06534842f077fddfd5bd1bcfb3ff51b4957632f9"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.6-x86_64-pc-windows-msvc.zip",
+      "size": 14963439,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.6/ref-tui-v0.2.7-rc.6-x86_64-pc-windows-msvc.zip",
+      "sha256": "d7c5725f908321f3ee59d818737132549cec9d06e3a665060e3f92c1f5b9c894"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.6-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 16102847,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.6/ref-tui-v0.2.7-rc.6-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "dff60d25ef29ae99381b1bc100742f495f1cc9bbbfe945d77cd93815d75ff785"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.6-aarch64-apple-darwin.tar.gz",
+      "size": 18925613,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.6/ref-web-v0.2.7-rc.6-aarch64-apple-darwin.tar.gz",
+      "sha256": "6e5c19ee0eed13d696e093b30fe60ce98322955b662fbb6e19467394c2531a7b"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.6-aarch64-pc-windows-msvc.zip",
+      "size": 18534829,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.6/ref-web-v0.2.7-rc.6-aarch64-pc-windows-msvc.zip",
+      "sha256": "a962edb639c7d1b3c7a9ca3887218e9704b5b7e28f4746a17234fee0d6ad932c"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.6-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 19217118,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.6/ref-web-v0.2.7-rc.6-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "ff6e0b57f783fd36d34051cc26dca5392f1e6d4ef81ed7d209a965bcfcb968ca"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.6-x86_64-apple-darwin.tar.gz",
+      "size": 19820335,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.6/ref-web-v0.2.7-rc.6-x86_64-apple-darwin.tar.gz",
+      "sha256": "76cff8f827f9f5f5f00ba598a94ebb06b591275fa132dc1b1d3933013639bc63"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.6-x86_64-pc-windows-msvc.zip",
+      "size": 19225949,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.6/ref-web-v0.2.7-rc.6-x86_64-pc-windows-msvc.zip",
+      "sha256": "de5741f8da3c71c67a51fe64c364a393e9363f018d19855c55a1485626bd91da"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.6-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 20155571,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.6/ref-web-v0.2.7-rc.6-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "54793faf6d9b1bb89d4b8cc30f36a4cddcc8a70be5d8dbc46eaddf388992621f"
+    }
+  ]
+}

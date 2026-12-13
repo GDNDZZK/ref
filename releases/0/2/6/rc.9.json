@@ -1,0 +1,154 @@
+{
+  "tag": "v0.2.6-rc.9",
+  "name": "v0.2.6-rc.9",
+  "published_at": "2026-12-03T18:08:06Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.6-rc.9",
+  "body": "# ref 0.2.6-rc.9\n\nChanges since `v0.2.6-rc.8`:\n\n- **Keep Markdown table columns readable with horizontal scrolling on narrow viewports (`ref-web`).** Wrapped rendered Markdown tables in a scrollable `.table-wrap` container (`overflow-x: auto`) and gave `th`/`td` cells a minimum readable width (`6.5rem`) with `overflow-wrap: break-word` instead of inheriting `.prose`'s `overflow-wrap: anywhere`, preventing multi-column tables on mobile/narrow screens from collapsing into single-character vertical columns.\n- **Unify Lightbox touch & touchpad gestures for Mermaid SVGs and images (`ref-gui`, `ref-web`).**\n  - `ref-gui`: Expanded `Lightbox.qml`'s `PinchHandler` to cover the full lightbox with `PointerDevice.AllDevices` and `onScaleChanged` (fixing dropped native touchpad pinch gestures reported on `Mouse`-typed pointing devices or outside the inset viewport), switched pinch pan tracking to incremental `centroid.scenePosition` deltas (avoiding Qt 6's `activeTranslation` jump on native pinch gestures), and updated wheel handling to support 2D touchpad two-finger panning (horizontal, vertical, and diagonal) while zoomed (applies identically to both images and Mermaid SVGs).\n  - `ref-web`: Expanded `ImageLightbox`'s gesture `.stage` across the viewport with `touch-action: none` so two-finger pinch-to-zoom works cleanly even on wide/thin Mermaid diagrams; unified pointer capture onto `.stage` so single-finger touch panning no longer loses capture mid-drag; added smooth pinch-to-pan handoff and touch double-tap zoom; and ensured Mermaid root `<svg>` elements carry explicit `width`/`height` attributes matching raster image sizing.\n\n---\n\n# ref 0.2.6-rc.9（简体中文）\n\n相比 `v0.2.6-rc.8` 的本次改动：\n\n- **修复窄屏下 Markdown 表格被过度压缩并支持横向滚动（`ref-web`）。** 为渲染后的 Markdown 表格包裹 `.table-wrap` 横向滚动容器（`overflow-x: auto`），为表头与单元格设置可读最小列宽（`6.5rem`）并改为 `overflow-wrap: break-word`（覆盖 `.prose` 的 `overflow-wrap: anywhere`），避免移动端/窄视口下多列表格被压成单字竖排。\n- **统一 Lightbox 中 Mermaid SVG 与图片的触控板/触控手势适配（`ref-gui`、`ref-web`）。**\n  - `ref-gui`：将 `Lightbox.qml` 的 `PinchHandler` 覆盖到整个 Lightbox 区域、改用 `PointerDevice.AllDevices` 与 `onScaleChanged`（修复平台以 `Mouse` 设备上报触控板原生捏合或在边距区域捏合被忽略的问题），改为基于 `centroid.scenePosition` 增量追踪平移（避免 Qt 6 原生捏合手势下 `activeTranslation` 导致的视口跳变），并完善滚轮手势处理以支持放大后触控板双指水平/垂直/斜向二维平移（图片与 Mermaid SVG 统一生效）。\n  - `ref-web`：将 `ImageLightbox` 的 `.stage` 手势区扩展至全视口并设置 `touch-action: none`，解决宽扁 Mermaid SVG 在移动端双指捏合点落空无法缩放的问题；将指针捕获统一到 `.stage`，修复缩放后单指拖拽平移因捕获冲突立即中断的问题；补充双指松手平滑衔接单指平移与移动端双击缩放，并确保 Mermaid `<svg>` 根节点携带显式 `width`/`height` 属性与普通图片保持一致。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.2.6-rc.9-aarch64-apple-darwin.tar.gz",
+      "size": 69127523,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.9/ref-all-v0.2.6-rc.9-aarch64-apple-darwin.tar.gz",
+      "sha256": "6297b9b174e1fc139b8bab094689bb0da6b7e536eaa5b3700c6d47da3fb932ff"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.9-aarch64-pc-windows-msvc.zip",
+      "size": 60364234,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.9/ref-all-v0.2.6-rc.9-aarch64-pc-windows-msvc.zip",
+      "sha256": "62765c04494f59c8e5b0afbff1e281c52d2e0bc7a4aab7e5c08907af5560b997"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.9-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 73865668,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.9/ref-all-v0.2.6-rc.9-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "56919f13004a7a50b99a4516bd2844d5916c21e09a19462b3572a57c032af61d"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.9-x86_64-apple-darwin.tar.gz",
+      "size": 70981039,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.9/ref-all-v0.2.6-rc.9-x86_64-apple-darwin.tar.gz",
+      "sha256": "445d28eb5940fd17729a2cb397488a0a56b69f1d8212db863ceda5112c8229db"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.9-x86_64-pc-windows-msvc.zip",
+      "size": 58255677,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.9/ref-all-v0.2.6-rc.9-x86_64-pc-windows-msvc.zip",
+      "sha256": "709078c88f53357e81c850db4bf0bb7027679b3601d0da815ef374e744cc2054"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.9-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 74996690,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.9/ref-all-v0.2.6-rc.9-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "678a1476f2c1e8c9e6f9bc57e733c2ef99caac5bb7322232faf3f54a51bd58b0"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.9-aarch64-apple-darwin.tar.gz",
+      "size": 59640155,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.9/ref-gui-v0.2.6-rc.9-aarch64-apple-darwin.tar.gz",
+      "sha256": "1303f4fc097ebbb280d4f077f6a8bf64c562cd461200479afb9a3e230654060c"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.9-aarch64-pc-windows-msvc.zip",
+      "size": 51159704,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.9/ref-gui-v0.2.6-rc.9-aarch64-pc-windows-msvc.zip",
+      "sha256": "0a9d49f3be8d587f269cbce0e3eb9b3e199382bd3d7287779cc3d143a36d4c10"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.9-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 63855848,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.9/ref-gui-v0.2.6-rc.9-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "ab637c180a3f690a837d4dd30ba9fbfdfa4b206d0f26e77254d03d9c85f00146"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.9-x86_64-apple-darwin.tar.gz",
+      "size": 60880207,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.9/ref-gui-v0.2.6-rc.9-x86_64-apple-darwin.tar.gz",
+      "sha256": "2acde7183bcc148af018f5d66a01d37cc4c64dc7b5ee2813741c8b5a85bdcf11"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.9-x86_64-pc-windows-msvc.zip",
+      "size": 48807242,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.9/ref-gui-v0.2.6-rc.9-x86_64-pc-windows-msvc.zip",
+      "sha256": "64b2d4201c9355e93521536d00702be52ccde3a4b16e6f0fc94e2b5e3ca56356"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.9-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 64469811,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.9/ref-gui-v0.2.6-rc.9-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "c1f60ef40dafbb26237a8952d61e6135b572f67aea5d8f1e762a31538a95ffc6"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.9-aarch64-apple-darwin.tar.gz",
+      "size": 14198683,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.9/ref-tui-v0.2.6-rc.9-aarch64-apple-darwin.tar.gz",
+      "sha256": "78264daf18c157edda41fea2959d4eddab410d7d81a9d1bfb7ffacace1fbfc76"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.9-aarch64-pc-windows-msvc.zip",
+      "size": 13906102,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.9/ref-tui-v0.2.6-rc.9-aarch64-pc-windows-msvc.zip",
+      "sha256": "f7f38210299f797b5c30f8333c66b9d74a30f7e8c15f4606aa50f5575189548d"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.9-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 14913463,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.9/ref-tui-v0.2.6-rc.9-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "fe93a30041c9bd09d1c0008acd39e2b86cf76e29775a875a0a095e1c49e3e567"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.9-x86_64-apple-darwin.tar.gz",
+      "size": 15286401,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.9/ref-tui-v0.2.6-rc.9-x86_64-apple-darwin.tar.gz",
+      "sha256": "2217550efcbfca3f7cf4d6024d50b1381e1edc1075a860cc9f67e61e6ef2cdc9"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.9-x86_64-pc-windows-msvc.zip",
+      "size": 14694214,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.9/ref-tui-v0.2.6-rc.9-x86_64-pc-windows-msvc.zip",
+      "sha256": "8862fac22fcda49ef6076af4d0499fcf4e82e3885a1d72919c1b494f129fdfd0"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.9-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 15824109,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.9/ref-tui-v0.2.6-rc.9-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "e4e3cae3509c8f3cd81fbbc12a4db0ca89730bdaef6fe21cd71cad59fdbc4816"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.9-aarch64-apple-darwin.tar.gz",
+      "size": 17026303,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.9/ref-web-v0.2.6-rc.9-aarch64-apple-darwin.tar.gz",
+      "sha256": "12019af6b8a6f078cdc840c6e2df3deedcb7cb0d15cece7a02ee98190de38d2f"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.9-aarch64-pc-windows-msvc.zip",
+      "size": 16686736,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.9/ref-web-v0.2.6-rc.9-aarch64-pc-windows-msvc.zip",
+      "sha256": "b66dbe31d2934b6fc66b10dd5bd2351d26e8b960fe8e19a33811f6f461dc69b2"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.9-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 17329292,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.9/ref-web-v0.2.6-rc.9-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "889290609a8a5b0f9491dfa4893b499d62ef569cefd8f58c3a1d9eb76ee01e0a"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.9-x86_64-apple-darwin.tar.gz",
+      "size": 17923468,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.9/ref-web-v0.2.6-rc.9-x86_64-apple-darwin.tar.gz",
+      "sha256": "446d5c88d601758b388be7d6923e72e9c0b2a5db17227c5dd2a46d3e4a5356f5"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.9-x86_64-pc-windows-msvc.zip",
+      "size": 17356401,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.9/ref-web-v0.2.6-rc.9-x86_64-pc-windows-msvc.zip",
+      "sha256": "73e7e5510e6a60f058aea91e1a051b83354f51f2777b835242161f271e53028c"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.9-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 18263652,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.9/ref-web-v0.2.6-rc.9-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "74108a97bb4d92b18cea5096b7c0d1f63db3eb7400e325da704da3e4deeff548"
+    }
+  ]
+}

@@ -1,0 +1,154 @@
+{
+  "tag": "v0.2.6-rc.8",
+  "name": "v0.2.6-rc.8",
+  "published_at": "2026-12-03T12:05:10Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.6-rc.8",
+  "body": "# ref 0.2.6-rc.8\n\nChanges since `v0.2.6-rc.7`:\n\n- **Stop runaway automatic history loading at the top of chat (`ref-gui`, `ref-web`).** Fixed a synchronous race where completing an older-messages page flipped `loadingOlder` to `false` before layout/anchor settled and immediately chained subsequent pages without user input. Automatic older/newer page loads now trigger only on deliberate directional scrolling (including upward/downward boundary overscroll at top/bottom edges) or clicking the load pill, with layout settling guarded before re-arming.\n- **Sync Mermaid SVG open gestures and HiDPI sizing with images (`ref-gui`, `ref-web`).** Aligned inline Mermaid diagrams with image thumbnails (`Thumbnail.qml` / `ImageThumbs.vue`): full-card pointer hover dimming, corner `maximize` icon overlay, `HoverHandler` + `TapHandler` in GUI, accessible `<button>` in WebUI, and consistent `Screen.devicePixelRatio` logical sizing in both inline GUI cards and `Lightbox.qml`.\n\n---\n\n# ref 0.2.6-rc.8（简体中文）\n\n相比 `v0.2.6-rc.7` 的本次改动：\n\n- **修复聊天顶部“加载更多消息”无操作持续自动向上加载（`ref-gui`、`ref-web`）。** 根治上一页返回后在布局与锚点尚未稳定前就由 `loadingOlder` 变化立刻链式触发下一页的竞态问题；改为仅在用户主动向上/向下滚动（含在顶/底边界继续滚轮或触控板滑动）或点击药丸时按需加载，并在页插入完成布局后再解除保护。\n- **同步 Mermaid SVG 打开手势与 HiDPI 尺寸至与图片一致（`ref-gui`、`ref-web`）。** 将内联 Mermaid 图表与图片缩略图（`Thumbnail.qml` / `ImageThumbs.vue`）体验对齐：整块可点热区、悬停暗层与角落 `maximize` 放大图标、GUI 侧 `HoverHandler` + `TapHandler`、WebUI 侧可聚焦 `<button>`，并统一 GUI 内联卡片与 `Lightbox.qml` 的 `Screen.devicePixelRatio` 逻辑尺寸缩放。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.2.6-rc.8-aarch64-apple-darwin.tar.gz",
+      "size": 69124977,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.8/ref-all-v0.2.6-rc.8-aarch64-apple-darwin.tar.gz",
+      "sha256": "6b00220f0bb9ec9fb193d8f23a431a528a6c81bbdcb37615c390f725608077b8"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.8-aarch64-pc-windows-msvc.zip",
+      "size": 60361791,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.8/ref-all-v0.2.6-rc.8-aarch64-pc-windows-msvc.zip",
+      "sha256": "1f71bfe17dc03baf990b82106b13f62e2ea9f6516833687eb35b6fcde96646e7"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.8-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 73864456,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.8/ref-all-v0.2.6-rc.8-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "1365dd38035ef01b8aa6f65465c4d807c4bb6d773ab337993010becffc37f874"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.8-x86_64-apple-darwin.tar.gz",
+      "size": 70973840,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.8/ref-all-v0.2.6-rc.8-x86_64-apple-darwin.tar.gz",
+      "sha256": "073eb7b611368ba580995ec31b881efdef61a85c1f8b171a8f2022ac761e172d"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.8-x86_64-pc-windows-msvc.zip",
+      "size": 58251957,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.8/ref-all-v0.2.6-rc.8-x86_64-pc-windows-msvc.zip",
+      "sha256": "315144fd1b4dcbae54238484d9a676c7308e1705455ed379449b71959f19bf8f"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.8-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 74982664,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.8/ref-all-v0.2.6-rc.8-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "04dbb90eb943dc7b3d524d294781b66b17990a23c99ee3f7ea20c4edc1acabc9"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.8-aarch64-apple-darwin.tar.gz",
+      "size": 59637059,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.8/ref-gui-v0.2.6-rc.8-aarch64-apple-darwin.tar.gz",
+      "sha256": "1e188e130e476fe24f3b967757af11b1370eabeb7f6645963c11cc87dd46be5e"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.8-aarch64-pc-windows-msvc.zip",
+      "size": 51158004,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.8/ref-gui-v0.2.6-rc.8-aarch64-pc-windows-msvc.zip",
+      "sha256": "a24d716ddf68f1c9ebd62c3e8043697e8474c3978b0dbfc14b056ec093e61a24"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.8-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 63851514,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.8/ref-gui-v0.2.6-rc.8-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "ec7e98632f154170c5ca98dfd5e1f9ad179a799f960ddce07575675640af025c"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.8-x86_64-apple-darwin.tar.gz",
+      "size": 60876673,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.8/ref-gui-v0.2.6-rc.8-x86_64-apple-darwin.tar.gz",
+      "sha256": "db4a0f153fc487a80a4ff1386e582ad34d9099462eefbf8ec04ac5221ffd73ef"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.8-x86_64-pc-windows-msvc.zip",
+      "size": 48804344,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.8/ref-gui-v0.2.6-rc.8-x86_64-pc-windows-msvc.zip",
+      "sha256": "513105ec105d12c67f125b37b9a3ab5ecb00d0454b0aa00b96e3cf487c32389e"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.8-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 64466495,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.8/ref-gui-v0.2.6-rc.8-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "41592d8322d5e3e2bbaffcf58aa20e351db08f35b42a9e499a6ceaf0c88e7132"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.8-aarch64-apple-darwin.tar.gz",
+      "size": 14198680,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.8/ref-tui-v0.2.6-rc.8-aarch64-apple-darwin.tar.gz",
+      "sha256": "f3276ecc8652f59aa43a7dd9e663c796390dac69796b401e6b003a69bc162094"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.8-aarch64-pc-windows-msvc.zip",
+      "size": 13905909,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.8/ref-tui-v0.2.6-rc.8-aarch64-pc-windows-msvc.zip",
+      "sha256": "1de56961508c7309e13a7329664de57d687e6fef06c76dbb03e5a3bf0ca126ac"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.8-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 14913500,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.8/ref-tui-v0.2.6-rc.8-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "98d0a8aac0ccf9f37639c261cb53c0013ec8c84e0262d31467cc86ef3dc16fdb"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.8-x86_64-apple-darwin.tar.gz",
+      "size": 15286418,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.8/ref-tui-v0.2.6-rc.8-x86_64-apple-darwin.tar.gz",
+      "sha256": "86a868451075a83e996473c44946ef415a89d553d5de94912887b195b96f03ef"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.8-x86_64-pc-windows-msvc.zip",
+      "size": 14694209,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.8/ref-tui-v0.2.6-rc.8-x86_64-pc-windows-msvc.zip",
+      "sha256": "ebe7013749d68718764c373a0ce357aa5e9249d6d0aa9ccddea3774a5f60bcc1"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.8-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 15823441,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.8/ref-tui-v0.2.6-rc.8-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "c7717fefd94babf757c633f9474593f4d25d77e141ca7e9487e45e0fd3ccf99b"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.8-aarch64-apple-darwin.tar.gz",
+      "size": 17024899,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.8/ref-web-v0.2.6-rc.8-aarch64-apple-darwin.tar.gz",
+      "sha256": "9d5b82b9a98693edf0033764d29292a7315b9e9c284640887feafd993e62637c"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.8-aarch64-pc-windows-msvc.zip",
+      "size": 16685802,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.8/ref-web-v0.2.6-rc.8-aarch64-pc-windows-msvc.zip",
+      "sha256": "589ac8fe06339ad61d6fab9dfce1ff9732264043929ff20375ae94c498207de5"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.8-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 17326756,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.8/ref-web-v0.2.6-rc.8-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "163dbe55fabf98e0ef736eb123f4fcfd7d9c077602849e29678464b727bf6eda"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.8-x86_64-apple-darwin.tar.gz",
+      "size": 17924115,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.8/ref-web-v0.2.6-rc.8-x86_64-apple-darwin.tar.gz",
+      "sha256": "065102516f3042ccf39fe041f9dbeab507fea9b12fe2b878ccc996ed9649d2ee"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.8-x86_64-pc-windows-msvc.zip",
+      "size": 17355574,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.8/ref-web-v0.2.6-rc.8-x86_64-pc-windows-msvc.zip",
+      "sha256": "c683e56515eecea0878088af7bac9ae3f7f05fe2a20aa5a92cfccecba3734217"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.8-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 18263316,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.8/ref-web-v0.2.6-rc.8-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "5ace830080e460262725d48a02182852967211afbfcfd4ea18aeef8ff4aad7fb"
+    }
+  ]
+}

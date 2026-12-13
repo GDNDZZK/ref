@@ -1,0 +1,154 @@
+{
+  "tag": "v0.2.7-rc.3",
+  "name": "v0.2.7-rc.3",
+  "published_at": "2026-12-11T07:24:41Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.7-rc.3",
+  "body": "# ref 0.2.7-rc.3\n\nChanges since `v0.2.7-rc.2`:\n\n- **On-demand database session link resolution (`Request::ResolveSessions`) across server and all UIs (`ref-proto`, `ref-server`, `ref`, `ref-gui`, `ref-web`).**\n  - Added a backwards-compatible `Request::ResolveSessions { queries }` RPC (`PROTOCOL_VERSION = 6` unchanged) returning `{ resolved: { [query]: session_id | null } }`.\n  - Server checks live sessions first (preserving live-priority and duplicate-name disambiguation), then resolves all remaining uncached queries in one batched SQLite lookup using primary-key (`WHERE id = ?1`) and indexed name (`sessions_name_nocase`) queries—eliminating the 200-session local cache blind spot for arbitrarily old persisted sessions.\n  - Wired batched on-demand resolution into **TUI**, **WebUI** (microtask coalescing), and **GUI** (single-frame coalescing, up to 100 queries per batch):\n    - Sessions beyond the newest 200-entry local cache automatically become clickable links once confirmed in SQLite; confirmed non-existent or deleted sessions are negatively cached (`null`) to avoid redundant RPCs.\n    - Cache invalidates cleanly on `HistoryChanged`, session deletion, live session id/name changes, and reconnects (without spurious re-queries on status-only `Idle ↔ Running` updates).\n    - Silently degrades to the local live + 200-entry cache when connected to older servers that do not support `resolve_sessions`.\n\n---\n\n# ref 0.2.7-rc.3（简体中文）\n\n相比 `v0.2.7-rc.2` 的本次改动：\n\n- **全端接入按需批量查库会话解析（`Request::ResolveSessions`）（`ref-proto`、`ref-server`、`ref`、`ref-gui`、`ref-web`）。**\n  - 新增向后兼容的 `Request::ResolveSessions { queries }` 协议请求（保持 `PROTOCOL_VERSION = 6` 不变），返回 `{ resolved: { [query]: session_id | null } }`。\n  - 服务端优先匹配在线会话（保持 live 优先与同名歧义规则），剩余未命中项一次性走 SQLite 主键（`WHERE id = ?1`）与名称索引（`sessions_name_nocase`）批量查询，彻底消除历史会话超过 200 条热缓存上限时古老会话链接不可点击的盲区。\n  - **TUI**、**WebUI**（微任务合批）与 **GUI**（单帧合批，每批上限 100 条）同步接入：\n    - 排在最近 200 条缓存之外的古老持久化会话只要仍在数据库中，进入会话后即自动批量查库并变为可点击链接；确认不存在或已删除的会话写入 `null` 负缓存，避免重复请求。\n    - 收到 `HistoryChanged`、删除会话、在线会话 ID/名称变化或断线重连时自动精准失效重查，且纯状态变更（`Idle ↔ Running`）不触发多余查询。\n    - 连接不支持 `resolve_sessions` 的旧版服务端时静默降级为本地缓存校验，不弹错误提示。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.2.7-rc.3-aarch64-apple-darwin.tar.gz",
+      "size": 72092043,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.3/ref-all-v0.2.7-rc.3-aarch64-apple-darwin.tar.gz",
+      "sha256": "e4dde0075e8f55ebce4d462aff769920e0281f0e7a42ae6a6772d6456986f17d"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.3-aarch64-pc-windows-msvc.zip",
+      "size": 63195736,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.3/ref-all-v0.2.7-rc.3-aarch64-pc-windows-msvc.zip",
+      "sha256": "a430ede0d773b2d44d95859785c0bed8021427a22fe2c8a421b008d2f59ce443"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.3-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 76853410,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.3/ref-all-v0.2.7-rc.3-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "9d82eb3ca0063afe085ce08db3e2121d41f513938c75e0e9c3ef3bde37440795"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.3-x86_64-apple-darwin.tar.gz",
+      "size": 73941439,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.3/ref-all-v0.2.7-rc.3-x86_64-apple-darwin.tar.gz",
+      "sha256": "48726e29df6385e484502f98d56f61b3ab6af626a52da1306f69437c1bb0bbf5"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.3-x86_64-pc-windows-msvc.zip",
+      "size": 61124056,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.3/ref-all-v0.2.7-rc.3-x86_64-pc-windows-msvc.zip",
+      "sha256": "0b7a9413c9c6ba60c8a0fef36b76dc62fa0dffa9df33348786008cf7fc09fe38"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.3-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 77988340,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.3/ref-all-v0.2.7-rc.3-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "8961407ecf94e8108ef5dc7801d4c7d1951d8c0e03e52280cf384a9bb4ff9940"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.3-aarch64-apple-darwin.tar.gz",
+      "size": 60767357,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.3/ref-gui-v0.2.7-rc.3-aarch64-apple-darwin.tar.gz",
+      "sha256": "07a3c4d98faedc89721d2a296ea5eab93d2e30597b5c228b226fc706e994ba0b"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.3-aarch64-pc-windows-msvc.zip",
+      "size": 52226536,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.3/ref-gui-v0.2.7-rc.3-aarch64-pc-windows-msvc.zip",
+      "sha256": "ca3fa056e9784bf6c8d00d0e9b6012c260463c09a9db569fd3570550576da404"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.3-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 65026729,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.3/ref-gui-v0.2.7-rc.3-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "d51f9ae068f220f1fbe0d6e1882e4b6cdfcdc972dcce43ad96a25032bdb23e81"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.3-x86_64-apple-darwin.tar.gz",
+      "size": 62036720,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.3/ref-gui-v0.2.7-rc.3-x86_64-apple-darwin.tar.gz",
+      "sha256": "abd3d91d630c61082024c144d7b20b27b09deb38a894c82429df6afc9f52cbed"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.3-x86_64-pc-windows-msvc.zip",
+      "size": 49894555,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.3/ref-gui-v0.2.7-rc.3-x86_64-pc-windows-msvc.zip",
+      "sha256": "2fd4b653b81f5168e89d88010e47fb89f2e7d80314e68ae707ae69a848bf3a4b"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.3-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 65650280,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.3/ref-gui-v0.2.7-rc.3-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "8e0679d4d77c47283ab30c256938e6da68dfcf881d859414507fff12a34bb079"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.3-aarch64-apple-darwin.tar.gz",
+      "size": 14397010,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.3/ref-tui-v0.2.7-rc.3-aarch64-apple-darwin.tar.gz",
+      "sha256": "7f3903c61c49354b136af617911743a731e8cee72a1f28e13b966248ffd1c19e"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.3-aarch64-pc-windows-msvc.zip",
+      "size": 14090444,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.3/ref-tui-v0.2.7-rc.3-aarch64-pc-windows-msvc.zip",
+      "sha256": "d4a1acf4a33bb267a6b179169bfd750fbadb1897a7b551c0d5a80f3119f54dad"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.3-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 15071616,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.3/ref-tui-v0.2.7-rc.3-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "a615da85c567f2df9ad2eee0fbc51defb28a81a25796c649a61829c108b2ab77"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.3-x86_64-apple-darwin.tar.gz",
+      "size": 15484232,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.3/ref-tui-v0.2.7-rc.3-x86_64-apple-darwin.tar.gz",
+      "sha256": "87913563f8d666319945d5f3282d8d4513582175ad5ff6e9b4f1daf4d3b64dbd"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.3-x86_64-pc-windows-msvc.zip",
+      "size": 14893404,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.3/ref-tui-v0.2.7-rc.3-x86_64-pc-windows-msvc.zip",
+      "sha256": "c5cb5947b21579028f2475a3f26b28cb5e49ea26bc54b43e7c334cf1396b1d13"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.3-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 15983308,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.3/ref-tui-v0.2.7-rc.3-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "29383ee9d981b3825ef520d19d3bb7051b368d062a2079488c54cd684d510a65"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.3-aarch64-apple-darwin.tar.gz",
+      "size": 18839823,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.3/ref-web-v0.2.7-rc.3-aarch64-apple-darwin.tar.gz",
+      "sha256": "0483cb8d425864adc630f25fe8f7cc215752262fd9432d12f1d8330c425dfe67"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.3-aarch64-pc-windows-msvc.zip",
+      "size": 18431660,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.3/ref-web-v0.2.7-rc.3-aarch64-pc-windows-msvc.zip",
+      "sha256": "1718128167bb70f0a56afd9cbd21df9632577ac5a792aa0adda687a2246f5480"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.3-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 19090863,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.3/ref-web-v0.2.7-rc.3-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "8485e7618326c4ab32b2e91cb1f45f7ed008d2671e561a2d863c48cf4a2f64d9"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.3-x86_64-apple-darwin.tar.gz",
+      "size": 19720633,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.3/ref-web-v0.2.7-rc.3-x86_64-apple-darwin.tar.gz",
+      "sha256": "aa1ad173fed9995ac336feb3b02a94e5852496ee474981338563b2b202b6f069"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.3-x86_64-pc-windows-msvc.zip",
+      "size": 19109475,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.3/ref-web-v0.2.7-rc.3-x86_64-pc-windows-msvc.zip",
+      "sha256": "0d8bc09218c5cbcb3dd8c9118dd2d68bc6dca395558fec0b9703baf6163de02a"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.3-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 20017728,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.3/ref-web-v0.2.7-rc.3-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "f273e57e38c5c07d700de51ac04e5b23ccb8d2633d76e6c6447bcd7772673312"
+    }
+  ]
+}

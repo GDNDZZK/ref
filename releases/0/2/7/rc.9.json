@@ -1,0 +1,154 @@
+{
+  "tag": "v0.2.7-rc.9",
+  "name": "v0.2.7-rc.9",
+  "published_at": "2026-12-13T10:52:19Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.7-rc.9",
+  "body": "# ref 0.2.7-rc.9\n\nChanges since `v0.2.7-rc.8`:\n\n- **Non-blocking update RPCs & server-authoritative prerelease defaults (`ref-server`, `ref-gui`, `ref-web`).**\n  - Dispatched slow network update RPCs (`CheckUpdate`, `ListReleases`, `ApplyUpdate`) concurrently in `crates/server/src/ws.rs` so slow/unreachable GitHub connections never head-of-line block other session requests on the same WebSocket, with an RAII guard in `check_update` preventing stuck `checking` state on shutdown/cancellation.\n  - Unified `include_prerelease: None` on the server via `default_include_prerelease(APP_VERSION, cfg.update.prerelease)` so opening Release Notes on a stable build with `update.prerelease = true` automatically enables prereleases in a single request (`ReleaseListPage.include_prerelease`).\n- **Update dialog & Settings UX polish (`ref-gui`, `ref-web`).**\n  - Renamed the dialog toggle to **Show prereleases** (`显示预发布版本`) to distinguish it clearly from the persistent `update.prerelease` config option.\n  - Moved the post-update **Updated from … to …** banner into a compact green pill next to the **Updates & Release Notes** title in both `ref-gui` and `ref-web`.\n  - Replaced the pinned **Load more** footer in the release catalog with infinite-scroll auto-loading (keeping a subtle loading/retry/fallback footer at the scrollable bottom of the list).\n  - Removed the separate progress bar during update checks and synced **Checking…** (`检查中…`) button labels in both `UpdateDialog` and `SettingsDialog` (decoupled from `applyUpdate`).\n- **Chat spacing, composer alignment, sidebar pin animation, mini-panel & HiDPI icons (`ref-gui`, `ref-web`).**\n  - Removed `○ You` from human user message meta rows so bottom-left shows only the timestamp (keeping **Undo** / **Copy** on the right).\n  - Adjusted `reasoningGap` to `6 px` so `> Thought` sits vertically centered, and made `peer`/`spawn` card bottom gaps conditional (`6 px` before `ReasoningBlock`, `14 px` before tool/text cards).\n  - Tightened composer bottom margin to `12 px` (`composerBottomMargin`) across GUI and WebUI, and integer-rounded GUI `Composer` heights to keep top/bottom 1 px borders crisp.\n  - Shrunk running-session **Pin** / **Close** buttons to `20 px` with vertical clearance and dynamic hover z-order, and held the **Pin** button visible across the pull-out animation before committing unpin/reordering in both Running and History lists.\n  - Fixed GUI `ContextMenu` and floating-panel/ball menu rows to span full menu width with right-aligned checkmarks, enabled left-clicking blank mini-panel header space to toggle (dismiss ↔ summon) the mini composer, and rewrote `IconButton` `floatGlyph` and `ThemeToggle` on HiDPI `Canvas` for smooth curves at any zoom level.\n\n---\n\n# ref 0.2.7-rc.9（简体中文）\n\n相比 `v0.2.7-rc.8` 的本次改动：\n\n- **弱网非阻塞更新 RPC 与服务端默认预发布联动（`ref-server`、`ref-gui`、`ref-web`）。**\n  - 在 `crates/server/src/ws.rs` 中将慢网络更新请求（`CheckUpdate`、`ListReleases`、`ApplyUpdate`）独立并发派发回包，避免弱网或 GitHub 超时阻塞同一 WebSocket 连接上的会话请求，并在 `check_update` 中加入 RAII 守卫杜绝状态卡死在 `checking`。\n  - 服务端统一通过 `default_include_prerelease(APP_VERSION, cfg.update.prerelease)` 解析未显式指定的 `include_prerelease`：当配置中 `update.prerelease = true` 时，即便运行正式版，打开更新弹窗也会在单次请求内自动同步开启预发布展示。\n- **更新弹窗与设置页交互打磨（`ref-gui`、`ref-web`）。**\n  - 更新弹窗开关文案调整为「显示预发布版本」，与配置文件中的持久化项「包含预发布版本」明确区分。\n  - 将「已从 … 更新到 …」成功提示移至「更新与发布说明」标题右侧的紧凑绿色胶囊（GUI 与 WebUI 同步对齐）。\n  - 左侧版本目录取消常驻「加载更多」底栏，改为滚动到底部自动续载的信息流（列表末尾仅保留加载状态、错误重试与短列表兜底）。\n  - 取消检查更新阶段的独立进度条，更新弹窗与设置页的「检查」按钮在检查期间同步显示「检查中…」（并与「立即更新」解耦）。\n- **对话排版、输入框、侧边栏置顶动画、小窗与高清图标（`ref-gui`、`ref-web`）。**\n  - 去掉用户消息 Meta 行左下角的 `○ 你`，恢复仅显示时间（右侧保留「撤销 / 复制」）。\n  - 将 `reasoningGap` 调至 `6 px` 使 `> 已思考` 严格垂直居中；`peer`/`spawn` 卡片仅在紧接「已思考」时采用 `6 px` 下边距，直接接工具/正文卡片恢复 `14 px`。\n  - 统一提取并收紧输入框底边距至 `12 px`（`composerBottomMargin`），并对 GUI `Composer` 高度做整数取整消除上下 1 px 边框亚像素发虚。\n  - 运行中会话的置顶与关闭按钮缩至 `20 px` 拉开垂直净空并增加悬停动态层级防止光晕互咬；运行中与历史列表取消置顶先原地播完拔针动画后再提交重排并消除往返闪烁。\n  - 修复 GUI `ContextMenu`（含小窗会话切换下拉菜单与悬浮球右键菜单）各选项行宽不统一问题，统一铺满整菜单宽度且勾选右对齐；小窗点击标题栏空白处支持隐藏 ↔ 恢复输入框切换；`IconButton` 悬浮球图标与 `ThemeToggle` 日月图标改用 HiDPI `Canvas` 真圆弧绘制，彻底消除放大后的多边形锯齿。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.2.7-rc.9-aarch64-apple-darwin.tar.gz",
+      "size": 73182722,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.9/ref-all-v0.2.7-rc.9-aarch64-apple-darwin.tar.gz",
+      "sha256": "5e0d235be11da95d9eca296ef65735d02ed5a58b4279348e61cda67b539c5933"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.9-aarch64-pc-windows-msvc.zip",
+      "size": 64142579,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.9/ref-all-v0.2.7-rc.9-aarch64-pc-windows-msvc.zip",
+      "sha256": "4292d407309d0013a334533291c23c70c8fd9018953b30bb24f78b0af02cc99e"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.9-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 78266002,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.9/ref-all-v0.2.7-rc.9-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "ac004984f0318a47938ef0c1bd6ea8722bb69b1fef1398868828c152530d83b6"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.9-x86_64-apple-darwin.tar.gz",
+      "size": 75053411,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.9/ref-all-v0.2.7-rc.9-x86_64-apple-darwin.tar.gz",
+      "sha256": "c6927c59407250260fe3f9b4374ccc6f7d46ce0f5dce1b6aaf91418e0383c462"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.9-x86_64-pc-windows-msvc.zip",
+      "size": 62179951,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.9/ref-all-v0.2.7-rc.9-x86_64-pc-windows-msvc.zip",
+      "sha256": "83e8ff98ac7d92c5a9a5b58e1d15cad5972b61b53cf460a2d9b454b43b2753c1"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.9-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 79474184,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.9/ref-all-v0.2.7-rc.9-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "663709358003f5c3f26a34f477e3eeca272689075ae9011b471578a5a218094f"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.9-aarch64-apple-darwin.tar.gz",
+      "size": 61720762,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.9/ref-gui-v0.2.7-rc.9-aarch64-apple-darwin.tar.gz",
+      "sha256": "48ee0912edac21b534bd0ff1dfcb60bee9b23bebf26fba474e8a84077e1e4e9c"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.9-aarch64-pc-windows-msvc.zip",
+      "size": 53083002,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.9/ref-gui-v0.2.7-rc.9-aarch64-pc-windows-msvc.zip",
+      "sha256": "1d824724b820dc9652921ef21259dd55a311474358465ac8a18823353f67b4f9"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.9-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 66319404,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.9/ref-gui-v0.2.7-rc.9-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "f082f66bf2b4f7ae77b85e662cf42a4f1fb56c7cb7e3c797020294c41c3ae666"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.9-x86_64-apple-darwin.tar.gz",
+      "size": 63009628,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.9/ref-gui-v0.2.7-rc.9-x86_64-apple-darwin.tar.gz",
+      "sha256": "296e87f8d1be827dee83186b721b58e93bb647e029f21ad1f517697df0adcaaf"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.9-x86_64-pc-windows-msvc.zip",
+      "size": 50840777,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.9/ref-gui-v0.2.7-rc.9-x86_64-pc-windows-msvc.zip",
+      "sha256": "4d0ec0b91956568736ddf037de7e4d99b59d401cc015f510daa686066f58661d"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.9-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 66994897,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.9/ref-gui-v0.2.7-rc.9-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "4beeb44c442dd3c00b42ba8ccfded83be7e2028329bf7292cc17e73eced1a9bd"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.9-aarch64-apple-darwin.tar.gz",
+      "size": 15002402,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.9/ref-tui-v0.2.7-rc.9-aarch64-apple-darwin.tar.gz",
+      "sha256": "7d5e3da4eded382d35e17a28dc65bb0186530a24f65083bbcc25ff3e82025c05"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.9-aarch64-pc-windows-msvc.zip",
+      "size": 14638299,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.9/ref-tui-v0.2.7-rc.9-aarch64-pc-windows-msvc.zip",
+      "sha256": "41a11999fd21d7b87025ef501f54451bf2e471cd42353eec32544d324d859ffe"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.9-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 15654696,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.9/ref-tui-v0.2.7-rc.9-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "8ac2f5009c63d466d1909adc4d53cd746fe5e18b778f6a3289e1944e760634de"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.9-x86_64-apple-darwin.tar.gz",
+      "size": 16081574,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.9/ref-tui-v0.2.7-rc.9-x86_64-apple-darwin.tar.gz",
+      "sha256": "4c9da717b96e05220cc530f4f763698ffb9e94cc00b4a6241f7da24ed8644aee"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.9-x86_64-pc-windows-msvc.zip",
+      "size": 15508550,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.9/ref-tui-v0.2.7-rc.9-x86_64-pc-windows-msvc.zip",
+      "sha256": "28c7da795ebc3c80e2b41aebb70bb451bcdb136de3877c10b7a1ff21580d4be7"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.9-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 16650751,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.9/ref-tui-v0.2.7-rc.9-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "71e7ad00758d53643d19878043045b1e86e6508958c90512212704d1ac18d46a"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.9-aarch64-apple-darwin.tar.gz",
+      "size": 19399764,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.9/ref-web-v0.2.7-rc.9-aarch64-apple-darwin.tar.gz",
+      "sha256": "6661b7c911e3c4ae5108f15dfaff5924379b7c1a3840f7427bb919b6b079344b"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.9-aarch64-pc-windows-msvc.zip",
+      "size": 18975784,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.9/ref-web-v0.2.7-rc.9-aarch64-pc-windows-msvc.zip",
+      "sha256": "5cae12c84c56230619966f4211435793719ab72aa078c15a794fa34c07a28511"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.9-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 19625617,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.9/ref-web-v0.2.7-rc.9-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "b8c2b56410c4b1f1f0522d73ed9e0573d04ef080c832ef75931a2705770894e0"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.9-x86_64-apple-darwin.tar.gz",
+      "size": 20262521,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.9/ref-web-v0.2.7-rc.9-x86_64-apple-darwin.tar.gz",
+      "sha256": "1351349136901c4838057f79b1913acb452e2aa650ca6ddc1559b30ff54aa306"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.9-x86_64-pc-windows-msvc.zip",
+      "size": 19717990,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.9/ref-web-v0.2.7-rc.9-x86_64-pc-windows-msvc.zip",
+      "sha256": "414c06e07cf864c187ceb9bcd0f95700f29273c6c98de0517e4ca651cbb4d697"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.9-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 20632709,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.9/ref-web-v0.2.7-rc.9-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "fac14d8883e485dc5ddd035102d88ed62a2d1411750cceb344d4f61291f81c5e"
+    }
+  ]
+}

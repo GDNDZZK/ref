@@ -1,0 +1,154 @@
+{
+  "tag": "v0.2.7-rc.5",
+  "name": "v0.2.7-rc.5",
+  "published_at": "2026-12-12T05:21:19Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.7-rc.5",
+  "body": "# ref 0.2.7-rc.5\n\nChanges since `v0.2.7-rc.4`:\n\n- **Unified bottom-margin message spacing, right-aligned user bubbles, and inline peer/spawn header meta (`ref-gui`, `ref-web`).**\n  - Unified conversation block spacing in both GUI and WebUI so every block owns its own bottom gap (`Theme.blockSpacing: 14 px`, `Theme.metaGap: 4 px` before its meta row, `Theme.metaLineHeight: 20 px`), removing `pullUp` / `margin-top` mixing and `ReasoningBlock` fixed header top padding.\n  - Right-aligned human user bubbles (and attached thumbnails) to sit directly above their right-aligned `time · Undo · Copy` meta row; moved `peer`/`spawn` folded-card timestamps and **Copy** buttons into the card header (to the left of the chevron) and removed their redundant standalone meta row; split `shell`/`reminder` meta rows with left-aligned timestamps and right-aligned **Copy**.\n- **CJK-friendly CommonMark emphasis across all three UIs (`ref-web`, `ref-gui`, `ref`).**\n  - Added Unicode 18 CJK-friendly emphasis support (`tats-u/markdown-cjk-friendly`) so `*` and `~~` delimiters next to CJK punctuation render reliably.\n- **Single-row `grep`/`find` QueryBox and 7-color default agent palette (`ref-gui`, `ref-web`, `ref`).**\n  - Reworked expanded `grep`/`find` query criteria into a single-row horizontally scrollable `QueryBox` with one-click pattern copy.\n  - Expanded the default agent color palette to 7 colors across TUI, GUI, and WebUI, and fixed empty color overrides in GUI `ConfigAgentsSection`.\n- **GUI HiDPI sharpness, QueueStrip scroll twitch, and spawned session title fixes (`ref-gui`, `ref-server`).**\n  - Wrapped `Icon.qml` `Image` in an `Item` with DPR + `UiScale` `sourceSize`, added `textureSize` to `ShimmerText`, and included DPR in `Thumbnail` `sourceSize`.\n  - Fixed `QueueStrip` scroll twitch by animating `QueueRow` only on `ListView.onAdd` / `onRemove`.\n  - Stripped `[Session created by ...]` / `[When you finish ...]` envelopes when generating titles for spawned child sessions.\n- **Documentation, README, and screenshot refresh (`docs`, `mock`).**\n  - Updated `README.md`, `README.zh-CN.md`, and `docs/*.md` for v0.2.7 (split GUI/WebUI highlights, dedicated session stash groups bullet, unified terminology).\n  - Added chain-of-thought (`reasoning`) traces to mock demo scripts and refreshed all 15 README screenshots across GUI, WebUI, and TUI.\n\n---\n\n# ref 0.2.7-rc.5（简体中文）\n\n相比 `v0.2.7-rc.4` 的本次改动：\n\n- **统一由下边距管理消息块间距、用户气泡右对齐与跨会话标题栏内嵌时间/复制（`ref-gui`、`ref-web`）。**\n  - GUI 与 WebUI 统一改为由每个消息块自身下边距控制行间距（普通块 `14 px`、紧接 Meta 行的块 `4 px`、`metaLineHeight: 20 px`），移除 `pullUp` 与 `margin-top` 混用，并去掉 `ReasoningBlock`（「已思考」）标题栏固定高度导致的顶部多余留白。\n  - 普通用户消息气泡（含附件缩略图）改为右对齐，与下方右对齐的 `时间 · 撤销 · 复制` 垂直对齐；`peer`/`spawn` 折叠卡片的时间与「复制」按钮合入卡片标题栏右侧（折叠箭头左侧）并取消下方独立 Meta 行；`shell`/`reminder` 的 Meta 行改为左放时间、右放复制。\n- **全三端支持 CJK 友好的 CommonMark 强调语法（`ref-web`、`ref-gui`、`ref`）。**\n  - 接入 Unicode 18 CJK 友好强调规范，修复紧邻中文标点的 `**“...”**`、`~~...~~` 强调解析问题。\n- **单行可横向滚动 `grep`/`find` 查询栏（`QueryBox`）与 7 色默认智能体调色板（`ref-gui`、`ref-web`、`ref`）。**\n  - 将展开后的 `grep`/`find` 查询条件重做为单行可横向滚动的 `QueryBox`，支持一键复制模式。\n  - 全三端扩充默认智能体调色板至 7 色，并修复 GUI `ConfigAgentsSection` 空色值覆盖问题。\n- **GUI 高分屏清晰度、队列条滚动抽搐与子会话标题修复（`ref-gui`、`ref-server`）。**\n  - 修复 `Icon.qml`、`ShimmerText` 与缩略图在高分屏与 `UiScale` 下的清晰度问题。\n  - 修复 `QueueRow` 滚动时误触发入场动画导致的队列条抽搐。\n  - 服务端生成子会话标题时自动剥离 `[Session created by ...]` / `[When you finish ...]` 协议信封。\n- **中英文 README、文档与全部 15 张截图刷新（`docs`、`mock`）。**\n  - 更新 `README.md`、`README.zh-CN.md` 及 `docs/*.md`（拆分 GUI/WebUI 亮点、单列会话暂存组特性、统一术语）。\n  - 为演示用 mock 脚本补充思维链（`reasoning`），并重新生成全部 15 张 GUI / WebUI / TUI README 截图。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.2.7-rc.5-aarch64-apple-darwin.tar.gz",
+      "size": 72244870,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.5/ref-all-v0.2.7-rc.5-aarch64-apple-darwin.tar.gz",
+      "sha256": "f36996de40c98d97d8c55ca45ce646972ae5dc901b222f2a199eb6cd254c4799"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.5-aarch64-pc-windows-msvc.zip",
+      "size": 63322587,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.5/ref-all-v0.2.7-rc.5-aarch64-pc-windows-msvc.zip",
+      "sha256": "4c8f0efff2c79f060abadbf559848c075d0ec64d19eff9c09d648ea604741f33"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.5-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 77155962,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.5/ref-all-v0.2.7-rc.5-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "019f118aea6f3b0ad54adffba2d33290e97db434a94d72645a01d5070d2009d6"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.5-x86_64-apple-darwin.tar.gz",
+      "size": 74133601,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.5/ref-all-v0.2.7-rc.5-x86_64-apple-darwin.tar.gz",
+      "sha256": "02a60f2be4eca69d9e6ebfe30fcdf3d5e2694d4e02d76622a417041278842664"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.5-x86_64-pc-windows-msvc.zip",
+      "size": 61277871,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.5/ref-all-v0.2.7-rc.5-x86_64-pc-windows-msvc.zip",
+      "sha256": "cfd499238cb6c52041868e1f4fbab36e2c65ad504368417083913e1451de22b9"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.5-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 78289377,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.5/ref-all-v0.2.7-rc.5-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "00366b4c363e26c094b7226bc79e3c865e64902f000fd9d4c6c174d80ec47dc5"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.5-aarch64-apple-darwin.tar.gz",
+      "size": 60889243,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.5/ref-gui-v0.2.7-rc.5-aarch64-apple-darwin.tar.gz",
+      "sha256": "9dd5671994ec6185414e16964b1d28e900c2c1c342f0f90f756e9d7c706fd2da"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.5-aarch64-pc-windows-msvc.zip",
+      "size": 52342513,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.5/ref-gui-v0.2.7-rc.5-aarch64-pc-windows-msvc.zip",
+      "sha256": "29e9d94ca2291c944342451f4895f03ef5b2b4d7c7fd7eed576c900e1d781bf1"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.5-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 65290358,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.5/ref-gui-v0.2.7-rc.5-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "97711f111ba66e774a3fb0ae38eb6b46dfb555d96756e9a859cf1a2c569cfaf2"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.5-x86_64-apple-darwin.tar.gz",
+      "size": 62183889,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.5/ref-gui-v0.2.7-rc.5-x86_64-apple-darwin.tar.gz",
+      "sha256": "4fbed16bdf5cf1730ffadd845cb5452588494da3cd4ebb33307621a878af55f9"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.5-x86_64-pc-windows-msvc.zip",
+      "size": 50025777,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.5/ref-gui-v0.2.7-rc.5-x86_64-pc-windows-msvc.zip",
+      "sha256": "c7cc2fb214e370d4f44a2735049ec3a2ca40206b967d601c37a62ff278d4c77b"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.5-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 65928181,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.5/ref-gui-v0.2.7-rc.5-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "08c52f2d64033c63602eae46e539572d3eb1effb0450fa01cfbc4167ea93d024"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.5-aarch64-apple-darwin.tar.gz",
+      "size": 14392258,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.5/ref-tui-v0.2.7-rc.5-aarch64-apple-darwin.tar.gz",
+      "sha256": "722b1ad46e5fb3531695ccf9f80e1081903b7775b3d821a23378c0a32fb2d826"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.5-aarch64-pc-windows-msvc.zip",
+      "size": 14081156,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.5/ref-tui-v0.2.7-rc.5-aarch64-pc-windows-msvc.zip",
+      "sha256": "ca2d68b4a81b0f33c7d1db5748f86df0771a9a98701c9e0d345fd10e5b2cfdf3"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.5-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 15119496,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.5/ref-tui-v0.2.7-rc.5-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "d9240283c783c28d6a21e3ac8b1c825b01b9f13a72dceefc95b9441f0cb6db79"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.5-x86_64-apple-darwin.tar.gz",
+      "size": 15501941,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.5/ref-tui-v0.2.7-rc.5-x86_64-apple-darwin.tar.gz",
+      "sha256": "5a43a7b0e2cb625416c69070e90553efb7d2bfb920a71bda1072abb9238b0adc"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.5-x86_64-pc-windows-msvc.zip",
+      "size": 14897289,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.5/ref-tui-v0.2.7-rc.5-x86_64-pc-windows-msvc.zip",
+      "sha256": "26022a617952413dc51cd15ae25937b0db1300f6eb5ed9a6aaa1973cfec4cf3a"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.5-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 16038113,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.5/ref-tui-v0.2.7-rc.5-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "a4f69daafc21cb868a1905e288cd4c4d91f2b3329211f7e4525e5f19b9f80b2c"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.5-aarch64-apple-darwin.tar.gz",
+      "size": 18858127,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.5/ref-web-v0.2.7-rc.5-aarch64-apple-darwin.tar.gz",
+      "sha256": "5627577b84e333f1eec026d9c6d8363f422fb6f9b3579005ef918ce7f0d626e1"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.5-aarch64-pc-windows-msvc.zip",
+      "size": 18467062,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.5/ref-web-v0.2.7-rc.5-aarch64-pc-windows-msvc.zip",
+      "sha256": "93738109512b26f9e7c3f9752fe4ba6c5ae81aa3ce94a74f1637e3a721dee03e"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.5-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 19150566,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.5/ref-web-v0.2.7-rc.5-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "6fbebb790ae5ffb4a3fb301767fa8aded1ca9caa58c69245cf2aaeecd65608c1"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.5-x86_64-apple-darwin.tar.gz",
+      "size": 19753602,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.5/ref-web-v0.2.7-rc.5-x86_64-apple-darwin.tar.gz",
+      "sha256": "a4ceeec19cc36e43f0b8543032f60bfbff35ae9e787c5ec67549205cbca0ed36"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.5-x86_64-pc-windows-msvc.zip",
+      "size": 19158647,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.5/ref-web-v0.2.7-rc.5-x86_64-pc-windows-msvc.zip",
+      "sha256": "67a14443baa53f69f57bb09b5680ca911188a3487d476bf08f844ac0cf16b4fd"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.5-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 20090907,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.5/ref-web-v0.2.7-rc.5-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "7137929ce209f48f640c22d160ff9d49e1a5263af91674f4358fe292c79b8444"
+    }
+  ]
+}

@@ -1,0 +1,46 @@
+{
+  "tag": "v0.1.0",
+  "name": "v0.1.0",
+  "published_at": "2026-10-30T07:45:33Z",
+  "prerelease": false,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.1.0",
+  "body": "**Full Changelog**: https://github.com/GDNDZZK/ref/commits/v0.1.0",
+  "assets": [
+    {
+      "name": "ref-v0.1.0-aarch64-apple-darwin.tar.gz",
+      "size": 11256081,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.1.0/ref-v0.1.0-aarch64-apple-darwin.tar.gz",
+      "sha256": "f20c2abb74276bffea9c1215eed066b203a327fe9331e53eb75d007de22264fe"
+    },
+    {
+      "name": "ref-v0.1.0-aarch64-pc-windows-msvc.zip",
+      "size": 10799899,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.1.0/ref-v0.1.0-aarch64-pc-windows-msvc.zip",
+      "sha256": "dd25286a4ea4868edafc1fe83f7de5824365014e7b807468527b651abe68558a"
+    },
+    {
+      "name": "ref-v0.1.0-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 11894320,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.1.0/ref-v0.1.0-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "4cc3be9cb620889d432692bc5072ce86f28e75fa3f7e5bd56c783fbd6dd26205"
+    },
+    {
+      "name": "ref-v0.1.0-x86_64-apple-darwin.tar.gz",
+      "size": 12166814,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.1.0/ref-v0.1.0-x86_64-apple-darwin.tar.gz",
+      "sha256": "0988d8f3c3ab27c416f70fde9c45aea566cb3eab5825c4c105547ab0fd330d9b"
+    },
+    {
+      "name": "ref-v0.1.0-x86_64-pc-windows-msvc.zip",
+      "size": 11509601,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.1.0/ref-v0.1.0-x86_64-pc-windows-msvc.zip",
+      "sha256": "10735e8b95d7262e91e658d9178889ba39588a5de7342f112ccab5e0dff823a2"
+    },
+    {
+      "name": "ref-v0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 12680950,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.1.0/ref-v0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "270e4bae18ab3a3244956e58ba858d7969744a41d6d968edd95dcaab67a0f295"
+    }
+  ]
+}

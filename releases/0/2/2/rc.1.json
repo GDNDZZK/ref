@@ -1,0 +1,154 @@
+{
+  "tag": "v0.2.2-rc.1",
+  "name": "v0.2.2-rc.1",
+  "published_at": "2026-11-14T22:44:02Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.2-rc.1",
+  "body": "# ref 0.2.2\n\nA bugfix release addressing regressions in `v0.2.1`: Linux GUI input method (IME) support for fcitx5, tool-call card expansion in the GUI, and stray blank space beneath the last conversation message in both Web and GUI.\n\n## Desktop GUI\n\n- **Linux fcitx5 IME plugin bundled.** Packaged Linux releases now build and bundle the `fcitx5-qt` Qt 6 input context plugin (`libfcitx5platforminputcontextplugin.so`) against Qt 6.12.0 alongside `ibus` and `compose`. Users with `QT_IM_MODULE=fcitx` (on native Wayland, including GNOME Shell, and on X11/XWayland) no longer fall back to `compose`.\n- **Tool-call card expansion restored.** Restored the missing `width` and `height` bindings on the `body` container in `ToolBlock.qml` (as well as `timeShownFromWidth` and `SessionBody.qml` routing in `ToolBody.qml`) so clicking a tool card expands its details again.\n- **Windows ARM64 build fix.** Suppressed MSVC `C4864` in `CompilerOptions.cmake` for Qt/Windows headers under warnings-as-errors.\n\n## Chat layout (Web & GUI)\n\n- **Released blank space below the last message.**\n  - Both Web (`ChatView.vue`) and GUI (`ChatView.qml`) now keep hold space only during active generation, tool execution, or compaction (`thinking` / `running` / `compacting`), releasing smoothly once the turn pauses for permission/question input or retry backoff instead of freezing blank space until `idle`.\n  - Web `ChatView` now measures the unclamped `.rows` height instead of `scroller.scrollHeight` (avoiding `clientHeight` clamping inflation) and resets `highWater` in `jumpToEnd()`.\n  - GUI `ChatView` resets hold state when the conversation model resets (`modelReset`), not only when `sessionId` changes.\n  - Web `BlockView` emits `gone` immediately for leaving blocks when `document.hidden` is true so hidden-tab Web Animations pauses do not leave invisible full-height rows behind.\n\n## Verification & Known Risks\n\n- **Multi-client foreground updates:** Added a concurrent two-foreground-client streaming test against `ref-server --mock` in `tst_mock_session`; both clients receive live deltas and finish identically. Browser background tabs still pause `requestAnimationFrame` while hidden and catch up immediately when focused.\n- **Unverified before desktop smoke:** Live interactive `fcitx5` CJK preedit/candidate input in a real Wayland desktop session and CI builds for macOS/Windows ARM64 (covered by CI on tag push).\n\n---\n\n# ref 0.2.2（简体中文）\n\n0.2.2 是针对 `v0.2.1` 回归与桌面体验问题的修复版本，重点解决 Linux GUI 输入法、GUI 工具调用详情无法展开以及 Web / GUI 对话末尾残留空白的问题。\n\n## 桌面 GUI\n\n- **内置 Linux `fcitx5` 输入法插件。** Linux 安装包现已基于 Qt 6.12.0 从源码编译并随包分发 `fcitx5-qt` 的 Qt 6 输入法插件（`libfcitx5platforminputcontextplugin.so`），与 `ibus`、`compose` 一同打包；设置 `QT_IM_MODULE=fcitx` 时（包括 GNOME 等原生 Wayland 桌面与 X11/XWayland）不再回退到 `compose`。\n- **修复工具调用卡片无法展开。** 补回 `ToolBlock.qml` 中 `body` 容器丢失的 `width`/`height` 绑定（同时恢复 `timeShownFromWidth` 与 `ToolBody.qml` 的 `SessionBody.qml` 路由），点击工具卡片即可正常展开详情。\n- **Windows ARM64 构建修复。** 在 `CompilerOptions.cmake` 的 MSVC 分支中屏蔽 `C4864`，避免 Windows/Qt 宏在警告视为错误时中断编译。\n\n## 对话布局（Web 与 GUI）\n\n- **修复最后一条消息下方残留空白。**\n  - Web（`ChatView.vue`）与 GUI（`ChatView.qml`）现改为仅在活跃生成、工具执行或压缩期间（`thinking` / `running` / `compacting`）保持底部占位；进入等待授权、等待提问或重试退避时即平滑释放，不再等到整轮 `idle` 才收回。\n  - Web `ChatView` 改用未受 `clientHeight` 钳位的 `.rows` 实际高度计算 `naturalEnd()`，并在 `jumpToEnd()` 中重置 `highWater`。\n  - GUI `ChatView` 在模型重置（`modelReset`）时同步重置 hold 状态，不再仅依赖 `sessionId` 变化。\n  - Web `BlockView` 在 `document.hidden` 为真时立即触发离开块的 `gone`，避免后台标签页动画挂起留下不可见的整行占位。\n\n## 验证与已知风险\n\n- **多端前台实时同步：** 在 `tst_mock_session` 中新增双前台客户端并发接收 `slow` 流式输出的集成测试，双方均实时接收并收敛一致；浏览器隐藏标签页受限于 `requestAnimationFrame` 暂停，切回前台时立即追平。\n- **待真机/CI 验证项：** 真实 Wayland 桌面下 `fcitx5` 候选框交互输入效果，以及 macOS 与 Windows ARM64 构建/打包（将由标签推送后的 CI 完成）。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.2.2-rc.1-aarch64-apple-darwin.tar.gz",
+      "size": 63447525,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.2-rc.1/ref-all-v0.2.2-rc.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "fc6eaf53e0350f2c63261d1db96226f0bf246e38dac179e5799693c5580ec644"
+    },
+    {
+      "name": "ref-all-v0.2.2-rc.1-aarch64-pc-windows-msvc.zip",
+      "size": 55105527,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.2-rc.1/ref-all-v0.2.2-rc.1-aarch64-pc-windows-msvc.zip",
+      "sha256": "4283b3feb8a303460d7a8c74cf62ae0fd4aa5997f9a0ff252be4a720067b9bb5"
+    },
+    {
+      "name": "ref-all-v0.2.2-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 65776971,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.2-rc.1/ref-all-v0.2.2-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "f1a47ecfde1bf963cae52d2125b4f4c2cb2852bdc257dc695f4ad7a02f8766c5"
+    },
+    {
+      "name": "ref-all-v0.2.2-rc.1-x86_64-apple-darwin.tar.gz",
+      "size": 65020316,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.2-rc.1/ref-all-v0.2.2-rc.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "20e2415610a38436c2bd153443b613555427c783a1bb0ad227e5fb4ed263c53e"
+    },
+    {
+      "name": "ref-all-v0.2.2-rc.1-x86_64-pc-windows-msvc.zip",
+      "size": 52759486,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.2-rc.1/ref-all-v0.2.2-rc.1-x86_64-pc-windows-msvc.zip",
+      "sha256": "274e1d45d139185fd835cbfce6dd66fa32e78d3bbd1ba3ad960ce4e868a866e2"
+    },
+    {
+      "name": "ref-all-v0.2.2-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 66865466,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.2-rc.1/ref-all-v0.2.2-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "499cbabadce3988f69dc0eb632207575bb1da6f75d768e3abed3cca55b15f93c"
+    },
+    {
+      "name": "ref-gui-v0.2.2-rc.1-aarch64-apple-darwin.tar.gz",
+      "size": 55469198,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.2-rc.1/ref-gui-v0.2.2-rc.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "93d4718785972cc2f87b81fef0ce38e5f9dd6941e4bfe6bd3c9d20e80035876c"
+    },
+    {
+      "name": "ref-gui-v0.2.2-rc.1-aarch64-pc-windows-msvc.zip",
+      "size": 47487809,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.2-rc.1/ref-gui-v0.2.2-rc.1-aarch64-pc-windows-msvc.zip",
+      "sha256": "cab91f0fa05e46b44f0078fdf7211f199c0453f6fe60fddc6790ac09df8079b4"
+    },
+    {
+      "name": "ref-gui-v0.2.2-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 57282012,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.2-rc.1/ref-gui-v0.2.2-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "1a4faeea9a5ba048392355604f461d698ae5b93deda3b794421a105026b100f7"
+    },
+    {
+      "name": "ref-gui-v0.2.2-rc.1-x86_64-apple-darwin.tar.gz",
+      "size": 56484002,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.2-rc.1/ref-gui-v0.2.2-rc.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "08ed724ea6d73f003fb2de7f1418a8c6d86162e6422264870fea6abf8c1b8a58"
+    },
+    {
+      "name": "ref-gui-v0.2.2-rc.1-x86_64-pc-windows-msvc.zip",
+      "size": 44913529,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.2-rc.1/ref-gui-v0.2.2-rc.1-x86_64-pc-windows-msvc.zip",
+      "sha256": "59266049895217bff9c4e86d0a7c0e34a845a304fd1fa01fa75e6eb85092a21d"
+    },
+    {
+      "name": "ref-gui-v0.2.2-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 57944243,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.2-rc.1/ref-gui-v0.2.2-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "e7406f2d5699fbeb2193d5419f323198806027f8244837a8418ec7ee59672113"
+    },
+    {
+      "name": "ref-tui-v0.2.2-rc.1-aarch64-apple-darwin.tar.gz",
+      "size": 13224286,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.2-rc.1/ref-tui-v0.2.2-rc.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "aa2abd90b7af54cd4756c6eb3a6437e40609ad46b35be7152505e7a56418dfd4"
+    },
+    {
+      "name": "ref-tui-v0.2.2-rc.1-aarch64-pc-windows-msvc.zip",
+      "size": 12792843,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.2-rc.1/ref-tui-v0.2.2-rc.1-aarch64-pc-windows-msvc.zip",
+      "sha256": "2775d8cd4aa75237382d7f42c5992b6e8ea22d0d53e2c3747dea05e4369002db"
+    },
+    {
+      "name": "ref-tui-v0.2.2-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 13901276,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.2-rc.1/ref-tui-v0.2.2-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "16dc0c533354fc54f919db7b354b6552ef03065023a9774875cfaa39f80b7327"
+    },
+    {
+      "name": "ref-tui-v0.2.2-rc.1-x86_64-apple-darwin.tar.gz",
+      "size": 14234419,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.2-rc.1/ref-tui-v0.2.2-rc.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "a9ba1ce5bf90979e53b6f785f49496fdfc61a8bb6b8103e553b93bc29b17b5a1"
+    },
+    {
+      "name": "ref-tui-v0.2.2-rc.1-x86_64-pc-windows-msvc.zip",
+      "size": 13524732,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.2-rc.1/ref-tui-v0.2.2-rc.1-x86_64-pc-windows-msvc.zip",
+      "sha256": "7b540c2ecffe15de2f79855707cd1149fc8053b3706f278321c52fab332f8573"
+    },
+    {
+      "name": "ref-tui-v0.2.2-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 14718280,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.2-rc.1/ref-tui-v0.2.2-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "6bcded12702275940bd5f6aaa8b9b37f66d1139edefd9d48e1351984259b33e6"
+    },
+    {
+      "name": "ref-web-v0.2.2-rc.1-aarch64-apple-darwin.tar.gz",
+      "size": 15159635,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.2-rc.1/ref-web-v0.2.2-rc.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "a58154924acd728aad2dc35fe1411406d9214af31dd5f64f972e3c4842112c02"
+    },
+    {
+      "name": "ref-web-v0.2.2-rc.1-aarch64-pc-windows-msvc.zip",
+      "size": 14713783,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.2-rc.1/ref-web-v0.2.2-rc.1-aarch64-pc-windows-msvc.zip",
+      "sha256": "1915482c15171e9d3cdcf173081b91bc274b2a2c54a43937bc3b350cb3cc22d9"
+    },
+    {
+      "name": "ref-web-v0.2.2-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 15418067,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.2-rc.1/ref-web-v0.2.2-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "74f87bc2d7a9dcfb303be3358de2dc63c55f067846109e4bc26c162b52322c15"
+    },
+    {
+      "name": "ref-web-v0.2.2-rc.1-x86_64-apple-darwin.tar.gz",
+      "size": 15994830,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.2-rc.1/ref-web-v0.2.2-rc.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "92ddaee9e386ec23a93050708f1b23c0db3d7b975a0b1dfb9836dc0f59bd6293"
+    },
+    {
+      "name": "ref-web-v0.2.2-rc.1-x86_64-pc-windows-msvc.zip",
+      "size": 15344937,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.2-rc.1/ref-web-v0.2.2-rc.1-x86_64-pc-windows-msvc.zip",
+      "sha256": "71bbaf4f2ec0774c4edaba4f82b6fb65d488402145500896237f2d4e328388d5"
+    },
+    {
+      "name": "ref-web-v0.2.2-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 16301093,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.2-rc.1/ref-web-v0.2.2-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "a33b88dd2fe921e94fd2766a66c7ced01e31909a7c0000c09025c3785ecdaf68"
+    }
+  ]
+}

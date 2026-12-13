@@ -1,0 +1,154 @@
+{
+  "tag": "v0.2.7-rc.1",
+  "name": "v0.2.7-rc.1",
+  "published_at": "2026-12-09T13:15:48Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.7-rc.1",
+  "body": "# ref 0.2.7-rc.1\n\nChanges since `v0.2.6`:\n\n- **LaTeX math rendering across all UIs & touch-draggable WebUI scrollbars (`ref-web`, `ref-gui`, `ref-tui`).**\n  - **WebUI:** Added KaTeX MathML rendering for inline and display LaTeX math (with HTML sanitization coverage) and introduced `ScrollTrack.vue`, a touch-draggable overlay scrollbar wired into chat, sidebar, dialogs, todos, queue strip, completion popup, and pick lists.\n  - **GUI:** Added block LaTeX math rendering via an ES5 MathJax SVG bundle running on a lazily initialized `QJSEngine` worker thread (60 s idle teardown, 4 MiB cache, `MathBlock.qml` Formula/Source toggle and graceful error fallback), plus inline Unicode math conversion; integrated MathJax bundle staging into CI and Release builds.\n  - **TUI:** Enabled `pulldown-cmark` `ENABLE_MATH` and added a zero-dependency LaTeX-to-Unicode & 2D layout renderer for inline and display formulas.\n- **Manual-only configuration reload & safe profile workflows (`ref-server`, `ref-gui`, `ref-web`).**\n  - Removed automatic `reload_all` calls from `save_config_file`, `create_config_file`, `select_config_file`, and `delete_config_file` so editing, creating, activating, or deleting config profiles only writes to disk and never interrupts live sessions. Changes take effect only when explicitly clicking Reload (or running `/reload` / `reload_config`).\n  - `create_config_file` now writes a new backup profile (`ref.json.<n>.bak`) and selects it in the editor without overwriting an existing `ref.json` (creating `ref.json` directly only when none exists yet).\n  - Aligned WebUI `ConfigDialog` with GUI: switching the profile dropdown only loads that file for viewing/editing, with a dedicated **Set active** button to swap a backup into `ref.json`; updated GUI/WebUI toasts, reload fallback on deleted backups, and bilingual docs.\n- **Fix GUI model boolean switches & reset buttons (`ref-gui`).**\n  - Added typed `ConfigEditorController::boolAt()` and eliminated `void ...revision` bindings across `ConfigDialog.qml` and all six `Config*Section.qml` editors so model switches (`attachment`, `reasoning`, `disabled`) always stay visually in sync with the edited JSON under Qt 6.12.\n  - Hardened `TextButton.qml` `TapHandler` (`ReleaseWithinBounds` + grab permissions) and fixed horizontal `FormRow.qml` label anchoring against the Reset button, backed by an end-to-end real-mouse-click regression test.\n- **Built-in `ref` agent, `reload_config` / `mcp_status` tools, Skills priority fix & trimmed prompts (`ref-config`, `ref-server`, `ref-tools`, `ref-gui`, `ref-web`).**\n  - Added the built-in `ref` agent (wired into GUI/WebUI config editors and translations), added `reload_config` and `mcp_status` tools for agents, fixed Skills resolution priority, and trimmed built-in system prompts and tool descriptions (`bash`, `edit`, `grep`, `write`, `web`, `peers`, `question`) to cut token overhead.\n- **Immediate execution for delayed tools (`RunToolNow`) & `Ctrl+Enter` / `Esc` permission shortcuts (`ref-proto`, `ref-server`, `ref`, `ref-gui`, `ref-web`).**\n  - Added `Request::RunToolNow` (wire-compatible within `PROTOCOL_VERSION = 6`) so users can skip the remaining countdown on a delayed tool call and run it immediately from TUI, GUI, or WebUI.\n  - Unified permission prompt shortcuts across all three clients to `Ctrl+Enter` (allow) and `Esc` (deny).\n\n---\n\n# ref 0.2.7-rc.1（简体中文）\n\n相比 `v0.2.6` 的本次改动：\n\n- **全三端 LaTeX 数学公式渲染 & WebUI 触屏可拖动覆盖层滚动条（`ref-web`、`ref-gui`、`ref-tui`）。**\n  - **WebUI：** 接入 KaTeX MathML 渲染行内与块级 LaTeX 公式（含 HTML 安全过滤单测）；新增可触屏拖动的覆盖层滚动条组件 `ScrollTrack.vue`，接入对话区、侧边栏、弹窗、待办、队列条、补全浮层与选择列表。\n  - **GUI：** 复用懒初始化 `QJSEngine` 工作线程（60 秒空闲自动销毁、4 MiB 缓存）+ ES5 MathJax SVG 渲染块级公式（`MathBlock.qml` 支持「公式 / 源码」切换与错误优雅回退），行内公式转为 Unicode 展示，并接入 CI 与 Release 打包流程。\n  - **TUI：** 开启 `pulldown-cmark` `ENABLE_MATH`，零依赖实现 LaTeX → Unicode 与 2D 排版渲染。\n- **配置文件变更改为仅手动重载 & 安全的新建/切换配置流程（`ref-server`、`ref-gui`、`ref-web`）。**\n  - 移除 `save_config_file`、`create_config_file`、`select_config_file`、`delete_config_file` 的自动 `reload_all`，编辑、新建、激活或删除配置仅落盘，不再打断运行中的会话；仅在显式点击「重新加载」（或执行 `/reload`、`reload_config` 工具）时生效。\n  - 当磁盘上已存在 `ref.json` 时，`create_config_file` 直接新建备份配置 `ref.json.<n>.bak` 并在编辑器中选中，不再覆盖现有 `ref.json`（仅在 `ref.json` 尚不存在时直接创建 `ref.json`）。\n  - 对齐 WebUI 与 GUI 的配置切换体验：下拉框切换仅加载查看/编辑，不直接改写 `ref.json`，并新增独立的「设为当前」按钮；同步更新两端提示文案、缺失备份重载回退及双语文档。\n- **修复 GUI 模型布尔开关视觉不同步与「重置」按钮问题（`ref-gui`）。**\n  - 新增 `ConfigEditorController::boolAt()`，消除 `ConfigDialog.qml` 及全部 6 个 `Config*Section.qml` 中的 `void ...revision` 脆弱绑定，确保 `支持图片附件`、`推理模型`、`禁用模型` 等开关在 Qt 6.12 下与 JSON 状态严格同步。\n  - 为 `TextButton.qml` 补齐 `ReleaseWithinBounds` 与手势抢占权限，修复水平 `FormRow.qml` 标签与「重置」按钮的锚定关系，并补充真实鼠标点击端到端回归测试。\n- **内置 `ref` Agent、`reload_config` / `mcp_status` 工具、Skills 优先级修复与提示词精简（`ref-config`、`ref-server`、`ref-tools`、`ref-gui`、`ref-web`）。**\n  - 新增内置 `ref` Agent（同步接入 GUI/WebUI 配置编辑器与中文翻译）；新增 `reload_config` 与 `mcp_status` 工具；修复 Skills 优先级覆盖顺序；精简内置系统提示词与 `bash`、`edit`、`grep`、`write`、`web`、`peers`、`question` 工具描述以降低 token 开销。\n- **延迟工具立即执行（`RunToolNow`）与权限快捷键改为 `Ctrl+Enter` / `Esc`（`ref-proto`、`ref-server`、`ref`、`ref-gui`、`ref-web`）。**\n  - 新增 `Request::RunToolNow`（保持 `PROTOCOL_VERSION = 6` 兼容），支持在 TUI / GUI / WebUI 跳过延迟工具剩余倒计时立即执行。\n  - 三端权限确认快捷键统一切换为 `Ctrl+Enter`（允许）与 `Esc`（拒绝）。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.2.7-rc.1-aarch64-apple-darwin.tar.gz",
+      "size": 70386352,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.1/ref-all-v0.2.7-rc.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "cdd1707778d508c4b5d3915f0c4f50849fb9e2e4f1857636ce9f2251340396fb"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.1-aarch64-pc-windows-msvc.zip",
+      "size": 61518123,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.1/ref-all-v0.2.7-rc.1-aarch64-pc-windows-msvc.zip",
+      "sha256": "63c345e9e770ebaed0f8fae8fab602f2b05507718130a54dc09a282138aff4fd"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 75058723,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.1/ref-all-v0.2.7-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "1362a15ec806d83c65dbe65e9e11b56805655ed904e4a328228cd238ee907f86"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.1-x86_64-apple-darwin.tar.gz",
+      "size": 72241817,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.1/ref-all-v0.2.7-rc.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "446c3ebe486ae27b7772d9d2b167f681820eb1066f99c7b058728732aa55327c"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.1-x86_64-pc-windows-msvc.zip",
+      "size": 59446744,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.1/ref-all-v0.2.7-rc.1-x86_64-pc-windows-msvc.zip",
+      "sha256": "b969f8e55dacf0e621eb4eb1582e0f70e72ff31d822be667d7cc03bc3923ffbe"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 76180251,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.1/ref-all-v0.2.7-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "3075f9b7b54375b6ab95266eeddede63264e4090483c7550161b2be2890c3107"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.1-aarch64-apple-darwin.tar.gz",
+      "size": 60572152,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.1/ref-gui-v0.2.7-rc.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "079d4b5588da214451d20a98920db77468c9f61f564e989425bafb21f777c234"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.1-aarch64-pc-windows-msvc.zip",
+      "size": 52056459,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.1/ref-gui-v0.2.7-rc.1-aarch64-pc-windows-msvc.zip",
+      "sha256": "82989bc1303d6caa232dcf6072e7bae0650f7e0b383f51f61aa83e05d50bb5b9"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 64755822,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.1/ref-gui-v0.2.7-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "2bd8e29bcb088ad581de6aca600289faaa644d2c8c688832bf8da9dedb954b34"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.1-x86_64-apple-darwin.tar.gz",
+      "size": 61852172,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.1/ref-gui-v0.2.7-rc.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "c0a3b47364ac7f88e11f2278f030bb45bd5f76d177815b7601b9a4c5d9cfc50f"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.1-x86_64-pc-windows-msvc.zip",
+      "size": 49738089,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.1/ref-gui-v0.2.7-rc.1-x86_64-pc-windows-msvc.zip",
+      "sha256": "6e8d67c156b3aecc3ac06d2bafea95722dd89fc2fc36b809998aa7d0d791ae6d"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 65384066,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.1/ref-gui-v0.2.7-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "93c26d7a67b1bf75a36f70c4d48f1bb7f69e4586a389d01c8bc59223815790c3"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.1-aarch64-apple-darwin.tar.gz",
+      "size": 14311996,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.1/ref-tui-v0.2.7-rc.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "cafca08255efd73bb6cd51ea9ac849f2455473d26996b7b59eb53d641acdf096"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.1-aarch64-pc-windows-msvc.zip",
+      "size": 13965978,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.1/ref-tui-v0.2.7-rc.1-aarch64-pc-windows-msvc.zip",
+      "sha256": "344ac2b392572cdb8ac5933924b9121b0ade0d809f5aa1a2ee8c15057c176c33"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 15006715,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.1/ref-tui-v0.2.7-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "31ea7d245e60a2e0caa7323159e95e7db1fd939760ff30d5f2a11399e2e20634"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.1-x86_64-apple-darwin.tar.gz",
+      "size": 15404874,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.1/ref-tui-v0.2.7-rc.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "b6560800745f57e1862cd5cd789d3972b46478e7788010dbb21efdc37b52a5a4"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.1-x86_64-pc-windows-msvc.zip",
+      "size": 14773931,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.1/ref-tui-v0.2.7-rc.1-x86_64-pc-windows-msvc.zip",
+      "sha256": "ea7d03bd9596639e60b1a380d46a62b45ebb15931ac120a188310f4414391e27"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 15901963,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.1/ref-tui-v0.2.7-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "d86ebfe4d3072b01c5b3722a9b58f52645e79e95a0900198b860ec87af2b05c9"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.1-aarch64-apple-darwin.tar.gz",
+      "size": 17309835,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.1/ref-web-v0.2.7-rc.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "8e9e59c4ccaefbe80a08c9d372e9597580042c43961c5a5c67ab8c3da6e2cc76"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.1-aarch64-pc-windows-msvc.zip",
+      "size": 16955696,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.1/ref-web-v0.2.7-rc.1-aarch64-pc-windows-msvc.zip",
+      "sha256": "af63d3baa7ffe06b293b81c4a173225ebcecd55645df5fdf02265654962f60fb"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 17612380,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.1/ref-web-v0.2.7-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "55d624bf08a94ecdea0e553174c1c6abdcaac8523cc4d6b49066cb3687a29877"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.1-x86_64-apple-darwin.tar.gz",
+      "size": 18235521,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.1/ref-web-v0.2.7-rc.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "667745df06edbbbd16707877cb3673a439b3755c6d2121c5b517155d435f0a31"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.1-x86_64-pc-windows-msvc.zip",
+      "size": 17653460,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.1/ref-web-v0.2.7-rc.1-x86_64-pc-windows-msvc.zip",
+      "sha256": "bce78609ee3e389b3fdea708db7e24a68c104a37b1ae92da3f386d5de0c9069c"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 18538614,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.1/ref-web-v0.2.7-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "18e16675c7e4bbe1f005f68c7a2f5da3ac1ab9642c2e195dde839fe3d3c4cbd0"
+    }
+  ]
+}

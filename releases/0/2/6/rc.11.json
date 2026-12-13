@@ -1,0 +1,154 @@
+{
+  "tag": "v0.2.6-rc.11",
+  "name": "v0.2.6-rc.11",
+  "published_at": "2026-12-06T20:42:15Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.6-rc.11",
+  "body": "# ref 0.2.6-rc.11\n\nChanges since `v0.2.6-rc.10`:\n\n- **Per-provider proxy configuration (`ref-config`, `ref-llm`, `ref-server`, `ref-gui`, `ref-web`).**\n  - Added per-provider proxy configuration via `provider.<id>.options.proxy` and the GUI/WebUI provider editor: `system` (default, following OS system proxy settings and environment variables with `reqwest`'s `system-proxy` and `socks` features enabled in `ref-llm`), `none`/`direct`/`false` (direct connection bypassing all proxy settings), or a custom `http://`, `https://`, `socks4://`, `socks4a://`, `socks5://`, or `socks5h://` proxy URL (`socks5h://`/`socks4a://` resolve DNS through the proxy; `socks5://`/`socks4://` resolve DNS locally).\n  - Strictly respects the configured proxy policy without hard-coded bypasses for `localhost`/`127.0.0.1`/`::1`, and surfaces explicit errors for invalid proxy URLs instead of silently falling back to direct connections.\n- **Fix top-left 100×100 background artifact in GUI Mermaid SVGs and reuse snapshot buffer (`ref-gui`).**\n  - Fixed `<rect width=\"100%\" height=\"100%\">` in `finalizeRootSvg` triggering Qt `QSvgRenderer`'s percentage sizing bug (`QTBUG-2919`) and rendering a `100×100` dark block in the top-left corner of diagrams, generating an exact background rectangle from `viewBox` or explicit dimensions instead.\n  - Updated `MermaidSvgItem` to reuse its backing snapshot buffer in place when the viewport size and DPR are unchanged, reducing transient peak memory during frequent redraws.\n- **Fix multiline text wrapping and collapse in GUI Mermaid SVGs (`ref-gui`).**\n  - Injected a `QFontMetricsF`-backed text measurer into `pele` so diagram node line-wrapping matches the actual Qt rendering fonts.\n  - Normalized multiline and rich-text `<tspan>` elements into standalone `<text>` elements in `postProcessSvg` (along with stripping the root `font:` CSS shorthand and resolving `currentColor`), resolving QtSvg's `QTBUG-4121` collapse where multiline labels rendered on a single line and overflowed node borders.\n- **Separate desktop trackpad 2D panning from mouse-wheel zooming in WebUI Lightbox (`ref-web`).**\n  - Updated `ImageLightbox` wheel handling to treat two-finger trackpad gestures (fine/fractional `DOM_DELTA_PIXEL` steps or horizontal deltas) as smooth 2D panning when zoomed in (with a short sticky pan window and no unintended zoom at `100%`), while preserving discrete mouse-wheel step zooming and `Ctrl`/`Cmd`+wheel pinch zooming.\n- **Unify Settings footer version display, add GitHub repository link, and refine auto backend wording (`ref-gui`, `ref-web`).**\n  - Unified the Settings dialog footer in both GUI and WebUI to display only the backend version (`ref <version>`) and added a GitHub Invertocat link button (`https://github.com/GDNDZZK/ref`) at the bottom-right corner.\n  - Simplified the default automatic backend label and restore button wording across GUI and WebUI from *Local (auto)* / *Local auto-discovered backend* / *Restore local* to *Auto* and *Restore default* so remote WebUI sessions are not misled.\n- **Fix WebUI `activeBackendUrl` in default auto-proxy mode (`ref-web`).**\n  - Updated `useConnectionStore().activeBackendUrl` to return `''` when connected through `ref-web`'s default auto-discovered proxy instead of displaying `ref-web`'s own `/ws` address as the upstream `ref-server` URL.\n\n---\n\n# ref 0.2.6-rc.11（简体中文）\n\n相比 `v0.2.6-rc.10` 的本次改动：\n\n- **支持按供应商配置代理（`ref-config`、`ref-llm`、`ref-server`、`ref-gui`、`ref-web`）。**\n  - 支持通过 `provider.<id>.options.proxy` 及 GUI/WebUI 供应商配置界面为每个供应商单独配置代理：`system`（默认跟随系统代理设置与环境变量，已为 `ref-llm` 启用 `reqwest` 的 `system-proxy` 与 `socks` 特性）、`none`/`direct`/`false`（直连不走代理），或自定义 `http://` / `https://` / `socks4://` / `socks4a://` / `socks5://` / `socks5h://` 代理地址（`socks5h://`/`socks4a://` 通过代理端解析 DNS，`socks5://`/`socks4://` 在本地解析 DNS）。\n  - 严格遵循所选代理策略，不对 `localhost`/`127.0.0.1`/`::1` 做硬编码绕过；遇到非法代理地址时返回明确错误，而非静默回退到直连。\n- **修复 GUI Mermaid SVG 左上角 100×100 背景方块并原地复用快照缓冲区（`ref-gui`）。**\n  - 修复 `finalizeRootSvg` 中 `<rect width=\"100%\" height=\"100%\">` 触发 Qt `QSvgRenderer` 百分比解析缺陷（`QTBUG-2919`）导致流程图左上角出现 `100×100` 深色方块的问题，改为基于 `viewBox` 或绝对宽高生成精确的背景矩形。\n  - 优化 `MermaidSvgItem`，在视口尺寸与 DPR 未变时原地复用快照缓冲区，降低高频重绘时的瞬时内存峰值。\n- **修复 GUI Mermaid SVG 多行文本换行与折叠溢出问题（`ref-gui`）。**\n  - 为 `pele` 注入基于 `QFontMetricsF` 的文本测量器，使节点自动换行计算与系统渲染字体宽度保持一致。\n  - 在 `postProcessSvg` 中将多行及富文本 `<tspan>` 归一化为独立 `<text>` 元素，清理根 `<svg>` 的 `font:` 简写并解析 `currentColor` 颜色值，彻底修复 QtSvg（`QTBUG-4121`）中多行文本折叠成单行并溢出节点边框的问题。\n- **分离 WebUI Lightbox 中的桌面触控板双指二维平移与鼠标滚轮缩放（`ref-web`）。**\n  - 优化 `ImageLightbox` 的滚轮事件处理：将双指触控板手势（细粒度/小数 `DOM_DELTA_PIXEL` 步长或包含水平分量的滚动）识别为放大状态下的平滑二维平移（带短时手势粘滞窗口，并在 `100%` 未放大时不触发误缩放或误平移），同时保留鼠标滚轮的离散步进缩放与 `Ctrl`/`Cmd`+滚轮的捏合缩放。\n- **统一设置弹窗底部版本显示、新增 GitHub 链接图标并调整自动后端文案（`ref-gui`、`ref-web`）。**\n  - 将 GUI 与 WebUI 设置弹窗底部版本信息统一为仅显示后端版本（`ref <version>`），并在右下角新增指向 `https://github.com/GDNDZZK/ref` 的官方 GitHub Invertocat 图标按钮。\n  - 将 GUI 与 WebUI 中默认自动后端及恢复按钮文案中的“本地 / Local”移除，统一为“自动 / Auto”与“恢复默认 / Restore default”，避免远程访问 WebUI 时产生误导。\n- **修复 WebUI 默认自动代理模式下 `activeBackendUrl` 的展示语义（`ref-web`）。**\n  - 修复 `useConnectionStore().activeBackendUrl` 在默认自动代理模式下将 `ref-web` 自身 `/ws` 地址误显示为上游 `ref-server` 地址的问题，改为返回空字符串以正确展示默认“自动”后端文案。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.2.6-rc.11-aarch64-apple-darwin.tar.gz",
+      "size": 69236496,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.11/ref-all-v0.2.6-rc.11-aarch64-apple-darwin.tar.gz",
+      "sha256": "4da7364e97e3da4165d02ad1ed7e6da9ce1883490c0f8ffb88ab68891628d9f6"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.11-aarch64-pc-windows-msvc.zip",
+      "size": 60485939,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.11/ref-all-v0.2.6-rc.11-aarch64-pc-windows-msvc.zip",
+      "sha256": "673dbbef8ea30feab44f7167b269343fbc42aa039cd5d43960fabf32a3536d34"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.11-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 74016237,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.11/ref-all-v0.2.6-rc.11-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "ef2588cbe3afb88d0a016f0f49dead51e37c6bcdb4e335cb4c9e8e1de36c36e0"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.11-x86_64-apple-darwin.tar.gz",
+      "size": 71109627,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.11/ref-all-v0.2.6-rc.11-x86_64-apple-darwin.tar.gz",
+      "sha256": "21d8c12c0b6017f970a6aaaef61ae9744b796af06b79107142f48f9924c119ee"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.11-x86_64-pc-windows-msvc.zip",
+      "size": 58368129,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.11/ref-all-v0.2.6-rc.11-x86_64-pc-windows-msvc.zip",
+      "sha256": "b8b1743a89fe32f07abeeb5a03832794b5bffc8a364ebf2cec96088c60e0f61f"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.11-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 75140779,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.11/ref-all-v0.2.6-rc.11-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "62e09c4caa2f74647b08090c3eafd9396a18346cea99ba5635b526cef1a90abd"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.11-aarch64-apple-darwin.tar.gz",
+      "size": 59733504,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.11/ref-gui-v0.2.6-rc.11-aarch64-apple-darwin.tar.gz",
+      "sha256": "cdeac5445314019c857d25b4ee87c209308812f8f753f81b6d0639978e787003"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.11-aarch64-pc-windows-msvc.zip",
+      "size": 51270461,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.11/ref-gui-v0.2.6-rc.11-aarch64-pc-windows-msvc.zip",
+      "sha256": "fd6e5e12dccef7e06fab530984307114e8ada7c134585e31f10981ddf4d4e00e"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.11-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 63993095,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.11/ref-gui-v0.2.6-rc.11-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "3e140e4aa80359ad4073153dc63ea59a075a735536e7ea60e108b8def0fea6ac"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.11-x86_64-apple-darwin.tar.gz",
+      "size": 60995126,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.11/ref-gui-v0.2.6-rc.11-x86_64-apple-darwin.tar.gz",
+      "sha256": "a3db426bdb513b9d83a33b7e0a465a4f0b2550a03267a548d48677e15b75e25d"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.11-x86_64-pc-windows-msvc.zip",
+      "size": 48909055,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.11/ref-gui-v0.2.6-rc.11-x86_64-pc-windows-msvc.zip",
+      "sha256": "506fa2093466b43020bb4a74079d5c342db5a8a96e2fa9ee3b06d12853eb92df"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.11-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 64602459,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.11/ref-gui-v0.2.6-rc.11-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "56a6b56b08136380568d3ba5361dd985eb5de19fe7968ba181e28a7ba323f58d"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.11-aarch64-apple-darwin.tar.gz",
+      "size": 14222935,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.11/ref-tui-v0.2.6-rc.11-aarch64-apple-darwin.tar.gz",
+      "sha256": "7e9c0edcc26cbacc6a0782ca858bb133fef4a3a9a79fd4b446e3be33d4904b98"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.11-aarch64-pc-windows-msvc.zip",
+      "size": 13946796,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.11/ref-tui-v0.2.6-rc.11-aarch64-pc-windows-msvc.zip",
+      "sha256": "17a50ae7d512c5c449382664f7b9ac3c07b750b1c0b322736175146b8efca53b"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.11-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 14929081,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.11/ref-tui-v0.2.6-rc.11-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "be6c807ef2b0603289e09e1db1aaf970dfa46d728656a4d34ba503ceb579cb9a"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.11-x86_64-apple-darwin.tar.gz",
+      "size": 15323263,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.11/ref-tui-v0.2.6-rc.11-x86_64-apple-darwin.tar.gz",
+      "sha256": "6a8223660dc5487fec4ba3fb91be8319aa9709903c4636154f3b488a60cc97e6"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.11-x86_64-pc-windows-msvc.zip",
+      "size": 14717111,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.11/ref-tui-v0.2.6-rc.11-x86_64-pc-windows-msvc.zip",
+      "sha256": "1a399f08819c0cf277b9f32eed6a491ae6b75445e1175a50f279d4e113c1a6a5"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.11-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 15834000,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.11/ref-tui-v0.2.6-rc.11-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "009afb275c9ceb76ac50ed91a8cf509e60c0c950de5c9dca24329ca409ea407a"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.11-aarch64-apple-darwin.tar.gz",
+      "size": 17055277,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.11/ref-web-v0.2.6-rc.11-aarch64-apple-darwin.tar.gz",
+      "sha256": "05e3d784e524ce601a0bed278acb1c689c4bd453b967a6233dbb751db1c2905d"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.11-aarch64-pc-windows-msvc.zip",
+      "size": 16738482,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.11/ref-web-v0.2.6-rc.11-aarch64-pc-windows-msvc.zip",
+      "sha256": "e7a053e81956a4ebc318162d3df0b094be7b0bdd36aea4fd1e88adee6b41e75c"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.11-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 17351719,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.11/ref-web-v0.2.6-rc.11-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "a8d104f45eee1a2af90b5bd9464b2fc0b970627e129324e64502e65723053e22"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.11-x86_64-apple-darwin.tar.gz",
+      "size": 17971686,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.11/ref-web-v0.2.6-rc.11-x86_64-apple-darwin.tar.gz",
+      "sha256": "39510e083347c0eeb2a2092805865fa9687ea3818b5dc96a85c79fedd87deea7"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.11-x86_64-pc-windows-msvc.zip",
+      "size": 17390309,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.11/ref-web-v0.2.6-rc.11-x86_64-pc-windows-msvc.zip",
+      "sha256": "bdf4ab0dde26551272e9d740be65bee10c98c40227260deff814c23d775aff4a"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.11-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 18285733,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.11/ref-web-v0.2.6-rc.11-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "a62d4f0c4f3cd7bca5640e22ec95cb81558ded71c924631e9aa02f51c8119397"
+    }
+  ]
+}

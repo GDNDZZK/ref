@@ -1,0 +1,154 @@
+{
+  "tag": "v0.2.6-rc.10",
+  "name": "v0.2.6-rc.10",
+  "published_at": "2026-12-04T07:39:25Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.6-rc.10",
+  "body": "# ref 0.2.6-rc.10\n\nChanges since `v0.2.6-rc.9`:\n\n- **Crisp viewport-level vector redraw for zoomed Mermaid SVGs in GUI Lightbox (`ref-gui`).** Added `MermaidSvgItem` to render Mermaid diagrams directly into a viewport-sized snapshot (`viewport × DPR`) at the current zoom and pan instead of scaling a fixed raster texture. Active zoom and pan gestures transform the cached snapshot immediately at 60fps and re-rasterize crisp vectors on settle, eliminating zoom blurriness and the 4096px texture cap while skipping redundant `Image` rasterization.\n- **Show themed scrollbars during touchpad/wheel scrolling (`ref-gui`).** Wired `ThemedScrollBar` to `SmoothScroller.active` with a unified fade-out delay (`Motion.slow`) across the sidebar history list and other scrollable views, fixing scrollbars staying hidden during touchpad or wheel scrolling unless hovered.\n- **Eliminate history list jump on background refresh and bound memory with sparse LRU paging (`ref-gui`).**\n  - Refactored `SessionListModel`'s paged history storage into a sparse page map with LRU page eviction (allocating no row objects for unloaded slots and recycling pages outside the LRU window back to placeholders reloaded on scroll), and bounded `SessionDirectory`'s known-session cache to active/cached entries so memory stays bounded across large histories.\n  - Updated `refreshPaged` to reconcile page 0 and total count in place instead of deleting and re-inserting placeholder rows, preventing list height collapse and scroll jumping to the top during background refreshes.\n\n---\n\n# ref 0.2.6-rc.10（简体中文）\n\n相比 `v0.2.6-rc.9` 的本次改动：\n\n- **修复 GUI Lightbox 放大 Mermaid SVG 发糊与 4096px 纹理上限（`ref-gui`）。** 新增 `MermaidSvgItem` 按屏幕视口尺寸与设备 DPR 动态生成快照：缩放和平移手势过程中实时变换缓存快照保证跟手性，停稳后按当前缩放倍率与屏幕 DPR 重新矢量光栅化，彻底消除放大模糊与 4096px 纹理上限，并避免普通 `Image` 冗余光栅化。\n- **修复触控板与滚轮滚动时不显示滚动条的问题（`ref-gui`）。** 将 `ThemedScrollBar` 接入 `SmoothScroller.active` 并统一停滚延迟平滑淡出（`Motion.slow`），使侧边栏历史列表及应用内其他滚动区域在触控板/滚轮滚动时即可正常点亮滚动条，无需悬停触发。\n- **消除历史列表后台刷新跳顶并引入稀疏 LRU 分页限制内存（`ref-gui`）。**\n  - 将 `SessionListModel` 历史分页重构为稀疏页表 + LRU 按页回收（未加载槽位不分配行对象，超出窗口的页原地回收为占位行并在滚回时按需重载），同时将 `SessionDirectory` 的已知会话缓存收口为有界集合，保证海量历史记录下滚动内存占用恒定有界。\n  - 修复后台刷新 `refreshPaged` 先整段删行再插回占位行导致的列表高度塌缩与滚动位置跳回顶部的问题。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.2.6-rc.10-aarch64-apple-darwin.tar.gz",
+      "size": 69152815,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.10/ref-all-v0.2.6-rc.10-aarch64-apple-darwin.tar.gz",
+      "sha256": "c6c5048ebd0af8bb2103760cd27d906796ebf162448952598badb11e711644f6"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.10-aarch64-pc-windows-msvc.zip",
+      "size": 60392248,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.10/ref-all-v0.2.6-rc.10-aarch64-pc-windows-msvc.zip",
+      "sha256": "2a58cbac6f01c13c6dd279185eebf2963a4d993d55d2c6c6e4664278966a950f"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.10-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 73915130,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.10/ref-all-v0.2.6-rc.10-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "c981aa36ee6fbe177477fb2391c4a297e4a6c05a8f9ae53491a8c0c68bae0ad4"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.10-x86_64-apple-darwin.tar.gz",
+      "size": 71017158,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.10/ref-all-v0.2.6-rc.10-x86_64-apple-darwin.tar.gz",
+      "sha256": "99893aaf308400165a58d132c19ec9a588dc85e62ff8e9bd4cf35589bd7d5471"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.10-x86_64-pc-windows-msvc.zip",
+      "size": 58283061,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.10/ref-all-v0.2.6-rc.10-x86_64-pc-windows-msvc.zip",
+      "sha256": "793a67611db51a17f400f056196245c8b739ad62b09d60771530caaf6267a645"
+    },
+    {
+      "name": "ref-all-v0.2.6-rc.10-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 75043346,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.10/ref-all-v0.2.6-rc.10-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "c946293754366049d5011c70625dc0d619df1b1b79da2f2f8e39e7c7fa6e84eb"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.10-aarch64-apple-darwin.tar.gz",
+      "size": 59663570,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.10/ref-gui-v0.2.6-rc.10-aarch64-apple-darwin.tar.gz",
+      "sha256": "669a4e2b95b80e4bff2866001176af8b6476418bbdb3156b8ec006ebac93c0ae"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.10-aarch64-pc-windows-msvc.zip",
+      "size": 51187469,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.10/ref-gui-v0.2.6-rc.10-aarch64-pc-windows-msvc.zip",
+      "sha256": "966ec1d5c0ab548875a20403ca72210acd04dd897465a096976c114248f53582"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.10-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 63897603,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.10/ref-gui-v0.2.6-rc.10-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "675ba640c5304a86d4779e27a8459b5ca5559eb768a3400110bc81f216fa8e33"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.10-x86_64-apple-darwin.tar.gz",
+      "size": 60904391,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.10/ref-gui-v0.2.6-rc.10-x86_64-apple-darwin.tar.gz",
+      "sha256": "ca28feb8eb888b05d496ffafcea673c0f757e0b263a4f9912e5d4438b5b65784"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.10-x86_64-pc-windows-msvc.zip",
+      "size": 48834800,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.10/ref-gui-v0.2.6-rc.10-x86_64-pc-windows-msvc.zip",
+      "sha256": "1179eaf54664d20d9a2a33636f8038a919cb9492449ad06b7e69f7cfebeb62cd"
+    },
+    {
+      "name": "ref-gui-v0.2.6-rc.10-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 64521815,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.10/ref-gui-v0.2.6-rc.10-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "abf721531be9bf27057f3c9d135b8e4aec93c94f15f52492ef2cb20efddfff70"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.10-aarch64-apple-darwin.tar.gz",
+      "size": 14198707,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.10/ref-tui-v0.2.6-rc.10-aarch64-apple-darwin.tar.gz",
+      "sha256": "d1bf8b40d3de6e548669008449e118968e58d4c4ec96fcef17734c7be46ff77b"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.10-aarch64-pc-windows-msvc.zip",
+      "size": 13906818,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.10/ref-tui-v0.2.6-rc.10-aarch64-pc-windows-msvc.zip",
+      "sha256": "edec3e5ba5cb2e54b5d1a4b99da62e0840db14d96561b97d9aa6508a8bb0d35b"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.10-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 14913215,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.10/ref-tui-v0.2.6-rc.10-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "0c8d9ce2cb7093c0ee7cf096f54dc7dae864ebca6ba8fe84bc51556bb2d5f062"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.10-x86_64-apple-darwin.tar.gz",
+      "size": 15286446,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.10/ref-tui-v0.2.6-rc.10-x86_64-apple-darwin.tar.gz",
+      "sha256": "59c2cfd98290e3d6dee752c22cd9bbcca33b1999f89967e64fe83a0ee7946288"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.10-x86_64-pc-windows-msvc.zip",
+      "size": 14694132,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.10/ref-tui-v0.2.6-rc.10-x86_64-pc-windows-msvc.zip",
+      "sha256": "319ab648bad38717b78618f6d860dea457cbcd283f1398fe6109a8627e1c086f"
+    },
+    {
+      "name": "ref-tui-v0.2.6-rc.10-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 15831509,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.10/ref-tui-v0.2.6-rc.10-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "c0fc2c1e57e58b12fef4f8c3958e28cb9d29d1453552a4d47de23357fc01bfdb"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.10-aarch64-apple-darwin.tar.gz",
+      "size": 17026295,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.10/ref-web-v0.2.6-rc.10-aarch64-apple-darwin.tar.gz",
+      "sha256": "14e665141d3ca83cc5eabc5707ff0000bdf255be20aad0abe3e5933e93098875"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.10-aarch64-pc-windows-msvc.zip",
+      "size": 16687523,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.10/ref-web-v0.2.6-rc.10-aarch64-pc-windows-msvc.zip",
+      "sha256": "17bfa2621b75d83ce48d1e6e93913fb7456839cc721c2ace55cb1a1870818e35"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.10-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 17326945,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.10/ref-web-v0.2.6-rc.10-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "fe995478ed3f0d3c440d40757c0e4effb5b0d0527b9495bb20625e8e92669d5c"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.10-x86_64-apple-darwin.tar.gz",
+      "size": 17923476,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.10/ref-web-v0.2.6-rc.10-x86_64-apple-darwin.tar.gz",
+      "sha256": "404fe67cbf0d5da6b60ea515c238e0be37c6ebc3b3f1cd255b7d67c9c329a310"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.10-x86_64-pc-windows-msvc.zip",
+      "size": 17356519,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.10/ref-web-v0.2.6-rc.10-x86_64-pc-windows-msvc.zip",
+      "sha256": "ab28e9a37c1f763df0bf785112e051ef432d1e938d764ea85edc612893946290"
+    },
+    {
+      "name": "ref-web-v0.2.6-rc.10-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 18271599,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.6-rc.10/ref-web-v0.2.6-rc.10-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "c6f1eb7f61b31cabbc902e8bf0be2f6e7be954e5144c69fe7f1903153a895305"
+    }
+  ]
+}

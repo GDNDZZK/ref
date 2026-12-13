@@ -1,0 +1,154 @@
+{
+  "tag": "v0.2.7-rc.2",
+  "name": "v0.2.7-rc.2",
+  "published_at": "2026-12-11T05:20:49Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.7-rc.2",
+  "body": "# ref 0.2.7-rc.2\n\nChanges since `v0.2.7-rc.1`:\n\n- **Unified rich content renderer & collapsible cross-session messages (`ref-gui`, `ref-web`, `ref-tui`).**\n  - Extracted shared rich-content renderers (`RichContent.vue`, `RichContent.qml` with `CodeCard`/`MathCard`/`TableCard`, and TUI `render_rich_text`) so Markdown, LaTeX math, fenced code blocks, Mermaid diagrams, and tables render consistently across assistant replies, peer/spawn messages, and cross-session tool cards (`send_message`, `create_session`, `resume_session`, `read_session`, `close_session`, `message_status`).\n  - Peer and spawn messages now strip transport envelopes, collapse to a single summary header by default (expandable on click), and link back to their source session.\n- **Validated session links & direct target-message jumping (`ref-server`, `ref-gui`, `ref-web`, `ref-tui`).**\n  - Server cross-session tools (`send_message`, `create_session`, `resume_session`, `read_session`, `close_session`, `message_status`) now attach structured `{ session_id, message_id }` in tool `meta` (zero protocol schema change, with output-parsing fallback for older historical records).\n  - Non-existent or deleted sessions (checked against live sessions + persisted history, with duplicate-name disambiguation) render as plain non-clickable text instead of dead links.\n  - Clicking a cross-session tool target or peer/spawn source header jumps directly to the corresponding message in the target session (both forward to the delivered `Peer`/`Spawn` message and backward to the sending/spawning assistant message, supporting both in-window and out-of-window historical lookup).\n- **GUI SVG inline math, attachment lightbox, `model#variant` & chat UX polish (`ref-gui`, `ref-web`, `ref-tui`).**\n  - Upgraded GUI inline LaTeX math to high-DPI SVG rendering with theme-aware re-rendering and graceful Unicode fallback on invalid formulas.\n  - Added composer attachment lightbox preview without triggering accidental removal; added `model#variant` selection in default model settings; added ProseText link hover URL preview with blocked-scheme markers.\n  - Unified agent badge colors across message metadata footers, agent pickers, composer tags, and agent config editors (configured color first, then deterministic agent-list position).\n  - Improved batch undo animations so tail removals settle smoothly in one batch instead of stepping row-by-row.\n- **Immediate history refresh on session close & GUI coroutine lifetime guard (`ref-server`, `ref-gui`).**\n  - Closing a live session now broadcasts history updates immediately so persisted history lists refresh without manual reload.\n  - Guarded `BackendConfig::load` and `loadMcp` coroutines against destruction during shutdown or reconnect.\n\n---\n\n# ref 0.2.7-rc.2（简体中文）\n\n相比 `v0.2.7-rc.1` 的本次改动：\n\n- **统一富文本渲染器与跨会话消息折叠（`ref-gui`、`ref-web`、`ref-tui`）。**\n  - 抽取三端统一富文本渲染组件（WebUI `RichContent.vue`、GUI `RichContent.qml` 及 `CodeCard`/`MathCard`/`TableCard`、TUI `render_rich_text`），让 Markdown、LaTeX 数学公式、代码块、Mermaid 图表与表格在助手回复、`peer`/`spawn` 跨会话消息以及跨会话工具卡片（`send_message`、`create_session`、`resume_session`、`read_session`、`close_session`、`message_status`）中保持一致渲染。\n  - `peer` / `spawn` 消息自动剥离信封包装，默认折叠为单行标题（点击展开），并支持跳回源会话。\n- **会话链接存在性校验与精准跳转定位到目标消息（`ref-server`、`ref-gui`、`ref-web`、`ref-tui`）。**\n  - 服务端跨会话工具结果通过 `meta` 下发结构化 `{ session_id, message_id }`（不改动协议 schema，并对历史旧消息保留输出文本解析兜底）。\n  - 结合在线会话与持久化历史校验目标会话存在性（支持同名消歧），不存在或已删除的会话渲染为不可点击普通文本。\n  - 点击跨会话工具目标或 `peer`/`spawn` 来源标题时，支持双向精准定位并滚动到目标会话中的对应消息（正向定位到目标 `Peer`/`Spawn` 消息，反向定位到源会话发出该消息或创建子会话的助手消息，兼容当前窗口与窗口外历史分页检索）。\n- **GUI 行内 SVG 数学公式、附件灯箱、`model#variant` 与对话体验优化（`ref-gui`、`ref-web`、`ref-tui`）。**\n  - GUI 行内 LaTeX 公式升级为高分屏 SVG 渲染，支持深浅主题切换自动重绘与非法公式优雅回退 Unicode。\n  - 支持点击输入框附件打开灯箱预览而不误删；默认模型配置支持 `model#variant`；正文中链接悬停展示目标 URL 与禁用协议提示。\n  - 统一消息底部元信息、智能体选择器、输入框标签与配置页中的智能体配色（优先配置色，否则按智能体列表位置一致取色）。\n  - 优化批量撤销（Undo）动效，末尾多行移除改为单批平滑收束。\n- **关闭会话立即刷新历史 & GUI 协程生命周期防护（`ref-server`、`ref-gui`）。**\n  - 关闭在线会话后立即触发历史列表更新广播，无需手动刷新即可在历史中看到已关闭会话。\n  - 为 `BackendConfig::load` 与 `loadMcp` 协程补充对象销毁守卫，避免重连或退出时的悬空访问。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.2.7-rc.2-aarch64-apple-darwin.tar.gz",
+      "size": 72042478,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.2/ref-all-v0.2.7-rc.2-aarch64-apple-darwin.tar.gz",
+      "sha256": "097f9140027a2a5da013d9e8a1848b3a026c964127787f045ec58bd67027442f"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.2-aarch64-pc-windows-msvc.zip",
+      "size": 63130284,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.2/ref-all-v0.2.7-rc.2-aarch64-pc-windows-msvc.zip",
+      "sha256": "df26d19ff7055a5aa1f152e582574c0b06c6be5119c94a1a71dfb79ebdfd0710"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.2-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 76810989,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.2/ref-all-v0.2.7-rc.2-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "4aad947721dc1b2017959edde8f90abb51e39f607b4e6664cc66bdef72cfa40d"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.2-x86_64-apple-darwin.tar.gz",
+      "size": 73880855,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.2/ref-all-v0.2.7-rc.2-x86_64-apple-darwin.tar.gz",
+      "sha256": "60af87799a34334d926328b2c30570c0ada23d8144eccb9d6714ba16fa28b5ae"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.2-x86_64-pc-windows-msvc.zip",
+      "size": 61090995,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.2/ref-all-v0.2.7-rc.2-x86_64-pc-windows-msvc.zip",
+      "sha256": "9d1b0b3f85bc2ac5df65f68c50c248151c1c0f194752c87cdca00e1c7e690dff"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.2-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 77938071,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.2/ref-all-v0.2.7-rc.2-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "56835f0d3708f33f346d7a41f1a0d3c3376d0691967cb0b49c583c0f2a90947c"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.2-aarch64-apple-darwin.tar.gz",
+      "size": 60717175,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.2/ref-gui-v0.2.7-rc.2-aarch64-apple-darwin.tar.gz",
+      "sha256": "9516938662532913fcc4b920eff16b242ccc4fdf62f2f4386ea98bf703a62154"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.2-aarch64-pc-windows-msvc.zip",
+      "size": 52178843,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.2/ref-gui-v0.2.7-rc.2-aarch64-pc-windows-msvc.zip",
+      "sha256": "7204e073fdb95518fbcfad91babc3731fa7c7f98964c5718c15018543d08050e"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.2-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 64984920,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.2/ref-gui-v0.2.7-rc.2-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "26ced8fff6531084da14d512f2c54797998505602d7e9227e334f0b54f83b684"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.2-x86_64-apple-darwin.tar.gz",
+      "size": 61988322,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.2/ref-gui-v0.2.7-rc.2-x86_64-apple-darwin.tar.gz",
+      "sha256": "faedffb0a4db11f30a6b80a18e7ae7e0c1baad825d3bc96b9b50743845638039"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.2-x86_64-pc-windows-msvc.zip",
+      "size": 49885465,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.2/ref-gui-v0.2.7-rc.2-x86_64-pc-windows-msvc.zip",
+      "sha256": "7f51537e3eb93b3828bb078f0377df56971d508f983c43353f82336076abe4a9"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.2-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 65626915,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.2/ref-gui-v0.2.7-rc.2-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "a899c158ef90eee9f1787ce494d39e4076e42873ddf60fbcfb0677ea64d37720"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.2-aarch64-apple-darwin.tar.gz",
+      "size": 14363723,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.2/ref-tui-v0.2.7-rc.2-aarch64-apple-darwin.tar.gz",
+      "sha256": "7c7f97080d13bf3f287b1439d1096bf21c67841c61c2cb1d2b0d6d3379674d50"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.2-aarch64-pc-windows-msvc.zip",
+      "size": 14036132,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.2/ref-tui-v0.2.7-rc.2-aarch64-pc-windows-msvc.zip",
+      "sha256": "8a07de2bd9fc8b0623aa4d1138bfc34cf78e0892b3607b327cec1aba39328e65"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.2-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 15054859,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.2/ref-tui-v0.2.7-rc.2-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "89e3320e4d4fc1bd754a4b11c35b3277b309d2d55abd01ce5edd3e9f1f038b19"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.2-x86_64-apple-darwin.tar.gz",
+      "size": 15437147,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.2/ref-tui-v0.2.7-rc.2-x86_64-apple-darwin.tar.gz",
+      "sha256": "13cfaad6744cd8e59521ca890f6bae354de15e7ac0db468cdbafab42758ecac4"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.2-x86_64-pc-windows-msvc.zip",
+      "size": 14874387,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.2/ref-tui-v0.2.7-rc.2-x86_64-pc-windows-msvc.zip",
+      "sha256": "e0239e151e98cbf3f025cd685ce3298a0753e9a200a32ef223bf24ef3cc4bd8e"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.2-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 15961817,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.2/ref-tui-v0.2.7-rc.2-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "6d93820b28d9a216e258debf58a8cb8d6e6c0505d7b3f7cad2e7e8399874e633"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.2-aarch64-apple-darwin.tar.gz",
+      "size": 18809665,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.2/ref-web-v0.2.7-rc.2-aarch64-apple-darwin.tar.gz",
+      "sha256": "83c197ccb90533f48d26912d05a3808cec1d5c5cdcc81ed15a66cc34041e7f11"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.2-aarch64-pc-windows-msvc.zip",
+      "size": 18390467,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.2/ref-web-v0.2.7-rc.2-aarch64-pc-windows-msvc.zip",
+      "sha256": "996f3d0d74ea1902deb07ff057a7f51327b40d4abf7a8012afdaa2fd5339120b"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.2-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 19073001,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.2/ref-web-v0.2.7-rc.2-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "c2d62217ec56ba2f377ab6c4a51d41f32f4fb634599f59f1cd79a0f7d655aeac"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.2-x86_64-apple-darwin.tar.gz",
+      "size": 19694914,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.2/ref-web-v0.2.7-rc.2-x86_64-apple-darwin.tar.gz",
+      "sha256": "051e4148bb222a5d111faafc0a48c73c53f20b2e1907ad54833b1b2fdd86fa5d"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.2-x86_64-pc-windows-msvc.zip",
+      "size": 19111047,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.2/ref-web-v0.2.7-rc.2-x86_64-pc-windows-msvc.zip",
+      "sha256": "29775d4d62fbb3620f3b9384cbfda2ea2230e6225c4ed5205a7fcf53b07d1909"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.2-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 20019759,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.2/ref-web-v0.2.7-rc.2-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "907d164fa709e55eb094e0046437a21fec765f454450e508497c05173884f749"
+    }
+  ]
+}
