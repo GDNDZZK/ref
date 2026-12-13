@@ -22,7 +22,8 @@ import {
 describe('toolDetail', () => {
   it('reads the line a tool is known by', () => {
     expect(toolDetail('bash', { command: 'ls -la\necho hi' })).toBe('$ ls -la')
-    expect(toolDetail('grep', { pattern: 'foo', path: 'src' })).toBe('"foo" in src')
+    expect(toolDetail('grep', { pattern: 'foo' })).toBe('foo')
+    expect(toolDetail('grep', { pattern: 'foo', path: 'src' })).toBe('foo')
     expect(toolDetail('edit', { path: 'a.ts', edits: [{}, {}] })).toBe('a.ts (2 edits)')
     expect(toolDetail('webfetch', { url: 'https://x.dev', format: 'text' })).toBe('https://x.dev (text)')
     expect(toolDetail('send_message', { to: 'helper' })).toBe('→ helper')

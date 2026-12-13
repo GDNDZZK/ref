@@ -79,8 +79,8 @@ void TestToolContent::detailsTellCallsApart()
 	QCOMPARE(detail(u"read"_s, map({{u"path"_s, u"src/a.rs"_s}})), u"src/a.rs"_s);
 	QCOMPARE(detail(u"edit"_s, map({{u"path"_s, u"a.rs"_s}, {u"edits"_s, QVariantList{1}}})), u"a.rs"_s);
 	QCOMPARE(detail(u"edit"_s, map({{u"path"_s, u"a.rs"_s}, {u"edits"_s, QVariantList{1, 2, 3}}})), u"a.rs (3 edits)"_s);
-	QCOMPARE(detail(u"grep"_s, map({{u"pattern"_s, u"fn main"_s}})), u"\"fn main\""_s);
-	QCOMPARE(detail(u"grep"_s, map({{u"pattern"_s, u"x"_s}, {u"path"_s, u"src"_s}})), u"\"x\" in src"_s);
+	QCOMPARE(detail(u"grep"_s, map({{u"pattern"_s, u"fn main"_s}})), u"fn main"_s);
+	QCOMPARE(detail(u"grep"_s, map({{u"pattern"_s, u"x"_s}, {u"path"_s, u"src"_s}})), u"x"_s);
 	QCOMPARE(detail(u"find"_s, map({{u"path"_s, u"src"_s}})), u"src"_s);
 	QCOMPARE(detail(u"find"_s, map({{u"pattern"_s, u"*.rs"_s}, {u"path"_s, u"src"_s}})), u"*.rs"_s);
 	QCOMPARE(detail(u"webfetch"_s, map({{u"url"_s, u"https://example.com"_s}})), u"https://example.com"_s);

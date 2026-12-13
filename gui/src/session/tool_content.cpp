@@ -80,17 +80,6 @@ std::optional<QString> editDetail(const QVariantMap& input)
 	return QCoreApplication::translate("refgui::session::tool_content", "%1 (%2 edits)").arg(*path).arg(edits);
 }
 
-std::optional<QString> grepDetail(const QVariantMap& input)
-{
-	const auto pattern = optionalText(input, PatternKey);
-	if(!pattern)
-		return std::nullopt;
-	const auto path = optionalText(input, PathKey);
-	if(!path)
-		return u"\"%1\""_s.arg(*pattern);
-	return QCoreApplication::translate("refgui::session::tool_content", "\"%1\" in %2").arg(*pattern, *path);
-}
-
 std::optional<QString> findDetail(const QVariantMap& input)
 {
 	const auto pattern = optionalText(input, PatternKey);
@@ -144,7 +133,7 @@ std::optional<QString> toolDetail(const QString& toolName, const QVariantMap& in
 	if(toolName == u"edit"_s)
 		return editDetail(input);
 	if(toolName == u"grep"_s)
-		return grepDetail(input);
+		return optionalText(input, PatternKey);
 	if(toolName == u"find"_s)
 		return findDetail(input);
 	if(toolName == u"webfetch"_s)

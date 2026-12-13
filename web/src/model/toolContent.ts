@@ -200,12 +200,8 @@ function detailOf(
       const path = arg('path')
       return path !== undefined && count > 1 ? `${path} (${count} edits)` : path
     }
-    case 'grep': {
-      const pattern = arg('pattern')
-      if (pattern === undefined) return undefined
-      const path = arg('path')
-      return path === undefined ? `"${pattern}"` : `"${pattern}" in ${path}`
-    }
+    case 'grep':
+      return arg('pattern')
     case 'find':
       return arg('pattern') ?? arg('path')
     case 'webfetch': {

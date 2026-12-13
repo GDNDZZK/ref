@@ -13034,3 +13034,118 @@ fn releases_cache_error_does_not_retry_on_every_keystroke() {
         "explicitly opening /update notes resets releases_cache_failed"
     );
 }
+
+#[test]
+fn footer_update_hint_click_opens_releases_dialog_in_chat_and_watch() {
+    use crate::ui::dialog::{Dialog, Kind};
+    use crossterm::event::{MouseButton, MouseEventKind};
+
+    // 1. No update -> status_update_rect is None.
+    let (mut app, mut rx) = test_app_with_requests(false);
+    app.update_status = Some(sample_update_status("0.2.7"));
+    let _ = drain_requests(&mut rx);
+    render(&mut app, 100, 30);
+    assert_eq!(app.status_update_rect, None);
+
+    // 2. Chat mode with update -> renders `↑ v0.2.8` with exact status_update_rect; click opens Releases.
+    let mut st = sample_update_status("0.2.7");
+    st.has_update = true;
+    st.latest_tag = Some("v0.2.8".into());
+    app.update_status = Some(st);
+    let (term, s) = render(&mut app, 100, 30);
+    let status_line = s.lines().last().expect("status line");
+    assert!(status_line.contains("↑ v0.2.8"), "{status_line}");
+    let r = app.status_update_rect.expect("chat status_update_rect");
+    assert_eq!(r.height, 1);
+    let buf = term.backend().buffer();
+    let covered: String = (r.x..r.x + r.width)
+        .map(|x| buf[(x, r.y)].symbol())
+        .collect();
+    assert_eq!(covered, "↑ v0.2.8");
+
+    send_mouse(&mut app, MouseEventKind::Down(MouseButton::Left), r.x, r.y);
+    assert!(matches!(
+        app.dialog,
+        Some(Dialog::List(ref d)) if d.kind == Kind::Releases
+    ));
+    assert!(drain_requests(&mut rx).iter().any(|f| matches!(
+        f.req,
+        Request::ListReleases {
+            page: Some(1),
+            per_page: Some(10),
+            include_prerelease: Some(false),
+        }
+    )));
+
+    // 3. Empty Chat mode + prerelease update on stable build -> defaults include_prerelease=true.
+    app.dialog = None;
+    app.current = None;
+    let mut pre = sample_update_status("0.2.7");
+    pre.has_update = true;
+    pre.latest_prerelease = true;
+    pre.latest_tag = Some("v0.2.8-rc.1".into());
+    app.update_status = Some(pre);
+    let (term_empty, s_empty) = render(&mut app, 100, 30);
+    assert!(
+        s_empty.lines().last().unwrap().contains("↑ v0.2.8-rc.1"),
+        "{s_empty}"
+    );
+    let r_empty = app
+        .status_update_rect
+        .expect("empty chat status_update_rect");
+    let buf_empty = term_empty.backend().buffer();
+    let covered_empty: String = (r_empty.x..r_empty.x + r_empty.width)
+        .map(|x| buf_empty[(x, r_empty.y)].symbol())
+        .collect();
+    assert_eq!(covered_empty, "↑ v0.2.8-rc.1");
+
+    send_mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        r_empty.x + r_empty.width - 1,
+        r_empty.y,
+    );
+    assert!(matches!(
+        app.dialog,
+        Some(Dialog::List(ref d)) if d.kind == Kind::Releases && d.include_prerelease
+    ));
+    assert!(drain_requests(&mut rx).iter().any(|f| matches!(
+        f.req,
+        Request::ListReleases {
+            page: Some(1),
+            per_page: Some(10),
+            include_prerelease: Some(true),
+        }
+    )));
+
+    // 4. Watch mode -> renders `↑ v0.2.8-rc.1` and click opens Kind::Releases.
+    app.dialog = None;
+    app.mode = Mode::Watch;
+    let (term_watch, s_watch) = render(&mut app, 120, 30);
+    assert!(
+        s_watch.lines().last().unwrap().contains("↑ v0.2.8-rc.1"),
+        "{s_watch}"
+    );
+    let r_watch = app.status_update_rect.expect("watch status_update_rect");
+    let buf_watch = term_watch.backend().buffer();
+    let covered_watch: String = (r_watch.x..r_watch.x + r_watch.width)
+        .map(|x| buf_watch[(x, r_watch.y)].symbol())
+        .collect();
+    assert_eq!(covered_watch, "↑ v0.2.8-rc.1");
+
+    send_mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        r_watch.x + 1,
+        r_watch.y,
+    );
+    assert!(matches!(
+        app.dialog,
+        Some(Dialog::List(ref d)) if d.kind == Kind::Releases
+    ));
+    assert!(
+        drain_requests(&mut rx)
+            .iter()
+            .any(|f| matches!(f.req, Request::ListReleases { .. }))
+    );
+}

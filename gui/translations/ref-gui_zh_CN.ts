@@ -5336,11 +5336,6 @@ $ARGUMENTS</translation>
         <translation>%1（%2 处修改）</translation>
     </message>
     <message>
-        <location filename="../src/session/tool_content.cpp" line="91"/>
-        <source>&quot;%1&quot; in %2</source>
-        <translation>“%1”，在 %2</translation>
-    </message>
-    <message>
         <location filename="../src/session/tool_content.cpp" line="134"/>
         <source>%1/%2 done</source>
         <translation>已完成 %1/%2</translation>

@@ -1527,6 +1527,13 @@ fn mouse(app: &mut App, me: MouseEvent) {
         app.clear_autocomplete();
         return;
     }
+    if matches!(me.kind, MouseEventKind::Down(MouseButton::Left))
+        && app.status_update_rect.is_some_and(|r| r.contains(pos))
+    {
+        app.clear_selection();
+        app.open_releases_dialog();
+        return;
+    }
     let Some(sid) = app.current.clone() else {
         match me.kind {
             MouseEventKind::Down(MouseButton::Left)
@@ -1885,6 +1892,14 @@ fn watch_mouse_down(app: &mut App, tile: Option<(String, Rect)>, x: u16, y: u16)
         .is_some_and(|r| r.contains(Position::new(x, y)))
     {
         app.cycle_watch_filter();
+        return;
+    }
+    if app
+        .status_update_rect
+        .is_some_and(|r| r.contains(Position::new(x, y)))
+    {
+        app.clear_selection();
+        app.open_releases_dialog();
         return;
     }
     let Some((sid, tr)) = tile else {

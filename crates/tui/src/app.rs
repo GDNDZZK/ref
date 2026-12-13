@@ -705,6 +705,8 @@ pub struct App {
     pub switch_backend_rects: Vec<Rect>,
     /// Clickable `"42/186"` message position region in the status bar.
     pub status_jump_rect: Option<Rect>,
+    /// Clickable update hint (`"↑ <tag>"` / `"↓ ..."`) region in the status bar.
+    pub status_update_rect: Option<Rect>,
     /// Client-side resident message window size (`0` = unlimited / no eviction).
     pub message_window_size: usize,
     /// Optional override path for `tui.json` (used in unit tests).
@@ -922,6 +924,7 @@ impl App {
             backend_source: BackendSource::Auto,
             switch_backend_rects: Vec::new(),
             status_jump_rect: None,
+            status_update_rect: None,
             message_window_size: DEFAULT_MESSAGE_WINDOW_SIZE,
             prefs_path: None,
             update_status: None,
@@ -4936,7 +4939,11 @@ impl App {
 
     pub fn open_releases_dialog(&mut self) {
         self.releases_cache_failed = false;
-        let include_prerelease = is_prerelease_version(self.current_version());
+        let include_prerelease = is_prerelease_version(self.current_version())
+            || self
+                .update_status
+                .as_ref()
+                .is_some_and(|s| s.has_update && s.latest_prerelease);
         self.releases_browser_gen = self.releases_browser_gen.wrapping_add(1);
         let generation = self.releases_browser_gen;
         self.releases_browser = Some(ReleasesBrowserState {
@@ -5954,6 +5961,7 @@ impl App {
         self.deferred = None;
         self.watch = Watch::default();
         self.status_jump_rect = None;
+        self.status_update_rect = None;
         self.mode = Mode::Chat;
         self.clear_autocomplete();
         self.exit_shell_mode();

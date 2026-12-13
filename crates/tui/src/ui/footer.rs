@@ -40,6 +40,7 @@ pub struct StatusCtx<'a> {
 pub struct StatusRects {
     pub filter_pill_rect: Option<Rect>,
     pub jump_rect: Option<Rect>,
+    pub update_rect: Option<Rect>,
 }
 fn status_label(v: &SessionView, tick: u64, now: i64) -> (String, Color) {
     use ref_proto::SessionStatus::*;
@@ -212,7 +213,13 @@ pub fn draw_status(buf: &mut Buffer, area: Rect, cx: &StatusCtx<'_>) -> StatusRe
             }
         }
     }
+    let mut update_offset: Option<(usize, u16)> = None;
     if let Some(hint) = &cx.update_hint {
+        let off = text::spans_width(&right);
+        let w = text::width(hint) as u16;
+        if w > 0 {
+            update_offset = Some((off, w));
+        }
         right.push(Span::styled(hint.clone(), theme::fg(theme::PRIMARY)));
         right.push(Span::raw("  "));
     }
@@ -245,9 +252,18 @@ pub fn draw_status(buf: &mut Buffer, area: Rect, cx: &StatusCtx<'_>) -> StatusRe
     let jump_rect = jump_width.and_then(|w| {
         (rw > 0 && rw <= area.width).then_some(Rect::new(area.x + rx as u16, area.y, w, 1))
     });
+    let update_rect = update_offset.and_then(|(off, w)| {
+        if w == 0 || rw == 0 || rw > area.width {
+            return None;
+        }
+        let x = area.x.checked_add(u16::try_from(rx + off).ok()?)?;
+        let end = x.checked_add(w)?;
+        (end <= area.x.saturating_add(area.width)).then_some(Rect::new(x, area.y, w, 1))
+    });
     StatusRects {
         filter_pill_rect,
         jump_rect,
+        update_rect,
     }
 }
 

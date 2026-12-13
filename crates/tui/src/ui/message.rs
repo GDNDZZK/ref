@@ -1069,10 +1069,7 @@ fn tool_detail(name: &str, input: &Value) -> String {
                 .unwrap_or(0);
             if n > 1 { format!("{p} ({n} edits)") } else { p }
         }),
-        "grep" => string_arg("pattern").map(|p| match string_arg("path") {
-            Some(path) => format!("\"{p}\" in {path}"),
-            None => format!("\"{p}\""),
-        }),
+        "grep" => string_arg("pattern"),
         "find" => string_arg("pattern").or_else(|| string_arg("path")),
         "webfetch" => {
             string_arg("url").map(|u| match string_arg("format").filter(|f| f != "markdown") {
