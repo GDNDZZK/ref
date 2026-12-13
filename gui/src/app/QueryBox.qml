@@ -41,38 +41,53 @@ Rectangle {
 		onContentWidthChanged: contentX = Math.max(0, Math.min(contentX, Math.max(0, contentWidth - width)))
 		onWidthChanged: contentX = Math.max(0, Math.min(contentX, Math.max(0, contentWidth - width)))
 
+		function handleWheel(event) {
+			const hasHorizontal = event.pixelDelta.x !== 0 || event.angleDelta.x !== 0
+			const isShift = (event.modifiers & Qt.ShiftModifier) !== 0
+			let delta = 0
+			let isPixel = false
+			if (event.pixelDelta.x !== 0) {
+				delta = event.pixelDelta.x
+				isPixel = true
+			} else if (event.angleDelta.x !== 0) {
+				delta = event.angleDelta.x
+			} else if (isShift || event.angleDelta.y !== 0) {
+				delta = event.angleDelta.y
+			}
+			if (delta === 0) {
+				event.accepted = false
+				return
+			}
+			const maxX = Math.max(0, flick.contentWidth - flick.width)
+			const step = isPixel ? -delta : -delta / 120 * 48
+			const nextX = Math.max(0, Math.min(maxX, flick.contentX + step))
+			if (hasHorizontal || isShift) {
+				flick.contentX = nextX
+				event.accepted = true
+			} else if (nextX !== flick.contentX) {
+				flick.contentX = nextX
+				event.accepted = true
+			} else {
+				event.accepted = false
+			}
+		}
+
 		WheelHandler {
+			target: null
+			orientation: Qt.Horizontal
+			enabled: flick.contentWidth > flick.width
+			acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+			onWheel: event => flick.handleWheel(event)
+		}
+
+		WheelHandler {
+			target: null
+			orientation: Qt.Vertical
 			enabled: flick.contentWidth > flick.width
 			acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
 			onWheel: event => {
-				const hasHorizontal = event.pixelDelta.x !== 0 || event.angleDelta.x !== 0
-				const isShift = (event.modifiers & Qt.ShiftModifier) !== 0
-				let delta = 0
-				let isPixel = false
-				if (event.pixelDelta.x !== 0) {
-					delta = event.pixelDelta.x
-					isPixel = true
-				} else if (event.angleDelta.x !== 0) {
-					delta = event.angleDelta.x
-				} else if (isShift || event.angleDelta.y !== 0) {
-					delta = event.angleDelta.y
-				}
-				if (delta === 0) {
-					event.accepted = false
-					return
-				}
-				const maxX = Math.max(0, flick.contentWidth - flick.width)
-				const step = isPixel ? -delta : -delta / 120 * 48
-				const nextX = Math.max(0, Math.min(maxX, flick.contentX + step))
-				if (hasHorizontal || isShift) {
-					flick.contentX = nextX
-					event.accepted = true
-				} else if (nextX !== flick.contentX) {
-					flick.contentX = nextX
-					event.accepted = true
-				} else {
-					event.accepted = false
-				}
+				if (event.pixelDelta.x === 0 && event.angleDelta.x === 0)
+					flick.handleWheel(event)
 			}
 		}
 

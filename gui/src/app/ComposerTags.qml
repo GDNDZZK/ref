@@ -34,21 +34,38 @@ Item {
 		onContentWidthChanged: contentX = Math.max(0, Math.min(contentX, Math.max(0, contentWidth - width)))
 		onWidthChanged: contentX = Math.max(0, Math.min(contentX, Math.max(0, contentWidth - width)))
 
+		function handleWheel(event) {
+			const delta = event.pixelDelta.x !== 0
+				? event.pixelDelta.x
+				: (event.angleDelta.x !== 0
+					? event.angleDelta.x
+					: ((event.modifiers & Qt.ShiftModifier) !== 0 || Math.abs(event.angleDelta.y) > 0 ? event.angleDelta.y : 0))
+			if (delta === 0) {
+				event.accepted = false
+				return
+			}
+			const maxX = Math.max(0, flick.contentWidth - flick.width)
+			const step = event.pixelDelta.x !== 0 ? -delta : -delta / 120 * 48
+			flick.contentX = Math.max(0, Math.min(maxX, flick.contentX + step))
+			event.accepted = true
+		}
+
 		WheelHandler {
+			target: null
+			orientation: Qt.Horizontal
+			enabled: flick.contentWidth > flick.width
+			acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+			onWheel: event => flick.handleWheel(event)
+		}
+
+		WheelHandler {
+			target: null
+			orientation: Qt.Vertical
 			enabled: flick.contentWidth > flick.width
 			acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
 			onWheel: event => {
-				const delta = event.pixelDelta.x !== 0
-					? event.pixelDelta.x
-					: (event.angleDelta.x !== 0
-						? event.angleDelta.x
-						: ((event.modifiers & Qt.ShiftModifier) !== 0 || Math.abs(event.angleDelta.y) > 0 ? event.angleDelta.y : 0))
-				if (delta === 0)
-					return
-				const maxX = Math.max(0, flick.contentWidth - flick.width)
-				const step = event.pixelDelta.x !== 0 ? -delta : -delta / 120 * 48
-				flick.contentX = Math.max(0, Math.min(maxX, flick.contentX + step))
-				event.accepted = true
+				if (event.pixelDelta.x === 0 && event.angleDelta.x === 0)
+					flick.handleWheel(event)
 			}
 		}
 

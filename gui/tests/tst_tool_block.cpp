@@ -1659,13 +1659,14 @@ void TestToolBlock::grepBodyShowsFilterChipsWhileRunningAndWithoutMatches()
 	QQuickItem* copyBtn = findByName(queryBox, u"queryCopyButton"_s);
 	QVERIFY(copyBtn != nullptr);
 	QCOMPARE(copyBtn->property("text").toString(), longPattern);
-	QTRY_VERIFY([&] {
-		const QPointF flickCenter = flick->mapToScene(QPointF(flick->width() / 2.0, flick->height() / 2.0));
-		QWheelEvent wheelHoriz(flickCenter, window.mapToGlobal(flickCenter), QPoint(), QPoint(-120, 0),
-		                       Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
-		QCoreApplication::sendEvent(&window, &wheelHoriz);
-		return flick->property("contentX").toReal() > 0.0;
-	}());
+	const qreal maxX = flick->property("contentWidth").toReal() - flick->width();
+	QVERIFY(maxX > 0.0);
+	const QPointF flickCenter = flick->mapToScene(QPointF(flick->width() / 2.0, flick->height() / 2.0));
+	QWheelEvent wheelHoriz(flickCenter, window.mapToGlobal(flickCenter), QPoint(), QPoint(-120, 0),
+	                       Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+	QCoreApplication::sendEvent(&window, &wheelHoriz);
+	QVERIFY(wheelHoriz.isAccepted());
+	QCOMPARE(flick->property("contentX").toReal(), std::min(maxX, 48.0));
 	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
 }
 
@@ -1804,13 +1805,14 @@ void TestToolBlock::findBodyShowsQueryBoxAndHorizontallyScrollsLongCriteria()
 	QQuickItem* copyBtn = findByName(queryBox, u"queryCopyButton"_s);
 	QVERIFY(copyBtn != nullptr);
 	QCOMPARE(copyBtn->property("text").toString(), longPattern);
-	QTRY_VERIFY([&] {
-		const QPointF flickCenter = flick->mapToScene(QPointF(flick->width() / 2.0, flick->height() / 2.0));
-		QWheelEvent wheelHoriz(flickCenter, window.mapToGlobal(flickCenter), QPoint(), QPoint(-120, 0),
-		                       Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
-		QCoreApplication::sendEvent(&window, &wheelHoriz);
-		return flick->property("contentX").toReal() > 0.0;
-	}());
+	const qreal maxX = flick->property("contentWidth").toReal() - flick->width();
+	QVERIFY(maxX > 0.0);
+	const QPointF flickCenter = flick->mapToScene(QPointF(flick->width() / 2.0, flick->height() / 2.0));
+	QWheelEvent wheelHoriz(flickCenter, window.mapToGlobal(flickCenter), QPoint(), QPoint(-120, 0),
+	                       Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+	QCoreApplication::sendEvent(&window, &wheelHoriz);
+	QVERIFY(wheelHoriz.isAccepted());
+	QCOMPARE(flick->property("contentX").toReal(), std::min(maxX, 48.0));
 	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
 }
 

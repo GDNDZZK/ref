@@ -688,19 +688,15 @@ void ComposerModel::updateCompletion()
 	m_target = target;
 	if(m_completionDismissed || target.kind == Kind::None)
 	{
-		cancelFileSearch();
 		cancelDirSearch();
 		cancelBinarySearch();
 		cancelShellArgSearch();
-		m_completions.setEntries({});
 		emit completionChanged();
+		cancelFileSearch();
+		m_completions.setEntries({});
 		return;
 	}
 
-	if(target.kind != Kind::File)
-	{
-		cancelFileSearch();
-	}
 	if(target.kind != Kind::ShellArg)
 	{
 		cancelShellArgSearch();
@@ -722,9 +718,12 @@ void ComposerModel::updateCompletion()
 	case Kind::None:
 		break;
 	case Kind::Command:
+		emit completionChanged();
+		cancelFileSearch();
 		m_completions.setEntries({});
-		break;
+		return;
 	case Kind::File:
+		emit completionChanged();
 		m_completions.setEntries({});
 		if(m_fileQuery != target.query)
 		{
@@ -732,17 +731,21 @@ void ComposerModel::updateCompletion()
 			++m_fileSerial;
 			m_fileTimer.start();
 		}
-		break;
+		return;
 	case Kind::CommandArg:
+		cancelFileSearch();
 		updateArgCompletion();
 		break;
 	case Kind::ShellCommand:
+		cancelFileSearch();
 		updateShellCommandCompletion();
 		break;
 	case Kind::ShellArg:
+		cancelFileSearch();
 		updateShellArgCompletion();
 		break;
 	case Kind::ShellPath:
+		cancelFileSearch();
 		updatePathCompletion(true, false);
 		break;
 	}

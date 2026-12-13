@@ -300,6 +300,7 @@ private slots:
 	void shellArgCompleteShellTrailingSpaceCacheAndFallbackWork();
 	void explicitCommandSpansBindSnapDeleteUndoAndExpandReliably();
 	void attachmentModelExposesSizeAndLightboxItems();
+	void completionChangedEmitsOnceBeforeModelReset();
 };
 void TestComposerModel::labelsFollowTheSessionAndTheConfiguration()
 {
@@ -1486,6 +1487,62 @@ void TestComposerModel::attachmentModelExposesSizeAndLightboxItems()
 	QCOMPARE(secondItem.value(u"size"_s).toLongLong(), secondExpectedSize);
 	QCOMPARE(secondItem.value(u"token"_s).toString(), u"[Image 2]"_s);
 	QVERIFY(secondItem.value(u"sourceUrl"_s).toString().startsWith(u"data:image/png;base64,"_s));
+}
+
+void TestComposerModel::completionChangedEmitsOnceBeforeModelReset()
+{
+	Fixture f;
+	f.files = {u"src/main.rs"_s};
+	QStringList events;
+	int completionSignals = 0;
+	QObject::connect(&f.composer, &ComposerModel::completionChanged, &f.composer, [&] {
+		++completionSignals;
+		events.append(u"completion:%1"_s.arg(f.composer.completionKind()));
+	});
+	QObject::connect(f.composer.completions(), &QAbstractItemModel::modelReset, &f.composer, [&] {
+		events.append(u"completionsReset"_s);
+	});
+	QObject::connect(f.composer.files(), &QAbstractItemModel::modelReset, &f.composer, [&] {
+		events.append(u"filesReset"_s);
+	});
+
+	// 1) CommandArg -> None: completionChanged("none") precedes completionsReset.
+	f.type(u"/agent "_s);
+	QCOMPARE(completionSignals, 1);
+	QCOMPARE(f.composer.completions()->rowCount(), 2);
+	events.clear();
+	completionSignals = 0;
+
+	f.type(u"plain"_s);
+	QCOMPARE(completionSignals, 1);
+	QCOMPARE(events, (QStringList{u"completion:none"_s, u"completionsReset"_s}));
+
+	// 2) CommandArg -> Command: completionChanged("command") precedes completionsReset.
+	f.type(u"/agent "_s);
+	QCOMPARE(f.composer.completions()->rowCount(), 2);
+	events.clear();
+	completionSignals = 0;
+
+	f.type(u"/mo"_s);
+	QCOMPARE(completionSignals, 1);
+	QCOMPARE(events, (QStringList{u"completion:command"_s, u"completionsReset"_s}));
+
+	// 3) CommandArg -> File -> None: completionChanged precedes completionsReset and filesReset.
+	f.type(u"/agent "_s);
+	QCOMPARE(f.composer.completions()->rowCount(), 2);
+	events.clear();
+	completionSignals = 0;
+
+	f.type(u"@ma"_s);
+	QCOMPARE(completionSignals, 1);
+	QCOMPARE(events, (QStringList{u"completion:file"_s, u"completionsReset"_s}));
+	QTRY_COMPARE(f.composer.files()->rowCount(), 1);
+	events.clear();
+	completionSignals = 0;
+
+	f.type(QString());
+	QCOMPARE(completionSignals, 1);
+	QCOMPARE(events, (QStringList{u"completion:none"_s, u"filesReset"_s}));
 }
 
 QTEST_MAIN(TestComposerModel)

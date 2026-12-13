@@ -157,7 +157,7 @@ Rectangle {
 			required property int index
 			required property var modelData
 
-			width: ListView.view.width
+			width: ListView.view ? ListView.view.width : 0
 			height: popup.popupRowHeight
 
 			Icon {
@@ -173,7 +173,7 @@ Rectangle {
 				id: nameLabel
 				textFormat: Text.PlainText
 				anchors { left: slashIcon.right; leftMargin: popup.rowSpacing; verticalCenter: parent.verticalCenter }
-				text: "/" + row.modelData.slash
+				text: "/" + (row.modelData?.slash ?? "")
 				color: Theme.text
 				font.pixelSize: Theme.fontSize
 			}
@@ -182,7 +182,7 @@ Rectangle {
 				id: shortcutLabel
 				textFormat: Text.PlainText
 				anchors { right: parent.right; rightMargin: popup.rowPaddingX; verticalCenter: parent.verticalCenter }
-				text: row.modelData.shortcut
+				text: row.modelData?.shortcut ?? ""
 				color: Theme.textMuted
 				font.pixelSize: Theme.smallFontSize
 			}
@@ -197,7 +197,7 @@ Rectangle {
 					verticalCenter: parent.verticalCenter
 				}
 				horizontalAlignment: Text.AlignRight
-				text: row.modelData.title
+				text: row.modelData?.title ?? ""
 				color: Theme.textMuted
 				font.pixelSize: Theme.smallFontSize
 				elide: Text.ElideRight
@@ -225,7 +225,7 @@ Rectangle {
 			required property string directory
 			required property bool isDirectory
 
-			width: ListView.view.width
+			width: ListView.view ? ListView.view.width : 0
 			height: popup.popupRowHeight
 
 			Icon {
@@ -246,7 +246,7 @@ Rectangle {
 				Text {
 					textFormat: Text.PlainText
 					width: Math.min(implicitWidth, pathRow.width - fileName.implicitWidth)
-					text: row.directory
+					text: row.directory ?? ""
 					color: Theme.textMuted
 					font.family: Theme.monoFamily
 					font.pixelSize: Theme.codeFontSize
@@ -256,7 +256,7 @@ Rectangle {
 				Text {
 					id: fileName
 					textFormat: Text.PlainText
-					text: row.name + (row.isDirectory ? (row.path.endsWith("\\") ? "\\" : "/") : "")
+					text: (row.name ?? "") + (row.isDirectory ? ((row.path ?? "").endsWith("\\") ? "\\" : "/") : "")
 					color: Theme.text
 					font.family: Theme.monoFamily
 					font.pixelSize: Theme.codeFontSize
@@ -288,14 +288,14 @@ Rectangle {
 			required property bool isDirectory
 			required property bool mono
 
-			width: ListView.view.width
+			width: ListView.view ? ListView.view.width : 0
 			height: popup.popupRowHeight
 
 			Icon {
 				id: entryIcon
 				x: popup.rowPaddingX
 				y: (parent.height - height) / 2
-				name: row.icon !== "" ? row.icon : (row.isDirectory ? "folder" : "slash")
+				name: typeof row.icon === "string" && row.icon !== "" ? row.icon : (row.isDirectory ? "folder" : "slash")
 				size: popup.iconSize
 				color: Theme.textMuted
 			}
@@ -310,21 +310,21 @@ Rectangle {
 					id: prefixText
 					textFormat: Text.PlainText
 					width: Math.min(implicitWidth, Math.max(0, labelRow.maxLabelRowWidth - mainLabel.implicitWidth))
-					text: row.prefixLabel
+					text: row.prefixLabel ?? ""
 					color: Theme.textMuted
-					font.family: row.mono ? Theme.monoFamily : undefined
+					font.family: row.mono ? Theme.monoFamily : Qt.application.font.family
 					font.pixelSize: row.mono ? Theme.codeFontSize : Theme.fontSize
 					elide: Text.ElideLeft
-					visible: row.prefixLabel !== ""
+					visible: typeof row.prefixLabel === "string" && row.prefixLabel !== ""
 				}
 
 				Text {
 					id: mainLabel
 					textFormat: Text.PlainText
 					width: Math.min(implicitWidth, labelRow.maxLabelRowWidth)
-					text: row.label + (row.isDirectory ? (row.value.endsWith("\\") ? "\\" : "/") : "")
+					text: (row.label ?? "") + (row.isDirectory ? ((row.value ?? "").endsWith("\\") ? "\\" : "/") : "")
 					color: Theme.text
-					font.family: row.mono ? Theme.monoFamily : undefined
+					font.family: row.mono ? Theme.monoFamily : Qt.application.font.family
 					font.pixelSize: row.mono ? Theme.codeFontSize : Theme.fontSize
 					elide: Text.ElideRight
 				}
@@ -341,11 +341,11 @@ Rectangle {
 					verticalCenter: parent.verticalCenter
 				}
 				horizontalAlignment: Text.AlignRight
-				text: row.detail
+				text: row.detail ?? ""
 				color: Theme.textMuted
 				font.pixelSize: Theme.smallFontSize
 				elide: Text.ElideRight
-				visible: row.detail !== ""
+				visible: typeof row.detail === "string" && row.detail !== ""
 			}
 
 			HoverHandler { cursorShape: Qt.PointingHandCursor }

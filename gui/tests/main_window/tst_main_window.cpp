@@ -3,6 +3,7 @@
 #include "app/chat_session.h"
 #include "app/clipboard.h"
 #include "app/composer_model_type.h"
+#include "composer/completion_item_model.h"
 #include "app/smooth_wheel_item.h"
 #include "app/link_colorizer.h"
 #include "app/local_only_network.h"
@@ -1994,6 +1995,42 @@ void TestMainWindow::paletteAndComposerCompletionsAndShellModeOperateWithoutWarn
 	QTest::keyClick(window, Qt::Key_Return); // free-form Enter submits "ca", NOT "cargo "!
 	QTRY_COMPARE(f.stub.shellCommands(), (QStringList{u"ca"_s}));
 	QVERIFY(!composerModel->shellMode());
+
+	// 4) Switching between completion kinds and clearing draft emits zero warnings.
+	composerModel->edit(u"/agent "_s, 7);
+	QTRY_VERIFY(popup->property("open").toBool() && popup->property("kind").toString() == u"argument"_s && popup->property("count").toInt() >= 2);
+	composerModel->edit(u"/mo"_s, 3);
+	QTRY_VERIFY(popup->property("open").toBool() && popup->property("kind").toString() == u"command"_s);
+	composerModel->edit(u"@"_s, 1);
+	QCOMPARE(popup->property("kind").toString(), u"file"_s);
+	composerModel->clearDraft();
+	QTRY_VERIFY(!popup->property("open").toBool() && popup->property("kind").toString() == u"none"_s);
+
+	// 5) CompletionPopup handles non-monospace rows, empty icons, and modelReset while open without QML warnings.
+	{
+		refgui::composer::CompletionItemModel itemModel;
+		itemModel.setEntries({
+			{.value = u"plain"_s, .label = u"Plain entry"_s, .prefixLabel = {}, .detail = {}, .icon = {}, .isDirectory = false, .mono = false},
+			{.value = u"sub\\"_s, .label = u"sub"_s, .prefixLabel = u"dir\\"_s, .detail = u"Folder"_s, .icon = {}, .isDirectory = true, .mono = false},
+		});
+		QQmlComponent popupComp(&engine, QUrl(u"qrc:/qt/qml/RefGui/CompletionPopup.qml"_s));
+		QVERIFY2(popupComp.isReady(), qPrintable(popupComp.errorString()));
+		std::unique_ptr<QObject> popupObj(popupComp.createWithInitialProperties({
+			{u"parent"_s, QVariant::fromValue(window->contentItem())},
+			{u"width"_s, 360.0},
+			{u"kind"_s, u"argument"_s},
+			{u"itemModel"_s, QVariant::fromValue<QObject*>(&itemModel)},
+		}));
+		QVERIFY2(popupObj, qPrintable(popupComp.errorString()));
+		auto* standalonePopup = qobject_cast<QQuickItem*>(popupObj.get());
+		QVERIFY(standalonePopup);
+		QTRY_VERIFY(standalonePopup->property("open").toBool() && standalonePopup->property("count").toInt() == 2);
+		QCoreApplication::processEvents();
+		itemModel.setEntries({});
+		QTRY_COMPARE(standalonePopup->property("count").toInt(), 0);
+		QCoreApplication::processEvents();
+	}
+
 	QVERIFY2(warningSpy.isEmpty(), "Palette, PathField, and Composer completions emitted QML warnings");
 }
 
