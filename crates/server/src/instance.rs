@@ -57,6 +57,11 @@ fn list_instances(dir: &Path) -> Vec<InstanceInfo> {
     out
 }
 
+/// Whether `dir` currently holds at least one live `ref-server` instance file.
+pub(crate) fn has_live_instance(dir: &Path) -> bool {
+    !list_instances(dir).is_empty()
+}
+
 /// Ports `pick_port` chooses from.
 const PORT_RANGE: std::ops::RangeInclusive<u16> = 10_000..=65_535;
 

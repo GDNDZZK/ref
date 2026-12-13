@@ -666,6 +666,7 @@ pub fn run_apply_update(plan_path: &Path) -> Result<()> {
             },
         );
         cleanup_plan_dirs(&plan, plan_path);
+        relaunch_processes(&plan, true);
         cleanup_self_binary();
         bail!("update aborted before swap: {err_msg}");
     }
@@ -683,7 +684,7 @@ pub fn run_apply_update(plan_path: &Path) -> Result<()> {
             },
         );
         cleanup_plan_dirs(&plan, plan_path);
-        relaunch_after_swap(&plan);
+        relaunch_processes(&plan, true);
         cleanup_self_binary();
         bail!("update failed and was rolled back: {err_msg}");
     }
@@ -844,35 +845,60 @@ fn cleanup_plan_dirs(plan: &UpdatePlan, plan_path: &Path) {
     let _ = std::fs::remove_file(plan_path);
 }
 
-fn relaunch_after_swap(plan: &UpdatePlan) {
-    // 1. Spawn new ref-server with original args and cwd.
-    let new_pid = match spawn_detached(
-        &plan.server_exe,
-        &plan.server_args,
-        Some(plan.server_cwd.as_path()),
-    ) {
-        Ok(pid) => Some(pid),
-        Err(e) => {
-            eprintln!("ref-server --apply-update: failed to relaunch server: {e:#}");
-            None
-        }
-    };
+fn is_relaunchable_client_kind(kind: &str) -> bool {
+    matches!(kind, "ref-web" | "ref-gui")
+}
 
-    // 2. Passively wait for `<state_dir>/instances/<new_pid>.json` (never open a WS connection!).
-    if let Some(pid) = new_pid {
-        let inst_file = plan.state_dir.join("instances").join(format!("{pid}.json"));
-        let deadline = Instant::now() + SERVER_READY_WAIT;
-        while Instant::now() < deadline {
-            if inst_file.is_file() || !ref_sys::pid_alive(pid) {
-                break;
+fn should_relaunch_server(plan: &UpdatePlan) -> bool {
+    let old_pid_exited = plan.server_pid == 0 || !ref_sys::pid_alive(plan.server_pid);
+    old_pid_exited && !crate::instance::has_live_instance(&plan.state_dir.join("instances"))
+}
+
+fn should_relaunch_client(client: &LocalClientPlan) -> bool {
+    is_relaunchable_client_kind(&client.kind)
+        && (client.pid == 0 || !ref_sys::pid_alive(client.pid))
+}
+
+fn relaunch_after_swap(plan: &UpdatePlan) {
+    relaunch_processes(plan, false);
+}
+
+fn relaunch_processes(plan: &UpdatePlan, skip_alive: bool) {
+    // 1. Spawn ref-server with original args and cwd (skipping if an instance is still live).
+    if !skip_alive || should_relaunch_server(plan) {
+        let new_pid = match spawn_detached(
+            &plan.server_exe,
+            &plan.server_args,
+            Some(plan.server_cwd.as_path()),
+        ) {
+            Ok(pid) => Some(pid),
+            Err(e) => {
+                eprintln!("ref-server --apply-update: failed to relaunch server: {e:#}");
+                None
             }
-            std::thread::sleep(PROCESS_POLL_INTERVAL);
+        };
+
+        // 2. Passively wait for `<state_dir>/instances/<new_pid>.json` (never open a WS connection!).
+        if let Some(pid) = new_pid {
+            let inst_file = plan.state_dir.join("instances").join(format!("{pid}.json"));
+            let deadline = Instant::now() + SERVER_READY_WAIT;
+            while Instant::now() < deadline {
+                if inst_file.is_file() || !ref_sys::pid_alive(pid) {
+                    break;
+                }
+                std::thread::sleep(PROCESS_POLL_INTERVAL);
+            }
         }
     }
 
     // 3. Relaunch each recorded local `ref-web` and `ref-gui` with its original args and cwd.
     for client in &plan.clients {
-        if client.kind != "ref-web" && client.kind != "ref-gui" {
+        let should_launch = if skip_alive {
+            should_relaunch_client(client)
+        } else {
+            is_relaunchable_client_kind(&client.kind)
+        };
+        if !should_launch {
             continue;
         }
         let _ = spawn_detached(&client.exe, &client.relaunch_args, client.cwd.as_deref());
@@ -1057,5 +1083,114 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(app_root);
+    }
+
+    fn dead_pid() -> u32 {
+        // 0x3FFF_FFFF is within i32::MAX (exercising the OS check on Unix) and not a multiple of 4
+        // (never assigned on Windows), falling back to a scan if ever unexpectedly occupied.
+        const CANDIDATE: u32 = 0x3FFF_FFFF;
+        if !ref_sys::pid_alive(CANDIDATE) {
+            return CANDIDATE;
+        }
+        (1..=u32::MAX)
+            .rev()
+            .find(|&pid| !ref_sys::pid_alive(pid))
+            .expect("should find an unused pid")
+    }
+
+    fn sample_plan(root: &Path, server_pid: u32) -> UpdatePlan {
+        let install_dir = root.join("install");
+        UpdatePlan {
+            server_pid,
+            server_exe: install_dir.join("ref-server"),
+            server_args: Vec::new(),
+            server_cwd: root.to_path_buf(),
+            clients: Vec::new(),
+            install_dir: install_dir.clone(),
+            staging_root: root.join("staging"),
+            backup_dir: install_dir.join(BACKUP_DIR_NAME),
+            macos_app_only: false,
+            state_dir: root.join("state"),
+            from_version: "0.2.7-rc.8".into(),
+            to_version: "0.2.7-rc.9".into(),
+        }
+    }
+
+    fn sample_instance(pid: u32) -> ref_proto::InstanceInfo {
+        ref_proto::InstanceInfo {
+            pid,
+            port: 12345,
+            bind: "127.0.0.1".into(),
+            allow_hosts: vec!["127.0.0.1".into()],
+            idle_timeout: 0,
+            started_at: 0,
+            version: "0.2.7-rc.8".into(),
+            token: "tok".into(),
+        }
+    }
+
+    #[test]
+    fn should_relaunch_server_checks_pid_and_live_instances() {
+        let live_pid = std::process::id();
+        let gone_pid = dead_pid();
+
+        // Live server_pid -> skip relaunch.
+        let root_live = temp_dir("relaunch-server-live-pid");
+        let plan_live = sample_plan(&root_live, live_pid);
+        assert!(!should_relaunch_server(&plan_live));
+
+        // Exited server_pid or pid == 0 with no instances -> relaunch.
+        let root_empty = temp_dir("relaunch-server-empty");
+        let plan_gone = sample_plan(&root_empty, gone_pid);
+        assert!(should_relaunch_server(&plan_gone));
+        let plan_zero = sample_plan(&root_empty, 0);
+        assert!(should_relaunch_server(&plan_zero));
+
+        // Exited server_pid but a live instance file already exists -> skip relaunch.
+        let root_inst_live = temp_dir("relaunch-server-live-inst");
+        let plan_inst_live = sample_plan(&root_inst_live, gone_pid);
+        let instances_live = plan_inst_live.state_dir.join("instances");
+        crate::instance::write_instance(&instances_live, &sample_instance(live_pid)).unwrap();
+        assert!(!should_relaunch_server(&plan_inst_live));
+
+        // Exited server_pid with only a stale dead-pid instance file -> relaunch.
+        let root_inst_dead = temp_dir("relaunch-server-dead-inst");
+        let plan_inst_dead = sample_plan(&root_inst_dead, gone_pid);
+        let instances_dead = plan_inst_dead.state_dir.join("instances");
+        crate::instance::write_instance(&instances_dead, &sample_instance(gone_pid)).unwrap();
+        assert!(should_relaunch_server(&plan_inst_dead));
+
+        let _ = std::fs::remove_dir_all(root_live);
+        let _ = std::fs::remove_dir_all(root_empty);
+        let _ = std::fs::remove_dir_all(root_inst_live);
+        let _ = std::fs::remove_dir_all(root_inst_dead);
+    }
+
+    #[test]
+    fn should_relaunch_client_checks_kind_and_liveness() {
+        let live_pid = std::process::id();
+        let gone_pid = dead_pid();
+        let make_client = |kind: &str, pid: u32| LocalClientPlan {
+            kind: kind.into(),
+            pid,
+            exe: PathBuf::from(format!("/tmp/{kind}")),
+            relaunch_args: Vec::new(),
+            cwd: None,
+        };
+
+        // Live PID -> skip relaunch for both ref-gui and ref-web.
+        assert!(!should_relaunch_client(&make_client("ref-gui", live_pid)));
+        assert!(!should_relaunch_client(&make_client("ref-web", live_pid)));
+
+        // Dead PID or pid == 0 -> relaunch ref-gui and ref-web.
+        assert!(should_relaunch_client(&make_client("ref-gui", gone_pid)));
+        assert!(should_relaunch_client(&make_client("ref-web", gone_pid)));
+        assert!(should_relaunch_client(&make_client("ref-gui", 0)));
+        assert!(should_relaunch_client(&make_client("ref-web", 0)));
+
+        // Non web/gui clients -> never relaunch even when exited or pid == 0.
+        assert!(!should_relaunch_client(&make_client("ref-tui", gone_pid)));
+        assert!(!should_relaunch_client(&make_client("ref", 0)));
+        assert!(!should_relaunch_client(&make_client("unknown", gone_pid)));
     }
 }

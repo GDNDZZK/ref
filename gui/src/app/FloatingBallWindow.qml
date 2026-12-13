@@ -25,6 +25,8 @@ Item {
 	property int ballY: 0
 	property int liveRevision: 0
 	property bool confirmCloseShown: false
+	property bool allowConfirmedClose: false
+	signal quitConfirmed()
 	property bool composerDismissed: false
 	property string draggingSessionId: ""
 	readonly property bool reorderingRunning: draggingSessionId !== ""
@@ -621,7 +623,7 @@ Item {
 		onYChanged: root.handleWindowMoved()
 		onScreenChanged: root.handleWindowMoved()
 		onClosing: close => {
-			if (Workspace.smoke)
+			if (Workspace.smoke || root.allowConfirmedClose || Workspace.updateApplying)
 				return
 			if (Workspace.anySessionWorking() || Workspace.configEditor.dirty) {
 				close.accepted = false
@@ -1159,7 +1161,11 @@ Item {
 						small: true
 						kind: DialogButton.Danger
 						text: qsTr("Quit")
-						onClicked: Qt.quit()
+						onClicked: {
+							root.allowConfirmedClose = true
+							root.quitConfirmed()
+							Qt.quit()
+						}
 					}
 				}
 			}

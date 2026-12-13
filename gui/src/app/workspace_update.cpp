@@ -476,9 +476,22 @@ void Workspace::onUpdateApplying(const refgui::proto::UpdateApplyingFrame& apply
 	emit updateApplyingChanged();
 	saveUpdateViewSnapshot();
 	emit updateApplyingQuitRequested(applying.fromVersion, applying.toVersion, applying.relaunch);
-	if(m_quitOnUpdateApplying && QCoreApplication::instance() != nullptr)
+	if(m_quitOnUpdateApplying)
 	{
-		QMetaObject::invokeMethod(QCoreApplication::instance(), &QCoreApplication::quit, Qt::QueuedConnection);
+		QPointer<Workspace> self(this);
+		QMetaObject::invokeMethod(
+			this,
+			[self] {
+				if(self)
+				{
+					self->m_connection.shutdown();
+				}
+				if(QCoreApplication::instance() != nullptr)
+				{
+					QCoreApplication::exit(0);
+				}
+			},
+			Qt::QueuedConnection);
 	}
 }
 

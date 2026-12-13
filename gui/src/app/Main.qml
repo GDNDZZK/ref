@@ -813,5 +813,6 @@ Window {
 
 	FloatingBallWindow {
 		id: floatingBall
+		onQuitConfirmed: window.allowDirtyWindowClose = true
 	}
 }

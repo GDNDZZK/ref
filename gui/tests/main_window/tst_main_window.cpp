@@ -999,6 +999,7 @@ private slots:
 	void updateDialogLoadMorePreservesScrollAndPrereleaseDefaultsSelectionAndPills();
 	void sessionRowCloseButtonOnRow2KeepsRow1PinAndStatusStationary();
 	void loadOlderKeepsTopMessageAnchoredAndDelegatesNonOverlapping();
+	void floatingWindowCloseBypassesBusyGuardWhenUpdateApplying();
 	void cleanupTestCase();
 };
 
@@ -8835,6 +8836,78 @@ void TestMainWindow::loadOlderKeepsTopMessageAnchoredAndDelegatesNonOverlapping(
 	         qPrintable(u"seq 10 scrolled out of upper viewport: screenY=%1 viewHeight=%2"_s.arg(seq10ScreenYAfter).arg(chatView->height())));
 	assertDelegatesNonOverlapping();
 	QVERIFY2(warningSpy.isEmpty(), "loadOlder anchoring test emitted QML warnings");
+}
+
+void TestMainWindow::floatingWindowCloseBypassesBusyGuardWhenUpdateApplying()
+{
+	MainFixture f;
+	f.workspace->setQuitOnUpdateApplying(false);
+	f.stub.setSession(u"ses_a"_s, sessionInfoJson(u"ses_a"_s, {.title = u"Session ses_a"_s, .createdAt = 1, .state = u"running"_s, .attached = 1}));
+	f.stub.broadcastSessions();
+	QTRY_VERIFY(f.workspace->anySessionWorking());
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window != nullptr);
+	const auto flushBeforeEngineTeardown = qScopeGuard([&] {
+		created.reset();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		engine.clearSingletons();
+		engine.clearComponentCache();
+		engine.collectGarbage();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+	});
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+
+	f.workspace->setFloatingMode(true);
+	QTRY_VERIFY(f.workspace->isFloatingMode());
+	QTRY_VERIFY(!window->isVisible());
+	QQuickWindow* ballWin = nullptr;
+	QTRY_VERIFY([&] {
+		ballWin = window->findChild<QQuickWindow*>(u"floatingBallWindow"_s);
+		return ballWin != nullptr && ballWin->isVisible();
+	}());
+	QVERIFY(QTest::qWaitForWindowExposed(ballWin));
+	QQuickItem* floatingBall = findByTypePrefix(window->contentItem(), "FloatingBallWindow");
+	QVERIFY(floatingBall != nullptr);
+	QCOMPARE(floatingBall->property("confirmCloseShown").toBool(), false);
+
+	// While a session is working, closing the floating window is rejected and reveals the confirm bar.
+	QVERIFY(!ballWin->close());
+	QVERIFY(ballWin->isVisible());
+	QCOMPARE(floatingBall->property("confirmCloseShown").toBool(), true);
+
+	// Pushing UpdateApplying bypasses the busy guard so the floating window closes silently.
+	const QByteArray prevStateDir = qgetenv("REF_STATE_DIR");
+	qputenv("REF_STATE_DIR", f.dir.path().toUtf8());
+	const auto restoreEnv = qScopeGuard([&prevStateDir] {
+		if(prevStateDir.isEmpty())
+		{
+			qunsetenv("REF_STATE_DIR");
+		}
+		else
+		{
+			qputenv("REF_STATE_DIR", prevStateDir);
+		}
+	});
+	f.stub.pushUpdateApplying(u"0.24.0"_s, u"0.25.0"_s, true);
+	QTRY_VERIFY(f.workspace->isUpdateApplying());
+	QVERIFY(ballWin->close());
+	QTRY_VERIFY(!ballWin->isVisible());
+	QVERIFY2(warningSpy.isEmpty(), "FloatingBallWindow update-applying close guard emitted QML warnings");
 }
 
 QTEST_MAIN(TestMainWindow)

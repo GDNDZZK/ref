@@ -178,6 +178,17 @@ pub(crate) fn consume_result_at(state_dir: &Path, now_ms: i64) -> Option<UpdateR
     }
 }
 
+/// Returns `true` only when no post-update error occurred and the running version matches the
+/// intended update target after stripping any leading `v`/`V`.
+fn should_mark_just_updated(had_error: bool, current_version: &str, expected_target: &str) -> bool {
+    if had_error {
+        return false;
+    }
+    let current = crate::update::semver::normalize_version(current_version);
+    let target = crate::update::semver::normalize_version(expected_target);
+    !current.is_empty() && current == target
+}
+
 /// Called right after `ref_server::start` (non-mock): consumes `update-result.json` and
 /// `update-resume.json`, restores live sessions + pending queues, and records update status.
 pub async fn restore_after_update(hub: &Arc<Hub>) {
@@ -241,7 +252,7 @@ pub async fn restore_after_update(hub: &Arc<Hub>) {
         to = %resume.updated_to,
         "restored live sessions after restart"
     );
-    if !had_error {
+    if should_mark_just_updated(had_error, ref_proto::APP_VERSION, &resume.updated_to) {
         hub.update.set_just_updated_from(Some(resume.updated_from));
     }
 }
@@ -329,5 +340,37 @@ mod tests {
         assert!(!result_path(&dir).exists());
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn should_mark_just_updated_requires_matching_target_without_error() {
+        // Upgrade match (with and without leading `v`/`V`).
+        assert!(should_mark_just_updated(false, "0.2.7-rc.9", "0.2.7-rc.9"));
+        assert!(should_mark_just_updated(false, "0.2.7-rc.9", "v0.2.7-rc.9"));
+        assert!(should_mark_just_updated(false, "v0.2.7", "0.2.7"));
+        assert!(should_mark_just_updated(false, "V0.2.7", "v0.2.7"));
+
+        // Downgrade match (current version equals the older target version).
+        assert!(should_mark_just_updated(false, "0.2.6", "v0.2.6"));
+        assert!(should_mark_just_updated(false, "0.2.7-rc.7", "0.2.7-rc.7"));
+
+        // Version unchanged / swap aborted before replacing binaries.
+        assert!(!should_mark_just_updated(false, "0.2.7-rc.8", "0.2.7-rc.9"));
+        assert!(!should_mark_just_updated(
+            false,
+            "0.2.7-rc.8",
+            "v0.2.7-rc.9"
+        ));
+
+        // Post-update error suppresses `just_updated_from` even when versions match.
+        assert!(!should_mark_just_updated(true, "0.2.7-rc.9", "0.2.7-rc.9"));
+        assert!(!should_mark_just_updated(true, "0.2.7-rc.9", "v0.2.7-rc.9"));
+
+        // Empty or prefix-only strings never match.
+        assert!(!should_mark_just_updated(false, "", ""));
+        assert!(!should_mark_just_updated(false, "   ", "   "));
+        assert!(!should_mark_just_updated(false, "v", "v"));
+        assert!(!should_mark_just_updated(false, "", "0.2.7-rc.9"));
+        assert!(!should_mark_just_updated(false, "0.2.7-rc.9", ""));
     }
 }
