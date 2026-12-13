@@ -10,7 +10,13 @@ function(refgui_add_test name)
 		target_compile_definitions(${name} PRIVATE ${arg_DEFINITIONS})
 	endif()
 	refgui_configure_target(${name})
-	add_test(NAME ${name} COMMAND ${name})
+	if(WIN32)
+		# QtTest on Windows routes output to OutputDebugString when stdout is piped under ctest;
+		# log to both stdout and a per-test file so first-run failures are captured without rerunning.
+		add_test(NAME ${name} COMMAND ${name} -o -,txt -o "${CMAKE_BINARY_DIR}/qt-${name}.txt,txt")
+	else()
+		add_test(NAME ${name} COMMAND ${name})
+	endif()
 endfunction()
 
 refgui_add_test(tst_fence_splitter LIBS refgui_session)

@@ -131,6 +131,7 @@ jobs:
         shell: bash
         env:
           QT_QPA_PLATFORM: offscreen
+          QT_FORCE_STDERR_LOGGING: "1"
           REF_GUI_REQUIRE_MERMAID: "1"
           REF_GUI_REQUIRE_MATH: "1"
         run: |
@@ -148,22 +149,21 @@ jobs:
           # The slowest test takes a few seconds; a limit turns a hang (a test that cannot start
           # waits for a dialog on Windows) into a failure within minutes, not the 25 of ctest.
           ctest --test-dir "$REF_GUI_BUILD_DIR" --output-on-failure --timeout 120 2>&1 | tee ctest.log && exit 0
-          # On Windows the text a failed Qt test prints does not reach ctest's log (the failed
-          # tests show up with an empty body). Run them again and write their log to a file.
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            failed_list="$REF_GUI_BUILD_DIR/Testing/Temporary/LastTestsFailed.log"
+          # On Windows, each QtTest also writes its first-run log to $REF_GUI_BUILD_DIR/qt-<name>.txt
+          # via CMakeLists.txt; append those captured logs without rerunning the tests.
+          failed_list="$REF_GUI_BUILD_DIR/Testing/Temporary/LastTestsFailed.log"
+          if [[ "$RUNNER_OS" == Windows && -f "$failed_list" ]]; then
             {
-              while IFS=: read -r _ name; do
+              while IFS=: read -r _ name || [[ -n "$name" ]]; do
                 name="${name%$'\r'}"
                 [[ -n "$name" ]] || continue
-                echo "----- $name -----"
-                exe="$(find "$REF_GUI_BUILD_DIR" -name "$name.exe" | head -n 1)"
-                echo "program: $exe"
-                dir="$(dirname "$exe")"
-                # A relative file name: bash's /d/a/... would not be understood by the test.
-                (cd "$dir" && { "./$name.exe" -o "qt-$name.txt,txt" > /dev/null 2>&1 && code=0 || code=$?; echo "exit code $code" > "qt-$name.code"; })
-                cat "$dir/qt-$name.txt" 2>&1 || echo "(no log written)"
-                cat "$dir/qt-$name.code"
+                echo "----- $name (first-run log) -----"
+                log="$REF_GUI_BUILD_DIR/qt-$name.txt"
+                if [[ -f "$log" ]]; then
+                  cat "$log" 2>&1 || echo "(failed to read log: $log)"
+                else
+                  echo "(no first-run log written: $log)"
+                fi
               done < "$failed_list"
             } 2>&1 | tee -a ctest.log
           fi
