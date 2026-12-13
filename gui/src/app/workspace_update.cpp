@@ -144,7 +144,7 @@ QVariantMap Workspace::updateStatus() const
 
 bool Workspace::updateBusy() const
 {
-	if(m_updateRequestInFlight)
+	if(m_updateCheckInFlight || m_updateApplyInFlight)
 	{
 		return true;
 	}
@@ -156,12 +156,18 @@ bool Workspace::updateBusy() const
 	       || phase == u"applying"_s;
 }
 
+bool Workspace::updateChecking() const
+{
+	return m_updateCheckInFlight || m_updateStatus.phase == u"checking"_s;
+}
+
 void Workspace::resetUpdateState()
 {
 	++m_updateGeneration;
 	++m_releasesGeneration;
 	m_updateStatus = {};
-	m_updateRequestInFlight = false;
+	m_updateCheckInFlight = false;
+	m_updateApplyInFlight = false;
 	m_updateApplying = false;
 	m_postUpdateHandled = false;
 	m_postUpdateClaimInFlight = false;
@@ -171,6 +177,7 @@ void Workspace::resetUpdateState()
 	m_releasesHasMore = false;
 	m_releasesLoading = false;
 	m_releasesIncludePrerelease = false;
+	m_releasesUseDefaultFilter = true;
 	m_releasesError.clear();
 	emit updateStatusChanged();
 	emit updateApplyingChanged();
@@ -214,7 +221,7 @@ void Workspace::startCheckForUpdates(bool force, std::optional<bool> includePrer
 	{
 		return;
 	}
-	m_updateRequestInFlight = true;
+	m_updateCheckInFlight = true;
 	emit updateStatusChanged();
 	runCheckUpdate(force, includePrerelease, m_updateGeneration);
 }
@@ -227,7 +234,7 @@ QCoro::Task<> Workspace::runCheckUpdate(bool force, std::optional<bool> includeP
 	{
 		co_return;
 	}
-	self->m_updateRequestInFlight = false;
+	self->m_updateCheckInFlight = false;
 	if(result)
 	{
 		self->applyUpdateStatus(*result, true);
@@ -257,6 +264,7 @@ QString Workspace::effectiveCurrentVersion() const
 
 void Workspace::prepareUpdateDialog()
 {
+	m_releasesUseDefaultFilter = true;
 	const bool shouldInclude = isPrereleaseVersion(effectiveCurrentVersion());
 	if(m_releasesIncludePrerelease == shouldInclude)
 	{
@@ -289,7 +297,10 @@ void Workspace::loadReleases(bool reset)
 	m_releasesError.clear();
 	emit releasesChanged();
 	const int page = reset ? 1 : m_releasesNextPage;
-	runLoadReleases(page, m_releasesIncludePrerelease, m_releasesGeneration);
+	const std::optional<bool> includePrerelease = (reset && m_releasesUseDefaultFilter)
+		? std::nullopt
+		: std::optional<bool>(m_releasesIncludePrerelease);
+	runLoadReleases(page, includePrerelease, m_releasesGeneration);
 }
 
 void Workspace::loadMoreReleases()
@@ -299,6 +310,7 @@ void Workspace::loadMoreReleases()
 
 void Workspace::setReleasesIncludePrerelease(bool enabled)
 {
+	m_releasesUseDefaultFilter = false;
 	if(enabled == m_releasesIncludePrerelease)
 	{
 		return;
@@ -312,7 +324,7 @@ void Workspace::setReleasesIncludePrerelease(bool enabled)
 	emit releasesChanged();
 }
 
-QCoro::Task<> Workspace::runLoadReleases(int page, bool includePrerelease, int generation)
+QCoro::Task<> Workspace::runLoadReleases(int page, std::optional<bool> includePrerelease, int generation)
 {
 	const QPointer<Workspace> self(this);
 	const Result<refgui::proto::ReleaseListPage> result = co_await m_connection.backend().client().listReleases(page, ReleasesPerPage, includePrerelease);
@@ -334,6 +346,8 @@ QCoro::Task<> Workspace::runLoadReleases(int page, bool includePrerelease, int g
 	self->m_releasesPage = static_cast<int>(result->page);
 	self->m_releasesHasMore = result->hasMore;
 	self->m_releasesNextPage = result->nextPage.has_value() ? static_cast<int>(*result->nextPage) : (self->m_releasesPage + 1);
+	self->m_releasesIncludePrerelease = result->includePrerelease;
+	self->m_releasesUseDefaultFilter = false;
 	self->m_releasesError.clear();
 	emit self->releasesChanged();
 }
@@ -344,7 +358,7 @@ void Workspace::applyUpdate(const QString& tag)
 	{
 		return;
 	}
-	m_updateRequestInFlight = true;
+	m_updateApplyInFlight = true;
 	emit updateStatusChanged();
 	const QString trimmedTag = tag.trimmed();
 	const std::optional<bool> includePrerelease = trimmedTag.isEmpty() ? std::nullopt : std::optional<bool>(m_releasesIncludePrerelease);
@@ -359,7 +373,7 @@ QCoro::Task<> Workspace::runApplyUpdate(QString tag, std::optional<bool> include
 	{
 		co_return;
 	}
-	self->m_updateRequestInFlight = false;
+	self->m_updateApplyInFlight = false;
 	if(result)
 	{
 		self->applyUpdateStatus(*result, true);

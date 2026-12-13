@@ -1030,7 +1030,8 @@ describe('Sidebar', () => {
 })
 
 describe('session pinning', () => {
-  it('shows pin button on running and history rows and toggles pin without opening rows', async () => {
+  it('shows pin button on running and history rows and holds unpin animation before emitting', async () => {
+    vi.useFakeTimers()
     const { workspace, wrapper } = mountSidebar()
     const pinSpy = vi.spyOn(workspace, 'setSessionPinned').mockResolvedValue(undefined)
     const openSpy = vi.spyOn(workspace, 'openSession').mockResolvedValue(undefined)
@@ -1056,12 +1057,35 @@ describe('session pinning', () => {
     expect(runningPinButtons[1]!.classes()).not.toContain('pinned')
     expect(runningPinButtons[1]!.attributes('aria-label')).toBe('Pin')
 
+    // Clicking pin on a pinned row plays the unpin animation for 340ms before emitting pin(false).
     await runningPinButtons[0]!.trigger('click')
+    expect(runningPinButtons[0]!.classes()).not.toContain('pinned')
+    expect(runningPinButtons[0]!.classes()).toContain('unpinning')
+    expect(pinSpy).not.toHaveBeenCalled()
+
+    // Pinning an unpinned row emits immediately.
     await runningPinButtons[1]!.trigger('click')
-    expect(pinSpy).toHaveBeenNthCalledWith(1, 's1', false)
-    expect(pinSpy).toHaveBeenNthCalledWith(2, 's2', true)
+    expect(pinSpy).toHaveBeenNthCalledWith(1, 's2', true)
+
+    vi.advanceTimersByTime(340)
+    await nextTick()
+    expect(pinSpy).toHaveBeenNthCalledWith(2, 's1', false)
+    expect(runningPinButtons[0]!.classes()).not.toContain('pinned')
+    expect(runningPinButtons[0]!.classes()).toContain('unpinning')
     expect(openSpy).not.toHaveBeenCalled()
     expect(detachSpy).not.toHaveBeenCalled()
+
+    // Server confirmation clears .unpinning immediately without a second hold.
+    workspace.onFrame({
+      kind: 'sessions',
+      sessions: [
+        info({ id: 's1', name: 'alpha', pinned_at: null }),
+        info({ id: 's2', name: 'beta', created_at: 2 }),
+      ],
+    })
+    await nextTick()
+    expect(wrapper.findAll('.running .row button.pin')[0]!.classes()).not.toContain('pinned')
+    expect(wrapper.findAll('.running .row button.pin')[0]!.classes()).not.toContain('unpinning')
 
     const historyPinButtons = wrapper.findAll('.history .history-row button.pin')
     expect(historyPinButtons).toHaveLength(2)
@@ -1071,16 +1095,50 @@ describe('session pinning', () => {
     expect(historyPinButtons[1]!.attributes('aria-label')).toBe('Pin')
 
     await historyPinButtons[0]!.trigger('click')
+    expect(historyPinButtons[0]!.classes()).not.toContain('pinned')
+    expect(historyPinButtons[0]!.classes()).toContain('unpinning')
     await historyPinButtons[1]!.trigger('click')
-    expect(pinSpy).toHaveBeenNthCalledWith(3, 'h1', false)
-    expect(pinSpy).toHaveBeenNthCalledWith(4, 'h2', true)
+    expect(pinSpy).toHaveBeenNthCalledWith(3, 'h2', true)
+    vi.advanceTimersByTime(340)
+    await nextTick()
+    expect(pinSpy).toHaveBeenNthCalledWith(4, 'h1', false)
+    expect(historyPinButtons[0]!.classes()).not.toContain('pinned')
+    expect(historyPinButtons[0]!.classes()).toContain('unpinning')
     expect(openSpy).not.toHaveBeenCalled()
 
+    // Without a server confirmation, the 3000ms safety timer restores the actual pinned state.
+    vi.advanceTimersByTime(3000)
+    await nextTick()
+    expect(historyPinButtons[0]!.classes()).toContain('pinned')
+    expect(historyPinButtons[0]!.classes()).not.toContain('unpinning')
+
+    // Context menu Unpin emits immediately; external pinned_at removal holds .unpinning for 340ms.
+    workspace.onFrame({
+      kind: 'sessions',
+      sessions: [
+        info({ id: 's1', name: 'alpha', pinned_at: 400 }),
+        info({ id: 's2', name: 'beta', created_at: 2 }),
+      ],
+    })
+    await nextTick()
     await wrapper.findAll('.running .row')[0]!.trigger('contextmenu')
     const menuItems = [...document.body.querySelectorAll('[role="menuitem"]')]
     expect(menuItems[0]?.textContent?.trim()).toBe('Unpin')
     ;(menuItems[0] as HTMLElement).click()
     expect(pinSpy).toHaveBeenNthCalledWith(5, 's1', false)
+
+    workspace.onFrame({
+      kind: 'sessions',
+      sessions: [
+        info({ id: 's1', name: 'alpha', pinned_at: null }),
+        info({ id: 's2', name: 'beta', created_at: 2 }),
+      ],
+    })
+    await nextTick()
+    expect(wrapper.findAll('.running .row button.pin')[0]!.classes()).toContain('unpinning')
+    vi.advanceTimersByTime(340)
+    await nextTick()
+    expect(wrapper.findAll('.running .row button.pin')[0]!.classes()).not.toContain('unpinning')
   })
 
   it('clamps running session drag strictly within its pin group', async () => {
@@ -1551,6 +1609,11 @@ describe('History virtual scrolling and pagination', () => {
     const source = readFileSync(resolve(process.cwd(), 'src/components/SidebarRow.vue'), 'utf8')
     expect(source).not.toMatch(/\.row:hover\s+\.status\s*[,{]/)
     expect(source).not.toMatch(/\.row:focus-within\s+\.status\s*[,{]/)
+    expect(source).toMatch(/\.row\s*\{[^}]*row-gap:\s*3px;/s)
+    expect(source).toMatch(
+      /\.action\s*\{[^}]*position:\s*relative;[^}]*z-index:\s*1;[^}]*width:\s*20px;[^}]*height:\s*20px;/s,
+    )
+    expect(source).toMatch(/\.action:hover\s*\{[^}]*z-index:\s*2;/s)
     expect(source).toMatch(/\.close\s*\{[^}]*grid-row:\s*2;[^}]*grid-column:\s*3;/s)
   })
 })

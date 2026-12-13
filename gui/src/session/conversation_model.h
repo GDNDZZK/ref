@@ -83,7 +83,8 @@ public:
 		ExpandedRole,     // reasoning, tool, compaction, peer and spawn blocks: unfolded
 		ShowAllRole,      // tool blocks: the whole output instead of a preview
 		SeqRole,          // 0-based absolute message sequence index in the session
-		TightAfterRole,   // followed directly by its message's meta row
+		TightAfterRole,          // followed directly by its message's meta row
+		FollowedByReasoningRole, // followed directly by a reasoning block
 	};
 
 	static constexpr qsizetype DefaultWindowSize = 50;

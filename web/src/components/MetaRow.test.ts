@@ -7,6 +7,7 @@ import { chatSessionKey } from '../composables/chatSessionContext.ts'
 import { createAppI18n } from '../i18n/index.ts'
 import type { MetaBlock } from '../model/blocks.ts'
 import type { ChatSession } from '../model/chatSession.ts'
+import { formatClock } from '../model/format.ts'
 import MetaRow from './MetaRow.vue'
 
 function makeBlock(overrides: Partial<MetaBlock> = {}): MetaBlock {
@@ -73,6 +74,28 @@ describe('MetaRow', () => {
     const modelFact = wrapper.get('.facts > .fact:nth-child(2)')
     expect(modelFact.text()).toBe('·gemini-4-neon')
     expect(modelFact.find('.variant').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('shows only timestamp on the left for human user messages while keeping Undo and Copy', () => {
+    const wrapper = mountMetaRow(
+      makeBlock({
+        role: 'user',
+        source: 'human',
+        agent: null,
+        model: null,
+        canUndo: true,
+        copyable: true,
+      }),
+    )
+
+    expect(wrapper.find('.human').exists()).toBe(false)
+    expect(wrapper.find('.human-ring').exists()).toBe(false)
+    expect(wrapper.get('.facts').text()).not.toContain('You')
+    expect(wrapper.findAll('.facts > .fact')).toHaveLength(1)
+    expect(wrapper.get('.facts > .fact').text()).toBe(formatClock(1_700_000_000_000))
+    expect(wrapper.find('button.action').text()).toContain('Undo')
+    expect(wrapper.find('.copy').exists()).toBe(true)
     wrapper.unmount()
   })
 })

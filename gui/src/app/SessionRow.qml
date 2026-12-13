@@ -33,6 +33,8 @@ Item {
 	property real dragCardY: 0
 	property bool settlingDrag: false
 	property bool allowClose: true
+	property bool unpinPending: false
+	property bool unpinHold: false
 
 	signal dragActiveChanged(string sessionId, bool active)
 	signal reorderRequested(string sessionId, int toIndex)
@@ -48,7 +50,8 @@ Item {
 	}
 	readonly property bool hovered: hover.hovered
 	readonly property bool showHoverActions: hover.hovered && !row.anyDragging && !row.renaming
-	readonly property bool showPinButton: row.pinned || row.showHoverActions
+	readonly property bool effectivePinned: row.pinned && !row.unpinPending
+	readonly property bool showPinButton: row.effectivePinned || row.unpinPending || row.unpinHold || row.showHoverActions
 	readonly property bool showCloseButton: row.allowClose && row.showHoverActions
 	readonly property bool canDetach: isCurrent && !Workspace.splitView
 	readonly property bool canUnfocusTile: Workspace.splitView && !Workspace.floatingMode && isTile && Workspace.zoomedId === "" && Workspace.focusedTileId === sessionId
@@ -116,6 +119,54 @@ Item {
 	onYChanged: {
 		if (dragging)
 			dragCardY = dragArea.dragVisualTop - y
+	}
+	onPinnedChanged: {
+		if (pinned) {
+			unpinPending = false
+			unpinCommitTimer.stop()
+			unpinSafetyTimer.stop()
+			unpinHold = false
+			unpinHoldTimer.stop()
+		} else if (unpinPending) {
+			unpinCommitTimer.stop()
+			unpinSafetyTimer.stop()
+			unpinPending = false
+		} else {
+			unpinHold = true
+			unpinHoldTimer.restart()
+		}
+	}
+	onSessionIdChanged: {
+		unpinPending = false
+		unpinCommitTimer.stop()
+		unpinSafetyTimer.stop()
+		unpinHold = false
+		unpinHoldTimer.stop()
+	}
+
+	Timer {
+		id: unpinCommitTimer
+		interval: 430
+		onTriggered: {
+			if (row.unpinPending) {
+				row.unpinHold = false
+				unpinSafetyTimer.restart()
+				Workspace.setSessionPinned(row.sessionId, false)
+			}
+		}
+	}
+	Timer {
+		id: unpinSafetyTimer
+		interval: 3000
+		repeat: false
+		onTriggered: {
+			row.unpinPending = false
+		}
+	}
+	Timer {
+		id: unpinHoldTimer
+		interval: 430
+		onTriggered: row.unpinHold = false
 	}
 
 	Ticker {
@@ -217,9 +268,10 @@ Item {
 		// Row 1 right side: status/to-do badges stay visible and pin stays anchored at the far right.
 		Item {
 			id: tail
-			anchors { right: parent.right; rightMargin: 12; top: parent.top; topMargin: 8 }
+			z: pinButton.hovered ? 2 : 1
+			anchors { right: parent.right; rightMargin: 12; top: parent.top; topMargin: 7 }
 			height: 20
-			width: row.showPinButton ? (statusRow.width > 0 ? 22 + 4 + statusRow.width : 22) : statusRow.width
+			width: row.showPinButton ? (statusRow.width > 0 ? 20 + 4 + statusRow.width : 20) : statusRow.width
 
 			Row {
 				id: statusRow
@@ -261,16 +313,25 @@ Item {
 				id: pinButton
 				objectName: "sessionRowPinButton"
 				anchors { right: parent.right; verticalCenter: parent.verticalCenter }
-				buttonSize: 22
+				buttonSize: 20
 				iconName: "pin"
-				iconSize: 16
-				iconColor: row.pinned ? Theme.accentText : Theme.textMuted
+				iconSize: 14
+				iconColor: row.effectivePinned ? Theme.accentText : Theme.textMuted
 				opacity: row.showPinButton ? 1 : 0
 				visible: opacity > 0
 				enabled: !row.anyDragging && !row.renaming
-				tooltipText: row.pinned ? qsTr("Unpin") : qsTr("Pin")
-				Accessible.name: row.pinned ? qsTr("Unpin") : qsTr("Pin")
-				onClicked: Workspace.setSessionPinned(row.sessionId, !row.pinned)
+				tooltipText: row.effectivePinned ? qsTr("Unpin") : qsTr("Pin")
+				Accessible.name: row.effectivePinned ? qsTr("Unpin") : qsTr("Pin")
+				onClicked: {
+					if (row.unpinPending)
+						return
+					if (row.pinned) {
+						row.unpinPending = true
+						unpinCommitTimer.restart()
+					} else {
+						Workspace.setSessionPinned(row.sessionId, true)
+					}
+				}
 
 				Behavior on opacity { NumberAnimation { duration: Motion.quick; easing.type: Motion.ease } }
 			}
@@ -280,10 +341,11 @@ Item {
 		IconButton {
 			id: closeButton
 			objectName: "sessionRowCloseButton"
+			z: closeButton.hovered ? 2 : 1
 			anchors { right: parent.right; rightMargin: 12; verticalCenter: subtitleText.verticalCenter }
-			buttonSize: 22
+			buttonSize: 20
 			iconName: "close"
-			iconSize: 16
+			iconSize: 14
 			opacity: row.showCloseButton ? 1 : 0
 			visible: row.allowClose && opacity > 0
 			enabled: row.allowClose && !row.anyDragging && !row.renaming

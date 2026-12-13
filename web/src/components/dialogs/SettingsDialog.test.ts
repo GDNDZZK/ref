@@ -140,8 +140,19 @@ describe('SettingsDialog footer and backend summary', () => {
     expect(wrapper.get('.update-summary').text()).toBe('Up to date (0.2.7)')
     expect(wrapper.get('.update-summary').classes()).not.toContain('available')
 
+    update.checking = true
+    await nextTick()
+    expect(wrapper.get('.check-updates-btn').text()).toBe('Checking…')
+    expect(wrapper.get('.check-updates-btn').attributes('disabled')).toBeDefined()
+
+    update.checking = false
+    update.handleUpdateStatus({ ...baseStatus, phase: 'checking' })
+    await nextTick()
+    expect(wrapper.get('.check-updates-btn').text()).toBe('Checking…')
+
     update.handleUpdateStatus({ ...baseStatus, has_update: true, latest_version: '0.2.8' })
     await nextTick()
+    expect(wrapper.get('.check-updates-btn').text()).toBe('Check')
     expect(wrapper.get('.update-summary').text()).toBe('Update available: v0.2.8')
     expect(wrapper.get('.update-summary').classes()).toContain('available')
     expect(wrapper.get('.open-update-btn').text()).toBe('Update…')

@@ -49,6 +49,8 @@ const emit = defineEmits<{
 const BADGE_SIZE = 14
 const HOLD_DELAY_MS = 280
 const MOVE_CANCEL_PX = 6
+const UNPIN_ANIM_MS = 340
+const UNPIN_SAFETY_MS = 3000
 const { t } = useI18n()
 const now = useNow()
 
@@ -57,6 +59,88 @@ const attention = computed(() => needsAttention(state.value))
 const progress = computed(() => todoProgress(props.info.todos))
 const title = computed(() => sessionLabel(props.info))
 const pinned = computed(() => props.info.pinned_at != null)
+const unpinPending = ref(false)
+const unpinHold = ref(false)
+let unpinTimer: ReturnType<typeof setTimeout> | undefined
+let unpinSafetyTimer: ReturnType<typeof setTimeout> | undefined
+let unpinHoldTimer: ReturnType<typeof setTimeout> | undefined
+
+const effectivePinned = computed(() => pinned.value && !unpinPending.value)
+const unpinning = computed(() => unpinPending.value || unpinHold.value)
+
+function clearUnpinTimer(): void {
+  if (unpinTimer === undefined) return
+  clearTimeout(unpinTimer)
+  unpinTimer = undefined
+}
+
+function clearUnpinSafetyTimer(): void {
+  if (unpinSafetyTimer === undefined) return
+  clearTimeout(unpinSafetyTimer)
+  unpinSafetyTimer = undefined
+}
+
+function clearUnpinHoldTimer(): void {
+  if (unpinHoldTimer === undefined) return
+  clearTimeout(unpinHoldTimer)
+  unpinHoldTimer = undefined
+}
+
+function resetUnpinState(): void {
+  clearUnpinTimer()
+  clearUnpinSafetyTimer()
+  clearUnpinHoldTimer()
+  unpinPending.value = false
+  unpinHold.value = false
+}
+
+function onPinClick(): void {
+  if (unpinPending.value) return
+  if (pinned.value) {
+    clearUnpinHoldTimer()
+    unpinHold.value = false
+    unpinPending.value = true
+    clearUnpinTimer()
+    clearUnpinSafetyTimer()
+    unpinTimer = setTimeout(() => {
+      unpinTimer = undefined
+      if (!unpinPending.value) return
+      clearUnpinSafetyTimer()
+      unpinSafetyTimer = setTimeout(() => {
+        unpinSafetyTimer = undefined
+        unpinPending.value = false
+      }, UNPIN_SAFETY_MS)
+      emit('pin', false)
+    }, UNPIN_ANIM_MS)
+    return
+  }
+  emit('pin', true)
+}
+
+watch([() => props.info.id, pinned] as const, ([nextId, isPinned], [prevId, wasPinned]) => {
+  if (nextId !== prevId) {
+    resetUnpinState()
+    return
+  }
+  if (isPinned) {
+    resetUnpinState()
+    return
+  }
+  if (unpinPending.value) {
+    clearUnpinTimer()
+    clearUnpinSafetyTimer()
+    unpinPending.value = false
+    return
+  }
+  if (wasPinned) {
+    unpinHold.value = true
+    clearUnpinHoldTimer()
+    unpinHoldTimer = setTimeout(() => {
+      unpinHoldTimer = undefined
+      unpinHold.value = false
+    }, UNPIN_ANIM_MS)
+  }
+})
 
 // Line 2: what the session is doing, or else where it is and for how long.
 const note = computed(() => {
@@ -272,6 +356,7 @@ watch(
 onBeforeUnmount(() => {
   clearHoldTimer()
   clearSuppressTimer()
+  resetUnpinState()
   if (activePointerId !== undefined) {
     const pointerId = activePointerId
     activePointerId = undefined
@@ -328,12 +413,12 @@ onBeforeUnmount(() => {
       <button
         type="button"
         class="action pin"
-        :class="{ pinned }"
-        :title="pinned ? t('sidebar.unpin') : t('sidebar.pin')"
-        :aria-label="pinned ? t('sidebar.unpin') : t('sidebar.pin')"
-        @click.stop="emit('pin', !pinned)"
+        :class="{ pinned: effectivePinned, unpinning }"
+        :title="effectivePinned ? t('sidebar.unpin') : t('sidebar.pin')"
+        :aria-label="effectivePinned ? t('sidebar.unpin') : t('sidebar.pin')"
+        @click.stop="onPinClick"
       >
-        <AnimatedIcon name="pin" :size="16" :active="pinned" />
+        <AnimatedIcon name="pin" :size="14" :active="effectivePinned" />
       </button>
     </span>
     <span class="subtitle" :class="note?.tone">{{ note ? note.text : locationLabel }}</span>
@@ -344,7 +429,7 @@ onBeforeUnmount(() => {
       :aria-label="t('sidebar.close')"
       @click.stop="emit('close')"
     >
-      <AnimatedIcon name="close" :size="16" />
+      <AnimatedIcon name="close" :size="14" />
     </button>
     <ContextMenu
       v-if="menuMounted"
@@ -363,6 +448,7 @@ onBeforeUnmount(() => {
   display: grid;
   grid-template-columns: 8px minmax(0, 1fr) auto;
   grid-template-rows: auto auto;
+  row-gap: 3px;
   column-gap: 10px;
   align-items: center;
   align-content: center;
@@ -456,7 +542,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  height: 22px;
+  height: 20px;
 }
 
 .status {
@@ -486,12 +572,14 @@ onBeforeUnmount(() => {
 }
 
 .action {
+  position: relative;
+  z-index: 1;
   display: flex;
   flex: none;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 20px;
+  height: 20px;
   border-radius: var(--radius-small);
   color: var(--text-muted);
   opacity: 0;
@@ -505,23 +593,31 @@ onBeforeUnmount(() => {
 }
 
 .action:hover {
+  z-index: 2;
   background: var(--surface);
   color: var(--text);
 }
 
-.pin:not(.pinned) {
+.pin {
   width: 0;
   overflow: hidden;
 }
 
-.status + .pin.pinned {
+.status + .pin.pinned,
+.status + .pin.unpinning {
   margin-left: 4px;
+}
+
+.pin.pinned,
+.pin.unpinning {
+  width: 20px;
+  overflow: visible;
+  opacity: 1;
+  pointer-events: auto;
 }
 
 .pin.pinned {
   color: var(--accent-text);
-  opacity: 1;
-  pointer-events: auto;
 }
 
 .pin.pinned:hover {
@@ -530,7 +626,8 @@ onBeforeUnmount(() => {
 
 .row:hover .pin,
 .row:focus-within .pin {
-  width: 22px;
+  width: 20px;
+  overflow: visible;
   opacity: 1;
   pointer-events: auto;
 }
@@ -567,7 +664,7 @@ onBeforeUnmount(() => {
 
 .row:hover .subtitle,
 .row:focus-within .subtitle {
-  padding-right: 26px;
+  padding-right: 24px;
 }
 
 .subtitle.warning {

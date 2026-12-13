@@ -81,11 +81,12 @@ QtObject {
 	readonly property int toolBodyPaddingY: 10
 	readonly property int toolBodyBottomExtra: 2 // the body has this much more below than above
 	readonly property int pagePadding: 24
+	readonly property int composerBottomMargin: 12
 	readonly property int metaLineHeight: 20 // a line of the meta row under a message
 	readonly property int metaGap: 4 // space between a message's last block and its meta row
 	readonly property int metaAfterGap: 2 // space below a meta row (~4 px internal bottom space -> ~6 px visual)
 	readonly property int sessionMessageAfterGap: 6 // space below a peer/spawn card (no trailing meta row -> ~6 px visual)
-	readonly property int reasoningGap: 4 // space below a reasoning block (~2 px glyph descent -> ~6 px visual)
+	readonly property int reasoningGap: 6 // space below a reasoning block (~2.5 px glyph descent -> ~8.5 px visual, centered against gap above)
 	readonly property int blockSpacing: 14
 	readonly property int turnGap: 6 // space below the divider that opens a turn (matches meta/session gap above)
 	readonly property int contentWidth: 760 // reading column

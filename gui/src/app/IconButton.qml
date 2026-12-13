@@ -171,95 +171,178 @@ CircleButton {
 		delay: 400
 	}
 
-	// 1. Float / Float-Return: mirrored window-frame <-> floating-orb morph.
+	// 1. Float / Float-Return: mirrored window-frame <-> floating-orb morph on HiDPI Canvas.
 	Component {
 		id: floatGlyph
 
 		Item {
 			id: floatRoot
 			anchors.fill: parent
-			readonly property real u: iconButton.unitScale
-			readonly property real st: iconButton.strokeWidth
+			readonly property real pad: 4
 			readonly property bool isReturn: iconButton.iconName === "float-return"
 
-			Rectangle {
-				id: floatFrame
-				z: floatRoot.isReturn && iconButton.hovered ? 2 : 0
-				x: 2 * floatRoot.u
-				y: 2 * floatRoot.u
-				width: 13 * floatRoot.u
-				height: 13 * floatRoot.u
-				radius: 3 * floatRoot.u
-				color: "transparent"
-				border.width: floatRoot.st
-				border.color: floatRoot.isReturn && iconButton.hovered ? Theme.accentText : iconButton.iconColor
-				scale: floatRoot.isReturn
-					? (iconButton.pressed ? 0.96 : (iconButton.hovered ? 1.06 : 0.76))
-					: (iconButton.hovered ? 0.72 : 1.0)
-				opacity: floatRoot.isReturn
-					? (iconButton.hovered ? 1.0 : 0.45)
-					: (iconButton.hovered ? 0.38 : 1.0)
+			property real frameScale: isReturn
+				? (iconButton.pressed ? 0.96 : (iconButton.hovered ? 1.06 : 0.76))
+				: (iconButton.hovered ? 0.72 : 1.0)
+			property real frameOpacity: isReturn
+				? (iconButton.hovered ? 1.0 : 0.45)
+				: (iconButton.hovered ? 0.38 : 1.0)
+			property real frameShiftX: isReturn
+				? (iconButton.hovered ? 1.5 : 0.0)
+				: (iconButton.hovered ? 2.2 : 0.0)
+			property real frameShiftY: isReturn
+				? (iconButton.hovered ? 1.5 : 0.0)
+				: (iconButton.hovered ? 2.2 : 0.0)
+			property real frameFillAlpha: isReturn && iconButton.hovered ? 0.14 : 0.0
+			property real orbX: isReturn
+				? (iconButton.hovered ? 14.2 : 10.0)
+				: (iconButton.hovered ? 10.0 : 14.0)
+			property real orbY: isReturn
+				? (iconButton.hovered ? 14.2 : 10.0)
+				: (iconButton.hovered ? 10.0 : 14.0)
+			property real orbScale: isReturn
+				? (iconButton.hovered ? 0.76 : 1.15)
+				: (iconButton.pressed ? 1.24 : (iconButton.hovered ? 1.48 : 1.0))
+			property real orbOpacity: isReturn && iconButton.hovered ? 0.42 : 1.0
+			property real orbFillAlpha: !isReturn && iconButton.hovered ? 0.24 : 0.0
+			property color frameColor: isReturn && iconButton.hovered ? Theme.accentText : iconButton.iconColor
+			property color orbColor: !isReturn && iconButton.hovered ? Theme.accentText : iconButton.iconColor
+			property color maskColor: iconButton.color
+			property color accentColor: Theme.accentText
 
-				Behavior on border.color { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
-				Behavior on scale { SpringAnimation { spring: 4.8; damping: 0.30; epsilon: 0.002 } }
-				Behavior on opacity { NumberAnimation { duration: Motion.standard; easing.type: Motion.ease } }
+			Behavior on frameScale { SpringAnimation { spring: 4.8; damping: 0.30; epsilon: 0.002 } }
+			Behavior on frameOpacity { NumberAnimation { duration: Motion.standard; easing.type: Motion.ease } }
+			Behavior on frameShiftX { SpringAnimation { spring: 4.6; damping: 0.30; epsilon: 0.05 } }
+			Behavior on frameShiftY { SpringAnimation { spring: 4.6; damping: 0.30; epsilon: 0.05 } }
+			Behavior on frameFillAlpha { NumberAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+			Behavior on orbX { SpringAnimation { spring: 4.6; damping: 0.28; epsilon: 0.05 } }
+			Behavior on orbY { SpringAnimation { spring: 4.6; damping: 0.28; epsilon: 0.05 } }
+			Behavior on orbScale { SpringAnimation { spring: 5.0; damping: 0.26; epsilon: 0.002 } }
+			Behavior on orbOpacity { NumberAnimation { duration: Motion.standard; easing.type: Motion.ease } }
+			Behavior on orbFillAlpha { NumberAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+			Behavior on frameColor { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+			Behavior on orbColor { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
 
-				transform: Translate {
-					x: floatRoot.isReturn
-						? (iconButton.hovered ? 1.5 * floatRoot.u : 0)
-						: (iconButton.hovered ? 2.2 * floatRoot.u : 0)
-					y: floatRoot.isReturn
-						? (iconButton.hovered ? 1.5 * floatRoot.u : 0)
-						: (iconButton.hovered ? 2.2 * floatRoot.u : 0)
+			onIsReturnChanged: floatCanvas.requestPaint()
+			onFrameScaleChanged: floatCanvas.requestPaint()
+			onFrameOpacityChanged: floatCanvas.requestPaint()
+			onFrameShiftXChanged: floatCanvas.requestPaint()
+			onFrameShiftYChanged: floatCanvas.requestPaint()
+			onFrameFillAlphaChanged: floatCanvas.requestPaint()
+			onOrbXChanged: floatCanvas.requestPaint()
+			onOrbYChanged: floatCanvas.requestPaint()
+			onOrbScaleChanged: floatCanvas.requestPaint()
+			onOrbOpacityChanged: floatCanvas.requestPaint()
+			onOrbFillAlphaChanged: floatCanvas.requestPaint()
+			onFrameColorChanged: floatCanvas.requestPaint()
+			onOrbColorChanged: floatCanvas.requestPaint()
+			onMaskColorChanged: floatCanvas.requestPaint()
+			onAccentColorChanged: floatCanvas.requestPaint()
 
-					Behavior on x { SpringAnimation { spring: 4.6; damping: 0.30; epsilon: 0.05 } }
-					Behavior on y { SpringAnimation { spring: 4.6; damping: 0.30; epsilon: 0.05 } }
-				}
-
-				Rectangle {
-					anchors { fill: parent; margins: floatRoot.st }
-					radius: Math.max(0.5, floatFrame.radius - floatRoot.st * 0.6)
-					color: Theme.accentText
-					opacity: floatRoot.isReturn && iconButton.hovered ? 0.14 : 0
-
-					Behavior on opacity { NumberAnimation { duration: Motion.quick; easing.type: Motion.ease } }
-				}
+			Connections {
+				target: iconButton
+				function onGlyphPixelScaleChanged() { floatCanvas.requestPaint() }
+				function onHoveredChanged() { floatCanvas.requestPaint() }
 			}
 
-			Rectangle {
-				id: floatOrb
-				z: 1
-				readonly property real orbSize: 7.6 * floatRoot.u
-				x: (floatRoot.isReturn
-					? (iconButton.hovered ? 14.2 : 10.0)
-					: (iconButton.hovered ? 10.0 : 14.0)) * floatRoot.u - orbSize * 0.5
-				y: (floatRoot.isReturn
-					? (iconButton.hovered ? 14.2 : 10.0)
-					: (iconButton.hovered ? 10.0 : 14.0)) * floatRoot.u - orbSize * 0.5
-				width: orbSize
-				height: orbSize
-				radius: orbSize * 0.5
-				color: iconButton.color
-				border.width: floatRoot.st
-				border.color: !floatRoot.isReturn && iconButton.hovered ? Theme.accentText : iconButton.iconColor
-				scale: floatRoot.isReturn
-					? (iconButton.hovered ? 0.76 : 1.15)
-					: (iconButton.pressed ? 1.24 : (iconButton.hovered ? 1.48 : 1.0))
-				opacity: floatRoot.isReturn && iconButton.hovered ? 0.42 : 1.0
+			Canvas {
+				id: floatCanvas
+				x: -floatRoot.pad
+				y: -floatRoot.pad
+				readonly property real logicalW: floatRoot.width + 2 * floatRoot.pad
+				readonly property real logicalH: floatRoot.height + 2 * floatRoot.pad
+				width: Math.max(1, Math.ceil(logicalW * iconButton.glyphPixelScale))
+				height: Math.max(1, Math.ceil(logicalH * iconButton.glyphPixelScale))
+				transformOrigin: Item.TopLeft
+				scale: 1 / iconButton.glyphPixelScale
+				renderTarget: Canvas.Image
 
-				Behavior on x { SpringAnimation { spring: 4.6; damping: 0.28; epsilon: 0.05 } }
-				Behavior on y { SpringAnimation { spring: 4.6; damping: 0.28; epsilon: 0.05 } }
-				Behavior on scale { SpringAnimation { spring: 5.0; damping: 0.26; epsilon: 0.002 } }
-				Behavior on opacity { NumberAnimation { duration: Motion.standard; easing.type: Motion.ease } }
-				Behavior on border.color { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+				onWidthChanged: requestPaint()
+				onHeightChanged: requestPaint()
+				Component.onCompleted: requestPaint()
 
-				Rectangle {
-					anchors { fill: parent; margins: floatRoot.st }
-					radius: width * 0.5
-					color: Theme.accentText
-					opacity: !floatRoot.isReturn && iconButton.hovered ? 0.24 : 0
+				function traceRoundedRect(ctx, x, y, w, h, r) {
+					const rr = Math.max(0, Math.min(r, w * 0.5, h * 0.5))
+					ctx.beginPath()
+					ctx.moveTo(x + rr, y)
+					ctx.lineTo(x + w - rr, y)
+					ctx.arcTo(x + w, y, x + w, y + rr, rr)
+					ctx.lineTo(x + w, y + h - rr)
+					ctx.arcTo(x + w, y + h, x + w - rr, y + h, rr)
+					ctx.lineTo(x + rr, y + h)
+					ctx.arcTo(x, y + h, x, y + h - rr, rr)
+					ctx.lineTo(x, y + rr)
+					ctx.arcTo(x, y, x + rr, y, rr)
+					ctx.closePath()
+				}
 
-					Behavior on opacity { NumberAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+				function drawFrame(ctx, lw) {
+					const op = Math.max(0, Math.min(1, floatRoot.frameOpacity))
+					if (op <= 0.005)
+						return
+					ctx.save()
+					ctx.globalAlpha = op
+					ctx.translate(8.5 + floatRoot.frameShiftX, 8.5 + floatRoot.frameShiftY)
+					ctx.scale(floatRoot.frameScale, floatRoot.frameScale)
+					ctx.translate(-8.5, -8.5)
+					if (floatRoot.frameFillAlpha > 0.005) {
+						ctx.fillStyle = iconButton.glyphRgba(floatRoot.accentColor, floatRoot.frameFillAlpha)
+						traceRoundedRect(ctx, 2.0 + lw, 2.0 + lw, 13.0 - 2.0 * lw, 13.0 - 2.0 * lw, Math.max(0.5, 3.0 - lw * 0.6))
+						ctx.fill()
+					}
+					ctx.lineWidth = lw
+					ctx.strokeStyle = iconButton.glyphRgba(floatRoot.frameColor, 1.0)
+					traceRoundedRect(ctx, 2.0 + lw * 0.5, 2.0 + lw * 0.5, 13.0 - lw, 13.0 - lw, Math.max(0.5, 3.0 - lw * 0.5))
+					ctx.stroke()
+					ctx.restore()
+				}
+
+				function drawOrb(ctx, lw) {
+					const op = Math.max(0, Math.min(1, floatRoot.orbOpacity))
+					if (op <= 0.005)
+						return
+					const outerR = 3.8
+					ctx.save()
+					ctx.globalAlpha = op
+					ctx.translate(floatRoot.orbX, floatRoot.orbY)
+					ctx.scale(floatRoot.orbScale, floatRoot.orbScale)
+					ctx.fillStyle = iconButton.glyphRgba(floatRoot.maskColor, 1.0)
+					ctx.beginPath()
+					ctx.arc(0, 0, outerR, 0, Math.PI * 2)
+					ctx.fill()
+					if (floatRoot.orbFillAlpha > 0.005) {
+						ctx.fillStyle = iconButton.glyphRgba(floatRoot.accentColor, floatRoot.orbFillAlpha)
+						ctx.beginPath()
+						ctx.arc(0, 0, Math.max(0.2, outerR - lw), 0, Math.PI * 2)
+						ctx.fill()
+					}
+					ctx.lineWidth = lw
+					ctx.strokeStyle = iconButton.glyphRgba(floatRoot.orbColor, 1.0)
+					ctx.beginPath()
+					ctx.arc(0, 0, Math.max(0.2, outerR - lw * 0.5), 0, Math.PI * 2)
+					ctx.stroke()
+					ctx.restore()
+				}
+
+				onPaint: {
+					const ctx = getContext("2d")
+					if (!ctx || floatRoot.width <= 0 || floatRoot.height <= 0)
+						return
+					ctx.setTransform(1, 0, 0, 1, 0, 0)
+					ctx.clearRect(0, 0, width, height)
+					const ps = iconButton.glyphPixelScale
+					const u = floatRoot.width / 20.0
+					ctx.setTransform(ps, 0, 0, ps, 0, 0)
+					ctx.translate(floatRoot.pad, floatRoot.pad)
+					ctx.scale(u, u)
+					const lw = iconButton.strokeWidth / Math.max(0.5, u)
+					if (floatRoot.isReturn && iconButton.hovered) {
+						drawOrb(ctx, lw)
+						drawFrame(ctx, lw)
+					} else {
+						drawFrame(ctx, lw)
+						drawOrb(ctx, lw)
+					}
 				}
 			}
 		}

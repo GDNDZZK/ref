@@ -18,6 +18,7 @@ import ScrollTrack from '../ScrollTrack.vue'
 import ToggleSwitch from '../ToggleSwitch.vue'
 
 const DEFAULT_RELEASES_URL = 'https://github.com/GDNDZZK/ref/releases'
+const CATALOG_LOAD_MORE_THRESHOLD_PX = 120
 
 const PROGRESS_PHASES: ReadonlySet<UpdatePhase> = new Set([
   'downloading',
@@ -26,7 +27,7 @@ const PROGRESS_PHASES: ReadonlySet<UpdatePhase> = new Set([
   'applying',
 ])
 
-defineProps<{ highlightCurrent?: boolean }>()
+defineProps<{ highlightCurrent?: boolean; fromVersion?: string }>()
 
 const { t, locale } = useI18n()
 const now = useNow()
@@ -39,6 +40,7 @@ const notesEl = useTemplateRef<HTMLElement>('notesEl')
 const selectedTag = ref<string | null>(null)
 let resetSelectionPending = true
 let resetRequestId = 0
+let lastCatalogScrollTop = 0
 
 function pickDefaultTag(list: readonly ReleaseSummary[]): string | null {
   if (list.length === 0) return null
@@ -187,6 +189,7 @@ async function runResetReleases(task: () => Promise<void>): Promise<void> {
   const requestId = ++resetRequestId
   const previousReleases = update.releases
   resetSelectionPending = true
+  lastCatalogScrollTop = 0
   await task()
   if (
     requestId === resetRequestId &&
@@ -213,6 +216,20 @@ function onLoadMore(): void {
   void update.loadMoreReleases()
 }
 
+function onCatalogScroll(): void {
+  const el = catalogEl.value
+  if (!el) return
+  const currentTop = el.scrollTop
+  const scrollingDown = currentTop > lastCatalogScrollTop
+  lastCatalogScrollTop = currentTop
+  if (!scrollingDown) return
+  if (el.scrollHeight <= el.clientHeight) return
+  const distanceToBottom = el.scrollHeight - currentTop - el.clientHeight
+  if (distanceToBottom > CATALOG_LOAD_MORE_THRESHOLD_PX) return
+  if (!update.hasMore || update.loadingReleases || update.releasesError !== null) return
+  void update.loadMoreReleases()
+}
+
 function onRetryReleases(): void {
   if (update.releases.length === 0) {
     void runResetReleases(() => update.loadReleases(true))
@@ -224,12 +241,20 @@ function onRetryReleases(): void {
 onMounted(() => {
   update.initIncludePrereleaseForCurrentVersion()
   void update.refreshStatus()
-  void runResetReleases(() => update.loadReleases(true))
+  void runResetReleases(() => update.loadReleases(true, true))
 })
 </script>
 
 <template>
   <ModalDialog class="update-modal" :title="t('update.title')" width="wide" @close="dialogs.close()">
+    <template v-if="fromVersion && currentVersion" #title-extra>
+      <span class="updated-pill">
+        <Icon icon="check-16" class="updated-pill-icon" />
+        <span class="updated-pill-text">{{
+          t('update.justUpdated', { from: fromVersion, to: currentVersion })
+        }}</span>
+      </span>
+    </template>
     <div class="update-shell">
       <div class="topbar">
         <div class="status-info">
@@ -299,7 +324,13 @@ onMounted(() => {
           </div>
 
           <div class="catalog-list-wrap">
-            <div ref="catalogEl" class="catalog-list" role="listbox" :aria-label="t('update.catalogLabel')">
+            <div
+              ref="catalogEl"
+              class="catalog-list"
+              role="listbox"
+              :aria-label="t('update.catalogLabel')"
+              @scroll="onCatalogScroll"
+            >
               <p v-if="update.loadingReleases && update.releases.length === 0" class="catalog-state">
                 {{ t('update.loadingReleases') }}
               </p>
@@ -349,11 +380,18 @@ onMounted(() => {
                   <DialogButton small :label="t('update.retry')" @click="onRetryReleases" />
                 </div>
 
-                <div v-if="update.hasMore" class="load-more-wrap">
+                <p
+                  v-else-if="update.loadingReleases && update.releases.length > 0"
+                  class="catalog-more-state"
+                >
+                  {{ t('update.loadingMore') }}
+                </p>
+
+                <div v-else-if="update.hasMore" class="load-more-wrap">
                   <DialogButton
                     small
                     class="load-more-btn"
-                    :label="update.loadingReleases ? t('update.loadingMore') : t('update.loadMore')"
+                    :label="t('update.loadMore')"
                     :disabled="update.loadingReleases"
                     @click="onLoadMore"
                   />
@@ -431,6 +469,38 @@ onMounted(() => {
 .update-modal :deep(.content) {
   padding: 0;
   overflow: hidden;
+}
+
+.updated-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--success);
+  border-radius: 11px;
+  background: var(--diff-added-background);
+  color: var(--success-text);
+  font-size: var(--micro-font-size);
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.updated-pill-icon {
+  width: 12px;
+  height: 12px;
+}
+
+.updated-pill-icon :deep(svg) {
+  width: 12px;
+  height: 12px;
+}
+
+.updated-pill-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .update-shell {
@@ -760,6 +830,13 @@ onMounted(() => {
 
 .catalog-error p {
   margin: 0;
+}
+
+.catalog-more-state {
+  margin: 8px 0 4px;
+  color: var(--text-muted);
+  font-size: var(--small-font-size);
+  text-align: center;
 }
 
 .load-more-wrap {

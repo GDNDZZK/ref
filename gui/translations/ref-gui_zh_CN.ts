@@ -3348,11 +3348,6 @@ $ARGUMENTS</translation>
         <source>Copy</source>
         <translation>复制</translation>
     </message>
-    <message>
-        <location filename="../src/app/MetaBlock.qml" line="70"/>
-        <source>You</source>
-        <translation>你</translation>
-    </message>
 </context>
 <context>
     <name>ModalDialog</name>
@@ -4229,6 +4224,11 @@ $ARGUMENTS</translation>
         <translation>检查</translation>
     </message>
     <message>
+        <location filename="../src/app/SettingsDialog.qml" line="902"/>
+        <source>Checking…</source>
+        <translation>检查中…</translation>
+    </message>
+    <message>
         <location filename="../src/app/SettingsDialog.qml" line="911"/>
         <source>Update…</source>
         <translation>更新…</translation>
@@ -4834,8 +4834,8 @@ $ARGUMENTS</translation>
     <message>
         <location filename="../src/app/UpdateDialog.qml" line="559"/>
         <location filename="../src/app/UpdateDialog.qml" line="569"/>
-        <source>Include prereleases</source>
-        <translation>包含预发布版本</translation>
+        <source>Show prereleases</source>
+        <translation>显示预发布版本</translation>
     </message>
     <message>
         <location filename="../src/app/UpdateDialog.qml" line="609"/>

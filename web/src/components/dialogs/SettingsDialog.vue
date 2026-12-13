@@ -119,6 +119,8 @@ const currentVersion = computed(
     '',
 )
 
+const isCheckingUpdates = computed(() => update.checking || update.status?.phase === 'checking')
+
 const updateSummary = computed(() => {
   const latest = update.status?.latest_version ?? ''
   if (update.hasUpdate && latest) {
@@ -233,7 +235,7 @@ function reloadConfig(): void {
         <DialogButton
           small
           class="check-updates-btn"
-          :label="t('dialog.settings.checkUpdates')"
+          :label="isCheckingUpdates ? t('update.checking') : t('dialog.settings.checkUpdates')"
           :disabled="update.isBusy"
           @click="update.checkForUpdates(true)"
         />

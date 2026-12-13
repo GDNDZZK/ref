@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Layouts
 import RefGui
 
 // A small pop-up menu. `entries` is a list of {text, danger, checked}; `triggered(index)` tells the choice.
@@ -8,6 +9,8 @@ Popup {
 	id: menu
 
 	property var entries: []
+	property real minMenuWidth: 150
+	property real maxMenuWidth: 360
 	readonly property bool hasChecked: Array.isArray(entries) && entries.some(e => Boolean(e && e.checked === true))
 	readonly property int textInset: 14
 	readonly property int menuPadding: 4
@@ -48,7 +51,7 @@ Popup {
 		Item {
 			id: menuInner
 			objectName: "contextMenuInner"
-			width: menuList.implicitWidth + 2 * menu.menuPadding
+			width: Math.min(menu.maxMenuWidth, Math.max(menu.minMenuWidth, menuList.implicitWidth)) + 2 * menu.menuPadding
 			height: menuList.implicitHeight + 2 * menu.menuPadding
 			transformOrigin: Item.TopLeft
 			scale: menu.uiScale
@@ -60,10 +63,11 @@ Popup {
 				border.color: Theme.border
 			}
 
-			Column {
+			ColumnLayout {
 				id: menuList
 				x: menu.menuPadding
 				y: menu.menuPadding
+				width: menuInner.width - 2 * menu.menuPadding
 				spacing: 2
 
 				Repeater {
@@ -71,13 +75,17 @@ Popup {
 
 					Item {
 						id: entry
+						objectName: "contextMenuEntry"
 
 						required property var modelData
 						required property int index
 						readonly property bool isChecked: Boolean(entry.modelData && entry.modelData.checked === true)
 
-						width: Math.max(150, label.implicitWidth + 2 * menu.textInset + (menu.hasChecked ? 24 : 0))
-						height: 32
+						Layout.fillWidth: true
+						Layout.minimumWidth: menu.minMenuWidth
+						Layout.maximumWidth: menu.maxMenuWidth
+						Layout.preferredWidth: Math.min(menu.maxMenuWidth, Math.max(menu.minMenuWidth, label.implicitWidth + 2 * menu.textInset + (menu.hasChecked ? 24 : 0)))
+						Layout.preferredHeight: 32
 
 						Rectangle {
 							anchors.fill: parent
@@ -89,12 +97,20 @@ Popup {
 						Text {
 							textFormat: Text.PlainText
 							id: label
-							anchors { left: parent.left; leftMargin: menu.textInset; verticalCenter: parent.verticalCenter }
+							anchors {
+								left: parent.left
+								leftMargin: menu.textInset
+								right: menu.hasChecked ? checkIcon.left : parent.right
+								rightMargin: menu.hasChecked ? 8 : menu.textInset
+								verticalCenter: parent.verticalCenter
+							}
 							text: entry.modelData.text
 							color: entry.modelData && entry.modelData.danger ? Theme.dangerText : (entry.isChecked ? Theme.accentText : Theme.text)
 							font { pixelSize: Theme.secondaryFontSize; bold: entry.isChecked }
+							elide: Text.ElideRight
 						}
 						Icon {
+							id: checkIcon
 							anchors { right: parent.right; rightMargin: menu.textInset; verticalCenter: parent.verticalCenter }
 							name: "check"
 							size: 16

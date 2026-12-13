@@ -165,6 +165,7 @@ public:
 	void setUpdateStatus(const QJsonObject& status) { m_updateStatus = status; }
 	void setCheckUpdateStatus(const QJsonObject& status) { m_checkUpdateStatus = status; }
 	void setReleasesPage(int page, const QJsonObject& payload) { m_releasesPages.insert(page, payload); }
+	void setDefaultReleasesIncludePrerelease(bool enabled) { m_defaultReleasesIncludePrerelease = enabled; }
 	void pushUpdateStatus(const QJsonObject& status) { m_fake.send({{u"kind"_s, u"update_status"_s}, {u"status"_s, status}}); }
 	void pushUpdateApplying(const QString& fromVersion, const QString& toVersion, bool relaunch)
 	{
@@ -767,7 +768,9 @@ public:
 		else if(op == u"list_releases"_s)
 		{
 			const int page = request.value(u"page"_s).toInt(1);
-			const bool includePrerelease = request.value(u"include_prerelease"_s).toBool(false);
+			const bool includePrerelease = request.contains(u"include_prerelease"_s)
+				? request.value(u"include_prerelease"_s).toBool(false)
+				: defaultIncludePrerelease();
 			QJsonObject payload = m_releasesPages.value(page);
 			if(payload.isEmpty())
 			{
@@ -883,6 +886,24 @@ public:
 	QJsonObject m_updateStatus;
 	QJsonObject m_checkUpdateStatus;
 	QMap<int, QJsonObject> m_releasesPages;
+	bool defaultIncludePrerelease() const
+	{
+		if(m_defaultReleasesIncludePrerelease)
+		{
+			return true;
+		}
+		const QString version = currentUpdateStatus().value(u"current_version"_s).toString().trimmed();
+		const qsizetype plusIdx = version.indexOf(u'+');
+		const QString core = plusIdx >= 0 ? version.left(plusIdx) : version;
+		const qsizetype dashIdx = core.indexOf(u'-');
+		if(dashIdx < 0)
+		{
+			return false;
+		}
+		const QString pre = core.sliced(dashIdx + 1).toLower();
+		return !pre.isEmpty() && pre != u"dev"_s && !pre.startsWith(u"dev."_s);
+	}
+	bool m_defaultReleasesIncludePrerelease = false;
 };
 
 // An assistant message whose only tool call waits for the user's permission.
@@ -3057,9 +3078,13 @@ void TestWorkspace::updateStatusReleasesPaginationAndParseRichContent()
 	QVERIFY(!f.workspace->hasUpdate());
 	QVERIFY(f.workspace->canApplyUpdate());
 	QVERIFY(!f.workspace->updateBusy());
+	QVERIFY(!f.workspace->updateChecking());
 
 	f.workspace->checkForUpdates(true);
+	QVERIFY(f.workspace->updateChecking());
+	QVERIFY(f.workspace->updateBusy());
 	QTRY_VERIFY(f.workspace->hasUpdate());
+	QTRY_VERIFY(!f.workspace->updateChecking());
 	QCOMPARE(f.workspace->updateStatus().value(u"latestVersion"_s).toString(), u"0.25.0"_s);
 	QCOMPARE(f.stub.requests(u"check_update"_s).size(), 1);
 	QVERIFY(f.stub.requests(u"check_update"_s).first().value(u"force"_s).toBool());
@@ -3069,6 +3094,7 @@ void TestWorkspace::updateStatusReleasesPaginationAndParseRichContent()
 	QTRY_COMPARE(f.workspace->releases().size(), 1);
 	QVERIFY(f.workspace->releasesHasMore());
 	QCOMPARE(f.workspace->releases().first().toMap().value(u"tag"_s).toString(), u"v0.25.0"_s);
+	QVERIFY(!f.stub.requests(u"list_releases"_s).first().contains(u"include_prerelease"_s));
 
 	f.workspace->loadMoreReleases();
 	QTRY_COMPARE(f.workspace->releases().size(), 2);
@@ -3081,9 +3107,12 @@ void TestWorkspace::updateStatusReleasesPaginationAndParseRichContent()
 	QVERIFY(f.stub.requests(u"list_releases"_s).last().value(u"include_prerelease"_s).toBool());
 
 	f.workspace->applyUpdate(u"v0.25.0"_s);
+	QVERIFY(f.workspace->updateBusy());
+	QVERIFY(!f.workspace->updateChecking());
 	QTRY_COMPARE(f.stub.requests(u"apply_update"_s).size(), 1);
 	QCOMPARE(f.stub.requests(u"apply_update"_s).first().value(u"tag"_s).toString(), u"v0.25.0"_s);
 	QTRY_VERIFY(f.workspace->updateBusy());
+	QVERIFY(!f.workspace->updateChecking());
 
 	QJsonObject progress = availableStatus;
 	progress[u"phase"_s] = u"downloading"_s;
@@ -3163,6 +3192,17 @@ void TestWorkspace::prepareUpdateDialogPrereleaseDefaultAndCheckUpdateRespectsSw
 	// Stable and -dev builds default Include prereleases to OFF.
 	f.workspace->prepareUpdateDialog();
 	QVERIFY(!f.workspace->releasesIncludePrerelease());
+	// On a stable build with server-side update.prerelease = true, initial load omits include_prerelease and syncs ON in one fetch.
+	const qsizetype listCountBefore = f.stub.requests(u"list_releases"_s).size();
+	f.stub.setDefaultReleasesIncludePrerelease(true);
+	f.workspace->prepareUpdateDialog();
+	QVERIFY(!f.workspace->releasesIncludePrerelease());
+	f.workspace->loadReleases(true);
+	QTRY_COMPARE(f.stub.requests(u"list_releases"_s).size(), listCountBefore + 1);
+	QVERIFY(!f.stub.requests(u"list_releases"_s).last().contains(u"include_prerelease"_s));
+	QTRY_VERIFY(f.workspace->releasesIncludePrerelease());
+	QCOMPARE(f.stub.requests(u"list_releases"_s).size(), listCountBefore + 1);
+	f.stub.setDefaultReleasesIncludePrerelease(false);
 	f.stub.pushUpdateStatus(makeStatus(u"0.2.7-dev"_s));
 	QTRY_COMPARE(f.workspace->updateStatus().value(u"currentVersion"_s).toString(), u"0.2.7-dev"_s);
 	f.workspace->prepareUpdateDialog();

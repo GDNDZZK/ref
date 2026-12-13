@@ -540,7 +540,6 @@
     "unmuteTooltip": "通知已静音（点击开启）"
   },
   "meta": {
-    "you": "你",
     "undo": "撤销",
     "copy": "复制",
     "interrupted": "已中断",
@@ -886,6 +885,7 @@
   },
   "update": {
     "title": "更新与发布说明",
+    "justUpdated": "已从 {from} 更新到 {to}",
     "currentVersion": "当前版本：v{version}",
     "statusUnknown": "尚未检查更新",
     "statusUpToDate": "已是最新版本",
@@ -901,7 +901,7 @@
     "phaseVerifying": "正在校验完整性…",
     "phaseExtracting": "正在解压更新…",
     "phaseApplying": "正在应用更新…",
-    "includePrerelease": "包含预发布版本",
+    "includePrerelease": "显示预发布版本",
     "catalogLabel": "发行版本列表",
     "loadingReleases": "正在加载版本列表…",
     "emptyReleases": "未找到发行版本",

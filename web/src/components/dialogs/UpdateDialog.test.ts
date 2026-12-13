@@ -6,7 +6,7 @@ import { createAppI18n } from '../../i18n/index.ts'
 import type { RefApi } from '../../net/api.ts'
 import type { ReleaseListPage, ReleaseSummary, UpdateStatusInfo } from '../../proto/generated'
 import { useConnectionStore } from '../../stores/connection.ts'
-import { useUpdateStore } from '../../stores/update.ts'
+import { isPrereleaseVersion, useUpdateStore } from '../../stores/update.ts'
 import RichContent from '../RichContent.vue'
 import UpdateDialog from './UpdateDialog.vue'
 
@@ -67,6 +67,8 @@ describe('UpdateDialog', () => {
       pages?: ReleaseListPage[]
       prereleasePage?: ReleaseListPage
       highlightCurrent?: boolean
+      fromVersion?: string
+      defaultIncludePrerelease?: boolean
       locale?: 'en' | 'zh-CN'
       serverVersion?: string
     } = {},
@@ -144,10 +146,13 @@ describe('UpdateDialog', () => {
     const checkUpdate = vi.fn().mockResolvedValue(status)
     const applyUpdate = vi.fn().mockResolvedValue({ ...status, phase: 'downloading' as const })
     const ackUpdated = vi.fn().mockResolvedValue({ ...status, just_updated_from: null })
+    const defaultPrerelease =
+      options.defaultIncludePrerelease ?? isPrereleaseVersion(options.serverVersion ?? status.current_version)
     const listReleases = vi
       .fn()
       .mockImplementation(async (req: { page?: number; includePrerelease?: boolean } = {}) => {
-        if (req.includePrerelease) return prereleasePage
+        const wantsPrerelease = req.includePrerelease ?? defaultPrerelease
+        if (wantsPrerelease) return prereleasePage
         if (req.page === 2) return page2
         return page1
       })
@@ -161,7 +166,10 @@ describe('UpdateDialog', () => {
     } as unknown as RefApi)
 
     const wrapper = mount(UpdateDialog, {
-      props: { highlightCurrent: options.highlightCurrent ?? false },
+      props: {
+        highlightCurrent: options.highlightCurrent ?? false,
+        ...(options.fromVersion !== undefined ? { fromVersion: options.fromVersion } : {}),
+      },
       attachTo: document.body,
       global: { plugins: [pinia, createAppI18n([options.locale ?? 'en'])] },
     })
@@ -212,8 +220,8 @@ describe('UpdateDialog', () => {
     expect(catalogEl.scrollTop).toBe(120)
     expect(wrapper.getComponent(RichContent).props('keyPrefix')).toBe('release:v0.2.7')
 
-    // Toggling Include prereleases re-fetches page 1 and re-selects newest overall (not sticking to v0.2.7).
-    const prereleaseSwitch = wrapper.get('button[role="switch"][aria-label="Include prereleases"]')
+    // Toggling Show prereleases re-fetches page 1 and re-selects newest overall (not sticking to v0.2.7).
+    const prereleaseSwitch = wrapper.get('button[role="switch"][aria-label="Show prereleases"]')
     await prereleaseSwitch.trigger('click')
     await flushPromises()
     expect(listReleases).toHaveBeenLastCalledWith({ page: 1, perPage: 10, includePrerelease: true })
@@ -312,7 +320,7 @@ describe('UpdateDialog', () => {
     wrapper.unmount()
   })
 
-  it('defaults Include prereleases ON for prerelease builds with a single catalog fetch', async () => {
+  it('defaults Show prereleases ON for prerelease builds with a single server-resolved catalog fetch', async () => {
     const { wrapper, listReleases } = await mountDialog({
       serverVersion: '0.2.7-rc.7',
       status: makeStatus({ current_version: '0.2.7-rc.7', has_update: true, latest_tag: 'v0.2.7-rc.8' }),
@@ -330,14 +338,72 @@ describe('UpdateDialog', () => {
     })
 
     expect(listReleases).toHaveBeenCalledTimes(1)
-    expect(listReleases).toHaveBeenCalledWith({ page: 1, perPage: 10, includePrerelease: true })
-    const prereleaseSwitch = wrapper.get('button[role="switch"][aria-label="Include prereleases"]')
+    expect(listReleases).toHaveBeenCalledWith({ page: 1, perPage: 10 })
+    const prereleaseSwitch = wrapper.get('button[role="switch"][aria-label="Show prereleases"]')
     expect(prereleaseSwitch.attributes('aria-checked')).toBe('true')
     expect(wrapper.getComponent(RichContent).props('keyPrefix')).toBe('release:v0.2.7-rc.7')
     const items = wrapper.findAll('.release-item')
     expect(items[0]!.text()).toContain('Latest')
     expect(items[1]!.text()).toContain('Current')
     expect(items[2]!.text()).toContain('Stable')
+    wrapper.unmount()
+  })
+
+  it('honors server-resolved include_prerelease=true on stable builds and renders post-update pill', async () => {
+    const { wrapper, listReleases } = await mountDialog({
+      serverVersion: '0.2.7',
+      status: makeStatus({ current_version: '0.2.7', has_update: false }),
+      defaultIncludePrerelease: true,
+      fromVersion: '0.2.6',
+    })
+
+    expect(listReleases).toHaveBeenCalledWith({ page: 1, perPage: 10 })
+    const prereleaseSwitch = wrapper.get('button[role="switch"][aria-label="Show prereleases"]')
+    expect(prereleaseSwitch.attributes('aria-checked')).toBe('true')
+    expect(wrapper.get('.updated-pill').text()).toBe('Updated from 0.2.6 to 0.2.7')
+    wrapper.unmount()
+  })
+
+  it('auto-loads next catalog page on downward scroll near bottom and renders loading-more state', async () => {
+    let resolvePage2: ((page: ReleaseListPage) => void) | undefined
+    const { wrapper, listReleases } = await mountDialog()
+    listReleases.mockImplementationOnce(
+      () =>
+        new Promise<ReleaseListPage>((resolve) => {
+          resolvePage2 = resolve
+        }),
+    )
+
+    const catalogEl = wrapper.get('.catalog-list').element as HTMLElement
+    let scrollTop = 0
+    Object.defineProperty(catalogEl, 'clientHeight', { configurable: true, get: () => 200 })
+    Object.defineProperty(catalogEl, 'scrollHeight', { configurable: true, get: () => 500 })
+    Object.defineProperty(catalogEl, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTop,
+      set: (value: number) => {
+        scrollTop = value
+      },
+    })
+
+    // Scrolling down within 120px of bottom triggers loadMoreReleases automatically.
+    scrollTop = 210
+    await wrapper.get('.catalog-list').trigger('scroll')
+    await nextTick()
+    expect(listReleases).toHaveBeenCalledWith({ page: 2, perPage: 10, includePrerelease: false })
+    expect(wrapper.get('.catalog-more-state').text()).toBe('Loading…')
+    expect(wrapper.find('.load-more-btn').exists()).toBe(false)
+
+    resolvePage2!({
+      releases: [makeRelease({ tag: 'v0.2.5', name: 'Release v0.2.5' })],
+      page: 2,
+      next_page: null,
+      has_more: false,
+      include_prerelease: false,
+    })
+    await flushPromises()
+    expect(wrapper.findAll('.release-item')).toHaveLength(3)
+    expect(wrapper.find('.catalog-more-state').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -418,8 +484,9 @@ describe('UpdateDialog', () => {
     expect(wrapper.get('.catalog-inline-error').text()).toContain('GitHub rate limit')
     expect(wrapper.getComponent(RichContent).props('keyPrefix')).toBe('release:v0.2.7')
 
-    // Subsequent Load more succeeds and must preserve v0.2.7 instead of resetting to v0.2.6.
-    await wrapper.get('.load-more-btn').trigger('click')
+    // Inline error hides Load more fallback; retrying loads page 2 and preserves v0.2.7.
+    expect(wrapper.find('.load-more-btn').exists()).toBe(false)
+    await wrapper.get('.catalog-inline-error button').trigger('click')
     await flushPromises()
     expect(wrapper.findAll('.release-item')).toHaveLength(3)
     expect(wrapper.getComponent(RichContent).props('keyPrefix')).toBe('release:v0.2.7')

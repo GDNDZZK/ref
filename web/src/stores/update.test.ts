@@ -55,7 +55,7 @@ describe('useUpdateStore', () => {
     } as unknown as RefApi)
 
     await update.refreshStatus()
-    expect(dialogs.current).toEqual({ kind: 'update', highlightCurrent: true })
+    expect(dialogs.current).toEqual({ kind: 'update', highlightCurrent: true, fromVersion: '0.2.6' })
     expect(ackUpdated).toHaveBeenCalledTimes(1)
     expect(update.status?.just_updated_from).toBeNull()
 
@@ -124,6 +124,66 @@ describe('useUpdateStore', () => {
 
     await update.loadReleases(true)
     expect(update.releasesError).toContain('GitHub rate limit')
+  })
+
+  it('omits includePrerelease when useDefaultFilter is true and syncs server-resolved flag', async () => {
+    const connection = useConnectionStore()
+    const update = useUpdateStore()
+
+    const serverDefaultPage: ReleaseListPage = {
+      releases: [
+        {
+          tag: 'v0.2.8-rc.1',
+          name: 'v0.2.8-rc.1',
+          body: 'RC notes',
+          published_at: '2026-03-05T00:00:00Z',
+          html_url: 'https://example.com/v0.2.8-rc.1',
+          prerelease: true,
+          is_current: false,
+          has_matching_asset: true,
+        },
+      ],
+      page: 1,
+      next_page: 2,
+      has_more: true,
+      include_prerelease: true,
+    }
+    const page2: ReleaseListPage = {
+      releases: [],
+      page: 2,
+      next_page: null,
+      has_more: false,
+      include_prerelease: true,
+    }
+    const stablePage: ReleaseListPage = {
+      releases: [],
+      page: 1,
+      next_page: null,
+      has_more: false,
+      include_prerelease: false,
+    }
+
+    const listReleases = vi
+      .fn()
+      .mockResolvedValueOnce(serverDefaultPage)
+      .mockResolvedValueOnce(page2)
+      .mockResolvedValueOnce(stablePage)
+    vi.spyOn(connection, 'getApi').mockReturnValue({ listReleases } as unknown as RefApi)
+
+    connection.hello = { server_version: '0.2.7', protocol: 1, cwd: '/work' }
+    update.initIncludePrereleaseForCurrentVersion()
+    expect(update.includePrerelease).toBe(false)
+
+    await update.loadReleases(true, true)
+    expect(listReleases).toHaveBeenNthCalledWith(1, { page: 1, perPage: 10 })
+    expect(update.includePrerelease).toBe(true)
+
+    await update.loadMoreReleases()
+    expect(listReleases).toHaveBeenNthCalledWith(2, { page: 2, perPage: 10, includePrerelease: true })
+
+    await update.setIncludePrerelease(false)
+    expect(listReleases).toHaveBeenNthCalledWith(3, { page: 1, perPage: 10, includePrerelease: false })
+    expect(update.includePrerelease).toBe(false)
   })
 
   it('sets applyingOverlay and reloads after disconnect + reconnect', async () => {

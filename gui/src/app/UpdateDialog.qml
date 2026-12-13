@@ -31,11 +31,11 @@ FocusScope {
 	readonly property real downloadedBytes: Number(status.downloadedBytes ?? 0)
 	readonly property real totalBytes: status.totalBytes !== undefined && status.totalBytes !== null ? Number(status.totalBytes) : 0
 	readonly property real checkedAt: status.checkedAt !== undefined && status.checkedAt !== null ? Number(status.checkedAt) : 0
-	readonly property bool isWorkingPhase: phase === "checking"
-		|| phase === "downloading"
+	readonly property bool isTransferPhase: phase === "downloading"
 		|| phase === "verifying"
 		|| phase === "extracting"
 		|| phase === "applying"
+	readonly property bool isChecking: Workspace.updateChecking
 	readonly property real progressRatio: totalBytes > 0 ? Math.max(0, Math.min(1, downloadedBytes / totalBytes)) : -1
 
 	property bool entered: false
@@ -178,11 +178,14 @@ FocusScope {
 					prerelease: Boolean(item.prerelease)
 				})
 			}
-			if (wasEmpty && list.length > 0)
+			if (wasEmpty && list.length > 0) {
 				catalogList.positionViewAtBeginning()
+				catalogList.lastCatalogY = catalogList.contentY
+			}
 			return
 		}
 		catalogModel.clear()
+		catalogList.lastCatalogY = 0
 		for (let i = 0; i < list.length; ++i) {
 			const item = list[i]
 			catalogModel.append({
@@ -197,6 +200,7 @@ FocusScope {
 			catalogList.positionViewAtBeginning()
 		else
 			catalogList.contentY = 0
+		catalogList.lastCatalogY = catalogList.contentY
 	}
 
 	function syncSelectedRelease() {
@@ -300,13 +304,58 @@ FocusScope {
 				width: parent.width
 				height: Theme.dialogHeaderHeight
 
-				Text {
-					textFormat: Text.PlainText
+				Row {
+					id: titleRow
 					anchors { left: parent.left; leftMargin: Theme.dialogPadding; right: headerCloseButton.left; rightMargin: 12; verticalCenter: parent.verticalCenter }
-					text: qsTr("Updates & Release Notes")
-					color: Theme.text
-					font { pixelSize: Theme.fontSize + 1; bold: true }
-					elide: Text.ElideRight
+					spacing: 10
+
+					Text {
+						id: titleText
+						textFormat: Text.PlainText
+						anchors.verticalCenter: parent.verticalCenter
+						text: qsTr("Updates & Release Notes")
+						color: Theme.text
+						font { pixelSize: Theme.fontSize + 1; bold: true }
+						elide: Text.ElideRight
+						width: Math.min(implicitWidth, titleRow.width)
+					}
+
+					Rectangle {
+						id: updatedBanner
+						objectName: "updateJustUpdatedBanner"
+						visible: dialog.autoOpened && dialog.updatedFromVersion !== ""
+						anchors.verticalCenter: parent.verticalCenter
+						height: 22
+						radius: 11
+						color: Theme.diffAddedBackground
+						border.color: Theme.success
+						width: Math.min(updatedBannerText.implicitWidth + 35, Math.max(0, titleRow.width - titleText.width - titleRow.spacing))
+						clip: true
+
+						Row {
+							id: updatedBannerRow
+							anchors { left: parent.left; right: parent.right; leftMargin: 8; rightMargin: 8; verticalCenter: parent.verticalCenter }
+							spacing: 5
+
+							Icon {
+								anchors.verticalCenter: parent.verticalCenter
+								name: "check"
+								size: 14
+								color: Theme.successText
+							}
+
+							Text {
+								id: updatedBannerText
+								textFormat: Text.PlainText
+								anchors.verticalCenter: parent.verticalCenter
+								text: qsTr("Updated from %1 to %2").arg(dialog.updatedFromVersion).arg(dialog.currentVersionLabel)
+								color: Theme.successText
+								font { pixelSize: Theme.microFontSize; bold: true }
+								elide: Text.ElideRight
+								width: Math.min(implicitWidth, Math.max(0, updatedBanner.width - 35))
+							}
+						}
+					}
 				}
 
 				IconButton {
@@ -331,37 +380,6 @@ FocusScope {
 				topPadding: 10
 				bottomPadding: 12
 				spacing: 8
-
-				// Post-update celebratory banner when auto-opened after relaunch.
-				Rectangle {
-					id: updatedBanner
-					objectName: "updateJustUpdatedBanner"
-					visible: dialog.autoOpened && dialog.updatedFromVersion !== ""
-					width: parent.width - 2 * Theme.dialogPadding
-					height: visible ? updatedBannerText.implicitHeight + 16 : 0
-					radius: Theme.radiusSmall
-					color: Theme.diffAddedBackground
-					border.color: Theme.success
-
-					Icon {
-						id: updatedBannerIcon
-						x: 10
-						anchors.verticalCenter: parent.verticalCenter
-						name: "check"
-						size: 16
-						color: Theme.successText
-					}
-
-					Text {
-						id: updatedBannerText
-						textFormat: Text.PlainText
-						anchors { left: updatedBannerIcon.right; leftMargin: 8; right: parent.right; rightMargin: 10; verticalCenter: parent.verticalCenter }
-						text: qsTr("Updated from %1 to %2").arg(dialog.updatedFromVersion).arg(dialog.currentVersionLabel)
-						color: Theme.successText
-						font { pixelSize: Theme.secondaryFontSize; bold: true }
-						wrapMode: Text.Wrap
-					}
-				}
 
 				// Main status row: current version + subtitle on left, actions on right.
 				Item {
@@ -414,7 +432,9 @@ FocusScope {
 							textFormat: Text.PlainText
 							width: parent.width
 							text: {
-								if (dialog.isWorkingPhase)
+								if (dialog.isChecking)
+									return qsTr("Checking for updates…")
+								if (dialog.isTransferPhase)
 									return dialog.phaseLabel(dialog.phase)
 								if (Workspace.hasUpdate && dialog.latestVersion !== "")
 									return qsTr("Update available: %1").arg(dialog.latestVersion)
@@ -422,7 +442,7 @@ FocusScope {
 									return qsTr("You are up to date")
 								return qsTr("Check for updates to see the latest release")
 							}
-							color: Workspace.hasUpdate ? Theme.accentText : ((dialog.latestVersion !== "" || dialog.checkedAt > 0) && !dialog.isWorkingPhase ? Theme.successText : Theme.textMuted)
+							color: Workspace.hasUpdate ? Theme.accentText : ((dialog.latestVersion !== "" || dialog.checkedAt > 0) && !dialog.isChecking && !dialog.isTransferPhase ? Theme.successText : Theme.textMuted)
 							font.pixelSize: Theme.smallFontSize
 							wrapMode: Text.Wrap
 						}
@@ -445,7 +465,7 @@ FocusScope {
 						DialogButton {
 							objectName: "updateCheckButton"
 							small: true
-							text: dialog.phase === "checking" ? qsTr("Checking…") : qsTr("Check for updates")
+							text: dialog.isChecking ? qsTr("Checking…") : qsTr("Check for updates")
 							enabled: Workspace.connectionState === "connected" && !Workspace.updateBusy
 							onClicked: Workspace.checkForUpdatesWithPrerelease(true, Workspace.releasesIncludePrerelease)
 						}
@@ -462,7 +482,7 @@ FocusScope {
 							visible: Workspace.hasUpdate && Workspace.canApplyUpdate
 							small: true
 							kind: DialogButton.Primary
-							text: Workspace.updateBusy ? dialog.phaseLabel(dialog.phase) : qsTr("Update now")
+							text: dialog.isTransferPhase ? dialog.phaseLabel(dialog.phase) : qsTr("Update now")
 							enabled: Workspace.connectionState === "connected" && !Workspace.updateBusy
 							onClicked: Workspace.applyUpdate(dialog.latestTag)
 						}
@@ -473,7 +493,7 @@ FocusScope {
 				Column {
 					id: progressSection
 					objectName: "updateProgressSection"
-					visible: dialog.isWorkingPhase
+					visible: dialog.isTransferPhase
 					width: parent.width - 2 * Theme.dialogPadding
 					spacing: 6
 
@@ -629,7 +649,7 @@ FocusScope {
 				bottom: bottomChrome.top
 			}
 
-			// Left Column: Prerelease toggle + paginated version catalog + Load more footer.
+			// Left Column: Prerelease toggle + infinite-scroll version catalog.
 			Rectangle {
 				id: leftPane
 				anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
@@ -644,7 +664,7 @@ FocusScope {
 					Text {
 						textFormat: Text.PlainText
 						anchors { left: parent.left; leftMargin: 12; right: prereleaseSwitch.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
-						text: qsTr("Include prereleases")
+						text: qsTr("Show prereleases")
 						color: Theme.textMuted
 						font.pixelSize: Theme.smallFontSize
 						elide: Text.ElideRight
@@ -654,7 +674,7 @@ FocusScope {
 						id: prereleaseSwitch
 						objectName: "updatePrereleaseSwitch"
 						anchors { right: parent.right; rightMargin: 12; verticalCenter: parent.verticalCenter }
-						accessibleName: qsTr("Include prereleases")
+						accessibleName: qsTr("Show prereleases")
 						checked: Workspace.releasesIncludePrerelease
 						enabled: Workspace.connectionState === "connected" && !Workspace.releasesLoading
 						onToggled: val => {
@@ -725,7 +745,7 @@ FocusScope {
 						top: catalogToolbarDivider.bottom
 						left: parent.left
 						right: parent.right
-						bottom: catalogFooter.top
+						bottom: parent.bottom
 					}
 					visible: catalogModel.count > 0
 					model: catalogModel
@@ -734,7 +754,24 @@ FocusScope {
 					bottomMargin: 8
 					boundsBehavior: Flickable.StopAtBounds
 					clip: true
+					property real lastCatalogY: 0
 
+					function maybeAutoLoadMore() {
+						if (!Workspace.releasesHasMore || Workspace.releasesLoading || Workspace.releasesError !== "" || catalogModel.count === 0)
+							return
+						if (contentHeight <= height)
+							return
+						const distanceToBottom = (originY + contentHeight) - (contentY + height)
+						if (distanceToBottom <= 120)
+							Workspace.loadMoreReleases()
+					}
+
+					onContentYChanged: {
+						const scrollingDown = contentY > lastCatalogY
+						lastCatalogY = contentY
+						if (scrollingDown)
+							maybeAutoLoadMore()
+					}
 					ScrollBar.vertical: ThemedScrollBar { scrollActive: catalogSmoothScroller.active }
 					SmoothScroller {
 						id: catalogSmoothScroller
@@ -896,32 +933,20 @@ FocusScope {
 							}
 						}
 					}
-				}
-
-				// Footer: inline pagination error (if any) + "Load more" button when more pages exist.
-				Item {
-					id: catalogFooter
-					anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
-					readonly property bool hasInlineError: Workspace.releasesError !== "" && Workspace.releases.length > 0
-					readonly property bool shown: Workspace.releasesHasMore || hasInlineError
-					visible: shown
-					height: shown ? catalogFooterCol.implicitHeight : 0
-
-					Rectangle {
-						width: parent.width
-						height: 1
-						color: Theme.border
-					}
-
-					Column {
-						id: catalogFooterCol
-						width: parent.width
-						padding: 8
-						spacing: 6
+					footer: Item {
+						id: catalogFooter
+						readonly property bool hasInlineError: Workspace.releasesError !== "" && catalogModel.count > 0
+						readonly property bool showLoading: !hasInlineError && Workspace.releasesLoading && catalogModel.count > 0
+						readonly property bool showLoadMore: !hasInlineError && !Workspace.releasesLoading && Workspace.releasesHasMore && catalogModel.count > 0
+						width: catalogList.width
+						height: hasInlineError
+							? inlineErrCard.height + 16
+							: (showLoading ? loadingMoreText.implicitHeight + 16 : (showLoadMore ? loadMoreBtn.implicitHeight + 16 : 0))
 
 						Rectangle {
+							id: inlineErrCard
 							visible: catalogFooter.hasInlineError
-							width: parent.width - 16
+							anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
 							height: visible ? inlineErrCol.implicitHeight + 12 : 0
 							radius: Theme.radiusSmall
 							color: Theme.errorSurface
@@ -948,13 +973,23 @@ FocusScope {
 							}
 						}
 
+						Text {
+							id: loadingMoreText
+							textFormat: Text.PlainText
+							visible: catalogFooter.showLoading
+							anchors.centerIn: parent
+							text: qsTr("Loading…")
+							color: Theme.textMuted
+							font.pixelSize: Theme.microFontSize
+						}
+
 						DialogButton {
 							id: loadMoreBtn
 							objectName: "updateLoadMoreButton"
-							visible: Workspace.releasesHasMore
-							anchors.horizontalCenter: parent.horizontalCenter
+							visible: catalogFooter.showLoadMore
+							anchors.centerIn: parent
 							small: true
-							text: Workspace.releasesLoading ? qsTr("Loading…") : qsTr("Load more")
+							text: qsTr("Load more")
 							enabled: Workspace.connectionState === "connected" && !Workspace.releasesLoading
 							onClicked: Workspace.loadMoreReleases()
 						}

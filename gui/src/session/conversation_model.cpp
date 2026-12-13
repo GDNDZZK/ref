@@ -475,6 +475,8 @@ QVariant ConversationModel::data(const QModelIndex& index, int role) const
 		return static_cast<qulonglong>(block.seq);
 	case TightAfterRole:
 		return index.row() + 1 < m_rows.size() && m_rows.at(index.row() + 1).kind == Block::Kind::Meta;
+	case FollowedByReasoningRole:
+		return index.row() + 1 < m_rows.size() && m_rows.at(index.row() + 1).kind == Block::Kind::Reasoning;
 	default:
 		return {};
 	}
@@ -489,13 +491,13 @@ ConversationModel::ConversationModel(QObject* parent)
 		{
 			refreshToolSummary();
 		}
-		if(!roles.contains(TightAfterRole) && (roles.isEmpty() || roles.contains(KindRole)))
+		if(!roles.contains(TightAfterRole) && !roles.contains(FollowedByReasoningRole) && (roles.isEmpty() || roles.contains(KindRole)))
 		{
 			const int from = std::max(0, topLeft.row() - 1);
 			const int to = std::min(static_cast<int>(m_rows.size()) - 1, bottomRight.row() - 1);
 			if(from <= to)
 			{
-				emit dataChanged(index(from), index(to), {TightAfterRole});
+				emit dataChanged(index(from), index(to), {TightAfterRole, FollowedByReasoningRole});
 			}
 		}
 	});
@@ -503,14 +505,16 @@ ConversationModel::ConversationModel(QObject* parent)
 		refreshToolSummary();
 		if(first > 0 && first - 1 < rowCount())
 		{
-			emitRoleChanged(first - 1, TightAfterRole);
+			const QModelIndex changed = index(first - 1);
+			emit dataChanged(changed, changed, {TightAfterRole, FollowedByReasoningRole});
 		}
 	});
 	connect(this, &QAbstractItemModel::rowsRemoved, this, [this](const QModelIndex&, int first, int) {
 		refreshToolSummary();
 		if(first > 0 && first - 1 < rowCount())
 		{
-			emitRoleChanged(first - 1, TightAfterRole);
+			const QModelIndex changed = index(first - 1);
+			emit dataChanged(changed, changed, {TightAfterRole, FollowedByReasoningRole});
 		}
 	});
 	connect(this, &QAbstractItemModel::modelReset, this, &ConversationModel::refreshToolSummary);
@@ -601,6 +605,7 @@ QHash<int, QByteArray> ConversationModel::roleNames() const
 		{ShowAllRole, "showAll"},
 		{SeqRole, "seq"},
 		{TightAfterRole, "tightAfter"},
+		{FollowedByReasoningRole, "followedByReasoning"},
 	};
 }
 

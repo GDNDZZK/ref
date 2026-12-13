@@ -540,7 +540,6 @@
     "unmuteTooltip": "Notifications muted (click to enable)"
   },
   "meta": {
-    "you": "You",
     "undo": "Undo",
     "copy": "Copy",
     "interrupted": "interrupted",
@@ -886,6 +885,7 @@
   },
   "update": {
     "title": "Updates & Release Notes",
+    "justUpdated": "Updated from {from} to {to}",
     "currentVersion": "Current: v{version}",
     "statusUnknown": "Not checked yet",
     "statusUpToDate": "Up to date",
@@ -901,7 +901,7 @@
     "phaseVerifying": "Verifying checksum…",
     "phaseExtracting": "Extracting update…",
     "phaseApplying": "Applying update…",
-    "includePrerelease": "Include prereleases",
+    "includePrerelease": "Show prereleases",
     "catalogLabel": "Release versions",
     "loadingReleases": "Loading releases…",
     "emptyReleases": "No releases found",

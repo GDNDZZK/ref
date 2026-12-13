@@ -1317,6 +1317,8 @@ void TestConversationModel::exposesPeerMessageIdAndSessionToolRichBlocks()
 	QVERIFY(!model.index(spawnRow).data(ConversationModel::TightAfterRole).toBool());
 	QVERIFY(!model.index(sendRow).data(ConversationModel::TightAfterRole).toBool());
 	QVERIFY(model.index(bashRow).data(ConversationModel::TightAfterRole).toBool());
+	QVERIFY(!model.index(peerRow).data(ConversationModel::FollowedByReasoningRole).toBool());
+	QVERIFY(!model.index(spawnRow).data(ConversationModel::FollowedByReasoningRole).toBool());
 
 	QCOMPARE(model.index(peerRow).data(ConversationModel::PeerMessageIdRole).toString(), u"msg_src_1"_s);
 	QCOMPARE(model.index(spawnRow).data(ConversationModel::PeerMessageIdRole).toString(), QString());
@@ -1363,6 +1365,29 @@ void TestConversationModel::exposesPeerMessageIdAndSessionToolRichBlocks()
 	const QVariantList updatedSegs = model.index(streamToolRow).data(ConversationModel::RichBlocksRole).toList();
 	QCOMPARE(updatedSegs.size(), 1);
 	QCOMPARE(updatedSegs.at(0).toMap().value(u"content"_s).toString(), u"Updated **body**"_s);
+
+	// FollowedByReasoningRole tracks whether the immediately following row is a Reasoning block.
+	model.setMessage(user(u"u_peer_r"_s, u"check"_s, {.kind = Kind::Peer, .fromId = u"ses_a"_s, .fromName = u"alpha"_s}));
+	const int peerBeforeReasoningRow = model.rowCount() - 1;
+	QVERIFY(!model.index(peerBeforeReasoningRow).data(ConversationModel::FollowedByReasoningRole).toBool());
+	QSignalSpy reasoningFollowSpy(&model, &QAbstractItemModel::dataChanged);
+	model.setMessage(assistant(u"a3"_s, {reasoning(u"Thinking..."_s), text(u"Done."_s)}));
+	QVERIFY(model.index(peerBeforeReasoningRow).data(ConversationModel::FollowedByReasoningRole).toBool());
+	bool sawFollowedByReasoningChange = false;
+	for(const QList<QVariant>& call : reasoningFollowSpy)
+	{
+		const QList<int> roles = call.at(2).value<QList<int>>();
+		if(call.at(0).toModelIndex().row() <= peerBeforeReasoningRow
+		   && call.at(1).toModelIndex().row() >= peerBeforeReasoningRow
+		   && (roles.isEmpty() || roles.contains(ConversationModel::FollowedByReasoningRole)))
+		{
+			sawFollowedByReasoningChange = true;
+			break;
+		}
+	}
+	QVERIFY(sawFollowedByReasoningChange);
+	model.removeMessage(u"a3"_s);
+	QVERIFY(!model.index(peerBeforeReasoningRow).data(ConversationModel::FollowedByReasoningRole).toBool());
 }
 
 void TestConversationModel::looksUpSeqOfMessageAndToolMatches()

@@ -27,7 +27,6 @@ const now = useNow()
 
 const lit = computed(() => hoveredMessageId.value === props.block.messageId)
 const assistant = computed(() => props.block.role === 'assistant')
-const isHuman = computed(() => !assistant.value && props.block.source === 'human')
 const agentName = computed(() => props.block.agent ?? '')
 const color = computed(() =>
   props.block.failed
@@ -83,12 +82,7 @@ function undo(): void {
       <span v-if="block.interrupted" class="fact interrupted">{{ t('meta.interrupted') }}</span>
     </div>
     <div v-else class="facts">
-      <span v-if="isHuman" class="fact human">
-        <span class="human-ring" aria-hidden="true" />
-        <span class="human-name">{{ t('meta.you') }}</span>
-      </span>
       <span class="fact" :title="fullDate">
-        <span v-if="isHuman" class="sep">·</span>
         <span>{{ formatClock(block.time) }}</span>
       </span>
     </div>
@@ -151,26 +145,6 @@ function undo(): void {
 
 .agent-name {
   text-transform: capitalize;
-}
-
-.human {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--text);
-}
-
-.human-ring {
-  width: var(--status-dot-size);
-  height: var(--status-dot-size);
-  border-radius: 50%;
-  border: 1.5px solid currentColor;
-  box-sizing: border-box;
-  flex: none;
-}
-
-.human-name {
-  font-weight: 600;
 }
 
 .variant,

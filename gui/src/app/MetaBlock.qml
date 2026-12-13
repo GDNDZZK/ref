@@ -48,34 +48,13 @@ Block {
 		Behavior on opacity { NumberAnimation { duration: Motion.quick; easing.type: Motion.ease } }
 
 		HoverHandler { id: hover }
-		// User message facts, left: "○ You  HH:MM:SS" for human prompts, "HH:MM:SS" for shell/reminder.
+		// User message facts, left: timestamp only.
 		Row {
 			visible: block.fromUser
 			anchors.left: parent.left
 			height: block.rowHeight
 			spacing: block.itemSpacing
 
-			Item {
-				visible: block.human
-				width: 8
-				height: block.rowHeight
-
-				Rectangle {
-					anchors.centerIn: parent
-					width: Theme.statusDotSize
-					height: Theme.statusDotSize
-					radius: width / 2
-					color: "transparent"
-					border.width: 1.5
-					border.color: Theme.text
-				}
-			}
-			MetaText {
-				visible: block.human
-				text: qsTr("You")
-				color: Theme.text
-				font.bold: true
-			}
 			MetaText {
 				text: Format.clock(block.time)
 				PlainToolTip { text: new Date(block.time).toLocaleString(); visible: userTimeHover.hovered }

@@ -879,7 +879,7 @@ ModalDialog {
 						const current = String(status.currentVersion ?? "") !== "" ? String(status.currentVersion) : (Workspace.backendVersion !== "" ? Workspace.backendVersion : Qt.application.version)
 						if (Workspace.hasUpdate && latest !== "")
 							return qsTr("Update available: %1").arg(latest)
-						if (Workspace.updateBusy)
+						if (Workspace.updateChecking)
 							return qsTr("Checking for updates…")
 						if (latest !== "" && current !== "")
 							return qsTr("Up to date (%1)").arg(current)
@@ -899,7 +899,7 @@ ModalDialog {
 				DialogButton {
 					objectName: "settingsCheckUpdateButton"
 					small: true
-					text: qsTr("Check")
+					text: Workspace.updateChecking ? qsTr("Checking…") : qsTr("Check")
 					enabled: Workspace.connectionState === "connected" && !Workspace.updateBusy
 					onClicked: Workspace.checkForUpdates(true)
 				}

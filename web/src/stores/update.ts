@@ -99,7 +99,7 @@ export const useUpdateStore = defineStore('update', () => {
     const from = next.just_updated_from
     if (!from || ackedFromVersion === from) return
     ackedFromVersion = from
-    dialogs.open({ kind: 'update', highlightCurrent: true })
+    dialogs.open({ kind: 'update', highlightCurrent: true, fromVersion: from })
     const api = tryGetApi()
     if (!api) return
     try {
@@ -161,13 +161,14 @@ export const useUpdateStore = defineStore('update', () => {
     }
   }
 
-  async function loadReleases(reset = true): Promise<void> {
+  async function loadReleases(reset = true, useDefaultFilter = false): Promise<void> {
     if (!reset && (!hasMore.value || loadingReleases.value)) return
     const api = tryGetApi()
     if (!api) return
 
     const serial = ++releasesSerial
     const targetPage = reset ? 1 : (nextPage.value ?? page.value + 1)
+    const omitFilter = reset && useDefaultFilter
     loadingReleases.value = true
     releasesError.value = null
 
@@ -175,7 +176,7 @@ export const useUpdateStore = defineStore('update', () => {
       const result = await api.listReleases({
         page: targetPage,
         perPage: DEFAULT_RELEASES_PER_PAGE,
-        includePrerelease: includePrerelease.value,
+        ...(omitFilter ? {} : { includePrerelease: includePrerelease.value }),
       })
       if (serial !== releasesSerial) return
 
@@ -192,6 +193,7 @@ export const useUpdateStore = defineStore('update', () => {
       page.value = result.page
       nextPage.value = result.next_page
       hasMore.value = result.has_more
+      includePrerelease.value = result.include_prerelease
     } catch (error) {
       if (serial !== releasesSerial) return
       releasesError.value = describeError(error)

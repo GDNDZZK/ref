@@ -97,7 +97,11 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
           <ConfigDialog v-else-if="shown.kind === 'config'" :section="shown.section" />
           <BackendDialog v-else-if="shown.kind === 'backend'" />
           <StashDialog v-else-if="shown.kind === 'stash'" />
-          <UpdateDialog v-else-if="shown.kind === 'update'" :highlight-current="shown.highlightCurrent" />
+          <UpdateDialog
+            v-else-if="shown.kind === 'update'"
+            :highlight-current="shown.highlightCurrent"
+            :from-version="shown.fromVersion"
+          />
         </div>
       </Transition>
     </div>

@@ -321,24 +321,22 @@ async fn read_loop(
             }
             continue;
         }
-        let res = crate::api::handle(hub, conn, frame.req).await;
-        if let Some(id) = frame.id {
-            conn.send(match res {
-                Ok(result) => ServerFrame::Response {
-                    id,
-                    ok: true,
-                    result,
-                    error: None,
-                    code: None,
-                },
-                Err(e) => err_frame(id, e),
+        if is_async_update_request(&frame.req) {
+            let hub = hub.clone();
+            let conn = conn.clone();
+            let id = frame.id;
+            let req = frame.req;
+            tokio::spawn(async move {
+                let res = tokio::select! {
+                    r = crate::api::handle(&hub, &conn, req) => r,
+                    _ = hub.shutdown.cancelled() => return,
+                };
+                send_rpc_result(&conn, id, res);
             });
-        } else if let Err(e) = res {
-            conn.send(ServerFrame::Toast {
-                level: ref_proto::ToastLevel::Error,
-                text: e.message,
-            });
+            continue;
         }
+        let res = crate::api::handle(hub, conn, frame.req).await;
+        send_rpc_result(conn, frame.id, res);
     }
 }
 
@@ -473,6 +471,33 @@ fn finish(hub: &Arc<Hub>, conn: &Arc<Conn>) {
     hub.remove_conn(conn.id);
 }
 
+fn is_async_update_request(req: &Request) -> bool {
+    matches!(
+        req,
+        Request::CheckUpdate { .. } | Request::ListReleases { .. } | Request::ApplyUpdate { .. }
+    )
+}
+
+fn send_rpc_result(conn: &Conn, id: Option<u64>, res: Result<Value, crate::api::ApiError>) {
+    if let Some(id) = id {
+        conn.send(match res {
+            Ok(result) => ServerFrame::Response {
+                id,
+                ok: true,
+                result,
+                error: None,
+                code: None,
+            },
+            Err(e) => err_frame(id, e),
+        });
+    } else if let Err(e) = res {
+        conn.send(ServerFrame::Toast {
+            level: ref_proto::ToastLevel::Error,
+            text: e.message,
+        });
+    }
+}
+
 fn err_frame(id: u64, e: crate::api::ApiError) -> ServerFrame {
     ServerFrame::Response {
         id,
@@ -500,5 +525,187 @@ mod tests {
         assert!(b.ip_allowed("10.0.0.1".parse().unwrap()));
         assert_eq!(query_token("/?a=1&token=abc").as_deref(), Some("abc"));
         assert_eq!(query_token("/"), None);
+    }
+
+    #[tokio::test]
+    async fn slow_update_rpc_does_not_head_of_line_block_other_requests() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_util::sync::CancellationToken;
+
+        type ClientWs = tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >;
+
+        async fn send_frame(ws: &mut ClientWs, id: u64, req: Request) {
+            let text = serde_json::to_string(&ClientFrame { id: Some(id), req }).unwrap();
+            ws.send(WsMsg::text(text)).await.unwrap();
+        }
+
+        async fn next_response(
+            ws: &mut ClientWs,
+            timeout: Duration,
+        ) -> (u64, bool, Value, Option<String>) {
+            let fut = async {
+                while let Some(msg) = ws.next().await {
+                    let Ok(WsMsg::Text(text)) = msg else {
+                        continue;
+                    };
+                    if let ServerFrame::Response {
+                        id,
+                        ok,
+                        result,
+                        error,
+                        ..
+                    } = serde_json::from_str(&text).unwrap()
+                    {
+                        return (id, ok, result, error);
+                    }
+                }
+                panic!("websocket closed before response");
+            };
+            tokio::time::timeout(timeout, fut)
+                .await
+                .expect("timed out waiting for response")
+        }
+
+        assert!(is_async_update_request(&Request::CheckUpdate {
+            force: None,
+            include_prerelease: None,
+        }));
+        assert!(is_async_update_request(&Request::ListReleases {
+            page: None,
+            per_page: None,
+            include_prerelease: None,
+        }));
+        assert!(is_async_update_request(&Request::ApplyUpdate {
+            tag: None,
+            include_prerelease: None,
+        }));
+        assert!(!is_async_update_request(&Request::GetUpdateStatus));
+        assert!(!is_async_update_request(&Request::ListSessions));
+
+        let gh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gh_addr = gh_listener.local_addr().unwrap();
+        let http_reached = CancellationToken::new();
+        let http_release = CancellationToken::new();
+        let http_stop = CancellationToken::new();
+        let gh_server = tokio::spawn({
+            let http_reached = http_reached.clone();
+            let http_release = http_release.clone();
+            let http_stop = http_stop.clone();
+            async move {
+                loop {
+                    let accepted = tokio::select! {
+                        r = gh_listener.accept() => r,
+                        _ = http_stop.cancelled() => break,
+                    };
+                    let Ok((mut stream, _)) = accepted else {
+                        break;
+                    };
+                    let http_reached = http_reached.clone();
+                    let http_release = http_release.clone();
+                    let http_stop = http_stop.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        http_reached.cancel();
+                        tokio::select! {
+                            _ = http_release.cancelled() => {}
+                            _ = http_stop.cancelled() => return,
+                        }
+                        let body = "[]";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            }
+        });
+
+        let dir =
+            std::env::temp_dir().join(format!("ref-ws-update-hol-{}", crate::util::random_hex(8)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg = ref_config::Config {
+            proxy: ref_config::ProxyConfig::Direct,
+            ..Default::default()
+        };
+        let mut opts = crate::HubOptions::new(dir.join("data"));
+        opts.home = None;
+        opts.state_dir = Some(dir.join("state"));
+        opts.config_loader = Arc::new(move |_| cfg.clone());
+
+        let (auth, _) = resolve_hosts(&["127.0.0.1".into()], String::new());
+        let running = crate::start(opts, "127.0.0.1", 0, auth).await.unwrap();
+        running.hub.update.set_api_base(format!("http://{gh_addr}"));
+
+        let ws_url = format!("ws://127.0.0.1:{}/", running.addr.port());
+        let (mut ws, _) = tokio_tungstenite::connect_async(ws_url).await.unwrap();
+
+        send_frame(
+            &mut ws,
+            1,
+            Request::Hello {
+                client: "test".into(),
+                version: ref_proto::PROTOCOL_VERSION,
+                cwd: dir.to_string_lossy().into(),
+                token: None,
+                notify: Vec::new(),
+                client_pid: None,
+                relaunch_args: None,
+                client_cwd: None,
+            },
+        )
+        .await;
+        let (id, ok, _, err) = next_response(&mut ws, Duration::from_secs(5)).await;
+        assert_eq!(id, 1);
+        assert!(ok, "{err:?}");
+
+        // Park a slow ListReleases request on the mock GitHub HTTP handler.
+        send_frame(
+            &mut ws,
+            2,
+            Request::ListReleases {
+                page: Some(1),
+                per_page: Some(10),
+                include_prerelease: Some(true),
+            },
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), http_reached.cancelled())
+            .await
+            .expect("mock GitHub server did not receive ListReleases");
+
+        // While ListReleases is still blocked, GetUpdateStatus on the same WS must return first.
+        send_frame(&mut ws, 3, Request::GetUpdateStatus).await;
+        let (id, ok, res, err) = next_response(&mut ws, Duration::from_secs(2)).await;
+        assert_eq!(id, 3, "GetUpdateStatus was head-of-line blocked");
+        assert!(ok, "{err:?}");
+        assert_eq!(res["status"]["current_version"], ref_proto::APP_VERSION);
+        assert!(!http_release.is_cancelled());
+
+        // Unblock the mock GitHub server and verify the original ListReleases completes.
+        http_release.cancel();
+        let (id, ok, res, err) = next_response(&mut ws, Duration::from_secs(5)).await;
+        assert_eq!(id, 2);
+        assert!(ok, "{err:?}");
+        assert_eq!(res["include_prerelease"], json!(true));
+        assert_eq!(res["releases"], json!([]));
+
+        let _ = ws.close(None).await;
+        running.hub.shutdown.cancel();
+        let _ = running.task.await;
+        http_stop.cancel();
+        let _ = gh_server.await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -43,14 +43,14 @@ const MAX_STASH_COUNT = 9
 
 const props = defineProps<{
   name: AnimatedIconName
-  size?: 16 | 20
+  size?: 14 | 16 | 20
   count?: number
   active?: boolean
 }>()
 
 const retryTurns = ref(0)
 
-const resolvedSize = computed<16 | 20>(() => {
+const resolvedSize = computed<14 | 16 | 20>(() => {
   if (props.size) return props.size
   return NATIVE_16_ICONS.has(props.name) ? 16 : 20
 })
@@ -564,11 +564,15 @@ function onClick(): void {
   line-height: 0;
 }
 
+.size-14 {
+  width: 14px;
+  height: 14px;
+}
+
 .size-16 {
   width: 16px;
   height: 16px;
 }
-
 .size-20 {
   width: 20px;
   height: 20px;

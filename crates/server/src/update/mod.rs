@@ -226,13 +226,14 @@ impl UpdateManager {
         if self.is_mock || cfg.update.check != UpdateCheckMode::Startup {
             return;
         }
+        let include_pre = default_include_prerelease(ref_proto::APP_VERSION, cfg.update.prerelease);
         let base = self.api_base();
         let res = github::check_latest_release(
             &base,
             &cfg.proxy,
             self.state_dir.as_deref(),
             false,
-            cfg.update.prerelease,
+            include_pre,
             ref_proto::now_ms(),
         )
         .await;
@@ -353,7 +354,7 @@ impl UpdateManager {
         is_local: bool,
     ) -> Result<UpdateStatusInfo, ApiError> {
         let cfg = crate::ops::load_config(hub, cwd).await?;
-        let include_pre = include_prerelease.unwrap_or(cfg.update.prerelease);
+        let include_pre = resolve_include_prerelease(include_prerelease, cfg.update.prerelease);
 
         let busy = {
             let mut st = lock(&self.state);
@@ -368,6 +369,24 @@ impl UpdateManager {
         if busy {
             return Ok(self.status_for(is_local));
         }
+        struct CheckingGuard<'a> {
+            state: &'a Mutex<UpdateState>,
+            armed: bool,
+        }
+        impl Drop for CheckingGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut st = lock(self.state);
+                    if st.phase == UpdatePhase::Checking {
+                        st.phase = UpdatePhase::Idle;
+                    }
+                }
+            }
+        }
+        let mut guard = CheckingGuard {
+            state: &self.state,
+            armed: true,
+        };
         hub.broadcast_update_status(&self.status_for(true));
 
         let base = self.api_base();
@@ -392,6 +411,7 @@ impl UpdateManager {
                         st.error = None;
                         self.clear_cached_writable();
                     }
+                    guard.armed = false;
                     (
                         self.build_status(&st, true),
                         self.build_status(&st, is_local),
@@ -408,6 +428,7 @@ impl UpdateManager {
                         st.phase = UpdatePhase::Error;
                         st.error = Some(msg);
                     }
+                    guard.armed = false;
                     (
                         self.build_status(&st, true),
                         self.build_status(&st, is_local),
@@ -429,7 +450,7 @@ impl UpdateManager {
         include_prerelease: Option<bool>,
     ) -> Result<ReleaseListPage, ApiError> {
         let cfg = crate::ops::load_config(hub, cwd).await?;
-        let include_pre = include_prerelease.unwrap_or(cfg.update.prerelease);
+        let include_pre = resolve_include_prerelease(include_prerelease, cfg.update.prerelease);
         let base = self.api_base();
         let kind = self.layout.as_ref().map(|l| l.kind);
         github::list_releases(
@@ -471,7 +492,7 @@ impl UpdateManager {
         {
             current
         } else {
-            let include_pre = include_prerelease.unwrap_or(cfg.update.prerelease);
+            let include_pre = resolve_include_prerelease(include_prerelease, cfg.update.prerelease);
             let (latest, _) = github::check_latest_release(
                 &base,
                 &cfg.proxy,
@@ -532,7 +553,7 @@ impl UpdateManager {
         }
 
         let cfg = crate::ops::load_config(hub, cwd).await?;
-        let include_pre = include_prerelease.unwrap_or(cfg.update.prerelease);
+        let include_pre = resolve_include_prerelease(include_prerelease, cfg.update.prerelease);
         let base = self.api_base();
 
         let explicit_tag = tag.as_deref().is_some_and(|t| !t.trim().is_empty());
@@ -799,6 +820,11 @@ pub(crate) fn default_include_prerelease(current_version: &str, cfg_prerelease: 
     semver::SemVer::parse(current_version).is_some_and(|v| v.is_prerelease()) || cfg_prerelease
 }
 
+fn resolve_include_prerelease(override_flag: Option<bool>, cfg_prerelease: bool) -> bool {
+    override_flag
+        .unwrap_or_else(|| default_include_prerelease(ref_proto::APP_VERSION, cfg_prerelease))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -814,5 +840,153 @@ mod tests {
         assert!(default_include_prerelease("0.2.7", true));
         assert!(!default_include_prerelease("not-semver", false));
         assert!(default_include_prerelease("not-semver", true));
+    }
+
+    #[tokio::test]
+    async fn list_releases_none_honors_config_prerelease_default() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_util::sync::CancellationToken;
+
+        let releases_json = serde_json::to_string(&vec![
+            github::GithubRelease {
+                tag_name: "v99.2.7-rc.8".into(),
+                name: Some("v99.2.7-rc.8".into()),
+                body: Some("RC notes".into()),
+                published_at: Some("2026-04-01T00:00:00Z".into()),
+                html_url: "https://github.com/GDNDZZK/ref/releases/tag/v99.2.7-rc.8".into(),
+                draft: false,
+                prerelease: true,
+                assets: Vec::new(),
+            },
+            github::GithubRelease {
+                tag_name: "v99.2.6".into(),
+                name: Some("v99.2.6".into()),
+                body: Some("Stable notes".into()),
+                published_at: Some("2026-03-01T00:00:00Z".into()),
+                html_url: "https://github.com/GDNDZZK/ref/releases/tag/v99.2.6".into(),
+                draft: false,
+                prerelease: false,
+                assets: Vec::new(),
+            },
+        ])
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let server_stop = stop.clone();
+        let body = Arc::new(releases_json);
+        let server = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    r = listener.accept() => r,
+                    _ = server_stop.cancelled() => break,
+                };
+                let Ok((mut stream, _)) = accepted else {
+                    break;
+                };
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "ref-update-list-prerelease-{}",
+            crate::util::random_hex(8)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().to_string();
+        let make_hub = |prerelease: bool| {
+            let cfg = Config {
+                proxy: ref_config::ProxyConfig::Direct,
+                update: ref_config::UpdateConfig {
+                    prerelease,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut opts = crate::HubOptions::new(dir.join(format!("data-{prerelease}")));
+            opts.home = None;
+            opts.state_dir = Some(dir.join(format!("state-{prerelease}")));
+            opts.config_loader = Arc::new(move |_| cfg.clone());
+            let hub = Hub::new(opts);
+            hub.update.set_api_base(format!("http://{addr}"));
+            hub
+        };
+
+        let hub_pre = make_hub(true);
+        let page_pre = hub_pre
+            .update
+            .list_releases(&hub_pre, &cwd, Some(1), Some(10), None)
+            .await
+            .unwrap();
+        assert!(page_pre.include_prerelease);
+        let tags_pre: Vec<&str> = page_pre.releases.iter().map(|r| r.tag.as_str()).collect();
+        assert_eq!(tags_pre, vec!["v99.2.7-rc.8", "v99.2.6"]);
+
+        // Explicit `Some(false)` overrides `cfg.update.prerelease = true`.
+        let page_override_false = hub_pre
+            .update
+            .list_releases(&hub_pre, &cwd, Some(1), Some(10), Some(false))
+            .await
+            .unwrap();
+        assert!(!page_override_false.include_prerelease);
+        let tags_override_false: Vec<&str> = page_override_false
+            .releases
+            .iter()
+            .map(|r| r.tag.as_str())
+            .collect();
+        assert_eq!(tags_override_false, vec!["v99.2.6"]);
+
+        let hub_stable = make_hub(false);
+        let expected_default = default_include_prerelease(ref_proto::APP_VERSION, false);
+        let page_stable = hub_stable
+            .update
+            .list_releases(&hub_stable, &cwd, Some(1), Some(10), None)
+            .await
+            .unwrap();
+        assert_eq!(page_stable.include_prerelease, expected_default);
+        if !expected_default {
+            let tags_stable: Vec<&str> = page_stable
+                .releases
+                .iter()
+                .map(|r| r.tag.as_str())
+                .collect();
+            assert_eq!(tags_stable, vec!["v99.2.6"]);
+        }
+
+        // Explicit `Some(true)` overrides `cfg.update.prerelease = false`.
+        let page_override_true = hub_stable
+            .update
+            .list_releases(&hub_stable, &cwd, Some(1), Some(10), Some(true))
+            .await
+            .unwrap();
+        assert!(page_override_true.include_prerelease);
+        let tags_override_true: Vec<&str> = page_override_true
+            .releases
+            .iter()
+            .map(|r| r.tag.as_str())
+            .collect();
+        assert_eq!(tags_override_true, vec!["v99.2.7-rc.8", "v99.2.6"]);
+
+        stop.cancel();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

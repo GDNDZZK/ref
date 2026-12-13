@@ -307,13 +307,14 @@ describe('BlockView session-message spacing', () => {
     }
   }
 
-  it('applies session-message class on BlockFrame for peer, spawn, and compaction blocks only', () => {
+  it('applies session-message on peer/spawn and compaction on compaction blocks only', () => {
     for (const source of ['peer', 'spawn'] as const) {
       const wrapper = mount(BlockView, {
         props: { block: makeUserBlock(source), fresh: false, leaving: false },
         global: { stubs: { UserBlock: true } },
       })
       expect(wrapper.classes()).toContain('session-message')
+      expect(wrapper.classes()).not.toContain('compaction')
       wrapper.unmount()
     }
 
@@ -321,7 +322,8 @@ describe('BlockView session-message spacing', () => {
       props: { block: makeCompactionBlock(), fresh: false, leaving: false },
       global: { stubs: { CompactionBlock: true } },
     })
-    expect(compactionWrapper.classes()).toContain('session-message')
+    expect(compactionWrapper.classes()).toContain('compaction')
+    expect(compactionWrapper.classes()).not.toContain('session-message')
     compactionWrapper.unmount()
 
     for (const source of ['human', 'reminder', 'shell'] as const) {
@@ -330,6 +332,7 @@ describe('BlockView session-message spacing', () => {
         global: { stubs: { UserBlock: true } },
       })
       expect(wrapper.classes()).not.toContain('session-message')
+      expect(wrapper.classes()).not.toContain('compaction')
       wrapper.unmount()
     }
   })

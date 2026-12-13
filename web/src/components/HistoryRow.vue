@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // A session from history in the sidebar (HistoryRow.qml): title, directory and when it was last used.
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { SessionInfo } from '../proto/generated'
 import { relativeTimeText } from '../shell/relativeTimeText.ts'
@@ -17,8 +17,96 @@ const emit = defineEmits<{
   pin: [pinned: boolean]
 }>()
 
+const UNPIN_ANIM_MS = 340
+const UNPIN_SAFETY_MS = 3000
 const { t, locale } = useI18n()
 const pinned = computed(() => props.info.pinned_at != null)
+const unpinPending = ref(false)
+const unpinHold = ref(false)
+let unpinTimer: ReturnType<typeof setTimeout> | undefined
+let unpinSafetyTimer: ReturnType<typeof setTimeout> | undefined
+let unpinHoldTimer: ReturnType<typeof setTimeout> | undefined
+
+const effectivePinned = computed(() => pinned.value && !unpinPending.value)
+const unpinning = computed(() => unpinPending.value || unpinHold.value)
+
+function clearUnpinTimer(): void {
+  if (unpinTimer === undefined) return
+  clearTimeout(unpinTimer)
+  unpinTimer = undefined
+}
+
+function clearUnpinSafetyTimer(): void {
+  if (unpinSafetyTimer === undefined) return
+  clearTimeout(unpinSafetyTimer)
+  unpinSafetyTimer = undefined
+}
+
+function clearUnpinHoldTimer(): void {
+  if (unpinHoldTimer === undefined) return
+  clearTimeout(unpinHoldTimer)
+  unpinHoldTimer = undefined
+}
+
+function resetUnpinState(): void {
+  clearUnpinTimer()
+  clearUnpinSafetyTimer()
+  clearUnpinHoldTimer()
+  unpinPending.value = false
+  unpinHold.value = false
+}
+
+function onPinClick(): void {
+  if (unpinPending.value) return
+  if (pinned.value) {
+    clearUnpinHoldTimer()
+    unpinHold.value = false
+    unpinPending.value = true
+    clearUnpinTimer()
+    clearUnpinSafetyTimer()
+    unpinTimer = setTimeout(() => {
+      unpinTimer = undefined
+      if (!unpinPending.value) return
+      clearUnpinSafetyTimer()
+      unpinSafetyTimer = setTimeout(() => {
+        unpinSafetyTimer = undefined
+        unpinPending.value = false
+      }, UNPIN_SAFETY_MS)
+      emit('pin', false)
+    }, UNPIN_ANIM_MS)
+    return
+  }
+  emit('pin', true)
+}
+
+watch([() => props.info.id, pinned] as const, ([nextId, isPinned], [prevId, wasPinned]) => {
+  if (nextId !== prevId) {
+    resetUnpinState()
+    return
+  }
+  if (isPinned) {
+    resetUnpinState()
+    return
+  }
+  if (unpinPending.value) {
+    clearUnpinTimer()
+    clearUnpinSafetyTimer()
+    unpinPending.value = false
+    return
+  }
+  if (wasPinned) {
+    unpinHold.value = true
+    clearUnpinHoldTimer()
+    unpinHoldTimer = setTimeout(() => {
+      unpinHoldTimer = undefined
+      unpinHold.value = false
+    }, UNPIN_ANIM_MS)
+  }
+})
+
+onBeforeUnmount(() => {
+  resetUnpinState()
+})
 
 const title = computed(() => sessionLabel(props.info))
 
@@ -52,7 +140,7 @@ function openMenu(event: MouseEvent): void {
 <template>
   <div
     class="history-row"
-    :class="{ pinned }"
+    :class="{ pinned: effectivePinned }"
     role="button"
     tabindex="0"
     @click="emit('open')"
@@ -66,12 +154,12 @@ function openMenu(event: MouseEvent): void {
     <button
       type="button"
       class="pin"
-      :class="{ pinned }"
-      :title="pinned ? t('sidebar.unpin') : t('sidebar.pin')"
-      :aria-label="pinned ? t('sidebar.unpin') : t('sidebar.pin')"
-      @click.stop="emit('pin', !pinned)"
+      :class="{ pinned: effectivePinned, unpinning }"
+      :title="effectivePinned ? t('sidebar.unpin') : t('sidebar.pin')"
+      :aria-label="effectivePinned ? t('sidebar.unpin') : t('sidebar.pin')"
+      @click.stop="onPinClick"
     >
-      <AnimatedIcon name="pin" :size="16" :active="pinned" />
+      <AnimatedIcon name="pin" :size="16" :active="effectivePinned" />
     </button>
     <ContextMenu
       v-if="menuMounted"
@@ -150,11 +238,15 @@ function openMenu(event: MouseEvent): void {
   color: var(--text);
 }
 
-.pin.pinned {
+.pin.pinned,
+.pin.unpinning {
   position: static;
-  color: var(--accent-text);
   opacity: 1;
   pointer-events: auto;
+}
+
+.pin.pinned {
+  color: var(--accent-text);
 }
 
 .pin.pinned:hover {

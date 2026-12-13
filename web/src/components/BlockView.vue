@@ -118,10 +118,8 @@ watch(
     :stale="block.stale"
     :meta="block.kind === 'meta'"
     :reasoning="block.kind === 'reasoning'"
-    :session-message="
-      block.kind === 'compaction' ||
-      (block.kind === 'user' && (block.source === 'peer' || block.source === 'spawn'))
-    "
+    :session-message="block.kind === 'user' && (block.source === 'peer' || block.source === 'spawn')"
+    :compaction="block.kind === 'compaction'"
   >
     <UserBlock v-if="block.kind === 'user'" :block="block" :fresh="fresh" />
     <ReasoningBlock v-else-if="block.kind === 'reasoning'" :block="block" />

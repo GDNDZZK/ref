@@ -20,6 +20,7 @@ const props = defineProps<{
   meta: boolean
   reasoning: boolean
   sessionMessage?: boolean
+  compaction?: boolean
 }>()
 
 const frame = useTemplateRef<HTMLElement>('frame')
@@ -75,7 +76,11 @@ function enter(element: HTMLElement): void {
 </script>
 
 <template>
-  <div ref="frame" class="frame" :class="{ stale, meta, reasoning, 'session-message': sessionMessage }">
+  <div
+    ref="frame"
+    class="frame"
+    :class="{ stale, meta, reasoning, 'session-message': sessionMessage, compaction }"
+  >
     <div ref="column" class="column"><slot /></div>
   </div>
 </template>
@@ -95,9 +100,14 @@ function enter(element: HTMLElement): void {
   margin-bottom: var(--reasoning-gap);
 }
 
-/* Peer/spawn session cards and compaction dividers have no trailing meta row, so keep a tight gap below. */
-.frame.session-message:has(+ .frame) {
-  margin-bottom: var(--session-message-after-gap, 6px);
+/* Peer/spawn session cards sit close above a following reasoning block; card-to-card keeps block spacing. */
+.frame.session-message:has(+ .frame.reasoning) {
+  margin-bottom: var(--session-message-after-gap);
+}
+
+/* Compaction dividers have no trailing meta row, so keep a tight gap below. */
+.frame.compaction:has(+ .frame) {
+  margin-bottom: var(--session-message-after-gap);
 }
 
 /* A message's last content block sits close above its meta row. */

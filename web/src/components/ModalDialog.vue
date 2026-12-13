@@ -16,7 +16,10 @@ const contentEl = useTemplateRef<HTMLElement>('contentEl')
 <template>
   <section class="dialog" :class="width" role="dialog" aria-modal="true" :aria-label="title">
     <header class="header">
-      <h2 class="title">{{ title }}</h2>
+      <div class="title-group">
+        <h2 class="title">{{ title }}</h2>
+        <slot name="title-extra" />
+      </div>
       <button type="button" class="close" :aria-label="t('dialog.close')" @click="emit('close')">
         <AnimatedIcon name="close" />
       </button>
@@ -56,12 +59,21 @@ const contentEl = useTemplateRef<HTMLElement>('contentEl')
   flex: none;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   height: var(--dialog-header-height);
   padding: 0 14px 0 22px;
   user-select: none;
 }
 
+.title-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
 .title {
+  flex: none;
   margin: 0;
   font-size: calc(var(--font-size) + 1px);
   font-weight: 700;

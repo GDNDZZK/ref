@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Layouts
 import RefGui
 
 // Floating ball mode in a single always-on-top window with two views:
@@ -953,9 +954,17 @@ Item {
 
 				TapHandler {
 					acceptedButtons: Qt.LeftButton | Qt.RightButton
-					onTapped: eventPoint => {
-						if (!root.overHeaderInteractive(eventPoint.scenePosition))
+					onTapped: (eventPoint, button) => {
+						if (root.overHeaderInteractive(eventPoint.scenePosition))
+							return
+						if (button === Qt.LeftButton && root.activeSession !== null) {
+							if (root.composerDismissed)
+								root.summonMiniComposer()
+							else
+								root.dismissMiniComposer()
+						} else {
 							root.dismissMiniComposer()
+						}
 					}
 				}
 
@@ -1046,6 +1055,9 @@ Item {
 
 					ContextMenu {
 						id: switcherMenu
+						objectName: "floatingSwitcherMenu"
+						minMenuWidth: switcherPill.width
+						maxMenuWidth: Math.max(switcherPill.width, panelRoot.width - 24)
 						onTriggered: index => {
 							const entry = switcherMenu.entries[index]
 							if (entry)
@@ -1482,10 +1494,11 @@ Item {
 					border.color: Theme.border
 				}
 
-				Column {
+				ColumnLayout {
 					id: ballMenuList
 					x: ballMenuWindow.menuPadding
 					y: ballMenuWindow.menuPadding
+					width: ballMenuInner.width - 2 * ballMenuWindow.menuPadding
 					spacing: 2
 
 					Repeater {
@@ -1493,12 +1506,15 @@ Item {
 
 						Item {
 							id: entry
+							objectName: "floatingBallMenuEntry"
 
 							required property var modelData
 							required property int index
 
-							width: Math.max(150, label.implicitWidth + 2 * ballMenuWindow.textInset)
-							height: 32
+							Layout.fillWidth: true
+							Layout.minimumWidth: ballMenuWindow.minMenuWidth - 2 * ballMenuWindow.menuPadding
+							Layout.preferredWidth: Math.max(ballMenuWindow.minMenuWidth - 2 * ballMenuWindow.menuPadding, label.implicitWidth + 2 * ballMenuWindow.textInset)
+							Layout.preferredHeight: 32
 
 							Rectangle {
 								anchors.fill: parent
@@ -1511,10 +1527,11 @@ Item {
 							Text {
 								id: label
 								textFormat: Text.PlainText
-								anchors { left: parent.left; leftMargin: ballMenuWindow.textInset; verticalCenter: parent.verticalCenter }
+								anchors { left: parent.left; leftMargin: ballMenuWindow.textInset; right: parent.right; rightMargin: ballMenuWindow.textInset; verticalCenter: parent.verticalCenter }
 								text: entry.modelData.text
 								color: entry.modelData.danger === true ? Theme.dangerText : Theme.text
 								font.pixelSize: Theme.secondaryFontSize
+								elide: Text.ElideRight
 							}
 
 							MouseArea {

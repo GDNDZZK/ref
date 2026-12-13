@@ -23,6 +23,7 @@ Block {
 	required property real time
 	required property bool expanded
 	required property var richBlocks
+	required property bool followedByReasoning
 
 	readonly property bool isCompaction: source === MessageSource.compaction
 	readonly property bool isShell: source === MessageSource.shell
@@ -46,7 +47,7 @@ Block {
 		: ""
 	property bool ready: false
 	folding: summaryAnim.running || sessionBodyAnim.running
-	defaultBottomGap: (isSessionMessage || isCompaction) ? Theme.sessionMessageAfterGap : Theme.blockSpacing
+	defaultBottomGap: (isCompaction || (isSessionMessage && followedByReasoning)) ? Theme.sessionMessageAfterGap : Theme.blockSpacing
 	function ensureSenderLookup() {
 		if (isSessionMessage && senderId !== "" && !hasSessionLink && block.chat && typeof block.chat.requestSessionLookup === "function")
 			block.chat.requestSessionLookup(senderId)

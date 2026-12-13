@@ -107,6 +107,7 @@ class Workspace : public QObject
 	Q_PROPERTY(bool hasUpdate READ hasUpdate NOTIFY updateStatusChanged)
 	Q_PROPERTY(bool canApplyUpdate READ canApplyUpdate NOTIFY updateStatusChanged)
 	Q_PROPERTY(bool updateBusy READ updateBusy NOTIFY updateStatusChanged)
+	Q_PROPERTY(bool updateChecking READ updateChecking NOTIFY updateStatusChanged)
 	Q_PROPERTY(bool updateApplying READ isUpdateApplying NOTIFY updateApplyingChanged)
 	Q_PROPERTY(QVariantList releases READ releases NOTIFY releasesChanged)
 	Q_PROPERTY(bool releasesLoading READ releasesLoading NOTIFY releasesChanged)
@@ -191,6 +192,7 @@ public:
 	bool hasUpdate() const { return m_updateStatus.hasUpdate; }
 	bool canApplyUpdate() const { return m_updateStatus.canApplyUpdate; }
 	bool updateBusy() const;
+	bool updateChecking() const;
 	bool isUpdateApplying() const { return m_updateApplying; }
 	const QVariantList& releases() const { return m_releases; }
 	bool releasesLoading() const { return m_releasesLoading; }
@@ -411,7 +413,7 @@ private:
 	QCoro::Task<> runFetchUpdateStatus(int generation);
 	void startCheckForUpdates(bool force, std::optional<bool> includePrerelease);
 	QCoro::Task<> runCheckUpdate(bool force, std::optional<bool> includePrerelease, int generation);
-	QCoro::Task<> runLoadReleases(int page, bool includePrerelease, int generation);
+	QCoro::Task<> runLoadReleases(int page, std::optional<bool> includePrerelease, int generation);
 	QCoro::Task<> runApplyUpdate(QString tag, std::optional<bool> includePrerelease, int generation);
 	QCoro::Task<> runAckUpdated(int generation);
 	QCoro::Task<> claimAndOpenPostUpdateReleaseNotes(QString fromVersion, QString toVersion, int generation);
@@ -484,7 +486,8 @@ private:
 	bool m_cliRemoteSource = false;
 	bool m_cliMockSource = false;
 	refgui::proto::UpdateStatusInfo m_updateStatus;
-	bool m_updateRequestInFlight = false;
+	bool m_updateCheckInFlight = false;
+	bool m_updateApplyInFlight = false;
 	bool m_updateApplying = false;
 	bool m_quitOnUpdateApplying = true;
 	int m_updateGeneration = 0;
@@ -496,6 +499,7 @@ private:
 	bool m_releasesHasMore = false;
 	bool m_releasesLoading = false;
 	bool m_releasesIncludePrerelease = false;
+	bool m_releasesUseDefaultFilter = true;
 	QString m_releasesError;
 	int m_releasesGeneration = 0;
 	std::optional<UpdateViewSnapshot> m_pendingUpdateViewRestore;

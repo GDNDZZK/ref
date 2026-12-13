@@ -14,6 +14,9 @@ Item {
 	required property bool pinned
 	required property string name
 	required property bool isLoaded
+	property bool unpinPending: false
+	property bool unpinHold: false
+	readonly property bool effectivePinned: row.pinned && !row.unpinPending
 
 	readonly property string creatorLabel: row.parentId !== "" ? (row.creatorName !== "" ? row.creatorName : row.parentId) : ""
 	readonly property string detailText: {
@@ -33,6 +36,54 @@ Item {
 
 	width: ListView.view ? ListView.view.width : 0
 	height: Theme.sidebarHistoryRowHeight
+	onPinnedChanged: {
+		if (pinned) {
+			unpinPending = false
+			unpinCommitTimer.stop()
+			unpinSafetyTimer.stop()
+			unpinHold = false
+			unpinHoldTimer.stop()
+		} else if (unpinPending) {
+			unpinCommitTimer.stop()
+			unpinSafetyTimer.stop()
+			unpinPending = false
+		} else {
+			unpinHold = true
+			unpinHoldTimer.restart()
+		}
+	}
+	onSessionIdChanged: {
+		unpinPending = false
+		unpinCommitTimer.stop()
+		unpinSafetyTimer.stop()
+		unpinHold = false
+		unpinHoldTimer.stop()
+	}
+
+	Timer {
+		id: unpinCommitTimer
+		interval: 430
+		onTriggered: {
+			if (row.unpinPending) {
+				row.unpinHold = false
+				unpinSafetyTimer.restart()
+				Workspace.setSessionPinned(row.sessionId, false)
+			}
+		}
+	}
+	Timer {
+		id: unpinSafetyTimer
+		interval: 3000
+		repeat: false
+		onTriggered: {
+			row.unpinPending = false
+		}
+	}
+	Timer {
+		id: unpinHoldTimer
+		interval: 430
+		onTriggered: row.unpinHold = false
+	}
 
 	Rectangle {
 		anchors { fill: parent; leftMargin: Theme.sidebarPadding; rightMargin: Theme.sidebarPadding }
@@ -109,13 +160,21 @@ Item {
 			buttonSize: 22
 			iconName: "pin"
 			iconSize: 16
-			iconColor: row.pinned ? Theme.accentText : Theme.textMuted
-			opacity: row.pinned || hover.hovered ? 1 : 0
+			iconColor: row.effectivePinned ? Theme.accentText : Theme.textMuted
+			opacity: row.effectivePinned || row.unpinPending || row.unpinHold || hover.hovered ? 1 : 0
 			visible: row.isLoaded && opacity > 0
-			tooltipText: row.pinned ? qsTr("Unpin") : qsTr("Pin")
-			Accessible.name: row.pinned ? qsTr("Unpin") : qsTr("Pin")
-			onClicked: Workspace.setSessionPinned(row.sessionId, !row.pinned)
-
+			tooltipText: row.effectivePinned ? qsTr("Unpin") : qsTr("Pin")
+			Accessible.name: row.effectivePinned ? qsTr("Unpin") : qsTr("Pin")
+			onClicked: {
+				if (row.unpinPending)
+					return
+				if (row.pinned) {
+					row.unpinPending = true
+					unpinCommitTimer.restart()
+				} else {
+					Workspace.setSessionPinned(row.sessionId, true)
+				}
+			}
 			Behavior on opacity { NumberAnimation { duration: Motion.quick; easing.type: Motion.ease } }
 		}
 	}

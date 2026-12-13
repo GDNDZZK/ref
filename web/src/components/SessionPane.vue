@@ -148,7 +148,7 @@ function jumpToLatest(): void {
 .composer-area {
   min-width: 0;
   box-sizing: border-box;
-  padding: 0 var(--page-padding) var(--page-padding);
+  padding: 0 var(--page-padding) var(--composer-bottom-margin);
 }
 
 .column {

@@ -165,8 +165,8 @@ Item {
 
 		readonly property real attachmentBlock: strip.count > 0 ? strip.implicitHeight + composer.thumbRowGap : 0
 		readonly property bool dropping: drop.containsDrag
-		readonly property real fullHeight: composer.padding + attachmentBlock + Math.min(input.implicitHeight, composer.maxInputHeight)
-			+ composer.textGap + composer.tagRowHeight + composer.padding
+		readonly property real fullHeight: Math.ceil(composer.padding + attachmentBlock + Math.min(input.implicitHeight, composer.maxInputHeight)
+			+ composer.textGap + composer.tagRowHeight + composer.padding)
 
 		anchors { left: parent.left; right: parent.right }
 		y: composer.queueBlock
@@ -213,7 +213,7 @@ Item {
 				leftMargin: composer.padding + composer.inputLeftInset
 				rightMargin: composer.padding
 			}
-			height: Math.min(input.implicitHeight, composer.maxInputHeight)
+			height: Math.ceil(Math.min(input.implicitHeight, composer.maxInputHeight))
 
 			Basic.TextArea {
 				id: input

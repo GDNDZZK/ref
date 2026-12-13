@@ -115,6 +115,7 @@ public:
 	void setUpdateStatus(const QJsonObject& status) { m_updateStatus = status; }
 	void setReleasesPage(int page, const QJsonObject& payload) { m_releasesPages.insert(page, payload); }
 	void setReleasesPageForFilter(bool includePrerelease, int page, const QJsonObject& payload) { m_filteredReleasesPages.insert({includePrerelease, page}, payload); }
+	void setDefaultReleasesIncludePrerelease(bool enabled) { m_defaultReleasesIncludePrerelease = enabled; }
 	void pushUpdateStatus(const QJsonObject& status) { m_fake.send({{u"kind"_s, u"update_status"_s}, {u"status"_s, status}}); }
 	void pushUpdateApplying(const QString& fromVersion, const QString& toVersion, bool relaunch)
 	{
@@ -178,6 +179,24 @@ private:
 		else if(op == u"list_sessions"_s || op == u"watch_all"_s)
 		{
 			m_fake.respond(request, {{u"sessions"_s, list()}});
+		}
+		else if(op == u"set_pinned"_s)
+		{
+			if(!m_sessions.contains(id))
+			{
+				m_fake.fail(request, u"Session not found"_s);
+				return;
+			}
+			if(request.value(u"pinned"_s).toBool())
+			{
+				m_sessions[id].insert(u"pinned_at"_s, 1000 + ++m_pinSeq);
+			}
+			else
+			{
+				m_sessions[id].remove(u"pinned_at"_s);
+			}
+			m_fake.respond(request, {{u"session"_s, m_sessions.value(id)}});
+			broadcastSessions();
 		}
 		else if(op == u"list_history"_s)
 		{
@@ -677,7 +696,9 @@ private:
 		{
 			m_updateRequests.append(request);
 			const int page = request.value(u"page"_s).toInt(1);
-			const bool includePrerelease = request.value(u"include_prerelease"_s).toBool(false);
+			const bool includePrerelease = request.contains(u"include_prerelease"_s)
+				? request.value(u"include_prerelease"_s).toBool(false)
+				: defaultIncludePrerelease();
 			const auto filteredKey = std::make_pair(includePrerelease, page);
 			QJsonObject payload = m_filteredReleasesPages.contains(filteredKey)
 				? m_filteredReleasesPages.value(filteredKey)
@@ -726,6 +747,23 @@ private:
 		                   {u"phase"_s, u"idle"_s},
 		                   {u"downloaded_bytes"_s, 0}};
 	}
+	bool defaultIncludePrerelease() const
+	{
+		if(m_defaultReleasesIncludePrerelease)
+		{
+			return true;
+		}
+		const QString version = currentUpdateStatus().value(u"current_version"_s).toString().trimmed();
+		const qsizetype plusIdx = version.indexOf(u'+');
+		const QString core = plusIdx >= 0 ? version.left(plusIdx) : version;
+		const qsizetype dashIdx = core.indexOf(u'-');
+		if(dashIdx < 0)
+		{
+			return false;
+		}
+		const QString pre = core.sliced(dashIdx + 1).toLower();
+		return !pre.isEmpty() && pre != u"dev"_s && !pre.startsWith(u"dev."_s);
+	}
 
 	FakeBackend& m_fake;
 	QMap<QString, QJsonObject> m_sessions;
@@ -753,6 +791,8 @@ private:
 	QMap<int, QJsonObject> m_releasesPages;
 	QMap<std::pair<bool, int>, QJsonObject> m_filteredReleasesPages;
 	QList<QJsonObject> m_updateRequests;
+	int m_pinSeq = 0;
+	bool m_defaultReleasesIncludePrerelease = false;
 };
 
 QJsonArray manyMessagesJson()
@@ -3536,6 +3576,20 @@ void TestMainWindow::uiZoomSettingsShortcutsResizeAndPopupsScaleCleanly()
 	QVERIFY(menuInner);
 	QVERIFY(qFuzzyCompare(menuInner->scale(), 1.2));
 	QVERIFY(qFuzzyCompare(menuObj->property("width").toReal(), menuInner->width() * 1.2));
+	QList<QQuickItem*> menuEntries;
+	findItem(menuContent, [&menuEntries](QQuickItem* item) {
+		if(item->objectName() == u"contextMenuEntry"_s)
+		{
+			menuEntries.append(item);
+		}
+		return false;
+	});
+	QVERIFY(menuEntries.size() >= 2);
+	for(QQuickItem* entry : menuEntries)
+	{
+		QVERIFY(entry->width() > 0.0);
+		QVERIFY(qAbs(entry->width() - menuEntries.first()->width()) < 0.5);
+	}
 	QMetaObject::invokeMethod(menuObj, "close");
 	QTRY_VERIFY(!menuObj->property("opened").toBool());
 
@@ -5052,6 +5106,20 @@ void TestMainWindow::floatingBallModeExpandsAndCollapsesInSingleWindowWithoutWar
 	QVERIFY(QTest::qWaitForWindowExposed(menuWin));
 	menuWin->requestActivate();
 	QCoreApplication::processEvents();
+	QList<QQuickItem*> ballMenuEntries;
+	findItem(menuWin->contentItem(), [&ballMenuEntries](QQuickItem* item) {
+		if(item->objectName() == u"floatingBallMenuEntry"_s)
+		{
+			ballMenuEntries.append(item);
+		}
+		return false;
+	});
+	QCOMPARE(ballMenuEntries.size(), 3);
+	for(QQuickItem* entry : ballMenuEntries)
+	{
+		QVERIFY(entry->width() > 0.0);
+		QVERIFY(qAbs(entry->width() - ballMenuEntries.first()->width()) < 0.5);
+	}
 	QTest::keyClick(menuWin, Qt::Key_Escape);
 	QTRY_VERIFY(!menuWin->isVisible());
 
@@ -5273,6 +5341,15 @@ void TestMainWindow::floatingMiniComposerDismissesAndSummonsCleanly()
 	QVERIFY(statusLine->isVisible());
 	QTRY_VERIFY(qAbs(statusLine->mapToScene(QPointF(0.0, statusLine->height())).y() - pane->mapToScene(QPointF(0.0, pane->height())).y()) < 1.0);
 	QVERIFY(!inputArea->hasActiveFocus());
+	// Clicking the header blank area again summons mini composer back, and clicking once more dismisses it.
+	QTest::mouseMove(ballWin, headerGapPt);
+	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, headerGapPt, 20);
+	QTRY_VERIFY(pane->property("composerShown").toBool());
+	QTRY_VERIFY(inputArea->hasActiveFocus());
+	QTest::mouseMove(ballWin, headerGapPt);
+	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, headerGapPt, 20);
+	QTRY_VERIFY(!pane->property("composerShown").toBool());
+	QTRY_VERIFY(composerLoader->height() < 1.0);
 
 	// 2) Clicking StatusLine blank area re-opens and focuses mini composer; clicking StatusLine while open keeps it open.
 	const QPoint statusBlankPt = statusLine->mapToScene(QPointF(statusLine->width() / 2.0, statusLine->height() / 2.0)).toPoint();
@@ -7493,8 +7570,10 @@ void TestMainWindow::sessionMessagesFoldRenderRichContentAndJumpToSource()
 	QVERIFY(!peerBlock->property("expanded").toBool());
 	QVERIFY(peerBlock->property("hasSessionLink").toBool());
 	QVERIFY(!missingPeerBlock->property("hasSessionLink").toBool());
-	QCOMPARE(spawnBlock->property("defaultBottomGap").toReal(), 6.0);
-	QCOMPARE(peerBlock->property("defaultBottomGap").toReal(), 6.0);
+	QVERIFY(!spawnBlock->property("followedByReasoning").toBool());
+	QVERIFY(!peerBlock->property("followedByReasoning").toBool());
+	QCOMPARE(spawnBlock->property("defaultBottomGap").toReal(), 14.0);
+	QCOMPARE(peerBlock->property("defaultBottomGap").toReal(), 14.0);
 	QVERIFY(findByTypePrefix(spawnBlock, "RichContent_QMLTYPE") == nullptr);
 	QVERIFY(findByTypePrefix(peerBlock, "RichContent_QMLTYPE") == nullptr);
 
@@ -8058,6 +8137,15 @@ void TestMainWindow::updateDialogSidebarBadgeSettingsAndConfigUpdateSectionWorkW
 	QVERIFY(settingsSummary->property("text").toString().contains(u"0.25.0"_s));
 	QVERIFY(findByName(window->contentItem(), u"settingsCheckUpdateButton"_s) != nullptr);
 	QVERIFY(findByName(window->contentItem(), u"settingsOpenUpdateDialogButton"_s) != nullptr);
+	auto* settingsCheckBtn = findByName(window->contentItem(), u"settingsCheckUpdateButton"_s);
+	QVERIFY(settingsCheckBtn != nullptr);
+	QCOMPARE(settingsCheckBtn->property("text").toString(), u"Check"_s);
+	QJsonObject checkingStatus = availableStatus;
+	checkingStatus[u"phase"_s] = u"checking"_s;
+	f.stub.pushUpdateStatus(checkingStatus);
+	QTRY_COMPARE(settingsCheckBtn->property("text").toString(), u"Checking…"_s);
+	f.stub.pushUpdateStatus(availableStatus);
+	QTRY_COMPARE(settingsCheckBtn->property("text").toString(), u"Check"_s);
 
 	// UpdateDialog renders status topbar, left release catalog, right RichContent notes, Load More, and direct apply.
 	f.workspace->openDialog(u"update"_s);
@@ -8088,6 +8176,14 @@ void TestMainWindow::updateDialogSidebarBadgeSettingsAndConfigUpdateSectionWorkW
 	QVERIFY(prereleaseSwitch != nullptr);
 	QVERIFY(loadMoreBtn != nullptr);
 	QTRY_COMPARE(updateDialog->property("selectedTag").toString(), u"v0.25.0"_s);
+	auto* progressSection = findByName(updateDialog, u"updateProgressSection"_s);
+	QVERIFY(progressSection != nullptr);
+	QVERIFY(!progressSection->isVisible());
+	f.stub.pushUpdateStatus(checkingStatus);
+	QTRY_COMPARE(checkBtn->property("text").toString(), u"Checking…"_s);
+	QVERIFY(!progressSection->isVisible());
+	f.stub.pushUpdateStatus(availableStatus);
+	QTRY_COMPARE(checkBtn->property("text").toString(), u"Check for updates"_s);
 	QTRY_VERIFY(selectedRichContent->isVisible() && selectedRichContent->height() > 0.0);
 	QTRY_VERIFY(findItem(selectedRichContent, [](QQuickItem* item) {
 		return QByteArray(item->metaObject()->className()).startsWith("ProseText_QMLTYPE")
@@ -8125,6 +8221,20 @@ void TestMainWindow::updateDialogSidebarBadgeSettingsAndConfigUpdateSectionWorkW
 		}
 		return false;
 	}());
+	QTRY_VERIFY(progressSection->isVisible());
+
+	// Auto-opened UpdateDialog renders the post-update green pill compactly next to the dialog title.
+	f.workspace->closeDialog();
+	QTRY_COMPARE(findByName(window->contentItem(), u"updateDialog"_s), nullptr);
+	f.workspace->openDialog(u"update"_s, {{u"autoOpened"_s, true}, {u"fromVersion"_s, u"0.24.0"_s}});
+	QQuickItem* postUpdateDialog = nullptr;
+	QTRY_VERIFY([&] {
+		postUpdateDialog = findByName(window->contentItem(), u"updateDialog"_s);
+		return postUpdateDialog != nullptr;
+	}());
+	auto* updatedPill = findByName(postUpdateDialog, u"updateJustUpdatedBanner"_s);
+	QVERIFY(updatedPill != nullptr);
+	QTRY_VERIFY(updatedPill->isVisible() && updatedPill->height() <= 24.0 && updatedPill->width() > 20.0);
 
 	// ConfigDialog General section exposes update.check, update.prerelease, and update.auto_download.
 	f.workspace->openDialog(u"config"_s);
@@ -8314,22 +8424,19 @@ void TestMainWindow::updateDialogLoadMorePreservesScrollAndPrereleaseDefaultsSel
 	QVERIFY(!stable26PrePill->isVisible());
 	QVERIFY(stable26StablePill->isVisible());
 
-	// 2) Scroll catalog down, click Load more, and assert contentY and selection are preserved.
+	// 2) Scroll catalog down near the bottom to auto-load page 2 while preserving contentY and selection.
 	QTRY_VERIFY(catalogList->property("contentHeight").toReal() > catalogList->height() + 40.0);
-	const qreal maxScroll = catalogList->property("contentHeight").toReal() - catalogList->height();
-	const qreal targetScroll = std::min<qreal>(140.0, maxScroll);
-	QVERIFY(targetScroll > 20.0);
+	const qreal originY = catalogList->property("originY").toReal();
+	const qreal maxScroll = originY + catalogList->property("contentHeight").toReal() - catalogList->height();
+	const qreal targetScroll = std::max<qreal>(originY + 20.0, maxScroll - 40.0);
+	QVERIFY(targetScroll > originY + 10.0);
 	catalogList->setProperty("contentY", targetScroll);
-	QTRY_VERIFY(qAbs(catalogList->property("contentY").toReal() - targetScroll) < 1.0);
-	QTRY_VERIFY(loadMoreBtn->isVisible() && loadMoreBtn->isEnabled());
-	clickCenter(loadMoreBtn);
 	QTRY_COMPARE(f.workspace->releases().size(), prePage1.size() + prePage2.size());
 	QVERIFY2(qAbs(catalogList->property("contentY").toReal() - targetScroll) < 2.0,
-	         qPrintable(u"Load more reset catalog contentY from %1 to %2"_s
+	         qPrintable(u"Infinite-scroll load reset catalog contentY from %1 to %2"_s
 	                        .arg(targetScroll)
 	                        .arg(catalogList->property("contentY").toReal())));
 	QCOMPARE(updateDialog->property("selectedTag").toString(), u"v0.2.7-rc.7"_s);
-
 	// 3) Manual Check for updates respects current prerelease switch.
 	f.stub.clearUpdateRequests();
 	clickCenter(checkBtn);
@@ -8392,6 +8499,18 @@ void TestMainWindow::updateDialogLoadMorePreservesScrollAndPrereleaseDefaultsSel
 	}
 	QTRY_VERIFY(!f.workspace->releasesIncludePrerelease());
 	QTRY_COMPARE(updateDialog->property("selectedTag").toString(), u"v0.2.6"_s);
+	// Stable build with update.prerelease = true on server syncs switch ON in one fetch.
+	f.workspace->closeDialog();
+	QTRY_COMPARE(findByName(window->contentItem(), u"updateDialog"_s), nullptr);
+	f.stub.setDefaultReleasesIncludePrerelease(true);
+	f.workspace->openDialog(u"update"_s);
+	waitUpdateDialog(updateDialog);
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+	QTRY_VERIFY(f.workspace->releasesIncludePrerelease());
+	f.stub.setDefaultReleasesIncludePrerelease(false);
 
 	f.workspace->closeDialog();
 	QTRY_COMPARE(findByName(window->contentItem(), u"updateDialog"_s), nullptr);
@@ -8495,6 +8614,36 @@ void TestMainWindow::sessionRowCloseButtonOnRow2KeepsRow1PinAndStatusStationary(
 	QTRY_VERIFY(closeB->isVisible() && closeB->opacity() > 0.9);
 	QCOMPARE(statusB->opacity(), 1.0);
 	QVERIFY(closeB->mapToScene(QPointF(0, 0)).y() > pinB->mapToScene(QPointF(0, 0)).y() + 10.0);
+	QVERIFY(qFuzzyCompare(pinA->width(), 20.0) && qFuzzyCompare(pinA->height(), 20.0));
+	QVERIFY(qFuzzyCompare(closeA->width(), 20.0) && qFuzzyCompare(closeA->height(), 20.0));
+	QVERIFY(closeA->mapToScene(QPointF(0, 0)).y() >= pinA->mapToScene(QPointF(0, pinA->height())).y() + 2.0);
+
+	// Dynamic z-order raises hovered button's glow rim above its vertical neighbor.
+	QQuickItem* tailA = pinA->parentItem();
+	QVERIFY(tailA != nullptr);
+	const QPoint pinACenter = pinA->mapToScene(QPointF(pinA->width() / 2.0, pinA->height() / 2.0)).toPoint();
+	const QPoint closeACenter = closeA->mapToScene(QPointF(closeA->width() / 2.0, closeA->height() / 2.0)).toPoint();
+	QTest::mouseMove(window, pinACenter);
+	QTRY_VERIFY(pinA->property("hovered").toBool() && closeA->isVisible() && closeA->opacity() > 0.9);
+	QVERIFY(tailA->z() > closeA->z());
+	QTest::mouseMove(window, closeACenter);
+	QTRY_VERIFY(closeA->property("hovered").toBool());
+	QVERIFY(closeA->z() > tailA->z());
+	// Clicking Unpin holds the row pinned during the 430ms pull-out animation before committing unpin.
+	QTest::mouseMove(window, pinACenter);
+	QTRY_VERIFY(pinA->property("hovered").toBool());
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, pinACenter);
+	QTRY_VERIFY(rowA->property("unpinPending").toBool());
+	QVERIFY(rowA->property("pinned").toBool());
+	QVERIFY(pinA->isVisible());
+	QTRY_VERIFY([&] {
+		QQuickItem* curA = findRow(u"ses_a"_s);
+		return curA != nullptr && !curA->property("pinned").toBool();
+	}());
+	QQuickItem* settledA = findRow(u"ses_a"_s);
+	QVERIFY(settledA != nullptr);
+	QVERIFY(!settledA->property("unpinPending").toBool());
+	QVERIFY(!settledA->property("unpinHold").toBool());
 	QVERIFY2(warningSpy.isEmpty(), "SessionRow row-2 close button test emitted QML warnings");
 }
 

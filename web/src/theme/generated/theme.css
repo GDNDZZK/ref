@@ -60,11 +60,12 @@
   --tool-body-padding-y: 10px;
   --tool-body-bottom-extra: 2px;
   --page-padding: 24px;
+  --composer-bottom-margin: 12px;
   --meta-line-height: 20px;
   --meta-gap: 4px;
   --meta-after-gap: 2px;
   --session-message-after-gap: 6px;
-  --reasoning-gap: 4px;
+  --reasoning-gap: 6px;
   --block-spacing: 14px;
   --turn-gap: 6px;
   --content-width: 760px;

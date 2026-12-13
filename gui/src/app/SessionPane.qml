@@ -16,7 +16,7 @@ Item {
 	readonly property real compactColumnPadding: 16 // beside the conversation
 	readonly property real questionMaxHeightRatio: 0.8 // of the pane, for the question card
 	readonly property real sendButtonFallbackInset: 24 // Composer.padding(8) + SendButton.width(32) / 2
-	readonly property real margin: compact ? compactMargin : Theme.pagePadding
+	readonly property real margin: compact ? compactMargin : Theme.composerBottomMargin
 	readonly property real columnPadding: layoutCompact ? compactColumnPadding : Theme.pagePadding
 	property bool keysEnabled: true
 	// Whether the input box is there. A hidden one keeps its draft, attachments and queue;
