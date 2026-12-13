@@ -1,6 +1,7 @@
 //! GitHub Releases API client with global proxy support, ETag caching,
-//! 6-hour startup cooldown, prerelease merging, and paginated stable auto-skip.
+//! 6-hour startup cooldown, prerelease merging, and SemVer-sorted release listing.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -19,10 +20,10 @@ pub const GITHUB_REPO: &str = "GDNDZZK/ref";
 pub const DEFAULT_API_BASE: &str = "https://api.github.com";
 /// Startup check cooldown: reuse cached check result if younger than 6 hours.
 pub const CHECK_COOLDOWN_MS: i64 = 6 * 60 * 60 * 1000;
-/// Maximum consecutive GitHub pages scanned when skipping all-prerelease pages (5 * 30 = 150).
-const MAX_STABLE_SKIP_PAGES: u32 = 5;
-const GITHUB_FILTER_PER_PAGE: u32 = 30;
-const PRERELEASE_CHECK_PER_PAGE: u32 = 15;
+/// Maximum GitHub pages scanned when building the sorted release catalog (5 * 100 = 500).
+const MAX_CATALOG_PAGES: u32 = 5;
+const GITHUB_CATALOG_PER_PAGE: u32 = 100;
+const PRERELEASE_CHECK_PER_PAGE: u32 = 30;
 const API_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CACHE_FILE: &str = "update-check.json";
@@ -510,8 +511,25 @@ pub(crate) fn to_summary(
     }
 }
 
-/// Paginated GitHub release list. When `include_prerelease == false`, automatically skips up to
-/// 5 consecutive GitHub pages (150 releases) that yield only prereleases/drafts.
+fn compare_releases_desc(a: &GithubRelease, b: &GithubRelease) -> std::cmp::Ordering {
+    match (SemVer::parse(&a.tag_name), SemVer::parse(&b.tag_name)) {
+        (Some(av), Some(bv)) => bv
+            .cmp(&av)
+            .then_with(|| b.published_at.cmp(&a.published_at))
+            .then_with(|| b.tag_name.cmp(&a.tag_name)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => b
+            .published_at
+            .cmp(&a.published_at)
+            .then_with(|| b.tag_name.cmp(&a.tag_name)),
+    }
+}
+
+/// Paginated GitHub release list sorted by strict SemVer descending (with `published_at` and
+/// `tag_name` tie-breakers). Scans up to `MAX_CATALOG_PAGES` pages of `GITHUB_CATALOG_PER_PAGE`
+/// items (500 releases), filters drafts (and prereleases when `include_prerelease == false`),
+/// deduplicates by `tag_name`, and slices the requested page.
 #[allow(clippy::too_many_arguments)]
 pub async fn list_releases(
     api_base: &str,
@@ -523,54 +541,15 @@ pub async fn list_releases(
     target: Option<&str>,
     kind: Option<PackageKind>,
 ) -> Result<ReleaseListPage> {
-    let start_page = page.unwrap_or(1).max(1);
+    let requested_page = page.unwrap_or(1).max(1);
     let per_page = per_page.unwrap_or(15).clamp(1, 30);
 
-    if include_prerelease {
-        let url = format!(
-            "{api_base}/repos/{GITHUB_REPO}/releases?per_page={per_page}&page={start_page}"
-        );
-        return match fetch_json::<Vec<GithubRelease>>(&url, proxy, None).await? {
-            ConditionalFetch::Ok {
-                value,
-                link_has_next,
-                ..
-            } => {
-                let raw_len = value.len();
-                let has_more = link_has_next || raw_len == per_page as usize;
-                let releases = value
-                    .into_iter()
-                    .filter(|r| !r.draft)
-                    .map(|r| to_summary(r, current_version, target, kind))
-                    .collect();
-                Ok(ReleaseListPage {
-                    releases,
-                    page: start_page,
-                    next_page: has_more.then_some(start_page + 1),
-                    has_more,
-                    include_prerelease: true,
-                })
-            }
-            ConditionalFetch::NotFound | ConditionalFetch::NotModified => Ok(ReleaseListPage {
-                releases: Vec::new(),
-                page: start_page,
-                next_page: None,
-                has_more: false,
-                include_prerelease: true,
-            }),
-        };
-    }
-
-    // Stable-only listing: fetch GitHub pages of 30 items and auto-skip all-prerelease pages
-    // (up to 5 pages = 150 releases).
     let mut collected = Vec::new();
-    let mut gh_page = start_page;
-    let mut last_gh_page = start_page;
-    let mut has_more = false;
+    let mut seen_tags = HashSet::new();
 
-    for _ in 0..MAX_STABLE_SKIP_PAGES {
+    for gh_page in 1..=MAX_CATALOG_PAGES {
         let url = format!(
-            "{api_base}/repos/{GITHUB_REPO}/releases?per_page={GITHUB_FILTER_PER_PAGE}&page={gh_page}"
+            "{api_base}/repos/{GITHUB_REPO}/releases?per_page={GITHUB_CATALOG_PER_PAGE}&page={gh_page}"
         );
         match fetch_json::<Vec<GithubRelease>>(&url, proxy, None).await? {
             ConditionalFetch::Ok {
@@ -579,32 +558,40 @@ pub async fn list_releases(
                 ..
             } => {
                 let raw_len = value.len();
-                let page_has_more = link_has_next || raw_len == GITHUB_FILTER_PER_PAGE as usize;
                 for r in value {
-                    if !r.draft && !r.prerelease {
-                        collected.push(to_summary(r, current_version, target, kind));
+                    if r.draft || (!include_prerelease && r.prerelease) {
+                        continue;
+                    }
+                    if seen_tags.insert(r.tag_name.clone()) {
+                        collected.push(r);
                     }
                 }
-                last_gh_page = gh_page;
-                has_more = page_has_more;
-                gh_page += 1;
-                if !page_has_more || collected.len() >= per_page as usize {
+                if !link_has_next && raw_len < GITHUB_CATALOG_PER_PAGE as usize {
                     break;
                 }
             }
-            ConditionalFetch::NotFound | ConditionalFetch::NotModified => {
-                has_more = false;
-                break;
-            }
+            ConditionalFetch::NotFound | ConditionalFetch::NotModified => break,
         }
     }
 
+    collected.sort_by(compare_releases_desc);
+
+    let total = collected.len();
+    let start_idx = ((requested_page - 1) as usize).saturating_mul(per_page as usize);
+    let has_more = start_idx.saturating_add(per_page as usize) < total;
+    let releases = collected
+        .into_iter()
+        .skip(start_idx)
+        .take(per_page as usize)
+        .map(|r| to_summary(r, current_version, target, kind))
+        .collect();
+
     Ok(ReleaseListPage {
-        releases: collected,
-        page: start_page,
-        next_page: has_more.then_some(last_gh_page + 1),
+        releases,
+        page: requested_page,
+        next_page: has_more.then_some(requested_page.saturating_add(1)),
         has_more,
-        include_prerelease: false,
+        include_prerelease,
     })
 }
 
@@ -808,7 +795,7 @@ mod tests {
     #[tokio::test]
     async fn list_releases_auto_skips_all_prerelease_pages() {
         let (base, server) = start_mock_server(Arc::new(move |path, _| {
-            if path.contains("page=1") {
+            if path.ends_with("&page=1") {
                 let items: Vec<_> = (1..=30)
                     .map(|i| make_release(&format!("v0.2.8-rc.{i}"), true, false))
                     .collect();
@@ -821,7 +808,7 @@ mod tests {
                     )],
                     serde_json::to_string(&items).unwrap(),
                 )
-            } else if path.contains("page=2") {
+            } else if path.ends_with("&page=2") {
                 let items: Vec<_> = (31..=60)
                     .map(|i| make_release(&format!("v0.2.8-rc.{i}"), true, false))
                     .collect();
@@ -869,6 +856,138 @@ mod tests {
         assert!(page.releases[1].is_current);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn list_releases_sorts_by_semver_desc_and_paginates_cleanly() {
+        let payload = serde_json::to_string(&vec![
+            make_release("v0.2.7-rc.9", true, false),
+            make_release("v0.2.7-rc.8", true, false),
+            make_release("v0.2.7-rc.10", true, true),
+            make_release("v0.2.7-rc.10", true, false),
+            make_release("v0.2.7-rc.9", true, false),
+            make_release("v0.2.8-draft", true, true),
+            make_release("v0.2.7-rc.7", true, false),
+            make_release("v0.2.7", false, false),
+        ])
+        .unwrap();
+
+        let (base, server) = start_mock_server(Arc::new(move |path, _| {
+            assert!(
+                path.contains(&format!("per_page={GITHUB_CATALOG_PER_PAGE}&page=1")),
+                "unexpected request path: {path}"
+            );
+            (200, vec![], payload.clone())
+        }))
+        .await;
+
+        let p1 = list_releases(
+            &base,
+            &ProxyConfig::Direct,
+            Some(1),
+            Some(3),
+            true,
+            "0.2.7-rc.9",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(p1.page, 1);
+        assert!(p1.include_prerelease);
+        assert!(p1.has_more);
+        assert_eq!(p1.next_page, Some(2));
+        let p1_tags: Vec<&str> = p1.releases.iter().map(|r| r.tag.as_str()).collect();
+        assert_eq!(p1_tags, vec!["v0.2.7", "v0.2.7-rc.10", "v0.2.7-rc.9"]);
+
+        let p2 = list_releases(
+            &base,
+            &ProxyConfig::Direct,
+            Some(2),
+            Some(3),
+            true,
+            "0.2.7-rc.9",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(p2.page, 2);
+        assert!(p2.include_prerelease);
+        assert!(!p2.has_more);
+        assert_eq!(p2.next_page, None);
+        let p2_tags: Vec<&str> = p2.releases.iter().map(|r| r.tag.as_str()).collect();
+        assert_eq!(p2_tags, vec!["v0.2.7-rc.8", "v0.2.7-rc.7"]);
+
+        let p3 = list_releases(
+            &base,
+            &ProxyConfig::Direct,
+            Some(3),
+            Some(3),
+            true,
+            "0.2.7-rc.9",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(p3.page, 3);
+        assert!(p3.include_prerelease);
+        assert!(!p3.has_more);
+        assert_eq!(p3.next_page, None);
+        assert!(p3.releases.is_empty());
+
+        server.abort();
+    }
+
+    #[test]
+    fn compare_releases_desc_orders_semver_before_non_semver_by_published_at() {
+        let with_date = |tag: &str, published_at: Option<&str>| {
+            let mut r = make_release(tag, false, false);
+            r.published_at = published_at.map(str::to_string);
+            r
+        };
+
+        let mut items = [
+            with_date("legacy-none", None),
+            with_date("legacy-old", Some("2026-03-01T00:00:00Z")),
+            with_date("legacy-new", Some("2026-05-01T00:00:00Z")),
+            with_date("legacy-tie-a", Some("2026-04-01T00:00:00Z")),
+            with_date("legacy-tie-b", Some("2026-04-01T00:00:00Z")),
+            with_date("v0.2.7-rc.9", Some("2026-03-01T12:00:00Z")),
+            with_date("v0.2.7-rc.10", Some("2026-03-01T10:00:00Z")),
+            with_date("v0.2.7+a", Some("2026-03-01T10:00:00Z")),
+            with_date("v0.2.7+b", Some("2026-03-01T10:00:00Z")),
+            with_date("v0.2.7+newer", Some("2026-03-02T00:00:00Z")),
+        ];
+
+        for a in &items {
+            assert_eq!(compare_releases_desc(a, a), std::cmp::Ordering::Equal);
+            for b in &items {
+                assert_eq!(
+                    compare_releases_desc(a, b),
+                    compare_releases_desc(b, a).reverse()
+                );
+            }
+        }
+
+        items.sort_by(compare_releases_desc);
+        let tags: Vec<&str> = items.iter().map(|r| r.tag_name.as_str()).collect();
+        assert_eq!(
+            tags,
+            vec![
+                "v0.2.7+newer",
+                "v0.2.7+b",
+                "v0.2.7+a",
+                "v0.2.7-rc.10",
+                "v0.2.7-rc.9",
+                "legacy-new",
+                "legacy-tie-b",
+                "legacy-tie-a",
+                "legacy-old",
+                "legacy-none",
+            ]
+        );
     }
 
     #[tokio::test]

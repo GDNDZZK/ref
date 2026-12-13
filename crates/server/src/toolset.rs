@@ -1358,26 +1358,20 @@ mod tests {
                             .next()
                             .and_then(|l| l.split_whitespace().nth(1))
                             .unwrap_or("/");
-                        let (status, extra_hdr, body) = if path
-                            == format!("/repos/{repo}/releases/latest")
-                        {
-                            (200, "", stable_json)
+                        let (status, body) = if path == format!("/repos/{repo}/releases/latest") {
+                            (200, stable_json)
                         } else if path.starts_with(&format!("/repos/{repo}/releases?")) {
-                            (
-                                200,
-                                "Link: <https://api.github.com/repos/GDNDZZK/ref/releases?page=2>; rel=\"next\"\r\n",
-                                list_json,
-                            )
+                            (200, list_json)
                         } else if path == format!("/repos/{repo}/releases/tags/v99.2.7-rc.7") {
-                            (200, "", rc_json)
+                            (200, rc_json)
                         } else if path == format!("/repos/{repo}/releases/tags/v99.2.6") {
-                            (200, "", stable_json)
+                            (200, stable_json)
                         } else {
-                            (404, "", r#"{"message":"Not Found"}"#.to_string())
+                            (404, r#"{"message":"Not Found"}"#.to_string())
                         };
                         let reason = if status == 200 { "OK" } else { "Not Found" };
                         let resp = format!(
-                            "HTTP/1.1 {status} {reason}\r\n{extra_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         );
                         let _ = stream.write_all(resp.as_bytes()).await;
@@ -1427,26 +1421,68 @@ mod tests {
             checked.text
         );
 
-        let brief = dispatch(
+        let brief_p1 = dispatch(
             hub.clone(),
             s.clone(),
             Kind::Harness,
             REF_UPDATE.into(),
-            json!({"action": "releases", "include_prerelease": true, "per_page": 10}),
+            json!({"action": "releases", "include_prerelease": true, "page": 1, "per_page": 1}),
             CancellationToken::new(),
             None,
         )
         .await;
-        assert!(!brief.is_error, "{}", brief.text);
-        assert!(brief.text.contains("has_more: true"), "{}", brief.text);
-        assert!(brief.text.contains("next_page: 2"), "{}", brief.text);
+        assert!(!brief_p1.is_error, "{}", brief_p1.text);
+        assert!(brief_p1.text.contains("page: 1"), "{}", brief_p1.text);
         assert!(
-            brief.text.contains("- v99.2.7-rc.7 (pre-release)"),
+            brief_p1.text.contains("has_more: true"),
             "{}",
-            brief.text
+            brief_p1.text
         );
-        assert!(brief.text.contains("- v99.2.6 (stable)"), "{}", brief.text);
-        assert!(!brief.text.contains("- Feature B"), "{}", brief.text);
+        assert!(brief_p1.text.contains("next_page: 2"), "{}", brief_p1.text);
+        assert!(
+            brief_p1.text.contains("- v99.2.7-rc.7 (pre-release)"),
+            "{}",
+            brief_p1.text
+        );
+        assert!(
+            !brief_p1.text.contains("- v99.2.6 (stable)"),
+            "{}",
+            brief_p1.text
+        );
+        assert!(!brief_p1.text.contains("- Feature B"), "{}", brief_p1.text);
+
+        let brief_p2 = dispatch(
+            hub.clone(),
+            s.clone(),
+            Kind::Harness,
+            REF_UPDATE.into(),
+            json!({"action": "releases", "include_prerelease": true, "page": 2, "per_page": 1}),
+            CancellationToken::new(),
+            None,
+        )
+        .await;
+        assert!(!brief_p2.is_error, "{}", brief_p2.text);
+        assert!(brief_p2.text.contains("page: 2"), "{}", brief_p2.text);
+        assert!(
+            brief_p2.text.contains("has_more: false"),
+            "{}",
+            brief_p2.text
+        );
+        assert!(
+            brief_p2.text.contains("next_page: none"),
+            "{}",
+            brief_p2.text
+        );
+        assert!(
+            brief_p2.text.contains("- v99.2.6 (stable)"),
+            "{}",
+            brief_p2.text
+        );
+        assert!(
+            !brief_p2.text.contains("- v99.2.7-rc.7 (pre-release)"),
+            "{}",
+            brief_p2.text
+        );
 
         let with_body = dispatch(
             hub.clone(),
