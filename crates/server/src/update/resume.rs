@@ -676,7 +676,7 @@ mod tests {
         // The session owning `pending_update_tool` is forced to `ResumeKind::None`.
         assert_eq!(kind_of("ses_updater"), ResumeKind::None);
 
-        hub.shutdown_all().await;
+        crate::ops::shutdown_all(&hub).await;
         let _ = std::fs::remove_dir_all(dir);
     }
 
