@@ -5333,7 +5333,9 @@ void TestMainWindow::floatingMiniComposerDismissesAndSummonsCleanly()
 	}());
 	QCOMPARE(findItem(ballWin->contentItem(), [](QQuickItem* item) { return item->objectName() == u"floatingComposerSummonBar"_s; }), nullptr);
 	QTRY_VERIFY(pane->property("composerShown").toBool());
+	QTRY_VERIFY(qAbs(panelRoot->scale() - 1.0) < 0.001);
 	const QPoint headerGapPt = switcher->mapToScene(QPointF(switcher->width() + 4.0, switcher->height() / 2.0)).toPoint();
+	QVERIFY(headerGapPt.y() < 44);
 	QTest::mouseMove(ballWin, headerGapPt);
 	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, headerGapPt, 20);
 	QTRY_VERIFY(!pane->property("composerShown").toBool());
