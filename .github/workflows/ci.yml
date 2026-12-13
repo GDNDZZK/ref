@@ -131,7 +131,6 @@ jobs:
         shell: bash
         env:
           QT_QPA_PLATFORM: offscreen
-          QT_FORCE_STDERR_LOGGING: "1"
           REF_GUI_REQUIRE_MERMAID: "1"
           REF_GUI_REQUIRE_MATH: "1"
         run: |
