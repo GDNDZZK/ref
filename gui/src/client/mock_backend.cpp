@@ -1,5 +1,7 @@
 #include "client/mock_backend.h"
 
+#include "client/launcher.h"
+
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLoggingCategory>
@@ -27,6 +29,7 @@ QCoro::Task<std::expected<std::unique_ptr<MockBackend>, QString>> MockBackend::s
 {
 	std::unique_ptr<MockBackend> backend(new MockBackend);
 	QProcess& process = backend->m_process;
+	process.setProcessEnvironment(launcher::cleanServerEnvironment());
 	process.setProgram(program);
 	process.setArguments({u"--mock"_s});
 	process.setStandardErrorFile(QProcess::nullDevice());

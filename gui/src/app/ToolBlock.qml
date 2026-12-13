@@ -33,7 +33,7 @@ Block {
 
 	readonly property var inputObject: ToolInfo.parse(inputJson)
 	readonly property string detail: ToolInfo.detail(toolName, inputObject)
-	readonly property bool hasContent: inputJson !== "" || rawInput !== "" || output !== "" || images.length > 0
+	readonly property bool hasContent: inputJson !== "" || rawInput !== "" || output !== "" || liveOutput !== "" || images.length > 0
 	readonly property bool hasDetails: !alwaysOpen && hasContent
 	readonly property bool awaitingPermission: toolState === ToolState.awaitingPermission
 	readonly property bool delayed: toolState === ToolState.delayed

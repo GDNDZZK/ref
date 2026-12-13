@@ -6,6 +6,7 @@
 #include "app/notification_center_type.h"
 #include "app/workspace.h"
 #include "cli/command_line.h"
+#include "client/launcher.h"
 #include "icons/app_icon.h"
 #include "icons/icon_provider.h"
 #include "notify/notifier.h"
@@ -14,6 +15,8 @@
 #include "workspace/settings.h"
 #include "workspace/state_paths.h"
 
+#include <QByteArray>
+#include <QByteArrayView>
 #include <QDir>
 #include <QEvent>
 #include <QGuiApplication>
@@ -42,19 +45,47 @@ constexpr std::chrono::milliseconds SmokeTimeout = 30s;
 // warnings about them show up on stderr before the program exits.
 constexpr std::chrono::milliseconds SmokeSettle = 400ms;
 
-constexpr auto ScaleFactorEnvVar = "QT_SCALE_FACTOR";
 constexpr double UiScaleEpsilon = 1e-6;
 
 void applyStartupUiScale(const QString& settingsPath)
 {
+	using refgui::client::launcher::ScaleBaseEnvVar;
+	using refgui::client::launcher::ScaleBaseUnsetValue;
+	using refgui::client::launcher::ScaleFactorEnvVar;
+
+	QByteArray baseRaw;
+	if(!qEnvironmentVariableIsSet(ScaleBaseEnvVar))
+	{
+		const QByteArray externalBase = qgetenv(ScaleFactorEnvVar);
+		qputenv(ScaleBaseEnvVar, externalBase.isEmpty() ? QByteArrayView(ScaleBaseUnsetValue) : QByteArrayView(externalBase));
+		baseRaw = externalBase;
+	}
+	else
+	{
+		baseRaw = qgetenv(ScaleBaseEnvVar);
+		if(baseRaw == QByteArrayView(ScaleBaseUnsetValue))
+		{
+			baseRaw.clear();
+		}
+	}
+
 	const double startupUiScale = refgui::workspace::Settings::readUiScaleOnly(settingsPath);
 	if(qAbs(startupUiScale - refgui::workspace::Settings::DefaultUiScale) <= UiScaleEpsilon)
 	{
+		if(baseRaw.isEmpty())
+		{
+			qunsetenv(ScaleFactorEnvVar);
+		}
+		else
+		{
+			qputenv(ScaleFactorEnvVar, baseRaw);
+		}
 		return;
 	}
+
 	double combined = startupUiScale;
 	bool ok = false;
-	const double base = qEnvironmentVariable(ScaleFactorEnvVar).toDouble(&ok);
+	const double base = baseRaw.toDouble(&ok);
 	if(ok && std::isfinite(base) && base > 0.0)
 	{
 		combined = base * startupUiScale;

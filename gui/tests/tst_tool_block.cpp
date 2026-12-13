@@ -11,6 +11,7 @@
 #include <QCoreApplication>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QPointer>
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QQuickItem>
@@ -155,6 +156,7 @@ private slots:
 	void findBodyShowsQueryBoxAndHorizontallyScrollsLongCriteria();
 	void findBodyShowsOutputTextOnErrorAndZeroMatches();
 	void bashBodyShowsTimeoutAndCwdBeforeCompletion();
+	void genericBodyShowsLiveOutputWhileRunning();
 };
 
 void TestToolBlock::initTestCase()
@@ -2035,6 +2037,111 @@ void TestToolBlock::bashBodyShowsTimeoutAndCwdBeforeCompletion()
 	QTRY_VERIFY(timeoutChip->isVisible() && cwdChip->isVisible());
 	QCOMPARE(timeoutChip->property("text").toString(), u"timeout 45s"_s);
 	QCOMPARE(cwdChip->property("text").toString(), u"cwd /tmp/work"_s);
+	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
+}
+
+void TestToolBlock::genericBodyShowsLiveOutputWhileRunning()
+{
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+
+	const auto updatePart = [](ToolState state, const std::optional<QString>& output = std::nullopt, const QJsonObject& meta = {}, const QJsonValue& input = {}) {
+		return refgui::proto::ToolPart{
+			.callId = u"call-update"_s,
+			.name = u"ref_update"_s,
+			.purpose = u"Apply update"_s,
+			.input = input,
+			.state = state,
+			.output = output,
+			.meta = meta,
+			.time = refgui::test::StartTime,
+		};
+	};
+
+	ConversationModel model;
+	model.reset({
+		refgui::test::user(u"u1"_s, u"Apply update"_s),
+		refgui::test::assistant(u"a1"_s, {updatePart(ToolState::Running, std::nullopt, QJsonObject{{u"live_output"_s, u"Downloading v0.2.8 (45%)"_s}})}, false),
+	});
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/ChatView.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	window.show();
+
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* view = qobject_cast<QQuickItem*>(created.get());
+	QVERIFY(view);
+	view->setParentItem(window.contentItem());
+	view->setWidth(WindowWidth);
+	view->setHeight(WindowHeight);
+	view->setProperty("model", QVariant::fromValue<QObject*>(&model));
+
+	int toolRow = -1;
+	for(int row = 0; row < model.rowCount(); ++row)
+	{
+		if(model.index(row).data(ConversationModel::KindRole).toString() == u"tool"_s)
+		{
+			toolRow = row;
+			break;
+		}
+	}
+	QVERIFY(toolRow >= 0);
+
+	QQuickItem* toolBlock = nullptr;
+	QTRY_VERIFY([&] {
+		QMetaObject::invokeMethod(view, "itemAtIndex", Q_RETURN_ARG(QQuickItem*, toolBlock), Q_ARG(int, toolRow));
+		return toolBlock != nullptr;
+	}());
+	QVERIFY(toolBlock->property("hasContent").toBool());
+	QVERIFY(QMetaObject::invokeMethod(toolBlock, "toggleExpanded"));
+	QVERIFY(toolBlock->property("open").toBool());
+
+	const auto findByName = [](QQuickItem* root, const QString& name) -> QQuickItem* {
+		const std::function<QQuickItem*(QQuickItem*)> walk = [&](QQuickItem* item) -> QQuickItem* {
+			if(!item)
+				return nullptr;
+			if(item->objectName() == name)
+				return item;
+			for(QQuickItem* child : item->childItems())
+			{
+				if(QQuickItem* found = walk(child))
+					return found;
+			}
+			return nullptr;
+		};
+		return walk(root);
+	};
+
+	QPointer<QQuickItem> outputText;
+	QTRY_VERIFY([&] {
+		outputText = findByName(toolBlock, u"toolOutputText"_s);
+		return outputText && outputText->isVisible();
+	}());
+	QCOMPARE(outputText->property("text").toString(), u"Downloading v0.2.8 (45%)"_s);
+	QVERIFY(!outputText->property("copyable").toBool());
+
+	model.setPart(u"a1"_s, 0, updatePart(ToolState::Running, std::nullopt, QJsonObject{{u"live_output"_s, u"Verifying checksum..."_s}}));
+	QTRY_VERIFY(outputText && outputText->property("text").toString() == u"Verifying checksum..."_s);
+	QVERIFY(!outputText->property("copyable").toBool());
+
+	model.setPart(u"a1"_s, 0, updatePart(ToolState::Done, u"Update ready"_s, QJsonObject{{u"live_output"_s, u"stale"_s}}));
+	QTRY_VERIFY(outputText && outputText->property("text").toString() == u"Update ready"_s);
+	QVERIFY(outputText->property("copyable").toBool());
+
+	// Keep a non-empty input when testing the "(no output)" fallback so hasContent stays true and body stays open.
+	model.setPart(u"a1"_s, 0, updatePart(ToolState::Done, std::nullopt, QJsonObject{}, QJsonObject{{u"action"_s, u"apply"_s}}));
+	QVERIFY(toolBlock->property("hasContent").toBool());
+	QVERIFY(toolBlock->property("open").toBool());
+	QTRY_VERIFY([&] {
+		outputText = findByName(toolBlock, u"toolOutputText"_s);
+		return outputText && outputText->isVisible() && outputText->property("text").toString() == u"(no output)"_s;
+	}());
+	QVERIFY(!outputText->property("copyable").toBool());
+
 	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
 }
 

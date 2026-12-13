@@ -97,6 +97,7 @@ QString startFailure(const QProcess& process)
 std::expected<void, QString> spawnServer(quint16 port)
 {
 	QProcess process;
+	process.setProcessEnvironment(cleanServerEnvironment());
 	process.setProgram(serverBinary());
 	process.setArguments({u"--port"_s, QString::number(port), u"--idle-timeout"_s, u"0"_s});
 	process.setStandardInputFile(QProcess::nullDevice());
@@ -250,6 +251,26 @@ quint16 pickFreePort()
 		}
 	}
 	return 0;
+}
+
+QProcessEnvironment cleanServerEnvironment(QProcessEnvironment env)
+{
+	const QLatin1StringView baseKey(ScaleBaseEnvVar);
+	const QLatin1StringView scaleKey(ScaleFactorEnvVar);
+	if(env.contains(baseKey))
+	{
+		const QString base = env.value(baseKey);
+		env.remove(baseKey);
+		if(base.isEmpty() || base == QLatin1StringView(ScaleBaseUnsetValue))
+		{
+			env.remove(scaleKey);
+		}
+		else
+		{
+			env.insert(scaleKey, base);
+		}
+	}
+	return env;
 }
 
 } // namespace refgui::client::launcher
