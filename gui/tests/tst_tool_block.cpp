@@ -1665,7 +1665,7 @@ void TestToolBlock::grepBodyShowsFilterChipsWhileRunningAndWithoutMatches()
 	QWheelEvent wheelHoriz(flickCenter, window.mapToGlobal(flickCenter), QPoint(), QPoint(-120, 0),
 	                       Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
 	QCoreApplication::sendEvent(&window, &wheelHoriz);
-	QVERIFY(wheelHoriz.isAccepted());
+	QVERIFY(wheelHoriz.allPointsAccepted());
 	QCOMPARE(flick->property("contentX").toReal(), std::min(maxX, 48.0));
 	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
 }
@@ -1811,7 +1811,7 @@ void TestToolBlock::findBodyShowsQueryBoxAndHorizontallyScrollsLongCriteria()
 	QWheelEvent wheelHoriz(flickCenter, window.mapToGlobal(flickCenter), QPoint(), QPoint(-120, 0),
 	                       Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
 	QCoreApplication::sendEvent(&window, &wheelHoriz);
-	QVERIFY(wheelHoriz.isAccepted());
+	QVERIFY(wheelHoriz.allPointsAccepted());
 	QCOMPARE(flick->property("contentX").toReal(), std::min(maxX, 48.0));
 	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
 }
