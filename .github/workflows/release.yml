@@ -305,3 +305,25 @@ jobs:
           else
             gh release create "$TAG" dist/* --verify-tag ${prerelease_flag[@]+"${prerelease_flag[@]}"} --generate-notes --title "$TAG"
           fi
+
+  # Syncs static release metadata to the orphan `release-meta` branch after publishing.
+  sync-meta:
+    name: sync release metadata
+    needs: publish
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: release-meta
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Sync release metadata
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/publish-release-meta.sh

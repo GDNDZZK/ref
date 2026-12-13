@@ -4,7 +4,7 @@ name: CI
 
 on:
   push:
-    branches: ["**"]
+    branches: ["**", "!release-meta"]
   pull_request:
 
 # A newer push to the same branch cancels the older run.

@@ -1,0 +1,29 @@
+name: Sync Release Metadata
+
+on:
+  release:
+    types: [published, edited, deleted, prereleased, released]
+  workflow_dispatch:
+
+concurrency:
+  group: release-meta
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    name: sync release metadata
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch || 'main' }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Sync release metadata
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/publish-release-meta.sh
