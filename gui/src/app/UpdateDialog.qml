@@ -329,7 +329,7 @@ FocusScope {
 						radius: 11
 						color: Theme.diffAddedBackground
 						border.color: Theme.success
-						width: Math.min(updatedBannerText.implicitWidth + 35, Math.max(0, titleRow.width - titleText.width - titleRow.spacing))
+						width: Math.min(updatedBannerText.implicitWidth + 37, Math.max(0, titleRow.width - titleText.width - titleRow.spacing))
 						clip: true
 
 						Row {
@@ -340,7 +340,7 @@ FocusScope {
 							Icon {
 								anchors.verticalCenter: parent.verticalCenter
 								name: "check"
-								size: 14
+								size: 16
 								color: Theme.successText
 							}
 
@@ -352,7 +352,7 @@ FocusScope {
 								color: Theme.successText
 								font { pixelSize: Theme.microFontSize; bold: true }
 								elide: Text.ElideRight
-								width: Math.min(implicitWidth, Math.max(0, updatedBanner.width - 35))
+								width: Math.min(implicitWidth, Math.max(0, updatedBanner.width - 37))
 							}
 						}
 					}

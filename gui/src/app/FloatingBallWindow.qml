@@ -953,18 +953,21 @@ Item {
 				}
 
 				TapHandler {
-					acceptedButtons: Qt.LeftButton | Qt.RightButton
-					onTapped: (eventPoint, button) => {
+					acceptedButtons: Qt.LeftButton
+					onTapped: eventPoint => {
 						if (root.overHeaderInteractive(eventPoint.scenePosition))
 							return
-						if (button === Qt.LeftButton && root.activeSession !== null) {
-							if (root.composerDismissed)
-								root.summonMiniComposer()
-							else
-								root.dismissMiniComposer()
-						} else {
+						if (root.activeSession !== null && root.composerDismissed)
+							root.summonMiniComposer()
+						else
 							root.dismissMiniComposer()
-						}
+					}
+				}
+				TapHandler {
+					acceptedButtons: Qt.RightButton
+					onTapped: eventPoint => {
+						if (!root.overHeaderInteractive(eventPoint.scenePosition))
+							root.dismissMiniComposer()
 					}
 				}
 
