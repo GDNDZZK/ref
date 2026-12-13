@@ -6,9 +6,6 @@ use std::path::{Path, PathBuf};
 use crate::update::github::GithubAsset;
 use crate::update::semver;
 
-/// Checksum manifest filename uploaded alongside every GitHub release.
-pub const SHA256SUMS_NAME: &str = "SHA256SUMS";
-
 /// Release package flavor detected from the running installation directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackageKind {
@@ -56,7 +53,7 @@ pub fn expected_archive_name(kind: PackageKind, tag: &str, target: &str) -> Stri
     format!("{}-{tag}-{target}.{ext}", kind.asset_prefix())
 }
 
-/// True when `assets` contains both the expected package archive and `SHA256SUMS`.
+/// True when `assets` contains the expected package archive with a valid SHA-256 digest.
 pub fn release_has_matching_assets(
     assets: &[GithubAsset],
     kind: PackageKind,
@@ -64,9 +61,9 @@ pub fn release_has_matching_assets(
     target: &str,
 ) -> bool {
     let expected = expected_archive_name(kind, tag, target);
-    let has_archive = assets.iter().any(|a| a.name == expected);
-    let has_sums = assets.iter().any(|a| a.name == SHA256SUMS_NAME);
-    has_archive && has_sums
+    assets
+        .iter()
+        .any(|a| a.name == expected && a.normalized_sha256().is_some())
 }
 
 /// Detects the installation layout of the currently running `ref-server` executable.
@@ -176,7 +173,7 @@ pub struct EligibilityInput<'a> {
 /// 2. Release build (`is_release_build()` && NOT `--mock`)
 /// 3. Local loopback connection (`conn.is_local`)
 /// 4. Install directory detected and genuinely writable
-/// 5. Target release assets include both expected archive and `SHA256SUMS`
+/// 5. Target release assets include the expected archive with a valid SHA-256 digest
 pub fn evaluate_eligibility(input: &EligibilityInput<'_>) -> (bool, Option<String>) {
     if input.is_mock {
         return (false, Some("Disabled in mock mode".into()));
@@ -290,26 +287,41 @@ mod tests {
             expected_archive_name(PackageKind::Gui, "v0.2.7", "x86_64-pc-windows-msvc"),
             "ref-gui-v0.2.7-x86_64-pc-windows-msvc.zip"
         );
-        let assets = vec![
-            GithubAsset {
-                name: "ref-tui-v0.2.7-x86_64-unknown-linux-gnu.tar.gz".into(),
-                browser_download_url: "https://example.test/a".into(),
-                size: 100,
-            },
-            GithubAsset {
-                name: "SHA256SUMS".into(),
-                browser_download_url: "https://example.test/sums".into(),
-                size: 20,
-            },
-        ];
+        let valid_sha = "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef";
+        let valid_assets = vec![GithubAsset {
+            name: "ref-tui-v0.2.7-x86_64-unknown-linux-gnu.tar.gz".into(),
+            url: "https://example.test/a".into(),
+            size: 100,
+            sha256: Some(valid_sha.into()),
+        }];
         assert!(release_has_matching_assets(
-            &assets,
+            &valid_assets,
             PackageKind::Tui,
             "v0.2.7",
             "x86_64-unknown-linux-gnu"
         ));
+
+        let missing_sha = vec![GithubAsset {
+            name: "ref-tui-v0.2.7-x86_64-unknown-linux-gnu.tar.gz".into(),
+            url: "https://example.test/a".into(),
+            size: 100,
+            sha256: None,
+        }];
         assert!(!release_has_matching_assets(
-            &assets[..1],
+            &missing_sha,
+            PackageKind::Tui,
+            "v0.2.7",
+            "x86_64-unknown-linux-gnu"
+        ));
+
+        let invalid_sha = vec![GithubAsset {
+            name: "ref-tui-v0.2.7-x86_64-unknown-linux-gnu.tar.gz".into(),
+            url: "https://example.test/a".into(),
+            size: 100,
+            sha256: Some("not-a-valid-sha256".into()),
+        }];
+        assert!(!release_has_matching_assets(
+            &invalid_sha,
             PackageKind::Tui,
             "v0.2.7",
             "x86_64-unknown-linux-gnu"

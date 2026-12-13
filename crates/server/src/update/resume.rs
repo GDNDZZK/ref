@@ -4,10 +4,11 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ref_proto::Message;
+use ref_proto::{Message, MessageSource, SessionStatus, ToolState};
 use serde::{Deserialize, Serialize};
 
 use crate::hub::Hub;
+use crate::session::{Session, SessionState, user_message};
 use crate::util::write_atomic;
 
 /// TTL for `update-resume.json` and `update-result.json` (10 minutes).
@@ -18,11 +19,35 @@ const MAX_FUTURE_SKEW_MS: i64 = 60 * 1000;
 const RESUME_FILE: &str = "update-resume.json";
 const RESULT_FILE: &str = "update-result.json";
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResumeKind {
+    #[default]
+    None,
+    Continue,
+    Reprompt {
+        wait_kind: String,
+        detail: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingUpdateTool {
+    pub session_id: String,
+    pub message_id: String,
+    pub call_id: String,
+    pub part_index: usize,
+    pub from_version: String,
+    pub to_version: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SuspendedSession {
     pub id: String,
     #[serde(default)]
     pub queue: Vec<Message>,
+    #[serde(default)]
+    pub kind: ResumeKind,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,8 +57,9 @@ pub struct UpdateResume {
     pub updated_to: String,
     #[serde(default)]
     pub sessions: Vec<SuspendedSession>,
+    #[serde(default)]
+    pub pending_update_tool: Option<PendingUpdateTool>,
 }
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateResultFile {
     pub created_at_ms: i64,
@@ -50,14 +76,53 @@ pub fn result_path(state_dir: &Path) -> PathBuf {
     state_dir.join(RESULT_FILE)
 }
 
-/// Captures all live sessions and their pending queues, clearing in-memory queues and marking
-/// every live session for persistence so `ops::shutdown_all` saves them cleanly without
-/// duplicating queued messages or restarting runs during shutdown.
+fn infer_resume_kind(st: &SessionState) -> ResumeKind {
+    match &st.info.status {
+        SessionStatus::Idle => ResumeKind::None,
+        SessionStatus::Busy
+        | SessionStatus::Running
+        | SessionStatus::Retrying { .. }
+        | SessionStatus::Compacting => ResumeKind::Continue,
+        SessionStatus::WaitingPermission => {
+            let tools: Vec<&str> = st.perms.iter().map(|p| p.request.tool.as_str()).collect();
+            let detail = if tools.is_empty() {
+                "permission".to_string()
+            } else {
+                tools.join(", ")
+            };
+            ResumeKind::Reprompt {
+                wait_kind: "permission".into(),
+                detail,
+            }
+        }
+        SessionStatus::WaitingQuestion => {
+            let headers: Vec<&str> = st
+                .questions
+                .iter()
+                .flat_map(|q| q.request.questions.iter().map(|qq| qq.header.as_str()))
+                .collect();
+            let detail = if headers.is_empty() {
+                "question".to_string()
+            } else {
+                headers.join(", ")
+            };
+            ResumeKind::Reprompt {
+                wait_kind: "question".into(),
+                detail,
+            }
+        }
+    }
+}
+
+/// Captures all live sessions, their resume kinds, and pending queues, clearing in-memory queues
+/// and marking every live session for persistence so `ops::shutdown_all` saves them cleanly
+/// without duplicating queued messages or restarting runs during shutdown.
 pub fn suspend_live_sessions(
     hub: &Hub,
     state_dir: &Path,
     from_version: &str,
     to_version: &str,
+    pending_tool: Option<PendingUpdateTool>,
 ) -> anyhow::Result<UpdateResume> {
     let mut sessions = Vec::new();
     for s in hub.sessions() {
@@ -66,10 +131,19 @@ pub fn suspend_live_sessions(
             continue;
         }
         st.force_persist = true;
+        let is_pending_tool_session = pending_tool
+            .as_ref()
+            .is_some_and(|pt| pt.session_id == s.id);
+        let kind = if is_pending_tool_session {
+            ResumeKind::None
+        } else {
+            infer_resume_kind(&st)
+        };
         let queue: Vec<Message> = st.queue.drain(..).collect();
         sessions.push(SuspendedSession {
             id: s.id.clone(),
             queue,
+            kind,
         });
     }
     let resume = UpdateResume {
@@ -77,6 +151,7 @@ pub fn suspend_live_sessions(
         updated_from: from_version.to_string(),
         updated_to: to_version.to_string(),
         sessions,
+        pending_update_tool: pending_tool,
     };
     if let Err(e) = write_resume(state_dir, &resume) {
         restore_suspended_queues(hub, resume.sessions);
@@ -189,13 +264,86 @@ fn should_mark_just_updated(had_error: bool, current_version: &str, expected_tar
     !current.is_empty() && current == target
 }
 
+fn settle_pending_update_tool(
+    pt: &PendingUpdateTool,
+    update_succeeded: bool,
+    error_text: Option<&str>,
+) -> (ToolState, ref_tools::ToolOutput) {
+    if update_succeeded {
+        return (
+            ToolState::Done,
+            ref_tools::ToolOutput::ok(format!(
+                "Updated successfully from {} to {}.",
+                pt.from_version,
+                ref_proto::APP_VERSION
+            )),
+        );
+    }
+    let text = match error_text {
+        Some(err) => format!(
+            "Update from {} to {} failed: {err}",
+            pt.from_version, pt.to_version
+        ),
+        None => format!(
+            "Update from {} to {} did not complete; still running {}.",
+            pt.from_version,
+            pt.to_version,
+            ref_proto::APP_VERSION
+        ),
+    };
+    (ToolState::Error, ref_tools::ToolOutput::err(text))
+}
+
+fn resume_restored_session(
+    hub: &Arc<Hub>,
+    session: &Arc<Session>,
+    kind: ResumeKind,
+    pending: Option<&PendingUpdateTool>,
+    update_succeeded: bool,
+    error_text: Option<&str>,
+) {
+    if let Some(pt) = pending {
+        let (state, out) = settle_pending_update_tool(pt, update_succeeded, error_text);
+        // `ops::get_or_load` marks unfinished tools as `Cancelled` on load; `finish_tool` overwrites it to final `Done`/`Error`.
+        crate::engine::finish_tool(hub, session, &pt.message_id, pt.part_index, state, out);
+        crate::ops::persist(hub, session);
+        crate::engine::resume_run(hub, session);
+        return;
+    }
+    match kind {
+        ResumeKind::Continue => {
+            let msg = user_message(
+                MessageSource::Reminder,
+                "[Reminder] This session was paused for a ref update restart and has been restored. Check the current state and continue your work from where you left off."
+                    .to_string(),
+                vec![],
+            );
+            crate::engine::submit(hub, session, msg);
+        }
+        ResumeKind::Reprompt { wait_kind, detail } => {
+            let text = format!(
+                "[Reminder] This session was paused for a ref update restart while waiting for user input ({wait_kind}: {detail}). Re-issue the pending {wait_kind} request for confirmation without skipping it."
+            );
+            let msg = user_message(MessageSource::Reminder, text, vec![]);
+            crate::engine::submit(hub, session, msg);
+        }
+        ResumeKind::None => {
+            if !session.lock().queue.is_empty() {
+                crate::engine::resume_run(hub, session);
+            }
+        }
+    }
+}
+
 /// Called right after `ref_server::start` (non-mock): consumes `update-result.json` and
-/// `update-resume.json`, restores live sessions + pending queues, and records update status.
+/// `update-resume.json`, restores live sessions + pending queues, settles any deferred update
+/// tool call, and resumes interrupted sessions.
 pub async fn restore_after_update(hub: &Arc<Hub>) {
     let Some(state_dir) = hub.opts.state_dir.as_deref() else {
         return;
     };
     let update_err = consume_result(state_dir);
+    let error_text = update_err.as_ref().map(|r| r.error.clone());
     let had_error = if let Some(res) = update_err {
         tracing::warn!(
             from = %res.from_version,
@@ -212,6 +360,10 @@ pub async fn restore_after_update(hub: &Arc<Hub>) {
     let Some(resume) = consume_resume(state_dir) else {
         return;
     };
+
+    let update_succeeded =
+        should_mark_just_updated(had_error, ref_proto::APP_VERSION, &resume.updated_to);
+    let pending_tool = resume.pending_update_tool.as_ref();
 
     let mut restored = 0usize;
     for entry in resume.sessions {
@@ -234,11 +386,21 @@ pub async fn restore_after_update(hub: &Arc<Hub>) {
                     }
                     if restored_queue {
                         st.force_persist = true;
+                        crate::engine::emit_queue(hub, &session, &st);
                     }
                 }
                 if restored_queue {
                     crate::ops::persist(hub, &session);
                 }
+                let matched_tool = pending_tool.filter(|pt| pt.session_id == entry.id);
+                resume_restored_session(
+                    hub,
+                    &session,
+                    entry.kind,
+                    matched_tool,
+                    update_succeeded,
+                    error_text.as_deref(),
+                );
                 restored += 1;
             }
             Err(e) => {
@@ -252,7 +414,7 @@ pub async fn restore_after_update(hub: &Arc<Hub>) {
         to = %resume.updated_to,
         "restored live sessions after restart"
     );
-    if should_mark_just_updated(had_error, ref_proto::APP_VERSION, &resume.updated_to) {
+    if update_succeeded {
         hub.update.set_just_updated_from(Some(resume.updated_from));
     }
 }
@@ -260,7 +422,12 @@ pub async fn restore_after_update(hub: &Arc<Hub>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ref_proto::{MessageSource, Part, Role};
+    use crate::session::{PendingPerm, PendingQuestion};
+    use ref_config::Config;
+    use ref_proto::{
+        Part, PermissionRequest, Question, QuestionRequest, Role, SessionInfo, UpdatePhase,
+    };
+    use serde_json::json;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -271,6 +438,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn test_session(
+        id: &str,
+        cwd: &str,
+        status: SessionStatus,
+        messages: Vec<Message>,
+    ) -> Arc<Session> {
+        Session::new(
+            SessionInfo {
+                id: id.into(),
+                name: id.into(),
+                title: String::new(),
+                agent: "ref".into(),
+                model: ref_proto::ModelRef::default(),
+                cwd: cwd.into(),
+                created_at: 0,
+                updated_at: 0,
+                status,
+                attached: 0,
+                live: true,
+                parent: None,
+                must_report: false,
+                context: Default::default(),
+                todos: Vec::new(),
+                busy_since: None,
+                last_error: None,
+                pinned_at: None,
+                closed_at: None,
+            },
+            messages,
+            Arc::new(Config::default()),
+            false,
+            false,
+        )
     }
 
     #[test]
@@ -299,7 +501,9 @@ mod tests {
             sessions: vec![SuspendedSession {
                 id: "ses_abc".into(),
                 queue: vec![msg],
+                kind: ResumeKind::Continue,
             }],
+            pending_update_tool: None,
         };
         write_resume(&dir, &resume).unwrap();
         assert!(resume_path(&dir).exists());
@@ -309,6 +513,7 @@ mod tests {
         assert_eq!(loaded.updated_from, "0.2.6");
         assert_eq!(loaded.sessions.len(), 1);
         assert_eq!(loaded.sessions[0].queue.len(), 1);
+        assert_eq!(loaded.sessions[0].kind, ResumeKind::Continue);
         assert!(!resume_path(&dir).exists());
         assert!(consume_resume_at(&dir, now + 5_000).is_none());
 
@@ -318,6 +523,311 @@ mod tests {
         assert!(!resume_path(&dir).exists());
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resume_kind_and_pending_tool_serde_and_legacy_compat() {
+        let pt = PendingUpdateTool {
+            session_id: "ses_upd".into(),
+            message_id: "msg_upd".into(),
+            call_id: "call_1".into(),
+            part_index: 2,
+            from_version: "0.2.6".into(),
+            to_version: "0.2.7".into(),
+        };
+        let resume = UpdateResume {
+            created_at_ms: 1_760_000_000_000,
+            updated_from: "0.2.6".into(),
+            updated_to: "0.2.7".into(),
+            sessions: vec![
+                SuspendedSession {
+                    id: "ses_none".into(),
+                    queue: vec![],
+                    kind: ResumeKind::None,
+                },
+                SuspendedSession {
+                    id: "ses_cont".into(),
+                    queue: vec![],
+                    kind: ResumeKind::Continue,
+                },
+                SuspendedSession {
+                    id: "ses_rep".into(),
+                    queue: vec![],
+                    kind: ResumeKind::Reprompt {
+                        wait_kind: "permission".into(),
+                        detail: "bash".into(),
+                    },
+                },
+            ],
+            pending_update_tool: Some(pt.clone()),
+        };
+        let raw = serde_json::to_string(&resume).unwrap();
+        let decoded: UpdateResume = serde_json::from_str(&raw).unwrap();
+        assert_eq!(decoded.sessions[0].kind, ResumeKind::None);
+        assert_eq!(decoded.sessions[1].kind, ResumeKind::Continue);
+        assert_eq!(
+            decoded.sessions[2].kind,
+            ResumeKind::Reprompt {
+                wait_kind: "permission".into(),
+                detail: "bash".into(),
+            }
+        );
+        assert_eq!(decoded.pending_update_tool, Some(pt));
+
+        // Legacy JSON without `kind` or `pending_update_tool` deserializes with defaults.
+        let legacy = r#"{
+            "created_at_ms": 1760000000000,
+            "updated_from": "0.2.5",
+            "updated_to": "0.2.6",
+            "sessions": [{ "id": "ses_legacy", "queue": [] }]
+        }"#;
+        let parsed: UpdateResume = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.sessions.len(), 1);
+        assert_eq!(parsed.sessions[0].kind, ResumeKind::None);
+        assert_eq!(parsed.pending_update_tool, None);
+    }
+
+    #[test]
+    fn suspend_live_sessions_infers_kinds_and_deduplicates_pending_tool() {
+        let dir = temp_dir("suspend-kinds");
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let mut opts = crate::HubOptions::new(dir.join("data"));
+        opts.home = None;
+        opts.state_dir = Some(state_dir.clone());
+        let hub = Hub::new(opts);
+
+        let cwd = dir.to_string_lossy().to_string();
+        let s_idle = test_session("ses_idle", &cwd, SessionStatus::Idle, vec![]);
+        let s_busy = test_session("ses_busy", &cwd, SessionStatus::Busy, vec![]);
+        let s_perm = test_session("ses_perm", &cwd, SessionStatus::WaitingPermission, vec![]);
+        s_perm.lock().perms.push(PendingPerm {
+            request: PermissionRequest {
+                session_id: "ses_perm".into(),
+                message_id: "msg_p".into(),
+                call_id: "call_p".into(),
+                tool: "bash".into(),
+                purpose: "run tests".into(),
+                input: json!({}),
+                time: 0,
+                preview: None,
+            },
+            tx: None,
+        });
+        let s_q = test_session("ses_q", &cwd, SessionStatus::WaitingQuestion, vec![]);
+        s_q.lock().questions.push(PendingQuestion {
+            request: QuestionRequest {
+                session_id: "ses_q".into(),
+                message_id: "msg_q".into(),
+                call_id: "call_q".into(),
+                questions: vec![Question {
+                    question: "Which target?".into(),
+                    header: "Target".into(),
+                    options: vec![],
+                    multiple: false,
+                    custom: true,
+                }],
+                time: 0,
+            },
+            tx: None,
+        });
+        let s_updater = test_session("ses_updater", &cwd, SessionStatus::Running, vec![]);
+
+        for s in [&s_idle, &s_busy, &s_perm, &s_q, &s_updater] {
+            hub.insert_session(s.clone());
+        }
+
+        let pt = PendingUpdateTool {
+            session_id: "ses_updater".into(),
+            message_id: "msg_u".into(),
+            call_id: "call_u".into(),
+            part_index: 0,
+            from_version: "0.2.6".into(),
+            to_version: "0.2.7".into(),
+        };
+        let suspended =
+            suspend_live_sessions(&hub, &state_dir, "0.2.6", "0.2.7", Some(pt.clone())).unwrap();
+        assert_eq!(suspended.pending_update_tool, Some(pt));
+
+        let kind_of = |id: &str| {
+            suspended
+                .sessions
+                .iter()
+                .find(|e| e.id == id)
+                .map(|e| e.kind.clone())
+                .unwrap()
+        };
+        assert_eq!(kind_of("ses_idle"), ResumeKind::None);
+        assert_eq!(kind_of("ses_busy"), ResumeKind::Continue);
+        assert_eq!(
+            kind_of("ses_perm"),
+            ResumeKind::Reprompt {
+                wait_kind: "permission".into(),
+                detail: "bash".into(),
+            }
+        );
+        assert_eq!(
+            kind_of("ses_q"),
+            ResumeKind::Reprompt {
+                wait_kind: "question".into(),
+                detail: "Target".into(),
+            }
+        );
+        // The session owning `pending_update_tool` is forced to `ResumeKind::None`.
+        assert_eq!(kind_of("ses_updater"), ResumeKind::None);
+
+        drop(hub);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn restore_after_update_settles_pending_tool_success_and_failure() {
+        async fn run_case(
+            name: &str,
+            updated_to: &str,
+            result_error: Option<&str>,
+        ) -> (ToolState, String, UpdatePhase, Option<String>) {
+            let dir = temp_dir(name);
+            let data_dir = dir.join("data");
+            let state_dir = dir.join("state");
+            std::fs::create_dir_all(&state_dir).unwrap();
+            let cwd = dir.to_string_lossy().to_string();
+
+            // Persist a session with an in-flight `ref_update(action="apply")` tool call.
+            {
+                let mut opts = crate::HubOptions::new(data_dir.clone());
+                opts.home = None;
+                opts.state_dir = Some(state_dir.clone());
+                let hub = Hub::new(opts);
+                let msg = Message {
+                    id: "msg_upd".into(),
+                    role: Role::Assistant,
+                    time: 100,
+                    time_end: Some(100),
+                    source: MessageSource::Human,
+                    parts: vec![Part::Tool {
+                        call_id: "call_upd".into(),
+                        name: "ref_update".into(),
+                        purpose: "apply update".into(),
+                        input: json!({"action": "apply"}),
+                        raw_input: r#"{"action":"apply"}"#.into(),
+                        state: ToolState::Running,
+                        output: None,
+                        meta: None,
+                        images: vec![],
+                        time: 100,
+                        time_end: None,
+                        run_at: None,
+                        provider_data: None,
+                    }],
+                    model: None,
+                    agent: Some("ref".into()),
+                    usage: None,
+                    error: None,
+                };
+                let s = test_session("ses_upd", &cwd, SessionStatus::Running, vec![msg]);
+                s.lock().force_persist = true;
+                hub.store.save(s.persisted());
+                hub.store.flush().unwrap();
+            }
+
+            let now = ref_proto::now_ms();
+            let pt = PendingUpdateTool {
+                session_id: "ses_upd".into(),
+                message_id: "msg_upd".into(),
+                call_id: "call_upd".into(),
+                part_index: 0,
+                from_version: "0.2.6".into(),
+                to_version: updated_to.into(),
+            };
+            let resume = UpdateResume {
+                created_at_ms: now,
+                updated_from: "0.2.6".into(),
+                updated_to: updated_to.into(),
+                sessions: vec![SuspendedSession {
+                    id: "ses_upd".into(),
+                    queue: vec![],
+                    kind: ResumeKind::None,
+                }],
+                pending_update_tool: Some(pt),
+            };
+            write_resume(&state_dir, &resume).unwrap();
+            if let Some(err) = result_error {
+                write_result(
+                    &state_dir,
+                    &UpdateResultFile {
+                        created_at_ms: now,
+                        from_version: "0.2.6".into(),
+                        to_version: updated_to.into(),
+                        error: err.into(),
+                    },
+                )
+                .unwrap();
+            }
+
+            let mut opts = crate::HubOptions::new(data_dir);
+            opts.home = None;
+            opts.state_dir = Some(state_dir);
+            let hub = Hub::new(opts);
+            restore_after_update(&hub).await;
+
+            let s = hub.session("ses_upd").expect("session restored");
+            let (tool_state, tool_output) = {
+                let st = s.lock();
+                let mi = st.find_message("msg_upd").expect("assistant msg present");
+                match &st.messages[mi].parts[0] {
+                    Part::Tool { state, output, .. } => {
+                        (*state, output.clone().unwrap_or_default())
+                    }
+                    other => panic!("unexpected part: {other:?}"),
+                }
+            };
+            let upd_status = hub.update.status_for(true);
+            crate::ops::shutdown_all(&hub).await;
+            drop(s);
+            drop(hub);
+            let _ = std::fs::remove_dir_all(dir);
+            (
+                tool_state,
+                tool_output,
+                upd_status.phase,
+                upd_status.just_updated_from,
+            )
+        }
+
+        // 1. Success: running version matches updated_to without error.
+        let (st_ok, out_ok, _phase_ok, just_ok) =
+            run_case("settle-ok", ref_proto::APP_VERSION, None).await;
+        assert_eq!(st_ok, ToolState::Done);
+        assert_eq!(
+            out_ok,
+            format!(
+                "Updated successfully from 0.2.6 to {}.",
+                ref_proto::APP_VERSION
+            )
+        );
+        assert_eq!(just_ok.as_deref(), Some("0.2.6"));
+
+        // 2. Failure with update-result.json error file.
+        let (st_err, out_err, phase_err, just_err) =
+            run_case("settle-err", "0.2.7", Some("file locked")).await;
+        assert_eq!(st_err, ToolState::Error);
+        assert_eq!(out_err, "Update from 0.2.6 to 0.2.7 failed: file locked");
+        assert_eq!(phase_err, UpdatePhase::Error);
+        assert_eq!(just_err, None);
+
+        // 3. Failure without error file (version mismatch / aborted before swap).
+        let (st_mis, out_mis, _phase_mis, just_mis) =
+            run_case("settle-mismatch", "99.99.99", None).await;
+        assert_eq!(st_mis, ToolState::Error);
+        assert_eq!(
+            out_mis,
+            format!(
+                "Update from 0.2.6 to 99.99.99 did not complete; still running {}.",
+                ref_proto::APP_VERSION
+            )
+        );
+        assert_eq!(just_mis, None);
     }
 
     #[test]

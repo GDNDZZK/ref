@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ref_config::{Config, UpdateCheckMode};
-use ref_proto::{ReleaseListPage, ReleaseSummary, ToastLevel, UpdatePhase, UpdateStatusInfo};
+use ref_proto::{
+    Part, ReleaseListPage, ReleaseSummary, ToastLevel, ToolState, UpdatePhase, UpdateStatusInfo,
+};
 
 use crate::api::ApiError;
 use crate::hub::Hub;
@@ -47,6 +49,9 @@ pub struct UpdateManager {
     layout: Option<install::InstallLayout>,
     api_base: Mutex<Option<String>>,
     writable_cache: AtomicU8,
+    meta_cache: github::MetaCache,
+    status_tx: tokio::sync::watch::Sender<UpdateStatusInfo>,
+    pending_update_tool: Mutex<Option<resume::PendingUpdateTool>>,
 }
 
 impl UpdateManager {
@@ -56,14 +61,79 @@ impl UpdateManager {
         } else {
             install::detect_install_layout()
         };
-        Self {
+        let (status_tx, _) = tokio::sync::watch::channel(UpdateStatusInfo {
+            current_version: ref_proto::APP_VERSION.to_string(),
+            is_release_build: ref_proto::is_release_build(),
+            release_target: ref_proto::RELEASE_TARGET.map(str::to_string),
+            latest_version: None,
+            latest_tag: None,
+            latest_url: None,
+            latest_prerelease: false,
+            has_update: false,
+            can_apply_update: false,
+            cannot_apply_reason: None,
+            phase: UpdatePhase::Idle,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            error: None,
+            checked_at: None,
+            just_updated_from: None,
+        });
+        let mgr = Self {
             state: Mutex::new(UpdateState::default()),
             is_mock,
             state_dir,
             layout,
             api_base: Mutex::new(None),
             writable_cache: AtomicU8::new(WRITABLE_UNKNOWN),
-        }
+            meta_cache: github::MetaCache::new(),
+            status_tx,
+            pending_update_tool: Mutex::new(None),
+        };
+        mgr.notify_status(&mgr.status_for(true));
+        mgr
+    }
+
+    pub(crate) fn notify_status(&self, status: &UpdateStatusInfo) {
+        self.status_tx.send_replace(status.clone());
+    }
+
+    pub fn subscribe_status(&self) -> tokio::sync::watch::Receiver<UpdateStatusInfo> {
+        self.status_tx.subscribe()
+    }
+
+    pub fn is_busy(&self) -> bool {
+        Self::is_busy_phase(lock(&self.state).phase)
+    }
+
+    pub fn set_pending_update_tool(&self, tool: resume::PendingUpdateTool) {
+        *lock(&self.pending_update_tool) = Some(tool);
+    }
+
+    pub fn take_pending_update_tool(&self) -> Option<resume::PendingUpdateTool> {
+        lock(&self.pending_update_tool).take()
+    }
+
+    pub fn clear_pending_update_tool(&self) {
+        *lock(&self.pending_update_tool) = None;
+    }
+
+    pub fn is_deferred_update_tool(
+        &self,
+        session_id: &str,
+        msg_id: &str,
+        part_index: usize,
+    ) -> bool {
+        lock(&self.pending_update_tool).as_ref().is_some_and(|pt| {
+            pt.session_id == session_id && pt.message_id == msg_id && pt.part_index == part_index
+        })
+    }
+
+    pub fn deferred_update_tool_for(&self, session_id: &str) -> Option<(String, usize)> {
+        lock(&self.pending_update_tool)
+            .as_ref()
+            .filter(|pt| pt.session_id == session_id)
+            .map(|pt| (pt.message_id.clone(), pt.part_index))
     }
 
     fn api_base(&self) -> String {
@@ -74,6 +144,7 @@ impl UpdateManager {
     #[cfg(test)]
     pub(crate) fn set_api_base(&self, base: impl Into<String>) {
         *lock(&self.api_base) = Some(base.into());
+        self.meta_cache.invalidate();
     }
 
     fn cached_writable(&self) -> Option<bool> {
@@ -116,7 +187,8 @@ impl UpdateManager {
         self.build_status(&st, is_local)
     }
 
-    /// Clears `just_updated_from`, broadcasts updated status, and returns the status for this connection.
+    /// Clears `just_updated_from`, broadcasts updated status, and returns the status for this
+    /// connection.
     pub fn ack_updated(&self, hub: &Hub, is_local: bool) -> UpdateStatusInfo {
         let (local_status, conn_status) = {
             let mut st = lock(&self.state);
@@ -138,20 +210,20 @@ impl UpdateManager {
         let (latest_version, latest_tag, latest_url, latest_prerelease, has_update, has_assets) =
             match &st.latest_release {
                 Some(rel) => {
-                    let norm = semver::normalize_version(&rel.tag_name);
-                    let newer = semver::is_newer(&rel.tag_name, &current_version);
+                    let norm = semver::normalize_version(&rel.tag);
+                    let newer = semver::is_newer(&rel.tag, &current_version);
                     let has_assets = match (ref_proto::RELEASE_TARGET, &self.layout) {
                         (Some(t), Some(layout)) => install::release_has_matching_assets(
                             &rel.assets,
                             layout.kind,
-                            &rel.tag_name,
+                            &rel.tag,
                             t,
                         ),
                         _ => false,
                     };
                     (
                         Some(norm),
-                        Some(rel.tag_name.clone()),
+                        Some(rel.tag.clone()),
                         Some(rel.html_url.clone()),
                         rel.prerelease,
                         newer,
@@ -219,9 +291,9 @@ impl UpdateManager {
         )
     }
 
-    /// Startup background check (called once on non-mock server startup when `update.check == Startup`).
-    /// If `cfg.update.auto_download` is enabled and eligible, pre-downloads and verifies in background
-    /// without applying until the user confirms.
+    /// Startup background check (called once on non-mock server startup when
+    /// `update.check == Startup`). If `cfg.update.auto_download` is enabled and eligible,
+    /// pre-downloads and verifies in background without applying until the user confirms.
     pub async fn startup_check(&self, hub: &Arc<Hub>, cfg: &Config) {
         if self.is_mock || cfg.update.check != UpdateCheckMode::Startup {
             return;
@@ -235,6 +307,7 @@ impl UpdateManager {
             false,
             include_pre,
             ref_proto::now_ms(),
+            Some(&self.meta_cache),
         )
         .await;
         match res {
@@ -290,7 +363,7 @@ impl UpdateManager {
         let status = self.status_for(true);
         hub.broadcast_update_status(&status);
 
-        let archive_name = layout.expected_archive_name(&release.tag_name, target);
+        let archive_name = layout.expected_archive_name(&release.tag, target);
         let dl = apply::download_and_verify(release, layout, target, proxy, |done, total| {
             let local_status = {
                 let mut st = lock(&self.state);
@@ -324,13 +397,9 @@ impl UpdateManager {
         }
         hub.broadcast_update_status(&self.status_for(true));
 
-        if let Err(e) = apply::verify_staged_archive(
-            &archive_path,
-            &release.tag_name,
-            &archive_name,
-            &expected_sha,
-        )
-        .await
+        if let Err(e) =
+            apply::verify_staged_archive(&archive_path, &release.tag, &archive_name, &expected_sha)
+                .await
         {
             tracing::warn!("background update pre-download verification failed: {e:#}");
         }
@@ -389,6 +458,9 @@ impl UpdateManager {
         };
         hub.broadcast_update_status(&self.status_for(true));
 
+        if force {
+            self.meta_cache.invalidate();
+        }
         let base = self.api_base();
         let res = github::check_latest_release(
             &base,
@@ -397,6 +469,7 @@ impl UpdateManager {
             force,
             include_pre,
             ref_proto::now_ms(),
+            Some(&self.meta_cache),
         )
         .await;
 
@@ -462,6 +535,7 @@ impl UpdateManager {
             ref_proto::APP_VERSION,
             ref_proto::RELEASE_TARGET,
             kind,
+            Some(&self.meta_cache),
         )
         .await
         .map_err(|e| format!("{e:#}").into())
@@ -482,13 +556,17 @@ impl UpdateManager {
         let explicit = tag.map(str::trim).filter(|s| !s.is_empty());
 
         let release = if let Some(explicit_tag) = explicit {
-            github::fetch_release_by_tag(&base, &cfg.proxy, explicit_tag)
+            github::fetch_release_by_tag(&base, &cfg.proxy, explicit_tag, Some(&self.meta_cache))
                 .await
                 .map_err(|e| format!("{e:#}"))?
-        } else if let Some(current) =
-            github::fetch_release_by_tag_opt(&base, &cfg.proxy, ref_proto::APP_VERSION)
-                .await
-                .map_err(|e| format!("{e:#}"))?
+        } else if let Some(current) = github::fetch_release_by_tag_opt(
+            &base,
+            &cfg.proxy,
+            ref_proto::APP_VERSION,
+            Some(&self.meta_cache),
+        )
+        .await
+        .map_err(|e| format!("{e:#}"))?
         {
             current
         } else {
@@ -500,6 +578,7 @@ impl UpdateManager {
                 false,
                 include_pre,
                 ref_proto::now_ms(),
+                Some(&self.meta_cache),
             )
             .await
             .map_err(|e| format!("{e:#}"))?;
@@ -521,6 +600,7 @@ impl UpdateManager {
         cwd: &str,
         tag: Option<String>,
         include_prerelease: Option<bool>,
+        caller_tool: Option<resume::PendingUpdateTool>,
     ) -> Result<UpdateStatusInfo, ApiError> {
         // Single-flight guard: return current status if an update is already in progress.
         {
@@ -560,7 +640,8 @@ impl UpdateManager {
         let release = if let Some(ref explicit) = tag
             && !explicit.trim().is_empty()
         {
-            github::fetch_release_by_tag(&base, &cfg.proxy, explicit.trim())
+            self.meta_cache.invalidate();
+            github::fetch_release_by_tag(&base, &cfg.proxy, explicit.trim(), Some(&self.meta_cache))
                 .await
                 .map_err(|e| format!("{e:#}"))?
         } else {
@@ -568,6 +649,7 @@ impl UpdateManager {
             match cached {
                 Some(r) => r,
                 None => {
+                    self.meta_cache.invalidate();
                     let (rel, checked_at) = github::check_latest_release(
                         &base,
                         &cfg.proxy,
@@ -575,6 +657,7 @@ impl UpdateManager {
                         true,
                         include_pre,
                         ref_proto::now_ms(),
+                        Some(&self.meta_cache),
                     )
                     .await
                     .map_err(|e| format!("{e:#}"))?;
@@ -589,12 +672,12 @@ impl UpdateManager {
         let has_assets = install::release_has_matching_assets(
             &release.assets,
             layout.kind,
-            &release.tag_name,
+            &release.tag,
             target,
         );
         let (eligible, reason) = install::evaluate_eligibility(&install::EligibilityInput {
             current_version: ref_proto::APP_VERSION,
-            target_tag: Some(&release.tag_name),
+            target_tag: Some(&release.tag),
             explicit_tag,
             is_release_build: ref_proto::is_release_build(),
             is_mock: self.is_mock,
@@ -609,7 +692,7 @@ impl UpdateManager {
                 .into());
         }
 
-        let archive_name = layout.expected_archive_name(&release.tag_name, target);
+        let archive_name = layout.expected_archive_name(&release.tag, target);
         let total_hint = release
             .assets
             .iter()
@@ -622,6 +705,9 @@ impl UpdateManager {
             .or_else(|| ref_proto::state_dir().ok())
             .ok_or_else(|| ApiError::from("Cannot locate ref state directory."))?;
 
+        let from_version = ref_proto::APP_VERSION.to_string();
+        let to_version = semver::normalize_version(&release.tag);
+
         // Transition atomically to Downloading (re-checking single-flight under lock).
         let initial_status = {
             let mut st = lock(&self.state);
@@ -632,6 +718,11 @@ impl UpdateManager {
             st.downloaded_bytes = 0;
             st.total_bytes = total_hint;
             st.error = None;
+            if let Some(mut tool) = caller_tool {
+                tool.from_version = from_version;
+                tool.to_version = to_version;
+                self.set_pending_update_tool(tool);
+            }
             self.build_status(&st, true)
         };
         hub.broadcast_update_status(&initial_status);
@@ -644,6 +735,7 @@ impl UpdateManager {
             {
                 let msg = format!("{e:#}");
                 tracing::error!("update failed: {msg}");
+                fail_pending_update_tool(&hub_clone, &msg);
                 let status = {
                     let mut st = lock(&hub_clone.update.state);
                     st.phase = UpdatePhase::Error;
@@ -656,6 +748,40 @@ impl UpdateManager {
         });
 
         Ok(initial_status)
+    }
+}
+
+fn fail_pending_update_tool(hub: &Hub, msg: &str) {
+    let Some(pending) = hub.update.take_pending_update_tool() else {
+        return;
+    };
+    let Some(session) = hub.session(&pending.session_id) else {
+        return;
+    };
+    let still_running = {
+        let st = session.lock();
+        st.find_message(&pending.message_id)
+            .and_then(|mi| st.messages[mi].parts.get(pending.part_index))
+            .is_some_and(|p| {
+                matches!(
+                    p,
+                    Part::Tool {
+                        state: ToolState::Running,
+                        ..
+                    }
+                )
+            })
+    };
+    if still_running {
+        crate::engine::finish_tool(
+            hub,
+            &session,
+            &pending.message_id,
+            pending.part_index,
+            ToolState::Error,
+            ref_tools::ToolOutput::err(format!("Update failed: {msg}")),
+        );
+        crate::ops::persist(hub, &session);
     }
 }
 
@@ -691,14 +817,10 @@ async fn run_apply_pipeline(
     proxy: &ref_config::ProxyConfig,
     state_dir: &std::path::Path,
 ) -> anyhow::Result<()> {
-    let archive_name = layout.expected_archive_name(&release.tag_name, target);
-    let expected_folder = format!(
-        "{}-{}-{target}",
-        layout.kind.asset_prefix(),
-        release.tag_name
-    );
+    let archive_name = layout.expected_archive_name(&release.tag, target);
+    let expected_folder = format!("{}-{}-{target}", layout.kind.asset_prefix(), release.tag);
 
-    // 1. Download archive + SHA256SUMS.
+    // 1. Download archive.
     let (archive_path, expected_sha) =
         apply::download_and_verify(release, layout, target, proxy, |done, total| {
             let status = {
@@ -717,13 +839,7 @@ async fn run_apply_pipeline(
         st.phase = UpdatePhase::Verifying;
     }
     hub.broadcast_update_status(&hub.update.status_for(true));
-    apply::verify_staged_archive(
-        &archive_path,
-        &release.tag_name,
-        &archive_name,
-        &expected_sha,
-    )
-    .await?;
+    apply::verify_staged_archive(&archive_path, &release.tag, &archive_name, &expected_sha).await?;
 
     // 3. Extract safely with Zip-Slip validation.
     {
@@ -754,7 +870,7 @@ async fn run_apply_pipeline(
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| layout.install_dir.clone());
     let from_version = ref_proto::APP_VERSION.to_string();
-    let to_version = semver::normalize_version(&release.tag_name);
+    let to_version = semver::normalize_version(&release.tag);
 
     let plan = apply::UpdatePlan {
         server_pid: std::process::id(),
@@ -771,16 +887,26 @@ async fn run_apply_pipeline(
         to_version: to_version.clone(),
     };
 
+    let pending_tool = {
+        let mut guard = lock(&hub.update.pending_update_tool);
+        if let Some(pt) = guard.as_mut() {
+            pt.from_version = from_version.clone();
+            pt.to_version = to_version.clone();
+        }
+        guard.clone()
+    };
+
     // Suspend live sessions to update-resume.json before spawning updater & exiting.
-    let suspended = resume::suspend_live_sessions(hub, state_dir, &from_version, &to_version)?;
+    let suspended =
+        resume::suspend_live_sessions(hub, state_dir, &from_version, &to_version, pending_tool)?;
 
     // Spawn the detached temp updater binary. On failure, restore queues and remove resume file.
     if let Err(e) = apply::spawn_updater_process(&plan) {
+        fail_pending_update_tool(hub, &format!("{e:#}"));
         let _ = std::fs::remove_file(resume::resume_path(state_dir));
         resume::restore_suspended_queues(hub, suspended.sessions);
         return Err(e);
     }
-    // Broadcast UpdateApplying to every connected client and give WS frames time to flush.
     hub.broadcast_update_applying(from_version, to_version, true);
     tokio::time::sleep(APPLY_FLUSH_GRACE).await;
 
@@ -848,35 +974,53 @@ mod tests {
         use tokio::net::TcpListener;
         use tokio_util::sync::CancellationToken;
 
-        let releases_json = serde_json::to_string(&vec![
-            github::GithubRelease {
-                tag_name: "v99.2.7-rc.8".into(),
-                name: Some("v99.2.7-rc.8".into()),
-                body: Some("RC notes".into()),
-                published_at: Some("2026-04-01T00:00:00Z".into()),
-                html_url: "https://github.com/GDNDZZK/ref/releases/tag/v99.2.7-rc.8".into(),
-                draft: false,
-                prerelease: true,
-                assets: Vec::new(),
-            },
-            github::GithubRelease {
-                tag_name: "v99.2.6".into(),
-                name: Some("v99.2.6".into()),
-                body: Some("Stable notes".into()),
-                published_at: Some("2026-03-01T00:00:00Z".into()),
-                html_url: "https://github.com/GDNDZZK/ref/releases/tag/v99.2.6".into(),
-                draft: false,
-                prerelease: false,
-                assets: Vec::new(),
-            },
-        ])
+        let index_json = serde_json::to_string(&github::ReleaseIndex {
+            schema_version: 1,
+            generated_at: "2026-04-01T00:05:00Z".into(),
+            latest_stable: Some("v99.2.6".into()),
+            latest_all: Some("v99.2.7-rc.8".into()),
+            releases: vec![
+                github::ReleaseIndexEntry {
+                    tag: "v99.2.7-rc.8".into(),
+                    prerelease: true,
+                    path: "releases/99/2/7/rc.8.json".into(),
+                },
+                github::ReleaseIndexEntry {
+                    tag: "v99.2.6".into(),
+                    prerelease: false,
+                    path: "releases/99/2/6/release.json".into(),
+                },
+            ],
+        })
+        .unwrap();
+        let rc_json = serde_json::to_string(&github::GithubRelease {
+            tag: "v99.2.7-rc.8".into(),
+            name: Some("v99.2.7-rc.8".into()),
+            body: Some("RC notes".into()),
+            published_at: Some("2026-04-01T00:00:00Z".into()),
+            html_url: "https://github.com/GDNDZZK/ref/releases/tag/v99.2.7-rc.8".into(),
+            prerelease: true,
+            assets: Vec::new(),
+        })
+        .unwrap();
+        let stable_json = serde_json::to_string(&github::GithubRelease {
+            tag: "v99.2.6".into(),
+            name: Some("v99.2.6".into()),
+            body: Some("Stable notes".into()),
+            published_at: Some("2026-03-01T00:00:00Z".into()),
+            html_url: "https://github.com/GDNDZZK/ref/releases/tag/v99.2.6".into(),
+            prerelease: false,
+            assets: Vec::new(),
+        })
         .unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = CancellationToken::new();
         let server_stop = stop.clone();
-        let body = Arc::new(releases_json);
+        let index_body = Arc::new(index_json);
+        let rc_body = Arc::new(rc_json);
+        let stable_body = Arc::new(stable_json);
         let server = tokio::spawn(async move {
             loop {
                 let accepted = tokio::select! {
@@ -886,7 +1030,9 @@ mod tests {
                 let Ok((mut stream, _)) = accepted else {
                     break;
                 };
-                let body = body.clone();
+                let index_body = index_body.clone();
+                let rc_body = rc_body.clone();
+                let stable_body = stable_body.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let Ok(n) = stream.read(&mut buf).await else {
@@ -895,8 +1041,20 @@ mod tests {
                     if n == 0 {
                         return;
                     }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, reason, body) = match path {
+                        "/index.json" => (200, "OK", index_body.as_str()),
+                        "/releases/99/2/7/rc.8.json" => (200, "OK", rc_body.as_str()),
+                        "/releases/99/2/6/release.json" => (200, "OK", stable_body.as_str()),
+                        _ => (404, "Not Found", r#"{"message":"Not Found"}"#),
+                    };
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = stream.write_all(resp.as_bytes()).await;
@@ -987,6 +1145,52 @@ mod tests {
 
         stop.cancel();
         let _ = server.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pending_update_tool_helpers_and_status_watch() {
+        let dir =
+            std::env::temp_dir().join(format!("ref-update-watch-{}", crate::util::random_hex(8)));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut opts = crate::HubOptions::new(dir.join("data"));
+        opts.home = None;
+        let hub = Hub::new(opts);
+
+        let pt = resume::PendingUpdateTool {
+            session_id: "ses_1".into(),
+            message_id: "msg_1".into(),
+            call_id: "call_1".into(),
+            part_index: 3,
+            from_version: "0.2.6".into(),
+            to_version: "0.2.7".into(),
+        };
+        assert!(!hub.update.is_deferred_update_tool("ses_1", "msg_1", 3));
+        assert_eq!(hub.update.deferred_update_tool_for("ses_1"), None);
+
+        hub.update.set_pending_update_tool(pt.clone());
+        assert!(hub.update.is_deferred_update_tool("ses_1", "msg_1", 3));
+        assert!(!hub.update.is_deferred_update_tool("ses_1", "msg_1", 2));
+        assert_eq!(
+            hub.update.deferred_update_tool_for("ses_1"),
+            Some(("msg_1".into(), 3))
+        );
+        assert_eq!(hub.update.deferred_update_tool_for("ses_2"), None);
+        assert_eq!(hub.update.take_pending_update_tool(), Some(pt.clone()));
+        assert!(!hub.update.is_deferred_update_tool("ses_1", "msg_1", 3));
+
+        hub.update.set_pending_update_tool(pt);
+        hub.update.clear_pending_update_tool();
+        assert_eq!(hub.update.deferred_update_tool_for("ses_1"), None);
+
+        let mut rx = hub.update.subscribe_status();
+        let mut next = hub.update.status_for(true);
+        next.phase = UpdatePhase::Verifying;
+        hub.broadcast_update_status(&next);
+        rx.changed().await.unwrap();
+        assert_eq!(rx.borrow().phase, UpdatePhase::Verifying);
+
+        drop(hub);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

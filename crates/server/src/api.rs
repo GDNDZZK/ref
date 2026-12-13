@@ -597,7 +597,7 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             }
             let status = hub
                 .update
-                .apply_update(hub, &cwd, tag, include_prerelease)
+                .apply_update(hub, &cwd, tag, include_prerelease, None)
                 .await?;
             Ok(json!({ "status": status }))
         }

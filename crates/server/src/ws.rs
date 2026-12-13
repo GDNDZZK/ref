@@ -613,14 +613,28 @@ mod tests {
                         if n == 0 {
                             return;
                         }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
                         http_reached.cancel();
                         tokio::select! {
                             _ = http_release.cancelled() => {}
                             _ = http_stop.cancelled() => return,
                         }
-                        let body = "[]";
+                        let (status, reason, body) = if path == "/index.json" {
+                            (
+                                200,
+                                "OK",
+                                r#"{"schema_version":1,"generated_at":"2026-12-13T16:10:00Z","latest_stable":null,"latest_all":null,"releases":[]}"#,
+                            )
+                        } else {
+                            (404, "Not Found", r#"{"message":"Not Found"}"#)
+                        };
                         let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         );
                         let _ = stream.write_all(resp.as_bytes()).await;

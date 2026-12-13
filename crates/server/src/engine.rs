@@ -84,6 +84,13 @@ enum Outcome {
     Failed(String),
 }
 
+/// Identifies a specific tool call part inside a session message.
+#[derive(Debug, Clone)]
+pub(crate) struct ToolCallRef {
+    pub message_id: String,
+    pub call_id: String,
+    pub part_index: usize,
+}
 // ---------------------------------------------------------------------------
 // Submission / run lifecycle
 // ---------------------------------------------------------------------------
@@ -165,6 +172,13 @@ fn start_run_locked(hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState) {
     st.info.busy_since = Some(now_ms());
     hub.set_status(st, SessionStatus::Busy);
     tokio::spawn(run_task(hub.clone(), s.clone(), cancel, retry_now, id));
+}
+
+/// Starts a run for an idle session without adding a new user message (e.g. draining restored
+/// queue items or resuming after a cross-restart tool result was recorded).
+pub(crate) fn resume_run(hub: &Arc<Hub>, s: &Arc<Session>) {
+    let mut st = s.lock();
+    start_run_locked(hub, s, &mut st);
 }
 
 /// Start an arbitrary task as the session's run (used for manual compaction).
@@ -319,11 +333,14 @@ async fn run_task(
     let guard = RunGuard::new(hub.clone(), s.clone(), id);
     let outcome = run_loop(&hub, &s, &cancel, &retry_now).await;
     if let Outcome::Aborted = &outcome {
+        let deferred = hub.update.deferred_update_tool_for(&s.id);
+        let skip = deferred.as_ref().map(|(mid, idx)| (mid.as_str(), *idx));
         let mut st = s.lock();
-        cancel_unfinished(&mut st.messages, CANCELLED_OUTPUT);
+        cancel_unfinished(&mut st.messages, CANCELLED_OUTPUT, skip);
         if let Some(m) = st.messages.last_mut()
             && m.role == Role::Assistant
             && m.error.is_none()
+            && skip.is_none_or(|(mid, _)| m.id != mid)
         {
             m.error = Some(ABORTED_ERROR.into());
             m.time_end.get_or_insert(now_ms());
@@ -358,13 +375,15 @@ async fn run_task(
 /// Ends the run `id`. `completed`: the turn ended normally (the user is told if the session
 /// goes idle).
 fn finish_run(hub: &Arc<Hub>, s: &Arc<Session>, id: u64, completed: bool) {
+    let deferred = hub.update.deferred_update_tool_for(&s.id);
+    let skip = deferred.as_ref().map(|(mid, idx)| (mid.as_str(), *idx));
     {
         let mut st = s.lock();
         if st.run.as_ref().map(|r| r.id) != Some(id) {
             return;
         }
         st.run = None;
-        if cancel_unfinished(&mut st.messages, CANCELLED_OUTPUT) {
+        if cancel_unfinished(&mut st.messages, CANCELLED_OUTPUT, skip) {
             let msgs = st.messages.clone();
             if let Some(last) = msgs.last().filter(|m| m.role == Role::Assistant) {
                 hub.emit_message(&s.id, last);
@@ -1527,9 +1546,14 @@ impl CallCtx<'_> {
             s,
             self.msg_id,
             call.index,
-            matches!(entry.kind, Kind::Builtin),
+            matches!(entry.kind, Kind::Builtin | Kind::Harness),
         );
         let tool_cancel = self.cancel.child_token();
+        let call_ref = ToolCallRef {
+            message_id: self.msg_id.to_string(),
+            call_id: call.call_id.clone(),
+            part_index: call.index,
+        };
         let mut handle = tokio::spawn(toolset::dispatch(
             hub.clone(),
             s.clone(),
@@ -1538,6 +1562,7 @@ impl CallCtx<'_> {
             input,
             tool_cancel.clone(),
             on_output,
+            Some(call_ref),
         ));
         let res = tokio::select! {
             r = &mut handle => r,
@@ -1548,6 +1573,13 @@ impl CallCtx<'_> {
                 }
             }
         };
+        if self.cancel.is_cancelled()
+            && hub
+                .update
+                .is_deferred_update_tool(&s.id, self.msg_id, self.call.index)
+        {
+            return;
+        }
         let (state, out) = match res {
             _ if self.cancel.is_cancelled() => {
                 let mut o = res.unwrap_or_else(|_| ref_tools::ToolOutput::err(CANCELLED_OUTPUT));
@@ -1723,14 +1755,14 @@ fn maybe_title(hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState, msg: &Me
 
 #[cfg(test)]
 mod tests {
-    use super::{effective_retry_after, title_source_text};
+    use super::{CANCELLED_OUTPUT, effective_retry_after, title_source_text};
     use crate::peers::{REPORT_REMINDER_PREFIX, spawn_header};
-    use crate::session::user_message;
+    use crate::session::{cancel_unfinished, new_message, user_message};
     use ref_config::Config;
     use ref_llm::RetryHints;
-    use ref_proto::MessageSource;
+    use ref_proto::{MessageSource, Part, Role, ToolState};
+    use serde_json::json;
     use std::time::Duration;
-
     #[test]
     fn effective_retry_after_follows_toggles_and_header_first_precedence() {
         let hints = RetryHints {
@@ -1814,5 +1846,104 @@ mod tests {
         );
         let msg_spoofed = user_message(MessageSource::Human, spoofed.clone(), vec![]);
         assert_eq!(title_source_text(&msg_spoofed), spoofed);
+    }
+
+    #[test]
+    fn cancel_unfinished_skips_protected_tool_part_and_cancels_others() {
+        let make_tool = |call_id: &str, state: ToolState| Part::Tool {
+            call_id: call_id.into(),
+            name: "ref_update".into(),
+            purpose: "apply update".into(),
+            input: json!({"action": "apply"}),
+            raw_input: r#"{"action":"apply"}"#.into(),
+            state,
+            output: None,
+            meta: None,
+            images: vec![],
+            time: 100,
+            time_end: None,
+            run_at: None,
+            provider_data: None,
+        };
+
+        let mut msg1 = new_message(
+            Role::Assistant,
+            MessageSource::Human,
+            vec![
+                make_tool("call_keep", ToolState::Running),
+                make_tool("call_cancel_same_msg", ToolState::Running),
+                make_tool("call_done", ToolState::Done),
+            ],
+        );
+        msg1.id = "msg_1".into();
+
+        let mut msg2 = new_message(
+            Role::Assistant,
+            MessageSource::Human,
+            vec![make_tool("call_cancel_other_msg", ToolState::Streaming)],
+        );
+        msg2.id = "msg_2".into();
+
+        let mut msgs = vec![msg1, msg2];
+        let changed = cancel_unfinished(&mut msgs, CANCELLED_OUTPUT, Some(("msg_1", 0)));
+        assert!(changed);
+
+        // Protected (msg_1, 0) stays Running with no output or time_end.
+        match &msgs[0].parts[0] {
+            Part::Tool {
+                state,
+                output,
+                time_end,
+                ..
+            } => {
+                assert_eq!(*state, ToolState::Running);
+                assert!(output.is_none());
+                assert!(time_end.is_none());
+            }
+            other => panic!("unexpected part: {other:?}"),
+        }
+
+        // Other unfinished tool in the same message is cancelled.
+        match &msgs[0].parts[1] {
+            Part::Tool {
+                state,
+                output,
+                time_end,
+                ..
+            } => {
+                assert_eq!(*state, ToolState::Cancelled);
+                assert_eq!(output.as_deref(), Some(CANCELLED_OUTPUT));
+                assert!(time_end.is_some());
+            }
+            other => panic!("unexpected part: {other:?}"),
+        }
+
+        // Already-final tool stays Done.
+        match &msgs[0].parts[2] {
+            Part::Tool { state, .. } => assert_eq!(*state, ToolState::Done),
+            other => panic!("unexpected part: {other:?}"),
+        }
+
+        // Unfinished tool in another message is also cancelled.
+        match &msgs[1].parts[0] {
+            Part::Tool {
+                state,
+                output,
+                time_end,
+                ..
+            } => {
+                assert_eq!(*state, ToolState::Cancelled);
+                assert_eq!(output.as_deref(), Some(CANCELLED_OUTPUT));
+                assert!(time_end.is_some());
+            }
+            other => panic!("unexpected part: {other:?}"),
+        }
+
+        // Running again with the same skip reports no further changes.
+        assert!(!cancel_unfinished(
+            &mut msgs,
+            CANCELLED_OUTPUT,
+            Some(("msg_1", 0))
+        ));
     }
 }

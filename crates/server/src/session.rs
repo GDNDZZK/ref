@@ -272,12 +272,21 @@ pub(crate) fn page_forward(
     }
     out
 }
-/// Marks unfinished tool parts as cancelled (used after loading from disk / abort).
-pub(crate) fn cancel_unfinished(messages: &mut [Message], output: &str) -> bool {
+/// Marks unfinished tool parts as cancelled (used after loading from disk / abort),
+/// optionally skipping a single `(message_id, part_index)` entry (e.g. a cross-restart
+/// update tool call kept `Running` until settled after restart).
+pub(crate) fn cancel_unfinished(
+    messages: &mut [Message],
+    output: &str,
+    skip: Option<(&str, usize)>,
+) -> bool {
     let mut changed = false;
     let now = ref_proto::now_ms();
     for m in messages {
-        for p in &mut m.parts {
+        for (idx, p) in m.parts.iter_mut().enumerate() {
+            if skip.is_some_and(|(mid, pidx)| m.id == mid && idx == pidx) {
+                continue;
+            }
             if let Part::Tool {
                 state,
                 output: out,

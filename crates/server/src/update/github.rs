@@ -1,44 +1,79 @@
-//! GitHub Releases API client with global proxy support, ETag caching,
-//! 6-hour startup cooldown, prerelease merging, and SemVer-sorted release listing.
+//! Static `release-meta` metadata client with global proxy support, ETag caching,
+//! 6-hour startup cooldown, in-memory cache, and paginated on-demand release fetching.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use futures_util::future::try_join_all;
 use ref_config::ProxyConfig;
 use ref_proto::{ReleaseListPage, ReleaseSummary};
-use reqwest::header::{ACCEPT, ETAG, IF_NONE_MATCH, LINK};
+use reqwest::header::{ETAG, IF_NONE_MATCH};
 use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
 
 use crate::update::install::{PackageKind, release_has_matching_assets};
 use crate::update::semver::{self, SemVer};
-use crate::util::write_atomic;
+use crate::util::{lock, write_atomic};
 
 pub const GITHUB_REPO: &str = "GDNDZZK/ref";
-pub const DEFAULT_API_BASE: &str = "https://api.github.com";
+pub const DEFAULT_META_BASE: &str = "https://raw.githubusercontent.com/GDNDZZK/ref/release-meta";
 /// Startup check cooldown: reuse cached check result if younger than 6 hours.
 pub const CHECK_COOLDOWN_MS: i64 = 6 * 60 * 60 * 1000;
-/// Maximum GitHub pages scanned when building the sorted release catalog (5 * 100 = 500).
-const MAX_CATALOG_PAGES: u32 = 5;
-const GITHUB_CATALOG_PER_PAGE: u32 = 100;
-const PRERELEASE_CHECK_PER_PAGE: u32 = 30;
+const INDEX_MEMORY_TTL: Duration = Duration::from_secs(60);
 const API_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CACHE_FILE: &str = "update-check.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseIndex {
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub generated_at: String,
+    #[serde(default)]
+    pub latest_stable: Option<String>,
+    #[serde(default)]
+    pub latest_all: Option<String>,
+    #[serde(default)]
+    pub releases: Vec<ReleaseIndexEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseIndexEntry {
+    pub tag: String,
+    #[serde(default)]
+    pub prerelease: bool,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GithubAsset {
     pub name: String,
-    pub browser_download_url: String,
+    pub url: String,
     #[serde(default)]
     pub size: u64,
+    #[serde(default)]
+    pub sha256: Option<String>,
+}
+
+impl GithubAsset {
+    /// Returns the validated lowercase 64-hex SHA-256 checksum, if present and valid.
+    pub fn normalized_sha256(&self) -> Option<String> {
+        let raw = self.sha256.as_deref()?.trim();
+        if raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Some(raw.to_ascii_lowercase())
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GithubRelease {
-    pub tag_name: String,
+    pub tag: String,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -47,8 +82,6 @@ pub struct GithubRelease {
     pub published_at: Option<String>,
     #[serde(default)]
     pub html_url: String,
-    #[serde(default)]
-    pub draft: bool,
     #[serde(default)]
     pub prerelease: bool,
     #[serde(default)]
@@ -60,15 +93,125 @@ pub struct UpdateCheckCache {
     #[serde(default)]
     pub checked_at: Option<i64>,
     #[serde(default)]
-    pub etag_latest: Option<String>,
-    #[serde(default)]
-    pub etag_list: Option<String>,
+    pub etag_index: Option<String>,
     #[serde(default)]
     pub cached_latest_stable: Option<GithubRelease>,
     #[serde(default)]
     pub cached_latest_all: Option<GithubRelease>,
     #[serde(default)]
     pub include_prerelease: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CachedIndex {
+    base: String,
+    index: ReleaseIndex,
+    etag: Option<String>,
+    fetched_at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct MetaCacheInner {
+    index: Option<CachedIndex>,
+    releases: HashMap<String, GithubRelease>,
+    releases_base: Option<String>,
+    client: Option<(String, ProxyConfig, reqwest::Client)>,
+}
+
+/// In-memory metadata cache and shared HTTP client for `release-meta` fetches.
+#[derive(Debug, Default)]
+pub struct MetaCache {
+    inner: Mutex<MetaCacheInner>,
+}
+
+impl MetaCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn invalidate(&self) {
+        let mut inner = lock(&self.inner);
+        inner.index = None;
+        inner.releases.clear();
+        inner.releases_base = None;
+    }
+
+    fn client_for(&self, base: &str, proxy: &ProxyConfig) -> Result<reqwest::Client> {
+        {
+            let inner = lock(&self.inner);
+            if let Some((cached_base, cached_proxy, client)) = &inner.client
+                && cached_base == base
+                && cached_proxy == proxy
+            {
+                return Ok(client.clone());
+            }
+        }
+        let url = Url::parse(base).with_context(|| format!("invalid base URL {base:?}"))?;
+        let client = build_http_client(&url, proxy, Some(API_REQUEST_TIMEOUT))?;
+        let mut inner = lock(&self.inner);
+        inner.client = Some((base.to_string(), proxy.clone(), client.clone()));
+        Ok(client)
+    }
+
+    fn get_fresh_index(&self, base: &str) -> Option<ReleaseIndex> {
+        let inner = lock(&self.inner);
+        let cached = inner.index.as_ref()?;
+        if cached.base == base && cached.fetched_at.elapsed() < INDEX_MEMORY_TTL {
+            Some(cached.index.clone())
+        } else {
+            None
+        }
+    }
+
+    fn get_index_etag(&self, base: &str) -> Option<String> {
+        let inner = lock(&self.inner);
+        let cached = inner.index.as_ref()?;
+        (cached.base == base).then(|| cached.etag.clone()).flatten()
+    }
+
+    fn refresh_index_timestamp(&self, base: &str) -> Option<ReleaseIndex> {
+        let mut inner = lock(&self.inner);
+        let cached = inner.index.as_mut()?;
+        if cached.base != base {
+            return None;
+        }
+        cached.fetched_at = Instant::now();
+        Some(cached.index.clone())
+    }
+
+    fn put_index(&self, base: &str, index: ReleaseIndex, etag: Option<String>) {
+        let mut inner = lock(&self.inner);
+        let changed = inner
+            .index
+            .as_ref()
+            .is_some_and(|prev| prev.base != base || prev.index.generated_at != index.generated_at);
+        if changed {
+            inner.releases.clear();
+        }
+        inner.index = Some(CachedIndex {
+            base: base.to_string(),
+            index,
+            etag,
+            fetched_at: Instant::now(),
+        });
+    }
+
+    fn get_release(&self, base: &str, path: &str) -> Option<GithubRelease> {
+        let inner = lock(&self.inner);
+        if inner.releases_base.as_deref() != Some(base) {
+            return None;
+        }
+        inner.releases.get(path).cloned()
+    }
+
+    fn put_release(&self, base: &str, path: &str, release: GithubRelease) {
+        let mut inner = lock(&self.inner);
+        if inner.releases_base.as_deref() != Some(base) {
+            inner.releases.clear();
+            inner.releases_base = Some(base.to_string());
+        }
+        inner.releases.insert(path.to_string(), release);
+    }
 }
 
 pub fn api_base_url(override_base: Option<&str>) -> String {
@@ -82,7 +225,7 @@ pub fn api_base_url(override_base: Option<&str>) -> String {
     {
         return env_base.trim().trim_end_matches('/').to_string();
     }
-    DEFAULT_API_BASE.to_string()
+    DEFAULT_META_BASE.to_string()
 }
 
 fn is_loopback(url: &Url) -> bool {
@@ -161,6 +304,18 @@ pub fn build_http_client(
         .map_err(|e| anyhow!("building HTTP client: {}", e.without_url()))
 }
 
+fn resolve_http_client(
+    base: &str,
+    proxy: &ProxyConfig,
+    cache: Option<&MetaCache>,
+) -> Result<reqwest::Client> {
+    if let Some(c) = cache {
+        return c.client_for(base, proxy);
+    }
+    let url = Url::parse(base).with_context(|| format!("invalid base URL {base:?}"))?;
+    build_http_client(&url, proxy, Some(API_REQUEST_TIMEOUT))
+}
+
 fn cache_path(state_dir: &Path) -> PathBuf {
     state_dir.join(CACHE_FILE)
 }
@@ -191,235 +346,6 @@ fn save_cache(state_dir: Option<&Path>, cache: &UpdateCheckCache) {
     }
 }
 
-enum ConditionalFetch<T> {
-    NotModified,
-    NotFound,
-    Ok {
-        value: T,
-        etag: Option<String>,
-        link_has_next: bool,
-    },
-}
-
-fn link_header_has_next(headers: &reqwest::header::HeaderMap) -> bool {
-    headers
-        .get(LINK)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.split(',').any(|part| part.contains("rel=\"next\"")))
-}
-
-async fn fetch_json<T: serde::de::DeserializeOwned>(
-    url_str: &str,
-    proxy: &ProxyConfig,
-    etag: Option<&str>,
-) -> Result<ConditionalFetch<T>> {
-    let url = Url::parse(url_str).with_context(|| format!("invalid URL {url_str:?}"))?;
-    let client = build_http_client(&url, proxy, Some(API_REQUEST_TIMEOUT))?;
-    let mut req = client
-        .get(url)
-        .header(ACCEPT, "application/vnd.github+json");
-    if let Some(tag) = etag.filter(|s| !s.is_empty()) {
-        req = req.header(IF_NONE_MATCH, tag);
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| anyhow!("GitHub request failed: {}", e.without_url()))?;
-    let status = resp.status();
-    if status == StatusCode::NOT_MODIFIED {
-        return Ok(ConditionalFetch::NotModified);
-    }
-    if status == StatusCode::NOT_FOUND {
-        return Ok(ConditionalFetch::NotFound);
-    }
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        let snippet: String = body.trim().chars().take(240).collect();
-        if snippet.is_empty() {
-            bail!("GitHub API returned HTTP {status}");
-        }
-        bail!("GitHub API returned HTTP {status}: {snippet}");
-    }
-    let new_etag = resp
-        .headers()
-        .get(ETAG)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let link_has_next = link_header_has_next(resp.headers());
-    let value = resp
-        .json::<T>()
-        .await
-        .context("failed to decode GitHub API response")?;
-    Ok(ConditionalFetch::Ok {
-        value,
-        etag: new_etag,
-        link_has_next,
-    })
-}
-
-/// Selects the highest SemVer non-draft release from `candidates`.
-pub fn pick_highest_release(candidates: Vec<GithubRelease>) -> Option<GithubRelease> {
-    let mut best: Option<(Option<SemVer>, GithubRelease)> = None;
-    for rel in candidates {
-        if rel.draft {
-            continue;
-        }
-        let ver = SemVer::parse(&rel.tag_name);
-        let replace = match (&best, &ver) {
-            (None, _) => true,
-            (Some((Some(cur_v), _)), Some(cand_v)) => cand_v > cur_v,
-            (Some((None, _)), Some(_)) => true,
-            (Some(_), None) => false,
-        };
-        if replace {
-            best = Some((ver, rel));
-        }
-    }
-    best.map(|(_, rel)| rel)
-}
-
-/// Checks for the latest release, honoring the 6-hour startup cooldown and ETag cache.
-/// Returns `(latest_release, checked_at_ms)`.
-pub async fn check_latest_release(
-    api_base: &str,
-    proxy: &ProxyConfig,
-    state_dir: Option<&Path>,
-    force: bool,
-    include_prerelease: bool,
-    now_ms: i64,
-) -> Result<(Option<GithubRelease>, i64)> {
-    let mut cache = load_cache(state_dir);
-
-    if !force
-        && let Some(ts) = cache.checked_at
-        && now_ms.saturating_sub(ts) < CHECK_COOLDOWN_MS
-        && cache.include_prerelease == include_prerelease
-    {
-        if !include_prerelease && let Some(rel) = cache.cached_latest_stable.clone() {
-            return Ok((Some(rel), ts));
-        }
-        if include_prerelease && let Some(rel) = cache.cached_latest_all.clone() {
-            return Ok((Some(rel), ts));
-        }
-    }
-
-    let latest_url = format!("{api_base}/repos/{GITHUB_REPO}/releases/latest");
-
-    if !include_prerelease {
-        let etag = cache
-            .cached_latest_stable
-            .as_ref()
-            .and(cache.etag_latest.as_deref());
-        match fetch_json::<GithubRelease>(&latest_url, proxy, etag).await? {
-            ConditionalFetch::NotModified => {
-                cache.checked_at = Some(now_ms);
-                cache.include_prerelease = false;
-                save_cache(state_dir, &cache);
-                return Ok((cache.cached_latest_stable, now_ms));
-            }
-            ConditionalFetch::NotFound => {
-                cache.checked_at = Some(now_ms);
-                cache.etag_latest = None;
-                cache.cached_latest_stable = None;
-                cache.include_prerelease = false;
-                save_cache(state_dir, &cache);
-                return Ok((None, now_ms));
-            }
-            ConditionalFetch::Ok { value, etag, .. } => {
-                let release = (!value.draft).then_some(value);
-                cache.etag_latest = etag;
-                cache.cached_latest_stable = release.clone();
-                cache.checked_at = Some(now_ms);
-                cache.include_prerelease = false;
-                save_cache(state_dir, &cache);
-                return Ok((release, now_ms));
-            }
-        }
-    }
-
-    // include_prerelease == true: fetch page 1 of /releases AND best-effort merge /releases/latest.
-    let list_url = format!(
-        "{api_base}/repos/{GITHUB_REPO}/releases?per_page={PRERELEASE_CHECK_PER_PAGE}&page=1"
-    );
-    let list_etag = cache
-        .cached_latest_all
-        .as_ref()
-        .and(cache.etag_list.as_deref());
-    let latest_etag = cache
-        .cached_latest_stable
-        .as_ref()
-        .and(cache.etag_latest.as_deref());
-
-    let (list_res, latest_res) = tokio::join!(
-        fetch_json::<Vec<GithubRelease>>(&list_url, proxy, list_etag),
-        fetch_json::<GithubRelease>(&latest_url, proxy, latest_etag),
-    );
-
-    let list_fetch = list_res?;
-    let mut latest_not_modified = false;
-    let mut stable_candidate: Option<GithubRelease> = None;
-
-    match latest_res {
-        Ok(ConditionalFetch::NotModified) => {
-            latest_not_modified = true;
-            stable_candidate = cache.cached_latest_stable.clone();
-        }
-        Ok(ConditionalFetch::NotFound) => {
-            cache.etag_latest = None;
-            cache.cached_latest_stable = None;
-        }
-        Ok(ConditionalFetch::Ok { value, etag, .. }) => {
-            let rel = (!value.draft).then_some(value);
-            cache.etag_latest = etag;
-            cache.cached_latest_stable = rel.clone();
-            stable_candidate = rel;
-        }
-        Err(e) => {
-            tracing::debug!("best-effort /releases/latest merge failed: {e}");
-            stable_candidate = cache.cached_latest_stable.clone();
-        }
-    }
-
-    match list_fetch {
-        ConditionalFetch::NotModified => {
-            let mut candidates = Vec::new();
-            if let Some(prev) = cache.cached_latest_all.clone() {
-                candidates.push(prev);
-            }
-            if !latest_not_modified && let Some(stable) = stable_candidate {
-                candidates.push(stable);
-            }
-            let winner = pick_highest_release(candidates);
-            cache.cached_latest_all = winner.clone();
-            cache.checked_at = Some(now_ms);
-            cache.include_prerelease = true;
-            save_cache(state_dir, &cache);
-            Ok((winner, now_ms))
-        }
-        ConditionalFetch::NotFound => {
-            cache.etag_list = None;
-            cache.cached_latest_all = stable_candidate.clone();
-            cache.checked_at = Some(now_ms);
-            cache.include_prerelease = true;
-            save_cache(state_dir, &cache);
-            Ok((stable_candidate, now_ms))
-        }
-        ConditionalFetch::Ok { value, etag, .. } => {
-            let mut candidates = value;
-            if let Some(stable) = stable_candidate {
-                candidates.push(stable);
-            }
-            let winner = pick_highest_release(candidates);
-            cache.etag_list = etag;
-            cache.cached_latest_all = winner.clone();
-            cache.checked_at = Some(now_ms);
-            cache.include_prerelease = true;
-            save_cache(state_dir, &cache);
-            Ok((winner, now_ms))
-        }
-    }
-}
-
 fn validate_tag(raw: &str) -> Result<&str> {
     let tag = raw.trim();
     if tag.is_empty()
@@ -435,54 +361,303 @@ fn validate_tag(raw: &str) -> Result<&str> {
     Ok(tag)
 }
 
-/// Candidate tag names to query on GitHub: exact tag first, then normalized `v`-prefixed and
-/// unprefixed fallbacks so callers can pass either `"v0.2.6"` or `"0.2.6"`.
-fn tag_lookup_candidates(tag: &str) -> Vec<String> {
-    let mut candidates = vec![tag.to_string()];
-    let stripped = semver::strip_leading_v(tag);
-    if !stripped.is_empty() {
-        let v_prefixed = format!("v{stripped}");
-        if v_prefixed != tag {
-            candidates.push(v_prefixed);
-        }
-        if stripped != tag {
-            candidates.push(stripped.to_string());
-        }
-    }
-    candidates
-}
-
-/// Fetches a single non-draft release by tag, trying the exact tag first and falling back to
-/// normalized `v`-prefixed / unprefixed forms on 404. Returns `Ok(None)` when not found.
-pub async fn fetch_release_by_tag_opt(
-    api_base: &str,
-    proxy: &ProxyConfig,
-    tag: &str,
-) -> Result<Option<GithubRelease>> {
-    let tag = validate_tag(tag)?;
-    for candidate in tag_lookup_candidates(tag) {
-        let url = format!("{api_base}/repos/{GITHUB_REPO}/releases/tags/{candidate}");
-        match fetch_json::<GithubRelease>(&url, proxy, None).await? {
-            ConditionalFetch::Ok { value, .. } if !value.draft => return Ok(Some(value)),
-            ConditionalFetch::Ok { .. } | ConditionalFetch::NotFound => continue,
-            ConditionalFetch::NotModified => {
-                bail!("unexpected 304 Not Modified without ETag")
+fn sanitize_other_tag(tag: &str) -> Result<String> {
+    let safe: String = tag
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
             }
-        }
+        })
+        .collect();
+    if matches!(safe.as_str(), "" | "." | "..") {
+        bail!("invalid release tag {tag:?}");
     }
-    Ok(None)
+    Ok(safe)
 }
 
-/// Fetches a single non-draft release by tag (with optional leading `v`/`V` normalization).
-pub async fn fetch_release_by_tag(
-    api_base: &str,
+/// Computes the relative path for `tag` inside the `release-meta` branch.
+///
+/// SemVer tags resolve to `releases/{major}/{minor}/{patch}/release.json` (stable) or
+/// `releases/{major}/{minor}/{patch}/{pre}.json` (prerelease), normalizing any optional
+/// leading `v`/`V`. Non-SemVer tags fall back to `releases/other/{sanitized}.json`.
+fn release_path_for_tag(tag: &str) -> Result<String> {
+    let tag = validate_tag(tag)?;
+    if let Some(ver) = SemVer::parse(tag) {
+        let path = match ver.prerelease_label() {
+            Some(pre) => format!(
+                "releases/{}/{}/{}/{pre}.json",
+                ver.major, ver.minor, ver.patch
+            ),
+            None => format!(
+                "releases/{}/{}/{}/release.json",
+                ver.major, ver.minor, ver.patch
+            ),
+        };
+        return Ok(path);
+    }
+    let safe = sanitize_other_tag(tag)?;
+    Ok(format!("releases/other/{safe}.json"))
+}
+
+fn validate_meta_path(path: &str) -> Result<&str> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains("..")
+        || path.contains('\\')
+        || path.contains('?')
+        || path.contains('#')
+        || path.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        bail!("invalid release metadata path {path:?}");
+    }
+    Ok(path)
+}
+
+fn validate_index(index: &ReleaseIndex) -> Result<()> {
+    for entry in &index.releases {
+        validate_meta_path(&entry.path)?;
+    }
+    Ok(())
+}
+
+enum ConditionalFetch<T> {
+    NotModified,
+    NotFound,
+    Ok { value: T, etag: Option<String> },
+}
+
+async fn fetch_json<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    url_str: &str,
+    etag: Option<&str>,
+) -> Result<ConditionalFetch<T>> {
+    let url = Url::parse(url_str).with_context(|| format!("invalid URL {url_str:?}"))?;
+    let mut req = client.get(url);
+    if let Some(tag) = etag.filter(|s| !s.is_empty()) {
+        req = req.header(IF_NONE_MATCH, tag);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| anyhow!("release metadata request failed: {}", e.without_url()))?;
+    let status = resp.status();
+    if status == StatusCode::NOT_MODIFIED {
+        return Ok(ConditionalFetch::NotModified);
+    }
+    if status == StatusCode::NOT_FOUND {
+        return Ok(ConditionalFetch::NotFound);
+    }
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        let snippet: String = body.trim().chars().take(240).collect();
+        if snippet.is_empty() {
+            bail!("release metadata returned HTTP {status}");
+        }
+        bail!("release metadata returned HTTP {status}: {snippet}");
+    }
+    let new_etag = resp
+        .headers()
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| anyhow!("failed to read release metadata body: {}", e.without_url()))?;
+    let value = serde_json::from_slice::<T>(&bytes)
+        .context("failed to decode release metadata response")?;
+    Ok(ConditionalFetch::Ok {
+        value,
+        etag: new_etag,
+    })
+}
+
+async fn fetch_release_at_path(
+    client: &reqwest::Client,
+    base: &str,
+    path: &str,
+    cache: Option<&MetaCache>,
+) -> Result<Option<GithubRelease>> {
+    let path = validate_meta_path(path)?;
+    if let Some(cached) = cache.and_then(|c| c.get_release(base, path)) {
+        return Ok(Some(cached));
+    }
+    let url = format!("{base}/{path}");
+    match fetch_json::<GithubRelease>(client, &url, None).await? {
+        ConditionalFetch::Ok { value, .. } => {
+            if let Some(c) = cache {
+                c.put_release(base, path, value.clone());
+            }
+            Ok(Some(value))
+        }
+        ConditionalFetch::NotFound => Ok(None),
+        ConditionalFetch::NotModified => {
+            bail!("unexpected 304 Not Modified without ETag")
+        }
+    }
+}
+
+fn select_latest_entry(
+    index: &ReleaseIndex,
+    include_prerelease: bool,
+) -> Option<&ReleaseIndexEntry> {
+    let preferred_tag = if include_prerelease {
+        index.latest_all.as_deref()
+    } else {
+        index.latest_stable.as_deref()
+    };
+    if let Some(tag) = preferred_tag
+        && let Some(entry) = index.releases.iter().find(|e| e.tag == tag)
+    {
+        return Some(entry);
+    }
+    if include_prerelease {
+        index.releases.first()
+    } else {
+        index.releases.iter().find(|e| !e.prerelease)
+    }
+}
+
+fn sync_other_channel_cache(
+    other: &mut Option<GithubRelease>,
+    expected_tag: Option<&str>,
+    release: Option<&GithubRelease>,
+) {
+    if release.map(|r| r.tag.as_str()) == expected_tag {
+        *other = release.cloned();
+    } else if other.as_ref().map(|r| r.tag.as_str()) != expected_tag {
+        *other = None;
+    }
+}
+
+fn update_disk_channel_caches(
+    disk: &mut UpdateCheckCache,
+    index: &ReleaseIndex,
+    include_prerelease: bool,
+    release: Option<&GithubRelease>,
+) {
+    if include_prerelease {
+        disk.cached_latest_all = release.cloned();
+        let expected_stable = select_latest_entry(index, false).map(|e| e.tag.as_str());
+        sync_other_channel_cache(&mut disk.cached_latest_stable, expected_stable, release);
+    } else {
+        disk.cached_latest_stable = release.cloned();
+        let expected_all = select_latest_entry(index, true).map(|e| e.tag.as_str());
+        sync_other_channel_cache(&mut disk.cached_latest_all, expected_all, release);
+    }
+}
+
+/// Checks for the latest release via `{base}/index.json`, honoring the 6-hour startup cooldown
+/// and ETag cache. Returns `(latest_release, checked_at_ms)`.
+pub async fn check_latest_release(
+    base: &str,
+    proxy: &ProxyConfig,
+    state_dir: Option<&Path>,
+    force: bool,
+    include_prerelease: bool,
+    now_ms: i64,
+    cache: Option<&MetaCache>,
+) -> Result<(Option<GithubRelease>, i64)> {
+    let mut disk = load_cache(state_dir);
+
+    if !force
+        && let Some(ts) = disk.checked_at
+        && now_ms.saturating_sub(ts) < CHECK_COOLDOWN_MS
+        && disk.include_prerelease == include_prerelease
+    {
+        let cached = if include_prerelease {
+            disk.cached_latest_all.clone()
+        } else {
+            disk.cached_latest_stable.clone()
+        };
+        if let Some(rel) = cached {
+            return Ok((Some(rel), ts));
+        }
+    }
+
+    let client = resolve_http_client(base, proxy, cache)?;
+    let index_url = format!("{base}/index.json");
+    let cached_for_channel = if include_prerelease {
+        disk.cached_latest_all.as_ref()
+    } else {
+        disk.cached_latest_stable.as_ref()
+    };
+    let etag = cached_for_channel.and(disk.etag_index.as_deref());
+
+    match fetch_json::<ReleaseIndex>(&client, &index_url, etag).await? {
+        ConditionalFetch::NotModified => {
+            disk.checked_at = Some(now_ms);
+            disk.include_prerelease = include_prerelease;
+            save_cache(state_dir, &disk);
+            let cached = if include_prerelease {
+                disk.cached_latest_all
+            } else {
+                disk.cached_latest_stable
+            };
+            Ok((cached, now_ms))
+        }
+        ConditionalFetch::NotFound => {
+            disk.checked_at = Some(now_ms);
+            disk.etag_index = None;
+            disk.cached_latest_stable = None;
+            disk.cached_latest_all = None;
+            disk.include_prerelease = include_prerelease;
+            save_cache(state_dir, &disk);
+            Ok((None, now_ms))
+        }
+        ConditionalFetch::Ok { value: index, etag } => {
+            validate_index(&index)?;
+            if let Some(c) = cache {
+                c.put_index(base, index.clone(), etag.clone());
+            }
+            let target_entry = select_latest_entry(&index, include_prerelease);
+            let release = match target_entry {
+                Some(entry) => fetch_release_at_path(&client, base, &entry.path, cache).await?,
+                None => None,
+            };
+            disk.etag_index = if target_entry.is_some() && release.is_none() {
+                None
+            } else {
+                etag
+            };
+            update_disk_channel_caches(&mut disk, &index, include_prerelease, release.as_ref());
+            disk.checked_at = Some(now_ms);
+            disk.include_prerelease = include_prerelease;
+            save_cache(state_dir, &disk);
+            Ok((release, now_ms))
+        }
+    }
+}
+
+/// Fetches a single release by tag via direct O(1) path lookup in `release-meta`.
+/// Returns `Ok(None)` when not found.
+pub async fn fetch_release_by_tag_opt(
+    base: &str,
     proxy: &ProxyConfig,
     tag: &str,
+    cache: Option<&MetaCache>,
+) -> Result<Option<GithubRelease>> {
+    let path = release_path_for_tag(tag)?;
+    if let Some(cached) = cache.and_then(|c| c.get_release(base, &path)) {
+        return Ok(Some(cached));
+    }
+    let client = resolve_http_client(base, proxy, cache)?;
+    fetch_release_at_path(&client, base, &path, cache).await
+}
+
+/// Fetches a single release by tag (with optional leading `v`/`V` normalization).
+pub async fn fetch_release_by_tag(
+    base: &str,
+    proxy: &ProxyConfig,
+    tag: &str,
+    cache: Option<&MetaCache>,
 ) -> Result<GithubRelease> {
-    let tag = validate_tag(tag)?;
-    fetch_release_by_tag_opt(api_base, proxy, tag)
+    fetch_release_by_tag_opt(base, proxy, tag, cache)
         .await?
-        .ok_or_else(|| anyhow!("release {tag:?} not found"))
+        .ok_or_else(|| anyhow!("release {:?} not found", tag.trim()))
 }
 
 pub(crate) fn to_summary(
@@ -494,14 +669,14 @@ pub(crate) fn to_summary(
     let name = r
         .name
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| r.tag_name.clone());
+        .unwrap_or_else(|| r.tag.clone());
     let has_matching_asset = match (target, kind) {
-        (Some(t), Some(k)) => release_has_matching_assets(&r.assets, k, &r.tag_name, t),
+        (Some(t), Some(k)) => release_has_matching_assets(&r.assets, k, &r.tag, t),
         _ => false,
     };
     ReleaseSummary {
-        is_current: semver::same_version(&r.tag_name, current_version),
-        tag: r.tag_name,
+        is_current: semver::same_version(&r.tag, current_version),
+        tag: r.tag,
         name,
         body: r.body.unwrap_or_default(),
         published_at: r.published_at.unwrap_or_default(),
@@ -511,28 +686,51 @@ pub(crate) fn to_summary(
     }
 }
 
-fn compare_releases_desc(a: &GithubRelease, b: &GithubRelease) -> std::cmp::Ordering {
-    match (SemVer::parse(&a.tag_name), SemVer::parse(&b.tag_name)) {
-        (Some(av), Some(bv)) => bv
-            .cmp(&av)
-            .then_with(|| b.published_at.cmp(&a.published_at))
-            .then_with(|| b.tag_name.cmp(&a.tag_name)),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => b
-            .published_at
-            .cmp(&a.published_at)
-            .then_with(|| b.tag_name.cmp(&a.tag_name)),
+async fn fetch_or_cached_index(
+    client: &reqwest::Client,
+    base: &str,
+    cache: Option<&MetaCache>,
+) -> Result<Option<ReleaseIndex>> {
+    if let Some(index) = cache.and_then(|c| c.get_fresh_index(base)) {
+        return Ok(Some(index));
+    }
+    let index_url = format!("{base}/index.json");
+    let etag = cache.and_then(|c| c.get_index_etag(base));
+    match fetch_json::<ReleaseIndex>(client, &index_url, etag.as_deref()).await? {
+        ConditionalFetch::NotModified => {
+            if let Some(index) = cache.and_then(|c| c.refresh_index_timestamp(base)) {
+                return Ok(Some(index));
+            }
+            match fetch_json::<ReleaseIndex>(client, &index_url, None).await? {
+                ConditionalFetch::Ok { value, etag } => {
+                    validate_index(&value)?;
+                    if let Some(c) = cache {
+                        c.put_index(base, value.clone(), etag);
+                    }
+                    Ok(Some(value))
+                }
+                ConditionalFetch::NotFound => Ok(None),
+                ConditionalFetch::NotModified => {
+                    bail!("unexpected 304 Not Modified without ETag")
+                }
+            }
+        }
+        ConditionalFetch::NotFound => Ok(None),
+        ConditionalFetch::Ok { value, etag } => {
+            validate_index(&value)?;
+            if let Some(c) = cache {
+                c.put_index(base, value.clone(), etag);
+            }
+            Ok(Some(value))
+        }
     }
 }
 
-/// Paginated GitHub release list sorted by strict SemVer descending (with `published_at` and
-/// `tag_name` tie-breakers). Scans up to `MAX_CATALOG_PAGES` pages of `GITHUB_CATALOG_PER_PAGE`
-/// items (500 releases), filters drafts (and prereleases when `include_prerelease == false`),
-/// deduplicates by `tag_name`, and slices the requested page.
+/// Paginated release list backed by `{base}/index.json` with concurrent on-demand fetching of
+/// only the current page's release JSON files.
 #[allow(clippy::too_many_arguments)]
 pub async fn list_releases(
-    api_base: &str,
+    base: &str,
     proxy: &ProxyConfig,
     page: Option<u32>,
     per_page: Option<u32>,
@@ -540,49 +738,47 @@ pub async fn list_releases(
     current_version: &str,
     target: Option<&str>,
     kind: Option<PackageKind>,
+    cache: Option<&MetaCache>,
 ) -> Result<ReleaseListPage> {
     let requested_page = page.unwrap_or(1).max(1);
     let per_page = per_page.unwrap_or(15).clamp(1, 30);
 
-    let mut collected = Vec::new();
-    let mut seen_tags = HashSet::new();
+    let client = resolve_http_client(base, proxy, cache)?;
+    let Some(index) = fetch_or_cached_index(&client, base, cache).await? else {
+        return Ok(ReleaseListPage {
+            releases: Vec::new(),
+            page: requested_page,
+            next_page: None,
+            has_more: false,
+            include_prerelease,
+        });
+    };
 
-    for gh_page in 1..=MAX_CATALOG_PAGES {
-        let url = format!(
-            "{api_base}/repos/{GITHUB_REPO}/releases?per_page={GITHUB_CATALOG_PER_PAGE}&page={gh_page}"
-        );
-        match fetch_json::<Vec<GithubRelease>>(&url, proxy, None).await? {
-            ConditionalFetch::Ok {
-                value,
-                link_has_next,
-                ..
-            } => {
-                let raw_len = value.len();
-                for r in value {
-                    if r.draft || (!include_prerelease && r.prerelease) {
-                        continue;
-                    }
-                    if seen_tags.insert(r.tag_name.clone()) {
-                        collected.push(r);
-                    }
-                }
-                if !link_has_next && raw_len < GITHUB_CATALOG_PER_PAGE as usize {
-                    break;
-                }
-            }
-            ConditionalFetch::NotFound | ConditionalFetch::NotModified => break,
-        }
-    }
-
-    collected.sort_by(compare_releases_desc);
-
-    let total = collected.len();
+    let filtered: Vec<&ReleaseIndexEntry> = index
+        .releases
+        .iter()
+        .filter(|e| include_prerelease || !e.prerelease)
+        .collect();
+    let total = filtered.len();
     let start_idx = ((requested_page - 1) as usize).saturating_mul(per_page as usize);
     let has_more = start_idx.saturating_add(per_page as usize) < total;
-    let releases = collected
+    let page_paths: Vec<String> = filtered
         .into_iter()
         .skip(start_idx)
         .take(per_page as usize)
+        .map(|e| e.path.clone())
+        .collect();
+
+    let fetched = try_join_all(
+        page_paths
+            .iter()
+            .map(|path| fetch_release_at_path(&client, base, path, cache)),
+    )
+    .await?;
+
+    let releases = fetched
+        .into_iter()
+        .flatten()
         .map(|r| to_summary(r, current_version, target, kind))
         .collect();
 
@@ -602,6 +798,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    const SAMPLE_SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     type Handler =
         Arc<dyn Fn(&str, Option<&str>) -> (u16, Vec<(&'static str, String)>, String) + Send + Sync>;
@@ -646,7 +844,8 @@ mod tests {
                         resp.push_str(&format!("{k}: {v}\r\n"));
                     }
                     if status != 304 {
-                        resp.push_str("Content-Type: application/json\r\n");
+                        // Mirror raw.githubusercontent.com returning text/plain for JSON files.
+                        resp.push_str("Content-Type: text/plain; charset=utf-8\r\n");
                         resp.push_str(&format!("Content-Length: {}\r\n", body.len()));
                     } else {
                         resp.push_str("Content-Length: 0\r\n");
@@ -663,27 +862,41 @@ mod tests {
         (format!("http://{addr}"), task)
     }
 
-    fn make_release(tag: &str, prerelease: bool, draft: bool) -> GithubRelease {
+    fn make_release(tag: &str, prerelease: bool) -> GithubRelease {
         GithubRelease {
-            tag_name: tag.into(),
+            tag: tag.into(),
             name: Some(tag.into()),
             body: Some(format!("Notes for {tag}")),
-            published_at: Some("2026-03-01T12:00:00Z".into()),
+            published_at: Some("2026-12-13T14:32:45Z".into()),
             html_url: format!("https://github.com/{GITHUB_REPO}/releases/tag/{tag}"),
-            draft,
             prerelease,
-            assets: vec![
-                GithubAsset {
-                    name: format!("ref-all-{tag}-x86_64-unknown-linux-gnu.tar.gz"),
-                    browser_download_url: format!("https://example.test/{tag}.tar.gz"),
-                    size: 1024,
-                },
-                GithubAsset {
-                    name: "SHA256SUMS".into(),
-                    browser_download_url: "https://example.test/SHA256SUMS".into(),
-                    size: 128,
-                },
-            ],
+            assets: vec![GithubAsset {
+                name: format!("ref-all-{tag}-x86_64-unknown-linux-gnu.tar.gz"),
+                url: format!("https://example.test/{tag}.tar.gz"),
+                size: 1024,
+                sha256: Some(SAMPLE_SHA256.into()),
+            }],
+        }
+    }
+
+    fn make_index(
+        latest_stable: Option<&str>,
+        latest_all: Option<&str>,
+        releases: &[(&str, bool)],
+    ) -> ReleaseIndex {
+        ReleaseIndex {
+            schema_version: 1,
+            generated_at: "2026-12-13T16:10:00Z".into(),
+            latest_stable: latest_stable.map(str::to_string),
+            latest_all: latest_all.map(str::to_string),
+            releases: releases
+                .iter()
+                .map(|&(tag, prerelease)| ReleaseIndexEntry {
+                    tag: tag.into(),
+                    prerelease,
+                    path: release_path_for_tag(tag).unwrap(),
+                })
+                .collect(),
         }
     }
 
@@ -698,40 +911,186 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn release_path_for_tag_and_path_validation() {
+        assert_eq!(
+            release_path_for_tag("v0.2.6").unwrap(),
+            "releases/0/2/6/release.json"
+        );
+        assert_eq!(
+            release_path_for_tag("0.2.6").unwrap(),
+            "releases/0/2/6/release.json"
+        );
+        assert_eq!(
+            release_path_for_tag("V0.2.6+build.1").unwrap(),
+            "releases/0/2/6/release.json"
+        );
+        assert_eq!(
+            release_path_for_tag("v0.2.7-rc.11").unwrap(),
+            "releases/0/2/7/rc.11.json"
+        );
+        assert_eq!(
+            release_path_for_tag("0.2.7-rc.11").unwrap(),
+            "releases/0/2/7/rc.11.json"
+        );
+        assert_eq!(
+            release_path_for_tag("legacy-2026").unwrap(),
+            "releases/other/legacy-2026.json"
+        );
+        assert_eq!(
+            release_path_for_tag("nightly:2026").unwrap(),
+            "releases/other/nightly_2026.json"
+        );
+
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../secret",
+            "a/b",
+            "a\\b",
+            "v0.2.6?x=1",
+            "v0.2.6#frag",
+            "v0.2.6 bad",
+        ] {
+            assert!(
+                release_path_for_tag(bad).is_err(),
+                "should reject tag {bad:?}"
+            );
+        }
+
+        assert!(validate_meta_path("releases/0/2/7/rc.11.json").is_ok());
+        for bad in [
+            "",
+            "/releases/0/2/6/release.json",
+            "releases/../secret.json",
+            "releases\\0\\2\\6\\release.json",
+            "releases/0/2/6/release.json?x=1",
+            "releases/0/2/6/release.json#frag",
+            "releases/0/2/6/release.json ",
+        ] {
+            assert!(
+                validate_meta_path(bad).is_err(),
+                "should reject path {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn asset_normalized_sha256_validates_and_lowercases() {
+        let make_asset = |sha: Option<&str>| GithubAsset {
+            name: "a.tar.gz".into(),
+            url: "https://example.test/a.tar.gz".into(),
+            size: 10,
+            sha256: sha.map(str::to_string),
+        };
+        assert_eq!(
+            make_asset(Some(&SAMPLE_SHA256.to_ascii_uppercase()))
+                .normalized_sha256()
+                .as_deref(),
+            Some(SAMPLE_SHA256)
+        );
+        assert_eq!(
+            make_asset(Some(&format!("  {SAMPLE_SHA256}  ")))
+                .normalized_sha256()
+                .as_deref(),
+            Some(SAMPLE_SHA256)
+        );
+        assert_eq!(make_asset(None).normalized_sha256(), None);
+        assert_eq!(make_asset(Some("short")).normalized_sha256(), None);
+        let non_hex = format!("g{}", &SAMPLE_SHA256[1..]);
+        assert_eq!(make_asset(Some(&non_hex)).normalized_sha256(), None);
+    }
+
+    #[test]
+    fn load_cache_tolerates_legacy_disk_format() {
+        let state = temp_state_dir("legacy-cache");
+        let legacy_empty = r#"{
+            "checked_at": 1000,
+            "etag_latest": "\"old-etag\"",
+            "etag_list": "\"old-list\"",
+            "cached_latest_stable": null,
+            "cached_latest_all": null,
+            "include_prerelease": false
+        }"#;
+        std::fs::write(cache_path(&state), legacy_empty).unwrap();
+        let loaded = load_cache(Some(&state));
+        assert_eq!(loaded.checked_at, Some(1000));
+        assert_eq!(loaded.etag_index, None);
+
+        let legacy_release = r#"{
+            "checked_at": 1000,
+            "cached_latest_stable": {
+                "tag_name": "v0.2.6",
+                "assets": []
+            }
+        }"#;
+        std::fs::write(cache_path(&state), legacy_release).unwrap();
+        let fallback = load_cache(Some(&state));
+        assert_eq!(fallback.checked_at, None);
+        assert!(fallback.cached_latest_stable.is_none());
+
+        let _ = std::fs::remove_dir_all(state);
+    }
+
     #[tokio::test]
-    async fn stable_check_uses_latest_endpoint_etag_304_and_cooldown() {
-        let hits = Arc::new(AtomicUsize::new(0));
-        let hits_clone = hits.clone();
-        let rel = make_release("v0.2.7", false, false);
-        let rel_json = serde_json::to_string(&rel).unwrap();
+    async fn stable_check_uses_index_etag_304_and_cooldown() {
+        let index_hits = Arc::new(AtomicUsize::new(0));
+        let release_hits = Arc::new(AtomicUsize::new(0));
+        let index_hits_c = index_hits.clone();
+        let release_hits_c = release_hits.clone();
+
+        let index_json = serde_json::to_string(&make_index(
+            Some("v0.2.7"),
+            Some("v0.2.7"),
+            &[("v0.2.7", false)],
+        ))
+        .unwrap();
+        let rel_json = serde_json::to_string(&make_release("v0.2.7", false)).unwrap();
 
         let (base, server) = start_mock_server(Arc::new(move |path, inm| {
-            assert_eq!(path, format!("/repos/{GITHUB_REPO}/releases/latest"));
-            hits_clone.fetch_add(1, Ordering::SeqCst);
-            if inm == Some("\"etag-v027\"") {
-                return (304, vec![], String::new());
+            if path == "/index.json" {
+                index_hits_c.fetch_add(1, Ordering::SeqCst);
+                if inm == Some("\"etag-v027\"") {
+                    return (304, vec![], String::new());
+                }
+                return (
+                    200,
+                    vec![("ETag", "\"etag-v027\"".into())],
+                    index_json.clone(),
+                );
             }
-            (
-                200,
-                vec![("ETag", "\"etag-v027\"".into())],
-                rel_json.clone(),
-            )
+            if path == "/releases/0/2/7/release.json" {
+                release_hits_c.fetch_add(1, Ordering::SeqCst);
+                return (200, vec![], rel_json.clone());
+            }
+            (404, vec![], "Not Found".into())
         }))
         .await;
 
         let state = temp_state_dir("etag");
+        let meta_cache = MetaCache::new();
         let t0 = 1_760_000_000_000i64;
 
-        // First call hits network and stores ETag + payload.
-        let (got, ts) =
-            check_latest_release(&base, &ProxyConfig::Direct, Some(&state), false, false, t0)
-                .await
-                .unwrap();
-        assert_eq!(got.unwrap().tag_name, "v0.2.7");
+        // First call hits index.json + single release JSON and stores ETag + payload.
+        let (got, ts) = check_latest_release(
+            &base,
+            &ProxyConfig::Direct,
+            Some(&state),
+            false,
+            false,
+            t0,
+            Some(&meta_cache),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.unwrap().tag, "v0.2.7");
         assert_eq!(ts, t0);
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(index_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(release_hits.load(Ordering::SeqCst), 1);
 
-        // Second non-forced call within 6h reuses cache with ZERO network hits.
+        // Second non-forced call within 6h reuses disk cache with ZERO network hits.
         let (got2, ts2) = check_latest_release(
             &base,
             &ProxyConfig::Direct,
@@ -739,157 +1098,172 @@ mod tests {
             false,
             false,
             t0 + 60_000,
+            Some(&meta_cache),
         )
         .await
         .unwrap();
-        assert_eq!(got2.unwrap().tag_name, "v0.2.7");
+        assert_eq!(got2.unwrap().tag, "v0.2.7");
         assert_eq!(ts2, t0);
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(index_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(release_hits.load(Ordering::SeqCst), 1);
 
-        // Forced call sends If-None-Match, gets 304 Not Modified, refreshes checked_at.
+        // Forced call invalidates memory cache, sends If-None-Match, gets 304,
+        // and refreshes checked_at.
+        meta_cache.invalidate();
         let t1 = t0 + 120_000;
-        let (got3, ts3) =
-            check_latest_release(&base, &ProxyConfig::Direct, Some(&state), true, false, t1)
-                .await
-                .unwrap();
-        assert_eq!(got3.unwrap().tag_name, "v0.2.7");
-        assert_eq!(ts3, t1);
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
-
-        server.abort();
-        let _ = std::fs::remove_dir_all(state);
-    }
-
-    #[tokio::test]
-    async fn prerelease_check_merges_list_and_latest_ignoring_drafts() {
-        let list = vec![
-            make_release("v0.9.0-draft", true, true),
-            make_release("v0.2.7-rc.2", true, false),
-            make_release("v0.2.7-rc.10", true, false),
-        ];
-        let latest = make_release("v0.2.7", false, false);
-        let list_json = serde_json::to_string(&list).unwrap();
-        let latest_json = serde_json::to_string(&latest).unwrap();
-
-        let (base, server) = start_mock_server(Arc::new(move |path, _| {
-            if path.contains("/releases/latest") {
-                (200, vec![], latest_json.clone())
-            } else {
-                (200, vec![], list_json.clone())
-            }
-        }))
-        .await;
-
-        let state = temp_state_dir("premerge");
-        let (got, _) =
-            check_latest_release(&base, &ProxyConfig::Direct, Some(&state), true, true, 1000)
-                .await
-                .unwrap();
-        // Draft v0.9.0-draft ignored; v0.2.7 > v0.2.7-rc.10 > v0.2.7-rc.2.
-        assert_eq!(got.unwrap().tag_name, "v0.2.7");
-
-        server.abort();
-        let _ = std::fs::remove_dir_all(state);
-    }
-
-    #[tokio::test]
-    async fn list_releases_auto_skips_all_prerelease_pages() {
-        let (base, server) = start_mock_server(Arc::new(move |path, _| {
-            if path.ends_with("&page=1") {
-                let items: Vec<_> = (1..=30)
-                    .map(|i| make_release(&format!("v0.2.8-rc.{i}"), true, false))
-                    .collect();
-                (
-                    200,
-                    vec![(
-                        "Link",
-                        "<https://api.github.com/repos/GDNDZZK/ref/releases?page=2>; rel=\"next\""
-                            .into(),
-                    )],
-                    serde_json::to_string(&items).unwrap(),
-                )
-            } else if path.ends_with("&page=2") {
-                let items: Vec<_> = (31..=60)
-                    .map(|i| make_release(&format!("v0.2.8-rc.{i}"), true, false))
-                    .collect();
-                (
-                    200,
-                    vec![(
-                        "Link",
-                        "<https://api.github.com/repos/GDNDZZK/ref/releases?page=3>; rel=\"next\""
-                            .into(),
-                    )],
-                    serde_json::to_string(&items).unwrap(),
-                )
-            } else {
-                let items = vec![
-                    make_release("v0.2.7", false, false),
-                    make_release("v0.2.6", false, false),
-                ];
-                (200, vec![], serde_json::to_string(&items).unwrap())
-            }
-        }))
-        .await;
-
-        let page = list_releases(
+        let (got3, ts3) = check_latest_release(
             &base,
             &ProxyConfig::Direct,
-            Some(1),
-            Some(15),
+            Some(&state),
+            true,
             false,
-            "0.2.6",
-            Some("x86_64-unknown-linux-gnu"),
-            Some(PackageKind::All),
+            t1,
+            Some(&meta_cache),
         )
         .await
         .unwrap();
-
-        assert_eq!(page.page, 1);
-        assert!(!page.include_prerelease);
-        assert!(!page.has_more);
-        assert_eq!(page.next_page, None);
-        assert_eq!(page.releases.len(), 2);
-        assert_eq!(page.releases[0].tag, "v0.2.7");
-        assert!(!page.releases[0].is_current);
-        assert!(page.releases[0].has_matching_asset);
-        assert_eq!(page.releases[1].tag, "v0.2.6");
-        assert!(page.releases[1].is_current);
+        assert_eq!(got3.unwrap().tag, "v0.2.7");
+        assert_eq!(ts3, t1);
+        assert_eq!(index_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(release_hits.load(Ordering::SeqCst), 1);
 
         server.abort();
+        let _ = std::fs::remove_dir_all(state);
     }
 
     #[tokio::test]
-    async fn list_releases_sorts_by_semver_desc_and_paginates_cleanly() {
-        let payload = serde_json::to_string(&vec![
-            make_release("v0.2.7-rc.9", true, false),
-            make_release("v0.2.7-rc.8", true, false),
-            make_release("v0.2.7-rc.10", true, true),
-            make_release("v0.2.7-rc.10", true, false),
-            make_release("v0.2.7-rc.9", true, false),
-            make_release("v0.2.8-draft", true, true),
-            make_release("v0.2.7-rc.7", true, false),
-            make_release("v0.2.7", false, false),
-        ])
-        .unwrap();
+    async fn prerelease_check_selects_latest_all_and_handles_channel_switch() {
+        let fetched_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let fetched_paths_c = fetched_paths.clone();
 
-        let (base, server) = start_mock_server(Arc::new(move |path, _| {
-            assert!(
-                path.contains(&format!("per_page={GITHUB_CATALOG_PER_PAGE}&page=1")),
-                "unexpected request path: {path}"
-            );
-            (200, vec![], payload.clone())
+        let index_json = serde_json::to_string(&make_index(
+            Some("v0.2.6"),
+            Some("v0.2.7-rc.11"),
+            &[
+                ("v0.2.7-rc.11", true),
+                ("v0.2.7-rc.10", true),
+                ("v0.2.6", false),
+            ],
+        ))
+        .unwrap();
+        let rc11_json = serde_json::to_string(&make_release("v0.2.7-rc.11", true)).unwrap();
+        let stable_json = serde_json::to_string(&make_release("v0.2.6", false)).unwrap();
+
+        let (base, server) = start_mock_server(Arc::new(move |path, inm| {
+            lock(&fetched_paths_c).push(path.to_string());
+            if path == "/index.json" {
+                if inm == Some("\"etag-1\"") {
+                    return (304, vec![], String::new());
+                }
+                return (200, vec![("ETag", "\"etag-1\"".into())], index_json.clone());
+            }
+            if path == "/releases/0/2/7/rc.11.json" {
+                return (200, vec![], rc11_json.clone());
+            }
+            if path == "/releases/0/2/6/release.json" {
+                return (200, vec![], stable_json.clone());
+            }
+            (404, vec![], "Not Found".into())
         }))
         .await;
+
+        let state = temp_state_dir("pre-switch");
+        let (got_pre, _) = check_latest_release(
+            &base,
+            &ProxyConfig::Direct,
+            Some(&state),
+            true,
+            true,
+            1000,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got_pre.unwrap().tag, "v0.2.7-rc.11");
+        assert_eq!(
+            *lock(&fetched_paths),
+            vec!["/index.json", "/releases/0/2/7/rc.11.json"]
+        );
+
+        // Switching to stable must NOT return None via 304 when cached_latest_stable is empty.
+        let (got_stable, _) = check_latest_release(
+            &base,
+            &ProxyConfig::Direct,
+            Some(&state),
+            false,
+            false,
+            2000,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got_stable.unwrap().tag, "v0.2.6");
+        assert_eq!(
+            *lock(&fetched_paths),
+            vec![
+                "/index.json",
+                "/releases/0/2/7/rc.11.json",
+                "/index.json",
+                "/releases/0/2/6/release.json",
+            ]
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(state);
+    }
+
+    #[tokio::test]
+    async fn list_releases_filters_paginates_and_reuses_meta_cache() {
+        let index_hits = Arc::new(AtomicUsize::new(0));
+        let release_hits = Arc::new(AtomicUsize::new(0));
+        let index_hits_c = index_hits.clone();
+        let release_hits_c = release_hits.clone();
+
+        let entries = [
+            ("v0.2.8-rc.3", true),
+            ("v0.2.8-rc.2", true),
+            ("v0.2.8-rc.1", true),
+            ("v0.2.7", false),
+            ("v0.2.6", false),
+        ];
+        let index_json =
+            serde_json::to_string(&make_index(Some("v0.2.7"), Some("v0.2.8-rc.3"), &entries))
+                .unwrap();
+        let release_map: HashMap<String, String> = entries
+            .iter()
+            .map(|&(tag, pre)| {
+                (
+                    format!("/{}", release_path_for_tag(tag).unwrap()),
+                    serde_json::to_string(&make_release(tag, pre)).unwrap(),
+                )
+            })
+            .collect();
+
+        let (base, server) = start_mock_server(Arc::new(move |path, _| {
+            if path == "/index.json" {
+                index_hits_c.fetch_add(1, Ordering::SeqCst);
+                return (200, vec![], index_json.clone());
+            }
+            if let Some(body) = release_map.get(path) {
+                release_hits_c.fetch_add(1, Ordering::SeqCst);
+                return (200, vec![], body.clone());
+            }
+            (404, vec![], "Not Found".into())
+        }))
+        .await;
+
+        let meta_cache = MetaCache::new();
 
         let p1 = list_releases(
             &base,
             &ProxyConfig::Direct,
             Some(1),
-            Some(3),
+            Some(2),
             true,
-            "0.2.7-rc.9",
-            None,
-            None,
+            "0.2.6",
+            Some("x86_64-unknown-linux-gnu"),
+            Some(PackageKind::All),
+            Some(&meta_cache),
         )
         .await
         .unwrap();
@@ -898,149 +1272,218 @@ mod tests {
         assert!(p1.has_more);
         assert_eq!(p1.next_page, Some(2));
         let p1_tags: Vec<&str> = p1.releases.iter().map(|r| r.tag.as_str()).collect();
-        assert_eq!(p1_tags, vec!["v0.2.7", "v0.2.7-rc.10", "v0.2.7-rc.9"]);
+        assert_eq!(p1_tags, vec!["v0.2.8-rc.3", "v0.2.8-rc.2"]);
+        assert_eq!(index_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(release_hits.load(Ordering::SeqCst), 2);
 
+        // Page 2 reuses cached index.json and fetches only its 2 releases.
         let p2 = list_releases(
             &base,
             &ProxyConfig::Direct,
             Some(2),
-            Some(3),
+            Some(2),
             true,
-            "0.2.7-rc.9",
-            None,
-            None,
+            "0.2.6",
+            Some("x86_64-unknown-linux-gnu"),
+            Some(PackageKind::All),
+            Some(&meta_cache),
         )
         .await
         .unwrap();
         assert_eq!(p2.page, 2);
-        assert!(p2.include_prerelease);
-        assert!(!p2.has_more);
-        assert_eq!(p2.next_page, None);
+        assert!(p2.has_more);
+        assert_eq!(p2.next_page, Some(3));
         let p2_tags: Vec<&str> = p2.releases.iter().map(|r| r.tag.as_str()).collect();
-        assert_eq!(p2_tags, vec!["v0.2.7-rc.8", "v0.2.7-rc.7"]);
+        assert_eq!(p2_tags, vec!["v0.2.8-rc.1", "v0.2.7"]);
+        assert!(p2.releases[1].has_matching_asset);
+        assert_eq!(index_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(release_hits.load(Ordering::SeqCst), 4);
 
+        // Page 3 fetches the remaining 1 release.
         let p3 = list_releases(
             &base,
             &ProxyConfig::Direct,
             Some(3),
-            Some(3),
+            Some(2),
             true,
-            "0.2.7-rc.9",
-            None,
-            None,
+            "0.2.6",
+            Some("x86_64-unknown-linux-gnu"),
+            Some(PackageKind::All),
+            Some(&meta_cache),
         )
         .await
         .unwrap();
         assert_eq!(p3.page, 3);
-        assert!(p3.include_prerelease);
         assert!(!p3.has_more);
         assert_eq!(p3.next_page, None);
-        assert!(p3.releases.is_empty());
+        assert_eq!(p3.releases.len(), 1);
+        assert_eq!(p3.releases[0].tag, "v0.2.6");
+        assert!(p3.releases[0].is_current);
+        assert_eq!(release_hits.load(Ordering::SeqCst), 5);
+
+        // Stable-only listing hits MetaCache for both index and releases (0 extra network calls).
+        let stable = list_releases(
+            &base,
+            &ProxyConfig::Direct,
+            Some(1),
+            Some(10),
+            false,
+            "0.2.6",
+            Some("x86_64-unknown-linux-gnu"),
+            Some(PackageKind::All),
+            Some(&meta_cache),
+        )
+        .await
+        .unwrap();
+        assert!(!stable.include_prerelease);
+        assert!(!stable.has_more);
+        assert_eq!(stable.next_page, None);
+        let stable_tags: Vec<&str> = stable.releases.iter().map(|r| r.tag.as_str()).collect();
+        assert_eq!(stable_tags, vec!["v0.2.7", "v0.2.6"]);
+        assert_eq!(index_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(release_hits.load(Ordering::SeqCst), 5);
+
+        // Out-of-range page returns empty list.
+        let p4 = list_releases(
+            &base,
+            &ProxyConfig::Direct,
+            Some(4),
+            Some(2),
+            true,
+            "0.2.6",
+            None,
+            None,
+            Some(&meta_cache),
+        )
+        .await
+        .unwrap();
+        assert!(p4.releases.is_empty());
+        assert!(!p4.has_more);
+        assert_eq!(p4.next_page, None);
 
         server.abort();
     }
 
-    #[test]
-    fn compare_releases_desc_orders_semver_before_non_semver_by_published_at() {
-        let with_date = |tag: &str, published_at: Option<&str>| {
-            let mut r = make_release(tag, false, false);
-            r.published_at = published_at.map(str::to_string);
-            r
-        };
-
-        let mut items = [
-            with_date("legacy-none", None),
-            with_date("legacy-old", Some("2026-03-01T00:00:00Z")),
-            with_date("legacy-new", Some("2026-05-01T00:00:00Z")),
-            with_date("legacy-tie-a", Some("2026-04-01T00:00:00Z")),
-            with_date("legacy-tie-b", Some("2026-04-01T00:00:00Z")),
-            with_date("v0.2.7-rc.9", Some("2026-03-01T12:00:00Z")),
-            with_date("v0.2.7-rc.10", Some("2026-03-01T10:00:00Z")),
-            with_date("v0.2.7+a", Some("2026-03-01T10:00:00Z")),
-            with_date("v0.2.7+b", Some("2026-03-01T10:00:00Z")),
-            with_date("v0.2.7+newer", Some("2026-03-02T00:00:00Z")),
-        ];
-
-        for a in &items {
-            assert_eq!(compare_releases_desc(a, a), std::cmp::Ordering::Equal);
-            for b in &items {
-                assert_eq!(
-                    compare_releases_desc(a, b),
-                    compare_releases_desc(b, a).reverse()
-                );
-            }
-        }
-
-        items.sort_by(compare_releases_desc);
-        let tags: Vec<&str> = items.iter().map(|r| r.tag_name.as_str()).collect();
-        assert_eq!(
-            tags,
-            vec![
-                "v0.2.7+newer",
-                "v0.2.7+b",
-                "v0.2.7+a",
-                "v0.2.7-rc.10",
-                "v0.2.7-rc.9",
-                "legacy-new",
-                "legacy-tie-b",
-                "legacy-tie-a",
-                "legacy-old",
-                "legacy-none",
-            ]
-        );
-    }
-
     #[tokio::test]
-    async fn fetch_release_by_tag_normalizes_leading_v_and_rejects_invalid_tags() {
-        let v026 = serde_json::to_string(&make_release("v0.2.6", false, false)).unwrap();
-        let plain = serde_json::to_string(&make_release("0.2.5-plain", true, false)).unwrap();
-        let draft = serde_json::to_string(&make_release("v0.2.9-draft", true, true)).unwrap();
-
+    async fn list_releases_rejects_path_traversal_in_index() {
+        let bad_index = r#"{
+            "schema_version": 1,
+            "generated_at": "2026-12-13T16:10:00Z",
+            "latest_stable": "v0.2.6",
+            "latest_all": "v0.2.6",
+            "releases": [
+                { "tag": "v0.2.6", "prerelease": false, "path": "../secret.json" }
+            ]
+        }"#;
         let (base, server) = start_mock_server(Arc::new(move |path, _| {
-            if path == format!("/repos/{GITHUB_REPO}/releases/tags/v0.2.6") {
-                (200, vec![], v026.clone())
-            } else if path == format!("/repos/{GITHUB_REPO}/releases/tags/0.2.5-plain") {
-                (200, vec![], plain.clone())
-            } else if path == format!("/repos/{GITHUB_REPO}/releases/tags/v0.2.9-draft") {
-                (200, vec![], draft.clone())
+            if path == "/index.json" {
+                (200, vec![], bad_index.to_string())
             } else {
-                (404, vec![], r#"{"message":"Not Found"}"#.into())
+                (404, vec![], "Not Found".into())
             }
         }))
         .await;
 
-        let exact = fetch_release_by_tag(&base, &ProxyConfig::Direct, "v0.2.6")
-            .await
-            .unwrap();
-        assert_eq!(exact.tag_name, "v0.2.6");
+        let err = list_releases(
+            &base,
+            &ProxyConfig::Direct,
+            Some(1),
+            Some(10),
+            true,
+            "0.2.6",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("invalid release metadata path"), "{err}");
 
-        let without_v = fetch_release_by_tag(&base, &ProxyConfig::Direct, "0.2.6")
-            .await
-            .unwrap();
-        assert_eq!(without_v.tag_name, "v0.2.6");
+        server.abort();
+    }
 
-        let upper_v = fetch_release_by_tag(&base, &ProxyConfig::Direct, "V0.2.6")
-            .await
-            .unwrap();
-        assert_eq!(upper_v.tag_name, "v0.2.6");
+    #[tokio::test]
+    async fn fetch_release_by_tag_uses_direct_path_and_rejects_invalid_tags() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = hits.clone();
+        let v026 = serde_json::to_string(&make_release("v0.2.6", false)).unwrap();
+        let plain = serde_json::to_string(&make_release("0.2.5-plain", true)).unwrap();
+        let legacy = serde_json::to_string(&make_release("legacy-1", false)).unwrap();
 
-        let stripped_v = fetch_release_by_tag(&base, &ProxyConfig::Direct, "v0.2.5-plain")
-            .await
-            .unwrap();
-        assert_eq!(stripped_v.tag_name, "0.2.5-plain");
+        let (base, server) = start_mock_server(Arc::new(move |path, _| {
+            hits_c.fetch_add(1, Ordering::SeqCst);
+            if path == "/releases/0/2/6/release.json" {
+                (200, vec![], v026.clone())
+            } else if path == "/releases/0/2/5/plain.json" {
+                (200, vec![], plain.clone())
+            } else if path == "/releases/other/legacy-1.json" {
+                (200, vec![], legacy.clone())
+            } else {
+                (404, vec![], "Not Found".into())
+            }
+        }))
+        .await;
 
-        let draft_opt = fetch_release_by_tag_opt(&base, &ProxyConfig::Direct, "v0.2.9-draft")
+        let meta_cache = MetaCache::new();
+        let exact = fetch_release_by_tag(&base, &ProxyConfig::Direct, "v0.2.6", Some(&meta_cache))
             .await
             .unwrap();
-        assert!(draft_opt.is_none());
-        assert!(
-            fetch_release_by_tag(&base, &ProxyConfig::Direct, "v0.2.9-draft")
+        assert_eq!(exact.tag, "v0.2.6");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Leading-v variants resolve to the exact same path and hit MetaCache.
+        let without_v =
+            fetch_release_by_tag(&base, &ProxyConfig::Direct, "0.2.6", Some(&meta_cache))
                 .await
-                .is_err()
+                .unwrap();
+        assert_eq!(without_v.tag, "v0.2.6");
+
+        let upper_v =
+            fetch_release_by_tag(&base, &ProxyConfig::Direct, "V0.2.6", Some(&meta_cache))
+                .await
+                .unwrap();
+        assert_eq!(upper_v.tag, "v0.2.6");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let stripped_v = fetch_release_by_tag(
+            &base,
+            &ProxyConfig::Direct,
+            "v0.2.5-plain",
+            Some(&meta_cache),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stripped_v.tag, "0.2.5-plain");
+
+        let non_semver =
+            fetch_release_by_tag(&base, &ProxyConfig::Direct, "legacy-1", Some(&meta_cache))
+                .await
+                .unwrap();
+        assert_eq!(non_semver.tag, "legacy-1");
+
+        let missing_opt = fetch_release_by_tag_opt(
+            &base,
+            &ProxyConfig::Direct,
+            "v0.2.9-missing",
+            Some(&meta_cache),
+        )
+        .await
+        .unwrap();
+        assert!(missing_opt.is_none());
+        assert!(
+            fetch_release_by_tag(
+                &base,
+                &ProxyConfig::Direct,
+                "v0.2.9-missing",
+                Some(&meta_cache)
+            )
+            .await
+            .is_err()
         );
 
         for bad in ["", "   ", "../secret", "v0.2.6?x=1", "v0.2.6 bad"] {
-            let err = fetch_release_by_tag(&base, &ProxyConfig::Direct, bad)
+            let err = fetch_release_by_tag(&base, &ProxyConfig::Direct, bad, Some(&meta_cache))
                 .await
                 .unwrap_err()
                 .to_string();
@@ -1048,5 +1491,62 @@ mod tests {
         }
 
         server.abort();
+    }
+
+    #[test]
+    fn meta_cache_put_index_clears_releases_when_generated_at_changes() {
+        let cache = MetaCache::new();
+        let base = "https://example.test/meta";
+        let path = "releases/0/2/7/release.json";
+        let idx1 = make_index(Some("v0.2.7"), Some("v0.2.7"), &[("v0.2.7", false)]);
+        cache.put_index(base, idx1.clone(), Some("\"e1\"".into()));
+        cache.put_release(base, path, make_release("v0.2.7", false));
+        assert!(cache.get_release(base, path).is_some());
+
+        // Same generated_at preserves cached release entries.
+        cache.put_index(base, idx1.clone(), Some("\"e1\"".into()));
+        assert!(cache.get_release(base, path).is_some());
+
+        // Updated generated_at invalidates cached single-release entries.
+        let mut idx2 = idx1;
+        idx2.generated_at = "2026-12-13T17:00:00Z".into();
+        cache.put_index(base, idx2, Some("\"e2\"".into()));
+        assert!(cache.get_release(base, path).is_none());
+    }
+
+    #[test]
+    fn update_disk_channel_caches_refreshes_matching_other_channel_copy() {
+        let idx = make_index(Some("v0.2.7"), Some("v0.2.7"), &[("v0.2.7", false)]);
+        let mut stale = make_release("v0.2.7", false);
+        stale.body = Some("Old notes".into());
+        let mut fresh = make_release("v0.2.7", false);
+        fresh.body = Some("Updated notes".into());
+
+        // Pre-release check with matching stable tag refreshes `cached_latest_stable`.
+        let mut disk = UpdateCheckCache {
+            cached_latest_stable: Some(stale.clone()),
+            ..Default::default()
+        };
+        update_disk_channel_caches(&mut disk, &idx, true, Some(&fresh));
+        assert_eq!(
+            disk.cached_latest_stable
+                .as_ref()
+                .and_then(|r| r.body.as_deref()),
+            Some("Updated notes")
+        );
+
+        // Stable check with matching latest_all tag refreshes `cached_latest_all`.
+        let mut disk2 = UpdateCheckCache {
+            cached_latest_all: Some(stale),
+            ..Default::default()
+        };
+        update_disk_channel_caches(&mut disk2, &idx, false, Some(&fresh));
+        assert_eq!(
+            disk2
+                .cached_latest_all
+                .as_ref()
+                .and_then(|r| r.body.as_deref()),
+            Some("Updated notes")
+        );
     }
 }

@@ -95,6 +95,20 @@ impl SemVer {
         })
     }
 
+    /// Returns the dot-joined prerelease label (e.g. `rc.11`), or `None` for stable versions.
+    pub fn prerelease_label(&self) -> Option<String> {
+        if self.pre.is_empty() {
+            return None;
+        }
+        Some(
+            self.pre
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("."),
+        )
+    }
+
     pub fn is_prerelease(&self) -> bool {
         !self.pre.is_empty()
     }
@@ -201,6 +215,14 @@ mod tests {
         );
         assert!(SemVer::parse("0.2.7-dev").unwrap().is_prerelease());
         assert!(!SemVer::parse("0.2.7").unwrap().is_prerelease());
+        assert_eq!(
+            SemVer::parse("V1.2.3-rc.10+build.42")
+                .unwrap()
+                .prerelease_label()
+                .as_deref(),
+            Some("rc.10")
+        );
+        assert_eq!(SemVer::parse("0.2.7").unwrap().prerelease_label(), None);
     }
 
     #[test]

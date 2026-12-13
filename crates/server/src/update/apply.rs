@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::hub::Hub;
 use crate::update::github::{GithubAsset, GithubRelease, build_http_client};
-use crate::update::install::{InstallLayout, SHA256SUMS_NAME, detect_install_layout};
+use crate::update::install::{InstallLayout, detect_install_layout};
 use crate::update::resume::{UpdateResultFile, write_result};
 use crate::util::write_atomic;
 
@@ -68,33 +68,6 @@ pub struct UpdatePlan {
     pub state_dir: PathBuf,
     pub from_version: String,
     pub to_version: String,
-}
-
-/// Parses a `SHA256SUMS` manifest and returns the lowercase 64-hex SHA-256 for `filename`.
-pub fn parse_sha256sums(contents: &str, filename: &str) -> Option<String> {
-    for line in contents.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut parts = trimmed.splitn(2, char::is_whitespace);
-        let Some(hash) = parts.next().map(str::trim) else {
-            continue;
-        };
-        let Some(rest) = parts.next().map(str::trim) else {
-            continue;
-        };
-        let entry = rest.strip_prefix('*').unwrap_or(rest).trim();
-        let entry = entry.strip_prefix("./").unwrap_or(entry);
-        let basename = entry.rsplit(['/', '\\']).next().unwrap_or(entry);
-        if (entry == filename || basename == filename)
-            && hash.len() == 64
-            && hash.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Some(hash.to_ascii_lowercase());
-        }
-    }
-    None
 }
 
 /// Computes the lowercase hex SHA-256 digest of a file on disk.
@@ -149,8 +122,9 @@ pub fn validate_archive_entry(entry: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Downloads `SHA256SUMS` and the target archive into `<install_dir>/.ref-update-staging/`,
-/// streaming progress via `on_progress(downloaded_bytes, total_bytes)`, and verifies SHA-256.
+/// Downloads the target archive into `<install_dir>/.ref-update-staging/`,
+/// streaming progress via `on_progress(downloaded_bytes, total_bytes)`, and verifies SHA-256
+/// against the digest embedded in the release metadata.
 /// Reuses an already-verified staged archive when present for the same tag + checksum.
 pub async fn download_and_verify<F>(
     release: &GithubRelease,
@@ -162,21 +136,15 @@ pub async fn download_and_verify<F>(
 where
     F: FnMut(u64, Option<u64>),
 {
-    let archive_name = layout.expected_archive_name(&release.tag_name, target);
-    let archive_asset = find_asset(&release.assets, &archive_name).ok_or_else(|| {
+    let archive_name = layout.expected_archive_name(&release.tag, target);
+    let archive_asset = find_asset(&release.assets, &archive_name)
+        .ok_or_else(|| anyhow!("release {} is missing asset {archive_name}", release.tag))?;
+    let expected_sha = archive_asset.normalized_sha256().ok_or_else(|| {
         anyhow!(
-            "release {} is missing asset {archive_name}",
-            release.tag_name
+            "release {} asset {archive_name} is missing a valid SHA-256 checksum",
+            release.tag
         )
     })?;
-    let sums_asset = find_asset(&release.assets, SHA256SUMS_NAME)
-        .ok_or_else(|| anyhow!("release {} is missing {SHA256SUMS_NAME}", release.tag_name))?;
-
-    let sums_text = download_text(&sums_asset.browser_download_url, proxy)
-        .await
-        .context("downloading SHA256SUMS failed")?;
-    let expected_sha = parse_sha256sums(&sums_text, &archive_name)
-        .ok_or_else(|| anyhow!("SHA256SUMS does not contain a checksum for {archive_name}"))?;
 
     let staging_dir = layout.install_dir.join(STAGING_DIR_NAME);
     let archive_path = staging_dir.join(&archive_name);
@@ -186,7 +154,7 @@ where
     if archive_path.is_file()
         && let Ok(raw) = std::fs::read(marker_path)
         && let Ok(marker) = serde_json::from_slice::<VerifiedDownload>(&raw)
-        && marker.tag == release.tag_name
+        && marker.tag == release.tag
         && marker.archive_name == archive_name
         && marker.sha256 == expected_sha
     {
@@ -209,8 +177,8 @@ where
     std::fs::create_dir_all(&staging_dir)
         .with_context(|| format!("cannot create {}", staging_dir.display()))?;
 
-    let url = Url::parse(&archive_asset.browser_download_url)
-        .with_context(|| format!("invalid asset URL {:?}", archive_asset.browser_download_url))?;
+    let url = Url::parse(&archive_asset.url)
+        .with_context(|| format!("invalid asset URL {:?}", archive_asset.url))?;
     let client = build_http_client(&url, proxy, None)?;
     let mut resp = client
         .get(url)
@@ -286,22 +254,6 @@ pub async fn verify_staged_archive(
 
 fn find_asset<'a>(assets: &'a [GithubAsset], name: &str) -> Option<&'a GithubAsset> {
     assets.iter().find(|a| a.name == name)
-}
-
-async fn download_text(url_str: &str, proxy: &ProxyConfig) -> Result<String> {
-    let url = Url::parse(url_str).with_context(|| format!("invalid URL {url_str:?}"))?;
-    let client = build_http_client(&url, proxy, Some(Duration::from_secs(30)))?;
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| anyhow!("request failed: {}", e.without_url()))?;
-    if !resp.status().is_success() {
-        bail!("HTTP {}", resp.status());
-    }
-    resp.text()
-        .await
-        .map_err(|e| anyhow!("cannot read response body: {}", e.without_url()))
 }
 
 /// Safely extracts `archive_path` into `<staging_dir>/extracted/` with Zip-Slip validation,
@@ -965,27 +917,40 @@ mod tests {
         dir
     }
 
-    #[test]
-    fn parses_sha256sums_formats() {
-        let hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-        let sums = format!(
-            "malformed-line-without-whitespace\n\
-             \n\
-             # comment line\n\
-             {hash}  ref-all-v0.2.7-x86_64-unknown-linux-gnu.tar.gz\n\
-             0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef *./ref-gui-v0.2.7-x86_64-pc-windows-msvc.zip\n\
-             badhash  broken.tar.gz\n"
-        );
-        assert_eq!(
-            parse_sha256sums(&sums, "ref-all-v0.2.7-x86_64-unknown-linux-gnu.tar.gz").as_deref(),
-            Some(hash)
-        );
-        assert_eq!(
-            parse_sha256sums(&sums, "ref-gui-v0.2.7-x86_64-pc-windows-msvc.zip").as_deref(),
-            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
-        );
-        assert_eq!(parse_sha256sums(&sums, "broken.tar.gz"), None);
-        assert_eq!(parse_sha256sums(&sums, "missing.tar.gz"), None);
+    #[tokio::test]
+    async fn download_and_verify_rejects_missing_or_invalid_sha256() {
+        let dir = temp_dir("bad-sha");
+        let layout = InstallLayout {
+            kind: crate::update::install::PackageKind::All,
+            install_dir: dir.clone(),
+            macos_app_only: false,
+        };
+        let target = "x86_64-unknown-linux-gnu";
+        let archive_name = layout.expected_archive_name("v0.2.7", target);
+
+        for bad_sha in [None, Some("badhash".to_string()), Some(String::new())] {
+            let release = GithubRelease {
+                tag: "v0.2.7".into(),
+                name: Some("v0.2.7".into()),
+                body: None,
+                published_at: None,
+                html_url: "https://example.test/release".into(),
+                prerelease: false,
+                assets: vec![GithubAsset {
+                    name: archive_name.clone(),
+                    url: "https://example.test/archive.tar.gz".into(),
+                    size: 128,
+                    sha256: bad_sha,
+                }],
+            };
+            let err =
+                download_and_verify(&release, &layout, target, &ProxyConfig::Direct, |_, _| {})
+                    .await
+                    .unwrap_err()
+                    .to_string();
+            assert!(err.contains("SHA-256"), "{err}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

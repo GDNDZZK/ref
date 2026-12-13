@@ -210,7 +210,7 @@ pub async fn get_or_load(hub: &Arc<Hub>, id: &str) -> Result<Arc<Session>, Strin
     if let Some(s) = hub.session(id) {
         return Ok(s);
     }
-    cancel_unfinished(&mut p.messages, crate::engine::CANCELLED_OUTPUT);
+    cancel_unfinished(&mut p.messages, crate::engine::CANCELLED_OUTPUT, None);
     let cfg = load_config(hub, &p.info.cwd).await?;
     if let Some(s) = hub.session(id) {
         return Ok(s);

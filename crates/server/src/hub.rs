@@ -477,6 +477,7 @@ impl Hub {
     }
 
     pub fn broadcast_update_status(&self, status: &ref_proto::UpdateStatusInfo) {
+        self.update.notify_status(status);
         for c in self.conns() {
             let (hello, is_local) = {
                 let st = c.lock();

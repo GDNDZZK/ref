@@ -284,6 +284,7 @@ pub(crate) fn subject(tool: &str, input: &Value) -> String {
 pub type OutputSink = Option<Arc<dyn Fn(&str) + Send + Sync>>;
 
 /// Execute one tool call (permission / delay already handled by the engine).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch(
     hub: Arc<Hub>,
     s: Arc<Session>,
@@ -292,6 +293,7 @@ pub(crate) async fn dispatch(
     input: Value,
     cancel: CancellationToken,
     on_output: OutputSink,
+    call_ref: Option<crate::engine::ToolCallRef>,
 ) -> ToolOutput {
     match kind {
         Kind::Builtin => {
@@ -313,7 +315,18 @@ pub(crate) async fn dispatch(
             };
             ref_tools::execute(&name, input, &ctx).await
         }
-        Kind::Harness => harness(&hub, &s, &name, &input).await,
+        Kind::Harness => {
+            harness(
+                &hub,
+                &s,
+                &name,
+                &input,
+                &cancel,
+                on_output,
+                call_ref.as_ref(),
+            )
+            .await
+        }
         Kind::Peer | Kind::Spawn => crate::peers::run(&hub, &s, &name, &input).await,
         Kind::Mcp { server, tool } => {
             let Some(client) = server.client() else {
@@ -370,14 +383,22 @@ fn str_field<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
     input.get(key).and_then(Value::as_str).map(str::trim)
 }
 
-async fn harness(hub: &Arc<Hub>, s: &Arc<Session>, name: &str, input: &Value) -> ToolOutput {
+async fn harness(
+    hub: &Arc<Hub>,
+    s: &Arc<Session>,
+    name: &str,
+    input: &Value,
+    cancel: &CancellationToken,
+    on_output: OutputSink,
+    call_ref: Option<&crate::engine::ToolCallRef>,
+) -> ToolOutput {
     match name {
         CONTEXT_WINDOW => context_window_tool(hub, s, input),
         TODO => todo_tool(hub, s, input),
         COMPACT_CONTEXT => compact_context_tool(s, input),
         RELOAD_CONFIG => reload_config_tool(hub, s).await,
         MCP_STATUS => mcp_status_tool(hub, s),
-        REF_UPDATE => ref_update_tool(hub, s, input).await,
+        REF_UPDATE => ref_update_tool(hub, s, input, cancel, on_output, call_ref).await,
         _ => ToolOutput::err(format!("Unknown tool: {name}")),
     }
 }
@@ -562,7 +583,14 @@ fn opt_u32(input: &Value, key: &str) -> Result<Option<u32>, String> {
     }
 }
 
-async fn ref_update_tool(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> ToolOutput {
+async fn ref_update_tool(
+    hub: &Arc<Hub>,
+    s: &Arc<Session>,
+    input: &Value,
+    cancel: &CancellationToken,
+    on_output: OutputSink,
+    call_ref: Option<&crate::engine::ToolCallRef>,
+) -> ToolOutput {
     let action = match opt_str(input, "action") {
         Ok(Some(a)) => a,
         Ok(None) => {
@@ -659,28 +687,210 @@ async fn ref_update_tool(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> Too
             }
         }
         "apply" => {
-            match hub
-                .update
-                .apply_update(hub, &cwd, tag.map(str::to_string), include_prerelease)
-                .await
-            {
-                Ok(status) => {
-                    let lead = if status.phase == UpdatePhase::Downloading
-                        && status.downloaded_bytes == 0
-                    {
-                        "Update started. The server and connected local clients will restart once installation completes."
-                    } else {
-                        "Update is already in progress."
-                    };
-                    ToolOutput::ok(format!("{lead}\n{}", format_update_status(&status)))
-                }
-                Err(e) => ToolOutput::err(format!("Cannot apply update: {e}")),
-            }
+            apply_update_tool(hub, s, tag, include_prerelease, cancel, on_output, call_ref).await
         }
         other => ToolOutput::err(format!(
             "Error: unknown action {other:?}; use {}.",
             REF_UPDATE_ACTIONS.join(", ")
         )),
+    }
+}
+
+fn bytes_to_mb(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
+struct UpdateProgressTracker {
+    target_label: String,
+    last_phase: Option<UpdatePhase>,
+    last_pct: Option<u64>,
+    last_mb_bucket: Option<u64>,
+}
+
+impl UpdateProgressTracker {
+    fn new(target_label: String) -> Self {
+        Self {
+            target_label,
+            last_phase: None,
+            last_pct: None,
+            last_mb_bucket: None,
+        }
+    }
+
+    fn next_line(&mut self, st: &UpdateStatusInfo) -> Option<String> {
+        let phase_changed = self.last_phase != Some(st.phase);
+        self.last_phase = Some(st.phase);
+        match st.phase {
+            UpdatePhase::Downloading => self.downloading_line(st, phase_changed),
+            UpdatePhase::Verifying if phase_changed => Some("Verifying SHA-256...\n".into()),
+            UpdatePhase::Extracting if phase_changed => Some("Extracting archive...\n".into()),
+            UpdatePhase::Applying if phase_changed => {
+                Some("Applying update and restarting...\n".into())
+            }
+            _ => None,
+        }
+    }
+
+    fn downloading_line(&mut self, st: &UpdateStatusInfo, phase_changed: bool) -> Option<String> {
+        let label = if self.target_label.is_empty() {
+            st.latest_tag.as_deref().unwrap_or("update")
+        } else {
+            self.target_label.as_str()
+        };
+        if let Some(total) = st.total_bytes.filter(|&t| t > 0) {
+            let pct = (st.downloaded_bytes.saturating_mul(100) / total).min(100);
+            let should_emit = phase_changed
+                || self.last_pct.is_none_or(|prev| {
+                    pct >= prev.saturating_add(10) || (pct == 100 && prev < 100)
+                });
+            if !should_emit {
+                return None;
+            }
+            self.last_pct = Some(pct);
+            return Some(format!(
+                "Downloading {label}: {:.1} / {:.1} MB ({pct}%)\n",
+                bytes_to_mb(st.downloaded_bytes),
+                bytes_to_mb(total),
+            ));
+        }
+        let mb_bucket = st.downloaded_bytes / (5 * 1024 * 1024);
+        let should_emit = phase_changed || self.last_mb_bucket.is_none_or(|prev| mb_bucket > prev);
+        if !should_emit {
+            return None;
+        }
+        self.last_mb_bucket = Some(mb_bucket);
+        if st.downloaded_bytes == 0 {
+            Some(format!("Downloading {label}...\n"))
+        } else {
+            Some(format!(
+                "Downloading {label}: {:.1} MB\n",
+                bytes_to_mb(st.downloaded_bytes)
+            ))
+        }
+    }
+}
+
+async fn apply_update_tool(
+    hub: &Arc<Hub>,
+    s: &Arc<Session>,
+    tag: Option<&str>,
+    include_prerelease: Option<bool>,
+    cancel: &CancellationToken,
+    on_output: OutputSink,
+    call_ref: Option<&crate::engine::ToolCallRef>,
+) -> ToolOutput {
+    if hub.update.is_busy() {
+        let status = hub.update.status_for(true);
+        return ToolOutput::ok(format!(
+            "Update is already in progress.\n{}",
+            format_update_status(&status)
+        ));
+    }
+
+    let cwd = s.lock().info.cwd.clone();
+    let caller_tool = call_ref.map(|cr| crate::update::resume::PendingUpdateTool {
+        session_id: s.id.clone(),
+        message_id: cr.message_id.clone(),
+        call_id: cr.call_id.clone(),
+        part_index: cr.part_index,
+        from_version: ref_proto::APP_VERSION.to_string(),
+        to_version: tag.unwrap_or_default().to_string(),
+    });
+
+    let mut rx = hub.update.subscribe_status();
+    let initial = match hub
+        .update
+        .apply_update(
+            hub,
+            &cwd,
+            tag.map(str::to_string),
+            include_prerelease,
+            caller_tool,
+        )
+        .await
+    {
+        Ok(st) => st,
+        Err(e) => return ToolOutput::err(format!("Cannot apply update: {e}")),
+    };
+
+    let is_deferred = || {
+        call_ref.is_some_and(|cr| {
+            hub.update
+                .is_deferred_update_tool(&s.id, &cr.message_id, cr.part_index)
+        })
+    };
+
+    // Another concurrent caller may have started the update between the busy check and lock.
+    if call_ref.is_some()
+        && !is_deferred()
+        && rx.borrow().phase != UpdatePhase::Error
+        && rx.borrow().phase != UpdatePhase::Idle
+    {
+        return ToolOutput::ok(format!(
+            "Update is already in progress.\n{}",
+            format_update_status(&initial)
+        ));
+    }
+
+    let label = tag
+        .map(str::to_string)
+        .or_else(|| initial.latest_tag.clone())
+        .unwrap_or_default();
+    let mut tracker = UpdateProgressTracker::new(label);
+    if let Some(line) = tracker.next_line(&initial)
+        && let Some(ref sink) = on_output
+    {
+        sink(&line);
+    }
+
+    loop {
+        tokio::select! {
+            changed = rx.changed() => {
+                if changed.is_err() {
+                    return ToolOutput::err("Update status channel closed unexpectedly.");
+                }
+                let st = rx.borrow_and_update().clone();
+                if let Some(line) = tracker.next_line(&st)
+                    && let Some(ref sink) = on_output
+                {
+                    sink(&line);
+                }
+                match st.phase {
+                    UpdatePhase::Error => {
+                        return ToolOutput::err(format!(
+                            "Update failed: {}",
+                            st.error.unwrap_or_default()
+                        ));
+                    }
+                    UpdatePhase::Idle | UpdatePhase::Checking => {
+                        if hub.update.is_busy() {
+                            continue;
+                        }
+                        hub.update.clear_pending_update_tool();
+                        return ToolOutput::err("Update stopped unexpectedly.");
+                    }
+                    _ => {}
+                }
+            }
+            _ = cancel.cancelled() => {
+                let phase = hub.update.status_for(true).phase;
+                if (hub.shutdown.is_cancelled() || phase == UpdatePhase::Applying) && is_deferred() {
+                    return ToolOutput::ok("Applying update and restarting...");
+                }
+                if is_deferred() {
+                    hub.update.clear_pending_update_tool();
+                }
+                if matches!(
+                    phase,
+                    UpdatePhase::Downloading | UpdatePhase::Verifying | UpdatePhase::Extracting
+                ) {
+                    return ToolOutput::err(
+                        "Stopped waiting for update; the update is still running in the background and will restart the server when ready.",
+                    );
+                }
+                return ToolOutput::err("Cancelled while waiting for update.");
+            }
+        }
     }
 }
 
@@ -1088,6 +1298,7 @@ mod tests {
             json!({}),
             CancellationToken::new(),
             None,
+            None,
         )
         .await;
         assert!(!out.is_error, "{}", out.text);
@@ -1120,6 +1331,7 @@ mod tests {
             json!({}),
             CancellationToken::new(),
             None,
+            None,
         )
         .await;
         assert!(!empty.is_error, "{}", empty.text);
@@ -1145,6 +1357,7 @@ mod tests {
             MCP_STATUS.into(),
             json!({}),
             CancellationToken::new(),
+            None,
             None,
         )
         .await;
@@ -1233,6 +1446,7 @@ mod tests {
             json!({"action": "status"}),
             CancellationToken::new(),
             None,
+            None,
         )
         .await;
         assert!(!status.is_error, "{}", status.text);
@@ -1272,6 +1486,7 @@ mod tests {
                 bad.clone(),
                 CancellationToken::new(),
                 None,
+                None,
             )
             .await;
             assert!(out.is_error, "{bad}: {}", out.text);
@@ -1284,6 +1499,7 @@ mod tests {
             REF_UPDATE.into(),
             json!({"action": "apply"}),
             CancellationToken::new(),
+            None,
             None,
         )
         .await;
@@ -1307,35 +1523,51 @@ mod tests {
 
         let repo = crate::update::github::GITHUB_REPO;
         let rc_json = serde_json::to_string(&json!({
-            "tag_name": "v99.2.7-rc.7",
+            "tag": "v99.2.7-rc.7",
             "name": "Ref 99.2.7 RC7",
             "body": "## Highlights\n- Feature A\n- Feature B",
             "published_at": "2026-04-02T10:00:00Z",
             "html_url": format!("https://github.com/{repo}/releases/tag/v99.2.7-rc.7"),
-            "draft": false,
             "prerelease": true,
             "assets": []
         }))
         .unwrap();
         let stable_json = serde_json::to_string(&json!({
-            "tag_name": "v99.2.6",
+            "tag": "v99.2.6",
             "name": "Ref 99.2.6",
             "body": "## Stable 99.2.6\n- Bug fix 1",
             "published_at": "2026-04-01T10:00:00Z",
             "html_url": format!("https://github.com/{repo}/releases/tag/v99.2.6"),
-            "draft": false,
             "prerelease": false,
             "assets": []
         }))
         .unwrap();
-        let list_json = format!("[{rc_json},{stable_json}]");
+        let index_json = serde_json::to_string(&json!({
+            "schema_version": 1,
+            "generated_at": "2026-04-02T10:05:00Z",
+            "latest_stable": "v99.2.6",
+            "latest_all": "v99.2.7-rc.7",
+            "releases": [
+                {
+                    "tag": "v99.2.7-rc.7",
+                    "prerelease": true,
+                    "path": "releases/99/2/7/rc.7.json"
+                },
+                {
+                    "tag": "v99.2.6",
+                    "prerelease": false,
+                    "path": "releases/99/2/6/release.json"
+                }
+            ]
+        }))
+        .unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn({
             let rc_json = rc_json.clone();
             let stable_json = stable_json.clone();
-            let list_json = list_json.clone();
+            let index_json = index_json.clone();
             async move {
                 loop {
                     let Ok((mut stream, _)) = listener.accept().await else {
@@ -1343,7 +1575,7 @@ mod tests {
                     };
                     let rc_json = rc_json.clone();
                     let stable_json = stable_json.clone();
-                    let list_json = list_json.clone();
+                    let index_json = index_json.clone();
                     tokio::spawn(async move {
                         let mut buf = vec![0u8; 4096];
                         let Ok(n) = stream.read(&mut buf).await else {
@@ -1358,16 +1590,11 @@ mod tests {
                             .next()
                             .and_then(|l| l.split_whitespace().nth(1))
                             .unwrap_or("/");
-                        let (status, body) = if path == format!("/repos/{repo}/releases/latest") {
-                            (200, stable_json)
-                        } else if path.starts_with(&format!("/repos/{repo}/releases?")) {
-                            (200, list_json)
-                        } else if path == format!("/repos/{repo}/releases/tags/v99.2.7-rc.7") {
-                            (200, rc_json)
-                        } else if path == format!("/repos/{repo}/releases/tags/v99.2.6") {
-                            (200, stable_json)
-                        } else {
-                            (404, r#"{"message":"Not Found"}"#.to_string())
+                        let (status, body) = match path {
+                            "/index.json" => (200, index_json),
+                            "/releases/99/2/7/rc.7.json" => (200, rc_json),
+                            "/releases/99/2/6/release.json" => (200, stable_json),
+                            _ => (404, r#"{"message":"Not Found"}"#.to_string()),
                         };
                         let reason = if status == 200 { "OK" } else { "Not Found" };
                         let resp = format!(
@@ -1402,6 +1629,7 @@ mod tests {
             json!({"action": "check", "include_prerelease": false}),
             CancellationToken::new(),
             None,
+            None,
         )
         .await;
         assert!(!checked.is_error, "{}", checked.text);
@@ -1428,6 +1656,7 @@ mod tests {
             REF_UPDATE.into(),
             json!({"action": "releases", "include_prerelease": true, "page": 1, "per_page": 1}),
             CancellationToken::new(),
+            None,
             None,
         )
         .await;
@@ -1458,6 +1687,7 @@ mod tests {
             REF_UPDATE.into(),
             json!({"action": "releases", "include_prerelease": true, "page": 2, "per_page": 1}),
             CancellationToken::new(),
+            None,
             None,
         )
         .await;
@@ -1492,6 +1722,7 @@ mod tests {
             json!({"action": "releases", "include_prerelease": true, "include_body": true}),
             CancellationToken::new(),
             None,
+            None,
         )
         .await;
         assert!(!with_body.is_error, "{}", with_body.text);
@@ -1505,6 +1736,7 @@ mod tests {
             REF_UPDATE.into(),
             json!({"action": "notes", "tag": "99.2.7-rc.7"}),
             CancellationToken::new(),
+            None,
             None,
         )
         .await;
@@ -1537,6 +1769,7 @@ mod tests {
             json!({"action": "notes", "include_prerelease": false}),
             CancellationToken::new(),
             None,
+            None,
         )
         .await;
         assert!(!fallback.is_error, "{}", fallback.text);
@@ -1555,6 +1788,7 @@ mod tests {
             json!({"action": "notes", "tag": "v99.9.9"}),
             CancellationToken::new(),
             None,
+            None,
         )
         .await;
         assert!(missing.is_error, "{}", missing.text);
@@ -1564,5 +1798,69 @@ mod tests {
         drop(s);
         drop(hub);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_progress_tracker_throttles_download_and_emits_phase_transitions() {
+        let mut tracker = UpdateProgressTracker::new("v0.2.7-rc.12".into());
+        let mut st = UpdateStatusInfo {
+            current_version: "0.2.7-rc.11".into(),
+            is_release_build: true,
+            release_target: Some("x86_64-unknown-linux-gnu".into()),
+            latest_version: Some("0.2.7-rc.12".into()),
+            latest_tag: Some("v0.2.7-rc.12".into()),
+            latest_url: None,
+            latest_prerelease: true,
+            has_update: true,
+            can_apply_update: true,
+            cannot_apply_reason: None,
+            phase: UpdatePhase::Downloading,
+            downloaded_bytes: 0,
+            total_bytes: Some(100 * 1024 * 1024),
+            error: None,
+            checked_at: None,
+            just_updated_from: None,
+        };
+
+        assert_eq!(
+            tracker.next_line(&st).as_deref(),
+            Some("Downloading v0.2.7-rc.12: 0.0 / 100.0 MB (0%)\n")
+        );
+        // Small increment (<10%) is suppressed.
+        st.downloaded_bytes = 5 * 1024 * 1024;
+        assert_eq!(tracker.next_line(&st), None);
+        // >=10% increment emits a progress line.
+        st.downloaded_bytes = 12 * 1024 * 1024;
+        assert_eq!(
+            tracker.next_line(&st).as_deref(),
+            Some("Downloading v0.2.7-rc.12: 12.0 / 100.0 MB (12%)\n")
+        );
+        // Reaching 100% always emits even if <10% above previous.
+        st.downloaded_bytes = 95 * 1024 * 1024;
+        assert!(tracker.next_line(&st).is_some());
+        st.downloaded_bytes = 100 * 1024 * 1024;
+        assert_eq!(
+            tracker.next_line(&st).as_deref(),
+            Some("Downloading v0.2.7-rc.12: 100.0 / 100.0 MB (100%)\n")
+        );
+
+        st.phase = UpdatePhase::Verifying;
+        assert_eq!(
+            tracker.next_line(&st).as_deref(),
+            Some("Verifying SHA-256...\n")
+        );
+        assert_eq!(tracker.next_line(&st), None);
+
+        st.phase = UpdatePhase::Extracting;
+        assert_eq!(
+            tracker.next_line(&st).as_deref(),
+            Some("Extracting archive...\n")
+        );
+
+        st.phase = UpdatePhase::Applying;
+        assert_eq!(
+            tracker.next_line(&st).as_deref(),
+            Some("Applying update and restarting...\n")
+        );
     }
 }
