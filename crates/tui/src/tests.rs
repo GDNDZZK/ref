@@ -12822,6 +12822,9 @@ fn releases_catalog_selection_toggle_pagination_and_notes_return() {
     // (e) Enter opens Markdown release notes; Esc returns to releases catalog preserving selection.
     press(&mut app, KeyCode::Enter);
     assert!(matches!(app.dialog, Some(Dialog::Help(ref h)) if h.return_to_releases));
+    if let Some(Dialog::Help(h)) = app.dialog.as_mut() {
+        h.opened -= crate::ui::dialog::OPEN_SETTLE;
+    }
     let (_, notes_screen) = render(&mut app, 100, 30);
     assert!(
         notes_screen.contains("Release Notes — v0.2.6"),

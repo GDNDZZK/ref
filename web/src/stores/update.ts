@@ -143,12 +143,10 @@ export const useUpdateStore = defineStore('update', () => {
     const api = tryGetApi()
     if (!api) return null
     checking.value = true
-    const effectivePrerelease =
-      includePrereleaseOverride !== undefined
-        ? includePrereleaseOverride
-        : isPrereleaseVersion(currentVersion())
-          ? true
-          : undefined
+    let effectivePrerelease: boolean | undefined = includePrereleaseOverride
+    if (effectivePrerelease === undefined && isPrereleaseVersion(currentVersion())) {
+      effectivePrerelease = true
+    }
     try {
       const next = await api.checkUpdate({
         force,

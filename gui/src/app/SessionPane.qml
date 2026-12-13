@@ -95,7 +95,8 @@ Item {
 	ChatView {
 		id: chat
 		anchors { left: parent.left; right: parent.right; top: parent.top; bottom: questionCard.top }
-		model: pane.session.blocks
+		// Detach across prependPage reset so Qt 6 ListView with a header does not keep a phantom row-0 delegate.
+		model: chat.prependingAnchor ? null : pane.session.blocks
 		compact: pane.compact
 		layoutWidth: pane.layoutWidth
 		sidePadding: pane.columnPadding

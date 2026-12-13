@@ -263,13 +263,20 @@ ListView {
 		if (firstRow < 0 || seqRows <= 0)
 			return
 		const row = firstRow + Math.min(targetRowOffset, seqRows - 1)
-		forceLayout()
-		let item = forceReposition === true ? null : itemAtIndex(row)
-		const needsReposition = forceReposition === true || !item || Math.abs((item.y + targetOffset) - contentY) >= height
-		if (needsReposition) {
+		let item = null
+		if (forceReposition === true) {
 			positionViewAtIndex(row, ListView.Beginning)
 			forceLayout()
 			item = itemAtIndex(row)
+		} else {
+			forceLayout()
+			item = itemAtIndex(row)
+			const needsReposition = !item || Math.abs((item.y + targetOffset) - contentY) >= height
+			if (needsReposition) {
+				positionViewAtIndex(row, ListView.Beginning)
+				forceLayout()
+				item = itemAtIndex(row)
+			}
 		}
 		if (item) {
 			const desired = Math.max(minContentY, Math.min(maxContentY, item.y + targetOffset))
