@@ -269,7 +269,9 @@ public:
 	Q_INVOKABLE bool switchBackend(const QString& url, const QString& token, bool saveAsDefault, bool keepExistingToken = false);
 	Q_INVOKABLE void restoreDefaultBackend();
 	Q_INVOKABLE QVariantList parseRichContent(const QString& markdown) const;
+	Q_INVOKABLE void prepareUpdateDialog();
 	Q_INVOKABLE void checkForUpdates(bool force = true);
+	Q_INVOKABLE void checkForUpdatesWithPrerelease(bool force, bool includePrerelease);
 	Q_INVOKABLE void loadReleases(bool reset = true);
 	Q_INVOKABLE void loadMoreReleases();
 	Q_INVOKABLE void setReleasesIncludePrerelease(bool enabled);
@@ -403,10 +405,12 @@ private:
 		QString zoomedId;
 		bool floatingMode = false;
 	};
+	QString effectiveCurrentVersion() const;
 	void resetUpdateState();
 	void fetchUpdateStatus();
 	QCoro::Task<> runFetchUpdateStatus(int generation);
-	QCoro::Task<> runCheckUpdate(bool force, int generation);
+	void startCheckForUpdates(bool force, std::optional<bool> includePrerelease);
+	QCoro::Task<> runCheckUpdate(bool force, std::optional<bool> includePrerelease, int generation);
 	QCoro::Task<> runLoadReleases(int page, bool includePrerelease, int generation);
 	QCoro::Task<> runApplyUpdate(QString tag, std::optional<bool> includePrerelease, int generation);
 	QCoro::Task<> runAckUpdated(int generation);

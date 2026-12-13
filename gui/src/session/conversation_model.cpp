@@ -699,37 +699,73 @@ QStringList ConversationModel::prependPage(const QList<proto::Message>& older, q
 		return {};
 	}
 
+	emit aboutToPrependPage();
+
 	const quint64 oldStart = m_loadedStart;
 	auto [nodes, rows] = buildNodes(older, startSeq);
-	const qsizetype added = rows.size();
-	const bool hadRows = !m_rows.isEmpty();
+	const qsizetype prependedMessages = nodes.size();
+	const qsizetype prependedRows = rows.size();
+	QStringList evictedIds;
 
-	if(added > 0)
-	{
-		beginInsertRows({}, 0, static_cast<int>(added) - 1);
-	}
+	beginResetModel();
 	m_loadedStart = startSeq;
-	m_messages = nodes + m_messages;
+	nodes += m_messages;
+	m_messages = std::move(nodes);
 	m_totalMessages = std::max<quint64>(m_totalMessages, loadedEnd());
-	if(added > 0)
-	{
-		m_rows = rows + m_rows;
-		endInsertRows();
-	}
+	rows += m_rows;
+	m_rows = std::move(rows);
 
 	if(oldStart != startSeq + static_cast<quint64>(older.size()))
 	{
-		updateRowSeqs(nodes.size());
+		qsizetype row = prependedRows;
+		for(qsizetype i = prependedMessages; i < m_messages.size(); ++i)
+		{
+			const quint64 seq = m_loadedStart + static_cast<quint64>(i);
+			for(qsizetype n = m_messages.at(i).rows(); n > 0; --n, ++row)
+			{
+				m_rows[row].seq = seq;
+			}
+		}
 	}
-	if(hadRows && added > 0)
-	{
-		notifyOpensTurn(added); // the former first row now has something above it
-	}
+
 	m_lastCompactionSeq = maxSeq(m_lastCompactionSeq, scanLastCompactionSeq());
+
+	const qsizetype limit = maxResident();
+	if(limit > 0 && m_messages.size() > limit)
+	{
+		const qsizetype excess = m_messages.size() - limit;
+		qsizetype evictCount = 0;
+		qsizetype removedRows = 0;
+		while(evictCount < excess && evictCount < m_messages.size())
+		{
+			const qsizetype idx = m_messages.size() - 1 - evictCount;
+			if(!isEnded(m_messages.at(idx).header))
+			{
+				break;
+			}
+			evictedIds.append(m_messages.at(idx).header.id);
+			removedRows += m_messages.at(idx).rows();
+			++evictCount;
+		}
+		if(evictCount > 0)
+		{
+			m_messages.remove(m_messages.size() - evictCount, evictCount);
+			if(removedRows > 0)
+			{
+				m_rows.remove(m_rows.size() - removedRows, removedRows);
+			}
+		}
+	}
+	endResetModel();
+
 	refreshDerivedState();
-	const QStringList evicted = trimTailExcess();
+	emit prependedPage();
+	if(!evictedIds.isEmpty())
+	{
+		emit messagesEvicted(evictedIds);
+	}
 	emit windowChanged();
-	return evicted;
+	return evictedIds;
 }
 
 QStringList ConversationModel::appendPage(const QList<proto::Message>& newer, quint64 startSeq)
@@ -837,51 +873,6 @@ QStringList ConversationModel::trimHeadExcess()
 		return {};
 	}
 	return trimHeadCount(m_messages.size() - limit);
-}
-
-QStringList ConversationModel::trimTailExcess()
-{
-	const qsizetype limit = maxResident();
-	if(limit <= 0 || m_messages.size() <= limit)
-	{
-		return {};
-	}
-	const qsizetype excess = m_messages.size() - limit;
-	qsizetype evictCount = 0;
-	qsizetype removedRows = 0;
-	QStringList evictedIds;
-	while(evictCount < excess && evictCount < m_messages.size())
-	{
-		const qsizetype idx = m_messages.size() - 1 - evictCount;
-		if(!isEnded(m_messages.at(idx).header))
-		{
-			break;
-		}
-		evictedIds.append(m_messages.at(idx).header.id);
-		removedRows += m_messages.at(idx).rows();
-		++evictCount;
-	}
-	if(evictCount == 0)
-	{
-		return {};
-	}
-
-	emit aboutToTrimTail();
-	const qsizetype firstRow = m_rows.size() - removedRows;
-	if(removedRows > 0)
-	{
-		beginRemoveRows({}, static_cast<int>(firstRow), static_cast<int>(m_rows.size()) - 1);
-	}
-	m_messages.remove(m_messages.size() - evictCount, evictCount);
-	if(removedRows > 0)
-	{
-		m_rows.remove(firstRow, removedRows);
-		endRemoveRows();
-	}
-	refreshDerivedState();
-	emit trimmedTail();
-	emit messagesEvicted(evictedIds);
-	return evictedIds;
 }
 
 void ConversationModel::updateRowSeqs(qsizetype fromMessageIndex)

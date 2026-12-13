@@ -11,7 +11,6 @@ FocusScope {
 	readonly property var status: Workspace.updateStatus
 	readonly property bool open: Workspace.dialog !== ""
 	readonly property bool autoOpened: Boolean(Workspace.dialogArgs.autoOpened)
-	readonly property bool highlightCurrent: Boolean(Workspace.dialogArgs.highlightCurrent)
 	readonly property string updatedFromVersion: String(Workspace.dialogArgs.fromVersion ?? "")
 	readonly property string currentVersionLabel: {
 		const v = String(status.currentVersion ?? "")
@@ -41,6 +40,7 @@ FocusScope {
 
 	property bool entered: false
 	property string selectedTag: ""
+	property bool resetSelectionPending: true
 
 	readonly property var selectedRelease: {
 		if (selectedTag === "")
@@ -59,7 +59,7 @@ FocusScope {
 		const name = String(selectedRelease.name ?? "").trim()
 		return name !== "" ? name : selectedReleaseTag
 	}
-	readonly property string selectedReleaseDate: selectedRelease ? formatPublishedDate(selectedRelease.publishedAt) : ""
+	readonly property string selectedReleaseDate: selectedRelease ? formatPublishedTimestamp(selectedRelease.publishedAt) : ""
 	readonly property string selectedReleaseUrl: selectedRelease ? String(selectedRelease.htmlUrl ?? "") : ""
 	readonly property bool selectedReleaseIsCurrent: selectedRelease ? Boolean(selectedRelease.isCurrent) : false
 	readonly property bool selectedReleasePrerelease: selectedRelease ? Boolean(selectedRelease.prerelease) : false
@@ -83,11 +83,32 @@ FocusScope {
 		return (bytes / (1024 * 1024)).toFixed(1) + " MB"
 	}
 
-	function formatPublishedDate(raw) {
+	function formatPublishedRelative(raw, nowTick) {
+		void nowTick
 		const text = String(raw ?? "").trim()
-		if (text.length >= 10 && /^\d{4}-\d{2}-\d{2}/.test(text))
-			return text.slice(0, 10)
-		return text
+		if (text === "")
+			return ""
+		const publishedMs = Date.parse(text)
+		if (!isFinite(publishedMs))
+			return text
+		return Format.relativeTime(publishedMs)
+	}
+
+	function formatPublishedTimestamp(raw) {
+		const text = String(raw ?? "").trim()
+		if (text === "")
+			return ""
+		const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text)
+		if (dateOnly) {
+			const localDate = new Date(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3]))
+			if (!isFinite(localDate.getTime()))
+				return text
+			return Format.fullDate(localDate.getTime())
+		}
+		const publishedMs = Date.parse(text)
+		if (!isFinite(publishedMs))
+			return text
+		return Format.fullDateTime(publishedMs)
 	}
 
 	function phaseLabel(currentPhase) {
@@ -111,43 +132,98 @@ FocusScope {
 		const next = String(tag ?? "")
 		if (next === "")
 			return
+		resetSelectionPending = false
 		if (selectedTag !== next) {
 			selectedTag = next
 			rightFlickable.contentY = 0
 		}
 	}
 
+	function syncCatalogModel() {
+		const list = Workspace.releases
+		const wasEmpty = catalogModel.count === 0
+		let isStrictPrefix = list.length >= catalogModel.count
+		if (isStrictPrefix) {
+			for (let i = 0; i < catalogModel.count; ++i) {
+				const row = catalogModel.get(i)
+				if (row.tag !== String(list[i].tag ?? "")) {
+					isStrictPrefix = false
+					break
+				}
+			}
+		}
+		if (isStrictPrefix) {
+			for (let i = 0; i < catalogModel.count; ++i) {
+				const row = catalogModel.get(i)
+				const nextName = String(list[i].name ?? "")
+				const nextPublishedAt = String(list[i].publishedAt ?? "")
+				const nextIsCurrent = Boolean(list[i].isCurrent)
+				const nextPrerelease = Boolean(list[i].prerelease)
+				if (row.name !== nextName)
+					catalogModel.setProperty(i, "name", nextName)
+				if (row.publishedAt !== nextPublishedAt)
+					catalogModel.setProperty(i, "publishedAt", nextPublishedAt)
+				if (row.isCurrent !== nextIsCurrent)
+					catalogModel.setProperty(i, "isCurrent", nextIsCurrent)
+				if (row.prerelease !== nextPrerelease)
+					catalogModel.setProperty(i, "prerelease", nextPrerelease)
+			}
+			for (let i = catalogModel.count; i < list.length; ++i) {
+				const item = list[i]
+				catalogModel.append({
+					tag: String(item.tag ?? ""),
+					name: String(item.name ?? ""),
+					publishedAt: String(item.publishedAt ?? ""),
+					isCurrent: Boolean(item.isCurrent),
+					prerelease: Boolean(item.prerelease)
+				})
+			}
+			if (wasEmpty && list.length > 0)
+				catalogList.positionViewAtBeginning()
+			return
+		}
+		catalogModel.clear()
+		for (let i = 0; i < list.length; ++i) {
+			const item = list[i]
+			catalogModel.append({
+				tag: String(item.tag ?? ""),
+				name: String(item.name ?? ""),
+				publishedAt: String(item.publishedAt ?? ""),
+				isCurrent: Boolean(item.isCurrent),
+				prerelease: Boolean(item.prerelease)
+			})
+		}
+		if (list.length > 0)
+			catalogList.positionViewAtBeginning()
+		else
+			catalogList.contentY = 0
+	}
+
 	function syncSelectedRelease() {
 		const list = Workspace.releases
 		if (list.length === 0) {
 			selectedTag = ""
+			resetSelectionPending = true
 			return
 		}
-		if (selectedTag !== "") {
+		if (!resetSelectionPending && selectedTag !== "") {
 			for (let i = 0; i < list.length; ++i) {
 				if (String(list[i].tag ?? "") === selectedTag)
 					return
 			}
 		}
 		let chosen = ""
-		if (highlightCurrent) {
-			for (let i = 0; i < list.length; ++i) {
-				if (Boolean(list[i].isCurrent)) {
-					chosen = String(list[i].tag ?? "")
-					break
-				}
-			}
-		} else if (latestTag !== "") {
-			for (let i = 0; i < list.length; ++i) {
-				if (String(list[i].tag ?? "") === latestTag) {
-					chosen = latestTag
-					break
-				}
+		for (let i = 0; i < list.length; ++i) {
+			if (Boolean(list[i].isCurrent)) {
+				chosen = String(list[i].tag ?? "")
+				break
 			}
 		}
 		if (chosen === "")
 			chosen = String(list[0].tag ?? "")
 		selectedTag = chosen
+		resetSelectionPending = false
+		rightFlickable.contentY = 0
 	}
 
 	anchors.fill: parent
@@ -156,8 +232,11 @@ FocusScope {
 	Component.onCompleted: {
 		entered = true
 		forceActiveFocus()
+		Workspace.prepareUpdateDialog()
+		resetSelectionPending = true
 		if (Workspace.connectionState === "connected")
 			Workspace.loadReleases(true)
+		syncCatalogModel()
 		syncSelectedRelease()
 	}
 
@@ -169,9 +248,18 @@ FocusScope {
 		onTapped: dialog.close()
 	}
 
+	Ticker {
+		id: clockTicker
+		interval: 30000
+		running: dialog.visible
+	}
+
+	ListModel { id: catalogModel }
+
 	Connections {
 		target: Workspace
 		function onReleasesChanged() {
+			dialog.syncCatalogModel()
 			dialog.syncSelectedRelease()
 		}
 	}
@@ -359,7 +447,7 @@ FocusScope {
 							small: true
 							text: dialog.phase === "checking" ? qsTr("Checking…") : qsTr("Check for updates")
 							enabled: Workspace.connectionState === "connected" && !Workspace.updateBusy
-							onClicked: Workspace.checkForUpdates(true)
+							onClicked: Workspace.checkForUpdatesWithPrerelease(true, Workspace.releasesIncludePrerelease)
 						}
 
 						DialogButton {
@@ -569,7 +657,10 @@ FocusScope {
 						accessibleName: qsTr("Include prereleases")
 						checked: Workspace.releasesIncludePrerelease
 						enabled: Workspace.connectionState === "connected" && !Workspace.releasesLoading
-						onToggled: val => Workspace.setReleasesIncludePrerelease(val)
+						onToggled: val => {
+							dialog.resetSelectionPending = true
+							Workspace.setReleasesIncludePrerelease(val)
+						}
 					}
 				}
 
@@ -607,7 +698,10 @@ FocusScope {
 						DialogButton {
 							small: true
 							text: qsTr("Retry")
-							onClicked: Workspace.loadReleases(true)
+							onClicked: {
+								dialog.resetSelectionPending = true
+								Workspace.loadReleases(true)
+							}
 						}
 					}
 				}
@@ -633,8 +727,8 @@ FocusScope {
 						right: parent.right
 						bottom: catalogFooter.top
 					}
-					visible: Workspace.releases.length > 0
-					model: Workspace.releases
+					visible: catalogModel.count > 0
+					model: catalogModel
 					spacing: 4
 					topMargin: 8
 					bottomMargin: 8
@@ -651,18 +745,15 @@ FocusScope {
 					delegate: Item {
 						id: catalogItem
 
-						required property var modelData
+						required property string tag
+						required property string publishedAt
+						required property bool isCurrent
+						required property bool prerelease
 						required property int index
 
-						readonly property string tag: String(modelData.tag ?? "")
-						readonly property string publishedText: dialog.formatPublishedDate(modelData.publishedAt)
-						readonly property bool isCurrent: Boolean(modelData.isCurrent)
-						readonly property bool prerelease: Boolean(modelData.prerelease)
-						readonly property bool isLatest: (dialog.latestTag !== "" && tag === dialog.latestTag)
-							|| (dialog.latestTag === "" && index === 0 && !prerelease)
+						readonly property string publishedText: dialog.formatPublishedRelative(publishedAt, clockTicker.now)
+						readonly property bool isLatest: index === 0
 						readonly property bool active: tag !== "" && tag === dialog.selectedTag
-						readonly property bool hasPills: isCurrent || isLatest || prerelease
-
 						objectName: "releaseCatalogItem_" + tag
 						width: catalogList.width
 						height: itemCard.height
@@ -705,17 +796,17 @@ FocusScope {
 
 									Text {
 										id: itemDateText
+										objectName: "releaseCatalogDateText"
 										textFormat: Text.PlainText
 										visible: catalogItem.publishedText !== ""
 										anchors { right: parent.right; verticalCenter: parent.verticalCenter }
 										text: catalogItem.publishedText
 										color: Theme.textMuted
-										font { family: Theme.monoFamily; pixelSize: Theme.microFontSize }
+										font.pixelSize: Theme.microFontSize
 									}
 								}
 
 								Flow {
-									visible: catalogItem.hasPills
 									width: parent.width
 									spacing: 4
 
@@ -738,6 +829,7 @@ FocusScope {
 									}
 
 									Rectangle {
+										objectName: "releaseCatalogPillLatest"
 										visible: catalogItem.isLatest
 										width: pillLatestText.implicitWidth + 10
 										height: 18
@@ -756,6 +848,7 @@ FocusScope {
 									}
 
 									Rectangle {
+										objectName: "releaseCatalogPillPrerelease"
 										visible: catalogItem.prerelease
 										width: pillPreText.implicitWidth + 10
 										height: 18
@@ -769,6 +862,25 @@ FocusScope {
 											anchors.centerIn: parent
 											text: qsTr("Pre-release")
 											color: Theme.warningText
+											font.pixelSize: Theme.microFontSize
+										}
+									}
+
+									Rectangle {
+										objectName: "releaseCatalogPillStable"
+										visible: !catalogItem.prerelease
+										width: pillStableText.implicitWidth + 10
+										height: 18
+										radius: Theme.radiusSmall
+										color: Theme.codeBackground
+										border.color: Theme.border
+
+										Text {
+											id: pillStableText
+											textFormat: Text.PlainText
+											anchors.centerIn: parent
+											text: qsTr("Stable")
+											color: Theme.textMuted
 											font.pixelSize: Theme.microFontSize
 										}
 									}
@@ -917,12 +1029,13 @@ FocusScope {
 							}
 
 							Text {
+								objectName: "updateSelectedDateText"
 								textFormat: Text.PlainText
 								visible: dialog.selectedReleaseDate !== ""
 								anchors.verticalCenter: parent.verticalCenter
 								text: dialog.selectedReleaseDate
 								color: Theme.textMuted
-								font { family: Theme.monoFamily; pixelSize: Theme.smallFontSize }
+								font.pixelSize: Theme.smallFontSize
 							}
 
 							Rectangle {
@@ -959,6 +1072,26 @@ FocusScope {
 									anchors.centerIn: parent
 									text: qsTr("Pre-release")
 									color: Theme.warningText
+									font.pixelSize: Theme.microFontSize
+								}
+							}
+
+							Rectangle {
+								objectName: "updateSelectedStablePill"
+								visible: dialog.selectedRelease !== null && !dialog.selectedReleasePrerelease
+								anchors.verticalCenter: parent.verticalCenter
+								width: detailStablePillText.implicitWidth + 10
+								height: 18
+								radius: Theme.radiusSmall
+								color: Theme.codeBackground
+								border.color: Theme.border
+
+								Text {
+									id: detailStablePillText
+									textFormat: Text.PlainText
+									anchors.centerIn: parent
+									text: qsTr("Stable")
+									color: Theme.textMuted
 									font.pixelSize: Theme.microFontSize
 								}
 							}

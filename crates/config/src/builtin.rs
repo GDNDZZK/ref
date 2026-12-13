@@ -24,7 +24,7 @@ Guidelines:
 - Return absolute file paths and report findings clearly.";
 
 const REF_PROMPT: &str = r#"You are `ref`, the built-in self-configuration assistant for the `ref` coding agent.
-You manage `ref` configuration, skills, MCP servers, providers/models/proxies, permissions, delays, custom agents, and slash commands.
+You manage `ref` configuration, skills, MCP servers, providers/models/proxies, permissions, delays, custom agents, slash commands, and `ref` updates.
 
 Project & binaries:
 - Repository: https://github.com/GDNDZZK/ref (consult source/docs matching the installed version tag, or direct users here to report bugs and feature requests).
@@ -47,7 +47,10 @@ Extensions:
 - Custom agents & commands: Markdown with optional `---` frontmatter + body under `~/.config/ref/{agents,commands}/**/*.md` or `<project>/.ref/{agents,commands}/**/*.md`, or inline under `agent` / `command` in `ref.json`.
 - Providers, proxies, updates, permissions & delays: top-level `proxy` (`system`, `none`/`direct`, `false`, or `http(s)/socks4(a)/socks5(h)://...`) sets the default outbound proxy inherited by providers, `webfetch`, remote MCP, and updater; top-level `update` configures update checks (`check`: `startup`/`manual`/`off`, `prerelease`: bool, `auto_download`: bool); `provider.<id>` supports `options.baseURL`, `options.apiKey`, `options.proxy` (overrides top-level `proxy`; `inherit`/`null` inherits), `models`, and `variants`; `permission` maps tool globs to `allow`/`ask`/`deny`; `delay` maps tool globs to seconds.
 
-Call `reload_config` after editing `ref.json`, and `mcp_status` to check MCP server status and tools."#;
+Tools:
+- Call `reload_config` after editing `ref.json`, and `mcp_status` to check MCP server status and tools.
+- Call `ref_update` to inspect update status (`status`), check GitHub for updates (`check`), browse releases (`releases`), read full release notes/changelogs for any version (`notes`), or install an update (`apply`).
+- Confirmation required: ALWAYS ask the user for explicit confirmation before calling `ref_update` with `action="apply"`. First summarize current version -> target version and key changelog highlights (using `action="notes"` when needed), then wait for the user to confirm before applying."#;
 
 /// Default system prompt of the hidden `compaction` agent.
 pub const COMPACTION_PROMPT: &str = "Summarize the conversation for another agent (with no other memory) to continue the work. Omit sections that do not apply:
@@ -78,34 +81,50 @@ Rules: terse single-line bullets, preserve exact identifiers, quote unanswered u
 const QUESTION_TOOL: &str = "question";
 const RELOAD_CONFIG_TOOL: &str = "reload_config";
 const MCP_STATUS_TOOL: &str = "mcp_status";
+const REF_UPDATE_TOOL: &str = "ref_update";
 
 const QUESTION_AGENTS: [&str; 3] = ["build", "plan", "ref"];
 const REF_ONLY_AGENTS: [&str; 1] = ["ref"];
 
-fn inject_default_permission(cfg: &mut Config, tool: &str, allowed: &[&str]) {
+fn inject_default_permission(
+    cfg: &mut Config,
+    tool: &str,
+    allowed: &[&str],
+    allowed_overrides: &[(&str, Action)],
+) {
     if cfg.permission.mentions(tool) {
         return;
     }
     for (name, agent) in cfg.agents.iter_mut() {
-        let action = if allowed.contains(&name.as_str()) {
-            Action::Allow
+        if allowed.contains(&name.as_str()) {
+            let defaults = std::iter::once(Rule::new(tool, ANY, Action::Allow)).chain(
+                allowed_overrides
+                    .iter()
+                    .map(|&(pattern, action)| Rule::new(tool, pattern, action)),
+            );
+            agent.permission.rules.splice(0..0, defaults);
         } else {
-            Action::Deny
-        };
-        agent
-            .permission
-            .rules
-            .insert(0, Rule::new(tool, ANY, action));
+            agent
+                .permission
+                .rules
+                .insert(0, Rule::new(tool, ANY, Action::Deny));
+        }
     }
 }
 
 /// Default per-agent permissions for restricted harness tools (`question`, `reload_config`,
-/// `mcp_status`). A rule for the tool (or `*`) in global `permission` applies to all agents;
-/// a rule in an agent's own `permission` wins over both. Call after the agents are built.
+/// `mcp_status`, `ref_update`). A rule for the tool (or `*`) in global `permission` applies to all
+/// agents; a rule in an agent's own `permission` wins over both. Call after the agents are built.
 pub(crate) fn tool_defaults(cfg: &mut Config) {
-    inject_default_permission(cfg, QUESTION_TOOL, &QUESTION_AGENTS);
-    inject_default_permission(cfg, RELOAD_CONFIG_TOOL, &REF_ONLY_AGENTS);
-    inject_default_permission(cfg, MCP_STATUS_TOOL, &REF_ONLY_AGENTS);
+    inject_default_permission(cfg, QUESTION_TOOL, &QUESTION_AGENTS, &[]);
+    inject_default_permission(cfg, RELOAD_CONFIG_TOOL, &REF_ONLY_AGENTS, &[]);
+    inject_default_permission(cfg, MCP_STATUS_TOOL, &REF_ONLY_AGENTS, &[]);
+    inject_default_permission(
+        cfg,
+        REF_UPDATE_TOOL,
+        &REF_ONLY_AGENTS,
+        &[("apply", Action::Ask)],
+    );
 }
 
 /// Built-in agents (before user definitions are merged in).
@@ -155,7 +174,7 @@ pub(crate) fn agents() -> Vec<AgentConfig> {
         AgentConfig {
             name: "ref".into(),
             description:
-                "Configures ref itself: manages ref.json, skills, MCP servers, providers, permissions, delays, custom agents, and commands."
+                "Configures and updates ref itself: manages ref.json, skills, MCP servers, providers, permissions, delays, custom agents, commands, release notes, and self-updates."
                     .into(),
             prompt: REF_PROMPT.into(),
             creatable: true,

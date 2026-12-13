@@ -28,6 +28,7 @@ ListView {
 	property string sessionId // the session whose pictures the rows show
 	property var session: null
 	property bool trimmingWindow: false
+	property bool prependingAnchor: false
 	property bool settlingPrepend: false
 	property bool settlingAppend: false
 	property int settlePrependGen: 0
@@ -220,7 +221,8 @@ ListView {
 			anchorOffset = 0
 			return
 		}
-		let row = rowNearY(Math.max(originY, contentY + 2), 1)
+		const rowsTop = originY + (headerItem ? headerItem.height : 0)
+		let row = rowNearY(Math.max(rowsTop, contentY + 2), 1)
 		if (row < 0)
 			row = rowNearY(contentY + height / 2, 1)
 		if (row >= 0) {
@@ -239,7 +241,7 @@ ListView {
 		anchorOffset = 0
 	}
 
-	function restoreAnchor() {
+	function restoreAnchor(forceReposition = false) {
 		const targetSeq = anchorSeq
 		const targetRowOffset = anchorRowOffset
 		const targetOffset = anchorOffset
@@ -262,15 +264,16 @@ ListView {
 			return
 		const row = firstRow + Math.min(targetRowOffset, seqRows - 1)
 		forceLayout()
-		let item = itemAtIndex(row)
-		const needsReposition = !item || Math.abs((item.y + targetOffset) - contentY) >= height
+		let item = forceReposition === true ? null : itemAtIndex(row)
+		const needsReposition = forceReposition === true || !item || Math.abs((item.y + targetOffset) - contentY) >= height
 		if (needsReposition) {
 			positionViewAtIndex(row, ListView.Beginning)
+			forceLayout()
 			item = itemAtIndex(row)
 		}
 		if (item) {
 			const desired = Math.max(minContentY, Math.min(maxContentY, item.y + targetOffset))
-			if (Math.abs(desired - contentY) >= 0.5)
+			if (forceReposition === true || Math.abs(desired - contentY) >= 0.5)
 				contentY = desired
 		}
 		lastScrollContentY = contentY
@@ -295,12 +298,18 @@ ListView {
 		})
 	}
 
-	function prepareTrimTail() {
+	function preparePrependPage() {
+		stopScrollMotion()
+		following = false
+		captureAnchor()
 		++trimmingGen
 		trimmingWindow = true
+		prependingAnchor = true
 	}
 
-	function finishTrimTail() {
+	function finishPrependPage() {
+		prependingAnchor = false
+		restoreAnchor(true)
 		const gen = trimmingGen
 		Qt.callLater(() => {
 			if (gen === trimmingGen) {
@@ -652,6 +661,7 @@ ListView {
 		jumpToSeqTimer.stop()
 		++trimmingGen
 		trimmingWindow = false
+		prependingAnchor = false
 		++settlePrependGen
 		++settleAppendGen
 		settlingPrepend = false
@@ -688,11 +698,11 @@ ListView {
 		function onTrimmedHead(removedRows) {
 			view.finishTrimHead()
 		}
-		function onAboutToTrimTail() {
-			view.prepareTrimTail()
+		function onAboutToPrependPage() {
+			view.preparePrependPage()
 		}
-		function onTrimmedTail() {
-			view.finishTrimTail()
+		function onPrependedPage() {
+			view.finishPrependPage()
 		}
 		function onJumpScrollRequested(seq) {
 			if (view.session && typeof view.session.clearPendingJumpSeq === "function")
@@ -717,6 +727,11 @@ ListView {
 				view.cancelBatchRemoval()
 		}
 		function onModelReset() {
+			if (view.prependingAnchor) {
+				view.cancelBatchRemoval()
+				view.stopScrollMotion()
+				return
+			}
 			view.cancelBatchRemoval()
 			view.stopScrollMotion()
 			++view.settlePrependGen

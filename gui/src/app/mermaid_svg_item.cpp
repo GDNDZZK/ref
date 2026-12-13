@@ -121,6 +121,51 @@ void MermaidSvgItem::setPanY(qreal panY)
 	scheduleTransformOrRerender();
 }
 
+qreal MermaidSvgItem::fitMarginX() const
+{
+	return m_fitMarginX;
+}
+
+void MermaidSvgItem::setFitMarginX(qreal margin)
+{
+	if(!std::isfinite(margin) || margin < 0.0 || qFuzzyCompare(m_fitMarginX + 1.0, margin + 1.0))
+	{
+		return;
+	}
+	m_fitMarginX = margin;
+	handleFitMarginChanged();
+}
+
+qreal MermaidSvgItem::fitTopMargin() const
+{
+	return m_fitTopMargin;
+}
+
+void MermaidSvgItem::setFitTopMargin(qreal margin)
+{
+	if(!std::isfinite(margin) || margin < 0.0 || qFuzzyCompare(m_fitTopMargin + 1.0, margin + 1.0))
+	{
+		return;
+	}
+	m_fitTopMargin = margin;
+	handleFitMarginChanged();
+}
+
+qreal MermaidSvgItem::fitBottomMargin() const
+{
+	return m_fitBottomMargin;
+}
+
+void MermaidSvgItem::setFitBottomMargin(qreal margin)
+{
+	if(!std::isfinite(margin) || margin < 0.0 || qFuzzyCompare(m_fitBottomMargin + 1.0, margin + 1.0))
+	{
+		return;
+	}
+	m_fitBottomMargin = margin;
+	handleFitMarginChanged();
+}
+
 qreal MermaidSvgItem::logicalWidth() const
 {
 	return m_document.isValid() ? m_document.logicalSize().width() : 0.0;
@@ -159,7 +204,10 @@ void MermaidSvgItem::paint(QPainter* painter)
 	}
 
 	const QSizeF viewportSize(width(), height());
+	const QPointF center = diagramCenterFor(viewportSize);
 	const bool exactMatch = m_snapViewportSize == viewportSize
+		&& qFuzzyCompare(center.x() + 1.0, m_snapCenter.x() + 1.0)
+		&& qFuzzyCompare(center.y() + 1.0, m_snapCenter.y() + 1.0)
 		&& qFuzzyCompare(m_zoom + 1.0, m_snapZoom + 1.0)
 		&& qFuzzyCompare(m_panX + 1.0, m_snapPanX + 1.0)
 		&& qFuzzyCompare(m_panY + 1.0, m_snapPanY + 1.0);
@@ -169,16 +217,13 @@ void MermaidSvgItem::paint(QPainter* painter)
 		return;
 	}
 
-	const qreal cx = width() / 2.0;
-	const qreal cy = height() / 2.0;
-	const qreal snapCx = m_snapViewportSize.isValid() ? m_snapViewportSize.width() / 2.0 : cx;
-	const qreal snapCy = m_snapViewportSize.isValid() ? m_snapViewportSize.height() / 2.0 : cy;
+	const QPointF snapCenter = m_snapViewportSize.isValid() ? m_snapCenter : center;
 	const qreal ratio = m_snapZoom > 0.0 ? (m_zoom / m_snapZoom) : 1.0;
 	painter->save();
 	painter->setRenderHint(QPainter::SmoothPixmapTransform, true);
-	painter->translate(cx + m_panX, cy + m_panY);
+	painter->translate(center.x() + m_panX, center.y() + m_panY);
 	painter->scale(ratio, ratio);
-	painter->translate(-(snapCx + m_snapPanX), -(snapCy + m_snapPanY));
+	painter->translate(-(snapCenter.x() + m_snapPanX), -(snapCenter.y() + m_snapPanY));
 	painter->drawImage(QPointF(0.0, 0.0), m_snapshot);
 	painter->restore();
 }
@@ -304,6 +349,7 @@ void MermaidSvgItem::reloadDocument()
 	m_snapPanX = 0.0;
 	m_snapPanY = 0.0;
 	m_snapViewportSize = {};
+	m_snapCenter = {};
 	m_snapDpr = 1.0;
 
 	if(!m_service || m_activeKey.isEmpty())
@@ -343,6 +389,33 @@ void MermaidSvgItem::reloadDocument()
 	m_service->requestRenderByUrl(m_sourceUrl);
 }
 
+QSizeF MermaidSvgItem::fitSizeFor(const QSizeF& viewportSize) const
+{
+	return QSizeF(
+		std::max<qreal>(1.0, viewportSize.width() - 2.0 * m_fitMarginX),
+		std::max<qreal>(1.0, viewportSize.height() - m_fitTopMargin - m_fitBottomMargin));
+}
+
+QPointF MermaidSvgItem::diagramCenterFor(const QSizeF& viewportSize) const
+{
+	const QSizeF fit = fitSizeFor(viewportSize);
+	return QPointF(viewportSize.width() / 2.0, m_fitTopMargin + fit.height() / 2.0);
+}
+
+void MermaidSvgItem::handleFitMarginChanged()
+{
+	emit fitMarginsChanged();
+	updateLayoutMetrics();
+	if(m_document.isValid() && width() > 0.0 && height() > 0.0)
+	{
+		m_rerenderTimer.stop();
+		m_gestureThrottleTimer.invalidate();
+		m_snapshotDirty = true;
+		polish();
+		update();
+	}
+}
+
 void MermaidSvgItem::updateLayoutMetrics()
 {
 	qreal nextBaseWidth = 0.0;
@@ -354,7 +427,8 @@ void MermaidSvgItem::updateLayoutMetrics()
 		const qreal lh = logical.height();
 		if(lw > 0.0 && lh > 0.0)
 		{
-			const qreal scale1x = std::min({1.0, width() / lw, height() / lh});
+			const QSizeF fit = fitSizeFor(QSizeF(width(), height()));
+			const qreal scale1x = std::min({1.0, fit.width() / lw, fit.height() / lh});
 			nextBaseWidth = lw * scale1x;
 			nextBaseHeight = lh * scale1x;
 		}
@@ -452,11 +526,12 @@ bool MermaidSvgItem::rasterizeSnapshot(const QSizeF& viewportSize, qreal dpr)
 	m_snapshot.setDevicePixelRatio(safeDpr);
 	m_snapshot.fill(Qt::transparent);
 
+	const QPointF center = diagramCenterFor(viewportSize);
 	const qreal targetW = m_baseWidth * m_zoom;
 	const qreal targetH = m_baseHeight * m_zoom;
 	const QRectF targetRect(
-		(viewportSize.width() - targetW) / 2.0 + m_panX,
-		(viewportSize.height() - targetH) / 2.0 + m_panY,
+		center.x() - targetW / 2.0 + m_panX,
+		center.y() - targetH / 2.0 + m_panY,
 		targetW,
 		targetH);
 
@@ -468,6 +543,7 @@ bool MermaidSvgItem::rasterizeSnapshot(const QSizeF& viewportSize, qreal dpr)
 	m_snapPanX = m_panX;
 	m_snapPanY = m_panY;
 	m_snapViewportSize = viewportSize;
+	m_snapCenter = center;
 	m_snapDpr = safeDpr;
 	m_snapshotDirty = false;
 	return true;

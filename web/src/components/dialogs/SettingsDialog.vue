@@ -111,6 +111,28 @@ const about = computed(() => {
   return version ? t('dialog.settings.about', { version }) : 'ref'
 })
 
+const currentVersion = computed(
+  () =>
+    update.status?.current_version ||
+    connection.hello?.server_version ||
+    connection.serverInfo?.version ||
+    '',
+)
+
+const updateSummary = computed(() => {
+  const latest = update.status?.latest_version ?? ''
+  if (update.hasUpdate && latest) {
+    return t('update.statusAvailable', { latest })
+  }
+  if (update.isBusy) {
+    return t('update.checking')
+  }
+  if ((latest || update.status?.checked_at != null) && currentVersion.value) {
+    return t('dialog.settings.upToDate', { version: currentVersion.value })
+  }
+  return t('dialog.settings.updatesHint')
+})
+
 function reloadConfig(): void {
   connection
     .reloadConfig(workspace.effectiveCwd)
@@ -200,40 +222,53 @@ function reloadConfig(): void {
         @click="dialogs.open({ kind: 'backend' })"
       />
     </div>
+    <div class="row config-row update-row">
+      <div class="update-info">
+        <span>{{ t('dialog.settings.updatesTitle') }}</span>
+        <span class="update-summary" :class="{ available: update.hasUpdate }">
+          {{ updateSummary }}
+        </span>
+      </div>
+      <div class="update-actions">
+        <DialogButton
+          small
+          class="check-updates-btn"
+          :label="t('dialog.settings.checkUpdates')"
+          :disabled="update.isBusy"
+          @click="update.checkForUpdates(true)"
+        />
+        <DialogButton
+          small
+          class="open-update-btn"
+          :kind="update.hasUpdate ? 'primary' : 'secondary'"
+          :label="update.hasUpdate ? t('dialog.settings.openUpdate') : t('dialog.settings.releaseNotes')"
+          @click="dialogs.open({ kind: 'update' })"
+        />
+      </div>
+    </div>
     <div class="about-row">
       <p class="about">{{ about }}</p>
-      <div class="about-actions">
-        <button
-          type="button"
-          class="updates-btn"
-          :class="{ 'has-update': update.hasUpdate }"
-          @click="dialogs.open({ kind: 'update' })"
+      <a
+        class="github-link"
+        href="https://github.com/GDNDZZK/ref"
+        target="_blank"
+        rel="noopener noreferrer"
+        :aria-label="t('dialog.settings.github')"
+        :title="t('dialog.settings.github')"
+      >
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          width="16"
+          height="16"
+          viewBox="0 0 16 16"
+          fill="currentColor"
+          aria-hidden="true"
         >
-          <span>{{ t('dialog.settings.updates') }}</span>
-          <span v-if="update.hasUpdate" class="update-badge">{{ t('update.badgeNew') }}</span>
-        </button>
-        <a
-          class="github-link"
-          href="https://github.com/GDNDZZK/ref"
-          target="_blank"
-          rel="noopener noreferrer"
-          :aria-label="t('dialog.settings.github')"
-          :title="t('dialog.settings.github')"
-        >
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            width="16"
-            height="16"
-            viewBox="0 0 16 16"
-            fill="currentColor"
-            aria-hidden="true"
-          >
-            <path
-              d="M6.766 11.328c-2.063-.25-3.516-1.734-3.516-3.656 0-.781.281-1.625.75-2.188-.203-.515-.172-1.609.063-2.062.625-.078 1.468.25 1.968.703.594-.187 1.219-.281 1.985-.281.765 0 1.39.094 1.953.265.484-.437 1.344-.765 1.969-.687.218.422.25 1.515.046 2.047.5.593.766 1.39.766 2.203 0 1.922-1.453 3.375-3.547 3.64.531.344.89 1.094.89 1.954v1.625c0 .468.391.734.86.547C13.781 14.359 16 11.53 16 8.03 16 3.61 12.406 0 7.984 0 3.563 0 0 3.61 0 8.031a7.88 7.88 0 0 0 5.172 7.422c.422.156.828-.125.828-.547v-1.25c-.219.094-.5.156-.75.156-1.031 0-1.64-.562-2.078-1.609-.172-.422-.36-.672-.719-.719-.187-.015-.25-.093-.25-.187 0-.188.313-.328.625-.328.453 0 .844.281 1.25.86.313.452.64.655 1.031.655s.641-.14 1-.5c.266-.265.47-.5.657-.656"
-            />
-          </svg>
-        </a>
-      </div>
+          <path
+            d="M6.766 11.328c-2.063-.25-3.516-1.734-3.516-3.656 0-.781.281-1.625.75-2.188-.203-.515-.172-1.609.063-2.062.625-.078 1.468.25 1.968.703.594-.187 1.219-.281 1.985-.281.765 0 1.39.094 1.953.265.484-.437 1.344-.765 1.969-.687.218.422.25 1.515.046 2.047.5.593.766 1.39.766 2.203 0 1.922-1.453 3.375-3.547 3.64.531.344.89 1.094.89 1.954v1.625c0 .468.391.734.86.547C13.781 14.359 16 11.53 16 8.03 16 3.61 12.406 0 7.984 0 3.563 0 0 3.61 0 8.031a7.88 7.88 0 0 0 5.172 7.422c.422.156.828-.125.828-.547v-1.25c-.219.094-.5.156-.75.156-1.031 0-1.64-.562-2.078-1.609-.172-.422-.36-.672-.719-.719-.187-.015-.25-.093-.25-.187 0-.188.313-.328.625-.328.453 0 .844.281 1.25.86.313.452.64.655 1.031.655s.641-.14 1-.5c.266-.265.47-.5.657-.656"
+          />
+        </svg>
+      </a>
     </div>
   </ModalDialog>
 </template>
@@ -304,6 +339,34 @@ function reloadConfig(): void {
   font: var(--small-font-size) var(--font-mono);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.update-info {
+  display: flex;
+  flex: 1 1 180px;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+
+.update-summary {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: var(--small-font-size);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.update-summary.available {
+  color: var(--accent-text);
+}
+
+.update-actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 
 .window-info {
@@ -401,51 +464,6 @@ function reloadConfig(): void {
   color: var(--text-muted);
   font-size: var(--small-font-size);
   user-select: text;
-}
-
-.about-actions {
-  display: flex;
-  flex: none;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
-.updates-btn {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 12px;
-  border-radius: 14px;
-  background: var(--surface);
-  box-shadow: inset 0 0 0 1px var(--border);
-  color: var(--text);
-  font-size: calc(var(--font-size) - 1px);
-  white-space: nowrap;
-  transition: background-color var(--motion-quick) var(--motion-ease);
-}
-
-.updates-btn:hover {
-  background: var(--surface-hover);
-}
-
-.updates-btn.has-update {
-  box-shadow: inset 0 0 0 1px var(--accent-text);
-}
-
-.update-badge {
-  display: inline-flex;
-  align-items: center;
-  height: 16px;
-  padding: 0 6px;
-  border-radius: 8px;
-  background: var(--accent);
-  color: var(--on-accent);
-  font-size: var(--micro-font-size);
-  font-weight: 600;
-  line-height: 1;
 }
 
 .github-link {

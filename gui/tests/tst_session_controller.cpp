@@ -439,13 +439,17 @@ void TestSessionController::loadsOlderMessagesInFront()
 	QVERIFY(await(f.controller.attach(u"ses_1"_s)));
 	QVERIFY(f.controller.hasMoreBefore());
 	QSignalSpy resets(&f.controller.model(), &QAbstractItemModel::modelReset);
+	QSignalSpy aboutToPrepend(&f.controller, &SessionController::aboutToPrependPage);
+	QSignalSpy prepended(&f.controller, &SessionController::prependedPage);
 
 	QVERIFY(await(f.controller.loadOlder()));
 
 	QCOMPARE(render(f.controller.model()).first(), u"user:Earlier"_s);
 	QVERIFY(!f.controller.hasMoreBefore());
 	QVERIFY(!f.controller.isLoadingOlder());
-	QCOMPARE(resets.count(), 0);
+	QCOMPARE(resets.count(), 1);
+	QCOMPARE(aboutToPrepend.count(), 1);
+	QCOMPARE(prepended.count(), 1);
 	const QJsonObject request = f.fake.requests().last();
 	QCOMPARE(request.value(u"op"_s).toString(), u"messages"_s);
 	QCOMPARE(request.value(u"before"_s).toString(), u"u1"_s);

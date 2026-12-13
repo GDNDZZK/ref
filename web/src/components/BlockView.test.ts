@@ -273,3 +273,64 @@ describe('BlockView leaving', () => {
     wrapper.unmount()
   })
 })
+
+describe('BlockView session-message spacing', () => {
+  function makeUserBlock(source: 'human' | 'peer' | 'spawn' | 'reminder' | 'shell'): Block {
+    return {
+      kind: 'user',
+      key: `u:${source}`,
+      messageId: 'm1',
+      stale: false,
+      streaming: false,
+      text: 'hello',
+      source,
+      senderId: source === 'peer' || source === 'spawn' ? 's0' : undefined,
+      senderName: source === 'peer' || source === 'spawn' ? 'parent' : undefined,
+      peerMessageId: undefined,
+      opensTurn: false,
+      time: 1000,
+      copyable: true,
+      images: [],
+    }
+  }
+
+  function makeCompactionBlock(): Block {
+    return {
+      kind: 'compaction',
+      key: 'c:1',
+      messageId: 'm2',
+      stale: false,
+      streaming: false,
+      text: 'summary',
+      time: 1000,
+      last: true,
+    }
+  }
+
+  it('applies session-message class on BlockFrame for peer, spawn, and compaction blocks only', () => {
+    for (const source of ['peer', 'spawn'] as const) {
+      const wrapper = mount(BlockView, {
+        props: { block: makeUserBlock(source), fresh: false, leaving: false },
+        global: { stubs: { UserBlock: true } },
+      })
+      expect(wrapper.classes()).toContain('session-message')
+      wrapper.unmount()
+    }
+
+    const compactionWrapper = mount(BlockView, {
+      props: { block: makeCompactionBlock(), fresh: false, leaving: false },
+      global: { stubs: { CompactionBlock: true } },
+    })
+    expect(compactionWrapper.classes()).toContain('session-message')
+    compactionWrapper.unmount()
+
+    for (const source of ['human', 'reminder', 'shell'] as const) {
+      const wrapper = mount(BlockView, {
+        props: { block: makeUserBlock(source), fresh: false, leaving: false },
+        global: { stubs: { UserBlock: true } },
+      })
+      expect(wrapper.classes()).not.toContain('session-message')
+      wrapper.unmount()
+    }
+  })
+})

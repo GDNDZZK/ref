@@ -3,6 +3,9 @@
 // and Markdown release notes rendered through RichContent on the right.
 import { computed, onMounted, ref, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useNow } from '../../composables/useNow.ts'
+import { relativeTimeText } from '../../shell/relativeTimeText.ts'
+import { relativeTime } from '../../shell/sessionRow.ts'
 import type { ReleaseSummary, UpdatePhase } from '../../proto/generated'
 import { useConnectionStore } from '../../stores/connection.ts'
 import { useDialogsStore } from '../../stores/dialogs.ts'
@@ -23,11 +26,10 @@ const PROGRESS_PHASES: ReadonlySet<UpdatePhase> = new Set([
   'applying',
 ])
 
-const props = withDefaults(defineProps<{ highlightCurrent?: boolean }>(), {
-  highlightCurrent: false,
-})
+defineProps<{ highlightCurrent?: boolean }>()
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
+const now = useNow()
 const connection = useConnectionStore()
 const dialogs = useDialogsStore()
 const update = useUpdateStore()
@@ -35,21 +37,25 @@ const update = useUpdateStore()
 const catalogEl = useTemplateRef<HTMLElement>('catalogEl')
 const notesEl = useTemplateRef<HTMLElement>('notesEl')
 const selectedTag = ref<string | null>(null)
+let resetSelectionPending = true
+let resetRequestId = 0
 
 function pickDefaultTag(list: readonly ReleaseSummary[]): string | null {
   if (list.length === 0) return null
-  if (props.highlightCurrent) {
-    const current = list.find((item) => item.is_current)
-    if (current) return current.tag
-  }
+  const current = list.find((item) => item.is_current)
+  if (current) return current.tag
   return list[0]?.tag ?? null
 }
 
 watch(
   () => update.releases,
   (list) => {
-    if (selectedTag.value && list.some((item) => item.tag === selectedTag.value)) return
+    if (!resetSelectionPending && selectedTag.value && list.some((item) => item.tag === selectedTag.value)) {
+      return
+    }
     selectedTag.value = pickDefaultTag(list)
+    resetSelectionPending = false
+    if (notesEl.value) notesEl.value.scrollTop = 0
   },
   { immediate: true },
 )
@@ -127,28 +133,72 @@ const checkButtonLabel = computed(() =>
   update.checking || update.status?.phase === 'checking' ? t('update.checking') : t('update.checkNow'),
 )
 
-function formatDate(raw: string): string {
-  const trimmed = raw.trim()
-  if (/^\d{4}-\d{2}-\d{2}/.test(trimmed)) return trimmed.slice(0, 10)
-  const parsed = new Date(trimmed)
-  if (Number.isNaN(parsed.getTime())) return trimmed
-  return parsed.toISOString().slice(0, 10)
+function pad2(value: number): string {
+  return String(value).padStart(2, '0')
 }
 
-function isLatestRelease(release: ReleaseSummary, index: number): boolean {
-  const latestTag = update.status?.latest_tag
-  if (latestTag) return release.tag === latestTag
-  return index === 0 && !release.prerelease
+function formatRelativeDate(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed === '') return ''
+  const publishedMs = Date.parse(trimmed)
+  if (!Number.isFinite(publishedMs)) return trimmed
+  return relativeTimeText(relativeTime(publishedMs, now.value), t, locale.value)
+}
+
+function formatLocaleDate(date: Date): string {
+  return new Intl.DateTimeFormat(locale.value, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+  }).format(date)
+}
+
+function formatExactTimestamp(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed === '') return ''
+  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed)
+  if (dateOnly) {
+    const year = Number(dateOnly[1])
+    const month = Number(dateOnly[2])
+    const day = Number(dateOnly[3])
+    const localDate = new Date(year, month - 1, day)
+    if (Number.isNaN(localDate.getTime())) return trimmed
+    return formatLocaleDate(localDate)
+  }
+  const parsed = new Date(trimmed)
+  if (Number.isNaN(parsed.getTime())) return trimmed
+  const hh = pad2(parsed.getHours())
+  const min = pad2(parsed.getMinutes())
+  const ss = pad2(parsed.getSeconds())
+  return `${formatLocaleDate(parsed)} ${hh}:${min}:${ss}`
+}
+
+function isLatestRelease(index: number): boolean {
+  return index === 0
 }
 
 function selectRelease(tag: string): void {
+  resetSelectionPending = false
   selectedTag.value = tag
   if (notesEl.value) notesEl.value.scrollTop = 0
 }
 
+async function runResetReleases(task: () => Promise<void>): Promise<void> {
+  const requestId = ++resetRequestId
+  const previousReleases = update.releases
+  resetSelectionPending = true
+  await task()
+  if (
+    requestId === resetRequestId &&
+    (update.releasesError !== null || update.releases === previousReleases)
+  ) {
+    resetSelectionPending = false
+  }
+}
+
 async function onCheck(): Promise<void> {
-  await update.checkForUpdates(true)
-  await update.loadReleases(true)
+  await update.checkForUpdates(true, update.includePrerelease)
+  await runResetReleases(() => update.loadReleases(true))
 }
 
 function onApply(): void {
@@ -156,7 +206,7 @@ function onApply(): void {
 }
 
 function onTogglePrerelease(enabled: boolean): void {
-  void update.setIncludePrerelease(enabled)
+  void runResetReleases(() => update.setIncludePrerelease(enabled))
 }
 
 function onLoadMore(): void {
@@ -164,12 +214,17 @@ function onLoadMore(): void {
 }
 
 function onRetryReleases(): void {
-  void update.loadReleases(update.releases.length === 0)
+  if (update.releases.length === 0) {
+    void runResetReleases(() => update.loadReleases(true))
+    return
+  }
+  void update.loadReleases(false)
 }
 
 onMounted(() => {
+  update.initIncludePrereleaseForCurrentVersion()
   void update.refreshStatus()
-  void update.loadReleases(true)
+  void runResetReleases(() => update.loadReleases(true))
 })
 </script>
 
@@ -202,7 +257,7 @@ onMounted(() => {
             <Icon icon="external-link-16" class="github-icon" />
           </a>
           <DialogButton
-            v-if="update.canApplyUpdate"
+            v-if="update.hasUpdate && update.canApplyUpdate"
             small
             kind="primary"
             class="apply-btn"
@@ -271,18 +326,20 @@ onMounted(() => {
                 >
                   <div class="release-row-top">
                     <span class="release-tag">{{ release.tag }}</span>
-                    <span class="release-date">{{ formatDate(release.published_at) }}</span>
+                    <span class="release-date" :title="formatExactTimestamp(release.published_at)">
+                      {{ formatRelativeDate(release.published_at) }}
+                    </span>
                   </div>
-                  <div
-                    v-if="release.is_current || isLatestRelease(release, index) || release.prerelease"
-                    class="release-pills"
-                  >
+                  <div class="release-pills">
                     <span v-if="release.is_current" class="pill current">{{ t('update.pillCurrent') }}</span>
-                    <span v-if="isLatestRelease(release, index)" class="pill latest">
+                    <span v-if="isLatestRelease(index)" class="pill latest">
                       {{ t('update.pillLatest') }}
                     </span>
                     <span v-if="release.prerelease" class="pill prerelease">
                       {{ t('update.pillPrerelease') }}
+                    </span>
+                    <span v-else class="pill stable">
+                      {{ t('update.pillStable') }}
                     </span>
                   </div>
                 </button>
@@ -320,12 +377,15 @@ onMounted(() => {
                     >
                       {{ selectedRelease.tag }}
                     </span>
-                    <span class="meta-date">{{ formatDate(selectedRelease.published_at) }}</span>
+                    <span class="meta-date">{{ formatExactTimestamp(selectedRelease.published_at) }}</span>
                     <span v-if="selectedRelease.is_current" class="pill current">
                       {{ t('update.pillCurrent') }}
                     </span>
                     <span v-if="selectedRelease.prerelease" class="pill prerelease">
                       {{ t('update.pillPrerelease') }}
+                    </span>
+                    <span v-else class="pill stable">
+                      {{ t('update.pillStable') }}
                     </span>
                   </div>
                 </div>
@@ -638,7 +698,7 @@ onMounted(() => {
   flex: none;
   color: var(--text-muted);
   font-size: var(--micro-font-size);
-  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .release-pills {
@@ -671,6 +731,12 @@ onMounted(() => {
 .pill.prerelease {
   background: var(--warning-surface);
   color: var(--warning-text);
+}
+
+.pill.stable {
+  background: var(--code-background);
+  box-shadow: inset 0 0 0 1px var(--border);
+  color: var(--text-muted);
 }
 
 .catalog-state {

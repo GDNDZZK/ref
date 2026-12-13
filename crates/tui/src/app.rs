@@ -7,9 +7,9 @@ use ratatui::layout::Rect;
 use ratatui::style::Color;
 use ref_client::BackendTarget;
 use ref_proto::{
-    ImageData, Message, ModelRef, Part, ReleaseListPage, Request, Role, ServerConfigInfo,
-    ServerFrame, SessionEvent, SessionInfo, SessionSnapshot, SessionStatus, StashGroup,
-    UpdatePhase, UpdateStatusInfo,
+    ImageData, Message, ModelRef, Part, ReleaseListPage, ReleaseSummary, Request, Role,
+    ServerConfigInfo, ServerFrame, SessionEvent, SessionInfo, SessionSnapshot, SessionStatus,
+    StashGroup, UpdatePhase, UpdateStatusInfo,
 };
 use serde_json::Value;
 
@@ -228,9 +228,20 @@ pub enum Pending {
     UpdateStatus {
         verbose: bool,
     },
-    /// `ListReleases` response for `/update notes [tag]`.
+    /// `ListReleases` response for `/update notes <tag>`.
     UpdateNotes {
-        tag: Option<String>,
+        tag: String,
+        page: u32,
+        include_prerelease: Option<bool>,
+    },
+    /// `ListReleases` response for the interactive `/update notes` catalog dialog.
+    ReleasesCatalog {
+        generation: u64,
+        append: bool,
+    },
+    /// Background `ListReleases` page-1 fetch for `/update notes|apply <tag>` autocomplete.
+    ReleasesCache {
+        include_prerelease: bool,
     },
     /// `ApplyUpdate` response (`{ status }`).
     ApplyUpdate,
@@ -560,6 +571,19 @@ struct FilteredHistoryCache {
     total: usize,
 }
 
+struct ReleasesBrowserState {
+    releases: Vec<ReleaseSummary>,
+    include_prerelease: bool,
+    page: u32,
+    next_page: Option<u32>,
+    has_more: bool,
+    loading: bool,
+    loading_more: bool,
+    generation: u64,
+    saved_filter: String,
+    saved_selected_tag: Option<String>,
+}
+
 pub struct App {
     pub client: Client,
     pub cwd: String,
@@ -689,6 +713,15 @@ pub struct App {
     pub update_status: Option<UpdateStatusInfo>,
     /// Set when `ServerFrame::UpdateApplying` arrives so `main.rs` can reload or exit cleanly.
     pub pending_update_relaunch: Option<(String, String, bool)>,
+    /// Cached page-1 releases for `/update notes|apply <tag>` autocomplete.
+    pub(crate) releases_cache: Vec<ReleaseSummary>,
+    releases_cache_loaded: bool,
+    releases_cache_inflight: bool,
+    releases_cache_failed: bool,
+    releases_cache_include_prerelease: Option<bool>,
+    /// State of the interactive `/update notes` catalog browser (`Kind::Releases`).
+    releases_browser: Option<ReleasesBrowserState>,
+    releases_browser_gen: u64,
 }
 /// Poll interval for MCP status while any server is connecting.
 const MCP_POLL: Duration = Duration::from_secs(5);
@@ -750,6 +783,16 @@ const CANONICAL_NAME_SCORE_BONUS: i64 = 5;
 /// Letters of a logo line printed in the primary colour; the rest is muted.
 pub(crate) const LOGO_PRIMARY_CHARS: usize = 10;
 const EPILOGUE_LABEL_WIDTH: usize = 10;
+/// Releases fetched per page in `/update notes` catalog and tag autocomplete cache.
+const RELEASES_PAGE_SIZE: u32 = 10;
+/// Maximum pages scanned when resolving an explicit `/update notes <tag>`.
+const MAX_NOTES_TAG_PAGES: u32 = 5;
+pub(crate) const RELEASES_LOAD_MORE_KEY: &str = "__load_more__";
+const RELEASES_LOADING_KEY: &str = "__loading__";
+const RELEASES_HINT: &str = "enter view · tab prerelease · esc close";
+const RELEASE_NOTES_BACK_HINT: &str = "↑↓ scroll · esc back to releases";
+const RELEASE_NOTES_CLOSE_HINT: &str = "↑↓ scroll · esc close";
+const UPDATE_AC_TITLE: &str = " update ";
 
 pub(crate) fn load_prompt_history_from(
     dir: Result<std::path::PathBuf, String>,
@@ -883,6 +926,13 @@ impl App {
             prefs_path: None,
             update_status: None,
             pending_update_relaunch: None,
+            releases_cache: Vec::new(),
+            releases_cache_loaded: false,
+            releases_cache_inflight: false,
+            releases_cache_failed: false,
+            releases_cache_include_prerelease: None,
+            releases_browser: None,
+            releases_browser_gen: 0,
         }
     }
 
@@ -933,6 +983,11 @@ impl App {
                     if self.expand_batches.remove(&batch_id).is_some() {
                         self.toasts.warn(NOT_CONNECTED);
                     }
+                }
+                Pending::ReleasesCache { .. } => self.releases_cache_inflight = false,
+                Pending::ReleasesCatalog { generation, .. } => {
+                    self.on_releases_catalog_error(generation, None);
+                    self.toasts.warn(NOT_CONNECTED);
                 }
                 _ => self.toasts.warn(NOT_CONNECTED),
             }
@@ -1152,6 +1207,10 @@ impl App {
                 self.history_inflight = false;
                 self.history_page_inflight = false;
                 self.sessions_due = None;
+                self.releases_cache_loaded = false;
+                self.releases_cache_inflight = false;
+                self.releases_cache_failed = false;
+                self.releases_cache_include_prerelease = None;
                 let cwd = self.current_cwd();
                 self.req(
                     Request::GetConfig { cwd },
@@ -1210,6 +1269,12 @@ impl App {
                 self.mcp_inflight = false;
                 self.mcp_poll_at = None;
                 self.invalidate_resolved_sessions();
+                self.releases_cache_inflight = false;
+                if let Some(b) = self.releases_browser.as_mut() {
+                    b.loading = false;
+                    b.loading_more = false;
+                }
+                self.sync_releases_dialog(None);
             }
             NetEvent::Refused(reason) => {
                 if self.connected {
@@ -1235,6 +1300,12 @@ impl App {
                 self.mcp_inflight = false;
                 self.mcp_poll_at = None;
                 self.invalidate_resolved_sessions();
+                self.releases_cache_inflight = false;
+                if let Some(b) = self.releases_browser.as_mut() {
+                    b.loading = false;
+                    b.loading_more = false;
+                }
+                self.sync_releases_dialog(None);
             }
             NetEvent::UpdateStatus(status) => self.on_update_status_event(status),
             NetEvent::UpdateApplying {
@@ -1530,6 +1601,13 @@ impl App {
                 self.fail_expand_batch(batch_id, format!("Failed to expand {cmd_name}: {err}"));
             }
             Pending::UpdateStatus { verbose: false } | Pending::AckUpdated => {}
+            Pending::ReleasesCache { .. } => {
+                self.releases_cache_inflight = false;
+                self.releases_cache_failed = true;
+            }
+            Pending::ReleasesCatalog { generation, .. } => {
+                self.on_releases_catalog_error(generation, Some(err.message));
+            }
             _ => self.toasts.error(err.message),
         }
     }
@@ -1924,7 +2002,17 @@ impl App {
                 generation,
             } => self.on_resolve_sessions_response(queries, generation, &result),
             Pending::UpdateStatus { verbose } => self.on_update_status_response(&result, verbose),
-            Pending::UpdateNotes { tag } => self.on_update_notes_response(tag, result),
+            Pending::UpdateNotes {
+                tag,
+                page,
+                include_prerelease,
+            } => self.on_update_notes_response(tag, page, include_prerelease, result),
+            Pending::ReleasesCatalog { generation, append } => {
+                self.on_releases_catalog_response(generation, append, result)
+            }
+            Pending::ReleasesCache { include_prerelease } => {
+                self.on_releases_cache_response(include_prerelease, result)
+            }
             Pending::ApplyUpdate => self.on_apply_update_response(&result),
             Pending::AckUpdated => {
                 if let Ok(status) = parse_field::<UpdateStatusInfo>(&result, "status") {
@@ -3846,6 +3934,10 @@ impl App {
             self.close_from_picker();
             return;
         }
+        if kind == Kind::Releases {
+            self.submit_releases_dialog();
+            return;
+        }
         if let Some(arg) = d.asking_arg.clone() {
             let val = d.filter.text.trim().to_string();
             if arg.cmd_key == cmd::RENAME && val.is_empty() {
@@ -3955,7 +4047,7 @@ impl App {
                     }
                 }
             }
-            Kind::CloseSessions | Kind::Cd => {}
+            Kind::CloseSessions | Kind::Cd | Kind::Releases => {}
         }
     }
 
@@ -4717,17 +4809,24 @@ impl App {
                 );
             }
             "notes" => {
-                let tag = (!rest.is_empty()).then(|| rest.to_string());
-                let include_prerelease =
-                    tag.as_deref().and_then(|t| t.contains('-').then_some(true));
-                self.req(
-                    Request::ListReleases {
-                        page: Some(1),
-                        per_page: Some(15),
-                        include_prerelease,
-                    },
-                    Pending::UpdateNotes { tag },
-                );
+                if rest.is_empty() {
+                    self.open_releases_dialog();
+                } else {
+                    let tag = rest.to_string();
+                    let include_prerelease = tag.contains('-').then_some(true);
+                    self.req(
+                        Request::ListReleases {
+                            page: Some(1),
+                            per_page: Some(15),
+                            include_prerelease,
+                        },
+                        Pending::UpdateNotes {
+                            tag,
+                            page: 1,
+                            include_prerelease,
+                        },
+                    );
+                }
             }
             "apply" => {
                 let tag = (!rest.is_empty()).then(|| rest.to_string());
@@ -4827,7 +4926,443 @@ impl App {
         self.update_status = Some(status);
     }
 
-    fn on_update_notes_response(&mut self, tag: Option<String>, result: Value) {
+    fn current_version(&self) -> &str {
+        self.update_status
+            .as_ref()
+            .map(|s| s.current_version.as_str())
+            .filter(|v| !v.is_empty())
+            .unwrap_or(ref_proto::APP_VERSION)
+    }
+
+    pub fn open_releases_dialog(&mut self) {
+        self.releases_cache_failed = false;
+        let include_prerelease = is_prerelease_version(self.current_version());
+        self.releases_browser_gen = self.releases_browser_gen.wrapping_add(1);
+        let generation = self.releases_browser_gen;
+        self.releases_browser = Some(ReleasesBrowserState {
+            releases: Vec::new(),
+            include_prerelease,
+            page: 0,
+            next_page: None,
+            has_more: false,
+            loading: true,
+            loading_more: false,
+            generation,
+            saved_filter: String::new(),
+            saved_selected_tag: None,
+        });
+        let items = self.build_releases_dialog_items();
+        let mut d =
+            ListDialog::new(Kind::Releases, "Release Notes", items).with_hint(RELEASES_HINT);
+        d.include_prerelease = include_prerelease;
+        d.empty_message = "No releases found".into();
+        self.dialog = Some(Dialog::List(d));
+        self.req(
+            Request::ListReleases {
+                page: Some(1),
+                per_page: Some(RELEASES_PAGE_SIZE),
+                include_prerelease: Some(include_prerelease),
+            },
+            Pending::ReleasesCatalog {
+                generation,
+                append: false,
+            },
+        );
+    }
+
+    pub fn reopen_releases_dialog(&mut self) {
+        let Some((include_prerelease, saved_filter, saved_selected_tag)) =
+            self.releases_browser.as_ref().map(|s| {
+                (
+                    s.include_prerelease,
+                    s.saved_filter.clone(),
+                    s.saved_selected_tag.clone(),
+                )
+            })
+        else {
+            self.dialog = None;
+            return;
+        };
+        let items = self.build_releases_dialog_items();
+        let mut d =
+            ListDialog::new(Kind::Releases, "Release Notes", items).with_hint(RELEASES_HINT);
+        d.include_prerelease = include_prerelease;
+        d.empty_message = "No releases found".into();
+        if !saved_filter.is_empty() {
+            d.filter.set_text(&saved_filter);
+            d.refilter();
+        }
+        if let Some(tag) = saved_selected_tag {
+            d.select_key(&tag);
+        }
+        self.dialog = Some(Dialog::List(d));
+    }
+
+    pub fn toggle_releases_prerelease(&mut self) {
+        if !matches!(&self.dialog, Some(Dialog::List(d)) if d.kind == Kind::Releases) {
+            return;
+        }
+        let next_pre = self.releases_browser.as_ref().map_or_else(
+            || !is_prerelease_version(self.current_version()),
+            |s| !s.include_prerelease,
+        );
+        self.releases_browser_gen = self.releases_browser_gen.wrapping_add(1);
+        let generation = self.releases_browser_gen;
+        self.releases_browser = Some(ReleasesBrowserState {
+            releases: Vec::new(),
+            include_prerelease: next_pre,
+            page: 0,
+            next_page: None,
+            has_more: false,
+            loading: true,
+            loading_more: false,
+            generation,
+            saved_filter: String::new(),
+            saved_selected_tag: None,
+        });
+        if let Some(Dialog::List(d)) = self.dialog.as_mut() {
+            d.include_prerelease = next_pre;
+        }
+        self.sync_releases_dialog(None);
+        self.req(
+            Request::ListReleases {
+                page: Some(1),
+                per_page: Some(RELEASES_PAGE_SIZE),
+                include_prerelease: Some(next_pre),
+            },
+            Pending::ReleasesCatalog {
+                generation,
+                append: false,
+            },
+        );
+    }
+
+    fn submit_releases_dialog(&mut self) {
+        let (key, filter_text) = {
+            let Some(Dialog::List(d)) = self.dialog.as_ref() else {
+                return;
+            };
+            if d.kind != Kind::Releases {
+                return;
+            }
+            let Some(item) = d.selected() else {
+                return;
+            };
+            (item.key.clone(), d.filter.text.clone())
+        };
+        if key == RELEASES_LOADING_KEY {
+            return;
+        }
+        if key == RELEASES_LOAD_MORE_KEY {
+            self.load_more_releases();
+            return;
+        }
+        let rel = {
+            let Some(state) = self.releases_browser.as_mut() else {
+                return;
+            };
+            state.saved_filter = filter_text;
+            state.saved_selected_tag = Some(key.clone());
+            state.releases.iter().find(|r| r.tag == key).cloned()
+        };
+        if let Some(rel) = rel {
+            self.dialog = Some(Dialog::Help(self.build_release_notes_dialog(&rel, true)));
+        }
+    }
+
+    fn load_more_releases(&mut self) {
+        let Some((next_page, include_prerelease, generation)) =
+            self.releases_browser.as_mut().and_then(|s| {
+                if s.loading || s.loading_more || !s.has_more {
+                    return None;
+                }
+                s.loading_more = true;
+                let next = s.next_page.unwrap_or(s.page.saturating_add(1));
+                Some((next, s.include_prerelease, s.generation))
+            })
+        else {
+            return;
+        };
+        self.sync_releases_dialog(None);
+        self.req(
+            Request::ListReleases {
+                page: Some(next_page),
+                per_page: Some(RELEASES_PAGE_SIZE),
+                include_prerelease: Some(include_prerelease),
+            },
+            Pending::ReleasesCatalog {
+                generation,
+                append: true,
+            },
+        );
+    }
+
+    fn on_releases_catalog_response(&mut self, generation: u64, append: bool, result: Value) {
+        let page: ReleaseListPage = match serde_json::from_value(result) {
+            Ok(p) => p,
+            Err(e) => {
+                self.on_releases_catalog_error(
+                    generation,
+                    Some(format!("Malformed release list response: {e}")),
+                );
+                return;
+            }
+        };
+        if !append
+            && page.page == 1
+            && page.include_prerelease == is_prerelease_version(self.current_version())
+        {
+            self.releases_cache = page.releases.clone();
+            self.releases_cache_loaded = true;
+            self.releases_cache_failed = false;
+            self.releases_cache_include_prerelease = Some(page.include_prerelease);
+        }
+        let cursor_was_load_more = matches!(
+            &self.dialog,
+            Some(Dialog::List(d))
+                if d.kind == Kind::Releases
+                    && d.selected().is_some_and(|i| i.key == RELEASES_LOAD_MORE_KEY)
+        );
+        let select_tag = {
+            let Some(state) = self.releases_browser.as_mut() else {
+                return;
+            };
+            if state.generation != generation {
+                return;
+            }
+            state.loading = false;
+            state.loading_more = false;
+            state.page = page.page;
+            state.next_page = page.next_page;
+            state.has_more = page.has_more;
+            state.include_prerelease = page.include_prerelease;
+            if append {
+                let mut first_new: Option<String> = None;
+                for rel in page.releases {
+                    if !state
+                        .releases
+                        .iter()
+                        .any(|existing| existing.tag == rel.tag)
+                    {
+                        if first_new.is_none() {
+                            first_new = Some(rel.tag.clone());
+                        }
+                        state.releases.push(rel);
+                    }
+                }
+                if cursor_was_load_more {
+                    first_new
+                } else {
+                    None
+                }
+            } else {
+                state.releases = page.releases;
+                state
+                    .releases
+                    .iter()
+                    .find(|r| r.is_current)
+                    .or_else(|| state.releases.first())
+                    .map(|r| r.tag.clone())
+            }
+        };
+        if let Some(Dialog::List(d)) = self.dialog.as_mut()
+            && d.kind == Kind::Releases
+            && let Some(state) = &self.releases_browser
+        {
+            d.include_prerelease = state.include_prerelease;
+        }
+        self.sync_releases_dialog(select_tag.as_deref());
+    }
+
+    fn on_releases_catalog_error(&mut self, generation: u64, toast: Option<String>) {
+        let matched = if let Some(state) = self.releases_browser.as_mut()
+            && state.generation == generation
+        {
+            state.loading = false;
+            state.loading_more = false;
+            true
+        } else {
+            false
+        };
+        if matched {
+            self.sync_releases_dialog(None);
+        }
+        if let Some(msg) = toast {
+            self.toasts.error(msg);
+        }
+    }
+
+    fn sync_releases_dialog(&mut self, select_key: Option<&str>) {
+        if !matches!(&self.dialog, Some(Dialog::List(d)) if d.kind == Kind::Releases) {
+            return;
+        }
+        let items = self.build_releases_dialog_items();
+        if let Some(Dialog::List(d)) = self.dialog.as_mut()
+            && d.kind == Kind::Releases
+        {
+            d.set_items(items);
+            if let Some(key) = select_key {
+                d.select_key(key);
+            }
+        }
+    }
+
+    fn is_latest_release(
+        &self,
+        rel: &ReleaseSummary,
+        index: usize,
+        include_prerelease: bool,
+    ) -> bool {
+        if include_prerelease {
+            return index == 0;
+        }
+        if let Some(latest_tag) = self
+            .update_status
+            .as_ref()
+            .filter(|s| !s.latest_prerelease)
+            .and_then(|s| s.latest_tag.as_deref())
+        {
+            return rel.tag == latest_tag;
+        }
+        index == 0 && !rel.prerelease
+    }
+
+    fn build_releases_dialog_items(&self) -> Vec<Item> {
+        let Some(state) = &self.releases_browser else {
+            return Vec::new();
+        };
+        if state.loading && state.releases.is_empty() {
+            return vec![Item {
+                key: RELEASES_LOADING_KEY.into(),
+                title: "Loading releases…".into(),
+                spinner: true,
+                title_color: Some(theme::MUTED),
+                ..Item::default()
+            }];
+        }
+        let now_ms = ref_proto::now_ms();
+        let mut items: Vec<Item> = state
+            .releases
+            .iter()
+            .enumerate()
+            .map(|(idx, rel)| {
+                let is_latest = self.is_latest_release(rel, idx, state.include_prerelease);
+                let mut desc_parts = Vec::new();
+                if rel.is_current {
+                    desc_parts.push("current".to_string());
+                }
+                if is_latest {
+                    desc_parts.push("latest".to_string());
+                }
+                let name_line = text::one_line(&rel.name);
+                if !name_line.is_empty() && !same_tag_and_name(&rel.tag, &name_line) {
+                    desc_parts.push(name_line);
+                }
+                let (badge_label, badge_color) = if rel.prerelease {
+                    ("pre-release", theme::WARNING)
+                } else {
+                    ("stable", theme::SUCCESS)
+                };
+                let right = format_release_relative_at(&rel.published_at, now_ms);
+                let marker_glyph = if rel.is_current { SELECTED_GLYPH } else { " " };
+                let keywords = format!(
+                    "{} {} {} {} {} {}",
+                    rel.tag,
+                    rel.name,
+                    if rel.prerelease {
+                        "pre-release prerelease"
+                    } else {
+                        "stable"
+                    },
+                    if rel.is_current { "current" } else { "" },
+                    if is_latest { "latest" } else { "" },
+                    rel.published_at,
+                );
+                Item {
+                    key: rel.tag.clone(),
+                    title: rel.tag.clone(),
+                    desc: desc_parts.join(" · "),
+                    right,
+                    badge: Some((badge_label.into(), badge_color)),
+                    marker: Some((marker_glyph.into(), theme::SUCCESS)),
+                    keywords,
+                    ..Item::default()
+                }
+            })
+            .collect();
+        if state.has_more && !state.releases.is_empty() {
+            items.push(Item {
+                key: RELEASES_LOAD_MORE_KEY.into(),
+                title: if state.loading_more {
+                    "Loading more…".into()
+                } else {
+                    "Load more releases…".into()
+                },
+                spinner: state.loading_more,
+                title_color: Some(theme::PRIMARY),
+                ..Item::default()
+            });
+        }
+        items
+    }
+
+    fn build_release_notes_dialog(
+        &self,
+        rel: &ReleaseSummary,
+        return_to_releases: bool,
+    ) -> HelpDialog {
+        let md = format_release_notes_markdown(rel);
+        let width = self.screen.width.saturating_sub(6).clamp(40, 100);
+        let hint = if return_to_releases {
+            RELEASE_NOTES_BACK_HINT
+        } else {
+            RELEASE_NOTES_CLOSE_HINT
+        };
+        HelpDialog::markdown(&format!("Release Notes — {}", rel.tag), &md, width)
+            .with_hint(hint)
+            .with_return_to_releases(return_to_releases)
+    }
+
+    fn ensure_releases_cached(&mut self) {
+        let want_pre = is_prerelease_version(self.current_version());
+        let fresh =
+            self.releases_cache_loaded && self.releases_cache_include_prerelease == Some(want_pre);
+        if fresh || self.releases_cache_inflight || self.releases_cache_failed || !self.connected {
+            return;
+        }
+        self.releases_cache_inflight = true;
+        self.req(
+            Request::ListReleases {
+                page: Some(1),
+                per_page: Some(RELEASES_PAGE_SIZE),
+                include_prerelease: Some(want_pre),
+            },
+            Pending::ReleasesCache {
+                include_prerelease: want_pre,
+            },
+        );
+    }
+
+    fn on_releases_cache_response(&mut self, include_prerelease: bool, result: Value) {
+        self.releases_cache_inflight = false;
+        let Ok(page) = serde_json::from_value::<ReleaseListPage>(result) else {
+            self.releases_cache_failed = true;
+            return;
+        };
+        self.releases_cache = page.releases;
+        self.releases_cache_loaded = true;
+        self.releases_cache_failed = false;
+        self.releases_cache_include_prerelease = Some(include_prerelease);
+        self.update_autocomplete();
+    }
+
+    fn on_update_notes_response(
+        &mut self,
+        tag: String,
+        req_page: u32,
+        include_prerelease: Option<bool>,
+        result: Value,
+    ) {
         let page: ReleaseListPage = match serde_json::from_value(result) {
             Ok(p) => p,
             Err(e) => {
@@ -4836,51 +5371,32 @@ impl App {
                 return;
             }
         };
-        let selected = match tag.as_deref() {
-            Some(wanted) => {
-                let wanted_norm = wanted
-                    .strip_prefix('v')
-                    .or_else(|| wanted.strip_prefix('V'))
-                    .unwrap_or(wanted);
-                page.releases.iter().find(|r| {
-                    let r_norm = r
-                        .tag
-                        .strip_prefix('v')
-                        .or_else(|| r.tag.strip_prefix('V'))
-                        .unwrap_or(&r.tag);
-                    r.tag == wanted || r_norm == wanted_norm
-                })
-            }
-            None => page.releases.first(),
-        };
-        let Some(rel) = selected else {
-            let label = tag.unwrap_or_else(|| "latest".into());
-            self.toasts.warn(format!("Release {label} not found"));
+        let wanted_norm = normalize_tag(&tag);
+        let selected = page
+            .releases
+            .iter()
+            .find(|r| r.tag == tag || normalize_tag(&r.tag).eq_ignore_ascii_case(wanted_norm));
+        if let Some(rel) = selected {
+            self.dialog = Some(Dialog::Help(self.build_release_notes_dialog(rel, false)));
             return;
-        };
-        let mut md = format!("# {}\n", rel.name);
-        if !rel.published_at.is_empty() {
-            md.push_str(&format!("*Published: {}*", rel.published_at));
-            if rel.prerelease {
-                md.push_str(" · *Pre-release*");
-            }
-            md.push('\n');
         }
-        if !rel.html_url.is_empty() {
-            md.push_str(&format!("{}\n", rel.html_url));
+        if page.has_more && req_page < MAX_NOTES_TAG_PAGES {
+            let next = page.next_page.unwrap_or(req_page.saturating_add(1));
+            self.req(
+                Request::ListReleases {
+                    page: Some(next),
+                    per_page: Some(15),
+                    include_prerelease,
+                },
+                Pending::UpdateNotes {
+                    tag,
+                    page: next,
+                    include_prerelease,
+                },
+            );
+            return;
         }
-        md.push('\n');
-        if rel.body.trim().is_empty() {
-            md.push_str("_No release notes provided._");
-        } else {
-            md.push_str(rel.body.trim());
-        }
-        let width = self.screen.width.saturating_sub(6).clamp(40, 100);
-        self.dialog = Some(Dialog::Help(HelpDialog::markdown(
-            &format!("Release Notes — {}", rel.tag),
-            &md,
-            width,
-        )));
+        self.toasts.warn(format!("Release {tag} not found"));
     }
 
     fn on_apply_update_response(&mut self, result: &Value) {
@@ -5427,6 +5943,14 @@ impl App {
         self.files_inflight = false;
         self.files_want = None;
         self.files_due = None;
+        self.releases_cache.clear();
+        self.releases_cache_loaded = false;
+        self.releases_cache_inflight = false;
+        self.releases_cache_failed = false;
+        self.releases_cache_include_prerelease = None;
+        self.releases_browser = None;
+        self.releases_browser_gen = self.releases_browser_gen.wrapping_add(1);
+        self.update_status = None;
         self.deferred = None;
         self.watch = Watch::default();
         self.status_jump_rect = None;
@@ -6736,6 +7260,51 @@ impl App {
                 );
                 true
             }
+            cmd::UPDATE => {
+                if let Some(ws2) = arg_raw.find(char::is_whitespace) {
+                    let sub = &arg_raw[..ws2];
+                    if !sub.eq_ignore_ascii_case("notes") && !sub.eq_ignore_ascii_case("apply") {
+                        self.ac = None;
+                        return true;
+                    }
+                    let after_sub = arg_start + ws2;
+                    let ws2_len: usize = before[after_sub..]
+                        .chars()
+                        .take_while(|c| c.is_whitespace())
+                        .map(char::len_utf8)
+                        .sum();
+                    let tag_start = after_sub + ws2_len;
+                    let tag_raw = &before[tag_start..];
+                    if tag_raw.contains(char::is_whitespace) {
+                        self.ac = None;
+                        return true;
+                    }
+                    self.ensure_releases_cached();
+                    let items = self.update_release_tag_completions(tag_raw);
+                    let prev = self.ac.take();
+                    self.ac = Autocomplete::new(
+                        AcKind::SlashArg,
+                        " releases ",
+                        items,
+                        tag_start,
+                        true,
+                        prev.as_ref(),
+                    );
+                    true
+                } else {
+                    let items = Self::update_subcommand_completions(arg_raw);
+                    let prev = self.ac.take();
+                    self.ac = Autocomplete::new(
+                        AcKind::SlashArg,
+                        UPDATE_AC_TITLE,
+                        items,
+                        arg_start,
+                        false,
+                        prev.as_ref(),
+                    );
+                    true
+                }
+            }
             _ => false,
         }
     }
@@ -7161,6 +7730,66 @@ impl App {
         scored.into_iter().map(|x| x.1).collect()
     }
 
+    fn update_subcommand_completions(q: &str) -> Vec<(String, String, String)> {
+        const SUBCOMMANDS: &[(&str, &str, &str)] = &[
+            ("check", "check", "Check for updates now"),
+            (
+                "notes ",
+                "notes",
+                "Browse historical release notes (optional tag)",
+            ),
+            (
+                "apply ",
+                "apply",
+                "Download and install update (optional tag)",
+            ),
+        ];
+        let q = q.trim();
+        let mut scored = Vec::new();
+        for &(insert, label, desc) in SUBCOMMANDS {
+            if let Some(score) = text::fuzzy_score(label, q) {
+                scored.push((
+                    score,
+                    (insert.to_string(), label.to_string(), desc.to_string()),
+                ));
+            }
+        }
+        scored.sort_by_key(|x| std::cmp::Reverse(x.0));
+        scored.into_iter().map(|x| x.1).collect()
+    }
+
+    fn update_release_tag_completions(&self, q: &str) -> Vec<(String, String, String)> {
+        let q = q.trim();
+        let now_ms = ref_proto::now_ms();
+        let mut scored = Vec::new();
+        for rel in &self.releases_cache {
+            let s_tag = text::fuzzy_score(&rel.tag, q).map(|s| s + 20);
+            let s_name = text::fuzzy_score(&rel.name, q);
+            if let Some(score) = s_tag.max(s_name) {
+                let mut meta = Vec::new();
+                let date = format_release_relative_at(&rel.published_at, now_ms);
+                if !date.is_empty() {
+                    meta.push(date);
+                }
+                meta.push(if rel.prerelease {
+                    "[pre-release]".to_string()
+                } else {
+                    "[stable]".to_string()
+                });
+                if rel.is_current {
+                    meta.push("[current]".to_string());
+                }
+                scored.push((score, (rel.tag.clone(), rel.tag.clone(), meta.join(" · "))));
+            }
+        }
+        scored.sort_by_key(|x| std::cmp::Reverse(x.0));
+        scored
+            .into_iter()
+            .map(|x| x.1)
+            .take(MAX_COMPLETIONS)
+            .collect()
+    }
+
     fn ensure_history_loaded(&mut self) {
         if self.history_loaded || self.history_inflight || !self.connected {
             return;
@@ -7481,7 +8110,12 @@ impl App {
                 } else {
                     false
                 };
-                if run && at_end {
+                // `/update apply` takes an optional tag and triggers a self-update; completing
+                // `apply` on Enter should open level-2 tag completions rather than firing
+                // `ApplyUpdate` immediately.
+                let defer_submit =
+                    ac.title == UPDATE_AC_TITLE && value.trim().eq_ignore_ascii_case("apply");
+                if run && at_end && !defer_submit {
                     self.submit_active_slash();
                     return true;
                 }
@@ -7658,8 +8292,15 @@ impl App {
             .any(|v| v.animating() || matches!(v.info.status, SessionStatus::Retrying { .. }));
         let live_spinner_shown =
             live_list_shown && self.live.iter().any(|s| s.live && !s.status.is_idle());
-        let anim =
-            any_view_animating || live_spinner_shown || (!self.connected && self.refused.is_none());
+        let releases_loading = matches!(&self.dialog, Some(Dialog::List(d)) if d.kind == Kind::Releases)
+            && self
+                .releases_browser
+                .as_ref()
+                .is_some_and(|b| b.loading || b.loading_more);
+        let anim = any_view_animating
+            || live_spinner_shown
+            || releases_loading
+            || (!self.connected && self.refused.is_none());
         // Pulsing "connecting" dot of MCP servers (sidebar / dialog).
         let mcp_shown = self.sidebar_shown() || matches!(self.dialog, Some(Dialog::Mcp(_)));
         if anim || (mcp_shown && self.mcp.iter().any(|e| e.connecting())) {
@@ -7945,6 +8586,121 @@ fn selected_marker(on: bool) -> (String, Color) {
     (glyph.into(), theme::PRIMARY)
 }
 
+/// Returns true for pre-release versions (e.g. `0.2.7-rc.7`), false for stable or `-dev` builds.
+pub(crate) fn is_prerelease_version(v: &str) -> bool {
+    let core = v.trim().split('+').next().unwrap_or("");
+    let Some((_, pre)) = core.split_once('-') else {
+        return false;
+    };
+    if pre.is_empty() {
+        return false;
+    }
+    let core_lower = core.to_ascii_lowercase();
+    !core_lower.ends_with("-dev") && !core_lower.contains("-dev.")
+}
+
+fn normalize_tag(tag: &str) -> &str {
+    let t = tag.trim();
+    t.strip_prefix('v')
+        .or_else(|| t.strip_prefix('V'))
+        .unwrap_or(t)
+}
+
+fn same_tag_and_name(tag: &str, name: &str) -> bool {
+    normalize_tag(tag).eq_ignore_ascii_case(normalize_tag(name))
+}
+
+fn parse_release_timestamp_ms(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.timestamp_millis());
+    }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
+        && let Some(ndt) = date.and_hms_opt(0, 0, 0)
+    {
+        return Some(ndt.and_utc().timestamp_millis());
+    }
+    None
+}
+
+/// Formats an ISO-8601 release timestamp using the app-wide `text::fmt_ago` helper.
+pub(crate) fn format_release_relative_at(raw: &str, now_ms: i64) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match parse_release_timestamp_ms(trimmed) {
+        Some(ms) => text::fmt_ago(ms, now_ms),
+        None => trimmed.to_string(),
+    }
+}
+
+/// Formats an ISO-8601 release timestamp as `Mon D, YYYY HH:MM:SS` in `tz` (or `Mon D, YYYY` if date-only).
+pub(crate) fn format_release_datetime_in<Tz: chrono::TimeZone>(raw: &str, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return dt
+            .with_timezone(tz)
+            .format("%b %-d, %Y %H:%M:%S")
+            .to_string();
+    }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        return date.format("%b %-d, %Y").to_string();
+    }
+    trimmed.to_string()
+}
+
+pub(crate) fn format_release_datetime(raw: &str) -> String {
+    format_release_datetime_in(raw, &chrono::Local)
+}
+
+fn format_release_notes_markdown(rel: &ReleaseSummary) -> String {
+    let heading = if rel.name.trim().is_empty() {
+        rel.tag.as_str()
+    } else {
+        rel.name.trim()
+    };
+    let mut md = format!("# {heading}\n");
+    let mut meta = Vec::new();
+    if !rel.tag.is_empty() {
+        meta.push(format!("`{}`", rel.tag));
+    }
+    let published = format_release_datetime(&rel.published_at);
+    if !published.is_empty() {
+        meta.push(format!("*Published: {published}*"));
+    }
+    meta.push(if rel.prerelease {
+        "*Pre-release*".to_string()
+    } else {
+        "*Stable*".to_string()
+    });
+    if rel.is_current {
+        meta.push("*Current*".to_string());
+    }
+    if !meta.is_empty() {
+        md.push_str(&meta.join(" · "));
+        md.push('\n');
+    }
+    if !rel.html_url.is_empty() {
+        md.push_str(&format!("{}\n", rel.html_url));
+    }
+    md.push('\n');
+    if rel.body.trim().is_empty() {
+        md.push_str("_No release notes provided._");
+    } else {
+        md.push_str(rel.body.trim());
+    }
+    md
+}
 fn config_agents(config: &Option<ServerConfigInfo>) -> &[ref_proto::AgentInfo] {
     config.as_ref().map(|c| c.agents.as_slice()).unwrap_or(&[])
 }

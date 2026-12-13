@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -687,5 +689,22 @@ describe('ImageLightbox', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('clips zoomed content at the scrim and floats the caption pill above the stage', () => {
+    const source = readFileSync(resolve(process.cwd(), 'src/components/ImageLightbox.vue'), 'utf8')
+    expect(source).toMatch(/\.scrim\s*\{[^}]*overflow:\s*hidden;/s)
+    expect(source).toMatch(/\.stage\s*\{[^}]*overflow:\s*visible;/s)
+    expect(source).toMatch(
+      /\.caption\s*\{[^}]*position:\s*absolute;[^}]*z-index:\s*2;[^}]*pointer-events:\s*none;/s,
+    )
+
+    const wrapper = mount(ImageLightbox, {
+      props: { url: 'https://example.invalid/pic.png', caption: '' },
+      attachTo: document.body,
+      global: { plugins: [createAppI18n(['en'])] },
+    })
+    expect(document.body.querySelector('.caption')).toBeNull()
+    wrapper.unmount()
   })
 })

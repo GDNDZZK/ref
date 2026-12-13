@@ -75,8 +75,8 @@ ChatSession::ChatSession(Backend& backend, const refgui::workspace::BackendConfi
 	connect(this, &ChatSession::draftRestored, &m_composer, &refgui::composer::ComposerModel::restoreDraft);
 	connect(&m_controller, &refgui::session::SessionController::aboutToTrimHead, this, &ChatSession::aboutToTrimHead);
 	connect(&m_controller, &refgui::session::SessionController::trimmedHead, this, &ChatSession::trimmedHead);
-	connect(&m_controller, &refgui::session::SessionController::aboutToTrimTail, this, &ChatSession::aboutToTrimTail);
-	connect(&m_controller, &refgui::session::SessionController::trimmedTail, this, &ChatSession::trimmedTail);
+	connect(&m_controller, &refgui::session::SessionController::aboutToPrependPage, this, &ChatSession::aboutToPrependPage);
+	connect(&m_controller, &refgui::session::SessionController::prependedPage, this, &ChatSession::prependedPage);
 	connect(&m_controller, &refgui::session::SessionController::messagesEvicted, this, &ChatSession::messagesEvicted);
 	connect(&m_controller, &refgui::session::SessionController::jumpScrollRequested, this, [this](int seq) {
 		if(m_activeTargetJumpSerial.has_value())

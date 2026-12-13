@@ -636,7 +636,7 @@ onBeforeUnmount(() => {
               <Icon icon="image-20" />
             </div>
           </div>
-          <figcaption class="caption">{{ currentItem.caption }}</figcaption>
+          <figcaption v-if="currentItem.caption" class="caption">{{ currentItem.caption }}</figcaption>
         </figure>
       </div>
     </Transition>
@@ -653,6 +653,7 @@ onBeforeUnmount(() => {
   background: rgb(0 0 0 / 0.72);
   overscroll-behavior: contain;
   touch-action: none;
+  overflow: hidden;
 }
 
 .toolbar {
@@ -812,8 +813,21 @@ onBeforeUnmount(() => {
 }
 
 .caption {
-  color: rgb(255 255 255 / 0.8);
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  z-index: 2;
+  max-width: calc(100vw - 48px);
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: rgb(0 0 0 / 0.56);
+  color: rgb(255 255 255 / 0.9);
   font-size: var(--small-font-size);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transform: translateX(-50%);
+  pointer-events: none;
 }
 
 .close {

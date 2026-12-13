@@ -232,8 +232,8 @@ signals:
 	void draftRestored(const QString& text, const QList<refgui::proto::NamedImage>& images);
 	void aboutToTrimHead();
 	void trimmedHead(int removedRows);
-	void aboutToTrimTail();
-	void trimmedTail();
+	void aboutToPrependPage();
+	void prependedPage();
 	void messagesEvicted(const QStringList& messageIds);
 	void jumpScrollRequested(int seq);
 	void pendingJumpSeqChanged();

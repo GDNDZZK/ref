@@ -12503,3 +12503,531 @@ fn resolve_sessions_error_degrades_silently_without_toast_or_retry_loop() {
     assert!(drain_requests(&mut rx).is_empty());
     assert!(app.toasts.items.is_empty());
 }
+
+fn sample_release(
+    tag: &str,
+    name: &str,
+    published_at: &str,
+    prerelease: bool,
+    is_current: bool,
+    body: &str,
+) -> ReleaseSummary {
+    ReleaseSummary {
+        tag: tag.into(),
+        name: name.into(),
+        body: body.into(),
+        published_at: published_at.into(),
+        html_url: format!("https://github.com/GDNDZZK/ref/releases/tag/{tag}"),
+        prerelease,
+        is_current,
+        has_matching_asset: true,
+    }
+}
+
+fn sample_update_status(current_version: &str) -> UpdateStatusInfo {
+    UpdateStatusInfo {
+        current_version: current_version.into(),
+        is_release_build: true,
+        release_target: Some("x86_64-unknown-linux-musl".into()),
+        latest_version: None,
+        latest_tag: None,
+        latest_url: None,
+        latest_prerelease: false,
+        has_update: false,
+        can_apply_update: true,
+        cannot_apply_reason: None,
+        phase: UpdatePhase::Idle,
+        downloaded_bytes: 0,
+        total_bytes: None,
+        error: None,
+        checked_at: None,
+        just_updated_from: None,
+    }
+}
+
+#[test]
+fn update_version_and_release_timestamp_formatters() {
+    use crate::app::{
+        format_release_datetime_in, format_release_relative_at, is_prerelease_version,
+    };
+
+    assert!(is_prerelease_version("0.2.7-rc.7"));
+    assert!(is_prerelease_version("v0.2.7-beta.1"));
+    assert!(!is_prerelease_version("0.2.7"));
+    assert!(!is_prerelease_version("0.2.7-dev"));
+    assert!(!is_prerelease_version("0.2.7-dev.12"));
+    assert!(!is_prerelease_version("0.2.7-dev+g1234"));
+    assert!(!is_prerelease_version("0.2.7-"));
+
+    let now_ms = chrono::DateTime::parse_from_rfc3339("2026-04-12T12:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    assert_eq!(
+        format_release_relative_at("2026-04-12T11:59:55Z", now_ms),
+        "just now"
+    );
+    assert_eq!(
+        format_release_relative_at("2026-04-12T11:50:00Z", now_ms),
+        "10m ago"
+    );
+    assert_eq!(
+        format_release_relative_at("2026-04-12T10:00:00Z", now_ms),
+        "2h ago"
+    );
+    assert_eq!(
+        format_release_relative_at("2026-04-09T12:00:00Z", now_ms),
+        "3d ago"
+    );
+    assert_eq!(
+        format_release_relative_at("not-a-date", now_ms),
+        "not-a-date"
+    );
+    assert_eq!(format_release_relative_at("", now_ms), "");
+
+    assert_eq!(
+        format_release_datetime_in("2026-04-05T08:09:05Z", &chrono::Utc),
+        "Apr 5, 2026 08:09:05"
+    );
+    let plus8 = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+    assert_eq!(
+        format_release_datetime_in("2026-12-12T12:15:30Z", &plus8),
+        "Dec 12, 2026 20:15:30"
+    );
+    assert_eq!(
+        format_release_datetime_in("2026-04-05", &chrono::Utc),
+        "Apr 5, 2026"
+    );
+    assert_eq!(format_release_datetime_in("soon", &chrono::Utc), "soon");
+    assert_eq!(format_release_datetime_in("", &chrono::Utc), "");
+}
+
+#[test]
+fn update_two_level_slash_arg_autocomplete() {
+    let (mut app, mut rx) = test_app_with_requests(false);
+    app.update_status = Some(sample_update_status("0.2.7-rc.7"));
+    let _ = drain_requests(&mut rx);
+
+    // Level 1: `/update ` autocompletes `check`, `notes`, `apply`.
+    type_text(&mut app, "/update ");
+    let ac = app.ac.as_ref().expect("level-1 update autocomplete");
+    assert_eq!(ac.kind, crate::app::AcKind::SlashArg);
+    assert!(!ac.freeform_enter);
+    let labels: Vec<&str> = ac.items.iter().map(|(_, l, _)| l.as_str()).collect();
+    assert_eq!(labels, vec!["check", "notes", "apply"]);
+
+    // Typing `n` filters to `notes`, and pressing Tab inserts `notes ` and fetches release cache.
+    type_text(&mut app, "n");
+    assert_eq!(app.ac.as_ref().unwrap().items[0].1, "notes");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.editor.text, "/update notes ");
+    let cache_req = drain_requests(&mut rx)
+        .into_iter()
+        .find(|f| {
+            matches!(
+                f.req,
+                Request::ListReleases {
+                    page: Some(1),
+                    include_prerelease: Some(true),
+                    ..
+                }
+            )
+        })
+        .expect("silent ListReleases cache request with include_prerelease=true");
+    let now_ts = chrono::Utc::now() - chrono::Duration::hours(2) - chrono::Duration::minutes(1);
+    let ts_str = now_ts.to_rfc3339();
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
+        id: cache_req.id.unwrap(),
+        ok: true,
+        result: serde_json::to_value(ReleaseListPage {
+            releases: vec![
+                sample_release("v0.2.8-rc.1", "v0.2.8-rc.1", &ts_str, true, false, "RC"),
+                sample_release("v0.2.7-rc.7", "v0.2.7-rc.7", &ts_str, true, true, "Current"),
+                sample_release("v0.2.6", "v0.2.6", &ts_str, false, false, "Stable"),
+            ],
+            page: 1,
+            next_page: None,
+            has_more: false,
+            include_prerelease: true,
+        })
+        .unwrap(),
+        error: None,
+        code: None,
+    }));
+
+    // Level 2: `/update notes ` lists cached release tags with relative time, channel, and current.
+    let ac = app.ac.as_ref().expect("level-2 releases autocomplete");
+    assert_eq!(ac.kind, crate::app::AcKind::SlashArg);
+    assert!(ac.freeform_enter);
+    let tags: Vec<&str> = ac.items.iter().map(|(_, l, _)| l.as_str()).collect();
+    assert_eq!(tags, vec!["v0.2.8-rc.1", "v0.2.7-rc.7", "v0.2.6"]);
+    assert!(ac.items[0].2.contains("2h ago") && ac.items[0].2.contains("[pre-release]"));
+    assert!(ac.items[1].2.contains("[pre-release]") && ac.items[1].2.contains("[current]"));
+    assert!(ac.items[2].2.contains("[stable]"));
+
+    // Filtering narrows synchronously without sending another request.
+    type_text(&mut app, "v0.2.6");
+    assert!(drain_requests(&mut rx).is_empty());
+    let ac = app.ac.as_ref().expect("filtered release tags");
+    assert_eq!(ac.items.len(), 1);
+    assert_eq!(ac.items[0].1, "v0.2.6");
+
+    // `/update apply ` also autocompletes from the cached releases with freeform_enter=true.
+    app.editor.clear();
+    type_text(&mut app, "/update apply ");
+    assert!(drain_requests(&mut rx).is_empty());
+    let ac = app.ac.as_ref().expect("apply level-2 releases");
+    assert!(ac.freeform_enter);
+    assert_eq!(ac.items.len(), 3);
+
+    // Uncached historical tag submits directly on Enter without substituting a cached tag.
+    app.editor.clear();
+    type_text(&mut app, "/update notes v0.1.0");
+    press(&mut app, KeyCode::Enter);
+    let reqs = drain_requests(&mut rx);
+    assert!(
+        reqs.iter()
+            .any(|f| matches!(f.req, Request::ListReleases { .. }))
+    );
+    assert!(app.pending.values().any(|p| matches!(
+        p,
+        crate::app::Pending::UpdateNotes { tag, .. } if tag == "v0.1.0"
+    )));
+
+    // `/update check ` has no level-2 completions.
+    app.editor.clear();
+    type_text(&mut app, "/update check ");
+    assert!(app.ac.is_none());
+}
+
+#[test]
+fn releases_catalog_selection_toggle_pagination_and_notes_return() {
+    use crate::ui::dialog::{Dialog, Kind};
+
+    let (mut app, mut rx) = test_app_with_requests(false);
+    app.screen = ratatui::layout::Rect::new(0, 0, 100, 30);
+    app.update_status = Some(sample_update_status("0.2.7"));
+    let _ = drain_requests(&mut rx);
+
+    // (a) Stable current version defaults include_prerelease=false; page 1 contains current -> selects current.
+    type_text(&mut app, "/update notes");
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.dialog, Some(Dialog::List(ref d)) if d.kind == Kind::Releases));
+    let req1 = drain_requests(&mut rx)
+        .into_iter()
+        .find(|f| {
+            matches!(
+                f.req,
+                Request::ListReleases {
+                    page: Some(1),
+                    per_page: Some(10),
+                    include_prerelease: Some(false),
+                }
+            )
+        })
+        .expect("page 1 stable ListReleases");
+    let (_, loading_screen) = render(&mut app, 100, 30);
+    assert!(
+        loading_screen.contains("Loading releases…"),
+        "{loading_screen}"
+    );
+    assert!(loading_screen.contains("Stable only"), "{loading_screen}");
+
+    let ts_2h = (chrono::Utc::now() - chrono::Duration::hours(2) - chrono::Duration::minutes(1))
+        .to_rfc3339();
+    let ts_2d = (chrono::Utc::now() - chrono::Duration::days(2) - chrono::Duration::minutes(1))
+        .to_rfc3339();
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
+        id: req1.id.unwrap(),
+        ok: true,
+        result: serde_json::to_value(ReleaseListPage {
+            releases: vec![
+                sample_release(
+                    "v0.2.8",
+                    "Spring Release",
+                    &ts_2h,
+                    false,
+                    false,
+                    "## Highlights\n- Fast",
+                ),
+                sample_release("v0.2.7", "v0.2.7", &ts_2d, false, true, "Current notes"),
+            ],
+            page: 1,
+            next_page: Some(2),
+            has_more: true,
+            include_prerelease: false,
+        })
+        .unwrap(),
+        error: None,
+        code: None,
+    }));
+    let selected_key = match &app.dialog {
+        Some(Dialog::List(d)) => d.selected().map(|i| i.key.clone()),
+        _ => None,
+    };
+    assert_eq!(selected_key.as_deref(), Some("v0.2.7"));
+    let (_, screen) = render(&mut app, 100, 30);
+    assert!(screen.contains("stable"), "{screen}");
+    assert!(screen.contains("current"), "{screen}");
+    assert!(screen.contains("latest"), "{screen}");
+    assert!(screen.contains("Load more releases…"), "{screen}");
+
+    // (d) Load more appends deduplicated page 2 without jumping to top.
+    select_in_list_dialog(&mut app, crate::app::RELEASES_LOAD_MORE_KEY);
+    press(&mut app, KeyCode::Enter);
+    let req2 = drain_requests(&mut rx)
+        .into_iter()
+        .find(|f| {
+            matches!(
+                f.req,
+                Request::ListReleases {
+                    page: Some(2),
+                    per_page: Some(10),
+                    include_prerelease: Some(false),
+                }
+            )
+        })
+        .expect("page 2 ListReleases");
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
+        id: req2.id.unwrap(),
+        ok: true,
+        result: serde_json::to_value(ReleaseListPage {
+            releases: vec![
+                sample_release("v0.2.7", "v0.2.7", &ts_2d, false, true, "Duplicate"),
+                sample_release(
+                    "v0.2.6",
+                    "v0.2.6",
+                    "2026-03-01T10:20:30Z",
+                    false,
+                    false,
+                    "Older",
+                ),
+            ],
+            page: 2,
+            next_page: None,
+            has_more: false,
+            include_prerelease: false,
+        })
+        .unwrap(),
+        error: None,
+        code: None,
+    }));
+    if let Some(Dialog::List(d)) = &app.dialog {
+        let keys: Vec<&str> = d.items.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, vec!["v0.2.8", "v0.2.7", "v0.2.6"]);
+        assert_eq!(d.selected().map(|i| i.key.as_str()), Some("v0.2.6"));
+    } else {
+        panic!("expected Releases ListDialog after load more");
+    }
+
+    // (e) Enter opens Markdown release notes; Esc returns to releases catalog preserving selection.
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.dialog, Some(Dialog::Help(ref h)) if h.return_to_releases));
+    let (_, notes_screen) = render(&mut app, 100, 30);
+    assert!(
+        notes_screen.contains("Release Notes — v0.2.6"),
+        "{notes_screen}"
+    );
+    assert!(notes_screen.contains("Older"), "{notes_screen}");
+    assert!(notes_screen.contains("Stable"), "{notes_screen}");
+    assert!(
+        notes_screen.contains("esc back to releases"),
+        "{notes_screen}"
+    );
+    press(&mut app, KeyCode::Esc);
+    if let Some(Dialog::List(d)) = &app.dialog {
+        assert_eq!(d.kind, Kind::Releases);
+        assert_eq!(d.items.len(), 3);
+        assert_eq!(d.selected().map(|i| i.key.as_str()), Some("v0.2.6"));
+    } else {
+        panic!("Esc in release notes must return to Kind::Releases");
+    }
+
+    // (c) Tab toggles prerelease ON, resets list, reloads page 1, and selects index 0 when current absent.
+    press(&mut app, KeyCode::Tab);
+    let req_pre = drain_requests(&mut rx)
+        .into_iter()
+        .find(|f| {
+            matches!(
+                f.req,
+                Request::ListReleases {
+                    page: Some(1),
+                    per_page: Some(10),
+                    include_prerelease: Some(true),
+                }
+            )
+        })
+        .expect("reloaded page 1 with include_prerelease=true");
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
+        id: req_pre.id.unwrap(),
+        ok: true,
+        result: serde_json::to_value(ReleaseListPage {
+            releases: vec![
+                sample_release(
+                    "v0.2.9-rc.1",
+                    "v0.2.9-rc.1",
+                    &ts_2h,
+                    true,
+                    false,
+                    "RC notes",
+                ),
+                sample_release("v0.2.8", "v0.2.8", &ts_2d, false, false, "Stable notes"),
+            ],
+            page: 1,
+            next_page: None,
+            has_more: false,
+            include_prerelease: true,
+        })
+        .unwrap(),
+        error: None,
+        code: None,
+    }));
+    if let Some(Dialog::List(d)) = &app.dialog {
+        assert!(d.include_prerelease);
+        assert_eq!(d.selected().map(|i| i.key.as_str()), Some("v0.2.9-rc.1"));
+    } else {
+        panic!("expected Kind::Releases after prerelease toggle");
+    }
+    // (f) Both `pre-release` and `stable` labels + `All (incl. pre)` pill render clearly.
+    let (_, pre_screen) = render(&mut app, 100, 30);
+    assert!(pre_screen.contains("All (incl. pre)"), "{pre_screen}");
+    assert!(pre_screen.contains("pre-release"), "{pre_screen}");
+    assert!(pre_screen.contains("stable"), "{pre_screen}");
+    assert!(pre_screen.contains("latest"), "{pre_screen}");
+
+    // (b) Closing and reopening on a prerelease current version defaults include_prerelease=true.
+    press(&mut app, KeyCode::Esc);
+    assert!(app.dialog.is_none());
+    app.update_status = Some(sample_update_status("0.2.9-rc.1"));
+    app.open_releases_dialog();
+    let req_reopen = drain_requests(&mut rx)
+        .into_iter()
+        .find(|f| {
+            matches!(
+                f.req,
+                Request::ListReleases {
+                    page: Some(1),
+                    per_page: Some(10),
+                    include_prerelease: Some(true),
+                }
+            )
+        })
+        .expect("prerelease current version defaults include_prerelease=true");
+    assert!(req_reopen.id.is_some());
+}
+
+#[test]
+fn update_level1_enter_defers_apply_but_runs_check_and_notes() {
+    use crate::ui::dialog::{Dialog, Kind};
+
+    let (mut app, mut rx) = test_app_with_requests(false);
+    app.update_status = Some(sample_update_status("0.2.7"));
+    let ts = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    app.releases_cache = vec![
+        sample_release("v0.2.8", "v0.2.8", &ts, false, false, "Latest"),
+        sample_release("v0.2.7", "v0.2.7", &ts, false, true, "Current"),
+    ];
+    let _ = drain_requests(&mut rx);
+
+    // `/update ap<Enter>` completes to `/update apply ` and opens level-2 tag completions
+    // without immediately firing `Request::ApplyUpdate`.
+    type_text(&mut app, "/update ap");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.editor.text, "/update apply ");
+    let reqs = drain_requests(&mut rx);
+    assert!(
+        !reqs
+            .iter()
+            .any(|f| matches!(f.req, Request::ApplyUpdate { .. })),
+        "completing apply on Enter must not immediately fire ApplyUpdate"
+    );
+    let ac = app.ac.as_ref().expect("level-2 release tag completions");
+    assert_eq!(ac.kind, crate::app::AcKind::SlashArg);
+    assert!(ac.freeform_enter);
+    assert!(!ac.explicitly_selected);
+    assert_eq!(ac.items[0].1, "v0.2.8");
+
+    // Pressing Enter again on `/update apply ` (freeform) submits `ApplyUpdate` for latest.
+    press(&mut app, KeyCode::Enter);
+    let reqs = drain_requests(&mut rx);
+    assert!(
+        reqs.iter()
+            .any(|f| matches!(f.req, Request::ApplyUpdate { tag: None, .. })),
+        "second Enter confirms ApplyUpdate"
+    );
+
+    // `/update ch<Enter>` still runs `/update check` immediately.
+    type_text(&mut app, "/update ch");
+    press(&mut app, KeyCode::Enter);
+    let reqs = drain_requests(&mut rx);
+    assert!(
+        reqs.iter()
+            .any(|f| matches!(f.req, Request::CheckUpdate { .. })),
+        "/update ch<Enter> runs check"
+    );
+
+    // `/update no<Enter>` still opens the release notes catalog immediately.
+    type_text(&mut app, "/update no");
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(
+        app.dialog,
+        Some(Dialog::List(ref d)) if d.kind == Kind::Releases
+    ));
+}
+
+#[test]
+fn releases_cache_error_does_not_retry_on_every_keystroke() {
+    let (mut app, mut rx) = test_app_with_requests(false);
+    app.update_status = Some(sample_update_status("0.2.7"));
+    let _ = drain_requests(&mut rx);
+
+    // Entering `/update notes ` triggers one silent cache fetch.
+    type_text(&mut app, "/update notes ");
+    let cache_req = drain_requests(&mut rx)
+        .into_iter()
+        .find(|f| matches!(f.req, Request::ListReleases { page: Some(1), .. }))
+        .expect("initial releases cache request");
+
+    // Fail the cache fetch; typing further characters must NOT retry on every keystroke.
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
+        id: cache_req.id.unwrap(),
+        ok: false,
+        result: serde_json::Value::Null,
+        error: Some("GitHub rate limited".into()),
+        code: None,
+    }));
+    type_text(&mut app, "v0.2");
+    assert!(
+        drain_requests(&mut rx).is_empty(),
+        "failed releases cache must not retry on every keystroke"
+    );
+
+    // Reconnecting clears the failure flag so autocomplete fetches again.
+    app.editor.clear();
+    app.on_net(crate::net::NetEvent::Connected);
+    let _ = drain_requests(&mut rx);
+    type_text(&mut app, "/update notes ");
+    let retry_req = drain_requests(&mut rx)
+        .into_iter()
+        .find(|f| matches!(f.req, Request::ListReleases { page: Some(1), .. }))
+        .expect("reconnect resets releases_cache_failed");
+
+    // Fail again, then explicitly open `/update notes` to reset the failure flag.
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
+        id: retry_req.id.unwrap(),
+        ok: false,
+        result: serde_json::Value::Null,
+        error: Some("offline".into()),
+        code: None,
+    }));
+    app.open_releases_dialog();
+    let _ = drain_requests(&mut rx);
+    app.dialog = None;
+    app.editor.clear();
+    type_text(&mut app, "/update notes ");
+    assert!(
+        drain_requests(&mut rx)
+            .iter()
+            .any(|f| matches!(f.req, Request::ListReleases { page: Some(1), .. })),
+        "explicitly opening /update notes resets releases_cache_failed"
+    );
+}

@@ -313,7 +313,7 @@ onBeforeUnmount(() => {
     />
     <span v-else class="title" @dblclick.stop="startRename">{{ title }}</span>
     <span class="aside">
-      <span class="status">
+      <span v-if="attention || progress" class="status">
         <span v-if="attention" ref="mark" class="mark">
           <Flourish ref="flourish" :ring-reach="ALERT_RING_REACH" />
           <Icon v-if="state === 'permission'" icon="lock-16" class="lock" />
@@ -325,29 +325,27 @@ onBeforeUnmount(() => {
           {{ progress.done }}/{{ progress.total }}
         </span>
       </span>
-      <span class="actions" :class="{ pinned }">
-        <button
-          type="button"
-          class="action pin"
-          :class="{ pinned }"
-          :title="pinned ? t('sidebar.unpin') : t('sidebar.pin')"
-          :aria-label="pinned ? t('sidebar.unpin') : t('sidebar.pin')"
-          @click.stop="emit('pin', !pinned)"
-        >
-          <AnimatedIcon name="pin" :size="16" :active="pinned" />
-        </button>
-        <button
-          type="button"
-          class="action close"
-          :title="t('sidebar.close')"
-          :aria-label="t('sidebar.close')"
-          @click.stop="emit('close')"
-        >
-          <AnimatedIcon name="close" :size="16" />
-        </button>
-      </span>
+      <button
+        type="button"
+        class="action pin"
+        :class="{ pinned }"
+        :title="pinned ? t('sidebar.unpin') : t('sidebar.pin')"
+        :aria-label="pinned ? t('sidebar.unpin') : t('sidebar.pin')"
+        @click.stop="emit('pin', !pinned)"
+      >
+        <AnimatedIcon name="pin" :size="16" :active="pinned" />
+      </button>
     </span>
     <span class="subtitle" :class="note?.tone">{{ note ? note.text : locationLabel }}</span>
+    <button
+      type="button"
+      class="action close"
+      :title="t('sidebar.close')"
+      :aria-label="t('sidebar.close')"
+      @click.stop="emit('close')"
+    >
+      <AnimatedIcon name="close" :size="16" />
+    </button>
     <ContextMenu
       v-if="menuMounted"
       :open="menuOpen"
@@ -453,21 +451,17 @@ onBeforeUnmount(() => {
 }
 
 .aside {
-  position: relative;
   grid-row: 1;
   grid-column: 3;
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 4px;
-  min-width: 22px;
   height: 22px;
 }
 
 .status {
   display: flex;
   align-items: center;
-  transition: opacity var(--motion-quick) var(--motion-ease);
 }
 
 .progress {
@@ -491,21 +485,9 @@ onBeforeUnmount(() => {
   color: var(--warning-text);
 }
 
-.actions {
-  position: absolute;
-  right: 0;
-  display: flex;
-  align-items: center;
-  gap: 2px;
-}
-
-.actions.pinned {
-  position: relative;
-  gap: 0;
-}
-
 .action {
   display: flex;
+  flex: none;
   align-items: center;
   justify-content: center;
   width: 22px;
@@ -518,7 +500,8 @@ onBeforeUnmount(() => {
     opacity var(--motion-quick) var(--motion-ease),
     background-color var(--motion-quick) var(--motion-ease),
     color var(--motion-quick) var(--motion-ease),
-    width var(--motion-quick) var(--motion-ease);
+    width var(--motion-quick) var(--motion-ease),
+    margin-left var(--motion-quick) var(--motion-ease);
 }
 
 .action:hover {
@@ -526,9 +509,13 @@ onBeforeUnmount(() => {
   color: var(--text);
 }
 
-.actions.pinned .close {
+.pin:not(.pinned) {
   width: 0;
   overflow: hidden;
+}
+
+.status + .pin.pinned {
+  margin-left: 4px;
 }
 
 .pin.pinned {
@@ -541,21 +528,29 @@ onBeforeUnmount(() => {
   color: var(--accent-text);
 }
 
-.row:hover .actions.pinned,
-.row:focus-within .actions.pinned {
-  gap: 2px;
-}
-
-.row:hover .action,
-.row:focus-within .action {
+.row:hover .pin,
+.row:focus-within .pin {
   width: 22px;
   opacity: 1;
   pointer-events: auto;
 }
 
-.row:hover .status,
-.row:focus-within .status {
-  opacity: 0;
+.row:hover .status + .pin,
+.row:focus-within .status + .pin {
+  margin-left: 4px;
+}
+
+.close {
+  grid-row: 2;
+  grid-column: 3;
+  justify-self: end;
+  align-self: center;
+}
+
+.row:hover .close,
+.row:focus-within .close {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 .subtitle {
@@ -567,6 +562,12 @@ onBeforeUnmount(() => {
   font-size: var(--small-font-size);
   text-overflow: ellipsis;
   white-space: nowrap;
+  transition: padding-right var(--motion-quick) var(--motion-ease);
+}
+
+.row:hover .subtitle,
+.row:focus-within .subtitle {
+  padding-right: 26px;
 }
 
 .subtitle.warning {

@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ref_config::{Config, UpdateCheckMode};
-use ref_proto::{ReleaseListPage, ToastLevel, UpdatePhase, UpdateStatusInfo};
+use ref_proto::{ReleaseListPage, ReleaseSummary, ToastLevel, UpdatePhase, UpdateStatusInfo};
 
 use crate::api::ApiError;
 use crate::hub::Hub;
@@ -45,7 +45,7 @@ pub struct UpdateManager {
     is_mock: bool,
     state_dir: Option<PathBuf>,
     layout: Option<install::InstallLayout>,
-    api_base: Option<String>,
+    api_base: Mutex<Option<String>>,
     writable_cache: AtomicU8,
 }
 
@@ -61,9 +61,19 @@ impl UpdateManager {
             is_mock,
             state_dir,
             layout,
-            api_base: None,
+            api_base: Mutex::new(None),
             writable_cache: AtomicU8::new(WRITABLE_UNKNOWN),
         }
+    }
+
+    fn api_base(&self) -> String {
+        let override_base = lock(&self.api_base).clone();
+        github::api_base_url(override_base.as_deref())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_api_base(&self, base: impl Into<String>) {
+        *lock(&self.api_base) = Some(base.into());
     }
 
     fn cached_writable(&self) -> Option<bool> {
@@ -216,7 +226,7 @@ impl UpdateManager {
         if self.is_mock || cfg.update.check != UpdateCheckMode::Startup {
             return;
         }
-        let base = github::api_base_url(self.api_base.as_deref());
+        let base = self.api_base();
         let res = github::check_latest_release(
             &base,
             &cfg.proxy,
@@ -360,7 +370,7 @@ impl UpdateManager {
         }
         hub.broadcast_update_status(&self.status_for(true));
 
-        let base = github::api_base_url(self.api_base.as_deref());
+        let base = self.api_base();
         let res = github::check_latest_release(
             &base,
             &cfg.proxy,
@@ -420,7 +430,7 @@ impl UpdateManager {
     ) -> Result<ReleaseListPage, ApiError> {
         let cfg = crate::ops::load_config(hub, cwd).await?;
         let include_pre = include_prerelease.unwrap_or(cfg.update.prerelease);
-        let base = github::api_base_url(self.api_base.as_deref());
+        let base = self.api_base();
         let kind = self.layout.as_ref().map(|l| l.kind);
         github::list_releases(
             &base,
@@ -434,6 +444,53 @@ impl UpdateManager {
         )
         .await
         .map_err(|e| format!("{e:#}").into())
+    }
+
+    /// Fetches full release metadata and release notes for `tag`, or when `tag` is omitted,
+    /// the currently installed version if published (otherwise the latest release).
+    pub async fn release_notes(
+        &self,
+        hub: &Arc<Hub>,
+        cwd: &str,
+        tag: Option<&str>,
+        include_prerelease: Option<bool>,
+    ) -> Result<ReleaseSummary, ApiError> {
+        let cfg = crate::ops::load_config(hub, cwd).await?;
+        let base = self.api_base();
+        let kind = self.layout.as_ref().map(|l| l.kind);
+        let explicit = tag.map(str::trim).filter(|s| !s.is_empty());
+
+        let release = if let Some(explicit_tag) = explicit {
+            github::fetch_release_by_tag(&base, &cfg.proxy, explicit_tag)
+                .await
+                .map_err(|e| format!("{e:#}"))?
+        } else if let Some(current) =
+            github::fetch_release_by_tag_opt(&base, &cfg.proxy, ref_proto::APP_VERSION)
+                .await
+                .map_err(|e| format!("{e:#}"))?
+        {
+            current
+        } else {
+            let include_pre = include_prerelease.unwrap_or(cfg.update.prerelease);
+            let (latest, _) = github::check_latest_release(
+                &base,
+                &cfg.proxy,
+                self.state_dir.as_deref(),
+                false,
+                include_pre,
+                ref_proto::now_ms(),
+            )
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+            latest.ok_or_else(|| ApiError::from("No release found on GitHub."))?
+        };
+
+        Ok(github::to_summary(
+            release,
+            ref_proto::APP_VERSION,
+            ref_proto::RELEASE_TARGET,
+            kind,
+        ))
     }
 
     /// Starts downloading, verifying, extracting, and applying an update in a single-flight task.
@@ -476,7 +533,7 @@ impl UpdateManager {
 
         let cfg = crate::ops::load_config(hub, cwd).await?;
         let include_pre = include_prerelease.unwrap_or(cfg.update.prerelease);
-        let base = github::api_base_url(self.api_base.as_deref());
+        let base = self.api_base();
 
         let explicit_tag = tag.as_deref().is_some_and(|t| !t.trim().is_empty());
         let release = if let Some(ref explicit) = tag
@@ -722,4 +779,40 @@ pub fn status_for_connection(base: &UpdateStatusInfo, is_local: bool) -> UpdateS
         s.cannot_apply_reason = Some("Remote connection".into());
     }
     s
+}
+
+/// Default pre-release inclusion for release browsing: `true` when `current_version` is a
+/// non-`-dev` pre-release (e.g. `0.2.7-rc.7`), otherwise `cfg_prerelease`.
+pub(crate) fn default_include_prerelease(current_version: &str, cfg_prerelease: bool) -> bool {
+    let pre = current_version
+        .trim()
+        .split_once('-')
+        .and_then(|(_, rest)| rest.split('+').next());
+    let is_dev = pre.is_some_and(|p| {
+        p.eq_ignore_ascii_case("dev")
+            || p.get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("dev."))
+    });
+    if is_dev {
+        return cfg_prerelease;
+    }
+    semver::SemVer::parse(current_version).is_some_and(|v| v.is_prerelease()) || cfg_prerelease
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_include_prerelease_follows_current_channel() {
+        assert!(default_include_prerelease("0.2.7-rc.7", false));
+        assert!(default_include_prerelease("0.2.7-beta.1", false));
+        assert!(!default_include_prerelease("0.2.7-dev", false));
+        assert!(default_include_prerelease("0.2.7-dev", true));
+        assert!(!default_include_prerelease("0.2.7-dev.1+abc", false));
+        assert!(!default_include_prerelease("0.2.7", false));
+        assert!(default_include_prerelease("0.2.7", true));
+        assert!(!default_include_prerelease("not-semver", false));
+        assert!(default_include_prerelease("not-semver", true));
+    }
 }

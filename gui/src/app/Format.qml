@@ -75,6 +75,17 @@ QtObject {
 		return then.getFullYear() === now.getFullYear() ? then.toLocaleDateString(Qt.locale(), qsTr("MMM d")) : then.toLocaleDateString(Qt.locale(), qsTr("MMM d, yyyy"))
 	}
 
+	// "Dec 12, 2026" (en) / "2026年12月12日" (zh-CN)
+	function fullDate(ms) {
+		return new Date(ms).toLocaleDateString(Qt.locale(), qsTr("MMM d, yyyy"))
+	}
+
+	// "Dec 12, 2026 20:15:30" (en) / "2026年12月12日 20:15:30" (zh-CN)
+	function fullDateTime(ms) {
+		const d = new Date(ms)
+		return d.toLocaleDateString(Qt.locale(), qsTr("MMM d, yyyy")) + " " + Qt.formatTime(d, "HH:mm:ss")
+	}
+
 	// The local path of a file: URL.
 	function localPath(url) {
 		const text = url.toString()

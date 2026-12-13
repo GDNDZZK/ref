@@ -172,7 +172,7 @@ Item {
 			id: titleText
 			x: 30
 			y: 8
-			width: tail.x - x - 8
+			width: Math.max(0, (tail.width > 0 ? tail.x - 8 : parent.width - 12) - x)
 			height: 20
 			verticalAlignment: Text.AlignVCenter
 			text: row.displayTitle
@@ -186,7 +186,7 @@ Item {
 			id: renameInput
 			x: 30
 			y: 8
-			width: tail.x - x - 8
+			width: Math.max(0, (tail.width > 0 ? tail.x - 8 : parent.width - 12) - x)
 			height: 20
 			visible: row.renaming
 			color: Theme.text
@@ -200,36 +200,32 @@ Item {
 		}
 
 		Text {
+			id: subtitleText
+			objectName: "sessionRowSubtitle"
 			textFormat: Text.PlainText
 			x: 30
 			y: 30
-			width: parent.width - x - 12
+			width: Math.max(0, (row.showCloseButton ? closeButton.x - 6 : parent.width - 12) - x)
+			height: 20
+			verticalAlignment: Text.AlignVCenter
 			text: row.subtitle
 			color: row.hasPermission || row.retrying ? Theme.warningText : row.failed ? Theme.dangerText : Theme.textMuted
 			font.pixelSize: Theme.smallFontSize
 			elide: Text.ElideRight
 		}
 
-		// Right side: status/to-do badges, persistent pin indicator when pinned, and pin/close buttons on hover.
+		// Row 1 right side: status/to-do badges stay visible and pin stays anchored at the far right.
 		Item {
 			id: tail
 			anchors { right: parent.right; rightMargin: 12; top: parent.top; topMargin: 8 }
 			height: 20
-			width: {
-				if (row.showCloseButton)
-					return 46
-				if (row.pinned && !row.showHoverActions)
-					return statusRow.width > 0 ? 22 + 4 + statusRow.width : 22
-				return 22
-			}
+			width: row.showPinButton ? (statusRow.width > 0 ? 22 + 4 + statusRow.width : 22) : statusRow.width
 
 			Row {
 				id: statusRow
-				anchors { right: row.pinned ? pinButton.left : parent.right; rightMargin: row.pinned ? 4 : 0; verticalCenter: parent.verticalCenter }
+				objectName: "sessionRowStatus"
+				anchors { right: row.showPinButton ? pinButton.left : parent.right; rightMargin: row.showPinButton ? 4 : 0; verticalCenter: parent.verticalCenter }
 				spacing: 4
-				opacity: row.showHoverActions ? 0 : 1
-
-				Behavior on opacity { NumberAnimation { duration: Motion.quick; easing.type: Motion.ease } }
 
 				Icon {
 					anchors.verticalCenter: parent.verticalCenter
@@ -263,7 +259,8 @@ Item {
 
 			IconButton {
 				id: pinButton
-				anchors { right: row.showCloseButton ? closeButton.left : parent.right; rightMargin: row.showCloseButton ? 2 : 0; verticalCenter: parent.verticalCenter }
+				objectName: "sessionRowPinButton"
+				anchors { right: parent.right; verticalCenter: parent.verticalCenter }
 				buttonSize: 22
 				iconName: "pin"
 				iconSize: 16
@@ -277,21 +274,23 @@ Item {
 
 				Behavior on opacity { NumberAnimation { duration: Motion.quick; easing.type: Motion.ease } }
 			}
+		}
 
-			IconButton {
-				id: closeButton
-				anchors { right: parent.right; verticalCenter: parent.verticalCenter }
-				buttonSize: 22
-				iconName: "close"
-				iconSize: 16
-				opacity: row.showCloseButton ? 1 : 0
-				visible: row.allowClose && opacity > 0
-				enabled: row.allowClose && !row.anyDragging && !row.renaming
-				Accessible.name: qsTr("Close session")
-				onClicked: Workspace.requestCloseSession(row.sessionId)
+		// Row 2 right side: close button appears on hover without shifting row 1 pin/status.
+		IconButton {
+			id: closeButton
+			objectName: "sessionRowCloseButton"
+			anchors { right: parent.right; rightMargin: 12; verticalCenter: subtitleText.verticalCenter }
+			buttonSize: 22
+			iconName: "close"
+			iconSize: 16
+			opacity: row.showCloseButton ? 1 : 0
+			visible: row.allowClose && opacity > 0
+			enabled: row.allowClose && !row.anyDragging && !row.renaming
+			Accessible.name: qsTr("Close session")
+			onClicked: Workspace.requestCloseSession(row.sessionId)
 
-				Behavior on opacity { NumberAnimation { duration: Motion.quick; easing.type: Motion.ease } }
-			}
+			Behavior on opacity { NumberAnimation { duration: Motion.quick; easing.type: Motion.ease } }
 		}
 	}
 

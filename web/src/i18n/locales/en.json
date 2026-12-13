@@ -306,7 +306,8 @@
     "stashAllHint": "Stash all running sessions (right-click to manage groups)",
     "stashed": "Stashed groups",
     "updates": "Updates & Release Notes",
-    "updateAvailable": "Update available"
+    "updateAvailable": "Update available",
+    "updateAvailableVersion": "Update available: {version}"
   },
   "workspace": {
     "empty": "No session open"
@@ -457,7 +458,13 @@
       "messageWindow": "Message window",
       "messageWindowHint": "Messages fetched per page; 0 = unlimited (no eviction)",
       "reset": "Reset",
-      "updates": "Updates & Release Notes…"
+      "updates": "Updates & Release Notes…",
+      "updatesTitle": "Software updates",
+      "upToDate": "Up to date ({version})",
+      "updatesHint": "View release notes and check for updates",
+      "checkUpdates": "Check",
+      "openUpdate": "Update…",
+      "releaseNotes": "Release notes…"
     },
     "backend": {
       "title": "Switch backend",
@@ -904,6 +911,7 @@
     "pillCurrent": "Current",
     "pillLatest": "Latest",
     "pillPrerelease": "Pre-release",
+    "pillStable": "Stable",
     "noNotes": "No release notes provided for this version.",
     "selectRelease": "Select a version to read its release notes.",
     "applyingTitle": "Updating ref",

@@ -67,8 +67,8 @@ public:
 		connect(&m_model, &ConversationModel::windowChanged, this, &StubSession::windowChanged);
 		connect(&m_model, &ConversationModel::aboutToTrimHead, this, &StubSession::aboutToTrimHead);
 		connect(&m_model, &ConversationModel::trimmedHead, this, &StubSession::trimmedHead);
-		connect(&m_model, &ConversationModel::aboutToTrimTail, this, &StubSession::aboutToTrimTail);
-		connect(&m_model, &ConversationModel::trimmedTail, this, &StubSession::trimmedTail);
+		connect(&m_model, &ConversationModel::aboutToPrependPage, this, &StubSession::aboutToPrependPage);
+		connect(&m_model, &ConversationModel::prependedPage, this, &StubSession::prependedPage);
 	}
 
 	int totalMessages() const { return static_cast<int>(m_model.totalMessages()); }
@@ -119,8 +119,8 @@ signals:
 	void windowChanged();
 	void aboutToTrimHead();
 	void trimmedHead(int removedRows);
-	void aboutToTrimTail();
-	void trimmedTail();
+	void aboutToPrependPage();
+	void prependedPage();
 	void jumpScrollRequested(int seq);
 	void jumpingChanged();
 

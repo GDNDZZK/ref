@@ -22,6 +22,12 @@ Item {
 	readonly property int toolbarHeight: 34
 	readonly property int toolbarBottomGap: 10
 	readonly property int navMargin: 16
+	readonly property real fitMarginX: margin
+	readonly property real fitTopMargin: margin
+	readonly property real fitBottomMargin: margin + toolbarHeight + toolbarBottomGap + captionHeight
+	readonly property real fitWidth: Math.max(1, viewport.width - 2 * fitMarginX)
+	readonly property real fitHeight: Math.max(1, viewport.height - fitTopMargin - fitBottomMargin)
+	readonly property real fitCenterY: fitTopMargin + fitHeight / 2
 	readonly property real minZoom: 0.25
 	readonly property real maxZoom: 5.0
 	readonly property real zoomStep: 1.25
@@ -117,6 +123,20 @@ Item {
 		closed()
 	}
 
+	function pointOverControls(p) {
+		if (closeButton.contains(lightbox.mapToItem(closeButton, p)))
+			return true
+		if (zoomToolbar.contains(lightbox.mapToItem(zoomToolbar, p)))
+			return true
+		if (captionPill.visible && captionPill.contains(lightbox.mapToItem(captionPill, p)))
+			return true
+		if (prevButton.visible && prevButton.contains(lightbox.mapToItem(prevButton, p)))
+			return true
+		if (nextButton.visible && nextButton.contains(lightbox.mapToItem(nextButton, p)))
+			return true
+		return false
+	}
+
 	anchors.fill: parent
 	visible: opacity > 0
 	opacity: shown ? 1 : 0
@@ -194,14 +214,10 @@ Item {
 			onClicked: mouse => {
 				if (mouse.button !== Qt.LeftButton)
 					return
-				const p = Qt.point(mouse.x, mouse.y)
-				if (zoomToolbar.contains(scrimRect.mapToItem(zoomToolbar, p)))
+				const p = scrimRect.mapToItem(lightbox, mouse.x, mouse.y)
+				if (lightbox.pointOverControls(p))
 					return
-				if (prevButton.visible && prevButton.contains(scrimRect.mapToItem(prevButton, p)))
-					return
-				if (nextButton.visible && nextButton.contains(scrimRect.mapToItem(nextButton, p)))
-					return
-				if (viewport.contains(scrimRect.mapToItem(viewport, p)) && stage.contains(scrimRect.mapToItem(stage, p)))
+				if (viewport.contains(scrimRect.mapToItem(viewport, mouse.x, mouse.y)) && stage.contains(scrimRect.mapToItem(stage, mouse.x, mouse.y)))
 					return
 				lightbox.close()
 			}
@@ -242,12 +258,10 @@ Item {
 
 	Item {
 		id: viewport
-		anchors {
-			fill: parent
-			margins: lightbox.margin
-			bottomMargin: lightbox.margin + lightbox.toolbarHeight + lightbox.toolbarBottomGap + lightbox.captionHeight
-		}
+		objectName: "lightboxViewport"
+		anchors.fill: parent
 		clip: true
+		z: 1
 		scale: lightbox.shown ? 1 : lightbox.closedScale
 
 		Behavior on scale { NumberAnimation { duration: Motion.standard; easing.type: Motion.ease } }
@@ -262,12 +276,16 @@ Item {
 			zoom: lightbox.zoom
 			panX: lightbox.panX
 			panY: lightbox.panY
+			fitMarginX: lightbox.fitMarginX
+			fitTopMargin: lightbox.fitTopMargin
+			fitBottomMargin: lightbox.fitBottomMargin
 		}
 
 		Item {
 			id: stage
+			objectName: "lightboxStage"
 			x: (viewport.width - width) / 2 + lightbox.panX
-			y: (viewport.height - height) / 2 + lightbox.panY
+			y: lightbox.fitCenterY - height / 2 + lightbox.panY
 			width: (lightbox.isMermaidSource ? mermaidSvg.baseWidth : picture.width) * lightbox.zoom
 			height: (lightbox.isMermaidSource ? mermaidSvg.baseHeight : picture.height) * lightbox.zoom
 
@@ -276,8 +294,8 @@ Item {
 				id: picture
 				anchors.centerIn: parent
 				visible: !lightbox.isMermaidSource
-				width: Math.min(viewport.width, implicitWidth / Math.max(1, Screen.devicePixelRatio))
-				height: Math.min(viewport.height, implicitHeight / Math.max(1, Screen.devicePixelRatio))
+				width: Math.min(lightbox.fitWidth, implicitWidth / Math.max(1, Screen.devicePixelRatio))
+				height: Math.min(lightbox.fitHeight, implicitHeight / Math.max(1, Screen.devicePixelRatio))
 				scale: lightbox.zoom
 				asynchronous: true
 				fillMode: Image.PreserveAspectFit
@@ -302,7 +320,7 @@ Item {
 				property real lastY: 0
 
 				onPressed: mouse => {
-					if (pinchHandler.active) {
+					if (pinchHandler.active || lightbox.pointOverControls(panArea.mapToItem(lightbox, mouse.x, mouse.y))) {
 						mouse.accepted = false
 						return
 					}
@@ -337,6 +355,7 @@ Item {
 	CircleButton {
 		id: prevButton
 		objectName: "lightboxPrevButton"
+		z: 10
 		anchors { left: parent.left; leftMargin: lightbox.navMargin; verticalCenter: parent.verticalCenter }
 		visible: lightbox.hasMultiple
 		Accessible.name: qsTr("Previous image")
@@ -352,6 +371,7 @@ Item {
 	CircleButton {
 		id: nextButton
 		objectName: "lightboxNextButton"
+		z: 10
 		anchors { right: parent.right; rightMargin: lightbox.navMargin; verticalCenter: parent.verticalCenter }
 		visible: lightbox.hasMultiple
 		Accessible.name: qsTr("Next image")
@@ -367,13 +387,13 @@ Item {
 	Rectangle {
 		id: zoomToolbar
 		objectName: "lightboxZoomToolbar"
-		anchors { horizontalCenter: parent.horizontalCenter; bottom: caption.top; bottomMargin: lightbox.toolbarBottomGap }
+		z: 10
+		anchors { horizontalCenter: parent.horizontalCenter; bottom: captionPill.top; bottomMargin: lightbox.toolbarBottomGap }
 		width: toolbarRow.implicitWidth + 12
 		height: lightbox.toolbarHeight
 		radius: height / 2
 		color: Theme.surface
 		border.color: Theme.border
-
 		HoverHandler { blocking: true }
 		MouseArea {
 			anchors.fill: parent
@@ -423,17 +443,34 @@ Item {
 		}
 	}
 
-	Text {
-		id: caption
-		objectName: "lightboxCaption"
-		textFormat: Text.PlainText
+	Rectangle {
+		id: captionPill
+		objectName: "lightboxCaptionPill"
+		z: 10
+		visible: lightbox.captionText !== ""
 		anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: lightbox.margin / 2 }
-		text: lightbox.captionText
-		color: Qt.rgba(1, 1, 1, 0.8)
-		font.pixelSize: Theme.smallFontSize
+		width: Math.min(parent.width - 2 * lightbox.navMargin, caption.implicitWidth + 20)
+		height: Math.max(lightbox.captionHeight, caption.implicitHeight + 6)
+		radius: height / 2
+		color: Qt.rgba(0, 0, 0, 0.56)
+
+		Text {
+			id: caption
+			objectName: "lightboxCaption"
+			textFormat: Text.PlainText
+			anchors.centerIn: parent
+			width: Math.min(implicitWidth, parent.width - 20)
+			elide: Text.ElideMiddle
+			text: lightbox.captionText
+			color: Qt.rgba(1, 1, 1, 0.92)
+			font.pixelSize: Theme.smallFontSize
+		}
 	}
 
 	IconButton {
+		id: closeButton
+		objectName: "lightboxCloseButton"
+		z: 10
 		anchors { top: parent.top; right: parent.right; margins: 12 }
 		iconName: "close"
 		Accessible.name: qsTr("Close")

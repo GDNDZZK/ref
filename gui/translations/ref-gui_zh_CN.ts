@@ -4873,6 +4873,12 @@ $ARGUMENTS</translation>
         <translation>预发布</translation>
     </message>
     <message>
+        <location filename="../src/app/UpdateDialog.qml" line="887"/>
+        <location filename="../src/app/UpdateDialog.qml" line="1098"/>
+        <source>Stable</source>
+        <translation>正式版</translation>
+    </message>
+    <message>
         <location filename="../src/app/UpdateDialog.qml" line="845"/>
         <source>Loading…</source>
         <translation>加载中…</translation>

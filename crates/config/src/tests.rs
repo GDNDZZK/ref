@@ -790,7 +790,7 @@ fn reload_config_and_mcp_status_are_allowed_for_ref_only_by_default() {
     let fx = Fx::new();
     fx.write_global_config(r#"{"agent": {"helper": {"mode": "subagent"}}}"#);
     let c = fx.load();
-    for tool in ["reload_config", "mcp_status"] {
+    for tool in ["reload_config", "mcp_status", "ref_update"] {
         assert_eq!(
             tool_state(&c, "ref", tool),
             (false, Action::Allow),
@@ -811,21 +811,53 @@ fn reload_config_and_mcp_status_are_allowed_for_ref_only_by_default() {
             );
         }
     }
+    for read_action in ["status", "check", "releases", "notes"] {
+        assert_eq!(
+            c.permission_for("ref", "ref_update", read_action),
+            Action::Allow,
+            "ref ref_update {read_action}"
+        );
+    }
+    assert_eq!(
+        c.permission_for("ref", "ref_update", "apply"),
+        Action::Ask,
+        "ref ref_update apply requires confirmation by default"
+    );
+    for denied in [
+        "build",
+        "plan",
+        "general",
+        "explore",
+        "compaction",
+        "helper",
+    ] {
+        assert_eq!(
+            c.permission_for(denied, "ref_update", "apply"),
+            Action::Deny,
+            "{denied} ref_update apply"
+        );
+    }
+    assert!(c.agents["ref"].prompt.contains("ref_update"));
+    assert!(c.agents["ref"].prompt.contains("action=\"apply\""));
 
-    fx.write_global_config(r#"{"permission": {"reload_config": "allow", "mcp_status": "deny"}}"#);
+    fx.write_global_config(
+        r#"{"permission": {"reload_config": "allow", "mcp_status": "deny", "ref_update": "deny"}}"#,
+    );
     let c = fx.load();
     assert_eq!(
         tool_state(&c, "build", "reload_config"),
         (false, Action::Allow)
     );
     assert_eq!(tool_state(&c, "ref", "mcp_status"), (true, Action::Deny));
+    assert_eq!(tool_state(&c, "ref", "ref_update"), (true, Action::Deny));
+    assert_eq!(c.permission_for("ref", "ref_update", "apply"), Action::Deny);
 
     fx.write_global_config(
         r#"{
             "permission": {"mcp_status": "deny"},
             "agent": {
-                "build": {"permission": {"reload_config": "allow", "mcp_status": "ask"}},
-                "ref": {"permission": {"reload_config": "deny"}}
+                "build": {"permission": {"reload_config": "allow", "mcp_status": "ask", "ref_update": "ask"}},
+                "ref": {"permission": {"reload_config": "deny", "ref_update": "deny"}}
             }
         }"#,
     );
@@ -835,8 +867,32 @@ fn reload_config_and_mcp_status_are_allowed_for_ref_only_by_default() {
         (false, Action::Allow)
     );
     assert_eq!(tool_state(&c, "build", "mcp_status"), (false, Action::Ask));
+    assert_eq!(tool_state(&c, "build", "ref_update"), (false, Action::Ask));
     assert_eq!(tool_state(&c, "ref", "reload_config"), (true, Action::Deny));
     assert_eq!(tool_state(&c, "ref", "mcp_status"), (true, Action::Deny));
+    assert_eq!(tool_state(&c, "ref", "ref_update"), (true, Action::Deny));
+    assert_eq!(c.permission_for("ref", "ref_update", "apply"), Action::Deny);
+    assert_eq!(
+        c.permission_for("build", "ref_update", "apply"),
+        Action::Ask
+    );
+
+    fx.write_global_config(
+        r#"{"agent": {"ref": {"permission": {"ref_update": {"apply": "allow"}}}}}"#,
+    );
+    let c = fx.load();
+    assert_eq!(
+        c.permission_for("ref", "ref_update", "status"),
+        Action::Allow
+    );
+    assert_eq!(
+        c.permission_for("ref", "ref_update", "apply"),
+        Action::Allow
+    );
+    assert_eq!(
+        c.permission_for("build", "ref_update", "apply"),
+        Action::Deny
+    );
 }
 
 #[test]

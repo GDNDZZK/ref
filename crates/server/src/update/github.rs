@@ -419,35 +419,72 @@ pub async fn check_latest_release(
     }
 }
 
-/// Fetches a single release by exact tag name.
-pub async fn fetch_release_by_tag(
-    api_base: &str,
-    proxy: &ProxyConfig,
-    tag: &str,
-) -> Result<GithubRelease> {
-    let tag = tag.trim();
+fn validate_tag(raw: &str) -> Result<&str> {
+    let tag = raw.trim();
     if tag.is_empty()
         || tag.contains('/')
         || tag.contains('\\')
         || tag.contains('?')
         || tag.contains('#')
         || tag.contains("..")
+        || tag.chars().any(char::is_whitespace)
     {
         bail!("invalid release tag {tag:?}");
     }
-    let url = format!("{api_base}/repos/{GITHUB_REPO}/releases/tags/{tag}");
-    match fetch_json::<GithubRelease>(&url, proxy, None).await? {
-        ConditionalFetch::Ok { value, .. } if !value.draft => Ok(value),
-        ConditionalFetch::Ok { .. } | ConditionalFetch::NotFound => {
-            bail!("release {tag:?} not found")
-        }
-        ConditionalFetch::NotModified => {
-            bail!("unexpected 304 Not Modified without ETag")
-        }
-    }
+    Ok(tag)
 }
 
-fn to_summary(
+/// Candidate tag names to query on GitHub: exact tag first, then normalized `v`-prefixed and
+/// unprefixed fallbacks so callers can pass either `"v0.2.6"` or `"0.2.6"`.
+fn tag_lookup_candidates(tag: &str) -> Vec<String> {
+    let mut candidates = vec![tag.to_string()];
+    let stripped = semver::strip_leading_v(tag);
+    if !stripped.is_empty() {
+        let v_prefixed = format!("v{stripped}");
+        if v_prefixed != tag {
+            candidates.push(v_prefixed);
+        }
+        if stripped != tag {
+            candidates.push(stripped.to_string());
+        }
+    }
+    candidates
+}
+
+/// Fetches a single non-draft release by tag, trying the exact tag first and falling back to
+/// normalized `v`-prefixed / unprefixed forms on 404. Returns `Ok(None)` when not found.
+pub async fn fetch_release_by_tag_opt(
+    api_base: &str,
+    proxy: &ProxyConfig,
+    tag: &str,
+) -> Result<Option<GithubRelease>> {
+    let tag = validate_tag(tag)?;
+    for candidate in tag_lookup_candidates(tag) {
+        let url = format!("{api_base}/repos/{GITHUB_REPO}/releases/tags/{candidate}");
+        match fetch_json::<GithubRelease>(&url, proxy, None).await? {
+            ConditionalFetch::Ok { value, .. } if !value.draft => return Ok(Some(value)),
+            ConditionalFetch::Ok { .. } | ConditionalFetch::NotFound => continue,
+            ConditionalFetch::NotModified => {
+                bail!("unexpected 304 Not Modified without ETag")
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Fetches a single non-draft release by tag (with optional leading `v`/`V` normalization).
+pub async fn fetch_release_by_tag(
+    api_base: &str,
+    proxy: &ProxyConfig,
+    tag: &str,
+) -> Result<GithubRelease> {
+    let tag = validate_tag(tag)?;
+    fetch_release_by_tag_opt(api_base, proxy, tag)
+        .await?
+        .ok_or_else(|| anyhow!("release {tag:?} not found"))
+}
+
+pub(crate) fn to_summary(
     r: GithubRelease,
     current_version: &str,
     target: Option<&str>,
@@ -830,6 +867,66 @@ mod tests {
         assert!(page.releases[0].has_matching_asset);
         assert_eq!(page.releases[1].tag, "v0.2.6");
         assert!(page.releases[1].is_current);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_release_by_tag_normalizes_leading_v_and_rejects_invalid_tags() {
+        let v026 = serde_json::to_string(&make_release("v0.2.6", false, false)).unwrap();
+        let plain = serde_json::to_string(&make_release("0.2.5-plain", true, false)).unwrap();
+        let draft = serde_json::to_string(&make_release("v0.2.9-draft", true, true)).unwrap();
+
+        let (base, server) = start_mock_server(Arc::new(move |path, _| {
+            if path == format!("/repos/{GITHUB_REPO}/releases/tags/v0.2.6") {
+                (200, vec![], v026.clone())
+            } else if path == format!("/repos/{GITHUB_REPO}/releases/tags/0.2.5-plain") {
+                (200, vec![], plain.clone())
+            } else if path == format!("/repos/{GITHUB_REPO}/releases/tags/v0.2.9-draft") {
+                (200, vec![], draft.clone())
+            } else {
+                (404, vec![], r#"{"message":"Not Found"}"#.into())
+            }
+        }))
+        .await;
+
+        let exact = fetch_release_by_tag(&base, &ProxyConfig::Direct, "v0.2.6")
+            .await
+            .unwrap();
+        assert_eq!(exact.tag_name, "v0.2.6");
+
+        let without_v = fetch_release_by_tag(&base, &ProxyConfig::Direct, "0.2.6")
+            .await
+            .unwrap();
+        assert_eq!(without_v.tag_name, "v0.2.6");
+
+        let upper_v = fetch_release_by_tag(&base, &ProxyConfig::Direct, "V0.2.6")
+            .await
+            .unwrap();
+        assert_eq!(upper_v.tag_name, "v0.2.6");
+
+        let stripped_v = fetch_release_by_tag(&base, &ProxyConfig::Direct, "v0.2.5-plain")
+            .await
+            .unwrap();
+        assert_eq!(stripped_v.tag_name, "0.2.5-plain");
+
+        let draft_opt = fetch_release_by_tag_opt(&base, &ProxyConfig::Direct, "v0.2.9-draft")
+            .await
+            .unwrap();
+        assert!(draft_opt.is_none());
+        assert!(
+            fetch_release_by_tag(&base, &ProxyConfig::Direct, "v0.2.9-draft")
+                .await
+                .is_err()
+        );
+
+        for bad in ["", "   ", "../secret", "v0.2.6?x=1", "v0.2.6 bad"] {
+            let err = fetch_release_by_tag(&base, &ProxyConfig::Direct, bad)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("invalid release tag"), "{bad:?}: {err}");
+        }
 
         server.abort();
     }

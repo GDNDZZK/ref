@@ -123,7 +123,7 @@ public:
 	QVariant data(const QModelIndex& index, int role) const override;
 	QHash<int, QByteArray> roleNames() const override;
 
-	// Replaces the whole history. The only operation that resets the model.
+	// Replaces the whole history.
 	void reset(const QList<proto::Message>& messages,
 	           quint64 totalMessages = 0,
 	           quint64 startSeq = 0,
@@ -200,8 +200,8 @@ signals:
 	void windowChanged();
 	void aboutToTrimHead();
 	void trimmedHead(int removedRows);
-	void aboutToTrimTail();
-	void trimmedTail();
+	void aboutToPrependPage();
+	void prependedPage();
 	void messagesEvicted(const QStringList& messageIds);
 
 private:
@@ -243,7 +243,6 @@ private:
 	};
 	static Built buildNodes(const QList<proto::Message>& messages, quint64 startSeq = 0);
 	QStringList trimHeadCount(qsizetype maxTrim);
-	QStringList trimTailExcess();
 	QStringList trimHeadExcess();
 	void updateRowSeqs(qsizetype fromMessageIndex);
 

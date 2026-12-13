@@ -5,7 +5,7 @@ import type { RefApi } from '../net/api.ts'
 import type { ReleaseListPage, UpdateStatusInfo } from '../proto/generated'
 import { useConnectionStore } from './connection.ts'
 import { useDialogsStore } from './dialogs.ts'
-import { useUpdateStore } from './update.ts'
+import { isPrereleaseVersion, useUpdateStore } from './update.ts'
 
 function makeStatus(overrides: Partial<UpdateStatusInfo> = {}): UpdateStatusInfo {
   return {
@@ -171,5 +171,76 @@ describe('useUpdateStore', () => {
     // No further polling after reload is triggered.
     await vi.advanceTimersByTimeAsync(5000)
     expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('isPrereleaseVersion and initIncludePrereleaseForCurrentVersion', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+  })
+
+  it('classifies prerelease versions while excluding stable and -dev builds', () => {
+    expect(isPrereleaseVersion('0.2.7-rc.7')).toBe(true)
+    expect(isPrereleaseVersion('0.2.7-beta.1')).toBe(true)
+    expect(isPrereleaseVersion('0.2.7-alpha')).toBe(true)
+    expect(isPrereleaseVersion('0.2.7-rc.1+build.2')).toBe(true)
+    expect(isPrereleaseVersion('0.2.7')).toBe(false)
+    expect(isPrereleaseVersion('0.2.7-dev')).toBe(false)
+    expect(isPrereleaseVersion('0.2.7-dev.1')).toBe(false)
+    expect(isPrereleaseVersion('0.2.7-DEV.2')).toBe(false)
+    expect(isPrereleaseVersion('0.2.7-dev+abc123')).toBe(false)
+    expect(isPrereleaseVersion('')).toBe(false)
+  })
+
+  it('initializes includePrerelease from current version without triggering a fetch', () => {
+    const connection = useConnectionStore()
+    const update = useUpdateStore()
+    const listReleases = vi.fn()
+    vi.spyOn(connection, 'getApi').mockReturnValue({ listReleases } as unknown as RefApi)
+
+    connection.serverInfo = { version: '0.2.8-beta.2', cwd: '/work', mock: false }
+    update.initIncludePrereleaseForCurrentVersion()
+    expect(update.includePrerelease).toBe(true)
+    expect(listReleases).not.toHaveBeenCalled()
+
+    connection.hello = { server_version: '0.2.7-dev.1', protocol: 1, cwd: '/work' }
+    update.initIncludePrereleaseForCurrentVersion()
+    expect(update.includePrerelease).toBe(false)
+
+    update.handleUpdateStatus(makeStatus({ current_version: '0.2.7-rc.7' }))
+    update.initIncludePrereleaseForCurrentVersion()
+    expect(update.includePrerelease).toBe(true)
+
+    update.handleUpdateStatus(makeStatus({ current_version: '0.2.7' }))
+    update.initIncludePrereleaseForCurrentVersion()
+    expect(update.includePrerelease).toBe(false)
+    expect(listReleases).not.toHaveBeenCalled()
+  })
+
+  it('sends includePrerelease override or prerelease-only default in checkForUpdates', async () => {
+    const connection = useConnectionStore()
+    const update = useUpdateStore()
+    const checkUpdate = vi.fn().mockResolvedValue(makeStatus())
+    vi.spyOn(connection, 'getApi').mockReturnValue({ checkUpdate } as unknown as RefApi)
+
+    // Stable build omits includePrerelease so the server honors ref.json update.prerelease.
+    connection.hello = { server_version: '0.2.7', protocol: 1, cwd: '/work' }
+    update.includePrerelease = true
+    await update.checkForUpdates(true)
+    expect(checkUpdate).toHaveBeenLastCalledWith({ force: true })
+
+    // Prerelease build sends includePrerelease: true even before UpdateDialog initializes the toggle.
+    update.reset()
+    connection.hello = { server_version: '0.2.7-rc.7', protocol: 1, cwd: '/work' }
+    await update.checkForUpdates(true)
+    expect(checkUpdate).toHaveBeenLastCalledWith({ force: true, includePrerelease: true })
+
+    // Explicit override (used by UpdateDialog Check button) always forwards the toggle value.
+    update.handleUpdateStatus(makeStatus({ current_version: '0.2.7-rc.7' }))
+    await update.checkForUpdates(true, false)
+    expect(checkUpdate).toHaveBeenLastCalledWith({ force: true, includePrerelease: false })
+
+    await update.checkForUpdates(true, true)
+    expect(checkUpdate).toHaveBeenLastCalledWith({ force: true, includePrerelease: true })
   })
 })

@@ -48,6 +48,8 @@ pub enum Kind {
     Variants,
     /// Interactive directory picker for `/cd`.
     Cd,
+    /// Paginated GitHub release catalog for `/update notes`.
+    Releases,
 }
 
 /// Inline argument prompt inside the command palette (`Esc` returns to the command list).
@@ -125,6 +127,10 @@ pub struct ListDialog {
     pub cd_base_cwd: String,
     /// Latest resolved directory path in `Kind::Cd`.
     pub cd_resolved_dir: String,
+    /// Whether pre-releases are included in `Kind::Releases`.
+    pub include_prerelease: bool,
+    /// Message shown when `visible` is empty and no filter text is typed.
+    pub empty_message: String,
     filter_rect: Rect,
     cursor_at: Option<(u16, u16)>,
 }
@@ -158,6 +164,8 @@ impl ListDialog {
             asking_arg: None,
             cd_base_cwd: String::new(),
             cd_resolved_dir: String::new(),
+            include_prerelease: false,
+            empty_message: String::new(),
             filter_rect: Rect::default(),
             cursor_at: None,
         };
@@ -279,17 +287,22 @@ impl ListDialog {
         }
     }
 
-    fn creator_pill(&self) -> Option<(String, bool)> {
-        if !matches!(self.kind, Kind::Sessions | Kind::CloseSessions) {
-            return None;
+    fn header_pill(&self) -> Option<(String, bool)> {
+        match self.kind {
+            Kind::Sessions | Kind::CloseSessions => Some(match &self.creator_filter {
+                CreatorFilter::All => (" All ".to_string(), false),
+                CreatorFilter::UserCreated => (" User-created ".to_string(), true),
+                CreatorFilter::ByCreator { label, .. } => {
+                    (format!(" By {} ", text::truncate(label, 16)), true)
+                }
+            }),
+            Kind::Releases => Some(if self.include_prerelease {
+                (" All (incl. pre) ".to_string(), true)
+            } else {
+                (" Stable only ".to_string(), false)
+            }),
+            _ => None,
         }
-        Some(match &self.creator_filter {
-            CreatorFilter::All => (" All ".to_string(), false),
-            CreatorFilter::UserCreated => (" User-created ".to_string(), true),
-            CreatorFilter::ByCreator { label, .. } => {
-                (format!(" By {} ", text::truncate(label, 16)), true)
-            }
-        })
     }
 
     pub fn refilter(&mut self) {
@@ -453,7 +466,7 @@ impl ListDialog {
             );
         }
         let pill = if self.asking_arg.is_none() {
-            self.creator_pill()
+            self.header_pill()
         } else {
             None
         };
@@ -517,10 +530,15 @@ impl ListDialog {
         let max_scroll = disp.len().saturating_sub(list_h);
         self.scroll = self.scroll.min(max_scroll);
         if self.visible.is_empty() && list_h > 0 && inner.width > 0 {
+            let empty = if self.filter.text.trim().is_empty() && !self.empty_message.is_empty() {
+                self.empty_message.as_str()
+            } else {
+                "No results"
+            };
             buf.set_string(
                 inner.x,
                 list_top,
-                text::truncate("No results", inner.width as usize),
+                text::truncate(empty, inner.width as usize),
                 Style::new().fg(fade(theme::MUTED)).bg(bg),
             );
         }
@@ -874,6 +892,9 @@ pub struct HelpDialog {
     title: String,
     /// Width hint (widest line + padding), capped at 80 when drawing.
     width: u16,
+    pub hint: String,
+    /// When true, `Esc` returns to the `Kind::Releases` catalog instead of dismissing everything.
+    pub return_to_releases: bool,
 }
 
 const KEYBINDS: &[(&str, &[(&str, &str)])] = &[
@@ -1003,6 +1024,8 @@ impl HelpDialog {
             max_scroll: 0,
             title: "Help".into(),
             width: 80,
+            hint: String::new(),
+            return_to_releases: false,
         }
     }
 
@@ -1021,6 +1044,8 @@ impl HelpDialog {
             max_scroll: 0,
             title: title.to_string(),
             width: (widest + 6).max(40),
+            hint: String::new(),
+            return_to_releases: false,
         }
     }
 
@@ -1040,7 +1065,19 @@ impl HelpDialog {
             max_scroll: 0,
             title: title.to_string(),
             width: dialog_w,
+            hint: String::new(),
+            return_to_releases: false,
         }
+    }
+
+    pub fn with_hint(mut self, h: impl Into<String>) -> Self {
+        self.hint = h.into();
+        self
+    }
+
+    pub fn with_return_to_releases(mut self, back: bool) -> Self {
+        self.return_to_releases = back;
+        self
     }
 
     pub fn scroll_by(&mut self, d: i32) {
@@ -1084,7 +1121,8 @@ impl HelpDialog {
             .saturating_sub(4)
             .clamp(4, 40)
             .min(screen.height);
-        let h = (wrapped.len() as u16 + 2)
+        let has_hint = !self.hint.is_empty();
+        let h = (wrapped.len() as u16 + 2 + u16::from(has_hint))
             .clamp(4, max_h)
             .min(screen.height);
         let r = frame(buf, screen, w, h, &self.title, t);
@@ -1098,7 +1136,12 @@ impl HelpDialog {
             r.width.saturating_sub(4),
             r.height.saturating_sub(2),
         );
-        let vh = inner.height as usize;
+        let show_hint = has_hint && inner.height >= 2 && inner.width > 0;
+        let vh = if show_hint {
+            inner.height.saturating_sub(1) as usize
+        } else {
+            inner.height as usize
+        };
         self.max_scroll = wrapped.len().saturating_sub(vh);
         self.scroll = self.scroll.min(self.max_scroll);
         for (i, l) in wrapped.iter().skip(self.scroll).take(vh).enumerate() {
@@ -1120,6 +1163,18 @@ impl HelpDialog {
                 self.max_scroll as f64,
                 ("┃", theme::BORDER_ACTIVE),
                 Some(("│", theme::BORDER_SUBTLE)),
+            );
+        }
+        if show_hint {
+            let hy = inner.y + inner.height - 1;
+            let style = Style::new()
+                .fg(theme::blend(theme::PANEL, theme::DIM, t))
+                .bg(theme::PANEL);
+            buf.set_string(
+                inner.x,
+                hy,
+                text::truncate(&self.hint, inner.width as usize),
+                style,
             );
         }
     }

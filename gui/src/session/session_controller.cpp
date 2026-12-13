@@ -65,8 +65,8 @@ SessionController::SessionController(client::Backend& backend, QObject* parent)
 	});
 	connect(&m_model, &ConversationModel::aboutToTrimHead, this, &SessionController::aboutToTrimHead);
 	connect(&m_model, &ConversationModel::trimmedHead, this, &SessionController::trimmedHead);
-	connect(&m_model, &ConversationModel::aboutToTrimTail, this, &SessionController::aboutToTrimTail);
-	connect(&m_model, &ConversationModel::trimmedTail, this, &SessionController::trimmedTail);
+	connect(&m_model, &ConversationModel::aboutToPrependPage, this, &SessionController::aboutToPrependPage);
+	connect(&m_model, &ConversationModel::prependedPage, this, &SessionController::prependedPage);
 	connect(&m_model, &ConversationModel::messagesEvicted, this, &SessionController::messagesEvicted);
 	connect(&m_model, &ConversationModel::windowChanged, this, [this] {
 		syncMoreBefore();

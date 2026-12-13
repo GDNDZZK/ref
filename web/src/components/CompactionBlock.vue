@@ -52,10 +52,6 @@ function toggle(): void {
 </template>
 
 <style scoped>
-.compaction {
-  padding: 4px 0;
-}
-
 .line {
   display: flex;
   align-items: center;

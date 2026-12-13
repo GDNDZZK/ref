@@ -63,9 +63,10 @@
   --meta-line-height: 20px;
   --meta-gap: 4px;
   --meta-after-gap: 2px;
+  --session-message-after-gap: 6px;
   --reasoning-gap: 4px;
   --block-spacing: 14px;
-  --turn-gap: 14px;
+  --turn-gap: 6px;
   --content-width: 760px;
   --window-min-width: 640px;
   --window-min-height: 420px;

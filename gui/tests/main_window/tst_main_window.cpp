@@ -24,10 +24,12 @@
 
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include "workspace/config_json_patcher.h"
 #include <QJsonObject>
+#include <QLocale>
 #include <QNativeGestureEvent>
 #include <QPointingDevice>
 #include <QQmlComponent>
@@ -112,6 +114,7 @@ public:
 	void clearRangeRequests() { m_rangeRequests.clear(); }
 	void setUpdateStatus(const QJsonObject& status) { m_updateStatus = status; }
 	void setReleasesPage(int page, const QJsonObject& payload) { m_releasesPages.insert(page, payload); }
+	void setReleasesPageForFilter(bool includePrerelease, int page, const QJsonObject& payload) { m_filteredReleasesPages.insert({includePrerelease, page}, payload); }
 	void pushUpdateStatus(const QJsonObject& status) { m_fake.send({{u"kind"_s, u"update_status"_s}, {u"status"_s, status}}); }
 	void pushUpdateApplying(const QString& fromVersion, const QString& toVersion, bool relaunch)
 	{
@@ -121,6 +124,7 @@ public:
 		             {u"relaunch"_s, relaunch}});
 	}
 	QList<QJsonObject> updateRequests() const { return m_updateRequests; }
+	void clearUpdateRequests() { m_updateRequests.clear(); }
 private:
 	QJsonArray list() const
 	{
@@ -674,7 +678,10 @@ private:
 			m_updateRequests.append(request);
 			const int page = request.value(u"page"_s).toInt(1);
 			const bool includePrerelease = request.value(u"include_prerelease"_s).toBool(false);
-			QJsonObject payload = m_releasesPages.value(page);
+			const auto filteredKey = std::make_pair(includePrerelease, page);
+			QJsonObject payload = m_filteredReleasesPages.contains(filteredKey)
+				? m_filteredReleasesPages.value(filteredKey)
+				: m_releasesPages.value(page);
 			if(payload.isEmpty())
 			{
 				payload = QJsonObject{{u"releases"_s, QJsonArray{}}, {u"page"_s, page}, {u"has_more"_s, false}, {u"include_prerelease"_s, includePrerelease}};
@@ -744,6 +751,7 @@ private:
 	int m_groupSeq = 0;
 	QJsonObject m_updateStatus;
 	QMap<int, QJsonObject> m_releasesPages;
+	QMap<std::pair<bool, int>, QJsonObject> m_filteredReleasesPages;
 	QList<QJsonObject> m_updateRequests;
 };
 
@@ -948,6 +956,9 @@ private slots:
 	void sessionMessagesFoldRenderRichContentAndJumpToSource();
 	void queueStripScrollsManyRowsWithoutDelegateHeightTwitch();
 	void updateDialogSidebarBadgeSettingsAndConfigUpdateSectionWorkWithoutWarnings();
+	void updateDialogLoadMorePreservesScrollAndPrereleaseDefaultsSelectionAndPills();
+	void sessionRowCloseButtonOnRow2KeepsRow1PinAndStatusStationary();
+	void loadOlderKeepsTopMessageAnchoredAndDelegatesNonOverlapping();
 	void cleanupTestCase();
 };
 
@@ -4158,7 +4169,20 @@ void TestMainWindow::lightboxNavigatesZoomsAndResets()
 	auto* zoomResetBtn = findItem(lightbox, [](QQuickItem* i) { return i->objectName() == u"lightboxZoomResetButton"_s; });
 	auto* caption = findItem(lightbox, [](QQuickItem* i) { return i->objectName() == u"lightboxCaption"_s; });
 	QVERIFY(prevBtn && nextBtn && zoomInBtn && zoomOutBtn && zoomResetBtn && caption);
+	auto* viewport = findItem(lightbox, [](QQuickItem* i) { return i->objectName() == u"lightboxViewport"_s; });
+	auto* stage = findItem(lightbox, [](QQuickItem* i) { return i->objectName() == u"lightboxStage"_s; });
+	auto* zoomToolbar = findItem(lightbox, [](QQuickItem* i) { return i->objectName() == u"lightboxZoomToolbar"_s; });
+	auto* captionPill = findItem(lightbox, [](QQuickItem* i) { return i->objectName() == u"lightboxCaptionPill"_s; });
+	auto* closeBtn = findItem(lightbox, [](QQuickItem* i) { return i->objectName() == u"lightboxCloseButton"_s; });
+	QVERIFY(viewport && stage && zoomToolbar && captionPill && closeBtn);
 	QTRY_VERIFY(qFuzzyCompare(lightbox->opacity(), 1.0));
+	QVERIFY(qFuzzyCompare(viewport->width(), lightbox->width()));
+	QVERIFY(qFuzzyCompare(viewport->height(), lightbox->height()));
+	QVERIFY(prevBtn->z() > viewport->z());
+	QVERIFY(nextBtn->z() > viewport->z());
+	QVERIFY(zoomToolbar->z() > viewport->z());
+	QVERIFY(captionPill->z() > viewport->z());
+	QVERIFY(closeBtn->z() > viewport->z());
 	QVERIFY(prevBtn->isVisible() && nextBtn->isVisible());
 	QVERIFY(caption->property("text").toString().startsWith(u"1 / 2"_s));
 	QQuickItem* lightboxPicture = findItem(lightbox, [](QQuickItem* item) {
@@ -4251,6 +4275,32 @@ void TestMainWindow::lightboxNavigatesZoomsAndResets()
 		return lightboxPicture->property("source").toUrl().toString().contains(u"img_1"_s)
 		       && (status == 1 || status == 3);
 	}());
+	// Large raster image fits inside safe area at 1x and expands past safe area across full viewport on zoom.
+	QImage bigImg(2400, 1800, QImage::Format_RGB32);
+	bigImg.fill(Qt::white);
+	const QString bigPath = f.dir.filePath(u"big.png"_s);
+	QVERIFY(bigImg.save(bigPath, "PNG"));
+	const QVariantMap bigEntry{{u"sourceUrl"_s, QUrl::fromLocalFile(bigPath)},
+	                           {u"name"_s, u"big.png"_s},
+	                           {u"mime"_s, u"image/png"_s},
+	                           {u"size"_s, 4096}};
+	QMetaObject::invokeMethod(chatView, "imageClicked", Q_ARG(QVariant, bigEntry));
+	QTRY_VERIFY([&] {
+		return lightboxPicture->property("status").toInt() == 1
+		       && lightboxPicture->property("implicitWidth").toReal() >= 2400.0;
+	}());
+	const qreal fitWidth = lightbox->property("fitWidth").toReal();
+	const qreal fitHeight = lightbox->property("fitHeight").toReal();
+	QVERIFY(fitWidth > 0.0 && fitHeight > 0.0);
+	QTRY_VERIFY(stage->width() <= fitWidth + 1.0 && stage->height() <= fitHeight + 1.0);
+	for(int i = 0; i < 4; ++i)
+	{
+		QTest::keyClick(window, Qt::Key_Equal);
+	}
+	QTRY_VERIFY(lightbox->property("zoom").toReal() >= 2.0);
+	QTRY_VERIFY(stage->width() > fitWidth + 1.0 || stage->height() > fitHeight + 1.0);
+	QVERIFY(qFuzzyCompare(viewport->width(), lightbox->width()));
+	QVERIFY(qFuzzyCompare(viewport->height(), lightbox->height()));
 	QVERIFY2(warningSpy.isEmpty(), "Lightbox navigation or zoom emitted QML warnings");
 }
 
@@ -5944,6 +5994,22 @@ void TestMainWindow::lightboxRendersMermaidSvgWithViewportVectorRedraw()
 	QTRY_VERIFY(mermaidSvg->property("rasterGeneration").toInt() > genBefore);
 	QVERIFY(mermaidSvg->width() <= lightbox->width());
 	QVERIFY(mermaidSvg->height() <= lightbox->height());
+	QQuickItem* viewport = findItem(lightbox, [](QQuickItem* item) { return item->objectName() == u"lightboxViewport"_s; });
+	QQuickItem* stage = findItem(lightbox, [](QQuickItem* item) { return item->objectName() == u"lightboxStage"_s; });
+	QQuickItem* zoomToolbar = findItem(lightbox, [](QQuickItem* item) { return item->objectName() == u"lightboxZoomToolbar"_s; });
+	QQuickItem* captionPill = findItem(lightbox, [](QQuickItem* item) { return item->objectName() == u"lightboxCaptionPill"_s; });
+	QQuickItem* closeBtn = findItem(lightbox, [](QQuickItem* item) { return item->objectName() == u"lightboxCloseButton"_s; });
+	QVERIFY(viewport && stage && zoomToolbar && captionPill && closeBtn);
+	QVERIFY(qFuzzyCompare(viewport->width(), lightbox->width()));
+	QVERIFY(qFuzzyCompare(viewport->height(), lightbox->height()));
+	QVERIFY(qFuzzyCompare(mermaidSvg->width(), lightbox->width()));
+	QVERIFY(qFuzzyCompare(mermaidSvg->height(), lightbox->height()));
+	QVERIFY(zoomToolbar->z() > viewport->z());
+	QVERIFY(captionPill->z() > viewport->z());
+	QVERIFY(closeBtn->z() > viewport->z());
+	QVERIFY(mermaidSvg->property("fitMarginX").toReal() > 0.0);
+	QVERIFY(mermaidSvg->property("fitBottomMargin").toReal() > mermaidSvg->property("fitTopMargin").toReal());
+	QVERIFY(stage->width() > lightbox->property("fitWidth").toReal() || stage->height() > lightbox->property("fitHeight").toReal());
 
 	QVERIFY2(warningSpy.isEmpty(), "Mermaid Lightbox vector redraw emitted QML warnings");
 }
@@ -7427,6 +7493,8 @@ void TestMainWindow::sessionMessagesFoldRenderRichContentAndJumpToSource()
 	QVERIFY(!peerBlock->property("expanded").toBool());
 	QVERIFY(peerBlock->property("hasSessionLink").toBool());
 	QVERIFY(!missingPeerBlock->property("hasSessionLink").toBool());
+	QCOMPARE(spawnBlock->property("defaultBottomGap").toReal(), 6.0);
+	QCOMPARE(peerBlock->property("defaultBottomGap").toReal(), 6.0);
 	QVERIFY(findByTypePrefix(spawnBlock, "RichContent_QMLTYPE") == nullptr);
 	QVERIFY(findByTypePrefix(peerBlock, "RichContent_QMLTYPE") == nullptr);
 
@@ -8093,6 +8161,529 @@ void TestMainWindow::updateDialogSidebarBadgeSettingsAndConfigUpdateSectionWorkW
 	QTRY_VERIFY(f.workspace->isUpdateApplying());
 	QVERIFY(window->close());
 	QVERIFY2(warningSpy.isEmpty(), "Updater UI (Sidebar/Settings/UpdateDialog/ConfigDialog) emitted QML warnings");
+}
+
+void TestMainWindow::updateDialogLoadMorePreservesScrollAndPrereleaseDefaultsSelectionAndPills()
+{
+	MainFixture f;
+	f.workspace->setQuitOnUpdateApplying(false);
+
+	const auto makeRelease = [](const QString& tag, bool prerelease, bool isCurrent, const QString& publishedAt, const QString& body) {
+		return QJsonObject{{u"tag"_s, tag},
+		                   {u"name"_s, u"ref "_s + tag},
+		                   {u"body"_s, body},
+		                   {u"published_at"_s, publishedAt},
+		                   {u"html_url"_s, u"https://github.com/GDNDZZK/ref/releases/tag/"_s + tag},
+		                   {u"prerelease"_s, prerelease},
+		                   {u"is_current"_s, isCurrent},
+		                   {u"has_matching_asset"_s, true}};
+	};
+	const auto makeStatus = [](const QString& currentVersion, const QString& latestTag) {
+		return QJsonObject{{u"current_version"_s, currentVersion},
+		                   {u"is_release_build"_s, true},
+		                   {u"release_target"_s, u"x86_64-unknown-linux-gnu"_s},
+		                   {u"latest_version"_s, latestTag.startsWith(u'v') ? latestTag.sliced(1) : latestTag},
+		                   {u"latest_tag"_s, latestTag},
+		                   {u"latest_url"_s, u"https://github.com/GDNDZZK/ref/releases/tag/"_s + latestTag},
+		                   {u"latest_prerelease"_s, false},
+		                   {u"has_update"_s, false},
+		                   {u"can_apply_update"_s, true},
+		                   {u"phase"_s, u"idle"_s},
+		                   {u"downloaded_bytes"_s, 0}};
+	};
+
+	const QString recentIso = QDateTime::currentDateTimeUtc().addSecs(-120).toString(Qt::ISODate);
+	QJsonArray prePage1;
+	prePage1.append(makeRelease(u"v0.2.7-rc.8"_s, true, false, recentIso, u"Newest rc release"_s));
+	prePage1.append(makeRelease(u"v0.2.7-rc.7"_s, true, true, u"2026-12-12T10:15:30Z"_s, u"Current rc release"_s));
+	prePage1.append(makeRelease(u"v0.2.6"_s, false, false, u"2026-12-01T08:00:00Z"_s, u"Stable 0.2.6"_s));
+	for(int i = 5; i >= 0; --i)
+	{
+		prePage1.append(makeRelease(u"v0.2.%1"_s.arg(i), false, false, u"2026-11-%1T08:00:00Z"_s.arg(10 + i, 2, 10, u'0'), u"Older release"_s));
+	}
+	for(int i = 9; i >= 7; --i)
+	{
+		prePage1.append(makeRelease(u"v0.1.%1"_s.arg(i), false, false, u"2026-10-%1T08:00:00Z"_s.arg(10 + i, 2, 10, u'0'), u"Older 0.1 release"_s));
+	}
+	QJsonArray prePage2;
+	prePage2.append(makeRelease(u"v0.1.6"_s, false, false, u"2026-10-06T08:00:00Z"_s, u"Page 2 item A"_s));
+	prePage2.append(makeRelease(u"v0.1.5"_s, false, false, u"2026-10-05T08:00:00Z"_s, u"Page 2 item B"_s));
+	prePage2.append(makeRelease(u"v0.1.4"_s, false, false, u"2026-10-04T08:00:00Z"_s, u"Page 2 item C"_s));
+	QJsonArray stablePage1;
+	stablePage1.append(makeRelease(u"v0.2.6"_s, false, false, u"2026-12-01T08:00:00Z"_s, u"Stable 0.2.6"_s));
+	stablePage1.append(makeRelease(u"v0.2.5"_s, false, false, u"2026-11-15"_s, u"Date-only stable"_s));
+	stablePage1.append(makeRelease(u"v0.2.4"_s, false, false, u"2026-11-01T08:00:00Z"_s, u"Stable 0.2.4"_s));
+
+	f.stub.setReleasesPageForFilter(true, 1, QJsonObject{{u"releases"_s, prePage1}, {u"page"_s, 1}, {u"next_page"_s, 2}, {u"has_more"_s, true}});
+	f.stub.setReleasesPageForFilter(true, 2, QJsonObject{{u"releases"_s, prePage2}, {u"page"_s, 2}, {u"has_more"_s, false}});
+	f.stub.setReleasesPageForFilter(false, 1, QJsonObject{{u"releases"_s, stablePage1}, {u"page"_s, 1}, {u"has_more"_s, false}});
+	const QJsonObject prereleaseStatus = makeStatus(u"0.2.7-rc.7"_s, u"v0.2.6"_s);
+	f.stub.setUpdateStatus(prereleaseStatus);
+	f.stub.pushUpdateStatus(prereleaseStatus);
+	QTRY_COMPARE(f.workspace->updateStatus().value(u"currentVersion"_s).toString(), u"0.2.7-rc.7"_s);
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	refgui::mermaid::MermaidService mermaidService;
+	refgui::math::MathService mathService;
+	engine.addImageProvider(u"mermaid"_s, new refgui::mermaid::MermaidImageProvider(&mermaidService));
+	engine.rootContext()->setContextProperty(u"Mermaid"_s, &mermaidService);
+	engine.addImageProvider(u"math"_s, new refgui::math::MathImageProvider(&mathService));
+	engine.rootContext()->setContextProperty(u"MathRenderer"_s, &mathService);
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window != nullptr);
+	window->resize(1100, 720);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	const auto findByName = [](QQuickItem* root, const QString& name) {
+		return findItem(root, [&name](QQuickItem* item) { return item->objectName() == name; });
+	};
+	const auto clickCenter = [&](QQuickItem* item) {
+		const QPoint pt = item->mapToScene(QPointF(item->width() / 2.0, item->height() / 2.0)).toPoint();
+		QTest::mouseMove(window, pt);
+		QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, pt);
+	};
+	const auto waitUpdateDialog = [&](QQuickItem*& dlg) {
+		dlg = nullptr;
+		QTRY_VERIFY([&] {
+			dlg = findByName(window->contentItem(), u"updateDialog"_s);
+			QQuickItem* panel = dlg ? findByName(dlg, u"updateDialogPanel"_s) : nullptr;
+			return dlg != nullptr && panel != nullptr
+			       && panel->property("shown").toBool()
+			       && qFuzzyCompare(panel->scale(), 1.0)
+			       && qFuzzyCompare(panel->property("dropOffset").toReal() + 1.0, 1.0);
+		}());
+	};
+
+	// 1) Opening UpdateDialog on a prerelease build defaults switch ON and selects isCurrent over latestTag.
+	f.workspace->openDialog(u"update"_s);
+	QQuickItem* updateDialog = nullptr;
+	waitUpdateDialog(updateDialog);
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+	QTRY_VERIFY(f.workspace->releasesIncludePrerelease());
+	QTRY_COMPARE(f.workspace->releases().size(), prePage1.size());
+	auto* prereleaseSwitch = findByName(updateDialog, u"updatePrereleaseSwitch"_s);
+	auto* catalogList = findByName(updateDialog, u"updateCatalogList"_s);
+	auto* loadMoreBtn = findByName(updateDialog, u"updateLoadMoreButton"_s);
+	auto* checkBtn = findByName(updateDialog, u"updateCheckButton"_s);
+	auto* detailDateText = findByName(updateDialog, u"updateSelectedDateText"_s);
+	QVERIFY(prereleaseSwitch && catalogList && loadMoreBtn && checkBtn && detailDateText);
+	QVERIFY(prereleaseSwitch->property("checked").toBool());
+	QTRY_COMPARE(updateDialog->property("selectedTag").toString(), u"v0.2.7-rc.7"_s);
+	const QString dateFormat = QCoreApplication::translate("Format", "MMM d, yyyy");
+	const QDateTime rc7Local = QDateTime::fromString(u"2026-12-12T10:15:30Z"_s, Qt::ISODate).toLocalTime();
+	const QString expectedRc7Date = QLocale().toString(rc7Local.date(), dateFormat) + u' ' + rc7Local.time().toString(u"HH:mm:ss"_s);
+	QTRY_COMPARE(detailDateText->property("text").toString(), expectedRc7Date);
+
+	// Verify Latest on index 0 (prerelease) and Stable pill on non-prerelease item.
+	QQuickItem* itemRc8 = nullptr;
+	QQuickItem* itemStable26 = nullptr;
+	QTRY_VERIFY([&] {
+		itemRc8 = findByName(catalogList, u"releaseCatalogItem_v0.2.7-rc.8"_s);
+		itemStable26 = findByName(catalogList, u"releaseCatalogItem_v0.2.6"_s);
+		return itemRc8 != nullptr && itemStable26 != nullptr && itemRc8->isVisible() && itemStable26->isVisible();
+	}());
+	auto* rc8LatestPill = findByName(itemRc8, u"releaseCatalogPillLatest"_s);
+	auto* rc8PrePill = findByName(itemRc8, u"releaseCatalogPillPrerelease"_s);
+	auto* rc8StablePill = findByName(itemRc8, u"releaseCatalogPillStable"_s);
+	auto* rc8DateText = findByName(itemRc8, u"releaseCatalogDateText"_s);
+	QVERIFY(rc8LatestPill && rc8PrePill && rc8StablePill && rc8DateText);
+	QVERIFY(rc8LatestPill->isVisible());
+	QVERIFY(rc8PrePill->isVisible());
+	QVERIFY(!rc8StablePill->isVisible());
+	QVERIFY(rc8DateText->property("text").toString().contains(u"ago"_s));
+	auto* stable26LatestPill = findByName(itemStable26, u"releaseCatalogPillLatest"_s);
+	auto* stable26PrePill = findByName(itemStable26, u"releaseCatalogPillPrerelease"_s);
+	auto* stable26StablePill = findByName(itemStable26, u"releaseCatalogPillStable"_s);
+	QVERIFY(stable26LatestPill && stable26PrePill && stable26StablePill);
+	QVERIFY(!stable26LatestPill->isVisible());
+	QVERIFY(!stable26PrePill->isVisible());
+	QVERIFY(stable26StablePill->isVisible());
+
+	// 2) Scroll catalog down, click Load more, and assert contentY and selection are preserved.
+	QTRY_VERIFY(catalogList->property("contentHeight").toReal() > catalogList->height() + 40.0);
+	const qreal maxScroll = catalogList->property("contentHeight").toReal() - catalogList->height();
+	const qreal targetScroll = std::min<qreal>(140.0, maxScroll);
+	QVERIFY(targetScroll > 20.0);
+	catalogList->setProperty("contentY", targetScroll);
+	QTRY_VERIFY(qAbs(catalogList->property("contentY").toReal() - targetScroll) < 1.0);
+	QTRY_VERIFY(loadMoreBtn->isVisible() && loadMoreBtn->isEnabled());
+	clickCenter(loadMoreBtn);
+	QTRY_COMPARE(f.workspace->releases().size(), prePage1.size() + prePage2.size());
+	QVERIFY2(qAbs(catalogList->property("contentY").toReal() - targetScroll) < 2.0,
+	         qPrintable(u"Load more reset catalog contentY from %1 to %2"_s
+	                        .arg(targetScroll)
+	                        .arg(catalogList->property("contentY").toReal())));
+	QCOMPARE(updateDialog->property("selectedTag").toString(), u"v0.2.7-rc.7"_s);
+
+	// 3) Manual Check for updates respects current prerelease switch.
+	f.stub.clearUpdateRequests();
+	clickCenter(checkBtn);
+	QTRY_VERIFY([&] {
+		for(const QJsonObject& req : f.stub.updateRequests())
+		{
+			if(req.value(u"op"_s).toString() == u"check_update"_s)
+			{
+				return req.value(u"include_prerelease"_s).toBool();
+			}
+		}
+		return false;
+	}());
+	QTRY_VERIFY(!f.workspace->updateBusy());
+
+	// 4) Toggling prerelease OFF re-applies default selection to newest stable (list[0]) and shows Stable + Latest pills.
+	clickCenter(prereleaseSwitch);
+	QTRY_VERIFY(!f.workspace->releasesIncludePrerelease());
+	QTRY_COMPARE(f.workspace->releases().size(), stablePage1.size());
+	QTRY_COMPARE(updateDialog->property("selectedTag").toString(), u"v0.2.6"_s);
+	auto* detailStablePill = findByName(updateDialog, u"updateSelectedStablePill"_s);
+	QVERIFY(detailStablePill != nullptr && detailStablePill->isVisible());
+	QQuickItem* stableTopItem = nullptr;
+	QQuickItem* stableDateOnlyItem = nullptr;
+	QTRY_VERIFY([&] {
+		stableTopItem = findByName(catalogList, u"releaseCatalogItem_v0.2.6"_s);
+		stableDateOnlyItem = findByName(catalogList, u"releaseCatalogItem_v0.2.5"_s);
+		return stableTopItem != nullptr && stableDateOnlyItem != nullptr && stableTopItem->isVisible() && stableDateOnlyItem->isVisible();
+	}());
+	QVERIFY(findByName(stableTopItem, u"releaseCatalogPillLatest"_s)->isVisible());
+	QVERIFY(findByName(stableTopItem, u"releaseCatalogPillStable"_s)->isVisible());
+	clickCenter(stableDateOnlyItem);
+	QTRY_COMPARE(updateDialog->property("selectedTag").toString(), u"v0.2.5"_s);
+	QTRY_COMPARE(detailDateText->property("text").toString(), QLocale().toString(QDate(2026, 11, 15), dateFormat));
+
+	// 5) Reopening UpdateDialog re-derives prerelease default from currentVersion (no userToggled persistence).
+	f.workspace->closeDialog();
+	QTRY_COMPARE(findByName(window->contentItem(), u"updateDialog"_s), nullptr);
+	f.workspace->openDialog(u"update"_s);
+	waitUpdateDialog(updateDialog);
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+	QTRY_VERIFY(f.workspace->releasesIncludePrerelease());
+	QTRY_COMPARE(updateDialog->property("selectedTag").toString(), u"v0.2.7-rc.7"_s);
+
+	// 6) Stable (0.2.7) and dev (0.2.7-dev) builds default prerelease switch OFF.
+	f.workspace->closeDialog();
+	QTRY_COMPARE(findByName(window->contentItem(), u"updateDialog"_s), nullptr);
+	const QJsonObject stableStatus = makeStatus(u"0.2.7"_s, u"v0.2.6"_s);
+	f.stub.setUpdateStatus(stableStatus);
+	f.stub.pushUpdateStatus(stableStatus);
+	QTRY_COMPARE(f.workspace->updateStatus().value(u"currentVersion"_s).toString(), u"0.2.7"_s);
+	f.workspace->openDialog(u"update"_s);
+	waitUpdateDialog(updateDialog);
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+	QTRY_VERIFY(!f.workspace->releasesIncludePrerelease());
+	QTRY_COMPARE(updateDialog->property("selectedTag").toString(), u"v0.2.6"_s);
+
+	f.workspace->closeDialog();
+	QTRY_COMPARE(findByName(window->contentItem(), u"updateDialog"_s), nullptr);
+	const QJsonObject devStatus = makeStatus(u"0.2.7-dev"_s, u"v0.2.6"_s);
+	f.stub.setUpdateStatus(devStatus);
+	f.stub.pushUpdateStatus(devStatus);
+	QTRY_COMPARE(f.workspace->updateStatus().value(u"currentVersion"_s).toString(), u"0.2.7-dev"_s);
+	f.workspace->openDialog(u"update"_s);
+	waitUpdateDialog(updateDialog);
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+	QTRY_VERIFY(!f.workspace->releasesIncludePrerelease());
+	QVERIFY2(warningSpy.isEmpty(), "UpdateDialog scroll/prerelease/selection/pills test emitted QML warnings");
+}
+
+void TestMainWindow::sessionRowCloseButtonOnRow2KeepsRow1PinAndStatusStationary()
+{
+	MainFixture f;
+	const QJsonArray doneTodos{QJsonObject{{u"content"_s, u"First"_s}, {u"status"_s, u"completed"_s}},
+	                           QJsonObject{{u"content"_s, u"Second"_s}, {u"status"_s, u"completed"_s}}};
+	QJsonObject sesA = sessionInfoJson(u"ses_a"_s, {.name = u"worker-alpha-long-peer-name"_s, .title = u"Pinned task"_s, .createdAt = 1, .pinnedAt = 1000});
+	sesA.insert(u"todos"_s, doneTodos);
+	QJsonObject sesB = sessionInfoJson(u"ses_b"_s, {.name = u"worker-beta"_s, .title = u"Unpinned task"_s, .createdAt = 2});
+	sesB.insert(u"todos"_s, doneTodos);
+	f.stub.setSession(u"ses_a"_s, sesA);
+	f.stub.setSession(u"ses_b"_s, sesB);
+	f.stub.broadcastSessions();
+	QTRY_COMPARE(f.workspace->sessions()->rowCount(), 2);
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window != nullptr);
+	window->resize(1100, 720);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	auto* runningList = findItem(window->contentItem(), [](QQuickItem* item) { return item->objectName() == u"runningList"_s; });
+	QVERIFY(runningList != nullptr);
+	const auto findRow = [&](const QString& sessionId) -> QQuickItem* {
+		return findItem(runningList, [&sessionId](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("SessionRow_QMLTYPE")
+			       && item->property("sessionId").toString() == sessionId;
+		});
+	};
+	const auto findByName = [](QQuickItem* root, const QString& name) {
+		return findItem(root, [&name](QQuickItem* item) { return item->objectName() == name; });
+	};
+	QQuickItem* rowA = nullptr;
+	QQuickItem* rowB = nullptr;
+	QTRY_VERIFY([&] {
+		rowA = findRow(u"ses_a"_s);
+		rowB = findRow(u"ses_b"_s);
+		return rowA != nullptr && rowB != nullptr;
+	}());
+
+	QTest::mouseMove(window, QPoint(window->width() - 20, window->height() - 20));
+	QTRY_VERIFY(!rowA->property("hovered").toBool());
+	QQuickItem* pinA = findByName(rowA, u"sessionRowPinButton"_s);
+	QQuickItem* closeA = findByName(rowA, u"sessionRowCloseButton"_s);
+	QQuickItem* statusA = findByName(rowA, u"sessionRowStatus"_s);
+	QQuickItem* subtitleA = findByName(rowA, u"sessionRowSubtitle"_s);
+	QVERIFY(pinA && closeA && statusA && subtitleA);
+	QTRY_VERIFY(pinA->isVisible() && qFuzzyCompare(pinA->opacity(), 1.0));
+	QCOMPARE(statusA->opacity(), 1.0);
+	QVERIFY(qFuzzyCompare(closeA->opacity(), 0.0));
+	const qreal pinAXBefore = pinA->mapToScene(QPointF(0, 0)).x();
+	const qreal pinAYBefore = pinA->mapToScene(QPointF(0, 0)).y();
+	const qreal statusAXBefore = statusA->mapToScene(QPointF(0, 0)).x();
+
+	const QPoint rowACenter = rowA->mapToScene(QPointF(rowA->width() / 2.0, rowA->height() / 2.0)).toPoint();
+	QTest::mouseMove(window, rowACenter);
+	QTRY_VERIFY(rowA->property("hovered").toBool());
+	QTRY_VERIFY(closeA->isVisible() && closeA->opacity() > 0.9);
+	QVERIFY(closeA->mapToScene(QPointF(0, 0)).y() > pinAYBefore + 10.0);
+	QVERIFY(qAbs(pinA->mapToScene(QPointF(0, 0)).x() - pinAXBefore) < 0.5);
+	QCOMPARE(statusA->opacity(), 1.0);
+	QVERIFY(qAbs(statusA->mapToScene(QPointF(0, 0)).x() - statusAXBefore) < 0.5);
+	QVERIFY(subtitleA->mapToScene(QPointF(subtitleA->width(), 0)).x() <= closeA->mapToScene(QPointF(0, 0)).x());
+
+	// Unpinned row also keeps status visible on hover and shows close button on row 2 below pin button.
+	QQuickItem* pinB = findByName(rowB, u"sessionRowPinButton"_s);
+	QQuickItem* closeB = findByName(rowB, u"sessionRowCloseButton"_s);
+	QQuickItem* statusB = findByName(rowB, u"sessionRowStatus"_s);
+	QVERIFY(pinB && closeB && statusB);
+	const QPoint rowBCenter = rowB->mapToScene(QPointF(rowB->width() / 2.0, rowB->height() / 2.0)).toPoint();
+	QTest::mouseMove(window, rowBCenter);
+	QTRY_VERIFY(rowB->property("hovered").toBool());
+	QTRY_VERIFY(pinB->isVisible() && pinB->opacity() > 0.9);
+	QTRY_VERIFY(closeB->isVisible() && closeB->opacity() > 0.9);
+	QCOMPARE(statusB->opacity(), 1.0);
+	QVERIFY(closeB->mapToScene(QPointF(0, 0)).y() > pinB->mapToScene(QPointF(0, 0)).y() + 10.0);
+	QVERIFY2(warningSpy.isEmpty(), "SessionRow row-2 close button test emitted QML warnings");
+}
+
+void TestMainWindow::loadOlderKeepsTopMessageAnchoredAndDelegatesNonOverlapping()
+{
+	MainFixture f;
+	f.workspace->settings()->setMessageWindowSize(10);
+
+	constexpr int Total = 40;
+	constexpr int InitialStartSeq = 20;
+	QJsonArray allMessages;
+	for(int i = 0; i < Total; ++i)
+	{
+		const bool isUser = (i % 2 == 0);
+		QJsonObject msg{{u"id"_s, u"m_%1"_s.arg(i)},
+		                {u"role"_s, isUser ? u"user"_s : u"assistant"_s},
+		                {u"time"_s, 10 + i * 2},
+		                {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s},
+		                                                    {u"text"_s, u"Message %1 line 1\nLine 2\nLine 3\nLine 4"_s.arg(i)},
+		                                                    {u"time"_s, 10 + i * 2}}}}};
+		if(!isUser)
+		{
+			msg.insert(u"time_end"_s, 11 + i * 2);
+		}
+		allMessages.append(msg);
+	}
+	f.stub.setPagedMessages(u"ses_b"_s, allMessages, InitialStartSeq, QJsonArray{});
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window != nullptr);
+	window->resize(1000, 640);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_b"_s);
+	QQuickItem* chatView = nullptr;
+	QTRY_VERIFY([&] {
+		chatView = findByTypePrefix(window->contentItem(), "ChatView");
+		return chatView != nullptr && chatView->property("sessionId").toString() == u"ses_b"_s
+		       && chatView->property("count").toInt() == (Total - InitialStartSeq) * 2
+		       && chatView->property("atYEnd").toBool()
+		       && chatView->property("maxContentY").toReal() > chatView->property("minContentY").toReal() + 600.0;
+	}());
+	QCOMPARE(f.workspace->current()->loadedStart(), InitialStartSeq);
+	QCOMPARE(f.workspace->current()->loadedEnd(), Total);
+	QVERIFY(f.workspace->current()->hasMoreBefore());
+	QVERIFY(!f.workspace->current()->hasNewer());
+
+	const auto scrollToTop = [&] {
+		chatView->setProperty("following", false);
+		QVERIFY(QMetaObject::invokeMethod(chatView, "stopScrollMotion"));
+		QVERIFY(QMetaObject::invokeMethod(chatView, "positionViewAtBeginning"));
+		QVERIFY(QMetaObject::invokeMethod(chatView, "forceLayout"));
+		QCoreApplication::processEvents();
+		for(int attempt = 0; attempt < 4; ++attempt)
+		{
+			const qreal minY = chatView->property("minContentY").toReal();
+			QVERIFY(QMetaObject::invokeMethod(chatView, "scrollTo", Q_ARG(QVariant, minY), Q_ARG(QVariant, false)));
+			QCoreApplication::processEvents();
+			if(std::abs(chatView->property("contentY").toReal() - chatView->property("minContentY").toReal()) <= 1.0)
+			{
+				break;
+			}
+		}
+		QTRY_VERIFY(std::abs(chatView->property("contentY").toReal() - chatView->property("minContentY").toReal()) <= 1.0);
+	};
+	const auto assertDelegatesNonOverlapping = [&] {
+		auto* contentItem = chatView->property("contentItem").value<QQuickItem*>();
+		QVERIFY(contentItem != nullptr);
+		auto* headerItem = chatView->property("headerItem").value<QQuickItem*>();
+		auto* footerItem = chatView->property("footerItem").value<QQuickItem*>();
+		const qreal contentY = chatView->property("contentY").toReal();
+		const qreal viewBottom = contentY + chatView->height();
+		QList<QQuickItem*> delegates;
+		int visibleInViewport = 0;
+		for(QQuickItem* child : contentItem->childItems())
+		{
+			if(child == nullptr || child == headerItem || child == footerItem || !child->isVisible() || child->height() <= 0.0)
+			{
+				continue;
+			}
+			delegates.append(child);
+			if(child->y() + child->height() > contentY && child->y() < viewBottom)
+			{
+				++visibleInViewport;
+			}
+		}
+		QVERIFY2(visibleInViewport >= 2, qPrintable(u"visibleInViewport=%1"_s.arg(visibleInViewport)));
+		std::ranges::sort(delegates, [](const QQuickItem* a, const QQuickItem* b) {
+			return a->y() != b->y() ? a->y() < b->y() : a->height() < b->height();
+		});
+		for(qsizetype i = 1; i < delegates.size(); ++i)
+		{
+			const QQuickItem* prev = delegates.at(i - 1);
+			const QQuickItem* curr = delegates.at(i);
+			QVERIFY2(prev->y() + prev->height() <= curr->y() + 0.5,
+			         qPrintable(u"Overlapping delegates at %1: prev=[%2, %3) curr=[%4, %5)"_s
+			                        .arg(i)
+			                        .arg(prev->y())
+			                        .arg(prev->y() + prev->height())
+			                        .arg(curr->y())
+			                        .arg(curr->y() + curr->height())));
+		}
+	};
+
+	// 1) At top of [20, 40) (viewing seq 20), loadOlder prepends [10, 20) and evicts tail [30, 40).
+	scrollToTop();
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+	QQuickItem* seq20Before = nullptr;
+	QTRY_VERIFY([&] {
+		QMetaObject::invokeMethod(chatView, "itemAtIndex", Q_RETURN_ARG(QQuickItem*, seq20Before), Q_ARG(int, 0));
+		return seq20Before != nullptr;
+	}());
+	const qreal seq20ScreenYBefore = seq20Before->y() - chatView->property("contentY").toReal();
+
+	f.workspace->current()->loadOlder();
+	QTRY_COMPARE(f.workspace->current()->loadedStart(), 10);
+	QTRY_COMPARE(f.workspace->current()->loadedEnd(), 30);
+	QVERIFY(f.workspace->current()->hasMoreBefore());
+	QVERIFY(f.workspace->current()->hasNewer());
+	QTRY_VERIFY(!f.workspace->current()->isLoadingOlder());
+	QTRY_VERIFY(!chatView->property("trimmingWindow").toBool());
+	QTRY_VERIFY(!chatView->property("settlingPrepend").toBool());
+	QVERIFY(!chatView->property("following").toBool());
+
+	const qreal contentYAfterFirst = chatView->property("contentY").toReal();
+	const qreal originYAfterFirst = chatView->property("originY").toReal();
+	QVERIFY2(contentYAfterFirst > originYAfterFirst + 50.0,
+	         qPrintable(u"Expected viewport anchored on seq 20: contentY=%1 originY=%2"_s.arg(contentYAfterFirst).arg(originYAfterFirst)));
+	const int seq20RowAfter = f.workspace->current()->firstRowForSeq(20);
+	QVERIFY(seq20RowAfter > 0);
+	QQuickItem* seq20After = nullptr;
+	QMetaObject::invokeMethod(chatView, "itemAtIndex", Q_RETURN_ARG(QQuickItem*, seq20After), Q_ARG(int, seq20RowAfter));
+	QVERIFY(seq20After != nullptr);
+	const qreal seq20ScreenYAfter = seq20After->y() - contentYAfterFirst;
+	QVERIFY2(std::abs(seq20ScreenYAfter - seq20ScreenYBefore) <= 2.0,
+	         qPrintable(u"seq 20 shifted on screen: before=%1 after=%2"_s.arg(seq20ScreenYBefore).arg(seq20ScreenYAfter)));
+	assertDelegatesNonOverlapping();
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+
+	// 2) Scroll to top of [10, 30) (viewing seq 10), loadOlder prepends [0, 10) and evicts tail [20, 30).
+	scrollToTop();
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+	f.workspace->current()->loadOlder();
+	QTRY_COMPARE(f.workspace->current()->loadedStart(), 0);
+	QTRY_COMPARE(f.workspace->current()->loadedEnd(), 20);
+	QVERIFY(!f.workspace->current()->hasMoreBefore());
+	QVERIFY(f.workspace->current()->hasNewer());
+	QTRY_VERIFY(!f.workspace->current()->isLoadingOlder());
+	QTRY_VERIFY(!chatView->property("trimmingWindow").toBool());
+	QTRY_VERIFY(!chatView->property("settlingPrepend").toBool());
+	QVERIFY(!chatView->property("following").toBool());
+
+	const qreal contentYAfterSecond = chatView->property("contentY").toReal();
+	const qreal originYAfterSecond = chatView->property("originY").toReal();
+	QVERIFY2(contentYAfterSecond > originYAfterSecond + 50.0,
+	         qPrintable(u"Expected viewport anchored on seq 10: contentY=%1 originY=%2"_s.arg(contentYAfterSecond).arg(originYAfterSecond)));
+	const int seq10RowAfter = f.workspace->current()->firstRowForSeq(10);
+	QVERIFY(seq10RowAfter > 0);
+	QQuickItem* seq10After = nullptr;
+	QMetaObject::invokeMethod(chatView, "itemAtIndex", Q_RETURN_ARG(QQuickItem*, seq10After), Q_ARG(int, seq10RowAfter));
+	QVERIFY(seq10After != nullptr);
+	const qreal seq10ScreenYAfter = seq10After->y() - contentYAfterSecond;
+	QVERIFY2(seq10ScreenYAfter >= -1.0 && seq10ScreenYAfter < chatView->height() / 2.0,
+	         qPrintable(u"seq 10 scrolled out of upper viewport: screenY=%1 viewHeight=%2"_s.arg(seq10ScreenYAfter).arg(chatView->height())));
+	assertDelegatesNonOverlapping();
+	QVERIFY2(warningSpy.isEmpty(), "loadOlder anchoring test emitted QML warnings");
 }
 
 QTEST_MAIN(TestMainWindow)

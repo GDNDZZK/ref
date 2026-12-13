@@ -57,6 +57,7 @@ describe('UpdateDialog', () => {
 
   afterEach(() => {
     document.body.innerHTML = ''
+    vi.restoreAllMocks()
     vi.unstubAllGlobals()
   })
 
@@ -66,9 +67,14 @@ describe('UpdateDialog', () => {
       pages?: ReleaseListPage[]
       prereleasePage?: ReleaseListPage
       highlightCurrent?: boolean
+      locale?: 'en' | 'zh-CN'
+      serverVersion?: string
     } = {},
   ) {
     const connection = useConnectionStore()
+    if (options.serverVersion !== undefined) {
+      connection.hello = { server_version: options.serverVersion, protocol: 1, cwd: '/work' }
+    }
     const status = options.status ?? makeStatus()
     const page1: ReleaseListPage = options.pages?.[0] ?? {
       releases: [
@@ -120,6 +126,13 @@ describe('UpdateDialog', () => {
           prerelease: true,
           is_current: false,
         }),
+        makeRelease({
+          tag: 'v0.2.7',
+          name: 'Release v0.2.7',
+          body: '### Highlights\n- Built-in updater.',
+          published_at: '2026-03-01T12:00:00Z',
+          is_current: false,
+        }),
       ],
       page: 1,
       next_page: null,
@@ -150,55 +163,68 @@ describe('UpdateDialog', () => {
     const wrapper = mount(UpdateDialog, {
       props: { highlightCurrent: options.highlightCurrent ?? false },
       attachTo: document.body,
-      global: { plugins: [pinia, createAppI18n(['en'])] },
+      global: { plugins: [pinia, createAppI18n([options.locale ?? 'en'])] },
     })
     await flushPromises()
     return { wrapper, getUpdateStatus, checkUpdate, listReleases, applyUpdate, ackUpdated }
   }
 
-  it('renders paginated release catalog, switches versions with RichContent, loads more pages, and toggles prereleases', async () => {
+  it('renders paginated release catalog, preserves scroll & selection on load more, and re-selects on prerelease toggle', async () => {
     const { wrapper, listReleases } = await mountDialog()
 
     const items = wrapper.findAll('.release-item')
     expect(items).toHaveLength(2)
     expect(items[0]!.text()).toContain('v0.2.7')
-    expect(items[0]!.text()).toContain('2026-03-01')
     expect(items[0]!.text()).toContain('Latest')
+    expect(items[0]!.text()).toContain('Stable')
     expect(items[1]!.text()).toContain('v0.2.6')
     expect(items[1]!.text()).toContain('Current')
+    expect(items[1]!.text()).toContain('Stable')
+    expect(wrapper.get('.notes-meta').text()).toContain('Stable')
 
-    // First release is selected by default and rendered via RichContent.
+    // Current release is selected by default regardless of highlightCurrent.
     const richBefore = wrapper.getComponent(RichContent)
-    expect(richBefore.props('text')).toContain('Built-in updater.')
-    expect(richBefore.props('keyPrefix')).toBe('release:v0.2.7')
+    expect(richBefore.props('text')).toContain('Initial release notes.')
+    expect(richBefore.props('keyPrefix')).toBe('release:v0.2.6')
 
-    // Switching to the second release updates RichContent and GitHub link.
-    await items[1]!.trigger('click')
+    // Switching to v0.2.7 updates RichContent and GitHub link.
+    await items[0]!.trigger('click')
     const richAfter = wrapper.getComponent(RichContent)
-    expect(richAfter.props('text')).toContain('Initial release notes.')
-    expect(richAfter.props('keyPrefix')).toBe('release:v0.2.6')
+    expect(richAfter.props('text')).toContain('Built-in updater.')
+    expect(richAfter.props('keyPrefix')).toBe('release:v0.2.7')
     expect(wrapper.get('.github-btn').attributes('href')).toBe(
-      'https://github.com/GDNDZZK/ref/releases/tag/v0.2.6',
+      'https://github.com/GDNDZZK/ref/releases/tag/v0.2.7',
     )
 
-    // Clicking Load more appends page 2 cleanly and hides the button when exhausted.
+    // Clicking Load more appends page 2 cleanly while preserving catalog scrollTop and active selection.
+    const catalogEl = wrapper.get('.catalog-list').element as HTMLElement
+    catalogEl.scrollTop = 120
+    const firstBefore = wrapper.findAll('.release-item')[0]!.element
     const loadMoreBtn = wrapper.get('.load-more-btn')
     await loadMoreBtn.trigger('click')
     await flushPromises()
     expect(listReleases).toHaveBeenCalledWith({ page: 2, perPage: 10, includePrerelease: false })
-    expect(wrapper.findAll('.release-item')).toHaveLength(3)
-    expect(wrapper.findAll('.release-item')[2]!.text()).toContain('v0.2.5')
+    const itemsAfterLoadMore = wrapper.findAll('.release-item')
+    expect(itemsAfterLoadMore).toHaveLength(3)
+    expect(itemsAfterLoadMore[0]!.element).toBe(firstBefore)
+    expect(itemsAfterLoadMore[2]!.text()).toContain('v0.2.5')
     expect(wrapper.find('.load-more-btn').exists()).toBe(false)
+    expect(catalogEl.scrollTop).toBe(120)
+    expect(wrapper.getComponent(RichContent).props('keyPrefix')).toBe('release:v0.2.7')
 
-    // Toggling Include prereleases re-fetches page 1 with includePrerelease: true.
+    // Toggling Include prereleases re-fetches page 1 and re-selects newest overall (not sticking to v0.2.7).
     const prereleaseSwitch = wrapper.get('button[role="switch"][aria-label="Include prereleases"]')
     await prereleaseSwitch.trigger('click')
     await flushPromises()
     expect(listReleases).toHaveBeenLastCalledWith({ page: 1, perPage: 10, includePrerelease: true })
     const prereleaseItems = wrapper.findAll('.release-item')
-    expect(prereleaseItems).toHaveLength(1)
+    expect(prereleaseItems).toHaveLength(2)
     expect(prereleaseItems[0]!.text()).toContain('v0.2.8-rc.1')
+    expect(prereleaseItems[0]!.text()).toContain('Latest')
     expect(prereleaseItems[0]!.text()).toContain('Pre-release')
+    expect(prereleaseItems[1]!.text()).not.toContain('Latest')
+    expect(prereleaseItems[1]!.text()).toContain('Stable')
+    expect(wrapper.get('.notes-meta').text()).toContain('Pre-release')
     expect(wrapper.getComponent(RichContent).props('text')).toContain('Pre-release notes.')
 
     wrapper.unmount()
@@ -225,6 +251,17 @@ describe('UpdateDialog', () => {
     await flushPromises()
     expect(checkUpdate).toHaveBeenCalledWith({ force: true, includePrerelease: false })
 
+    wrapper.unmount()
+  })
+
+  it('hides Update now when has_update is false even if can_apply_update is true', async () => {
+    const { wrapper } = await mountDialog({
+      status: makeStatus({
+        has_update: false,
+        can_apply_update: true,
+      }),
+    })
+    expect(wrapper.find('.apply-btn').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -272,6 +309,120 @@ describe('UpdateDialog', () => {
     await nextTick()
     expect(wrapper.get('.alert.error').text()).toContain('Checksum mismatch')
 
+    wrapper.unmount()
+  })
+
+  it('defaults Include prereleases ON for prerelease builds with a single catalog fetch', async () => {
+    const { wrapper, listReleases } = await mountDialog({
+      serverVersion: '0.2.7-rc.7',
+      status: makeStatus({ current_version: '0.2.7-rc.7', has_update: true, latest_tag: 'v0.2.7-rc.8' }),
+      prereleasePage: {
+        releases: [
+          makeRelease({ tag: 'v0.2.7-rc.8', name: 'v0.2.7-rc.8', prerelease: true, is_current: false }),
+          makeRelease({ tag: 'v0.2.7-rc.7', name: 'v0.2.7-rc.7', prerelease: true, is_current: true }),
+          makeRelease({ tag: 'v0.2.6', name: 'v0.2.6', prerelease: false, is_current: false }),
+        ],
+        page: 1,
+        next_page: null,
+        has_more: false,
+        include_prerelease: true,
+      },
+    })
+
+    expect(listReleases).toHaveBeenCalledTimes(1)
+    expect(listReleases).toHaveBeenCalledWith({ page: 1, perPage: 10, includePrerelease: true })
+    const prereleaseSwitch = wrapper.get('button[role="switch"][aria-label="Include prereleases"]')
+    expect(prereleaseSwitch.attributes('aria-checked')).toBe('true')
+    expect(wrapper.getComponent(RichContent).props('keyPrefix')).toBe('release:v0.2.7-rc.7')
+    const items = wrapper.findAll('.release-item')
+    expect(items[0]!.text()).toContain('Latest')
+    expect(items[1]!.text()).toContain('Current')
+    expect(items[2]!.text()).toContain('Stable')
+    wrapper.unmount()
+  })
+
+  it('formats catalog dates with relativeTimeText and detail header timestamps in English locale with 24h time', async () => {
+    const fixedNow = new Date(2026, 5, 15, 20, 30, 30).getTime()
+    const fifteenMinAgo = new Date(2026, 5, 15, 20, 15, 30).toISOString()
+    vi.spyOn(Date, 'now').mockReturnValue(fixedNow)
+
+    const { wrapper } = await mountDialog({
+      locale: 'en',
+      pages: [
+        {
+          releases: [
+            makeRelease({ tag: 'v0.2.7', published_at: fifteenMinAgo, is_current: true }),
+            makeRelease({ tag: 'v0.2.6', published_at: '2026-03-01', is_current: false }),
+          ],
+          page: 1,
+          next_page: null,
+          has_more: false,
+          include_prerelease: false,
+        },
+      ],
+    })
+
+    const dates = wrapper.findAll('.release-date')
+    expect(dates[0]!.text()).toBe('15m ago')
+    expect(dates[0]!.attributes('title')).toBe('Jun 15, 2026 20:15:30')
+    expect(wrapper.get('.meta-date').text()).toBe('Jun 15, 2026 20:15:30')
+
+    await wrapper.findAll('.release-item')[1]!.trigger('click')
+    expect(wrapper.get('.meta-date').text()).toBe('Mar 1, 2026')
+    wrapper.unmount()
+  })
+
+  it('formats detail header timestamps in zh-CN locale with 24h time and date-only fallback', async () => {
+    const fixedNow = new Date(2026, 11, 12, 20, 30, 30).getTime()
+    const fifteenMinAgo = new Date(2026, 11, 12, 20, 15, 30).toISOString()
+    vi.spyOn(Date, 'now').mockReturnValue(fixedNow)
+
+    const { wrapper } = await mountDialog({
+      locale: 'zh-CN',
+      pages: [
+        {
+          releases: [
+            makeRelease({ tag: 'v0.2.7', published_at: fifteenMinAgo, is_current: true }),
+            makeRelease({ tag: 'v0.2.6', published_at: '2026-12-12', is_current: false }),
+          ],
+          page: 1,
+          next_page: null,
+          has_more: false,
+          include_prerelease: false,
+        },
+      ],
+    })
+
+    const dates = wrapper.findAll('.release-date')
+    expect(dates[0]!.text()).toBe('15 分钟前')
+    expect(dates[0]!.attributes('title')).toBe('2026年12月12日 20:15:30')
+    expect(wrapper.get('.meta-date').text()).toBe('2026年12月12日 20:15:30')
+
+    await wrapper.findAll('.release-item')[1]!.trigger('click')
+    expect(wrapper.get('.meta-date').text()).toBe('2026年12月12日')
+    wrapper.unmount()
+  })
+
+  it('clears resetSelectionPending when a reset reload fails so Load more keeps current selection', async () => {
+    const { wrapper, listReleases, checkUpdate } = await mountDialog()
+
+    // User selects v0.2.7 instead of default current release v0.2.6.
+    await wrapper.findAll('.release-item')[0]!.trigger('click')
+    expect(wrapper.getComponent(RichContent).props('keyPrefix')).toBe('release:v0.2.7')
+
+    // Check for updates triggers a reset loadReleases(true) that fails while keeping existing items.
+    listReleases.mockRejectedValueOnce(new Error('GitHub rate limit'))
+    await wrapper.get('.check-btn').trigger('click')
+    await flushPromises()
+    expect(checkUpdate).toHaveBeenCalledWith({ force: true, includePrerelease: false })
+    expect(wrapper.get('.catalog-inline-error').text()).toContain('GitHub rate limit')
+    expect(wrapper.getComponent(RichContent).props('keyPrefix')).toBe('release:v0.2.7')
+
+    // Subsequent Load more succeeds and must preserve v0.2.7 instead of resetting to v0.2.6.
+    await wrapper.get('.load-more-btn').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.release-item')).toHaveLength(3)
+    expect(wrapper.getComponent(RichContent).props('keyPrefix')).toBe('release:v0.2.7')
     wrapper.unmount()
   })
 })

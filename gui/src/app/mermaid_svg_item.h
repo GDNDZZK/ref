@@ -7,6 +7,7 @@
 #include <QImage>
 #include <QMetaObject>
 #include <QPointer>
+#include <QPointF>
 #include <QQuickPaintedItem>
 #include <QSizeF>
 #include <QString>
@@ -27,6 +28,9 @@ class MermaidSvgItem : public QQuickPaintedItem
 	Q_PROPERTY(qreal zoom READ zoom WRITE setZoom NOTIFY zoomChanged FINAL)
 	Q_PROPERTY(qreal panX READ panX WRITE setPanX NOTIFY panXChanged FINAL)
 	Q_PROPERTY(qreal panY READ panY WRITE setPanY NOTIFY panYChanged FINAL)
+	Q_PROPERTY(qreal fitMarginX READ fitMarginX WRITE setFitMarginX NOTIFY fitMarginsChanged FINAL)
+	Q_PROPERTY(qreal fitTopMargin READ fitTopMargin WRITE setFitTopMargin NOTIFY fitMarginsChanged FINAL)
+	Q_PROPERTY(qreal fitBottomMargin READ fitBottomMargin WRITE setFitBottomMargin NOTIFY fitMarginsChanged FINAL)
 	Q_PROPERTY(qreal logicalWidth READ logicalWidth NOTIFY documentChanged FINAL)
 	Q_PROPERTY(qreal logicalHeight READ logicalHeight NOTIFY documentChanged FINAL)
 	Q_PROPERTY(qreal baseWidth READ baseWidth NOTIFY layoutMetricsChanged FINAL)
@@ -53,6 +57,13 @@ public:
 	qreal panY() const;
 	void setPanY(qreal panY);
 
+	qreal fitMarginX() const;
+	void setFitMarginX(qreal margin);
+	qreal fitTopMargin() const;
+	void setFitTopMargin(qreal margin);
+	qreal fitBottomMargin() const;
+	void setFitBottomMargin(qreal margin);
+
 	qreal logicalWidth() const;
 	qreal logicalHeight() const;
 	qreal baseWidth() const;
@@ -68,6 +79,7 @@ signals:
 	void zoomChanged();
 	void panXChanged();
 	void panYChanged();
+	void fitMarginsChanged();
 	void documentChanged();
 	void layoutMetricsChanged();
 	void rasterGenerationChanged();
@@ -85,6 +97,9 @@ private:
 	void disconnectService();
 	void reloadDocument();
 	void updateLayoutMetrics();
+	QSizeF fitSizeFor(const QSizeF& viewportSize) const;
+	QPointF diagramCenterFor(const QSizeF& viewportSize) const;
+	void handleFitMarginChanged();
 	void scheduleTransformOrRerender();
 	qreal currentDevicePixelRatio() const;
 	bool rasterizeSnapshot(const QSizeF& viewportSize, qreal dpr);
@@ -98,6 +113,9 @@ private:
 	qreal m_zoom = 1.0;
 	qreal m_panX = 0.0;
 	qreal m_panY = 0.0;
+	qreal m_fitMarginX = 0.0;
+	qreal m_fitTopMargin = 0.0;
+	qreal m_fitBottomMargin = 0.0;
 	qreal m_baseWidth = 0.0;
 	qreal m_baseHeight = 0.0;
 
@@ -106,6 +124,7 @@ private:
 	qreal m_snapPanX = 0.0;
 	qreal m_snapPanY = 0.0;
 	QSizeF m_snapViewportSize;
+	QPointF m_snapCenter;
 	qreal m_snapDpr = 1.0;
 	bool m_snapshotDirty = false;
 	int m_rasterGeneration = 0;

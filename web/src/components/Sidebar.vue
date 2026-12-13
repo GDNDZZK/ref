@@ -60,6 +60,11 @@ const layout = useLayoutStore()
 const mcp = useMcpStore()
 const notices = useNoticesStore()
 const update = useUpdateStore()
+const updateLabel = computed(() =>
+  update.status?.latest_version
+    ? t('sidebar.updateAvailableVersion', { version: update.status.latest_version })
+    : t('sidebar.updateAvailable'),
+)
 
 const HISTORY_SEARCH_DEBOUNCE_MS = 150
 const query = computed({
@@ -951,30 +956,12 @@ onBeforeUnmount(() => {
         </button>
         <span v-else class="mcp-space" />
         <div class="footer-actions">
-          <CircleButton
-            class="icon-button"
-            :size="32"
-            tone="info"
-            :label="t('sidebar.config')"
-            @click="dialogs.open({ kind: 'config' })"
-          >
-            <AnimatedIcon name="file-text" :size="16" />
-          </CircleButton>
-          <CircleButton
-            class="icon-button"
-            :size="32"
-            tone="warning"
-            :label="t('sidebar.reloadConfig')"
-            @click="reloadConfig"
-          >
-            <AnimatedIcon name="retry" :size="16" />
-          </CircleButton>
-          <span class="update-action">
+          <span v-if="update.hasUpdate" class="update-action">
             <CircleButton
               class="icon-button"
               :size="32"
-              :tone="update.hasUpdate ? 'accent' : 'neutral'"
-              :label="update.hasUpdate ? t('sidebar.updateAvailable') : t('sidebar.updates')"
+              tone="accent"
+              :label="updateLabel"
               @click="dialogs.open({ kind: 'update' })"
             >
               <svg
@@ -992,8 +979,26 @@ onBeforeUnmount(() => {
                 <path d="M8 2.75v7.5M5.25 7.5L8 10.25 10.75 7.5M3.25 12.75h9.5" />
               </svg>
             </CircleButton>
-            <span v-if="update.hasUpdate" class="update-dot" aria-hidden="true" />
+            <span class="update-dot" aria-hidden="true" />
           </span>
+          <CircleButton
+            class="icon-button"
+            :size="32"
+            tone="warning"
+            :label="t('sidebar.reloadConfig')"
+            @click="reloadConfig"
+          >
+            <AnimatedIcon name="retry" :size="16" />
+          </CircleButton>
+          <CircleButton
+            class="icon-button"
+            :size="32"
+            tone="info"
+            :label="t('sidebar.config')"
+            @click="dialogs.open({ kind: 'config' })"
+          >
+            <AnimatedIcon name="file-text" :size="16" />
+          </CircleButton>
           <CircleButton
             class="icon-button"
             :size="32"

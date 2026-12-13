@@ -252,7 +252,15 @@ fn dialog_key(app: &mut App, k: KeyEvent) {
             KeyCode::Home => h.scroll_to_top(),
             KeyCode::Char('g') if k.modifiers.is_empty() => h.scroll_to_top(),
             KeyCode::End | KeyCode::Char('G') => h.scroll_to_bottom(),
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => app.dialog = None,
+            KeyCode::Esc => {
+                let back = h.return_to_releases;
+                if back {
+                    app.reopen_releases_dialog();
+                } else {
+                    app.dialog = None;
+                }
+            }
+            KeyCode::Char('q') | KeyCode::Char('?') => app.dialog = None,
             KeyCode::Char('c') if k.modifiers == CTRL => app.dialog = None,
             _ => app.dirty = false,
         },
@@ -304,6 +312,8 @@ fn dialog_key(app: &mut App, k: KeyEvent) {
             KeyCode::Tab => {
                 if d.kind == Kind::Cd {
                     app.cd_dialog_tab();
+                } else if d.kind == Kind::Releases {
+                    app.toggle_releases_prerelease();
                 } else if d.asking_arg.is_none() {
                     app.cycle_dialog_creator_filter();
                 }
@@ -1400,7 +1410,12 @@ fn mouse(app: &mut App, me: MouseEvent) {
             (Dialog::Help(h), MouseEventKind::ScrollDown) => h.scroll_by(WHEEL_SCROLL_ROWS),
             (Dialog::Help(h), MouseEventKind::Down(MouseButton::Left)) => {
                 if !h.rect.contains(pos) {
-                    app.dialog = None;
+                    let back = h.return_to_releases;
+                    if back {
+                        app.reopen_releases_dialog();
+                    } else {
+                        app.dialog = None;
+                    }
                 } else {
                     app.dirty = false;
                 }

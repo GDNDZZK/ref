@@ -1048,6 +1048,7 @@ private slots:
 	void resolveSessionsInvalidatesOnHistoryChangedAndLiveNameChange();
 	void resolveSessionsDegradesSilentlyOnUnsupportedServer();
 	void updateStatusReleasesPaginationAndParseRichContent();
+	void prepareUpdateDialogPrereleaseDefaultAndCheckUpdateRespectsSwitch();
 	void postUpdateReleaseNotesAutoOpensOnceAcrossMultipleWindows();
 	void updateApplyingSavesViewSnapshotSilentlyAndRestoresOnNextStartup();
 };
@@ -3062,6 +3063,7 @@ void TestWorkspace::updateStatusReleasesPaginationAndParseRichContent()
 	QCOMPARE(f.workspace->updateStatus().value(u"latestVersion"_s).toString(), u"0.25.0"_s);
 	QCOMPARE(f.stub.requests(u"check_update"_s).size(), 1);
 	QVERIFY(f.stub.requests(u"check_update"_s).first().value(u"force"_s).toBool());
+	QVERIFY(!f.stub.requests(u"check_update"_s).first().contains(u"include_prerelease"_s));
 
 	f.workspace->loadReleases(true);
 	QTRY_COMPARE(f.workspace->releases().size(), 1);
@@ -3100,6 +3102,81 @@ void TestWorkspace::updateStatusReleasesPaginationAndParseRichContent()
 	QVERIFY(kinds.contains(u"markdown"_s));
 	QVERIFY(kinds.contains(u"code"_s));
 	QVERIFY(kinds.contains(u"table"_s));
+}
+
+void TestWorkspace::prepareUpdateDialogPrereleaseDefaultAndCheckUpdateRespectsSwitch()
+{
+	const auto makeStatus = [](const QString& version) {
+		return QJsonObject{{u"current_version"_s, version},
+		                   {u"is_release_build"_s, true},
+		                   {u"has_update"_s, false},
+		                   {u"can_apply_update"_s, true},
+		                   {u"phase"_s, u"idle"_s},
+		                   {u"downloaded_bytes"_s, 0}};
+	};
+	Fixture f(refgui::proto::ProtocolVersion, false, {}, [&](StubServer& stub) {
+		stub.setUpdateStatus(makeStatus(u"0.2.7-rc.7"_s));
+	});
+	QTRY_COMPARE(f.workspace->updateStatus().value(u"currentVersion"_s).toString(), u"0.2.7-rc.7"_s);
+
+	// Before UpdateDialog is ever prepared, checkForUpdates on a prerelease build sends include_prerelease: true.
+	QVERIFY(!f.workspace->releasesIncludePrerelease());
+	f.workspace->checkForUpdates(true);
+	QTRY_COMPARE(f.stub.requests(u"check_update"_s).size(), 1);
+	QVERIFY(f.stub.requests(u"check_update"_s).last().contains(u"include_prerelease"_s));
+	QVERIFY(f.stub.requests(u"check_update"_s).last().value(u"include_prerelease"_s).toBool());
+	QTRY_VERIFY(!f.workspace->updateBusy());
+
+	// Prerelease build defaults Include prereleases to ON without userToggled tracking.
+	f.workspace->prepareUpdateDialog();
+	QVERIFY(f.workspace->releasesIncludePrerelease());
+
+	// Dialog Check button uses checkForUpdatesWithPrerelease to forward the explicit toggle value.
+	f.workspace->checkForUpdatesWithPrerelease(true, f.workspace->releasesIncludePrerelease());
+	QTRY_COMPARE(f.stub.requests(u"check_update"_s).size(), 2);
+	QVERIFY(f.stub.requests(u"check_update"_s).last().contains(u"include_prerelease"_s));
+	QVERIFY(f.stub.requests(u"check_update"_s).last().value(u"include_prerelease"_s).toBool());
+	QTRY_VERIFY(!f.workspace->updateBusy());
+
+	f.workspace->setReleasesIncludePrerelease(false);
+	QVERIFY(!f.workspace->releasesIncludePrerelease());
+	f.workspace->checkForUpdatesWithPrerelease(true, f.workspace->releasesIncludePrerelease());
+	QTRY_COMPARE(f.stub.requests(u"check_update"_s).size(), 3);
+	QVERIFY(f.stub.requests(u"check_update"_s).last().contains(u"include_prerelease"_s));
+	QVERIFY(!f.stub.requests(u"check_update"_s).last().value(u"include_prerelease"_s).toBool());
+	QTRY_VERIFY(!f.workspace->updateBusy());
+
+	// Re-preparing the dialog re-derives the default from the running version (no sticky userToggled flag).
+	f.workspace->prepareUpdateDialog();
+	QVERIFY(f.workspace->releasesIncludePrerelease());
+
+	// On a stable build before prepareUpdateDialog(), checkForUpdates omits include_prerelease so the server honors ref.json.
+	const QJsonObject stableStatus = makeStatus(u"0.2.7"_s);
+	f.stub.setUpdateStatus(stableStatus);
+	f.stub.pushUpdateStatus(stableStatus);
+	QTRY_COMPARE(f.workspace->updateStatus().value(u"currentVersion"_s).toString(), u"0.2.7"_s);
+	f.workspace->checkForUpdates(true);
+	QTRY_COMPARE(f.stub.requests(u"check_update"_s).size(), 4);
+	QVERIFY(!f.stub.requests(u"check_update"_s).last().contains(u"include_prerelease"_s));
+	QTRY_VERIFY(!f.workspace->updateBusy());
+
+	// Stable and -dev builds default Include prereleases to OFF.
+	f.workspace->prepareUpdateDialog();
+	QVERIFY(!f.workspace->releasesIncludePrerelease());
+	f.stub.pushUpdateStatus(makeStatus(u"0.2.7-dev"_s));
+	QTRY_COMPARE(f.workspace->updateStatus().value(u"currentVersion"_s).toString(), u"0.2.7-dev"_s);
+	f.workspace->prepareUpdateDialog();
+	QVERIFY(!f.workspace->releasesIncludePrerelease());
+
+	f.stub.pushUpdateStatus(makeStatus(u"0.2.7-dev.1"_s));
+	QTRY_COMPARE(f.workspace->updateStatus().value(u"currentVersion"_s).toString(), u"0.2.7-dev.1"_s);
+	f.workspace->prepareUpdateDialog();
+	QVERIFY(!f.workspace->releasesIncludePrerelease());
+
+	f.stub.pushUpdateStatus(makeStatus(u"0.2.7-beta.1+g12345"_s));
+	QTRY_COMPARE(f.workspace->updateStatus().value(u"currentVersion"_s).toString(), u"0.2.7-beta.1+g12345"_s);
+	f.workspace->prepareUpdateDialog();
+	QVERIFY(f.workspace->releasesIncludePrerelease());
 }
 
 void TestWorkspace::postUpdateReleaseNotesAutoOpensOnceAcrossMultipleWindows()

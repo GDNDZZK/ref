@@ -328,28 +328,23 @@ void TestConversationModel::prependKeepsRowsBelow()
 	QAbstractItemModelTester tester(&model, QAbstractItemModelTester::FailureReportingMode::QtTest);
 	model.setMessage(user(u"u2"_s, u"newer"_s));
 	QSignalSpy inserted(&model, &QAbstractItemModel::rowsInserted);
-	QSignalSpy changed(&model, &QAbstractItemModel::dataChanged);
 	QSignalSpy resets(&model, &QAbstractItemModel::modelReset);
+	QStringList signalOrder;
+	connect(&model, &ConversationModel::aboutToPrependPage, this, [&] { signalOrder.append(u"aboutToPrependPage"_s); });
+	connect(&model, &QAbstractItemModel::modelReset, this, [&] { signalOrder.append(u"modelReset"_s); });
+	connect(&model, &ConversationModel::prependedPage, this, [&] { signalOrder.append(u"prependedPage"_s); });
+	connect(&model, &ConversationModel::windowChanged, this, [&] { signalOrder.append(u"windowChanged"_s); });
 
 	model.prependMessages({user(u"u0"_s, u"oldest"_s), assistant(u"a0"_s, {text(u"old reply"_s)})});
 
 	QCOMPARE(render(model), (QStringList{u"user:oldest"_s, u"markdown:old reply"_s, u"user:newer"_s}));
-	QCOMPARE(inserted.count(), 1);
-	QCOMPARE(inserted.first().at(1).toInt(), 0);
-	QCOMPARE(inserted.first().at(2).toInt(), 3); // each message also brings its meta line
-	QCOMPARE(resets.count(), 0);
+	QCOMPARE(inserted.count(), 0);
+	QCOMPARE(resets.count(), 1);
+	QCOMPARE(signalOrder, (QStringList{u"aboutToPrependPage"_s, u"modelReset"_s, u"prependedPage"_s, u"windowChanged"_s}));
+	QVERIFY(!roleOf(model, 0, ConversationModel::OpensTurnRole).toBool());
 	QVERIFY(roleOf(model, 2, ConversationModel::OpensTurnRole).toBool());
-	QList<QList<QVariant>> opensTurnChanges;
-	for(const auto& call : changed)
-	{
-		const auto roles = call.at(2).value<QList<int>>();
-		if(roles.isEmpty() || roles.contains(ConversationModel::OpensTurnRole))
-		{
-			opensTurnChanges.append(call);
-		}
-	}
-	QCOMPARE(opensTurnChanges.count(), 1); // the former first row now opens a turn
-	QCOMPARE(opensTurnChanges.first().at(0).value<QModelIndex>().row(), 4);
+	QCOMPARE(model.seqForRow(0), 0);
+	QCOMPARE(model.seqForRow(4), 2);
 }
 
 void TestConversationModel::resetReplacesEverything()

@@ -71,6 +71,24 @@ QVariantMap releaseSummaryToMap(const refgui::proto::ReleaseSummary& release)
 	return map;
 }
 
+bool isPrereleaseVersion(const QString& version)
+{
+	const QString trimmed = version.trimmed();
+	const qsizetype plusIdx = trimmed.indexOf(u'+');
+	const QString core = plusIdx >= 0 ? trimmed.left(plusIdx) : trimmed;
+	const qsizetype dashIdx = core.indexOf(u'-');
+	if(dashIdx < 0)
+	{
+		return false;
+	}
+	const QString prerelease = core.sliced(dashIdx + 1).toLower();
+	if(prerelease.isEmpty())
+	{
+		return false;
+	}
+	return prerelease != u"dev"_s && !prerelease.startsWith(u"dev."_s);
+}
+
 QString sanitizeVersionToken(const QString& raw)
 {
 	static const QRegularExpression invalidChars(u"[^A-Za-z0-9._-]+"_s);
@@ -152,6 +170,7 @@ void Workspace::resetUpdateState()
 	m_releasesNextPage = 1;
 	m_releasesHasMore = false;
 	m_releasesLoading = false;
+	m_releasesIncludePrerelease = false;
 	m_releasesError.clear();
 	emit updateStatusChanged();
 	emit updateApplyingChanged();
@@ -180,19 +199,30 @@ QCoro::Task<> Workspace::runFetchUpdateStatus(int generation)
 
 void Workspace::checkForUpdates(bool force)
 {
+	const std::optional<bool> includePrerelease = isPrereleaseVersion(effectiveCurrentVersion()) ? std::optional<bool>(true) : std::nullopt;
+	startCheckForUpdates(force, includePrerelease);
+}
+
+void Workspace::checkForUpdatesWithPrerelease(bool force, bool includePrerelease)
+{
+	startCheckForUpdates(force, std::optional<bool>(includePrerelease));
+}
+
+void Workspace::startCheckForUpdates(bool force, std::optional<bool> includePrerelease)
+{
 	if(!m_connection.isConnected() || updateBusy())
 	{
 		return;
 	}
 	m_updateRequestInFlight = true;
 	emit updateStatusChanged();
-	runCheckUpdate(force, m_updateGeneration);
+	runCheckUpdate(force, includePrerelease, m_updateGeneration);
 }
 
-QCoro::Task<> Workspace::runCheckUpdate(bool force, int generation)
+QCoro::Task<> Workspace::runCheckUpdate(bool force, std::optional<bool> includePrerelease, int generation)
 {
 	const QPointer<Workspace> self(this);
-	const Result<refgui::proto::UpdateStatusInfo> result = co_await m_connection.backend().client().checkUpdate(force, std::nullopt);
+	const Result<refgui::proto::UpdateStatusInfo> result = co_await m_connection.backend().client().checkUpdate(force, includePrerelease);
 	if(!self || generation != self->m_updateGeneration)
 	{
 		co_return;
@@ -208,6 +238,32 @@ QCoro::Task<> Workspace::runCheckUpdate(bool force, int generation)
 		self->toast(refgui::workspace::ToastLevel::Error, result.error().message);
 	}
 	emit self->updateStatusChanged();
+}
+
+QString Workspace::effectiveCurrentVersion() const
+{
+	const QString statusVersion = m_updateStatus.currentVersion.trimmed();
+	if(!statusVersion.isEmpty())
+	{
+		return statusVersion;
+	}
+	const QString serverVersion = backendVersion().trimmed();
+	if(!serverVersion.isEmpty())
+	{
+		return serverVersion;
+	}
+	return QCoreApplication::applicationVersion().trimmed();
+}
+
+void Workspace::prepareUpdateDialog()
+{
+	const bool shouldInclude = isPrereleaseVersion(effectiveCurrentVersion());
+	if(m_releasesIncludePrerelease == shouldInclude)
+	{
+		return;
+	}
+	m_releasesIncludePrerelease = shouldInclude;
+	emit releasesChanged();
 }
 
 void Workspace::loadReleases(bool reset)
@@ -248,8 +304,12 @@ void Workspace::setReleasesIncludePrerelease(bool enabled)
 		return;
 	}
 	m_releasesIncludePrerelease = enabled;
+	if(m_connection.isConnected())
+	{
+		loadReleases(true);
+		return;
+	}
 	emit releasesChanged();
-	loadReleases(true);
 }
 
 QCoro::Task<> Workspace::runLoadReleases(int page, bool includePrerelease, int generation)

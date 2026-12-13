@@ -1,14 +1,17 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import { createAppI18n } from '../i18n/index.ts'
 import { info } from '../model/testMessages.ts'
-import type { Todo } from '../proto/generated'
+import type { Todo, UpdateStatusInfo } from '../proto/generated'
 import { useDialogsStore } from '../stores/dialogs.ts'
 import { useLayoutStore } from '../stores/layout.ts'
 import { useConnectionStore } from '../stores/connection.ts'
 import { useWorkspaceStore } from '../stores/workspace.ts'
+import { useUpdateStore } from '../stores/update.ts'
 import { STORAGE_KEY } from '../settings/model.ts'
 import type { RefApi } from '../net/api.ts'
 import { metrics } from '../theme/generated/theme.ts'
@@ -1480,5 +1483,74 @@ describe('History virtual scrolling and pagination', () => {
     } finally {
       apiSpy.mockRestore()
     }
+  })
+
+  it('shows sidebar footer update button only when an update is available and aligns footer icon order', async () => {
+    const { wrapper } = mountSidebar()
+    const dialogs = useDialogsStore()
+    const update = useUpdateStore()
+    await nextTick()
+
+    const labels = () => wrapper.findAll('.footer-actions button').map((btn) => btn.attributes('aria-label'))
+    expect(wrapper.find('.footer-actions .update-action').exists()).toBe(false)
+    expect(labels()).toEqual(['Reload configuration', 'Configuration (ref.json)', 'Settings'])
+
+    const available: UpdateStatusInfo = {
+      current_version: '0.2.7',
+      is_release_build: true,
+      release_target: 'x86_64-unknown-linux-gnu',
+      latest_version: '0.2.8',
+      latest_tag: 'v0.2.8',
+      latest_url: 'https://github.com/GDNDZZK/ref/releases/tag/v0.2.8',
+      latest_prerelease: false,
+      has_update: true,
+      can_apply_update: true,
+      cannot_apply_reason: null,
+      phase: 'idle',
+      downloaded_bytes: 0,
+      total_bytes: null,
+      error: null,
+      checked_at: 1760000120000,
+      just_updated_from: null,
+    }
+    update.handleUpdateStatus(available)
+    await nextTick()
+    expect(wrapper.find('.footer-actions .update-action .update-dot').exists()).toBe(true)
+    expect(labels()).toEqual([
+      'Update available: 0.2.8',
+      'Reload configuration',
+      'Configuration (ref.json)',
+      'Settings',
+    ])
+
+    await wrapper.get('.footer-actions .update-action button').trigger('click')
+    expect(dialogs.current).toEqual({ kind: 'update' })
+  })
+
+  it('places SidebarRow close button in row 2 and keeps status and pin inside row 1 aside without hiding status on hover', async () => {
+    const { workspace, wrapper } = mountSidebar()
+    workspace.onFrame({
+      kind: 'sessions',
+      sessions: [
+        info({
+          id: 's1',
+          name: 'alpha',
+          pinned_at: 100,
+          todos: [{ content: 'step', status: 'completed' }],
+        }),
+      ],
+    })
+    await nextTick()
+
+    const row = wrapper.get('.running .row')
+    expect(row.find('.aside .status .progress').exists()).toBe(true)
+    expect(row.find('.aside button.pin').exists()).toBe(true)
+    expect(row.find('.aside button.close').exists()).toBe(false)
+    expect(row.get('button.close').element.parentElement).toBe(row.element)
+
+    const source = readFileSync(resolve(process.cwd(), 'src/components/SidebarRow.vue'), 'utf8')
+    expect(source).not.toMatch(/\.row:hover\s+\.status\s*[,{]/)
+    expect(source).not.toMatch(/\.row:focus-within\s+\.status\s*[,{]/)
+    expect(source).toMatch(/\.close\s*\{[^}]*grid-row:\s*2;[^}]*grid-column:\s*3;/s)
   })
 })

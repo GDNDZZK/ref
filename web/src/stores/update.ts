@@ -27,6 +27,19 @@ const BUSY_PHASES: ReadonlySet<UpdatePhase> = new Set([
   'applying',
 ])
 
+export function isPrereleaseVersion(version: string): boolean {
+  const trimmed = version.trim()
+  const dash = trimmed.indexOf('-')
+  if (dash < 0) return false
+  const pre =
+    trimmed
+      .slice(dash + 1)
+      .split('+')[0]
+      ?.toLowerCase() ?? ''
+  if (pre === '') return false
+  return pre !== 'dev' && !pre.startsWith('dev.')
+}
+
 export const useUpdateStore = defineStore('update', () => {
   const connection = useConnectionStore()
   const dialogs = useDialogsStore()
@@ -114,14 +127,32 @@ export const useUpdateStore = defineStore('update', () => {
     }
   }
 
-  async function checkForUpdates(force = true): Promise<UpdateStatusInfo | null> {
+  function currentVersion(): string {
+    return (
+      status.value?.current_version ||
+      connection.hello?.server_version ||
+      connection.serverInfo?.version ||
+      ''
+    )
+  }
+
+  async function checkForUpdates(
+    force = true,
+    includePrereleaseOverride?: boolean,
+  ): Promise<UpdateStatusInfo | null> {
     const api = tryGetApi()
     if (!api) return null
     checking.value = true
+    const effectivePrerelease =
+      includePrereleaseOverride !== undefined
+        ? includePrereleaseOverride
+        : isPrereleaseVersion(currentVersion())
+          ? true
+          : undefined
     try {
       const next = await api.checkUpdate({
         force,
-        includePrerelease: includePrerelease.value,
+        ...(effectivePrerelease !== undefined ? { includePrerelease: effectivePrerelease } : {}),
       })
       return await applyStatus(next)
     } catch (error) {
@@ -175,6 +206,10 @@ export const useUpdateStore = defineStore('update', () => {
 
   async function loadMoreReleases(): Promise<void> {
     await loadReleases(false)
+  }
+
+  function initIncludePrereleaseForCurrentVersion(): void {
+    includePrerelease.value = isPrereleaseVersion(currentVersion())
   }
 
   async function setIncludePrerelease(enabled: boolean): Promise<void> {
@@ -261,6 +296,7 @@ export const useUpdateStore = defineStore('update', () => {
     page.value = 0
     nextPage.value = null
     hasMore.value = false
+    includePrerelease.value = false
     loadingReleases.value = false
     releasesError.value = null
     checking.value = false
@@ -289,6 +325,7 @@ export const useUpdateStore = defineStore('update', () => {
     checkForUpdates,
     loadReleases,
     loadMoreReleases,
+    initIncludePrereleaseForCurrentVersion,
     setIncludePrerelease,
     applyUpdate,
     handleUpdateStatus,
