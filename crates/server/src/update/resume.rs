@@ -587,8 +587,8 @@ mod tests {
         assert_eq!(parsed.pending_update_tool, None);
     }
 
-    #[test]
-    fn suspend_live_sessions_infers_kinds_and_deduplicates_pending_tool() {
+    #[tokio::test]
+    async fn suspend_live_sessions_infers_kinds_and_deduplicates_pending_tool() {
         let dir = temp_dir("suspend-kinds");
         let state_dir = dir.join("state");
         std::fs::create_dir_all(&state_dir).unwrap();
@@ -676,7 +676,7 @@ mod tests {
         // The session owning `pending_update_tool` is forced to `ResumeKind::None`.
         assert_eq!(kind_of("ses_updater"), ResumeKind::None);
 
-        drop(hub);
+        hub.shutdown_all().await;
         let _ = std::fs::remove_dir_all(dir);
     }
 
