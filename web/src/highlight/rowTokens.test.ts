@@ -103,4 +103,5 @@ describe('rowTokens', () => {
 
     const overByOneGaps: SourceRow[] = Array.from({ length: MAX_CHARS + 1 }, () => 'gap')
     expect(await highlightSourceRows(overByOneGaps, 'src/main.rs')).toBeUndefined()
+  })
 })
