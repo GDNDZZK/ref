@@ -120,6 +120,18 @@ textarea:focus-visible {
   margin-bottom: 0;
 }
 
+.prose-segment {
+  display: contents;
+}
+
+.prose > .prose-segment:first-child > :first-child {
+  margin-top: 0;
+}
+
+.prose > .prose-segment:last-child > :last-child {
+  margin-bottom: 0;
+}
+
 .prose p,
 .prose ul,
 .prose ol,

@@ -5,7 +5,7 @@ import { computed, ref, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useNow } from '../composables/useNow.ts'
 import { useTheme } from '../composables/useTheme.ts'
-import { renderMarkdown } from '../markdown/markdown.ts'
+import { useIncrementalMarkdown } from '../markdown/useIncrementalMarkdown.ts'
 import type { ChatSession } from '../model/chatSession.ts'
 import { secondsUntil } from '../model/format.ts'
 import { collapseWhitespace } from '../model/oneLine.ts'
@@ -61,8 +61,16 @@ watch(active, (isActive) => {
   if (isActive) userCollapsed.value = false
 })
 
-const reasoningHtml = computed(() => renderMarkdown(stream.value?.reasoning ?? '', isDark.value))
-const summaryHtml = computed(() => renderMarkdown(stream.value?.text ?? '', isDark.value))
+const reasoningParts = useIncrementalMarkdown(() => ({
+  text: stream.value.reasoning,
+  streaming: stream.value.active,
+  isDark: isDark.value,
+}))
+const summaryParts = useIncrementalMarkdown(() => ({
+  text: stream.value.text,
+  streaming: stream.value.active,
+  isDark: isDark.value,
+}))
 function textEnd(host: HTMLElement | null): CaretAnchor | undefined {
   if (!host) return undefined
   const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT)
@@ -115,14 +123,18 @@ function retryNow(): void {
               <p v-else-if="stream.note" class="note">{{ stream.note }}</p>
 
               <div v-if="stream.reasoning" ref="reasoningHost" class="stream-prose reasoning">
-                <!-- eslint-disable-next-line vue/no-v-html -- -->
-                <div class="prose" v-html="reasoningHtml" />
+                <div class="prose">
+                  <!-- eslint-disable-next-line vue/no-v-html -->
+                  <div v-for="seg in reasoningParts" :key="seg.key" class="prose-segment" v-html="seg.html" />
+                </div>
                 <StreamCaret v-if="!retrying && !stream.text" :anchor="() => textEnd(reasoningHost)" />
               </div>
 
               <div v-if="stream.text" ref="summaryHost" class="stream-prose summary">
-                <!-- eslint-disable-next-line vue/no-v-html -- -->
-                <div class="prose" v-html="summaryHtml" />
+                <div class="prose">
+                  <!-- eslint-disable-next-line vue/no-v-html -->
+                  <div v-for="seg in summaryParts" :key="seg.key" class="prose-segment" v-html="seg.html" />
+                </div>
                 <StreamCaret v-if="!retrying" :anchor="() => textEnd(summaryHost)" />
               </div>
 

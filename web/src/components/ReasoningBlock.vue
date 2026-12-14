@@ -6,7 +6,7 @@ import { useChatScroll } from '../composables/chatScroll.ts'
 import { useChatSession } from '../composables/chatSessionContext.ts'
 import { useStuck } from '../composables/useStuck.ts'
 import { useTheme } from '../composables/useTheme.ts'
-import { renderMarkdown } from '../markdown/markdown.ts'
+import { useIncrementalMarkdown } from '../markdown/useIncrementalMarkdown.ts'
 import type { ReasoningBlock } from '../model/blocks.ts'
 import { PULSE_DIMMED, usePulse } from '../motion/usePulse.ts'
 import { motion } from '../theme/generated/motion.ts'
@@ -28,7 +28,11 @@ const stuck = useStuck(sentinel)
 const flipped = ref(false)
 const expanded = computed(() => (props.block.streaming || session.thinkingExpanded) !== flipped.value)
 const streaming = computed(() => props.block.streaming)
-const html = computed(() => renderMarkdown(props.block.text, isDark.value))
+const segments = useIncrementalMarkdown(() => ({
+  text: props.block.text,
+  streaming: props.block.streaming,
+  isDark: isDark.value,
+}))
 usePulse(title, streaming, { dimmed: PULSE_DIMMED, period: motion.calmPulse })
 
 function toggle(): void {
@@ -66,8 +70,10 @@ function onFolded(event: TransitionEvent): void {
       <div class="fold">
         <div class="thoughts">
           <span class="rule" />
-          <!-- eslint-disable-next-line vue/no-v-html -->
-          <div class="prose" v-html="html" />
+          <div class="prose">
+            <!-- eslint-disable-next-line vue/no-v-html -->
+            <div v-for="seg in segments" :key="seg.key" class="prose-segment" v-html="seg.html" />
+          </div>
         </div>
       </div>
     </div>

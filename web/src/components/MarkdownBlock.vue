@@ -1,8 +1,8 @@
 <script setup lang="ts">
 // Assistant prose, rendered as Markdown while it streams (MarkdownBlock.qml).
-import { computed, useTemplateRef } from 'vue'
+import { useTemplateRef } from 'vue'
 import { useTheme } from '../composables/useTheme.ts'
-import { renderMarkdown } from '../markdown/markdown.ts'
+import { useIncrementalMarkdown } from '../markdown/useIncrementalMarkdown.ts'
 import type { MarkdownBlock } from '../model/blocks.ts'
 import StreamCaret from './StreamCaret.vue'
 import type { CaretAnchor } from './StreamCaret.vue'
@@ -11,7 +11,11 @@ const props = defineProps<{ block: MarkdownBlock }>()
 
 const { isDark } = useTheme()
 const root = useTemplateRef<HTMLElement>('root')
-const html = computed(() => renderMarkdown(props.block.text, isDark.value))
+const segments = useIncrementalMarkdown(() => ({
+  text: props.block.text,
+  streaming: props.block.streaming,
+  isDark: isDark.value,
+}))
 // Where the last character of the text ends, relative to the block.
 function textEnd(): CaretAnchor | undefined {
   const host = root.value
@@ -34,8 +38,10 @@ function textEnd(): CaretAnchor | undefined {
 
 <template>
   <div ref="root" class="markdown">
-    <!-- eslint-disable-next-line vue/no-v-html -->
-    <div class="prose" v-html="html" />
+    <div class="prose">
+      <!-- eslint-disable-next-line vue/no-v-html -->
+      <div v-for="seg in segments" :key="seg.key" class="prose-segment" v-html="seg.html" />
+    </div>
     <StreamCaret v-if="block.streaming" :anchor="textEnd" />
   </div>
 </template>
