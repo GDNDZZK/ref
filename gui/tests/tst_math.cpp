@@ -1,6 +1,7 @@
 #include "math/math_image_provider.h"
 #include "math/math_renderer.h"
 
+#include <QCoreApplication>
 #include <QImage>
 #include <QQuickTextureFactory>
 #include <QSignalSpy>
@@ -247,6 +248,176 @@ private slots:
 		std::unique_ptr<QQuickTextureFactory> scaledTex(scaledResp->textureFactory());
 		QVERIFY(scaledTex != nullptr);
 		QCOMPARE(scaledTex->image().devicePixelRatio(), 2.5);
+	}
+
+	void trialCoalescesPerOwner()
+	{
+		MathService service;
+		if(!service.isAvailable())
+		{
+			QVERIFY2(qEnvironmentVariableIntValue("REF_GUI_REQUIRE_MATH") == 0,
+			         "Math bundle mathjax-svg.global.js is required when REF_GUI_REQUIRE_MATH is set");
+			QSKIP("Math bundle mathjax-svg.global.js is not embedded");
+		}
+
+		QObject owner;
+		const QStringList formulas = {
+			u"a_1 = 1"_s,
+			u"b_2 = 2"_s,
+			u"c_3 = 3"_s,
+			u"d_4 = 4"_s,
+			u"e_5 = 5"_s,
+		};
+		const QString firstUrl = service.urlFor(formulas.first(), u"#1d1d1f"_s, 16.0, true, 1.0);
+		const QString fifthUrl = service.urlFor(formulas.last(), u"#1d1d1f"_s, 16.0, true, 1.0);
+		QSignalSpy trialSpy(&service, &MathService::trialFinished);
+		for(const QString& tex : formulas)
+		{
+			service.requestTrial(&owner, tex, u"#1d1d1f"_s, 16.0, 1.0);
+		}
+		QTRY_COMPARE_WITH_TIMEOUT(trialSpy.count(), 2, AsyncWaitTimeoutMs);
+		QTest::qWait(100);
+		QCOMPARE(trialSpy.count(), 2);
+		QCOMPARE(trialSpy.at(0).at(0).value<QObject*>(), &owner);
+		QCOMPARE(trialSpy.at(0).at(1).toString(), firstUrl);
+		QCOMPARE(trialSpy.at(0).at(2).toBool(), true);
+		QCOMPARE(trialSpy.at(1).at(0).value<QObject*>(), &owner);
+		QCOMPARE(trialSpy.at(1).at(1).toString(), fifthUrl);
+		QCOMPARE(trialSpy.at(1).at(2).toBool(), true);
+		for(qsizetype i = 1; i < formulas.size() - 1; ++i)
+		{
+			const QString skippedUrl = service.urlFor(formulas.at(i), u"#1d1d1f"_s, 16.0, true, 1.0);
+			QVERIFY(!service.lookupCachedByUrl(skippedUrl).has_value());
+		}
+	}
+
+	void trialFailureNotCached()
+	{
+		MathService service;
+		if(!service.isAvailable())
+		{
+			QVERIFY2(qEnvironmentVariableIntValue("REF_GUI_REQUIRE_MATH") == 0,
+			         "Math bundle mathjax-svg.global.js is required when REF_GUI_REQUIRE_MATH is set");
+			QSKIP("Math bundle mathjax-svg.global.js is not embedded");
+		}
+
+		QObject owner;
+		const QString badTex = u"a + b^2^3"_s;
+		const QString url = service.urlFor(badTex, u"#1d1d1f"_s, 16.0, true, 1.0);
+		const QString key = MathService::keyForUrl(url);
+		QSignalSpy trialSpy(&service, &MathService::trialFinished);
+		QSignalSpy failedSpy(&service, &MathService::formulaFailed);
+		service.requestTrial(&owner, badTex, u"#1d1d1f"_s, 16.0, 1.0);
+		QTRY_COMPARE_WITH_TIMEOUT(trialSpy.count(), 1, AsyncWaitTimeoutMs);
+		QCOMPARE(trialSpy.at(0).at(0).value<QObject*>(), &owner);
+		QCOMPARE(trialSpy.at(0).at(1).toString(), url);
+		QCOMPARE(trialSpy.at(0).at(2).toBool(), false);
+		QCOMPARE(failedSpy.count(), 0);
+		QVERIFY(service.errorFor(url).isEmpty());
+		QVERIFY(!service.lookupCached(key).has_value());
+	}
+
+	void requestRenderDuringTrialRecordsFailure()
+	{
+		MathService service;
+		if(!service.isAvailable())
+		{
+			QVERIFY2(qEnvironmentVariableIntValue("REF_GUI_REQUIRE_MATH") == 0,
+			         "Math bundle mathjax-svg.global.js is required when REF_GUI_REQUIRE_MATH is set");
+			QSKIP("Math bundle mathjax-svg.global.js is not embedded");
+		}
+
+		QObject owner;
+		const QString badTex = u"a + b^2^3"_s;
+		const QString url = service.urlFor(badTex, u"#1d1d1f"_s, 16.0, true, 1.0);
+		const QString key = MathService::keyForUrl(url);
+		QSignalSpy trialSpy(&service, &MathService::trialFinished);
+		QSignalSpy failedSpy(&service, &MathService::formulaFailed);
+		QSignalSpy finishedSpy(&service, &MathService::formulaFinished);
+		service.requestTrial(&owner, badTex, u"#1d1d1f"_s, 16.0, 1.0);
+		service.requestRender(key);
+		QTRY_COMPARE_WITH_TIMEOUT(trialSpy.count(), 1, AsyncWaitTimeoutMs);
+		QTRY_COMPARE_WITH_TIMEOUT(finishedSpy.count(), 1, AsyncWaitTimeoutMs);
+		QCOMPARE(trialSpy.at(0).at(2).toBool(), false);
+		QCOMPARE(failedSpy.count(), 1);
+		QVERIFY(!service.errorFor(url).isEmpty());
+		const std::optional<MathService::CachedEntry> cached = service.lookupCached(key);
+		QVERIFY(cached.has_value());
+		QVERIFY(!cached->ok);
+	}
+
+	void ownerDestroyedBeforeFinish()
+	{
+		MathService service;
+		if(!service.isAvailable())
+		{
+			QVERIFY2(qEnvironmentVariableIntValue("REF_GUI_REQUIRE_MATH") == 0,
+			         "Math bundle mathjax-svg.global.js is required when REF_GUI_REQUIRE_MATH is set");
+			QSKIP("Math bundle mathjax-svg.global.js is not embedded");
+		}
+
+		QSignalSpy trialSpy(&service, &MathService::trialFinished);
+		QSignalSpy finishedSpy(&service, &MathService::formulaFinished);
+		auto owner = std::make_unique<QObject>();
+		service.requestTrial(owner.get(), u"x^2 + y^2 = z^2"_s, u"#1d1d1f"_s, 16.0, 1.0);
+		owner.reset();
+		QTRY_COMPARE_WITH_TIMEOUT(finishedSpy.count(), 1, AsyncWaitTimeoutMs);
+		QTest::qWait(50);
+		QCOMPARE(trialSpy.count(), 0);
+	}
+
+	void ownerDestroyedAfterCachedTrial()
+	{
+		MathService service;
+		if(!service.isAvailable())
+		{
+			QVERIFY2(qEnvironmentVariableIntValue("REF_GUI_REQUIRE_MATH") == 0,
+			         "Math bundle mathjax-svg.global.js is required when REF_GUI_REQUIRE_MATH is set");
+			QSKIP("Math bundle mathjax-svg.global.js is not embedded");
+		}
+
+		const QString tex = u"a + b = c"_s;
+		const QString url = service.urlFor(tex, u"#1d1d1f"_s, 16.0, true, 1.0);
+		QSignalSpy finishedSpy(&service, &MathService::formulaFinished);
+		service.requestRenderByUrl(url);
+		QTRY_COMPARE_WITH_TIMEOUT(finishedSpy.count(), 1, AsyncWaitTimeoutMs);
+		QVERIFY(service.lookupCachedByUrl(url).has_value());
+
+		QSignalSpy trialSpy(&service, &MathService::trialFinished);
+		auto owner = std::make_unique<QObject>();
+		service.requestTrial(owner.get(), tex, u"#1d1d1f"_s, 16.0, 1.0);
+		owner.reset();
+		QCoreApplication::processEvents();
+		QTest::qWait(50);
+		QCOMPARE(trialSpy.count(), 0);
+	}
+
+	void balancedBracesVectors()
+	{
+		QVERIFY(MathService::hasBalancedMathBraces(u"\\frac{a}{b}"_s));
+		QVERIFY(MathService::hasBalancedMathBraces(u"\\{"_s));
+		QVERIFY(!MathService::hasBalancedMathBraces(u"\\\\{"_s));
+		QVERIFY(!MathService::hasBalancedMathBraces(u"}{"_s));
+		QVERIFY(!MathService::hasBalancedMathBraces(u"{"_s));
+		QVERIFY(MathService::hasBalancedMathBraces(u""_s));
+
+		MathService service;
+		if(!service.isAvailable())
+		{
+			QVERIFY2(qEnvironmentVariableIntValue("REF_GUI_REQUIRE_MATH") == 0,
+			         "Math bundle mathjax-svg.global.js is required when REF_GUI_REQUIRE_MATH is set");
+			QSKIP("Math bundle mathjax-svg.global.js is not embedded");
+		}
+
+		QObject owner;
+		QSignalSpy trialSpy(&service, &MathService::trialFinished);
+		QSignalSpy failedSpy(&service, &MathService::formulaFailed);
+		QSignalSpy finishedSpy(&service, &MathService::formulaFinished);
+		service.requestTrial(&owner, u"\\frac{1"_s, u"#1d1d1f"_s, 16.0, 1.0);
+		QTest::qWait(100);
+		QCOMPARE(trialSpy.count(), 0);
+		QCOMPARE(failedSpy.count(), 0);
+		QCOMPARE(finishedSpy.count(), 0);
 	}
 };
 

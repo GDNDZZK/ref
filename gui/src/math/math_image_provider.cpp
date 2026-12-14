@@ -239,6 +239,38 @@ QString MathService::keyForUrl(const QString& url)
 	return url.startsWith(UrlPrefix) ? stripQuery(url.sliced(UrlPrefix.size())) : QString{};
 }
 
+bool MathService::hasBalancedMathBraces(QStringView tex)
+{
+	int depth = 0;
+	bool escaped = false;
+	for(const QChar ch : tex)
+	{
+		if(escaped)
+		{
+			escaped = false;
+			continue;
+		}
+		if(ch == u'\\')
+		{
+			escaped = true;
+			continue;
+		}
+		if(ch == u'{')
+		{
+			++depth;
+		}
+		else if(ch == u'}')
+		{
+			--depth;
+			if(depth < 0)
+			{
+				return false;
+			}
+		}
+	}
+	return depth == 0;
+}
+
 std::optional<MathService::CachedEntry> MathService::lookupCached(const QString& key) const
 {
 	std::lock_guard lock(m_mutex);
@@ -259,7 +291,53 @@ std::optional<MathService::CachedEntry> MathService::lookupCachedByUrl(const QSt
 	return lookupCached(key);
 }
 
+void MathService::requestTrial(QObject* owner, const QString& tex, const QString& fgColor, qreal fontSizePx, qreal dpr)
+{
+	if(!owner || !isAvailable() || !hasBalancedMathBraces(tex))
+	{
+		return;
+	}
+
+	if(!m_trials.contains(owner))
+	{
+		m_trials.insert(owner, TrialSlot{});
+		connect(owner, &QObject::destroyed, this, [this, owner]() {
+			m_trials.remove(owner);
+		});
+	}
+
+	const QString url = urlFor(tex, fgColor, fontSizePx, true, dpr);
+	const QString key = keyForUrl(url);
+	TrialSlot& slot = m_trials[owner];
+	if(!slot.inFlightKey.isEmpty())
+	{
+		slot.pending = TrialRequest{tex, fgColor, fontSizePx, dpr};
+		return;
+	}
+
+	if(const std::optional<CachedEntry> entry = lookupCached(key))
+	{
+		const QPointer<QObject> guard(owner);
+		QMetaObject::invokeMethod(this, [this, guard, url, ok = entry->ok]() {
+			if(guard)
+			{
+				emit trialFinished(guard.data(), url, ok);
+			}
+		}, Qt::QueuedConnection);
+		return;
+	}
+
+	slot.inFlightKey = key;
+	slot.inFlightUrl = url;
+	startRender(key, true);
+}
+
 void MathService::requestRender(const QString& key)
+{
+	startRender(key, false);
+}
+
+void MathService::startRender(const QString& key, bool trialOnly)
 {
 	std::optional<FormulaSpec> specCopy;
 	std::optional<CachedEntry> cachedCopy;
@@ -274,12 +352,20 @@ void MathService::requestRender(const QString& key)
 		}
 		else if(m_inFlight.contains(key))
 		{
+			if(!trialOnly)
+			{
+				m_trialOnlyKeys.remove(key);
+			}
 			return;
 		}
 		else if(const FormulaSpec* spec = m_specs.object(key))
 		{
 			specCopy = *spec;
 			m_inFlight.insert(key);
+			if(trialOnly)
+			{
+				m_trialOnlyKeys.insert(key);
+			}
 		}
 		else
 		{
@@ -324,26 +410,70 @@ void MathService::requestRenderByUrl(const QString& url)
 
 void MathService::completeRender(const QString& key, MathRenderResult result)
 {
+	bool trialOnly = false;
 	{
 		std::lock_guard lock(m_mutex);
 		m_inFlight.remove(key);
-		const qsizetype cost = std::max<qsizetype>(1, result.svg.size());
-		m_cache.insert(key, new CachedEntry{result.ok, result.svg, result.logicalSize, result.error}, cost);
-		if(result.ok)
+		trialOnly = m_trialOnlyKeys.remove(key);
+		if(result.ok || !trialOnly)
 		{
-			m_errors.remove(key);
-		}
-		else
-		{
-			m_errors.insert(key, new QString(result.error), 1);
+			const qsizetype cost = std::max<qsizetype>(1, result.svg.size());
+			m_cache.insert(key, new CachedEntry{result.ok, result.svg, result.logicalSize, result.error}, cost);
+			if(result.ok)
+			{
+				m_errors.remove(key);
+			}
+			else
+			{
+				m_errors.insert(key, new QString(result.error), 1);
+			}
 		}
 	}
 
-	if(!result.ok)
+	if(!result.ok && !trialOnly)
 	{
 		emit formulaFailed(UrlPrefix + key, result.error);
 	}
 	emit formulaFinished(key, result.ok, result.svg, result.logicalSize, result.error);
+
+	struct CompletedTrial
+	{
+		QPointer<QObject> owner;
+		QString url;
+		std::optional<TrialRequest> pending;
+	};
+	QList<CompletedTrial> completedTrials;
+	for(auto it = m_trials.begin(); it != m_trials.end(); ++it)
+	{
+		TrialSlot& slot = it.value();
+		if(slot.inFlightKey == key)
+		{
+			completedTrials.push_back(CompletedTrial{
+				QPointer<QObject>(it.key()),
+				std::move(slot.inFlightUrl),
+				std::move(slot.pending),
+			});
+			slot.inFlightKey.clear();
+			slot.inFlightUrl.clear();
+			slot.pending.reset();
+		}
+	}
+
+	for(const CompletedTrial& trial : completedTrials)
+	{
+		if(trial.owner)
+		{
+			emit trialFinished(trial.owner.data(), trial.url, result.ok);
+		}
+		if(trial.owner && trial.pending.has_value())
+		{
+			requestTrial(trial.owner.data(),
+			             trial.pending->tex,
+			             trial.pending->fgColor,
+			             trial.pending->fontSizePx,
+			             trial.pending->dpr);
+		}
+	}
 }
 
 void MathService::recordError(const QString& key, const QString& error)

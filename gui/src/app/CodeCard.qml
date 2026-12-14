@@ -15,9 +15,11 @@ Rectangle {
 
 	readonly property bool isMermaid: language.trim().toLowerCase() === "mermaid"
 	readonly property bool mermaidAvailable: typeof Mermaid !== "undefined" && Mermaid !== null && Mermaid.available
+	readonly property int mermaidTrialInterval: 250
+	property string lastValidDiagramUrl: ""
 	property bool showMermaidSource: false
 	property string mermaidError: ""
-	readonly property bool showMermaidDiagram: isMermaid && mermaidAvailable && !streaming && !showMermaidSource && mermaidError === ""
+	readonly property bool showMermaidDiagram: isMermaid && mermaidAvailable && !showMermaidSource && mermaidError === "" && (!streaming || lastValidDiagramUrl !== "")
 	readonly property var mermaidTheme: ({
 		bg: Theme.background.toString(),
 		fg: Theme.text.toString(),
@@ -32,8 +34,8 @@ Rectangle {
 		fontFamilyMono: Theme.monoFamily
 	})
 	readonly property real effectiveDpr: Math.max(1, (Screen.devicePixelRatio || 1) * UiScale.factor)
-	readonly property string diagramUrl: isMermaid && mermaidAvailable && !streaming
-		? Mermaid.urlFor(content, mermaidTheme, effectiveDpr)
+	readonly property string diagramUrl: isMermaid && mermaidAvailable
+		? (streaming ? lastValidDiagramUrl : Mermaid.urlFor(content, mermaidTheme, effectiveDpr))
 		: ""
 	readonly property real bodyHeight: showMermaidDiagram
 		? diagramContainer.height
@@ -51,19 +53,48 @@ Rectangle {
 		source.text = next
 	}
 
-	Component.onCompleted: syncSource()
+	function scheduleMermaidTrial() {
+		if (streaming && isMermaid && mermaidAvailable && !mermaidTrialTimer.running)
+			mermaidTrialTimer.start()
+	}
+
+	Timer {
+		id: mermaidTrialTimer
+		interval: card.mermaidTrialInterval
+		repeat: false
+		onTriggered: {
+			if (card.streaming && card.isMermaid && card.mermaidAvailable)
+				Mermaid.requestTrial(card, card.content, card.mermaidTheme, card.effectiveDpr)
+		}
+	}
+
+	Component.onCompleted: { syncSource(); scheduleMermaidTrial() }
 	onContentChanged: {
 		mermaidError = ""
 		syncSource()
+		scheduleMermaidTrial()
 	}
+	onMermaidThemeChanged: scheduleMermaidTrial()
+	onEffectiveDprChanged: scheduleMermaidTrial()
 	onStreamingChanged: {
-		if (!streaming)
+		if (!streaming) {
+			mermaidTrialTimer.stop()
+			lastValidDiagramUrl = ""
 			showMermaidSource = false
+		}
 	}
 	Connections {
 		target: Theme
 		function onDarkChanged() {
 			card.mermaidError = ""
+			card.scheduleMermaidTrial()
+		}
+	}
+	Connections {
+		target: card.mermaidAvailable ? Mermaid : null
+		function onTrialFinished(owner, url, ok) {
+			if (owner === card && ok && card.streaming && card.isMermaid)
+				card.lastValidDiagramUrl = url
 		}
 	}
 
@@ -93,7 +124,7 @@ Rectangle {
 
 			TextButton {
 				id: mermaidToggleButton
-				visible: card.isMermaid && card.mermaidAvailable && !card.streaming && card.mermaidError === ""
+				visible: card.isMermaid && card.mermaidAvailable && card.mermaidError === "" && (!card.streaming || card.lastValidDiagramUrl !== "")
 				text: card.showMermaidSource ? qsTr("Diagram") : qsTr("Source")
 				onClicked: card.showMermaidSource = !card.showMermaidSource
 			}
@@ -142,7 +173,7 @@ Rectangle {
 			smooth: width !== logicalWidth || Math.abs((Screen.devicePixelRatio || 1) * UiScale.factor - dpr) > 0.001
 			source: card.showMermaidDiagram ? card.diagramUrl : ""
 			onStatusChanged: {
-				if (status === Image.Error && card.mermaidAvailable) {
+				if (status === Image.Error && card.mermaidAvailable && !card.streaming) {
 					const err = Mermaid.errorFor(source.toString())
 					card.mermaidError = err !== "" ? err : qsTr("Failed to render diagram")
 				}

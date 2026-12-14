@@ -2,6 +2,7 @@
 #include "mermaid/mermaid_renderer.h"
 
 #include <QColor>
+#include <QCoreApplication>
 #include <QImage>
 #include <QPainter>
 #include <QQuickTextureFactory>
@@ -900,6 +901,183 @@ private slots:
 			QVERIFY(img.width() > 0 && img.height() > 0);
 			QCOMPARE(img.devicePixelRatio(), 2.0);
 		}
+	}
+
+	void trialCoalescesPerOwner()
+	{
+		MermaidService service;
+		if(!service.isAvailable())
+		{
+			QVERIFY2(qEnvironmentVariableIntValue("REF_GUI_REQUIRE_MERMAID") == 0,
+			         "Mermaid bundle pele.global.js is required when REF_GUI_REQUIRE_MERMAID is set");
+			QSKIP("Mermaid bundle pele.global.js is not embedded");
+		}
+
+		QObject owner;
+		const QVariantMap theme = themeVariantMap(lightTheme());
+		const QStringList sources = {
+			u"flowchart TD\n  A1 --> B1\nX"_s,
+			u"flowchart TD\n  A2 --> B2\nX"_s,
+			u"flowchart TD\n  A3 --> B3\nX"_s,
+			u"flowchart TD\n  A4 --> B4\nX"_s,
+			u"flowchart TD\n  A5 --> B5\nX"_s,
+		};
+		const QString firstUrl = service.urlFor(MermaidService::completeMermaidPrefix(sources.first()), theme, 1.0);
+		const QString fifthUrl = service.urlFor(MermaidService::completeMermaidPrefix(sources.last()), theme, 1.0);
+		QSignalSpy trialSpy(&service, &MermaidService::trialFinished);
+		for(const QString& source : sources)
+		{
+			service.requestTrial(&owner, source, theme, 1.0);
+		}
+		QTRY_COMPARE_WITH_TIMEOUT(trialSpy.count(), 2, AsyncWaitTimeoutMs);
+		QTest::qWait(100);
+		QCOMPARE(trialSpy.count(), 2);
+		QCOMPARE(trialSpy.at(0).at(0).value<QObject*>(), &owner);
+		QCOMPARE(trialSpy.at(0).at(1).toString(), firstUrl);
+		QCOMPARE(trialSpy.at(0).at(2).toBool(), true);
+		QCOMPARE(trialSpy.at(1).at(0).value<QObject*>(), &owner);
+		QCOMPARE(trialSpy.at(1).at(1).toString(), fifthUrl);
+		QCOMPARE(trialSpy.at(1).at(2).toBool(), true);
+		for(qsizetype i = 1; i < sources.size() - 1; ++i)
+		{
+			const QString skippedUrl = service.urlFor(MermaidService::completeMermaidPrefix(sources.at(i)), theme, 1.0);
+			QVERIFY(!service.lookupCachedByUrl(skippedUrl).has_value());
+		}
+	}
+
+	void trialFailureNotCached()
+	{
+		MermaidService service;
+		if(!service.isAvailable())
+		{
+			QVERIFY2(qEnvironmentVariableIntValue("REF_GUI_REQUIRE_MERMAID") == 0,
+			         "Mermaid bundle pele.global.js is required when REF_GUI_REQUIRE_MERMAID is set");
+			QSKIP("Mermaid bundle pele.global.js is not embedded");
+		}
+
+		QObject owner;
+		const QVariantMap theme = themeVariantMap(lightTheme());
+		const QString badSource = u"not a valid mermaid diagram %%%%\nline2\nline3"_s;
+		const QString prefix = MermaidService::completeMermaidPrefix(badSource);
+		QVERIFY(!prefix.isEmpty());
+		const QString url = service.urlFor(prefix, theme, 1.0);
+		const QString key = MermaidService::keyForUrl(url);
+		QSignalSpy trialSpy(&service, &MermaidService::trialFinished);
+		QSignalSpy failedSpy(&service, &MermaidService::diagramFailed);
+		service.requestTrial(&owner, badSource, theme, 1.0);
+		QTRY_COMPARE_WITH_TIMEOUT(trialSpy.count(), 1, AsyncWaitTimeoutMs);
+		QCOMPARE(trialSpy.at(0).at(0).value<QObject*>(), &owner);
+		QCOMPARE(trialSpy.at(0).at(1).toString(), url);
+		QCOMPARE(trialSpy.at(0).at(2).toBool(), false);
+		QCOMPARE(failedSpy.count(), 0);
+		QVERIFY(service.errorFor(url).isEmpty());
+		QVERIFY(!service.lookupCached(key).has_value());
+	}
+
+	void requestRenderDuringTrialRecordsFailure()
+	{
+		MermaidService service;
+		if(!service.isAvailable())
+		{
+			QVERIFY2(qEnvironmentVariableIntValue("REF_GUI_REQUIRE_MERMAID") == 0,
+			         "Mermaid bundle pele.global.js is required when REF_GUI_REQUIRE_MERMAID is set");
+			QSKIP("Mermaid bundle pele.global.js is not embedded");
+		}
+
+		QObject owner;
+		const QVariantMap theme = themeVariantMap(lightTheme());
+		const QString badSource = u"not a valid mermaid diagram %%%%\nline2\nline3"_s;
+		const QString prefix = MermaidService::completeMermaidPrefix(badSource);
+		QVERIFY(!prefix.isEmpty());
+		const QString url = service.urlFor(prefix, theme, 1.0);
+		const QString key = MermaidService::keyForUrl(url);
+		QSignalSpy trialSpy(&service, &MermaidService::trialFinished);
+		QSignalSpy failedSpy(&service, &MermaidService::diagramFailed);
+		QSignalSpy finishedSpy(&service, &MermaidService::diagramFinished);
+		service.requestTrial(&owner, badSource, theme, 1.0);
+		service.requestRender(key);
+		QTRY_COMPARE_WITH_TIMEOUT(trialSpy.count(), 1, AsyncWaitTimeoutMs);
+		QTRY_COMPARE_WITH_TIMEOUT(finishedSpy.count(), 1, AsyncWaitTimeoutMs);
+		QCOMPARE(trialSpy.at(0).at(2).toBool(), false);
+		QCOMPARE(failedSpy.count(), 1);
+		QVERIFY(!service.errorFor(url).isEmpty());
+		const std::optional<MermaidService::CachedEntry> cached = service.lookupCached(key);
+		QVERIFY(cached.has_value());
+		QVERIFY(!cached->ok);
+	}
+
+	void ownerDestroyedBeforeFinish()
+	{
+		MermaidService service;
+		if(!service.isAvailable())
+		{
+			QVERIFY2(qEnvironmentVariableIntValue("REF_GUI_REQUIRE_MERMAID") == 0,
+			         "Mermaid bundle pele.global.js is required when REF_GUI_REQUIRE_MERMAID is set");
+			QSKIP("Mermaid bundle pele.global.js is not embedded");
+		}
+
+		QSignalSpy trialSpy(&service, &MermaidService::trialFinished);
+		QSignalSpy finishedSpy(&service, &MermaidService::diagramFinished);
+		auto owner = std::make_unique<QObject>();
+		service.requestTrial(owner.get(), u"flowchart TD\n  Start --> End\nMore"_s, themeVariantMap(lightTheme()), 1.0);
+		owner.reset();
+		QTRY_COMPARE_WITH_TIMEOUT(finishedSpy.count(), 1, AsyncWaitTimeoutMs);
+		QTest::qWait(50);
+		QCOMPARE(trialSpy.count(), 0);
+	}
+
+	void ownerDestroyedAfterCachedTrial()
+	{
+		MermaidService service;
+		if(!service.isAvailable())
+		{
+			QVERIFY2(qEnvironmentVariableIntValue("REF_GUI_REQUIRE_MERMAID") == 0,
+			         "Mermaid bundle pele.global.js is required when REF_GUI_REQUIRE_MERMAID is set");
+			QSKIP("Mermaid bundle pele.global.js is not embedded");
+		}
+
+		const QVariantMap theme = themeVariantMap(lightTheme());
+		const QString prefix = u"flowchart TD\n  CacheA --> CacheB"_s;
+		const QString url = service.urlFor(prefix, theme, 1.0);
+		QSignalSpy finishedSpy(&service, &MermaidService::diagramFinished);
+		service.requestRenderByUrl(url);
+		QTRY_COMPARE_WITH_TIMEOUT(finishedSpy.count(), 1, AsyncWaitTimeoutMs);
+		QVERIFY(service.lookupCachedByUrl(url).has_value());
+
+		QSignalSpy trialSpy(&service, &MermaidService::trialFinished);
+		auto owner = std::make_unique<QObject>();
+		service.requestTrial(owner.get(), prefix + u"\nTrailing"_s, theme, 1.0);
+		owner.reset();
+		QCoreApplication::processEvents();
+		QTest::qWait(50);
+		QCOMPARE(trialSpy.count(), 0);
+	}
+
+	void completeMermaidPrefixVectors()
+	{
+		QCOMPARE(MermaidService::completeMermaidPrefix(u"a"_s), QString());
+		QCOMPARE(MermaidService::completeMermaidPrefix(u"graph TD\nA-->B"_s), QString());
+		QCOMPARE(MermaidService::completeMermaidPrefix(u"graph TD\nA-->B\nC"_s), u"graph TD\nA-->B"_s);
+		QCOMPARE(MermaidService::completeMermaidPrefix(u"graph TD\n\nA"_s), QString());
+		QCOMPARE(MermaidService::completeMermaidPrefix(u"a\n\nb"_s), QString());
+
+		MermaidService service;
+		if(!service.isAvailable())
+		{
+			QVERIFY2(qEnvironmentVariableIntValue("REF_GUI_REQUIRE_MERMAID") == 0,
+			         "Mermaid bundle pele.global.js is required when REF_GUI_REQUIRE_MERMAID is set");
+			QSKIP("Mermaid bundle pele.global.js is not embedded");
+		}
+
+		QObject owner;
+		QSignalSpy trialSpy(&service, &MermaidService::trialFinished);
+		QSignalSpy failedSpy(&service, &MermaidService::diagramFailed);
+		QSignalSpy finishedSpy(&service, &MermaidService::diagramFinished);
+		service.requestTrial(&owner, u"graph TD\nA-->B"_s, themeVariantMap(lightTheme()), 1.0);
+		QTest::qWait(100);
+		QCOMPARE(trialSpy.count(), 0);
+		QCOMPARE(failedSpy.count(), 0);
+		QCOMPARE(finishedSpy.count(), 0);
 	}
 };
 

@@ -4,12 +4,14 @@
 
 #include <QByteArray>
 #include <QCache>
+#include <QHash>
 #include <QObject>
 #include <QPointer>
 #include <QQuickAsyncImageProvider>
 #include <QSet>
 #include <QSizeF>
 #include <QString>
+#include <QStringView>
 
 #include <mutex>
 #include <optional>
@@ -59,18 +61,36 @@ public:
 	QString keyFor(const QString& tex, const QString& fgColor, qreal fontSizePx, bool display = true);
 
 	static QString keyForUrl(const QString& url);
+	static bool hasBalancedMathBraces(QStringView tex);
 
 	std::optional<CachedEntry> lookupCached(const QString& key) const;
 	std::optional<CachedEntry> lookupCachedByUrl(const QString& url) const;
 	void requestRender(const QString& key);
 	void requestRenderByUrl(const QString& url);
 	void recordError(const QString& key, const QString& error);
+	Q_INVOKABLE void requestTrial(QObject* owner, const QString& tex, const QString& fgColor, qreal fontSizePx, qreal dpr);
 
 signals:
 	void formulaFailed(const QString& url, const QString& error);
 	void formulaFinished(const QString& key, bool ok, const QByteArray& svg, const QSizeF& logicalSize, const QString& error);
+	void trialFinished(QObject* owner, const QString& url, bool ok);
 
 private:
+	struct TrialRequest
+	{
+		QString tex;
+		QString fgColor;
+		qreal fontSizePx = 16.0;
+		qreal dpr = 0.0;
+	};
+	struct TrialSlot
+	{
+		QString inFlightKey;
+		QString inFlightUrl;
+		std::optional<TrialRequest> pending;
+	};
+
+	void startRender(const QString& key, bool trialOnly);
 	void completeRender(const QString& key, MathRenderResult result);
 
 	MathRenderer m_renderer;
@@ -81,6 +101,8 @@ private:
 	QCache<QString, FormulaSpec> m_specs;
 	mutable QCache<QString, QString> m_errors;
 	QSet<QString> m_inFlight;
+	QHash<QObject*, TrialSlot> m_trials;
+	QSet<QString> m_trialOnlyKeys;
 };
 
 // Serves "image://math/<hash>" asynchronously via MathService.

@@ -4,6 +4,8 @@
 #include "app/system_fonts.h"
 #include "app/tool_info.h"
 #include "icons/icon_provider.h"
+#include "math/math_image_provider.h"
+#include "mermaid/mermaid_image_provider.h"
 #include "session/conversation_model.h"
 #include "session_test_data.h"
 
@@ -13,6 +15,7 @@
 #include <QJsonValue>
 #include <QPointer>
 #include <QQmlComponent>
+#include <QQmlContext>
 #include <QQmlEngine>
 #include <QQuickItem>
 #include <QQuickStyle>
@@ -157,6 +160,8 @@ private slots:
 	void findBodyShowsOutputTextOnErrorAndZeroMatches();
 	void bashBodyShowsTimeoutAndCwdBeforeCompletion();
 	void genericBodyShowsLiveOutputWhileRunning();
+	void mathCardStreamsProgressively();
+	void mermaidCardStreamsProgressively();
 };
 
 void TestToolBlock::initTestCase()
@@ -2145,6 +2150,228 @@ void TestToolBlock::genericBodyShowsLiveOutputWhileRunning()
 	QVERIFY(!outputText->property("copyable").toBool());
 
 	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
+}
+
+void TestToolBlock::mathCardStreamsProgressively()
+{
+	refgui::math::MathService mathService;
+	if(!mathService.isAvailable())
+	{
+		QVERIFY2(qEnvironmentVariableIntValue("REF_GUI_REQUIRE_MATH") == 0,
+		         "Math bundle mathjax-svg.global.js is required when REF_GUI_REQUIRE_MATH is set");
+		QSKIP("Math bundle mathjax-svg.global.js is not embedded");
+	}
+
+	QQmlEngine engine;
+	engine.addImageProvider(u"math"_s, new refgui::math::MathImageProvider(&mathService));
+	engine.rootContext()->setContextProperty(u"MathRenderer"_s, &mathService);
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/MathCard.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	window.show();
+	QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+	QSignalSpy trialSpy(&mathService, &refgui::math::MathService::trialFinished);
+	std::unique_ptr<QObject> created(component.createWithInitialProperties({
+		{u"streaming"_s, true},
+		{u"content"_s, u"E = mc^2"_s},
+	}));
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* card = qobject_cast<QQuickItem*>(created.get());
+	QVERIFY(card);
+	card->setParentItem(window.contentItem());
+	card->setWidth(500.0);
+
+	const auto findItem = [](QQuickItem* root, const auto& pred) -> QQuickItem* {
+		const std::function<QQuickItem*(QQuickItem*)> walk = [&](QQuickItem* item) -> QQuickItem* {
+			if(!item)
+				return nullptr;
+			if(pred(item))
+				return item;
+			for(QQuickItem* child : item->childItems())
+			{
+				if(QQuickItem* found = walk(child))
+					return found;
+			}
+			return nullptr;
+		};
+		return walk(root);
+	};
+	QQuickItem* formulaImage = findItem(card, [](QQuickItem* item) {
+		return QByteArray(item->metaObject()->className()).startsWith("QQuickImage");
+	});
+	QQuickItem* errorText = findItem(card, [](QQuickItem* item) {
+		return QByteArray(item->metaObject()->className()).startsWith("QQuickText")
+		       && item->property("text").toString().startsWith(u"Failed to render formula"_s);
+	});
+	QVERIFY(formulaImage);
+	QVERIFY(errorText);
+	QQuickItem* errorBanner = errorText->parentItem();
+	QVERIFY(errorBanner);
+
+	constexpr int ReadyImageStatus = 1; // QQuickImageBase::Ready
+	constexpr int AsyncWaitTimeoutMs = 5000;
+	QTRY_VERIFY_WITH_TIMEOUT(card->property("showFormula").toBool()
+	                             && !card->property("lastValidUrl").toString().isEmpty()
+	                             && formulaImage->property("status").toInt() == ReadyImageStatus,
+	                         AsyncWaitTimeoutMs);
+	const QString firstValidUrl = card->property("lastValidUrl").toString();
+	QVERIFY(!errorBanner->isVisible());
+
+	const int trialsBeforeInvalid = trialSpy.count();
+	card->setProperty("content", u"E = mc^2 + \\frac{1"_s);
+	QTest::qWait(250);
+	QCOMPARE(trialSpy.count(), trialsBeforeInvalid);
+	QCOMPARE(card->property("lastValidUrl").toString(), firstValidUrl);
+	QVERIFY(card->property("showFormula").toBool());
+	QVERIFY(!errorBanner->isVisible());
+	QVERIFY(card->property("mathError").toString().isEmpty());
+
+	const int trialsBeforeMathError = trialSpy.count();
+	card->setProperty("content", u"a + b^2^3"_s);
+	QTRY_VERIFY_WITH_TIMEOUT(trialSpy.count() > trialsBeforeMathError, AsyncWaitTimeoutMs);
+	QCOMPARE(trialSpy.last().at(2).toBool(), false);
+	QCOMPARE(card->property("lastValidUrl").toString(), firstValidUrl);
+	QVERIFY(card->property("showFormula").toBool());
+	QVERIFY(!errorBanner->isVisible());
+	QVERIFY(card->property("mathError").toString().isEmpty());
+
+	card->setProperty("content", u"E = mc^2 + \\frac{1}{2}"_s);
+	QTRY_VERIFY_WITH_TIMEOUT(!card->property("lastValidUrl").toString().isEmpty()
+	                             && card->property("lastValidUrl").toString() != firstValidUrl,
+	                         AsyncWaitTimeoutMs);
+	QTRY_COMPARE_WITH_TIMEOUT(formulaImage->property("status").toInt(), ReadyImageStatus, AsyncWaitTimeoutMs);
+	QVERIFY(card->property("showFormula").toBool());
+	QVERIFY(!errorBanner->isVisible());
+
+	card->setProperty("content", u"\\frac{1"_s);
+	card->setProperty("streaming", false);
+	QTRY_VERIFY_WITH_TIMEOUT(errorBanner->isVisible() && !card->property("mathError").toString().isEmpty(), AsyncWaitTimeoutMs);
+	QVERIFY(!card->property("showFormula").toBool());
+	QVERIFY(card->property("lastValidUrl").toString().isEmpty());
+}
+
+void TestToolBlock::mermaidCardStreamsProgressively()
+{
+	refgui::mermaid::MermaidService mermaidService;
+	if(!mermaidService.isAvailable())
+	{
+		QVERIFY2(qEnvironmentVariableIntValue("REF_GUI_REQUIRE_MERMAID") == 0,
+		         "Mermaid bundle pele.global.js is required when REF_GUI_REQUIRE_MERMAID is set");
+		QSKIP("Mermaid bundle pele.global.js is not embedded");
+	}
+
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"mermaid"_s, new refgui::mermaid::MermaidImageProvider(&mermaidService));
+	engine.rootContext()->setContextProperty(u"Mermaid"_s, &mermaidService);
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/CodeCard.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	window.show();
+	QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+	QSignalSpy trialSpy(&mermaidService, &refgui::mermaid::MermaidService::trialFinished);
+	QSignalSpy diagramFinishedSpy(&mermaidService, &refgui::mermaid::MermaidService::diagramFinished);
+	std::unique_ptr<QObject> created(component.createWithInitialProperties({
+		{u"language"_s, u"mermaid"_s},
+		{u"streaming"_s, true},
+		{u"content"_s, u"flowchart TD\n  A[Start] --> B[Next]\n  B --> "_s},
+	}));
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* card = qobject_cast<QQuickItem*>(created.get());
+	QVERIFY(card);
+	card->setParentItem(window.contentItem());
+	card->setWidth(500.0);
+
+	const auto findItem = [](QQuickItem* root, const auto& pred) -> QQuickItem* {
+		const std::function<QQuickItem*(QQuickItem*)> walk = [&](QQuickItem* item) -> QQuickItem* {
+			if(!item)
+				return nullptr;
+			if(pred(item))
+				return item;
+			for(QQuickItem* child : item->childItems())
+			{
+				if(QQuickItem* found = walk(child))
+					return found;
+			}
+			return nullptr;
+		};
+		return walk(root);
+	};
+	QQuickItem* diagramImage = findItem(card, [](QQuickItem* item) {
+		return QByteArray(item->metaObject()->className()).startsWith("QQuickImage");
+	});
+	QQuickItem* errorText = findItem(card, [](QQuickItem* item) {
+		return QByteArray(item->metaObject()->className()).startsWith("QQuickText")
+		       && item->property("text").toString().startsWith(u"Failed to render diagram"_s);
+	});
+	QVERIFY(diagramImage);
+	QVERIFY(errorText);
+	QQuickItem* errorBanner = errorText->parentItem();
+	QVERIFY(errorBanner);
+
+	constexpr int ReadyImageStatus = 1; // QQuickImageBase::Ready
+	constexpr int AsyncWaitTimeoutMs = 5000;
+	QTRY_VERIFY_WITH_TIMEOUT(card->property("showMermaidDiagram").toBool()
+	                             && !card->property("lastValidDiagramUrl").toString().isEmpty()
+	                             && diagramImage->property("status").toInt() == ReadyImageStatus,
+	                         AsyncWaitTimeoutMs);
+	const QString firstValidUrl = card->property("lastValidDiagramUrl").toString();
+	QVERIFY(!errorBanner->isVisible());
+
+	const int trialsBeforeInvalid = trialSpy.count();
+	card->setProperty("content", u"not a valid mermaid diagram %%%%\nline2\nline3"_s);
+	QTRY_VERIFY_WITH_TIMEOUT(trialSpy.count() > trialsBeforeInvalid, AsyncWaitTimeoutMs);
+	QCOMPARE(trialSpy.last().at(2).toBool(), false);
+	QCOMPARE(card->property("lastValidDiagramUrl").toString(), firstValidUrl);
+	QVERIFY(card->property("showMermaidDiagram").toBool());
+	QVERIFY(!errorBanner->isVisible());
+	QVERIFY(card->property("mermaidError").toString().isEmpty());
+
+	card->setProperty("content", u"flowchart TD\n  A[Start] --> B[Next]\n  B --> C[Done]\n  C --> "_s);
+	QTRY_VERIFY_WITH_TIMEOUT(!card->property("lastValidDiagramUrl").toString().isEmpty()
+	                             && card->property("lastValidDiagramUrl").toString() != firstValidUrl,
+	                         AsyncWaitTimeoutMs);
+	QTRY_COMPARE_WITH_TIMEOUT(diagramImage->property("status").toInt(), ReadyImageStatus, AsyncWaitTimeoutMs);
+	QVERIFY(card->property("showMermaidDiagram").toBool());
+	QVERIFY(!errorBanner->isVisible());
+
+	const int trialsBeforeCpp = trialSpy.count();
+	const int diagramsBeforeCpp = diagramFinishedSpy.count();
+	std::unique_ptr<QObject> cppCreated(component.createWithInitialProperties({
+		{u"language"_s, u"cpp"_s},
+		{u"streaming"_s, true},
+		{u"content"_s, u"#include <iostream>\nint main() {\n  return 0;\n}"_s},
+	}));
+	QVERIFY2(cppCreated, qPrintable(component.errorString()));
+	auto* cppCard = qobject_cast<QQuickItem*>(cppCreated.get());
+	QVERIFY(cppCard);
+	cppCard->setParentItem(window.contentItem());
+	cppCard->setWidth(500.0);
+	cppCard->setProperty("content", u"#include <iostream>\nint main() {\n  int x = 1;\n  return x;\n}"_s);
+	QTest::qWait(1500);
+	QCOMPARE(diagramFinishedSpy.count(), diagramsBeforeCpp);
+	QCOMPARE(trialSpy.count(), trialsBeforeCpp);
+	for(int i = 0; i < trialSpy.count(); ++i)
+	{
+		QVERIFY(trialSpy.at(i).at(0).value<QObject*>() != cppCard);
+	}
+	QVERIFY(!cppCard->property("isMermaid").toBool());
+	QVERIFY(!cppCard->property("showMermaidDiagram").toBool());
+	QVERIFY(cppCard->property("lastValidDiagramUrl").toString().isEmpty());
+
+	card->setProperty("content", u"not a valid mermaid diagram %%%%"_s);
+	card->setProperty("streaming", false);
+	QTRY_VERIFY_WITH_TIMEOUT(errorBanner->isVisible() && !card->property("mermaidError").toString().isEmpty(), AsyncWaitTimeoutMs);
+	QVERIFY(!card->property("showMermaidDiagram").toBool());
+	QVERIFY(card->property("lastValidDiagramUrl").toString().isEmpty());
 }
 
 QTEST_MAIN(TestToolBlock)

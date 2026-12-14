@@ -245,6 +245,21 @@ QString MermaidService::keyForUrl(const QString& url)
 	return url.startsWith(UrlPrefix) ? stripQuery(url.sliced(UrlPrefix.size())) : QString{};
 }
 
+QString MermaidService::completeMermaidPrefix(QStringView source)
+{
+	const qsizetype lastNl = source.lastIndexOf(u'\n');
+	if(lastNl < 0)
+	{
+		return {};
+	}
+	const QStringView prefix = source.left(lastNl);
+	if(!prefix.trimmed().contains(u'\n'))
+	{
+		return {};
+	}
+	return prefix.toString();
+}
+
 std::optional<MermaidService::CachedEntry> MermaidService::lookupCached(const QString& key) const
 {
 	std::lock_guard lock(m_mutex);
@@ -265,7 +280,59 @@ std::optional<MermaidService::CachedEntry> MermaidService::lookupCachedByUrl(con
 	return lookupCached(key);
 }
 
+void MermaidService::requestTrial(QObject* owner, const QString& source, const QVariantMap& themeColors, qreal dpr)
+{
+	if(!owner || !isAvailable())
+	{
+		return;
+	}
+
+	const QString prefix = completeMermaidPrefix(source);
+	if(prefix.isEmpty())
+	{
+		return;
+	}
+
+	if(!m_trials.contains(owner))
+	{
+		m_trials.insert(owner, TrialSlot{});
+		connect(owner, &QObject::destroyed, this, [this, owner]() {
+			m_trials.remove(owner);
+		});
+	}
+
+	const QString url = urlFor(prefix, themeColors, dpr);
+	const QString key = keyForUrl(url);
+	TrialSlot& slot = m_trials[owner];
+	if(!slot.inFlightKey.isEmpty())
+	{
+		slot.pending = TrialRequest{source, themeColors, dpr};
+		return;
+	}
+
+	if(const std::optional<CachedEntry> entry = lookupCached(key))
+	{
+		const QPointer<QObject> guard(owner);
+		QMetaObject::invokeMethod(this, [this, guard, url, ok = entry->ok]() {
+			if(guard)
+			{
+				emit trialFinished(guard.data(), url, ok);
+			}
+		}, Qt::QueuedConnection);
+		return;
+	}
+
+	slot.inFlightKey = key;
+	slot.inFlightUrl = url;
+	startRender(key, true);
+}
+
 void MermaidService::requestRender(const QString& key)
+{
+	startRender(key, false);
+}
+
+void MermaidService::startRender(const QString& key, bool trialOnly)
 {
 	std::optional<DiagramSpec> specCopy;
 	std::optional<CachedEntry> cachedCopy;
@@ -280,12 +347,20 @@ void MermaidService::requestRender(const QString& key)
 		}
 		else if(m_inFlight.contains(key))
 		{
+			if(!trialOnly)
+			{
+				m_trialOnlyKeys.remove(key);
+			}
 			return;
 		}
 		else if(const DiagramSpec* spec = m_specs.object(key))
 		{
 			specCopy = *spec;
 			m_inFlight.insert(key);
+			if(trialOnly)
+			{
+				m_trialOnlyKeys.insert(key);
+			}
 		}
 		else
 		{
@@ -330,25 +405,68 @@ void MermaidService::requestRenderByUrl(const QString& url)
 
 void MermaidService::completeRender(const QString& key, MermaidRenderResult result)
 {
+	bool trialOnly = false;
 	{
 		std::lock_guard lock(m_mutex);
 		m_inFlight.remove(key);
-		m_cache.insert(key, new CachedEntry{result.ok, result.svg, result.logicalSize, result.error}, 1);
-		if(result.ok)
+		trialOnly = m_trialOnlyKeys.remove(key);
+		if(result.ok || !trialOnly)
 		{
-			m_errors.remove(key);
-		}
-		else
-		{
-			m_errors.insert(key, new QString(result.error), 1);
+			m_cache.insert(key, new CachedEntry{result.ok, result.svg, result.logicalSize, result.error}, 1);
+			if(result.ok)
+			{
+				m_errors.remove(key);
+			}
+			else
+			{
+				m_errors.insert(key, new QString(result.error), 1);
+			}
 		}
 	}
 
-	if(!result.ok)
+	if(!result.ok && !trialOnly)
 	{
 		emit diagramFailed(UrlPrefix + key, result.error);
 	}
 	emit diagramFinished(key, result.ok, result.svg, result.logicalSize, result.error);
+
+	struct CompletedTrial
+	{
+		QPointer<QObject> owner;
+		QString url;
+		std::optional<TrialRequest> pending;
+	};
+	QList<CompletedTrial> completedTrials;
+	for(auto it = m_trials.begin(); it != m_trials.end(); ++it)
+	{
+		TrialSlot& slot = it.value();
+		if(slot.inFlightKey == key)
+		{
+			completedTrials.push_back(CompletedTrial{
+				QPointer<QObject>(it.key()),
+				std::move(slot.inFlightUrl),
+				std::move(slot.pending),
+			});
+			slot.inFlightKey.clear();
+			slot.inFlightUrl.clear();
+			slot.pending.reset();
+		}
+	}
+
+	for(const CompletedTrial& trial : completedTrials)
+	{
+		if(trial.owner)
+		{
+			emit trialFinished(trial.owner.data(), trial.url, result.ok);
+		}
+		if(trial.owner && trial.pending.has_value())
+		{
+			requestTrial(trial.owner.data(),
+			             trial.pending->source,
+			             trial.pending->themeColors,
+			             trial.pending->dpr);
+		}
+	}
 }
 
 void MermaidService::recordError(const QString& key, const QString& error)

@@ -4,12 +4,14 @@
 
 #include <QByteArray>
 #include <QCache>
+#include <QHash>
 #include <QObject>
 #include <QPointer>
 #include <QQuickAsyncImageProvider>
 #include <QSet>
 #include <QSizeF>
 #include <QString>
+#include <QStringView>
 #include <QVariantMap>
 
 #include <mutex>
@@ -56,18 +58,35 @@ public:
 	Q_INVOKABLE QString errorFor(const QString& url) const;
 
 	static QString keyForUrl(const QString& url);
+	static QString completeMermaidPrefix(QStringView source);
 
 	std::optional<CachedEntry> lookupCached(const QString& key) const;
 	std::optional<CachedEntry> lookupCachedByUrl(const QString& url) const;
 	void requestRender(const QString& key);
 	void requestRenderByUrl(const QString& url);
 	void recordError(const QString& key, const QString& error);
+	Q_INVOKABLE void requestTrial(QObject* owner, const QString& source, const QVariantMap& themeColors, qreal dpr);
 
 signals:
 	void diagramFailed(const QString& url, const QString& error);
 	void diagramFinished(const QString& key, bool ok, const QByteArray& svg, const QSizeF& logicalSize, const QString& error);
+	void trialFinished(QObject* owner, const QString& url, bool ok);
 
 private:
+	struct TrialRequest
+	{
+		QString source;
+		QVariantMap themeColors;
+		qreal dpr = 0.0;
+	};
+	struct TrialSlot
+	{
+		QString inFlightKey;
+		QString inFlightUrl;
+		std::optional<TrialRequest> pending;
+	};
+
+	void startRender(const QString& key, bool trialOnly);
 	void completeRender(const QString& key, MermaidRenderResult result);
 
 	MermaidRenderer m_renderer;
@@ -78,6 +97,8 @@ private:
 	QCache<QString, DiagramSpec> m_specs;
 	mutable QCache<QString, QString> m_errors;
 	QSet<QString> m_inFlight;
+	QHash<QObject*, TrialSlot> m_trials;
+	QSet<QString> m_trialOnlyKeys;
 };
 
 // Serves "image://mermaid/<hash>" asynchronously via MermaidService.

@@ -10,14 +10,16 @@ Rectangle {
 	property bool streaming: false
 
 	readonly property bool mathAvailable: typeof MathRenderer !== "undefined" && MathRenderer !== null && MathRenderer.available
+	readonly property int trialInterval: 180
+	property string lastValidUrl: ""
 	property bool showSource: false
 	property string mathError: ""
-	readonly property bool showFormula: mathAvailable && !streaming && !showSource && mathError === ""
+	readonly property bool showFormula: mathAvailable && !showSource && mathError === "" && (!streaming || lastValidUrl !== "")
 	readonly property int mathFontSize: Theme.fontSize + 1
 	readonly property real effectiveDpr: Math.max(1, (Screen.devicePixelRatio || 1) * UiScale.factor)
-	readonly property string formulaUrl: mathAvailable && !streaming
-		? MathRenderer.urlFor(content, Theme.text.toString(), mathFontSize, true, effectiveDpr)
-		: ""
+	readonly property string formulaUrl: streaming
+		? lastValidUrl
+		: (mathAvailable ? MathRenderer.urlFor(content, Theme.text.toString(), mathFontSize, true, effectiveDpr) : "")
 
 	readonly property int padX: 16
 	readonly property int padY: 6
@@ -44,19 +46,48 @@ Rectangle {
 		sourceText.text = next
 	}
 
-	Component.onCompleted: syncSource()
+	function scheduleTrial() {
+		if (streaming && mathAvailable && !trialTimer.running)
+			trialTimer.start()
+	}
+
+	Timer {
+		id: trialTimer
+		interval: card.trialInterval
+		repeat: false
+		onTriggered: {
+			if (card.streaming && card.mathAvailable)
+				MathRenderer.requestTrial(card, card.content, Theme.text.toString(), card.mathFontSize, card.effectiveDpr)
+		}
+	}
+
+	Component.onCompleted: { syncSource(); scheduleTrial() }
 	onContentChanged: {
 		mathError = ""
 		syncSource()
+		scheduleTrial()
 	}
+	onEffectiveDprChanged: scheduleTrial()
+	onMathFontSizeChanged: scheduleTrial()
 	onStreamingChanged: {
-		if (!streaming)
+		if (!streaming) {
+			trialTimer.stop()
+			lastValidUrl = ""
 			showSource = false
+		}
 	}
 	Connections {
 		target: Theme
 		function onDarkChanged() {
 			card.mathError = ""
+			card.scheduleTrial()
+		}
+	}
+	Connections {
+		target: card.mathAvailable ? MathRenderer : null
+		function onTrialFinished(owner, url, ok) {
+			if (owner === card && ok && card.streaming)
+				card.lastValidUrl = url
 		}
 	}
 
@@ -112,7 +143,7 @@ Rectangle {
 				smooth: Math.abs((Screen.devicePixelRatio || 1) * UiScale.factor - dpr) > 0.001
 				source: card.showFormula ? card.formulaUrl : ""
 				onStatusChanged: {
-					if (status === Image.Error && card.mathAvailable) {
+					if (status === Image.Error && card.mathAvailable && !card.streaming) {
 						const err = MathRenderer.errorFor(formulaImage.source.toString())
 						card.mathError = err !== "" ? err : qsTr("Failed to render formula")
 					}
@@ -182,7 +213,7 @@ Rectangle {
 
 			TextButton {
 				id: mathToggleButton
-				visible: card.mathAvailable && !card.streaming && card.mathError === ""
+				visible: card.mathAvailable && card.mathError === "" && (!card.streaming || card.lastValidUrl !== "")
 				text: qsTr("Formula")
 				onClicked: card.showSource = false
 			}
