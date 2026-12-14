@@ -1,6 +1,7 @@
 #include "session/stream_commit.h"
 
 #include <QChar>
+#include <QString>
 
 #include <optional>
 
