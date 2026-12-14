@@ -1,0 +1,154 @@
+{
+  "tag": "v0.2.7-rc.13",
+  "name": "v0.2.7-rc.13",
+  "published_at": "2026-12-14T03:13:09Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.7-rc.13",
+  "body": "# ref 0.2.7-rc.13\n\nChanges since `v0.2.7-rc.12`:\n\n- **Eliminated `CompletionPopup` teardown / non-monospace QML warnings (`ref-gui`).**\n  - Fixed `gui/src/app/CompletionPopup.qml` so `entryRow` no longer assigns `undefined` to `font.family` (now falls back to `Qt.application.font.family`), guards `row.icon` against `undefined` so `Icon` never requests `undefined-16`, and safely guards delegate fields during `ListView` `modelReset` teardown.\n  - Updated `ComposerModel::updateCompletion()` (`gui/src/composer/composer_model.cpp`) to emit `completionChanged()` before resetting `m_completions` / `m_files` when switching to `None`, `Command`, or `File`, detaching the previous model cleanly first.\n  - Added regression assertions in `tst_composer_model` and `tst_main_window`.\n- **Fixed horizontal wheel handling in `QueryBox`, `ComposerTags`, and `StatusLine` (`ref-gui`).**\n  - Attached dedicated `Qt.Horizontal` and `Qt.Vertical` `WheelHandler` instances (`target: null`) to horizontal `Flickable` bars (`QueryBox.qml`, `ComposerTags.qml`, `StatusLine.qml`) so pure horizontal mouse/touchpad wheel events are handled synchronously instead of being rejected by `WheelHandler`'s default `Qt.Vertical` orientation.\n  - Updated `tst_tool_block` (`grepBodyShowsFilterChipsWhileRunningAndWithoutMatches` and `findBodyShowsQueryBoxAndHorizontallyScrollsLongCriteria`) to assert single-event synchronous horizontal scroll (`allPointsAccepted()` and exact `contentX` offset).\n\n---\n\n# ref 0.2.7-rc.13（简体中文）\n\n相比 `v0.2.7-rc.12` 的本次改动：\n\n- **根治 `CompletionPopup` 卸载与非等宽条目 QML 警告（`ref-gui`）。**\n  - 修复 `gui/src/app/CompletionPopup.qml` 中 `entryRow` 对 `font.family` 赋 `undefined`（改为回退 `Qt.application.font.family`）、`row.icon` 失效时拼出 `undefined-16` 图标请求的问题，并为 `ListView` `modelReset` 卸载瞬间的 delegate 字段补齐空值守卫。\n  - 调整 `ComposerModel::updateCompletion()`（`gui/src/composer/composer_model.cpp`）在切往 `None` / `Command` / `File` 时先发射 `completionChanged()` 断开旧模型，再清空 `m_completions` / `m_files`。\n  - 在 `tst_composer_model` 与 `tst_main_window` 中补充零警告与信号顺序回归单测。\n- **修复 `QueryBox`、`ComposerTags`、`StatusLine` 横向滚轮漏收缺陷（`ref-gui`）。**\n  - 为三处横向 `Flickable` 分别挂载 `Qt.Horizontal` 与 `Qt.Vertical` 双 `WheelHandler`（显式 `target: null`），解决默认 `Qt.Vertical` 导致纯水平滚轮事件被 `QQuickWheelHandler` 拒绝、落空到 `Flickable` 异步动画的问题。\n  - 将 `tst_tool_block` 中 `grep` / `find` 的横向滚轮用例改为单次水平滚轮同步校验 `allPointsAccepted()` 与精确 `contentX` 偏移。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.2.7-rc.13-aarch64-apple-darwin.tar.gz",
+      "size": 73181098,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.13/ref-all-v0.2.7-rc.13-aarch64-apple-darwin.tar.gz",
+      "sha256": "4dad13da1740c5ccb9b85203b6de526fbc37b24c722e280498440b26f53008c7"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.13-aarch64-pc-windows-msvc.zip",
+      "size": 64171004,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.13/ref-all-v0.2.7-rc.13-aarch64-pc-windows-msvc.zip",
+      "sha256": "3a5525cb2563931a14d808ec1e31c6dbc8e7398a4b5fe0a23779eb9347f6c02e"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.13-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 78293251,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.13/ref-all-v0.2.7-rc.13-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "631f4a908e0e589d4c440043239b18e6c86f249f4cdc85b7b1430ce0e929c5bb"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.13-x86_64-apple-darwin.tar.gz",
+      "size": 75069907,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.13/ref-all-v0.2.7-rc.13-x86_64-apple-darwin.tar.gz",
+      "sha256": "ecff8e8125cc38fdba84ef73b57e80d2b515eb172ca062bffc4c3dac6658e1db"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.13-x86_64-pc-windows-msvc.zip",
+      "size": 62252081,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.13/ref-all-v0.2.7-rc.13-x86_64-pc-windows-msvc.zip",
+      "sha256": "82ccdc0bfc49365a9b861ff558d4a22ac4affbd527236549a36846c546c6458e"
+    },
+    {
+      "name": "ref-all-v0.2.7-rc.13-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 79521136,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.13/ref-all-v0.2.7-rc.13-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "784ebb001a332ab2e653aa2f4f28ca9ffd4fb3d24fb09c32165f3b24b0a27952"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.13-aarch64-apple-darwin.tar.gz",
+      "size": 61734736,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.13/ref-gui-v0.2.7-rc.13-aarch64-apple-darwin.tar.gz",
+      "sha256": "2bf83988d3e29764311c21555ca52d5f0fc05447df61e957f99db1cf80961b7f"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.13-aarch64-pc-windows-msvc.zip",
+      "size": 53123077,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.13/ref-gui-v0.2.7-rc.13-aarch64-pc-windows-msvc.zip",
+      "sha256": "51dbf94954453d08563f9430f5cfc5c29c04f1e329e8abb4ee8ac1c3ac8c80ba"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.13-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 66347132,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.13/ref-gui-v0.2.7-rc.13-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "3966d176ac5d132e874c2b0918c51971627605c18a0cdd96b9c69c85859ccdc0"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.13-x86_64-apple-darwin.tar.gz",
+      "size": 63027191,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.13/ref-gui-v0.2.7-rc.13-x86_64-apple-darwin.tar.gz",
+      "sha256": "9238857d180a898dd290484ce93a3a95c6bd6e59b8f49dde3c06649730f831c8"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.13-x86_64-pc-windows-msvc.zip",
+      "size": 50927413,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.13/ref-gui-v0.2.7-rc.13-x86_64-pc-windows-msvc.zip",
+      "sha256": "cd126f898588e8306148d8972c0f1cdbef21e836b48c1373f495b191885eeac4"
+    },
+    {
+      "name": "ref-gui-v0.2.7-rc.13-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 67052018,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.13/ref-gui-v0.2.7-rc.13-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "656de6ce709b9df54ee80dec4b5719f045de8ea8f719dbff494c2b8c84e58d9d"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.13-aarch64-apple-darwin.tar.gz",
+      "size": 15011332,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.13/ref-tui-v0.2.7-rc.13-aarch64-apple-darwin.tar.gz",
+      "sha256": "6b1e462553e72a7e7ea2e28bb99d87299173fa4fe3ecea785b7b15df0c01fcfa"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.13-aarch64-pc-windows-msvc.zip",
+      "size": 14672334,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.13/ref-tui-v0.2.7-rc.13-aarch64-pc-windows-msvc.zip",
+      "sha256": "bfd8132b7656974550fcc04ab4cad9d4f1203d71929217ac317fe32ae89cf4e7"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.13-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 15687488,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.13/ref-tui-v0.2.7-rc.13-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "2ea41f369f9ee4650b759df504325d68ff20fc5e65ddb4d08aef85cdd274d9fe"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.13-x86_64-apple-darwin.tar.gz",
+      "size": 16101587,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.13/ref-tui-v0.2.7-rc.13-x86_64-apple-darwin.tar.gz",
+      "sha256": "4ecf1b53cad3081496c775240e03f9139c81ca90a5efbbe731a7ab588d33c8ca"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.13-x86_64-pc-windows-msvc.zip",
+      "size": 15587219,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.13/ref-tui-v0.2.7-rc.13-x86_64-pc-windows-msvc.zip",
+      "sha256": "e35e81c4289eeac07d7b7b596f0500bb3a5b52c9bc970a4c38b9ac18b13e8ba1"
+    },
+    {
+      "name": "ref-tui-v0.2.7-rc.13-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 16699044,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.13/ref-tui-v0.2.7-rc.13-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "e2e3fcb359cfa20a4a5971e82005feeff7a1d8d798fa9768247627a44a5ccc5c"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.13-aarch64-apple-darwin.tar.gz",
+      "size": 19422689,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.13/ref-web-v0.2.7-rc.13-aarch64-apple-darwin.tar.gz",
+      "sha256": "7ebb0e060365e020e91fea8fe6ba86bab53082237e239310b1ae3bdbba1d41d6"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.13-aarch64-pc-windows-msvc.zip",
+      "size": 19019201,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.13/ref-web-v0.2.7-rc.13-aarch64-pc-windows-msvc.zip",
+      "sha256": "8b15029abd049e41aeee2fad0ca1b848ac050b220277a544a0871ccb3923ab4e"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.13-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 19654196,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.13/ref-web-v0.2.7-rc.13-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "8596b3225e2d3f6d8364c997492c57c995a3c475626d08f836140fc45c851d92"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.13-x86_64-apple-darwin.tar.gz",
+      "size": 20282111,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.13/ref-web-v0.2.7-rc.13-x86_64-apple-darwin.tar.gz",
+      "sha256": "27f00d0574ae79af42c6b71f9141571c5cb8130b18ee139555adb3a5c102d295"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.13-x86_64-pc-windows-msvc.zip",
+      "size": 19809061,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.13/ref-web-v0.2.7-rc.13-x86_64-pc-windows-msvc.zip",
+      "sha256": "e0040ed900b4e0f1bd1c14a846d694ae16be35cd321f3dc45ba2d4800a2db617"
+    },
+    {
+      "name": "ref-web-v0.2.7-rc.13-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 20680801,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7-rc.13/ref-web-v0.2.7-rc.13-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "3f100e088f38dea59091a16dd5176bfd9ef983718e0485262230037570bcab58"
+    }
+  ]
+}
