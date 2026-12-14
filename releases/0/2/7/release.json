@@ -1,0 +1,154 @@
+{
+  "tag": "v0.2.7",
+  "name": "v0.2.7",
+  "published_at": "2026-12-14T06:38:30Z",
+  "prerelease": false,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.7",
+  "body": "# ref 0.2.7\n\nA major feature, rendering, orchestration, networking, and reliability release introducing a full three-client built-in self-updater backed by a rate-limit-free static `release-meta` catalog and `ref_update` agent tool, top-level global outbound proxy inheritance, native LaTeX math rendering and CJK-friendly CommonMark emphasis across WebUI, GUI, and TUI, unified rich-content rendering and folded cross-session messages with validated session links and direct target-message jumping, on-demand batched database session resolution (`ResolveSessions`), smooth incremental history updates with independent `closed_at` sorting (SQLite schema v5), borderless block math with hover toolbars, single-row horizontally-scrollable `grep`/`find` query bars (`QueryBox`), `bash` pre-completion `timeout`/`cwd` display, unified message block spacing, the built-in `ref` agent with `reload_config` and `mcp_status`, manual-only configuration reload with safe profile workflows, `RunToolNow` delayed-tool execution, unified `Ctrl+Enter` / `Ctrl+Shift+Enter` / `Esc` permission shortcuts, touch-draggable WebUI scrollbars, GUI HiDPI/scaling/copy/wheel fixes, Linux RPATH rewriting, and faster CI/release builds.\n\n## Built-in Self-Updater, Static `release-meta` Catalog & `ref_update` Tool (`ref-proto`, `ref-config`, `ref-server`, `ref-gui`, `ref-web`, `ref`, `.github/`)\n\n- **Static `release-meta` metadata branch (`sync-release-meta.py`, `release.yml`, `release-meta.yml`).** Releases automatically sync a strict SemVer-descending lightweight `index.json` (with `tag`, `prerelease`, `published_at`, and `path`) plus nested per-release JSON files (`releases/{major}/{minor}/{patch}/{release|<pre>}.json`) with embedded `SHA256SUMS` digests to the orphan `release-meta` branch. `ref-server` reads directly from `raw.githubusercontent.com/GDNDZZK/ref/release-meta`, eliminating unauthenticated GitHub REST API 60 req/hr rate limits and same-day ordering quirks.\n- **Full lightweight release catalog & on-demand release notes (`ListReleases` `summary_only`, `Request::GetReleaseNotes`).** Added backwards-compatible `summary_only` on `Request::ListReleases` and `Request::GetReleaseNotes { tag }` (`PROTOCOL_VERSION = 6` unchanged) with O(1) per-release fetching and zero server-side in-memory release caching (retaining only the 6-hour startup check cooldown and HTTP client reuse). GUI, WebUI, and TUI load and cache the full release catalog in a single request (invalidating on check-for-updates, prerelease toggle, config reload, or disconnect) while always fetching individual release notes fresh on selection; GUI adds an inline catalog search filter.\n- **Unified Release Notes browser & 3-client auto-updater.** Added `UpdateDialog` across GUI and WebUI (and Settings update status/actions), interactive `/update [check | notes [tag] | apply [tag]]` with two-level autocomplete and a clickable TUI footer update indicator, consistent `Stable` / `Pre-release` / `Current` / `Latest` badges, bilingual relative catalog dates + full 24-hour detail timestamps, and non-blocking async update RPCs in `ws.rs`. Official tag releases verify SHA-256 and archive path safety, perform atomic backup/swap with automatic rollback, gracefully suspend and auto-resume interrupted live sessions (`Continue` / `Reprompt`), bypass `FloatingBallWindow` close guards during `UpdateApplying`, harden failed-update process recovery, and open the new version's Release Notes once after restart. Development builds (`-dev`) hide one-click apply while keeping update checks and release notes available. Added `update.check`, `update.prerelease`, and `update.auto_download` configuration.\n- **`ref_update` tool for the built-in `ref` agent.** Added the `ref_update` tool (`status`, `check`, `releases`, `notes`, `apply`) visible by default to the `ref` agent with explicit `Ask` permission gating on `apply`, streaming `liveOutput` download/verify/extract/apply progress, and automatic tool-call settlement and session resume across server restart.\n\n## Global Outbound Proxy & Full Inheritance (`ref-config`, `ref-server`, `ref-tools`, `ref-mcp`, `ref-gui`, `ref-web`)\n\n- **Top-level `proxy` setting with full outbound inheritance.** Added top-level `proxy` in `ref.json` (default `\"system\"`) supporting `\"system\"`, `\"none\"` / `\"direct\"` / `false`, or `http(s)` / `socks4(a)` / `socks5(h)` URLs (with optional credentials and `{env:VAR}` expansion). Inherited automatically by LLM providers whose `options.proxy` is unset / `null` / empty / `\"inherit\"` (per-provider overrides still supported), `webfetch`, remote HTTP MCP servers (loopback `localhost` / `127.0.0.1` / `::1` MCP endpoints stay direct), and the built-in updater.\n- **Clean `/reload` reconnection & UI controls.** Changing top-level `proxy` and reloading config cleanly reconnects affected remote MCP servers without disturbing local stdio MCP processes. Added Global Proxy controls in General settings across `ref-gui` and `ref-web` and defaulted per-provider proxy to **Inherit global proxy (default)**.\n\n## LaTeX Math, CJK-Friendly Emphasis & Rich Content Across All UIs (`ref-web`, `ref-gui`, `ref-tui`)\n\n- **LaTeX math rendering across WebUI, GUI, and TUI.**\n  - **WebUI:** Renders inline (`$...$` / `\\(...\\)`) and display (`$$...$$` / `\\[...\\]`) LaTeX math via lazy-loaded MathJax SVG output inside CSP-safe `<img>` data URLs (zero inline styles, no external requests) with HTML sanitization unit coverage.\n  - **GUI:** Renders display LaTeX math via an ES5 MathJax SVG bundle on a lazily initialized `QJSEngine` worker thread (60 s idle teardown, 4 MiB cache), and upgrades inline math to `UiScale`-aware HiDPI (`>= 2x`, pixel-grid-aligned) SVGs with theme-aware re-rendering and seamless Unicode fallback during streaming, when MathJax is unavailable, or on syntax errors.\n  - **TUI:** Enables `pulldown-cmark` `ENABLE_MATH` with a zero-dependency LaTeX-to-Unicode renderer for inline math and a 2D terminal layout renderer for display formulas.\n- **Borderless block math with hover toolbars (`ref-gui`, `ref-web`).** Unified GUI `MathCard` and WebUI `MathBlock` to a borderless, transparent centered SVG presentation with a hover top-right **Source / Formula** toggle and **Copy** toolbar, switching to a framed LaTeX source card while streaming, when viewing source, or on render errors.\n- **CJK-friendly CommonMark emphasis across all three UIs.** Added CJK-aware emphasis preprocessing/parsing (Unicode 18 `tats-u/markdown-cjk-friendly`) in WebUI, GUI, and TUI so `*` and `~~` delimiters adjacent to CJK punctuation (such as `**“...”**`) render reliably instead of leaving literal markers.\n- **Unified rich-content rendering & touch-draggable WebUI scrollbars.** Extracted shared rich-content renderers (`RichContent.vue`, `RichContent.qml` with `CodeCard`/`MathCard`/`TableCard`, and TUI `render_rich_text`) so Markdown, LaTeX math, syntax-highlighted code, Mermaid diagrams, and tables render consistently across assistant replies, peer/spawn messages, cross-session tool cards, and release notes. WebUI also introduces `ScrollTrack.vue`, a touch-draggable overlay scrollbar across chat, sidebar, dialogs, todos, queue strip, completion popup, and pick lists.\n\n## Cross-Session Folding, Link Validation, Target-Message Jumping & `ResolveSessions` (`ref-proto`, `ref-server`, `ref`, `ref-gui`, `ref-web`)\n\n- **Folded peer/spawn messages with quoted session-name links.** Peer and spawn messages strip transport envelope lines, collapse to a single summary header by default (expandable on click), and split headers (`message from \"...\"` / `created by \"...\"`) across GUI, WebUI, and TUI so only the quoted session name acts as a jump link while clicking the icon, prefix, suffix, or header space toggles folding.\n- **Structured `Part::Tool.meta.{session_id,message_id}` & bidirectional jumping.** Cross-session tools (`send_message`, `create_session`, `resume_session`, `read_session`, `close_session`, `message_status`) attach structured `{ session_id, message_id }` in tool `meta` (zero protocol schema change, with output-parsing fallback for historical records). Clicking a valid cross-session tool target or peer/spawn source name jumps directly to the corresponding message in the target session (both in-window and out-of-window); non-existent or deleted sessions render as plain non-clickable text.\n- **On-demand batched database session link resolution (`Request::ResolveSessions`).** Added backwards-compatible `Request::ResolveSessions { queries }` (`PROTOCOL_VERSION = 6` unchanged) returning `{ resolved: { [query]: session_id | null } }`. Live sessions are checked first, then uncached queries resolve in one batched SQLite primary-key / `sessions_name_nocase` lookup—eliminating the 200-session local cache blind spot across TUI, WebUI (microtask coalescing), and GUI (single-frame coalescing, up to 100 queries per batch) with negative caching, clean invalidation, and silent fallback on older servers.\n\n## Smooth Incremental History & Independent `closed_at` Sorting (`ref-proto`, `ref-server`, `ref`, `ref-gui`, `ref-web`)\n\n- **SQLite schema v5, `closed_at` sorting & immediate close broadcast.** Upgraded SQLite to schema v5 with a dedicated `closed_at` column and three expression composite indexes (`pinned_at DESC, COALESCE(closed_at, updated_at) DESC, id DESC`); closing a live session records `closed_at` without touching `updated_at` and broadcasts immediately, while resuming clears `closed_at`. Added reverse-paging optimization for tail offsets (`offset > total / 2`) and O(1) `total_sessions` tracking.\n- **Additive `HistoryChanged` protocol & zero-flicker incremental UI updates.** Added optional `SessionInfo.closed_at`, `HistoryChange` (`Upserted` / `Deleted` / `Pinned` / `Reload`), and `ServerFrame::HistoryChanged { change, total }` (`PROTOCOL_VERSION = 6` unchanged). GUI and WebUI apply single-row incremental history updates at the top without redundant `ListHistory` RPCs or page cache resets, freeze visible rows while scrolled away, and align sorting to `closed_at ?? updated_at`.\n\n## Tool Cards, Spacing & GUI / WebUI Polish (`ref-gui`, `ref-web`, `ref`)\n\n- **Single-row `grep` / `find` query bars (`QueryBox`), cleaner `grep` headers, generic GUI `liveOutput` & `bash` metadata.** Expanded `grep` and `find` cards feature a single-row horizontally-scrollable query criteria bar showing the copyable pattern and active filters while running, on zero matches, and with results; `grep` card headers across all three clients simplify to display only `pattern`; GUI `ToolBlock` / `OutputSection` render generic `liveOutput` for running tools; expanded `bash` cards display configured `timeout` and `cwd` before completion.\n- **Unified bottom-margin spacing, Lightbox full-viewport zoom & sidebar polish.** Unified conversation spacing across GUI and WebUI under bottom-margin ownership (`blockSpacing: 14 px`, `turnGap: 6 px`, `reasoningGap: 6 px`, conditional `peer`/`spawn` bottom gap `6 px` before reasoning / `14 px` before tool or text, `composerBottomMargin: 12 px`, clipped sticky headers below pinned bars, timestamp-only left user meta with Undo/Copy on the right, inline peer/spawn timestamp & Copy). Expanded zoomed Lightbox images and Mermaid SVGs to fill the full modal viewport with controls layered cleanly on top; moved running-session hover Close buttons to row 2 with `20 px` clearance and smooth pin pull-out animations before unpin reordering.\n- **GUI scaling, HiDPI, paging, wheel, copy & warning fixes (`ref-gui`).** Prevented `QT_SCALE_FACTOR` compounding across self-updates (`REF_GUI_QT_SCALE_BASE` and `launcher.cpp` env stripping); replaced Canvas `ShimmerText` with native `QPainter` `ShimmerTextItem` and upgraded `IconButton` `floatGlyph` / `ThemeToggle` to crisp HiDPI `Canvas` curves; fixed `ProseText` DPR bindings, list-item `Ctrl+C` leading-newline copy bug, and `UiScale`-aware Math/Mermaid rasterization; fixed `loadOlder` (`prependPage`) anchor jumps and Qt 6 `ListView` phantom row-0 overlap via atomic detach/reset; eliminated `CompletionPopup` teardown/non-mono warnings; attached explicit `Qt.Horizontal` + `Qt.Vertical` `WheelHandler`s to `QueryBox`, `ComposerTags`, and `StatusLine`; aligned `ContextMenu` row widths and allowed clicking blank mini-panel header space to toggle the mini composer.\n- **Composer lightbox, `model#variant`, link hover, 7-color agent palette & undo polish.** Added composer attachment lightbox preview without accidental removal; added `model#variant` selection in default model settings; added `ProseText` link hover URL preview with blocked-scheme markers; unified and expanded the default agent palette to 7 colors across TUI, GUI, and WebUI; and smoothed batch undo animations.\n\n## Built-in `ref` Agent, Config Reload, `RunToolNow` & Unified Shortcuts (`ref-config`, `ref-proto`, `ref-server`, `ref`, `ref-gui`, `ref-web`)\n\n- **Built-in `ref` agent, config tools, Skills priority & trimmed prompts.** Added the built-in `ref` self-configuration assistant (`mode: all`, `question`, `reload_config`, `mcp_status`, and `ref_update` enabled by default), fixed Skills resolution priority (`explicit > project > global`; `ref > opencode > .agents > .claude`), and trimmed built-in prompts and tool descriptions to reduce token overhead.\n- **Manual-only configuration reload & safe profile workflows.** Removed automatic `reload_all` from profile save/create/select/delete operations so changes apply only on explicit Reload (`/reload` / `reload_config`); `create_config_file` backs up existing `ref.json` to `ref.json.<n>.bak`; WebUI `ConfigDialog` adds **Set active** matching GUI; fixed GUI model boolean switches (`ConfigEditorController::boolAt()`), `TextButton`/`FormRow` layout, and `BackendConfig` coroutine lifetime guards.\n- **`RunToolNow` & unified `Ctrl+Enter` / `Ctrl+Shift+Enter` / `Esc` shortcuts.** Added `Request::RunToolNow` (`PROTOCOL_VERSION = 6` unchanged) to skip delayed-tool countdowns (`Ctrl+Enter` / `Cmd+Enter` or *Run now*) and unified permission shortcuts across all three clients (`Ctrl+Enter` / `Cmd+Enter` allow once, `Ctrl+Shift+Enter` / `Cmd+Shift+Enter` allow for session, `Esc` deny).\n\n## Packaging, RPATH, CI & Documentation (`gui`, `CI`, `docs`)\n\n- **Linux GUI RPATH fix (`gui/cmake/FixLinuxRpath.cmake`) & package verification.** Added an install-time `patchelf` pass rewriting missing or build-machine-absolute RPATH/RUNPATH entries on deployed shared libraries to `$ORIGIN`-relative paths into `lib/`, and verified packages with `libopengl0` and `libglx0`.\n- **CI & release pipeline speedup and cleanliness.** Enabled `ccache` and MSVC `Embedded` debug info, skipped GUI tests during release packaging (`REF_GUI_BUILD_TESTS=OFF`), parallelized release jobs, moved CI macOS GUI runs to `macos-15`, captured Windows QtTest logs directly without reruns, dropped `QT_FORCE_STDERR_LOGGING`, skipped unsupported Intel macOS `ccache` bottles, and removed flaky preinstalled Linux Microsoft apt sources before `apt-get update`.\n- **GitHub Actions CI (9/9 jobs passed, 0 warning/error annotations):** `fmt + clippy`, `web (types, lint, tests, generated files)`, `test` (`ubuntu-24.04`, `macos-15`, `windows-2025`), `gui` (`ubuntu-24.04`, `windows-2025`, `macos-15`), and `gui tests with ASan and UBSan`.\n- **Documentation updates.** Updated `README.md`, `README.zh-CN.md`, screenshots, and `docs/*.md` (English & Simplified Chinese) for all `v0.2.7` features.\n\n---\n\n# ref 0.2.7（简体中文）\n\n0.2.7 是一次涵盖内置自更新、全局代理、富文本渲染、多会话协同、配置与权限工作流以及全端体验打磨的重要版本：基于无 GitHub API 限流的静态 `release-meta` 分支实现全三端内置更新器与 `ref_update` 智能体工具（支持全量轻量目录与按需拉取单版本详情）；新增顶层全局出站代理与全链路继承；全三端支持原生 LaTeX 数学公式渲染与 CJK 友好的 CommonMark 强调语法；统一跨会话富文本渲染、默认折叠 `peer`/`spawn` 消息、校验跨会话链接并支持双向精准跳转目标消息；新增向后兼容的按需批量查库 `ResolveSessions` 消除 200 条历史缓存盲区；SQLite 升级至 Schema v5 引入独立 `closed_at` 排序与零闪烁增量历史更新；块级公式统一无边框悬浮工具栏、新增 `grep`/`find` 单行横向滚动查询栏（`QueryBox`）与 `bash` 执行前 `timeout`/`cwd` 展示、统一对话块底边距排版；新增内置 `ref` 智能体及 `reload_config`/`mcp_status`/`ref_update` 工具、配置改为显式重载、新增延迟工具立即执行（`RunToolNow`）并统一三端权限快捷键；同步修复 GUI 缩放累乘、高分屏清晰度、列表复制、历史前插重影、`CompletionPopup` 警告与横向滚轮，以及 Linux RPATH 重写与 CI/发布提速。\n\n## 内置自更新器、静态 `release-meta` 目录与 `ref_update` 工具（`ref-proto`、`ref-config`、`ref-server`、`ref-gui`、`ref-web`、`ref`、`.github/`）\n\n- **静态 `release-meta` 元数据分支（`sync-release-meta.py`、`release.yml`、`release-meta.yml`）。** 每次发版自动将按严格 SemVer 2.0.0 降序排列的轻量索引 `index.json`（含 `tag`、`prerelease`、`published_at`、`path`）以及分级单版本 JSON（`releases/{major}/{minor}/{patch}/{release|<pre>}.json`，内嵌 `SHA256SUMS` 校验和）同步至 `release-meta` 孤儿分支。`ref-server` 直连 `raw.githubusercontent.com/GDNDZZK/ref/release-meta`，彻底消除 GitHub REST API 60 次/小时未认证限流与同日排序错乱。\n- **全量轻量版本目录与按需直拉单版本详情（`ListReleases` `summary_only`、`Request::GetReleaseNotes`）。** 在保持 `PROTOCOL_VERSION = 6` 不变的前提下，为 `Request::ListReleases` 新增可选 `summary_only` 并新增 `Request::GetReleaseNotes { tag }`，单版本 O(1) 直拉且服务端不保留版本内存缓存（仅保留 6 小时启动冷却与 HTTP 客户端复用）。GUI、WebUI 与 TUI 一次性拉取并前端缓存完整版本目录（在检查更新、切换预发布开关、重载配置或断连时刷新），点击任意版本时实时按需加载对应更新日志内容（单版本内容永不缓存）；GUI 同步提供目录即时搜索框。\n- **统一更新日志浏览器与三端自动更新。** GUI 与 WebUI 新增统一的 `UpdateDialog` 及设置页更新区块，TUI 新增两级自动补全的 `/update [check | notes [tag] | apply [tag]]`、交互式版本浏览器与可点击底部状态栏更新提示；三端对齐 `正式版` / `预发布` / `当前` / `最新` 徽标、左侧相对时间与右侧本地化完整 24 小时时间戳，并在 `ws.rs` 将更新 RPC 异步派发避免弱网阻塞会话。正式 Tag 构建强制校验 SHA-256 与解压路径安全、原子备份替换（失败自动全量回滚）、静默挂起并在重启后自动恢复被打断的运行中/待确认会话（`Continue` / `Reprompt`）、修复悬浮窗 `FloatingBallWindow` 在更新退出时拦截关闭、加固更新失败进程恢复，并在重启后单窗自动展示新版更新日志；开发版（`-dev`）自动隐藏一键更新按钮并保留检查与浏览功能。同步新增 `update.check`、`update.prerelease`、`update.auto_download` 配置项。\n- **内置 `ref` 智能体专属 `ref_update` 工具。** 新增 `ref_update`（`status`、`check`、`releases`、`notes`、`apply`），默认仅对 `ref` 可见，对 `apply` 启用默认 `Ask` 权限确认，通过 `liveOutput` 实时输出下载/校验/解压/应用进度，并在重启完成后自动结算工具调用并续跑会话。\n\n## 全局出站代理与全链路继承（`ref-config`、`ref-server`、`ref-tools`、`ref-mcp`、`ref-gui`、`ref-web`）\n\n- **顶层 `proxy` 配置与全链路继承。** `ref.json` 新增顶层 `proxy`（默认 `\"system\"`），支持 `\"system\"`、`\"none\"` / `\"direct\"` / `false` 及 `http(s)` / `socks4(a)` / `socks5(h)` 代理地址（支持鉴权与 `{env:VAR}` 展开）；未单独配置 `options.proxy`（或设为 `\"inherit\"`）的 LLM 供应商、`webfetch` 工具、远程 HTTP MCP 服务器（本地回环 `localhost` / `127.0.0.1` / `::1` MCP 强制直连）及内置更新器均自动继承，各供应商仍可单独覆盖。\n- **热重载无感重连与图形界面配置。** 修改顶层 `proxy` 并执行 `/reload` 时自动重连受影响的远程 MCP 服务器且不干扰本地 stdio MCP；`ref-gui` 与 `ref-web` 通用设置新增「全局代理」，供应商代理默认改为「跟随全局代理（默认）」。\n\n## 全三端 LaTeX 数学公式、CJK 友好强调与统一富文本（`ref-web`、`ref-gui`、`ref-tui`）\n\n- **WebUI、GUI、TUI 全三端原生 LaTeX 数学公式渲染。**\n  - **WebUI：** 按需加载 MathJax 将行内（`$...$` / `\\(...\\)`）与块级（`$$...$$` / `\\[...\\]`）公式渲染为无内联样式的 SVG `<img>` 数据 URL，兼容严格 CSP 且不产生外部请求，并补充 HTML 安全过滤单测。\n  - **GUI：** 复用懒初始化 `QJSEngine` 工作线程（60 秒空闲回收、4 MiB 缓存）+ ES5 MathJax SVG 渲染块级公式；行内公式升级为 `UiScale` 联动的高分屏（`>= 2x` 且像素网格对齐）SVG，支持深浅主题自动重绘并在流式/异常时回退 Unicode。\n  - **TUI：** 启用 `pulldown-cmark` `ENABLE_MATH`，零依赖实现行内 LaTeX → Unicode 与块级公式二维终端排版。\n- **块级公式无边框悬浮工具栏（`ref-gui`、`ref-web`）。** GUI `MathCard` 与 WebUI `MathBlock` 统一为无常驻边框、透明居中 SVG 展示，悬停右上角显示「源码 / 公式」与「复制」工具栏；流式、源码态或出错时回退带边框源码卡片。\n- **全三端 CJK 友好 CommonMark 强调语法。** 三端接入 Unicode 18 `tats-u/markdown-cjk-friendly`，确保紧邻中日韩标点的 `*` 与 `~~`（如 `**“...”**`）准确渲染。\n- **统一富文本渲染器与 WebUI 触屏滚动条。** 抽取 `RichContent.vue`、`RichContent.qml`（含 `CodeCard`/`MathCard`/`TableCard`）与 TUI `render_rich_text`，使助手回复、`peer`/`spawn` 消息、跨会话工具卡片与更新日志一致渲染；WebUI 同步新增触屏可拖动覆盖层滚动条 `ScrollTrack.vue`。\n\n## 跨会话折叠、链接校验、目标消息跳转与 `ResolveSessions`（`ref-proto`、`ref-server`、`ref`、`ref-gui`、`ref-web`）\n\n- **`peer`/`spawn` 消息折叠与引号内会话名链接。** 自动剥离协议信封行并默认折叠为单行标题；三端统一仅引号内会话名响应跳转，点击图标、前后缀与标题空白切换折叠。\n- **结构化 `Part::Tool.meta.{session_id,message_id}` 与双向精准跳转。** 跨会话工具（`send_message`、`create_session`、`resume_session`、`read_session`、`close_session`、`message_status`）在 `meta` 中附带 `{ session_id, message_id }`（兼容旧记录输出解析），点击合法会话名可双向精准跳转定位至目标消息（兼容窗口内外分页），无效或已删除会话显示为普通不可点文本。\n- **按需批量查库解析会话链接（`Request::ResolveSessions`）。** 保持 `PROTOCOL_VERSION = 6` 不变，服务端优先匹配在线会话后一次性走 SQLite 主键与 `sessions_name_nocase` 索引批量解析，彻底消除 200 条本地历史缓存盲区；三端同步接入合批、负缓存、精准失效与旧版服务端静默降级。\n\n## 历史列表丝滑增量更新与独立 `closed_at` 排序（`ref-proto`、`ref-server`、`ref`、`ref-gui`、`ref-web`）\n\n- **SQLite Schema v5、`closed_at` 独立排序与关闭即时广播。** 新增 `closed_at` 列与 3 条表达式复合索引（`pinned_at DESC, COALESCE(closed_at, updated_at) DESC, id DESC`），关闭会话写入 `closed_at` 不改动 `updated_at` 并即时广播，恢复会话清除 `closed_at`；服务端新增后半段反向翻页与 O(1) `total_sessions` 计数。\n- **向后兼容 `HistoryChanged` 增量协议与零闪烁刷新。** 新增 `SessionInfo.closed_at`、`HistoryChange` 与 `ServerFrame::HistoryChanged`；GUI 与 WebUI 在顶部原地增量插删改（零多余 `ListHistory` RPC、不重置分页缓存），滚动离开顶部时冻结可见行，排序对齐 `closed_at ?? updated_at`。\n\n## 工具卡片、间距排版与 GUI / WebUI 体验修复（`ref-gui`、`ref-web`、`ref`）\n\n- **`grep`/`find` 单行查询条件栏（`QueryBox`）、精简 `grep` 标题、GUI 通用 `liveOutput` 与 `bash` 执行前元数据。** 展开的 `grep`/`find` 卡片新增单行可横向滚动查询条件栏；三端 `grep` 标题栏统一精简为仅显示 `pattern`；GUI `ToolBlock`/`OutputSection` 补齐运行中工具通用 `liveOutput` 渲染；展开的 `bash` 卡片在结束前即展示 `timeout` 与 `cwd`。\n- **统一底边距排版、全视口灯箱缩放与侧边栏打磨。** GUI 与 WebUI 统一采用纯底边距归属（`blockSpacing: 14 px`、`turnGap: 6 px`、`reasoningGap: 6 px`、`peer`/`spawn` 卡片条件底边距、`composerBottomMargin: 12 px`、吸顶标题下沿裁切防透底、用户消息底栏左侧时间与右侧「撤销 / 复制」、`peer`/`spawn` 标题栏内嵌时间与复制）；灯箱放大支持铺满全视口；运行中会话行悬停关闭按钮移至第二行并配合 `20 px` 净空与平滑拔针动画。\n- **GUI 缩放、高分屏、分页、滚轮、复制与警告彻底修复（`ref-gui`）。** 通过 `REF_GUI_QT_SCALE_BASE` 与 `launcher.cpp` 环境剥离根治自更新重启后 `QT_SCALE_FACTOR` 累乘；原生 `QPainter` 重写 `ShimmerTextItem`，HiDPI `Canvas` 重绘 `floatGlyph` 与 `ThemeToggle`；修复 `ProseText` DPR 绑定与列表项 `Ctrl+C` 多换行问题；以原子解绑重置修复 `loadOlder` 锚点跳顶与 Qt 6 `ListView` 第 0 行重影；彻底消除 `CompletionPopup` 卸载/非等宽 QML 警告；为 `QueryBox`、`ComposerTags`、`StatusLine` 补齐显式 `Qt.Horizontal` + `Qt.Vertical` 双 `WheelHandler`；统一 `ContextMenu` 行宽并支持点击悬浮小窗标题空白切换输入框。\n- **附件灯箱、`model#variant`、链接悬停、7 色调色板与批量撤销优化。** 点击输入框附件打开灯箱不误删；默认模型支持 `model#variant`；`ProseText` 链接悬停展示目标 URL 与禁用协议标记；全三端统一 7 色智能体默认调色板；优化批量撤销动效。\n\n## 内置 `ref` 智能体、手动配置重载、`RunToolNow` 与统一权限快捷键（`ref-config`、`ref-proto`、`ref-server`、`ref`、`ref-gui`、`ref-web`）\n\n- **内置 `ref` 智能体、配置管理工具、Skills 优先级与提示词精简。** 新增内置自配置助手 `ref`（默认启用 `question`、`reload_config`、`mcp_status`、`ref_update`），修复 Skills 优先级覆盖顺序（显式 `> 项目 > 全局`，同级 `ref > opencode > .agents > .claude`），并精简内置提示词与工具描述。\n- **配置仅手动重载与安全多方案工作流。** 移除保存/新建/切换/删除配置时的自动 `reload_all`，仅显式重载时生效；`create_config_file` 备份已有 `ref.json` 为 `ref.json.<n>.bak`；WebUI `ConfigDialog` 对齐 GUI 新增「设为当前」；修复 GUI 布尔开关、`TextButton`/`FormRow` 与 `BackendConfig` 协程守卫。\n- **延迟工具立即执行（`RunToolNow`）与统一权限快捷键。** 新增 `Request::RunToolNow` 支持跳过延迟倒计时，全三端权限快捷键统一为 `Ctrl+Enter`（`Cmd+Enter` 允许本次）、`Ctrl+Shift+Enter`（`Cmd+Shift+Enter` 本会话内允许）与 `Esc`（拒绝）。\n\n## 打包、RPATH、CI 与文档更新（`gui`、`CI`、`docs`）\n\n- **Linux GUI RPATH 修复（`gui/cmake/FixLinuxRpath.cmake`）与包校验。** 安装阶段通过 `patchelf` 将已部署共享库 RPATH/RUNPATH 统一重写为指向 `lib/` 的 `$ORIGIN` 相对路径，校验阶段安装 `libopengl0` 与 `libglx0`。\n- **CI 与发布流程提速与零警告化。** 启用 `ccache` 与 MSVC `Embedded` 调试信息、发布打包跳过 GUI 测试、并行化发布矩阵、CI macOS GUI 迁移至 `macos-15`、Windows QtTest 首轮直出日志、移除 `QT_FORCE_STDERR_LOGGING`、跳过 Intel macOS 不支持的 `ccache` bottle 并清理 Linux 预装不稳定 Microsoft apt 源。\n- **GitHub Actions CI（9/9 任务全部通过，0 error / 0 warning 注解）：** `fmt + clippy`、`web (types, lint, tests, generated files)`、`test`（`ubuntu-24.04`、`macos-15`、`windows-2025`）、`gui`（`ubuntu-24.04`、`windows-2025`、`macos-15`）及 `gui tests with ASan and UBSan`。\n- **文档同步更新。** 同步更新 `README.md`、`README.zh-CN.md`、配图与 `docs/*.md` 中英双语文档。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.2.7-aarch64-apple-darwin.tar.gz",
+      "size": 73254123,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7/ref-all-v0.2.7-aarch64-apple-darwin.tar.gz",
+      "sha256": "35a48f29b79462e1c50237f2866114b501630ca54ce8a1c1a019894a22c9b932"
+    },
+    {
+      "name": "ref-all-v0.2.7-aarch64-pc-windows-msvc.zip",
+      "size": 64203949,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7/ref-all-v0.2.7-aarch64-pc-windows-msvc.zip",
+      "sha256": "201a5694a31f6000dda8143e369c7c69671cbf99fb94aae14dce59ec36589fec"
+    },
+    {
+      "name": "ref-all-v0.2.7-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 78366798,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7/ref-all-v0.2.7-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "e2b85c1d45c199b67ab5570889325846b1661a493c6d3278c9feead44b82164f"
+    },
+    {
+      "name": "ref-all-v0.2.7-x86_64-apple-darwin.tar.gz",
+      "size": 75135570,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7/ref-all-v0.2.7-x86_64-apple-darwin.tar.gz",
+      "sha256": "506a017b6bc0269cde52d9f4ef23694c92b7bf04a6ee3832c94b982315919b67"
+    },
+    {
+      "name": "ref-all-v0.2.7-x86_64-pc-windows-msvc.zip",
+      "size": 62239621,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7/ref-all-v0.2.7-x86_64-pc-windows-msvc.zip",
+      "sha256": "bf9e56bcbbc4be12fd5724aee75dde518ffb7c331bf8be3e85a0bc4945c27ea1"
+    },
+    {
+      "name": "ref-all-v0.2.7-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 79542906,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7/ref-all-v0.2.7-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "463d337c5b1de84f7732c462fe381312c846a139d7a393249f804bbc84e02716"
+    },
+    {
+      "name": "ref-gui-v0.2.7-aarch64-apple-darwin.tar.gz",
+      "size": 61782817,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7/ref-gui-v0.2.7-aarch64-apple-darwin.tar.gz",
+      "sha256": "2879c56f02dea6f2c135b6fc986493753408af89a01b3454e02d306ae1875543"
+    },
+    {
+      "name": "ref-gui-v0.2.7-aarch64-pc-windows-msvc.zip",
+      "size": 53141908,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7/ref-gui-v0.2.7-aarch64-pc-windows-msvc.zip",
+      "sha256": "b2463e0d3c81841d888b716063b5299639b700917bd57b1a7dfdb406a3f9e736"
+    },
+    {
+      "name": "ref-gui-v0.2.7-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 66400196,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7/ref-gui-v0.2.7-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "fed363aa92325143fcae9d0fab27ddfd8d2804f0b9f2cd7fbe4ec7f329f6a4b9"
+    },
+    {
+      "name": "ref-gui-v0.2.7-x86_64-apple-darwin.tar.gz",
+      "size": 63082022,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7/ref-gui-v0.2.7-x86_64-apple-darwin.tar.gz",
+      "sha256": "d053c75fc1421cf775ba42e22188e03818c1b5a70df49322be37dbf8c2f834de"
+    },
+    {
+      "name": "ref-gui-v0.2.7-x86_64-pc-windows-msvc.zip",
+      "size": 50912788,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7/ref-gui-v0.2.7-x86_64-pc-windows-msvc.zip",
+      "sha256": "60b231f68861a40417aff8961279ccfafb99c24a576fa5b0e34869f7dc6de2df"
+    },
+    {
+      "name": "ref-gui-v0.2.7-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 67084651,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7/ref-gui-v0.2.7-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "f183b37e64df94d8993c412355e5ebf7bd85deb3beaeccc496aceb6bfb8a74ad"
+    },
+    {
+      "name": "ref-tui-v0.2.7-aarch64-apple-darwin.tar.gz",
+      "size": 15052205,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7/ref-tui-v0.2.7-aarch64-apple-darwin.tar.gz",
+      "sha256": "879fe5ffe75f0792bc241d260d034d4dec4410c4cedbd69cc3d8c8960306efb2"
+    },
+    {
+      "name": "ref-tui-v0.2.7-aarch64-pc-windows-msvc.zip",
+      "size": 14685842,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7/ref-tui-v0.2.7-aarch64-pc-windows-msvc.zip",
+      "sha256": "1321ae719f8f7ddc512ef82644538bb98a136639b5c6007107731cf97690d301"
+    },
+    {
+      "name": "ref-tui-v0.2.7-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 15701246,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7/ref-tui-v0.2.7-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "a909775b5b101abcbc467ade74d6667a7948abb3c5d23eafcaaaf7ce3744304c"
+    },
+    {
+      "name": "ref-tui-v0.2.7-x86_64-apple-darwin.tar.gz",
+      "size": 16139776,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7/ref-tui-v0.2.7-x86_64-apple-darwin.tar.gz",
+      "sha256": "171e41d1575f3737996baece617f1a8de48615232bc471066e35073c7e9261e1"
+    },
+    {
+      "name": "ref-tui-v0.2.7-x86_64-pc-windows-msvc.zip",
+      "size": 15559872,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7/ref-tui-v0.2.7-x86_64-pc-windows-msvc.zip",
+      "sha256": "ceb216b38dd5c2dabc150d66add319325c3d380976f1aba840d46dc74c3e7212"
+    },
+    {
+      "name": "ref-tui-v0.2.7-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 16684292,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7/ref-tui-v0.2.7-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "7930005ad6011e050427e3f6cfe55817c8bbd4692dec0d817dbb59e2b38c5cea"
+    },
+    {
+      "name": "ref-web-v0.2.7-aarch64-apple-darwin.tar.gz",
+      "size": 19453946,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7/ref-web-v0.2.7-aarch64-apple-darwin.tar.gz",
+      "sha256": "dd5e6970ec85ac1f5a5344559bbe6a797febdd7f34ce686212f2e4997a82b878"
+    },
+    {
+      "name": "ref-web-v0.2.7-aarch64-pc-windows-msvc.zip",
+      "size": 19023527,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7/ref-web-v0.2.7-aarch64-pc-windows-msvc.zip",
+      "sha256": "d3733d6abe61236b10cddca19e4e995fb84a74d8887c2246dee3a696a73739bf"
+    },
+    {
+      "name": "ref-web-v0.2.7-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 19670829,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7/ref-web-v0.2.7-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "7be3fcd863c608fc5a3cad5c37498575a35cb21233f1cb80519e315ef16fdf19"
+    },
+    {
+      "name": "ref-web-v0.2.7-x86_64-apple-darwin.tar.gz",
+      "size": 20316182,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7/ref-web-v0.2.7-x86_64-apple-darwin.tar.gz",
+      "sha256": "f5900e69ca123ff2868ac1f3df3676daeb07390082f7035044c6cd2f7edd8c13"
+    },
+    {
+      "name": "ref-web-v0.2.7-x86_64-pc-windows-msvc.zip",
+      "size": 19770083,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7/ref-web-v0.2.7-x86_64-pc-windows-msvc.zip",
+      "sha256": "ccf36e3451520e6ae98912cdeebe810f36a0435533b8bc89fb8ff05d1149146c"
+    },
+    {
+      "name": "ref-web-v0.2.7-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 20664665,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.7/ref-web-v0.2.7-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "cb91f3bfdc91e957f8032f673d0c901e996e917968e9372867315daf95c0442d"
+    }
+  ]
+}
