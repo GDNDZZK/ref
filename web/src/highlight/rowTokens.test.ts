@@ -97,11 +97,10 @@ describe('rowTokens', () => {
     ]
     expect(await highlightDiffRows(diffRows, 'src/main.rs')).toBeUndefined()
 
-    // Boundary: exact MAX_CHARS (text.length + 1) succeeds, MAX_CHARS + 1 returns undefined.
-    const exactSource: SourceRow[] = [{ number: 1, text: 'a'.repeat(MAX_CHARS - 1), match: false }]
-    expect(await highlightSourceRows(exactSource, 'src/main.rs')).toBeDefined()
+    // Boundary: exact MAX_CHARS succeeds, MAX_CHARS + 1 returns undefined.
+    const exactGaps: SourceRow[] = Array.from({ length: MAX_CHARS }, () => 'gap')
+    expect(await highlightSourceRows(exactGaps, 'src/main.rs')).toHaveLength(MAX_CHARS)
 
-    const overByOneSource: SourceRow[] = [{ number: 1, text: 'a'.repeat(MAX_CHARS - 1), match: false }, 'gap']
-    expect(await highlightSourceRows(overByOneSource, 'src/main.rs')).toBeUndefined()
-  })
+    const overByOneGaps: SourceRow[] = Array.from({ length: MAX_CHARS + 1 }, () => 'gap')
+    expect(await highlightSourceRows(overByOneGaps, 'src/main.rs')).toBeUndefined()
 })
