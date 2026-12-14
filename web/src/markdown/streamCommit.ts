@@ -8,6 +8,7 @@ const CHAR_BACKSLASH = 0x5c
 const CHAR_DOLLAR = 0x24
 
 const BLANK_LINE_RE = /^[ \t\r]*$/
+const TRAILING_BLANK_RE = /[ \t\r]+$/
 const LIST_ITEM_RE = /^ {0,3}(?:[-+*]|[0-9]{1,9}[.)])(?:[ \t\r]|$)/
 const LINK_REF_DEF_RE = /\[[^\]\n]+\]:/
 
@@ -94,7 +95,7 @@ function parseOpeningMath(line: string): MathDelimiter | null {
 }
 
 function closesMath(closeDelim: MathDelimiter, line: string): boolean {
-  const trimmed = line.trimEnd()
+  const trimmed = line.replace(TRAILING_BLANK_RE, '')
   return trimmed.endsWith(closeDelim) && !isEscapedAt(trimmed, trimmed.length - closeDelim.length)
 }
 
@@ -124,7 +125,6 @@ export function findSafeCommitOffset(markdown: string): number {
     if (openFence) {
       if (closesFence(openFence, line)) {
         openFence = null
-        lastNonBlankWasQuote = false
       }
       sawBlank = false
       continue
@@ -133,7 +133,6 @@ export function findSafeCommitOffset(markdown: string): number {
     if (openMath) {
       if (closesMath(openMath, line)) {
         openMath = null
-        lastNonBlankWasQuote = false
       }
       sawBlank = false
       continue

@@ -52,7 +52,7 @@ bool isBlankLine(QStringView line)
 {
 	for(const QChar ch : line)
 	{
-		if(ch != u' ' && ch != u'\t')
+		if(ch != u' ' && ch != u'\t' && ch != u'\r')
 		{
 			return false;
 		}
@@ -163,7 +163,7 @@ std::optional<MathDelimiter> parseOpeningMath(QStringView line)
 bool isClosingMath(QStringView line, MathDelimiter delim)
 {
 	QStringView trimmed = line;
-	while(!trimmed.isEmpty() && (trimmed.back() == u' ' || trimmed.back() == u'\t'))
+	while(!trimmed.isEmpty() && (trimmed.back() == u' ' || trimmed.back() == u'\t' || trimmed.back() == u'\r'))
 	{
 		trimmed = trimmed.chopped(1);
 	}

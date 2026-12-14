@@ -2302,7 +2302,7 @@ void TestToolBlock::mathCardStreamsProgressively()
 	const QString firstValidUrl = card->property("lastValidUrl").toString();
 	QVERIFY(!errorBanner->isVisible());
 
-	const int trialsBeforeInvalid = trialSpy.count();
+	const qsizetype trialsBeforeInvalid = trialSpy.count();
 	card->setProperty("content", u"E = mc^2 + \\frac{1"_s);
 	QTest::qWait(250);
 	QCOMPARE(trialSpy.count(), trialsBeforeInvalid);
@@ -2311,7 +2311,7 @@ void TestToolBlock::mathCardStreamsProgressively()
 	QVERIFY(!errorBanner->isVisible());
 	QVERIFY(card->property("mathError").toString().isEmpty());
 
-	const int trialsBeforeMathError = trialSpy.count();
+	const qsizetype trialsBeforeMathError = trialSpy.count();
 	card->setProperty("content", u"a + b^2^3"_s);
 	QTRY_VERIFY_WITH_TIMEOUT(trialSpy.count() > trialsBeforeMathError, AsyncWaitTimeoutMs);
 	QCOMPARE(trialSpy.last().at(2).toBool(), false);
@@ -2407,7 +2407,7 @@ void TestToolBlock::mermaidCardStreamsProgressively()
 	const QString firstValidUrl = card->property("lastValidDiagramUrl").toString();
 	QVERIFY(!errorBanner->isVisible());
 
-	const int trialsBeforeInvalid = trialSpy.count();
+	const qsizetype trialsBeforeInvalid = trialSpy.count();
 	card->setProperty("content", u"not a valid mermaid diagram %%%%\nline2\nline3"_s);
 	QTRY_VERIFY_WITH_TIMEOUT(trialSpy.count() > trialsBeforeInvalid, AsyncWaitTimeoutMs);
 	QCOMPARE(trialSpy.last().at(2).toBool(), false);
@@ -2424,8 +2424,8 @@ void TestToolBlock::mermaidCardStreamsProgressively()
 	QVERIFY(card->property("showMermaidDiagram").toBool());
 	QVERIFY(!errorBanner->isVisible());
 
-	const int trialsBeforeCpp = trialSpy.count();
-	const int diagramsBeforeCpp = diagramFinishedSpy.count();
+	const qsizetype trialsBeforeCpp = trialSpy.count();
+	const qsizetype diagramsBeforeCpp = diagramFinishedSpy.count();
 	std::unique_ptr<QObject> cppCreated(component.createWithInitialProperties({
 		{u"language"_s, u"cpp"_s},
 		{u"streaming"_s, true},

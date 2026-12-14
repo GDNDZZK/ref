@@ -12,6 +12,7 @@ describe('findSafeCommitOffset', () => {
     ['loose unordered list stays together', '- a\n\n- b', 0],
     ['col-0 non-list paragraph after list commits', '- a\n\nb', 5],
     ['indented continuation after list stays together', '- a\n\n  b', 0],
+    ['tab-indented continuation after list stays together', '- a\n\n\tb\n\n- c', 0],
     ['list context continues across indented continuations', '- a\n\n  b\n\n  c', 0],
     ['loose ordered list stays together, col-0 paragraph after commits', '1. a\n\n2. b\n\nc', 12],
     ['adjacent blockquotes stay together', '> q\n\n> r', 0],
