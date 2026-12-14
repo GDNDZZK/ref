@@ -1,0 +1,960 @@
+#include "session/markdown_importer.h"
+
+#include <QByteArray>
+#include <QFont>
+#include <QTextBlock>
+#include <QTextBlockFormat>
+#include <QTextCharFormat>
+#include <QTextCursor>
+#include <QTextDocument>
+#include <QTextLength>
+#include <QTextList>
+#include <QTextListFormat>
+#include <QTextTable>
+#include <QTextTableCell>
+#include <QTextTableFormat>
+#include <QtGlobal>
+
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <utility>
+
+#include "md4c.h"
+
+extern "C" {
+#include "entity.h"
+}
+
+using namespace Qt::StringLiterals;
+
+namespace refgui::session
+{
+
+namespace
+{
+
+constexpr unsigned ParserFlags =
+	MD_FLAG_TABLES
+	| MD_FLAG_STRIKETHROUGH
+	| MD_FLAG_TASKLISTS
+	| MD_FLAG_PERMISSIVEURLAUTOLINKS
+	| MD_FLAG_NOHTML;
+
+constexpr qreal BlockQuoteIndent = 20.0;
+constexpr qreal TableBorderWidth = 1.0;
+constexpr qreal TableCellPadding = 4.0;
+constexpr uint32_t MaxUnicodeCodePoint = 0x10FFFFu;
+constexpr uint32_t SurrogateStart = 0xD800u;
+constexpr uint32_t SurrogateEnd = 0xDFFFu;
+constexpr char16_t ReplacementChar = 0xFFFD;
+constexpr char16_t HardLineBreakChar = 0x2028;
+
+struct ListLevel
+{
+	QTextListFormat format;
+	QTextList* list = nullptr;
+};
+
+struct ListItemState
+{
+	bool isTask = false;
+	bool taskChecked = false;
+	bool firstBlockUsed = false;
+	bool hasAnyChildBlock = false;
+	bool inImplicitTightPara = false;
+};
+
+struct ImageSpanState
+{
+	int startPos = 0;
+	QString src;
+};
+
+QString decodeNumericEntity(const char* text, MD_SIZE size)
+{
+	const bool isHex = size >= 5 && (text[2] == 'x' || text[2] == 'X');
+	const MD_SIZE startIdx = isHex ? 3u : 2u;
+	const uint32_t base = isHex ? 16u : 10u;
+
+	uint32_t codepoint = 0;
+	bool overflow = false;
+	bool hasDigit = false;
+	for(MD_SIZE i = startIdx; i + 1 < size; ++i)
+	{
+		const char c = text[i];
+		uint32_t digit = 0;
+		if(c >= '0' && c <= '9')
+		{
+			digit = static_cast<uint32_t>(c - '0');
+		}
+		else if(isHex && c >= 'a' && c <= 'f')
+		{
+			digit = static_cast<uint32_t>(c - 'a' + 10);
+		}
+		else if(isHex && c >= 'A' && c <= 'F')
+		{
+			digit = static_cast<uint32_t>(c - 'A' + 10);
+		}
+		else
+		{
+			return QString::fromUtf8(text, static_cast<qsizetype>(size));
+		}
+
+		hasDigit = true;
+		if(codepoint > (MaxUnicodeCodePoint - digit) / base)
+		{
+			overflow = true;
+			break;
+		}
+		codepoint = codepoint * base + digit;
+	}
+
+	if(!hasDigit)
+	{
+		return QString::fromUtf8(text, static_cast<qsizetype>(size));
+	}
+	if(overflow || codepoint == 0 || codepoint > MaxUnicodeCodePoint
+	   || (codepoint >= SurrogateStart && codepoint <= SurrogateEnd))
+	{
+		return QString(QChar(ReplacementChar));
+	}
+	const char32_t ucs4 = static_cast<char32_t>(codepoint);
+	return QString::fromUcs4(&ucs4, 1);
+}
+
+QString decodeEntity(const char* text, MD_SIZE size)
+{
+	if(size >= 4 && text[0] == '&' && text[1] == '#' && text[size - 1] == ';')
+	{
+		return decodeNumericEntity(text, size);
+	}
+
+	const ENTITY* ent = entity_lookup(text, static_cast<size_t>(size));
+	if(ent == nullptr)
+	{
+		return QString::fromUtf8(text, static_cast<qsizetype>(size));
+	}
+
+	QString out;
+	const char32_t first = static_cast<char32_t>(ent->codepoints[0]);
+	out += QString::fromUcs4(&first, 1);
+	if(ent->codepoints[1] != 0)
+	{
+		const char32_t second = static_cast<char32_t>(ent->codepoints[1]);
+		out += QString::fromUcs4(&second, 1);
+	}
+	return out;
+}
+
+QString resolveAttribute(const MD_ATTRIBUTE& attr)
+{
+	if(attr.text == nullptr || attr.size == 0)
+	{
+		return {};
+	}
+	QString out;
+	for(MD_SIZE i = 0; attr.substr_offsets[i] < attr.size; ++i)
+	{
+		const MD_OFFSET segStart = attr.substr_offsets[i];
+		const MD_OFFSET segEnd = attr.substr_offsets[i + 1];
+		const MD_SIZE segLen = segEnd - segStart;
+		switch(attr.substr_types[i])
+		{
+		case MD_TEXT_ENTITY:
+			out += decodeEntity(attr.text + segStart, segLen);
+			break;
+		case MD_TEXT_NULLCHAR:
+			out += QChar(ReplacementChar);
+			break;
+		default:
+			out += QString::fromUtf8(attr.text + segStart, static_cast<qsizetype>(segLen));
+			break;
+		}
+	}
+	return out;
+}
+
+std::optional<qsizetype> decodeMathIndex(QStringView digits)
+{
+	if(digits.isEmpty())
+	{
+		return std::nullopt;
+	}
+	quint64 index = 0;
+	int shift = 0;
+	for(const QChar ch : digits)
+	{
+		const char16_t code = ch.unicode();
+		if(code < MathPlaceholderDigitBase || code > MathPlaceholderDigitBase + 0xF)
+		{
+			return std::nullopt;
+		}
+		if(shift >= 60)
+		{
+			return std::nullopt;
+		}
+		index |= static_cast<quint64>(code - MathPlaceholderDigitBase) << shift;
+		shift += 4;
+	}
+	if(index > static_cast<quint64>(std::numeric_limits<qsizetype>::max()))
+	{
+		return std::nullopt;
+	}
+	return static_cast<qsizetype>(index);
+}
+
+Qt::Alignment alignmentFor(MD_ALIGN align)
+{
+	switch(align)
+	{
+	case MD_ALIGN_LEFT:
+		return Qt::AlignLeft;
+	case MD_ALIGN_CENTER:
+		return Qt::AlignCenter;
+	case MD_ALIGN_RIGHT:
+		return Qt::AlignRight;
+	default:
+		return {};
+	}
+}
+
+struct ImporterState
+{
+	ImporterState(
+		QTextDocument* doc,
+		QTextCursor cur,
+		const MarkdownStyle& st,
+		const ImportContext& ctx,
+		const QList<InlineMathToken>& tokens)
+		: document(doc)
+		, cursor(std::move(cur))
+		, style(st)
+		, context(ctx)
+		, mathTokens(tokens)
+	{
+		charFormatStack.push_back(QTextCharFormat{});
+	}
+
+	QTextDocument* document = nullptr;
+	QTextCursor cursor;
+	const MarkdownStyle& style;
+	const ImportContext& context;
+	const QList<InlineMathToken>& mathTokens;
+	QList<InlineMathAnchor> anchors;
+	QList<QTextCharFormat> charFormatStack;
+	QList<ListLevel> listStack;
+	QList<ListItemState> listItemStack;
+	QList<ImageSpanState> imageSpanStack;
+	QTextTable* currentTable = nullptr;
+	int tableRow = -1;
+	int tableCol = -1;
+	int blockquoteDepth = 0;
+	bool isFreshEmptyBlock = true;
+	bool inExplicitLeafBlock = false;
+	bool inCodeBlock = false;
+	bool pendingCodeNewline = false;
+	QTextBlockFormat codeBlockFormat;
+	QTextCharFormat codeCharFormat;
+	QString textBuffer;
+	bool textBufferIsCode = false;
+
+	qreal paragraphMargin() const
+	{
+		const int pt = document->defaultFont().pointSize();
+		return pt > 0 ? static_cast<qreal>(pt * 2 / 3) : 0.0;
+	}
+
+	void applyContainerBlockProperties(QTextBlockFormat& blockFmt, bool applyMargins) const
+	{
+		if(blockquoteDepth > 0)
+		{
+			blockFmt.setProperty(QTextFormat::BlockQuoteLevel, blockquoteDepth);
+			blockFmt.setLeftMargin(BlockQuoteIndent * static_cast<qreal>(blockquoteDepth));
+		}
+		if(applyMargins)
+		{
+			const qreal margin = paragraphMargin();
+			if(margin > 0.0)
+			{
+				blockFmt.setTopMargin(margin);
+				blockFmt.setBottomMargin(margin);
+			}
+		}
+	}
+
+	void pushLinkFormat(const QString& href)
+	{
+		QTextCharFormat fmt = charFormatStack.back();
+		fmt.setAnchor(true);
+		fmt.setAnchorHref(href);
+		fmt.setFontUnderline(true);
+		if(style.linkColor.isValid())
+		{
+			fmt.setForeground(style.linkColor);
+		}
+		charFormatStack.push_back(fmt);
+	}
+
+	void clearTightParagraphFlag()
+	{
+		if(!listItemStack.isEmpty())
+		{
+			listItemStack.back().inImplicitTightPara = false;
+		}
+	}
+
+	void startLeafBlock(const QTextBlockFormat& blockFmt, const QTextCharFormat& charFmt)
+	{
+		QTextBlockFormat effectiveFmt = blockFmt;
+		bool attachToList = false;
+		if(!listItemStack.isEmpty())
+		{
+			ListItemState& item = listItemStack.back();
+			item.hasAnyChildBlock = true;
+			if(!item.firstBlockUsed)
+			{
+				item.firstBlockUsed = true;
+				attachToList = true;
+				if(item.isTask)
+				{
+					effectiveFmt.setMarker(item.taskChecked
+					                           ? QTextBlockFormat::MarkerType::Checked
+					                           : QTextBlockFormat::MarkerType::Unchecked);
+				}
+			}
+			else
+			{
+				effectiveFmt.setIndent(static_cast<int>(listStack.size()));
+			}
+		}
+
+		if(isFreshEmptyBlock)
+		{
+			cursor.setBlockFormat(effectiveFmt);
+			cursor.setBlockCharFormat(charFmt);
+			isFreshEmptyBlock = false;
+		}
+		else
+		{
+			cursor.insertBlock(effectiveFmt, charFmt);
+		}
+		cursor.setCharFormat(charFmt);
+
+		if(attachToList && !listStack.isEmpty())
+		{
+			ListLevel& level = listStack.back();
+			if(level.list == nullptr)
+			{
+				level.list = cursor.createList(level.format);
+			}
+			else
+			{
+				level.list->add(cursor.block());
+			}
+		}
+	}
+
+	void ensureLeafBlock()
+	{
+		if(!inExplicitLeafBlock && !listItemStack.isEmpty() && !listItemStack.back().inImplicitTightPara)
+		{
+			QTextBlockFormat blockFmt;
+			applyContainerBlockProperties(blockFmt, false);
+			startLeafBlock(blockFmt, charFormatStack.back());
+			listItemStack.back().inImplicitTightPara = true;
+		}
+	}
+
+	void flushTextBuffer()
+	{
+		if(textBuffer.isEmpty())
+		{
+			return;
+		}
+		if(context.cjkEmphasis)
+		{
+			textBuffer.remove(CjkEmphasisSentinel);
+		}
+		if(textBuffer.isEmpty())
+		{
+			return;
+		}
+		if(textBufferIsCode || !context.mathPlaceholders || mathTokens.isEmpty())
+		{
+			cursor.insertText(textBuffer, charFormatStack.back());
+			textBuffer.clear();
+			return;
+		}
+
+		qsizetype pos = 0;
+		while(pos < textBuffer.size())
+		{
+			const qsizetype openPos = textBuffer.indexOf(MathPlaceholderOpen, pos);
+			if(openPos < 0)
+			{
+				cursor.insertText(textBuffer.sliced(pos), charFormatStack.back());
+				break;
+			}
+			if(openPos > pos)
+			{
+				cursor.insertText(textBuffer.sliced(pos, openPos - pos), charFormatStack.back());
+			}
+			const qsizetype closePos = textBuffer.indexOf(MathPlaceholderClose, openPos + 1);
+			if(closePos < 0)
+			{
+				cursor.insertText(textBuffer.sliced(openPos), charFormatStack.back());
+				break;
+			}
+			const std::optional<qsizetype> tokenIdx = decodeMathIndex(
+				QStringView(textBuffer).sliced(openPos + 1, closePos - openPos - 1));
+			if(tokenIdx && *tokenIdx >= 0 && *tokenIdx < mathTokens.size())
+			{
+				const InlineMathToken& token = mathTokens.at(*tokenIdx);
+				const int start = cursor.position();
+				cursor.insertText(token.fallback, charFormatStack.back());
+				const int length = cursor.position() - start;
+				anchors.append(InlineMathAnchor{token.tex, start, length});
+			}
+			else
+			{
+				cursor.insertText(textBuffer.sliced(openPos, closePos - openPos + 1), charFormatStack.back());
+			}
+			pos = closePos + 1;
+		}
+		textBuffer.clear();
+	}
+
+	int enterBlock(MD_BLOCKTYPE type, const void* detail)
+	{
+		flushTextBuffer();
+		switch(type)
+		{
+		case MD_BLOCK_DOC:
+		case MD_BLOCK_THEAD:
+		case MD_BLOCK_TBODY:
+			break;
+		case MD_BLOCK_QUOTE:
+		{
+			clearTightParagraphFlag();
+			if(!listItemStack.isEmpty())
+			{
+				listItemStack.back().hasAnyChildBlock = true;
+			}
+			++blockquoteDepth;
+			QTextCharFormat fmt = charFormatStack.back();
+			if(style.quoteColor.isValid())
+			{
+				fmt.setForeground(style.quoteColor);
+			}
+			charFormatStack.push_back(fmt);
+			break;
+		}
+		case MD_BLOCK_UL:
+		{
+			clearTightParagraphFlag();
+			if(!listItemStack.isEmpty())
+			{
+				listItemStack.back().hasAnyChildBlock = true;
+			}
+			QTextListFormat listFmt;
+			listFmt.setStyle(QTextListFormat::ListDisc);
+			listFmt.setIndent(static_cast<int>(listStack.size()) + 1);
+			listStack.push_back({listFmt, nullptr});
+			break;
+		}
+		case MD_BLOCK_OL:
+		{
+			clearTightParagraphFlag();
+			if(!listItemStack.isEmpty())
+			{
+				listItemStack.back().hasAnyChildBlock = true;
+			}
+			const auto* olDetail = static_cast<const MD_BLOCK_OL_DETAIL*>(detail);
+			QTextListFormat listFmt;
+			listFmt.setStyle(QTextListFormat::ListDecimal);
+			listFmt.setStart(static_cast<int>(olDetail->start));
+			listFmt.setIndent(static_cast<int>(listStack.size()) + 1);
+			listStack.push_back({listFmt, nullptr});
+			break;
+		}
+		case MD_BLOCK_LI:
+		{
+			const auto* liDetail = static_cast<const MD_BLOCK_LI_DETAIL*>(detail);
+			ListItemState item;
+			item.isTask = (liDetail->is_task != 0);
+			item.taskChecked = item.isTask && (liDetail->task_mark != ' ');
+			listItemStack.push_back(item);
+			break;
+		}
+		case MD_BLOCK_HR:
+		{
+			clearTightParagraphFlag();
+			QTextBlockFormat blockFmt;
+			applyContainerBlockProperties(blockFmt, false);
+			blockFmt.setProperty(QTextFormat::BlockTrailingHorizontalRulerWidth,
+			                     QTextLength(QTextLength::PercentageLength, 100.0));
+			startLeafBlock(blockFmt, charFormatStack.back());
+			break;
+		}
+		case MD_BLOCK_H:
+		{
+			clearTightParagraphFlag();
+			const auto* hDetail = static_cast<const MD_BLOCK_H_DETAIL*>(detail);
+			const int level = static_cast<int>(hDetail->level);
+			QTextBlockFormat blockFmt;
+			blockFmt.setHeadingLevel(level);
+			applyContainerBlockProperties(blockFmt, true);
+			QTextCharFormat charFmt = charFormatStack.back();
+			charFmt.setFontWeight(QFont::Bold);
+			charFmt.setProperty(QTextFormat::FontSizeAdjustment, 4 - level);
+			charFormatStack.push_back(charFmt);
+			inExplicitLeafBlock = true;
+			startLeafBlock(blockFmt, charFmt);
+			break;
+		}
+		case MD_BLOCK_CODE:
+		{
+			clearTightParagraphFlag();
+			inCodeBlock = true;
+			pendingCodeNewline = false;
+			codeBlockFormat = QTextBlockFormat{};
+			applyContainerBlockProperties(codeBlockFormat, false);
+			codeCharFormat = charFormatStack.back();
+			codeCharFormat.setFontFamilies({style.monoFamily});
+			codeCharFormat.setFontFixedPitch(true);
+			if(style.codeBackground.isValid())
+			{
+				codeBlockFormat.setBackground(style.codeBackground);
+				codeCharFormat.setBackground(style.codeBackground);
+			}
+			inExplicitLeafBlock = true;
+			startLeafBlock(codeBlockFormat, codeCharFormat);
+			if(!listStack.isEmpty())
+			{
+				codeBlockFormat.setIndent(static_cast<int>(listStack.size()));
+			}
+			break;
+		}
+		case MD_BLOCK_P:
+		{
+			clearTightParagraphFlag();
+			QTextBlockFormat blockFmt;
+			applyContainerBlockProperties(blockFmt, true);
+			inExplicitLeafBlock = true;
+			startLeafBlock(blockFmt, charFormatStack.back());
+			break;
+		}
+		case MD_BLOCK_TABLE:
+		{
+			clearTightParagraphFlag();
+			if(!listItemStack.isEmpty())
+			{
+				listItemStack.back().hasAnyChildBlock = true;
+				listItemStack.back().firstBlockUsed = true;
+			}
+			if(!isFreshEmptyBlock)
+			{
+				cursor.insertBlock(QTextBlockFormat{}, QTextCharFormat{});
+			}
+			QTextTableFormat tableFmt;
+			tableFmt.setBorder(TableBorderWidth);
+			tableFmt.setBorderStyle(QTextFrameFormat::BorderStyle_Solid);
+			tableFmt.setCellPadding(TableCellPadding);
+			currentTable = cursor.insertTable(1, 1, tableFmt);
+			tableRow = -1;
+			tableCol = -1;
+			isFreshEmptyBlock = false;
+			break;
+		}
+		case MD_BLOCK_TR:
+		{
+			++tableRow;
+			tableCol = -1;
+			if(tableRow >= currentTable->rows())
+			{
+				currentTable->appendRows(1);
+			}
+			break;
+		}
+		case MD_BLOCK_TH:
+		case MD_BLOCK_TD:
+		{
+			++tableCol;
+			if(tableCol >= currentTable->columns())
+			{
+				currentTable->appendColumns(1);
+			}
+			cursor = currentTable->cellAt(tableRow, tableCol).firstCursorPosition();
+			const auto* tdDetail = static_cast<const MD_BLOCK_TD_DETAIL*>(detail);
+			const Qt::Alignment align = alignmentFor(tdDetail->align);
+			if(align != Qt::Alignment{})
+			{
+				QTextBlockFormat cellBlockFmt;
+				cellBlockFmt.setAlignment(align);
+				cursor.setBlockFormat(cellBlockFmt);
+			}
+			QTextCharFormat cellCharFmt = charFormatStack.back();
+			if(type == MD_BLOCK_TH)
+			{
+				cellCharFmt.setFontWeight(QFont::Bold);
+			}
+			charFormatStack.push_back(cellCharFmt);
+			cursor.setCharFormat(cellCharFmt);
+			inExplicitLeafBlock = true;
+			break;
+		}
+		default:
+			break;
+		}
+		return 0;
+	}
+
+	int leaveBlock(MD_BLOCKTYPE type)
+	{
+		flushTextBuffer();
+		switch(type)
+		{
+		case MD_BLOCK_DOC:
+		case MD_BLOCK_HR:
+		case MD_BLOCK_THEAD:
+		case MD_BLOCK_TBODY:
+		case MD_BLOCK_TR:
+			break;
+		case MD_BLOCK_QUOTE:
+			charFormatStack.pop_back();
+			--blockquoteDepth;
+			break;
+		case MD_BLOCK_UL:
+		case MD_BLOCK_OL:
+			listStack.pop_back();
+			break;
+		case MD_BLOCK_LI:
+			if(!listItemStack.back().hasAnyChildBlock)
+			{
+				QTextBlockFormat blockFmt;
+				applyContainerBlockProperties(blockFmt, false);
+				startLeafBlock(blockFmt, charFormatStack.back());
+			}
+			listItemStack.pop_back();
+			break;
+		case MD_BLOCK_H:
+			charFormatStack.pop_back();
+			inExplicitLeafBlock = false;
+			break;
+		case MD_BLOCK_CODE:
+			inCodeBlock = false;
+			pendingCodeNewline = false;
+			inExplicitLeafBlock = false;
+			break;
+		case MD_BLOCK_P:
+			inExplicitLeafBlock = false;
+			break;
+		case MD_BLOCK_TABLE:
+			currentTable = nullptr;
+			tableRow = -1;
+			tableCol = -1;
+			cursor.movePosition(QTextCursor::End);
+			isFreshEmptyBlock = true;
+			break;
+		case MD_BLOCK_TH:
+		case MD_BLOCK_TD:
+			charFormatStack.pop_back();
+			inExplicitLeafBlock = false;
+			break;
+		default:
+			break;
+		}
+		return 0;
+	}
+
+	int enterSpan(MD_SPANTYPE type, const void* detail)
+	{
+		flushTextBuffer();
+		ensureLeafBlock();
+		switch(type)
+		{
+		case MD_SPAN_EM:
+		{
+			QTextCharFormat fmt = charFormatStack.back();
+			fmt.setFontItalic(true);
+			charFormatStack.push_back(fmt);
+			break;
+		}
+		case MD_SPAN_STRONG:
+		{
+			QTextCharFormat fmt = charFormatStack.back();
+			fmt.setFontWeight(QFont::Bold);
+			charFormatStack.push_back(fmt);
+			break;
+		}
+		case MD_SPAN_DEL:
+		{
+			QTextCharFormat fmt = charFormatStack.back();
+			fmt.setFontStrikeOut(true);
+			charFormatStack.push_back(fmt);
+			break;
+		}
+		case MD_SPAN_A:
+		{
+			const auto* aDetail = static_cast<const MD_SPAN_A_DETAIL*>(detail);
+			pushLinkFormat(resolveAttribute(aDetail->href));
+			break;
+		}
+		case MD_SPAN_IMG:
+		{
+			const auto* imgDetail = static_cast<const MD_SPAN_IMG_DETAIL*>(detail);
+			const QString src = resolveAttribute(imgDetail->src);
+			imageSpanStack.push_back({cursor.position(), src});
+			pushLinkFormat(src);
+			break;
+		}
+		case MD_SPAN_CODE:
+		{
+			QTextCharFormat fmt = charFormatStack.back();
+			fmt.setFontFamilies({style.monoFamily});
+			fmt.setFontFixedPitch(true);
+			if(style.codeBackground.isValid())
+			{
+				fmt.setBackground(style.codeBackground);
+			}
+			charFormatStack.push_back(fmt);
+			break;
+		}
+		default:
+			break;
+		}
+		return 0;
+	}
+
+	int leaveSpan(MD_SPANTYPE type)
+	{
+		flushTextBuffer();
+		switch(type)
+		{
+		case MD_SPAN_EM:
+		case MD_SPAN_STRONG:
+		case MD_SPAN_DEL:
+		case MD_SPAN_A:
+		case MD_SPAN_CODE:
+			charFormatStack.pop_back();
+			break;
+		case MD_SPAN_IMG:
+		{
+			const ImageSpanState img = imageSpanStack.takeLast();
+			if(cursor.position() == img.startPos)
+			{
+				cursor.insertText(img.src, charFormatStack.back());
+			}
+			charFormatStack.pop_back();
+			break;
+		}
+		default:
+			break;
+		}
+		return 0;
+	}
+
+	int onText(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size)
+	{
+		if(size == 0)
+		{
+			return 0;
+		}
+		if(inCodeBlock)
+		{
+			if(size == 1 && text[0] == '\n')
+			{
+				if(pendingCodeNewline)
+				{
+					cursor.insertBlock(codeBlockFormat, codeCharFormat);
+					cursor.setCharFormat(codeCharFormat);
+				}
+				pendingCodeNewline = true;
+				return 0;
+			}
+			if(pendingCodeNewline)
+			{
+				cursor.insertBlock(codeBlockFormat, codeCharFormat);
+				cursor.setCharFormat(codeCharFormat);
+				pendingCodeNewline = false;
+			}
+			if(type == MD_TEXT_NULLCHAR)
+			{
+				cursor.insertText(QString(QChar(ReplacementChar)), codeCharFormat);
+			}
+			else
+			{
+				QString chunk = QString::fromUtf8(text, static_cast<qsizetype>(size));
+				if(context.cjkEmphasis)
+				{
+					chunk.remove(CjkEmphasisSentinel);
+				}
+				cursor.insertText(chunk, codeCharFormat);
+			}
+			return 0;
+		}
+
+		ensureLeafBlock();
+		switch(type)
+		{
+		case MD_TEXT_NORMAL:
+			if(textBufferIsCode && !textBuffer.isEmpty())
+			{
+				flushTextBuffer();
+			}
+			textBufferIsCode = false;
+			textBuffer += QString::fromUtf8(text, static_cast<qsizetype>(size));
+			break;
+		case MD_TEXT_CODE:
+			if(!textBufferIsCode && !textBuffer.isEmpty())
+			{
+				flushTextBuffer();
+			}
+			textBufferIsCode = true;
+			textBuffer += QString::fromUtf8(text, static_cast<qsizetype>(size));
+			break;
+		case MD_TEXT_ENTITY:
+			flushTextBuffer();
+			cursor.insertText(decodeEntity(text, size), charFormatStack.back());
+			break;
+		case MD_TEXT_BR:
+			flushTextBuffer();
+			cursor.insertText(QString(QChar(HardLineBreakChar)), charFormatStack.back());
+			break;
+		case MD_TEXT_SOFTBR:
+			flushTextBuffer();
+			cursor.insertText(u" "_s, charFormatStack.back());
+			break;
+		case MD_TEXT_NULLCHAR:
+			flushTextBuffer();
+			cursor.insertText(QString(QChar(ReplacementChar)), charFormatStack.back());
+			break;
+		default:
+			break;
+		}
+		return 0;
+	}
+};
+
+int enterBlockCallback(MD_BLOCKTYPE type, void* detail, void* userdata)
+{
+	return static_cast<ImporterState*>(userdata)->enterBlock(type, detail);
+}
+
+int leaveBlockCallback(MD_BLOCKTYPE type, void* /*detail*/, void* userdata)
+{
+	return static_cast<ImporterState*>(userdata)->leaveBlock(type);
+}
+
+int enterSpanCallback(MD_SPANTYPE type, void* detail, void* userdata)
+{
+	return static_cast<ImporterState*>(userdata)->enterSpan(type, detail);
+}
+
+int leaveSpanCallback(MD_SPANTYPE type, void* /*detail*/, void* userdata)
+{
+	return static_cast<ImporterState*>(userdata)->leaveSpan(type);
+}
+
+int textCallback(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* userdata)
+{
+	return static_cast<ImporterState*>(userdata)->onText(type, text, size);
+}
+
+ImportResult runImport(
+	QTextDocument* document,
+	QTextCursor& cursor,
+	QStringView markdown,
+	const MarkdownStyle& style,
+	const ImportContext& context)
+{
+	const PreparedMarkdown prepared = prepareMarkdown(markdown, context.cjkEmphasis, context.mathPlaceholders);
+	ImporterState state(document, cursor, style, context, prepared.inlineMath);
+
+	if(!prepared.text.isEmpty())
+	{
+		const QByteArray utf8 = prepared.text.toUtf8();
+		MD_PARSER parser{};
+		parser.abi_version = 0;
+		parser.flags = ParserFlags;
+		parser.enter_block = &enterBlockCallback;
+		parser.leave_block = &leaveBlockCallback;
+		parser.enter_span = &enterSpanCallback;
+		parser.leave_span = &leaveSpanCallback;
+		parser.text = &textCallback;
+		const int rc = md_parse(utf8.constData(), static_cast<MD_SIZE>(utf8.size()), &parser, &state);
+		if(rc != 0)
+			qFatal("md_parse failed: %d", rc);
+		state.flushTextBuffer();
+	}
+
+	const int nextBlockNumber = state.isFreshEmptyBlock
+	                              ? state.cursor.block().blockNumber()
+	                              : document->lastBlock().blockNumber() + 1;
+	return {std::move(state.anchors), nextBlockNumber};
+}
+
+} // namespace
+
+ImportContext importContextFor(QStringView wholeSource)
+{
+	return {
+		!wholeSource.contains(CjkEmphasisSentinel),
+		!wholeSource.contains(MathPlaceholderOpen) && !wholeSource.contains(MathPlaceholderClose),
+	};
+}
+
+ImportResult importMarkdown(
+	QTextDocument* document,
+	QStringView markdown,
+	const MarkdownStyle& style,
+	const ImportContext& context)
+{
+	Q_ASSERT(document != nullptr);
+	document->clear();
+	QTextCursor cursor(document);
+	cursor.beginEditBlock();
+	const ImportResult result = runImport(document, cursor, markdown, style, context);
+	cursor.endEditBlock();
+	return result;
+}
+
+ImportResult appendMarkdown(
+	QTextDocument* document,
+	int fromBlockNumber,
+	QStringView markdown,
+	const MarkdownStyle& style,
+	const ImportContext& context)
+{
+	Q_ASSERT(document != nullptr);
+	Q_ASSERT(fromBlockNumber >= 0 && fromBlockNumber <= document->blockCount());
+
+	QTextCursor cursor(document);
+	cursor.beginEditBlock();
+	if(fromBlockNumber == document->blockCount())
+	{
+		cursor.movePosition(QTextCursor::End);
+		cursor.insertBlock(QTextBlockFormat{}, QTextCharFormat{});
+	}
+	else
+	{
+		const QTextBlock block = document->findBlockByNumber(fromBlockNumber);
+		cursor.setPosition(block.position());
+		const int endPos = document->characterCount() - 1;
+		if(endPos > block.position())
+		{
+			cursor.setPosition(endPos, QTextCursor::KeepAnchor);
+			cursor.removeSelectedText();
+		}
+		cursor.setBlockFormat(QTextBlockFormat{});
+		cursor.setBlockCharFormat(QTextCharFormat{});
+	}
+
+	const ImportResult result = runImport(document, cursor, markdown, style, context);
+	cursor.endEditBlock();
+	return result;
+}
+
+} // namespace refgui::session

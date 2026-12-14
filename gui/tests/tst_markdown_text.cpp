@@ -1,11 +1,17 @@
 #include "session/markdown_text.h"
+#include "session/markdown_importer.h"
+#include "session/stream_commit.h"
 
+#include <QColor>
 #include <QFont>
 #include <QGuiApplication>
 #include <QRandomGenerator>
 #include <QTextBlock>
 #include <QTextDocument>
 #include <QTextFragment>
+#include <QTextFrame>
+#include <QTextList>
+#include <QTextTable>
 #include <QtTest>
 
 #include <algorithm>
@@ -17,6 +23,13 @@ using refgui::session::markdownForDisplay;
 using refgui::session::prepareInlineMath;
 using refgui::session::PreparedInlineMath;
 using refgui::session::stripCjkEmphasisSentinel;
+using refgui::session::appendMarkdown;
+using refgui::session::findSafeCommitOffset;
+using refgui::session::ImportContext;
+using refgui::session::importContextFor;
+using refgui::session::importMarkdown;
+using refgui::session::ImportResult;
+using refgui::session::MarkdownStyle;
 
 class TestMarkdownText : public QObject
 {
@@ -43,6 +56,21 @@ private slots:
 	void cjkFriendlyItalicBoldItalicAndStrikethrough();
 	void cjkFriendlyIvsAmbiguousAndPseudoEmoji();
 	void cjkFriendlyPreservesCommonMarkAndSpecialSyntax();
+	void headingCodeSpanKeepsSizeAndWeight();
+	void strongEmLinkCodeSpanInherit();
+	void codeSpanInheritsDefaultBold();
+	void imagesBecomeLinks();
+	void rawHtmlIsText();
+	void entitiesDecode();
+	void nullCharBecomesReplacement();
+	void tablesRender();
+	void listsAndTasks();
+	void blockquoteColorAndLevel();
+	void inlineMathAnchors();
+	void cjkSentinelNeverInDocument();
+	void sourceSentinelPreserved();
+	void appendEqualsFullImport();
+	void tailIsolatedFromPreviousBlock();
 };
 
 void TestMarkdownText::turnsImagesIntoLinks()
@@ -592,6 +620,366 @@ void TestMarkdownText::cjkFriendlyPreservesCommonMarkAndSpecialSyntax()
 		renderMarkdownDocument(doc, withSentinel);
 		QVERIFY(doc.toPlainText().contains(CjkEmphasisSentinel));
 	}
+}
+
+namespace
+{
+
+MarkdownStyle testStyle()
+{
+	return {
+		u"JetBrains Mono"_s,
+		QColor(u"#1f6feb"_s),
+		QColor(u"#2b2f36"_s),
+		QColor(u"#6e7681"_s),
+	};
+}
+
+QTextCharFormat firstCharFormatFor(const QTextDocument& doc, const QString& needle)
+{
+	const qsizetype pos = doc.toPlainText().indexOf(needle);
+	if(pos < 0)
+	{
+		return {};
+	}
+	for(QTextBlock block = doc.begin(); block.isValid(); block = block.next())
+	{
+		for(QTextBlock::iterator it = block.begin(); !it.atEnd(); ++it)
+		{
+			const QTextFragment fragment = it.fragment();
+			if(fragment.position() <= pos && pos < fragment.position() + fragment.length())
+			{
+				return fragment.charFormat();
+			}
+		}
+	}
+	return {};
+}
+
+QString documentSignature(const QTextDocument& doc)
+{
+	QStringList lines;
+	int tableCount = 0;
+	for(QTextFrame* frame : doc.rootFrame()->childFrames())
+	{
+		if(const auto* table = qobject_cast<QTextTable*>(frame))
+		{
+			++tableCount;
+			lines += u"TABLE(%1x%2)"_s.arg(table->rows()).arg(table->columns());
+		}
+	}
+	lines += u"TABLES=%1"_s.arg(tableCount);
+
+	for(QTextBlock block = doc.begin(); block.isValid(); block = block.next())
+	{
+		const QTextBlockFormat bf = block.blockFormat();
+		const QTextList* list = block.textList();
+		const int listStyle = list ? static_cast<int>(list->format().style()) : 0;
+		const int listIndent = list ? list->format().indent() : 0;
+		const int listStart = list ? list->format().start() : 0;
+		lines += u"B%1|text=%2|h=%3|indent=%4|list=%5:%6:%7|marker=%8|bq=%9"_s
+		             .arg(block.blockNumber())
+		             .arg(block.text())
+		             .arg(bf.headingLevel())
+		             .arg(bf.indent())
+		             .arg(listStyle)
+		             .arg(listIndent)
+		             .arg(listStart)
+		             .arg(static_cast<int>(bf.marker()))
+		             .arg(bf.intProperty(QTextFormat::BlockQuoteLevel));
+		for(QTextBlock::iterator it = block.begin(); !it.atEnd(); ++it)
+		{
+			const QTextFragment frag = it.fragment();
+			const QTextCharFormat cf = frag.charFormat();
+			lines += u"  F|t=%1|w=%2|i=%3|s=%4|href=%5|fp=%6|fsa=%7"_s
+			             .arg(frag.text())
+			             .arg(cf.fontWeight())
+			             .arg(cf.fontItalic() ? 1 : 0)
+			             .arg(cf.fontStrikeOut() ? 1 : 0)
+			             .arg(cf.anchorHref())
+			             .arg(cf.fontFixedPitch() ? 1 : 0)
+			             .arg(cf.intProperty(QTextFormat::FontSizeAdjustment));
+		}
+	}
+	return lines.join(u'\n');
+}
+
+} // namespace
+
+void TestMarkdownText::headingCodeSpanKeepsSizeAndWeight()
+{
+	const MarkdownStyle style = testStyle();
+	for(int level = 1; level <= 6; ++level)
+	{
+		QTextDocument doc;
+		const QString md = QString(level, u'#') + u" a `b`"_s;
+		importMarkdown(&doc, md, style, ImportContext{});
+		const QTextCharFormat fmt = firstCharFormatFor(doc, u"b"_s);
+		QCOMPARE(fmt.fontWeight(), QFont::Bold);
+		QCOMPARE(fmt.intProperty(QTextFormat::FontSizeAdjustment), 4 - level);
+		QVERIFY(fmt.fontFixedPitch());
+		QCOMPARE(fmt.fontFamilies().toStringList(), QStringList{style.monoFamily});
+		QVERIFY(fmt.background().style() != Qt::NoBrush);
+		QCOMPARE(fmt.background().color(), style.codeBackground);
+	}
+}
+
+void TestMarkdownText::strongEmLinkCodeSpanInherit()
+{
+	const MarkdownStyle style = testStyle();
+	{
+		QTextDocument doc;
+		importMarkdown(&doc, u"**`b`**"_s, style, ImportContext{});
+		const QTextCharFormat fmt = firstCharFormatFor(doc, u"b"_s);
+		QVERIFY(fmt.fontWeight() >= QFont::Bold);
+		QVERIFY(fmt.fontFixedPitch());
+		QCOMPARE(fmt.fontFamilies().toStringList(), QStringList{style.monoFamily});
+		QCOMPARE(fmt.background().color(), style.codeBackground);
+	}
+	{
+		QTextDocument doc;
+		importMarkdown(&doc, u"*`b`*"_s, style, ImportContext{});
+		const QTextCharFormat fmt = firstCharFormatFor(doc, u"b"_s);
+		QVERIFY(fmt.fontItalic());
+		QVERIFY(fmt.fontFixedPitch());
+	}
+	{
+		QTextDocument doc;
+		importMarkdown(&doc, u"[`b`](https://example.com)"_s, style, ImportContext{});
+		const QTextCharFormat fmt = firstCharFormatFor(doc, u"b"_s);
+		QVERIFY(fmt.isAnchor());
+		QCOMPARE(fmt.anchorHref(), u"https://example.com"_s);
+		QVERIFY(fmt.fontUnderline());
+		QCOMPARE(fmt.foreground().color(), style.linkColor);
+		QVERIFY(fmt.fontFixedPitch());
+	}
+}
+
+void TestMarkdownText::codeSpanInheritsDefaultBold()
+{
+	const MarkdownStyle style = testStyle();
+	QTextDocument doc;
+	QFont boldFont = doc.defaultFont();
+	boldFont.setBold(true);
+	doc.setDefaultFont(boldFont);
+	importMarkdown(&doc, u"`b`"_s, style, ImportContext{});
+	const QTextCharFormat fmt = firstCharFormatFor(doc, u"b"_s);
+	QVERIFY(!fmt.hasProperty(QTextFormat::FontWeight));
+	QVERIFY(fmt.font().bold());
+}
+
+void TestMarkdownText::imagesBecomeLinks()
+{
+	const MarkdownStyle style = testStyle();
+	{
+		QTextDocument doc;
+		importMarkdown(&doc, u"![alt](http://e/a.png)"_s, style, ImportContext{});
+		QCOMPARE(doc.toPlainText(), u"alt"_s);
+		const QTextCharFormat fmt = firstCharFormatFor(doc, u"alt"_s);
+		QVERIFY(!fmt.isImageFormat());
+		QCOMPARE(fmt.anchorHref(), u"http://e/a.png"_s);
+	}
+	{
+		QTextDocument doc;
+		importMarkdown(&doc, u"![](http://e/a.png)"_s, style, ImportContext{});
+		QCOMPARE(doc.toPlainText(), u"http://e/a.png"_s);
+		const QTextCharFormat fmt = firstCharFormatFor(doc, u"http://e/a.png"_s);
+		QVERIFY(!fmt.isImageFormat());
+		QCOMPARE(fmt.anchorHref(), u"http://e/a.png"_s);
+	}
+}
+
+void TestMarkdownText::rawHtmlIsText()
+{
+	QTextDocument doc;
+	const QString raw = u"a <img src=x> <b>y</b>"_s;
+	importMarkdown(&doc, raw, testStyle(), ImportContext{});
+	QCOMPARE(doc.toPlainText(), raw);
+}
+
+void TestMarkdownText::entitiesDecode()
+{
+	QTextDocument doc;
+	importMarkdown(&doc, u"&amp; &copy; &#x1F600; &#0; &bogus;"_s, testStyle(), ImportContext{});
+	QCOMPARE(doc.toPlainText(), u"& © 😀 \uFFFD &bogus;"_s);
+}
+
+void TestMarkdownText::nullCharBecomesReplacement()
+{
+	QTextDocument doc;
+	const QString input = u"a"_s + QChar(u'\0') + u"b"_s;
+	importMarkdown(&doc, input, testStyle(), ImportContext{});
+	QCOMPARE(doc.toPlainText(), u"a\uFFFDb"_s);
+}
+
+void TestMarkdownText::tablesRender()
+{
+	QTextDocument doc;
+	importMarkdown(&doc, u"|a|b|\n|-|-|\n|1|2|"_s, testStyle(), ImportContext{});
+	QList<QTextTable*> tables;
+	for(QTextFrame* frame : doc.rootFrame()->childFrames())
+	{
+		if(auto* table = qobject_cast<QTextTable*>(frame))
+		{
+			tables.append(table);
+		}
+	}
+	QCOMPARE(tables.size(), 1);
+	QTextTable* table = tables.constFirst();
+	QCOMPARE(table->rows(), 2);
+	QCOMPARE(table->columns(), 2);
+	QVERIFY(firstCharFormatFor(doc, u"a"_s).fontWeight() >= QFont::Bold);
+	QVERIFY(firstCharFormatFor(doc, u"b"_s).fontWeight() >= QFont::Bold);
+	QVERIFY(firstCharFormatFor(doc, u"1"_s).fontWeight() < QFont::Bold);
+	QVERIFY(firstCharFormatFor(doc, u"2"_s).fontWeight() < QFont::Bold);
+}
+
+void TestMarkdownText::listsAndTasks()
+{
+	const MarkdownStyle style = testStyle();
+	{
+		QTextDocument doc;
+		importMarkdown(&doc, u"- outer\n  - inner"_s, style, ImportContext{});
+		const QTextBlock b0 = doc.findBlockByNumber(0);
+		const QTextBlock b1 = doc.findBlockByNumber(1);
+		QVERIFY(b0.textList() != nullptr);
+		QVERIFY(b1.textList() != nullptr);
+		QCOMPARE(b0.textList()->format().indent(), 1);
+		QCOMPARE(b1.textList()->format().indent(), 2);
+	}
+	{
+		QTextDocument doc;
+		importMarkdown(&doc, u"3. x\n4. y"_s, style, ImportContext{});
+		const QTextBlock b0 = doc.findBlockByNumber(0);
+		QVERIFY(b0.textList() != nullptr);
+		QCOMPARE(b0.textList()->format().style(), QTextListFormat::ListDecimal);
+		QCOMPARE(b0.textList()->format().start(), 3);
+	}
+	{
+		QTextDocument doc;
+		importMarkdown(&doc, u"- [ ] todo\n- [x] done"_s, style, ImportContext{});
+		const QTextBlock b0 = doc.findBlockByNumber(0);
+		const QTextBlock b1 = doc.findBlockByNumber(1);
+		QCOMPARE(b0.blockFormat().marker(), QTextBlockFormat::MarkerType::Unchecked);
+		QCOMPARE(b1.blockFormat().marker(), QTextBlockFormat::MarkerType::Checked);
+	}
+}
+
+void TestMarkdownText::blockquoteColorAndLevel()
+{
+	const MarkdownStyle style = testStyle();
+	QTextDocument doc;
+	importMarkdown(&doc, u"> outer\n>\n> > inner"_s, style, ImportContext{});
+	const QTextBlock b0 = doc.findBlockByNumber(0);
+	const QTextBlock b1 = doc.findBlockByNumber(1);
+	QCOMPARE(b0.blockFormat().intProperty(QTextFormat::BlockQuoteLevel), 1);
+	QCOMPARE(b1.blockFormat().intProperty(QTextFormat::BlockQuoteLevel), 2);
+	QCOMPARE(firstCharFormatFor(doc, u"outer"_s).foreground().color(), style.quoteColor);
+	QCOMPARE(firstCharFormatFor(doc, u"inner"_s).foreground().color(), style.quoteColor);
+}
+
+void TestMarkdownText::inlineMathAnchors()
+{
+	const MarkdownStyle style = testStyle();
+	{
+		QTextDocument doc;
+		const ImportResult res = importMarkdown(&doc, u"a $x^2$ b"_s, style, ImportContext{});
+		QCOMPARE(res.inlineMath.size(), 1);
+		QCOMPARE(res.inlineMath.at(0).tex, u"x^2"_s);
+		QCOMPARE(doc.toPlainText().mid(res.inlineMath.at(0).start, res.inlineMath.at(0).length), u"x²"_s);
+		QCOMPARE(res.inlineMath.at(0).start, 2);
+		QCOMPARE(res.inlineMath.at(0).length, 2);
+	}
+	{
+		QTextDocument doc;
+		const ImportResult res = importMarkdown(&doc, u"$a_1 b_2$"_s, style, ImportContext{});
+		QCOMPARE(res.inlineMath.size(), 1);
+		QVERIFY(isPlainAt(doc, doc.toPlainText()));
+	}
+	{
+		QTextDocument doc;
+		QVERIFY(importMarkdown(&doc, u"$5 and $10"_s, style, ImportContext{}).inlineMath.isEmpty());
+		QVERIFY(importMarkdown(&doc, u"`$x$`"_s, style, ImportContext{}).inlineMath.isEmpty());
+	}
+}
+
+void TestMarkdownText::cjkSentinelNeverInDocument()
+{
+	QTextDocument doc;
+	const QString raw = u"想要**“一”**和*“二”*吗"_s;
+	importMarkdown(&doc, raw, testStyle(), importContextFor(raw));
+	QVERIFY(!doc.toPlainText().contains(CjkEmphasisSentinel));
+	QVERIFY(isBoldAt(doc, u"“一”"_s));
+	QVERIFY(isItalicAt(doc, u"“二”"_s));
+}
+
+void TestMarkdownText::sourceSentinelPreserved()
+{
+	QTextDocument doc;
+	const QString raw = u"想要**“一”**"_s + QString(1, CjkEmphasisSentinel) + u"吗"_s;
+	const ImportContext ctx = importContextFor(raw);
+	QVERIFY(!ctx.cjkEmphasis);
+	importMarkdown(&doc, raw, testStyle(), ctx);
+	QVERIFY(doc.toPlainText().contains(CjkEmphasisSentinel));
+}
+
+void TestMarkdownText::appendEqualsFullImport()
+{
+	const MarkdownStyle style = testStyle();
+	const QStringList corpora{
+		u"# H1\n\nParagraph with **bold**, *em*, ~~del~~, `code`, and [link](https://example.com).\n\n## H2\n\nSecond paragraph."_s,
+		u"- item 1\n  - nested 1\n  - nested 2\n- item 2\n\n3. third\n4. fourth\n\nAfter lists."_s,
+		u"- [ ] unchecked\n\n  continuation para\n\n- [x] checked\n\nDone."_s,
+		u"> Outer quote\n>\n> > Nested quote with **bold**\n\nOutside quote."_s,
+		u"Before table\n\n| Name | Value | Notes |\n| :--- | :---: | ---: |\n| alpha | `x` | **1** |\n| beta | 2 | *ok* |\n\nAfter table"_s,
+		u"Intro\n\n```cpp\nint main() {\n\n\treturn 0;\n}\n```\n\n    indented line 1\n    indented line 2\n\nOutro"_s,
+		u"Inline $x^2$ and \\(\\alpha + \\beta\\) and $5 and $10.\n\n$$\na + b\n\nc + d\n$$\n\nEnd."_s,
+		u"想要**“一”**和*“二”*吗\n\n**注意，**这里要改\n\n~~“删除线”~~和“正常”。"_s,
+		u"&amp; &copy; &#x1F600; ![alt](http://e/a.png) ![](http://e/b.png) <b>raw</b>\n\n---\n\nFinal."_s,
+		u"# Mix\r\n\r\n- item\r\n\r\n  > quoted in list\r\n\r\n|a|b|\r\n|-|-|\r\n|1|2|\r\n\r\nTail paragraph."_s,
+	};
+
+	for(const QString& corpus : corpora)
+	{
+		QTextDocument fullDoc;
+		const ImportContext fullCtx = importContextFor(corpus);
+		importMarkdown(&fullDoc, corpus, style, fullCtx);
+
+		QTextDocument streamDoc;
+		qsizetype committedOffset = 0;
+		int tailBlockNumber = 0;
+		for(qsizetype len = 1; len <= corpus.size(); ++len)
+		{
+			const QStringView prefix = QStringView(corpus).left(len);
+			const ImportContext ctx = importContextFor(prefix);
+			const qsizetype newCommit = findSafeCommitOffset(prefix);
+			if(newCommit > committedOffset)
+			{
+				const QStringView delta = prefix.sliced(committedOffset, newCommit - committedOffset);
+				const ImportResult committed = appendMarkdown(&streamDoc, tailBlockNumber, delta, style, ctx);
+				committedOffset = newCommit;
+				tailBlockNumber = committed.nextBlockNumber;
+			}
+			const QStringView tail = prefix.sliced(committedOffset);
+			if(!tail.isEmpty() || tailBlockNumber < streamDoc.blockCount())
+			{
+				appendMarkdown(&streamDoc, tailBlockNumber, tail, style, ctx);
+			}
+		}
+		QCOMPARE(documentSignature(streamDoc), documentSignature(fullDoc));
+	}
+}
+
+void TestMarkdownText::tailIsolatedFromPreviousBlock()
+{
+	const MarkdownStyle style = testStyle();
+	QTextDocument doc;
+	const ImportResult committed = importMarkdown(&doc, u"# H\n\n- a\n\n"_s, style, ImportContext{});
+	appendMarkdown(&doc, committed.nextBlockNumber, u"p"_s, style, ImportContext{});
+	const QTextBlock tailBlock = doc.lastBlock();
+	QCOMPARE(tailBlock.text(), u"p"_s);
+	QCOMPARE(tailBlock.blockFormat().headingLevel(), 0);
+	QVERIFY(tailBlock.textList() == nullptr);
 }
 
 QTEST_MAIN(TestMarkdownText)

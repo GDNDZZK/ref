@@ -3,6 +3,7 @@
 #include <QChar>
 #include <QList>
 #include <QString>
+#include <QStringView>
 
 class QTextDocument;
 
@@ -43,5 +44,26 @@ PreparedInlineMath prepareInlineMath(const QString& markdown);
 // Strips CjkEmphasisSentinel from `document` in a single edit block unless `sourceMarkdown`
 // itself contained the sentinel.
 void stripCjkEmphasisSentinel(QTextDocument* document, const QString& sourceMarkdown);
+
+inline constexpr QChar MathPlaceholderOpen{0xE000};
+inline constexpr QChar MathPlaceholderClose{0xE001};
+inline constexpr char16_t MathPlaceholderDigitBase = 0xE010; // 4-bit nibbles, LSB first (nibble + DigitBase)
+
+struct InlineMathToken
+{
+	QString tex;
+	QString fallback; // latexToUnicode(tex), without Markdown escaping
+};
+
+struct PreparedMarkdown
+{
+	QString text;
+	QList<InlineMathToken> inlineMath;
+};
+
+// Operates outside fenced code, indented code, and code spans:
+// 1) replaces inline math with PUA placeholders when `mathPlaceholders` is true;
+// 2) injects CJK emphasis sentinels when `cjkEmphasis` is true.
+PreparedMarkdown prepareMarkdown(QStringView markdown, bool cjkEmphasis, bool mathPlaceholders);
 
 } // namespace refgui::session

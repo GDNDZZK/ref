@@ -38,7 +38,7 @@ qsizetype runLength(QStringView text, qsizetype from, QChar character)
 // span can run over a line break, but not over a paragraph or other block boundary, and telling
 // those apart is the renderer's business: a closing run past the line could be in another
 // paragraph, and what looks like code there would let an image through.
-qsizetype codeSpanEnd(const QString& text, qsizetype from, qsizetype fenceLength, bool sameLineOnly)
+qsizetype codeSpanEnd(QStringView text, qsizetype from, qsizetype fenceLength, bool sameLineOnly)
 {
 	qsizetype position = from + fenceLength;
 	while(position < text.size() && !(sameLineOnly && text.at(position) == u'\n'))
@@ -708,7 +708,7 @@ QString sanitizeMathForMarkdown(const QString& text)
 	return out;
 }
 
-qsizetype findClosingParenMath(const QString& markdown, qsizetype openPos)
+qsizetype findClosingParenMath(QStringView markdown, qsizetype openPos)
 {
 	qsizetype pos = openPos + 2;
 	while(pos + 1 < markdown.size())
@@ -730,7 +730,7 @@ qsizetype findClosingParenMath(const QString& markdown, qsizetype openPos)
 	return -1;
 }
 
-qsizetype findClosingDoubleDollar(const QString& markdown, qsizetype openPos)
+qsizetype findClosingDoubleDollar(QStringView markdown, qsizetype openPos)
 {
 	qsizetype pos = openPos + 2;
 	while(pos + 1 < markdown.size())
@@ -752,7 +752,7 @@ qsizetype findClosingDoubleDollar(const QString& markdown, qsizetype openPos)
 	return -1;
 }
 
-qsizetype findClosingSingleDollar(const QString& markdown, qsizetype openPos)
+qsizetype findClosingSingleDollar(QStringView markdown, qsizetype openPos)
 {
 	if(openPos > 0)
 	{
@@ -811,13 +811,13 @@ qsizetype findClosingSingleDollar(const QString& markdown, qsizetype openPos)
 
 // Copies the run of backticks at `from` to `out`: with its code span when the span closes on
 // this line, else escaped where a later run could pair with it. Returns where the text goes on.
-qsizetype escapeBackticks(const QString& markdown, qsizetype from, QString& out)
+qsizetype escapeBackticks(QStringView markdown, qsizetype from, QString& out)
 {
 	const qsizetype fenceLength = runLength(markdown, from, u'`');
 	const qsizetype end = codeSpanEnd(markdown, from, fenceLength, true);
 	if(end >= 0)
 	{
-		out += markdown.mid(from, end - from);
+		out += markdown.sliced(from, end - from);
 		return end;
 	}
 	// No span on this line. The renderer might still pair these with a run further down,
@@ -833,14 +833,14 @@ qsizetype escapeBackticks(const QString& markdown, qsizetype from, QString& out)
 QString makeInlineMathMarker(qsizetype index)
 {
 	QString marker;
-	marker += QChar(0xE000);
+	marker += MathPlaceholderOpen;
 	quint64 value = static_cast<quint64>(index);
 	do
 	{
-		marker += QChar(0xE010 + static_cast<int>(value & 0xF));
+		marker += QChar(static_cast<char16_t>(MathPlaceholderDigitBase + static_cast<char16_t>(value & 0xF)));
 		value >>= 4;
 	} while(value > 0);
-	marker += QChar(0xE001);
+	marker += MathPlaceholderClose;
 	return marker;
 }
 
@@ -859,7 +859,7 @@ void appendInlineMath(QStringView inner, QList<InlineMathSpan>* spansOut, QStrin
 
 // Escapes tags, turns images into links, and converts inline LaTeX math into Unicode in running
 // text (or sentinel markers when `spansOut` is non-null); code spans stay as they are.
-QString displayInline(const QString& markdown, QList<InlineMathSpan>* spansOut = nullptr)
+QString displayInline(QStringView markdown, QList<InlineMathSpan>* spansOut = nullptr)
 {
 	QString out;
 	out.reserve(markdown.size());
@@ -874,7 +874,7 @@ QString displayInline(const QString& markdown, QList<InlineMathSpan>* spansOut =
 			const qsizetype close = findClosingParenMath(markdown, i);
 			if(close >= 0)
 			{
-				const QStringView inner = QStringView(markdown).sliced(i + 2, close - (i + 2));
+				const QStringView inner = markdown.sliced(i + 2, close - (i + 2));
 				if(!inner.trimmed().isEmpty())
 				{
 					appendInlineMath(inner, spansOut, out);
@@ -885,7 +885,7 @@ QString displayInline(const QString& markdown, QList<InlineMathSpan>* spansOut =
 		}
 		if(current == u'\\' && !next.isNull())
 		{
-			out += markdown.mid(i, 2);
+			out += markdown.sliced(i, 2);
 			i += 2;
 			continue;
 		}
@@ -901,7 +901,7 @@ QString displayInline(const QString& markdown, QList<InlineMathSpan>* spansOut =
 				const qsizetype close = findClosingDoubleDollar(markdown, i);
 				if(close >= 0)
 				{
-					const QStringView inner = QStringView(markdown).sliced(i + 2, close - (i + 2));
+					const QStringView inner = markdown.sliced(i + 2, close - (i + 2));
 					if(!inner.trimmed().isEmpty())
 					{
 						appendInlineMath(inner, spansOut, out);
@@ -916,7 +916,7 @@ QString displayInline(const QString& markdown, QList<InlineMathSpan>* spansOut =
 			const qsizetype close = findClosingSingleDollar(markdown, i);
 			if(close >= 0)
 			{
-				const QStringView inner = QStringView(markdown).sliced(i + 1, close - (i + 1));
+				const QStringView inner = markdown.sliced(i + 1, close - (i + 1));
 				if(!inner.trimmed().isEmpty())
 				{
 					appendInlineMath(inner, spansOut, out);
@@ -938,6 +938,84 @@ QString displayInline(const QString& markdown, QList<InlineMathSpan>* spansOut =
 			out += u"\\<"_s;
 			++i;
 			continue;
+		}
+		out += current;
+		++i;
+	}
+	return out;
+}
+
+QString prepareInlineSegment(QStringView markdown, bool mathPlaceholders, QList<InlineMathToken>& inlineMath)
+{
+	QString out;
+	out.reserve(markdown.size());
+	qsizetype i = 0;
+	while(i < markdown.size())
+	{
+		const QChar current = markdown.at(i);
+		const QChar next = i + 1 < markdown.size() ? markdown.at(i + 1) : QChar();
+
+		if(mathPlaceholders && current == u'\\' && next == u'(')
+		{
+			const qsizetype close = findClosingParenMath(markdown, i);
+			if(close >= 0)
+			{
+				const QStringView inner = markdown.sliced(i + 2, close - (i + 2));
+				if(!inner.trimmed().isEmpty())
+				{
+					const QString marker = makeInlineMathMarker(inlineMath.size());
+					inlineMath.append(InlineMathToken{inner.toString(), latexToUnicode(inner)});
+					out += marker;
+					i = close + 2;
+					continue;
+				}
+			}
+		}
+		if(current == u'\\' && !next.isNull())
+		{
+			out += markdown.sliced(i, 2);
+			i += 2;
+			continue;
+		}
+		if(current == u'`')
+		{
+			i = escapeBackticks(markdown, i, out);
+			continue;
+		}
+		if(mathPlaceholders && current == u'$')
+		{
+			if(next == u'$')
+			{
+				const qsizetype close = findClosingDoubleDollar(markdown, i);
+				if(close >= 0)
+				{
+					const QStringView inner = markdown.sliced(i + 2, close - (i + 2));
+					if(!inner.trimmed().isEmpty())
+					{
+						const QString marker = makeInlineMathMarker(inlineMath.size());
+						inlineMath.append(InlineMathToken{inner.toString(), latexToUnicode(inner)});
+						out += marker;
+						i = close + 2;
+						continue;
+					}
+				}
+				out += u"$$"_s;
+				i += 2;
+				continue;
+			}
+			const qsizetype close = findClosingSingleDollar(markdown, i);
+			if(close >= 0)
+			{
+				const QStringView inner = markdown.sliced(i + 1, close - (i + 1));
+				if(!inner.trimmed().isEmpty())
+				{
+					const QString marker = makeInlineMathMarker(inlineMath.size());
+					inlineMath.append(InlineMathToken{inner.toString(), latexToUnicode(inner)});
+					out += marker;
+					i = close + 1;
+					continue;
+				}
+			}
 		}
 		out += current;
 		++i;
@@ -1091,7 +1169,7 @@ void addSegment(QList<Segment>& segments, qsizetype start, qsizetype end, bool c
 
 // Splits the text into fenced and indented code and everything else, line by line. An unclosed
 // fence runs to the end, as it does while the model is still writing it.
-QList<Segment> splitCode(const QString& markdown)
+QList<Segment> splitCode(QStringView markdown)
 {
 	QList<Segment> segments;
 	std::optional<Fence> fence;
@@ -1104,7 +1182,7 @@ QList<Segment> splitCode(const QString& markdown)
 	{
 		qsizetype end = markdown.indexOf(u'\n', start);
 		end = end < 0 ? markdown.size() : end + 1;
-		const QStringView line = QStringView(markdown).mid(start, end - start);
+		const QStringView line = markdown.sliced(start, end - start);
 
 		if(fence)
 		{
@@ -1507,7 +1585,7 @@ bool isNextCjkContext(const NextCodePoint& next1)
 
 // Injects CjkEmphasisSentinel before or after `*` / `~~` runs where CommonMark 0.31.2 differs
 // from CJK-friendly emphasis (tats-u/markdown-cjk-friendly) so MD4C computes (T, T) flanking.
-QString applyCjkFriendlyEmphasis(const QString& text)
+QString applyCjkFriendlyEmphasis(QStringView text)
 {
 	QString out;
 	out.reserve(text.size() + 16);
@@ -1611,7 +1689,7 @@ QString renderMarkdownDisplay(const QString& markdown, QList<InlineMathSpan>* sp
 	out.reserve(markdown.size());
 	for(const Segment& segment : splitCode(markdown))
 	{
-		const QString part = markdown.mid(segment.start, segment.end - segment.start);
+		const QStringView part = QStringView(markdown).sliced(segment.start, segment.end - segment.start);
 		if(segment.code)
 		{
 			out += part;
@@ -1691,6 +1769,28 @@ void stripCjkEmphasisSentinel(QTextDocument* document, const QString& sourceMark
 		cursor.deleteChar();
 	}
 	cursor.endEditBlock();
+}
+
+PreparedMarkdown prepareMarkdown(QStringView markdown, bool cjkEmphasis, bool mathPlaceholders)
+{
+	PreparedMarkdown prepared;
+	prepared.text.reserve(markdown.size());
+	for(const Segment& segment : splitCode(markdown))
+	{
+		const QStringView part = markdown.sliced(segment.start, segment.end - segment.start);
+		if(segment.code)
+		{
+			prepared.text += part;
+			continue;
+		}
+		QString inlinePart = prepareInlineSegment(part, mathPlaceholders, prepared.inlineMath);
+		if(cjkEmphasis && mayNeedCjkEmphasis(inlinePart))
+		{
+			inlinePart = applyCjkFriendlyEmphasis(inlinePart);
+		}
+		prepared.text += inlinePart;
+	}
+	return prepared;
 }
 
 } // namespace refgui::session
