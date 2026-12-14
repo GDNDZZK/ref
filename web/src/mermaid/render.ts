@@ -17,6 +17,10 @@ export interface MermaidThemeColors {
 export type MermaidRenderResult =
   { ok: true; svg: string; width: number; height: number; dataUrl: string } | { ok: false; error: string }
 
+export interface RenderMermaidOptions {
+  readonly cache?: boolean
+}
+
 const DEFAULT_FONT_FAMILY = 'sans-serif'
 const DEFAULT_FONT_MONO = 'monospace'
 const DEFAULT_FONT_SIZE = 16
@@ -282,7 +286,11 @@ function buildThemeKey(theme: MermaidThemeColors): string {
   ].join('\0')
 }
 
-export function renderMermaidSvg(source: string, theme: MermaidThemeColors): MermaidRenderResult {
+export function renderMermaidSvg(
+  source: string,
+  theme: MermaidThemeColors,
+  options: RenderMermaidOptions = {},
+): MermaidRenderResult {
   if (source.trim() === '') {
     return { ok: false, error: 'Empty diagram' }
   }
@@ -318,6 +326,15 @@ export function renderMermaidSvg(source: string, theme: MermaidThemeColors): Mer
     height,
     dataUrl,
   }
-  mermaidCache.set(cacheKey, result)
+  if (options.cache !== false) {
+    mermaidCache.set(cacheKey, result)
+  }
   return result
+}
+
+export function completeMermaidPrefix(source: string): string {
+  const lastNewline = source.lastIndexOf('\n')
+  if (lastNewline < 0) return ''
+  const prefix = source.slice(0, lastNewline)
+  return prefix.trim().includes('\n') ? prefix : ''
 }

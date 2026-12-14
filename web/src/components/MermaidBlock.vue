@@ -1,10 +1,10 @@
 <script setup lang="ts">
 // A fenced mermaid block: renders a themed SVG diagram via pele with source toggle and lightbox zoom.
-import { computed, ref, watch } from 'vue'
+import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useCopyFeedback } from '../composables/useCopyFeedback.ts'
 import { useTheme } from '../composables/useTheme.ts'
-import { renderMermaidSvg } from '../mermaid/render.ts'
+import { completeMermaidPrefix, renderMermaidSvg } from '../mermaid/render.ts'
 import type { MermaidRenderResult, MermaidThemeColors } from '../mermaid/render.ts'
 import type { CodeBlock } from '../model/blocks.ts'
 import { colors } from '../theme/generated/theme.ts'
@@ -12,9 +12,14 @@ import Icon from './Icon.vue'
 import ImageLightbox from './ImageLightbox.vue'
 import TextButton from './TextButton.vue'
 
+type MermaidRenderOk = Extract<MermaidRenderResult, { ok: true }>
+
 const props = defineProps<{ block: CodeBlock }>()
 
 const COPIED_SHOWN_MS = 1500
+const TRIAL_MIN_MS = 250
+const TRIAL_MAX_MS = 2000
+const ADAPTIVE_FACTOR = 4
 const FONT_SANS = "system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans', sans-serif"
 const FONT_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace"
 
@@ -28,25 +33,17 @@ const { copied, copy } = useCopyFeedback(
 const manualSource = ref<boolean | null>(null)
 const lightboxOpen = ref(false)
 const lightboxEverOpened = ref(false)
+const lastValid = shallowRef<MermaidRenderOk | undefined>(undefined)
 
-watch(
-  () => props.block.key,
-  () => {
-    manualSource.value = null
-    lightboxOpen.value = false
-  },
-)
+let timer: ReturnType<typeof setTimeout> | undefined
+let interval = TRIAL_MIN_MS
+let lastTriedKey = ''
 
-watch(
-  () => props.block.streaming,
-  (streaming, wasStreaming) => {
-    if (wasStreaming && !streaming) {
-      manualSource.value = null
-    }
-  },
-)
-
-const showingSource = computed(() => manualSource.value ?? props.block.streaming)
+function clearTrialTimer(): void {
+  if (timer === undefined) return
+  clearTimeout(timer)
+  timer = undefined
+}
 
 const theme = computed<MermaidThemeColors>(() => {
   const palette = colors[isDark.value ? 'dark' : 'light']
@@ -65,13 +62,88 @@ const theme = computed<MermaidThemeColors>(() => {
   }
 })
 
+function scheduleTrial(): void {
+  if (timer !== undefined || !props.block.streaming) return
+  timer = setTimeout(runTrial, interval)
+}
+
+function runTrial(): void {
+  timer = undefined
+  if (!props.block.streaming) return
+  const prefix = completeMermaidPrefix(props.block.text)
+  if (prefix === '') return
+  const tryKey = `${isDark.value ? '1' : '0'}:${prefix}`
+  if (tryKey === lastTriedKey) return
+  lastTriedKey = tryKey
+
+  const start = performance.now()
+  const result = renderMermaidSvg(prefix, theme.value, { cache: false })
+  const elapsed = performance.now() - start
+  interval = Math.min(TRIAL_MAX_MS, Math.max(TRIAL_MIN_MS, Math.round(ADAPTIVE_FACTOR * elapsed)))
+
+  if (result.ok) {
+    lastValid.value = result
+  }
+}
+
+watch(
+  () => props.block.key,
+  () => {
+    manualSource.value = null
+    lightboxOpen.value = false
+    clearTrialTimer()
+    lastValid.value = undefined
+    lastTriedKey = ''
+    interval = TRIAL_MIN_MS
+    if (props.block.streaming) {
+      scheduleTrial()
+    }
+  },
+)
+
+watch(
+  () => [props.block.text, isDark.value, props.block.streaming] as const,
+  ([, , streaming], prev) => {
+    if (streaming) {
+      scheduleTrial()
+    } else {
+      clearTrialTimer()
+      lastValid.value = undefined
+      lastTriedKey = ''
+      interval = TRIAL_MIN_MS
+      if (prev?.[2]) {
+        manualSource.value = null
+      }
+    }
+  },
+  { immediate: true },
+)
+
+onScopeDispose(clearTrialTimer)
+
+const showingSource = computed(
+  () => manualSource.value ?? (props.block.streaming ? lastValid.value === undefined : false),
+)
+
 const rendered = computed<MermaidRenderResult | undefined>(() => {
-  if (showingSource.value) return undefined
+  if (props.block.streaming || showingSource.value) return undefined
   return renderMermaidSvg(props.block.text, theme.value)
 })
 
-const diagramResult = computed(() => (rendered.value?.ok ? rendered.value : undefined))
-const renderError = computed(() => (rendered.value && !rendered.value.ok ? rendered.value.error : undefined))
+const diagramResult = computed<MermaidRenderOk | undefined>(() => {
+  if (props.block.streaming) {
+    return showingSource.value ? undefined : lastValid.value
+  }
+  return rendered.value?.ok ? rendered.value : undefined
+})
+
+const renderError = computed(() =>
+  !props.block.streaming && rendered.value && !rendered.value.ok ? rendered.value.error : undefined,
+)
+
+const canToggle = computed(
+  () => !renderError.value && (!props.block.streaming || lastValid.value !== undefined),
+)
 
 function toggleView(): void {
   manualSource.value = !showingSource.value
@@ -90,7 +162,7 @@ function openLightbox(): void {
       <span class="language">{{ block.language || 'mermaid' }}</span>
       <div class="actions">
         <TextButton
-          v-if="!renderError"
+          v-if="canToggle"
           class="view-toggle"
           :label="showingSource ? t('code.showDiagram') : t('code.showSource')"
           @click="toggleView"

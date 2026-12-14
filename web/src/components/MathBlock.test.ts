@@ -9,6 +9,20 @@ import { useSettingsStore } from '../stores/settings.ts'
 import { colors } from '../theme/generated/theme.ts'
 import MathBlock from './MathBlock.vue'
 
+const TRIAL_MAX_MS = 2000
+const renderMathBlockSpy = vi.hoisted(() => vi.fn())
+
+vi.mock('../markdown/math.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../markdown/math.ts')>()
+  return {
+    ...actual,
+    renderMathBlock: (...args: Parameters<typeof actual.renderMathBlock>) => {
+      renderMathBlockSpy(...args)
+      return actual.renderMathBlock(...args)
+    },
+  }
+})
+
 const mounted: VueWrapper[] = []
 
 function stubMatchMedia(dark = false): void {
@@ -50,10 +64,12 @@ beforeEach(() => {
   localStorage.clear()
   setActivePinia(createPinia())
   stubMatchMedia(false)
+  renderMathBlockSpy.mockClear()
 })
 
 afterEach(() => {
   mounted.splice(0).forEach((wrapper) => wrapper.unmount())
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
 })
@@ -160,5 +176,97 @@ describe('MathBlock', () => {
     const darkSrc = wrapper.get('img.math-block-svg').attributes('src') ?? ''
     expect(darkSrc).not.toBe(lightSrc)
     expect(decodeURIComponent(darkSrc)).toContain(colors.dark.text)
+  })
+
+  it('progressively renders formula while streaming and toggles source/formula', async () => {
+    vi.useFakeTimers()
+    const wrapper = mountMathBlock(makeBlock({ streaming: true, text: 'a = 1' }))
+
+    expect(wrapper.find('.source-card').exists()).toBe(true)
+    expect(wrapper.find('.source-card button.view-toggle').exists()).toBe(false)
+    expect(wrapper.find('img.math-block-svg').exists()).toBe(false)
+    expect(wrapper.find('.error-banner').exists()).toBe(false)
+
+    vi.advanceTimersByTime(TRIAL_MAX_MS)
+    await nextTick()
+
+    expect(renderMathBlockSpy).toHaveBeenCalledWith('a = 1', false, { cache: false })
+    expect(wrapper.find('.math-block.formula').exists()).toBe(true)
+    expect(wrapper.find('img.math-block-svg').exists()).toBe(true)
+
+    await wrapper.get('.floating-actions button.view-toggle').trigger('click')
+    expect(wrapper.find('.source-card').exists()).toBe(true)
+    expect(wrapper.find('img.math-block-svg').exists()).toBe(false)
+    expect(wrapper.get('.source-card button.view-toggle').text()).toBe('Formula')
+
+    await wrapper.get('.source-card button.view-toggle').trigger('click')
+    expect(wrapper.find('.math-block.formula').exists()).toBe(true)
+    expect(wrapper.find('img.math-block-svg').exists()).toBe(true)
+  })
+
+  it('keeps last valid formula on mid-stream error, updates on fix, and errors at end', async () => {
+    vi.useFakeTimers()
+    const wrapper = mountMathBlock(makeBlock({ streaming: true, text: 'a = 1' }))
+    vi.advanceTimersByTime(TRIAL_MAX_MS)
+    await nextTick()
+    const firstSrc = wrapper.get('img.math-block-svg').attributes('src') ?? ''
+    expect(firstSrc.length).toBeGreaterThan(0)
+
+    await wrapper.setProps({ block: makeBlock({ streaming: true, text: 'a = 1 + b^2^3' }) })
+    vi.advanceTimersByTime(TRIAL_MAX_MS)
+    await nextTick()
+    expect(wrapper.get('img.math-block-svg').attributes('src')).toBe(firstSrc)
+    expect(wrapper.find('.error-banner').exists()).toBe(false)
+
+    await wrapper.setProps({ block: makeBlock({ streaming: true, text: 'a = 1 + b' }) })
+    vi.advanceTimersByTime(TRIAL_MAX_MS)
+    await nextTick()
+    const updatedSrc = wrapper.get('img.math-block-svg').attributes('src') ?? ''
+    expect(updatedSrc).not.toBe(firstSrc)
+    expect(wrapper.find('.error-banner').exists()).toBe(false)
+
+    await wrapper.setProps({ block: makeBlock({ streaming: false, text: '\\frac{1}{' }) })
+    await nextTick()
+    expect(wrapper.find('img.math-block-svg').exists()).toBe(false)
+    expect(wrapper.find('.source-card').exists()).toBe(true)
+    expect(wrapper.find('.source-card button.view-toggle').exists()).toBe(false)
+    expect(wrapper.get('.error-banner').text()).toBe('Failed to render formula')
+  })
+
+  it('resets streaming state cleanly when block.key changes', async () => {
+    vi.useFakeTimers()
+    const wrapper = mountMathBlock(makeBlock({ key: 'm1:0', streaming: true, text: 'a = 1' }))
+    vi.advanceTimersByTime(TRIAL_MAX_MS)
+    await nextTick()
+    expect(wrapper.find('img.math-block-svg').exists()).toBe(true)
+    await wrapper.get('.floating-actions button.view-toggle').trigger('click')
+    expect(wrapper.find('.source-card').exists()).toBe(true)
+
+    await wrapper.setProps({ block: makeBlock({ key: 'm2:0', streaming: true, text: 'b = 2' }) })
+    await nextTick()
+    expect(wrapper.find('.source-card').exists()).toBe(true)
+    expect(wrapper.find('img.math-block-svg').exists()).toBe(false)
+    expect(wrapper.find('.source-card button.view-toggle').exists()).toBe(false)
+
+    vi.advanceTimersByTime(TRIAL_MAX_MS)
+    await nextTick()
+    expect(wrapper.find('.math-block.formula').exists()).toBe(true)
+    expect(wrapper.get('img.math-block-svg').attributes('alt')).toBe('b = 2')
+  })
+
+  it('skips trial render on unbalanced braces and throttles instead of debouncing', async () => {
+    vi.useFakeTimers()
+    const wrapper = mountMathBlock(makeBlock({ streaming: true, text: '\\frac{1}{' }))
+    vi.advanceTimersByTime(TRIAL_MAX_MS)
+    await nextTick()
+    expect(renderMathBlockSpy).not.toHaveBeenCalled()
+
+    await wrapper.setProps({ block: makeBlock({ streaming: true, text: 'x = 1' }) })
+    vi.advanceTimersByTime(100)
+    await wrapper.setProps({ block: makeBlock({ streaming: true, text: 'x = 2' }) })
+    vi.advanceTimersByTime(100)
+    await nextTick()
+    expect(renderMathBlockSpy).toHaveBeenCalledTimes(1)
+    expect(renderMathBlockSpy).toHaveBeenCalledWith('x = 2', false, { cache: false })
   })
 })

@@ -21,6 +21,8 @@ const CHAR_DOLLAR = 0x24
 const CHAR_BACKSLASH = 0x5c
 const CHAR_OPEN_PAREN = 0x28
 const CHAR_CLOSE_PAREN = 0x29
+const CHAR_OPEN_BRACE = 0x7b
+const CHAR_CLOSE_BRACE = 0x7d
 const CHAR_DIGIT_0 = 0x30
 const CHAR_DIGIT_9 = 0x39
 const CHAR_UPPER_A = 0x41
@@ -43,6 +45,10 @@ export type MathBlockRenderResult =
   | { status: 'loading' }
   | { status: 'ready'; src: string; width: number; height: number }
   | { status: 'error' }
+
+export interface RenderMathOptions {
+  readonly cache?: boolean
+}
 
 const MATH_CACHE_MAX = 256
 const mathCache = new Map<string, CachedSvg | null>()
@@ -128,7 +134,12 @@ function setCachedMath(key: string, value: CachedSvg | null): void {
   mathCache.set(key, value)
 }
 
-function renderMathCached(tex: string, displayMode: boolean, fgColor: string): MathBlockRenderResult {
+function renderMathCached(
+  tex: string,
+  displayMode: boolean,
+  fgColor: string,
+  cache = true,
+): MathBlockRenderResult {
   if (!engine) {
     if (engineLoadFailed) return { status: 'error' }
     void ensureMathEngine()
@@ -148,7 +159,7 @@ function renderMathCached(tex: string, displayMode: boolean, fgColor: string): M
   const fontSizePx = displayMode ? BLOCK_FONT_SIZE_PX : INLINE_FONT_SIZE_PX
   const rendered = engine.renderMathSvg(tex, color, fontSizePx, displayMode)
   if (!rendered) {
-    setCachedMath(key, null)
+    if (cache) setCachedMath(key, null)
     return { status: 'error' }
   }
   const entry: CachedSvg = {
@@ -156,14 +167,36 @@ function renderMathCached(tex: string, displayMode: boolean, fgColor: string): M
     width: Math.max(1, Math.ceil(rendered.width)),
     height: Math.max(1, Math.ceil(rendered.height)),
   }
-  setCachedMath(key, entry)
+  if (cache) setCachedMath(key, entry)
   return { status: 'ready', ...entry }
 }
 
-export function renderMathBlock(tex: string, dark = false): MathBlockRenderResult {
+export function renderMathBlock(
+  tex: string,
+  dark = false,
+  options: RenderMathOptions = {},
+): MathBlockRenderResult {
   void mathEngineVersion.value
   const fgColor = dark ? colors.dark.text : colors.light.text
-  return renderMathCached(tex, true, fgColor)
+  return renderMathCached(tex, true, fgColor, options.cache !== false)
+}
+
+export function hasBalancedMathBraces(tex: string): boolean {
+  let depth = 0
+  for (let i = 0; i < tex.length; i++) {
+    const code = tex.charCodeAt(i)
+    if (code === CHAR_BACKSLASH) {
+      i++
+      continue
+    }
+    if (code === CHAR_OPEN_BRACE) {
+      depth++
+    } else if (code === CHAR_CLOSE_BRACE) {
+      depth--
+      if (depth < 0) return false
+    }
+  }
+  return depth === 0
 }
 
 function renderMath(md: MarkdownIt, tex: string, raw: string, displayMode: boolean, fgColor: string): string {

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import {
   MermaidLruCache,
+  completeMermaidPrefix,
   mermaidCache,
   postProcessMermaidSvg,
   renderMermaidSvg,
@@ -178,5 +179,34 @@ describe('renderMermaidSvg', () => {
     expect(lru.get('b')).toBeUndefined()
     expect(lru.get('a')).toBe(1)
     expect(lru.get('c')).toBe(3)
+  })
+
+  it('reads existing cache hits without writing to cache when cache is false', () => {
+    const uncachedSource = 'flowchart LR\n  X --> Y'
+    const first = renderMermaidSvg(uncachedSource, LIGHT_THEME, { cache: false })
+    expect(first.ok).toBe(true)
+    expect(mermaidCache.size).toBe(0)
+
+    const cached = renderMermaidSvg(uncachedSource, LIGHT_THEME)
+    expect(cached.ok).toBe(true)
+    expect(mermaidCache.size).toBe(1)
+
+    const hit = renderMermaidSvg(uncachedSource, LIGHT_THEME, { cache: false })
+    expect(hit).toBe(cached)
+    expect(mermaidCache.size).toBe(1)
+  })
+})
+
+describe('completeMermaidPrefix', () => {
+  const vectors: ReadonlyArray<readonly [string, string, string]> = [
+    ['no newline skips', 'a', ''],
+    ['header only after trim skips', 'graph TD\nA-->B', ''],
+    ['header plus at least one complete statement renders prefix', 'graph TD\nA-->B\nC', 'graph TD\nA-->B'],
+    ['blank line after header still skips', 'graph TD\n\nA', ''],
+    ['single non-empty line before blank lines skips', 'a\n\nb', ''],
+  ]
+
+  it.each(vectors)('%s', (_name, input, expected) => {
+    expect(completeMermaidPrefix(input)).toBe(expected)
   })
 })

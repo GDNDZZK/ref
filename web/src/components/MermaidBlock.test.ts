@@ -8,6 +8,20 @@ import type { CodeBlock } from '../model/blocks.ts'
 import { useSettingsStore } from '../stores/settings.ts'
 import MermaidBlock from './MermaidBlock.vue'
 
+const TRIAL_MAX_MS = 2000
+const renderMermaidSvgSpy = vi.hoisted(() => vi.fn())
+
+vi.mock('../mermaid/render.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../mermaid/render.ts')>()
+  return {
+    ...actual,
+    renderMermaidSvg: (...args: Parameters<typeof actual.renderMermaidSvg>) => {
+      renderMermaidSvgSpy(...args)
+      return actual.renderMermaidSvg(...args)
+    },
+  }
+})
+
 const mounted: VueWrapper[] = []
 
 function stubMatchMedia(dark = false): void {
@@ -45,12 +59,14 @@ function mountMermaidBlock(block: CodeBlock) {
 beforeEach(() => {
   localStorage.clear()
   mermaidCache.clear()
+  renderMermaidSvgSpy.mockClear()
   setActivePinia(createPinia())
   stubMatchMedia(false)
 })
 
 afterEach(() => {
   mounted.splice(0).forEach((wrapper) => wrapper.unmount())
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
 })
@@ -74,7 +90,7 @@ describe('MermaidBlock', () => {
     expect(wrapper.find('pre.source').exists()).toBe(true)
     expect(wrapper.find('pre.source').text()).toContain('A[Start] --> B[End]')
     expect(wrapper.find('img.diagram').exists()).toBe(false)
-    expect(wrapper.find('button.view-toggle').text()).toBe('Diagram')
+    expect(wrapper.find('button.view-toggle').exists()).toBe(false)
 
     await wrapper.setProps({ block: makeBlock({ streaming: false }) })
     await nextTick()
@@ -171,5 +187,138 @@ describe('MermaidBlock', () => {
     const darkSrc = wrapper.get('img.diagram').attributes('src') ?? ''
     expect(darkSrc).not.toBe(lightSrc)
     expect(decodeURIComponent(darkSrc)).toContain('#16171a')
+  })
+
+  it('progressively renders diagram while streaming and toggles source/diagram', async () => {
+    vi.useFakeTimers()
+    const wrapper = mountMermaidBlock(
+      makeBlock({ streaming: true, text: 'flowchart TD\n  A[Start] --> B[End]\n  B --> ' }),
+    )
+
+    expect(wrapper.find('pre.source').exists()).toBe(true)
+    expect(wrapper.find('img.diagram').exists()).toBe(false)
+    expect(wrapper.find('button.view-toggle').exists()).toBe(false)
+    expect(wrapper.find('.error-banner').exists()).toBe(false)
+
+    vi.advanceTimersByTime(TRIAL_MAX_MS)
+    await nextTick()
+
+    expect(renderMermaidSvgSpy).toHaveBeenCalledWith(
+      'flowchart TD\n  A[Start] --> B[End]',
+      expect.any(Object),
+      { cache: false },
+    )
+    expect(wrapper.find('img.diagram').exists()).toBe(true)
+    expect(wrapper.find('pre.source').exists()).toBe(false)
+    expect(wrapper.get('button.view-toggle').text()).toBe('Source')
+
+    await wrapper.get('button.view-toggle').trigger('click')
+    expect(wrapper.find('pre.source').exists()).toBe(true)
+    expect(wrapper.find('img.diagram').exists()).toBe(false)
+    expect(wrapper.get('button.view-toggle').text()).toBe('Diagram')
+
+    await wrapper.get('button.view-toggle').trigger('click')
+    expect(wrapper.find('img.diagram').exists()).toBe(true)
+    expect(wrapper.find('pre.source').exists()).toBe(false)
+    expect(wrapper.get('button.view-toggle').text()).toBe('Source')
+  })
+
+  it('keeps last valid diagram on mid-stream error, updates on fix, and errors at end', async () => {
+    vi.useFakeTimers()
+    const wrapper = mountMermaidBlock(
+      makeBlock({ streaming: true, text: 'flowchart TD\n  A[Start] --> B[End]\n  B --> ' }),
+    )
+    vi.advanceTimersByTime(TRIAL_MAX_MS)
+    await nextTick()
+    const firstSrc = wrapper.get('img.diagram').attributes('src') ?? ''
+    expect(firstSrc.length).toBeGreaterThan(0)
+
+    await wrapper.setProps({
+      block: makeBlock({ streaming: true, text: 'flowchart TD\n  A[Start] --> B[End]\n  B -->\n  C' }),
+    })
+    vi.advanceTimersByTime(TRIAL_MAX_MS)
+    await nextTick()
+    expect(wrapper.get('img.diagram').attributes('src')).toBe(firstSrc)
+    expect(wrapper.find('.error-banner').exists()).toBe(false)
+
+    await wrapper.setProps({
+      block: makeBlock({
+        streaming: true,
+        text: 'flowchart TD\n  A[Start] --> B[End]\n  B --> C[Done]\n  C',
+      }),
+    })
+    vi.advanceTimersByTime(TRIAL_MAX_MS)
+    await nextTick()
+    const updatedSrc = wrapper.get('img.diagram').attributes('src') ?? ''
+    expect(updatedSrc).not.toBe(firstSrc)
+    expect(wrapper.find('.error-banner').exists()).toBe(false)
+
+    await wrapper.setProps({
+      block: makeBlock({ streaming: false, text: 'flowchart TD\n  A[Start] --> B[End]\n  B -->' }),
+    })
+    await nextTick()
+    expect(wrapper.find('img.diagram').exists()).toBe(false)
+    expect(wrapper.find('pre.source').exists()).toBe(true)
+    expect(wrapper.find('button.view-toggle').exists()).toBe(false)
+    expect(wrapper.find('.error-banner').exists()).toBe(true)
+  })
+
+  it('resets streaming state cleanly when block.key changes', async () => {
+    vi.useFakeTimers()
+    const wrapper = mountMermaidBlock(
+      makeBlock({ key: 'm1:0', streaming: true, text: 'flowchart TD\n  A[Start] --> B[End]\n  B --> ' }),
+    )
+    vi.advanceTimersByTime(TRIAL_MAX_MS)
+    await nextTick()
+    expect(wrapper.find('img.diagram').exists()).toBe(true)
+    await wrapper.get('button.view-toggle').trigger('click')
+    expect(wrapper.find('pre.source').exists()).toBe(true)
+
+    await wrapper.setProps({
+      block: makeBlock({ key: 'm2:0', streaming: true, text: 'flowchart TD\n  X[One] --> Y[Two]\n  Y --> ' }),
+    })
+    await nextTick()
+    expect(wrapper.find('pre.source').exists()).toBe(true)
+    expect(wrapper.find('img.diagram').exists()).toBe(false)
+    expect(wrapper.find('button.view-toggle').exists()).toBe(false)
+
+    vi.advanceTimersByTime(TRIAL_MAX_MS)
+    await nextTick()
+    expect(wrapper.find('img.diagram').exists()).toBe(true)
+    expect(decodeURIComponent(wrapper.get('img.diagram').attributes('src') ?? '')).toContain('One')
+  })
+
+  it('skips trial render without complete statement prefix and throttles instead of debouncing', async () => {
+    vi.useFakeTimers()
+    const wrapper = mountMermaidBlock(makeBlock({ streaming: true, text: 'flowchart TD' }))
+    vi.advanceTimersByTime(TRIAL_MAX_MS)
+    await nextTick()
+    expect(renderMermaidSvgSpy).not.toHaveBeenCalled()
+
+    await wrapper.setProps({
+      block: makeBlock({ streaming: true, text: 'flowchart TD\n  A[Start] --> B[End]' }),
+    })
+    vi.advanceTimersByTime(TRIAL_MAX_MS)
+    await nextTick()
+    expect(renderMermaidSvgSpy).not.toHaveBeenCalled()
+
+    await wrapper.setProps({
+      block: makeBlock({ streaming: true, text: 'flowchart TD\n  A[Start] --> B[End]\n  C' }),
+    })
+    vi.advanceTimersByTime(150)
+    await wrapper.setProps({
+      block: makeBlock({
+        streaming: true,
+        text: 'flowchart TD\n  A[Start] --> B[End]\n  B --> D[Next]\n  D',
+      }),
+    })
+    vi.advanceTimersByTime(150)
+    await nextTick()
+    expect(renderMermaidSvgSpy).toHaveBeenCalledTimes(1)
+    expect(renderMermaidSvgSpy).toHaveBeenCalledWith(
+      'flowchart TD\n  A[Start] --> B[End]\n  B --> D[Next]',
+      expect.any(Object),
+      { cache: false },
+    )
   })
 })

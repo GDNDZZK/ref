@@ -1,17 +1,26 @@
 <script setup lang="ts">
 // A display LaTeX math block: borderless centered SVG formula with hover Source/Copy toolbar,
-// or a bordered LaTeX source card when streaming, toggled to Source, or on render error (MathCard.qml).
-import { computed, ref, watch } from 'vue'
+// progressively trial-rendered while streaming, or a bordered source card before/on error (MathCard.qml).
+import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useCopyFeedback } from '../composables/useCopyFeedback.ts'
 import { useTheme } from '../composables/useTheme.ts'
-import { renderMathBlock } from '../markdown/math.ts'
+import { hasBalancedMathBraces, mathEngineVersion, renderMathBlock } from '../markdown/math.ts'
 import type { MathBlock } from '../model/blocks.ts'
 import TextButton from './TextButton.vue'
+
+interface FormulaImage {
+  src: string
+  width: number
+  height: number
+}
 
 const props = defineProps<{ block: MathBlock }>()
 
 const COPIED_SHOWN_MS = 1500
+const TRIAL_MIN_MS = 180
+const TRIAL_MAX_MS = 2000
+const ADAPTIVE_FACTOR = 4
 
 const { t } = useI18n()
 const { isDark } = useTheme()
@@ -21,32 +30,91 @@ const { copied, copy } = useCopyFeedback(
 )
 
 const manualSource = ref<boolean | null>(null)
+const lastValid = shallowRef<FormulaImage | undefined>(undefined)
+
+let timer: ReturnType<typeof setTimeout> | undefined
+let interval = TRIAL_MIN_MS
+let lastTriedKey = ''
+
+function clearTrialTimer(): void {
+  if (timer === undefined) return
+  clearTimeout(timer)
+  timer = undefined
+}
+
+function scheduleTrial(): void {
+  if (timer !== undefined || !props.block.streaming) return
+  timer = setTimeout(runTrial, interval)
+}
+
+function runTrial(): void {
+  timer = undefined
+  if (!props.block.streaming) return
+  const text = props.block.text
+  const dark = isDark.value
+  const tryKey = `${dark ? '1' : '0'}:${mathEngineVersion.value}:${text}`
+  if (tryKey === lastTriedKey) return
+  if (!hasBalancedMathBraces(text)) return
+  lastTriedKey = tryKey
+
+  const start = performance.now()
+  const result = renderMathBlock(text, dark, { cache: false })
+  const elapsed = performance.now() - start
+  interval = Math.min(TRIAL_MAX_MS, Math.max(TRIAL_MIN_MS, Math.round(ADAPTIVE_FACTOR * elapsed)))
+
+  if (result.status === 'ready') {
+    lastValid.value = { src: result.src, width: result.width, height: result.height }
+  }
+}
 
 watch(
   () => props.block.key,
   () => {
     manualSource.value = null
-  },
-)
-
-watch(
-  () => props.block.streaming,
-  (streaming, wasStreaming) => {
-    if (wasStreaming && !streaming) {
-      manualSource.value = null
+    clearTrialTimer()
+    lastValid.value = undefined
+    lastTriedKey = ''
+    interval = TRIAL_MIN_MS
+    if (props.block.streaming) {
+      scheduleTrial()
     }
   },
 )
 
-const showingSource = computed(() => manualSource.value ?? props.block.streaming)
+watch(
+  () => [props.block.text, isDark.value, mathEngineVersion.value, props.block.streaming] as const,
+  ([, , , streaming], prev) => {
+    if (streaming) {
+      scheduleTrial()
+    } else {
+      clearTrialTimer()
+      lastValid.value = undefined
+      lastTriedKey = ''
+      interval = TRIAL_MIN_MS
+      if (prev?.[3]) {
+        manualSource.value = null
+      }
+    }
+  },
+  { immediate: true },
+)
+
+onScopeDispose(clearTrialTimer)
 
 const renderResult = computed(() => {
   if (props.block.streaming) return { status: 'loading' as const }
   return renderMathBlock(props.block.text, isDark.value)
 })
 
-const formula = computed(() => (renderResult.value.status === 'ready' ? renderResult.value : undefined))
-const canShowFormula = computed(() => !props.block.streaming && formula.value !== undefined)
+const formula = computed<FormulaImage | undefined>(() => {
+  if (props.block.streaming) return lastValid.value
+  return renderResult.value.status === 'ready' ? renderResult.value : undefined
+})
+
+const canShowFormula = computed(() => formula.value !== undefined)
+const showingSource = computed(
+  () => manualSource.value ?? (props.block.streaming ? lastValid.value === undefined : false),
+)
 const showFormula = computed(() => !showingSource.value && canShowFormula.value)
 const renderError = computed(() => !props.block.streaming && renderResult.value.status === 'error')
 
