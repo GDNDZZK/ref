@@ -7759,10 +7759,10 @@ void TestMainWindow::sessionMessagesFoldRenderRichContentAndJumpToSource()
 	QVERIFY(spawnProse);
 	auto* spawnDocWrap = spawnProse->property("textDocument").value<QQuickTextDocument*>();
 	QVERIFY(spawnDocWrap && spawnDocWrap->textDocument());
-	const QString spawnText = spawnDocWrap->textDocument()->toPlainText();
-	QVERIFY(spawnText.contains(u"Spawn"_s));
-	QVERIFY(!spawnText.contains(u"[Session created by"_s));
-	QVERIFY(!spawnText.contains(u"[When you finish or get blocked"_s));
+	const QString spawnPlainText = spawnDocWrap->textDocument()->toPlainText();
+	QVERIFY(spawnPlainText.contains(u"Spawn"_s));
+	QVERIFY(!spawnPlainText.contains(u"[Session created by"_s));
+	QVERIFY(!spawnPlainText.contains(u"[When you finish or get blocked"_s));
 
 	// 2. SessionBody: RichContent rendering, non-existent target non-clickable, and forward jump to target message.
 	QQuickItem* sendOkBlock = nullptr;
