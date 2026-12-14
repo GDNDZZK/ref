@@ -90,26 +90,6 @@ struct Block
 	bool contextStart = false; // the last compaction, with older messages above it
 
 	quint64 seq = 0;
-	struct MarkdownCache
-	{
-		mutable QString source{};
-		mutable QString rendered{};
-
-		bool operator==(const MarkdownCache&) const { return true; }
-	};
-	MarkdownCache markdownCache{};
-
-	struct TableCache
-	{
-		mutable QStringList sourceHeaders{};
-		mutable QList<QStringList> sourceRows{};
-		mutable QStringList renderedHeaders{};
-		mutable QVariantList renderedRows{};
-
-		bool operator==(const TableCache&) const { return true; }
-	};
-	TableCache tableCache{};
-
 	struct RichBlocksCache
 	{
 		mutable bool populated = false;

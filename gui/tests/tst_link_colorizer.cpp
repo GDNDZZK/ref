@@ -19,11 +19,8 @@ class TestLinkColorizer : public QObject
 	Q_OBJECT
 
 private slots:
-	void coloursOnlyTheLink();
-	void followsTheColour();
 	void coloursTextAddedLater();
 	void settlesAfterItsOwnPass();
-	void followsTheBoundColourInQml();
 	void throttlesWhileStreamingAndFlushesOnEnd();
 	void highlightsImageTokensForegroundOnly();
 	void togglesImageTokensWhileKeepingLinkColor();
@@ -65,39 +62,17 @@ bool hasBackgroundAt(const QTextDocument& document, int position)
 
 } // namespace
 
-void TestLinkColorizer::coloursOnlyTheLink()
-{
-	QTextDocument document;
-	document.setMarkdown(u"see [the docs](https://example.com) here"_s);
-	LinkHighlighter highlighter(&document, QColor(u"#356889"_s));
-	highlighter.rehighlight();
-
-	const int link = static_cast<int>(document.toPlainText().indexOf(u"the docs"_s));
-	QCOMPARE(colourAt(document, link + 7), QColor(u"#356889"_s));
-	QVERIFY(!colourAt(document, 0).isValid());
-	QVERIFY(!colourAt(document, link + 9).isValid());
-}
-
-void TestLinkColorizer::followsTheColour()
-{
-	QTextDocument document;
-	document.setMarkdown(u"[link](https://example.com)"_s);
-	LinkHighlighter highlighter(&document, QColor(u"#356889"_s));
-	highlighter.rehighlight();
-	highlighter.setColor(QColor(u"#7aa2f7"_s));
-	QCOMPARE(colourAt(document, 0), QColor(u"#7aa2f7"_s));
-}
-
 void TestLinkColorizer::coloursTextAddedLater()
 {
 	QTextDocument document;
 	LinkHighlighter highlighter(&document, QColor(u"#356889"_s));
+	highlighter.setHighlightImageTokens(true);
 	QCoreApplication::processEvents();
-	document.setMarkdown(u"streamed"_s);
+	document.setPlainText(u"streamed"_s);
 	QCoreApplication::processEvents();
-	document.setMarkdown(u"streamed [link](https://example.com)"_s);
+	document.setPlainText(u"streamed [Image 1]"_s);
 	QCoreApplication::processEvents();
-	QCOMPARE(colourAt(document, static_cast<int>(document.toPlainText().indexOf(u"link"_s))), QColor(u"#356889"_s));
+	QCOMPARE(colourAt(document, static_cast<int>(document.toPlainText().indexOf(u"[Image 1]"_s))), QColor(u"#356889"_s));
 }
 
 // Its own formats change the document too; that must not start another pass.
@@ -105,7 +80,8 @@ void TestLinkColorizer::settlesAfterItsOwnPass()
 {
 	QTextDocument document;
 	LinkHighlighter highlighter(&document, QColor(u"#356889"_s));
-	document.setMarkdown(u"[link](https://example.com)"_s);
+	highlighter.setHighlightImageTokens(true);
+	document.setPlainText(u"[Image 1]"_s);
 	QCoreApplication::processEvents();
 	QCoreApplication::processEvents();
 	QSignalSpy changes(&document, &QTextDocument::contentsChanged);
@@ -115,51 +91,16 @@ void TestLinkColorizer::settlesAfterItsOwnPass()
 	QCOMPARE(colourAt(document, 0), QColor(u"#356889"_s));
 }
 
-// What ProseText does: the colour is a binding to the theme, so a theme switch changes a property.
-void TestLinkColorizer::followsTheBoundColourInQml()
-{
-	qmlRegisterType<LinkColorizer>("LinkTest", 1, 0, "LinkColorizer");
-	QQmlEngine engine;
-	QQmlComponent component(&engine);
-	component.setData(R"qml(
-		import QtQuick
-		import LinkTest
-		Item {
-			id: root
-			property color tone: "#356889"
-			TextEdit {
-				id: edit
-				objectName: "edit"
-				textFormat: TextEdit.MarkdownText
-				text: "[link](https://example.com)"
-			}
-			LinkColorizer { document: edit.textDocument; color: root.tone }
-		})qml", QUrl());
-	const std::unique_ptr<QObject> root(component.create());
-	QVERIFY2(root, qPrintable(component.errorString()));
-	auto* edit = root->findChild<QQuickItem*>(u"edit"_s);
-	QVERIFY(edit);
-	const auto* docWrapper = edit->property("textDocument").value<QQuickTextDocument*>();
-	QVERIFY(docWrapper);
-	const QTextDocument* document = docWrapper->textDocument();
-	QVERIFY(document);
-
-	QCoreApplication::processEvents();
-	QCOMPARE(colourAt(*document, 0), QColor(u"#356889"_s));
-
-	root->setProperty("tone", QColor(u"#7aa2f7"_s));
-	QCOMPARE(colourAt(*document, 0), QColor(u"#7aa2f7"_s));
-}
-
 void TestLinkColorizer::throttlesWhileStreamingAndFlushesOnEnd()
 {
 	QTextDocument document;
 	LinkHighlighter highlighter(&document, QColor(u"#356889"_s), true);
+	highlighter.setHighlightImageTokens(true);
 	QCoreApplication::processEvents();
-	document.setMarkdown(u"streamed [link](https://example.com)"_s);
+	document.setPlainText(u"streamed [Image 1]"_s);
 	QCoreApplication::processEvents();
 	// Throttled while streaming: immediate event loop turn has not rehighlighted yet.
-	const int pos = static_cast<int>(document.toPlainText().indexOf(u"link"_s));
+	const int pos = static_cast<int>(document.toPlainText().indexOf(u"[Image 1]"_s));
 	QVERIFY(!colourAt(document, pos).isValid());
 	// Ending streaming flushes the pending rehighlight immediately.
 	highlighter.setStreaming(false);
@@ -192,21 +133,24 @@ void TestLinkColorizer::highlightsImageTokensForegroundOnly()
 void TestLinkColorizer::togglesImageTokensWhileKeepingLinkColor()
 {
 	QTextDocument document;
-	document.setMarkdown(u"see [docs](https://example.com) and [Image 2]"_s);
+	document.setPlainText(u"/cmd and [Image 2]"_s);
 	LinkHighlighter highlighter(&document, QColor(u"#356889"_s));
+	highlighter.setCommandSpans({{0, 4}});
 	highlighter.setHighlightImageTokens(true);
 	highlighter.rehighlight();
 
 	const QString plain = document.toPlainText();
-	const int linkPos = static_cast<int>(plain.indexOf(u"docs"_s));
 	const int imgPos = static_cast<int>(plain.indexOf(u"[Image 2]"_s));
-	QCOMPARE(colourAt(document, linkPos), QColor(u"#356889"_s));
+	QCOMPARE(colourAt(document, 0), QColor(u"#356889"_s));
 	QCOMPARE(colourAt(document, imgPos), QColor(u"#356889"_s));
 	QVERIFY(!hasBackgroundAt(document, imgPos));
 
 	highlighter.setHighlightImageTokens(false);
 	QVERIFY(!colourAt(document, imgPos).isValid());
-	QCOMPARE(colourAt(document, linkPos), QColor(u"#356889"_s));
+	QCOMPARE(colourAt(document, 0), QColor(u"#356889"_s));
+
+	highlighter.setColor(QColor(u"#7aa2f7"_s));
+	QCOMPARE(colourAt(document, 0), QColor(u"#7aa2f7"_s));
 }
 
 void TestLinkColorizer::imageTokensWorkInQml()

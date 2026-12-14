@@ -19,17 +19,15 @@ qt_add_qml_module(ref-gui
 		chat_session.h
 		circular_reveal_item.cpp
 		circular_reveal_item.h
-		cjk_emphasis_cleaner.cpp
-		cjk_emphasis_cleaner.h
 		clipboard.h
 		composer_model_type.h
 		floating_ball_helper.cpp
 		floating_ball_helper.h
 		smooth_wheel_item.h
-		inline_math_decorator.cpp
-		inline_math_decorator.h
 		link_colorizer.cpp
 		link_colorizer.h
+		markdown_document.cpp
+		markdown_document.h
 		mermaid_svg_item.cpp
 		mermaid_svg_item.h
 		notification_center_type.h

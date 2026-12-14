@@ -2390,7 +2390,9 @@ void TestMainWindow::tableBlockRendersAndSelectionLeavesAboveRowsUntouched()
 	QQuickItem* row0Cell = cells.at(2);
 	QQuickItem* row1Cell = cells.at(4);
 	QQuickItem* row2Cell = cells.at(6);
-	QCOMPARE(row2Cell->property("text").toString().trimmed(), u"Charlie"_s);
+	auto* row2Doc = row2Cell->property("textDocument").value<QQuickTextDocument*>();
+	QVERIFY(row2Doc && row2Doc->textDocument());
+	QCOMPARE(row2Doc->textDocument()->toPlainText().trimmed(), u"Charlie"_s);
 	const auto sceneRectOf = [](QQuickItem* item) {
 		const QPointF tl = item->mapToScene(QPointF(0, 0));
 		return QRect(qRound(tl.x()), qRound(tl.y()), qRound(item->width()), qRound(item->height()));
@@ -6768,7 +6770,7 @@ void TestMainWindow::inlineMathRendersSvgAndFallsBackOnErrorAndThemeSwitch()
 	QTRY_VERIFY([&] {
 		markdownBlock = findItem(window->contentItem(), [](QQuickItem* item) {
 			return QByteArray(item->metaObject()->className()).startsWith("MarkdownBlock_QMLTYPE")
-			       && item->property("rawContent").toString().contains(u"$E=mc^2$"_s);
+			       && item->property("content").toString().contains(u"$E=mc^2$"_s);
 		});
 		return markdownBlock != nullptr;
 	}());
@@ -7070,7 +7072,7 @@ void TestMainWindow::proseLinkHoverShowsTargetUrlAndMarksBlockedSchemes()
 	QTRY_VERIFY([&] {
 		QQuickItem* block = findItem(window->contentItem(), [](QQuickItem* item) {
 			return QByteArray(item->metaObject()->className()).startsWith("MarkdownBlock_QMLTYPE")
-			       && item->property("rawContent").toString().contains(u"the docs"_s);
+			       && item->property("content").toString().contains(u"the docs"_s);
 		});
 		prose = block ? findByTypePrefix(block, "ProseText_QMLTYPE") : nullptr;
 		return prose != nullptr;
@@ -7598,9 +7600,26 @@ void TestMainWindow::sessionMessagesFoldRenderRichContentAndJumpToSource()
 		QVERIFY(!proseItems.isEmpty());
 		if(expectMarkdownProse)
 		{
-			const QString firstProse = proseItems.first()->property("text").toString();
+			auto* firstDocWrap = proseItems.first()->property("textDocument").value<QQuickTextDocument*>();
+			QVERIFY(firstDocWrap && firstDocWrap->textDocument());
+			const QTextDocument* firstDoc = firstDocWrap->textDocument();
+			const QString firstProse = firstDoc->toPlainText();
 			QVERIFY(firstProse.contains(u"Hello"_s));
-			QVERIFY(firstProse.contains(u"[pic](https://example.com/a.png)"_s));
+			QVERIFY(firstProse.contains(u"pic"_s));
+			QString picHref;
+			for(QTextBlock block = firstDoc->begin(); block.isValid(); block = block.next())
+			{
+				for(auto it = block.begin(); !it.atEnd(); ++it)
+				{
+					const QTextFragment frag = it.fragment();
+					if(frag.text().contains(u"pic"_s) && frag.charFormat().isAnchor())
+					{
+						picHref = frag.charFormat().anchorHref();
+						break;
+					}
+				}
+			}
+			QCOMPARE(picHref, u"https://example.com/a.png"_s);
 			QVERIFY(!firstProse.contains(u"[Message from session"_s));
 			QVERIFY(!firstProse.contains(u"[Reply with send_message"_s));
 		}
@@ -7738,9 +7757,12 @@ void TestMainWindow::sessionMessagesFoldRenderRichContentAndJumpToSource()
 	}());
 	QQuickItem* spawnProse = findByTypePrefix(spawnRich, "ProseText_QMLTYPE");
 	QVERIFY(spawnProse);
-	QVERIFY(spawnProse->property("text").toString().contains(u"Spawn"_s));
-	QVERIFY(!spawnProse->property("text").toString().contains(u"[Session created by"_s));
-	QVERIFY(!spawnProse->property("text").toString().contains(u"[When you finish or get blocked"_s));
+	auto* spawnDocWrap = spawnProse->property("textDocument").value<QQuickTextDocument*>();
+	QVERIFY(spawnDocWrap && spawnDocWrap->textDocument());
+	const QString spawnText = spawnDocWrap->textDocument()->toPlainText();
+	QVERIFY(spawnText.contains(u"Spawn"_s));
+	QVERIFY(!spawnText.contains(u"[Session created by"_s));
+	QVERIFY(!spawnText.contains(u"[When you finish or get blocked"_s));
 
 	// 2. SessionBody: RichContent rendering, non-existent target non-clickable, and forward jump to target message.
 	QQuickItem* sendOkBlock = nullptr;
@@ -7776,7 +7798,7 @@ void TestMainWindow::sessionMessagesFoldRenderRichContentAndJumpToSource()
 	}());
 	auto* createDoc = createProse->property("textDocument").value<QQuickTextDocument*>();
 	QVERIFY(createDoc && createDoc->textDocument());
-	QCOMPARE(createProse->property("rawMarkdown").toString(), u"Initial **spawn** prompt"_s);
+	QCOMPARE(createProse->property("markdownSource").toString(), u"Initial **spawn** prompt"_s);
 	QVERIFY(createDoc->textDocument()->toPlainText().contains(u"Initial spawn prompt"_s));
 
 	QQuickItem* sendMissingBody = findByTypePrefix(sendMissingBlock, "SessionBody_QMLTYPE");
@@ -8268,16 +8290,24 @@ void TestMainWindow::updateDialogSidebarBadgeSettingsAndConfigUpdateSectionWorkW
 	QTRY_COMPARE(checkBtn->property("text").toString(), u"Check for updates"_s);
 	QTRY_VERIFY(selectedRichContent->isVisible() && selectedRichContent->height() > 0.0);
 	QTRY_VERIFY(findItem(selectedRichContent, [](QQuickItem* item) {
-		return QByteArray(item->metaObject()->className()).startsWith("ProseText_QMLTYPE")
-		       && item->property("text").toString().contains(u"Initial baseline"_s);
+		if(!QByteArray(item->metaObject()->className()).startsWith("ProseText_QMLTYPE"))
+		{
+			return false;
+		}
+		auto* docWrap = item->property("textDocument").value<QQuickTextDocument*>();
+		return docWrap && docWrap->textDocument() && docWrap->textDocument()->toPlainText().contains(u"Initial baseline"_s);
 	}) != nullptr);
 
 	// Clicking v0.25.0 fetches its release notes on demand and updates RichContent cleanly.
 	clickCenter(catalogItem25);
 	QTRY_COMPARE(updateDialog->property("selectedTag").toString(), u"v0.25.0"_s);
 	QTRY_VERIFY(findItem(selectedRichContent, [](QQuickItem* item) {
-		return QByteArray(item->metaObject()->className()).startsWith("ProseText_QMLTYPE")
-		       && item->property("text").toString().contains(u"Built-in updater"_s);
+		if(!QByteArray(item->metaObject()->className()).startsWith("ProseText_QMLTYPE"))
+		{
+			return false;
+		}
+		auto* docWrap = item->property("textDocument").value<QQuickTextDocument*>();
+		return docWrap && docWrap->textDocument() && docWrap->textDocument()->toPlainText().contains(u"Built-in updater"_s);
 	}) != nullptr);
 	// Clicking Update now triggers apply_update directly with no confirmation banner.
 	QVERIFY(applyBtn->isVisible() && applyBtn->isEnabled());
@@ -8486,8 +8516,12 @@ void TestMainWindow::updateDialogCatalogOnDemandNotesPrereleaseAndPills()
 	QTRY_VERIFY(!f.workspace->loadingReleaseDetail());
 	QCOMPARE(f.workspace->releaseDetailTag(), u"v0.2.7-rc.7"_s);
 	QTRY_VERIFY(findItem(selectedRichContent, [](QQuickItem* item) {
-		return QByteArray(item->metaObject()->className()).startsWith("ProseText_QMLTYPE")
-		       && item->property("text").toString().contains(u"Current rc release"_s);
+		if(!QByteArray(item->metaObject()->className()).startsWith("ProseText_QMLTYPE"))
+		{
+			return false;
+		}
+		auto* docWrap = item->property("textDocument").value<QQuickTextDocument*>();
+		return docWrap && docWrap->textDocument() && docWrap->textDocument()->toPlainText().contains(u"Current rc release"_s);
 	}) != nullptr);
 	const QString dateFormat = QCoreApplication::translate("Format", "MMM d, yyyy");
 	const QDateTime rc7Local = QDateTime::fromString(u"2026-12-12T10:15:30Z"_s, Qt::ISODate).toLocalTime();
@@ -8573,8 +8607,12 @@ void TestMainWindow::updateDialogCatalogOnDemandNotesPrereleaseAndPills()
 	QTRY_VERIFY(!detailErrNotice->isVisible());
 	QTRY_VERIFY(selectedRichContent->isVisible());
 	QTRY_VERIFY(findItem(selectedRichContent, [](QQuickItem* item) {
-		return QByteArray(item->metaObject()->className()).startsWith("ProseText_QMLTYPE")
-		       && item->property("text").toString().contains(u"Stable 0.2.4"_s);
+		if(!QByteArray(item->metaObject()->className()).startsWith("ProseText_QMLTYPE"))
+		{
+			return false;
+		}
+		auto* docWrap = item->property("textDocument").value<QQuickTextDocument*>();
+		return docWrap && docWrap->textDocument() && docWrap->textDocument()->toPlainText().contains(u"Stable 0.2.4"_s);
 	}) != nullptr);
 
 	// 4) Reopening UpdateDialog re-derives prerelease default; reopening with same filter reuses cached catalog while still fetching notes fresh.

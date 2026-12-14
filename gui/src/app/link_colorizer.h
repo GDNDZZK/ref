@@ -10,8 +10,7 @@
 #include <QTimer>
 #include <QVariantList>
 #include <QtQmlIntegration>
-// Colours the links of a document. Qt's Markdown reader gives each link the application palette's
-// link colour (pure blue) when it reads the text; a highlighter's colour wins over it and can change.
+// Highlights [Image N] tokens and command spans in a UserBlock or Composer document.
 class LinkHighlighter : public QSyntaxHighlighter
 {
 public:

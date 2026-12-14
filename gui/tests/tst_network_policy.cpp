@@ -1,14 +1,17 @@
 // Rendering text from a model must not reach the network: Markdown images and HTML tags would make
 // Qt fetch their addresses. A local server counts what arrives.
 #include "app/local_only_network.h"
-#include "session/markdown_text.h"
+#include "session/markdown_importer.h"
 
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QQuickItem>
+#include <QQuickTextDocument>
 #include <QQuickWindow>
 #include <QTcpServer>
 #include <QtTest>
+#include <functional>
+#include <memory>
 
 using namespace Qt::StringLiterals;
 
@@ -27,13 +30,13 @@ private slots:
 	void initTestCase();
 	void rawTextReachesTheNetworkWithoutThePolicy();
 	void thePolicyKeepsTextFromTheNetwork();
-	void sanitisedMarkdownKeepsTextFromTheNetwork();
+	void importedMarkdownKeepsTextFromTheNetwork();
 	void servesOnlyTheProgramsOwnUrls();
 	void opensOnlyWebAndMailLinks();
 
 private:
 	// Shows `qml` for a moment and returns how many connections the server got.
-	int connectionsWhileShowing(const QString& qml, bool withPolicy);
+	int connectionsWhileShowing(const QString& qml, bool withPolicy, const std::function<void(QQuickItem*)>& prepare = {});
 	QString payload(const QString& body) const;
 
 	QTcpServer m_server;
@@ -58,7 +61,7 @@ QString TestNetworkPolicy::payload(const QString& body) const
 	return QString(body).replace(u"%URL%"_s, address);
 }
 
-int TestNetworkPolicy::connectionsWhileShowing(const QString& qml, bool withPolicy)
+int TestNetworkPolicy::connectionsWhileShowing(const QString& qml, bool withPolicy, const std::function<void(QQuickItem*)>& prepare)
 {
 	LocalOnlyNetworkAccessManagerFactory factory;
 	QQmlEngine engine;
@@ -74,9 +77,14 @@ int TestNetworkPolicy::connectionsWhileShowing(const QString& qml, bool withPoli
 		qWarning() << component.errorString();
 		return -1;
 	}
+	QQuickItem* item = qobject_cast<QQuickItem*>(created.get());
 	QQuickWindow window;
 	window.resize(400, 300);
-	qobject_cast<QQuickItem*>(created.get())->setParentItem(window.contentItem());
+	item->setParentItem(window.contentItem());
+	if(prepare)
+	{
+		prepare(item);
+	}
 	window.show();
 	m_connections = 0;
 	QTest::qWait(LoadWaitMs);
@@ -104,11 +112,20 @@ void TestNetworkPolicy::thePolicyKeepsTextFromTheNetwork()
 	}
 }
 
-void TestNetworkPolicy::sanitisedMarkdownKeepsTextFromTheNetwork()
+void TestNetworkPolicy::importedMarkdownKeepsTextFromTheNetwork()
 {
-	const QString safe = refgui::session::markdownForDisplay(u"![x](%URL%) a <img src=\"%URL%\"> b"_s);
-	const QString qml = u"import QtQuick\nTextEdit { width: 300; textFormat: TextEdit.MarkdownText; text: '"_s + QString(safe).replace(u"'"_s, u"\\'"_s) + u"' }"_s;
-	QCOMPARE(connectionsWhileShowing(payload(qml), false), 0);
+	const QString qml = u"import QtQuick\nTextEdit { width: 300; textFormat: TextEdit.MarkdownText }"_s;
+	const QString markdown = payload(u"![x](%URL%) a <img src=\"%URL%\"> b"_s);
+	const int connections = connectionsWhileShowing(qml, false, [&markdown](QQuickItem* item) {
+		auto* docWrapper = item->property("textDocument").value<QQuickTextDocument*>();
+		QVERIFY(docWrapper && docWrapper->textDocument());
+		refgui::session::importMarkdown(
+			docWrapper->textDocument(),
+			markdown,
+			refgui::session::MarkdownStyle{},
+			refgui::session::importContextFor(markdown));
+	});
+	QCOMPARE(connections, 0);
 }
 
 void TestNetworkPolicy::servesOnlyTheProgramsOwnUrls()

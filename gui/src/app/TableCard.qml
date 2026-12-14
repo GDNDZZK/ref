@@ -13,8 +13,6 @@ Rectangle {
 	property var tableHeaders: []
 	property var tableAlignments: []
 	property var tableRows: []
-	property var rawTableHeaders: []
-	property var rawTableRows: []
 	property bool streaming: false
 
 	readonly property int cellPadH: 12
@@ -37,7 +35,7 @@ Rectangle {
 
 	function plainCellEstimate(text) {
 		return String(text ?? "")
-			.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+			.replace(/!?\[([^\]]+)\]\([^)]*\)/g, "$1")
 			.replace(/[*_`~]/g, "")
 	}
 
@@ -195,8 +193,7 @@ Rectangle {
 								y: card.cellPadV
 								width: Math.max(0, parent.width - 2 * card.cellPadH)
 								textFormat: TextEdit.MarkdownText
-								text: headerCell.modelData
-								rawMarkdown: card.rawTableHeaders && headerCell.index < card.rawTableHeaders.length ? card.rawTableHeaders[headerCell.index] : headerCell.modelData
+								markdownSource: headerCell.modelData
 								streaming: card.streaming
 								font.bold: true
 								horizontalAlignment: card.alignmentFor(headerCell.index)
@@ -267,8 +264,7 @@ Rectangle {
 									y: card.cellPadV
 									width: Math.max(0, parent.width - 2 * card.cellPadH)
 									textFormat: TextEdit.MarkdownText
-									text: bodyCell.modelData
-									rawMarkdown: card.rawTableRows && bodyRow.rowIndex < card.rawTableRows.length && bodyCell.index < card.rawTableRows[bodyRow.rowIndex].length ? card.rawTableRows[bodyRow.rowIndex][bodyCell.index] : bodyCell.modelData
+									markdownSource: bodyCell.modelData
 									streaming: card.streaming
 									horizontalAlignment: card.alignmentFor(bodyCell.index)
 								}

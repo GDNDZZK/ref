@@ -20,7 +20,6 @@ Item {
 	id: block
 
 	required property string content
-	property string rawContent: ""
 	required property bool streaming
 	required property bool stale // before the context window's start: the model no longer sees it
 	required property int index

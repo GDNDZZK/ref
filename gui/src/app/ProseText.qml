@@ -8,7 +8,7 @@ TextEdit {
 
 	property bool streaming: false
 	property bool highlightImageTokens: false
-	property string rawMarkdown: ""
+	property string markdownSource: ""
 	readonly property real effectiveDpr: Math.max(1, (Screen.devicePixelRatio || 1) * UiScale.factor)
 
 	readOnly: true
@@ -39,27 +39,26 @@ TextEdit {
 
 	onLinkActivated: link => Links.open(link)
 
-	CjkEmphasisCleaner {
+	MarkdownDocument {
 		document: prose.textDocument
 		enabled: prose.textFormat !== TextEdit.PlainText
-		sourceMarkdown: prose.rawMarkdown
+		source: prose.markdownSource
+		streaming: prose.streaming
+		linkColor: Theme.accentText
+		codeBackground: Theme.codeBackground
+		quoteColor: Theme.textMuted
+		monoFamily: Theme.monoFamily
+		textColor: prose.color
+		fontSize: prose.font.pixelSize
+		devicePixelRatio: prose.effectiveDpr
+		mathService: typeof MathRenderer !== "undefined" ? MathRenderer : null
 	}
 
 	LinkColorizer {
-		document: prose.textDocument
+		document: prose.highlightImageTokens ? prose.textDocument : null
 		color: Theme.accentText
 		streaming: prose.streaming
 		highlightImageTokens: prose.highlightImageTokens
-	}
-
-	InlineMathDecorator {
-		document: prose.textDocument
-		sourceMarkdown: prose.rawMarkdown
-		mathService: typeof MathRenderer !== "undefined" ? MathRenderer : null
-		color: prose.color
-		fontSize: prose.font.pixelSize
-		streaming: prose.streaming
-		devicePixelRatio: prose.effectiveDpr
 	}
 
 	HoverHandler {

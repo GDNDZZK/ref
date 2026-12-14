@@ -65,7 +65,7 @@ private slots:
 	void carriesToolMetaAndImages();
 	void givesMessageTexts();
 	void summarisesWhatToolsAskOfTheUser();
-	void showsMarkdownWithoutImagesOrTags();
+	void givesMarkdownSourceRaw();
 	void exposesEditWarningsFromFixture();
 	void attachesAndClearsPermissionPreview();
 	void splitsMarkdownTablesAndStreamsRows();
@@ -669,12 +669,12 @@ void TestConversationModel::summarisesWhatToolsAskOfTheUser()
 	QVERIFY(model.toolSummary().lastDelayedCallId.isEmpty());
 }
 
-void TestConversationModel::showsMarkdownWithoutImagesOrTags()
+void TestConversationModel::givesMarkdownSourceRaw()
 {
 	ConversationModel model;
 	model.setMessage(assistant(u"a1"_s, {text(u"look ![x](http://example.com/a.png) <img src=y>"_s), reasoning(u"![r](http://example.com/r.png)"_s)}));
-	QCOMPARE(roleOf(model, 0, ConversationModel::ContentRole).toString(), u"look [x](http://example.com/a.png) \\<img src=y>"_s);
-	QCOMPARE(roleOf(model, 1, ConversationModel::ContentRole).toString(), u"[r](http://example.com/r.png)"_s);
+	QCOMPARE(roleOf(model, 0, ConversationModel::ContentRole).toString(), u"look ![x](http://example.com/a.png) <img src=y>"_s);
+	QCOMPARE(roleOf(model, 1, ConversationModel::ContentRole).toString(), u"![r](http://example.com/r.png)"_s);
 	// What the user typed is plain text and stays as it is.
 	model.setMessage(user(u"u1"_s, u"![x](y)"_s));
 	QCOMPARE(roleOf(model, 2, ConversationModel::ContentRole).toString(), u"![x](y)"_s);
@@ -753,11 +753,7 @@ void TestConversationModel::splitsMarkdownTablesAndStreamsRows()
 	const QVariantList rows = roleOf(model, 1, ConversationModel::TableRowsRole).toList();
 	QCOMPARE(rows.size(), 2);
 	QCOMPARE(rows.at(0).toStringList(), (QStringList{u"Alice"_s, u"**Dev**"_s, u"10"_s}));
-	QCOMPARE(rows.at(1).toStringList(), (QStringList{u"Bob"_s, u"[x](http://example.com/a.png)"_s, u"`a | b`"_s}));
-	QCOMPARE(roleOf(model, 1, ConversationModel::RawTableHeadersRole).toStringList(), (QStringList{u"Name"_s, u"Role"_s, u"Score"_s}));
-	const QVariantList rawRows = roleOf(model, 1, ConversationModel::RawTableRowsRole).toList();
-	QCOMPARE(rawRows.size(), 2);
-	QCOMPARE(rawRows.at(1).toStringList(), (QStringList{u"Bob"_s, u"![x](http://example.com/a.png)"_s, u"`a | b`"_s}));
+	QCOMPARE(rows.at(1).toStringList(), (QStringList{u"Bob"_s, u"![x](http://example.com/a.png)"_s, u"`a | b`"_s}));
 	QCOMPARE(roleOf(model, 2, ConversationModel::KindRole).toString(), u"markdown"_s);
 	QCOMPARE(roleOf(model, 2, ConversationModel::ContentRole).toString(), u"Outro"_s);
 
@@ -1095,7 +1091,6 @@ void TestConversationModel::splitsMathBlocksAndStreamsRows()
 	QCOMPARE(roleOf(model, 4, ConversationModel::ContentRole).toString(), u"$$\nx = 1\n$$"_s);
 	QCOMPARE(roleOf(model, 5, ConversationModel::KindRole).toString(), u"markdown"_s);
 	QCOMPARE(roleOf(model, 5, ConversationModel::ContentRole).toString(), u"Price is $5 and $10."_s);
-	QCOMPARE(roleOf(model, 5, ConversationModel::RawContentRole).toString(), u"Price is $5 and $10."_s);
 
 	// Streaming a multi-line math block followed by prose.
 	model.setMessage(assistant(u"a2"_s, {}, false));
@@ -1228,17 +1223,17 @@ void TestConversationModel::exposesSenderIdAndRichBlocksAndFoldsSessionMessages(
 	const int firstMeta = rowOfKind(model, kindName(Block::Kind::Meta), 0);
 	QVERIFY(model.index(firstMeta).data(ConversationModel::RichBlocksRole).toList().isEmpty());
 
-	// Peer richBlocks: envelope stripped, markdown/table sanitized, code/math raw.
+	// Peer richBlocks: envelope stripped, markdown/table/code/math raw.
 	const QVariantList peerSegments = model.index(peerModelRow).data(ConversationModel::RichBlocksRole).toList();
 	QCOMPARE(peerSegments.size(), 5);
 	const QVariantMap mdSeg = peerSegments.at(0).toMap();
 	QCOMPARE(mdSeg.value(u"kind"_s).toString(), u"markdown"_s);
 	QVERIFY(!mdSeg.value(u"content"_s).toString().contains(u"[Message from session"_s));
 	QVERIFY(!mdSeg.value(u"content"_s).toString().contains(u"[Reply with send_message"_s));
-	QVERIFY(mdSeg.value(u"content"_s).toString().contains(u"[img](https://example.com/a.png)"_s));
-	QVERIFY(mdSeg.value(u"rawContent"_s).toString().contains(u"![img](https://example.com/a.png)"_s));
-	QVERIFY(mdSeg.value(u"rawContent"_s).toString().contains(u"$x^2$"_s));
-
+	QVERIFY(mdSeg.value(u"content"_s).toString().contains(u"![img](https://example.com/a.png)"_s));
+	QVERIFY(mdSeg.value(u"content"_s).toString().contains(u"$x^2$"_s));
+	const QStringList expectedSegKeys{u"content"_s, u"kind"_s, u"language"_s, u"tableAlignments"_s, u"tableHeaders"_s, u"tableRows"_s};
+	QCOMPARE(mdSeg.keys(), expectedSegKeys);
 	const QVariantMap cppSeg = peerSegments.at(1).toMap();
 	QCOMPARE(cppSeg.value(u"kind"_s).toString(), u"code"_s);
 	QCOMPARE(cppSeg.value(u"language"_s).toString(), u"cpp"_s);
@@ -1257,8 +1252,8 @@ void TestConversationModel::exposesSenderIdAndRichBlocksAndFoldsSessionMessages(
 	QCOMPARE(tableSeg.value(u"kind"_s).toString(), u"table"_s);
 	QCOMPARE(tableSeg.value(u"tableHeaders"_s).toStringList(), (QStringList{u"H1"_s, u"H2"_s}));
 	QCOMPARE(tableSeg.value(u"tableAlignments"_s).toStringList(), (QStringList{u"left"_s, u"center"_s}));
-	QCOMPARE(tableSeg.value(u"tableRows"_s).toList().at(0).toStringList(), (QStringList{u"[t](https://example.com/b.png)"_s, u"**ok**"_s}));
-	QCOMPARE(tableSeg.value(u"rawTableRows"_s).toList().at(0).toStringList(), (QStringList{u"![t](https://example.com/b.png)"_s, u"**ok**"_s}));
+	QCOMPARE(tableSeg.value(u"tableRows"_s).toList().at(0).toStringList(), (QStringList{u"![t](https://example.com/b.png)"_s, u"**ok**"_s}));
+	QCOMPARE(tableSeg.keys(), expectedSegKeys);
 
 	// Spawn and Compaction richBlocks.
 	const QVariantList spawnSegments = model.index(spawnModelRow).data(ConversationModel::RichBlocksRole).toList();

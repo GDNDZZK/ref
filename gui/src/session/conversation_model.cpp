@@ -1,8 +1,6 @@
 // Adapted from an early version of LightBlueCube/qutie
 #include "session/conversation_model.h"
 
-#include "session/markdown_text.h"
-
 #include <QDateTime>
 #include <QJsonDocument>
 #include <algorithm>
@@ -102,13 +100,6 @@ bool partMatchesToolTarget(const proto::ToolPart& tool, QStringView kind, QStrin
 	return false;
 }
 
-// Whether the views draw the content as Markdown: they then must not get it raw.
-bool rendersMarkdown(const Block& block)
-{
-	const bool markdownSource = block.kind == Block::Kind::User && (block.sourceKind == SourceKind::Shell || block.sourceKind == SourceKind::Compaction);
-	return block.kind == Block::Kind::Markdown || block.kind == Block::Kind::Reasoning || markdownSource;
-}
-
 bool opensTurn(const Block& block)
 {
 	// User messages from these start a new turn; the others are interjections.
@@ -143,9 +134,6 @@ QList<int> changedRoles(const Block& before, const Block& after)
 		{Role::TableHeadersRole, before.tableHeaders != after.tableHeaders},
 		{Role::TableAlignmentsRole, before.tableAlignments != after.tableAlignments},
 		{Role::TableRowsRole, before.tableRows != after.tableRows},
-		{Role::RawContentRole, before.content != after.content},
-		{Role::RawTableHeadersRole, before.tableHeaders != after.tableHeaders},
-		{Role::RawTableRowsRole, before.tableRows != after.tableRows},
 		{Role::RichBlocksRole, (hasRichBlocks(before) || hasRichBlocks(after))
 			&& (before.kind != after.kind || before.sourceKind != after.sourceKind || before.content != after.content
 			    || before.toolName != after.toolName || before.inputJson != after.inputJson)},
@@ -234,36 +222,6 @@ QList<proto::Part> partsOf(const auto& nodes)
 		parts.append(node.part);
 	}
 	return parts;
-}
-
-void ensureTableCache(const Block& block)
-{
-	const bool valid = block.tableCache.sourceHeaders == block.tableHeaders && block.tableCache.sourceRows == block.tableRows
-	                   && block.tableCache.renderedHeaders.size() == block.tableHeaders.size();
-	if(valid)
-	{
-		return;
-	}
-	block.tableCache.sourceHeaders = block.tableHeaders;
-	block.tableCache.sourceRows = block.tableRows;
-	block.tableCache.renderedHeaders.clear();
-	block.tableCache.renderedHeaders.reserve(block.tableHeaders.size());
-	for(const QString& cell : block.tableHeaders)
-	{
-		block.tableCache.renderedHeaders.append(markdownForDisplay(cell));
-	}
-	block.tableCache.renderedRows.clear();
-	block.tableCache.renderedRows.reserve(block.tableRows.size());
-	for(const QStringList& row : block.tableRows)
-	{
-		QStringList renderedRow;
-		renderedRow.reserve(row.size());
-		for(const QString& cell : row)
-		{
-			renderedRow.append(markdownForDisplay(cell));
-		}
-		block.tableCache.renderedRows.append(renderedRow);
-	}
 }
 
 void ensureRichBlocksCache(const Block& block)
@@ -355,31 +313,14 @@ QVariant ConversationModel::data(const QModelIndex& index, int role) const
 	case KindRole:
 		return kindName(block.kind);
 	case ContentRole:
-		if(!rendersMarkdown(block))
-		{
-			return block.content;
-		}
-		if(block.markdownCache.rendered.isNull() || block.markdownCache.source != block.content)
-		{
-			block.markdownCache.source = block.content;
-			block.markdownCache.rendered = markdownForDisplay(block.content);
-		}
-		return block.markdownCache.rendered;
+		return block.content;
 	case LanguageRole:
 		return block.language;
 	case TableHeadersRole:
-		ensureTableCache(block);
-		return block.tableCache.renderedHeaders;
+		return block.tableHeaders;
 	case TableAlignmentsRole:
 		return block.tableAlignments;
-	case TableRowsRole:
-		ensureTableCache(block);
-		return block.tableCache.renderedRows;
-	case RawContentRole:
-		return block.content;
-	case RawTableHeadersRole:
-		return block.tableHeaders;
-	case RawTableRowsRole: {
+	case TableRowsRole: {
 		QVariantList rows;
 		rows.reserve(block.tableRows.size());
 		for(const QStringList& row : block.tableRows)
@@ -563,9 +504,6 @@ QHash<int, QByteArray> ConversationModel::roleNames() const
 		{TableHeadersRole, "tableHeaders"},
 		{TableAlignmentsRole, "tableAlignments"},
 		{TableRowsRole, "tableRows"},
-		{RawContentRole, "rawContent"},
-		{RawTableHeadersRole, "rawTableHeaders"},
-		{RawTableRowsRole, "rawTableRows"},
 		{RichBlocksRole, "richBlocks"},
 		{StreamingRole, "streaming"},
 		{OutputRole, "output"},
@@ -1665,14 +1603,6 @@ void ConversationModel::replaceRows(qsizetype first, qsizetype oldCount, const Q
 		const Block& previous = m_rows.at(first + i);
 		row.stale = previous.stale;
 		row.contextStart = previous.contextStart;
-		if(row.content == previous.content)
-		{
-			row.markdownCache = previous.markdownCache;
-		}
-		if(row.tableHeaders == previous.tableHeaders && row.tableRows == previous.tableRows)
-		{
-			row.tableCache = previous.tableCache;
-		}
 		if(row.kind == previous.kind && row.sourceKind == previous.sourceKind && row.content == previous.content
 		   && row.toolName == previous.toolName && row.inputJson == previous.inputJson)
 		{

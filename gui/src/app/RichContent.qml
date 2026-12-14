@@ -54,8 +54,7 @@ Column {
 				ProseText {
 					width: segmentLoader.width
 					textFormat: TextEdit.MarkdownText
-					text: segment.modelData.content ?? ""
-					rawMarkdown: segment.modelData.rawContent ?? ""
+					markdownSource: segment.modelData.content ?? ""
 					color: root.textColor
 					font.pixelSize: root.fontSize
 					streaming: root.streaming
@@ -93,8 +92,6 @@ Column {
 					tableHeaders: segment.modelData.tableHeaders ?? []
 					tableAlignments: segment.modelData.tableAlignments ?? []
 					tableRows: segment.modelData.tableRows ?? []
-					rawTableHeaders: segment.modelData.rawTableHeaders ?? []
-					rawTableRows: segment.modelData.rawTableRows ?? []
 					streaming: root.streaming
 				}
 			}

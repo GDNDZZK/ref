@@ -305,7 +305,8 @@ Block {
 				y: bubble.verticalPadding + (markerRow.visible ? markerRow.height + block.headerGap : 0)
 				width: Math.min(implicitWidth, bubble.contentWidth)
 				textFormat: block.isShell ? TextEdit.MarkdownText : TextEdit.PlainText
-				text: block.isCompaction || block.isSessionMessage ? "" : block.content
+				text: (block.isShell || block.isCompaction || block.isSessionMessage) ? "" : block.content
+				markdownSource: block.isShell ? block.content : ""
 				highlightImageTokens: !block.isShell && !block.isCompaction && !block.isSessionMessage
 				font.family: block.isShell ? Theme.monoFamily : font.family
 			}

@@ -20,13 +20,11 @@ endforeach()
 
 refgui_add_test(tst_prose_text
 	SOURCES
-		${PROJECT_SOURCE_DIR}/src/app/cjk_emphasis_cleaner.cpp
-		${PROJECT_SOURCE_DIR}/src/app/cjk_emphasis_cleaner.h
 		${PROJECT_SOURCE_DIR}/src/app/clipboard.h
-		${PROJECT_SOURCE_DIR}/src/app/inline_math_decorator.cpp
-		${PROJECT_SOURCE_DIR}/src/app/inline_math_decorator.h
 		${PROJECT_SOURCE_DIR}/src/app/link_colorizer.cpp
 		${PROJECT_SOURCE_DIR}/src/app/link_colorizer.h
+		${PROJECT_SOURCE_DIR}/src/app/markdown_document.cpp
+		${PROJECT_SOURCE_DIR}/src/app/markdown_document.h
 		${PROJECT_SOURCE_DIR}/src/app/system_fonts.h
 	LIBS refgui_session refgui_math Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2
 )

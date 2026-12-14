@@ -1,14 +1,9 @@
 #include "session/markdown_text.h"
 
-#include <QCoreApplication>
-#include <QGuiApplication>
 #include <QHash>
 #include <QList>
+#include <QString>
 #include <QStringView>
-#include <QTextBlock>
-#include <QTextCursor>
-#include <QTextDocument>
-#include <QTextFragment>
 
 #include <algorithm>
 #include <iterator>
@@ -56,11 +51,6 @@ qsizetype codeSpanEnd(QStringView text, qsizetype from, qsizetype fenceLength, b
 		position += run;
 	}
 	return -1;
-}
-
-bool opensTagOrComment(QChar next)
-{
-	return next.isLetter() || next == u'/' || next == u'!' || next == u'?';
 }
 
 bool isUnescapedAt(QStringView text, qsizetype pos)
@@ -676,38 +666,6 @@ QString latexToUnicode(QStringView tex)
 	return parsed.trimmed();
 }
 
-// Escapes Markdown-active syntax and raw HTML tags in converted math text so QTextDocument
-// renders the Unicode formula verbatim without fetching images or italicizing subscripts.
-QString sanitizeMathForMarkdown(const QString& text)
-{
-	QString out;
-	out.reserve(text.size());
-	for(qsizetype i = 0; i < text.size(); ++i)
-	{
-		const QChar ch = text.at(i);
-		const QChar next = i + 1 < text.size() ? text.at(i + 1) : QChar();
-		if(ch == u'<' && !next.isNull() && opensTagOrComment(next))
-		{
-			out += u"\\<"_s;
-			continue;
-		}
-		if(ch == u'!' && next == u'[')
-		{
-			out += u"!\\["_s;
-			++i;
-			continue;
-		}
-		if(ch == u'_' || ch == u'*' || ch == u'`' || ch == u'~')
-		{
-			out += u'\\';
-			out += ch;
-			continue;
-		}
-		out += ch;
-	}
-	return out;
-}
-
 qsizetype findClosingParenMath(QStringView markdown, qsizetype openPos)
 {
 	qsizetype pos = openPos + 2;
@@ -842,107 +800,6 @@ QString makeInlineMathMarker(qsizetype index)
 	} while(value > 0);
 	marker += MathPlaceholderClose;
 	return marker;
-}
-
-void appendInlineMath(QStringView inner, QList<InlineMathSpan>* spansOut, QString& out)
-{
-	const QString fallbackMd = sanitizeMathForMarkdown(latexToUnicode(inner));
-	if(spansOut != nullptr)
-	{
-		const QString marker = makeInlineMathMarker(spansOut->size());
-		spansOut->append(InlineMathSpan{inner.toString(), fallbackMd, marker});
-		out += marker;
-		return;
-	}
-	out += fallbackMd;
-}
-
-// Escapes tags, turns images into links, and converts inline LaTeX math into Unicode in running
-// text (or sentinel markers when `spansOut` is non-null); code spans stay as they are.
-QString displayInline(QStringView markdown, QList<InlineMathSpan>* spansOut = nullptr)
-{
-	QString out;
-	out.reserve(markdown.size());
-	qsizetype i = 0;
-	while(i < markdown.size())
-	{
-		const QChar current = markdown.at(i);
-		const QChar next = i + 1 < markdown.size() ? markdown.at(i + 1) : QChar();
-
-		if(current == u'\\' && next == u'(')
-		{
-			const qsizetype close = findClosingParenMath(markdown, i);
-			if(close >= 0)
-			{
-				const QStringView inner = markdown.sliced(i + 2, close - (i + 2));
-				if(!inner.trimmed().isEmpty())
-				{
-					appendInlineMath(inner, spansOut, out);
-					i = close + 2;
-					continue;
-				}
-			}
-		}
-		if(current == u'\\' && !next.isNull())
-		{
-			out += markdown.sliced(i, 2);
-			i += 2;
-			continue;
-		}
-		if(current == u'`')
-		{
-			i = escapeBackticks(markdown, i, out);
-			continue;
-		}
-		if(current == u'$')
-		{
-			if(next == u'$')
-			{
-				const qsizetype close = findClosingDoubleDollar(markdown, i);
-				if(close >= 0)
-				{
-					const QStringView inner = markdown.sliced(i + 2, close - (i + 2));
-					if(!inner.trimmed().isEmpty())
-					{
-						appendInlineMath(inner, spansOut, out);
-						i = close + 2;
-						continue;
-					}
-				}
-				out += u"$$"_s;
-				i += 2;
-				continue;
-			}
-			const qsizetype close = findClosingSingleDollar(markdown, i);
-			if(close >= 0)
-			{
-				const QStringView inner = markdown.sliced(i + 1, close - (i + 1));
-				if(!inner.trimmed().isEmpty())
-				{
-					appendInlineMath(inner, spansOut, out);
-					i = close + 1;
-					continue;
-				}
-			}
-		}
-		if(current == u'!' && next == u'[')
-		{
-			// The image becomes a link. After another "!", dropping this one would make "![" again.
-			const bool afterBang = out.endsWith(u'!');
-			out += afterBang ? u"\\["_s : u"["_s;
-			i += 2;
-			continue;
-		}
-		if(current == u'<' && opensTagOrComment(next))
-		{
-			out += u"\\<"_s;
-			++i;
-			continue;
-		}
-		out += current;
-		++i;
-	}
-	return out;
 }
 
 QString prepareInlineSegment(QStringView markdown, bool mathPlaceholders, QList<InlineMathToken>& inlineMath)
@@ -1128,25 +985,6 @@ qsizetype listContentColumn(QStringView line)
 		}
 	}
 	return indentOf(line) + markerLength + 1;
-}
-
-// Whether the Markdown renderer makes a picture of `markdown`. Parsing loads nothing: pictures
-// are fetched when a document is drawn.
-bool rendersImage(const QString& markdown)
-{
-	if(!qobject_cast<QGuiApplication*>(QCoreApplication::instance()))
-		return true; // the renderer needs one; without it, assume the worst
-	QTextDocument document;
-	document.setMarkdown(markdown);
-	for(QTextBlock block = document.begin(); block.isValid(); block = block.next())
-	{
-		for(QTextBlock::iterator it = block.begin(); !it.atEnd(); ++it)
-		{
-			if(it.fragment().charFormat().isImageFormat())
-				return true;
-		}
-	}
-	return false;
 }
 
 // A stretch of the text that is either code, which stays as it is, or running text.
@@ -1682,94 +1520,7 @@ QString applyCjkFriendlyEmphasis(QStringView text)
 	return out;
 }
 
-QString renderMarkdownDisplay(const QString& markdown, QList<InlineMathSpan>* spansOut)
-{
-	const bool allowCjkEmphasis = !markdown.contains(CjkEmphasisSentinel);
-	QString out;
-	out.reserve(markdown.size());
-	for(const Segment& segment : splitCode(markdown))
-	{
-		const QStringView part = QStringView(markdown).sliced(segment.start, segment.end - segment.start);
-		if(segment.code)
-		{
-			out += part;
-			continue;
-		}
-		QString inlinePart = displayInline(part, spansOut);
-		if(allowCjkEmphasis && mayNeedCjkEmphasis(inlinePart))
-		{
-			inlinePart = applyCjkFriendlyEmphasis(inlinePart);
-		}
-		out += inlinePart;
-	}
-	// What is left of image syntax is in code, as far as the analysis above can tell. The renderer has
-	// the last word on that: if it still makes a picture of it, nothing stays.
-	if(out.contains(u"!["_s) && rendersImage(out))
-		return out.replace(u"!["_s, u"!\\["_s);
-	return out;
-}
-
 } // namespace
-
-QString markdownForDisplay(const QString& markdown)
-{
-	return renderMarkdownDisplay(markdown, nullptr);
-}
-
-PreparedInlineMath prepareInlineMath(const QString& markdown)
-{
-	if(!markdown.contains(u'$') && !markdown.contains(u"\\("_s))
-	{
-		return {};
-	}
-	if(markdown.contains(QChar(0xE000)) || markdown.contains(QChar(0xE001)))
-	{
-		return {};
-	}
-	PreparedInlineMath prepared;
-	prepared.markedMarkdown = renderMarkdownDisplay(markdown, &prepared.spans);
-	if(prepared.spans.isEmpty())
-	{
-		prepared.markedMarkdown.clear();
-	}
-	return prepared;
-}
-
-void stripCjkEmphasisSentinel(QTextDocument* document, const QString& sourceMarkdown)
-{
-	if(!document || sourceMarkdown.contains(CjkEmphasisSentinel))
-	{
-		return;
-	}
-	QList<int> positions;
-	for(QTextBlock block = document->begin(); block.isValid(); block = block.next())
-	{
-		for(QTextBlock::iterator it = block.begin(); !it.atEnd(); ++it)
-		{
-			const QTextFragment fragment = it.fragment();
-			const QString text = fragment.text();
-			const int basePos = fragment.position();
-			qsizetype idx = text.indexOf(CjkEmphasisSentinel);
-			while(idx >= 0)
-			{
-				positions.append(basePos + static_cast<int>(idx));
-				idx = text.indexOf(CjkEmphasisSentinel, idx + 1);
-			}
-		}
-	}
-	if(positions.isEmpty())
-	{
-		return;
-	}
-	QTextCursor cursor(document);
-	cursor.beginEditBlock();
-	for(qsizetype i = positions.size() - 1; i >= 0; --i)
-	{
-		cursor.setPosition(positions.at(i));
-		cursor.deleteChar();
-	}
-	cursor.endEditBlock();
-}
 
 PreparedMarkdown prepareMarkdown(QStringView markdown, bool cjkEmphasis, bool mathPlaceholders)
 {

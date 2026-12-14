@@ -5,7 +5,6 @@
 #include <QTextBlock>
 #include <QTextCharFormat>
 #include <QTextDocument>
-#include <QTextFragment>
 #include <QTimer>
 #include <QVariantMap>
 
@@ -102,17 +101,6 @@ void LinkHighlighter::setCommandSpans(QList<QPair<int, int>> spans)
 
 void LinkHighlighter::highlightBlock(const QString& text)
 {
-	const QTextBlock current = currentBlock();
-	QTextCharFormat format;
-	format.setForeground(m_color);
-	for(auto it = current.begin(); !it.atEnd(); ++it)
-	{
-		const QTextFragment fragment = it.fragment();
-		if(fragment.charFormat().isAnchor())
-		{
-			setFormat(fragment.position() - current.position(), fragment.length(), format);
-		}
-	}
 	if(!m_color.isValid())
 	{
 		return;
@@ -129,6 +117,7 @@ void LinkHighlighter::highlightBlock(const QString& text)
 	}
 	if(!m_commandSpans.isEmpty())
 	{
+		const QTextBlock current = currentBlock();
 		const int blockStart = current.position();
 		const int blockEnd = blockStart + static_cast<int>(text.size());
 		for(const auto& [spanStart, spanEnd] : m_commandSpans)

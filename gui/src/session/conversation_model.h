@@ -39,12 +39,9 @@ public:
 		KindRole = Qt::UserRole + 1, // "user", "reasoning", "markdown", "table", "math", "code", "tool", "error", "image" or "meta"
 		ContentRole,                 // text; for a tool block, its title; for an image, its name; for a table, raw markdown
 		LanguageRole,                // code blocks: the fence's language, may be empty
-		TableHeadersRole,            // table blocks: header cell strings (markdownForDisplay)
+		TableHeadersRole,            // table blocks: header cell strings
 		TableAlignmentsRole,         // table blocks: "left", "center" or "right" per column
-		TableRowsRole,               // table blocks: list of row cell string lists (markdownForDisplay)
-		RawContentRole,              // unrendered markdown source for inline math decoration
-		RawTableHeadersRole,         // table blocks: raw header cell strings
-		RawTableRowsRole,            // table blocks: raw row cell string lists
+		TableRowsRole,               // table blocks: list of row cell string lists
 		RichBlocksRole,              // peer, spawn, compaction and cross-session tool blocks: parsed rich content segments
 		StreamingRole,               // still receiving content; for a tool block, not finished
 		OutputRole,                  // tool blocks

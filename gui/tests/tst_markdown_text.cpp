@@ -18,19 +18,18 @@
 #include <functional>
 
 using namespace Qt::StringLiterals;
-using refgui::session::CjkEmphasisSentinel;
-using refgui::session::markdownForDisplay;
-using refgui::session::prepareInlineMath;
-using refgui::session::PreparedInlineMath;
-using refgui::session::stripCjkEmphasisSentinel;
 using refgui::session::appendMarkdown;
+using refgui::session::CjkEmphasisSentinel;
 using refgui::session::findSafeCommitOffset;
 using refgui::session::ImportContext;
 using refgui::session::importContextFor;
 using refgui::session::importMarkdown;
 using refgui::session::ImportResult;
 using refgui::session::MarkdownStyle;
-
+using refgui::session::MathPlaceholderClose;
+using refgui::session::MathPlaceholderOpen;
+using refgui::session::PreparedMarkdown;
+using refgui::session::prepareMarkdown;
 class TestMarkdownText : public QObject
 {
 	Q_OBJECT
@@ -73,98 +72,44 @@ private slots:
 	void tailIsolatedFromPreviousBlock();
 };
 
-void TestMarkdownText::turnsImagesIntoLinks()
-{
-	QCOMPARE(markdownForDisplay(u"![logo](http://example.com/a.png)"_s), u"[logo](http://example.com/a.png)"_s);
-	QCOMPARE(markdownForDisplay(u"a ![x][ref] b"_s), u"a [x][ref] b"_s);
-	QCOMPARE(markdownForDisplay(u"![](http://example.com/a.png \"t\")"_s), u"[](http://example.com/a.png \"t\")"_s);
-}
-
-void TestMarkdownText::escapesTagsAndComments()
-{
-	QCOMPARE(markdownForDisplay(u"<img src=\"http://example.com/x\">"_s), u"\\<img src=\"http://example.com/x\">"_s);
-	QCOMPARE(markdownForDisplay(u"</div><!-- c --><?x?>"_s), u"\\</div>\\<!-- c -->\\<?x?>"_s);
-}
-
-void TestMarkdownText::leavesCodeSpansAlone()
-{
-	QCOMPARE(markdownForDisplay(u"use `<img>` and ``![x](y)`` here"_s), u"use `<img>` and ``![x](y)`` here"_s);
-	// An unclosed span is only a run of backticks.
-	QCOMPARE(markdownForDisplay(u"`<b>"_s), u"`\\<b>"_s);
-	// Backticks the renderer could pair with a later run, in another paragraph, are escaped.
-	QCOMPARE(markdownForDisplay(u"`<b>\n\n`"_s), u"\\`\\<b>\n\n`"_s);
-}
-
-void TestMarkdownText::leavesPlainTextAlone()
-{
-	const QString text = u"Wow! 1 < 2 and a<b is not a tag, 3 <= 4.\n\n- item\n- [link](http://example.com)"_s;
-	QCOMPARE(markdownForDisplay(text), u"Wow! 1 < 2 and a\\<b is not a tag, 3 <= 4.\n\n- item\n- [link](http://example.com)"_s);
-}
-
-void TestMarkdownText::keepsEscapedCharacters()
-{
-	QCOMPARE(markdownForDisplay(u"\\<b> \\![x](y)"_s), u"\\<b> \\![x](y)"_s);
-	QCOMPARE(markdownForDisplay(u"trailing \\"_s), u"trailing \\"_s);
-}
-
-void TestMarkdownText::leavesFencedBlocksAlone()
-{
-	const QString fenced = u"```cpp\nstd::vector<int> x; ![a](b)\n```\n"_s;
-	QCOMPARE(markdownForDisplay(fenced), fenced);
-	const QString tilde = u"~~~\n<b>x</b>\n~~~\n"_s;
-	QCOMPARE(markdownForDisplay(tilde), tilde);
-	// A longer fence is closed by a fence at least as long, not by a shorter one.
-	const QString longer = u"````\n```\n<b>\n````\n"_s;
-	QCOMPARE(markdownForDisplay(longer), longer);
-	// The other kind of fence inside does not close it.
-	const QString mixed = u"```\n~~~\n<b>\n```\n"_s;
-	QCOMPARE(markdownForDisplay(mixed), mixed);
-}
-
-void TestMarkdownText::leavesUnclosedFencesAlone()
-{
-	QCOMPARE(markdownForDisplay(u"```cpp\nstd::vector<int> x"_s), u"```cpp\nstd::vector<int> x"_s);
-	QCOMPARE(markdownForDisplay(u"text <b>\n\n~~~\n<i>"_s), u"text \\<b>\n\n~~~\n<i>"_s);
-	// Backticks in the info string make it a code span, not a fence.
-	QCOMPARE(markdownForDisplay(u"```a``` <b>"_s), u"```a``` \\<b>"_s);
-}
-
-void TestMarkdownText::leavesIndentedBlocksAlone()
-{
-	QCOMPARE(markdownForDisplay(u"Example:\n\n    indented <int>\n    more <b>\n"_s), u"Example:\n\n    indented <int>\n    more <b>\n"_s);
-	QCOMPARE(markdownForDisplay(u"\tx <int>"_s), u"\tx <int>"_s);
-	// Four spaces under a paragraph continue it.
-	QCOMPARE(markdownForDisplay(u"para\n    <b>"_s), u"para\n    \\<b>"_s);
-	// A blank line inside the block does not end it.
-	QCOMPARE(markdownForDisplay(u"\n    <a>\n\n    <b>\n"_s), u"\n    <a>\n\n    <b>\n"_s);
-}
-
-void TestMarkdownText::leavesFencesInListsAlone()
-{
-	const QString fenced = u"- item\n\n  ```\n  <b>\n  ```\n- next <b>"_s;
-	QCOMPARE(markdownForDisplay(fenced), u"- item\n\n  ```\n  <b>\n  ```\n- next \\<b>"_s);
-	const QString deeper = u"1. item\n\n       ```\n       <b>"_s;
-	QCOMPARE(markdownForDisplay(deeper), deeper);
-	// Four spaces inside a list item that are only its content are not code.
-	QCOMPARE(markdownForDisplay(u"- item\n\n    <b>"_s), u"- item\n\n    \\<b>"_s);
-}
-
-void TestMarkdownText::goesBackToTextAfterCode()
-{
-	QCOMPARE(markdownForDisplay(u"```\n<a>\n```\n<b> and `<c>`\n\n    <d>\n\n<e>"_s),
-	         u"```\n<a>\n```\n\\<b> and `<c>`\n\n    <d>\n\n\\<e>"_s);
-}
-
 namespace
 {
 
-// The images the Markdown renderer makes of `markdown`.
-int imagesRendered(const QString& markdown)
+MarkdownStyle testStyle()
 {
-	QTextDocument document;
-	document.setMarkdown(markdown);
+	return {
+		u"JetBrains Mono"_s,
+		QColor(u"#1f6feb"_s),
+		QColor(u"#2b2f36"_s),
+		QColor(u"#6e7681"_s),
+	};
+}
+
+QTextCharFormat firstCharFormatFor(const QTextDocument& doc, const QString& needle)
+{
+	const qsizetype pos = doc.toPlainText().indexOf(needle);
+	if(pos < 0)
+	{
+		return {};
+	}
+	for(QTextBlock block = doc.begin(); block.isValid(); block = block.next())
+	{
+		for(QTextBlock::iterator it = block.begin(); !it.atEnd(); ++it)
+		{
+			const QTextFragment fragment = it.fragment();
+			if(fragment.position() <= pos && pos < fragment.position() + fragment.length())
+			{
+				return fragment.charFormat();
+			}
+		}
+	}
+	return {};
+}
+
+int imagesInDocument(const QTextDocument& doc)
+{
 	int images = 0;
-	for(QTextBlock block = document.begin(); block.isValid(); block = block.next())
+	for(QTextBlock block = doc.begin(); block.isValid(); block = block.next())
 	{
 		for(QTextBlock::iterator it = block.begin(); !it.atEnd(); ++it)
 		{
@@ -174,7 +119,203 @@ int imagesRendered(const QString& markdown)
 	return images;
 }
 
+void renderMarkdownDocument(QTextDocument& doc, const QString& markdown)
+{
+	importMarkdown(&doc, markdown, testStyle(), importContextFor(markdown));
+}
+
+QString anchorHrefAt(const QTextDocument& doc, const QString& needle)
+{
+	const qsizetype pos = doc.toPlainText().indexOf(needle);
+	if(pos < 0)
+	{
+		return {};
+	}
+	for(QTextBlock block = doc.begin(); block.isValid(); block = block.next())
+	{
+		for(QTextBlock::iterator it = block.begin(); !it.atEnd(); ++it)
+		{
+			const QTextFragment fragment = it.fragment();
+			if(fragment.position() <= pos && pos < fragment.position() + fragment.length())
+			{
+				return fragment.charFormat().anchorHref();
+			}
+		}
+	}
+	return {};
+}
+
 } // namespace
+
+void TestMarkdownText::turnsImagesIntoLinks()
+{
+	QTextDocument doc;
+	renderMarkdownDocument(doc, u"![logo](http://example.com/a.png)"_s);
+	QCOMPARE(doc.toPlainText(), u"logo"_s);
+	QCOMPARE(anchorHrefAt(doc, u"logo"_s), u"http://example.com/a.png"_s);
+	QCOMPARE(imagesInDocument(doc), 0);
+
+	renderMarkdownDocument(doc, u"a ![x][ref] b"_s);
+	QCOMPARE(doc.toPlainText(), u"a ![x][ref] b"_s);
+	QCOMPARE(imagesInDocument(doc), 0);
+
+	renderMarkdownDocument(doc, u"a ![x][ref] b\n\n[ref]: http://example.com/r.png"_s);
+	QCOMPARE(doc.toPlainText(), u"a x b"_s);
+	QCOMPARE(anchorHrefAt(doc, u"x"_s), u"http://example.com/r.png"_s);
+	QCOMPARE(imagesInDocument(doc), 0);
+
+	renderMarkdownDocument(doc, u"![](http://example.com/a.png \"t\")"_s);
+	QCOMPARE(doc.toPlainText(), u"http://example.com/a.png"_s);
+	QCOMPARE(anchorHrefAt(doc, u"http://example.com/a.png"_s), u"http://example.com/a.png"_s);
+	QCOMPARE(imagesInDocument(doc), 0);
+}
+
+void TestMarkdownText::escapesTagsAndComments()
+{
+	QTextDocument doc;
+	renderMarkdownDocument(doc, u"<img src=\"http://example.com/x\">"_s);
+	QCOMPARE(doc.toPlainText(), u"<img src=\"http://example.com/x\">"_s);
+	QCOMPARE(imagesInDocument(doc), 0);
+
+	renderMarkdownDocument(doc, u"</div><!-- c --><?x?>"_s);
+	QCOMPARE(doc.toPlainText(), u"</div><!-- c --><?x?>"_s);
+	QCOMPARE(imagesInDocument(doc), 0);
+}
+
+void TestMarkdownText::leavesCodeSpansAlone()
+{
+	QTextDocument doc;
+	renderMarkdownDocument(doc, u"use `<img>` and ``![x](y)`` here"_s);
+	QCOMPARE(doc.toPlainText(), u"use <img> and ![x](y) here"_s);
+	QVERIFY(firstCharFormatFor(doc, u"<img>"_s).fontFixedPitch());
+	QVERIFY(firstCharFormatFor(doc, u"![x](y)"_s).fontFixedPitch());
+	QCOMPARE(imagesInDocument(doc), 0);
+
+	renderMarkdownDocument(doc, u"`<b>"_s);
+	QCOMPARE(doc.toPlainText(), u"`<b>"_s);
+	QCOMPARE(imagesInDocument(doc), 0);
+
+	renderMarkdownDocument(doc, u"`<b>\n\n`"_s);
+	QCOMPARE(doc.toPlainText(), u"`<b>\n`"_s);
+	QCOMPARE(imagesInDocument(doc), 0);
+}
+
+void TestMarkdownText::leavesPlainTextAlone()
+{
+	QTextDocument doc;
+	const QString text = u"Wow! 1 < 2 and a<b is not a tag, 3 <= 4.\n\n- item\n- [link](http://example.com)"_s;
+	renderMarkdownDocument(doc, text);
+	QCOMPARE(doc.toPlainText(), u"Wow! 1 < 2 and a<b is not a tag, 3 <= 4.\nitem\nlink"_s);
+	QCOMPARE(anchorHrefAt(doc, u"link"_s), u"http://example.com"_s);
+	QVERIFY(doc.findBlockByNumber(1).textList() != nullptr);
+	QVERIFY(doc.findBlockByNumber(2).textList() != nullptr);
+}
+
+void TestMarkdownText::keepsEscapedCharacters()
+{
+	QTextDocument doc;
+	renderMarkdownDocument(doc, u"\\<b> \\![x](y)"_s);
+	QCOMPARE(doc.toPlainText(), u"<b> !x"_s);
+	QCOMPARE(anchorHrefAt(doc, u"x"_s), u"y"_s);
+	QCOMPARE(imagesInDocument(doc), 0);
+
+	renderMarkdownDocument(doc, u"trailing \\"_s);
+	QCOMPARE(doc.toPlainText(), u"trailing \\"_s);
+}
+
+void TestMarkdownText::leavesFencedBlocksAlone()
+{
+	QTextDocument doc;
+	renderMarkdownDocument(doc, u"```cpp\nstd::vector<int> x; ![a](b)\n```\n"_s);
+	QCOMPARE(doc.toPlainText(), u"std::vector<int> x; ![a](b)"_s);
+	QVERIFY(firstCharFormatFor(doc, u"std::vector"_s).fontFixedPitch());
+	QCOMPARE(imagesInDocument(doc), 0);
+
+	renderMarkdownDocument(doc, u"~~~\n<b>x</b>\n~~~\n"_s);
+	QCOMPARE(doc.toPlainText(), u"<b>x</b>"_s);
+	QVERIFY(firstCharFormatFor(doc, u"<b>x</b>"_s).fontFixedPitch());
+
+	renderMarkdownDocument(doc, u"````\n```\n<b>\n````\n"_s);
+	QCOMPARE(doc.toPlainText(), u"```\n<b>"_s);
+	QVERIFY(firstCharFormatFor(doc, u"<b>"_s).fontFixedPitch());
+
+	renderMarkdownDocument(doc, u"```\n~~~\n<b>\n```\n"_s);
+	QCOMPARE(doc.toPlainText(), u"~~~\n<b>"_s);
+	QVERIFY(firstCharFormatFor(doc, u"<b>"_s).fontFixedPitch());
+}
+
+void TestMarkdownText::leavesUnclosedFencesAlone()
+{
+	QTextDocument doc;
+	renderMarkdownDocument(doc, u"```cpp\nstd::vector<int> x"_s);
+	QCOMPARE(doc.toPlainText(), u"std::vector<int> x"_s);
+	QVERIFY(firstCharFormatFor(doc, u"std::vector"_s).fontFixedPitch());
+
+	renderMarkdownDocument(doc, u"text <b>\n\n~~~\n<i>"_s);
+	QCOMPARE(doc.toPlainText(), u"text <b>\n<i>"_s);
+	QVERIFY(!firstCharFormatFor(doc, u"<b>"_s).fontFixedPitch());
+	QVERIFY(firstCharFormatFor(doc, u"<i>"_s).fontFixedPitch());
+
+	renderMarkdownDocument(doc, u"```a``` <b>"_s);
+	QCOMPARE(doc.toPlainText(), u"a <b>"_s);
+	QVERIFY(firstCharFormatFor(doc, u"a"_s).fontFixedPitch());
+	QVERIFY(!firstCharFormatFor(doc, u"<b>"_s).fontFixedPitch());
+}
+
+void TestMarkdownText::leavesIndentedBlocksAlone()
+{
+	QTextDocument doc;
+	renderMarkdownDocument(doc, u"Example:\n\n    indented <int>\n    more <b>\n"_s);
+	QCOMPARE(doc.toPlainText(), u"Example:\nindented <int>\nmore <b>"_s);
+	QVERIFY(!firstCharFormatFor(doc, u"Example:"_s).fontFixedPitch());
+	QVERIFY(firstCharFormatFor(doc, u"indented"_s).fontFixedPitch());
+	QVERIFY(firstCharFormatFor(doc, u"more <b>"_s).fontFixedPitch());
+
+	renderMarkdownDocument(doc, u"\tx <int>"_s);
+	QCOMPARE(doc.toPlainText(), u"x <int>"_s);
+	QVERIFY(firstCharFormatFor(doc, u"x <int>"_s).fontFixedPitch());
+
+	// Four spaces under a paragraph continue it.
+	renderMarkdownDocument(doc, u"para\n    <b>"_s);
+	QCOMPARE(doc.toPlainText(), u"para <b>"_s);
+	QVERIFY(!firstCharFormatFor(doc, u"<b>"_s).fontFixedPitch());
+
+	// A blank line inside the block does not end it.
+	renderMarkdownDocument(doc, u"\n    <a>\n\n    <b>\n"_s);
+	QCOMPARE(doc.toPlainText(), u"<a>\n\n<b>"_s);
+	QVERIFY(firstCharFormatFor(doc, u"<a>"_s).fontFixedPitch());
+	QVERIFY(firstCharFormatFor(doc, u"<b>"_s).fontFixedPitch());
+}
+
+void TestMarkdownText::leavesFencesInListsAlone()
+{
+	QTextDocument doc;
+	renderMarkdownDocument(doc, u"- item\n\n  ```\n  <b>\n  ```\n- next <b>"_s);
+	QCOMPARE(doc.toPlainText(), u"item\n<b>\nnext <b>"_s);
+	QVERIFY(firstCharFormatFor(doc, u"<b>"_s).fontFixedPitch());
+	QVERIFY(doc.findBlockByNumber(2).textList() != nullptr);
+
+	renderMarkdownDocument(doc, u"1. item\n\n       ```\n       <b>"_s);
+	QCOMPARE(doc.toPlainText(), u"item\n```\n<b>"_s);
+	QVERIFY(firstCharFormatFor(doc, u"```"_s).fontFixedPitch());
+
+	// Four spaces inside a list item that are only its content are not code.
+	renderMarkdownDocument(doc, u"- item\n\n    <b>"_s);
+	QCOMPARE(doc.toPlainText(), u"item\n<b>"_s);
+	QVERIFY(!firstCharFormatFor(doc, u"<b>"_s).fontFixedPitch());
+}
+
+void TestMarkdownText::goesBackToTextAfterCode()
+{
+	QTextDocument doc;
+	renderMarkdownDocument(doc, u"```\n<a>\n```\n<b> and `<c>`\n\n    <d>\n\n<e>"_s);
+	QCOMPARE(doc.toPlainText(), u"<a>\n<b> and <c>\n<d>\n<e>"_s);
+	QVERIFY(firstCharFormatFor(doc, u"<a>"_s).fontFixedPitch());
+	QVERIFY(!firstCharFormatFor(doc, u"<b>"_s).fontFixedPitch());
+	QVERIFY(firstCharFormatFor(doc, u"<c>"_s).fontFixedPitch());
+	QVERIFY(firstCharFormatFor(doc, u"<d>"_s).fontFixedPitch());
+	QVERIFY(!firstCharFormatFor(doc, u"<e>"_s).fontFixedPitch());
+}
 
 // A code span ends in its own paragraph. Backticks that look like its end further down are not its end,
 // so the image between them is no code.
@@ -189,14 +330,20 @@ void TestMarkdownText::codeSpansDoNotCrossParagraphs()
 	};
 	for(const QString& text : texts)
 	{
-		QVERIFY2(imagesRendered(markdownForDisplay(text)) == 0, qPrintable(text));
+		QTextDocument doc;
+		renderMarkdownDocument(doc, text);
+		QCOMPARE(imagesInDocument(doc), 0);
 	}
-	// The same line is still a span.
-	QCOMPARE(markdownForDisplay(u"`![x](y)` and ``<b>``"_s), u"`![x](y)` and ``<b>``"_s);
+	QTextDocument doc;
+	renderMarkdownDocument(doc, u"`![x](y)` and ``<b>``"_s);
+	QCOMPARE(doc.toPlainText(), u"![x](y) and <b>"_s);
+	QVERIFY(firstCharFormatFor(doc, u"![x](y)"_s).fontFixedPitch());
+	QVERIFY(firstCharFormatFor(doc, u"<b>"_s).fontFixedPitch());
+	QCOMPARE(imagesInDocument(doc), 0);
 }
 
 // Compares what the renderer makes of random mixes of the Markdown pieces that matter: whatever the
-// order, no picture comes out of text that went through markdownForDisplay.
+// order, no picture comes out of text that went through importMarkdown.
 void TestMarkdownText::leavesNoImageForTheRendererWhateverTheText()
 {
 	const QStringList pieces{u"`"_s, u"``"_s, u"```"_s, u"~~~"_s, u"![x](http://example.com/a.png)"_s, u"![x][r]"_s, u"\n"_s, u"\n\n"_s, u"- "_s,
@@ -204,6 +351,7 @@ void TestMarkdownText::leavesNoImageForTheRendererWhateverTheText()
 	constexpr quint32 Seed = 20240131;
 	constexpr int Iterations = 4000;
 	constexpr int MaxPieces = 14;
+	const MarkdownStyle style = testStyle();
 	QRandomGenerator random(Seed);
 	for(int i = 0; i < Iterations; ++i)
 	{
@@ -213,79 +361,93 @@ void TestMarkdownText::leavesNoImageForTheRendererWhateverTheText()
 		{
 			text += pieces.at(random.bounded(static_cast<int>(pieces.size())));
 		}
-		QVERIFY2(imagesRendered(markdownForDisplay(text)) == 0, qPrintable(u"%1: %2"_s.arg(i).arg(QString(text).replace(u'\n', u"\\n"_s))));
+		QTextDocument doc;
+		importMarkdown(&doc, text, style, importContextFor(text));
+		QVERIFY2(imagesInDocument(doc) == 0, qPrintable(u"%1: %2"_s.arg(i).arg(QString(text).replace(u'\n', u"\\n"_s))));
 	}
 }
 
 void TestMarkdownText::convertsInlineMathToUnicode()
 {
-	QCOMPARE(markdownForDisplay(u"$\\alpha + \\beta \\leq \\gamma$"_s), u"α + β ≤ γ"_s);
-	QCOMPARE(markdownForDisplay(u"\\(E = mc^2\\)"_s), u"E = mc²"_s);
-	QCOMPARE(markdownForDisplay(u"$\\sum_{i=1}^{n} x_i$"_s), u"∑ᵢ₌₁ⁿ xᵢ"_s);
-	QCOMPARE(markdownForDisplay(u"$\\frac{a+b}{c}$"_s), u"(a+b)/c"_s);
-	QCOMPARE(markdownForDisplay(u"$\\sqrt{x^2 + 1}$"_s), u"√(x² + 1)"_s);
-	QCOMPARE(markdownForDisplay(u"$x \\in \\mathbb{R}^n$"_s), u"x ∈ ℝⁿ"_s);
-	QCOMPARE(markdownForDisplay(u"当$x > 0$时"_s), u"当x > 0时"_s);
-	QCOMPARE(markdownForDisplay(u"$a<b$ and $x_{max}$"_s), u"a\\<b and xₘₐₓ"_s);
-	QCOMPARE(markdownForDisplay(u"$x_{yz}$"_s), u"x\\_(yz)"_s);
+	QTextDocument doc;
+	renderMarkdownDocument(doc, u"$\\alpha + \\beta \\leq \\gamma$"_s);
+	QCOMPARE(doc.toPlainText(), u"α + β ≤ γ"_s);
+	renderMarkdownDocument(doc, u"\\(E = mc^2\\)"_s);
+	QCOMPARE(doc.toPlainText(), u"E = mc²"_s);
+	renderMarkdownDocument(doc, u"$\\sum_{i=1}^{n} x_i$"_s);
+	QCOMPARE(doc.toPlainText(), u"∑ᵢ₌₁ⁿ xᵢ"_s);
+	renderMarkdownDocument(doc, u"$\\frac{a+b}{c}$"_s);
+	QCOMPARE(doc.toPlainText(), u"(a+b)/c"_s);
+	renderMarkdownDocument(doc, u"$\\sqrt{x^2 + 1}$"_s);
+	QCOMPARE(doc.toPlainText(), u"√(x² + 1)"_s);
+	renderMarkdownDocument(doc, u"$x \\in \\mathbb{R}^n$"_s);
+	QCOMPARE(doc.toPlainText(), u"x ∈ ℝⁿ"_s);
+	renderMarkdownDocument(doc, u"当$x > 0$时"_s);
+	QCOMPARE(doc.toPlainText(), u"当x > 0时"_s);
+	renderMarkdownDocument(doc, u"$a<b$ and $x_{max}$"_s);
+	QCOMPARE(doc.toPlainText(), u"a<b and xₘₐₓ"_s);
+	renderMarkdownDocument(doc, u"$x_{yz}$"_s);
+	QCOMPARE(doc.toPlainText(), u"x_(yz)"_s);
 }
 
 void TestMarkdownText::ignoresCurrencyAndCodeForInlineMath()
 {
-	QCOMPARE(markdownForDisplay(u"$5 and $10"_s), u"$5 and $10"_s);
-	QCOMPARE(markdownForDisplay(u"costs $5-$10."_s), u"costs $5-$10."_s);
-	QCOMPARE(markdownForDisplay(u"\\$x^2\\$"_s), u"\\$x^2\\$"_s);
-	QCOMPARE(markdownForDisplay(u"`$x^2$` and `\\(\\alpha\\)`"_s), u"`$x^2$` and `\\(\\alpha\\)`"_s);
-	QCOMPARE(markdownForDisplay(u"```latex\n$\\alpha + \\beta$\n```\n"_s), u"```latex\n$\\alpha + \\beta$\n```\n"_s);
-	QCOMPARE(markdownForDisplay(u"Example:\n\n    $\\alpha + \\beta$\n"_s), u"Example:\n\n    $\\alpha + \\beta$\n"_s);
+	const MarkdownStyle style = testStyle();
+	QTextDocument doc;
+	QCOMPARE(importMarkdown(&doc, u"$5 and $10"_s, style, ImportContext{}).inlineMath.size(), 0);
+	QCOMPARE(doc.toPlainText(), u"$5 and $10"_s);
+	QCOMPARE(importMarkdown(&doc, u"costs $5-$10."_s, style, ImportContext{}).inlineMath.size(), 0);
+	QCOMPARE(doc.toPlainText(), u"costs $5-$10."_s);
+	QCOMPARE(importMarkdown(&doc, u"\\$x^2\\$"_s, style, ImportContext{}).inlineMath.size(), 0);
+	QCOMPARE(doc.toPlainText(), u"$x^2$"_s);
+	QCOMPARE(importMarkdown(&doc, u"`$x^2$` and `\\(\\alpha\\)`"_s, style, ImportContext{}).inlineMath.size(), 0);
+	QCOMPARE(doc.toPlainText(), u"$x^2$ and \\(\\alpha\\)"_s);
+	QCOMPARE(importMarkdown(&doc, u"```latex\n$\\alpha + \\beta$\n```\n"_s, style, ImportContext{}).inlineMath.size(), 0);
+	QCOMPARE(doc.toPlainText(), u"$\\alpha + \\beta$"_s);
+	QCOMPARE(importMarkdown(&doc, u"Example:\n\n    $\\alpha + \\beta$\n"_s, style, ImportContext{}).inlineMath.size(), 0);
+	QCOMPARE(doc.toPlainText(), u"Example:\n$\\alpha + \\beta$"_s);
 }
 
 void TestMarkdownText::fallsBackGracefullyOnDeepOrLongInlineMath()
 {
+	QTextDocument doc;
 	const QString deepBraces = QString(128, u'{') + u"x"_s + QString(128, u'}');
-	QCOMPARE(markdownForDisplay(u'$' + deepBraces + u'$'), deepBraces);
+	renderMarkdownDocument(doc, u'$' + deepBraces + u'$');
+	QCOMPARE(doc.toPlainText(), deepBraces);
 
 	const QString deepFrac = u"\\frac{1}{"_s.repeated(80) + u"2"_s + QString(80, u'}');
-	QCOMPARE(markdownForDisplay(u'$' + deepFrac + u'$'), deepFrac);
+	renderMarkdownDocument(doc, u'$' + deepFrac + u'$');
+	QCOMPARE(doc.toPlainText(), deepFrac);
 
 	const QString overlong = u"\\alpha+"_s.repeated(800) + u"\\beta"_s;
-	QCOMPARE(markdownForDisplay(u'$' + overlong + u'$'), overlong);
+	renderMarkdownDocument(doc, u'$' + overlong + u'$');
+	QCOMPARE(doc.toPlainText(), overlong);
 }
 
 void TestMarkdownText::preparesInlineMathWithMarkersAndSkipsCode()
 {
-	QVERIFY(prepareInlineMath(u"plain text $5 and $10"_s).spans.isEmpty());
-	QVERIFY(prepareInlineMath(u"`$x^2$` and `\\(\\alpha\\)`"_s).spans.isEmpty());
-	QVERIFY(prepareInlineMath(u"`$x^2$`\n\n```\n\\(\\alpha\\)\n```\n"_s).spans.isEmpty());
+	QVERIFY(prepareMarkdown(u"plain text $5 and $10"_s, true, true).inlineMath.isEmpty());
+	QVERIFY(prepareMarkdown(u"`$x^2$` and `\\(\\alpha\\)`"_s, true, true).inlineMath.isEmpty());
+	QVERIFY(prepareMarkdown(u"`$x^2$`\n\n```\n\\(\\alpha\\)\n```\n"_s, true, true).inlineMath.isEmpty());
 
 	const QString md = u"Let $x^2$ and \\(\\alpha + \\beta\\) and $$a_1$$ with `$ignored$` and $5."_s;
-	const PreparedInlineMath prep = prepareInlineMath(md);
-	QCOMPARE(prep.spans.size(), 3);
-	QCOMPARE(prep.spans.at(0).tex, u"x^2"_s);
-	QCOMPARE(prep.spans.at(1).tex, u"\\alpha + \\beta"_s);
-	QCOMPARE(prep.spans.at(2).tex, u"a_1"_s);
-	QVERIFY(prep.markedMarkdown.contains(prep.spans.at(0).marker));
-	QVERIFY(prep.markedMarkdown.contains(prep.spans.at(1).marker));
-	QVERIFY(prep.markedMarkdown.contains(prep.spans.at(2).marker));
-	QVERIFY(prep.markedMarkdown.contains(u"`$ignored$`"_s));
-	QVERIFY(prep.markedMarkdown.contains(u"$5."_s));
+	const PreparedMarkdown prep = prepareMarkdown(md, true, true);
+	QCOMPARE(prep.inlineMath.size(), 3);
+	QCOMPARE(prep.inlineMath.at(0).tex, u"x^2"_s);
+	QCOMPARE(prep.inlineMath.at(1).tex, u"\\alpha + \\beta"_s);
+	QCOMPARE(prep.inlineMath.at(2).tex, u"a_1"_s);
+	QVERIFY(prep.text.contains(MathPlaceholderOpen));
+	QVERIFY(prep.text.contains(MathPlaceholderClose));
+	QVERIFY(prep.text.contains(u"`$ignored$`"_s));
+	QVERIFY(prep.text.contains(u"$5."_s));
 
 	QTextDocument realDoc;
-	realDoc.setMarkdown(markdownForDisplay(md));
-	QTextDocument probeDoc;
-	probeDoc.setMarkdown(prep.markedMarkdown);
-	QVERIFY(probeDoc.toPlainText().contains(prep.spans.at(0).marker));
-	QVERIFY(!realDoc.toPlainText().contains(QChar(0xE000)));
+	renderMarkdownDocument(realDoc, md);
+	QVERIFY(!realDoc.toPlainText().contains(MathPlaceholderOpen));
 }
 
 namespace
 {
-
-void renderMarkdownDocument(QTextDocument& doc, const QString& rawMarkdown)
-{
-	doc.setMarkdown(markdownForDisplay(rawMarkdown));
-	stripCjkEmphasisSentinel(&doc, rawMarkdown);
-}
 
 bool hasFormatOver(
 	const QTextDocument& doc,
@@ -347,27 +509,6 @@ bool isPlainAt(const QTextDocument& doc, const QString& needle, qsizetype from =
 			return fmt.fontWeight() < QFont::Bold && !fmt.fontItalic() && !fmt.fontStrikeOut();
 		},
 		from);
-}
-
-QString anchorHrefAt(const QTextDocument& doc, const QString& needle)
-{
-	const qsizetype pos = doc.toPlainText().indexOf(needle);
-	if(pos < 0)
-	{
-		return {};
-	}
-	for(QTextBlock block = doc.begin(); block.isValid(); block = block.next())
-	{
-		for(QTextBlock::iterator it = block.begin(); !it.atEnd(); ++it)
-		{
-			const QTextFragment fragment = it.fragment();
-			if(fragment.position() <= pos && pos < fragment.position() + fragment.length())
-			{
-				return fragment.charFormat().anchorHref();
-			}
-		}
-	}
-	return {};
 }
 
 } // namespace
@@ -464,13 +605,13 @@ void TestMarkdownText::cjkFriendlyItalicBoldItalicAndStrikethrough()
 	}
 	{
 		const QString approx1 = u"大约10~20个"_s;
-		QCOMPARE(markdownForDisplay(approx1), approx1);
+		QCOMPARE(prepareMarkdown(approx1, true, true).text, approx1);
 		renderMarkdownDocument(doc, approx1);
 		QCOMPARE(doc.toPlainText(), approx1);
 		QVERIFY(isPlainAt(doc, approx1));
 
 		const QString approx2 = u"（约~5分钟）"_s;
-		QCOMPARE(markdownForDisplay(approx2), approx2);
+		QCOMPARE(prepareMarkdown(approx2, true, true).text, approx2);
 		renderMarkdownDocument(doc, approx2);
 		QCOMPARE(doc.toPlainText(), approx2);
 		QVERIFY(isPlainAt(doc, approx2));
@@ -481,43 +622,43 @@ void TestMarkdownText::cjkFriendlyIvsAmbiguousAndPseudoEmoji()
 {
 	QTextDocument doc;
 	{
-		const QString raw = u"**葛\U000E0101**(b)c"_s;
+		const QString raw = u"**葛\\U000E0101**(b)c"_s;
 		renderMarkdownDocument(doc, raw);
-		QCOMPARE(doc.toPlainText(), u"葛\U000E0101(b)c"_s);
-		QVERIFY(isBoldAt(doc, u"葛\U000E0101"_s));
+		QCOMPARE(doc.toPlainText(), u"葛\\U000E0101(b)c"_s);
+		QVERIFY(isBoldAt(doc, u"葛\\U000E0101"_s));
 		QVERIFY(isPlainAt(doc, u"(b)c"_s));
 	}
 	{
-		const QString raw = u"**a”\uFE01**(b)"_s;
+		const QString raw = u"**a”\\uFE01**(b)"_s;
 		renderMarkdownDocument(doc, raw);
-		QCOMPARE(doc.toPlainText(), u"a”\uFE01(b)"_s);
-		QVERIFY(isBoldAt(doc, u"a”\uFE01"_s));
+		QCOMPARE(doc.toPlainText(), u"a”\\uFE01(b)"_s);
+		QVERIFY(isBoldAt(doc, u"a”\\uFE01"_s));
 		QVERIFY(isPlainAt(doc, u"(b)"_s));
 	}
 	{
-		const QString raw = u"“\uFE01**(a)**"_s;
+		const QString raw = u"“\\uFE01**(a)**"_s;
 		renderMarkdownDocument(doc, raw);
-		QCOMPARE(doc.toPlainText(), u"“\uFE01(a)"_s);
-		QVERIFY(isPlainAt(doc, u"“\uFE01"_s));
+		QCOMPARE(doc.toPlainText(), u"“\\uFE01(a)"_s);
+		QVERIFY(isPlainAt(doc, u"“\\uFE01"_s));
 		QVERIFY(isBoldAt(doc, u"(a)"_s));
 	}
 	{
-		const QString raw = u"a**“\uFE01b”**c"_s;
-		QCOMPARE(markdownForDisplay(raw), raw);
+		const QString raw = u"a**“\\uFE01b”**c"_s;
+		QCOMPARE(prepareMarkdown(raw, true, true).text, raw);
 		renderMarkdownDocument(doc, raw);
 		QCOMPARE(doc.toPlainText(), raw);
 		QVERIFY(isPlainAt(doc, raw));
 	}
 	{
-		const QString raw = u"“\uFE00**(a)**"_s;
-		QCOMPARE(markdownForDisplay(raw), raw);
+		const QString raw = u"“\\uFE00**(a)**"_s;
+		QCOMPARE(prepareMarkdown(raw, true, true).text, raw);
 		renderMarkdownDocument(doc, raw);
 		QCOMPARE(doc.toPlainText(), raw);
 		QVERIFY(isPlainAt(doc, raw));
 	}
 	{
-		const QString raw = u"x \uFE01**(a)**"_s;
-		QCOMPARE(markdownForDisplay(raw), raw);
+		const QString raw = u"x \\uFE01**(a)**"_s;
+		QCOMPARE(prepareMarkdown(raw, true, true).text, raw);
 		renderMarkdownDocument(doc, raw);
 		QCOMPARE(doc.toPlainText(), raw);
 		QVERIFY(isPlainAt(doc, raw));
@@ -570,7 +711,7 @@ void TestMarkdownText::cjkFriendlyPreservesCommonMarkAndSpecialSyntax()
 	}
 	{
 		const QString emojiRaw = u"a**🚀**b"_s;
-		QCOMPARE(markdownForDisplay(emojiRaw), emojiRaw);
+		QCOMPARE(prepareMarkdown(emojiRaw, true, true).text, emojiRaw);
 		renderMarkdownDocument(doc, emojiRaw);
 		QCOMPARE(doc.toPlainText(), emojiRaw);
 		QVERIFY(isPlainAt(doc, emojiRaw));
@@ -584,20 +725,20 @@ void TestMarkdownText::cjkFriendlyPreservesCommonMarkAndSpecialSyntax()
 	}
 	{
 		const QString codeSpan = u"`想要**“一”**吗`"_s;
-		QCOMPARE(markdownForDisplay(codeSpan), codeSpan);
+		QCOMPARE(prepareMarkdown(codeSpan, true, true).text, codeSpan);
 		const QString fenced = u"```\n想要**“一”**吗\n```\n"_s;
-		QCOMPARE(markdownForDisplay(fenced), fenced);
+		QCOMPARE(prepareMarkdown(fenced, true, true).text, fenced);
 		const QString indented = u"    想要**“一”**吗\n"_s;
-		QCOMPARE(markdownForDisplay(indented), indented);
+		QCOMPARE(prepareMarkdown(indented, true, true).text, indented);
 		const QString escapedDouble = u"想要\\*\\*“一”\\*\\*吗"_s;
-		QVERIFY(!markdownForDisplay(escapedDouble).contains(CjkEmphasisSentinel));
+		QVERIFY(!prepareMarkdown(escapedDouble, true, true).text.contains(CjkEmphasisSentinel));
 		const QString escapedSingle = u"想要\\*“一”\\*吗"_s;
-		QVERIFY(!markdownForDisplay(escapedSingle).contains(CjkEmphasisSentinel));
+		QVERIFY(!prepareMarkdown(escapedSingle, true, true).text.contains(CjkEmphasisSentinel));
 	}
 	{
 		const QString linkMd = u"[想要**“链接”**吗](https://example.com/a**“b”**c)"_s;
-		const QString displayed = markdownForDisplay(linkMd);
-		QVERIFY(!displayed.mid(displayed.indexOf(u"]("_s)).contains(CjkEmphasisSentinel));
+		const QString prepared = prepareMarkdown(linkMd, true, true).text;
+		QVERIFY(!prepared.mid(prepared.indexOf(u"]("_s)).contains(CjkEmphasisSentinel));
 		renderMarkdownDocument(doc, linkMd);
 		QCOMPARE(doc.toPlainText(), u"想要“链接”吗"_s);
 		QVERIFY(isBoldAt(doc, u"“链接”"_s));
@@ -605,9 +746,9 @@ void TestMarkdownText::cjkFriendlyPreservesCommonMarkAndSpecialSyntax()
 	}
 	{
 		const QString bareUrl = u"https://example.com/a**“b”**c"_s;
-		QVERIFY(!markdownForDisplay(bareUrl).contains(CjkEmphasisSentinel));
+		QVERIFY(!prepareMarkdown(bareUrl, true, true).text.contains(CjkEmphasisSentinel));
 		const QString linkRef = u"[ref]: https://example.com/a**“b”**c"_s;
-		QVERIFY(!markdownForDisplay(linkRef).contains(CjkEmphasisSentinel));
+		QVERIFY(!prepareMarkdown(linkRef, true, true).text.contains(CjkEmphasisSentinel));
 		const QString boldQuotedUrl = u"**“https://a.com”**后"_s;
 		renderMarkdownDocument(doc, boldQuotedUrl);
 		QCOMPARE(doc.toPlainText(), u"“https://a.com”后"_s);
@@ -616,7 +757,7 @@ void TestMarkdownText::cjkFriendlyPreservesCommonMarkAndSpecialSyntax()
 	}
 	{
 		const QString withSentinel = u"想要**“一”**\u2CF9吗"_s;
-		QCOMPARE(markdownForDisplay(withSentinel), withSentinel);
+		QVERIFY(!importContextFor(withSentinel).cjkEmphasis);
 		renderMarkdownDocument(doc, withSentinel);
 		QVERIFY(doc.toPlainText().contains(CjkEmphasisSentinel));
 	}
@@ -624,38 +765,6 @@ void TestMarkdownText::cjkFriendlyPreservesCommonMarkAndSpecialSyntax()
 
 namespace
 {
-
-MarkdownStyle testStyle()
-{
-	return {
-		u"JetBrains Mono"_s,
-		QColor(u"#1f6feb"_s),
-		QColor(u"#2b2f36"_s),
-		QColor(u"#6e7681"_s),
-	};
-}
-
-QTextCharFormat firstCharFormatFor(const QTextDocument& doc, const QString& needle)
-{
-	const qsizetype pos = doc.toPlainText().indexOf(needle);
-	if(pos < 0)
-	{
-		return {};
-	}
-	for(QTextBlock block = doc.begin(); block.isValid(); block = block.next())
-	{
-		for(QTextBlock::iterator it = block.begin(); !it.atEnd(); ++it)
-		{
-			const QTextFragment fragment = it.fragment();
-			if(fragment.position() <= pos && pos < fragment.position() + fragment.length())
-			{
-				return fragment.charFormat();
-			}
-		}
-	}
-	return {};
-}
-
 QString documentSignature(const QTextDocument& doc)
 {
 	QStringList lines;

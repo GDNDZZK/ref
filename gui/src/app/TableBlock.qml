@@ -10,8 +10,6 @@ Block {
 	required property var tableHeaders
 	required property var tableAlignments
 	required property var tableRows
-	required property var rawTableHeaders
-	required property var rawTableRows
 
 	TableCard {
 		id: card
@@ -20,8 +18,6 @@ Block {
 		tableHeaders: block.tableHeaders
 		tableAlignments: block.tableAlignments
 		tableRows: block.tableRows
-		rawTableHeaders: block.rawTableHeaders
-		rawTableRows: block.rawTableRows
 		streaming: block.streaming
 	}
 }

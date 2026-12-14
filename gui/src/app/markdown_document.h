@@ -1,0 +1,142 @@
+#pragma once
+
+#include "session/markdown_importer.h"
+
+#include <QByteArray>
+#include <QColor>
+#include <QList>
+#include <QObject>
+#include <QPointer>
+#include <QQmlParserStatus>
+#include <QQuickTextDocument>
+#include <QSizeF>
+#include <QString>
+#include <QTextCursor>
+#include <QTextDocument>
+#include <QtQmlIntegration>
+#include <QtTypes>
+
+namespace refgui::math
+{
+class MathService;
+}
+
+class MarkdownDocument : public QObject, public QQmlParserStatus
+{
+	Q_OBJECT
+	Q_INTERFACES(QQmlParserStatus)
+	QML_ELEMENT
+	Q_PROPERTY(QQuickTextDocument* document READ document WRITE setDocument NOTIFY documentChanged FINAL)
+	Q_PROPERTY(bool enabled READ isEnabled WRITE setEnabled NOTIFY enabledChanged FINAL)
+	Q_PROPERTY(QString source READ source WRITE setSource NOTIFY sourceChanged FINAL)
+	Q_PROPERTY(bool streaming READ isStreaming WRITE setStreaming NOTIFY streamingChanged FINAL)
+	Q_PROPERTY(QColor linkColor READ linkColor WRITE setLinkColor NOTIFY linkColorChanged FINAL)
+	Q_PROPERTY(QColor codeBackground READ codeBackground WRITE setCodeBackground NOTIFY codeBackgroundChanged FINAL)
+	Q_PROPERTY(QColor quoteColor READ quoteColor WRITE setQuoteColor NOTIFY quoteColorChanged FINAL)
+	Q_PROPERTY(QString monoFamily READ monoFamily WRITE setMonoFamily NOTIFY monoFamilyChanged FINAL)
+	Q_PROPERTY(QColor textColor READ textColor WRITE setTextColor NOTIFY textColorChanged FINAL)
+	Q_PROPERTY(qreal fontSize READ fontSize WRITE setFontSize NOTIFY fontSizeChanged FINAL)
+	Q_PROPERTY(qreal devicePixelRatio READ devicePixelRatio WRITE setDevicePixelRatio NOTIFY devicePixelRatioChanged FINAL)
+	Q_PROPERTY(QObject* mathService READ mathService WRITE setMathService NOTIFY mathServiceChanged FINAL)
+
+public:
+	explicit MarkdownDocument(QObject* parent = nullptr);
+	~MarkdownDocument() override;
+
+	void classBegin() override {}
+	void componentComplete() override;
+
+	QQuickTextDocument* document() const { return m_document; }
+	void setDocument(QQuickTextDocument* document);
+
+	bool isEnabled() const { return m_enabled; }
+	void setEnabled(bool enabled);
+
+	QString source() const { return m_source; }
+	void setSource(const QString& source);
+
+	bool isStreaming() const { return m_streaming; }
+	void setStreaming(bool streaming);
+
+	QColor linkColor() const { return m_linkColor; }
+	void setLinkColor(const QColor& color);
+
+	QColor codeBackground() const { return m_codeBackground; }
+	void setCodeBackground(const QColor& color);
+
+	QColor quoteColor() const { return m_quoteColor; }
+	void setQuoteColor(const QColor& color);
+
+	QString monoFamily() const { return m_monoFamily; }
+	void setMonoFamily(const QString& family);
+
+	QColor textColor() const { return m_textColor; }
+	void setTextColor(const QColor& color);
+
+	qreal fontSize() const { return m_fontSize; }
+	void setFontSize(qreal fontSize);
+
+	qreal devicePixelRatio() const { return m_devicePixelRatio; }
+	void setDevicePixelRatio(qreal dpr);
+
+	QObject* mathService() const;
+	void setMathService(QObject* service);
+
+signals:
+	void documentChanged();
+	void enabledChanged();
+	void sourceChanged();
+	void streamingChanged();
+	void linkColorChanged();
+	void codeBackgroundChanged();
+	void quoteColorChanged();
+	void monoFamilyChanged();
+	void textColorChanged();
+	void fontSizeChanged();
+	void devicePixelRatioChanged();
+	void mathServiceChanged();
+
+private:
+	struct MathSpan
+	{
+		QString tex;
+		QTextCursor cursor;
+		QString currentKey;
+		QString appliedResName;
+		bool replaced = false;
+	};
+
+	void resetImportState();
+	void fullImport();
+	void update();
+	void renderCommittedMath();
+	void applySpanImage(MathSpan& span, const QString& key, const QByteArray& svg, const QSizeF& logicalSize);
+	void onFormulaFinished(const QString& key, bool ok, const QByteArray& svg, const QSizeF& logicalSize, const QString& error);
+
+	refgui::session::MarkdownStyle currentStyle() const;
+	QList<MathSpan> makeMathSpans(const QList<refgui::session::InlineMathAnchor>& anchors) const;
+	QString effectiveFgHex() const;
+
+	QPointer<QQuickTextDocument> m_document;
+	QPointer<QTextDocument> m_textDocument;
+	bool m_enabled = false;
+	QString m_source;
+	bool m_streaming = false;
+	QColor m_linkColor;
+	QColor m_codeBackground;
+	QColor m_quoteColor;
+	QString m_monoFamily;
+	QColor m_textColor;
+	qreal m_fontSize = 15.0;
+	qreal m_devicePixelRatio = 1.0;
+	QPointer<refgui::math::MathService> m_mathService;
+
+	QString m_importedSource;
+	qsizetype m_committedOffset = 0;
+	int m_tailBlockNumber = 0;
+	int m_tailNextBlockNumber = 0;
+	refgui::session::ImportContext m_context;
+	QList<MathSpan> m_committedMath;
+	QList<MathSpan> m_tailMath;
+	bool m_completed = false;
+};

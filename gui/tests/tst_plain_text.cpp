@@ -13,7 +13,7 @@ using namespace Qt::StringLiterals;
 namespace
 {
 
-// Files that render Markdown on purpose. Their text has been through markdownForDisplay().
+// Files that render Markdown on purpose via MarkdownDocument (ProseText.markdownSource).
 const QStringList MarkdownFiles = {u"MarkdownBlock.qml"_s, u"ReasoningBlock.qml"_s, u"RichContent.qml"_s, u"TableBlock.qml"_s, u"TableCard.qml"_s, u"UserBlock.qml"_s};
 
 // The only file that may declare a ToolTip item.
@@ -21,8 +21,11 @@ const QString PlainToolTipFile = u"PlainToolTip.qml"_s;
 
 // Items that show text and read a format of their own. TextInput and TextField have none: they show plain text.
 const QRegularExpression TextItem(uR"(\b(Text|Label|TextEdit|TextArea)\s*\{)"_s);
+const QRegularExpression AnyItem(uR"(\b([A-Z][A-Za-z0-9_]*)\s*\{)"_s);
 const QRegularExpression ToolTipItem(uR"(\bToolTip\s*\{)"_s);
 const QRegularExpression TextFormat(uR"(\btextFormat\s*:([^\n;]*))"_s);
+const QRegularExpression MarkdownTextFormat(uR"(\btextFormat\s*:\s*TextEdit\.MarkdownText\s*(?:[;\n]|$))"_s);
+const QRegularExpression TextPropertyBinding(uR"(\btext\s*:)"_s);
 
 // An import of the Shapes module. A Shape lying wholly outside the clip of an ancestor is drawn anyway
 // (every renderer, Qt 6.12), so a chevron or ring scrolled out of a ListView showed over what is next
@@ -117,6 +120,14 @@ QStringList problems(const QString& name, const QString& rawSource)
 			found.append(u"%1: %2 with textFormat:%3"_s.arg(name, match.captured(1), format.captured(1)));
 		}
 	}
+	for(const QRegularExpressionMatch& match : AnyItem.globalMatch(source))
+	{
+		const QString own = ownProperties(block(source, match.capturedEnd() - 1));
+		if(MarkdownTextFormat.match(own).hasMatch() && TextPropertyBinding.match(own).hasMatch())
+		{
+			found.append(u"%1: %2 sets text with TextEdit.MarkdownText (use markdownSource)"_s.arg(name, match.captured(1)));
+		}
+	}
 	if(source.contains(u"StyledText"_s) || source.contains(u"RichText"_s) || (!markdownAllowed && source.contains(u"MarkdownText"_s)))
 	{
 		found.append(name + u": a rich text format"_s);
@@ -189,6 +200,9 @@ void TestPlainText::theScanSeesWhatItShould()
 	QVERIFY(problems(u"A.qml"_s, u"Item { Text { textFormat: Text.StyledText } }"_s).size() >= 1);
 	QVERIFY(problems(u"A.qml"_s, u"Item { TextEdit { textFormat: TextEdit.MarkdownText } }"_s).size() >= 1);
 	QVERIFY(problems(u"UserBlock.qml"_s, u"Item { TextEdit { textFormat: TextEdit.MarkdownText } }"_s).isEmpty());
+	QCOMPARE(problems(u"MarkdownBlock.qml"_s, u"Item { ProseText { textFormat: TextEdit.MarkdownText; text: x } }"_s).size(), 1);
+	QVERIFY(problems(u"MarkdownBlock.qml"_s, u"Item { ProseText { textFormat: TextEdit.MarkdownText; markdownSource: x } }"_s).isEmpty());
+	QVERIFY(problems(u"UserBlock.qml"_s, u"Item { ProseText { textFormat: block.isShell ? TextEdit.MarkdownText : TextEdit.PlainText; text: x; markdownSource: y } }"_s).isEmpty());
 	QVERIFY(problems(u"ShimmerText.qml"_s, u"Text { textFormat: Text.RichText }"_s).size() >= 1);
 	// A tooltip is not plain unless PlainToolTip makes it so.
 	QVERIFY(problems(u"A.qml"_s, u"Item { ToolTip.text: qsTr(\"x\") }"_s).size() == 1);
