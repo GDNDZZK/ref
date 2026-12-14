@@ -140,15 +140,6 @@ const cannotApplyNote = computed(() => {
 
 const githubUrl = computed(() => displayHtmlUrl.value || update.status?.latest_url || DEFAULT_RELEASES_URL)
 
-const applyDisabled = computed(() => {
-  if (update.isBusy || isLoadingDetail.value) return true
-  const detail = activeDetail.value
-  if (detail && detail.tag === update.status?.latest_tag) {
-    return !detail.has_matching_asset
-  }
-  return !update.canApplyUpdate
-})
-
 const showProgress = computed(() => update.status !== null && PROGRESS_PHASES.has(update.status.phase))
 
 const progressPercent = computed<number | null>(() => {
@@ -339,7 +330,7 @@ onBeforeUnmount(() => {
             kind="primary"
             class="apply-btn"
             :label="t('update.updateNow')"
-            :disabled="applyDisabled"
+            :disabled="update.isBusy"
             @click="onApply"
           />
         </div>

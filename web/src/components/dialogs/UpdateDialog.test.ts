@@ -311,7 +311,6 @@ describe('UpdateDialog', () => {
     await nextTick()
     expect(wrapper.get('.notes-title').text()).toBe('v0.2.7')
     expect(wrapper.get('.notes-state').text()).toBe('Loading release notes…')
-    expect(wrapper.get('.apply-btn').attributes('disabled')).toBeDefined()
 
     await items[2]!.trigger('click') // v0.2.5
     await nextTick()
@@ -346,20 +345,6 @@ describe('UpdateDialog', () => {
     await flushPromises()
     expect(getReleaseNotes).toHaveBeenLastCalledWith('v0.2.7')
     expect(wrapper.get('.notes-empty').text()).toBe('No release notes provided for this version.')
-    wrapper.unmount()
-  })
-
-  it('disables Update now when loaded latest_tag detail has has_matching_asset=false', async () => {
-    const { wrapper } = await mountDialog({
-      status: makeStatus({ has_update: true, can_apply_update: true, latest_tag: 'v0.2.7' }),
-      detailsByTag: {
-        'v0.2.7': makeRelease({ tag: 'v0.2.7', has_matching_asset: false }),
-      },
-    })
-
-    await wrapper.findAll('.release-item')[0]!.trigger('click')
-    await flushPromises()
-    expect(wrapper.get('.apply-btn').attributes('disabled')).toBeDefined()
     wrapper.unmount()
   })
 

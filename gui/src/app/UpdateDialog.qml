@@ -156,19 +156,11 @@ FocusScope {
 
 	function syncCatalogModel() {
 		const list = Workspace.releases
-		const query = catalogSearchInput.text.trim().toLowerCase()
 		catalogModel.clear()
 		for (let i = 0; i < list.length; ++i) {
 			const item = list[i]
-			const itemTag = String(item.tag ?? "")
-			const itemName = String(item.name ?? "")
-			if (query !== ""
-				&& itemTag.toLowerCase().indexOf(query) < 0
-				&& itemName.toLowerCase().indexOf(query) < 0)
-				continue
 			catalogModel.append({
-				tag: itemTag,
-				name: itemName,
+				tag: String(item.tag ?? ""),
 				publishedAt: String(item.publishedAt ?? ""),
 				isCurrent: Boolean(item.isCurrent),
 				prerelease: Boolean(item.prerelease),
@@ -630,7 +622,7 @@ FocusScope {
 				bottom: bottomChrome.top
 			}
 
-			// Left Column: Prerelease toggle + search filter + full lightweight version catalog.
+			// Left Column: Prerelease toggle + full lightweight version catalog.
 			Rectangle {
 				id: leftPane
 				anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
@@ -672,85 +664,11 @@ FocusScope {
 					color: Theme.border
 				}
 
-				Item {
-					id: catalogSearchRow
-					anchors { top: catalogToolbarDivider.bottom; left: parent.left; right: parent.right }
-					height: 42
-
-					Rectangle {
-						anchors { fill: parent; leftMargin: 10; rightMargin: 10; topMargin: 6; bottomMargin: 6 }
-						radius: 15
-						color: Theme.background
-						border.color: catalogSearchInput.activeFocus ? Theme.accentText : Theme.border
-
-						Behavior on border.color { ColorAnimation { duration: Motion.standard; easing.type: Motion.ease } }
-
-						Icon {
-							x: 10
-							anchors.verticalCenter: parent.verticalCenter
-							name: "search"
-							size: 16
-							color: Theme.textMuted
-						}
-
-						TextInput {
-							id: catalogSearchInput
-							objectName: "updateCatalogSearchInput"
-							anchors {
-								left: parent.left
-								leftMargin: 30
-								right: catalogSearchClear.visible ? catalogSearchClear.left : parent.right
-								rightMargin: catalogSearchClear.visible ? 4 : 10
-								verticalCenter: parent.verticalCenter
-							}
-							color: Theme.text
-							selectionColor: Theme.selection
-							selectedTextColor: Theme.text
-							font.pixelSize: Theme.smallFontSize
-							clip: true
-							Accessible.name: qsTr("Filter releases")
-							onTextChanged: dialog.syncCatalogModel()
-
-							PlaceholderText {
-								anchors.fill: parent
-								textInput: catalogSearchInput
-								text: qsTr("Filter releases")
-								font.pixelSize: Theme.smallFontSize
-							}
-						}
-
-						IconButton {
-							id: catalogSearchClear
-							objectName: "updateCatalogSearchClear"
-							anchors { right: parent.right; rightMargin: 4; verticalCenter: parent.verticalCenter }
-							buttonSize: 20
-							iconName: "close"
-							iconSize: 14
-							opacity: catalogSearchInput.text !== "" ? 1 : 0
-							visible: opacity > 0
-							Accessible.name: qsTr("Clear search")
-							onClicked: {
-								catalogSearchInput.text = ""
-								catalogSearchInput.forceActiveFocus()
-							}
-
-							Behavior on opacity { NumberAnimation { duration: Motion.quick; easing.type: Motion.ease } }
-						}
-					}
-				}
-
-				Rectangle {
-					id: catalogSearchDivider
-					anchors { top: catalogSearchRow.bottom; left: parent.left; right: parent.right }
-					height: 1
-					color: Theme.border
-				}
-
 				// Catalog error banner when initial load fails with empty list.
 				Rectangle {
 					objectName: "updateReleasesErrorNotice"
 					visible: Workspace.releasesError !== "" && Workspace.releases.length === 0
-					anchors { top: catalogSearchDivider.bottom; left: parent.left; right: parent.right; margins: 10 }
+					anchors { top: catalogToolbarDivider.bottom; left: parent.left; right: parent.right; margins: 10 }
 					height: visible ? releasesEmptyErrorCol.implicitHeight + 16 : 0
 					radius: Theme.radiusSmall
 					color: Theme.errorSurface
@@ -778,15 +696,13 @@ FocusScope {
 						}
 					}
 				}
-				// Empty / loading / no-match placeholder inside catalog.
+				// Empty / loading placeholder inside catalog.
 				Text {
 					textFormat: Text.PlainText
 					visible: catalogModel.count === 0 && Workspace.releasesError === ""
-					anchors { top: catalogSearchDivider.bottom; left: parent.left; right: parent.right; topMargin: 24; leftMargin: 12; rightMargin: 12 }
+					anchors { top: catalogToolbarDivider.bottom; left: parent.left; right: parent.right; topMargin: 24; leftMargin: 12; rightMargin: 12 }
 					horizontalAlignment: Text.AlignHCenter
-					text: Workspace.releases.length === 0
-						? (Workspace.releasesLoading ? qsTr("Loading releases…") : qsTr("No releases found"))
-						: qsTr("No matching releases")
+					text: Workspace.releasesLoading ? qsTr("Loading releases…") : qsTr("No releases found")
 					color: Theme.textMuted
 					font.pixelSize: Theme.smallFontSize
 					wrapMode: Text.Wrap
@@ -795,7 +711,7 @@ FocusScope {
 					id: catalogList
 					objectName: "updateCatalogList"
 					anchors {
-						top: catalogSearchDivider.bottom
+						top: catalogToolbarDivider.bottom
 						left: parent.left
 						right: parent.right
 						bottom: parent.bottom

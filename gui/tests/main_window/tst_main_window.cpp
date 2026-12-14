@@ -1039,7 +1039,7 @@ private slots:
 	void sessionMessagesFoldRenderRichContentAndJumpToSource();
 	void queueStripScrollsManyRowsWithoutDelegateHeightTwitch();
 	void updateDialogSidebarBadgeSettingsAndConfigUpdateSectionWorkWithoutWarnings();
-	void updateDialogCatalogSearchOnDemandNotesPrereleaseAndPills();
+	void updateDialogCatalogOnDemandNotesPrereleaseAndPills();
 	void sessionRowCloseButtonOnRow2KeepsRow1PinAndStatusStationary();
 	void loadOlderKeepsTopMessageAnchoredAndDelegatesNonOverlapping();
 	void floatingWindowCloseBypassesBusyGuardWhenUpdateApplying();
@@ -8344,7 +8344,7 @@ void TestMainWindow::updateDialogSidebarBadgeSettingsAndConfigUpdateSectionWorkW
 	QVERIFY2(warningSpy.isEmpty(), "Updater UI (Sidebar/Settings/UpdateDialog/ConfigDialog) emitted QML warnings");
 }
 
-void TestMainWindow::updateDialogCatalogSearchOnDemandNotesPrereleaseAndPills()
+void TestMainWindow::updateDialogCatalogOnDemandNotesPrereleaseAndPills()
 {
 	MainFixture f;
 	f.workspace->setQuitOnUpdateApplying(false);
@@ -8475,12 +8475,10 @@ void TestMainWindow::updateDialogCatalogSearchOnDemandNotesPrereleaseAndPills()
 	QCOMPARE(countRequests(u"list_releases"_s), 1);
 	auto* prereleaseSwitch = findByName(updateDialog, u"updatePrereleaseSwitch"_s);
 	auto* catalogList = findByName(updateDialog, u"updateCatalogList"_s);
-	auto* searchInput = findByName(updateDialog, u"updateCatalogSearchInput"_s);
-	auto* searchClear = findByName(updateDialog, u"updateCatalogSearchClear"_s);
 	auto* checkBtn = findByName(updateDialog, u"updateCheckButton"_s);
 	auto* detailDateText = findByName(updateDialog, u"updateSelectedDateText"_s);
 	auto* selectedRichContent = findByName(updateDialog, u"updateSelectedRichContent"_s);
-	QVERIFY(prereleaseSwitch && catalogList && searchInput && searchClear && checkBtn && detailDateText && selectedRichContent);
+	QVERIFY(prereleaseSwitch && catalogList && checkBtn && detailDateText && selectedRichContent);
 	QCOMPARE(findByName(updateDialog, u"updateLoadMoreButton"_s), nullptr);
 	QVERIFY(prereleaseSwitch->property("checked").toBool());
 	QTRY_COMPARE(updateDialog->property("selectedTag").toString(), u"v0.2.7-rc.7"_s);
@@ -8520,22 +8518,7 @@ void TestMainWindow::updateDialogCatalogSearchOnDemandNotesPrereleaseAndPills()
 	QVERIFY(!stable26PrePill->isVisible());
 	QVERIFY(stable26StablePill->isVisible());
 
-	// 2) Search filter narrows left catalog without dropping selection or falsely marking Latest, and clears cleanly.
-	const int detailCountBeforeFilter = countRequests(u"get_release_notes"_s);
-	searchInput->setProperty("text", u"0.2.6"_s);
-	QTRY_VERIFY([&] {
-		itemStable26 = findByName(catalogList, u"releaseCatalogItem_v0.2.6"_s);
-		return itemStable26 != nullptr && itemStable26->isVisible()
-		       && findByName(catalogList, u"releaseCatalogItem_v0.2.7-rc.8"_s) == nullptr;
-	}());
-	QVERIFY(!findByName(itemStable26, u"releaseCatalogPillLatest"_s)->isVisible());
-	QCOMPARE(updateDialog->property("selectedTag").toString(), u"v0.2.7-rc.7"_s);
-	QCOMPARE(countRequests(u"get_release_notes"_s), detailCountBeforeFilter);
-	QTRY_VERIFY(searchClear->isVisible());
-	clickCenter(searchClear);
-	QTRY_VERIFY(findByName(catalogList, u"releaseCatalogItem_v0.2.7-rc.8"_s) != nullptr);
-
-	// 3) Manual Check for updates respects current prerelease switch and force-reloads catalog.
+	// 2) Manual Check for updates respects current prerelease switch and force-reloads catalog.
 	f.stub.clearUpdateRequests();
 	clickCenter(checkBtn);
 	QTRY_VERIFY([&] {
@@ -8553,7 +8536,7 @@ void TestMainWindow::updateDialogCatalogSearchOnDemandNotesPrereleaseAndPills()
 	QTRY_VERIFY(!f.workspace->releasesLoading());
 	QTRY_VERIFY(!f.workspace->loadingReleaseDetail());
 
-	// 4) Toggling prerelease OFF forces catalog reload, selects newest stable (list[0]), and fetches notes + supports error retry.
+	// 3) Toggling prerelease OFF forces catalog reload, selects newest stable (list[0]), and fetches notes + supports error retry.
 	clickCenter(prereleaseSwitch);
 	QTRY_VERIFY(!f.workspace->releasesIncludePrerelease());
 	QTRY_COMPARE(f.workspace->releases().size(), stableCatalog.size());
@@ -8593,7 +8576,7 @@ void TestMainWindow::updateDialogCatalogSearchOnDemandNotesPrereleaseAndPills()
 		       && item->property("text").toString().contains(u"Stable 0.2.4"_s);
 	}) != nullptr);
 
-	// 5) Reopening UpdateDialog re-derives prerelease default; reopening with same filter reuses cached catalog while still fetching notes fresh.
+	// 4) Reopening UpdateDialog re-derives prerelease default; reopening with same filter reuses cached catalog while still fetching notes fresh.
 	f.workspace->closeDialog();
 	QTRY_COMPARE(findByName(window->contentItem(), u"updateDialog"_s), nullptr);
 	f.workspace->openDialog(u"update"_s);
@@ -8619,7 +8602,7 @@ void TestMainWindow::updateDialogCatalogSearchOnDemandNotesPrereleaseAndPills()
 	QCOMPARE(countRequests(u"list_releases"_s), 0); // cached catalog reused
 	QCOMPARE(countRequests(u"get_release_notes"_s), 1); // single release notes never cached
 
-	// 6) Stable (0.2.7) and dev (0.2.7-dev) builds default prerelease switch OFF.
+	// 5) Stable (0.2.7) and dev (0.2.7-dev) builds default prerelease switch OFF.
 	f.workspace->closeDialog();
 	QTRY_COMPARE(findByName(window->contentItem(), u"updateDialog"_s), nullptr);
 	const QJsonObject stableStatus = makeStatus(u"0.2.7"_s, u"v0.2.6"_s);
@@ -8662,7 +8645,7 @@ void TestMainWindow::updateDialogCatalogSearchOnDemandNotesPrereleaseAndPills()
 		return;
 	}
 	QTRY_VERIFY(!f.workspace->releasesIncludePrerelease());
-	QVERIFY2(warningSpy.isEmpty(), "UpdateDialog catalog/search/on-demand/prerelease/pills test emitted QML warnings");
+	QVERIFY2(warningSpy.isEmpty(), "UpdateDialog catalog/on-demand/prerelease/pills test emitted QML warnings");
 }
 
 void TestMainWindow::sessionRowCloseButtonOnRow2KeepsRow1PinAndStatusStationary()

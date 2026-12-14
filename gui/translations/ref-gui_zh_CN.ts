@@ -4879,20 +4879,8 @@ $ARGUMENTS</translation>
         <translation>正式版</translation>
     </message>
     <message>
-        <source>Filter releases</source>
-        <translation>筛选版本</translation>
-    </message>
-    <message>
-        <source>Clear search</source>
-        <translation>清除搜索</translation>
-    </message>
-    <message>
         <source>Loading releases…</source>
         <translation>正在加载版本列表…</translation>
-    </message>
-    <message>
-        <source>No matching releases</source>
-        <translation>没有匹配的版本</translation>
     </message>
     <message>
         <location filename="../src/app/UpdateDialog.qml" line="973"/>
