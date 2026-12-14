@@ -132,7 +132,7 @@ Keys in the Terminal (TUI):
 | Key | Action |
 |---|---|
 | `ctrl+x m` / `ctrl+x a` | Pick a model / an agent |
-| `tab` | Next agent (`build` edits, `plan` only reads) |
+| `tab` | Next agent (`build` edits, `plan` plans and only writes `.md`) |
 | `ctrl+x l` | Sessions, live and past |
 | `ctrl+x w` | Split view of background sessions |
 | `esc esc` | Interrupt |

@@ -543,12 +543,97 @@ fn permission_precedence() {
     assert_eq!(c.permission_for("ro", "bash", "git log"), Action::Deny);
     assert!(c.tool_disabled("ro", "bash"));
     assert!(!c.tool_disabled("build", "bash"));
-    // Built-in plan agent denies edits even though global allows everything.
+    // Built-in plan agent only allows Markdown edits even though global allows everything.
     assert_eq!(c.permission_for("plan", "edit", "x"), Action::Deny);
     assert_eq!(c.permission_for("plan", "write", "x"), Action::Deny);
+    assert_eq!(c.permission_for("plan", "edit", "PLAN.md"), Action::Allow);
+    assert_eq!(c.permission_for("plan", "delete", "PLAN.md"), Action::Deny);
     assert_eq!(c.permission_for("plan", "bash", "rm -rf x"), Action::Ask);
     assert_eq!(c.permission_for("plan", "read", "x"), Action::Allow);
     assert!(c.tool_disabled("explore", "edit"));
+}
+
+#[test]
+fn plan_markdown_only_permissions() {
+    let allowed_paths = [
+        "PLAN.md",
+        "plans/0.2.8/M1.md",
+        "docs/plan.md",
+        "/abs/README.MD",
+        ".md",
+    ];
+    let denied_non_md_paths = [
+        "src/main.rs",
+        "Cargo.toml",
+        "PLAN.md.rs",
+        "PLAN.mdx",
+        "x.Md",
+        "",
+    ];
+    let denied_escalation_paths = [
+        ".ref/agents/plan.md",
+        "proj/.ref/commands/x.md",
+        ".claude/skills/foo/SKILL.md",
+        ".opencode/agents/a.md",
+        ".agents/skills/s/SKILL.md",
+        "/home/u/.config/ref/agents/p.md",
+        "AGENTS.md",
+        "sub/AGENTS.md",
+        "CLAUDE.md",
+        "sub/CLAUDE.md",
+        "SKILL.md",
+        r"a\b\AGENTS.md",
+        r".ref\agents\plan.md",
+    ];
+
+    for global_cfg in [None, Some(r#"{"permission": "allow"}"#)] {
+        let fx = Fx::new();
+        if let Some(cfg) = global_cfg {
+            fx.write_global_config(cfg);
+        }
+        let c = fx.load();
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        for tool in ["edit", "write"] {
+            for path in allowed_paths {
+                assert_eq!(
+                    c.permission_for("plan", tool, path),
+                    Action::Allow,
+                    "{tool} {path}"
+                );
+            }
+            for path in denied_non_md_paths {
+                assert_eq!(
+                    c.permission_for("plan", tool, path),
+                    Action::Deny,
+                    "{tool} {path}"
+                );
+            }
+            for path in denied_escalation_paths {
+                assert_eq!(
+                    c.permission_for("plan", tool, path),
+                    Action::Deny,
+                    "{tool} {path}"
+                );
+            }
+        }
+        assert_eq!(c.permission_for("plan", "delete", "PLAN.md"), Action::Deny);
+        assert_eq!(
+            c.permission_for("plan", "delete", "src/main.rs"),
+            Action::Deny
+        );
+        assert!(!c.tool_disabled("plan", "edit"));
+        assert!(!c.tool_disabled("plan", "write"));
+        assert!(c.tool_disabled("plan", "delete"));
+        assert_eq!(c.permission_for("plan", "bash", "git status"), Action::Ask);
+    }
+
+    let fx = Fx::new();
+    fx.write_global_config(r#"{"agent": {"plan": {"permission": {"edit": "deny"}}}}"#);
+    let c = fx.load();
+    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    assert!(c.tool_disabled("plan", "edit"));
+    assert!(c.tool_disabled("plan", "write"));
+    assert!(c.tool_disabled("plan", "delete"));
 }
 
 #[test]

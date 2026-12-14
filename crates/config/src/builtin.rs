@@ -11,9 +11,10 @@ fn perm(v: Value) -> PermissionRules {
     PermissionRules::from_value(&v).0
 }
 
-const PLAN_PROMPT: &str = "You are in read-only planning mode. Analyze the code and discuss a plan with the user, \
-but do not create, modify or delete files and do not run commands that change state. \
-If the user asks you to implement changes, tell them to switch to the build agent.";
+const PLAN_PROMPT: &str = "You are in planning mode. Analyze the code and discuss a plan with the user. \
+You may create or edit Markdown (.md) files (such as plan or design documents), \
+but must not modify or delete any other files or run commands that change state. \
+If the user asks you to implement code changes, tell them to switch to the build agent.";
 
 const EXPLORE_PROMPT: &str = "You are a read-only codebase search specialist.
 
@@ -127,6 +128,48 @@ pub(crate) fn tool_defaults(cfg: &mut Config) {
     );
 }
 
+const PLAN_DENIED_MD_PATTERNS: &[&str] = &[
+    "*.ref/*",
+    "*.ref\\*",
+    "*.opencode/*",
+    "*.opencode\\*",
+    "*.claude/*",
+    "*.claude\\*",
+    "*.agents/*",
+    "*.agents\\*",
+    "*.config/ref/*",
+    "*.config\\ref\\*",
+    "*.config/opencode/*",
+    "*.config\\opencode\\*",
+    "AGENTS.md",
+    "*/AGENTS.md",
+    "*\\AGENTS.md",
+    "CLAUDE.md",
+    "*/CLAUDE.md",
+    "*\\CLAUDE.md",
+    "SKILL.md",
+    "*/SKILL.md",
+    "*\\SKILL.md",
+];
+
+/// Build `plan` permissions explicitly without `perm(json!({"edit": ...}))`:
+/// `aliases("edit")` expands `"edit"` into `["edit", "write", "delete"]`, which would
+/// expose `delete` for Markdown paths if `"edit"` received pattern-based `Allow` rules.
+fn plan_permissions() -> PermissionRules {
+    let mut rules = Vec::new();
+    for tool in ["edit", "write"] {
+        rules.push(Rule::new(tool, ANY, Action::Deny));
+        rules.push(Rule::new(tool, "*.md", Action::Allow));
+        rules.push(Rule::new(tool, "*.MD", Action::Allow));
+        for pattern in PLAN_DENIED_MD_PATTERNS {
+            rules.push(Rule::new(tool, *pattern, Action::Deny));
+        }
+    }
+    rules.push(Rule::new("delete", ANY, Action::Deny));
+    rules.push(Rule::new("bash", ANY, Action::Ask));
+    PermissionRules { rules }
+}
+
 /// Built-in agents (before user definitions are merged in).
 pub(crate) fn agents() -> Vec<AgentConfig> {
     vec![
@@ -140,11 +183,10 @@ pub(crate) fn agents() -> Vec<AgentConfig> {
         },
         AgentConfig {
             name: "plan".into(),
-            description: "Read-only analysis and planning; cannot modify files.".into(),
+            description: "Analysis and planning; can only create or edit Markdown (.md) files."
+                .into(),
             prompt: PLAN_PROMPT.into(),
-            permission: perm(
-                json!({"edit": "deny", "write": "deny", "delete": "deny", "bash": "ask"}),
-            ),
+            permission: plan_permissions(),
             creatable: true,
             can_spawn: false,
             mode: MODE_PRIMARY.into(),

@@ -228,7 +228,7 @@ An agent is a system prompt plus settings: a default model, permissions and dela
 | Agent | Purpose | Restrictions |
 |---|---|---|
 | `build` | Default agent with full tool access. | Can create and close other sessions (`can_spawn`). |
-| `plan` | Read-only analysis and planning. | `edit`, `write`, `delete` denied; `bash` asks. |
+| `plan` | Analysis and planning (can only write/edit `.md` files). | `edit`/`write` allowed only for `*.md`/`*.MD` (excluding agent/config/instruction/skill files); `delete` denied; `bash` asks. |
 | `general` | Multi-step tasks in a session of its own. | None. |
 | `explore` | Fast, read-only codebase exploration. | `edit`, `write`, `delete` denied. |
 | `ref` | Built-in self-configuration assistant for `ref.json`, skills, MCP servers, providers, permissions, delays, agents, and commands. | `mode: all`. Has `question`, `reload_config`, and `mcp_status` enabled by default. |

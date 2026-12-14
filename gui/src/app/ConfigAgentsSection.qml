@@ -17,7 +17,7 @@ Column {
 
 	readonly property var builtinAgents: [
 		{ name: "build", summary: qsTr("Default agent with full tool access and session spawning.") },
-		{ name: "plan", summary: qsTr("Read-only analysis and planning (edits denied, bash asks).") },
+		{ name: "plan", summary: qsTr("Analysis and planning (Markdown .md edits only, delete denied, bash asks).") },
 		{ name: "general", summary: qsTr("Multi-step tasks in an independent session.") },
 		{ name: "explore", summary: qsTr("Fast, read-only codebase exploration.") },
 		{ name: "ref", summary: qsTr("Self-configuration assistant for ref, skills, and MCP servers.") },

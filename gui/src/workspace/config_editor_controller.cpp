@@ -908,7 +908,7 @@ QVariantList ConfigEditorController::agentOptions() const
 	};
 	const QList<BuiltinDef> builtins{
 		{u"build"_s, tr("Default agent with full tool access")},
-		{u"plan"_s, tr("Read-only analysis and planning")},
+		{u"plan"_s, tr("Analysis and planning (Markdown .md edits only)")},
 		{u"general"_s, tr("Multi-step tasks")},
 		{u"explore"_s, tr("Fast read-only exploration")},
 		{u"ref"_s, tr("Self-configuration assistant for ref")},

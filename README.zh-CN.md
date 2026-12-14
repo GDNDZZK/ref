@@ -132,7 +132,7 @@ GUI 使用 CMake 和 Qt 单独构建，参见[开发](docs/development.zh-CN.md#
 | 按键 | 作用 |
 |---|---|
 | `ctrl+x m` / `ctrl+x a` | 选择模型 / 智能体 |
-| `tab` | 切换到下一个智能体（`build` 可编辑，`plan` 只读） |
+| `tab` | 切换到下一个智能体（`build` 可编辑，`plan` 规划且仅可写 `.md`） |
 | `ctrl+x l` | 会话列表（运行中与历史会话） |
 | `ctrl+x w` | 后台会话分屏视图 |
 | `esc esc` | 中断 |

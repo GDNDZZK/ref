@@ -228,7 +228,7 @@ ref 支持三种 API。除非设置了 `api`，否则根据 `npm` 选择：
 | 智能体 | 用途 | 限制 |
 |---|---|---|
 | `build` | 默认智能体，拥有全部工具权限。 | 可以创建和关闭其他会话（`can_spawn`）。 |
-| `plan` | 只读的分析与规划。 | 禁止 `edit`、`write`、`delete`；`bash` 需经询问。 |
+| `plan` | 分析与规划（仅可创建/编辑 `.md` 文件）。 | `edit`/`write` 仅放行 `*.md`/`*.MD`（不含配置/智能体/指令/技能文件）；禁止 `delete`；`bash` 需经询问。 |
 | `general` | 在独立会话中执行多步骤任务。 | 无。 |
 | `explore` | 快速、只读地探索代码库。 | 禁止 `edit`、`write`、`delete`。 |
 | `ref` | 内置自配置助手，负责管理 `ref.json`、技能、MCP 服务器、提供商、权限、延迟、智能体与命令。 | `mode: all`；默认启用 `question`、`reload_config` 和 `mcp_status`。 |

@@ -774,8 +774,8 @@
     </message>
     <message>
         <location filename="../src/app/ConfigAgentsSection.qml" line="20"/>
-        <source>Read-only analysis and planning (edits denied, bash asks).</source>
-        <translation>只读分析与规划（禁止编辑，bash 需询问）。</translation>
+        <source>Analysis and planning (Markdown .md edits only, delete denied, bash asks).</source>
+        <translation>分析与规划（仅可编辑 Markdown .md 文件，禁止删除，bash 需询问）。</translation>
     </message>
     <message>
         <location filename="../src/app/ConfigAgentsSection.qml" line="21"/>
@@ -5343,9 +5343,9 @@ $ARGUMENTS</translation>
         <translation>拥有完整工具权限的默认智能体</translation>
     </message>
     <message>
-        <location filename="../src/workspace/config_editor_controller.cpp" line="905"/>
-        <source>Read-only analysis and planning</source>
-        <translation>只读分析与规划</translation>
+        <location filename="../src/workspace/config_editor_controller.cpp" line="911"/>
+        <source>Analysis and planning (Markdown .md edits only)</source>
+        <translation>分析与规划（仅可编辑 Markdown .md 文件）</translation>
     </message>
     <message>
         <location filename="../src/workspace/config_editor_controller.cpp" line="906"/>
