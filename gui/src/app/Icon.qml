@@ -29,7 +29,7 @@ Item {
 		id: image
 		anchors.fill: parent
 		sourceSize: Qt.size(icon.pixelSize, icon.pixelSize)
-		source: icon.name === "" ? "" : "image://icons/" + icon.name + "-" + icon.size + "?color=" + icon.colorHex
+		source: typeof icon.name !== "string" || icon.name === "" ? "" : "image://icons/" + icon.name + "-" + icon.size + "?color=" + icon.colorHex
 		fillMode: Image.Stretch
 		smooth: true
 	}

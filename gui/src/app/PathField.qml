@@ -20,6 +20,7 @@ Item {
 	property var cachedDirs: []
 	property var cachedFiles: []
 	property int request: 0
+	property var lifecycle: ({ alive: true })
 	readonly property int visibleRows: 6
 	readonly property int rowHeight: 32
 	readonly property int debounceMs: 150 // wait for a pause in typing before listing a new directory
@@ -119,9 +120,10 @@ Item {
 			return
 		}
 
-		const mine = ++request
+		const life = path.lifecycle
+		const mine = ++path.request
 		Workspace.listDirs(directory, (ok, listing, code) => {
-			if (mine !== request)
+			if (!life.alive || mine !== path.request)
 				return
 			const notFound = !ok && isMissingDirectory(code, listing)
 			listedPath = ok ? listing.path : ""
@@ -185,7 +187,7 @@ Item {
 		completedInit = true
 		refresh()
 	}
-	Component.onDestruction: request = -1
+	Component.onDestruction: { lifecycle.alive = false; request = -1 }
 
 	DialogField {
 		id: field

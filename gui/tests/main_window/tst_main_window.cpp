@@ -2054,6 +2054,7 @@ void TestMainWindow::paletteAndComposerCompletionsAndShellModeOperateWithoutWarn
 		itemModel.setEntries({
 			{.value = u"plain"_s, .label = u"Plain entry"_s, .prefixLabel = {}, .detail = {}, .icon = {}, .isDirectory = false, .mono = false},
 			{.value = u"sub\\"_s, .label = u"sub"_s, .prefixLabel = u"dir\\"_s, .detail = u"Folder"_s, .icon = {}, .isDirectory = true, .mono = false},
+			{.value = u"term"_s, .label = u"Terminal"_s, .prefixLabel = {}, .detail = u"Shell"_s, .icon = u"terminal"_s, .isDirectory = false, .mono = false},
 		});
 		QQmlComponent popupComp(&engine, QUrl(u"qrc:/qt/qml/RefGui/CompletionPopup.qml"_s));
 		QVERIFY2(popupComp.isReady(), qPrintable(popupComp.errorString()));
@@ -2066,7 +2067,7 @@ void TestMainWindow::paletteAndComposerCompletionsAndShellModeOperateWithoutWarn
 		QVERIFY2(popupObj, qPrintable(popupComp.errorString()));
 		auto* standalonePopup = qobject_cast<QQuickItem*>(popupObj.get());
 		QVERIFY(standalonePopup);
-		QTRY_VERIFY(standalonePopup->property("open").toBool() && standalonePopup->property("count").toInt() == 2);
+		QTRY_VERIFY(standalonePopup->property("open").toBool() && standalonePopup->property("count").toInt() == 3);
 		QCoreApplication::processEvents();
 		itemModel.setEntries({});
 		QTRY_COMPARE(standalonePopup->property("count").toInt(), 0);

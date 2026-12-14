@@ -18,10 +18,14 @@ FocusScope {
 	}
 
 	function iconName(icon) {
+		if (typeof icon !== "string" || icon === "" || icon === "undefined")
+			return ""
 		return icon.replace(/-\d+$/, "")
 	}
 
 	function iconSize(icon) {
+		if (typeof icon !== "string")
+			return 16
 		return parseInt(icon.match(/-(\d+)$/)?.[1] ?? "16")
 	}
 
@@ -246,7 +250,7 @@ FocusScope {
 				Icon {
 					x: 20
 					anchors.verticalCenter: parent.verticalCenter
-					name: launcher.iconName(row.icon)
+					name: row.index < 0 ? "" : launcher.iconName(row.icon)
 					size: launcher.iconSize(row.icon)
 					color: Theme.textMuted
 				}

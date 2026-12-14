@@ -295,7 +295,7 @@ Rectangle {
 				id: entryIcon
 				x: popup.rowPaddingX
 				y: (parent.height - height) / 2
-				name: typeof row.icon === "string" && row.icon !== "" ? row.icon : (row.isDirectory ? "folder" : "slash")
+				name: row.index < 0 || !row.ListView.view ? "" : (typeof row.icon === "string" && row.icon !== "" && row.icon !== "undefined" ? row.icon : (row.isDirectory ? "folder" : "slash"))
 				size: popup.iconSize
 				color: Theme.textMuted
 			}

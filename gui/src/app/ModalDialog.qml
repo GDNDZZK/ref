@@ -19,6 +19,7 @@ FocusScope {
 	property bool entered: false
 	// Set when the dialog is destroyed, so a reply that arrives later does nothing.
 	property bool gone: false
+	property var lifecycle: ({ alive: true })
 
 	signal accepted()
 
@@ -28,8 +29,9 @@ FocusScope {
 
 	// Wraps the callback of a backend request so that it is skipped once the dialog is gone.
 	function replyWhileOpen(handler) {
+		const life = dialog.lifecycle
 		return (...reply) => {
-			if (!gone)
+			if (life.alive)
 				handler(...reply)
 		}
 	}
@@ -52,7 +54,7 @@ FocusScope {
 		forceActiveFocus()
 	}
 
-	Component.onDestruction: gone = true
+	Component.onDestruction: { lifecycle.alive = false; gone = true }
 
 	Keys.onEscapePressed: close()
 	Keys.onReturnPressed: accepted()
