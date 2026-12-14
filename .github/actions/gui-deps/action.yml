@@ -13,6 +13,8 @@ runs:
       if: runner.os == 'Linux'
       shell: bash
       run: |
+        # Remove preinstalled Microsoft apt repo that intermittently returns 403 on GitHub runners.
+        sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
         sudo apt-get update
         # Ninja, ccache, dbus-daemon (the notification test starts its own session bus), and the system
         # libraries Qt's libraries and its xcb and wayland platform plugins load.
