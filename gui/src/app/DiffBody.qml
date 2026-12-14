@@ -25,6 +25,7 @@ ToolBodyBase {
 
 		OutputText {
 			text: body.input
+			language: body.call.inputJson !== "" ? "JSON" : ""
 			textColor: Theme.infoText
 		}
 	}
@@ -69,6 +70,8 @@ ToolBodyBase {
 		id: diffView
 		width: body.contentWidth
 		rows: ToolInfo.diffRows(body.diff)
+		filePath: body.path
+		highlightMode: LineViewDocument.Diff
 		copyText: body.diff
 		previewLines: body.preview ? body.previewLimit : body.fullLimit
 		showAll: !body.preview && body.call.showAll

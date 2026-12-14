@@ -286,7 +286,11 @@ endforeach()
 refgui_add_test(tst_tool_block
 	SOURCES session_test_data.h
 		${PROJECT_SOURCE_DIR}/src/app/clipboard.h
+		${PROJECT_SOURCE_DIR}/src/app/code_highlighter.cpp
+		${PROJECT_SOURCE_DIR}/src/app/code_highlighter.h
 		${PROJECT_SOURCE_DIR}/src/app/smooth_wheel_item.h
+		${PROJECT_SOURCE_DIR}/src/app/line_view_document.cpp
+		${PROJECT_SOURCE_DIR}/src/app/line_view_document.h
 		${PROJECT_SOURCE_DIR}/src/app/link_colorizer.cpp
 		${PROJECT_SOURCE_DIR}/src/app/link_colorizer.h
 		${PROJECT_SOURCE_DIR}/src/app/markdown_document.cpp
@@ -295,7 +299,7 @@ refgui_add_test(tst_tool_block
 		${PROJECT_SOURCE_DIR}/src/app/shimmer_text_item.h
 		${PROJECT_SOURCE_DIR}/src/app/system_fonts.h
 		${PROJECT_SOURCE_DIR}/src/app/tool_info.h
-	LIBS refgui_session refgui_icons refgui_mermaid refgui_math Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2
+	LIBS refgui_session refgui_icons refgui_mermaid refgui_math KF6::SyntaxHighlighting Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2
 )
 qt_add_qml_module(tst_tool_block
 	URI RefGui

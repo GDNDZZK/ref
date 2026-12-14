@@ -32,6 +32,8 @@ ToolBodyBase {
 	LineView {
 		width: body.contentWidth
 		rows: body.group.rows
+		filePath: body.group.path
+		highlightMode: LineViewDocument.Source
 		copyText: body.group.rows.map(row => row.text).join("\n")
 		showAll: body.call.showAll
 		onShowAllRequested: body.showAllRequested()

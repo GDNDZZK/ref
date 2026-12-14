@@ -14,6 +14,7 @@ ToolBodyBase {
 
 		OutputText {
 			text: body.input
+			language: body.call.inputJson !== "" ? "JSON" : ""
 			textColor: Theme.infoText
 		}
 	}

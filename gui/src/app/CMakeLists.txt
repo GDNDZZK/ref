@@ -26,6 +26,8 @@ qt_add_qml_module(ref-gui
 		floating_ball_helper.cpp
 		floating_ball_helper.h
 		smooth_wheel_item.h
+		line_view_document.cpp
+		line_view_document.h
 		link_colorizer.cpp
 		link_colorizer.h
 		markdown_document.cpp

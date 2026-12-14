@@ -22,10 +22,14 @@ refgui_add_test(tst_main_window
 		${PROJECT_SOURCE_DIR}/src/app/circular_reveal_item.cpp
 		${PROJECT_SOURCE_DIR}/src/app/circular_reveal_item.h
 		${PROJECT_SOURCE_DIR}/src/app/clipboard.h
+		${PROJECT_SOURCE_DIR}/src/app/code_highlighter.cpp
+		${PROJECT_SOURCE_DIR}/src/app/code_highlighter.h
 		${PROJECT_SOURCE_DIR}/src/app/composer_model_type.h
 		${PROJECT_SOURCE_DIR}/src/app/floating_ball_helper.cpp
 		${PROJECT_SOURCE_DIR}/src/app/floating_ball_helper.h
 		${PROJECT_SOURCE_DIR}/src/app/smooth_wheel_item.h
+		${PROJECT_SOURCE_DIR}/src/app/line_view_document.cpp
+		${PROJECT_SOURCE_DIR}/src/app/line_view_document.h
 		${PROJECT_SOURCE_DIR}/src/app/link_colorizer.cpp
 		${PROJECT_SOURCE_DIR}/src/app/link_colorizer.h
 		${PROJECT_SOURCE_DIR}/src/app/markdown_document.cpp
@@ -52,7 +56,7 @@ refgui_add_test(tst_main_window
 		${PROJECT_SOURCE_DIR}/src/app/workspace_split.cpp
 		${PROJECT_SOURCE_DIR}/src/app/workspace_update.cpp
 		${PROJECT_SOURCE_DIR}/src/app/workspace.h
-	LIBS refgui_workspace refgui_session refgui_composer refgui_notify refgui_cli refgui_icons refgui_mermaid refgui_math Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2
+	LIBS refgui_workspace refgui_session refgui_composer refgui_notify refgui_cli refgui_icons refgui_mermaid refgui_math KF6::SyntaxHighlighting Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2
 )
 if(WIN32)
 	target_link_libraries(tst_main_window PRIVATE user32)

@@ -1,5 +1,7 @@
 import QtQuick
 import RefGui
+import QtQml.Models
+import org.kde.syntaxhighlighting
 
 // Selectable monospace text of a tool, cut after a number of lines until the user asks for
 // all of it. A copy button appears over the top right corner while the pointer is over it.
@@ -10,6 +12,7 @@ Item {
 	property color textColor: Theme.textMuted
 	property bool showAll: false
 	property bool copyable: true
+	property string language: ""
 
 	signal showAllRequested()
 
@@ -48,5 +51,14 @@ Item {
 		anchors { top: parent.top; right: parent.right }
 		visible: output.copyable && output.text !== ""
 		text: output.text
+	}
+
+	Instantiator {
+		active: output.language !== ""
+		delegate: SyntaxHighlighter {
+			textEdit: body
+			definition: output.language
+			theme: Theme.syntaxTheme
+		}
 	}
 }

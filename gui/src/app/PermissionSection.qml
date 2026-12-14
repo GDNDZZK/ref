@@ -14,8 +14,6 @@ Item {
 	signal answered(bool allow, bool always)
 
 	readonly property int padding: 14
-	readonly property int fieldPadding: 8
-	readonly property int fieldPaddingWide: 10
 	readonly property int rowSpacing: 8
 	readonly property int dividerHeight: 1
 	readonly property int topGap: 2 // extra room under the divider
@@ -57,26 +55,10 @@ Item {
 		bottomPadding: section.padding - section.bottomTrim
 		spacing: section.rowSpacing
 
-		Rectangle {
+		CommandBox {
 			visible: section.command !== ""
 			width: parent.width
-			height: commandText.height + 2 * section.fieldPadding
-			radius: Theme.radiusSmall
-			color: Theme.codeBackground
-
-			Text {
-				textFormat: Text.PlainText
-				id: commandText
-				x: section.fieldPaddingWide
-				y: section.fieldPadding
-				width: parent.width - 2 * section.fieldPaddingWide
-				text: "$ " + section.command
-				color: Theme.text
-				font.family: Theme.monoFamily
-				font.pixelSize: Theme.codeFontSize
-				font.bold: true
-				wrapMode: Text.Wrap
-			}
+			command: section.command
 		}
 
 		Text {
@@ -148,6 +130,8 @@ Item {
 					id: previewDiffView
 					width: parent.width
 					rows: ToolInfo.diffRows(section.previewDiff)
+					filePath: section.path
+					highlightMode: LineViewDocument.Diff
 					previewLines: section.maxPreviewLines
 					expandable: false
 					copyText: section.previewDiff

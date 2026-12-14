@@ -74,6 +74,8 @@ ToolBodyBase {
 			LineView {
 				width: parent.width
 				rows: group.modelData.rows
+				filePath: group.modelData.path
+				highlightMode: LineViewDocument.Source
 				showAll: body.call.showAll
 				onShowAllRequested: body.showAllRequested()
 			}

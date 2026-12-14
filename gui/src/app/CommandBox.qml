@@ -1,5 +1,6 @@
 import QtQuick
 import RefGui
+import org.kde.syntaxhighlighting
 
 // A shell command as typed: "$ command" in bold monospace on the code background.
 Rectangle {
@@ -12,22 +13,50 @@ Rectangle {
 	readonly property int horizontalPadding: 10
 	readonly property int copyReserve: 28 // keeps the text clear of the copy button
 
-	height: text.height + 2 * verticalPadding
+	implicitHeight: commandEdit.height + 2 * verticalPadding
+	height: implicitHeight
 	radius: Theme.radiusSmall
 	color: Theme.codeBackground
 
 	Text {
+		id: prompt
 		textFormat: Text.PlainText
-		id: text
 		x: box.horizontalPadding
 		y: box.verticalPadding
-		width: parent.width - box.horizontalPadding - (box.copyable ? box.copyReserve : box.horizontalPadding)
-		text: "$ " + box.command
-		color: Theme.text
+		text: "$ "
+		color: Theme.textMuted
 		font.family: Theme.monoFamily
 		font.pixelSize: Theme.codeFontSize
 		font.bold: true
-		wrapMode: Text.Wrap
+	}
+
+	TextEdit {
+		id: commandEdit
+		objectName: "commandText"
+		x: prompt.x + prompt.width
+		y: box.verticalPadding
+		width: Math.max(0, box.width - commandEdit.x - (box.copyable ? box.copyReserve : box.horizontalPadding))
+		textFormat: TextEdit.PlainText
+		readOnly: true
+		selectByMouse: true
+		wrapMode: TextEdit.Wrap
+		leftPadding: 0
+		rightPadding: 0
+		topPadding: 0
+		bottomPadding: 0
+		text: box.command
+		color: Theme.text
+		selectionColor: Theme.selection
+		selectedTextColor: Theme.text
+		font.family: Theme.monoFamily
+		font.pixelSize: Theme.codeFontSize
+		font.bold: true
+	}
+
+	SyntaxHighlighter {
+		textEdit: commandEdit
+		definition: "Bash"
+		theme: Theme.syntaxTheme
 	}
 
 	HoverCopyButton {

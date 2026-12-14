@@ -1,5 +1,6 @@
 #include "app/clipboard.h"
 #include "app/smooth_wheel_item.h"
+#include "app/line_view_document.h"
 #include "app/link_colorizer.h"
 #include "app/system_fonts.h"
 #include "app/tool_info.h"
@@ -9,8 +10,12 @@
 #include "session/conversation_model.h"
 #include "session_test_data.h"
 
+#include <QClipboard>
 #include <QColor>
 #include <QCoreApplication>
+#include <QFont>
+#include <QFontMetricsF>
+#include <QGuiApplication>
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QPointer>
@@ -19,8 +24,18 @@
 #include <QQmlEngine>
 #include <QQuickItem>
 #include <QQuickStyle>
+#include <QQuickTextDocument>
 #include <QQuickWindow>
+#include <QRectF>
 #include <QSignalSpy>
+#include <QTextBlock>
+#include <QTextBlockFormat>
+#include <QTextCharFormat>
+#include <QTextDocument>
+#include <QTextFragment>
+#include <QTextLayout>
+#include <QVariantList>
+#include <QVariantMap>
 #include <QWheelEvent>
 #include <QtTest>
 #include <algorithm>
@@ -51,6 +66,64 @@ QQuickItem* findLoader(QQuickItem* parent)
 		}
 	}
 	return nullptr;
+}
+
+QQuickItem* findChildByName(QQuickItem* root, const QString& name)
+{
+	if(!root)
+		return nullptr;
+	if(root->objectName() == name)
+		return root;
+	for(QQuickItem* child : root->childItems())
+	{
+		if(QQuickItem* found = findChildByName(child, name))
+			return found;
+	}
+	return nullptr;
+}
+
+QQuickItem* findChildTextEdit(QQuickItem* root)
+{
+	if(!root)
+		return nullptr;
+	if(QByteArray(root->metaObject()->className()).startsWith("QQuickTextEdit"))
+		return root;
+	for(QQuickItem* child : root->childItems())
+	{
+		if(QQuickItem* found = findChildTextEdit(child))
+			return found;
+	}
+	return nullptr;
+}
+
+QTextDocument* textDocumentOf(QQuickItem* textEdit)
+{
+	if(!textEdit)
+		return nullptr;
+	const auto* wrapper = textEdit->property("textDocument").value<QQuickTextDocument*>();
+	return wrapper ? wrapper->textDocument() : nullptr;
+}
+
+bool hasNonEmptyLayoutFormats(const QTextDocument* doc)
+{
+	if(!doc)
+		return false;
+	for(QTextBlock block = doc->begin(); block.isValid(); block = block.next())
+	{
+		if(block.layout() && !block.layout()->formats().isEmpty())
+			return true;
+	}
+	return false;
+}
+
+QVariantMap makeRow(const QString& number, const QString& sign, const QString& text, const QString& kind)
+{
+	return {
+		{u"number"_s, number},
+		{u"sign"_s, sign},
+		{u"text"_s, text},
+		{u"kind"_s, kind},
+	};
 }
 } // namespace
 
@@ -162,6 +235,14 @@ private slots:
 	void genericBodyShowsLiveOutputWhileRunning();
 	void mathCardStreamsProgressively();
 	void mermaidCardStreamsProgressively();
+	void lineViewRowsAlign();
+	void lineViewCopiesCodeOnly();
+	void lineViewHeaderMargin();
+	void lineViewDiffSyntax();
+	void commandBoxHighlightsBash();
+	void outputTextJson();
+	void permissionCommandUsesCommandBox();
+	void lineViewSanitizesLineSeparators();
 };
 
 void TestToolBlock::initTestCase()
@@ -2372,6 +2453,478 @@ void TestToolBlock::mermaidCardStreamsProgressively()
 	QTRY_VERIFY_WITH_TIMEOUT(errorBanner->isVisible() && !card->property("mermaidError").toString().isEmpty(), AsyncWaitTimeoutMs);
 	QVERIFY(!card->property("showMermaidDiagram").toBool());
 	QVERIFY(card->property("lastValidDiagramUrl").toString().isEmpty());
+}
+
+void TestToolBlock::lineViewRowsAlign()
+{
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+
+	constexpr int RowCount = 200;
+	constexpr int RowHeight = 18;
+	constexpr qreal BaselineTolerance = 0.5 + 1.0 / 64.0;
+	QVariantList rows;
+	rows.reserve(RowCount);
+	for(int i = 0; i < RowCount; ++i)
+	{
+		rows.append(makeRow(QString::number(i + 1), {}, u"const line_%1 = %1;"_s.arg(i), u"line"_s));
+	}
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/LineView.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.createWithInitialProperties({{u"rows"_s, rows}}));
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* lineView = qobject_cast<QQuickItem*>(created.get());
+	QVERIFY(lineView);
+
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	lineView->setParentItem(window.contentItem());
+	lineView->setWidth(600.0);
+	window.show();
+	QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+	QQuickItem* codeText = findChildByName(lineView, u"lineViewCode"_s);
+	QVERIFY(codeText);
+	QTextDocument* doc = textDocumentOf(codeText);
+	QVERIFY(doc);
+	QTRY_VERIFY(doc->blockCount() == RowCount
+	            && doc->findBlockByNumber(RowCount - 1).layout() != nullptr
+	            && doc->findBlockByNumber(RowCount - 1).layout()->lineCount() > 0);
+
+	QRectF rect0;
+	QVERIFY(QMetaObject::invokeMethod(codeText, "positionToRectangle", Q_RETURN_ARG(QRectF, rect0), Q_ARG(int, doc->findBlockByNumber(0).position())));
+	const QFontMetricsF fm(codeText->property("font").value<QFont>());
+
+	for(const int rowIdx : {0, 1, RowCount - 1})
+	{
+		const QTextBlock block = doc->findBlockByNumber(rowIdx);
+		QVERIFY(block.isValid());
+		QVERIFY(block.layout() != nullptr && block.layout()->lineCount() > 0);
+		QRectF rect;
+		QVERIFY(QMetaObject::invokeMethod(codeText, "positionToRectangle", Q_RETURN_ARG(QRectF, rect), Q_ARG(int, block.position())));
+		const qreal deltaY = rect.y() - rect0.y();
+		QVERIFY2(std::abs(deltaY - static_cast<qreal>(rowIdx * RowHeight)) <= 0.01,
+		         qPrintable(u"row %1 deltaY=%2"_s.arg(rowIdx).arg(deltaY)));
+		const qreal actualBaseline = codeText->y() + rect.y() + block.layout()->lineAt(0).ascent();
+		const qreal expectedBaseline = static_cast<qreal>(rowIdx * RowHeight)
+		                               + (static_cast<qreal>(RowHeight) - (fm.ascent() + fm.descent())) / 2.0 + fm.ascent();
+		const qreal baselineDiff = std::abs(actualBaseline - expectedBaseline);
+		QVERIFY2(baselineDiff <= BaselineTolerance,
+		         qPrintable(u"row %1 actualBaseline=%2 expectedBaseline=%3"_s.arg(rowIdx).arg(actualBaseline).arg(expectedBaseline)));
+	}
+}
+
+void TestToolBlock::lineViewCopiesCodeOnly()
+{
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+
+	const QVariantList rows{
+		makeRow(u"10"_s, u"+"_s, u"int alpha = 1;"_s, u"added"_s),
+		makeRow(u"11"_s, u"-"_s, u"int beta = 2;"_s, u"removed"_s),
+		makeRow(u"12"_s, {}, u"return alpha;"_s, u"context"_s),
+	};
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/LineView.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.createWithInitialProperties({{u"rows"_s, rows}}));
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* lineView = qobject_cast<QQuickItem*>(created.get());
+	QVERIFY(lineView);
+
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	lineView->setParentItem(window.contentItem());
+	lineView->setWidth(600.0);
+	window.show();
+	QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+	QQuickItem* codeText = findChildByName(lineView, u"lineViewCode"_s);
+	QVERIFY(codeText);
+	QTextDocument* doc = textDocumentOf(codeText);
+	QVERIFY(doc);
+	QTRY_COMPARE(doc->blockCount(), 3);
+
+	QVERIFY(QMetaObject::invokeMethod(codeText, "selectAll"));
+	QString selected = codeText->property("selectedText").toString();
+	selected.replace(QChar(0x2029), u'\n');
+	const QString expected = u"int alpha = 1;\nint beta = 2;\nreturn alpha;"_s;
+	QCOMPARE(selected, expected);
+
+	QGuiApplication::clipboard()->setText(u"sentinel"_s);
+	QVERIFY(QMetaObject::invokeMethod(codeText, "copy"));
+	QCOMPARE(QGuiApplication::clipboard()->text(), expected);
+}
+
+void TestToolBlock::lineViewHeaderMargin()
+{
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+
+	const QVariantList rows{
+		makeRow({}, {}, u"--- a/sample.cpp"_s, u"file"_s),
+		makeRow({}, {}, u"+++ b/sample.cpp"_s, u"file"_s),
+		makeRow({}, {}, u"@@ -1,2 +1,2 @@"_s, u"hunk"_s),
+		makeRow({}, {}, u"int a = 1;"_s, u"context"_s),
+		makeRow({}, u"-"_s, u"int b = 2;"_s, u"removed"_s),
+		makeRow({}, u"+"_s, u"int b = 3;"_s, u"added"_s),
+	};
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/LineView.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.createWithInitialProperties({
+		{u"rows"_s, rows},
+		{u"filePath"_s, u"sample.cpp"_s},
+		{u"highlightMode"_s, static_cast<int>(LineViewDocument::Mode::Diff)},
+	}));
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* lineView = qobject_cast<QQuickItem*>(created.get());
+	QVERIFY(lineView);
+
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	lineView->setParentItem(window.contentItem());
+	lineView->setWidth(600.0);
+	window.show();
+	QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+	QQuickItem* codeText = findChildByName(lineView, u"lineViewCode"_s);
+	QVERIFY(codeText);
+	QTextDocument* doc = textDocumentOf(codeText);
+	QVERIFY(doc);
+	QTRY_COMPARE(doc->blockCount(), 6);
+
+	const qreal signWidth = lineView->property("signWidth").toReal();
+	QVERIFY(signWidth > 0.0);
+	QCOMPARE(doc->findBlockByNumber(0).blockFormat().leftMargin(), 0.0);
+	QCOMPARE(doc->findBlockByNumber(1).blockFormat().leftMargin(), 0.0);
+	QCOMPARE(doc->findBlockByNumber(2).blockFormat().leftMargin(), 0.0);
+	QCOMPARE(doc->findBlockByNumber(3).blockFormat().leftMargin(), signWidth);
+	QCOMPARE(doc->findBlockByNumber(4).blockFormat().leftMargin(), signWidth);
+	QCOMPARE(doc->findBlockByNumber(5).blockFormat().leftMargin(), signWidth);
+}
+
+void TestToolBlock::lineViewDiffSyntax()
+{
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	window.show();
+	QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/LineView.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	{
+		const QVariantList diffRows{
+			makeRow({}, {}, u"@@ -1,1 +1,1 @@"_s, u"hunk"_s),
+			makeRow({}, u"+"_s, u"int answer = 42; // comment"_s, u"added"_s),
+		};
+		std::unique_ptr<QObject> created(component.createWithInitialProperties({
+			{u"rows"_s, diffRows},
+			{u"filePath"_s, u"sample.cpp"_s},
+			{u"highlightMode"_s, static_cast<int>(LineViewDocument::Mode::Diff)},
+		}));
+		QVERIFY2(created, qPrintable(component.errorString()));
+		auto* lineView = qobject_cast<QQuickItem*>(created.get());
+		QVERIFY(lineView);
+		lineView->setParentItem(window.contentItem());
+		lineView->setWidth(600.0);
+
+		QQuickItem* codeText = findChildByName(lineView, u"lineViewCode"_s);
+		QVERIFY(codeText);
+		QTextDocument* doc = textDocumentOf(codeText);
+		QVERIFY(doc);
+		QTRY_COMPARE(doc->blockCount(), 2);
+
+		const QVariantMap styles = lineView->property("styles").toMap();
+		const QColor addedBase = styles.value(u"added"_s).toMap().value(u"color"_s).value<QColor>();
+		const QColor hunkBase = styles.value(u"hunk"_s).toMap().value(u"color"_s).value<QColor>();
+		QVERIFY(addedBase.isValid());
+		QVERIFY(hunkBase.isValid());
+
+		bool hasSyntaxColorOnAdded = false;
+		const QTextBlock addedBlock = doc->findBlockByNumber(1);
+		for(QTextBlock::iterator it = addedBlock.begin(); !it.atEnd(); ++it)
+		{
+			const QColor fg = it.fragment().charFormat().foreground().color();
+			if(fg.isValid() && fg != addedBase)
+			{
+				hasSyntaxColorOnAdded = true;
+				break;
+			}
+		}
+		QVERIFY(hasSyntaxColorOnAdded);
+
+		const QTextBlock hunkBlock = doc->findBlockByNumber(0);
+		for(QTextBlock::iterator it = hunkBlock.begin(); !it.atEnd(); ++it)
+		{
+			QCOMPARE(it.fragment().charFormat().foreground().color(), hunkBase);
+		}
+	}
+
+	{
+		const QVariantList grepRows{
+			makeRow(u"1"_s, {}, u"int ctx = 42; // context"_s, u"context"_s),
+			makeRow(u"2"_s, {}, u"int hit = 99; // match"_s, u"match"_s),
+			makeRow({}, {}, u"\u22ef"_s, u"gap"_s),
+			makeRow(u"5"_s, {}, u"int plain = 7;"_s, u"line"_s),
+		};
+		std::unique_ptr<QObject> created(component.createWithInitialProperties({
+			{u"rows"_s, grepRows},
+			{u"filePath"_s, u"sample.cpp"_s},
+			{u"highlightMode"_s, static_cast<int>(LineViewDocument::Mode::Source)},
+		}));
+		QVERIFY2(created, qPrintable(component.errorString()));
+		auto* lineView = qobject_cast<QQuickItem*>(created.get());
+		QVERIFY(lineView);
+		lineView->setParentItem(window.contentItem());
+		lineView->setWidth(600.0);
+
+		QQuickItem* codeText = findChildByName(lineView, u"lineViewCode"_s);
+		QVERIFY(codeText);
+		QTextDocument* doc = textDocumentOf(codeText);
+		QVERIFY(doc);
+		QTRY_COMPARE(doc->blockCount(), 4);
+
+		const QVariantMap styles = lineView->property("styles").toMap();
+		const QColor mutedColor = styles.value(u"context"_s).toMap().value(u"color"_s).value<QColor>();
+		const QColor baseTextColor = styles.value(u"line"_s).toMap().value(u"color"_s).value<QColor>();
+		QVERIFY(mutedColor.isValid());
+		QVERIFY(baseTextColor.isValid());
+
+		const QTextBlock contextBlock = doc->findBlockByNumber(0);
+		for(QTextBlock::iterator it = contextBlock.begin(); !it.atEnd(); ++it)
+		{
+			QCOMPARE(it.fragment().charFormat().foreground().color(), mutedColor);
+		}
+
+		bool hasSyntaxColorOnMatch = false;
+		const QTextBlock matchBlock = doc->findBlockByNumber(1);
+		for(QTextBlock::iterator it = matchBlock.begin(); !it.atEnd(); ++it)
+		{
+			const QColor fg = it.fragment().charFormat().foreground().color();
+			if(fg.isValid() && fg != baseTextColor)
+			{
+				hasSyntaxColorOnMatch = true;
+				break;
+			}
+		}
+		QVERIFY(hasSyntaxColorOnMatch);
+
+		const QTextBlock gapBlock = doc->findBlockByNumber(2);
+		QCOMPARE(gapBlock.text(), u"\u22ef"_s);
+		for(QTextBlock::iterator it = gapBlock.begin(); !it.atEnd(); ++it)
+		{
+			QCOMPARE(it.fragment().charFormat().foreground().color(), mutedColor);
+		}
+	}
+}
+
+void TestToolBlock::commandBoxHighlightsBash()
+{
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/CommandBox.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.createWithInitialProperties({
+		{u"command"_s, u"echo \"hello\" && git status # comment"_s},
+		{u"copyable"_s, true},
+	}));
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* commandBox = qobject_cast<QQuickItem*>(created.get());
+	QVERIFY(commandBox);
+
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	commandBox->setParentItem(window.contentItem());
+	commandBox->setWidth(500.0);
+	window.show();
+	QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+	QQuickItem* commandEdit = findChildByName(commandBox, u"commandText"_s);
+	QVERIFY(commandEdit);
+	QCOMPARE(commandEdit->property("textFormat").toInt(), 0); // TextEdit.PlainText
+	QVERIFY(commandEdit->property("readOnly").toBool());
+	QVERIFY(commandEdit->property("selectByMouse").toBool());
+	QTextDocument* doc = textDocumentOf(commandEdit);
+	QVERIFY(doc);
+	QTRY_VERIFY(hasNonEmptyLayoutFormats(doc));
+}
+
+void TestToolBlock::outputTextJson()
+{
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	window.show();
+	QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/OutputText.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	{
+		std::unique_ptr<QObject> created(component.createWithInitialProperties({
+			{u"text"_s, u"{\n  \"key\": \"value\",\n  \"count\": 42\n}"_s},
+			{u"language"_s, u"JSON"_s},
+		}));
+		QVERIFY2(created, qPrintable(component.errorString()));
+		auto* output = qobject_cast<QQuickItem*>(created.get());
+		QVERIFY(output);
+		output->setParentItem(window.contentItem());
+		output->setWidth(500.0);
+
+		QQuickItem* body = findChildTextEdit(output);
+		QVERIFY(body);
+		QTextDocument* doc = textDocumentOf(body);
+		QVERIFY(doc);
+		const QColor textColor = body->property("color").value<QColor>();
+		QVERIFY(textColor.isValid());
+		QTRY_VERIFY(hasNonEmptyLayoutFormats(doc));
+
+		output->setProperty("language", u""_s);
+		QTRY_VERIFY(!hasNonEmptyLayoutFormats(doc));
+		QCOMPARE(body->property("color").value<QColor>(), textColor);
+	}
+
+	{
+		std::unique_ptr<QObject> created(component.createWithInitialProperties({
+			{u"text"_s, u"{\"plain\": true}"_s},
+			{u"language"_s, u""_s},
+		}));
+		QVERIFY2(created, qPrintable(component.errorString()));
+		auto* output = qobject_cast<QQuickItem*>(created.get());
+		QVERIFY(output);
+		output->setParentItem(window.contentItem());
+		output->setWidth(500.0);
+
+		QQuickItem* body = findChildTextEdit(output);
+		QVERIFY(body);
+		QCOMPARE(body->property("textFormat").toInt(), 0); // TextEdit.PlainText
+		QTextDocument* doc = textDocumentOf(body);
+		QVERIFY(doc);
+		QTest::qWait(50);
+		QVERIFY(!hasNonEmptyLayoutFormats(doc));
+	}
+}
+
+void TestToolBlock::permissionCommandUsesCommandBox()
+{
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/PermissionSection.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.createWithInitialProperties({
+		{u"input"_s, QVariantMap{{u"command"_s, u"git status --short"_s}, {u"path"_s, u"src/main.cpp"_s}}},
+		{u"open"_s, true},
+		{u"othersWaiting"_s, 0},
+		{u"preview"_s, QVariantMap{{u"diff"_s, u"+int x = 1;\n-int x = 0;"_s}, {u"added"_s, 1}, {u"removed"_s, 1}}},
+	}));
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* section = qobject_cast<QQuickItem*>(created.get());
+	QVERIFY(section);
+
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	section->setParentItem(window.contentItem());
+	section->setWidth(600.0);
+	window.show();
+	QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+	QQuickItem* commandEdit = nullptr;
+	QTRY_VERIFY((commandEdit = findChildByName(section, u"commandText"_s)) != nullptr);
+	QVERIFY(commandEdit->isVisible());
+	QCOMPARE(commandEdit->property("text").toString(), u"git status --short"_s);
+	QQuickItem* lineViewCode = findChildByName(section, u"lineViewCode"_s);
+	QVERIFY(lineViewCode);
+	QQuickItem* previewDiffView = nullptr;
+	const std::function<void(QQuickItem*)> findLineView = [&](QQuickItem* item) {
+		if(!item || previewDiffView)
+			return;
+		if(item->property("highlightMode").isValid())
+		{
+			previewDiffView = item;
+			return;
+		}
+		for(QQuickItem* child : item->childItems())
+			findLineView(child);
+	};
+	findLineView(section);
+	QVERIFY(previewDiffView);
+	QCOMPARE(previewDiffView->property("filePath").toString(), u"src/main.cpp"_s);
+	QCOMPARE(previewDiffView->property("highlightMode").toInt(), static_cast<int>(LineViewDocument::Mode::Diff));
+	QTextDocument* diffDoc = textDocumentOf(lineViewCode);
+	QVERIFY(diffDoc);
+	QTRY_COMPARE(diffDoc->blockCount(), 2);
+	const QColor addedBase = previewDiffView->property("styles").toMap().value(u"added"_s).toMap().value(u"color"_s).value<QColor>();
+	bool hasSyntaxColor = false;
+	const QTextBlock addedBlock = diffDoc->findBlockByNumber(0);
+	for(QTextBlock::iterator it = addedBlock.begin(); !it.atEnd(); ++it)
+	{
+		const QColor fg = it.fragment().charFormat().foreground().color();
+		if(fg.isValid() && fg != addedBase)
+		{
+			hasSyntaxColor = true;
+			break;
+		}
+	}
+	QVERIFY(hasSyntaxColor);
+}
+
+void TestToolBlock::lineViewSanitizesLineSeparators()
+{
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+
+	const QVariantList rows{
+		makeRow(u"1"_s, {}, u"a\r"_s, u"line"_s),
+		makeRow(u"2"_s, {}, u"b\u2028c\u2029d"_s, u"line"_s),
+		makeRow(u"3"_s, {}, u"int x;\uFDD0\uFDD1"_s, u"line"_s),
+	};
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/LineView.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.createWithInitialProperties({
+		{u"rows"_s, rows},
+		{u"filePath"_s, u"sample.cpp"_s},
+		{u"highlightMode"_s, static_cast<int>(LineViewDocument::Mode::Source)},
+	}));
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* lineView = qobject_cast<QQuickItem*>(created.get());
+	QVERIFY(lineView);
+
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	lineView->setParentItem(window.contentItem());
+	lineView->setWidth(600.0);
+	window.show();
+	QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+	QQuickItem* codeText = findChildByName(lineView, u"lineViewCode"_s);
+	QVERIFY(codeText);
+	QTextDocument* doc = textDocumentOf(codeText);
+	QVERIFY(doc);
+	QTRY_VERIFY(doc->blockCount() == rows.size()
+	            && doc->findBlockByNumber(static_cast<int>(rows.size()) - 1).layout() != nullptr
+	            && doc->findBlockByNumber(static_cast<int>(rows.size()) - 1).layout()->lineCount() > 0);
+
+	QCOMPARE(doc->blockCount(), static_cast<int>(rows.size()));
+	for(int i = 0; i < static_cast<int>(rows.size()); ++i)
+	{
+		const QTextBlock block = doc->findBlockByNumber(i);
+		QVERIFY(block.isValid());
+		QVERIFY(block.layout() != nullptr);
+		QCOMPARE(block.layout()->lineCount(), 1);
+	}
+	QCOMPARE(doc->findBlockByNumber(0).text(), u"a"_s);
+	QVERIFY(!doc->findBlockByNumber(0).text().contains(QChar::ReplacementCharacter));
+	QCOMPARE(doc->findBlockByNumber(1).text(), u"b\uFFFDc\uFFFDd"_s);
+	QCOMPARE(doc->findBlockByNumber(2).text(), u"int x;\uFFFD\uFFFD"_s);
 }
 
 QTEST_MAIN(TestToolBlock)

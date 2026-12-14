@@ -17,6 +17,8 @@ Item {
 	property bool showAll: false
 	property string copyText: ""
 	property bool expandable: true
+	property string filePath: ""
+	property int highlightMode: LineViewDocument.Plain
 
 	signal showAllRequested()
 
@@ -47,6 +49,13 @@ Item {
 	readonly property real gutterWidth: numberChars > 0 ? numberChars * metrics.charWidth + gutterGap : 0
 	readonly property real textX: sidePadding + gutterWidth + (hasSigns ? signWidth : 0)
 	readonly property real fullWidth: textX + textChars * metrics.charWidth + sidePadding
+	// qtextdocumentlayout.cpp:3426 places FixedHeight baseline at 0.8 * H - max(leading, 0).
+	readonly property real fixedHeightBaselineFactor: 0.8
+	readonly property real baselineShift: Math.round(
+		(rowHeight - (metrics.ascent + metrics.descent)) / 2
+		+ metrics.ascent
+		- (fixedHeightBaselineFactor * rowHeight - Math.max(metrics.leading, 0))
+	)
 
 	width: parent.width
 	height: scroller.height + (hiddenRows > 0 ? (expandable ? more.height : cappedNote.height) : 0)
@@ -89,7 +98,6 @@ Item {
 
 					required property var modelData
 					readonly property var style: view.styles[modelData.kind]
-					readonly property bool isHeader: modelData.kind === "file" || modelData.kind === "hunk"
 
 					width: scroller.contentWidth
 					height: view.rowHeight
@@ -118,18 +126,41 @@ Item {
 						font.family: Theme.monoFamily
 						font.pixelSize: Theme.smallFontSize
 					}
-					Text {
-						textFormat: Text.PlainText
-						x: row.isHeader ? view.sidePadding + view.gutterWidth : view.textX // headers start where the sign column does
-						anchors.verticalCenter: parent.verticalCenter
-						text: row.modelData.text
-						color: row.style.color
-						font.family: Theme.monoFamily
-						font.pixelSize: Theme.smallFontSize
-						font.bold: row.style.bold ?? false
-					}
 				}
 			}
+		}
+
+		TextEdit {
+			id: codeText
+			objectName: "lineViewCode"
+			x: view.sidePadding + view.gutterWidth
+			y: view.baselineShift
+			width: Math.max(0, scroller.contentWidth - x)
+			height: view.shownRows.length * view.rowHeight
+			textFormat: TextEdit.PlainText
+			wrapMode: TextEdit.NoWrap
+			readOnly: true
+			selectByMouse: true
+			leftPadding: 0
+			rightPadding: 0
+			topPadding: 0
+			bottomPadding: 0
+			color: Theme.text
+			selectionColor: Theme.selection
+			selectedTextColor: Theme.text
+			font.family: Theme.monoFamily
+			font.pixelSize: Theme.smallFontSize
+		}
+
+		LineViewDocument {
+			document: codeText.textDocument
+			rows: view.shownRows
+			filePath: view.filePath
+			mode: view.highlightMode
+			dark: Theme.dark
+			styles: view.styles
+			rowHeight: view.rowHeight
+			signIndent: view.hasSigns ? view.signWidth : 0
 		}
 	}
 
