@@ -220,7 +220,7 @@ export const useUpdateStore = defineStore('update', () => {
       if (serial !== releasesSerial) return
 
       clearReleaseDetail()
-      releases.value = result.releases
+      releases.value = [...result.releases]
       includePrerelease.value = result.include_prerelease
       releasesIncludePrerelease.value = result.include_prerelease
       releasesLoaded.value = true

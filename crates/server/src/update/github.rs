@@ -1166,6 +1166,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_releases_filters_paginates_and_fetches_on_demand() {
+        let index_hits = Arc::new(AtomicUsize::new(0));
         let release_hits = Arc::new(AtomicUsize::new(0));
         let index_hits_c = index_hits.clone();
         let release_hits_c = release_hits.clone();
@@ -1578,6 +1579,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_release_summary_uses_o1_fetch_and_errors_when_missing() {
+        let index_hits = Arc::new(AtomicUsize::new(0));
         let release_hits = Arc::new(AtomicUsize::new(0));
         let index_hits_c = index_hits.clone();
         let release_hits_c = release_hits.clone();

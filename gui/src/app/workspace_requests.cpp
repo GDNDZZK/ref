@@ -201,6 +201,7 @@ void Workspace::reloadConfig(const QJSValue& cb)
 			target->report(callback, false, result.error().message);
 			co_return;
 		}
+		target->resetReleasesState();
 		target->toast(refgui::workspace::ToastLevel::Info, tr("Configuration reloaded"));
 		target->toastWarnings(result->warnings);
 		if(callback)

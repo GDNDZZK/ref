@@ -8638,6 +8638,8 @@ void TestMainWindow::updateDialogCatalogSearchOnDemandNotesPrereleaseAndPills()
 	f.workspace->closeDialog();
 	QTRY_COMPARE(findByName(window->contentItem(), u"updateDialog"_s), nullptr);
 	f.stub.setDefaultReleasesIncludePrerelease(true);
+	f.workspace->reloadConfig();
+	QTRY_VERIFY(f.workspace->releases().isEmpty());
 	f.workspace->openDialog(u"update"_s);
 	waitUpdateDialog(updateDialog);
 	if(QTest::currentTestFailed())
