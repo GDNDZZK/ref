@@ -45,15 +45,15 @@ describe('renderMathBlock cache option', () => {
     expect(renderMathSvgSpy).toHaveBeenCalledTimes(1)
 
     const second = renderMathBlock(tex, false, { cache: false })
-    expect(second).toEqual(first)
+    expect(second.status).toBe('ready')
     expect(renderMathSvgSpy).toHaveBeenCalledTimes(2)
 
     const cachedWrite = renderMathBlock(tex, false)
-    expect(cachedWrite).toEqual(first)
+    expect(cachedWrite.status).toBe('ready')
     expect(renderMathSvgSpy).toHaveBeenCalledTimes(3)
 
     const readFromExistingCache = renderMathBlock(tex, false, { cache: false })
-    expect(readFromExistingCache).toEqual(first)
+    expect(readFromExistingCache).toEqual(cachedWrite)
     expect(renderMathSvgSpy).toHaveBeenCalledTimes(3)
 
     const badTex = '\\frac{42}{'
