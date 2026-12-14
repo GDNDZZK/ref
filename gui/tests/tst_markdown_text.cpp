@@ -622,42 +622,42 @@ void TestMarkdownText::cjkFriendlyIvsAmbiguousAndPseudoEmoji()
 {
 	QTextDocument doc;
 	{
-		const QString raw = u"**葛\\U000E0101**(b)c"_s;
+		const QString raw = u"**葛\U000E0101**(b)c"_s;
 		renderMarkdownDocument(doc, raw);
-		QCOMPARE(doc.toPlainText(), u"葛\\U000E0101(b)c"_s);
-		QVERIFY(isBoldAt(doc, u"葛\\U000E0101"_s));
+		QCOMPARE(doc.toPlainText(), u"葛\U000E0101(b)c"_s);
+		QVERIFY(isBoldAt(doc, u"葛\U000E0101"_s));
 		QVERIFY(isPlainAt(doc, u"(b)c"_s));
 	}
 	{
-		const QString raw = u"**a”\\uFE01**(b)"_s;
+		const QString raw = u"**a”\uFE01**(b)"_s;
 		renderMarkdownDocument(doc, raw);
-		QCOMPARE(doc.toPlainText(), u"a”\\uFE01(b)"_s);
-		QVERIFY(isBoldAt(doc, u"a”\\uFE01"_s));
+		QCOMPARE(doc.toPlainText(), u"a”\uFE01(b)"_s);
+		QVERIFY(isBoldAt(doc, u"a”\uFE01"_s));
 		QVERIFY(isPlainAt(doc, u"(b)"_s));
 	}
 	{
-		const QString raw = u"“\\uFE01**(a)**"_s;
+		const QString raw = u"“\uFE01**(a)**"_s;
 		renderMarkdownDocument(doc, raw);
-		QCOMPARE(doc.toPlainText(), u"“\\uFE01(a)"_s);
-		QVERIFY(isPlainAt(doc, u"“\\uFE01"_s));
+		QCOMPARE(doc.toPlainText(), u"“\uFE01(a)"_s);
+		QVERIFY(isPlainAt(doc, u"“\uFE01"_s));
 		QVERIFY(isBoldAt(doc, u"(a)"_s));
 	}
 	{
-		const QString raw = u"a**“\\uFE01b”**c"_s;
+		const QString raw = u"a**“\uFE01b”**c"_s;
 		QCOMPARE(prepareMarkdown(raw, true, true).text, raw);
 		renderMarkdownDocument(doc, raw);
 		QCOMPARE(doc.toPlainText(), raw);
 		QVERIFY(isPlainAt(doc, raw));
 	}
 	{
-		const QString raw = u"“\\uFE00**(a)**"_s;
+		const QString raw = u"“\uFE00**(a)**"_s;
 		QCOMPARE(prepareMarkdown(raw, true, true).text, raw);
 		renderMarkdownDocument(doc, raw);
 		QCOMPARE(doc.toPlainText(), raw);
 		QVERIFY(isPlainAt(doc, raw));
 	}
 	{
-		const QString raw = u"x \\uFE01**(a)**"_s;
+		const QString raw = u"x \uFE01**(a)**"_s;
 		QCOMPARE(prepareMarkdown(raw, true, true).text, raw);
 		renderMarkdownDocument(doc, raw);
 		QCOMPARE(doc.toPlainText(), raw);
