@@ -93,7 +93,7 @@ export function languageFromName(name: string): LanguageId | undefined {
 
 // The language of a file, from its extension.
 export function languageFromPath(path: string): LanguageId | undefined {
-  const base = path.slice(path.lastIndexOf('/') + 1).toLowerCase()
+  const base = (path.split(/[\\/]/).pop() ?? '').toLowerCase()
   if (base === 'dockerfile' || base === 'makefile' || base === 'cmakelists.txt') {
     return languageFromName(base === 'cmakelists.txt' ? 'cmake' : base)
   }

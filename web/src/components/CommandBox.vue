@@ -1,13 +1,18 @@
 <script setup lang="ts">
 // A shell command as `$ cmd` on a code background, wrapped.
+import { useHighlight } from '../highlight/useHighlight.ts'
 import CopyArea from './CopyArea.vue'
 
-defineProps<{ command: string }>()
+const props = defineProps<{ command: string }>()
+
+const tokens = useHighlight(() => ({ text: props.command, language: 'bash', streaming: false }))
 </script>
 
 <template>
   <CopyArea :text="command">
-    <pre class="command"><span class="prompt">$ </span>{{ command }}</pre>
+    <pre
+      class="command"
+    ><span class="prompt">$ </span><span v-for="(token, tokenIndex) in tokens" :key="tokenIndex" class="token" :style="token.style">{{ token.content }}</span></pre>
   </CopyArea>
 </template>
 

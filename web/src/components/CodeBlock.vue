@@ -57,18 +57,4 @@ const { copied, copy } = useCopyFeedback(
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-
-.token {
-  color: var(--shiki-light);
-  font-weight: var(--shiki-light-font-weight);
-  font-style: var(--shiki-light-font-style);
-  text-decoration: var(--shiki-light-text-decoration);
-}
-
-:root[data-theme='dark'] .token {
-  color: var(--shiki-dark);
-  font-weight: var(--shiki-dark-font-weight);
-  font-style: var(--shiki-dark-font-style);
-  text-decoration: var(--shiki-dark-text-decoration);
-}
 </style>

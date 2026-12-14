@@ -18,7 +18,7 @@ export interface Highlighted {
 }
 
 const THEMES = { light: 'breeze-light', dark: 'breeze-dark' }
-const MAX_CHARS = 200_000 // beyond this, plain text: tokenizing it would stall the page
+export const MAX_CHARS = 200_000 // beyond this, plain text: tokenizing it would stall the page
 
 let highlighter: Promise<HighlighterCore> | undefined
 const loaded = new Set<LanguageId>()
@@ -41,9 +41,7 @@ function core(): Promise<HighlighterCore> {
   return highlighter
 }
 
-// Tokens for `code` in the language named by a fence's info string, or undefined when there is no
-// highlighting for it. Loads the grammar on first use.
-export async function highlight(code: string, languageName: string): Promise<Highlighted | undefined> {
+async function tokenizeLines(code: string, languageName: string): Promise<HighlightToken[][] | undefined> {
   const language = languageFromName(languageName)
   if (!language || code.length > MAX_CHARS) return undefined
 
@@ -53,11 +51,28 @@ export async function highlight(code: string, languageName: string): Promise<Hig
     loaded.add(language)
   }
   const { tokens: lines } = shiki.codeToTokens(code, { lang: language, themes: THEMES, defaultColor: false })
+  return lines.map((line) => line.map((token) => ({ content: token.content, style: token.htmlStyle ?? {} })))
+}
+
+// Tokens for `code` in the language named by a fence's info string, or undefined when there is no
+// highlighting for it. Loads the grammar on first use.
+export async function highlight(code: string, languageName: string): Promise<Highlighted | undefined> {
+  const lines = await tokenizeLines(code, languageName)
+  if (!lines) return undefined
 
   const tokens: HighlightToken[] = []
   lines.forEach((line, index) => {
     if (index > 0) tokens.push({ content: '\n', style: {} })
-    for (const token of line) tokens.push({ content: token.content, style: token.htmlStyle ?? {} })
+    for (const token of line) tokens.push(token)
   })
   return { tokens, text: tokens.map((token) => token.content).join('') }
+}
+
+// Tokens per line for pre-split source or diff lines. Preserves `lines.length`.
+export async function highlightLines(
+  lines: readonly string[],
+  languageName: string,
+): Promise<HighlightToken[][] | undefined> {
+  if (lines.length === 0) return languageFromName(languageName) ? [] : undefined
+  return tokenizeLines(lines.join('\n'), languageName)
 }

@@ -299,6 +299,21 @@ textarea:focus-visible {
   vertical-align: middle;
 }
 
+/* Shiki syntax-highlight tokens (CodeBlock, CommandBox, ToolText, SourceLines, DiffView). */
+span.token {
+  color: var(--shiki-light);
+  font-weight: var(--shiki-light-font-weight);
+  font-style: var(--shiki-light-font-style);
+  text-decoration: var(--shiki-light-text-decoration);
+}
+
+:root[data-theme='dark'] span.token {
+  color: var(--shiki-dark);
+  font-weight: var(--shiki-dark-font-weight);
+  font-style: var(--shiki-dark-font-style);
+  text-decoration: var(--shiki-dark-text-decoration);
+}
+
 /* Theme switch (useTheme.ts): the old look fades out over the new one. The toggle is its own
    layer, so its morph stays visible during the fade. */
 @keyframes theme-fade-out {

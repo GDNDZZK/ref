@@ -1,14 +1,18 @@
 <script setup lang="ts">
 // A unified diff: colored rows across the full width, a sign column, no wrapping.
-import { computed, ref } from 'vue'
+import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { highlightDiffRows } from '../highlight/rowTokens.ts'
+import type { RowTokens } from '../highlight/rowTokens.ts'
 import { parseDiff } from '../model/toolContent.ts'
+import { useNoticesStore } from '../stores/notices.ts'
 import CopyArea from './CopyArea.vue'
 import { PREVIEW_LINES } from './toolLimits.ts'
 
-const props = defineProps<{ diff: string; maxRows?: number }>()
+const props = defineProps<{ diff: string; maxRows?: number; path?: string }>()
 
 const { t } = useI18n()
+const notices = useNoticesStore()
 const showAll = ref(false)
 const rows = computed(() => parseDiff(props.diff))
 const limit = computed(() => props.maxRows ?? PREVIEW_LINES)
@@ -16,6 +20,31 @@ const shown = computed(() =>
   showAll.value && props.maxRows === undefined ? rows.value : rows.value.slice(0, limit.value),
 )
 const hidden = computed(() => rows.value.length - shown.value.length)
+
+const tokens = shallowRef<RowTokens | undefined>()
+let generation = 0
+let disposed = false
+onScopeDispose(() => {
+  disposed = true
+})
+
+watch(
+  () => [rows.value, props.path] as const,
+  async ([diffRows, path]) => {
+    const gen = ++generation
+    tokens.value = undefined
+    if (!path) return
+    try {
+      const result = await highlightDiffRows(diffRows, path)
+      if (gen === generation && !disposed) {
+        tokens.value = result
+      }
+    } catch (error) {
+      if (gen === generation && !disposed) notices.pushError(error)
+    }
+  },
+  { immediate: true },
+)
 </script>
 
 <template>
@@ -24,7 +53,13 @@ const hidden = computed(() => rows.value.length - shown.value.length)
       <div class="rows">
         <div v-for="(row, index) in shown" :key="index" class="row" :class="row.kind">
           <span class="sign">{{ row.sign }}</span>
-          <span class="text">{{ row.text }}</span>
+          <!-- prettier-ignore -->
+          <span class="text"><template v-if="tokens?.[index]"><span
+            v-for="(token, tokenIndex) in tokens?.[index]"
+            :key="tokenIndex"
+            class="token"
+            :style="token.style"
+          >{{ token.content }}</span></template><template v-else>{{ row.text }}</template></span>
         </div>
       </div>
     </div>
@@ -35,7 +70,13 @@ const hidden = computed(() => rows.value.length - shown.value.length)
       <div class="rows">
         <div v-for="(row, index) in shown" :key="index" class="row" :class="row.kind">
           <span class="sign">{{ row.sign }}</span>
-          <span class="text">{{ row.text }}</span>
+          <!-- prettier-ignore -->
+          <span class="text"><template v-if="tokens?.[index]"><span
+            v-for="(token, tokenIndex) in tokens?.[index]"
+            :key="tokenIndex"
+            class="token"
+            :style="token.style"
+          >{{ token.content }}</span></template><template v-else>{{ row.text }}</template></span>
         </div>
       </div>
     </div>

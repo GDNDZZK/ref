@@ -77,7 +77,7 @@ const choices = computed(() => {
             <span class="removed">-{{ preview.removed }}</span>
             <ToolChip v-if="preview.truncated">{{ t('tool.truncated') }}</ToolChip>
           </template>
-          <DiffView v-if="preview.diff" :diff="preview.diff" />
+          <DiffView v-if="preview.diff" :diff="preview.diff" :path="path" />
         </ToolSection>
         <div class="choices">
           <button

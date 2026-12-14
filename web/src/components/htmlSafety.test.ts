@@ -2,7 +2,7 @@
 // Markdown output, so a script or an event handler in that text must never become an element:
 // a script in the page could read the stored key (docs/web.md, "Known limits").
 
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { ref } from 'vue'
@@ -316,5 +316,157 @@ describe('rendered text', () => {
       host.innerHTML = html
       expect(() => expectInert(host, html), html).toThrow()
     }
+  })
+
+  it('highlighted tool views stay inert', async () => {
+    const bashWrapper = mountWith(ToolBody, {
+      block: {
+        ...base,
+        key: 'k-bash',
+        kind: 'tool',
+        callId: 'c-bash',
+        name: 'bash',
+        purpose: 'Run',
+        state: 'done',
+        input: { command: 'echo "<script>window.__xss = 1</script>"' },
+        rawInput: '',
+        output: '<img src=x onerror="window.__xss = 1">',
+        meta: { exit_code: 0 },
+        time: 0,
+        timeEnd: 1,
+        runAt: null,
+        permission: undefined,
+        question: undefined,
+        images: [],
+      } satisfies ToolBlock,
+    })
+    await flushPromises()
+    await vi.waitFor(() => expect(bashWrapper.find('pre.command span.token[style]').exists()).toBe(true))
+    expectInert(bashWrapper.element, 'highlighted bash')
+    bashWrapper.unmount()
+
+    const editWrapper = mountWith(ToolBody, {
+      block: {
+        ...base,
+        key: 'k-edit',
+        kind: 'tool',
+        callId: 'c-edit',
+        name: 'edit',
+        purpose: 'Edit',
+        state: 'done',
+        input: { path: 'src/a.ts', content: '<script>window.__xss = 1</script>' },
+        rawInput: '',
+        output: 'Edited src/a.ts',
+        meta: {
+          path: 'src/a.ts',
+          diff: [
+            '@@ -1,1 +1,1 @@',
+            '-const a = "<div onclick=alert(1)>";',
+            '+const a = "<script>window.__xss = 1</script>";',
+            '',
+          ].join('\n'),
+          added: 1,
+          removed: 1,
+        },
+        time: 0,
+        timeEnd: 1,
+        runAt: null,
+        permission: undefined,
+        question: undefined,
+        images: [],
+      } satisfies ToolBlock,
+    })
+    await flushPromises()
+    await vi.waitFor(() => expect(editWrapper.find('.row .token').exists()).toBe(true))
+    await vi.waitFor(() => expect(editWrapper.find('pre.text span.token[style]').exists()).toBe(true))
+    expectInert(editWrapper.element, 'highlighted edit')
+    editWrapper.unmount()
+
+    const genericWrapper = mountWith(ToolBody, {
+      block: {
+        ...base,
+        key: 'k-generic',
+        kind: 'tool',
+        callId: 'c-generic',
+        name: 'custom_tool',
+        purpose: 'Generic',
+        state: 'done',
+        input: { html: '<script>window.__xss = 1</script>', count: 1 },
+        rawInput: '',
+        output: '<svg onload="window.__xss = 1"><circle/></svg>',
+        meta: null,
+        time: 0,
+        timeEnd: 1,
+        runAt: null,
+        permission: undefined,
+        question: undefined,
+        images: [],
+      } satisfies ToolBlock,
+    })
+    await flushPromises()
+    await vi.waitFor(() => expect(genericWrapper.find('pre.text span.token[style]').exists()).toBe(true))
+    expectInert(genericWrapper.element, 'highlighted generic')
+    genericWrapper.unmount()
+
+    const readWrapper = mountWith(ToolBody, {
+      block: {
+        ...base,
+        key: 'k-read',
+        kind: 'tool',
+        callId: 'c-read',
+        name: 'read',
+        purpose: 'Read',
+        state: 'done',
+        input: { path: 'src/a.ts' },
+        rawInput: '',
+        output: '[src/a.ts#1a2b]\n1:const a = "<script>window.__xss = 1</script>";\n',
+        meta: null,
+        time: 0,
+        timeEnd: 1,
+        runAt: null,
+        permission: undefined,
+        question: undefined,
+        images: [],
+      } satisfies ToolBlock,
+    })
+    await flushPromises()
+    await vi.waitFor(() => expect(readWrapper.find('.row .token').exists()).toBe(true))
+    const readTexts = readWrapper.findAll('.rows .text')
+    expect(readTexts.length).toBeGreaterThan(0)
+    for (const node of readTexts) expectInert(node.element, 'highlighted read')
+    readWrapper.unmount()
+
+    const grepWrapper = mountWith(ToolBody, {
+      block: {
+        ...base,
+        key: 'k-grep',
+        kind: 'tool',
+        callId: 'c-grep',
+        name: 'grep',
+        purpose: 'Grep',
+        state: 'done',
+        input: { pattern: 'xss' },
+        rawInput: '',
+        output: [
+          '[src/a.ts#1a2b]',
+          '*1:const a = "<script>window.__xss = 1</script>";',
+          ' 2:<img src=x onerror="window.__xss = 1">',
+          '',
+        ].join('\n'),
+        meta: { matches: 1, files: 1 },
+        time: 0,
+        timeEnd: 1,
+        runAt: null,
+        permission: undefined,
+        question: undefined,
+        images: [],
+      } satisfies ToolBlock,
+    })
+    await flushPromises()
+    await vi.waitFor(() => expect(grepWrapper.find('.row .token').exists()).toBe(true))
+    const grepTexts = grepWrapper.findAll('.rows .text')
+    expect(grepTexts.length).toBeGreaterThan(0)
+    for (const node of grepTexts) expectInert(node.element, 'highlighted grep')
+    grepWrapper.unmount()
   })
 })

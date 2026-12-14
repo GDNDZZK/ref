@@ -235,7 +235,7 @@ function runNow(): void {
               <span class="diff-added">+{{ diffAdded }}</span>
               <span class="diff-removed">-{{ diffRemoved }}</span>
             </div>
-            <DiffView :diff="diff!" :max-rows="COLLAPSED_DIFF_ROWS" />
+            <DiffView :diff="diff!" :max-rows="COLLAPSED_DIFF_ROWS" :path="diffPath" />
             <div v-if="diffWarnings.length > 0" class="diff-warnings">
               <div v-for="(warning, index) in diffWarnings" :key="index" class="diff-warning">
                 {{ warning }}

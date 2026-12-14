@@ -24,6 +24,7 @@ describe('languages', () => {
     expect(languageFromPath('src/main.rs')).toBe('rust')
     expect(languageFromPath('/a/b/Dockerfile')).toBe('dockerfile')
     expect(languageFromPath('CMakeLists.txt')).toBe('cmake')
+    expect(languageFromPath('C:\\a\\b.rs')).toBe('rust')
     expect(languageFromPath('README')).toBeUndefined()
   })
 })

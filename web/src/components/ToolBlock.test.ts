@@ -1,4 +1,4 @@
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import { ref, shallowReactive } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
@@ -157,5 +157,21 @@ describe('ToolBlock', () => {
 
     await cancelBtn.trigger('click')
     expect(wrapper.session.stop).toHaveBeenCalledTimes(1)
+  })
+
+  it('highlights collapsed diff previews and expanded edit cards', async () => {
+    const part = editWarningsPart as unknown as ToolPart
+    const block = blockFromPart(part)
+    const collapsed = mountToolBlock(block, false)
+    await flushPromises()
+    await vi.waitFor(() => expect(collapsed.find('.diff-preview .row.added .token').exists()).toBe(true))
+    collapsed.unmount()
+
+    const expanded = mountToolBlock(block, true)
+    await flushPromises()
+    await vi.waitFor(() => expect(expanded.find('.rows .row.added .token').exists()).toBe(true))
+    await vi.waitFor(() => expect(expanded.find('pre.text span.token[style]').exists()).toBe(true))
+    expect(expanded.get('pre.text').element.textContent).toBe(JSON.stringify(block.input, null, 2))
+    expanded.unmount()
   })
 })

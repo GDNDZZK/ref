@@ -1,4 +1,4 @@
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
@@ -697,5 +697,108 @@ describe('ToolBody grep and bash layouts', () => {
     )
     expect(clampedTimeout.wrapper.get('.bash-timeout').text()).toBe('timeout 3600s')
     clampedTimeout.wrapper.unmount()
+  })
+})
+
+describe('ToolBody syntax highlighting', () => {
+  it('highlights bash commands without adding whitespace inside pre', async () => {
+    const command = 'echo "hi"'
+    const { wrapper } = mountToolBody(
+      makeToolBlock({
+        name: 'bash',
+        input: { command },
+        output: 'hi',
+        meta: { exit_code: 0 },
+      }),
+    )
+    await flushPromises()
+    await vi.waitFor(() => expect(wrapper.find('pre.command span.token[style]').exists()).toBe(true))
+    expect(wrapper.get('pre.command').element.textContent).toBe('$ ' + command)
+    expect(wrapper.get('pre.text').element.textContent).toBe('hi')
+    wrapper.unmount()
+  })
+
+  it('highlights edit diff rows and JSON input', async () => {
+    const input = { path: 'src/a.rs', tag: 'a1b2' }
+    const { wrapper } = mountToolBody(
+      makeToolBlock({
+        name: 'edit',
+        input,
+        output: 'Edited src/a.rs',
+        meta: {
+          path: 'src/a.rs',
+          diff: '@@ -1,2 +1,2 @@\n-let a = 1;\n+let a = "hi";\n',
+          added: 1,
+          removed: 1,
+        },
+      }),
+    )
+    await flushPromises()
+    await vi.waitFor(() => expect(wrapper.find('.row.added .token').exists()).toBe(true))
+    await vi.waitFor(() => expect(wrapper.find('pre.text span.token[style]').exists()).toBe(true))
+    expect(wrapper.find('.row.added span.token[style]').exists()).toBe(true)
+    expect(wrapper.get('pre.text').element.textContent).toBe(JSON.stringify(input, null, 2))
+    wrapper.unmount()
+  })
+
+  it('highlights read lines and grep matches while keeping grep context unhighlighted', async () => {
+    const readMount = mountToolBody(
+      makeToolBlock({
+        name: 'read',
+        input: { path: 'src/a.rs' },
+        output: '[src/a.rs#1a2b]\n1:let s = "hi";\n',
+        meta: null,
+      }),
+    )
+    await flushPromises()
+    await vi.waitFor(() => expect(readMount.wrapper.find('.rows .token').exists()).toBe(true))
+    expect(readMount.wrapper.find('.rows span.token[style]').exists()).toBe(true)
+    readMount.wrapper.unmount()
+
+    const grepMount = mountToolBody(
+      makeToolBlock({
+        name: 'grep',
+        input: { pattern: 'hi' },
+        output: '[src/a.rs#1a2b]\n*1:let s = "hi";\n 2:let other = "no";\n',
+        meta: { matches: 1, files: 1 },
+      }),
+    )
+    await flushPromises()
+    await vi.waitFor(() => expect(grepMount.wrapper.find('.rows .row.match .token').exists()).toBe(true))
+    expect(grepMount.wrapper.find('.rows .row.context .token').exists()).toBe(false)
+    expect(grepMount.wrapper.get('.rows .row.context .text').text()).toBe('let other = "no";')
+    grepMount.wrapper.unmount()
+  })
+
+  it('highlights structured JSON input and keeps streaming rawInput plain', async () => {
+    const input = { path: 'a.ts', count: 42 }
+    const jsonMount = mountToolBody(
+      makeToolBlock({
+        name: 'custom_tool',
+        input,
+        output: 'ok',
+        meta: null,
+      }),
+    )
+    await flushPromises()
+    await vi.waitFor(() => expect(jsonMount.wrapper.find('pre.text span.token[style]').exists()).toBe(true))
+    expect(jsonMount.wrapper.get('pre.text').element.textContent).toBe(JSON.stringify(input, null, 2))
+    jsonMount.wrapper.unmount()
+
+    const rawInput = '{"path": "a.ts"'
+    const rawMount = mountToolBody(
+      makeToolBlock({
+        name: 'custom_tool',
+        state: 'streaming',
+        input: {},
+        rawInput,
+        output: null,
+        meta: null,
+      }),
+    )
+    await flushPromises()
+    expect(rawMount.wrapper.find('pre.text .token').exists()).toBe(false)
+    expect(rawMount.wrapper.get('pre.text').element.textContent).toBe(rawInput)
+    rawMount.wrapper.unmount()
   })
 })

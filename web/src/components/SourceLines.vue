@@ -1,13 +1,46 @@
 <script setup lang="ts">
 // File lines with a line number gutter (read, grep). Not wrapped; wide lines scroll sideways.
 // In grep results, matches sit on a highlight and their context is dimmed.
-import { computed } from 'vue'
+import { computed, onScopeDispose, shallowRef, watch } from 'vue'
+import type { HighlightToken } from '../highlight/highlighter.ts'
+import { highlightSourceRows } from '../highlight/rowTokens.ts'
+import type { RowTokens } from '../highlight/rowTokens.ts'
 import type { SourceFile } from '../model/toolContent.ts'
+import { useNoticesStore } from '../stores/notices.ts'
 import CopyArea from './CopyArea.vue'
 
 const props = defineProps<{ file: SourceFile; grep: boolean }>()
 
 const GAP_MARK = '⋯'
+
+const notices = useNoticesStore()
+const tokens = shallowRef<RowTokens | undefined>()
+let generation = 0
+let disposed = false
+onScopeDispose(() => {
+  disposed = true
+})
+
+watch(
+  () => [props.file.path, props.file.rows] as const,
+  async ([path, rows]) => {
+    const gen = ++generation
+    tokens.value = undefined
+    try {
+      const result = await highlightSourceRows(rows, path)
+      if (gen === generation && !disposed) {
+        tokens.value = result
+      }
+    } catch (error) {
+      if (gen === generation && !disposed) notices.pushError(error)
+    }
+  },
+  { immediate: true },
+)
+
+function rowTokensAt(index: number, match?: boolean): readonly HighlightToken[] | undefined {
+  return props.grep && !match ? undefined : tokens.value?.[index]
+}
 
 const gutterDigits = computed(() => {
   const numbers = props.file.rows.flatMap((row) => (row === 'gap' ? [] : [row.number]))
@@ -34,7 +67,13 @@ const plainText = computed(() =>
             </div>
             <div v-else class="row" :class="{ match: grep && row.match, context: grep && !row.match }">
               <span class="gutter">{{ row.number }}</span>
-              <span class="text">{{ row.text }}</span>
+              <!-- prettier-ignore -->
+              <span class="text"><template v-if="rowTokensAt(index, row.match)"><span
+                v-for="(token, tokenIndex) in rowTokensAt(index, row.match)"
+                :key="tokenIndex"
+                class="token"
+                :style="token.style"
+              >{{ token.content }}</span></template><template v-else>{{ row.text }}</template></span>
             </div>
           </template>
         </div>

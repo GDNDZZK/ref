@@ -122,11 +122,13 @@ const layout = computed(() => {
   return 'generic'
 })
 
-const inputText = computed(() => {
-  const { input, rawInput } = props.block
-  const empty = input === null || (typeof input === 'object' && Object.keys(input).length === 0)
-  return empty ? rawInput : JSON.stringify(input, null, JSON_INDENT)
+const inputIsJson = computed(() => {
+  const { input } = props.block
+  return !(input === null || (typeof input === 'object' && Object.keys(input).length === 0))
 })
+const inputText = computed(() =>
+  inputIsJson.value ? JSON.stringify(props.block.input, null, JSON_INDENT) : props.block.rawInput,
+)
 const exitCode = computed(() => metaNumber(meta.value, 'exit_code'))
 const bytes = computed(() => metaNumber(meta.value, 'bytes'))
 const status = computed(() => metaNumber(meta.value, 'status'))
@@ -184,7 +186,7 @@ function open(target: string): void {
   <div class="body">
     <template v-if="layout === 'diff'">
       <ToolSection v-if="inputText" :label="t('tool.input')">
-        <ToolText :text="inputText" tone="info" />
+        <ToolText :text="inputText" tone="info" :language="inputIsJson ? 'json' : undefined" />
       </ToolSection>
       <ToolSection>
         <div class="path">
@@ -192,7 +194,7 @@ function open(target: string): void {
           <span class="added">+{{ countOf('added') }}</span>
           <span class="removed">-{{ countOf('removed') }}</span>
         </div>
-        <DiffView :diff="diff!" />
+        <DiffView :diff="diff!" :path="metaString(meta, 'path')" />
         <div v-if="warnings.length > 0" class="warnings">
           <div v-for="(warning, index) in warnings" :key="index" class="warning">{{ warning }}</div>
         </div>
@@ -341,7 +343,7 @@ function open(target: string): void {
 
     <template v-else>
       <ToolSection v-if="inputText" :label="t('tool.input')">
-        <ToolText :text="inputText" tone="info" />
+        <ToolText :text="inputText" tone="info" :language="inputIsJson ? 'json' : undefined" />
       </ToolSection>
       <ToolOutput :block="block" />
     </template>
