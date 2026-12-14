@@ -38,6 +38,7 @@ qt_standard_project_setup(REQUIRES ${REFGUI_QT_MIN})
 
 # QCoro::Core brings QCoro::Task. Tested with 0.13.
 find_package(QCoro6 REQUIRED COMPONENTS Core Network WebSockets)
+find_package(KF6SyntaxHighlighting 6.31 REQUIRED)
 
 include(cmake/CompilerOptions.cmake)
 set(REF_GUI_MERMAID_BUNDLE "" CACHE FILEPATH "Path to pele.global.js for native Mermaid rendering")

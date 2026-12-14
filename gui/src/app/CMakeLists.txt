@@ -20,6 +20,8 @@ qt_add_qml_module(ref-gui
 		circular_reveal_item.cpp
 		circular_reveal_item.h
 		clipboard.h
+		code_highlighter.cpp
+		code_highlighter.h
 		composer_model_type.h
 		floating_ball_helper.cpp
 		floating_ball_helper.h
@@ -60,10 +62,7 @@ qt_add_translations(ref-gui
 	PLURALS_TS_FILE ${PROJECT_SOURCE_DIR}/translations/ref-gui_en.ts
 )
 
-# CodeBlock.qml imports org.kde.syntaxhighlighting at run time; nothing links against it.
-find_package(KF6SyntaxHighlighting REQUIRED)
-
-target_link_libraries(ref-gui PRIVATE refgui_workspace refgui_session refgui_composer refgui_notify refgui_cli refgui_icons refgui_mermaid refgui_math Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2)
+target_link_libraries(ref-gui PRIVATE refgui_workspace refgui_session refgui_composer refgui_notify refgui_cli refgui_icons refgui_mermaid refgui_math KF6::SyntaxHighlighting Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2)
 if(WIN32)
 	target_link_libraries(ref-gui PRIVATE user32)
 endif()

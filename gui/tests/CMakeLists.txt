@@ -159,6 +159,13 @@ refgui_add_test(tst_link_colorizer
 target_include_directories(tst_link_colorizer PRIVATE ${PROJECT_SOURCE_DIR}/src) # links no library that brings it
 set_tests_properties(tst_link_colorizer PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
+refgui_add_test(tst_code_highlighter
+	SOURCES ${PROJECT_SOURCE_DIR}/src/app/code_highlighter.cpp ${PROJECT_SOURCE_DIR}/src/app/code_highlighter.h
+	LIBS KF6::SyntaxHighlighting Qt6::Gui
+)
+target_include_directories(tst_code_highlighter PRIVATE ${PROJECT_SOURCE_DIR}/src)
+set_tests_properties(tst_code_highlighter PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
 refgui_add_test(tst_system_fonts
 	SOURCES ${PROJECT_SOURCE_DIR}/src/app/system_fonts.h
 	LIBS Qt6::Gui Qt6::Qml
