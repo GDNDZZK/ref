@@ -648,19 +648,23 @@ pub fn update_status_info() -> UpdateStatusInfo {
     }
 }
 
+pub fn release_summary() -> ReleaseSummary {
+    ReleaseSummary {
+        tag: "v0.2.7".into(),
+        name: "v0.2.7".into(),
+        body: "### Highlights\n- Built-in updater and proxy support.".into(),
+        published_at: "2026-03-01T12:00:00Z".into(),
+        html_url: "https://github.com/GDNDZZK/ref/releases/tag/v0.2.7".into(),
+        prerelease: false,
+        is_current: false,
+        has_matching_asset: true,
+    }
+}
+
 pub fn release_list_page() -> ReleaseListPage {
     ReleaseListPage {
         releases: vec![
-            ReleaseSummary {
-                tag: "v0.2.7".into(),
-                name: "v0.2.7".into(),
-                body: "### Highlights\n- Built-in updater and proxy support.".into(),
-                published_at: "2026-03-01T12:00:00Z".into(),
-                html_url: "https://github.com/GDNDZZK/ref/releases/tag/v0.2.7".into(),
-                prerelease: false,
-                is_current: false,
-                has_matching_asset: true,
-            },
+            release_summary(),
             ReleaseSummary {
                 tag: "v0.2.6".into(),
                 name: "v0.2.6".into(),

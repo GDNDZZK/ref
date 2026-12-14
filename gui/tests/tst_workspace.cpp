@@ -166,6 +166,28 @@ public:
 	void setCheckUpdateStatus(const QJsonObject& status) { m_checkUpdateStatus = status; }
 	void setReleasesPage(int page, const QJsonObject& payload) { m_releasesPages.insert(page, payload); }
 	void setDefaultReleasesIncludePrerelease(bool enabled) { m_defaultReleasesIncludePrerelease = enabled; }
+	void setReleasesCatalog(const QJsonArray& releases) { m_releasesCatalog = releases; m_hasReleasesCatalog = true; }
+	void setReleaseNotes(const QString& tag, const QJsonObject& summary) { m_releaseNotes.insert(tag, summary); }
+	void setReleaseNotesError(const QString& tag, const QString& error) { m_releaseNotesErrors.insert(tag, error); }
+	void holdReleaseNotes(bool hold) { m_holdReleaseNotes = hold; }
+	QList<QJsonObject> heldReleaseNotes() const { return m_heldReleaseNotes; }
+	void clearHeldReleaseNotes() { m_heldReleaseNotes.clear(); }
+	void respondReleaseNotes(const QJsonObject& request)
+	{
+		const QString tag = request.value(u"tag"_s).toString();
+		const QString err = m_releaseNotesErrors.value(tag);
+		if(!err.isEmpty())
+		{
+			m_fake.fail(request, err);
+			return;
+		}
+		if(m_releaseNotes.contains(tag))
+		{
+			m_fake.respond(request, m_releaseNotes.value(tag));
+			return;
+		}
+		m_fake.fail(request, u"release not found: %1"_s.arg(tag));
+	}
 	void pushUpdateStatus(const QJsonObject& status) { m_fake.send({{u"kind"_s, u"update_status"_s}, {u"status"_s, status}}); }
 	void pushUpdateApplying(const QString& fromVersion, const QString& toVersion, bool relaunch)
 	{
@@ -767,10 +789,26 @@ public:
 		}
 		else if(op == u"list_releases"_s)
 		{
-			const int page = request.value(u"page"_s).toInt(1);
 			const bool includePrerelease = request.contains(u"include_prerelease"_s)
 				? request.value(u"include_prerelease"_s).toBool(false)
 				: defaultIncludePrerelease();
+			if(request.value(u"summary_only"_s).toBool(false) && m_hasReleasesCatalog)
+			{
+				QJsonArray filtered;
+				for(const QJsonValue& val : m_releasesCatalog)
+				{
+					QJsonObject item = val.toObject();
+					if(!includePrerelease && item.value(u"prerelease"_s).toBool(false))
+					{
+						continue;
+					}
+					item.remove(u"body"_s);
+					filtered.append(item);
+				}
+				m_fake.respond(request, QJsonObject{{u"releases"_s, filtered}, {u"page"_s, 1}, {u"has_more"_s, false}, {u"include_prerelease"_s, includePrerelease}});
+				return;
+			}
+			const int page = request.value(u"page"_s).toInt(1);
 			QJsonObject payload = m_releasesPages.value(page);
 			if(payload.isEmpty())
 			{
@@ -781,6 +819,15 @@ public:
 				payload.insert(u"include_prerelease"_s, includePrerelease);
 			}
 			m_fake.respond(request, payload);
+		}
+		else if(op == u"get_release_notes"_s)
+		{
+			if(m_holdReleaseNotes)
+			{
+				m_heldReleaseNotes.append(request);
+				return;
+			}
+			respondReleaseNotes(request);
 		}
 		else if(op == u"apply_update"_s)
 		{
@@ -886,6 +933,12 @@ public:
 	QJsonObject m_updateStatus;
 	QJsonObject m_checkUpdateStatus;
 	QMap<int, QJsonObject> m_releasesPages;
+	QJsonArray m_releasesCatalog;
+	bool m_hasReleasesCatalog = false;
+	QMap<QString, QJsonObject> m_releaseNotes;
+	QMap<QString, QString> m_releaseNotesErrors;
+	bool m_holdReleaseNotes = false;
+	QList<QJsonObject> m_heldReleaseNotes;
 	bool defaultIncludePrerelease() const
 	{
 		if(m_defaultReleasesIncludePrerelease)
@@ -3049,30 +3102,28 @@ void TestWorkspace::updateStatusReleasesPaginationAndParseRichContent()
 	                                  {u"can_apply_update"_s, true},
 	                                  {u"phase"_s, u"idle"_s},
 	                                  {u"downloaded_bytes"_s, 0}};
+	const QJsonObject rel25{{u"tag"_s, u"v0.25.0"_s},
+	                        {u"name"_s, u"v0.25.0"_s},
+	                        {u"body"_s, u"## Highlights\n\n- Built-in updater"_s},
+	                        {u"published_at"_s, u"2026-12-10T10:00:00Z"_s},
+	                        {u"html_url"_s, u"https://github.com/GDNDZZK/ref/releases/tag/v0.25.0"_s},
+	                        {u"prerelease"_s, false},
+	                        {u"is_current"_s, false},
+	                        {u"has_matching_asset"_s, true}};
+	const QJsonObject rel24{{u"tag"_s, u"v0.24.0"_s},
+	                        {u"name"_s, u"v0.24.0"_s},
+	                        {u"body"_s, u"Previous release"_s},
+	                        {u"published_at"_s, u"2026-11-20T10:00:00Z"_s},
+	                        {u"html_url"_s, u"https://github.com/GDNDZZK/ref/releases/tag/v0.24.0"_s},
+	                        {u"prerelease"_s, false},
+	                        {u"is_current"_s, true},
+	                        {u"has_matching_asset"_s, true}};
 	Fixture f(refgui::proto::ProtocolVersion, false, {}, [&](StubServer& stub) {
 		stub.setUpdateStatus(initialStatus);
 		stub.setCheckUpdateStatus(availableStatus);
-		stub.setReleasesPage(1, QJsonObject{{u"releases"_s, QJsonArray{QJsonObject{{u"tag"_s, u"v0.25.0"_s},
-		                                                                           {u"name"_s, u"v0.25.0"_s},
-		                                                                           {u"body"_s, u"## Highlights\n\n- Built-in updater"_s},
-		                                                                           {u"published_at"_s, u"2026-12-10T10:00:00Z"_s},
-		                                                                           {u"html_url"_s, u"https://github.com/GDNDZZK/ref/releases/tag/v0.25.0"_s},
-		                                                                           {u"prerelease"_s, false},
-		                                                                           {u"is_current"_s, false},
-		                                                                           {u"has_matching_asset"_s, true}}}},
-		                                    {u"page"_s, 1},
-		                                    {u"next_page"_s, 2},
-		                                    {u"has_more"_s, true}});
-		stub.setReleasesPage(2, QJsonObject{{u"releases"_s, QJsonArray{QJsonObject{{u"tag"_s, u"v0.24.0"_s},
-		                                                                           {u"name"_s, u"v0.24.0"_s},
-		                                                                           {u"body"_s, u"Previous release"_s},
-		                                                                           {u"published_at"_s, u"2026-11-20T10:00:00Z"_s},
-		                                                                           {u"html_url"_s, u"https://github.com/GDNDZZK/ref/releases/tag/v0.24.0"_s},
-		                                                                           {u"prerelease"_s, false},
-		                                                                           {u"is_current"_s, true},
-		                                                                           {u"has_matching_asset"_s, true}}}},
-		                                    {u"page"_s, 2},
-		                                    {u"has_more"_s, false}});
+		stub.setReleasesCatalog({rel25, rel24});
+		stub.setReleaseNotes(u"v0.25.0"_s, rel25);
+		stub.setReleaseNotes(u"v0.24.0"_s, rel24);
 	});
 	QTRY_COMPARE(f.workspace->updateStatus().value(u"currentVersion"_s).toString(), u"0.24.0"_s);
 	QVERIFY(!f.workspace->hasUpdate());
@@ -3090,27 +3141,96 @@ void TestWorkspace::updateStatusReleasesPaginationAndParseRichContent()
 	QVERIFY(f.stub.requests(u"check_update"_s).first().value(u"force"_s).toBool());
 	QVERIFY(!f.stub.requests(u"check_update"_s).first().contains(u"include_prerelease"_s));
 
-	f.workspace->loadReleases(true);
-	QTRY_COMPARE(f.workspace->releases().size(), 1);
-	QVERIFY(f.workspace->releasesHasMore());
-	QCOMPARE(f.workspace->releases().first().toMap().value(u"tag"_s).toString(), u"v0.25.0"_s);
-	QVERIFY(!f.stub.requests(u"list_releases"_s).first().contains(u"include_prerelease"_s));
-
-	f.workspace->loadMoreReleases();
+	// 1) Full lightweight catalog loads in one summary_only request without page/per_page.
+	f.workspace->loadReleases(false);
 	QTRY_COMPARE(f.workspace->releases().size(), 2);
-	QVERIFY(!f.workspace->releasesHasMore());
+	QCOMPARE(f.workspace->releases().at(0).toMap().value(u"tag"_s).toString(), u"v0.25.0"_s);
 	QCOMPARE(f.workspace->releases().at(1).toMap().value(u"tag"_s).toString(), u"v0.24.0"_s);
+	QCOMPARE(f.stub.requests(u"list_releases"_s).size(), 1);
+	const QJsonObject firstListReq = f.stub.requests(u"list_releases"_s).first();
+	QVERIFY(!firstListReq.contains(u"page"_s));
+	QVERIFY(!firstListReq.contains(u"per_page"_s));
+	QVERIFY(!firstListReq.contains(u"include_prerelease"_s));
+	QCOMPARE(firstListReq.value(u"summary_only"_s).toBool(), true);
 
+	// 2) Non-force loadReleases reuses cached catalog for the same includePrerelease filter.
+	f.workspace->loadReleases(false);
+	QCOMPARE(f.stub.requests(u"list_releases"_s).size(), 1);
+
+	// 3) Force reload and toggling includePrerelease re-fetch the catalog.
+	f.workspace->loadReleases(true);
+	QTRY_COMPARE(f.stub.requests(u"list_releases"_s).size(), 2);
+	QTRY_COMPARE(f.workspace->releases().size(), 2);
 	f.workspace->setReleasesIncludePrerelease(true);
 	QTRY_VERIFY(f.workspace->releasesIncludePrerelease());
 	QTRY_COMPARE(f.stub.requests(u"list_releases"_s).size(), 3);
 	QVERIFY(f.stub.requests(u"list_releases"_s).last().value(u"include_prerelease"_s).toBool());
+	QCOMPARE(f.stub.requests(u"list_releases"_s).last().value(u"summary_only"_s).toBool(), true);
+
+	// 4) On-demand single release notes fetch does NOT cache across repeated calls.
+	f.workspace->loadReleaseNotes(u"v0.25.0"_s);
+	QTRY_VERIFY(!f.workspace->loadingReleaseDetail());
+	QCOMPARE(f.workspace->releaseDetailTag(), u"v0.25.0"_s);
+	QCOMPARE(f.workspace->selectedReleaseDetail().value(u"body"_s).toString(), u"## Highlights\n\n- Built-in updater"_s);
+	QVERIFY(f.workspace->releaseDetailError().isEmpty());
+	QCOMPARE(f.stub.requests(u"get_release_notes"_s).size(), 1);
+	f.workspace->loadReleaseNotes(u"v0.25.0"_s);
+	QTRY_VERIFY(!f.workspace->loadingReleaseDetail());
+	QCOMPARE(f.stub.requests(u"get_release_notes"_s).size(), 2);
+
+	// 5) Rapid switching ignores stale responses (generation guard).
+	f.stub.holdReleaseNotes(true);
+	f.workspace->loadReleaseNotes(u"v0.25.0"_s);
+	QVERIFY(f.workspace->loadingReleaseDetail());
+	QCOMPARE(f.workspace->releaseDetailTag(), u"v0.25.0"_s);
+	f.workspace->loadReleaseNotes(u"v0.24.0"_s);
+	QCOMPARE(f.workspace->releaseDetailTag(), u"v0.24.0"_s);
+	QTRY_COMPARE(f.stub.heldReleaseNotes().size(), 2);
+	const QList<QJsonObject> held = f.stub.heldReleaseNotes();
+	f.stub.clearHeldReleaseNotes();
+	f.stub.holdReleaseNotes(false);
+	f.stub.respondReleaseNotes(held.at(1)); // v0.24.0 arrives first
+	QTRY_VERIFY(!f.workspace->loadingReleaseDetail());
+	QCOMPARE(f.workspace->selectedReleaseDetail().value(u"tag"_s).toString(), u"v0.24.0"_s);
+	f.stub.setReleaseNotesError(u"v0.25.0"_s, u"stale failure"_s);
+	f.stub.respondReleaseNotes(held.at(0)); // stale v0.25.0 fails late; must be ignored
+	QTest::qWait(20);
+	QCOMPARE(f.workspace->selectedReleaseDetail().value(u"tag"_s).toString(), u"v0.24.0"_s);
+	QVERIFY(f.workspace->releaseDetailError().isEmpty());
+	f.stub.setReleaseNotesError(u"v0.25.0"_s, {});
+
+	// 6) Single release fetch failure sets releaseDetailError; retry recovers.
+	f.stub.setReleaseNotesError(u"v0.24.0"_s, u"GitHub rate limited"_s);
+	f.workspace->loadReleaseNotes(u"v0.24.0"_s);
+	QTRY_VERIFY(!f.workspace->loadingReleaseDetail());
+	QCOMPARE(f.workspace->releaseDetailError(), u"GitHub rate limited"_s);
+	QVERIFY(f.workspace->selectedReleaseDetail().isEmpty());
+	f.stub.setReleaseNotesError(u"v0.24.0"_s, {});
+	f.workspace->loadReleaseNotes(u"v0.24.0"_s);
+	QTRY_VERIFY(!f.workspace->loadingReleaseDetail());
+	QVERIFY(f.workspace->releaseDetailError().isEmpty());
+	QCOMPARE(f.workspace->selectedReleaseDetail().value(u"body"_s).toString(), u"Previous release"_s);
+
+	// 7) Switching backend / disconnecting clears both catalog cache and release detail.
+	FakeBackend secondFake;
+	StubServer secondStub(secondFake);
+	secondStub.setUpdateStatus(initialStatus);
+	secondStub.setReleasesCatalog({rel25});
+	QVERIFY(f.workspace->switchBackend(secondFake.url().toString(), u"tok2"_s, false));
+	QVERIFY(f.workspace->releases().isEmpty());
+	QVERIFY(f.workspace->selectedReleaseDetail().isEmpty());
+	QVERIFY(f.workspace->releaseDetailTag().isEmpty());
+	QVERIFY(f.workspace->releaseDetailError().isEmpty());
+	QTRY_COMPARE(f.workspace->connectionState(), u"connected"_s);
+	f.workspace->loadReleases(false);
+	QTRY_COMPARE(f.workspace->releases().size(), 1);
+	QCOMPARE(secondStub.requests(u"list_releases"_s).size(), 1);
 
 	f.workspace->applyUpdate(u"v0.25.0"_s);
 	QVERIFY(f.workspace->updateBusy());
 	QVERIFY(!f.workspace->updateChecking());
-	QTRY_COMPARE(f.stub.requests(u"apply_update"_s).size(), 1);
-	QCOMPARE(f.stub.requests(u"apply_update"_s).first().value(u"tag"_s).toString(), u"v0.25.0"_s);
+	QTRY_COMPARE(secondStub.requests(u"apply_update"_s).size(), 1);
+	QCOMPARE(secondStub.requests(u"apply_update"_s).first().value(u"tag"_s).toString(), u"v0.25.0"_s);
 	QTRY_VERIFY(f.workspace->updateBusy());
 	QVERIFY(!f.workspace->updateChecking());
 
@@ -3118,7 +3238,7 @@ void TestWorkspace::updateStatusReleasesPaginationAndParseRichContent()
 	progress[u"phase"_s] = u"downloading"_s;
 	progress[u"downloaded_bytes"_s] = 4096;
 	progress[u"total_bytes"_s] = 8192;
-	f.stub.pushUpdateStatus(progress);
+	secondStub.pushUpdateStatus(progress);
 	QTRY_COMPARE(f.workspace->updateStatus().value(u"downloadedBytes"_s).toLongLong(), qint64(4096));
 	QCOMPARE(f.workspace->updateStatus().value(u"totalBytes"_s).toLongLong(), qint64(8192));
 

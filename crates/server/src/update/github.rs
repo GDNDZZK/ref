@@ -1,10 +1,5 @@
-//! Static `release-meta` metadata client with global proxy support, ETag caching,
-//! 6-hour startup cooldown, in-memory cache, and paginated on-demand release fetching.
-
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+//! Static `release-meta` metadata client with global proxy support, ETag disk caching,
+//! 6-hour startup cooldown, HTTP client reuse, and paginated on-demand release fetching.
 
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::future::try_join_all;
@@ -13,6 +8,9 @@ use ref_proto::{ReleaseListPage, ReleaseSummary};
 use reqwest::header::{ETAG, IF_NONE_MATCH};
 use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
 
 use crate::update::install::{PackageKind, release_has_matching_assets};
 use crate::update::semver::{self, SemVer};
@@ -22,7 +20,6 @@ pub const GITHUB_REPO: &str = "GDNDZZK/ref";
 pub const DEFAULT_META_BASE: &str = "https://raw.githubusercontent.com/GDNDZZK/ref/release-meta";
 /// Startup check cooldown: reuse cached check result if younger than 6 hours.
 pub const CHECK_COOLDOWN_MS: i64 = 6 * 60 * 60 * 1000;
-const INDEX_MEMORY_TTL: Duration = Duration::from_secs(60);
 const API_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CACHE_FILE: &str = "update-check.json";
@@ -46,6 +43,8 @@ pub struct ReleaseIndexEntry {
     pub tag: String,
     #[serde(default)]
     pub prerelease: bool,
+    #[serde(default)]
+    pub published_at: Option<String>,
     pub path: String,
 }
 
@@ -102,23 +101,12 @@ pub struct UpdateCheckCache {
     pub include_prerelease: bool,
 }
 
-#[derive(Debug, Clone)]
-struct CachedIndex {
-    base: String,
-    index: ReleaseIndex,
-    etag: Option<String>,
-    fetched_at: Instant,
-}
-
 #[derive(Debug, Default)]
 struct MetaCacheInner {
-    index: Option<CachedIndex>,
-    releases: HashMap<String, GithubRelease>,
-    releases_base: Option<String>,
     client: Option<(String, ProxyConfig, reqwest::Client)>,
 }
 
-/// In-memory metadata cache and shared HTTP client for `release-meta` fetches.
+/// Shared HTTP client pool for `release-meta` fetches (no in-memory metadata caching).
 #[derive(Debug, Default)]
 pub struct MetaCache {
     inner: Mutex<MetaCacheInner>,
@@ -129,12 +117,7 @@ impl MetaCache {
         Self::default()
     }
 
-    pub fn invalidate(&self) {
-        let mut inner = lock(&self.inner);
-        inner.index = None;
-        inner.releases.clear();
-        inner.releases_base = None;
-    }
+    pub fn invalidate(&self) {}
 
     fn client_for(&self, base: &str, proxy: &ProxyConfig) -> Result<reqwest::Client> {
         {
@@ -151,66 +134,6 @@ impl MetaCache {
         let mut inner = lock(&self.inner);
         inner.client = Some((base.to_string(), proxy.clone(), client.clone()));
         Ok(client)
-    }
-
-    fn get_fresh_index(&self, base: &str) -> Option<ReleaseIndex> {
-        let inner = lock(&self.inner);
-        let cached = inner.index.as_ref()?;
-        if cached.base == base && cached.fetched_at.elapsed() < INDEX_MEMORY_TTL {
-            Some(cached.index.clone())
-        } else {
-            None
-        }
-    }
-
-    fn get_index_etag(&self, base: &str) -> Option<String> {
-        let inner = lock(&self.inner);
-        let cached = inner.index.as_ref()?;
-        (cached.base == base).then(|| cached.etag.clone()).flatten()
-    }
-
-    fn refresh_index_timestamp(&self, base: &str) -> Option<ReleaseIndex> {
-        let mut inner = lock(&self.inner);
-        let cached = inner.index.as_mut()?;
-        if cached.base != base {
-            return None;
-        }
-        cached.fetched_at = Instant::now();
-        Some(cached.index.clone())
-    }
-
-    fn put_index(&self, base: &str, index: ReleaseIndex, etag: Option<String>) {
-        let mut inner = lock(&self.inner);
-        let changed = inner
-            .index
-            .as_ref()
-            .is_some_and(|prev| prev.base != base || prev.index.generated_at != index.generated_at);
-        if changed {
-            inner.releases.clear();
-        }
-        inner.index = Some(CachedIndex {
-            base: base.to_string(),
-            index,
-            etag,
-            fetched_at: Instant::now(),
-        });
-    }
-
-    fn get_release(&self, base: &str, path: &str) -> Option<GithubRelease> {
-        let inner = lock(&self.inner);
-        if inner.releases_base.as_deref() != Some(base) {
-            return None;
-        }
-        inner.releases.get(path).cloned()
-    }
-
-    fn put_release(&self, base: &str, path: &str, release: GithubRelease) {
-        let mut inner = lock(&self.inner);
-        if inner.releases_base.as_deref() != Some(base) {
-            inner.releases.clear();
-            inner.releases_base = Some(base.to_string());
-        }
-        inner.releases.insert(path.to_string(), release);
     }
 }
 
@@ -479,20 +402,11 @@ async fn fetch_release_at_path(
     client: &reqwest::Client,
     base: &str,
     path: &str,
-    cache: Option<&MetaCache>,
 ) -> Result<Option<GithubRelease>> {
     let path = validate_meta_path(path)?;
-    if let Some(cached) = cache.and_then(|c| c.get_release(base, path)) {
-        return Ok(Some(cached));
-    }
     let url = format!("{base}/{path}");
     match fetch_json::<GithubRelease>(client, &url, None).await? {
-        ConditionalFetch::Ok { value, .. } => {
-            if let Some(c) = cache {
-                c.put_release(base, path, value.clone());
-            }
-            Ok(Some(value))
-        }
+        ConditionalFetch::Ok { value, .. } => Ok(Some(value)),
         ConditionalFetch::NotFound => Ok(None),
         ConditionalFetch::NotModified => {
             bail!("unexpected 304 Not Modified without ETag")
@@ -610,12 +524,9 @@ pub async fn check_latest_release(
         }
         ConditionalFetch::Ok { value: index, etag } => {
             validate_index(&index)?;
-            if let Some(c) = cache {
-                c.put_index(base, index.clone(), etag.clone());
-            }
             let target_entry = select_latest_entry(&index, include_prerelease);
             let release = match target_entry {
-                Some(entry) => fetch_release_at_path(&client, base, &entry.path, cache).await?,
+                Some(entry) => fetch_release_at_path(&client, base, &entry.path).await?,
                 None => None,
             };
             disk.etag_index = if target_entry.is_some() && release.is_none() {
@@ -641,11 +552,8 @@ pub async fn fetch_release_by_tag_opt(
     cache: Option<&MetaCache>,
 ) -> Result<Option<GithubRelease>> {
     let path = release_path_for_tag(tag)?;
-    if let Some(cached) = cache.and_then(|c| c.get_release(base, &path)) {
-        return Ok(Some(cached));
-    }
     let client = resolve_http_client(base, proxy, cache)?;
-    fetch_release_at_path(&client, base, &path, cache).await
+    fetch_release_at_path(&client, base, &path).await
 }
 
 /// Fetches a single release by tag (with optional leading `v`/`V` normalization).
@@ -686,42 +594,16 @@ pub(crate) fn to_summary(
     }
 }
 
-async fn fetch_or_cached_index(
-    client: &reqwest::Client,
-    base: &str,
-    cache: Option<&MetaCache>,
-) -> Result<Option<ReleaseIndex>> {
-    if let Some(index) = cache.and_then(|c| c.get_fresh_index(base)) {
-        return Ok(Some(index));
-    }
+async fn fetch_index(client: &reqwest::Client, base: &str) -> Result<Option<ReleaseIndex>> {
     let index_url = format!("{base}/index.json");
-    let etag = cache.and_then(|c| c.get_index_etag(base));
-    match fetch_json::<ReleaseIndex>(client, &index_url, etag.as_deref()).await? {
-        ConditionalFetch::NotModified => {
-            if let Some(index) = cache.and_then(|c| c.refresh_index_timestamp(base)) {
-                return Ok(Some(index));
-            }
-            match fetch_json::<ReleaseIndex>(client, &index_url, None).await? {
-                ConditionalFetch::Ok { value, etag } => {
-                    validate_index(&value)?;
-                    if let Some(c) = cache {
-                        c.put_index(base, value.clone(), etag);
-                    }
-                    Ok(Some(value))
-                }
-                ConditionalFetch::NotFound => Ok(None),
-                ConditionalFetch::NotModified => {
-                    bail!("unexpected 304 Not Modified without ETag")
-                }
-            }
-        }
+    match fetch_json::<ReleaseIndex>(client, &index_url, None).await? {
         ConditionalFetch::NotFound => Ok(None),
-        ConditionalFetch::Ok { value, etag } => {
+        ConditionalFetch::Ok { value, .. } => {
             validate_index(&value)?;
-            if let Some(c) = cache {
-                c.put_index(base, value.clone(), etag);
-            }
             Ok(Some(value))
+        }
+        ConditionalFetch::NotModified => {
+            bail!("unexpected 304 Not Modified without ETag")
         }
     }
 }
@@ -744,7 +626,7 @@ pub async fn list_releases(
     let per_page = per_page.unwrap_or(15).clamp(1, 30);
 
     let client = resolve_http_client(base, proxy, cache)?;
-    let Some(index) = fetch_or_cached_index(&client, base, cache).await? else {
+    let Some(index) = fetch_index(&client, base).await? else {
         return Ok(ReleaseListPage {
             releases: Vec::new(),
             page: requested_page,
@@ -772,7 +654,7 @@ pub async fn list_releases(
     let fetched = try_join_all(
         page_paths
             .iter()
-            .map(|path| fetch_release_at_path(&client, base, path, cache)),
+            .map(|path| fetch_release_at_path(&client, base, path)),
     )
     .await?;
 
@@ -791,9 +673,78 @@ pub async fn list_releases(
     })
 }
 
+/// Full lightweight release catalog backed solely by `{base}/index.json` (zero per-release
+/// JSON fetches).
+pub async fn list_release_catalog(
+    base: &str,
+    proxy: &ProxyConfig,
+    include_prerelease: bool,
+    current_version: &str,
+    cache: Option<&MetaCache>,
+) -> Result<ReleaseListPage> {
+    let client = resolve_http_client(base, proxy, cache)?;
+    let Some(index) = fetch_index(&client, base).await? else {
+        return Ok(ReleaseListPage {
+            releases: Vec::new(),
+            page: 1,
+            next_page: None,
+            has_more: false,
+            include_prerelease,
+        });
+    };
+
+    let releases = index
+        .releases
+        .into_iter()
+        .filter(|entry| include_prerelease || !entry.prerelease)
+        .map(|entry| {
+            let html_url = format!(
+                "https://github.com/{GITHUB_REPO}/releases/tag/{}",
+                entry.tag
+            );
+            let is_current = semver::same_version(&entry.tag, current_version);
+            ReleaseSummary {
+                name: entry.tag.clone(),
+                tag: entry.tag,
+                body: String::new(),
+                published_at: entry.published_at.unwrap_or_default(),
+                html_url,
+                prerelease: entry.prerelease,
+                is_current,
+                has_matching_asset: false,
+            }
+        })
+        .collect();
+
+    Ok(ReleaseListPage {
+        releases,
+        page: 1,
+        next_page: None,
+        has_more: false,
+        include_prerelease,
+    })
+}
+
+/// Fetches full summary and release notes for `tag` via O(1) lookup (`fetch_release_by_tag_opt`).
+pub async fn get_release_summary(
+    base: &str,
+    proxy: &ProxyConfig,
+    tag: &str,
+    current_version: &str,
+    target: Option<&str>,
+    kind: Option<PackageKind>,
+    cache: Option<&MetaCache>,
+) -> Result<ReleaseSummary> {
+    let release = fetch_release_by_tag_opt(base, proxy, tag, cache)
+        .await?
+        .ok_or_else(|| anyhow!("release {:?} not found", tag.trim()))?;
+    Ok(to_summary(release, current_version, target, kind))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -894,6 +845,7 @@ mod tests {
                 .map(|&(tag, prerelease)| ReleaseIndexEntry {
                     tag: tag.into(),
                     prerelease,
+                    published_at: Some("2026-12-13T14:32:45Z".into()),
                     path: release_path_for_tag(tag).unwrap(),
                 })
                 .collect(),
@@ -1213,8 +1165,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_releases_filters_paginates_and_reuses_meta_cache() {
-        let index_hits = Arc::new(AtomicUsize::new(0));
+    async fn list_releases_filters_paginates_and_fetches_on_demand() {
         let release_hits = Arc::new(AtomicUsize::new(0));
         let index_hits_c = index_hits.clone();
         let release_hits_c = release_hits.clone();
@@ -1276,7 +1227,7 @@ mod tests {
         assert_eq!(index_hits.load(Ordering::SeqCst), 1);
         assert_eq!(release_hits.load(Ordering::SeqCst), 2);
 
-        // Page 2 reuses cached index.json and fetches only its 2 releases.
+        // Page 2 fetches index.json and only its 2 releases.
         let p2 = list_releases(
             &base,
             &ProxyConfig::Direct,
@@ -1296,7 +1247,7 @@ mod tests {
         let p2_tags: Vec<&str> = p2.releases.iter().map(|r| r.tag.as_str()).collect();
         assert_eq!(p2_tags, vec!["v0.2.8-rc.1", "v0.2.7"]);
         assert!(p2.releases[1].has_matching_asset);
-        assert_eq!(index_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(index_hits.load(Ordering::SeqCst), 2);
         assert_eq!(release_hits.load(Ordering::SeqCst), 4);
 
         // Page 3 fetches the remaining 1 release.
@@ -1319,9 +1270,10 @@ mod tests {
         assert_eq!(p3.releases.len(), 1);
         assert_eq!(p3.releases[0].tag, "v0.2.6");
         assert!(p3.releases[0].is_current);
+        assert_eq!(index_hits.load(Ordering::SeqCst), 3);
         assert_eq!(release_hits.load(Ordering::SeqCst), 5);
 
-        // Stable-only listing hits MetaCache for both index and releases (0 extra network calls).
+        // Stable-only listing fetches fresh index.json and only the 2 stable releases.
         let stable = list_releases(
             &base,
             &ProxyConfig::Direct,
@@ -1340,9 +1292,8 @@ mod tests {
         assert_eq!(stable.next_page, None);
         let stable_tags: Vec<&str> = stable.releases.iter().map(|r| r.tag.as_str()).collect();
         assert_eq!(stable_tags, vec!["v0.2.7", "v0.2.6"]);
-        assert_eq!(index_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(release_hits.load(Ordering::SeqCst), 5);
-
+        assert_eq!(index_hits.load(Ordering::SeqCst), 4);
+        assert_eq!(release_hits.load(Ordering::SeqCst), 7);
         // Out-of-range page returns empty list.
         let p4 = list_releases(
             &base,
@@ -1432,20 +1383,20 @@ mod tests {
         assert_eq!(exact.tag, "v0.2.6");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        // Leading-v variants resolve to the exact same path and hit MetaCache.
+        // Leading-v variants resolve to the exact same path and fetch directly on demand.
         let without_v =
             fetch_release_by_tag(&base, &ProxyConfig::Direct, "0.2.6", Some(&meta_cache))
                 .await
                 .unwrap();
         assert_eq!(without_v.tag, "v0.2.6");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
 
         let upper_v =
             fetch_release_by_tag(&base, &ProxyConfig::Direct, "V0.2.6", Some(&meta_cache))
                 .await
                 .unwrap();
         assert_eq!(upper_v.tag, "v0.2.6");
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
-
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
         let stripped_v = fetch_release_by_tag(
             &base,
             &ProxyConfig::Direct,
@@ -1494,27 +1445,6 @@ mod tests {
     }
 
     #[test]
-    fn meta_cache_put_index_clears_releases_when_generated_at_changes() {
-        let cache = MetaCache::new();
-        let base = "https://example.test/meta";
-        let path = "releases/0/2/7/release.json";
-        let idx1 = make_index(Some("v0.2.7"), Some("v0.2.7"), &[("v0.2.7", false)]);
-        cache.put_index(base, idx1.clone(), Some("\"e1\"".into()));
-        cache.put_release(base, path, make_release("v0.2.7", false));
-        assert!(cache.get_release(base, path).is_some());
-
-        // Same generated_at preserves cached release entries.
-        cache.put_index(base, idx1.clone(), Some("\"e1\"".into()));
-        assert!(cache.get_release(base, path).is_some());
-
-        // Updated generated_at invalidates cached single-release entries.
-        let mut idx2 = idx1;
-        idx2.generated_at = "2026-12-13T17:00:00Z".into();
-        cache.put_index(base, idx2, Some("\"e2\"".into()));
-        assert!(cache.get_release(base, path).is_none());
-    }
-
-    #[test]
     fn update_disk_channel_caches_refreshes_matching_other_channel_copy() {
         let idx = make_index(Some("v0.2.7"), Some("v0.2.7"), &[("v0.2.7", false)]);
         let mut stale = make_release("v0.2.7", false);
@@ -1548,5 +1478,174 @@ mod tests {
                 .and_then(|r| r.body.as_deref()),
             Some("Updated notes")
         );
+    }
+
+    #[tokio::test]
+    async fn list_release_catalog_fetches_only_index_and_preserves_published_at() {
+        let index_hits = Arc::new(AtomicUsize::new(0));
+        let release_hits = Arc::new(AtomicUsize::new(0));
+        let index_hits_c = index_hits.clone();
+        let release_hits_c = release_hits.clone();
+
+        let index = ReleaseIndex {
+            schema_version: 1,
+            generated_at: "2026-12-14T00:00:00Z".into(),
+            latest_stable: Some("v0.2.7".into()),
+            latest_all: Some("v0.2.8-rc.1".into()),
+            releases: vec![
+                ReleaseIndexEntry {
+                    tag: "v0.2.8-rc.1".into(),
+                    prerelease: true,
+                    published_at: Some("2026-12-14T00:00:00Z".into()),
+                    path: release_path_for_tag("v0.2.8-rc.1").unwrap(),
+                },
+                ReleaseIndexEntry {
+                    tag: "v0.2.7".into(),
+                    prerelease: false,
+                    published_at: Some("2026-12-10T12:00:00Z".into()),
+                    path: release_path_for_tag("v0.2.7").unwrap(),
+                },
+                ReleaseIndexEntry {
+                    tag: "v0.2.6".into(),
+                    prerelease: false,
+                    published_at: None,
+                    path: release_path_for_tag("v0.2.6").unwrap(),
+                },
+            ],
+        };
+        let index_json = serde_json::to_string(&index).unwrap();
+
+        let (base, server) = start_mock_server(Arc::new(move |path, _| {
+            if path == "/index.json" {
+                index_hits_c.fetch_add(1, Ordering::SeqCst);
+                return (200, vec![], index_json.clone());
+            }
+            release_hits_c.fetch_add(1, Ordering::SeqCst);
+            (404, vec![], "Not Found".into())
+        }))
+        .await;
+
+        let meta_cache = MetaCache::new();
+        let all = list_release_catalog(
+            &base,
+            &ProxyConfig::Direct,
+            true,
+            "0.2.7",
+            Some(&meta_cache),
+        )
+        .await
+        .unwrap();
+        assert_eq!(index_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(release_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(all.page, 1);
+        assert_eq!(all.next_page, None);
+        assert!(!all.has_more);
+        assert!(all.include_prerelease);
+        assert_eq!(all.releases.len(), 3);
+        assert_eq!(all.releases[0].tag, "v0.2.8-rc.1");
+        assert_eq!(all.releases[0].name, "v0.2.8-rc.1");
+        assert_eq!(all.releases[0].body, "");
+        assert_eq!(all.releases[0].published_at, "2026-12-14T00:00:00Z");
+        assert_eq!(
+            all.releases[0].html_url,
+            format!("https://github.com/{GITHUB_REPO}/releases/tag/v0.2.8-rc.1")
+        );
+        assert!(!all.releases[0].is_current);
+        assert!(!all.releases[0].has_matching_asset);
+        assert!(all.releases[1].is_current);
+        assert_eq!(all.releases[1].published_at, "2026-12-10T12:00:00Z");
+        assert_eq!(all.releases[2].published_at, "");
+
+        // Filtering to stable fetches index.json directly (still 0 release hits).
+        let stable = list_release_catalog(
+            &base,
+            &ProxyConfig::Direct,
+            false,
+            "0.2.7",
+            Some(&meta_cache),
+        )
+        .await
+        .unwrap();
+        assert_eq!(index_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(release_hits.load(Ordering::SeqCst), 0);
+        assert!(!stable.include_prerelease);
+        assert!(!stable.has_more);
+        let tags: Vec<&str> = stable.releases.iter().map(|r| r.tag.as_str()).collect();
+        assert_eq!(tags, vec!["v0.2.7", "v0.2.6"]);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn get_release_summary_uses_o1_fetch_and_errors_when_missing() {
+        let release_hits = Arc::new(AtomicUsize::new(0));
+        let index_hits_c = index_hits.clone();
+        let release_hits_c = release_hits.clone();
+        let v027_json = serde_json::to_string(&make_release("v0.2.7", false)).unwrap();
+
+        let (base, server) = start_mock_server(Arc::new(move |path, _| {
+            if path == "/index.json" {
+                index_hits_c.fetch_add(1, Ordering::SeqCst);
+                return (404, vec![], "Not Found".into());
+            }
+            if path == "/releases/0/2/7/release.json" {
+                release_hits_c.fetch_add(1, Ordering::SeqCst);
+                return (200, vec![], v027_json.clone());
+            }
+            (404, vec![], "Not Found".into())
+        }))
+        .await;
+
+        let meta_cache = MetaCache::new();
+        let summary = get_release_summary(
+            &base,
+            &ProxyConfig::Direct,
+            "v0.2.7",
+            "0.2.7",
+            Some("x86_64-unknown-linux-gnu"),
+            Some(PackageKind::All),
+            Some(&meta_cache),
+        )
+        .await
+        .unwrap();
+        assert_eq!(index_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(release_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(summary.tag, "v0.2.7");
+        assert_eq!(summary.body, "Notes for v0.2.7");
+        assert_eq!(summary.published_at, "2026-12-13T14:32:45Z");
+        assert!(summary.is_current);
+        assert!(summary.has_matching_asset);
+
+        // Second lookup (even without leading `v`) resolves the same path and fetches directly.
+        let second = get_release_summary(
+            &base,
+            &ProxyConfig::Direct,
+            "0.2.7",
+            "0.2.6",
+            Some("x86_64-unknown-linux-gnu"),
+            Some(PackageKind::All),
+            Some(&meta_cache),
+        )
+        .await
+        .unwrap();
+        assert_eq!(index_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(release_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(second.tag, "v0.2.7");
+        assert!(!second.is_current);
+        let err = get_release_summary(
+            &base,
+            &ProxyConfig::Direct,
+            "v0.9.9",
+            "0.2.7",
+            None,
+            None,
+            Some(&meta_cache),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("not found"), "{err}");
+
+        server.abort();
     }
 }

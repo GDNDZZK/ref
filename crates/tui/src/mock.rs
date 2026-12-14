@@ -1512,6 +1512,7 @@ impl Mock {
             Request::GetUpdateStatus
             | Request::CheckUpdate { .. }
             | Request::ListReleases { .. }
+            | Request::GetReleaseNotes { .. }
             | Request::ApplyUpdate { .. }
             | Request::AckUpdated => self.err(request_id, "Not implemented in mock mode"),
         }

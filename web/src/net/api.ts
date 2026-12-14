@@ -10,6 +10,7 @@ import type {
   NamedImage,
   NotifyKind,
   ReleaseListPage,
+  ReleaseSummary,
   Request,
   ServerConfigInfo,
   SessionInfo,
@@ -502,14 +503,24 @@ export class RefApi {
   }
 
   async listReleases(
-    options: { page?: number; perPage?: number; includePrerelease?: boolean } = {},
+    options: {
+      page?: number
+      perPage?: number
+      include_prerelease?: boolean
+      summary_only?: boolean
+    } = {},
   ): Promise<ReleaseListPage> {
     return this.callWhole({
       op: 'list_releases',
       ...(options.page !== undefined ? { page: options.page } : {}),
       ...(options.perPage !== undefined ? { per_page: options.perPage } : {}),
-      ...(options.includePrerelease !== undefined ? { include_prerelease: options.includePrerelease } : {}),
+      ...(options.include_prerelease !== undefined ? { include_prerelease: options.include_prerelease } : {}),
+      ...(options.summary_only !== undefined ? { summary_only: options.summary_only } : {}),
     })
+  }
+
+  async getReleaseNotes(tag: string): Promise<ReleaseSummary> {
+    return this.callWhole({ op: 'get_release_notes', tag })
   }
 
   async applyUpdate(options: { tag?: string; includePrerelease?: boolean } = {}): Promise<UpdateStatusInfo> {

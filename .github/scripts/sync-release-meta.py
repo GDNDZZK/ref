@@ -373,7 +373,13 @@ def build_metadata(
         raw_name = rel.get("name")
         name = raw_name if isinstance(raw_name, str) and raw_name.strip() else tag
         raw_published = rel.get("published_at")
-        published_at = raw_published if isinstance(raw_published, str) else ""
+        raw_created = rel.get("created_at")
+        if isinstance(raw_published, str) and raw_published:
+            published_at = raw_published
+        elif isinstance(raw_created, str) and raw_created:
+            published_at = raw_created
+        else:
+            published_at = ""
         prerelease = bool(rel.get("prerelease", False))
         raw_html_url = rel.get("html_url")
         html_url = raw_html_url if isinstance(raw_html_url, str) else ""
@@ -451,6 +457,7 @@ def build_metadata(
             {
                 "tag": tag,
                 "prerelease": detail["prerelease"],
+                "published_at": detail["published_at"],
                 "path": rel_path,
             }
         )
@@ -803,8 +810,11 @@ def run_self_test() -> None:
         "nightly/2026-12-14",
         "legacy-a",
     ]
-    assert list(index1["releases"][0].keys()) == ["tag", "prerelease", "path"]
-
+    assert list(index1["releases"][0].keys()) == ["tag", "prerelease", "published_at", "path"]
+    for entry in index1["releases"]:
+        assert entry["published_at"] == files1[entry["path"]]["published_at"]
+    assert index1["releases"][0]["published_at"] == "2026-12-13T14:32:45Z"
+    assert index1["releases"][1]["published_at"] == ""
     v026 = files1["releases/0/2/6/release.json"]
     assert v026["name"] == "v0.2.6"
     assert v026["body"] == "正式版发布说明"
@@ -820,6 +830,25 @@ def run_self_test() -> None:
     assert v027_rc2["published_at"] == ""
     assert v027_rc2["body"] == ""
 
+    fallback_index, fallback_files = build_metadata(
+        [
+            {
+                "tag_name": "v0.2.5",
+                "name": "v0.2.5",
+                "published_at": None,
+                "created_at": "2026-11-10T09:00:00Z",
+                "prerelease": False,
+                "draft": False,
+                "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.5",
+                "body": "",
+                "assets": [],
+            }
+        ],
+        sha256sums_loader=lambda _asset: sums_text,
+        generated_at="2026-12-13T16:10:00Z",
+    )
+    assert fallback_index["releases"][0]["published_at"] == "2026-11-10T09:00:00Z"
+    assert fallback_files["releases/0/2/5/release.json"]["published_at"] == "2026-11-10T09:00:00Z"
     with tempfile.TemporaryDirectory() as tmp:
         out_dir = Path(tmp) / "meta"
         changed = write_metadata(out_dir, index1, files1)
@@ -836,6 +865,7 @@ def run_self_test() -> None:
         assert changed2 is False
         disk_index2 = json.loads((out_dir / "index.json").read_text(encoding="utf-8"))
         assert disk_index2["generated_at"] == "2026-12-13T16:10:00Z"
+        assert disk_index2["releases"] == index1["releases"]
 
         # Writing to a separate output_dir with --existing-dir also preserves generated_at.
         out_dir_copy = Path(tmp) / "meta-copy"

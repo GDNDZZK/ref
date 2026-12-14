@@ -2,7 +2,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import type { RefApi } from '../net/api.ts'
-import type { ReleaseListPage, UpdateStatusInfo } from '../proto/generated'
+import type { ReleaseListPage, ReleaseSummary, UpdateStatusInfo } from '../proto/generated'
 import { useConnectionStore } from './connection.ts'
 import { useDialogsStore } from './dialogs.ts'
 import { isPrereleaseVersion, useUpdateStore } from './update.ts'
@@ -25,6 +25,20 @@ function makeStatus(overrides: Partial<UpdateStatusInfo> = {}): UpdateStatusInfo
     error: null,
     checked_at: 1760000120000,
     just_updated_from: null,
+    ...overrides,
+  }
+}
+
+function makeRelease(overrides: Partial<ReleaseSummary> = {}): ReleaseSummary {
+  return {
+    tag: 'v0.2.7',
+    name: 'Release v0.2.7',
+    body: '### Highlights\n- Built-in updater and proxy support.',
+    published_at: '2026-03-01T12:00:00Z',
+    html_url: 'https://github.com/GDNDZZK/ref/releases/tag/v0.2.7',
+    prerelease: false,
+    is_current: false,
+    has_matching_asset: true,
     ...overrides,
   }
 }
@@ -65,97 +79,91 @@ describe('useUpdateStore', () => {
     expect(ackUpdated).toHaveBeenCalledTimes(1)
   })
 
-  it('deduplicates releases across pages and records errors cleanly', async () => {
+  it('loads full lightweight catalog in one request, caches by include_prerelease, and invalidates on check/disconnect/reset', async () => {
     const connection = useConnectionStore()
     const update = useUpdateStore()
+    connection.state = 'open'
 
-    const page1: ReleaseListPage = {
+    const stableCatalog: ReleaseListPage = {
       releases: [
-        {
-          tag: 'v0.2.7',
-          name: 'v0.2.7',
-          body: 'Notes 7',
-          published_at: '2026-03-01T00:00:00Z',
-          html_url: 'https://example.com/v0.2.7',
-          prerelease: false,
-          is_current: true,
-          has_matching_asset: true,
-        },
+        makeRelease({ tag: 'v0.2.7', name: '', body: '', is_current: true, has_matching_asset: false }),
+        makeRelease({ tag: 'v0.2.6', name: '', body: '', is_current: false, has_matching_asset: false }),
       ],
       page: 1,
-      next_page: 2,
-      has_more: true,
-      include_prerelease: false,
-    }
-    const page2: ReleaseListPage = {
-      releases: [
-        ...page1.releases,
-        {
-          tag: 'v0.2.6',
-          name: 'v0.2.6',
-          body: 'Notes 6',
-          published_at: '2026-02-01T00:00:00Z',
-          html_url: 'https://example.com/v0.2.6',
-          prerelease: false,
-          is_current: false,
-          has_matching_asset: true,
-        },
-      ],
-      page: 2,
       next_page: null,
       has_more: false,
       include_prerelease: false,
     }
+    const prereleaseCatalog: ReleaseListPage = {
+      releases: [
+        makeRelease({ tag: 'v0.2.8-rc.1', name: '', body: '', prerelease: true, has_matching_asset: false }),
+        ...stableCatalog.releases,
+      ],
+      page: 1,
+      next_page: null,
+      has_more: false,
+      include_prerelease: true,
+    }
 
     const listReleases = vi
       .fn()
-      .mockResolvedValueOnce(page1)
-      .mockResolvedValueOnce(page2)
+      .mockResolvedValueOnce(stableCatalog)
+      .mockResolvedValueOnce(prereleaseCatalog)
       .mockRejectedValueOnce(new Error('GitHub rate limit'))
-    vi.spyOn(connection, 'getApi').mockReturnValue({ listReleases } as unknown as RefApi)
+      .mockResolvedValueOnce(prereleaseCatalog)
+    const checkUpdate = vi.fn().mockResolvedValue(makeStatus())
+    vi.spyOn(connection, 'getApi').mockReturnValue({ listReleases, checkUpdate } as unknown as RefApi)
 
-    await update.loadReleases(true)
-    expect(update.releases.map((r) => r.tag)).toEqual(['v0.2.7'])
-    expect(update.hasMore).toBe(true)
-
-    await update.loadMoreReleases()
+    await update.loadReleases()
+    expect(listReleases).toHaveBeenCalledTimes(1)
+    expect(listReleases).toHaveBeenNthCalledWith(1, { include_prerelease: false, summary_only: true })
     expect(update.releases.map((r) => r.tag)).toEqual(['v0.2.7', 'v0.2.6'])
-    expect(update.hasMore).toBe(false)
+    expect(update.releasesLoaded).toBe(true)
+    expect(update.releasesIncludePrerelease).toBe(false)
 
-    await update.loadReleases(true)
+    // Reusing cached catalog for the same include_prerelease value does not hit the API again.
+    await update.loadReleases()
+    expect(listReleases).toHaveBeenCalledTimes(1)
+
+    // Toggling includePrerelease forces a fresh catalog request.
+    await update.setIncludePrerelease(true)
+    expect(listReleases).toHaveBeenCalledTimes(2)
+    expect(listReleases).toHaveBeenNthCalledWith(2, { include_prerelease: true, summary_only: true })
+    expect(update.releases.map((r) => r.tag)).toEqual(['v0.2.8-rc.1', 'v0.2.7', 'v0.2.6'])
+    expect(update.releasesIncludePrerelease).toBe(true)
+
+    // checkForUpdates invalidates catalog cache; a failing reload keeps releasesError and allows retry.
+    await update.checkForUpdates(true, true)
+    expect(update.releasesLoaded).toBe(false)
+    await update.loadReleases()
+    expect(listReleases).toHaveBeenCalledTimes(3)
     expect(update.releasesError).toContain('GitHub rate limit')
+    expect(update.releasesLoaded).toBe(false)
+
+    await update.loadReleases({ force: true })
+    expect(listReleases).toHaveBeenCalledTimes(4)
+    expect(update.releasesError).toBeNull()
+    expect(update.releasesLoaded).toBe(true)
+
+    // Disconnecting clears the cached catalog.
+    connection.state = 'closed'
+    expect(update.releases).toEqual([])
+    expect(update.releasesLoaded).toBe(false)
+    expect(update.releasesIncludePrerelease).toBeNull()
   })
 
-  it('omits includePrerelease when useDefaultFilter is true and syncs server-resolved flag', async () => {
+  it('omits include_prerelease when useDefaultFilter is true and syncs server-resolved flag', async () => {
     const connection = useConnectionStore()
     const update = useUpdateStore()
 
-    const serverDefaultPage: ReleaseListPage = {
-      releases: [
-        {
-          tag: 'v0.2.8-rc.1',
-          name: 'v0.2.8-rc.1',
-          body: 'RC notes',
-          published_at: '2026-03-05T00:00:00Z',
-          html_url: 'https://example.com/v0.2.8-rc.1',
-          prerelease: true,
-          is_current: false,
-          has_matching_asset: true,
-        },
-      ],
+    const serverDefaultCatalog: ReleaseListPage = {
+      releases: [makeRelease({ tag: 'v0.2.8-rc.1', prerelease: true, body: '' })],
       page: 1,
-      next_page: 2,
-      has_more: true,
-      include_prerelease: true,
-    }
-    const page2: ReleaseListPage = {
-      releases: [],
-      page: 2,
       next_page: null,
       has_more: false,
       include_prerelease: true,
     }
-    const stablePage: ReleaseListPage = {
+    const stableCatalog: ReleaseListPage = {
       releases: [],
       page: 1,
       next_page: null,
@@ -165,25 +173,108 @@ describe('useUpdateStore', () => {
 
     const listReleases = vi
       .fn()
-      .mockResolvedValueOnce(serverDefaultPage)
-      .mockResolvedValueOnce(page2)
-      .mockResolvedValueOnce(stablePage)
+      .mockResolvedValueOnce(serverDefaultCatalog)
+      .mockResolvedValueOnce(stableCatalog)
     vi.spyOn(connection, 'getApi').mockReturnValue({ listReleases } as unknown as RefApi)
 
     connection.hello = { server_version: '0.2.7', protocol: 1, cwd: '/work' }
     update.initIncludePrereleaseForCurrentVersion()
     expect(update.includePrerelease).toBe(false)
 
-    await update.loadReleases(true, true)
-    expect(listReleases).toHaveBeenNthCalledWith(1, { page: 1, perPage: 10 })
+    await update.loadReleases({ useDefaultFilter: true })
+    expect(listReleases).toHaveBeenNthCalledWith(1, { summary_only: true })
     expect(update.includePrerelease).toBe(true)
+    expect(update.releasesLoaded).toBe(true)
+    expect(update.releasesIncludePrerelease).toBe(true)
 
-    await update.loadMoreReleases()
-    expect(listReleases).toHaveBeenNthCalledWith(2, { page: 2, perPage: 10, includePrerelease: true })
+    // Subsequent open with matching includePrerelease reuses cached catalog.
+    await update.loadReleases({ useDefaultFilter: true })
+    expect(listReleases).toHaveBeenCalledTimes(1)
 
     await update.setIncludePrerelease(false)
-    expect(listReleases).toHaveBeenNthCalledWith(3, { page: 1, perPage: 10, includePrerelease: false })
+    expect(listReleases).toHaveBeenNthCalledWith(2, { include_prerelease: false, summary_only: true })
     expect(update.includePrerelease).toBe(false)
+  })
+
+  it('fetches release notes on demand without caching, guards against stale responses, and clears on reload/reset', async () => {
+    const connection = useConnectionStore()
+    const update = useUpdateStore()
+    connection.state = 'open'
+
+    let resolveA!: (value: ReleaseSummary) => void
+    let resolveB!: (value: ReleaseSummary) => void
+    const detailA = makeRelease({ tag: 'v0.2.7', body: 'Notes A' })
+    const detailB = makeRelease({ tag: 'v0.2.6', body: 'Notes B', is_current: true })
+
+    const getReleaseNotes = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<ReleaseSummary>((resolve) => {
+            resolveA = resolve
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<ReleaseSummary>((resolve) => {
+            resolveB = resolve
+          }),
+      )
+      .mockRejectedValueOnce(new Error('Failed to fetch notes'))
+      .mockResolvedValueOnce(detailB)
+    const listReleases = vi.fn().mockResolvedValue({
+      releases: [makeRelease({ tag: 'v0.2.7', body: '' })],
+      page: 1,
+      next_page: null,
+      has_more: false,
+      include_prerelease: false,
+    } satisfies ReleaseListPage)
+    vi.spyOn(connection, 'getApi').mockReturnValue({ getReleaseNotes, listReleases } as unknown as RefApi)
+
+    // Rapid switch A -> B: B resolves first, late A must not overwrite B.
+    const reqA = update.loadReleaseNotes('v0.2.7')
+    expect(update.loadingReleaseDetail).toBe(true)
+    expect(update.releaseDetailTag).toBe('v0.2.7')
+    expect(update.selectedReleaseDetail).toBeNull()
+
+    const reqB = update.loadReleaseNotes('v0.2.6')
+    expect(update.releaseDetailTag).toBe('v0.2.6')
+    expect(update.selectedReleaseDetail).toBeNull()
+
+    resolveB(detailB)
+    await reqB
+    expect(update.selectedReleaseDetail).toEqual(detailB)
+    expect(update.loadingReleaseDetail).toBe(false)
+    expect(update.releaseDetailError).toBeNull()
+
+    resolveA(detailA)
+    await reqA
+    expect(update.releaseDetailTag).toBe('v0.2.6')
+    expect(update.selectedReleaseDetail).toEqual(detailB)
+
+    // Re-fetching the same tag always hits the network (no multi-item cache), and errors can be retried.
+    await update.loadReleaseNotes('v0.2.6')
+    expect(getReleaseNotes).toHaveBeenCalledTimes(3)
+    expect(update.releaseDetailError).toContain('Failed to fetch notes')
+    expect(update.loadingReleaseDetail).toBe(false)
+
+    await update.loadReleaseNotes('v0.2.6')
+    expect(getReleaseNotes).toHaveBeenCalledTimes(4)
+    expect(update.releaseDetailError).toBeNull()
+    expect(update.selectedReleaseDetail).toEqual(detailB)
+
+    // Reloading catalog clears detail state.
+    await update.loadReleases({ force: true })
+    expect(update.selectedReleaseDetail).toBeNull()
+    expect(update.releaseDetailTag).toBeNull()
+    expect(update.loadingReleaseDetail).toBe(false)
+    expect(update.releaseDetailError).toBeNull()
+
+    // Reset clears detail state as well.
+    update.reset()
+    expect(update.releases).toEqual([])
+    expect(update.releasesLoaded).toBe(false)
+    expect(update.selectedReleaseDetail).toBeNull()
   })
 
   it('sets applyingOverlay and reloads after disconnect + reconnect', async () => {

@@ -1,0 +1,16 @@
+{
+  "kind": "response",
+  "id": 68,
+  "ok": true,
+  "result": {
+    "tag": "v0.2.7",
+    "name": "v0.2.7",
+    "body": "### Highlights\n- Built-in updater and proxy support.",
+    "published_at": "2026-03-01T12:00:00Z",
+    "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.7",
+    "prerelease": false,
+    "is_current": false,
+    "has_matching_asset": true
+  },
+  "error": null
+}

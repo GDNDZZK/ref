@@ -77,6 +77,7 @@ Workspace::Workspace(refgui::cli::LaunchOptions options, QString settingsPath, Q
 		{
 			const bool hadResolved = invalidateResolvedSessions();
 			rebuildKnownSessions(hadResolved);
+			resetReleasesState();
 		}
 		emit connectionChanged();
 		emit backendChanged();

@@ -642,21 +642,39 @@ QJsonObject checkUpdate(bool force, std::optional<bool> includePrerelease)
 	return json;
 }
 
-QJsonObject listReleases(int page, int perPage, std::optional<bool> includePrerelease)
+QJsonObject listReleases(std::optional<int> page,
+                         std::optional<int> perPage,
+                         std::optional<bool> includePrerelease,
+                         std::optional<bool> summaryOnly)
 {
 	QJsonObject json = op(u"list_releases"_s);
-	if(page > 0)
+	const bool isSummaryOnly = summaryOnly.value_or(false);
+	if(!isSummaryOnly)
 	{
-		json.insert(u"page"_s, page);
-	}
-	if(perPage > 0)
-	{
-		json.insert(u"per_page"_s, perPage);
+		if(page && *page > 0)
+		{
+			json.insert(u"page"_s, *page);
+		}
+		if(perPage && *perPage > 0)
+		{
+			json.insert(u"per_page"_s, *perPage);
+		}
 	}
 	if(includePrerelease)
 	{
 		json.insert(u"include_prerelease"_s, *includePrerelease);
 	}
+	if(summaryOnly)
+	{
+		json.insert(u"summary_only"_s, *summaryOnly);
+	}
+	return json;
+}
+
+QJsonObject getReleaseNotes(const QString& tag)
+{
+	QJsonObject json = op(u"get_release_notes"_s);
+	json.insert(u"tag"_s, tag);
 	return json;
 }
 

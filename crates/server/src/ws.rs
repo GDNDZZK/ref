@@ -474,7 +474,10 @@ fn finish(hub: &Arc<Hub>, conn: &Arc<Conn>) {
 fn is_async_update_request(req: &Request) -> bool {
     matches!(
         req,
-        Request::CheckUpdate { .. } | Request::ListReleases { .. } | Request::ApplyUpdate { .. }
+        Request::CheckUpdate { .. }
+            | Request::ListReleases { .. }
+            | Request::GetReleaseNotes { .. }
+            | Request::ApplyUpdate { .. }
     )
 }
 
@@ -576,6 +579,10 @@ mod tests {
             page: None,
             per_page: None,
             include_prerelease: None,
+            summary_only: None,
+        }));
+        assert!(is_async_update_request(&Request::GetReleaseNotes {
+            tag: "v0.2.7".into(),
         }));
         assert!(is_async_update_request(&Request::ApplyUpdate {
             tag: None,
@@ -692,6 +699,7 @@ mod tests {
                 page: Some(1),
                 per_page: Some(10),
                 include_prerelease: Some(true),
+                summary_only: None,
             },
         )
         .await;
@@ -714,6 +722,246 @@ mod tests {
         assert!(ok, "{err:?}");
         assert_eq!(res["include_prerelease"], json!(true));
         assert_eq!(res["releases"], json!([]));
+
+        let _ = ws.close(None).await;
+        running.hub.shutdown.cancel();
+        let _ = running.task.await;
+        http_stop.cancel();
+        let _ = gh_server.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ws_list_releases_summary_only_and_get_release_notes_roundtrip() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_util::sync::CancellationToken;
+
+        type ClientWs = tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >;
+
+        async fn send_frame(ws: &mut ClientWs, id: u64, req: Request) {
+            let text = serde_json::to_string(&ClientFrame { id: Some(id), req }).unwrap();
+            ws.send(WsMsg::text(text)).await.unwrap();
+        }
+
+        async fn next_response(
+            ws: &mut ClientWs,
+            timeout: Duration,
+        ) -> (u64, bool, Value, Option<String>) {
+            let fut = async {
+                while let Some(msg) = ws.next().await {
+                    let Ok(WsMsg::Text(text)) = msg else {
+                        continue;
+                    };
+                    if let ServerFrame::Response {
+                        id,
+                        ok,
+                        result,
+                        error,
+                        ..
+                    } = serde_json::from_str(&text).unwrap()
+                    {
+                        return (id, ok, result, error);
+                    }
+                }
+                panic!("websocket closed before response");
+            };
+            tokio::time::timeout(timeout, fut)
+                .await
+                .expect("timed out waiting for response")
+        }
+
+        let index_hits = Arc::new(AtomicUsize::new(0));
+        let release_hits = Arc::new(AtomicUsize::new(0));
+        let index_hits_c = index_hits.clone();
+        let release_hits_c = release_hits.clone();
+
+        let index_json = json!({
+            "schema_version": 1,
+            "generated_at": "2026-12-14T00:00:00Z",
+            "latest_stable": "v0.2.7",
+            "latest_all": "v0.2.8-rc.1",
+            "releases": [
+                {
+                    "tag": "v0.2.8-rc.1",
+                    "prerelease": true,
+                    "published_at": "2026-12-14T00:00:00Z",
+                    "path": "releases/0/2/8/rc.1.json"
+                },
+                {
+                    "tag": "v0.2.7",
+                    "prerelease": false,
+                    "published_at": "2026-12-10T12:00:00Z",
+                    "path": "releases/0/2/7/release.json"
+                }
+            ]
+        })
+        .to_string();
+        let v027_json = json!({
+            "tag": "v0.2.7",
+            "name": "Ref 0.2.7",
+            "body": "## Release 0.2.7\n- On-demand notes.",
+            "published_at": "2026-12-10T12:00:00Z",
+            "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.7",
+            "prerelease": false,
+            "assets": []
+        })
+        .to_string();
+
+        let gh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gh_addr = gh_listener.local_addr().unwrap();
+        let http_stop = CancellationToken::new();
+        let gh_server = tokio::spawn({
+            let http_stop = http_stop.clone();
+            async move {
+                loop {
+                    let accepted = tokio::select! {
+                        r = gh_listener.accept() => r,
+                        _ = http_stop.cancelled() => break,
+                    };
+                    let Ok((mut stream, _)) = accepted else {
+                        break;
+                    };
+                    let index_hits_c = index_hits_c.clone();
+                    let release_hits_c = release_hits_c.clone();
+                    let index_json = index_json.clone();
+                    let v027_json = v027_json.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let (status, reason, body) = match path {
+                            "/index.json" => {
+                                index_hits_c.fetch_add(1, Ordering::SeqCst);
+                                (200, "OK", index_json)
+                            }
+                            "/releases/0/2/7/release.json" => {
+                                release_hits_c.fetch_add(1, Ordering::SeqCst);
+                                (200, "OK", v027_json)
+                            }
+                            _ => (404, "Not Found", r#"{"message":"Not Found"}"#.to_string()),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "ref-ws-release-notes-{}",
+            crate::util::random_hex(8)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg = ref_config::Config {
+            proxy: ref_config::ProxyConfig::Direct,
+            ..Default::default()
+        };
+        let mut opts = crate::HubOptions::new(dir.join("data"));
+        opts.home = None;
+        opts.state_dir = Some(dir.join("state"));
+        opts.config_loader = Arc::new(move |_| cfg.clone());
+        let (auth, _) = resolve_hosts(&["127.0.0.1".into()], String::new());
+        let running = crate::start(opts, "127.0.0.1", 0, auth).await.unwrap();
+        running.hub.update.set_api_base(format!("http://{gh_addr}"));
+
+        let ws_url = format!("ws://127.0.0.1:{}/", running.addr.port());
+        let (mut ws, _) = tokio_tungstenite::connect_async(ws_url).await.unwrap();
+
+        send_frame(
+            &mut ws,
+            1,
+            Request::Hello {
+                client: "test".into(),
+                version: ref_proto::PROTOCOL_VERSION,
+                cwd: dir.to_string_lossy().into(),
+                token: None,
+                notify: Vec::new(),
+                client_pid: None,
+                relaunch_args: None,
+                client_cwd: None,
+            },
+        )
+        .await;
+        let (id, ok, _, err) = next_response(&mut ws, Duration::from_secs(5)).await;
+        assert_eq!(id, 1);
+        assert!(ok, "{err:?}");
+
+        send_frame(
+            &mut ws,
+            2,
+            Request::ListReleases {
+                page: None,
+                per_page: None,
+                include_prerelease: Some(false),
+                summary_only: Some(true),
+            },
+        )
+        .await;
+        let (id, ok, res, err) = next_response(&mut ws, Duration::from_secs(5)).await;
+        assert_eq!(id, 2);
+        assert!(ok, "{err:?}");
+        let page: ref_proto::ReleaseListPage = serde_json::from_value(res).unwrap();
+        assert!(!page.has_more);
+        assert_eq!(page.page, 1);
+        assert_eq!(page.next_page, None);
+        assert!(!page.include_prerelease);
+        assert_eq!(page.releases.len(), 1);
+        assert_eq!(page.releases[0].tag, "v0.2.7");
+        assert_eq!(page.releases[0].body, "");
+        assert_eq!(page.releases[0].published_at, "2026-12-10T12:00:00Z");
+        assert_eq!(index_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(release_hits.load(Ordering::SeqCst), 0);
+
+        send_frame(
+            &mut ws,
+            3,
+            Request::GetReleaseNotes {
+                tag: "v0.2.7".into(),
+            },
+        )
+        .await;
+        let (id, ok, res, err) = next_response(&mut ws, Duration::from_secs(5)).await;
+        assert_eq!(id, 3);
+        assert!(ok, "{err:?}");
+        let summary: ref_proto::ReleaseSummary = serde_json::from_value(res).unwrap();
+        assert_eq!(summary.tag, "v0.2.7");
+        assert_eq!(summary.name, "Ref 0.2.7");
+        assert_eq!(summary.body, "## Release 0.2.7\n- On-demand notes.");
+        assert_eq!(summary.published_at, "2026-12-10T12:00:00Z");
+        assert_eq!(release_hits.load(Ordering::SeqCst), 1);
+
+        send_frame(
+            &mut ws,
+            4,
+            Request::GetReleaseNotes {
+                tag: "v9.9.9".into(),
+            },
+        )
+        .await;
+        let (id, ok, _, err) = next_response(&mut ws, Duration::from_secs(5)).await;
+        assert_eq!(id, 4);
+        assert!(!ok);
+        assert!(err.unwrap_or_default().contains("not found"));
 
         let _ = ws.close(None).await;
         running.hub.shutdown.cancel();

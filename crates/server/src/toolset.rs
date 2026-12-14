@@ -661,13 +661,34 @@ async fn ref_update_tool(
                     cfg.update.prerelease,
                 )
             });
-            match hub
-                .update
-                .list_releases(hub, &cwd, Some(page), Some(per_page), Some(include_pre))
-                .await
-            {
-                Ok(list) => ToolOutput::ok(format_release_list(&list, include_body)),
-                Err(e) => ToolOutput::err(format!("Failed to list releases: {e}")),
+            if include_body {
+                match hub
+                    .update
+                    .list_releases(
+                        hub,
+                        &cwd,
+                        Some(page),
+                        Some(per_page),
+                        Some(include_pre),
+                        false,
+                    )
+                    .await
+                {
+                    Ok(list) => ToolOutput::ok(format_release_list(&list, true)),
+                    Err(e) => ToolOutput::err(format!("Failed to list releases: {e}")),
+                }
+            } else {
+                match hub
+                    .update
+                    .list_releases(hub, &cwd, None, None, Some(include_pre), true)
+                    .await
+                {
+                    Ok(catalog) => {
+                        let paged = slice_release_catalog(catalog, page, per_page);
+                        ToolOutput::ok(format_release_list(&paged, false))
+                    }
+                    Err(e) => ToolOutput::err(format!("Failed to list releases: {e}")),
+                }
             }
         }
         "notes" => {
@@ -974,6 +995,27 @@ fn first_line_snippet(body: &str, max_chars: usize) -> Option<String> {
     }
 }
 
+fn slice_release_catalog(catalog: ReleaseListPage, page: u32, per_page: u32) -> ReleaseListPage {
+    let page = page.max(1);
+    let per_page = per_page.clamp(1, REF_UPDATE_MAX_PER_PAGE);
+    let total = catalog.releases.len();
+    let start_idx = ((page - 1) as usize).saturating_mul(per_page as usize);
+    let has_more = start_idx.saturating_add(per_page as usize) < total;
+    let releases = catalog
+        .releases
+        .into_iter()
+        .skip(start_idx)
+        .take(per_page as usize)
+        .collect();
+    ReleaseListPage {
+        releases,
+        page,
+        next_page: has_more.then_some(page.saturating_add(1)),
+        has_more,
+        include_prerelease: catalog.include_prerelease,
+    }
+}
+
 fn format_release_list(list: &ReleaseListPage, include_body: bool) -> String {
     let next_page = list
         .next_page
@@ -1025,7 +1067,10 @@ fn format_release_list(list: &ReleaseListPage, include_body: bool) -> String {
                 r.tag
             ));
         } else {
-            lines.push("  notes: (none)".to_string());
+            lines.push(format!(
+                "  (use action=\"notes\" with tag=\"{}\" for full release notes)",
+                r.tag
+            ));
         }
     }
     lines.join("\n")
@@ -1551,14 +1596,16 @@ mod tests {
                 {
                     "tag": "v99.2.7-rc.7",
                     "prerelease": true,
+                    "published_at": "2026-04-02T10:00:00Z",
                     "path": "releases/99/2/7/rc.7.json"
                 },
                 {
                     "tag": "v99.2.6",
                     "prerelease": false,
+                    "published_at": "2026-04-01T10:00:00Z",
                     "path": "releases/99/2/6/release.json"
                 }
-            ]
+            ],
         }))
         .unwrap();
 
@@ -1670,6 +1717,11 @@ mod tests {
         assert!(brief_p1.text.contains("next_page: 2"), "{}", brief_p1.text);
         assert!(
             brief_p1.text.contains("- v99.2.7-rc.7 (pre-release)"),
+            "{}",
+            brief_p1.text
+        );
+        assert!(
+            brief_p1.text.contains("published_at: 2026-04-02T10:00:00Z"),
             "{}",
             brief_p1.text
         );

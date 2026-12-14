@@ -653,6 +653,16 @@ fn requests() -> Samples<ClientFrame> {
                     page: Some(1),
                     per_page: Some(10),
                     include_prerelease: Some(false),
+                    summary_only: None,
+                },
+            ),
+        ),
+        (
+            "get_release_notes",
+            frame(
+                68,
+                Request::GetReleaseNotes {
+                    tag: "v0.2.7".into(),
                 },
             ),
         ),
@@ -1046,6 +1056,10 @@ fn server_frames() -> Samples<ServerFrame> {
                 65,
                 serde_json::to_value(release_list_page()).expect("release_list_page"),
             ),
+        ),
+        (
+            "response_get_release_notes",
+            response(68, json!(release_summary())),
         ),
         (
             "response_apply_update",

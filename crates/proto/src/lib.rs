@@ -1557,6 +1557,12 @@ pub enum Request {
         per_page: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         include_prerelease: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary_only: Option<bool>,
+    },
+    // Single GitHub release metadata and release notes by tag. -> `ReleaseSummary`
+    GetReleaseNotes {
+        tag: String,
     },
     // Download, verify, and apply a release update. -> `{status: UpdateStatusInfo}`
     ApplyUpdate {

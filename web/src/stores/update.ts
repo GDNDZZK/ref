@@ -1,4 +1,4 @@
-// Self-update state: status, paginated release catalog, actions, and restart/reload overlay.
+// Self-update state: status, cached release catalog, on-demand release notes, actions, and restart/reload overlay.
 
 import { defineStore } from 'pinia'
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
@@ -14,11 +14,15 @@ export interface ApplyingOverlay {
   toVersion: string
 }
 
-const DEFAULT_RELEASES_PER_PAGE = 10
+export interface LoadReleasesOptions {
+  includePrerelease?: boolean
+  force?: boolean
+  useDefaultFilter?: boolean
+}
+
 const APPLY_INITIAL_DELAY_MS = 1500
 const APPLY_POLL_INTERVAL_MS = 1500
 const APPLY_FALLBACK_RELOAD_MS = 8000
-
 const BUSY_PHASES: ReadonlySet<UpdatePhase> = new Set([
   'checking',
   'downloading',
@@ -47,12 +51,15 @@ export const useUpdateStore = defineStore('update', () => {
 
   const status = shallowRef<UpdateStatusInfo | null>(null)
   const releases = shallowRef<ReleaseSummary[]>([])
-  const page = ref(0)
-  const nextPage = ref<number | null>(null)
-  const hasMore = ref(false)
+  const releasesLoaded = ref(false)
+  const releasesIncludePrerelease = ref<boolean | null>(null)
   const includePrerelease = ref(false)
   const loadingReleases = ref(false)
   const releasesError = ref<string | null>(null)
+  const selectedReleaseDetail = shallowRef<ReleaseSummary | null>(null)
+  const releaseDetailTag = ref<string | null>(null)
+  const loadingReleaseDetail = ref(false)
+  const releaseDetailError = ref<string | null>(null)
   const checking = ref(false)
   const applyingOverlay = shallowRef<ApplyingOverlay | null>(null)
 
@@ -63,6 +70,7 @@ export const useUpdateStore = defineStore('update', () => {
   )
 
   let releasesSerial = 0
+  let detailGeneration = 0
   let ackedFromVersion: string | null = null
   let pollTimer: ReturnType<typeof setTimeout> | undefined
   let stopConnectionWatch: (() => void) | undefined
@@ -136,6 +144,23 @@ export const useUpdateStore = defineStore('update', () => {
     )
   }
 
+  function clearReleaseDetail(): void {
+    detailGeneration++
+    selectedReleaseDetail.value = null
+    releaseDetailTag.value = null
+    loadingReleaseDetail.value = false
+    releaseDetailError.value = null
+  }
+
+  function clearReleasesCatalog(): void {
+    releasesSerial++
+    releases.value = []
+    releasesLoaded.value = false
+    releasesIncludePrerelease.value = null
+    loadingReleases.value = false
+    releasesError.value = null
+  }
+
   async function checkForUpdates(
     force = true,
     includePrereleaseOverride?: boolean,
@@ -152,6 +177,7 @@ export const useUpdateStore = defineStore('update', () => {
         force,
         ...(effectivePrerelease !== undefined ? { includePrerelease: effectivePrerelease } : {}),
       })
+      releasesLoaded.value = false
       return await applyStatus(next)
     } catch (error) {
       notices.pushError(error)
@@ -161,39 +187,43 @@ export const useUpdateStore = defineStore('update', () => {
     }
   }
 
-  async function loadReleases(reset = true, useDefaultFilter = false): Promise<void> {
-    if (!reset && (!hasMore.value || loadingReleases.value)) return
+  async function loadReleases(includePrereleaseOrOptions?: boolean | LoadReleasesOptions): Promise<void> {
+    const options: LoadReleasesOptions =
+      typeof includePrereleaseOrOptions === 'boolean'
+        ? { includePrerelease: includePrereleaseOrOptions }
+        : (includePrereleaseOrOptions ?? {})
+
+    if (options.includePrerelease !== undefined) {
+      includePrerelease.value = options.includePrerelease
+    }
+
+    const wantPre = options.includePrerelease ?? includePrerelease.value
+    const force = options.force ?? false
+    const useDefaultFilter = options.useDefaultFilter ?? false
+
+    if (!force && releasesLoaded.value && releasesIncludePrerelease.value === wantPre) {
+      return
+    }
+
     const api = tryGetApi()
     if (!api) return
 
     const serial = ++releasesSerial
-    const targetPage = reset ? 1 : (nextPage.value ?? page.value + 1)
-    const omitFilter = reset && useDefaultFilter
     loadingReleases.value = true
     releasesError.value = null
 
     try {
       const result = await api.listReleases({
-        page: targetPage,
-        perPage: DEFAULT_RELEASES_PER_PAGE,
-        ...(omitFilter ? {} : { includePrerelease: includePrerelease.value }),
+        ...(useDefaultFilter ? {} : { include_prerelease: wantPre }),
+        summary_only: true,
       })
       if (serial !== releasesSerial) return
 
-      const seen = new Set<string>()
-      const merged: ReleaseSummary[] = []
-      const source = reset ? result.releases : [...releases.value, ...result.releases]
-      for (const item of source) {
-        if (seen.has(item.tag)) continue
-        seen.add(item.tag)
-        merged.push(item)
-      }
-
-      releases.value = merged
-      page.value = result.page
-      nextPage.value = result.next_page
-      hasMore.value = result.has_more
+      clearReleaseDetail()
+      releases.value = result.releases
       includePrerelease.value = result.include_prerelease
+      releasesIncludePrerelease.value = result.include_prerelease
+      releasesLoaded.value = true
     } catch (error) {
       if (serial !== releasesSerial) return
       releasesError.value = describeError(error)
@@ -204,8 +234,35 @@ export const useUpdateStore = defineStore('update', () => {
     }
   }
 
-  async function loadMoreReleases(): Promise<void> {
-    await loadReleases(false)
+  async function loadReleaseNotes(tag: string): Promise<void> {
+    const trimmed = tag.trim()
+    if (!trimmed) {
+      clearReleaseDetail()
+      return
+    }
+    const api = tryGetApi()
+    if (!api) return
+
+    const generation = ++detailGeneration
+    if (releaseDetailTag.value !== trimmed) {
+      selectedReleaseDetail.value = null
+    }
+    releaseDetailTag.value = trimmed
+    loadingReleaseDetail.value = true
+    releaseDetailError.value = null
+
+    try {
+      const detail = await api.getReleaseNotes(trimmed)
+      if (generation !== detailGeneration) return
+      selectedReleaseDetail.value = detail
+    } catch (error) {
+      if (generation !== detailGeneration) return
+      releaseDetailError.value = describeError(error)
+    } finally {
+      if (generation === detailGeneration) {
+        loadingReleaseDetail.value = false
+      }
+    }
   }
 
   function initIncludePrereleaseForCurrentVersion(): void {
@@ -215,7 +272,7 @@ export const useUpdateStore = defineStore('update', () => {
   async function setIncludePrerelease(enabled: boolean): Promise<void> {
     if (includePrerelease.value === enabled) return
     includePrerelease.value = enabled
-    await loadReleases(true)
+    await loadReleases({ includePrerelease: enabled, force: true })
   }
 
   async function applyUpdate(tag?: string): Promise<UpdateStatusInfo | null> {
@@ -289,19 +346,25 @@ export const useUpdateStore = defineStore('update', () => {
   function reset(): void {
     clearApplyWait()
     reloading = false
-    releasesSerial++
+    clearReleasesCatalog()
+    clearReleaseDetail()
     ackedFromVersion = null
     status.value = null
-    releases.value = []
-    page.value = 0
-    nextPage.value = null
-    hasMore.value = false
     includePrerelease.value = false
-    loadingReleases.value = false
-    releasesError.value = null
     checking.value = false
     applyingOverlay.value = null
   }
+
+  watch(
+    () => connection.state,
+    (next, prev) => {
+      if (prev === 'open' && next !== 'open') {
+        clearReleasesCatalog()
+        clearReleaseDetail()
+      }
+    },
+    { flush: 'sync' },
+  )
 
   onScopeDispose(() => {
     clearApplyWait()
@@ -310,12 +373,15 @@ export const useUpdateStore = defineStore('update', () => {
   return {
     status,
     releases,
-    page,
-    nextPage,
-    hasMore,
+    releasesLoaded,
+    releasesIncludePrerelease,
     includePrerelease,
     loadingReleases,
     releasesError,
+    selectedReleaseDetail,
+    releaseDetailTag,
+    loadingReleaseDetail,
+    releaseDetailError,
     checking,
     applyingOverlay,
     hasUpdate,
@@ -324,7 +390,8 @@ export const useUpdateStore = defineStore('update', () => {
     refreshStatus,
     checkForUpdates,
     loadReleases,
-    loadMoreReleases,
+    loadReleaseNotes,
+    clearReleaseDetail,
     initIncludePrereleaseForCurrentVersion,
     setIncludePrerelease,
     applyUpdate,

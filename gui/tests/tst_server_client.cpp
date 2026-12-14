@@ -381,6 +381,58 @@ private slots:
 		QVERIFY(!result->resolved.value(u"ses_missing"_s).has_value());
 		QCOMPARE(result->resolved.value(u"worker"_s), std::optional<QString>(u"ses_a1b2c3d4"_s));
 	}
+
+	void listReleasesSummaryAndGetReleaseNotesRoundtrip()
+	{
+		FakeBackend backend;
+		backend.onRequest = [&](const QJsonObject& request) {
+			const QString op = request.value(u"op"_s).toString();
+			if(op == u"list_releases"_s)
+			{
+				QVERIFY(!request.contains(u"page"_s));
+				QVERIFY(!request.contains(u"per_page"_s));
+				QCOMPARE(request.value(u"include_prerelease"_s).toBool(), true);
+				QCOMPARE(request.value(u"summary_only"_s).toBool(), true);
+				backend.respond(request,
+				                {{u"releases"_s, QJsonArray{QJsonObject{{u"tag"_s, u"v0.2.7-rc.8"_s},
+				                                                        {u"name"_s, u"v0.2.7-rc.8"_s},
+				                                                        {u"published_at"_s, u"2026-12-10T10:00:00Z"_s},
+				                                                        {u"html_url"_s, u"https://github.com/GDNDZZK/ref/releases/tag/v0.2.7-rc.8"_s},
+				                                                        {u"prerelease"_s, true},
+				                                                        {u"is_current"_s, false},
+				                                                        {u"has_matching_asset"_s, true}}}},
+				                 {u"page"_s, 1},
+				                 {u"has_more"_s, false},
+				                 {u"include_prerelease"_s, true}});
+				return;
+			}
+			QCOMPARE(op, u"get_release_notes"_s);
+			QCOMPARE(request.value(u"tag"_s).toString(), u"v0.2.7-rc.8"_s);
+			backend.respond(request,
+			                {{u"tag"_s, u"v0.2.7-rc.8"_s},
+			                 {u"name"_s, u"ref v0.2.7-rc.8"_s},
+			                 {u"body"_s, u"## Notes\n\n- On demand"_s},
+			                 {u"published_at"_s, u"2026-12-10T10:00:00Z"_s},
+			                 {u"html_url"_s, u"https://github.com/GDNDZZK/ref/releases/tag/v0.2.7-rc.8"_s},
+			                 {u"prerelease"_s, true},
+			                 {u"is_current"_s, false},
+			                 {u"has_matching_asset"_s, true}});
+		};
+		ServerClient client;
+		QVERIFY(open(client, backend));
+
+		const auto catalog = await(client.listReleases(std::nullopt, std::nullopt, true, true)).value();
+		QVERIFY(catalog);
+		QCOMPARE(catalog->releases.size(), 1);
+		QCOMPARE(catalog->releases.first().tag, u"v0.2.7-rc.8"_s);
+		QVERIFY(catalog->releases.first().body.isEmpty());
+
+		const auto notes = await(client.getReleaseNotes(u"v0.2.7-rc.8"_s)).value();
+		QVERIFY(notes);
+		QCOMPARE(notes->tag, u"v0.2.7-rc.8"_s);
+		QCOMPARE(notes->name, u"ref v0.2.7-rc.8"_s);
+		QCOMPARE(notes->body, u"## Notes\n\n- On demand"_s);
+	}
 };
 QTEST_GUILESS_MAIN(TestServerClient)
 #include "tst_server_client.moc"

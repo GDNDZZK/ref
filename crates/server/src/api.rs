@@ -575,14 +575,28 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             page,
             per_page,
             include_prerelease,
+            summary_only,
         } => {
             let cwd = conn.lock().cwd.clone();
             let list = hub
                 .update
-                .list_releases(hub, &cwd, page, per_page, include_prerelease)
+                .list_releases(
+                    hub,
+                    &cwd,
+                    page,
+                    per_page,
+                    include_prerelease,
+                    summary_only.unwrap_or(false),
+                )
                 .await?;
             serde_json::to_value(list)
                 .map_err(|e| format!("failed to serialize release list: {e}").into())
+        }
+        Request::GetReleaseNotes { tag } => {
+            let cwd = conn.lock().cwd.clone();
+            let summary = hub.update.get_release_notes(hub, &cwd, &tag).await?;
+            serde_json::to_value(summary)
+                .map_err(|e| format!("failed to serialize release summary: {e}").into())
         }
         Request::ApplyUpdate {
             tag,

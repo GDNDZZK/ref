@@ -97,7 +97,11 @@ QJsonObject restoreGroup(const QString& groupId);
 QJsonObject restoreGroupMember(const QString& groupId, const QString& sessionId);
 QJsonObject getUpdateStatus();
 QJsonObject checkUpdate(bool force = false, std::optional<bool> includePrerelease = std::nullopt);
-QJsonObject listReleases(int page = 1, int perPage = 10, std::optional<bool> includePrerelease = std::nullopt);
+QJsonObject listReleases(std::optional<int> page = 1,
+                         std::optional<int> perPage = 10,
+                         std::optional<bool> includePrerelease = std::nullopt,
+                         std::optional<bool> summaryOnly = std::nullopt);
+QJsonObject getReleaseNotes(const QString& tag);
 QJsonObject applyUpdate(const QString& tag = {}, std::optional<bool> includePrerelease = std::nullopt);
 QJsonObject ackUpdated();
 QJsonObject shutdown();

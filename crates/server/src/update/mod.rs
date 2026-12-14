@@ -513,7 +513,8 @@ impl UpdateManager {
         }
     }
 
-    /// Returns a paginated GitHub release list.
+    /// Returns a paginated GitHub release list, or the full lightweight catalog when
+    /// `summary_only` is `true`.
     pub async fn list_releases(
         &self,
         hub: &Arc<Hub>,
@@ -521,10 +522,22 @@ impl UpdateManager {
         page: Option<u32>,
         per_page: Option<u32>,
         include_prerelease: Option<bool>,
+        summary_only: bool,
     ) -> Result<ReleaseListPage, ApiError> {
         let cfg = crate::ops::load_config(hub, cwd).await?;
         let include_pre = resolve_include_prerelease(include_prerelease, cfg.update.prerelease);
         let base = self.api_base();
+        if summary_only {
+            return github::list_release_catalog(
+                &base,
+                &cfg.proxy,
+                include_pre,
+                ref_proto::APP_VERSION,
+                Some(&self.meta_cache),
+            )
+            .await
+            .map_err(|e| format!("{e:#}").into());
+        }
         let kind = self.layout.as_ref().map(|l| l.kind);
         github::list_releases(
             &base,
@@ -532,6 +545,29 @@ impl UpdateManager {
             page,
             per_page,
             include_pre,
+            ref_proto::APP_VERSION,
+            ref_proto::RELEASE_TARGET,
+            kind,
+            Some(&self.meta_cache),
+        )
+        .await
+        .map_err(|e| format!("{e:#}").into())
+    }
+
+    /// Fetches full release metadata and release notes for a specific `tag`.
+    pub async fn get_release_notes(
+        &self,
+        hub: &Arc<Hub>,
+        cwd: &str,
+        tag: &str,
+    ) -> Result<ReleaseSummary, ApiError> {
+        let cfg = crate::ops::load_config(hub, cwd).await?;
+        let base = self.api_base();
+        let kind = self.layout.as_ref().map(|l| l.kind);
+        github::get_release_summary(
+            &base,
+            &cfg.proxy,
+            tag,
             ref_proto::APP_VERSION,
             ref_proto::RELEASE_TARGET,
             kind,
@@ -983,11 +1019,13 @@ mod tests {
                 github::ReleaseIndexEntry {
                     tag: "v99.2.7-rc.8".into(),
                     prerelease: true,
+                    published_at: Some("2026-04-01T00:00:00Z".into()),
                     path: "releases/99/2/7/rc.8.json".into(),
                 },
                 github::ReleaseIndexEntry {
                     tag: "v99.2.6".into(),
                     prerelease: false,
+                    published_at: Some("2026-03-01T00:00:00Z".into()),
                     path: "releases/99/2/6/release.json".into(),
                 },
             ],
@@ -1091,7 +1129,7 @@ mod tests {
         let hub_pre = make_hub(true);
         let page_pre = hub_pre
             .update
-            .list_releases(&hub_pre, &cwd, Some(1), Some(10), None)
+            .list_releases(&hub_pre, &cwd, Some(1), Some(10), None, false)
             .await
             .unwrap();
         assert!(page_pre.include_prerelease);
@@ -1101,7 +1139,7 @@ mod tests {
         // Explicit `Some(false)` overrides `cfg.update.prerelease = true`.
         let page_override_false = hub_pre
             .update
-            .list_releases(&hub_pre, &cwd, Some(1), Some(10), Some(false))
+            .list_releases(&hub_pre, &cwd, Some(1), Some(10), Some(false), false)
             .await
             .unwrap();
         assert!(!page_override_false.include_prerelease);
@@ -1116,7 +1154,7 @@ mod tests {
         let expected_default = default_include_prerelease(ref_proto::APP_VERSION, false);
         let page_stable = hub_stable
             .update
-            .list_releases(&hub_stable, &cwd, Some(1), Some(10), None)
+            .list_releases(&hub_stable, &cwd, Some(1), Some(10), None, false)
             .await
             .unwrap();
         assert_eq!(page_stable.include_prerelease, expected_default);
@@ -1132,7 +1170,7 @@ mod tests {
         // Explicit `Some(true)` overrides `cfg.update.prerelease = false`.
         let page_override_true = hub_stable
             .update
-            .list_releases(&hub_stable, &cwd, Some(1), Some(10), Some(true))
+            .list_releases(&hub_stable, &cwd, Some(1), Some(10), Some(true), false)
             .await
             .unwrap();
         assert!(page_override_true.include_prerelease);
@@ -1143,6 +1181,21 @@ mod tests {
             .collect();
         assert_eq!(tags_override_true, vec!["v99.2.7-rc.8", "v99.2.6"]);
 
+        let catalog = hub_pre
+            .update
+            .list_releases(&hub_pre, &cwd, None, None, None, true)
+            .await
+            .unwrap();
+        assert!(!catalog.has_more);
+        assert_eq!(catalog.releases.len(), 2);
+        assert_eq!(catalog.releases[0].body, "");
+        assert_eq!(catalog.releases[0].published_at, "2026-04-01T00:00:00Z");
+        let notes = hub_pre
+            .update
+            .get_release_notes(&hub_pre, &cwd, "v99.2.7-rc.8")
+            .await
+            .unwrap();
+        assert_eq!(notes.body, "RC notes");
         stop.cancel();
         let _ = server.await;
         let _ = std::fs::remove_dir_all(&dir);

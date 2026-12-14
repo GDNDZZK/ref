@@ -555,4 +555,15 @@ Parsed<ReleaseListPage> parseReleaseListResult(const QJsonObject& result)
 	});
 }
 
+Parsed<ReleaseSummary> parseReleaseSummaryResult(const QJsonValue& result)
+{
+	return json::guarded([&] {
+		if(!result.isObject())
+		{
+			json::fail(u"result"_s, u"expected an object"_s);
+		}
+		return json::readReleaseSummary(json::Fields(result.toObject(), u"result"_s));
+	});
+}
+
 } // namespace refgui::proto

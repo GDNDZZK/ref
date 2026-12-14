@@ -33,8 +33,6 @@ Q_LOGGING_CATEGORY(lcWorkspaceUpdate, "refgui.app.workspace.update")
 constexpr qint64 ViewSnapshotTtlMs = 10 * 60 * 1000;        // 10 minutes
 constexpr qint64 PostUpdateClaimTtlMs = 5 * 60 * 1000;      // 5 minutes
 constexpr qint64 MaxFutureSkewMs = 60 * 1000;               // 1 minute
-constexpr int ReleasesPerPage = 10;
-
 QVariantMap updateStatusToMap(const refgui::proto::UpdateStatusInfo& status)
 {
 	QVariantMap map;
@@ -161,27 +159,44 @@ bool Workspace::updateChecking() const
 	return m_updateCheckInFlight || m_updateStatus.phase == u"checking"_s;
 }
 
+void Workspace::resetReleasesState()
+{
+	++m_releasesGeneration;
+	const bool changed = !m_releases.isEmpty()
+		|| m_releasesLoaded
+		|| m_releasesLoadedIncludePrerelease
+		|| m_releasesLoading
+		|| m_releasesLoadingIncludePrerelease
+		|| m_releasesIncludePrerelease
+		|| !m_releasesUseDefaultFilter
+		|| !m_releasesError.isEmpty();
+	m_releases.clear();
+	m_releasesLoaded = false;
+	m_releasesLoadedIncludePrerelease = false;
+	m_releasesLoading = false;
+	m_releasesLoadingIncludePrerelease = false;
+	m_releasesIncludePrerelease = false;
+	m_releasesUseDefaultFilter = true;
+	m_releasesError.clear();
+	clearReleaseDetail();
+	if(changed)
+	{
+		emit releasesChanged();
+	}
+}
+
 void Workspace::resetUpdateState()
 {
 	++m_updateGeneration;
-	++m_releasesGeneration;
 	m_updateStatus = {};
 	m_updateCheckInFlight = false;
 	m_updateApplyInFlight = false;
 	m_updateApplying = false;
 	m_postUpdateHandled = false;
 	m_postUpdateClaimInFlight = false;
-	m_releases.clear();
-	m_releasesPage = 1;
-	m_releasesNextPage = 1;
-	m_releasesHasMore = false;
-	m_releasesLoading = false;
-	m_releasesIncludePrerelease = false;
-	m_releasesUseDefaultFilter = true;
-	m_releasesError.clear();
 	emit updateStatusChanged();
 	emit updateApplyingChanged();
-	emit releasesChanged();
+	resetReleasesState();
 }
 
 void Workspace::fetchUpdateStatus()
@@ -238,6 +253,14 @@ QCoro::Task<> Workspace::runCheckUpdate(bool force, std::optional<bool> includeP
 	if(result)
 	{
 		self->applyUpdateStatus(*result, true);
+		if(self->m_dialog == u"update"_s)
+		{
+			self->loadReleases(true);
+		}
+		else
+		{
+			self->m_releasesLoaded = false;
+		}
 		co_return;
 	}
 	if(force && !refgui::client::isConnectionLost(result.error()))
@@ -264,6 +287,7 @@ QString Workspace::effectiveCurrentVersion() const
 
 void Workspace::prepareUpdateDialog()
 {
+	clearReleaseDetail();
 	m_releasesUseDefaultFilter = true;
 	const bool shouldInclude = isPrereleaseVersion(effectiveCurrentVersion());
 	if(m_releasesIncludePrerelease == shouldInclude)
@@ -274,38 +298,33 @@ void Workspace::prepareUpdateDialog()
 	emit releasesChanged();
 }
 
-void Workspace::loadReleases(bool reset)
+void Workspace::loadReleases(bool force)
 {
 	if(!m_connection.isConnected())
 	{
 		return;
 	}
-	if(!reset && (m_releasesLoading || !m_releasesHasMore))
+	const bool wantPre = m_releasesIncludePrerelease;
+	if(!force && m_releasesLoaded && m_releasesError.isEmpty() && m_releasesLoadedIncludePrerelease == wantPre)
 	{
 		return;
 	}
-	if(reset)
+	if(!force && m_releasesLoading && m_releasesLoadingIncludePrerelease == wantPre)
 	{
-		++m_releasesGeneration;
-		m_releases.clear();
-		m_releasesPage = 1;
-		m_releasesNextPage = 1;
-		m_releasesHasMore = false;
-		m_releasesError.clear();
+		return;
 	}
+	++m_releasesGeneration;
+	m_releases.clear();
+	m_releasesLoaded = false;
 	m_releasesLoading = true;
+	m_releasesLoadingIncludePrerelease = wantPre;
 	m_releasesError.clear();
+	clearReleaseDetail();
 	emit releasesChanged();
-	const int page = reset ? 1 : m_releasesNextPage;
-	const std::optional<bool> includePrerelease = (reset && m_releasesUseDefaultFilter)
+	const std::optional<bool> includePrerelease = m_releasesUseDefaultFilter
 		? std::nullopt
 		: std::optional<bool>(m_releasesIncludePrerelease);
-	runLoadReleases(page, includePrerelease, m_releasesGeneration);
-}
-
-void Workspace::loadMoreReleases()
-{
-	loadReleases(false);
+	runLoadReleases(includePrerelease, m_releasesGeneration);
 }
 
 void Workspace::setReleasesIncludePrerelease(bool enabled)
@@ -321,35 +340,101 @@ void Workspace::setReleasesIncludePrerelease(bool enabled)
 		loadReleases(true);
 		return;
 	}
+	m_releasesLoaded = false;
 	emit releasesChanged();
 }
 
-QCoro::Task<> Workspace::runLoadReleases(int page, std::optional<bool> includePrerelease, int generation)
+QCoro::Task<> Workspace::runLoadReleases(std::optional<bool> includePrerelease, int generation)
 {
 	const QPointer<Workspace> self(this);
-	const Result<refgui::proto::ReleaseListPage> result = co_await m_connection.backend().client().listReleases(page, ReleasesPerPage, includePrerelease);
-	if(!self || generation != self->m_releasesGeneration)
+	const Result<refgui::proto::ReleaseListPage> result =
+		co_await m_connection.backend().client().listReleases(std::nullopt, std::nullopt, includePrerelease, true);
+	if(!self || generation != self->m_releasesGeneration || !self->m_connection.isConnected())
 	{
 		co_return;
 	}
 	self->m_releasesLoading = false;
 	if(!result)
 	{
+		self->m_releasesLoaded = false;
 		self->m_releasesError = result.error().message;
 		emit self->releasesChanged();
 		co_return;
 	}
+	self->m_releases.reserve(result->releases.size());
 	for(const refgui::proto::ReleaseSummary& release : result->releases)
 	{
 		self->m_releases.append(releaseSummaryToMap(release));
 	}
-	self->m_releasesPage = static_cast<int>(result->page);
-	self->m_releasesHasMore = result->hasMore;
-	self->m_releasesNextPage = result->nextPage.has_value() ? static_cast<int>(*result->nextPage) : (self->m_releasesPage + 1);
+	self->m_releasesLoaded = true;
+	self->m_releasesLoadedIncludePrerelease = result->includePrerelease;
 	self->m_releasesIncludePrerelease = result->includePrerelease;
 	self->m_releasesUseDefaultFilter = false;
 	self->m_releasesError.clear();
 	emit self->releasesChanged();
+}
+
+void Workspace::clearReleaseDetail()
+{
+	++m_releaseDetailGen;
+	const bool changed = !m_releaseDetail.isEmpty()
+		|| !m_releaseDetailTag.isEmpty()
+		|| m_loadingReleaseDetail
+		|| !m_releaseDetailError.isEmpty();
+	m_releaseDetail.clear();
+	m_releaseDetailTag.clear();
+	m_loadingReleaseDetail = false;
+	m_releaseDetailError.clear();
+	if(changed)
+	{
+		emit releaseDetailChanged();
+	}
+}
+
+void Workspace::loadReleaseNotes(const QString& tag)
+{
+	const QString trimmedTag = tag.trimmed();
+	if(trimmedTag.isEmpty())
+	{
+		clearReleaseDetail();
+		return;
+	}
+	++m_releaseDetailGen;
+	m_releaseDetail.clear();
+	m_releaseDetailTag = trimmedTag;
+	m_releaseDetailError.clear();
+	if(!m_connection.isConnected())
+	{
+		m_loadingReleaseDetail = false;
+		m_releaseDetailError = refgui::client::NotConnected;
+		emit releaseDetailChanged();
+		return;
+	}
+	m_loadingReleaseDetail = true;
+	emit releaseDetailChanged();
+	runLoadReleaseNotes(trimmedTag, m_releaseDetailGen);
+}
+
+QCoro::Task<> Workspace::runLoadReleaseNotes(QString tag, int generation)
+{
+	const QPointer<Workspace> self(this);
+	const Result<refgui::proto::ReleaseSummary> result = co_await m_connection.backend().client().getReleaseNotes(tag);
+	if(!self || generation != self->m_releaseDetailGen || !self->m_connection.isConnected())
+	{
+		co_return;
+	}
+	self->m_loadingReleaseDetail = false;
+	if(!result)
+	{
+		self->m_releaseDetail.clear();
+		self->m_releaseDetailError = result.error().message;
+		emit self->releaseDetailChanged();
+		co_return;
+	}
+	self->m_releaseDetail = releaseSummaryToMap(*result);
+	self->m_releaseDetailTag = result->tag.isEmpty() ? tag : result->tag;
+	self->m_releaseDetailError.clear();
+	emit self->releaseDetailChanged();
 }
 
 void Workspace::applyUpdate(const QString& tag)

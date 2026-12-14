@@ -168,6 +168,10 @@ void checkResponseResult(const QString& name, const QJsonObject& result)
 	{
 		QVERIFY(parseReleaseListResult(result));
 	}
+	else if(name == u"response_get_release_notes")
+	{
+		QVERIFY(parseReleaseSummaryResult(result));
+	}
 }
 } // namespace
 
@@ -345,6 +349,17 @@ private slots:
 		QVERIFY(!request::checkUpdate(false).contains(u"include_prerelease"_s));
 		QCOMPARE(request::listReleases(1, 10, false), withoutId(u"list_releases"_s));
 		QVERIFY(!request::listReleases(1, 10).contains(u"include_prerelease"_s));
+		const QJsonObject summaryListReq = request::listReleases(std::nullopt, std::nullopt, true, true);
+		QCOMPARE(summaryListReq.value(u"op"_s).toString(), u"list_releases"_s);
+		QVERIFY(!summaryListReq.contains(u"page"_s));
+		QVERIFY(!summaryListReq.contains(u"per_page"_s));
+		QCOMPARE(summaryListReq.value(u"include_prerelease"_s).toBool(), true);
+		QCOMPARE(summaryListReq.value(u"summary_only"_s).toBool(), true);
+		const QJsonObject summaryOverridesPage = request::listReleases(2, 20, std::nullopt, true);
+		QVERIFY(!summaryOverridesPage.contains(u"page"_s));
+		QVERIFY(!summaryOverridesPage.contains(u"per_page"_s));
+		QCOMPARE(summaryOverridesPage.value(u"summary_only"_s).toBool(), true);
+		QCOMPARE(request::getReleaseNotes(u"v0.2.7"_s), withoutId(u"get_release_notes"_s));
 		QCOMPARE(request::applyUpdate(u"v0.2.7"_s), withoutId(u"apply_update"_s));
 		QVERIFY(!request::applyUpdate().contains(u"tag"_s));
 		QCOMPARE(request::applyUpdate(u"v0.2.7-rc.1"_s, true).value(u"include_prerelease"_s).toBool(), true);
@@ -874,6 +889,14 @@ private slots:
 		QVERIFY(page.releases.at(0).hasMatchingAsset);
 		QCOMPARE(page.releases.at(1).tag, u"v0.2.6"_s);
 		QVERIFY(page.releases.at(1).isCurrent);
+		const QJsonObject notesRes = fixtureObject(u"server_frame"_s, u"response_get_release_notes"_s).value(u"result"_s).toObject();
+		const ReleaseSummary summary = parsedOrFail(parseReleaseSummaryResult(notesRes));
+		QCOMPARE(summary.tag, u"v0.2.7"_s);
+		QVERIFY(!summary.isCurrent);
+		QVERIFY(summary.hasMatchingAsset);
+		QVERIFY(summary.body.contains(u"Built-in updater"_s));
+		QVERIFY(!parseReleaseSummaryResult(QJsonValue::Null));
+		QVERIFY(!parseReleaseSummaryResult(QJsonObject{{u"name"_s, u"missing tag"_s}}));
 
 		QVERIFY(!parseUpdateStatusResult({}));
 		QVERIFY(!parseUpdateStatusResult({{u"status"_s, QJsonObject{{u"current_version"_s, u"0.2.6"_s}, {u"total_bytes"_s, -1}}}}));

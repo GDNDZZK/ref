@@ -637,10 +637,12 @@ fn update_requests_and_frames_roundtrip() {
             page,
             per_page,
             include_prerelease,
+            summary_only,
         } => {
             assert_eq!(*page, None);
             assert_eq!(*per_page, None);
             assert_eq!(*include_prerelease, None);
+            assert_eq!(*summary_only, None);
         }
         other => panic!("not list_releases: {other:?}"),
     }
@@ -649,6 +651,47 @@ fn update_requests_and_frames_roundtrip() {
         json!({"id": 65, "op": "list_releases"})
     );
 
+    let catalog_req = ClientFrame {
+        id: Some(69),
+        req: Request::ListReleases {
+            page: None,
+            per_page: None,
+            include_prerelease: Some(true),
+            summary_only: Some(true),
+        },
+    };
+    let catalog_json = serde_json::to_value(&catalog_req).unwrap();
+    assert_eq!(
+        catalog_json,
+        json!({
+            "id": 69,
+            "op": "list_releases",
+            "include_prerelease": true,
+            "summary_only": true,
+        })
+    );
+    let catalog_back: ClientFrame = serde_json::from_value(catalog_json).unwrap();
+    match catalog_back.req {
+        Request::ListReleases { summary_only, .. } => assert_eq!(summary_only, Some(true)),
+        other => panic!("not list_releases: {other:?}"),
+    }
+
+    let notes: ClientFrame = serde_json::from_value(json!({
+        "id": 68,
+        "op": "get_release_notes",
+        "tag": "v0.2.7",
+    }))
+    .unwrap();
+    match &notes.req {
+        Request::GetReleaseNotes { tag } => assert_eq!(tag, "v0.2.7"),
+        other => panic!("not get_release_notes: {other:?}"),
+    }
+    let notes_encoded = serde_json::to_string(&notes).unwrap();
+    let notes_back: ClientFrame = serde_json::from_str(&notes_encoded).unwrap();
+    assert_eq!(
+        serde_json::to_value(&notes_back).unwrap(),
+        json!({"id": 68, "op": "get_release_notes", "tag": "v0.2.7"})
+    );
     let apply: ClientFrame = serde_json::from_value(json!({
         "id": 66,
         "op": "apply_update",

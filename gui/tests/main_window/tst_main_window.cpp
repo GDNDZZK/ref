@@ -116,6 +116,10 @@ public:
 	void setUpdateStatus(const QJsonObject& status) { m_updateStatus = status; }
 	void setReleasesPage(int page, const QJsonObject& payload) { m_releasesPages.insert(page, payload); }
 	void setReleasesPageForFilter(bool includePrerelease, int page, const QJsonObject& payload) { m_filteredReleasesPages.insert({includePrerelease, page}, payload); }
+	void setReleasesCatalog(const QJsonArray& releases) { m_releasesCatalog = releases; m_hasReleasesCatalog = true; }
+	void setReleasesCatalogForFilter(bool includePrerelease, const QJsonArray& releases) { m_filteredReleasesCatalog.insert(includePrerelease, releases); }
+	void setReleaseNotes(const QString& tag, const QJsonObject& summary) { m_releaseNotes.insert(tag, summary); }
+	void setReleaseNotesError(const QString& tag, const QString& error) { m_releaseNotesErrors.insert(tag, error); }
 	void setDefaultReleasesIncludePrerelease(bool enabled) { m_defaultReleasesIncludePrerelease = enabled; }
 	void pushUpdateStatus(const QJsonObject& status) { m_fake.send({{u"kind"_s, u"update_status"_s}, {u"status"_s, status}}); }
 	void pushUpdateApplying(const QString& fromVersion, const QString& toVersion, bool relaunch)
@@ -696,10 +700,26 @@ private:
 		else if(op == u"list_releases"_s)
 		{
 			m_updateRequests.append(request);
-			const int page = request.value(u"page"_s).toInt(1);
 			const bool includePrerelease = request.contains(u"include_prerelease"_s)
 				? request.value(u"include_prerelease"_s).toBool(false)
 				: defaultIncludePrerelease();
+			if(request.value(u"summary_only"_s).toBool(false)
+			   && (m_filteredReleasesCatalog.contains(includePrerelease) || m_hasReleasesCatalog))
+			{
+				const QJsonArray source = m_filteredReleasesCatalog.contains(includePrerelease)
+					? m_filteredReleasesCatalog.value(includePrerelease)
+					: m_releasesCatalog;
+				QJsonArray stripped;
+				for(const QJsonValue& val : source)
+				{
+					QJsonObject item = val.toObject();
+					item.remove(u"body"_s);
+					stripped.append(item);
+				}
+				m_fake.respond(request, QJsonObject{{u"releases"_s, stripped}, {u"page"_s, 1}, {u"has_more"_s, false}, {u"include_prerelease"_s, includePrerelease}});
+				return;
+			}
+			const int page = request.value(u"page"_s).toInt(1);
 			const auto filteredKey = std::make_pair(includePrerelease, page);
 			QJsonObject payload = m_filteredReleasesPages.contains(filteredKey)
 				? m_filteredReleasesPages.value(filteredKey)
@@ -713,6 +733,23 @@ private:
 				payload.insert(u"include_prerelease"_s, includePrerelease);
 			}
 			m_fake.respond(request, payload);
+		}
+		else if(op == u"get_release_notes"_s)
+		{
+			m_updateRequests.append(request);
+			const QString tag = request.value(u"tag"_s).toString();
+			const QString err = m_releaseNotesErrors.value(tag);
+			if(!err.isEmpty())
+			{
+				m_fake.fail(request, err);
+				return;
+			}
+			if(m_releaseNotes.contains(tag))
+			{
+				m_fake.respond(request, m_releaseNotes.value(tag));
+				return;
+			}
+			m_fake.fail(request, u"release not found: %1"_s.arg(tag));
 		}
 		else if(op == u"apply_update"_s)
 		{
@@ -792,6 +829,11 @@ private:
 	QMap<int, QJsonObject> m_releasesPages;
 	QMap<std::pair<bool, int>, QJsonObject> m_filteredReleasesPages;
 	QList<QJsonObject> m_updateRequests;
+	QJsonArray m_releasesCatalog;
+	bool m_hasReleasesCatalog = false;
+	QMap<bool, QJsonArray> m_filteredReleasesCatalog;
+	QMap<QString, QJsonObject> m_releaseNotes;
+	QMap<QString, QString> m_releaseNotesErrors;
 	int m_pinSeq = 0;
 	bool m_defaultReleasesIncludePrerelease = false;
 };
@@ -997,7 +1039,7 @@ private slots:
 	void sessionMessagesFoldRenderRichContentAndJumpToSource();
 	void queueStripScrollsManyRowsWithoutDelegateHeightTwitch();
 	void updateDialogSidebarBadgeSettingsAndConfigUpdateSectionWorkWithoutWarnings();
-	void updateDialogLoadMorePreservesScrollAndPrereleaseDefaultsSelectionAndPills();
+	void updateDialogCatalogSearchOnDemandNotesPrereleaseAndPills();
 	void sessionRowCloseButtonOnRow2KeepsRow1PinAndStatusStationary();
 	void loadOlderKeepsTopMessageAnchoredAndDelegatesNonOverlapping();
 	void floatingWindowCloseBypassesBusyGuardWhenUpdateApplying();
@@ -8095,28 +8137,25 @@ void TestMainWindow::updateDialogSidebarBadgeSettingsAndConfigUpdateSectionWorkW
 {
 	MainFixture f;
 	f.workspace->setQuitOnUpdateApplying(false);
-	f.stub.setReleasesPage(1, QJsonObject{{u"releases"_s, QJsonArray{QJsonObject{{u"tag"_s, u"v0.25.0"_s},
-	                                                                             {u"name"_s, u"ref v0.25.0"_s},
-	                                                                             {u"body"_s, u"## What's New\n\n- Built-in updater\n\n```sh\nref --version\n```"_s},
-	                                                                             {u"published_at"_s, u"2026-12-10T10:00:00Z"_s},
-	                                                                             {u"html_url"_s, u"https://github.com/GDNDZZK/ref/releases/tag/v0.25.0"_s},
-	                                                                             {u"prerelease"_s, false},
-	                                                                             {u"is_current"_s, false},
-	                                                                             {u"has_matching_asset"_s, true}}}},
-	                                      {u"page"_s, 1},
-	                                      {u"next_page"_s, 2},
-	                                      {u"has_more"_s, true}});
-	f.stub.setReleasesPage(2, QJsonObject{{u"releases"_s, QJsonArray{QJsonObject{{u"tag"_s, u"v0.24.0"_s},
-	                                                                             {u"name"_s, u"ref v0.24.0"_s},
-	                                                                             {u"body"_s, u"Initial baseline"_s},
-	                                                                             {u"published_at"_s, u"2026-11-20T10:00:00Z"_s},
-	                                                                             {u"html_url"_s, u"https://github.com/GDNDZZK/ref/releases/tag/v0.24.0"_s},
-	                                                                             {u"prerelease"_s, false},
-	                                                                             {u"is_current"_s, true},
-	                                                                             {u"has_matching_asset"_s, true}}}},
-	                                      {u"page"_s, 2},
-	                                      {u"has_more"_s, false}});
-
+	const QJsonObject rel25{{u"tag"_s, u"v0.25.0"_s},
+	                        {u"name"_s, u"ref v0.25.0"_s},
+	                        {u"body"_s, u"## What's New\n\n- Built-in updater\n\n```sh\nref --version\n```"_s},
+	                        {u"published_at"_s, u"2026-12-10T10:00:00Z"_s},
+	                        {u"html_url"_s, u"https://github.com/GDNDZZK/ref/releases/tag/v0.25.0"_s},
+	                        {u"prerelease"_s, false},
+	                        {u"is_current"_s, false},
+	                        {u"has_matching_asset"_s, true}};
+	const QJsonObject rel24{{u"tag"_s, u"v0.24.0"_s},
+	                        {u"name"_s, u"ref v0.24.0"_s},
+	                        {u"body"_s, u"Initial baseline"_s},
+	                        {u"published_at"_s, u"2026-11-20T10:00:00Z"_s},
+	                        {u"html_url"_s, u"https://github.com/GDNDZZK/ref/releases/tag/v0.24.0"_s},
+	                        {u"prerelease"_s, false},
+	                        {u"is_current"_s, true},
+	                        {u"has_matching_asset"_s, true}};
+	f.stub.setReleasesCatalog({rel25, rel24});
+	f.stub.setReleaseNotes(u"v0.25.0"_s, rel25);
+	f.stub.setReleaseNotes(u"v0.24.0"_s, rel24);
 	QQmlEngine engine;
 	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
 	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
@@ -8187,7 +8226,7 @@ void TestMainWindow::updateDialogSidebarBadgeSettingsAndConfigUpdateSectionWorkW
 	f.stub.pushUpdateStatus(availableStatus);
 	QTRY_COMPARE(settingsCheckBtn->property("text").toString(), u"Check"_s);
 
-	// UpdateDialog renders status topbar, left release catalog, right RichContent notes, Load More, and direct apply.
+	// UpdateDialog renders status topbar, full left release catalog, on-demand right RichContent notes, and direct apply.
 	f.workspace->openDialog(u"update"_s);
 	QQuickItem* updateDialog = nullptr;
 	QQuickItem* updatePanel = nullptr;
@@ -8199,23 +8238,25 @@ void TestMainWindow::updateDialogSidebarBadgeSettingsAndConfigUpdateSectionWorkW
 		       && qFuzzyCompare(updatePanel->scale(), 1.0)
 		       && qFuzzyCompare(updatePanel->property("dropOffset").toReal() + 1.0, 1.0);
 	}());
-	QTRY_COMPARE(f.workspace->releases().size(), 1);
+	QTRY_COMPARE(f.workspace->releases().size(), 2);
 	QQuickItem* catalogItem25 = nullptr;
+	QQuickItem* catalogItem24 = nullptr;
 	QTRY_VERIFY([&] {
 		catalogItem25 = findByName(window->contentItem(), u"releaseCatalogItem_v0.25.0"_s);
-		return catalogItem25 != nullptr && catalogItem25->isVisible() && catalogItem25->height() > 0.0;
+		catalogItem24 = findByName(window->contentItem(), u"releaseCatalogItem_v0.24.0"_s);
+		return catalogItem25 != nullptr && catalogItem25->isVisible() && catalogItem25->height() > 0.0
+		       && catalogItem24 != nullptr && catalogItem24->isVisible() && catalogItem24->height() > 0.0;
 	}());
 	auto* selectedRichContent = findByName(window->contentItem(), u"updateSelectedRichContent"_s);
 	auto* checkBtn = findByName(window->contentItem(), u"updateCheckButton"_s);
 	auto* applyBtn = findByName(window->contentItem(), u"updateApplyButton"_s);
 	auto* prereleaseSwitch = findByName(window->contentItem(), u"updatePrereleaseSwitch"_s);
-	auto* loadMoreBtn = findByName(window->contentItem(), u"updateLoadMoreButton"_s);
 	QVERIFY(selectedRichContent != nullptr);
 	QVERIFY(checkBtn != nullptr);
 	QVERIFY(applyBtn != nullptr);
 	QVERIFY(prereleaseSwitch != nullptr);
-	QVERIFY(loadMoreBtn != nullptr);
-	QTRY_COMPARE(updateDialog->property("selectedTag").toString(), u"v0.25.0"_s);
+	QCOMPARE(findByName(window->contentItem(), u"updateLoadMoreButton"_s), nullptr);
+	QTRY_COMPARE(updateDialog->property("selectedTag").toString(), u"v0.24.0"_s); // isCurrent is v0.24.0
 	auto* progressSection = findByName(updateDialog, u"updateProgressSection"_s);
 	QVERIFY(progressSection != nullptr);
 	QVERIFY(!progressSection->isVisible());
@@ -8227,26 +8268,16 @@ void TestMainWindow::updateDialogSidebarBadgeSettingsAndConfigUpdateSectionWorkW
 	QTRY_VERIFY(selectedRichContent->isVisible() && selectedRichContent->height() > 0.0);
 	QTRY_VERIFY(findItem(selectedRichContent, [](QQuickItem* item) {
 		return QByteArray(item->metaObject()->className()).startsWith("ProseText_QMLTYPE")
-		       && item->property("text").toString().contains(u"Built-in updater"_s);
-	}) != nullptr);
-
-	// Load page 2, keep selection on v0.25.0, then switch to v0.24.0 and verify RichContent updates cleanly.
-	QTRY_VERIFY(loadMoreBtn->isVisible() && loadMoreBtn->width() > 0.0 && loadMoreBtn->height() > 0.0);
-	clickCenter(loadMoreBtn);
-	QTRY_COMPARE(f.workspace->releases().size(), 2);
-	QQuickItem* catalogItem24 = nullptr;
-	QTRY_VERIFY([&] {
-		catalogItem24 = findByName(window->contentItem(), u"releaseCatalogItem_v0.24.0"_s);
-		return catalogItem24 != nullptr && catalogItem24->isVisible() && catalogItem24->height() > 0.0;
-	}());
-	QCOMPARE(updateDialog->property("selectedTag").toString(), u"v0.25.0"_s);
-	clickCenter(catalogItem24);
-	QTRY_COMPARE(updateDialog->property("selectedTag").toString(), u"v0.24.0"_s);
-	QTRY_VERIFY(findItem(selectedRichContent, [](QQuickItem* item) {
-		return QByteArray(item->metaObject()->className()).startsWith("ProseText_QMLTYPE")
 		       && item->property("text").toString().contains(u"Initial baseline"_s);
 	}) != nullptr);
 
+	// Clicking v0.25.0 fetches its release notes on demand and updates RichContent cleanly.
+	clickCenter(catalogItem25);
+	QTRY_COMPARE(updateDialog->property("selectedTag").toString(), u"v0.25.0"_s);
+	QTRY_VERIFY(findItem(selectedRichContent, [](QQuickItem* item) {
+		return QByteArray(item->metaObject()->className()).startsWith("ProseText_QMLTYPE")
+		       && item->property("text").toString().contains(u"Built-in updater"_s);
+	}) != nullptr);
 	// Clicking Update now triggers apply_update directly with no confirmation banner.
 	QVERIFY(applyBtn->isVisible() && applyBtn->isEnabled());
 	clickCenter(applyBtn);
@@ -8313,7 +8344,7 @@ void TestMainWindow::updateDialogSidebarBadgeSettingsAndConfigUpdateSectionWorkW
 	QVERIFY2(warningSpy.isEmpty(), "Updater UI (Sidebar/Settings/UpdateDialog/ConfigDialog) emitted QML warnings");
 }
 
-void TestMainWindow::updateDialogLoadMorePreservesScrollAndPrereleaseDefaultsSelectionAndPills()
+void TestMainWindow::updateDialogCatalogSearchOnDemandNotesPrereleaseAndPills()
 {
 	MainFixture f;
 	f.workspace->setQuitOnUpdateApplying(false);
@@ -8343,30 +8374,35 @@ void TestMainWindow::updateDialogLoadMorePreservesScrollAndPrereleaseDefaultsSel
 	};
 
 	const QString recentIso = QDateTime::currentDateTimeUtc().addSecs(-120).toString(Qt::ISODate);
-	QJsonArray prePage1;
-	prePage1.append(makeRelease(u"v0.2.7-rc.8"_s, true, false, recentIso, u"Newest rc release"_s));
-	prePage1.append(makeRelease(u"v0.2.7-rc.7"_s, true, true, u"2026-12-12T10:15:30Z"_s, u"Current rc release"_s));
-	prePage1.append(makeRelease(u"v0.2.6"_s, false, false, u"2026-12-01T08:00:00Z"_s, u"Stable 0.2.6"_s));
+	QJsonArray preCatalog;
+	const auto addPre = [&](const QString& tag, bool prerelease, bool isCurrent, const QString& publishedAt, const QString& body) {
+		const QJsonObject rel = makeRelease(tag, prerelease, isCurrent, publishedAt, body);
+		preCatalog.append(rel);
+		f.stub.setReleaseNotes(tag, rel);
+	};
+	addPre(u"v0.2.7-rc.8"_s, true, false, recentIso, u"Newest rc release"_s);
+	addPre(u"v0.2.7-rc.7"_s, true, true, u"2026-12-12T10:15:30Z"_s, u"Current rc release"_s);
+	addPre(u"v0.2.6"_s, false, false, u"2026-12-01T08:00:00Z"_s, u"Stable 0.2.6"_s);
 	for(int i = 5; i >= 0; --i)
 	{
-		prePage1.append(makeRelease(u"v0.2.%1"_s.arg(i), false, false, u"2026-11-%1T08:00:00Z"_s.arg(10 + i, 2, 10, u'0'), u"Older release"_s));
+		addPre(u"v0.2.%1"_s.arg(i), false, false, u"2026-11-%1T08:00:00Z"_s.arg(10 + i, 2, 10, u'0'), u"Older release"_s);
 	}
-	for(int i = 9; i >= 7; --i)
+	for(int i = 9; i >= 4; --i)
 	{
-		prePage1.append(makeRelease(u"v0.1.%1"_s.arg(i), false, false, u"2026-10-%1T08:00:00Z"_s.arg(10 + i, 2, 10, u'0'), u"Older 0.1 release"_s));
+		addPre(u"v0.1.%1"_s.arg(i), false, false, u"2026-10-%1T08:00:00Z"_s.arg(10 + i, 2, 10, u'0'), u"Older 0.1 release"_s);
 	}
-	QJsonArray prePage2;
-	prePage2.append(makeRelease(u"v0.1.6"_s, false, false, u"2026-10-06T08:00:00Z"_s, u"Page 2 item A"_s));
-	prePage2.append(makeRelease(u"v0.1.5"_s, false, false, u"2026-10-05T08:00:00Z"_s, u"Page 2 item B"_s));
-	prePage2.append(makeRelease(u"v0.1.4"_s, false, false, u"2026-10-04T08:00:00Z"_s, u"Page 2 item C"_s));
-	QJsonArray stablePage1;
-	stablePage1.append(makeRelease(u"v0.2.6"_s, false, false, u"2026-12-01T08:00:00Z"_s, u"Stable 0.2.6"_s));
-	stablePage1.append(makeRelease(u"v0.2.5"_s, false, false, u"2026-11-15"_s, u"Date-only stable"_s));
-	stablePage1.append(makeRelease(u"v0.2.4"_s, false, false, u"2026-11-01T08:00:00Z"_s, u"Stable 0.2.4"_s));
+	QJsonArray stableCatalog;
+	const auto addStable = [&](const QString& tag, const QString& publishedAt, const QString& body) {
+		const QJsonObject rel = makeRelease(tag, false, false, publishedAt, body);
+		stableCatalog.append(rel);
+		f.stub.setReleaseNotes(tag, rel);
+	};
+	addStable(u"v0.2.6"_s, u"2026-12-01T08:00:00Z"_s, u"Stable 0.2.6"_s);
+	addStable(u"v0.2.5"_s, u"2026-11-15"_s, u"Date-only stable"_s);
+	addStable(u"v0.2.4"_s, u"2026-11-01T08:00:00Z"_s, u"Stable 0.2.4"_s);
 
-	f.stub.setReleasesPageForFilter(true, 1, QJsonObject{{u"releases"_s, prePage1}, {u"page"_s, 1}, {u"next_page"_s, 2}, {u"has_more"_s, true}});
-	f.stub.setReleasesPageForFilter(true, 2, QJsonObject{{u"releases"_s, prePage2}, {u"page"_s, 2}, {u"has_more"_s, false}});
-	f.stub.setReleasesPageForFilter(false, 1, QJsonObject{{u"releases"_s, stablePage1}, {u"page"_s, 1}, {u"has_more"_s, false}});
+	f.stub.setReleasesCatalogForFilter(true, preCatalog);
+	f.stub.setReleasesCatalogForFilter(false, stableCatalog);
 	const QJsonObject prereleaseStatus = makeStatus(u"0.2.7-rc.7"_s, u"v0.2.6"_s);
 	f.stub.setUpdateStatus(prereleaseStatus);
 	f.stub.pushUpdateStatus(prereleaseStatus);
@@ -8404,6 +8440,15 @@ void TestMainWindow::updateDialogLoadMorePreservesScrollAndPrereleaseDefaultsSel
 		QTest::mouseMove(window, pt);
 		QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, pt);
 	};
+	const auto countRequests = [&](const QString& op) {
+		int count = 0;
+		for(const QJsonObject& req : f.stub.updateRequests())
+		{
+			if(req.value(u"op"_s).toString() == op)
+				++count;
+		}
+		return count;
+	};
 	const auto waitUpdateDialog = [&](QQuickItem*& dlg) {
 		dlg = nullptr;
 		QTRY_VERIFY([&] {
@@ -8416,7 +8461,8 @@ void TestMainWindow::updateDialogLoadMorePreservesScrollAndPrereleaseDefaultsSel
 		}());
 	};
 
-	// 1) Opening UpdateDialog on a prerelease build defaults switch ON and selects isCurrent over latestTag.
+	// 1) Opening UpdateDialog on a prerelease build defaults switch ON, loads full catalog via summary_only, and fetches notes on demand.
+	f.stub.clearUpdateRequests();
 	f.workspace->openDialog(u"update"_s);
 	QQuickItem* updateDialog = nullptr;
 	waitUpdateDialog(updateDialog);
@@ -8425,15 +8471,25 @@ void TestMainWindow::updateDialogLoadMorePreservesScrollAndPrereleaseDefaultsSel
 		return;
 	}
 	QTRY_VERIFY(f.workspace->releasesIncludePrerelease());
-	QTRY_COMPARE(f.workspace->releases().size(), prePage1.size());
+	QTRY_COMPARE(f.workspace->releases().size(), preCatalog.size());
+	QCOMPARE(countRequests(u"list_releases"_s), 1);
 	auto* prereleaseSwitch = findByName(updateDialog, u"updatePrereleaseSwitch"_s);
 	auto* catalogList = findByName(updateDialog, u"updateCatalogList"_s);
-	auto* loadMoreBtn = findByName(updateDialog, u"updateLoadMoreButton"_s);
+	auto* searchInput = findByName(updateDialog, u"updateCatalogSearchInput"_s);
+	auto* searchClear = findByName(updateDialog, u"updateCatalogSearchClear"_s);
 	auto* checkBtn = findByName(updateDialog, u"updateCheckButton"_s);
 	auto* detailDateText = findByName(updateDialog, u"updateSelectedDateText"_s);
-	QVERIFY(prereleaseSwitch && catalogList && loadMoreBtn && checkBtn && detailDateText);
+	auto* selectedRichContent = findByName(updateDialog, u"updateSelectedRichContent"_s);
+	QVERIFY(prereleaseSwitch && catalogList && searchInput && searchClear && checkBtn && detailDateText && selectedRichContent);
+	QCOMPARE(findByName(updateDialog, u"updateLoadMoreButton"_s), nullptr);
 	QVERIFY(prereleaseSwitch->property("checked").toBool());
 	QTRY_COMPARE(updateDialog->property("selectedTag").toString(), u"v0.2.7-rc.7"_s);
+	QTRY_VERIFY(!f.workspace->loadingReleaseDetail());
+	QCOMPARE(f.workspace->releaseDetailTag(), u"v0.2.7-rc.7"_s);
+	QTRY_VERIFY(findItem(selectedRichContent, [](QQuickItem* item) {
+		return QByteArray(item->metaObject()->className()).startsWith("ProseText_QMLTYPE")
+		       && item->property("text").toString().contains(u"Current rc release"_s);
+	}) != nullptr);
 	const QString dateFormat = QCoreApplication::translate("Format", "MMM d, yyyy");
 	const QDateTime rc7Local = QDateTime::fromString(u"2026-12-12T10:15:30Z"_s, Qt::ISODate).toLocalTime();
 	const QString expectedRc7Date = QLocale().toString(rc7Local.date(), dateFormat) + u' ' + rc7Local.time().toString(u"HH:mm:ss"_s);
@@ -8464,20 +8520,22 @@ void TestMainWindow::updateDialogLoadMorePreservesScrollAndPrereleaseDefaultsSel
 	QVERIFY(!stable26PrePill->isVisible());
 	QVERIFY(stable26StablePill->isVisible());
 
-	// 2) Scroll catalog down near the bottom to auto-load page 2 while preserving contentY and selection.
-	QTRY_VERIFY(catalogList->property("contentHeight").toReal() > catalogList->height() + 40.0);
-	const qreal originY = catalogList->property("originY").toReal();
-	const qreal maxScroll = originY + catalogList->property("contentHeight").toReal() - catalogList->height();
-	const qreal targetScroll = std::max<qreal>(originY + 20.0, maxScroll - 40.0);
-	QVERIFY(targetScroll > originY + 10.0);
-	catalogList->setProperty("contentY", targetScroll);
-	QTRY_COMPARE(f.workspace->releases().size(), prePage1.size() + prePage2.size());
-	QVERIFY2(qAbs(catalogList->property("contentY").toReal() - targetScroll) < 2.0,
-	         qPrintable(u"Infinite-scroll load reset catalog contentY from %1 to %2"_s
-	                        .arg(targetScroll)
-	                        .arg(catalogList->property("contentY").toReal())));
+	// 2) Search filter narrows left catalog without dropping selection or falsely marking Latest, and clears cleanly.
+	const int detailCountBeforeFilter = countRequests(u"get_release_notes"_s);
+	searchInput->setProperty("text", u"0.2.6"_s);
+	QTRY_VERIFY([&] {
+		itemStable26 = findByName(catalogList, u"releaseCatalogItem_v0.2.6"_s);
+		return itemStable26 != nullptr && itemStable26->isVisible()
+		       && findByName(catalogList, u"releaseCatalogItem_v0.2.7-rc.8"_s) == nullptr;
+	}());
+	QVERIFY(!findByName(itemStable26, u"releaseCatalogPillLatest"_s)->isVisible());
 	QCOMPARE(updateDialog->property("selectedTag").toString(), u"v0.2.7-rc.7"_s);
-	// 3) Manual Check for updates respects current prerelease switch.
+	QCOMPARE(countRequests(u"get_release_notes"_s), detailCountBeforeFilter);
+	QTRY_VERIFY(searchClear->isVisible());
+	clickCenter(searchClear);
+	QTRY_VERIFY(findByName(catalogList, u"releaseCatalogItem_v0.2.7-rc.8"_s) != nullptr);
+
+	// 3) Manual Check for updates respects current prerelease switch and force-reloads catalog.
 	f.stub.clearUpdateRequests();
 	clickCenter(checkBtn);
 	QTRY_VERIFY([&] {
@@ -8491,20 +8549,26 @@ void TestMainWindow::updateDialogLoadMorePreservesScrollAndPrereleaseDefaultsSel
 		return false;
 	}());
 	QTRY_VERIFY(!f.workspace->updateBusy());
+	QTRY_COMPARE(countRequests(u"list_releases"_s), 1);
+	QTRY_VERIFY(!f.workspace->releasesLoading());
+	QTRY_VERIFY(!f.workspace->loadingReleaseDetail());
 
-	// 4) Toggling prerelease OFF re-applies default selection to newest stable (list[0]) and shows Stable + Latest pills.
+	// 4) Toggling prerelease OFF forces catalog reload, selects newest stable (list[0]), and fetches notes + supports error retry.
 	clickCenter(prereleaseSwitch);
 	QTRY_VERIFY(!f.workspace->releasesIncludePrerelease());
-	QTRY_COMPARE(f.workspace->releases().size(), stablePage1.size());
+	QTRY_COMPARE(f.workspace->releases().size(), stableCatalog.size());
 	QTRY_COMPARE(updateDialog->property("selectedTag").toString(), u"v0.2.6"_s);
 	auto* detailStablePill = findByName(updateDialog, u"updateSelectedStablePill"_s);
 	QVERIFY(detailStablePill != nullptr && detailStablePill->isVisible());
 	QQuickItem* stableTopItem = nullptr;
 	QQuickItem* stableDateOnlyItem = nullptr;
+	QQuickItem* stable24Item = nullptr;
 	QTRY_VERIFY([&] {
 		stableTopItem = findByName(catalogList, u"releaseCatalogItem_v0.2.6"_s);
 		stableDateOnlyItem = findByName(catalogList, u"releaseCatalogItem_v0.2.5"_s);
-		return stableTopItem != nullptr && stableDateOnlyItem != nullptr && stableTopItem->isVisible() && stableDateOnlyItem->isVisible();
+		stable24Item = findByName(catalogList, u"releaseCatalogItem_v0.2.4"_s);
+		return stableTopItem != nullptr && stableDateOnlyItem != nullptr && stable24Item != nullptr
+		       && stableTopItem->isVisible() && stableDateOnlyItem->isVisible() && stable24Item->isVisible();
 	}());
 	QVERIFY(findByName(stableTopItem, u"releaseCatalogPillLatest"_s)->isVisible());
 	QVERIFY(findByName(stableTopItem, u"releaseCatalogPillStable"_s)->isVisible());
@@ -8512,7 +8576,24 @@ void TestMainWindow::updateDialogLoadMorePreservesScrollAndPrereleaseDefaultsSel
 	QTRY_COMPARE(updateDialog->property("selectedTag").toString(), u"v0.2.5"_s);
 	QTRY_COMPARE(detailDateText->property("text").toString(), QLocale().toString(QDate(2026, 11, 15), dateFormat));
 
-	// 5) Reopening UpdateDialog re-derives prerelease default from currentVersion (no userToggled persistence).
+	f.stub.setReleaseNotesError(u"v0.2.4"_s, u"Temporary release fetch error"_s);
+	clickCenter(stable24Item);
+	QTRY_COMPARE(updateDialog->property("selectedTag").toString(), u"v0.2.4"_s);
+	auto* detailErrNotice = findByName(updateDialog, u"updateDetailErrorNotice"_s);
+	auto* detailRetryBtn = findByName(updateDialog, u"updateDetailRetryButton"_s);
+	QVERIFY(detailErrNotice && detailRetryBtn);
+	QTRY_VERIFY(detailErrNotice->isVisible());
+	QVERIFY(!selectedRichContent->isVisible());
+	f.stub.setReleaseNotesError(u"v0.2.4"_s, {});
+	clickCenter(detailRetryBtn);
+	QTRY_VERIFY(!detailErrNotice->isVisible());
+	QTRY_VERIFY(selectedRichContent->isVisible());
+	QTRY_VERIFY(findItem(selectedRichContent, [](QQuickItem* item) {
+		return QByteArray(item->metaObject()->className()).startsWith("ProseText_QMLTYPE")
+		       && item->property("text").toString().contains(u"Stable 0.2.4"_s);
+	}) != nullptr);
+
+	// 5) Reopening UpdateDialog re-derives prerelease default; reopening with same filter reuses cached catalog while still fetching notes fresh.
 	f.workspace->closeDialog();
 	QTRY_COMPARE(findByName(window->contentItem(), u"updateDialog"_s), nullptr);
 	f.workspace->openDialog(u"update"_s);
@@ -8523,6 +8604,20 @@ void TestMainWindow::updateDialogLoadMorePreservesScrollAndPrereleaseDefaultsSel
 	}
 	QTRY_VERIFY(f.workspace->releasesIncludePrerelease());
 	QTRY_COMPARE(updateDialog->property("selectedTag").toString(), u"v0.2.7-rc.7"_s);
+	QTRY_VERIFY(!f.workspace->loadingReleaseDetail());
+
+	f.workspace->closeDialog();
+	QTRY_COMPARE(findByName(window->contentItem(), u"updateDialog"_s), nullptr);
+	f.stub.clearUpdateRequests();
+	f.workspace->openDialog(u"update"_s);
+	waitUpdateDialog(updateDialog);
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+	QTRY_VERIFY(!f.workspace->loadingReleaseDetail());
+	QCOMPARE(countRequests(u"list_releases"_s), 0); // cached catalog reused
+	QCOMPARE(countRequests(u"get_release_notes"_s), 1); // single release notes never cached
 
 	// 6) Stable (0.2.7) and dev (0.2.7-dev) builds default prerelease switch OFF.
 	f.workspace->closeDialog();
@@ -8565,7 +8660,7 @@ void TestMainWindow::updateDialogLoadMorePreservesScrollAndPrereleaseDefaultsSel
 		return;
 	}
 	QTRY_VERIFY(!f.workspace->releasesIncludePrerelease());
-	QVERIFY2(warningSpy.isEmpty(), "UpdateDialog scroll/prerelease/selection/pills test emitted QML warnings");
+	QVERIFY2(warningSpy.isEmpty(), "UpdateDialog catalog/search/on-demand/prerelease/pills test emitted QML warnings");
 }
 
 void TestMainWindow::sessionRowCloseButtonOnRow2KeepsRow1PinAndStatusStationary()

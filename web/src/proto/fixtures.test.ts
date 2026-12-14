@@ -123,6 +123,7 @@ const REQUEST_OPS = [
   'get_update_status',
   'check_update',
   'list_releases',
+  'get_release_notes',
   'apply_update',
   'ack_updated',
 ] satisfies ClientFrame['op'][]

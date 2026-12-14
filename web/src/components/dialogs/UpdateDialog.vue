@@ -1,7 +1,7 @@
 <script setup lang="ts">
-// Self-update dialog: status header, paginated release catalog on the left,
-// and Markdown release notes rendered through RichContent on the right.
-import { computed, onMounted, ref, useTemplateRef, watch } from 'vue'
+// Self-update dialog: status header, full lightweight release catalog on the left,
+// and on-demand Markdown release notes rendered through RichContent on the right.
+import { computed, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useNow } from '../../composables/useNow.ts'
 import { relativeTimeText } from '../../shell/relativeTimeText.ts'
@@ -18,8 +18,6 @@ import ScrollTrack from '../ScrollTrack.vue'
 import ToggleSwitch from '../ToggleSwitch.vue'
 
 const DEFAULT_RELEASES_URL = 'https://github.com/GDNDZZK/ref/releases'
-const CATALOG_LOAD_MORE_THRESHOLD_PX = 120
-
 const PROGRESS_PHASES: ReadonlySet<UpdatePhase> = new Set([
   'downloading',
   'verifying',
@@ -40,7 +38,6 @@ const notesEl = useTemplateRef<HTMLElement>('notesEl')
 const selectedTag = ref<string | null>(null)
 let resetSelectionPending = true
 let resetRequestId = 0
-let lastCatalogScrollTop = 0
 
 function pickDefaultTag(list: readonly ReleaseSummary[]): string | null {
   if (list.length === 0) return null
@@ -55,9 +52,26 @@ watch(
     if (!resetSelectionPending && selectedTag.value && list.some((item) => item.tag === selectedTag.value)) {
       return
     }
-    selectedTag.value = pickDefaultTag(list)
+    const nextTag = pickDefaultTag(list)
+    const sameTag = nextTag !== null && nextTag === selectedTag.value
+    selectedTag.value = nextTag
     resetSelectionPending = false
     if (notesEl.value) notesEl.value.scrollTop = 0
+    if (sameTag) {
+      void update.loadReleaseNotes(nextTag)
+    }
+  },
+  { immediate: true },
+)
+
+watch(
+  selectedTag,
+  (tag) => {
+    if (tag) {
+      void update.loadReleaseNotes(tag)
+    } else {
+      update.clearReleaseDetail()
+    }
   },
   { immediate: true },
 )
@@ -66,6 +80,38 @@ const selectedRelease = computed<ReleaseSummary | null>(
   () => update.releases.find((item) => item.tag === selectedTag.value) ?? null,
 )
 
+const activeDetail = computed<ReleaseSummary | null>(() => {
+  const detail = update.selectedReleaseDetail
+  if (!detail || !selectedTag.value || detail.tag !== selectedTag.value) return null
+  return detail
+})
+
+const isLoadingDetail = computed(
+  () =>
+    selectedTag.value !== null &&
+    update.loadingReleaseDetail &&
+    update.releaseDetailTag === selectedTag.value,
+)
+
+const detailError = computed(() =>
+  selectedTag.value !== null && update.releaseDetailTag === selectedTag.value
+    ? update.releaseDetailError
+    : null,
+)
+
+const headerRelease = computed<ReleaseSummary | null>(() => activeDetail.value ?? selectedRelease.value)
+
+const displayTitle = computed(
+  () => activeDetail.value?.name || selectedRelease.value?.name || selectedRelease.value?.tag || '',
+)
+
+const displayTag = computed(() => selectedRelease.value?.tag ?? activeDetail.value?.tag ?? '')
+
+const displayPublishedAt = computed(
+  () => activeDetail.value?.published_at || selectedRelease.value?.published_at || '',
+)
+
+const displayHtmlUrl = computed(() => activeDetail.value?.html_url || selectedRelease.value?.html_url || '')
 const currentVersion = computed(
   () =>
     update.status?.current_version ??
@@ -92,9 +138,16 @@ const cannotApplyNote = computed(() => {
   return null
 })
 
-const githubUrl = computed(
-  () => selectedRelease.value?.html_url || update.status?.latest_url || DEFAULT_RELEASES_URL,
-)
+const githubUrl = computed(() => displayHtmlUrl.value || update.status?.latest_url || DEFAULT_RELEASES_URL)
+
+const applyDisabled = computed(() => {
+  if (update.isBusy || isLoadingDetail.value) return true
+  const detail = activeDetail.value
+  if (detail && detail.tag === update.status?.latest_tag) {
+    return !detail.has_matching_asset
+  }
+  return !update.canApplyUpdate
+})
 
 const showProgress = computed(() => update.status !== null && PROGRESS_PHASES.has(update.status.phase))
 
@@ -181,15 +234,18 @@ function isLatestRelease(index: number): boolean {
 
 function selectRelease(tag: string): void {
   resetSelectionPending = false
+  const sameTag = selectedTag.value === tag
   selectedTag.value = tag
   if (notesEl.value) notesEl.value.scrollTop = 0
+  if (sameTag) {
+    void update.loadReleaseNotes(tag)
+  }
 }
 
 async function runResetReleases(task: () => Promise<void>): Promise<void> {
   const requestId = ++resetRequestId
   const previousReleases = update.releases
   resetSelectionPending = true
-  lastCatalogScrollTop = 0
   await task()
   if (
     requestId === resetRequestId &&
@@ -201,7 +257,7 @@ async function runResetReleases(task: () => Promise<void>): Promise<void> {
 
 async function onCheck(): Promise<void> {
   await update.checkForUpdates(true, update.includePrerelease)
-  await runResetReleases(() => update.loadReleases(true))
+  await runResetReleases(() => update.loadReleases({ force: true }))
 }
 
 function onApply(): void {
@@ -212,36 +268,32 @@ function onTogglePrerelease(enabled: boolean): void {
   void runResetReleases(() => update.setIncludePrerelease(enabled))
 }
 
-function onLoadMore(): void {
-  void update.loadMoreReleases()
-}
-
-function onCatalogScroll(): void {
-  const el = catalogEl.value
-  if (!el) return
-  const currentTop = el.scrollTop
-  const scrollingDown = currentTop > lastCatalogScrollTop
-  lastCatalogScrollTop = currentTop
-  if (!scrollingDown) return
-  if (el.scrollHeight <= el.clientHeight) return
-  const distanceToBottom = el.scrollHeight - currentTop - el.clientHeight
-  if (distanceToBottom > CATALOG_LOAD_MORE_THRESHOLD_PX) return
-  if (!update.hasMore || update.loadingReleases || update.releasesError !== null) return
-  void update.loadMoreReleases()
-}
-
 function onRetryReleases(): void {
-  if (update.releases.length === 0) {
-    void runResetReleases(() => update.loadReleases(true))
-    return
-  }
-  void update.loadReleases(false)
+  void runResetReleases(() =>
+    update.loadReleases({
+      force: true,
+      useDefaultFilter: update.releasesIncludePrerelease === null,
+    }),
+  )
+}
+
+function onRetryDetail(): void {
+  if (!selectedTag.value) return
+  void update.loadReleaseNotes(selectedTag.value)
 }
 
 onMounted(() => {
-  update.initIncludePrereleaseForCurrentVersion()
+  if (update.releasesIncludePrerelease === null) {
+    update.initIncludePrereleaseForCurrentVersion()
+  }
   void update.refreshStatus()
-  void runResetReleases(() => update.loadReleases(true, true))
+  void runResetReleases(() =>
+    update.loadReleases({ useDefaultFilter: update.releasesIncludePrerelease === null }),
+  )
+})
+
+onBeforeUnmount(() => {
+  update.clearReleaseDetail()
 })
 </script>
 
@@ -287,7 +339,7 @@ onMounted(() => {
             kind="primary"
             class="apply-btn"
             :label="t('update.updateNow')"
-            :disabled="update.isBusy"
+            :disabled="applyDisabled"
             @click="onApply"
           />
         </div>
@@ -324,13 +376,7 @@ onMounted(() => {
           </div>
 
           <div class="catalog-list-wrap">
-            <div
-              ref="catalogEl"
-              class="catalog-list"
-              role="listbox"
-              :aria-label="t('update.catalogLabel')"
-              @scroll="onCatalogScroll"
-            >
+            <div ref="catalogEl" class="catalog-list" role="listbox" :aria-label="t('update.catalogLabel')">
               <p v-if="update.loadingReleases && update.releases.length === 0" class="catalog-state">
                 {{ t('update.loadingReleases') }}
               </p>
@@ -379,23 +425,6 @@ onMounted(() => {
                   <span>{{ update.releasesError }}</span>
                   <DialogButton small :label="t('update.retry')" @click="onRetryReleases" />
                 </div>
-
-                <p
-                  v-else-if="update.loadingReleases && update.releases.length > 0"
-                  class="catalog-more-state"
-                >
-                  {{ t('update.loadingMore') }}
-                </p>
-
-                <div v-else-if="update.hasMore" class="load-more-wrap">
-                  <DialogButton
-                    small
-                    class="load-more-btn"
-                    :label="t('update.loadMore')"
-                    :disabled="update.loadingReleases"
-                    @click="onLoadMore"
-                  />
-                </div>
               </template>
             </div>
             <ScrollTrack :target="catalogEl" />
@@ -404,22 +433,19 @@ onMounted(() => {
 
         <div class="notes-wrap">
           <div ref="notesEl" class="notes-pane">
-            <template v-if="selectedRelease">
+            <template v-if="headerRelease">
               <header class="notes-header">
                 <div class="notes-heading">
-                  <h3 class="notes-title">{{ selectedRelease.name || selectedRelease.tag }}</h3>
+                  <h3 class="notes-title">{{ displayTitle }}</h3>
                   <div class="notes-meta">
-                    <span
-                      v-if="selectedRelease.name && selectedRelease.name !== selectedRelease.tag"
-                      class="meta-tag"
-                    >
-                      {{ selectedRelease.tag }}
+                    <span v-if="displayTitle && displayTag && displayTitle !== displayTag" class="meta-tag">
+                      {{ displayTag }}
                     </span>
-                    <span class="meta-date">{{ formatExactTimestamp(selectedRelease.published_at) }}</span>
-                    <span v-if="selectedRelease.is_current" class="pill current">
+                    <span class="meta-date">{{ formatExactTimestamp(displayPublishedAt) }}</span>
+                    <span v-if="headerRelease.is_current" class="pill current">
                       {{ t('update.pillCurrent') }}
                     </span>
-                    <span v-if="selectedRelease.prerelease" class="pill prerelease">
+                    <span v-if="headerRelease.prerelease" class="pill prerelease">
                       {{ t('update.pillPrerelease') }}
                     </span>
                     <span v-else class="pill stable">
@@ -429,7 +455,7 @@ onMounted(() => {
                 </div>
                 <a
                   class="notes-github-link"
-                  :href="selectedRelease.html_url"
+                  :href="displayHtmlUrl || githubUrl"
                   target="_blank"
                   rel="noopener noreferrer"
                 >
@@ -439,12 +465,21 @@ onMounted(() => {
               </header>
 
               <div class="notes-body">
-                <RichContent
-                  v-if="selectedRelease.body.trim() !== ''"
-                  :text="selectedRelease.body"
-                  :key-prefix="`release:${selectedRelease.tag}`"
-                />
-                <p v-else class="notes-empty">{{ t('update.noNotes') }}</p>
+                <p v-if="isLoadingDetail" class="notes-state" role="status">
+                  {{ t('update.loadingNotes') }}
+                </p>
+                <div v-else-if="detailError" class="notes-error" role="alert">
+                  <p>{{ detailError }}</p>
+                  <DialogButton small :label="t('update.retry')" @click="onRetryDetail" />
+                </div>
+                <template v-else-if="activeDetail">
+                  <RichContent
+                    v-if="activeDetail.body.trim() !== ''"
+                    :text="activeDetail.body"
+                    :key-prefix="`release:${activeDetail.tag}`"
+                  />
+                  <p v-else class="notes-empty">{{ t('update.noNotes') }}</p>
+                </template>
               </div>
             </template>
 
@@ -832,19 +867,6 @@ onMounted(() => {
   margin: 0;
 }
 
-.catalog-more-state {
-  margin: 8px 0 4px;
-  color: var(--text-muted);
-  font-size: var(--small-font-size);
-  text-align: center;
-}
-
-.load-more-wrap {
-  display: flex;
-  justify-content: center;
-  padding: 8px 0 4px;
-}
-
 .notes-wrap {
   position: relative;
   display: flex;
@@ -919,11 +941,27 @@ onMounted(() => {
 }
 
 .notes-empty,
+.notes-state,
 .notes-placeholder {
   margin: 24px 0;
   color: var(--text-muted);
   font-size: var(--secondary-font-size);
   text-align: center;
+}
+
+.notes-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  margin: 24px 0;
+  color: var(--danger-text);
+  font-size: var(--small-font-size);
+  text-align: center;
+}
+
+.notes-error p {
+  margin: 0;
 }
 
 @media (max-width: 720px) {

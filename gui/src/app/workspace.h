@@ -111,9 +111,12 @@ class Workspace : public QObject
 	Q_PROPERTY(bool updateApplying READ isUpdateApplying NOTIFY updateApplyingChanged)
 	Q_PROPERTY(QVariantList releases READ releases NOTIFY releasesChanged)
 	Q_PROPERTY(bool releasesLoading READ releasesLoading NOTIFY releasesChanged)
-	Q_PROPERTY(bool releasesHasMore READ releasesHasMore NOTIFY releasesChanged)
 	Q_PROPERTY(bool releasesIncludePrerelease READ releasesIncludePrerelease NOTIFY releasesChanged)
 	Q_PROPERTY(QString releasesError READ releasesError NOTIFY releasesChanged)
+	Q_PROPERTY(QVariantMap selectedReleaseDetail READ selectedReleaseDetail NOTIFY releaseDetailChanged)
+	Q_PROPERTY(QString releaseDetailTag READ releaseDetailTag NOTIFY releaseDetailChanged)
+	Q_PROPERTY(bool loadingReleaseDetail READ loadingReleaseDetail NOTIFY releaseDetailChanged)
+	Q_PROPERTY(QString releaseDetailError READ releaseDetailError NOTIFY releaseDetailChanged)
 public:
 	// `settingsPath` is the file the settings are kept in.
 	Workspace(refgui::cli::LaunchOptions options, QString settingsPath, QObject* parent = nullptr);
@@ -196,9 +199,12 @@ public:
 	bool isUpdateApplying() const { return m_updateApplying; }
 	const QVariantList& releases() const { return m_releases; }
 	bool releasesLoading() const { return m_releasesLoading; }
-	bool releasesHasMore() const { return m_releasesHasMore; }
 	bool releasesIncludePrerelease() const { return m_releasesIncludePrerelease; }
 	const QString& releasesError() const { return m_releasesError; }
+	const QVariantMap& selectedReleaseDetail() const { return m_releaseDetail; }
+	const QString& releaseDetailTag() const { return m_releaseDetailTag; }
+	bool loadingReleaseDetail() const { return m_loadingReleaseDetail; }
+	const QString& releaseDetailError() const { return m_releaseDetailError; }
 	void setQuitOnUpdateApplying(bool quit) { m_quitOnUpdateApplying = quit; }
 	// The chat session for `sessionId`, or null when not opened yet. Never creates or attaches.
 	Q_INVOKABLE ChatSession* findSession(const QString& sessionId) const;
@@ -274,9 +280,9 @@ public:
 	Q_INVOKABLE void prepareUpdateDialog();
 	Q_INVOKABLE void checkForUpdates(bool force = true);
 	Q_INVOKABLE void checkForUpdatesWithPrerelease(bool force, bool includePrerelease);
-	Q_INVOKABLE void loadReleases(bool reset = true);
-	Q_INVOKABLE void loadMoreReleases();
+	Q_INVOKABLE void loadReleases(bool force = false);
 	Q_INVOKABLE void setReleasesIncludePrerelease(bool enabled);
+	Q_INVOKABLE void loadReleaseNotes(const QString& tag);
 	Q_INVOKABLE void applyUpdate(const QString& tag = {});
 	Q_INVOKABLE void ackUpdated();
 	void retranslate();
@@ -311,6 +317,7 @@ signals:
 	void updateApplyingChanged();
 	void updateApplyingQuitRequested(const QString& fromVersion, const QString& toVersion, bool relaunch);
 	void releasesChanged();
+	void releaseDetailChanged();
 	void themeChangeRequested(const QString& theme);
 	// A message for the user that is not about one session. `level` is info, warn or error.
 	void toastRequested(const QString& level, const QString& text);
@@ -409,11 +416,14 @@ private:
 	};
 	QString effectiveCurrentVersion() const;
 	void resetUpdateState();
+	void resetReleasesState();
+	void clearReleaseDetail();
 	void fetchUpdateStatus();
 	QCoro::Task<> runFetchUpdateStatus(int generation);
 	void startCheckForUpdates(bool force, std::optional<bool> includePrerelease);
 	QCoro::Task<> runCheckUpdate(bool force, std::optional<bool> includePrerelease, int generation);
-	QCoro::Task<> runLoadReleases(int page, std::optional<bool> includePrerelease, int generation);
+	QCoro::Task<> runLoadReleases(std::optional<bool> includePrerelease, int generation);
+	QCoro::Task<> runLoadReleaseNotes(QString tag, int generation);
 	QCoro::Task<> runApplyUpdate(QString tag, std::optional<bool> includePrerelease, int generation);
 	QCoro::Task<> runAckUpdated(int generation);
 	QCoro::Task<> claimAndOpenPostUpdateReleaseNotes(QString fromVersion, QString toVersion, int generation);
@@ -494,13 +504,18 @@ private:
 	bool m_postUpdateHandled = false;
 	bool m_postUpdateClaimInFlight = false;
 	QVariantList m_releases;
-	int m_releasesPage = 1;
-	int m_releasesNextPage = 1;
-	bool m_releasesHasMore = false;
+	bool m_releasesLoaded = false;
+	bool m_releasesLoadedIncludePrerelease = false;
 	bool m_releasesLoading = false;
+	bool m_releasesLoadingIncludePrerelease = false;
 	bool m_releasesIncludePrerelease = false;
 	bool m_releasesUseDefaultFilter = true;
 	QString m_releasesError;
 	int m_releasesGeneration = 0;
+	QVariantMap m_releaseDetail;
+	QString m_releaseDetailTag;
+	bool m_loadingReleaseDetail = false;
+	QString m_releaseDetailError;
+	int m_releaseDetailGen = 0;
 	std::optional<UpdateViewSnapshot> m_pendingUpdateViewRestore;
 };

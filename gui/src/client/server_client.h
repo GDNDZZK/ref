@@ -158,7 +158,11 @@ public:
 	QCoro::Task<Result<proto::RestoreGroupMemberResult>> restoreGroupMember(QString groupId, QString sessionId);
 	QCoro::Task<Result<proto::UpdateStatusInfo>> getUpdateStatus();
 	QCoro::Task<Result<proto::UpdateStatusInfo>> checkUpdate(bool force = false, std::optional<bool> includePrerelease = std::nullopt);
-	QCoro::Task<Result<proto::ReleaseListPage>> listReleases(int page = 1, int perPage = 10, std::optional<bool> includePrerelease = std::nullopt);
+	QCoro::Task<Result<proto::ReleaseListPage>> listReleases(std::optional<int> page = 1,
+	                                                         std::optional<int> perPage = 10,
+	                                                         std::optional<bool> includePrerelease = std::nullopt,
+	                                                         std::optional<bool> summaryOnly = std::nullopt);
+	QCoro::Task<Result<proto::ReleaseSummary>> getReleaseNotes(QString tag);
 	QCoro::Task<Result<proto::UpdateStatusInfo>> applyUpdate(QString tag = {}, std::optional<bool> includePrerelease = std::nullopt);
 	QCoro::Task<Result<proto::UpdateStatusInfo>> ackUpdated();
 	QCoro::Task<Result<void>> shutdown();

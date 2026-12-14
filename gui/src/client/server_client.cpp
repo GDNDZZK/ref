@@ -8,6 +8,7 @@
 #include <QUrlQuery>
 
 #include <utility>
+#include <type_traits>
 
 
 using namespace Qt::StringLiterals;
@@ -35,14 +36,15 @@ QUrl withToken(QUrl url, const QString& token)
 	return url;
 }
 
-template<typename T>
-Result<T> asResult(const Result<QJsonObject>& response, proto::Parsed<T> (*parse)(const QJsonObject&))
+template<typename Parse>
+auto asResult(const Result<QJsonObject>& response, Parse&& parse)
+	-> Result<typename std::invoke_result_t<Parse, const QJsonObject&>::value_type>
 {
 	if(!response)
 	{
 		return std::unexpected(response.error());
 	}
-	proto::Parsed<T> parsed = parse(*response);
+	auto parsed = std::forward<Parse>(parse)(*response);
 	if(!parsed)
 	{
 		return std::unexpected(Failure(u"unexpected response: %1"_s.arg(parsed.error().message)));
@@ -534,9 +536,18 @@ QCoro::Task<Result<proto::UpdateStatusInfo>> ServerClient::checkUpdate(bool forc
 	co_return asResult(co_await request(proto::request::checkUpdate(force, includePrerelease)), proto::parseUpdateStatusResult);
 }
 
-QCoro::Task<Result<proto::ReleaseListPage>> ServerClient::listReleases(int page, int perPage, std::optional<bool> includePrerelease)
+QCoro::Task<Result<proto::ReleaseListPage>> ServerClient::listReleases(std::optional<int> page,
+                                                                       std::optional<int> perPage,
+                                                                       std::optional<bool> includePrerelease,
+                                                                       std::optional<bool> summaryOnly)
 {
-	co_return asResult(co_await request(proto::request::listReleases(page, perPage, includePrerelease)), proto::parseReleaseListResult);
+	co_return asResult(co_await request(proto::request::listReleases(page, perPage, includePrerelease, summaryOnly)),
+	                   proto::parseReleaseListResult);
+}
+
+QCoro::Task<Result<proto::ReleaseSummary>> ServerClient::getReleaseNotes(QString tag)
+{
+	co_return asResult(co_await request(proto::request::getReleaseNotes(tag)), proto::parseReleaseSummaryResult);
 }
 
 QCoro::Task<Result<proto::UpdateStatusInfo>> ServerClient::applyUpdate(QString tag, std::optional<bool> includePrerelease)

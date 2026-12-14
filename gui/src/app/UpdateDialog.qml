@@ -42,6 +42,12 @@ FocusScope {
 	property string selectedTag: ""
 	property bool resetSelectionPending: true
 
+	onSelectedTagChanged: {
+		rightFlickable.contentY = 0
+		if (selectedTag !== "")
+			Workspace.loadReleaseNotes(selectedTag)
+	}
+
 	readonly property var selectedRelease: {
 		if (selectedTag === "")
 			return null
@@ -52,25 +58,36 @@ FocusScope {
 		}
 		return null
 	}
-	readonly property string selectedReleaseTag: selectedRelease ? String(selectedRelease.tag ?? "") : ""
+	readonly property bool isDetailLoading: selectedTag !== ""
+		&& Workspace.loadingReleaseDetail
+		&& Workspace.releaseDetailTag === selectedTag
+	readonly property string detailErrorText: selectedTag !== "" && Workspace.releaseDetailTag === selectedTag
+		? Workspace.releaseDetailError
+		: ""
+	readonly property bool hasMatchingDetail: selectedTag !== ""
+		&& Workspace.releaseDetailTag === selectedTag
+		&& !Workspace.loadingReleaseDetail
+		&& Workspace.releaseDetailError === ""
+		&& String(Workspace.selectedReleaseDetail.tag ?? "") !== ""
+	readonly property var detailSource: hasMatchingDetail ? Workspace.selectedReleaseDetail : selectedRelease
+	readonly property string selectedReleaseTag: detailSource ? String(detailSource.tag ?? "") : ""
 	readonly property string selectedReleaseTitle: {
-		if (!selectedRelease)
+		if (!detailSource)
 			return ""
-		const name = String(selectedRelease.name ?? "").trim()
+		const name = String(detailSource.name ?? "").trim()
 		return name !== "" ? name : selectedReleaseTag
 	}
-	readonly property string selectedReleaseDate: selectedRelease ? formatPublishedTimestamp(selectedRelease.publishedAt) : ""
-	readonly property string selectedReleaseUrl: selectedRelease ? String(selectedRelease.htmlUrl ?? "") : ""
-	readonly property bool selectedReleaseIsCurrent: selectedRelease ? Boolean(selectedRelease.isCurrent) : false
-	readonly property bool selectedReleasePrerelease: selectedRelease ? Boolean(selectedRelease.prerelease) : false
+	readonly property string selectedReleaseDate: detailSource ? formatPublishedTimestamp(detailSource.publishedAt) : ""
+	readonly property string selectedReleaseUrl: detailSource ? String(detailSource.htmlUrl ?? "") : ""
+	readonly property bool selectedReleaseIsCurrent: detailSource ? Boolean(detailSource.isCurrent) : false
+	readonly property bool selectedReleasePrerelease: detailSource ? Boolean(detailSource.prerelease) : false
 	readonly property string selectedReleaseBody: {
-		if (!selectedRelease)
+		if (!hasMatchingDetail)
 			return ""
-		const raw = String(selectedRelease.body ?? "")
+		const raw = String(Workspace.selectedReleaseDetail.body ?? "")
 		return raw.trim() !== "" ? raw : qsTr("No release notes provided.")
 	}
-	readonly property var selectedReleaseSegments: selectedRelease ? Workspace.parseRichContent(selectedReleaseBody) : []
-
+	readonly property var selectedReleaseSegments: hasMatchingDetail ? Workspace.parseRichContent(selectedReleaseBody) : []
 	function close() {
 		Workspace.closeDialog()
 	}
@@ -133,74 +150,35 @@ FocusScope {
 		if (next === "")
 			return
 		resetSelectionPending = false
-		if (selectedTag !== next) {
+		if (selectedTag !== next)
 			selectedTag = next
-			rightFlickable.contentY = 0
-		}
 	}
 
 	function syncCatalogModel() {
 		const list = Workspace.releases
-		const wasEmpty = catalogModel.count === 0
-		let isStrictPrefix = list.length >= catalogModel.count
-		if (isStrictPrefix) {
-			for (let i = 0; i < catalogModel.count; ++i) {
-				const row = catalogModel.get(i)
-				if (row.tag !== String(list[i].tag ?? "")) {
-					isStrictPrefix = false
-					break
-				}
-			}
-		}
-		if (isStrictPrefix) {
-			for (let i = 0; i < catalogModel.count; ++i) {
-				const row = catalogModel.get(i)
-				const nextName = String(list[i].name ?? "")
-				const nextPublishedAt = String(list[i].publishedAt ?? "")
-				const nextIsCurrent = Boolean(list[i].isCurrent)
-				const nextPrerelease = Boolean(list[i].prerelease)
-				if (row.name !== nextName)
-					catalogModel.setProperty(i, "name", nextName)
-				if (row.publishedAt !== nextPublishedAt)
-					catalogModel.setProperty(i, "publishedAt", nextPublishedAt)
-				if (row.isCurrent !== nextIsCurrent)
-					catalogModel.setProperty(i, "isCurrent", nextIsCurrent)
-				if (row.prerelease !== nextPrerelease)
-					catalogModel.setProperty(i, "prerelease", nextPrerelease)
-			}
-			for (let i = catalogModel.count; i < list.length; ++i) {
-				const item = list[i]
-				catalogModel.append({
-					tag: String(item.tag ?? ""),
-					name: String(item.name ?? ""),
-					publishedAt: String(item.publishedAt ?? ""),
-					isCurrent: Boolean(item.isCurrent),
-					prerelease: Boolean(item.prerelease)
-				})
-			}
-			if (wasEmpty && list.length > 0) {
-				catalogList.positionViewAtBeginning()
-				catalogList.lastCatalogY = catalogList.contentY
-			}
-			return
-		}
+		const query = catalogSearchInput.text.trim().toLowerCase()
 		catalogModel.clear()
-		catalogList.lastCatalogY = 0
 		for (let i = 0; i < list.length; ++i) {
 			const item = list[i]
+			const itemTag = String(item.tag ?? "")
+			const itemName = String(item.name ?? "")
+			if (query !== ""
+				&& itemTag.toLowerCase().indexOf(query) < 0
+				&& itemName.toLowerCase().indexOf(query) < 0)
+				continue
 			catalogModel.append({
-				tag: String(item.tag ?? ""),
-				name: String(item.name ?? ""),
+				tag: itemTag,
+				name: itemName,
 				publishedAt: String(item.publishedAt ?? ""),
 				isCurrent: Boolean(item.isCurrent),
-				prerelease: Boolean(item.prerelease)
+				prerelease: Boolean(item.prerelease),
+				isLatest: i === 0
 			})
 		}
-		if (list.length > 0)
+		if (catalogModel.count > 0)
 			catalogList.positionViewAtBeginning()
 		else
 			catalogList.contentY = 0
-		catalogList.lastCatalogY = catalogList.contentY
 	}
 
 	function syncSelectedRelease() {
@@ -227,7 +205,6 @@ FocusScope {
 			chosen = String(list[0].tag ?? "")
 		selectedTag = chosen
 		resetSelectionPending = false
-		rightFlickable.contentY = 0
 	}
 
 	anchors.fill: parent
@@ -239,7 +216,7 @@ FocusScope {
 		Workspace.prepareUpdateDialog()
 		resetSelectionPending = true
 		if (Workspace.connectionState === "connected")
-			Workspace.loadReleases(true)
+			Workspace.loadReleases(false)
 		syncCatalogModel()
 		syncSelectedRelease()
 	}
@@ -265,6 +242,10 @@ FocusScope {
 		function onReleasesChanged() {
 			dialog.syncCatalogModel()
 			dialog.syncSelectedRelease()
+		}
+		function onConnectionChanged() {
+			if (Workspace.connectionState === "connected" && Workspace.releases.length === 0 && !Workspace.releasesLoading && Workspace.releasesError === "")
+				Workspace.loadReleases(false)
 		}
 	}
 
@@ -649,7 +630,7 @@ FocusScope {
 				bottom: bottomChrome.top
 			}
 
-			// Left Column: Prerelease toggle + infinite-scroll version catalog.
+			// Left Column: Prerelease toggle + search filter + full lightweight version catalog.
 			Rectangle {
 				id: leftPane
 				anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
@@ -691,11 +672,85 @@ FocusScope {
 					color: Theme.border
 				}
 
+				Item {
+					id: catalogSearchRow
+					anchors { top: catalogToolbarDivider.bottom; left: parent.left; right: parent.right }
+					height: 42
+
+					Rectangle {
+						anchors { fill: parent; leftMargin: 10; rightMargin: 10; topMargin: 6; bottomMargin: 6 }
+						radius: 15
+						color: Theme.background
+						border.color: catalogSearchInput.activeFocus ? Theme.accentText : Theme.border
+
+						Behavior on border.color { ColorAnimation { duration: Motion.standard; easing.type: Motion.ease } }
+
+						Icon {
+							x: 10
+							anchors.verticalCenter: parent.verticalCenter
+							name: "search"
+							size: 16
+							color: Theme.textMuted
+						}
+
+						TextInput {
+							id: catalogSearchInput
+							objectName: "updateCatalogSearchInput"
+							anchors {
+								left: parent.left
+								leftMargin: 30
+								right: catalogSearchClear.visible ? catalogSearchClear.left : parent.right
+								rightMargin: catalogSearchClear.visible ? 4 : 10
+								verticalCenter: parent.verticalCenter
+							}
+							color: Theme.text
+							selectionColor: Theme.selection
+							selectedTextColor: Theme.text
+							font.pixelSize: Theme.smallFontSize
+							clip: true
+							Accessible.name: qsTr("Filter releases")
+							onTextChanged: dialog.syncCatalogModel()
+
+							PlaceholderText {
+								anchors.fill: parent
+								textInput: catalogSearchInput
+								text: qsTr("Filter releases")
+								font.pixelSize: Theme.smallFontSize
+							}
+						}
+
+						IconButton {
+							id: catalogSearchClear
+							objectName: "updateCatalogSearchClear"
+							anchors { right: parent.right; rightMargin: 4; verticalCenter: parent.verticalCenter }
+							buttonSize: 20
+							iconName: "close"
+							iconSize: 14
+							opacity: catalogSearchInput.text !== "" ? 1 : 0
+							visible: opacity > 0
+							Accessible.name: qsTr("Clear search")
+							onClicked: {
+								catalogSearchInput.text = ""
+								catalogSearchInput.forceActiveFocus()
+							}
+
+							Behavior on opacity { NumberAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+						}
+					}
+				}
+
+				Rectangle {
+					id: catalogSearchDivider
+					anchors { top: catalogSearchRow.bottom; left: parent.left; right: parent.right }
+					height: 1
+					color: Theme.border
+				}
+
 				// Catalog error banner when initial load fails with empty list.
 				Rectangle {
 					objectName: "updateReleasesErrorNotice"
 					visible: Workspace.releasesError !== "" && Workspace.releases.length === 0
-					anchors { top: catalogToolbarDivider.bottom; left: parent.left; right: parent.right; margins: 10 }
+					anchors { top: catalogSearchDivider.bottom; left: parent.left; right: parent.right; margins: 10 }
 					height: visible ? releasesEmptyErrorCol.implicitHeight + 16 : 0
 					radius: Theme.radiusSmall
 					color: Theme.errorSurface
@@ -705,7 +760,6 @@ FocusScope {
 						id: releasesEmptyErrorCol
 						anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
 						spacing: 8
-
 						Text {
 							textFormat: Text.PlainText
 							width: parent.width
@@ -714,7 +768,6 @@ FocusScope {
 							font.pixelSize: Theme.smallFontSize
 							wrapMode: Text.Wrap
 						}
-
 						DialogButton {
 							small: true
 							text: qsTr("Retry")
@@ -725,24 +778,24 @@ FocusScope {
 						}
 					}
 				}
-
-				// Empty / loading placeholder inside catalog when no items loaded.
+				// Empty / loading / no-match placeholder inside catalog.
 				Text {
 					textFormat: Text.PlainText
-					visible: Workspace.releases.length === 0 && Workspace.releasesError === ""
-					anchors { top: catalogToolbarDivider.bottom; left: parent.left; right: parent.right; topMargin: 24; leftMargin: 12; rightMargin: 12 }
+					visible: catalogModel.count === 0 && Workspace.releasesError === ""
+					anchors { top: catalogSearchDivider.bottom; left: parent.left; right: parent.right; topMargin: 24; leftMargin: 12; rightMargin: 12 }
 					horizontalAlignment: Text.AlignHCenter
-					text: Workspace.releasesLoading ? qsTr("Loading release notes…") : qsTr("No releases found")
+					text: Workspace.releases.length === 0
+						? (Workspace.releasesLoading ? qsTr("Loading releases…") : qsTr("No releases found"))
+						: qsTr("No matching releases")
 					color: Theme.textMuted
 					font.pixelSize: Theme.smallFontSize
 					wrapMode: Text.Wrap
 				}
-
 				ListView {
 					id: catalogList
 					objectName: "updateCatalogList"
 					anchors {
-						top: catalogToolbarDivider.bottom
+						top: catalogSearchDivider.bottom
 						left: parent.left
 						right: parent.right
 						bottom: parent.bottom
@@ -754,42 +807,20 @@ FocusScope {
 					bottomMargin: 8
 					boundsBehavior: Flickable.StopAtBounds
 					clip: true
-					property real lastCatalogY: 0
-
-					function maybeAutoLoadMore() {
-						if (!Workspace.releasesHasMore || Workspace.releasesLoading || Workspace.releasesError !== "" || catalogModel.count === 0)
-							return
-						if (contentHeight <= height)
-							return
-						const distanceToBottom = (originY + contentHeight) - (contentY + height)
-						if (distanceToBottom <= 120)
-							Workspace.loadMoreReleases()
-					}
-
-					onContentYChanged: {
-						const scrollingDown = contentY > lastCatalogY
-						lastCatalogY = contentY
-						if (scrollingDown)
-							maybeAutoLoadMore()
-					}
 					ScrollBar.vertical: ThemedScrollBar { scrollActive: catalogSmoothScroller.active }
 					SmoothScroller {
 						id: catalogSmoothScroller
 						parent: catalogList
 						target: catalogList
 					}
-
 					delegate: Item {
 						id: catalogItem
-
 						required property string tag
 						required property string publishedAt
 						required property bool isCurrent
 						required property bool prerelease
-						required property int index
-
+						required property bool isLatest
 						readonly property string publishedText: dialog.formatPublishedRelative(publishedAt, clockTicker.now)
-						readonly property bool isLatest: index === 0
 						readonly property bool active: tag !== "" && tag === dialog.selectedTag
 						objectName: "releaseCatalogItem_" + tag
 						width: catalogList.width
@@ -931,67 +962,6 @@ FocusScope {
 							TapHandler {
 								onTapped: dialog.selectRelease(catalogItem.tag)
 							}
-						}
-					}
-					footer: Item {
-						id: catalogFooter
-						readonly property bool hasInlineError: Workspace.releasesError !== "" && catalogModel.count > 0
-						readonly property bool showLoading: !hasInlineError && Workspace.releasesLoading && catalogModel.count > 0
-						readonly property bool showLoadMore: !hasInlineError && !Workspace.releasesLoading && Workspace.releasesHasMore && catalogModel.count > 0
-						width: catalogList.width
-						height: hasInlineError
-							? inlineErrCard.height + 16
-							: (showLoading ? loadingMoreText.implicitHeight + 16 : (showLoadMore ? loadMoreBtn.implicitHeight + 16 : 0))
-
-						Rectangle {
-							id: inlineErrCard
-							visible: catalogFooter.hasInlineError
-							anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
-							height: visible ? inlineErrCol.implicitHeight + 12 : 0
-							radius: Theme.radiusSmall
-							color: Theme.errorSurface
-							border.color: Theme.errorBorder
-
-							Column {
-								id: inlineErrCol
-								anchors { left: parent.left; right: parent.right; top: parent.top; margins: 6 }
-								spacing: 4
-
-								Text {
-									textFormat: Text.PlainText
-									width: parent.width
-									text: Workspace.releasesError
-									color: Theme.dangerText
-									font.pixelSize: Theme.microFontSize
-									wrapMode: Text.Wrap
-								}
-
-								TextButton {
-									text: qsTr("Retry")
-									onClicked: Workspace.loadMoreReleases()
-								}
-							}
-						}
-
-						Text {
-							id: loadingMoreText
-							textFormat: Text.PlainText
-							visible: catalogFooter.showLoading
-							anchors.centerIn: parent
-							text: qsTr("Loading…")
-							color: Theme.textMuted
-							font.pixelSize: Theme.microFontSize
-						}
-
-						DialogButton {
-							id: loadMoreBtn
-							objectName: "updateLoadMoreButton"
-							visible: catalogFooter.showLoadMore
-							anchors.centerIn: parent
-							small: true
-							text: qsTr("Load more")
-							enabled: Workspace.connectionState === "connected" && !Workspace.releasesLoading
-							onClicked: Workspace.loadMoreReleases()
 						}
 					}
 				}
@@ -1154,7 +1124,7 @@ FocusScope {
 				Flickable {
 					id: rightFlickable
 					objectName: "updateNotesFlickable"
-					visible: dialog.selectedRelease !== null
+					visible: dialog.selectedRelease !== null && dialog.hasMatchingDetail
 					anchors {
 						top: detailHeaderDivider.bottom
 						left: parent.left
@@ -1184,6 +1154,65 @@ FocusScope {
 					}
 				}
 
+				// Loading state while fetching single release notes.
+				Item {
+					id: detailLoadingBox
+					objectName: "updateDetailLoading"
+					visible: dialog.selectedRelease !== null && dialog.isDetailLoading
+					anchors {
+						top: detailHeaderDivider.bottom
+						left: parent.left
+						right: parent.right
+						bottom: parent.bottom
+					}
+					Text {
+						textFormat: Text.PlainText
+						anchors.centerIn: parent
+						width: Math.max(0, parent.width - 32)
+						horizontalAlignment: Text.AlignHCenter
+						text: qsTr("Loading release notes…")
+						color: Theme.textMuted
+						font.pixelSize: Theme.secondaryFontSize
+						wrapMode: Text.Wrap
+					}
+				}
+				// Error state with retry when fetching single release notes fails.
+				Rectangle {
+					id: detailErrorNotice
+					objectName: "updateDetailErrorNotice"
+					visible: dialog.selectedRelease !== null && !dialog.isDetailLoading && dialog.detailErrorText !== ""
+					anchors {
+						top: detailHeaderDivider.bottom
+						left: parent.left
+						right: parent.right
+						margins: 16
+					}
+					height: visible ? detailErrorCol.implicitHeight + 20 : 0
+					radius: Theme.radiusSmall
+					color: Theme.errorSurface
+					border.color: Theme.errorBorder
+					Column {
+						id: detailErrorCol
+						anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
+						spacing: 10
+						Text {
+							objectName: "updateDetailErrorText"
+							textFormat: Text.PlainText
+							width: parent.width
+							text: dialog.detailErrorText
+							color: Theme.dangerText
+							font.pixelSize: Theme.smallFontSize
+							wrapMode: Text.Wrap
+						}
+						DialogButton {
+							objectName: "updateDetailRetryButton"
+							small: true
+							text: qsTr("Retry")
+							enabled: Workspace.connectionState === "connected"
+							onClicked: Workspace.loadReleaseNotes(dialog.selectedTag)
+						}
+					}
+				}
 				// Empty / loading placeholder when no release is selected or list is empty.
 				Text {
 					objectName: "updateReleasesEmptyText"
@@ -1194,7 +1223,7 @@ FocusScope {
 					horizontalAlignment: Text.AlignHCenter
 					text: {
 						if (Workspace.releasesLoading)
-							return qsTr("Loading release notes…")
+							return qsTr("Loading releases…")
 						if (Workspace.releases.length === 0)
 							return qsTr("No releases found")
 						return qsTr("Select a release to view its notes.")
