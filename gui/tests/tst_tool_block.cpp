@@ -16,6 +16,7 @@
 #include <QFont>
 #include <QFontMetricsF>
 #include <QGuiApplication>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QPointer>
@@ -243,6 +244,8 @@ private slots:
 	void outputTextJson();
 	void permissionCommandUsesCommandBox();
 	void lineViewSanitizesLineSeparators();
+	void diffBodyHidesInputAndSuccessOutputButShowsErrorOutput();
+	void lineViewTabStopAndContentWidth();
 };
 
 void TestToolBlock::initTestCase()
@@ -2925,6 +2928,185 @@ void TestToolBlock::lineViewSanitizesLineSeparators()
 	QVERIFY(!doc->findBlockByNumber(0).text().contains(QChar::ReplacementCharacter));
 	QCOMPARE(doc->findBlockByNumber(1).text(), u"b\uFFFDc\uFFFDd"_s);
 	QCOMPARE(doc->findBlockByNumber(2).text(), u"int x;\uFFFD\uFFFD"_s);
+}
+
+void TestToolBlock::diffBodyHidesInputAndSuccessOutputButShowsErrorOutput()
+{
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+
+	const auto editPart = [](const QString& name, ToolState state, const std::optional<QString>& output, const QJsonObject& meta) {
+		return refgui::proto::ToolPart{
+			.callId = u"call-diff"_s,
+			.name = name,
+			.purpose = u"Modify file"_s,
+			.input = QJsonObject{{u"path"_s, u"src/sample.cpp"_s}, {u"tag"_s, u"a1b2"_s}},
+			.state = state,
+			.output = output,
+			.meta = meta,
+			.time = refgui::test::StartTime,
+		};
+	};
+	const QJsonObject diffMeta{
+		{u"path"_s, u"src/sample.cpp"_s},
+		{u"diff"_s, u"@@ -1,1 +1,1 @@\n-int a = 1;\n+int a = 2;\n"_s},
+		{u"added"_s, 1},
+		{u"removed"_s, 1},
+		{u"warnings"_s, QJsonArray{u"Recovered: file changed since read"_s}},
+	};
+
+	ConversationModel model;
+	model.reset({
+		refgui::test::user(u"u1"_s, u"Edit file"_s),
+		refgui::test::assistant(u"a1"_s, {editPart(u"edit"_s, ToolState::Done, u"Edited src/sample.cpp"_s, diffMeta)}),
+	});
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/ChatView.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	window.show();
+	QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* view = qobject_cast<QQuickItem*>(created.get());
+	QVERIFY(view);
+	view->setParentItem(window.contentItem());
+	view->setWidth(WindowWidth);
+	view->setHeight(WindowHeight);
+	view->setProperty("model", QVariant::fromValue<QObject*>(&model));
+
+	int toolRow = -1;
+	for(int row = 0; row < model.rowCount(); ++row)
+	{
+		if(model.index(row).data(ConversationModel::KindRole).toString() == u"tool"_s)
+		{
+			toolRow = row;
+			break;
+		}
+	}
+	QVERIFY(toolRow >= 0);
+
+	QQuickItem* toolBlock = nullptr;
+	QTRY_VERIFY([&] {
+		QMetaObject::invokeMethod(view, "itemAtIndex", Q_RETURN_ARG(QQuickItem*, toolBlock), Q_ARG(int, toolRow));
+		return toolBlock != nullptr;
+	}());
+	QVERIFY(QMetaObject::invokeMethod(toolBlock, "toggleExpanded"));
+	QVERIFY(toolBlock->property("open").toBool());
+
+	QQuickItem* card = toolBlock->childItems().last()->childItems().first();
+	QQuickItem* bodyLoader = findLoader(card->findChild<QQuickItem*>(u"toolCardBody"_s));
+	QVERIFY(bodyLoader);
+	QQuickItem* toolBody = nullptr;
+	QTRY_VERIFY([&] {
+		toolBody = bodyLoader->property("item").value<QQuickItem*>();
+		return toolBody != nullptr && toolBody->height() > 0;
+	}());
+
+	const auto hasVisibleText = [](QQuickItem* root, const QString& needle) {
+		const std::function<bool(QQuickItem*)> walk = [&](QQuickItem* item) {
+			if(!item || !item->isVisible())
+				return false;
+			if(QByteArray(item->metaObject()->className()).startsWith("QQuickText")
+			   && item->property("text").toString().contains(needle))
+			{
+				return true;
+			}
+			for(QQuickItem* child : item->childItems())
+			{
+				if(walk(child))
+					return true;
+			}
+			return false;
+		};
+		return walk(root);
+	};
+
+	// Done with diff: shows diff and warnings, hides Input and Output.
+	QTRY_VERIFY(findChildByName(toolBody, u"lineViewCode"_s) != nullptr);
+	QVERIFY(hasVisibleText(toolBody, u"Recovered: file changed since read"_s));
+	QVERIFY(!hasVisibleText(toolBody, u"Input"_s));
+	QVERIFY(!hasVisibleText(toolBody, u"Output"_s));
+	QQuickItem* outputText = findChildByName(toolBody, u"toolOutputText"_s);
+	QVERIFY(!outputText || !outputText->isVisible());
+
+	// Error with diff: still shows error Output while keeping Input hidden.
+	model.setPart(u"a1"_s, 0, editPart(u"write"_s, ToolState::Error, u"Check failed"_s, diffMeta));
+	QTRY_VERIFY([&] {
+		outputText = findChildByName(toolBody, u"toolOutputText"_s);
+		return outputText != nullptr && outputText->isVisible() && outputText->property("text").toString() == u"Check failed"_s;
+	}());
+	QVERIFY(!hasVisibleText(toolBody, u"Input"_s));
+	QVERIFY(hasVisibleText(toolBody, u"Output"_s));
+
+	// Error without diff: falls back to GenericBody with Input and Output.
+	model.setPart(u"a1"_s, 0, editPart(u"edit"_s, ToolState::Error, u"tag mismatch"_s, {}));
+	QTRY_VERIFY(hasVisibleText(toolBody, u"Input"_s));
+	QTRY_VERIFY([&] {
+		outputText = findChildByName(toolBody, u"toolOutputText"_s);
+		return outputText != nullptr && outputText->isVisible() && outputText->property("text").toString() == u"tag mismatch"_s;
+	}());
+
+	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
+}
+
+void TestToolBlock::lineViewTabStopAndContentWidth()
+{
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+
+	const QVariantList rows{
+		makeRow(u"1"_s, u"+"_s, u"\t\tconst label = \"中文宽度测试\";"_s, u"added"_s),
+	};
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/LineView.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.createWithInitialProperties({
+		{u"rows"_s, rows},
+	}));
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* lineView = qobject_cast<QQuickItem*>(created.get());
+	QVERIFY(lineView);
+
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	lineView->setParentItem(window.contentItem());
+	lineView->setWidth(120.0);
+	window.show();
+	QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+	QQuickItem* codeText = findChildByName(lineView, u"lineViewCode"_s);
+	QVERIFY(codeText);
+	QTextDocument* doc = textDocumentOf(codeText);
+	QVERIFY(doc);
+	QTRY_VERIFY(doc->blockCount() == 1
+	            && doc->findBlockByNumber(0).layout() != nullptr
+	            && doc->findBlockByNumber(0).layout()->lineCount() > 0);
+
+	const QFontMetricsF fm(codeText->property("font").value<QFont>());
+	const qreal charWidth = fm.horizontalAdvance(u'0');
+	QVERIFY(std::abs(codeText->property("tabStopDistance").toReal() - std::max<qreal>(1.0, charWidth * 4.0)) <= 1.0);
+	QVERIFY(codeText->property("tabStopDistance").toReal() < 60.0);
+
+	QQuickItem* scroller = nullptr;
+	for(QQuickItem* child : lineView->childItems())
+	{
+		if(QByteArray(child->metaObject()->className()).startsWith("QQuickFlickable"))
+		{
+			scroller = child;
+			break;
+		}
+	}
+	QVERIFY(scroller);
+	QTRY_VERIFY(codeText->property("contentWidth").toReal() > 0.0);
+
+	const qreal sidePadding = lineView->property("sidePadding").toReal();
+	const qreal gutterWidth = lineView->property("gutterWidth").toReal();
+	const qreal expectedWidth = sidePadding + gutterWidth + std::ceil(codeText->property("contentWidth").toReal()) + sidePadding;
+	QTRY_VERIFY(std::abs(scroller->property("contentWidth").toReal() - std::max<qreal>(scroller->width(), expectedWidth)) <= 1.0);
 }
 
 QTEST_MAIN(TestToolBlock)

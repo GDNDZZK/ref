@@ -3,7 +3,7 @@ import QtQuick.Layouts
 import RefGui
 
 // An edit or a write: collapsed shows a diff preview (path, +/- counts, first rows);
-// expanded shows the raw input, full diff, warnings and output.
+// expanded shows the full diff, warnings, and output on error.
 ToolBodyBase {
 	id: body
 
@@ -14,21 +14,8 @@ ToolBodyBase {
 	readonly property var meta: call.meta
 	readonly property string diff: Fields.stringOf(meta, "diff")
 	readonly property string path: Fields.stringOf(meta, "path")
-	readonly property string input: call.inputJson !== "" ? call.inputJson : call.rawInput
 	readonly property int previewLimit: 8
 	readonly property int fullLimit: 200
-
-	ToolSection {
-		visible: !body.preview && body.input !== ""
-		width: body.contentWidth
-		label: qsTr("Input")
-
-		OutputText {
-			text: body.input
-			language: body.call.inputJson !== "" ? "JSON" : ""
-			textColor: Theme.infoText
-		}
-	}
 
 	RowLayout {
 		visible: body.path !== ""
@@ -99,7 +86,7 @@ ToolBodyBase {
 	}
 
 	OutputSection {
-		visible: !body.preview && (body.call.output !== "" || body.call.toolState === ToolState.done || body.call.toolState === ToolState.error)
+		visible: !body.preview && body.call.toolState === ToolState.error && body.call.output !== ""
 		call: body.call
 		width: body.contentWidth
 		onShowAllRequested: body.showAllRequested()

@@ -378,7 +378,6 @@ describe('rendered text', () => {
     })
     await flushPromises()
     await vi.waitFor(() => expect(editWrapper.find('.row .token').exists()).toBe(true))
-    await vi.waitFor(() => expect(editWrapper.find('pre.text span.token[style]').exists()).toBe(true))
     expectInert(editWrapper.element, 'highlighted edit')
     editWrapper.unmount()
 

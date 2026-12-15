@@ -1220,17 +1220,21 @@ fn render_tool(m: &Message, idx: usize, t: &ToolCall<'_>, cx: &Ctx<'_>, w: usize
         return rows;
     }
     let block = ToolBlock::new(&m.id, idx, cx.shows_full_output(idx), w);
-    let mut block_rows = vec![block.section("input", true)];
-    block_rows.extend(block.input_rows(t, cx));
-    block_rows.extend(block.bash_config_rows(t));
-    // Diff (edit/write).
-    if let Some(diff) = t
+    let diff = t
         .meta
         .and_then(|x| x.get("diff"))
         .and_then(Value::as_str)
-        .filter(|d| !d.trim().is_empty())
-    {
-        block_rows.push(block.section("diff", false));
+        .filter(|d| !d.trim().is_empty());
+    let diff_only = matches!(t.name, "write" | "edit") && diff.is_some();
+    let mut block_rows = Vec::new();
+    if !diff_only {
+        block_rows.push(block.section("input", true));
+        block_rows.extend(block.input_rows(t, cx));
+        block_rows.extend(block.bash_config_rows(t));
+    }
+    // Diff (edit/write).
+    if let Some(diff) = diff {
+        block_rows.push(block.section("diff", diff_only));
         block_rows.extend(block.diff_rows(diff));
     }
     if let Some(warnings) = t
@@ -1251,13 +1255,17 @@ fn render_tool(m: &Message, idx: usize, t: &ToolCall<'_>, cx: &Ctx<'_>, w: usize
             }
         }
     }
-    block_rows.extend(block.output_rows(t, &out_text));
+    if !diff_only || (t.state == ToolState::Error && !out_text.trim().is_empty()) {
+        block_rows.extend(block.output_rows(t, &out_text));
+    }
     if t.image_count > 0 {
         let note = format!("[{} image(s) attached]", t.image_count);
         let span = Span::styled(note, theme::fg(theme::ACCENT));
         block_rows.push(block.body(vec![span], false).decor());
     }
-    block_rows.extend(block.meta_rows(t.meta));
+    if !diff_only {
+        block_rows.extend(block.meta_rows(t.meta));
+    }
     let border_style = theme::fg(theme::BORDER);
     block_rows.push(
         Row::new(Line::from(Span::styled(

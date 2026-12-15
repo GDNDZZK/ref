@@ -449,6 +449,27 @@ fn click_copy_and_toggle_hits() {
 }
 
 #[test]
+fn collapsed_thought_hover_highlights_disclosure_arrow_not_ellipsis() {
+    use ratatui::style::Modifier;
+    let mut app = test_app(false);
+    let (term, s) = render(&mut app, 100, 30);
+    let y = s
+        .lines()
+        .position(|l| l.contains("▸") && l.contains("Thought"))
+        .expect("collapsed thought row") as u16;
+    let arrow_x = find_col(&term, y, "▸").expect("disclosure arrow");
+    let ellipsis_x = find_col(&term, y, "…").expect("reasoning tail ellipsis");
+
+    app.views.get_mut(TEST_SESSION).unwrap().chat.hover = Some((ellipsis_x, y));
+    let (term, _) = render(&mut app, 100, 30);
+    let buf = term.backend().buffer();
+    let arrow_cell = &buf[(arrow_x, y)];
+    assert_eq!(arrow_cell.fg, crate::ui::theme::PRIMARY);
+    assert!(arrow_cell.modifier.contains(Modifier::BOLD));
+    assert_ne!(buf[(ellipsis_x, y)].fg, crate::ui::theme::PRIMARY);
+}
+
+#[test]
 fn selection_copy_text() {
     let mut app = test_app(false);
     let (_, s) = render(&mut app, 100, 30);
@@ -1964,23 +1985,121 @@ fn write_and_edit_show_collapsed_diff_preview_and_expanded_input_output() {
     assert!(compact_text.contains("+12 -2"), "{compact_text}");
     assert!(compact_text.contains("… 4 more"), "{compact_text}");
 
-    // Expanded: Input + full Diff (all 12 lines) + Warnings + Output.
+    // Expanded: Diff (all 12 lines) + Warnings, without redundant Input, Output, or Meta.
     let expanded: String = crate::ui::message::render(&msg, &ctx(true), 80)
         .iter()
         .map(|r| text::line_text(&r.line))
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(expanded.contains("╭─ input"), "{expanded}");
+    assert!(expanded.contains("╭─ diff"), "{expanded}");
+    assert!(!expanded.contains("╭─ input"), "{expanded}");
     assert!(
-        expanded.contains("\"path\": \"src/parser.rs\""),
+        !expanded.contains("\"path\": \"src/parser.rs\""),
         "{expanded}"
     );
-    assert!(expanded.contains("├─ diff"), "{expanded}");
     assert!(expanded.contains("+line 12"), "{expanded}");
     assert!(!expanded.contains("… 4 more"), "{expanded}");
     assert!(expanded.contains("├─ warnings"), "{expanded}");
-    assert!(expanded.contains("├─ output"), "{expanded}");
-    assert!(expanded.contains("Edited src/parser.rs"), "{expanded}");
+    assert!(!expanded.contains("├─ output"), "{expanded}");
+    assert!(!expanded.contains("Edited src/parser.rs"), "{expanded}");
+    assert!(!expanded.contains("├─ meta"), "{expanded}");
+
+    // `write` with diff behaves the same: hides Input, Output, and Meta.
+    let mut write_part = tool(
+        "c_write",
+        "write",
+        "Create file",
+        json!({"path": "src/new.rs", "content": "fn main() {}\n"}),
+        ToolState::Done,
+        Some("Wrote src/new.rs"),
+        ts(14, 2, 16),
+        Some(ts(14, 2, 17)),
+    );
+    if let Part::Tool { meta, .. } = &mut write_part {
+        *meta = Some(json!({
+            "path": "src/new.rs",
+            "diff": "@@ -0,0 +1,1 @@\n+fn main() {}\n",
+            "added": 1,
+            "removed": 0,
+        }));
+    }
+    let write_msg = Message {
+        parts: vec![write_part],
+        ..msg.clone()
+    };
+    let write_expanded: String = crate::ui::message::render(&write_msg, &ctx(true), 80)
+        .iter()
+        .map(|r| text::line_text(&r.line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(write_expanded.contains("╭─ diff"), "{write_expanded}");
+    assert!(!write_expanded.contains("╭─ input"), "{write_expanded}");
+    assert!(!write_expanded.contains("├─ output"), "{write_expanded}");
+    assert!(
+        !write_expanded.contains("Wrote src/new.rs"),
+        "{write_expanded}"
+    );
+    assert!(!write_expanded.contains("├─ meta"), "{write_expanded}");
+
+    // Error with diff still shows Output alongside Diff, while hiding Input and Meta.
+    let mut err_diff_part = msg.parts[0].clone();
+    if let Part::Tool { state, output, .. } = &mut err_diff_part {
+        *state = ToolState::Error;
+        *output = Some("Post-edit check failed".into());
+    }
+    let err_diff_msg = Message {
+        parts: vec![err_diff_part],
+        ..msg.clone()
+    };
+    let err_diff_expanded: String = crate::ui::message::render(&err_diff_msg, &ctx(true), 80)
+        .iter()
+        .map(|r| text::line_text(&r.line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(err_diff_expanded.contains("╭─ diff"), "{err_diff_expanded}");
+    assert!(
+        !err_diff_expanded.contains("╭─ input"),
+        "{err_diff_expanded}"
+    );
+    assert!(
+        err_diff_expanded.contains("├─ output"),
+        "{err_diff_expanded}"
+    );
+    assert!(
+        err_diff_expanded.contains("Post-edit check failed"),
+        "{err_diff_expanded}"
+    );
+    assert!(
+        !err_diff_expanded.contains("├─ meta"),
+        "{err_diff_expanded}"
+    );
+
+    // Without diff (e.g. failed before editing), falls back to showing Input and Output.
+    let no_diff_part = tool(
+        "c_edit_err",
+        "edit",
+        "Update parser",
+        json!({"path": "src/parser.rs", "edits": []}),
+        ToolState::Error,
+        Some("tag mismatch"),
+        ts(14, 2, 17),
+        Some(ts(14, 2, 18)),
+    );
+    let no_diff_msg = Message {
+        parts: vec![no_diff_part],
+        ..msg
+    };
+    let no_diff_expanded: String = crate::ui::message::render(&no_diff_msg, &ctx(true), 80)
+        .iter()
+        .map(|r| text::line_text(&r.line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(no_diff_expanded.contains("╭─ input"), "{no_diff_expanded}");
+    assert!(no_diff_expanded.contains("├─ output"), "{no_diff_expanded}");
+    assert!(
+        no_diff_expanded.contains("tag mismatch"),
+        "{no_diff_expanded}"
+    );
 }
 
 #[test]
@@ -5381,7 +5500,7 @@ fn edit_warnings_render_under_diff_from_shared_fixture() {
     let rendered: Vec<String> = rows.iter().map(|r| text::line_text(&r.line)).collect();
     let diff_idx = rendered
         .iter()
-        .position(|l| l.contains("diff ─"))
+        .position(|l| l.contains("╭─ diff ─"))
         .expect("diff section");
     let warn_hdr_idx = rendered
         .iter()
@@ -5391,18 +5510,18 @@ fn edit_warnings_render_under_diff_from_shared_fixture() {
         .iter()
         .position(|l| l.contains("Recovered: file changed since read; line numbers remapped."))
         .expect("warning line");
-    let out_idx = rendered
-        .iter()
-        .position(|l| l.contains("output ─"))
-        .expect("output section");
-    assert!(diff_idx < warn_hdr_idx && warn_hdr_idx < warn_row_idx && warn_row_idx < out_idx);
+    assert!(diff_idx < warn_hdr_idx && warn_hdr_idx < warn_row_idx);
+    assert!(
+        !rendered
+            .iter()
+            .any(|l| l.contains("input ─") || l.contains("output ─") || l.contains("meta ─"))
+    );
     let has_warning_color = rows[warn_row_idx]
         .line
         .spans
         .iter()
         .any(|s| s.style.fg == Some(crate::ui::theme::WARNING));
     assert!(has_warning_color);
-
     // Without warnings, no warnings section is drawn.
     let plain: Part = serde_json::from_str(include_str!(
         "../../proto/fixtures/part/tool_done_edit_diff.json"

@@ -718,7 +718,7 @@ describe('ToolBody syntax highlighting', () => {
     wrapper.unmount()
   })
 
-  it('highlights edit diff rows and JSON input', async () => {
+  it('highlights edit and write diff rows without raw JSON input or success output, and keeps error output', async () => {
     const input = { path: 'src/a.rs', tag: 'a1b2' }
     const { wrapper } = mountToolBody(
       makeToolBlock({
@@ -730,15 +730,77 @@ describe('ToolBody syntax highlighting', () => {
           diff: '@@ -1,2 +1,2 @@\n-let a = 1;\n+let a = "hi";\n',
           added: 1,
           removed: 1,
+          warnings: ['Recovered: file changed since read'],
         },
       }),
     )
     await flushPromises()
     await vi.waitFor(() => expect(wrapper.find('.row.added .token').exists()).toBe(true))
-    await vi.waitFor(() => expect(wrapper.find('pre.text span.token[style]').exists()).toBe(true))
     expect(wrapper.find('.row.added span.token[style]').exists()).toBe(true)
-    expect(wrapper.get('pre.text').element.textContent).toBe(JSON.stringify(input, null, 2))
+    expect(wrapper.find('pre.text').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Edited src/a.rs')
+    expect(wrapper.text()).not.toContain('"tag"')
+    expect(wrapper.text()).toContain('Recovered: file changed since read')
     wrapper.unmount()
+
+    const writeDone = mountToolBody(
+      makeToolBlock({
+        name: 'write',
+        input: { path: 'src/b.rs', content: 'pub fn hi() {}\n' },
+        output: 'Wrote src/b.rs',
+        meta: {
+          path: 'src/b.rs',
+          diff: '@@ -0,0 +1,1 @@\n+pub fn hi() {}\n',
+          added: 1,
+          removed: 0,
+        },
+      }),
+    )
+    await flushPromises()
+    expect(writeDone.wrapper.find('.rows').exists()).toBe(true)
+    expect(writeDone.wrapper.find('.row.added').exists()).toBe(true)
+    expect(writeDone.wrapper.find('pre.text').exists()).toBe(false)
+    expect(writeDone.wrapper.text()).not.toContain('Wrote src/b.rs')
+    writeDone.wrapper.unmount()
+
+    const editErrWithDiff = mountToolBody(
+      makeToolBlock({
+        name: 'edit',
+        state: 'error',
+        input,
+        output: 'Check failed after edit',
+        meta: {
+          path: 'src/a.rs',
+          diff: '@@ -1,2 +1,2 @@\n-let a = 1;\n+let a = "hi";\n',
+          added: 1,
+          removed: 1,
+        },
+      }),
+    )
+    await flushPromises()
+    expect(editErrWithDiff.wrapper.find('.rows').exists()).toBe(true)
+    expect(editErrWithDiff.wrapper.find('.row.added').exists()).toBe(true)
+    expect(editErrWithDiff.wrapper.findAll('pre.text')).toHaveLength(1)
+    expect(editErrWithDiff.wrapper.get('pre.text.danger').text()).toBe('Check failed after edit')
+    expect(editErrWithDiff.wrapper.text()).not.toContain('"tag"')
+    editErrWithDiff.wrapper.unmount()
+
+    const editErrNoDiff = mountToolBody(
+      makeToolBlock({
+        name: 'edit',
+        state: 'error',
+        input,
+        output: 'tag mismatch',
+        meta: null,
+      }),
+    )
+    await flushPromises()
+    expect(editErrNoDiff.wrapper.find('.rows').exists()).toBe(false)
+    expect(editErrNoDiff.wrapper.find('.row.added').exists()).toBe(false)
+    expect(editErrNoDiff.wrapper.findAll('pre.text')).toHaveLength(2)
+    expect(editErrNoDiff.wrapper.get('pre.text.danger').text()).toBe('tag mismatch')
+    expect(editErrNoDiff.wrapper.text()).toContain('"tag"')
+    editErrNoDiff.wrapper.unmount()
   })
 
   it('highlights read lines and grep matches while keeping grep context unhighlighted', async () => {

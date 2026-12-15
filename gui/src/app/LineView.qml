@@ -47,8 +47,8 @@ Item {
 	readonly property int textChars: shownRows.reduce((most, row) => Math.max(most, row.text.length), 0)
 	readonly property bool hasSigns: shownRows.some(row => row.sign)
 	readonly property real gutterWidth: numberChars > 0 ? numberChars * metrics.charWidth + gutterGap : 0
-	readonly property real textX: sidePadding + gutterWidth + (hasSigns ? signWidth : 0)
-	readonly property real fullWidth: textX + textChars * metrics.charWidth + sidePadding
+	readonly property real codeWidth: codeText.contentWidth > 0 ? Math.ceil(codeText.contentWidth) : (hasSigns ? signWidth : 0) + textChars * metrics.charWidth
+	readonly property real fullWidth: sidePadding + gutterWidth + codeWidth + sidePadding
 	// qtextdocumentlayout.cpp:3426 places FixedHeight baseline at 0.8 * H - max(leading, 0).
 	readonly property real fixedHeightBaselineFactor: 0.8
 	readonly property real baselineShift: Math.round(
@@ -135,10 +135,11 @@ Item {
 			objectName: "lineViewCode"
 			x: view.sidePadding + view.gutterWidth
 			y: view.baselineShift
-			width: Math.max(0, scroller.contentWidth - x)
+			width: Math.max(0, scroller.width - x, Math.ceil(codeText.contentWidth))
 			height: view.shownRows.length * view.rowHeight
 			textFormat: TextEdit.PlainText
 			wrapMode: TextEdit.NoWrap
+			tabStopDistance: Math.max(1, metrics.charWidth * 4)
 			readOnly: true
 			selectByMouse: true
 			leftPadding: 0

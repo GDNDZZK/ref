@@ -119,14 +119,16 @@ describe('ToolBlock', () => {
     expect(wrapper.get('.diff-preview .more-note').text()).toBe('+2 more')
   })
 
-  it('renders raw Input, full diff, and Output always when write/edit is expanded', () => {
+  it('renders full diff and warnings without Input or Output when write/edit is expanded', () => {
     const part = editWarningsPart as unknown as ToolPart
     const wrapper = mountToolBlock(blockFromPart(part), true)
     expect(wrapper.find('.diff-preview').exists()).toBe(false)
-    expect(wrapper.text()).toContain('Input')
-    expect(wrapper.text()).toContain('src/parser.rs')
-    expect(wrapper.text()).toContain('Output')
-    expect(wrapper.text()).toContain('Edited src/parser.rs')
+    expect(wrapper.find('.rows .row.added').exists()).toBe(true)
+    expect(wrapper.get('.warning').text()).toBe('Recovered: file changed since read; line numbers remapped.')
+    expect(wrapper.text()).not.toContain('Input')
+    expect(wrapper.text()).not.toContain('Output')
+    expect(wrapper.text()).not.toContain('Edited src/parser.rs')
+    expect(wrapper.find('pre.text').exists()).toBe(false)
   })
 
   it('renders bottom .delay-bar with Run now and Cancel buttons when delayed', async () => {
@@ -170,8 +172,7 @@ describe('ToolBlock', () => {
     const expanded = mountToolBlock(block, true)
     await flushPromises()
     await vi.waitFor(() => expect(expanded.find('.rows .row.added .token').exists()).toBe(true))
-    await vi.waitFor(() => expect(expanded.find('pre.text span.token[style]').exists()).toBe(true))
-    expect(expanded.get('pre.text').element.textContent).toBe(JSON.stringify(block.input, null, 2))
+    expect(expanded.find('pre.text').exists()).toBe(false)
     expanded.unmount()
   })
 })

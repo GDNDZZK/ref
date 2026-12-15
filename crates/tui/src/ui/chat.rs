@@ -1205,12 +1205,26 @@ fn style_hover_target(buf: &mut Buffer, chat: &ChatState, row: &Row, y: u16, hc:
         }
         return;
     }
-    // Brighten the disclosure arrow (first non-blank cell after any leading skip/bar columns).
     let lw = (text::line_width(&row.line) as u16).min(cw as u16);
-    let arrow = (row.skip..lw).find(|&x| {
-        buf.cell((chat.content_x + x, y))
-            .is_some_and(|c| !c.symbol().trim().is_empty())
-    });
+    let arrow = matches!(z.hit, Hit::Toggle { .. })
+        .then(|| {
+            // Disclosure arrows sit at or before `row.skip` (column 0 on headers and collapsed
+            // thoughts, or `BUBBLE_INSET` on bubble-wrapped peer/spawn headers).
+            let end = row.skip.saturating_add(1).min(lw);
+            (0..end).find(|&x| {
+                buf.cell((chat.content_x + x, y))
+                    .is_some_and(|c| matches!(c.symbol(), "▸" | "▾" | "✱"))
+            })
+        })
+        .flatten()
+        .or_else(|| {
+            // Fall back to the first non-blank cell after any leading skip/bar columns
+            // (e.g. toggleable subrows without an arrow, or other non-button hit targets).
+            (row.skip..lw).find(|&x| {
+                buf.cell((chat.content_x + x, y))
+                    .is_some_and(|c| !c.symbol().trim().is_empty())
+            })
+        });
     if let Some(x) = arrow
         && let Some(c) = buf.cell_mut((chat.content_x + x, y))
     {
