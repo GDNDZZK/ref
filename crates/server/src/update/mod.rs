@@ -585,9 +585,13 @@ impl UpdateManager {
         if Self::is_busy_phase(st.phase) || st.phase == UpdatePhase::Checking {
             return false;
         }
-        st.latest_release
+        let baseline = st
+            .latest_release
             .as_ref()
-            .is_none_or(|c| semver::is_newer(expected_tag, &c.tag))
+            .map(|r| r.tag.as_str())
+            .filter(|tag| semver::is_newer(tag, ref_proto::APP_VERSION))
+            .unwrap_or(ref_proto::APP_VERSION);
+        semver::is_newer(expected_tag, baseline)
     }
 
     /// Reconciles `UpdateManager` status when a fresh `index.json` catalog reveals a newer
@@ -1678,7 +1682,15 @@ mod tests {
     #[test]
     fn needs_catalog_sync_guards_busy_phases_and_prevents_downgrades() {
         let mut st = UpdateState::default();
+        assert!(!UpdateManager::needs_catalog_sync(&st, "v0.0.1"));
+        assert!(!UpdateManager::needs_catalog_sync(
+            &st,
+            ref_proto::APP_VERSION
+        ));
         assert!(UpdateManager::needs_catalog_sync(&st, "v99.2.6"));
+
+        st.latest_release = Some(make_test_release("v0.0.1", false));
+        assert!(!UpdateManager::needs_catalog_sync(&st, "v0.0.2"));
 
         st.latest_release = Some(make_test_release("v99.2.7-rc.8", true));
         assert!(UpdateManager::needs_catalog_sync(&st, "v99.2.8-rc.1"));
@@ -1860,7 +1872,7 @@ mod tests {
                 .unwrap();
             assert_eq!(checked.status.latest_tag.as_deref(), Some("v99.2.8-rc.1"));
             let hits_before = release_hits.load(Ordering::SeqCst);
-            let mut rx = hub.update.subscribe_status();
+            let rx = hub.update.subscribe_status();
             let _ = hub
                 .update
                 .list_releases(&hub, &cwd, None, None, Some(false), true)
@@ -1895,7 +1907,7 @@ mod tests {
             hub.update.notify_status(&status);
         }
         let hits_before = release_hits.load(Ordering::SeqCst);
-        let mut rx = hub.update.subscribe_status();
+        let rx = hub.update.subscribe_status();
         let _ = hub
             .update
             .list_releases(&hub, &cwd, None, None, None, true)
@@ -1956,7 +1968,7 @@ mod tests {
                 let status = hub.update.build_status(&st, true);
                 hub.update.notify_status(&status);
             }
-            let mut rx = hub.update.subscribe_status();
+            let rx = hub.update.subscribe_status();
             let cat = hub
                 .update
                 .list_releases(&hub, &cwd, None, None, None, true)
@@ -2006,7 +2018,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let cwd = dir.to_string_lossy().to_string();
         let hub = make_test_hub(&dir, &base, true, "err");
-        let mut rx = hub.update.subscribe_status();
+        let rx = hub.update.subscribe_status();
 
         let cat = hub
             .update
