@@ -211,11 +211,72 @@ fn custom_client(raw: &str) -> Result<Client> {
     Ok(c)
 }
 
+fn apply_system_proxy(
+    mut builder: reqwest::ClientBuilder,
+    sys_proxy: &ref_sys::proxy::SystemProxy,
+) -> reqwest::ClientBuilder {
+    let no_proxy = sys_proxy
+        .no_proxy_csv()
+        .as_deref()
+        .and_then(reqwest::NoProxy::from_string);
+    if let Some(url) = &sys_proxy.http {
+        match reqwest::Proxy::http(url) {
+            Ok(p) => builder = builder.proxy(p.no_proxy(no_proxy.clone())),
+            Err(e) => tracing::warn!(
+                "webfetch: ignoring invalid system HTTP proxy: {}",
+                e.without_url()
+            ),
+        }
+    }
+    if let Some(url) = &sys_proxy.https {
+        match reqwest::Proxy::https(url) {
+            Ok(p) => builder = builder.proxy(p.no_proxy(no_proxy.clone())),
+            Err(e) => tracing::warn!(
+                "webfetch: ignoring invalid system HTTPS proxy: {}",
+                e.without_url()
+            ),
+        }
+    }
+    if let Some(url) = &sys_proxy.all {
+        match reqwest::Proxy::all(url) {
+            Ok(p) => builder = builder.proxy(p.no_proxy(no_proxy.clone())),
+            Err(e) => tracing::warn!(
+                "webfetch: ignoring invalid system ALL proxy: {}",
+                e.without_url()
+            ),
+        }
+    }
+    builder
+}
+
+fn system_desktop_client(desktop: ref_sys::proxy::SystemProxy) -> Result<Client> {
+    static DESKTOP_CLIENT: Mutex<Option<(ref_sys::proxy::SystemProxy, Client)>> = Mutex::new(None);
+    {
+        let cache = DESKTOP_CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_proxy, c)) = &*cache
+            && cached_proxy == &desktop
+        {
+            return Ok(c.clone());
+        }
+    }
+    let c = apply_system_proxy(base_builder(), &desktop)
+        .build()
+        .map_err(|e| anyhow!("cannot create HTTP client: {e}"))?;
+    let mut cache = DESKTOP_CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+    *cache = Some((desktop, c.clone()));
+    Ok(c)
+}
+
 fn client_for(url: &Url, proxy: &ProxyConfig) -> Result<Client> {
     match proxy {
         ProxyConfig::System => {
-            let direct = url.host_str().is_some_and(bypass_proxy);
-            Ok(client(direct)?.clone())
+            if url.host_str().is_some_and(bypass_proxy) {
+                return Ok(client(true)?.clone());
+            }
+            if let Some(desktop) = ref_sys::proxy::linux_desktop_proxy() {
+                return system_desktop_client(desktop);
+            }
+            Ok(client(false)?.clone())
         }
         ProxyConfig::Direct => Ok(client(true)?.clone()),
         ProxyConfig::Custom(raw) => custom_client(raw),

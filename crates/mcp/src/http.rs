@@ -227,6 +227,44 @@ fn redact_proxy_url(url: &Url) -> String {
     redacted.to_string()
 }
 
+fn apply_system_proxy(
+    mut builder: reqwest::ClientBuilder,
+    sys_proxy: &ref_sys::proxy::SystemProxy,
+) -> reqwest::ClientBuilder {
+    let no_proxy = sys_proxy
+        .no_proxy_csv()
+        .as_deref()
+        .and_then(reqwest::NoProxy::from_string);
+    if let Some(url) = &sys_proxy.http {
+        match reqwest::Proxy::http(url) {
+            Ok(p) => builder = builder.proxy(p.no_proxy(no_proxy.clone())),
+            Err(e) => tracing::warn!(
+                "MCP: ignoring invalid system HTTP proxy: {}",
+                e.without_url()
+            ),
+        }
+    }
+    if let Some(url) = &sys_proxy.https {
+        match reqwest::Proxy::https(url) {
+            Ok(p) => builder = builder.proxy(p.no_proxy(no_proxy.clone())),
+            Err(e) => tracing::warn!(
+                "MCP: ignoring invalid system HTTPS proxy: {}",
+                e.without_url()
+            ),
+        }
+    }
+    if let Some(url) = &sys_proxy.all {
+        match reqwest::Proxy::all(url) {
+            Ok(p) => builder = builder.proxy(p.no_proxy(no_proxy.clone())),
+            Err(e) => tracing::warn!(
+                "MCP: ignoring invalid system ALL proxy: {}",
+                e.without_url()
+            ),
+        }
+    }
+    builder
+}
+
 fn content_type(resp: &reqwest::Response) -> String {
     resp.headers()
         .get(CONTENT_TYPE)
@@ -283,7 +321,12 @@ impl HttpTransport {
             builder = builder.no_proxy();
         } else {
             match proxy {
-                ProxyConfig::System => {}
+                ProxyConfig::System => {
+                    // Snapshot the desktop proxy when the transport is created (bound to connection lifetime).
+                    if let Some(sys_proxy) = ref_sys::proxy::linux_desktop_proxy() {
+                        builder = apply_system_proxy(builder, &sys_proxy);
+                    }
+                }
                 ProxyConfig::Direct => {
                     builder = builder.no_proxy();
                 }

@@ -238,9 +238,59 @@ fn base_client_builder() -> reqwest::ClientBuilder {
         .user_agent(format!("ref/{}", ref_proto::APP_VERSION))
 }
 
-fn system_client() -> &'static reqwest::Client {
+fn apply_system_proxy(
+    mut builder: reqwest::ClientBuilder,
+    sys_proxy: &ref_sys::proxy::SystemProxy,
+) -> reqwest::ClientBuilder {
+    let no_proxy_csv = match sys_proxy.no_proxy_csv() {
+        Some(csv) => format!("{csv},localhost,127.0.0.0/8,::1"),
+        None => "localhost,127.0.0.0/8,::1".to_string(),
+    };
+    let no_proxy = reqwest::NoProxy::from_string(&no_proxy_csv);
+    if let Some(url) = &sys_proxy.http {
+        match reqwest::Proxy::http(url) {
+            Ok(p) => builder = builder.proxy(p.no_proxy(no_proxy.clone())),
+            Err(e) => tracing::warn!("ignoring invalid system HTTP proxy: {}", e.without_url()),
+        }
+    }
+    if let Some(url) = &sys_proxy.https {
+        match reqwest::Proxy::https(url) {
+            Ok(p) => builder = builder.proxy(p.no_proxy(no_proxy.clone())),
+            Err(e) => tracing::warn!("ignoring invalid system HTTPS proxy: {}", e.without_url()),
+        }
+    }
+    if let Some(url) = &sys_proxy.all {
+        match reqwest::Proxy::all(url) {
+            Ok(p) => builder = builder.proxy(p.no_proxy(no_proxy.clone())),
+            Err(e) => tracing::warn!("ignoring invalid system ALL proxy: {}", e.without_url()),
+        }
+    }
+    builder
+}
+
+fn system_client() -> reqwest::Client {
     static SYSTEM: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    SYSTEM.get_or_init(|| base_client_builder().build().expect("http client"))
+    static DESKTOP_SYSTEM: std::sync::Mutex<
+        Option<(ref_sys::proxy::SystemProxy, reqwest::Client)>,
+    > = std::sync::Mutex::new(None);
+
+    let Some(desktop) = ref_sys::proxy::linux_desktop_proxy() else {
+        return SYSTEM
+            .get_or_init(|| base_client_builder().build().expect("http client"))
+            .clone();
+    };
+
+    let mut cache = DESKTOP_SYSTEM.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_proxy, client)) = &*cache
+        && cached_proxy == &desktop
+    {
+        return client.clone();
+    }
+    let client = apply_system_proxy(base_client_builder(), &desktop)
+        .build()
+        .expect("http client");
+    *cache = Some((desktop, client.clone()));
+    client
 }
 
 fn direct_client() -> &'static reqwest::Client {
@@ -284,7 +334,7 @@ fn redact_proxy_url(url: &reqwest::Url) -> String {
 /// Shared HTTP client (connection pooling) configured for `proxy`.
 pub fn http_client_for(proxy: &ProxySetting) -> Result<reqwest::Client, LlmError> {
     match proxy {
-        ProxySetting::System => Ok(system_client().clone()),
+        ProxySetting::System => Ok(system_client()),
         ProxySetting::Direct => Ok(direct_client().clone()),
         ProxySetting::Invalid(reason) => Err(LlmError::fatal(format!(
             "invalid proxy configuration: {reason}"
@@ -346,7 +396,7 @@ pub fn http_client_for(proxy: &ProxySetting) -> Result<reqwest::Client, LlmError
 
 /// Shared HTTP client (connection pooling) following the system proxy configuration.
 pub fn http_client(_url: &str) -> reqwest::Client {
-    system_client().clone()
+    system_client()
 }
 
 /// Stream one assistant turn. Calls `on_event` for every streaming event and

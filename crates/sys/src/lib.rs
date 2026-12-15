@@ -3,6 +3,8 @@
 
 use std::process::Command;
 
+pub mod proxy;
+
 /// Whether a process with this pid exists.
 pub fn pid_alive(pid: u32) -> bool {
     imp::pid_alive(pid)
