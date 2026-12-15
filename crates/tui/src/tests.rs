@@ -12929,6 +12929,13 @@ fn releases_catalog_selection_toggle_and_on_demand_notes_return() {
     select_in_list_dialog(&mut app, "v0.2.6");
     press(&mut app, KeyCode::Enter);
     assert!(matches!(app.dialog, Some(Dialog::List(ref d)) if d.kind == Kind::Releases));
+    assert!(
+        !app.toasts
+            .items
+            .iter()
+            .any(|t| t.text.contains("Loading release notes")),
+        "opening release notes should not emit a redundant loading toast"
+    );
     let notes_req = drain_requests(&mut rx)
         .into_iter()
         .find(|f| matches!(&f.req, Request::GetReleaseNotes { tag } if tag == "v0.2.6"))

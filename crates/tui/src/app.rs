@@ -4828,17 +4828,14 @@ impl App {
                     let tag = rest.to_string();
                     self.release_notes_gen = self.release_notes_gen.wrapping_add(1);
                     let generation = self.release_notes_gen;
-                    if self.req(
+                    self.req(
                         Request::GetReleaseNotes { tag: tag.clone() },
                         Pending::ReleaseNotes {
-                            tag: tag.clone(),
+                            tag,
                             return_to_releases: false,
                             generation,
                         },
-                    ) {
-                        self.toasts
-                            .info(format!("Loading release notes for {tag}…"));
-                    }
+                    );
                 }
             }
             "apply" => {
@@ -5126,17 +5123,14 @@ impl App {
         }
         self.release_notes_gen = self.release_notes_gen.wrapping_add(1);
         let generation = self.release_notes_gen;
-        if self.req(
+        self.req(
             Request::GetReleaseNotes { tag: key.clone() },
             Pending::ReleaseNotes {
-                tag: key.clone(),
+                tag: key,
                 return_to_releases: true,
                 generation,
             },
-        ) {
-            self.toasts
-                .info(format!("Loading release notes for {key}…"));
-        }
+        );
     }
 
     fn on_releases_catalog_response(&mut self, generation: u64, result: Value) {
