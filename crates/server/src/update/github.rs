@@ -864,17 +864,88 @@ fn invalidate_stale_channel_caches(disk: &mut UpdateCheckCache, index: &ReleaseI
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReleaseCatalogResult {
+    pub(crate) page: ReleaseListPage,
+    pub(crate) index: Option<ReleaseIndex>,
+}
+
+pub(crate) fn latest_tag_for_channel(
+    index: &ReleaseIndex,
+    include_prerelease: bool,
+) -> Option<&str> {
+    select_latest_entry(index, include_prerelease).map(|entry| entry.tag.as_str())
+}
+
+/// Resolves the latest [`GithubRelease`] for `include_prerelease` from a fetched [`ReleaseIndex`],
+/// reusing a matching cached release in `update-check.json` before fetching `{base}/{path}`.
+pub(crate) async fn resolve_latest_from_index(
+    base: &str,
+    proxy: &ProxyConfig,
+    state_dir: Option<&Path>,
+    index: &ReleaseIndex,
+    include_prerelease: bool,
+    now_ms: i64,
+    cache: Option<&MetaCache>,
+) -> Result<Option<GithubRelease>> {
+    let Some(entry) = select_latest_entry(index, include_prerelease) else {
+        return Ok(None);
+    };
+
+    {
+        let mut disk = load_cache(state_dir);
+        let cached = [
+            disk.cached_latest_all.as_ref(),
+            disk.cached_latest_stable.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|r| r.tag == entry.tag)
+        .cloned();
+
+        if let Some(rel) = cached {
+            let channel_slot = if include_prerelease {
+                disk.cached_latest_all.as_ref()
+            } else {
+                disk.cached_latest_stable.as_ref()
+            };
+            if channel_slot.is_none_or(|r| r.tag != rel.tag)
+                || disk.checked_at != Some(now_ms)
+                || disk.include_prerelease != include_prerelease
+            {
+                update_disk_channel_caches(&mut disk, index, include_prerelease, Some(&rel));
+                disk.checked_at = Some(now_ms);
+                disk.include_prerelease = include_prerelease;
+                save_cache(state_dir, &disk);
+            }
+            return Ok(Some(rel));
+        }
+    }
+
+    let client = resolve_http_client(base, proxy, cache)?;
+    let release = fetch_release_at_path(&client, base, &entry.path).await?;
+    if let Some(ref rel) = release {
+        let mut disk = load_cache(state_dir);
+        update_disk_channel_caches(&mut disk, index, include_prerelease, Some(rel));
+        disk.checked_at = Some(now_ms);
+        disk.include_prerelease = include_prerelease;
+        save_cache(state_dir, &disk);
+    }
+
+    Ok(release)
+}
+
 /// Full lightweight release catalog backed solely by `{base}/index.json` (zero per-release
 /// JSON fetches), reusing `update-check.json`'s `etag_index` and `cached_index` for conditional
 /// GETs when `state_dir` is provided.
-pub async fn list_release_catalog(
+pub(crate) async fn list_release_catalog(
     base: &str,
     proxy: &ProxyConfig,
     state_dir: Option<&Path>,
     include_prerelease: bool,
     current_version: &str,
     cache: Option<&MetaCache>,
-) -> Result<ReleaseListPage> {
+) -> Result<ReleaseCatalogResult> {
     let client = resolve_http_client(base, proxy, cache)?;
     let mut disk = load_cache(state_dir);
     let index_url = format!("{base}/index.json");
@@ -905,20 +976,22 @@ pub async fn list_release_catalog(
     };
 
     let Some(index) = index else {
-        return Ok(ReleaseListPage {
-            releases: Vec::new(),
-            page: 1,
-            next_page: None,
-            has_more: false,
-            include_prerelease,
+        return Ok(ReleaseCatalogResult {
+            page: ReleaseListPage {
+                releases: Vec::new(),
+                page: 1,
+                next_page: None,
+                has_more: false,
+                include_prerelease,
+            },
+            index: None,
         });
     };
 
-    Ok(build_release_catalog(
-        &index,
-        include_prerelease,
-        current_version,
-    ))
+    Ok(ReleaseCatalogResult {
+        page: build_release_catalog(&index, include_prerelease, current_version),
+        index: Some(index),
+    })
 }
 
 /// Fetches full summary and release notes for `tag` via O(1) lookup (`fetch_release_by_tag_opt`).
@@ -1740,7 +1813,8 @@ mod tests {
             Some(&meta_cache),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .page;
         assert_eq!(index_hits.load(Ordering::SeqCst), 1);
         assert_eq!(release_hits.load(Ordering::SeqCst), 0);
         assert_eq!(all.page, 1);
@@ -1772,7 +1846,8 @@ mod tests {
             Some(&meta_cache),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .page;
         assert_eq!(index_hits.load(Ordering::SeqCst), 2);
         assert_eq!(release_hits.load(Ordering::SeqCst), 0);
         assert!(!stable.include_prerelease);
@@ -2062,7 +2137,8 @@ mod tests {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .page;
         assert_eq!(cat1.releases.len(), 2);
         assert_eq!(index_hits.load(Ordering::SeqCst), 3);
         assert_eq!(release_hits.load(Ordering::SeqCst), 2);
@@ -2078,7 +2154,8 @@ mod tests {
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .page;
         assert_eq!(cat2.releases.len(), 3);
         assert_eq!(cat2.releases[0].tag, "v0.2.9-rc.1");
         assert_eq!(release_hits.load(Ordering::SeqCst), 2);
@@ -2236,5 +2313,89 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_latest_from_index_reuses_disk_cache_before_fetching() {
+        let release_hits = Arc::new(AtomicUsize::new(0));
+        let release_hits_c = release_hits.clone();
+        let rel_rc1 = serde_json::to_string(&make_release("v0.2.9-rc.1", true)).unwrap();
+
+        let (base, server) = start_mock_server(Arc::new(move |path, _| {
+            release_hits_c.fetch_add(1, Ordering::SeqCst);
+            if path == "/releases/0/2/9/rc.1.json" {
+                return (200, vec![], rel_rc1.clone());
+            }
+            (404, vec![], "Not Found".into())
+        }))
+        .await;
+
+        let state = temp_state_dir("resolve-from-index");
+        let v028 = make_release("v0.2.8", false);
+        save_cache(
+            Some(&state),
+            &UpdateCheckCache {
+                cached_latest_all: Some(v028.clone()),
+                include_prerelease: true,
+                ..Default::default()
+            },
+        );
+
+        let index = make_index(
+            Some("v0.2.8"),
+            Some("v0.2.9-rc.1"),
+            &[("v0.2.9-rc.1", true), ("v0.2.8", false)],
+        );
+        assert_eq!(latest_tag_for_channel(&index, false), Some("v0.2.8"));
+        assert_eq!(latest_tag_for_channel(&index, true), Some("v0.2.9-rc.1"));
+
+        // Stable channel matches `v0.2.8` in `cached_latest_all` with zero HTTP hits.
+        let resolved_stable = resolve_latest_from_index(
+            &base,
+            &ProxyConfig::Direct,
+            Some(&state),
+            &index,
+            false,
+            5000,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(resolved_stable.tag, "v0.2.8");
+        assert_eq!(release_hits.load(Ordering::SeqCst), 0);
+        let disk = load_cache(Some(&state));
+        assert_eq!(disk.checked_at, Some(5000));
+        assert!(!disk.include_prerelease);
+        assert_eq!(
+            disk.cached_latest_stable.as_ref().map(|r| r.tag.as_str()),
+            Some("v0.2.8")
+        );
+
+        // Prerelease channel misses cache and fetches `/releases/0/2/9/rc.1.json` once.
+        let resolved_pre = resolve_latest_from_index(
+            &base,
+            &ProxyConfig::Direct,
+            Some(&state),
+            &index,
+            true,
+            6000,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(resolved_pre.tag, "v0.2.9-rc.1");
+        assert_eq!(release_hits.load(Ordering::SeqCst), 1);
+        let disk2 = load_cache(Some(&state));
+        assert_eq!(disk2.checked_at, Some(6000));
+        assert!(disk2.include_prerelease);
+        assert_eq!(
+            disk2.cached_latest_all.as_ref().map(|r| r.tag.as_str()),
+            Some("v0.2.9-rc.1")
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(state);
     }
 }

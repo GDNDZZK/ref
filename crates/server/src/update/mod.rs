@@ -550,7 +550,7 @@ impl UpdateManager {
         let include_pre = resolve_include_prerelease(include_prerelease, cfg.update.prerelease);
         let base = self.api_base();
         if summary_only {
-            return github::list_release_catalog(
+            let catalog = github::list_release_catalog(
                 &base,
                 &cfg.proxy,
                 self.state_dir.as_deref(),
@@ -559,7 +559,11 @@ impl UpdateManager {
                 Some(&self.meta_cache),
             )
             .await
-            .map_err(|e| format!("{e:#}").into());
+            .map_err(|e| format!("{e:#}"))?;
+            if let Some(index) = catalog.index.as_ref() {
+                self.sync_status_from_catalog(hub, &cfg, &base, index).await;
+            }
+            return Ok(catalog.page);
         }
         let kind = self.layout.as_ref().map(|l| l.kind);
         github::list_releases(
@@ -575,6 +579,75 @@ impl UpdateManager {
         )
         .await
         .map_err(|e| format!("{e:#}").into())
+    }
+
+    fn needs_catalog_sync(st: &UpdateState, expected_tag: &str) -> bool {
+        if Self::is_busy_phase(st.phase) || st.phase == UpdatePhase::Checking {
+            return false;
+        }
+        st.latest_release
+            .as_ref()
+            .is_none_or(|c| semver::is_newer(expected_tag, &c.tag))
+    }
+
+    /// Reconciles `UpdateManager` status when a fresh `index.json` catalog reveals a newer
+    /// release on the server's default update channel, and broadcasts the update to clients.
+    async fn sync_status_from_catalog(
+        &self,
+        hub: &Hub,
+        cfg: &Config,
+        base: &str,
+        index: &github::ReleaseIndex,
+    ) {
+        let default_pre = default_include_prerelease(ref_proto::APP_VERSION, cfg.update.prerelease);
+        let Some(expected_tag) = github::latest_tag_for_channel(index, default_pre) else {
+            return;
+        };
+        {
+            let st = lock(&self.state);
+            if !Self::needs_catalog_sync(&st, expected_tag) {
+                return;
+            }
+        }
+
+        let now_ms = ref_proto::now_ms();
+        let release = match github::resolve_latest_from_index(
+            base,
+            &cfg.proxy,
+            self.state_dir.as_deref(),
+            index,
+            default_pre,
+            now_ms,
+            Some(&self.meta_cache),
+        )
+        .await
+        {
+            Ok(Some(rel)) => rel,
+            Ok(None) => {
+                tracing::debug!(
+                    "catalog latest-release sync: metadata for {expected_tag} not found"
+                );
+                return;
+            }
+            Err(e) => {
+                tracing::debug!("failed to sync latest release from catalog: {e:#}");
+                return;
+            }
+        };
+
+        let local_status = {
+            let mut st = lock(&self.state);
+            if !Self::needs_catalog_sync(&st, &release.tag) {
+                return;
+            }
+            st.latest_release = Some(release);
+            st.checked_at = Some(now_ms);
+            if st.phase == UpdatePhase::Idle {
+                self.clear_cached_writable();
+            }
+            self.build_status(&st, true)
+        };
+        hub.broadcast_update_status(&local_status);
     }
 
     /// Fetches full release metadata and release notes for a specific `tag`.
@@ -1463,6 +1536,487 @@ mod tests {
             .unwrap();
         assert_eq!(outcome_err.status.phase, UpdatePhase::Error);
         assert!(outcome_err.catalog.is_none());
+
+        stop.cancel();
+        let _ = server.await;
+        drop(hub);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_test_release(tag: &str, prerelease: bool) -> github::GithubRelease {
+        github::GithubRelease {
+            tag: tag.into(),
+            name: Some(tag.into()),
+            body: Some(format!("Notes for {tag}")),
+            published_at: Some("2026-04-01T00:00:00Z".into()),
+            html_url: format!("https://github.com/GDNDZZK/ref/releases/tag/{tag}"),
+            prerelease,
+            assets: Vec::new(),
+        }
+    }
+
+    fn make_test_index(
+        latest_stable: Option<&str>,
+        latest_all: Option<&str>,
+        releases: &[(&str, bool, &str)],
+    ) -> github::ReleaseIndex {
+        github::ReleaseIndex {
+            schema_version: 1,
+            generated_at: "2026-04-01T00:05:00Z".into(),
+            latest_stable: latest_stable.map(str::to_string),
+            latest_all: latest_all.map(str::to_string),
+            releases: releases
+                .iter()
+                .map(|&(tag, prerelease, path)| github::ReleaseIndexEntry {
+                    tag: tag.into(),
+                    prerelease,
+                    published_at: Some("2026-04-01T00:00:00Z".into()),
+                    path: path.into(),
+                })
+                .collect(),
+        }
+    }
+
+    fn make_test_hub(dir: &std::path::Path, base: &str, prerelease: bool, tag: &str) -> Arc<Hub> {
+        let cfg = Config {
+            proxy: ref_config::ProxyConfig::Direct,
+            update: ref_config::UpdateConfig {
+                prerelease,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut opts = crate::HubOptions::new(dir.join(format!("data-{tag}")));
+        opts.home = None;
+        opts.state_dir = Some(dir.join(format!("state-{tag}")));
+        opts.config_loader = Arc::new(move |_| cfg.clone());
+        let hub = Hub::new(opts);
+        hub.update.set_api_base(base);
+        hub
+    }
+
+    type MockResp = (u16, Option<&'static str>, String);
+
+    async fn start_mock_catalog_server<F>(
+        handler: F,
+    ) -> (
+        String,
+        tokio_util::sync::CancellationToken,
+        tokio::task::JoinHandle<()>,
+    )
+    where
+        F: Fn(&str, Option<&str>) -> MockResp + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_util::sync::CancellationToken;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let server_stop = stop.clone();
+        let handler = Arc::new(handler);
+        let server = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    r = listener.accept() => r,
+                    _ = server_stop.cancelled() => break,
+                };
+                let Ok((mut stream, _)) = accepted else {
+                    break;
+                };
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let if_none_match = req.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("if-none-match")
+                            .then(|| v.trim().to_string())
+                    });
+                    let (status, etag, body) = handler(path, if_none_match.as_deref());
+                    let reason = match status {
+                        200 => "OK",
+                        304 => "Not Modified",
+                        404 => "Not Found",
+                        500 => "Internal Server Error",
+                        _ => "Error",
+                    };
+                    let mut resp = format!("HTTP/1.1 {status} {reason}\r\n");
+                    if let Some(tag) = etag {
+                        resp.push_str(&format!("ETag: {tag}\r\n"));
+                    }
+                    if status != 304 {
+                        resp.push_str("Content-Type: application/json\r\n");
+                        resp.push_str(&format!("Content-Length: {}\r\n", body.len()));
+                    } else {
+                        resp.push_str("Content-Length: 0\r\n");
+                    }
+                    resp.push_str("Connection: close\r\n\r\n");
+                    if status != 304 {
+                        resp.push_str(&body);
+                    }
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), stop, server)
+    }
+
+    #[test]
+    fn needs_catalog_sync_guards_busy_phases_and_prevents_downgrades() {
+        let mut st = UpdateState::default();
+        assert!(UpdateManager::needs_catalog_sync(&st, "v99.2.6"));
+
+        st.latest_release = Some(make_test_release("v99.2.7-rc.8", true));
+        assert!(UpdateManager::needs_catalog_sync(&st, "v99.2.8-rc.1"));
+        assert!(!UpdateManager::needs_catalog_sync(&st, "v99.2.7-rc.8"));
+        assert!(!UpdateManager::needs_catalog_sync(&st, "v99.2.6"));
+
+        st.latest_release = Some(make_test_release("v99.9.9", false));
+        assert!(!UpdateManager::needs_catalog_sync(&st, "v99.2.8-rc.1"));
+
+        st.latest_release = None;
+        for busy in [
+            UpdatePhase::Checking,
+            UpdatePhase::Downloading,
+            UpdatePhase::Verifying,
+            UpdatePhase::Extracting,
+            UpdatePhase::Applying,
+        ] {
+            st.phase = busy;
+            assert!(!UpdateManager::needs_catalog_sync(&st, "v99.2.6"));
+        }
+        st.phase = UpdatePhase::Error;
+        assert!(UpdateManager::needs_catalog_sync(&st, "v99.2.6"));
+    }
+
+    #[tokio::test]
+    async fn catalog_syncs_newer_release_status_and_skips_when_current() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let index_v1 = serde_json::to_string(&make_test_index(
+            Some("v99.2.6"),
+            Some("v99.2.7-rc.8"),
+            &[
+                ("v99.2.7-rc.8", true, "releases/99/2/7/rc.8.json"),
+                ("v99.2.6", false, "releases/99/2/6/release.json"),
+            ],
+        ))
+        .unwrap();
+        let index_v2 = serde_json::to_string(&make_test_index(
+            Some("v99.2.6"),
+            Some("v99.2.8-rc.1"),
+            &[
+                ("v99.2.8-rc.1", true, "releases/99/2/8/rc.1.json"),
+                ("v99.2.7-rc.8", true, "releases/99/2/7/rc.8.json"),
+                ("v99.2.6", false, "releases/99/2/6/release.json"),
+            ],
+        ))
+        .unwrap();
+        let rc8_json = serde_json::to_string(&make_test_release("v99.2.7-rc.8", true)).unwrap();
+        let rc1_json = serde_json::to_string(&make_test_release("v99.2.8-rc.1", true)).unwrap();
+
+        let version = Arc::new(AtomicUsize::new(1));
+        let release_hits = Arc::new(AtomicUsize::new(0));
+        let version_c = version.clone();
+        let release_hits_c = release_hits.clone();
+
+        let (base, stop, server) = start_mock_catalog_server(move |path, inm| {
+            if path == "/index.json" {
+                if version_c.load(Ordering::SeqCst) == 1 {
+                    if inm == Some("\"etag-1\"") {
+                        return (304, None, String::new());
+                    }
+                    return (200, Some("\"etag-1\""), index_v1.clone());
+                }
+                if inm == Some("\"etag-2\"") {
+                    return (304, None, String::new());
+                }
+                return (200, Some("\"etag-2\""), index_v2.clone());
+            }
+            release_hits_c.fetch_add(1, Ordering::SeqCst);
+            match path {
+                "/releases/99/2/7/rc.8.json" => (200, None, rc8_json.clone()),
+                "/releases/99/2/8/rc.1.json" => (200, None, rc1_json.clone()),
+                _ => (404, None, "Not Found".into()),
+            }
+        })
+        .await;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ref-update-catalog-sync-{}",
+            crate::util::random_hex(8)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().to_string();
+        let hub = make_test_hub(&dir, &base, true, "sync");
+
+        // Initial check sees v99.2.7-rc.8.
+        let initial = hub
+            .update
+            .check_update(&hub, &cwd, true, None, true)
+            .await
+            .unwrap();
+        assert_eq!(initial.status.latest_tag.as_deref(), Some("v99.2.7-rc.8"));
+        assert_eq!(release_hits.load(Ordering::SeqCst), 1);
+
+        let mut rx = hub.update.subscribe_status();
+        assert!(!rx.has_changed().unwrap());
+
+        // Upstream publishes v99.2.8-rc.1; catalog fetch reconciles status and broadcasts.
+        version.store(2, Ordering::SeqCst);
+        let cat = hub
+            .update
+            .list_releases(&hub, &cwd, None, None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(cat.releases[0].tag, "v99.2.8-rc.1");
+        assert_eq!(release_hits.load(Ordering::SeqCst), 2);
+        assert!(rx.has_changed().unwrap());
+        rx.changed().await.unwrap();
+        assert_eq!(rx.borrow().latest_tag.as_deref(), Some("v99.2.8-rc.1"));
+        assert_eq!(rx.borrow().latest_version.as_deref(), Some("99.2.8-rc.1"));
+        assert!(rx.borrow().has_update);
+        let st = hub.update.status_for(true);
+        assert_eq!(st.latest_tag.as_deref(), Some("v99.2.8-rc.1"));
+        assert!(st.has_update);
+
+        // Already up-to-date catalog fetch performs 0 extra release JSON fetches and no broadcast.
+        let cat2 = hub
+            .update
+            .list_releases(&hub, &cwd, None, None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(cat2.releases[0].tag, "v99.2.8-rc.1");
+        assert_eq!(release_hits.load(Ordering::SeqCst), 2);
+        assert!(!rx.has_changed().unwrap());
+
+        stop.cancel();
+        let _ = server.await;
+        drop(hub);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn catalog_sync_does_not_downgrade_newer_release() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let index_json = serde_json::to_string(&make_test_index(
+            Some("v99.2.6"),
+            Some("v99.2.8-rc.1"),
+            &[
+                ("v99.2.8-rc.1", true, "releases/99/2/8/rc.1.json"),
+                ("v99.2.6", false, "releases/99/2/6/release.json"),
+            ],
+        ))
+        .unwrap();
+        let rc1_json = serde_json::to_string(&make_test_release("v99.2.8-rc.1", true)).unwrap();
+        let stable_json = serde_json::to_string(&make_test_release("v99.2.6", false)).unwrap();
+        let release_hits = Arc::new(AtomicUsize::new(0));
+        let release_hits_c = release_hits.clone();
+
+        let (base, stop, server) = start_mock_catalog_server(move |path, _| {
+            if path == "/index.json" {
+                return (200, Some("\"etag-nodown\""), index_json.clone());
+            }
+            release_hits_c.fetch_add(1, Ordering::SeqCst);
+            match path {
+                "/releases/99/2/8/rc.1.json" => (200, None, rc1_json.clone()),
+                "/releases/99/2/6/release.json" => (200, None, stable_json.clone()),
+                _ => (404, None, "Not Found".into()),
+            }
+        })
+        .await;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ref-update-catalog-nodown-{}",
+            crate::util::random_hex(8)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().to_string();
+        let hub = make_test_hub(&dir, &base, false, "nodown");
+
+        if !default_include_prerelease(ref_proto::APP_VERSION, false) {
+            // Explicit prerelease check sees v99.2.8-rc.1; stable catalog must not downgrade it.
+            let checked = hub
+                .update
+                .check_update(&hub, &cwd, true, Some(true), true)
+                .await
+                .unwrap();
+            assert_eq!(checked.status.latest_tag.as_deref(), Some("v99.2.8-rc.1"));
+            let hits_before = release_hits.load(Ordering::SeqCst);
+            let mut rx = hub.update.subscribe_status();
+            let _ = hub
+                .update
+                .list_releases(&hub, &cwd, None, None, Some(false), true)
+                .await
+                .unwrap();
+            assert_eq!(
+                hub.update.status_for(true).latest_tag.as_deref(),
+                Some("v99.2.8-rc.1")
+            );
+            assert_eq!(release_hits.load(Ordering::SeqCst), hits_before);
+            assert!(!rx.has_changed().unwrap());
+
+            // Browsing prereleases on a stable server still syncs status to default stable channel.
+            let hub_stable = make_test_hub(&dir, &base, false, "stable-filter");
+            let cat = hub_stable
+                .update
+                .list_releases(&hub_stable, &cwd, None, None, Some(true), true)
+                .await
+                .unwrap();
+            assert_eq!(cat.releases[0].tag, "v99.2.8-rc.1");
+            assert_eq!(
+                hub_stable.update.status_for(true).latest_tag.as_deref(),
+                Some("v99.2.6")
+            );
+        }
+
+        // Seed a newer release directly so non-downgrade is verified on both prerelease and stable builds.
+        {
+            let mut st = lock(&hub.update.state);
+            st.latest_release = Some(make_test_release("v99.9.9", true));
+            let status = hub.update.build_status(&st, true);
+            hub.update.notify_status(&status);
+        }
+        let hits_before = release_hits.load(Ordering::SeqCst);
+        let mut rx = hub.update.subscribe_status();
+        let _ = hub
+            .update
+            .list_releases(&hub, &cwd, None, None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            hub.update.status_for(true).latest_tag.as_deref(),
+            Some("v99.9.9")
+        );
+        assert_eq!(release_hits.load(Ordering::SeqCst), hits_before);
+        assert!(!rx.has_changed().unwrap());
+
+        stop.cancel();
+        let _ = server.await;
+        drop(hub);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn catalog_sync_skips_when_update_phase_is_busy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let index_json = serde_json::to_string(&make_test_index(
+            Some("v99.2.6"),
+            Some("v99.2.8-rc.1"),
+            &[
+                ("v99.2.8-rc.1", true, "releases/99/2/8/rc.1.json"),
+                ("v99.2.6", false, "releases/99/2/6/release.json"),
+            ],
+        ))
+        .unwrap();
+        let release_hits = Arc::new(AtomicUsize::new(0));
+        let release_hits_c = release_hits.clone();
+
+        let (base, stop, server) = start_mock_catalog_server(move |path, _| {
+            if path == "/index.json" {
+                return (200, Some("\"etag-busy\""), index_json.clone());
+            }
+            release_hits_c.fetch_add(1, Ordering::SeqCst);
+            (404, None, "Not Found".into())
+        })
+        .await;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ref-update-catalog-busy-{}",
+            crate::util::random_hex(8)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().to_string();
+        let hub = make_test_hub(&dir, &base, true, "busy");
+
+        for phase in [UpdatePhase::Downloading, UpdatePhase::Checking] {
+            {
+                let mut st = lock(&hub.update.state);
+                st.phase = phase;
+                st.latest_release = None;
+                let status = hub.update.build_status(&st, true);
+                hub.update.notify_status(&status);
+            }
+            let mut rx = hub.update.subscribe_status();
+            let cat = hub
+                .update
+                .list_releases(&hub, &cwd, None, None, None, true)
+                .await
+                .unwrap();
+            assert_eq!(cat.releases.len(), 2);
+            {
+                let st = lock(&hub.update.state);
+                assert_eq!(st.phase, phase);
+                assert!(st.latest_release.is_none());
+            }
+            assert_eq!(release_hits.load(Ordering::SeqCst), 0);
+            assert!(!rx.has_changed().unwrap());
+        }
+        lock(&hub.update.state).phase = UpdatePhase::Idle;
+
+        stop.cancel();
+        let _ = server.await;
+        drop(hub);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn catalog_succeeds_when_sync_release_fetch_fails() {
+        let index_json = serde_json::to_string(&make_test_index(
+            Some("v99.2.6"),
+            Some("v99.2.8-rc.1"),
+            &[
+                ("v99.2.8-rc.1", true, "releases/99/2/8/rc.1.json"),
+                ("v99.2.6", false, "releases/99/2/6/release.json"),
+            ],
+        ))
+        .unwrap();
+        let (base, stop, server) = start_mock_catalog_server(move |path, _| {
+            if path == "/index.json" {
+                return (200, Some("\"etag-err\""), index_json.clone());
+            }
+            (500, None, "boom".into())
+        })
+        .await;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ref-update-catalog-err-{}",
+            crate::util::random_hex(8)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().to_string();
+        let hub = make_test_hub(&dir, &base, true, "err");
+        let mut rx = hub.update.subscribe_status();
+
+        let cat = hub
+            .update
+            .list_releases(&hub, &cwd, None, None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(cat.releases.len(), 2);
+        assert_eq!(cat.releases[0].tag, "v99.2.8-rc.1");
+        assert!(hub.update.status_for(true).latest_tag.is_none());
+        assert!(!rx.has_changed().unwrap());
 
         stop.cancel();
         let _ = server.await;
