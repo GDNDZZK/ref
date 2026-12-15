@@ -1056,6 +1056,8 @@ private slots:
 	void sessionRowCloseButtonOnRow2KeepsRow1PinAndStatusStationary();
 	void loadOlderKeepsTopMessageAnchoredAndDelegatesNonOverlapping();
 	void floatingWindowCloseBypassesBusyGuardWhenUpdateApplying();
+	void splitUnfocusedPaneAllowsInteractiveControlsWithoutFocusing();
+	void floatingInactiveOrDismissedAllowsPaneInteractionWithoutSummoningComposer();
 	void cleanupTestCase();
 };
 
@@ -9129,6 +9131,460 @@ void TestMainWindow::floatingWindowCloseBypassesBusyGuardWhenUpdateApplying()
 	QVERIFY(ballWin->close());
 	QTRY_VERIFY(!ballWin->isVisible());
 	QVERIFY2(warningSpy.isEmpty(), "FloatingBallWindow update-applying close guard emitted QML warnings");
+}
+
+void TestMainWindow::splitUnfocusedPaneAllowsInteractiveControlsWithoutFocusing()
+{
+	MainFixture f;
+	QJsonArray messages = manyMessagesJson();
+	messages.append(QJsonObject{
+		{u"id"_s, u"a_tail"_s},
+		{u"role"_s, u"assistant"_s},
+		{u"time"_s, 200},
+		{u"time_end"_s, 205},
+		{u"parts"_s, QJsonArray{
+			QJsonObject{{u"type"_s, u"reasoning"_s}, {u"text"_s, u"Split reasoning"_s}, {u"time"_s, 200}, {u"time_end"_s, 201}},
+			QJsonObject{{u"type"_s, u"tool"_s},
+			            {u"call_id"_s, u"c_split_tool"_s},
+			            {u"name"_s, u"bash"_s},
+			            {u"purpose"_s, u"Check status"_s},
+			            {u"state"_s, u"done"_s},
+			            {u"input"_s, QJsonObject{{u"command"_s, u"echo ok"_s}}},
+			            {u"output"_s, u"ok"_s},
+			            {u"time"_s, 202},
+			            {u"time_end"_s, 203}},
+			QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Done"_s}, {u"time"_s, 204}},
+		}},
+	});
+	f.stub.setMessages(u"ses_b"_s, messages);
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window != nullptr);
+	const auto flushBeforeEngineTeardown = qScopeGuard([&] {
+		created.reset();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		engine.clearSingletons();
+		engine.clearComponentCache();
+		engine.collectGarbage();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+	});
+	window->resize(1100, 720);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	f.workspace->toggleSplit();
+	QTRY_VERIFY(f.workspace->isSplitView());
+	QQuickItem* tileGrid = findByTypePrefix(window->contentItem(), "TileGrid");
+	QVERIFY(tileGrid != nullptr);
+	QQuickItem* tileB = nullptr;
+	QTRY_VERIFY([&] {
+		QList<QQuickItem*> tiles;
+		collectTiles(tileGrid, tiles);
+		for(QQuickItem* candidate : tiles)
+		{
+			if(candidate->property("sessionId").toString() == u"ses_b"_s && candidate->property("arrived").toBool())
+			{
+				tileB = candidate;
+			}
+		}
+		return tileB != nullptr;
+	}());
+	f.workspace->focusTile({});
+	QTRY_VERIFY(f.workspace->focusedTileId().isEmpty());
+
+	QQuickItem* paneB = findByTypePrefix(tileB, "SessionPane");
+	QQuickItem* chatB = findByTypePrefix(tileB, "ChatView");
+	QQuickItem* statusLineB = paneB ? findByTypePrefix(paneB, "StatusLine") : nullptr;
+	QQuickItem* posBtnB = statusLineB ? findByTypePrefix(statusLineB, "MessagePositionButton") : nullptr;
+	QQuickItem* composerLoaderB = paneB ? findItem(paneB, [](QQuickItem* item) { return item->objectName() == u"composerLoader"_s; }) : nullptr;
+	QVERIFY(paneB != nullptr && chatB != nullptr && statusLineB != nullptr && posBtnB != nullptr && composerLoaderB != nullptr);
+	QTRY_VERIFY(!paneB->property("composerShown").toBool());
+	QTRY_VERIFY(composerLoaderB->height() < 1.0);
+
+	const auto waitComposerExpanded = [](QQuickItem* loader) {
+		QTRY_VERIFY(loader->height() > 20.0);
+		qreal prev = loader->height();
+		QTRY_VERIFY([&] {
+			QTest::qWait(30);
+			const qreal now = loader->height();
+			const bool stable = qAbs(now - prev) < 0.25 && now > 20.0;
+			prev = now;
+			return stable;
+		}());
+	};
+	const auto waitScrollSettled = [](QQuickItem* chat) {
+		QTRY_VERIFY(chat->property("following").toBool());
+		QTRY_VERIFY(qAbs(chat->property("contentY").toReal() - chat->property("followTarget").toReal()) < 1.5);
+	};
+	waitScrollSettled(chatB);
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+
+	QQuickItem* toolBlock = nullptr;
+	QQuickItem* reasoningBlock = nullptr;
+	QQuickItem* scrollBar = nullptr;
+	QTRY_VERIFY([&] {
+		toolBlock = findItem(paneB, [](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("ToolBlock_QMLTYPE")
+			       && item->property("callId").toString() == u"c_split_tool"_s;
+		});
+		reasoningBlock = findByTypePrefix(paneB, "ReasoningBlock_QMLTYPE");
+		scrollBar = findItem(chatB, [](QQuickItem* item) { return item->objectName() == u"chatScrollBar"_s; });
+		return toolBlock != nullptr && toolBlock->isVisible()
+		       && reasoningBlock != nullptr && reasoningBlock->isVisible()
+		       && scrollBar != nullptr && scrollBar->property("scrollable").toBool()
+		       && posBtnB->isVisible();
+	}());
+	QVERIFY(!toolBlock->property("expanded").toBool());
+	QVERIFY(!reasoningBlock->property("expanded").toBool());
+
+	// 1) Clicking a ToolBlock header in an unfocused tile expands & collapses it without focusing the tile.
+	const QPoint toolHeaderPt = toolBlock->mapToScene(QPointF(toolBlock->width() / 2.0, 19.0)).toPoint();
+	QTest::mouseMove(window, toolHeaderPt);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, toolHeaderPt, 20);
+	QTRY_VERIFY(toolBlock->property("expanded").toBool());
+	QTRY_VERIFY(!toolBlock->property("folding").toBool());
+	waitScrollSettled(chatB);
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+	QVERIFY(f.workspace->focusedTileId().isEmpty());
+	QVERIFY(!paneB->property("composerShown").toBool());
+
+	const QPoint toolHeaderPt2 = toolBlock->mapToScene(QPointF(toolBlock->width() / 2.0, 19.0)).toPoint();
+	QTest::mouseMove(window, toolHeaderPt2);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, toolHeaderPt2, 20);
+	QTRY_VERIFY(!toolBlock->property("expanded").toBool());
+	QTRY_VERIFY(!toolBlock->property("folding").toBool());
+	waitScrollSettled(chatB);
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+	QVERIFY(f.workspace->focusedTileId().isEmpty());
+	QVERIFY(!paneB->property("composerShown").toBool());
+
+	// 2) Clicking a ReasoningBlock header in an unfocused tile expands it without focusing the tile.
+	QQuickItem* reasoningHeader = findByTypePrefix(reasoningBlock, "QQuickRow");
+	QVERIFY(reasoningHeader != nullptr);
+	const QPoint reasoningHeaderPt = reasoningHeader->mapToScene(QPointF(reasoningHeader->width() / 2.0, reasoningHeader->height() / 2.0)).toPoint();
+	QTest::mouseMove(window, reasoningHeaderPt);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, reasoningHeaderPt, 20);
+	QTRY_VERIFY(reasoningBlock->property("expanded").toBool());
+	QTRY_VERIFY(!reasoningBlock->property("folding").toBool());
+	waitScrollSettled(chatB);
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+	QVERIFY(f.workspace->focusedTileId().isEmpty());
+	QVERIFY(!paneB->property("composerShown").toBool());
+
+	// 3) Clicking chatScrollBar and jumpToEnd in an unfocused tile scrolls without focusing the tile.
+	const QPoint barTopPt = scrollBar->mapToScene(QPointF(scrollBar->width() / 2.0, 12.0)).toPoint();
+	QTest::mouseMove(window, barTopPt);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, barTopPt, 20);
+	QTRY_VERIFY(!chatB->property("following").toBool());
+	QVERIFY(f.workspace->focusedTileId().isEmpty());
+	QVERIFY(!paneB->property("composerShown").toBool());
+
+	QQuickItem* jumpBtn = nullptr;
+	QTRY_VERIFY([&] {
+		jumpBtn = findItem(paneB, [](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("CircleButton_QMLTYPE") && item->isVisible();
+		});
+		return jumpBtn != nullptr && jumpBtn->opacity() > 0.99;
+	}());
+	const QPoint jumpPt = jumpBtn->mapToScene(QPointF(jumpBtn->width() / 2.0, jumpBtn->height() / 2.0)).toPoint();
+	QTest::mouseMove(window, jumpPt);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, jumpPt, 20);
+	waitScrollSettled(chatB);
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+	QTRY_VERIFY(!jumpBtn->isVisible());
+	QVERIFY(f.workspace->focusedTileId().isEmpty());
+	QVERIFY(!paneB->property("composerShown").toBool());
+
+	// 4) Clicking StatusLine interactive button keeps the tile unfocused; clicking StatusLine blank space focuses it.
+	QObject* posPopupObj = nullptr;
+	for(QObject* ch : posBtnB->children())
+	{
+		if(ch->objectName() == u"messagePositionPopup"_s)
+		{
+			posPopupObj = ch;
+			break;
+		}
+	}
+	QVERIFY(posPopupObj != nullptr);
+	const QPoint posBtnPt = posBtnB->mapToScene(QPointF(posBtnB->width() / 2.0, posBtnB->height() / 2.0)).toPoint();
+	QTest::mouseMove(window, posBtnPt);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, posBtnPt, 20);
+	QTRY_VERIFY(posPopupObj->property("opened").toBool());
+	QVERIFY(f.workspace->focusedTileId().isEmpty());
+	QVERIFY(!paneB->property("composerShown").toBool());
+	QTest::keyClick(window, Qt::Key_Escape);
+	QTRY_VERIFY(!posPopupObj->property("opened").toBool());
+	QVERIFY(f.workspace->focusedTileId().isEmpty());
+	QVERIFY(!paneB->property("composerShown").toBool());
+
+	QVERIFY(statusLineB->width() > 100.0);
+	const QPoint statusBlankPt = statusLineB->mapToScene(QPointF(24.0, statusLineB->height() / 2.0)).toPoint();
+	QTest::mouseMove(window, statusBlankPt);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, statusBlankPt, 20);
+	QTRY_COMPARE(f.workspace->focusedTileId(), u"ses_b"_s);
+	QTRY_VERIFY(paneB->property("composerShown").toBool());
+	waitComposerExpanded(composerLoaderB);
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+
+	// 5) Unfocusing collapses the composer; clicking non-interactive chat blank space focuses and expands it again.
+	f.workspace->focusTile({});
+	QTRY_VERIFY(f.workspace->focusedTileId().isEmpty());
+	QTRY_VERIFY(!paneB->property("composerShown").toBool());
+	QTRY_VERIFY(composerLoaderB->height() < 1.0);
+	waitScrollSettled(chatB);
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+
+	const QPoint blankPt = chatB->mapToScene(QPointF(8.0, chatB->height() / 2.0)).toPoint();
+	QTest::mouseMove(window, blankPt);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, blankPt, 20);
+	QTRY_COMPARE(f.workspace->focusedTileId(), u"ses_b"_s);
+	QTRY_VERIFY(paneB->property("composerShown").toBool());
+	waitComposerExpanded(composerLoaderB);
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+	QVERIFY2(warningSpy.isEmpty(), "Split unfocused pane interaction test emitted QML warnings");
+}
+
+void TestMainWindow::floatingInactiveOrDismissedAllowsPaneInteractionWithoutSummoningComposer()
+{
+	MainFixture f;
+	QJsonArray messages = manyMessagesJson();
+	messages.append(QJsonObject{
+		{u"id"_s, u"a_tail"_s},
+		{u"role"_s, u"assistant"_s},
+		{u"time"_s, 200},
+		{u"time_end"_s, 205},
+		{u"parts"_s, QJsonArray{
+			QJsonObject{{u"type"_s, u"tool"_s},
+			            {u"call_id"_s, u"c_float_tool"_s},
+			            {u"name"_s, u"bash"_s},
+			            {u"purpose"_s, u"Check status"_s},
+			            {u"state"_s, u"done"_s},
+			            {u"input"_s, QJsonObject{{u"command"_s, u"echo ok"_s}}},
+			            {u"output"_s, u"ok"_s},
+			            {u"time"_s, 202},
+			            {u"time_end"_s, 203}},
+			QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Done"_s}, {u"time"_s, 204}},
+		}},
+	});
+	f.stub.setMessages(u"ses_a"_s, messages);
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window != nullptr);
+	const auto flushBeforeEngineTeardown = qScopeGuard([&] {
+		created.reset();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		engine.clearSingletons();
+		engine.clearComponentCache();
+		engine.collectGarbage();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+	});
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	f.workspace->setFloatingMode(true);
+	QTRY_VERIFY(f.workspace->isFloatingMode());
+	QQuickWindow* ballWin = nullptr;
+	QQuickItem* panelRoot = nullptr;
+	QTRY_VERIFY([&] {
+		ballWin = window->findChild<QQuickWindow*>(u"floatingBallWindow"_s);
+		panelRoot = ballWin ? findItem(ballWin->contentItem(), [](QQuickItem* item) { return item->objectName() == u"floatingPanelRoot"_s; }) : nullptr;
+		return ballWin != nullptr && ballWin->isVisible() && panelRoot != nullptr;
+	}());
+	QQuickItem* floatingBall = findByTypePrefix(window->contentItem(), "FloatingBallWindow");
+	QVERIFY(floatingBall != nullptr);
+	QVERIFY(QTest::qWaitForWindowExposed(ballWin));
+	ballWin->requestActivate();
+	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, QPoint(28, 28), 20);
+	QTRY_VERIFY(ballWin->width() == 380 && ballWin->height() == 520 && panelRoot->isVisible());
+	QTRY_VERIFY(qAbs(panelRoot->scale() - 1.0) < 0.001 && panelRoot->opacity() > 0.999);
+	ballWin->requestActivate();
+	QTRY_VERIFY(ballWin->isActive());
+
+	QQuickItem* pane = nullptr;
+	QQuickItem* chatView = nullptr;
+	QQuickItem* statusLine = nullptr;
+	QQuickItem* composerLoader = nullptr;
+	QQuickItem* scrollBar = nullptr;
+	QQuickItem* toolBlock = nullptr;
+	QTRY_VERIFY([&] {
+		pane = findByTypePrefix(ballWin->contentItem(), "SessionPane");
+		chatView = pane ? findByTypePrefix(pane, "ChatView") : nullptr;
+		statusLine = pane ? findByTypePrefix(pane, "StatusLine") : nullptr;
+		composerLoader = pane ? findItem(pane, [](QQuickItem* item) { return item->objectName() == u"composerLoader"_s; }) : nullptr;
+		scrollBar = chatView ? findItem(chatView, [](QQuickItem* item) { return item->objectName() == u"chatScrollBar"_s; }) : nullptr;
+		toolBlock = pane ? findItem(pane, [](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("ToolBlock_QMLTYPE")
+			       && item->property("callId").toString() == u"c_float_tool"_s;
+		}) : nullptr;
+		return pane != nullptr && chatView != nullptr && statusLine != nullptr && composerLoader != nullptr
+		       && scrollBar != nullptr && scrollBar->property("scrollable").toBool()
+		       && toolBlock != nullptr && toolBlock->isVisible()
+		       && pane->property("composerShown").toBool();
+	}());
+	const auto waitComposerExpanded = [](QQuickItem* loader) {
+		QTRY_VERIFY(loader->height() > 20.0);
+		qreal prev = loader->height();
+		QTRY_VERIFY([&] {
+			QTest::qWait(30);
+			const qreal now = loader->height();
+			const bool stable = qAbs(now - prev) < 0.25 && now > 20.0;
+			prev = now;
+			return stable;
+		}());
+	};
+	const auto waitScrollSettled = [](QQuickItem* chat) {
+		QTRY_VERIFY(chat->property("following").toBool());
+		QTRY_VERIFY(qAbs(chat->property("contentY").toReal() - chat->property("followTarget").toReal()) < 1.5);
+	};
+	waitComposerExpanded(composerLoader);
+	waitScrollSettled(chatView);
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+	QVERIFY(!floatingBall->property("composerDismissed").toBool());
+	QVERIFY(!toolBlock->property("expanded").toBool());
+
+	// 1) Deactivating the expanded floating window sets composerDismissed = true so reactivating via controls won't pop the composer.
+	QQuickWindow otherWin;
+	otherWin.resize(120, 120);
+	otherWin.show();
+	QVERIFY(QTest::qWaitForWindowExposed(&otherWin));
+	otherWin.requestActivate();
+	QTRY_VERIFY(!ballWin->isActive());
+	QTRY_VERIFY(floatingBall->property("composerDismissed").toBool());
+	QTRY_VERIFY(!pane->property("composerShown").toBool());
+	QTRY_VERIFY(composerLoader->height() < 1.0);
+	otherWin.close();
+
+	ballWin->requestActivate();
+	QTRY_VERIFY(ballWin->isActive());
+	QCoreApplication::processEvents();
+	QVERIFY(floatingBall->property("composerDismissed").toBool());
+	QVERIFY(!pane->property("composerShown").toBool());
+	QTRY_VERIFY(composerLoader->height() < 1.0);
+	waitScrollSettled(chatView);
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+
+	// 2) Clicking ToolBlock header, chatScrollBar, and jumpToEnd while composerDismissed keeps composerDismissed = true.
+	const QPoint toolHeaderPt = toolBlock->mapToScene(QPointF(toolBlock->width() / 2.0, 19.0)).toPoint();
+	QTest::mouseMove(ballWin, toolHeaderPt);
+	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, toolHeaderPt, 20);
+	QTRY_VERIFY(toolBlock->property("expanded").toBool());
+	QTRY_VERIFY(!toolBlock->property("folding").toBool());
+	waitScrollSettled(chatView);
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+	QVERIFY(floatingBall->property("composerDismissed").toBool());
+	QVERIFY(!pane->property("composerShown").toBool());
+
+	const QPoint barTopPt = scrollBar->mapToScene(QPointF(scrollBar->width() / 2.0, 12.0)).toPoint();
+	QTest::mouseMove(ballWin, barTopPt);
+	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, barTopPt, 20);
+	QTRY_VERIFY(!chatView->property("following").toBool());
+	QVERIFY(floatingBall->property("composerDismissed").toBool());
+	QVERIFY(!pane->property("composerShown").toBool());
+
+	QQuickItem* jumpBtn = nullptr;
+	QTRY_VERIFY([&] {
+		jumpBtn = findItem(pane, [](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("CircleButton_QMLTYPE") && item->isVisible();
+		});
+		return jumpBtn != nullptr && jumpBtn->opacity() > 0.99;
+	}());
+	const QPoint jumpPt = jumpBtn->mapToScene(QPointF(jumpBtn->width() / 2.0, jumpBtn->height() / 2.0)).toPoint();
+	QTest::mouseMove(ballWin, jumpPt);
+	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, jumpPt, 20);
+	waitScrollSettled(chatView);
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+	QTRY_VERIFY(!jumpBtn->isVisible());
+	QVERIFY(floatingBall->property("composerDismissed").toBool());
+	QVERIFY(!pane->property("composerShown").toBool());
+
+	// 3) Clicking StatusLine blank summons the composer back; clicking ToolBlock header with composer open keeps it open.
+	QVERIFY(statusLine->width() > 100.0);
+	const QPoint statusBlankPt = statusLine->mapToScene(QPointF(24.0, statusLine->height() / 2.0)).toPoint();
+	QTest::mouseMove(ballWin, statusBlankPt);
+	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, statusBlankPt, 20);
+	QTRY_VERIFY(!floatingBall->property("composerDismissed").toBool());
+	QTRY_VERIFY(pane->property("composerShown").toBool());
+	waitComposerExpanded(composerLoader);
+	waitScrollSettled(chatView);
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+
+	const QPoint toolHeaderPt2 = toolBlock->mapToScene(QPointF(toolBlock->width() / 2.0, 19.0)).toPoint();
+	QTest::mouseMove(ballWin, toolHeaderPt2);
+	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, toolHeaderPt2, 20);
+	QTRY_VERIFY(!toolBlock->property("expanded").toBool());
+	QTRY_VERIFY(!toolBlock->property("folding").toBool());
+	QVERIFY(!floatingBall->property("composerDismissed").toBool());
+	QVERIFY(pane->property("composerShown").toBool());
+	QVERIFY2(warningSpy.isEmpty(), "Floating inactive/dismissed pane interaction test emitted QML warnings");
 }
 
 QTEST_MAIN(TestMainWindow)

@@ -22,16 +22,117 @@ Item {
 	// Whether the input box is there. A hidden one keeps its draft, attachments and queue;
 	// the queue strip stays either way.
 	property bool composerShown: true
+	readonly property bool pickerOpen: composerLoader.item ? Boolean(composerLoader.item.pickerOpen) : false
 
 	function focusInput() {
 		if (composerLoader.item)
 			(composerLoader.item as Composer).focusInput()
 	}
-	function isJumpButtonAt(scenePos) {
-		if (!jumpToEnd.visible)
+	function itemIsInComposer(item) {
+		for (let cur = item; cur; cur = cur.parent) {
+			if (cur === composerLoader)
+				return true
+		}
+		return false
+	}
+	function itemContainsScenePos(item, scenePos) {
+		if (!item || !item.visible || item.opacity <= 0)
 			return false
-		const p = jumpToEnd.mapFromItem(null, scenePos.x, scenePos.y)
-		return p.x >= 0 && p.y >= 0 && p.x <= jumpToEnd.width && p.y <= jumpToEnd.height
+		if (item.width <= 0 || item.height <= 0)
+			return false
+		const p = item.mapFromItem(null, scenePos.x, scenePos.y)
+		return p.x >= 0 && p.y >= 0 && p.x <= item.width && p.y <= item.height
+	}
+	function isInteractiveItem(item, scenePos, allowStatusLineBlank = false) {
+		if (!item || !item.visible || item.opacity <= 0 || item === pane)
+			return false
+		const name = item.objectName ?? ""
+		if (name === "composerLoader")
+			return true
+		if (name === "chatScrollBar")
+			return item.scrollable !== false
+		const typeName = item.toString()
+		if ((typeName.startsWith("QQuickScrollBar") || typeName.startsWith("ThemedScrollBar") || typeName.startsWith("ScrollBar"))
+				&& item.enabled !== false && (item.size === undefined || item.size < 1)) {
+			return true
+		}
+		if (typeName.startsWith("ScrollHandle"))
+			return true
+		if (typeName.startsWith("Composer")
+				|| (!allowStatusLineBlank && typeName.startsWith("StatusLine"))
+				|| typeName.startsWith("QuestionCard")
+				|| typeName.startsWith("StatusPill")
+				|| typeName.startsWith("Lightbox")
+				|| typeName.startsWith("CompletionPopup")
+				|| typeName.startsWith("CircleButton")
+				|| typeName.startsWith("TextButton")
+				|| typeName.startsWith("IconButton")
+				|| typeName.startsWith("CopyButton")
+				|| typeName.startsWith("HoverCopyButton")
+				|| typeName.startsWith("PermissionButton")
+				|| typeName.startsWith("DialogButton")
+				|| typeName.startsWith("OlderPill")
+				|| typeName.startsWith("NewerPill")
+				|| typeName.startsWith("SendButton")
+				|| typeName.startsWith("MessagePositionButton")
+				|| typeName.startsWith("TodoProgress")
+				|| typeName.startsWith("MetaAction")
+				|| typeName.startsWith("Thumbnail")) {
+			return true
+		}
+		if (typeName.startsWith("QQuickMouseArea") && item.enabled !== false && item.acceptedButtons !== Qt.NoButton)
+			return true
+		if ((typeName.startsWith("QQuickTapHandler") || typeName.startsWith("QQuickDragHandler"))
+				&& item.enabled !== false) {
+			return true
+		}
+		if (item.Accessible && item.Accessible.role === Accessible.Button && item.enabled !== false)
+			return true
+		if (typeName.startsWith("ProseText") || typeName.startsWith("QQuickTextEdit")) {
+			const local = item.mapFromItem(null, scenePos.x, scenePos.y)
+			if (item.hoveredLink && item.hoveredLink !== "")
+				return true
+			if (typeof item.linkAt === "function" && item.linkAt(local.x, local.y) !== "")
+				return true
+			if (item.selectedText && item.selectedText.length > 0)
+				return true
+		}
+		if (!typeName.startsWith("ChatView")) {
+			const res = item.data
+			if (res) {
+				for (let i = 0; i < res.length; ++i) {
+					const childObj = res[i]
+					if (!childObj)
+						continue
+					const childType = childObj.toString()
+					if ((childType.startsWith("QQuickTapHandler") || childType.startsWith("QQuickDragHandler"))
+							&& childObj.enabled === true) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	function hasInteractiveItemHit(item, scenePos, allowStatusLineBlank = false) {
+		if (!item || !item.visible || item.opacity <= 0)
+			return false
+		const inside = itemContainsScenePos(item, scenePos)
+		if (item.clip && !inside)
+			return false
+		if (inside && isInteractiveItem(item, scenePos, allowStatusLineBlank))
+			return true
+		const children = item.children
+		if (children) {
+			for (let i = children.length - 1; i >= 0; --i) {
+				if (hasInteractiveItemHit(children[i], scenePos, allowStatusLineBlank))
+					return true
+			}
+		}
+		return false
+	}
+	function hasInteractiveHitAt(scenePos, allowStatusLineBlank = false) {
+		return hasInteractiveItemHit(pane, scenePos, allowStatusLineBlank)
 	}
 
 	// The keyboard goes to the answer keys while they may answer, and back to the input box after.

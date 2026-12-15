@@ -400,7 +400,7 @@ Item {
 				acceptedButtons: Qt.LeftButton
 				gesturePolicy: TapHandler.DragThreshold
 				onTapped: eventPoint => {
-					if (pane.isJumpButtonAt(eventPoint.scenePosition))
+					if (pane.hasInteractiveHitAt(eventPoint.scenePosition, true))
 						return
 					Workspace.focusTile(tile.sessionId)
 					pane.focusInput()

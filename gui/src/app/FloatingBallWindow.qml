@@ -28,6 +28,7 @@ Item {
 	property bool allowConfirmedClose: false
 	signal quitConfirmed()
 	property bool composerDismissed: false
+	property bool expandActivationPending: false
 	property string draggingSessionId: ""
 	readonly property bool reorderingRunning: draggingSessionId !== ""
 	property real attentionScale: 1.0
@@ -48,6 +49,7 @@ Item {
 	readonly property int ballDotMargin: Math.max(4, Math.round(ballSize * 6 / 56))
 	readonly property int dragThreshold: 4
 	readonly property int moveSyncGuardMs: 150
+	readonly property int expandActivationGuardMs: 80
 	readonly property int panelWidth: Workspace.settings.floatingPanelWidth
 	readonly property int panelHeight: Workspace.settings.floatingPanelHeight
 	readonly property int panelHeaderHeight: 44
@@ -334,77 +336,6 @@ Item {
 			|| itemContainsScenePos(headerActions, scenePos)
 	}
 
-	function isInteractiveOrIgnoredInPane(item, scenePos, allowStatusLineBlank = false) {
-		if (!item || !item.visible || item.opacity <= 0)
-			return false
-		const name = item.objectName ?? ""
-		if (name === "composerLoader" || name === "chatScrollBar")
-			return true
-		const typeName = item.toString()
-		if (typeName.startsWith("Composer")
-				|| (!allowStatusLineBlank && typeName.startsWith("StatusLine"))
-				|| typeName.startsWith("QuestionCard")
-				|| typeName.startsWith("StatusPill")
-				|| typeName.startsWith("Lightbox")
-				|| typeName.startsWith("CompletionPopup")
-				|| typeName.startsWith("TodoList")
-				|| typeName.startsWith("CircleButton")
-				|| typeName.startsWith("TextButton")
-				|| typeName.startsWith("IconButton")
-				|| typeName.startsWith("CopyButton")
-				|| typeName.startsWith("HoverCopyButton")
-				|| typeName.startsWith("PermissionButton")
-				|| typeName.startsWith("CancelButton")
-				|| typeName.startsWith("OlderPill")
-				|| typeName.startsWith("Thumbnail")
-				|| typeName.startsWith("QQuickMouseArea")
-				|| typeName.startsWith("QQuickScrollBar")) {
-			return true
-		}
-		if (item.Accessible && item.Accessible.role === Accessible.Button)
-			return true
-		if (typeName.startsWith("ProseText") || typeName.startsWith("QQuickTextEdit")) {
-			const local = item.mapFromItem(null, scenePos.x, scenePos.y)
-			if (item.hoveredLink && item.hoveredLink !== "")
-				return true
-			if (typeof item.linkAt === "function" && item.linkAt(local.x, local.y) !== "")
-				return true
-			if (item.selectedText && item.selectedText.length > 0)
-				return true
-		}
-		if (item !== sessionPaneLoader.item && !typeName.startsWith("ChatView")) {
-			const res = item.data
-			if (res) {
-				for (let i = 0; i < res.length; ++i) {
-					const childObj = res[i]
-					if (!childObj)
-						continue
-					if (childObj.toString().startsWith("QQuickTapHandler") && childObj.enabled)
-						return true
-				}
-			}
-		}
-		return false
-	}
-
-	function hasInteractivePaneHit(item, scenePos, allowStatusLineBlank = false) {
-		if (!item || !item.visible || item.opacity <= 0)
-			return false
-		const inside = itemContainsScenePos(item, scenePos)
-		if (item.clip && !inside)
-			return false
-		if (inside && isInteractiveOrIgnoredInPane(item, scenePos, allowStatusLineBlank))
-			return true
-		const children = item.children
-		if (children) {
-			for (let i = children.length - 1; i >= 0; --i) {
-				if (hasInteractivePaneHit(children[i], scenePos, allowStatusLineBlank))
-					return true
-			}
-		}
-		return false
-	}
-
 	function findStatusLine(pane) {
 		if (!pane || !pane.children)
 			return null
@@ -427,14 +358,24 @@ Item {
 		const inBottomStrip = local.y >= statusLine.y && local.y <= pane.height
 		if (!inStatusLine && !inBottomStrip)
 			return false
-		return !hasInteractivePaneHit(pane, scenePos, true)
+		return !pane.hasInteractiveHitAt(scenePos, true)
+	}
+
+	function shouldMoveFocusToPanelRoot() {
+		if (activeSession && activeSession.answerKeysActive)
+			return false
+		const focusItem = floatingWindow.activeFocusItem
+		if (!focusItem || focusItem === floatingWindow.contentItem)
+			return true
+		const pane = sessionPaneLoader.item as SessionPane
+		return Boolean(pane && pane.itemIsInComposer(focusItem))
 	}
 
 	function dismissMiniComposer() {
 		if (composerDismissed)
 			return
 		composerDismissed = true
-		if (!activeSession || !activeSession.answerKeysActive)
+		if (shouldMoveFocusToPanelRoot())
 			panelRoot.forceActiveFocus()
 	}
 
@@ -450,6 +391,13 @@ Item {
 	onPanelExpandedChanged: {
 		resizingPanel = false
 		syncingPosition = false
+		if (panelExpanded && floatingWindow.visible) {
+			expandActivationPending = true
+			expandActivationTimer.restart()
+		} else {
+			expandActivationPending = false
+			expandActivationTimer.stop()
+		}
 		syncWindowGeometry()
 		if (floatingWindow.visible) {
 			floatingWindow.raise()
@@ -469,6 +417,18 @@ Item {
 		interval: root.moveSyncGuardMs
 		repeat: false
 		onTriggered: root.settlingGeometry = false
+	}
+
+	Timer {
+		id: expandActivationTimer
+		interval: root.expandActivationGuardMs
+		repeat: false
+		onTriggered: {
+			root.expandActivationPending = false
+			const pane = sessionPaneLoader.item as SessionPane
+			if (!floatingWindow.active && floatingWindow.visible && root.panelExpanded && root.activeSession !== null && !(pane && pane.pickerOpen))
+				root.dismissMiniComposer()
+		}
 	}
 
 	Timer {
@@ -601,14 +561,20 @@ Item {
 		}
 		onActiveChanged: {
 			if (!active && visible) {
+				const pane = sessionPaneLoader.item as SessionPane
+				if (root.panelExpanded && root.activeSession !== null && !root.expandActivationPending && !(pane && pane.pickerOpen))
+					root.dismissMiniComposer()
 				Qt.callLater(root.enforceTopMost)
 			} else if (active && visible && root.panelExpanded && sessionPaneLoader.item) {
+				root.expandActivationPending = false
+				expandActivationTimer.stop()
 				Qt.callLater(() => {
 					if (!floatingWindow.active || !root.panelExpanded || !sessionPaneLoader.item)
 						return
 					if (!root.composerDismissed)
 						(sessionPaneLoader.item as SessionPane).focusInput()
-					else if (!root.activeSession || !root.activeSession.answerKeysActive)
+					else if ((!floatingWindow.activeFocusItem || floatingWindow.activeFocusItem === floatingWindow.contentItem)
+							&& (!root.activeSession || !root.activeSession.answerKeysActive))
 						panelRoot.forceActiveFocus()
 				})
 			}
@@ -1195,7 +1161,7 @@ Item {
 						acceptedButtons: Qt.LeftButton
 						gesturePolicy: TapHandler.DragThreshold
 						onTapped: eventPoint => {
-							const pane = sessionPaneLoader.item
+							const pane = sessionPaneLoader.item as SessionPane
 							if (!pane)
 								return
 							if (root.composerDismissed) {
@@ -1203,7 +1169,7 @@ Item {
 									root.summonMiniComposer()
 								return
 							}
-							if (!root.hasInteractivePaneHit(pane, eventPoint.scenePosition))
+							if (!pane.hasInteractiveHitAt(eventPoint.scenePosition))
 								root.dismissMiniComposer()
 						}
 					}

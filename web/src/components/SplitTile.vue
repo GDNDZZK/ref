@@ -25,8 +25,33 @@ import Icon from './Icon.vue'
 import SessionDot from './SessionDot.vue'
 import SessionPane from './SessionPane.vue'
 const BADGE_SIZE = 14
-const PRESS_TARGETS = 'button, a, summary'
-const NO_DESELECT_TARGETS = `${PRESS_TARGETS}, input, textarea, [role="button"], .composer-area`
+const MIN_SCROLLBAR_PX = 1
+const INTERACTIVE_TARGETS = [
+  'button',
+  'a',
+  'summary',
+  'input',
+  'textarea',
+  'select',
+  'label',
+  '[contenteditable]:not([contenteditable="false"])',
+  '[role="button"]',
+  '[role="link"]',
+  '[role="slider"]',
+  '[role="scrollbar"]',
+  '[role="checkbox"]',
+  '[role="radio"]',
+  '[role="tab"]',
+  '[role="option"]',
+  '[role="switch"]',
+  '[role="menuitem"]',
+  '[role="combobox"]',
+  '.scroll-track',
+  '.scrubber-track',
+  '.session-header',
+].join(', ')
+const UNFOCUS_EXEMPT_TARGETS = `${INTERACTIVE_TARGETS}, .composer-area`
+
 const props = defineProps<{
   session: ChatSession
   focused: boolean
@@ -39,32 +64,85 @@ const emit = defineEmits<{ focus: []; unfocus: []; zoom: [] }>()
 const { t } = useI18n()
 const workspace = useWorkspaceStore()
 const now = useNow()
-// A press on a button focuses the tile only once the click is through: the composer unfolding
-// would move the button from under the pointer, and the click would be lost.
-// The press itself moves the keyboard focus off the box, so a tile that took the focus with this
-// click puts the caret into its box again once the click is through.
+const tile = useTemplateRef<HTMLElement>('tile')
 const pane = useTemplateRef<InstanceType<typeof SessionPane>>('pane')
-let focusedByPress = false
 
-function onPointerDown(event: PointerEvent): void {
-  focusedByPress = !props.focused
-  if (event.target instanceof Element && event.target.closest(PRESS_TARGETS)) return
-  if (!props.focused) emit('focus')
+let pressIgnored = false
+
+function isAxisScrollbarHit(
+  hasOverflow: boolean,
+  overflowStyle: string,
+  cursorPos: number,
+  barStart: number,
+  barEnd: number,
+): boolean {
+  if (!hasOverflow || overflowStyle === 'hidden' || overflowStyle === 'clip') return false
+  return barEnd - barStart >= MIN_SCROLLBAR_PX && cursorPos >= barStart && cursorPos < barEnd
 }
 
+// Assumes LTR layout where the vertical scrollbar sits on the right edge.
+function isNativeScrollbarHit(event: MouseEvent): boolean {
+  if (!(event.target instanceof HTMLElement)) return false
+  const el = event.target
+  if (el.clientWidth <= 0 || el.clientHeight <= 0) return false
+  const style = getComputedStyle(el)
+  if (style.scrollbarWidth === 'none') return false
+
+  const rect = el.getBoundingClientRect()
+  const borderBottom = Number.parseFloat(style.borderBottomWidth) || 0
+  const borderRight = Number.parseFloat(style.borderRightWidth) || 0
+
+  return (
+    isAxisScrollbarHit(
+      el.scrollWidth > el.clientWidth,
+      style.overflowX,
+      event.clientY,
+      rect.top + el.clientTop + el.clientHeight,
+      rect.bottom - borderBottom,
+    ) ||
+    isAxisScrollbarHit(
+      el.scrollHeight > el.clientHeight,
+      style.overflowY,
+      event.clientX,
+      rect.left + el.clientLeft + el.clientWidth,
+      rect.right - borderRight,
+    )
+  )
+}
+
+function isInteractiveHit(event: MouseEvent, selector = INTERACTIVE_TARGETS): boolean {
+  const target = event.target instanceof Element ? event.target : null
+  return (target !== null && target.closest(selector) !== null) || isNativeScrollbarHit(event)
+}
+
+function hasSelectionInTile(): boolean {
+  const sel = window.getSelection()
+  if (!sel || sel.isCollapsed || sel.toString().length === 0) return false
+  return !!tile.value?.contains(sel.anchorNode ?? null) || !!tile.value?.contains(sel.focusNode ?? null)
+}
+
+function onPointerDown(event: PointerEvent): void {
+  const targets = props.focused ? UNFOCUS_EXEMPT_TARGETS : INTERACTIVE_TARGETS
+  pressIgnored = isInteractiveHit(event, targets)
+}
+
+// Interactive controls, scrollbars, and text-selection drags inside a tile run without toggling
+// composer focus; clicking non-interactive content focuses the tile or unfocuses a focused tile.
 async function onClick(event: MouseEvent): Promise<void> {
-  if (focusedByPress) {
-    focusedByPress = false
+  const ignoredOnPress = pressIgnored
+  pressIgnored = false
+  if (ignoredOnPress) return
+
+  const targets = props.focused ? UNFOCUS_EXEMPT_TARGETS : INTERACTIVE_TARGETS
+  if (isInteractiveHit(event, targets) || hasSelectionInTile()) return
+
+  if (!props.focused) {
     emit('focus')
     await nextTick()
     pane.value?.focusComposer()
     return
   }
-  if (props.zoomed) return
-  const target = event.target instanceof Element ? event.target : null
-  if (target?.closest(NO_DESELECT_TARGETS)) return
-  if (window.getSelection()?.toString()) return
-  emit('unfocus')
+  if (!props.zoomed) emit('unfocus')
 }
 
 const info = computed(() => props.session.info)
@@ -119,11 +197,13 @@ function openHeaderMenu(event: MouseEvent): void {
 </script>
 <template>
   <div
+    ref="tile"
     class="tile"
     :class="{ focused, zoomed, hidden, tinted: !!rootTint }"
     :style="rootTint ? { '--root-tint': rootTint } : undefined"
     :data-tile="session.id"
     @pointerdown.capture="onPointerDown"
+    @pointercancel.capture="pressIgnored = false"
     @click="onClick"
   >
     <header

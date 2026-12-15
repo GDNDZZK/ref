@@ -1,6 +1,7 @@
 import { mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { nextTick } from 'vue'
 import { createAppI18n } from '../i18n/index.ts'
 import type { ChatSession } from '../model/chatSession.ts'
 import { info } from '../model/testMessages.ts'
@@ -13,12 +14,71 @@ import SplitTile from './SplitTile.vue'
 const PaneStub = {
   props: ['composerShown'],
   methods: { focusComposer() {} },
-  template: '<div class="pane"><button class="allow" /><div class="composer-area"><textarea /></div></div>',
+  template: `
+    <div class="pane">
+      <div class="message-text">Plain message</div>
+      <button type="button" class="allow">Allow</button>
+      <a href="#section" class="link">Link</a>
+      <details><summary class="summary">Details</summary><p>Inner</p></details>
+      <div role="button" class="tool-header">Tool</div>
+      <div role="checkbox" class="question-option">Option</div>
+      <div class="session-header">From peer</div>
+      <div class="scroll-box"><div class="scroll-inner">Wide content</div></div>
+      <div class="scroll-track"><div class="scroll-thumb" /></div>
+      <div class="scrubber-track"><div class="scrubber-thumb" /></div>
+      <div class="composer-area"><textarea /></div>
+    </div>
+  `,
 }
+
+function mockScrollBox(
+  el: HTMLElement,
+  opts: {
+    width: number
+    height: number
+    clientWidth: number
+    clientHeight: number
+    scrollWidth: number
+    scrollHeight: number
+    overflowX?: string
+    overflowY?: string
+    scrollbarWidth?: string
+    borderRightWidth?: number
+    borderBottomWidth?: number
+    clientLeft?: number
+    clientTop?: number
+  },
+): void {
+  el.style.overflowX = opts.overflowX ?? ''
+  el.style.overflowY = opts.overflowY ?? ''
+  el.style.scrollbarWidth = opts.scrollbarWidth ?? ''
+  el.style.borderRightWidth = opts.borderRightWidth !== undefined ? `${opts.borderRightWidth}px` : ''
+  el.style.borderBottomWidth = opts.borderBottomWidth !== undefined ? `${opts.borderBottomWidth}px` : ''
+  Object.defineProperty(el, 'clientLeft', { configurable: true, value: opts.clientLeft ?? 0 })
+  Object.defineProperty(el, 'clientTop', { configurable: true, value: opts.clientTop ?? 0 })
+  Object.defineProperty(el, 'clientWidth', { configurable: true, value: opts.clientWidth })
+  Object.defineProperty(el, 'clientHeight', { configurable: true, value: opts.clientHeight })
+  Object.defineProperty(el, 'scrollWidth', { configurable: true, value: opts.scrollWidth })
+  Object.defineProperty(el, 'scrollHeight', { configurable: true, value: opts.scrollHeight })
+  el.getBoundingClientRect = () => ({
+    left: 0,
+    top: 0,
+    right: opts.width,
+    bottom: opts.height,
+    width: opts.width,
+    height: opts.height,
+    x: 0,
+    y: 0,
+    toJSON: () => ({}),
+  })
+}
+
+const mountedWrappers: ReturnType<typeof mount>[] = []
 
 function mountTile(options: {
   focused: boolean
   zoomed?: boolean
+  attachToBody?: boolean
   sessionInfo?: SessionInfo
   live?: SessionInfo[]
 }) {
@@ -29,7 +89,7 @@ function mountTile(options: {
   }
   const sessionInfo = options.sessionInfo ?? info({ id: 's1' })
   const session = { id: sessionInfo.id, info: sessionInfo } as unknown as ChatSession
-  return mount(SplitTile, {
+  const wrapper = mount(SplitTile, {
     props: {
       session,
       focused: options.focused,
@@ -37,11 +97,20 @@ function mountTile(options: {
       hidden: false,
       clearance: { left: 0, right: 0 },
     },
+    attachTo: options.attachToBody ? document.body : undefined,
     global: { plugins: [pinia, createAppI18n(['en'])], stubs: { SessionPane: PaneStub } },
   })
+  mountedWrappers.push(wrapper)
+  return wrapper
 }
 
 describe('SplitTile', () => {
+  afterEach(() => {
+    for (const wrapper of mountedWrappers.splice(0)) wrapper.unmount()
+    document.body.innerHTML = ''
+    vi.restoreAllMocks()
+  })
+
   it('shows the composer only while the tile is focused or zoomed', () => {
     const pane = (wrapper: ReturnType<typeof mountTile>) => wrapper.getComponent(PaneStub)
     expect(pane(mountTile({ focused: false })).props('composerShown')).toBe(false)
@@ -49,27 +118,280 @@ describe('SplitTile', () => {
     expect(pane(mountTile({ focused: false, zoomed: true })).props('composerShown')).toBe(true)
   })
 
-  it('takes the focus on a press, but on a button only after its click', async () => {
-    const wrapper = mountTile({ focused: false })
-    await wrapper.get('.pane').trigger('pointerdown')
-    expect(wrapper.emitted('focus')).toHaveLength(1)
+  it('allows interacting with controls, scrollbars, and text selection inside an unfocused tile without focusing', async () => {
+    const wrapper = mountTile({ focused: false, attachToBody: true })
 
-    const button = wrapper.get('.allow')
-    await button.trigger('pointerdown')
-    expect(wrapper.emitted('focus')).toHaveLength(1)
-    await button.trigger('click')
-    expect(wrapper.emitted('focus')).toHaveLength(2)
+    await wrapper.get('.message-text').trigger('pointerdown')
+    expect(wrapper.emitted('focus')).toBeUndefined()
+
+    for (const selector of [
+      '.allow',
+      '.link',
+      '.summary',
+      '.tool-header',
+      '.question-option',
+      '.session-header',
+      '.scroll-track',
+      '.scroll-thumb',
+      '.scrubber-track',
+      '.scrubber-thumb',
+      '.composer-area textarea',
+    ]) {
+      await wrapper.get(selector).trigger('click')
+      expect(wrapper.emitted('focus'), selector).toBeUndefined()
+    }
+
+    await wrapper.get('button.zoom').trigger('click')
+    expect(wrapper.emitted('zoom')).toHaveLength(1)
+    expect(wrapper.emitted('focus')).toBeUndefined()
+
+    const scrollBox = wrapper.get('.scroll-box').element as HTMLElement
+    mockScrollBox(scrollBox, {
+      width: 200,
+      height: 100,
+      clientWidth: 200,
+      clientHeight: 86,
+      scrollWidth: 420,
+      scrollHeight: 86,
+      overflowX: 'auto',
+    })
+    await wrapper.get('.scroll-box').trigger('click', { clientX: 60, clientY: 94 })
+    expect(wrapper.emitted('focus')).toBeUndefined()
+
+    mockScrollBox(scrollBox, {
+      width: 200,
+      height: 100,
+      clientWidth: 186,
+      clientHeight: 100,
+      scrollWidth: 186,
+      scrollHeight: 320,
+      overflowY: 'auto',
+    })
+    await wrapper.get('.scroll-box').trigger('click', { clientX: 194, clientY: 40 })
+    expect(wrapper.emitted('focus')).toBeUndefined()
+
+    const selectionSpy = vi.spyOn(window, 'getSelection').mockReturnValue({
+      isCollapsed: false,
+      toString: () => 'selected text',
+      anchorNode: wrapper.get('.message-text').element,
+      focusNode: wrapper.get('.message-text').element,
+    } as unknown as Selection)
+    await wrapper.get('.message-text').trigger('click')
+    expect(wrapper.emitted('focus')).toBeUndefined()
+    selectionSpy.mockRestore()
   })
 
-  it('emits unfocus when clicking an already-focused tile outside interactive controls', async () => {
-    const wrapper = mountTile({ focused: true })
-    await wrapper.get('.title').trigger('pointerdown')
+  it('focuses the tile and focuses the composer when clicking non-interactive content, header, or composer whitespace', async () => {
+    const focusSpy = vi.spyOn(PaneStub.methods, 'focusComposer')
+    const wrapper = mountTile({ focused: false, attachToBody: true })
+
+    await wrapper.get('.message-text').trigger('click')
+    await nextTick()
+    expect(wrapper.emitted('focus')).toHaveLength(1)
+    expect(focusSpy).toHaveBeenCalledTimes(1)
+
+    const scrollBox = wrapper.get('.scroll-box').element as HTMLElement
+    mockScrollBox(scrollBox, {
+      width: 200,
+      height: 100,
+      clientWidth: 200,
+      clientHeight: 86,
+      scrollWidth: 420,
+      scrollHeight: 86,
+      overflowX: 'auto',
+    })
+    await wrapper.get('.scroll-inner').trigger('click', { clientX: 60, clientY: 40 })
+    await nextTick()
+    expect(wrapper.emitted('focus')).toHaveLength(2)
+    expect(focusSpy).toHaveBeenCalledTimes(2)
+
+    await wrapper.get('header.header .title').trigger('click')
+    await nextTick()
+    expect(wrapper.emitted('focus')).toHaveLength(3)
+    expect(focusSpy).toHaveBeenCalledTimes(3)
+
+    await wrapper.get('.composer-area').trigger('click')
+    await nextTick()
+    expect(wrapper.emitted('focus')).toHaveLength(4)
+    expect(focusSpy).toHaveBeenCalledTimes(4)
+
+    const outside = document.createElement('div')
+    document.body.appendChild(outside)
+    const externalSelectionSpy = vi.spyOn(window, 'getSelection').mockReturnValue({
+      isCollapsed: false,
+      toString: () => 'other tile selection',
+      anchorNode: outside,
+      focusNode: outside,
+    } as unknown as Selection)
+    await wrapper.get('.message-text').trigger('click')
+    await nextTick()
+    expect(wrapper.emitted('focus')).toHaveLength(5)
+    expect(focusSpy).toHaveBeenCalledTimes(5)
+    externalSelectionSpy.mockRestore()
+  })
+
+  it('focuses when clicking boxes with overflow hidden, scrollbar-width none, or borders instead of native scrollbars', async () => {
+    const wrapper = mountTile({ focused: false, attachToBody: true })
+    const scrollBox = wrapper.get('.scroll-box').element as HTMLElement
+
+    mockScrollBox(scrollBox, {
+      width: 200,
+      height: 100,
+      clientWidth: 186,
+      clientHeight: 86,
+      scrollWidth: 420,
+      scrollHeight: 320,
+      overflowX: 'hidden',
+      overflowY: 'hidden',
+    })
+    await wrapper.get('.scroll-box').trigger('click', { clientX: 194, clientY: 94 })
+    expect(wrapper.emitted('focus')).toHaveLength(1)
+
+    mockScrollBox(scrollBox, {
+      width: 200,
+      height: 100,
+      clientWidth: 186,
+      clientHeight: 86,
+      scrollWidth: 420,
+      scrollHeight: 320,
+      overflowX: 'auto',
+      overflowY: 'auto',
+      scrollbarWidth: 'none',
+    })
+    await wrapper.get('.scroll-box').trigger('click', { clientX: 194, clientY: 94 })
+    expect(wrapper.emitted('focus')).toHaveLength(2)
+
+    mockScrollBox(scrollBox, {
+      width: 200,
+      height: 100,
+      clientWidth: 188,
+      clientHeight: 88,
+      scrollWidth: 420,
+      scrollHeight: 320,
+      overflowX: 'auto',
+      overflowY: 'auto',
+      borderRightWidth: 6,
+      borderBottomWidth: 6,
+      clientLeft: 6,
+      clientTop: 6,
+    })
+    await wrapper.get('.scroll-box').trigger('click', { clientX: 197, clientY: 40 })
+    await wrapper.get('.scroll-box').trigger('click', { clientX: 60, clientY: 97 })
+    expect(wrapper.emitted('focus')).toHaveLength(4)
+
+    mockScrollBox(scrollBox, {
+      width: 200,
+      height: 100,
+      clientWidth: 174,
+      clientHeight: 100,
+      scrollWidth: 174,
+      scrollHeight: 320,
+      overflowY: 'auto',
+      borderRightWidth: 6,
+      clientLeft: 6,
+    })
+    await wrapper.get('.scroll-box').trigger('click', { clientX: 197, clientY: 40 })
+    expect(wrapper.emitted('focus')).toHaveLength(5)
+  })
+
+  it('ignores click after pointerdown starts on an interactive control or native scrollbar', async () => {
+    const unfocused = mountTile({ focused: false, attachToBody: true })
+    const unfocusedScroll = unfocused.get('.scroll-box').element as HTMLElement
+    mockScrollBox(unfocusedScroll, {
+      width: 200,
+      height: 100,
+      clientWidth: 186,
+      clientHeight: 100,
+      scrollWidth: 186,
+      scrollHeight: 320,
+      overflowY: 'auto',
+    })
+
+    await unfocused.get('.allow').trigger('pointerdown')
+    await unfocused.get('.message-text').trigger('click')
+    expect(unfocused.emitted('focus')).toBeUndefined()
+
+    await unfocused.get('.scroll-box').trigger('pointerdown', { clientX: 194, clientY: 40 })
+    await unfocused.get('.message-text').trigger('click')
+    expect(unfocused.emitted('focus')).toBeUndefined()
+
+    await unfocused.get('.allow').trigger('pointerdown')
+    await unfocused.trigger('pointercancel')
+    await unfocused.get('.message-text').trigger('click')
+    expect(unfocused.emitted('focus')).toHaveLength(1)
+
+    const focused = mountTile({ focused: true, attachToBody: true })
+    const focusedScroll = focused.get('.scroll-box').element as HTMLElement
+    mockScrollBox(focusedScroll, {
+      width: 200,
+      height: 100,
+      clientWidth: 186,
+      clientHeight: 100,
+      scrollWidth: 186,
+      scrollHeight: 320,
+      overflowY: 'auto',
+    })
+
+    await focused.get('.allow').trigger('pointerdown')
+    await focused.get('.message-text').trigger('click')
+    expect(focused.emitted('unfocus')).toBeUndefined()
+
+    await focused.get('.scroll-box').trigger('pointerdown', { clientX: 194, clientY: 40 })
+    await focused.get('.message-text').trigger('click')
+    expect(focused.emitted('unfocus')).toBeUndefined()
+  })
+
+  it('emits unfocus when clicking an already-focused tile outside interactive controls and composer area', async () => {
+    const wrapper = mountTile({ focused: true, attachToBody: true })
     await wrapper.get('.title').trigger('click')
     expect(wrapper.emitted('unfocus')).toHaveLength(1)
 
-    await wrapper.get('.allow').trigger('click')
-    await wrapper.get('.composer-area textarea').trigger('click')
-    expect(wrapper.emitted('unfocus')).toHaveLength(1)
+    await wrapper.get('.message-text').trigger('click')
+    expect(wrapper.emitted('unfocus')).toHaveLength(2)
+
+    for (const selector of [
+      '.allow',
+      '.link',
+      '.summary',
+      '.tool-header',
+      '.question-option',
+      '.session-header',
+      '.scroll-track',
+      '.scrubber-track',
+      '.composer-area',
+      '.composer-area textarea',
+      'button.zoom',
+    ]) {
+      await wrapper.get(selector).trigger('click')
+      expect(wrapper.emitted('unfocus'), selector).toHaveLength(2)
+    }
+
+    const scrollBox = wrapper.get('.scroll-box').element as HTMLElement
+    mockScrollBox(scrollBox, {
+      width: 200,
+      height: 100,
+      clientWidth: 200,
+      clientHeight: 86,
+      scrollWidth: 420,
+      scrollHeight: 86,
+      overflowX: 'auto',
+    })
+    await wrapper.get('.scroll-box').trigger('click', { clientX: 60, clientY: 94 })
+    expect(wrapper.emitted('unfocus')).toHaveLength(2)
+
+    const selectionSpy = vi.spyOn(window, 'getSelection').mockReturnValue({
+      isCollapsed: false,
+      toString: () => 'selected text',
+      anchorNode: wrapper.get('.message-text').element,
+      focusNode: wrapper.get('.message-text').element,
+    } as unknown as Selection)
+    await wrapper.get('.message-text').trigger('click')
+    expect(wrapper.emitted('unfocus')).toHaveLength(2)
+    selectionSpy.mockRestore()
+
+    const zoomed = mountTile({ focused: true, zoomed: true })
+    await zoomed.get('.message-text').trigger('click')
+    expect(zoomed.emitted('unfocus')).toBeUndefined()
   })
 
   it('leaves user-created tiles unmarked and tints spawned tiles by root task unless focused', () => {
@@ -135,8 +457,6 @@ describe('SplitTile', () => {
     expect(items.map((el) => el.textContent?.trim())).toEqual(['Created by lead', 'Spawned by w1'])
     ;(items[0] as HTMLElement).click()
     expect(workspace.splitFilter).toBe('s_root')
-    wrapper.unmount()
-    document.body.innerHTML = ''
   })
 
   it('prefers session title over peer name for tile header and root chip', () => {

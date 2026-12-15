@@ -17,6 +17,7 @@ Item {
 	// keeps everything it holds; the queue strip above it stays.
 	property bool boxShown: true
 	property bool ready: false
+	readonly property bool pickerOpen: imagePicker.visible
 
 	readonly property int padding: 8
 	readonly property int maxInputHeight: 220
