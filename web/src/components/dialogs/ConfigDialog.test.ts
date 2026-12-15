@@ -8,6 +8,7 @@ import { useConnectionStore } from '../../stores/connection.ts'
 import { useDialogsStore } from '../../stores/dialogs.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import { useNoticesStore } from '../../stores/notices.ts'
+import { useUpdateStore } from '../../stores/update.ts'
 import ConfigDialog from './ConfigDialog.vue'
 
 function makeInfo(overrides: Partial<ConfigFilesInfo> = {}): ConfigFilesInfo {
@@ -325,11 +326,29 @@ describe('ConfigDialog', () => {
 
     // Reload button refreshes current backup view (or falls back to active ref.json if backup disappeared)
     notices.clear()
+    const update = useUpdateStore()
+    update.releases = [
+      {
+        tag: 'v0.2.7',
+        name: 'v0.2.7',
+        body: '',
+        published_at: '2026-03-01T00:00:00Z',
+        html_url: 'https://github.com/GDNDZZK/ref/releases/tag/v0.2.7',
+        prerelease: false,
+        is_current: true,
+        has_matching_asset: true,
+      },
+    ]
+    update.releasesLoaded = true
+    update.releasesIncludePrerelease = false
     const reloadBtn = wrapper.get('button[aria-label="Reload and apply active configuration"]')
     await reloadBtn.trigger('click')
     await flushPromises()
     expect(reloadConfig).toHaveBeenCalledWith('/work')
     expect(getConfigFiles).toHaveBeenCalledWith('ref.json.2.bak', '/work')
+    expect(update.releases).toEqual([])
+    expect(update.releasesLoaded).toBe(false)
+    expect(update.releasesIncludePrerelease).toBeNull()
     expect(notices.notices.map((n) => n.text)).toEqual(['Configuration reloaded'])
 
     notices.clear()

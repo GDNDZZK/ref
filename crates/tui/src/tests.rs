@@ -13377,3 +13377,304 @@ fn release_notes_stale_generation_ignored_and_catalog_cache_invalidated_on_check
     }));
     assert!(app.dialog.is_none());
 }
+
+#[test]
+fn check_update_with_catalog_populates_cache_without_list_releases_and_handles_error() {
+    use crate::ui::dialog::{Dialog, Kind};
+
+    let (mut app, mut rx) = test_app_with_requests(false);
+    app.update_status = Some(sample_update_status("0.2.7"));
+    let _ = drain_requests(&mut rx);
+
+    let ts = (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
+    let mut st = sample_update_status("0.2.7");
+    st.latest_version = Some("0.2.8".into());
+    st.latest_tag = Some("v0.2.8".into());
+    st.has_update = true;
+    let catalog = ReleaseListPage {
+        releases: vec![
+            sample_release("v0.2.8", "v0.2.8", &ts, false, false, ""),
+            sample_release("v0.2.7", "v0.2.7", &ts, false, true, ""),
+        ],
+        page: 1,
+        next_page: None,
+        has_more: false,
+        include_prerelease: false,
+    };
+
+    // 1. `/update check` with inline `catalog` populates `releases_cache` and sends ZERO `ListReleases`.
+    type_text(&mut app, "/update check");
+    press(&mut app, KeyCode::Enter);
+    let check_req = drain_requests(&mut rx)
+        .into_iter()
+        .find(|f| {
+            matches!(
+                f.req,
+                Request::CheckUpdate {
+                    force: Some(true),
+                    ..
+                }
+            )
+        })
+        .expect("CheckUpdate request");
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
+        id: check_req.id.unwrap(),
+        ok: true,
+        result: serde_json::json!({ "status": st, "catalog": catalog }),
+        error: None,
+        code: None,
+    }));
+    assert!(
+        drain_requests(&mut rx).is_empty(),
+        "CheckUpdate with inline catalog must not trigger extra ListReleases"
+    );
+    let tags: Vec<&str> = app.releases_cache.iter().map(|r| r.tag.as_str()).collect();
+    assert_eq!(tags, vec!["v0.2.8", "v0.2.7"]);
+
+    // Opening `/update notes` immediately reuses the populated cache without `ListReleases`.
+    app.open_releases_dialog();
+    assert!(matches!(app.dialog, Some(Dialog::List(ref d)) if d.kind == Kind::Releases));
+    assert!(
+        drain_requests(&mut rx).is_empty(),
+        "open_releases_dialog reuses inline CheckUpdate catalog"
+    );
+    app.dialog = None;
+
+    // 2. Error response without `catalog` does not trigger `ListReleases`.
+    type_text(&mut app, "/update check");
+    press(&mut app, KeyCode::Enter);
+    let err_req = drain_requests(&mut rx)
+        .into_iter()
+        .find(|f| matches!(f.req, Request::CheckUpdate { .. }))
+        .expect("second CheckUpdate request");
+    let mut err_st = sample_update_status("0.2.7");
+    err_st.phase = UpdatePhase::Error;
+    err_st.error = Some("network timeout".into());
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
+        id: err_req.id.unwrap(),
+        ok: true,
+        result: serde_json::json!({ "status": err_st }),
+        error: None,
+        code: None,
+    }));
+    assert!(
+        drain_requests(&mut rx).is_empty(),
+        "error CheckUpdate without catalog must not trigger ListReleases"
+    );
+    assert!(app.releases_cache.is_empty());
+}
+
+#[test]
+fn check_update_catalog_channel_mismatch_fetches_matching_list_releases() {
+    let (mut app, mut rx) = test_app_with_requests(false);
+    app.update_status = Some(sample_update_status("0.2.7"));
+    let _ = drain_requests(&mut rx);
+
+    let ts = (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
+    let mut st = sample_update_status("0.2.7");
+    st.latest_version = Some("0.2.8-rc.1".into());
+    st.latest_tag = Some("v0.2.8-rc.1".into());
+    st.latest_prerelease = true;
+    st.has_update = true;
+
+    // 1. Mismatched `catalog.include_prerelease` (false vs expected true) triggers `ListReleases`.
+    let stable_catalog = ReleaseListPage {
+        releases: vec![sample_release("v0.2.7", "v0.2.7", &ts, false, true, "")],
+        page: 1,
+        next_page: None,
+        has_more: false,
+        include_prerelease: false,
+    };
+    type_text(&mut app, "/update check");
+    press(&mut app, KeyCode::Enter);
+    let check_req1 = drain_requests(&mut rx)
+        .into_iter()
+        .find(|f| matches!(f.req, Request::CheckUpdate { .. }))
+        .expect("first CheckUpdate request");
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
+        id: check_req1.id.unwrap(),
+        ok: true,
+        result: serde_json::json!({ "status": st, "catalog": stable_catalog }),
+        error: None,
+        code: None,
+    }));
+    let list_req = drain_requests(&mut rx)
+        .into_iter()
+        .find(|f| {
+            matches!(
+                f.req,
+                Request::ListReleases {
+                    page: None,
+                    per_page: None,
+                    include_prerelease: Some(true),
+                    summary_only: Some(true),
+                }
+            )
+        })
+        .expect(
+            "mismatched catalog channel should trigger ListReleases for include_prerelease=true",
+        );
+    let pre_catalog = ReleaseListPage {
+        releases: vec![
+            sample_release("v0.2.8-rc.1", "v0.2.8-rc.1", &ts, true, false, ""),
+            sample_release("v0.2.7", "v0.2.7", &ts, false, true, ""),
+        ],
+        page: 1,
+        next_page: None,
+        has_more: false,
+        include_prerelease: true,
+    };
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
+        id: list_req.id.unwrap(),
+        ok: true,
+        result: serde_json::to_value(&pre_catalog).unwrap(),
+        error: None,
+        code: None,
+    }));
+    assert_eq!(app.releases_cache_include_prerelease, Some(true));
+    let tags: Vec<&str> = app.releases_cache.iter().map(|r| r.tag.as_str()).collect();
+    assert_eq!(tags, vec!["v0.2.8-rc.1", "v0.2.7"]);
+
+    // 2. Matching `catalog.include_prerelease` (true == expected true) sends 0 `ListReleases`.
+    type_text(&mut app, "/update check");
+    press(&mut app, KeyCode::Enter);
+    let check_req2 = drain_requests(&mut rx)
+        .into_iter()
+        .find(|f| matches!(f.req, Request::CheckUpdate { .. }))
+        .expect("second CheckUpdate request");
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
+        id: check_req2.id.unwrap(),
+        ok: true,
+        result: serde_json::json!({ "status": st, "catalog": pre_catalog }),
+        error: None,
+        code: None,
+    }));
+    assert!(
+        drain_requests(&mut rx).is_empty(),
+        "matching catalog channel must send zero ListReleases"
+    );
+}
+
+#[test]
+fn empty_startup_config_agent_model_variant_sets_effective_draft_variant() {
+    use crate::app::Pending;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut app = App::new(Client::new(tx), TEST_CWD.into(), InitPlan::default());
+    app.on_net(crate::net::NetEvent::Connected);
+    let _ = drain_requests(&mut rx);
+
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::Config { .. }),
+        json!({
+            "config": {
+                "agents": [{
+                    "name": "build",
+                    "description": "Builder",
+                    "model": { "provider": "p", "model": "m", "variant": "high" },
+                    "creatable": true,
+                    "can_spawn": true,
+                    "color": null
+                }],
+                "default_agent": "build",
+                "models": [{
+                    "provider": "p",
+                    "provider_name": "P",
+                    "id": "m",
+                    "name": "M",
+                    "context": 100_000,
+                    "output": 0,
+                    "images": true,
+                    "reasoning": true,
+                    "variants": ["low", "high"],
+                }],
+                "commands": [],
+                "mcp": [],
+                "tui": null,
+                "warnings": []
+            }
+        }),
+    );
+
+    assert_eq!(
+        app.effective_draft_model(),
+        Some(ModelRef {
+            provider: "p".into(),
+            model: "m".into(),
+            variant: Some("high".into()),
+        })
+    );
+    assert_eq!(app.effective_draft_model_for_create(), None);
+}
+
+#[test]
+fn draft_agent_switch_clears_manual_variant_for_new_agent_default_variant() {
+    use crate::app::Pending;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut app = App::new(Client::new(tx), TEST_CWD.into(), InitPlan::default());
+    app.on_net(crate::net::NetEvent::Connected);
+    let _ = drain_requests(&mut rx);
+
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::Config { .. }),
+        json!({
+            "config": {
+                "agents": [
+                    {
+                        "name": "build",
+                        "description": "Builder",
+                        "model": { "provider": "p", "model": "m", "variant": "medium" },
+                        "creatable": true,
+                        "can_spawn": true,
+                        "color": null
+                    },
+                    {
+                        "name": "foo",
+                        "description": "Foo",
+                        "model": { "provider": "p", "model": "m", "variant": "high" },
+                        "creatable": true,
+                        "can_spawn": false,
+                        "color": null
+                    }
+                ],
+                "default_agent": "build",
+                "models": [{
+                    "provider": "p",
+                    "provider_name": "P",
+                    "id": "m",
+                    "name": "M",
+                    "context": 100_000,
+                    "output": 0,
+                    "images": true,
+                    "reasoning": true,
+                    "variants": ["low", "medium", "high"],
+                }],
+                "commands": [],
+                "mcp": [],
+                "tui": null,
+                "warnings": []
+            }
+        }),
+    );
+
+    type_text(&mut app, "/variant low");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.draft.variant.as_deref(), Some("low"));
+    assert_eq!(
+        app.effective_draft_model().and_then(|m| m.variant),
+        Some("low".into())
+    );
+
+    type_text(&mut app, "/agent foo");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.draft.agent.as_deref(), Some("foo"));
+    assert_eq!(app.draft.variant, None);
+    let expected = Some(ModelRef {
+        provider: "p".into(),
+        model: "m".into(),
+        variant: Some("high".into()),
+    });
+    assert_eq!(app.effective_draft_model(), expected);
+    assert_eq!(app.effective_draft_model_for_create(), expected);
+}

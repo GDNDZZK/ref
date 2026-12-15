@@ -47,6 +47,10 @@ FocusScope {
 		if (selectedTag !== "")
 			Workspace.loadReleaseNotes(selectedTag)
 	}
+	onIsCheckingChanged: {
+		if (!isChecking)
+			Qt.callLater(dialog.clearPendingCheckReset)
+	}
 
 	readonly property var selectedRelease: {
 		if (selectedTag === "")
@@ -195,8 +199,17 @@ FocusScope {
 		}
 		if (chosen === "")
 			chosen = String(list[0].tag ?? "")
+		const sameTag = chosen !== "" && chosen === selectedTag
 		selectedTag = chosen
 		resetSelectionPending = false
+		if (sameTag) {
+			rightFlickable.contentY = 0
+			Workspace.loadReleaseNotes(chosen)
+		}
+	}
+	function clearPendingCheckReset() {
+		if (!Workspace.updateChecking && !Workspace.releasesLoading && Workspace.releases.length > 0)
+			resetSelectionPending = false
 	}
 
 	anchors.fill: parent
@@ -440,7 +453,10 @@ FocusScope {
 							small: true
 							text: dialog.isChecking ? qsTr("Checking…") : qsTr("Check for updates")
 							enabled: Workspace.connectionState === "connected" && !Workspace.updateBusy
-							onClicked: Workspace.checkForUpdatesWithPrerelease(true, Workspace.releasesIncludePrerelease)
+							onClicked: {
+								dialog.resetSelectionPending = true
+								Workspace.checkForUpdatesWithPrerelease(true, Workspace.releasesIncludePrerelease)
+							}
 						}
 
 						DialogButton {

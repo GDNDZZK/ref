@@ -4,7 +4,7 @@ import { defineStore } from 'pinia'
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { describeError } from '../errorMessage.ts'
 import type { RefApi } from '../net/api.ts'
-import type { ReleaseSummary, UpdatePhase, UpdateStatusInfo } from '../proto/generated'
+import type { ReleaseListPage, ReleaseSummary, UpdatePhase, UpdateStatusInfo } from '../proto/generated'
 import { useConnectionStore } from './connection.ts'
 import { useDialogsStore } from './dialogs.ts'
 import { useNoticesStore } from './notices.ts'
@@ -42,6 +42,24 @@ export function isPrereleaseVersion(version: string): boolean {
       ?.toLowerCase() ?? ''
   if (pre === '') return false
   return pre !== 'dev' && !pre.startsWith('dev.')
+}
+
+function isStatusError(info: UpdateStatusInfo): boolean {
+  return info.phase === 'error' || Boolean(info.error)
+}
+
+function normalizeReleaseListPage(raw: unknown): ReleaseListPage | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const record = raw as Record<string, unknown>
+  if (!Array.isArray(record.releases)) return null
+  return {
+    releases: record.releases as ReleaseSummary[],
+    page: typeof record.page === 'number' && Number.isFinite(record.page) ? record.page : 1,
+    next_page:
+      typeof record.next_page === 'number' && Number.isFinite(record.next_page) ? record.next_page : null,
+    has_more: Boolean(record.has_more),
+    include_prerelease: Boolean(record.include_prerelease),
+  }
 }
 
 export const useUpdateStore = defineStore('update', () => {
@@ -161,6 +179,16 @@ export const useUpdateStore = defineStore('update', () => {
     releasesError.value = null
   }
 
+  function applyReleasesCatalog(result: ReleaseListPage): void {
+    clearReleaseDetail()
+    releases.value = [...result.releases]
+    includePrerelease.value = result.include_prerelease
+    releasesIncludePrerelease.value = result.include_prerelease
+    releasesLoaded.value = true
+    loadingReleases.value = false
+    releasesError.value = null
+  }
+
   async function checkForUpdates(
     force = true,
     includePrereleaseOverride?: boolean,
@@ -168,23 +196,42 @@ export const useUpdateStore = defineStore('update', () => {
     const api = tryGetApi()
     if (!api) return null
     checking.value = true
+    const startSerial = releasesSerial
     let effectivePrerelease: boolean | undefined = includePrereleaseOverride
     if (effectivePrerelease === undefined && isPrereleaseVersion(currentVersion())) {
       effectivePrerelease = true
     }
+    let applied: UpdateStatusInfo | null = null
+    let needsDialogReload = false
     try {
-      const next = await api.checkUpdate({
+      const response = await api.checkUpdate({
         force,
         ...(effectivePrerelease !== undefined ? { includePrerelease: effectivePrerelease } : {}),
       })
-      releasesLoaded.value = false
-      return await applyStatus(next)
+      const next = response.status
+      const isError = isStatusError(next)
+      const catalog = normalizeReleaseListPage(response.catalog)
+      if (releasesSerial === startSerial) {
+        if (catalog) {
+          releasesSerial++
+          applyReleasesCatalog(catalog)
+        } else if (!isError) {
+          releasesLoaded.value = false
+          releasesError.value = null
+          needsDialogReload = dialogs.current?.kind === 'update'
+        }
+      }
+      applied = await applyStatus(next)
     } catch (error) {
       notices.pushError(error)
       return null
     } finally {
       checking.value = false
     }
+    if (needsDialogReload && releasesSerial === startSerial) {
+      await loadReleases({ force: true })
+    }
+    return applied
   }
 
   async function loadReleases(includePrereleaseOrOptions?: boolean | LoadReleasesOptions): Promise<void> {
@@ -219,11 +266,7 @@ export const useUpdateStore = defineStore('update', () => {
       })
       if (serial !== releasesSerial) return
 
-      clearReleaseDetail()
-      releases.value = [...result.releases]
-      includePrerelease.value = result.include_prerelease
-      releasesIncludePrerelease.value = result.include_prerelease
-      releasesLoaded.value = true
+      applyReleasesCatalog(result)
     } catch (error) {
       if (serial !== releasesSerial) return
       releasesError.value = describeError(error)
@@ -390,6 +433,7 @@ export const useUpdateStore = defineStore('update', () => {
     refreshStatus,
     checkForUpdates,
     loadReleases,
+    clearReleasesCatalog,
     loadReleaseNotes,
     clearReleaseDetail,
     initIncludePrereleaseForCurrentVersion,

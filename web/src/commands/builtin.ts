@@ -9,6 +9,7 @@ import { useLayoutStore } from '../stores/layout.ts'
 import { useDialogsStore } from '../stores/dialogs.ts'
 import { useMcpStore } from '../stores/mcp.ts'
 import { useNoticesStore } from '../stores/notices.ts'
+import { useUpdateStore } from '../stores/update.ts'
 import { useWorkspaceStore } from '../stores/workspace.ts'
 import { IS_MAC } from './platform.ts'
 import type { Command } from './types.ts'
@@ -82,6 +83,7 @@ export function registerBuiltinCommands(): void {
   const layout = useLayoutStore()
   const mcp = useMcpStore()
 
+  const update = useUpdateStore()
   const canZoomTile = () => workspace.mode === 'split' && workspace.focusedId !== undefined
 
   const builtin: Command[] = [
@@ -331,6 +333,7 @@ export function registerBuiltinCommands(): void {
       group: 'help',
       run: async () => {
         await connection.reloadConfig(workspace.effectiveCwd)
+        update.clearReleasesCatalog()
         await mcp.refresh()
         notices.push('info', translate('command.reload.done'))
       },

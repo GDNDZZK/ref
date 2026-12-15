@@ -244,7 +244,8 @@ void Workspace::startCheckForUpdates(bool force, std::optional<bool> includePrer
 QCoro::Task<> Workspace::runCheckUpdate(bool force, std::optional<bool> includePrerelease, int generation)
 {
 	const QPointer<Workspace> self(this);
-	const Result<refgui::proto::UpdateStatusInfo> result = co_await m_connection.backend().client().checkUpdate(force, includePrerelease);
+	const int startReleasesGeneration = m_releasesGeneration;
+	const Result<refgui::proto::CheckUpdateResult> result = co_await m_connection.backend().client().checkUpdate(force, includePrerelease);
 	if(!self || generation != self->m_updateGeneration)
 	{
 		co_return;
@@ -252,14 +253,23 @@ QCoro::Task<> Workspace::runCheckUpdate(bool force, std::optional<bool> includeP
 	self->m_updateCheckInFlight = false;
 	if(result)
 	{
-		self->applyUpdateStatus(*result, true);
-		if(self->m_dialog == u"update"_s)
+		self->applyUpdateStatus(result->status, true);
+		const bool isError = result->status.phase == u"error"_s
+			|| (result->status.error.has_value() && !result->status.error->isEmpty());
+		if(self->m_releasesGeneration == startReleasesGeneration)
 		{
-			self->loadReleases(true);
-		}
-		else
-		{
-			self->m_releasesLoaded = false;
+			if(result->catalog.has_value())
+			{
+				self->applyReleasesCatalog(*result->catalog);
+			}
+			else if(!isError)
+			{
+				self->m_releasesLoaded = false;
+				if(self->m_dialog == u"update"_s)
+				{
+					self->loadReleases(true);
+				}
+			}
 		}
 		co_return;
 	}
@@ -288,6 +298,10 @@ QString Workspace::effectiveCurrentVersion() const
 void Workspace::prepareUpdateDialog()
 {
 	clearReleaseDetail();
+	if(m_releasesLoaded)
+	{
+		return;
+	}
 	m_releasesUseDefaultFilter = true;
 	const bool shouldInclude = isPrereleaseVersion(effectiveCurrentVersion());
 	if(m_releasesIncludePrerelease == shouldInclude)
@@ -361,17 +375,26 @@ QCoro::Task<> Workspace::runLoadReleases(std::optional<bool> includePrerelease, 
 		emit self->releasesChanged();
 		co_return;
 	}
-	self->m_releases.reserve(result->releases.size());
-	for(const refgui::proto::ReleaseSummary& release : result->releases)
+	self->applyReleasesCatalog(*result);
+}
+
+void Workspace::applyReleasesCatalog(const refgui::proto::ReleaseListPage& page)
+{
+	++m_releasesGeneration;
+	m_releases.clear();
+	m_releases.reserve(page.releases.size());
+	for(const refgui::proto::ReleaseSummary& release : page.releases)
 	{
-		self->m_releases.append(releaseSummaryToMap(release));
+		m_releases.append(releaseSummaryToMap(release));
 	}
-	self->m_releasesLoaded = true;
-	self->m_releasesLoadedIncludePrerelease = result->includePrerelease;
-	self->m_releasesIncludePrerelease = result->includePrerelease;
-	self->m_releasesUseDefaultFilter = false;
-	self->m_releasesError.clear();
-	emit self->releasesChanged();
+	m_releasesLoaded = true;
+	m_releasesLoadedIncludePrerelease = page.includePrerelease;
+	m_releasesIncludePrerelease = page.includePrerelease;
+	m_releasesUseDefaultFilter = false;
+	m_releasesLoading = false;
+	m_releasesError.clear();
+	clearReleaseDetail();
+	emit releasesChanged();
 }
 
 void Workspace::clearReleaseDetail()

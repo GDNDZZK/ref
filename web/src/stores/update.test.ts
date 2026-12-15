@@ -111,7 +111,7 @@ describe('useUpdateStore', () => {
       .mockResolvedValueOnce(prereleaseCatalog)
       .mockRejectedValueOnce(new Error('GitHub rate limit'))
       .mockResolvedValueOnce(prereleaseCatalog)
-    const checkUpdate = vi.fn().mockResolvedValue(makeStatus())
+    const checkUpdate = vi.fn().mockResolvedValue({ status: makeStatus() })
     vi.spyOn(connection, 'getApi').mockReturnValue({ listReleases, checkUpdate } as unknown as RefApi)
 
     await update.loadReleases()
@@ -371,7 +371,7 @@ describe('isPrereleaseVersion and initIncludePrereleaseForCurrentVersion', () =>
   it('sends includePrerelease override or prerelease-only default in checkForUpdates', async () => {
     const connection = useConnectionStore()
     const update = useUpdateStore()
-    const checkUpdate = vi.fn().mockResolvedValue(makeStatus())
+    const checkUpdate = vi.fn().mockResolvedValue({ status: makeStatus() })
     vi.spyOn(connection, 'getApi').mockReturnValue({ checkUpdate } as unknown as RefApi)
 
     // Stable build omits includePrerelease so the server honors ref.json update.prerelease.
@@ -393,5 +393,185 @@ describe('isPrereleaseVersion and initIncludePrereleaseForCurrentVersion', () =>
 
     await update.checkForUpdates(true, true)
     expect(checkUpdate).toHaveBeenLastCalledWith({ force: true, includePrerelease: true })
+  })
+
+  it('consumes catalog from checkForUpdates without extra listReleases and falls back only on non-error legacy server when dialog is open', async () => {
+    const connection = useConnectionStore()
+    const dialogs = useDialogsStore()
+    const update = useUpdateStore()
+    connection.state = 'open'
+
+    const catalog: ReleaseListPage = {
+      releases: [
+        makeRelease({ tag: 'v0.2.8-rc.1', prerelease: true, body: '' }),
+        makeRelease({ tag: 'v0.2.7', is_current: true, body: '' }),
+      ],
+      page: 1,
+      next_page: null,
+      has_more: false,
+      include_prerelease: true,
+    }
+    const checkUpdate = vi
+      .fn()
+      .mockResolvedValueOnce({ status: makeStatus({ has_update: true, latest_tag: 'v0.2.8-rc.1' }), catalog })
+      .mockResolvedValueOnce({ status: makeStatus({ phase: 'error', error: 'GitHub rate limit' }) })
+      .mockResolvedValueOnce({ status: makeStatus() })
+    const listReleases = vi.fn().mockResolvedValue({
+      releases: [makeRelease({ tag: 'v0.2.7', is_current: true, body: '' })],
+      page: 1,
+      next_page: null,
+      has_more: false,
+      include_prerelease: false,
+    } satisfies ReleaseListPage)
+    vi.spyOn(connection, 'getApi').mockReturnValue({ checkUpdate, listReleases } as unknown as RefApi)
+
+    // 1) Settings checkUpdate with catalog populates cache and prevents subsequent loadReleases call.
+    await update.checkForUpdates(true)
+    expect(update.releases.map((r) => r.tag)).toEqual(['v0.2.8-rc.1', 'v0.2.7'])
+    expect(update.releasesLoaded).toBe(true)
+    expect(update.releasesIncludePrerelease).toBe(true)
+    expect(update.includePrerelease).toBe(true)
+    expect(listReleases).not.toHaveBeenCalled()
+
+    await update.loadReleases()
+    expect(listReleases).not.toHaveBeenCalled()
+
+    // 2) Error status without catalog does not invalidate cached catalog or trigger fallback listReleases.
+    dialogs.open({ kind: 'update' })
+    await update.checkForUpdates(true, true)
+    expect(listReleases).not.toHaveBeenCalled()
+    expect(update.releasesLoaded).toBe(true)
+    expect(update.releases.map((r) => r.tag)).toEqual(['v0.2.8-rc.1', 'v0.2.7'])
+    await update.loadReleases()
+    expect(listReleases).not.toHaveBeenCalled()
+
+    // 3) Legacy server response (no catalog, no error) while UpdateDialog is open falls back to listReleases.
+    await update.checkForUpdates(true, false)
+    expect(listReleases).toHaveBeenCalledTimes(1)
+    expect(update.releasesLoaded).toBe(true)
+    expect(update.releasesIncludePrerelease).toBe(false)
+  })
+
+  it('validates and normalizes catalog in checkForUpdates without throwing on malformed payloads', async () => {
+    const connection = useConnectionStore()
+    const update = useUpdateStore()
+    connection.state = 'open'
+
+    const checkUpdate = vi
+      .fn()
+      .mockResolvedValueOnce({
+        status: makeStatus({ latest_version: '0.2.8' }),
+        catalog: { releases: [makeRelease({ tag: 'v0.2.8', body: '' })] },
+      })
+      .mockResolvedValueOnce({
+        status: makeStatus({ latest_version: '0.2.9' }),
+        catalog: null,
+      })
+      .mockResolvedValueOnce({
+        status: makeStatus({ latest_version: '0.2.10' }),
+        catalog: {},
+      })
+      .mockResolvedValueOnce({
+        status: makeStatus({ latest_version: '0.2.11' }),
+        catalog: 'invalid',
+      })
+    vi.spyOn(connection, 'getApi').mockReturnValue({ checkUpdate } as unknown as RefApi)
+
+    await update.checkForUpdates(true)
+    expect(update.status?.latest_version).toBe('0.2.8')
+    expect(update.releasesLoaded).toBe(true)
+    expect(update.releasesIncludePrerelease).toBe(false)
+    expect(update.releases.map((r) => r.tag)).toEqual(['v0.2.8'])
+
+    await update.checkForUpdates(true)
+    expect(update.status?.latest_version).toBe('0.2.9')
+    expect(update.releasesLoaded).toBe(false)
+
+    await update.checkForUpdates(true)
+    expect(update.status?.latest_version).toBe('0.2.10')
+    expect(update.releasesLoaded).toBe(false)
+
+    await update.checkForUpdates(true)
+    expect(update.status?.latest_version).toBe('0.2.11')
+    expect(update.releasesLoaded).toBe(false)
+  })
+
+  it('discards stale catalog from checkForUpdates when filter changes or cache clears mid-flight while applying status', async () => {
+    const connection = useConnectionStore()
+    const dialogs = useDialogsStore()
+    const update = useUpdateStore()
+    connection.state = 'open'
+    dialogs.open({ kind: 'update' })
+
+    const stableCatalog: ReleaseListPage = {
+      releases: [makeRelease({ tag: 'v0.2.7', is_current: true, body: '' })],
+      page: 1,
+      next_page: null,
+      has_more: false,
+      include_prerelease: false,
+    }
+    const prereleaseCatalog: ReleaseListPage = {
+      releases: [
+        makeRelease({ tag: 'v0.2.8-rc.1', prerelease: true, body: '' }),
+        makeRelease({ tag: 'v0.2.7', is_current: true, body: '' }),
+      ],
+      page: 1,
+      next_page: null,
+      has_more: false,
+      include_prerelease: true,
+    }
+
+    let resolveFirst!: (value: { status: UpdateStatusInfo; catalog?: ReleaseListPage }) => void
+    let resolveSecond!: (value: { status: UpdateStatusInfo; catalog?: ReleaseListPage }) => void
+    const checkUpdate = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSecond = resolve
+          }),
+      )
+    const listReleases = vi.fn().mockResolvedValue(prereleaseCatalog)
+    vi.spyOn(connection, 'getApi').mockReturnValue({ checkUpdate, listReleases } as unknown as RefApi)
+
+    // 1) Switching prerelease toggle while checkForUpdates is in flight discards late catalog.
+    const firstCheck = update.checkForUpdates(true, false)
+    await update.setIncludePrerelease(true)
+    expect(update.releasesIncludePrerelease).toBe(true)
+    expect(update.releases.map((r) => r.tag)).toEqual(['v0.2.8-rc.1', 'v0.2.7'])
+
+    resolveFirst({
+      status: makeStatus({ has_update: true, latest_version: '0.2.8' }),
+      catalog: stableCatalog,
+    })
+    await firstCheck
+    expect(update.releasesIncludePrerelease).toBe(true)
+    expect(update.releases.map((r) => r.tag)).toEqual(['v0.2.8-rc.1', 'v0.2.7'])
+    expect(update.status?.has_update).toBe(true)
+    expect(update.status?.latest_version).toBe('0.2.8')
+    expect(listReleases).toHaveBeenCalledTimes(1)
+
+    // 2) Disconnecting / clearing cache while checkForUpdates is in flight prevents stale repopulation.
+    const secondCheck = update.checkForUpdates(true, true)
+    connection.state = 'closed'
+    expect(update.releases).toEqual([])
+    expect(update.releasesLoaded).toBe(false)
+
+    resolveSecond({
+      status: makeStatus({ has_update: true, latest_version: '0.2.9' }),
+      catalog: prereleaseCatalog,
+    })
+    await secondCheck
+    expect(update.releases).toEqual([])
+    expect(update.releasesLoaded).toBe(false)
+    expect(update.releasesIncludePrerelease).toBeNull()
+    expect(update.status?.latest_version).toBe('0.2.9')
+    expect(listReleases).toHaveBeenCalledTimes(1)
   })
 })

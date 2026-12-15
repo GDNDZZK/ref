@@ -428,6 +428,7 @@ private:
 	QCoro::Task<> runAckUpdated(int generation);
 	QCoro::Task<> claimAndOpenPostUpdateReleaseNotes(QString fromVersion, QString toVersion, int generation);
 	void applyUpdateStatus(const refgui::proto::UpdateStatusInfo& status, bool forceEmit = false);
+	void applyReleasesCatalog(const refgui::proto::ReleaseListPage& page);
 	void maybeAutoOpenPostUpdateReleaseNotes();
 	void onUpdateApplying(const refgui::proto::UpdateApplyingFrame& applying);
 	void saveUpdateViewSnapshot() const;

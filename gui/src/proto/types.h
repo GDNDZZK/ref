@@ -741,4 +741,12 @@ struct ResolveSessionsResult
 	QHash<QString, std::optional<QString>> resolved;
 };
 
+struct CheckUpdateResult
+{
+	UpdateStatusInfo status;
+	std::optional<ReleaseListPage> catalog{};
+
+	bool operator==(const CheckUpdateResult&) const = default;
+};
+
 } // namespace refgui::proto

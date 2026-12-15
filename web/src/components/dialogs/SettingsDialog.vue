@@ -138,7 +138,10 @@ const updateSummary = computed(() => {
 function reloadConfig(): void {
   connection
     .reloadConfig(workspace.effectiveCwd)
-    .then(() => notices.push('info', t('command.reload.done')))
+    .then(() => {
+      update.clearReleasesCatalog()
+      notices.push('info', t('command.reload.done'))
+    })
     .catch(notices.pushError)
 }
 </script>

@@ -114,6 +114,8 @@ public:
 	QList<std::pair<quint64, quint64>> rangeRequests() const { return m_rangeRequests; }
 	void clearRangeRequests() { m_rangeRequests.clear(); }
 	void setUpdateStatus(const QJsonObject& status) { m_updateStatus = status; }
+	void setCheckUpdateCatalog(const std::optional<QJsonObject>& catalog) { m_checkUpdateCatalog = catalog; }
+	void setCheckUpdateStatus(const QJsonObject& status) { m_checkUpdateStatus = status; }
 	void setReleasesPage(int page, const QJsonObject& payload) { m_releasesPages.insert(page, payload); }
 	void setReleasesPageForFilter(bool includePrerelease, int page, const QJsonObject& payload) { m_filteredReleasesPages.insert({includePrerelease, page}, payload); }
 	void setReleasesCatalog(const QJsonArray& releases) { m_releasesCatalog = releases; m_hasReleasesCatalog = true; }
@@ -695,7 +697,16 @@ private:
 		else if(op == u"check_update"_s)
 		{
 			m_updateRequests.append(request);
-			m_fake.respond(request, {{u"status"_s, currentUpdateStatus()}});
+			if(!m_checkUpdateStatus.isEmpty())
+			{
+				m_updateStatus = m_checkUpdateStatus;
+			}
+			QJsonObject payload{{u"status"_s, currentUpdateStatus()}};
+			if(m_checkUpdateCatalog.has_value())
+			{
+				payload.insert(u"catalog"_s, *m_checkUpdateCatalog);
+			}
+			m_fake.respond(request, payload);
 		}
 		else if(op == u"list_releases"_s)
 		{
@@ -826,6 +837,8 @@ private:
 	QJsonArray m_groups;
 	int m_groupSeq = 0;
 	QJsonObject m_updateStatus;
+	std::optional<QJsonObject> m_checkUpdateCatalog;
+	QJsonObject m_checkUpdateStatus;
 	QMap<int, QJsonObject> m_releasesPages;
 	QMap<std::pair<bool, int>, QJsonObject> m_filteredReleasesPages;
 	QList<QJsonObject> m_updateRequests;
@@ -8615,18 +8628,21 @@ void TestMainWindow::updateDialogCatalogOnDemandNotesPrereleaseAndPills()
 		return docWrap && docWrap->textDocument() && docWrap->textDocument()->toPlainText().contains(u"Stable 0.2.4"_s);
 	}) != nullptr);
 
-	// 4) Reopening UpdateDialog re-derives prerelease default; reopening with same filter reuses cached catalog while still fetching notes fresh.
+	// 4) Reopening UpdateDialog preserves loaded filter and reuses cached catalog while still fetching notes fresh.
 	f.workspace->closeDialog();
 	QTRY_COMPARE(findByName(window->contentItem(), u"updateDialog"_s), nullptr);
+	f.stub.clearUpdateRequests();
 	f.workspace->openDialog(u"update"_s);
 	waitUpdateDialog(updateDialog);
 	if(QTest::currentTestFailed())
 	{
 		return;
 	}
-	QTRY_VERIFY(f.workspace->releasesIncludePrerelease());
-	QTRY_COMPARE(updateDialog->property("selectedTag").toString(), u"v0.2.7-rc.7"_s);
+	QTRY_VERIFY(!f.workspace->releasesIncludePrerelease());
+	QTRY_COMPARE(updateDialog->property("selectedTag").toString(), u"v0.2.6"_s);
 	QTRY_VERIFY(!f.workspace->loadingReleaseDetail());
+	QCOMPARE(countRequests(u"list_releases"_s), 0); // cached catalog reused
+	QCOMPARE(countRequests(u"get_release_notes"_s), 1); // single release notes never cached
 
 	f.workspace->closeDialog();
 	QTRY_COMPARE(findByName(window->contentItem(), u"updateDialog"_s), nullptr);
@@ -8648,6 +8664,9 @@ void TestMainWindow::updateDialogCatalogOnDemandNotesPrereleaseAndPills()
 	f.stub.setUpdateStatus(stableStatus);
 	f.stub.pushUpdateStatus(stableStatus);
 	QTRY_COMPARE(f.workspace->updateStatus().value(u"currentVersion"_s).toString(), u"0.2.7"_s);
+	QTRY_VERIFY(!f.workspace->releases().isEmpty());
+	f.workspace->reloadConfig();
+	QTRY_VERIFY(f.workspace->releases().isEmpty());
 	f.workspace->openDialog(u"update"_s);
 	waitUpdateDialog(updateDialog);
 	if(QTest::currentTestFailed())
@@ -8660,6 +8679,7 @@ void TestMainWindow::updateDialogCatalogOnDemandNotesPrereleaseAndPills()
 	f.workspace->closeDialog();
 	QTRY_COMPARE(findByName(window->contentItem(), u"updateDialog"_s), nullptr);
 	f.stub.setDefaultReleasesIncludePrerelease(true);
+	QTRY_VERIFY(!f.workspace->releases().isEmpty());
 	f.workspace->reloadConfig();
 	QTRY_VERIFY(f.workspace->releases().isEmpty());
 	f.workspace->openDialog(u"update"_s);
@@ -8677,6 +8697,9 @@ void TestMainWindow::updateDialogCatalogOnDemandNotesPrereleaseAndPills()
 	f.stub.setUpdateStatus(devStatus);
 	f.stub.pushUpdateStatus(devStatus);
 	QTRY_COMPARE(f.workspace->updateStatus().value(u"currentVersion"_s).toString(), u"0.2.7-dev"_s);
+	QTRY_VERIFY(!f.workspace->releases().isEmpty());
+	f.workspace->reloadConfig();
+	QTRY_VERIFY(f.workspace->releases().isEmpty());
 	f.workspace->openDialog(u"update"_s);
 	waitUpdateDialog(updateDialog);
 	if(QTest::currentTestFailed())
@@ -8684,6 +8707,48 @@ void TestMainWindow::updateDialogCatalogOnDemandNotesPrereleaseAndPills()
 		return;
 	}
 	QTRY_VERIFY(!f.workspace->releasesIncludePrerelease());
+	// 6) Checking from Settings with catalog response avoids list_releases when subsequently opening UpdateDialog.
+	f.workspace->closeDialog();
+	QTRY_COMPARE(findByName(window->contentItem(), u"updateDialog"_s), nullptr);
+	QTRY_VERIFY(!f.workspace->releases().isEmpty());
+	f.workspace->reloadConfig();
+	QTRY_VERIFY(f.workspace->releases().isEmpty());
+	f.stub.setUpdateStatus(stableStatus);
+	f.stub.pushUpdateStatus(stableStatus);
+	QTRY_COMPARE(f.workspace->updateStatus().value(u"currentVersion"_s).toString(), u"0.2.7"_s);
+	f.stub.setCheckUpdateCatalog(QJsonObject{{u"releases"_s, stableCatalog},
+	                                         {u"page"_s, 1},
+	                                         {u"has_more"_s, false},
+	                                         {u"include_prerelease"_s, false}});
+	f.stub.clearUpdateRequests();
+	f.workspace->checkForUpdates(true);
+	QTRY_VERIFY(!f.workspace->updateChecking());
+	QCOMPARE(countRequests(u"check_update"_s), 1);
+	QCOMPARE(countRequests(u"list_releases"_s), 0);
+	f.workspace->openDialog(u"update"_s);
+	waitUpdateDialog(updateDialog);
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+	QTRY_VERIFY(!f.workspace->loadingReleaseDetail());
+	QCOMPARE(countRequests(u"list_releases"_s), 0);
+	QCOMPARE(countRequests(u"get_release_notes"_s), 1);
+	f.stub.setCheckUpdateCatalog(std::nullopt);
+	// Error check without catalog preserves cached catalog and clears resetSelectionPending once checking finishes.
+	QJsonObject checkErrStatus = stableStatus;
+	checkErrStatus[u"phase"_s] = u"error"_s;
+	checkErrStatus[u"error"_s] = u"Temporary check error"_s;
+	f.stub.setCheckUpdateStatus(checkErrStatus);
+	f.stub.clearUpdateRequests();
+	auto* checkBtnStep6 = findByName(updateDialog, u"updateCheckButton"_s);
+	QVERIFY(checkBtnStep6 != nullptr);
+	clickCenter(checkBtnStep6);
+	QTRY_COMPARE(countRequests(u"check_update"_s), 1);
+	QTRY_VERIFY(!f.workspace->updateChecking());
+	QTRY_VERIFY(!updateDialog->property("resetSelectionPending").toBool());
+	QCOMPARE(countRequests(u"list_releases"_s), 0);
+	f.stub.setCheckUpdateStatus({});
 	QVERIFY2(warningSpy.isEmpty(), "UpdateDialog catalog/on-demand/prerelease/pills test emitted QML warnings");
 }
 

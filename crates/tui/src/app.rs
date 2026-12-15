@@ -224,7 +224,7 @@ pub enum Pending {
         queries: Vec<String>,
         generation: u64,
     },
-    /// `GetUpdateStatus` or `CheckUpdate` response (`{ status }`).
+    /// `GetUpdateStatus` or `CheckUpdate` response (`{ status, catalog? }`).
     UpdateStatus {
         verbose: bool,
     },
@@ -3095,7 +3095,7 @@ impl App {
         Some(base)
     }
 
-    fn effective_draft_model_for_create(&self) -> Option<ModelRef> {
+    pub(crate) fn effective_draft_model_for_create(&self) -> Option<ModelRef> {
         if let Some(mut m) = self.draft.model.clone() {
             if let Some(var) = &self.draft.variant {
                 m.variant = (!var.is_empty()).then(|| var.clone());
@@ -4938,7 +4938,19 @@ impl App {
         }
         let is_error = status.phase == UpdatePhase::Error;
         self.update_status = Some(status);
-        if !is_error {
+        use serde::Deserialize as _;
+        if let Some(raw_catalog) = result.get("catalog")
+            && let Ok(page) = ReleaseListPage::deserialize(raw_catalog)
+        {
+            self.releases_cache = page.releases;
+            self.releases_cache_loaded = true;
+            self.releases_cache_inflight = false;
+            self.releases_cache_failed = false;
+            self.releases_cache_include_prerelease = Some(page.include_prerelease);
+            self.releases_cache_gen = self.releases_cache_gen.wrapping_add(1);
+            self.update_autocomplete();
+            self.ensure_releases_cached();
+        } else if !is_error {
             self.ensure_releases_cached();
         }
     }
@@ -6069,6 +6081,7 @@ impl App {
             self.draft.agent = Some(agent.to_string());
             if let Some(m) = agent_model {
                 self.draft.model = Some(m);
+                self.draft.variant = None;
             }
             if toast {
                 self.toasts.info(format!("Agent: {agent}"));

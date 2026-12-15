@@ -639,9 +639,9 @@ async fn ref_update_tool(
                 .check_update(hub, &cwd, force.unwrap_or(true), include_prerelease, true)
                 .await
             {
-                Ok(status) => {
-                    let text = format_update_status(&status);
-                    if status.phase == UpdatePhase::Error {
+                Ok(outcome) => {
+                    let text = format_update_status(&outcome.status);
+                    if outcome.status.phase == UpdatePhase::Error {
                         ToolOutput::err(text)
                     } else {
                         ToolOutput::ok(text)

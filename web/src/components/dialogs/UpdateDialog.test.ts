@@ -6,6 +6,7 @@ import { createAppI18n } from '../../i18n/index.ts'
 import type { RefApi } from '../../net/api.ts'
 import type { ReleaseListPage, ReleaseSummary, UpdateStatusInfo } from '../../proto/generated'
 import { useConnectionStore } from '../../stores/connection.ts'
+import { useDialogsStore } from '../../stores/dialogs.ts'
 import { isPrereleaseVersion, useUpdateStore } from '../../stores/update.ts'
 import RichContent from '../RichContent.vue'
 import UpdateDialog from './UpdateDialog.vue'
@@ -75,6 +76,7 @@ describe('UpdateDialog', () => {
     } = {},
   ) {
     const connection = useConnectionStore()
+    useDialogsStore().open({ kind: 'update' })
     if (options.serverVersion !== undefined) {
       connection.hello = { server_version: options.serverVersion, protocol: 1, cwd: '/work' }
     }
@@ -175,7 +177,7 @@ describe('UpdateDialog', () => {
     }
 
     const getUpdateStatus = vi.fn().mockResolvedValue(status)
-    const checkUpdate = vi.fn().mockResolvedValue(status)
+    const checkUpdate = vi.fn().mockResolvedValue({ status })
     const applyUpdate = vi.fn().mockResolvedValue({ ...status, phase: 'downloading' as const })
     const ackUpdated = vi.fn().mockResolvedValue({ ...status, just_updated_from: null })
     const defaultPrerelease =
@@ -577,6 +579,84 @@ describe('UpdateDialog', () => {
     expect(wrapper.find('.catalog-inline-error').exists()).toBe(false)
     expect(getReleaseNotes).toHaveBeenLastCalledWith('v0.2.6')
     expect(wrapper.getComponent(RichContent).props('keyPrefix')).toBe('release:v0.2.6')
+    wrapper.unmount()
+  })
+
+  it('consumes catalog from checkUpdate without calling listReleases, and avoids listReleases when opened after Settings check', async () => {
+    const connection = useConnectionStore()
+    const update = useUpdateStore()
+    const initialCatalog: ReleaseListPage = {
+      releases: [
+        makeRelease({ tag: 'v0.2.8', name: '', body: '', is_current: false }),
+        makeRelease({ tag: 'v0.2.7', name: '', body: '', is_current: true }),
+      ],
+      page: 1,
+      next_page: null,
+      has_more: false,
+      include_prerelease: false,
+    }
+    const refreshedCatalog: ReleaseListPage = {
+      releases: [
+        makeRelease({ tag: 'v0.2.9', name: '', body: '', is_current: false }),
+        ...initialCatalog.releases,
+      ],
+      page: 1,
+      next_page: null,
+      has_more: false,
+      include_prerelease: false,
+    }
+    const checkUpdate = vi
+      .fn()
+      .mockResolvedValueOnce({
+        status: makeStatus({ current_version: '0.2.7', latest_tag: 'v0.2.8' }),
+        catalog: initialCatalog,
+      })
+      .mockResolvedValueOnce({
+        status: makeStatus({ current_version: '0.2.7', latest_tag: 'v0.2.9' }),
+        catalog: refreshedCatalog,
+      })
+      .mockResolvedValueOnce({
+        status: makeStatus({ current_version: '0.2.7', phase: 'error', error: 'Rate limit' }),
+      })
+    const listReleases = vi.fn()
+    const getReleaseNotes = vi
+      .fn()
+      .mockResolvedValue(makeRelease({ tag: 'v0.2.7', is_current: true, body: 'Notes v0.2.7' }))
+    vi.spyOn(connection, 'getApi').mockReturnValue({
+      getUpdateStatus: vi.fn().mockResolvedValue(makeStatus({ current_version: '0.2.7' })),
+      checkUpdate,
+      listReleases,
+      getReleaseNotes,
+    } as unknown as RefApi)
+
+    // Settings check returns catalog; opening UpdateDialog afterward uses cached catalog with 0 listReleases calls.
+    await update.checkForUpdates(true)
+    expect(listReleases).not.toHaveBeenCalled()
+
+    useDialogsStore().open({ kind: 'update' })
+    const wrapper = mount(UpdateDialog, {
+      attachTo: document.body,
+      global: { plugins: [pinia, createAppI18n(['en'])] },
+    })
+    await flushPromises()
+    expect(listReleases).not.toHaveBeenCalled()
+    expect(getReleaseNotes).toHaveBeenCalledWith('v0.2.7')
+    expect(wrapper.findAll('.release-item')).toHaveLength(2)
+
+    // Clicking Check inside UpdateDialog consumes refreshed catalog without calling listReleases.
+    await wrapper.get('.check-btn').trigger('click')
+    await flushPromises()
+    expect(checkUpdate).toHaveBeenCalledTimes(2)
+    expect(listReleases).not.toHaveBeenCalled()
+    expect(wrapper.findAll('.release-item')).toHaveLength(3)
+    expect(getReleaseNotes).toHaveBeenCalledTimes(2)
+
+    // Clicking Check inside UpdateDialog when backend returns error omits catalog and does not fall back to listReleases.
+    await wrapper.get('.check-btn').trigger('click')
+    await flushPromises()
+    expect(checkUpdate).toHaveBeenCalledTimes(3)
+    expect(listReleases).not.toHaveBeenCalled()
+    expect(wrapper.get('.alert.error').text()).toContain('Rate limit')
     wrapper.unmount()
   })
 })

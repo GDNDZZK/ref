@@ -6,7 +6,8 @@ mod common;
 use common::*;
 use ref_config::{AgentConfig, Config, McpConfig, ModelConfig, ProviderConfig};
 use ref_proto::{
-    ConfigFilesInfo, ERR_DIR_NOT_FOUND, ERR_NOT_FOUND, ModelRef, Request, ServerFrame,
+    ConfigFilesInfo, ERR_DIR_NOT_FOUND, ERR_NOT_FOUND, ModelRef, Request, ServerConfigInfo,
+    ServerFrame,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -1781,4 +1782,80 @@ async fn reload_all_preserves_new_session_mcp_and_aborts_hung_connecting_mcp() {
         !ref_sys::pid_alive(keep_pid)
     })
     .await;
+}
+
+#[tokio::test]
+async fn get_config_merges_agent_variant_without_overwriting_explicit_hash_variant() {
+    let dir = temp_dir("cfg-agent-variant");
+    let cfg_dir = dir.join("config");
+    let work = dir.join("work");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(
+        cfg_dir.join("ref.json"),
+        serde_json::to_string_pretty(&json!({
+            "provider": {
+                "p": {
+                    "api": "chat",
+                    "options": { "baseURL": "http://127.0.0.1:1" },
+                    "models": {
+                        "m": {
+                            "name": "M",
+                            "variants": { "low": {}, "high": {} }
+                        }
+                    }
+                }
+            },
+            "agent": {
+                "foo": { "model": "p/m", "variant": "high" },
+                "bar": { "model": "p/m#low", "variant": "high" }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let cfg_dir_loader = cfg_dir.clone();
+    let mut opts = hub_options(Config::default(), &dir);
+    opts.config_loader = Arc::new(move |cwd| {
+        ref_config::load_in(
+            None,
+            std::slice::from_ref(&cfg_dir_loader),
+            None,
+            cwd,
+            &|_| None,
+        )
+    });
+    let hub = ref_server::Hub::new(opts);
+    let conn = hello_conn(&hub);
+    conn.lock().cwd = work.to_string_lossy().into_owned();
+
+    let cfg_res = call(&hub, &conn, Request::GetConfig { cwd: None }).await;
+    let info: ServerConfigInfo = serde_json::from_value(cfg_res["config"].clone()).unwrap();
+    let foo = info
+        .agents
+        .iter()
+        .find(|a| a.name == "foo")
+        .expect("foo agent");
+    assert_eq!(
+        foo.model,
+        Some(ModelRef {
+            provider: "p".into(),
+            model: "m".into(),
+            variant: Some("high".into()),
+        })
+    );
+    let bar = info
+        .agents
+        .iter()
+        .find(|a| a.name == "bar")
+        .expect("bar agent");
+    assert_eq!(
+        bar.model,
+        Some(ModelRef {
+            provider: "p".into(),
+            model: "m".into(),
+            variant: Some("low".into()),
+        })
+    );
 }

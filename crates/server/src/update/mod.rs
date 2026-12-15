@@ -41,6 +41,14 @@ struct UpdateState {
     error: Option<String>,
     just_updated_from: Option<String>,
 }
+
+/// Combined outcome of [`UpdateManager::check_update`], pairing the status snapshot with an
+/// optional lightweight release catalog built from the fetched/cached `index.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckUpdateOutcome {
+    pub status: UpdateStatusInfo,
+    pub catalog: Option<ReleaseListPage>,
+}
 /// Coordinates update checks, release catalog queries, and single-flight binary updates.
 pub struct UpdateManager {
     state: Mutex<UpdateState>,
@@ -311,7 +319,9 @@ impl UpdateManager {
         )
         .await;
         match res {
-            Ok((release, checked_at)) => {
+            Ok(checked) => {
+                let release = checked.latest;
+                let checked_at = checked.checked_at;
                 let status = {
                     let mut st = lock(&self.state);
                     st.latest_release = release.clone();
@@ -421,7 +431,7 @@ impl UpdateManager {
         force: bool,
         include_prerelease: Option<bool>,
         is_local: bool,
-    ) -> Result<UpdateStatusInfo, ApiError> {
+    ) -> Result<CheckUpdateOutcome, ApiError> {
         let cfg = crate::ops::load_config(hub, cwd).await?;
         let include_pre = resolve_include_prerelease(include_prerelease, cfg.update.prerelease);
 
@@ -436,7 +446,10 @@ impl UpdateManager {
             }
         };
         if busy {
-            return Ok(self.status_for(is_local));
+            return Ok(CheckUpdateOutcome {
+                status: self.status_for(is_local),
+                catalog: None,
+            });
         }
         struct CheckingGuard<'a> {
             state: &'a Mutex<UpdateState>,
@@ -474,11 +487,11 @@ impl UpdateManager {
         .await;
 
         match res {
-            Ok((release, checked_at)) => {
+            Ok(checked) => {
                 let (local_status, conn_status) = {
                     let mut st = lock(&self.state);
-                    st.latest_release = release;
-                    st.checked_at = Some(checked_at);
+                    st.latest_release = checked.latest;
+                    st.checked_at = Some(checked.checked_at);
                     if st.phase == UpdatePhase::Checking {
                         st.phase = UpdatePhase::Idle;
                         st.error = None;
@@ -491,7 +504,13 @@ impl UpdateManager {
                     )
                 };
                 hub.broadcast_update_status(&local_status);
-                Ok(conn_status)
+                let catalog = checked.index.as_ref().map(|idx| {
+                    github::build_release_catalog(idx, include_pre, ref_proto::APP_VERSION)
+                });
+                Ok(CheckUpdateOutcome {
+                    status: conn_status,
+                    catalog,
+                })
             }
             Err(e) => {
                 let msg = format!("{e:#}");
@@ -508,7 +527,10 @@ impl UpdateManager {
                     )
                 };
                 hub.broadcast_update_status(&local_status);
-                Ok(conn_status)
+                Ok(CheckUpdateOutcome {
+                    status: conn_status,
+                    catalog: None,
+                })
             }
         }
     }
@@ -531,6 +553,7 @@ impl UpdateManager {
             return github::list_release_catalog(
                 &base,
                 &cfg.proxy,
+                self.state_dir.as_deref(),
                 include_pre,
                 ref_proto::APP_VERSION,
                 Some(&self.meta_cache),
@@ -607,7 +630,7 @@ impl UpdateManager {
             current
         } else {
             let include_pre = resolve_include_prerelease(include_prerelease, cfg.update.prerelease);
-            let (latest, _) = github::check_latest_release(
+            let checked = github::check_latest_release(
                 &base,
                 &cfg.proxy,
                 self.state_dir.as_deref(),
@@ -618,7 +641,9 @@ impl UpdateManager {
             )
             .await
             .map_err(|e| format!("{e:#}"))?;
-            latest.ok_or_else(|| ApiError::from("No release found on GitHub."))?
+            checked
+                .latest
+                .ok_or_else(|| ApiError::from("No release found on GitHub."))?
         };
 
         Ok(github::to_summary(
@@ -686,7 +711,7 @@ impl UpdateManager {
                 Some(r) => r,
                 None => {
                     self.meta_cache.invalidate();
-                    let (rel, checked_at) = github::check_latest_release(
+                    let checked = github::check_latest_release(
                         &base,
                         &cfg.proxy,
                         self.state_dir.as_deref(),
@@ -698,9 +723,11 @@ impl UpdateManager {
                     .await
                     .map_err(|e| format!("{e:#}"))?;
                     let mut st = lock(&self.state);
-                    st.latest_release = rel.clone();
-                    st.checked_at = Some(checked_at);
-                    rel.ok_or_else(|| ApiError::from("No release found on GitHub."))?
+                    st.latest_release = checked.latest.clone();
+                    st.checked_at = Some(checked.checked_at);
+                    checked
+                        .latest
+                        .ok_or_else(|| ApiError::from("No release found on GitHub."))?
                 }
             }
         };
@@ -1243,6 +1270,202 @@ mod tests {
         rx.changed().await.unwrap();
         assert_eq!(rx.borrow().phase, UpdatePhase::Verifying);
 
+        drop(hub);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn check_update_returns_catalog_on_success_and_omits_on_error_and_busy() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_util::sync::CancellationToken;
+
+        let index_hits = Arc::new(AtomicUsize::new(0));
+        let fail_index = Arc::new(AtomicBool::new(false));
+        let index_hits_c = index_hits.clone();
+        let fail_index_c = fail_index.clone();
+
+        let index_json = serde_json::to_string(&github::ReleaseIndex {
+            schema_version: 1,
+            generated_at: "2026-04-01T00:05:00Z".into(),
+            latest_stable: Some("v99.2.6".into()),
+            latest_all: Some("v99.2.7-rc.8".into()),
+            releases: vec![
+                github::ReleaseIndexEntry {
+                    tag: "v99.2.7-rc.8".into(),
+                    prerelease: true,
+                    published_at: Some("2026-04-01T00:00:00Z".into()),
+                    path: "releases/99/2/7/rc.8.json".into(),
+                },
+                github::ReleaseIndexEntry {
+                    tag: "v99.2.6".into(),
+                    prerelease: false,
+                    published_at: Some("2026-03-01T00:00:00Z".into()),
+                    path: "releases/99/2/6/release.json".into(),
+                },
+            ],
+        })
+        .unwrap();
+        let rc_json = serde_json::to_string(&github::GithubRelease {
+            tag: "v99.2.7-rc.8".into(),
+            name: Some("v99.2.7-rc.8".into()),
+            body: Some("RC notes".into()),
+            published_at: Some("2026-04-01T00:00:00Z".into()),
+            html_url: "https://github.com/GDNDZZK/ref/releases/tag/v99.2.7-rc.8".into(),
+            prerelease: true,
+            assets: Vec::new(),
+        })
+        .unwrap();
+        let stable_json = serde_json::to_string(&github::GithubRelease {
+            tag: "v99.2.6".into(),
+            name: Some("v99.2.6".into()),
+            body: Some("Stable notes".into()),
+            published_at: Some("2026-03-01T00:00:00Z".into()),
+            html_url: "https://github.com/GDNDZZK/ref/releases/tag/v99.2.6".into(),
+            prerelease: false,
+            assets: Vec::new(),
+        })
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let server_stop = stop.clone();
+        let index_body = Arc::new(index_json);
+        let rc_body = Arc::new(rc_json);
+        let stable_body = Arc::new(stable_json);
+        let server = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    r = listener.accept() => r,
+                    _ = server_stop.cancelled() => break,
+                };
+                let Ok((mut stream, _)) = accepted else {
+                    break;
+                };
+                let index_hits_c = index_hits_c.clone();
+                let fail_index_c = fail_index_c.clone();
+                let index_body = index_body.clone();
+                let rc_body = rc_body.clone();
+                let stable_body = stable_body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, reason, body) = match path {
+                        "/index.json" => {
+                            index_hits_c.fetch_add(1, Ordering::SeqCst);
+                            if fail_index_c.load(Ordering::SeqCst) {
+                                (500, "Internal Server Error", "boom")
+                            } else {
+                                (200, "OK", index_body.as_str())
+                            }
+                        }
+                        "/releases/99/2/7/rc.8.json" => (200, "OK", rc_body.as_str()),
+                        "/releases/99/2/6/release.json" => (200, "OK", stable_body.as_str()),
+                        _ => (404, "Not Found", r#"{"message":"Not Found"}"#),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "ref-update-check-outcome-{}",
+            crate::util::random_hex(8)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().to_string();
+        let cfg = Config {
+            proxy: ref_config::ProxyConfig::Direct,
+            update: ref_config::UpdateConfig {
+                prerelease: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut opts = crate::HubOptions::new(dir.join("data"));
+        opts.home = None;
+        opts.state_dir = Some(dir.join("state"));
+        opts.config_loader = Arc::new(move |_| cfg.clone());
+        let hub = Hub::new(opts);
+        hub.update.set_api_base(format!("http://{addr}"));
+
+        // 1. Pre-release check returns matching catalog in one index fetch.
+        let outcome_pre = hub
+            .update
+            .check_update(&hub, &cwd, true, Some(true), true)
+            .await
+            .unwrap();
+        assert_eq!(outcome_pre.status.phase, UpdatePhase::Idle);
+        assert_eq!(
+            outcome_pre.status.latest_tag.as_deref(),
+            Some("v99.2.7-rc.8")
+        );
+        let cat_pre = outcome_pre.catalog.expect("catalog should be present");
+        assert!(cat_pre.include_prerelease);
+        let tags_pre: Vec<&str> = cat_pre.releases.iter().map(|r| r.tag.as_str()).collect();
+        assert_eq!(tags_pre, vec!["v99.2.7-rc.8", "v99.2.6"]);
+        assert_eq!(index_hits.load(Ordering::SeqCst), 1);
+
+        // 2. Stable check filters catalog accordingly.
+        let outcome_stable = hub
+            .update
+            .check_update(&hub, &cwd, true, Some(false), true)
+            .await
+            .unwrap();
+        assert_eq!(outcome_stable.status.latest_tag.as_deref(), Some("v99.2.6"));
+        let cat_stable = outcome_stable.catalog.expect("stable catalog");
+        assert!(!cat_stable.include_prerelease);
+        let tags_stable: Vec<&str> = cat_stable.releases.iter().map(|r| r.tag.as_str()).collect();
+        assert_eq!(tags_stable, vec!["v99.2.6"]);
+
+        // 3. Busy phase returns current status with catalog = None and zero HTTP calls.
+        let hits_before_busy = index_hits.load(Ordering::SeqCst);
+        {
+            lock(&hub.update.state).phase = UpdatePhase::Downloading;
+        }
+        let outcome_busy = hub
+            .update
+            .check_update(&hub, &cwd, true, Some(false), true)
+            .await
+            .unwrap();
+        assert_eq!(outcome_busy.status.phase, UpdatePhase::Downloading);
+        assert!(outcome_busy.catalog.is_none());
+        assert_eq!(index_hits.load(Ordering::SeqCst), hits_before_busy);
+        {
+            lock(&hub.update.state).phase = UpdatePhase::Idle;
+        }
+
+        // 4. Error path returns Error phase and omits catalog.
+        fail_index.store(true, Ordering::SeqCst);
+        let outcome_err = hub
+            .update
+            .check_update(&hub, &cwd, true, Some(false), true)
+            .await
+            .unwrap();
+        assert_eq!(outcome_err.status.phase, UpdatePhase::Error);
+        assert!(outcome_err.catalog.is_none());
+
+        stop.cancel();
+        let _ = server.await;
         drop(hub);
         let _ = std::fs::remove_dir_all(&dir);
     }

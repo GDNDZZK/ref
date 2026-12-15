@@ -229,6 +229,15 @@ ReleaseSummary readReleaseSummary(const Fields& fields)
 	        .hasMatchingAsset = fields.booleanOr("has_matching_asset"_L1, false)};
 }
 
+ReleaseListPage readReleaseListPage(const Fields& fields)
+{
+	return ReleaseListPage{.releases = fields.listOrEmpty<ReleaseSummary>("releases"_L1, readReleaseSummary),
+	                       .page = readOptionalU32(fields, "page"_L1).value_or(1),
+	                       .nextPage = readOptionalU32(fields, "next_page"_L1),
+	                       .hasMore = fields.booleanOr("has_more"_L1, false),
+	                       .includePrerelease = fields.booleanOr("include_prerelease"_L1, false)};
+}
+
 ServerFrame readServerFrame(const Fields& fields)
 {
 	const QString kind = fields.string("kind"_L1);
@@ -543,16 +552,22 @@ Parsed<UpdateStatusInfo> parseUpdateStatusResult(const QJsonObject& result)
 	return json::guarded([&] { return json::readUpdateStatusInfo(json::resultFields(result).child("status"_L1)); });
 }
 
-Parsed<ReleaseListPage> parseReleaseListResult(const QJsonObject& result)
+Parsed<CheckUpdateResult> parseCheckUpdateResult(const QJsonObject& result)
 {
 	return json::guarded([&] {
 		const json::Fields fields = json::resultFields(result);
-		return ReleaseListPage{.releases = fields.listOrEmpty<ReleaseSummary>("releases"_L1, json::readReleaseSummary),
-		                       .page = json::readOptionalU32(fields, "page"_L1).value_or(1),
-		                       .nextPage = json::readOptionalU32(fields, "next_page"_L1),
-		                       .hasMore = fields.booleanOr("has_more"_L1, false),
-		                       .includePrerelease = fields.booleanOr("include_prerelease"_L1, false)};
+		CheckUpdateResult out{.status = json::readUpdateStatusInfo(fields.child("status"_L1))};
+		if(const std::optional<json::Fields> catalog = fields.optionalChild("catalog"_L1))
+		{
+			out.catalog = json::readReleaseListPage(*catalog);
+		}
+		return out;
 	});
+}
+
+Parsed<ReleaseListPage> parseReleaseListResult(const QJsonObject& result)
+{
+	return json::guarded([&] { return json::readReleaseListPage(json::resultFields(result)); });
 }
 
 Parsed<ReleaseSummary> parseReleaseSummaryResult(const QJsonValue& result)

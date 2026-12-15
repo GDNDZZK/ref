@@ -247,8 +247,9 @@ async function runResetReleases(task: () => Promise<void>): Promise<void> {
 }
 
 async function onCheck(): Promise<void> {
-  await update.checkForUpdates(true, update.includePrerelease)
-  await runResetReleases(() => update.loadReleases({ force: true }))
+  await runResetReleases(async () => {
+    await update.checkForUpdates(true, update.includePrerelease)
+  })
 }
 
 function onApply(): void {

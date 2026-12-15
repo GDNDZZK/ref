@@ -363,6 +363,7 @@ function reloadConfig(): void {
   }
   report(
     connection.reloadConfig(workspace.effectiveCwd).then(() => {
+      update.clearReleasesCatalog()
       notices.push('info', t('command.reload.done'))
     }),
   )

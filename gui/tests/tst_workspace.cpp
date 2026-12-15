@@ -164,6 +164,23 @@ public:
 
 	void setUpdateStatus(const QJsonObject& status) { m_updateStatus = status; }
 	void setCheckUpdateStatus(const QJsonObject& status) { m_checkUpdateStatus = status; }
+	void setCheckUpdateCatalog(const std::optional<QJsonObject>& catalog) { m_checkUpdateCatalog = catalog; }
+	void holdCheckUpdate(bool hold) { m_holdCheckUpdate = hold; }
+	QList<QJsonObject> heldCheckUpdates() const { return m_heldCheckUpdates; }
+	void clearHeldCheckUpdates() { m_heldCheckUpdates.clear(); }
+	void respondCheckUpdate(const QJsonObject& request)
+	{
+		if(!m_checkUpdateStatus.isEmpty())
+		{
+			m_updateStatus = m_checkUpdateStatus;
+		}
+		QJsonObject payload{{u"status"_s, currentUpdateStatus()}};
+		if(m_checkUpdateCatalog.has_value())
+		{
+			payload.insert(u"catalog"_s, *m_checkUpdateCatalog);
+		}
+		m_fake.respond(request, payload);
+	}
 	void setReleasesPage(int page, const QJsonObject& payload) { m_releasesPages.insert(page, payload); }
 	void setDefaultReleasesIncludePrerelease(bool enabled) { m_defaultReleasesIncludePrerelease = enabled; }
 	void setReleasesCatalog(const QJsonArray& releases) { m_releasesCatalog = releases; m_hasReleasesCatalog = true; }
@@ -781,11 +798,12 @@ public:
 		}
 		else if(op == u"check_update"_s)
 		{
-			if(!m_checkUpdateStatus.isEmpty())
+			if(m_holdCheckUpdate)
 			{
-				m_updateStatus = m_checkUpdateStatus;
+				m_heldCheckUpdates.append(request);
+				return;
 			}
-			m_fake.respond(request, {{u"status"_s, currentUpdateStatus()}});
+			respondCheckUpdate(request);
 		}
 		else if(op == u"list_releases"_s)
 		{
@@ -932,6 +950,9 @@ public:
 	QString m_resolveCode;
 	QJsonObject m_updateStatus;
 	QJsonObject m_checkUpdateStatus;
+	std::optional<QJsonObject> m_checkUpdateCatalog;
+	bool m_holdCheckUpdate = false;
+	QList<QJsonObject> m_heldCheckUpdates;
 	QMap<int, QJsonObject> m_releasesPages;
 	QJsonArray m_releasesCatalog;
 	bool m_hasReleasesCatalog = false;
@@ -1123,6 +1144,8 @@ private slots:
 	void resolveSessionsDegradesSilentlyOnUnsupportedServer();
 	void updateStatusReleasesPaginationAndParseRichContent();
 	void prepareUpdateDialogPrereleaseDefaultAndCheckUpdateRespectsSwitch();
+	void checkUpdateCatalogCachingAndLegacyFallback();
+	void checkUpdateDiscardsStaleCatalogWhenGenerationChanges();
 	void postUpdateReleaseNotesAutoOpensOnceAcrossMultipleWindows();
 	void updateApplyingSavesViewSnapshotSilentlyAndRestoresOnNextStartup();
 };
@@ -3323,6 +3346,11 @@ void TestWorkspace::prepareUpdateDialogPrereleaseDefaultAndCheckUpdateRespectsSw
 	QTRY_VERIFY(f.workspace->releasesIncludePrerelease());
 	QCOMPARE(f.stub.requests(u"list_releases"_s).size(), listCountBefore + 1);
 	f.stub.setDefaultReleasesIncludePrerelease(false);
+	const qsizetype reloadCountBefore = f.stub.requests(u"reload_config"_s).size();
+	f.workspace->reloadConfig();
+	QTRY_COMPARE(f.stub.requests(u"reload_config"_s).size(), reloadCountBefore + 1);
+	QTRY_VERIFY(!f.workspace->releasesIncludePrerelease());
+	QVERIFY(f.workspace->releases().isEmpty());
 	f.stub.pushUpdateStatus(makeStatus(u"0.2.7-dev"_s));
 	QTRY_COMPARE(f.workspace->updateStatus().value(u"currentVersion"_s).toString(), u"0.2.7-dev"_s);
 	f.workspace->prepareUpdateDialog();
@@ -3470,6 +3498,187 @@ void TestWorkspace::updateApplyingSavesViewSnapshotSilentlyAndRestoresOnNextStar
 	QVERIFY(!w3.isSplitView());
 	QVERIFY(!w3.isFloatingMode());
 	QVERIFY(dir.entryList({u"gui-update-view-*.json"_s}, QDir::Files).isEmpty());
+}
+
+void TestWorkspace::checkUpdateCatalogCachingAndLegacyFallback()
+{
+	const QJsonObject stableStatus{{u"current_version"_s, u"0.24.0"_s},
+	                               {u"is_release_build"_s, true},
+	                               {u"has_update"_s, true},
+	                               {u"latest_version"_s, u"0.25.0-rc.1"_s},
+	                               {u"latest_tag"_s, u"v0.25.0-rc.1"_s},
+	                               {u"can_apply_update"_s, true},
+	                               {u"phase"_s, u"idle"_s},
+	                               {u"downloaded_bytes"_s, 0}};
+	const QJsonObject relPre{{u"tag"_s, u"v0.25.0-rc.1"_s},
+	                         {u"name"_s, u"v0.25.0-rc.1"_s},
+	                         {u"published_at"_s, u"2026-12-01T10:00:00Z"_s},
+	                         {u"html_url"_s, u"https://github.com/GDNDZZK/ref/releases/tag/v0.25.0-rc.1"_s},
+	                         {u"prerelease"_s, true},
+	                         {u"is_current"_s, false},
+	                         {u"has_matching_asset"_s, true}};
+	const QJsonObject rel24{{u"tag"_s, u"v0.24.0"_s},
+	                        {u"name"_s, u"v0.24.0"_s},
+	                        {u"published_at"_s, u"2026-11-20T10:00:00Z"_s},
+	                        {u"html_url"_s, u"https://github.com/GDNDZZK/ref/releases/tag/v0.24.0"_s},
+	                        {u"prerelease"_s, false},
+	                        {u"is_current"_s, true},
+	                        {u"has_matching_asset"_s, true}};
+	const QJsonObject preCatalog{{u"releases"_s, QJsonArray{relPre, rel24}},
+	                             {u"page"_s, 1},
+	                             {u"has_more"_s, false},
+	                             {u"include_prerelease"_s, true}};
+	const QJsonObject stableCatalog{{u"releases"_s, QJsonArray{rel24}},
+	                                {u"page"_s, 1},
+	                                {u"has_more"_s, false},
+	                                {u"include_prerelease"_s, false}};
+
+	Fixture f(refgui::proto::ProtocolVersion, false, {}, [&](StubServer& stub) {
+		stub.setUpdateStatus(stableStatus);
+		stub.setCheckUpdateCatalog(preCatalog);
+		stub.setReleasesCatalog({relPre, rel24});
+	});
+	QTRY_COMPARE(f.workspace->updateStatus().value(u"currentVersion"_s).toString(), u"0.24.0"_s);
+
+	// 1) Settings checkUpdate with catalog populates cache, syncs server includePrerelease, and avoids list_releases on prepareUpdateDialog/loadReleases.
+	QSignalSpy releasesSpy(f.workspace.get(), &Workspace::releasesChanged);
+	f.workspace->checkForUpdates(true);
+	QTRY_VERIFY(!f.workspace->updateChecking());
+	QCOMPARE(f.workspace->releases().size(), 2);
+	QCOMPARE(f.workspace->releases().at(0).toMap().value(u"tag"_s).toString(), u"v0.25.0-rc.1"_s);
+	QVERIFY(f.workspace->releasesIncludePrerelease());
+	QCOMPARE(releasesSpy.count(), 1);
+	QCOMPARE(f.stub.requests(u"list_releases"_s).size(), 0);
+
+	f.workspace->prepareUpdateDialog();
+	QVERIFY(f.workspace->releasesIncludePrerelease()); // preserved because catalog is already loaded
+	f.workspace->loadReleases(false);
+	QCOMPARE(f.stub.requests(u"list_releases"_s).size(), 0);
+
+	// 2) Checking inside open UpdateDialog consumes catalog directly without issuing list_releases.
+	f.workspace->openDialog(u"update"_s);
+	f.stub.setCheckUpdateCatalog(stableCatalog);
+	f.workspace->checkForUpdatesWithPrerelease(true, false);
+	QTRY_VERIFY(!f.workspace->updateChecking());
+	QCOMPARE(f.workspace->releases().size(), 1);
+	QVERIFY(!f.workspace->releasesIncludePrerelease());
+	QCOMPARE(f.stub.requests(u"list_releases"_s).size(), 0);
+
+	// 3) Error status without catalog does NOT trigger fallback list_releases even while UpdateDialog is open.
+	f.stub.setCheckUpdateCatalog(std::nullopt);
+	QJsonObject errStatus = stableStatus;
+	errStatus[u"phase"_s] = u"error"_s;
+	errStatus[u"error"_s] = u"Rate limited"_s;
+	f.stub.setCheckUpdateStatus(errStatus);
+	f.workspace->checkForUpdatesWithPrerelease(true, false);
+	QTRY_VERIFY(!f.workspace->updateChecking());
+	QCOMPARE(f.workspace->updateStatus().value(u"error"_s).toString(), u"Rate limited"_s);
+	QCOMPARE(f.stub.requests(u"list_releases"_s).size(), 0);
+	// Existing catalog cache is preserved on error; reopening UpdateDialog does not issue list_releases.
+	f.workspace->closeDialog();
+	f.workspace->prepareUpdateDialog();
+	f.workspace->loadReleases(false);
+	QCOMPARE(f.stub.requests(u"list_releases"_s).size(), 0);
+	f.workspace->openDialog(u"update"_s);
+
+	// 4) Legacy server (no catalog, !isError) falls back to list_releases when UpdateDialog is open.
+	f.stub.setCheckUpdateStatus(stableStatus);
+	f.workspace->checkForUpdatesWithPrerelease(true, false);
+	QTRY_VERIFY(!f.workspace->updateChecking());
+	QTRY_COMPARE(f.stub.requests(u"list_releases"_s).size(), 1);
+}
+
+void TestWorkspace::checkUpdateDiscardsStaleCatalogWhenGenerationChanges()
+{
+	const QJsonObject initialStatus{{u"current_version"_s, u"0.24.0"_s},
+	                                {u"is_release_build"_s, true},
+	                                {u"has_update"_s, false},
+	                                {u"can_apply_update"_s, true},
+	                                {u"phase"_s, u"idle"_s},
+	                                {u"downloaded_bytes"_s, 0}};
+	const QJsonObject availableStatus{{u"current_version"_s, u"0.24.0"_s},
+	                                  {u"is_release_build"_s, true},
+	                                  {u"has_update"_s, true},
+	                                  {u"latest_version"_s, u"0.25.0-rc.1"_s},
+	                                  {u"latest_tag"_s, u"v0.25.0-rc.1"_s},
+	                                  {u"can_apply_update"_s, true},
+	                                  {u"phase"_s, u"idle"_s},
+	                                  {u"downloaded_bytes"_s, 0}};
+	const QJsonObject relPre{{u"tag"_s, u"v0.25.0-rc.1"_s},
+	                         {u"name"_s, u"v0.25.0-rc.1"_s},
+	                         {u"published_at"_s, u"2026-12-01T10:00:00Z"_s},
+	                         {u"html_url"_s, u"https://github.com/GDNDZZK/ref/releases/tag/v0.25.0-rc.1"_s},
+	                         {u"prerelease"_s, true},
+	                         {u"is_current"_s, false},
+	                         {u"has_matching_asset"_s, true}};
+	const QJsonObject rel24{{u"tag"_s, u"v0.24.0"_s},
+	                        {u"name"_s, u"v0.24.0"_s},
+	                        {u"published_at"_s, u"2026-11-20T10:00:00Z"_s},
+	                        {u"html_url"_s, u"https://github.com/GDNDZZK/ref/releases/tag/v0.24.0"_s},
+	                        {u"prerelease"_s, false},
+	                        {u"is_current"_s, true},
+	                        {u"has_matching_asset"_s, true}};
+	const QJsonObject preCatalog{{u"releases"_s, QJsonArray{relPre, rel24}},
+	                             {u"page"_s, 1},
+	                             {u"has_more"_s, false},
+	                             {u"include_prerelease"_s, true}};
+
+	Fixture f(refgui::proto::ProtocolVersion, false, {}, [&](StubServer& stub) {
+		stub.setUpdateStatus(initialStatus);
+		stub.setCheckUpdateStatus(availableStatus);
+		stub.setCheckUpdateCatalog(preCatalog);
+		stub.setReleasesCatalog({relPre, rel24});
+	});
+	QTRY_COMPARE(f.workspace->updateStatus().value(u"currentVersion"_s).toString(), u"0.24.0"_s);
+
+	// 1) Switching prerelease toggle while checkUpdate is in flight discards late catalog while still applying status.
+	f.stub.holdCheckUpdate(true);
+	f.workspace->setReleasesIncludePrerelease(true);
+	QTRY_VERIFY(f.workspace->releasesIncludePrerelease());
+	QTRY_COMPARE(f.workspace->releases().size(), 2);
+	f.workspace->checkForUpdatesWithPrerelease(true, true);
+	QTRY_COMPARE(f.stub.heldCheckUpdates().size(), 1);
+	const QJsonObject heldFirst = f.stub.heldCheckUpdates().first();
+	f.stub.clearHeldCheckUpdates();
+
+	f.workspace->setReleasesIncludePrerelease(false);
+	QTRY_VERIFY(!f.workspace->releasesIncludePrerelease());
+	QTRY_COMPARE(f.workspace->releases().size(), 1);
+	QCOMPARE(f.workspace->releases().at(0).toMap().value(u"tag"_s).toString(), u"v0.24.0"_s);
+
+	f.stub.holdCheckUpdate(false);
+	f.stub.respondCheckUpdate(heldFirst);
+	QTRY_VERIFY(!f.workspace->updateChecking());
+	QVERIFY(!f.workspace->releasesIncludePrerelease());
+	QCOMPARE(f.workspace->releases().size(), 1);
+	QCOMPARE(f.workspace->releases().at(0).toMap().value(u"tag"_s).toString(), u"v0.24.0"_s);
+	QVERIFY(f.workspace->hasUpdate());
+	QCOMPARE(f.workspace->updateStatus().value(u"latestVersion"_s).toString(), u"0.25.0-rc.1"_s);
+
+	// 2) Resetting releases cache (reloadConfig) while checkUpdate is in flight discards late catalog without repopulating cache.
+	f.stub.holdCheckUpdate(true);
+	QJsonObject secondStatus = availableStatus;
+	secondStatus[u"latest_version"_s] = u"0.25.1"_s;
+	f.stub.setCheckUpdateStatus(secondStatus);
+	f.workspace->checkForUpdates(true);
+	QTRY_COMPARE(f.stub.heldCheckUpdates().size(), 1);
+	const QJsonObject heldSecond = f.stub.heldCheckUpdates().first();
+	f.stub.clearHeldCheckUpdates();
+
+	const qsizetype reloadCountBefore = f.stub.requests(u"reload_config"_s).size();
+	f.workspace->reloadConfig();
+	QTRY_COMPARE(f.stub.requests(u"reload_config"_s).size(), reloadCountBefore + 1);
+	QTRY_VERIFY(f.workspace->releases().isEmpty());
+
+	f.stub.holdCheckUpdate(false);
+	f.stub.respondCheckUpdate(heldSecond);
+	QTRY_VERIFY(!f.workspace->updateChecking());
+	QVERIFY(f.workspace->releases().isEmpty());
+	QCOMPARE(f.workspace->updateStatus().value(u"latestVersion"_s).toString(), u"0.25.1"_s);
+	const qsizetype listCountBefore = f.stub.requests(u"list_releases"_s).size();
+	f.workspace->loadReleases(false);
+	QTRY_COMPARE(f.stub.requests(u"list_releases"_s).size(), listCountBefore + 1);
+	QTRY_COMPARE(f.workspace->releases().size(), 1);
 }
 QTEST_MAIN(TestWorkspace)
 #include "tst_workspace.moc"

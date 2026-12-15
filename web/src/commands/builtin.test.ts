@@ -9,6 +9,7 @@ import { useMcpStore } from '../stores/mcp.ts'
 import { useLayoutStore } from '../stores/layout.ts'
 import { useNoticesStore } from '../stores/notices.ts'
 import { useWorkspaceStore } from '../stores/workspace.ts'
+import { useUpdateStore } from '../stores/update.ts'
 import { registerBuiltinCommands } from './builtin.ts'
 import { formatShortcut } from './shortcuts.ts'
 
@@ -87,6 +88,22 @@ describe('built-in commands', () => {
     await commands.runSlash('/configuration')
     expect(dialogs.current).toEqual({ kind: 'config' })
 
+    const update = useUpdateStore()
+    update.releases = [
+      {
+        tag: 'v0.2.7',
+        name: 'v0.2.7',
+        body: '',
+        published_at: '2026-03-01T00:00:00Z',
+        html_url: 'https://github.com/GDNDZZK/ref/releases/tag/v0.2.7',
+        prerelease: false,
+        is_current: true,
+        has_matching_asset: true,
+      },
+    ]
+    update.releasesLoaded = true
+    update.releasesIncludePrerelease = false
+
     const reloadSpy = vi.spyOn(connection, 'reloadConfig').mockResolvedValue({
       config: {
         agents: [],
@@ -102,6 +119,9 @@ describe('built-in commands', () => {
     const mcpSpy = vi.spyOn(mcp, 'refresh').mockResolvedValue(undefined)
     await commands.runSlash('/RELOAD-CONFIG')
     expect(reloadSpy).toHaveBeenCalledWith('/proj')
+    expect(update.releases).toEqual([])
+    expect(update.releasesLoaded).toBe(false)
+    expect(update.releasesIncludePrerelease).toBeNull()
     expect(mcpSpy).toHaveBeenCalledTimes(1)
     expect(notices.notices.map((n) => [n.level, n.text])).toEqual([['info', 'Configuration reloaded']])
   })

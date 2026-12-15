@@ -1542,7 +1542,7 @@ pub enum Request {
     },
     // Current update checker / updater status. -> `{status: UpdateStatusInfo}`
     GetUpdateStatus,
-    // Trigger an update check against GitHub releases. -> `{status: UpdateStatusInfo}`
+    // Trigger an update check against GitHub releases. -> `{status: UpdateStatusInfo, catalog?: ReleaseListPage}`
     CheckUpdate {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         force: Option<bool>,

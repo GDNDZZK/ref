@@ -531,9 +531,9 @@ QCoro::Task<Result<proto::UpdateStatusInfo>> ServerClient::getUpdateStatus()
 	co_return asResult(co_await request(proto::request::getUpdateStatus()), proto::parseUpdateStatusResult);
 }
 
-QCoro::Task<Result<proto::UpdateStatusInfo>> ServerClient::checkUpdate(bool force, std::optional<bool> includePrerelease)
+QCoro::Task<Result<proto::CheckUpdateResult>> ServerClient::checkUpdate(bool force, std::optional<bool> includePrerelease)
 {
-	co_return asResult(co_await request(proto::request::checkUpdate(force, includePrerelease)), proto::parseUpdateStatusResult);
+	co_return asResult(co_await request(proto::request::checkUpdate(force, includePrerelease)), proto::parseCheckUpdateResult);
 }
 
 QCoro::Task<Result<proto::ReleaseListPage>> ServerClient::listReleases(std::optional<int> page,

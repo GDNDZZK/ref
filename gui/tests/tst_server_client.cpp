@@ -433,6 +433,57 @@ private slots:
 		QCOMPARE(notes->name, u"ref v0.2.7-rc.8"_s);
 		QCOMPARE(notes->body, u"## Notes\n\n- On demand"_s);
 	}
+
+	void checkUpdateWithAndWithoutCatalogRoundtrip()
+	{
+		FakeBackend backend;
+		int callIndex = 0;
+		const QJsonObject statusObj{{u"current_version"_s, u"0.2.7"_s},
+		                            {u"is_release_build"_s, true},
+		                            {u"has_update"_s, true},
+		                            {u"latest_version"_s, u"0.2.8"_s},
+		                            {u"latest_tag"_s, u"v0.2.8"_s},
+		                            {u"can_apply_update"_s, true},
+		                            {u"phase"_s, u"idle"_s},
+		                            {u"downloaded_bytes"_s, 0}};
+		backend.onRequest = [&](const QJsonObject& request) {
+			QCOMPARE(request.value(u"op"_s).toString(), u"check_update"_s);
+			++callIndex;
+			if(callIndex == 1)
+			{
+				backend.respond(request,
+				                {{u"status"_s, statusObj},
+				                 {u"catalog"_s,
+				                  QJsonObject{{u"releases"_s, QJsonArray{QJsonObject{{u"tag"_s, u"v0.2.8"_s},
+				                                                                     {u"name"_s, u"v0.2.8"_s},
+				                                                                     {u"published_at"_s, u"2026-12-12T10:00:00Z"_s},
+				                                                                     {u"html_url"_s, u"https://github.com/GDNDZZK/ref/releases/tag/v0.2.8"_s},
+				                                                                     {u"prerelease"_s, false},
+				                                                                     {u"is_current"_s, false},
+				                                                                     {u"has_matching_asset"_s, true}}}},
+				                              {u"page"_s, 1},
+				                              {u"has_more"_s, false},
+				                              {u"include_prerelease"_s, true}}}});
+				return;
+			}
+			backend.respond(request, {{u"status"_s, statusObj}});
+		};
+		ServerClient client;
+		QVERIFY(open(client, backend));
+
+		const auto withCatalog = await(client.checkUpdate(true, std::nullopt)).value();
+		QVERIFY(withCatalog);
+		QCOMPARE(withCatalog->status.latestVersion, std::optional<QString>(u"0.2.8"_s));
+		QVERIFY(withCatalog->catalog.has_value());
+		QCOMPARE(withCatalog->catalog->releases.size(), 1);
+		QCOMPARE(withCatalog->catalog->releases.first().tag, u"v0.2.8"_s);
+		QVERIFY(withCatalog->catalog->includePrerelease);
+
+		const auto withoutCatalog = await(client.checkUpdate(false, false)).value();
+		QVERIFY(withoutCatalog);
+		QCOMPARE(withoutCatalog->status.currentVersion, u"0.2.7"_s);
+		QVERIFY(!withoutCatalog->catalog.has_value());
+	}
 };
 QTEST_GUILESS_MAIN(TestServerClient)
 #include "tst_server_client.moc"

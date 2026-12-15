@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { mount, type VueWrapper } from '@vue/test-utils'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
@@ -1615,5 +1615,44 @@ describe('History virtual scrolling and pagination', () => {
     )
     expect(source).toMatch(/\.action:hover\s*\{[^}]*z-index:\s*2;/s)
     expect(source).toMatch(/\.close\s*\{[^}]*grid-row:\s*2;[^}]*grid-column:\s*3;/s)
+  })
+
+  it('invalidates cached releases catalog when sidebar reloadConfig fallback succeeds', async () => {
+    const { wrapper } = mountSidebar()
+    const connection = useConnectionStore()
+    const update = useUpdateStore()
+    update.releases = [
+      {
+        tag: 'v0.2.7',
+        name: 'v0.2.7',
+        body: '',
+        published_at: '2026-03-01T00:00:00Z',
+        html_url: 'https://github.com/GDNDZZK/ref/releases/tag/v0.2.7',
+        prerelease: false,
+        is_current: true,
+        has_matching_asset: true,
+      },
+    ]
+    update.releasesLoaded = true
+    update.releasesIncludePrerelease = false
+    const reloadSpy = vi.spyOn(connection, 'reloadConfig').mockResolvedValue({
+      config: {
+        agents: [],
+        default_agent: 'build',
+        models: [],
+        commands: [],
+        mcp: [],
+        tui: null,
+        warnings: [],
+      },
+      warnings: [],
+    })
+
+    await wrapper.get('button[aria-label="Reload configuration"]').trigger('click')
+    await flushPromises()
+    expect(reloadSpy).toHaveBeenCalledTimes(1)
+    expect(update.releases).toEqual([])
+    expect(update.releasesLoaded).toBe(false)
+    expect(update.releasesIncludePrerelease).toBeNull()
   })
 })

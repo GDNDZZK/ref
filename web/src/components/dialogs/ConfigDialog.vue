@@ -12,6 +12,7 @@ import type { ConfigFileEntry, ConfigFilesInfo } from '../../proto/generated'
 import { useConnectionStore } from '../../stores/connection.ts'
 import { useDialogsStore, type ConfigSectionId } from '../../stores/dialogs.ts'
 import { useNoticesStore } from '../../stores/notices.ts'
+import { useUpdateStore } from '../../stores/update.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import AnimatedIcon from '../AnimatedIcon.vue'
 import Chevron from '../Chevron.vue'
@@ -56,6 +57,7 @@ const workspace = useWorkspaceStore()
 const dialogs = useDialogsStore()
 const notices = useNoticesStore()
 
+const update = useUpdateStore()
 const activeSection = ref<ConfigSectionId>(props.section ?? 'general')
 const editorMode = ref<EditorMode>('visual')
 const paneEl = useTemplateRef<HTMLElement>('paneEl')
@@ -367,6 +369,7 @@ async function reloadAll(): Promise<void> {
   const currentFile = selectedFile.value
   try {
     await connection.reloadConfig(workspace.effectiveCwd)
+    update.clearReleasesCatalog()
     const info = await refreshFilesAfterReload(currentFile)
     applyFilesInfo(info)
     notices.push('info', t('command.reload.done'))

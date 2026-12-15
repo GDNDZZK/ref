@@ -99,11 +99,30 @@ pub struct UpdateCheckCache {
     pub cached_latest_all: Option<GithubRelease>,
     #[serde(default)]
     pub include_prerelease: bool,
+    #[serde(default)]
+    pub cached_index: Option<ReleaseIndex>,
+}
+
+/// Result returned by [`check_latest_release`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckLatestResult {
+    pub latest: Option<GithubRelease>,
+    pub index: Option<ReleaseIndex>,
+    pub checked_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClientCacheKey {
+    base: String,
+    proxy: ProxyConfig,
+    desktop_proxy: Option<ref_sys::proxy::SystemProxy>,
 }
 
 #[derive(Debug, Default)]
 struct MetaCacheInner {
-    client: Option<(String, ProxyConfig, reqwest::Client)>,
+    client: Option<(ClientCacheKey, reqwest::Client)>,
+    #[cfg(test)]
+    builds: usize,
 }
 
 /// Shared HTTP client pool for `release-meta` fetches (no in-memory metadata caching).
@@ -120,19 +139,48 @@ impl MetaCache {
     pub fn invalidate(&self) {}
 
     fn client_for(&self, base: &str, proxy: &ProxyConfig) -> Result<reqwest::Client> {
+        let url = Url::parse(base).with_context(|| format!("invalid base URL {base:?}"))?;
+        let desktop_proxy = resolve_desktop_proxy(&url, proxy);
+        self.client_for_resolved(base, &url, proxy, desktop_proxy)
+    }
+
+    fn client_for_resolved(
+        &self,
+        base: &str,
+        url: &Url,
+        proxy: &ProxyConfig,
+        desktop_proxy: Option<ref_sys::proxy::SystemProxy>,
+    ) -> Result<reqwest::Client> {
+        let key = ClientCacheKey {
+            base: base.to_string(),
+            proxy: proxy.clone(),
+            desktop_proxy,
+        };
         {
             let inner = lock(&self.inner);
-            if let Some((cached_base, cached_proxy, client)) = &inner.client
-                && cached_base == base
-                && cached_proxy == proxy
+            if let Some((cached_key, client)) = &inner.client
+                && cached_key == &key
             {
                 return Ok(client.clone());
             }
         }
-        let url = Url::parse(base).with_context(|| format!("invalid base URL {base:?}"))?;
-        let client = build_http_client(&url, proxy, Some(API_REQUEST_TIMEOUT))?;
+        let client = build_http_client_with_desktop_proxy(
+            url,
+            proxy,
+            Some(API_REQUEST_TIMEOUT),
+            key.desktop_proxy.as_ref(),
+        )?;
         let mut inner = lock(&self.inner);
-        inner.client = Some((base.to_string(), proxy.clone(), client.clone()));
+        if let Some((cached_key, existing)) = &inner.client
+            && cached_key == &key
+        {
+            return Ok(existing.clone());
+        }
+        #[cfg(test)]
+        {
+            inner.builds += 1;
+        }
+        inner.client = Some((key, client.clone()));
         Ok(client)
     }
 }
@@ -190,11 +238,59 @@ fn redact_proxy_url(url: &Url) -> String {
     redacted.to_string()
 }
 
-/// Builds a `reqwest::Client` honoring top-level `ProxyConfig` (failing closed on `Invalid`).
-pub fn build_http_client(
+fn resolve_desktop_proxy(
+    target_url: &Url,
+    proxy: &ProxyConfig,
+) -> Option<ref_sys::proxy::SystemProxy> {
+    match proxy {
+        ProxyConfig::System if !is_loopback(target_url) => ref_sys::proxy::linux_desktop_proxy(),
+        _ => None,
+    }
+}
+
+fn apply_system_proxy(
+    mut builder: reqwest::ClientBuilder,
+    sys_proxy: &ref_sys::proxy::SystemProxy,
+) -> reqwest::ClientBuilder {
+    let no_proxy = sys_proxy
+        .no_proxy_csv()
+        .as_deref()
+        .and_then(reqwest::NoProxy::from_string);
+    if let Some(url) = &sys_proxy.http {
+        match reqwest::Proxy::http(url) {
+            Ok(p) => builder = builder.proxy(p.no_proxy(no_proxy.clone())),
+            Err(e) => tracing::warn!(
+                "update: ignoring invalid system HTTP proxy: {}",
+                e.without_url()
+            ),
+        }
+    }
+    if let Some(url) = &sys_proxy.https {
+        match reqwest::Proxy::https(url) {
+            Ok(p) => builder = builder.proxy(p.no_proxy(no_proxy.clone())),
+            Err(e) => tracing::warn!(
+                "update: ignoring invalid system HTTPS proxy: {}",
+                e.without_url()
+            ),
+        }
+    }
+    if let Some(url) = &sys_proxy.all {
+        match reqwest::Proxy::all(url) {
+            Ok(p) => builder = builder.proxy(p.no_proxy(no_proxy.clone())),
+            Err(e) => tracing::warn!(
+                "update: ignoring invalid system ALL proxy: {}",
+                e.without_url()
+            ),
+        }
+    }
+    builder
+}
+
+fn build_http_client_with_desktop_proxy(
     target_url: &Url,
     proxy: &ProxyConfig,
     request_timeout: Option<Duration>,
+    desktop_proxy: Option<&ref_sys::proxy::SystemProxy>,
 ) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(API_CONNECT_TIMEOUT)
@@ -206,7 +302,11 @@ pub fn build_http_client(
         builder = builder.no_proxy();
     } else {
         match proxy {
-            ProxyConfig::System => {}
+            ProxyConfig::System => {
+                if let Some(desktop) = desktop_proxy {
+                    builder = apply_system_proxy(builder, desktop);
+                }
+            }
             ProxyConfig::Direct => {
                 builder = builder.no_proxy();
             }
@@ -225,6 +325,16 @@ pub fn build_http_client(
     builder
         .build()
         .map_err(|e| anyhow!("building HTTP client: {}", e.without_url()))
+}
+
+/// Builds a `reqwest::Client` honoring top-level `ProxyConfig` (failing closed on `Invalid`).
+pub fn build_http_client(
+    target_url: &Url,
+    proxy: &ProxyConfig,
+    request_timeout: Option<Duration>,
+) -> Result<reqwest::Client> {
+    let desktop_proxy = resolve_desktop_proxy(target_url, proxy);
+    build_http_client_with_desktop_proxy(target_url, proxy, request_timeout, desktop_proxy.as_ref())
 }
 
 fn resolve_http_client(
@@ -465,7 +575,8 @@ fn update_disk_channel_caches(
 }
 
 /// Checks for the latest release via `{base}/index.json`, honoring the 6-hour startup cooldown
-/// and ETag cache. Returns `(latest_release, checked_at_ms)`.
+/// and ETag cache. Returns [`CheckLatestResult`] carrying the latest release, the lightweight
+/// [`ReleaseIndex`] (when available), and `checked_at`.
 pub async fn check_latest_release(
     base: &str,
     proxy: &ProxyConfig,
@@ -474,7 +585,7 @@ pub async fn check_latest_release(
     include_prerelease: bool,
     now_ms: i64,
     cache: Option<&MetaCache>,
-) -> Result<(Option<GithubRelease>, i64)> {
+) -> Result<CheckLatestResult> {
     let mut disk = load_cache(state_dir);
 
     if !force
@@ -487,8 +598,12 @@ pub async fn check_latest_release(
         } else {
             disk.cached_latest_stable.clone()
         };
-        if let Some(rel) = cached {
-            return Ok((Some(rel), ts));
+        if let (Some(rel), Some(index)) = (cached, disk.cached_index.clone()) {
+            return Ok(CheckLatestResult {
+                latest: Some(rel),
+                index: Some(index),
+                checked_at: ts,
+            });
         }
     }
 
@@ -499,7 +614,11 @@ pub async fn check_latest_release(
     } else {
         disk.cached_latest_stable.as_ref()
     };
-    let etag = cached_for_channel.and(disk.etag_index.as_deref());
+    let etag = if cached_for_channel.is_some() && disk.cached_index.is_some() {
+        disk.etag_index.as_deref()
+    } else {
+        None
+    };
 
     match fetch_json::<ReleaseIndex>(&client, &index_url, etag).await? {
         ConditionalFetch::NotModified => {
@@ -511,16 +630,25 @@ pub async fn check_latest_release(
             } else {
                 disk.cached_latest_stable
             };
-            Ok((cached, now_ms))
+            Ok(CheckLatestResult {
+                latest: cached,
+                index: disk.cached_index,
+                checked_at: now_ms,
+            })
         }
         ConditionalFetch::NotFound => {
             disk.checked_at = Some(now_ms);
             disk.etag_index = None;
             disk.cached_latest_stable = None;
             disk.cached_latest_all = None;
+            disk.cached_index = None;
             disk.include_prerelease = include_prerelease;
             save_cache(state_dir, &disk);
-            Ok((None, now_ms))
+            Ok(CheckLatestResult {
+                latest: None,
+                index: None,
+                checked_at: now_ms,
+            })
         }
         ConditionalFetch::Ok { value: index, etag } => {
             validate_index(&index)?;
@@ -534,11 +662,16 @@ pub async fn check_latest_release(
             } else {
                 etag
             };
+            disk.cached_index = Some(index.clone());
             update_disk_channel_caches(&mut disk, &index, include_prerelease, release.as_ref());
             disk.checked_at = Some(now_ms);
             disk.include_prerelease = include_prerelease;
             save_cache(state_dir, &disk);
-            Ok((release, now_ms))
+            Ok(CheckLatestResult {
+                latest: release,
+                index: Some(index),
+                checked_at: now_ms,
+            })
         }
     }
 }
@@ -673,29 +806,16 @@ pub async fn list_releases(
     })
 }
 
-/// Full lightweight release catalog backed solely by `{base}/index.json` (zero per-release
-/// JSON fetches).
-pub async fn list_release_catalog(
-    base: &str,
-    proxy: &ProxyConfig,
+/// Builds a lightweight [`ReleaseListPage`] catalog from a pre-fetched [`ReleaseIndex`]
+/// without any additional network requests.
+pub fn build_release_catalog(
+    index: &ReleaseIndex,
     include_prerelease: bool,
     current_version: &str,
-    cache: Option<&MetaCache>,
-) -> Result<ReleaseListPage> {
-    let client = resolve_http_client(base, proxy, cache)?;
-    let Some(index) = fetch_index(&client, base).await? else {
-        return Ok(ReleaseListPage {
-            releases: Vec::new(),
-            page: 1,
-            next_page: None,
-            has_more: false,
-            include_prerelease,
-        });
-    };
-
+) -> ReleaseListPage {
     let releases = index
         .releases
-        .into_iter()
+        .iter()
         .filter(|entry| include_prerelease || !entry.prerelease)
         .map(|entry| {
             let html_url = format!(
@@ -705,9 +825,9 @@ pub async fn list_release_catalog(
             let is_current = semver::same_version(&entry.tag, current_version);
             ReleaseSummary {
                 name: entry.tag.clone(),
-                tag: entry.tag,
+                tag: entry.tag.clone(),
                 body: String::new(),
-                published_at: entry.published_at.unwrap_or_default(),
+                published_at: entry.published_at.clone().unwrap_or_default(),
                 html_url,
                 prerelease: entry.prerelease,
                 is_current,
@@ -716,13 +836,89 @@ pub async fn list_release_catalog(
         })
         .collect();
 
-    Ok(ReleaseListPage {
+    ReleaseListPage {
         releases,
         page: 1,
         next_page: None,
         has_more: false,
         include_prerelease,
-    })
+    }
+}
+
+fn invalidate_stale_channel_caches(disk: &mut UpdateCheckCache, index: &ReleaseIndex) {
+    let expected_stable = select_latest_entry(index, false).map(|e| e.tag.as_str());
+    if disk
+        .cached_latest_stable
+        .as_ref()
+        .is_some_and(|r| Some(r.tag.as_str()) != expected_stable)
+    {
+        disk.cached_latest_stable = None;
+    }
+    let expected_all = select_latest_entry(index, true).map(|e| e.tag.as_str());
+    if disk
+        .cached_latest_all
+        .as_ref()
+        .is_some_and(|r| Some(r.tag.as_str()) != expected_all)
+    {
+        disk.cached_latest_all = None;
+    }
+}
+
+/// Full lightweight release catalog backed solely by `{base}/index.json` (zero per-release
+/// JSON fetches), reusing `update-check.json`'s `etag_index` and `cached_index` for conditional
+/// GETs when `state_dir` is provided.
+pub async fn list_release_catalog(
+    base: &str,
+    proxy: &ProxyConfig,
+    state_dir: Option<&Path>,
+    include_prerelease: bool,
+    current_version: &str,
+    cache: Option<&MetaCache>,
+) -> Result<ReleaseListPage> {
+    let client = resolve_http_client(base, proxy, cache)?;
+    let mut disk = load_cache(state_dir);
+    let index_url = format!("{base}/index.json");
+    let etag = if disk.etag_index.is_some() && disk.cached_index.is_some() {
+        disk.etag_index.as_deref()
+    } else {
+        None
+    };
+
+    let index = match fetch_json::<ReleaseIndex>(&client, &index_url, etag).await? {
+        ConditionalFetch::NotModified => disk.cached_index.clone(),
+        ConditionalFetch::NotFound => {
+            disk.etag_index = None;
+            disk.cached_index = None;
+            disk.cached_latest_stable = None;
+            disk.cached_latest_all = None;
+            save_cache(state_dir, &disk);
+            None
+        }
+        ConditionalFetch::Ok { value: index, etag } => {
+            validate_index(&index)?;
+            invalidate_stale_channel_caches(&mut disk, &index);
+            disk.cached_index = Some(index.clone());
+            disk.etag_index = etag;
+            save_cache(state_dir, &disk);
+            Some(index)
+        }
+    };
+
+    let Some(index) = index else {
+        return Ok(ReleaseListPage {
+            releases: Vec::new(),
+            page: 1,
+            next_page: None,
+            has_more: false,
+            include_prerelease,
+        });
+    };
+
+    Ok(build_release_catalog(
+        &index,
+        include_prerelease,
+        current_version,
+    ))
 }
 
 /// Fetches full summary and release notes for `tag` via O(1) lookup (`fetch_release_by_tag_opt`).
@@ -1025,8 +1221,8 @@ mod tests {
         let meta_cache = MetaCache::new();
         let t0 = 1_760_000_000_000i64;
 
-        // First call hits index.json + single release JSON and stores ETag + payload.
-        let (got, ts) = check_latest_release(
+        // First call hits index.json + single release JSON and stores ETag + payload + index.
+        let got = check_latest_release(
             &base,
             &ProxyConfig::Direct,
             Some(&state),
@@ -1037,13 +1233,18 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(got.unwrap().tag, "v0.2.7");
-        assert_eq!(ts, t0);
+        assert_eq!(got.latest.unwrap().tag, "v0.2.7");
+        assert_eq!(
+            got.index.as_ref().and_then(|i| i.latest_stable.as_deref()),
+            Some("v0.2.7")
+        );
+        assert_eq!(got.checked_at, t0);
         assert_eq!(index_hits.load(Ordering::SeqCst), 1);
         assert_eq!(release_hits.load(Ordering::SeqCst), 1);
+        assert!(load_cache(Some(&state)).cached_index.is_some());
 
-        // Second non-forced call within 6h reuses disk cache with ZERO network hits.
-        let (got2, ts2) = check_latest_release(
+        // Second non-forced call within 6h reuses disk cache (latest + index) with ZERO network hits.
+        let got2 = check_latest_release(
             &base,
             &ProxyConfig::Direct,
             Some(&state),
@@ -1054,16 +1255,17 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(got2.unwrap().tag, "v0.2.7");
-        assert_eq!(ts2, t0);
+        assert_eq!(got2.latest.unwrap().tag, "v0.2.7");
+        assert_eq!(got2.index.as_ref().map(|i| i.releases.len()), Some(1));
+        assert_eq!(got2.checked_at, t0);
         assert_eq!(index_hits.load(Ordering::SeqCst), 1);
         assert_eq!(release_hits.load(Ordering::SeqCst), 1);
 
         // Forced call invalidates memory cache, sends If-None-Match, gets 304,
-        // and refreshes checked_at.
+        // reuses cached_latest + cached_index, and refreshes checked_at.
         meta_cache.invalidate();
         let t1 = t0 + 120_000;
-        let (got3, ts3) = check_latest_release(
+        let got3 = check_latest_release(
             &base,
             &ProxyConfig::Direct,
             Some(&state),
@@ -1074,8 +1276,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(got3.unwrap().tag, "v0.2.7");
-        assert_eq!(ts3, t1);
+        assert_eq!(got3.latest.unwrap().tag, "v0.2.7");
+        assert_eq!(got3.index.as_ref().map(|i| i.releases.len()), Some(1));
+        assert_eq!(got3.checked_at, t1);
         assert_eq!(index_hits.load(Ordering::SeqCst), 2);
         assert_eq!(release_hits.load(Ordering::SeqCst), 1);
 
@@ -1120,7 +1323,7 @@ mod tests {
         .await;
 
         let state = temp_state_dir("pre-switch");
-        let (got_pre, _) = check_latest_release(
+        let got_pre = check_latest_release(
             &base,
             &ProxyConfig::Direct,
             Some(&state),
@@ -1131,14 +1334,15 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(got_pre.unwrap().tag, "v0.2.7-rc.11");
+        assert_eq!(got_pre.latest.unwrap().tag, "v0.2.7-rc.11");
+        assert_eq!(got_pre.index.as_ref().map(|i| i.releases.len()), Some(3));
         assert_eq!(
             *lock(&fetched_paths),
             vec!["/index.json", "/releases/0/2/7/rc.11.json"]
         );
 
         // Switching to stable must NOT return None via 304 when cached_latest_stable is empty.
-        let (got_stable, _) = check_latest_release(
+        let got_stable = check_latest_release(
             &base,
             &ProxyConfig::Direct,
             Some(&state),
@@ -1149,7 +1353,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(got_stable.unwrap().tag, "v0.2.6");
+        assert_eq!(got_stable.latest.unwrap().tag, "v0.2.6");
         assert_eq!(
             *lock(&fetched_paths),
             vec![
@@ -1530,6 +1734,7 @@ mod tests {
         let all = list_release_catalog(
             &base,
             &ProxyConfig::Direct,
+            None,
             true,
             "0.2.7",
             Some(&meta_cache),
@@ -1561,6 +1766,7 @@ mod tests {
         let stable = list_release_catalog(
             &base,
             &ProxyConfig::Direct,
+            None,
             false,
             "0.2.7",
             Some(&meta_cache),
@@ -1649,5 +1855,386 @@ mod tests {
         assert!(err.contains("not found"), "{err}");
 
         server.abort();
+    }
+
+    #[test]
+    fn build_release_catalog_filters_and_populates_fields() {
+        let index = make_index(
+            Some("v0.2.7"),
+            Some("v0.2.8-rc.1"),
+            &[("v0.2.8-rc.1", true), ("v0.2.7", false), ("v0.2.6", false)],
+        );
+        let all = build_release_catalog(&index, true, "0.2.7");
+        assert!(all.include_prerelease);
+        assert_eq!(all.page, 1);
+        assert_eq!(all.next_page, None);
+        assert!(!all.has_more);
+        let all_tags: Vec<&str> = all.releases.iter().map(|r| r.tag.as_str()).collect();
+        assert_eq!(all_tags, vec!["v0.2.8-rc.1", "v0.2.7", "v0.2.6"]);
+        assert!(all.releases[1].is_current);
+        assert!(!all.releases[0].is_current);
+        assert_eq!(all.releases[0].body, "");
+        assert!(!all.releases[0].has_matching_asset);
+
+        let stable = build_release_catalog(&index, false, "0.2.7");
+        assert!(!stable.include_prerelease);
+        let stable_tags: Vec<&str> = stable.releases.iter().map(|r| r.tag.as_str()).collect();
+        assert_eq!(stable_tags, vec!["v0.2.7", "v0.2.6"]);
+    }
+
+    #[tokio::test]
+    async fn legacy_cache_without_cached_index_bypasses_cooldown_and_etag_then_backfills() {
+        let inm_headers = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let inm_headers_c = inm_headers.clone();
+
+        let index_json = serde_json::to_string(&make_index(
+            Some("v0.2.7"),
+            Some("v0.2.7"),
+            &[("v0.2.7", false)],
+        ))
+        .unwrap();
+        let rel_json = serde_json::to_string(&make_release("v0.2.7", false)).unwrap();
+
+        let (base, server) = start_mock_server(Arc::new(move |path, inm| {
+            if path == "/index.json" {
+                lock(&inm_headers_c).push(inm.map(str::to_string));
+                if inm == Some("\"etag-v027\"") {
+                    return (304, vec![], String::new());
+                }
+                return (
+                    200,
+                    vec![("ETag", "\"etag-v027\"".into())],
+                    index_json.clone(),
+                );
+            }
+            if path == "/releases/0/2/7/release.json" {
+                return (200, vec![], rel_json.clone());
+            }
+            (404, vec![], "Not Found".into())
+        }))
+        .await;
+
+        let state = temp_state_dir("legacy-no-index");
+        let t0 = 1_760_000_000_000i64;
+        // Persist a pre-Feature-1 cache: recent checked_at, etag_index, cached_latest_stable,
+        // but NO `cached_index`.
+        let legacy_disk = UpdateCheckCache {
+            checked_at: Some(t0),
+            etag_index: Some("\"etag-v027\"".into()),
+            cached_latest_stable: Some(make_release("v0.2.7", false)),
+            cached_latest_all: None,
+            include_prerelease: false,
+            cached_index: None,
+        };
+        save_cache(Some(&state), &legacy_disk);
+
+        // Must NOT hit 6h cooldown and must NOT send If-None-Match because cached_index is None.
+        let res = check_latest_release(
+            &base,
+            &ProxyConfig::Direct,
+            Some(&state),
+            false,
+            false,
+            t0 + 10_000,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.latest.as_ref().map(|r| r.tag.as_str()), Some("v0.2.7"));
+        assert_eq!(res.index.as_ref().map(|i| i.releases.len()), Some(1));
+        assert_eq!(*lock(&inm_headers), vec![None]);
+        assert!(load_cache(Some(&state)).cached_index.is_some());
+
+        // Subsequent call within 6h now hits cooldown with ZERO network requests.
+        let res2 = check_latest_release(
+            &base,
+            &ProxyConfig::Direct,
+            Some(&state),
+            false,
+            false,
+            t0 + 20_000,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res2.latest.as_ref().map(|r| r.tag.as_str()), Some("v0.2.7"));
+        assert_eq!(res2.index.as_ref().map(|i| i.releases.len()), Some(1));
+        assert_eq!(lock(&inm_headers).len(), 1);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(state);
+    }
+
+    #[tokio::test]
+    async fn list_release_catalog_reuses_304_and_invalidates_stale_channel_cache() {
+        let index_v1 = serde_json::to_string(&make_index(
+            Some("v0.2.7"),
+            Some("v0.2.8-rc.1"),
+            &[("v0.2.8-rc.1", true), ("v0.2.7", false)],
+        ))
+        .unwrap();
+        let index_v2 = serde_json::to_string(&make_index(
+            Some("v0.2.7"),
+            Some("v0.2.9-rc.1"),
+            &[
+                ("v0.2.9-rc.1", true),
+                ("v0.2.8-rc.1", true),
+                ("v0.2.7", false),
+            ],
+        ))
+        .unwrap();
+        let rel_v027 = serde_json::to_string(&make_release("v0.2.7", false)).unwrap();
+        let rel_rc1 = serde_json::to_string(&make_release("v0.2.8-rc.1", true)).unwrap();
+        let rel_rc2 = serde_json::to_string(&make_release("v0.2.9-rc.1", true)).unwrap();
+
+        let version = Arc::new(AtomicUsize::new(1));
+        let index_hits = Arc::new(AtomicUsize::new(0));
+        let release_hits = Arc::new(AtomicUsize::new(0));
+        let version_c = version.clone();
+        let index_hits_c = index_hits.clone();
+        let release_hits_c = release_hits.clone();
+
+        let (base, server) = start_mock_server(Arc::new(move |path, inm| {
+            if path == "/index.json" {
+                index_hits_c.fetch_add(1, Ordering::SeqCst);
+                let v = version_c.load(Ordering::SeqCst);
+                if v == 1 {
+                    if inm == Some("\"etag-1\"") {
+                        return (304, vec![], String::new());
+                    }
+                    return (200, vec![("ETag", "\"etag-1\"".into())], index_v1.clone());
+                }
+                if inm == Some("\"etag-2\"") {
+                    return (304, vec![], String::new());
+                }
+                return (200, vec![("ETag", "\"etag-2\"".into())], index_v2.clone());
+            }
+            release_hits_c.fetch_add(1, Ordering::SeqCst);
+            if path == "/releases/0/2/7/release.json" {
+                return (200, vec![], rel_v027.clone());
+            }
+            if path == "/releases/0/2/8/rc.1.json" {
+                return (200, vec![], rel_rc1.clone());
+            }
+            if path == "/releases/0/2/9/rc.1.json" {
+                return (200, vec![], rel_rc2.clone());
+            }
+            (404, vec![], "Not Found".into())
+        }))
+        .await;
+
+        let state = temp_state_dir("catalog-304-invalidate");
+        // Seed both channels via check_latest_release.
+        let c_pre = check_latest_release(
+            &base,
+            &ProxyConfig::Direct,
+            Some(&state),
+            true,
+            true,
+            1000,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(c_pre.latest.unwrap().tag, "v0.2.8-rc.1");
+        let c_stable = check_latest_release(
+            &base,
+            &ProxyConfig::Direct,
+            Some(&state),
+            true,
+            false,
+            2000,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(c_stable.latest.unwrap().tag, "v0.2.7");
+        assert_eq!(index_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(release_hits.load(Ordering::SeqCst), 2);
+
+        // Catalog query gets 304 and reuses disk.cached_index with 0 body downloads.
+        let cat1 = list_release_catalog(
+            &base,
+            &ProxyConfig::Direct,
+            Some(&state),
+            true,
+            "0.2.7",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cat1.releases.len(), 2);
+        assert_eq!(index_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(release_hits.load(Ordering::SeqCst), 2);
+
+        // Upstream publishes v0.2.9-rc.1 (stable v0.2.7 unchanged).
+        version.store(2, Ordering::SeqCst);
+        let cat2 = list_release_catalog(
+            &base,
+            &ProxyConfig::Direct,
+            Some(&state),
+            true,
+            "0.2.7",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cat2.releases.len(), 3);
+        assert_eq!(cat2.releases[0].tag, "v0.2.9-rc.1");
+        assert_eq!(release_hits.load(Ordering::SeqCst), 2);
+
+        let disk = load_cache(Some(&state));
+        assert_eq!(disk.etag_index.as_deref(), Some("\"etag-2\""));
+        assert!(disk.cached_latest_all.is_none());
+        assert_eq!(
+            disk.cached_latest_stable.as_ref().map(|r| r.tag.as_str()),
+            Some("v0.2.7")
+        );
+
+        // Next check_latest_release for prerelease must bypass stale cache and fetch v0.2.9-rc.1.
+        let c_pre2 = check_latest_release(
+            &base,
+            &ProxyConfig::Direct,
+            Some(&state),
+            false,
+            true,
+            3000,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(c_pre2.latest.unwrap().tag, "v0.2.9-rc.1");
+        assert_eq!(release_hits.load(Ordering::SeqCst), 3);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(state);
+    }
+
+    #[tokio::test]
+    async fn meta_cache_switches_client_when_desktop_proxy_changes() {
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let hits_b = Arc::new(AtomicUsize::new(0));
+        let hits_a_c = hits_a.clone();
+        let hits_b_c = hits_b.clone();
+
+        let (proxy_a, server_a) = start_mock_server(Arc::new(move |_, _| {
+            hits_a_c.fetch_add(1, Ordering::SeqCst);
+            (200, vec![], "proxy-a".into())
+        }))
+        .await;
+        let (proxy_b, server_b) = start_mock_server(Arc::new(move |_, _| {
+            hits_b_c.fetch_add(1, Ordering::SeqCst);
+            (200, vec![], "proxy-b".into())
+        }))
+        .await;
+
+        let base = "http://update-meta.invalid";
+        let url = Url::parse(base).unwrap();
+        let meta_cache = MetaCache::new();
+        let sys_a = ref_sys::proxy::SystemProxy {
+            http: Some(proxy_a),
+            https: None,
+            all: None,
+            no_proxy: vec!["localhost".into()],
+        };
+        let sys_b = ref_sys::proxy::SystemProxy {
+            http: Some(proxy_b),
+            https: None,
+            all: None,
+            no_proxy: Vec::new(),
+        };
+
+        let c1 = meta_cache
+            .client_for_resolved(base, &url, &ProxyConfig::System, Some(sys_a.clone()))
+            .unwrap();
+        assert_eq!(
+            c1.get(format!("{base}/ping"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "proxy-a"
+        );
+        assert_eq!(lock(&meta_cache.inner).builds, 1);
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+
+        // Unchanged desktop proxy reuses the cached client pool without rebuilding.
+        let c2 = meta_cache
+            .client_for_resolved(base, &url, &ProxyConfig::System, Some(sys_a))
+            .unwrap();
+        assert_eq!(
+            c2.get(format!("{base}/ping"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "proxy-a"
+        );
+        assert_eq!(lock(&meta_cache.inner).builds, 1);
+        assert_eq!(hits_a.load(Ordering::SeqCst), 2);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+
+        // Updated desktop proxy invalidates the cache key and switches to the new proxy.
+        let c3 = meta_cache
+            .client_for_resolved(base, &url, &ProxyConfig::System, Some(sys_b))
+            .unwrap();
+        assert_eq!(
+            c3.get(format!("{base}/ping"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "proxy-b"
+        );
+        assert_eq!(lock(&meta_cache.inner).builds, 2);
+        assert_eq!(hits_a.load(Ordering::SeqCst), 2);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+
+        // Clearing desktop proxy switches client again.
+        let _c4 = meta_cache
+            .client_for_resolved(base, &url, &ProxyConfig::System, None)
+            .unwrap();
+        assert_eq!(lock(&meta_cache.inner).builds, 3);
+
+        server_a.abort();
+        server_b.abort();
+    }
+
+    #[test]
+    fn system_proxy_helper_handles_loopback_non_system_and_invalid_urls() {
+        let loopback = Url::parse("http://127.0.0.1:8080").unwrap();
+        let remote = Url::parse("https://example.test/release.json").unwrap();
+        assert_eq!(resolve_desktop_proxy(&loopback, &ProxyConfig::System), None);
+        assert_eq!(resolve_desktop_proxy(&remote, &ProxyConfig::Direct), None);
+        assert_eq!(
+            resolve_desktop_proxy(
+                &remote,
+                &ProxyConfig::Custom("http://127.0.0.1:8080".into()),
+            ),
+            None
+        );
+
+        let invalid_sys = ref_sys::proxy::SystemProxy {
+            http: Some("://bad-http".into()),
+            https: Some("not a proxy".into()),
+            all: Some("://bad-all".into()),
+            no_proxy: vec!["127.*".into(), "*.local".into(), "<local>".into()],
+        };
+        assert!(
+            build_http_client_with_desktop_proxy(
+                &remote,
+                &ProxyConfig::System,
+                Some(API_REQUEST_TIMEOUT),
+                Some(&invalid_sys),
+            )
+            .is_ok()
+        );
     }
 }

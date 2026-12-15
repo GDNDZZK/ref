@@ -160,9 +160,13 @@ void checkResponseResult(const QString& name, const QJsonObject& result)
 	{
 		QVERIFY(parseResolveSessionsResult(result));
 	}
-	else if(name == u"response_get_update_status" || name == u"response_check_update" || name == u"response_apply_update" || name == u"response_ack_updated")
+	else if(name == u"response_get_update_status" || name == u"response_apply_update" || name == u"response_ack_updated")
 	{
 		QVERIFY(parseUpdateStatusResult(result));
+	}
+	else if(name == u"response_check_update")
+	{
+		QVERIFY(parseCheckUpdateResult(result));
 	}
 	else if(name == u"response_list_releases")
 	{
@@ -873,6 +877,8 @@ private slots:
 		const QJsonObject getRes = fixtureObject(u"server_frame"_s, u"response_get_update_status"_s).value(u"result"_s).toObject();
 		QCOMPARE(parsedOrFail(parseUpdateStatusResult(getRes)), status);
 		const QJsonObject checkRes = fixtureObject(u"server_frame"_s, u"response_check_update"_s).value(u"result"_s).toObject();
+		const CheckUpdateResult checkParsed = parsedOrFail(parseCheckUpdateResult(checkRes));
+		QCOMPARE(checkParsed.status, status);
 		QCOMPARE(parsedOrFail(parseUpdateStatusResult(checkRes)), status);
 		const QJsonObject ackRes = fixtureObject(u"server_frame"_s, u"response_ack_updated"_s).value(u"result"_s).toObject();
 		QCOMPARE(parsedOrFail(parseUpdateStatusResult(ackRes)), status);
@@ -902,6 +908,17 @@ private slots:
 		QVERIFY(!parseUpdateStatusResult({{u"status"_s, QJsonObject{{u"current_version"_s, u"0.2.6"_s}, {u"total_bytes"_s, -1}}}}));
 		QVERIFY(!parseReleaseListResult({{u"releases"_s, QJsonArray{QJsonObject{{u"name"_s, u"missing tag"_s}}}}}));
 		QVERIFY(!parseReleaseListResult({{u"page"_s, -1}}));
+		const CheckUpdateResult withoutCatalog = parsedOrFail(parseCheckUpdateResult({{u"status"_s, getRes.value(u"status"_s)}}));
+		QCOMPARE(withoutCatalog.status, status);
+		QVERIFY(!withoutCatalog.catalog.has_value());
+		const CheckUpdateResult nullCatalog = parsedOrFail(parseCheckUpdateResult({{u"status"_s, getRes.value(u"status"_s)}, {u"catalog"_s, QJsonValue::Null}}));
+		QVERIFY(!nullCatalog.catalog.has_value());
+		const CheckUpdateResult withCatalog = parsedOrFail(parseCheckUpdateResult({{u"status"_s, getRes.value(u"status"_s)}, {u"catalog"_s, listRes}}));
+		QCOMPARE(withCatalog.status, status);
+		QCOMPARE(withCatalog.catalog, std::optional<ReleaseListPage>(page));
+		QVERIFY(!parseCheckUpdateResult({}));
+		QVERIFY(!parseCheckUpdateResult({{u"status"_s, getRes.value(u"status"_s)}, {u"catalog"_s, 123}}));
+		QVERIFY(!parseCheckUpdateResult({{u"status"_s, getRes.value(u"status"_s)}, {u"catalog"_s, QJsonObject{{u"page"_s, -1}}}}));
 	}
 };
 QTEST_GUILESS_MAIN(TestProto)

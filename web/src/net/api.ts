@@ -32,6 +32,10 @@ export interface HistoryPage {
   total: number
   legacy?: boolean
 }
+export interface CheckUpdateResult {
+  status: UpdateStatusInfo
+  catalog?: ReleaseListPage
+}
 export class RefApi {
   private readonly connection: RefConnection
 
@@ -491,15 +495,12 @@ export class RefApi {
 
   async checkUpdate(
     options: { force?: boolean; includePrerelease?: boolean } = {},
-  ): Promise<UpdateStatusInfo> {
-    return this.call(
-      {
-        op: 'check_update',
-        ...(options.force !== undefined ? { force: options.force } : {}),
-        ...(options.includePrerelease !== undefined ? { include_prerelease: options.includePrerelease } : {}),
-      },
-      'status',
-    )
+  ): Promise<CheckUpdateResult> {
+    return this.callWhole({
+      op: 'check_update',
+      ...(options.force !== undefined ? { force: options.force } : {}),
+      ...(options.includePrerelease !== undefined ? { include_prerelease: options.includePrerelease } : {}),
+    })
   }
 
   async listReleases(

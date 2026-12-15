@@ -559,7 +559,7 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
                 let st = conn.lock();
                 (st.is_local, st.cwd.clone())
             };
-            let status = hub
+            let outcome = hub
                 .update
                 .check_update(
                     hub,
@@ -569,7 +569,12 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
                     is_local,
                 )
                 .await?;
-            Ok(json!({ "status": status }))
+            let mut obj = json!({ "status": outcome.status });
+            if let Some(catalog) = outcome.catalog {
+                obj["catalog"] = serde_json::to_value(catalog)
+                    .map_err(|e| format!("failed to serialize release catalog: {e}"))?;
+            }
+            Ok(obj)
         }
         Request::ListReleases {
             page,
@@ -1733,7 +1738,12 @@ async fn config_info(hub: &Arc<Hub>, cwd: &str) -> Result<ServerConfigInfo, Stri
         .map(|a| AgentInfo {
             name: a.name.clone(),
             description: a.description.clone(),
-            model: a.model.clone(),
+            model: a.model.clone().map(|mut m| {
+                if m.variant.is_none() {
+                    m.variant = a.variant.clone();
+                }
+                m
+            }),
             creatable: a.creatable,
             can_spawn: a.can_spawn,
             color: a.color.clone(),
