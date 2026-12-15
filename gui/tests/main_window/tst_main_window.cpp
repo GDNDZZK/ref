@@ -9405,7 +9405,9 @@ void TestMainWindow::floatingInactiveOrDismissedAllowsPaneInteractionWithoutSumm
 			QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Done"_s}, {u"time"_s, 204}},
 		}},
 	});
-	f.stub.setMessages(u"ses_a"_s, messages);
+	f.stub.setMessages(u"ses_b"_s, messages);
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_VERIFY(f.workspace->current() != nullptr && f.workspace->current()->sessionId() == u"ses_b"_s);
 
 	QQmlEngine engine;
 	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
