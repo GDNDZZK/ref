@@ -1,0 +1,154 @@
+{
+  "tag": "v0.2.8-rc.1",
+  "name": "v0.2.8-rc.1",
+  "published_at": "2026-12-15T04:51:31Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.8-rc.1",
+  "body": "# ref 0.2.8-rc.1\n\nChanges since `v0.2.7`:\n\n- **Incremental streaming Markdown rendering across GUI & WebUI (`ref-gui`, `ref-web`).**\n  - **GUI:** Vendored upstream `md4c 0.5.2` (with HTML entity lookup) and replaced Qt's full-document `setMarkdown()` pipeline with an incremental block-boundary `MarkdownDocument` importer. Committed paragraphs remain untouched while streaming tails append—preserving text selection, rendering committed inline LaTeX math live during streaming, keeping heading/bold/table-header font sizes and weights on inline code spans, rendering images safely as plain links, and keeping undo memory bounded (`setUndoRedoEnabled(false)`). Removed legacy `CjkEmphasisCleaner`, `InlineMathDecorator`, and pre-sanitized Markdown/table caches.\n  - **WebUI:** Added shared safe-boundary detection (`streamCommit.ts`) and segment-level incremental Markdown rendering (`useIncrementalMarkdown.ts`) across `MarkdownBlock`, `ReasoningBlock`, and `CompactionStreamBlock`, keeping committed paragraph DOM nodes stable while streaming and cleanly merging link-reference definitions on stream completion.\n- **Progressive streaming Math & Mermaid rendering (`ref-gui`, `ref-web`).**\n  - **GUI:** Added throttled streaming trial renders (`180 ms` for Math, `250 ms` for Mermaid) with main-thread per-block coalescing in `MathService` and `MermaidService`. Incomplete/invalid mid-stream frames are skipped or silently ignored (never cached or shown as errors), holding the last valid rendered frame until a newer valid frame arrives or the stream ends.\n  - **WebUI:** Added non-caching trial renders (`{ cache: false }`), brace-balance and complete-line prefix skipping, and adaptive throttling (`clamp(4 * elapsed, minMs, 2000)`) in `MathBlock` and `MermaidBlock`, preserving the last valid SVG during streaming and supporting live Source/Preview toggling.\n- **Syntax highlighting & selectable code in tool views (`ref-gui`, `ref-web`).**\n  - **GUI:** Linked `KF6::SyntaxHighlighting` at the top level and added synchronous `code_highlighter` with dual-state diff isolation, a `200,000`-character plain-text fallback cap, and `LineViewDocument` (a single pixel-aligned, mouse-selectable `TextEdit` replacing per-row code `Text` items, sanitizing CRLF/Unicode line separators). Upgraded `CommandBox` to Bash-highlighted selectable text (reused by `PermissionSection`), added on-demand `SyntaxHighlighter` for JSON inputs in `OutputText`, and enabled syntax highlighting across `read`, `grep` (keeping context lines dimmed), `diff`, and JSON tool inputs.\n  - **WebUI:** Added line-level Shiki highlighting (`rowTokens.ts`) with dual-channel diff isolation, Windows backslash path resolution, default foreground stripping (preserving added/removed/muted semantics), shared global `span.token` styling, and CSP-safe highlighting across `SourceLines`, `DiffView`, `CommandBox`, and `ToolText` JSON inputs.\n- **Markdown-only `write`/`edit` permissions for built-in `plan` agent (`ref-config`, `ref-gui`, `docs`).**\n  - Updated the built-in `plan` agent to allow `write` and `edit` on `*.md` / `*.MD` files (such as design and plan documents) while keeping `delete` denied, `bash` gated behind `ask`, and blocking high-risk agent/config/instruction/skill Markdown paths (`.ref/*`, `.opencode/*`, `.claude/*`, `.agents/*`, `.config/ref/*`, `.config/opencode/*`, `AGENTS.md`, `CLAUDE.md`, `SKILL.md`, including Windows `\\` variants). Synced `PLAN_PROMPT`, bilingual docs, GUI agent summaries, and Simplified Chinese translations.\n\n---\n\n# ref 0.2.8-rc.1（简体中文）\n\n相比 `v0.2.7` 的本次改动：\n\n- **GUI 与 WebUI 实时段落级增量 Markdown 渲染（`ref-gui`、`ref-web`）。**\n  - **GUI：** 内置上游 `md4c 0.5.2`（含 HTML 实体解码），以块号边界增量导入器 `MarkdownDocument` 取代 Qt 全量 `setMarkdown()` 管线。流式输出时已定稿段落保持不动：选字不丢失、已定稿行内 LaTeX 公式在流式期间即时出图、行内代码完整继承标题/粗体/表头字号字重、图片安全转为普通链接且关闭 undo 栈防内存增长；彻底移除旧 `CjkEmphasisCleaner`、`InlineMathDecorator` 及预消毒缓存层。\n  - **WebUI：** 新增与 GUI 逐条对齐的安全切分（`streamCommit.ts`）与段落级增量渲染（`useIncrementalMarkdown.ts`），接入 `MarkdownBlock`、`ReasoningBlock` 与 `CompactionStreamBlock`，流式期间保持已定稿段落 DOM 节点稳定，流式结束时按需合并文末引用链接定义。\n- **流式渐进式 Math 与 Mermaid 渲染（`ref-gui`、`ref-web`）。**\n  - **GUI：** 在 `MathService` 与 `MermaidService` 中实现主线程按块槽位合并与节流试渲染（Math `180 ms`、Mermaid `250 ms`）；半截或非法中间帧自动跳过或静默忽略（不写缓存、不弹错误横幅），始终保留上一帧有效图像直至新有效帧到达或流式结束。\n  - **WebUI：** 为 `renderMathBlock` / `renderMermaidSvg` 新增 `{ cache: false }` 试渲染开关、花括号平衡与完整行前缀判定，在 `MathBlock` 与 `MermaidBlock` 中采用自适应节流（`clamp(4 * elapsed, minMs, 2000)`）保留上一帧有效 SVG，并支持流式期间切换源码/预览。\n- **工具视图代码语法高亮与选字复制（`ref-gui`、`ref-web`）。**\n  - **GUI：** 顶层链接 `KF6::SyntaxHighlighting`，新增同步双状态机高亮引擎 `code_highlighter`（20 万字符纯文本退化上限、仅非默认前景色覆盖）与 `LineViewDocument`（以单个像素对齐、支持鼠标选字复制的 `TextEdit` 取代逐行代码 `Text`，并规整 CRLF/Unicode 行分隔符防错位）；`CommandBox` 支持 Bash 高亮与选字并由 `PermissionSection` 复用；`OutputText` 按需挂载 `SyntaxHighlighter` 高亮 JSON 输入；全量接入 `read`、`grep`（上下文行保持弱化色）、`diff` 与工具 JSON 输入。\n  - **WebUI：** 新增行级 Shiki 高亮 `rowTokens.ts`（双通道 diff 隔离、Windows 反斜杠路径兼容、剥离默认前景色保留增删/弱化语义色）与全局 `span.token` 样式，安全接入 `SourceLines`、`DiffView`、`CommandBox` 与 `ToolText` JSON 输入并通过 HTML 惰性校验。\n- **内置 `plan` 智能体开放仅限 `.md` 写/改权限（`ref-config`、`ref-gui`、`docs`）。**\n  - 允许内置 `plan` 智能体创建/编辑 `*.md` / `*.MD` 文件（如方案与规划文档），同时保持禁止 `delete`、`bash` 需询问，并屏蔽高风险配置/智能体/指令/技能路径（`.ref/*`、`.opencode/*`、`.claude/*`、`.agents/*`、`.config/ref/*`、`.config/opencode/*`、`AGENTS.md`、`CLAUDE.md`、`SKILL.md`，含 Windows `\\` 变体）；同步更新提示词、双语文档、GUI 文案与中文翻译。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.2.8-rc.1-aarch64-apple-darwin.tar.gz",
+      "size": 73354351,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.1/ref-all-v0.2.8-rc.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "84f3f2604a23d2fd8d6d11bf5480e362f85ffbbd5c6f56a2e3bb570748084f5c"
+    },
+    {
+      "name": "ref-all-v0.2.8-rc.1-aarch64-pc-windows-msvc.zip",
+      "size": 64309691,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.1/ref-all-v0.2.8-rc.1-aarch64-pc-windows-msvc.zip",
+      "sha256": "3bb1b4b0ab13b97e4431e8853a73cb20efff69b660531208ac8f39bc20849915"
+    },
+    {
+      "name": "ref-all-v0.2.8-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 78490402,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.1/ref-all-v0.2.8-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "6686e9df1f6d6a8253002a468b6b536f3495b02f01b9dd4548d7c0c9f7c01582"
+    },
+    {
+      "name": "ref-all-v0.2.8-rc.1-x86_64-apple-darwin.tar.gz",
+      "size": 75240661,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.1/ref-all-v0.2.8-rc.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "6e0085480cb2e738ed7085072340c7a07de3f74ed4610da7255988152e9c0f48"
+    },
+    {
+      "name": "ref-all-v0.2.8-rc.1-x86_64-pc-windows-msvc.zip",
+      "size": 62343238,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.1/ref-all-v0.2.8-rc.1-x86_64-pc-windows-msvc.zip",
+      "sha256": "4ccf3ffc0fd39939efac32d0658f19f05229420e68f3d88c7bb40c907c318050"
+    },
+    {
+      "name": "ref-all-v0.2.8-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 79687234,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.1/ref-all-v0.2.8-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "5f97e9e3f0cd75cfb2ea5503ac07a8f3ec61d9ca9e0fcca5911c27e504e57bdb"
+    },
+    {
+      "name": "ref-gui-v0.2.8-rc.1-aarch64-apple-darwin.tar.gz",
+      "size": 61884644,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.1/ref-gui-v0.2.8-rc.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "40d82fc98bba1c7731ed4fa3e2c7d38c7e4571ededa20cf0a4ca8e566d2e45a6"
+    },
+    {
+      "name": "ref-gui-v0.2.8-rc.1-aarch64-pc-windows-msvc.zip",
+      "size": 53243812,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.1/ref-gui-v0.2.8-rc.1-aarch64-pc-windows-msvc.zip",
+      "sha256": "dde975f85a1ae1945175489c6b9c4b386f0ea4282e8b36bb6c6bb3b611d8fda4"
+    },
+    {
+      "name": "ref-gui-v0.2.8-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 66539291,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.1/ref-gui-v0.2.8-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "fb4cf154a93f2d3487cb9ad3a70db5e8740ca87a3adf34618cbc6c19d450181f"
+    },
+    {
+      "name": "ref-gui-v0.2.8-rc.1-x86_64-apple-darwin.tar.gz",
+      "size": 63189402,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.1/ref-gui-v0.2.8-rc.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "573f2f40e6579847bb2cea6e3620a08e08939c5cada5f67afb93fdcac27c4e70"
+    },
+    {
+      "name": "ref-gui-v0.2.8-rc.1-x86_64-pc-windows-msvc.zip",
+      "size": 51006322,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.1/ref-gui-v0.2.8-rc.1-x86_64-pc-windows-msvc.zip",
+      "sha256": "91ba984db1ac1f44884433e8b93af557085b79e0dfe77eb85a1b6033df40ea51"
+    },
+    {
+      "name": "ref-gui-v0.2.8-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 67221830,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.1/ref-gui-v0.2.8-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "cd8f20dd0998a7034e9e301129efdcd0b1fbba4f730eceae965c4ba11c77ce07"
+    },
+    {
+      "name": "ref-tui-v0.2.8-rc.1-aarch64-apple-darwin.tar.gz",
+      "size": 15056495,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.1/ref-tui-v0.2.8-rc.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "dc5dc8110fc7b9cad85e9e1f97e2ecffe5fbd09f233789128b4ed9bf2488fac9"
+    },
+    {
+      "name": "ref-tui-v0.2.8-rc.1-aarch64-pc-windows-msvc.zip",
+      "size": 14697220,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.1/ref-tui-v0.2.8-rc.1-aarch64-pc-windows-msvc.zip",
+      "sha256": "0fe93fc744d3ace406f37f2038ae8d60aedfa1ea1d3c2f0339001eba5e700b66"
+    },
+    {
+      "name": "ref-tui-v0.2.8-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 15706234,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.1/ref-tui-v0.2.8-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "35ef3e34ac9d1c39aa916e8f208271a067d3fc7c79bec318f1ee05d79b950b00"
+    },
+    {
+      "name": "ref-tui-v0.2.8-rc.1-x86_64-apple-darwin.tar.gz",
+      "size": 16136102,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.1/ref-tui-v0.2.8-rc.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "ff3ddefce97f6d096a7139a76a0e9bba7a513c1ac6deb62fde92e44f14523db5"
+    },
+    {
+      "name": "ref-tui-v0.2.8-rc.1-x86_64-pc-windows-msvc.zip",
+      "size": 15567832,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.1/ref-tui-v0.2.8-rc.1-x86_64-pc-windows-msvc.zip",
+      "sha256": "0cff532b9382fae5ecf961fbd737984051e66797bac2f06f597efe9a2d048ebf"
+    },
+    {
+      "name": "ref-tui-v0.2.8-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 16685568,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.1/ref-tui-v0.2.8-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "edd3b42ebffc3ca4efb01c9f7cc4079c4ef6657cfb0f5ec5cdd996b79d2a1161"
+    },
+    {
+      "name": "ref-web-v0.2.8-rc.1-aarch64-apple-darwin.tar.gz",
+      "size": 19453595,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.1/ref-web-v0.2.8-rc.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "b836e6e48b939ed2043a75c186504c34c96d4e10dc96fabe7a1e6c108f615cf1"
+    },
+    {
+      "name": "ref-web-v0.2.8-rc.1-aarch64-pc-windows-msvc.zip",
+      "size": 19039745,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.1/ref-web-v0.2.8-rc.1-aarch64-pc-windows-msvc.zip",
+      "sha256": "5f75f147b5aff95323114bdd6aa77b01fc0e3c482bccc754bc959722ba35436c"
+    },
+    {
+      "name": "ref-web-v0.2.8-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 19686241,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.1/ref-web-v0.2.8-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "1d21958bce0349a93036e4377d7c2893163e66b4c1d1c7f488bfa49eb44fca84"
+    },
+    {
+      "name": "ref-web-v0.2.8-rc.1-x86_64-apple-darwin.tar.gz",
+      "size": 20324574,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.1/ref-web-v0.2.8-rc.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "2ece11624a1e5ff6965eddd1f94433adc246f659043fe99b07fcd4cdfcaa3855"
+    },
+    {
+      "name": "ref-web-v0.2.8-rc.1-x86_64-pc-windows-msvc.zip",
+      "size": 19775304,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.1/ref-web-v0.2.8-rc.1-x86_64-pc-windows-msvc.zip",
+      "sha256": "333358c38a93af121245d0c7c3ae750ce41441f00a931a279140a909da2d4d3c"
+    },
+    {
+      "name": "ref-web-v0.2.8-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 20676084,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.1/ref-web-v0.2.8-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "9746502e9dfa473c89c54584b3ac44a7a6fb8d23aa124d16ed2ac89114fb7172"
+    }
+  ]
+}
