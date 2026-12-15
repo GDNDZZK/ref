@@ -423,12 +423,7 @@ Item {
 		id: expandActivationTimer
 		interval: root.expandActivationGuardMs
 		repeat: false
-		onTriggered: {
-			root.expandActivationPending = false
-			const pane = sessionPaneLoader.item as SessionPane
-			if (!floatingWindow.active && floatingWindow.visible && root.panelExpanded && root.activeSession !== null && !(pane && pane.pickerOpen))
-				root.dismissMiniComposer()
-		}
+		onTriggered: root.expandActivationPending = false
 	}
 
 	Timer {
@@ -1152,24 +1147,64 @@ Item {
 					}
 				}
 
+				// Use PointHandler (passive grab, leaves point.accepted = false) instead of
+				// TapHandler so mouse presses still reach MouseArea/TextEdit underneath.
 				Item {
 					anchors.fill: sessionPaneLoader
 					visible: root.activeSession !== null && root.panelExpanded
 
-					TapHandler {
+					PointHandler {
 						enabled: root.activeSession !== null && (floatingWindow.active || root.composerDismissed)
 						acceptedButtons: Qt.LeftButton
-						gesturePolicy: TapHandler.DragThreshold
-						onTapped: eventPoint => {
+						target: null
+
+						property bool tracking: false
+						property bool pressInteractive: false
+						property bool pressDismissed: false
+						property point pressScenePos: Qt.point(0, 0)
+
+						onCanceled: {
+							tracking = false
+							pressInteractive = false
+						}
+						onEnabledChanged: {
+							if (!enabled) {
+								tracking = false
+								pressInteractive = false
+							}
+						}
+						onActiveChanged: {
+							if (active) {
+								const pane = sessionPaneLoader.item as SessionPane
+								if (!pane) {
+									tracking = false
+									return
+								}
+								tracking = true
+								pressDismissed = root.composerDismissed
+								pressScenePos = point.scenePressPosition
+								pressInteractive = pane.hasInteractiveHitAt(pressScenePos, pressDismissed)
+								return
+							}
+							if (!tracking)
+								return
+							tracking = false
+							const ignoredOnPress = pressInteractive
+							pressInteractive = false
+							if (ignoredOnPress)
+								return
+							const releaseScenePos = point.scenePosition
+							if (Math.hypot(releaseScenePos.x - pressScenePos.x, releaseScenePos.y - pressScenePos.y) > Application.styleHints.startDragDistance)
+								return
 							const pane = sessionPaneLoader.item as SessionPane
 							if (!pane)
 								return
 							if (root.composerDismissed) {
-								if (root.isSummonTapInPane(pane, eventPoint.scenePosition))
+								if (root.isSummonTapInPane(pane, releaseScenePos))
 									root.summonMiniComposer()
 								return
 							}
-							if (!pane.hasInteractiveHitAt(eventPoint.scenePosition))
+							if (!pressDismissed && !pane.hasInteractiveHitAt(releaseScenePos))
 								root.dismissMiniComposer()
 						}
 					}

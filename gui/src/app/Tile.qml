@@ -389,18 +389,50 @@ Item {
 			keysEnabled: tile.focused || tile.expanded
 			composerShown: tile.focused || tile.expanded
 		}
-		// A click anywhere in an unfocused pane focuses the tile, and its input box. The overlay
-		// sits in front so that it sees the press first while letting selectable text and buttons
-		// handle the click as well.
+		// A click anywhere in an unfocused pane focuses the tile, and its input box. Use
+		// PointHandler (passive grab, leaves point.accepted = false) instead of TapHandler:
+		// TapHandler keeps mouse presses accepted, making QQuickDeliveryAgent set handlersOnly
+		// and blocking MouseArea/TextEdit interaction underneath.
 		Item {
 			anchors.fill: pane
 
-			TapHandler {
+			PointHandler {
 				enabled: !tile.focused
 				acceptedButtons: Qt.LeftButton
-				gesturePolicy: TapHandler.DragThreshold
-				onTapped: eventPoint => {
-					if (pane.hasInteractiveHitAt(eventPoint.scenePosition, true))
+				target: null
+
+				property bool tracking: false
+				property bool pressInteractive: false
+				property point pressScenePos: Qt.point(0, 0)
+
+				onCanceled: {
+					tracking = false
+					pressInteractive = false
+				}
+				onEnabledChanged: {
+					if (!enabled) {
+						tracking = false
+						pressInteractive = false
+					}
+				}
+				onActiveChanged: {
+					if (active) {
+						tracking = true
+						pressScenePos = point.scenePressPosition
+						pressInteractive = pane.hasInteractiveHitAt(pressScenePos, true)
+						return
+					}
+					if (!tracking)
+						return
+					tracking = false
+					const ignoredOnPress = pressInteractive
+					pressInteractive = false
+					if (ignoredOnPress)
+						return
+					const releaseScenePos = point.scenePosition
+					if (Math.hypot(releaseScenePos.x - pressScenePos.x, releaseScenePos.y - pressScenePos.y) > Application.styleHints.startDragDistance)
+						return
+					if (pane.hasInteractiveHitAt(releaseScenePos, true))
 						return
 					Workspace.focusTile(tile.sessionId)
 					pane.focusInput()

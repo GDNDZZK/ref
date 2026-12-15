@@ -9450,9 +9450,9 @@ void TestMainWindow::floatingInactiveOrDismissedAllowsPaneInteractionWithoutSumm
 	ballWin->requestActivate();
 	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, QPoint(28, 28), 20);
 	QTRY_VERIFY(ballWin->width() == 380 && ballWin->height() == 520 && panelRoot->isVisible());
-	QTRY_VERIFY(qAbs(panelRoot->scale() - 1.0) < 0.001 && panelRoot->opacity() > 0.999);
 	ballWin->requestActivate();
 	QTRY_VERIFY(ballWin->isActive());
+	QTRY_VERIFY(qAbs(panelRoot->scale() - 1.0) < 0.001 && panelRoot->opacity() > 0.999);
 
 	QQuickItem* pane = nullptr;
 	QQuickItem* chatView = nullptr;

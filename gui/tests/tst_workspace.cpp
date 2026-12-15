@@ -3189,6 +3189,7 @@ void TestWorkspace::updateStatusReleasesPaginationAndParseRichContent()
 	QTRY_COMPARE(f.stub.requests(u"list_releases"_s).size(), 3);
 	QVERIFY(f.stub.requests(u"list_releases"_s).last().value(u"include_prerelease"_s).toBool());
 	QCOMPARE(f.stub.requests(u"list_releases"_s).last().value(u"summary_only"_s).toBool(), true);
+	QTRY_VERIFY(!f.workspace->releasesLoading());
 
 	// 4) On-demand single release notes fetch does NOT cache across repeated calls.
 	f.workspace->loadReleaseNotes(u"v0.25.0"_s);
