@@ -1,0 +1,154 @@
+{
+  "tag": "v0.2.8-rc.2",
+  "name": "v0.2.8-rc.2",
+  "published_at": "2026-12-15T11:39:32Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.8-rc.2",
+  "body": "# ref 0.2.8-rc.2\n\nChanges since `v0.2.8-rc.1`:\n\n- **Linux desktop system proxy detection (`ref-sys`, `ref-llm`, `ref-tools`, `ref-mcp`, `ref-update`).**\n  - Reads GNOME (`gsettings`) and KDE (`kioslaverc`) manual HTTP/HTTPS/SOCKS proxy settings and bypass lists on Linux when proxy environment variables are unset, and wires Linux desktop proxy resolution into LLM clients, web tools, MCP transports, and the GitHub self-updater.\n- **Interact with controls & scrollbars in split view and floating window without expanding the composer (`ref-gui`, `ref-web`).**\n  - **GUI:** Extracted shared interactive hit-testing (`SessionPane.hasInteractiveHitAt`) and replaced pane overlay `TapHandler`s with passive `PointHandler`s in `Tile` and `FloatingBallWindow`, letting buttons, tool/reasoning folds, scrollbars (`chatScrollBar`), links, and text selection work natively inside unfocused split tiles and inactive/dismissed floating panels without popping open the composer. Leaving an expanded floating panel automatically keeps the composer dismissed on return (except while an attachment file picker is open) until explicitly summoned.\n  - **WebUI:** Removed eager `pointerdown` focus in `SplitTile` and added interactive target, custom/native scrollbar, pointer-drag, and in-tile selection detection so interacting with controls inside a tile never toggles composer focus.\n- **Bundled release catalog in update checks & agent variant alignment (`ref-update`, `ref-server`, `ref-tui`, `ref-gui`, `ref-web`).**\n  - Bundled the summary release catalog into `CheckUpdate` responses to eliminate redundant catalog fetches across TUI, GUI, and WebUI, and removed the redundant `Loading release notes…` toast when opening release notes in TUI.\n  - Merged configured `agent.variant` into `AgentInfo.model` returned by `GetConfig` and cleared `draft.variant` when switching agents in a TUI draft so each agent's default variant applies cleanly.\n- **WebUI icon & button animation alignment with GUI (`ref-web`).**\n  - Aligned `AnimatedIcon`, `CircleButton`, `SendButton`, `ThemeToggle`, and `ImageLightbox` hover/press/state animations (bell/bell-off SVG morph, pin hysteresis, folder flap, arrow-down landing bar, retry spin) and `prefers-reduced-motion` behavior with GUI.\n- **Tool view & display fixes (`ref-tui`, `ref-gui`, `ref-web`, `ref-server`).**\n  - Show diff-only output for `write` and `edit` tool calls across TUI, GUI, and WebUI when a diff is available, omitting redundant raw content fields.\n  - Fixed GUI `LineView` exact content width, 4-space tab stop alignment, and Linux `FontMetrics` binding; matched Mermaid card background to code cards; ignored inherited external `QT_SCALE_FACTOR` when spawning or relaunching GUI; fixed TUI Thought header hover arrow rendering.\n\n---\n\n# ref 0.2.8-rc.2（简体中文）\n\n相比 `v0.2.8-rc.1` 的本次改动：\n\n- **Linux 桌面系统代理自动读取（`ref-sys`、`ref-llm`、`ref-tools`、`ref-mcp`、`ref-update`）。**\n  - 在未显式配置代理环境变量时，自动读取 Linux GNOME（`gsettings`）与 KDE（`kioslaverc`）的手动 HTTP/HTTPS/SOCKS 系统代理及忽略主机列表，并统一接入模型请求、工具抓包、MCP 客户端与 GitHub 自更新器。\n- **分屏与悬浮小窗模式支持直接交互控件且不误展开输入框（`ref-gui`、`ref-web`）。**\n  - **GUI：** 在 `SessionPane` 抽取共享交互命中检测（`hasInteractiveHitAt`），并将 `Tile` 与 `FloatingBallWindow` 的覆盖层 `TapHandler` 替换为被动 `PointHandler`，使未聚焦分屏与失焦/收起态悬浮小窗内的按钮、工具/思考块折叠、滚动条（`chatScrollBar`）、链接与拖选文字均可直接原生交互而不展开输入框；悬浮小窗失焦后自动保持输入框收起（打开文件选择器时例外），返回点击控件不再误弹输入框。\n  - **WebUI：** 移除 `SplitTile` 按下即抢先聚焦的逻辑，完整识别交互控件、自定义/原生滚动条、按下拖出及当前分屏选字状态，交互期间不触发输入框展开或收起。\n- **更新检查附带版本目录与智能体 variant 修复（`ref-update`、`ref-server`、`ref-tui`、`ref-gui`、`ref-web`）。**\n  - 在 `CheckUpdate` 响应中直接附带版本摘要目录，减少 TUI、GUI 与 WebUI 打开更新/版本列表时的重复请求；同时移除 TUI 查看版本说明时多余的 `Loading release notes…` Toast 提示。\n  - `GetConfig` 返回的 `AgentInfo.model` 合并智能体配置的 `variant`，并在 TUI 草稿切换智能体时清空 `draft.variant`，确保新智能体的默认变体正常生效。\n- **WebUI 图标与按钮动画对齐 GUI（`ref-web`）。**\n  - 将 `AnimatedIcon`、`CircleButton`、`SendButton`、`ThemeToggle` 与 `ImageLightbox` 的悬停/按压/状态过渡动画（铃铛变形、置顶迟滞、文件夹翻页、回底箭头落条、重试旋转）及减弱动态效果支持与 GUI 逐项对齐。\n- **工具视图与显示细节修复（`ref-tui`、`ref-gui`、`ref-web`、`ref-server`）。**\n  - TUI、GUI 与 WebUI 三端在 `write`/`edit` 工具存在 diff 时仅展示 diff，不再重复展示原始字段内容。\n  - 修复 GUI `LineView` 内容宽度贴合、4 空格制表符对齐及 Linux `FontMetrics` 依赖绑定；统一 Mermaid 卡片与代码卡片背景色；启动与重启 GUI 时忽略外部残留的 `QT_SCALE_FACTOR` 环境变量；修复 TUI 思考块（Thought）悬停展开箭头显示问题。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.2.8-rc.2-aarch64-apple-darwin.tar.gz",
+      "size": 73397358,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.2/ref-all-v0.2.8-rc.2-aarch64-apple-darwin.tar.gz",
+      "sha256": "45f2cfcacaedb827f0b5778f2fc3053ef661fe7698c1abba781f420c3080df4c"
+    },
+    {
+      "name": "ref-all-v0.2.8-rc.2-aarch64-pc-windows-msvc.zip",
+      "size": 64317471,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.2/ref-all-v0.2.8-rc.2-aarch64-pc-windows-msvc.zip",
+      "sha256": "0a40a70c680ad4d741a1ff77bbbbeda2a24d704759f5c3737c3a1217985175d8"
+    },
+    {
+      "name": "ref-all-v0.2.8-rc.2-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 78591516,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.2/ref-all-v0.2.8-rc.2-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "0ee654d79bb23ab1677d0f4df2e57ee7cdf2ac48f55df675b6d6c72a853c9e74"
+    },
+    {
+      "name": "ref-all-v0.2.8-rc.2-x86_64-apple-darwin.tar.gz",
+      "size": 75272734,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.2/ref-all-v0.2.8-rc.2-x86_64-apple-darwin.tar.gz",
+      "sha256": "20a9dfad10124a58c3bad239af35b2bb4288f9c10d0376a187c4bef3ca268106"
+    },
+    {
+      "name": "ref-all-v0.2.8-rc.2-x86_64-pc-windows-msvc.zip",
+      "size": 62382364,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.2/ref-all-v0.2.8-rc.2-x86_64-pc-windows-msvc.zip",
+      "sha256": "165d5fb0fa5ade71522565f0addf70417b09015bcea6717f6293c9ab556234ec"
+    },
+    {
+      "name": "ref-all-v0.2.8-rc.2-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 79765769,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.2/ref-all-v0.2.8-rc.2-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "cc5a3b5204fda98e6e9cfe88a24441375084cc6e73d912cbdbd0a04fa341bfda"
+    },
+    {
+      "name": "ref-gui-v0.2.8-rc.2-aarch64-apple-darwin.tar.gz",
+      "size": 61899809,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.2/ref-gui-v0.2.8-rc.2-aarch64-apple-darwin.tar.gz",
+      "sha256": "77ed12c5d4234ad95ac90074d300ce0f89456d83315e8039e0875d6db235770c"
+    },
+    {
+      "name": "ref-gui-v0.2.8-rc.2-aarch64-pc-windows-msvc.zip",
+      "size": 53229674,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.2/ref-gui-v0.2.8-rc.2-aarch64-pc-windows-msvc.zip",
+      "sha256": "f848866ea269f4f9d4d27ccc393b1c4a7b0ee791d7b4470c6ec6915758745c0a"
+    },
+    {
+      "name": "ref-gui-v0.2.8-rc.2-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 66595630,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.2/ref-gui-v0.2.8-rc.2-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "23e8f2fb99b964875d99b58bb85161dd15f2f3bbf57fe42d48f586bb9e957793"
+    },
+    {
+      "name": "ref-gui-v0.2.8-rc.2-x86_64-apple-darwin.tar.gz",
+      "size": 63201067,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.2/ref-gui-v0.2.8-rc.2-x86_64-apple-darwin.tar.gz",
+      "sha256": "c05aeb68c2b0d29c75b31ee819961464cd6ae1291f3441e82813a1290d6fa6af"
+    },
+    {
+      "name": "ref-gui-v0.2.8-rc.2-x86_64-pc-windows-msvc.zip",
+      "size": 51012128,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.2/ref-gui-v0.2.8-rc.2-x86_64-pc-windows-msvc.zip",
+      "sha256": "af14dc2b36415aab3aa2cd9d028b4b2dd3e7bcc36648366f5fd74644a940b075"
+    },
+    {
+      "name": "ref-gui-v0.2.8-rc.2-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 67272486,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.2/ref-gui-v0.2.8-rc.2-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "86cc727dc09de7ac1fd764dbd5df410f5394be582b492b3127742bbe8f40518b"
+    },
+    {
+      "name": "ref-tui-v0.2.8-rc.2-aarch64-apple-darwin.tar.gz",
+      "size": 15060634,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.2/ref-tui-v0.2.8-rc.2-aarch64-apple-darwin.tar.gz",
+      "sha256": "e844f90d144eddc3a0c9a1f739981103c2f1691af9a6a0444abe8515a913f72a"
+    },
+    {
+      "name": "ref-tui-v0.2.8-rc.2-aarch64-pc-windows-msvc.zip",
+      "size": 14681906,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.2/ref-tui-v0.2.8-rc.2-aarch64-pc-windows-msvc.zip",
+      "sha256": "37248a0abce7d9cc0723b12d6a426c0df35c36676cbd1e593b74b2e3b968e680"
+    },
+    {
+      "name": "ref-tui-v0.2.8-rc.2-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 15764938,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.2/ref-tui-v0.2.8-rc.2-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "7d909717310515f6e7105ef081604a3d4d567d6081cf402110367c39c05de3fb"
+    },
+    {
+      "name": "ref-tui-v0.2.8-rc.2-x86_64-apple-darwin.tar.gz",
+      "size": 16137654,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.2/ref-tui-v0.2.8-rc.2-x86_64-apple-darwin.tar.gz",
+      "sha256": "1ded285b4f46f9d005b40e0a2820ee0dab3aa5f5af68d90a80b4708102d653b9"
+    },
+    {
+      "name": "ref-tui-v0.2.8-rc.2-x86_64-pc-windows-msvc.zip",
+      "size": 15581433,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.2/ref-tui-v0.2.8-rc.2-x86_64-pc-windows-msvc.zip",
+      "sha256": "fbd693b4c65e7739e4ecf670abbb11ccb363c44e6cdad6846b855fde8bf47f3e"
+    },
+    {
+      "name": "ref-tui-v0.2.8-rc.2-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 16734535,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.2/ref-tui-v0.2.8-rc.2-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "72d191d656f448175f1c521a2c5ae2ad9afb59a06d60b6aa22884165122b0d2c"
+    },
+    {
+      "name": "ref-web-v0.2.8-rc.2-aarch64-apple-darwin.tar.gz",
+      "size": 19490707,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.2/ref-web-v0.2.8-rc.2-aarch64-apple-darwin.tar.gz",
+      "sha256": "87cb85fd0161aecc1484db90591b8618b11232becbd1e86c8267293d835dc697"
+    },
+    {
+      "name": "ref-web-v0.2.8-rc.2-aarch64-pc-windows-msvc.zip",
+      "size": 19038837,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.2/ref-web-v0.2.8-rc.2-aarch64-pc-windows-msvc.zip",
+      "sha256": "0c91befcd8f4c3b23ff038d4e0494ec30982619f11c841132b5b37382c61a35e"
+    },
+    {
+      "name": "ref-web-v0.2.8-rc.2-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 19745489,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.2/ref-web-v0.2.8-rc.2-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "85b60afb5766ee6a6fc7bc15b4b88ca391eb45c05b295f36f84a08f54b1da55d"
+    },
+    {
+      "name": "ref-web-v0.2.8-rc.2-x86_64-apple-darwin.tar.gz",
+      "size": 20346551,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.2/ref-web-v0.2.8-rc.2-x86_64-apple-darwin.tar.gz",
+      "sha256": "3ffd7186a649638500a9699f42bea38f231a4dee65f411a28541380899d658de"
+    },
+    {
+      "name": "ref-web-v0.2.8-rc.2-x86_64-pc-windows-msvc.zip",
+      "size": 19789487,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.2/ref-web-v0.2.8-rc.2-x86_64-pc-windows-msvc.zip",
+      "sha256": "733cd945e719b1901d1c40821eec1a6aad2b08e42a043bc5575cf23b1719289b"
+    },
+    {
+      "name": "ref-web-v0.2.8-rc.2-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 20730586,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.2/ref-web-v0.2.8-rc.2-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "4a99f8d069b870a4b8f532483dd63b142fb740596875aa5f9e3e2fc4cdad352f"
+    }
+  ]
+}
