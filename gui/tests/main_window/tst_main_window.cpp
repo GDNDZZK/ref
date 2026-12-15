@@ -9579,6 +9579,14 @@ void TestMainWindow::floatingInactiveOrDismissedAllowsPaneInteractionWithoutSumm
 		return;
 	}
 
+	toolBlock = nullptr;
+	QTRY_VERIFY([&] {
+		toolBlock = findItem(pane, [](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("ToolBlock_QMLTYPE")
+			       && item->property("callId").toString() == u"c_float_tool"_s;
+		});
+		return toolBlock != nullptr && toolBlock->isVisible() && toolBlock->property("expanded").toBool();
+	}());
 	const QPoint toolHeaderPt2 = toolBlock->mapToScene(QPointF(toolBlock->width() / 2.0, 19.0)).toPoint();
 	QTest::mouseMove(ballWin, toolHeaderPt2);
 	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, toolHeaderPt2, 20);
