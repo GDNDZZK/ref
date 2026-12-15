@@ -173,7 +173,7 @@ void MarkdownDocument::setTextColor(const QColor& color)
 		return;
 	}
 	m_textColor = color;
-	renderCommittedMath();
+	renderPendingMath();
 	emit textColorChanged();
 }
 
@@ -185,7 +185,7 @@ void MarkdownDocument::setFontSize(qreal fontSize)
 		return;
 	}
 	m_fontSize = sanitized;
-	renderCommittedMath();
+	renderPendingMath();
 	emit fontSizeChanged();
 }
 
@@ -197,7 +197,7 @@ void MarkdownDocument::setDevicePixelRatio(qreal dpr)
 		return;
 	}
 	m_devicePixelRatio = sanitized;
-	renderCommittedMath();
+	renderPendingMath();
 	emit devicePixelRatioChanged();
 }
 
@@ -222,7 +222,7 @@ void MarkdownDocument::setMathService(QObject* service)
 	{
 		connect(m_mathService, &refgui::math::MathService::formulaFinished, this, &MarkdownDocument::onFormulaFinished);
 	}
-	renderCommittedMath();
+	renderPendingMath();
 	emit mathServiceChanged();
 }
 
@@ -231,7 +231,6 @@ void MarkdownDocument::resetImportState()
 	m_importedSource.clear();
 	m_committedOffset = 0;
 	m_tailBlockNumber = 0;
-	m_tailNextBlockNumber = 0;
 	m_context = {};
 	m_committedMath.clear();
 	m_tailMath.clear();
@@ -245,38 +244,51 @@ void MarkdownDocument::fullImport()
 	}
 
 	m_context = refgui::session::importContextFor(m_source);
-	const qsizetype commit = m_streaming ? refgui::session::findSafeCommitOffset(m_source) : m_source.size();
+	const bool singlePass = !m_streaming && refgui::session::hasLinkReferenceDefinition(m_source);
+	const qsizetype commit = singlePass ? 0 : refgui::session::findSafeCommitOffset(m_source);
 	const refgui::session::MarkdownStyle style = currentStyle();
 
-	const refgui::session::ImportResult committedResult = refgui::session::importMarkdown(
-		m_textDocument,
-		QStringView(m_source).first(commit),
-		style,
-		m_context);
-	m_tailBlockNumber = committedResult.nextBlockNumber;
-	m_committedMath = makeMathSpans(committedResult.inlineMath);
-
-	const QStringView tail = QStringView(m_source).sliced(commit);
-	if(!tail.isEmpty())
+	if(commit == 0)
 	{
-		const refgui::session::ImportResult tailResult = refgui::session::appendMarkdown(
+		const refgui::session::ImportResult result = refgui::session::importMarkdown(
 			m_textDocument,
-			m_tailBlockNumber,
-			tail,
+			m_source,
 			style,
 			m_context);
-		m_tailMath = makeMathSpans(tailResult.inlineMath);
-		m_tailNextBlockNumber = tailResult.nextBlockNumber;
+		m_tailBlockNumber = 0;
+		m_committedMath.clear();
+		m_tailMath = makeMathSpans(result.inlineMath);
 	}
 	else
 	{
-		m_tailMath.clear();
-		m_tailNextBlockNumber = m_tailBlockNumber;
+		const refgui::session::ImportResult committedResult = refgui::session::importMarkdown(
+			m_textDocument,
+			QStringView(m_source).first(commit),
+			style,
+			m_context);
+		m_tailBlockNumber = committedResult.nextBlockNumber;
+		m_committedMath = makeMathSpans(committedResult.inlineMath);
+
+		const QStringView tail = QStringView(m_source).sliced(commit);
+		if(!tail.isEmpty())
+		{
+			const refgui::session::ImportResult tailResult = refgui::session::appendMarkdown(
+				m_textDocument,
+				m_tailBlockNumber,
+				tail,
+				style,
+				m_context);
+			m_tailMath = makeMathSpans(tailResult.inlineMath);
+		}
+		else
+		{
+			m_tailMath.clear();
+		}
 	}
 
 	m_committedOffset = commit;
 	m_importedSource = m_source;
-	renderCommittedMath();
+	renderPendingMath();
 }
 
 void MarkdownDocument::update()
@@ -296,18 +308,17 @@ void MarkdownDocument::update()
 		return;
 	}
 
-	if(!m_streaming && m_source == m_importedSource)
+	if(m_source == m_importedSource)
 	{
-		m_committedMath.append(std::move(m_tailMath));
-		m_tailMath.clear();
-		m_committedOffset = m_source.size();
-		m_tailBlockNumber = m_tailNextBlockNumber;
-		renderCommittedMath();
+		if(!m_streaming)
+		{
+			renderPendingMath();
+		}
 		return;
 	}
 
 	const QStringView tail = QStringView(m_source).sliced(m_committedOffset);
-	const qsizetype delta = m_streaming ? refgui::session::findSafeCommitOffset(tail) : tail.size();
+	const qsizetype delta = refgui::session::findSafeCommitOffset(tail);
 	if(!tail.isEmpty())
 	{
 		const refgui::session::MarkdownStyle style = currentStyle();
@@ -334,34 +345,40 @@ void MarkdownDocument::update()
 				style,
 				m_context);
 			m_tailMath = makeMathSpans(tailResult.inlineMath);
-			m_tailNextBlockNumber = tailResult.nextBlockNumber;
 		}
 		else
 		{
 			m_tailMath.clear();
-			m_tailNextBlockNumber = m_tailBlockNumber;
 		}
 		editCursor.endEditBlock();
 	}
 
 	m_committedOffset += delta;
 	m_importedSource = m_source;
-	renderCommittedMath();
+	renderPendingMath();
 }
 
-void MarkdownDocument::renderCommittedMath()
+void MarkdownDocument::renderPendingMath()
 {
-	if(!m_completed || !m_enabled || !m_textDocument || !m_mathService || !m_mathService->isAvailable() || m_committedMath.isEmpty())
+	if(!m_completed || !m_enabled || !m_textDocument || !m_mathService || !m_mathService->isAvailable()
+	   || (m_committedMath.isEmpty() && (m_streaming || m_tailMath.isEmpty())))
 	{
 		return;
 	}
 
 	const QString fgHex = effectiveFgHex();
 	QSet<QString> requestedKeys;
-
-	for(qsizetype i = 0; i < m_committedMath.size(); ++i)
+	renderMathSpans(m_committedMath, fgHex, requestedKeys);
+	if(!m_streaming)
 	{
-		MathSpan& span = m_committedMath[i];
+		renderMathSpans(m_tailMath, fgHex, requestedKeys);
+	}
+}
+
+void MarkdownDocument::renderMathSpans(QList<MathSpan>& spans, const QString& fgHex, QSet<QString>& requestedKeys)
+{
+	for(MathSpan& span : spans)
+	{
 		const qreal fontPx = scaledFontSizePx(m_fontSize, span.cursor.charFormat());
 		const QString key = m_mathService->keyFor(span.tex, fgHex, fontPx, false);
 		span.currentKey = key;
@@ -369,7 +386,7 @@ void MarkdownDocument::renderCommittedMath()
 		{
 			if(cached->ok)
 			{
-				applySpanImage(m_committedMath[i], key, cached->svg, cached->logicalSize);
+				applySpanImage(span, key, cached->svg, cached->logicalSize);
 			}
 			continue;
 		}
@@ -433,16 +450,23 @@ void MarkdownDocument::applySpanImage(MathSpan& span, const QString& key, const 
 
 void MarkdownDocument::onFormulaFinished(const QString& key, bool ok, const QByteArray& svg, const QSizeF& logicalSize, const QString& /*error*/)
 {
-	if(!ok || !m_enabled || !m_textDocument || m_committedMath.isEmpty())
+	if(!ok || !m_enabled || !m_textDocument || (m_committedMath.isEmpty() && (m_streaming || m_tailMath.isEmpty())))
 	{
 		return;
 	}
-	for(qsizetype i = 0; i < m_committedMath.size(); ++i)
-	{
-		if(m_committedMath[i].currentKey == key)
+	const auto applyMatching = [this, &key, &svg, &logicalSize](QList<MathSpan>& spans) {
+		for(MathSpan& span : spans)
 		{
-			applySpanImage(m_committedMath[i], key, svg, logicalSize);
+			if(span.currentKey == key)
+			{
+				applySpanImage(span, key, svg, logicalSize);
+			}
 		}
+	};
+	applyMatching(m_committedMath);
+	if(!m_streaming)
+	{
+		applyMatching(m_tailMath);
 	}
 }
 

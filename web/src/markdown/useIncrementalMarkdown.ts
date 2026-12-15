@@ -53,8 +53,13 @@ export function useIncrementalMarkdown(
       }
     }
 
-    if (streaming) {
-      wasStreaming = true
+    if (!streaming && hasLinkReferenceDefinition(text)) {
+      committed = []
+      committedOffset = 0
+      wasStreaming = false
+      segments.value = [{ key: 0, html: renderMarkdown(text, isDark) }]
+    } else {
+      if (streaming) wasStreaming = true
       const tail = text.slice(committedOffset)
       const delta = findSafeCommitOffset(tail)
       if (delta > 0) {
@@ -73,21 +78,6 @@ export function useIncrementalMarkdown(
         nextSegments.push({ key: nextKey, html: tailHtml })
       }
       segments.value = nextSegments
-    } else if (hasLinkReferenceDefinition(text)) {
-      committed = []
-      committedOffset = 0
-      wasStreaming = false
-      segments.value = [{ key: 0, html: renderMarkdown(text, isDark) }]
-    } else {
-      const rest = text.slice(committedOffset)
-      committedOffset = text.length
-      if (rest.trim() !== '') {
-        const html = renderMarkdown(rest, isDark)
-        if (html.trim() !== '') {
-          committed.push({ key: nextKey++, source: rest, html })
-        }
-      }
-      segments.value = committed.map(({ key, html }) => ({ key, html }))
     }
 
     lastText = text

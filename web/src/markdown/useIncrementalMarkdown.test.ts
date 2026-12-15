@@ -199,4 +199,41 @@ describe('useIncrementalMarkdown', () => {
     await nextTick()
     expect(segments.value).toEqual([])
   })
+
+  it('tailCharsAfterStreamEndStayInSameSegment', async () => {
+    const { state, segments } = setupIncremental({
+      text: '- item 1\n- item 2\n\n并重跑 Flyway 双跑和全',
+      streaming: true,
+    })
+
+    expect(segments.value).toHaveLength(2)
+    const listKey = segments.value[0]!.key
+    const tailKey = segments.value[1]!.key
+
+    state.streaming = false
+    await nextTick()
+    expect(segments.value).toHaveLength(2)
+    expect(segments.value[0]!.key).toBe(listKey)
+    expect(segments.value[1]!.key).toBe(tailKey)
+
+    for (const ch of ['量', '单', '测', '。']) {
+      state.text += ch
+      await nextTick()
+      expect(segments.value).toHaveLength(2)
+      expect(segments.value[0]!.key).toBe(listKey)
+      expect(segments.value[1]!.key).toBe(tailKey)
+    }
+    expect(segments.value[1]!.html).toBe('<p>并重跑 Flyway 双跑和全量单测。</p>')
+
+    state.text += '\n\n后续段落'
+    await nextTick()
+    expect(segments.value).toHaveLength(3)
+    expect(segments.value[0]!.key).toBe(listKey)
+    expect(segments.value[1]!.key).toBe(tailKey)
+    expect(segments.value[1]!.html).toBe('<p>并重跑 Flyway 双跑和全量单测。\n\n</p>')
+    expect(segments.value[2]!.key).not.toBe(tailKey)
+    expect(segments.value[2]!.html).toBe('<p>后续段落</p>')
+    const listRenderCalls = renderSpy.mock.calls.filter(([src]) => src === '- item 1\n- item 2\n\n')
+    expect(listRenderCalls).toHaveLength(1)
+  })
 })

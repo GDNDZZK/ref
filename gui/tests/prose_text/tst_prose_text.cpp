@@ -221,6 +221,9 @@ private slots:
 	void noUndoGrowth();
 	void mathImageDoesNotCorruptTail();
 	void themeChangeReimports();
+	void trailingCharsAfterStreamingEndsStayInSameBlock();
+	void tailInlineMathRendersAfterStreamingEndsAndAppendsCleanly();
+	void linkReferenceDefinitionResolvesAcrossBlocksWhenStreamingEnds();
 };
 
 void TestProseText::initTestCase()
@@ -725,6 +728,114 @@ void TestProseText::themeChangeReimports()
 	QCOMPARE(anchorColor(), QColor(u"#356889"_s));
 	QVERIFY(QMetaObject::invokeMethod(f.prose, "setDarkTheme", Q_ARG(QVariant, true)));
 	QCOMPARE(anchorColor(), QColor(u"#7aa2f7"_s));
+	QVERIFY2(f.warningSpy->isEmpty(), "ProseText emitted unexpected QML warnings");
+}
+
+void TestProseText::trailingCharsAfterStreamingEndsStayInSameBlock()
+{
+	ProseFixture f;
+	QVERIFY(f.create(MarkdownProseQml));
+	f.prose->setProperty("streaming", true);
+
+	QString source = u"- 第一项\n- 第二项\n\n并重跑 Flyway 双跑和全"_s;
+	f.prose->setProperty("markdownSource", source);
+	QCOMPARE(f.doc->blockCount(), 3);
+	QCOMPARE(f.doc->findBlockByNumber(2).text(), u"并重跑 Flyway 双跑和全"_s);
+
+	f.prose->setProperty("streaming", false);
+	QCOMPARE(f.doc->blockCount(), 3);
+
+	const QString suffix = u"量单测。"_s;
+	for(const QChar ch : suffix)
+	{
+		source += ch;
+		f.prose->setProperty("markdownSource", source);
+		QCOMPARE(f.doc->blockCount(), 3);
+	}
+	QCOMPARE(f.doc->findBlockByNumber(2).text(), u"并重跑 Flyway 双跑和全量单测。"_s);
+
+	const QString nextParagraph = u"\n\n新段"_s;
+	for(const QChar ch : nextParagraph)
+	{
+		source += ch;
+		f.prose->setProperty("markdownSource", source);
+	}
+	QCOMPARE(f.doc->blockCount(), 4);
+	QCOMPARE(f.doc->findBlockByNumber(2).text(), u"并重跑 Flyway 双跑和全量单测。"_s);
+	QCOMPARE(f.doc->findBlockByNumber(3).text(), u"新段"_s);
+	QVERIFY2(f.warningSpy->isEmpty(), "ProseText emitted unexpected QML warnings");
+}
+
+void TestProseText::tailInlineMathRendersAfterStreamingEndsAndAppendsCleanly()
+{
+	refgui::math::MathService service;
+	if(!service.isAvailable())
+	{
+		QVERIFY2(qEnvironmentVariableIntValue("REF_GUI_REQUIRE_MATH") == 0,
+		         "Math bundle mathjax-svg.global.js is required when REF_GUI_REQUIRE_MATH is set");
+		QSKIP("Math bundle mathjax-svg.global.js is not embedded");
+	}
+
+	ProseFixture f;
+	QVERIFY(f.create(MarkdownProseQml, &service));
+	f.prose->setProperty("streaming", true);
+	QString source = u"- 列表项\n\n尾段 $x^2$"_s;
+	f.prose->setProperty("markdownSource", source);
+	QCOMPARE(f.doc->blockCount(), 2);
+	QVERIFY(!findFirstImageFormat(f.doc).has_value());
+
+	f.prose->setProperty("streaming", false);
+	QTRY_VERIFY_WITH_TIMEOUT(findFirstImageFormat(f.doc).has_value(), MathWaitTimeoutMs);
+	QCOMPARE(f.doc->blockCount(), 2);
+	QCOMPARE(f.doc->findBlockByNumber(1).text(), u"尾段 \uFFFC"_s);
+
+	const QString tailChars = u" 后字"_s;
+	for(const QChar ch : tailChars)
+	{
+		source += ch;
+		f.prose->setProperty("markdownSource", source);
+		QCOMPARE(f.doc->blockCount(), 2);
+	}
+	QVERIFY(findFirstImageFormat(f.doc).has_value());
+	QCOMPARE(f.doc->findBlockByNumber(1).text(), u"尾段 \uFFFC 后字"_s);
+
+	const QString nextParagraph = u"\n\n新段"_s;
+	for(const QChar ch : nextParagraph)
+	{
+		source += ch;
+		f.prose->setProperty("markdownSource", source);
+	}
+	QCOMPARE(f.doc->blockCount(), 3);
+	QVERIFY(findFirstImageFormat(f.doc).has_value());
+	QCOMPARE(f.doc->findBlockByNumber(0).text(), u"列表项"_s);
+	QCOMPARE(f.doc->findBlockByNumber(1).text(), u"尾段 \uFFFC 后字"_s);
+	QCOMPARE(f.doc->findBlockByNumber(2).text(), u"新段"_s);
+	QVERIFY2(f.warningSpy->isEmpty(), "ProseText emitted unexpected QML warnings");
+}
+
+void TestProseText::linkReferenceDefinitionResolvesAcrossBlocksWhenStreamingEnds()
+{
+	ProseFixture f;
+	QVERIFY(f.create(MarkdownProseQml));
+	f.prose->setProperty("streaming", true);
+	f.prose->setProperty("markdownSource", u"see [ref]\n\nnext"_s);
+	QCOMPARE(f.doc->blockCount(), 2);
+
+	f.prose->setProperty("markdownSource", u"see [ref]\n\nnext\n\n[ref]: https://example.com"_s);
+	f.prose->setProperty("streaming", false);
+
+	bool foundAnchor = false;
+	const QTextBlock firstBlock = f.doc->findBlockByNumber(0);
+	for(QTextBlock::iterator it = firstBlock.begin(); !it.atEnd(); ++it)
+	{
+		const QTextCharFormat fmt = it.fragment().charFormat();
+		if(fmt.isAnchor() && fmt.anchorHref() == u"https://example.com"_s)
+		{
+			foundAnchor = true;
+			break;
+		}
+	}
+	QVERIFY(foundAnchor);
 	QVERIFY2(f.warningSpy->isEmpty(), "ProseText emitted unexpected QML warnings");
 }
 

@@ -9,6 +9,7 @@
 #include <QPointer>
 #include <QQmlParserStatus>
 #include <QQuickTextDocument>
+#include <QSet>
 #include <QSizeF>
 #include <QString>
 #include <QTextCursor>
@@ -109,7 +110,8 @@ private:
 	void resetImportState();
 	void fullImport();
 	void update();
-	void renderCommittedMath();
+	void renderPendingMath();
+	void renderMathSpans(QList<MathSpan>& spans, const QString& fgHex, QSet<QString>& requestedKeys);
 	void applySpanImage(MathSpan& span, const QString& key, const QByteArray& svg, const QSizeF& logicalSize);
 	void onFormulaFinished(const QString& key, bool ok, const QByteArray& svg, const QSizeF& logicalSize, const QString& error);
 
@@ -134,7 +136,6 @@ private:
 	QString m_importedSource;
 	qsizetype m_committedOffset = 0;
 	int m_tailBlockNumber = 0;
-	int m_tailNextBlockNumber = 0;
 	refgui::session::ImportContext m_context;
 	QList<MathSpan> m_committedMath;
 	QList<MathSpan> m_tailMath;
