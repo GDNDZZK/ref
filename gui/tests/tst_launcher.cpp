@@ -263,54 +263,34 @@ private slots:
 		QVERIFY(!MockBackend::parseAnnouncement(R"({"port":0,"token":"abc"})").has_value());
 	}
 
-	void cleanServerEnvironmentPreservesEnvironmentWithoutScaleBase()
+	void cleanServerEnvironmentRemovesScaleVariablesAndPreservesOthers()
 	{
-		QProcessEnvironment env;
-		env.insert(QLatin1StringView(launcher::ScaleFactorEnvVar), u"1.5"_s);
-		env.insert(u"OTHER_VAR"_s, u"keep"_s);
+		QProcessEnvironment withScaleOnly;
+		withScaleOnly.insert(QLatin1StringView(launcher::ScaleFactorEnvVar), u"1.5"_s);
+		withScaleOnly.insert(u"OTHER_VAR"_s, u"keep"_s);
 
-		const QProcessEnvironment cleaned = launcher::cleanServerEnvironment(env);
+		const QProcessEnvironment cleanedScaleOnly = launcher::cleanServerEnvironment(withScaleOnly);
+		QVERIFY(!cleanedScaleOnly.contains(QLatin1StringView(launcher::ScaleFactorEnvVar)));
+		QVERIFY(!cleanedScaleOnly.contains(u"REF_GUI_QT_SCALE_BASE"_s));
+		QCOMPARE(cleanedScaleOnly.value(u"OTHER_VAR"_s), u"keep"_s);
 
-		QCOMPARE(cleaned.value(QLatin1StringView(launcher::ScaleFactorEnvVar)), u"1.5"_s);
-		QCOMPARE(cleaned.value(u"OTHER_VAR"_s), u"keep"_s);
-		QVERIFY(!cleaned.contains(QLatin1StringView(launcher::ScaleBaseEnvVar)));
-	}
+		QProcessEnvironment withScaleAndLegacyBase;
+		withScaleAndLegacyBase.insert(QLatin1StringView(launcher::ScaleFactorEnvVar), u"1.8"_s);
+		withScaleAndLegacyBase.insert(u"REF_GUI_QT_SCALE_BASE"_s, u"1.5"_s);
+		withScaleAndLegacyBase.insert(u"OTHER_VAR"_s, u"keep"_s);
 
-	void cleanServerEnvironmentRemovesScaleFactorWhenBaseIsEmptyOrUnset()
-	{
-		QProcessEnvironment emptyBaseEnv;
-		emptyBaseEnv.insert(QLatin1StringView(launcher::ScaleFactorEnvVar), u"1.25"_s);
-		emptyBaseEnv.insert(QLatin1StringView(launcher::ScaleBaseEnvVar), QString());
-		emptyBaseEnv.insert(u"OTHER_VAR"_s, u"keep"_s);
+		const QProcessEnvironment cleanedBoth = launcher::cleanServerEnvironment(withScaleAndLegacyBase);
+		QVERIFY(!cleanedBoth.contains(QLatin1StringView(launcher::ScaleFactorEnvVar)));
+		QVERIFY(!cleanedBoth.contains(u"REF_GUI_QT_SCALE_BASE"_s));
+		QCOMPARE(cleanedBoth.value(u"OTHER_VAR"_s), u"keep"_s);
 
-		const QProcessEnvironment cleanedEmpty = launcher::cleanServerEnvironment(emptyBaseEnv);
-		QVERIFY(!cleanedEmpty.contains(QLatin1StringView(launcher::ScaleFactorEnvVar)));
-		QVERIFY(!cleanedEmpty.contains(QLatin1StringView(launcher::ScaleBaseEnvVar)));
-		QCOMPARE(cleanedEmpty.value(u"OTHER_VAR"_s), u"keep"_s);
+		QProcessEnvironment withoutScale;
+		withoutScale.insert(u"OTHER_VAR"_s, u"keep"_s);
 
-		QProcessEnvironment unsetBaseEnv;
-		unsetBaseEnv.insert(QLatin1StringView(launcher::ScaleFactorEnvVar), u"1.25"_s);
-		unsetBaseEnv.insert(QLatin1StringView(launcher::ScaleBaseEnvVar), QLatin1StringView(launcher::ScaleBaseUnsetValue));
-		unsetBaseEnv.insert(u"OTHER_VAR"_s, u"keep"_s);
-
-		const QProcessEnvironment cleanedUnset = launcher::cleanServerEnvironment(unsetBaseEnv);
-		QVERIFY(!cleanedUnset.contains(QLatin1StringView(launcher::ScaleFactorEnvVar)));
-		QVERIFY(!cleanedUnset.contains(QLatin1StringView(launcher::ScaleBaseEnvVar)));
-		QCOMPARE(cleanedUnset.value(u"OTHER_VAR"_s), u"keep"_s);
-	}
-
-	void cleanServerEnvironmentRestoresOriginalScaleBase()
-	{
-		QProcessEnvironment env;
-		env.insert(QLatin1StringView(launcher::ScaleFactorEnvVar), u"1.8"_s);
-		env.insert(QLatin1StringView(launcher::ScaleBaseEnvVar), u"1.5"_s);
-		env.insert(u"OTHER_VAR"_s, u"keep"_s);
-
-		const QProcessEnvironment cleaned = launcher::cleanServerEnvironment(env);
-
-		QCOMPARE(cleaned.value(QLatin1StringView(launcher::ScaleFactorEnvVar)), u"1.5"_s);
-		QVERIFY(!cleaned.contains(QLatin1StringView(launcher::ScaleBaseEnvVar)));
-		QCOMPARE(cleaned.value(u"OTHER_VAR"_s), u"keep"_s);
+		const QProcessEnvironment cleanedWithoutScale = launcher::cleanServerEnvironment(withoutScale);
+		QVERIFY(!cleanedWithoutScale.contains(QLatin1StringView(launcher::ScaleFactorEnvVar)));
+		QVERIFY(!cleanedWithoutScale.contains(u"REF_GUI_QT_SCALE_BASE"_s));
+		QCOMPARE(cleanedWithoutScale.value(u"OTHER_VAR"_s), u"keep"_s);
 	}
 
 #ifdef Q_OS_UNIX

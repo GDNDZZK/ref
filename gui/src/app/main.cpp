@@ -16,7 +16,6 @@
 #include "workspace/state_paths.h"
 
 #include <QByteArray>
-#include <QByteArrayView>
 #include <QDir>
 #include <QEvent>
 #include <QGuiApplication>
@@ -30,7 +29,6 @@
 #include <QTimer>
 
 #include <chrono>
-#include <cmath>
 #include <cstdlib>
 
 using namespace Qt::StringLiterals;
@@ -49,48 +47,16 @@ constexpr double UiScaleEpsilon = 1e-6;
 
 void applyStartupUiScale(const QString& settingsPath)
 {
-	using refgui::client::launcher::ScaleBaseEnvVar;
-	using refgui::client::launcher::ScaleBaseUnsetValue;
 	using refgui::client::launcher::ScaleFactorEnvVar;
-
-	QByteArray baseRaw;
-	if(!qEnvironmentVariableIsSet(ScaleBaseEnvVar))
-	{
-		const QByteArray externalBase = qgetenv(ScaleFactorEnvVar);
-		qputenv(ScaleBaseEnvVar, externalBase.isEmpty() ? QByteArrayView(ScaleBaseUnsetValue) : QByteArrayView(externalBase));
-		baseRaw = externalBase;
-	}
-	else
-	{
-		baseRaw = qgetenv(ScaleBaseEnvVar);
-		if(baseRaw == QByteArrayView(ScaleBaseUnsetValue))
-		{
-			baseRaw.clear();
-		}
-	}
 
 	const double startupUiScale = refgui::workspace::Settings::readUiScaleOnly(settingsPath);
 	if(qAbs(startupUiScale - refgui::workspace::Settings::DefaultUiScale) <= UiScaleEpsilon)
 	{
-		if(baseRaw.isEmpty())
-		{
-			qunsetenv(ScaleFactorEnvVar);
-		}
-		else
-		{
-			qputenv(ScaleFactorEnvVar, baseRaw);
-		}
+		qunsetenv(ScaleFactorEnvVar);
 		return;
 	}
 
-	double combined = startupUiScale;
-	bool ok = false;
-	const double base = baseRaw.toDouble(&ok);
-	if(ok && std::isfinite(base) && base > 0.0)
-	{
-		combined = base * startupUiScale;
-	}
-	qputenv(ScaleFactorEnvVar, QByteArray::number(combined, 'g', 6));
+	qputenv(ScaleFactorEnvVar, QByteArray::number(startupUiScale, 'g', 6));
 }
 
 void print(QTextStream& stream, const QString& text)

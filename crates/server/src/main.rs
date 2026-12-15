@@ -89,6 +89,13 @@ fn init_logging(path: &PathBuf) -> anyhow::Result<()> {
 }
 
 fn main() {
+    // ref-server is headless and never uses Qt; strip inherited GUI scale vars so
+    // neither tool subprocesses nor update-relaunched frontends inherit stale scaling.
+    // SAFETY: main() is still single-threaded before any runtime or worker thread starts.
+    unsafe {
+        std::env::remove_var("QT_SCALE_FACTOR");
+        std::env::remove_var("REF_GUI_QT_SCALE_BASE");
+    }
     let cli = Cli::parse();
     if let Some(plan_path) = cli.apply_update {
         let code = match ref_server::update::run_apply_update(&plan_path) {

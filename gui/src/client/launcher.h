@@ -23,10 +23,6 @@ namespace refgui::client::launcher
 {
 
 inline constexpr auto ScaleFactorEnvVar = "QT_SCALE_FACTOR";
-inline constexpr auto ScaleBaseEnvVar = "REF_GUI_QT_SCALE_BASE";
-// Non-empty marker stored in REF_GUI_QT_SCALE_BASE when QT_SCALE_FACTOR was originally unset or
-// empty, because Windows _putenv_s() removes a variable when given an empty value.
-inline constexpr auto ScaleBaseUnsetValue = "unset";
 
 struct Auto
 {
@@ -57,8 +53,8 @@ QString serverBinary();
 // A free port in 10000-65535, found by binding it on loopback. Zero when none was found.
 quint16 pickFreePort();
 
-// Environment for a spawned ref-server, with ref-gui's startup QT_SCALE_FACTOR adjustment undone
-// so the backend (and anything it launches, such as an updated ref-gui) sees the original scale.
+// Environment for a spawned ref-server, with GUI-owned scaling variables stripped so the backend
+// (and anything it launches, such as an updated ref-gui) does not inherit ref-gui's QT_SCALE_FACTOR.
 QProcessEnvironment cleanServerEnvironment(QProcessEnvironment env = QProcessEnvironment::systemEnvironment());
 
 } // namespace refgui::client::launcher

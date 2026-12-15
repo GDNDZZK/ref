@@ -158,6 +158,13 @@ Rectangle {
 			color: Theme.border
 		}
 
+		Rectangle {
+			anchors { fill: parent; topMargin: 1; leftMargin: 1; rightMargin: 1; bottomMargin: 1 }
+			bottomLeftRadius: Math.max(0, Theme.radius - 1)
+			bottomRightRadius: Math.max(0, Theme.radius - 1)
+			color: Theme.background
+		}
+
 		Image {
 			id: diagramImage
 			anchors.centerIn: parent
@@ -181,10 +188,9 @@ Rectangle {
 		}
 
 		Rectangle {
-			anchors.fill: parent
-			anchors.topMargin: 1
-			bottomLeftRadius: Theme.radius
-			bottomRightRadius: Theme.radius
+			anchors { fill: parent; topMargin: 1; leftMargin: 1; rightMargin: 1; bottomMargin: 1 }
+			bottomLeftRadius: Math.max(0, Theme.radius - 1)
+			bottomRightRadius: Math.max(0, Theme.radius - 1)
 			color: Qt.rgba(0, 0, 0, diagramHover.hovered && diagramContainer.ready ? diagramContainer.hoverDim : 0)
 
 			Behavior on color { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }

@@ -579,9 +579,11 @@ pub fn spawn_updater_process(plan: &UpdatePlan) -> Result<PathBuf> {
     Ok(plan_path)
 }
 
-fn spawn_detached(exe: &Path, args: &[String], cwd: Option<&Path>) -> Result<u32> {
+fn build_detached_command(exe: &Path, args: &[String], cwd: Option<&Path>) -> Command {
     let mut cmd = Command::new(exe);
     cmd.args(args)
+        .env_remove("QT_SCALE_FACTOR")
+        .env_remove("REF_GUI_QT_SCALE_BASE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -591,6 +593,11 @@ fn spawn_detached(exe: &Path, args: &[String], cwd: Option<&Path>) -> Result<u32
         cmd.current_dir(dir);
     }
     ref_sys::detach(&mut cmd);
+    cmd
+}
+
+fn spawn_detached(exe: &Path, args: &[String], cwd: Option<&Path>) -> Result<u32> {
+    let mut cmd = build_detached_command(exe, args, cwd);
     let child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn {}", exe.display()))?;
@@ -1157,5 +1164,26 @@ mod tests {
         assert!(!should_relaunch_client(&make_client("ref-tui", gone_pid)));
         assert!(!should_relaunch_client(&make_client("ref", 0)));
         assert!(!should_relaunch_client(&make_client("unknown", gone_pid)));
+    }
+
+    #[test]
+    fn detached_command_strips_gui_scale_env_vars() {
+        let dir = temp_dir("detached-cmd");
+        let args = vec!["--port".to_string(), "12345".to_string()];
+        let cmd = build_detached_command(Path::new("ref-gui"), &args, Some(&dir));
+
+        let qt_scale = cmd
+            .get_envs()
+            .find(|&(k, _)| k == std::ffi::OsStr::new("QT_SCALE_FACTOR"))
+            .map(|(_, v)| v);
+        let scale_base = cmd
+            .get_envs()
+            .find(|&(k, _)| k == std::ffi::OsStr::new("REF_GUI_QT_SCALE_BASE"))
+            .map(|(_, v)| v);
+
+        assert_eq!(qt_scale, Some(None));
+        assert_eq!(scale_base, Some(None));
+        assert_eq!(cmd.get_current_dir(), Some(dir.as_path()));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

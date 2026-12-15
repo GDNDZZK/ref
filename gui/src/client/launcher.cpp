@@ -255,21 +255,8 @@ quint16 pickFreePort()
 
 QProcessEnvironment cleanServerEnvironment(QProcessEnvironment env)
 {
-	const QLatin1StringView baseKey(ScaleBaseEnvVar);
-	const QLatin1StringView scaleKey(ScaleFactorEnvVar);
-	if(env.contains(baseKey))
-	{
-		const QString base = env.value(baseKey);
-		env.remove(baseKey);
-		if(base.isEmpty() || base == QLatin1StringView(ScaleBaseUnsetValue))
-		{
-			env.remove(scaleKey);
-		}
-		else
-		{
-			env.insert(scaleKey, base);
-		}
-	}
+	env.remove(QLatin1StringView(ScaleFactorEnvVar));
+	env.remove(u"REF_GUI_QT_SCALE_BASE"_s);
 	return env;
 }
 
