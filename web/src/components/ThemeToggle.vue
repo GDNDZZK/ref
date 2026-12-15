@@ -60,6 +60,7 @@ function onToggleClick(): void {
     class="theme-toggle"
     :class="[{ dark: isDark }, phase !== 'idle' ? `morph-${phase}` : undefined]"
     :label="isDark ? t('theme.switchToLight') : t('theme.switchToDark')"
+    :rim-bias-angle="isDark ? 140.4 : -45"
     @click="onToggleClick"
   >
     <span class="glyph">
@@ -81,6 +82,10 @@ function onToggleClick(): void {
 
 <style scoped>
 .theme-toggle {
+  --circle-rim: rgb(41 46 92);
+  --circle-rim-core: rgb(15 20 46);
+  --circle-rim-opacity: 0.45;
+  --circle-rim-press-opacity: 0.58;
   --move: var(--motion-slow) var(--motion-emphasis-ease);
   --glyph-light-rot: 0deg;
   --glyph-light-scale: 1;
@@ -92,6 +97,13 @@ function onToggleClick(): void {
   --star-opacity-2: 0;
   --star-scale: 0;
   view-transition-name: theme-toggle;
+}
+
+.theme-toggle.dark {
+  --circle-rim: rgb(194 224 255);
+  --circle-rim-core: rgb(250 252 255);
+  --circle-rim-opacity: 0.82;
+  --circle-rim-press-opacity: 0.95;
 }
 
 .theme-toggle:not(:disabled):hover {
@@ -108,7 +120,7 @@ function onToggleClick(): void {
 
 .theme-toggle :deep(.glyph-host) {
   position: relative;
-  z-index: 1;
+  z-index: 2;
 }
 
 /* Upper-right lunar eclipse shadow sweep inside the button face on light-mode hover. */
@@ -129,11 +141,16 @@ function onToggleClick(): void {
     transform var(--motion-standard) var(--motion-ease);
 }
 
+.theme-toggle.morph-sunrise :deep(.face)::before,
+.theme-toggle.morph-sunset :deep(.face)::before {
+  opacity: 0;
+}
+
 .theme-toggle:not(.dark):not(.morph-sunrise):not(:disabled):hover :deep(.face) {
   box-shadow:
     inset 0 0 0 1px color-mix(in srgb, rgb(41 46 92) 52%, var(--border)),
-    1.2px -1.2px 0 0 rgb(15 20 46 / 0.24),
-    2.5px -2.5px 9px -2px rgb(41 46 92 / 0.26);
+    1.2px -1.2px 0 0 rgb(15 20 46 / 0.22),
+    2.5px -2.5px 9px -2px rgb(41 46 92 / 0.24);
 }
 
 .theme-toggle:not(.dark):not(.morph-sunrise):not(:disabled):hover :deep(.face)::after {
@@ -145,9 +162,9 @@ function onToggleClick(): void {
 .theme-toggle.dark:not(.morph-sunset):not(:disabled):hover :deep(.face) {
   box-shadow:
     inset 0 0 0 1px color-mix(in srgb, rgb(194 224 255) 46%, var(--border)),
-    -1.5px 1.5px 0 0.5px rgb(250 252 255 / 0.78),
-    -3px 3px 8px -1px rgb(194 224 255 / 0.58),
-    -5px 5px 14px -2px rgb(194 224 255 / 0.34);
+    -1.2px 1.2px 0 0.5px rgb(250 252 255 / 0.52),
+    -3px 3px 8px -1px rgb(194 224 255 / 0.48),
+    -5px 5px 14px -2px rgb(194 224 255 / 0.28);
 }
 
 .glyph {

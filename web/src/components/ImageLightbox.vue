@@ -555,7 +555,7 @@ onBeforeUnmount(() => {
             :title="t('tool.zoomOut')"
             @click="zoomOut"
           >
-            <Icon icon="minus-16" />
+            <AnimatedIcon name="minus" :size="16" />
           </button>
           <button
             type="button"
@@ -574,7 +574,7 @@ onBeforeUnmount(() => {
             :title="t('tool.zoomIn')"
             @click="zoomIn"
           >
-            <Icon icon="plus-16" />
+            <AnimatedIcon name="plus" :size="16" />
           </button>
         </div>
 

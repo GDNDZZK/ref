@@ -119,4 +119,16 @@ describe('ThemeToggle', () => {
     expect(wrapper.classes()).not.toContain('morph-sunset')
     expect(wrapper.classes()).not.toContain('morph-sunrise')
   })
+
+  it('sets theme-aligned rim bias angles for light (-45deg) and dark (140.4deg) modes', async () => {
+    const wrapper = mountToggle()
+    const button = wrapper.element as HTMLElement
+    expect(button.style.getPropertyValue('--glow-angle')).toBe('-45.0deg')
+
+    await wrapper.trigger('click')
+    await nextTick()
+    const deg = Number.parseFloat(button.style.getPropertyValue('--glow-angle'))
+    expect(deg).toBeCloseTo(-219.6, 1)
+    expect(((deg % 360) + 360) % 360).toBeCloseTo(140.4, 1)
+  })
 })
