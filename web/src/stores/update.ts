@@ -201,7 +201,7 @@ export const useUpdateStore = defineStore('update', () => {
     if (effectivePrerelease === undefined && isPrereleaseVersion(currentVersion())) {
       effectivePrerelease = true
     }
-    let applied: UpdateStatusInfo | null = null
+    let applied: UpdateStatusInfo | null
     let needsDialogReload = false
     try {
       const response = await api.checkUpdate({

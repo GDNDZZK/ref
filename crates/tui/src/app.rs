@@ -716,7 +716,7 @@ pub struct App {
     releases_cache_loaded: bool,
     releases_cache_inflight: bool,
     releases_cache_failed: bool,
-    releases_cache_include_prerelease: Option<bool>,
+    pub(crate) releases_cache_include_prerelease: Option<bool>,
     releases_cache_gen: u64,
     /// State of the interactive `/update notes` catalog browser (`Kind::Releases`).
     releases_browser: Option<ReleasesBrowserState>,

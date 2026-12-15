@@ -3317,8 +3317,17 @@ void TestWorkspace::prepareUpdateDialogPrereleaseDefaultAndCheckUpdateRespectsSw
 	QVERIFY(f.stub.requests(u"check_update"_s).last().contains(u"include_prerelease"_s));
 	QVERIFY(!f.stub.requests(u"check_update"_s).last().value(u"include_prerelease"_s).toBool());
 	QTRY_VERIFY(!f.workspace->updateBusy());
+	QTRY_VERIFY(!f.workspace->releasesLoading());
 
-	// Re-preparing the dialog re-derives the default from the running version (no sticky userToggled flag).
+	// Re-preparing the dialog preserves the loaded filter while m_releasesLoaded is true;
+	// reloadConfig() clears the loaded state so prepareUpdateDialog() re-derives the default from the running version.
+	f.workspace->prepareUpdateDialog();
+	QVERIFY(!f.workspace->releasesIncludePrerelease());
+	QSignalSpy reloadToastSpy(f.workspace.get(), &Workspace::toastRequested);
+	const qsizetype preReloadCount = f.stub.requests(u"reload_config"_s).size();
+	f.workspace->reloadConfig();
+	QTRY_COMPARE(f.stub.requests(u"reload_config"_s).size(), preReloadCount + 1);
+	QTRY_COMPARE(reloadToastSpy.count(), 1);
 	f.workspace->prepareUpdateDialog();
 	QVERIFY(f.workspace->releasesIncludePrerelease());
 
