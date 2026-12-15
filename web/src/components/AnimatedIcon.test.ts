@@ -2,7 +2,7 @@ import { mount } from '@vue/test-utils'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { defineComponent, nextTick, ref } from 'vue'
+import { type PropType, defineComponent, nextTick } from 'vue'
 import AnimatedIcon, { type AnimatedIconName } from './AnimatedIcon.vue'
 import animatedIconSource from './AnimatedIcon.vue?raw'
 import ImageLightbox from './ImageLightbox.vue'
@@ -107,6 +107,18 @@ function topLevelSelectors(css: string): string[] {
   return selectors
 }
 
+const ButtonHost = defineComponent({
+  components: { AnimatedIcon },
+  props: {
+    name: { type: String as PropType<AnimatedIconName>, required: true },
+    size: { type: Number as PropType<14 | 16 | 20>, default: undefined },
+    count: { type: Number, default: undefined },
+    active: { type: Boolean, default: undefined },
+  },
+  template:
+    '<button type="button"><AnimatedIcon :name="name" :size="size" :count="count" :active="active" /></button>',
+})
+
 describe('AnimatedIcon', () => {
   afterEach(() => {
     vi.restoreAllMocks()
@@ -160,13 +172,10 @@ describe('AnimatedIcon', () => {
 
   it('morphs bell and bell-off in a single SVG and rings on host click and unmute', async () => {
     vi.useFakeTimers()
-    const iconName = ref<AnimatedIconName>('bell')
-    const Host = defineComponent({
-      components: { AnimatedIcon },
-      setup: () => ({ iconName }),
-      template: '<button type="button"><AnimatedIcon :name="iconName" /></button>',
+    const wrapper = mount(ButtonHost, {
+      props: { name: 'bell' },
+      attachTo: document.body,
     })
-    const wrapper = mount(Host, { attachTo: document.body })
     const btn = wrapper.find('button').element as HTMLButtonElement
     const svgBefore = wrapper.find('svg').element
 
@@ -181,8 +190,7 @@ describe('AnimatedIcon', () => {
     expect(wrapper.find('.bell-dome').attributes('transform')).toContain('rotate(')
 
     // Toggle to bell-off: same SVG DOM element is preserved, mask & slash appear.
-    iconName.value = 'bell-off'
-    await nextTick()
+    await wrapper.setProps({ name: 'bell-off' })
     vi.advanceTimersByTime(100)
     await nextTick()
     const slashX2Mid = Number(wrapper.find('.bell-slash').attributes('x2'))
@@ -204,8 +212,7 @@ describe('AnimatedIcon', () => {
     expect(slashX2Hover).toBeLessThan(slashX2Rest)
 
     // Unmuting (bell-off -> bell) restarts ringing immediately while keeping the same SVG.
-    iconName.value = 'bell'
-    await nextTick()
+    await wrapper.setProps({ name: 'bell' })
     expect(wrapper.find('svg').element).toBe(svgBefore)
     expect(wrapper.find('.animated-icon').classes()).toContain('is-ringing')
 
@@ -214,13 +221,10 @@ describe('AnimatedIcon', () => {
 
   it('applies justUnpinned hysteresis on pin and updates slot/tilt across hover states', async () => {
     vi.useFakeTimers()
-    const active = ref(true)
-    const Host = defineComponent({
-      components: { AnimatedIcon },
-      setup: () => ({ active }),
-      template: '<button type="button"><AnimatedIcon name="pin" :size="16" :active="active" /></button>',
+    const wrapper = mount(ButtonHost, {
+      props: { name: 'pin', size: 16, active: true },
+      attachTo: document.body,
     })
-    const wrapper = mount(Host, { attachTo: document.body })
     const btn = wrapper.find('button').element as HTMLButtonElement
 
     expect(wrapper.find('.pin-slot').attributes('d')).toBe('M5.000 14.15H11.000')
@@ -228,8 +232,7 @@ describe('AnimatedIcon', () => {
 
     // Hover then unpin -> justUnpinned prevents snapping back to -45deg aim pose while still hovered.
     btn.dispatchEvent(new PointerEvent('pointerenter', { bubbles: false }))
-    active.value = false
-    await nextTick()
+    await wrapper.setProps({ active: false })
     vi.advanceTimersByTime(600)
     await nextTick()
     expect(wrapper.find('.pin-body').attributes('transform')).toContain('rotate(0.000 8 8)')
@@ -247,11 +250,10 @@ describe('AnimatedIcon', () => {
 
   it('renders folder 3-layer sandwich with clipPath and perspective flap', async () => {
     vi.useFakeTimers()
-    const Host = defineComponent({
-      components: { AnimatedIcon },
-      template: '<button type="button"><AnimatedIcon name="folder" /></button>',
+    const wrapper = mount(ButtonHost, {
+      props: { name: 'folder' },
+      attachTo: document.body,
     })
-    const wrapper = mount(Host, { attachTo: document.body })
     const btn = wrapper.find('button').element as HTMLButtonElement
 
     expect(wrapper.find('clipPath rect').attributes('height')).toBe('20.4')
@@ -270,11 +272,10 @@ describe('AnimatedIcon', () => {
 
   it('renders arrow-down chevron with landing bar expanding on hover and press', async () => {
     vi.useFakeTimers()
-    const Host = defineComponent({
-      components: { AnimatedIcon },
-      template: '<button type="button"><AnimatedIcon name="arrow-down" :size="20" /></button>',
+    const wrapper = mount(ButtonHost, {
+      props: { name: 'arrow-down', size: 20 },
+      attachTo: document.body,
     })
-    const wrapper = mount(Host, { attachTo: document.body })
     const btn = wrapper.find('button').element as HTMLButtonElement
 
     expect(wrapper.find('.arrow-down-glyph').attributes('d')).toBe('M5.2 7.6L10 12.4L14.8 7.6')
@@ -294,11 +295,10 @@ describe('AnimatedIcon', () => {
   })
 
   it('rotates retry +360deg when clicking the host button edge', async () => {
-    const Host = defineComponent({
-      components: { AnimatedIcon },
-      template: '<button type="button"><AnimatedIcon name="retry" /></button>',
+    const wrapper = mount(ButtonHost, {
+      props: { name: 'retry' },
+      attachTo: document.body,
     })
-    const wrapper = mount(Host, { attachTo: document.body })
     const btn = wrapper.find('button').element as HTMLButtonElement
 
     btn.dispatchEvent(new MouseEvent('click', { bubbles: false }))
@@ -345,11 +345,10 @@ describe('AnimatedIcon', () => {
         }) as MediaQueryList,
     )
 
-    const Host = defineComponent({
-      components: { AnimatedIcon },
-      template: '<button type="button"><AnimatedIcon name="arrow-down" /></button>',
+    const reducedWrapper = mount(ButtonHost, {
+      props: { name: 'arrow-down' },
+      attachTo: document.body,
     })
-    const reducedWrapper = mount(Host, { attachTo: document.body })
     const reducedBtn = reducedWrapper.find('button').element as HTMLButtonElement
     reducedBtn.dispatchEvent(new PointerEvent('pointerenter', { bubbles: false }))
     await nextTick()
@@ -359,7 +358,10 @@ describe('AnimatedIcon', () => {
 
     // Now restore normal motion and verify rAF + listener cleanup on unmount.
     matchMediaSpy.mockRestore()
-    const activeWrapper = mount(Host, { attachTo: document.body })
+    const activeWrapper = mount(ButtonHost, {
+      props: { name: 'arrow-down' },
+      attachTo: document.body,
+    })
     const activeBtn = activeWrapper.find('button').element as HTMLButtonElement
     const removeSpy = vi.spyOn(activeBtn, 'removeEventListener')
     activeBtn.dispatchEvent(new PointerEvent('pointerenter', { bubbles: false }))

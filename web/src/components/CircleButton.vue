@@ -19,6 +19,7 @@ const props = withDefaults(
   {
     tone: 'accent',
     size: 34,
+    rimBiasAngle: undefined,
   },
 )
 defineEmits<{ click: [] }>()

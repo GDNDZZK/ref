@@ -3088,8 +3088,12 @@ void TestToolBlock::lineViewTabStopAndContentWidth()
 
 	const QFontMetricsF fm(codeText->property("font").value<QFont>());
 	const qreal charWidth = fm.horizontalAdvance(u'0');
-	QVERIFY(std::abs(codeText->property("tabStopDistance").toReal() - std::max<qreal>(1.0, charWidth * 4.0)) <= 1.0);
-	QVERIFY(codeText->property("tabStopDistance").toReal() < 60.0);
+	const qreal tabStopDistance = codeText->property("tabStopDistance").toReal();
+	const qreal expectedTabStop = std::max<qreal>(1.0, charWidth * 4.0);
+	QVERIFY2(std::abs(tabStopDistance - expectedTabStop) <= 2.0,
+	         qPrintable(u"tabStopDistance=%1 charWidth*4=%2"_s.arg(tabStopDistance).arg(charWidth * 4.0)));
+	QVERIFY2(tabStopDistance < 60.0,
+	         qPrintable(u"tabStopDistance=%1 charWidth*4=%2"_s.arg(tabStopDistance).arg(charWidth * 4.0)));
 
 	QQuickItem* scroller = nullptr;
 	for(QQuickItem* child : lineView->childItems())

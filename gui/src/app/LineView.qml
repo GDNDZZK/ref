@@ -64,7 +64,8 @@ Item {
 		id: metrics
 		font.family: Theme.monoFamily
 		font.pixelSize: Theme.smallFontSize
-		readonly property real charWidth: advanceWidth("0")
+		// Touch font.family and font.pixelSize so QML tracks font changes; advanceWidth() alone creates no binding dependency.
+		readonly property real charWidth: (font.family.length >= 0 && font.pixelSize > 0) ? advanceWidth("0") : 0
 	}
 
 	Flickable {
