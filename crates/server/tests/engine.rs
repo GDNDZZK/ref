@@ -1866,6 +1866,71 @@ async fn set_cwd_switches_directory_and_tells_the_model() {
 }
 
 #[tokio::test]
+async fn set_cwd_before_first_message_skips_reminder() {
+    let m = mock(Arc::new(|_, _| Reply::Text("ok".into()))).await;
+    let (hub, work) = hub(config(&m.url), "cwd-empty");
+    std::fs::create_dir_all(work.join("sub").join("sub2")).unwrap();
+    let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
+    let conn = hello_conn(&hub);
+    let set = |path: &str| Request::SetCwd {
+        session_id: s.id.clone(),
+        path: path.into(),
+    };
+
+    // Before any message: cwd updates without appending a reminder or persisting an empty session.
+    let r = call(&hub, &conn, set("sub")).await;
+    let sub = dunce::canonicalize(work.join("sub"))
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    assert_eq!(r["session"]["cwd"], json!(sub));
+    assert_eq!(s.info().cwd, sub);
+    assert!(messages(&s).is_empty(), "no reminder on empty session");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(m.count(), 0, "no LLM turn");
+    assert!(
+        hub.store.load(&s.id).is_err(),
+        "empty session is not persisted"
+    );
+
+    // First prompt sees the new cwd in the system prompt and no cwd-change reminder.
+    prompt(&hub, &s, "hi");
+    wait_idle(&s).await;
+    let body = m
+        .bodies()
+        .into_iter()
+        .find(|b| b.get("tools").is_some())
+        .unwrap();
+    let sub_json = serde_json::to_string(&sub).unwrap();
+    let sub_json = sub_json.trim_matches('"');
+    assert!(
+        body["messages"][0]["content"]
+            .to_string()
+            .contains(sub_json),
+        "system prompt uses the new cwd"
+    );
+    let all = body["messages"].to_string();
+    assert!(!all.contains("changed the working directory"), "{all}");
+
+    // After the first turn, SetCwd appends a reminder and persists the new cwd.
+    let r = call(&hub, &conn, set("sub2")).await;
+    let sub2 = dunce::canonicalize(work.join("sub").join("sub2"))
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    assert_eq!(r["session"]["cwd"], json!(sub2));
+    assert_eq!(s.info().cwd, sub2);
+    let last = messages(&s).last().cloned().unwrap();
+    assert_eq!(last.source, MessageSource::Reminder);
+    assert!(
+        last.raw_text().contains(&sub) && last.raw_text().contains(&sub2),
+        "{}",
+        last.raw_text()
+    );
+    assert_eq!(hub.store.load(&s.id).unwrap().info.cwd, sub2, "persisted");
+}
+
+#[tokio::test]
 async fn queue_changes_reach_attached_connection() {
     let (_m, hub, work, s) = run_turn(
         Arc::new(|n, _| match n {

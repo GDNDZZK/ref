@@ -1369,7 +1369,7 @@ async fn export(hub: &Arc<Hub>, session_id: String, path: String) -> Reply {
 
 const BUSY_CWD: &str = "The session is busy; wait for it or interrupt it (esc esc) before changing the working directory.";
 
-/// `/cd`: switch the session to another directory and tell the model with a reminder.
+/// `/cd`: switch the session to another directory, reminding the model if the session already has messages.
 async fn set_cwd(hub: &Arc<Hub>, s: &Arc<Session>, path: &str) -> Result<(), ApiError> {
     let path = path.trim();
     if path.is_empty() {
@@ -1391,7 +1391,7 @@ async fn set_cwd(hub: &Arc<Hub>, s: &Arc<Session>, path: &str) -> Result<(), Api
     }
     // Instructions (AGENTS.md), skills and project config depend on the directory.
     let cfg = crate::ops::load_config(hub, &new).await?;
-    {
+    let has_prior_context = {
         let mut st = s.lock();
         if st.run.is_some() {
             return Err(BUSY_CWD.into());
@@ -1402,11 +1402,23 @@ async fn set_cwd(hub: &Arc<Hub>, s: &Arc<Session>, path: &str) -> Result<(), Api
         if !info_changed {
             hub.emit_info(&st);
         }
+        // Shell outputs and compaction summaries also reference the old directory.
+        let has_older_history = st.window_start_seq > 0;
+        let has_non_reminder = st
+            .messages
+            .iter()
+            .any(|m| m.role == Role::Assistant || m.source != MessageSource::Reminder);
+        has_older_history || has_non_reminder
+    };
+    if has_prior_context {
+        let text = format!(
+            "{REMINDER_PREFIX} The user changed the working directory from {old} to {new}. Relative paths and commands now resolve against {new}."
+        );
+        crate::engine::append_only(hub, s, user_message(MessageSource::Reminder, text, vec![]));
+    } else {
+        // Persist cwd for already-stored or stashed sessions; fresh empty ones are skipped.
+        crate::ops::persist(hub, s);
     }
-    let text = format!(
-        "{REMINDER_PREFIX} The user changed the working directory from {old} to {new}. Relative paths and commands now resolve against {new}."
-    );
-    crate::engine::append_only(hub, s, user_message(MessageSource::Reminder, text, vec![]));
     Ok(())
 }
 
