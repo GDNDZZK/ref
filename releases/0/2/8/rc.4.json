@@ -1,0 +1,154 @@
+{
+  "tag": "v0.2.8-rc.4",
+  "name": "v0.2.8-rc.4",
+  "published_at": "2026-12-16T08:34:14Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.8-rc.4",
+  "body": "# ref 0.2.8-rc.4\n\nChanges since `v0.2.8-rc.3`:\n\n- **Synced update status when the release catalog discovers a newer version (`ref-server`).**\n  - When `ListReleases` (`summary_only: true`, used by the Update dialog) fetches a newer `index.json` on the server's default update channel (strictly newer than both the installed version and any previously recorded `latest_release`), `UpdateManager` now resolves that release's metadata (reusing matching disk cache entries when available), updates its in-memory update status, and broadcasts `UpdateStatus` to connected frontends (`ref-tui`, `ref-gui`, `ref-web`). This prevents the top status banner from showing \"Already up to date\" while the release list directly below already displays a newer release.\n  - Preserves zero extra per-release fetches when already up to date, avoids downgrading an explicitly checked newer prerelease, skips syncing during busy update phases, and never fails catalog listing on transient metadata fetch errors.\n- **Skipped `/cd` working-directory reminder before the first session message (`ref-server`).**\n  - Changing the working directory (`SetCwd` / `/cd`) on a session with no prior conversation context (no messages yet, or reminder-only with no older history) now updates `cwd` and reloads directory config silently without appending a `[Reminder] The user changed the working directory...` message or persisting a fresh empty session to history. Once the session has prior messages (including shell outputs or compaction summaries), `/cd` continues to append the reminder for the model as before.\n\n---\n\n# ref 0.2.8-rc.4（简体中文）\n\n相比 `v0.2.8-rc.3` 的本次改动：\n\n- **修复更新弹窗顶部状态与下方版本列表不同步的问题（`ref-server`）。**\n  - 当 `ListReleases`（`summary_only: true`，更新弹窗加载版本目录）拉取到更新的 `index.json`、且服务端默认更新通道存在严格新于当前安装版本及已记录 `latest_release` 的新版本时，`UpdateManager` 会自动解析该版本元数据（优先复用磁盘缓存）、同步内存更新状态并向所有已连接前端（`ref-tui`、`ref-gui`、`ref-web`）广播 `UpdateStatus`，不再出现顶部提示“已是最新版本”而下方列表已显示更新版本的割裂现象。\n  - 已是最新时保持零额外请求，不降级用户显式检查到的更新预发布版本，更新忙碌阶段自动跳过，且元数据拉取瞬时失败不会阻断版本目录返回。\n- **未发送首条消息前切换目录（`/cd`）不再插入提醒消息（`ref-server`）。**\n  - 当会话尚无历史对话上下文时，执行 `SetCwd` / `/cd` 会静默更新工作目录并重载目录配置，不再向消息流插入 `[Reminder] The user changed the working directory...` 提醒，也不会因此将全新空会话写入历史记录；会话已有消息（含 `!` shell 输出或压缩摘要）后仍照常追加目录变更提醒。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.2.8-rc.4-aarch64-apple-darwin.tar.gz",
+      "size": 73337370,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.4/ref-all-v0.2.8-rc.4-aarch64-apple-darwin.tar.gz",
+      "sha256": "ba4bb09f2ce2cd26c875071495e5d41558ebb6b6542435127eec89fe3c74b83f"
+    },
+    {
+      "name": "ref-all-v0.2.8-rc.4-aarch64-pc-windows-msvc.zip",
+      "size": 64355014,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.4/ref-all-v0.2.8-rc.4-aarch64-pc-windows-msvc.zip",
+      "sha256": "ae943caa61c2ae886eeb90a5faaac50d9f6161707d558c76a3824143a29967c8"
+    },
+    {
+      "name": "ref-all-v0.2.8-rc.4-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 78585788,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.4/ref-all-v0.2.8-rc.4-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "9af08a82c941731c1c8e74fabb5eb4efb937c6041c3223fae6f4f30e404a3b48"
+    },
+    {
+      "name": "ref-all-v0.2.8-rc.4-x86_64-apple-darwin.tar.gz",
+      "size": 75222947,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.4/ref-all-v0.2.8-rc.4-x86_64-apple-darwin.tar.gz",
+      "sha256": "679ca924510b8c1fba15fa88be0f8356165d693d75269fc94679ef7a89efd7d0"
+    },
+    {
+      "name": "ref-all-v0.2.8-rc.4-x86_64-pc-windows-msvc.zip",
+      "size": 62393394,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.4/ref-all-v0.2.8-rc.4-x86_64-pc-windows-msvc.zip",
+      "sha256": "974bff0380680998812859e6cfb38a1c92cd330f5cfb004e60a04719af2cda5f"
+    },
+    {
+      "name": "ref-all-v0.2.8-rc.4-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 79762174,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.4/ref-all-v0.2.8-rc.4-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "4e807d3863fd24cd45e3497e064976e9983a37941f47aa5e16ac22710218cf51"
+    },
+    {
+      "name": "ref-gui-v0.2.8-rc.4-aarch64-apple-darwin.tar.gz",
+      "size": 61845759,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.4/ref-gui-v0.2.8-rc.4-aarch64-apple-darwin.tar.gz",
+      "sha256": "39f0e3400369db22688037813183f9f2940ec94dc0dd34f93117fce695e71ed8"
+    },
+    {
+      "name": "ref-gui-v0.2.8-rc.4-aarch64-pc-windows-msvc.zip",
+      "size": 53268094,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.4/ref-gui-v0.2.8-rc.4-aarch64-pc-windows-msvc.zip",
+      "sha256": "401ba5eaf3a33207db2c76db6b61abd7ab187253da74dabcf5f8aa7ac247dd7d"
+    },
+    {
+      "name": "ref-gui-v0.2.8-rc.4-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 66594493,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.4/ref-gui-v0.2.8-rc.4-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "d6f07a2be533baf767069bfa3191fca38b5e7efd4babbf9c6be4d538f4842779"
+    },
+    {
+      "name": "ref-gui-v0.2.8-rc.4-x86_64-apple-darwin.tar.gz",
+      "size": 63151514,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.4/ref-gui-v0.2.8-rc.4-x86_64-apple-darwin.tar.gz",
+      "sha256": "62ad197d4e0c72f1e4715870abcde813a5dd4eb54871f73d5e59d7ddfd94ed23"
+    },
+    {
+      "name": "ref-gui-v0.2.8-rc.4-x86_64-pc-windows-msvc.zip",
+      "size": 51024117,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.4/ref-gui-v0.2.8-rc.4-x86_64-pc-windows-msvc.zip",
+      "sha256": "2c2e0be22794c2d510d7961172b9ed534ef350cb0aaf1d8550422c1cd184b8c7"
+    },
+    {
+      "name": "ref-gui-v0.2.8-rc.4-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 67261972,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.4/ref-gui-v0.2.8-rc.4-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "a0b54912e07e2ab3a18a97ac577b1df75c9360f79f59af70d53e25ca12f9d615"
+    },
+    {
+      "name": "ref-tui-v0.2.8-rc.4-aarch64-apple-darwin.tar.gz",
+      "size": 15004746,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.4/ref-tui-v0.2.8-rc.4-aarch64-apple-darwin.tar.gz",
+      "sha256": "94c166cc500d327297bf7e38894cb6b3ddf393951042a4971da83894ab5452ed"
+    },
+    {
+      "name": "ref-tui-v0.2.8-rc.4-aarch64-pc-windows-msvc.zip",
+      "size": 14718741,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.4/ref-tui-v0.2.8-rc.4-aarch64-pc-windows-msvc.zip",
+      "sha256": "f6b1e25d11f4c8dcc38852c055c7049ce2acd4761059e062818c69bb3473c63d"
+    },
+    {
+      "name": "ref-tui-v0.2.8-rc.4-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 15763184,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.4/ref-tui-v0.2.8-rc.4-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "7a66574387d6feca64d8e67e3879b93bd88f11688edffb574dca4740f05da50f"
+    },
+    {
+      "name": "ref-tui-v0.2.8-rc.4-x86_64-apple-darwin.tar.gz",
+      "size": 16085960,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.4/ref-tui-v0.2.8-rc.4-x86_64-apple-darwin.tar.gz",
+      "sha256": "e8abc68f6cf8ff273fa6472859f03d71d444e520b1ecb730af58bf0d0896228c"
+    },
+    {
+      "name": "ref-tui-v0.2.8-rc.4-x86_64-pc-windows-msvc.zip",
+      "size": 15591807,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.4/ref-tui-v0.2.8-rc.4-x86_64-pc-windows-msvc.zip",
+      "sha256": "c1ca689fd9dc0a5034a30bed76a7c74223601b88333e30c85a499331838d40d1"
+    },
+    {
+      "name": "ref-tui-v0.2.8-rc.4-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 16744901,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.4/ref-tui-v0.2.8-rc.4-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "2a9968d4af95d60d567b970222c833a89eaa58ac923b9396594db738de0105aa"
+    },
+    {
+      "name": "ref-web-v0.2.8-rc.4-aarch64-apple-darwin.tar.gz",
+      "size": 19433633,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.4/ref-web-v0.2.8-rc.4-aarch64-apple-darwin.tar.gz",
+      "sha256": "d979c136aac0f50244d5cf725aebad40b9c9c207e9893672182cc0147e5813a7"
+    },
+    {
+      "name": "ref-web-v0.2.8-rc.4-aarch64-pc-windows-msvc.zip",
+      "size": 19074793,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.4/ref-web-v0.2.8-rc.4-aarch64-pc-windows-msvc.zip",
+      "sha256": "7f4a5253cee7b233ef49ac5584221592619f1b772958eac0a3b74dd16aa16aae"
+    },
+    {
+      "name": "ref-web-v0.2.8-rc.4-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 19747438,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.4/ref-web-v0.2.8-rc.4-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "e99b82492835e5201a2b1ac8c16370fb7882e73b789dfb63de8e207bda7e23a2"
+    },
+    {
+      "name": "ref-web-v0.2.8-rc.4-x86_64-apple-darwin.tar.gz",
+      "size": 20296714,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.4/ref-web-v0.2.8-rc.4-x86_64-apple-darwin.tar.gz",
+      "sha256": "dd1faefbfe39ac92ad4908e029f2ac243c30748a21330ffd95dfa8c4f09b4869"
+    },
+    {
+      "name": "ref-web-v0.2.8-rc.4-x86_64-pc-windows-msvc.zip",
+      "size": 19798896,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.4/ref-web-v0.2.8-rc.4-x86_64-pc-windows-msvc.zip",
+      "sha256": "ad459dcaf3d6ae810dda2be39908f833de0620f15b5bded2f99baf0507c2fed2"
+    },
+    {
+      "name": "ref-web-v0.2.8-rc.4-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 20740422,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8-rc.4/ref-web-v0.2.8-rc.4-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "d19f17be00d72a5ed3b8b0c8fff53b4a4b439c90cbf56890b5f7737c10498037"
+    }
+  ]
+}
