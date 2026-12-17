@@ -74,13 +74,15 @@ ref-web [DIR] [options]
 | `--host ADDR` | Address to listen on (default `127.0.0.1`). Any other address opens `ref-web` to the network and enables HTTPS with a self-signed certificate by default; pass `--no-tls` for plain HTTP. |
 | `--no-tls` | Serve plain `http://` even on a non-loopback `--host` (for example behind a reverse proxy). On a loopback `--host` this is a silent no-op. |
 | `--key KEY` | The key browsers sign in with, at least 16 characters; not written to disk. Also read from the environment variable `REF_WEB_KEY`, which keeps it out of the process list. Default: the login token. See [Signing in](web.md#signing-in). |
+| `--observer-key KEY` | Read-only observer key browsers sign in with, at least 16 characters and distinct from `--key`; not written to disk. Also read from `REF_WEB_OBSERVER_KEY`. When set, prints an extra `observer: <url>` line. |
 | `--no-open` | Do not open the browser. |
 | `--server ws://host:port` | Connect to this backend instead of finding or starting one. |
 | `--token T` | Token of the backend given with `--server` (not the browser's key, see `--key`). Needs `--server`. |
+| `--observer-token T` | Read-only observer token of the backend given with `--server` (required when combining `--server` with `--observer-key`). Also read from `REF_WEB_OBSERVER_TOKEN`. |
 | `--mock` | Use a private fake backend (for development). Cannot be combined with `--server`. |
 | `-V`, `--version`, `-h`, `--help` | Version and help. |
 
-Without `--server`, `ref-web` resolves the backend lazily when a browser connects: if the browser sends an explicit saved backend (`ref.backend.v1`) over the sealed control channel, `ref-web` connects directly to it without starting a local `ref-server`; otherwise it finds or starts one the same way `ref` does. Without `--key`, the key for browsers is the login token kept in `<state dir>/web/login-token`.
+Without `--server`, `ref-web` resolves the backend lazily when a browser connects: if the browser sends an explicit saved backend (`ref.backend.v1`) over the sealed control channel, `ref-web` connects directly to it without starting a local `ref-server`; otherwise it finds or starts one the same way `ref` does. Observer logins without `--server` discover an already-running local `ref-server`'s `observer_token` without starting a new `ref-server` or keeping it alive, and cannot override the backend via `ref.backend.v1`. Without `--key`, the key for browsers is the login token kept in `<state dir>/web/login-token`.
 
 ## `ref-server`
 
@@ -97,6 +99,7 @@ ref-server [options]
 | `--allow-host H` | Hosts or IPs allowed to connect. Repeatable and comma-separated; `*` allows any. Default: `127.0.0.1`, `::1`, `localhost`. |
 | `--idle-timeout S` | Seconds to keep running after the last client disconnects. `0` exits at once, `-1` (the default) never. Only counts after the first connection. |
 | `--token T` | Secret that clients must send. Default: random, stored in the instance file. |
+| `--observer-token T` | Read-only observer secret (must differ from `--token`). Also read from `REF_OBSERVER_TOKEN`. Default: random 32-hex string stored in the instance file (`observer_token`) so local `ref-web` can discover it automatically. |
 | `--log FILE` | Log file. Default: `~/.local/state/ref/logs/server-<pid>.log`. |
 | `--status [--json]` | List running backends with their port, address, directory and settings. Exit code 1 when none is running. |
 | `--stop [PID]` | Stop all running backends, or the one with this PID. |
@@ -114,6 +117,14 @@ ref-server --port 7777 --allow-host 192.168.1.20 --token "$(openssl rand -hex 16
 ref --server ws://server:7777 --token <the same token>
 ```
 
+```bash
+# Read-only observer connection (TUI, GUI, or WebUI)
+ref --server ws://server:7777 --token <observer-token>
+ref-gui --server ws://server:7777 --token <observer-token>
+ref-web --server ws://server:7777 --observer-token <observer-token> --observer-key <observer-key>
+```
+Passing the server's observer token (or signing into `ref-web` with `--observer-key`) enters read-only Observer Mode, locked to live sessions without write actions or keepalive.
+
 The connection is plain WebSocket without TLS, and anyone who has the token controls the backend, which can run commands on that machine. Only allow hosts you trust, or connect through an SSH tunnel and keep the default loopback-only setting:
 
 ```bash
@@ -128,7 +139,7 @@ ref --server ws://127.0.0.1:7777 --token <token>
 | `~/.config/ref/`, `~/.config/opencode/` | Configuration, including `ref.json` and numbered backup profiles `ref.json.<n>.bak` (mode 700 / 600 on Unix; leftover `*.tmp.json` files are cleaned up on `ref-server` start). See [Configuration](configuration.md#where-configuration-is-read-from). |
 | `~/.local/share/ref/sessions/` | Saved sessions. |
 | `~/.local/share/ref/ref.db` | SQLite session database; image attachments are persisted alongside messages in `ref.db` (no separate image directory). |
-| `~/.local/state/ref/instances/<pid>.json` | One file per running backend: port, token, and settings. Readable only by you (mode 600). |
+| `~/.local/state/ref/instances/<pid>.json` | One file per running backend: port, token, `observer_token`, and settings. Readable only by you (mode 600). |
 | `~/.local/state/ref/prompt-history.jsonl` | Prompt history (500 entries), shared by `ref` and `ref-gui`. |
 | `~/.local/state/ref/tui.json` | Preferences of `ref` (saved default `backendUrl` and `backendToken`). Readable only by you (mode 600 on Unix). |
 | `~/.local/state/ref/gui.json` | Settings of `ref-gui` ([Settings](gui.md#settings)). |
@@ -152,6 +163,9 @@ On Windows, `~` is `%USERPROFILE%`. The modes (600, and 700 for directories) app
 | `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` | Replace `~/.config`, `~/.local/share`, and `~/.local/state`. |
 | `REF_DATA_DIR`, `REF_STATE_DIR` | Replace the data and state directories directly (`…/share/ref` and `…/state/ref`). |
 | `REF_WEB_KEY` | `--key` of `ref-web`: the key browsers sign in with (at least 16 characters). |
+| `REF_OBSERVER_TOKEN` | `--observer-token` of `ref-server`: read-only observer secret (must differ from `--token`). |
+| `REF_WEB_OBSERVER_KEY` | `--observer-key` of `ref-web`: read-only observer key browsers sign in with (at least 16 characters). |
+| `REF_WEB_OBSERVER_TOKEN` | `--observer-token` of `ref-web`: read-only observer token for `--server`. |
 | `REF_LOG` | Backend log filter, in `tracing` syntax (default `info`; for example `debug` or `ref_llm=trace`). |
 | `REF_DUMP_REQUESTS=DIR` | Write every LLM request body to `DIR` (headers, which hold the API key, are never written). |
 | `REF_TUI_LOG=FILE` | Write the TUI's input debug log to `FILE`. |

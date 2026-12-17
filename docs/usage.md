@@ -175,6 +175,15 @@ Your own commands from the configuration are listed too (see [Custom commands](c
 - Each tile shows its queued prompts (`✕ remove` takes one back); clicking a retrying tile header retries immediately. Clicking a tool call shows its input and output inside the tile; clicking again collapses it. Dragging across a tile's transcript selects text (`ctrl+c` or right click copies; double click zooms).
 - The mouse wheel scrolls the tile under the pointer.
 
+### Observer mode
+
+Connecting with a backend's observer token (`ref --server ws://host:port --token <observer-token>`, or via `/backend`) enters **Observer mode** (read-only), marked by the `[Observer]` badge:
+
+- Locks into the split view of all live sessions (showing full headers and scrollable transcript history of live sessions only) with sidebar, composer, write actions, slash commands, and notifications hidden or disabled.
+- **Split grid:** `arrows` / `hjkl` / `tab` focus a tile; `enter` / `z` / `ctrl+o` (or double-click) zoom into full-screen read-only view; `f` cycles the creator filter; `ctrl+n` / `ctrl+b` or `]` / `[` page; mouse wheel / `pgup` / `pgdn` scroll; `esc` clears selection or unfocuses.
+- **Zoomed view:** `esc` / `z` / `ctrl+o` return to the split grid (and closing the session unzooms automatically); `↑↓` / `jk` / `pgup` / `pgdn` scroll; `home` / `g` and `end` / `G` jump to top/latest; click a `▸` line to toggle tool details or thinking; click `⧉` to copy raw markdown.
+- **General:** `ctrl+x t` toggles thinking, `ctrl+x d` toggles tool details, mouse drag / `ctrl+c` / `y` copy text, `?` or `ctrl+x h` opens Observer Help, and `q` / `ctrl+c` / `ctrl+x q` quits.
+
 ## Working with several sessions
 
 Sessions can talk to each other. The model has tools for it (see [Tools](tools.md#cross-session-tools)), and you have commands that run in the backend without an LLM turn:

@@ -53,7 +53,7 @@ REF_DUMP_REQUESTS=/tmp/dump ref-server ...                     # 导出 LLM 请�
 
 TUI、GUI 和 Web 前端均通过 WebSocket 与后端交换 JSON 帧（当前 `PROTOCOL_VERSION` 为 `6`）。收到 `Hello` 时，服务器要求 `version == PROTOCOL_VERSION`，不匹配会返回 `code: "protocol_mismatch"` 并拒绝连接（供 `--stop` 和 `--status` 使用的 `ref-server-cli` 控制客户端不受此限制）。只有发生不兼容变更或需要强制统一新基线时才递增协议版本号；第 6 版新增按序号范围分页（`Messages` 的 `start_seq` / `end_seq`）、`RetryNow`、`RunToolNow`、`ResolveSessions`，以及暂存组请求（`ListGroups`、`StashAll`、`CreateGroup`、`RenameGroup`、`SetGroupLocked`、`DeleteGroup`、`AddToGroup`、`MoveGroupMember`、`RemoveFromGroup`、`MergeGroups`、`RestoreGroup`、`RestoreGroupMember`）和 `ServerFrame::GroupsChanged`、`ServerFrame::HistoryChanged`。`SessionSnapshot` 和 `SessionEvent::Reset` 还包含 `layout_metas`（服务端已不再扫描或下发，字段保留为空以兼容旧客户端）以及向后兼容的可选字段 `last_compaction_seq`（用于跟踪压缩边界）。
 
-`ServerFrame::Response` 在 `ok: false` 时可附带机器可读的 `code` 字段供客户端分支判断（`no_pending_question`、`no_pending_permission`、`not_found`、`protocol_mismatch`、`dir_not_found`），人类可读的 `error` 文本则保留以作兜底。前端以真实连续窗口分页获取历史（而非全局占位虚拟化）：`Attach` 返回最新消息，`Messages` 返回指定消息之前的一页或 `[start_seq, end_seq)` 序号区间，均按 `limit` 截断（服务端默认 `100`、上限 `1000`、单页约 `1 MiB` 字节上限），三端客户端默认窗口均为 `50` 条，按需加载相邻页或区间跳转。图片以占位存根发给前端（MIME 类型、尺寸和 `id`，不含字节数据），`GetImage` 按 `id` 返回图片字节。
+`ServerFrame::Response` 在 `ok: false` 时可附带机器可读的 `code` 字段供客户端分支判断（`no_pending_question`、`no_pending_permission`、`not_found`、`protocol_mismatch`、`dir_not_found`、`read_only`），人类可读的 `error` 文本则保留以作兜底。使用 `observer_token` 认证的连接会在 `Hello` 中收到 `readonly: true`，不计入空闲保活且不接收全局 `Toast`/`Notify` 广播，并严格限制为仅限实时会话的只读 RPC（`Ping`、仅限运行中会话的 `ListSessions`、`WatchAll`、强制 `foreground=false` 的仅限运行中会话 `Attach`、`Detach`、仅限运行中会话的 `Messages` 与 `GetImage`；其余任何 RPC 均返回 `read_only`）。前端以真实连续窗口分页获取历史（而非全局占位虚拟化）：`Attach` 返回最新消息，`Messages` 返回指定消息之前的一页或 `[start_seq, end_seq)` 序号区间，均按 `limit` 截断（服务端默认 `100`、上限 `1000`、单页约 `1 MiB` 字节上限），三端客户端默认窗口均为 `50` 条，按需加载相邻页或区间跳转。图片以占位存根发给前端（MIME 类型、尺寸和 `id`，不含字节数据），`GetImage` 按 `id` 返回图片字节。
 历史会话列表（`Request::ListHistory`）支持可选的 `offset` 与 `exclude_live` 字段（在 `PROTOCOL_VERSION = 6` 内向后兼容；`limit` 默认 `100`、上限 `1000`），响应返回 `{ sessions, total }`，由服务端通过 SQLite `COUNT(*) + LIMIT/OFFSET`（按 `pinned_at DESC, COALESCE(closed_at, updated_at) DESC, id DESC` 排序，并在后半段偏移 `offset > total / 2` 时启用反向翻页优化）精确分页并返回匹配总数。`SessionInfo.closed_at` 独立记录关闭时间而不改动 `updated_at`（恢复时自动清除），`HistoryChange`（`Upserted` / `Deleted` / `Pinned` / `Reload`）与 `ServerFrame::HistoryChanged { change, total }` 向前端推送增量历史更新，`Request::ResolveSessions { queries }` 用于按需批量查库解析在线及持久化会话 ID 或精确名称（返回 `{ resolved: { [query]: session_id | null } }`）。
 
 客户端使用的其他可选元数据：
@@ -68,7 +68,7 @@ TUI、GUI 和 Web 前端均通过 WebSocket 与后端交换 JSON 帧（当前 `P
 手动运行时要保持 stdin 打开，因为 stdin 读到文件末尾时它会退出：
 
 ```bash
-sleep 3600 | ref-server --mock      # stdout 只打印一行 {"port":N,"token":"..."}
+sleep 3600 | ref-server --mock      # stdout 只打印一行 {"port":N,"token":"...","observer_token":"..."}
 ```
 
 - **退出**：stdin 到达文件末尾、最后一个客户端断开，或按下 `ctrl-c`。退出时会删除临时目录。被 `SIGKILL` 杀死时会残留 `/tmp/ref-mock-*`；下一次启动 `ref-server --mock` 时会自动清理带有 `.lock` 文件且已无进程持有的残留目录（0.2.0 留下的目录没有 `.lock`，不会自动清理，可在没有 mock 运行时执行一次 `rm -rf /tmp/ref-mock-*`）。`--idle-timeout S` 改变第二个条件：`-1` 让 mock 在最后一个客户端离开后继续运行（用于演示后端比窗口存活更久，此时 stdin 必须保持打开），`S` 表示再等 `S` 秒。不带该选项时立即退出。

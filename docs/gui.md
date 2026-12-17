@@ -81,6 +81,14 @@ The split view (Ctrl+Shift+W, the button at the top right, or `ref-gui -w`) show
 
 A centered **creator filter capsule** in the top bar filters split tiles by direct parent (*All*, *User-created*, *By `<creator>` ×*, plus a creator menu); right-clicking a tile header also offers *Filter tiles by `<creator>`*, *Filter tiles spawned by `<title>`*, *Filter spawned history*, and *Show all tiles*. Clicking the *Jump to latest* button on an unfocused tile scrolls it to the bottom without focusing the tile or opening its input box.
 
+### Observer mode
+
+Connecting with a backend's observer token—via `ref-gui --server ws://host:port --token <observer-token>` or *Switch backend…*—enters **Observer mode** (read-only):
+
+- The top-left shows the `Observer` badge and the top-right shows *Switch backend* (only the *Switch backend* dialog is accessible; switching back to a writable token restores full mode).
+- The window locks into the split view of all live sessions (including sessions attached by other clients, with full headers and live-session transcript scrolling). Clicking or zooming a tile opens a full-screen read-only view; pressing `Esc` (or clicking *Leave zoom*) returns to the split grid, and closing the zoomed session exits zoom automatically.
+- Sidebar, composer, *Close* / *Undo* / permission / question action buttons, floating ball, write shortcuts, slash commands, and notifications are hidden or disabled.
+
 ## Floating ball
 
 Click the floating ball button (`float-20`) in the top-right bar, press Ctrl+Shift+F, or run `/float` (`/floating`) to hide the main window and enter the 2-state always-on-top floating ball mode (where supported by the desktop environment; Wayland compositors govern stacking and placement):

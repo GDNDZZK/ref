@@ -7,6 +7,7 @@
 - [Finding a running instance](#finding-a-running-instance)
 - [Opening it to the network](#opening-it-to-the-network)
 - [Using the page](#using-the-page)
+- [Observer mode](#observer-mode)
 - [Keyboard shortcuts](#keyboard-shortcuts)
 - [Notifications](#notifications)
 - [Settings](#settings)
@@ -40,6 +41,8 @@ The key is in the part after `#` (the fragment). A browser never sends the fragm
 
 **The key.** Without `--key`, the key is the login token: 64 hexadecimal characters, created on first start and kept in `<state dir>/web/login-token` (mode 600; on Unix a wider mode is corrected with a notice). If the file holds anything else, `ref-web` stops with *does not hold a valid login token*. `--key KEY`, or the environment variable `REF_WEB_KEY`, sets the key for one run instead. It needs at least 16 characters and is not written to disk; the token file is then neither read nor created. A key on the command line shows up in the process list and the shell history, whereas `REF_WEB_KEY` keeps it out of the process list. The default key is random and long, so prefer it.
 
+**Observer key.** Passing `--observer-key KEY` (or `REF_WEB_OBSERVER_KEY`, at least 16 characters, distinct from `--key`, not written to disk) enables read-only observer sign-in. On startup `ref-web` prints an extra `observer: <url>` line carrying `#key=<observer-key>`. When `--server` is given alongside `--observer-key`, also pass `--observer-token T` (`REF_WEB_OBSERVER_TOKEN`). Without `--server`, observer logins discover an already-running local `ref-server`'s `observer_token` without starting a new `ref-server` or keeping it alive, and ignore any saved explicit backend (`ref.backend.v1`).
+
 **How the page signs in.** The key itself never travels. When the page opens the WebSocket, `ref-web` sends a fresh random number and a salt. The page answers with its own random number and a proof made from the key, and both sides derive the keys of this one connection from the key and the two numbers. From then on every message in both directions is encrypted and authenticated (XChaCha20-Poly1305). A recorded connection cannot be replayed to sign in again, because the next connection uses new numbers. The salt is 16 random bytes in `<state dir>/web/salt` (mode 600); it is not secret.
 
 **Address forms.** The page takes the key from three forms of address:
@@ -57,6 +60,8 @@ A key in the query string can be read in clear by anyone on the path when the pa
 **The key-entry page.** The page shows *Enter the key* with a password field and *Sign in* when it has no key, when its stored key was made with another salt, or when `ref-web` refuses the key. *Checking the key…* shows while the page stretches the key (up to a second on a phone). A wrong key gives *The key was not accepted.* The page does not reconnect by itself while it needs a key.
 
 **Restarting and changing the key.** A restarted `ref-web` keeps its key and salt, so open pages reconnect and stay signed in. To change the key, stop `ref-web`, delete `<state dir>/web/login-token` and start it again; with `--key`, start it with another key. Every browser then shows the key-entry page, and the new address `ref-web` prints signs in again. Deleting `<state dir>/web/salt` also makes every browser ask for the key again.
+
+**Signing out.** When connected through `ref-web` with key authentication (non-direct mode), click **Sign out** (inside *Settings*, or at the top-right in observer mode) to clear the stored key from `localStorage` and return to the key-entry page.
 
 ## Finding a running instance
 
@@ -151,6 +156,14 @@ When the model calls the `question` tool, the questions appear inside the card o
 - Paste an image or drop any file on the box (or paste `file://` URLs): supported images (PNG, JPEG, GIF or WebP, up to 20 MiB each) attach as `[Image N]` tokens, as in the terminal UI (click any attached thumbnail to preview it in the zoomable lightbox); other files insert their path at the caret (or filename when the browser withholds the path).
 - `/` triggers command completion both at the start of the box and mid-text after whitespace, matches commands case-insensitively (including singular aliases `/model` and `/agent`, `/models <m>`, `/agents <a>`, `/variant <v|default>`, `/sessions <s>`, `/close-session <s…>`), and completes arguments for `/cd`, `/export`, `/models`, `/agents`, `/variant`, `/sessions` and `/close-session` (plus `@file` inside custom command arguments). Standalone commands (all built-ins except `/rename`) complete without a trailing space on Tab and run on Enter; unknown single-word `/foo` inputs are blocked with a warning toast and fuzzy suggestion instead of being sent as a prompt. `@` lists files under the session's directory and inserts `@path `.
 
+## Observer mode
+
+Signing into `ref-web` with the observer key enters **Observer mode** (read-only):
+
+- The top bar shows the read-only badge (`Read-only`) on the left and **Sign out** on the right (in non-direct mode). Sidebar, input box, *Close* / *Undo* / permission / question action buttons, write shortcuts, slash commands, and notifications are hidden or disabled.
+- The page locks into the split view of all live sessions (showing full headers—working directory, agent, model, title, status, todo—and scrollable transcript history for live sessions only). Clicking or zooming a tile opens a full-screen read-only view; pressing `Esc` (or clicking *Back to the split view*) returns to the split grid, and closing the zoomed session exits zoom automatically.
+- Observer connections authenticate with the backend's `observer_token` (`readonly: true` in `Hello`), never auto-spawn a local `ref-server` or hold a keepalive connection, ignore saved explicit backends (`ref.backend.v1`), and are limited to live-session read-only RPCs (any write or history RPC returns `read_only`).
+
 ## Keyboard shortcuts
 
 The shortcuts are Alt+letter, matched by the physical key, so they work with any keyboard layout. Browsers keep Ctrl+N, Ctrl+T and Ctrl+W for themselves, which is why the page does not use them. The letters are the same in the [GUI](gui.md#keyboard-shortcuts), which uses Ctrl+Shift instead of Alt.
@@ -189,13 +202,13 @@ The page can show a system notification when a session you are not looking at ne
 
 ## Settings
 
-Alt+S or the settings button in the sidebar opens them: the theme (System, Light or Dark), the language (System, English or 简体中文), the message window (`messageWindowSize`, default `50`, step `50`; `0` = unlimited / load all history), the notifications, *Configuration* (*Reload configuration* and *Edit ref.json…*, see [Configuration](configuration.md#graphical-editor-and-profiles)), and *Backend* (*Switch Backend…*). Preferences are saved in the browser (`localStorage`, key `ref.settings`, together with sidebar visibility, width, section fold states, custom section heights `sidebarTodoHeight` / `sidebarRunningHeight`, and running session order `sidebarRunningOrder`; saved backend endpoints use `ref.backend.v1`) and are shared between the tabs of that browser. A wrong value in the stored settings is replaced by its default; the others are kept. All UI transitions honor `prefers-reduced-motion: reduce`.
+Alt+S or the settings button in the sidebar opens them: the theme (System, Light or Dark), the language (System, English or 简体中文), the message window (`messageWindowSize`, default `50`, step `50`; `0` = unlimited / load all history), the notifications, *Configuration* (*Reload configuration* and *Edit ref.json…*, see [Configuration](configuration.md#graphical-editor-and-profiles)), *Backend* (*Switch Backend…*), and *Access key* (*Sign out*, when connected via `ref-web` with key auth). Preferences are saved in the browser (`localStorage`, key `ref.settings`, together with sidebar visibility, width, section fold states, custom section heights `sidebarTodoHeight` / `sidebarRunningHeight`, and running session order `sidebarRunningOrder`; saved backend endpoints use `ref.backend.v1`) and are shared between the tabs of that browser. A wrong value in the stored settings is replaced by its default; the others are kept. All UI transitions honor `prefers-reduced-motion: reduce`.
 
 ## Connection
 
 - After signing in over the sealed XChaCha20-Poly1305 channel, the page sends a `connect_upstream` control frame telling `ref-web` whether to use its CLI default or a browser-selected endpoint (`ref.backend.v1`), receiving `upstream_ready` or `upstream_error` (unless running in direct `?server=` WebSocket mode without `ref-web` proxy sealing).
 - `ref-web` pings the WebSocket of every tab every 30 seconds. When a tab sends nothing at all (no answer to the ping and no other frame) for 60 seconds, or `ref-web` cannot send it a frame for 60 seconds because the browser does not read, the connection of that tab and its connection to the backend are closed. A laptop that sleeps or loses its network therefore leaves no stale session subscriptions in the backend.
-- In `Auto` mode (without `--server`), `ref-web` maintains a lightweight keepalive connection to the local `ref-server` it uses (attaching at startup if one is already running, or as soon as a browser first connects to the local backend). This prevents an on-demand local `ref-server` from exiting prematurely when `ref-gui` closes or mobile/browser connections drop transiently; the keepalive connection closes automatically when `ref-web` exits and never respawns a backend stopped with `ref-server --stop`.
+- In `Auto` mode (without `--server`), `ref-web` maintains a lightweight keepalive connection to the local `ref-server` it uses for non-observer logins (attaching at startup if one is already running, or as soon as a full-access browser first connects to the local backend). This prevents an on-demand local `ref-server` from exiting prematurely when `ref-gui` closes or mobile/browser connections drop transiently; the keepalive connection closes automatically when `ref-web` exits and never respawns a backend stopped with `ref-server --stop`. Observer logins neither start a local `ref-server` nor hold a keepalive connection.
 - When the connection is lost the page reconnects by itself and signs in again with the stored key (and the disconnected banner offers *Switch Backend…*). When `ref-web` refuses the key (close code 4401, for example after the key was changed), the page stops retrying and shows the key-entry page (see [Signing in](#signing-in)). While `ref-web` is not running, the page keeps trying.
 - Other close codes of `ref-web`: 4400 for a malformed sign-in or a message that does not decrypt, 4408 when the sign-in does not finish within 10 seconds, 1011 *backend unavailable* when the backend cannot be reached (the details are in `ref-web`'s log).
 

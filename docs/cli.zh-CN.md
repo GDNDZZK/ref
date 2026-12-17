@@ -74,13 +74,15 @@ ref-web [DIR] [options]
 | `--host ADDR` | 监听地址（默认 `127.0.0.1`）。其他地址会向网络开放 `ref-web`，并默认使用自签名证书启用 HTTPS；加 `--no-tls` 改用普通 HTTP。 |
 | `--no-tls` | 即使在非回环 `--host` 上也只提供普通 `http://`（例如放在反向代理后面时）。在回环 `--host` 上为空操作且无提示。 |
 | `--key KEY` | 浏览器登录用的密钥，至少 16 个字符，不写入磁盘。也可通过环境变量 `REF_WEB_KEY` 给出，避免出现在进程列表中。默认使用登录 token。见[登录](web.zh-CN.md#登录)。 |
+| `--observer-key KEY` | 浏览器只读观察者登录密钥，至少 16 个字符且不能与 `--key` 相同，不写入磁盘。也可通过环境变量 `REF_WEB_OBSERVER_KEY` 给出。设置后会额外打印一行 `observer: <url>`。 |
 | `--no-open` | 不打开浏览器。 |
 | `--server ws://host:port` | 连接指定的后端，而不是查找或启动本地后端。 |
 | `--token T` | `--server` 所指后端的令牌（不是浏览器的密钥，浏览器密钥见 `--key`），必须与 `--server` 一起使用。 |
+| `--observer-token T` | `--server` 所指后端的只读观察者令牌（将 `--server` 与 `--observer-key` 配合使用时必填）。也可通过环境变量 `REF_WEB_OBSERVER_TOKEN` 给出。 |
 | `--mock` | 使用私有的假后端（用于开发），不能与 `--server` 同时使用。 |
 | `-V`, `--version`, `-h`, `--help` | 版本和帮助。 |
 
-不带 `--server` 时，`ref-web` 会在浏览器连接时按需解析后端：如果浏览器通过加密控制通道指定了已保存的显式后端（`ref.backend.v1`），`ref-web` 会直接连接该地址，不会启动本地 `ref-server`；否则以与 `ref` 相同的方式查找或启动本地后端。不带 `--key` 时，浏览器的密钥是保存在 `<state 目录>/web/login-token` 中的登录 token。
+不带 `--server` 时，`ref-web` 会在浏览器连接时按需解析后端：如果浏览器通过加密控制通道指定了已保存的显式后端（`ref.backend.v1`），`ref-web` 会直接连接该地址，不会启动本地 `ref-server`；否则以与 `ref` 相同的方式查找或启动本地后端。未传 `--server` 的观察者登录仅自动发现已在运行的本地 `ref-server` 的 `observer_token`，不会拉起新的 `ref-server` 或为其保活，也无法通过 `ref.backend.v1` 覆盖后端。不带 `--key` 时，浏览器的密钥是保存在 `<state 目录>/web/login-token` 中的登录 token。
 
 ## `ref-server`
 
@@ -97,6 +99,7 @@ ref-server [options]
 | `--allow-host H` | 允许连接的主机或 IP。可重复指定，也可用逗号分隔；`*` 允许任意主机。默认：`127.0.0.1`、`::1`、`localhost`。 |
 | `--idle-timeout S` | 最后一个客户端断开后继续运行的秒数。`0` 立即退出，`-1`（默认）永不退出。从第一次连接之后才开始计算。 |
 | `--token T` | 客户端连接时必须发送的密钥。默认随机生成，保存在实例文件中。 |
+| `--observer-token T` | 只读观察者密钥（不能与 `--token` 相同）。也可通过环境变量 `REF_OBSERVER_TOKEN` 给出。默认随机生成 32 位十六进制字符串并写入实例文件（`observer_token`），供本地 `ref-web` 自动发现。 |
 | `--log FILE` | 日志文件。默认：`~/.local/state/ref/logs/server-<pid>.log`。 |
 | `--status [--json]` | 列出运行中的后端及其端口、地址、目录和设置。没有运行中的后端时退出码为 1。 |
 | `--stop [PID]` | 停止所有运行中的后端，或停止指定 PID 的后端。 |
@@ -114,6 +117,14 @@ ref-server --port 7777 --allow-host 192.168.1.20 --token "$(openssl rand -hex 16
 ref --server ws://server:7777 --token <同一个令牌>
 ```
 
+```bash
+# 只读观察者连接（TUI、GUI 或 WebUI）
+ref --server ws://server:7777 --token <observer-token>
+ref-gui --server ws://server:7777 --token <observer-token>
+ref-web --server ws://server:7777 --observer-token <observer-token> --observer-key <observer-key>
+```
+传入后端的观察者令牌（或在 `ref-web` 中使用 `--observer-key` 登录）即进入只读观察者模式，界面锁定为实时会话视图，不提供写操作也不保持后端保活。
+
 该连接为不带 TLS 的普通 WebSocket，任何持有令牌的人都能控制后端，而后端可以在那台机器上运行命令。请只允许你信任的主机，或者通过 SSH 隧道连接并保留默认的仅回环设置：
 
 ```bash
@@ -128,7 +139,7 @@ ref --server ws://127.0.0.1:7777 --token <token>
 | `~/.config/ref/`, `~/.config/opencode/` | 配置目录，含 `ref.json` 及编号备份方案 `ref.json.<n>.bak`（Unix 下目录权限 700、文件权限 600；`ref-server` 启动时会自动清理残留的 `*.tmp.json` 文件）。参见[配置](configuration.zh-CN.md#配置文件的读取位置)。 |
 | `~/.local/share/ref/sessions/` | 保存的会话。 |
 | `~/.local/share/ref/ref.db` | SQLite 会话数据库；图片附件随消息持久化在 `ref.db` 中（无单独图片目录）。 |
-| `~/.local/state/ref/instances/<pid>.json` | 每个运行中的后端一个文件：端口、令牌和设置。只有你自己可读（权限 600）。 |
+| `~/.local/state/ref/instances/<pid>.json` | 每个运行中的后端一个文件：端口、令牌、`observer_token` 和设置。只有你自己可读（权限 600）。 |
 | `~/.local/state/ref/prompt-history.jsonl` | 提示历史（500 条），`ref` 和 `ref-gui` 共用。 |
 | `~/.local/state/ref/tui.json` | `ref` 的偏好设置（保存的默认 `backendUrl` 与 `backendToken`）。Unix 下仅本人可读（权限 600）。 |
 | `~/.local/state/ref/gui.json` | `ref-gui` 的设置（[设置](gui.zh-CN.md#设置)）。 |
@@ -152,6 +163,9 @@ ref --server ws://127.0.0.1:7777 --token <token>
 | `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` | 分别替代 `~/.config`、`~/.local/share` 和 `~/.local/state`。 |
 | `REF_DATA_DIR`, `REF_STATE_DIR` | 直接替代数据目录和状态目录（`…/share/ref` 和 `…/state/ref`）。 |
 | `REF_WEB_KEY` | `ref-web` 的 `--key`：浏览器登录用的密钥（至少 16 个字符）。 |
+| `REF_OBSERVER_TOKEN` | `ref-server` 的 `--observer-token`：只读观察者密钥（不能与 `--token` 相同）。 |
+| `REF_WEB_OBSERVER_KEY` | `ref-web` 的 `--observer-key`：浏览器只读观察者登录密钥（至少 16 个字符）。 |
+| `REF_WEB_OBSERVER_TOKEN` | `ref-web` 的 `--observer-token`：`--server` 所指后端的只读观察者令牌。 |
 | `REF_LOG` | 后端日志过滤器，使用 `tracing` 语法（默认 `info`；例如 `debug` 或 `ref_llm=trace`）。 |
 | `REF_DUMP_REQUESTS=DIR` | 把每个 LLM 请求体写入 `DIR`（包含 API 密钥的请求头永远不会写入）。 |
 | `REF_TUI_LOG=FILE` | 把 TUI 的输入调试日志写入 `FILE`。 |
