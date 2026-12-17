@@ -56,6 +56,11 @@ bool isUnknownOpFailure(const refgui::client::Failure& failure)
 	return lower.contains(u"unknown variant"_s) && lower.contains(u"resolve_sessions"_s);
 }
 
+bool isDialogAllowedInReadOnly(const QString& dialog)
+{
+	return dialog == u"backend"_s;
+}
+
 } // namespace
 
 Workspace::Workspace(refgui::cli::LaunchOptions options, QString settingsPath, QObject* parent)
@@ -73,6 +78,7 @@ Workspace::Workspace(refgui::cli::LaunchOptions options, QString settingsPath, Q
 	m_resolveBatchTimer.setInterval(0);
 	connect(&m_resolveBatchTimer, &QTimer::timeout, this, &Workspace::flushSessionResolution);
 	connect(&m_connection, &refgui::workspace::Connection::stateChanged, this, [this] {
+		setReadOnly(m_connection.isReadOnly());
 		if(!m_connection.isConnected())
 		{
 			const bool hadResolved = invalidateResolvedSessions();
@@ -331,7 +337,7 @@ void Workspace::rebuildKnownSessions(bool forceEmit)
 void Workspace::requestSessionResolution(const QString& query)
 {
 	const QString trimmed = query.trimmed();
-	if(trimmed.isEmpty() || m_resolveUnsupported || !m_connection.isConnected() || !m_directory.historyLoaded())
+	if(trimmed.isEmpty() || m_readOnly || m_resolveUnsupported || !m_connection.isConnected() || !m_directory.historyLoaded())
 	{
 		return;
 	}
@@ -354,7 +360,7 @@ void Workspace::requestSessionResolution(const QString& query)
 
 void Workspace::flushSessionResolution()
 {
-	if(m_resolveUnsupported || !m_connection.isConnected() || m_pendingResolveQueries.isEmpty())
+	if(m_readOnly || m_resolveUnsupported || !m_connection.isConnected() || m_pendingResolveQueries.isEmpty())
 	{
 		return;
 	}
@@ -523,7 +529,7 @@ bool Workspace::isBackendLocal() const
 // Restarting stops every session of the backend, so it waits until none is working.
 bool Workspace::canRestartBackend() const
 {
-	if(!isProtocolOutdated())
+	if(m_readOnly || !isProtocolOutdated())
 	{
 		return false;
 	}
@@ -608,6 +614,10 @@ QString Workspace::maskedEditableBackendToken() const
 
 void Workspace::setFloatingMode(bool floating)
 {
+	if(m_readOnly && floating)
+	{
+		return;
+	}
 	if(floating == m_floatingMode)
 	{
 		return;
@@ -618,7 +628,10 @@ void Workspace::setFloatingMode(bool floating)
 
 void Workspace::activateFromNotification(const QString& sessionId)
 {
-	setFloatingMode(false);
+	if(!m_readOnly)
+	{
+		setFloatingMode(false);
+	}
 	openSession(sessionId);
 }
 
@@ -679,12 +692,55 @@ void Workspace::retranslate()
 	emit connectionChanged();
 }
 
+void Workspace::setReadOnly(bool readOnly)
+{
+	if(m_readOnly == readOnly)
+	{
+		return;
+	}
+	m_readOnly = readOnly;
+	emit readOnlyChanged();
+}
+
 void Workspace::onBackendConnected()
 {
+	const bool readOnly = m_connection.isReadOnly();
+	setReadOnly(readOnly);
 	m_resolveUnsupported = false;
 	const bool hadResolved = invalidateResolvedSessions();
 	rebuildKnownSessions(hadResolved || m_directory.historyLoaded());
 	emit backendChanged();
+	if(readOnly)
+	{
+		const bool wasStarted = m_started;
+		m_started = true;
+		m_pendingUpdateViewRestore.reset();
+		resetUpdateState();
+		setFloatingMode(false);
+		if(!m_dialog.isEmpty() && !isDialogAllowedInReadOnly(m_dialog))
+		{
+			closeDialog();
+		}
+		if(m_current != nullptr)
+		{
+			ChatSession* old = m_current;
+			setCurrent(nullptr);
+			if(old->isAttached() && !m_leaving.contains(old->sessionId()))
+			{
+				detachUnwaited(old);
+			}
+		}
+		if(!m_split)
+		{
+			enterSplit();
+		}
+		updateCommandContext();
+		if(!wasStarted)
+		{
+			emit opened(QString());
+		}
+		return;
+	}
 	if(!m_started)
 	{
 		m_started = true;
@@ -731,6 +787,10 @@ void Workspace::toastWarnings(const QStringList& warnings)
 
 void Workspace::onConfigChanged(const QStringList& warnings)
 {
+	if(m_readOnly)
+	{
+		return;
+	}
 	if(m_config.isReloading())
 	{
 		// ReloadConfig's own response brings both the refreshed config and warnings.
@@ -756,6 +816,10 @@ void Workspace::logDropped(const Result<void>& result, QLatin1StringView action,
 
 void Workspace::openDialog(const QString& id, const QVariantMap& args)
 {
+	if(m_readOnly && !isDialogAllowedInReadOnly(id))
+	{
+		return;
+	}
 	m_dialog = id;
 	m_dialogArgs = args;
 	emit dialogChanged();
@@ -958,7 +1022,7 @@ void Workspace::syncConfigCwd()
 	m_effectiveCwd = next;
 	emit effectiveCwdChanged();
 	m_config.setCwd(m_effectiveCwd);
-	if(m_settings.sidebarHistoryCurrentDir())
+	if(!m_readOnly && m_settings.sidebarHistoryCurrentDir())
 	{
 		applyHistoryFilter(true);
 	}
@@ -971,6 +1035,10 @@ QString Workspace::historyCreatorLabel() const
 
 void Workspace::setHistoryFilter(const QString& creatorFilter, bool currentDir, const QString& creatorId)
 {
+	if(m_readOnly)
+	{
+		return;
+	}
 	QString nextMode = refgui::workspace::Settings::HistoryCreatorAll;
 	QString nextCreatorId;
 	if(creatorFilter == u"user"_s)
@@ -1008,6 +1076,10 @@ void Workspace::setHistoryFilter(const QString& creatorFilter, bool currentDir, 
 
 void Workspace::setHistorySearch(const QString& query)
 {
+	if(m_readOnly)
+	{
+		return;
+	}
 	const QString trimmed = query.trimmed();
 	m_directory.setHistoryQuery(trimmed);
 	if(trimmed != m_historySearch)
@@ -1019,7 +1091,7 @@ void Workspace::setHistorySearch(const QString& query)
 
 void Workspace::filterHistoryByCreator(const QString& sessionId)
 {
-	if(sessionId.isEmpty())
+	if(m_readOnly || sessionId.isEmpty())
 	{
 		return;
 	}
@@ -1088,31 +1160,53 @@ bool Workspace::hasJumpTarget(const QVariantMap& target)
 	       && !target.value(u"toolMatchNeedle"_s).toString().trimmed().isEmpty();
 }
 
+void Workspace::focusLiveSessionInSplit(const QString& sessionId, const QVariantMap& target)
+{
+	if(!m_zoomed.isEmpty() && m_zoomed != sessionId)
+	{
+		zoomTile(sessionId);
+	}
+	else
+	{
+		focusTile(sessionId);
+	}
+	if(!hasJumpTarget(target))
+	{
+		return;
+	}
+	if(ChatSession* tile = findSession(sessionId))
+	{
+		tile->jumpToTarget(target);
+	}
+}
+
 void Workspace::openSession(const QString& sessionId, const QVariantMap& target)
 {
 	if(sessionId.isEmpty())
 	{
 		return;
 	}
+	if(m_readOnly)
+	{
+		if(!m_split || m_directory.find(sessionId) == nullptr)
+		{
+			return;
+		}
+		if(m_tiles.indexOf(sessionId) < 0)
+		{
+			setSplitFilter(u"all"_s);
+		}
+		if(m_tiles.indexOf(sessionId) >= 0)
+		{
+			focusLiveSessionInSplit(sessionId, target);
+		}
+		return;
+	}
 	if(m_split)
 	{
 		if(!m_floatingMode && m_tiles.indexOf(sessionId) >= 0)
 		{
-			if(!m_zoomed.isEmpty() && m_zoomed != sessionId)
-			{
-				zoomTile(sessionId);
-			}
-			else
-			{
-				focusTile(sessionId);
-			}
-			if(hasJumpTarget(target))
-			{
-				if(ChatSession* tile = findSession(sessionId))
-				{
-					tile->jumpToTarget(target);
-				}
-			}
+			focusLiveSessionInSplit(sessionId, target);
 			return;
 		}
 		leaveSplit(false, sessionId, target);
@@ -1142,6 +1236,10 @@ void Workspace::openSession(const QString& sessionId, const QVariantMap& target)
 // Makes the session current: attaches it and puts it on screen.
 QCoro::Task<Workspace::Done> Workspace::show(QString sessionId)
 {
+	if(m_readOnly)
+	{
+		co_return refgui::client::readOnlyFailure(tr("Read-only observer mode."));
+	}
 	const int serial = ++m_showSerial;
 	ChatSession& target = chat(sessionId);
 	const Result<void> attached = co_await target.attach(true);
@@ -1176,6 +1274,10 @@ QCoro::Task<Workspace::Done> Workspace::show(QString sessionId)
 
 void Workspace::detachCurrent()
 {
+	if(m_readOnly)
+	{
+		return;
+	}
 	++m_showSerial;
 	if(m_split)
 	{
@@ -1220,6 +1322,10 @@ QCoro::Task<> Workspace::backgroundInSplit(ChatSession* session)
 
 void Workspace::newSession(const QString& cwd, const QJSValue& cb)
 {
+	if(rejectIfReadOnly(cb))
+	{
+		return;
+	}
 	createAndShow(cwd.isEmpty() ? m_cwd : cwd, wrap(cb));
 }
 
@@ -1243,7 +1349,7 @@ QCoro::Task<> Workspace::createAndShow(QString cwd, Reply reply)
 
 void Workspace::requestCloseSession(const QString& sessionId)
 {
-	if(sessionId.isEmpty())
+	if(m_readOnly || sessionId.isEmpty())
 	{
 		return;
 	}
@@ -1259,7 +1365,7 @@ void Workspace::requestCloseSession(const QString& sessionId)
 
 void Workspace::closeSession(const QString& sessionId)
 {
-	if(sessionId.isEmpty())
+	if(m_readOnly || sessionId.isEmpty())
 	{
 		return;
 	}
@@ -1278,6 +1384,10 @@ QCoro::Task<> Workspace::closeTask(QString sessionId)
 
 void Workspace::moveRunningSession(const QString& sessionId, int toIndex)
 {
+	if(m_readOnly)
+	{
+		return;
+	}
 	const auto& live = m_directory.live();
 	const int count = live.count();
 	if(sessionId.isEmpty() || count <= 1)
@@ -1316,7 +1426,7 @@ void Workspace::moveRunningSession(const QString& sessionId, int toIndex)
 
 void Workspace::restoreStashedSessionAt(const QString& groupId, const QString& sessionId, int targetIndex, bool pinned)
 {
-	if(groupId.isEmpty() || sessionId.isEmpty())
+	if(m_readOnly || groupId.isEmpty() || sessionId.isEmpty())
 	{
 		return;
 	}
@@ -1488,32 +1598,35 @@ void Workspace::onLiveChanged()
 	// Closed sessions the backend no longer lists cannot come back.
 	m_leaving.removeIf([this, &now](const QString& id) { return !now.contains(id) && !m_chats.contains(id); });
 	m_pendingRestoreOrderIds.removeIf([&now](const QString& id) { return now.contains(id); });
-	const QStringList currentOrder = m_settings.sidebarRunningOrder();
-	if(!currentOrder.isEmpty())
+	if(!m_readOnly)
 	{
-		QStringList pruned;
-		pruned.reserve(currentOrder.size());
-		for(const QString& id : currentOrder)
+		const QStringList currentOrder = m_settings.sidebarRunningOrder();
+		if(!currentOrder.isEmpty())
 		{
-			if(now.contains(id) || m_pendingRestoreOrderIds.contains(id))
+			QStringList pruned;
+			pruned.reserve(currentOrder.size());
+			for(const QString& id : currentOrder)
 			{
-				pruned.append(id);
+				if(now.contains(id) || m_pendingRestoreOrderIds.contains(id))
+				{
+					pruned.append(id);
+				}
 			}
-		}
-		if(!newlyPinned.isEmpty())
-		{
-			std::ranges::sort(newlyPinned, [](const NewlyPinned& a, const NewlyPinned& b) {
-				return a.pinnedAt < b.pinnedAt;
-			});
-			for(const NewlyPinned& pinnedInfo : newlyPinned)
+			if(!newlyPinned.isEmpty())
 			{
-				pruned.removeAll(pinnedInfo.id);
-				pruned.prepend(pinnedInfo.id);
+				std::ranges::sort(newlyPinned, [](const NewlyPinned& a, const NewlyPinned& b) {
+					return a.pinnedAt < b.pinnedAt;
+				});
+				for(const NewlyPinned& pinnedInfo : newlyPinned)
+				{
+					pruned.removeAll(pinnedInfo.id);
+					pruned.prepend(pinnedInfo.id);
+				}
 			}
-		}
-		if(pruned != currentOrder)
-		{
-			m_settings.setSidebarRunningOrder(pruned);
+			if(pruned != currentOrder)
+			{
+				m_settings.setSidebarRunningOrder(pruned);
+			}
 		}
 	}
 	if(m_split)

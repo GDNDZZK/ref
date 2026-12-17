@@ -215,6 +215,7 @@ private slots:
 	void initTestCase();
 	void expandsAndCollapsesToolCard();
 	void delayedToolBlockShowsDelayButtonsAndEmitsRunNowAndCancel();
+	void readOnlyChatViewHidesDelayedAndUndoAndPermissionButtons();
 	void shrinkingContentKeepsExactPagePaddingFooter();
 	void wheelAccumulatesAndBoostsSpeed();
 	void wheelReversalTurnsAroundAtOnce();
@@ -3111,6 +3112,71 @@ void TestToolBlock::lineViewTabStopAndContentWidth()
 	const qreal gutterWidth = lineView->property("gutterWidth").toReal();
 	const qreal expectedWidth = sidePadding + gutterWidth + std::ceil(codeText->property("contentWidth").toReal()) + sidePadding;
 	QTRY_VERIFY(std::abs(scroller->property("contentWidth").toReal() - std::max<qreal>(scroller->width(), expectedWidth)) <= 1.0);
+}
+
+void TestToolBlock::readOnlyChatViewHidesDelayedAndUndoAndPermissionButtons()
+{
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+
+	refgui::proto::Message delayedMsg = refgui::test::assistant(u"a1"_s, {refgui::test::tool(u"bash"_s, u"Sleep briefly"_s, ToolState::Delayed)}, false);
+	refgui::proto::ToolPart permTool = refgui::test::tool(u"edit"_s, u"Edit file"_s, ToolState::AwaitingPermission);
+	permTool.input = QJsonObject{{u"path"_s, u"/work/a.txt"_s}};
+	permTool.permissionPreview = refgui::proto::EditPreview{.diff = u"+hi"_s, .added = 1, .removed = 0, .truncated = false};
+	refgui::proto::Message permMsg = refgui::test::assistant(u"a2"_s, {permTool}, false);
+	ConversationModel model;
+	model.reset({refgui::test::user(u"u1"_s, u"Run"_s), delayedMsg, permMsg});
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/ChatView.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	window.show();
+	QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* view = qobject_cast<QQuickItem*>(created.get());
+	QVERIFY(view);
+	view->setParentItem(window.contentItem());
+	view->setWidth(WindowWidth);
+	view->setHeight(WindowHeight);
+	view->setProperty("readOnly", true);
+	view->setProperty("model", QVariant::fromValue<QObject*>(&model));
+
+	QTRY_VERIFY(findChildByName(view, u"toolDelayRunNowButton"_s) != nullptr);
+	QQuickItem* runNowBtn = findChildByName(view, u"toolDelayRunNowButton"_s);
+	QQuickItem* cancelBtn = findChildByName(view, u"toolDelayCancelButton"_s);
+	QVERIFY(!runNowBtn->isVisible());
+	QVERIFY(!cancelBtn->isVisible());
+
+	const auto hasVisibleText = [](QQuickItem* root, const QString& needle) {
+		const std::function<bool(QQuickItem*)> walk = [&](QQuickItem* item) {
+			if(!item || !item->isVisible())
+				return false;
+			if(QByteArray(item->metaObject()->className()).startsWith("QQuickText")
+			   && item->property("text").toString() == needle)
+			{
+				return true;
+			}
+			for(QQuickItem* child : item->childItems())
+			{
+				if(walk(child))
+				{
+					return true;
+				}
+			}
+			return false;
+		};
+		return walk(root);
+	};
+	QTRY_VERIFY(hasVisibleText(view, u"Preview"_s));
+	QVERIFY(hasVisibleText(view, u"/work/a.txt"_s));
+	QVERIFY(!hasVisibleText(view, u"Allow"_s));
+	QVERIFY(!hasVisibleText(view, u"Allow for session"_s));
+	QVERIFY(!hasVisibleText(view, u"Deny"_s));
+	QTRY_VERIFY(hasVisibleText(view, u"Copy"_s));
+	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
 }
 
 QTEST_MAIN(TestToolBlock)

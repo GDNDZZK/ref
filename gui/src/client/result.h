@@ -40,4 +40,10 @@ inline bool isConnectionLost(const QString& error)
 	return error == NotConnected || error == ConnectionClosed;
 }
 
+// Returns a failed Result payload for an operation blocked in read-only observer mode.
+inline std::unexpected<Failure> readOnlyFailure(QString message)
+{
+	return std::unexpected(Failure{std::move(message), QStringLiteral("read_only")});
+}
+
 } // namespace refgui::client

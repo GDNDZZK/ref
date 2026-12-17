@@ -135,6 +135,14 @@ void StashController::refresh()
 	{
 		return;
 	}
+	if(m_connection.isReadOnly())
+	{
+		if(!m_groups.isEmpty() || m_loading || m_inFlight > 0)
+		{
+			reset();
+		}
+		return;
+	}
 	refreshTask();
 }
 
@@ -159,6 +167,10 @@ QCoro::Task<> StashController::run(QCoro::Task<client::Result<T>> request, OnOk 
 
 void StashController::stashAll(const QString& name)
 {
+	if(m_connection.isReadOnly())
+	{
+		return;
+	}
 	run(m_backend.client().stashAll(optionalName(name)), [this](const proto::StashGroupResult& res) {
 		setGroups(res.groups);
 		if(res.group)
@@ -175,6 +187,10 @@ void StashController::stashAll(const QString& name)
 
 void StashController::createGroup(const QString& name, const QStringList& sessionIds, bool stashLive)
 {
+	if(m_connection.isReadOnly())
+	{
+		return;
+	}
 	run(m_backend.client().createGroup(optionalName(name), sessionIds, stashLive), [this](const proto::StashGroupResult& res) {
 		setGroups(res.groups);
 	});
@@ -182,6 +198,10 @@ void StashController::createGroup(const QString& name, const QStringList& sessio
 
 void StashController::renameGroup(const QString& groupId, const QString& name)
 {
+	if(m_connection.isReadOnly())
+	{
+		return;
+	}
 	const QString trimmed = name.trimmed();
 	if(groupId.isEmpty() || trimmed.isEmpty())
 	{
@@ -194,6 +214,10 @@ void StashController::renameGroup(const QString& groupId, const QString& name)
 
 void StashController::setGroupLocked(const QString& groupId, bool locked)
 {
+	if(m_connection.isReadOnly())
+	{
+		return;
+	}
 	if(groupId.isEmpty())
 	{
 		return;
@@ -205,6 +229,10 @@ void StashController::setGroupLocked(const QString& groupId, bool locked)
 
 void StashController::deleteGroup(const QString& groupId)
 {
+	if(m_connection.isReadOnly())
+	{
+		return;
+	}
 	if(groupId.isEmpty())
 	{
 		return;
@@ -216,6 +244,10 @@ void StashController::deleteGroup(const QString& groupId)
 
 void StashController::addToGroup(const QString& groupId, const QString& sessionId, int position, bool stashLive)
 {
+	if(m_connection.isReadOnly())
+	{
+		return;
+	}
 	if(groupId.isEmpty() || sessionId.isEmpty())
 	{
 		return;
@@ -228,6 +260,10 @@ void StashController::addToGroup(const QString& groupId, const QString& sessionI
 
 void StashController::moveGroupMember(const QString& fromGroupId, const QString& toGroupId, const QString& sessionId, int position, bool stashLive)
 {
+	if(m_connection.isReadOnly())
+	{
+		return;
+	}
 	if(toGroupId.isEmpty() || sessionId.isEmpty())
 	{
 		return;
@@ -241,6 +277,10 @@ void StashController::moveGroupMember(const QString& fromGroupId, const QString&
 
 void StashController::removeFromGroup(const QString& groupId, const QString& sessionId)
 {
+	if(m_connection.isReadOnly())
+	{
+		return;
+	}
 	if(groupId.isEmpty() || sessionId.isEmpty())
 	{
 		return;
@@ -252,6 +292,10 @@ void StashController::removeFromGroup(const QString& groupId, const QString& ses
 
 void StashController::mergeGroups(const QString& sourceGroupId, const QString& targetGroupId)
 {
+	if(m_connection.isReadOnly())
+	{
+		return;
+	}
 	if(sourceGroupId.isEmpty() || targetGroupId.isEmpty() || sourceGroupId == targetGroupId)
 	{
 		return;
@@ -263,6 +307,10 @@ void StashController::mergeGroups(const QString& sourceGroupId, const QString& t
 
 void StashController::restoreGroup(const QString& groupId)
 {
+	if(m_connection.isReadOnly())
+	{
+		return;
+	}
 	if(groupId.isEmpty())
 	{
 		return;
@@ -276,6 +324,10 @@ void StashController::restoreGroup(const QString& groupId)
 
 void StashController::restoreGroupMember(const QString& groupId, const QString& sessionId)
 {
+	if(m_connection.isReadOnly())
+	{
+		return;
+	}
 	if(groupId.isEmpty() || sessionId.isEmpty())
 	{
 		return;
@@ -285,6 +337,10 @@ void StashController::restoreGroupMember(const QString& groupId, const QString& 
 
 void StashController::assignSessionToGroups(const QString& sessionId, const QStringList& targetGroupIds)
 {
+	if(m_connection.isReadOnly())
+	{
+		return;
+	}
 	if(sessionId.isEmpty())
 	{
 		return;
@@ -294,6 +350,10 @@ void StashController::assignSessionToGroups(const QString& sessionId, const QStr
 
 void StashController::createGroupFromMember(const QString& fromGroupId, const QString& sessionId, const QString& name)
 {
+	if(m_connection.isReadOnly())
+	{
+		return;
+	}
 	if(sessionId.isEmpty())
 	{
 		return;
@@ -320,6 +380,10 @@ QStringList StashController::groupIdsForSession(const QString& sessionId) const
 
 void StashController::onFrame(const proto::ServerFrame& frame)
 {
+	if(m_connection.isReadOnly())
+	{
+		return;
+	}
 	if(const auto* changed = std::get_if<proto::GroupsChangedFrame>(&frame))
 	{
 		setGroups(changed->groups);

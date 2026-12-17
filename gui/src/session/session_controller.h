@@ -79,6 +79,7 @@ public:
 	bool isActivelyWorking() const;
 	// The backend is connected; connectionChanged() says when that may have changed.
 	bool isConnected() const;
+	bool isReadOnly() const { return m_backend.hello().readonly; }
 
 	// The backend must be connected for all of these.
 	QCoro::Task<Result<void>> create(QString cwd, std::optional<QString> agent, std::optional<proto::ModelRef> model);

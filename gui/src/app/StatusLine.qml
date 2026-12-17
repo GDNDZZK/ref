@@ -11,6 +11,7 @@ Item {
 
 	required property ChatSession session
 	property int currentSeq: 0
+	property bool readOnly: false
 
 	// The to-do or position popup was closed by Esc: the keyboard goes back to the pane.
 	signal todoDismissed()
@@ -54,9 +55,9 @@ Item {
 		case Activity.compacting:
 			return qsTr("Compacting context\u2026")
 		case Activity.waitingPermission:
-			return qsTr("Waiting for your permission")
+			return line.readOnly ? qsTr("Waiting for permission") : qsTr("Waiting for your permission")
 		case Activity.waitingQuestion:
-			return qsTr("Waiting for your answer")
+			return line.readOnly ? qsTr("Waiting for answer") : qsTr("Waiting for your answer")
 		case Activity.retrying:
 			return qsTr("Retrying in %1 (attempt %2): %3")
 				.arg(Format.countdown(session.retryAt - ticker.now))
@@ -159,15 +160,19 @@ Item {
 					visible: line.retrying
 					width: 22
 					height: 22
-					activeFocusOnTab: visible
-					Accessible.role: Accessible.Button
+					activeFocusOnTab: visible && !line.readOnly
+					Accessible.role: line.readOnly ? Accessible.Graphic : Accessible.Button
 					Accessible.name: qsTr("Click to retry now")
-					Accessible.onPressAction: line.session.retryNow()
+					Accessible.onPressAction: if (!line.readOnly) line.session.retryNow()
 					Keys.onReturnPressed: event => {
+						if (line.readOnly)
+							return
 						line.session.retryNow()
 						event.accepted = true
 					}
 					Keys.onSpacePressed: event => {
+						if (line.readOnly)
+							return
 						line.session.retryNow()
 						event.accepted = true
 					}
@@ -193,12 +198,12 @@ Item {
 
 					HoverHandler {
 						id: retryHover
-						enabled: retryButton.visible
-						cursorShape: Qt.PointingHandCursor
+						enabled: retryButton.visible && !line.readOnly
+						cursorShape: line.readOnly ? Qt.ArrowCursor : Qt.PointingHandCursor
 					}
 					TapHandler {
 						id: retryTap
-						enabled: retryButton.visible
+						enabled: retryButton.visible && !line.readOnly
 						onTapped: line.session.retryNow()
 					}
 					PlainToolTip {

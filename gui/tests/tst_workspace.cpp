@@ -42,7 +42,7 @@ public:
 	{
 		fake.onRequest = [this](const QJsonObject& request) { answer(request); };
 		fake.onHello = [this](const QJsonObject& hello) {
-			m_fake.respondHello(hello, m_protocol);
+			m_fake.respondHello(hello, m_protocol, m_readonly);
 		};
 	}
 
@@ -61,6 +61,7 @@ public:
 		broadcast();
 	}
 	void setProtocol(int protocol) { m_protocol = protocol; }
+	void setReadOnly(bool readonly) { m_readonly = readonly; }
 
 	// The to-do list the session's info carries.
 	void setTodos(const QString& id, const QJsonArray& todos) { m_sessions[id][u"todos"_s] = todos; }
@@ -932,6 +933,7 @@ public:
 	bool m_closeOnShutdown = false;
 	int m_created = 0;
 	int m_protocol = refgui::proto::ProtocolVersion;
+	bool m_readonly = false;
 	bool m_holdDetach = false;
 	bool m_holdWatchAll = false;
 	std::optional<QJsonObject> m_heldDetach;
@@ -1148,6 +1150,7 @@ private slots:
 	void checkUpdateDiscardsStaleCatalogWhenGenerationChanges();
 	void postUpdateReleaseNotesAutoOpensOnceAcrossMultipleWindows();
 	void updateApplyingSavesViewSnapshotSilentlyAndRestoresOnNextStartup();
+	void observerModeLocksSplitViewSkipsDisallowedRpcsAndResetsOnSwitch();
 };
 
 void TestWorkspace::opensTheSessionFromTheCommandLine()
@@ -3689,6 +3692,129 @@ void TestWorkspace::checkUpdateDiscardsStaleCatalogWhenGenerationChanges()
 	f.workspace->loadReleases(false);
 	QTRY_COMPARE(f.stub.requests(u"list_releases"_s).size(), listCountBefore + 1);
 	QTRY_COMPARE(f.workspace->releases().size(), 1);
+}
+
+void TestWorkspace::observerModeLocksSplitViewSkipsDisallowedRpcsAndResetsOnSwitch()
+{
+	QTemporaryDir dir;
+	FakeBackend roFake;
+	StubServer roStub(roFake);
+	FakeBackend rwFake;
+	StubServer rwStub(rwFake);
+	rwStub.add(u"ses_rw"_s, 10);
+	roStub.setReadOnly(true);
+	roStub.add(u"ses_a"_s, 1);
+	roStub.add(u"ses_b"_s, 2);
+	roStub.addHistory(u"ses_hist"_s, 0);
+	QJsonObject infoA = roStub.info(u"ses_a"_s);
+	roStub.setMessages(u"ses_a"_s, {QJsonObject{{u"id"_s, u"u1"_s}, {u"role"_s, u"user"_s}, {u"time"_s, 1}, {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Hello"_s}, {u"time"_s, 1}}}}}});
+
+	refgui::cli::LaunchOptions options;
+	options.directory = u"/work"_s;
+	options.source = Backend::Mode::Remote{{roFake.url(), u"observer-tok"_s}};
+	options.start = {.kind = refgui::cli::SessionStart::Kind::Attach, .sessionId = u"ses_a"_s};
+	Workspace ws(options, dir.filePath(u"gui.json"_s));
+	Workspace::setInstance(&ws);
+	const auto cleanup = qScopeGuard([] { Workspace::setInstance(nullptr); });
+	ws.settings()->setSidebarRunningOrder({u"ses_b"_s, u"ses_a"_s});
+
+	QTRY_VERIFY(ws.isReadOnly());
+	QTRY_VERIFY(ws.isSplitView());
+	QVERIFY(!ws.isFloatingMode());
+	QVERIFY(ws.current() == nullptr);
+	QTRY_COMPARE(ws.tiles()->rowCount(), 2);
+	QTRY_VERIFY(ws.findSession(u"ses_a"_s) != nullptr && ws.findSession(u"ses_b"_s) != nullptr);
+	QTRY_VERIFY(ws.findSession(u"ses_a"_s)->isAttached());
+	QVERIFY(!ws.findSession(u"ses_a"_s)->isForeground());
+	QVERIFY(!ws.canRestartBackend());
+	QVERIFY(!ws.historyLoaded());
+	QCOMPARE(ws.history()->rowCount(), 0);
+	QCOMPARE(ws.sessionChoices()->rowCount(), 2); // live only, no history
+	QVERIFY(!ws.knownSessions().value(u"ids"_s).toMap().contains(u"ses_hist"_s));
+	QVERIFY(ws.knownSessions().value(u"ids"_s).toMap().value(u"ses_a"_s).toBool());
+
+	QTest::qWait(QuietMs);
+	const QStringList allowedOps{u"hello"_s, u"list_sessions"_s, u"watch_all"_s, u"attach"_s, u"detach"_s};
+	for(const QString& op : roStub.ops())
+	{
+		QVERIFY2(allowedOps.contains(op), qPrintable(u"Disallowed op sent in observer mode: "_s + op));
+	}
+	for(const QJsonObject& attachReq : roStub.requests(u"attach"_s))
+	{
+		QCOMPARE(attachReq.value(u"foreground"_s).toBool(), false);
+	}
+	QVERIFY(roStub.requests(u"get_config"_s).isEmpty());
+	QVERIFY(roStub.requests(u"mcp_status"_s).isEmpty());
+	QVERIFY(roStub.requests(u"list_groups"_s).isEmpty());
+	QVERIFY(roStub.requests(u"list_history"_s).isEmpty());
+	QVERIFY(roStub.requests(u"get_update_status"_s).isEmpty());
+	QVERIFY(roStub.requests(u"resolve_sessions"_s).isEmpty());
+
+	// Live session with attached: 1 broadcast still stays in tiles for observer.
+	infoA[u"attached"_s] = 1;
+	roFake.send({{u"kind"_s, u"sessions"_s}, {u"sessions"_s, QJsonArray{infoA, roStub.info(u"ses_b"_s)}}});
+	QTest::qWait(settleMs);
+	QCOMPARE(ws.tiles()->rowCount(), 2);
+	// Sidebar running order is NOT mutated in observer mode.
+	QCOMPARE(ws.settings()->sidebarRunningOrder(), (QStringList{u"ses_b"_s, u"ses_a"_s}));
+
+	// Locked split view, floating disabled, dialogs restricted, write ops skipped.
+	const qsizetype reqCountBefore = roFake.requests().size();
+	ws.toggleSplit();
+	QVERIFY(ws.isSplitView());
+	ws.setFloatingMode(true);
+	QVERIFY(!ws.isFloatingMode());
+	ws.openDialog(u"config"_s);
+	QVERIFY(ws.dialog().isEmpty());
+	ws.openDialog(u"sessions"_s);
+	QVERIFY(ws.dialog().isEmpty());
+	ws.openDialog(u"sessions"_s, {{u"mode"_s, u"close"_s}});
+	QVERIFY(ws.dialog().isEmpty());
+	ws.openDialog(u"help"_s);
+	QVERIFY(ws.dialog().isEmpty());
+	ws.openDialog(u"settings"_s);
+	QVERIFY(ws.dialog().isEmpty());
+	ws.openDialog(u"palette"_s);
+	QVERIFY(ws.dialog().isEmpty());
+	ws.openDialog(u"backend"_s);
+	QCOMPARE(ws.dialog(), u"backend"_s);
+	ws.closeDialog();
+	ws.requestSessionResolution(u"missing-peer"_s);
+	ws.setHistorySearch(u"abc"_s);
+	ws.renameSession(u"ses_a"_s, u"new-name"_s);
+	ws.setSessionPinned(u"ses_a"_s, true);
+	ws.closeSession(u"ses_a"_s);
+	ws.refreshMcp();
+	ws.reloadConfig();
+	ws.checkForUpdates(true);
+	QTest::qWait(QuietMs);
+	QCOMPARE(roFake.requests().size(), reqCountBefore);
+
+	// Zooming a tile keeps split view and uses foreground=false; removing zoomed tile clears zoom back to grid.
+	ws.openSession(u"ses_a"_s);
+	QCOMPARE(ws.focusedTileId(), u"ses_a"_s);
+	ws.zoomTile(u"ses_a"_s);
+	QTRY_COMPARE(ws.zoomedId(), u"ses_a"_s);
+	QVERIFY(ws.isSplitView());
+	QCOMPARE(roStub.requests(u"attach"_s).last().value(u"foreground"_s).toBool(), false);
+	roStub.remove(u"ses_a"_s);
+	QTRY_VERIFY(ws.zoomedId().isEmpty());
+	QVERIFY(ws.isSplitView());
+	QTRY_COMPARE(ws.tiles()->rowCount(), 1);
+	// Observer sidebarRunningOrder still untouched even after ses_a closed.
+	QCOMPARE(ws.settings()->sidebarRunningOrder(), (QStringList{u"ses_b"_s, u"ses_a"_s}));
+
+	for(const QString& op : roStub.ops())
+	{
+		QVERIFY2(allowedOps.contains(op), qPrintable(u"Disallowed op sent in observer mode: "_s + op));
+	}
+
+	// Switching to a normal (read-write) backend resets readOnly and loads config/history/updates.
+	QVERIFY(ws.switchBackend(rwFake.url().toString(), u"rw-tok"_s, false));
+	QTRY_VERIFY(!ws.isReadOnly());
+	QVERIFY(!ws.isSplitView());
+	QTRY_VERIFY(!rwStub.requests(u"get_config"_s).isEmpty());
+	QTRY_VERIFY(ws.historyLoaded());
 }
 QTEST_MAIN(TestWorkspace)
 #include "tst_workspace.moc"

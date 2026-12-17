@@ -75,9 +75,10 @@ public:
 		: m_fake(fake)
 	{
 		fake.onRequest = [this](const QJsonObject& request) { answer(request); };
-		fake.onHello = [this](const QJsonObject& hello) { m_fake.respondHello(hello, refgui::proto::ProtocolVersion); };
+		fake.onHello = [this](const QJsonObject& hello) { m_fake.respondHello(hello, refgui::proto::ProtocolVersion, m_readonly); };
 	}
 
+	void setReadOnly(bool readonly) { m_readonly = readonly; }
 	void add(const QString& id, qint64 created)
 	{
 		m_sessions.insert(id, sessionInfoJson(id, {.title = u"Session "_s + id, .createdAt = created}));
@@ -849,6 +850,7 @@ private:
 	QMap<QString, QString> m_releaseNotesErrors;
 	int m_pinSeq = 0;
 	bool m_defaultReleasesIncludePrerelease = false;
+	bool m_readonly = false;
 };
 
 QJsonArray manyMessagesJson()
@@ -1058,6 +1060,7 @@ private slots:
 	void floatingWindowCloseBypassesBusyGuardWhenUpdateApplying();
 	void splitUnfocusedPaneAllowsInteractiveControlsWithoutFocusing();
 	void floatingInactiveOrDismissedAllowsPaneInteractionWithoutSummoningComposer();
+	void observerModeHidesWriteControlsAndRendersWithoutWarnings();
 	void cleanupTestCase();
 };
 
@@ -9595,6 +9598,99 @@ void TestMainWindow::floatingInactiveOrDismissedAllowsPaneInteractionWithoutSumm
 	QVERIFY(!floatingBall->property("composerDismissed").toBool());
 	QVERIFY(pane->property("composerShown").toBool());
 	QVERIFY2(warningSpy.isEmpty(), "Floating inactive/dismissed pane interaction test emitted QML warnings");
+}
+
+void TestMainWindow::observerModeHidesWriteControlsAndRendersWithoutWarnings()
+{
+	QTemporaryDir dir;
+	FakeBackend fake;
+	StubMainServer stub(fake);
+	stub.setReadOnly(true);
+	stub.add(u"ses_a"_s, 1);
+	stub.add(u"ses_b"_s, 2);
+	stub.setMessages(u"ses_a"_s, {QJsonObject{{u"id"_s, u"u1"_s},
+	                                           {u"role"_s, u"user"_s},
+	                                           {u"time"_s, 10},
+	                                           {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Hi"_s}, {u"time"_s, 10}}}}}});
+
+	refgui::cli::LaunchOptions options;
+	options.directory = u"/work"_s;
+	options.source = Backend::Mode::Remote{{fake.url(), u"observer"_s}};
+	options.start = {.kind = refgui::cli::SessionStart::Kind::Attach, .sessionId = u"ses_a"_s};
+	auto workspace = std::make_unique<Workspace>(options, dir.filePath(u"gui.json"_s));
+	Workspace::setInstance(workspace.get());
+	auto notifications = std::make_unique<refgui::notify::NotificationCenter>(workspace->connection().backend(),
+	                                                                          refgui::notify::createPlatformNotifier());
+	NotificationCenterForeign::instance = notifications.get();
+	const auto cleanup = qScopeGuard([&] {
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		NotificationCenterForeign::instance = nullptr;
+		Workspace::setInstance(nullptr);
+	});
+	QTRY_VERIFY(workspace->isReadOnly());
+	QTRY_VERIFY(workspace->isSplitView());
+	QTRY_COMPARE(workspace->tiles()->rowCount(), 2);
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+
+	QQuickItem* sidebar = findByTypePrefix(window->contentItem(), "Sidebar_QMLTYPE");
+	QVERIFY(sidebar && !sidebar->isVisible() && qFuzzyIsNull(sidebar->width()));
+	QQuickItem* expandBtn = findItem(window->contentItem(), [](QQuickItem* item) { return item->objectName() == u"expandSidebarButton"_s; });
+	QVERIFY(expandBtn && !expandBtn->isVisible());
+	QQuickItem* newBtn = findItem(window->contentItem(), [](QQuickItem* item) { return item->objectName() == u"newSessionButton"_s; });
+	QVERIFY(newBtn && !newBtn->isVisible());
+
+	QQuickItem* observerBadge = findItem(window->contentItem(), [](QQuickItem* item) { return item->objectName() == u"observerBadge"_s; });
+	QVERIFY(observerBadge && observerBadge->isVisible());
+	QQuickItem* badgeLabel = findByTypePrefix(observerBadge, "QQuickText");
+	QVERIFY(badgeLabel && badgeLabel->property("text").toString() == u"Observer"_s);
+	QVERIFY(observerBadge->mapToScene(QPointF(0.0, 0.0)).x() < window->width() / 2.0);
+	const QPoint badgePt = observerBadge->mapToScene(QPointF(observerBadge->width() / 2.0, observerBadge->height() / 2.0)).toPoint();
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, badgePt);
+	QCoreApplication::processEvents();
+	QVERIFY(workspace->dialog().isEmpty());
+
+	QQuickItem* splitBtn = findItem(window->contentItem(), [](QQuickItem* item) { return item->objectName() == u"splitViewButton"_s; });
+	QVERIFY(splitBtn && !splitBtn->isVisible());
+	QQuickItem* floatBtn = findItem(window->contentItem(), [](QQuickItem* item) { return item->objectName() == u"floatingBallButton"_s; });
+	QVERIFY(floatBtn && !floatBtn->isVisible());
+	QQuickItem* notifyBtn = findItem(window->contentItem(), [](QQuickItem* item) { return item->objectName() == u"notifyToggleButton"_s; });
+	QVERIFY(notifyBtn && !notifyBtn->isVisible());
+
+	QQuickItem* switchBackendBtn = findItem(window->contentItem(), [](QQuickItem* item) { return item->objectName() == u"switchBackendButton"_s; });
+	QVERIFY(switchBackendBtn && switchBackendBtn->isVisible());
+	QVERIFY(switchBackendBtn->mapToScene(QPointF(0.0, 0.0)).x() > window->width() / 2.0);
+
+	QQuickItem* composerLoader = findItem(window->contentItem(), [](QQuickItem* item) { return item->objectName() == u"composerLoader"_s; });
+	QVERIFY(composerLoader && !composerLoader->property("active").toBool());
+
+	// Esc unzooms a zoomed tile in observer mode.
+	workspace->zoomTile(u"ses_a"_s);
+	QTRY_COMPARE(workspace->zoomedId(), u"ses_a"_s);
+	QTest::keyClick(window, Qt::Key_Escape);
+	QTRY_VERIFY(workspace->zoomedId().isEmpty());
+
+	// Clicking switchBackendButton opens BackendDialog.
+	const QPoint switchPt = switchBackendBtn->mapToScene(QPointF(switchBackendBtn->width() / 2.0, switchBackendBtn->height() / 2.0)).toPoint();
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, switchPt);
+	QTRY_COMPARE(workspace->dialog(), u"backend"_s);
+	workspace->closeDialog();
+	QTRY_VERIFY(workspace->dialog().isEmpty());
+
+	QVERIFY2(warningSpy.isEmpty(), "Observer mode Main.qml emitted QML warnings");
 }
 
 QTEST_MAIN(TestMainWindow)

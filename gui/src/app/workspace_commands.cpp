@@ -157,9 +157,10 @@ void Workspace::updateCommandContext()
 {
 	m_commands.setContext({.connected = m_connection.isConnected(),
 	                       .hasSession = !targetId({}).isEmpty(),
-	                       .canDetach = m_current != nullptr || !m_zoomed.isEmpty(),
+	                       .canDetach = !m_readOnly && (m_current != nullptr || !m_zoomed.isEmpty()),
 	                       .liveSessions = int(m_directory.liveSessions().size()),
-	                       .splitView = m_split});
+	                       .splitView = m_split,
+	                       .readOnly = m_readOnly});
 }
 
 // Calls a method of the session the command acts on.

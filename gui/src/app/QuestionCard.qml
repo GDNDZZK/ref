@@ -12,6 +12,7 @@ Rectangle {
 	required property QuestionPrompt prompt
 	// The most the card may take; the choices scroll beyond it.
 	property real maxHeight: 400
+	property bool readOnly: false
 
 	readonly property int padding: 14
 	readonly property int spacing: 8
@@ -22,6 +23,8 @@ Rectangle {
 	readonly property real borderOpacity: 0.6
 	readonly property real busyOpacity: 0.5
 	readonly property string hint: {
+		if (card.readOnly)
+			return qsTr("Read-only")
 		if (prompt.busy)
 			return qsTr("Sending…")
 		if (prompt.editing)
@@ -166,6 +169,7 @@ Rectangle {
 					editing: card.prompt.editing
 					customText: card.prompt.customText
 					busy: card.prompt.busy
+					readOnly: card.readOnly
 
 					onHighlightedChanged: if (highlighted) choices.reveal(y, height)
 					onActivated: card.prompt.activateRow(index)
@@ -229,6 +233,7 @@ Rectangle {
 		Row {
 			id: buttons
 			anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+			visible: !card.readOnly
 			spacing: card.spacing
 
 			DialogButton {

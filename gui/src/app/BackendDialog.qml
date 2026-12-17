@@ -160,6 +160,16 @@ ModalDialog {
 					font { family: Theme.monoFamily; pixelSize: Theme.smallFontSize }
 					elide: Text.ElideRight
 				}
+
+				Text {
+					textFormat: Text.PlainText
+					visible: Workspace.readOnly
+					width: parent.width
+					text: qsTr("Mode: Observer (read-only)")
+					color: Theme.infoText
+					font.pixelSize: Theme.smallFontSize
+					elide: Text.ElideRight
+				}
 			}
 		}
 

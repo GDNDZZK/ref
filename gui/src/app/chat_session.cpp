@@ -520,6 +520,10 @@ QCoro::Task<> ChatSession::runJumpToLatest()
 
 void ChatSession::send(const QString& text)
 {
+	if(m_controller.isReadOnly())
+	{
+		return;
+	}
 	Q_ASSERT(!isBusy() && !text.trimmed().isEmpty());
 	if(!isReady())
 	{
@@ -531,6 +535,10 @@ void ChatSession::send(const QString& text)
 
 void ChatSession::stop()
 {
+	if(m_controller.isReadOnly())
+	{
+		return;
+	}
 	if(m_controller.isBusy())
 	{
 		sendAbort();
@@ -541,7 +549,7 @@ void ChatSession::stop()
 
 void ChatSession::retryNow()
 {
-	if(!isReady())
+	if(m_controller.isReadOnly() || !isReady())
 	{
 		return;
 	}
@@ -608,6 +616,10 @@ void ChatSession::answerOldestPermission(bool allow, bool always)
 
 bool ChatSession::answerKey(int key, const QString& text, int modifiers, bool autoRepeat)
 {
+	if(m_controller.isReadOnly())
+	{
+		return false;
+	}
 	const Qt::KeyboardModifiers held(modifiers);
 	if(m_question.isActive())
 	{
@@ -690,11 +702,19 @@ bool ChatSession::permissionKey(int key, Qt::KeyboardModifiers held, bool autoRe
 
 void ChatSession::undo(const QString& messageId)
 {
+	if(m_controller.isReadOnly())
+	{
+		return;
+	}
 	sendUndo(messageId);
 }
 
 void ChatSession::undoLast()
 {
+	if(m_controller.isReadOnly())
+	{
+		return;
+	}
 	sendUndo(std::nullopt);
 }
 
@@ -725,7 +745,7 @@ void ChatSession::cancelDelayedTool()
 
 void ChatSession::runDelayedTool(const QString& callId)
 {
-	if(!isReady())
+	if(m_controller.isReadOnly() || !isReady())
 	{
 		return;
 	}
@@ -735,6 +755,10 @@ void ChatSession::runDelayedTool(const QString& callId)
 
 void ChatSession::permissionReply(const QString& callId, bool allow, bool always)
 {
+	if(m_controller.isReadOnly())
+	{
+		return;
+	}
 	// The backend's answer takes a moment; a second reply to the same call would be refused.
 	if(m_repliedCalls.contains(callId))
 	{

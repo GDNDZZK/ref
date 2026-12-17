@@ -28,6 +28,7 @@ Item {
 
 	readonly property var chat: ListView.view // the ChatView; untyped, as ListView.view is a plain ListView to the linter
 	readonly property real columnWidth: chat.columnWidth
+	readonly property bool readOnly: chat ? chat.readOnly === true : false
 	default property alias body: column.data
 
 	required property bool tightAfter // followed directly by its message's meta row

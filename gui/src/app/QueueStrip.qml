@@ -14,6 +14,7 @@ Rectangle {
 	readonly property real removingOpacity: 0.5
 
 	required property var model
+	property bool readOnly: false
 	readonly property real targetHeight: Math.min(list.count, queueMaxRows) * queueRowHeight
 	property bool ready: false
 
@@ -51,6 +52,7 @@ Rectangle {
 			rowPadding: strip.rowPadding
 			iconSize: strip.iconSize
 			removingOpacity: strip.removingOpacity
+			readOnly: strip.readOnly
 			onWithdrawRequested: strip.withdrawRequested(index)
 		}
 	}

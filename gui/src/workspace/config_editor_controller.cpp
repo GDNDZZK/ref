@@ -253,6 +253,10 @@ std::optional<QString> ConfigEditorController::optionalCwd() const
 
 void ConfigEditorController::open(const QString& targetCwd)
 {
+	if(m_connection.isReadOnly())
+	{
+		return;
+	}
 	m_cwd = targetCwd;
 	setErrorText({});
 	fetchTask(std::nullopt, true);
@@ -260,6 +264,10 @@ void ConfigEditorController::open(const QString& targetCwd)
 
 void ConfigEditorController::loadFile(const QString& fileName)
 {
+	if(m_connection.isReadOnly())
+	{
+		return;
+	}
 	if(fileName.trimmed().isEmpty())
 	{
 		return;
@@ -270,7 +278,7 @@ void ConfigEditorController::loadFile(const QString& fileName)
 
 void ConfigEditorController::save()
 {
-	if(isBusy())
+	if(m_connection.isReadOnly() || isBusy())
 	{
 		return;
 	}
@@ -321,7 +329,7 @@ void ConfigEditorController::discard()
 
 void ConfigEditorController::createProfile(const QString& label, bool cloneCurrent)
 {
-	if(isBusy())
+	if(m_connection.isReadOnly() || isBusy())
 	{
 		return;
 	}
@@ -332,7 +340,7 @@ void ConfigEditorController::createProfile(const QString& label, bool cloneCurre
 
 void ConfigEditorController::activateProfile(const QString& fileName)
 {
-	if(isBusy() || fileName.trimmed().isEmpty())
+	if(m_connection.isReadOnly() || isBusy() || fileName.trimmed().isEmpty())
 	{
 		return;
 	}
@@ -342,7 +350,7 @@ void ConfigEditorController::activateProfile(const QString& fileName)
 
 void ConfigEditorController::deleteProfile(const QString& fileName)
 {
-	if(isBusy() || fileName.trimmed().isEmpty())
+	if(m_connection.isReadOnly() || isBusy() || fileName.trimmed().isEmpty())
 	{
 		return;
 	}
@@ -352,7 +360,7 @@ void ConfigEditorController::deleteProfile(const QString& fileName)
 
 void ConfigEditorController::reloadFromDisk()
 {
-	if(isBusy())
+	if(m_connection.isReadOnly() || isBusy())
 	{
 		return;
 	}

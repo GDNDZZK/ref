@@ -29,6 +29,7 @@ Item {
 	readonly property bool travelling: expanded || unzooming
 	readonly property int travelDuration: travelling || leaving ? Motion.slow : Motion.standard
 	readonly property bool focused: Workspace.focusedTileId === sessionId
+	readonly property bool lightboxOpen: pane.lightboxOpen
 	readonly property var facts: live.data
 	readonly property bool hasPermission: facts.hasPermission === true
 	readonly property bool failed: Activity.isFailed(facts.activity, facts.hasError === true)
@@ -340,7 +341,8 @@ Item {
 						items.push({text: qsTr("Filter tiles by %1").arg(creatorName), action: "filterCreator", targetId: parentId})
 					}
 					items.push({text: qsTr("Filter tiles spawned by %1").arg(tile.facts.displayTitle || tile.sessionId), action: "filterSpawned", targetId: tile.sessionId})
-					items.push({text: qsTr("Filter spawned history"), action: "filterHistory", targetId: tile.sessionId})
+					if (!Workspace.readOnly)
+						items.push({text: qsTr("Filter spawned history"), action: "filterHistory", targetId: tile.sessionId})
 					if (Workspace.splitFilter !== "all")
 						items.push({text: qsTr("Show all tiles"), action: "showAll", targetId: ""})
 					headerMenu.entries = items
@@ -374,6 +376,7 @@ Item {
 				bottomMargin: frame.border.width
 			}
 			session: tile.session
+			readOnly: Workspace.readOnly
 			compact: !tile.expanded
 			layoutCompact: widthAnim.running ? true : !tile.expanded
 			layoutWidth: {
@@ -386,8 +389,8 @@ Item {
 					return tile.paneWidthFloor
 				return width
 			}
-			keysEnabled: tile.focused || tile.expanded
-			composerShown: tile.focused || tile.expanded
+			keysEnabled: !Workspace.readOnly && (tile.focused || tile.expanded)
+			composerShown: !Workspace.readOnly && (tile.focused || tile.expanded)
 		}
 		// A click anywhere in an unfocused pane focuses the tile, and its input box. Use
 		// PointHandler (passive grab, leaves point.accepted = false) instead of TapHandler:

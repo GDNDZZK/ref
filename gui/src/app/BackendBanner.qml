@@ -54,6 +54,7 @@ Rectangle {
 		small: true
 		text: qsTr("Restart backend")
 		kind: DialogButton.Primary
+		visible: !Workspace.readOnly
 		enabled: Workspace.canRestartBackend
 		onClicked: Workspace.restartBackend()
 

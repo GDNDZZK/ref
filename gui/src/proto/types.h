@@ -684,6 +684,7 @@ struct HelloResult
 {
 	QString serverVersion;
 	int protocol = 1; // older backends do not report it
+	bool readonly = false;
 };
 
 struct PromptResult

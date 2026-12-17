@@ -71,44 +71,89 @@ QCoro::Task<> Workspace::perform(QCoro::Task<Result<T>> request, Reply reply, On
 	}
 }
 
+bool Workspace::rejectIfReadOnly(const QJSValue& cb)
+{
+	if(!m_readOnly)
+	{
+		return false;
+	}
+	if(cb.isCallable())
+	{
+		report(wrap(cb), false, tr("Read-only observer mode."));
+	}
+	return true;
+}
+
 void Workspace::renameSession(const QString& sessionId, const QString& name, const QJSValue& cb)
 {
+	if(rejectIfReadOnly(cb))
+	{
+		return;
+	}
 	perform(m_directory.setTitle(sessionId, name), wrap(cb), noPayload);
 }
 
 void Workspace::setSessionPinned(const QString& sessionId, bool pinned, const QJSValue& cb)
 {
+	if(rejectIfReadOnly(cb))
+	{
+		return;
+	}
 	perform(m_directory.setPinned(sessionId, pinned), wrap(cb), [](const refgui::proto::SessionInfo&) { return QVariant(); });
 }
 void Workspace::setSessionCwd(const QString& sessionId, const QString& path, const QJSValue& cb)
 {
+	if(rejectIfReadOnly(cb))
+	{
+		return;
+	}
 	perform(m_directory.setCwd(sessionId, path), wrap(cb), noPayload);
 }
 
 void Workspace::setModel(const QString& sessionId, const QString& provider, const QString& model, const QString& variant)
 {
+	if(m_readOnly)
+	{
+		return;
+	}
 	ModelRef ref{provider, model, variant.isEmpty() ? std::nullopt : std::optional<QString>(variant)};
 	perform(m_directory.setModel(sessionId, std::move(ref)), {}, noPayload);
 }
 
 void Workspace::setAgent(const QString& sessionId, const QString& agent)
 {
+	if(m_readOnly)
+	{
+		return;
+	}
 	perform(m_directory.setAgent(sessionId, agent), {}, noPayload);
 }
 
 void Workspace::setVariant(const QString& sessionId, const QString& variant)
 {
+	if(m_readOnly)
+	{
+		return;
+	}
 	const std::optional<QString> wanted = variant.isEmpty() ? std::nullopt : std::optional<QString>(variant);
 	perform(m_directory.setVariant(sessionId, wanted), {}, noPayload);
 }
 
 void Workspace::clearVariant(const QString& sessionId)
 {
+	if(m_readOnly)
+	{
+		return;
+	}
 	perform(m_directory.setVariant(sessionId, QString()), {}, noPayload);
 }
 
 void Workspace::cycleAgent(const QString& sessionId, int direction)
 {
+	if(m_readOnly)
+	{
+		return;
+	}
 	const QVariantList agents = m_config.agents();
 	const refgui::proto::SessionInfo* info = m_directory.find(sessionId);
 	if(agents.isEmpty() || info == nullptr)
@@ -131,11 +176,19 @@ void Workspace::cycleAgent(const QString& sessionId, int direction)
 
 void Workspace::compact(const QString& sessionId)
 {
+	if(m_readOnly)
+	{
+		return;
+	}
 	perform(m_directory.compact(sessionId), {}, noPayload);
 }
 
 void Workspace::exportTranscript(const QString& sessionId, const QString& path, const QJSValue& cb)
 {
+	if(rejectIfReadOnly(cb))
+	{
+		return;
+	}
 	exportTo(sessionId, path, wrap(cb));
 }
 
@@ -146,6 +199,10 @@ void Workspace::exportTo(const QString& sessionId, const QString& path, Reply re
 
 void Workspace::peerCommand(const QString& sessionId, const QString& command, const QString& args, const QJSValue& cb)
 {
+	if(rejectIfReadOnly(cb))
+	{
+		return;
+	}
 	peerText(sessionId, command, args, wrap(cb));
 }
 
@@ -156,6 +213,15 @@ void Workspace::peerText(const QString& sessionId, const QString& command, const
 
 void Workspace::listDirs(const QString& path, const QJSValue& cb, const QString& cwd, bool includeFiles)
 {
+	if(m_readOnly)
+	{
+		if(cb.isCallable() && m_engine != nullptr)
+		{
+			QJSValue callback = cb;
+			callback.call({false, tr("Read-only observer mode."), u"read_only"_s});
+		}
+		return;
+	}
 	const std::optional<QString> optCwd = cwd.isEmpty() ? std::nullopt : std::optional<QString>(cwd);
 	[](QPointer<Workspace> target, QString targetPath, std::optional<QString> targetCwd, bool wantFiles, QJSValue callback) -> QCoro::Task<> {
 		const Result<refgui::proto::DirListing> result = co_await target->m_directory.listDirs(std::move(targetPath), std::move(targetCwd), wantFiles);
@@ -183,6 +249,10 @@ void Workspace::listDirs(const QString& path, const QJSValue& cb, const QString&
 
 void Workspace::reloadConfig(const QJSValue& cb)
 {
+	if(rejectIfReadOnly(cb))
+	{
+		return;
+	}
 	const Reply reply = wrap(cb);
 	const QString cwd = effectiveCwd();
 	const std::optional<QString> optCwd = cwd.isEmpty() ? std::nullopt : std::optional<QString>(cwd);
@@ -213,6 +283,10 @@ void Workspace::reloadConfig(const QJSValue& cb)
 
 void Workspace::deleteHistory(const QString& sessionId)
 {
+	if(m_readOnly)
+	{
+		return;
+	}
 	m_directory.forgetPersisted(sessionId);
 	// The list is reloaded either way: on failure that brings the row back.
 	const Reply reloaded = [this](bool ok, const QVariant& payload) {
@@ -292,6 +366,7 @@ void Workspace::applyBackendSwitch(refgui::client::Backend::Source source)
 	++m_showSerial;
 	m_options.start = {};
 	m_options.watch = false;
+	setReadOnly(false);
 	m_connection.switchSource(std::move(source));
 
 	const bool wasSplit = m_split;

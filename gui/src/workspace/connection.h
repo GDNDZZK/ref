@@ -39,6 +39,7 @@ public:
 	int protocol() const { return m_backend.hello().protocol; }
 	// Connected to a backend that speaks an older protocol than this frontend.
 	bool isProtocolOutdated() const;
+	bool isReadOnly() const { return m_backend.hello().readonly; }
 	// The backend runs on this machine (started here, or a remote one on a loopback address).
 	bool isLocal() const { return m_local; }
 	QString backendUrl() const;

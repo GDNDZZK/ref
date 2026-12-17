@@ -537,7 +537,7 @@ Item {
 		title: "ref-floating"
 		// Independent of Main window, which is hidden while floating mode is active.
 		transientParent: null
-		visible: Workspace.floatingMode
+		visible: Workspace.floatingMode && !Workspace.readOnly
 		width: root.ballSize
 		height: root.ballSize
 		minimumWidth: root.ballSize
@@ -596,7 +596,7 @@ Item {
 
 		Shortcut {
 			sequence: "Ctrl+Shift+F"
-			enabled: floatingWindow.visible
+			enabled: floatingWindow.visible && !Workspace.readOnly
 			onActivated: Commands.run(CommandId.floating)
 		}
 

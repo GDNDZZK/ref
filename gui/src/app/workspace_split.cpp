@@ -25,6 +25,14 @@ bool matchesSplitFilter(const refgui::proto::SessionInfo& info, const QString& f
 
 void Workspace::toggleSplit()
 {
+	if(m_readOnly)
+	{
+		if(!m_split)
+		{
+			enterSplit();
+		}
+		return;
+	}
 	if(m_split)
 	{
 		leaveSplit();
@@ -56,6 +64,10 @@ QCoro::Task<> Workspace::enterSplit()
 // The current session (or the zoomed tile, or `openId`) comes back to the foreground; the others are let go.
 QCoro::Task<> Workspace::leaveSplit(bool adoptZoomed, QString openId, QVariantMap target)
 {
+	if(m_readOnly)
+	{
+		co_return;
+	}
 	ChatSession* handedOver = adoptZoomed && openId.isEmpty() && !m_zoomed.isEmpty() && !m_leaving.contains(m_zoomed)
 	                              ? session(m_zoomed)
 	                              : nullptr;
@@ -141,7 +153,7 @@ QStringList Workspace::collectTileIds(bool applyFilter) const
 			continue;
 		}
 		// While unzooming, the backend still counts the session as foreground until detach is answered.
-		const bool free = info.attached == 0 || info.id == m_zoomed || m_unzooming.contains(info.id);
+		const bool free = m_readOnly || info.attached == 0 || info.id == m_zoomed || m_unzooming.contains(info.id);
 		if(info.live && free)
 		{
 			infos.append(&info);
@@ -186,7 +198,7 @@ QVariantList Workspace::splitCreators() const
 		{
 			continue;
 		}
-		const bool free = info.attached == 0 || info.id == m_zoomed || m_unzooming.contains(info.id);
+		const bool free = m_readOnly || info.attached == 0 || info.id == m_zoomed || m_unzooming.contains(info.id);
 		if(!info.live || !free || !info.parent || info.parent->isEmpty())
 		{
 			continue;

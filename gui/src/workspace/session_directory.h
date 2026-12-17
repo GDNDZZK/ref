@@ -129,6 +129,7 @@ private:
 	void handleHistoryChanged(const proto::HistoryChangedFrame& frame);
 	void onFrame(const proto::ServerFrame& frame);
 
+	Connection& m_connection;
 	client::Backend& m_backend;
 	SessionListModel m_live;
 	SessionListModel m_history;

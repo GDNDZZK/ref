@@ -22,10 +22,12 @@ Item {
 	// Whether the input box is there. A hidden one keeps its draft, attachments and queue;
 	// the queue strip stays either way.
 	property bool composerShown: true
+	property bool readOnly: false
 	readonly property bool pickerOpen: composerLoader.item ? Boolean(composerLoader.item.pickerOpen) : false
+	readonly property bool lightboxOpen: lightboxLoader.active
 
 	function focusInput() {
-		if (composerLoader.item)
+		if (!readOnly && composerLoader.item)
 			(composerLoader.item as Composer).focusInput()
 	}
 	function itemIsInComposer(item) {
@@ -47,7 +49,7 @@ Item {
 		if (!item || !item.visible || item.opacity <= 0 || item === pane)
 			return false
 		const name = item.objectName ?? ""
-		if (name === "composerLoader")
+		if (name === "composerLoader" || name === "readOnlyQueueLoader")
 			return true
 		if (name === "chatScrollBar")
 			return item.scrollable !== false
@@ -170,7 +172,7 @@ Item {
 	}
 	onSessionChanged: armKeys()
 	Keys.onPressed: event => {
-		if (!pane.keysEnabled || !pane.session)
+		if (pane.readOnly || !pane.keysEnabled || !pane.session)
 			return
 		if (pane.session.answerKey(event.key, event.text, event.modifiers, event.isAutoRepeat)) {
 			event.accepted = true
@@ -199,6 +201,7 @@ Item {
 		// Detach across prependPage reset so Qt 6 ListView with a header does not keep a phantom row-0 delegate.
 		model: chat.prependingAnchor ? null : pane.session.blocks
 		compact: pane.compact
+		readOnly: pane.readOnly
 		layoutWidth: pane.layoutWidth
 		sidePadding: pane.columnPadding
 		sessionId: pane.session.sessionId
@@ -252,7 +255,7 @@ Item {
 	Text {
 		textFormat: Text.PlainText
 		anchors.centerIn: chat
-		text: qsTr("What are we building?")
+		text: pane.readOnly ? qsTr("No messages yet") : qsTr("What are we building?")
 		color: Theme.textMuted
 		font.pixelSize: 22
 		opacity: chat.count === 0 ? 1 : 0
@@ -270,7 +273,7 @@ Item {
 		property bool alerting: false
 
 		// Stacked above the send button, on its center line.
-		x: composerLoader.x + composerLoader.sendButtonCenterX - width / 2
+		x: (pane.readOnly ? readOnlyQueueLoader.x + readOnlyQueueLoader.width - pane.sendButtonFallbackInset : composerLoader.x + composerLoader.sendButtonCenterX) - width / 2
 		anchors { bottom: questionCard.top; bottomMargin: 4 }
 		opacity: shown ? 1 : 0
 		visible: opacity > 0
@@ -402,14 +405,16 @@ Item {
 		anchors { horizontalCenter: parent.horizontalCenter; bottom: statusLine.top }
 		width: chat.columnWidth
 		prompt: pane.session.question
-		maxHeight: Math.max(0, Math.min(pane.height * pane.questionMaxHeightRatio, pane.height - statusLine.height - composerLoader.height - pane.margin))
+		readOnly: pane.readOnly
+		maxHeight: Math.max(0, Math.min(pane.height * pane.questionMaxHeightRatio, pane.height - statusLine.height - (pane.readOnly ? readOnlyQueueLoader.height : composerLoader.height) - pane.margin))
 	}
 
 	StatusLine {
 		id: statusLine
 		session: pane.session
+		readOnly: pane.readOnly
 		currentSeq: chat.bottomVisibleSeq
-		anchors { horizontalCenter: parent.horizontalCenter; bottom: composerLoader.top }
+		anchors { horizontalCenter: parent.horizontalCenter; bottom: pane.readOnly ? readOnlyQueueLoader.top : composerLoader.top }
 		width: chat.columnWidth
 		onTodoDismissed: pane.focusInput()
 		onPositionDismissed: pane.focusInput()
@@ -429,7 +434,7 @@ Item {
 		objectName: "composerLoader"
 		anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: Math.min(pane.margin, composerLoader.height) }
 		width: chat.columnWidth
-		active: true
+		active: !pane.readOnly
 		readonly property real sendButtonCenterX: item ? (item as Composer).sendButtonCenterX : width - pane.sendButtonFallbackInset
 		sourceComponent: Composer {
 			width: composerLoader.width
@@ -444,6 +449,18 @@ Item {
 			// With a request pending, its keys come before the input box, wherever the caret is.
 			onKeyOffered: event => event.accepted = pane.keysEnabled && pane.session.answerKey(event.key, event.text, event.modifiers, event.isAutoRepeat)
 			onAttachmentClicked: (image, list) => pane.openLightbox(image, list)
+		}
+	}
+	Loader {
+		id: readOnlyQueueLoader
+		objectName: "readOnlyQueueLoader"
+		anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: Math.min(pane.margin, readOnlyQueueLoader.height) }
+		width: chat.columnWidth
+		active: pane.readOnly
+		sourceComponent: QueueStrip {
+			width: readOnlyQueueLoader.width
+			model: pane.session.composer.queue
+			readOnly: true
 		}
 	}
 

@@ -15,6 +15,7 @@ Item {
 	readonly property bool zoomed: activeZoomedId !== ""
 	// Whether any tile is on screen, also one that is leaving.
 	readonly property bool occupied: repeater.count > 0
+	property bool lightboxOpen: false
 	readonly property int padding: Theme.tilePadding
 	readonly property int gap: Theme.tileGap
 	// Room kept free at the top for the window buttons.
@@ -43,6 +44,17 @@ Item {
 		target: Workspace.tileStage
 		property: "lingerMs"
 		value: Motion.slow
+	}
+
+	function syncLightboxOpen() {
+		for (let i = 0; i < repeater.count; ++i) {
+			const tile = repeater.itemAt(i) as Tile
+			if (tile && tile.lightboxOpen) {
+				lightboxOpen = true
+				return
+			}
+		}
+		lightboxOpen = false
 	}
 
 	// Puts the keyboard in the input box of the focused tile.
@@ -134,9 +146,12 @@ Item {
 		Repeater {
 			id: repeater
 			model: Workspace.tileStage
+			onItemAdded: grid.syncLightboxOpen()
+			onItemRemoved: grid.syncLightboxOpen()
 
 			delegate: Tile {
 				id: tile
+				onLightboxOpenChanged: grid.syncLightboxOpen()
 
 				readonly property int row: Math.floor(place / grid.columns)
 				readonly property int inRow: Math.max(1, row === grid.rows - 1 ? grid.count - row * grid.columns : grid.columns)
@@ -185,12 +200,23 @@ Item {
 		Text {
 			textFormat: Text.PlainText
 			anchors.horizontalCenter: parent.horizontalCenter
-			text: Workspace.splitFilter !== "all" ? qsTr("No matching background sessions") : qsTr("No background sessions")
-			color: Theme.textMuted
+			text: Workspace.splitFilter !== "all"
+				? qsTr("No matching background sessions")
+				: (Workspace.readOnly ? qsTr("Observer mode") : qsTr("No background sessions"))
+			color: Workspace.readOnly && Workspace.splitFilter === "all" ? Theme.text : Theme.textMuted
 			font.pixelSize: Theme.fontSize
+		}
+		Text {
+			textFormat: Text.PlainText
+			anchors.horizontalCenter: parent.horizontalCenter
+			visible: Workspace.readOnly && Workspace.splitFilter === "all"
+			text: qsTr("Waiting for active sessions…")
+			color: Theme.textMuted
+			font.pixelSize: Theme.smallFontSize
 		}
 		Row {
 			anchors.horizontalCenter: parent.horizontalCenter
+			visible: Workspace.splitFilter !== "all" || !Workspace.readOnly
 			spacing: 8
 
 			TextButton {
@@ -199,6 +225,7 @@ Item {
 				onClicked: Workspace.setSplitFilter("all")
 			}
 			TextButton {
+				visible: !Workspace.readOnly
 				text: qsTr("New session")
 				onClicked: Commands.run(CommandId.newSession)
 			}

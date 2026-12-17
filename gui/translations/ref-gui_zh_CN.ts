@@ -149,6 +149,11 @@
         <source>Optional token</source>
         <translation>可选令牌</translation>
     </message>
+    <message>
+        <location filename="../src/app/BackendDialog.qml" line="167"/>
+        <source>Mode: Observer (read-only)</source>
+        <translation>模式：观察者（只读）</translation>
+    </message>
 </context>
 <context>
     <name>BashBody</name>
@@ -3203,6 +3208,17 @@ $ARGUMENTS</translation>
         <source>Filter split tiles: %1</source>
         <translation>筛选分屏会话：%1</translation>
     </message>
+    <message>
+        <location filename="../src/app/Main.qml" line="807"/>
+        <source>Observer</source>
+        <translation>观察者</translation>
+    </message>
+    <message>
+        <location filename="../src/app/Main.qml" line="827"/>
+        <location filename="../src/app/Main.qml" line="828"/>
+        <source>Switch backend</source>
+        <translation>切换后端</translation>
+    </message>
 </context>
 <context>
     <name>MathBlock</name>
@@ -3776,6 +3792,11 @@ $ARGUMENTS</translation>
         <source>Submit</source>
         <translation>提交</translation>
     </message>
+    <message>
+        <location filename="../src/app/QuestionCard.qml" line="27"/>
+        <source>Read-only</source>
+        <translation>只读</translation>
+    </message>
 </context>
 <context>
     <name>QuestionRow</name>
@@ -3925,6 +3946,11 @@ $ARGUMENTS</translation>
         <location filename="../src/app/SessionPane.qml" line="71"/>
         <source>Cancelled the delayed tool call</source>
         <translation>已取消延迟中的工具调用</translation>
+    </message>
+    <message>
+        <location filename="../src/app/SessionPane.qml" line="258"/>
+        <source>No messages yet</source>
+        <translation>暂无消息</translation>
     </message>
 </context>
 <context>
@@ -4533,6 +4559,16 @@ $ARGUMENTS</translation>
     </message>
     <message>
         <location filename="../src/app/StatusLine.qml" line="58"/>
+        <source>Waiting for permission</source>
+        <translation>等待授权</translation>
+    </message>
+    <message>
+        <location filename="../src/app/StatusLine.qml" line="60"/>
+        <source>Waiting for answer</source>
+        <translation>等待回答</translation>
+    </message>
+    <message>
+        <location filename="../src/app/StatusLine.qml" line="58"/>
         <source>Retrying in %1 (attempt %2): %3</source>
         <translation>%1 后重试（第 %2 次）：%3</translation>
     </message>
@@ -4646,6 +4682,16 @@ $ARGUMENTS</translation>
         <location filename="../src/app/TileGrid.qml" line="194"/>
         <source>Show all</source>
         <translation>显示全部</translation>
+    </message>
+    <message>
+        <location filename="../src/app/TileGrid.qml" line="205"/>
+        <source>Observer mode</source>
+        <translation>观察者模式</translation>
+    </message>
+    <message>
+        <location filename="../src/app/TileGrid.qml" line="213"/>
+        <source>Waiting for active sessions…</source>
+        <translation>等待活跃会话…</translation>
     </message>
 </context>
 <context>
@@ -5057,6 +5103,11 @@ $ARGUMENTS</translation>
         <location filename="../src/app/workspace_commands.cpp" line="414"/>
         <source>Invalid backend URL &quot;%1&quot;. Expected ws:// or wss://.</source>
         <translation>无效的后端 URL“%1”。应为 ws:// 或 wss://。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/workspace.cpp" line="1262"/>
+        <source>Read-only observer mode.</source>
+        <translation>只读观察者模式。</translation>
     </message>
 </context>
 <context>
@@ -5483,6 +5534,30 @@ $ARGUMENTS</translation>
         <location filename="../src/workspace/stash_controller.cpp" line="300"/>
         <source>Restored session to background.</source>
         <translation>已将会话恢复到后台。</translation>
+    </message>
+</context>
+<context>
+    <name>refgui::session::SessionController</name>
+    <message>
+        <location filename="../src/session/session_controller.cpp" line="42"/>
+        <source>Read-only observer mode.</source>
+        <translation>只读观察者模式。</translation>
+    </message>
+</context>
+<context>
+    <name>refgui::workspace::BackendConfig</name>
+    <message>
+        <location filename="../src/workspace/backend_config.cpp" line="162"/>
+        <source>Read-only observer mode.</source>
+        <translation>只读观察者模式。</translation>
+    </message>
+</context>
+<context>
+    <name>refgui::workspace::SessionDirectory</name>
+    <message>
+        <location filename="../src/workspace/session_directory.cpp" line="359"/>
+        <source>Read-only observer mode.</source>
+        <translation>只读观察者模式。</translation>
     </message>
 </context>
 </TS>

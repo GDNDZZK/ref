@@ -9,6 +9,7 @@
 #include <utility>
 
 using namespace std::chrono_literals;
+using namespace Qt::StringLiterals;
 
 namespace refgui::workspace
 {
@@ -56,10 +57,16 @@ QString creatorWireValue(SessionListModel::CreatorFilter filter, const QString& 
 	return {};
 }
 
+auto readOnlyError()
+{
+	return client::readOnlyFailure(SessionDirectory::tr("Read-only observer mode."));
+}
+
 } // namespace
 
 SessionDirectory::SessionDirectory(Connection& connection, QObject* parent)
 	: QObject(parent)
+	, m_connection(connection)
 	, m_backend(connection.backend())
 {
 	m_historyTimer.setSingleShot(true);
@@ -91,8 +98,35 @@ SessionDirectory::SessionDirectory(Connection& connection, QObject* parent)
 		m_closeFallbackTimer.stop();
 		m_pendingClosedHistoryIds.clear();
 		m_awaitingCloseHistoryIds.clear();
-		loadHistory();
-		loadUnfilteredHistory();
+		if(m_connection.isReadOnly())
+		{
+			m_historyTimer.stop();
+			m_historySearchTimer.stop();
+			++m_historyRequest;
+			++m_historyEpoch;
+			m_historyLoading = false;
+			++m_unfilteredHistoryRequest;
+			m_loadedHistoryPages.clear();
+			m_loadingHistoryPages.clear();
+			m_historyStaleTop = false;
+			const bool hadPersisted = !m_persisted.isEmpty() || m_history.count() > 0 || m_historyLoaded;
+			m_persisted.clear();
+			m_history.resetPaged(0, HistoryPageSize);
+			if(m_historyLoaded)
+			{
+				m_historyLoaded = false;
+				emit historyLoadedChanged();
+			}
+			if(hadPersisted)
+			{
+				applyHistory(false);
+			}
+		}
+		else
+		{
+			loadHistory();
+			loadUnfilteredHistory();
+		}
 		if(m_watchAll)
 		{
 			resubscribe();
@@ -131,7 +165,7 @@ void SessionDirectory::setHistoryFilter(const QString& cwd, SessionListModel::Cr
 	m_loadedHistoryPages.clear();
 	m_loadingHistoryPages.clear();
 	m_historyStaleTop = false;
-	if(refreshNow)
+	if(refreshNow && !m_connection.isReadOnly())
 	{
 		m_historySearchTimer.stop();
 		loadHistory();
@@ -153,7 +187,10 @@ void SessionDirectory::setHistoryQuery(const QString& query)
 	m_loadedHistoryPages.clear();
 	m_loadingHistoryPages.clear();
 	m_historyStaleTop = false;
-	m_historySearchTimer.start();
+	if(!m_connection.isReadOnly())
+	{
+		m_historySearchTimer.start();
+	}
 }
 
 void SessionDirectory::setHistoryAtTop(bool atTop)
@@ -192,6 +229,10 @@ void SessionDirectory::markHistoryTopStale()
 
 void SessionDirectory::refreshHistory(bool immediate)
 {
+	if(m_connection.isReadOnly())
+	{
+		return;
+	}
 	if(immediate)
 	{
 		m_historyTimer.stop();
@@ -315,16 +356,28 @@ QCoro::Task<SessionDirectory::Result<void>> SessionDirectory::adopt(QCoro::Task<
 
 QCoro::Task<SessionDirectory::Result<void>> SessionDirectory::rename(QString sessionId, QString name)
 {
-	return adopt(m_backend.client().rename(std::move(sessionId), std::move(name)));
+	if(m_connection.isReadOnly())
+	{
+		co_return readOnlyError();
+	}
+	co_return co_await adopt(m_backend.client().rename(std::move(sessionId), std::move(name)));
 }
 
 QCoro::Task<SessionDirectory::Result<void>> SessionDirectory::setTitle(QString sessionId, QString title)
 {
-	return adopt(m_backend.client().setTitle(std::move(sessionId), std::move(title)));
+	if(m_connection.isReadOnly())
+	{
+		co_return readOnlyError();
+	}
+	co_return co_await adopt(m_backend.client().setTitle(std::move(sessionId), std::move(title)));
 }
 
 QCoro::Task<SessionDirectory::Result<proto::SessionInfo>> SessionDirectory::setPinned(QString sessionId, bool pinned)
 {
+	if(m_connection.isReadOnly())
+	{
+		co_return readOnlyError();
+	}
 	const QPointer<SessionDirectory> self(this);
 	const Result<proto::SessionInfo> updated = co_await m_backend.client().setPinned(std::move(sessionId), pinned);
 	if(!updated)
@@ -344,48 +397,85 @@ QCoro::Task<SessionDirectory::Result<proto::SessionInfo>> SessionDirectory::setP
 	}
 	co_return updated;
 }
+
 QCoro::Task<SessionDirectory::Result<void>> SessionDirectory::setCwd(QString sessionId, QString path)
 {
-	return adopt(m_backend.client().setCwd(std::move(sessionId), std::move(path)));
+	if(m_connection.isReadOnly())
+	{
+		co_return readOnlyError();
+	}
+	co_return co_await adopt(m_backend.client().setCwd(std::move(sessionId), std::move(path)));
 }
 
 QCoro::Task<SessionDirectory::Result<void>> SessionDirectory::setModel(QString sessionId, proto::ModelRef model)
 {
-	return adopt(m_backend.client().setModel(std::move(sessionId), std::move(model)));
+	if(m_connection.isReadOnly())
+	{
+		co_return readOnlyError();
+	}
+	co_return co_await adopt(m_backend.client().setModel(std::move(sessionId), std::move(model)));
 }
 
 QCoro::Task<SessionDirectory::Result<void>> SessionDirectory::setAgent(QString sessionId, QString agent)
 {
-	return adopt(m_backend.client().setAgent(std::move(sessionId), std::move(agent)));
+	if(m_connection.isReadOnly())
+	{
+		co_return readOnlyError();
+	}
+	co_return co_await adopt(m_backend.client().setAgent(std::move(sessionId), std::move(agent)));
 }
 
 QCoro::Task<SessionDirectory::Result<void>> SessionDirectory::setVariant(QString sessionId, std::optional<QString> variant)
 {
-	return adopt(m_backend.client().setVariant(std::move(sessionId), std::move(variant)));
+	if(m_connection.isReadOnly())
+	{
+		co_return readOnlyError();
+	}
+	co_return co_await adopt(m_backend.client().setVariant(std::move(sessionId), std::move(variant)));
 }
 
 QCoro::Task<SessionDirectory::Result<void>> SessionDirectory::compact(QString sessionId)
 {
-	return m_backend.client().compact(std::move(sessionId));
+	if(m_connection.isReadOnly())
+	{
+		co_return readOnlyError();
+	}
+	co_return co_await m_backend.client().compact(std::move(sessionId));
 }
 
 QCoro::Task<SessionDirectory::Result<QString>> SessionDirectory::exportTranscript(QString sessionId, QString path)
 {
-	return m_backend.client().exportTranscript(std::move(sessionId), std::move(path));
+	if(m_connection.isReadOnly())
+	{
+		co_return readOnlyError();
+	}
+	co_return co_await m_backend.client().exportTranscript(std::move(sessionId), std::move(path));
 }
 
 QCoro::Task<SessionDirectory::Result<QString>> SessionDirectory::peerCommand(QString sessionId, QString command, QString args)
 {
-	return m_backend.client().peerCommand(std::move(sessionId), std::move(command), std::move(args));
+	if(m_connection.isReadOnly())
+	{
+		co_return readOnlyError();
+	}
+	co_return co_await m_backend.client().peerCommand(std::move(sessionId), std::move(command), std::move(args));
 }
 
 QCoro::Task<SessionDirectory::Result<void>> SessionDirectory::close(QString sessionId)
 {
-	return m_backend.client().closeSession(std::move(sessionId));
+	if(m_connection.isReadOnly())
+	{
+		co_return readOnlyError();
+	}
+	co_return co_await m_backend.client().closeSession(std::move(sessionId));
 }
 
 QCoro::Task<SessionDirectory::Result<void>> SessionDirectory::remove(QString sessionId)
 {
+	if(m_connection.isReadOnly())
+	{
+		co_return readOnlyError();
+	}
 	const QPointer<SessionDirectory> self(this);
 	const Result<void> deleted = co_await m_backend.client().deleteSession(std::move(sessionId));
 	if(self && deleted)
@@ -397,6 +487,10 @@ QCoro::Task<SessionDirectory::Result<void>> SessionDirectory::remove(QString ses
 
 QCoro::Task<SessionDirectory::Result<proto::SessionInfo>> SessionDirectory::create(QString cwd, std::optional<QString> agent, std::optional<proto::ModelRef> model)
 {
+	if(m_connection.isReadOnly())
+	{
+		co_return readOnlyError();
+	}
 	const QPointer<SessionDirectory> self(this); // the directory can be gone when the answer arrives
 	const Result<proto::SessionInfo> created = co_await m_backend.client().createSession(std::move(cwd), std::move(agent), std::move(model));
 	if(created && self)
@@ -408,6 +502,10 @@ QCoro::Task<SessionDirectory::Result<proto::SessionInfo>> SessionDirectory::crea
 
 QCoro::Task<SessionDirectory::Result<std::optional<proto::SessionInfo>>> SessionDirectory::newestIn(QString cwd)
 {
+	if(m_connection.isReadOnly())
+	{
+		co_return readOnlyError();
+	}
 	constexpr int NewestOnly = 1;
 	const auto history = co_await m_backend.client().listHistory(std::move(cwd), NewestOnly);
 	if(!history)
@@ -419,7 +517,11 @@ QCoro::Task<SessionDirectory::Result<std::optional<proto::SessionInfo>>> Session
 
 QCoro::Task<SessionDirectory::Result<proto::DirListing>> SessionDirectory::listDirs(QString path, std::optional<QString> cwd, bool includeFiles)
 {
-	return m_backend.client().listDirs(std::move(path), std::move(cwd), includeFiles);
+	if(m_connection.isReadOnly())
+	{
+		co_return readOnlyError();
+	}
+	co_return co_await m_backend.client().listDirs(std::move(path), std::move(cwd), includeFiles);
 }
 
 QCoro::Task<SessionDirectory::Result<void>> SessionDirectory::setWatchAll(bool enabled)
@@ -460,7 +562,7 @@ QCoro::Task<> SessionDirectory::loadLive()
 
 QCoro::Task<> SessionDirectory::loadHistory()
 {
-	if(m_backend.state() != client::Backend::State::Connected)
+	if(m_backend.state() != client::Backend::State::Connected || m_connection.isReadOnly())
 	{
 		co_return;
 	}
@@ -541,7 +643,7 @@ QCoro::Task<> SessionDirectory::loadHistoryPage(int page)
 	{
 		co_return;
 	}
-	if(m_backend.state() != client::Backend::State::Connected || m_historyLoading)
+	if(m_backend.state() != client::Backend::State::Connected || m_connection.isReadOnly() || m_historyLoading)
 	{
 		m_history.clearRequestedPage(page);
 		co_return;
@@ -596,7 +698,7 @@ QCoro::Task<> SessionDirectory::loadHistoryPage(int page)
 
 QCoro::Task<> SessionDirectory::loadUnfilteredHistory()
 {
-	if(m_backend.state() != client::Backend::State::Connected)
+	if(m_backend.state() != client::Backend::State::Connected || m_connection.isReadOnly())
 	{
 		co_return;
 	}
@@ -973,26 +1075,32 @@ void SessionDirectory::onFrame(const proto::ServerFrame& frame)
 			}
 		}
 		setLive(sessions->sessions);
-		if(unnotifiedClose)
+		if(!m_connection.isReadOnly())
 		{
-			m_closeFallbackTimer.start();
-		}
-		else
-		{
-			if(m_awaitingCloseHistoryIds.isEmpty())
+			if(unnotifiedClose)
 			{
-				m_closeFallbackTimer.stop();
+				m_closeFallbackTimer.start();
 			}
-			if(!sessionClosed && !sessionAdded)
+			else
 			{
-				refreshHistory(false);
+				if(m_awaitingCloseHistoryIds.isEmpty())
+				{
+					m_closeFallbackTimer.stop();
+				}
+				if(!sessionClosed && !sessionAdded)
+				{
+					refreshHistory(false);
+				}
 			}
 		}
 		return;
 	}
 	if(const auto* historyChanged = std::get_if<proto::HistoryChangedFrame>(&frame))
 	{
-		handleHistoryChanged(*historyChanged);
+		if(!m_connection.isReadOnly())
+		{
+			handleHistoryChanged(*historyChanged);
+		}
 	}
 }
 

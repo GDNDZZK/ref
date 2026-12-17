@@ -27,6 +27,7 @@ ListView {
 	property real previousHeight: 0
 	property string sessionId // the session whose pictures the rows show
 	property var session: null
+	property bool readOnly: false
 	property bool trimmingWindow: false
 	property bool prependingAnchor: false
 	property bool settlingPrepend: false

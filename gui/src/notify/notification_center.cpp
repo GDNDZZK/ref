@@ -29,6 +29,10 @@ NotificationCenter::NotificationCenter(client::Backend& backend, std::unique_ptr
 	connect(&m_backend, &client::Backend::connected, this,
 	        [this]
 	        {
+		        if(m_backend.hello().readonly)
+		        {
+			        return;
+		        }
 		        if(m_backend.helloNotifyKinds() != m_kinds)
 		        {
 			        sendKinds();
@@ -93,6 +97,10 @@ void NotificationCenter::setFocus(bool focused, const QStringList& sessions)
 
 QCoro::Task<> NotificationCenter::sendKinds()
 {
+	if(m_backend.hello().readonly)
+	{
+		co_return;
+	}
 	const auto result = co_await m_backend.client().setNotify(m_kinds);
 	if(!result)
 	{
@@ -102,7 +110,7 @@ QCoro::Task<> NotificationCenter::sendKinds()
 
 QCoro::Task<> NotificationCenter::sendFocus()
 {
-	if(!m_focusKnown)
+	if(!m_focusKnown || m_backend.hello().readonly)
 	{
 		co_return;
 	}

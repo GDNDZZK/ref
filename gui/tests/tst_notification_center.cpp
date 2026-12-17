@@ -107,6 +107,7 @@ private slots:
 	void questionsAreShown();
 	void unavailableNotifierFlashesTheWindow();
 	void clickingARequestsTheSession();
+	void readOnlyConnectionSkipsSetNotifyAndSetFocus();
 };
 
 void TestNotificationCenter::kindsSetBeforeConnectingGoInHello()
@@ -242,6 +243,21 @@ void TestNotificationCenter::clickingARequestsTheSession()
 
 	QCOMPARE(requested.count(), 1);
 	QCOMPARE(requested.first().first().toString(), u"ses_2"_s);
+}
+
+void TestNotificationCenter::readOnlyConnectionSkipsSetNotifyAndSetFocus()
+{
+	Fixture f;
+	f.fake.onHello = [&](const QJsonObject& hello) { f.fake.respondHello(hello, proto::ProtocolVersion, true); };
+	f.center.setKinds({u"permission"_s});
+	f.center.setFocus(true, {u"ses_1"_s});
+	f.connect();
+	f.center.setKinds({u"turn_done"_s});
+	f.center.setFocus(false, {u"ses_2"_s});
+	QTest::qWait(SettleMs);
+
+	QVERIFY(f.requestsOf(u"set_notify"_s).isEmpty());
+	QVERIFY(f.requestsOf(u"set_focus"_s).isEmpty());
 }
 
 QTEST_GUILESS_MAIN(TestNotificationCenter)

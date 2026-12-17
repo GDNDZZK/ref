@@ -18,6 +18,7 @@ Item {
 	property int rowPadding: 0
 	property int iconSize: 0
 	property real removingOpacity: 1
+	property bool readOnly: false
 
 	// Driven only by ListView.onAdd / onRemove so scroll-created delegates start at full height.
 	property real heightScale: 1
@@ -102,8 +103,8 @@ Item {
 
 		Item {
 			id: recall
-			visible: row.removable
-			enabled: !row.removing
+			visible: !row.readOnly && row.removable
+			enabled: !row.readOnly && !row.removing
 			implicitWidth: recallRow.implicitWidth
 			implicitHeight: recallRow.implicitHeight
 

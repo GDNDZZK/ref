@@ -79,47 +79,49 @@ CommandRegistry::CommandRegistry(QObject* parent)
 	const char* const View = QT_TRANSLATE_NOOP("Commands", "View");
 	const char* const Help = QT_TRANSLATE_NOOP("Commands", "Help");
 	const Needs Connected = Need::Connected;
+	const Needs Writable = Need::Connected | Need::Writable;
 	const Needs OnSession = Need::Connected | Need::Session;
+	const Needs OnWritableSession = Need::Connected | Need::Session | Need::Writable;
 
 	const QList<Entry> builtins{
-		{.id = u"new"_s, .title = QT_TRANSLATE_NOOP("Commands", "New session"), .slash = {u"new"_s, u"clear"_s}, .shortcut = u"Ctrl+Shift+N"_s, .category = Session, .icon = u"chat-plus-16"_s, .needs = Connected},
-		{.id = u"new-in"_s, .title = QT_TRANSLATE_NOOP("Commands", "New session in another folder…"), .category = Session, .icon = u"folder-16"_s, .needs = Connected},
-		{.id = u"sessions"_s, .title = QT_TRANSLATE_NOOP("Commands", "Switch session (live + history)"), .slash = {u"sessions"_s, u"resume"_s, u"continue"_s}, .hint = "[name or id]", .shortcut = u"Ctrl+Shift+L"_s, .category = Session, .icon = u"chat-list-16"_s, .needs = Connected},
-		{.id = u"models"_s, .title = QT_TRANSLATE_NOOP("Commands", "Switch model (this session only)"), .slash = {u"models"_s, u"model"_s}, .hint = "[model]", .shortcut = u"Ctrl+Shift+M"_s, .category = Session, .icon = u"model-16"_s, .needs = OnSession},
-		{.id = u"agents"_s, .title = QT_TRANSLATE_NOOP("Commands", "Switch agent"), .slash = {u"agents"_s, u"agent"_s}, .hint = "[agent]", .shortcut = u"Ctrl+Shift+A"_s, .category = Session, .icon = u"agent-16"_s, .needs = OnSession},
-		{.id = u"variant"_s, .title = QT_TRANSLATE_NOOP("Commands", "Set or cycle model variant"), .slash = {u"variant"_s, u"variants"_s, u"effort"_s}, .hint = "[name]", .shortcut = u"Ctrl+Shift+T"_s, .category = Session, .icon = u"variant-16"_s, .needs = OnSession},
-		{.id = u"compact"_s, .title = QT_TRANSLATE_NOOP("Commands", "Compact the conversation"), .slash = {u"compact"_s, u"summarize"_s}, .shortcut = u"Ctrl+Shift+C"_s, .category = Session, .icon = u"history-16"_s, .needs = OnSession},
-		{.id = u"undo"_s, .title = QT_TRANSLATE_NOOP("Commands", "Undo last prompt"), .slash = {u"undo"_s}, .shortcut = u"Ctrl+Shift+U"_s, .category = Session, .icon = u"undo-16"_s, .needs = OnSession},
-		{.id = u"rename"_s, .title = QT_TRANSLATE_NOOP("Commands", "Rename the session"), .slash = {u"rename"_s}, .hint = "NAME", .category = Session, .icon = u"pencil-16"_s, .needs = OnSession},
-		{.id = u"cd"_s, .title = QT_TRANSLATE_NOOP("Commands", "Change this session's working directory"), .slash = {u"cd"_s, u"cwd"_s}, .hint = "[DIR]", .category = Session, .icon = u"folder-16"_s, .needs = OnSession},
-		{.id = u"detach"_s, .title = QT_TRANSLATE_NOOP("Commands", "Move session to background"), .slash = {u"detach"_s, u"background"_s, u"leave"_s}, .category = Session, .icon = u"restore-20"_s, .needs = Connected | Need::Detachable},
-		{.id = u"close"_s, .title = QT_TRANSLATE_NOOP("Commands", "Close this session"), .slash = {u"close"_s}, .shortcut = u"Ctrl+Shift+K"_s, .category = Session, .icon = u"close-16"_s, .needs = OnSession},
-		{.id = u"close-session"_s, .title = QT_TRANSLATE_NOOP("Commands", "Close live sessions (picker, or by name / id)"), .slash = {u"close-session"_s, u"kill"_s}, .hint = "[name or id]", .category = Session, .icon = u"chat-x-16"_s, .needs = Connected | Need::LiveSession},
-		{.id = u"stash"_s, .title = QT_TRANSLATE_NOOP("Commands", "Stash all running sessions"), .slash = {u"stash"_s}, .hint = "[name]", .category = Session, .icon = u"stash-16"_s, .needs = Connected | Need::LiveSession},
-		{.id = u"stashed"_s, .title = QT_TRANSLATE_NOOP("Commands", "Manage stashed groups…"), .slash = {u"stashed"_s, u"stash-groups"_s}, .category = Session, .icon = u"stash-16"_s, .needs = Connected},
-		{.id = u"peers"_s, .title = QT_TRANSLATE_NOOP("Commands", "List other live sessions you can message"), .slash = {u"peers"_s, u"list-agents"_s}, .category = Session, .icon = u"chat-list-16"_s, .needs = OnSession},
-		{.id = u"peername"_s, .title = QT_TRANSLATE_NOOP("Commands", "Show or set this session's peer name"), .slash = {u"peername"_s, u"peers-name"_s}, .hint = "[name]", .category = Session, .icon = u"chat-16"_s, .needs = OnSession},
-		{.id = u"peers-inbox"_s, .title = QT_TRANSLATE_NOOP("Commands", "Messages received from other sessions"), .slash = {u"peers-inbox"_s}, .category = Session, .icon = u"chat-16"_s, .needs = OnSession},
-		{.id = u"peers-outbox"_s, .title = QT_TRANSLATE_NOOP("Commands", "Messages sent to other sessions and their status"), .slash = {u"peers-outbox"_s}, .category = Session, .icon = u"chat-send-16"_s, .needs = OnSession},
-		{.id = u"export"_s, .title = QT_TRANSLATE_NOOP("Commands", "Export transcript as markdown"), .slash = {u"export"_s}, .hint = "[PATH]", .shortcut = u"Ctrl+Shift+X"_s, .category = Session, .icon = u"file-text-16"_s, .needs = OnSession},
+		{.id = u"new"_s, .title = QT_TRANSLATE_NOOP("Commands", "New session"), .slash = {u"new"_s, u"clear"_s}, .shortcut = u"Ctrl+Shift+N"_s, .category = Session, .icon = u"chat-plus-16"_s, .needs = Writable},
+		{.id = u"new-in"_s, .title = QT_TRANSLATE_NOOP("Commands", "New session in another folder…"), .category = Session, .icon = u"folder-16"_s, .needs = Writable},
+		{.id = u"sessions"_s, .title = QT_TRANSLATE_NOOP("Commands", "Switch session (live + history)"), .slash = {u"sessions"_s, u"resume"_s, u"continue"_s}, .hint = "[name or id]", .shortcut = u"Ctrl+Shift+L"_s, .category = Session, .icon = u"chat-list-16"_s, .needs = Writable},
+		{.id = u"models"_s, .title = QT_TRANSLATE_NOOP("Commands", "Switch model (this session only)"), .slash = {u"models"_s, u"model"_s}, .hint = "[model]", .shortcut = u"Ctrl+Shift+M"_s, .category = Session, .icon = u"model-16"_s, .needs = OnWritableSession},
+		{.id = u"agents"_s, .title = QT_TRANSLATE_NOOP("Commands", "Switch agent"), .slash = {u"agents"_s, u"agent"_s}, .hint = "[agent]", .shortcut = u"Ctrl+Shift+A"_s, .category = Session, .icon = u"agent-16"_s, .needs = OnWritableSession},
+		{.id = u"variant"_s, .title = QT_TRANSLATE_NOOP("Commands", "Set or cycle model variant"), .slash = {u"variant"_s, u"variants"_s, u"effort"_s}, .hint = "[name]", .shortcut = u"Ctrl+Shift+T"_s, .category = Session, .icon = u"variant-16"_s, .needs = OnWritableSession},
+		{.id = u"compact"_s, .title = QT_TRANSLATE_NOOP("Commands", "Compact the conversation"), .slash = {u"compact"_s, u"summarize"_s}, .shortcut = u"Ctrl+Shift+C"_s, .category = Session, .icon = u"history-16"_s, .needs = OnWritableSession},
+		{.id = u"undo"_s, .title = QT_TRANSLATE_NOOP("Commands", "Undo last prompt"), .slash = {u"undo"_s}, .shortcut = u"Ctrl+Shift+U"_s, .category = Session, .icon = u"undo-16"_s, .needs = OnWritableSession},
+		{.id = u"rename"_s, .title = QT_TRANSLATE_NOOP("Commands", "Rename the session"), .slash = {u"rename"_s}, .hint = "NAME", .category = Session, .icon = u"pencil-16"_s, .needs = OnWritableSession},
+		{.id = u"cd"_s, .title = QT_TRANSLATE_NOOP("Commands", "Change this session's working directory"), .slash = {u"cd"_s, u"cwd"_s}, .hint = "[DIR]", .category = Session, .icon = u"folder-16"_s, .needs = OnWritableSession},
+		{.id = u"detach"_s, .title = QT_TRANSLATE_NOOP("Commands", "Move session to background"), .slash = {u"detach"_s, u"background"_s, u"leave"_s}, .category = Session, .icon = u"restore-20"_s, .needs = Writable | Need::Detachable},
+		{.id = u"close"_s, .title = QT_TRANSLATE_NOOP("Commands", "Close this session"), .slash = {u"close"_s}, .shortcut = u"Ctrl+Shift+K"_s, .category = Session, .icon = u"close-16"_s, .needs = OnWritableSession},
+		{.id = u"close-session"_s, .title = QT_TRANSLATE_NOOP("Commands", "Close live sessions (picker, or by name / id)"), .slash = {u"close-session"_s, u"kill"_s}, .hint = "[name or id]", .category = Session, .icon = u"chat-x-16"_s, .needs = Writable | Need::LiveSession},
+		{.id = u"stash"_s, .title = QT_TRANSLATE_NOOP("Commands", "Stash all running sessions"), .slash = {u"stash"_s}, .hint = "[name]", .category = Session, .icon = u"stash-16"_s, .needs = Writable | Need::LiveSession},
+		{.id = u"stashed"_s, .title = QT_TRANSLATE_NOOP("Commands", "Manage stashed groups…"), .slash = {u"stashed"_s, u"stash-groups"_s}, .category = Session, .icon = u"stash-16"_s, .needs = Writable},
+		{.id = u"peers"_s, .title = QT_TRANSLATE_NOOP("Commands", "List other live sessions you can message"), .slash = {u"peers"_s, u"list-agents"_s}, .category = Session, .icon = u"chat-list-16"_s, .needs = OnWritableSession},
+		{.id = u"peername"_s, .title = QT_TRANSLATE_NOOP("Commands", "Show or set this session's peer name"), .slash = {u"peername"_s, u"peers-name"_s}, .hint = "[name]", .category = Session, .icon = u"chat-16"_s, .needs = OnWritableSession},
+		{.id = u"peers-inbox"_s, .title = QT_TRANSLATE_NOOP("Commands", "Messages received from other sessions"), .slash = {u"peers-inbox"_s}, .category = Session, .icon = u"chat-16"_s, .needs = OnWritableSession},
+		{.id = u"peers-outbox"_s, .title = QT_TRANSLATE_NOOP("Commands", "Messages sent to other sessions and their status"), .slash = {u"peers-outbox"_s}, .category = Session, .icon = u"chat-send-16"_s, .needs = OnWritableSession},
+		{.id = u"export"_s, .title = QT_TRANSLATE_NOOP("Commands", "Export transcript as markdown"), .slash = {u"export"_s}, .hint = "[PATH]", .shortcut = u"Ctrl+Shift+X"_s, .category = Session, .icon = u"file-text-16"_s, .needs = OnWritableSession},
 		{.id = u"copy"_s, .title = QT_TRANSLATE_NOOP("Commands", "Copy last assistant message (raw)"), .slash = {u"copy"_s}, .shortcut = u"Ctrl+Shift+Y"_s, .category = Session, .icon = u"copy-16"_s, .needs = OnSession},
 		{.id = u"thinking"_s, .title = QT_TRANSLATE_NOOP("Commands", "Toggle expanded thinking"), .slash = {u"thinking"_s}, .shortcut = u"Ctrl+Shift+R"_s, .category = View, .icon = u"info-16"_s, .needs = OnSession},
 		{.id = u"details"_s, .title = QT_TRANSLATE_NOOP("Commands", "Toggle expanded tool details"), .slash = {u"details"_s}, .shortcut = u"Ctrl+Shift+O"_s, .category = View, .icon = u"tool-16"_s, .needs = OnSession},
-		{.id = u"watch"_s, .title = QT_TRANSLATE_NOOP("Commands", "Split view of background sessions"), .slash = {u"watch"_s, u"split"_s}, .shortcut = u"Ctrl+Shift+W"_s, .category = View, .icon = u"split-20"_s, .needs = Connected},
-		{.id = u"sidebar"_s, .title = QT_TRANSLATE_NOOP("Commands", "Toggle sidebar"), .slash = {u"sidebar"_s}, .shortcut = u"Ctrl+Shift+B"_s, .category = View, .icon = u"sidebar-20"_s, .needs = Need::Nothing},
+		{.id = u"watch"_s, .title = QT_TRANSLATE_NOOP("Commands", "Split view of background sessions"), .slash = {u"watch"_s, u"split"_s}, .shortcut = u"Ctrl+Shift+W"_s, .category = View, .icon = u"split-20"_s, .needs = Writable},
+		{.id = u"sidebar"_s, .title = QT_TRANSLATE_NOOP("Commands", "Toggle sidebar"), .slash = {u"sidebar"_s}, .shortcut = u"Ctrl+Shift+B"_s, .category = View, .icon = u"sidebar-20"_s, .needs = Need::Writable},
 		{.id = u"zoom"_s, .title = QT_TRANSLATE_NOOP("Commands", "Zoom in on the focused tile"), .shortcut = u"Ctrl+Shift+Z"_s, .category = View, .icon = u"maximize-20"_s, .needs = Connected | Need::SplitView},
 		{.id = u"ui-zoom-in"_s, .title = QT_TRANSLATE_NOOP("Commands", "Zoom in interface"), .shortcut = u"Ctrl+="_s, .category = View, .icon = u"maximize-20"_s, .needs = Need::Nothing},
 		{.id = u"ui-zoom-out"_s, .title = QT_TRANSLATE_NOOP("Commands", "Zoom out interface"), .shortcut = u"Ctrl+-"_s, .category = View, .icon = u"restore-20"_s, .needs = Need::Nothing},
 		{.id = u"ui-zoom-reset"_s, .title = QT_TRANSLATE_NOOP("Commands", "Reset interface zoom"), .shortcut = u"Ctrl+0"_s, .category = View, .icon = u"retry-16"_s, .needs = Need::Nothing},
-		{.id = u"floating"_s, .title = QT_TRANSLATE_NOOP("Commands", "Toggle floating ball"), .slash = {u"float"_s, u"floating"_s}, .shortcut = u"Ctrl+Shift+F"_s, .category = View, .icon = u"float-20"_s, .needs = Need::Nothing},
-		{.id = u"mcp"_s, .title = QT_TRANSLATE_NOOP("Commands", "MCP servers: status, errors and tools"), .slash = {u"mcp"_s, u"mcps"_s}, .category = Help, .icon = u"mcp-16"_s, .needs = Connected},
-		{.id = u"reload"_s, .title = QT_TRANSLATE_NOOP("Commands", "Reload configuration"), .slash = {u"reload"_s, u"reload-config"_s}, .category = Help, .icon = u"retry-16"_s, .needs = Connected},
-		{.id = u"config"_s, .title = QT_TRANSLATE_NOOP("Commands", "Configuration (ref.json)…"), .slash = {u"config"_s, u"configuration"_s}, .category = Help, .icon = u"sliders-20"_s, .needs = Connected},
-		{.id = u"help"_s, .title = QT_TRANSLATE_NOOP("Commands", "Keybindings and commands"), .slash = {u"help"_s}, .shortcut = u"Ctrl+Shift+H"_s, .category = Help, .icon = u"info-16"_s, .needs = Need::Nothing},
-		{.id = u"settings"_s, .title = QT_TRANSLATE_NOOP("Commands", "Settings"), .shortcut = u"Ctrl+Shift+S"_s, .category = Help, .icon = u"sliders-20"_s, .needs = Need::Nothing},
+		{.id = u"floating"_s, .title = QT_TRANSLATE_NOOP("Commands", "Toggle floating ball"), .slash = {u"float"_s, u"floating"_s}, .shortcut = u"Ctrl+Shift+F"_s, .category = View, .icon = u"float-20"_s, .needs = Need::Writable},
+		{.id = u"mcp"_s, .title = QT_TRANSLATE_NOOP("Commands", "MCP servers: status, errors and tools"), .slash = {u"mcp"_s, u"mcps"_s}, .category = Help, .icon = u"mcp-16"_s, .needs = Writable},
+		{.id = u"reload"_s, .title = QT_TRANSLATE_NOOP("Commands", "Reload configuration"), .slash = {u"reload"_s, u"reload-config"_s}, .category = Help, .icon = u"retry-16"_s, .needs = Writable},
+		{.id = u"config"_s, .title = QT_TRANSLATE_NOOP("Commands", "Configuration (ref.json)…"), .slash = {u"config"_s, u"configuration"_s}, .category = Help, .icon = u"sliders-20"_s, .needs = Writable},
+		{.id = u"help"_s, .title = QT_TRANSLATE_NOOP("Commands", "Keybindings and commands"), .slash = {u"help"_s}, .shortcut = u"Ctrl+Shift+H"_s, .category = Help, .icon = u"info-16"_s, .needs = Need::Writable},
+		{.id = u"settings"_s, .title = QT_TRANSLATE_NOOP("Commands", "Settings"), .shortcut = u"Ctrl+Shift+S"_s, .category = Help, .icon = u"sliders-20"_s, .needs = Need::Writable},
 		{.id = u"backend"_s, .title = QT_TRANSLATE_NOOP("Commands", "Switch backend…"), .slash = {u"backend"_s, u"server"_s}, .category = Help, .icon = u"globe-16"_s, .needs = Need::Nothing},
-		{.id = u"update"_s, .title = QT_TRANSLATE_NOOP("Commands", "Updates & Release Notes"), .slash = {u"update"_s, u"updates"_s}, .category = Help, .icon = u"info-16"_s, .needs = Connected},
-		{.id = u"palette"_s, .title = QT_TRANSLATE_NOOP("Commands", "Command palette"), .shortcut = u"Ctrl+P"_s, .category = Help, .icon = u"command-20"_s, .needs = Need::Nothing},
+		{.id = u"update"_s, .title = QT_TRANSLATE_NOOP("Commands", "Updates & Release Notes"), .slash = {u"update"_s, u"updates"_s}, .category = Help, .icon = u"info-16"_s, .needs = Writable},
+		{.id = u"palette"_s, .title = QT_TRANSLATE_NOOP("Commands", "Command palette"), .shortcut = u"Ctrl+P"_s, .category = Help, .icon = u"command-20"_s, .needs = Need::Writable},
 	};
 	for(Entry entry : builtins)
 	{
@@ -167,7 +169,7 @@ void CommandRegistry::setCustomCommands(const QList<proto::CommandInfo>& command
 		            .shortcut = {},
 		            .category = QT_TRANSLATE_NOOP("Commands", "Custom"),
 		            .icon = u"slash-16"_s,
-		            .needs = Need::Connected | Need::Session,
+		            .needs = Need::Connected | Need::Session | Need::Writable,
 		            .source = command.source,
 		            .customTitle = command.description};
 		entry.handler = [this, name](const QString& args, const QString& sessionId) {
@@ -205,6 +207,10 @@ bool CommandRegistry::isAvailable(const Entry& entry) const
 		return false;
 	}
 	if(entry.needs.testFlag(Need::Detachable) && !m_context.canDetach)
+	{
+		return false;
+	}
+	if(entry.needs.testFlag(Need::Writable) && m_context.readOnly)
 	{
 		return false;
 	}

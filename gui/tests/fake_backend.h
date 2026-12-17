@@ -112,9 +112,14 @@ public:
 		      {QStringLiteral("result"), result}});
 	}
 
-	void respondHello(const QJsonObject& hello, int protocol = proto::ProtocolVersion)
+	void respondHello(const QJsonObject& hello, int protocol = proto::ProtocolVersion, bool readonly = false)
 	{
-		respond(hello, {{QStringLiteral("server_version"), FakeServerVersion}, {QStringLiteral("protocol"), protocol}});
+		QJsonObject result{{QStringLiteral("server_version"), FakeServerVersion}, {QStringLiteral("protocol"), protocol}};
+		if(readonly)
+		{
+			result.insert(QStringLiteral("readonly"), true);
+		}
+		respond(hello, result);
 	}
 
 	void fail(const QJsonObject& request, const QString& error, const QString& code = {})

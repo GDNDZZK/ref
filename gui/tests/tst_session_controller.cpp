@@ -180,6 +180,7 @@ private slots:
 	void offWindowRepeatedMessageAndRemovedAndLoadNewerEnd();
 	void preservesLastCompactionSeqAcrossJumpAndOffWindowCompaction();
 	void locateAndJumpResolvesInWindowAndOlderMeta();
+	void readOnlyForcesBackgroundAttachAndRejectsWrites();
 };
 
 void TestSessionController::createShowsTheSnapshot()
@@ -1196,6 +1197,45 @@ void TestSessionController::locateAndJumpResolvesInWindowAndOlderMeta()
 	QCOMPARE(jumpSpy.last().at(0).toInt(), 7);
 	QVERIFY(await(f.controller.locateAndJump({.toolMatchKind = u"spawn_child"_s, .toolMatchNeedle = u"ses_child_target"_s})));
 	QCOMPARE(jumpSpy.last().at(0).toInt(), 2);
+}
+
+void TestSessionController::readOnlyForcesBackgroundAttachAndRejectsWrites()
+{
+	FakeBackend roFake;
+	roFake.onHello = [&](const QJsonObject& hello) { roFake.respondHello(hello, proto::ProtocolVersion, true); };
+	roFake.onRequest = [&](const QJsonObject& request) {
+		if(request.value(u"op"_s).toString() == u"attach"_s)
+		{
+			roFake.respond(request, snapshotJson(u"ses_1"_s, u"idle"_s, {messageJson(u"u1"_s, u"user"_s, u"Hello"_s, true)}));
+		}
+	};
+	Backend roBackend(Backend::Source(Backend::Mode::Remote{{roFake.url(), u"obs"_s}}), u"/work"_s);
+	SessionController roCtrl(roBackend);
+	roBackend.start();
+	QTRY_COMPARE(roBackend.state(), Backend::State::Connected);
+	QVERIFY(roCtrl.isReadOnly());
+
+	QVERIFY(await(roCtrl.attach(u"ses_1"_s, true)));
+	QVERIFY(!roCtrl.isForeground());
+	QCOMPARE(roFake.requests().last().value(u"op"_s).toString(), u"attach"_s);
+	QCOMPARE(roFake.requests().last().value(u"foreground"_s).toBool(), false);
+
+	const qsizetype countAfterAttach = roFake.requests().size();
+	const auto promptRes = await(roCtrl.send(u"hi"_s));
+	QVERIFY(promptRes && !promptRes->has_value() && promptRes->error().code == u"read_only"_s);
+	const auto abortRes = await(roCtrl.abort());
+	QVERIFY(abortRes && !abortRes->has_value() && abortRes->error().code == u"read_only"_s);
+	const auto permRes = await(roCtrl.permissionReply(u"c1"_s, true, false));
+	QVERIFY(permRes && !permRes->has_value() && permRes->error().code == u"read_only"_s);
+	const auto qRes = await(roCtrl.questionReply(u"c1"_s, std::nullopt));
+	QVERIFY(qRes && !qRes->has_value() && qRes->error().code == u"read_only"_s);
+	QCOMPARE(roFake.requests().size(), countAfterAttach);
+
+	roFake.socket()->close();
+	QTRY_COMPARE_WITH_TIMEOUT(roFake.requests().count(), countAfterAttach + 2, ReconnectTimeoutMs); // hello + reattach
+	QCOMPARE(roFake.requests().last().value(u"op"_s).toString(), u"attach"_s);
+	QCOMPARE(roFake.requests().last().value(u"foreground"_s).toBool(), false);
+	roBackend.shutdown();
 }
 
 QTEST_GUILESS_MAIN(TestSessionController)

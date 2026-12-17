@@ -352,7 +352,9 @@ Parsed<HelloResult> parseHelloResult(const QJsonObject& result)
 {
 	return json::guarded([&] {
 		const json::Fields fields(result, u"hello"_s);
-		return HelloResult{.serverVersion = fields.string("server_version"_L1), .protocol = static_cast<int>(fields.integerOr("protocol"_L1, 1))};
+		return HelloResult{.serverVersion = fields.string("server_version"_L1),
+		                   .protocol = static_cast<int>(fields.integerOr("protocol"_L1, 1)),
+		                   .readonly = fields.booleanOr("readonly"_L1, false)};
 	});
 }
 

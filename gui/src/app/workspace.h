@@ -92,6 +92,7 @@ class Workspace : public QObject
 	Q_PROPERTY(bool smoke READ isSmoke CONSTANT)
 	Q_PROPERTY(bool backendLocal READ isBackendLocal NOTIFY backendChanged)
 	Q_PROPERTY(bool protocolOutdated READ isProtocolOutdated NOTIFY backendChanged)
+	Q_PROPERTY(bool readOnly READ isReadOnly NOTIFY readOnlyChanged)
 	Q_PROPERTY(QString backendVersion READ backendVersion NOTIFY backendChanged)
 	Q_PROPERTY(int protocolVersion READ protocolVersion NOTIFY backendChanged)
 	Q_PROPERTY(int requiredProtocol READ requiredProtocol CONSTANT)
@@ -180,6 +181,7 @@ public:
 	bool isSmoke() const { return m_options.smoke; }
 	bool isBackendLocal() const;
 	bool isProtocolOutdated() const;
+	bool isReadOnly() const { return m_readOnly; }
 	QString backendVersion() const { return m_connection.serverVersion(); }
 	int protocolVersion() const { return m_connection.protocol(); }
 	static constexpr int requiredProtocol() { return refgui::proto::ProtocolVersion; }
@@ -243,9 +245,9 @@ public:
 	// The sub-directories (and optionally files) of `path`; `cb` gets {path, dirs, files}.
 	Q_INVOKABLE void listDirs(const QString& path, const QJSValue& cb, const QString& cwd = {}, bool includeFiles = false);
 	Q_INVOKABLE void reloadConfig(const QJSValue& cb = {});
-	Q_INVOKABLE void refreshMcp() { m_config.refreshMcp(); }
-	Q_INVOKABLE void refreshHistory() { m_directory.refreshHistory(true); }
-	Q_INVOKABLE void setHistoryAtTop(bool atTop) { m_directory.setHistoryAtTop(atTop); }
+	Q_INVOKABLE void refreshMcp() { if(!m_readOnly) m_config.refreshMcp(); }
+	Q_INVOKABLE void refreshHistory() { if(!m_readOnly) m_directory.refreshHistory(true); }
+	Q_INVOKABLE void setHistoryAtTop(bool atTop) { if(!m_readOnly) m_directory.setHistoryAtTop(atTop); }
 	Q_INVOKABLE void setHistoryFilter(const QString& creatorFilter, bool currentDir, const QString& creatorId = {});
 	Q_INVOKABLE void setHistorySearch(const QString& query);
 	Q_INVOKABLE void filterHistoryByCreator(const QString& sessionId);
@@ -313,6 +315,7 @@ signals:
 	void floatingModeChanged();
 	void dialogChanged();
 	void backendChanged();
+	void readOnlyChanged();
 	void updateStatusChanged();
 	void updateApplyingChanged();
 	void updateApplyingQuitRequested(const QString& fromVersion, const QString& toVersion, bool relaunch);
@@ -355,6 +358,7 @@ private:
 	QString nameOf(const QString& sessionId) const;
 	QString targetId(const QString& sessionId) const;
 	void onBackendConnected();
+	void setReadOnly(bool readOnly);
 	QHash<QString, QString> collectLocalNames() const;
 	void syncKnownSessionsFromDirectory();
 	void rebuildKnownSessions(bool forceEmit = false);
@@ -367,6 +371,7 @@ private:
 	void report(const Reply& reply, bool ok, const QVariant& payload);
 	void toast(const QString& level, const QString& text);
 	void toastCommandUnavailable();
+	bool rejectIfReadOnly(const QJSValue& cb);
 	// Toasts the error of a failed request; true when it failed.
 	template<typename T>
 	bool toastFailure(const refgui::client::Result<T>& result)
@@ -403,6 +408,7 @@ private:
 	QStringList backgroundTileIds() const;
 	QStringList wantedTileIds() const;
 	QStringList collectTileIds(bool applyFilter) const;
+	void focusLiveSessionInSplit(const QString& sessionId, const QVariantMap& target = {});
 	void setFocusedTile(const QString& sessionId);
 	void applyBackendSwitch(refgui::client::Backend::Source source);
 	// Built-in updater and graceful view save/restore.
@@ -519,4 +525,5 @@ private:
 	QString m_releaseDetailError;
 	int m_releaseDetailGen = 0;
 	std::optional<UpdateViewSnapshot> m_pendingUpdateViewRestore;
+	bool m_readOnly = false;
 };

@@ -37,6 +37,11 @@ std::optional<SessionController::Result<void>> failureOf(const QPointer<SessionC
 	return std::nullopt;
 }
 
+auto readOnlyError()
+{
+	return client::readOnlyFailure(SessionController::tr("Read-only observer mode."));
+}
+
 } // namespace
 
 SessionController::SessionController(client::Backend& backend, QObject* parent)
@@ -101,6 +106,10 @@ QCoro::Task<SessionController::Result<void>> SessionController::create(QString c
                                                                        std::optional<QString> agent,
                                                                        std::optional<proto::ModelRef> model)
 {
+	if(isReadOnly())
+	{
+		co_return readOnlyError();
+	}
 	const QPointer<SessionController> self(this); // the controller can be gone when the answer arrives
 	const auto created = co_await m_backend.client().createSession(std::move(cwd), std::move(agent), std::move(model));
 	if(const std::optional<Result<void>> failed = failureOf(self, created))
@@ -112,6 +121,10 @@ QCoro::Task<SessionController::Result<void>> SessionController::create(QString c
 
 QCoro::Task<SessionController::Result<void>> SessionController::attach(QString sessionId, bool foreground)
 {
+	if(isReadOnly())
+	{
+		foreground = false;
+	}
 	const QPointer<SessionController> self(this); // the controller can be gone when the answer arrives
 	const bool onlyModeChanges = m_attached && sessionId == m_sessionId;
 	const int limit = static_cast<int>(m_model.pageSize());
@@ -554,6 +567,10 @@ void SessionController::setFollowing(bool following)
 
 QCoro::Task<SessionController::Result<proto::PromptResult>> SessionController::send(QString text, QList<proto::ImageData> images)
 {
+	if(isReadOnly())
+	{
+		co_return readOnlyError();
+	}
 	Q_ASSERT(hasSession());
 	m_model.setTailError({}); // a new prompt starts afresh
 	co_return co_await m_backend.client().prompt(m_sessionId, std::move(text), std::move(images));
@@ -561,62 +578,106 @@ QCoro::Task<SessionController::Result<proto::PromptResult>> SessionController::s
 
 QCoro::Task<SessionController::Result<void>> SessionController::abort()
 {
+	if(isReadOnly())
+	{
+		co_return readOnlyError();
+	}
 	Q_ASSERT(hasSession());
 	co_return co_await m_backend.client().abort(m_sessionId);
 }
 
 QCoro::Task<SessionController::Result<proto::RetryNowResult>> SessionController::retryNow()
 {
+	if(isReadOnly())
+	{
+		co_return readOnlyError();
+	}
 	Q_ASSERT(hasSession());
 	co_return co_await m_backend.client().retryNow(m_sessionId);
 }
 
 QCoro::Task<SessionController::Result<proto::RunToolNowResult>> SessionController::runDelayedTool(QString callId)
 {
+	if(isReadOnly())
+	{
+		co_return readOnlyError();
+	}
 	Q_ASSERT(hasSession());
 	co_return co_await m_backend.client().runToolNow(m_sessionId, std::move(callId));
 }
 
 QCoro::Task<SessionController::Result<proto::RemovedPrompt>> SessionController::undo(std::optional<QString> messageId)
 {
+	if(isReadOnly())
+	{
+		co_return readOnlyError();
+	}
 	Q_ASSERT(hasSession());
 	co_return co_await m_backend.client().undo(m_sessionId, std::move(messageId));
 }
 
 QCoro::Task<SessionController::Result<proto::RemovedPrompt>> SessionController::removeQueued(QString messageId)
 {
+	if(isReadOnly())
+	{
+		co_return readOnlyError();
+	}
 	co_return co_await m_backend.client().removeQueued(m_sessionId, std::move(messageId));
 }
 
 QCoro::Task<SessionController::Result<void>> SessionController::runShell(QString command)
 {
+	if(isReadOnly())
+	{
+		co_return readOnlyError();
+	}
 	co_return co_await m_backend.client().shell(m_sessionId, std::move(command));
 }
 
 QCoro::Task<SessionController::Result<QStringList>> SessionController::listFiles(QString query, int limit)
 {
+	if(isReadOnly())
+	{
+		co_return readOnlyError();
+	}
 	co_return co_await m_backend.client().listFiles(m_info.cwd, std::move(query), limit);
 }
 
 QCoro::Task<SessionController::Result<proto::DirListing>> SessionController::listDirs(QString path, bool includeFiles)
 {
+	if(isReadOnly())
+	{
+		co_return readOnlyError();
+	}
 	const std::optional<QString> cwd = m_info.cwd.isEmpty() ? std::nullopt : std::optional<QString>(m_info.cwd);
 	co_return co_await m_backend.client().listDirs(std::move(path), cwd, includeFiles);
 }
 
 QCoro::Task<SessionController::Result<QStringList>> SessionController::listBinaries(QString query, int limit)
 {
+	if(isReadOnly())
+	{
+		co_return readOnlyError();
+	}
 	co_return co_await m_backend.client().listBinaries(std::move(query), limit);
 }
 
 QCoro::Task<SessionController::Result<QList<proto::ShellCompletionItem>>> SessionController::completeShell(
 	QString line, std::optional<int> cursor, std::optional<int> limit)
 {
+	if(isReadOnly())
+	{
+		co_return readOnlyError();
+	}
 	co_return co_await m_backend.client().completeShell(m_info.cwd, std::move(line), cursor, limit);
 }
 
 QCoro::Task<SessionController::Result<QString>> SessionController::expandCommand(QString name, QString args)
 {
+	if(isReadOnly())
+	{
+		co_return readOnlyError();
+	}
 	co_return co_await m_backend.client().expandCommand(std::move(name), std::move(args), m_info.cwd);
 }
 
@@ -637,12 +698,20 @@ QCoro::Task<SessionController::Result<QByteArray>> SessionController::fetchImage
 
 QCoro::Task<SessionController::Result<void>> SessionController::permissionReply(QString callId, bool allow, bool always)
 {
+	if(isReadOnly())
+	{
+		co_return readOnlyError();
+	}
 	Q_ASSERT(hasSession());
 	co_return co_await m_backend.client().permissionReply(m_sessionId, std::move(callId), allow, always);
 }
 
 QCoro::Task<SessionController::Result<void>> SessionController::questionReply(QString callId, std::optional<QList<QStringList>> answers)
 {
+	if(isReadOnly())
+	{
+		co_return readOnlyError();
+	}
 	Q_ASSERT(hasSession());
 	co_return co_await m_backend.client().questionReply(m_sessionId, std::move(callId), std::move(answers));
 }
@@ -661,6 +730,10 @@ void SessionController::dropQuestion(const QString& callId)
 QCoro::Task<> SessionController::reattach()
 {
 	const QPointer<SessionController> self(this); // the controller can be gone when the answer arrives
+	if(isReadOnly())
+	{
+		m_foreground = false;
+	}
 	const int limit = static_cast<int>(m_model.pageSize());
 	const auto snapshot = co_await m_backend.client().attach(m_sessionId, m_foreground, limit);
 	if(!self)

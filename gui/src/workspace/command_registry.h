@@ -23,6 +23,7 @@ enum class Need
 	LiveSession = 1 << 2, // at least one live session exists
 	SplitView = 1 << 3,   // split view is on
 	Detachable = 1 << 4,  // a session is open in the foreground (current or zoomed)
+	Writable = 1 << 5,    // not in read-only observer mode
 };
 Q_DECLARE_FLAGS(Needs, Need)
 Q_DECLARE_OPERATORS_FOR_FLAGS(Needs)
@@ -35,6 +36,7 @@ struct CommandContext
 	bool canDetach = false;
 	int liveSessions = 0;
 	bool splitView = false;
+	bool readOnly = false;
 };
 
 // Every command of the window: what the command palette lists, what the `/` list in the

@@ -201,7 +201,7 @@ void Workspace::resetUpdateState()
 
 void Workspace::fetchUpdateStatus()
 {
-	if(!m_connection.isConnected())
+	if(m_readOnly || !m_connection.isConnected())
 	{
 		return;
 	}
@@ -232,7 +232,7 @@ void Workspace::checkForUpdatesWithPrerelease(bool force, bool includePrerelease
 
 void Workspace::startCheckForUpdates(bool force, std::optional<bool> includePrerelease)
 {
-	if(!m_connection.isConnected() || updateBusy())
+	if(m_readOnly || !m_connection.isConnected() || updateBusy())
 	{
 		return;
 	}
@@ -314,7 +314,7 @@ void Workspace::prepareUpdateDialog()
 
 void Workspace::loadReleases(bool force)
 {
-	if(!m_connection.isConnected())
+	if(m_readOnly || !m_connection.isConnected())
 	{
 		return;
 	}
@@ -426,6 +426,11 @@ void Workspace::loadReleaseNotes(const QString& tag)
 	m_releaseDetail.clear();
 	m_releaseDetailTag = trimmedTag;
 	m_releaseDetailError.clear();
+	if(m_readOnly)
+	{
+		clearReleaseDetail();
+		return;
+	}
 	if(!m_connection.isConnected())
 	{
 		m_loadingReleaseDetail = false;
@@ -462,7 +467,7 @@ QCoro::Task<> Workspace::runLoadReleaseNotes(QString tag, int generation)
 
 void Workspace::applyUpdate(const QString& tag)
 {
-	if(!m_connection.isConnected() || updateBusy())
+	if(m_readOnly || !m_connection.isConnected() || updateBusy())
 	{
 		return;
 	}
@@ -496,7 +501,7 @@ QCoro::Task<> Workspace::runApplyUpdate(QString tag, std::optional<bool> include
 
 void Workspace::ackUpdated()
 {
-	if(!m_connection.isConnected())
+	if(m_readOnly || !m_connection.isConnected())
 	{
 		return;
 	}

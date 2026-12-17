@@ -920,6 +920,15 @@ private slots:
 		QVERIFY(!parseCheckUpdateResult({{u"status"_s, getRes.value(u"status"_s)}, {u"catalog"_s, 123}}));
 		QVERIFY(!parseCheckUpdateResult({{u"status"_s, getRes.value(u"status"_s)}, {u"catalog"_s, QJsonObject{{u"page"_s, -1}}}}));
 	}
+	void helloParsesReadOnlyFlag()
+	{
+		const HelloResult def = parsedOrFail(parseHelloResult({{u"server_version"_s, u"0.24.0"_s}, {u"protocol"_s, ProtocolVersion}}));
+		QVERIFY(!def.readonly);
+		const HelloResult ro = parsedOrFail(parseHelloResult({{u"server_version"_s, u"0.24.0"_s}, {u"protocol"_s, ProtocolVersion}, {u"readonly"_s, true}}));
+		QVERIFY(ro.readonly);
+		const HelloResult rw = parsedOrFail(parseHelloResult({{u"server_version"_s, u"0.24.0"_s}, {u"protocol"_s, ProtocolVersion}, {u"readonly"_s, false}}));
+		QVERIFY(!rw.readonly);
+	}
 };
 QTEST_GUILESS_MAIN(TestProto)
 #include "tst_proto.moc"

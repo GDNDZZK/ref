@@ -109,12 +109,24 @@ QStringList BackendConfig::variantsOf(const QString& provider, const QString& mo
 
 void BackendConfig::refresh()
 {
+	if(m_connection.isReadOnly())
+	{
+		if(!m_agents.isEmpty() || !m_models.isEmpty() || !m_commands.isEmpty() || !m_mcpServers.isEmpty() || !m_config.defaultAgent.isEmpty() || !m_config.warnings.isEmpty())
+		{
+			reset();
+		}
+		return;
+	}
 	load();
 	loadMcp();
 }
 
 void BackendConfig::refreshMcp()
 {
+	if(m_connection.isReadOnly())
+	{
+		return;
+	}
 	loadMcp();
 }
 
@@ -145,6 +157,10 @@ void BackendConfig::reset()
 
 QCoro::Task<client::Result<proto::ReloadConfigResult>> BackendConfig::reload(std::optional<QString> cwdOverride)
 {
+	if(m_connection.isReadOnly())
+	{
+		co_return client::readOnlyFailure(tr("Read-only observer mode."));
+	}
 	const QPointer<BackendConfig> self(this);
 	const int reloadSerial = m_reloadSerial;
 	const std::optional<QString> targetCwd = cwdOverride ? std::move(cwdOverride) : optionalCwd();
@@ -168,6 +184,10 @@ QCoro::Task<client::Result<proto::ReloadConfigResult>> BackendConfig::reload(std
 
 QCoro::Task<> BackendConfig::load()
 {
+	if(m_connection.isReadOnly())
+	{
+		co_return;
+	}
 	const QPointer<BackendConfig> self(this);
 	const int serial = ++m_configSerial;
 	const auto config = co_await m_backend.client().getConfig(optionalCwd());
@@ -189,6 +209,10 @@ QCoro::Task<> BackendConfig::load()
 
 QCoro::Task<> BackendConfig::loadMcp()
 {
+	if(m_connection.isReadOnly())
+	{
+		co_return;
+	}
 	const QPointer<BackendConfig> self(this);
 	const int serial = ++m_mcpSerial;
 	const auto servers = co_await m_backend.client().mcpStatus(optionalCwd());

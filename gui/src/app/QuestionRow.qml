@@ -20,6 +20,7 @@ Item {
 	required property bool editing
 	required property string customText
 	required property bool busy
+	property bool readOnly: false
 
 	signal activated()
 	signal hovered(point scenePos)
@@ -155,17 +156,17 @@ Item {
 	}
 
 	HoverHandler {
-		cursorShape: Qt.PointingHandCursor
-		enabled: !row.typing
+		cursorShape: row.readOnly ? Qt.ArrowCursor : Qt.PointingHandCursor
+		enabled: !row.readOnly && !row.typing
 		onPointChanged: if (hovered) row.hovered(point.scenePosition)
 	}
 	TapHandler {
-		enabled: !row.typing
+		enabled: !row.readOnly && !row.typing
 		onTapped: row.activated()
 	}
 
 	Accessible.role: multiple ? Accessible.CheckBox : Accessible.RadioButton
 	Accessible.name: label
 	Accessible.checked: checked
-	Accessible.onPressAction: activated()
+	Accessible.onPressAction: if (!row.readOnly) activated()
 }

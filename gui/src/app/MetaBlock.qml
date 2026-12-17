@@ -131,7 +131,7 @@ Block {
 			anchors { right: parent.right; verticalCenter: parent.verticalCenter }
 			spacing: block.itemSpacing
 			MetaAction {
-				visible: block.human
+				visible: block.human && !block.readOnly
 				iconName: "undo"
 				label: qsTr("Undo")
 				onTriggered: block.chat.undoRequested(block.messageId)

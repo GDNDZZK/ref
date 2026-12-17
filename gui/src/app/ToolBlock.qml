@@ -365,6 +365,7 @@ Block {
 				PermissionSection {
 					id: permission
 					y: failure.height + previewBox.height + body.height
+					readOnly: block.readOnly
 					input: block.inputObject
 					open: block.awaitingPermission
 					preview: block.permissionPreview
@@ -381,13 +382,13 @@ Block {
 					readonly property int topGap: 2
 					readonly property int bottomTrim: 4
 					readonly property real contentHeight: delayRow.y + delayRow.height + padding - bottomTrim
-					property real openProgress: block.delayed ? 1 : 0
+					property real openProgress: !block.readOnly && block.delayed ? 1 : 0
 
 					y: failure.height + previewBox.height + body.height + permission.height
 					width: parent.width
 					height: openProgress === 1 ? contentHeight : Math.round(contentHeight * openProgress)
 					visible: height > 0
-					enabled: block.delayed
+					enabled: !block.readOnly && block.delayed
 					clip: true
 
 					Behavior on openProgress {

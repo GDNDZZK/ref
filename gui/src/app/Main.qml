@@ -73,6 +73,7 @@ Window {
 			|| pointInItem(splitButton, scenePos)
 			|| pointInItem(floatButton, scenePos)
 			|| pointInItem(notifyButton, scenePos)
+			|| pointInItem(switchBackendButton, scenePos)
 			|| pointInItem(themeToggle, scenePos)
 			|| pointInItem(windowControls, scenePos)
 	}
@@ -192,9 +193,15 @@ Window {
 	}
 	Shortcut {
 		sequence: "Ctrl+T"
-		enabled: Workspace.dialog === "" && Workspace.frontSession !== null && Workspace.frontSession.composer.variantAvailable
+		enabled: !Workspace.readOnly && Workspace.dialog === "" && Workspace.frontSession !== null && Workspace.frontSession.composer.variantAvailable
 		autoRepeat: false
 		onActivated: Workspace.setVariant(Workspace.frontSession.sessionId, "")
+	}
+	Shortcut {
+		sequence: StandardKey.Cancel
+		enabled: Workspace.readOnly && window.zoomed && !dialogs.open && !tiles.lightboxOpen
+		autoRepeat: false
+		onActivated: Workspace.unzoom()
 	}
 	Instantiator {
 		model: [
@@ -240,15 +247,15 @@ Window {
 			height: parent.height
 			preferredWidth: Workspace.settings.sidebarWidth
 			maxAllowed: Math.max(Theme.sidebarMinWidth, Math.min(Theme.sidebarMaxWidth, (page.width > 0 ? page.width : Workspace.settings.windowWidth) - page.minAreaWidth))
-			width: Workspace.settings.sidebarVisible ? contentWidth : 0
-			visible: width > 0
+			width: (!Workspace.readOnly && Workspace.settings.sidebarVisible) ? contentWidth : 0
+			visible: !Workspace.readOnly && width > 0
 			headerLeftInset: window.isMac ? window.macTrafficLightInset : 0
 			dragEnabled: !dialogs.visible
 			onCollapseRequested: Commands.run(CommandId.sidebar)
 			onMoveRequested: window.startSystemMove()
 			onToggleMaximizeRequested: window.toggleMaximized()
 			Behavior on width {
-				enabled: window.restored && !(sidebar.resizing && Workspace.settings.sidebarVisible)
+				enabled: !Workspace.readOnly && window.restored && !(sidebar.resizing && Workspace.settings.sidebarVisible)
 				NumberAnimation { id: sidebarWidthAnim; duration: Motion.standard; easing.type: Motion.ease }
 			}
 		}
@@ -291,6 +298,7 @@ Window {
 						sourceComponent: SessionPane {
 							session: window.shown
 							layoutWidth: sidebarWidthAnim.running ? Math.max(0, page.width - sidebar.contentWidth) : width
+							readOnly: Workspace.readOnly
 						}
 					}
 
@@ -318,6 +326,7 @@ Window {
 
 						Row {
 							anchors.horizontalCenter: parent.horizontalCenter
+							visible: !Workspace.readOnly
 							spacing: 8
 
 							TextButton {
@@ -453,19 +462,25 @@ Window {
 					readonly property int capsuleRowSpacing: 2
 					readonly property int capsuleZ: 5
 					readonly property int topLeftButtonCount: 2
-					readonly property int topRightGapCount: 3
 					readonly property int maxCreatorPillWidth: 150
 					readonly property int filterMenuButtonSize: 28
 					readonly property int filterIconSize: 16
 					readonly property int filterMenuGap: 6
 					readonly property int compactLabelGap: 4
 					readonly property int compactLabelPadRight: 8
-					readonly property real leftClear: sidebar.width === 0
-						? ((window.isMac ? window.macTrafficLightInset : Theme.windowButtonMargin) + topLeftButtonCount * Theme.buttonHeight + Theme.windowButtonGap + capsuleSideClear)
-						: sidebarOpenClear
+					readonly property real topLeftMargin: window.isMac ? window.macTrafficLightInset : Theme.windowButtonMargin
+					readonly property real leftClear: Workspace.readOnly
+						? (topLeftMargin + observerBadge.width + capsuleSideClear)
+						: (sidebar.width === 0
+							? (topLeftMargin + topLeftButtonCount * Theme.buttonHeight + Theme.windowButtonGap + capsuleSideClear)
+							: sidebarOpenClear)
 					readonly property real rightClear: (window.showWindowControls ? windowControls.width + Theme.windowButtonGap : 0)
-						+ themeToggle.width + notifyButton.width + floatButton.width + splitButton.width
-						+ topRightGapCount * Theme.windowButtonGap + Theme.windowButtonMargin + capsuleSideClear
+						+ themeToggle.width
+						+ (switchBackendButton.visible ? switchBackendButton.width + Theme.windowButtonGap : 0)
+						+ (notifyButton.visible ? notifyButton.width + Theme.windowButtonGap : 0)
+						+ (floatButton.visible ? floatButton.width + Theme.windowButtonGap : 0)
+						+ (splitButton.visible ? splitButton.width + Theme.windowButtonGap : 0)
+						+ Theme.windowButtonMargin + capsuleSideClear
 					readonly property real maxWidth: Math.max(0, area.width - leftClear - rightClear)
 					readonly property string activeFilterText: Workspace.splitFilter === "all"
 						? qsTr("All")
@@ -641,6 +656,7 @@ Window {
 	// Topbar buttons inside themeTarget so radial/crossfade theme transitions clip them smoothly.
 	IconButton {
 		id: expand
+		objectName: "expandSidebarButton"
 		anchors {
 			top: parent.top
 			left: parent.left
@@ -649,8 +665,8 @@ Window {
 		}
 		iconName: "sidebar"
 		opacity: sidebar.width === 0 ? 1 : 0
-		visible: opacity > 0
-		enabled: !dialogs.open
+		visible: !Workspace.readOnly && opacity > 0
+		enabled: !dialogs.open && !Workspace.readOnly
 		Accessible.name: qsTr("Show sidebar")
 		onClicked: Commands.run(CommandId.sidebar)
 
@@ -659,6 +675,7 @@ Window {
 
 	IconButton {
 		id: newSessionButton
+		objectName: "newSessionButton"
 		anchors {
 			top: parent.top
 			left: expand.right
@@ -667,8 +684,8 @@ Window {
 		}
 		iconName: "plus"
 		opacity: expand.opacity
-		visible: opacity > 0
-		enabled: !dialogs.open
+		visible: !Workspace.readOnly && opacity > 0
+		enabled: !dialogs.open && !Workspace.readOnly
 		Accessible.name: qsTr("New session")
 		onClicked: Commands.run(CommandId.newSession)
 	}
@@ -710,7 +727,8 @@ Window {
 			rightMargin: Theme.windowButtonGap
 		}
 		iconName: Workspace.settings.notifyEnabled ? "bell" : "bell-off"
-		enabled: !dialogs.open
+		visible: !Workspace.readOnly
+		enabled: !dialogs.open && !Workspace.readOnly
 		tooltipText: Workspace.settings.notifyEnabled
 			? qsTr("Notifications on (click to mute)")
 			: qsTr("Notifications muted (click to enable)")
@@ -731,7 +749,8 @@ Window {
 		}
 		iconName: "float"
 		iconColor: Workspace.floatingMode ? Theme.accentText : Theme.textMuted
-		enabled: !dialogs.open
+		visible: !Workspace.readOnly
+		enabled: !dialogs.open && !Workspace.readOnly
 		tooltipText: qsTr("Floating ball (Ctrl+Shift+F)")
 		Accessible.name: qsTr("Floating ball")
 		onClicked: Commands.run(CommandId.floating)
@@ -739,6 +758,7 @@ Window {
 
 	IconButton {
 		id: splitButton
+		objectName: "splitViewButton"
 		anchors {
 			top: parent.top
 			right: floatButton.left
@@ -747,16 +767,73 @@ Window {
 		}
 		iconName: "split"
 		iconColor: Workspace.splitView ? Theme.accentText : Theme.textMuted
-		enabled: !dialogs.open
+		visible: !Workspace.readOnly
+		enabled: !dialogs.open && !Workspace.readOnly
 		Accessible.name: qsTr("Split view")
 		onClicked: Commands.run(CommandId.watch)
+	}
+
+	Rectangle {
+		id: observerBadge
+		objectName: "observerBadge"
+		anchors {
+			top: parent.top
+			left: parent.left
+			topMargin: window.topButtonY
+			leftMargin: window.isMac ? window.macTrafficLightInset : Theme.windowButtonMargin
+		}
+		visible: Workspace.readOnly
+		height: Theme.buttonHeight
+		width: observerRow.implicitWidth + 20
+		radius: height / 2
+		color: Theme.surface
+		border.color: Theme.border
+		border.width: 1
+
+		Row {
+			id: observerRow
+			anchors.centerIn: parent
+			spacing: 6
+
+			Icon {
+				anchors.verticalCenter: parent.verticalCenter
+				name: "eye"
+				size: 16
+				color: Theme.info
+			}
+			Text {
+				textFormat: Text.PlainText
+				anchors.verticalCenter: parent.verticalCenter
+				text: qsTr("Observer")
+				color: Theme.text
+				font.pixelSize: Theme.smallFontSize
+			}
+		}
+	}
+
+	IconButton {
+		id: switchBackendButton
+		objectName: "switchBackendButton"
+		anchors {
+			top: parent.top
+			right: themeToggleSlot.left
+			topMargin: window.topButtonY
+			rightMargin: Theme.windowButtonGap
+		}
+		iconName: "external-link"
+		iconSize: 20
+		visible: Workspace.readOnly
+		enabled: !dialogs.open && Workspace.readOnly
+		tooltipText: qsTr("Switch backend")
+		Accessible.name: qsTr("Switch backend")
+		onClicked: Commands.run(CommandId.backend)
 	}
 
 	IconButton {
 		id: leaveZoomButton
 		anchors {
 			top: parent.top
-			right: splitButton.left
+			right: Workspace.readOnly ? switchBackendButton.left : splitButton.left
 			topMargin: window.topButtonY
 			rightMargin: Theme.windowButtonGap
 		}
@@ -813,6 +890,8 @@ Window {
 
 	FloatingBallWindow {
 		id: floatingBall
+		enabled: !Workspace.readOnly
+		visible: !Workspace.readOnly
 		onQuitConfirmed: window.allowDirtyWindowClose = true
 	}
 }

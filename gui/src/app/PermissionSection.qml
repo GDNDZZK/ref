@@ -10,6 +10,7 @@ Item {
 	required property bool open
 	required property int othersWaiting
 	required property var preview
+	property bool readOnly: false
 
 	signal answered(bool allow, bool always)
 
@@ -141,9 +142,11 @@ Item {
 
 		Item {
 			width: parent.width
-			height: allow.height
+			visible: !section.readOnly || section.othersWaiting > 0
+			height: !section.readOnly ? allow.height : (section.othersWaiting > 0 ? othersText.implicitHeight : 0)
 
 			Row {
+				visible: !section.readOnly
 				spacing: section.rowSpacing
 
 				PermissionButton {
@@ -174,6 +177,7 @@ Item {
 			}
 
 			Text {
+				id: othersText
 				textFormat: Text.PlainText
 				anchors { right: parent.right; verticalCenter: parent.verticalCenter }
 				visible: section.othersWaiting > 0
