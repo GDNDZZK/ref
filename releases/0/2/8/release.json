@@ -1,0 +1,154 @@
+{
+  "tag": "v0.2.8",
+  "name": "v0.2.8",
+  "published_at": "2026-12-17T07:55:47Z",
+  "prerelease": false,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.2.8",
+  "body": "# ref 0.2.8\n\nA rendering, interactivity, networking, and polish release bringing block-level incremental streaming Markdown (`md4c 0.5.2` in GUI and segment-level commits in WebUI), progressive streaming LaTeX Math & Mermaid rendering, syntax-highlighted mouse-selectable code across tool views (`KF6::SyntaxHighlighting` in GUI and line-level Shiki in WebUI), direct control/scrollbar interaction inside unfocused split views and floating windows without popping open the composer, Linux GNOME/KDE desktop system proxy detection, bundled update catalogs with live catalog-to-status synchronization, Markdown-only `write`/`edit` permissions for the built-in `plan` agent, WebUI icon/button animation alignment with GUI, diff-only `write`/`edit` tool views across all three clients, and quieter `/cd` handling before a session's first message.\n\n## Incremental Streaming Markdown, Progressive Math & Mermaid (`ref-gui`, `ref-web`)\n\n- **Block-level incremental streaming Markdown rendering.**\n  - **GUI:** Vendored upstream `md4c 0.5.2` (with HTML entity lookup) and replaced Qt's full-document `setMarkdown()` pipeline with an incremental block-boundary `MarkdownDocument` importer. Committed paragraphs remain untouched while streaming tails append—preserving text selection, rendering committed inline LaTeX math live during streaming, keeping heading/bold/table-header font sizes and weights on inline code spans, rendering images safely as plain links, and keeping undo memory bounded (`setUndoRedoEnabled(false)`). Removed legacy `CjkEmphasisCleaner`, `InlineMathDecorator`, and pre-sanitized Markdown/table caches.\n  - **WebUI:** Added shared safe-boundary detection (`streamCommit.ts`) and segment-level incremental Markdown rendering (`useIncrementalMarkdown.ts`) across `MarkdownBlock`, `ReasoningBlock`, and `CompactionStreamBlock`, keeping committed paragraph DOM nodes stable while streaming and merging link-reference definitions cleanly on stream completion.\n  - **Post-stream tail stability:** Kept `MarkdownDocument` and `useIncrementalMarkdown` commit boundaries strictly on safe block edges after `streaming` ends (while preserving single-pass rendering when link reference definitions are present), preventing late trailing characters flushed by `StreamPacer` from splitting into one-character-per-line paragraphs.\n- **Progressive streaming Math & Mermaid rendering.**\n  - **GUI:** Added throttled streaming trial renders (`180 ms` for Math, `250 ms` for Mermaid) with main-thread per-block coalescing in `MathService` and `MermaidService`. Incomplete/invalid mid-stream frames are skipped or silently ignored (never cached or shown as errors), holding the last valid image until a newer valid frame arrives or the stream ends. Matched Mermaid card background to code cards.\n  - **WebUI:** Added non-caching trial renders (`{ cache: false }`), brace-balance and complete-line prefix skipping, and adaptive throttling (`clamp(4 * elapsed, minMs, 2000)`) in `MathBlock` and `MermaidBlock`, preserving the last valid SVG during streaming with live Source/Preview toggling.\n\n## Syntax Highlighting & Selectable Tool Views (`ref-gui`, `ref-web`, `ref`)\n\n- **GUI (`KF6::SyntaxHighlighting` & `LineViewDocument`):** Linked `KF6::SyntaxHighlighting` at the top level and added synchronous `code_highlighter` with dual-state diff isolation and a `200,000`-character plain-text fallback cap. Replaced per-row code `Text` items with a single pixel-aligned, mouse-selectable `TextEdit` (`LineViewDocument`) featuring exact content width, 4-space tab stop alignment, Linux `FontMetrics` binding, and CRLF/Unicode line separator sanitization. Upgraded `CommandBox` to Bash-highlighted selectable text (reused by `PermissionSection`), added on-demand JSON highlighting in `OutputText`, and enabled highlighting across `read`, `grep` (dimmed context lines), `diff`, and JSON tool inputs.\n- **WebUI (line-level Shiki highlighting):** Added `rowTokens.ts` with dual-channel diff isolation, Windows backslash path resolution, default foreground stripping (preserving added/removed/muted semantics), shared global `span.token` styling, and CSP-safe highlighting across `SourceLines`, `DiffView`, `CommandBox`, and `ToolText` JSON inputs.\n- **Diff-only `write` & `edit` tool output across all three clients.** TUI, GUI, and WebUI now show only the diff for `write` and `edit` tool calls when a diff is available, omitting redundant raw content fields.\n\n## Split View, Floating Window & UI/Animation Polish (`ref-gui`, `ref-web`, `ref`)\n\n- **Interact with controls & scrollbars without expanding the composer.**\n  - **GUI:** Extracted shared interactive hit-testing (`SessionPane.hasInteractiveHitAt`) and replaced pane overlay `TapHandler`s with passive `PointHandler`s in `Tile` and `FloatingBallWindow`, letting buttons, tool/reasoning folds, scrollbars (`chatScrollBar`), links, and text selection work natively inside unfocused split tiles and inactive/dismissed floating panels without popping open the composer. Leaving an expanded floating panel keeps the composer dismissed on return (except while an attachment file picker is open) until explicitly summoned.\n  - **WebUI:** Removed eager `pointerdown` focus in `SplitTile` and added interactive target, custom/native scrollbar, pointer-drag, and in-tile selection detection so interacting with controls inside a tile never toggles composer focus.\n- **WebUI icon & button animation alignment with GUI (`ref-web`).** Aligned `AnimatedIcon`, `CircleButton`, `SendButton`, `ThemeToggle`, and `ImageLightbox` hover/press/state animations (bell/bell-off SVG morph, pin hysteresis, folder flap, arrow-down landing bar, retry spin) and `prefers-reduced-motion` behavior with GUI.\n- **Display & scaling fixes (`ref-gui`, `ref`).** Ignored inherited external `QT_SCALE_FACTOR` when spawning or relaunching GUI; fixed TUI Thought header hover arrow rendering; removed the redundant `Loading release notes…` toast when opening release notes in TUI.\n\n## Linux Desktop Proxy, Self-Updater Sync, `plan` Agent & Session Polish (`ref-sys`, `ref-config`, `ref-server`, `ref`, `ref-gui`, `ref-web`)\n\n- **Linux GNOME & KDE desktop system proxy detection.** Reads GNOME (`gsettings`) and KDE (`kioslaverc`) manual HTTP/HTTPS/SOCKS proxy settings and bypass lists on Linux when proxy environment variables are unset, and wires Linux desktop proxy resolution into LLM clients, `webfetch`, remote MCP transports, and the GitHub self-updater.\n- **Bundled update catalog & live catalog-to-status sync.**\n  - Bundled the summary release catalog into `CheckUpdate` responses to eliminate redundant catalog fetches across TUI, GUI, and WebUI.\n  - Reconciled `UpdateManager` in-memory status and broadcast `UpdateStatus` whenever `ListReleases` (`summary_only: true`) fetches an `index.json` with a strictly newer release on the server's default update channel—fixing the desync where the Update dialog banner showed \"Already up to date\" while the release list below already displayed a newer release. Keeps zero extra release fetches when already current, never downgrades an explicitly checked newer prerelease, skips busy update phases, and tolerates transient metadata fetch failures.\n- **Markdown-only `write`/`edit` permissions for built-in `plan` agent.** Allowed the built-in `plan` agent to create and edit `*.md` / `*.MD` files (such as design and plan documents) while keeping `delete` denied, `bash` gated behind `ask`, and blocking high-risk agent/config/instruction/skill Markdown paths (`.ref/*`, `.opencode/*`, `.claude/*`, `.agents/*`, `.config/ref/*`, `.config/opencode/*`, `AGENTS.md`, `CLAUDE.md`, `SKILL.md`, including Windows `\\\\` variants).\n- **Quieter `/cd` before first message & agent variant alignment.**\n  - Changing the working directory (`SetCwd` / `/cd`) on a session without prior conversation context now updates `cwd` and reloads directory config silently without appending a `[Reminder] The user changed the working directory...` message or persisting a fresh empty session to history.\n  - Merged configured `agent.variant` into `AgentInfo.model` returned by `GetConfig` and cleared `draft.variant` when switching agents in a TUI draft so each agent's default variant applies cleanly.\n\n---\n\n# ref 0.2.8（简体中文）\n\n0.2.8 聚焦流式富文本渲染、工具代码高亮、多视图交互打磨、Linux 桌面代理与自更新同步：GUI 引入上游 `md4c 0.5.2` 与段落级增量导入器、WebUI 同步实现安全块边界增量 Markdown 渲染并根治流尾逐字换行；双端上线流式渐进式 LaTeX 数学公式与 Mermaid 图表试渲染；工具视图全面接入语法高亮与鼠标选字复制（GUI `KF6::SyntaxHighlighting`、WebUI 行级 Shiki）并在三端统一 `write`/`edit` 仅展示 diff；分屏与悬浮小窗支持直接点击控件与滚动条而不误展开输入框；支持自动读取 Linux GNOME/KDE 系统代理；优化更新检查目录合包与顶部状态实时同步；内置 `plan` 智能体开放仅限 `.md` 写/改权限；对齐 WebUI 与 GUI 图标按钮动画，并取消空会话首条消息前 `/cd` 的多余提醒。\n\n## 增量流式 Markdown 与渐进式 Math / Mermaid 渲染（`ref-gui`、`ref-web`）\n\n- **段落级增量流式 Markdown 渲染。**\n  - **GUI：** 内置上游 `md4c 0.5.2`（含 HTML 实体解码），以块号边界增量导入器 `MarkdownDocument` 取代 Qt 全量 `setMarkdown()` 管线。流式输出时已定稿段落保持不动：选字不丢失、已定稿行内 LaTeX 公式在流式期间即时出图、行内代码完整继承标题/粗体/表头字号字重、图片安全转为普通链接且关闭 undo 栈防内存增长；彻底移除旧 `CjkEmphasisCleaner`、`InlineMathDecorator` 及预消毒缓存层。\n  - **WebUI：** 新增与 GUI 对齐的安全切分（`streamCommit.ts`）与段落级增量渲染（`useIncrementalMarkdown.ts`），接入 `MarkdownBlock`、`ReasoningBlock` 与 `CompactionStreamBlock`，流式期间保持已定稿段落 DOM 节点稳定，流式结束时按需合并文末引用链接定义。\n  - **流尾段落稳定修复：** `MarkdownDocument` 与 `useIncrementalMarkdown` 在流式结束后仍严格沿安全块边界推进提交偏移（含引用链接定义的非流式文档继续单次整篇渲染），修复 `StreamPacer` 在流结束瞬间吐出的尾字被拆成“一字一行”独立段落的问题。\n- **流式渐进式 Math 与 Mermaid 渲染。**\n  - **GUI：** 在 `MathService` 与 `MermaidService` 中实现主线程按块槽位合并与节流试渲染（Math `180 ms`、Mermaid `250 ms`）；半截或非法中间帧自动跳过或静默忽略（不写缓存、不弹错误横幅），始终保留上一帧有效图像直至新有效帧到达或流式结束；统一 Mermaid 卡片与代码卡片背景色。\n  - **WebUI：** 为 `renderMathBlock` / `renderMermaidSvg` 新增 `{ cache: false }` 试渲染开关、花括号平衡与完整行前缀判定，在 `MathBlock` 与 `MermaidBlock` 中采用自适应节流（`clamp(4 * elapsed, minMs, 2000)`）保留上一帧有效 SVG，并支持流式期间切换源码/预览。\n\n## 工具视图语法高亮与选字复制（`ref-gui`、`ref-web`、`ref`）\n\n- **GUI（`KF6::SyntaxHighlighting` 与 `LineViewDocument`）：** 顶层链接 `KF6::SyntaxHighlighting`，新增同步双状态机高亮引擎 `code_highlighter`（20 万字符纯文本退化上限）与单个像素对齐、支持鼠标选字复制的 `LineViewDocument`（修复内容宽度贴合、4 空格制表符对齐、Linux `FontMetrics` 依赖绑定并规整 CRLF/Unicode 行分隔符）；`CommandBox` 支持 Bash 高亮与选字并由 `PermissionSection` 复用；`OutputText` 按需高亮 JSON 输入；全量接入 `read`、`grep`（上下文行保持弱化色）、`diff` 与工具 JSON 输入。\n- **WebUI（行级 Shiki 高亮）：** 新增 `rowTokens.ts`（双通道 diff 隔离、Windows 反斜杠路径兼容、剥离默认前景色保留增删/弱化语义色）与全局 `span.token` 样式，安全接入 `SourceLines`、`DiffView`、`CommandBox` 与 `ToolText` JSON 输入。\n- **全三端 `write`/`edit` 仅展示 diff。** TUI、GUI 与 WebUI 在 `write` / `edit` 工具存在 diff 时仅展示 diff，不再重复展示原始字段内容。\n\n## 分屏、悬浮小窗与界面动画打磨（`ref-gui`、`ref-web`、`ref`）\n\n- **分屏与悬浮小窗直接交互控件且不误展开输入框。**\n  - **GUI：** 在 `SessionPane` 抽取共享交互命中检测（`hasInteractiveHitAt`），将 `Tile` 与 `FloatingBallWindow` 的覆盖层 `TapHandler` 替换为被动 `PointHandler`，使未聚焦分屏与失焦/收起态悬浮小窗内的按钮、工具/思考块折叠、滚动条（`chatScrollBar`）、链接与拖选文字均可直接原生交互；悬浮小窗失焦后自动保持输入框收起（打开文件选择器时例外），返回点击控件不再误弹输入框。\n  - **WebUI：** 移除 `SplitTile` 按下即抢先聚焦的逻辑，完整识别交互控件、自定义/原生滚动条、按下拖出及当前分屏选字状态，交互期间不触发输入框展开或收起。\n- **WebUI 图标与按钮动画对齐 GUI（`ref-web`）。** 将 `AnimatedIcon`、`CircleButton`、`SendButton`、`ThemeToggle` 与 `ImageLightbox` 的悬停/按压/状态过渡动画（铃铛变形、置顶迟滞、文件夹翻页、回底箭头落条、重试旋转）及减弱动态效果支持与 GUI 逐项对齐。\n- **显示与细节修复（`ref-gui`、`ref`）。** 启动与重启 GUI 时忽略外部残留的 `QT_SCALE_FACTOR` 环境变量；修复 TUI 思考块（Thought）悬停展开箭头显示问题；移除 TUI 查看版本说明时多余的 `Loading release notes…` Toast 提示。\n\n## Linux 桌面代理、更新状态同步、`plan` 智能体与会话体验（`ref-sys`、`ref-config`、`ref-server`、`ref`、`ref-gui`、`ref-web`）\n\n- **Linux GNOME / KDE 桌面系统代理自动读取。** 未配置代理环境变量时，自动读取 Linux GNOME（`gsettings`）与 KDE（`kioslaverc`）的手动 HTTP/HTTPS/SOCKS 代理及忽略主机列表，并统一接入模型请求、`webfetch`、远程 MCP 传输与 GitHub 自更新器。\n- **更新检查附带版本目录与顶部状态实时同步。**\n  - 在 `CheckUpdate` 响应中直接附带版本摘要目录，减少 TUI、GUI 与 WebUI 打开更新/版本列表时的重复请求。\n  - 当 `ListReleases`（`summary_only: true`）拉取到更新的 `index.json`、且服务端默认更新通道存在严格新于当前安装版本及已记录 `latest_release` 的新版本时，`UpdateManager` 自动同步内存状态并广播 `UpdateStatus` 至三端前端，根治更新弹窗顶部显示“已是最新版本”而下方列表已出现更新版本的不同步问题；已是最新时保持零额外请求、不降级显式检查到的预发布版本、更新忙碌阶段跳过且容忍瞬时网络错误。\n- **内置 `plan` 智能体开放仅限 `.md` 写/改权限。** 允许内置 `plan` 智能体创建/编辑 `*.md` / `*.MD` 文件（如方案与规划文档），同时保持禁止 `delete`、`bash` 需询问，并屏蔽高风险配置/智能体/指令/技能路径（`.ref/*`、`.opencode/*`、`.claude/*`、`.agents/*`、`.config/ref/*`、`.config/opencode/*`、`AGENTS.md`、`CLAUDE.md`、`SKILL.md`，含 Windows `\\\\` 变体）。\n- **空会话首条消息前 `/cd` 不发提醒与智能体 variant 对齐。**\n  - 会话尚无历史对话上下文时执行 `SetCwd` / `/cd` 会静默更新工作目录并重载目录配置，不再插入 `[Reminder] The user changed the working directory...` 提醒，也不会将全新空会话写入历史记录。\n  - `GetConfig` 返回的 `AgentInfo.model` 合并智能体配置的 `variant`，并在 TUI 草稿切换智能体时清空 `draft.variant`，确保新智能体的默认变体正常生效。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.2.8-aarch64-apple-darwin.tar.gz",
+      "size": 73336780,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8/ref-all-v0.2.8-aarch64-apple-darwin.tar.gz",
+      "sha256": "0a1a650f3cafb28653c9d75856deba6af3aa3b42e2e64f8f1b9597837a3419d1"
+    },
+    {
+      "name": "ref-all-v0.2.8-aarch64-pc-windows-msvc.zip",
+      "size": 64313306,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8/ref-all-v0.2.8-aarch64-pc-windows-msvc.zip",
+      "sha256": "688400acf3fcdb6d50f47d44947b36c85331cbdec8184263a10bee3320e76aad"
+    },
+    {
+      "name": "ref-all-v0.2.8-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 78584172,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8/ref-all-v0.2.8-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "12a2cc7236426b4cdf74749b90f87e8e4d9c466aa1ad2a2e600c6c4e3f313eb8"
+    },
+    {
+      "name": "ref-all-v0.2.8-x86_64-apple-darwin.tar.gz",
+      "size": 75222012,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8/ref-all-v0.2.8-x86_64-apple-darwin.tar.gz",
+      "sha256": "66770c1d4b72a52ae549514b89d970ca77616393d5054bfcecb54315d214a122"
+    },
+    {
+      "name": "ref-all-v0.2.8-x86_64-pc-windows-msvc.zip",
+      "size": 62390779,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8/ref-all-v0.2.8-x86_64-pc-windows-msvc.zip",
+      "sha256": "927e894154830da8204773f69bf02b831de876df387f9c3ad19af5b4c1c41391"
+    },
+    {
+      "name": "ref-all-v0.2.8-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 79757345,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8/ref-all-v0.2.8-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "2225c194645c14d68e374cab8085f9f976c9ad63592b5964befb9a3613231ca4"
+    },
+    {
+      "name": "ref-gui-v0.2.8-aarch64-apple-darwin.tar.gz",
+      "size": 61844734,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8/ref-gui-v0.2.8-aarch64-apple-darwin.tar.gz",
+      "sha256": "51abca9d8f1619ca7157dba2d038c340f5d4efd7e17ebfde1cb08120eeede6dc"
+    },
+    {
+      "name": "ref-gui-v0.2.8-aarch64-pc-windows-msvc.zip",
+      "size": 53226463,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8/ref-gui-v0.2.8-aarch64-pc-windows-msvc.zip",
+      "sha256": "c38f04f4c65b9574a0aa6775fc8ae10ca82164275679d71a83b2c43d07c756db"
+    },
+    {
+      "name": "ref-gui-v0.2.8-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 66592376,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8/ref-gui-v0.2.8-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "634f73d969442458c89eb53611ec895349b145d430c8683ece1ee0c62813e39b"
+    },
+    {
+      "name": "ref-gui-v0.2.8-x86_64-apple-darwin.tar.gz",
+      "size": 63150158,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8/ref-gui-v0.2.8-x86_64-apple-darwin.tar.gz",
+      "sha256": "1dabb4b044cb709c3d0ef36d3c5e219df0180ac49f9787733bba3e3e3cb9bd01"
+    },
+    {
+      "name": "ref-gui-v0.2.8-x86_64-pc-windows-msvc.zip",
+      "size": 51021410,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8/ref-gui-v0.2.8-x86_64-pc-windows-msvc.zip",
+      "sha256": "46beb52da03401e29b85a0d6985c0b96e1577140c8c70702c7bf0243d254916b"
+    },
+    {
+      "name": "ref-gui-v0.2.8-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 67266713,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8/ref-gui-v0.2.8-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "9af21604b7421ecfba04888f57e589d2e824357238e220dd5b46feab7fc8ffcf"
+    },
+    {
+      "name": "ref-tui-v0.2.8-aarch64-apple-darwin.tar.gz",
+      "size": 15004240,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8/ref-tui-v0.2.8-aarch64-apple-darwin.tar.gz",
+      "sha256": "1a71973c9f6474b34075239314d6c9eb566ad0f0b329178619944a9f77839c60"
+    },
+    {
+      "name": "ref-tui-v0.2.8-aarch64-pc-windows-msvc.zip",
+      "size": 14678470,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8/ref-tui-v0.2.8-aarch64-pc-windows-msvc.zip",
+      "sha256": "40451cb415a5f07446601b81b8ba411cc2ebd31a473ed77a21e8889dff480009"
+    },
+    {
+      "name": "ref-tui-v0.2.8-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 15764591,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8/ref-tui-v0.2.8-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "83981d0cab0a74f77ca0f5f0210c010dad82ae6a4af44993cbd562ffe52c12ec"
+    },
+    {
+      "name": "ref-tui-v0.2.8-x86_64-apple-darwin.tar.gz",
+      "size": 16085932,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8/ref-tui-v0.2.8-x86_64-apple-darwin.tar.gz",
+      "sha256": "60bb8d0dab11ecef761ab943131bebd4cdaae3326b6a499853272214d4e60f5f"
+    },
+    {
+      "name": "ref-tui-v0.2.8-x86_64-pc-windows-msvc.zip",
+      "size": 15591997,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8/ref-tui-v0.2.8-x86_64-pc-windows-msvc.zip",
+      "sha256": "921b28b0ac3403c13cbc0344b27f59558c356ea4cf43ba208c096be56b624efb"
+    },
+    {
+      "name": "ref-tui-v0.2.8-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 16744995,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8/ref-tui-v0.2.8-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "bb83bd22c40db52716ce34900f6349328a64b9d49ee1b6011eb3d7d74efd2b32"
+    },
+    {
+      "name": "ref-web-v0.2.8-aarch64-apple-darwin.tar.gz",
+      "size": 19432749,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8/ref-web-v0.2.8-aarch64-apple-darwin.tar.gz",
+      "sha256": "5653d4d6411ec6ea61ba26600b3453cc1c400a3df4be170dbb21fe56e6e2adfe"
+    },
+    {
+      "name": "ref-web-v0.2.8-aarch64-pc-windows-msvc.zip",
+      "size": 19034527,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8/ref-web-v0.2.8-aarch64-pc-windows-msvc.zip",
+      "sha256": "fe4e98a7bfa679f542abfe934659469fc4010b3bbfc51b2e47e3292835fdeeeb"
+    },
+    {
+      "name": "ref-web-v0.2.8-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 19744727,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8/ref-web-v0.2.8-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "e0ff27b42bda52d3aa8cebf5a3da3ac96ca9ab6c8c31f4655f35924f405da77f"
+    },
+    {
+      "name": "ref-web-v0.2.8-x86_64-apple-darwin.tar.gz",
+      "size": 20296627,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8/ref-web-v0.2.8-x86_64-apple-darwin.tar.gz",
+      "sha256": "255972a1b17176a3362afc01c0023698772d41007ed9e9a5656b4fae068977b2"
+    },
+    {
+      "name": "ref-web-v0.2.8-x86_64-pc-windows-msvc.zip",
+      "size": 19799186,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8/ref-web-v0.2.8-x86_64-pc-windows-msvc.zip",
+      "sha256": "06df02a85abadb5d05d322595189cbe9999d5b2895a987260ff794bf9ddf6c99"
+    },
+    {
+      "name": "ref-web-v0.2.8-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 20742094,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.2.8/ref-web-v0.2.8-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "21cd0462fffccf6b261e6f3a8d484f68620d68eec53b336b30fe471d0788b9fe"
+    }
+  ]
+}
