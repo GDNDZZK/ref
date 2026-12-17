@@ -48,6 +48,8 @@ pub struct Ctx<'a> {
     /// This is the last compaction message and older messages precede it (the model's context
     /// starts here).
     pub context_start: bool,
+    /// Observer mode: hide write buttons/hints and resolve links against live sessions only.
+    pub readonly: bool,
 }
 
 impl Ctx<'_> {
@@ -407,13 +409,13 @@ fn render_user(m: &Message, cx: &Ctx<'_>, w: usize) -> Vec<Row> {
         }
         rows.extend(user_body_rows(m, &raw, inner, &bubble));
         rows.extend(image_badge_row(m, inner, &bubble));
-        rows.push(user_meta_row(m, inner, &bubble));
+        rows.push(user_meta_row(m, inner, &bubble, cx.readonly));
         return rows;
     }
     let mut rows = vec![bubble.wrap(Row::new(user_header(&m.source, bg))).decor()];
     rows.extend(user_body_rows(m, &raw, inner, &bubble));
     rows.extend(image_badge_row(m, inner, &bubble));
-    rows.push(user_meta_row(m, inner, &bubble));
+    rows.push(user_meta_row(m, inner, &bubble, cx.readonly));
     rows
 }
 
@@ -610,11 +612,11 @@ fn image_badge_row(m: &Message, inner: usize, bubble: &Bubble) -> Option<Row> {
 }
 
 /// Meta row: time + [undo] + copy, right aligned.
-fn user_meta_row(m: &Message, inner: usize, bubble: &Bubble) -> Row {
+fn user_meta_row(m: &Message, inner: usize, bubble: &Bubble, readonly: bool) -> Row {
     let bg = bubble.bg;
     let time = text::fmt_time(m.time);
     let gap = || Span::styled(BUTTON_GAP, Style::new().bg(bg));
-    let human = m.source == MessageSource::Human;
+    let human = m.source == MessageSource::Human && !readonly;
     let mut right = vec![Span::styled(time.clone(), theme::muted().bg(bg)), gap()];
     if human {
         right.push(undo_button());
@@ -1366,6 +1368,19 @@ fn tool_status_spans(
         )),
         ToolState::Delayed => {
             let secs = t.run_at.map(|r| text::ceil_secs(r - cx.now)).unwrap_or(0);
+            if cx.readonly {
+                right.push(Span::styled(
+                    format!("runs in {secs}s"),
+                    theme::fg(theme::WARNING),
+                ));
+                if t.time > 0 && !cx.compact {
+                    right.push(Span::styled(
+                        format!("  {}", text::fmt_clock(t.time)),
+                        theme::fg(theme::DIM),
+                    ));
+                }
+                return (right, Vec::new());
+            }
             if cx.compact {
                 right.push(Span::styled(
                     format!("runs in {secs}s · esc to cancel"),
@@ -2034,18 +2049,25 @@ pub(crate) fn styled_diff_lines(
 }
 
 fn session_exists(cx: &Ctx<'_>, sid: &str) -> bool {
-    !sid.is_empty()
-        && (cx.live.iter().any(|s| s.live && s.id == sid)
-            || cx.history.iter().any(|s| s.id == sid)
-            || cx
-                .resolved_sessions
-                .get(sid)
-                .and_then(|v| v.as_deref())
-                .is_some_and(|found| !found.is_empty() && found == sid)
-            || cx
-                .resolved_sessions
-                .values()
-                .any(|v| v.as_deref() == Some(sid)))
+    if sid.is_empty() {
+        return false;
+    }
+    if cx.live.iter().any(|s| s.live && s.id == sid) {
+        return true;
+    }
+    if cx.readonly {
+        return false;
+    }
+    cx.history.iter().any(|s| s.id == sid)
+        || cx
+            .resolved_sessions
+            .get(sid)
+            .and_then(|v| v.as_deref())
+            .is_some_and(|found| !found.is_empty() && found == sid)
+        || cx
+            .resolved_sessions
+            .values()
+            .any(|v| v.as_deref() == Some(sid))
 }
 
 fn lookup_unique_session_id(cx: &Ctx<'_>, q: &str) -> Option<String> {
@@ -2053,12 +2075,11 @@ fn lookup_unique_session_id(cx: &Ctx<'_>, q: &str) -> Option<String> {
     if q.is_empty() {
         return None;
     }
-    if let Some(s) = cx
-        .live
-        .iter()
-        .filter(|s| s.live)
-        .chain(cx.history.iter())
-        .find(|s| s.id == q)
+    if let Some(s) = cx.live.iter().filter(|s| s.live).find(|s| s.id == q) {
+        return Some(s.id.clone());
+    }
+    if !cx.readonly
+        && let Some(s) = cx.history.iter().find(|s| s.id == q)
     {
         return Some(s.id.clone());
     }
@@ -2074,6 +2095,9 @@ fn lookup_unique_session_id(cx: &Ctx<'_>, q: &str) -> Option<String> {
     }
     if let Some(id) = live_match {
         return Some(id.to_string());
+    }
+    if cx.readonly {
+        return None;
     }
     let mut hist_match: Option<&str> = None;
     for s in cx.history {
@@ -2096,10 +2120,11 @@ fn lookup_unique_session_id(cx: &Ctx<'_>, q: &str) -> Option<String> {
 }
 
 fn session_name_by_id(cx: &Ctx<'_>, sid: &str) -> Option<String> {
+    let history: &[SessionInfo] = if cx.readonly { &[] } else { cx.history };
     cx.live
         .iter()
         .filter(|s| s.live)
-        .chain(cx.history.iter())
+        .chain(history.iter())
         .find(|s| s.id == sid)
         .map(|s| s.name.clone())
         .filter(|n| !n.trim().is_empty())

@@ -147,7 +147,7 @@ fn draw_overlays(
         }
         let name = app.modal_origin_name(&sid);
         if let Some(p) = app.perm.as_mut() {
-            p.draw(buf, area, &req, name.as_deref(), more);
+            p.draw(buf, area, &req, name.as_deref(), more, app.readonly);
         }
         return None;
     }
@@ -162,7 +162,7 @@ fn draw_overlays(
         }
         let name = app.modal_origin_name(&sid);
         return app.question.as_mut().and_then(|q| {
-            q.draw(buf, area, name.as_deref());
+            q.draw(buf, area, name.as_deref(), app.readonly);
             q.cursor_at
         });
     }
@@ -267,7 +267,7 @@ fn draw_disconnected_banner(buf: &mut Buffer, area: Rect, app: &mut App, tick: u
     let r = Rect::new(area.x, area.y, area.width, 1);
     fill(buf, r, Style::new().bg(theme::ERROR));
     let msg_w = width(&msg) as u16;
-    let gap = if area.width >= msg_w + btn_w + 2 {
+    let gap = if !app.readonly && area.width >= msg_w + btn_w + 2 {
         2
     } else {
         0
@@ -312,6 +312,7 @@ fn env<'a>(app: &'a App, now: i64, tick: u64) -> Env<'a> {
         thinking: app.thinking,
         tick,
         now,
+        readonly: app.readonly,
     }
 }
 
@@ -374,7 +375,13 @@ fn draw_chat_mode(
         page: None,
         watch_filter_pill: None,
         message_pos: view.and_then(SessionView::visible_message_pos),
-        update_hint: app.update_footer_hint(),
+        update_hint: if app.readonly {
+            None
+        } else {
+            app.update_footer_hint()
+        },
+        readonly: app.readonly,
+        zoomed: false,
     };
     let rects = footer::draw_status(buf, lay.status, &sc);
     app.status_jump_rect = rects.jump_rect;
@@ -978,6 +985,11 @@ fn draw_watch_mode(
         1,
     );
     let body = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
+    if app.readonly
+        && let Some(zoom_sid) = app.watch.zoom.clone()
+    {
+        return draw_observer_zoom(buf, body, status, app, &zoom_sid, now, tick);
+    }
     let ids = app.tile_ids();
     let per = split::per_page(body.width, body.height).max(1);
     let pages = ids.len().div_ceil(per).max(1);
@@ -1007,22 +1019,43 @@ fn draw_watch_mode(
     let mut ac_anchor: Option<Rect> = None;
     let mut focused_shell = false;
     if page_ids.is_empty() {
-        let lines = vec![
-            Line::from(Span::styled("No background sessions", theme::muted())),
-            Line::from(Span::styled(
-                "sessions created by agents or detached from a frontend appear here live",
-                theme::fg(theme::DIM),
-            )),
-            Line::default(),
-            Line::from(Span::styled(
-                if app.current.is_some() {
-                    "ctrl+x w back to chat"
-                } else {
-                    "ctrl+x n new session · ctrl+x l sessions"
-                },
-                theme::fg(theme::DIM),
-            )),
-        ];
+        let lines = if app.readonly {
+            if !app.connected && !app.ever_connected {
+                connect_text(app, body.width as usize)
+            } else if app.live.iter().any(|s| s.live) {
+                vec![
+                    Line::from(Span::styled("No matching sessions", theme::muted())),
+                    Line::default(),
+                    Line::from(Span::styled("f filter · q quit", theme::fg(theme::DIM))),
+                ]
+            } else {
+                vec![
+                    Line::from(Span::styled(
+                        "Observer mode — waiting for active sessions…",
+                        theme::muted(),
+                    )),
+                    Line::default(),
+                    Line::from(Span::styled("q quit", theme::fg(theme::DIM))),
+                ]
+            }
+        } else {
+            vec![
+                Line::from(Span::styled("No background sessions", theme::muted())),
+                Line::from(Span::styled(
+                    "sessions created by agents or detached from a frontend appear here live",
+                    theme::fg(theme::DIM),
+                )),
+                Line::default(),
+                Line::from(Span::styled(
+                    if app.current.is_some() {
+                        "ctrl+x w back to chat"
+                    } else {
+                        "ctrl+x n new session · ctrl+x l sessions"
+                    },
+                    theme::fg(theme::DIM),
+                )),
+            ]
+        };
         draw_center(buf, body, &lines);
     }
     let root_ids: Vec<String> = app
@@ -1045,7 +1078,13 @@ fn draw_watch_mode(
                         .unwrap_or_else(|| theme::root_task_color(id));
                     (name.as_str(), color)
                 });
-                let inner = split::draw_frame(buf, r, &tmp, focused, tick, app.agents(), root_arg);
+                let cx = split::FrameCtx {
+                    tick,
+                    agents: app.agents(),
+                    root: root_arg,
+                    readonly: app.readonly,
+                };
+                let inner = split::draw_frame(buf, r, &tmp, focused, &cx);
                 draw_center(
                     buf,
                     inner,
@@ -1062,7 +1101,13 @@ fn draw_watch_mode(
                 .unwrap_or_else(|| theme::root_task_color(id));
             (name.as_str(), color)
         });
-        let inner = split::draw_frame(buf, r, &v, focused, tick, app.agents(), root_arg);
+        let cx = split::FrameCtx {
+            tick,
+            agents: app.agents(),
+            root: root_arg,
+            readonly: app.readonly,
+        };
+        let inner = split::draw_frame(buf, r, &v, focused, &cx);
         if inner.width > 2 && inner.height > 0 {
             let content = Rect::new(inner.x + 1, inner.y, inner.width - 2, inner.height);
             let e = env(app, now, tick);
@@ -1080,7 +1125,7 @@ fn draw_watch_mode(
         } else {
             v.chat.area = Rect::default();
         }
-        if focused && r.height >= 5 {
+        if !app.readonly && focused && r.height >= 5 {
             let shell_mode = app.watch.shell_modes.contains(&sid);
             focused_shell = shell_mode;
             let ir = split::draw_input_sep(buf, r, shell_mode);
@@ -1129,10 +1174,108 @@ fn draw_watch_mode(
         page: Some((app.watch.page, pages)),
         watch_filter_pill: Some(app.watch_filter_pill()),
         message_pos: None,
-        update_hint: app.update_footer_hint(),
+        update_hint: if app.readonly {
+            None
+        } else {
+            app.update_footer_hint()
+        },
+        readonly: app.readonly,
+        zoomed: false,
     };
     let rects = footer::draw_status(buf, status, &sc);
     app.watch.filter_pill_rect = rects.filter_pill_rect;
     app.status_update_rect = rects.update_rect;
     cursor
+}
+
+fn draw_observer_zoom(
+    buf: &mut Buffer,
+    body: Rect,
+    status: Rect,
+    app: &mut App,
+    zoom_sid: &str,
+    now: i64,
+    tick: u64,
+) -> Option<(u16, u16)> {
+    app.watch.pages = 1;
+    app.watch.page = 0;
+    app.watch.tiles = vec![(zoom_sid.to_string(), body)];
+    let root_ids: Vec<String> = app
+        .live
+        .iter()
+        .filter_map(|s| split::root_task(s, &app.live, &[]).map(|(id, _)| id))
+        .collect();
+    let root_colors = theme::assign_root_colors(root_ids.iter().map(String::as_str));
+    if let Some(mut v) = app.views.remove(zoom_sid) {
+        let root = split::root_task(&v.info, &app.live, &[]);
+        let root_arg = root.as_ref().map(|(id, name)| {
+            let color = root_colors
+                .get(id)
+                .copied()
+                .unwrap_or_else(|| theme::root_task_color(id));
+            (name.as_str(), color)
+        });
+        let cx = split::FrameCtx {
+            tick,
+            agents: app.agents(),
+            root: root_arg,
+            readonly: true,
+        };
+        let inner = split::draw_frame(buf, body, &v, true, &cx);
+        if inner.width >= 4 && inner.height > 0 {
+            let e = env(app, now, tick);
+            chat::draw(buf, inner, &mut v, &e);
+        } else {
+            v.chat.area = Rect::default();
+        }
+        app.views.insert(zoom_sid.to_string(), v);
+    } else if let Some(info) = app.live.iter().find(|s| s.id == zoom_sid).cloned() {
+        let tmp = SessionView::new(info, false);
+        let root = split::root_task(&tmp.info, &app.live, &[]);
+        let root_arg = root.as_ref().map(|(id, name)| {
+            let color = root_colors
+                .get(id)
+                .copied()
+                .unwrap_or_else(|| theme::root_task_color(id));
+            (name.as_str(), color)
+        });
+        let cx = split::FrameCtx {
+            tick,
+            agents: app.agents(),
+            root: root_arg,
+            readonly: true,
+        };
+        let inner = split::draw_frame(buf, body, &tmp, true, &cx);
+        draw_center(
+            buf,
+            inner,
+            &[Line::from(Span::styled("loading…", theme::muted()))],
+        );
+    }
+    let view = app.views.get(zoom_sid);
+    let hint = app.hint.as_ref().map(|h| (h.0.clone(), h.1));
+    let sc = StatusCtx {
+        view,
+        cwd: view
+            .map(|v| v.info.cwd.as_str())
+            .filter(|c| !c.is_empty())
+            .unwrap_or(&app.cwd),
+        tick,
+        hint,
+        leader: app.leader.is_some(),
+        shell_mode: false,
+        connected: app.connected || (!app.ever_connected && app.refused.is_none()),
+        refused: app.refused.is_some(),
+        watch_mode: true,
+        watch_count: 1,
+        watch_focused: true,
+        page: None,
+        watch_filter_pill: None,
+        message_pos: view.and_then(SessionView::visible_message_pos),
+        update_hint: None,
+        readonly: true,
+        zoomed: true,
+    };
+    footer::draw_status(buf, status, &sc);
+    None
 }

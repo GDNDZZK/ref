@@ -24,6 +24,7 @@ pub struct Env<'a> {
     pub thinking: bool,
     pub tick: u64,
     pub now: i64,
+    pub readonly: bool,
 }
 
 /// FNV-1a parameters of `hash_key`.
@@ -510,6 +511,7 @@ fn cache_key(
         slot.stale as u64,
         slot.context_start as u64,
         sessions_sig,
+        env.readonly as u64,
         FULL_KEY_SALT,
     ])
 }
@@ -571,6 +573,7 @@ fn layout(view: &mut SessionView, env: &Env<'_>, w: usize, compact: bool) {
                 session_agent: &info.agent,
                 stale: slot.stale,
                 context_start: slot.context_start && !compact,
+                readonly: env.readonly,
             };
             // Blank separator above each message (tiles: not above the first one unless preceded by head).
             let mut rows = if compact && i == 0 && chat.head.is_empty() {
@@ -828,7 +831,11 @@ fn tail_rows(view: &SessionView, env: &Env<'_>, w: usize) -> Vec<Row> {
         );
         let inner = w.saturating_sub(4).max(1);
         let left = vec![Span::styled(status_text, theme::fg(theme::WARNING))];
-        let right = vec![Span::styled(RETRY_NOW_LABEL, theme::fg(theme::WARNING))];
+        let right = if env.readonly {
+            Vec::new()
+        } else {
+            vec![Span::styled(RETRY_NOW_LABEL, theme::fg(theme::WARNING))]
+        };
         let (line, rx) = message::compose(left, right, inner);
         let x0 = rx as u16;
         let rw = width(RETRY_NOW_LABEL) as u16;
@@ -837,7 +844,7 @@ fn tail_rows(view: &SessionView, env: &Env<'_>, w: usize) -> Vec<Row> {
             Span::styled("┃ ", theme::fg(theme::WARNING)),
         ];
         let mut header_row = Row::new(line).decor();
-        if rx + rw as usize <= inner {
+        if !env.readonly && rx + rw as usize <= inner {
             header_row = header_row.zone(x0, x0 + rw, Hit::RetryNow);
         }
         rows.push(header_row.indent(lead));
@@ -869,7 +876,7 @@ fn tail_rows(view: &SessionView, env: &Env<'_>, w: usize) -> Vec<Row> {
     }
     if !view.queued.is_empty() {
         rows.push(Row::blank());
-        rows.extend(queued_rows(view, w));
+        rows.extend(queued_rows(view, w, env.readonly));
     }
     rows.push(Row::blank().decor());
     rows
@@ -965,7 +972,7 @@ fn compaction_stream_rows(
 }
 
 /// One row per queued prompt, with a `✕ remove` button on the ones this user sent.
-fn queued_rows(view: &SessionView, w: usize) -> Vec<Row> {
+fn queued_rows(view: &SessionView, w: usize, readonly: bool) -> Vec<Row> {
     let mut rows = Vec::new();
     for q in &view.queued {
         let mut left = vec![Span::styled(
@@ -980,7 +987,7 @@ fn queued_rows(view: &SessionView, w: usize) -> Vec<Row> {
         }
         left.push(Span::styled(text::one_line(&q.text), theme::fg(theme::DIM)));
         // Messages from other sessions are shown only.
-        let label = if q.from.is_some() {
+        let label = if readonly || q.from.is_some() {
             ""
         } else if q.removing {
             "removing…"
@@ -994,7 +1001,7 @@ fn queued_rows(view: &SessionView, w: usize) -> Vec<Row> {
         };
         let (line, rx) = message::compose(left, right, w);
         let mut row = Row::new(line).decor();
-        if !q.removing && q.from.is_none() {
+        if !readonly && !q.removing && q.from.is_none() {
             let x0 = rx as u16;
             row = row.zone(x0, x0 + width(label) as u16, Hit::Unqueue { key: q.key });
         }
@@ -1003,7 +1010,7 @@ fn queued_rows(view: &SessionView, w: usize) -> Vec<Row> {
     rows
 }
 
-fn draw_welcome(buf: &mut Buffer, area: Rect, view: &SessionView, loaded: bool) {
+fn draw_welcome(buf: &mut Buffer, area: Rect, view: &SessionView, loaded: bool, readonly: bool) {
     if area.height < WELCOME_MIN_H || area.width < WELCOME_MIN_W {
         return;
     }
@@ -1017,6 +1024,20 @@ fn draw_welcome(buf: &mut Buffer, area: Rect, view: &SessionView, loaded: bool) 
     lines.push(Line::default());
     if !loaded {
         lines.push(Line::from(Span::styled("connecting…", theme::muted())));
+    } else if readonly {
+        lines.push(Line::from(vec![
+            Span::styled("session ", theme::muted()),
+            Span::styled(crate::util::session_label(&view.info), theme::text()),
+            Span::styled(
+                format!("  ·  {}", text::tilde(&view.info.cwd)),
+                theme::muted(),
+            ),
+        ]));
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            "Observer mode · waiting for messages…",
+            theme::muted(),
+        )));
     } else {
         lines.push(Line::from(vec![
             Span::styled("session ", theme::muted()),
@@ -1107,7 +1128,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &mut SessionView, env: &Env<'_>)
     }
 
     if view.is_empty() && !view.is_busy() {
-        draw_welcome(buf, area, view, loaded);
+        draw_welcome(buf, area, view, loaded, env.readonly);
         return;
     }
     let chat = &view.chat;
@@ -1384,7 +1405,7 @@ pub fn draw_tile(buf: &mut Buffer, area: Rect, bar_x: u16, view: &mut SessionVie
     ));
     if !view.queued.is_empty() {
         tail.push(Row::blank());
-        tail.extend(queued_rows(view, cw));
+        tail.extend(queued_rows(view, cw, env.readonly));
     }
     view.chat.tail = tail;
     let reflow = view.chat.last_w != cw || !view.chat.compact;
@@ -1583,6 +1604,7 @@ mod scroll_tests {
             thinking: false,
             tick: 0,
             now: 0,
+            readonly: false,
         }
     }
 

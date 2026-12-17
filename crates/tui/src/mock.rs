@@ -3006,7 +3006,7 @@ pub async fn run(
     };
     m.seed(&cwd);
     tokio::time::sleep(STARTUP_DELAY).await;
-    if tx.send(NetEvent::Connected).is_err() {
+    if tx.send(NetEvent::Connected { readonly: false }).is_err() {
         return;
     }
     while let Some(f) = rx.recv().await {

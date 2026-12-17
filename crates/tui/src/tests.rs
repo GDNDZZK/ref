@@ -1117,7 +1117,7 @@ fn retry_status_and_reconnect() {
     ));
     let (_, s) = render(&mut app, 100, 30);
     assert!(s.contains("Disconnected — reconnecting…"));
-    app.on_net(crate::net::NetEvent::Connected);
+    app.on_net(crate::net::NetEvent::Connected { readonly: false });
     assert!(app.pending.values().any(
         |p| matches!(p, crate::app::Pending::Attach { sid, fg: true } if sid == TEST_SESSION)
     ));
@@ -1181,7 +1181,7 @@ async fn net_hello_and_frames() {
         .unwrap()
         .unwrap();
     assert!(
-        matches!(first, crate::net::NetEvent::Connected),
+        matches!(first, crate::net::NetEvent::Connected { .. }),
         "{first:?}"
     );
     let hello = seen_rx.recv().await.unwrap();
@@ -1507,7 +1507,7 @@ fn reattach_failure_of_empty_session_deselects_without_creating() {
     app.on_net(crate::net::NetEvent::Disconnected(
         "connection closed".into(),
     ));
-    app.on_net(crate::net::NetEvent::Connected);
+    app.on_net(crate::net::NetEvent::Connected { readonly: false });
     fail_pending(
         &mut app,
         |p| matches!(p, Pending::Attach { fg: true, .. }),
@@ -1641,6 +1641,7 @@ fn ctx<'a>(details: bool) -> crate::ui::message::Ctx<'a> {
         session_agent: "build",
         stale: false,
         context_start: false,
+        readonly: false,
     }
 }
 
@@ -5421,7 +5422,7 @@ async fn net_old_backend_emits_backend_too_old() {
             .unwrap()
             .unwrap();
         assert!(
-            matches!(first, crate::net::NetEvent::Connected),
+            matches!(first, crate::net::NetEvent::Connected { .. }),
             "{first:?}"
         );
         let second = tokio::time::timeout(std::time::Duration::from_secs(3), ev_rx.recv())
@@ -8456,7 +8457,7 @@ fn empty_startup_welcome_draft_config_and_lazy_create() {
     use crate::app::Pending;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = App::new(Client::new(tx), TEST_CWD.into(), InitPlan::default());
-    app.on_net(crate::net::NetEvent::Connected);
+    app.on_net(crate::net::NetEvent::Connected { readonly: false });
     // Empty startup: no CreateSession sent on connect, current stays None.
     let frames = drain_requests(&mut rx);
     assert!(
@@ -8519,7 +8520,7 @@ fn continue_without_history_warns_and_stays_empty() {
             ..Default::default()
         },
     );
-    app.on_net(crate::net::NetEvent::Connected);
+    app.on_net(crate::net::NetEvent::Connected { readonly: false });
     let _ = drain_requests(&mut rx);
     respond(
         &mut app,
@@ -8800,7 +8801,7 @@ fn handle_backend_action_preserves_message_window_size() {
 fn welcome_logo_rows_align_vertically() {
     let (tx, _rx) = mpsc::unbounded_channel();
     let mut app = App::new(Client::new(tx), TEST_CWD.into(), InitPlan::default());
-    app.on_net(crate::net::NetEvent::Connected);
+    app.on_net(crate::net::NetEvent::Connected { readonly: false });
     assert!(app.current.is_none());
 
     for w in [100, 101] {
@@ -10921,6 +10922,7 @@ fn peer_and_spawn_collapse_by_default_click_name_opens_session_and_toggle_render
         session_agent: "build",
         stale: false,
         context_start: false,
+        readonly: false,
     };
     let compact_rows =
         crate::ui::message::render(app.views[TEST_SESSION].message_at(0).unwrap(), &cx, 60);
@@ -10979,6 +10981,7 @@ fn session_source_header_narrow_truncation_clamps_or_drops_open_session_zone() {
         session_agent: "build",
         stale: false,
         context_start: false,
+        readonly: false,
     };
 
     // Partially truncated `from_name`: OpenSession zone stays within rendered width `w`.
@@ -11278,6 +11281,7 @@ fn cross_session_tools_render_rich_text_alignment_and_target_resolution() {
         session_agent: "build",
         stale: false,
         context_start: false,
+        readonly: false,
     };
 
     // Rich markdown + LaTeX + syntect code block + table in send_message.
@@ -12090,6 +12094,7 @@ fn failed_create_session_does_not_fallback_to_existing_session_by_name() {
         session_agent: "build",
         stale: false,
         context_start: false,
+        readonly: false,
     };
     let failed_create = tool(
         "c_fail",
@@ -13062,7 +13067,7 @@ fn releases_catalog_selection_toggle_and_on_demand_notes_return() {
     );
     app.dialog = None;
     app.on_net(crate::net::NetEvent::Disconnected("eof".into()));
-    app.on_net(crate::net::NetEvent::Connected);
+    app.on_net(crate::net::NetEvent::Connected { readonly: false });
     let _ = drain_requests(&mut rx);
     app.open_releases_dialog();
     let req_reopen = drain_requests(&mut rx)
@@ -13180,7 +13185,7 @@ fn releases_cache_error_does_not_retry_on_every_keystroke() {
 
     // Reconnecting clears the failure flag so autocomplete fetches again.
     app.editor.clear();
-    app.on_net(crate::net::NetEvent::Connected);
+    app.on_net(crate::net::NetEvent::Connected { readonly: false });
     let _ = drain_requests(&mut rx);
     type_text(&mut app, "/update notes ");
     let retry_req = drain_requests(&mut rx)
@@ -13686,7 +13691,7 @@ fn empty_startup_config_agent_model_variant_sets_effective_draft_variant() {
     use crate::app::Pending;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = App::new(Client::new(tx), TEST_CWD.into(), InitPlan::default());
-    app.on_net(crate::net::NetEvent::Connected);
+    app.on_net(crate::net::NetEvent::Connected { readonly: false });
     let _ = drain_requests(&mut rx);
 
     respond(
@@ -13738,7 +13743,7 @@ fn draft_agent_switch_clears_manual_variant_for_new_agent_default_variant() {
     use crate::app::Pending;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = App::new(Client::new(tx), TEST_CWD.into(), InitPlan::default());
-    app.on_net(crate::net::NetEvent::Connected);
+    app.on_net(crate::net::NetEvent::Connected { readonly: false });
     let _ = drain_requests(&mut rx);
 
     respond(
@@ -13803,4 +13808,456 @@ fn draft_agent_switch_clears_manual_variant_for_new_agent_default_variant() {
     });
     assert_eq!(app.effective_draft_model(), expected);
     assert_eq!(app.effective_draft_model_for_create(), expected);
+}
+
+// ---------------------------------------------------------------------------
+// Observer mode (readonly Hello)
+// ---------------------------------------------------------------------------
+
+fn observer_snapshot(info: SessionInfo, messages: Vec<Message>) -> SessionSnapshot {
+    let total = messages.len() as u64;
+    SessionSnapshot {
+        info,
+        messages,
+        more_before: false,
+        total_messages: total,
+        start_seq: 0,
+        layout_metas: vec![],
+        last_compaction_seq: None,
+        pending_permissions: vec![],
+        pending_questions: vec![],
+        queued: vec![],
+    }
+}
+
+fn observer_app_with_sessions(
+    sessions: Vec<(SessionInfo, Vec<Message>)>,
+) -> (App, mpsc::UnboundedReceiver<ClientFrame>) {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut app = App::new(Client::new(tx), TEST_CWD.into(), InitPlan::default());
+    app.on_net(crate::net::NetEvent::Connected { readonly: true });
+    let _ = drain_requests(&mut rx);
+    let live: Vec<SessionInfo> = sessions.iter().map(|(i, _)| i.clone()).collect();
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Sessions {
+        sessions: live,
+    }));
+    let _ = drain_requests(&mut rx);
+    for (info, msgs) in sessions {
+        let sid = info.id.clone();
+        if let Some(v) = app.views.get_mut(&sid) {
+            v.load_snapshot(observer_snapshot(info, msgs));
+        }
+    }
+    (app, rx)
+}
+
+#[test]
+fn observer_readonly_hello_forces_locked_split_and_zero_forbidden_rpcs() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let plan = InitPlan {
+        session: Some("ses_init".into()),
+        prompt: Some("should be ignored".into()),
+        continue_last: true,
+        ..Default::default()
+    };
+    let mut app = App::new(Client::new(tx), TEST_CWD.into(), plan);
+    app.on_net(crate::net::NetEvent::Connected { readonly: true });
+
+    assert!(app.readonly);
+    assert_eq!(app.mode, Mode::Watch);
+    assert!(app.current.is_none());
+
+    let frames = drain_requests(&mut rx);
+    assert!(
+        frames
+            .iter()
+            .any(|f| matches!(f.req, Request::WatchAll { enabled: true })),
+        "readonly connect must subscribe WatchAll"
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|f| matches!(f.req, Request::ListSessions)),
+        "readonly connect must request ListSessions"
+    );
+    assert!(
+        frames.iter().all(|f| matches!(
+            f.req,
+            Request::WatchAll { enabled: true } | Request::ListSessions
+        )),
+        "unexpected initial RPCs in readonly mode: {frames:?}"
+    );
+
+    // Zero live sessions: observer waiting text, no create-session hint.
+    let (_, empty_s) = render(&mut app, 100, 24);
+    assert!(empty_s.contains("[Observer]"), "{empty_s}");
+    assert!(
+        empty_s.contains("Observer mode — waiting for active sessions…"),
+        "{empty_s}"
+    );
+    assert!(empty_s.contains("q quit"), "{empty_s}");
+    assert!(!empty_s.contains("press n"), "{empty_s}");
+    assert!(!empty_s.contains("ctrl+x n"), "{empty_s}");
+    assert!(!empty_s.contains("ctrl+p commands"), "{empty_s}");
+
+    // Even sessions already attached elsewhere (`attached > 0`) are tiled and attached non-foreground.
+    let s1 = bg_session("ses_1", "worker", SessionStatus::Busy, 1);
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Sessions {
+        sessions: vec![s1],
+    }));
+    let attach_reqs = drain_requests(&mut rx);
+    assert!(attach_reqs.iter().any(|f| matches!(
+        &f.req,
+        Request::Attach { session_id, foreground: false, .. } if session_id == "ses_1"
+    )));
+    assert!(!attach_reqs.iter().any(|f| matches!(
+        f.req,
+        Request::ListHistory { .. }
+            | Request::Attach {
+                foreground: true,
+                ..
+            }
+    )));
+    assert_eq!(app.tile_ids(), vec!["ses_1"]);
+}
+
+#[test]
+fn observer_zoom_hides_composer_and_exits_on_esc_or_session_close() {
+    let s1 = bg_session("ses_1", "alpha", SessionStatus::Idle, 1);
+    let s2 = bg_session("ses_2", "beta", SessionStatus::Busy, 0);
+    let (mut app, mut rx) = observer_app_with_sessions(vec![
+        (s1.clone(), long_transcript("alpha", 12)),
+        (s2.clone(), long_transcript("beta", 6)),
+    ]);
+    let (_, grid_s) = render(&mut app, 120, 30);
+    assert!(grid_s.contains("[Observer]"), "{grid_s}");
+    assert!(grid_s.contains("Read-only · 2"), "{grid_s}");
+    assert!(!grid_s.contains("ctrl+p commands"), "{grid_s}");
+
+    // Tab focuses first tile; Enter opens full-screen read-only zoom without composer.
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.watch.focus.as_deref(), Some("ses_1"));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.watch.zoom.as_deref(), Some("ses_1"));
+    let (_, zoom_s) = render(&mut app, 120, 30);
+    assert!(zoom_s.contains("[Observer]"), "{zoom_s}");
+    assert!(zoom_s.contains("Read-only"), "{zoom_s}");
+    assert!(zoom_s.contains("esc grid"), "{zoom_s}");
+    assert!(zoom_s.contains("alpha answer 11"), "{zoom_s}");
+    assert!(!zoom_s.contains("ctrl+p commands"), "{zoom_s}");
+    assert!(!zoom_s.contains("type a message"), "{zoom_s}");
+    assert!(drain_requests(&mut rx).is_empty());
+
+    // Esc returns to split grid.
+    press(&mut app, KeyCode::Esc);
+    assert!(app.watch.zoom.is_none());
+
+    // `z` also opens zoom; `Sessions` frame removing the zoomed session exits zoom to grid.
+    press(&mut app, KeyCode::Char('z'));
+    assert_eq!(app.watch.zoom.as_deref(), Some("ses_1"));
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Sessions {
+        sessions: vec![s2],
+    }));
+    assert!(app.watch.zoom.is_none());
+    assert_eq!(app.tile_ids(), vec!["ses_2"]);
+
+    // Ctrl+C quits on first press in observer mode.
+    assert!(!app.quit);
+    press_with(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(app.quit);
+}
+
+#[test]
+fn observer_blocks_write_keys_actions_and_dialogs() {
+    use crate::ui::dialog::Dialog;
+    let s1 = bg_session("ses_1", "alpha", SessionStatus::Running, 0);
+    let mut msgs = transcript(false);
+    if let Some(m) = msgs.last_mut() {
+        m.parts.push(Part::Tool {
+            call_id: "c_delay".into(),
+            name: "bash".into(),
+            purpose: "Delayed tool".into(),
+            input: json!({"command": "echo hi"}),
+            raw_input: String::new(),
+            state: ToolState::Delayed,
+            output: None,
+            meta: None,
+            images: vec![],
+            time: ts(14, 2, 21),
+            time_end: None,
+            run_at: Some(ref_proto::now_ms() + 10_000),
+            provider_data: None,
+        });
+    }
+    let (mut app, mut rx) = observer_app_with_sessions(vec![(s1, msgs)]);
+    app.zoom("ses_1");
+    let _ = drain_requests(&mut rx);
+    let (_, zoom_s) = render(&mut app, 120, 30);
+    assert!(!zoom_s.contains("undo"), "undo button hidden: {zoom_s}");
+    assert!(
+        !zoom_s.contains("Run now"),
+        "run-now button hidden: {zoom_s}"
+    );
+
+    // Typing, prompt, shell, clipboard, ctrl+t/y/p, leader write commands, and direct methods.
+    type_text(&mut app, "hello /models !");
+    press(&mut app, KeyCode::Enter);
+    press_with(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
+    press_with(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+    press_with(&mut app, KeyCode::Char('v'), KeyModifiers::CONTROL);
+    press_with(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+    for ch in ['n', 'l', 'm', 'a', 'c', 'u', 'k'] {
+        press_with(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char(ch));
+    }
+    app.run_command("undo", "");
+    app.run_command("models", "");
+    app.run_command("agents", "");
+    app.run_command("sessions", "");
+    app.run_command("update", "check");
+    app.run_command("reload", "");
+    app.run_command("mcp", "");
+    app.run_command("cd", "");
+    app.run_command("stashed", "");
+    app.run_command("backend", "");
+    app.abort("ses_1");
+    app.close_session("ses_1");
+    app.undo_message("ses_1", "m1");
+    assert!(app.dialog.is_none());
+    assert!(app.editor.is_empty());
+    assert!(!app.shell_mode);
+    assert!(drain_requests(&mut rx).is_empty());
+
+    // Plain `t`/`d` do not toggle thinking/details; `ctrl+x t`/`ctrl+x d` do, and `ctrl+x h` opens Observer Help.
+    press(&mut app, KeyCode::Char('t'));
+    press(&mut app, KeyCode::Char('d'));
+    assert!(!app.thinking && !app.details);
+    press_with(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+    press(&mut app, KeyCode::Char('t'));
+    press_with(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+    press(&mut app, KeyCode::Char('d'));
+    assert!(app.thinking && app.details);
+    press_with(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+    press(&mut app, KeyCode::Char('h'));
+    assert!(matches!(app.dialog, Some(Dialog::Help(_))));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.dialog.is_none());
+
+    // Permission card: read-only status, approve/deny keys send zero RPCs, Esc exits zoom instead of denying.
+    app.views
+        .get_mut("ses_1")
+        .unwrap()
+        .apply(SessionEvent::Permission {
+            request: PermissionRequest {
+                session_id: "ses_1".into(),
+                message_id: "m2".into(),
+                call_id: "p_1".into(),
+                tool: "bash".into(),
+                purpose: "Run command".into(),
+                input: json!({"command": "ls"}),
+                time: ts(14, 2, 22),
+                preview: None,
+            },
+        });
+    let (_, perm_s) = render(&mut app, 120, 30);
+    assert!(perm_s.contains("Waiting for approval"), "{perm_s}");
+    assert!(!perm_s.contains("Allow once"), "{perm_s}");
+    assert!(!perm_s.contains("Deny"), "{perm_s}");
+    press_with(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+    press_with(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    press_with(&mut app, KeyCode::Enter, KeyModifiers::CONTROL);
+    assert!(drain_requests(&mut rx).is_empty());
+    press(&mut app, KeyCode::Esc);
+    assert!(app.watch.zoom.is_none(), "Esc unzooms rather than denying");
+    assert!(drain_requests(&mut rx).is_empty());
+
+    // Question card: read-only status, typing/Enter/Esc send zero RPCs.
+    app.views.get_mut("ses_1").unwrap().permissions.clear();
+    app.perm = None;
+    app.views
+        .get_mut("ses_1")
+        .unwrap()
+        .apply(SessionEvent::Question {
+            request: QuestionRequest {
+                session_id: "ses_1".into(),
+                message_id: "m2".into(),
+                call_id: "q_1".into(),
+                questions: vec![Question {
+                    question: "Pick one?".into(),
+                    header: "Choice".into(),
+                    options: vec![QuestionOption {
+                        label: "A".into(),
+                        description: "Option A".into(),
+                        default: true,
+                    }],
+                    multiple: false,
+                    custom: true,
+                }],
+                time: ts(14, 2, 23),
+            },
+        });
+    let (_, q_s) = render(&mut app, 120, 30);
+    assert!(q_s.contains("Waiting for answer"), "{q_s}");
+    assert!(!q_s.contains("submit"), "{q_s}");
+    type_text(&mut app, "abc");
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Esc);
+    assert!(drain_requests(&mut rx).is_empty());
+}
+
+#[test]
+fn observer_links_never_send_resolve_sessions_and_only_resolve_live() {
+    use crate::ui::Hit;
+    let s1 = bg_session("ses_1", "parent", SessionStatus::Idle, 0);
+    let s_live = bg_session("ses_live", "live-worker", SessionStatus::Idle, 0);
+    let peer_from_live = msg(
+        "m_live",
+        Role::User,
+        MessageSource::Peer {
+            from_id: "ses_live".into(),
+            from_name: "live-worker".into(),
+            msg_id: "pm_1".into(),
+        },
+        ts(14, 3, 0),
+        "from live peer",
+    );
+    let peer_from_dead = msg(
+        "m_dead",
+        Role::User,
+        MessageSource::Peer {
+            from_id: "ses_dead".into(),
+            from_name: "dead-worker".into(),
+            msg_id: "pm_2".into(),
+        },
+        ts(14, 3, 1),
+        "from closed peer",
+    );
+    let tool_msg = Message {
+        id: "m_tools".into(),
+        role: Role::Assistant,
+        time: ts(14, 3, 2),
+        time_end: Some(ts(14, 3, 3)),
+        source: MessageSource::Human,
+        parts: vec![
+            tool(
+                "t_live",
+                "send_message",
+                "Ping live",
+                json!({"to": "live-worker", "message": "hi"}),
+                ToolState::Done,
+                Some("Delivered to \"live-worker\" (ses_live)."),
+                ts(14, 3, 2),
+                Some(ts(14, 3, 2)),
+            ),
+            tool(
+                "t_dead",
+                "send_message",
+                "Ping closed",
+                json!({"to": "dead-worker", "message": "hi"}),
+                ToolState::Done,
+                Some("Delivered to \"dead-worker\" (ses_dead)."),
+                ts(14, 3, 3),
+                Some(ts(14, 3, 3)),
+            ),
+        ],
+        model: None,
+        agent: Some("build".into()),
+        usage: None,
+        error: None,
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut app = App::new(Client::new(tx), TEST_CWD.into(), InitPlan::default());
+    app.on_net(crate::net::NetEvent::Connected { readonly: true });
+    let _ = drain_requests(&mut rx);
+
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Sessions {
+        sessions: vec![s1.clone(), s_live.clone()],
+    }));
+    let attach_reqs = drain_requests(&mut rx);
+    let attach_id = |sid: &str| {
+        attach_reqs
+            .iter()
+            .find_map(|f| match &f.req {
+                Request::Attach { session_id, .. } if session_id == sid => f.id,
+                _ => None,
+            })
+            .expect("attach request")
+    };
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
+        id: attach_id("ses_1"),
+        ok: true,
+        result: serde_json::json!({
+            "snapshot": observer_snapshot(
+                s1,
+                vec![peer_from_live.clone(), peer_from_dead.clone()],
+            ),
+        }),
+        error: None,
+        code: None,
+    }));
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
+        id: attach_id("ses_live"),
+        ok: true,
+        result: serde_json::json!({
+            "snapshot": observer_snapshot(s_live, vec![]),
+        }),
+        error: None,
+        code: None,
+    }));
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Event {
+        session_id: "ses_1".into(),
+        event: SessionEvent::Message {
+            message: tool_msg.clone(),
+        },
+    }));
+    assert_eq!(app.views["ses_1"].messages.len(), 3);
+    let emitted = drain_requests(&mut rx);
+    assert!(
+        !attach_reqs.iter().chain(emitted.iter()).any(|f| matches!(
+            f.req,
+            Request::ResolveSessions { .. } | Request::ListHistory { .. }
+        )),
+        "observer mode must never send ResolveSessions or ListHistory"
+    );
+
+    let mut closed_hist = bg_session("ses_dead", "dead-worker", SessionStatus::Idle, 0);
+    closed_hist.live = false;
+    let history = vec![closed_hist];
+    let cx = crate::ui::message::Ctx {
+        agents: &[],
+        models: &[],
+        session_id: "ses_1",
+        live: &app.live,
+        history: &history,
+        resolved_sessions: &EMPTY_RESOLVED,
+        toggled: None,
+        show_all: None,
+        details: true,
+        thinking: false,
+        now: ref_proto::now_ms(),
+        tick: 0,
+        compact: false,
+        session_agent: "build",
+        stale: false,
+        context_start: false,
+        readonly: true,
+    };
+    let has_open = |m: &Message, target_sid: &str| -> bool {
+        crate::ui::message::render(m, &cx, 80).iter().any(|r| {
+            r.hits.iter().any(|z| {
+                matches!(&z.hit, Hit::OpenSession { session_id, .. } if session_id == target_sid)
+            })
+        })
+    };
+    assert!(has_open(&peer_from_live, "ses_live"));
+    assert!(!has_open(&peer_from_dead, "ses_dead"));
+    assert!(has_open(&tool_msg, "ses_live"));
+    assert!(!has_open(&tool_msg, "ses_dead"));
+
+    // Clicking/switching to non-live session does not zoom or attach; live session zooms.
+    app.switch_to_session("ses_dead");
+    assert!(app.watch.zoom.is_none());
+    app.switch_to_session("ses_live");
+    assert_eq!(app.watch.zoom.as_deref(), Some("ses_live"));
+    assert!(drain_requests(&mut rx).is_empty());
 }

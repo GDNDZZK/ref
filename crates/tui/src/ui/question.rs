@@ -185,6 +185,26 @@ impl QuestionView {
         self.follow_cursor = true;
     }
 
+    /// Read-only tab inspection for observer mode.
+    pub fn browse_tab(&mut self, delta: isize) {
+        if !self.is_simple() {
+            self.move_tab(delta);
+        }
+    }
+
+    /// Read-only tab click for observer mode.
+    pub fn click_tab(&mut self, x: u16, y: u16) -> bool {
+        if y == self.tab_y
+            && let Some((_, _, tab)) = self.tab_hits.iter().find(|(x0, x1, _)| x >= *x0 && x < *x1)
+        {
+            self.tab = *tab;
+            self.scroll = 0;
+            self.follow_cursor = true;
+            return true;
+        }
+        false
+    }
+
     fn move_cursor(&mut self, delta: isize) {
         let q = self.tab;
         let n = self.row_count(q) as isize;
@@ -338,12 +358,7 @@ impl QuestionView {
             return Outcome::Open;
         }
         self.error = None;
-        if y == self.tab_y
-            && let Some((_, _, tab)) = self.tab_hits.iter().find(|(x0, x1, _)| x >= *x0 && x < *x1)
-        {
-            self.tab = *tab;
-            self.scroll = 0;
-            self.follow_cursor = true;
+        if self.click_tab(x, y) {
             return Outcome::Open;
         }
         let Some((_, row)) = self.row_hits.iter().find(|(ry, _)| *ry == y).copied() else {
@@ -370,7 +385,13 @@ struct Body {
 }
 
 impl QuestionView {
-    pub fn draw(&mut self, buf: &mut Buffer, screen: Rect, session_name: Option<&str>) {
+    pub fn draw(
+        &mut self,
+        buf: &mut Buffer,
+        screen: Rect,
+        session_name: Option<&str>,
+        readonly: bool,
+    ) {
         self.tab_hits.clear();
         self.row_hits.clear();
         self.cursor_at = None;
@@ -440,11 +461,13 @@ impl QuestionView {
             );
         }
         let visible = scroll..scroll + body_h;
-        self.record_hits(&body, &visible, body_y);
-        self.place_editor(buf, &body, &visible, inner, body_y);
+        if !readonly {
+            self.record_hits(&body, &visible, body_y);
+            self.place_editor(buf, &body, &visible, inner, body_y);
+        }
         if inner.height > 0 && inner.width > 0 {
             let mut y = inner.y + inner.height - 1;
-            buf.set_line(inner.x, y, &self.hint(), inner.width);
+            buf.set_line(inner.x, y, &self.hint(readonly), inner.width);
             if let Some(e) = &self.error {
                 y = y.saturating_sub(2);
                 if y >= inner.y {
@@ -544,7 +567,13 @@ impl QuestionView {
         }
     }
 
-    fn hint(&self) -> Line<'static> {
+    fn hint(&self, readonly: bool) -> Line<'static> {
+        if readonly {
+            return Line::from(Span::styled(
+                "Waiting for answer",
+                theme::fg(theme::WARNING),
+            ));
+        }
         let pairs: Vec<(&str, &str)> = if self.submitting {
             vec![("", "sending…")]
         } else if self.edit.is_some() {

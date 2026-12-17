@@ -18,7 +18,9 @@ use ref_client::{BackendTarget, ConnectedBackend, Ws};
 #[allow(clippy::large_enum_variant)]
 pub enum NetEvent {
     /// Connected and Hello acknowledged.
-    Connected,
+    Connected {
+        readonly: bool,
+    },
     /// Backend speaks an older protocol than this client (`protocol < PROTOCOL_VERSION`).
     BackendTooOld {
         protocol: u32,
@@ -83,7 +85,7 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 
 /// What a text frame from the server means to the transport.
 enum Incoming {
-    HelloAccepted { protocol: u32 },
+    HelloAccepted { protocol: u32, readonly: bool },
     HelloRejected(String),
     HelloMismatch(String),
     Frame(Box<ServerFrame>),
@@ -141,7 +143,11 @@ fn classify_text_frame(text: &str) -> Result<Option<Incoming>, String> {
             .and_then(|v| v.as_u64())
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(1);
-        return Ok(Some(Incoming::HelloAccepted { protocol }));
+        let readonly = result
+            .get("readonly")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        return Ok(Some(Incoming::HelloAccepted { protocol, readonly }));
     }
     let reason = error.clone().unwrap_or_else(|| "hello rejected".into());
     if code.as_deref() == Some(ref_proto::ERR_PROTOCOL_MISMATCH) {
@@ -207,8 +213,8 @@ async fn pump(
                         }
                         Ok(Some(Incoming::HelloMismatch(reason))) => return PumpExit::Fatal(reason),
                         Ok(Some(Incoming::HelloRejected(reason))) => return PumpExit::Lost(reason),
-                        Ok(Some(Incoming::HelloAccepted { protocol })) => {
-                            if events.send(NetEvent::Connected).is_err() {
+                        Ok(Some(Incoming::HelloAccepted { protocol, readonly })) => {
+                            if events.send(NetEvent::Connected { readonly }).is_err() {
                                 return PumpExit::Stop;
                             }
                             if protocol < PROTOCOL_VERSION
@@ -442,6 +448,24 @@ mod tests {
         assert!(matches!(
             classify_text_frame(r#"{"kind":"toast","level":"info","text":"hi"}"#),
             Ok(Some(Incoming::Frame(_)))
+        ));
+        assert!(matches!(
+            classify_text_frame(
+                r#"{"kind":"response","id":18446744073709551615,"ok":true,"result":{"protocol":5,"readonly":true}}"#
+            ),
+            Ok(Some(Incoming::HelloAccepted {
+                protocol: 5,
+                readonly: true
+            }))
+        ));
+        assert!(matches!(
+            classify_text_frame(
+                r#"{"kind":"response","id":18446744073709551615,"ok":true,"result":{"protocol":5}}"#
+            ),
+            Ok(Some(Incoming::HelloAccepted {
+                protocol: 5,
+                readonly: false
+            }))
         ));
     }
 }

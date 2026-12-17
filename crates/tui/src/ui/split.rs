@@ -185,15 +185,21 @@ fn status_text(v: &SessionView, tick: u64) -> (String, ratatui::style::Color) {
     }
 }
 
+/// Styling and metadata context for [`draw_frame`].
+pub struct FrameCtx<'a> {
+    pub tick: u64,
+    pub agents: &'a [ref_proto::AgentInfo],
+    pub root: Option<(&'a str, Color)>,
+    pub readonly: bool,
+}
+
 /// Draws the frame of a tile; returns the body rect (inside borders, above the input row if focused).
 pub fn draw_frame(
     buf: &mut Buffer,
     r: Rect,
     v: &SessionView,
     focused: bool,
-    tick: u64,
-    agents: &[ref_proto::AgentInfo],
-    root: Option<(&str, Color)>,
+    cx: &FrameCtx<'_>,
 ) -> Rect {
     if r.width < 4 || r.height < 3 {
         return Rect::default();
@@ -206,7 +212,7 @@ pub fn draw_frame(
             ref_proto::SessionStatus::WaitingPermission | ref_proto::SessionStatus::WaitingQuestion
         );
     let has_error = v.info.last_error.is_some() || v.error.is_some();
-    let root_color = root.map(|(_, color)| color);
+    let root_color = cx.root.map(|(_, color)| color);
     let bc = if focused {
         theme::PRIMARY
     } else if needs_attention {
@@ -223,8 +229,8 @@ pub fn draw_frame(
     let bst = Style::new().fg(bc);
     let (x0, y0, x1) = (r.x, r.y, r.x + r.width - 1);
     draw_rounded_border(buf, r, bst);
-    let (st, sc) = status_text(v, tick);
-    let ac = theme::agent_color(agents, &v.info.agent);
+    let (st, sc) = status_text(v, cx.tick);
+    let ac = theme::agent_color(cx.agents, &v.info.agent);
     let mut x = x0 + 2;
     let maxx = x1.saturating_sub(1);
     let mut put = |s: &str, style: Style, x: &mut u16| {
@@ -243,7 +249,7 @@ pub fn draw_frame(
         theme::bold(theme::TEXT)
     };
     put(&crate::util::session_label(&v.info), name_style, &mut x);
-    if let Some((rname, rcolor)) = root {
+    if let Some((rname, rcolor)) = cx.root {
         let chip = format!(
             " ⟲ {}",
             text::truncate(&text::one_line(rname), ROOT_CHIP_NAME_MAX)
@@ -252,10 +258,18 @@ pub fn draw_frame(
     }
     put(text::SEPARATOR, theme::muted(), &mut x);
     put(&v.info.agent, theme::fg(ac), &mut x);
+    if cx.readonly && !v.info.model.model.is_empty() {
+        put(text::SEPARATOR, theme::muted(), &mut x);
+        put(&v.info.model.model, theme::muted(), &mut x);
+    }
     put(text::SEPARATOR, theme::muted(), &mut x);
     put(&st, Style::new().fg(sc), &mut x);
     if let Some(p) = v.context_pct() {
         put(&format!(" · {p}%"), theme::muted(), &mut x);
+    }
+    if cx.readonly && !v.info.cwd.is_empty() {
+        put(text::SEPARATOR, theme::muted(), &mut x);
+        put(&text::tilde(&v.info.cwd), theme::fg(theme::DIM), &mut x);
     }
     // Current todo item, compactly: ` · ◐ Fix bug · 2/5`.
     let avail = (maxx.saturating_sub(x) as usize).saturating_sub(4);
@@ -266,7 +280,11 @@ pub fn draw_frame(
         }
     }
     put(" ", bst, &mut x);
-    let input_h = if focused { TILE_INPUT_ROWS } else { 0 };
+    let input_h = if focused && !cx.readonly {
+        TILE_INPUT_ROWS
+    } else {
+        0
+    };
     Rect::new(
         x0 + 1,
         y0 + 1,

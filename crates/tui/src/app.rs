@@ -289,6 +289,8 @@ pub struct Watch {
     pub filter_pill_rect: Option<Rect>,
     /// Active scrollbar drag tile session id in watch mode.
     pub scrub_tile: Option<String>,
+    /// Zoomed session id in observer mode.
+    pub zoom: Option<String>,
     /// WatchAll state last sent to the server.
     subscribed: bool,
 }
@@ -723,6 +725,8 @@ pub struct App {
     releases_browser_gen: u64,
     /// Generation counter for invalidating stale `GetReleaseNotes` responses.
     release_notes_gen: u64,
+    /// Connected with a read-only observer token (`Hello.readonly == true`).
+    pub readonly: bool,
 }
 /// Poll interval for MCP status while any server is connecting.
 const MCP_POLL: Duration = Duration::from_secs(5);
@@ -932,6 +936,7 @@ impl App {
             releases_browser: None,
             releases_browser_gen: 0,
             release_notes_gen: 0,
+            readonly: false,
         }
     }
 
@@ -1008,6 +1013,7 @@ impl App {
 
     /// Asks the backend to attach `sid` and marks it as attaching until the answer arrives.
     fn send_attach(&mut self, sid: String, fg: bool) {
+        let fg = fg && !self.readonly;
         self.attaching.insert(sid.clone());
         let limit = self.views.get(&sid).map_or_else(
             || SessionView::page_size_for(self.message_window_size),
@@ -1048,7 +1054,12 @@ impl App {
     /// Active target session: the focused split-view tile in Watch mode, else `current`.
     pub fn active_target_session(&self) -> Option<String> {
         match self.mode {
-            Mode::Watch => self.watch.focus.clone().or_else(|| self.current.clone()),
+            Mode::Watch => self
+                .watch
+                .zoom
+                .clone()
+                .or_else(|| self.watch.focus.clone())
+                .or_else(|| self.current.clone()),
             Mode::Chat => self.current.clone(),
         }
     }
@@ -1189,10 +1200,11 @@ impl App {
         match ev {
             NetEvent::Status(s) => self.net_status = Some(s),
             NetEvent::Warn(msg) => self.toasts.warn(msg),
-            NetEvent::Connected => {
+            NetEvent::Connected { readonly } => {
                 let reconnect = self.ever_connected;
                 self.connected = true;
                 self.ever_connected = true;
+                self.readonly = readonly;
                 self.net_status = None;
                 self.refused = None;
                 self.backend_too_old = None;
@@ -1213,6 +1225,37 @@ impl App {
                 self.invalidate_releases_cache();
                 self.releases_browser_gen = self.releases_browser_gen.wrapping_add(1);
                 self.release_notes_gen = self.release_notes_gen.wrapping_add(1);
+                if readonly {
+                    self.init = None;
+                    self.mode = Mode::Watch;
+                    self.current = None;
+                    self.editor.clear();
+                    self.shell_mode = false;
+                    self.clear_autocomplete();
+                    self.draft = DraftConfig::default();
+                    self.dialog = None;
+                    self.perm = None;
+                    self.question = None;
+                    self.config = None;
+                    self.history_list.clear();
+                    self.history_loaded = false;
+                    self.mcp.clear();
+                    self.mcp_loaded = false;
+                    self.groups.clear();
+                    self.groups_loaded = false;
+                    self.update_status = None;
+                    self.req(Request::ListSessions, Pending::LiveList);
+                    if reconnect {
+                        self.toasts.info("Reconnected");
+                        let ids: Vec<String> = self.views.keys().cloned().collect();
+                        for sid in ids {
+                            self.send_attach(sid, false);
+                        }
+                    }
+                    self.sync_watch();
+                    return;
+                }
+                self.watch.zoom = None;
                 let cwd = self.current_cwd();
                 self.req(
                     Request::GetConfig { cwd },
@@ -1311,12 +1354,20 @@ impl App {
                 }
                 self.sync_releases_dialog(None);
             }
-            NetEvent::UpdateStatus(status) => self.on_update_status_event(status),
+            NetEvent::UpdateStatus(status) => {
+                if !self.readonly {
+                    self.on_update_status_event(status);
+                }
+            }
             NetEvent::UpdateApplying {
                 from_version,
                 to_version,
                 relaunch,
-            } => self.on_update_applying(from_version, to_version, relaunch),
+            } => {
+                if !self.readonly {
+                    self.on_update_applying(from_version, to_version, relaunch);
+                }
+            }
             NetEvent::Frame(f) => self.on_frame(f),
         }
     }
@@ -1379,6 +1430,9 @@ impl App {
             // The TUI does not ask for notifications (Hello.notify is empty).
             ServerFrame::Notify { .. } => {}
             ServerFrame::ConfigChanged { warnings } => {
+                if self.readonly {
+                    return;
+                }
                 // Skip redundant GetConfig + duplicate warning toast when our own ReloadConfig is in flight.
                 let reload_inflight = self
                     .pending
@@ -1400,11 +1454,17 @@ impl App {
                 }
             }
             ServerFrame::GroupsChanged { groups } => {
+                if self.readonly {
+                    return;
+                }
                 self.groups = groups;
                 self.groups_loaded = true;
                 self.sync_stash_dialog();
             }
             ServerFrame::HistoryChanged { .. } => {
+                if self.readonly {
+                    return;
+                }
                 self.invalidate_resolved_sessions();
                 if matches!(&self.dialog, Some(Dialog::List(d)) if d.kind == Kind::Sessions) {
                     self.history_loaded = false;
@@ -1427,12 +1487,20 @@ impl App {
                     self.request_resolve_sessions_for_loaded_views();
                 }
             }
-            ServerFrame::UpdateStatus { status } => self.on_update_status_event(status),
+            ServerFrame::UpdateStatus { status } => {
+                if !self.readonly {
+                    self.on_update_status_event(status);
+                }
+            }
             ServerFrame::UpdateApplying {
                 from_version,
                 to_version,
                 relaunch,
-            } => self.on_update_applying(from_version, to_version, relaunch),
+            } => {
+                if !self.readonly {
+                    self.on_update_applying(from_version, to_version, relaunch);
+                }
+            }
         }
     }
 
@@ -1682,15 +1750,21 @@ impl App {
                 });
                 v.set_message_window_size(window_size);
                 v.load_snapshot(snap);
-                if self.history_loaded {
-                    if let Some(v) = self.views.get(&sid) {
-                        let queries = self.collect_unresolved_session_queries(v.messages.iter());
-                        self.send_resolve_sessions(queries);
+                if !self.readonly {
+                    if self.history_loaded {
+                        if let Some(v) = self.views.get(&sid) {
+                            let queries =
+                                self.collect_unresolved_session_queries(v.messages.iter());
+                            self.send_resolve_sessions(queries);
+                        }
+                    } else if needs_history {
+                        self.ensure_history_loaded();
                     }
-                } else if needs_history {
-                    self.ensure_history_loaded();
                 }
-                if fg || self.current.as_deref() == Some(sid.as_str()) {
+                if fg
+                    || self.current.as_deref() == Some(sid.as_str())
+                    || self.watch.zoom.as_deref() == Some(sid.as_str())
+                {
                     self.resolve_pending_jump_target(&sid);
                 }
             }
@@ -2235,10 +2309,12 @@ impl App {
             v.range_halted = false;
             (v.total_messages, v.page_size() as u64)
         };
-        if self.history_loaded {
-            self.request_resolve_sessions_for(&msgs);
-        } else if msgs.iter().any(message_has_cross_session_links) {
-            self.ensure_history_loaded();
+        if !self.readonly {
+            if self.history_loaded {
+                self.request_resolve_sessions_for(&msgs);
+            } else if msgs.iter().any(message_has_cross_session_links) {
+                self.ensure_history_loaded();
+            }
         }
         match kind {
             RangeKind::Prepend => {
@@ -2413,6 +2489,9 @@ impl App {
     /// Requests fresh MCP status (McpStatus, or GetConfig on older backends). No-op while a
     /// request is in flight.
     pub fn refresh_mcp(&mut self) {
+        if self.readonly {
+            return;
+        }
         if !self.connected {
             // Re-requested on reconnect; don't keep a poll deadline that can't be served.
             self.mcp_poll_at = None;
@@ -2456,6 +2535,9 @@ impl App {
 
     /// `/mcp`: read-only dialog of servers, errors and tools.
     pub fn open_mcp(&mut self, select: Option<&str>) {
+        if self.readonly {
+            return;
+        }
         self.dialog = Some(Dialog::Mcp(crate::ui::mcp::McpDialog::new(select)));
         self.refresh_mcp();
     }
@@ -2482,6 +2564,12 @@ impl App {
         let needs_history = event_has_cross_session_links(&ev);
         v.apply(ev);
         if closed {
+            if self.watch.zoom.as_deref() == Some(sid.as_str()) {
+                self.watch.zoom = None;
+                self.clear_selection();
+                self.clear_scrub();
+                self.toasts.warn("Session closed");
+            }
             if self.watch.scrub_tile.as_deref() == Some(sid.as_str()) {
                 self.watch.scrub_tile = None;
             }
@@ -2494,7 +2582,7 @@ impl App {
             } else if !self.views.get(&sid).is_some_and(|v| v.foreground) {
                 self.views.remove(&sid);
             }
-        } else if needs_history {
+        } else if needs_history && !self.readonly {
             if self.history_loaded {
                 if let Some(v) = self.views.get(&sid) {
                     let queries = self.collect_unresolved_session_queries(v.messages.iter());
@@ -2526,7 +2614,14 @@ impl App {
             prev != next
         };
         self.live = sessions;
-        if live_changed {
+        if let Some(zoom_sid) = self.watch.zoom.clone()
+            && !self.live.iter().any(|s| s.live && s.id == zoom_sid)
+        {
+            self.watch.zoom = None;
+            self.clear_selection();
+            self.clear_scrub();
+        }
+        if live_changed && !self.readonly {
             self.invalidate_resolved_sessions();
             if self.history_loaded {
                 self.request_resolve_sessions_for_loaded_views();
@@ -2544,7 +2639,7 @@ impl App {
             .iter()
             .filter(|s| {
                 s.live
-                    && s.attached == 0
+                    && (self.readonly || s.attached == 0)
                     && self.current.as_deref() != Some(s.id.as_str())
                     && self.matches_watch_filter(s)
             })
@@ -2571,12 +2666,20 @@ impl App {
             self.watch.subscribed = want;
             self.send(Request::WatchAll { enabled: want });
         }
-        let tiles: HashSet<String> = if self.mode == Mode::Watch {
-            self.ensure_history_loaded();
+        let mut tiles: HashSet<String> = if self.mode == Mode::Watch {
+            if !self.readonly {
+                self.ensure_history_loaded();
+            }
             self.tile_ids().into_iter().collect()
         } else {
             HashSet::new()
         };
+        if self.mode == Mode::Watch
+            && let Some(z) = &self.watch.zoom
+            && self.live.iter().any(|s| s.live && s.id == *z)
+        {
+            tiles.insert(z.clone());
+        }
         for sid in &tiles {
             if !self.views.contains_key(sid) && !self.attaching.contains(sid) {
                 if let Some(info) = self.live.iter().find(|s| &s.id == sid).cloned() {
@@ -2623,6 +2726,9 @@ impl App {
 
     /// Attach `sid` as foreground and make it current (detaching the previous one).
     pub fn attach_fg(&mut self, sid: &str) {
+        if self.readonly {
+            return;
+        }
         if let Some(old) = self.current.clone()
             && old != sid
         {
@@ -2664,6 +2770,9 @@ impl App {
 
     /// Detaches from the current foreground session and returns to `current = None`.
     pub fn detach_current(&mut self) {
+        if self.readonly {
+            return;
+        }
         let Some(sid) = self.current.take() else {
             self.toasts.info("No active session");
             return;
@@ -2685,6 +2794,9 @@ impl App {
     }
 
     pub fn create_session(&mut self, post: Option<PostCreate>) {
+        if self.readonly {
+            return;
+        }
         let model = self.effective_draft_model_for_create();
         self.req(
             Request::CreateSession {
@@ -2698,6 +2810,9 @@ impl App {
     }
 
     pub fn send_prompt(&mut self, sid: &str, text: String, images: Vec<ImageData>) {
+        if self.readonly {
+            return;
+        }
         let mut key = None;
         if let Some(v) = self.views.get_mut(sid) {
             if v.is_busy() {
@@ -2802,6 +2917,9 @@ impl App {
 
     /// ✕ on a queued prompt: withdraw it from the server queue before it is sent.
     pub fn unqueue(&mut self, sid: &str, key: u64) {
+        if self.readonly {
+            return;
+        }
         if !self.connected {
             self.toasts.warn(NOT_CONNECTED);
             return;
@@ -2855,12 +2973,18 @@ impl App {
     }
 
     pub fn abort(&mut self, sid: &str) {
+        if self.readonly {
+            return;
+        }
         self.send(Request::Abort {
             session_id: sid.to_string(),
         });
     }
 
     pub fn reply_permission(&mut self, sid: &str, call_id: &str, allow: bool, always: bool) {
+        if self.readonly {
+            return;
+        }
         self.req(
             Request::PermissionReply {
                 session_id: sid.to_string(),
@@ -2897,6 +3021,9 @@ impl App {
     /// Answers a question (`None`: dismiss). The dialog stays until the backend has accepted
     /// the reply, so a refused answer can be corrected.
     pub fn reply_question(&mut self, sid: &str, call_id: &str, answers: Option<Vec<Vec<String>>>) {
+        if self.readonly {
+            return;
+        }
         if !self.connected {
             self.toasts.warn(NOT_CONNECTED);
             return;
@@ -2938,6 +3065,12 @@ impl App {
     /// Sessions whose modals may be shown, in the order they are tried.
     fn modal_order(&self) -> Vec<&String> {
         let mut order: Vec<&String> = Vec::new();
+        if self.mode == Mode::Watch
+            && let Some(z) = &self.watch.zoom
+        {
+            order.push(z);
+            return order;
+        }
         if let Some(c) = &self.current
             && self.mode == Mode::Chat
         {
@@ -3109,6 +3242,9 @@ impl App {
     }
 
     pub fn cycle_agent(&mut self, dir: i32) {
+        if self.readonly {
+            return;
+        }
         let agents: Vec<String> = self.agents().iter().map(|a| a.name.clone()).collect();
         if agents.is_empty() {
             return;
@@ -3129,6 +3265,9 @@ impl App {
     }
 
     pub fn cycle_variant(&mut self) {
+        if self.readonly {
+            return;
+        }
         if let Some(sid) = self.active_target_session() {
             self.req(
                 Request::SetVariant {
@@ -3173,6 +3312,9 @@ impl App {
     // -----------------------------------------------------------------------
 
     pub fn open_palette(&mut self) {
+        if self.readonly {
+            return;
+        }
         let target_sid = self.active_target_session();
         let mut items: Vec<Item> = COMMANDS
             .iter()
@@ -3424,6 +3566,9 @@ impl App {
     }
 
     pub fn open_sessions_filtered(&mut self, initial_filter: Option<&str>) {
+        if self.readonly {
+            return;
+        }
         self.history_filtered = None;
         self.sessions_due = None;
         let mut d = ListDialog::new(Kind::Sessions, "Sessions", Vec::new())
@@ -3624,6 +3769,9 @@ impl App {
     }
 
     pub fn open_models_for(&mut self, target_sid: Option<String>, filter: Option<&str>) {
+        if self.readonly {
+            return;
+        }
         let Some(cfg) = &self.config else { return };
         let cur = target_sid
             .as_deref()
@@ -3684,6 +3832,9 @@ impl App {
     }
 
     fn open_agents_for(&mut self, target_sid: Option<String>, filter: Option<&str>) {
+        if self.readonly {
+            return;
+        }
         let cur = target_sid
             .as_deref()
             .and_then(|id| self.views.get(id))
@@ -3714,6 +3865,9 @@ impl App {
     }
 
     fn open_variants_for(&mut self, target_sid: Option<String>) {
+        if self.readonly {
+            return;
+        }
         let m = target_sid
             .as_deref()
             .and_then(|id| self.views.get(id))
@@ -3750,6 +3904,9 @@ impl App {
 
     /// Opens the interactive `/cd` directory picker for `sid` (or draft cwd when `None`).
     pub fn open_cd(&mut self, sid: Option<&str>) {
+        if self.readonly {
+            return;
+        }
         let base_cwd = self.cwd_of(sid);
         let initial = format_cd_dir(&base_cwd);
         let mut d = ListDialog::new(Kind::Cd, "Change working directory", Vec::new())
@@ -3921,6 +4078,10 @@ impl App {
     }
 
     pub fn open_help(&mut self) {
+        if self.readonly {
+            self.dialog = Some(Dialog::Help(HelpDialog::observer()));
+            return;
+        }
         let mut cmds: Vec<(String, String)> = COMMANDS
             .iter()
             .map(|c| (c.name.to_string(), c.desc.to_string()))
@@ -4128,6 +4289,9 @@ impl App {
 
     /// Sends `SetPinned` to toggle `session_id`'s pin state.
     pub fn toggle_pin_session(&mut self, session_id: &str, currently_pinned: bool) {
+        if self.readonly {
+            return;
+        }
         self.req(
             Request::SetPinned {
                 session_id: session_id.to_string(),
@@ -4204,6 +4368,9 @@ impl App {
 
     /// Unloads `sid` now (no confirmation). Closing the current session opens a new one (chat mode).
     pub fn close_session(&mut self, sid: &str) {
+        if self.readonly {
+            return;
+        }
         if self.close_armed.take().is_some() {
             // Drop the "press again to close" hint.
             self.hint = None;
@@ -4266,6 +4433,9 @@ impl App {
     }
     /// `/cd [PATH]` on `sid` (or draft cwd when `None`); without a path opens the directory picker.
     pub fn change_dir(&mut self, sid: Option<&str>, args: &str) {
+        if self.readonly {
+            return;
+        }
         let path = args.trim().trim_matches(|c| c == '"' || c == '\'');
         if path.is_empty() {
             self.open_cd(sid);
@@ -4364,6 +4534,9 @@ impl App {
 
     /// `ctrl+x k`: close the current session (chat) or the focused tile (split view); press twice.
     pub fn close_key(&mut self) {
+        if self.readonly {
+            return;
+        }
         let target = match self.mode {
             Mode::Chat => self.current.clone(),
             Mode::Watch => self.watch.focus.clone(),
@@ -4395,6 +4568,9 @@ impl App {
 
     /// `/close-session` without args: picker of live sessions that stays open after each close.
     fn open_close_picker(&mut self) {
+        if self.readonly {
+            return;
+        }
         let d = ListDialog::new(Kind::CloseSessions, "Close sessions", Vec::new())
             .with_hint("enter close · tab filter · stays open to close more · esc done");
         self.dialog = Some(Dialog::List(d));
@@ -4427,6 +4603,9 @@ impl App {
     }
 
     pub fn undo_message(&mut self, sid: &str, msg: &str) {
+        if self.readonly {
+            return;
+        }
         let Some(v) = self.views.get(sid) else { return };
         let Some(i) = v.find(msg) else { return };
         let count = v.total_messages.saturating_sub(v.loaded_start + i as u64) as usize;
@@ -4466,6 +4645,13 @@ impl App {
 
     /// Terminal window title: `R|<session title>` (name when untitled), `R|watch (N)` in split view.
     pub fn terminal_title(&self) -> String {
+        if self.readonly {
+            if let Some(sid) = &self.watch.zoom {
+                let label = self.session_name(sid);
+                return format!("R|observer: {}", text::truncate(&label, TITLE_MAX_CHARS));
+            }
+            return format!("R|observer ({})", self.tile_ids().len());
+        }
         if self.mode == Mode::Watch {
             return format!("R|watch ({})", self.tile_ids().len());
         }
@@ -4479,6 +4665,9 @@ impl App {
 
     /// Text printed to stdout after the TUI exits (logo + resume hint), if any.
     pub fn epilogue(&self) -> Option<String> {
+        if self.readonly {
+            return None;
+        }
         let v = self.cur()?;
         let resumable = !v.is_empty();
         Some(epilogue_text(&v.info, resumable))
@@ -4515,6 +4704,14 @@ impl App {
     pub fn run_command_for(&mut self, target_sid: Option<String>, name: &str, args: &str) {
         let args = args.trim();
         let canonical = find_cmd(name).map_or(name, |c| c.name);
+        if self.readonly
+            && !matches!(
+                canonical,
+                cmd::THINKING | cmd::DETAILS | cmd::COPY | cmd::HELP | cmd::EXIT
+            )
+        {
+            return;
+        }
         // Commands needing backend data run once it has arrived (startup race).
         let needs_config = matches!(canonical, cmd::MODELS | cmd::AGENTS | cmd::VARIANT);
         let needs_session = matches!(
@@ -4765,6 +4962,9 @@ impl App {
     }
 
     pub fn retry_now(&mut self, sid: &str) {
+        if self.readonly {
+            return;
+        }
         self.req(
             Request::RetryNow {
                 session_id: sid.to_string(),
@@ -4804,6 +5004,9 @@ impl App {
     }
 
     fn run_update_command(&mut self, args: &str) {
+        if self.readonly {
+            return;
+        }
         let trimmed = args.trim();
         let (sub, rest) = match trimmed.split_once(char::is_whitespace) {
             Some((a, b)) => (a, b.trim()),
@@ -4978,6 +5181,9 @@ impl App {
     }
 
     pub fn open_releases_dialog(&mut self) {
+        if self.readonly {
+            return;
+        }
         self.releases_cache_failed = false;
         let include_prerelease = self.default_releases_include_prerelease();
         self.releases_browser_gen = self.releases_browser_gen.wrapping_add(1);
@@ -5037,6 +5243,9 @@ impl App {
     }
 
     pub fn reopen_releases_dialog(&mut self) {
+        if self.readonly {
+            return;
+        }
         let Some((include_prerelease, saved_filter, saved_selected_tag)) =
             self.releases_browser.as_ref().map(|s| {
                 (
@@ -5397,6 +5606,9 @@ impl App {
     }
 
     pub fn run_tool_now(&mut self, sid: &str, call_id: Option<String>) {
+        if self.readonly {
+            return;
+        }
         self.req(
             Request::RunToolNow {
                 session_id: sid.to_string(),
@@ -5407,10 +5619,16 @@ impl App {
     }
 
     pub fn stash_all(&mut self, name: Option<String>) {
+        if self.readonly {
+            return;
+        }
         self.req(Request::StashAll { name }, Pending::StashAll);
     }
 
     pub fn open_stash(&mut self) {
+        if self.readonly {
+            return;
+        }
         let mut d = StashDialog::new();
         d.sync(&self.groups);
         self.dialog = Some(Dialog::Stash(d));
@@ -5426,6 +5644,9 @@ impl App {
     }
 
     pub fn handle_stash_command(&mut self, command: StashCommand) {
+        if self.readonly {
+            return;
+        }
         match command {
             StashCommand::Close => self.dialog = None,
             StashCommand::Refresh => {
@@ -5566,6 +5787,9 @@ impl App {
     }
 
     pub fn open_backend(&mut self) {
+        if self.readonly {
+            return;
+        }
         let (url, token) = match &self.backend_target {
             BackendTarget::Explicit { url, token } => (Some(url.as_str()), token.as_deref()),
             _ => (None, None),
@@ -5578,6 +5802,9 @@ impl App {
     }
 
     fn open_backend_with_args(&mut self, args: &str) {
+        if self.readonly {
+            return;
+        }
         if args.is_empty() {
             self.open_backend();
             return;
@@ -5606,6 +5833,9 @@ impl App {
     }
 
     pub fn handle_backend_action(&mut self, action: BackendAction) {
+        if self.readonly {
+            return;
+        }
         match action {
             BackendAction::Close => self.dialog = None,
             BackendAction::ConnectTemporary { url, token } => {
@@ -5677,6 +5907,9 @@ impl App {
     }
 
     fn set_message_window(&mut self, args: &str) {
+        if self.readonly {
+            return;
+        }
         let trimmed = args.trim();
         if trimmed.is_empty() {
             if self.message_window_size == 0 {
@@ -5889,6 +6122,9 @@ impl App {
     }
 
     pub fn switch_backend(&mut self, target: BackendTarget, source: BackendSource) {
+        if self.readonly {
+            return;
+        }
         let label = match &target {
             BackendTarget::Auto => "local backend".to_string(),
             BackendTarget::Explicit { url, .. } => url.clone(),
@@ -6005,7 +6241,10 @@ impl App {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for s in &self.live {
-            if !s.live || s.attached != 0 || self.current.as_deref() == Some(s.id.as_str()) {
+            if !s.live
+                || (!self.readonly && s.attached != 0)
+                || self.current.as_deref() == Some(s.id.as_str())
+            {
                 continue;
             }
             if let Some((pid, label)) =
@@ -6262,6 +6501,14 @@ impl App {
     }
 
     pub(crate) fn switch_to_session(&mut self, sid: &str) {
+        if self.readonly {
+            if self.live.iter().any(|s| s.live && s.id == sid) {
+                self.zoom(sid);
+            } else {
+                self.toasts.warn("Session is not live");
+            }
+            return;
+        }
         if self.current.as_deref() != Some(sid) {
             self.attach_fg(sid);
         } else if self.mode == Mode::Watch {
@@ -6623,6 +6870,9 @@ impl App {
     }
 
     pub fn toggle_watch(&mut self) {
+        if self.readonly {
+            return;
+        }
         match self.mode {
             Mode::Chat => {
                 self.mode = Mode::Watch;
@@ -6666,8 +6916,29 @@ impl App {
         self.sync_watch();
     }
 
-    /// Zoom a tile: attach it as foreground.
+    /// Zoom a tile: attach it as foreground (or open read-only zoomed view in observer mode).
     pub fn zoom(&mut self, sid: &str) {
+        if self.readonly {
+            let Some(info) = self.live.iter().find(|s| s.live && s.id == sid).cloned() else {
+                self.toasts.warn("Session is not live");
+                return;
+            };
+            let sid = info.id.clone();
+            self.clear_selection();
+            self.clear_scrub();
+            self.clear_autocomplete();
+            self.watch.zoom = Some(sid.clone());
+            self.set_watch_focus(Some(sid.clone()));
+            if !self.views.contains_key(&sid) && !self.attaching.contains(&sid) {
+                let window_size = self.message_window_size;
+                self.views.insert(
+                    sid.clone(),
+                    SessionView::new(info, false).with_message_window_size(window_size),
+                );
+                self.send_attach(sid, false);
+            }
+            return;
+        }
         let sid = sid.to_string();
         self.clear_selection();
         self.clear_autocomplete();
@@ -6678,8 +6949,18 @@ impl App {
         self.sync_watch();
     }
 
+    /// Exits observer zoomed view back to the split grid.
+    pub fn unzoom(&mut self) {
+        self.watch.zoom = None;
+        self.clear_selection();
+        self.clear_scrub();
+    }
+
     /// Enter in the main editor.
     pub fn submit(&mut self) {
+        if self.readonly {
+            return;
+        }
         let raw = self.editor.text.clone();
         let trimmed = raw.trim();
         if trimmed.is_empty() && self.editor.images.is_empty() {
@@ -6742,6 +7023,9 @@ impl App {
 
     /// Submits the input of focused split-view tile `tile`. Returns true if handled as a command/shell/typo.
     pub fn submit_tile_command(&mut self, tile: &str) -> bool {
+        if self.readonly {
+            return false;
+        }
         let (raw, has_images, first_is_bound, has_commands) = {
             let Some(ed) = self.watch.inputs.get(tile) else {
                 return false;
@@ -7030,6 +7314,12 @@ impl App {
     }
 
     fn update_autocomplete_inner(&mut self, explicit_tab: bool) {
+        if self.readonly {
+            self.files_due = None;
+            self.shell_complete_due = None;
+            self.ac = None;
+            return;
+        }
         if self.suppress_ac {
             self.ac = None;
             self.shell_tab_requested = false;
@@ -7774,6 +8064,9 @@ impl App {
     }
 
     fn ensure_history_loaded(&mut self) {
+        if self.readonly {
+            return;
+        }
         if self.history_loaded || self.history_inflight || !self.connected {
             return;
         }
@@ -7820,7 +8113,11 @@ impl App {
     }
 
     fn send_resolve_sessions(&mut self, queries: Vec<String>) {
-        if queries.is_empty() || !self.connected || self.resolve_sessions_unsupported {
+        if self.readonly
+            || queries.is_empty()
+            || !self.connected
+            || self.resolve_sessions_unsupported
+        {
             return;
         }
         let generation = self.resolve_sessions_gen;
@@ -7846,7 +8143,7 @@ impl App {
     }
 
     fn request_resolve_sessions_for(&mut self, msgs: &[Message]) {
-        if !self.connected || self.resolve_sessions_unsupported {
+        if self.readonly || !self.connected || self.resolve_sessions_unsupported {
             return;
         }
         let queries = self.collect_unresolved_session_queries(msgs.iter());
@@ -7854,7 +8151,7 @@ impl App {
     }
 
     fn request_resolve_sessions_for_loaded_views(&mut self) {
-        if !self.connected || self.resolve_sessions_unsupported {
+        if self.readonly || !self.connected || self.resolve_sessions_unsupported {
             return;
         }
         let mut keys: Vec<&str> = self.views.keys().map(String::as_str).collect();
@@ -8118,7 +8415,13 @@ impl App {
     fn shown_session_ids(&self) -> Vec<String> {
         match self.mode {
             Mode::Chat => self.current.iter().cloned().collect(),
-            Mode::Watch => self.watch.tiles.iter().map(|(s, _)| s.clone()).collect(),
+            Mode::Watch => {
+                if let Some(z) = &self.watch.zoom {
+                    vec![z.clone()]
+                } else {
+                    self.watch.tiles.iter().map(|(s, _)| s.clone()).collect()
+                }
+            }
         }
     }
 

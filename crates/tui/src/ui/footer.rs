@@ -34,6 +34,8 @@ pub struct StatusCtx<'a> {
     pub message_pos: Option<(u64, u64)>,
     /// Subtle compact update indicator (e.g. `↑ v0.2.7` or `↓ updating`).
     pub update_hint: Option<String>,
+    pub readonly: bool,
+    pub zoomed: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -113,6 +115,66 @@ pub fn draw_status(buf: &mut Buffer, area: Rect, cx: &StatusCtx<'_>) -> StatusRe
             "● disconnected — reconnecting…"
         };
         left.push(Span::styled(label, theme::fg(theme::ERROR)));
+    } else if cx.readonly {
+        left.push(Span::styled(
+            " [Observer] ",
+            Style::new()
+                .fg(theme::PANEL)
+                .bg(theme::INFO)
+                .add_modifier(Modifier::BOLD),
+        ));
+        if cx.zoomed {
+            left.push(Span::styled(" Read-only", theme::muted()));
+            if !cx.cwd.is_empty() {
+                left.push(Span::styled(
+                    format!(" · {}", text::tilde(cx.cwd)),
+                    theme::muted(),
+                ));
+            }
+            if let Some(v) = cx.view {
+                left.push(Span::styled("  ", theme::muted()));
+                label_span_idx = Some(left.len());
+                left.push(Span::styled(
+                    crate::util::session_label(&v.info),
+                    theme::text(),
+                ));
+                let now = ref_proto::now_ms();
+                let (s, c) = status_label(v, cx.tick, now);
+                if !s.is_empty() {
+                    left.push(Span::styled(format!("  {s}"), theme::fg(c)));
+                }
+            }
+        } else {
+            left.push(Span::styled(
+                format!(" · Read-only · {}", cx.watch_count),
+                theme::muted(),
+            ));
+            if let Some((p, n)) = cx.page
+                && n > 1
+            {
+                left.push(Span::styled(
+                    format!(" · page {}/{n}", p + 1),
+                    theme::muted(),
+                ));
+            }
+            if let Some((label, active)) = &cx.watch_filter_pill {
+                left.push(Span::raw("  "));
+                let x = area.x + text::spans_width(&left) as u16;
+                let w = text::width(label) as u16;
+                let st = if *active {
+                    Style::new()
+                        .fg(theme::PANEL)
+                        .bg(theme::ACCENT)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(theme::MUTED).bg(theme::ELEMENT)
+                };
+                left.push(Span::styled(label.clone(), st));
+                if w > 0 {
+                    pill_candidate = Some((x, w));
+                }
+            }
+        }
     } else if cx.watch_mode {
         left.push(Span::styled(
             "◫ background sessions",
@@ -167,7 +229,11 @@ pub fn draw_status(buf: &mut Buffer, area: Rect, cx: &StatusCtx<'_>) -> StatusRe
     if cx.leader {
         left.push(Span::styled("   ctrl+x ", theme::bold(theme::PRIMARY)));
         left.push(Span::styled(
-            "n new · l sessions · k close · m models · a agents · w watch · h help",
+            if cx.readonly {
+                "t thinking · d details · q quit"
+            } else {
+                "n new · l sessions · k close · m models · a agents · w watch · h help"
+            },
             theme::muted(),
         ));
     } else if let Some((h, c)) = &cx.hint {
@@ -175,6 +241,17 @@ pub fn draw_status(buf: &mut Buffer, area: Rect, cx: &StatusCtx<'_>) -> StatusRe
             format!("   {h}"),
             theme::fg(*c).add_modifier(Modifier::BOLD),
         ));
+    } else if cx.readonly {
+        let hint_text = if cx.zoomed {
+            "   ↑↓/pgup/pgdn scroll · esc grid · q quit"
+        } else if cx.watch_count > 0 && !cx.watch_focused {
+            "   arrows/tab focus · f filter · wheel/pgup scroll · q quit"
+        } else if cx.watch_count > 0 {
+            "   enter/z zoom · pgup/pgdn scroll · esc unfocus · q quit"
+        } else {
+            "   q quit"
+        };
+        left.push(Span::styled(hint_text, theme::fg(theme::DIM)));
     } else if cx.shell_mode {
         left.push(Span::styled("   esc exit shell mode", theme::muted()));
     } else if cx.watch_mode && cx.watch_count > 0 && !cx.watch_focused {
@@ -193,14 +270,16 @@ pub fn draw_status(buf: &mut Buffer, area: Rect, cx: &StatusCtx<'_>) -> StatusRe
     }
     let mut right: Vec<Span<'static>> = Vec::new();
     let mut jump_width: Option<u16> = None;
-    if !cx.watch_mode {
+    if !cx.watch_mode || cx.zoomed {
         if let Some((cur, total)) = cx.message_pos
             && total > 0
         {
             let label = format!("{cur}/{total}");
             let w = text::width(&label) as u16;
             if w > 0 {
-                jump_width = Some(w);
+                if !cx.readonly {
+                    jump_width = Some(w);
+                }
                 right.push(Span::styled(label, theme::muted()));
                 right.push(Span::raw("  "));
             }
@@ -214,17 +293,22 @@ pub fn draw_status(buf: &mut Buffer, area: Rect, cx: &StatusCtx<'_>) -> StatusRe
         }
     }
     let mut update_offset: Option<(usize, u16)> = None;
-    if let Some(hint) = &cx.update_hint {
-        let off = text::spans_width(&right);
-        let w = text::width(hint) as u16;
-        if w > 0 {
-            update_offset = Some((off, w));
+    if !cx.readonly {
+        if let Some(hint) = &cx.update_hint {
+            let off = text::spans_width(&right);
+            let w = text::width(hint) as u16;
+            if w > 0 {
+                update_offset = Some((off, w));
+            }
+            right.push(Span::styled(hint.clone(), theme::fg(theme::PRIMARY)));
+            right.push(Span::raw("  "));
         }
-        right.push(Span::styled(hint.clone(), theme::fg(theme::PRIMARY)));
-        right.push(Span::raw("  "));
+        right.push(Span::styled("ctrl+p ", theme::text()));
+        right.push(Span::styled("commands ", theme::muted()));
+    } else {
+        right.push(Span::styled("q ", theme::text()));
+        right.push(Span::styled("quit ", theme::muted()));
     }
-    right.push(Span::styled("ctrl+p ", theme::text()));
-    right.push(Span::styled("commands ", theme::muted()));
     let rw_usize = text::spans_width(&right);
     if let Some(idx) = label_span_idx {
         const FOOTER_MIN_GAP: usize = 2;

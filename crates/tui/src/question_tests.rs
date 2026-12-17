@@ -622,7 +622,7 @@ fn the_title_names_the_session_when_several_are_shown() {
     let mut view = crate::ui::question::QuestionView::new(&request(vec![first_file()]));
     let area = ratatui::layout::Rect::new(0, 0, 100, 30);
     let mut buf = ratatui::buffer::Buffer::empty(area);
-    view.draw(&mut buf, area, Some("docs-writer"));
+    view.draw(&mut buf, area, Some("docs-writer"), false);
     let top = (0..30)
         .map(|y| {
             (0..100)
@@ -733,7 +733,7 @@ fn reconnect_after_drop(
     rx: &mut UnboundedReceiver<ClientFrame>,
     pending: Vec<QuestionRequest>,
 ) {
-    app.on_net(NetEvent::Connected);
+    app.on_net(NetEvent::Connected { readonly: false });
     let attach = sent(rx)
         .into_iter()
         .find(|f| matches!(f.req, Request::Attach { .. }))

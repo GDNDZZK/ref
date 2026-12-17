@@ -110,34 +110,36 @@ fn key(app: &mut App, k: KeyEvent) {
     {
         let m = k.modifiers;
         let alt = m.contains(ALT);
-        if (k.code == KeyCode::Enter && m.contains(CTRL) && m.contains(SHIFT) && !alt)
-            || ctrl_char(&k, 's')
-        {
-            app.reply_permission(&sid, &req.call_id, true, true);
-            return;
-        }
-        if (k.code == KeyCode::Enter && m.contains(CTRL) && !m.contains(SHIFT) && !alt)
-            || ctrl_char(&k, 'y')
-        {
-            app.reply_permission(&sid, &req.call_id, true, false);
-            return;
-        }
-        if is(&k, KeyCode::Esc, KeyModifiers::NONE) {
-            if app.ac.is_some() {
-                app.dismiss_autocomplete();
-            } else if app.active_shell_mode() {
-                match app.mode {
-                    Mode::Chat => app.exit_shell_mode(),
-                    Mode::Watch => {
-                        if let Some(f) = app.watch.focus.clone() {
-                            app.exit_watch_shell_mode(&f);
+        if !app.readonly {
+            if (k.code == KeyCode::Enter && m.contains(CTRL) && m.contains(SHIFT) && !alt)
+                || ctrl_char(&k, 's')
+            {
+                app.reply_permission(&sid, &req.call_id, true, true);
+                return;
+            }
+            if (k.code == KeyCode::Enter && m.contains(CTRL) && !m.contains(SHIFT) && !alt)
+                || ctrl_char(&k, 'y')
+            {
+                app.reply_permission(&sid, &req.call_id, true, false);
+                return;
+            }
+            if is(&k, KeyCode::Esc, KeyModifiers::NONE) {
+                if app.ac.is_some() {
+                    app.dismiss_autocomplete();
+                } else if app.active_shell_mode() {
+                    match app.mode {
+                        Mode::Chat => app.exit_shell_mode(),
+                        Mode::Watch => {
+                            if let Some(f) = app.watch.focus.clone() {
+                                app.exit_watch_shell_mode(&f);
+                            }
                         }
                     }
+                } else {
+                    app.reply_permission(&sid, &req.call_id, false, false);
                 }
-            } else {
-                app.reply_permission(&sid, &req.call_id, false, false);
+                return;
             }
-            return;
         }
         match k.code {
             KeyCode::PageUp if !m.intersects(CTRL | ALT) => {
@@ -162,14 +164,20 @@ fn key(app: &mut App, k: KeyEvent) {
     if app.active_permission().is_none()
         && let Some((sid, req)) = app.active_question()
     {
-        question_key(app, &sid, &req.call_id, k);
-        return;
+        if app.readonly {
+            if observer_question_key(app, k) {
+                return;
+            }
+        } else {
+            question_key(app, &sid, &req.call_id, k);
+            return;
+        }
     }
     if app.dialog.is_some() {
         dialog_key(app, k);
         return;
     }
-    if ctrl_char(&k, 'p') && app.ac.is_none() {
+    if !app.readonly && ctrl_char(&k, 'p') && app.ac.is_none() {
         app.open_palette();
         return;
     }
@@ -921,6 +929,9 @@ fn pasted_images(s: &str) -> Result<Vec<(ImageData, String)>, String> {
 }
 
 fn paste(app: &mut App, s: String) {
+    if app.readonly {
+        return;
+    }
     if let Some(Dialog::Backend(b)) = app.dialog.as_mut() {
         b.handle_paste(&s);
         return;
@@ -1047,6 +1058,10 @@ fn edit_watch_input(app: &mut App, f: String, k: &KeyEvent) {
 }
 
 fn watch_key(app: &mut App, k: KeyEvent) {
+    if app.readonly {
+        observer_key(app, k);
+        return;
+    }
     let m = k.modifiers;
     let tiles: Vec<String> = app.watch.tiles.iter().map(|t| t.0.clone()).collect();
     let all = app.tile_ids();
@@ -1319,48 +1334,86 @@ fn mouse(app: &mut App, me: MouseEvent) {
     let pos = Position::new(x, y);
     // Permission modal.
     if let Some((sid, req, _)) = app.active_permission() {
-        match me.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(a) = app.perm.as_ref().and_then(|p| p.button_at(x, y)) {
-                    match a {
-                        PermissionAction::AllowOnce => {
-                            app.reply_permission(&sid, &req.call_id, true, false)
-                        }
-                        PermissionAction::AllowAlways => {
-                            app.reply_permission(&sid, &req.call_id, true, true)
-                        }
-                        PermissionAction::Deny => {
-                            app.reply_permission(&sid, &req.call_id, false, false)
+        if app.readonly {
+            let inside = app.perm.as_ref().is_some_and(|p| p.rect.contains(pos));
+            if inside {
+                match me.kind {
+                    MouseEventKind::ScrollUp => scroll_perm(app, -WHEEL_SCROLL_ROWS),
+                    MouseEventKind::ScrollDown => scroll_perm(app, WHEEL_SCROLL_ROWS),
+                    MouseEventKind::Down(MouseButton::Left) => {}
+                    _ => app.dirty = false,
+                }
+                return;
+            }
+        } else {
+            match me.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(a) = app.perm.as_ref().and_then(|p| p.button_at(x, y)) {
+                        match a {
+                            PermissionAction::AllowOnce => {
+                                app.reply_permission(&sid, &req.call_id, true, false)
+                            }
+                            PermissionAction::AllowAlways => {
+                                app.reply_permission(&sid, &req.call_id, true, true)
+                            }
+                            PermissionAction::Deny => {
+                                app.reply_permission(&sid, &req.call_id, false, false)
+                            }
                         }
                     }
                 }
+                MouseEventKind::ScrollUp => scroll_perm(app, -WHEEL_SCROLL_ROWS),
+                MouseEventKind::ScrollDown => scroll_perm(app, WHEEL_SCROLL_ROWS),
+                _ => app.dirty = false,
             }
-            MouseEventKind::ScrollUp => scroll_perm(app, -WHEEL_SCROLL_ROWS),
-            MouseEventKind::ScrollDown => scroll_perm(app, WHEEL_SCROLL_ROWS),
-            _ => app.dirty = false,
+            return;
         }
-        return;
     }
     if let Some((sid, req)) = app.active_question() {
-        match me.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(outcome) = app.question.as_mut().map(|q| q.click(x, y)) {
-                    finish_question(app, &sid, &req.call_id, outcome);
+        if app.readonly {
+            let inside = app.question.as_ref().is_some_and(|q| q.rect.contains(pos));
+            if inside {
+                match me.kind {
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if let Some(q) = app.question.as_mut() {
+                            q.click_tab(x, y);
+                        }
+                    }
+                    MouseEventKind::ScrollUp => {
+                        if let Some(q) = app.question.as_mut() {
+                            q.wheel(-WHEEL_SCROLL_ROWS);
+                        }
+                    }
+                    MouseEventKind::ScrollDown => {
+                        if let Some(q) = app.question.as_mut() {
+                            q.wheel(WHEEL_SCROLL_ROWS);
+                        }
+                    }
+                    _ => app.dirty = false,
                 }
+                return;
             }
-            MouseEventKind::ScrollUp => {
-                if let Some(q) = app.question.as_mut() {
-                    q.wheel(-WHEEL_SCROLL_ROWS);
+        } else {
+            match me.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(outcome) = app.question.as_mut().map(|q| q.click(x, y)) {
+                        finish_question(app, &sid, &req.call_id, outcome);
+                    }
                 }
-            }
-            MouseEventKind::ScrollDown => {
-                if let Some(q) = app.question.as_mut() {
-                    q.wheel(WHEEL_SCROLL_ROWS);
+                MouseEventKind::ScrollUp => {
+                    if let Some(q) = app.question.as_mut() {
+                        q.wheel(-WHEEL_SCROLL_ROWS);
+                    }
                 }
+                MouseEventKind::ScrollDown => {
+                    if let Some(q) = app.question.as_mut() {
+                        q.wheel(WHEEL_SCROLL_ROWS);
+                    }
+                }
+                _ => app.dirty = false,
             }
-            _ => app.dirty = false,
+            return;
         }
-        return;
     }
     let dbl_in_stash = matches!(app.dialog, Some(Dialog::Stash(_)))
         && matches!(me.kind, MouseEventKind::Down(MouseButton::Left))
@@ -1452,7 +1505,8 @@ fn mouse(app: &mut App, me: MouseEvent) {
         }
         return;
     }
-    if matches!(me.kind, MouseEventKind::Down(MouseButton::Left))
+    if !app.readonly
+        && matches!(me.kind, MouseEventKind::Down(MouseButton::Left))
         && app.switch_backend_rects.iter().any(|r| r.contains(pos))
     {
         app.open_backend();
@@ -1749,14 +1803,21 @@ fn autocomplete_mouse(app: &mut App, me: MouseEvent) -> bool {
 }
 
 fn watch_mouse(app: &mut App, me: MouseEvent) {
-    if autocomplete_mouse(app, me) {
+    if app.readonly
+        && let Some(zoom_sid) = app.watch.zoom.clone()
+    {
+        observer_zoom_mouse(app, me, &zoom_sid);
+        return;
+    }
+    if !app.readonly && autocomplete_mouse(app, me) {
         return;
     }
     let (x, y) = (me.column, me.row);
     let pos = Position::new(x, y);
     let inside = |r: &Rect| r.contains(pos);
     // Handle active drag/release in the focused tile's single-line input first.
-    if let Some(f) = app.watch.focus.clone()
+    if !app.readonly
+        && let Some(f) = app.watch.focus.clone()
         && let Some(tr) = app
             .watch
             .tiles
@@ -1894,9 +1955,10 @@ fn watch_mouse_down(app: &mut App, tile: Option<(String, Rect)>, x: u16, y: u16)
         app.cycle_watch_filter();
         return;
     }
-    if app
-        .status_update_rect
-        .is_some_and(|r| r.contains(Position::new(x, y)))
+    if !app.readonly
+        && app
+            .status_update_rect
+            .is_some_and(|r| r.contains(Position::new(x, y)))
     {
         app.clear_selection();
         app.open_releases_dialog();
@@ -1909,7 +1971,8 @@ fn watch_mouse_down(app: &mut App, tile: Option<(String, Rect)>, x: u16, y: u16)
         return;
     };
     let already_focused = app.watch.focus.as_deref() == Some(sid.as_str());
-    let in_focused_input = already_focused
+    let in_focused_input = !app.readonly
+        && already_focused
         && tr.height >= 5
         && y == tr.y + tr.height - 2
         && x > tr.x
@@ -1957,7 +2020,7 @@ fn watch_mouse_down(app: &mut App, tile: Option<(String, Rect)>, x: u16, y: u16)
             .is_some_and(|p| matches!(p, ref_proto::Part::Tool { .. }))
     };
     let handled = match hit {
-        Some(Hit::Toggle { msg, part }) if is_tool(app, &msg, part) => {
+        Some(Hit::Toggle { msg, part }) if app.readonly || is_tool(app, &msg, part) => {
             if let Some(v) = app.views.get_mut(&sid) {
                 v.chat.toggle(&msg, part);
             }
@@ -1969,19 +2032,27 @@ fn watch_mouse_down(app: &mut App, tile: Option<(String, Rect)>, x: u16, y: u16)
             }
             true
         }
-        Some(Hit::Unqueue { key }) => {
+        Some(Hit::Copy { msg }) if app.readonly => {
+            app.copy_message(&sid, &msg);
+            true
+        }
+        Some(Hit::OpenSession { session_id, target }) if app.readonly => {
+            app.switch_to_session_target(&session_id, target);
+            true
+        }
+        Some(Hit::Unqueue { key }) if !app.readonly => {
             app.unqueue(&sid, key);
             true
         }
-        Some(Hit::RetryNow) => {
+        Some(Hit::RetryNow) if !app.readonly => {
             app.retry_now(&sid);
             true
         }
-        Some(Hit::RunToolNow { call_id }) => {
+        Some(Hit::RunToolNow { call_id }) if !app.readonly => {
             app.run_tool_now(&sid, Some(call_id));
             true
         }
-        Some(Hit::CancelDelayedTool) => {
+        Some(Hit::CancelDelayedTool) if !app.readonly => {
             app.abort(&sid);
             app.toasts.info("Cancelled delayed tool call");
             true
@@ -2031,4 +2102,311 @@ fn watch_mouse_down(app: &mut App, tile: Option<(String, Rect)>, x: u16, y: u16)
 /// Updates autocomplete after accepting a completion that drills down or expects arguments.
 fn refresh_autocomplete_after_accept(app: &mut App) {
     app.update_autocomplete();
+}
+
+fn scroll_sid(app: &mut App, sid: &str, f: impl FnOnce(&mut chat::ChatState)) {
+    if let Some(v) = app.views.get_mut(sid) {
+        f(&mut v.chat);
+    }
+}
+
+fn observer_question_key(app: &mut App, k: KeyEvent) -> bool {
+    let plain = k.modifiers.difference(SHIFT).is_empty();
+    let delta = match k.code {
+        KeyCode::Tab | KeyCode::Right if plain => {
+            browse_question_tab(app, 1);
+            return true;
+        }
+        KeyCode::BackTab | KeyCode::Left if plain => {
+            browse_question_tab(app, -1);
+            return true;
+        }
+        KeyCode::PageUp if !k.modifiers.intersects(CTRL | ALT) => -PAGE_ROWS,
+        KeyCode::PageDown if !k.modifiers.intersects(CTRL | ALT) => PAGE_ROWS,
+        KeyCode::Up if plain => -1,
+        KeyCode::Down if plain => 1,
+        _ => return false,
+    };
+    if let Some(q) = app.question.as_mut() {
+        q.wheel(delta);
+    }
+    true
+}
+
+fn browse_question_tab(app: &mut App, delta: isize) {
+    if let Some(q) = app.question.as_mut() {
+        q.browse_tab(delta);
+    }
+}
+
+fn observer_key(app: &mut App, k: KeyEvent) {
+    if ctrl_char(&k, 'c') || is(&k, KeyCode::Char('q'), KeyModifiers::NONE) {
+        app.quit = true;
+        return;
+    }
+    if k.code == KeyCode::Char('?') && !k.modifiers.intersects(CTRL | ALT) {
+        app.open_help();
+        return;
+    }
+    if ctrl_char(&k, 'l') {
+        app.force_clear = true;
+        return;
+    }
+    if let Some(sid) = app.watch.zoom.clone() {
+        observer_zoom_key(app, &sid, k);
+        return;
+    }
+    let m = k.modifiers;
+    let tiles: Vec<String> = app.watch.tiles.iter().map(|t| t.0.clone()).collect();
+    let all = app.tile_ids();
+    let focus_idx = app
+        .watch
+        .focus
+        .as_ref()
+        .and_then(|f| tiles.iter().position(|t| t == f));
+    let dir = match k.code {
+        KeyCode::Left if m.is_empty() || m.intersects(CTRL | ALT) => Some((-1, 0)),
+        KeyCode::Right if m.is_empty() || m.intersects(CTRL | ALT) => Some((1, 0)),
+        KeyCode::Up if m.is_empty() || m.intersects(CTRL | ALT) => Some((0, -1)),
+        KeyCode::Down if m.is_empty() || m.intersects(CTRL | ALT) => Some((0, 1)),
+        KeyCode::Char('h') if m.is_empty() => Some((-1, 0)),
+        KeyCode::Char('l') if m.is_empty() => Some((1, 0)),
+        KeyCode::Char('k') if m.is_empty() => Some((0, -1)),
+        KeyCode::Char('j') if m.is_empty() => Some((0, 1)),
+        _ => None,
+    };
+    if let Some((dx, dy)) = dir {
+        let rects: Vec<_> = app.watch.tiles.iter().map(|t| t.1).collect();
+        if let Some(i) = focus_idx.and_then(|i| split::neighbor(&rects, i, dx, dy)) {
+            app.set_watch_focus(Some(tiles[i].clone()));
+        } else if focus_idx.is_none() && !tiles.is_empty() {
+            app.set_watch_focus(Some(tiles[0].clone()));
+        } else {
+            app.dirty = false;
+        }
+        return;
+    }
+    if ctrl_char(&k, 'n') || is(&k, KeyCode::Char(']'), KeyModifiers::NONE) {
+        step_watch_page(app, &all, true);
+        return;
+    }
+    if ctrl_char(&k, 'b') || is(&k, KeyCode::Char('['), KeyModifiers::NONE) {
+        step_watch_page(app, &all, false);
+        return;
+    }
+    if ctrl_char(&k, 'o')
+        || is(&k, KeyCode::Enter, KeyModifiers::NONE)
+        || is(&k, KeyCode::Char('z'), KeyModifiers::NONE)
+    {
+        if let Some(f) = app.watch.focus.clone() {
+            app.zoom(&f);
+        }
+        return;
+    }
+    match k.code {
+        KeyCode::Char('f') if m.is_empty() => app.cycle_watch_filter(),
+        KeyCode::Tab | KeyCode::BackTab => {
+            step_watch_focus(app, &tiles, &all, k.code == KeyCode::BackTab);
+        }
+        KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End
+            if tile_scroll_key(app, &k) => {}
+        KeyCode::Up | KeyCode::Down if m == SHIFT && tile_scroll_key(app, &k) => {}
+        KeyCode::Esc => {
+            if app.has_selection() {
+                app.clear_selection();
+            } else if app.watch.focus.is_some() {
+                app.set_watch_focus(None);
+            } else {
+                app.dirty = false;
+            }
+        }
+        _ => app.dirty = false,
+    }
+}
+
+fn observer_zoom_key(app: &mut App, sid: &str, k: KeyEvent) {
+    let m = k.modifiers;
+    if ctrl_char(&k, 'o') || is(&k, KeyCode::Char('z'), KeyModifiers::NONE) {
+        app.unzoom();
+        return;
+    }
+    match k.code {
+        KeyCode::Esc => {
+            if app.has_selection() {
+                app.clear_selection();
+            } else {
+                app.unzoom();
+            }
+        }
+        KeyCode::Up | KeyCode::Char('k') if !m.intersects(CTRL | ALT) => {
+            scroll_sid(app, sid, |c| c.scroll_by(-1, false));
+        }
+        KeyCode::Down | KeyCode::Char('j') if !m.intersects(CTRL | ALT) => {
+            scroll_sid(app, sid, |c| c.scroll_by(1, false));
+        }
+        KeyCode::PageUp => scroll_sid(app, sid, |c| c.page(-1, false)),
+        KeyCode::PageDown => scroll_sid(app, sid, |c| c.page(1, false)),
+        KeyCode::Char(' ') if m.is_empty() => scroll_sid(app, sid, |c| c.page(1, false)),
+        KeyCode::Char('u') if m == CTRL | ALT || m == CTRL => {
+            scroll_sid(app, sid, |c| c.page(-1, m.contains(ALT)));
+        }
+        KeyCode::Char('d') if m == CTRL | ALT || m == CTRL => {
+            scroll_sid(app, sid, |c| c.page(1, m.contains(ALT)));
+        }
+        KeyCode::Char('y') if m == CTRL | ALT => scroll_sid(app, sid, |c| c.scroll_by(-1, false)),
+        KeyCode::Char('e') if m == CTRL | ALT => scroll_sid(app, sid, |c| c.scroll_by(1, false)),
+        KeyCode::Home => scroll_sid(app, sid, |c| c.scroll_to_top()),
+        KeyCode::Char('g') if m.is_empty() || m == CTRL => {
+            scroll_sid(app, sid, |c| c.scroll_to_top());
+        }
+        KeyCode::End | KeyCode::Char('G') => app.scroll_to_latest(sid, true),
+        KeyCode::Char('g') if m == CTRL | ALT => app.scroll_to_latest(sid, true),
+        _ => app.dirty = false,
+    }
+}
+
+fn step_watch_page(app: &mut App, all: &[String], next: bool) {
+    let pages = app.watch.pages.max(1);
+    let per = split::per_page(app.screen.width, app.screen.height.saturating_sub(1)).max(1);
+    let p = if next {
+        (app.watch.page + 1) % pages
+    } else {
+        (app.watch.page + pages - 1) % pages
+    };
+    app.watch.page = p;
+    app.clear_selection();
+    if app.watch.focus.is_some() {
+        app.set_watch_focus(all.get(p * per).cloned());
+    }
+}
+
+fn step_watch_focus(app: &mut App, tiles: &[String], all: &[String], back: bool) {
+    if all.is_empty() {
+        return;
+    }
+    let n = all.len() as i32;
+    let i = match app
+        .watch
+        .focus
+        .as_ref()
+        .and_then(|f| all.iter().position(|t| t == f))
+    {
+        Some(i) => (i as i32 + if back { -1 } else { 1 }).rem_euclid(n),
+        None => {
+            let page: Vec<usize> = tiles
+                .iter()
+                .filter_map(|t| all.iter().position(|a| a == t))
+                .collect();
+            let pick = if back { page.last() } else { page.first() };
+            pick.map(|&p| p as i32)
+                .unwrap_or(if back { n - 1 } else { 0 })
+        }
+    };
+    app.set_watch_focus(Some(all[i as usize].clone()));
+}
+
+fn observer_zoom_mouse(app: &mut App, me: MouseEvent, sid: &str) {
+    let (x, y) = (me.column, me.row);
+    let Some(v) = app.views.get_mut(sid) else {
+        app.dirty = false;
+        return;
+    };
+    let has_unloaded = v.more_before || v.has_newer();
+    let total = v.total_messages;
+    let c = &mut v.chat;
+    match me.kind {
+        MouseEventKind::ScrollUp => c.scroll_by(-WHEEL_SCROLL_ROWS, false),
+        MouseEventKind::ScrollDown => c.scroll_by(WHEEL_SCROLL_ROWS, false),
+        MouseEventKind::Down(MouseButton::Left) => {
+            let bar_x = c.area.x + c.area.width.saturating_sub(1);
+            if c.area.width > 0
+                && x == bar_x
+                && y >= c.area.y
+                && y < c.area.y + c.area.height
+                && c.scrollbar_shown(has_unloaded, total)
+            {
+                c.scrubbing = true;
+                c.scrub_target = Some(c.scrub_target_at(y, total));
+                c.sel = None;
+                if app.sel_owner.as_deref() == Some(sid) {
+                    app.sel_owner = None;
+                }
+                return;
+            }
+            if chat::pill_hit(c, x, y) {
+                app.scroll_to_latest(sid, true);
+                return;
+            }
+            if c.contains(x, y) {
+                let on_button = c.hit_at(x, y).is_some_and(|h| h.is_button());
+                let n = if on_button { 1 } else { click_count(app, x, y) };
+                if let Some(v) = app.views.get_mut(sid) {
+                    v.chat.mouse_down(x, y, n);
+                    if v.chat.has_selection() {
+                        app.sel_owner = Some(sid.to_string());
+                    }
+                }
+            } else {
+                app.clear_selection();
+            }
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            if c.scrubbing {
+                c.scrub_target = Some(c.scrub_target_at(y, total));
+                return;
+            }
+            c.mouse_drag(x, y);
+            if c.has_selection() {
+                app.sel_owner = Some(sid.to_string());
+            }
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            if c.scrubbing {
+                c.scrubbing = false;
+                let target = c
+                    .scrub_target
+                    .take()
+                    .unwrap_or_else(|| c.scrub_target_at(y, total));
+                app.jump_to_message(sid, target);
+                return;
+            }
+            let hit = c.mouse_up(x, y);
+            if c.has_selection() {
+                app.sel_owner = Some(sid.to_string());
+            }
+            match hit {
+                Some(Hit::Toggle { msg, part }) => {
+                    if let Some(v) = app.views.get_mut(sid) {
+                        v.chat.toggle(&msg, part);
+                    }
+                }
+                Some(Hit::ShowAll { msg, part }) => {
+                    if let Some(v) = app.views.get_mut(sid) {
+                        v.chat.show_all(&msg, part);
+                    }
+                }
+                Some(Hit::Copy { msg }) => app.copy_message(sid, &msg),
+                Some(Hit::OpenSession { session_id, target }) => {
+                    app.switch_to_session_target(&session_id, target);
+                }
+                _ => {}
+            }
+        }
+        MouseEventKind::Down(MouseButton::Right) => {
+            if !app.copy_selection() {
+                app.dirty = false;
+            }
+        }
+        MouseEventKind::Moved => {
+            let old = c.hover;
+            let new = Some((x, y));
+            let before = old.and_then(|(ox, oy)| c.hit_at(ox, oy));
+            c.hover = new;
+            let after = c.hit_at(x, y);
+            if before == after {
+                app.dirty = false;
+            }
+        }
+        _ => app.dirty = false,
+    }
 }

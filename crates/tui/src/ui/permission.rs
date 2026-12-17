@@ -64,6 +64,7 @@ impl PermissionView {
         req: &PermissionRequest,
         session_name: Option<&str>,
         queued: usize,
+        readonly: bool,
     ) {
         if screen.width < 6 || screen.height < 4 {
             self.rect = Rect::default();
@@ -148,6 +149,23 @@ impl PermissionView {
             return;
         }
         let inner_right = inner.x + inner.width;
+        if readonly {
+            let msg = text::truncate("Waiting for approval", inner.width as usize);
+            buf.set_string(inner.x, by, &msg, Style::new().fg(theme::WARNING).bg(bg));
+            if queued > 0 {
+                let q = format!("+{queued} more pending");
+                let qw = width(&q) as u16;
+                if width(&msg) as u16 + 2 + qw <= inner.width {
+                    buf.set_string(
+                        inner_right - qw,
+                        by,
+                        q,
+                        Style::new().fg(theme::MUTED).bg(bg),
+                    );
+                }
+            }
+            return;
+        }
         const PERM_FULL_BTNS_MIN_W: u16 = 58;
         const PERM_SHORT_BTNS_MIN_W: u16 = 35;
         let (btns, gap): (

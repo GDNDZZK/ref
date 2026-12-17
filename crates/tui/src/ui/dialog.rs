@@ -1029,6 +1029,68 @@ impl HelpDialog {
         }
     }
 
+    /// Read-only keybindings help for observer mode.
+    pub fn observer() -> Self {
+        const OBSERVER_KEYBINDS: &[(&str, &[(&str, &str)])] = &[
+            (
+                "Split grid",
+                &[
+                    ("arrows / hjkl / tab", "focus a live session tile"),
+                    ("enter / z / ctrl+o", "zoom into focused session"),
+                    ("f", "cycle creator filter"),
+                    ("ctrl+n / ctrl+b, ] / [", "next / previous page"),
+                    ("wheel, pgup / pgdn", "scroll focused or hovered tile"),
+                    ("esc", "clear selection / unfocus tile"),
+                ],
+            ),
+            (
+                "Zoomed view",
+                &[
+                    ("esc / z / ctrl+o", "return to split grid"),
+                    ("↑↓ / jk / pgup / pgdn", "scroll transcript"),
+                    ("home / g, end / G", "top / latest"),
+                    ("click ▸ line", "expand / collapse tool or thinking"),
+                    ("click ⧉ copy", "copy raw markdown of a message"),
+                ],
+            ),
+            (
+                "General",
+                &[
+                    ("ctrl+x t", "toggle expanded thinking"),
+                    ("ctrl+x d", "toggle expanded tool details"),
+                    ("mouse drag, ctrl+c, y", "select and copy text"),
+                    ("? / ctrl+x h", "observer help"),
+                    ("q / ctrl+c / ctrl+x q", "quit"),
+                ],
+            ),
+        ];
+        let mut lines = Vec::new();
+        for (sec, items) in OBSERVER_KEYBINDS {
+            lines.push(Line::from(Span::styled(
+                sec.to_string(),
+                theme::bold(theme::ACCENT),
+            )));
+            for (k, d) in *items {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  {k:<KEY_COLUMN_W$}"), theme::fg(theme::PRIMARY)),
+                    Span::styled(d.to_string(), theme::text()),
+                ]));
+            }
+            lines.push(Line::default());
+        }
+        HelpDialog {
+            scroll: 0,
+            opened: Instant::now(),
+            rect: Rect::default(),
+            lines,
+            max_scroll: 0,
+            title: "Observer Help".into(),
+            width: 80,
+            hint: String::new(),
+            return_to_releases: false,
+        }
+    }
+
     /// Read-only text viewer (command results). Long lines are wrapped when drawn.
     pub fn text(title: &str, body: &str) -> Self {
         let lines: Vec<Line<'static>> = body
