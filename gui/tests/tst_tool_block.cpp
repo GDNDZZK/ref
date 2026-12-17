@@ -3120,12 +3120,21 @@ void TestToolBlock::readOnlyChatViewHidesDelayedAndUndoAndPermissionButtons()
 	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
 
 	refgui::proto::Message delayedMsg = refgui::test::assistant(u"a1"_s, {refgui::test::tool(u"bash"_s, u"Sleep briefly"_s, ToolState::Delayed)}, false);
-	refgui::proto::ToolPart permTool = refgui::test::tool(u"edit"_s, u"Edit file"_s, ToolState::AwaitingPermission);
+	auto permTool = std::get<refgui::proto::ToolPart>(refgui::test::tool(u"edit"_s, u"Edit file"_s, ToolState::AwaitingPermission));
 	permTool.input = QJsonObject{{u"path"_s, u"/work/a.txt"_s}};
-	permTool.permissionPreview = refgui::proto::EditPreview{.diff = u"+hi"_s, .added = 1, .removed = 0, .truncated = false};
 	refgui::proto::Message permMsg = refgui::test::assistant(u"a2"_s, {permTool}, false);
 	ConversationModel model;
 	model.reset({refgui::test::user(u"u1"_s, u"Run"_s), delayedMsg, permMsg});
+	model.setPermission(refgui::proto::PermissionRequest{
+		.sessionId = u"s1"_s,
+		.messageId = u"a2"_s,
+		.callId = permTool.callId,
+		.tool = permTool.name,
+		.purpose = permTool.purpose,
+		.input = permTool.input,
+		.time = refgui::test::StartTime,
+		.preview = refgui::proto::EditPreview{.diff = u"+hi"_s, .added = 1, .removed = 0, .truncated = false},
+	});
 
 	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/ChatView.qml"_s));
 	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
