@@ -86,6 +86,18 @@ describe('KeyStore', () => {
     expect(store.required).toBe(true)
   })
 
+  it('clears stored and pending keys on sign out', async () => {
+    const storage = memoryStorage()
+    const store = new KeyStore(storage, fakeDerive)
+    store.setKey('first')
+    await store.rootFor(SALT)
+    store.setKey('pending')
+    store.clear()
+    expect(storage.items.size).toBe(0)
+    expect(store.hasKey()).toBe(false)
+    expect(store.required).toBe(true)
+  })
+
   it('ignores a damaged entry', async () => {
     for (const damaged of ['not json', '{"salt":1}', '{}', 'null']) {
       const storage = memoryStorage()

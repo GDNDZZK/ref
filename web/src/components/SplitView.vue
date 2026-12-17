@@ -20,6 +20,7 @@ import { tween } from '../motion/tween.ts'
 import { cornerClearance, gridHeight, tileRects, tileSpecForWidth, TILE_SPEC } from '../shell/tileLayout.ts'
 import type { Band, Rect } from '../shell/tileLayout.ts'
 import { useCommandsStore } from '../stores/commands.ts'
+import { useConnectionStore } from '../stores/connection.ts'
 import { useLayoutStore } from '../stores/layout.ts'
 import { useNoticesStore } from '../stores/notices.ts'
 import { useWorkspaceStore } from '../stores/workspace.ts'
@@ -28,6 +29,7 @@ import TextButton from './TextButton.vue'
 const props = defineProps<{ filterStacked?: boolean }>()
 const { t } = useI18n()
 const workspace = useWorkspaceStore()
+const connection = useConnectionStore()
 const commands = useCommandsStore()
 const notices = useNoticesStore()
 const layout = useLayoutStore()
@@ -276,15 +278,26 @@ function onBackgroundClick(event: MouseEvent): void {
     </TransitionGroup>
     <Transition name="empty-fade">
       <div v-if="activeTileIds.length === 0" class="empty">
-        <p>{{ workspace.splitFilter !== 'all' ? t('split.emptyFiltered') : t('split.empty') }}</p>
-        <div class="empty-actions">
-          <TextButton
-            v-if="workspace.splitFilter !== 'all'"
-            :label="t('split.showAll')"
-            @click="workspace.setSplitFilter('all')"
-          />
-          <TextButton :label="t('sidebar.newSession')" @click="newSession" />
-        </div>
+        <template v-if="connection.readonly">
+          <p class="empty-title">
+            {{ workspace.splitFilter !== 'all' ? t('split.emptyFiltered') : t('observer.waitingTitle') }}
+          </p>
+          <p v-if="workspace.splitFilter === 'all'" class="empty-hint">{{ t('observer.waitingHint') }}</p>
+          <div v-if="workspace.splitFilter !== 'all'" class="empty-actions">
+            <TextButton :label="t('split.showAll')" @click="workspace.setSplitFilter('all')" />
+          </div>
+        </template>
+        <template v-else>
+          <p>{{ workspace.splitFilter !== 'all' ? t('split.emptyFiltered') : t('split.empty') }}</p>
+          <div class="empty-actions">
+            <TextButton
+              v-if="workspace.splitFilter !== 'all'"
+              :label="t('split.showAll')"
+              @click="workspace.setSplitFilter('all')"
+            />
+            <TextButton :label="t('sidebar.newSession')" @click="newSession" />
+          </div>
+        </template>
       </div>
     </Transition>
   </div>
@@ -358,6 +371,14 @@ function onBackgroundClick(event: MouseEvent): void {
   justify-content: center;
   color: var(--text-muted);
   user-select: none;
+}
+.empty-title {
+  margin: 0 0 6px;
+}
+.empty-hint {
+  margin: 0;
+  font-size: var(--small-font-size);
+  opacity: 0.75;
 }
 .empty-actions {
   display: flex;

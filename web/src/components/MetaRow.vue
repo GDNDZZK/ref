@@ -86,7 +86,7 @@ function undo(): void {
         <span>{{ formatClock(block.time) }}</span>
       </span>
     </div>
-    <button v-if="block.canUndo" type="button" class="action" @click="undo">
+    <button v-if="block.canUndo && !connection.readonly" type="button" class="action" @click="undo">
       <Icon icon="undo-16" />{{ t('meta.undo') }}
     </button>
     <MetaCopy v-if="block.copyable" class="copy" :message-id="block.messageId" />

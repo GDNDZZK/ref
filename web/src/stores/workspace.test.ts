@@ -35,6 +35,7 @@ const connection = {
   hello: { cwd: '/server' } as { cwd?: string } | undefined,
   config: undefined as unknown,
   loadConfig: vi.fn().mockResolvedValue(undefined),
+  readonly: false,
 }
 
 vi.mock('./connection.ts', () => ({ useConnectionStore: () => connection }))
@@ -66,6 +67,7 @@ beforeEach(() => {
   connection.state = 'open'
   connection.config = { agents: [{ name: 'build' }, { name: 'plan' }, { name: 'review' }] }
   connection.loadConfig.mockReset().mockResolvedValue(undefined)
+  connection.readonly = false
 })
 
 describe('sortLive', () => {
@@ -1896,5 +1898,120 @@ describe('session resolution and target jumps', () => {
     await nextTick()
     expect(api.resolveSessions).toHaveBeenCalledTimes(2)
     expect(workspace.hasSession('ses_old_2')).toBe(true)
+  })
+})
+
+describe('observer mode (readonly)', () => {
+  it('enters split mode on connect, watches all live sessions including owner-attached ones, and skips config/history/groups', async () => {
+    connection.readonly = true
+    const s1 = session('ses_1', { attached: 2, status: { state: 'busy' } })
+    const s2 = session('ses_2', { attached: 0, parent: 'ses_1' })
+    const workspace = setup([s1, s2])
+    api.watchAll.mockResolvedValueOnce([s1, s2])
+
+    await workspace.onConnected(false, { url: 'ws://ref-web/ws', cwd: '', sessionId: 'ses_1', split: false })
+    expect(workspace.mode).toBe('split')
+    expect(workspace.tileIds).toEqual(['ses_1', 'ses_2'])
+    expect(api.watchAll).toHaveBeenCalledWith(true)
+    expect(api.attach).toHaveBeenCalledWith('ses_1', false, expect.any(Number))
+    expect(api.attach).toHaveBeenCalledWith('ses_2', false, expect.any(Number))
+    expect(api.createSession).not.toHaveBeenCalled()
+    expect(connection.loadConfig).not.toHaveBeenCalled()
+    expect(api.listHistoryPage).not.toHaveBeenCalled()
+    expect(api.listGroups).not.toHaveBeenCalled()
+  })
+
+  it('unzooms when the zoomed session disappears, ignores sidebarRunningOrder, and stays read-only on mutations', async () => {
+    connection.readonly = true
+    const s1 = session('ses_1', { attached: 1 })
+    const s2 = session('ses_2', { attached: 1 })
+    const workspace = setup([s1, s2])
+    const settings = useSettingsStore()
+    settings.update((draft) => {
+      draft.sidebarRunningOrder = ['ses_1', 'ses_missing']
+    })
+    api.watchAll.mockResolvedValueOnce([s1, s2])
+    await workspace.onConnected(false, {
+      url: 'ws://ref-web/ws',
+      cwd: '',
+      sessionId: undefined,
+      split: false,
+    })
+    workspace.zoomTile('ses_1')
+    expect(workspace.zoomedId).toBe('ses_1')
+
+    // Removing ses_1 from live unzooms automatically and does not prune sidebarRunningOrder.
+    workspace.onFrame({ kind: 'sessions', sessions: [s2] })
+    expect(workspace.zoomedId).toBeUndefined()
+    expect(settings.settings.sidebarRunningOrder).toEqual(['ses_1', 'ses_missing'])
+
+    // Mutations and history/group frames are no-ops.
+    await workspace.leaveSplit()
+    await workspace.toggleSplit()
+    expect(workspace.mode).toBe('split')
+    await workspace.newSession()
+    await workspace.closeSession('ses_2')
+    await workspace.renameSession('ses_2', 'New')
+    await workspace.setSessionPinned('ses_2', true)
+    await workspace.deleteHistory('ses_2')
+    await workspace.setModel('ses_2', { provider: 'p', model: 'm' })
+    await workspace.setAgent('ses_2', 'plan')
+    await workspace.compact('ses_2')
+    await workspace.stashAll('grp')
+    const group = { id: 'g1', name: 'G', locked: false, created_at: 1, updated_at: 1, members: [] }
+    workspace.onFrame({ kind: 'groups_changed', groups: [group] })
+    workspace.onFrame({ kind: 'history_changed' })
+    expect(workspace.groups).toEqual([])
+    expect(api.createSession).not.toHaveBeenCalled()
+    expect(api.close).not.toHaveBeenCalled()
+    expect(api.setTitle).not.toHaveBeenCalled()
+    expect(api.setPinned).not.toHaveBeenCalled()
+    expect(api.deleteSession).not.toHaveBeenCalled()
+    expect(api.setAgent).not.toHaveBeenCalled()
+    expect(api.listHistoryPage).not.toHaveBeenCalled()
+  })
+
+  it('handles cross-session openSession inside split mode without leaving split or calling resolveSessions', async () => {
+    connection.readonly = true
+    const root = session('ses_1', { attached: 1, parent: null })
+    const child = session('ses_2', { attached: 1, parent: 'ses_1' })
+    const workspace = setup([root, child])
+    api.watchAll.mockResolvedValueOnce([root, child])
+    await workspace.onConnected(false, {
+      url: 'ws://ref-web/ws',
+      cwd: '',
+      sessionId: undefined,
+      split: false,
+    })
+    workspace.setSplitFilter('user')
+    expect(workspace.tileIds).toEqual(['ses_1'])
+
+    workspace.ensureSessionResolved('ses_unknown')
+    await Promise.resolve()
+    expect(api.resolveSessions).not.toHaveBeenCalled()
+    expect(workspace.hasSession('ses_2')).toBe(true)
+    expect(workspace.hasSession('ses_unknown')).toBe(false)
+
+    await workspace.openSession('ses_2')
+    expect(workspace.mode).toBe('split')
+    expect(workspace.splitFilter).toBe('all')
+    expect(workspace.tileFocusId).toBe('ses_2')
+    expect(workspace.zoomedId).toBeUndefined()
+
+    // When zoomed, openSession switches the zoomed tile directly.
+    workspace.zoomTile('ses_2')
+    await workspace.openSession('ses_1')
+    expect(workspace.zoomedId).toBe('ses_1')
+    expect(workspace.tileFocusId).toBe('ses_1')
+  })
+
+  it('preserves split mode across ordinary backend switches and resets mode only when leaving readonly', () => {
+    const workspace = setup([session('ses_1')])
+    workspace.mode = 'split'
+    workspace.resetForBackendSwitch()
+    expect(workspace.mode).toBe('split')
+
+    workspace.resetForBackendSwitch({ resetMode: true })
+    expect(workspace.mode).toBe('single')
   })
 })

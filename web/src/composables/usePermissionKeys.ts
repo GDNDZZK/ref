@@ -11,6 +11,7 @@ import { PERMISSION_GUARD_MS } from '../components/toolLimits.ts'
 import type { ChatSession } from '../model/chatSession.ts'
 import type { QuestionRequest } from '../proto/generated'
 import { useNoticesStore } from '../stores/notices.ts'
+import { useConnectionStore } from '../stores/connection.ts'
 import { useWorkspaceStore } from '../stores/workspace.ts'
 import { Key } from '../keys.ts'
 
@@ -49,6 +50,7 @@ function isPlainEscape(event: KeyboardEvent): boolean {
 export function usePermissionKeys(): void {
   const workspace = useWorkspaceStore()
   const notices = useNoticesStore()
+  const connection = useConnectionStore()
   let armedAt = 0
 
   function focusedSession(): ChatSession | undefined {
@@ -84,6 +86,7 @@ export function usePermissionKeys(): void {
   }
 
   function onKeydown(event: KeyboardEvent): void {
+    if (connection.readonly) return
     if (event.isComposing || event.keyCode === IME_PROCESSING_KEY_CODE) return
     if (inDialog(event.target)) return
     const session = focusedSession()

@@ -5,6 +5,7 @@ import { computed, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { PermissionRequest } from '../proto/generated'
 import { stringArg } from '../model/toolContent.ts'
+import { useConnectionStore } from '../stores/connection.ts'
 import CommandBox from './CommandBox.vue'
 import DiffView from './DiffView.vue'
 import Icon from './Icon.vue'
@@ -14,6 +15,8 @@ const props = defineProps<{ request: PermissionRequest | undefined; waiting: num
 const emit = defineEmits<{ answer: [allow: boolean, always: boolean] }>()
 
 const { t } = useI18n()
+const connection = useConnectionStore()
+const readonly = computed(() => connection.readonly)
 
 // Kept while the section folds away after the answer.
 const shown = shallowRef(props.request)
@@ -80,18 +83,21 @@ const choices = computed(() => {
           <DiffView v-if="preview.diff" :diff="preview.diff" :path="path" />
         </ToolSection>
         <div class="choices">
-          <button
-            v-for="choice in choices"
-            :key="choice.label"
-            type="button"
-            class="choice"
-            :class="choice.tone"
-            @click="emit('answer', choice.allow, choice.always)"
-          >
-            <Icon :icon="choice.icon" />
-            <span class="label">{{ t(choice.label) }}</span>
-            <kbd>{{ choice.key }}</kbd>
-          </button>
+          <span v-if="readonly" class="readonly-status">{{ t('observer.waitingApproval') }}</span>
+          <template v-else>
+            <button
+              v-for="choice in choices"
+              :key="choice.label"
+              type="button"
+              class="choice"
+              :class="choice.tone"
+              @click="emit('answer', choice.allow, choice.always)"
+            >
+              <Icon :icon="choice.icon" />
+              <span class="label">{{ t(choice.label) }}</span>
+              <kbd>{{ choice.key }}</kbd>
+            </button>
+          </template>
           <span v-if="waiting > 0" class="more">{{ t('tool.moreWaiting', { count: waiting }) }}</span>
         </div>
       </div>
@@ -193,6 +199,10 @@ kbd {
 .more {
   margin-left: auto;
   color: var(--text-muted);
+  font-size: var(--small-font-size);
+}
+.readonly-status {
+  color: var(--warning-text);
   font-size: var(--small-font-size);
 }
 </style>

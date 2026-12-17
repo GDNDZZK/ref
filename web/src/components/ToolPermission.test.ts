@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 import permissionFixture from '../../../crates/proto/fixtures/session_event/permission.json'
 import { createAppI18n } from '../i18n/index.ts'
 import type { PermissionRequest } from '../proto/generated'
+import { useConnectionStore } from '../stores/connection.ts'
 import ToolPermission from './ToolPermission.vue'
 
 const BASE_REQUEST = permissionFixture.request as PermissionRequest
@@ -61,5 +62,18 @@ describe('ToolPermission', () => {
       ? ['⌘↵', '⌘⇧↵', 'Esc']
       : ['Ctrl+↵', 'Ctrl+⇧↵', 'Esc']
     expect(wrapper.findAll('.choice kbd').map((node) => node.text())).toEqual(expected)
+  })
+
+  it('shows waiting status without approval buttons in readonly mode', () => {
+    const pinia = createPinia()
+    useConnectionStore(pinia).hello = { server_version: '0.2.8', cwd: '', readonly: true }
+    const wrapper = mount(ToolPermission, {
+      props: { request: BASE_REQUEST, waiting: 1 },
+      global: { plugins: [pinia, createAppI18n(['en'])] },
+    })
+    expect(wrapper.findAll('.choice')).toHaveLength(0)
+    expect(wrapper.get('.readonly-status').text()).toBe('Waiting for the owner to approve')
+    expect(wrapper.get('.more').text()).toContain('1')
+    wrapper.unmount()
   })
 })

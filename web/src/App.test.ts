@@ -3,6 +3,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import App from './App.vue'
+import Sidebar from './components/Sidebar.vue'
 import { createAppI18n } from './i18n/index.ts'
 import { useConnectionStore } from './stores/connection.ts'
 import { useDialogsStore } from './stores/dialogs.ts'
@@ -110,6 +111,22 @@ describe('App empty workspace state', () => {
     workspace.currentId = 'ses_1'
     await nextTick()
     expect(document.title).toBe('Fix title · ref')
+    wrapper.unmount()
+  })
+
+  it('renders observer chrome (no sidebar, read-only badge, sign-out button, no split/notify) when readonly', async () => {
+    const { wrapper, connection, workspace } = mountApp()
+    connection.hello = { server_version: '0.2.8', cwd: '', readonly: true }
+    workspace.mode = 'split'
+    await nextTick()
+
+    expect(wrapper.findComponent(Sidebar).exists()).toBe(false)
+    expect(wrapper.find('.observer-badge').text()).toContain('Read-only')
+    expect(wrapper.find('.split-button').exists()).toBe(false)
+    expect(wrapper.find('.notify-button').exists()).toBe(false)
+    const signOutBtn = wrapper.get('.sign-out-button')
+    await signOutBtn.trigger('click')
+    expect(connection.keyRequired).toBe(true)
     wrapper.unmount()
   })
 })

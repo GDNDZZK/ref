@@ -28,6 +28,7 @@ const DERIVE_TIMEOUT_MS = 15_000
 // ref-web as the page sees it, keyed with the fixture's key and salt.
 class FakeRefWeb {
   static opened: FakeRefWeb[] = []
+  static readonlyInfo = false
   binaryType = 'blob'
   onopen: (() => void) | null = null
   onmessage: ((event: { data: unknown }) => void) | null = null
@@ -69,7 +70,14 @@ class FakeRefWeb {
     const { toServer, toPage } = channelKeys(ROOT, SN, cnBytes)
     this.sealer = new Sealer(toPage)
     this.opener = new Opener(toServer)
-    this.sendSealed({ version: '0.2.1', cwd: CWD, mock: false, channel_control: true })
+    const infoPayload: Record<string, unknown> = {
+      version: '0.2.1',
+      cwd: CWD,
+      mock: false,
+      channel_control: true,
+    }
+    if (FakeRefWeb.readonlyInfo) infoPayload.readonly = true
+    this.sendSealed(infoPayload)
   }
 
   private sendSealed(value: unknown, kind: typeof KIND_TEXT | typeof KIND_BINARY = KIND_TEXT): void {
@@ -87,6 +95,7 @@ async function until(condition: () => boolean): Promise<void> {
 beforeEach(() => {
   setActivePinia(createPinia())
   FakeRefWeb.opened = []
+  FakeRefWeb.readonlyInfo = false
   vi.stubGlobal('WebSocket', FakeRefWeb)
   localStorage.clear()
   keys.rejected()
@@ -203,5 +212,35 @@ describe('connection store through ref-web', () => {
     expect(connection.backendSource).toBe('saved')
     expect(connection.activeBackendUrl).toBe('ws://other-tab:9000/ws')
     await until(() => connection.state === 'open')
+  })
+
+  it('signs out by clearing the key and returning to key entry, except in direct mode', async () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ salt: fixture.salt, root: fixture.root }))
+    FakeRefWeb.readonlyInfo = true
+    const connection = useConnectionStore()
+    const beforeSwitch = vi.fn()
+    connection.onBeforeSwitch(beforeSwitch)
+    connection.start('ws://ref-web/ws')
+    await until(() => connection.state === 'open')
+    expect(connection.readonly).toBe(true)
+
+    // switchBackend is a no-op in readonly mode, so backendSource stays 'auto'.
+    connection.switchBackend({ mode: 'temporary', url: 'ws://other:9000/ws' })
+    expect(connection.backendSource).toBe('auto')
+
+    connection.signOut()
+    expect(beforeSwitch).toHaveBeenCalledTimes(1)
+    expect(beforeSwitch).toHaveBeenLastCalledWith({ leavingReadonly: true })
+    expect(connection.keyRequired).toBe(true)
+    expect(connection.readonly).toBe(false)
+    expect(connection.hello).toBeUndefined()
+    expect(connection.serverInfo).toBeUndefined()
+    expect(localStorage.getItem(STORAGE_KEY)).toBeNull()
+    expect(keys.hasKey()).toBe(false)
+
+    connection.start('ws://direct-cli/ws', '/work', { direct: true })
+    connection.keyRequired = false
+    connection.signOut()
+    expect(connection.keyRequired).toBe(false)
   })
 })

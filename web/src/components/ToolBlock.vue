@@ -21,6 +21,7 @@ import {
   toolIcon,
 } from '../model/toolContent.ts'
 import { useNoticesStore } from '../stores/notices.ts'
+import { useConnectionStore } from '../stores/connection.ts'
 import Chevron from './Chevron.vue'
 import DiffView from './DiffView.vue'
 import Icon from './Icon.vue'
@@ -38,6 +39,7 @@ const { t } = useI18n()
 const chatScroll = useChatScroll()
 const session = useChatSession()
 const notices = useNoticesStore()
+const connection = useConnectionStore()
 const now = useNow()
 const root = useTemplateRef<HTMLElement>('root')
 const header = useTemplateRef<HTMLElement>('header')
@@ -262,7 +264,7 @@ function runNow(): void {
       :waiting="Math.max(0, session.permissions.length - 1)"
       @answer="answer"
     />
-    <div v-if="showDelayed" class="delay-bar" :class="{ open: delayed }">
+    <div v-if="showDelayed && !connection.readonly" class="delay-bar" :class="{ open: delayed }">
       <div class="fold">
         <div class="section">
           <div class="choices">

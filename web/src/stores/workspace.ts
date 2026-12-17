@@ -44,6 +44,7 @@ const HISTORY_LIMIT = 200
 export const HISTORY_PAGE_SIZE = 50
 const ERROR_TOAST_MAX_CHARS = 200
 const RESOLVE_BATCH_LIMIT = 100
+const READ_ONLY_ERROR = 'read_only'
 
 // Live sessions pinned first, then in custom order, then by creation time and id.
 export function sortLive(sessions: readonly SessionInfo[], order: readonly string[] = []): SessionInfo[] {
@@ -183,7 +184,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   const current = computed(() => (currentId.value ? chat(currentId.value) : undefined))
   function isSplitTileEligible(session: SessionInfo): boolean {
-    return session.live && session.id !== currentId.value && session.attached === 0
+    return session.live && session.id !== currentId.value && (connection.readonly || session.attached === 0)
   }
 
   function matchesSplitFilter(session: SessionInfo, filter: SplitFilter): boolean {
@@ -249,6 +250,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   watch(effectiveCwd, (nextCwd, prevCwd) => {
     const skipped = skipConfigWatch
     skipConfigWatch = undefined
+    if (connection.readonly) return
     if (sidebarHistoryLoaded.value && settingsStore.settings.sidebarHistoryCurrentDir) {
       sidebarHistorySynced.value = false
       historyStaleTop.value = false
@@ -277,6 +279,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         api: () => connection.getApi(),
         notify: (level, text) => notices.push(level, text),
         draftRestored: emitDraftRestored,
+        readonly: () => connection.readonly,
       },
       info,
     )
@@ -376,7 +379,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   async function flushResolveQueue(): Promise<void> {
     resolveFlushScheduled = false
     if (queuedResolveQueries.size === 0) return
-    if (resolveUnsupported || connection.state !== 'open' || !historyLoaded.value) {
+    if (connection.readonly || resolveUnsupported || connection.state !== 'open' || !historyLoaded.value) {
       queuedResolveQueries.clear()
       return
     }
@@ -410,7 +413,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   function ensureSessionResolved(query: string | undefined): void {
     const trimmed = query?.trim()
     if (!trimmed) return
-    if (resolveUnsupported || connection.state !== 'open' || !historyLoaded.value) return
+    if (connection.readonly || resolveUnsupported || connection.state !== 'open' || !historyLoaded.value) {
+      return
+    }
     if (isLocallyResolvedOrAmbiguous(trimmed)) return
     if (Object.hasOwn(resolvedSessions.value, trimmed)) return
     if (resolvingQueries.has(trimmed) || queuedResolveQueries.has(trimmed)) return
@@ -430,6 +435,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const liveMatches = live.value.filter((session) => session.name === query)
     if (liveMatches.length === 1) return liveMatches[0]!.id
     if (liveMatches.length > 1) return undefined
+    if (connection.readonly) return undefined
     if (history.value.some((session) => session.id === query)) return query
     const historyMatches = history.value.filter((session) => session.name === query)
     if (historyMatches.length === 1) return historyMatches[0]!.id
@@ -445,11 +451,28 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const query = id?.trim()
     if (!query) return false
     if (live.value.some((session) => session.id === query)) return true
+    if (connection.readonly) return false
     if (history.value.some((session) => session.id === query)) return true
     if (Object.hasOwn(resolvedSessions.value, query)) {
       return resolvedSessions.value[query] === query
     }
     return false
+  }
+
+  // Focuses or switches the zoomed tile to a live session in observer split view without foreground attach.
+  async function openReadonly(id: string, mine: number, target?: SessionJumpTarget): Promise<void> {
+    if (mine !== latestOpen) return
+    if (!live.value.some((session) => session.id === id)) return
+    if (!tileIds.value.includes(id)) splitFilter.value = 'all'
+    if (!tileIds.value.includes(id)) return
+    await syncTiles()
+    if (mine !== latestOpen) return
+    const session = chat(id)
+    if (session.attachment === 'detached') await session.attach(false)
+    if (mine !== latestOpen) return
+    if (!(await applyJumpTarget(session, target, mine, false))) return
+    tileFocusId.value = id
+    if (zoomedId.value !== undefined) zoomedId.value = id
   }
 
   // Makes `id` the open session, attached in the foreground. The one shown before is detached.
@@ -458,9 +481,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   function openSession(id: string, target?: SessionJumpTarget): Promise<void> {
     const mine = ++latestOpen
     latestOpenTarget = id
-    const run = openChain.then(() =>
-      mode.value === 'split' ? openFromSplit(id, mine, target) : openOne(id, mine, target),
-    )
+    const run = openChain.then(() => {
+      if (connection.readonly) return openReadonly(id, mine, target)
+      return mode.value === 'split' ? openFromSplit(id, mine, target) : openOne(id, mine, target)
+    })
     openChain = run.catch(() => undefined)
     return run
   }
@@ -555,6 +579,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function newSession(options: NewSessionOptions = {}): Promise<string> {
+    if (connection.readonly) return ''
     const info = await connection.getApi().createSession(options.cwd ?? cwd.value, options)
     cwd.value = info.cwd
     live.value = sortLive(
@@ -568,6 +593,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   async function detachCurrent(): Promise<void> {
     latestOpen++
     latestOpenTarget = undefined
+    if (connection.readonly) {
+      if (zoomedId.value) unzoom()
+      return
+    }
     if (mode.value === 'split') {
       if (zoomedId.value) unzoom()
       const previousId = currentId.value
@@ -601,11 +630,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     chats.delete(id)
     for (const listener of goneListeners) listener(id)
     live.value = live.value.filter((session) => session.id !== id)
-    if (historyAtTop.value) {
-      void refreshAllHistory().catch(notices.pushError)
-    } else {
-      historyStaleTop.value = true
-      void refreshHistory().catch(notices.pushError)
+    if (!connection.readonly) {
+      if (historyAtTop.value) {
+        void refreshAllHistory().catch(notices.pushError)
+      } else {
+        historyStaleTop.value = true
+        void refreshHistory().catch(notices.pushError)
+      }
     }
     if (zoomedId.value === id) zoomedId.value = undefined
     if (currentId.value !== id) return
@@ -616,11 +647,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function closeSession(id: string): Promise<void> {
+    if (connection.readonly) return
     await connection.getApi().close(id)
     await discard(id)
   }
 
   async function renameSession(id: string, title: string): Promise<void> {
+    if (connection.readonly) return
     const updated = await connection.getApi().setTitle(id, title)
     showInfo(updated)
     if (history.value.some((session) => session.id === updated.id)) {
@@ -876,6 +909,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function setSessionPinned(id: string, pinned: boolean): Promise<void> {
+    if (connection.readonly) return
     const updated = await connection.getApi().setPinned(id, pinned)
     if (updated.live) {
       if (pinned && settingsStore.settings.sidebarRunningOrder.length > 0) {
@@ -893,12 +927,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function deleteHistory(id: string): Promise<void> {
+    if (connection.readonly) return
     await connection.getApi().deleteSession(id)
     history.value = history.value.filter((session) => session.id !== id)
     invalidateResolvedSessions()
     removeSidebarHistoryEntry(id)
   }
   async function setSessionCwd(id: string, path: string): Promise<void> {
+    if (connection.readonly) return
     const info = await connection.getApi().setCwd(id, path)
     const prevEffectiveCwd = effectiveCwd.value
     showInfo(info)
@@ -908,25 +944,30 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function setModel(id: string, model: ModelRef): Promise<void> {
+    if (connection.readonly) return
     showInfo(await connection.getApi().setModel(id, model))
   }
 
   async function setAgent(id: string, agent: string): Promise<void> {
+    if (connection.readonly) return
     showInfo(await connection.getApi().setAgent(id, agent))
   }
 
   // An empty `variant` rotates to the model's next one.
   async function setVariant(id: string, variant: string): Promise<void> {
+    if (connection.readonly) return
     showInfo(await connection.getApi().setVariant(id, variant === '' ? undefined : variant))
   }
 
   // Back to the model's default (no variant).
   async function clearVariant(id: string): Promise<void> {
+    if (connection.readonly) return
     showInfo(await connection.getApi().setVariant(id, ''))
   }
 
   // To the next agent (`direction` 1) or the previous one (-1), wrapping around.
   async function cycleAgent(id: string, direction: 1 | -1): Promise<void> {
+    if (connection.readonly) return
     const agents = connection.config?.agents ?? []
     const currentAgent = infoOf(id)?.agent
     if (agents.length === 0 || currentAgent === undefined) return
@@ -936,11 +977,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function compact(id: string): Promise<void> {
+    if (connection.readonly) return
     await connection.getApi().compact(id)
   }
 
   // Returns the absolute path the backend wrote.
   async function exportSession(id: string, path: string): Promise<string> {
+    if (connection.readonly) return ''
     return connection.getApi().exportTranscript(id, path)
   }
 
@@ -951,10 +994,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function peerCommand(sessionId: string, command: string, args?: string): Promise<string> {
+    if (connection.readonly) return Promise.resolve('')
     return connection.getApi().peerCommand(sessionId, command, args)
   }
 
   async function setPeerName(sessionId: string, name: string): Promise<string> {
+    if (connection.readonly) return ''
     const result = await peerCommand(sessionId, 'peers-name', name)
     const message = result?.trim() || translate('command.peername.done', { name })
     notices.push('info', message)
@@ -965,6 +1010,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     folder: string,
     options?: { cwd?: string; includeFiles?: boolean },
   ): Promise<{ path: string; dirs: string[]; files: string[] }> {
+    if (connection.readonly) return Promise.resolve({ path: '', dirs: [], files: [] })
     return connection.getApi().listDirs(folder, options)
   }
 
@@ -1029,6 +1075,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   // Unfiltered sessions of one directory (or all), newest first. Includes the live ones.
   async function refreshHistory(forCwd?: string): Promise<void> {
+    if (connection.readonly) return
     const serial = ++historySerial
     const result = await connection.getApi().listHistory({ cwd: forCwd, limit: HISTORY_LIMIT })
     if (serial !== historySerial) return
@@ -1038,6 +1085,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   // Sidebar history list, scoped by the active sidebar creator/directory/search filters, paginated with excludeLive.
   async function refreshSidebarHistory(options?: HistoryFilterOptions): Promise<void> {
+    if (connection.readonly) return
     const serial = ++sidebarHistorySerial
     const normalized = normalizeHistoryFilter(options)
     const startedWithKey = filterKey(normalized)
@@ -1098,6 +1146,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function ensureSidebarHistoryRange(startIndex: number, endIndex: number): Promise<void> {
+    if (connection.readonly) return
     if (sidebarHistoryRefreshingSerial !== 0) return
     const total = sidebarHistoryTotal.value
     if (total <= 0 || !sidebarHistoryLoaded.value) return
@@ -1162,6 +1211,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function refreshAllHistory(): Promise<void> {
+    if (connection.readonly) return
     await Promise.all([refreshHistory(), refreshSidebarHistory()])
   }
 
@@ -1206,7 +1256,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function leaveSplit(): Promise<void> {
-    if (mode.value === 'single') return
+    if (connection.readonly || mode.value === 'single') return
     if (zoomedId.value) currentId.value = zoomedId.value
     const targetId = currentId.value
     const mine = ++latestOpen
@@ -1231,6 +1281,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function toggleSplit(): Promise<void> {
+    if (connection.readonly) return
     if (mode.value === 'split') await leaveSplit()
     else await enterSplit()
   }
@@ -1438,6 +1489,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       .filter((session) => !prevLiveIds.has(session.id))
       .map((session) => session.id)
     const liveIds = new Set(sessions.map((session) => session.id))
+    if (connection.readonly) {
+      live.value = sortLive(sessions, settingsStore.settings.sidebarRunningOrder)
+      if (liveIdentityChanged(prevLive, live.value)) invalidateResolvedSessions()
+      for (const info of sessions) chats.get(info.id)?.setInfo(info)
+      if (zoomedId.value !== undefined && !liveIds.has(zoomedId.value)) unzoom()
+      return
+    }
     for (const id of liveIds) pendingRestoreOrderIds.delete(id)
     const currentOrder = settingsStore.settings.sidebarRunningOrder
     const pruned = currentOrder.filter((id) => liveIds.has(id) || pendingRestoreOrderIds.has(id))
@@ -1472,7 +1530,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function moveRunningSession(id: string, toIndex: number): void {
-    if (live.value.length <= 1) return
+    if (connection.readonly || live.value.length <= 1) return
     const fromIndex = live.value.findIndex((session) => session.id === id)
     if (fromIndex < 0) return
     const target = live.value[fromIndex]
@@ -1509,6 +1567,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   function onFrame(frame: EventFrame): void {
     if (frame.kind === 'sessions') setLive(frame.sessions)
     if (frame.kind === 'event') onSessionEvent(frame)
+    if (connection.readonly) return
     if (frame.kind === 'groups_changed') groups.value = frame.groups
     if (frame.kind === 'history_changed') {
       invalidateResolvedSessions()
@@ -1525,6 +1584,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function refreshGroups(): Promise<void> {
+    if (connection.readonly) return
     const api = connection.getApi()
     const serial = ++groupsSerial
     const loaded = await api.listGroups()
@@ -1540,6 +1600,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function stashAll(name?: string): Promise<StashGroup | null> {
+    if (connection.readonly) return null
     const result = await connection.getApi().stashAll(name)
     groupsSerial++
     groups.value = result.groups
@@ -1551,6 +1612,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     sessionIds: string[],
     options: { name?: string; stashLive?: boolean } = {},
   ): Promise<StashGroup> {
+    if (connection.readonly) throw new Error(READ_ONLY_ERROR)
     const result = await connection.getApi().createGroup(sessionIds, options)
     groupsSerial++
     groups.value = result.groups
@@ -1559,18 +1621,21 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function renameGroup(groupId: string, name: string): Promise<void> {
+    if (connection.readonly) return
     const next = await connection.getApi().renameGroup(groupId, name)
     groupsSerial++
     groups.value = next
   }
 
   async function setGroupLocked(groupId: string, locked: boolean): Promise<void> {
+    if (connection.readonly) return
     const next = await connection.getApi().setGroupLocked(groupId, locked)
     groupsSerial++
     groups.value = next
   }
 
   async function deleteGroup(groupId: string): Promise<void> {
+    if (connection.readonly) return
     const next = await connection.getApi().deleteGroup(groupId)
     groupsSerial++
     groups.value = next
@@ -1581,6 +1646,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     sessionId: string,
     options: { position?: number; stashLive?: boolean } = {},
   ): Promise<void> {
+    if (connection.readonly) return
     const next = await connection.getApi().addToGroup(groupId, sessionId, options)
     groupsSerial++
     groups.value = next
@@ -1593,6 +1659,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     position: number,
     options: { fromGroupId?: string; stashLive?: boolean } = {},
   ): Promise<void> {
+    if (connection.readonly) return
     const next = await connection.getApi().moveGroupMember(toGroupId, sessionId, position, options)
     groupsSerial++
     groups.value = next
@@ -1600,18 +1667,21 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function removeFromGroup(groupId: string, sessionId: string): Promise<void> {
+    if (connection.readonly) return
     const next = await connection.getApi().removeFromGroup(groupId, sessionId)
     groupsSerial++
     groups.value = next
   }
 
   async function mergeGroups(sourceGroupId: string, targetGroupId: string): Promise<void> {
+    if (connection.readonly) return
     const next = await connection.getApi().mergeGroups(sourceGroupId, targetGroupId)
     groupsSerial++
     groups.value = next
   }
 
   async function restoreGroup(groupId: string): Promise<string[]> {
+    if (connection.readonly) return []
     const result = await connection.getApi().restoreGroup(groupId)
     groupsSerial++
     groups.value = result.groups
@@ -1634,6 +1704,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     sessionId: string,
     options: { targetIndex?: number; pinned?: boolean } = {},
   ): Promise<boolean> {
+    if (connection.readonly) return false
     let reservedOrder = false
     if (options.targetIndex != null && options.targetIndex >= 0) {
       const existingIndex = live.value.findIndex((session) => session.id === sessionId)
@@ -1670,7 +1741,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
-  function resetForBackendSwitch(): void {
+  function resetForBackendSwitch(options: { resetMode?: boolean } = {}): void {
     latestOpen++
     latestOpenTarget = undefined
     openChain = Promise.resolve()
@@ -1705,6 +1776,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     historyStaleTop.value = false
     groups.value = []
     currentId.value = undefined
+    if (options.resetMode) mode.value = 'single'
     zoomedId.value = undefined
     tileFocusId.value = undefined
     tileRects.value = []
@@ -1717,6 +1789,28 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     resolveUnsupported = false
     invalidateResolvedSessions()
     const api = connection.getApi()
+    if (connection.readonly) {
+      if (isReconnect) {
+        const sessions = await api.watchAll(true)
+        setLive(sessions)
+        for (const id of [...chats.keys()]) {
+          if (sessions.some((session) => session.id === id)) continue
+          await discard(id)
+        }
+        await Promise.all([...chats.values()].map((session) => session.resync()))
+        await syncTiles()
+        return
+      }
+      const prevEffectiveCwd = effectiveCwd.value
+      cwd.value = start.cwd ?? connection.hello?.cwd ?? ''
+      if (effectiveCwd.value !== prevEffectiveCwd) skipNextConfigWatch(effectiveCwd.value)
+      mode.value = 'split'
+      tileFocusId.value = undefined
+      zoomedId.value = undefined
+      setLive(await api.watchAll(true))
+      await syncTiles()
+      return
+    }
     if (isReconnect) {
       await connection.loadConfig(effectiveCwd.value)
       const sessions = mode.value === 'split' ? await api.watchAll(true) : await api.listSessions()

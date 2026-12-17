@@ -2,7 +2,9 @@
 
 import { onBeforeUnmount, onMounted } from 'vue'
 import { IS_MAC } from '../commands/platform.ts'
+import { Key } from '../keys.ts'
 import { useCommandsStore } from '../stores/commands.ts'
+import { useConnectionStore } from '../stores/connection.ts'
 import { useDialogsStore } from '../stores/dialogs.ts'
 import { useNoticesStore } from '../stores/notices.ts'
 import { useWorkspaceStore } from '../stores/workspace.ts'
@@ -19,6 +21,7 @@ const ARROW_STEPS: Record<string, [number, number]> = {
 export function useShortcuts(): void {
   const commands = useCommandsStore()
   const dialogs = useDialogsStore()
+  const connection = useConnectionStore()
   const notices = useNoticesStore()
   const workspace = useWorkspaceStore()
 
@@ -42,6 +45,15 @@ export function useShortcuts(): void {
         event.preventDefault()
         dialogs.close()
       }
+      return
+    }
+    const plainEscape =
+      !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && event.key === Key.Escape
+    const canUnzoomObserver =
+      connection.readonly && workspace.mode === 'split' && workspace.zoomedId !== undefined
+    if (plainEscape && canUnzoomObserver) {
+      event.preventDefault()
+      workspace.unzoom()
       return
     }
     if (command) {

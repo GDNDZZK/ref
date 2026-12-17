@@ -7,6 +7,7 @@ import type { ChatSession } from '../model/chatSession.ts'
 import { info } from '../model/testMessages.ts'
 import type { SessionInfo } from '../proto/generated'
 import { useWorkspaceStore } from '../stores/workspace.ts'
+import { useConnectionStore } from '../stores/connection.ts'
 import { ROOT_PALETTE } from '../theme/agentColor.ts'
 import SessionDot from './SessionDot.vue'
 import SplitTile from './SplitTile.vue'
@@ -465,5 +466,18 @@ describe('SplitTile', () => {
     const wrapper = mountTile({ focused: false, sessionInfo: worker, live: [root, worker] })
     expect(wrapper.get('header.header .title').text()).toBe('Worker Task')
     expect(wrapper.get('.root-chip').text()).toBe('⟲ Lead Task')
+  })
+
+  it('never shows composer or focuses composer on tile click in readonly mode', async () => {
+    const wrapper = mountTile({ focused: false })
+    useConnectionStore().hello = { server_version: '0.2.8', cwd: '', readonly: true }
+    await nextTick()
+    const pane = wrapper.getComponent(PaneStub)
+    const focusSpy = vi.spyOn(pane.vm, 'focusComposer')
+    await wrapper.get('.message-text').trigger('click')
+    expect(wrapper.emitted('focus')).toHaveLength(1)
+    expect(focusSpy).not.toHaveBeenCalled()
+    await wrapper.setProps({ focused: true, zoomed: true })
+    expect(pane.props('composerShown')).toBe(false)
   })
 })

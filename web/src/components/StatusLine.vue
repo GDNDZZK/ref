@@ -8,6 +8,7 @@ import type { ChatSession } from '../model/chatSession.ts'
 import { formatElapsed, formatTokens, secondsUntil } from '../model/format.ts'
 import { collapseWhitespace } from '../model/oneLine.ts'
 import { useNoticesStore } from '../stores/notices.ts'
+import { useConnectionStore } from '../stores/connection.ts'
 import Icon from './Icon.vue'
 import StatusDot from './StatusDot.vue'
 import StatusMessagePosition from './StatusMessagePosition.vue'
@@ -23,6 +24,7 @@ const { t } = useI18n()
 const now = useNow()
 
 const notices = useNoticesStore()
+const connection = useConnectionStore()
 
 function retryNow(): void {
   props.session.retryNow().catch((error) => notices.pushError(error))
@@ -109,7 +111,8 @@ const contextTitle = computed(() => {
         <button
           type="button"
           class="retry-button warning"
-          :title="t('status.retryNow')"
+          :disabled="connection.readonly"
+          :title="connection.readonly ? undefined : t('status.retryNow')"
           :aria-label="t('status.retryNow')"
           @click="retryNow"
         >
@@ -207,12 +210,17 @@ const contextTitle = computed(() => {
     scale var(--motion-quick) var(--motion-ease);
 }
 
-.retry-button:hover {
+.retry-button:hover:not(:disabled) {
   background: var(--surface-hover);
 }
 
-.retry-button:active {
+.retry-button:active:not(:disabled) {
   scale: 0.94;
+}
+
+.retry-button:disabled {
+  cursor: default;
+  opacity: 0.7;
 }
 
 .retry-button:focus-visible {

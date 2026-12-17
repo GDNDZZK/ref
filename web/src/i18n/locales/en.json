@@ -464,7 +464,10 @@
       "updatesHint": "View release notes and check for updates",
       "checkUpdates": "Check",
       "openUpdate": "Update…",
-      "releaseNotes": "Release notes…"
+      "releaseNotes": "Release notes…",
+      "signOutLabel": "Access key",
+      "signOutHint": "Clear the stored key and return to the key prompt",
+      "signOut": "Sign out"
     },
     "backend": {
       "title": "Switch backend",
@@ -916,5 +919,14 @@
     "applyingTitle": "Updating ref",
     "applyingHeading": "Updating ref v{from} → v{to}…",
     "applyingBody": "Restarting automatically. This page will reload when ready."
+  },
+  "observer": {
+    "badge": "Read-only",
+    "badgeTitle": "Observer mode (read-only)",
+    "signOut": "Sign out",
+    "waitingTitle": "Waiting for active sessions",
+    "waitingHint": "Live sessions will appear here automatically as they start.",
+    "waitingApproval": "Waiting for the owner to approve",
+    "waitingAnswer": "Waiting for the owner to answer"
   }
 }

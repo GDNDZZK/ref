@@ -7,6 +7,7 @@ import { useI18n } from 'vue-i18n'
 import { collapseWhitespace } from '../model/oneLine.ts'
 import type { Message } from '../proto/generated'
 import { components } from '../theme/generated/components.ts'
+import { useConnectionStore } from '../stores/connection.ts'
 import Icon from './Icon.vue'
 import ScrollTrack from './ScrollTrack.vue'
 
@@ -19,6 +20,7 @@ const props = withDefaults(
 defineEmits<{ remove: [messageId: string] }>()
 
 const { t } = useI18n()
+const connection = useConnectionStore()
 const rowsRef = useTemplateRef<ComponentPublicInstance>('rowsRef')
 const rowsTarget = computed(() => {
   const el = rowsRef.value?.$el
@@ -83,7 +85,7 @@ const rows = computed<Row[]>(() =>
                 </span>
                 <span v-if="row.sender" class="muted sender">{{ row.sender }}</span>
                 <button
-                  v-if="row.removable"
+                  v-if="row.removable && !connection.readonly"
                   type="button"
                   class="recall"
                   :disabled="removing.has(row.id)"

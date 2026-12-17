@@ -6,6 +6,7 @@ import { createAppI18n } from '../i18n/index.ts'
 import type { Activity, ChatSession } from '../model/chatSession.ts'
 import type { ContextUsage } from '../proto/generated'
 import { useNoticesStore } from '../stores/notices.ts'
+import { useConnectionStore } from '../stores/connection.ts'
 import StatusLine from './StatusLine.vue'
 import statusLineSource from './StatusLine.vue?raw'
 import statusTodoSource from './StatusTodo.vue?raw'
@@ -303,6 +304,17 @@ describe('StatusLine', () => {
     expect(esc.defaultPrevented).toBe(true)
     expect(document.body.querySelector('.pos-popover')).toBeNull()
 
+    wrapper.unmount()
+  })
+
+  it('disables the retry button and ignores clicks in readonly mode', async () => {
+    const { wrapper, retryNow, pinia } = mountStatusLine({ activity: 'retrying', error: 'rate limit' })
+    useConnectionStore(pinia).hello = { server_version: '0.2.8', cwd: '', readonly: true }
+    await nextTick()
+    const btn = wrapper.get('.retry-button')
+    expect((btn.element as HTMLButtonElement).disabled).toBe(true)
+    await btn.trigger('click')
+    expect(retryNow).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 })

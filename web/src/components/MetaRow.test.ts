@@ -8,6 +8,7 @@ import { createAppI18n } from '../i18n/index.ts'
 import type { MetaBlock } from '../model/blocks.ts'
 import type { ChatSession } from '../model/chatSession.ts'
 import { formatClock } from '../model/format.ts'
+import { useConnectionStore } from '../stores/connection.ts'
 import MetaRow from './MetaRow.vue'
 
 function makeBlock(overrides: Partial<MetaBlock> = {}): MetaBlock {
@@ -95,6 +96,39 @@ describe('MetaRow', () => {
     expect(wrapper.findAll('.facts > .fact')).toHaveLength(1)
     expect(wrapper.get('.facts > .fact').text()).toBe(formatClock(1_700_000_000_000))
     expect(wrapper.find('button.action').text()).toContain('Undo')
+    expect(wrapper.find('.copy').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('hides the Undo button in readonly mode while keeping Copy', () => {
+    const pinia = createPinia()
+    useConnectionStore(pinia).hello = { server_version: '0.2.8', cwd: '', readonly: true }
+    const session = { undo: vi.fn(), copyMessage: vi.fn() }
+    const wrapper = mount(MetaRow, {
+      props: {
+        block: makeBlock({
+          role: 'user',
+          source: 'human',
+          agent: null,
+          model: null,
+          canUndo: true,
+          copyable: true,
+        }),
+      },
+      global: {
+        plugins: [pinia, createAppI18n(['en'])],
+        provide: {
+          [chatSessionKey as symbol]: session as unknown as ChatSession,
+          [chatScrollKey as symbol]: {
+            scroller: ref(null),
+            hoveredMessageId: ref(''),
+            holdHeader: vi.fn(),
+            releaseHeader: vi.fn(),
+          },
+        },
+      },
+    })
+    expect(wrapper.find('button.action').exists()).toBe(false)
     expect(wrapper.find('.copy').exists()).toBe(true)
     wrapper.unmount()
   })

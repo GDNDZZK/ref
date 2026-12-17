@@ -49,7 +49,7 @@ const notifications = useNotificationsStore()
 const settings = useSettingsStore()
 const update = useUpdateStore()
 const offUpdateOpen = connection.onOpen(() => {
-  if (connection.backendTooOld) return
+  if (connection.backendTooOld || connection.readonly) return
   void update.refreshStatus()
 })
 const offUpdateFrame = connection.onFrame((frame) => {
@@ -127,7 +127,12 @@ const liveById = computed(() => new Map<string, SessionInfo>(workspace.live.map(
 const splitCreators = computed(() => {
   const ids = new Set<string>()
   for (const session of workspace.live) {
-    if (session.live && session.id !== workspace.currentId && session.attached === 0 && session.parent) {
+    if (
+      session.live &&
+      session.id !== workspace.currentId &&
+      (connection.readonly || session.attached === 0) &&
+      session.parent
+    ) {
       ids.add(session.parent)
     }
   }
@@ -210,7 +215,7 @@ function updateSplitFilterPosition(): void {
   const leftRect = leftCornerRef.value?.getBoundingClientRect()
   const rightRect = rightCornerRef.value?.getBoundingClientRect()
   const leftClear =
-    !layout.sidebarVisible && leftRect && leftRect.width > 0
+    (connection.readonly || !layout.sidebarVisible) && leftRect && leftRect.width > 0
       ? leftRect.right - contentRect.left + SPLIT_FILTER_CORNER_GAP_PX
       : SPLIT_FILTER_EDGE_INSET_PX
   const rightClear =
@@ -256,6 +261,7 @@ watch(
     showSplitFilter,
     () => layout.narrow,
     () => layout.sidebarVisible,
+    () => connection.readonly,
     () => workspace.splitFilter,
     splitCreators,
   ],
@@ -281,10 +287,10 @@ const splitFilterStyle = computed(() =>
   <KeyEntry v-if="connection.keyRequired" />
   <div v-else class="app">
     <div class="shell" :inert="dialogs.current !== undefined || update.applyingOverlay !== null">
-      <Sidebar />
+      <Sidebar v-if="!connection.readonly" />
       <Transition name="fade">
         <div
-          v-if="layout.narrow && layout.sidebarVisible"
+          v-if="!connection.readonly && layout.narrow && layout.sidebarVisible"
           class="drawer-scrim"
           @click="layout.closeDrawer()"
         />
@@ -323,17 +329,23 @@ const splitFilterStyle = computed(() =>
         </div>
 
         <Transition name="fade">
-          <div v-if="!layout.sidebarVisible" ref="leftCorner" class="corner left">
-            <CircleButton :label="t('sidebar.show')" @click="layout.toggleSidebar()">
-              <AnimatedIcon name="sidebar" :size="20" />
-            </CircleButton>
-            <CircleButton
-              tone="success"
-              :label="t('sidebar.newSession')"
-              @click="commands.run('new').catch(notices.pushError)"
-            >
-              <AnimatedIcon name="plus" :size="20" />
-            </CircleButton>
+          <div v-if="connection.readonly || !layout.sidebarVisible" ref="leftCorner" class="corner left">
+            <div v-if="connection.readonly" class="observer-badge" :title="t('observer.badgeTitle')">
+              <Icon icon="eye-16" />
+              <span>{{ t('observer.badge') }}</span>
+            </div>
+            <template v-else>
+              <CircleButton :label="t('sidebar.show')" @click="layout.toggleSidebar()">
+                <AnimatedIcon name="sidebar" :size="20" />
+              </CircleButton>
+              <CircleButton
+                tone="success"
+                :label="t('sidebar.newSession')"
+                @click="commands.run('new').catch(notices.pushError)"
+              >
+                <AnimatedIcon name="plus" :size="20" />
+              </CircleButton>
+            </template>
           </div>
         </Transition>
         <Transition name="fade">
@@ -406,6 +418,7 @@ const splitFilterStyle = computed(() =>
             <AnimatedIcon name="tile-collapse" :size="20" />
           </CircleButton>
           <CircleButton
+            v-if="!connection.readonly"
             class="split-button"
             :active="workspace.mode === 'split'"
             :label="splitLabel"
@@ -414,12 +427,35 @@ const splitFilterStyle = computed(() =>
             <AnimatedIcon name="split" :size="20" :active="workspace.mode === 'split'" />
           </CircleButton>
           <CircleButton
+            v-if="!connection.readonly"
             class="notify-button"
             :tone="notifyEnabled ? 'warning' : 'neutral'"
             :label="notifyLabel"
             @click="toggleNotifications"
           >
             <AnimatedIcon :name="notifyEnabled ? 'bell' : 'bell-off'" :size="20" />
+          </CircleButton>
+          <CircleButton
+            v-if="connection.readonly && connection.backendSource !== 'direct'"
+            class="sign-out-button"
+            :label="t('observer.signOut')"
+            @click="connection.signOut()"
+          >
+            <svg
+              width="20"
+              height="20"
+              viewBox="0 0 20 20"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M8 17H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3" />
+              <path d="M13 14l4-4-4-4" />
+              <path d="M17 10H8" />
+            </svg>
           </CircleButton>
           <ThemeToggle />
         </div>
@@ -538,6 +574,21 @@ const splitFilterStyle = computed(() =>
 
 .corner.right {
   right: var(--corner-inset);
+}
+
+.observer-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 17px;
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--border);
+  color: var(--text-muted);
+  font-size: var(--small-font-size);
+  white-space: nowrap;
+  user-select: none;
 }
 .split-filter {
   position: absolute;

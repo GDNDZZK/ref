@@ -9,6 +9,7 @@ import { createAppI18n } from '../i18n/index.ts'
 import type { ToolBlock as ToolBlockModel } from '../model/blocks.ts'
 import type { ChatSession } from '../model/chatSession.ts'
 import type { JsonValue, Part } from '../proto/generated'
+import { useConnectionStore } from '../stores/connection.ts'
 import ToolBlock from './ToolBlock.vue'
 
 type ToolPart = Extract<Part, { type: 'tool' }>
@@ -174,5 +175,57 @@ describe('ToolBlock', () => {
     await vi.waitFor(() => expect(expanded.find('.rows .row.added .token').exists()).toBe(true))
     expect(expanded.find('pre.text').exists()).toBe(false)
     expanded.unmount()
+  })
+
+  it('hides the delayed Run now / Cancel bar in readonly mode', async () => {
+    const pinia = createPinia()
+    useConnectionStore(pinia).hello = { server_version: '0.2.8', cwd: '', readonly: true }
+    const block: ToolBlockModel = {
+      kind: 'tool',
+      key: 'c_delay_ro',
+      messageId: 'm1',
+      stale: false,
+      streaming: false,
+      callId: 'c_delay_ro',
+      name: 'bash',
+      purpose: 'Delayed command',
+      state: 'delayed',
+      input: { command: 'rm -rf tmp' },
+      rawInput: '{"command":"rm -rf tmp"}',
+      output: null,
+      meta: null,
+      time: 1000,
+      timeEnd: null,
+      runAt: Date.now() + 5000,
+      permission: undefined,
+      question: undefined,
+      images: [],
+    }
+    const session = shallowReactive({
+      detailsExpanded: false,
+      permissions: [],
+      isSendingAnswer: () => false,
+      questionForm: () => undefined,
+      runDelayedTool: vi.fn().mockResolvedValue(true),
+      stop: vi.fn().mockResolvedValue(undefined),
+    })
+    const wrapper = mount(ToolBlock, {
+      props: { block },
+      global: {
+        plugins: [pinia, createAppI18n(['en'])],
+        provide: {
+          [chatSessionKey as symbol]: session as unknown as ChatSession,
+          [chatScrollKey as symbol]: {
+            scroller: ref(null),
+            hoveredMessageId: ref(''),
+            holdHeader: vi.fn(),
+            releaseHeader: vi.fn(),
+          },
+        },
+      },
+    })
+    expect(wrapper.find('.delay-bar').exists()).toBe(false)
+    expect(wrapper.get('.status.delayed').text()).toContain('Runs in')
+    wrapper.unmount()
   })
 })

@@ -183,6 +183,7 @@ export function registerBuiltinCommands(): void {
     define({
       id: 'copy',
       shortcut: altKey('Y'),
+      readonlySafe: true,
       enabled: hasSession,
       run: async (sessionId) => {
         const copied = await workspace.chat(sessionId).copyLastReply()
@@ -194,6 +195,7 @@ export function registerBuiltinCommands(): void {
       id: 'thinking',
       group: 'view',
       shortcut: altKey('R'),
+      readonlySafe: true,
       enabled: hasSession,
       run: (sessionId) => workspace.chat(sessionId).toggleReasoning(),
     }),
@@ -201,6 +203,7 @@ export function registerBuiltinCommands(): void {
       id: 'details',
       group: 'view',
       shortcut: altKey('O'),
+      readonlySafe: true,
       enabled: hasSession,
       run: (sessionId) => workspace.chat(sessionId).toggleDetails(),
     }),
@@ -312,6 +315,7 @@ export function registerBuiltinCommands(): void {
       slash: false,
       group: 'view',
       shortcut: altKey('Z'),
+      readonlySafe: true,
       enabled: canZoomTile,
       run: (sessionId) => (workspace.zoomedId ? workspace.unzoom() : workspace.zoomTile(sessionId)),
     }),

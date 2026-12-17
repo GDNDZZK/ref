@@ -36,6 +36,7 @@ export interface Command {
   args?: CommandArgs
   shortcut?: Shortcut
   palette?: boolean // listed in the command palette; default true
+  readonlySafe?: boolean // allowed in observer (readonly) mode; default false
   enabled?(sessionId: string): boolean // `sessionId` is "" when no session is open; default: always
   run(sessionId: string, args: string): void | Promise<void>
   runPalette?(sessionId: string): void | Promise<void> // overrides `run(sessionId, '')` when chosen in CommandPalette

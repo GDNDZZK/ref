@@ -144,6 +144,10 @@ function reloadConfig(): void {
     })
     .catch(notices.pushError)
 }
+function signOut(): void {
+  connection.signOut()
+  dialogs.close()
+}
 </script>
 
 <template>
@@ -226,6 +230,13 @@ function reloadConfig(): void {
         :label="t('dialog.settings.switchBackend')"
         @click="dialogs.open({ kind: 'backend' })"
       />
+    </div>
+    <div v-if="connection.backendSource !== 'direct'" class="row config-row signout-row">
+      <div class="backend-info">
+        <span>{{ t('dialog.settings.signOutLabel') }}</span>
+        <span class="window-hint">{{ t('dialog.settings.signOutHint') }}</span>
+      </div>
+      <DialogButton small class="signout-btn" :label="t('dialog.settings.signOut')" @click="signOut" />
     </div>
     <div class="row config-row update-row">
       <div class="update-info">

@@ -10,6 +10,7 @@ import type { ChatSession } from '../model/chatSession.ts'
 import { info, userMessage } from '../model/testMessages.ts'
 import type { Message } from '../proto/generated'
 import SessionPane from './SessionPane.vue'
+import { useConnectionStore } from '../stores/connection.ts'
 
 const composers = new Map<string, SessionComposer>()
 
@@ -135,5 +136,28 @@ describe('SessionPane composer', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('hides the composer and queue recall button in readonly mode while keeping queued items visible', async () => {
+    const pinia = createPinia()
+    const session = reactive({
+      id: 's_ro',
+      busy: false,
+      queued: [userMessage('m1', 'owner queued')],
+      blocks: [],
+      info: info({ id: 's_ro' }),
+    }) as unknown as ChatSession
+    useConnectionStore(pinia).hello = { server_version: '0.2.8', cwd: '', readonly: true }
+    const wrapper = mount(SessionPane, {
+      props: { session, composerShown: true },
+      global: {
+        plugins: [pinia, createAppI18n(['en'])],
+        stubs: { ChatView: true, StatusLine: { template: '<div class="status-line" />' } },
+      },
+    })
+    expect(wrapper.find('textarea').exists()).toBe(false)
+    expect(wrapper.get('.queue').text()).toContain('owner queued')
+    expect(wrapper.find('.queue .recall').exists()).toBe(false)
+    wrapper.unmount()
   })
 })

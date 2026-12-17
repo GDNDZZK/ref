@@ -42,9 +42,9 @@ export async function boot(): Promise<StartupError | undefined> {
 
   // A backend restarted after "too old" is the first usable connection, though not the first one.
   let loaded = false
-  connection.onBeforeSwitch(() => {
+  connection.onBeforeSwitch(({ leavingReadonly }) => {
     loaded = false
-    workspace.resetForBackendSwitch()
+    workspace.resetForBackendSwitch({ resetMode: leavingReadonly })
     mcp.reset()
   })
   connection.onOpen((isReconnect) => {
@@ -59,6 +59,7 @@ export async function boot(): Promise<StartupError | undefined> {
       return
     }
     if (frame.kind === 'config_changed') {
+      if (connection.readonly) return
       const disposition = connection.noteConfigChanged()
       if (disposition === 'external') {
         for (const warning of frame.warnings) notices.push('warn', warning)

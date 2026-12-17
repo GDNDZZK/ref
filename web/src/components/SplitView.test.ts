@@ -7,6 +7,7 @@ import { nextTick } from 'vue'
 import { createAppI18n } from '../i18n/index.ts'
 import { info } from '../model/testMessages.ts'
 import { useLayoutStore } from '../stores/layout.ts'
+import { useConnectionStore } from '../stores/connection.ts'
 import { useWorkspaceStore } from '../stores/workspace.ts'
 import SplitView from './SplitView.vue'
 
@@ -422,5 +423,21 @@ describe('SplitView', () => {
     } finally {
       vi.unstubAllGlobals()
     }
+  })
+
+  it('shows the observer waiting placeholder without a New session button when readonly and empty', () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const connection = useConnectionStore()
+    connection.hello = { server_version: '0.2.8', cwd: '', readonly: true }
+    const workspace = useWorkspaceStore()
+    workspace.mode = 'split'
+
+    const wrapper = mount(SplitView, {
+      global: { plugins: [pinia, createAppI18n(['en'])], stubs: { SplitTile: TileStub } },
+    })
+    expect(wrapper.get('.empty').text()).toContain('Waiting for active sessions')
+    expect(wrapper.find('.empty button').exists()).toBe(false)
+    wrapper.unmount()
   })
 })

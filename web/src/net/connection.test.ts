@@ -3,6 +3,7 @@ import { PROTOCOL_VERSION } from '../proto/generated'
 import type { NotifyKind } from '../proto/generated'
 import { RefConnection, RefError } from './connection.ts'
 import type { ConnectionState } from './connection.ts'
+import { RefApi } from './api.ts'
 import type { TransportHandlers } from './transport.ts'
 
 // A transport the test drives by hand.
@@ -348,5 +349,36 @@ describe('RefConnection', () => {
     await vi.advanceTimersByTimeAsync(100)
     expect(env.errors.map((error) => error.message)).toEqual(['probe broke'])
     expect(env.sockets).toHaveLength(2)
+  })
+
+  it('reports readonly from hello and skips notification RPCs in readonly mode', async () => {
+    const sockets: FakeSocket[] = []
+    const connection = new RefConnection({
+      connect: (handlers) => {
+        const socket = new FakeSocket(handlers)
+        sockets.push(socket)
+        return socket
+      },
+      client: 'ref-web-test',
+      cwd: '',
+      notifyKinds: () => ['turn_done'],
+    })
+    const api = new RefApi(connection)
+    connection.open()
+    const socket = sockets[0]!
+    socket.handlers.opened()
+    socket.respond(socket.sent[0]!['id'], {
+      server_version: '1',
+      protocol: PROTOCOL_VERSION,
+      cwd: '',
+      readonly: true,
+    })
+    await vi.waitFor(() => expect(connection.state).toBe('open'))
+    expect(connection.readonly).toBe(true)
+
+    const beforeCount = socket.sent.length
+    await api.setNotify(['turn_done'])
+    await api.setFocus(true, ['ses_1'])
+    expect(socket.sent).toHaveLength(beforeCount)
   })
 })

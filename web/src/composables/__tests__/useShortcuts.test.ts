@@ -7,6 +7,7 @@ import { IS_MAC } from '../../commands/platform.ts'
 import DialogHost from '../../components/DialogHost.vue'
 import { createAppI18n } from '../../i18n/index.ts'
 import type { ConfigFilesInfo } from '../../proto/generated'
+import { info } from '../../model/testMessages.ts'
 import { useConnectionStore } from '../../stores/connection.ts'
 import { useDialogsStore } from '../../stores/dialogs.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
@@ -84,7 +85,7 @@ describe('useShortcuts and dialogs closeGuard', () => {
       global: { plugins: [pinia, createAppI18n(['en'])], stubs: { transition: false } },
     })
     await flushPromises()
-    return { wrapper, dialogs }
+    return { wrapper, dialogs, connection, workspace }
   }
 
   it('toggles the command palette open and closed with Ctrl+P / Cmd+P when no other dialog is open', async () => {
@@ -122,6 +123,26 @@ describe('useShortcuts and dialogs closeGuard', () => {
     await flushPromises()
     expect(dialogs.current).toEqual({ kind: 'config' })
     expect(wrapper.text()).toContain('Unsaved changes')
+    wrapper.unmount()
+  })
+
+  it('unzooms on Esc and disables palette shortcut in observer mode', async () => {
+    const { wrapper, dialogs, connection, workspace } = await mountWithShortcuts()
+    connection.hello = { server_version: '0.2.8', cwd: '', readonly: true }
+    workspace.mode = 'split'
+    workspace.onFrame({ kind: 'sessions', sessions: [info({ id: 'ses_1', live: true, attached: 1 })] })
+    workspace.zoomTile('ses_1')
+    expect(workspace.zoomedId).toBe('ses_1')
+
+    dispatchPaletteShortcut()
+    await flushPromises()
+    expect(dialogs.current).toBeUndefined()
+
+    const esc = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    window.dispatchEvent(esc)
+    await flushPromises()
+    expect(esc.defaultPrevented).toBe(true)
+    expect(workspace.zoomedId).toBeUndefined()
     wrapper.unmount()
   })
 })

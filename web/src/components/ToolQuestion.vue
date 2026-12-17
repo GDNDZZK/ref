@@ -7,6 +7,7 @@ import { useI18n } from 'vue-i18n'
 import { createPointerGuard } from '../composables/pointerGuard.ts'
 import type { FormOutcome, QuestionForm } from '../model/questionForm.ts'
 import type { AnsweredQuestion } from '../model/toolContent.ts'
+import { useConnectionStore } from '../stores/connection.ts'
 import Icon from './Icon.vue'
 const props = defineProps<{
   form: QuestionForm | undefined
@@ -19,11 +20,14 @@ const emit = defineEmits<{ answer: [answers: string[][] | null] }>()
 const IME_PROCESSING_KEY_CODE = 229
 
 const { t } = useI18n()
+const connection = useConnectionStore()
+const readonly = computed(() => connection.readonly)
 const field = useTemplateRef<HTMLInputElement[]>('field')
 
 const pointerMoved = createPointerGuard()
 
 function onOptionHover(row: number, event: MouseEvent): void {
+  if (readonly.value) return
   if (pointerMoved(event)) current.value?.highlight(current.value.tab, row)
 }
 // Kept while the section folds away after the answer.
@@ -83,19 +87,23 @@ function finish(outcome: FormOutcome): void {
 }
 
 function pick(row: number): void {
+  if (readonly.value) return
   const form = current.value
   if (form) finish(form.pick(form.tab, row))
 }
 
 function typed(event: Event): void {
+  if (readonly.value) return
   current.value?.setCustomText(current.value.tab, (event.target as HTMLInputElement).value)
 }
 
 function submitCustom(): void {
+  if (readonly.value) return
   if (current.value) finish(current.value.commitCustom())
 }
 
 function onFieldEnter(event: KeyboardEvent): void {
+  if (readonly.value) return
   if (event.isComposing || event.keyCode === IME_PROCESSING_KEY_CODE || !current.value) return
   event.preventDefault()
   submitCustom()
@@ -105,6 +113,7 @@ function onFieldEnter(event: KeyboardEvent): void {
 watch(
   () => current.value?.editing,
   async (editing) => {
+    if (readonly.value) return
     await nextTick()
     const input = field.value?.[0]
     if (editing) input?.focus()
@@ -114,7 +123,7 @@ watch(
 </script>
 
 <template>
-  <div class="question" :class="{ open: form !== undefined, sending }">
+  <div class="question" :class="{ open: form !== undefined, sending, readonly }">
     <div class="fold">
       <div v-if="current" class="section">
         <div v-if="current.tabbed" class="tabs" role="tablist">
@@ -126,6 +135,7 @@ watch(
             class="tab"
             :class="{ active: current.tab === index }"
             :aria-selected="current.tab === index"
+            :disabled="readonly"
             @click="current.goToTab(index)"
           >
             {{ item.header }}
@@ -136,6 +146,7 @@ watch(
             class="tab"
             :class="{ active: current.onConfirmTab }"
             :aria-selected="current.onConfirmTab"
+            :disabled="readonly"
             @click="current.goToTab(current.questions.length)"
           >
             {{ t('question.confirm') }}
@@ -167,7 +178,7 @@ watch(
               <span v-if="item.isDefault" class="default">{{ t('question.default') }}</span>
               <span v-if="item.description" class="description">{{ item.description }}</span>
               <form
-                v-if="item.custom && choice?.customPicked"
+                v-if="!readonly && item.custom && choice?.customPicked"
                 class="custom-form"
                 data-question-form
                 @click.stop
@@ -204,18 +215,23 @@ watch(
         </ul>
 
         <div class="footer">
-          <span class="hint">{{ t(hintKey) }}</span>
-          <button type="button" class="action" @click="emit('answer', null)">
-            {{ t('question.dismiss') }}
-          </button>
-          <button
-            v-if="current.onConfirmTab"
-            type="button"
-            class="action primary"
-            @click="emit('answer', current.answers())"
-          >
-            {{ t('question.submit') }}
-          </button>
+          <template v-if="readonly">
+            <span class="hint readonly-status">{{ t('observer.waitingAnswer') }}</span>
+          </template>
+          <template v-else>
+            <span class="hint">{{ t(hintKey) }}</span>
+            <button type="button" class="action" @click="emit('answer', null)">
+              {{ t('question.dismiss') }}
+            </button>
+            <button
+              v-if="current.onConfirmTab"
+              type="button"
+              class="action primary"
+              @click="emit('answer', current.answers())"
+            >
+              {{ t('question.submit') }}
+            </button>
+          </template>
         </div>
       </div>
     </div>
@@ -317,6 +333,15 @@ watch(
 
 .option.cursor {
   background: var(--surface-hover);
+}
+.question.readonly .option {
+  cursor: default;
+}
+.question.readonly .tab:hover {
+  background: transparent;
+}
+.tab:disabled {
+  cursor: default;
 }
 
 .number {
@@ -437,6 +462,9 @@ watch(
   margin-right: auto;
   color: var(--text-muted);
   font-size: var(--small-font-size);
+}
+.readonly-status {
+  color: var(--warning-text);
 }
 
 .action {

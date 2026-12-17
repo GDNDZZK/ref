@@ -7,6 +7,7 @@ export interface ServerInfo {
   mock: boolean
   cli_server?: boolean
   channel_control?: boolean
+  readonly?: boolean
 }
 export interface TransportHandlers {
   opened(): void

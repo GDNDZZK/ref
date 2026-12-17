@@ -1,10 +1,12 @@
 import { mount } from '@vue/test-utils'
+import { createPinia } from 'pinia'
 import { describe, expect, it } from 'vitest'
 import { reactive } from 'vue'
 import { createAppI18n } from '../i18n/index.ts'
 import { QuestionForm } from '../model/questionForm.ts'
 import { question as baseQuestion, questionRequest } from '../model/testMessages.ts'
 import type { Question } from '../proto/generated'
+import { useConnectionStore } from '../stores/connection.ts'
 import ToolQuestion from './ToolQuestion.vue'
 
 function question(overrides: Partial<Question> = {}): Question {
@@ -23,7 +25,7 @@ function mountCard(...questions: Question[]) {
   const form = reactive(new QuestionForm(questionRequest(questions))) as QuestionForm
   const wrapper = mount(ToolQuestion, {
     props: { form, sending: false },
-    global: { plugins: [createAppI18n(['en'])] },
+    global: { plugins: [createPinia(), createAppI18n(['en'])] },
     attachTo: document.body,
   })
   return { wrapper, form }
@@ -199,7 +201,7 @@ describe('ToolQuestion', () => {
           { header: 'Checks', answer: '' },
         ],
       },
-      global: { plugins: [createAppI18n(['en'])] },
+      global: { plugins: [createPinia(), createAppI18n(['en'])] },
     })
     expect(wrapper.find('.question.open').exists()).toBe(false)
     const lines = wrapper.findAll('.summary.answered li')
@@ -220,6 +222,21 @@ describe('ToolQuestion', () => {
     // Genuine movement updates cursor.
     await options[1]!.trigger('mousemove', { clientX: 55, clientY: 62 })
     expect(form.choices[0]!.cursor).toBe(1)
+    wrapper.unmount()
+  })
+
+  it('renders waiting status and prevents clicking options or submitting in readonly mode', async () => {
+    const pinia = createPinia()
+    useConnectionStore(pinia).hello = { server_version: '0.2.8', cwd: '', readonly: true }
+    const form = reactive(new QuestionForm(questionRequest([question()]))) as QuestionForm
+    const wrapper = mount(ToolQuestion, {
+      props: { form, sending: false },
+      global: { plugins: [pinia, createAppI18n(['en'])] },
+    })
+    expect(wrapper.get('.readonly-status').text()).toBe('Waiting for the owner to answer')
+    expect(wrapper.findAll('.footer button')).toHaveLength(0)
+    await wrapper.findAll('.option')[1]!.trigger('click')
+    expect(wrapper.emitted('answer')).toBeUndefined()
     wrapper.unmount()
   })
 })

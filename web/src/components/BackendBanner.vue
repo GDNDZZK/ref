@@ -72,7 +72,7 @@ async function restart(): Promise<void> {
           <Icon icon="warning-16" class="icon" />
           <span class="text">{{ text }}</span>
           <DialogButton
-            v-if="!restarting"
+            v-if="!restarting && !connection.readonly"
             small
             :label="t('banner.restart')"
             :disabled="working"

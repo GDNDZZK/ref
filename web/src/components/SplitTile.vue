@@ -15,6 +15,7 @@ import {
   sessionLabel,
   todoProgress,
 } from '../shell/sessionRow.ts'
+import { useConnectionStore } from '../stores/connection.ts'
 import { useWorkspaceStore } from '../stores/workspace.ts'
 import { assignRootColors } from '../theme/agentColor.ts'
 import AlertBadge from './AlertBadge.vue'
@@ -62,6 +63,7 @@ const props = defineProps<{
 const emit = defineEmits<{ focus: []; unfocus: []; zoom: [] }>()
 
 const { t } = useI18n()
+const connection = useConnectionStore()
 const workspace = useWorkspaceStore()
 const now = useNow()
 const tile = useTemplateRef<HTMLElement>('tile')
@@ -138,8 +140,10 @@ async function onClick(event: MouseEvent): Promise<void> {
 
   if (!props.focused) {
     emit('focus')
-    await nextTick()
-    pane.value?.focusComposer()
+    if (!connection.readonly) {
+      await nextTick()
+      pane.value?.focusComposer()
+    }
     return
   }
   if (!props.zoomed) emit('unfocus')
@@ -236,7 +240,12 @@ function openHeaderMenu(event: MouseEvent): void {
         <AnimatedIcon :name="zoomed ? 'tile-collapse' : 'tile-expand'" :size="20" />
       </button>
     </header>
-    <SessionPane ref="pane" class="body" :session="session" :composer-shown="focused || zoomed" />
+    <SessionPane
+      ref="pane"
+      class="body"
+      :session="session"
+      :composer-shown="!connection.readonly && (focused || zoomed)"
+    />
     <ContextMenu
       v-if="headerMenuMounted"
       :open="headerMenuOpen"

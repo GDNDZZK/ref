@@ -20,6 +20,7 @@ export interface HelloResult {
   server_version: string
   protocol?: number // absent in servers older than protocol 2
   cwd: string
+  readonly?: boolean
 }
 
 const PROTOCOL_WITHOUT_FIELD = 1 // servers older than protocol 2 do not report theirs
@@ -89,6 +90,10 @@ export class RefConnection {
     return this.transport?.info
   }
 
+  get readonly(): boolean {
+    return this.transport?.info?.readonly === true || this.helloResult?.readonly === true
+  }
+
   open(): void {
     this.dial()
   }
@@ -154,7 +159,7 @@ export class RefConnection {
         version: PROTOCOL_VERSION,
         cwd,
         token: token ?? null,
-        notify: notifyKinds?.() ?? [],
+        notify: transport.info?.readonly === true ? [] : (notifyKinds?.() ?? []),
       })
       this.helloResult = result as unknown as HelloResult
     } catch (error) {

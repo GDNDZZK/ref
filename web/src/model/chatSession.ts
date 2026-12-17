@@ -55,6 +55,7 @@ export interface ChatSessionDeps {
   notify(level: ToastLevel, text: string): void
   // Undo took a prompt back: the composer of the session gets its text and pictures.
   draftRestored(sessionId: string, text: string, images: NamedImage[]): void
+  readonly?: () => boolean
 }
 
 export interface SessionJumpTarget {
@@ -353,13 +354,18 @@ export class ChatSession {
     this.windowSize = this.transcript.configuredWindowSize
   }
 
+  private get isReadonly(): boolean {
+    return this.deps.readonly?.() === true
+  }
+
   // Attaches (or changes how it is attached) and shows the history the backend sends.
   async attach(foreground: boolean): Promise<void> {
-    const snapshot = await this.deps.api().attach(this.id, foreground, this.transcript.pageSize)
+    const effectiveForeground = this.isReadonly ? false : foreground
+    const snapshot = await this.deps.api().attach(this.id, effectiveForeground, this.transcript.pageSize)
     this.cancelWindowLoads()
     this.state.pendingScrollSeq = undefined
     this.transcript = markRaw(this.newTranscript())
-    this.state.attachment = foreground ? 'foreground' : 'watching'
+    this.state.attachment = effectiveForeground ? 'foreground' : 'watching'
     this.state.loaded = true
     this.applySnapshot(snapshot)
   }
@@ -367,6 +373,7 @@ export class ChatSession {
   // Moves between foreground and watching. While the window already receives the session's events
   // (split view subscribes to all of them) the history stays as it is; otherwise it is loaded again.
   async setForeground(foreground: boolean): Promise<void> {
+    if (this.isReadonly) return
     const receivingEvents = this.state.loaded && this.state.attachment !== 'detached'
     if (!receivingEvents) return this.attach(foreground)
     if (foreground) await this.deps.api().attach(this.id, true, this.transcript.pageSize)
@@ -436,15 +443,15 @@ export class ChatSession {
   // The connection came back: the history may have moved on without us.
   async resync(): Promise<void> {
     if (this.state.attachment === 'detached') return
-    const snapshot = await this.deps
-      .api()
-      .attach(this.id, this.state.attachment === 'foreground', this.transcript.pageSize)
+    const foreground = this.isReadonly ? false : this.state.attachment === 'foreground'
+    const snapshot = await this.deps.api().attach(this.id, foreground, this.transcript.pageSize)
     this.cancelWindowLoads()
     this.state.pendingScrollSeq = undefined
     this.applySnapshot(snapshot)
   }
 
   async send(text: string): Promise<void> {
+    if (this.isReadonly) return
     this.transcript.clearError()
     this.publish()
     await this.deps.api().prompt(this.id, text)
@@ -552,9 +559,8 @@ export class ChatSession {
     this.state.newerError = ''
     this.state.pendingScrollSeq = undefined
     try {
-      const snapshot = await this.deps
-        .api()
-        .attach(this.id, this.state.attachment === 'foreground', this.transcript.pageSize)
+      const foreground = this.isReadonly ? false : this.state.attachment === 'foreground'
+      const snapshot = await this.deps.api().attach(this.id, foreground, this.transcript.pageSize)
       if (generation !== this.state.generation || serial !== this.windowSerial) return
       this.applySnapshot(snapshot)
     } catch (error) {
@@ -616,6 +622,7 @@ export class ChatSession {
 
   // Takes back the message (default: the last prompt) and everything after it.
   async undo(messageId = ''): Promise<void> {
+    if (this.isReadonly) return
     this.cancelWindowLoads()
     const taken = await this.deps.api().undo(this.id, messageId === '' ? undefined : messageId)
     this.deps.draftRestored(this.id, taken.text, taken.images)
@@ -659,16 +666,19 @@ export class ChatSession {
   }
 
   async stop(): Promise<void> {
+    if (this.isReadonly) return
     await this.deps.api().abort(this.id)
     this.transcript.settle() // what is on screen should match what the session has
     this.publish()
   }
 
   async retryNow(): Promise<boolean> {
+    if (this.isReadonly) return false
     return this.deps.api().retryNow(this.id)
   }
 
   async runDelayedTool(callId?: string): Promise<boolean> {
+    if (this.isReadonly) return false
     const targetCallId = callId ?? this.lastDelayedCallId
     return this.deps.api().runToolNow(this.id, targetCallId)
   }
@@ -676,6 +686,7 @@ export class ChatSession {
   // The request leaves at once, so a second key press cannot answer it twice; it comes back
   // when the answer was not sent.
   async answerPermission(callId: string, allow: boolean, always: boolean): Promise<void> {
+    if (this.isReadonly) return
     const request = this.transcript.resolvePermission(callId)
     if (!request) return
     this.publish()
@@ -693,7 +704,7 @@ export class ChatSession {
   // the backend reports the question resolved. A question that is gone by then (answered in
   // another window) is dropped without a word; a refused answer unlocks the card and throws.
   async answerQuestion(callId: string, answers: string[][] | null): Promise<void> {
-    if (this.isSendingAnswer(callId)) return
+    if (this.isReadonly || this.isSendingAnswer(callId)) return
     this.state.sendingAnswers = [...this.state.sendingAnswers, callId]
     try {
       await this.deps.api().questionReply(this.id, callId, answers)

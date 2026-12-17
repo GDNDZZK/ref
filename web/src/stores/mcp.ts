@@ -22,6 +22,7 @@ export const useMcpStore = defineStore('mcp', () => {
 
   async function refresh(): Promise<void> {
     clearTimeout(recheck)
+    if (connection.readonly) return
     let api
     try {
       api = connection.getApi()
@@ -38,7 +39,7 @@ export const useMcpStore = defineStore('mcp', () => {
   watch(
     [() => connection.state === 'open', effectiveCwd, () => connection.reconnected, () => connection.config],
     ([isOpen]) => {
-      if (!isOpen) {
+      if (!isOpen || connection.readonly) {
         clearTimeout(recheck)
         return
       }

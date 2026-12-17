@@ -32,6 +32,10 @@ export type SwitchBackendAction =
   | { mode: 'saveDefault'; url: string; token?: string }
   | { mode: 'restoreDefault' }
 
+export interface BeforeSwitchContext {
+  leavingReadonly: boolean
+}
+
 export interface StartOptions {
   direct?: boolean
   token?: string
@@ -46,6 +50,7 @@ export const useConnectionStore = defineStore('connection', () => {
   const config = shallowRef<ServerConfigInfo>()
   const serverInfo = shallowRef<ServerInfo>()
   const protocol = computed(() => protocolOf(hello.value))
+  const readonly = computed(() => serverInfo.value?.readonly === true || hello.value?.readonly === true)
   const backendTooOld = computed(() => hello.value !== undefined && protocol.value < PROTOCOL_VERSION)
   const fatal = ref<string>() // i18n key of an error that stops the app before it connects
   const keyRequired = ref(false) // ref-web needs a key we do not have: the key-entry page shows
@@ -55,7 +60,7 @@ export const useConnectionStore = defineStore('connection', () => {
   const savedBackend = shallowRef<BackendConfig | undefined>(readSavedBackend())
   const frameListeners = new Set<(frame: EventFrame) => void>()
   const openListeners = new Set<(isReconnect: boolean) => void>()
-  const beforeSwitchListeners = new Set<() => void>()
+  const beforeSwitchListeners = new Set<(context: BeforeSwitchContext) => void>()
   let connection: RefConnection | undefined
   let api: RefApi | undefined
   let opened = false
@@ -149,6 +154,7 @@ export const useConnectionStore = defineStore('connection', () => {
   }
 
   function resetConnectionState(): void {
+    const leavingReadonly = readonly.value
     settleKey(false)
     connection?.close()
     connection = undefined
@@ -162,10 +168,18 @@ export const useConnectionStore = defineStore('connection', () => {
     fatal.value = undefined
     state.value = 'connecting'
     detail.value = ''
-    for (const listener of beforeSwitchListeners) listener()
+    for (const listener of beforeSwitchListeners) listener({ leavingReadonly })
+  }
+
+  function signOut(): void {
+    if (backendSource.value === 'direct') return
+    keys.clear()
+    resetConnectionState()
+    keyRequired.value = true
   }
 
   function switchBackend(action: SwitchBackendAction): void {
+    if (readonly.value) return
     if (action.mode === 'temporary') {
       const checked = validateBackendUrl(action.url)
       if (!checked.ok) throw new Error(checked.errorKey)
@@ -190,6 +204,7 @@ export const useConnectionStore = defineStore('connection', () => {
   const stopStorageSync = subscribeBackendStorage((next) => {
     const previous = savedBackend.value
     savedBackend.value = next
+    if (readonly.value) return
     const same = previous?.url === next?.url && previous?.token === next?.token
     const addr = address.value
     if (same || !addr || temporaryBackend.value || backendSource.value === 'direct') return
@@ -309,7 +324,7 @@ export const useConnectionStore = defineStore('connection', () => {
     }
   }
 
-  function onBeforeSwitch(listener: () => void): () => void {
+  function onBeforeSwitch(listener: (context: BeforeSwitchContext) => void): () => void {
     beforeSwitchListeners.add(listener)
     return () => {
       beforeSwitchListeners.delete(listener)
@@ -326,6 +341,7 @@ export const useConnectionStore = defineStore('connection', () => {
     hello,
     serverInfo,
     protocol,
+    readonly,
     config,
     backendTooOld,
     reconnected,
@@ -338,6 +354,7 @@ export const useConnectionStore = defineStore('connection', () => {
     fatal,
     keyRequired,
     start,
+    signOut,
     switchBackend,
     submitKey,
     stop,

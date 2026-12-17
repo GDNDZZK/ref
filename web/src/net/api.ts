@@ -391,11 +391,13 @@ export class RefApi {
 
   // Replaces the kinds this connection wants; the handshake carries the first choice.
   async setNotify(kinds: NotifyKind[]): Promise<void> {
+    if (this.connection.readonly) return
     await this.connection.request({ op: 'set_notify', kinds })
   }
 
   // Whether the tab is in front and which sessions it shows, so the backend does not notify about those.
   async setFocus(focused: boolean, sessions: string[]): Promise<void> {
+    if (this.connection.readonly) return
     await this.connection.request({ op: 'set_focus', focused, sessions })
   }
 

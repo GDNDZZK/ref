@@ -78,11 +78,16 @@ export class KeyStore {
     return root
   }
 
-  // ref-web did not accept what we sent: the key was changed. Forget everything.
-  rejected(): void {
+  // Forgets any stored or pending key and asks for one on the next connection.
+  clear(): void {
     this.pendingKey = undefined
     this.remove()
     this.required = true
+  }
+
+  // ref-web did not accept what we sent: the key was changed. Forget everything.
+  rejected(): void {
+    this.clear()
   }
 
   private read(): Stored | undefined {

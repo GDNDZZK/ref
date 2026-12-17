@@ -360,4 +360,79 @@ describe('channelTransport', () => {
     expect(handlers.closed).toHaveBeenCalledWith('this ref-web cannot switch the upstream')
     expect(socketClose).toHaveBeenCalled()
   })
+
+  it('forces cli_default upstream and preserves readonly info when readonly is true', async () => {
+    const keys = { rootFor: vi.fn().mockResolvedValue(hex(fixture.root, 32)), rejected: vi.fn() }
+    const sent: (string | Uint8Array)[] = []
+    let socketHandlers!: SocketHandlers
+    const handlers = { opened: vi.fn(), message: vi.fn(), closed: vi.fn() } satisfies TransportHandlers
+    const factory = channelTransport(
+      (given) => {
+        socketHandlers = given
+        return { send: (data) => void sent.push(data), close: vi.fn() }
+      },
+      keys,
+      () => hex(fixture.cn, 16),
+      { mode: 'explicit', url: 'ws://saved:9000/ws', token: 'secret' },
+    )
+    const transport = factory(handlers)
+    socketHandlers.opened()
+    socketHandlers.message(helloText())
+    await flush()
+
+    const derived = channelKeys(hex(fixture.root, 32), hex(fixture.sn, 16), hex(fixture.cn, 16))
+    const serverSealer = new Sealer(derived.toPage)
+    const serverOpener = new Opener(derived.toServer)
+    const frame0Payload = JSON.stringify({
+      version: '0.2.8',
+      cwd: '',
+      mock: false,
+      channel_control: true,
+      readonly: true,
+    })
+    socketHandlers.message(serverSealer.seal(KIND_TEXT, utf8(frame0Payload)))
+    await flush()
+
+    const ctrlOpened = serverOpener.open(sent[1] as Uint8Array)
+    expect(JSON.parse(new TextDecoder().decode(ctrlOpened.plaintext))).toEqual({
+      op: 'connect_upstream',
+      mode: 'cli_default',
+    })
+    const readyPayload = JSON.stringify({ op: 'upstream_ready', cwd: '' })
+    socketHandlers.message(serverSealer.seal(KIND_BINARY, utf8(readyPayload)))
+    await flush()
+    expect(handlers.opened).toHaveBeenCalledOnce()
+    expect(transport.info?.readonly).toBe(true)
+  })
+
+  it('allows opening in readonly mode without channel_control even when an explicit upstream was saved', async () => {
+    const keys = { rootFor: vi.fn().mockResolvedValue(hex(fixture.root, 32)), rejected: vi.fn() }
+    let socketHandlers!: SocketHandlers
+    const handlers = { opened: vi.fn(), message: vi.fn(), closed: vi.fn() } satisfies TransportHandlers
+    const factory = channelTransport(
+      (given) => {
+        socketHandlers = given
+        return { send: vi.fn(), close: vi.fn() }
+      },
+      keys,
+      () => hex(fixture.cn, 16),
+      { mode: 'explicit', url: 'ws://saved:9000/ws' },
+    )
+    const transport = factory(handlers)
+    socketHandlers.opened()
+    socketHandlers.message(helloText())
+    await flush()
+
+    const derived = channelKeys(hex(fixture.root, 32), hex(fixture.sn, 16), hex(fixture.cn, 16))
+    const serverSealer = new Sealer(derived.toPage)
+    socketHandlers.message(
+      serverSealer.seal(
+        KIND_TEXT,
+        utf8(JSON.stringify({ version: '0.2.8', cwd: '', mock: false, readonly: true })),
+      ),
+    )
+    await flush()
+    expect(handlers.opened).toHaveBeenCalledOnce()
+    expect(transport.info?.readonly).toBe(true)
+  })
 })

@@ -206,4 +206,41 @@ describe('SettingsDialog footer and backend summary', () => {
     expect(update.releasesIncludePrerelease).toBeNull()
     wrapper.unmount()
   })
+
+  it('renders Sign out button for channel connections and hides it in direct mode', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const connection = useConnectionStore()
+    const dialogs = useDialogsStore()
+    const signOutSpy = vi.spyOn(connection, 'signOut').mockImplementation(() => {})
+    const closeSpy = vi.spyOn(dialogs, 'close').mockImplementation(() => {})
+
+    const wrapper = mount(SettingsDialog, {
+      global: { plugins: [pinia, createAppI18n(['en'])] },
+    })
+    await wrapper.get('.signout-btn').trigger('click')
+    expect(signOutSpy).toHaveBeenCalledTimes(1)
+    expect(closeSpy).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+
+    const fakeSockets: { close: ReturnType<typeof vi.fn> }[] = []
+    vi.stubGlobal(
+      'WebSocket',
+      class {
+        close = vi.fn()
+        send = vi.fn()
+        constructor() {
+          fakeSockets.push(this)
+        }
+      },
+    )
+    connection.start('ws://direct-cli/ws', '/work', { direct: true })
+    expect(fakeSockets).toHaveLength(1)
+    const directWrapper = mount(SettingsDialog, {
+      global: { plugins: [pinia, createAppI18n(['en'])] },
+    })
+    expect(directWrapper.find('.signout-row').exists()).toBe(false)
+    directWrapper.unmount()
+    connection.stop()
+  })
 })

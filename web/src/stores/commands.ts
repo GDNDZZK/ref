@@ -7,12 +7,9 @@ import type { Command, SlashEntry } from '../commands/types.ts'
 import { SLASH_PREFIX } from '../composer/completion.ts'
 import { translate } from '../i18n/index.ts'
 import { useWorkspaceStore } from './workspace.ts'
+import { useConnectionStore } from './connection.ts'
 
 export class CommandUnavailableError extends Error {}
-
-function isEnabled(command: Command, sessionId: string): boolean {
-  return command.enabled?.(sessionId) ?? true
-}
 
 function slashNames(command: Command): string[] {
   return command.slash ? [command.id, ...(command.aliases ?? [])] : []
@@ -20,7 +17,13 @@ function slashNames(command: Command): string[] {
 
 export const useCommandsStore = defineStore('commands', () => {
   const workspace = useWorkspaceStore()
+  const connection = useConnectionStore()
   const commands = shallowRef<readonly Command[]>([])
+
+  function isEnabled(command: Command, sessionId: string): boolean {
+    if (connection.readonly && !command.readonlySafe) return false
+    return command.enabled?.(sessionId) ?? true
+  }
 
   // Commands act on `sessionId`, or on the focused tile / open session when it is empty.
   function target(sessionId: string): string {

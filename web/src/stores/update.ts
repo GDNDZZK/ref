@@ -122,6 +122,7 @@ export const useUpdateStore = defineStore('update', () => {
   }
 
   async function maybeAckJustUpdated(next: UpdateStatusInfo): Promise<void> {
+    if (connection.readonly) return
     const from = next.just_updated_from
     if (!from || ackedFromVersion === from) return
     ackedFromVersion = from
@@ -142,6 +143,7 @@ export const useUpdateStore = defineStore('update', () => {
   }
 
   async function refreshStatus(): Promise<UpdateStatusInfo | null> {
+    if (connection.readonly) return null
     const api = tryGetApi()
     if (!api) return null
     try {

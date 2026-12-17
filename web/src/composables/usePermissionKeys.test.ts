@@ -1,5 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
 import { defineComponent, h, reactive } from 'vue'
 import { PERMISSION_GUARD_MS } from '../components/toolLimits.ts'
 import { ChatSession } from '../model/chatSession.ts'
@@ -13,6 +14,7 @@ import {
   userMessage,
 } from '../model/testMessages.ts'
 import type { Question } from '../proto/generated'
+import { useConnectionStore } from '../stores/connection.ts'
 import { usePermissionKeys } from './usePermissionKeys.ts'
 
 const pushError = vi.fn()
@@ -79,11 +81,15 @@ function press(
   return event
 }
 
-beforeEach(() => vi.useFakeTimers())
+beforeEach(() => {
+  setActivePinia(createPinia())
+  vi.useFakeTimers()
+})
 afterEach(() => {
   vi.useRealTimers()
   sessions.clear()
   document.body.innerHTML = ''
+  setActivePinia(undefined)
 })
 
 describe('keys for a pending question', () => {
@@ -361,6 +367,44 @@ describe('keys for a delayed tool', () => {
     expect(press('Escape', document.body).defaultPrevented).toBe(true)
     expect(abort).toHaveBeenCalledTimes(1)
     composer.remove()
+    host.unmount()
+  })
+})
+
+describe('observer mode (readonly)', () => {
+  it('ignores permission, question, and delayed tool shortcuts when readonly', async () => {
+    useConnectionStore().hello = { server_version: '0.2.8', cwd: '', readonly: true }
+    workspaceStub.focusedId = 'ses_1'
+    const permissionReply = vi.fn().mockResolvedValue(undefined)
+    const api = {
+      attach: vi.fn().mockResolvedValue(
+        snapshot([userMessage('u1', 'hi')], {
+          pending_permissions: [
+            {
+              session_id: 'ses_1',
+              message_id: 'a1',
+              call_id: 'p1',
+              tool: 'bash',
+              purpose: '',
+              input: {},
+              time: 1,
+            },
+          ],
+        }),
+      ),
+      permissionReply,
+    }
+    const session = chatSessionWith(api, 'ses_1')
+    await session.attach(true)
+    sessions.set('ses_1', session)
+    const host = mountKeys()
+    await flushPromises()
+
+    const enterEvent = press('Enter', document.body, { ctrlKey: true })
+    const escEvent = press('Escape')
+    expect(enterEvent.defaultPrevented).toBe(false)
+    expect(escEvent.defaultPrevented).toBe(false)
+    expect(permissionReply).not.toHaveBeenCalled()
     host.unmount()
   })
 })

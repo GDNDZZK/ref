@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // One session: its conversation above, the composer below (SessionPane.qml).
-import { nextTick, onMounted, provide, ref, useTemplateRef, watch } from 'vue'
+import { computed, nextTick, onMounted, provide, ref, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AlertBadge from './AlertBadge.vue'
 import AnimatedIcon from './AnimatedIcon.vue'
@@ -8,10 +8,12 @@ import ChatView from './ChatView.vue'
 import CircleButton from './CircleButton.vue'
 import Composer from './Composer.vue'
 import Flourish from './Flourish.vue'
+import QueueStrip from './QueueStrip.vue'
 import StatusLine from './StatusLine.vue'
 import { chatSessionKey } from '../composables/chatSessionContext.ts'
 import type { ChatSession } from '../model/chatSession.ts'
 import { useComposerStore } from '../stores/composer.ts'
+import { useConnectionStore } from '../stores/connection.ts'
 import { motion } from '../theme/generated/motion.ts'
 import { ALERT_RING_REACH } from './sharedMetrics.ts'
 
@@ -21,7 +23,10 @@ const { t } = useI18n()
 const props = withDefaults(defineProps<{ session: ChatSession; composerShown?: boolean }>(), {
   composerShown: true,
 })
-const composer = useComposerStore().of(props.session.id)
+const EMPTY_REMOVING = new Set<string>()
+const connection = useConnectionStore()
+const composerStore = useComposerStore()
+const composer = computed(() => composerStore.of(props.session.id))
 provide(chatSessionKey, props.session)
 
 const following = ref(true)
@@ -98,7 +103,14 @@ function jumpToLatest(): void {
           :current-seq="bottomSeq"
           @jump-to-seq="(seq) => chatView?.jumpToMessage(seq)"
         />
+        <QueueStrip
+          v-if="connection.readonly"
+          :messages="session.queued"
+          :removing="EMPTY_REMOVING"
+          compact-bottom
+        />
         <Composer
+          v-else
           ref="composerBox"
           :session="session"
           :composer="composer"

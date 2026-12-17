@@ -12,6 +12,7 @@ import { useWorkspaceStore } from '../stores/workspace.ts'
 import { useUpdateStore } from '../stores/update.ts'
 import { registerBuiltinCommands } from './builtin.ts'
 import { formatShortcut } from './shortcuts.ts'
+import { IS_MAC } from './platform.ts'
 
 beforeEach(() => {
   createAppI18n(['en'])
@@ -278,5 +279,23 @@ describe('built-in commands', () => {
     await commands.runSlash('/peers-name reviewer', 'ses_1')
     expect(peerNameSpy).toHaveBeenCalledWith('ses_1', 'reviewer')
     expect(dialogs.current).toBeUndefined()
+  })
+
+  it('keeps only copy, thinking, details, and zoom enabled in readonly mode', async () => {
+    registerBuiltinCommands()
+    const commands = useCommandsStore()
+    const connection = useConnectionStore()
+    const workspace = useWorkspaceStore()
+    connection.hello = { server_version: '0.2.8', cwd: '', readonly: true }
+    workspace.mode = 'split'
+    workspace.onFrame({ kind: 'sessions', sessions: [info({ id: 'ses_1', live: true, attached: 1 })] })
+    workspace.focusTile('ses_1')
+
+    expect(commands.available('ses_1').map((c) => c.id)).toEqual(['copy', 'thinking', 'details', 'zoom'])
+    const paletteKey = new KeyboardEvent('keydown', { code: 'KeyP', ctrlKey: !IS_MAC, metaKey: IS_MAC })
+    expect(commands.matchKey(paletteKey)).toBeUndefined()
+    expect(commands.matchKey(new KeyboardEvent('keydown', { code: 'KeyZ', altKey: true }))?.id).toBe('zoom')
+    await expect(commands.run('new')).rejects.toThrow('not available')
+    await expect(commands.run('palette')).rejects.toThrow('not available')
   })
 })

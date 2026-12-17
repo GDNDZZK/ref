@@ -68,6 +68,7 @@ export const useNotificationsStore = defineStore('notifications', () => {
   // shown without a click, and a refused request cannot be repeated.
   const promptVisible = computed(
     () =>
+      !connection.readonly &&
       settings.settings.notifications.enabled &&
       availability === 'available' &&
       permission.value === 'default' &&

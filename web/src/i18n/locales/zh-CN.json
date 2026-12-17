@@ -464,7 +464,10 @@
       "updatesHint": "查看发布说明并检查更新",
       "checkUpdates": "检查",
       "openUpdate": "更新…",
-      "releaseNotes": "发布说明…"
+      "releaseNotes": "发布说明…",
+      "signOutLabel": "访问密钥",
+      "signOutHint": "清除已保存的密钥并返回密钥输入页",
+      "signOut": "退出登录"
     },
     "backend": {
       "title": "切换后端",
@@ -916,5 +919,14 @@
     "applyingTitle": "正在更新 ref",
     "applyingHeading": "正在更新 ref v{from} → v{to}…",
     "applyingBody": "正在自动重启，就绪后页面将自动刷新。"
+  },
+  "observer": {
+    "badge": "只读模式",
+    "badgeTitle": "观察者模式（只读）",
+    "signOut": "退出登录",
+    "waitingTitle": "等待活动会话",
+    "waitingHint": "有会话启动后将自动显示在这里。",
+    "waitingApproval": "等待所有者授权",
+    "waitingAnswer": "等待所有者回答"
   }
 }

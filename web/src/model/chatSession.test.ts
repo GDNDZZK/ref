@@ -826,4 +826,50 @@ describe('ChatSession', () => {
     await expect(session.resolveMessageSeq({ messageId: 'm0' })).resolves.toBeUndefined()
     expect(messagesRange).toHaveBeenCalledTimes(8)
   })
+
+  it('forces foreground=false and makes write actions no-ops in readonly mode', async () => {
+    const sessionInfo = info({ id: 'ses_ro' })
+    const api = {
+      attach: vi.fn().mockResolvedValue(snapshot([userMessage('u1', 'hi')], { info: sessionInfo })),
+      detach: vi.fn().mockResolvedValue(undefined),
+      prompt: vi.fn().mockResolvedValue({ queued: false, message_id: 'm1' }),
+      undo: vi.fn().mockResolvedValue({ text: '', images: [] }),
+      abort: vi.fn().mockResolvedValue(undefined),
+      retryNow: vi.fn().mockResolvedValue(true),
+      runToolNow: vi.fn().mockResolvedValue(true),
+      permissionReply: vi.fn().mockResolvedValue(undefined),
+      questionReply: vi.fn().mockResolvedValue(undefined),
+    }
+    const session = new ChatSession(
+      'ses_ro',
+      { api: () => api as unknown as RefApi, notify: vi.fn(), draftRestored: vi.fn(), readonly: () => true },
+      sessionInfo,
+    )
+    await session.attach(true)
+    expect(api.attach).toHaveBeenCalledWith('ses_ro', false, DEFAULT_MESSAGE_WINDOW_SIZE)
+    expect(session.attachment).toBe('watching')
+
+    await session.setForeground(true)
+    expect(api.attach).toHaveBeenCalledTimes(1)
+    expect(api.detach).not.toHaveBeenCalled()
+    expect(session.attachment).toBe('watching')
+
+    await session.resync()
+    expect(api.attach).toHaveBeenLastCalledWith('ses_ro', false, DEFAULT_MESSAGE_WINDOW_SIZE)
+
+    await session.send('hello')
+    await session.undo('u1')
+    await session.stop()
+    await expect(session.retryNow()).resolves.toBe(false)
+    await expect(session.runDelayedTool('c1')).resolves.toBe(false)
+    await session.answerPermission('p1', true, false)
+    await session.answerQuestion('q1', [['A']])
+    expect(api.prompt).not.toHaveBeenCalled()
+    expect(api.undo).not.toHaveBeenCalled()
+    expect(api.abort).not.toHaveBeenCalled()
+    expect(api.retryNow).not.toHaveBeenCalled()
+    expect(api.runToolNow).not.toHaveBeenCalled()
+    expect(api.permissionReply).not.toHaveBeenCalled()
+    expect(api.questionReply).not.toHaveBeenCalled()
+  })
 })

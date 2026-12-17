@@ -114,7 +114,7 @@ export function channelTransport(
         }
         info = parsed
         if (parsed.channel_control !== true) {
-          if (upstream && upstream.mode !== 'auto') {
+          if (upstream && upstream.mode !== 'auto' && parsed.readonly !== true) {
             end('this ref-web cannot switch the upstream')
             return
           }
@@ -123,7 +123,9 @@ export function channelTransport(
           return
         }
         const target: UpstreamTarget =
-          upstream ?? (parsed.mock || parsed.cli_server ? { mode: 'cli_default' } : { mode: 'auto' })
+          parsed.readonly === true
+            ? { mode: 'cli_default' }
+            : (upstream ?? (parsed.mock || parsed.cli_server ? { mode: 'cli_default' } : { mode: 'auto' }))
         const control = buildControlMessage(target)
         phase = 'upstream'
         socket.send(sealer!.seal(KIND_BINARY, utf8(JSON.stringify(control))))
@@ -212,7 +214,15 @@ function parseInfo(text: string): ServerInfo | undefined {
     const info = JSON.parse(text) as Partial<ServerInfo>
     const wellFormed =
       typeof info.version === 'string' && typeof info.cwd === 'string' && typeof info.mock === 'boolean'
-    return wellFormed ? (info as ServerInfo) : undefined
+    if (!wellFormed) return undefined
+    return {
+      version: info.version as string,
+      cwd: info.cwd as string,
+      mock: info.mock as boolean,
+      ...(typeof info.cli_server === 'boolean' ? { cli_server: info.cli_server } : {}),
+      ...(typeof info.channel_control === 'boolean' ? { channel_control: info.channel_control } : {}),
+      ...(info.readonly === true ? { readonly: true } : {}),
+    }
   } catch {
     return undefined
   }
