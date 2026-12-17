@@ -80,18 +80,36 @@ pub async fn start(port: u16, token: String) -> anyhow::Result<Mock> {
 /// Like [`start`], with the idle timeout of the hub (`--idle-timeout`: -1 keeps the mock running
 /// after its last client leaves).
 pub async fn start_with(port: u16, token: String, idle_timeout: i64) -> anyhow::Result<Mock> {
-    start_all(port, token, idle_timeout, DEFAULT_RETRY_BASE).await
+    start_all(port, token, None, idle_timeout, DEFAULT_RETRY_BASE).await
+}
+
+/// Like [`start_with`], also accepting an optional read-only observer token.
+pub async fn start_with_observer(
+    port: u16,
+    token: String,
+    observer_token: Option<String>,
+    idle_timeout: i64,
+) -> anyhow::Result<Mock> {
+    start_all(
+        port,
+        token,
+        observer_token,
+        idle_timeout,
+        DEFAULT_RETRY_BASE,
+    )
+    .await
 }
 
 /// Like [`start`], with a shorter base delay of the retry backoff (2 s in production), so tests
 /// of `outage` need not wait 30 seconds.
 pub async fn start_with_retry_base(retry_base: Duration) -> anyhow::Result<Mock> {
-    start_all(0, "token".into(), DEFAULT_IDLE_TIMEOUT, retry_base).await
+    start_all(0, "token".into(), None, DEFAULT_IDLE_TIMEOUT, retry_base).await
 }
 
 async fn start_all(
     port: u16,
     token: String,
+    observer_token: Option<String>,
     idle_timeout: i64,
     retry_base: Duration,
 ) -> anyhow::Result<Mock> {
@@ -109,7 +127,7 @@ async fn start_all(
             return Err(e.into());
         }
     };
-    match start_in(&root, port, token, idle_timeout, retry_base).await {
+    match start_in(&root, port, token, observer_token, idle_timeout, retry_base).await {
         Ok(running) => Ok(Mock {
             running,
             root,
@@ -227,6 +245,7 @@ async fn start_in(
     root: &Path,
     port: u16,
     token: String,
+    observer_token: Option<String>,
     idle_timeout: i64,
     retry_base: Duration,
 ) -> anyhow::Result<Running> {
@@ -266,6 +285,7 @@ async fn start_in(
     opts.state_dir = Some(root.join("state"));
     let allow = vec![ref_proto::LOOPBACK_V4.to_string()];
     let (auth, _) = ws::resolve_hosts(&allow, token);
+    let auth = auth.with_observer_token(observer_token);
     crate::start(opts, ref_proto::LOOPBACK_V4, port, auth).await
 }
 

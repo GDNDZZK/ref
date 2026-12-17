@@ -22,8 +22,12 @@ const UPDATE_APPLYING_FLUSH_GRACE: Duration = Duration::from_millis(250);
 pub enum Upstream {
     /// Local `Target::Auto` mode with a lightweight keepalive frontend connection.
     Auto(Keepalive),
-    /// Explicit `--server` URL (+ optional token); never spawns or keeps alive.
-    Explicit { url: String, token: Option<String> },
+    /// Explicit `--server` URL (+ optional tokens); never spawns or keeps alive.
+    Explicit {
+        url: String,
+        token: Option<String>,
+        observer_token: Option<String>,
+    },
     /// A private `ref-server --mock`, started on demand.
     Mock(Box<Mutex<Option<MockBackend>>>),
 }
@@ -39,8 +43,12 @@ impl Upstream {
         Upstream::Auto(Keepalive::new(cwd, shutdown))
     }
 
-    pub fn explicit(url: String, token: Option<String>) -> Self {
-        Upstream::Explicit { url, token }
+    pub fn explicit(url: String, token: Option<String>, observer_token: Option<String>) -> Self {
+        Upstream::Explicit {
+            url,
+            token,
+            observer_token,
+        }
     }
 
     pub fn mock() -> Self {
@@ -95,7 +103,7 @@ impl Upstream {
                 keepalive.ensure(endpoint).await;
                 Ok(ws)
             }
-            Upstream::Explicit { url, token } => {
+            Upstream::Explicit { url, token, .. } => {
                 let target = Target::Explicit {
                     url: url.clone(),
                     token: token.clone(),
@@ -104,6 +112,38 @@ impl Upstream {
                 Ok(ws)
             }
             Upstream::Mock(slot) => connect_mock(slot).await,
+        }
+    }
+
+    /// Opens a read-only observer connection without spawning or keeping any backend alive.
+    pub async fn connect_observer(&self) -> Result<Ws, ConnectError> {
+        match self {
+            Upstream::Auto(_) => {
+                let Some((ws, _)) = ref_client::discover_existing_observer().await? else {
+                    return Err(ConnectError::ObserverUnavailable(
+                        "no running backend found".into(),
+                    ));
+                };
+                Ok(ws)
+            }
+            Upstream::Explicit {
+                url,
+                observer_token,
+                ..
+            } => {
+                let Some(token) = observer_token.as_ref().filter(|t| !t.is_empty()) else {
+                    return Err(ConnectError::ObserverUnavailable(
+                        "observer token is not configured for explicit backend".into(),
+                    ));
+                };
+                let target = Target::Explicit {
+                    url: url.clone(),
+                    token: Some(token.clone()),
+                };
+                let (ws, _) = ref_client::connect_target(&target, || {}).await?;
+                Ok(ws)
+            }
+            Upstream::Mock(slot) => connect_mock_observer(slot).await,
         }
     }
 
@@ -549,6 +589,28 @@ async fn running_mock(slot: &mut Option<MockBackend>) -> Result<&MockBackend, Co
         return Ok(slot.insert(MockBackend::spawn().await?));
     }
     Ok(slot.as_ref().expect("checked above"))
+}
+
+async fn connect_mock_observer(slot: &Mutex<Option<MockBackend>>) -> Result<Ws, ConnectError> {
+    let mut slot = slot.lock().await;
+    let running = match slot.as_mut() {
+        Some(backend) => !backend
+            .has_exited()
+            .map_err(|e| ConnectError::MockStartFailed(e.to_string()))?,
+        None => false,
+    };
+    if !running {
+        return Err(ConnectError::ObserverUnavailable(
+            "no running backend found".into(),
+        ));
+    }
+    let backend = slot.as_ref().expect("checked above");
+    let Some(endpoint) = backend.observer_endpoint() else {
+        return Err(ConnectError::ObserverUnavailable(
+            "observer token is not configured for mock backend".into(),
+        ));
+    };
+    ref_client::connect(endpoint, MOCK_CONNECT_TIMEOUT).await
 }
 
 #[cfg(test)]

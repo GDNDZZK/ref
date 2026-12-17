@@ -1,0 +1,309 @@
+mod common;
+
+use common::*;
+
+const OWNER_KEY: &str = "owner-key-with-at-least-16-chars";
+const OBSERVER_KEY: &str = "observer-key-at-least-16-chars";
+const FULL_TOKEN: &str = "full-backend-token";
+const OBSERVER_TOKEN: &str = "observer-backend-token";
+const NO_BACKEND: &str = "ws://127.0.0.1:1/";
+
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn spawn_backend_with_observer(env: &Env, port: u16) -> ChildGuard {
+    std::fs::create_dir_all(env.tmp_dir()).unwrap();
+    let config_home = env.dir.join("config");
+    std::fs::create_dir_all(&config_home).unwrap();
+    let web = std::path::PathBuf::from(env!("CARGO_BIN_EXE_ref-web"));
+    let server = web.with_file_name(format!("ref-server{}", std::env::consts::EXE_SUFFIX));
+    let child = std::process::Command::new(server)
+        .args([
+            "--port",
+            &port.to_string(),
+            "--idle-timeout",
+            "-1",
+            "--token",
+            FULL_TOKEN,
+            "--observer-token",
+            OBSERVER_TOKEN,
+        ])
+        .env("TMPDIR", env.tmp_dir())
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("REF_STATE_DIR", env.state_dir())
+        .env("REF_DATA_DIR", env.dir.join("data"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    ChildGuard(child)
+}
+
+fn live_backend_instance(env: &Env) -> Option<ref_proto::InstanceInfo> {
+    let rd = std::fs::read_dir(env.state_dir().join("instances")).ok()?;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Ok(info) = serde_json::from_str::<ref_proto::InstanceInfo>(&raw)
+            && ref_sys::pid_alive(info.pid)
+        {
+            return Some(info);
+        }
+    }
+    None
+}
+
+async fn send_hello(tab: &mut Channel, id: u64, cwd: &str) -> serde_json::Value {
+    let frame = serde_json::json!({
+        "id": id,
+        "op": "hello",
+        "client": "ref-web-test",
+        "version": ref_proto::PROTOCOL_VERSION,
+        "cwd": cwd,
+    })
+    .to_string();
+    tab.send_text(&frame).await;
+    loop {
+        let msg: serde_json::Value = serde_json::from_str(&tab.next_text().await).unwrap();
+        if msg["kind"] == "response" && msg["id"] == id {
+            return msg;
+        }
+    }
+}
+
+#[tokio::test]
+async fn cli_rejects_missing_observer_token_equal_keys_and_short_observer_key() {
+    let env = Env::new("obs-cli");
+
+    let missing_tok = env.run(&[
+        "--no-open",
+        "--server",
+        NO_BACKEND,
+        "--key",
+        OWNER_KEY,
+        "--observer-key",
+        OBSERVER_KEY,
+    ]);
+    assert!(!missing_tok.status.success());
+    let err = String::from_utf8_lossy(&missing_tok.stderr);
+    assert!(err.contains("--observer-token"), "{err}");
+
+    let same_key = env.run(&[
+        "--no-open",
+        "--server",
+        NO_BACKEND,
+        "--key",
+        OWNER_KEY,
+        "--observer-key",
+        OWNER_KEY,
+        "--observer-token",
+        OBSERVER_TOKEN,
+    ]);
+    assert!(!same_key.status.success());
+    let err = String::from_utf8_lossy(&same_key.stderr);
+    assert!(
+        err.contains("--observer-key must differ from --key"),
+        "{err}"
+    );
+
+    let short_key = env.run(&[
+        "--no-open",
+        "--key",
+        OWNER_KEY,
+        "--observer-key",
+        "too-short-obs",
+    ]);
+    assert!(!short_key.status.success());
+    let err = String::from_utf8_lossy(&short_key.stderr);
+    assert!(err.contains("at least 16 characters"), "{err}");
+    assert!(!err.contains("too-short-obs"), "key leaked in error: {err}");
+}
+
+#[tokio::test]
+async fn observer_handshake_reports_readonly_empty_cwd_and_blocks_explicit_switch() {
+    let env = Env::new("obs-handshake");
+    let upstream = fake_upstream().await;
+    let url = format!("ws://{LOOPBACK}:{}/", upstream.port);
+    let web = env
+        .start(&[
+            "--server",
+            &url,
+            "--token",
+            FULL_TOKEN,
+            "--observer-token",
+            OBSERVER_TOKEN,
+            "--key",
+            OWNER_KEY,
+            "--observer-key",
+            OBSERVER_KEY,
+        ])
+        .await;
+
+    // Owner handshake omits readonly and shows real cwd.
+    let owner_tab = Channel::sign_in_only(web.ws().await, OWNER_KEY)
+        .await
+        .unwrap();
+    assert!(owner_tab.info.get("readonly").is_none());
+    assert!(!owner_tab.info["cwd"].as_str().unwrap().is_empty());
+    drop(owner_tab);
+
+    // Observer handshake gets readonly: true and empty cwd.
+    let mut obs_tab = Channel::sign_in_only(web.ws().await, OBSERVER_KEY)
+        .await
+        .unwrap();
+    assert_eq!(obs_tab.info["readonly"], true);
+    assert_eq!(obs_tab.info["cwd"], "");
+
+    // Observer cannot switch to an arbitrary Explicit backend URL.
+    let rogue = fake_upstream().await;
+    let rogue_url = format!("ws://{LOOPBACK}:{}/", rogue.port);
+    let closed = obs_tab
+        .connect_upstream("explicit", Some(&rogue_url), Some("x"))
+        .await
+        .unwrap_err();
+    assert_eq!(closed, (1011, "backend unavailable".to_string()));
+    let err = obs_tab.upstream_error.as_deref().unwrap();
+    assert!(err.to_lowercase().contains("read-only"), "{err}");
+    assert!(
+        rogue.handshake_query.borrow().is_none(),
+        "observer must never connect to caller-supplied explicit URL"
+    );
+
+    // CliDefault connects to the configured --server with --observer-token.
+    let mut obs_tab2 = Channel::sign_in_only(web.ws().await, OBSERVER_KEY)
+        .await
+        .unwrap();
+    obs_tab2
+        .connect_upstream("cli_default", None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        upstream.handshake_query.borrow().as_deref(),
+        Some(format!("token={OBSERVER_TOKEN}").as_str())
+    );
+}
+
+#[tokio::test]
+async fn observer_never_spawns_local_backend_when_none_is_running() {
+    let env = Env::new("obs-no-spawn");
+    let web = env
+        .start(&["--key", OWNER_KEY, "--observer-key", OBSERVER_KEY])
+        .await;
+    let mut obs_tab = Channel::sign_in_only(web.ws().await, OBSERVER_KEY)
+        .await
+        .unwrap();
+    assert_eq!(obs_tab.info["readonly"], true);
+    assert_eq!(obs_tab.info["cwd"], "");
+
+    let closed = obs_tab
+        .connect_upstream("auto", None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(closed, (1011, "backend unavailable".to_string()));
+    let err = obs_tab.upstream_error.as_deref().unwrap();
+    assert!(err.contains("no running backend"), "{err}");
+    assert!(
+        !env.state_dir().join("instances").exists(),
+        "observer must never create instances dir or spawn ref-server"
+    );
+}
+
+#[tokio::test]
+async fn observer_connects_to_running_local_backend_and_server_enforces_read_only() {
+    require_ref_server();
+    let env = Env::new("obs-local-backend");
+    let port = free_port();
+    let _backend = spawn_backend_with_observer(&env, port);
+    wait_until("backend instance file with observer_token", || {
+        live_backend_instance(&env)
+            .and_then(|i| i.observer_token)
+            .is_some()
+    })
+    .await;
+
+    let web = env
+        .start(&["--key", OWNER_KEY, "--observer-key", OBSERVER_KEY])
+        .await;
+
+    // Owner creates a live session first.
+    let mut owner = Channel::sign_in_only(web.ws().await, OWNER_KEY)
+        .await
+        .unwrap();
+    owner.connect_upstream("auto", None, None).await.unwrap();
+    let cwd = env.dir.to_string_lossy().into_owned();
+    let owner_hello = send_hello(&mut owner, 1, &cwd).await;
+    assert_eq!(owner_hello["ok"], true, "{owner_hello}");
+    assert!(owner_hello["result"].get("readonly").is_none());
+
+    let create = serde_json::json!({
+        "id": 2,
+        "op": "create_session",
+        "cwd": cwd,
+        "name": "obs-view",
+    })
+    .to_string();
+    owner.send_text(&create).await;
+    let sid = loop {
+        let msg: serde_json::Value = serde_json::from_str(&owner.next_text().await).unwrap();
+        if msg["id"] == 2 {
+            assert_eq!(msg["ok"], true, "{msg}");
+            break msg["result"]["session"]["id"].as_str().unwrap().to_string();
+        }
+    };
+
+    // Observer connects via Auto -> discovers running backend's observer_token.
+    let mut obs = Channel::sign_in_only(web.ws().await, OBSERVER_KEY)
+        .await
+        .unwrap();
+    obs.connect_upstream("auto", None, None).await.unwrap();
+    let obs_hello = send_hello(&mut obs, 1, &cwd).await;
+    assert_eq!(obs_hello["ok"], true, "{obs_hello}");
+    assert_eq!(obs_hello["result"]["readonly"], true);
+    assert_eq!(obs_hello["result"]["cwd"], "");
+
+    // Observer can list sessions and attach (with attached forced to 0).
+    obs.send_text(r#"{"id":2,"op":"list_sessions"}"#).await;
+    loop {
+        let msg: serde_json::Value = serde_json::from_str(&obs.next_text().await).unwrap();
+        if msg["id"] == 2 {
+            assert_eq!(msg["ok"], true, "{msg}");
+            assert_eq!(msg["result"]["sessions"].as_array().unwrap().len(), 1);
+            break;
+        }
+    }
+
+    let attach = format!(r#"{{"id":3,"op":"attach","session_id":"{sid}","foreground":true}}"#);
+    obs.send_text(&attach).await;
+    loop {
+        let msg: serde_json::Value = serde_json::from_str(&obs.next_text().await).unwrap();
+        if msg["id"] == 3 {
+            assert_eq!(msg["ok"], true, "{msg}");
+            assert_eq!(msg["result"]["snapshot"]["info"]["attached"], 0);
+            break;
+        }
+    }
+
+    // Mutating requests are rejected with ERR_READ_ONLY.
+    obs.send_text(r#"{"id":4,"op":"create_session","cwd":"/tmp"}"#)
+        .await;
+    loop {
+        let msg: serde_json::Value = serde_json::from_str(&obs.next_text().await).unwrap();
+        if msg["id"] == 4 {
+            assert_eq!(msg["ok"], false, "{msg}");
+            assert_eq!(msg["code"], ref_proto::ERR_READ_ONLY);
+            break;
+        }
+    }
+}

@@ -41,6 +41,8 @@ const GZIP: &str = "gzip";
 pub struct AppState {
     /// What a browser must prove it knows before the tunnel opens.
     pub key: Key,
+    /// Optional read-only observer key sharing `key`'s salt.
+    pub observer_key: Option<Key>,
     /// Tunnels that have not finished the key handshake yet (bounded, see `tunnel`).
     pub handshakes: Arc<Semaphore>,
     pub handshake_timeout: Duration,

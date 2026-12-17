@@ -39,16 +39,32 @@ pub(crate) fn instances(dir: &Path) -> Vec<InstanceInfo> {
     out
 }
 
-pub(crate) fn endpoint_for(i: &InstanceInfo) -> Endpoint {
+fn ws_url(i: &InstanceInfo) -> String {
     let host = match i.bind.as_str() {
         ref_proto::ANY_V4 | "" | "::" | "[::]" => ref_proto::LOOPBACK_V4.to_string(),
         h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
         h => h.to_string(),
     };
+    format!("ws://{host}:{}/", i.port)
+}
+
+pub(crate) fn endpoint_for(i: &InstanceInfo) -> Endpoint {
     Endpoint {
-        url: format!("ws://{host}:{}/", i.port),
+        url: ws_url(i),
         token: Some(i.token.clone()),
     }
+}
+
+pub(crate) fn observer_endpoint_for(i: &InstanceInfo) -> Option<Endpoint> {
+    let token = i
+        .observer_token
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)?;
+    Some(Endpoint {
+        url: ws_url(i),
+        token: Some(token),
+    })
 }
 
 #[cfg(test)]
@@ -81,5 +97,22 @@ mod tests {
         assert_eq!(v[0].port, 1);
         assert!(!dir.join("b.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observer_endpoint_requires_non_empty_observer_token() {
+        let base = r#"{"pid":1,"port":12345,"bind":"0.0.0.0","allow_hosts":["*"],"idle_timeout":0,"started_at":5,"version":"0.1","token":"abc"}"#;
+        let missing: InstanceInfo = serde_json::from_str(base).unwrap();
+        assert!(observer_endpoint_for(&missing).is_none());
+
+        let empty = r#"{"pid":1,"port":12345,"bind":"0.0.0.0","allow_hosts":["*"],"idle_timeout":0,"started_at":5,"version":"0.1","token":"abc","observer_token":""}"#;
+        let empty_info: InstanceInfo = serde_json::from_str(empty).unwrap();
+        assert!(observer_endpoint_for(&empty_info).is_none());
+
+        let with_obs = r#"{"pid":1,"port":12345,"bind":"0.0.0.0","allow_hosts":["*"],"idle_timeout":0,"started_at":5,"version":"0.1","token":"abc","observer_token":"obs-secret"}"#;
+        let obs_info: InstanceInfo = serde_json::from_str(with_obs).unwrap();
+        let ep = observer_endpoint_for(&obs_info).unwrap();
+        assert_eq!(ep.url, "ws://127.0.0.1:12345/");
+        assert_eq!(ep.token.as_deref(), Some("obs-secret"));
     }
 }

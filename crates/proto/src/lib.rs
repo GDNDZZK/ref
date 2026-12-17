@@ -52,6 +52,7 @@ pub const ERR_NO_PENDING_PERMISSION: &str = "no_pending_permission";
 pub const ERR_NOT_FOUND: &str = "not_found";
 pub const ERR_DIR_NOT_FOUND: &str = "dir_not_found";
 pub const ERR_PROTOCOL_MISMATCH: &str = "protocol_mismatch";
+pub const ERR_READ_ONLY: &str = "read_only";
 fn home_from(
     home_env: Option<std::ffi::OsString>,
     os_home: impl FnOnce() -> Option<std::path::PathBuf>,
@@ -134,6 +135,10 @@ pub struct InstanceInfo {
     pub version: String,
     /// Shared secret clients must present (`?token=` query or `Hello.token`).
     pub token: String,
+    /// Read-only observer secret (`?token=` or `Hello.token`). Not exposed to browsers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(skip)]
+    pub observer_token: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

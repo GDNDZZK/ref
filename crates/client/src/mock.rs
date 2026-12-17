@@ -19,6 +19,8 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 struct Announcement {
     port: u16,
     token: String,
+    #[serde(default)]
+    observer_token: Option<String>,
 }
 
 /// A running `ref-server --mock`. It exits by itself when its stdin closes (we hold the write
@@ -29,6 +31,7 @@ struct Announcement {
 /// Dropping it kills the process, which leaves that directory behind.
 pub struct MockBackend {
     endpoint: Endpoint,
+    observer_endpoint: Option<Endpoint>,
     child: Child,
     _stdin: ChildStdin,
     /// Kept open: a closed pipe would make the server's writes fail.
@@ -83,11 +86,20 @@ impl MockBackend {
         let announced: Announcement = serde_json::from_str(&line).map_err(|e| {
             ConnectError::MockStartFailed(format!("unexpected first line {:?}: {e}", line.trim()))
         })?;
+        let url = format!("ws://{}:{}/", ref_proto::LOOPBACK_V4, announced.port);
+        let observer_endpoint = announced
+            .observer_token
+            .filter(|t| !t.is_empty())
+            .map(|token| Endpoint {
+                url: url.clone(),
+                token: Some(token),
+            });
         Ok(MockBackend {
             endpoint: Endpoint {
-                url: format!("ws://{}:{}/", ref_proto::LOOPBACK_V4, announced.port),
+                url,
                 token: Some(announced.token),
             },
+            observer_endpoint,
             child,
             _stdin: stdin,
             _stdout: stdout,
@@ -112,6 +124,10 @@ impl MockBackend {
 
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
+    }
+
+    pub fn observer_endpoint(&self) -> Option<&Endpoint> {
+        self.observer_endpoint.as_ref()
     }
 
     /// True once the process has exited (for example after its last client left).
@@ -140,6 +156,7 @@ mod tests {
         assert_eq!(mock.endpoint().url, "ws://127.0.0.1:4242/");
         assert_eq!(mock.endpoint().token.as_deref(), Some("secret"));
         assert!(!mock.has_exited().unwrap());
+        assert!(mock.observer_endpoint().is_none());
 
         let MockBackend {
             mut child, _stdin, ..
@@ -150,6 +167,21 @@ mod tests {
             .expect("child exits when stdin closes")
             .unwrap();
         assert!(status.success());
+
+        let obs_script =
+            r#"echo '{"port":4243,"token":"secret","observer_token":"obs"}'; cat >/dev/null"#;
+        let obs_mock = MockBackend::spawn_command(fake_server(obs_script))
+            .await
+            .unwrap();
+        assert_eq!(
+            obs_mock.observer_endpoint().unwrap().url,
+            "ws://127.0.0.1:4243/"
+        );
+        assert_eq!(
+            obs_mock.observer_endpoint().unwrap().token.as_deref(),
+            Some("obs")
+        );
+        obs_mock.shutdown().await.unwrap();
     }
 
     #[tokio::test]

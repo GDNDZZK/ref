@@ -272,6 +272,9 @@ fn print_table(rows: &[Row], dir: &Path) {
             fmt_duration((now - i.started_at) / 1000)
         );
         println!("  version:       {}", i.version);
+        if i.observer_token.as_deref().is_some_and(|t| !t.is_empty()) {
+            println!("  observer:      enabled");
+        }
         match n {
             Some(n) => println!("  live sessions: {n}"),
             None => println!("  live sessions: unknown (could not connect)"),
@@ -383,6 +386,7 @@ mod tests {
             started_at: 0,
             version: "0.2.1".into(),
             token: "t".into(),
+            observer_token: None,
         }
     }
 

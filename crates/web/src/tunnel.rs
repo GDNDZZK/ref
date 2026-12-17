@@ -124,6 +124,8 @@ struct Info {
     mock: bool,
     cli_server: bool,
     channel_control: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    readonly: bool,
 }
 
 #[derive(Deserialize)]
@@ -235,18 +237,24 @@ async fn tunnel(
     mut browser: BrowserSocket,
     handshake_slot: OwnedSemaphorePermit,
 ) {
-    let Some((mut sealer, mut opener)) = authenticate(&state, &mut browser).await else {
+    let Some((mut sealer, mut opener, readonly)) = authenticate(&state, &mut browser).await else {
         return;
     };
     drop(handshake_slot);
     browser.set_config(|config| *config = post_auth_config());
 
+    let client_cwd = if readonly {
+        String::new()
+    } else {
+        state.cwd.clone()
+    };
     let info = Info {
         version: ref_proto::APP_VERSION,
-        cwd: state.cwd.clone(),
+        cwd: client_cwd.clone(),
         mock: state.upstream.is_mock(),
         cli_server: state.upstream.is_cli_server(),
         channel_control: true,
+        readonly,
     };
     let info = serde_json::to_vec(&info).expect("plain data serialises");
     let frame_zero = UpMessage::Binary(sealer.seal(Kind::Text, &info).into());
@@ -267,8 +275,28 @@ async fn tunnel(
         }
     };
 
+    let connect_fut = async {
+        if readonly {
+            match request {
+                UpstreamRequest::Explicit { .. } => {
+                    Err("Read-only observer cannot switch backend.".to_string())
+                }
+                UpstreamRequest::CliDefault | UpstreamRequest::Auto => state
+                    .upstream
+                    .connect_observer()
+                    .await
+                    .map_err(|e| e.to_string()),
+            }
+        } else {
+            state
+                .upstream
+                .connect_for(request)
+                .await
+                .map_err(|e| e.to_string())
+        }
+    };
     let upstream = tokio::select! {
-        r = state.upstream.connect_for(request) => r,
+        r = connect_fut => r,
         _ = state.shutdown.cancelled() => {
             close_browser(&mut browser, CLOSE_GOING_AWAY, SHUTDOWN_REASON).await;
             return;
@@ -276,14 +304,9 @@ async fn tunnel(
     };
     let mut upstream = match upstream {
         Ok(ws) => ws,
-        Err(e) => {
-            tracing::warn!("backend connection failed: {e}");
-            let err_frame = seal_control(
-                &mut sealer,
-                &ControlResponse::UpstreamError {
-                    error: e.to_string(),
-                },
-            );
+        Err(error) => {
+            tracing::warn!("backend connection failed: {error}");
+            let err_frame = seal_control(&mut sealer, &ControlResponse::UpstreamError { error });
             let _ = send_to_browser(&mut browser, err_frame, state.heartbeat).await;
             close_browser(
                 &mut browser,
@@ -296,9 +319,7 @@ async fn tunnel(
     };
     let ready = seal_control(
         &mut sealer,
-        &ControlResponse::UpstreamReady {
-            cwd: state.cwd.clone(),
-        },
+        &ControlResponse::UpstreamReady { cwd: client_cwd },
     );
     if !send_to_browser(&mut browser, ready, state.heartbeat).await {
         close_upstream(&mut upstream).await;
@@ -348,7 +369,10 @@ enum Reject {
 
 /// The key handshake. On success, returns the channel; otherwise the browser has been told
 /// and the tunnel ends. The backend is not touched before this succeeds.
-async fn authenticate(state: &AppState, browser: &mut BrowserSocket) -> Option<(Sealer, Opener)> {
+async fn authenticate(
+    state: &AppState,
+    browser: &mut BrowserSocket,
+) -> Option<(Sealer, Opener, bool)> {
     let outcome = tokio::select! {
         r = tokio::time::timeout(state.handshake_timeout, handshake(state, browser)) => r,
         _ = state.shutdown.cancelled() => {
@@ -376,7 +400,7 @@ async fn authenticate(state: &AppState, browser: &mut BrowserSocket) -> Option<(
 async fn handshake(
     state: &AppState,
     browser: &mut BrowserSocket,
-) -> Result<(Sealer, Opener), Reject> {
+) -> Result<(Sealer, Opener, bool), Reject> {
     let sn = token::random_bytes::<NONCE_LEN>();
     let hello = channel::hello_json(state.key.salt(), &sn);
     browser
@@ -394,11 +418,19 @@ async fn handshake(
     };
     let (cn, mac) = channel::parse_auth(auth.as_str()).ok_or(Reject::Malformed)?;
     let root = state.key.root();
-    if !root.verify_auth(&sn, &cn, &mac) {
-        tracing::debug!("a browser presented the wrong key");
-        return Err(Reject::KeyRejected);
+    if root.verify_auth(&sn, &cn, &mac) {
+        let (sealer, opener) = root.server_channel(&sn, &cn);
+        return Ok((sealer, opener, false));
     }
-    Ok(root.server_channel(&sn, &cn))
+    if let Some(obs) = &state.observer_key {
+        let obs_root = obs.root();
+        if obs_root.verify_auth(&sn, &cn, &mac) {
+            let (sealer, opener) = obs_root.server_channel(&sn, &cn);
+            return Ok((sealer, opener, true));
+        }
+    }
+    tracing::debug!("a browser presented the wrong key");
+    Err(Reject::KeyRejected)
 }
 
 enum Ended {
@@ -641,11 +673,12 @@ mod tests {
     async fn serve_tunnel(upstream_url: String) -> String {
         let state = Arc::new(AppState {
             key: Key::new(TEST_KEY.to_string(), [3; SALT_LEN]),
+            observer_key: None,
             handshakes: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
             handshake_timeout: HANDSHAKE_TIMEOUT,
             hosts: HostPolicy::new(LOOPBACK, 0, false),
             cwd: "/tmp/ref-web-tunnel-test".to_string(),
-            upstream: Upstream::explicit(upstream_url, None),
+            upstream: Upstream::explicit(upstream_url, None, None),
             heartbeat: TEST_HEARTBEAT,
             shutdown: CancellationToken::new(),
             tunnels: TaskTracker::new(),

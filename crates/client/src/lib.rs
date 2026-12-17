@@ -109,6 +109,8 @@ pub enum ConnectError {
     StateDir(String),
     #[error("invalid backend URL {url:?}: {reason}")]
     InvalidUrl { url: String, reason: String },
+    #[error("{0}")]
+    ObserverUnavailable(String),
 }
 impl Endpoint {
     /// The URL with the token as query parameter (how `ref-server` authenticates the upgrade).
@@ -297,6 +299,26 @@ async fn connect_existing(dir: &std::path::Path) -> Option<(Ws, Endpoint)> {
     None
 }
 
+/// Connects to the newest already-running local backend as a read-only observer without
+/// creating `instances` or spawning.
+pub async fn discover_existing_observer() -> Result<Option<(Ws, Endpoint)>, ConnectError> {
+    let dir = ref_proto::instances_dir().map_err(ConnectError::StateDir)?;
+    Ok(connect_existing_observer(&dir).await)
+}
+
+/// Connects to the newest live instance that accepts an observer token.
+async fn connect_existing_observer(dir: &std::path::Path) -> Option<(Ws, Endpoint)> {
+    for instance in instance::instances(dir) {
+        let Some(endpoint) = instance::observer_endpoint_for(&instance) else {
+            continue;
+        };
+        if let Ok(ws) = connect(&endpoint, DISCOVERED_CONNECT_TIMEOUT).await {
+            return Some((ws, endpoint));
+        }
+    }
+    None
+}
+
 /// Discovers a running backend, or launches one.
 async fn discover(mut on_starting_backend: impl FnMut()) -> Result<(Ws, Endpoint), ConnectError> {
     let dir = ref_proto::instances_dir().map_err(ConnectError::StateDir)?;
@@ -454,6 +476,17 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(connect_existing(&dir).await.is_none());
+        assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn connect_existing_observer_returns_none_without_creating_missing_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "ref-client-missing-obs-instances-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(connect_existing_observer(&dir).await.is_none());
         assert!(!dir.exists());
     }
 }

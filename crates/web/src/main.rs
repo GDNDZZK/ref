@@ -74,6 +74,13 @@ struct Cli {
     /// environment variable REF_WEB_KEY does not.
     #[arg(long, env = "REF_WEB_KEY", hide_env_values = true)]
     key: Option<String>,
+    /// Read-only observer key the browser signs in with, at least 16 characters.
+    #[arg(
+        long = "observer-key",
+        env = "REF_WEB_OBSERVER_KEY",
+        hide_env_values = true
+    )]
+    observer_key: Option<String>,
     /// Do not open the browser.
     #[arg(long)]
     no_open: bool,
@@ -83,6 +90,13 @@ struct Cli {
     /// Token of the backend given with --server (not the key of the browser, see --key).
     #[arg(long, requires = "server")]
     token: Option<String>,
+    /// Read-only observer token of the backend given with --server (required with --server and --observer-key).
+    #[arg(
+        long = "observer-token",
+        env = "REF_WEB_OBSERVER_TOKEN",
+        hide_env_values = true
+    )]
+    observer_token: Option<String>,
     /// Use a private fake backend (development).
     #[arg(long)]
     mock: bool,
@@ -143,7 +157,11 @@ fn upstream_for(cli: &Cli, cwd: String, shutdown: CancellationToken) -> Upstream
         return Upstream::mock();
     }
     match &cli.server {
-        Some(url) => Upstream::explicit(url.clone(), cli.token.clone()),
+        Some(url) => Upstream::explicit(
+            url.clone(),
+            cli.token.clone(),
+            cli.observer_token.clone().filter(|t| !t.is_empty()),
+        ),
         None => Upstream::auto(cwd, shutdown),
     }
 }
@@ -154,6 +172,22 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     }
     let cwd = start_dir(cli.dir.as_deref())?;
     let key = key::load(cli.key.as_deref()).await?;
+    let observer_key = match cli.observer_key.as_deref() {
+        Some(explicit) => {
+            anyhow::ensure!(
+                explicit != key.text(),
+                "--observer-key must differ from --key"
+            );
+            Some(key::load_observer(explicit, key.salt()).await?)
+        }
+        None => None,
+    };
+    if cli.server.is_some()
+        && observer_key.is_some()
+        && cli.observer_token.as_deref().is_none_or(str::is_empty)
+    {
+        anyhow::bail!("--observer-token is required when combining --server with --observer-key");
+    }
     if open_running(&cli, &key, &cwd).await? {
         return Ok(());
     }
@@ -192,6 +226,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         say!("certificate SHA-256 {}", loaded.fingerprint);
     }
     say!("{url}");
+    if let Some(obs) = &observer_key {
+        let observer_url = launch::key_url(&url_host, port, obs.text(), None, use_tls);
+        say!("observer: {observer_url}");
+    }
     if let Some(loaded) = &loaded_tls {
         say_err!(
             "listening on {}, reachable from the network. Traffic is encrypted with the key and \
@@ -215,6 +253,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     let hosts = HostPolicy::new(&cli.host, port, use_tls);
     let state = Arc::new(AppState {
         key,
+        observer_key,
         handshakes: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
         handshake_timeout: HANDSHAKE_TIMEOUT,
         hosts: hosts.clone(),
@@ -284,6 +323,9 @@ async fn open_running(cli: &Cli, key: &Key, cwd: &str) -> anyhow::Result<bool> {
             cli.server.is_some() || cli.mock || cli.host != DEFAULT_HOST || cli.no_tls;
         if ignored_options {
             say_err!("the running instance keeps its own --server, --mock, --host and --no-tls");
+        }
+        if cli.observer_key.is_some() || (cli.server.is_some() && cli.observer_token.is_some()) {
+            say_err!("the running instance keeps its own --observer-key and --observer-token");
         }
         if !cli.no_open {
             launch::open_browser(&url);

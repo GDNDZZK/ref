@@ -102,7 +102,26 @@ fn resolve_req_cwd(hub: &Hub, conn: &Conn, cwd: Option<String>) -> String {
         .unwrap_or_else(|| conn.lock().cwd.clone())
 }
 
+fn allowed_for_observer(req: &Request) -> bool {
+    matches!(
+        req,
+        Request::Ping
+            | Request::ListSessions
+            | Request::WatchAll { .. }
+            | Request::Attach { .. }
+            | Request::Detach { .. }
+            | Request::Messages { .. }
+            | Request::GetImage { .. }
+    )
+}
+
 pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
+    if conn.lock().readonly && !allowed_for_observer(&req) {
+        return Err(ApiError::coded(
+            ref_proto::ERR_READ_ONLY,
+            "This connection is read-only (observer mode).",
+        ));
+    }
     match req {
         Request::Hello { .. } => Err("Hello was already received.".into()),
         Request::Ping => Ok(json!({})),
@@ -225,7 +244,7 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
         Request::GetImage {
             session_id,
             image_id,
-        } => get_image(hub, session_id, image_id).await,
+        } => get_image(hub, conn, session_id, image_id).await,
         Request::Detach { session_id } => {
             if let Some(s) = hub.session(&session_id) {
                 let mut st = s.lock();
@@ -949,7 +968,13 @@ async fn attach(
     foreground: bool,
     limit: Option<u32>,
 ) -> Reply {
-    let s = crate::ops::get_or_load(hub, &session_id).await?;
+    let readonly = conn.lock().readonly;
+    let s = if readonly {
+        live(hub, &session_id)?
+    } else {
+        crate::ops::get_or_load(hub, &session_id).await?
+    };
+    let foreground = if readonly { false } else { foreground };
     let snapshot = {
         let mut st = s.lock();
         {
@@ -963,7 +988,9 @@ async fn attach(
                 c.watch.insert(session_id.clone());
             }
         }
-        hub.emit_info(&st);
+        if !readonly {
+            hub.emit_info(&st);
+        }
         let total_messages = st.window_start_seq + st.messages.len() as u64;
         let (messages, _) = crate::session::page(&st.messages, st.messages.len(), limit);
         let start_seq = total_messages.saturating_sub(messages.len() as u64);
@@ -1142,7 +1169,10 @@ async fn messages(
 }
 
 /// The full data of an image that history pages carry as a stub.
-async fn get_image(hub: &Arc<Hub>, session_id: String, image_id: String) -> Reply {
+async fn get_image(hub: &Arc<Hub>, conn: &Conn, session_id: String, image_id: String) -> Reply {
+    if conn.lock().readonly {
+        let _ = live(hub, &session_id)?;
+    }
     let mid = ref_proto::image_message_id(&image_id)
         .ok_or_else(|| format!("Invalid image id: {image_id}"))?
         .to_string();

@@ -1098,6 +1098,7 @@ mod tests {
             started_at: 0,
             version: "0.2.7-rc.8".into(),
             token: "tok".into(),
+            observer_token: None,
         }
     }
 

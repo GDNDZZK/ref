@@ -164,7 +164,8 @@ pub struct ConnState {
     pub hello: bool,
     /// Counts for the idle timeout (false for `ref-server --status/--stop` control clients).
     pub frontend: bool,
-    pub(crate) authed: bool,
+    /// True for read-only observer connections (enforces allowlist and skips non-observer broadcasts).
+    pub readonly: bool,
     /// Whether the peer connected over a local loopback interface.
     pub is_local: bool,
     /// Client identifier from `Hello.client` (e.g. `ref-tui`, `ref-web`, `ref-gui`).
@@ -188,6 +189,12 @@ pub struct ConnState {
     /// When the window last came to the front, as a hub stamp (see `Hub::next_stamp`); the
     /// connection time until the first `SetFocus`.
     pub(crate) focus_stamp: u64,
+}
+
+impl ConnState {
+    pub(crate) fn receives_broadcasts(&self) -> bool {
+        self.hello && !self.readonly
+    }
 }
 
 pub struct Conn {
@@ -436,7 +443,7 @@ impl Hub {
     pub fn toast(&self, level: ref_proto::ToastLevel, text: impl Into<String>) {
         let text = text.into();
         for c in self.conns() {
-            if c.lock().hello {
+            if c.lock().receives_broadcasts() {
                 c.send(ServerFrame::Toast {
                     level,
                     text: text.clone(),
@@ -447,7 +454,7 @@ impl Hub {
 
     pub(crate) fn broadcast_config_changed(&self, warnings: Vec<String>) {
         for c in self.conns() {
-            if c.lock().hello {
+            if c.lock().receives_broadcasts() {
                 c.send(ServerFrame::ConfigChanged {
                     warnings: warnings.clone(),
                 });
@@ -457,7 +464,7 @@ impl Hub {
 
     pub(crate) fn broadcast_groups_changed(&self, groups: Vec<ref_proto::StashGroup>) {
         for c in self.conns() {
-            if c.lock().hello {
+            if c.lock().receives_broadcasts() {
                 c.send(ServerFrame::GroupsChanged {
                     groups: groups.clone(),
                 });
@@ -467,7 +474,7 @@ impl Hub {
 
     pub fn broadcast_history_changed(&self, change: Option<HistoryChange>, total: Option<usize>) {
         for c in self.conns() {
-            if c.lock().hello {
+            if c.lock().receives_broadcasts() {
                 c.send(ServerFrame::HistoryChanged {
                     change: change.clone(),
                     total,
@@ -479,15 +486,16 @@ impl Hub {
     pub fn broadcast_update_status(&self, status: &ref_proto::UpdateStatusInfo) {
         self.update.notify_status(status);
         for c in self.conns() {
-            let (hello, is_local) = {
+            let is_local = {
                 let st = c.lock();
-                (st.hello, st.is_local)
+                if !st.receives_broadcasts() {
+                    continue;
+                }
+                st.is_local
             };
-            if hello {
-                c.send(ServerFrame::UpdateStatus {
-                    status: crate::update::status_for_connection(status, is_local),
-                });
-            }
+            c.send(ServerFrame::UpdateStatus {
+                status: crate::update::status_for_connection(status, is_local),
+            });
         }
     }
 
@@ -498,7 +506,7 @@ impl Hub {
         relaunch: bool,
     ) {
         for c in self.conns() {
-            if c.lock().hello {
+            if c.lock().receives_broadcasts() {
                 c.send(ServerFrame::UpdateApplying {
                     from_version: from_version.clone(),
                     to_version: to_version.clone(),

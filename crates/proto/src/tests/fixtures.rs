@@ -700,6 +700,7 @@ fn hello_result() -> Value {
         started_at: 1_760_000_000_000,
         version: SAMPLE_SERVER_VERSION.into(),
         token: String::new(),
+        observer_token: None,
     };
     let mut instance = serde_json::to_value(instance).expect("instance");
     // The server leaves the token out of the answer.

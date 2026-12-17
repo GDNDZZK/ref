@@ -36,6 +36,13 @@ struct Cli {
     /// Shared secret clients must present (default: random).
     #[arg(long)]
     token: Option<String>,
+    /// Read-only observer secret (default: random; written to instance file).
+    #[arg(
+        long = "observer-token",
+        env = "REF_OBSERVER_TOKEN",
+        hide_env_values = true
+    )]
+    observer_token: Option<String>,
     /// Log file (default: <state_dir>/logs/server-<pid>.log).
     #[arg(long)]
     log: Option<PathBuf>,
@@ -203,7 +210,15 @@ async fn serve(cli: Cli) -> anyhow::Result<()> {
         .clone()
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| ref_server::util::random_hex(32));
+    let observer_token = match cli.observer_token.clone().filter(|t| !t.is_empty()) {
+        Some(t) => {
+            anyhow::ensure!(t != token, "--observer-token must differ from --token");
+            t
+        }
+        None => ref_server::util::random_hex(32),
+    };
     let (auth, warnings) = ws::resolve_hosts(&allow, token.clone());
+    let auth = auth.with_observer_token(Some(observer_token.clone()));
     for w in warnings {
         tracing::warn!("{w}");
         eprintln!("ref-server: warning: {w}");
@@ -228,6 +243,7 @@ async fn serve(cli: Cli) -> anyhow::Result<()> {
         started_at: ref_proto::now_ms(),
         version: ref_proto::APP_VERSION.to_string(),
         token,
+        observer_token: Some(observer_token),
     };
     *lock(&running.hub.instance) = Some(info.clone());
     let dir = ref_proto::instances_dir().map_err(anyhow::Error::msg)?;
@@ -284,15 +300,25 @@ async fn stdin_closed() {
 /// `--mock`: serve until stdin closes, a signal arrives or the last client leaves.
 async fn serve_mock(port: Option<u16>, idle_timeout: Option<i64>) -> anyhow::Result<()> {
     let token = ref_server::util::random_hex(32);
+    let observer_token = ref_server::util::random_hex(32);
     let idle_timeout = idle_timeout.unwrap_or(ref_server::mock::DEFAULT_IDLE_TIMEOUT);
-    let mock = ref_server::mock::start_with(port.unwrap_or(0), token.clone(), idle_timeout).await?;
+    let mock = ref_server::mock::start_with_observer(
+        port.unwrap_or(0),
+        token.clone(),
+        Some(observer_token.clone()),
+        idle_timeout,
+    )
+    .await?;
     let log = mock.log_path();
     if let Err(e) = init_logging(&log) {
         eprintln!("ref-server: cannot open log file {}: {e}", log.display());
     }
     let port = mock.running.addr.port();
     tracing::info!(port, root = %mock.root().display(), "ref-server mock listening");
-    println!("{}", serde_json::json!({ "port": port, "token": token }));
+    println!(
+        "{}",
+        serde_json::json!({ "port": port, "token": token, "observer_token": observer_token })
+    );
 
     let hub = mock.running.hub.clone();
     let mut signals = StopSignals::new()?;

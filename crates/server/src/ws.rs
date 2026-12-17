@@ -49,15 +49,45 @@ const WILDCARD_HOST: &str = "*";
 /// Query parameter that carries the token in the handshake URL.
 const TOKEN_PARAM: &str = "token=";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessRole {
+    Full,
+    Observer,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Auth {
     pub any: bool,
     pub allowed: Vec<IpAddr>,
     /// Empty = no token required.
     pub token: String,
+    /// Optional read-only observer token (must differ from `token` when set).
+    pub observer_token: Option<String>,
 }
 
 impl Auth {
+    pub fn with_observer_token(mut self, token: Option<String>) -> Self {
+        self.observer_token = token.filter(|t| !t.is_empty());
+        self
+    }
+
+    pub fn classify(&self, presented: Option<&str>) -> Option<AccessRole> {
+        let obs = self.observer_token.as_deref().filter(|o| !o.is_empty());
+        if self.token.is_empty() {
+            if let Some(t) = presented
+                && obs == Some(t)
+            {
+                return Some(AccessRole::Observer);
+            }
+            return Some(AccessRole::Full);
+        }
+        match presented {
+            Some(t) if t == self.token => Some(AccessRole::Full),
+            Some(t) if obs == Some(t) => Some(AccessRole::Observer),
+            _ => None,
+        }
+    }
+
     fn ip_allowed(&self, ip: IpAddr) -> bool {
         let ip = ip.to_canonical();
         self.any || self.allowed.iter().any(|a| a.to_canonical() == ip)
@@ -168,43 +198,42 @@ async fn handle_conn(hub: Arc<Hub>, stream: TcpStream, peer: SocketAddr, auth: A
     }
     // Only a latency tweak; the connection works without it.
     let _ = stream.set_nodelay(true);
-    let Some((ws, query_ok)) = accept_ws(stream, peer, &auth).await else {
+    let Some((ws, query_role)) = accept_ws(stream, peer, &auth).await else {
         return;
     };
-    let authed = query_ok || auth.token.is_empty();
     let conn = hub.add_conn();
     {
-        let mut st = conn.lock();
-        st.authed = authed;
-        st.is_local = peer.ip().to_canonical().is_loopback();
+        conn.lock().is_local = peer.ip().to_canonical().is_loopback();
     }
     tracing::info!(%peer, conn = conn.id, "connection opened");
     let (sink, source) = ws.split();
     let writer = spawn_writer(conn.clone(), sink);
-    read_loop(&hub, &conn, source, &auth).await;
+    read_loop(&hub, &conn, source, &auth, query_role).await;
     tracing::info!(conn = conn.id, "connection closed");
     finish(&hub, &conn);
     // Best effort: a writer that does not finish in time is abandoned with the connection.
     let _ = tokio::time::timeout(WRITER_JOIN_TIMEOUT, writer).await;
 }
 
-/// WebSocket handshake with the token check of the URL. Returns the stream and whether the
-/// URL carried a valid token.
+/// WebSocket handshake with the token check of the URL. Returns the stream and the role
+/// granted by `?token=`, if any.
 async fn accept_ws(
     stream: TcpStream,
     peer: SocketAddr,
     auth: &Auth,
-) -> Option<(WebSocketStream<TcpStream>, bool)> {
-    let mut query_ok = false;
+) -> Option<(WebSocketStream<TcpStream>, Option<AccessRole>)> {
+    let mut query_role = None;
     // The handshake callback signature (and its large `ErrorResponse`) is fixed by tungstenite.
     #[allow(clippy::result_large_err)]
     let cb = |req: &HsRequest, resp: HsResponse| -> Result<HsResponse, ErrorResponse> {
         match query_token(&req.uri().to_string()) {
-            Some(t) if !auth.token.is_empty() && t != auth.token => Err(forbidden("invalid token")),
-            Some(_) => {
-                query_ok = true;
-                Ok(resp)
-            }
+            Some(t) => match auth.classify(Some(&t)) {
+                Some(role) => {
+                    query_role = Some(role);
+                    Ok(resp)
+                }
+                None => Err(forbidden("invalid token")),
+            },
             None => Ok(resp),
         }
     };
@@ -219,7 +248,7 @@ async fn accept_ws(
     )
     .await;
     match accepted {
-        Ok(Ok(ws)) => Some((ws, query_ok)),
+        Ok(Ok(ws)) => Some((ws, query_role)),
         Ok(Err(e)) => {
             tracing::debug!(%peer, "websocket handshake failed: {e}");
             None
@@ -278,6 +307,7 @@ async fn read_loop(
     conn: &Arc<Conn>,
     mut source: SplitStream<WebSocketStream<TcpStream>>,
     auth: &Auth,
+    query_role: Option<AccessRole>,
 ) {
     loop {
         let msg = tokio::select! {
@@ -316,12 +346,12 @@ async fn read_loop(
             }
         };
         if !conn.lock().hello {
-            if !handle_hello(hub, conn, auth, frame).await {
+            if !handle_hello(hub, conn, auth, query_role, frame).await {
                 break;
             }
             continue;
         }
-        if is_async_update_request(&frame.req) {
+        if !conn.lock().readonly && is_async_update_request(&frame.req) {
             let hub = hub.clone();
             let conn = conn.clone();
             let id = frame.id;
@@ -342,7 +372,13 @@ async fn read_loop(
 
 /// Handles the first frame, which must be an authorized hello. Returns false to close the
 /// connection.
-async fn handle_hello(hub: &Arc<Hub>, conn: &Arc<Conn>, auth: &Auth, frame: ClientFrame) -> bool {
+async fn handle_hello(
+    hub: &Arc<Hub>,
+    conn: &Arc<Conn>,
+    auth: &Auth,
+    query_role: Option<AccessRole>,
+    frame: ClientFrame,
+) -> bool {
     let Request::Hello {
         client,
         version,
@@ -357,14 +393,18 @@ async fn handle_hello(hub: &Arc<Hub>, conn: &Arc<Conn>, auth: &Auth, frame: Clie
         reject_frame(conn, frame.id, "first frame must be hello".into()).await;
         return false;
     };
-    let cwd = hub.effective_cwd(&cwd);
-    let ok = conn.lock().authed
-        || (!auth.token.is_empty() && token.as_deref() == Some(auth.token.as_str()));
-    if !ok {
-        reject_frame(conn, frame.id, "invalid or missing token".into()).await;
-        return false;
-    }
-    if version != ref_proto::PROTOCOL_VERSION && client != CONTROL_CLIENT {
+    let role = match query_role {
+        Some(r) => r,
+        None => match auth.classify(token.as_deref()) {
+            Some(r) => r,
+            None => {
+                reject_frame(conn, frame.id, "invalid or missing token".into()).await;
+                return false;
+            }
+        },
+    };
+    let readonly = role == AccessRole::Observer;
+    if version != ref_proto::PROTOCOL_VERSION && (readonly || client != CONTROL_CLIENT) {
         reject_frame(
             conn,
             frame.id,
@@ -376,27 +416,35 @@ async fn handle_hello(hub: &Arc<Hub>, conn: &Arc<Conn>, auth: &Auth, frame: Clie
         .await;
         return false;
     }
+    let is_frontend = !readonly && client != CONTROL_CLIENT;
+    let cwd = if readonly {
+        String::new()
+    } else {
+        hub.effective_cwd(&cwd)
+    };
     {
         let mut st = conn.lock();
-        st.authed = true;
         st.hello = true;
-        st.frontend = client != CONTROL_CLIENT;
+        st.readonly = readonly;
+        st.frontend = is_frontend;
         st.cwd = cwd.clone();
-        st.notify = notify.into_iter().collect();
         st.client = client.clone();
-        st.client_pid = client_pid;
-        st.relaunch_args = relaunch_args.unwrap_or_default();
-        st.client_cwd = client_cwd;
+        if !readonly {
+            st.notify = notify.into_iter().collect();
+            st.client_pid = client_pid;
+            st.relaunch_args = relaunch_args.unwrap_or_default();
+            st.client_cwd = client_cwd;
+        }
     }
-    if client != CONTROL_CLIENT {
+    if is_frontend {
         hub.frontend_joined();
     }
-    tracing::info!(conn = conn.id, %client, version, "hello");
+    tracing::info!(conn = conn.id, %client, version, readonly, "hello");
     if let Some(id) = frame.id {
         conn.send(ServerFrame::Response {
             id,
             ok: true,
-            result: hello_result(hub, &cwd),
+            result: hello_result(hub, &cwd, readonly),
             error: None,
             code: None,
         });
@@ -456,14 +504,20 @@ impl From<&InstanceInfo> for PublicInstance {
 }
 
 /// Result of the hello request.
-fn hello_result(hub: &Hub, cwd: &str) -> Value {
-    let instance = lock(&hub.instance).as_ref().map(PublicInstance::from);
-    json!({
+fn hello_result(hub: &Hub, cwd: &str, readonly: bool) -> Value {
+    let instance = (!readonly)
+        .then(|| lock(&hub.instance).as_ref().map(PublicInstance::from))
+        .flatten();
+    let mut res = json!({
         "server_version": ref_proto::APP_VERSION,
         "protocol": ref_proto::PROTOCOL_VERSION,
         "instance": instance,
         "cwd": cwd,
-    })
+    });
+    if readonly {
+        res["readonly"] = Value::Bool(true);
+    }
+    res
 }
 
 fn finish(hub: &Arc<Hub>, conn: &Arc<Conn>) {

@@ -21,7 +21,7 @@ impl Hub {
         let mut winner_stamp = 0;
         for conn in self.conns() {
             let c = conn.lock();
-            if !c.hello {
+            if !c.hello || c.readonly {
                 continue;
             }
             if c.focused && c.shown.contains(session_id) {

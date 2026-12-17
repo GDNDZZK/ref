@@ -52,13 +52,33 @@ pub async fn load(explicit: Option<&str>) -> anyhow::Result<Key> {
         .context("key derivation failed")
 }
 
-fn validate(key: &str) -> anyhow::Result<()> {
+pub async fn load_observer(explicit: &str, salt: &Salt) -> anyhow::Result<Key> {
+    validate_observer(explicit)?;
+    let text = explicit.to_string();
+    let salt = *salt;
+    tokio::task::spawn_blocking(move || Key::new(text, salt))
+        .await
+        .context("observer key derivation failed")
+}
+
+fn validate_min_len(key: &str, flag: &str, hint: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         key.chars().count() >= MIN_KEY_LEN,
-        "--key must have at least {MIN_KEY_LEN} characters. Leave it out to use the random \
-         login token (kept in <state dir>/web/login-token)"
+        "{flag} must have at least {MIN_KEY_LEN} characters{hint}"
     );
     Ok(())
+}
+
+fn validate(key: &str) -> anyhow::Result<()> {
+    validate_min_len(
+        key,
+        "--key",
+        ". Leave it out to use the random login token (kept in <state dir>/web/login-token)",
+    )
+}
+
+fn validate_observer(key: &str) -> anyhow::Result<()> {
+    validate_min_len(key, "--observer-key", ".")
 }
 
 #[cfg(test)]
@@ -76,6 +96,8 @@ mod tests {
             "{error}"
         );
         assert!(validate("").is_err());
+        assert!(validate_observer(&"a".repeat(MIN_KEY_LEN)).is_ok());
+        assert!(validate_observer(&"a".repeat(MIN_KEY_LEN - 1)).is_err());
     }
 
     #[test]
