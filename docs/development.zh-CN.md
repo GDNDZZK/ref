@@ -147,7 +147,7 @@ QT_QPA_PLATFORM=offscreen QML_IMPORT_PATH=$REF_DEPS_DIR/prefix/lib/qml \
 cmake -S gui -B gui/build -G Ninja -DCMAKE_INSTALL_BINDIR=. -DCMAKE_PREFIX_PATH=…
 cmake --build gui/build
 cmake --install gui/build --prefix stage
-scripts/package.sh --version v0.2.7 --target x86_64-unknown-linux-gnu \
+scripts/package.sh --version v0.2.8 --target x86_64-unknown-linux-gnu \
   --bin-dir target/release --out dist --gui-dir stage      # 需要先完成 Rust 构建，见上文
 ```
 
@@ -189,7 +189,7 @@ scripts/package.sh --version v0.2.7 --target x86_64-unknown-linux-gnu \
 在 `cargo build --release` 之后手动打包：
 
 ```bash
-scripts/package.sh --version v0.2.7 --target x86_64-unknown-linux-gnu \
+scripts/package.sh --version v0.2.8 --target x86_64-unknown-linux-gnu \
   --bin-dir target/release --out dist [--gui-dir stage]
 ```
 
@@ -200,14 +200,14 @@ scripts/package.sh --version v0.2.7 --target x86_64-unknown-linux-gnu \
 ```bash
 # 1. 修改 Cargo.toml 中的版本（[workspace.package] version），并运行
 #    `cargo update --workspace` 刷新 Cargo.lock（CI 用 --locked 构建）。
-#    把发布说明写进 .github/release-notes/v0.2.7.md。提交并推送。
+#    把发布说明写进 .github/release-notes/v0.2.8.md。提交并推送。
 # 2. 打标签并推送标签：
-git tag v0.2.7
-git push origin v0.2.7
+git tag v0.2.8
+git push origin v0.2.8
 ```
 
 `ref-gui` 的版本、Windows 和 macOS 的元数据以及压缩包名称都由标签和 `Cargo.toml` 决定。标签与 `Cargo.toml` 中的版本不一致时，工作流的第一个任务会失败。发布说明取自文件 `.github/release-notes/<tag>.md`；文件不存在时，由 GitHub 根据提交自动生成。
 
-构建时，`release.yml` 会自动去掉 Git 标签的前导 `v` 并注入展示版本号（例如 `v0.2.7-rc.4` 变为 `0.2.7-rc.4`，手动触发 `workflow_dispatch` 则为 `<cargo_version>-dev.<sha>`）：Rust 构建通过 `REF_VERSION` 环境变量在编译期注入（即 `ref_proto::APP_VERSION`），GUI 的 CMake 构建则通过 `-DREF_GUI_DISPLAY_VERSION=...` 注入，同时写入 `REF_GUI_VERSION` 宏、macOS 的 `CFBundleShortVersionString` 与 Windows 的 `ProductVersion`。
+构建时，`release.yml` 会自动去掉 Git 标签的前导 `v` 并注入展示版本号（例如 `v0.2.8-rc.4` 变为 `0.2.8-rc.4`，手动触发 `workflow_dispatch` 则为 `<cargo_version>-dev.<sha>`）：Rust 构建通过 `REF_VERSION` 环境变量在编译期注入（即 `ref_proto::APP_VERSION`），GUI 的 CMake 构建则通过 `-DREF_GUI_DISPLAY_VERSION=...` 注入，同时写入 `REF_GUI_VERSION` 宏、macOS 的 `CFBundleShortVersionString` 与 Windows 的 `ProductVersion`。
 
 手动运行 Release 工作流（Actions → Release → Run workflow）会构建压缩包和 `SHA256SUMS` 并附加到该次运行，但不会发布。

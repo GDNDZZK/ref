@@ -83,7 +83,7 @@
 | Windows x86_64 | `x86_64-pc-windows-msvc.zip` |
 | Windows arm64 | `aarch64-pc-windows-msvc.zip` |
 
-例如 `ref-tui-v0.2.7-x86_64-unknown-linux-gnu.tar.gz`。解压后，请将程序放到 `PATH` 中的**同一个目录**下；每个前端都会在自身所在目录中查找 `ref-server`：
+例如 `ref-tui-v0.2.8-x86_64-unknown-linux-gnu.tar.gz`。解压后，请将程序放到 `PATH` 中的**同一个目录**下；每个前端都会在自身所在目录中查找 `ref-server`：
 
 ```bash
 tar -xzf ref-tui-*.tar.gz

@@ -147,7 +147,7 @@ Pass `-DREF_GUI_BUILD_TESTS=OFF` at configure time to skip building the GUI test
 cmake -S gui -B gui/build -G Ninja -DCMAKE_INSTALL_BINDIR=. -DCMAKE_PREFIX_PATH=…
 cmake --build gui/build
 cmake --install gui/build --prefix stage
-scripts/package.sh --version v0.2.7 --target x86_64-unknown-linux-gnu \
+scripts/package.sh --version v0.2.8 --target x86_64-unknown-linux-gnu \
   --bin-dir target/release --out dist --gui-dir stage      # needs the Rust build, see above
 ```
 
@@ -189,7 +189,7 @@ Each target gets four archives. Every archive holds one folder of the same name 
 To pack by hand after `cargo build --release`:
 
 ```bash
-scripts/package.sh --version v0.2.7 --target x86_64-unknown-linux-gnu \
+scripts/package.sh --version v0.2.8 --target x86_64-unknown-linux-gnu \
   --bin-dir target/release --out dist [--gui-dir stage]
 ```
 
@@ -200,14 +200,14 @@ To make a release:
 ```bash
 # 1. Set the version in Cargo.toml ([workspace.package] version) and run
 #    `cargo update --workspace` to refresh Cargo.lock (CI builds with --locked).
-#    Write the release text in .github/release-notes/v0.2.7.md. Commit and push.
+#    Write the release text in .github/release-notes/v0.2.8.md. Commit and push.
 # 2. Tag and push the tag:
-git tag v0.2.7
-git push origin v0.2.7
+git tag v0.2.8
+git push origin v0.2.8
 ```
 
 The `ref-gui` version, the Windows and macOS metadata and the archive names follow from the tag and `Cargo.toml`. The first job of the workflow fails when the tag and the version in `Cargo.toml` differ. The release text is the file `.github/release-notes/<tag>.md`; when it does not exist, GitHub generates the text from the commits.
 
-When building, `release.yml` automatically injects the display version derived from the Git tag by stripping its leading `v` (for example `v0.2.7-rc.4` becomes `0.2.7-rc.4`, whereas manual `workflow_dispatch` runs use `<cargo_version>-dev.<sha>`): Rust binaries receive `REF_VERSION` at compile time (exposed as `ref_proto::APP_VERSION`), and the GUI CMake build receives `-DREF_GUI_DISPLAY_VERSION=...`, setting the `REF_GUI_VERSION` macro, macOS `CFBundleShortVersionString`, and Windows `ProductVersion`.
+When building, `release.yml` automatically injects the display version derived from the Git tag by stripping its leading `v` (for example `v0.2.8-rc.4` becomes `0.2.8-rc.4`, whereas manual `workflow_dispatch` runs use `<cargo_version>-dev.<sha>`): Rust binaries receive `REF_VERSION` at compile time (exposed as `ref_proto::APP_VERSION`), and the GUI CMake build receives `-DREF_GUI_DISPLAY_VERSION=...`, setting the `REF_GUI_VERSION` macro, macOS `CFBundleShortVersionString`, and Windows `ProductVersion`.
 
 Running the Release workflow by hand (Actions → Release → Run workflow) builds the archives and `SHA256SUMS` and attaches them to the run, without publishing.
