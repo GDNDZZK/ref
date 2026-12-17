@@ -198,7 +198,7 @@ Window {
 		onActivated: Workspace.setVariant(Workspace.frontSession.sessionId, "")
 	}
 	Shortcut {
-		sequence: StandardKey.Cancel
+		sequence: "Escape"
 		enabled: Workspace.readOnly && window.zoomed && !dialogs.open && !tiles.lightboxOpen
 		autoRepeat: false
 		onActivated: Workspace.unzoom()

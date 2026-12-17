@@ -365,6 +365,8 @@ void TestCommandRegistry::stashFloatingAndBackendCommandsAreRegistered()
 void TestCommandRegistry::readOnlyContextDisablesWritableCommandsAndKeepsReadViews()
 {
 	Fixture f;
+	QStringList customRan;
+	f.registry.setCustomRunner([&](const QString& name, const QString& args, const QString& sessionId) { customRan << u"%1|%2|%3"_s.arg(name, args, sessionId); });
 	f.registry.setCustomCommands({{.name = u"review"_s, .description = u"Review"_s, .source = u"config"_s}});
 	f.registry.setContext({.connected = true, .hasSession = true, .canDetach = false, .liveSessions = 2, .splitView = true, .readOnly = true});
 
@@ -372,15 +374,28 @@ void TestCommandRegistry::readOnlyContextDisablesWritableCommandsAndKeepsReadVie
 	{
 		QVERIFY2(!f.registry.run(disabled), qPrintable(disabled));
 	}
-	QVERIFY(!f.registry.runSlash(u"/review"_s));
-	QVERIFY(!f.registry.runSlash(u"/sessions"_s));
-	QVERIFY(!f.registry.runSlash(u"/sidebar"_s));
-	QVERIFY(!f.registry.runSlash(u"/help"_s));
+	QVERIFY(!f.registry.run(u"custom:review"_s));
+
+	QSignalSpy unavailable(&f.registry, &CommandRegistry::unavailable);
+	QVERIFY(f.registry.runSlash(u"/review"_s));
+	QVERIFY(f.registry.runSlash(u"/sessions"_s));
+	QVERIFY(f.registry.runSlash(u"/sidebar"_s));
+	QVERIFY(f.registry.runSlash(u"/help"_s));
+	QVERIFY(f.ran.isEmpty());
+	QVERIFY(customRan.isEmpty());
+	QStringList unavailableIds;
+	for(const QVariantList& args : unavailable)
+	{
+		unavailableIds.append(args.first().toString());
+	}
+	QCOMPARE(unavailableIds, (QStringList{u"custom:review"_s, u"sessions"_s, u"sidebar"_s, u"help"_s}));
 
 	for(const QString& allowed : {u"copy"_s, u"thinking"_s, u"details"_s, u"zoom"_s, u"ui-zoom-in"_s, u"ui-zoom-out"_s, u"ui-zoom-reset"_s, u"backend"_s})
 	{
 		QVERIFY2(f.registry.run(allowed), qPrintable(allowed));
 	}
+	QCOMPARE(f.ran, (QStringList{u"copy||"_s, u"thinking||"_s, u"details||"_s, u"zoom||"_s, u"ui-zoom-in||"_s, u"ui-zoom-out||"_s, u"ui-zoom-reset||"_s, u"backend||"_s}));
+	QVERIFY(customRan.isEmpty());
 }
 
 QTEST_GUILESS_MAIN(TestCommandRegistry)
