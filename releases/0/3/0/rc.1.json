@@ -1,0 +1,154 @@
+{
+  "tag": "v0.3.0-rc.1",
+  "name": "v0.3.0-rc.1",
+  "published_at": "2026-12-18T03:58:55Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.3.0-rc.1",
+  "body": "# ref 0.3.0-rc.1\n\nChanges since `v0.2.8`:\n\n- **Full-stack read-only Observer Mode (`ref-proto`, `ref-client`, `ref-server`, `ref-web`, `ref`, `ref-gui`).**\n  - **Protocol & backend (`ref-proto`, `ref-server`, `ref-client`):** Added `ERR_READ_ONLY` (`read_only`) and `InstanceInfo.observer_token` while keeping `PROTOCOL_VERSION = 6` backward-compatible. `ref-server` now accepts `--observer-token` / `REF_OBSERVER_TOKEN` (defaulting to a random 32-hex secret stored in the instance file; must differ from `--token`). Connections authenticated with the observer token receive `readonly: true` in `Hello`, do not count toward idle keepalive (`frontend = false`), and are strictly allowlisted to live-only read RPCs (`Ping`, live-only `ListSessions`, `WatchAll`, live-only `Attach` with forced `foreground = false`, `Detach`, live-only `Messages`, and live-only `GetImage`); all other RPCs return `read_only`. Observers do not receive global `Toast`/`Notify` broadcasts, and attaching does not suppress owner notifications. Added `discover_existing_observer()` in `ref-client` (never spawns `ref-server` or creates the instances directory).\n  - **Web gateway (`ref-web`):** Added `--observer-key` / `REF_WEB_OBSERVER_KEY` (at least 16 characters, distinct from `--key`, not written to disk; prints an extra `observer: <url>` startup line) and `--observer-token` / `REF_WEB_OBSERVER_TOKEN` (required when combining `--server` with `--observer-key`). Without `--server`, observer sign-ins discover an already-running local `ref-server`'s `observer_token` without starting a new server or keeping it alive, and cannot override the backend via saved `ref.backend.v1`.\n  - **WebUI (`ref-web`):** Observer sign-ins lock into the live-session split view with full headers, live transcript history scrolling, single-tile full-screen read-only zoom (`Esc` returns to split grid; auto-unzooms if the session closes), a top-left `Read-only` badge, and a top-right *Sign out* button (non-direct), while hiding the sidebar, composer, write buttons/shortcuts, and notifications. Normal (non-direct) WebUI also adds a *Sign out* button in *Settings*.\n  - **Terminal (`ref`):** Connecting with an observer token locks into live-session split view with `[Observer]` badge, full headers (`cwd`, agent, model, title, status, todo), live transcript scrolling, full-screen read-only zoom (`enter`/`z`/`ctrl+o`, `esc` to return), dedicated Observer Help (`?` / `ctrl+x h`), and all write actions/notifications disabled.\n  - **Desktop GUI (`ref-gui`):** Connecting with an observer token locks into live-session split view with a top-left `Observer` badge, a top-right *Switch backend* button (only *Switch backend* dialog is accessible), full-screen read-only tile zoom (`Esc` returns to split grid), and hidden/disabled sidebar, composer, floating ball, write controls/shortcuts, and notifications.\n  - **Documentation:** Updated bilingual (`en` / `zh-CN`) README and docs (`cli`, `web`, `gui`, `usage`, `development`) for observer mode flags, environment variables, keybindings, and WebUI sign-out.\n\n---\n\n# ref 0.3.0-rc.1（简体中文）\n\n相比 `v0.2.8` 的本次改动：\n\n- **全栈只读观察者模式（`ref-proto`、`ref-client`、`ref-server`、`ref-web`、`ref`、`ref-gui`）。**\n  - **协议与后端（`ref-proto`、`ref-server`、`ref-client`）：** 新增 `ERR_READ_ONLY`（`read_only`）与 `InstanceInfo.observer_token`（保持 `PROTOCOL_VERSION = 6` 向后兼容）。`ref-server` 新增 `--observer-token` / `REF_OBSERVER_TOKEN`（默认随机生成 32 位十六进制密钥写入实例文件，且不能与 `--token` 相同）；使用观察者令牌连接时在 `Hello` 返回 `readonly: true`，不计入空闲保活（`frontend = false`），并严格限定仅允许实时会话的只读 RPC 白名单（`Ping`、仅实时 `ListSessions`、`WatchAll`、强制 `foreground = false` 的仅实时 `Attach`、`Detach`、仅实时 `Messages` 与仅实时 `GetImage`），其余请求一律返回 `read_only`。观察者不接收全局 `Toast`/`Notify` 广播，且附着不会抑制主人的通知。`ref-client` 新增 `discover_existing_observer()`（不拉起 `ref-server`、不创建实例目录）。\n  - **Web 网关（`ref-web`）：** 新增 `--observer-key` / `REF_WEB_OBSERVER_KEY`（至少 16 位、与 `--key` 不同、不写盘，启动时额外打印 `observer: <url>` 行）与 `--observer-token` / `REF_WEB_OBSERVER_TOKEN`（同时使用 `--server` 与 `--observer-key` 时必填）。未传 `--server` 时，观察者登录仅发现已在运行的本地 `ref-server` 的 `observer_token`，绝不拉起新后端或为其保活，且禁止通过已保存的 `ref.backend.v1` 覆盖后端。\n  - **网页端（`ref-web` WebUI）：** 观察者密钥登录后锁定实时会话分屏视图，展示完整头部信息与实时对话滚动记录，支持单卡全屏只读放大（`Esc` 返回分屏网格，会话关闭自动退出放大）；左上角显示 `只读模式` 徽标，右上角提供*退出登录*按钮（非直连模式），隐藏侧边栏、输入框、写入控件/快捷键与通知。普通（非直连）模式的*设置*页同步新增*退出登录*按钮。\n  - **终端（`ref` TUI）：** 使用观察者令牌连接后锁定实时会话分屏视图，显示 `[Observer]` 徽标、完整头部（工作目录、智能体、模型、标题、状态、待办）与实时对话滚动，支持全屏只读放大（`enter`/`z`/`ctrl+o`，`esc` 返回）、专属观察者帮助（`?` / `ctrl+x h`），并禁用所有写入操作与通知。\n  - **桌面端（`ref-gui` GUI）：** 使用观察者令牌连接后锁定实时会话分屏视图，左上角显示 `观察者` 徽标，右上角提供*切换后端*按钮（仅允许打开*切换后端*对话框），支持单卡全屏只读放大（`Esc` 返回分屏网格），隐藏或禁用侧边栏、输入框、悬浮球、写入按钮/快捷键与通知。\n  - **双语文档：** 同步更新中英双语 `README` 与 `docs/`（`cli`、`web`、`gui`、`usage`、`development`），补齐观察者模式参数、环境变量、快捷键及 WebUI 退出登录说明。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.3.0-rc.1-aarch64-apple-darwin.tar.gz",
+      "size": 73492838,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.1/ref-all-v0.3.0-rc.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "b04667d54f704c9ef14f797d828892cb3951049266e8af7b1e49cbe5de09ede2"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.1-aarch64-pc-windows-msvc.zip",
+      "size": 64475539,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.1/ref-all-v0.3.0-rc.1-aarch64-pc-windows-msvc.zip",
+      "sha256": "cdce658135839be0cf91ba9f32d5128c9619bb87e323840e94a11c163557523a"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 78741333,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.1/ref-all-v0.3.0-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "13c4c0f45252106cde3a09c1752d72bf71bc32160e08dd291bdf9a30cec15f5b"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.1-x86_64-apple-darwin.tar.gz",
+      "size": 75385581,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.1/ref-all-v0.3.0-rc.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "25494d9ee5d8e0fd7e5ff12817f33d1b6acf93c790e27888f87f6077717fc1a1"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.1-x86_64-pc-windows-msvc.zip",
+      "size": 62500357,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.1/ref-all-v0.3.0-rc.1-x86_64-pc-windows-msvc.zip",
+      "sha256": "aafe287394c6bd499f660134ff68bcaa0bdfb8af55b36187e7eee0895238bf87"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 79929803,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.1/ref-all-v0.3.0-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "42f01844c1accadf470826897311d2fcc7b2f7b2fe53fc70cd140ea9119fdb93"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.1-aarch64-apple-darwin.tar.gz",
+      "size": 61937381,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.1/ref-gui-v0.3.0-rc.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "9e3782733034b546c67ec462ab8be588ae2bc2a4480d788c075d0665f43d80ca"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.1-aarch64-pc-windows-msvc.zip",
+      "size": 53278720,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.1/ref-gui-v0.3.0-rc.1-aarch64-pc-windows-msvc.zip",
+      "sha256": "7fbeb40fb241b248d0c3646c27f1f6949ab572013230acdc17e2b9e5d3bf685e"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 66675912,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.1/ref-gui-v0.3.0-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "dc27c230e38d18c6f42112ec424826c0f630090cfc4b3b28612f9ace9acd89f0"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.1-x86_64-apple-darwin.tar.gz",
+      "size": 63224431,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.1/ref-gui-v0.3.0-rc.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "b7acb3e1df7dae02385e45c112f8f46cd1425d1619ce5c6e39c754f2f51ac07a"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.1-x86_64-pc-windows-msvc.zip",
+      "size": 51055815,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.1/ref-gui-v0.3.0-rc.1-x86_64-pc-windows-msvc.zip",
+      "sha256": "d3550816e837b01aa0fbabe45498cd642310383fd3a5bd96c8f9a7f2980f298a"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 67361969,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.1/ref-gui-v0.3.0-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "8837f1c66c397654c0127ca854e5200838a9fb8baa32744d12802a053e7e076d"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.1-aarch64-apple-darwin.tar.gz",
+      "size": 15064686,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.1/ref-tui-v0.3.0-rc.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "160be6f409f69fb92f836e27635396528176eb1b74240dfe862469f517237994"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.1-aarch64-pc-windows-msvc.zip",
+      "size": 14744452,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.1/ref-tui-v0.3.0-rc.1-aarch64-pc-windows-msvc.zip",
+      "sha256": "984b534d4b0c9513d1d7afabd01cbac763396ba42756228dd6356a0a3766be57"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 15789310,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.1/ref-tui-v0.3.0-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "db038a5ef381b5816ddda43731881b620f023ed2d3fcd0c1eb46a19116694f26"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.1-x86_64-apple-darwin.tar.gz",
+      "size": 16148452,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.1/ref-tui-v0.3.0-rc.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "29d54084b9cd808fae81d44ddd956ff53d36d1cbb425cb8abff7ee7f814261a9"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.1-x86_64-pc-windows-msvc.zip",
+      "size": 15597983,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.1/ref-tui-v0.3.0-rc.1-x86_64-pc-windows-msvc.zip",
+      "sha256": "3b552260062252a96269b9bd6236496bc3759b436e6af39bb2b7a1fd8d426ca3"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 16768391,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.1/ref-tui-v0.3.0-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "3bd13bd7e641b63b6ac387ac1289765769ff06dcd77a122f211e931cd2f1c70b"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.1-aarch64-apple-darwin.tar.gz",
+      "size": 19514549,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.1/ref-web-v0.3.0-rc.1-aarch64-apple-darwin.tar.gz",
+      "sha256": "1f9364769deaa2118cd9c7f05241b737a0007e85a9d0c67663be2d8f9e99f8ae"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.1-aarch64-pc-windows-msvc.zip",
+      "size": 19100715,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.1/ref-web-v0.3.0-rc.1-aarch64-pc-windows-msvc.zip",
+      "sha256": "0eb6ece2e3948ca9f70cb03ab75d0a621fdc56758cc1e386755a4b94f235a4ba"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 19806567,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.1/ref-web-v0.3.0-rc.1-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "bcec5e5fd1eb1b28c7e367ef0299598c6065c750809b581d0e361a52e5fa1704"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.1-x86_64-apple-darwin.tar.gz",
+      "size": 20367168,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.1/ref-web-v0.3.0-rc.1-x86_64-apple-darwin.tar.gz",
+      "sha256": "b189f9a25bb41dda9edeb79bec7fbcfcea9662d2d9583c07dd53efa3d37171b2"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.1-x86_64-pc-windows-msvc.zip",
+      "size": 19850591,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.1/ref-web-v0.3.0-rc.1-x86_64-pc-windows-msvc.zip",
+      "sha256": "ca94773ec69038a3daf17411b4562288d7f00e67a0917c2febaf1c9e5559f0b8"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 20790099,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.1/ref-web-v0.3.0-rc.1-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "e9a6688b687b87243cc0baf340d59166821e57b123e4eb3faddeb270667732d8"
+    }
+  ]
+}
