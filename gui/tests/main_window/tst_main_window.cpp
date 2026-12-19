@@ -9918,7 +9918,7 @@ void TestMainWindow::floatingPanelSessionsAndDialogsWorkWithoutWarnings()
 	QTest::keyClick(ballWin, Qt::Key_Return);
 	QTRY_VERIFY(f.workspace->dialog().isEmpty());
 	QTRY_VERIFY(!floatingDialogHost->isVisible());
-	QTRY_COMPARE(f.workspace->current()->composer()->modelName(), u"Model Two"_s);
+	QTRY_COMPARE(f.workspace->current()->composer()->modelName(), u"p/Model Two"_s);
 	QTRY_VERIFY(composerInput->hasActiveFocus());
 
 	// Switch variant via variant chip -> VariantsDialog.
