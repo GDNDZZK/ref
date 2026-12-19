@@ -10,6 +10,7 @@ FocusScope {
 
 	readonly property var status: Workspace.updateStatus
 	readonly property bool open: Workspace.dialog !== ""
+	readonly property int edgeMargin: dialog.width < 460 ? 12 : Theme.overlayEdgeMargin
 	readonly property bool autoOpened: Boolean(Workspace.dialogArgs.autoOpened)
 	readonly property string updatedFromVersion: String(Workspace.dialogArgs.fromVersion ?? "")
 	readonly property string currentVersionLabel: {
@@ -261,10 +262,12 @@ FocusScope {
 		readonly property bool shown: dialog.entered && dialog.open
 		property real dropOffset: shown ? 0 : Motion.dialogDrop
 
-		width: Math.min(Theme.configDialogWidth, dialog.width - 2 * Theme.overlayEdgeMargin)
-		height: Math.min(Math.round(dialog.height * 0.84), Math.max(460, dialog.height - 2 * Theme.overlayEdgeMargin))
+		readonly property int maxHeight: Math.max(0, dialog.height - 2 * dialog.edgeMargin)
+
+		width: Math.min(Theme.configDialogWidth, Math.max(0, dialog.width - 2 * dialog.edgeMargin))
+		height: Math.min(maxHeight, Math.min(Math.round(dialog.height * 0.84), Math.max(460, maxHeight)))
 		x: Math.round((dialog.width - width) / 2)
-		y: Math.max(Theme.overlayEdgeMargin, Math.round((dialog.height - height) / 2 - dropOffset))
+		y: Math.max(dialog.edgeMargin, Math.round((dialog.height - height) / 2 - dropOffset))
 		radius: Theme.radiusLarge
 		color: Theme.surface
 		border.color: Theme.border

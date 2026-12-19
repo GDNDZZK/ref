@@ -159,6 +159,11 @@ private:
 			{
 				info = m_archivedSessions.value(id);
 			}
+			else if(info.isEmpty() && m_history.contains(id))
+			{
+				info = m_history.take(id);
+				info[u"live"_s] = true;
+			}
 			info[u"attached"_s] = request.value(u"foreground"_s).toBool() ? 1 : 0;
 			m_sessions[id] = info;
 			QJsonObject snap{{u"info"_s, info},
@@ -183,6 +188,18 @@ private:
 				m_sessions[id][u"attached"_s] = 0;
 			}
 			m_fake.respond(request, {});
+		}
+		else if(op == u"close"_s)
+		{
+			if(m_sessions.contains(id))
+			{
+				QJsonObject closed = m_sessions.take(id);
+				closed[u"live"_s] = false;
+				closed[u"attached"_s] = 0;
+				m_history.insert(id, closed);
+			}
+			m_fake.respond(request, {});
+			broadcastSessions();
 		}
 		else if(op == u"list_sessions"_s || op == u"watch_all"_s)
 		{
@@ -303,6 +320,15 @@ private:
 			             {u"session_id"_s, id},
 			             {u"event"_s, QJsonObject{{u"type"_s, u"info"_s}, {u"info"_s, updated}}}});
 		}
+		else if(op == u"set_model"_s)
+		{
+			m_sessions[id][u"model"_s] = request.value(u"model"_s);
+			const QJsonObject updated = m_sessions.value(id);
+			m_fake.respond(request, {{u"session"_s, updated}});
+			m_fake.send({{u"kind"_s, u"event"_s},
+			             {u"session_id"_s, id},
+			             {u"event"_s, QJsonObject{{u"type"_s, u"info"_s}, {u"info"_s, updated}}}});
+		}
 		else if(op == u"set_title"_s)
 		{
 			m_sessions[id][u"title"_s] = request.value(u"title"_s).toString();
@@ -322,7 +348,11 @@ private:
 				modelObj.insert(u"variant"_s, u"high"_s);
 			}
 			m_sessions[id].insert(u"model"_s, modelObj);
-			m_fake.respond(request, {{u"session"_s, m_sessions.value(id)}});
+			const QJsonObject updated = m_sessions.value(id);
+			m_fake.respond(request, {{u"session"_s, updated}});
+			m_fake.send({{u"kind"_s, u"event"_s},
+			             {u"session_id"_s, id},
+			             {u"event"_s, QJsonObject{{u"type"_s, u"info"_s}, {u"info"_s, updated}}}});
 		}
 		else if(op == u"prompt"_s)
 		{
@@ -1060,6 +1090,7 @@ private slots:
 	void floatingWindowCloseBypassesBusyGuardWhenUpdateApplying();
 	void splitUnfocusedPaneAllowsInteractiveControlsWithoutFocusing();
 	void floatingInactiveOrDismissedAllowsPaneInteractionWithoutSummoningComposer();
+	void floatingPanelSessionsAndDialogsWorkWithoutWarnings();
 	void observerModeHidesWriteControlsAndRendersWithoutWarnings();
 	void cleanupTestCase();
 };
@@ -5444,15 +5475,12 @@ void TestMainWindow::floatingMiniComposerDismissesAndSummonsCleanly()
 	QVERIFY(statusLine->isVisible());
 	QTRY_VERIFY(qAbs(statusLine->mapToScene(QPointF(0.0, statusLine->height())).y() - pane->mapToScene(QPointF(0.0, pane->height())).y()) < 1.0);
 	QVERIFY(!inputArea->hasActiveFocus());
-	// Clicking the header blank area again summons mini composer back, and clicking once more dismisses it.
+	// Clicking the header blank area again keeps mini composer dismissed (fixed hide, never toggles open).
 	QTest::mouseMove(ballWin, headerGapPt);
 	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, headerGapPt, 20);
-	QTRY_VERIFY(pane->property("composerShown").toBool());
-	QTRY_VERIFY(inputArea->hasActiveFocus());
-	QTest::mouseMove(ballWin, headerGapPt);
-	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, headerGapPt, 20);
-	QTRY_VERIFY(!pane->property("composerShown").toBool());
-	QTRY_VERIFY(composerLoader->height() < 1.0);
+	QTest::qWait(30);
+	QVERIFY(!pane->property("composerShown").toBool());
+	QVERIFY(composerLoader->height() < 1.0);
 
 	// 2) Clicking StatusLine blank area re-opens and focuses mini composer; clicking StatusLine while open keeps it open.
 	const QPoint statusBlankPt = statusLine->mapToScene(QPointF(statusLine->width() / 2.0, statusLine->height() / 2.0)).toPoint();
@@ -5478,12 +5506,19 @@ void TestMainWindow::floatingMiniComposerDismissesAndSummonsCleanly()
 		QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, settledStatusPt, 20);
 		QTRY_VERIFY(pane->property("composerShown").toBool());
 	}
-	// 4) Clicking non-interactive chat area dismisses mini composer; StatusLine buttons still work without summoning; printable key / Enter summons.
+	// 4) Clicking non-interactive chat area while composer is open keeps it open; once dismissed,
+	// StatusLine buttons still work without summoning, while clicking non-interactive chat area
+	// (aligned with Tile.qml) or pressing a printable key summons it back.
 	QQuickItem* chatView = findByTypePrefix(pane, "ChatView");
 	QVERIFY(chatView);
 	const QPoint chatBlankPt = chatView->mapToScene(QPointF(12.0, chatView->height() / 2.0)).toPoint();
 	QTest::mouseMove(ballWin, chatBlankPt);
 	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, chatBlankPt, 20);
+	QCoreApplication::processEvents();
+	QVERIFY(pane->property("composerShown").toBool());
+
+	QTest::mouseMove(ballWin, headerGapPt);
+	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, headerGapPt, 20);
 	QTRY_VERIFY(!pane->property("composerShown").toBool());
 	QTRY_VERIFY(composerLoader->height() < 1.0);
 	QVERIFY(statusLine->isVisible());
@@ -5499,13 +5534,24 @@ void TestMainWindow::floatingMiniComposerDismissesAndSummonsCleanly()
 	QTest::keyClick(ballWin, Qt::Key_Escape);
 	QCoreApplication::processEvents();
 	QVERIFY(!pane->property("composerShown").toBool());
+
+	const QPoint dismissedChatBlankPt = chatView->mapToScene(QPointF(12.0, chatView->height() / 2.0)).toPoint();
+	QTest::mouseMove(ballWin, dismissedChatBlankPt);
+	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, dismissedChatBlankPt, 20);
+	QTRY_VERIFY(pane->property("composerShown").toBool());
+	QTRY_VERIFY(inputArea->hasActiveFocus());
+
+	QTest::mouseMove(ballWin, headerGapPt);
+	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, headerGapPt, 20);
+	QTRY_VERIFY(!pane->property("composerShown").toBool());
+	QTRY_VERIFY(composerLoader->height() < 1.0);
 	QTest::keyClick(ballWin, Qt::Key_I);
 	QTRY_VERIFY(pane->property("composerShown").toBool());
 	QTRY_VERIFY(inputArea->hasActiveFocus());
 
 	// 5) Switching to another session restores mini composer default shown state.
-	QTest::mouseMove(ballWin, chatBlankPt);
-	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, chatBlankPt, 20);
+	QTest::mouseMove(ballWin, headerGapPt);
+	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, headerGapPt, 20);
 	QTRY_VERIFY(!pane->property("composerShown").toBool());
 	f.workspace->openSession(u"ses_b"_s);
 	QTRY_COMPARE(f.workspace->currentId(), u"ses_b"_s);
@@ -9598,6 +9644,306 @@ void TestMainWindow::floatingInactiveOrDismissedAllowsPaneInteractionWithoutSumm
 	QVERIFY(!floatingBall->property("composerDismissed").toBool());
 	QVERIFY(pane->property("composerShown").toBool());
 	QVERIFY2(warningSpy.isEmpty(), "Floating inactive/dismissed pane interaction test emitted QML warnings");
+}
+
+void TestMainWindow::floatingPanelSessionsAndDialogsWorkWithoutWarnings()
+{
+	MainFixture f;
+	f.stub.setModels(QJsonArray{
+		QJsonObject{{u"provider"_s, u"p"_s}, {u"provider_name"_s, u"Provider"_s}, {u"id"_s, u"m1"_s}, {u"name"_s, u"Model One"_s}, {u"variants"_s, QJsonArray{u"low"_s, u"high"_s}}},
+		QJsonObject{{u"provider"_s, u"p"_s}, {u"provider_name"_s, u"Provider"_s}, {u"id"_s, u"m2"_s}, {u"name"_s, u"Model Two"_s}, {u"variants"_s, QJsonArray{u"low"_s, u"high"_s}}},
+	});
+	const QJsonObject sesA = sessionInfoJson(u"ses_a"_s,
+	                                         {.title = u"Session ses_a"_s,
+	                                          .agent = u"build"_s,
+	                                          .model = QJsonObject{{u"provider"_s, u"p"_s}, {u"model"_s, u"m1"_s}, {u"variant"_s, u"low"_s}},
+	                                          .createdAt = 1,
+	                                          .attached = 1});
+	const QJsonObject sesB = sessionInfoJson(u"ses_b"_s, {.title = u"Working session"_s, .createdAt = 2, .state = u"running"_s});
+	const QJsonObject sesIdle = sessionInfoJson(u"ses_idle"_s, {.title = u"Idle session"_s, .createdAt = 3});
+	f.stub.setSession(u"ses_a"_s, sesA);
+	f.stub.setSession(u"ses_b"_s, sesB);
+	f.stub.setSession(u"ses_idle"_s, sesIdle);
+	f.stub.addHistory(u"hist_old"_s, sessionInfoJson(u"hist_old"_s, {.title = u"Earlier chat"_s, .cwd = u"/work"_s, .createdAt = 10, .live = false}));
+	f.stub.addHistory(u"hist_other"_s, sessionInfoJson(u"hist_other"_s, {.title = u"Other repo task"_s, .cwd = u"/other"_s, .createdAt = 11, .live = false}));
+	f.stub.setMessages(u"hist_old"_s, QJsonArray{QJsonObject{{u"id"_s, u"m_hist_1"_s},
+	                                                         {u"role"_s, u"assistant"_s},
+	                                                         {u"time"_s, 10},
+	                                                         {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Resumed from history"_s}, {u"time"_s, 10}}}}}});
+	f.stub.broadcastSessions();
+	f.fake.send({{u"kind"_s, u"event"_s}, {u"session_id"_s, u"ses_a"_s}, {u"event"_s, QJsonObject{{u"type"_s, u"info"_s}, {u"info"_s, sesA}}}});
+	f.workspace->reloadConfig();
+	f.workspace->refreshHistory();
+	QTRY_COMPARE(f.workspace->sessions()->rowCount(), 3);
+	QTRY_COMPARE(f.workspace->history()->rowCount(), 2);
+	QTRY_COMPARE(f.workspace->config()->models().size(), 2);
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window != nullptr);
+	const auto flushBeforeEngineTeardown = qScopeGuard([&] {
+		created.reset();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		engine.clearSingletons();
+		engine.clearComponentCache();
+		engine.collectGarbage();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+	});
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	f.workspace->setFloatingMode(true);
+	QTRY_VERIFY(f.workspace->isFloatingMode());
+	QQuickWindow* ballWin = nullptr;
+	QQuickItem* panelRoot = nullptr;
+	QTRY_VERIFY([&] {
+		ballWin = window->findChild<QQuickWindow*>(u"floatingBallWindow"_s);
+		panelRoot = ballWin ? findItem(ballWin->contentItem(), [](QQuickItem* item) { return item->objectName() == u"floatingPanelRoot"_s; }) : nullptr;
+		return ballWin != nullptr && ballWin->isVisible() && panelRoot != nullptr;
+	}());
+	QVERIFY(QTest::qWaitForWindowExposed(ballWin));
+	ballWin->requestActivate();
+	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, QPoint(28, 28), 20);
+	QTRY_VERIFY(ballWin->width() == 380 && ballWin->height() == 520 && panelRoot->isVisible());
+	ballWin->requestActivate();
+	QTRY_VERIFY(ballWin->isActive());
+	QTRY_VERIFY(qAbs(panelRoot->scale() - 1.0) < 0.001 && panelRoot->opacity() > 0.999);
+
+	QQuickItem* mainDialogHost = findByTypePrefix(window->contentItem(), "DialogHost_QMLTYPE");
+	QQuickItem* floatingDialogHost = findItem(ballWin->contentItem(), [](QQuickItem* item) { return item->objectName() == u"floatingDialogHost"_s; });
+	QVERIFY(mainDialogHost != nullptr && floatingDialogHost != nullptr);
+	QVERIFY(!mainDialogHost->property("active").toBool());
+	QVERIFY(floatingDialogHost->property("active").toBool());
+
+	const auto clickCenter = [&](QQuickItem* item) {
+		const QPoint pt = item->mapToScene(QPointF(item->width() / 2.0, item->height() / 2.0)).toPoint();
+		QTest::mouseMove(ballWin, pt);
+		QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, pt, 20);
+	};
+
+	// 1) Detaching reveals both Running and History lists with search input and filter menu.
+	f.workspace->detachCurrent();
+	QTRY_VERIFY(f.workspace->current() == nullptr);
+	QQuickItem* sessionList = findItem(ballWin->contentItem(), [](QQuickItem* item) { return item->objectName() == u"floatingSessionList"_s; });
+	QQuickItem* historyList = findItem(ballWin->contentItem(), [](QQuickItem* item) { return item->objectName() == u"floatingHistoryList"_s; });
+	QQuickItem* searchInput = findItem(ballWin->contentItem(), [](QQuickItem* item) { return item->objectName() == u"floatingHistorySearchInput"_s; });
+	QQuickItem* filterBtn = findItem(ballWin->contentItem(), [](QQuickItem* item) { return item->objectName() == u"floatingHistoryFilterButton"_s; });
+	QVERIFY(sessionList && historyList && searchInput && filterBtn);
+	QTRY_VERIFY(sessionList->isVisible() && historyList->isVisible() && searchInput->isVisible() && filterBtn->isVisible());
+	QCOMPARE(sessionList->property("count").toInt(), 3);
+	QCOMPARE(historyList->property("count").toInt(), 2);
+
+	// Filter menu toggles Only current directory.
+	clickCenter(filterBtn);
+	QObject* filterMenu = filterBtn->findChild<QObject*>(u"floatingHistoryFilterMenu"_s);
+	QVERIFY(filterMenu != nullptr);
+	QTRY_VERIFY(filterMenu->property("opened").toBool());
+	QQuickItem* filterMenuContent = filterMenu->property("contentItem").value<QQuickItem*>();
+	QVERIFY(filterMenuContent != nullptr);
+	QQuickItem* currentDirItem = findItem(filterMenuContent, [](QQuickItem* item) { return item->objectName() == u"floatingHistoryFilterCurrentDir"_s; });
+	QVERIFY(currentDirItem != nullptr);
+	clickCenter(currentDirItem);
+	QTRY_VERIFY(!filterMenu->property("opened").toBool());
+	QTRY_VERIFY(f.workspace->historyCurrentDir());
+	QTRY_COMPARE(f.workspace->history()->rowCount(), 1);
+	f.workspace->setHistoryFilter(u"all"_s, false);
+	QTRY_COMPARE(f.workspace->history()->rowCount(), 2);
+
+	// Search input filters history and stays synced with Workspace.historySearch.
+	clickCenter(searchInput);
+	QTRY_VERIFY(searchInput->hasActiveFocus());
+	typeAsciiText(ballWin, u"earlier"_s);
+	QTRY_COMPARE(f.workspace->historySearch(), u"earlier"_s);
+	QTRY_COMPARE(f.workspace->history()->rowCount(), 1);
+	f.workspace->setHistorySearch(QString());
+	QTRY_COMPARE(searchInput->property("text").toString(), QString());
+	QTRY_COMPARE(f.workspace->history()->rowCount(), 2);
+
+	// 2) Running rows allow closing: idle row closes directly; working row opens CloseDialog inside floatingDialogHost.
+	const auto findRunningRow = [&](const QString& sessionId) -> QQuickItem* {
+		return findItem(sessionList, [&sessionId](QQuickItem* item) {
+			return item->objectName() == u"floatingSessionRow"_s
+			       && item->isVisible()
+			       && item->property("sessionId").toString() == sessionId;
+		});
+	};
+	QQuickItem* idleRow = nullptr;
+	QQuickItem* workingRow = nullptr;
+	QTRY_VERIFY([&] {
+		idleRow = findRunningRow(u"ses_idle"_s);
+		workingRow = findRunningRow(u"ses_b"_s);
+		return idleRow != nullptr && workingRow != nullptr;
+	}());
+	QVERIFY(idleRow->property("allowClose").toBool());
+	QVERIFY(workingRow->property("allowClose").toBool());
+
+	QQuickItem* idleCloseBtn = findItem(idleRow, [](QQuickItem* item) { return item->objectName() == u"sessionRowCloseButton"_s; });
+	QVERIFY(idleCloseBtn != nullptr);
+	const QPoint idleRowCenter = idleRow->mapToScene(QPointF(idleRow->width() / 2.0, idleRow->height() / 2.0)).toPoint();
+	QTest::mouseMove(ballWin, idleRowCenter);
+	QTRY_VERIFY(idleCloseBtn->isVisible() && idleCloseBtn->opacity() > 0.9);
+	clickCenter(idleCloseBtn);
+	QTRY_COMPARE(f.workspace->sessions()->rowCount(), 2);
+	QVERIFY(f.workspace->dialog().isEmpty());
+	QTRY_VERIFY(workingRow != nullptr && qAbs(workingRow->y()) < 0.5);
+
+	QQuickItem* workingCloseBtn = findItem(workingRow, [](QQuickItem* item) { return item->objectName() == u"sessionRowCloseButton"_s; });
+	QVERIFY(workingCloseBtn != nullptr);
+	const QPoint workingRowCenter = workingRow->mapToScene(QPointF(workingRow->width() / 2.0, workingRow->height() / 2.0)).toPoint();
+	QTest::mouseMove(ballWin, workingRowCenter);
+	QTRY_VERIFY(workingCloseBtn->isVisible() && workingCloseBtn->opacity() > 0.9);
+	clickCenter(workingCloseBtn);
+	QTRY_COMPARE(f.workspace->dialog(), u"close"_s);
+	QQuickItem* closeDialog = nullptr;
+	QTRY_VERIFY([&] {
+		closeDialog = findByTypePrefix(floatingDialogHost, "CloseDialog_QMLTYPE");
+		return closeDialog != nullptr && closeDialog->isVisible() && floatingDialogHost->property("open").toBool();
+	}());
+	QVERIFY(!mainDialogHost->property("open").toBool());
+	QVERIFY(!mainDialogHost->isVisible());
+	QTest::keyClick(ballWin, Qt::Key_Escape);
+	QTRY_VERIFY(f.workspace->dialog().isEmpty());
+	QTRY_VERIFY(!floatingDialogHost->property("open").toBool());
+
+	// 3) Clicking a history row resumes it into the mini panel foreground.
+	QQuickItem* histRow = nullptr;
+	QTRY_VERIFY([&] {
+		histRow = findItem(historyList, [](QQuickItem* item) {
+			return item->objectName() == u"floatingHistoryRow"_s
+			       && item->isVisible()
+			       && item->property("sessionId").toString() == u"hist_old"_s;
+		});
+		return histRow != nullptr;
+	}());
+	const QPoint histRowPt = histRow->mapToScene(QPointF(histRow->width() * 0.35, histRow->height() / 2.0)).toPoint();
+	QTest::mouseMove(ballWin, histRowPt);
+	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, histRowPt, 20);
+	QTRY_COMPARE(f.workspace->currentId(), u"hist_old"_s);
+	QTRY_VERIFY(!sessionList->isVisible());
+
+	// 4) Agent / Model / Variant dialogs open inside floatingDialogHost, fit ballWin width, apply selection, and restore composer focus.
+	f.workspace->openSession(u"ses_a"_s);
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_a"_s);
+	QTRY_VERIFY(f.workspace->current() != nullptr && f.workspace->current()->composer()->variantAvailable());
+
+	QQuickItem* pane = nullptr;
+	QQuickItem* composerInput = nullptr;
+	QTRY_VERIFY([&] {
+		pane = findByTypePrefix(ballWin->contentItem(), "SessionPane");
+		composerInput = qobject_cast<QQuickItem*>(ballWin->activeFocusItem());
+		return pane != nullptr && pane->property("composerShown").toBool()
+		       && composerInput != nullptr && composerInput->hasActiveFocus();
+	}());
+	const auto findChip = [&](const QString& iconName) -> QQuickItem* {
+		return findItem(pane, [&iconName](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("ComposerChip_QMLTYPE")
+			       && item->property("iconName").toString() == iconName
+			       && item->isVisible() && item->width() > 0.0;
+		});
+	};
+	const auto waitDialogFits = [&](const char* dialogPrefix, QQuickItem*& dlgOut) {
+		dlgOut = nullptr;
+		QTRY_VERIFY([&] {
+			dlgOut = findByTypePrefix(floatingDialogHost, dialogPrefix);
+			return dlgOut != nullptr && dlgOut->isVisible() && floatingDialogHost->property("open").toBool();
+		}());
+		QVERIFY(!mainDialogHost->property("open").toBool());
+		QQuickItem* dlgPanel = findByTypePrefix(dlgOut, "QQuickRectangle");
+		QVERIFY(dlgPanel != nullptr);
+		QVERIFY(dlgPanel->width() > 0.0 && dlgPanel->width() <= ballWin->width());
+	};
+
+	// Switch agent via agent chip -> AgentsDialog.
+	QQuickItem* agentChip = nullptr;
+	QTRY_VERIFY([&] {
+		agentChip = findChip(u"agent"_s);
+		return agentChip != nullptr;
+	}());
+	clickCenter(agentChip);
+	QTRY_COMPARE(f.workspace->dialog(), u"agents"_s);
+	QQuickItem* agentsDlg = nullptr;
+	waitDialogFits("AgentsDialog_QMLTYPE", agentsDlg);
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+	QQuickItem* agentsList = findByTypePrefix(agentsDlg, "PickList_QMLTYPE");
+	QVERIFY(agentsList != nullptr);
+	QTRY_COMPARE(agentsList->property("count").toInt(), 2);
+	QTRY_COMPARE(agentsList->property("currentIndex").toInt(), 0);
+	QTest::keyClick(ballWin, Qt::Key_Down);
+	QTRY_COMPARE(agentsList->property("currentIndex").toInt(), 1);
+	QTest::keyClick(ballWin, Qt::Key_Return);
+	QTRY_VERIFY(f.workspace->dialog().isEmpty());
+	QTRY_COMPARE(f.workspace->current()->composer()->agentName(), u"plan"_s);
+	QTRY_VERIFY(composerInput->hasActiveFocus());
+
+	// Switch model via model chip -> ModelsDialog.
+	QQuickItem* modelChip = nullptr;
+	QTRY_VERIFY([&] {
+		modelChip = findChip(u"model"_s);
+		return modelChip != nullptr;
+	}());
+	clickCenter(modelChip);
+	QTRY_COMPARE(f.workspace->dialog(), u"models"_s);
+	QQuickItem* modelsDlg = nullptr;
+	waitDialogFits("ModelsDialog_QMLTYPE", modelsDlg);
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+	QQuickItem* modelsList = findByTypePrefix(modelsDlg, "PickList_QMLTYPE");
+	QVERIFY(modelsList != nullptr);
+	QTRY_COMPARE(modelsList->property("count").toInt(), 2);
+	QTRY_COMPARE(modelsList->property("currentIndex").toInt(), 0);
+	QTest::keyClick(ballWin, Qt::Key_Down);
+	QTRY_COMPARE(modelsList->property("currentIndex").toInt(), 1);
+	QTest::keyClick(ballWin, Qt::Key_Return);
+	QTRY_VERIFY(f.workspace->dialog().isEmpty());
+	QTRY_COMPARE(f.workspace->current()->composer()->modelName(), u"Model Two"_s);
+	QTRY_VERIFY(composerInput->hasActiveFocus());
+
+	// Switch variant via variant chip -> VariantsDialog.
+	QQuickItem* variantChip = nullptr;
+	QTRY_VERIFY([&] {
+		variantChip = findChip(u"variant"_s);
+		return variantChip != nullptr;
+	}());
+	clickCenter(variantChip);
+	QTRY_COMPARE(f.workspace->dialog(), u"variants"_s);
+	QQuickItem* variantsDlg = nullptr;
+	waitDialogFits("VariantsDialog_QMLTYPE", variantsDlg);
+	if(QTest::currentTestFailed())
+	{
+		return;
+	}
+	QQuickItem* variantsList = findByTypePrefix(variantsDlg, "PickList_QMLTYPE");
+	QVERIFY(variantsList != nullptr);
+	QTRY_VERIFY(variantsList->hasActiveFocus());
+	QTRY_COMPARE(variantsList->property("count").toInt(), 3);
+	QTRY_COMPARE(variantsList->property("currentIndex").toInt(), 1);
+	QTest::keyClick(ballWin, Qt::Key_Down);
+	QTRY_COMPARE(variantsList->property("currentIndex").toInt(), 2);
+	QTest::keyClick(ballWin, Qt::Key_Return);
+	QTRY_VERIFY(f.workspace->dialog().isEmpty());
+	QTRY_COMPARE(f.workspace->current()->composer()->variant(), u"high"_s);
+	QTRY_VERIFY(composerInput->hasActiveFocus());
+
+	QVERIFY2(warningSpy.isEmpty(), "Floating panel sessions and dialogs emitted QML warnings");
 }
 
 void TestMainWindow::observerModeHidesWriteControlsAndRendersWithoutWarnings()

@@ -139,7 +139,7 @@ Window {
 			}
 		}
 		function onDialogChanged() {
-			if (Workspace.dialog === "")
+			if (Workspace.dialog === "" && !Workspace.floatingMode)
 				window.focusComposer()
 		}
 		function onNewSessionFolderRequested() {
@@ -649,6 +649,7 @@ Window {
 			}
 			ToastHost {
 				anchors.fill: parent
+				active: !Workspace.floatingMode
 			}
 		}
 	}
@@ -867,6 +868,7 @@ Window {
 	DialogHost {
 		id: dialogs
 		anchors.fill: parent
+		active: !Workspace.floatingMode
 		onQuitWindowConfirmed: {
 			window.allowDirtyWindowClose = true
 			window.close()

@@ -8,11 +8,12 @@ import RefGui
 Item {
 	id: host
 
-	readonly property bool open: Workspace.dialog !== ""
+	property bool active: true
+	property real scrimRadius: 0
+	readonly property bool open: active && Workspace.dialog !== ""
 	property var front: slotA // the slot of the dialog on screen, also while it fades out
 
 	signal quitWindowConfirmed()
-
 	function requestWindowClose() {
 		if (Workspace.dialog === DialogId.config && front && front.item) {
 			const cfg = front.item as ConfigDialog
@@ -25,7 +26,30 @@ Item {
 		}
 		return true
 	}
-	visible: open || scrim.opacity > 0
+	visible: active && (open || scrim.opacity > 0)
+
+	function syncDialog() {
+		if (!active || Workspace.dialog === "")
+			return
+		if (front.dialogId === Workspace.dialog && !front.retired)
+			return
+		const incoming = front === slotA ? slotB : slotA
+		front.retired = true
+		incoming.retired = false
+		incoming.dialogId = Workspace.dialog
+		front = incoming
+	}
+
+	onActiveChanged: {
+		if (!active) {
+			slotA.retired = false
+			slotA.dialogId = ""
+			slotB.retired = false
+			slotB.dialogId = ""
+		} else {
+			syncDialog()
+		}
+	}
 
 	onVisibleChanged: {
 		if (!visible) {
@@ -36,22 +60,22 @@ Item {
 		}
 	}
 
+	Component.onCompleted: {
+		if (active)
+			syncDialog()
+	}
+
 	Connections {
 		target: Workspace
 		function onDialogChanged() {
-			if (Workspace.dialog === "" || host.front.dialogId === Workspace.dialog)
-				return
-			const incoming = host.front === slotA ? slotB : slotA
-			host.front.retired = true
-			incoming.retired = false
-			incoming.dialogId = Workspace.dialog
-			host.front = incoming
+			host.syncDialog()
 		}
 	}
 
 	Rectangle {
 		id: scrim
 		anchors.fill: parent
+		radius: host.scrimRadius
 		color: Theme.scrim
 		opacity: host.open ? 1 : 0
 

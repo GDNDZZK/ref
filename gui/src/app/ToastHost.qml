@@ -8,9 +8,18 @@ import RefGui
 Item {
 	id: host
 
+	property bool active: true
+	property int topMargin: 62
 	property int lastId: 0
 
+	onActiveChanged: {
+		if (!active)
+			toasts.clear()
+	}
+
 	function show(level, text) {
+		if (!active)
+			return
 		for (let i = 0; i < toasts.count; ++i) {
 			const toast = toasts.get(i)
 			if (toast.level === level && toast.text === text && !toast.leaving) {
@@ -61,8 +70,8 @@ Item {
 	ListModel { id: toasts }
 
 	Column {
-		anchors { top: parent.top; topMargin: 62; right: parent.right; rightMargin: 14 }
-		width: Theme.toastWidth
+		anchors { top: parent.top; topMargin: host.topMargin; right: parent.right; rightMargin: 14 }
+		width: Math.min(Theme.toastWidth, Math.max(0, parent.width - 28))
 
 		Repeater {
 			model: toasts

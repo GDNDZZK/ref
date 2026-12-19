@@ -9,6 +9,7 @@ FocusScope {
 
 	readonly property bool open: Workspace.dialog !== ""
 	readonly property bool askingArgument: chosen !== null
+	readonly property int edgeMargin: launcher.width < 460 ? 12 : Theme.overlayEdgeMargin
 	property bool entered: false
 	// The command waiting for its argument, or null.
 	property var chosen: null
@@ -116,10 +117,14 @@ FocusScope {
 		property bool heightReady: false
 		property real dropOffset: shown ? 0 : Motion.dialogDrop
 
-		width: Math.min(Theme.paletteWidth, launcher.width - 2 * Theme.overlayEdgeMargin)
-		height: searchRow.height + 1 + (launcher.askingArgument ? description.height : list.implicitHeight)
+		readonly property int topMinY: launcher.height < 540 ? launcher.edgeMargin : 48
+		readonly property int baseY: Math.max(topMinY, Math.round(launcher.height * Theme.paletteTopRatio))
+		readonly property int maxPanelHeight: Math.max(searchRow.height + 1, launcher.height - baseY - launcher.edgeMargin)
+
+		width: Math.min(Theme.paletteWidth, Math.max(0, launcher.width - 2 * launcher.edgeMargin))
+		height: Math.min(maxPanelHeight, searchRow.height + 1 + (launcher.askingArgument ? description.height : list.implicitHeight))
 		x: Math.round((launcher.width - width) / 2)
-		y: Math.max(48, Math.round(launcher.height * Theme.paletteTopRatio) - Math.round(dropOffset))
+		y: Math.max(launcher.edgeMargin, baseY - Math.round(dropOffset))
 		radius: Theme.radiusLarge
 		color: Theme.surface
 		border.color: Theme.border
@@ -229,7 +234,7 @@ FocusScope {
 			width: parent.width
 			searchable: false
 			visible: !launcher.askingArgument
-			visibleHeight: Theme.paletteMaxRows * Theme.paletteRowHeight
+			visibleHeight: Math.min(Theme.paletteMaxRows * Theme.paletteRowHeight, Math.max(Theme.paletteRowHeight, panel.maxPanelHeight - searchRow.height - 1))
 			sectionProperty: input.text.trim() === "" ? "category" : ""
 			emptyText: qsTr("No matching commands")
 			model: items

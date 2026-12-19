@@ -29,8 +29,6 @@ Item {
 	signal quitConfirmed()
 	property bool composerDismissed: false
 	property bool expandActivationPending: false
-	property string draggingSessionId: ""
-	readonly property bool reorderingRunning: draggingSessionId !== ""
 	property real attentionScale: 1.0
 	readonly property int ballExitMs: 90
 	readonly property int ballEnterMs: 180
@@ -58,7 +56,6 @@ Item {
 	readonly property int confirmBarHeight: 44
 	readonly property int headerIconReserve: 26
 	readonly property int switcherMenuGap: 4
-	readonly property int runningRowSpacing: 2
 
 	readonly property ChatSession activeSession: Workspace.current
 	onActiveSessionChanged: {
@@ -336,31 +333,6 @@ Item {
 			|| itemContainsScenePos(headerActions, scenePos)
 	}
 
-	function findStatusLine(pane) {
-		if (!pane || !pane.children)
-			return null
-		for (let i = pane.children.length - 1; i >= 0; --i) {
-			const child = pane.children[i]
-			if (child && child.toString().startsWith("StatusLine"))
-				return child
-		}
-		return null
-	}
-
-	function isSummonTapInPane(pane, scenePos) {
-		if (!pane)
-			return false
-		const statusLine = findStatusLine(pane)
-		if (!statusLine || !statusLine.visible || statusLine.opacity <= 0)
-			return false
-		const local = pane.mapFromItem(null, scenePos.x, scenePos.y)
-		const inStatusLine = itemContainsScenePos(statusLine, scenePos)
-		const inBottomStrip = local.y >= statusLine.y && local.y <= pane.height
-		if (!inStatusLine && !inBottomStrip)
-			return false
-		return !pane.hasInteractiveHitAt(scenePos, true)
-	}
-
 	function shouldMoveFocusToPanelRoot() {
 		if (activeSession && activeSession.answerKeysActive)
 			return false
@@ -372,7 +344,7 @@ Item {
 	}
 
 	function dismissMiniComposer() {
-		if (composerDismissed)
+		if (composerDismissed || floatingDialogs.open)
 			return
 		composerDismissed = true
 		if (shouldMoveFocusToPanelRoot())
@@ -499,9 +471,10 @@ Item {
 				root.resolvePosition()
 				root.positionRestored = true
 				root.syncWindowGeometry()
+				if (Workspace.dialog !== "")
+					root.expandPanel()
 			} else {
 				ballMenuWindow.visible = false
-				root.draggingSessionId = ""
 				root.confirmCloseShown = false
 				root.composerDismissed = false
 				root.resizingPanel = false
@@ -509,6 +482,25 @@ Item {
 				root.panelExpanded = false
 				root.syncWindowGeometry()
 			}
+		}
+		function onDialogChanged() {
+			if (!Workspace.floatingMode)
+				return
+			if (Workspace.dialog !== "") {
+				if (!root.panelExpanded || root.transitionPhase === "collapsingOut")
+					root.expandPanel()
+				return
+			}
+			if (!root.panelExpanded || !floatingWindow.active)
+				return
+			Qt.callLater(() => {
+				if (!Workspace.floatingMode || !root.panelExpanded || !floatingWindow.active || floatingDialogs.open)
+					return
+				if (root.activeSession !== null && !root.composerDismissed && sessionPaneLoader.item)
+					(sessionPaneLoader.item as SessionPane).focusInput()
+				else if (!root.activeSession || !root.activeSession.answerKeysActive)
+					panelRoot.forceActiveFocus()
+			})
 		}
 	}
 
@@ -557,21 +549,23 @@ Item {
 		onActiveChanged: {
 			if (!active && visible) {
 				const pane = sessionPaneLoader.item as SessionPane
-				if (root.panelExpanded && root.activeSession !== null && !root.expandActivationPending && !(pane && pane.pickerOpen))
+				if (root.panelExpanded && root.activeSession !== null && !root.expandActivationPending && !floatingDialogs.open && !(pane && pane.pickerOpen))
 					root.dismissMiniComposer()
 				Qt.callLater(root.enforceTopMost)
-			} else if (active && visible && root.panelExpanded && sessionPaneLoader.item) {
+			} else if (active && visible && root.panelExpanded) {
 				root.expandActivationPending = false
 				expandActivationTimer.stop()
-				Qt.callLater(() => {
-					if (!floatingWindow.active || !root.panelExpanded || !sessionPaneLoader.item)
-						return
-					if (!root.composerDismissed)
-						(sessionPaneLoader.item as SessionPane).focusInput()
-					else if ((!floatingWindow.activeFocusItem || floatingWindow.activeFocusItem === floatingWindow.contentItem)
-							&& (!root.activeSession || !root.activeSession.answerKeysActive))
-						panelRoot.forceActiveFocus()
-				})
+				if (!floatingDialogs.open && sessionPaneLoader.item) {
+					Qt.callLater(() => {
+						if (!floatingWindow.active || !root.panelExpanded || floatingDialogs.open || !sessionPaneLoader.item)
+							return
+						if (!root.composerDismissed)
+							(sessionPaneLoader.item as SessionPane).focusInput()
+						else if ((!floatingWindow.activeFocusItem || floatingWindow.activeFocusItem === floatingWindow.contentItem)
+								&& (!root.activeSession || !root.activeSession.answerKeysActive))
+							panelRoot.forceActiveFocus()
+					})
+				}
 			}
 		}
 		onVisibilityChanged: nextVisibility => {
@@ -596,7 +590,7 @@ Item {
 
 		Shortcut {
 			sequence: "Ctrl+Shift+F"
-			enabled: floatingWindow.visible && !Workspace.readOnly
+			enabled: floatingWindow.visible && !Workspace.readOnly && !floatingDialogs.open
 			onActivated: Commands.run(CommandId.floating)
 		}
 
@@ -809,14 +803,14 @@ Item {
 					? (root.expandUp ? Item.BottomRight : Item.TopRight)
 					: (root.expandUp ? Item.BottomLeft : Item.TopLeft))
 			visible: root.panelExpanded
-			focus: root.panelExpanded && root.composerDismissed && (!root.activeSession || !root.activeSession.answerKeysActive)
+			focus: root.panelExpanded && !floatingDialogs.open && root.composerDismissed && (!root.activeSession || !root.activeSession.answerKeysActive)
 			radius: Theme.radiusLarge
 			color: Theme.background
 			border.color: Theme.border
 			clip: true
 
 			Keys.onPressed: event => {
-				if (!root.panelExpanded || !floatingWindow.active || root.activeSession === null || !root.composerDismissed)
+				if (!root.panelExpanded || !floatingWindow.active || floatingDialogs.open || root.activeSession === null || !root.composerDismissed)
 					return
 				if (root.confirmCloseShown || root.activeSession.answerKeysActive || root.activeSession.question.editing)
 					return
@@ -849,6 +843,7 @@ Item {
 				id: panelHeader
 				width: parent.width
 				height: root.panelHeaderHeight
+				enabled: !floatingDialogs.open
 				color: Theme.surface
 
 				Rectangle {
@@ -920,10 +915,7 @@ Item {
 					onTapped: eventPoint => {
 						if (root.overHeaderInteractive(eventPoint.scenePosition))
 							return
-						if (root.activeSession !== null && root.composerDismissed)
-							root.summonMiniComposer()
-						else
-							root.dismissMiniComposer()
+						root.dismissMiniComposer()
 					}
 				}
 				TapHandler {
@@ -1134,6 +1126,7 @@ Item {
 			Item {
 				id: panelBody
 				anchors { top: confirmCloseBar.bottom; left: parent.left; right: parent.right; bottom: parent.bottom }
+				enabled: !floatingDialogs.open
 
 				Loader {
 					id: sessionPaneLoader
@@ -1142,25 +1135,25 @@ Item {
 					sourceComponent: SessionPane {
 						session: root.activeSession
 						compact: true
-						keysEnabled: floatingWindow.active
+						keysEnabled: floatingWindow.active && !floatingDialogs.open
 						composerShown: floatingWindow.active && !root.composerDismissed
 					}
 				}
 
-				// Use PointHandler (passive grab, leaves point.accepted = false) instead of
-				// TapHandler so mouse presses still reach MouseArea/TextEdit underneath.
+				// A click anywhere on a non-interactive area when the mini composer is dismissed summons it
+				// (matching unfocused split tiles in Tile.qml). Use PointHandler (passive grab, leaves
+				// point.accepted = false) so mouse presses still reach MouseArea/TextEdit underneath.
 				Item {
 					anchors.fill: sessionPaneLoader
 					visible: root.activeSession !== null && root.panelExpanded
 
 					PointHandler {
-						enabled: root.activeSession !== null && (floatingWindow.active || root.composerDismissed)
+						enabled: root.activeSession !== null && root.composerDismissed
 						acceptedButtons: Qt.LeftButton
 						target: null
 
 						property bool tracking: false
 						property bool pressInteractive: false
-						property bool pressDismissed: false
 						property point pressScenePos: Qt.point(0, 0)
 
 						onCanceled: {
@@ -1181,9 +1174,8 @@ Item {
 									return
 								}
 								tracking = true
-								pressDismissed = root.composerDismissed
 								pressScenePos = point.scenePressPosition
-								pressInteractive = pane.hasInteractiveHitAt(pressScenePos, pressDismissed)
+								pressInteractive = pane.hasInteractiveHitAt(pressScenePos, true)
 								return
 							}
 							if (!tracking)
@@ -1197,73 +1189,41 @@ Item {
 							if (Math.hypot(releaseScenePos.x - pressScenePos.x, releaseScenePos.y - pressScenePos.y) > Application.styleHints.startDragDistance)
 								return
 							const pane = sessionPaneLoader.item as SessionPane
-							if (!pane)
+							if (!pane || pane.hasInteractiveHitAt(releaseScenePos, true))
 								return
-							if (root.composerDismissed) {
-								if (root.isSummonTapInPane(pane, releaseScenePos))
-									root.summonMiniComposer()
-								return
-							}
-							if (!pressDismissed && !pane.hasInteractiveHitAt(releaseScenePos))
-								root.dismissMiniComposer()
+							root.summonMiniComposer()
 						}
 					}
 				}
-				ListView {
-					id: sessionListView
-					objectName: "floatingSessionList"
+
+				FloatingSessionBrowser {
+					id: sessionBrowser
 					anchors.fill: parent
-					clip: true
-					topMargin: 8
-					bottomMargin: 8
-					spacing: root.runningRowSpacing
-					boundsBehavior: Flickable.StopAtBounds
-					interactive: !root.reorderingRunning
-					visible: root.activeSession === null && Workspace.sessions.count > 0
-					model: Workspace.sessions
-
-					delegate: SessionRow {
-						objectName: "floatingSessionRow"
-						allowClose: false
-						anyDragging: root.reorderingRunning
-						pinnedCount: Workspace.sessions.pinnedCount
-						onDragActiveChanged: (sessionId, active) => {
-							if (active)
-								root.draggingSessionId = sessionId
-							else if (root.draggingSessionId === sessionId)
-								root.draggingSessionId = ""
-						}
-						onReorderRequested: (sessionId, toIndex) => Workspace.moveRunningSession(sessionId, toIndex)
-					}
-
-					ScrollBar.vertical: ThemedScrollBar { scrollActive: sessionListScroller.active }
-					SmoothScroller {
-						id: sessionListScroller
-						parent: sessionListView
-						target: sessionListView
-					}
+					visible: root.activeSession === null
+					panelActive: Workspace.floatingMode && root.panelExpanded && root.activeSession === null && !floatingDialogs.open
+					dragEnabled: !floatingDialogs.visible
 				}
+			}
 
-				Column {
-					anchors.centerIn: parent
-					spacing: 10
-					visible: root.activeSession === null && Workspace.sessions.count === 0
+			ToastHost {
+				id: floatingToasts
+				anchors.fill: parent
+				z: 4
+				active: Workspace.floatingMode && root.panelExpanded
+				topMargin: root.panelHeaderHeight + 8
+			}
 
-					Text {
-						textFormat: Text.PlainText
-						anchors.horizontalCenter: parent.horizontalCenter
-						text: Workspace.connectionText !== "" ? Workspace.connectionText : qsTr("No session open")
-						color: Theme.textMuted
-						font.pixelSize: Theme.secondaryFontSize
-					}
-
-					DialogButton {
-						anchors.horizontalCenter: parent.horizontalCenter
-						small: true
-						text: qsTr("New session")
-						enabled: Workspace.connectionState === "connected"
-						onClicked: Workspace.newSession()
-					}
+			DialogHost {
+				id: floatingDialogs
+				objectName: "floatingDialogHost"
+				anchors.fill: parent
+				z: 5
+				active: Workspace.floatingMode && root.panelExpanded
+				scrimRadius: panelRoot.radius
+				onQuitWindowConfirmed: {
+					root.allowConfirmedClose = true
+					root.quitConfirmed()
+					Qt.quit()
 				}
 			}
 

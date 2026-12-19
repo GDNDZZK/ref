@@ -112,6 +112,7 @@ set(REFGUI_APP_QML_NAMES
 	BackendDialog.qml
 	UpdateDialog.qml
 	FloatingBallWindow.qml
+	FloatingSessionBrowser.qml
 	Icon.qml
 	Theme.qml
 	Motion.qml

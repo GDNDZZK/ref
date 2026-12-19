@@ -14,6 +14,7 @@ FocusScope {
 	property alias buttons: footerRow.data
 	// Content beyond this height scrolls.
 	readonly property real maxPanelHeight: height * Theme.dialogMaxHeightRatio
+	readonly property int edgeMargin: dialog.width < 460 ? 12 : Theme.overlayEdgeMargin
 	readonly property bool hasButtons: footerRow.children.length > 0
 	readonly property bool open: Workspace.dialog !== ""
 	property bool entered: false
@@ -69,12 +70,12 @@ FocusScope {
 	Rectangle {
 		id: panel
 
-		readonly property real wantedY: Math.max(Theme.overlayEdgeMargin, (dialog.height - height) / 3)
+		readonly property real wantedY: Math.max(dialog.edgeMargin, (dialog.height - height) / 3)
 		readonly property bool shown: dialog.entered && dialog.open
 		property bool heightReady: false
 		property real dropOffset: shown ? 0 : Motion.dialogDrop
 
-		width: Math.min(dialog.dialogWidth, dialog.width - 2 * Theme.overlayEdgeMargin)
+		width: Math.min(dialog.dialogWidth, Math.max(0, dialog.width - 2 * dialog.edgeMargin))
 		height: Math.min(dialog.maxPanelHeight, Theme.dialogHeaderHeight + scroller.contentHeight + (dialog.hasButtons ? Theme.dialogFooterHeight : 0))
 		x: Math.round((dialog.width - width) / 2)
 		y: Math.round(wantedY - dropOffset)

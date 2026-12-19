@@ -2778,6 +2778,71 @@ $ARGUMENTS</translation>
     </message>
 </context>
 <context>
+    <name>FloatingSessionBrowser</name>
+    <message>
+        <location filename="../src/app/FloatingSessionBrowser.qml" line="55"/>
+        <source>Loading…</source>
+        <translation>加载中…</translation>
+    </message>
+    <message>
+        <location filename="../src/app/FloatingSessionBrowser.qml" line="56"/>
+        <source>No matching sessions</source>
+        <translation>没有匹配的会话</translation>
+    </message>
+    <message>
+        <location filename="../src/app/FloatingSessionBrowser.qml" line="56"/>
+        <source>No earlier sessions</source>
+        <translation>没有更早的会话</translation>
+    </message>
+    <message>
+        <location filename="../src/app/FloatingSessionBrowser.qml" line="218"/>
+        <source>Running</source>
+        <translation>运行中</translation>
+    </message>
+    <message>
+        <location filename="../src/app/FloatingSessionBrowser.qml" line="354"/>
+        <source>History</source>
+        <translation>历史</translation>
+    </message>
+    <message>
+        <location filename="../src/app/FloatingSessionBrowser.qml" line="417"/>
+        <location filename="../src/app/FloatingSessionBrowser.qml" line="434"/>
+        <source>Search history</source>
+        <translation>搜索历史</translation>
+    </message>
+    <message>
+        <location filename="../src/app/FloatingSessionBrowser.qml" line="447"/>
+        <source>Clear search</source>
+        <translation>清除搜索</translation>
+    </message>
+    <message>
+        <location filename="../src/app/FloatingSessionBrowser.qml" line="461"/>
+        <location filename="../src/app/FloatingSessionBrowser.qml" line="462"/>
+        <source>Filter history</source>
+        <translation>筛选历史</translation>
+    </message>
+    <message>
+        <location filename="../src/app/FloatingSessionBrowser.qml" line="519"/>
+        <source>All</source>
+        <translation>全部</translation>
+    </message>
+    <message>
+        <location filename="../src/app/FloatingSessionBrowser.qml" line="528"/>
+        <source>User-created</source>
+        <translation>用户创建</translation>
+    </message>
+    <message>
+        <location filename="../src/app/FloatingSessionBrowser.qml" line="538"/>
+        <source>By %1</source>
+        <translation>来自 %1</translation>
+    </message>
+    <message>
+        <location filename="../src/app/FloatingSessionBrowser.qml" line="549"/>
+        <source>Only current directory</source>
+        <translation>仅当前目录</translation>
+    </message>
+</context>
+<context>
     <name>FormRow</name>
     <message>
         <location filename="../src/app/FormRow.qml" line="16"/>

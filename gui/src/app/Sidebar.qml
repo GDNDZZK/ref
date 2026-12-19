@@ -945,7 +945,18 @@ Rectangle {
 						font.pixelSize: Theme.captionFontSize
 						clip: true
 						Accessible.name: qsTr("Search history")
-						onTextChanged: Workspace.setHistorySearch(text)
+						onTextChanged: {
+							if (text.trim() !== Workspace.historySearch)
+								Workspace.setHistorySearch(text)
+						}
+
+						Connections {
+							target: Workspace
+							function onHistorySearchChanged() {
+								if (searchInput.text.trim() !== Workspace.historySearch)
+									searchInput.text = Workspace.historySearch
+							}
+						}
 
 						PlaceholderText {
 							anchors.fill: parent
@@ -1089,8 +1100,14 @@ Rectangle {
 					boundsBehavior: Flickable.StopAtBounds
 					delegate: HistoryRow {}
 					readonly property bool atTop: count === 0 || contentY <= originY + Theme.sidebarHistoryRowHeight
-					onAtTopChanged: Workspace.setHistoryAtTop(atTop)
-					Component.onCompleted: Workspace.setHistoryAtTop(atTop)
+					onAtTopChanged: {
+						if (!Workspace.floatingMode)
+							Workspace.setHistoryAtTop(atTop)
+					}
+					Component.onCompleted: {
+						if (!Workspace.floatingMode)
+							Workspace.setHistoryAtTop(atTop)
+					}
 
 					ScrollBar.vertical: ThemedScrollBar {
 						objectName: "historyScrollBar"
@@ -1110,6 +1127,10 @@ Rectangle {
 						function onHistorySearchChanged() {
 							historyScroller.stop()
 							history.positionViewAtBeginning()
+						}
+						function onFloatingModeChanged() {
+							if (!Workspace.floatingMode)
+								Workspace.setHistoryAtTop(history.atTop)
 						}
 					}
 
