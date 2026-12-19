@@ -9758,6 +9758,7 @@ void TestMainWindow::floatingPanelSessionsAndDialogsWorkWithoutWarnings()
 	QVERIFY(currentDirItem != nullptr);
 	clickCenter(currentDirItem);
 	QTRY_VERIFY(!filterMenu->property("opened").toBool());
+	QTRY_VERIFY(!filterMenu->property("visible").toBool());
 	QTRY_VERIFY(f.workspace->historyCurrentDir());
 	QTRY_COMPARE(f.workspace->history()->rowCount(), 1);
 	f.workspace->setHistoryFilter(u"all"_s, false);
@@ -9818,6 +9819,7 @@ void TestMainWindow::floatingPanelSessionsAndDialogsWorkWithoutWarnings()
 	QTest::keyClick(ballWin, Qt::Key_Escape);
 	QTRY_VERIFY(f.workspace->dialog().isEmpty());
 	QTRY_VERIFY(!floatingDialogHost->property("open").toBool());
+	QTRY_VERIFY(!floatingDialogHost->isVisible());
 
 	// 3) Clicking a history row resumes it into the mini panel foreground.
 	QQuickItem* histRow = nullptr;
@@ -9889,6 +9891,7 @@ void TestMainWindow::floatingPanelSessionsAndDialogsWorkWithoutWarnings()
 	QTRY_COMPARE(agentsList->property("currentIndex").toInt(), 1);
 	QTest::keyClick(ballWin, Qt::Key_Return);
 	QTRY_VERIFY(f.workspace->dialog().isEmpty());
+	QTRY_VERIFY(!floatingDialogHost->isVisible());
 	QTRY_COMPARE(f.workspace->current()->composer()->agentName(), u"plan"_s);
 	QTRY_VERIFY(composerInput->hasActiveFocus());
 
@@ -9914,6 +9917,7 @@ void TestMainWindow::floatingPanelSessionsAndDialogsWorkWithoutWarnings()
 	QTRY_COMPARE(modelsList->property("currentIndex").toInt(), 1);
 	QTest::keyClick(ballWin, Qt::Key_Return);
 	QTRY_VERIFY(f.workspace->dialog().isEmpty());
+	QTRY_VERIFY(!floatingDialogHost->isVisible());
 	QTRY_COMPARE(f.workspace->current()->composer()->modelName(), u"Model Two"_s);
 	QTRY_VERIFY(composerInput->hasActiveFocus());
 
@@ -9940,6 +9944,7 @@ void TestMainWindow::floatingPanelSessionsAndDialogsWorkWithoutWarnings()
 	QTRY_COMPARE(variantsList->property("currentIndex").toInt(), 2);
 	QTest::keyClick(ballWin, Qt::Key_Return);
 	QTRY_VERIFY(f.workspace->dialog().isEmpty());
+	QTRY_VERIFY(!floatingDialogHost->isVisible());
 	QTRY_COMPARE(f.workspace->current()->composer()->variant(), u"high"_s);
 	QTRY_VERIFY(composerInput->hasActiveFocus());
 
