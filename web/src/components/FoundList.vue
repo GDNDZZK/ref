@@ -7,16 +7,29 @@ defineProps<{ paths: FoundPath[] }>()
 </script>
 
 <template>
-  <div class="paths">
-    <div v-for="path in paths" :key="path.directory + path.name" class="path">
-      <Icon :icon="path.isDir ? 'folder-16' : 'file-16'" class="icon" />
-      <span class="directory">{{ path.directory }}</span>
-      <span class="name">{{ path.name }}</span>
+  <div class="scroll">
+    <div class="paths">
+      <div v-for="path in paths" :key="path.directory + path.name" class="path">
+        <Icon :icon="path.isDir ? 'folder-16' : 'file-16'" class="icon" />
+        <span class="directory">{{ path.directory }}</span>
+        <span class="name">{{ path.name }}</span>
+      </div>
     </div>
   </div>
 </template>
 
 <style scoped>
+.scroll {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.paths {
+  min-width: max-content;
+}
+
 .path {
   display: flex;
   align-items: center;
@@ -27,6 +40,7 @@ defineProps<{ paths: FoundPath[] }>()
 }
 
 .icon {
+  flex: none;
   margin-right: 8px;
   color: var(--text-muted);
 }

@@ -83,6 +83,10 @@ const plainText = computed(() =>
 </template>
 
 <style scoped>
+.file {
+  min-width: 0;
+}
+
 .file + .file {
   margin-top: 10px;
 }
@@ -90,6 +94,7 @@ const plainText = computed(() =>
 .path {
   margin-bottom: 2px;
   font: var(--small-font-size) / 18px var(--font-mono);
+  overflow-wrap: anywhere;
 }
 
 .strong {
@@ -103,7 +108,10 @@ const plainText = computed(() =>
 }
 
 .scroll {
+  min-width: 0;
+  max-width: 100%;
   overflow-x: auto;
+  overflow-y: hidden;
 }
 
 .rows {

@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
@@ -737,6 +739,7 @@ describe('ToolBody syntax highlighting', () => {
     await flushPromises()
     await vi.waitFor(() => expect(wrapper.find('.row.added .token').exists()).toBe(true))
     expect(wrapper.find('.row.added span.token[style]').exists()).toBe(true)
+    expect(wrapper.get('.path .file').attributes('title')).toBe('src/a.rs')
     expect(wrapper.find('pre.text').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('Edited src/a.rs')
     expect(wrapper.text()).not.toContain('"tag"')
@@ -862,5 +865,47 @@ describe('ToolBody syntax highlighting', () => {
     expect(rawMount.wrapper.find('pre.text .token').exists()).toBe(false)
     expect(rawMount.wrapper.get('pre.text').element.textContent).toBe(rawInput)
     rawMount.wrapper.unmount()
+  })
+})
+
+describe('ToolBody horizontal scroll previews', () => {
+  it('wraps FoundList paths inside a .scroll container', () => {
+    const { wrapper } = mountToolBody(
+      makeToolBlock({
+        name: 'find',
+        state: 'done',
+        input: { pattern: '*.ts', path: 'web/src' },
+        output: 'web/src/components/very/deep/nested/directory/FoundList.vue',
+        meta: { count: 1 },
+      }),
+    )
+
+    const scroll = wrapper.get('.scroll')
+    const paths = wrapper.get('.scroll > .paths')
+    expect(paths.element.parentElement).toBe(scroll.element)
+    expect(paths.findAll('.path')).toHaveLength(1)
+    expect(paths.text()).toContain('FoundList.vue')
+    wrapper.unmount()
+  })
+
+  it('keeps horizontal scroll styles on DiffView, SourceLines, FoundList, and their wrappers', () => {
+    const diffSource = readFileSync(resolve(process.cwd(), 'src/components/DiffView.vue'), 'utf8')
+    const linesSource = readFileSync(resolve(process.cwd(), 'src/components/SourceLines.vue'), 'utf8')
+    const foundSource = readFileSync(resolve(process.cwd(), 'src/components/FoundList.vue'), 'utf8')
+    const copyAreaSource = readFileSync(resolve(process.cwd(), 'src/components/CopyArea.vue'), 'utf8')
+    const sectionSource = readFileSync(resolve(process.cwd(), 'src/components/ToolSection.vue'), 'utf8')
+    const bodySource = readFileSync(resolve(process.cwd(), 'src/components/ToolBody.vue'), 'utf8')
+
+    for (const source of [diffSource, linesSource, foundSource]) {
+      expect(source).toMatch(/\.scroll\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/s)
+      expect(source).toMatch(/\.scroll\s*\{[^}]*overflow-x:\s*auto;[^}]*overflow-y:\s*hidden;/s)
+    }
+    expect(diffSource).toMatch(/\.diff-view\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/s)
+    expect(linesSource).toMatch(/\.file\s*\{[^}]*min-width:\s*0;/s)
+    expect(foundSource).toMatch(/\.paths\s*\{[^}]*min-width:\s*max-content;/s)
+    expect(copyAreaSource).toMatch(/\.area\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/s)
+    expect(sectionSource).toMatch(/\.section\s*\{[^}]*min-width:\s*0;/s)
+    expect(bodySource).toMatch(/\.body\s*\{[^}]*min-width:\s*0;/s)
+    expect(bodySource).toMatch(/\.file\s*\{[^}]*min-width:\s*0;[^}]*text-overflow:\s*ellipsis;/s)
   })
 })

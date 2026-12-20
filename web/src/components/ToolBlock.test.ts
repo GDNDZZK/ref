@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import { ref, shallowReactive } from 'vue'
@@ -114,6 +116,7 @@ describe('ToolBlock', () => {
     }
     const wrapper = mountToolBlock(editBlock, false)
     expect(wrapper.get('.diff-preview .diff-file').text()).toBe('/work/src/file.ts')
+    expect(wrapper.get('.diff-preview .diff-file').attributes('title')).toBe('/work/src/file.ts')
     expect(wrapper.get('.diff-preview .diff-added').text()).toBe('+3')
     expect(wrapper.get('.diff-preview .diff-removed').text()).toBe('-1')
     expect(wrapper.findAll('.diff-preview .row')).toHaveLength(8)
@@ -227,5 +230,16 @@ describe('ToolBlock', () => {
     expect(wrapper.find('.delay-bar').exists()).toBe(false)
     expect(wrapper.get('.status.delayed').text()).toContain('Runs in')
     wrapper.unmount()
+  })
+
+  it('constrains folding grid columns and diff preview header so wide previews scroll horizontally', () => {
+    const source = readFileSync(resolve(process.cwd(), 'src/components/ToolBlock.vue'), 'utf8')
+    expect(source).toMatch(/\.body\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/s)
+    expect(source).toMatch(/\.diff-slot\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/s)
+    expect(source).toMatch(/\.delay-bar\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/s)
+    expect(source).toMatch(/\.fold\s*\{[^}]*min-width:\s*0;/s)
+    expect(source).toMatch(/\.diff-file\s*\{[^}]*min-width:\s*0;[^}]*text-overflow:\s*ellipsis;/s)
+    expect(source).toMatch(/\.diff-added\s*\{[^}]*flex:\s*none;/s)
+    expect(source).toMatch(/\.diff-removed\s*\{[^}]*flex:\s*none;/s)
   })
 })

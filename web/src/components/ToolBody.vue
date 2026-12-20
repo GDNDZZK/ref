@@ -187,7 +187,7 @@ function open(target: string): void {
     <template v-if="layout === 'diff'">
       <ToolSection>
         <div class="path">
-          <span class="file">{{ metaString(meta, 'path') }}</span>
+          <span class="file" :title="metaString(meta, 'path')">{{ metaString(meta, 'path') }}</span>
           <span class="added">+{{ countOf('added') }}</span>
           <span class="removed">-{{ countOf('removed') }}</span>
         </div>
@@ -351,6 +351,7 @@ function open(target: string): void {
 
 <style scoped>
 .body {
+  min-width: 0;
   padding: 10px 14px;
   border-top: 1px solid var(--border);
 }
@@ -359,8 +360,16 @@ function open(target: string): void {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   margin-bottom: 6px;
   font: var(--small-font-size) / 18px var(--font-mono);
+}
+
+.file {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .url {
@@ -376,10 +385,12 @@ function open(target: string): void {
 }
 
 .added {
+  flex: none;
   color: var(--diff-added);
 }
 
 .removed {
+  flex: none;
   color: var(--diff-removed);
 }
 

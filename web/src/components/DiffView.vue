@@ -48,7 +48,7 @@ watch(
 </script>
 
 <template>
-  <div v-if="maxRows !== undefined">
+  <div v-if="maxRows !== undefined" class="diff-view">
     <div class="scroll">
       <div class="rows">
         <div v-for="(row, index) in shown" :key="index" class="row" :class="row.kind">
@@ -87,8 +87,16 @@ watch(
 </template>
 
 <style scoped>
+.diff-view {
+  min-width: 0;
+  max-width: 100%;
+}
+
 .scroll {
+  min-width: 0;
+  max-width: 100%;
   overflow-x: auto;
+  overflow-y: hidden;
 }
 
 .rows {

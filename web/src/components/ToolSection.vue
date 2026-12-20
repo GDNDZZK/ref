@@ -14,6 +14,10 @@ defineProps<{ label?: string }>()
 </template>
 
 <style scoped>
+.section {
+  min-width: 0;
+}
+
 .section + .section {
   margin-top: 12px;
 }

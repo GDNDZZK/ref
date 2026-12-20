@@ -233,7 +233,7 @@ function runNow(): void {
         <div class="fold">
           <div class="diff-preview">
             <div class="diff-path">
-              <span class="diff-file">{{ diffPath }}</span>
+              <span class="diff-file" :title="diffPath">{{ diffPath }}</span>
               <span class="diff-added">+{{ diffAdded }}</span>
               <span class="diff-removed">-{{ diffRemoved }}</span>
             </div>
@@ -450,6 +450,7 @@ function runNow(): void {
 .body {
   display: grid;
   grid-template-rows: 0fr;
+  grid-template-columns: minmax(0, 1fr);
   transition: grid-template-rows var(--motion-standard) var(--motion-ease);
 }
 
@@ -458,6 +459,7 @@ function runNow(): void {
 }
 
 .fold {
+  min-width: 0;
   min-height: 0;
   overflow: hidden;
 }
@@ -465,6 +467,7 @@ function runNow(): void {
 .diff-slot {
   display: grid;
   grid-template-rows: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   transition:
     grid-template-rows var(--motion-standard) var(--motion-ease),
     opacity var(--motion-standard) var(--motion-ease);
@@ -477,6 +480,7 @@ function runNow(): void {
 }
 
 .diff-preview {
+  min-width: 0;
   padding: 10px 14px;
   border-top: 1px solid var(--border);
 }
@@ -485,15 +489,25 @@ function runNow(): void {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   margin-bottom: 6px;
   font: var(--small-font-size) / 18px var(--font-mono);
 }
 
+.diff-file {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .diff-added {
+  flex: none;
   color: var(--diff-added);
 }
 
 .diff-removed {
+  flex: none;
   color: var(--diff-removed);
 }
 
@@ -514,6 +528,7 @@ function runNow(): void {
 .delay-bar {
   display: grid;
   grid-template-rows: 0fr;
+  grid-template-columns: minmax(0, 1fr);
   transition: grid-template-rows var(--motion-standard) var(--motion-ease);
 }
 
@@ -524,6 +539,7 @@ function runNow(): void {
 .section {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   gap: 8px;
   padding: 10px 14px;
   border-top: 1px solid var(--border);

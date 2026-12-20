@@ -109,6 +109,7 @@ const choices = computed(() => {
 .permission {
   display: grid;
   grid-template-rows: 0fr;
+  grid-template-columns: minmax(0, 1fr);
   transition: grid-template-rows var(--motion-standard) var(--motion-ease);
 }
 
@@ -117,6 +118,7 @@ const choices = computed(() => {
 }
 
 .fold {
+  min-width: 0;
   min-height: 0;
   overflow: hidden;
 }
@@ -124,6 +126,7 @@ const choices = computed(() => {
 .section {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   gap: 8px;
   padding: 10px 14px;
   border-top: 1px solid var(--border);

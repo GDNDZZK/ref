@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import { describe, expect, it } from 'vitest'
@@ -75,5 +77,12 @@ describe('ToolPermission', () => {
     expect(wrapper.get('.readonly-status').text()).toBe('Waiting for the owner to approve')
     expect(wrapper.get('.more').text()).toContain('1')
     wrapper.unmount()
+  })
+
+  it('constrains folding grid column and inner wrappers so diff previews can scroll horizontally', () => {
+    const source = readFileSync(resolve(process.cwd(), 'src/components/ToolPermission.vue'), 'utf8')
+    expect(source).toMatch(/\.permission\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/s)
+    expect(source).toMatch(/\.fold\s*\{[^}]*min-width:\s*0;/s)
+    expect(source).toMatch(/\.section\s*\{[^}]*min-width:\s*0;/s)
   })
 })

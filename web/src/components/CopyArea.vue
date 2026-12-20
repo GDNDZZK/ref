@@ -24,6 +24,8 @@ const { copied, copy } = useCopyFeedback(() => navigator.clipboard.writeText(pro
 <style scoped>
 .area {
   position: relative;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .copy {
