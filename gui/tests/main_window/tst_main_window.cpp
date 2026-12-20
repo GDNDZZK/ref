@@ -9633,17 +9633,21 @@ void TestMainWindow::splitQuestionCardKeyboardSubmissionAndFocusWork()
 	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, customPt, 20);
 	QTRY_COMPARE(f.workspace->focusedTileId(), u"ses_b"_s);
 	QTRY_VERIFY(sessionB->question()->isEditing());
-	QQuickItem* customInput = nullptr;
+	QPointer<QQuickItem> customInput;
 	QTRY_VERIFY([&] {
-		customInput = findByTypePrefix(customRow, "QQuickTextInput");
+		// Re-query the custom row because startCustom() emits changed() and Repeater recreates delegates.
+		QQuickItem* activeCustomRow = findCustomRow();
+		customInput = activeCustomRow ? findByTypePrefix(activeCustomRow, "QQuickTextInput") : nullptr;
 		return customInput != nullptr && customInput->isVisible() && customInput->hasActiveFocus();
 	}());
 	QCoreApplication::processEvents();
 	QTest::qWait(50);
 	QVERIFY(sessionB->question()->isEditing());
+	QVERIFY(customInput != nullptr);
 	QVERIFY(customInput->hasActiveFocus());
 
 	typeAsciiText(window, u"custom"_s);
+	QVERIFY(customInput != nullptr);
 	QCOMPARE(customInput->property("text").toString(), u"custom"_s);
 	QTest::keyClick(window, Qt::Key_Return);
 	QTRY_VERIFY(!sessionB->question()->isEditing());
