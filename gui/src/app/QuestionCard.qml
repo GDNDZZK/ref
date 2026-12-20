@@ -13,6 +13,7 @@ Rectangle {
 	// The most the card may take; the choices scroll beyond it.
 	property real maxHeight: 400
 	property bool readOnly: false
+	signal interacted()
 
 	readonly property int padding: 14
 	readonly property int spacing: 8
@@ -249,6 +250,38 @@ Rectangle {
 				text: qsTr("Submit")
 				enabled: !card.prompt.busy
 				onClicked: card.prompt.submit()
+			}
+		}
+	}
+
+	// Passive overlay: observes clicks on any child (rows, tabs, buttons, TextInput)
+	// without accepting the point, so internal handlers and text editing work normally.
+	Item {
+		anchors.fill: parent
+
+		PointHandler {
+			enabled: !card.readOnly && card.prompt.active
+			acceptedButtons: Qt.LeftButton
+			target: null
+
+			property bool tracking: false
+			property point pressScenePos: Qt.point(0, 0)
+
+			onCanceled: tracking = false
+			onEnabledChanged: if (!enabled) tracking = false
+			onActiveChanged: {
+				if (active) {
+					tracking = true
+					pressScenePos = point.scenePressPosition
+					return
+				}
+				if (!tracking)
+					return
+				tracking = false
+				const releaseScenePos = point.scenePosition
+				if (Math.hypot(releaseScenePos.x - pressScenePos.x, releaseScenePos.y - pressScenePos.y) > Application.styleHints.startDragDistance)
+					return
+				card.interacted()
 			}
 		}
 	}

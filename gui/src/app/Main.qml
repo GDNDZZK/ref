@@ -299,6 +299,7 @@ Window {
 							session: window.shown
 							layoutWidth: sidebarWidthAnim.running ? Math.max(0, page.width - sidebar.contentWidth) : width
 							readOnly: Workspace.readOnly
+							keysEnabled: !Workspace.readOnly && !Workspace.splitView
 						}
 					}
 

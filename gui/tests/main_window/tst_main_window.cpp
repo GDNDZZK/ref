@@ -134,6 +134,20 @@ public:
 	}
 	QList<QJsonObject> updateRequests() const { return m_updateRequests; }
 	void clearUpdateRequests() { m_updateRequests.clear(); }
+	void pushQuestion(const QString& sessionId, const QJsonObject& request)
+	{
+		m_fake.send({{u"kind"_s, u"event"_s},
+		             {u"session_id"_s, sessionId},
+		             {u"event"_s, QJsonObject{{u"type"_s, u"question"_s}, {u"request"_s, request}}}});
+	}
+	void pushQuestionResolved(const QString& sessionId, const QString& callId)
+	{
+		m_fake.send({{u"kind"_s, u"event"_s},
+		             {u"session_id"_s, sessionId},
+		             {u"event"_s, QJsonObject{{u"type"_s, u"question_resolved"_s}, {u"call_id"_s, callId}}}});
+	}
+	QList<QJsonObject> questionReplies() const { return m_questionReplies; }
+	void clearQuestionReplies() { m_questionReplies.clear(); }
 private:
 	QJsonArray list() const
 	{
@@ -809,6 +823,11 @@ private:
 			m_updateStatus = st;
 			m_fake.respond(request, {{u"status"_s, st}});
 		}
+		else if(op == u"question_reply"_s)
+		{
+			m_questionReplies.append(request);
+			m_fake.respond(request, {});
+		}
 		else
 		{
 			m_fake.respond(request, {});
@@ -873,6 +892,7 @@ private:
 	QMap<int, QJsonObject> m_releasesPages;
 	QMap<std::pair<bool, int>, QJsonObject> m_filteredReleasesPages;
 	QList<QJsonObject> m_updateRequests;
+	QList<QJsonObject> m_questionReplies;
 	QJsonArray m_releasesCatalog;
 	bool m_hasReleasesCatalog = false;
 	QMap<bool, QJsonArray> m_filteredReleasesCatalog;
@@ -1089,6 +1109,7 @@ private slots:
 	void loadOlderKeepsTopMessageAnchoredAndDelegatesNonOverlapping();
 	void floatingWindowCloseBypassesBusyGuardWhenUpdateApplying();
 	void splitUnfocusedPaneAllowsInteractiveControlsWithoutFocusing();
+	void splitQuestionCardKeyboardSubmissionAndFocusWork();
 	void floatingInactiveOrDismissedAllowsPaneInteractionWithoutSummoningComposer();
 	void floatingPanelSessionsAndDialogsWorkWithoutWarnings();
 	void observerModeHidesWriteControlsAndRendersWithoutWarnings();
@@ -9430,6 +9451,259 @@ void TestMainWindow::splitUnfocusedPaneAllowsInteractiveControlsWithoutFocusing(
 		return;
 	}
 	QVERIFY2(warningSpy.isEmpty(), "Split unfocused pane interaction test emitted QML warnings");
+}
+
+void TestMainWindow::splitQuestionCardKeyboardSubmissionAndFocusWork()
+{
+	MainFixture f;
+	f.stub.add(u"ses_c"_s, 3);
+	f.stub.setMessages(u"ses_c"_s, manyMessagesJson());
+	f.stub.broadcastSessions();
+	QTRY_COMPARE(f.workspace->sessions()->count(), 3);
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window != nullptr);
+	const auto flushBeforeEngineTeardown = qScopeGuard([&] {
+		created.reset();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		engine.clearSingletons();
+		engine.clearComponentCache();
+		engine.collectGarbage();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+	});
+	window->resize(1200, 820);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	f.workspace->toggleSplit();
+	QTRY_VERIFY(f.workspace->isSplitView());
+	QQuickItem* tileGrid = findByTypePrefix(window->contentItem(), "TileGrid");
+	QVERIFY(tileGrid != nullptr);
+	QTRY_COMPARE(tileGrid->property("columns").toInt(), 2);
+	QQuickItem* tileB = nullptr;
+	QQuickItem* tileC = nullptr;
+	QTRY_VERIFY([&] {
+		QList<QQuickItem*> tiles;
+		collectTiles(tileGrid, tiles);
+		tileB = nullptr;
+		tileC = nullptr;
+		for(QQuickItem* candidate : tiles)
+		{
+			const QString id = candidate->property("sessionId").toString();
+			if(id == u"ses_b"_s && candidate->property("arrived").toBool())
+			{
+				tileB = candidate;
+			}
+			else if(id == u"ses_c"_s && candidate->property("arrived").toBool())
+			{
+				tileC = candidate;
+			}
+		}
+		return tileB != nullptr && tileC != nullptr && tileB->width() > 100.0 && tileC->width() > 100.0;
+	}());
+
+	QQuickItem* paneB = findByTypePrefix(tileB, "SessionPane");
+	QQuickItem* paneC = findByTypePrefix(tileC, "SessionPane");
+	QQuickItem* questionCardB = paneB ? findByTypePrefix(paneB, "QuestionCard") : nullptr;
+	QQuickItem* choicesB = questionCardB ? findByTypePrefix(questionCardB, "QQuickFlickable") : nullptr;
+	QQuickItem* permissionKeysB = paneB ? findItem(paneB, [](QQuickItem* item) { return item->objectName() == u"permissionKeys"_s; }) : nullptr;
+	QQuickItem* composerLoaderB = paneB ? findItem(paneB, [](QQuickItem* item) { return item->objectName() == u"composerLoader"_s; }) : nullptr;
+	QQuickItem* singlePane = findItem(window->contentItem(), [&](QQuickItem* item) {
+		return QByteArray(item->metaObject()->className()).startsWith("SessionPane") && item != paneB && item != paneC;
+	});
+	ChatSession* sessionA = f.workspace->session(u"ses_a"_s);
+	ChatSession* sessionB = f.workspace->session(u"ses_b"_s);
+	QVERIFY(paneB != nullptr && paneC != nullptr && questionCardB != nullptr && choicesB != nullptr && permissionKeysB != nullptr && composerLoaderB != nullptr);
+	QVERIFY(singlePane != nullptr && sessionA != nullptr && sessionB != nullptr);
+	QVERIFY(!singlePane->property("keysEnabled").toBool());
+
+	const auto makeOption = [](const QString& label, const QString& desc, bool isDefault) {
+		return QJsonObject{{u"label"_s, label}, {u"description"_s, desc}, {u"default"_s, isDefault}};
+	};
+	const auto makeQuestion = [](const QString& header, const QString& prompt, const QJsonArray& options, bool multiple, bool custom) {
+		return QJsonObject{{u"header"_s, header}, {u"question"_s, prompt}, {u"options"_s, options}, {u"multiple"_s, multiple}, {u"custom"_s, custom}};
+	};
+	const auto makeRequest = [](const QString& sessionId, const QString& callId, const QJsonArray& questions) {
+		return QJsonObject{{u"session_id"_s, sessionId},
+		                   {u"message_id"_s, u"msg_q"_s},
+		                   {u"call_id"_s, callId},
+		                   {u"questions"_s, questions},
+		                   {u"time"_s, 1}};
+	};
+	const auto findRowByLabel = [&](const QString& label) -> QQuickItem* {
+		return findItem(questionCardB, [&label](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("QuestionRow")
+			       && item->isVisible() && item->width() > 0.0 && item->height() > 0.0
+			       && item->property("label").toString() == label;
+		});
+	};
+	const auto findCustomRow = [&]() -> QQuickItem* {
+		return findItem(questionCardB, [](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("QuestionRow")
+			       && item->isVisible() && item->width() > 0.0 && item->height() > 0.0
+			       && item->property("custom").toBool();
+		});
+	};
+
+	// 1) Unfocused split tile with a multi-question card: clicking Q1 focuses the tile without
+	// restarting the guard, keeps focus on permissionKeys, and Enter submits the form.
+	f.workspace->focusTile({});
+	QTRY_VERIFY(f.workspace->focusedTileId().isEmpty());
+	QTRY_VERIFY(composerLoaderB->height() < 1.0);
+	const QJsonArray multiQuestions{
+		makeQuestion(u"Target"_s, u"Pick target?"_s, QJsonArray{makeOption(u"Alpha"_s, u"First"_s, true), makeOption(u"Beta"_s, u"Second"_s, false)}, false, false),
+		makeQuestion(u"Mode"_s, u"Pick mode?"_s, QJsonArray{makeOption(u"Fast"_s, u"Quick"_s, true), makeOption(u"Safe"_s, u"Careful"_s, false)}, false, false),
+	};
+	f.stub.pushQuestion(u"ses_b"_s, makeRequest(u"ses_b"_s, u"call_split_multi"_s, multiQuestions));
+	QTRY_VERIFY(sessionB->question()->isActive());
+	QTRY_VERIFY(sessionB->answerKeysActive());
+	QQuickItem* betaRow = nullptr;
+	QPoint betaPt;
+	QTRY_VERIFY([&] {
+		betaRow = findRowByLabel(u"Beta"_s);
+		if(betaRow == nullptr)
+		{
+			return false;
+		}
+		betaPt = betaRow->mapToScene(QPointF(betaRow->width() / 2.0, betaRow->height() / 2.0)).toPoint();
+		return choicesB->contains(choicesB->mapFromScene(QPointF(betaPt)));
+	}());
+	QTest::mouseMove(window, betaPt);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, betaPt, 20);
+	QTRY_COMPARE(f.workspace->focusedTileId(), u"ses_b"_s);
+	QTRY_COMPARE(sessionB->question()->page(), 1);
+	QVERIFY(sessionB->answerKeysActive());
+	QTRY_VERIFY(permissionKeysB->hasActiveFocus());
+	QCoreApplication::processEvents();
+	QVERIFY(permissionKeysB->hasActiveFocus());
+
+	QTest::keyClick(window, Qt::Key_Return);
+	QTRY_VERIFY(sessionB->question()->isConfirming());
+	QVERIFY(permissionKeysB->hasActiveFocus());
+	QTest::keyClick(window, Qt::Key_Return);
+	QTRY_COMPARE(f.stub.questionReplies().size(), 1);
+	const QJsonObject multiReply = f.stub.questionReplies().first();
+	QCOMPARE(multiReply.value(u"session_id"_s).toString(), u"ses_b"_s);
+	QCOMPARE(multiReply.value(u"call_id"_s).toString(), u"call_split_multi"_s);
+	QCOMPARE(multiReply.value(u"answers"_s).toArray(),
+	         (QJsonArray{QJsonValue(QJsonArray{u"Beta"_s}), QJsonValue(QJsonArray{u"Fast"_s})}));
+	f.stub.pushQuestionResolved(u"ses_b"_s, u"call_split_multi"_s);
+	QTRY_VERIFY(!sessionB->question()->isActive());
+
+	// 2) Unfocused split tile with a custom row: clicking the custom row focuses the tile, keeps
+	// focus on QuestionRow's TextInput across Qt.callLater, then hands focus back to permissionKeys.
+	f.stub.clearQuestionReplies();
+	f.workspace->focusTile({});
+	QTRY_VERIFY(f.workspace->focusedTileId().isEmpty());
+	QTRY_VERIFY(composerLoaderB->height() < 1.0);
+	const QJsonArray customQuestions{
+		makeQuestion(u"Note"_s, u"Pick or type?"_s, QJsonArray{makeOption(u"Default"_s, QString(), true)}, false, true),
+		makeQuestion(u"Next"_s, u"Proceed?"_s, QJsonArray{makeOption(u"Go"_s, QString(), true)}, false, false),
+	};
+	f.stub.pushQuestion(u"ses_b"_s, makeRequest(u"ses_b"_s, u"call_split_custom"_s, customQuestions));
+	QTRY_VERIFY(sessionB->question()->isActive());
+	QTRY_VERIFY(sessionB->answerKeysActive());
+	QQuickItem* customRow = nullptr;
+	QPoint customPt;
+	QTRY_VERIFY([&] {
+		customRow = findCustomRow();
+		if(customRow == nullptr)
+		{
+			return false;
+		}
+		customPt = customRow->mapToScene(QPointF(customRow->width() / 2.0, customRow->height() / 2.0)).toPoint();
+		return choicesB->contains(choicesB->mapFromScene(QPointF(customPt)));
+	}());
+	QTest::mouseMove(window, customPt);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, customPt, 20);
+	QTRY_COMPARE(f.workspace->focusedTileId(), u"ses_b"_s);
+	QTRY_VERIFY(sessionB->question()->isEditing());
+	QQuickItem* customInput = nullptr;
+	QTRY_VERIFY([&] {
+		customInput = findByTypePrefix(customRow, "QQuickTextInput");
+		return customInput != nullptr && customInput->isVisible() && customInput->hasActiveFocus();
+	}());
+	QCoreApplication::processEvents();
+	QTest::qWait(50);
+	QVERIFY(sessionB->question()->isEditing());
+	QVERIFY(customInput->hasActiveFocus());
+
+	typeAsciiText(window, u"custom"_s);
+	QCOMPARE(customInput->property("text").toString(), u"custom"_s);
+	QTest::keyClick(window, Qt::Key_Return);
+	QTRY_VERIFY(!sessionB->question()->isEditing());
+	QTRY_COMPARE(sessionB->question()->page(), 1);
+	QTRY_VERIFY(permissionKeysB->hasActiveFocus());
+
+	QTest::keyClick(window, Qt::Key_Return);
+	QTRY_VERIFY(sessionB->question()->isConfirming());
+	QVERIFY(permissionKeysB->hasActiveFocus());
+	QTest::keyClick(window, Qt::Key_Return);
+	QTRY_COMPARE(f.stub.questionReplies().size(), 1);
+	const QJsonObject customReply = f.stub.questionReplies().first();
+	QCOMPARE(customReply.value(u"session_id"_s).toString(), u"ses_b"_s);
+	QCOMPARE(customReply.value(u"call_id"_s).toString(), u"call_split_custom"_s);
+	QCOMPARE(customReply.value(u"answers"_s).toArray(),
+	         (QJsonArray{QJsonValue(QJsonArray{u"custom"_s}), QJsonValue(QJsonArray{u"Go"_s})}));
+	f.stub.pushQuestionResolved(u"ses_b"_s, u"call_split_custom"_s);
+	QTRY_VERIFY(!sessionB->question()->isActive());
+
+	// 3) Focused split tile with a simple question: hidden single-view pane does not steal focus,
+	// Alt+Arrow tile switching still works while permissionKeys holds focus, and Down + Enter submits.
+	f.stub.clearQuestionReplies();
+	QCOMPARE(f.workspace->focusedTileId(), u"ses_b"_s);
+	const QJsonArray simpleQuestions{
+		makeQuestion(u"Confirm"_s, u"Continue?"_s, QJsonArray{makeOption(u"Yes"_s, QString(), true), makeOption(u"No"_s, QString(), false)}, false, false),
+	};
+	f.stub.pushQuestion(u"ses_b"_s, makeRequest(u"ses_b"_s, u"call_split_simple"_s, simpleQuestions));
+	QTRY_VERIFY(sessionB->question()->isActive());
+	QTRY_VERIFY(sessionB->answerKeysActive());
+	QTRY_VERIFY(permissionKeysB->hasActiveFocus());
+
+	f.stub.pushQuestion(u"ses_a"_s, makeRequest(u"ses_a"_s, u"call_hidden_single"_s, simpleQuestions));
+	QTRY_VERIFY(sessionA->question()->isActive());
+	QTRY_VERIFY(sessionA->answerKeysActive());
+	QCoreApplication::processEvents();
+	QVERIFY(permissionKeysB->hasActiveFocus());
+	f.stub.pushQuestionResolved(u"ses_a"_s, u"call_hidden_single"_s);
+	QTRY_VERIFY(!sessionA->question()->isActive());
+
+	const Qt::Key toOther = tileB->x() < tileC->x() ? Qt::Key_Right : Qt::Key_Left;
+	const Qt::Key backToB = tileB->x() < tileC->x() ? Qt::Key_Left : Qt::Key_Right;
+	QTest::keyClick(window, toOther, Qt::AltModifier);
+	QTRY_COMPARE(f.workspace->focusedTileId(), u"ses_c"_s);
+	QCOMPARE(f.stub.questionReplies().size(), 0);
+	QTest::keyClick(window, backToB, Qt::AltModifier);
+	QTRY_COMPARE(f.workspace->focusedTileId(), u"ses_b"_s);
+	QTRY_VERIFY(sessionB->answerKeysActive());
+	QTRY_VERIFY(permissionKeysB->hasActiveFocus());
+
+	QTest::keyClick(window, Qt::Key_Down);
+	QTRY_COMPARE(sessionB->question()->highlightedRow(), 1);
+	QTest::keyClick(window, Qt::Key_Return);
+	QTRY_COMPARE(f.stub.questionReplies().size(), 1);
+	const QJsonObject simpleReply = f.stub.questionReplies().first();
+	QCOMPARE(simpleReply.value(u"session_id"_s).toString(), u"ses_b"_s);
+	QCOMPARE(simpleReply.value(u"call_id"_s).toString(), u"call_split_simple"_s);
+	QCOMPARE(simpleReply.value(u"answers"_s).toArray(), (QJsonArray{QJsonValue(QJsonArray{u"No"_s})}));
+	f.stub.pushQuestionResolved(u"ses_b"_s, u"call_split_simple"_s);
+	QTRY_VERIFY(!sessionB->question()->isActive());
+	QVERIFY2(warningSpy.isEmpty(), "Split question card keyboard interaction test emitted QML warnings");
 }
 
 void TestMainWindow::floatingInactiveOrDismissedAllowsPaneInteractionWithoutSummoningComposer()

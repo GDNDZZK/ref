@@ -391,6 +391,7 @@ Item {
 			}
 			keysEnabled: !Workspace.readOnly && (tile.focused || tile.expanded)
 			composerShown: !Workspace.readOnly && (tile.focused || tile.expanded)
+			onQuestionInteracted: Workspace.focusTile(tile.sessionId)
 		}
 		// A click anywhere in an unfocused pane focuses the tile, and its input box. Use
 		// PointHandler (passive grab, leaves point.accepted = false) instead of TapHandler:

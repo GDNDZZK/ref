@@ -26,8 +26,18 @@ Item {
 	readonly property bool pickerOpen: composerLoader.item ? Boolean(composerLoader.item.pickerOpen) : false
 	readonly property bool lightboxOpen: lightboxLoader.active
 
+	signal questionInteracted()
+
 	function focusInput() {
-		if (!readOnly && composerLoader.item)
+		if (readOnly)
+			return
+		if (session && session.question.editing)
+			return
+		if (keysEnabled && session && session.answerKeysActive) {
+			permissionKeys.forceActiveFocus()
+			return
+		}
+		if (composerShown && composerLoader.item)
 			(composerLoader.item as Composer).focusInput()
 	}
 	function itemIsInComposer(item) {
@@ -139,12 +149,16 @@ Item {
 
 	// The keyboard goes to the answer keys while they may answer, and back to the input box after.
 	function updateKeyFocus() {
-		if (session.question.editing) // the card's text field has it
+		if (!session || session.question.editing) // the card's text field has it
 			return
 		if (keysEnabled && session.answerKeysActive)
 			permissionKeys.forceActiveFocus()
-		else if (permissionKeys.activeFocus)
-			focusInput()
+		else if (permissionKeys.activeFocus) {
+			if (keysEnabled && composerShown)
+				focusInput()
+			else
+				permissionKeys.focus = false // release focus when keys are disabled or the input box is hidden so the host takes over
+		}
 	}
 
 	// The keys start with a new guard time when this pane gets them: the user may just have clicked here,
@@ -167,10 +181,14 @@ Item {
 	}
 
 	onKeysEnabledChanged: {
+		if (!keyGuardState.skipNextArmKeys)
+			armKeys()
+		updateKeyFocus()
+	}
+	onSessionChanged: {
 		armKeys()
 		updateKeyFocus()
 	}
-	onSessionChanged: armKeys()
 	Keys.onPressed: event => {
 		if (pane.readOnly || !pane.keysEnabled || !pane.session)
 			return
@@ -227,11 +245,17 @@ Item {
 		onPermissionAnswered: (callId, allow, always) => pane.session.permissionReply(callId, allow, always)
 	}
 
+	QtObject {
+		id: keyGuardState
+		property bool skipNextArmKeys: false
+	}
+
 	// Takes the keyboard from the input box only while a question card is active (answerKeysActive),
 	// and hands it back afterwards. Permission and delayed-tool shortcuts go through Composer.keyOffered
 	// and Keys.onPressed instead so ordinary typing in the input box is unaffected.
 	Item {
 		id: permissionKeys
+		objectName: "permissionKeys"
 
 		Keys.onPressed: event => {
 			pane.session.answerKey(event.key, event.text, event.modifiers, event.isAutoRepeat)
@@ -407,6 +431,17 @@ Item {
 		prompt: pane.session.question
 		readOnly: pane.readOnly
 		maxHeight: Math.max(0, Math.min(pane.height * pane.questionMaxHeightRatio, pane.height - statusLine.height - (pane.readOnly ? readOnlyQueueLoader.height : composerLoader.height) - pane.margin))
+		onInteracted: {
+			if (!pane.keysEnabled) {
+				keyGuardState.skipNextArmKeys = true
+				try {
+					pane.questionInteracted()
+				} finally {
+					keyGuardState.skipNextArmKeys = false
+				}
+			}
+			pane.updateKeyFocus()
+		}
 	}
 
 	StatusLine {
