@@ -601,13 +601,13 @@ void Workspace::runGoalCommand(const QString& sessionId, const QString& args)
 		return;
 	}
 	refgui::proto::SessionInfo info;
-	if(const ChatSession* open = findSession(sessionId); open != nullptr && open->controllerInfo().id == sessionId)
-	{
-		info = open->controllerInfo();
-	}
-	else if(const refgui::proto::SessionInfo* listed = m_directory.find(sessionId))
+	if(const refgui::proto::SessionInfo* listed = m_directory.find(sessionId))
 	{
 		info = *listed;
+	}
+	else if(const ChatSession* open = findSession(sessionId); open != nullptr && open->controllerInfo().id == sessionId)
+	{
+		info = open->controllerInfo();
 	}
 	const refgui::proto::SessionGoal current = info.goal.value_or(refgui::proto::SessionGoal{});
 	const QString trimmed = args.trimmed();

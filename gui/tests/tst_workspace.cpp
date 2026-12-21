@@ -3872,7 +3872,7 @@ void TestWorkspace::goalCommandManagesGoalAndSendsSetGoalRpc()
 	QTRY_COMPARE(f.stub.requests(u"set_goal"_s).size(), 2);
 	QCOMPARE(f.stub.requests(u"set_goal"_s).last().value(u"goal"_s).toObject().value(u"files"_s).toVariant().toStringList(),
 	         (QStringList{u"src/a.rs"_s, u"docs/my notes.md"_s, u"docs/a\"b.md"_s}));
-
+	QTRY_VERIFY(toasts.last().at(1).toString().contains(u"- docs/a\"b.md"_s));
 	// Multi-token remove is all-or-nothing when any token is missing.
 	QVERIFY(commands->runSlash(u"/goal rm a.rs missing.rs"_s));
 	QTRY_COMPARE(toasts.last().at(0).toString(), u"warn"_s);
@@ -3884,12 +3884,13 @@ void TestWorkspace::goalCommandManagesGoalAndSendsSetGoalRpc()
 	QTRY_COMPARE(f.stub.requests(u"set_goal"_s).size(), 3);
 	QCOMPARE(f.stub.requests(u"set_goal"_s).last().value(u"goal"_s).toObject().value(u"files"_s).toVariant().toStringList(),
 	         (QStringList{u"docs/my notes.md"_s}));
+	QTRY_VERIFY(toasts.last().at(1).toString().contains(u"- docs/my notes.md"_s));
 
 	QVERIFY(commands->runSlash(u"/goal files pkg/a/spec.md pkg/b/spec.md"_s));
 	QTRY_COMPARE(f.stub.requests(u"set_goal"_s).size(), 4);
 	QCOMPARE(f.stub.requests(u"set_goal"_s).last().value(u"goal"_s).toObject().value(u"files"_s).toVariant().toStringList(),
 	         (QStringList{u"pkg/a/spec.md"_s, u"pkg/b/spec.md"_s}));
-
+	QTRY_VERIFY(toasts.last().at(1).toString().contains(u"- pkg/b/spec.md"_s));
 	// Ambiguous basename fails without partial removal and lists matches.
 	QVERIFY(commands->runSlash(u"/goal rm spec.md"_s));
 	QTRY_COMPARE(toasts.last().at(0).toString(), u"warn"_s);
@@ -3902,7 +3903,7 @@ void TestWorkspace::goalCommandManagesGoalAndSendsSetGoalRpc()
 	QTRY_COMPARE(f.stub.requests(u"set_goal"_s).size(), 5);
 	QCOMPARE(f.stub.requests(u"set_goal"_s).last().value(u"goal"_s).toObject().value(u"files"_s).toVariant().toStringList(),
 	         (QStringList{u"pkg/b/spec.md"_s}));
-
+	QTRY_VERIFY(toasts.last().at(1).toString().contains(u"- pkg/b/spec.md"_s));
 	QVERIFY(commands->runSlash(u"/goal clear text"_s));
 	QTRY_COMPARE(f.stub.requests(u"set_goal"_s).size(), 6);
 	QVERIFY(!f.stub.requests(u"set_goal"_s).last().value(u"goal"_s).toObject().contains(u"text"_s));
@@ -3923,6 +3924,8 @@ void TestWorkspace::startupGoalIsSentOnceOnAttachAndCreate()
 		QTemporaryDir dir;
 		FakeBackend fake;
 		StubServer stub(fake);
+		stub.add(u"ses_a"_s, 1);
+		stub.add(u"ses_b"_s, 2);
 		refgui::cli::LaunchOptions opts;
 		opts.directory = dir.path();
 		opts.source = refgui::client::Backend::Mode::Remote{refgui::client::Endpoint{fake.url(), u"tok"_s}};

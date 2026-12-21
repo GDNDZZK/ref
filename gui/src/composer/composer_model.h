@@ -322,6 +322,7 @@ private:
 	std::optional<QString> m_fileQuery; // the query the list is for or is being fetched for
 	quint64 m_fileSerial = 0;
 	QString m_pendingGoalFileQuery;
+	QStringList m_goalFileEarlier;
 	bool m_fileSearchForGoal = false;
 	QTimer m_dirTimer;
 	std::optional<QString> m_dirKey;

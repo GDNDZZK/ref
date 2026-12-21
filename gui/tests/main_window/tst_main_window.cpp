@@ -10594,7 +10594,7 @@ void TestMainWindow::sessionLabelsUpdateDynamicallyOnTitleChange()
 	QTRY_COMPARE(sendLinkText->property("text").toString(), u"Beta V1"_s);
 	QTRY_COMPARE(sendBlock->property("detail").toString(), u"\u2192 Beta V1"_s);
 	QTRY_COMPARE(createBlock->property("detail").toString(), u"Beta V1 (build)"_s);
-	QCOMPARE(bashBlock->property("detail").toString(), u"echo hi"_s);
+	QCOMPARE(bashBlock->property("detail").toString(), u"$ echo hi"_s);
 	QTRY_COMPARE(queueRow->property("senderText").toString(), u"from Beta V1"_s);
 
 	// Rename ses_b dynamically; all live bindings must update without rebuilding delegates.
@@ -10608,7 +10608,7 @@ void TestMainWindow::sessionLabelsUpdateDynamicallyOnTitleChange()
 	QTRY_COMPARE(sendLinkText->property("text").toString(), u"Beta V2"_s);
 	QTRY_COMPARE(sendBlock->property("detail").toString(), u"\u2192 Beta V2"_s);
 	QTRY_COMPARE(createBlock->property("detail").toString(), u"Beta V2 (build)"_s);
-	QCOMPARE(bashBlock->property("detail").toString(), u"echo hi"_s);
+	QCOMPARE(bashBlock->property("detail").toString(), u"$ echo hi"_s);
 	QTRY_COMPARE(queueRow->property("senderText").toString(), u"from Beta V2"_s);
 
 	// Verify SessionEvent::Info for attached ses_a also updates knownSessions.labels directly.
@@ -10691,8 +10691,11 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 
 	QQuickItem* userBlock = nullptr;
 	QTRY_VERIFY([&] {
-		userBlock = findByTypePrefix(window->contentItem(), "UserBlock_QMLTYPE");
-		return userBlock != nullptr && userBlock->property("messageId").toString() == u"u_goal"_s;
+		userBlock = findItem(window->contentItem(), [](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("UserBlock_QMLTYPE")
+			       && item->property("messageId").toString() == u"u_goal"_s;
+		});
+		return userBlock != nullptr;
 	}());
 	QCOMPARE(userBlock->property("content").toString(), u"hello"_s);
 	QCOMPARE(userBlock->property("goalImageCount").toInt(), 2);
@@ -10814,8 +10817,11 @@ void TestMainWindow::instructionsBlockRendersDedicatedPillAndExpandsAsMarkdownWi
 
 	QQuickItem* userBlock = nullptr;
 	QTRY_VERIFY([&] {
-		userBlock = findByTypePrefix(window->contentItem(), "UserBlock_QMLTYPE");
-		return userBlock != nullptr && userBlock->property("messageId").toString() == u"u_instr"_s;
+		userBlock = findItem(window->contentItem(), [](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("UserBlock_QMLTYPE")
+			       && item->property("messageId").toString() == u"u_instr"_s;
+		});
+		return userBlock != nullptr;
 	}());
 	QCOMPARE(userBlock->property("source").toString(), u"instructions"_s);
 	QCOMPARE(userBlock->property("hasMarker").toBool(), false); // never reuses Reminder

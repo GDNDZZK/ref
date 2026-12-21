@@ -746,6 +746,7 @@ void ComposerModel::cancelFileSearch()
 	++m_fileSerial;
 	m_fileQuery.reset();
 	m_pendingGoalFileQuery.clear();
+	m_goalFileEarlier.clear();
 	m_fileSearchForGoal = false;
 	m_files.setPaths({});
 }
@@ -1069,11 +1070,12 @@ void ComposerModel::updateGoalArgCompletion()
 	const QString sub = earlier.first().toLower();
 	if(sub == u"add"_s || sub == u"files"_s)
 	{
-		if(!m_fileSearchForGoal || m_fileQuery != query)
+		if(!m_fileSearchForGoal || m_fileQuery != query || m_goalFileEarlier != earlier)
 		{
 			m_fileSearchForGoal = true;
 			m_fileQuery = query;
 			m_pendingGoalFileQuery = query;
+			m_goalFileEarlier = earlier;
 			++m_fileSerial;
 			m_fileTimer.start();
 		}

@@ -797,9 +797,11 @@ fn goal_fields_optional_and_roundtrip() {
         attach_legacy.req,
         Request::Attach { goal: None, .. }
     ));
+    let attach_json = serde_json::to_value(&attach_legacy).unwrap();
+    assert!(attach_json.get("goal").is_none());
     assert_eq!(
-        serde_json::to_value(&attach_legacy).unwrap(),
-        json!({"id": 6, "op": "attach", "session_id": "ses_1", "foreground": true})
+        attach_json,
+        json!({"id": 6, "op": "attach", "session_id": "ses_1", "foreground": true, "limit": null})
     );
 
     let attach_upd = ClientFrame {
@@ -817,7 +819,7 @@ fn goal_fields_optional_and_roundtrip() {
     let upd_json = serde_json::to_value(&attach_upd).unwrap();
     assert_eq!(
         upd_json,
-        json!({"id": 7, "op": "attach", "session_id": "ses_1", "foreground": true, "goal": {"files": ["a.md"]}})
+        json!({"id": 7, "op": "attach", "session_id": "ses_1", "foreground": true, "limit": null, "goal": {"files": ["a.md"]}})
     );
     let upd_back: ClientFrame = serde_json::from_value(upd_json).unwrap();
     match upd_back.req {

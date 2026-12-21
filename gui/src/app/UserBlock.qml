@@ -44,7 +44,7 @@ Block {
 		const paths = block.instructionPaths ?? []
 		if (paths.length > 0)
 			return paths
-		return (block.instructionEntries ?? []).map(entry => entry.path ?? "").filter(p => p !== "")
+		return Fields.toArray(block.instructionEntries).map(entry => entry.path ?? "").filter(p => p !== "")
 	}
 	readonly property string instructionsSummary: {
 		const paths = block.effectiveInstructionPaths

@@ -19,11 +19,12 @@ ToolBodyBase {
 	readonly property bool isGoalCapableTool: call.toolName === "create_session" || call.toolName === "resume_session"
 	readonly property string goalText: isGoalCapableTool ? ToolInfo.firstText(input, ["goal_text"]).trim() : ""
 	readonly property var goalFiles: {
-		if (!isGoalCapableTool || !input || !Array.isArray(input.goal_files))
+		if (!isGoalCapableTool || !input)
 			return []
+		const raw = Fields.toArray(input.goal_files)
 		const out = []
-		for (let i = 0; i < input.goal_files.length; ++i) {
-			const entry = input.goal_files[i]
+		for (let i = 0; i < raw.length; ++i) {
+			const entry = raw[i]
 			if (typeof entry === "string") {
 				const trimmed = entry.trim()
 				if (trimmed !== "")
