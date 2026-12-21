@@ -5072,8 +5072,7 @@ impl App {
     }
 
     fn run_goal_command(&mut self, sid: Option<&str>, args: &str) {
-        const USAGE: &str =
-            "Usage: /goal [text <text>|add <path>...|files <path>...|remove <path>...|clear [text|files]]";
+        const USAGE: &str = "Usage: /goal [text <text>|add <path>...|files <path>...|remove <path>...|clear [text|files]]";
         let trimmed = args.trim();
         if trimmed.is_empty() {
             let goal = self.current_goal_for(sid);
@@ -8749,11 +8748,11 @@ impl App {
                 // `/update apply` takes an optional tag and triggers a self-update; completing
                 // `apply` on Enter should open level-2 tag completions rather than firing
                 // `ApplyUpdate` immediately.
-                let defer_submit =
-                    (ac.title == UPDATE_AC_TITLE && value.trim().eq_ignore_ascii_case("apply"))
-                        || ac.title == GOAL_AC_TITLE
-                        || (ac.title == GOAL_FILES_AC_TITLE
-                            && (value.ends_with('/') || value.ends_with('\\')));
+                let defer_submit = (ac.title == UPDATE_AC_TITLE
+                    && value.trim().eq_ignore_ascii_case("apply"))
+                    || ac.title == GOAL_AC_TITLE
+                    || (ac.title == GOAL_FILES_AC_TITLE
+                        && (value.ends_with('/') || value.ends_with('\\')));
                 if run && at_end && !defer_submit {
                     self.submit_active_slash();
                     return true;

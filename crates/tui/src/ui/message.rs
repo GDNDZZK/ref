@@ -5,8 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ref_proto::{
-    AgentInfo, GoalInjection, Message, MessageSource, ModelInfo, Part, Role, SessionInfo,
-    ToolState,
+    AgentInfo, GoalInjection, Message, MessageSource, ModelInfo, Part, Role, SessionInfo, ToolState,
 };
 use serde_json::Value;
 
@@ -588,13 +587,7 @@ fn instructions_header(m: &Message, summary: &str, expanded: bool, w: usize) -> 
 
 /// Loaded directory instructions (`AGENTS.md` / `CLAUDE.md`): collapsed strip with expandable
 /// per-file Markdown blocks.
-fn instructions_rows(
-    m: &Message,
-    cx: &Ctx<'_>,
-    paths: &[String],
-    raw: &str,
-    w: usize,
-) -> Vec<Row> {
+fn instructions_rows(m: &Message, cx: &Ctx<'_>, paths: &[String], raw: &str, w: usize) -> Vec<Row> {
     let expanded = cx.expanded(0, false);
     let summary = if expanded {
         paths
@@ -633,7 +626,10 @@ fn instructions_rows(
         )];
         if let Some(reason) = &block.omitted {
             hdr.push(Span::raw(" "));
-            hdr.push(Span::styled(format!("omitted: {reason}"), theme::fg(theme::WARNING)));
+            hdr.push(Span::styled(
+                format!("omitted: {reason}"),
+                theme::fg(theme::WARNING),
+            ));
         }
         rows.push(
             Row::new(Line::from(truncate_spans(hdr, inner)))
@@ -654,7 +650,10 @@ fn instructions_rows(
 
 fn instructions_compact_rows(cx: &Ctx<'_>, paths: &[String], w: usize) -> Vec<Row> {
     let summary = instructions_paths_summary(paths, cx.session_cwd);
-    let mut spans = vec![Span::styled("Loaded instructions", theme::bold(theme::SECONDARY))];
+    let mut spans = vec![Span::styled(
+        "Loaded instructions",
+        theme::bold(theme::SECONDARY),
+    )];
     if !summary.is_empty() {
         spans.push(Span::styled(" · ", theme::muted()));
         spans.push(Span::styled(summary, theme::text()));

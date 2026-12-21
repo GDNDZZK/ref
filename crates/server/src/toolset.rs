@@ -547,7 +547,9 @@ fn run_goal_tool(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> Result<Stri
                 return Err("Error: `add_files` requires `files`.".into());
             };
             if to_add.is_empty() {
-                return Err("Error: `add_files` requires at least one file path in `files`.".into());
+                return Err(
+                    "Error: `add_files` requires at least one file path in `files`.".into(),
+                );
             }
             crate::goal::check_read_permissions(&cfg, &agent, &to_add)?;
             let text = current.as_ref().map(|g| g.text.clone());
@@ -610,7 +612,10 @@ fn run_goal_tool(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> Result<Stri
     if action == "clear" {
         Ok(format!("Goal cleared.{note}"))
     } else {
-        Ok(format!("{}{note}", crate::goal::format_goal(saved.as_ref())))
+        Ok(format!(
+            "{}{note}",
+            crate::goal::format_goal(saved.as_ref())
+        ))
     }
 }
 

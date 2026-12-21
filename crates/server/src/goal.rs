@@ -61,11 +61,7 @@ pub(crate) fn check_read_permissions(
 
 /// Resolves `raw` against `cwd` (expanding `~` with `home`), verifies it is a regular file,
 /// and checks that it is either a supported image or valid non-binary UTF-8 text.
-fn resolve_and_validate_file(
-    cwd: &Path,
-    home: Option<&Path>,
-    raw: &str,
-) -> Result<String, String> {
+fn resolve_and_validate_file(cwd: &Path, home: Option<&Path>, raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Goal file path must not be empty.".into());
@@ -76,8 +72,8 @@ fn resolve_and_validate_file(
     } else {
         cwd.join(expanded)
     };
-    let meta =
-        std::fs::metadata(&joined).map_err(|e| format!("Cannot access goal file {trimmed}: {e}"))?;
+    let meta = std::fs::metadata(&joined)
+        .map_err(|e| format!("Cannot access goal file {trimmed}: {e}"))?;
     if !meta.is_file() {
         return Err(format!("Goal path is not a regular file: {trimmed}"));
     }
@@ -506,6 +502,8 @@ pub(crate) fn parse_opt_files(input: &Value, key: &str) -> Result<Option<Vec<Str
             }
             Ok(Some(out))
         }
-        Some(_) => Err(format!("Error: parameter `{key}` must be an array of strings.")),
+        Some(_) => Err(format!(
+            "Error: parameter `{key}` must be an array of strings."
+        )),
     }
 }

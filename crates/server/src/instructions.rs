@@ -34,7 +34,12 @@ pub(crate) fn inject_after_batch(hub: &Arc<Hub>, s: &Arc<Session>, prep: &Prep, 
             return;
         }
         let (epoch_loaded, used_epoch_bytes) = epoch_state(&st.messages);
-        (read_paths, st.info.cwd.clone(), epoch_loaded, used_epoch_bytes)
+        (
+            read_paths,
+            st.info.cwd.clone(),
+            epoch_loaded,
+            used_epoch_bytes,
+        )
     };
 
     let cwd_path = Path::new(&cwd);

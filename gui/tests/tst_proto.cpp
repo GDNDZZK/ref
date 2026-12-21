@@ -940,7 +940,9 @@ private slots:
 	void goalRequestsAndParsingMatchWireFormat()
 	{
 		const SessionGoal goal{.text = u"Keep parser panic-free"_s, .files = {u"src/parser.rs"_s}};
-		QCOMPARE(request::setGoal(u"ses_a1b2c3d4"_s, goal), withoutId(u"set_goal"_s));
+		QJsonObject expectedSetGoal = fixtureObject(u"request"_s, u"set_goal"_s);
+		expectedSetGoal.remove(u"id"_s);
+		QCOMPARE(request::setGoal(u"ses_a1b2c3d4"_s, goal), expectedSetGoal);
 		QVERIFY(!request::setGoal(u"ses_a1b2c3d4"_s, std::nullopt).contains(u"goal"_s));
 		QVERIFY(!request::setGoal(u"ses_a1b2c3d4"_s, SessionGoal{.text = u"   "_s}).contains(u"goal"_s));
 

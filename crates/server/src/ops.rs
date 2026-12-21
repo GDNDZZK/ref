@@ -168,11 +168,9 @@ pub async fn create_session(
     let now = ref_proto::now_ms();
     let context = crate::models::context_for(&cfg, &model);
     let goal = match o.goal {
-        Some(g) => crate::goal::normalize_goal(
-            std::path::Path::new(&cwd),
-            hub.opts.home.as_deref(),
-            g,
-        )?,
+        Some(g) => {
+            crate::goal::normalize_goal(std::path::Path::new(&cwd), hub.opts.home.as_deref(), g)?
+        }
         None => None,
     };
     let has_goal = goal.is_some();

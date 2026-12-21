@@ -5267,6 +5267,7 @@ fn split_tile_shrink_and_reflow_preserve_scroll_invariants() {
         images: vec![],
         removing: false,
         from: Some("alpha".into()),
+        from_id: None,
     };
     app.views.get_mut("ses_w2").unwrap().queued.push(queued);
     let (_, s) = render(&mut app, 120, 30);
@@ -14358,9 +14359,11 @@ fn session_label_updates_dynamically_on_info_event() {
     let worker = bg_session("ses_worker", "worker-1", SessionStatus::Idle, 0);
     let parent = bg_session("ses_parent", "main", SessionStatus::Idle, 0);
     app.live = vec![worker.clone(), parent.clone()];
-    app.views.insert("ses_worker".into(), SessionView::new(worker.clone(), false));
+    app.views
+        .insert("ses_worker".into(), SessionView::new(worker.clone(), false));
     app.views.get_mut("ses_worker").unwrap().loaded = true;
-    app.views.insert("ses_parent".into(), SessionView::new(parent.clone(), false));
+    app.views
+        .insert("ses_parent".into(), SessionView::new(parent.clone(), false));
     app.views.get_mut("ses_parent").unwrap().loaded = true;
     {
         let v = app.views.get_mut(TEST_SESSION).unwrap();
@@ -14396,7 +14399,10 @@ fn session_label_updates_dynamically_on_info_event() {
         },
     }));
     let (_, after) = render(&mut app, 110, 40);
-    assert!(after.contains("▸ ↘ message from \"Parser Fixer\""), "{after}");
+    assert!(
+        after.contains("▸ ↘ message from \"Parser Fixer\""),
+        "{after}"
+    );
     assert!(after.contains("▸ ↘ created by \"Coordinator\""), "{after}");
     assert!(after.contains("Parser Fixer (worker)"), "{after}");
     assert!(after.contains("→ Parser Fixer"), "{after}");
@@ -14412,7 +14418,10 @@ fn goal_command_parses_subcommands_and_sends_set_goal() {
     app.run_command("goal", "");
     assert!(drain_requests(&mut rx).is_empty());
     assert!(
-        app.toasts.items.iter().any(|t| t.text.contains("No goal set"))
+        app.toasts
+            .items
+            .iter()
+            .any(|t| t.text.contains("No goal set"))
     );
 
     // /goal add with quoted path containing spaces.
@@ -14424,19 +14433,22 @@ fn goal_command_parses_subcommands_and_sends_set_goal() {
     assert_eq!(
         match &add_req.req {
             Request::SetGoal { session_id, goal } => {
-                (session_id.as_str(), goal.as_ref().map(|g| g.files.as_slice()))
+                (
+                    session_id.as_str(),
+                    goal.as_ref().map(|g| g.files.as_slice()),
+                )
             }
             _ => unreachable!(),
         },
-        (TEST_SESSION, Some(&["docs/my spec.md".to_string(), "notes.md".to_string()][..])),
+        (
+            TEST_SESSION,
+            Some(&["docs/my spec.md".to_string(), "notes.md".to_string()][..])
+        ),
     );
     let mut updated = app.views[TEST_SESSION].info.clone();
     updated.goal = Some(SessionGoal {
         text: String::new(),
-        files: vec![
-            "/repo/docs/my spec.md".into(),
-            "/repo/notes.md".into(),
-        ],
+        files: vec!["/repo/docs/my spec.md".into(), "/repo/notes.md".into()],
     });
     app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
         id: add_req.id.unwrap(),
@@ -14537,7 +14549,10 @@ fn goal_command_parses_subcommands_and_sends_set_goal() {
         .into_iter()
         .find(|f| matches!(f.req, Request::SetGoal { .. }))
         .expect("/goal clear sends SetGoal");
-    assert!(matches!(clr_all_req.req, Request::SetGoal { goal: None, .. }));
+    assert!(matches!(
+        clr_all_req.req,
+        Request::SetGoal { goal: None, .. }
+    ));
 }
 
 #[test]
@@ -14561,7 +14576,10 @@ fn goal_autocomplete_covers_subcommands_remove_and_clear() {
         .map(|x| x.1.as_str())
         .collect();
     for want in ["text", "add", "files", "remove", "clear"] {
-        assert!(sub_labels.contains(&want), "missing {want} in {sub_labels:?}");
+        assert!(
+            sub_labels.contains(&want),
+            "missing {want} in {sub_labels:?}"
+        );
     }
 
     // Bound files for /goal remove.
@@ -14702,7 +14720,10 @@ fn goal_context_renders_lightweight_hint_without_body_dump() {
         .map(|r| text::line_text(&r.line))
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(comp_joined.contains("◎ goal injected (1 file)"), "{comp_joined}");
+    assert!(
+        comp_joined.contains("◎ goal injected (1 file)"),
+        "{comp_joined}"
+    );
     assert!(!comp_joined.contains("SECRET_GOAL_BODY"), "{comp_joined}");
 }
 
@@ -14754,11 +14775,11 @@ fn instructions_message_collapses_expands_markdown_and_renders_compact() {
     assert!(!collapsed.contains("TUI Rules"), "{collapsed}");
     assert!(collapsed_rows[0].hits.iter().any(|z| matches!(
         &z.hit,
-        crate::ui::Hit::Toggle { ref msg, part: 0 } if msg == "m_inst"
+        crate::ui::Hit::Toggle { msg, part: 0 } if msg == "m_inst"
     )));
     assert!(collapsed_rows[0].hits.iter().any(|z| matches!(
         &z.hit,
-        crate::ui::Hit::Copy { ref msg } if msg == "m_inst"
+        crate::ui::Hit::Copy { msg } if msg == "m_inst"
     )));
 
     // 2. Expanded state: parses XML blocks, unescapes paths, notes omission, renders Markdown.
@@ -14781,7 +14802,10 @@ fn instructions_message_collapses_expands_markdown_and_renders_compact() {
     assert!(
         expanded_rows.iter().flat_map(|r| &r.line.spans).any(|sp| {
             sp.content.contains("diffs")
-                && sp.style.add_modifier.contains(ratatui::style::Modifier::BOLD)
+                && sp
+                    .style
+                    .add_modifier
+                    .contains(ratatui::style::Modifier::BOLD)
         }),
         "Markdown strong span should render bold: {expanded}"
     );
@@ -14809,7 +14833,10 @@ fn instructions_message_collapses_expands_markdown_and_renders_compact() {
     let many_tog = std::collections::BTreeSet::from([0usize]);
     cx.toggled = Some(&many_tog);
     let many_expanded = join_rows(&crate::ui::message::render(&many, &cx, 100));
-    assert!(many_expanded.contains("/repo2/AGENTS.md"), "{many_expanded}");
+    assert!(
+        many_expanded.contains("/repo2/AGENTS.md"),
+        "{many_expanded}"
+    );
 
     // 4. Compact split-tile rendering shows one lightweight line.
     cx.toggled = None;

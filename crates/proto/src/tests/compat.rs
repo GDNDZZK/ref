@@ -742,8 +742,7 @@ fn goal_fields_optional_and_roundtrip() {
     let legacy_msg: Message = serde_json::from_value(msg_val).unwrap();
     assert_eq!(legacy_msg.goal_context, None);
 
-    let raw_png =
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==";
+    let raw_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==";
     msg.goal_context = Some(GoalInjection {
         text: "<session_goal>\n<text>\nKeep tests green\n</text>\n</session_goal>".into(),
         images: vec![ImageData::new("image/png", raw_png)],

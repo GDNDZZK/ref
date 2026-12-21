@@ -894,11 +894,7 @@ fn apply_resume_goal(
     }
     let (target_cfg, target_agent, current) = {
         let st = target.lock();
-        (
-            st.cfg.clone(),
-            st.info.agent.clone(),
-            st.info.goal.clone(),
-        )
+        (st.cfg.clone(), st.info.agent.clone(), st.info.goal.clone())
     };
     if let Some(ref f) = update.files {
         crate::goal::check_read_permissions(caller_cfg, caller_agent, f)?;
@@ -995,14 +991,7 @@ async fn resume_session(
             target.id,
             status_word(&status),
         );
-        if apply_resume_goal(
-            hub,
-            &target,
-            &caller_cfg,
-            &agent,
-            &caller_cwd,
-            goal_update,
-        )? {
+        if apply_resume_goal(hub, &target, &caller_cfg, &agent, &caller_cwd, goal_update)? {
             out.push_str(" Updated goal.");
         }
         let meta = if let Some(text) = prompt {
@@ -1035,14 +1024,7 @@ async fn resume_session(
         "Resumed session \"{name}\" (id {}) (agent {r_agent}, cwd {cwd}).",
         resumed.id
     );
-    if apply_resume_goal(
-        hub,
-        &resumed,
-        &caller_cfg,
-        &agent,
-        &caller_cwd,
-        goal_update,
-    )? {
+    if apply_resume_goal(hub, &resumed, &caller_cfg, &agent, &caller_cwd, goal_update)? {
         out.push_str(" Updated goal.");
     }
     let meta = if let Some(text) = prompt {

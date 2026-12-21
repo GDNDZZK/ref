@@ -240,7 +240,10 @@ async fn non_vision_model_omits_goal_image() {
 
     let first = &non_system(&m.bodies()[0])[0];
     let text = user_message_text(first);
-    assert!(text.contains("[image omitted: model does not support image input]"), "{text}");
+    assert!(
+        text.contains("[image omitted: model does not support image input]"),
+        "{text}"
+    );
     assert!(!has_image_url(first, "image/png"), "{first:#?}");
 }
 
@@ -314,7 +317,11 @@ async fn compaction_rereads_goal_file_fresh_from_disk() {
 #[tokio::test]
 async fn goal_tool_actions_and_mid_epoch_note() {
     let m = mock(Arc::new(|n, _| match n {
-        0 => Reply::Tools(vec![tool("g1", "goal", json!({"purpose": "Check", "action": "get"}))]),
+        0 => Reply::Tools(vec![tool(
+            "g1",
+            "goal",
+            json!({"purpose": "Check", "action": "get"}),
+        )]),
         1 => Reply::Tools(vec![tool(
             "g2",
             "goal",
@@ -383,7 +390,11 @@ async fn goal_tool_actions_and_mid_epoch_note() {
     );
     assert!(outputs[2].contains(&canonical_string(&a)), "{}", outputs[2]);
     assert!(outputs[2].contains(&canonical_string(&b)), "{}", outputs[2]);
-    assert!(!outputs[3].contains(&canonical_string(&a)), "{}", outputs[3]);
+    assert!(
+        !outputs[3].contains(&canonical_string(&a)),
+        "{}",
+        outputs[3]
+    );
     assert!(outputs[3].contains(&canonical_string(&b)), "{}", outputs[3]);
     assert!(outputs[4].starts_with("Goal cleared."), "{}", outputs[4]);
     assert_eq!(s.info().goal, None);
@@ -688,7 +699,8 @@ async fn goal_tool_respects_read_permissions_and_allows_user_set_and_deleted_kee
     }
     match &tools[2] {
         ref_proto::Part::Tool {
-            state: ToolState::Done, ..
+            state: ToolState::Done,
+            ..
         } => {}
         other => panic!("expected ok for public.txt, got {other:?}"),
     }

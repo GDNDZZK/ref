@@ -260,7 +260,9 @@ export function registerBuiltinCommands(): void {
           }
           notices.push('info', formatGoalNotice(updated.goal))
         } catch (error) {
-          if (error instanceof GoalCommandError) throw new Error(translate(error.key, error.params))
+          if (error instanceof GoalCommandError) {
+            throw new Error(translate(error.key, error.params), { cause: error })
+          }
           throw error
         }
       },
