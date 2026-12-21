@@ -301,6 +301,7 @@ private slots:
 	void explicitCommandSpansBindSnapDeleteUndoAndExpandReliably();
 	void attachmentModelExposesSizeAndLightboxItems();
 	void completionChangedEmitsOnceBeforeModelReset();
+	void goalSlashCompletionsCoverSubcommandsFilesRemoveAndClear();
 };
 void TestComposerModel::labelsFollowTheSessionAndTheConfiguration()
 {
@@ -725,7 +726,37 @@ void TestComposerModel::queueFollowsTheServer()
 	QTRY_COMPARE(f.composer.queue()->rowCount(), 1);
 	const QModelIndex row = f.composer.queue()->index(0, 0);
 	QCOMPARE(row.data(composer::QueueModel::TextRole).toString(), u"later"_s);
+	QVERIFY(row.data(composer::QueueModel::SenderIdRole).toString().isEmpty());
+	QVERIFY(row.data(composer::QueueModel::SenderNameRole).toString().isEmpty());
 	QVERIFY(row.data(composer::QueueModel::RemovableRole).toBool());
+
+	const QHash<int, QByteArray> roles = f.composer.queue()->roleNames();
+	QCOMPARE(roles.value(composer::QueueModel::SenderIdRole), QByteArray("senderId"));
+	QCOMPARE(roles.value(composer::QueueModel::SenderNameRole), QByteArray("senderName"));
+
+	QJsonObject peer = queuedMessage(u"q2"_s, u"from teammate"_s);
+	peer[u"source"_s] = QJsonObject{{u"kind"_s, u"peer"_s},
+	                                {u"from_id"_s, u"ses_peer"_s},
+	                                {u"from_name"_s, u"worker"_s},
+	                                {u"msg_id"_s, u"m1"_s}};
+	f.queue({peer});
+	QTRY_COMPARE(f.composer.queue()->index(0, 0).data(composer::QueueModel::IdRole).toString(), u"q2"_s);
+	const QModelIndex peerRow = f.composer.queue()->index(0, 0);
+	QCOMPARE(peerRow.data(composer::QueueModel::SenderRole).toString(), u"from worker"_s);
+	QCOMPARE(peerRow.data(composer::QueueModel::SenderIdRole).toString(), u"ses_peer"_s);
+	QCOMPARE(peerRow.data(composer::QueueModel::SenderNameRole).toString(), u"worker"_s);
+	QVERIFY(!peerRow.data(composer::QueueModel::RemovableRole).toBool());
+
+	QSignalSpy dataChangedSpy(f.composer.queue(), &QAbstractItemModel::dataChanged);
+	QJsonObject renamedPeer = peer;
+	renamedPeer[u"source"_s] = QJsonObject{{u"kind"_s, u"peer"_s},
+	                                       {u"from_id"_s, u"ses_peer"_s},
+	                                       {u"from_name"_s, u"worker-v2"_s},
+	                                       {u"msg_id"_s, u"m1"_s}};
+	f.queue({renamedPeer});
+	QTRY_COMPARE(f.composer.queue()->index(0, 0).data(composer::QueueModel::SenderNameRole).toString(), u"worker-v2"_s);
+	QCOMPARE(f.composer.queue()->index(0, 0).data(composer::QueueModel::SenderRole).toString(), u"from worker-v2"_s);
+	QVERIFY(dataChangedSpy.count() >= 1);
 }
 
 // Every request the model makes is held back, the model is destroyed, and then the answers arrive.
@@ -1543,6 +1574,53 @@ void TestComposerModel::completionChangedEmitsOnceBeforeModelReset()
 	f.type(QString());
 	QCOMPARE(completionSignals, 1);
 	QCOMPARE(events, (QStringList{u"completion:none"_s, u"filesReset"_s}));
+}
+
+void TestComposerModel::goalSlashCompletionsCoverSubcommandsFilesRemoveAndClear()
+{
+	Fixture f;
+	f.files = {u"src/a.rs"_s, u"docs/my notes.md"_s, u"docs/sub/"_s};
+	QJsonObject info = infoJson();
+	info.insert(u"goal"_s, QJsonObject{{u"text"_s, u"Keep clean"_s}, {u"files"_s, QJsonArray{u"src/a.rs"_s, u"docs/my notes.md"_s}}});
+	f.fake.send({{u"kind"_s, u"event"_s}, {u"session_id"_s, u"ses_1"_s}, {u"event"_s, QJsonObject{{u"type"_s, u"info"_s}, {u"info"_s, info}}}});
+	QTRY_VERIFY(f.controller.info().goal.has_value());
+
+	auto values = [&f] {
+		QStringList out;
+		for(int i = 0; i < f.composer.completions()->rowCount(); ++i)
+		{
+			out.append(f.composer.completions()->index(i, 0).data(composer::CompletionItemModel::ValueRole).toString());
+		}
+		return out;
+	};
+
+	f.type(u"/goal "_s);
+	QCOMPARE(f.composer.completionKind(), u"argument"_s);
+	QCOMPARE(values(), (QStringList{u"show"_s, u"text"_s, u"add"_s, u"files"_s, u"remove"_s, u"clear"_s}));
+
+	// Subcommand alias "rm" matches "remove".
+	f.type(u"/goal rm"_s);
+	QCOMPARE(values(), (QStringList{u"remove"_s}));
+
+	f.type(u"/goal "_s);
+
+	// Accepting "add" via Enter does not auto-submit and opens file completion.
+	QVERIFY(!f.composer.acceptCompletionItem(2, true));
+	QCOMPARE(f.composer.text(), u"/goal add "_s);
+	QTRY_COMPARE(values(), (QStringList{u"src/a.rs"_s, u"\"docs/my notes.md\""_s, u"docs/sub/"_s}));
+	QCOMPARE(f.composer.files()->rowCount(), 0); // @ mentions model stays untouched
+
+	// Multi-arg completion excludes already-picked path.
+	f.type(u"/goal add src/a.rs "_s);
+	QTRY_COMPARE(values(), (QStringList{u"\"docs/my notes.md\""_s, u"docs/sub/"_s}));
+
+	// /goal remove completes bound files and quotes spaces.
+	f.type(u"/goal remove "_s);
+	QCOMPARE(values(), (QStringList{u"src/a.rs"_s, u"\"docs/my notes.md\""_s}));
+
+	// /goal clear offers text and files.
+	f.type(u"/goal clear "_s);
+	QCOMPARE(values(), (QStringList{u"text"_s, u"files"_s}));
 }
 
 QTEST_MAIN(TestComposerModel)

@@ -120,7 +120,9 @@ pub(crate) fn spawn_defs() -> Vec<ToolDef> {
                 "agent": {"type": "string", "description": "Agent to run."},
                 "prompt": {"type": "string", "description": "Complete task description (no shared context)."},
                 "cwd": {"type": "string", "description": "Working directory (default: yours; relative paths resolve against yours)."},
-                "must_report": {"type": "boolean", "description": "Require reporting back via send_message (default true)."}
+                "must_report": {"type": "boolean", "description": "Require reporting back via send_message (default true)."},
+                "goal_text": {"type": "string", "description": "Optional inline session goal text injected at session start and after each compaction."},
+                "goal_files": {"type": "array", "items": {"type": "string"}, "description": "Optional UTF-8 text or image (PNG/JPEG/GIF/WebP) file paths read fresh from disk and injected with the goal. Relative paths resolve against the calling session's cwd."}
             }, "required": ["name", "agent", "prompt"]}),
         ),
         def(
@@ -135,7 +137,9 @@ pub(crate) fn spawn_defs() -> Vec<ToolDef> {
             "Make a closed history session live again (or return status if already live).",
             json!({"type": "object", "properties": {
                 "session": {"type": "string", "description": "Session name or id (see list_sessions with history: true)."},
-                "prompt": {"type": "string", "description": "Optional plain-text message to send after resuming."}
+                "prompt": {"type": "string", "description": "Optional plain-text message to send after resuming."},
+                "goal_text": {"type": "string", "description": "Optional inline session goal text to update on the resumed session (takes effect after the next compaction)."},
+                "goal_files": {"type": "array", "items": {"type": "string"}, "description": "Optional UTF-8 text or image (PNG/JPEG/GIF/WebP) file paths to replace the resumed session's goal files. Relative paths resolve against the calling session's cwd."}
             }, "required": ["session"]}),
         ),
     ]
@@ -587,6 +591,7 @@ fn role_label(m: &Message) -> String {
         (Role::User, MessageSource::Reminder) => "reminder".into(),
         (Role::User, MessageSource::Compaction) => "compaction summary".into(),
         (Role::User, MessageSource::Shell) => "user shell".into(),
+        (Role::User, MessageSource::Instructions { .. }) => "directory instructions".into(),
     }
 }
 
@@ -749,10 +754,11 @@ async fn create_session(
         .get("must_report")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let (cfg, my_cwd, my_name, my_model) = {
+    let (cfg, my_agent, my_cwd, my_name, my_model) = {
         let st = s.lock();
         (
             st.cfg.clone(),
+            st.info.agent.clone(),
             st.info.cwd.clone(),
             st.info.name.clone(),
             st.info.model.clone(),
@@ -778,6 +784,35 @@ async fn create_session(
             ));
         }
     }
+    let goal_text = crate::goal::parse_opt_text(input, "goal_text")?;
+    let goal_files = crate::goal::parse_opt_files(input, "goal_files")?;
+    let goal = if goal_text.is_some() || goal_files.is_some() {
+        if let Some(ref f) = goal_files {
+            crate::goal::check_read_permissions(&cfg, &my_agent, f)?;
+            if agent != my_agent {
+                crate::goal::check_read_permissions(&cfg, &agent, f)?;
+            }
+        }
+        let raw_goal = ref_proto::SessionGoal {
+            text: goal_text.unwrap_or_default(),
+            files: goal_files.unwrap_or_default(),
+        };
+        // Scheme B: relative goal_files resolve against the calling session's cwd.
+        let normalized = crate::goal::normalize_goal(
+            std::path::Path::new(&my_cwd),
+            hub.opts.home.as_deref(),
+            raw_goal,
+        )?;
+        if let Some(ref g) = normalized {
+            crate::goal::check_read_permissions(&cfg, &my_agent, &g.files)?;
+            if agent != my_agent {
+                crate::goal::check_read_permissions(&cfg, &agent, &g.files)?;
+            }
+        }
+        normalized
+    } else {
+        None
+    };
     let cwd = match input
         .get("cwd")
         .and_then(Value::as_str)
@@ -808,6 +843,7 @@ async fn create_session(
         unique_suffix: true,
         parent: Some(s.id.clone()),
         must_report,
+        goal,
     };
     let child = crate::ops::create_session(hub, opts)
         .await
@@ -844,16 +880,78 @@ async fn create_session(
         json!({ "session_id": child.id, "message_id": msg_id }),
     ))
 }
+
+fn apply_resume_goal(
+    hub: &Arc<Hub>,
+    target: &Arc<Session>,
+    caller_cfg: &ref_config::Config,
+    caller_agent: &str,
+    caller_cwd: &str,
+    update: ref_proto::GoalUpdate,
+) -> Result<bool, String> {
+    if update.is_empty() {
+        return Ok(false);
+    }
+    let (target_cfg, target_agent, current) = {
+        let st = target.lock();
+        (
+            st.cfg.clone(),
+            st.info.agent.clone(),
+            st.info.goal.clone(),
+        )
+    };
+    if let Some(ref f) = update.files {
+        crate::goal::check_read_permissions(caller_cfg, caller_agent, f)?;
+        if target_agent != caller_agent || !std::ptr::eq(target_cfg.as_ref(), caller_cfg) {
+            crate::goal::check_read_permissions(&target_cfg, &target_agent, f)?;
+        }
+    }
+    // Scheme B: relative goal_files resolve against the calling session's cwd.
+    let next = crate::goal::apply_update(
+        std::path::Path::new(caller_cwd),
+        hub.opts.home.as_deref(),
+        current.as_ref(),
+        update,
+    )?;
+    if let Some(ref g) = next {
+        let existing: std::collections::HashSet<&str> = current
+            .as_ref()
+            .into_iter()
+            .flat_map(|c| c.files.iter().map(String::as_str))
+            .collect();
+        let added: Vec<String> = g
+            .files
+            .iter()
+            .filter(|p| !existing.contains(p.as_str()))
+            .cloned()
+            .collect();
+        crate::goal::check_read_permissions(caller_cfg, caller_agent, &added)?;
+        if target_agent != caller_agent || !std::ptr::eq(target_cfg.as_ref(), caller_cfg) {
+            crate::goal::check_read_permissions(&target_cfg, &target_agent, &added)?;
+        }
+    }
+    {
+        let mut st = target.lock();
+        st.info.goal = next;
+        if st.info.goal.is_some() {
+            st.force_persist = true;
+        }
+        hub.emit_info(&st);
+    }
+    crate::ops::persist(hub, target);
+    Ok(true)
+}
+
 async fn resume_session(
     hub: &Arc<Hub>,
     s: &Arc<Session>,
     input: &Value,
 ) -> Result<ToolOutput, String> {
-    let (agent, can_spawn) = {
+    let (caller_cfg, agent, caller_cwd, can_spawn) = {
         let st = s.lock();
         let a = st.info.agent.clone();
         let ok = st.cfg.agents.get(&a).is_some_and(|ag| ag.can_spawn);
-        (a, ok)
+        (st.cfg.clone(), a, st.info.cwd.clone(), ok)
     };
     if !can_spawn {
         return Err(format!(
@@ -880,7 +978,14 @@ async fn resume_session(
             }
         }
     };
+    let goal_update = ref_proto::GoalUpdate {
+        text: crate::goal::parse_opt_text(input, "goal_text")?,
+        files: crate::goal::parse_opt_files(input, "goal_files")?,
+    };
     if let Some(target) = resolve_live(hub, q, None)? {
+        if prompt.is_some() && target.id == s.id {
+            return Err("Error: that is your own session; choose another session.".into());
+        }
         let (name, status) = {
             let st = target.lock();
             (st.info.name.clone(), st.info.status.clone())
@@ -890,10 +995,17 @@ async fn resume_session(
             target.id,
             status_word(&status),
         );
+        if apply_resume_goal(
+            hub,
+            &target,
+            &caller_cfg,
+            &agent,
+            &caller_cwd,
+            goal_update,
+        )? {
+            out.push_str(" Updated goal.");
+        }
         let meta = if let Some(text) = prompt {
-            if target.id == s.id {
-                return Err("Error: that is your own session; choose another session.".into());
-            }
             let (msg_id, queued) = deliver(hub, s, &target, text);
             out.push_str(&format!(" Delivered prompt (message id {msg_id})."));
             if queued {
@@ -923,6 +1035,16 @@ async fn resume_session(
         "Resumed session \"{name}\" (id {}) (agent {r_agent}, cwd {cwd}).",
         resumed.id
     );
+    if apply_resume_goal(
+        hub,
+        &resumed,
+        &caller_cfg,
+        &agent,
+        &caller_cwd,
+        goal_update,
+    )? {
+        out.push_str(" Updated goal.");
+    }
     let meta = if let Some(text) = prompt {
         let (msg_id, queued) = deliver(hub, s, &resumed, text);
         out.push_str(&format!(" Delivered prompt (message id {msg_id})."));

@@ -104,14 +104,15 @@ bool SessionController::isActivelyWorking() const
 
 QCoro::Task<SessionController::Result<void>> SessionController::create(QString cwd,
                                                                        std::optional<QString> agent,
-                                                                       std::optional<proto::ModelRef> model)
+                                                                       std::optional<proto::ModelRef> model,
+                                                                       std::optional<proto::SessionGoal> goal)
 {
 	if(isReadOnly())
 	{
 		co_return readOnlyError();
 	}
 	const QPointer<SessionController> self(this); // the controller can be gone when the answer arrives
-	const auto created = co_await m_backend.client().createSession(std::move(cwd), std::move(agent), std::move(model));
+	const auto created = co_await m_backend.client().createSession(std::move(cwd), std::move(agent), std::move(model), std::move(goal));
 	if(const std::optional<Result<void>> failed = failureOf(self, created))
 	{
 		co_return *failed;
@@ -119,7 +120,9 @@ QCoro::Task<SessionController::Result<void>> SessionController::create(QString c
 	co_return co_await attach(created->id);
 }
 
-QCoro::Task<SessionController::Result<void>> SessionController::attach(QString sessionId, bool foreground)
+QCoro::Task<SessionController::Result<void>> SessionController::attach(QString sessionId,
+                                                                       bool foreground,
+                                                                       std::optional<proto::GoalUpdate> goal)
 {
 	if(isReadOnly())
 	{
@@ -128,7 +131,7 @@ QCoro::Task<SessionController::Result<void>> SessionController::attach(QString s
 	const QPointer<SessionController> self(this); // the controller can be gone when the answer arrives
 	const bool onlyModeChanges = m_attached && sessionId == m_sessionId;
 	const int limit = static_cast<int>(m_model.pageSize());
-	const auto snapshot = co_await m_backend.client().attach(sessionId, foreground, limit);
+	const auto snapshot = co_await m_backend.client().attach(sessionId, foreground, limit, std::move(goal));
 	if(const std::optional<Result<void>> failed = failureOf(self, snapshot))
 	{
 		co_return *failed;

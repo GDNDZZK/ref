@@ -32,6 +32,8 @@ QString senderOf(const proto::MessageSource& source)
 		return Text::tr("Summary");
 	case Kind::Shell:
 		return Text::tr("Shell");
+	case Kind::Instructions:
+		return Text::tr("Instructions");
 	}
 	Q_UNREACHABLE_RETURN(QString());
 }
@@ -47,7 +49,11 @@ QueueModel::Entry QueueModel::entryOf(const proto::Message& message)
 {
 	Entry entry;
 	entry.id = message.id;
+	const bool fromSession = message.source.kind == proto::MessageSource::Kind::Peer
+	                         || message.source.kind == proto::MessageSource::Kind::Spawn;
 	entry.sender = senderOf(message.source);
+	entry.senderId = fromSession ? message.source.fromId : QString();
+	entry.senderName = fromSession ? message.source.fromName : QString();
 	entry.removable = message.source.kind == proto::MessageSource::Kind::Human;
 	QStringList texts;
 	for(const proto::Part& part : message.parts)
@@ -118,7 +124,11 @@ void QueueModel::setMessages(const QList<proto::Message>& messages)
 			m_entries.insert(row, entries[row]);
 			endInsertRows();
 		}
-		else if(m_entries[row].text != entries[row].text || m_entries[row].imageCount != entries[row].imageCount)
+		else if(m_entries[row].text != entries[row].text
+		        || m_entries[row].imageCount != entries[row].imageCount
+		        || m_entries[row].sender != entries[row].sender
+		        || m_entries[row].senderId != entries[row].senderId
+		        || m_entries[row].senderName != entries[row].senderName)
 		{
 			m_entries[row] = entries[row];
 			emit dataChanged(index(static_cast<int>(row)), index(static_cast<int>(row)));
@@ -177,6 +187,10 @@ QVariant QueueModel::data(const QModelIndex& index, int role) const
 		return entry.imageCount;
 	case SenderRole:
 		return entry.sender;
+	case SenderIdRole:
+		return entry.senderId;
+	case SenderNameRole:
+		return entry.senderName;
 	case RemovableRole:
 		return entry.removable;
 	case RemovingRole:
@@ -192,6 +206,8 @@ QHash<int, QByteArray> QueueModel::roleNames() const
 	        {TextRole, "text"},
 	        {ImageCountRole, "imageCount"},
 	        {SenderRole, "sender"},
+	        {SenderIdRole, "senderId"},
+	        {SenderNameRole, "senderName"},
 	        {RemovableRole, "removable"},
 	        {RemovingRole, "removing"}};
 }

@@ -51,6 +51,7 @@ pub mod cmd {
     pub const PIN: &str = "pin";
     pub const JUMP: &str = "jump";
     pub const UPDATE: &str = "update";
+    pub const GOAL: &str = "goal";
 }
 
 fn cwd_basename(cwd: &str) -> Option<&str> {
@@ -102,6 +103,7 @@ pub(crate) fn placeholder_info(sid: &str, cwd: &str) -> SessionInfo {
         last_error: None,
         pinned_at: None,
         closed_at: None,
+        goal: None,
     }
 }
 

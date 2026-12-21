@@ -2,7 +2,7 @@
 //! skills, MCP instructions. Built once per session and cached (stable bytes => prompt cache hits).
 
 use ref_config::Config;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Instruction and skill files above this size are ignored.
@@ -101,7 +101,7 @@ fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn xml_escape(s: &str) -> String {
+pub(crate) fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -214,6 +214,14 @@ pub(crate) fn instructions(
         }
     }
     out
+}
+
+/// Canonical paths of all instruction files loaded into the system prompt.
+pub(crate) fn instruction_paths(cfg: &Config, cwd: &Path, home: Option<&Path>) -> HashSet<PathBuf> {
+    instructions(cfg, cwd, home)
+        .into_iter()
+        .map(|(p, _)| dunce::canonicalize(&p).unwrap_or(p))
+        .collect()
 }
 
 /// Expand an absolute glob pattern into matching files (sorted).

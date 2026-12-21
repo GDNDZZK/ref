@@ -7,6 +7,7 @@ import type { CompactionBlock } from '../model/blocks.ts'
 import { formatClock } from '../model/format.ts'
 import Chevron from './Chevron.vue'
 import CopyArea from './CopyArea.vue'
+import GoalInjectionHint from './GoalInjectionHint.vue'
 import Icon from './Icon.vue'
 import RichContent from './RichContent.vue'
 
@@ -48,6 +49,12 @@ function toggle(): void {
         </CopyArea>
       </div>
     </div>
+    <GoalInjectionHint
+      v-if="block.goalContext"
+      :goal-context="block.goalContext"
+      :block-key="block.key"
+      class="goal-hint"
+    />
   </div>
 </template>
 
@@ -111,5 +118,9 @@ function toggle(): void {
   border-left: 2px solid var(--accent);
   color: var(--text-muted);
   font-size: 13px;
+}
+
+.goal-hint {
+  margin-top: 8px;
 }
 </style>

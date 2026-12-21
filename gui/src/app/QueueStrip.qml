@@ -15,6 +15,7 @@ Rectangle {
 
 	required property var model
 	property bool readOnly: false
+	property var knownSessions: ({})
 	readonly property real targetHeight: Math.min(list.count, queueMaxRows) * queueRowHeight
 	property bool ready: false
 
@@ -53,6 +54,7 @@ Rectangle {
 			iconSize: strip.iconSize
 			removingOpacity: strip.removingOpacity
 			readOnly: strip.readOnly
+			knownSessions: strip.knownSessions
 			onWithdrawRequested: strip.withdrawRequested(index)
 		}
 	}

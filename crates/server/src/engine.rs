@@ -494,6 +494,7 @@ async fn run_loop(
         } else {
             prep
         };
+        crate::goal::inject_for_epoch(hub, s, prep.cfg.images_auto_resize).await;
         let msg_id = match stream_with_retry(hub, s, &prep, cancel, retry_now).await {
             Ok(id) => id,
             Err(o) => return o,
@@ -511,6 +512,9 @@ async fn run_loop(
         };
         if has_tools {
             execute_batch(hub, s, &prep, &msg_id, cancel).await;
+            if !cancel.is_cancelled() {
+                crate::instructions::inject_after_batch(hub, s, &prep, &msg_id);
+            }
             crate::ops::persist(hub, s);
             if cancel.is_cancelled() {
                 return Outcome::Aborted;
@@ -564,14 +568,19 @@ fn apply_pending_compact(hub: &Arc<Hub>, s: &Arc<Session>, prep: &Prep) {
 }
 
 /// Text of the one-time recommend-compaction notice.
-fn context_notice_text(c: &ref_proto::ContextUsage) -> String {
+fn context_notice_text(c: &ref_proto::ContextUsage, has_todo: bool) -> String {
     let pct = if c.max > 0 {
         c.used as f64 * 100.0 / c.max as f64
     } else {
         0.0
     };
+    let action = if has_todo {
+        "At a good moment (e.g. after finishing the current step), update the todo list first if needed, then call compact_context with a thorough summary to continue with a fresh context."
+    } else {
+        "At a good moment (e.g. after finishing the current step), call compact_context with a thorough summary to continue with a fresh context."
+    };
     format!(
-        "[Context notice] This conversation has used {} of {} tokens ({pct:.0}%), past the recommended compaction point ({} tokens). At a good moment (e.g. after finishing the current step), call compact_context with a thorough summary to continue with a fresh context.",
+        "[Context notice] This conversation has used {} of {} tokens ({pct:.0}%), past the recommended compaction point ({} tokens). {action}",
         c.used, c.max, c.recommend
     )
 }
@@ -590,9 +599,10 @@ fn context_notice(hub: &Arc<Hub>, s: &Arc<Session>, prep: &Prep) {
         {
             return;
         }
+        let has_todo = prep.tools.iter().any(|e| e.def.name == toolset::TODO);
         let msg = user_message(
             MessageSource::Reminder,
-            context_notice_text(&st.info.context),
+            context_notice_text(&st.info.context, has_todo),
             vec![],
         );
         hub.emit_message(&s.id, &msg);

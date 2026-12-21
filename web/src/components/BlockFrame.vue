@@ -21,6 +21,7 @@ const props = defineProps<{
   reasoning: boolean
   sessionMessage?: boolean
   compaction?: boolean
+  instructions?: boolean
 }>()
 
 const frame = useTemplateRef<HTMLElement>('frame')
@@ -79,7 +80,7 @@ function enter(element: HTMLElement): void {
   <div
     ref="frame"
     class="frame"
-    :class="{ stale, meta, reasoning, 'session-message': sessionMessage, compaction }"
+    :class="{ stale, meta, reasoning, 'session-message': sessionMessage, compaction, instructions }"
   >
     <div ref="column" class="column"><slot /></div>
   </div>
@@ -105,8 +106,9 @@ function enter(element: HTMLElement): void {
   margin-bottom: var(--session-message-after-gap);
 }
 
-/* Compaction dividers have no trailing meta row, so keep a tight gap below. */
-.frame.compaction:has(+ .frame) {
+/* Compaction dividers and instruction pills have no trailing meta row, so keep a tight gap below. */
+.frame.compaction:has(+ .frame),
+.frame.instructions:has(+ .frame) {
   margin-bottom: var(--session-message-after-gap);
 }
 

@@ -71,6 +71,7 @@ pub fn info() -> SessionInfo {
         last_error: None,
         pinned_at: None,
         closed_at: None,
+        goal: None,
     }
 }
 
@@ -362,6 +363,7 @@ fn message(id: &str, role: Role, source: MessageSource, parts: Vec<Part>) -> Mes
         agent: None,
         usage: None,
         error: None,
+        goal_context: None,
     }
 }
 
@@ -390,6 +392,17 @@ pub fn peer_message() -> Message {
         time: T0 + 30 * SECOND,
     };
     message("msg_peer_01", Role::User, source, vec![text])
+}
+
+pub fn instructions_message() -> Message {
+    let source = MessageSource::Instructions {
+        paths: vec!["/home/user/project/src/AGENTS.md".into()],
+    };
+    let text = Part::Text {
+        text: "Loaded directory instructions for files read in this turn:\n<instructions path=\"/home/user/project/src/AGENTS.md\">\nKeep parser functions pure.\n</instructions>".into(),
+        time: T0 + 30 * SECOND,
+    };
+    message("msg_instr_01", Role::User, source, vec![text])
 }
 
 /// A finished assistant message: reasoning, text and a tool call that is still running.

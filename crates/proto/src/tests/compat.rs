@@ -717,3 +717,131 @@ fn update_requests_and_frames_roundtrip() {
         RELEASE_TARGET.is_some() && !APP_VERSION.contains("-dev")
     );
 }
+
+#[test]
+fn goal_fields_optional_and_roundtrip() {
+    let mut info_val = serde_json::to_value(super::samples::info()).unwrap();
+    assert!(info_val.get("goal").is_none());
+    let legacy_info: SessionInfo = serde_json::from_value(info_val.clone()).unwrap();
+    assert_eq!(legacy_info.goal, None);
+
+    let goal = SessionGoal {
+        text: "Keep tests green".into(),
+        files: vec!["README.md".into()],
+    };
+    assert!(!goal.is_empty());
+    assert!(SessionGoal::default().is_empty());
+    assert!(GoalUpdate::default().is_empty());
+    info_val["goal"] = serde_json::to_value(&goal).unwrap();
+    let parsed_info: SessionInfo = serde_json::from_value(info_val).unwrap();
+    assert_eq!(parsed_info.goal, Some(goal.clone()));
+
+    let mut msg = super::samples::user_message();
+    let msg_val = serde_json::to_value(&msg).unwrap();
+    assert!(msg_val.get("goal_context").is_none());
+    let legacy_msg: Message = serde_json::from_value(msg_val).unwrap();
+    assert_eq!(legacy_msg.goal_context, None);
+
+    let raw_png =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==";
+    msg.goal_context = Some(GoalInjection {
+        text: "<session_goal>\n<text>\nKeep tests green\n</text>\n</session_goal>".into(),
+        images: vec![ImageData::new("image/png", raw_png)],
+    });
+    let stub_id = goal_image_id(&msg.id, 0);
+    assert_eq!(stub_id, format!("{}:g:0", msg.id));
+    assert_eq!(image_message_id(&stub_id), Some(msg.id.as_str()));
+    assert_eq!(parse_goal_image_id(&stub_id), Some((msg.id.as_str(), 0)));
+    assert_eq!(parse_image_id(&stub_id), None);
+    assert_eq!(msg.image(&stub_id).unwrap().data, raw_png);
+    assert_eq!(msg.image(&goal_image_id("other", 0)), None);
+
+    let mut stripped = msg.clone();
+    stripped.strip_image_data();
+    let stub = stripped.image(&stub_id).unwrap();
+    assert!(stub.is_stub());
+    assert_eq!(stub.id.as_deref(), Some(stub_id.as_str()));
+    assert!(stub.size.is_some());
+
+    let create_legacy: ClientFrame = serde_json::from_value(json!({
+        "id": 5,
+        "op": "create_session",
+        "cwd": "/home/user/project",
+    }))
+    .unwrap();
+    assert!(matches!(
+        create_legacy.req,
+        Request::CreateSession { goal: None, .. }
+    ));
+    assert_eq!(
+        serde_json::to_value(&create_legacy).unwrap(),
+        json!({"id": 5, "op": "create_session", "cwd": "/home/user/project"})
+    );
+
+    let attach_legacy: ClientFrame = serde_json::from_value(json!({
+        "id": 6,
+        "op": "attach",
+        "session_id": "ses_1",
+        "foreground": true,
+    }))
+    .unwrap();
+    assert!(matches!(
+        attach_legacy.req,
+        Request::Attach { goal: None, .. }
+    ));
+    assert_eq!(
+        serde_json::to_value(&attach_legacy).unwrap(),
+        json!({"id": 6, "op": "attach", "session_id": "ses_1", "foreground": true})
+    );
+
+    let attach_upd = ClientFrame {
+        id: Some(7),
+        req: Request::Attach {
+            session_id: "ses_1".into(),
+            foreground: true,
+            limit: None,
+            goal: Some(GoalUpdate {
+                text: None,
+                files: Some(vec!["a.md".into()]),
+            }),
+        },
+    };
+    let upd_json = serde_json::to_value(&attach_upd).unwrap();
+    assert_eq!(
+        upd_json,
+        json!({"id": 7, "op": "attach", "session_id": "ses_1", "foreground": true, "goal": {"files": ["a.md"]}})
+    );
+    let upd_back: ClientFrame = serde_json::from_value(upd_json).unwrap();
+    match upd_back.req {
+        Request::Attach { goal, .. } => {
+            assert_eq!(
+                goal,
+                Some(GoalUpdate {
+                    text: None,
+                    files: Some(vec!["a.md".into()]),
+                })
+            );
+        }
+        other => panic!("not attach: {other:?}"),
+    }
+
+    let set_goal = ClientFrame {
+        id: Some(8),
+        req: Request::SetGoal {
+            session_id: "ses_1".into(),
+            goal: Some(goal.clone()),
+        },
+    };
+    let encoded = serde_json::to_string(&set_goal).unwrap();
+    let back: ClientFrame = serde_json::from_str(&encoded).unwrap();
+    match back.req {
+        Request::SetGoal {
+            session_id,
+            goal: parsed_goal,
+        } => {
+            assert_eq!(session_id, "ses_1");
+            assert_eq!(parsed_goal, Some(goal));
+        }
+        other => panic!("not set_goal: {other:?}"),
+    }
+}

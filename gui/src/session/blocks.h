@@ -57,6 +57,9 @@ struct Block
 	QString sender{}; // peer and spawn: the name of the session that sent it
 	QString senderId{}; // peer and spawn: the id of the session that sent it
 	QString peerMessageId{}; // peer: the id of the message in the source session
+	QString goalContextText{}; // injected <session_goal> snapshot on first prompt of an epoch
+	int goalImageCount = 0;
+	QStringList instructionPaths{}; // instructions blocks: loaded AGENTS.md/CLAUDE.md paths
 	qint64 time = 0;
 
 	// Tool blocks.
@@ -107,7 +110,7 @@ struct Block
 };
 
 QString kindName(Block::Kind kind);
-// The names the views get: "human", "peer", "spawn", "reminder", "compaction" or "shell"; empty for none.
+// The names the views get: "human", "peer", "spawn", "reminder", "compaction", "shell" or "instructions"; empty for none.
 QString sourceName(std::optional<proto::MessageSource::Kind> kind);
 std::optional<proto::MessageSource::Kind> sourceKindFromName(QStringView name);
 bool isTurnSourceKind(std::optional<proto::MessageSource::Kind> kind);
@@ -124,6 +127,10 @@ QList<Block> parseRichBlocks(const QString& text);
 // Converts Markdown into the segment list expected by `RichContent.qml`.
 QVariantList buildRichSegments(const QString& sourceText);
 
+// Parses `<session_goal>` XML into [{isText, path, omitted, bytes, body}] entries (falls back to one text entry).
+QVariantList parseGoalSections(const QString& text);
+// Parses `<instructions>` XML into [{path, omitted, bytes, body}] entries (falls back to one entry).
+QVariantList parseInstructionSections(const QString& text);
 // A message without its parts: what the blocks of its parts have in common.
 using MessageHeader = proto::Message;
 

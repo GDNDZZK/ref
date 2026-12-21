@@ -333,7 +333,31 @@ describe('BlockView session-message spacing', () => {
       })
       expect(wrapper.classes()).not.toContain('session-message')
       expect(wrapper.classes()).not.toContain('compaction')
+      expect(wrapper.classes()).not.toContain('instructions')
       wrapper.unmount()
     }
+  })
+
+  it('routes instructions blocks to InstructionsBlock with instructions spacing class', () => {
+    const block: Block = {
+      kind: 'instructions',
+      key: 'i:1',
+      messageId: 'm3',
+      stale: false,
+      streaming: false,
+      paths: ['/repo/src/AGENTS.md'],
+      text: '<instructions path="/repo/src/AGENTS.md">\nRule\n</instructions>',
+      time: 1000,
+    }
+    const wrapper = mount(BlockView, {
+      props: { block, fresh: false, leaving: false },
+      global: { stubs: { InstructionsBlock: true, UserBlock: true } },
+    })
+    expect(wrapper.classes()).toContain('instructions')
+    expect(wrapper.classes()).not.toContain('session-message')
+    expect(wrapper.classes()).not.toContain('compaction')
+    expect(wrapper.findComponent({ name: 'InstructionsBlock' }).exists()).toBe(true)
+    expect(wrapper.findComponent({ name: 'UserBlock' }).exists()).toBe(false)
+    wrapper.unmount()
   })
 })

@@ -224,7 +224,7 @@ describe('ToolBody peer layout', () => {
     )
     statusMount.workspace.onFrame({
       kind: 'sessions',
-      sessions: [info({ id: 'ses_worker', name: 'worker-1' })],
+      sessions: [info({ id: 'ses_worker', name: 'worker-1', title: '' })],
     })
     await statusMount.wrapper.vm.$nextTick()
     const statusSpy = vi.spyOn(statusMount.workspace, 'openSession').mockResolvedValue(undefined)
@@ -335,6 +335,45 @@ describe('ToolBody peer layout', () => {
     expect(notices.notices).toEqual([])
     expect(wrapper.find('button.peer-link').exists()).toBe(false)
     wrapper.unmount()
+  })
+
+  it('syncs peerLabel with sessionLabel across tools and updates reactively', async () => {
+    const { wrapper, workspace } = mountToolBody(makeToolBlock())
+    expect(wrapper.find('.peer').text()).toBe('worker-1')
+
+    workspace.history = [info({ id: 'ses_worker', name: 'worker-1', title: 'History Worker', live: false })]
+    await nextTick()
+    expect(wrapper.get('button.peer-link').text()).toBe('History Worker')
+
+    const liveWorker = info({ id: 'ses_worker', name: 'worker-1', title: 'Live Worker' })
+    workspace.onFrame({ kind: 'sessions', sessions: [liveWorker] })
+    await nextTick()
+    expect(wrapper.get('button.peer-link').text()).toBe('Live Worker')
+
+    workspace.onFrame({
+      kind: 'event',
+      session_id: 'ses_worker',
+      event: { type: 'info', info: { ...liveWorker, title: 'Renamed Worker' } },
+    })
+    await nextTick()
+    expect(wrapper.get('button.peer-link').text()).toBe('Renamed Worker')
+    wrapper.unmount()
+
+    const createMount = mountToolBody(
+      makeToolBlock({
+        name: 'create_session',
+        input: { name: 'helper', prompt: 'go' },
+        output: 'Created session "helper" (id ses_child).',
+        meta: { session_id: 'ses_child' },
+      }),
+    )
+    createMount.workspace.onFrame({
+      kind: 'sessions',
+      sessions: [info({ id: 'ses_child', name: 'helper', title: 'Spawned Helper' })],
+    })
+    await nextTick()
+    expect(createMount.wrapper.get('button.peer-link').text()).toBe('Spawned Helper')
+    createMount.wrapper.unmount()
   })
 })
 
@@ -907,5 +946,78 @@ describe('ToolBody horizontal scroll previews', () => {
     expect(sectionSource).toMatch(/\.section\s*\{[^}]*min-width:\s*0;/s)
     expect(bodySource).toMatch(/\.body\s*\{[^}]*min-width:\s*0;/s)
     expect(bodySource).toMatch(/\.file\s*\{[^}]*min-width:\s*0;[^}]*text-overflow:\s*ellipsis;/s)
+  })
+})
+
+describe('ToolBody session goal section', () => {
+  it('renders goal_text and goal_files between target link and prompt quote on create_session', () => {
+    const { wrapper } = mountToolBody(
+      makeToolBlock({
+        name: 'create_session',
+        input: {
+          name: 'helper',
+          goal_text: 'Keep API strictly typed',
+          goal_files: ['/repo/docs/spec.md', '/repo/src/index.ts'],
+          prompt: 'Start working',
+        },
+        output: 'Created session "helper" (id ses_child).',
+        meta: { session_id: 'ses_child' },
+      }),
+    )
+
+    const peerEl = wrapper.get('.peer').element
+    const goalEl = wrapper.get('.peer-goal').element
+    const quoteEl = wrapper.get('blockquote.quote').element
+    expect(peerEl.compareDocumentPosition(goalEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(goalEl.compareDocumentPosition(quoteEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(wrapper.get('.peer-goal-header').text()).toBe('Goal')
+    expect(wrapper.get('.peer-goal-text').text()).toBe('Keep API strictly typed')
+    const files = wrapper.findAll('.peer-goal-file')
+    expect(files).toHaveLength(2)
+    expect(files[0]?.attributes('title')).toBe('/repo/docs/spec.md')
+    expect(files[0]?.text()).toBe('/repo/docs/spec.md')
+    expect(files[1]?.attributes('title')).toBe('/repo/src/index.ts')
+    wrapper.unmount()
+  })
+
+  it('renders localized label on resume_session and omits missing goal sections', () => {
+    const filesOnly = mountToolBody(
+      makeToolBlock({
+        name: 'resume_session',
+        input: {
+          session: 'helper',
+          goal_files: ['  /repo/plan.md  ', ''],
+          prompt: 'Continue',
+        },
+        output: 'Resumed session "helper" (id ses_child).',
+        meta: { session_id: 'ses_child' },
+      }),
+      'zh-CN',
+    )
+    expect(filesOnly.wrapper.get('.peer-goal-header').text()).toBe('目标')
+    expect(filesOnly.wrapper.find('.peer-goal-text').exists()).toBe(false)
+    expect(filesOnly.wrapper.findAll('.peer-goal-file')).toHaveLength(1)
+    expect(filesOnly.wrapper.get('.peer-goal-file').attributes('title')).toBe('/repo/plan.md')
+    filesOnly.wrapper.unmount()
+
+    const empty = mountToolBody(
+      makeToolBlock({
+        name: 'create_session',
+        input: { name: 'helper', goal_text: '   ', goal_files: [], prompt: 'Go' },
+        output: 'Created session "helper" (id ses_child).',
+        meta: { session_id: 'ses_child' },
+      }),
+    )
+    expect(empty.wrapper.find('.peer-goal').exists()).toBe(false)
+    empty.wrapper.unmount()
+
+    const sendMsg = mountToolBody(
+      makeToolBlock({
+        name: 'send_message',
+        input: { to: 'worker-1', goal_text: 'Should not show', message: 'Hi' },
+      }),
+    )
+    expect(sendMsg.wrapper.find('.peer-goal').exists()).toBe(false)
+    sendMsg.wrapper.unmount()
   })
 })

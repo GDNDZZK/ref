@@ -24,14 +24,44 @@ Block {
 	required property bool expanded
 	required property var richBlocks
 	required property bool followedByReasoning
+	required property string goalContextText
+	required property int goalImageCount
+	required property var goalEntries
+	required property var instructionPaths
+	required property var instructionEntries
 
 	readonly property bool isCompaction: source === MessageSource.compaction
 	readonly property bool isShell: source === MessageSource.shell
+	readonly property bool isInstructions: source === MessageSource.instructions
 	readonly property bool isSessionMessage: source === MessageSource.peer || source === MessageSource.spawn
+	readonly property bool hasGoalContext: goalContextText !== "" || goalImageCount > 0
+	readonly property string goalSummaryLabel: goalImageCount <= 0
+		? qsTr("Goal injected")
+		: (goalImageCount === 1
+			? qsTr("Goal injected · 1 image")
+			: qsTr("Goal injected · %1 images").arg(goalImageCount))
+	readonly property var effectiveInstructionPaths: {
+		const paths = block.instructionPaths ?? []
+		if (paths.length > 0)
+			return paths
+		return (block.instructionEntries ?? []).map(entry => entry.path ?? "").filter(p => p !== "")
+	}
+	readonly property string instructionsSummary: {
+		const paths = block.effectiveInstructionPaths
+		if (paths.length === 0)
+			return ""
+		const first = block.shortPath(paths[0])
+		return paths.length === 1 ? first : (first + " +" + (paths.length - 1))
+	}
+	readonly property string instructionsTooltip: block.effectiveInstructionPaths.join("\n")
+	property bool goalExpanded: false
 	readonly property string resolvedSenderId: isSessionMessage && block.chat ? block.chat.resolveSessionId(block.senderId) : ""
+	readonly property string senderDisplay: isSessionMessage && block.chat
+		? block.chat.resolveSessionLabel(block.senderId, block.sender)
+		: block.sender
 	readonly property bool hasSessionLink: isSessionMessage && resolvedSenderId !== ""
-	readonly property bool canJumpToSender: hasSessionLink && sender !== ""
-	readonly property bool hasMarker: source !== MessageSource.human && !isCompaction
+	readonly property bool canJumpToSender: hasSessionLink && senderDisplay !== ""
+	readonly property bool hasMarker: source !== MessageSource.human && !isCompaction && !isInstructions
 	readonly property int markerBarWidth: 3
 	readonly property int markerGap: 10
 	readonly property int headerGap: 6
@@ -47,7 +77,27 @@ Block {
 		: ""
 	property bool ready: false
 	folding: summaryAnim.running || sessionBodyAnim.running
-	defaultBottomGap: (isCompaction || (isSessionMessage && followedByReasoning)) ? Theme.sessionMessageAfterGap : Theme.blockSpacing
+	defaultBottomGap: (isCompaction || isInstructions || (isSessionMessage && followedByReasoning)) ? Theme.sessionMessageAfterGap : Theme.blockSpacing
+	function shortPath(path) {
+		if (typeof path !== "string" || path === "")
+			return ""
+		const normalized = path.replace(/\\/g, "/").replace(/\/+$/, "")
+		const parts = normalized.split("/").filter(p => p.length > 0)
+		if (parts.length === 0)
+			return path
+		if (parts.length <= 2)
+			return parts.join("/")
+		return parts[parts.length - 2] + "/" + parts[parts.length - 1]
+	}
+	function omittedLabel(code) {
+		if (code === "too_large")
+			return qsTr("too large")
+		if (code === "budget_exceeded")
+			return qsTr("budget exceeded")
+		if (code === "unreadable")
+			return qsTr("unreadable")
+		return qsTr("omitted")
+	}
 	function ensureSenderLookup() {
 		if (isSessionMessage && senderId !== "" && !hasSessionLink && block.chat && typeof block.chat.requestSessionLookup === "function")
 			block.chat.requestSessionLookup(senderId)
@@ -69,8 +119,8 @@ Block {
 
 	// Who the message is from, as its header says it, by source.
 	readonly property var markers: ({
-		[MessageSource.peer]: { title: qsTr("message from \"%1\"").arg(sender), icon: "chat-send", color: Theme.info, textColor: Theme.infoText },
-		[MessageSource.spawn]: { title: qsTr("created by \"%1\"").arg(sender), icon: "chat-plus", color: Theme.info, textColor: Theme.infoText },
+		[MessageSource.peer]: { title: qsTr("message from \"%1\"").arg(senderDisplay), icon: "chat-send", color: Theme.info, textColor: Theme.infoText },
+		[MessageSource.spawn]: { title: qsTr("created by \"%1\"").arg(senderDisplay), icon: "chat-plus", color: Theme.info, textColor: Theme.infoText },
 		[MessageSource.shell]: { title: qsTr("shell"), icon: "terminal", color: Theme.warning, textColor: Theme.warningText },
 		[MessageSource.reminder]: { title: qsTr("reminder"), icon: "retry", color: Theme.warning, textColor: Theme.warningText }
 	})
@@ -256,7 +306,7 @@ Block {
 			readonly property real contentWidth: Math.max(0, block.columnWidth - 2 * horizontalPadding - markerIndent)
 			readonly property real textWidth: Math.max(message.width, markerRow.visible ? markerRow.width : 0)
 
-			visible: !block.isCompaction
+			visible: !block.isCompaction && !block.isInstructions
 			width: block.isSessionMessage ? block.columnWidth : (markerIndent + textWidth + 2 * horizontalPadding)
 			height: block.isSessionMessage
 				? (sessionHeader.height + sessionBody.height + 2 * verticalPadding)
@@ -300,14 +350,14 @@ Block {
 
 			ProseText {
 				id: message
-				visible: !block.isCompaction && !block.isSessionMessage
+				visible: !block.isCompaction && !block.isInstructions && !block.isSessionMessage
 				x: bubble.horizontalPadding + bubble.markerIndent
 				y: bubble.verticalPadding + (markerRow.visible ? markerRow.height + block.headerGap : 0)
 				width: Math.min(implicitWidth, bubble.contentWidth)
 				textFormat: block.isShell ? TextEdit.MarkdownText : TextEdit.PlainText
-				text: (block.isShell || block.isCompaction || block.isSessionMessage) ? "" : block.content
+				text: (block.isShell || block.isCompaction || block.isInstructions || block.isSessionMessage) ? "" : block.content
 				markdownSource: block.isShell ? block.content : ""
-				highlightImageTokens: !block.isShell && !block.isCompaction && !block.isSessionMessage
+				highlightImageTokens: !block.isShell && !block.isCompaction && !block.isInstructions && !block.isSessionMessage
 				font.family: block.isShell ? Theme.monoFamily : font.family
 			}
 
@@ -375,7 +425,7 @@ Block {
 						width: Math.min(senderTitle.implicitWidth, sessionHeader.maxSenderWidth)
 						height: headerRow.height
 						Accessible.role: block.canJumpToSender ? Accessible.Button : Accessible.StaticText
-						Accessible.name: block.sender !== "" ? block.sender : block.marker.title
+						Accessible.name: block.senderDisplay !== "" ? block.senderDisplay : block.marker.title
 						Accessible.description: block.canJumpToSender ? qsTr("Jump to source session") : ""
 
 						Text {
@@ -384,7 +434,7 @@ Block {
 							anchors.verticalCenter: parent.verticalCenter
 							width: parent.width
 							elide: Text.ElideRight
-							text: block.sender
+							text: block.senderDisplay
 							color: block.marker.textColor
 							font.pixelSize: Theme.smallFontSize
 							font.bold: true
@@ -535,6 +585,394 @@ Block {
 						})
 					}
 					onActiveChanged: if (!active) sessionBody.bodyLoaded = false
+				}
+			}
+		}
+
+		Column {
+			id: instructionsIndicator
+			objectName: "instructionsIndicator"
+			visible: block.isInstructions
+			width: parent.width
+			spacing: 4
+
+			Rectangle {
+				id: instructionsChip
+				objectName: "instructionsToggle"
+				width: Math.min(instructionsIndicator.width, instructionsRow.implicitWidth + 20)
+				height: 24
+				radius: height / 2
+				color: instructionsHover.hovered ? Theme.surfaceHover : Theme.surface
+				border.color: Theme.border
+
+				Behavior on color { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+
+				Row {
+					id: instructionsRow
+					anchors.centerIn: parent
+					spacing: 6
+					readonly property real staticWidth: instructionsIcon.width
+						+ instructionsLabel.implicitWidth
+						+ (instructionsDot.visible ? instructionsDot.implicitWidth : 0)
+						+ instructionsChevron.implicitWidth
+						+ (instructionsDot.visible ? 4 : 2) * spacing
+
+					Icon {
+						id: instructionsIcon
+						anchors.verticalCenter: parent.verticalCenter
+						name: "file-text"
+						size: 16
+						color: Theme.textMuted
+					}
+					Text {
+						id: instructionsLabel
+						textFormat: Text.PlainText
+						anchors.verticalCenter: parent.verticalCenter
+						text: qsTr("Loaded instructions")
+						color: Theme.textMuted
+						font.pixelSize: Theme.smallFontSize
+					}
+					Text {
+						id: instructionsDot
+						visible: block.instructionsSummary !== ""
+						textFormat: Text.PlainText
+						anchors.verticalCenter: parent.verticalCenter
+						text: "\u00b7"
+						color: Theme.textMuted
+						font.pixelSize: Theme.smallFontSize
+					}
+					Text {
+						id: instructionsSummaryText
+						objectName: "instructionsSummaryText"
+						visible: block.instructionsSummary !== ""
+						textFormat: Text.PlainText
+						anchors.verticalCenter: parent.verticalCenter
+						width: Math.min(implicitWidth, Math.max(0, instructionsIndicator.width - 20 - instructionsRow.staticWidth))
+						text: block.instructionsSummary
+						color: Theme.textMuted
+						font.family: Theme.monoFamily
+						font.pixelSize: Theme.smallFontSize
+						elide: Text.ElideMiddle
+					}
+					Chevron {
+						id: instructionsChevron
+						anchors.verticalCenter: parent.verticalCenter
+						rotation: block.expanded ? 90 : 0
+						Behavior on rotation { NumberAnimation { duration: Motion.standard; easing.type: Motion.ease } }
+					}
+				}
+
+				HoverHandler { id: instructionsHover; cursorShape: Qt.PointingHandCursor }
+				TapHandler { onTapped: block.toggleExpanded() }
+				PlainToolTip {
+					visible: instructionsHover.hovered && block.instructionsTooltip !== ""
+					text: block.instructionsTooltip
+				}
+				Accessible.role: Accessible.Button
+				Accessible.name: block.instructionsSummary !== ""
+					? (qsTr("Loaded instructions") + " \u00b7 " + block.instructionsSummary)
+					: qsTr("Loaded instructions")
+			}
+
+			Rectangle {
+				id: instructionsPanel
+				objectName: "instructionsPanel"
+				visible: block.isInstructions && block.expanded
+				width: parent.width
+				implicitHeight: instructionsLoader.item ? (instructionsLoader.item as Item).implicitHeight + 20 : 0
+				radius: Theme.radiusSmall
+				color: Theme.surface
+				border.color: Theme.border
+
+				Loader {
+					id: instructionsLoader
+					x: 12
+					y: 10
+					width: Math.max(0, parent.width - 24)
+					active: block.isInstructions && block.expanded
+
+					sourceComponent: Column {
+						id: instructionsEntriesColumn
+						width: instructionsLoader.width
+						spacing: 10
+
+						Repeater {
+							model: block.instructionEntries ?? []
+
+							delegate: Column {
+								id: instrEntry
+								required property var modelData
+								required property int index
+								width: instructionsEntriesColumn.width
+								spacing: 6
+
+								Rectangle {
+									visible: instrEntry.index > 0
+									width: instrEntry.width
+									height: 1
+									color: Theme.border
+								}
+
+								Row {
+									id: instrEntryHeader
+									readonly property string omittedCode: instrEntry.modelData.omitted ?? ""
+									readonly property real byteCount: Number(instrEntry.modelData.bytes ?? 0)
+									readonly property bool hasOmittedSize: omittedCode !== "" && isFinite(byteCount) && byteCount > 0
+									visible: (instrEntry.modelData.path ?? "") !== ""
+									width: instrEntry.width
+									spacing: 6
+
+									Icon {
+										id: instrEntryIcon
+										anchors.verticalCenter: parent.verticalCenter
+										name: "file-text"
+										size: 16
+										color: Theme.textMuted
+									}
+									Text {
+										id: instrEntryPath
+										objectName: "instructionEntryPath"
+										textFormat: Text.PlainText
+										anchors.verticalCenter: parent.verticalCenter
+										width: Math.min(implicitWidth, Math.max(0, instrEntryHeader.width - instrEntryIcon.width - instrEntryHeader.spacing - (instrOmittedBadge.visible ? instrOmittedBadge.width + instrEntryHeader.spacing : 0) - (instrOmittedBytes.visible ? instrOmittedBytes.width + instrEntryHeader.spacing : 0)))
+										text: instrEntry.modelData.path ?? ""
+										color: Theme.text
+										font.family: Theme.monoFamily
+										font.pixelSize: Theme.smallFontSize
+										elide: Text.ElideMiddle
+									}
+									Rectangle {
+										id: instrOmittedBadge
+										objectName: "instructionEntryOmittedBadge"
+										visible: instrEntryHeader.omittedCode !== ""
+										anchors.verticalCenter: parent.verticalCenter
+										width: instrOmittedLabel.implicitWidth + 10
+										height: 18
+										radius: Theme.radiusSmall
+										color: Theme.warningSurface
+										border.color: Theme.warningBorder
+
+										Text {
+											id: instrOmittedLabel
+											textFormat: Text.PlainText
+											anchors.centerIn: parent
+											text: block.omittedLabel(instrEntryHeader.omittedCode)
+											color: Theme.warningText
+											font.pixelSize: Theme.microFontSize
+										}
+									}
+									Text {
+										id: instrOmittedBytes
+										objectName: "instructionEntryOmittedBytes"
+										visible: instrEntryHeader.hasOmittedSize
+										textFormat: Text.PlainText
+										anchors.verticalCenter: parent.verticalCenter
+										text: instrEntryHeader.hasOmittedSize ? Format.bytes(instrEntryHeader.byteCount) : ""
+										color: Theme.textMuted
+										font.pixelSize: Theme.smallFontSize
+									}
+								}
+
+								ProseText {
+									objectName: "instructionEntryText"
+									width: instrEntry.width
+									visible: (instrEntry.modelData.body ?? "") !== ""
+									textFormat: TextEdit.MarkdownText
+									markdownSource: instrEntry.modelData.body ?? ""
+									color: Theme.textMuted
+									font.pixelSize: Theme.compactFontSize
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+
+		Column {
+			id: goalIndicator
+			objectName: "goalContextIndicator"
+			visible: block.hasGoalContext
+			width: parent.width
+			spacing: 4
+
+			Rectangle {
+				id: goalChip
+				objectName: "goalContextToggle"
+				width: goalRow.implicitWidth + 20
+				height: 24
+				radius: height / 2
+				color: goalHover.hovered ? Theme.surfaceHover : Theme.surface
+				border.color: Theme.border
+
+				Behavior on color { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+
+				Row {
+					id: goalRow
+					anchors.centerIn: parent
+					spacing: 6
+
+					Icon {
+						anchors.verticalCenter: parent.verticalCenter
+						name: "todo"
+						size: 16
+						color: Theme.textMuted
+					}
+					Text {
+						textFormat: Text.PlainText
+						anchors.verticalCenter: parent.verticalCenter
+						text: block.goalSummaryLabel
+						color: Theme.textMuted
+						font.pixelSize: Theme.smallFontSize
+					}
+					Chevron {
+						anchors.verticalCenter: parent.verticalCenter
+						rotation: block.goalExpanded ? 90 : 0
+						Behavior on rotation { NumberAnimation { duration: Motion.standard; easing.type: Motion.ease } }
+					}
+				}
+
+				HoverHandler { id: goalHover; cursorShape: Qt.PointingHandCursor }
+				TapHandler { onTapped: block.goalExpanded = !block.goalExpanded }
+				Accessible.role: Accessible.Button
+				Accessible.name: block.goalSummaryLabel
+			}
+
+			Rectangle {
+				id: goalPanel
+				objectName: "goalContextPanel"
+				visible: block.hasGoalContext && block.goalExpanded
+				width: parent.width
+				implicitHeight: goalLoader.item ? (goalLoader.item as Item).implicitHeight + 16 : 0
+				radius: Theme.radiusSmall
+				color: Theme.surface
+				border.color: Theme.border
+
+				Loader {
+					id: goalLoader
+					x: 10
+					y: 8
+					width: Math.max(0, parent.width - 20)
+					active: block.hasGoalContext && block.goalExpanded
+
+					sourceComponent: Column {
+						id: goalEntriesColumn
+						width: goalLoader.width
+						spacing: 10
+
+						Repeater {
+							model: block.goalEntries ?? []
+
+							delegate: Column {
+								id: goalEntry
+								required property var modelData
+								required property int index
+								width: goalEntriesColumn.width
+								spacing: 6
+
+								Rectangle {
+									visible: goalEntry.index > 0
+									width: goalEntry.width
+									height: 1
+									color: Theme.border
+								}
+
+								Row {
+									id: goalEntryHeader
+									readonly property string omittedCode: goalEntry.modelData.omitted ?? ""
+									readonly property real byteCount: Number(goalEntry.modelData.bytes ?? 0)
+									readonly property bool hasOmittedSize: omittedCode !== "" && isFinite(byteCount) && byteCount > 0
+									visible: !(goalEntry.modelData.isText === true) && (goalEntry.modelData.path ?? "") !== ""
+									width: goalEntry.width
+									spacing: 6
+
+									Icon {
+										id: goalEntryIcon
+										anchors.verticalCenter: parent.verticalCenter
+										name: "file-text"
+										size: 16
+										color: Theme.textMuted
+									}
+									Text {
+										id: goalEntryPath
+										objectName: "goalEntryPath"
+										textFormat: Text.PlainText
+										anchors.verticalCenter: parent.verticalCenter
+										width: Math.min(implicitWidth, Math.max(0, goalEntryHeader.width - goalEntryIcon.width - goalEntryHeader.spacing - (goalOmittedBadge.visible ? goalOmittedBadge.width + goalEntryHeader.spacing : 0) - (goalOmittedBytes.visible ? goalOmittedBytes.width + goalEntryHeader.spacing : 0)))
+										text: goalEntry.modelData.path ?? ""
+										color: Theme.text
+										font.family: Theme.monoFamily
+										font.pixelSize: Theme.smallFontSize
+										elide: Text.ElideMiddle
+									}
+									Rectangle {
+										id: goalOmittedBadge
+										objectName: "goalEntryOmittedBadge"
+										visible: goalEntryHeader.omittedCode !== ""
+										anchors.verticalCenter: parent.verticalCenter
+										width: goalOmittedLabel.implicitWidth + 10
+										height: 18
+										radius: Theme.radiusSmall
+										color: Theme.warningSurface
+										border.color: Theme.warningBorder
+
+										Text {
+											id: goalOmittedLabel
+											textFormat: Text.PlainText
+											anchors.centerIn: parent
+											text: block.omittedLabel(goalEntryHeader.omittedCode)
+											color: Theme.warningText
+											font.pixelSize: Theme.microFontSize
+										}
+									}
+									Text {
+										id: goalOmittedBytes
+										objectName: "goalEntryOmittedBytes"
+										visible: goalEntryHeader.hasOmittedSize
+										textFormat: Text.PlainText
+										anchors.verticalCenter: parent.verticalCenter
+										text: goalEntryHeader.hasOmittedSize ? Format.bytes(goalEntryHeader.byteCount) : ""
+										color: Theme.textMuted
+										font.pixelSize: Theme.smallFontSize
+									}
+								}
+
+								ProseText {
+									objectName: "goalContextText"
+									width: goalEntry.width
+									visible: (goalEntry.modelData.body ?? "") !== ""
+									textFormat: TextEdit.MarkdownText
+									markdownSource: goalEntry.modelData.body ?? ""
+									color: Theme.textMuted
+									font.pixelSize: Theme.compactFontSize
+								}
+							}
+						}
+
+						Row {
+							id: goalImagesHint
+							objectName: "goalContextImagesHint"
+							visible: block.goalImageCount > 0
+							width: goalEntriesColumn.width
+							spacing: 6
+
+							Icon {
+								anchors.verticalCenter: parent.verticalCenter
+								name: "image"
+								size: 16
+								color: Theme.textMuted
+							}
+							Text {
+								textFormat: Text.PlainText
+								anchors.verticalCenter: parent.verticalCenter
+								text: block.goalImageCount === 1
+									? qsTr("1 image attached")
+									: qsTr("%1 images attached").arg(block.goalImageCount)
+								color: Theme.textMuted
+								font.pixelSize: Theme.smallFontSize
+							}
+						}
+					}
 				}
 			}
 		}

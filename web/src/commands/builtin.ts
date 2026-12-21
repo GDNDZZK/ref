@@ -1,6 +1,7 @@
 // The commands of the app: sessions, view, help, and the conversation commands (undo, copy,
 // thinking, details), which act on the session's ChatSession.
 
+import type { SessionGoal } from '../proto/generated'
 import { translate } from '../i18n/index.ts'
 import { isWorkingSession } from '../shell/sessionRow.ts'
 import { useCommandsStore } from '../stores/commands.ts'
@@ -12,6 +13,7 @@ import { useNoticesStore } from '../stores/notices.ts'
 import { useUpdateStore } from '../stores/update.ts'
 import { useWorkspaceStore } from '../stores/workspace.ts'
 import { IS_MAC } from './platform.ts'
+import { applyGoalAction, GoalCommandError, parseGoalCommand } from './goal.ts'
 import type { Command } from './types.ts'
 
 const hasSession = (sessionId: string) => sessionId !== ''
@@ -36,6 +38,24 @@ function altKey(letter: string, shift = false) {
 
 function argument(usage: string) {
   return { usage }
+}
+
+function formatGoalNotice(goal: SessionGoal | null | undefined): string {
+  const text = (goal?.text ?? '').trim()
+  const files = goal?.files ?? []
+  if (text === '' && files.length === 0) return translate('command.goal.none')
+  const textLine =
+    text === ''
+      ? translate('command.goal.summaryTextNone')
+      : translate('command.goal.summaryText', { text })
+  const lines = [translate('command.goal.summaryTitle'), textLine]
+  if (files.length === 0) {
+    lines.push(translate('command.goal.summaryFilesNone'))
+  } else {
+    lines.push(translate('command.goal.summaryFiles'))
+    for (const file of files) lines.push(`- ${file}`)
+  }
+  return lines.join('\n')
 }
 
 // Finds live sessions by name or id (case-insensitively); `/close-session a b` closes both.
@@ -214,6 +234,35 @@ export function registerBuiltinCommands(): void {
       run: (sessionId, args) => {
         const title = args.trim()
         return title ? workspace.renameSession(sessionId, title) : dialogs.open({ kind: 'rename', sessionId })
+      },
+    }),
+    define({
+      id: 'goal',
+      aliases: ['goals'],
+      args: argument('[show|text|add|files|remove|clear ...]'),
+      enabled: hasSession,
+      run: async (sessionId, args) => {
+        const current = workspace.infoOf(sessionId)?.goal
+        try {
+          const action = parseGoalCommand(args)
+          if (action.kind === 'show') {
+            notices.push('info', formatGoalNotice(current))
+            return
+          }
+          const next = applyGoalAction(current, action)
+          const updated = await workspace.setGoal(sessionId, next)
+          if (!updated) return
+          if (action.kind === 'clear') {
+            if (action.target === 'text') notices.push('info', translate('command.goal.clearedText'))
+            else if (action.target === 'files') notices.push('info', translate('command.goal.clearedFiles'))
+            else notices.push('info', translate('command.goal.cleared'))
+            return
+          }
+          notices.push('info', formatGoalNotice(updated.goal))
+        } catch (error) {
+          if (error instanceof GoalCommandError) throw new Error(translate(error.key, error.params))
+          throw error
+        }
       },
     }),
     define({

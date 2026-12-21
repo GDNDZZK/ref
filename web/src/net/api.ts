@@ -3,6 +3,7 @@
 
 import type {
   ConfigFilesInfo,
+  GoalUpdate,
   ImageData,
   McpServerStatus,
   Message,
@@ -13,6 +14,7 @@ import type {
   ReleaseSummary,
   Request,
   ServerConfigInfo,
+  SessionGoal,
   SessionInfo,
   SessionSnapshot,
   StashGroup,
@@ -163,6 +165,10 @@ export class RefApi {
     return this.sessionResult({ op: 'set_title', session_id: sessionId, title })
   }
 
+  async setGoal(sessionId: string, goal: SessionGoal | null): Promise<SessionInfo> {
+    return this.sessionResult({ op: 'set_goal', session_id: sessionId, ...(goal !== null ? { goal } : {}) })
+  }
+
   async setPinned(sessionId: string, pinned: boolean): Promise<SessionInfo> {
     return this.sessionResult({ op: 'set_pinned', session_id: sessionId, pinned })
   }
@@ -267,7 +273,7 @@ export class RefApi {
   // Does not attach.
   async createSession(
     cwd: string,
-    options: { agent?: string; model?: ModelRef; name?: string } = {},
+    options: { agent?: string; model?: ModelRef; name?: string; goal?: SessionGoal } = {},
   ): Promise<SessionInfo> {
     return this.call(
       {
@@ -276,19 +282,26 @@ export class RefApi {
         agent: options.agent ?? null,
         model: options.model ?? null,
         name: options.name ?? null,
+        ...(options.goal !== undefined ? { goal: options.goal } : {}),
       },
       'session',
     )
   }
 
   // Events for the session follow the returned snapshot.
-  async attach(sessionId: string, foreground: boolean, limit?: number): Promise<SessionSnapshot> {
+  async attach(
+    sessionId: string,
+    foreground: boolean,
+    limit?: number,
+    goal?: GoalUpdate,
+  ): Promise<SessionSnapshot> {
     return this.call(
       {
         op: 'attach',
         session_id: sessionId,
         foreground,
         ...(limit !== undefined ? { limit } : {}),
+        ...(goal !== undefined ? { goal } : {}),
       },
       'snapshot',
     )

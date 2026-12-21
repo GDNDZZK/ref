@@ -1,6 +1,8 @@
 // The window-wide commands: what each one of the CommandRegistry does.
 #include "app/workspace.h"
 
+#include <QDir>
+#include <QRegularExpression>
 #include <algorithm>
 #include <optional>
 
@@ -19,48 +21,206 @@ QString unquote(const QString& text)
 	return trimmed;
 }
 
-QStringList splitArguments(const QString& text)
+bool isEscapableChar(QChar ch, QChar quote)
+{
+	if(!quote.isNull())
+	{
+		return ch == u'"' || ch == u'\'' || ch == u'\\';
+	}
+	return ch == u'\\' || ch == u'"' || ch == u'\'' || ch.isSpace();
+}
+
+std::optional<QStringList> splitArguments(const QString& text)
 {
 	QStringList tokens;
-	qsizetype i = 0;
+	QString current;
+	QChar quote{};
+	bool hasToken = false;
 	const qsizetype n = text.size();
-	while(i < n)
+
+	for(qsizetype i = 0; i < n; ++i)
 	{
-		while(i < n && text[i].isSpace())
+		const QChar ch = text[i];
+		if(!quote.isNull())
 		{
-			++i;
-		}
-		if(i >= n)
-		{
-			break;
-		}
-		if(text[i] == u'"' || text[i] == u'\'')
-		{
-			const QChar quote = text[i++];
-			const qsizetype start = i;
-			while(i < n && text[i] != quote)
+			if(ch == u'\\' && i + 1 < n && isEscapableChar(text[i + 1], quote))
 			{
-				++i;
+				current.append(text[++i]);
+				hasToken = true;
+				continue;
 			}
-			const QString token = text.mid(start, i - start).trimmed();
-			if(!token.isEmpty())
+			if(ch == quote)
 			{
-				tokens.append(token);
+				quote = {};
+				continue;
 			}
-			if(i < n)
+			current.append(ch);
+			hasToken = true;
+			continue;
+		}
+		if(ch == u'"' || ch == u'\'')
+		{
+			quote = ch;
+			hasToken = true;
+			continue;
+		}
+		if(ch == u'\\' && i + 1 < n && isEscapableChar(text[i + 1], quote))
+		{
+			current.append(text[++i]);
+			hasToken = true;
+			continue;
+		}
+		if(ch.isSpace())
+		{
+			if(hasToken)
 			{
-				++i;
+				if(!current.isEmpty())
+				{
+					tokens.append(current);
+				}
+				current.clear();
+				hasToken = false;
 			}
 			continue;
 		}
-		const qsizetype start = i;
-		while(i < n && !text[i].isSpace())
-		{
-			++i;
-		}
-		tokens.append(text.mid(start, i - start));
+		current.append(ch);
+		hasToken = true;
+	}
+	if(!quote.isNull())
+	{
+		return std::nullopt;
+	}
+	if(hasToken && !current.isEmpty())
+	{
+		tokens.append(current);
 	}
 	return tokens;
+}
+
+QString normalizeGoalPath(const QString& raw)
+{
+	QString path = raw.trimmed();
+	path.replace(u'\\', u'/');
+	if(path == u"~"_s)
+	{
+		path = QDir::homePath();
+		path.replace(u'\\', u'/');
+	}
+	else if(path.startsWith(u"~/"_s))
+	{
+		QString home = QDir::homePath();
+		home.replace(u'\\', u'/');
+		if(home.endsWith(u'/'))
+		{
+			home.chop(1);
+		}
+		path = home + path.mid(1);
+	}
+	path = QDir::cleanPath(path);
+	while(path.size() > 1 && path.endsWith(u'/'))
+	{
+		path.chop(1);
+	}
+	return path;
+}
+
+QString goalPathBasename(const QString& raw)
+{
+	const QString normalized = normalizeGoalPath(raw);
+	const qsizetype cut = normalized.lastIndexOf(u'/');
+	return cut >= 0 ? normalized.mid(cut + 1) : normalized;
+}
+
+void appendUnique(QStringList& target, const QStringList& additions)
+{
+	for(const QString& raw : additions)
+	{
+		const QString path = raw.trimmed();
+		if(!path.isEmpty() && !target.contains(path))
+		{
+			target.append(path);
+		}
+	}
+}
+
+// Mirrors WebUI's 4-level pure path match without local filesystem access (safe for --server).
+// Order: exact -> normalized -> unique path suffix -> unique basename.
+int findRemovableIndex(const QStringList& files, const QString& rawTarget, QStringList& ambiguousMatches)
+{
+	ambiguousMatches.clear();
+	const QString needle = rawTarget.trimmed();
+	if(needle.isEmpty())
+	{
+		return -1;
+	}
+
+	const qsizetype exact = files.indexOf(needle);
+	if(exact >= 0)
+	{
+		return static_cast<int>(exact);
+	}
+
+	const QString normNeedle = normalizeGoalPath(needle);
+	for(qsizetype i = 0; i < files.size(); ++i)
+	{
+		if(normalizeGoalPath(files.at(i)) == normNeedle)
+		{
+			return static_cast<int>(i);
+		}
+	}
+
+	QString suffixNeedle = normNeedle;
+	while(suffixNeedle.startsWith(u"./"_s))
+	{
+		suffixNeedle.remove(0, 2);
+	}
+	QList<int> suffixMatches;
+	for(qsizetype i = 0; i < files.size(); ++i)
+	{
+		const QString candidate = normalizeGoalPath(files.at(i));
+		if(candidate == suffixNeedle || candidate.endsWith(u'/' + suffixNeedle))
+		{
+			suffixMatches.append(static_cast<int>(i));
+		}
+	}
+	if(suffixMatches.size() == 1)
+	{
+		return suffixMatches.first();
+	}
+	if(suffixMatches.size() > 1)
+	{
+		for(int idx : suffixMatches)
+		{
+			ambiguousMatches.append(files.at(idx));
+		}
+		return -1;
+	}
+
+	if(!suffixNeedle.contains(u'/'))
+	{
+		QList<int> baseMatches;
+		for(qsizetype i = 0; i < files.size(); ++i)
+		{
+			if(goalPathBasename(files.at(i)) == suffixNeedle)
+			{
+				baseMatches.append(static_cast<int>(i));
+			}
+		}
+		if(baseMatches.size() == 1)
+		{
+			return baseMatches.first();
+		}
+		if(baseMatches.size() > 1)
+		{
+			for(int idx : baseMatches)
+			{
+				ambiguousMatches.append(files.at(idx));
+			}
+			return -1;
+		}
+	}
+
+	return -1;
 }
 
 const refgui::proto::SessionInfo* findSessionIn(const QList<refgui::proto::SessionInfo>& sessions, const QString& raw)
@@ -306,6 +466,7 @@ void Workspace::registerCommands()
 	on(u"details"_s, [this](const QString&, const QString& sessionId) { runOnSession(sessionId, &ChatSession::toggleDetails); });
 
 	on(u"rename"_s, argumentOrDialog(u"rename"_s, [this](const QString& id, const QString& name) { renameSession(id, name); }));
+	on(u"goal"_s, [this](const QString& args, const QString& sessionId) { runGoalCommand(targetId(sessionId), args); });
 	on(u"cd"_s, argumentOrDialog(u"cd"_s, [this](const QString& id, const QString& path) { setSessionCwd(id, path); }));
 	on(u"detach"_s, [this](const QString&, const QString&) { detachCurrent(); });
 	on(u"close"_s, [this](const QString&, const QString& sessionId) { requestCloseSession(targetId(sessionId)); });
@@ -322,8 +483,14 @@ void Workspace::registerCommands()
 			closeSession(single->id);
 			return;
 		}
+		const std::optional<QStringList> tokens = splitArguments(wanted);
+		if(!tokens)
+		{
+			toast(refgui::workspace::ToastLevel::Warn, tr("Unclosed quote in arguments."));
+			return;
+		}
 		QSet<QString> closedIds;
-		for(const QString& token : splitArguments(wanted))
+		for(const QString& token : *tokens)
 		{
 			if(const auto* found = findSessionIn(live, token))
 			{
@@ -396,21 +563,26 @@ void Workspace::registerCommands()
 			openDialog(u"backend"_s);
 			return;
 		}
-		const QStringList parts = splitArguments(trimmed);
-		if(parts.isEmpty())
+		const std::optional<QStringList> parts = splitArguments(trimmed);
+		if(!parts)
+		{
+			toast(refgui::workspace::ToastLevel::Warn, tr("Unclosed quote in arguments."));
+			return;
+		}
+		if(parts->isEmpty())
 		{
 			openDialog(u"backend"_s);
 			return;
 		}
-		if(parts.first().compare(u"auto"_s, Qt::CaseInsensitive) == 0
-		   || parts.first().compare(u"default"_s, Qt::CaseInsensitive) == 0
-		   || parts.first().compare(u"local"_s, Qt::CaseInsensitive) == 0)
+		if(parts->first().compare(u"auto"_s, Qt::CaseInsensitive) == 0
+		   || parts->first().compare(u"default"_s, Qt::CaseInsensitive) == 0
+		   || parts->first().compare(u"local"_s, Qt::CaseInsensitive) == 0)
 		{
 			restoreDefaultBackend();
 			return;
 		}
-		const QString url = parts.first();
-		const QString token = parts.size() >= 2 ? parts.at(1) : QString();
+		const QString url = parts->first();
+		const QString token = parts->size() >= 2 ? parts->at(1) : QString();
 		if(!switchBackend(url, token, false))
 		{
 			toast(refgui::workspace::ToastLevel::Warn, tr("Invalid backend URL \"%1\". Expected ws:// or wss://.").arg(url));
@@ -420,4 +592,168 @@ void Workspace::registerCommands()
 
 	m_commands.setCustomRunner([this](const QString& name, const QString& args, const QString& sessionId) { runCustomCommand(name, args, sessionId); });
 	updateCommandContext();
+}
+
+void Workspace::runGoalCommand(const QString& sessionId, const QString& args)
+{
+	if(m_readOnly || sessionId.isEmpty())
+	{
+		return;
+	}
+	refgui::proto::SessionInfo info;
+	if(const ChatSession* open = findSession(sessionId); open != nullptr && open->controllerInfo().id == sessionId)
+	{
+		info = open->controllerInfo();
+	}
+	else if(const refgui::proto::SessionInfo* listed = m_directory.find(sessionId))
+	{
+		info = *listed;
+	}
+	const refgui::proto::SessionGoal current = info.goal.value_or(refgui::proto::SessionGoal{});
+	const QString trimmed = args.trimmed();
+	const qsizetype space = trimmed.indexOf(QRegularExpression(u"\\s"_s));
+	const QString sub = (space < 0 ? trimmed : trimmed.first(space)).toLower();
+	const QString rest = space < 0 ? QString() : trimmed.mid(space + 1).trimmed();
+
+	const auto formatGoalSummary = [](const refgui::proto::SessionGoal& goal) {
+		const QString text = goal.text.trimmed();
+		if(text.isEmpty() && goal.files.isEmpty())
+		{
+			return tr("No goal is set for this session.");
+		}
+		const QString textLine = text.isEmpty()
+			? tr("Text: (none)")
+			: tr("Text: %1").arg(text);
+		QStringList lines{tr("Goal:"), textLine};
+		if(goal.files.isEmpty())
+		{
+			lines.append(tr("Files: (none)"));
+		}
+		else
+		{
+			lines.append(tr("Files:"));
+			for(const QString& file : goal.files)
+			{
+				lines.append(u"- "_s + file);
+			}
+		}
+		return lines.join(u'\n');
+	};
+	const auto sendGoal = [this, sessionId, &formatGoalSummary](refgui::proto::SessionGoal next, const QString& okText = {}) {
+		const QString message = okText.isEmpty() ? formatGoalSummary(next) : okText;
+		applyGoal(sessionId, std::move(next), message);
+	};
+
+	if(sub.isEmpty() || sub == u"show"_s)
+	{
+		toast(refgui::workspace::ToastLevel::Info, formatGoalSummary(current));
+		return;
+	}
+	if(sub == u"text"_s)
+	{
+		if(rest.isEmpty())
+		{
+			toast(refgui::workspace::ToastLevel::Warn, tr("Usage: /goal text <TEXT>"));
+			return;
+		}
+		sendGoal({.text = rest, .files = current.files});
+		return;
+	}
+	if(sub == u"add"_s)
+	{
+		const std::optional<QStringList> tokens = splitArguments(rest);
+		if(!tokens)
+		{
+			toast(refgui::workspace::ToastLevel::Warn, tr("Unclosed quote in arguments."));
+			return;
+		}
+		if(tokens->isEmpty())
+		{
+			toast(refgui::workspace::ToastLevel::Warn, tr("Usage: /goal add <PATH>..."));
+			return;
+		}
+		QStringList files = current.files;
+		appendUnique(files, *tokens);
+		sendGoal({.text = current.text, .files = std::move(files)});
+		return;
+	}
+	if(sub == u"files"_s)
+	{
+		const std::optional<QStringList> tokens = splitArguments(rest);
+		if(!tokens)
+		{
+			toast(refgui::workspace::ToastLevel::Warn, tr("Unclosed quote in arguments."));
+			return;
+		}
+		if(tokens->isEmpty())
+		{
+			toast(refgui::workspace::ToastLevel::Warn, tr("Usage: /goal files <PATH>..."));
+			return;
+		}
+		QStringList files;
+		appendUnique(files, *tokens);
+		sendGoal({.text = current.text, .files = std::move(files)});
+		return;
+	}
+	if(sub == u"remove"_s || sub == u"rm"_s)
+	{
+		const std::optional<QStringList> tokens = splitArguments(rest);
+		if(!tokens)
+		{
+			toast(refgui::workspace::ToastLevel::Warn, tr("Unclosed quote in arguments."));
+			return;
+		}
+		if(tokens->isEmpty())
+		{
+			toast(refgui::workspace::ToastLevel::Warn, tr("Usage: /goal remove <PATH>..."));
+			return;
+		}
+		QStringList files = current.files;
+		for(const QString& token : *tokens)
+		{
+			if(token.trimmed().isEmpty())
+			{
+				toast(refgui::workspace::ToastLevel::Warn, tr("Goal file path must not be empty."));
+				return;
+			}
+			QStringList ambiguousMatches;
+			const int idx = findRemovableIndex(files, token, ambiguousMatches);
+			if(!ambiguousMatches.isEmpty())
+			{
+				toast(refgui::workspace::ToastLevel::Warn,
+				      tr("Goal file \"%1\" is ambiguous. Matches: %2").arg(token, ambiguousMatches.join(u", "_s)));
+				return;
+			}
+			if(idx < 0)
+			{
+				toast(refgui::workspace::ToastLevel::Warn, tr("Goal file is not in the current goal: %1").arg(token));
+				return;
+			}
+			files.removeAt(idx);
+		}
+		sendGoal({.text = current.text, .files = std::move(files)});
+		return;
+	}
+	if(sub == u"clear"_s)
+	{
+		const QString scope = rest.toLower();
+		if(scope.isEmpty())
+		{
+			sendGoal({}, tr("Goal cleared."));
+			return;
+		}
+		if(scope == u"text"_s)
+		{
+			sendGoal({.text = {}, .files = current.files}, tr("Goal text cleared."));
+			return;
+		}
+		if(scope == u"files"_s)
+		{
+			sendGoal({.text = current.text, .files = {}}, tr("Goal files cleared."));
+			return;
+		}
+		toast(refgui::workspace::ToastLevel::Warn, tr("Usage: /goal clear [text|files]"));
+		return;
+	}
+	toast(refgui::workspace::ToastLevel::Warn, tr("Usage: /goal [show|text|add|files|remove|clear]"));
 }

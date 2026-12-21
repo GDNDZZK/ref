@@ -32,7 +32,18 @@ pub(crate) fn to_chat(messages: &[Message], images: bool) -> Vec<ChatMessage> {
     for m in messages {
         match m.role {
             Role::User => {
-                let content = user_content(&m.parts, images);
+                let mut content = Vec::new();
+                if let Some(goal) = &m.goal_context {
+                    content.push(UserContent::Text(goal.text.clone()));
+                    for img in &goal.images {
+                        if images {
+                            content.push(UserContent::Image(img.clone()));
+                        } else {
+                            content.push(UserContent::Text(IMAGE_OMITTED.into()));
+                        }
+                    }
+                }
+                content.extend(user_content(&m.parts, images));
                 if !content.is_empty() {
                     out.push(ChatMessage::User(content));
                 }

@@ -52,6 +52,8 @@ ref-gui [DIR] [options]
 | `-w`, `--watch` | 启动即进入所有运行中后台会话的分屏视图。 |
 | `--agent NAME` | 新建会话默认使用的智能体。 |
 | `--model provider/model[#variant]` | 新建会话默认使用的模型。 |
+| `--goal TEXT` | 会话初始目标文本（仅在启动创建或附加会话时生效）。 |
+| `--goal-file PATH` | 附加目标文件（可重复传入；相对路径基于 `DIR` 解析，`~` 由服务端展开）。 |
 | `--server ws://host:port` | 连接指定的后端，而不是查找或启动本地后端。 |
 | `--token T` | `--server` 使用的令牌，必须与 `--server` 一起使用。 |
 | `--mock` | 使用私有的假后端（用于开发），不能与 `--server` 同时使用。 |

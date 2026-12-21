@@ -44,6 +44,34 @@ QJsonArray toJson(const QList<NotifyFrame::Kind>& kinds)
 	return json;
 }
 
+QJsonObject toJson(const SessionGoal& goal)
+{
+	QJsonObject json;
+	if(!goal.text.isEmpty())
+	{
+		json.insert(u"text"_s, goal.text);
+	}
+	if(!goal.files.isEmpty())
+	{
+		json.insert(u"files"_s, QJsonArray::fromStringList(goal.files));
+	}
+	return json;
+}
+
+QJsonObject toJson(const GoalUpdate& goal)
+{
+	QJsonObject json;
+	if(goal.text)
+	{
+		json.insert(u"text"_s, *goal.text);
+	}
+	if(goal.files)
+	{
+		json.insert(u"files"_s, QJsonArray::fromStringList(*goal.files));
+	}
+	return json;
+}
+
 } // namespace
 
 QJsonObject hello(const QString& client,
@@ -75,7 +103,10 @@ QJsonObject hello(const QString& client,
 	return json;
 }
 
-QJsonObject createSession(const QString& cwd, const std::optional<QString>& agent, const std::optional<ModelRef>& model)
+QJsonObject createSession(const QString& cwd,
+                          const std::optional<QString>& agent,
+                          const std::optional<ModelRef>& model,
+                          const std::optional<SessionGoal>& goal)
 {
 	QJsonObject json = op(u"create_session"_s);
 	json.insert(u"cwd"_s, cwd);
@@ -87,16 +118,27 @@ QJsonObject createSession(const QString& cwd, const std::optional<QString>& agen
 	{
 		json.insert(u"model"_s, toJson(*model));
 	}
+	if(goal && !goal->isEmpty())
+	{
+		json.insert(u"goal"_s, toJson(*goal));
+	}
 	return json;
 }
 
-QJsonObject attach(const QString& sessionId, bool foreground, std::optional<int> limit)
+QJsonObject attach(const QString& sessionId,
+                   bool foreground,
+                   std::optional<int> limit,
+                   const std::optional<GoalUpdate>& goal)
 {
 	QJsonObject json = sessionOp(u"attach"_s, sessionId);
 	json.insert(u"foreground"_s, foreground);
 	if(limit)
 	{
 		json.insert(u"limit"_s, *limit);
+	}
+	if(goal && !goal->isEmpty())
+	{
+		json.insert(u"goal"_s, toJson(*goal));
 	}
 	return json;
 }
@@ -303,6 +345,16 @@ QJsonObject setPinned(const QString& sessionId, bool pinned)
 {
 	QJsonObject json = sessionOp(u"set_pinned"_s, sessionId);
 	json.insert(u"pinned"_s, pinned);
+	return json;
+}
+
+QJsonObject setGoal(const QString& sessionId, const std::optional<SessionGoal>& goal)
+{
+	QJsonObject json = sessionOp(u"set_goal"_s, sessionId);
+	if(goal && !goal->isEmpty())
+	{
+		json.insert(u"goal"_s, toJson(*goal));
+	}
 	return json;
 }
 

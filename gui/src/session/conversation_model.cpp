@@ -23,7 +23,9 @@ bool isSessionSource(std::optional<SourceKind> kind)
 
 bool isFoldableUser(const Block& block)
 {
-	return block.kind == Block::Kind::User && (block.sourceKind == SourceKind::Compaction || isSessionSource(block.sourceKind));
+	return block.kind == Block::Kind::User
+	       && (block.sourceKind == SourceKind::Compaction || isSessionSource(block.sourceKind)
+	           || block.sourceKind == SourceKind::Instructions);
 }
 
 bool isRichSessionTool(const Block& block)
@@ -34,7 +36,7 @@ bool isRichSessionTool(const Block& block)
 
 bool hasRichBlocks(const Block& block)
 {
-	return isFoldableUser(block) || isRichSessionTool(block);
+	return (isFoldableUser(block) && block.sourceKind != SourceKind::Instructions) || isRichSessionTool(block);
 }
 
 QString extractRichToolText(const QString& inputJson)
@@ -171,6 +173,12 @@ QList<int> changedRoles(const Block& before, const Block& after)
 		{Role::ExpandedRole, before.kind != after.kind || before.sourceKind != after.sourceKind
 			|| (before.kind == Block::Kind::Reasoning && before.streaming != after.streaming)},
 		{Role::SeqRole, before.seq != after.seq},
+		{Role::GoalContextTextRole, before.goalContextText != after.goalContextText},
+		{Role::GoalImageCountRole, before.goalImageCount != after.goalImageCount},
+		{Role::GoalEntriesRole, before.goalContextText != after.goalContextText},
+		{Role::InstructionPathsRole, before.instructionPaths != after.instructionPaths},
+		{Role::InstructionEntriesRole, (before.sourceKind == SourceKind::Instructions || after.sourceKind == SourceKind::Instructions)
+			&& (before.sourceKind != after.sourceKind || before.content != after.content)},
 	};
 	QList<int> roles;
 	for(const auto& [role, differs] : differences)
@@ -418,6 +426,16 @@ QVariant ConversationModel::data(const QModelIndex& index, int role) const
 		return index.row() + 1 < m_rows.size() && m_rows.at(index.row() + 1).kind == Block::Kind::Meta;
 	case FollowedByReasoningRole:
 		return index.row() + 1 < m_rows.size() && m_rows.at(index.row() + 1).kind == Block::Kind::Reasoning;
+	case GoalContextTextRole:
+		return block.goalContextText;
+	case GoalImageCountRole:
+		return block.goalImageCount;
+	case GoalEntriesRole:
+		return block.goalContextText.isEmpty() ? QVariantList{} : parseGoalSections(block.goalContextText);
+	case InstructionPathsRole:
+		return block.instructionPaths;
+	case InstructionEntriesRole:
+		return block.sourceKind == SourceKind::Instructions ? parseInstructionSections(block.content) : QVariantList{};
 	default:
 		return {};
 	}
@@ -544,6 +562,11 @@ QHash<int, QByteArray> ConversationModel::roleNames() const
 		{SeqRole, "seq"},
 		{TightAfterRole, "tightAfter"},
 		{FollowedByReasoningRole, "followedByReasoning"},
+		{GoalContextTextRole, "goalContextText"},
+		{GoalImageCountRole, "goalImageCount"},
+		{GoalEntriesRole, "goalEntries"},
+		{InstructionPathsRole, "instructionPaths"},
+		{InstructionEntriesRole, "instructionEntries"},
 	};
 }
 

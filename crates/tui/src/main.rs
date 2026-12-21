@@ -32,7 +32,7 @@ use crossterm::{cursor, execute};
 use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ref_proto::ModelRef;
+use ref_proto::{GoalUpdate, ModelRef};
 use tokio::sync::mpsc;
 
 use crate::app::{App, InitPlan};
@@ -72,6 +72,12 @@ struct Cli {
     /// Run against a built-in fake backend (development).
     #[arg(long)]
     mock: bool,
+    /// Set the session's inline goal text.
+    #[arg(long)]
+    goal: Option<String>,
+    /// Bind a text or image file to the session's goal (repeatable).
+    #[arg(long = "goal-file")]
+    goal_file: Vec<String>,
 }
 
 /// Frames are drawn at most this often (~60 fps).
@@ -204,6 +210,30 @@ fn start_dir(path: Option<&str>) -> anyhow::Result<String> {
     Ok(dir.to_string_lossy().into_owned())
 }
 
+fn resolve_goal_files(cwd: &str, files: &[String]) -> anyhow::Result<Vec<String>> {
+    let mut out = Vec::with_capacity(files.len());
+    for raw in files {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("--goal-file path cannot be empty");
+        }
+        let expanded = crate::app::expand_home_path(trimmed);
+        let joined = if expanded.is_absolute() {
+            expanded
+        } else {
+            std::path::Path::new(cwd).join(expanded)
+        };
+        let meta = std::fs::metadata(&joined)
+            .map_err(|e| anyhow::anyhow!("--goal-file {trimmed}: {e}"))?;
+        if !meta.is_file() {
+            anyhow::bail!("--goal-file {trimmed}: not a regular file");
+        }
+        let canonical = dunce::canonicalize(&joined).unwrap_or(joined);
+        out.push(canonical.to_string_lossy().into_owned());
+    }
+    Ok(out)
+}
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let cwd = start_dir(cli.path.as_deref())?;
@@ -214,6 +244,15 @@ fn main() -> anyhow::Result<()> {
         ),
         None => None,
     };
+    let goal_files = resolve_goal_files(&cwd, &cli.goal_file)?;
+    let goal = if cli.goal.is_some() || !goal_files.is_empty() {
+        Some(GoalUpdate {
+            text: cli.goal.clone(),
+            files: (!goal_files.is_empty()).then_some(goal_files),
+        })
+    } else {
+        None
+    };
     let plan = InitPlan {
         session: cli.session.clone(),
         continue_last: cli.continue_last,
@@ -221,6 +260,7 @@ fn main() -> anyhow::Result<()> {
         agent: cli.agent.clone(),
         model,
         prompt: cli.prompt.clone(),
+        goal,
     };
     let (target, source, message_window_size, prefs_warn) = if cli.mock {
         (

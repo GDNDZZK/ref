@@ -102,6 +102,7 @@ fn requests() -> Samples<ClientFrame> {
                     agent: Some(AGENT.into()),
                     model: Some(model()),
                     name: Some("parser-fix".into()),
+                    goal: None,
                 },
             ),
         ),
@@ -113,6 +114,7 @@ fn requests() -> Samples<ClientFrame> {
                     session_id: sid(),
                     foreground: true,
                     limit: Some(100),
+                    goal: None,
                 },
             ),
         ),
@@ -626,6 +628,19 @@ fn requests() -> Samples<ClientFrame> {
             ),
         ),
         (
+            "set_goal",
+            frame(
+                69,
+                Request::SetGoal {
+                    session_id: sid(),
+                    goal: Some(SessionGoal {
+                        text: "Keep parser panic-free".into(),
+                        files: vec![PARSER_FILE.into()],
+                    }),
+                },
+            ),
+        ),
+        (
             "resolve_sessions",
             frame(
                 62,
@@ -1134,6 +1149,12 @@ fn session_events() -> Samples<SessionEvent> {
             "message_peer",
             SessionEvent::Message {
                 message: peer_message(),
+            },
+        ),
+        (
+            "message_instructions",
+            SessionEvent::Message {
+                message: instructions_message(),
             },
         ),
         (

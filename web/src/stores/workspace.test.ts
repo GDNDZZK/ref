@@ -25,6 +25,7 @@ const api = {
   restoreGroupMember: vi.fn(),
   setPinned: vi.fn(),
   setTitle: vi.fn(),
+  setGoal: vi.fn(),
   peerCommand: vi.fn(),
   messagesRange: vi.fn(),
   resolveSessions: vi.fn(),
@@ -1682,6 +1683,38 @@ describe('session resolution and target jumps', () => {
     expect(workspace.resolveSessionId('ses_deleted')).toBeUndefined()
   })
 
+  it('resolves reactive sessionLabel by id or unique name and syncs SessionEvent::Info', () => {
+    const liveWorker = session('ses_live', { name: 'worker', title: 'Live Title' })
+    const workspace = setup([
+      liveWorker,
+      session('ses_dup1', { name: 'dup', title: 'Dup 1' }),
+      session('ses_dup2', { name: 'dup', title: 'Dup 2' }),
+    ])
+    workspace.history = [
+      session('ses_live', { name: 'worker', title: 'Stale History Title', live: false }),
+      session('ses_hist', { name: 'helper', title: 'History Title', live: false }),
+    ]
+
+    expect(workspace.sessionLabelById('ses_live')).toBe('Live Title')
+    expect(workspace.sessionLabelById('ses_hist')).toBe('History Title')
+    expect(workspace.sessionLabelById('ses_missing')).toBeUndefined()
+    expect(workspace.sessionLabelById('')).toBeUndefined()
+
+    expect(workspace.resolveSessionLabel('ses_live')).toBe('Live Title')
+    expect(workspace.resolveSessionLabel('worker')).toBe('Live Title')
+    expect(workspace.resolveSessionLabel('helper')).toBe('History Title')
+    expect(workspace.resolveSessionLabel('dup')).toBeUndefined()
+    expect(workspace.resolveSessionLabel('ses_missing')).toBeUndefined()
+
+    workspace.onFrame({
+      kind: 'event',
+      session_id: 'ses_live',
+      event: { type: 'info', info: { ...liveWorker, title: 'Updated Live Title' } },
+    })
+    expect(workspace.sessionLabelById('ses_live')).toBe('Updated Live Title')
+    expect(workspace.resolveSessionLabel('worker')).toBe('Updated Live Title')
+  })
+
   it('openSession resolves target message, jumps and sets pendingScrollSeq across switches and in-session jumps', async () => {
     const workspace = setup([session('ses_1'), session('ses_2')])
     api.attach.mockImplementation((id: string) => {
@@ -2013,5 +2046,22 @@ describe('observer mode (readonly)', () => {
 
     workspace.resetForBackendSwitch({ resetMode: true })
     expect(workspace.mode).toBe('single')
+  })
+
+  it('setGoal calls api.setGoal, updates session info, and is a no-op in readonly mode', async () => {
+    const workspace = setup([session('ses_1', { goal: null })])
+    const nextGoal = { text: 'Ship goal support', files: ['/repo/README.md'] }
+    const updated = session('ses_1', { goal: nextGoal })
+    api.setGoal.mockResolvedValueOnce(updated)
+
+    const result = await workspace.setGoal('ses_1', nextGoal)
+    expect(api.setGoal).toHaveBeenCalledWith('ses_1', nextGoal)
+    expect(result).toEqual(updated)
+    expect(workspace.infoOf('ses_1')?.goal).toEqual(nextGoal)
+
+    connection.readonly = true
+    const readonlyResult = await workspace.setGoal('ses_1', null)
+    expect(readonlyResult).toBeUndefined()
+    expect(api.setGoal).toHaveBeenCalledTimes(1)
   })
 })

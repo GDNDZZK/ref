@@ -216,8 +216,8 @@ Item {
 							visible: root.reasoningText !== ""
 							width: parent.width
 							streaming: root.shown && !root.retrying
-							textFormat: TextEdit.PlainText
-							text: root.reasoningText
+							textFormat: TextEdit.MarkdownText
+							markdownSource: root.reasoningText
 							color: Theme.textMuted
 							font.pixelSize: Theme.secondaryFontSize
 
@@ -232,8 +232,8 @@ Item {
 							visible: root.summaryText !== ""
 							width: parent.width
 							streaming: root.shown && !root.retrying
-							textFormat: TextEdit.PlainText
-							text: root.summaryText
+							textFormat: TextEdit.MarkdownText
+							markdownSource: root.summaryText
 							color: Theme.text
 							font.pixelSize: Theme.secondaryFontSize
 

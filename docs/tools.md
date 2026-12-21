@@ -20,7 +20,7 @@ Tool errors are returned to the model as results. They never end the session's t
 
 | Tool | What it does |
 |---|---|
-| `read` | Reads a text file, lists a directory, or returns an image. Pages of 500 lines by default (`limit` up to 3000, about 60 KB). `offset` / `limit`, or a suffix such as `file.rs:50-80` or `file.rs:50+10`, select a range. Lines over 1000 characters are cut. Binary files are refused. |
+| `read` | Reads a text file, lists a directory, or returns an image. Pages of 500 lines by default (`limit` up to 3000, about 60 KB). `offset` / `limit`, or a suffix such as `file.rs:50-80` or `file.rs:50+10`, select a range. Lines over 1000 characters are cut. Binary files are refused. Reading inside a subdirectory automatically loads any `AGENTS.md` / `CLAUDE.md` along the path not yet loaded in the current context epoch (deduplicated and byte-budgeted per epoch; reset by compaction or undo). |
 | `grep` | Regular-expression search (Rust syntax) in a file or a directory tree, with optional context lines and a `glob` filter. Respects `.gitignore`, includes hidden files, skips `.git`, binary files, and files over 4 MB. Up to 200 matches by default (2000 max). |
 | `find` | Finds files and directories by glob, newest first. Respects `.gitignore`. Up to 500 results by default. |
 | `edit` | Changes an existing file by line number (see below). |
@@ -85,6 +85,7 @@ When a provider rejects a request with a stricter image limit in the error messa
 
 - `context_window`: tokens used, the maximum, and the recommended and automatic compaction points, for this session or another one.
 - `compact_context`: replaces the history with a summary the model writes itself (appending the current todo list with a staleness note when non-empty).
+- `goal`: inspects or updates the session goal (`action`: `get`, `set`, `add_files`, `remove_files`, or `clear`) with optional `text` and `files` (UTF-8 text or PNG/JPEG/GIF/WebP image paths relative to the session `cwd` or absolute). Attached files and images are read fresh from disk and injected at the start of each context epoch (session start and after compaction).
 
 See [Context compaction](configuration.md#context-compaction).
 
@@ -115,7 +116,7 @@ These run inside the backend, so messages between sessions are delivered reliabl
 - `send_message`: sends a message to another session. A busy session reads it after its current step.
 - `message_status`: whether a sent message is still queued, delivered, or read.
 - `read_session`: another session's messages (live or closed history), newest first, page by page.
-- `create_session`, `resume_session`, `close_session`: only for agents with [`can_spawn`](configuration.md#agent-fields). Created sessions run in the background. With `must_report`, a created session that stops without sending a message gets a reminder to report. `resume_session` reloads a closed history session (and can optionally send it a prompt). `close_session` refuses foreground sessions.
+- `create_session`, `resume_session`, `close_session`: only for agents with [`can_spawn`](configuration.md#agent-fields). Created sessions run in the background. With `must_report`, a created session that stops without sending a message gets a reminder to report. `create_session` and `resume_session` also accept optional `goal_text` and `goal_files` (relative paths resolve against the calling session's `cwd`; on `resume_session`, goal changes take effect after the next compaction). `resume_session` reloads a closed history session (and can optionally send it a prompt). `close_session` refuses foreground sessions.
 
 ## MCP tools
 

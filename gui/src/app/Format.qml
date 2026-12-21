@@ -54,6 +54,19 @@ QtObject {
 		return String(n)
 	}
 
+	// "512 B", "12.3 KB", "1.5 MB"
+	function bytes(value) {
+		const n = Number(value)
+		if (!isFinite(n) || n < 0)
+			return ""
+		const kib = 1024
+		if (n < kib)
+			return Math.round(n) + " B"
+		if (n < kib * kib)
+			return (n / kib).toFixed(1) + " KB"
+		return (n / (kib * kib)).toFixed(1) + " MB"
+	}
+
 	function isSameDay(a, b) {
 		return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate()
 	}

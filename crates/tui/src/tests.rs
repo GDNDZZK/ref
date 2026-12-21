@@ -140,6 +140,7 @@ pub fn transcript(streaming: bool) -> Vec<Message> {
         agent: Some("build".into()),
         usage: None,
         error: None,
+        goal_context: None,
     };
     let reasoning = "First I need to read the parser. The loop uses an inclusive range which reads one past the end. Then run cargo test to confirm the fix works";
     let mut parts = vec![
@@ -218,6 +219,7 @@ pub fn transcript(streaming: bool) -> Vec<Message> {
             reasoning: 0,
         }),
         error: None,
+        goal_context: None,
     };
     vec![user, asst]
 }
@@ -546,6 +548,7 @@ fn empty_and_weird_data_no_panic() {
             agent: None,
             usage: None,
             error: Some("boom\x1b[31m\nsecond".into()),
+            goal_context: None,
         },
     });
     v.apply(SessionEvent::Message {
@@ -563,6 +566,7 @@ fn empty_and_weird_data_no_panic() {
             agent: None,
             usage: None,
             error: None,
+            goal_context: None,
         },
     });
     for (w, h) in [(100u16, 30u16), (20, 8), (5, 3), (1, 1), (300, 80)] {
@@ -1628,6 +1632,7 @@ fn ctx<'a>(details: bool) -> crate::ui::message::Ctx<'a> {
         agents: &[],
         models: &[],
         session_id: TEST_SESSION,
+        session_cwd: "",
         live: &[],
         history: &[],
         resolved_sessions: &EMPTY_RESOLVED,
@@ -1693,6 +1698,7 @@ fn expanded_tool_box_right_borders_align() {
         agent: None,
         usage: None,
         error: None,
+        goal_context: None,
     };
     for w in [40usize, 41, 80, 117] {
         let rows = crate::ui::message::render(&msg, &ctx(true), w);
@@ -1762,6 +1768,7 @@ fn bash_expanded_card_shows_timeout_and_cwd_across_states() {
             agent: None,
             usage: None,
             error: None,
+            goal_context: None,
         };
         crate::ui::message::render(&msg, &ctx(true), w)
             .iter()
@@ -1846,6 +1853,7 @@ fn bash_expanded_card_shows_timeout_and_cwd_across_states() {
             agent: None,
             usage: None,
             error: None,
+            goal_context: None,
         };
         let rows = crate::ui::message::render(&msg, &ctx(true), w);
         let top = rows
@@ -1891,6 +1899,7 @@ fn bash_timeout_parses_strings_and_clamps_to_max() {
             agent: None,
             usage: None,
             error: None,
+            goal_context: None,
         };
         crate::ui::message::render(&msg, &ctx(true), 80)
             .iter()
@@ -1946,6 +1955,7 @@ fn write_and_edit_show_collapsed_diff_preview_and_expanded_input_output() {
         agent: None,
         usage: None,
         error: None,
+        goal_context: None,
     };
     // Collapsed: +12 -2, first 8 diff lines, "… 4 more", and warnings underneath.
     let collapsed: Vec<String> = crate::ui::message::render(&msg, &ctx(false), 80)
@@ -2125,6 +2135,7 @@ fn box_section_with_cjk_label_matches_body_width() {
         agent: None,
         usage: None,
         error: None,
+        goal_context: None,
     };
     let rows = crate::ui::message::render(&msg, &ctx(true), 60);
     let ws: Vec<usize> = rows
@@ -3682,6 +3693,7 @@ fn msg(id: &str, role: Role, source: MessageSource, t: i64, text: &str) -> Messa
         agent: Some("build".into()),
         usage: None,
         error: None,
+        goal_context: None,
     }
 }
 
@@ -5496,6 +5508,7 @@ fn edit_warnings_render_under_diff_from_shared_fixture() {
         agent: None,
         usage: None,
         error: None,
+        goal_context: None,
     };
     let rows = crate::ui::message::render(&msg, &ctx(true), 100);
     let rendered: Vec<String> = rows.iter().map(|r| text::line_text(&r.line)).collect();
@@ -10491,6 +10504,7 @@ fn delayed_tool_buttons_click_and_shortcuts_work() {
         agent: Some("build".into()),
         usage: None,
         error: None,
+        goal_context: None,
     };
     app.views
         .get_mut(TEST_SESSION)
@@ -10909,6 +10923,7 @@ fn peer_and_spawn_collapse_by_default_click_name_opens_session_and_toggle_render
         agents: &[],
         models: &[],
         session_id: TEST_SESSION,
+        session_cwd: "",
         live: &[],
         history: &[],
         resolved_sessions: &EMPTY_RESOLVED,
@@ -10968,6 +10983,7 @@ fn session_source_header_narrow_truncation_clamps_or_drops_open_session_zone() {
         agents: &[],
         models: &[],
         session_id: TEST_SESSION,
+        session_cwd: "",
         live: &live,
         history: &[],
         resolved_sessions: &EMPTY_RESOLVED,
@@ -11077,6 +11093,7 @@ fn nonexistent_sessions_have_no_underline_or_open_session_hit_and_invalidate_upd
         agent: None,
         usage: None,
         error: None,
+        goal_context: None,
     };
     app.views
         .get_mut(TEST_SESSION)
@@ -11268,6 +11285,7 @@ fn cross_session_tools_render_rich_text_alignment_and_target_resolution() {
         agents: &[],
         models: &[],
         session_id: TEST_SESSION,
+        session_cwd: "",
         live: &live,
         history: &history,
         resolved_sessions: &EMPTY_RESOLVED,
@@ -11373,6 +11391,7 @@ fn cross_session_tools_render_rich_text_alignment_and_target_resolution() {
         agent: None,
         usage: None,
         error: None,
+        goal_context: None,
     };
 
     for w in [40usize, 80, 100] {
@@ -11494,6 +11513,7 @@ fn cross_session_tools_render_rich_text_alignment_and_target_resolution() {
         agent: None,
         usage: None,
         error: None,
+        goal_context: None,
     };
     let meta_rows = crate::ui::message::render(&meta_msg, &cx, 80);
     let meta_zone = meta_rows
@@ -11534,6 +11554,7 @@ fn cross_session_tools_render_rich_text_alignment_and_target_resolution() {
         agent: None,
         usage: None,
         error: None,
+        goal_context: None,
     };
     let preview_rows = crate::ui::message::render(&long_msg, &cx, 80);
     let preview_joined: String = preview_rows
@@ -11737,6 +11758,7 @@ fn switch_to_session_target_resolves_in_window_older_meta_and_tool_probes() {
                     agent: None,
                     usage: None,
                     error: None,
+                    goal_context: None,
                 }
             } else {
                 make_user(&format!("s_{i}"), "nope")
@@ -11781,6 +11803,7 @@ fn switch_to_session_target_resolves_in_window_older_meta_and_tool_probes() {
                     agent: None,
                     usage: None,
                     error: None,
+                    goal_context: None,
                 }
             } else {
                 make_user(&format!("s_{i}"), "nope")
@@ -11816,6 +11839,7 @@ fn switch_to_session_target_resolves_in_window_older_meta_and_tool_probes() {
         agent: None,
         usage: None,
         error: None,
+        goal_context: None,
     };
     app.views.get_mut("ses_src").unwrap().replace_range(
         vec![make_user("u0", "hi"), spawn_msg, make_user("u2", "next")],
@@ -12081,6 +12105,7 @@ fn failed_create_session_does_not_fallback_to_existing_session_by_name() {
         agents: &[],
         models: &[],
         session_id: TEST_SESSION,
+        session_cwd: "",
         live: &live,
         history: &[],
         resolved_sessions: &EMPTY_RESOLVED,
@@ -12117,6 +12142,7 @@ fn failed_create_session_does_not_fallback_to_existing_session_by_name() {
         agent: None,
         usage: None,
         error: None,
+        goal_context: None,
     };
     let rows = crate::ui::message::render(&m, &cx, 100);
     assert!(
@@ -12192,6 +12218,7 @@ fn resolve_sessions_beyond_history_limit_makes_links_clickable_and_caches_null()
         agent: None,
         usage: None,
         error: None,
+        goal_context: None,
     };
 
     app.switch_to_session("ses_chat");
@@ -12393,6 +12420,7 @@ fn history_changed_invalidates_resolved_sessions_and_clears_deleted_session_link
         agent: None,
         usage: None,
         error: None,
+        goal_context: None,
     };
     let info = app.views[TEST_SESSION].info.clone();
     app.views
@@ -14164,6 +14192,7 @@ fn observer_links_never_send_resolve_sessions_and_only_resolve_live() {
         agent: Some("build".into()),
         usage: None,
         error: None,
+        goal_context: None,
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = App::new(Client::new(tx), TEST_CWD.into(), InitPlan::default());
@@ -14227,6 +14256,7 @@ fn observer_links_never_send_resolve_sessions_and_only_resolve_live() {
         agents: &[],
         models: &[],
         session_id: "ses_1",
+        session_cwd: "",
         live: &app.live,
         history: &history,
         resolved_sessions: &EMPTY_RESOLVED,
@@ -14260,4 +14290,621 @@ fn observer_links_never_send_resolve_sessions_and_only_resolve_live() {
     app.switch_to_session("ses_live");
     assert_eq!(app.watch.zoom.as_deref(), Some("ses_live"));
     assert!(drain_requests(&mut rx).is_empty());
+}
+
+#[test]
+fn session_label_updates_dynamically_on_info_event() {
+    let (mut app, _rx) = test_app_with_requests(false);
+    let peer_msg = msg(
+        "m_peer",
+        Role::User,
+        MessageSource::Peer {
+            from_id: "ses_worker".into(),
+            from_name: "worker-1".into(),
+            msg_id: "pm_1".into(),
+        },
+        ts(14, 0, 0),
+        "[Message from session \"worker-1\" (id ses_worker)]\nHi",
+    );
+    let spawn_msg = msg(
+        "m_spawn",
+        Role::User,
+        MessageSource::Spawn {
+            from_id: "ses_parent".into(),
+            from_name: "main".into(),
+        },
+        ts(14, 0, 1),
+        "[Session created by \"main\" (id ses_parent)]\nTask",
+    );
+    let mut create_part = tool(
+        "t_create",
+        "create_session",
+        "Spawn worker",
+        json!({"name": "worker-1", "agent": "worker", "prompt": "go"}),
+        ToolState::Done,
+        Some("Created session \"worker-1\" (id ses_worker)."),
+        ts(14, 0, 2),
+        Some(ts(14, 0, 3)),
+    );
+    if let Part::Tool { meta, .. } = &mut create_part {
+        *meta = Some(json!({"session_id": "ses_worker"}));
+    }
+    let send_part = tool(
+        "t_send",
+        "send_message",
+        "Ping worker",
+        json!({"to": "worker-1", "message": "status?"}),
+        ToolState::Done,
+        Some("Delivered to \"worker-1\" (ses_worker). Message id msg_w1."),
+        ts(14, 0, 4),
+        Some(ts(14, 0, 5)),
+    );
+    let asst_msg = Message {
+        id: "m_asst".into(),
+        role: Role::Assistant,
+        time: ts(14, 0, 2),
+        time_end: Some(ts(14, 0, 5)),
+        source: MessageSource::Human,
+        parts: vec![create_part, send_part],
+        model: None,
+        agent: None,
+        usage: None,
+        error: None,
+        goal_context: None,
+    };
+    let mut queued_peer = crate::state::Queued::new("later".into(), vec![]);
+    queued_peer.from = Some("worker-1".into());
+    queued_peer.from_id = Some("ses_worker".into());
+    let worker = bg_session("ses_worker", "worker-1", SessionStatus::Idle, 0);
+    let parent = bg_session("ses_parent", "main", SessionStatus::Idle, 0);
+    app.live = vec![worker.clone(), parent.clone()];
+    app.views.insert("ses_worker".into(), SessionView::new(worker.clone(), false));
+    app.views.get_mut("ses_worker").unwrap().loaded = true;
+    app.views.insert("ses_parent".into(), SessionView::new(parent.clone(), false));
+    app.views.get_mut("ses_parent").unwrap().loaded = true;
+    {
+        let v = app.views.get_mut(TEST_SESSION).unwrap();
+        v.queued.push(queued_peer);
+        v.apply(SessionEvent::Reset {
+            messages: vec![peer_msg, spawn_msg, asst_msg],
+            more_before: false,
+            total_messages: 3,
+            start_seq: 0,
+            layout_metas: vec![],
+            last_compaction_seq: None,
+        });
+    }
+    let (_, before) = render(&mut app, 110, 40);
+    assert!(before.contains("▸ ↘ message from \"worker-1\""), "{before}");
+    assert!(before.contains("▸ ↘ created by \"main\""), "{before}");
+    assert!(before.contains("queued from worker-1"), "{before}");
+
+    let mut worker_renamed = worker;
+    worker_renamed.title = "Parser Fixer".into();
+    let mut parent_renamed = parent;
+    parent_renamed.title = "Coordinator".into();
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Event {
+        session_id: "ses_worker".into(),
+        event: SessionEvent::Info {
+            info: worker_renamed,
+        },
+    }));
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Event {
+        session_id: "ses_parent".into(),
+        event: SessionEvent::Info {
+            info: parent_renamed,
+        },
+    }));
+    let (_, after) = render(&mut app, 110, 40);
+    assert!(after.contains("▸ ↘ message from \"Parser Fixer\""), "{after}");
+    assert!(after.contains("▸ ↘ created by \"Coordinator\""), "{after}");
+    assert!(after.contains("Parser Fixer (worker)"), "{after}");
+    assert!(after.contains("→ Parser Fixer"), "{after}");
+    assert!(after.contains("queued from Parser Fixer"), "{after}");
+}
+
+#[test]
+fn goal_command_parses_subcommands_and_sends_set_goal() {
+    let (mut app, mut rx) = test_app_with_requests(false);
+    let _ = drain_requests(&mut rx);
+
+    // Viewing when unset does not send RPC.
+    app.run_command("goal", "");
+    assert!(drain_requests(&mut rx).is_empty());
+    assert!(
+        app.toasts.items.iter().any(|t| t.text.contains("No goal set"))
+    );
+
+    // /goal add with quoted path containing spaces.
+    app.run_command("goal", "add \"docs/my spec.md\" notes.md notes.md");
+    let add_req = drain_requests(&mut rx)
+        .into_iter()
+        .find(|f| matches!(f.req, Request::SetGoal { .. }))
+        .expect("/goal add sends SetGoal");
+    assert_eq!(
+        match &add_req.req {
+            Request::SetGoal { session_id, goal } => {
+                (session_id.as_str(), goal.as_ref().map(|g| g.files.as_slice()))
+            }
+            _ => unreachable!(),
+        },
+        (TEST_SESSION, Some(&["docs/my spec.md".to_string(), "notes.md".to_string()][..])),
+    );
+    let mut updated = app.views[TEST_SESSION].info.clone();
+    updated.goal = Some(SessionGoal {
+        text: String::new(),
+        files: vec![
+            "/repo/docs/my spec.md".into(),
+            "/repo/notes.md".into(),
+        ],
+    });
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
+        id: add_req.id.unwrap(),
+        ok: true,
+        result: json!({ "session": updated }),
+        error: None,
+        code: None,
+    }));
+
+    // /goal text preserves existing files.
+    app.run_command("goal", "text Ship goal support");
+    let text_req = drain_requests(&mut rx)
+        .into_iter()
+        .find(|f| matches!(f.req, Request::SetGoal { .. }))
+        .expect("/goal text sends SetGoal");
+    match &text_req.req {
+        Request::SetGoal { goal: Some(g), .. } => {
+            assert_eq!(g.text, "Ship goal support");
+            assert_eq!(g.files.len(), 2);
+        }
+        other => panic!("unexpected req: {other:?}"),
+    }
+    let mut with_text = app.views[TEST_SESSION].info.clone();
+    with_text.goal = Some(SessionGoal {
+        text: "Ship goal support".into(),
+        files: vec!["/repo/docs/my spec.md".into(), "/repo/notes.md".into()],
+    });
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
+        id: text_req.id.unwrap(),
+        ok: true,
+        result: json!({ "session": with_text }),
+        error: None,
+        code: None,
+    }));
+
+    // /goal files replaces files while keeping text.
+    app.run_command("goal", "files only.md");
+    let files_req = drain_requests(&mut rx)
+        .into_iter()
+        .find(|f| matches!(f.req, Request::SetGoal { .. }))
+        .expect("/goal files sends SetGoal");
+    match &files_req.req {
+        Request::SetGoal { goal: Some(g), .. } => {
+            assert_eq!(g.text, "Ship goal support");
+            assert_eq!(g.files, vec!["only.md".to_string()]);
+        }
+        other => panic!("unexpected req: {other:?}"),
+    }
+
+    // /goal remove matches unique basename; missing file reports error without RPC.
+    app.run_command("goal", "remove missing.md");
+    assert!(drain_requests(&mut rx).is_empty());
+    assert!(
+        app.toasts
+            .items
+            .iter()
+            .any(|t| t.text.contains("not in the current goal"))
+    );
+    app.run_command("goal", "rm notes.md");
+    let rm_req = drain_requests(&mut rx)
+        .into_iter()
+        .find(|f| matches!(f.req, Request::SetGoal { .. }))
+        .expect("/goal rm sends SetGoal");
+    match &rm_req.req {
+        Request::SetGoal { goal: Some(g), .. } => {
+            assert_eq!(g.files, vec!["/repo/docs/my spec.md".to_string()]);
+        }
+        other => panic!("unexpected req: {other:?}"),
+    }
+
+    // /goal clear text, /goal clear files, /goal clear.
+    app.run_command("goal", "clear text");
+    let clr_text_req = drain_requests(&mut rx)
+        .into_iter()
+        .find(|f| matches!(f.req, Request::SetGoal { .. }))
+        .expect("/goal clear text sends SetGoal");
+    match &clr_text_req.req {
+        Request::SetGoal { goal: Some(g), .. } => {
+            assert!(g.text.is_empty());
+            assert_eq!(g.files.len(), 2);
+        }
+        other => panic!("unexpected req: {other:?}"),
+    }
+    app.run_command("goal", "clear files");
+    let clr_files_req = drain_requests(&mut rx)
+        .into_iter()
+        .find(|f| matches!(f.req, Request::SetGoal { .. }))
+        .expect("/goal clear files sends SetGoal");
+    match &clr_files_req.req {
+        Request::SetGoal { goal: Some(g), .. } => {
+            assert_eq!(g.text, "Ship goal support");
+            assert!(g.files.is_empty());
+        }
+        other => panic!("unexpected req: {other:?}"),
+    }
+    app.run_command("goal", "clear");
+    let clr_all_req = drain_requests(&mut rx)
+        .into_iter()
+        .find(|f| matches!(f.req, Request::SetGoal { .. }))
+        .expect("/goal clear sends SetGoal");
+    assert!(matches!(clr_all_req.req, Request::SetGoal { goal: None, .. }));
+}
+
+#[test]
+fn goal_autocomplete_covers_subcommands_remove_and_clear() {
+    let (mut app, mut rx) = test_app_with_requests(false);
+    app.views.get_mut(TEST_SESSION).unwrap().info.goal = Some(SessionGoal {
+        text: "Focus".into(),
+        files: vec!["/repo/docs/my spec.md".into(), "/repo/plan.md".into()],
+    });
+    let _ = drain_requests(&mut rx);
+
+    // Level-1 subcommands.
+    app.editor.set_text("/goal ");
+    app.update_autocomplete();
+    let sub_labels: Vec<&str> = app
+        .ac
+        .as_ref()
+        .expect("subcommand ac")
+        .items
+        .iter()
+        .map(|x| x.1.as_str())
+        .collect();
+    for want in ["text", "add", "files", "remove", "clear"] {
+        assert!(sub_labels.contains(&want), "missing {want} in {sub_labels:?}");
+    }
+
+    // Bound files for /goal remove.
+    app.editor.set_text("/goal remove ");
+    app.update_autocomplete();
+    let rm_items = &app.ac.as_ref().expect("remove ac").items;
+    assert_eq!(rm_items.len(), 2);
+    assert!(
+        rm_items
+            .iter()
+            .any(|(ins, label, _)| label == "my spec.md" && ins == "\"/repo/docs/my spec.md\" "),
+        "{rm_items:?}"
+    );
+
+    // Sub-options for /goal clear.
+    app.editor.set_text("/goal clear ");
+    app.update_autocomplete();
+    let clr_labels: Vec<&str> = app
+        .ac
+        .as_ref()
+        .expect("clear ac")
+        .items
+        .iter()
+        .map(|x| x.1.as_str())
+        .collect();
+    assert!(clr_labels.contains(&"text") && clr_labels.contains(&"files"));
+
+    // /goal add triggers ListDirs for path completion.
+    app.editor.set_text("/goal add ");
+    app.update_autocomplete();
+    assert!(
+        drain_requests(&mut rx)
+            .iter()
+            .any(|f| matches!(f.req, Request::ListDirs { .. })),
+        "/goal add requests ListDirs"
+    );
+}
+
+#[test]
+fn init_plan_forwards_goal_to_create_session_and_attach() {
+    // 1. New session branch sends CreateSession with SessionGoal.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut app = App::new(
+        Client::new(tx),
+        TEST_CWD.into(),
+        InitPlan {
+            prompt: Some("go".into()),
+            goal: Some(GoalUpdate {
+                text: Some("Ship v2".into()),
+                files: Some(vec!["/repo/SPEC.md".into()]),
+            }),
+            ..Default::default()
+        },
+    );
+    app.on_net(crate::net::NetEvent::Connected { readonly: false });
+    let create_req = drain_requests(&mut rx)
+        .into_iter()
+        .find(|f| matches!(f.req, Request::CreateSession { .. }))
+        .expect("CreateSession sent");
+    match create_req.req {
+        Request::CreateSession { goal: Some(g), .. } => {
+            assert_eq!(g.text, "Ship v2");
+            assert_eq!(g.files, vec!["/repo/SPEC.md".to_string()]);
+        }
+        other => panic!("unexpected req: {other:?}"),
+    }
+
+    // 2. Attach branch (-s) sends Attach with GoalUpdate.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut app = App::new(
+        Client::new(tx),
+        TEST_CWD.into(),
+        InitPlan {
+            session: Some("ses_existing".into()),
+            goal: Some(GoalUpdate {
+                text: Some("Updated".into()),
+                files: None,
+            }),
+            ..Default::default()
+        },
+    );
+    app.on_net(crate::net::NetEvent::Connected { readonly: false });
+    let attach_req = drain_requests(&mut rx)
+        .into_iter()
+        .find(|f| matches!(f.req, Request::Attach { .. }))
+        .expect("Attach sent");
+    match attach_req.req {
+        Request::Attach {
+            session_id,
+            goal: Some(u),
+            ..
+        } => {
+            assert_eq!(session_id, "ses_existing");
+            assert_eq!(u.text.as_deref(), Some("Updated"));
+            assert_eq!(u.files, None);
+        }
+        other => panic!("unexpected req: {other:?}"),
+    }
+}
+
+#[test]
+fn goal_context_renders_lightweight_hint_without_body_dump() {
+    let mut m = msg(
+        "m_goal",
+        Role::User,
+        MessageSource::Human,
+        ts(14, 1, 0),
+        "Start implementing",
+    );
+    m.goal_context = Some(GoalInjection {
+        text: "<session_goal>\n<text>\nSECRET_GOAL_BODY\n</text>\n<file path=\"/repo/a.md\">\nFILE_CONTENT\n</file>\n</session_goal>".into(),
+        images: vec![],
+    });
+    assert_eq!(m.raw_text(), "Start implementing");
+    let rows = crate::ui::message::render(&m, &ctx(false), 80);
+    let joined: String = rows
+        .iter()
+        .map(|r| text::line_text(&r.line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("◎ goal injected (1 file)"), "{joined}");
+    assert!(joined.contains("Start implementing"), "{joined}");
+    assert!(!joined.contains("SECRET_GOAL_BODY"), "{joined}");
+    assert!(!joined.contains("<session_goal>"), "{joined}");
+    assert!(!joined.contains("FILE_CONTENT"), "{joined}");
+
+    let mut comp = msg(
+        "m_comp",
+        Role::User,
+        MessageSource::Compaction,
+        ts(14, 2, 0),
+        "summary text",
+    );
+    comp.goal_context = m.goal_context.clone();
+    let comp_rows = crate::ui::message::render(&comp, &ctx(false), 80);
+    let comp_joined: String = comp_rows
+        .iter()
+        .map(|r| text::line_text(&r.line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(comp_joined.contains("◎ goal injected (1 file)"), "{comp_joined}");
+    assert!(!comp_joined.contains("SECRET_GOAL_BODY"), "{comp_joined}");
+}
+
+#[test]
+fn instructions_message_collapses_expands_markdown_and_renders_compact() {
+    let raw = concat!(
+        "Loaded directory instructions for files read in this turn:\n",
+        "<instructions path=\"/repo/crates/tui/AGENTS.md\">\n",
+        "# TUI Rules\n\n",
+        "Keep **diffs** small with `edit`.\n",
+        "</instructions>\n\n",
+        "<instructions path=\"/repo/a&amp;b/AGENTS.md\" omitted=\"too_large\" bytes=\"70000\">\n",
+        "File is too large to inline (70000 bytes; limit is 65536 bytes).\n",
+        "</instructions>"
+    );
+    let m = msg(
+        "m_inst",
+        Role::User,
+        MessageSource::Instructions {
+            paths: vec![
+                "/repo/crates/tui/AGENTS.md".into(),
+                "/repo/a&b/AGENTS.md".into(),
+            ],
+        },
+        ts(14, 3, 0),
+        raw,
+    );
+    let join_rows = |rows: &[crate::ui::Row]| -> String {
+        rows.iter()
+            .map(|r| text::line_text(&r.line))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // 1. Default collapsed state: dedicated strip with cwd-shortened paths, no body or reminder.
+    let mut cx = ctx(false);
+    cx.session_cwd = "/repo";
+    let collapsed_rows = crate::ui::message::render(&m, &cx, 100);
+    assert_eq!(collapsed_rows.len(), 1);
+    let collapsed = join_rows(&collapsed_rows);
+    assert!(
+        collapsed.contains("▸ Loaded instructions · crates/tui/AGENTS.md, a&b/AGENTS.md"),
+        "{collapsed}"
+    );
+    assert!(collapsed.contains("⧉ copy"), "{collapsed}");
+    assert!(!collapsed.contains("/repo/"), "{collapsed}");
+    assert!(!collapsed.contains("reminder"), "{collapsed}");
+    assert!(!collapsed.contains("<instructions"), "{collapsed}");
+    assert!(!collapsed.contains("TUI Rules"), "{collapsed}");
+    assert!(collapsed_rows[0].hits.iter().any(|z| matches!(
+        &z.hit,
+        crate::ui::Hit::Toggle { ref msg, part: 0 } if msg == "m_inst"
+    )));
+    assert!(collapsed_rows[0].hits.iter().any(|z| matches!(
+        &z.hit,
+        crate::ui::Hit::Copy { ref msg } if msg == "m_inst"
+    )));
+
+    // 2. Expanded state: parses XML blocks, unescapes paths, notes omission, renders Markdown.
+    let toggled = std::collections::BTreeSet::from([0usize]);
+    cx.toggled = Some(&toggled);
+    let expanded_rows = crate::ui::message::render(&m, &cx, 100);
+    let expanded = join_rows(&expanded_rows);
+    assert!(
+        expanded.contains("▾ Loaded instructions · crates/tui/AGENTS.md, a&b/AGENTS.md"),
+        "{expanded}"
+    );
+    assert!(expanded.contains("omitted: too_large"), "{expanded}");
+    assert!(expanded.contains("TUI Rules"), "{expanded}");
+    assert!(expanded.contains("diffs"), "{expanded}");
+    assert!(expanded.contains("edit"), "{expanded}");
+    assert!(!expanded.contains("**diffs**"), "{expanded}");
+    assert!(!expanded.contains("<instructions"), "{expanded}");
+    assert!(!expanded.contains("</instructions>"), "{expanded}");
+    assert!(!expanded.contains("/repo/"), "{expanded}");
+    assert!(
+        expanded_rows.iter().flat_map(|r| &r.line.spans).any(|sp| {
+            sp.content.contains("diffs")
+                && sp.style.add_modifier.contains(ratatui::style::Modifier::BOLD)
+        }),
+        "Markdown strong span should render bold: {expanded}"
+    );
+
+    // 3. Three+ paths summarize with (+N more); sibling prefix `/repo2` is not stripped.
+    let many = msg(
+        "m_inst_many",
+        Role::User,
+        MessageSource::Instructions {
+            paths: vec![
+                "/repo/a/AGENTS.md".into(),
+                "/repo/b/AGENTS.md".into(),
+                "/repo2/AGENTS.md".into(),
+            ],
+        },
+        ts(14, 3, 1),
+        "",
+    );
+    cx.toggled = None;
+    let many_collapsed = join_rows(&crate::ui::message::render(&many, &cx, 100));
+    assert!(
+        many_collapsed.contains("▸ Loaded instructions · a/AGENTS.md (+2 more)"),
+        "{many_collapsed}"
+    );
+    let many_tog = std::collections::BTreeSet::from([0usize]);
+    cx.toggled = Some(&many_tog);
+    let many_expanded = join_rows(&crate::ui::message::render(&many, &cx, 100));
+    assert!(many_expanded.contains("/repo2/AGENTS.md"), "{many_expanded}");
+
+    // 4. Compact split-tile rendering shows one lightweight line.
+    cx.toggled = None;
+    cx.compact = true;
+    let compact_rows = crate::ui::message::render(&m, &cx, 80);
+    assert_eq!(compact_rows.len(), 1);
+    let compact = join_rows(&compact_rows);
+    assert!(
+        compact.contains("Loaded instructions · crates/tui/AGENTS.md, a&b/AGENTS.md"),
+        "{compact}"
+    );
+    assert!(!compact.contains("reminder"), "{compact}");
+    assert!(!compact.contains("<instructions"), "{compact}");
+    assert!(!compact.contains("TUI Rules"), "{compact}");
+}
+
+#[test]
+fn create_and_resume_session_cards_show_goal_text_and_files() {
+    let render_tool = |part: Part| -> String {
+        let m = Message {
+            id: "m_goal_card".into(),
+            role: Role::Assistant,
+            time: ts(14, 4, 0),
+            time_end: Some(ts(14, 4, 1)),
+            source: MessageSource::Human,
+            parts: vec![part],
+            model: None,
+            agent: None,
+            usage: None,
+            error: None,
+            goal_context: None,
+        };
+        crate::ui::message::render(&m, &ctx(true), 100)
+            .iter()
+            .map(|r| text::line_text(&r.line))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let created = render_tool(tool(
+        "c_goal",
+        "create_session",
+        "Spawn worker",
+        json!({
+            "name": "worker",
+            "agent": "build",
+            "prompt": "do it",
+            "goal_text": "Ship Phase 3",
+            "goal_files": ["docs/plan.md", "README.md"],
+        }),
+        ToolState::Done,
+        Some("Created session \"worker\" (id ses_w)"),
+        ts(14, 4, 0),
+        Some(ts(14, 4, 1)),
+    ));
+    let target_pos = created.find("→ worker").expect("target row");
+    let goal_pos = created.find("goal: Ship Phase 3").expect("goal row");
+    let files_pos = created
+        .find("files: docs/plan.md, README.md")
+        .expect("files row");
+    let prompt_pos = created.find("┃ do it").expect("prompt row");
+    assert!(target_pos < goal_pos, "{created}");
+    assert!(goal_pos < files_pos, "{created}");
+    assert!(files_pos < prompt_pos, "{created}");
+
+    let resumed = render_tool(tool(
+        "r_goal",
+        "resume_session",
+        "Resume worker",
+        json!({
+            "session": "ses_w",
+            "goal_text": "Keep going",
+        }),
+        ToolState::Done,
+        Some("Resumed session \"worker\" (id ses_w)"),
+        ts(14, 4, 0),
+        Some(ts(14, 4, 1)),
+    ));
+    assert!(resumed.contains("goal: Keep going"), "{resumed}");
+    assert!(!resumed.contains("files:"), "{resumed}");
+
+    let plain = render_tool(tool(
+        "c_plain",
+        "create_session",
+        "Spawn plain",
+        json!({
+            "name": "worker2",
+            "agent": "build",
+            "prompt": "hello",
+        }),
+        ToolState::Done,
+        Some("Created session \"worker2\" (id ses_w2)"),
+        ts(14, 4, 0),
+        Some(ts(14, 4, 1)),
+    ));
+    assert!(!plain.contains("goal:"), "{plain}");
+    assert!(!plain.contains("files:"), "{plain}");
 }

@@ -82,11 +82,16 @@ public:
 	bool isReadOnly() const { return m_backend.hello().readonly; }
 
 	// The backend must be connected for all of these.
-	QCoro::Task<Result<void>> create(QString cwd, std::optional<QString> agent, std::optional<proto::ModelRef> model);
+	QCoro::Task<Result<void>> create(QString cwd,
+	                                 std::optional<QString> agent,
+	                                 std::optional<proto::ModelRef> model,
+	                                 std::optional<proto::SessionGoal> goal = std::nullopt);
 	// `foreground` counts the attachment as the user's view of the session; a watcher follows
 	// it without that. Attaching the session that is already attached only changes the mode:
 	// the model is kept, so a tile can be zoomed without its conversation reloading.
-	QCoro::Task<Result<void>> attach(QString sessionId, bool foreground = true);
+	QCoro::Task<Result<void>> attach(QString sessionId,
+	                                 bool foreground = true,
+	                                 std::optional<proto::GoalUpdate> goal = std::nullopt);
 	// Stops the events (unless a WatchAll is on) but keeps the model and the session id, so
 	// the controller can attach again.
 	QCoro::Task<Result<void>> detach();

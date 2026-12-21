@@ -109,6 +109,7 @@ async fn ws_smoke() {
             agent: None,
             model: None,
             name: Some("ワーク".into()),
+            goal: None,
         },
     )
     .await;
@@ -127,6 +128,7 @@ async fn ws_smoke() {
             agent: None,
             model: None,
             name: Some("ワーク".into()),
+            goal: None,
         },
     )
     .await;
@@ -140,6 +142,7 @@ async fn ws_smoke() {
             session_id: sid.clone(),
             foreground: true,
             limit: None,
+            goal: None,
         },
     )
     .await;
@@ -227,6 +230,7 @@ async fn ws_smoke() {
             session_id: sid.clone(),
             foreground: false,
             limit: None,
+            goal: None,
         },
     )
     .await;
@@ -311,6 +315,7 @@ async fn hello_reports_protocol_and_notifications_follow_focus() {
         agent: None,
         model: None,
         name: None,
+        goal: None,
     };
     send(&mut ws, 2, create).await;
     let (_, res, _) = response(&mut ws, 2, &mut other).await;
@@ -690,6 +695,7 @@ async fn list_history_filters_by_creator_and_query() {
             unique_suffix: false,
             parent: None,
             must_report: false,
+            goal: None,
         },
     )
     .await
@@ -716,6 +722,7 @@ async fn list_history_filters_by_creator_and_query() {
             unique_suffix: false,
             parent: Some(boss_id.clone()),
             must_report: false,
+            goal: None,
         },
     )
     .await
@@ -742,6 +749,7 @@ async fn list_history_filters_by_creator_and_query() {
             unique_suffix: false,
             parent: Some(boss_id.clone()),
             must_report: false,
+            goal: None,
         },
     )
     .await
@@ -758,6 +766,7 @@ async fn list_history_filters_by_creator_and_query() {
             unique_suffix: false,
             parent: None,
             must_report: false,
+            goal: None,
         },
     )
     .await
@@ -935,6 +944,7 @@ async fn set_pinned_live_and_history_persists_and_sorts() {
                 agent: None,
                 model: None,
                 name: Some(name.to_string()),
+                goal: None,
             },
         )
         .await;
@@ -1051,6 +1061,7 @@ async fn set_pinned_live_and_history_persists_and_sorts() {
             session_id: old_id.clone(),
             foreground: false,
             limit: None,
+            goal: None,
         },
     )
     .await;
@@ -1257,6 +1268,7 @@ async fn list_history_pagination_and_exclude_live() {
                     unique_suffix: false,
                     parent,
                     must_report: false,
+                    goal: None,
                 },
             )
             .await

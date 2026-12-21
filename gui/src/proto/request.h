@@ -21,8 +21,14 @@ QJsonObject hello(const QString& client,
                   std::optional<qint64> clientPid = std::nullopt,
                   const QStringList& relaunchArgs = {},
                   const QString& clientCwd = {});
-QJsonObject createSession(const QString& cwd, const std::optional<QString>& agent, const std::optional<ModelRef>& model);
-QJsonObject attach(const QString& sessionId, bool foreground, std::optional<int> limit = std::nullopt);
+QJsonObject createSession(const QString& cwd,
+                          const std::optional<QString>& agent,
+                          const std::optional<ModelRef>& model,
+                          const std::optional<SessionGoal>& goal = std::nullopt);
+QJsonObject attach(const QString& sessionId,
+                   bool foreground,
+                   std::optional<int> limit = std::nullopt,
+                   const std::optional<GoalUpdate>& goal = std::nullopt);
 QJsonObject detach(const QString& sessionId);
 QJsonObject listSessions();
 QJsonObject listHistory(const QString& cwd, int limit, const QString& creator = {}, const QString& query = {}, int offset = 0, bool excludeLive = false);
@@ -49,6 +55,7 @@ QJsonObject setVariant(const QString& sessionId, const std::optional<QString>& v
 QJsonObject rename(const QString& sessionId, const QString& name);
 QJsonObject setTitle(const QString& sessionId, const QString& title);
 QJsonObject setPinned(const QString& sessionId, bool pinned);
+QJsonObject setGoal(const QString& sessionId, const std::optional<SessionGoal>& goal);
 QJsonObject setCwd(const QString& sessionId, const QString& path);
 QJsonObject compact(const QString& sessionId);
 QJsonObject close(const QString& sessionId);

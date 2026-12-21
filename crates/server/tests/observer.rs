@@ -148,6 +148,7 @@ async fn auth_classifies_full_observer_invalid_and_prevents_escalation() {
             agent: None,
             model: None,
             name: None,
+            goal: None,
         },
     )
     .await;
@@ -222,6 +223,7 @@ async fn observer_enforces_strict_allowlist_and_live_only_attach_messages_image(
             session_id: live_s.id.clone(),
             foreground: true,
             limit: None,
+            goal: None,
         },
     )
     .await;
@@ -295,6 +297,7 @@ async fn observer_enforces_strict_allowlist_and_live_only_attach_messages_image(
             session_id: closed_id.clone(),
             foreground: false,
             limit: None,
+            goal: None,
         },
     )
     .await;
@@ -345,6 +348,7 @@ async fn observer_enforces_strict_allowlist_and_live_only_attach_messages_image(
             agent: None,
             model: None,
             name: None,
+            goal: None,
         },
         Request::Close {
             session_id: live_s.id.clone(),

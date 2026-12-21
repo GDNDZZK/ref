@@ -179,7 +179,9 @@ impl SessionState {
                     }
                     self.reminders = 0;
                 }
-                MessageSource::Compaction | MessageSource::Shell => {}
+                MessageSource::Compaction
+                | MessageSource::Shell
+                | MessageSource::Instructions { .. } => {}
             }
         }
         self.info.updated_at = ref_proto::now_ms();
@@ -325,6 +327,7 @@ pub fn new_message(role: Role, source: MessageSource, parts: Vec<Part>) -> Messa
         agent: None,
         usage: None,
         error: None,
+        goal_context: None,
     }
 }
 

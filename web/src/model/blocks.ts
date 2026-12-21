@@ -16,6 +16,12 @@ export interface ImageRef {
   size: number | null
 }
 
+// Snapshot of a session goal injected at the start of a context epoch.
+export interface GoalContextView {
+  text: string
+  images: ImageRef[]
+}
+
 interface BlockBase {
   key: string // stable across updates: `<message id>:<part index>[:<segment>]`
   messageId: string
@@ -34,6 +40,7 @@ export interface UserBlock extends BlockBase {
   time: number // unix epoch milliseconds
   copyable: boolean // the message has text to copy
   images: ImageRef[]
+  goalContext?: GoalContextView
 }
 
 export interface ReasoningBlock extends BlockBase {
@@ -103,6 +110,15 @@ export interface CompactionBlock extends BlockBase {
   text: string
   time: number
   last: boolean // the last compaction of the session
+  goalContext?: GoalContextView
+}
+
+// Directory-scoped instruction files (e.g. AGENTS.md) loaded dynamically after `read`.
+export interface InstructionsBlock extends BlockBase {
+  kind: 'instructions'
+  paths: string[]
+  text: string
+  time: number
 }
 
 export type Block =
@@ -115,6 +131,7 @@ export type Block =
   | ErrorBlock
   | MetaBlock
   | CompactionBlock
+  | InstructionsBlock
 
 export function isFinalToolState(state: ToolState): boolean {
   return state === 'done' || state === 'error' || state === 'denied' || state === 'cancelled'

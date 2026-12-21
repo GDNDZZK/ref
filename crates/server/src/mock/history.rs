@@ -178,6 +178,7 @@ pub fn save(store: &Store, cfg: &Config, cwd: &str) -> Result<(), String> {
             last_error: None,
             pinned_at: None,
             closed_at: None,
+            goal: None,
         };
         store.save(Persisted {
             info,

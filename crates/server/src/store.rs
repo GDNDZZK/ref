@@ -2525,6 +2525,7 @@ mod tests {
             last_error: None,
             pinned_at: None,
             closed_at: None,
+            goal: None,
         }
     }
 
@@ -2543,6 +2544,7 @@ mod tests {
             agent: None,
             usage: None,
             error: None,
+            goal_context: None,
         }
     }
 

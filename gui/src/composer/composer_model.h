@@ -244,6 +244,7 @@ private:
 	void updateModelArgCompletion(const QString& query);
 	void updateAgentArgCompletion(const QString& query);
 	void updateSessionArgCompletion(const QString& query, bool closeMode);
+	void updateGoalArgCompletion();
 	void updatePathCompletion(bool includeFiles, bool isExport);
 	void updateShellCommandCompletion();
 	void updateShellArgCompletion();
@@ -291,6 +292,7 @@ private:
 	QCoro::Task<> expandSpansAndSend(QString originalText, QList<CommandSpan> originalSpans, QList<proto::NamedImage> images);
 	QCoro::Task<> removeQueued(QString messageId);
 	QCoro::Task<> findFiles(QString query, quint64 serial);
+	QCoro::Task<> findGoalFiles(QString query, quint64 serial);
 	QCoro::Task<> findDirs(QString cwd, QString dir, bool includeFiles, quint64 serial);
 	QCoro::Task<> findBinaries(QString query, quint64 serial);
 	QCoro::Task<> findShellArg(QString linePrefix, int cursorInLine, QString query, quint64 serial);
@@ -319,6 +321,8 @@ private:
 	QTimer m_fileTimer;
 	std::optional<QString> m_fileQuery; // the query the list is for or is being fetched for
 	quint64 m_fileSerial = 0;
+	QString m_pendingGoalFileQuery;
+	bool m_fileSearchForGoal = false;
 	QTimer m_dirTimer;
 	std::optional<QString> m_dirKey;
 	QString m_pendingDir;

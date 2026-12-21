@@ -74,6 +74,7 @@ private slots:
 	void uiZoomCommandsAreRegisteredWithUniqueShortcutsAndNeedNothing();
 	void stashFloatingAndBackendCommandsAreRegistered();
 	void readOnlyContextDisablesWritableCommandsAndKeepsReadViews();
+	void goalCommandAndAliasAreRegistered();
 };
 
 void TestCommandRegistry::idsShortcutsAndSlashNamesAreUnique()
@@ -370,7 +371,7 @@ void TestCommandRegistry::readOnlyContextDisablesWritableCommandsAndKeepsReadVie
 	f.registry.setCustomCommands({{.name = u"review"_s, .description = u"Review"_s, .source = u"config"_s}});
 	f.registry.setContext({.connected = true, .hasSession = true, .canDetach = false, .liveSessions = 2, .splitView = true, .readOnly = true});
 
-	for(const QString& disabled : {u"new"_s, u"new-in"_s, u"sessions"_s, u"models"_s, u"agents"_s, u"variant"_s, u"compact"_s, u"undo"_s, u"rename"_s, u"cd"_s, u"detach"_s, u"close"_s, u"close-session"_s, u"stash"_s, u"stashed"_s, u"peers"_s, u"peername"_s, u"peers-inbox"_s, u"peers-outbox"_s, u"export"_s, u"watch"_s, u"sidebar"_s, u"floating"_s, u"mcp"_s, u"reload"_s, u"config"_s, u"help"_s, u"settings"_s, u"update"_s, u"palette"_s})
+	for(const QString& disabled : {u"new"_s, u"new-in"_s, u"sessions"_s, u"models"_s, u"agents"_s, u"variant"_s, u"compact"_s, u"undo"_s, u"rename"_s, u"goal"_s, u"cd"_s, u"detach"_s, u"close"_s, u"close-session"_s, u"stash"_s, u"stashed"_s, u"peers"_s, u"peername"_s, u"peers-inbox"_s, u"peers-outbox"_s, u"export"_s, u"watch"_s, u"sidebar"_s, u"floating"_s, u"mcp"_s, u"reload"_s, u"config"_s, u"help"_s, u"settings"_s, u"update"_s, u"palette"_s})
 	{
 		QVERIFY2(!f.registry.run(disabled), qPrintable(disabled));
 	}
@@ -396,6 +397,18 @@ void TestCommandRegistry::readOnlyContextDisablesWritableCommandsAndKeepsReadVie
 	}
 	QCOMPARE(f.ran, (QStringList{u"copy||"_s, u"thinking||"_s, u"details||"_s, u"zoom||"_s, u"ui-zoom-in||"_s, u"ui-zoom-out||"_s, u"ui-zoom-reset||"_s, u"backend||"_s}));
 	QVERIFY(customRan.isEmpty());
+}
+
+void TestCommandRegistry::goalCommandAndAliasAreRegistered()
+{
+	Fixture f;
+	f.registry.setContext({.connected = true, .hasSession = true});
+	QVERIFY(f.registry.runSlash(u"/goal text ship it"_s, u"ses_1"_s));
+	QVERIFY(f.registry.runSlash(u"/goals show"_s, u"ses_1"_s));
+	QCOMPARE(f.ran, (QStringList{u"goal|text ship it|ses_1"_s, u"goal|show|ses_1"_s}));
+
+	f.registry.setContext({.connected = true, .hasSession = false});
+	QVERIFY(!f.registry.run(u"goal"_s));
 }
 
 QTEST_GUILESS_MAIN(TestCommandRegistry)

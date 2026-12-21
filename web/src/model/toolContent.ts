@@ -16,6 +16,16 @@ const CREATE_SESSION = 'create_session'
 const RESUME_SESSION = 'resume_session'
 const READ_SESSION = 'read_session'
 const CLOSE_SESSION = 'close_session'
+const CONTEXT_WINDOW = 'context_window'
+
+export const SESSION_DETAIL_TOOLS: ReadonlySet<string> = new Set([
+  SEND_MESSAGE,
+  CREATE_SESSION,
+  READ_SESSION,
+  CLOSE_SESSION,
+  RESUME_SESSION,
+  CONTEXT_WINDOW,
+])
 const DIRECTORY_PREFIX = 'Directory '
 const NO_FILES_FOUND = 'No files found'
 const KNOWN_TODO_STATUSES: TodoStatus[] = ['in_progress', 'completed', 'cancelled']
@@ -216,7 +226,7 @@ function detailOf(
     case READ_SESSION:
     case CLOSE_SESSION:
     case RESUME_SESSION:
-    case 'context_window':
+    case CONTEXT_WINDOW:
       return arg('session')
     case 'todo': {
       const todos = parseTodos(input)
@@ -255,7 +265,7 @@ export function isWebUrl(target: string): boolean {
 export function peerName(name: string, input: JsonValue | null | undefined): string | undefined {
   if (name === SEND_MESSAGE) return stringArg(input, 'to')
   if (name === CREATE_SESSION) return stringArg(input, 'name')
-  if ([READ_SESSION, CLOSE_SESSION, RESUME_SESSION, MESSAGE_STATUS].includes(name))
+  if ([READ_SESSION, CLOSE_SESSION, RESUME_SESSION, MESSAGE_STATUS, CONTEXT_WINDOW].includes(name))
     return stringArg(input, 'session')
   return undefined
 }

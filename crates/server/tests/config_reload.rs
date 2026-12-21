@@ -649,6 +649,7 @@ async fn hot_reload_reconciles_sessions_explicit_models_agents_and_mid_turn_cont
             unique_suffix: false,
             parent: None,
             must_report: false,
+            goal: None,
         },
     )
     .await
@@ -1019,6 +1020,7 @@ async fn list_sessions_pagination_creator_filter_past_200_and_title_sanitization
                 unique_suffix: false,
                 parent: if idx < 5 { Some(boss.id.clone()) } else { None },
                 must_report: false,
+                goal: None,
             },
         )
         .await

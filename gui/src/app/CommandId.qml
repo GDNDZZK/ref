@@ -23,4 +23,5 @@ QtObject {
 	readonly property string stashed: "stashed"
 	readonly property string backend: "backend"
 	readonly property string update: "update"
+	readonly property string goal: "goal"
 }

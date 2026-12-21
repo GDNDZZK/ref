@@ -1282,12 +1282,14 @@ impl Mock {
                 agent,
                 name,
                 model,
-            } => self.on_create_session(request_id, &cwd, agent, name, model),
+                goal,
+            } => self.on_create_session(request_id, &cwd, agent, name, model, goal),
             Request::Attach {
                 session_id,
                 foreground,
                 limit,
-            } => self.on_attach(request_id, &session_id, foreground, limit),
+                goal,
+            } => self.on_attach(request_id, &session_id, foreground, limit, goal),
             Request::Detach { session_id } => self.on_detach(request_id, &session_id),
             Request::WatchAll { enabled } => {
                 self.world().watch_all = enabled;
@@ -1430,6 +1432,9 @@ impl Mock {
             Request::SetPinned { session_id, pinned } => {
                 self.on_set_pinned(request_id, &session_id, pinned)
             }
+            Request::SetGoal { session_id, goal } => {
+                self.on_set_goal(request_id, &session_id, goal)
+            }
             Request::ExpandCommand { name, args, .. } => {
                 self.ok(
                     request_id,
@@ -1546,6 +1551,18 @@ impl Mock {
                 change: Some(ref_proto::HistoryChange::Pinned { session: info }),
                 total: Some(total),
             });
+        } else {
+            self.err(request_id, "no such session");
+        }
+    }
+
+    fn on_set_goal(&self, request_id: Option<u64>, sid: &str, goal: Option<SessionGoal>) {
+        let normalized = goal.and_then(|mut g| {
+            g.text = g.text.trim().to_string();
+            (!g.is_empty()).then_some(g)
+        });
+        if let Some(info) = self.update_info(sid, |i| i.goal = normalized) {
+            self.reply_with_session(request_id, sid, info);
         } else {
             self.err(request_id, "no such session");
         }
@@ -1719,6 +1736,7 @@ impl Mock {
         agent: Option<String>,
         name: Option<String>,
         model: Option<ModelRef>,
+        goal: Option<SessionGoal>,
     ) {
         let cwd_norm = normalize_lexical_path("/", cwd);
         let base = cwd_norm
@@ -1736,6 +1754,14 @@ impl Mock {
         if let Some(m) = model {
             created = self
                 .update_info(&created.id, |i| i.model = m)
+                .expect("session was just created");
+        }
+        if let Some(g) = goal.and_then(|mut g| {
+            g.text = g.text.trim().to_string();
+            (!g.is_empty()).then_some(g)
+        }) {
+            created = self
+                .update_info(&created.id, |i| i.goal = Some(g))
                 .expect("session was just created");
         }
         self.ok(request_id, json!({ "session": created }));
@@ -1815,7 +1841,14 @@ impl Mock {
             .rposition(|m| m.role == Role::User && m.source == MessageSource::Compaction)
             .map(|i| i as u64)
     }
-    fn on_attach(&self, request_id: Option<u64>, sid: &str, foreground: bool, limit: Option<u32>) {
+    fn on_attach(
+        &self,
+        request_id: Option<u64>,
+        sid: &str,
+        foreground: bool,
+        limit: Option<u32>,
+        goal: Option<GoalUpdate>,
+    ) {
         // History-only session → load it live.
         self.revive_from_history(sid);
         let limit = limit
@@ -1829,6 +1862,16 @@ impl Mock {
                     s.info.attached += 1;
                 }
                 let total = s.messages.len();
+                if let Some(u) = goal.filter(|u| !u.is_empty()) {
+                    let mut next = s.info.goal.clone().unwrap_or_default();
+                    if let Some(text) = u.text {
+                        next.text = text.trim().to_string();
+                    }
+                    if let Some(files) = u.files {
+                        next.files = files;
+                    }
+                    s.info.goal = (!next.is_empty()).then_some(next);
+                }
                 let start_seq = total.saturating_sub(limit);
                 let last_compaction_seq = Self::last_compaction_seq(&s.messages);
                 SessionSnapshot {
@@ -2977,6 +3020,7 @@ fn new_message(
         agent: None,
         usage: None,
         error: None,
+        goal_context: None,
     }
 }
 
@@ -3152,6 +3196,7 @@ mod tests {
                 agent: None,
                 model: None,
                 name: None,
+                goal: None,
             },
         });
         let mut next_resp = |want_id: u64| -> Value {

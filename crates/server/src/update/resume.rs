@@ -467,6 +467,7 @@ mod tests {
                 last_error: None,
                 pinned_at: None,
                 closed_at: None,
+                goal: None,
             },
             messages,
             Arc::new(Config::default()),
@@ -493,6 +494,7 @@ mod tests {
             agent: None,
             usage: None,
             error: None,
+            goal_context: None,
         };
         let resume = UpdateResume {
             created_at_ms: now,
@@ -724,6 +726,7 @@ mod tests {
                     agent: Some("ref".into()),
                     usage: None,
                     error: None,
+                    goal_context: None,
                 };
                 let s = test_session("ses_upd", &cwd, SessionStatus::Running, vec![msg]);
                 s.lock().force_persist = true;

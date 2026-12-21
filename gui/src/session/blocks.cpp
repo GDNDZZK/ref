@@ -25,6 +25,7 @@ Block makeBlock(Block::Kind kind, const MessageHeader& header, qsizetype partInd
 	const bool fromUser = header.role == proto::Role::User;
 	const bool isPeer = header.source.kind == proto::MessageSource::Kind::Peer;
 	const bool namesSender = isPeer || header.source.kind == proto::MessageSource::Kind::Spawn;
+	const bool isInstructions = header.source.kind == proto::MessageSource::Kind::Instructions;
 	return {
 		.kind = kind,
 		.messageId = header.id,
@@ -33,6 +34,7 @@ Block makeBlock(Block::Kind kind, const MessageHeader& header, qsizetype partInd
 		.sender = namesSender ? header.source.fromName : QString(),
 		.senderId = namesSender ? header.source.fromId : QString(),
 		.peerMessageId = isPeer ? header.source.msgId : QString(),
+		.instructionPaths = isInstructions ? header.source.paths : QStringList(),
 		.time = header.time,
 	};
 }
@@ -291,6 +293,8 @@ QString sourceName(std::optional<proto::MessageSource::Kind> kind)
 		return u"compaction"_s;
 	case Kind::Shell:
 		return u"shell"_s;
+	case Kind::Instructions:
+		return u"instructions"_s;
 	}
 	Q_UNREACHABLE_RETURN(QString());
 }
@@ -332,6 +336,10 @@ std::optional<proto::MessageSource::Kind> sourceKindFromName(QStringView name)
 	if(name == "shell"_L1)
 	{
 		return Kind::Shell;
+	}
+	if(name == "instructions"_L1)
+	{
+		return Kind::Instructions;
 	}
 	return std::nullopt;
 }
@@ -461,10 +469,15 @@ QList<Block> userBlocks(const MessageHeader& header, const QList<proto::Part>& p
 	}
 
 	QList<Block> blocks;
-	if(!texts.isEmpty() || images.isEmpty())
+	if(!texts.isEmpty() || images.isEmpty() || header.goalContext.has_value())
 	{
 		Block user = makeBlock(Block::Kind::User, header, 0);
 		user.content = texts.join(u"\n\n"_s);
+		if(header.goalContext)
+		{
+			user.goalContextText = header.goalContext->text;
+			user.goalImageCount = static_cast<int>(header.goalContext->images.size());
+		}
 		blocks.append(user);
 	}
 	blocks.append(images);
@@ -487,7 +500,8 @@ QList<Block> metaBlocks(const MessageHeader& header)
 {
 	if(header.source.kind == proto::MessageSource::Kind::Compaction
 	   || header.source.kind == proto::MessageSource::Kind::Peer
-	   || header.source.kind == proto::MessageSource::Kind::Spawn)
+	   || header.source.kind == proto::MessageSource::Kind::Spawn
+	   || header.source.kind == proto::MessageSource::Kind::Instructions)
 	{
 		return {};
 	}
@@ -668,6 +682,274 @@ QVariantList buildRichSegments(const QString& sourceText)
 		segments.append(std::move(entry));
 	}
 	return segments;
+}
+
+namespace
+{
+
+QString unescapeXml(QStringView raw)
+{
+	QString out;
+	out.reserve(raw.size());
+	qsizetype pos = 0;
+	while(pos < raw.size())
+	{
+		const qsizetype amp = raw.indexOf(u'&', pos);
+		if(amp < 0)
+		{
+			out.append(raw.mid(pos));
+			break;
+		}
+		out.append(raw.mid(pos, amp - pos));
+		const QStringView tail = raw.mid(amp);
+		if(tail.startsWith("&quot;"_L1))
+		{
+			out.append(u'"');
+			pos = amp + 6;
+		}
+		else if(tail.startsWith("&apos;"_L1))
+		{
+			out.append(u'\'');
+			pos = amp + 6;
+		}
+		else if(tail.startsWith("&lt;"_L1))
+		{
+			out.append(u'<');
+			pos = amp + 4;
+		}
+		else if(tail.startsWith("&gt;"_L1))
+		{
+			out.append(u'>');
+			pos = amp + 4;
+		}
+		else if(tail.startsWith("&amp;"_L1))
+		{
+			out.append(u'&');
+			pos = amp + 5;
+		}
+		else
+		{
+			out.append(u'&');
+			pos = amp + 1;
+		}
+	}
+	return out;
+}
+
+QString xmlAttr(QStringView attrs, QLatin1StringView name)
+{
+	qsizetype pos = 0;
+	while(pos < attrs.size())
+	{
+		while(pos < attrs.size() && attrs.at(pos).isSpace())
+		{
+			++pos;
+		}
+		const qsizetype eq = attrs.indexOf(u'=', pos);
+		if(eq < 0)
+		{
+			break;
+		}
+		const QStringView key = attrs.mid(pos, eq - pos).trimmed();
+		pos = eq + 1;
+		if(pos >= attrs.size() || attrs.at(pos) != u'"')
+		{
+			break;
+		}
+		const qsizetype endQuote = attrs.indexOf(u'"', pos + 1);
+		if(endQuote < 0)
+		{
+			break;
+		}
+		if(key == name)
+		{
+			return unescapeXml(attrs.mid(pos + 1, endQuote - pos - 1));
+		}
+		pos = endQuote + 1;
+	}
+	return {};
+}
+
+qsizetype findNextTag(QStringView text, qsizetype from, QLatin1StringView tagName)
+{
+	qsizetype pos = from;
+	while(pos < text.size())
+	{
+		const qsizetype idx = text.indexOf(tagName, pos);
+		if(idx < 0)
+		{
+			return -1;
+		}
+		const qsizetype after = idx + tagName.size();
+		if(after < text.size() && (text.at(after).isSpace() || text.at(after) == u'>'))
+		{
+			return idx;
+		}
+		pos = after;
+	}
+	return -1;
+}
+
+qsizetype findTagEnd(QStringView text, qsizetype from)
+{
+	bool inQuote = false;
+	for(qsizetype i = from; i < text.size(); ++i)
+	{
+		const QChar ch = text.at(i);
+		if(ch == u'"')
+		{
+			inQuote = !inQuote;
+		}
+		else if(ch == u'>' && !inQuote)
+		{
+			return i;
+		}
+	}
+	return -1;
+}
+
+} // namespace
+
+QVariantList parseGoalSections(const QString& text)
+{
+	QVariantList entries;
+	const QStringView trimmed = QStringView(text).trimmed();
+	if(trimmed.isEmpty())
+	{
+		return entries;
+	}
+
+	static constexpr QLatin1StringView goalOpen = "<session_goal>"_L1;
+	static constexpr QLatin1StringView goalClose = "</session_goal>"_L1;
+	QStringView scope = trimmed;
+	const qsizetype outerOpen = trimmed.indexOf(goalOpen);
+	const qsizetype outerClose = trimmed.lastIndexOf(goalClose);
+	if(outerOpen >= 0 && outerClose > outerOpen)
+	{
+		scope = trimmed.mid(outerOpen + goalOpen.size(), outerClose - (outerOpen + goalOpen.size()));
+	}
+
+	static constexpr QLatin1StringView textOpen = "<text"_L1;
+	static constexpr QLatin1StringView textClose = "</text>"_L1;
+	static constexpr QLatin1StringView fileOpen = "<file"_L1;
+	static constexpr QLatin1StringView fileClose = "</file>"_L1;
+
+	qsizetype pos = 0;
+	while(pos < scope.size())
+	{
+		const qsizetype nextText = findNextTag(scope, pos, textOpen);
+		const qsizetype nextFile = findNextTag(scope, pos, fileOpen);
+		if(nextText < 0 && nextFile < 0)
+		{
+			break;
+		}
+		const bool pickText = nextText >= 0 && (nextFile < 0 || nextText < nextFile);
+		const qsizetype tagStart = pickText ? nextText : nextFile;
+		const QLatin1StringView openName = pickText ? textOpen : fileOpen;
+		const QLatin1StringView closeTag = pickText ? textClose : fileClose;
+		const qsizetype tagEnd = findTagEnd(scope, tagStart + openName.size());
+		if(tagEnd < 0)
+		{
+			break;
+		}
+		const qsizetype bodyStart = tagEnd + 1;
+		const qsizetype closePos = scope.indexOf(closeTag, bodyStart);
+		if(closePos < 0)
+		{
+			break;
+		}
+		const QString body = scope.mid(bodyStart, closePos - bodyStart).trimmed().toString();
+		if(pickText)
+		{
+			if(!body.isEmpty())
+			{
+				entries.append(QVariantMap{
+					{u"isText"_s, true},
+					{u"path"_s, QString()},
+					{u"omitted"_s, QString()},
+					{u"bytes"_s, QString()},
+					{u"body"_s, body},
+				});
+			}
+		}
+		else
+		{
+			const QStringView attrs = scope.mid(tagStart + openName.size(), tagEnd - (tagStart + openName.size()));
+			entries.append(QVariantMap{
+				{u"isText"_s, false},
+				{u"path"_s, xmlAttr(attrs, "path"_L1)},
+				{u"omitted"_s, xmlAttr(attrs, "omitted"_L1)},
+				{u"bytes"_s, xmlAttr(attrs, "bytes"_L1)},
+				{u"body"_s, body},
+			});
+		}
+		pos = closePos + closeTag.size();
+	}
+
+	if(entries.isEmpty())
+	{
+		entries.append(QVariantMap{
+			{u"isText"_s, true},
+			{u"path"_s, QString()},
+			{u"omitted"_s, QString()},
+			{u"bytes"_s, QString()},
+			{u"body"_s, trimmed.toString()},
+		});
+	}
+	return entries;
+}
+
+QVariantList parseInstructionSections(const QString& text)
+{
+	QVariantList entries;
+	const QStringView trimmed = QStringView(text).trimmed();
+	if(trimmed.isEmpty())
+	{
+		return entries;
+	}
+
+	static constexpr QLatin1StringView instrOpen = "<instructions"_L1;
+	static constexpr QLatin1StringView instrClose = "</instructions>"_L1;
+	qsizetype pos = 0;
+	while(pos < trimmed.size())
+	{
+		const qsizetype tagStart = findNextTag(trimmed, pos, instrOpen);
+		if(tagStart < 0)
+		{
+			break;
+		}
+		const qsizetype tagEnd = findTagEnd(trimmed, tagStart + instrOpen.size());
+		if(tagEnd < 0)
+		{
+			break;
+		}
+		const qsizetype bodyStart = tagEnd + 1;
+		const qsizetype closePos = trimmed.indexOf(instrClose, bodyStart);
+		if(closePos < 0)
+		{
+			break;
+		}
+		const QStringView attrs = trimmed.mid(tagStart + instrOpen.size(), tagEnd - (tagStart + instrOpen.size()));
+		const QString body = trimmed.mid(bodyStart, closePos - bodyStart).trimmed().toString();
+		entries.append(QVariantMap{
+			{u"path"_s, xmlAttr(attrs, "path"_L1)},
+			{u"omitted"_s, xmlAttr(attrs, "omitted"_L1)},
+			{u"bytes"_s, xmlAttr(attrs, "bytes"_L1)},
+			{u"body"_s, body},
+		});
+		pos = closePos + instrClose.size();
+	}
+
+	if(entries.isEmpty())
+	{
+		entries.append(QVariantMap{
+			{u"path"_s, QString()},
+			{u"omitted"_s, QString()},
+			{u"bytes"_s, QString()},
+			{u"body"_s, trimmed.toString()},
+		});
+	}
+	return entries;
 }
 
 } // namespace refgui::session

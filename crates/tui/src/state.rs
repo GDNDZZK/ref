@@ -43,6 +43,8 @@ pub struct Queued {
     /// Sender when it is not a prompt of the user (another session, a reminder). Such rows
     /// are shown only; they cannot be removed.
     pub from: Option<String>,
+    /// Sender session ID when queued by another session (for live `session_label` lookup).
+    pub from_id: Option<String>,
 }
 
 impl Queued {
@@ -54,6 +56,7 @@ impl Queued {
             images,
             removing: false,
             from: None,
+            from_id: None,
         }
     }
 
@@ -79,6 +82,13 @@ impl Queued {
             MessageSource::Reminder => Some("reminder".into()),
             MessageSource::Shell => Some("shell".into()),
             MessageSource::Compaction => Some("compaction".into()),
+            MessageSource::Instructions { .. } => Some("instructions".into()),
+        };
+        q.from_id = match &m.source {
+            MessageSource::Peer { from_id, .. } | MessageSource::Spawn { from_id, .. } => {
+                Some(from_id.clone())
+            }
+            _ => None,
         };
         q
     }
@@ -904,6 +914,7 @@ mod tests {
             agent: None,
             usage: None,
             error: None,
+            goal_context: None,
         }
     }
 

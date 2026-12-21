@@ -188,6 +188,28 @@
       "title": "重命名会话",
       "done": "会话已重命名为“{title}”"
     },
+    "goal": {
+      "title": "查看或管理会话 Goal",
+      "none": "当前会话未设置 Goal。",
+      "updated": "Goal 已更新。",
+      "cleared": "Goal 已清空。",
+      "clearedText": "Goal 文本已清空。",
+      "clearedFiles": "Goal 文件已清空。",
+      "summaryTitle": "Goal：",
+      "summaryText": "文本：{text}",
+      "summaryTextNone": "文本：（无）",
+      "summaryFiles": "文件：",
+      "summaryFilesNone": "文件：（无）",
+      "missingText": "用法：/goal text <目标文本>",
+      "missingFiles": "用法：/goal {sub} <路径...>",
+      "invalidClearTarget": "用法：/goal clear [text / files]",
+      "showExtraArgs": "用法：/goal show",
+      "unknownSubcommand": "未知的 /goal 子命令“{sub}”。可用：show、text、add、files、remove、clear。",
+      "unclosedQuote": "/goal 参数中的引号未闭合。",
+      "emptyPath": "Goal 文件路径不能为空。",
+      "fileNotFound": "当前 Goal 中不包含文件：{path}",
+      "ambiguousFile": "Goal 文件“{path}”不唯一。匹配项：{matches}"
+    },
     "cd": {
       "title": "更改此会话的工作目录"
     },
@@ -553,6 +575,24 @@
     "streamingTitle": "正在压缩上下文…",
     "retryingTitle": "正在重试压缩…",
     "waitingSummary": "正在等待摘要输出…"
+  },
+  "goal": {
+    "label": "目标",
+    "injected": "已注入目标",
+    "imagesAttached": "{count} 张图片",
+    "expand": "展开注入的目标",
+    "collapse": "折叠注入的目标"
+  },
+  "instructions": {
+    "loaded": "已载入指令",
+    "expand": "展开已载入的指令",
+    "collapse": "折叠已载入的指令"
+  },
+  "injected": {
+    "omittedTooLarge": "文件过大",
+    "omittedBudget": "超出预算",
+    "omittedUnreadable": "无法读取",
+    "omittedFallback": "已省略"
   },
   "status": {
     "working": "处理中",

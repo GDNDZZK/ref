@@ -11,7 +11,9 @@ import { createAppI18n } from '../i18n/index.ts'
 import type { ToolBlock as ToolBlockModel } from '../model/blocks.ts'
 import type { ChatSession } from '../model/chatSession.ts'
 import type { JsonValue, Part } from '../proto/generated'
+import { info } from '../model/testMessages.ts'
 import { useConnectionStore } from '../stores/connection.ts'
+import { useWorkspaceStore } from '../stores/workspace.ts'
 import ToolBlock from './ToolBlock.vue'
 
 type ToolPart = Extract<Part, { type: 'tool' }>
@@ -52,10 +54,12 @@ function mountToolBlock(block: ToolBlockModel, detailsExpanded = false) {
     questionForm: vi.fn(),
   })
 
+  const pinia = createPinia()
+  const workspace = useWorkspaceStore(pinia)
   const wrapper = mount(ToolBlock, {
     props: { block },
     global: {
-      plugins: [createPinia(), createAppI18n(['en'])],
+      plugins: [pinia, createAppI18n(['en'])],
       provide: {
         [chatSessionKey as symbol]: session as unknown as ChatSession,
         [chatScrollKey as symbol]: {
@@ -67,7 +71,7 @@ function mountToolBlock(block: ToolBlockModel, detailsExpanded = false) {
       },
     },
   })
-  return Object.assign(wrapper, { session })
+  return Object.assign(wrapper, { session, workspace })
 }
 
 describe('ToolBlock', () => {
@@ -241,5 +245,122 @@ describe('ToolBlock', () => {
     expect(source).toMatch(/\.diff-file\s*\{[^}]*min-width:\s*0;[^}]*text-overflow:\s*ellipsis;/s)
     expect(source).toMatch(/\.diff-added\s*\{[^}]*flex:\s*none;/s)
     expect(source).toMatch(/\.diff-removed\s*\{[^}]*flex:\s*none;/s)
+  })
+
+  it('syncs collapsed detail with live/history sessionLabel for cross-session tools only', async () => {
+    const base = blockFromPart(editWarningsPart as unknown as ToolPart)
+    const sendMount = mountToolBlock({
+      ...base,
+      name: 'send_message',
+      input: { to: 'worker-1', message: 'hi' },
+      output: 'Delivered to "worker-1" (ses_worker). Message id msg_1.',
+      meta: { session_id: 'ses_worker', message_id: 'msg_1' },
+    })
+    expect(sendMount.get('.detail').text()).toBe('→ worker-1')
+
+    sendMount.workspace.history = [
+      info({ id: 'ses_worker', name: 'worker-1', title: 'Hist Title', live: false }),
+    ]
+    await sendMount.vm.$nextTick()
+    expect(sendMount.get('.detail').text()).toBe('→ Hist Title')
+
+    const liveWorker = info({ id: 'ses_worker', name: 'worker-1', title: 'Live Title' })
+    sendMount.workspace.onFrame({ kind: 'sessions', sessions: [liveWorker] })
+    await sendMount.vm.$nextTick()
+    expect(sendMount.get('.detail').text()).toBe('→ Live Title')
+
+    sendMount.workspace.onFrame({
+      kind: 'event',
+      session_id: 'ses_worker',
+      event: { type: 'info', info: { ...liveWorker, title: 'Updated Title' } },
+    })
+    await sendMount.vm.$nextTick()
+    expect(sendMount.get('.detail').text()).toBe('→ Updated Title')
+    sendMount.unmount()
+
+    const createMount = mountToolBlock({
+      ...base,
+      name: 'create_session',
+      input: { name: 'helper', agent: 'build' },
+      output: 'Created session "helper" (id ses_child).',
+      meta: { session_id: 'ses_child' },
+    })
+    createMount.workspace.onFrame({
+      kind: 'sessions',
+      sessions: [info({ id: 'ses_child', name: 'helper', title: 'Child Task' })],
+    })
+    await createMount.vm.$nextTick()
+    expect(createMount.get('.detail').text()).toBe('Child Task (build)')
+    createMount.unmount()
+
+    const resumeMount = mountToolBlock({
+      ...base,
+      name: 'resume_session',
+      input: { session: 'helper', prompt: 'continue' },
+      output: 'Resumed session "helper" (id ses_child).',
+      meta: { session_id: 'ses_child' },
+    })
+    resumeMount.workspace.onFrame({
+      kind: 'sessions',
+      sessions: [info({ id: 'ses_child', name: 'helper', title: 'Resumed Task' })],
+    })
+    await resumeMount.vm.$nextTick()
+    expect(resumeMount.get('.detail').text()).toBe('Resumed Task')
+    resumeMount.unmount()
+
+    const closeMount = mountToolBlock({
+      ...base,
+      name: 'close_session',
+      input: { session: 'ses_deleted' },
+      output: 'Closed session "gone" (ses_deleted).',
+      meta: { session_id: 'ses_deleted' },
+    })
+    expect(closeMount.get('.detail').text()).toBe('ses_deleted')
+    closeMount.unmount()
+
+    const readMount = mountToolBlock({
+      ...base,
+      name: 'read_session',
+      input: { session: 'worker-1' },
+      output: 'raw',
+      meta: null,
+    })
+    readMount.workspace.onFrame({
+      kind: 'sessions',
+      sessions: [info({ id: 'ses_worker', name: 'worker-1', title: 'Reader Target' })],
+    })
+    await readMount.vm.$nextTick()
+    expect(readMount.get('.detail').text()).toBe('Reader Target')
+    readMount.unmount()
+
+    const contextMount = mountToolBlock({
+      ...base,
+      name: 'context_window',
+      input: { session: 'worker-1' },
+      output: 'raw',
+      meta: null,
+    })
+    contextMount.workspace.onFrame({
+      kind: 'sessions',
+      sessions: [info({ id: 'ses_worker', name: 'worker-1', title: 'Context Target' })],
+    })
+    await contextMount.vm.$nextTick()
+    expect(contextMount.get('.detail').text()).toBe('Context Target')
+    contextMount.unmount()
+
+    const bashMount = mountToolBlock({
+      ...base,
+      name: 'bash',
+      input: { command: 'echo worker-1' },
+      output: 'worker-1',
+      meta: null,
+    })
+    bashMount.workspace.onFrame({
+      kind: 'sessions',
+      sessions: [info({ id: 'ses_worker', name: 'worker-1', title: 'Ignored' })],
+    })
+    await bashMount.vm.$nextTick()
+    expect(bashMount.get('.detail').text()).toBe('$ echo worker-1')
+    bashMount.unmount()
   })
 })

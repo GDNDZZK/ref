@@ -4,7 +4,7 @@
 use crate::hub::Hub;
 use crate::session::{Session, cancel_unfinished};
 use ref_config::Config;
-use ref_proto::{HistoryChange, ModelRef, SessionEvent, SessionInfo, SessionStatus};
+use ref_proto::{HistoryChange, ModelRef, SessionEvent, SessionGoal, SessionInfo, SessionStatus};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +17,7 @@ pub struct CreateOpts {
     pub unique_suffix: bool,
     pub parent: Option<String>,
     pub must_report: bool,
+    pub goal: Option<SessionGoal>,
 }
 
 fn unique_name(hub: &Hub, base: &str, except: Option<&str>) -> String {
@@ -166,6 +167,15 @@ pub async fn create_session(
     let name = pick_name(hub, &cwd, o.name, o.unique_suffix)?;
     let now = ref_proto::now_ms();
     let context = crate::models::context_for(&cfg, &model);
+    let goal = match o.goal {
+        Some(g) => crate::goal::normalize_goal(
+            std::path::Path::new(&cwd),
+            hub.opts.home.as_deref(),
+            g,
+        )?,
+        None => None,
+    };
+    let has_goal = goal.is_some();
     let info = SessionInfo {
         id: crate::util::new_session_id(),
         name,
@@ -186,6 +196,7 @@ pub async fn create_session(
         last_error: None,
         pinned_at: None,
         closed_at: None,
+        goal,
     };
     let cfg = Arc::new(cfg);
     // Start connecting MCP servers in the background.
@@ -193,6 +204,10 @@ pub async fn create_session(
     let s = Session::new(info, Vec::new(), cfg, false, false);
     s.lock().model_explicit = model_explicit;
     hub.insert_session(s.clone());
+    if has_goal {
+        s.lock().force_persist = true;
+        persist(hub, &s);
+    }
     tracing::info!(session = %s.id, "session created");
     Ok(s)
 }

@@ -32,7 +32,10 @@ Block {
 	required property var richBlocks
 
 	readonly property var inputObject: ToolInfo.parse(inputJson)
-	readonly property string detail: ToolInfo.detail(toolName, inputObject)
+	readonly property string rawDetail: ToolInfo.detail(toolName, inputObject)
+	readonly property string detail: SessionTools.isSessionDetailTool(toolName)
+		? SessionTools.detailFor(toolName, inputObject, output, meta, block.chat ? block.chat.knownSessions : null, rawDetail)
+		: rawDetail
 	readonly property bool hasContent: inputJson !== "" || rawInput !== "" || output !== "" || liveOutput !== "" || images.length > 0
 	readonly property bool hasDetails: !alwaysOpen && hasContent
 	readonly property bool awaitingPermission: toolState === ToolState.awaitingPermission

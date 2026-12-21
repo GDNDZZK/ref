@@ -15,7 +15,12 @@ describe('locales', () => {
   })
 
   it('use the same placeholders', () => {
-    const placeholders = (text: string) => [...text.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort()
+    const placeholders = (text: string) => {
+      const names = text.includes('|')
+        ? [...new Set([...text.matchAll(/\{(\w+)\}/g)].map((m) => m[1]))]
+        : [...text.matchAll(/\{(\w+)\}/g)].map((m) => m[1])
+      return names.sort()
+    }
     const flat = (tree: Record<string, unknown>) =>
       Object.fromEntries(
         keys(tree).map((key) => [

@@ -82,6 +82,11 @@ public:
 		SeqRole,          // 0-based absolute message sequence index in the session
 		TightAfterRole,          // followed directly by its message's meta row
 		FollowedByReasoningRole, // followed directly by a reasoning block
+		GoalContextTextRole,     // user blocks: injected <session_goal> snapshot text
+		GoalImageCountRole,      // user blocks: number of images attached to the goal snapshot
+		GoalEntriesRole,         // user blocks: parsed <session_goal> sections
+		InstructionPathsRole,    // instructions blocks: loaded file paths
+		InstructionEntriesRole,  // instructions blocks: parsed <instructions> sections
 	};
 
 	static constexpr qsizetype DefaultWindowSize = 50;

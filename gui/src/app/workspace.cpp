@@ -262,6 +262,7 @@ void Workspace::syncKnownSessionsFromDirectory()
 void Workspace::rebuildKnownSessions(bool forceEmit)
 {
 	QVariantMap ids;
+	QVariantMap labels;
 	QHash<QString, int> liveCounts;
 	QHash<QString, QString> liveIds;
 	QHash<QString, int> persistedCounts;
@@ -274,6 +275,10 @@ void Workspace::rebuildKnownSessions(bool forceEmit)
 			continue;
 		}
 		ids.insert(info.id, true);
+		if(info.live || !labels.contains(info.id))
+		{
+			labels.insert(info.id, refgui::workspace::SessionListModel::displayTitleFor(info));
+		}
 		const QString name = info.name.trimmed();
 		if(name.isEmpty())
 		{
@@ -326,6 +331,7 @@ void Workspace::rebuildKnownSessions(bool forceEmit)
 	const QVariantMap next{
 		{u"ids"_s, ids},
 		{u"names"_s, names},
+		{u"labels"_s, labels},
 	};
 	if(next != m_knownSessions || forceEmit)
 	{
@@ -906,7 +912,7 @@ QCoro::Task<> Workspace::openFirstSession()
 		else
 		{
 			toast(refgui::workspace::ToastLevel::Info, tr("No earlier session in this directory. Started a new one."));
-			const auto created = co_await m_directory.create(m_cwd, start.agent, start.model);
+			const auto created = co_await m_directory.create(m_cwd, start.agent, start.model, takeStartupGoal());
 			if(!created)
 			{
 				fail(created.error());
@@ -917,7 +923,7 @@ QCoro::Task<> Workspace::openFirstSession()
 		}
 	}
 
-	const Result<void> shown = co_await show(sessionId);
+	const Result<void> shown = co_await show(sessionId, takeStartupGoalUpdate());
 	if(!shown)
 	{
 		fail(shown.error());
@@ -947,7 +953,21 @@ ChatSession& Workspace::chat(const QString& sessionId)
 	{
 		slot = new ChatSession(m_connection.backend(), m_config, sessionId, this, &m_directory);
 		slot->setMessageWindowSize(m_settings.messageWindowSize());
-		connect(slot, &ChatSession::infoChanged, this, &Workspace::syncConfigCwd);
+		connect(slot, &ChatSession::infoChanged, this, [this, sessionId, slot] {
+			syncConfigCwd();
+			const refgui::proto::SessionInfo& info = slot->controllerInfo();
+			const refgui::proto::SessionInfo* existing = m_directory.find(sessionId);
+			if(existing != nullptr && info.id == sessionId && !m_leaving.contains(sessionId)
+			   && (existing->title != info.title || existing->name != info.name || existing->cwd != info.cwd || existing->goal != info.goal))
+			{
+				refgui::proto::SessionInfo updated = *existing;
+				updated.title = info.title;
+				updated.name = info.name;
+				updated.cwd = info.cwd;
+				updated.goal = info.goal;
+				m_directory.update(updated);
+			}
+		});
 		connect(slot->composer(), &refgui::composer::ComposerModel::toastRequested, this, &Workspace::toast);
 		connect(slot, &ChatSession::messagesEvicted, this, [this, sessionId](const QStringList& ids) {
 			emit sessionMessagesEvicted(sessionId, ids);
@@ -1234,7 +1254,7 @@ void Workspace::openSession(const QString& sessionId, const QVariantMap& target)
 }
 
 // Makes the session current: attaches it and puts it on screen.
-QCoro::Task<Workspace::Done> Workspace::show(QString sessionId)
+QCoro::Task<Workspace::Done> Workspace::show(QString sessionId, std::optional<refgui::proto::GoalUpdate> goal)
 {
 	if(m_readOnly)
 	{
@@ -1242,7 +1262,7 @@ QCoro::Task<Workspace::Done> Workspace::show(QString sessionId)
 	}
 	const int serial = ++m_showSerial;
 	ChatSession& target = chat(sessionId);
-	const Result<void> attached = co_await target.attach(true);
+	const Result<void> attached = co_await target.attach(true, std::move(goal));
 	if(!attached)
 	{
 		co_return std::unexpected(attached.error());
@@ -1331,7 +1351,7 @@ void Workspace::newSession(const QString& cwd, const QJSValue& cb)
 
 QCoro::Task<> Workspace::createAndShow(QString cwd, Reply reply)
 {
-	const auto created = co_await m_directory.create(cwd, m_options.start.agent, m_options.start.model);
+	const auto created = co_await m_directory.create(cwd, m_options.start.agent, m_options.start.model, takeStartupGoal());
 	if(!created)
 	{
 		report(reply, false, created.error().message);

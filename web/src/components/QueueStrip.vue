@@ -8,6 +8,7 @@ import { collapseWhitespace } from '../model/oneLine.ts'
 import type { Message } from '../proto/generated'
 import { components } from '../theme/generated/components.ts'
 import { useConnectionStore } from '../stores/connection.ts'
+import { useWorkspaceStore } from '../stores/workspace.ts'
 import Icon from './Icon.vue'
 import ScrollTrack from './ScrollTrack.vue'
 
@@ -21,6 +22,7 @@ defineEmits<{ remove: [messageId: string] }>()
 
 const { t } = useI18n()
 const connection = useConnectionStore()
+const workspace = useWorkspaceStore()
 const rowsRef = useTemplateRef<ComponentPublicInstance>('rowsRef')
 const rowsTarget = computed(() => {
   const el = rowsRef.value?.$el
@@ -41,10 +43,13 @@ function senderOf(message: Message): string | undefined {
     case 'human':
     case 'shell':
     case 'compaction':
+    case 'instructions':
       return undefined
     case 'peer':
     case 'spawn':
-      return t('message.from', { name: source.from_name })
+      return t('message.from', {
+        name: workspace.sessionLabelById(source.from_id) ?? (source.from_name || source.from_id),
+      })
     case 'reminder':
       return t('composer.queue.reminder')
   }

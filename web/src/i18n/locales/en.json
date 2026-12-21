@@ -188,6 +188,28 @@
       "title": "Rename the session",
       "done": "Session renamed to \"{title}\""
     },
+    "goal": {
+      "title": "Show or manage the session goal",
+      "none": "No goal is set for this session.",
+      "updated": "Goal updated.",
+      "cleared": "Goal cleared.",
+      "clearedText": "Goal text cleared.",
+      "clearedFiles": "Goal files cleared.",
+      "summaryTitle": "Goal:",
+      "summaryText": "Text: {text}",
+      "summaryTextNone": "Text: (none)",
+      "summaryFiles": "Files:",
+      "summaryFilesNone": "Files: (none)",
+      "missingText": "Usage: /goal text <goal text>",
+      "missingFiles": "Usage: /goal {sub} <path...>",
+      "invalidClearTarget": "Usage: /goal clear [text / files]",
+      "showExtraArgs": "Usage: /goal show",
+      "unknownSubcommand": "Unknown /goal subcommand \"{sub}\". Use show, text, add, files, remove, or clear.",
+      "unclosedQuote": "Unclosed quote in /goal arguments.",
+      "emptyPath": "Goal file path must not be empty.",
+      "fileNotFound": "Goal file is not in the current goal: {path}",
+      "ambiguousFile": "Goal file \"{path}\" is ambiguous. Matches: {matches}"
+    },
     "cd": {
       "title": "Change this session's working directory"
     },
@@ -553,6 +575,24 @@
     "streamingTitle": "Compacting context…",
     "retryingTitle": "Compaction retrying…",
     "waitingSummary": "Waiting for summary…"
+  },
+  "goal": {
+    "label": "Goal",
+    "injected": "Goal injected",
+    "imagesAttached": "{count} image | {count} images",
+    "expand": "Expand injected goal",
+    "collapse": "Collapse injected goal"
+  },
+  "instructions": {
+    "loaded": "Loaded instructions",
+    "expand": "Expand loaded instructions",
+    "collapse": "Collapse loaded instructions"
+  },
+  "injected": {
+    "omittedTooLarge": "too large",
+    "omittedBudget": "budget exceeded",
+    "omittedUnreadable": "unreadable",
+    "omittedFallback": "omitted"
   },
   "status": {
     "working": "Working",

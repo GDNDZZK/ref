@@ -358,6 +358,7 @@ pub async fn session(
             unique_suffix: false,
             parent: None,
             must_report: false,
+            goal: None,
         },
     )
     .await
@@ -436,6 +437,7 @@ pub async fn attached_conn(hub: &Arc<Hub>, s: &Arc<Session>) -> Arc<Conn> {
         session_id: s.id.clone(),
         foreground: true,
         limit: None,
+        goal: None,
     };
     ref_server::api::handle(hub, &conn, attach).await.unwrap();
     conn.out.drain();
@@ -460,6 +462,7 @@ pub fn attach_request(s: &Session, limit: Option<u32>) -> Request {
         session_id: s.id.clone(),
         foreground: true,
         limit,
+        goal: None,
     }
 }
 

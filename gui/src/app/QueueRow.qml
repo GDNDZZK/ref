@@ -10,6 +10,8 @@ Item {
 	required property string text
 	required property int imageCount
 	required property string sender
+	required property string senderId
+	required property string senderName
 	required property bool removable
 	required property bool removing
 
@@ -19,6 +21,10 @@ Item {
 	property int iconSize: 0
 	property real removingOpacity: 1
 	property bool readOnly: false
+	property var knownSessions: ({})
+	readonly property string senderText: senderId !== ""
+		? qsTranslate("refgui::composer", "from %1").arg(SessionTools.displayLabel(knownSessions, senderId, senderName))
+		: sender
 
 	// Driven only by ListView.onAdd / onRemove so scroll-created delegates start at full height.
 	property real heightScale: 1
@@ -95,8 +101,8 @@ Item {
 
 		Text {
 			textFormat: Text.PlainText
-			visible: row.sender !== ""
-			text: row.sender
+			visible: row.senderText !== ""
+			text: row.senderText
 			color: Theme.textMuted
 			font.pixelSize: Theme.smallFontSize
 		}

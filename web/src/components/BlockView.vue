@@ -10,6 +10,7 @@ import BlockFrame from './BlockFrame.vue'
 import CodeBlock from './CodeBlock.vue'
 import CompactionBlock from './CompactionBlock.vue'
 import ErrorBlock from './ErrorBlock.vue'
+import InstructionsBlock from './InstructionsBlock.vue'
 import MarkdownBlock from './MarkdownBlock.vue'
 import MathBlock from './MathBlock.vue'
 import MermaidBlock from './MermaidBlock.vue'
@@ -120,6 +121,7 @@ watch(
     :reasoning="block.kind === 'reasoning'"
     :session-message="block.kind === 'user' && (block.source === 'peer' || block.source === 'spawn')"
     :compaction="block.kind === 'compaction'"
+    :instructions="block.kind === 'instructions'"
   >
     <UserBlock v-if="block.kind === 'user'" :block="block" :fresh="fresh" />
     <ReasoningBlock v-else-if="block.kind === 'reasoning'" :block="block" />
@@ -130,6 +132,7 @@ watch(
     <ToolBlock v-else-if="block.kind === 'tool'" :block="block" />
     <MetaRow v-else-if="block.kind === 'meta'" :block="block" />
     <CompactionBlock v-else-if="block.kind === 'compaction'" :block="block" />
+    <InstructionsBlock v-else-if="block.kind === 'instructions'" :block="block" />
     <ErrorBlock v-else :block="block" :fresh="fresh" />
   </BlockFrame>
 </template>

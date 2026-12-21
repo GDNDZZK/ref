@@ -4,6 +4,6 @@ import type { Role } from "./Role";
 
 export type MessageLayoutMeta = { seq: number, id: string, role: Role, 
 /**
- * "human" | "peer" | "spawn" | "reminder" | "compaction" | "shell"
+ * "human" | "peer" | "spawn" | "reminder" | "compaction" | "shell" | "instructions"
  */
 source_kind: string, has_error: boolean, parts: Array<PartLayoutMeta>, };

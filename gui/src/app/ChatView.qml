@@ -141,19 +141,10 @@ ListView {
 		jumpToSeqTimer.restart()
 	}
 	function resolveSessionId(idOrName) {
-		if (typeof idOrName !== "string")
-			return ""
-		const key = idOrName.trim()
-		if (key === "")
-			return ""
-		const known = knownSessions ?? ({})
-		const ids = known.ids
-		if (ids && Fields.has(ids, key) && ids[key] === true)
-			return key
-		const names = known.names
-		if (names && Fields.has(names, key) && typeof names[key] === "string" && names[key] !== "")
-			return names[key]
-		return ""
+		return SessionTools.resolveSessionId(knownSessions, idOrName)
+	}
+	function resolveSessionLabel(idOrName, fallback) {
+		return SessionTools.displayLabel(knownSessions, idOrName, fallback)
 	}
 	function requestSessionLookup(rawQuery) {
 		if (typeof rawQuery !== "string")

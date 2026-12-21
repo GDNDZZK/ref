@@ -18,6 +18,7 @@ import { useWorkspaceStore } from '../stores/workspace.ts'
 import type { SessionJumpTarget } from '../stores/workspace.ts'
 import { motion } from '../theme/generated/motion.ts'
 import Chevron from './Chevron.vue'
+import GoalInjectionHint from './GoalInjectionHint.vue'
 import Icon from './Icon.vue'
 import ImageThumbs from './ImageThumbs.vue'
 import RichContent from './RichContent.vue'
@@ -96,10 +97,16 @@ const sessionCaption = computed<SessionCaption | undefined>(() => {
   const placeholderIndex = template.indexOf(SENDER_PLACEHOLDER)
   const prefix = placeholderIndex >= 0 ? template.slice(0, placeholderIndex) : ''
   const suffix = placeholderIndex >= 0 ? template.slice(placeholderIndex + SENDER_PLACEHOLDER.length) : ''
+  const displayName =
+    workspace.sessionLabelById(resolvedSenderId.value) ??
+    (props.block.senderId ? undefined : workspace.resolveSessionLabel(senderName)) ??
+    senderName ??
+    props.block.senderId ??
+    ''
   return {
     icon: source === 'peer' ? 'chat-send-16' : 'chat-plus-16',
     prefix,
-    name: senderName ?? '',
+    name: displayName,
     suffix,
   }
 })
@@ -197,6 +204,7 @@ onMounted(() => {
       :images="block.images"
       :height="USER_THUMBNAIL_HEIGHT"
     />
+    <GoalInjectionHint v-if="block.goalContext" :goal-context="block.goalContext" :block-key="block.key" />
   </div>
 </template>
 

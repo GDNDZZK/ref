@@ -52,6 +52,8 @@ ref-gui [DIR] [options]
 | `-w`, `--watch` | Start in the split view of all live background sessions. |
 | `--agent NAME` | Default agent for new sessions. |
 | `--model provider/model[#variant]` | Default model for new sessions. |
+| `--goal TEXT` | Initial session goal text (applies on startup create or attach). |
+| `--goal-file PATH` | Attach a goal file (repeatable; relative paths resolve against `DIR`, `~` is expanded by the server). |
 | `--server ws://host:port` | Connect to this backend instead of finding or starting one. |
 | `--token T` | Token for `--server`. Needs `--server`. |
 | `--mock` | Use a private fake backend (for development). Cannot be combined with `--server`. |

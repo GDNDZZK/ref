@@ -144,6 +144,7 @@ async fn the_session_waits_for_the_answer_and_the_model_gets_it() {
         session_id: rig.session.id.clone(),
         foreground: true,
         limit: None,
+        goal: None,
     };
     let res = api::handle(&rig.hub, &late, attach).await.unwrap();
     assert_eq!(res["snapshot"]["pending_questions"][0]["call_id"], CALL);
@@ -398,6 +399,7 @@ async fn late_question_reply_over_websocket_carries_error_code() {
             agent: None,
             model: None,
             name: None,
+            goal: None,
         },
     )
     .await;

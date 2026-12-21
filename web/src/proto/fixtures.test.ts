@@ -81,6 +81,7 @@ const REQUEST_OPS = [
   'set_agent',
   'rename',
   'set_title',
+  'set_goal',
   'set_pinned',
   'set_cwd',
   'compact',
@@ -233,5 +234,19 @@ describe('session event samples', () => {
     transcript.flush(LATER)
 
     expect(errors).toEqual([])
+  })
+
+  it('builds message_instructions.json into a dedicated instructions block', () => {
+    const entry = samples.find(([name]) => name === 'message_instructions.json')
+    expect(entry).toBeDefined()
+    const transcript = new Transcript({ reportError: (message) => expect.fail(message) })
+    transcript.load(attach.result.snapshot)
+    transcript.apply(entry![1], 0)
+    transcript.flush(LATER)
+    expect(transcript.blocks.at(-1)).toMatchObject({
+      kind: 'instructions',
+      messageId: 'msg_instr_01',
+      paths: ['/home/user/project/src/AGENTS.md'],
+    })
   })
 })

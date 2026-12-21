@@ -20,9 +20,11 @@ public:
 		IdRole = Qt::UserRole + 1,
 		TextRole,
 		ImageCountRole,
-		SenderRole,    // who wrote it when not the user, e.g. "from build"; empty for the user's own
-		RemovableRole, // the user's own prompt, which can be withdrawn
-		RemovingRole,  // a withdrawal is on its way
+		SenderRole,     // who wrote it when not the user, e.g. "from build"; empty for the user's own
+		SenderIdRole,   // source session id for peer/spawn messages
+		SenderNameRole, // snapshot source session name for peer/spawn messages
+		RemovableRole,  // the user's own prompt, which can be withdrawn
+		RemovingRole,   // a withdrawal is on its way
 	};
 
 	explicit QueueModel(QObject* parent = nullptr);
@@ -42,6 +44,8 @@ private:
 		QString text;
 		int imageCount = 0;
 		QString sender;
+		QString senderId;
+		QString senderName;
 		bool removable = false;
 	};
 

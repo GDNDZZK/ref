@@ -108,6 +108,18 @@ const peer = computed(() => peerName(name.value, props.block.input))
 const message = computed(
   () => stringArg(props.block.input, 'message') ?? stringArg(props.block.input, 'prompt'),
 )
+const isGoalTool = computed(() => name.value === 'create_session' || name.value === 'resume_session')
+const goalText = computed(() => {
+  if (!isGoalTool.value) return ''
+  return stringArg(props.block.input, 'goal_text')?.trim() ?? ''
+})
+const goalFiles = computed(() => {
+  if (!isGoalTool.value) return []
+  return metaStrings(props.block.input, 'goal_files')
+    .map((item) => item.trim())
+    .filter((item) => item !== '')
+})
+const hasGoal = computed(() => goalText.value !== '' || goalFiles.value.length > 0)
 const url = computed(() => metaString(meta.value, 'url') ?? stringArg(props.block.input, 'url'))
 
 // Which layout applies: the first tool-specific one whose data is there, else the generic one.
@@ -140,12 +152,20 @@ const target = computed(() =>
     ? peerTarget(name.value, props.block.input, props.block.output, props.block.meta)
     : undefined,
 )
-const peerLabel = computed(() => peer.value ?? target.value?.sessionQuery ?? target.value?.sessionId)
 const resolvedPeerId = computed(() => {
   const info = target.value
   if (!info) return undefined
   if (info.sessionId) return workspace.hasSession(info.sessionId) ? info.sessionId : undefined
   return workspace.resolveSessionId(info.sessionQuery)
+})
+const peerLabel = computed(() => {
+  const byId = workspace.sessionLabelById(resolvedPeerId.value)
+  if (byId) return byId
+  if (!target.value?.sessionId) {
+    const byQuery = workspace.resolveSessionLabel(target.value?.sessionQuery)
+    if (byQuery) return byQuery
+  }
+  return peer.value ?? target.value?.sessionQuery ?? target.value?.sessionId
 })
 const rawPeerTarget = computed(() => target.value?.sessionId || target.value?.sessionQuery)
 watch(
@@ -326,6 +346,24 @@ function open(target: string): void {
           </button>
           <span v-else class="info strong">{{ peerLabel }}</span>
         </div>
+        <div v-if="hasGoal" class="peer-goal">
+          <div class="peer-goal-header">
+            <Icon icon="todo-16" class="peer-goal-icon" />
+            <span>{{ t('goal.label') }}</span>
+          </div>
+          <div v-if="goalText" class="peer-goal-text">{{ goalText }}</div>
+          <div v-if="goalFiles.length > 0" class="peer-goal-files">
+            <div
+              v-for="(file, index) in goalFiles"
+              :key="`${index}:${file}`"
+              class="peer-goal-file"
+              :title="file"
+            >
+              <Icon icon="file-text-16" class="peer-goal-file-icon" />
+              <span class="peer-goal-file-path">{{ file }}</span>
+            </div>
+          </div>
+        </div>
         <blockquote v-if="message" class="quote">
           <RichContent
             :text="message"
@@ -441,6 +479,69 @@ function open(target: string): void {
 .peer-link:hover {
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+.peer-goal {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-small);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.peer-goal-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-muted);
+  font-size: var(--small-font-size);
+  font-weight: 500;
+}
+
+.peer-goal-icon,
+.peer-goal-file-icon {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.peer-goal-text {
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.peer-goal-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.peer-goal-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--code-background);
+  color: var(--text-muted);
+  font: var(--small-font-size) / 1.3 var(--font-mono);
+}
+
+.peer-goal-file-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .quote {

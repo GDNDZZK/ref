@@ -84,13 +84,14 @@ Usage readUsage(const Fields& fields)
 
 MessageSource readMessageSource(const Fields& fields)
 {
-	static constexpr std::array<std::pair<QLatin1StringView, MessageSource::Kind>, 6> names{{
+	static constexpr std::array<std::pair<QLatin1StringView, MessageSource::Kind>, 7> names{{
 		{"human"_L1, MessageSource::Kind::Human},
 		{"peer"_L1, MessageSource::Kind::Peer},
 		{"spawn"_L1, MessageSource::Kind::Spawn},
 		{"reminder"_L1, MessageSource::Kind::Reminder},
 		{"compaction"_L1, MessageSource::Kind::Compaction},
 		{"shell"_L1, MessageSource::Kind::Shell},
+		{"instructions"_L1, MessageSource::Kind::Instructions},
 	}};
 	MessageSource source;
 	source.kind = readEnum(fields.childPath("kind"_L1), fields.string("kind"_L1), names);
@@ -103,6 +104,19 @@ MessageSource readMessageSource(const Fields& fields)
 	if(source.kind == MessageSource::Kind::Peer)
 	{
 		source.msgId = fields.string("msg_id"_L1);
+	}
+	if(source.kind == MessageSource::Kind::Instructions)
+	{
+		const QJsonArray paths = fields.arrayOrEmpty("paths"_L1);
+		source.paths.reserve(paths.size());
+		for(qsizetype i = 0; i < paths.size(); ++i)
+		{
+			if(!paths.at(i).isString())
+			{
+				fail(fields.childPath("paths"_L1) + u"[%1]"_s.arg(i), u"expected a string"_s);
+			}
+			source.paths.append(paths.at(i).toString());
+		}
 	}
 	return source;
 }
@@ -162,6 +176,29 @@ StashMember readStashMember(const Fields& fields)
 	return {.sessionId = fields.string("session_id"_L1),
 	        .position = static_cast<quint32>(fields.unsignedInteger("position"_L1)),
 	        .info = readSessionInfo(fields.child("info"_L1))};
+}
+
+SessionGoal readSessionGoal(const Fields& fields)
+{
+	SessionGoal goal;
+	goal.text = fields.optionalString("text"_L1).value_or(QString());
+	const QJsonArray files = fields.arrayOrEmpty("files"_L1);
+	goal.files.reserve(files.size());
+	for(qsizetype i = 0; i < files.size(); ++i)
+	{
+		if(!files.at(i).isString())
+		{
+			fail(fields.childPath("files"_L1) + u"[%1]"_s.arg(i), u"expected a string"_s);
+		}
+		goal.files.append(files.at(i).toString());
+	}
+	return goal;
+}
+
+GoalInjection readGoalInjection(const Fields& fields)
+{
+	return {.text = fields.string("text"_L1),
+	        .images = fields.listOrEmpty<ImageData>("images"_L1, readImageData)};
 }
 
 } // namespace
@@ -227,6 +264,10 @@ SessionInfo readSessionInfo(const Fields& fields)
 	info.lastError = fields.optionalString("last_error"_L1);
 	info.pinnedAt = fields.optionalInteger("pinned_at"_L1);
 	info.closedAt = fields.optionalInteger("closed_at"_L1);
+	if(const std::optional<Fields> goal = fields.optionalChild("goal"_L1))
+	{
+		info.goal = readSessionGoal(*goal);
+	}
 	return info;
 }
 Part readPart(const Fields& fields)
@@ -276,6 +317,10 @@ Message readMessage(const Fields& fields)
 		message.usage = readUsage(*usage);
 	}
 	message.error = fields.optionalString("error"_L1);
+	if(const std::optional<Fields> goalContext = fields.optionalChild("goal_context"_L1))
+	{
+		message.goalContext = readGoalInjection(*goalContext);
+	}
 	return message;
 }
 

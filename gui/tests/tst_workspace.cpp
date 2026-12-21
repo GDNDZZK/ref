@@ -325,6 +325,19 @@ public:
 			m_fake.respond(request, {{u"session"_s, m_sessions.value(id)}});
 			broadcast();
 		}
+		else if(op == u"set_goal"_s)
+		{
+			if(request.contains(u"goal"_s) && request.value(u"goal"_s).isObject())
+			{
+				m_sessions[id][u"goal"_s] = request.value(u"goal"_s).toObject();
+			}
+			else
+			{
+				m_sessions[id].remove(u"goal"_s);
+			}
+			m_fake.respond(request, {{u"session"_s, m_sessions.value(id)}});
+			broadcast();
+		}
 		else if(op == u"peer_command"_s)
 		{
 			m_fake.respond(request, {{u"text"_s, u"Peer: "_s + request.value(u"args"_s).toString()}});
@@ -1151,6 +1164,8 @@ private slots:
 	void postUpdateReleaseNotesAutoOpensOnceAcrossMultipleWindows();
 	void updateApplyingSavesViewSnapshotSilentlyAndRestoresOnNextStartup();
 	void observerModeLocksSplitViewSkipsDisallowedRpcsAndResetsOnSwitch();
+	void goalCommandManagesGoalAndSendsSetGoalRpc();
+	void startupGoalIsSentOnceOnAttachAndCreate();
 };
 
 void TestWorkspace::opensTheSessionFromTheCommandLine()
@@ -2947,6 +2962,7 @@ void TestWorkspace::knownSessionsResolvesUniqueNamesAndPrefersLive()
 	const QVariantMap known = f.workspace->knownSessions();
 	const QVariantMap ids = known.value(u"ids"_s).toMap();
 	const QVariantMap names = known.value(u"names"_s).toMap();
+	const QVariantMap labels = known.value(u"labels"_s).toMap();
 	QVERIFY(ids.value(u"ses_a"_s).toBool());
 	QVERIFY(ids.value(u"ses_h1"_s).toBool());
 	QVERIFY(ids.value(u"ses_h2"_s).toBool());
@@ -2955,6 +2971,19 @@ void TestWorkspace::knownSessionsResolvesUniqueNamesAndPrefersLive()
 	QCOMPARE(names.value(u"hist_only"_s).toString(), u"ses_h2"_s);
 	QVERIFY(!names.contains(u"dup_hist"_s)); // ambiguous persisted name omitted
 	QVERIFY(!names.contains(u"dup_live"_s)); // ambiguous live name omitted
+	QCOMPARE(labels.value(u"ses_a"_s).toString(), u"Title ses_a"_s);
+	QCOMPARE(labels.value(u"ses_b"_s).toString(), u"Title ses_b"_s);
+	QCOMPARE(labels.value(u"ses_h2"_s).toString(), u"Title ses_h2"_s);
+
+	// Updating the live session title via SessionEvent::Info updates labels and emits knownSessionsChanged.
+	QSignalSpy knownSpy(f.workspace.get(), &Workspace::knownSessionsChanged);
+	QJsonObject updated = f.stub.info(u"ses_a"_s);
+	updated[u"title"_s] = u"Renamed Alpha"_s;
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_a"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"info"_s}, {u"info"_s, updated}}}});
+	QTRY_COMPARE(f.workspace->knownSessions().value(u"labels"_s).toMap().value(u"ses_a"_s).toString(), u"Renamed Alpha"_s);
+	QVERIFY(knownSpy.count() >= 1);
 }
 
 void TestWorkspace::resolveSessionsBatchesSameFrameQueriesAndCachesNull()
@@ -3815,6 +3844,119 @@ void TestWorkspace::observerModeLocksSplitViewSkipsDisallowedRpcsAndResetsOnSwit
 	QVERIFY(!ws.isSplitView());
 	QTRY_VERIFY(!rwStub.requests(u"get_config"_s).isEmpty());
 	QTRY_VERIFY(ws.historyLoaded());
+}
+
+void TestWorkspace::goalCommandManagesGoalAndSendsSetGoalRpc()
+{
+	Fixture f;
+	QSignalSpy toasts(f.workspace.get(), &Workspace::toastRequested);
+	auto* commands = f.workspace->commands();
+
+	QVERIFY(commands->runSlash(u"/goal"_s));
+	QTRY_VERIFY(!toasts.isEmpty());
+	QCOMPARE(toasts.last().at(1).toString(), u"No goal is set for this session."_s);
+
+	QVERIFY(commands->runSlash(u"/goal text Keep parser clean"_s));
+	QTRY_COMPARE(f.stub.requests(u"set_goal"_s).size(), 1);
+	QCOMPARE(f.stub.requests(u"set_goal"_s).last().value(u"goal"_s).toObject().value(u"text"_s).toString(), u"Keep parser clean"_s);
+	QTRY_VERIFY(toasts.last().at(1).toString().contains(u"Goal:\nText: Keep parser clean\nFiles: (none)"_s));
+
+	// Unclosed quote is rejected without sending an RPC.
+	QVERIFY(commands->runSlash(u"/goal add \"docs/unclosed"_s));
+	QTRY_COMPARE(toasts.last().at(0).toString(), u"warn"_s);
+	QVERIFY(toasts.last().at(1).toString().contains(u"Unclosed quote"_s));
+	QCOMPARE(f.stub.requests(u"set_goal"_s).size(), 1);
+
+	// Escaped quote inside double quotes is unescaped properly.
+	QVERIFY(commands->runSlash(u"/goal add src/a.rs \"docs/my notes.md\" src/a.rs \"docs/a\\\"b.md\""_s));
+	QTRY_COMPARE(f.stub.requests(u"set_goal"_s).size(), 2);
+	QCOMPARE(f.stub.requests(u"set_goal"_s).last().value(u"goal"_s).toObject().value(u"files"_s).toVariant().toStringList(),
+	         (QStringList{u"src/a.rs"_s, u"docs/my notes.md"_s, u"docs/a\"b.md"_s}));
+
+	// Multi-token remove is all-or-nothing when any token is missing.
+	QVERIFY(commands->runSlash(u"/goal rm a.rs missing.rs"_s));
+	QTRY_COMPARE(toasts.last().at(0).toString(), u"warn"_s);
+	QVERIFY(toasts.last().at(1).toString().contains(u"missing.rs"_s));
+	QCOMPARE(f.stub.requests(u"set_goal"_s).size(), 2);
+
+	// Normalized path (backslash + trailing slash) removes cleanly.
+	QVERIFY(commands->runSlash(u"/goal rm src\\\\a.rs/ \"docs/a\\\"b.md\""_s));
+	QTRY_COMPARE(f.stub.requests(u"set_goal"_s).size(), 3);
+	QCOMPARE(f.stub.requests(u"set_goal"_s).last().value(u"goal"_s).toObject().value(u"files"_s).toVariant().toStringList(),
+	         (QStringList{u"docs/my notes.md"_s}));
+
+	QVERIFY(commands->runSlash(u"/goal files pkg/a/spec.md pkg/b/spec.md"_s));
+	QTRY_COMPARE(f.stub.requests(u"set_goal"_s).size(), 4);
+	QCOMPARE(f.stub.requests(u"set_goal"_s).last().value(u"goal"_s).toObject().value(u"files"_s).toVariant().toStringList(),
+	         (QStringList{u"pkg/a/spec.md"_s, u"pkg/b/spec.md"_s}));
+
+	// Ambiguous basename fails without partial removal and lists matches.
+	QVERIFY(commands->runSlash(u"/goal rm spec.md"_s));
+	QTRY_COMPARE(toasts.last().at(0).toString(), u"warn"_s);
+	QVERIFY(toasts.last().at(1).toString().contains(u"ambiguous"_s));
+	QVERIFY(toasts.last().at(1).toString().contains(u"pkg/a/spec.md"_s));
+	QCOMPARE(f.stub.requests(u"set_goal"_s).size(), 4);
+
+	// Unique path suffix removes the right candidate.
+	QVERIFY(commands->runSlash(u"/goal rm a/spec.md"_s));
+	QTRY_COMPARE(f.stub.requests(u"set_goal"_s).size(), 5);
+	QCOMPARE(f.stub.requests(u"set_goal"_s).last().value(u"goal"_s).toObject().value(u"files"_s).toVariant().toStringList(),
+	         (QStringList{u"pkg/b/spec.md"_s}));
+
+	QVERIFY(commands->runSlash(u"/goal clear text"_s));
+	QTRY_COMPARE(f.stub.requests(u"set_goal"_s).size(), 6);
+	QVERIFY(!f.stub.requests(u"set_goal"_s).last().value(u"goal"_s).toObject().contains(u"text"_s));
+	QCOMPARE(f.stub.requests(u"set_goal"_s).last().value(u"goal"_s).toObject().value(u"files"_s).toVariant().toStringList(),
+	         (QStringList{u"pkg/b/spec.md"_s}));
+	QTRY_COMPARE(toasts.last().at(1).toString(), u"Goal text cleared."_s);
+
+	QVERIFY(commands->runSlash(u"/goal clear"_s));
+	QTRY_COMPARE(f.stub.requests(u"set_goal"_s).size(), 7);
+	QVERIFY(!f.stub.requests(u"set_goal"_s).last().contains(u"goal"_s));
+	QTRY_COMPARE(toasts.last().at(1).toString(), u"Goal cleared."_s);
+}
+
+void TestWorkspace::startupGoalIsSentOnceOnAttachAndCreate()
+{
+	// 1) Attach: goal update sent only on the initial attach, never on subsequent switch.
+	{
+		QTemporaryDir dir;
+		FakeBackend fake;
+		StubServer stub(fake);
+		refgui::cli::LaunchOptions opts;
+		opts.directory = dir.path();
+		opts.source = refgui::client::Backend::Mode::Remote{refgui::client::Endpoint{fake.url(), u"tok"_s}};
+		opts.start = {.kind = refgui::cli::SessionStart::Kind::Attach, .sessionId = u"ses_a"_s};
+		opts.goalText = u"Initial goal"_s;
+		opts.goalFiles = {u"/tmp/spec.md"_s};
+		Workspace ws(opts, dir.filePath(u"gui.json"_s));
+		QTRY_COMPARE(ws.currentId(), u"ses_a"_s);
+		QCOMPARE(stub.requests(u"attach"_s).size(), 1);
+		QCOMPARE(stub.requests(u"attach"_s).first().value(u"goal"_s).toObject().value(u"text"_s).toString(), u"Initial goal"_s);
+		QCOMPARE(stub.requests(u"attach"_s).first().value(u"goal"_s).toObject().value(u"files"_s).toVariant().toStringList(), (QStringList{u"/tmp/spec.md"_s}));
+
+		ws.openSession(u"ses_b"_s);
+		QTRY_COMPARE(ws.currentId(), u"ses_b"_s);
+		QCOMPARE(stub.requests(u"attach"_s).size(), 2);
+		QVERIFY(!stub.requests(u"attach"_s).last().contains(u"goal"_s));
+	}
+	// 2) Continue with no history: goal sent on create_session, not repeated on attach.
+	{
+		QTemporaryDir dir;
+		FakeBackend fake;
+		StubServer stub(fake);
+		refgui::cli::LaunchOptions opts;
+		opts.directory = dir.path();
+		opts.source = refgui::client::Backend::Mode::Remote{refgui::client::Endpoint{fake.url(), u"tok"_s}};
+		opts.start = {.kind = refgui::cli::SessionStart::Kind::Continue};
+		opts.goalText = u"Created goal"_s;
+		Workspace ws(opts, dir.filePath(u"gui.json"_s));
+		QTRY_VERIFY(!ws.currentId().isEmpty());
+		QCOMPARE(stub.requests(u"create_session"_s).size(), 1);
+		QCOMPARE(stub.requests(u"create_session"_s).first().value(u"goal"_s).toObject().value(u"text"_s).toString(), u"Created goal"_s);
+		QCOMPARE(stub.requests(u"attach"_s).size(), 1);
+		QVERIFY(!stub.requests(u"attach"_s).first().contains(u"goal"_s));
+	}
 }
 QTEST_MAIN(TestWorkspace)
 #include "tst_workspace.moc"

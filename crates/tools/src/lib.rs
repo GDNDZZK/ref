@@ -24,6 +24,7 @@ pub use bash::default_shell;
 #[cfg(windows)]
 pub use bash::windows_shells;
 pub use hashline::HashStore;
+pub use util::image_mime;
 
 /// Static description of a tool exposed to the model.
 #[derive(Debug, Clone)]

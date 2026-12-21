@@ -1,0 +1,11 @@
+{
+  "id": 69,
+  "op": "set_goal",
+  "session_id": "ses_a1b2c3d4",
+  "goal": {
+    "text": "Keep parser panic-free",
+    "files": [
+      "src/parser.rs"
+    ]
+  }
+}

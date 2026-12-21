@@ -849,6 +849,7 @@ fn collapsed_question_tool_shows_answers_after_submit() {
         agent: None,
         usage: None,
         error: None,
+        goal_context: None,
     };
     app.views
         .get_mut(TEST_SESSION)

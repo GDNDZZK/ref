@@ -205,6 +205,49 @@ impl SessionStatus {
     }
 }
 
+/// Session goal: optional inline text and/or attached files (UTF-8 text or images)
+/// read fresh from disk and injected into the first user prompt of each context epoch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SessionGoal {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+}
+
+impl SessionGoal {
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && self.files.is_empty()
+    }
+}
+
+/// Partial update to a session's goal (`None` leaves the corresponding field unchanged).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GoalUpdate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub files: Option<Vec<String>>,
+}
+
+impl GoalUpdate {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_none() && self.files.is_none()
+    }
+}
+
+/// Snapshot of a session's goal injected into the first user prompt of an epoch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct GoalInjection {
+    /// Formatted `<session_goal>` block injected before the user prompt text.
+    pub text: String,
+    /// Images read fresh from disk for image files in the goal; replaced by stubs on the wire.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageData>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct SessionInfo {
     pub id: String,
@@ -244,6 +287,9 @@ pub struct SessionInfo {
     /// When the session was last closed (epoch ms); `None` while live or for pre-v5 records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<i64>,
+    /// Session goal (inline text and/or files injected at the start of each context epoch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<SessionGoal>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, TS)]
@@ -347,6 +393,8 @@ pub enum MessageSource {
     Compaction,
     /// Output of a `!command` shell invocation by the user.
     Shell,
+    /// Directory-scoped instruction files (e.g. `AGENTS.md`) loaded dynamically when `read` accesses a subdirectory.
+    Instructions { paths: Vec<String> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -371,6 +419,9 @@ pub struct Message {
     /// Error text if the turn ended with an error / abort.
     #[serde(default)]
     pub error: Option<String>,
+    /// Goal block injected on the first user prompt of a context epoch (initialization or after compaction).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_context: Option<GoalInjection>,
 }
 
 impl Message {
@@ -390,6 +441,11 @@ impl Message {
 
     /// Replaces every image by a stub (see [`ImageData`]).
     pub fn strip_image_data(&mut self) {
+        if let Some(goal) = self.goal_context.as_mut() {
+            for (n, img) in goal.images.iter_mut().enumerate() {
+                img.make_stub(goal_image_id(&self.id, n));
+            }
+        }
         for (i, p) in self.parts.iter_mut().enumerate() {
             p.strip_image_data(&self.id, i);
         }
@@ -411,6 +467,12 @@ impl Message {
 
     /// The image a stub id (see [`ImageData::id`]) of this message points to.
     pub fn image(&self, image_id: &str) -> Option<&ImageData> {
+        if let Some((msg, n)) = parse_goal_image_id(image_id) {
+            if msg != self.id {
+                return None;
+            }
+            return self.goal_context.as_ref()?.images.get(n);
+        }
         let (msg, part, n) = parse_image_id(image_id)?;
         if msg != self.id {
             return None;
@@ -435,10 +497,19 @@ fn base64_decoded_len(data: &str) -> u64 {
 /// Separates the fields of an image stub id (see [`ImageData::id`]).
 const IMAGE_ID_SEPARATOR: char = ':';
 
+/// Marker segment in a stub id for images attached to a [`GoalInjection`].
+const GOAL_IMAGE_MARKER: &str = "g";
+
 /// Builds the stub id `<message id>:<part index>:<image index>` (see [`ImageData::id`]).
 pub fn image_id(message_id: &str, part: usize, n: usize) -> String {
     let sep = IMAGE_ID_SEPARATOR;
     format!("{message_id}{sep}{part}{sep}{n}")
+}
+
+/// Builds the stub id `<message id>:g:<image index>` for a goal image (see [`ImageData::id`]).
+pub fn goal_image_id(message_id: &str, n: usize) -> String {
+    let sep = IMAGE_ID_SEPARATOR;
+    format!("{message_id}{sep}{GOAL_IMAGE_MARKER}{sep}{n}")
 }
 
 /// Splits an image stub id into message id, part index and image index.
@@ -449,6 +520,17 @@ pub fn parse_image_id(id: &str) -> Option<(&str, usize, usize)> {
     Some((it.next()?, part, n))
 }
 
+/// Splits a goal image stub id (`<message id>:g:<image index>`) into message id and image index.
+pub fn parse_goal_image_id(id: &str) -> Option<(&str, usize)> {
+    let mut it = id.rsplitn(3, IMAGE_ID_SEPARATOR);
+    let n = it.next()?.parse().ok()?;
+    let marker = it.next()?;
+    if marker != GOAL_IMAGE_MARKER {
+        return None;
+    }
+    Some((it.next()?, n))
+}
+
 /// Message id part of an image stub id (see [`ImageData::id`]).
 pub fn image_message_id(image_id: &str) -> Option<&str> {
     image_id.rsplitn(3, IMAGE_ID_SEPARATOR).nth(2)
@@ -457,7 +539,7 @@ pub fn image_message_id(image_id: &str) -> Option<&str> {
 /// Frontends never receive image bytes in messages: the server replaces each image by a stub
 /// (empty `data`, with `id` and `size`) to keep snapshots and events small. `GetImage` with
 /// the `id` returns the bytes; `Undo` / `RemoveQueued` return those of the prompt they remove.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
 pub struct ImageData {
     pub mime: String,
     /// Base64 (standard alphabet, no data: prefix). Empty in stubs.
@@ -841,6 +923,7 @@ pub const SOURCE_KIND_SPAWN: &str = "spawn";
 pub const SOURCE_KIND_REMINDER: &str = "reminder";
 pub const SOURCE_KIND_COMPACTION: &str = "compaction";
 pub const SOURCE_KIND_SHELL: &str = "shell";
+pub const SOURCE_KIND_INSTRUCTIONS: &str = "instructions";
 
 /// Name of the built-in `todo` tool (special-cased in layout metadata and UI).
 pub const TOOL_TODO: &str = "todo";
@@ -881,7 +964,7 @@ pub struct MessageLayoutMeta {
     pub seq: u64,
     pub id: String,
     pub role: Role,
-    /// "human" | "peer" | "spawn" | "reminder" | "compaction" | "shell"
+    /// "human" | "peer" | "spawn" | "reminder" | "compaction" | "shell" | "instructions"
     #[serde(default)]
     pub source_kind: String,
     #[serde(default)]
@@ -898,6 +981,7 @@ fn source_kind(src: &MessageSource) -> &'static str {
         MessageSource::Reminder => SOURCE_KIND_REMINDER,
         MessageSource::Compaction => SOURCE_KIND_COMPACTION,
         MessageSource::Shell => SOURCE_KIND_SHELL,
+        MessageSource::Instructions { .. } => SOURCE_KIND_INSTRUCTIONS,
     }
 }
 
@@ -1191,6 +1275,9 @@ pub enum Request {
         model: Option<ModelRef>,
         #[serde(default)]
         name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        goal: Option<SessionGoal>,
     },
     /// Attach to a session (loading it from disk if necessary).
     /// `foreground = true` counts as a direct connection; `false` = watch only.
@@ -1201,6 +1288,9 @@ pub enum Request {
         foreground: bool,
         #[serde(default)]
         limit: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        goal: Option<GoalUpdate>,
     },
     /// A page of older messages (via `before`) or a `[start_seq, end_seq)` sequence range:
     /// up to `limit` (default 100, max 1000; fewer once the page exceeds about 1 MiB).
@@ -1288,6 +1378,13 @@ pub enum Request {
     SetTitle {
         session_id: String,
         title: String,
+    },
+    /// Set or clear a live session's goal. -> `{session: SessionInfo}`
+    SetGoal {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        goal: Option<SessionGoal>,
     },
     /// Change the session's working directory (`/cd`). `path` is absolute or relative to the
     /// current one; `~` is expanded. Rejected while the session is busy. A reminder telling the

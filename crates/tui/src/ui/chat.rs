@@ -120,6 +120,15 @@ fn hash_key(parts: &[u64]) -> u64 {
     h
 }
 
+fn str_hash(s: &str) -> u64 {
+    let mut h: u64 = FNV_OFFSET;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
+}
+
 fn set_hash(s: Option<&BTreeSet<usize>>) -> u64 {
     s.map(|s| {
         s.iter().fold(SET_HASH_SEED, |a, x| {
@@ -441,12 +450,16 @@ fn sessions_signature(
         if s.live {
             feed(s.id.as_bytes());
             feed(s.name.as_bytes());
+            feed(s.title.as_bytes());
+            feed(s.cwd.as_bytes());
         }
     }
     feed(b"|");
     for s in history {
         feed(s.id.as_bytes());
         feed(s.name.as_bytes());
+        feed(s.title.as_bytes());
+        feed(s.cwd.as_bytes());
     }
     feed(b"|");
     let mut entries: Vec<(&str, Option<&str>)> = resolved
@@ -468,6 +481,7 @@ fn sessions_signature(
 }
 
 /// Hash of everything that decides how message `id` renders.
+#[allow(clippy::too_many_arguments)]
 fn cache_key(
     chat: &ChatState,
     env: &Env<'_>,
@@ -476,6 +490,7 @@ fn cache_key(
     w: usize,
     compact: bool,
     sessions_sig: u64,
+    cwd_hash: u64,
 ) -> u64 {
     let (tog, all) = (chat.toggled.get(id), chat.show_all.get(id));
     let anim = if slot.live { env.tick } else { 0 };
@@ -496,6 +511,7 @@ fn cache_key(
             slot.stale as u64,
             (slot.index > 0 || !chat.head.is_empty()) as u64,
             sessions_sig,
+            cwd_hash,
             COMPACT_KEY_SALT,
         ]);
     }
@@ -511,6 +527,7 @@ fn cache_key(
         slot.stale as u64,
         slot.context_start as u64,
         sessions_sig,
+        cwd_hash,
         env.readonly as u64,
         FULL_KEY_SALT,
     ])
@@ -538,6 +555,7 @@ fn layout(view: &mut SessionView, env: &Env<'_>, w: usize, compact: bool) {
     let mut animating = false;
     let last_comp_seq = *last_compaction_seq;
     chat.compact = compact;
+    let cwd_hash = str_hash(&info.cwd);
     for (i, m) in messages.iter().enumerate() {
         let seq = *loaded_start + i as u64;
         let stale = last_comp_seq.is_some_and(|c| seq < c);
@@ -554,12 +572,13 @@ fn layout(view: &mut SessionView, env: &Env<'_>, w: usize, compact: bool) {
             stale,
             context_start,
         };
-        let key = cache_key(chat, env, id, &slot, w, compact, sessions_sig);
+        let key = cache_key(chat, env, id, &slot, w, compact, sessions_sig, cwd_hash);
         if !chat.cache(compact).get(id).is_some_and(|c| c.key == key) {
             let cx = Ctx {
                 agents: env.agents,
                 models: env.models,
                 session_id: &info.id,
+                session_cwd: &info.cwd,
                 live: env.live,
                 history: env.history,
                 resolved_sessions: env.resolved_sessions,
@@ -876,7 +895,7 @@ fn tail_rows(view: &SessionView, env: &Env<'_>, w: usize) -> Vec<Row> {
     }
     if !view.queued.is_empty() {
         rows.push(Row::blank());
-        rows.extend(queued_rows(view, w, env.readonly));
+        rows.extend(queued_rows(view, env, w));
     }
     rows.push(Row::blank().decor());
     rows
@@ -972,7 +991,7 @@ fn compaction_stream_rows(
 }
 
 /// One row per queued prompt, with a `✕ remove` button on the ones this user sent.
-fn queued_rows(view: &SessionView, w: usize, readonly: bool) -> Vec<Row> {
+fn queued_rows(view: &SessionView, env: &Env<'_>, w: usize) -> Vec<Row> {
     let mut rows = Vec::new();
     for q in &view.queued {
         let mut left = vec![Span::styled(
@@ -980,14 +999,19 @@ fn queued_rows(view: &SessionView, w: usize, readonly: bool) -> Vec<Row> {
             theme::fg(theme::DIM).add_modifier(Modifier::BOLD),
         )];
         if let Some(from) = &q.from {
+            let display = q
+                .from_id
+                .as_deref()
+                .and_then(|sid| message::session_label_in(env.live, env.history, env.readonly, sid))
+                .unwrap_or_else(|| from.clone());
             left.push(Span::styled(
-                format!("from {from} "),
+                format!("from {display} "),
                 theme::fg(theme::ACCENT),
             ));
         }
         left.push(Span::styled(text::one_line(&q.text), theme::fg(theme::DIM)));
         // Messages from other sessions are shown only.
-        let label = if readonly || q.from.is_some() {
+        let label = if env.readonly || q.from.is_some() {
             ""
         } else if q.removing {
             "removing…"
@@ -1001,7 +1025,7 @@ fn queued_rows(view: &SessionView, w: usize, readonly: bool) -> Vec<Row> {
         };
         let (line, rx) = message::compose(left, right, w);
         let mut row = Row::new(line).decor();
-        if !readonly && !q.removing && q.from.is_none() {
+        if !env.readonly && !q.removing && q.from.is_none() {
             let x0 = rx as u16;
             row = row.zone(x0, x0 + width(label) as u16, Hit::Unqueue { key: q.key });
         }
@@ -1405,7 +1429,7 @@ pub fn draw_tile(buf: &mut Buffer, area: Rect, bar_x: u16, view: &mut SessionVie
     ));
     if !view.queued.is_empty() {
         tail.push(Row::blank());
-        tail.extend(queued_rows(view, cw, env.readonly));
+        tail.extend(queued_rows(view, env, cw));
     }
     view.chat.tail = tail;
     let reflow = view.chat.last_w != cw || !view.chat.compact;
@@ -1583,6 +1607,7 @@ mod scroll_tests {
                 agent: None,
                 usage: None,
                 error: None,
+                goal_context: None,
             })
             .collect()
     }

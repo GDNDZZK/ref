@@ -40,6 +40,7 @@ private slots:
 	void helpAndVersionExit();
 	void unknownOptionIsAUsageError();
 	void smokeIsHiddenFromHelp();
+	void readsGoalAndRepeatableGoalFiles();
 
 private:
 	QTemporaryDir m_directory;
@@ -182,7 +183,7 @@ void TestCommandLine::helpAndVersionExit()
 {
 	const auto help = std::get<Exit>(parse({u"-h"_s}, m_root));
 	QCOMPARE(help.code, 0);
-	for(const QString& option : {u"--continue"_s, u"--session"_s, u"--watch"_s, u"--agent"_s, u"--model"_s, u"--server"_s, u"--token"_s, u"--mock"_s})
+	for(const QString& option : {u"--continue"_s, u"--session"_s, u"--watch"_s, u"--agent"_s, u"--model"_s, u"--goal"_s, u"--goal-file"_s, u"--server"_s, u"--token"_s, u"--mock"_s})
 	{
 		QVERIFY2(help.text.contains(option), qPrintable(option));
 	}
@@ -207,6 +208,27 @@ void TestCommandLine::smokeIsHiddenFromHelp()
 
 	const auto help = std::get<Exit>(parse({u"--help"_s}, m_root));
 	QVERIFY(!help.text.contains(u"smoke"_s));
+}
+
+void TestCommandLine::readsGoalAndRepeatableGoalFiles()
+{
+	const QString absPath = QDir(m_root).absoluteFilePath(u"abs.md"_s);
+	const auto options = std::get<LaunchOptions>(parse({
+		u"--goal"_s, u"Keep parser clean"_s,
+		u"--goal-file"_s, u"docs/spec.md"_s,
+		u"--goal-file"_s, absPath,
+		u"--goal-file"_s, u"~/notes.md"_s,
+	}, m_root));
+	QCOMPARE(options.goalText, std::optional<QString>(u"Keep parser clean"_s));
+	QCOMPARE(options.goalFiles, (QStringList{
+		QDir::cleanPath(QDir(m_root).absoluteFilePath(u"docs/spec.md"_s)),
+		absPath,
+		u"~/notes.md"_s,
+	}));
+
+	const auto cleared = std::get<LaunchOptions>(parse({u"--goal"_s, QString()}, m_root));
+	QVERIFY(cleared.goalText.has_value());
+	QCOMPARE(*cleared.goalText, QString());
 }
 
 QTEST_GUILESS_MAIN(TestCommandLine)

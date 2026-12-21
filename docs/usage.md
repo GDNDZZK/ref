@@ -118,6 +118,7 @@ Other keys: `ctrl+p` opens the command palette, `tab` cycles agents, `ctrl+t` cy
 | `/undo` | Undo the last prompt |
 | `/rename NAME` | Set or update the persisted session title (one line, up to 100 characters, not required to be unique; locks out auto-title generation, unlike `/peername`) |
 | `/cd [DIR]` (`/cwd`) | Change the session's directory (opens a directory picker when omitted) |
+| `/goal [show\|text\|add\|files\|remove\|clear]` (`/goals`) | Show or update the session goal (text and/or attached files injected at the start of each context epoch) |
 | `/detach` (`/background`, `/leave`) | Move the open session to the background (TUI, `ref-gui`, and `ref-web`) |
 | `/retry` | Retry immediately (skip the retry backoff wait; clicking the retrying status line does the same) |
 | `/stash [name]` | Stash all live sessions into a new group (TUI, `ref-gui`, and `ref-web`) |
@@ -142,6 +143,10 @@ Other keys: `ctrl+p` opens the command palette, `tab` cycles agents, `ctrl+t` cy
 Your own commands from the configuration are listed too (see [Custom commands](configuration.md#custom-commands)).
 
 **`/cd [DIR]`** moves the session (or the pre-selected directory before a session is created) to another directory—using an absolute path, a path relative to the current directory, or `~/…`. Without `DIR`, it opens an interactive directory picker (`tab` drills into subdirectories, `backspace` at a trailing `/` steps up). For an open session, project configuration and context files are reloaded, and a note telling the model about the change is added to the conversation, without an LLM turn. It is not allowed while the session is busy. New sessions from this window start in the new directory too.
+
+**`/goal`** shows or edits the session's goal (`text` and attached `files`, read fresh from disk and injected into the first user prompt of each context epoch—session start and after compaction). Subcommands: `show` (default), `text <TEXT>`, `add <PATH>...` (append and deduplicate), `files <PATH>...` (replace all), `remove`/`rm <PATH>...` (exact path, normalized path, unique path suffix, or unique basename), and `clear [text|files]`. The `goal` tool and the `goal_text` / `goal_files` parameters of `create_session` and `resume_session` manage the same goal programmatically.
+
+**Dynamic subdirectory instructions**: reading a file inside a subdirectory with `read` automatically loads any `AGENTS.md` or `CLAUDE.md` along the directory path that has not yet been loaded in the current context epoch (deduplicated and byte-budgeted per epoch; compaction and undo reset both).
 
 **Switching the agent** (`tab`, `ctrl+x a` or `/agents`) adds a note to the conversation that tells the model about the change, without an LLM turn. Several quick switches share one note, and switching back to the original agent removes it. A session with no conversation yet gets no note; only the agent changes. While the session is busy the note is added right before the next request.
 

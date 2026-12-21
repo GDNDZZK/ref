@@ -62,9 +62,15 @@ public:
 	};
 	void setHeartbeat(const Heartbeat& heartbeat);
 
-	QCoro::Task<Result<proto::SessionInfo>> createSession(QString cwd, std::optional<QString> agent, std::optional<proto::ModelRef> model);
+	QCoro::Task<Result<proto::SessionInfo>> createSession(QString cwd,
+	                                                      std::optional<QString> agent,
+	                                                      std::optional<proto::ModelRef> model,
+	                                                      std::optional<proto::SessionGoal> goal = std::nullopt);
 	// `foreground` counts the attachment as the user's view of the session; a watcher only follows it.
-	QCoro::Task<Result<proto::SessionSnapshot>> attach(QString sessionId, bool foreground = true, std::optional<int> limit = std::nullopt);
+	QCoro::Task<Result<proto::SessionSnapshot>> attach(QString sessionId,
+	                                                   bool foreground = true,
+	                                                   std::optional<int> limit = std::nullopt,
+	                                                   std::optional<proto::GoalUpdate> goal = std::nullopt);
 	QCoro::Task<Result<void>> detach(QString sessionId);
 	QCoro::Task<Result<proto::ServerConfig>> getConfig(std::optional<QString> cwd = {});
 	QCoro::Task<Result<proto::ReloadConfigResult>> reloadConfig(std::optional<QString> cwd = {});
@@ -112,6 +118,7 @@ public:
 	QCoro::Task<Result<proto::SessionInfo>> rename(QString sessionId, QString name);
 	QCoro::Task<Result<proto::SessionInfo>> setTitle(QString sessionId, QString title);
 	QCoro::Task<Result<proto::SessionInfo>> setPinned(QString sessionId, bool pinned);
+	QCoro::Task<Result<proto::SessionInfo>> setGoal(QString sessionId, std::optional<proto::SessionGoal> goal);
 	QCoro::Task<Result<proto::SessionInfo>> setCwd(QString sessionId, QString path);
 	QCoro::Task<Result<void>> compact(QString sessionId);
 	QCoro::Task<Result<void>> closeSession(QString sessionId);

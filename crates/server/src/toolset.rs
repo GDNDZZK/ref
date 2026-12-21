@@ -6,7 +6,9 @@ use crate::mcp::McpServer;
 use crate::session::Session;
 use ref_config::Config;
 use ref_llm::ToolDef;
-use ref_proto::{ReleaseListPage, ReleaseSummary, Todo, TodoStatus, UpdatePhase, UpdateStatusInfo};
+use ref_proto::{
+    GoalUpdate, ReleaseListPage, ReleaseSummary, Todo, TodoStatus, UpdatePhase, UpdateStatusInfo,
+};
 use ref_tools::ToolOutput;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
@@ -24,10 +26,14 @@ pub(crate) const BASH: &str = "bash";
 /// Names of the harness tools.
 pub(crate) const CONTEXT_WINDOW: &str = "context_window";
 pub(crate) const TODO: &str = ref_proto::TOOL_TODO;
+pub(crate) const GOAL: &str = "goal";
 pub(crate) const COMPACT_CONTEXT: &str = "compact_context";
 pub(crate) const RELOAD_CONFIG: &str = "reload_config";
 pub(crate) const MCP_STATUS: &str = "mcp_status";
 pub(crate) const REF_UPDATE: &str = "ref_update";
+
+const GOAL_DESC: &str = "Inspect or update this session's goal (inline text and/or attached UTF-8 text or image files). Attached files and images are read fresh from disk and injected into the first user prompt when a session starts and after each context compaction. Updates only return the latest goal configuration; when a conversation is already underway, changes take effect after the next compaction.";
+const GOAL_ACTIONS: [&str; 5] = ["get", "set", "add_files", "remove_files", "clear"];
 
 const REF_UPDATE_DESC: &str = "Manage ref updates: inspect update status (`status`), check GitHub for updates (`check`), browse paginated releases (`releases`), read complete release notes/changelog for any version via `action=\"notes\"`, and install an update (`apply`). CRITICAL: Never call `action=\"apply\"` without first showing the target version and key release notes to the user and obtaining explicit user confirmation.";
 const REF_UPDATE_ACTIONS: [&str; 5] = ["status", "check", "releases", "notes", "apply"];
@@ -144,6 +150,30 @@ fn harness_defs() -> Vec<ToolDef> {
                     "required": ["content", "status"]
                 }}
             }, "required": ["todos"]}),
+        ),
+        def(
+            GOAL,
+            GOAL_DESC,
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": GOAL_ACTIONS,
+                        "description": "Operation: 'get' (show current goal), 'set' (replace text and/or files), 'add_files' (append validated UTF-8 text or image files), 'remove_files' (remove files by path, canonical path, or unique filename), or 'clear' (remove goal text and files)."
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "Goal text (for action='set'; pass empty string to clear text)."
+                    },
+                    "files": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "UTF-8 text file or image (PNG/JPEG/GIF/WebP) paths, relative to session cwd or absolute."
+                    }
+                },
+                "required": ["action"]
+            }),
         ),
         def(
             COMPACT_CONTEXT,
@@ -395,6 +425,7 @@ async fn harness(
     match name {
         CONTEXT_WINDOW => context_window_tool(hub, s, input),
         TODO => todo_tool(hub, s, input),
+        GOAL => goal_tool(hub, s, input),
         COMPACT_CONTEXT => compact_context_tool(s, input),
         RELOAD_CONFIG => reload_config_tool(hub, s).await,
         MCP_STATUS => mcp_status_tool(hub, s),
@@ -468,6 +499,119 @@ fn todo_tool(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> ToolOutput {
         hub.emit_info(&st);
     }
     ToolOutput::ok(text)
+}
+
+fn goal_tool(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> ToolOutput {
+    match run_goal_tool(hub, s, input) {
+        Ok(text) => ToolOutput::ok(text),
+        Err(e) => ToolOutput::err(e),
+    }
+}
+
+fn run_goal_tool(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> Result<String, String> {
+    let Some(action) = str_field(input, "action").filter(|a| !a.is_empty()) else {
+        return Err(format!(
+            "Error: `action` is required; use {}.",
+            GOAL_ACTIONS.join(", ")
+        ));
+    };
+    let (cfg, agent, cwd, current) = {
+        let st = s.lock();
+        (
+            st.cfg.clone(),
+            st.info.agent.clone(),
+            st.info.cwd.clone(),
+            st.info.goal.clone(),
+        )
+    };
+    let cwd_path = std::path::Path::new(&cwd);
+    let home = hub.opts.home.as_deref();
+    if action == "get" {
+        return Ok(crate::goal::format_goal(current.as_ref()));
+    }
+    let next = match action {
+        "clear" => None,
+        "set" => {
+            let text = crate::goal::parse_opt_text(input, "text")?;
+            let files = crate::goal::parse_opt_files(input, "files")?;
+            if text.is_none() && files.is_none() {
+                return Err("Error: `set` requires `text` and/or `files`.".into());
+            }
+            if let Some(ref f) = files {
+                crate::goal::check_read_permissions(&cfg, &agent, f)?;
+            }
+            crate::goal::apply_update(cwd_path, home, current.as_ref(), GoalUpdate { text, files })?
+        }
+        "add_files" => {
+            let Some(to_add) = crate::goal::parse_opt_files(input, "files")? else {
+                return Err("Error: `add_files` requires `files`.".into());
+            };
+            if to_add.is_empty() {
+                return Err("Error: `add_files` requires at least one file path in `files`.".into());
+            }
+            crate::goal::check_read_permissions(&cfg, &agent, &to_add)?;
+            let text = current.as_ref().map(|g| g.text.clone());
+            let mut files = current.as_ref().map_or_else(Vec::new, |g| g.files.clone());
+            files.extend(to_add);
+            crate::goal::apply_update(
+                cwd_path,
+                home,
+                current.as_ref(),
+                GoalUpdate {
+                    text,
+                    files: Some(files),
+                },
+            )?
+        }
+        "remove_files" => {
+            let Some(to_remove) = crate::goal::parse_opt_files(input, "files")? else {
+                return Err("Error: `remove_files` requires `files`.".into());
+            };
+            if to_remove.is_empty() {
+                return Err(
+                    "Error: `remove_files` requires at least one file path in `files`.".into(),
+                );
+            }
+            crate::goal::remove_files(cwd_path, home, current.as_ref(), &to_remove)?
+        }
+        other => {
+            return Err(format!(
+                "Error: unknown action \"{other}\"; use {}.",
+                GOAL_ACTIONS.join(", ")
+            ));
+        }
+    };
+    if matches!(action, "set" | "add_files")
+        && let Some(ref g) = next
+    {
+        let existing: std::collections::HashSet<&str> = current
+            .as_ref()
+            .into_iter()
+            .flat_map(|c| c.files.iter().map(String::as_str))
+            .collect();
+        let added: Vec<String> = g
+            .files
+            .iter()
+            .filter(|p| !existing.contains(p.as_str()))
+            .cloned()
+            .collect();
+        crate::goal::check_read_permissions(&cfg, &agent, &added)?;
+    }
+    let (saved, note) = {
+        let mut st = s.lock();
+        st.info.goal = next;
+        if st.info.goal.is_some() {
+            st.force_persist = true;
+        }
+        hub.emit_info(&st);
+        (st.info.goal.clone(), crate::goal::epoch_note(&st))
+    };
+    crate::ops::persist(hub, s);
+    if action == "clear" {
+        Ok(format!("Goal cleared.{note}"))
+    } else {
+        Ok(format!("{}{note}", crate::goal::format_goal(saved.as_ref())))
+    }
 }
 
 fn compact_context_tool(s: &Arc<Session>, input: &Value) -> ToolOutput {
@@ -1226,6 +1370,7 @@ mod tests {
                 last_error: None,
                 pinned_at: None,
                 closed_at: None,
+                goal: None,
             },
             Vec::new(),
             Arc::new(Config::default()),
@@ -1264,6 +1409,7 @@ mod tests {
                 last_error: None,
                 pinned_at: None,
                 closed_at: None,
+                goal: None,
             },
             Vec::new(),
             Arc::new(cfg),

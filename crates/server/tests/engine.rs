@@ -754,6 +754,38 @@ async fn recommend_compaction_notice_once_per_epoch() {
 }
 
 #[tokio::test]
+async fn recommend_compaction_notice_mentions_todo_only_when_enabled() {
+    let cases = [(true, "enabled"), (false, "disabled")];
+    for (has_todo, tag) in cases {
+        let m = mock(Arc::new(|_, _| Reply::Text("ok".into()))).await;
+        let mut cfg = config(&m.url);
+        cfg.compaction.recommend = 1000.0;
+        if !has_todo {
+            cfg.permission = perms(json!({"todo": "deny"}));
+        }
+        let (hub, work) = hub(cfg, &format!("notice-todo-{tag}"));
+        let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
+        prompt(&hub, &s, "go");
+        wait_idle(&s).await;
+        let notice = messages(&s)
+            .into_iter()
+            .find(|m| m.source == MessageSource::Reminder)
+            .expect("expected context notice reminder");
+        let text = notice.raw_text();
+        assert!(text.starts_with("[Context notice]"), "{tag}: {text}");
+        assert!(text.contains("compact_context"), "{tag}: {text}");
+        if has_todo {
+            assert!(
+                text.contains("update the todo list first if needed, then call compact_context"),
+                "{tag}: {text}"
+            );
+        } else {
+            assert!(!text.contains("todo"), "{tag}: {text}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn mcp_status_request() {
     let m = mock(Arc::new(|_, _| Reply::Text("x".into()))).await;
     let mut cfg = config(&m.url);
@@ -1047,6 +1079,7 @@ async fn remove_queued_message_before_delivery() {
         session_id: s.id.clone(),
         foreground: false,
         limit: None,
+        goal: None,
     };
     let snap = call(&hub, &conn, attach.clone()).await;
     assert_eq!(snap["snapshot"]["queued"][0]["id"], id.as_str());

@@ -88,6 +88,26 @@ struct SessionStatus
 	QString error{};
 };
 
+// Session goal: optional inline text and/or attached files injected at the start of each context epoch.
+struct SessionGoal
+{
+	QString text{};
+	QStringList files{};
+
+	bool isEmpty() const { return text.trimmed().isEmpty() && files.isEmpty(); }
+	bool operator==(const SessionGoal&) const = default;
+};
+
+// Partial update to a session's goal (nullopt leaves the corresponding field unchanged).
+struct GoalUpdate
+{
+	std::optional<QString> text{};
+	std::optional<QStringList> files{};
+
+	bool isEmpty() const { return !text.has_value() && !files.has_value(); }
+	bool operator==(const GoalUpdate&) const = default;
+};
+
 struct SessionInfo
 {
 	QString id;
@@ -109,6 +129,7 @@ struct SessionInfo
 	std::optional<QString> lastError{}; // the last run ended with this error
 	std::optional<qint64> pinnedAt{};   // epoch ms; nullopt when unpinned
 	std::optional<qint64> closedAt{};   // epoch ms; nullopt while live or pre-v5
+	std::optional<SessionGoal> goal{};
 	bool isPinned() const { return pinnedAt.has_value(); }
 };
 
@@ -124,6 +145,13 @@ struct ImageData
 	QString data; // base64
 	std::optional<QString> id{};
 	std::optional<quint64> size{};
+};
+
+// Snapshot of a session's goal injected into the first user prompt of an epoch.
+struct GoalInjection
+{
+	QString text{};
+	QList<ImageData> images{};
 };
 
 // An image with its file name that was taken back: the removed prompt's images in the
@@ -211,6 +239,7 @@ struct MessageSource
 		Reminder,   // injected by the harness
 		Compaction, // the summary that replaced older context
 		Shell,      // output of a `!command`
+		Instructions, // dynamically loaded subdirectory AGENTS.md / CLAUDE.md
 	};
 
 	Kind kind = Kind::Human;
@@ -218,6 +247,7 @@ struct MessageSource
 	QString fromId{};
 	QString fromName{};
 	QString msgId{}; // Peer only
+	QStringList paths{}; // Instructions only
 };
 
 struct Message
@@ -232,6 +262,7 @@ struct Message
 	std::optional<QString> agent{};
 	std::optional<Usage> usage{};
 	std::optional<QString> error{}; // the turn ended with this error or "aborted"
+	std::optional<GoalInjection> goalContext{};
 };
 
 struct EditPreview
@@ -302,7 +333,7 @@ struct MessageLayoutMeta
 	quint64 seq = 0;
 	QString id;
 	Role role = Role::User;
-	QString sourceKind; // "human" | "peer" | "spawn" | "reminder" | "compaction" | "shell"
+	QString sourceKind; // "human" | "peer" | "spawn" | "reminder" | "compaction" | "shell" | "instructions"
 	bool hasError = false;
 	QList<PartLayoutMeta> parts{};
 

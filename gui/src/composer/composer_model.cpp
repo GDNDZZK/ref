@@ -115,6 +115,98 @@ bool shellArgTrailingSpace(const QString& value)
 	return last != u'/' && last != u'\\' && last != u'=' && last != u':';
 }
 
+QString unquoteGoalPrefix(const QString& raw)
+{
+	if(raw.isEmpty())
+	{
+		return {};
+	}
+	const QChar first = raw.front();
+	if(first != u'"' && first != u'\'')
+	{
+		return raw;
+	}
+	QString inner = raw.mid(1);
+	if(inner.endsWith(first))
+	{
+		inner.chop(1);
+	}
+	return inner;
+}
+
+QString quoteGoalPath(const QString& path, bool isDir)
+{
+	const bool needsQuote = std::ranges::any_of(path, [](QChar c) { return c.isSpace(); });
+	if(!needsQuote)
+	{
+		return path;
+	}
+	const QChar quote = path.contains(u'"') ? u'\'' : u'"';
+	return isDir ? (quote + path) : (quote + path + quote);
+}
+
+QStringList splitGoalPrefixTokens(QStringView prefix)
+{
+	QStringList tokens;
+	qsizetype i = 0;
+	const qsizetype n = prefix.size();
+	while(i < n)
+	{
+		while(i < n && prefix[i].isSpace())
+		{
+			++i;
+		}
+		if(i >= n)
+		{
+			break;
+		}
+		const qsizetype start = i;
+		QChar quote{};
+		while(i < n)
+		{
+			const QChar ch = prefix[i];
+			if(!quote.isNull())
+			{
+				++i;
+				if(ch == quote)
+				{
+					break;
+				}
+				continue;
+			}
+			if(ch.isSpace())
+			{
+				break;
+			}
+			if(ch == u'"' || ch == u'\'')
+			{
+				quote = ch;
+			}
+			++i;
+		}
+		tokens.append(unquoteGoalPrefix(prefix.mid(start, i - start).toString()));
+	}
+	return tokens;
+}
+
+QStringList goalPrefixTokensBefore(const QString& text, qsizetype targetStart)
+{
+	qsizetype pos = 0;
+	while(pos < text.size() && text[pos].isSpace())
+	{
+		++pos;
+	}
+	while(pos < text.size() && !text[pos].isSpace())
+	{
+		++pos;
+	}
+	if(targetStart <= pos)
+	{
+		return {};
+	}
+	return splitGoalPrefixTokens(QStringView(text).mid(pos, targetStart - pos));
+}
+
 using CommandSpan = ComposerModel::CommandSpan;
 
 struct TextEditRange
@@ -285,7 +377,14 @@ ComposerModel::ComposerModel(const workspace::BackendConfig& config,
 {
 	m_fileTimer.setSingleShot(true);
 	m_fileTimer.setInterval(FileSearchDelay);
-	connect(&m_fileTimer, &QTimer::timeout, this, [this] { findFiles(m_target.query, m_fileSerial); });
+	connect(&m_fileTimer, &QTimer::timeout, this, [this] {
+		if(m_target.kind == compose::CompletionTarget::Kind::CommandArg && m_target.command == u"goal"_s)
+		{
+			findGoalFiles(m_pendingGoalFileQuery, m_fileSerial);
+			return;
+		}
+		findFiles(m_target.query, m_fileSerial);
+	});
 
 	m_dirTimer.setSingleShot(true);
 	connect(&m_dirTimer, &QTimer::timeout, this, [this] {
@@ -646,6 +745,8 @@ void ComposerModel::cancelFileSearch()
 	m_fileTimer.stop();
 	++m_fileSerial;
 	m_fileQuery.reset();
+	m_pendingGoalFileQuery.clear();
+	m_fileSearchForGoal = false;
 	m_files.setPaths({});
 }
 
@@ -725,15 +826,23 @@ void ComposerModel::updateCompletion()
 	case Kind::File:
 		emit completionChanged();
 		m_completions.setEntries({});
-		if(m_fileQuery != target.query)
+		if(m_fileSearchForGoal || m_fileQuery != target.query)
 		{
+			m_fileSearchForGoal = false;
 			m_fileQuery = target.query;
 			++m_fileSerial;
 			m_fileTimer.start();
 		}
 		return;
 	case Kind::CommandArg:
-		cancelFileSearch();
+		if(target.command != u"goal"_s)
+		{
+			cancelFileSearch();
+		}
+		else
+		{
+			m_files.setPaths({});
+		}
 		updateArgCompletion();
 		break;
 	case Kind::ShellCommand:
@@ -784,6 +893,11 @@ void ComposerModel::updateArgCompletion()
 	if(cmd == u"sessions"_s || cmd == u"close-session"_s)
 	{
 		updateSessionArgCompletion(query, cmd == u"close-session"_s);
+		return;
+	}
+	if(cmd == u"goal"_s)
+	{
+		updateGoalArgCompletion();
 		return;
 	}
 	m_completions.setEntries({});
@@ -896,6 +1010,111 @@ void ComposerModel::updateAgentArgCompletion(const QString& query)
 			.append({.value = a.name, .label = a.name, .detail = detail, .icon = u"agent"_s, .mono = true});
 	}
 	m_completions.setEntries(prefixHits + subHits);
+}
+
+void ComposerModel::updateGoalArgCompletion()
+{
+	const QStringList earlier = goalPrefixTokensBefore(m_draft.text(), m_target.start);
+	const QString query = unquoteGoalPrefix(m_target.query);
+	const auto appendFiltered = [&query](const QList<CompletionEntry>& candidates, QList<CompletionEntry>& prefixHits, QList<CompletionEntry>& subHits) {
+		for(const CompletionEntry& entry : candidates)
+		{
+			if(query.isEmpty() || entry.label.startsWith(query, Qt::CaseInsensitive))
+			{
+				prefixHits.append(entry);
+			}
+			else if(entry.label.contains(query, Qt::CaseInsensitive))
+			{
+				subHits.append(entry);
+			}
+		}
+	};
+
+	if(earlier.isEmpty())
+	{
+		cancelFileSearch();
+		struct SubEntry
+		{
+			CompletionEntry item;
+			QStringList aliases{};
+		};
+		const QList<SubEntry> subs{
+			{{.value = u"show"_s, .label = u"show"_s, .detail = tr("Show current goal"), .trailingSpace = false}},
+			{{.value = u"text"_s, .label = u"text"_s, .detail = tr("Set goal text"), .trailingSpace = true}},
+			{{.value = u"add"_s, .label = u"add"_s, .detail = tr("Append goal files"), .trailingSpace = true}},
+			{{.value = u"files"_s, .label = u"files"_s, .detail = tr("Replace all goal files"), .trailingSpace = true}},
+			{{.value = u"remove"_s, .label = u"remove"_s, .detail = tr("Remove goal files"), .trailingSpace = true}, {u"rm"_s}},
+			{{.value = u"clear"_s, .label = u"clear"_s, .detail = tr("Clear goal, text, or files"), .trailingSpace = true}},
+		};
+		QList<CompletionEntry> prefixHits;
+		QList<CompletionEntry> subHits;
+		for(const SubEntry& sub : subs)
+		{
+			if(query.isEmpty() || sub.item.label.startsWith(query, Qt::CaseInsensitive)
+			   || std::ranges::any_of(sub.aliases, [&query](const QString& alias) { return alias.startsWith(query, Qt::CaseInsensitive); }))
+			{
+				prefixHits.append(sub.item);
+			}
+			else if(sub.item.label.contains(query, Qt::CaseInsensitive)
+			        || std::ranges::any_of(sub.aliases, [&query](const QString& alias) { return alias.contains(query, Qt::CaseInsensitive); }))
+			{
+				subHits.append(sub.item);
+			}
+		}
+		prefixHits.append(subHits);
+		m_completions.setEntries(std::move(prefixHits));
+		return;
+	}
+
+	const QString sub = earlier.first().toLower();
+	if(sub == u"add"_s || sub == u"files"_s)
+	{
+		if(!m_fileSearchForGoal || m_fileQuery != query)
+		{
+			m_fileSearchForGoal = true;
+			m_fileQuery = query;
+			m_pendingGoalFileQuery = query;
+			++m_fileSerial;
+			m_fileTimer.start();
+		}
+		return;
+	}
+	cancelFileSearch();
+	if(sub == u"remove"_s || sub == u"rm"_s)
+	{
+		QSet<QString> picked;
+		for(qsizetype i = 1; i < earlier.size(); ++i)
+		{
+			picked.insert(earlier.at(i));
+		}
+		const QStringList bound = m_controller.info().goal ? m_controller.info().goal->files : QStringList{};
+		QList<CompletionEntry> candidates;
+		for(const QString& path : bound)
+		{
+			if(!picked.contains(path))
+				candidates.append({.value = quoteGoalPath(path, false), .label = path, .trailingSpace = true});
+		}
+		QList<CompletionEntry> prefixHits;
+		QList<CompletionEntry> subHits;
+		appendFiltered(candidates, prefixHits, subHits);
+		prefixHits.append(subHits);
+		m_completions.setEntries(std::move(prefixHits));
+		return;
+	}
+	if(sub == u"clear"_s && earlier.size() == 1)
+	{
+		const QList<CompletionEntry> scopes{
+			{.value = u"text"_s, .label = u"text"_s, .detail = tr("Clear goal text only"), .trailingSpace = false},
+			{.value = u"files"_s, .label = u"files"_s, .detail = tr("Clear goal files only"), .trailingSpace = false},
+		};
+		QList<CompletionEntry> prefixHits;
+		QList<CompletionEntry> subHits;
+		appendFiltered(scopes, prefixHits, subHits);
+		prefixHits.append(subHits);
+		m_completions.setEntries(std::move(prefixHits));
+		return;
+	}
+	m_completions.setEntries({});
 }
 
 void ComposerModel::updateSessionArgCompletion(const QString& query, bool closeMode)
@@ -1307,6 +1526,43 @@ QCoro::Task<> ComposerModel::findFiles(QString query, quint64 serial)
 		co_return;
 	}
 	m_files.setPaths(*result);
+}
+
+QCoro::Task<> ComposerModel::findGoalFiles(QString query, quint64 serial)
+{
+	const QPointer<ComposerModel> self(this);
+	const auto result = co_await m_controller.listFiles(std::move(query), FileLimit);
+	if(!self || serial != m_fileSerial)
+	{
+		co_return;
+	}
+	if(!result)
+	{
+		if(!client::isConnectionLost(result.error()))
+		{
+			qCWarning(lcComposer) << "goal file search failed:" << result.error();
+		}
+		m_completions.setEntries({});
+		co_return;
+	}
+	const QStringList earlier = goalPrefixTokensBefore(m_draft.text(), m_target.start);
+	QSet<QString> picked;
+	for(qsizetype i = 1; i < earlier.size(); ++i)
+	{
+		picked.insert(earlier.at(i));
+	}
+	QList<CompletionEntry> entries;
+	entries.reserve(result->size());
+	for(const QString& path : *result)
+	{
+		if(picked.contains(path))
+		{
+			continue;
+		}
+		const bool isDir = path.endsWith(u'/');
+		entries.append({.value = quoteGoalPath(path, isDir), .label = path, .isDirectory = isDir, .trailingSpace = !isDir});
+	}
+	m_completions.setEntries(std::move(entries));
 }
 
 QCoro::Task<> ComposerModel::findDirs(QString cwd, QString dir, bool includeFiles, quint64 serial)
@@ -1955,9 +2211,15 @@ bool ComposerModel::acceptCompletionItem(int row, bool viaEnter)
 	const CompletionEntry entry = *found;
 	const compose::CompletionTarget target = m_target;
 	const bool isCloseSession = target.kind == compose::CompletionTarget::Kind::CommandArg && target.command == u"close-session"_s;
+	const bool isGoal = target.kind == compose::CompletionTarget::Kind::CommandArg && target.command == u"goal"_s;
+	const QStringList goalEarlier = isGoal ? goalPrefixTokensBefore(m_draft.text(), target.start) : QStringList{};
+	const QString goalSub = goalEarlier.isEmpty() ? QString() : goalEarlier.first().toLower();
+	const bool isGoalSubWithArgs = isGoal && goalEarlier.isEmpty() && entry.value != u"show"_s;
+	const bool isGoalMultiPath = isGoal && (goalSub == u"add"_s || goalSub == u"files"_s || goalSub == u"remove"_s || goalSub == u"rm"_s);
+	const bool isMultiArg = isCloseSession || isGoalMultiPath;
 
 	QString replacement = entry.value;
-	const bool addSpace = !entry.isDirectory && entry.trailingSpace && !(isCloseSession && viaEnter);
+	const bool addSpace = !entry.isDirectory && entry.trailingSpace && !(isMultiArg && viaEnter);
 	if(addSpace && !replacement.endsWith(u' '))
 	{
 		replacement += u' ';
@@ -1970,11 +2232,12 @@ bool ComposerModel::acceptCompletionItem(int row, bool viaEnter)
 		++restStart;
 	}
 
-	const bool shouldSubmit = viaEnter && !entry.isDirectory && target.kind == compose::CompletionTarget::Kind::CommandArg;
+	const bool shouldSubmit = viaEnter && !entry.isDirectory && target.kind == compose::CompletionTarget::Kind::CommandArg && !isGoalSubWithArgs;
 	const bool keepOpen = entry.isDirectory
 	                      || (target.kind == compose::CompletionTarget::Kind::ShellCommand && addSpace)
 	                      || (target.kind == compose::CompletionTarget::Kind::ShellArg && !addSpace)
-	                      || (isCloseSession && !viaEnter);
+	                      || (isMultiArg && !viaEnter)
+	                      || (isGoalSubWithArgs && entry.value != u"text"_s);
 	m_forceShellEmpty = false;
 	m_completionDismissed = !keepOpen;
 	applyTextWithSpanSync(current.left(target.start) + replacement + current.mid(restStart),

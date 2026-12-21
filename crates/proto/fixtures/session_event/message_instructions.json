@@ -1,0 +1,26 @@
+{
+  "type": "message",
+  "message": {
+    "id": "msg_instr_01",
+    "role": "user",
+    "time": 1760000002000,
+    "time_end": null,
+    "source": {
+      "kind": "instructions",
+      "paths": [
+        "/home/user/project/src/AGENTS.md"
+      ]
+    },
+    "parts": [
+      {
+        "type": "text",
+        "text": "Loaded directory instructions for files read in this turn:\n<instructions path=\"/home/user/project/src/AGENTS.md\">\nKeep parser functions pure.\n</instructions>",
+        "time": 1760000030000
+      }
+    ],
+    "model": null,
+    "agent": null,
+    "usage": null,
+    "error": null
+  }
+}

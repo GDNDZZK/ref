@@ -7,9 +7,9 @@ use ratatui::layout::Rect;
 use ratatui::style::Color;
 use ref_client::BackendTarget;
 use ref_proto::{
-    ImageData, Message, ModelRef, Part, ReleaseListPage, ReleaseSummary, Request, Role,
-    ServerConfigInfo, ServerFrame, SessionEvent, SessionInfo, SessionSnapshot, SessionStatus,
-    StashGroup, UpdatePhase, UpdateStatusInfo,
+    GoalUpdate, ImageData, Message, ModelRef, Part, ReleaseListPage, ReleaseSummary, Request, Role,
+    ServerConfigInfo, ServerFrame, SessionEvent, SessionGoal, SessionInfo, SessionSnapshot,
+    SessionStatus, StashGroup, UpdatePhase, UpdateStatusInfo,
 };
 use serde_json::Value;
 
@@ -47,6 +47,7 @@ pub struct InitPlan {
     pub agent: Option<String>,
     pub model: Option<ModelRef>,
     pub prompt: Option<String>,
+    pub goal: Option<GoalUpdate>,
 }
 
 /// Configuration for the next lazily-created session while `current == None`.
@@ -55,6 +56,7 @@ pub struct DraftConfig {
     pub agent: Option<String>,
     pub model: Option<ModelRef>,
     pub variant: Option<String>,
+    pub goal: Option<SessionGoal>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +221,8 @@ pub enum Pending {
     },
     /// `SetPinned` response carrying `{ session }`.
     SetPinned,
+    /// `SetGoal` response carrying `{ session }`.
+    SetGoal,
     /// `ResolveSessions` batch query for cross-session references outside `live` and `history_list`.
     ResolveSessions {
         queries: Vec<String>,
@@ -364,6 +368,13 @@ pub const COMMANDS: &[Cmd] = &[
         name: cmd::PIN,
         aliases: &[],
         desc: "Pin or unpin session (current, or by name / id)",
+        key: "",
+        requires_args: false,
+    },
+    Cmd {
+        name: cmd::GOAL,
+        aliases: &["goals"],
+        desc: "Show or edit session goal (/goal [text|add|files|remove|clear])",
         key: "",
         requires_args: false,
     },
@@ -793,6 +804,10 @@ const RELEASES_HINT: &str = "enter view · tab prerelease · esc close";
 const RELEASE_NOTES_BACK_HINT: &str = "↑↓ scroll · esc back to releases";
 const RELEASE_NOTES_CLOSE_HINT: &str = "↑↓ scroll · esc close";
 const UPDATE_AC_TITLE: &str = " update ";
+const GOAL_AC_TITLE: &str = " goal ";
+const GOAL_FILES_AC_TITLE: &str = " goal files ";
+const GOAL_REMOVE_AC_TITLE: &str = " goal remove ";
+const GOAL_CLEAR_AC_TITLE: &str = " goal clear ";
 
 pub(crate) fn load_prompt_history_from(
     dir: Result<std::path::PathBuf, String>,
@@ -827,10 +842,22 @@ impl App {
             (toasts, history)
         };
         let mode = if init.watch { Mode::Watch } else { Mode::Chat };
+        let draft_goal = if init.session.is_none() && !init.continue_last && !init.watch {
+            init.goal.as_ref().and_then(|u| {
+                let g = SessionGoal {
+                    text: u.text.clone().unwrap_or_default().trim().to_string(),
+                    files: u.files.clone().unwrap_or_default(),
+                };
+                (!g.is_empty()).then_some(g)
+            })
+        } else {
+            None
+        };
         let draft = DraftConfig {
             agent: init.agent.clone(),
             variant: init.model.as_ref().and_then(|m| m.variant.clone()),
             model: init.model.clone(),
+            goal: draft_goal,
         };
         App {
             client,
@@ -1013,6 +1040,10 @@ impl App {
 
     /// Asks the backend to attach `sid` and marks it as attaching until the answer arrives.
     fn send_attach(&mut self, sid: String, fg: bool) {
+        self.send_attach_with_goal(sid, fg, None);
+    }
+
+    fn send_attach_with_goal(&mut self, sid: String, fg: bool, goal: Option<GoalUpdate>) {
         let fg = fg && !self.readonly;
         self.attaching.insert(sid.clone());
         let limit = self.views.get(&sid).map_or_else(
@@ -1024,6 +1055,7 @@ impl App {
                 session_id: sid.clone(),
                 foreground: fg,
                 limit: Some(limit as u32),
+                goal,
             },
             Pending::Attach { sid, fg },
         );
@@ -1374,7 +1406,7 @@ impl App {
 
     fn run_init(&mut self, plan: InitPlan) {
         if let Some(sid) = plan.session.clone() {
-            self.attach_fg(&sid);
+            self.attach_fg_with_goal(&sid, plan.goal);
             if let Some(p) = plan.prompt {
                 self.send_prompt(&sid, p, Vec::new());
             }
@@ -1974,6 +2006,20 @@ impl App {
                     .toasts
                     .error(format!("Malformed set_pinned response: {e}")),
             },
+            Pending::SetGoal => match session_info_of(&result) {
+                Ok(info) => {
+                    let summary = format_goal_summary(info.goal.as_ref());
+                    self.sync_live_and_history_info(&info);
+                    if let Some(v) = self.views.get_mut(&info.id) {
+                        v.set_info(info);
+                    }
+                    self.refresh_session_dialog();
+                    self.toasts.info(summary);
+                }
+                Err(e) => self
+                    .toasts
+                    .error(format!("Malformed set_goal response: {e}")),
+            },
             Pending::Export => match parse_field::<String>(&result, "path") {
                 Ok(p) => self.toasts.info(format!("Exported to {p}")),
                 Err(e) => self.toasts.error(format!("Malformed export response: {e}")),
@@ -2185,8 +2231,10 @@ impl App {
         self.views.entry(sid.clone()).or_insert_with(|| {
             SessionView::new(info.clone(), true).with_message_window_size(window_size)
         });
-        self.attach_fg(&sid);
-        if let Some(p) = self.init.take().and_then(|i| i.prompt) {
+        let init = self.init.take();
+        let goal = init.as_ref().and_then(|i| i.goal.clone());
+        self.attach_fg_with_goal(&sid, goal);
+        if let Some(p) = init.and_then(|i| i.prompt) {
             self.send_prompt(&sid, p, Vec::new());
         }
     }
@@ -2561,8 +2609,16 @@ impl App {
                 TOAST_ERROR_MAX_CHARS,
             ));
         }
+        let info_update = match &ev {
+            SessionEvent::Info { info } => Some(info.clone()),
+            _ => None,
+        };
         let needs_history = event_has_cross_session_links(&ev);
         v.apply(ev);
+        if let Some(info) = info_update {
+            self.sync_live_and_history_info(&info);
+            self.refresh_session_dialog();
+        }
         if closed {
             if self.watch.zoom.as_deref() == Some(sid.as_str()) {
                 self.watch.zoom = None;
@@ -2726,6 +2782,10 @@ impl App {
 
     /// Attach `sid` as foreground and make it current (detaching the previous one).
     pub fn attach_fg(&mut self, sid: &str) {
+        self.attach_fg_with_goal(sid, None);
+    }
+
+    fn attach_fg_with_goal(&mut self, sid: &str, goal: Option<GoalUpdate>) {
         if self.readonly {
             return;
         }
@@ -2760,7 +2820,7 @@ impl App {
         v.set_message_window_size(window_size);
         v.foreground = true;
         v.chat.scroll_to_bottom(false);
-        self.send_attach(sid.to_string(), true);
+        self.send_attach_with_goal(sid.to_string(), true, goal);
         self.perm = None;
         self.question = None;
         self.exit_shell_mode();
@@ -2798,12 +2858,14 @@ impl App {
             return;
         }
         let model = self.effective_draft_model_for_create();
+        let goal = self.draft.goal.take().filter(|g| !g.is_empty());
         self.req(
             Request::CreateSession {
                 cwd: self.cwd.clone(),
                 agent: self.draft.agent.clone(),
                 model,
                 name: None,
+                goal,
             },
             Pending::Created { post },
         );
@@ -4849,6 +4911,7 @@ impl App {
                     self.pin_session_by_query(args, false);
                 }
             }
+            cmd::GOAL => self.run_goal_command(target_sid.as_deref(), args),
             cmd::PEERS | cmd::PEERNAME | cmd::PEERS_INBOX | cmd::PEERS_OUTBOX => {
                 if let Some(sid) = target_sid {
                     let (command, title) = match canonical {
@@ -4958,6 +5021,152 @@ impl App {
             }
             cmd::EXIT => self.quit = true,
             _ => {}
+        }
+    }
+
+    fn sync_live_and_history_info(&mut self, info: &SessionInfo) {
+        if let Some(s) = self.live.iter_mut().find(|s| s.id == info.id) {
+            *s = info.clone();
+        }
+        let sync_history = |s: &mut SessionInfo| {
+            s.title = info.title.clone();
+            s.name = info.name.clone();
+            s.cwd = info.cwd.clone();
+            s.goal = info.goal.clone();
+        };
+        if let Some(s) = self.history_list.iter_mut().find(|s| s.id == info.id) {
+            sync_history(s);
+        }
+        if let Some(cache) = &mut self.history_filtered
+            && let Some(s) = cache.sessions.iter_mut().find(|s| s.id == info.id)
+        {
+            sync_history(s);
+        }
+    }
+
+    fn current_goal_for(&self, sid: Option<&str>) -> Option<SessionGoal> {
+        match sid {
+            Some(id) => self.views.get(id).and_then(|v| v.info.goal.clone()),
+            None => self.draft.goal.clone(),
+        }
+    }
+
+    fn apply_goal_update(&mut self, sid: Option<&str>, goal: Option<SessionGoal>) {
+        let normalized = goal.and_then(|mut g| {
+            g.text = g.text.trim().to_string();
+            (!g.is_empty()).then_some(g)
+        });
+        if let Some(id) = sid {
+            self.req(
+                Request::SetGoal {
+                    session_id: id.to_string(),
+                    goal: normalized,
+                },
+                Pending::SetGoal,
+            );
+        } else {
+            let summary = format_goal_summary(normalized.as_ref());
+            self.draft.goal = normalized;
+            self.toasts.info(summary);
+        }
+    }
+
+    fn run_goal_command(&mut self, sid: Option<&str>, args: &str) {
+        const USAGE: &str =
+            "Usage: /goal [text <text>|add <path>...|files <path>...|remove <path>...|clear [text|files]]";
+        let trimmed = args.trim();
+        if trimmed.is_empty() {
+            let goal = self.current_goal_for(sid);
+            self.toasts.info(format_goal_display(goal.as_ref()));
+            return;
+        }
+        if self.readonly {
+            return;
+        }
+        let (sub, rest) = match trimmed.find(char::is_whitespace) {
+            Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
+            None => (trimmed, ""),
+        };
+        let mut next = self.current_goal_for(sid).unwrap_or_default();
+        match sub.to_ascii_lowercase().as_str() {
+            "text" => {
+                if rest.is_empty() {
+                    self.toasts
+                        .warn("Usage: /goal text <text> (or /goal clear text)");
+                    return;
+                }
+                next.text = rest.to_string();
+                self.apply_goal_update(sid, Some(next));
+            }
+            "add" => {
+                let paths = text::split_shell_words(rest);
+                if paths.is_empty() {
+                    self.toasts.warn("Usage: /goal add <path> [path2 ...]");
+                    return;
+                }
+                for p in paths {
+                    if !next.files.iter().any(|existing| existing == &p) {
+                        next.files.push(p);
+                    }
+                }
+                self.apply_goal_update(sid, Some(next));
+            }
+            "files" => {
+                let paths = text::split_shell_words(rest);
+                if paths.is_empty() {
+                    self.toasts
+                        .warn("Usage: /goal files <path> [...] (or /goal clear files)");
+                    return;
+                }
+                let mut files = Vec::new();
+                for p in paths {
+                    if !files.iter().any(|existing| existing == &p) {
+                        files.push(p);
+                    }
+                }
+                next.files = files;
+                self.apply_goal_update(sid, Some(next));
+            }
+            "remove" | "rm" => {
+                let queries = text::split_shell_words(rest);
+                if queries.is_empty() {
+                    self.toasts.warn("Usage: /goal remove <path> [...]");
+                    return;
+                }
+                let base = self.cwd_of(sid);
+                let mut to_remove = Vec::new();
+                for q in queries {
+                    match find_goal_file_index(&next.files, &base, &q) {
+                        Ok(idx) => {
+                            if !to_remove.contains(&idx) {
+                                to_remove.push(idx);
+                            }
+                        }
+                        Err(msg) => {
+                            self.toasts.error(msg);
+                            return;
+                        }
+                    }
+                }
+                to_remove.sort_unstable_by(|a, b| b.cmp(a));
+                for idx in to_remove {
+                    next.files.remove(idx);
+                }
+                self.apply_goal_update(sid, (!next.is_empty()).then_some(next));
+            }
+            "clear" => match rest.to_ascii_lowercase().as_str() {
+                "" => self.apply_goal_update(sid, None),
+                "text" => {
+                    next.text.clear();
+                    self.apply_goal_update(sid, (!next.is_empty()).then_some(next));
+                }
+                "files" => {
+                    next.files.clear();
+                    self.apply_goal_update(sid, (!next.is_empty()).then_some(next));
+                }
+                _ => self.toasts.warn("Usage: /goal clear [text|files]"),
+            },
+            _ => self.toasts.warn(USAGE),
         }
     }
 
@@ -7578,6 +7787,78 @@ impl App {
                     true
                 }
             }
+            cmd::GOAL => {
+                if let Some(ws2) = arg_raw.find(char::is_whitespace) {
+                    let sub = arg_raw[..ws2].to_ascii_lowercase();
+                    let after_sub = arg_start + ws2;
+                    let ws2_len: usize = before[after_sub..]
+                        .chars()
+                        .take_while(|c| c.is_whitespace())
+                        .map(char::len_utf8)
+                        .sum();
+                    let sub_arg_start = after_sub + ws2_len;
+                    match sub.as_str() {
+                        "add" | "files" => {
+                            let (tok_start, tok_raw) = last_arg_token(before, sub_arg_start);
+                            let items =
+                                self.path_completion_items(&tok_raw, true, true, true, None);
+                            let prev = self.ac.take();
+                            self.ac = Autocomplete::new(
+                                AcKind::SlashArg,
+                                GOAL_FILES_AC_TITLE,
+                                items,
+                                tok_start,
+                                true,
+                                prev.as_ref(),
+                            );
+                        }
+                        "remove" | "rm" => {
+                            let (tok_start, tok_raw) = last_arg_token(before, sub_arg_start);
+                            let prior = text::split_shell_words(&before[sub_arg_start..tok_start]);
+                            let items = self.goal_remove_arg_completions(&tok_raw, &prior);
+                            let prev = self.ac.take();
+                            self.ac = Autocomplete::new(
+                                AcKind::SlashArg,
+                                GOAL_REMOVE_AC_TITLE,
+                                items,
+                                tok_start,
+                                true,
+                                prev.as_ref(),
+                            );
+                        }
+                        "clear" => {
+                            let sub_arg_raw = &before[sub_arg_start..];
+                            if sub_arg_raw.contains(char::is_whitespace) {
+                                self.ac = None;
+                            } else {
+                                let items = Self::goal_clear_arg_completions(sub_arg_raw);
+                                let prev = self.ac.take();
+                                self.ac = Autocomplete::new(
+                                    AcKind::SlashArg,
+                                    GOAL_CLEAR_AC_TITLE,
+                                    items,
+                                    sub_arg_start,
+                                    false,
+                                    prev.as_ref(),
+                                );
+                            }
+                        }
+                        _ => self.ac = None,
+                    }
+                } else {
+                    let items = Self::goal_subcommand_completions(arg_raw);
+                    let prev = self.ac.take();
+                    self.ac = Autocomplete::new(
+                        AcKind::SlashArg,
+                        GOAL_AC_TITLE,
+                        items,
+                        arg_start,
+                        false,
+                        prev.as_ref(),
+                    );
+                }
+                true
+            }
             _ => false,
         }
     }
@@ -8031,6 +8312,81 @@ impl App {
         scored.into_iter().map(|x| x.1).collect()
     }
 
+    fn goal_subcommand_completions(q: &str) -> Vec<(String, String, String)> {
+        const SUBCOMMANDS: &[(&str, &str, &str)] = &[
+            ("text ", "text", "Set inline goal text"),
+            ("add ", "add", "Append goal file(s)"),
+            ("files ", "files", "Replace bound goal file(s)"),
+            ("remove ", "remove", "Remove bound goal file(s)"),
+            ("clear ", "clear", "Clear goal, text, or files"),
+        ];
+        let q = q.trim();
+        let mut scored = Vec::new();
+        for &(insert, label, desc) in SUBCOMMANDS {
+            if let Some(score) = text::fuzzy_score(label, q) {
+                scored.push((
+                    score,
+                    (insert.to_string(), label.to_string(), desc.to_string()),
+                ));
+            }
+        }
+        scored.sort_by_key(|x| std::cmp::Reverse(x.0));
+        scored.into_iter().map(|x| x.1).collect()
+    }
+
+    fn goal_clear_arg_completions(q: &str) -> Vec<(String, String, String)> {
+        const OPTIONS: &[(&str, &str)] = &[
+            ("text", "Clear inline goal text only"),
+            ("files", "Clear bound goal files only"),
+        ];
+        let q = q.trim();
+        let mut scored = Vec::new();
+        for &(label, desc) in OPTIONS {
+            if let Some(score) = text::fuzzy_score(label, q) {
+                scored.push((
+                    score,
+                    (label.to_string(), label.to_string(), desc.to_string()),
+                ));
+            }
+        }
+        scored.sort_by_key(|x| std::cmp::Reverse(x.0));
+        scored.into_iter().map(|x| x.1).collect()
+    }
+
+    fn goal_remove_arg_completions(
+        &self,
+        q: &str,
+        prior: &[String],
+    ) -> Vec<(String, String, String)> {
+        let sid = self.active_target_session();
+        let Some(goal) = self.current_goal_for(sid.as_deref()) else {
+            return Vec::new();
+        };
+        let q = q.trim().trim_start_matches(['"', '\'']);
+        let mut scored = Vec::new();
+        for path in goal.files {
+            if prior.iter().any(|p| p == &path) {
+                continue;
+            }
+            if let Some(score) = text::fuzzy_score(&path, q) {
+                let insert = if path.contains(char::is_whitespace) {
+                    format!("\"{path}\" ")
+                } else {
+                    format!("{path} ")
+                };
+                let label = std::path::Path::new(&path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&path)
+                    .to_string();
+                let desc = text::tilde(&path);
+                scored.push((score, (insert, label, desc)));
+            }
+        }
+        scored.sort_by_key(|x| std::cmp::Reverse(x.0));
+        scored.into_iter().map(|x| x.1).collect()
+    }
+
     fn update_release_tag_completions(&self, q: &str) -> Vec<(String, String, String)> {
         let q = q.trim();
         let now_ms = ref_proto::now_ms();
@@ -8394,7 +8750,10 @@ impl App {
                 // `apply` on Enter should open level-2 tag completions rather than firing
                 // `ApplyUpdate` immediately.
                 let defer_submit =
-                    ac.title == UPDATE_AC_TITLE && value.trim().eq_ignore_ascii_case("apply");
+                    (ac.title == UPDATE_AC_TITLE && value.trim().eq_ignore_ascii_case("apply"))
+                        || ac.title == GOAL_AC_TITLE
+                        || (ac.title == GOAL_FILES_AC_TITLE
+                            && (value.ends_with('/') || value.ends_with('\\')));
                 if run && at_end && !defer_submit {
                     self.submit_active_slash();
                     return true;
@@ -9134,6 +9493,109 @@ fn is_tilde_or_rooted_path(p: &str) -> bool {
         || p.starts_with("~/")
         || p.starts_with("~\\")
         || has_drive_root_prefix(p)
+}
+
+pub(crate) fn expand_home_path(raw: &str) -> std::path::PathBuf {
+    if raw == "~"
+        && let Some(home) = dirs::home_dir()
+    {
+        return home;
+    }
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    std::path::PathBuf::from(raw)
+}
+
+fn format_goal_summary(goal: Option<&SessionGoal>) -> String {
+    let Some(g) = goal.filter(|g| !g.is_empty()) else {
+        return "Goal cleared".to_string();
+    };
+    let has_text = !g.text.trim().is_empty();
+    let file_count = g.files.len();
+    match (has_text, file_count) {
+        (true, 0) => format!(
+            "Goal updated: {}",
+            text::truncate(&text::one_line(&g.text), 60)
+        ),
+        (false, n) => {
+            let word = if n == 1 { "file" } else { "files" };
+            format!("Goal updated: {n} {word}")
+        }
+        (true, n) => {
+            let word = if n == 1 { "file" } else { "files" };
+            format!(
+                "Goal updated: {} ({n} {word})",
+                text::truncate(&text::one_line(&g.text), 48)
+            )
+        }
+    }
+}
+
+fn format_goal_display(goal: Option<&SessionGoal>) -> String {
+    let Some(g) = goal.filter(|g| !g.is_empty()) else {
+        return "No goal set (use /goal text <text> or /goal add <path>)".to_string();
+    };
+    let mut parts = Vec::new();
+    if !g.text.trim().is_empty() {
+        parts.push(format!("text: {}", text::one_line(&g.text)));
+    }
+    if !g.files.is_empty() {
+        let names: Vec<String> = g.files.iter().map(|p| text::tilde(p)).collect();
+        parts.push(format!("files ({}): {}", g.files.len(), names.join(", ")));
+    }
+    format!("Goal — {}", parts.join(" · "))
+}
+
+fn find_goal_file_index(files: &[String], cwd: &str, raw: &str) -> Result<usize, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Goal file path must not be empty.".into());
+    }
+    if let Some(i) = files.iter().position(|f| f == trimmed) {
+        return Ok(i);
+    }
+    let expanded = expand_home_path(trimmed);
+    let joined = if expanded.is_absolute() {
+        expanded
+    } else {
+        std::path::Path::new(cwd).join(expanded)
+    };
+    let canonical = dunce::canonicalize(&joined)
+        .unwrap_or(joined)
+        .to_string_lossy()
+        .into_owned();
+    if let Some(i) = files.iter().position(|f| *f == canonical) {
+        return Ok(i);
+    }
+    let has_sep = trimmed.contains('/') || trimmed.contains('\\');
+    if !has_sep {
+        let matches: Vec<usize> = files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| {
+                std::path::Path::new(f.as_str())
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    == Some(trimmed)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        match matches.as_slice() {
+            [only] => return Ok(*only),
+            [] => {}
+            many => {
+                let list: Vec<&str> = many.iter().map(|&i| files[i].as_str()).collect();
+                return Err(format!(
+                    "Goal file name \"{trimmed}\" is ambiguous. Candidates: {}",
+                    list.join(", ")
+                ));
+            }
+        }
+    }
+    Err(format!("Goal file is not in the current goal: {trimmed}"))
 }
 
 const MAX_JUMP_PROBES: u8 = 8;

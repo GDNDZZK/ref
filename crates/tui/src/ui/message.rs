@@ -4,7 +4,10 @@ use std::collections::{BTreeSet, HashMap};
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ref_proto::{AgentInfo, Message, MessageSource, ModelInfo, Part, Role, SessionInfo, ToolState};
+use ref_proto::{
+    AgentInfo, GoalInjection, Message, MessageSource, ModelInfo, Part, Role, SessionInfo,
+    ToolState,
+};
 use serde_json::Value;
 
 use ref_proto::TodoStatus;
@@ -24,6 +27,8 @@ pub struct Ctx<'a> {
     pub models: &'a [ModelInfo],
     /// ID of the session being rendered (used for Spawn back-links).
     pub session_id: &'a str,
+    /// Working directory of the session being rendered (shortens instruction paths).
+    pub session_cwd: &'a str,
     /// Known live sessions (gates clickable session links and name resolution).
     pub live: &'a [SessionInfo],
     /// Known history sessions (gates clickable session links and name resolution).
@@ -354,13 +359,17 @@ fn render_user(m: &Message, cx: &Ctx<'_>, w: usize) -> Vec<Row> {
         MessageSource::Reminder => theme::WARNING,
         MessageSource::Compaction => theme::ACCENT,
         MessageSource::Shell => theme::WARNING,
+        MessageSource::Instructions { .. } => theme::SECONDARY,
     };
     if cx.compact {
-        return render_user_compact(m, w, bar_color);
+        return render_user_compact(m, cx, w, bar_color);
     }
     let raw = m.raw_text();
     if m.source == MessageSource::Compaction {
         return compaction_rows(m, cx, &raw, w);
+    }
+    if let MessageSource::Instructions { paths } = &m.source {
+        return instructions_rows(m, cx, paths, &raw, w);
     }
 
     let bg = theme::PANEL;
@@ -370,6 +379,10 @@ fn render_user(m: &Message, cx: &Ctx<'_>, w: usize) -> Vec<Row> {
         w,
     };
     let inner = w.saturating_sub(USER_BOX_CHROME).max(1);
+    let mut rows = Vec::new();
+    if let Some(goal) = &m.goal_context {
+        rows.push(goal_hint_row(goal, w, 0));
+    }
     if let Some((from_id, from_name, is_spawn, target)) = match &m.source {
         MessageSource::Peer {
             from_id,
@@ -393,17 +406,19 @@ fn render_user(m: &Message, cx: &Ctx<'_>, w: usize) -> Vec<Row> {
     } {
         let clickable = session_exists(cx, from_id);
         let expanded = cx.expanded(0, false);
-        let mut rows = vec![session_source_header_row(
+        let display_name =
+            session_label_by_id(cx, from_id).unwrap_or_else(|| from_name.to_string());
+        rows.push(session_source_header_row(
             &m.id,
             from_id,
-            from_name,
+            &display_name,
             is_spawn,
             clickable,
             target,
             expanded,
             w.saturating_sub(BUBBLE_INSET).max(1),
             &bubble,
-        )];
+        ));
         if !expanded {
             return rows;
         }
@@ -412,7 +427,7 @@ fn render_user(m: &Message, cx: &Ctx<'_>, w: usize) -> Vec<Row> {
         rows.push(user_meta_row(m, inner, &bubble, cx.readonly));
         return rows;
     }
-    let mut rows = vec![bubble.wrap(Row::new(user_header(&m.source, bg))).decor()];
+    rows.push(bubble.wrap(Row::new(user_header(&m.source, bg))).decor());
     rows.extend(user_body_rows(m, &raw, inner, &bubble));
     rows.extend(image_badge_row(m, inner, &bubble));
     rows.push(user_meta_row(m, inner, &bubble, cx.readonly));
@@ -434,6 +449,9 @@ fn compaction_rows(m: &Message, cx: &Ctx<'_>, raw: &str, w: usize) -> Vec<Row> {
             .decor(),
         );
     }
+    if let Some(goal) = &m.goal_context {
+        rows.push(goal_hint_row(goal, w, PAD));
+    }
     if expanded {
         for r in render_rich_text(raw, w.saturating_sub(PAD + 4), theme::muted()) {
             rows.push(r.indent(vec![
@@ -444,6 +462,237 @@ fn compaction_rows(m: &Message, cx: &Ctx<'_>, raw: &str, w: usize) -> Vec<Row> {
         }
     }
     rows
+}
+
+const INSTRUCTIONS_OPEN_PREFIX: &str = "<instructions ";
+const INSTRUCTIONS_CLOSE_TAG: &str = "</instructions>";
+
+struct InstructionBlock {
+    path: String,
+    omitted: Option<String>,
+    body: String,
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&gt;", ">")
+        .replace("&lt;", "<")
+        .replace("&amp;", "&")
+}
+
+fn parse_xml_attr(attrs: &str, key: &str) -> Option<String> {
+    let mut rest = attrs;
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        let eq = rest.find('=')?;
+        let k = rest[..eq].trim_end();
+        let after_eq = rest[eq + 1..].trim_start();
+        let inner = after_eq.strip_prefix('"')?;
+        let end = inner.find('"')?;
+        if k == key {
+            return Some(xml_unescape(&inner[..end]));
+        }
+        rest = &inner[end + 1..];
+    }
+    None
+}
+
+fn parse_instruction_open_tag(line: &str) -> Option<(String, Option<String>)> {
+    let trimmed = line.trim();
+    let attrs = trimmed
+        .strip_prefix(INSTRUCTIONS_OPEN_PREFIX)?
+        .strip_suffix('>')?;
+    let path = parse_xml_attr(attrs, "path")?;
+    let omitted = parse_xml_attr(attrs, "omitted");
+    Some((path, omitted))
+}
+
+fn parse_instruction_blocks(raw: &str) -> Vec<InstructionBlock> {
+    let mut blocks = Vec::new();
+    let mut current: Option<(String, Option<String>, Vec<&str>)> = None;
+    for line in raw.lines() {
+        if let Some((path, omitted, mut body)) = current.take() {
+            if line.trim() == INSTRUCTIONS_CLOSE_TAG {
+                blocks.push(InstructionBlock {
+                    path,
+                    omitted,
+                    body: body.join("\n"),
+                });
+            } else {
+                body.push(line);
+                current = Some((path, omitted, body));
+            }
+            continue;
+        }
+        if let Some((path, omitted)) = parse_instruction_open_tag(line) {
+            current = Some((path, omitted, Vec::new()));
+        }
+    }
+    if let Some((path, omitted, body)) = current {
+        blocks.push(InstructionBlock {
+            path,
+            omitted,
+            body: body.join("\n"),
+        });
+    }
+    blocks
+}
+
+fn shorten_instruction_path(path: &str, cwd: &str) -> String {
+    let cwd_trim = cwd.trim_end_matches(['/', '\\']);
+    if !cwd_trim.is_empty()
+        && let Some(rest) = path.strip_prefix(cwd_trim)
+        && let Some(rel) = rest.strip_prefix(['/', '\\'])
+        && !rel.is_empty()
+    {
+        return rel.to_string();
+    }
+    text::tilde(path)
+}
+
+fn instructions_paths_summary(paths: &[String], cwd: &str) -> String {
+    let short: Vec<String> = paths
+        .iter()
+        .map(|p| shorten_instruction_path(p, cwd))
+        .collect();
+    match short.as_slice() {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first, second] => format!("{first}, {second}"),
+        [first, rest @ ..] => format!("{first} (+{} more)", rest.len()),
+    }
+}
+
+/// Collapsible header: `▸ Loaded instructions · path1, path2        ⧉ copy`.
+fn instructions_header(m: &Message, summary: &str, expanded: bool, w: usize) -> Row {
+    let total = w.saturating_sub(1).max(MIN_RENDER_WIDTH);
+    let arrow = if expanded { "▾ " } else { "▸ " };
+    let mut left = vec![
+        Span::styled(arrow, theme::fg(theme::DIM)),
+        Span::styled("Loaded instructions", theme::bold(theme::SECONDARY)),
+    ];
+    if !summary.is_empty() {
+        left.push(Span::styled(" · ", theme::muted()));
+        left.push(Span::styled(summary.to_string(), theme::text()));
+    }
+    let (line, rx) = compose(left, vec![copy_button()], total);
+    let x0 = rx as u16;
+    Row::new(line)
+        .decor()
+        .zone(x0, x0 + copy_width(), Hit::Copy { msg: m.id.clone() })
+        .hit(Hit::Toggle {
+            msg: m.id.clone(),
+            part: 0,
+        })
+}
+
+/// Loaded directory instructions (`AGENTS.md` / `CLAUDE.md`): collapsed strip with expandable
+/// per-file Markdown blocks.
+fn instructions_rows(
+    m: &Message,
+    cx: &Ctx<'_>,
+    paths: &[String],
+    raw: &str,
+    w: usize,
+) -> Vec<Row> {
+    let expanded = cx.expanded(0, false);
+    let summary = if expanded {
+        paths
+            .iter()
+            .map(|p| shorten_instruction_path(p, cx.session_cwd))
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        instructions_paths_summary(paths, cx.session_cwd)
+    };
+    let mut rows = vec![instructions_header(m, &summary, expanded, w)];
+    if !expanded {
+        return rows;
+    }
+    let lead = vec![
+        Span::raw(" ".repeat(PAD)),
+        Span::styled("│ ", theme::fg(theme::SECONDARY)),
+        Span::raw(" "),
+    ];
+    let inner = w.saturating_sub(PAD + 4).max(1);
+    let blocks = parse_instruction_blocks(raw);
+    if blocks.is_empty() {
+        for r in render_rich_text(raw, inner, theme::text()) {
+            rows.push(r.indent(lead.clone()));
+        }
+        return rows;
+    }
+    for (i, block) in blocks.iter().enumerate() {
+        if i > 0 {
+            rows.push(Row::new(Line::default()).indent(lead.clone()).decor());
+        }
+        let short_path = shorten_instruction_path(&block.path, cx.session_cwd);
+        let mut hdr = vec![Span::styled(
+            format!(" {short_path} "),
+            Style::new().fg(theme::INFO).bg(theme::PANEL_HOVER),
+        )];
+        if let Some(reason) = &block.omitted {
+            hdr.push(Span::raw(" "));
+            hdr.push(Span::styled(format!("omitted: {reason}"), theme::fg(theme::WARNING)));
+        }
+        rows.push(
+            Row::new(Line::from(truncate_spans(hdr, inner)))
+                .indent(lead.clone())
+                .decor(),
+        );
+        let body_style = if block.omitted.is_some() {
+            theme::muted()
+        } else {
+            theme::text()
+        };
+        for r in render_rich_text(&block.body, inner, body_style) {
+            rows.push(r.indent(lead.clone()));
+        }
+    }
+    rows
+}
+
+fn instructions_compact_rows(cx: &Ctx<'_>, paths: &[String], w: usize) -> Vec<Row> {
+    let summary = instructions_paths_summary(paths, cx.session_cwd);
+    let mut spans = vec![Span::styled("Loaded instructions", theme::bold(theme::SECONDARY))];
+    if !summary.is_empty() {
+        spans.push(Span::styled(" · ", theme::muted()));
+        spans.push(Span::styled(summary, theme::text()));
+    }
+    vec![Row::new(Line::from(truncate_spans(spans, w))).decor()]
+}
+
+fn goal_injection_hint(goal: &GoalInjection) -> String {
+    let file_count = goal
+        .text
+        .lines()
+        .filter(|l| l.starts_with("<file path=\""))
+        .count();
+    let image_count = goal.images.len();
+    let total_files = file_count.max(image_count);
+    let non_image_files = total_files.saturating_sub(image_count);
+    if total_files == 0 {
+        return "◎ goal injected".to_string();
+    }
+    let img_word = if image_count == 1 { "image" } else { "images" };
+    let file_word = if total_files == 1 { "file" } else { "files" };
+    if image_count > 0 && non_image_files > 0 {
+        format!("◎ goal injected ({total_files} {file_word}, {image_count} {img_word})")
+    } else if image_count > 0 {
+        format!("◎ goal injected ({image_count} {img_word})")
+    } else {
+        format!("◎ goal injected ({total_files} {file_word})")
+    }
+}
+
+fn goal_hint_row(goal: &GoalInjection, w: usize, pad: usize) -> Row {
+    let hint = text::truncate(&goal_injection_hint(goal), w.saturating_sub(pad).max(1));
+    let mut spans = Vec::new();
+    if pad > 0 {
+        spans.push(Span::raw(" ".repeat(pad)));
+    }
+    spans.push(Span::styled(hint, theme::muted()));
+    Row::new(Line::from(spans)).decor()
 }
 
 /// The coloured bar and background that frame the rows of a user message.
@@ -533,7 +782,8 @@ fn user_header(source: &MessageSource, bg: Color) -> Line<'static> {
         MessageSource::Human
         | MessageSource::Compaction
         | MessageSource::Peer { .. }
-        | MessageSource::Spawn { .. } => return Line::default(),
+        | MessageSource::Spawn { .. }
+        | MessageSource::Instructions { .. } => return Line::default(),
         MessageSource::Reminder => Span::styled("⟳ reminder", theme::bold(theme::WARNING).bg(bg)),
         MessageSource::Shell => Span::styled("$ shell", theme::bold(theme::WARNING).bg(bg)),
     };
@@ -664,7 +914,7 @@ pub fn bar_rows(
         .collect()
 }
 
-fn render_user_compact(m: &Message, w: usize, color: Color) -> Vec<Row> {
+fn render_user_compact(m: &Message, cx: &Ctx<'_>, w: usize, color: Color) -> Vec<Row> {
     if m.source == MessageSource::Compaction {
         // Compact divider: `── ◇ compacted 14:02:11 ─────`.
         let border_style = theme::fg(theme::BORDER);
@@ -680,15 +930,31 @@ fn render_user_compact(m: &Message, w: usize, color: Color) -> Vec<Row> {
         let fill = w.saturating_sub(text::spans_width(&left));
         let mut spans = left;
         spans.push(Span::styled("─".repeat(fill), border_style));
-        return vec![Row::new(Line::from(spans)).decor()];
+        let mut rows = vec![Row::new(Line::from(spans)).decor()];
+        if let Some(goal) = &m.goal_context {
+            rows.push(goal_hint_row(goal, w, 0));
+        }
+        return rows;
+    }
+    if let MessageSource::Instructions { paths } = &m.source {
+        return instructions_compact_rows(cx, paths, w);
     }
     let label = match &m.source {
         MessageSource::Human => "you".to_string(),
-        MessageSource::Peer { from_name, .. } => format!("from {from_name}"),
-        MessageSource::Spawn { from_name, .. } => format!("by {from_name}"),
+        MessageSource::Peer {
+            from_id, from_name, ..
+        } => {
+            let label = session_label_by_id(cx, from_id).unwrap_or_else(|| from_name.clone());
+            format!("from {label}")
+        }
+        MessageSource::Spawn { from_id, from_name } => {
+            let label = session_label_by_id(cx, from_id).unwrap_or_else(|| from_name.clone());
+            format!("by {label}")
+        }
         MessageSource::Reminder => "reminder".into(),
         MessageSource::Compaction => unreachable!("returned above"),
         MessageSource::Shell => "shell".into(),
+        MessageSource::Instructions { .. } => unreachable!("returned above"),
     };
     let raw = text::sanitize(&strip_session_envelope(&m.source, &m.raw_text()));
     let mut rows = Vec::new();
@@ -698,6 +964,18 @@ fn render_user_compact(m: &Message, w: usize, color: Color) -> Vec<Row> {
         Span::styled(format!(" {}", text::fmt_clock(m.time)), theme::muted()),
     ];
     rows.push(Row::new(Line::from(truncate_spans(head, w))).decor());
+    if let Some(goal) = &m.goal_context {
+        rows.push(
+            Row::new(Line::from(truncate_spans(
+                vec![
+                    Span::styled("┃ ", theme::fg(color)),
+                    Span::styled(goal_injection_hint(goal), theme::muted()),
+                ],
+                w,
+            )))
+            .decor(),
+        );
+    }
     let lines: Vec<&str> = raw.trim().lines().collect();
     for l in lines.iter().take(COMPACT_USER_LINES) {
         rows.extend(bar_rows(l, theme::text(), color, w.saturating_sub(2), 0));
@@ -1057,7 +1335,8 @@ fn render_reasoning(m: &Message, idx: usize, part: &Part, cx: &Ctx<'_>, w: usize
 }
 
 /// One-line summary detail for a tool's input.
-fn tool_detail(name: &str, input: &Value) -> String {
+fn tool_detail(t: &ToolCall<'_>, cx: &Ctx<'_>) -> String {
+    let (name, input) = (t.name, t.input);
     let string_arg = |k: &str| input.get(k).and_then(Value::as_str).map(str::to_string);
 
     let d = match name {
@@ -1079,13 +1358,11 @@ fn tool_detail(name: &str, input: &Value) -> String {
                 None => u,
             })
         }
-        "send_message" => string_arg("to").map(|t| format!("→ {t}")),
-        "create_session" => {
-            string_arg("name").map(|n| format!("{n} ({})", string_arg("agent").unwrap_or_default()))
-        }
-        "read_session" | "resume_session" | "close_session" | "context_window" => {
-            string_arg("session")
-        }
+        "send_message" => cross_session_summary_label(t, cx).map(|label| format!("→ {label}")),
+        "create_session" => cross_session_summary_label(t, cx)
+            .map(|n| format!("{n} ({})", string_arg("agent").unwrap_or_default())),
+        "read_session" | "resume_session" | "close_session" => cross_session_summary_label(t, cx),
+        "context_window" => string_arg("session"),
         "todo" => {
             let t = parse_todos(input);
             (!t.is_empty()).then(|| {
@@ -1323,7 +1600,7 @@ fn tool_header(
             },
         ));
     }
-    let detail = tool_detail(t.name, t.input);
+    let detail = tool_detail(t, cx);
     if !detail.is_empty() && !cx.compact {
         left.push(Span::styled(format!("  {detail}"), theme::fg(theme::DIM)));
     }
@@ -1816,6 +2093,32 @@ impl<'a> ToolBlock<'a> {
             );
         }
         let mut rows = vec![header_row];
+        if matches!(t.name, "create_session" | "resume_session") {
+            let push_tag =
+                |rows: &mut Vec<Row>, label: &'static str, raw_val: &str, val_style: Style| {
+                    let label_w = cells_width(&[Span::raw(label)]);
+                    let avail = self.iw.saturating_sub(label_w);
+                    let val = text::truncate(&text::one_line(raw_val), avail);
+                    rows.push(self.body(
+                        vec![
+                            Span::styled(label, theme::muted()),
+                            Span::styled(val, val_style),
+                        ],
+                        false,
+                    ));
+                };
+            if let Some(goal_text) = input_trimmed_str(t.input, "goal_text") {
+                push_tag(&mut rows, "goal: ", &goal_text, theme::text());
+            }
+            if let Some(files) = input_str_list(t.input, "goal_files") {
+                push_tag(
+                    &mut rows,
+                    "files: ",
+                    &files.join(", "),
+                    theme::fg(theme::INFO),
+                );
+            }
+        }
         if let Some(body) = resolved.body {
             let rich_w = self.iw.saturating_sub(2).max(1);
             let mut rich_rows = render_rich_text(&body, rich_w, theme::text());
@@ -2119,15 +2422,49 @@ fn lookup_unique_session_id(cx: &Ctx<'_>, q: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn session_name_by_id(cx: &Ctx<'_>, sid: &str) -> Option<String> {
-    let history: &[SessionInfo] = if cx.readonly { &[] } else { cx.history };
-    cx.live
-        .iter()
+pub(crate) fn session_label_in(
+    live: &[SessionInfo],
+    history: &[SessionInfo],
+    readonly: bool,
+    sid: &str,
+) -> Option<String> {
+    let history: &[SessionInfo] = if readonly { &[] } else { history };
+    live.iter()
         .filter(|s| s.live)
         .chain(history.iter())
         .find(|s| s.id == sid)
-        .map(|s| s.name.clone())
-        .filter(|n| !n.trim().is_empty())
+        .map(crate::util::session_label)
+}
+
+fn session_label_by_id(cx: &Ctx<'_>, sid: &str) -> Option<String> {
+    session_label_in(cx.live, cx.history, cx.readonly, sid)
+}
+
+fn session_label_by_query(cx: &Ctx<'_>, q: &str) -> Option<String> {
+    let sid = lookup_unique_session_id(cx, q)?;
+    session_label_by_id(cx, &sid)
+}
+
+fn cross_session_summary_label(t: &ToolCall<'_>, cx: &Ctx<'_>) -> Option<String> {
+    let extracted = extract_cross_session_tool(t.name, t.input, t.output, t.meta);
+    let sid = extracted.meta_sid.or(extracted.out_sid);
+    sid.as_deref()
+        .and_then(|id| session_label_by_id(cx, id))
+        .or_else(|| {
+            (t.name != "create_session")
+                .then_some(extracted.input_who.as_deref())
+                .flatten()
+                .and_then(|q| session_label_by_query(cx, q))
+        })
+        .or_else(|| {
+            (t.name != "create_session")
+                .then_some(extracted.out_name.as_deref())
+                .flatten()
+                .and_then(|q| session_label_by_query(cx, q))
+        })
+        .or(extracted.input_who)
+        .or(extracted.out_name)
+        .or(sid)
 }
 
 pub(crate) fn is_cross_session_tool(name: &str) -> bool {
@@ -2165,6 +2502,19 @@ fn input_non_empty_raw(input: &Value, key: &str) -> Option<String> {
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string)
+}
+
+fn input_str_list(input: &Value, key: &str) -> Option<Vec<String>> {
+    let items: Vec<String> = input
+        .get(key)?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    (!items.is_empty()).then_some(items)
 }
 
 fn meta_trimmed_str(meta: Option<&Value>, key: &str) -> Option<String> {
@@ -2420,25 +2770,26 @@ fn resolve_cross_session_target(t: &ToolCall<'_>, cx: &Ctx<'_>) -> CrossSessionT
         .is_some_and(|sid| session_exists(cx, sid));
 
     let (who, detail) = if t.name == "message_status" {
-        let resolved_who = out_name
+        let resolved_who = session_id
+            .as_deref()
+            .and_then(|sid| session_label_by_id(cx, sid))
             .or_else(|| {
-                session_id
+                out_name
                     .as_deref()
-                    .and_then(|sid| session_name_by_id(cx, sid))
+                    .and_then(|q| session_label_by_query(cx, q))
             })
+            .or(out_name)
             .or_else(|| session_id.clone());
         match resolved_who {
             Some(w) => (w, detail),
             None => (detail.unwrap_or_default(), None),
         }
     } else {
-        let w = input_who
+        let w = session_id
+            .as_deref()
+            .and_then(|sid| session_label_by_id(cx, sid))
+            .or(input_who)
             .or(out_name)
-            .or_else(|| {
-                session_id
-                    .as_deref()
-                    .and_then(|sid| session_name_by_id(cx, sid))
-            })
             .or_else(|| session_id.clone())
             .unwrap_or_default();
         (w, detail)

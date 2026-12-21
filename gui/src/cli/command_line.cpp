@@ -82,6 +82,8 @@ struct Options
 	QCommandLineOption watch{{u"w"_s, u"watch"_s}, u"Split view of all live background sessions."_s};
 	QCommandLineOption agent{u"agent"_s, u"Agent for a new session."_s, u"NAME"_s};
 	QCommandLineOption model{u"model"_s, u"Model for a new session."_s, u"provider/model[#variant]"_s};
+	QCommandLineOption goal{u"goal"_s, u"Session goal text (applies on startup create or attach)."_s, u"TEXT"_s};
+	QCommandLineOption goalFile{u"goal-file"_s, u"Attach a goal file (repeatable; relative paths resolve against DIR)."_s, u"PATH"_s};
 	QCommandLineOption server{u"server"_s, u"Backend to use (ws://host:port); none is started."_s, u"URL"_s};
 	QCommandLineOption token{u"token"_s, u"Token for --server."_s, u"TOKEN"_s};
 	QCommandLineOption mock{u"mock"_s, u"Talk to a private `ref-server --mock` with canned scripts (development)."_s};
@@ -100,7 +102,7 @@ void buildParser(QCommandLineParser& parser, const Options& options)
 {
 	parser.setApplicationDescription(u"ref-gui: graphical front end for the ref coding agent"_s);
 	parser.addPositionalArgument(u"DIR"_s, u"Directory to work in (default: the current one)."_s, u"[DIR]"_s);
-	parser.addOptions({options.help, options.version, options.continueLast, options.session, options.watch, options.agent, options.model, options.server, options.token, options.mock, options.smoke});
+	parser.addOptions({options.help, options.version, options.continueLast, options.session, options.watch, options.agent, options.model, options.goal, options.goalFile, options.server, options.token, options.mock, options.smoke});
 }
 
 Parsed<SessionStart> parseStart(const QCommandLineParser& parser, const Options& options)
@@ -157,6 +159,30 @@ Parsed<client::Backend::Source> parseSource(const QCommandLineParser& parser, co
 	return client::Backend::Mode::Shared{};
 }
 
+QStringList parseGoalFiles(const QCommandLineParser& parser, const QCommandLineOption& option, const QString& baseDir)
+{
+	QStringList files;
+	const QStringList rawValues = parser.values(option);
+	files.reserve(rawValues.size());
+	const QDir dir(baseDir);
+	for(const QString& raw : rawValues)
+	{
+		if(raw.isEmpty())
+		{
+			continue;
+		}
+		if(raw.startsWith(u'~') || QFileInfo(raw).isAbsolute())
+		{
+			files.append(raw);
+		}
+		else
+		{
+			files.append(QDir::cleanPath(dir.absoluteFilePath(raw)));
+		}
+	}
+	return files;
+}
+
 } // namespace
 
 ParseResult parseCommandLine(const QStringList& arguments, const QString& currentDirectory, const QString& version)
@@ -201,6 +227,11 @@ ParseResult parseCommandLine(const QStringList& arguments, const QString& curren
 	options.source = *source;
 
 	options.smoke = parser.isSet(known.smoke);
+	if(parser.isSet(known.goal))
+	{
+		options.goalText = parser.value(known.goal);
+	}
+	options.goalFiles = parseGoalFiles(parser, known.goalFile, options.directory);
 	return options;
 }
 

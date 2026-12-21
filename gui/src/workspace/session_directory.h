@@ -75,6 +75,7 @@ public:
 	QCoro::Task<Result<void>> rename(QString sessionId, QString name);
 	QCoro::Task<Result<void>> setTitle(QString sessionId, QString title);
 	QCoro::Task<Result<proto::SessionInfo>> setPinned(QString sessionId, bool pinned);
+	QCoro::Task<Result<void>> setGoal(QString sessionId, std::optional<proto::SessionGoal> goal);
 	QCoro::Task<Result<void>> setCwd(QString sessionId, QString path);
 	QCoro::Task<Result<void>> setModel(QString sessionId, proto::ModelRef model);
 	QCoro::Task<Result<void>> setAgent(QString sessionId, QString agent);
@@ -89,7 +90,10 @@ public:
 	// Deletes a persisted session.
 	QCoro::Task<Result<void>> remove(QString sessionId);
 	// Starts a session in `cwd` and takes its info in.
-	QCoro::Task<Result<proto::SessionInfo>> create(QString cwd, std::optional<QString> agent, std::optional<proto::ModelRef> model);
+	QCoro::Task<Result<proto::SessionInfo>> create(QString cwd,
+	                                               std::optional<QString> agent,
+	                                               std::optional<proto::ModelRef> model,
+	                                               std::optional<proto::SessionGoal> goal = std::nullopt);
 	// The most recent persisted session in `cwd`, if there is one.
 	QCoro::Task<Result<std::optional<proto::SessionInfo>>> newestIn(QString cwd);
 	// The directories in `path`, for choosing where a session runs.

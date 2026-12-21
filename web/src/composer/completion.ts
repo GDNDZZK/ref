@@ -2,6 +2,7 @@
 // or `!` shell commands and paths.
 
 import { shallowRef } from 'vue'
+import { goalPathBasename, lastGoalArgToken, quoteGoalPath, splitGoalPaths } from '../commands/goal.ts'
 import type { IconKey } from '../icons/generated/icons.ts'
 import type { ShellCompletionItem } from '../net/api.ts'
 import { RefError } from '../net/connection.ts'
@@ -83,6 +84,7 @@ export interface CompletionDeps {
   sessions?: () => readonly SessionChoice[]
   liveSessions?: () => readonly SessionChoice[]
   shellHistory?: () => readonly string[]
+  goalFiles?: () => readonly string[]
 }
 
 export interface ShellContext {
@@ -559,6 +561,9 @@ export class CompletionController {
   private wantedQuery: string | undefined
   private mention: { start: number; query: string } | undefined
 
+  private goalFileTimer: ReturnType<typeof setTimeout> | undefined
+  private goalFileTarget: { start: number; end: number; query: string } | undefined
+  private goalFileFetchSeq = 0
   private readonly dirCache = new Map<string, { dirs: string[]; files: string[] }>()
   private pathTimer: ReturnType<typeof setTimeout> | undefined
   private activePathSpec: PathRequestSpec | undefined
@@ -666,6 +671,7 @@ export class CompletionController {
     this.activePathSpec = undefined
     this.activeBinaryQuery = undefined
     this.activeShellArgQuery = undefined
+    this.goalFileTarget = undefined
   }
 
   private cancelTimers(): void {
@@ -677,6 +683,8 @@ export class CompletionController {
     this.activePathSpec = undefined
     this.activeBinaryQuery = undefined
     this.activeShellArgQuery = undefined
+    clearTimeout(this.goalFileTimer)
+    this.goalFileTarget = undefined
   }
 
   private trySlashArgument(text: string, cursor: number, edited: boolean): boolean {
@@ -730,6 +738,9 @@ export class CompletionController {
         return true
       case 'close-session':
         this.showCloseSessionArg(argText, cursor)
+        return true
+      case 'goal':
+        this.showGoalArg(argText, argStart, cursor)
         return true
       default:
         return false
@@ -840,6 +851,147 @@ export class CompletionController {
       freeformEnter,
       commitOnEnter: !freeformEnter,
     })
+  }
+
+  private showGoalArg(argText: string, argStart: number, cursor: number): void {
+    const subMatch = /^(\S+)(\s+)([\s\S]*)$/.exec(argText)
+    if (!subMatch) {
+      const entries = [
+        { name: 'show', description: 'Show current goal' },
+        { name: 'text', description: 'Set goal text' },
+        { name: 'add', description: 'Add goal file(s)' },
+        { name: 'files', description: 'Replace goal file(s)' },
+        { name: 'remove', description: 'Remove bound file(s)' },
+        { name: 'clear', description: 'Clear goal, text, or files' },
+      ].map((sub) => ({
+        keys: sub.name === 'remove' ? ['remove', 'rm'] : [sub.name],
+        item: {
+          value: sub.name === 'show' ? sub.name : `${sub.name} `,
+          label: sub.name,
+          description: sub.description,
+          icon: 'todo-16' as const,
+        },
+      }))
+      this.applyEnumCompletion(rankEnumItems(entries, argText.trim()), argStart, cursor, {
+        freeformEnter: false,
+        commitOnEnter: false,
+      })
+      return
+    }
+
+    const sub = subMatch[1]!.toLowerCase()
+    const restOffset = subMatch[1]!.length + subMatch[2]!.length
+    const rest = subMatch[3]!
+
+    if (sub === 'add' || sub === 'files') {
+      const token = lastGoalArgToken(rest)
+      const start = argStart + restOffset + token.startOffset
+      this.requestGoalFiles(token.query, start, cursor)
+      return
+    }
+    if (sub === 'remove' || sub === 'rm') {
+      this.showGoalRemoveArg(rest, argStart + restOffset, cursor)
+      return
+    }
+    if (sub === 'clear') {
+      if (/^\S+\s/.test(rest)) return this.close()
+      const entries = [
+        { name: 'text', description: 'Clear goal text' },
+        { name: 'files', description: 'Clear goal files' },
+      ].map((opt) => ({
+        keys: [opt.name],
+        item: {
+          value: opt.name,
+          label: opt.name,
+          description: opt.description,
+          icon: 'trash-16' as const,
+        },
+      }))
+      this.applyEnumCompletion(rankEnumItems(entries, rest.trim()), argStart + restOffset, cursor, {
+        freeformEnter: true,
+        commitOnEnter: true,
+      })
+      return
+    }
+    this.close()
+  }
+
+  private showGoalRemoveArg(rest: string, restStart: number, cursor: number): void {
+    const bound = this.deps.goalFiles?.() ?? []
+    if (bound.length === 0) return this.close()
+    const token = lastGoalArgToken(rest)
+    const priorText = rest.slice(0, token.startOffset)
+    const alreadyChosen = new Set<string>()
+    try {
+      for (const path of splitGoalPaths(priorText)) {
+        alreadyChosen.add(path.replace(/\\/g, '/').toLowerCase())
+      }
+    } catch {
+      // Ignore incomplete quote in earlier token while completing the current one.
+    }
+    const entries = bound
+      .filter((file) => {
+        const norm = file.replace(/\\/g, '/').toLowerCase()
+        const base = goalPathBasename(file).toLowerCase()
+        return !alreadyChosen.has(norm) && !alreadyChosen.has(base)
+      })
+      .map((file) => ({
+        keys: [file, goalPathBasename(file)],
+        item: {
+          value: `${quoteGoalPath(file)} `,
+          label: file,
+          description: 'bound',
+          icon: 'file-16' as const,
+        },
+      }))
+    this.applyEnumCompletion(rankEnumItems(entries, token.query), restStart + token.startOffset, cursor, {
+      freeformEnter: token.startOffset > 0 && token.query === '',
+      commitOnEnter: false,
+    })
+  }
+
+  private requestGoalFiles(query: string, start: number, end: number): void {
+    this.goalFileTarget = { start, end, query }
+    if (this.current.value?.kind !== 'file') this.current.value = undefined
+    const seq = ++this.goalFileFetchSeq
+    this.goalFileTimer = setTimeout(() => {
+      this.deps
+        .listFiles(query)
+        .then((files) => {
+          if (seq !== this.goalFileFetchSeq) return
+          this.showGoalFiles(query, files)
+        })
+        .catch((error) => {
+          if (seq !== this.goalFileFetchSeq) return
+          this.deps.reportError(error)
+        })
+    }, FILE_QUERY_DELAY_MS)
+  }
+
+  private showGoalFiles(query: string, files: string[]): void {
+    const target = this.goalFileTarget
+    if (!target || target.query !== query) return
+    const items: CompletionItem[] = files.slice(0, MAX_FILES).map((file) => {
+      const isDir = file.endsWith('/')
+      const quoted = quoteGoalPath(file)
+      return {
+        value: isDir ? quoted : `${quoted} `,
+        label: file,
+        description: '',
+        icon: isDir ? 'folder-16' : 'file-16',
+      }
+    })
+    if (items.length === 0) return this.close()
+    this.current.value = {
+      kind: 'file',
+      items,
+      selected: 0,
+      explicitlySelected: false,
+      freeformEnter: true,
+      commitOnEnter: false,
+      start: target.start,
+      end: target.end,
+    }
   }
 
   private applyEnumCompletion(

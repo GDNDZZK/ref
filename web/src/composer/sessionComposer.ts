@@ -45,6 +45,7 @@ export interface ComposerHost {
   variants?(): readonly string[]
   sessions?(): readonly SessionChoice[]
   liveSessions?(): readonly SessionChoice[]
+  goalFiles?(): readonly string[]
   runSlash(line: string): Promise<void> // a built-in command, e.g. "/rename Work"
   abort(): Promise<void> // stops the running turn
   toast(level: ToastLevel, messageKey: string, params?: Record<string, string>): void
@@ -136,6 +137,7 @@ export class SessionComposer {
       variants: () => host.variants?.() ?? [],
       sessions: () => host.sessions?.() ?? [],
       liveSessions: () => host.liveSessions?.() ?? [],
+      goalFiles: () => host.goalFiles?.() ?? [],
       shellHistory: () => host.history.history.entries,
       reportError: (error) => host.reportError(error),
     })

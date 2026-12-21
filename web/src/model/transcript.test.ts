@@ -155,6 +155,28 @@ describe('Transcript: loading', () => {
     expect(users[3]?.peerMessageId).toBe('m')
   })
 
+  it('builds a dedicated instructions block without user or meta rows', () => {
+    const { transcript } = setup()
+    transcript.load(
+      snapshot([
+        userMessage('u1', 'read src/a.rs'),
+        userMessage('i1', '<instructions path="/repo/src/AGENTS.md">\nRule\n</instructions>', {
+          kind: 'instructions',
+          paths: ['/repo/src/AGENTS.md'],
+        }),
+      ]),
+    )
+    transcript.flush(0)
+    expect(transcript.blocks.map((block) => block.kind)).toEqual(['user', 'meta', 'instructions'])
+    expect(transcript.blocks[2]).toMatchObject({
+      kind: 'instructions',
+      key: 'i1:instructions',
+      messageId: 'i1',
+      paths: ['/repo/src/AGENTS.md'],
+      text: '<instructions path="/repo/src/AGENTS.md">\nRule\n</instructions>',
+    })
+  })
+
   it('reset replaces the history', () => {
     const { transcript } = setup()
     transcript.load(snapshot([userMessage('u1', 'old')]))

@@ -372,6 +372,15 @@ QCoro::Task<SessionDirectory::Result<void>> SessionDirectory::setTitle(QString s
 	co_return co_await adopt(m_backend.client().setTitle(std::move(sessionId), std::move(title)));
 }
 
+QCoro::Task<SessionDirectory::Result<void>> SessionDirectory::setGoal(QString sessionId, std::optional<proto::SessionGoal> goal)
+{
+	if(m_connection.isReadOnly())
+	{
+		co_return readOnlyError();
+	}
+	co_return co_await adopt(m_backend.client().setGoal(std::move(sessionId), std::move(goal)));
+}
+
 QCoro::Task<SessionDirectory::Result<proto::SessionInfo>> SessionDirectory::setPinned(QString sessionId, bool pinned)
 {
 	if(m_connection.isReadOnly())
@@ -485,14 +494,17 @@ QCoro::Task<SessionDirectory::Result<void>> SessionDirectory::remove(QString ses
 	co_return deleted;
 }
 
-QCoro::Task<SessionDirectory::Result<proto::SessionInfo>> SessionDirectory::create(QString cwd, std::optional<QString> agent, std::optional<proto::ModelRef> model)
+QCoro::Task<SessionDirectory::Result<proto::SessionInfo>> SessionDirectory::create(QString cwd,
+                                                                                   std::optional<QString> agent,
+                                                                                   std::optional<proto::ModelRef> model,
+                                                                                   std::optional<proto::SessionGoal> goal)
 {
 	if(m_connection.isReadOnly())
 	{
 		co_return readOnlyError();
 	}
 	const QPointer<SessionDirectory> self(this); // the directory can be gone when the answer arrives
-	const Result<proto::SessionInfo> created = co_await m_backend.client().createSession(std::move(cwd), std::move(agent), std::move(model));
+	const Result<proto::SessionInfo> created = co_await m_backend.client().createSession(std::move(cwd), std::move(agent), std::move(model), std::move(goal));
 	if(created && self)
 	{
 		update(*created);

@@ -56,6 +56,7 @@ async fn new_session(hub: &Arc<Hub>, cwd: &str, name: &str) -> Arc<Session> {
         unique_suffix: false,
         parent: None,
         must_report: false,
+        goal: None,
     };
     ops::create_session(hub, opts).await.unwrap()
 }
@@ -233,6 +234,7 @@ async fn permission_request_and_snapshot_carry_preview_matching_done_tool() {
             session_id: rig.session.id.clone(),
             foreground: true,
             limit: None,
+            goal: None,
         },
     )
     .await
@@ -268,6 +270,7 @@ async fn permission_request_and_snapshot_carry_preview_matching_done_tool() {
             session_id: rig.session.id.clone(),
             foreground: false,
             limit: None,
+            goal: None,
         },
     )
     .await
@@ -743,6 +746,7 @@ async fn every_frame_parses_as_a_server_frame() {
         session_id: rig.session.id.clone(),
         foreground: true,
         limit: None,
+        goal: None,
     };
     api::handle(&rig.hub, &conn, req).await.unwrap();
     rig.prompt("markdown");

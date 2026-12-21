@@ -6,7 +6,7 @@ use std::time::Duration;
 use futures_util::{SinkExt as _, StreamExt as _};
 use ref_proto::{
     ClientFrame, ERR_PROTOCOL_MISMATCH, Message, NotifyKind, PROTOCOL_VERSION, Request,
-    ServerFrame, SessionInfo, SessionSnapshot, StashGroup,
+    ServerFrame, SessionGoal, SessionInfo, SessionSnapshot, StashGroup,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -180,6 +180,7 @@ impl RefClient {
                 session_id: session_id.to_string(),
                 foreground,
                 limit,
+                goal: None,
             })
             .await?;
         parse_field(&res, "snapshot")
@@ -240,6 +241,20 @@ impl RefClient {
             .request(Request::SetPinned {
                 session_id: session_id.to_string(),
                 pinned,
+            })
+            .await?;
+        parse_field(&res, "session")
+    }
+
+    pub async fn set_goal(
+        &self,
+        session_id: &str,
+        goal: Option<SessionGoal>,
+    ) -> Result<SessionInfo, ClientError> {
+        let res = self
+            .request(Request::SetGoal {
+                session_id: session_id.to_string(),
+                goal,
             })
             .await?;
         parse_field(&res, "session")
@@ -851,6 +866,7 @@ mod tests {
             last_error: None,
             pinned_at: None,
             closed_at: None,
+            goal: None,
         }
     }
 

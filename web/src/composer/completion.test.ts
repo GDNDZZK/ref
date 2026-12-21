@@ -689,4 +689,68 @@ describe('CompletionController', () => {
     })
     expect(controller.completion).toMatchObject({ start: 18, end: 20 })
   })
+
+  it('completes /goal and /goals subcommands, quoted file paths, bound files, and clear options', async () => {
+    const listFiles = vi.fn(async (query: string) => {
+      if (query === 'docs/my ') return ['docs/my spec.md']
+      return ['docs/my spec.md', 'src/']
+    })
+    const controller = new CompletionController({
+      commands: () => [
+        ...COMMANDS,
+        { name: 'goal', aliases: ['goals'], title: 'Goal', requiresArgs: false, custom: false },
+      ],
+      listFiles,
+      goalFiles: () => ['dir/a.md', 'dir/my doc.md'],
+      reportError: () => {},
+    })
+
+    // Command name and alias completion.
+    controller.update('/goa', 4, false, true)
+    expect(controller.completion?.kind).toBe('slash')
+    expect(controller.completion?.items[0]?.value).toBe('/goal')
+
+    // First argument subcommands.
+    controller.update('/goal ', 6, false, true)
+    expect(controller.completion?.items.map((item) => item.value)).toEqual([
+      'show',
+      'text ',
+      'add ',
+      'files ',
+      'remove ',
+      'clear ',
+    ])
+
+    // Alias `rm` ranks `remove`.
+    controller.update('/goals rm', 9, false, true)
+    expect(controller.completion?.items[0]?.value).toBe('remove ')
+
+    // `add` completes files after previous arguments and quotes paths with spaces.
+    controller.update('/goal add src/a.ts my', 21, false, true)
+    await settle()
+    expect(listFiles).toHaveBeenCalledWith('my')
+    expect(controller.completion).toMatchObject({ kind: 'file', start: 19, end: 21, freeformEnter: true })
+    expect(controller.completion?.items.map((item) => item.value)).toEqual(['"docs/my spec.md" ', 'src/'])
+
+    // `files` supports replacing a quoted path token in progress.
+    controller.update('/goal files "docs/my ', 21, false, true)
+    await settle()
+    expect(listFiles).toHaveBeenLastCalledWith('docs/my ')
+    expect(controller.completion).toMatchObject({ kind: 'file', start: 12, end: 21 })
+    expect(controller.completion?.items.map((item) => item.value)).toEqual(['"docs/my spec.md" '])
+
+    // `remove` / `rm` completes bound files and skips already-selected entries.
+    controller.update('/goal remove a.md ', 18, false, true)
+    expect(controller.completion?.items.map((item) => item.value)).toEqual(['"dir/my doc.md" '])
+    expect(controller.completion?.freeformEnter).toBe(true)
+
+    // `clear` offers `text` and `files`, then closes after an option is already given.
+    controller.update('/goal clear ', 12, false, true)
+    expect(controller.completion?.items.map((item) => item.value)).toEqual(['text', 'files'])
+    expect(controller.completion?.freeformEnter).toBe(true)
+    expect(controller.completion?.commitOnEnter).toBe(true)
+
+    controller.update('/goal clear text ', 17, false, true)
+    expect(controller.completion).toBeUndefined()
+  })
 })

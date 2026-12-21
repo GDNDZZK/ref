@@ -20,7 +20,7 @@ import { creatorKeywords, isWorkingSession, matchesQuery, sessionLabel } from '.
 import { neighbor } from '../shell/tileLayout.ts'
 import type { Rect } from '../shell/tileLayout.ts'
 import type { Startup } from '../net/startup.ts'
-import type { HistoryChange, ModelRef, SessionInfo, StashGroup } from '../proto/generated'
+import type { HistoryChange, ModelRef, SessionGoal, SessionInfo, StashGroup } from '../proto/generated'
 import { useConnectionStore } from './connection.ts'
 import { useNoticesStore } from './notices.ts'
 import { useSettingsStore } from './settings.ts'
@@ -33,6 +33,7 @@ export interface NewSessionOptions {
   agent?: string
   model?: ModelRef
   name?: string
+  goal?: SessionGoal
 }
 
 export interface HistoryFilterOptions {
@@ -447,6 +448,22 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return undefined
   }
 
+  function sessionLabelById(id: string | undefined): string | undefined {
+    const query = id?.trim()
+    if (!query) return undefined
+    const liveMatch = live.value.find((session) => session.id === query)
+    if (liveMatch) return sessionLabel(liveMatch)
+    if (connection.readonly) return undefined
+    const historyMatch = history.value.find((session) => session.id === query)
+    if (historyMatch) return sessionLabel(historyMatch)
+    return undefined
+  }
+
+  function resolveSessionLabel(query: string | undefined): string | undefined {
+    const id = resolveSessionId(query)
+    return id ? sessionLabelById(id) : undefined
+  }
+
   function hasSession(id: string | undefined): boolean {
     const query = id?.trim()
     if (!query) return false
@@ -661,6 +678,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
     updateSidebarHistoryEntry(updated)
     notices.push('info', translate('command.rename.done', { title: sessionLabel(updated) }))
+  }
+
+  async function setGoal(id: string, goal: SessionGoal | null): Promise<SessionInfo | undefined> {
+    if (connection.readonly) return undefined
+    const updated = await connection.getApi().setGoal(id, goal)
+    showInfo(updated)
+    return updated
   }
 
   function replaceHistoryEntry(list: readonly SessionInfo[], updated: SessionInfo): SessionInfo[] {
@@ -1560,6 +1584,18 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       const info = infoOf(id)
       notices.push('error', errorToast(info ? sessionLabel(info) : id, event.text))
     }
+    if (event.type === 'info') {
+      if (event.info.live) {
+        showInfo(event.info)
+      } else {
+        session?.applyEvent(event)
+      }
+      if (history.value.some((entry) => entry.id === event.info.id)) {
+        history.value = replaceHistoryEntry(history.value, event.info)
+      }
+      updateSidebarHistoryEntry(event.info)
+      return
+    }
     session?.applyEvent(event)
     if (event.type === 'closed') void discard(id).catch(notices.pushError)
   }
@@ -1876,6 +1912,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     onGone,
     openSession,
     resolveSessionId,
+    sessionLabelById,
+    resolveSessionLabel,
     hasSession,
     resolvedSessions: readonlyResolvedSessions,
     ensureSessionResolved,
@@ -1890,6 +1928,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     setAgent,
     setVariant,
     clearVariant,
+    setGoal,
     cycleAgent,
     compact,
     exportSession,

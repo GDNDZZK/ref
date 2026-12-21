@@ -39,6 +39,8 @@ struct LaunchOptions
 	// Open the session, say so on stdout and exit. For tests that run the whole program.
 	bool smoke = false;
 	QStringList warnings{}; // for stderr, e.g. an option that has no effect yet
+	std::optional<QString> goalText{};
+	QStringList goalFiles{};
 };
 
 // The program should print `text` (stdout when `code` is EXIT_SUCCESS, else stderr) and exit.

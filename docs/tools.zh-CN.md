@@ -20,7 +20,7 @@
 
 | 工具 | 作用 |
 |---|---|
-| `read` | 读取文本文件、列出目录或返回图片。默认每页 500 行（`limit` 最大 3000，约 60 KB）。可通过 `offset` / `limit` 或 `file.rs:50-80`、`file.rs:50+10` 等路径后缀选择范围。超过 1000 字符的行会被截断。拒绝读取二进制文件。 |
+| `read` | 读取文本文件、列出目录或返回图片。默认每页 500 行（`limit` 最大 3000，约 60 KB）。可通过 `offset` / `limit` 或 `file.rs:50-80`、`file.rs:50+10` 等路径后缀选择范围。超过 1000 字符的行会被截断。拒绝读取二进制文件。读取子目录文件时，会自动加载路径上当前上下文周期内尚未载入的 `AGENTS.md` / `CLAUDE.md`（按周期去重并受字节预算限制；压缩或撤销后重置）。 |
 | `grep` | 在文件或目录树中进行正则搜索（Rust 语法），支持上下文行数和 `glob` 过滤。遵守 `.gitignore`，包含隐藏文件，跳过 `.git`、二进制文件和超过 4 MB 的文件。默认最多返回 200 条匹配（上限 2000）。 |
 | `find` | 按 glob 查找文件和目录，按最新修改时间排序。遵守 `.gitignore`。默认最多返回 500 条结果。 |
 | `edit` | 按行号修改已有文件（见下文）。 |
@@ -85,6 +85,7 @@
 
 - `context_window`：查看当前会话或其他会话已用的 token 数、上限，以及建议压缩点和自动压缩点。
 - `compact_context`：用模型自己撰写的摘要替换历史（待办清单非空时，会附带当前待办清单并标注其可能已滞后）。
+- `goal`：查看或更新会话目标（`action`：`get`、`set`、`add_files`、`remove_files` 或 `clear`），可选传入 `text` 与 `files`（相对会话 `cwd` 或绝对路径的 UTF-8 文本或 PNG/JPEG/GIF/WebP 图片文件）。附加文件与图片会在每个上下文周期起始处（会话开始及压缩后）从磁盘实时读取并注入。
 
 参见[上下文压缩](configuration.zh-CN.md#上下文压缩)。
 
@@ -115,7 +116,7 @@
 - `send_message`：向另一个会话发送消息。忙碌的会话会在当前步骤结束后读取。
 - `message_status`：查看已发送的消息是仍在排队、已送达还是已读。
 - `read_session`：分页读取另一个会话（运行中或已关闭的历史会话）的消息，最新的在前。
-- `create_session`、`resume_session`、`close_session`：仅供设置了 [`can_spawn`](configuration.zh-CN.md#智能体字段) 的智能体使用。创建的会话在后台运行。使用 `must_report` 时，如果创建的会话未发送消息便停止，它会收到提醒去汇报。`resume_session` 会恢复已关闭的历史会话（并可选发送一条提示）。`close_session` 拒绝关闭前台会话。
+- `create_session`、`resume_session`、`close_session`：仅供设置了 [`can_spawn`](configuration.zh-CN.md#智能体字段) 的智能体使用。创建的会话在后台运行。使用 `must_report` 时，如果创建的会话未发送消息便停止，它会收到提醒去汇报。`create_session` 与 `resume_session` 还支持可选的 `goal_text` 与 `goal_files` 参数（相对路径按调用方会话的 `cwd` 解析；`resume_session` 更新的目标在下一次压缩后生效）。`resume_session` 会恢复已关闭的历史会话（并可选发送一条提示）。`close_session` 拒绝关闭前台会话。
 
 ## MCP 工具
 

@@ -159,6 +159,7 @@ Item {
 		z: 1
 		anchors { left: parent.left; right: parent.right; top: parent.top }
 		model: composer.model.queue
+		knownSessions: Workspace.knownSessions
 		onWithdrawRequested: row => composer.model.withdraw(row)
 	}
 	Rectangle {

@@ -163,7 +163,7 @@ describe('UserBlock', () => {
         text: rawText,
       }),
     )
-    workspace.onFrame({ kind: 'sessions', sessions: [info({ id: 'ses_main', name: 'main' })] })
+    workspace.onFrame({ kind: 'sessions', sessions: [info({ id: 'ses_main', name: 'main', title: '' })] })
     await wrapper.vm.$nextTick()
     const openSpy = vi.spyOn(workspace, 'openSession').mockResolvedValue(undefined)
 
@@ -367,7 +367,7 @@ describe('UserBlock', () => {
       }),
       'en',
     )
-    workspace.onFrame({ kind: 'sessions', sessions: [info({ id: 'ses_peer', name: 'worker-1' })] })
+    workspace.onFrame({ kind: 'sessions', sessions: [info({ id: 'ses_peer', name: 'worker-1', title: '' })] })
     await nextTick()
     const openSpy = vi.spyOn(workspace, 'openSession').mockResolvedValue(undefined)
 
@@ -402,7 +402,10 @@ describe('UserBlock', () => {
       }),
       'zh-CN',
     )
-    zhPeer.workspace.onFrame({ kind: 'sessions', sessions: [info({ id: 'ses_peer', name: 'worker-1' })] })
+    zhPeer.workspace.onFrame({
+      kind: 'sessions',
+      sessions: [info({ id: 'ses_peer', name: 'worker-1', title: '' })],
+    })
     await nextTick()
     expect(zhPeer.wrapper.get('button.sender-link').text()).toBe('worker-1')
     expect(zhPeer.wrapper.get('button.sender-link').attributes('title')).toBe('跳转到源会话')
@@ -419,11 +422,182 @@ describe('UserBlock', () => {
       }),
       'zh-CN',
     )
-    zhSpawn.workspace.onFrame({ kind: 'sessions', sessions: [info({ id: 'ses_main', name: 'main' })] })
+    zhSpawn.workspace.onFrame({
+      kind: 'sessions',
+      sessions: [info({ id: 'ses_main', name: 'main', title: '' })],
+    })
     await nextTick()
     expect(zhSpawn.wrapper.get('button.sender-link').text()).toBe('main')
     expect(zhSpawn.wrapper.get('.sender-label').text()).toBe('由“main”创建')
     expect(zhSpawn.wrapper.findAll('.sender-affix').map((el) => el.text())).toEqual(['由“', '”创建'])
     zhSpawn.wrapper.unmount()
+  })
+
+  it('syncs peer and spawn labels with sessionLabel and updates on info events', async () => {
+    const { wrapper, workspace } = mountUserBlock(
+      makeBlock({
+        source: 'peer',
+        senderId: 'ses_peer',
+        senderName: 'worker-1',
+        text: 'hello',
+      }),
+      'zh-CN',
+    )
+    // Not in live/history yet -> falls back to snapshot senderName.
+    expect(wrapper.get('.sender-label').text()).toBe('来自“worker-1”的消息')
+
+    // Present in history with title -> shows history title.
+    workspace.history = [info({ id: 'ses_peer', name: 'worker-1', title: '历史标题', live: false })]
+    await nextTick()
+    expect(wrapper.get('button.sender-link').text()).toBe('历史标题')
+    expect(wrapper.get('.sender-label').text()).toBe('来自“历史标题”的消息')
+
+    // Present in live with title -> overrides history title.
+    const livePeer = info({ id: 'ses_peer', name: 'worker-1', title: '初始标题' })
+    workspace.onFrame({ kind: 'sessions', sessions: [livePeer] })
+    await nextTick()
+    expect(wrapper.get('button.sender-link').text()).toBe('初始标题')
+
+    // SessionEvent::Info title update -> refreshes reactively.
+    workspace.onFrame({
+      kind: 'event',
+      session_id: 'ses_peer',
+      event: { type: 'info', info: { ...livePeer, title: '新标题' } },
+    })
+    await nextTick()
+    expect(wrapper.get('button.sender-link').text()).toBe('新标题')
+    wrapper.unmount()
+
+    // Spawn without senderId resolves by senderName when unique.
+    const spawnNoId = mountUserBlock(
+      makeBlock({
+        source: 'spawn',
+        senderId: undefined,
+        senderName: 'main',
+        text: 'task',
+      }),
+      'zh-CN',
+    )
+    spawnNoId.workspace.onFrame({
+      kind: 'sessions',
+      sessions: [info({ id: 'ses_main', name: 'main', title: '主会话' })],
+    })
+    await nextTick()
+    expect(spawnNoId.wrapper.get('.sender-label').text()).toBe('由“主会话”创建')
+    spawnNoId.wrapper.unmount()
+
+    // Deleted senderId does not hijack another live session that reused the same name.
+    const deletedReused = mountUserBlock(
+      makeBlock({
+        source: 'peer',
+        senderId: 'ses_deleted',
+        senderName: 'worker-1',
+        text: 'old message',
+      }),
+      'zh-CN',
+    )
+    deletedReused.workspace.onFrame({
+      kind: 'sessions',
+      sessions: [info({ id: 'ses_other', name: 'worker-1', title: '另一个会话' })],
+    })
+    await nextTick()
+    expect(deletedReused.wrapper.get('.sender-label').text()).toBe('来自“worker-1”的消息')
+    expect(deletedReused.wrapper.find('button.sender-link').exists()).toBe(false)
+    deletedReused.wrapper.unmount()
+  })
+
+  it('renders goal injection hint collapsed by default without polluting user message text', async () => {
+    const imageUrl = vi.fn((id: string) => Promise.resolve(`data:image/png;base64,${id}`))
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const wrapper = mount(UserBlock, {
+      props: {
+        block: makeBlock({
+          key: 'm1:user',
+          text: 'Fix the failing test',
+          goalContext: {
+            text: [
+              '<session_goal>',
+              '<text>',
+              'Keep **parser** panic-free',
+              '</text>',
+              '<file path="/repo/docs/spec.md">',
+              '- Preserve exact API',
+              '</file>',
+              '<file path="/repo/big.md" omitted="too_large" bytes="81920">',
+              'File is too large to inline.',
+              '</file>',
+              '</session_goal>',
+            ].join('\n'),
+            images: [{ id: 'm1:g:0', name: null, mime: 'image/png', size: 128 }],
+          },
+        }),
+        fresh: false,
+      },
+      global: {
+        plugins: [pinia, createAppI18n(['en'])],
+        provide: { [chatSessionKey as symbol]: { imageUrl } },
+      },
+    })
+
+    // Original message text is untouched and hint sits below .bubble, collapsed by default.
+    expect(wrapper.get('.text').text()).toBe('Fix the failing test')
+    const bubbleEl = wrapper.get('.bubble').element
+    const hintEl = wrapper.get('.goal-hint').element
+    expect(bubbleEl.compareDocumentPosition(hintEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    const toggle = wrapper.get('button.goal-toggle')
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    expect(toggle.text()).toContain('Goal injected')
+    expect(toggle.text()).toContain('· 1 image')
+    expect(toggle.text()).not.toContain('image(s)')
+    expect(wrapper.find('.goal-text').exists()).toBe(false)
+    expect(wrapper.find('.goal-content .thumbs').exists()).toBe(false)
+    expect(imageUrl).not.toHaveBeenCalled()
+
+    // Expanding renders Markdown text, structured file headers/bodies, and fetches the goal image stub.
+    await toggle.trigger('click')
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+    expect(wrapper.find('.goal-text strong').text()).toBe('parser')
+    expect(wrapper.get('.goal-text').text()).toContain('Keep parser panic-free')
+    expect(wrapper.text()).not.toContain('<session_goal>')
+    expect(wrapper.text()).not.toContain('<file ')
+    const fileSections = wrapper.findAll('.goal-file')
+    expect(fileSections).toHaveLength(2)
+    expect(fileSections[0]?.get('.goal-file-path').text()).toBe('/repo/docs/spec.md')
+    expect(fileSections[0]?.find('.rich-content li').text()).toBe('Preserve exact API')
+    expect(fileSections[1]?.get('.goal-file-path').text()).toBe('/repo/big.md')
+    expect(fileSections[1]?.get('.goal-file-badge').text()).toBe('too large')
+    expect(fileSections[1]?.get('.goal-file-bytes').text()).toBe('80.0 KB')
+    expect(wrapper.find('.goal-content .thumbs').exists()).toBe(true)
+    expect(imageUrl).toHaveBeenCalledWith('m1:g:0')
+
+    // Switching block key resets expanded state back to collapsed.
+    await wrapper.setProps({
+      block: makeBlock({
+        key: 'm2:user',
+        messageId: 'm2',
+        text: 'Next prompt',
+        goalContext: { text: '<session_goal>next</session_goal>', images: [] },
+      }),
+    })
+    expect(wrapper.get('button.goal-toggle').attributes('aria-expanded')).toBe('false')
+    wrapper.unmount()
+
+    // Standalone mount without chatSession imageUrl shows image count fallback and zh-CN copy.
+    const standalone = mountUserBlock(
+      makeBlock({
+        text: 'Standalone',
+        goalContext: {
+          text: '<session_goal>hi</session_goal>',
+          images: [{ id: 'm3:g:0', name: null, mime: 'image/png', size: 64 }],
+        },
+      }),
+      'zh-CN',
+    )
+    expect(standalone.wrapper.get('button.goal-toggle').text()).toContain('已注入目标')
+    await standalone.wrapper.get('button.goal-toggle').trigger('click')
+    expect(standalone.wrapper.get('.goal-images-fallback').text()).toContain('1 张图片')
+    expect(standalone.wrapper.get('button.goal-toggle').text()).toContain('· 1 张图片')
+    standalone.wrapper.unmount()
   })
 })

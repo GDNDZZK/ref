@@ -4,8 +4,8 @@ use crate::hub::{Conn, Hub};
 use crate::session::{PermReply, REMINDER_PREFIX, Session, user_message};
 use crate::util::lock;
 use ref_proto::{
-    AgentInfo, CommandInfo, HistoryChange, Message, MessageSource, ModelInfo, Part, Request, Role,
-    ServerConfigInfo, SessionInfo, SessionSnapshot,
+    AgentInfo, CommandInfo, GoalUpdate, HistoryChange, Message, MessageSource, ModelInfo, Part,
+    Request, Role, ServerConfigInfo, SessionInfo, SessionSnapshot,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -108,7 +108,7 @@ fn allowed_for_observer(req: &Request) -> bool {
         Request::Ping
             | Request::ListSessions
             | Request::WatchAll { .. }
-            | Request::Attach { .. }
+            | Request::Attach { goal: None, .. }
             | Request::Detach { .. }
             | Request::Messages { .. }
             | Request::GetImage { .. }
@@ -213,6 +213,7 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             agent,
             model,
             name,
+            goal,
         } => {
             let s = crate::ops::create_session(
                 hub,
@@ -224,6 +225,7 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
                     unique_suffix: false,
                     parent: None,
                     must_report: false,
+                    goal,
                 },
             )
             .await?;
@@ -233,7 +235,8 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             session_id,
             foreground,
             limit,
-        } => attach(hub, conn, session_id, foreground, limit).await,
+            goal,
+        } => attach(hub, conn, session_id, foreground, limit, goal).await,
         Request::Messages {
             session_id,
             before,
@@ -396,6 +399,36 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             }
             crate::ops::persist(hub, &s);
             Ok(json!({ "session": s.info() }))
+        }
+        Request::SetGoal { session_id, goal } => {
+            let s = live(hub, &session_id)?;
+            let (cwd, current) = {
+                let st = s.lock();
+                (st.info.cwd.clone(), st.info.goal.clone())
+            };
+            let next = match goal {
+                Some(g) => crate::goal::apply_update(
+                    Path::new(&cwd),
+                    hub.opts.home.as_deref(),
+                    current.as_ref(),
+                    GoalUpdate {
+                        text: Some(g.text),
+                        files: Some(g.files),
+                    },
+                )?,
+                None => None,
+            };
+            let info = {
+                let mut st = s.lock();
+                st.info.goal = next;
+                if st.info.goal.is_some() {
+                    st.force_persist = true;
+                }
+                hub.emit_info(&st);
+                st.info.clone()
+            };
+            crate::ops::persist(hub, &s);
+            Ok(json!({ "session": info }))
         }
         Request::SetPinned { session_id, pinned } => {
             let pinned_at = pinned.then(ref_proto::now_ms);
@@ -967,6 +1000,7 @@ async fn attach(
     session_id: String,
     foreground: bool,
     limit: Option<u32>,
+    goal: Option<GoalUpdate>,
 ) -> Reply {
     let readonly = conn.lock().readonly;
     let s = if readonly {
@@ -974,9 +1008,34 @@ async fn attach(
     } else {
         crate::ops::get_or_load(hub, &session_id).await?
     };
+    let next_goal = match goal.filter(|u| !u.is_empty()) {
+        Some(update) => {
+            let (cwd, current) = {
+                let st = s.lock();
+                (st.info.cwd.clone(), st.info.goal.clone())
+            };
+            Some(crate::goal::apply_update(
+                Path::new(&cwd),
+                hub.opts.home.as_deref(),
+                current.as_ref(),
+                update,
+            )?)
+        }
+        None => None,
+    };
     let foreground = if readonly { false } else { foreground };
-    let snapshot = {
+    let (snapshot, goal_changed) = {
         let mut st = s.lock();
+        let mut goal_changed = false;
+        if let Some(next) = next_goal
+            && st.info.goal != next
+        {
+            st.info.goal = next;
+            if st.info.goal.is_some() {
+                st.force_persist = true;
+            }
+            goal_changed = true;
+        }
         {
             let mut c = conn.lock();
             if foreground {
@@ -997,7 +1056,7 @@ async fn attach(
         let more_before = start_seq > 0;
         let mut queued: Vec<Message> = st.queue.iter().cloned().collect();
         queued.iter_mut().for_each(Message::strip_image_data);
-        SessionSnapshot {
+        let snapshot = SessionSnapshot {
             info: st.info.clone(),
             messages,
             more_before,
@@ -1008,8 +1067,12 @@ async fn attach(
             pending_permissions: st.perms.iter().map(|p| p.request.clone()).collect(),
             pending_questions: st.questions.iter().map(|p| p.request.clone()).collect(),
             queued,
-        }
+        };
+        (snapshot, goal_changed)
     };
+    if goal_changed {
+        crate::ops::persist(hub, &s);
+    }
     Ok(json!({ "snapshot": snapshot }))
 }
 
@@ -1434,11 +1497,14 @@ async fn set_cwd(hub: &Arc<Hub>, s: &Arc<Session>, path: &str) -> Result<(), Api
         }
         // Shell outputs and compaction summaries also reference the old directory.
         let has_older_history = st.window_start_seq > 0;
-        let has_non_reminder = st
-            .messages
-            .iter()
-            .any(|m| m.role == Role::Assistant || m.source != MessageSource::Reminder);
-        has_older_history || has_non_reminder
+        let has_non_harness = st.messages.iter().any(|m| {
+            m.role == Role::Assistant
+                || !matches!(
+                    m.source,
+                    MessageSource::Reminder | MessageSource::Instructions { .. }
+                )
+        });
+        has_older_history || has_non_harness
     };
     if has_prior_context {
         let text = format!(
@@ -2090,6 +2156,7 @@ fn export_markdown(info: &SessionInfo, messages: &[Message]) -> String {
             (Role::User, MessageSource::Reminder) => "Reminder".into(),
             (Role::User, MessageSource::Compaction) => "Compaction summary".into(),
             (Role::User, MessageSource::Shell) => "User shell".into(),
+            (Role::User, MessageSource::Instructions { .. }) => "Directory instructions".into(),
         };
         out.push_str(&format!("## {who} ({})\n\n", crate::util::fmt_time(m.time)));
         for p in &m.parts {
@@ -2316,6 +2383,7 @@ mod tests {
             agent: None,
             usage: None,
             error: None,
+            goal_context: None,
         };
         let info = SessionInfo {
             id: "ses_corrupt_api".into(),
@@ -2337,6 +2405,7 @@ mod tests {
             last_error: None,
             pinned_at: None,
             closed_at: None,
+            goal: None,
         };
         hub.store.save(crate::store::Persisted {
             info,
@@ -2370,6 +2439,7 @@ mod tests {
                 session_id: "ses_corrupt_api".into(),
                 foreground: true,
                 limit: None,
+                goal: None,
             },
         )
         .await
@@ -2431,6 +2501,7 @@ mod tests {
             agent: None,
             usage: None,
             error: None,
+            goal_context: None,
         };
         let mk_info = |id: &str, name: &str| SessionInfo {
             id: id.into(),
@@ -2452,6 +2523,7 @@ mod tests {
             last_error: None,
             pinned_at: None,
             closed_at: None,
+            goal: None,
         };
 
         let mut compacted_msgs = vec![
@@ -2499,6 +2571,7 @@ mod tests {
                 session_id: "ses_compacted_api".into(),
                 foreground: true,
                 limit: None,
+                goal: None,
             },
         )
         .await
@@ -2557,6 +2630,7 @@ mod tests {
                 session_id: "ses_uncompacted_api".into(),
                 foreground: true,
                 limit: None,
+                goal: None,
             },
         )
         .await
@@ -2639,6 +2713,7 @@ mod tests {
                     last_error: None,
                     pinned_at: None,
                     closed_at: None,
+                    goal: None,
                 },
                 messages: vec![Message {
                     id: "m0".into(),
@@ -2654,6 +2729,7 @@ mod tests {
                     agent: None,
                     usage: None,
                     error: None,
+                    goal_context: None,
                 }],
                 reported: false,
                 context_notice: false,
@@ -2684,6 +2760,7 @@ mod tests {
                     session_id: session_id.into(),
                     foreground: true,
                     limit: None,
+                    goal: None,
                 },
             )
             .await
@@ -2745,6 +2822,7 @@ mod tests {
                 last_error: None,
                 pinned_at: None,
                 closed_at: Some(updated_at),
+                goal: None,
             },
             messages: vec![Message {
                 id: "m0".into(),
@@ -2760,6 +2838,7 @@ mod tests {
                 agent: None,
                 usage: None,
                 error: None,
+                goal_context: None,
             }],
             reported: false,
             context_notice: false,
@@ -2794,6 +2873,7 @@ mod tests {
                 session_id: "ses_h1".into(),
                 foreground: true,
                 limit: None,
+                goal: None,
             },
         )
         .await
@@ -2897,6 +2977,7 @@ mod tests {
             last_error: None,
             pinned_at,
             closed_at: None,
+            goal: None,
         };
         let mut live_items = vec![
             info("l_pin", 10, Some(900), true),

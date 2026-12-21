@@ -3,4 +3,4 @@
 /**
  * Where a user-role message came from.
  */
-export type MessageSource = { "kind": "human" } | { "kind": "peer", from_id: string, from_name: string, msg_id: string, } | { "kind": "spawn", from_id: string, from_name: string, } | { "kind": "reminder" } | { "kind": "compaction" } | { "kind": "shell" };
+export type MessageSource = { "kind": "human" } | { "kind": "peer", from_id: string, from_name: string, msg_id: string, } | { "kind": "spawn", from_id: string, from_name: string, } | { "kind": "reminder" } | { "kind": "compaction" } | { "kind": "shell" } | { "kind": "instructions", paths: Array<string>, };

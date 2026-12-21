@@ -84,4 +84,75 @@ QtObject {
 			fallbackFirstMessage: toolName === "create_session" && messageId === ""
 		}
 	}
+
+	function resolveSessionId(knownSessions, idOrName) {
+		if (typeof idOrName !== "string")
+			return ""
+		const key = idOrName.trim()
+		if (key === "")
+			return ""
+		const known = knownSessions ?? ({})
+		const ids = known.ids
+		if (ids && Fields.has(ids, key) && ids[key] === true)
+			return key
+		const names = known.names
+		if (names && Fields.has(names, key) && typeof names[key] === "string" && names[key] !== "")
+			return names[key]
+		return ""
+	}
+
+	function displayLabel(knownSessions, idOrName, fallback) {
+		const known = knownSessions ?? ({})
+		const labels = known.labels
+		const resolvedId = resolveSessionId(known, idOrName)
+		if (resolvedId !== "" && labels && Fields.has(labels, resolvedId)) {
+			const label = labels[resolvedId]
+			if (typeof label === "string" && label.trim() !== "")
+				return label
+		}
+		if (typeof fallback === "string" && fallback.trim() !== "")
+			return fallback
+		if (typeof idOrName === "string" && idOrName.trim() !== "")
+			return idOrName.trim()
+		return resolvedId
+	}
+
+	function isSessionDetailTool(toolName) {
+		return toolName === "send_message"
+			|| toolName === "create_session"
+			|| toolName === "read_session"
+			|| toolName === "close_session"
+			|| toolName === "resume_session"
+			|| toolName === "context_window"
+	}
+
+	function detailFor(toolName, inputObject, output, meta, knownSessions, fallbackDetail) {
+		if (!isSessionDetailTool(toolName))
+			return fallbackDetail
+		const input = inputObject ?? ({})
+		const targetInfo = extractTarget(toolName, input, output, meta)
+		let rawTarget = targetInfo.sessionId !== "" ? targetInfo.sessionId : targetInfo.sessionQuery
+		if (toolName === "send_message") {
+			const to = Fields.stringOf(input, "to")
+			if (to === "" && rawTarget === "")
+				return fallbackDetail
+			const label = displayLabel(knownSessions, rawTarget, to)
+			return label !== "" ? ("\u2192 " + label) : fallbackDetail
+		}
+		if (toolName === "create_session") {
+			if (rawTarget === "")
+				return fallbackDetail
+			const label = displayLabel(knownSessions, rawTarget, Fields.stringOf(input, "name"))
+			if (label === "")
+				return fallbackDetail
+			return label + " (" + Fields.stringOf(input, "agent") + ")"
+		}
+		const sessionArg = Fields.stringOf(input, "session")
+		if (rawTarget === "")
+			rawTarget = sessionArg.trim()
+		if (sessionArg === "" && rawTarget === "")
+			return fallbackDetail
+		const label = displayLabel(knownSessions, rawTarget, sessionArg)
+		return label !== "" ? label : fallbackDetail
+	}
 }

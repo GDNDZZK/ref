@@ -476,7 +476,66 @@ QString canonicalArgCommand(QStringView raw)
 	{
 		return u"close-session"_s;
 	}
+	if(lower == u"goal"_s || lower == u"goals"_s)
+	{
+		return u"goal"_s;
+	}
 	return {};
+}
+
+CompletionTarget quoteAwareArgTarget(const QString& text, qsizetype argsStart, qsizetype cursor, const QString& canonical)
+{
+	qsizetype i = argsStart;
+	const qsizetype n = text.size();
+	while(i < n)
+	{
+		while(i < n && text[i].isSpace())
+		{
+			++i;
+		}
+		if(i >= n)
+		{
+			break;
+		}
+		const qsizetype tokStart = i;
+		QChar quote{};
+		while(i < n)
+		{
+			const QChar ch = text[i];
+			if(!quote.isNull())
+			{
+				++i;
+				if(ch == quote)
+				{
+					break;
+				}
+				continue;
+			}
+			if(ch.isSpace())
+			{
+				break;
+			}
+			if(ch == u'"' || ch == u'\'')
+			{
+				quote = ch;
+			}
+			++i;
+		}
+		const qsizetype tokEnd = i;
+		if(cursor >= tokStart && cursor <= tokEnd)
+		{
+			return {.kind = CompletionTarget::Kind::CommandArg,
+			        .command = canonical,
+			        .query = text.mid(tokStart, cursor - tokStart),
+			        .start = tokStart,
+			        .end = tokEnd};
+		}
+	}
+	return {.kind = CompletionTarget::Kind::CommandArg,
+	        .command = canonical,
+	        .query = {},
+	        .start = cursor,
+	        .end = cursor};
 }
 
 CompletionTarget slashArgCompletionTarget(const QString& text, qsizetype cursor)
@@ -524,6 +583,10 @@ CompletionTarget slashArgCompletionTarget(const QString& text, qsizetype cursor)
 		        .query = text.mid(tokenStart, cursor - tokenStart),
 		        .start = tokenStart,
 		        .end = tokenEnd};
+	}
+	if(canonical == u"goal"_s)
+	{
+		return quoteAwareArgTarget(text, spaceIdx + 1, cursor, canonical);
 	}
 
 	if(!QStringView(text).mid(cursor).trimmed().isEmpty())

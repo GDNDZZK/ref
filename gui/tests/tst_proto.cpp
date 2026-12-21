@@ -478,6 +478,14 @@ private slots:
 		QVERIFY(!message.source.msgId.isEmpty());
 	}
 
+	void instructionsMessageSource()
+	{
+		const Message message = parsedOrFail(parseMessage(fixtureObject(u"session_event"_s, u"message_instructions"_s).value(u"message"_s).toObject()));
+		QCOMPARE(message.source.kind, MessageSource::Kind::Instructions);
+		QCOMPARE(message.source.paths, (QStringList{u"/home/user/project/src/AGENTS.md"_s}));
+		QCOMPARE(message.parts.size(), 1);
+		QVERIFY(std::get<TextPart>(message.parts.at(0)).text.contains(u"<instructions"_s));
+	}
 	void retryingStatus()
 	{
 		const auto event = parsedOrFail(parseSessionEvent(fixtureObject(u"session_event"_s, u"info_retrying"_s)));
@@ -928,6 +936,40 @@ private slots:
 		QVERIFY(ro.readonly);
 		const HelloResult rw = parsedOrFail(parseHelloResult({{u"server_version"_s, u"0.24.0"_s}, {u"protocol"_s, ProtocolVersion}, {u"readonly"_s, false}}));
 		QVERIFY(!rw.readonly);
+	}
+	void goalRequestsAndParsingMatchWireFormat()
+	{
+		const SessionGoal goal{.text = u"Keep parser panic-free"_s, .files = {u"src/parser.rs"_s}};
+		QCOMPARE(request::setGoal(u"ses_a1b2c3d4"_s, goal), withoutId(u"set_goal"_s));
+		QVERIFY(!request::setGoal(u"ses_a1b2c3d4"_s, std::nullopt).contains(u"goal"_s));
+		QVERIFY(!request::setGoal(u"ses_a1b2c3d4"_s, SessionGoal{.text = u"   "_s}).contains(u"goal"_s));
+
+		const QJsonObject createWithGoal = request::createSession(u"/proj"_s, std::nullopt, std::nullopt, goal);
+		QCOMPARE(createWithGoal.value(u"goal"_s).toObject().value(u"text"_s).toString(), u"Keep parser panic-free"_s);
+		QVERIFY(!request::createSession(u"/proj"_s, std::nullopt, std::nullopt, SessionGoal{}).contains(u"goal"_s));
+
+		const QJsonObject clearTextAttach = request::attach(u"ses_1"_s, true, std::nullopt, GoalUpdate{.text = QString()});
+		QVERIFY(clearTextAttach.value(u"goal"_s).toObject().contains(u"text"_s));
+		QCOMPARE(clearTextAttach.value(u"goal"_s).toObject().value(u"text"_s).toString(), QString());
+		QVERIFY(!request::attach(u"ses_1"_s, true, std::nullopt, GoalUpdate{}).contains(u"goal"_s));
+
+		QJsonObject info = fixtureObject(u"server_frame"_s, u"response_attach"_s).value(u"result"_s).toObject().value(u"snapshot"_s).toObject().value(u"info"_s).toObject();
+		info.insert(u"goal"_s, QJsonObject{{u"text"_s, u"Ship cleanly"_s}, {u"files"_s, QJsonArray{u"spec.md"_s}}});
+		const SessionInfo parsedInfo = parsedOrFail(parseSessionInfo(info));
+		QVERIFY(parsedInfo.goal.has_value());
+		QCOMPARE(parsedInfo.goal->text, u"Ship cleanly"_s);
+		QCOMPARE(parsedInfo.goal->files, (QStringList{u"spec.md"_s}));
+
+		QJsonObject message = fixtureObject(u"session_event"_s, u"message"_s).value(u"message"_s).toObject();
+		message.insert(u"goal_context"_s, QJsonObject{
+			{u"text"_s, u"<session_goal>\n<text>\nHi\n</text>\n</session_goal>"_s},
+			{u"images"_s, QJsonArray{QJsonObject{{u"mime"_s, u"image/png"_s}, {u"data"_s, QString()}, {u"id"_s, u"img_goal_1"_s}}}}
+		});
+		const Message parsedMsg = parsedOrFail(parseMessage(message));
+		QVERIFY(parsedMsg.goalContext.has_value());
+		QVERIFY(parsedMsg.goalContext->text.contains(u"<session_goal>"_s));
+		QCOMPARE(parsedMsg.goalContext->images.size(), 1);
+		QCOMPARE(parsedMsg.goalContext->images.first().id, std::optional<QString>(u"img_goal_1"_s));
 	}
 };
 QTEST_GUILESS_MAIN(TestProto)

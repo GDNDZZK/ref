@@ -10,18 +10,22 @@ import { useNow } from '../composables/useNow.ts'
 import { useStuck } from '../composables/useStuck.ts'
 import type { ToolBlock } from '../model/blocks.ts'
 import { formatClock, formatDuration, formatElapsed } from '../model/format.ts'
+import { oneLine } from '../model/oneLine.ts'
 import {
   metaNumber,
   metaString,
   metaStrings,
   parseQuestionAnswers,
   parseTodos,
+  peerTarget,
+  SESSION_DETAIL_TOOLS,
   stringArg,
   toolDetail,
   toolIcon,
 } from '../model/toolContent.ts'
 import { useNoticesStore } from '../stores/notices.ts'
 import { useConnectionStore } from '../stores/connection.ts'
+import { useWorkspaceStore } from '../stores/workspace.ts'
 import Chevron from './Chevron.vue'
 import DiffView from './DiffView.vue'
 import Icon from './Icon.vue'
@@ -40,6 +44,7 @@ const chatScroll = useChatScroll()
 const session = useChatSession()
 const notices = useNoticesStore()
 const connection = useConnectionStore()
+const workspace = useWorkspaceStore()
 const now = useNow()
 const root = useTemplateRef<HTMLElement>('root')
 const header = useTemplateRef<HTMLElement>('header')
@@ -63,7 +68,21 @@ const runNowKey = computed(() =>
 )
 const isTodo = computed(() => props.block.name === 'todo')
 const todos = computed(() => (isTodo.value ? parseTodos(props.block.input) : []))
-const detail = computed(() => toolDetail(props.block.name, props.block.input))
+const detail = computed(() => {
+  const { name, input, output, meta } = props.block
+  if (SESSION_DETAIL_TOOLS.has(name)) {
+    const target = peerTarget(name, input, output, meta)
+    const label = target.sessionId
+      ? workspace.sessionLabelById(target.sessionId)
+      : workspace.resolveSessionLabel(target.sessionQuery)
+    if (label) {
+      if (name === 'send_message') return oneLine(`→ ${label}`)
+      if (name === 'create_session') return oneLine(`${label} (${stringArg(input, 'agent') ?? ''})`)
+      return oneLine(label)
+    }
+  }
+  return toolDetail(name, input)
+})
 const answeredSummary = computed(() =>
   props.block.name === 'question' ? parseQuestionAnswers(props.block.input, props.block.meta) : [],
 )

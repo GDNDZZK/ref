@@ -9,4 +9,5 @@ QtObject {
 	readonly property string spawn: "spawn" // the session that created this one
 	readonly property string shell: "shell"
 	readonly property string reminder: "reminder"
+	readonly property string instructions: "instructions" // dynamically loaded AGENTS.md / CLAUDE.md
 }

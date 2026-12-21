@@ -213,14 +213,20 @@ bool ServerClient::isOpen() const
 	return m_socket.state() == QAbstractSocket::ConnectedState;
 }
 
-QCoro::Task<Result<proto::SessionInfo>> ServerClient::createSession(QString cwd, std::optional<QString> agent, std::optional<proto::ModelRef> model)
+QCoro::Task<Result<proto::SessionInfo>> ServerClient::createSession(QString cwd,
+                                                                   std::optional<QString> agent,
+                                                                   std::optional<proto::ModelRef> model,
+                                                                   std::optional<proto::SessionGoal> goal)
 {
-	co_return asResult(co_await request(proto::request::createSession(cwd, agent, model)), proto::parseSessionResult);
+	co_return asResult(co_await request(proto::request::createSession(cwd, agent, model, goal)), proto::parseSessionResult);
 }
 
-QCoro::Task<Result<proto::SessionSnapshot>> ServerClient::attach(QString sessionId, bool foreground, std::optional<int> limit)
+QCoro::Task<Result<proto::SessionSnapshot>> ServerClient::attach(QString sessionId,
+                                                                bool foreground,
+                                                                std::optional<int> limit,
+                                                                std::optional<proto::GoalUpdate> goal)
 {
-	co_return asResult(co_await request(proto::request::attach(sessionId, foreground, limit)), proto::parseAttachResult);
+	co_return asResult(co_await request(proto::request::attach(sessionId, foreground, limit, goal)), proto::parseAttachResult);
 }
 
 QCoro::Task<Result<void>> ServerClient::detach(QString sessionId)
@@ -374,6 +380,11 @@ QCoro::Task<Result<proto::SessionInfo>> ServerClient::setTitle(QString sessionId
 QCoro::Task<Result<proto::SessionInfo>> ServerClient::setPinned(QString sessionId, bool pinned)
 {
 	co_return asResult(co_await request(proto::request::setPinned(sessionId, pinned)), proto::parseSessionResult);
+}
+
+QCoro::Task<Result<proto::SessionInfo>> ServerClient::setGoal(QString sessionId, std::optional<proto::SessionGoal> goal)
+{
+	co_return asResult(co_await request(proto::request::setGoal(sessionId, goal)), proto::parseSessionResult);
 }
 
 QCoro::Task<Result<proto::SessionInfo>> ServerClient::setCwd(QString sessionId, QString path)

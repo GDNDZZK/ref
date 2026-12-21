@@ -1113,6 +1113,11 @@ private slots:
 	void floatingInactiveOrDismissedAllowsPaneInteractionWithoutSummoningComposer();
 	void floatingPanelSessionsAndDialogsWorkWithoutWarnings();
 	void observerModeHidesWriteControlsAndRendersWithoutWarnings();
+	void compactionStreamRendersMarkdownWithoutWarnings();
+	void sessionLabelsUpdateDynamicallyOnTitleChange();
+	void goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWarnings();
+	void instructionsBlockRendersDedicatedPillAndExpandsAsMarkdownWithoutWarnings();
+	void sessionToolGoalSectionRendersInCreateAndResumeWithoutWarnings();
 	void cleanupTestCase();
 };
 
@@ -7774,7 +7779,7 @@ void TestMainWindow::sessionMessagesFoldRenderRichContentAndJumpToSource()
 	QVERIFY(peerToggle->isVisible() && peerPrefix->isVisible() && peerSuffix->isVisible() && peerSenderLink->isVisible() && missingPeerSenderLink->isVisible() && spawnToggle->isVisible());
 	QQuickItem* peerSenderText = findByTypePrefix(peerSenderLink, "QQuickText");
 	QVERIFY(peerSenderText);
-	QCOMPARE(peerSenderText->property("text").toString(), u"alpha"_s);
+	QCOMPARE(peerSenderText->property("text").toString(), u"Session ses_a"_s);
 
 	// Clicking a non-existent source session link does nothing.
 	const int attachMissingBefore = countAttachTo(u"ses_missing"_s);
@@ -10322,5 +10327,654 @@ void TestMainWindow::observerModeHidesWriteControlsAndRendersWithoutWarnings()
 	QVERIFY2(warningSpy.isEmpty(), "Observer mode Main.qml emitted QML warnings");
 }
 
+void TestMainWindow::compactionStreamRendersMarkdownWithoutWarnings()
+{
+	MainFixture f;
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	window->resize(1000, 700);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+
+	const QString reasoningMd = u"Step **bold** and `code`"_s;
+	const QString summaryMd = u"## Summary\n\n- **Key** fact"_s;
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_a"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"compaction_stream"_s},
+	                                      {u"reset"_s, true},
+	                                      {u"model"_s, u"test-model"_s},
+	                                      {u"note"_s, u"Compacting 10k tokens"_s},
+	                                      {u"reasoning_delta"_s, reasoningMd},
+	                                      {u"text_delta"_s, summaryMd},
+	                                      {u"done"_s, false}}}});
+
+	QQuickItem* block = nullptr;
+	QTRY_VERIFY([&] {
+		block = findByTypePrefix(window->contentItem(), "CompactionStreamBlock");
+		return block != nullptr && block->property("shown").toBool() && block->property("expanded").toBool();
+	}());
+
+	const auto collectProse = [](QQuickItem* root, QList<QQuickItem*>& out) {
+		const auto walk = [&](const auto& self, QQuickItem* item) -> void {
+			if(QByteArray(item->metaObject()->className()).startsWith("ProseText_QMLTYPE"))
+			{
+				out.append(item);
+			}
+			for(QQuickItem* child : item->childItems())
+			{
+				self(self, child);
+			}
+		};
+		walk(walk, root);
+	};
+
+	QList<QQuickItem*> proseItems;
+	QTRY_VERIFY([&] {
+		proseItems.clear();
+		collectProse(block, proseItems);
+		return proseItems.size() == 2;
+	}());
+
+	QQuickItem* reasoningProse = nullptr;
+	QQuickItem* summaryProse = nullptr;
+	for(QQuickItem* item : proseItems)
+	{
+		const QString source = item->property("markdownSource").toString();
+		if(source == reasoningMd)
+		{
+			reasoningProse = item;
+		}
+		else if(source == summaryMd)
+		{
+			summaryProse = item;
+		}
+	}
+	QVERIFY(reasoningProse && summaryProse);
+	QCOMPARE(reasoningProse->property("textFormat").toInt(), static_cast<int>(Qt::MarkdownText));
+	QCOMPARE(summaryProse->property("textFormat").toInt(), static_cast<int>(Qt::MarkdownText));
+
+	const auto hasBoldFragment = [](QTextDocument* doc) {
+		for(QTextBlock tb = doc->begin(); tb.isValid(); tb = tb.next())
+		{
+			for(QTextBlock::iterator it = tb.begin(); !it.atEnd(); ++it)
+			{
+				const QTextFragment frag = it.fragment();
+				if(frag.isValid() && frag.charFormat().fontWeight() >= QFont::Bold)
+				{
+					return true;
+				}
+			}
+		}
+		return false;
+	};
+	const auto hasHeadingLevel = [](QTextDocument* doc, int level) {
+		for(QTextBlock tb = doc->begin(); tb.isValid(); tb = tb.next())
+		{
+			if(tb.blockFormat().headingLevel() == level)
+			{
+				return true;
+			}
+		}
+		return false;
+	};
+
+	auto* reasoningDocWrap = reasoningProse->property("textDocument").value<QQuickTextDocument*>();
+	auto* summaryDocWrap = summaryProse->property("textDocument").value<QQuickTextDocument*>();
+	QVERIFY(reasoningDocWrap && reasoningDocWrap->textDocument());
+	QVERIFY(summaryDocWrap && summaryDocWrap->textDocument());
+	QTextDocument* reasoningDoc = reasoningDocWrap->textDocument();
+	QTextDocument* summaryDoc = summaryDocWrap->textDocument();
+
+	QTRY_VERIFY([&] {
+		const QString plain = reasoningDoc->toPlainText();
+		return plain.contains(u"Step bold and code"_s) && !plain.contains(u"**"_s) && !plain.contains(u"`"_s) && hasBoldFragment(reasoningDoc);
+	}());
+	QTRY_VERIFY([&] {
+		const QString plain = summaryDoc->toPlainText();
+		return plain.contains(u"Summary"_s) && plain.contains(u"Key fact"_s) && !plain.contains(u"##"_s) && !plain.contains(u"**"_s)
+		       && hasHeadingLevel(summaryDoc, 2) && hasBoldFragment(summaryDoc);
+	}());
+
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_a"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"compaction_stream"_s}, {u"done"_s, true}}}});
+	QTRY_VERIFY(!block->property("shown").toBool());
+
+	QVERIFY2(warningSpy.isEmpty(), "CompactionStreamBlock Markdown rendering emitted QML warnings");
+}
+
+void TestMainWindow::sessionLabelsUpdateDynamicallyOnTitleChange()
+{
+	MainFixture f;
+	f.stub.setSession(u"ses_a"_s, sessionInfoJson(u"ses_a"_s, {.name = u"alpha"_s, .title = u"Alpha V1"_s, .createdAt = 1}));
+	f.stub.setSession(u"ses_b"_s, sessionInfoJson(u"ses_b"_s, {.name = u"beta"_s, .title = u"Beta V1"_s, .createdAt = 2}));
+	const auto makeToolPart = [](const QString& callId, const QString& name, const QJsonObject& input, const QString& output, const QJsonObject& meta) {
+		return QJsonObject{{u"type"_s, u"tool"_s},
+		                   {u"call_id"_s, callId},
+		                   {u"name"_s, name},
+		                   {u"purpose"_s, u"Cross session"_s},
+		                   {u"input"_s, input},
+		                   {u"state"_s, u"done"_s},
+		                   {u"output"_s, output},
+		                   {u"meta"_s, meta},
+		                   {u"time"_s, 1}};
+	};
+	f.stub.setMessages(
+		u"ses_a"_s,
+		QJsonArray{
+			QJsonObject{{u"id"_s, u"m_peer"_s},
+	                    {u"role"_s, u"user"_s},
+	                    {u"time"_s, 1},
+	                    {u"source"_s, QJsonObject{{u"kind"_s, u"peer"_s}, {u"from_id"_s, u"ses_b"_s}, {u"from_name"_s, u"beta"_s}, {u"msg_id"_s, u"mp1"_s}}},
+	                    {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Peer body"_s}, {u"time"_s, 1}}}}},
+			QJsonObject{{u"id"_s, u"m_spawn"_s},
+	                    {u"role"_s, u"user"_s},
+	                    {u"time"_s, 2},
+	                    {u"source"_s, QJsonObject{{u"kind"_s, u"spawn"_s}, {u"from_id"_s, u"ses_b"_s}, {u"from_name"_s, u"beta"_s}}},
+	                    {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Spawn body"_s}, {u"time"_s, 2}}}}},
+			QJsonObject{{u"id"_s, u"m_missing"_s},
+	                    {u"role"_s, u"user"_s},
+	                    {u"time"_s, 3},
+	                    {u"source"_s, QJsonObject{{u"kind"_s, u"peer"_s}, {u"from_id"_s, u"ses_missing"_s}, {u"from_name"_s, u"ghost"_s}, {u"msg_id"_s, u"mp2"_s}}},
+	                    {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Missing body"_s}, {u"time"_s, 3}}}}},
+			QJsonObject{{u"id"_s, u"m_tools"_s},
+	                    {u"role"_s, u"assistant"_s},
+	                    {u"time"_s, 4},
+	                    {u"time_end"_s, 5},
+	                    {u"source"_s, QJsonObject{{u"kind"_s, u"human"_s}}},
+	                    {u"parts"_s, QJsonArray{makeToolPart(u"c_send"_s, u"send_message"_s,
+	                                                         QJsonObject{{u"to"_s, u"beta"_s}, {u"message"_s, u"hello"_s}},
+	                                                         u"Delivered to \"beta\" (ses_b). Message id m1."_s,
+	                                                         QJsonObject{{u"session_id"_s, u"ses_b"_s}, {u"message_id"_s, u"m1"_s}}),
+	                                            makeToolPart(u"c_create"_s, u"create_session"_s,
+	                                                         QJsonObject{{u"name"_s, u"beta"_s}, {u"agent"_s, u"build"_s}, {u"prompt"_s, u"go"_s}},
+	                                                         u"Created session \"beta\" (id ses_b)."_s,
+	                                                         QJsonObject{{u"session_id"_s, u"ses_b"_s}}),
+	                                            makeToolPart(u"c_bash"_s, u"bash"_s,
+	                                                         QJsonObject{{u"command"_s, u"echo hi"_s}},
+	                                                         u"hi"_s,
+	                                                         QJsonObject{})}}},
+		});
+	f.stub.broadcastSessions();
+	QTRY_COMPARE(f.workspace->knownSessions().value(u"labels"_s).toMap().value(u"ses_b"_s).toString(), u"Beta V1"_s);
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	window->resize(1100, 720);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+
+	// Trigger reload via reopen so the updated stub messages are definitely loaded.
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_b"_s);
+	f.workspace->openSession(u"ses_a"_s);
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_a"_s);
+
+	QJsonArray queued;
+	queued.append(QJsonObject{{u"id"_s, u"q_peer"_s},
+	                          {u"role"_s, u"user"_s},
+	                          {u"time"_s, 10},
+	                          {u"source"_s, QJsonObject{{u"kind"_s, u"peer"_s}, {u"from_id"_s, u"ses_b"_s}, {u"from_name"_s, u"beta"_s}, {u"msg_id"_s, u"qm1"_s}}},
+	                          {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Queued peer"_s}, {u"time"_s, 10}}}}});
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_a"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"queue"_s}, {u"messages"_s, queued}}}});
+
+	auto findUserBlockBySender = [&](const QString& source, const QString& senderId) {
+		return findItem(window->contentItem(), [&](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("UserBlock_QMLTYPE")
+			       && item->property("source").toString() == source
+			       && item->property("senderId").toString() == senderId;
+		});
+	};
+	auto findToolBlockByCallId = [&](const QString& callId) {
+		return findItem(window->contentItem(), [&](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("ToolBlock_QMLTYPE")
+			       && item->property("callId").toString() == callId;
+		});
+	};
+	auto findByName = [](QQuickItem* root, const QString& name) {
+		return findItem(root, [&name](QQuickItem* item) { return item->objectName() == name; });
+	};
+	auto senderLinkText = [&](QQuickItem* userBlock) {
+		QQuickItem* link = findByName(userBlock, u"sessionMessageSenderLink"_s);
+		QQuickItem* label = link ? findByTypePrefix(link, "QQuickText") : nullptr;
+		return label ? label->property("text").toString() : QString();
+	};
+
+	QQuickItem* peerBlock = nullptr;
+	QQuickItem* spawnBlock = nullptr;
+	QQuickItem* missingBlock = nullptr;
+	QQuickItem* sendBlock = nullptr;
+	QQuickItem* createBlock = nullptr;
+	QQuickItem* bashBlock = nullptr;
+	QQuickItem* queueRow = nullptr;
+	QTRY_VERIFY([&] {
+		peerBlock = findUserBlockBySender(u"peer"_s, u"ses_b"_s);
+		spawnBlock = findUserBlockBySender(u"spawn"_s, u"ses_b"_s);
+		missingBlock = findUserBlockBySender(u"peer"_s, u"ses_missing"_s);
+		sendBlock = findToolBlockByCallId(u"c_send"_s);
+		createBlock = findToolBlockByCallId(u"c_create"_s);
+		bashBlock = findToolBlockByCallId(u"c_bash"_s);
+		queueRow = findByTypePrefix(window->contentItem(), "QueueRow");
+		return peerBlock && spawnBlock && missingBlock && sendBlock && createBlock && bashBlock && queueRow;
+	}());
+
+	QVERIFY(QMetaObject::invokeMethod(sendBlock, "toggleExpanded"));
+	QTRY_VERIFY(sendBlock->property("open").toBool() && !sendBlock->property("folding").toBool());
+	QQuickItem* sendBody = findByTypePrefix(sendBlock, "SessionBody_QMLTYPE");
+	QQuickItem* sendLink = findByName(sendBlock, u"sessionToolTargetLink"_s);
+	QVERIFY(sendBody && sendLink);
+	QQuickItem* sendLinkText = findByTypePrefix(sendLink, "QQuickText");
+	QVERIFY(sendLinkText);
+
+	QTRY_COMPARE(senderLinkText(peerBlock), u"Beta V1"_s);
+	QTRY_COMPARE(senderLinkText(spawnBlock), u"Beta V1"_s);
+	QTRY_COMPARE(senderLinkText(missingBlock), u"ghost"_s);
+	QTRY_COMPARE(sendBody->property("who").toString(), u"Beta V1"_s);
+	QTRY_COMPARE(sendLinkText->property("text").toString(), u"Beta V1"_s);
+	QTRY_COMPARE(sendBlock->property("detail").toString(), u"\u2192 Beta V1"_s);
+	QTRY_COMPARE(createBlock->property("detail").toString(), u"Beta V1 (build)"_s);
+	QCOMPARE(bashBlock->property("detail").toString(), u"echo hi"_s);
+	QTRY_COMPARE(queueRow->property("senderText").toString(), u"from Beta V1"_s);
+
+	// Rename ses_b dynamically; all live bindings must update without rebuilding delegates.
+	f.stub.setSession(u"ses_b"_s, sessionInfoJson(u"ses_b"_s, {.name = u"beta"_s, .title = u"Beta V2"_s, .createdAt = 2}));
+	f.stub.broadcastSessions();
+
+	QTRY_COMPARE(senderLinkText(peerBlock), u"Beta V2"_s);
+	QTRY_COMPARE(senderLinkText(spawnBlock), u"Beta V2"_s);
+	QCOMPARE(senderLinkText(missingBlock), u"ghost"_s);
+	QTRY_COMPARE(sendBody->property("who").toString(), u"Beta V2"_s);
+	QTRY_COMPARE(sendLinkText->property("text").toString(), u"Beta V2"_s);
+	QTRY_COMPARE(sendBlock->property("detail").toString(), u"\u2192 Beta V2"_s);
+	QTRY_COMPARE(createBlock->property("detail").toString(), u"Beta V2 (build)"_s);
+	QCOMPARE(bashBlock->property("detail").toString(), u"echo hi"_s);
+	QTRY_COMPARE(queueRow->property("senderText").toString(), u"from Beta V2"_s);
+
+	// Verify SessionEvent::Info for attached ses_a also updates knownSessions.labels directly.
+	QJsonObject sesAInfo = sessionInfoJson(u"ses_a"_s, {.name = u"alpha"_s, .title = u"Alpha V2"_s, .createdAt = 1});
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_a"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"info"_s}, {u"info"_s, sesAInfo}}}});
+	QTRY_COMPARE(f.workspace->knownSessions().value(u"labels"_s).toMap().value(u"ses_a"_s).toString(), u"Alpha V2"_s);
+
+	QVERIFY2(warningSpy.isEmpty(), "Dynamic session label sync emitted QML warnings");
+}
+
+void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWarnings()
+{
+	MainFixture f;
+	const QString goalSnapshot = u"<session_goal>\n<text>\n**Important** goal\n</text>\n<file path=\"/repo/spec&amp;plan.md\">\n# Spec\nDetails\n</file>\n</session_goal>"_s;
+	const QJsonObject goalCtx{
+		{u"text"_s, goalSnapshot},
+		{u"images"_s, QJsonArray{
+			QJsonObject{{u"mime"_s, u"image/png"_s}, {u"data"_s, QString()}, {u"id"_s, u"img_g1"_s}},
+			QJsonObject{{u"mime"_s, u"image/png"_s}, {u"data"_s, QString()}, {u"id"_s, u"img_g2"_s}},
+		}},
+	};
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_a"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"message"_s},
+	                                      {u"message"_s, QJsonObject{{u"id"_s, u"u_goal"_s},
+	                                                               {u"role"_s, u"user"_s},
+	                                                               {u"time"_s, 200},
+	                                                               {u"goal_context"_s, goalCtx},
+	                                                               {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"hello"_s}}}}}}}}});
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	window->resize(1000, 700);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+
+	const auto findByName = [](QQuickItem* root, const QString& name) {
+		const auto walk = [&](const auto& self, QQuickItem* item) -> QQuickItem* {
+			if(item->objectName() == name)
+			{
+				return item;
+			}
+			for(QQuickItem* child : item->childItems())
+			{
+				if(QQuickItem* found = self(self, child))
+				{
+					return found;
+				}
+			}
+			return nullptr;
+		};
+		return walk(walk, root);
+	};
+	const auto findAllVisibleByName = [](QQuickItem* root, const QString& name) {
+		QList<QQuickItem*> found;
+		const auto walk = [&](const auto& self, QQuickItem* item) -> void {
+			if(item->objectName() == name && item->isVisible())
+			{
+				found.append(item);
+			}
+			for(QQuickItem* child : item->childItems())
+			{
+				self(self, child);
+			}
+		};
+		walk(walk, root);
+		return found;
+	};
+
+	QQuickItem* userBlock = nullptr;
+	QTRY_VERIFY([&] {
+		userBlock = findByTypePrefix(window->contentItem(), "UserBlock_QMLTYPE");
+		return userBlock != nullptr && userBlock->property("messageId").toString() == u"u_goal"_s;
+	}());
+	QCOMPARE(userBlock->property("content").toString(), u"hello"_s);
+	QCOMPARE(userBlock->property("goalImageCount").toInt(), 2);
+
+	QQuickItem* indicator = findByName(userBlock, u"goalContextIndicator"_s);
+	QQuickItem* toggle = findByName(userBlock, u"goalContextToggle"_s);
+	QQuickItem* panel = findByName(userBlock, u"goalContextPanel"_s);
+	QVERIFY(indicator && toggle && panel);
+	QVERIFY(indicator->isVisible());
+	QVERIFY(!panel->isVisible());
+	QCOMPARE(findByName(userBlock, u"goalContextText"_s), nullptr); // lazy-loaded only on expand
+
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, toggle->mapToScene(QPointF(toggle->width() / 2.0, toggle->height() / 2.0)).toPoint());
+	QList<QQuickItem*> goalProses;
+	QList<QQuickItem*> goalPaths;
+	QTRY_VERIFY([&] {
+		goalProses = findAllVisibleByName(userBlock, u"goalContextText"_s);
+		goalPaths = findAllVisibleByName(userBlock, u"goalEntryPath"_s);
+		return panel->isVisible() && goalProses.size() == 2 && goalPaths.size() == 1;
+	}());
+	QCOMPARE(goalPaths.at(0)->property("text").toString(), u"/repo/spec&plan.md"_s);
+	QCOMPARE(goalProses.at(0)->property("textFormat").toInt(), static_cast<int>(Qt::MarkdownText));
+	QCOMPARE(goalProses.at(0)->property("markdownSource").toString(), u"**Important** goal"_s);
+	QCOMPARE(goalProses.at(1)->property("textFormat").toInt(), static_cast<int>(Qt::MarkdownText));
+	QCOMPARE(goalProses.at(1)->property("markdownSource").toString(), u"# Spec\nDetails"_s);
+
+	const auto hasBold = [](QTextDocument* doc, const QString& needle) {
+		for(QTextBlock tb = doc->begin(); tb.isValid(); tb = tb.next())
+		{
+			for(auto it = tb.begin(); !it.atEnd(); ++it)
+			{
+				if(it.fragment().text().contains(needle) && it.fragment().charFormat().fontWeight() >= QFont::Bold)
+				{
+					return true;
+				}
+			}
+		}
+		return false;
+	};
+	auto* textDoc = goalProses.at(0)->property("textDocument").value<QQuickTextDocument*>();
+	QVERIFY(textDoc && textDoc->textDocument());
+	QTRY_VERIFY(hasBold(textDoc->textDocument(), u"Important"_s));
+	QVERIFY(!textDoc->textDocument()->toPlainText().contains(u"<session_goal>"_s));
+	QVERIFY(!textDoc->textDocument()->toPlainText().contains(u"<text>"_s));
+	auto* fileDoc = goalProses.at(1)->property("textDocument").value<QQuickTextDocument*>();
+	QVERIFY(fileDoc && fileDoc->textDocument());
+	QTRY_VERIFY(fileDoc->textDocument()->toPlainText().contains(u"Spec"_s));
+	QVERIFY(!fileDoc->textDocument()->toPlainText().contains(u"<file"_s));
+	QVERIFY2(warningSpy.isEmpty(), "Goal injection panel emitted QML warnings");
+}
+
+void TestMainWindow::instructionsBlockRendersDedicatedPillAndExpandsAsMarkdownWithoutWarnings()
+{
+	MainFixture f;
+	const QString instrText = u"Loaded directory instructions for files read in this turn:\n"
+	                          "<instructions path=\"/home/user/project/src/AGENTS.md\">\n"
+	                          "Keep **parser** pure.\n"
+	                          "</instructions>\n\n"
+	                          "<instructions path=\"/home/user/project/gui/CLAUDE.md\" omitted=\"budget_exceeded\" bytes=\"70000\">\n"
+	                          "Epoch dynamic instruction budget exceeded.\n"
+	                          "</instructions>"_s;
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_a"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"message"_s},
+	                                      {u"message"_s, QJsonObject{{u"id"_s, u"u_instr"_s},
+	                                                               {u"role"_s, u"user"_s},
+	                                                               {u"time"_s, 210},
+	                                                               {u"source"_s, QJsonObject{{u"kind"_s, u"instructions"_s},
+	                                                                                        {u"paths"_s, QJsonArray{u"/home/user/project/src/AGENTS.md"_s, u"/home/user/project/gui/CLAUDE.md"_s}}}},
+	                                                               {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, instrText}}}}}}}}});
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	window->resize(1000, 700);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+
+	const auto findByName = [](QQuickItem* root, const QString& name) {
+		const auto walk = [&](const auto& self, QQuickItem* item) -> QQuickItem* {
+			if(item->objectName() == name)
+			{
+				return item;
+			}
+			for(QQuickItem* child : item->childItems())
+			{
+				if(QQuickItem* found = self(self, child))
+				{
+					return found;
+				}
+			}
+			return nullptr;
+		};
+		return walk(walk, root);
+	};
+	const auto findAllVisibleByName = [](QQuickItem* root, const QString& name) {
+		QList<QQuickItem*> found;
+		const auto walk = [&](const auto& self, QQuickItem* item) -> void {
+			if(item->objectName() == name && item->isVisible())
+			{
+				found.append(item);
+			}
+			for(QQuickItem* child : item->childItems())
+			{
+				self(self, child);
+			}
+		};
+		walk(walk, root);
+		return found;
+	};
+
+	QQuickItem* userBlock = nullptr;
+	QTRY_VERIFY([&] {
+		userBlock = findByTypePrefix(window->contentItem(), "UserBlock_QMLTYPE");
+		return userBlock != nullptr && userBlock->property("messageId").toString() == u"u_instr"_s;
+	}());
+	QCOMPARE(userBlock->property("source").toString(), u"instructions"_s);
+	QCOMPARE(userBlock->property("hasMarker").toBool(), false); // never reuses Reminder
+
+	QQuickItem* indicator = findByName(userBlock, u"instructionsIndicator"_s);
+	QQuickItem* toggle = findByName(userBlock, u"instructionsToggle"_s);
+	QQuickItem* summary = findByName(userBlock, u"instructionsSummaryText"_s);
+	QQuickItem* panel = findByName(userBlock, u"instructionsPanel"_s);
+	QVERIFY(indicator && toggle && summary && panel);
+	QVERIFY(indicator->isVisible());
+	QVERIFY(!panel->isVisible());
+	QCOMPARE(summary->property("text").toString(), u"src/AGENTS.md +1"_s);
+	QCOMPARE(findByName(userBlock, u"instructionEntryText"_s), nullptr); // lazy-loaded only on expand
+
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, toggle->mapToScene(QPointF(toggle->width() / 2.0, toggle->height() / 2.0)).toPoint());
+	QList<QQuickItem*> paths;
+	QList<QQuickItem*> badges;
+	QList<QQuickItem*> bodies;
+	QTRY_VERIFY([&] {
+		paths = findAllVisibleByName(userBlock, u"instructionEntryPath"_s);
+		badges = findAllVisibleByName(userBlock, u"instructionEntryOmittedBadge"_s);
+		bodies = findAllVisibleByName(userBlock, u"instructionEntryText"_s);
+		return panel->isVisible() && paths.size() == 2 && badges.size() == 1 && bodies.size() == 2;
+	}());
+	QCOMPARE(paths.at(0)->property("text").toString(), u"/home/user/project/src/AGENTS.md"_s);
+	QCOMPARE(paths.at(1)->property("text").toString(), u"/home/user/project/gui/CLAUDE.md"_s);
+	QCOMPARE(bodies.at(0)->property("textFormat").toInt(), static_cast<int>(Qt::MarkdownText));
+	QCOMPARE(bodies.at(0)->property("markdownSource").toString(), u"Keep **parser** pure."_s);
+	const auto hasBold = [](QTextDocument* doc, const QString& needle) {
+		for(QTextBlock tb = doc->begin(); tb.isValid(); tb = tb.next())
+		{
+			for(auto it = tb.begin(); !it.atEnd(); ++it)
+			{
+				if(it.fragment().text().contains(needle) && it.fragment().charFormat().fontWeight() >= QFont::Bold)
+				{
+					return true;
+				}
+			}
+		}
+		return false;
+	};
+	auto* firstDoc = bodies.at(0)->property("textDocument").value<QQuickTextDocument*>();
+	QVERIFY(firstDoc && firstDoc->textDocument());
+	QTRY_VERIFY(hasBold(firstDoc->textDocument(), u"parser"_s));
+	QVERIFY(!firstDoc->textDocument()->toPlainText().contains(u"<instructions"_s));
+	QVERIFY2(warningSpy.isEmpty(), "Instructions block emitted QML warnings");
+}
+
+void TestMainWindow::sessionToolGoalSectionRendersInCreateAndResumeWithoutWarnings()
+{
+	MainFixture f;
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_a"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"message"_s},
+	                                      {u"message"_s, QJsonObject{{u"id"_s, u"a_goals"_s},
+	                                                               {u"role"_s, u"assistant"_s},
+	                                                               {u"time"_s, 300},
+	                                                               {u"time_end"_s, 301},
+	                                                               {u"parts"_s, QJsonArray{
+	                                                                   makeToolPart(u"c_create_goal"_s, u"create_session"_s,
+	                                                                                QJsonObject{{u"name"_s, u"worker"_s},
+	                                                                                            {u"prompt"_s, u"Implement feature"_s},
+	                                                                                            {u"goal_text"_s, u"Ship cleanly"_s},
+	                                                                                            {u"goal_files"_s, QJsonArray{u"docs/spec.md"_s, u"src/main.rs"_s}}},
+	                                                                                u"Created session \"worker\" (id ses_b)."_s,
+	                                                                                QJsonObject{{u"session_id"_s, u"ses_b"_s}}),
+	                                                                   makeToolPart(u"c_resume_goal"_s, u"resume_session"_s,
+	                                                                                QJsonObject{{u"session"_s, u"ses_b"_s},
+	                                                                                            {u"prompt"_s, u"Continue"_s},
+	                                                                                            {u"goal_text"_s, u"Keep tests green"_s}},
+	                                                                                u"Resumed session \"worker\" (id ses_b)."_s,
+	                                                                                QJsonObject{{u"session_id"_s, u"ses_b"_s}}),
+	                                                                   makeToolPart(u"c_create_plain"_s, u"create_session"_s,
+	                                                                                QJsonObject{{u"name"_s, u"plain"_s},
+	                                                                                            {u"prompt"_s, u"No goal here"_s}},
+	                                                                                u"Created session \"plain\" (id ses_c)."_s,
+	                                                                                QJsonObject{{u"session_id"_s, u"ses_c"_s}})
+	                                                               }}}}}}});
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	window->resize(1000, 900);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+
+	auto findToolBlockByCallId = [&](const QString& callId) {
+		return findItem(window->contentItem(), [&](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("ToolBlock_QMLTYPE")
+			       && item->property("callId").toString() == callId;
+		});
+	};
+	const auto findByName = [](QQuickItem* root, const QString& name) {
+		return findItem(root, [&name](QQuickItem* item) { return item->objectName() == name; });
+	};
+	const auto findAllVisibleByName = [](QQuickItem* root, const QString& name) {
+		QList<QQuickItem*> found;
+		const auto walk = [&](const auto& self, QQuickItem* item) -> void {
+			if(item->objectName() == name && item->isVisible())
+			{
+				found.append(item);
+			}
+			for(QQuickItem* child : item->childItems())
+			{
+				self(self, child);
+			}
+		};
+		walk(walk, root);
+		return found;
+	};
+
+	QQuickItem* createGoalBlock = nullptr;
+	QQuickItem* resumeGoalBlock = nullptr;
+	QQuickItem* createPlainBlock = nullptr;
+	QTRY_VERIFY([&] {
+		createGoalBlock = findToolBlockByCallId(u"c_create_goal"_s);
+		resumeGoalBlock = findToolBlockByCallId(u"c_resume_goal"_s);
+		createPlainBlock = findToolBlockByCallId(u"c_create_plain"_s);
+		return createGoalBlock && resumeGoalBlock && createPlainBlock;
+	}());
+
+	QVERIFY(QMetaObject::invokeMethod(createGoalBlock, "toggleExpanded"));
+	QVERIFY(QMetaObject::invokeMethod(resumeGoalBlock, "toggleExpanded"));
+	QVERIFY(QMetaObject::invokeMethod(createPlainBlock, "toggleExpanded"));
+	QTRY_VERIFY(createGoalBlock->property("open").toBool() && !createGoalBlock->property("folding").toBool());
+	QTRY_VERIFY(resumeGoalBlock->property("open").toBool() && !resumeGoalBlock->property("folding").toBool());
+	QTRY_VERIFY(createPlainBlock->property("open").toBool() && !createPlainBlock->property("folding").toBool());
+
+	QQuickItem* createGoalSection = findByName(createGoalBlock, u"sessionToolGoalSection"_s);
+	QQuickItem* createGoalText = findByName(createGoalBlock, u"sessionToolGoalText"_s);
+	QQuickItem* createGoalFiles = findByName(createGoalBlock, u"sessionToolGoalFiles"_s);
+	QVERIFY(createGoalSection && createGoalText && createGoalFiles);
+	QVERIFY(createGoalSection->isVisible());
+	QVERIFY(createGoalText->isVisible());
+	QCOMPARE(createGoalText->property("text").toString(), u"Ship cleanly"_s);
+	QVERIFY(createGoalFiles->isVisible());
+	QCOMPARE(findAllVisibleByName(createGoalFiles, u"sessionToolGoalFileChip"_s).size(), 2);
+
+	QQuickItem* resumeGoalSection = findByName(resumeGoalBlock, u"sessionToolGoalSection"_s);
+	QQuickItem* resumeGoalText = findByName(resumeGoalBlock, u"sessionToolGoalText"_s);
+	QQuickItem* resumeGoalFiles = findByName(resumeGoalBlock, u"sessionToolGoalFiles"_s);
+	QVERIFY(resumeGoalSection && resumeGoalText && resumeGoalFiles);
+	QVERIFY(resumeGoalSection->isVisible());
+	QVERIFY(resumeGoalText->isVisible());
+	QCOMPARE(resumeGoalText->property("text").toString(), u"Keep tests green"_s);
+	QVERIFY(!resumeGoalFiles->isVisible());
+
+	QQuickItem* plainGoalSection = findByName(createPlainBlock, u"sessionToolGoalSection"_s);
+	QVERIFY(plainGoalSection);
+	QVERIFY(!plainGoalSection->isVisible());
+	QVERIFY2(warningSpy.isEmpty(), "SessionBody goal section emitted QML warnings");
+}
 QTEST_MAIN(TestMainWindow)
 #include "tst_main_window.moc"

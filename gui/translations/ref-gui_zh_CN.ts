@@ -428,6 +428,11 @@
         <translation>帮助</translation>
     </message>
     <message>
+        <location filename="../src/workspace/command_registry.cpp" line="96"/>
+        <source>Show or update the session goal</source>
+        <translation>查看或更新会话目标</translation>
+    </message>
+    <message>
         <location filename="../src/workspace/command_registry.cpp" line="85"/>
         <source>New session</source>
         <translation>新建会话</translation>
@@ -3994,6 +3999,11 @@ $ARGUMENTS</translation>
         <source>Jump to session</source>
         <translation>跳转到目标会话</translation>
     </message>
+    <message>
+        <location filename="../src/app/SessionBody.qml" line="143"/>
+        <source>Goal</source>
+        <translation>目标</translation>
+    </message>
 </context>
 <context>
     <name>SessionPane</name>
@@ -5012,6 +5022,58 @@ $ARGUMENTS</translation>
         <translation>来自“%1”的消息</translation>
     </message>
     <message>
+        <location filename="../src/app/UserBlock.qml" line="35"/>
+        <source>Goal injected</source>
+        <translation>已注入目标</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UserBlock.qml" line="37"/>
+        <source>Goal injected · 1 image</source>
+        <translation>已注入目标 · 1 张图片</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UserBlock.qml" line="38"/>
+        <source>Goal injected · %1 images</source>
+        <translation>已注入目标 · %1 张图片</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UserBlock.qml" line="624"/>
+        <location filename="../src/app/UserBlock.qml" line="665"/>
+        <location filename="../src/app/UserBlock.qml" line="666"/>
+        <source>Loaded instructions</source>
+        <translation>已载入指令</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UserBlock.qml" line="86"/>
+        <source>too large</source>
+        <translation>文件过大</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UserBlock.qml" line="93"/>
+        <source>budget exceeded</source>
+        <translation>超出预算</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UserBlock.qml" line="95"/>
+        <source>unreadable</source>
+        <translation>无法读取</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UserBlock.qml" line="96"/>
+        <source>omitted</source>
+        <translation>已省略</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UserBlock.qml" line="967"/>
+        <source>1 image attached</source>
+        <translation>已附加 1 张图片</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UserBlock.qml" line="968"/>
+        <source>%1 images attached</source>
+        <translation>已附加 %1 张图片</translation>
+    </message>
+    <message>
         <location filename="../src/app/UserBlock.qml" line="38"/>
         <source>created by &quot;%1&quot;</source>
         <translation>由“%1”创建</translation>
@@ -5102,6 +5164,105 @@ $ARGUMENTS</translation>
         <location filename="../src/app/workspace.cpp" line="51"/>
         <source>Could not save the settings: %1</source>
         <translation>无法保存设置：%1</translation>
+    </message>
+    <message>
+        <location filename="../src/app/workspace_commands.cpp" line="621"/>
+        <source>No goal is set for this session.</source>
+        <translation>当前会话未设置目标。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/workspace_commands.cpp" line="626"/>
+        <source>Goal:</source>
+        <translation>目标：</translation>
+    </message>
+    <message>
+        <location filename="../src/app/workspace_commands.cpp" line="625"/>
+        <source>Text: %1</source>
+        <translation>文本：%1</translation>
+    </message>
+    <message>
+        <location filename="../src/app/workspace_commands.cpp" line="624"/>
+        <source>Text: (none)</source>
+        <translation>文本：（无）</translation>
+    </message>
+    <message>
+        <location filename="../src/app/workspace_commands.cpp" line="633"/>
+        <source>Files:</source>
+        <translation>文件：</translation>
+    </message>
+    <message>
+        <location filename="../src/app/workspace_commands.cpp" line="629"/>
+        <source>Files: (none)</source>
+        <translation>文件：（无）</translation>
+    </message>
+    <message>
+        <location filename="../src/app/workspace_commands.cpp" line="489"/>
+        <location filename="../src/app/workspace_commands.cpp" line="568"/>
+        <location filename="../src/app/workspace_commands.cpp" line="659"/>
+        <location filename="../src/app/workspace_commands.cpp" line="677"/>
+        <location filename="../src/app/workspace_commands.cpp" line="695"/>
+        <source>Unclosed quote in arguments.</source>
+        <translation>参数中的引号未闭合。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/workspace_commands.cpp" line="651"/>
+        <source>Usage: /goal text &lt;TEXT&gt;</source>
+        <translation>用法：/goal text &lt;目标文本&gt;</translation>
+    </message>
+    <message>
+        <location filename="../src/app/workspace_commands.cpp" line="664"/>
+        <source>Usage: /goal add &lt;PATH&gt;...</source>
+        <translation>用法：/goal add &lt;路径&gt;...</translation>
+    </message>
+    <message>
+        <location filename="../src/app/workspace_commands.cpp" line="682"/>
+        <source>Usage: /goal files &lt;PATH&gt;...</source>
+        <translation>用法：/goal files &lt;路径&gt;...</translation>
+    </message>
+    <message>
+        <location filename="../src/app/workspace_commands.cpp" line="700"/>
+        <source>Usage: /goal remove &lt;PATH&gt;...</source>
+        <translation>用法：/goal remove &lt;路径&gt;...</translation>
+    </message>
+    <message>
+        <location filename="../src/app/workspace_commands.cpp" line="708"/>
+        <source>Goal file path must not be empty.</source>
+        <translation>目标文件路径不能为空。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/workspace_commands.cpp" line="716"/>
+        <source>Goal file &quot;%1&quot; is ambiguous. Matches: %2</source>
+        <translation>目标文件“%1”不唯一。匹配项：%2</translation>
+    </message>
+    <message>
+        <location filename="../src/app/workspace_commands.cpp" line="722"/>
+        <source>Goal file is not in the current goal: %1</source>
+        <translation>当前目标中不包含文件：%1</translation>
+    </message>
+    <message>
+        <location filename="../src/app/workspace_commands.cpp" line="735"/>
+        <source>Goal cleared.</source>
+        <translation>目标已清除。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/workspace_commands.cpp" line="740"/>
+        <source>Goal text cleared.</source>
+        <translation>目标文本已清除。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/workspace_commands.cpp" line="745"/>
+        <source>Goal files cleared.</source>
+        <translation>目标文件已清除。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/workspace_commands.cpp" line="748"/>
+        <source>Usage: /goal clear [text|files]</source>
+        <translation>用法：/goal clear [text|files]</translation>
+    </message>
+    <message>
+        <location filename="../src/app/workspace_commands.cpp" line="751"/>
+        <source>Usage: /goal [show|text|add|files|remove|clear]</source>
+        <translation>用法：/goal [show|text|add|files|remove|clear]</translation>
     </message>
     <message>
         <location filename="../src/app/workspace.cpp" line="232"/>
@@ -5201,6 +5362,11 @@ $ARGUMENTS</translation>
         <translation>提醒</translation>
     </message>
     <message>
+        <location filename="../src/composer/queue_model.cpp" line="36"/>
+        <source>Instructions</source>
+        <translation>指令</translation>
+    </message>
+    <message>
         <location filename="../src/composer/queue_model.cpp" line="32"/>
         <source>Summary</source>
         <translation>摘要</translation>
@@ -5218,6 +5384,46 @@ $ARGUMENTS</translation>
         <location filename="../src/composer/composer_model.cpp" line="731"/>
         <source>default</source>
         <translation>默认</translation>
+    </message>
+    <message>
+        <location filename="../src/composer/composer_model.cpp" line="1037"/>
+        <source>Show current goal</source>
+        <translation>查看当前目标</translation>
+    </message>
+    <message>
+        <location filename="../src/composer/composer_model.cpp" line="1038"/>
+        <source>Set goal text</source>
+        <translation>设置目标文本</translation>
+    </message>
+    <message>
+        <location filename="../src/composer/composer_model.cpp" line="1039"/>
+        <source>Append goal files</source>
+        <translation>追加目标文件</translation>
+    </message>
+    <message>
+        <location filename="../src/composer/composer_model.cpp" line="1040"/>
+        <source>Replace all goal files</source>
+        <translation>替换全部目标文件</translation>
+    </message>
+    <message>
+        <location filename="../src/composer/composer_model.cpp" line="1041"/>
+        <source>Remove goal files</source>
+        <translation>移除目标文件</translation>
+    </message>
+    <message>
+        <location filename="../src/composer/composer_model.cpp" line="1042"/>
+        <source>Clear goal, text, or files</source>
+        <translation>清除目标、文本或文件</translation>
+    </message>
+    <message>
+        <location filename="../src/composer/composer_model.cpp" line="1084"/>
+        <source>Clear goal text only</source>
+        <translation>仅清除目标文本</translation>
+    </message>
+    <message>
+        <location filename="../src/composer/composer_model.cpp" line="1085"/>
+        <source>Clear goal files only</source>
+        <translation>仅清除目标文件</translation>
     </message>
     <message>
         <location filename="../src/composer/composer_model.cpp" line="503"/>

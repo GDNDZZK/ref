@@ -103,7 +103,7 @@ public:
 	bool isForeground() const { return m_controller.isForeground(); }
 	// Shows the session's conversation: it replaces the model with the backend's snapshot.
 	// A tile watches (`foreground` false); the session in the window's main view is in the foreground.
-	QCoro::Task<refgui::client::Result<void>> attach(bool foreground);
+	QCoro::Task<refgui::client::Result<void>> attach(bool foreground, std::optional<refgui::proto::GoalUpdate> goal = std::nullopt);
 	QCoro::Task<refgui::client::Result<void>> detach();
 	// The bytes of a picture of this session, e.g. an attachment or a tool's image.
 	QCoro::Task<refgui::client::Result<QByteArray>> fetchImage(QString imageId);
@@ -121,6 +121,7 @@ public:
 	QString statusText() const;
 	QString title() const;
 	QString displayTitle() const;
+	const refgui::proto::SessionInfo& controllerInfo() const { return m_controller.info(); }
 	// The input box of this session.
 	refgui::composer::ComposerModel* composer() { return &m_composer; }
 	QString activity() const;

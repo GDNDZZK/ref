@@ -496,6 +496,7 @@ Item {
 			width: readOnlyQueueLoader.width
 			model: pane.session.composer.queue
 			readOnly: true
+			knownSessions: Workspace.knownSessions
 		}
 	}
 

@@ -8,6 +8,7 @@
 #include <QUrl>
 
 #include <type_traits>
+#include <utility>
 
 using refgui::client::Result;
 using refgui::proto::ModelRef;
@@ -108,6 +109,42 @@ void Workspace::setSessionCwd(const QString& sessionId, const QString& path, con
 		return;
 	}
 	perform(m_directory.setCwd(sessionId, path), wrap(cb), noPayload);
+}
+
+void Workspace::applyGoal(const QString& sessionId, std::optional<refgui::proto::SessionGoal> goal, const QString& okText)
+{
+	const std::optional<refgui::proto::SessionGoal> payload = goal && !goal->isEmpty() ? std::move(goal) : std::nullopt;
+	perform(m_directory.setGoal(sessionId, payload),
+	        [this, okText](bool ok, const QVariant& data) {
+		        toast(ok ? refgui::workspace::ToastLevel::Info : refgui::workspace::ToastLevel::Error, ok ? okText : data.toString());
+	        },
+	        noPayload);
+}
+
+std::optional<refgui::proto::SessionGoal> Workspace::takeStartupGoal()
+{
+	if(std::exchange(m_startupGoalConsumed, true))
+	{
+		return std::nullopt;
+	}
+	refgui::proto::SessionGoal goal{
+		.text = m_options.goalText.value_or(QString()),
+		.files = m_options.goalFiles,
+	};
+	return goal.isEmpty() ? std::nullopt : std::optional(std::move(goal));
+}
+
+std::optional<refgui::proto::GoalUpdate> Workspace::takeStartupGoalUpdate()
+{
+	if(std::exchange(m_startupGoalConsumed, true))
+	{
+		return std::nullopt;
+	}
+	refgui::proto::GoalUpdate update{
+		.text = m_options.goalText,
+		.files = m_options.goalFiles.isEmpty() ? std::nullopt : std::optional(m_options.goalFiles),
+	};
+	return update.isEmpty() ? std::nullopt : std::optional(std::move(update));
 }
 
 void Workspace::setModel(const QString& sessionId, const QString& provider, const QString& model, const QString& variant)

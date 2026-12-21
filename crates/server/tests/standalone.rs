@@ -125,6 +125,7 @@ impl Client {
             agent: None,
             model: None,
             name: Some(name.into()),
+            goal: None,
         };
         let res = self.call(create).await.unwrap();
         let id = res["session"]["id"].as_str().unwrap().to_string();
@@ -137,6 +138,7 @@ impl Client {
             session_id: session_id.into(),
             foreground: true,
             limit: None,
+            goal: None,
         };
         self.call(attach).await.unwrap()["snapshot"].clone()
     }

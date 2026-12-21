@@ -5,6 +5,7 @@
 //                                      reasoning -> reasoning block, tool -> tool block
 //                            then the message's error, if it ended in one
 //   compaction message    -> one compaction block
+//   instructions message  -> one instructions block (no meta row)
 //   every other message   -> ends with a meta block
 
 import type { Message, ModelRef, PermissionRequest, QuestionRequest } from '../proto/generated'
@@ -12,7 +13,9 @@ import { isFinalToolState } from './blocks.ts'
 import type {
   Block,
   CompactionBlock,
+  GoalContextView,
   ImageRef,
+  InstructionsBlock,
   MetaBlock,
   ToolBlock,
   UserBlock,
@@ -53,16 +56,25 @@ function imageRef(image: {
   return { id: image.id ?? null, name: image.name ?? null, mime: image.mime, size: image.size ?? null }
 }
 
-function userBlock(message: Message, context: BuildContext): UserBlock {
+function goalContextView(message: Message): GoalContextView | undefined {
+  const goal = message.goal_context
+  if (!goal) return undefined
+  const text = goal.text
+  const images = (goal.images ?? []).map(imageRef)
+  if (text === '' && images.length === 0) return undefined
+  return { text, images }
+}
+
+type NonInstructionSource = Exclude<Message['source'], { kind: 'instructions' }>
+
+function userBlock(message: Message, source: NonInstructionSource, context: BuildContext): UserBlock {
   const text = messageText(message)
-  const source = message.source.kind
-  const senderId =
-    message.source.kind === 'peer' || message.source.kind === 'spawn' ? message.source.from_id : undefined
-  const senderName =
-    message.source.kind === 'peer' || message.source.kind === 'spawn' ? message.source.from_name : undefined
-  const peerMessageId = message.source.kind === 'peer' ? message.source.msg_id || undefined : undefined
+  const kind = source.kind
+  const senderId = source.kind === 'peer' || source.kind === 'spawn' ? source.from_id : undefined
+  const senderName = source.kind === 'peer' || source.kind === 'spawn' ? source.from_name : undefined
+  const peerMessageId = source.kind === 'peer' ? source.msg_id || undefined : undefined
   const isOldestRow = context.isFirst && !context.hasOlderRows
-  const startsTurn = TURN_OPENING_SOURCES.includes(source) && !isOldestRow
+  const startsTurn = TURN_OPENING_SOURCES.includes(kind) && !isOldestRow
   return {
     kind: 'user',
     key: `${message.id}:user`,
@@ -70,7 +82,7 @@ function userBlock(message: Message, context: BuildContext): UserBlock {
     streaming: false,
     stale: context.stale,
     text,
-    source,
+    source: kind,
     senderId,
     senderName,
     peerMessageId,
@@ -78,6 +90,7 @@ function userBlock(message: Message, context: BuildContext): UserBlock {
     time: message.time,
     copyable: text !== '',
     images: message.parts.flatMap((part) => (part.type === 'image' ? [imageRef(part)] : [])),
+    goalContext: goalContextView(message),
   }
 }
 
@@ -91,6 +104,20 @@ function compactionBlock(message: Message, context: BuildContext): CompactionBlo
     text: messageText(message),
     time: message.time,
     last: context.lastCompaction,
+    goalContext: goalContextView(message),
+  }
+}
+
+function instructionsBlock(message: Message, paths: string[], context: BuildContext): InstructionsBlock {
+  return {
+    kind: 'instructions',
+    key: `${message.id}:instructions`,
+    messageId: message.id,
+    streaming: false,
+    stale: context.stale,
+    paths: [...paths],
+    text: messageText(message),
+    time: message.time,
   }
 }
 
@@ -99,7 +126,12 @@ function formatModelRef(ref: ModelRef): string {
   return ref.provider ? `${ref.provider}/${ref.model}` : ref.model
 }
 
-function metaBlock(message: Message, context: BuildContext, open: boolean): MetaBlock {
+function metaBlock(
+  message: Message,
+  source: NonInstructionSource,
+  context: BuildContext,
+  open: boolean,
+): MetaBlock {
   const { usage } = message
   return {
     kind: 'meta',
@@ -108,7 +140,7 @@ function metaBlock(message: Message, context: BuildContext, open: boolean): Meta
     streaming: open,
     stale: context.stale,
     role: message.role,
-    source: message.source.kind,
+    source: source.kind,
     time: message.time,
     timeEnd: message.time_end,
     agent: message.agent,
@@ -118,7 +150,7 @@ function metaBlock(message: Message, context: BuildContext, open: boolean): Meta
     tokensOut: usage?.output ?? 0,
     interrupted: isInterrupted(message),
     failed: message.error !== null && !isInterrupted(message),
-    canUndo: message.role === 'user' && message.source.kind === 'human',
+    canUndo: message.role === 'user' && source.kind === 'human',
     copyable: messageText(message) !== '',
   }
 }
@@ -208,7 +240,7 @@ function assistantBlocks(entry: MessageEntry, context: BuildContext): Block[] {
       text: message.error!,
     })
   }
-  blocks.push(metaBlock(message, context, open || pacing))
+  blocks.push(metaBlock(message, { kind: 'human' }, context, open || pacing))
   return blocks
 }
 
@@ -216,6 +248,11 @@ export function buildBlocks(entry: MessageEntry, context: BuildContext): Block[]
   const { message } = entry
   if (message.role === 'assistant') return assistantBlocks(entry, context)
   if (message.source.kind === 'compaction') return [compactionBlock(message, context)]
-  if (message.source.kind === 'peer' || message.source.kind === 'spawn') return [userBlock(message, context)]
-  return [userBlock(message, context), metaBlock(message, context, false)]
+  if (message.source.kind === 'instructions') {
+    return [instructionsBlock(message, message.source.paths, context)]
+  }
+  if (message.source.kind === 'peer' || message.source.kind === 'spawn') {
+    return [userBlock(message, message.source, context)]
+  }
+  return [userBlock(message, message.source, context), metaBlock(message, message.source, context, false)]
 }

@@ -292,10 +292,76 @@ describe('built-in commands', () => {
     workspace.focusTile('ses_1')
 
     expect(commands.available('ses_1').map((c) => c.id)).toEqual(['copy', 'thinking', 'details', 'zoom'])
+    expect(commands.find('goal')?.enabled?.('')).toBe(false)
+    expect(commands.find('goal')?.enabled?.('ses_1')).toBe(true)
+    expect(commands.find('goal')?.aliases).toEqual(['goals'])
     const paletteKey = new KeyboardEvent('keydown', { code: 'KeyP', ctrlKey: !IS_MAC, metaKey: IS_MAC })
     expect(commands.matchKey(paletteKey)).toBeUndefined()
     expect(commands.matchKey(new KeyboardEvent('keydown', { code: 'KeyZ', altKey: true }))?.id).toBe('zoom')
     await expect(commands.run('new')).rejects.toThrow('not available')
     await expect(commands.run('palette')).rejects.toThrow('not available')
+  })
+
+  it('runs /goal (/goals) subcommands and updates notices cleanly', async () => {
+    registerBuiltinCommands()
+    const commands = useCommandsStore()
+    const workspace = useWorkspaceStore()
+    const notices = useNoticesStore()
+
+    const baseSession = info({ id: 'ses_1', name: 'Alpha', goal: null })
+    workspace.onFrame({ kind: 'sessions', sessions: [baseSession] })
+    workspace.currentId = 'ses_1'
+
+    const setGoalSpy = vi.spyOn(workspace, 'setGoal').mockImplementation(async (id, goal) => {
+      const updated = info({ id, name: 'Alpha', goal: goal ?? null })
+      workspace.onFrame({ kind: 'event', session_id: id, event: { type: 'info', info: updated } })
+      return updated
+    })
+
+    await commands.runSlash('/goal', 'ses_1')
+    expect(notices.notices.at(-1)?.text).toBe('No goal is set for this session.')
+    await commands.runSlash('/goal show', 'ses_1')
+    expect(notices.notices.at(-1)?.text).toBe('No goal is set for this session.')
+    await commands.runSlash('/goals text Keep tests green', 'ses_1')
+    expect(setGoalSpy).toHaveBeenLastCalledWith('ses_1', { text: 'Keep tests green' })
+    expect(notices.notices.at(-1)?.text).toBe('Goal:\nText: Keep tests green\nFiles: (none)')
+
+    await commands.runSlash('/goal add README.md "docs/my spec.md" README.md', 'ses_1')
+    expect(setGoalSpy).toHaveBeenLastCalledWith('ses_1', {
+      text: 'Keep tests green',
+      files: ['README.md', 'docs/my spec.md'],
+    })
+    expect(notices.notices.at(-1)?.text).toBe(
+      'Goal:\nText: Keep tests green\nFiles:\n- README.md\n- docs/my spec.md',
+    )
+
+    await commands.runSlash('/goal files src/main.ts', 'ses_1')
+    expect(setGoalSpy).toHaveBeenLastCalledWith('ses_1', {
+      text: 'Keep tests green',
+      files: ['src/main.ts'],
+    })
+
+    await commands.runSlash('/goal rm main.ts', 'ses_1')
+    expect(setGoalSpy).toHaveBeenLastCalledWith('ses_1', { text: 'Keep tests green' })
+
+    await commands.runSlash('/goal add a.md', 'ses_1')
+    await commands.runSlash('/goal clear text', 'ses_1')
+    expect(setGoalSpy).toHaveBeenLastCalledWith('ses_1', { files: ['a.md'] })
+    expect(notices.notices.at(-1)?.text).toBe('Goal text cleared.')
+
+    await commands.runSlash('/goal clear files', 'ses_1')
+    expect(setGoalSpy).toHaveBeenLastCalledWith('ses_1', null)
+    expect(notices.notices.at(-1)?.text).toBe('Goal files cleared.')
+
+    await commands.runSlash('/goal text Final', 'ses_1')
+    await commands.runSlash('/goal clear', 'ses_1')
+    expect(setGoalSpy).toHaveBeenLastCalledWith('ses_1', null)
+    expect(notices.notices.at(-1)?.text).toBe('Goal cleared.')
+
+    await expect(commands.runSlash('/goal remove nonexistent.md', 'ses_1')).rejects.toThrow(
+      'Goal file is not in the current goal: nonexistent.md',
+    )
+    await expect(commands.runSlash('/goal show extra', 'ses_1')).rejects.toThrow('Usage: /goal show')
+    await expect(commands.runSlash('/goal unknown', 'ses_1')).rejects.toThrow('Unknown /goal subcommand')
   })
 })

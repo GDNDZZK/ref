@@ -339,7 +339,7 @@ private:
 
 	// Opening, closing and switching.
 	QCoro::Task<> openFirstSession();
-	QCoro::Task<Done> show(QString sessionId);
+	QCoro::Task<Done> show(QString sessionId, std::optional<refgui::proto::GoalUpdate> goal = std::nullopt);
 	QCoro::Task<> createAndShow(QString cwd, Reply reply);
 	QCoro::Task<> closeTask(QString sessionId);
 	QCoro::Task<> leaveCurrent(QString closedId);
@@ -446,6 +446,10 @@ private:
 	void runOnSession(const QString& sessionId, void (ChatSession::*method)());
 	QString currentEditableToken() const;
 	void runCustomCommand(const QString& name, const QString& args, const QString& sessionId);
+	std::optional<refgui::proto::SessionGoal> takeStartupGoal();
+	std::optional<refgui::proto::GoalUpdate> takeStartupGoalUpdate();
+	void runGoalCommand(const QString& sessionId, const QString& args);
+	void applyGoal(const QString& sessionId, std::optional<refgui::proto::SessionGoal> goal, const QString& okText);
 
 	refgui::cli::LaunchOptions m_options;
 	QString m_cwd;
@@ -502,6 +506,7 @@ private:
 	std::optional<refgui::client::Endpoint> m_temporaryBackend;
 	bool m_cliRemoteSource = false;
 	bool m_cliMockSource = false;
+	bool m_startupGoalConsumed = false;
 	refgui::proto::UpdateStatusInfo m_updateStatus;
 	bool m_updateCheckInFlight = false;
 	bool m_updateApplyInFlight = false;
