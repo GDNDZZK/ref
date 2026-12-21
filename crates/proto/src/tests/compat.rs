@@ -772,9 +772,18 @@ fn goal_fields_optional_and_roundtrip() {
         create_legacy.req,
         Request::CreateSession { goal: None, .. }
     ));
+    let create_json = serde_json::to_value(&create_legacy).unwrap();
+    assert!(create_json.get("goal").is_none());
     assert_eq!(
-        serde_json::to_value(&create_legacy).unwrap(),
-        json!({"id": 5, "op": "create_session", "cwd": "/home/user/project"})
+        create_json,
+        json!({
+            "id": 5,
+            "op": "create_session",
+            "cwd": "/home/user/project",
+            "agent": null,
+            "model": null,
+            "name": null,
+        })
     );
 
     let attach_legacy: ClientFrame = serde_json::from_value(json!({

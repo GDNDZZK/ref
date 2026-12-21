@@ -10867,6 +10867,17 @@ void TestMainWindow::instructionsBlockRendersDedicatedPillAndExpandsAsMarkdownWi
 void TestMainWindow::sessionToolGoalSectionRendersInCreateAndResumeWithoutWarnings()
 {
 	MainFixture f;
+	const auto makeToolPart = [](const QString& callId, const QString& name, const QJsonObject& input, const QString& output, const QJsonObject& meta) {
+		return QJsonObject{{u"type"_s, u"tool"_s},
+		                   {u"call_id"_s, callId},
+		                   {u"name"_s, name},
+		                   {u"purpose"_s, u"Cross session"_s},
+		                   {u"input"_s, input},
+		                   {u"state"_s, u"done"_s},
+		                   {u"output"_s, output},
+		                   {u"meta"_s, meta},
+		                   {u"time"_s, 1}};
+	};
 	f.fake.send({{u"kind"_s, u"event"_s},
 	             {u"session_id"_s, u"ses_a"_s},
 	             {u"event"_s, QJsonObject{{u"type"_s, u"message"_s},

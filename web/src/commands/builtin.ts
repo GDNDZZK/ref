@@ -45,9 +45,7 @@ function formatGoalNotice(goal: SessionGoal | null | undefined): string {
   const files = goal?.files ?? []
   if (text === '' && files.length === 0) return translate('command.goal.none')
   const textLine =
-    text === ''
-      ? translate('command.goal.summaryTextNone')
-      : translate('command.goal.summaryText', { text })
+    text === '' ? translate('command.goal.summaryTextNone') : translate('command.goal.summaryText', { text })
   const lines = [translate('command.goal.summaryTitle'), textLine]
   if (files.length === 0) {
     lines.push(translate('command.goal.summaryFilesNone'))

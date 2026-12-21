@@ -726,6 +726,7 @@ async fn goal_tool_respects_read_permissions_and_allows_user_set_and_deleted_kee
         },
     )
     .await;
+    let secret_canonical = canonical_string(&secret);
     std::fs::remove_file(&secret).unwrap();
     let updated = call(
         &hub,
@@ -734,7 +735,7 @@ async fn goal_tool_respects_read_permissions_and_allows_user_set_and_deleted_kee
             session_id: s.id.clone(),
             goal: Some(SessionGoal {
                 text: "v2".into(),
-                files: vec![canonical_string(&secret)],
+                files: vec![secret_canonical],
             }),
         },
     )
