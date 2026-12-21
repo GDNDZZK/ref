@@ -1,0 +1,154 @@
+{
+  "tag": "v0.3.0-rc.3",
+  "name": "v0.3.0-rc.3",
+  "published_at": "2026-12-21T20:24:34Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.3.0-rc.3",
+  "body": "# ref 0.3.0-rc.3\n\nChanges since `v0.3.0-rc.2`:\n\n- **Added Session Goals across the server, tools, CLI, TUI, WebUI, and GUI (protocol v6, SQLite schema v5).**\n  - **Inline text & live file/image attachments:** Bind free-form goal text and/or disk files (any UTF-8 text file or PNG/JPEG/GIF/WebP image) to a session. Goals are read fresh from disk (never cached) on the first user turn of every context epoch—at session start and after every compaction—with per-file/total budgets (64 KiB/128 KiB for text, 10 MiB/20 MiB for images), read-permission checks on model-initiated file bindings, and concise `<file ... omitted=\"...\">` notices when a file is oversized or unreadable.\n  - **CLI, slash command, and tools:** Added `--goal <TEXT>` and repeatable `--goal-file <PATH>` on `ref` and `ref-gui`; `/goal` (alias `/goals`) with `show`, `text`, `add`, `files`, `remove`/`rm`, and `clear [text|files]` plus full argument/path/bound-file completions across TUI, WebUI, and GUI; the built-in `goal` tool; and `goal_text`/`goal_files` parameters on `create_session` and `resume_session` (relative paths resolved against the caller's working directory).\n  - **UI presentation:** Goal injections render as collapsed-by-default indicators beneath user messages and compaction dividers, expanding lazily into monospace file path headers, omission badges, and Markdown prose across WebUI and GUI (with a compact muted hint in TUI). `create_session` and `resume_session` tool cards also display bound goal text and file chips across all three frontends.\n- **Added dynamic subdirectory `AGENTS.md` / `CLAUDE.md` loading on `read` (`ref-server`, `ref`, `ref-web`, `ref-gui`).**\n  - **Targeted discovery & epoch budgets:** Successful `read` calls automatically walk parent-to-child directories strictly under `cwd` to load subdirectory `AGENTS.md` / `CLAUDE.md` files while skipping external paths, `cwd`/ancestors, self-read instruction files, and build/vendor directories (`node_modules`, `.git`, `target`, `dist`, `build`, `.venv`).\n  - **Dedicated message source & UI:** Persisted as `MessageSource::Instructions` (separate from `Reminder`) with per-epoch deduplication and byte limits (64 KiB/file, 128 KiB/epoch) that reset cleanly after compaction and stay consistent across resume/`undo`. Rendered as a dedicated collapsed-by-default pill across TUI, WebUI, and GUI that expands lazily to path headers, omission badges, and Markdown content.\n- **Synchronized dynamic session titles across all three frontends (`ref`, `ref-web`, `ref-gui`).**\n  - \"Message from …\" / \"Created by …\" (`peer`/`spawn`) headers, queued message sender strips, and cross-session tool cards (`send_message`, `create_session`, `resume_session`, `close_session`, `read_session`, `context_window`) now display the session's current first-line title and update live when sessions are renamed.\n- **Rendered live compaction streams as Markdown (`ref-gui`).**\n  - Switched `CompactionStreamBlock` reasoning and summary views from plain text to Markdown (`TextEdit.MarkdownText`), aligning `ref-gui` with `ref-web` and `ref`.\n- **Reminded agents to update TODO before compacting (`ref-server`).**\n  - The recommended compaction threshold notice now advises updating the TODO list first if needed whenever the `todo` tool is enabled for the active agent.\n\n---\n\n# ref 0.3.0-rc.3（简体中文）\n\n相比 `v0.3.0-rc.2` 的本次改动：\n\n- **全栈新增会话目标（Session Goal，协议 v6 / SQLite schema v5）。**\n  - **内联文本与实时文件/图片绑定：** 支持为会话绑定目标文本及磁盘文件（任意 UTF-8 文本文件或 PNG/JPEG/GIF/WebP 图片）。系统在每个上下文周期（会话初始化及每次压缩后）的首条用户消息时实时从磁盘读取注入（永不缓存），内置文本（单文件 64 KiB / 总计 128 KiB）与图片（单文件 10 MiB / 总计 20 MiB）预算控制、模型侧路径 `read` 权限校验，以及超限/不可读时的 `<file ... omitted=\"...\">` 提示。\n  - **CLI、斜杠命令与工具：** 为 `ref` 与 `ref-gui` 新增 `--goal <TEXT>` 与可重复的 `--goal-file <PATH>` 启动参数；三端统一提供 `/goal`（别名 `/goals`）斜杠命令（`show` / `text` / `add` / `files` / `remove`/`rm` / `clear [text|files]`）与子命令、工作区路径及已绑定文件补全；新增内置 `goal` 工具，并在 `create_session` / `resume_session` 中支持 `goal_text` 与 `goal_files`（相对路径按调用方工作目录解析）。\n  - **界面展示：** Goal 注入在用户消息气泡与压缩分隔线下方以默认折叠胶囊展示，WebUI 与 GUI 展开后按等宽路径标题、省略状态徽章与 Markdown 渲染（TUI 展示轻量提示）；三端 `create_session` / `resume_session` 工具卡片同步展示目标文本与文件标签。\n- **新增 `read` 触发的子目录 `AGENTS.md` / `CLAUDE.md` 动态加载（`ref-server`、`ref`、`ref-web`、`ref-gui`）。**\n  - **精准发现与周期预算：** 仅在 `read` 工具成功读取文件时，沿 `cwd`（不含）到目标目录由父至子加载子目录指令文件，自动跳过外部路径、`cwd` 及祖先目录、正在直接读取的指令文件本身以及 `node_modules` / `.git` / `target` / `dist` / `build` / `.venv` 等目录。\n  - **专属消息类型与展示：** 通过独立的 `MessageSource::Instructions` 持久化（不复用 `Reminder`），以当前周期持久化消息为唯一事实源实现去重与字节预算（单文件 64 KiB / 周期 128 KiB），压缩后自动重置并在恢复/`undo` 后保持一致；三端均提供专属默认折叠胶囊，WebUI 与 GUI 展开后渲染完整路径、省略徽章与 Markdown 内容。\n- **三端统一动态同步会话标题（`ref`、`ref-web`、`ref-gui`）。**\n  - \"来自 xxx 的消息\" / \"由 xxx 创建\"（`peer`/`spawn`）消息头、队列发送方提示以及跨会话工具卡片（`send_message`、`create_session`、`resume_session`、`close_session`、`read_session`、`context_window`）统一展示会话最新首行标题，并在会话重命名时实时更新。\n- **GUI 压缩流式输出支持 Markdown 渲染（`ref-gui`）。**\n  - 将 `CompactionStreamBlock` 的思考过程与压缩摘要视图切换为 Markdown 渲染（`TextEdit.MarkdownText`），与 WebUI、TUI 体验保持一致。\n- **推荐压缩提醒增加更新 TODO 建议（`ref-server`）。**\n  - 当上下文达到推荐压缩阈值且当前智能体启用了 `todo` 工具时，提醒文案自动建议在需要时先更新 TODO 列表再执行压缩。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.3.0-rc.3-aarch64-apple-darwin.tar.gz",
+      "size": 73902230,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.3/ref-all-v0.3.0-rc.3-aarch64-apple-darwin.tar.gz",
+      "sha256": "f6565ff59fb03fbf997bcda7b0e349b82d37666f15a795103b42265cea01d860"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.3-aarch64-pc-windows-msvc.zip",
+      "size": 64844523,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.3/ref-all-v0.3.0-rc.3-aarch64-pc-windows-msvc.zip",
+      "sha256": "0ae6de010d707a618c4c39f700d6252e240ed39ddf26b5f7200bceca19929ead"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.3-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 79383651,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.3/ref-all-v0.3.0-rc.3-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "04233668f3468b43d9472a856993ef3e7d9329ed56fab1f5ede53ce0600df0f9"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.3-x86_64-apple-darwin.tar.gz",
+      "size": 75814095,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.3/ref-all-v0.3.0-rc.3-x86_64-apple-darwin.tar.gz",
+      "sha256": "9ed21d70098a127c949474781d41a4f6e9411cbdd1a877c55adc9c3b8c108b95"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.3-x86_64-pc-windows-msvc.zip",
+      "size": 62928523,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.3/ref-all-v0.3.0-rc.3-x86_64-pc-windows-msvc.zip",
+      "sha256": "39110e6cdfa98139f889732197a12def2811399135f844200f742acec6965114"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.3-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 80529461,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.3/ref-all-v0.3.0-rc.3-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "41542fd0d4d08fb70de89c96d013fc41092431b4dc55a2b74ab8e4f3db282601"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.3-aarch64-apple-darwin.tar.gz",
+      "size": 62264934,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.3/ref-gui-v0.3.0-rc.3-aarch64-apple-darwin.tar.gz",
+      "sha256": "feb7f3d9b811d429c7a7108db101cfe111d2c46463d67cc3b724acbccd6fb5ca"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.3-aarch64-pc-windows-msvc.zip",
+      "size": 53588829,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.3/ref-gui-v0.3.0-rc.3-aarch64-pc-windows-msvc.zip",
+      "sha256": "4d4dd2c3096cc460ac161ca42a92557d56a68710ae4a4d2124adeef7b1d8c9ba"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.3-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 67249987,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.3/ref-gui-v0.3.0-rc.3-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "40e86cd453e2dcf5b4eb699b9b1da3245e46c3ae0f1eca81762885ee1bd23055"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.3-x86_64-apple-darwin.tar.gz",
+      "size": 63585026,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.3/ref-gui-v0.3.0-rc.3-x86_64-apple-darwin.tar.gz",
+      "sha256": "140509c755626a55ae4d8d623edb05ab88b6caff2341a96445c9facb540f1740"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.3-x86_64-pc-windows-msvc.zip",
+      "size": 51390927,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.3/ref-gui-v0.3.0-rc.3-x86_64-pc-windows-msvc.zip",
+      "sha256": "583073d98dbcf6e35f994f59e2fd16cb929ffefa38c87db073946686a9666113"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.3-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 67876297,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.3/ref-gui-v0.3.0-rc.3-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "e4add1498aebb0b7f8c93152d71749a6619fcdb827ec80a5172e0e5917fb2e5c"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.3-aarch64-apple-darwin.tar.gz",
+      "size": 15202445,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.3/ref-tui-v0.3.0-rc.3-aarch64-apple-darwin.tar.gz",
+      "sha256": "d357f517589ee88f3bf83117db775ae7ae55373c4a377ea177b76fd5a95a136b"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.3-aarch64-pc-windows-msvc.zip",
+      "size": 14878354,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.3/ref-tui-v0.3.0-rc.3-aarch64-pc-windows-msvc.zip",
+      "sha256": "eea590cddf6b9da87b3dce648438a1b608d49d4d36f206a6825fd0335909492f"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.3-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 15968352,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.3/ref-tui-v0.3.0-rc.3-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "7ee25dce44009e084c6f09c6c6e3ce416285a874119ce5def4071e41ebb262bf"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.3-x86_64-apple-darwin.tar.gz",
+      "size": 16284355,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.3/ref-tui-v0.3.0-rc.3-x86_64-apple-darwin.tar.gz",
+      "sha256": "36e5b2334b25bea2587dccf79ff60dc4598d6654c8765d82c5e2cbe8400e8776"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.3-x86_64-pc-windows-msvc.zip",
+      "size": 15795495,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.3/ref-tui-v0.3.0-rc.3-x86_64-pc-windows-msvc.zip",
+      "sha256": "c6cb30d01239fb73cdf6d9bc3796a737ebc627fa83696d4b18338dd0622b9f52"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.3-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 16911875,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.3/ref-tui-v0.3.0-rc.3-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "dcbe5120540634da57e3181c5fce3a39c4973811de53e450909c277d7ab566bd"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.3-aarch64-apple-darwin.tar.gz",
+      "size": 19626938,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.3/ref-web-v0.3.0-rc.3-aarch64-apple-darwin.tar.gz",
+      "sha256": "03922b6bab04a65018b429e038e3f08ed2f3564519d8bacb877143e289a88ce5"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.3-aarch64-pc-windows-msvc.zip",
+      "size": 19232838,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.3/ref-web-v0.3.0-rc.3-aarch64-pc-windows-msvc.zip",
+      "sha256": "c0b7993f2bd44fb2181736e07b3895c24da3436525298743455a44a049fad5a6"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.3-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 19962049,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.3/ref-web-v0.3.0-rc.3-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "99b08d21fc3d1a151c57bb6b1a901f3661bc37f576ea7c18b2c4faa97e0cff29"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.3-x86_64-apple-darwin.tar.gz",
+      "size": 20496735,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.3/ref-web-v0.3.0-rc.3-x86_64-apple-darwin.tar.gz",
+      "sha256": "593672bd3695a133ed28e37ea6af3ca4e1d805a555256d45d353e5dbca2288eb"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.3-x86_64-pc-windows-msvc.zip",
+      "size": 19994013,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.3/ref-web-v0.3.0-rc.3-x86_64-pc-windows-msvc.zip",
+      "sha256": "7babfae584bf6ac9acbb2fa676b352810bdf7e39e03844683b50e55e873ffee5"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.3-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 20904917,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.3/ref-web-v0.3.0-rc.3-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "d4ff9769e9a934aec2ab71c0def1a4fb6d94f52a38c5ddc023f698c25f693eb7"
+    }
+  ]
+}
