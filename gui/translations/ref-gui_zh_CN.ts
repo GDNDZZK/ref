@@ -4,29 +4,59 @@
 <context>
     <name>AgentsDialog</name>
     <message>
-        <location filename="../src/app/AgentsDialog.qml" line="15"/>
+        <location filename="../src/app/AgentsDialog.qml" line="61"/>
         <source>Switch agent</source>
         <translation>切换智能体</translation>
     </message>
     <message>
-        <location filename="../src/app/AgentsDialog.qml" line="21"/>
+        <location filename="../src/app/AgentsDialog.qml" line="67"/>
         <source>Search agents</source>
         <translation>搜索智能体</translation>
     </message>
     <message>
-        <location filename="../src/app/AgentsDialog.qml" line="22"/>
+        <location filename="../src/app/AgentsDialog.qml" line="68"/>
         <source>No agents configured</source>
         <translation>未配置智能体</translation>
     </message>
     <message>
-        <location filename="../src/app/AgentsDialog.qml" line="22"/>
+        <location filename="../src/app/AgentsDialog.qml" line="68"/>
         <source>Nothing found</source>
         <translation>没有找到</translation>
     </message>
     <message>
-        <location filename="../src/app/AgentsDialog.qml" line="23"/>
+        <location filename="../src/app/AgentsDialog.qml" line="69"/>
         <source>Open configuration…</source>
         <translation>打开配置…</translation>
+    </message>
+    <message>
+        <location filename="../src/app/AgentsDialog.qml" line="12"/>
+        <source>Default agent with full tool access.</source>
+        <translation>默认智能体，拥有完整工具权限。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/AgentsDialog.qml" line="16"/>
+        <source>Analysis and planning; can only create or edit Markdown (.md) files.</source>
+        <translation>分析与规划；仅可创建或编辑 Markdown（.md）文件。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/AgentsDialog.qml" line="20"/>
+        <source>General-purpose agent for multi-step tasks; runs in its own session.</source>
+        <translation>适用于多步骤任务的通用智能体，在独立会话中运行。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/AgentsDialog.qml" line="24"/>
+        <source>Fast read-only agent for finding files, searching code, and answering codebase questions.</source>
+        <translation>快速只读智能体，用于查找文件、搜索代码和解答代码库问题。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/AgentsDialog.qml" line="31"/>
+        <source>Configures and updates ref itself: manages ref.json, profiles.json &amp; remote subscriptions, skills, MCP servers, providers, permissions, delays, custom agents, commands, release notes, and self-updates.</source>
+        <translation>配置与更新 ref 自身：管理 ref.json、profiles.json 与远程订阅、技能、MCP 服务器、供应商、权限、延迟、自定义智能体、命令、发布说明和自更新。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/AgentsDialog.qml" line="35"/>
+        <source>Summarizes the conversation when the context is compacted (/compact, automatic).</source>
+        <translation>在上下文压缩（/compact 或自动压缩）时总结对话内容。</translation>
     </message>
 </context>
 <context>
@@ -5155,6 +5185,21 @@ $ARGUMENTS</translation>
         <location filename="../src/app/UserBlock.qml" line="38"/>
         <source>Goal injected · %1 images</source>
         <translation>已注入目标 · %1 张图片</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UserBlock.qml" line="282"/>
+        <source>Goal</source>
+        <translation>目标</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UserBlock.qml" line="46"/>
+        <source>1 image</source>
+        <translation>1 张图片</translation>
+    </message>
+    <message>
+        <location filename="../src/app/UserBlock.qml" line="47"/>
+        <source>%1 images</source>
+        <translation>%1 张图片</translation>
     </message>
     <message>
         <location filename="../src/app/UserBlock.qml" line="624"/>

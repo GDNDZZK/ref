@@ -8,6 +8,7 @@ import type { SessionChoice, SlashCommand } from '../composer/completion.ts'
 import { HISTORY_STORAGE_KEY, StoredPromptHistory } from '../composer/historyStorage.ts'
 import { labelText } from '../commands/label.ts'
 import { translate } from '../i18n/index.ts'
+import { localizeAgentDescription } from '../i18n/builtinAgentDescription.ts'
 import type { ChatSession } from '../model/chatSession.ts'
 import { useCommandsStore } from './commands.ts'
 import { useConnectionStore } from './connection.ts'
@@ -71,7 +72,7 @@ export const useComposerStore = defineStore('composer', () => {
       agents: () =>
         (connection.config?.agents ?? [])
           .filter((a) => a.creatable)
-          .map((a) => ({ name: a.name, description: a.description })),
+          .map((a) => ({ name: a.name, description: localizeAgentDescription(a.name, a.description) })),
       variants: () => {
         const modelRef = workspace.infoOf(sessionId)?.model
         const info = connection.config?.models.find(

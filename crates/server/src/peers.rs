@@ -122,7 +122,7 @@ pub(crate) fn spawn_defs() -> Vec<ToolDef> {
                 "cwd": {"type": "string", "description": "Working directory (default: yours; relative paths resolve against yours)."},
                 "must_report": {"type": "boolean", "description": "Require reporting back via send_message (default true)."},
                 "goal_text": {"type": "string", "description": "Optional inline session goal text injected at session start and after each compaction."},
-                "goal_files": {"type": "array", "items": {"type": "string"}, "description": "Optional UTF-8 text or image (PNG/JPEG/GIF/WebP) file paths read fresh from disk and injected with the goal. Relative paths resolve against the calling session's cwd."}
+                "goal_files": {"type": "array", "items": {"type": "string"}, "description": "Optional Markdown (.md) or image (PNG/JPEG/GIF/WebP) file paths read fresh from disk and injected with the goal. Relative paths resolve against the calling session's cwd."}
             }, "required": ["name", "agent", "prompt"]}),
         ),
         def(
@@ -139,7 +139,7 @@ pub(crate) fn spawn_defs() -> Vec<ToolDef> {
                 "session": {"type": "string", "description": "Session name or id (see list_sessions with history: true)."},
                 "prompt": {"type": "string", "description": "Optional plain-text message to send after resuming."},
                 "goal_text": {"type": "string", "description": "Optional inline session goal text to update on the resumed session (takes effect after the next compaction)."},
-                "goal_files": {"type": "array", "items": {"type": "string"}, "description": "Optional UTF-8 text or image (PNG/JPEG/GIF/WebP) file paths to replace the resumed session's goal files. Relative paths resolve against the calling session's cwd."}
+                "goal_files": {"type": "array", "items": {"type": "string"}, "description": "Optional Markdown (.md) or image (PNG/JPEG/GIF/WebP) file paths to replace the resumed session's goal files. Relative paths resolve against the calling session's cwd."}
             }, "required": ["session"]}),
         ),
     ]

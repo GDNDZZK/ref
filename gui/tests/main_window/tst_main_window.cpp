@@ -10654,6 +10654,15 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 	                                                               {u"time"_s, 200},
 	                                                               {u"goal_context"_s, goalCtx},
 	                                                               {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"hello"_s}}}}}}}}});
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_a"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"message"_s},
+	                                      {u"message"_s, QJsonObject{{u"id"_s, u"u_spawn_goal"_s},
+	                                                               {u"role"_s, u"user"_s},
+	                                                               {u"time"_s, 210},
+	                                                               {u"source"_s, QJsonObject{{u"kind"_s, u"spawn"_s}, {u"from_id"_s, u"ses_b"_s}, {u"from_name"_s, u"beta"_s}}},
+	                                                               {u"goal_context"_s, goalCtx},
+	                                                               {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"spawn task"_s}}}}}}}}});
 
 	QQmlEngine engine;
 	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
@@ -10758,6 +10767,40 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 	QVERIFY(fileDoc && fileDoc->textDocument());
 	QTRY_VERIFY(fileDoc->textDocument()->toPlainText().contains(u"Spec"_s));
 	QVERIFY(!fileDoc->textDocument()->toPlainText().contains(u"<file"_s));
+
+	QQuickItem* spawnBlock = nullptr;
+	QTRY_VERIFY([&] {
+		spawnBlock = findItem(window->contentItem(), [](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("UserBlock_QMLTYPE")
+			       && item->property("messageId").toString() == u"u_spawn_goal"_s;
+		});
+		return spawnBlock != nullptr;
+	}());
+	QQuickItem* spawnIndicator = findByName(spawnBlock, u"goalContextIndicator"_s);
+	QQuickItem* spawnHeaderIcon = findByName(spawnBlock, u"sessionHeaderGoalIcon"_s);
+	QQuickItem* spawnToggle = findByName(spawnBlock, u"sessionMessageToggle"_s);
+	QVERIFY(spawnIndicator && spawnHeaderIcon && spawnToggle);
+	QVERIFY(!spawnIndicator->isVisible());
+	QVERIFY(spawnHeaderIcon->isVisible());
+	QCOMPARE(findByName(spawnBlock, u"embeddedGoalSection"_s), nullptr);
+	QCOMPARE(findByName(spawnBlock, u"goalContextText"_s), nullptr);
+
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, spawnToggle->mapToScene(QPointF(spawnToggle->width() - 8.0, spawnToggle->height() / 2.0)).toPoint());
+	QQuickItem* embeddedSection = nullptr;
+	QList<QQuickItem*> spawnGoalProses;
+	QList<QQuickItem*> spawnGoalPaths;
+	QTRY_VERIFY([&] {
+		embeddedSection = findByName(spawnBlock, u"embeddedGoalSection"_s);
+		spawnGoalProses = findAllVisibleByName(spawnBlock, u"goalContextText"_s);
+		spawnGoalPaths = findAllVisibleByName(spawnBlock, u"goalEntryPath"_s);
+		return embeddedSection && embeddedSection->isVisible() && spawnGoalProses.size() == 2 && spawnGoalPaths.size() == 1;
+	}());
+	QVERIFY(!spawnIndicator->isVisible());
+	QCOMPARE(spawnGoalPaths.at(0)->property("text").toString(), u"/repo/spec&plan.md"_s);
+	QCOMPARE(spawnGoalProses.at(0)->property("textFormat").toInt(), static_cast<int>(Qt::MarkdownText));
+	auto* spawnTextDoc = spawnGoalProses.at(0)->property("textDocument").value<QQuickTextDocument*>();
+	QVERIFY(spawnTextDoc && spawnTextDoc->textDocument());
+	QTRY_VERIFY(hasBold(spawnTextDoc->textDocument(), u"Important"_s));
 	QVERIFY2(warningSpy.isEmpty(), "Goal injection panel emitted QML warnings");
 }
 

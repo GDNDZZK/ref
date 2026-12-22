@@ -32,7 +32,7 @@ pub(crate) const RELOAD_CONFIG: &str = "reload_config";
 pub(crate) const MCP_STATUS: &str = "mcp_status";
 pub(crate) const REF_UPDATE: &str = "ref_update";
 
-const GOAL_DESC: &str = "Inspect or update this session's goal (inline text and/or attached UTF-8 text or image files). Attached files and images are read fresh from disk and injected into the first user prompt when a session starts and after each context compaction. Updates only return the latest goal configuration; when a conversation is already underway, changes take effect after the next compaction.";
+const GOAL_DESC: &str = "Inspect or update this session's goal (inline text and/or attached Markdown (.md) or image files). Attached files and images are read fresh from disk and injected into the first user prompt when a session starts and after each context compaction. Updates only return the latest goal configuration; when a conversation is already underway, changes take effect after the next compaction.";
 const GOAL_ACTIONS: [&str; 5] = ["get", "set", "add_files", "remove_files", "clear"];
 
 const REF_UPDATE_DESC: &str = "Manage ref updates: inspect update status (`status`), check GitHub for updates (`check`), browse paginated releases (`releases`), read complete release notes/changelog for any version via `action=\"notes\"`, and install an update (`apply`). CRITICAL: Never call `action=\"apply\"` without first showing the target version and key release notes to the user and obtaining explicit user confirmation.";
@@ -160,7 +160,7 @@ fn harness_defs() -> Vec<ToolDef> {
                     "action": {
                         "type": "string",
                         "enum": GOAL_ACTIONS,
-                        "description": "Operation: 'get' (show current goal), 'set' (replace text and/or files), 'add_files' (append validated UTF-8 text or image files), 'remove_files' (remove files by path, canonical path, or unique filename), or 'clear' (remove goal text and files)."
+                        "description": "Operation: 'get' (show current goal), 'set' (replace text and/or files), 'add_files' (append Markdown (.md) or image files), 'remove_files' (remove files by path, canonical path, or unique filename), or 'clear' (remove goal text and files)."
                     },
                     "text": {
                         "type": "string",
@@ -169,7 +169,7 @@ fn harness_defs() -> Vec<ToolDef> {
                     "files": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "UTF-8 text file or image (PNG/JPEG/GIF/WebP) paths, relative to session cwd or absolute."
+                        "description": "Markdown (.md) or image (PNG/JPEG/GIF/WebP) file paths, relative to session cwd or absolute."
                     }
                 },
                 "required": ["action"]

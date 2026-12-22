@@ -1007,5 +1007,27 @@
     "waitingHint": "Live sessions will appear here automatically as they start.",
     "waitingApproval": "Waiting for the owner to approve",
     "waitingAnswer": "Waiting for the owner to answer"
+  },
+  "agent": {
+    "builtin": {
+      "build": {
+        "description": "Default agent with full tool access."
+      },
+      "plan": {
+        "description": "Analysis and planning; can only create or edit Markdown (.md) files."
+      },
+      "general": {
+        "description": "General-purpose agent for multi-step tasks; runs in its own session."
+      },
+      "explore": {
+        "description": "Fast read-only agent for finding files, searching code, and answering codebase questions."
+      },
+      "ref": {
+        "description": "Configures and updates ref itself: manages ref.json, profiles.json & remote subscriptions, skills, MCP servers, providers, permissions, delays, custom agents, commands, release notes, and self-updates."
+      },
+      "compaction": {
+        "description": "Summarizes the conversation when the context is compacted (/compact, automatic)."
+      }
+    }
   }
 }

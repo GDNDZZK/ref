@@ -9,13 +9,16 @@
 
 #include <QBuffer>
 #include <QClipboard>
+#include <QCoreApplication>
 #include <QGuiApplication>
 #include <QFileInfo>
 #include <QImage>
 #include <QJsonArray>
 #include <QMimeData>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTemporaryDir>
+#include <QTranslator>
 #include <QtTest>
 
 #include <memory>
@@ -71,8 +74,9 @@ QJsonObject queuedMessage(const QString& id, const QString& text)
 
 struct Fixture
 {
-	Fixture()
-		: connection(Backend::Source(Backend::Mode::Remote{{fake.url(), u"token"_s}}), u"/work"_s)
+	explicit Fixture(QJsonObject customConfig = configJson())
+		: configReply(std::move(customConfig))
+		, connection(Backend::Source(Backend::Mode::Remote{{fake.url(), u"token"_s}}), u"/work"_s)
 		, backend(connection.backend())
 		, config(connection)
 		, controller(backend)
@@ -107,7 +111,7 @@ struct Fixture
 		}
 		else if(op == u"get_config"_s)
 		{
-			fake.respond(request, configJson());
+			fake.respond(request, configReply);
 		}
 		else if(op == u"prompt"_s)
 		{
@@ -230,6 +234,7 @@ struct Fixture
 	}
 
 	FakeBackend fake;
+	QJsonObject configReply;
 	workspace::Connection connection;
 	Backend& backend;
 	workspace::BackendConfig config;
@@ -302,6 +307,7 @@ private slots:
 	void attachmentModelExposesSizeAndLightboxItems();
 	void completionChangedEmitsOnceBeforeModelReset();
 	void goalSlashCompletionsCoverSubcommandsFilesRemoveAndClear();
+	void agentArgCompletionLocalizesBuiltinDefaultsAndKeepsOverrides();
 };
 void TestComposerModel::labelsFollowTheSessionAndTheConfiguration()
 {
@@ -1621,6 +1627,77 @@ void TestComposerModel::goalSlashCompletionsCoverSubcommandsFilesRemoveAndClear(
 	// /goal clear offers text and files.
 	f.type(u"/goal clear "_s);
 	QCOMPARE(values(), (QStringList{u"text"_s, u"files"_s}));
+}
+
+void TestComposerModel::agentArgCompletionLocalizesBuiltinDefaultsAndKeepsOverrides()
+{
+	class AgentsTranslator final : public QTranslator
+	{
+	public:
+		bool isEmpty() const override { return false; }
+		QString translate(const char* context, const char* sourceText, const char* disambiguation = nullptr, int n = -1) const override
+		{
+			Q_UNUSED(disambiguation);
+			Q_UNUSED(n);
+			if(QLatin1StringView(context) != "AgentsDialog"_L1)
+			{
+				return {};
+			}
+			const QLatin1StringView src(sourceText);
+			if(src == "Default agent with full tool access."_L1)
+			{
+				return u"默认智能体，拥有完整工具权限。"_s;
+			}
+			if(src == "Configures and updates ref itself: manages ref.json, profiles.json & remote subscriptions, skills, MCP servers, providers, permissions, delays, custom agents, commands, release notes, and self-updates."_L1)
+			{
+				return u"配置与更新 ref 自身：管理 ref.json、profiles.json 与远程订阅、技能、MCP 服务器、供应商、权限、延迟、自定义智能体、命令、发布说明和自更新。"_s;
+			}
+			return {};
+		}
+	};
+
+	const QJsonObject customConfig{
+		{u"config"_s,
+		 QJsonObject{
+			 {u"agents"_s,
+			  QJsonArray{
+				  QJsonObject{{u"name"_s, u"build"_s}, {u"description"_s, u"  Default agent with full tool access.  "_s}},
+				  QJsonObject{{u"name"_s, u"plan"_s}, {u"description"_s, u"Custom plan override"_s}},
+				  QJsonObject{{u"name"_s, u"ref"_s}, {u"description"_s, u"Configures and updates ref itself: manages ref.json, skills, MCP servers, providers, permissions, delays, custom agents, commands, release notes, and self-updates."_s}},
+				  QJsonObject{{u"name"_s, u"reviewer"_s}, {u"description"_s, u"Default agent with full tool access."_s}}}},
+			 {u"default_agent"_s, u"build"_s},
+			 {u"models"_s,
+			  QJsonArray{QJsonObject{{u"provider"_s, u"p"_s},
+			                         {u"provider_name"_s, u"Provider"_s},
+			                         {u"id"_s, u"m"_s},
+			                         {u"name"_s, u"Model M"_s},
+			                         {u"variants"_s, QJsonArray{u"low"_s, u"high"_s}}}}},
+			 {u"commands"_s, QJsonArray()}}}};
+
+	AgentsTranslator translator;
+	QCoreApplication::installTranslator(&translator);
+	const auto cleanupTranslator = qScopeGuard([&translator] { QCoreApplication::removeTranslator(&translator); });
+
+	Fixture f(customConfig);
+	f.type(u"/agent "_s);
+	QCOMPARE(f.composer.completions()->rowCount(), 4);
+	QCOMPARE(f.composer.completions()->index(0, 0).data(composer::CompletionItemModel::DetailRole).toString(),
+	         u"默认智能体，拥有完整工具权限。"_s);
+	QCOMPARE(f.composer.completions()->index(1, 0).data(composer::CompletionItemModel::DetailRole).toString(),
+	         u"Custom plan override · active"_s);
+	QCOMPARE(f.composer.completions()->index(2, 0).data(composer::CompletionItemModel::DetailRole).toString(),
+	         u"配置与更新 ref 自身：管理 ref.json、profiles.json 与远程订阅、技能、MCP 服务器、供应商、权限、延迟、自定义智能体、命令、发布说明和自更新。"_s);
+	QCOMPARE(f.composer.completions()->index(3, 0).data(composer::CompletionItemModel::DetailRole).toString(),
+	         u"Default agent with full tool access."_s);
+
+	// Filtering matches both localized Chinese and original English description.
+	f.type(u"/agent 远程订阅"_s);
+	QCOMPARE(f.composer.completions()->rowCount(), 1);
+	QCOMPARE(f.composer.completions()->index(0, 0).data(composer::CompletionItemModel::ValueRole).toString(), u"ref"_s);
+
+	f.type(u"/agent skills"_s);
+	QCOMPARE(f.composer.completions()->rowCount(), 1);
+	QCOMPARE(f.composer.completions()->index(0, 0).data(composer::CompletionItemModel::ValueRole).toString(), u"ref"_s);
 }
 
 QTEST_MAIN(TestComposerModel)

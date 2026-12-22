@@ -8,6 +8,7 @@
 
 #include <QBuffer>
 #include <QClipboard>
+#include <QCoreApplication>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QImage>
@@ -31,6 +32,63 @@ Q_LOGGING_CATEGORY(lcComposer, "refgui.composer")
 const QString ShellPrefix = u"!"_s;
 const QString PngMime = u"image/png"_s;
 const QString PastedImageName = u"clipboard.png"_s;
+
+QString localizedBuiltinAgentDescription(const QString& name, const QString& description)
+{
+	const QString trimmed = description.trimmed();
+	if(name == u"build"_s)
+	{
+		if(trimmed == u"Default agent with full tool access."_s)
+		{
+			return QCoreApplication::translate("AgentsDialog", "Default agent with full tool access.");
+		}
+		return description;
+	}
+	if(name == u"plan"_s)
+	{
+		if(trimmed == u"Analysis and planning; can only create or edit Markdown (.md) files."_s)
+		{
+			return QCoreApplication::translate("AgentsDialog", "Analysis and planning; can only create or edit Markdown (.md) files.");
+		}
+		return description;
+	}
+	if(name == u"general"_s)
+	{
+		if(trimmed == u"General-purpose agent for multi-step tasks; runs in its own session."_s)
+		{
+			return QCoreApplication::translate("AgentsDialog", "General-purpose agent for multi-step tasks; runs in its own session.");
+		}
+		return description;
+	}
+	if(name == u"explore"_s)
+	{
+		if(trimmed == u"Fast read-only agent for finding files, searching code, and answering codebase questions."_s)
+		{
+			return QCoreApplication::translate("AgentsDialog", "Fast read-only agent for finding files, searching code, and answering codebase questions.");
+		}
+		return description;
+	}
+	if(name == u"ref"_s)
+	{
+		if(trimmed == u"Configures and updates ref itself: manages ref.json, profiles.json & remote subscriptions, skills, MCP servers, providers, permissions, delays, custom agents, commands, release notes, and self-updates."_s
+		   || trimmed == u"Configures and updates ref itself: manages ref.json, skills, MCP servers, providers, permissions, delays, custom agents, commands, release notes, and self-updates."_s)
+		{
+			return QCoreApplication::translate(
+				"AgentsDialog",
+				"Configures and updates ref itself: manages ref.json, profiles.json & remote subscriptions, skills, MCP servers, providers, permissions, delays, custom agents, commands, release notes, and self-updates.");
+		}
+		return description;
+	}
+	if(name == u"compaction"_s)
+	{
+		if(trimmed == u"Summarizes the conversation when the context is compacted (/compact, automatic)."_s)
+		{
+			return QCoreApplication::translate("AgentsDialog", "Summarizes the conversation when the context is compacted (/compact, automatic).");
+		}
+		return description;
+	}
+	return description;
+}
 
 QList<proto::ImageData> imageData(const QList<proto::NamedImage>& images)
 {
@@ -996,13 +1054,17 @@ void ComposerModel::updateAgentArgCompletion(const QString& query)
 	const QString cur = agentName();
 	for(const proto::AgentInfo& a : m_config.config().agents)
 	{
+		const QString localized = localizedBuiltinAgentDescription(a.name, a.description);
 		const bool isPrefix = a.name.startsWith(query, Qt::CaseInsensitive);
-		const bool isSub = isPrefix || a.name.contains(query, Qt::CaseInsensitive) || a.description.contains(query, Qt::CaseInsensitive);
+		const bool isSub = isPrefix
+		                   || a.name.contains(query, Qt::CaseInsensitive)
+		                   || localized.contains(query, Qt::CaseInsensitive)
+		                   || a.description.contains(query, Qt::CaseInsensitive);
 		if(!isSub)
 		{
 			continue;
 		}
-		QString detail = a.description;
+		QString detail = localized;
 		if(a.name == cur)
 		{
 			detail = detail.isEmpty() ? tr("active") : detail + u" · "_s + tr("active");

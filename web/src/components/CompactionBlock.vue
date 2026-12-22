@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // The message that summarizes the earlier conversation: a divider with a pill in the middle.
 // A click unfolds the summary.
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { CompactionBlock } from '../model/blocks.ts'
 import { formatClock } from '../model/format.ts'
@@ -11,11 +11,18 @@ import GoalInjectionHint from './GoalInjectionHint.vue'
 import Icon from './Icon.vue'
 import RichContent from './RichContent.vue'
 
-defineProps<{ block: CompactionBlock }>()
+const props = defineProps<{ block: CompactionBlock }>()
 
 const { t } = useI18n()
 const expanded = ref(false)
 const opened = ref(false) // the summary is rendered on first unfold
+const goalSummaryTooltip = computed(() => {
+  const goal = props.block.goalContext
+  if (!goal) return ''
+  if (goal.images.length === 0) return t('goal.injected')
+  const images = t('goal.imagesAttached', { count: goal.images.length }, goal.images.length)
+  return `${t('goal.injected')} · ${images}`
+})
 function toggle(): void {
   expanded.value = !expanded.value
   opened.value ||= expanded.value
@@ -30,12 +37,28 @@ function toggle(): void {
         <Icon icon="history-16" />
         <span class="title">{{ t('compaction.title') }}</span>
         <span class="time">{{ formatClock(block.time) }}</span>
+        <span
+          v-if="block.goalContext"
+          class="goal-indicator"
+          :title="goalSummaryTooltip"
+          :aria-label="goalSummaryTooltip"
+          role="img"
+        >
+          <Icon icon="todo-16" />
+        </span>
         <Chevron class="chevron" :class="{ open: expanded }" />
       </button>
       <span class="rule" />
     </div>
     <div class="summary" :class="{ open: expanded }">
       <div class="fold">
+        <GoalInjectionHint
+          v-if="opened && block.goalContext"
+          :goal-context="block.goalContext"
+          :block-key="block.key"
+          embedded
+          class="goal-embedded"
+        />
         <CopyArea :text="block.text">
           <div class="text">
             <RichContent
@@ -49,12 +72,6 @@ function toggle(): void {
         </CopyArea>
       </div>
     </div>
-    <GoalInjectionHint
-      v-if="block.goalContext"
-      :goal-context="block.goalContext"
-      :block-key="block.key"
-      class="goal-hint"
-    />
   </div>
 </template>
 
@@ -86,6 +103,14 @@ function toggle(): void {
 .time {
   color: var(--text-muted);
   font-size: var(--small-font-size);
+}
+
+.goal-indicator {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  color: var(--text-muted);
+  opacity: 0.85;
 }
 
 .chevron {
@@ -120,7 +145,7 @@ function toggle(): void {
   font-size: 13px;
 }
 
-.goal-hint {
-  margin-top: 8px;
+.goal-embedded {
+  margin-top: 10px;
 }
 </style>

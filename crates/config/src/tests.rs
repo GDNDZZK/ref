@@ -1868,3 +1868,49 @@ fn profiles_manifest_malformed_subscriptions_still_loads_active() {
     fx.write("home/.config/ref/profiles.json", r#"[]"#);
     assert!(load_active_profile(&ref_dir).is_err());
 }
+
+#[test]
+fn builtin_plan_prompt_requirements() {
+    let fx = Fx::new();
+    let c = fx.load();
+    let prompt = &c.agents["plan"].prompt;
+    assert!(prompt.contains("Mermaid"));
+    assert!(prompt.contains("data flow"));
+    assert!(prompt.contains("add, modify, or delete"));
+    assert!(prompt.contains("Inputs & outputs"));
+    assert!(prompt.contains("Resolve critical ambiguities"));
+    assert!(prompt.contains("explicit assumptions"));
+    assert!(!prompt.to_ascii_lowercase().contains("build"));
+    assert!(!prompt.contains("`question`"));
+    let has_standalone_question_tool = prompt
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+        .any(|word| word == "question");
+    assert!(!has_standalone_question_tool);
+}
+
+#[test]
+fn builtin_ref_prompt_and_description() {
+    let fx = Fx::new();
+    let c = fx.load();
+    let ref_agent = &c.agents["ref"];
+    assert_eq!(
+        ref_agent.description,
+        "Configures and updates ref itself: manages ref.json, profiles.json & remote subscriptions, skills, MCP servers, providers, permissions, delays, custom agents, commands, release notes, and self-updates."
+    );
+    for expected in [
+        "profiles.json",
+        "subscriptions-state.json",
+        "auto_update",
+        "--goal-file",
+        "/goal",
+        "AGENTS.md",
+        "CLAUDE.md",
+        "ref_update",
+        "action=\"apply\"",
+    ] {
+        assert!(
+            ref_agent.prompt.contains(expected),
+            "REF_PROMPT missing {expected:?}"
+        );
+    }
+}

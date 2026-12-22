@@ -1007,5 +1007,27 @@
     "waitingHint": "有会话启动后将自动显示在这里。",
     "waitingApproval": "等待所有者授权",
     "waitingAnswer": "等待所有者回答"
+  },
+  "agent": {
+    "builtin": {
+      "build": {
+        "description": "默认智能体，拥有完整工具权限。"
+      },
+      "plan": {
+        "description": "分析与规划；仅可创建或编辑 Markdown（.md）文件。"
+      },
+      "general": {
+        "description": "适用于多步骤任务的通用智能体，在独立会话中运行。"
+      },
+      "explore": {
+        "description": "快速只读智能体，用于查找文件、搜索代码和解答代码库问题。"
+      },
+      "ref": {
+        "description": "配置与更新 ref 自身：管理 ref.json、profiles.json 与远程订阅、技能、MCP 服务器、供应商、权限、延迟、自定义智能体、命令、发布说明和自更新。"
+      },
+      "compaction": {
+        "description": "在上下文压缩（/compact 或自动压缩）时总结对话内容。"
+      }
+    }
   }
 }

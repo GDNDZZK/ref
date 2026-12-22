@@ -40,6 +40,11 @@ Block {
 		: (goalImageCount === 1
 			? qsTr("Goal injected · 1 image")
 			: qsTr("Goal injected · %1 images").arg(goalImageCount))
+	readonly property string goalImagesLabel: goalImageCount <= 0
+		? ""
+		: (goalImageCount === 1
+			? qsTr("1 image")
+			: qsTr("%1 images").arg(goalImageCount))
 	readonly property var effectiveInstructionPaths: {
 		const paths = block.instructionPaths ?? []
 		if (paths.length > 0)
@@ -116,6 +121,187 @@ Block {
 		}
 	}
 	CopiedFlag { id: sessionCopied }
+
+	Component {
+		id: goalEntriesComponent
+
+		Column {
+			id: goalEntriesColumn
+			width: parent ? parent.width : 0
+			spacing: 10
+
+			Repeater {
+				model: block.goalEntries ?? []
+
+				delegate: Column {
+					id: goalEntry
+					required property var modelData
+					required property int index
+					width: goalEntriesColumn.width
+					spacing: 6
+
+					Rectangle {
+						visible: goalEntry.index > 0
+						width: goalEntry.width
+						height: 1
+						color: Theme.border
+					}
+
+					Row {
+						id: goalEntryHeader
+						readonly property string omittedCode: goalEntry.modelData.omitted ?? ""
+						readonly property real byteCount: Number(goalEntry.modelData.bytes ?? 0)
+						readonly property bool hasOmittedSize: omittedCode !== "" && isFinite(byteCount) && byteCount > 0
+						visible: !(goalEntry.modelData.isText === true) && (goalEntry.modelData.path ?? "") !== ""
+						width: goalEntry.width
+						spacing: 6
+
+						Icon {
+							id: goalEntryIcon
+							anchors.verticalCenter: parent.verticalCenter
+							name: "file-text"
+							size: 16
+							color: Theme.textMuted
+						}
+						Text {
+							id: goalEntryPath
+							objectName: "goalEntryPath"
+							textFormat: Text.PlainText
+							anchors.verticalCenter: parent.verticalCenter
+							width: Math.min(implicitWidth, Math.max(0, goalEntryHeader.width - goalEntryIcon.width - goalEntryHeader.spacing - (goalOmittedBadge.visible ? goalOmittedBadge.width + goalEntryHeader.spacing : 0) - (goalOmittedBytes.visible ? goalOmittedBytes.width + goalEntryHeader.spacing : 0)))
+							text: goalEntry.modelData.path ?? ""
+							color: Theme.text
+							font.family: Theme.monoFamily
+							font.pixelSize: Theme.smallFontSize
+							elide: Text.ElideMiddle
+						}
+						Rectangle {
+							id: goalOmittedBadge
+							objectName: "goalEntryOmittedBadge"
+							visible: goalEntryHeader.omittedCode !== ""
+							anchors.verticalCenter: parent.verticalCenter
+							width: goalOmittedLabel.implicitWidth + 10
+							height: 18
+							radius: Theme.radiusSmall
+							color: Theme.warningSurface
+							border.color: Theme.warningBorder
+
+							Text {
+								id: goalOmittedLabel
+								textFormat: Text.PlainText
+								anchors.centerIn: parent
+								text: block.omittedLabel(goalEntryHeader.omittedCode)
+								color: Theme.warningText
+								font.pixelSize: Theme.microFontSize
+							}
+						}
+						Text {
+							id: goalOmittedBytes
+							objectName: "goalEntryOmittedBytes"
+							visible: goalEntryHeader.hasOmittedSize
+							textFormat: Text.PlainText
+							anchors.verticalCenter: parent.verticalCenter
+							text: goalEntryHeader.hasOmittedSize ? Format.bytes(goalEntryHeader.byteCount) : ""
+							color: Theme.textMuted
+							font.pixelSize: Theme.smallFontSize
+						}
+					}
+
+					ProseText {
+						objectName: "goalContextText"
+						width: goalEntry.width
+						visible: (goalEntry.modelData.body ?? "") !== ""
+						textFormat: TextEdit.MarkdownText
+						markdownSource: goalEntry.modelData.body ?? ""
+						color: Theme.textMuted
+						font.pixelSize: Theme.compactFontSize
+					}
+				}
+			}
+
+			Row {
+				id: goalImagesHint
+				objectName: "goalContextImagesHint"
+				visible: block.goalImageCount > 0
+				width: goalEntriesColumn.width
+				spacing: 6
+
+				Icon {
+					anchors.verticalCenter: parent.verticalCenter
+					name: "image"
+					size: 16
+					color: Theme.textMuted
+				}
+				Text {
+					textFormat: Text.PlainText
+					anchors.verticalCenter: parent.verticalCenter
+					text: block.goalImageCount === 1
+						? qsTr("1 image attached")
+						: qsTr("%1 images attached").arg(block.goalImageCount)
+					color: Theme.textMuted
+					font.pixelSize: Theme.smallFontSize
+				}
+			}
+		}
+	}
+
+	Component {
+		id: embeddedGoalComponent
+
+		Rectangle {
+			id: embeddedGoalSection
+			objectName: "embeddedGoalSection"
+			width: parent ? parent.width : 0
+			implicitHeight: embeddedGoalColumn.implicitHeight + 16
+			height: implicitHeight
+			radius: Theme.radiusSmall
+			color: Theme.surface
+			border.color: Theme.border
+
+			Column {
+				id: embeddedGoalColumn
+				x: 10
+				y: 8
+				width: Math.max(0, embeddedGoalSection.width - 20)
+				spacing: 8
+
+				Row {
+					id: embeddedGoalHeader
+					spacing: 6
+					width: embeddedGoalColumn.width
+
+					Icon {
+						anchors.verticalCenter: parent.verticalCenter
+						name: "todo"
+						size: 16
+						color: Theme.textMuted
+					}
+					Text {
+						textFormat: Text.PlainText
+						anchors.verticalCenter: parent.verticalCenter
+						text: qsTr("Goal")
+						color: Theme.textMuted
+						font.pixelSize: Theme.smallFontSize
+						font.bold: true
+					}
+					Text {
+						visible: block.goalImageCount > 0
+						textFormat: Text.PlainText
+						anchors.verticalCenter: parent.verticalCenter
+						text: "\u00b7 " + block.goalImagesLabel
+						color: Theme.textMuted
+						font.pixelSize: Theme.smallFontSize
+					}
+				}
+
+				Loader {
+					width: embeddedGoalColumn.width
+					active: true
+					sourceComponent: goalEntriesComponent
+				}
+			}
+		}
+	}
 
 	// Who the message is from, as its header says it, by source.
 	readonly property var markers: ({
@@ -223,6 +409,37 @@ Block {
 						color: Theme.textMuted
 						font.pixelSize: Theme.smallFontSize
 					}
+					Item {
+						id: compactionGoalIcon
+						objectName: "compactionGoalIcon"
+						property bool tipWanted: false
+						visible: block.hasGoalContext
+						anchors.verticalCenter: parent.verticalCenter
+						width: 16
+						height: 16
+
+						Icon {
+							anchors.centerIn: parent
+							name: "todo"
+							size: 16
+							color: Theme.textMuted
+						}
+						HoverHandler {
+							id: compactionGoalHover
+							onHoveredChanged: {
+								if (hovered)
+									compactionGoalIcon.tipWanted = true
+							}
+						}
+						Loader {
+							active: block.hasGoalContext && compactionGoalIcon.tipWanted
+							sourceComponent: PlainToolTip {
+								parent: compactionGoalIcon
+								visible: block.hasGoalContext && compactionGoalHover.hovered
+								text: block.goalSummaryLabel
+							}
+						}
+					}
 					Chevron {
 						anchors.verticalCenter: parent.verticalCenter
 						rotation: block.expanded ? 90 : 0
@@ -271,26 +488,39 @@ Block {
 				width: parent.width
 				active: block.isCompaction && (block.expanded || summary.openProgress > 0)
 
-				sourceComponent: Item {
+				sourceComponent: Column {
+					id: summaryBodyColumn
 					width: summaryLoader.width
-					height: summaryContent.height
+					spacing: 10
 
-					Rectangle {
-						width: summary.barWidth
-						height: summaryContent.height
-						radius: width / 2
-						color: Theme.accent
+					Loader {
+						width: summaryBodyColumn.width
+						visible: block.hasGoalContext
+						active: block.hasGoalContext
+						sourceComponent: embeddedGoalComponent
 					}
-					RichContent {
-						id: summaryContent
-						x: summary.barWidth + summary.textGap
-						contentWidth: parent.width - x
-						segments: block.richBlocks
-						textColor: Theme.textMuted
-						fontSize: Theme.compactFontSize
-						onImageClicked: image => {
-							if (block.chat)
-								block.chat.imageClicked(image)
+
+					Item {
+						width: summaryBodyColumn.width
+						height: summaryContent.height
+
+						Rectangle {
+							width: summary.barWidth
+							height: summaryContent.height
+							radius: width / 2
+							color: Theme.accent
+						}
+						RichContent {
+							id: summaryContent
+							x: summary.barWidth + summary.textGap
+							contentWidth: parent.width - x
+							segments: block.richBlocks
+							textColor: Theme.textMuted
+							fontSize: Theme.compactFontSize
+							onImageClicked: image => {
+								if (block.chat)
+									block.chat.imageClicked(image)
+							}
 						}
 					}
 				}
@@ -374,6 +604,7 @@ Block {
 				readonly property real sessionRightWidth: sessionChevron.implicitWidth
 					+ (sessionCopy.visible ? sessionCopy.implicitWidth + 8 : 0)
 					+ (sessionTime.visible ? sessionTime.implicitWidth + 8 : 0)
+					+ (sessionGoalIcon.visible ? sessionGoalIcon.width + 8 : 0)
 				readonly property real maxHeaderRowWidth: Math.max(0, width - sessionRightWidth - 8)
 				readonly property real maxSenderWidth: Math.max(
 					0,
@@ -501,6 +732,42 @@ Block {
 						bottom: parent.bottom
 					}
 
+					Item {
+						id: sessionGoalIcon
+						objectName: "sessionHeaderGoalIcon"
+						property bool tipWanted: false
+						visible: block.hasGoalContext
+						anchors {
+							right: sessionTime.visible ? sessionTime.left : (sessionCopy.visible ? sessionCopy.left : sessionChevron.left)
+							rightMargin: 8
+							verticalCenter: parent.verticalCenter
+						}
+						width: 16
+						height: 16
+						opacity: 0.75
+
+						Icon {
+							anchors.centerIn: parent
+							name: "todo"
+							size: 16
+							color: Theme.textMuted
+						}
+						HoverHandler {
+							id: sessionGoalHover
+							onHoveredChanged: {
+								if (hovered)
+									sessionGoalIcon.tipWanted = true
+							}
+						}
+						Loader {
+							active: block.hasGoalContext && sessionGoalIcon.tipWanted
+							sourceComponent: PlainToolTip {
+								parent: sessionGoalIcon
+								visible: block.hasGoalContext && sessionGoalHover.hovered
+								text: block.goalSummaryLabel
+							}
+						}
+					}
 					Text {
 						id: sessionTime
 						textFormat: Text.PlainText
@@ -565,12 +832,25 @@ Block {
 					width: parent.width
 					active: block.isSessionMessage && (block.expanded || sessionBody.openProgress > 0)
 
-					sourceComponent: RichContent {
-						contentWidth: sessionBodyLoader.width
-						segments: block.richBlocks
-						onImageClicked: image => {
-							if (block.chat)
-								block.chat.imageClicked(image)
+					sourceComponent: Column {
+						id: sessionBodyColumn
+						width: sessionBodyLoader.width
+						spacing: 8
+
+						Loader {
+							width: sessionBodyColumn.width
+							visible: block.hasGoalContext
+							active: block.hasGoalContext
+							sourceComponent: embeddedGoalComponent
+						}
+
+						RichContent {
+							contentWidth: sessionBodyColumn.width
+							segments: block.richBlocks
+							onImageClicked: image => {
+								if (block.chat)
+									block.chat.imageClicked(image)
+							}
 						}
 					}
 					onLoaded: {
@@ -792,7 +1072,7 @@ Block {
 		Column {
 			id: goalIndicator
 			objectName: "goalContextIndicator"
-			visible: block.hasGoalContext
+			visible: block.hasGoalContext && !block.isSessionMessage && !block.isCompaction
 			width: parent.width
 			spacing: 4
 
@@ -841,7 +1121,7 @@ Block {
 			Rectangle {
 				id: goalPanel
 				objectName: "goalContextPanel"
-				visible: block.hasGoalContext && block.goalExpanded
+				visible: goalIndicator.visible && block.goalExpanded
 				width: parent.width
 				implicitHeight: goalLoader.item ? (goalLoader.item as Item).implicitHeight + 16 : 0
 				radius: Theme.radiusSmall
@@ -853,126 +1133,8 @@ Block {
 					x: 10
 					y: 8
 					width: Math.max(0, parent.width - 20)
-					active: block.hasGoalContext && block.goalExpanded
-
-					sourceComponent: Column {
-						id: goalEntriesColumn
-						width: goalLoader.width
-						spacing: 10
-
-						Repeater {
-							model: block.goalEntries ?? []
-
-							delegate: Column {
-								id: goalEntry
-								required property var modelData
-								required property int index
-								width: goalEntriesColumn.width
-								spacing: 6
-
-								Rectangle {
-									visible: goalEntry.index > 0
-									width: goalEntry.width
-									height: 1
-									color: Theme.border
-								}
-
-								Row {
-									id: goalEntryHeader
-									readonly property string omittedCode: goalEntry.modelData.omitted ?? ""
-									readonly property real byteCount: Number(goalEntry.modelData.bytes ?? 0)
-									readonly property bool hasOmittedSize: omittedCode !== "" && isFinite(byteCount) && byteCount > 0
-									visible: !(goalEntry.modelData.isText === true) && (goalEntry.modelData.path ?? "") !== ""
-									width: goalEntry.width
-									spacing: 6
-
-									Icon {
-										id: goalEntryIcon
-										anchors.verticalCenter: parent.verticalCenter
-										name: "file-text"
-										size: 16
-										color: Theme.textMuted
-									}
-									Text {
-										id: goalEntryPath
-										objectName: "goalEntryPath"
-										textFormat: Text.PlainText
-										anchors.verticalCenter: parent.verticalCenter
-										width: Math.min(implicitWidth, Math.max(0, goalEntryHeader.width - goalEntryIcon.width - goalEntryHeader.spacing - (goalOmittedBadge.visible ? goalOmittedBadge.width + goalEntryHeader.spacing : 0) - (goalOmittedBytes.visible ? goalOmittedBytes.width + goalEntryHeader.spacing : 0)))
-										text: goalEntry.modelData.path ?? ""
-										color: Theme.text
-										font.family: Theme.monoFamily
-										font.pixelSize: Theme.smallFontSize
-										elide: Text.ElideMiddle
-									}
-									Rectangle {
-										id: goalOmittedBadge
-										objectName: "goalEntryOmittedBadge"
-										visible: goalEntryHeader.omittedCode !== ""
-										anchors.verticalCenter: parent.verticalCenter
-										width: goalOmittedLabel.implicitWidth + 10
-										height: 18
-										radius: Theme.radiusSmall
-										color: Theme.warningSurface
-										border.color: Theme.warningBorder
-
-										Text {
-											id: goalOmittedLabel
-											textFormat: Text.PlainText
-											anchors.centerIn: parent
-											text: block.omittedLabel(goalEntryHeader.omittedCode)
-											color: Theme.warningText
-											font.pixelSize: Theme.microFontSize
-										}
-									}
-									Text {
-										id: goalOmittedBytes
-										objectName: "goalEntryOmittedBytes"
-										visible: goalEntryHeader.hasOmittedSize
-										textFormat: Text.PlainText
-										anchors.verticalCenter: parent.verticalCenter
-										text: goalEntryHeader.hasOmittedSize ? Format.bytes(goalEntryHeader.byteCount) : ""
-										color: Theme.textMuted
-										font.pixelSize: Theme.smallFontSize
-									}
-								}
-
-								ProseText {
-									objectName: "goalContextText"
-									width: goalEntry.width
-									visible: (goalEntry.modelData.body ?? "") !== ""
-									textFormat: TextEdit.MarkdownText
-									markdownSource: goalEntry.modelData.body ?? ""
-									color: Theme.textMuted
-									font.pixelSize: Theme.compactFontSize
-								}
-							}
-						}
-
-						Row {
-							id: goalImagesHint
-							objectName: "goalContextImagesHint"
-							visible: block.goalImageCount > 0
-							width: goalEntriesColumn.width
-							spacing: 6
-
-							Icon {
-								anchors.verticalCenter: parent.verticalCenter
-								name: "image"
-								size: 16
-								color: Theme.textMuted
-							}
-							Text {
-								textFormat: Text.PlainText
-								anchors.verticalCenter: parent.verticalCenter
-								text: block.goalImageCount === 1
-									? qsTr("1 image attached")
-									: qsTr("%1 images attached").arg(block.goalImageCount)
-								color: Theme.textMuted
-								font.pixelSize: Theme.smallFontSize
-							}
-						}
-					}
+					active: goalIndicator.visible && block.goalExpanded
+					sourceComponent: goalEntriesComponent
 				}
 			}
 		}

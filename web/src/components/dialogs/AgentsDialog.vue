@@ -3,6 +3,7 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { AgentInfo } from '../../proto/generated'
+import { localizeAgentDescription } from '../../i18n/builtinAgentDescription.ts'
 import { agentColor } from '../../theme/agentColor.ts'
 import { useConnectionStore } from '../../stores/connection.ts'
 import { useDialogsStore } from '../../stores/dialogs.ts'
@@ -21,13 +22,23 @@ const notices = useNoticesStore()
 interface AgentItem {
   key: string
   agent: AgentInfo
+  description: string
   color: string
 }
 
 // The color comes from the agent's position in the whole list, like in the chat.
 const items = computed<AgentItem[]>(() =>
   (connection.config?.agents ?? []).flatMap((agent, index) =>
-    agent.creatable ? [{ key: agent.name, agent, color: agentColor(agent.color ?? '', index) }] : [],
+    agent.creatable
+      ? [
+          {
+            key: agent.name,
+            agent,
+            description: localizeAgentDescription(agent.name, agent.description, t),
+            color: agentColor(agent.color ?? '', index),
+          },
+        ]
+      : [],
   ),
 )
 
@@ -46,7 +57,12 @@ function openConfiguration(): void {
     :title="t('dialog.agents.title')"
     :search-label="t('dialog.agents.search')"
     :items="items"
-    :text="(item) => `${item.agent.name} ${item.agent.description}`"
+    :text="
+      (item) =>
+        item.description === item.agent.description
+          ? `${item.agent.name} ${item.description}`
+          : `${item.agent.name} ${item.description} ${item.agent.description}`
+    "
     :checked="workspace.infoOf(sessionId)?.agent"
     :empty="t('dialog.agents.empty')"
     :no-match="t('dialog.agents.noMatch')"
@@ -60,7 +76,7 @@ function openConfiguration(): void {
       <Icon icon="agent-16" class="icon" :style="{ color: item.color }" />
       <div class="text">
         <span class="name">{{ item.agent.name }}</span>
-        <span class="detail">{{ item.agent.description }}</span>
+        <span class="detail">{{ item.description }}</span>
       </div>
     </template>
   </PickDialog>

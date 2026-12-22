@@ -6,10 +6,56 @@ import RefGui
 SessionDialog {
 	id: dialog
 
+	readonly property var builtinDescriptions: ({
+		build: {
+			defaults: ["Default agent with full tool access."],
+			text: qsTr("Default agent with full tool access.")
+		},
+		plan: {
+			defaults: ["Analysis and planning; can only create or edit Markdown (.md) files."],
+			text: qsTr("Analysis and planning; can only create or edit Markdown (.md) files.")
+		},
+		general: {
+			defaults: ["General-purpose agent for multi-step tasks; runs in its own session."],
+			text: qsTr("General-purpose agent for multi-step tasks; runs in its own session.")
+		},
+		explore: {
+			defaults: ["Fast read-only agent for finding files, searching code, and answering codebase questions."],
+			text: qsTr("Fast read-only agent for finding files, searching code, and answering codebase questions.")
+		},
+		ref: {
+			defaults: [
+				"Configures and updates ref itself: manages ref.json, profiles.json & remote subscriptions, skills, MCP servers, providers, permissions, delays, custom agents, commands, release notes, and self-updates.",
+				"Configures and updates ref itself: manages ref.json, skills, MCP servers, providers, permissions, delays, custom agents, commands, release notes, and self-updates."
+			],
+			text: qsTr("Configures and updates ref itself: manages ref.json, profiles.json & remote subscriptions, skills, MCP servers, providers, permissions, delays, custom agents, commands, release notes, and self-updates.")
+		},
+		compaction: {
+			defaults: ["Summarizes the conversation when the context is compacted (/compact, automatic)."],
+			text: qsTr("Summarizes the conversation when the context is compacted (/compact, automatic).")
+		}
+	})
+
+	function displayDescription(agent) {
+		const raw = agent.description ?? ""
+		const entry = Object.prototype.hasOwnProperty.call(dialog.builtinDescriptions, agent.name)
+			? dialog.builtinDescriptions[agent.name]
+			: undefined
+		return entry && entry.defaults.includes(raw.trim()) ? entry.text : raw
+	}
+
 	readonly property string needle: list.text.trim().toLowerCase()
 	readonly property var shown: {
 		const agents = Workspace.config.agents.map((agent, index) => Object.assign({position: index}, agent))
-		return agents.filter(agent => needle === "" || (agent.name + " " + agent.description).toLowerCase().includes(needle))
+		return agents.filter(agent => {
+			if (needle === "")
+				return true
+			const shownDescription = dialog.displayDescription(agent)
+			const haystack = shownDescription === agent.description
+				? agent.name + " " + shownDescription
+				: agent.name + " " + shownDescription + " " + agent.description
+			return haystack.toLowerCase().includes(needle)
+		})
 	}
 
 	title: qsTr("Switch agent")
@@ -56,7 +102,7 @@ SessionDialog {
 				Text {
 					textFormat: Text.PlainText
 					width: parent.width
-					text: row.modelData.description
+					text: dialog.displayDescription(row.modelData)
 					color: Theme.textMuted
 					font.pixelSize: Theme.smallFontSize
 					elide: Text.ElideRight

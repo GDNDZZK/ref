@@ -125,6 +125,18 @@ private slots:
 		QCOMPARE(QCoreApplication::translate("FindBody", "dirs only"), u"仅目录"_s);
 		QCOMPARE(QCoreApplication::translate("FindBody", "any"), u"全部"_s);
 		QCOMPARE(QCoreApplication::translate("FindBody", "limit"), u"上限"_s);
+		QCOMPARE(QCoreApplication::translate("AgentsDialog", "Default agent with full tool access."),
+		         u"默认智能体，拥有完整工具权限。"_s);
+		QCOMPARE(QCoreApplication::translate("AgentsDialog", "Analysis and planning; can only create or edit Markdown (.md) files."),
+		         u"分析与规划；仅可创建或编辑 Markdown（.md）文件。"_s);
+		QCOMPARE(QCoreApplication::translate("AgentsDialog", "General-purpose agent for multi-step tasks; runs in its own session."),
+		         u"适用于多步骤任务的通用智能体，在独立会话中运行。"_s);
+		QCOMPARE(QCoreApplication::translate("AgentsDialog", "Fast read-only agent for finding files, searching code, and answering codebase questions."),
+		         u"快速只读智能体，用于查找文件、搜索代码和解答代码库问题。"_s);
+		QCOMPARE(QCoreApplication::translate("AgentsDialog", "Configures and updates ref itself: manages ref.json, profiles.json & remote subscriptions, skills, MCP servers, providers, permissions, delays, custom agents, commands, release notes, and self-updates."),
+		         u"配置与更新 ref 自身：管理 ref.json、profiles.json 与远程订阅、技能、MCP 服务器、供应商、权限、延迟、自定义智能体、命令、发布说明和自更新。"_s);
+		QCOMPARE(QCoreApplication::translate("AgentsDialog", "Summarizes the conversation when the context is compacted (/compact, automatic)."),
+		         u"在上下文压缩（/compact 或自动压缩）时总结对话内容。"_s);
 	}
 
 	void changingTheLanguageTakesEffectAtOnce()

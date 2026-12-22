@@ -600,4 +600,64 @@ describe('UserBlock', () => {
     expect(standalone.wrapper.get('button.goal-toggle').text()).toContain('· 1 张图片')
     standalone.wrapper.unmount()
   })
+
+  it('embeds goal card inside spawn message body and shows header icon without external toggle pill', async () => {
+    const imageUrl = vi.fn((id: string) => Promise.resolve(`data:image/png;base64,${id}`))
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const wrapper = mount(UserBlock, {
+      props: {
+        block: makeBlock({
+          key: 's1:user',
+          messageId: 's1',
+          source: 'spawn',
+          senderName: 'main',
+          text: 'Execute spawn task',
+          goalContext: {
+            text: [
+              '<session_goal>',
+              '<text>',
+              'Keep **embedded** card aligned',
+              '</text>',
+              '<file path="/repo/spec.md">',
+              '- Single card',
+              '</file>',
+              '</session_goal>',
+            ].join('\n'),
+            images: [{ id: 's1:g:0', name: null, mime: 'image/png', size: 128 }],
+          },
+        }),
+        fresh: false,
+      },
+      global: {
+        plugins: [pinia, createAppI18n(['en'])],
+        provide: { [chatSessionKey as symbol]: { imageUrl } },
+      },
+    })
+
+    // Collapsed spawn message hides standalone pill, shows lightweight header icon, and lazy-loads content.
+    expect(wrapper.find('button.goal-toggle').exists()).toBe(false)
+    const headerIcon = wrapper.get('.session-goal-icon')
+    expect(headerIcon.attributes('title')).toBe('Goal injected · 1 image')
+    expect(headerIcon.find('[data-icon="todo-16"]').exists()).toBe(true)
+    expect(wrapper.find('.goal-content').exists()).toBe(false)
+    expect(imageUrl).not.toHaveBeenCalled()
+
+    // Expanding renders embedded goal card above the message body without a second toggle pill.
+    await wrapper.get('.fold-toggle').trigger('click')
+    expect(wrapper.find('button.goal-toggle').exists()).toBe(false)
+    const embeddedCard = wrapper.get('.goal-content.embedded')
+    expect(embeddedCard.get('.goal-header-title').text()).toBe('Goal')
+    expect(embeddedCard.get('.goal-header .goal-meta').text()).toContain('1 image')
+    expect(embeddedCard.get('.goal-text strong').text()).toBe('embedded')
+    expect(embeddedCard.get('.goal-file-path').text()).toBe('/repo/spec.md')
+    expect(embeddedCard.find('.thumbs').exists()).toBe(true)
+    expect(imageUrl).toHaveBeenCalledWith('s1:g:0')
+
+    const bodyEl = wrapper.get('.session-content > .rich-content').element
+    expect(
+      embeddedCard.element.compareDocumentPosition(bodyEl) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+    wrapper.unmount()
+  })
 })
