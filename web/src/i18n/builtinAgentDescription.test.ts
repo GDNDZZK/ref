@@ -6,19 +6,22 @@ import { useConnectionStore } from '../stores/connection.ts'
 import { localizeAgentDescription } from './builtinAgentDescription.ts'
 import { createAppI18n } from './index.ts'
 
+const BUILD_DESC = 'Default agent with full tool access.'
 const REF_NEW_DESC =
   'Configures and updates ref itself: manages ref.json, profiles.json & remote subscriptions, skills, MCP servers, providers, permissions, delays, custom agents, commands, release notes, and self-updates.'
 const REF_LEGACY_DESC =
   'Configures and updates ref itself: manages ref.json, skills, MCP servers, providers, permissions, delays, custom agents, commands, release notes, and self-updates.'
 
-const BUILTIN_DEFAULTS: ReadonlyArray<{
+interface BuiltinDefault {
   name: string
   en: string
   zh: string
-}> = [
+}
+
+const BUILTIN_DEFAULTS: readonly BuiltinDefault[] = [
   {
     name: 'build',
-    en: 'Default agent with full tool access.',
+    en: BUILD_DESC,
     zh: '默认智能体，拥有完整工具权限。',
   },
   {
@@ -74,14 +77,10 @@ describe('localizeAgentDescription', () => {
 
   it('uses the global translate helper when no translator function is passed', () => {
     createAppI18n(['zh-CN'])
-    expect(localizeAgentDescription('build', 'Default agent with full tool access.')).toBe(
-      '默认智能体，拥有完整工具权限。',
-    )
+    expect(localizeAgentDescription('build', BUILD_DESC)).toBe('默认智能体，拥有完整工具权限。')
 
     createAppI18n(['en'])
-    expect(localizeAgentDescription('build', 'Default agent with full tool access.')).toBe(
-      'Default agent with full tool access.',
-    )
+    expect(localizeAgentDescription('build', BUILD_DESC)).toBe(BUILD_DESC)
   })
 
   it('preserves user-overridden built-in descriptions and custom agent descriptions', () => {
@@ -92,12 +91,8 @@ describe('localizeAgentDescription', () => {
     expect(localizeAgentDescription('ref', 'Custom ref description', zhI18n.global.t)).toBe(
       'Custom ref description',
     )
-    expect(
-      localizeAgentDescription('custom', 'Default agent with full tool access.', zhI18n.global.t),
-    ).toBe('Default agent with full tool access.')
-    expect(
-      localizeAgentDescription('toString', 'Default agent with full tool access.', zhI18n.global.t),
-    ).toBe('Default agent with full tool access.')
+    expect(localizeAgentDescription('custom', BUILD_DESC, zhI18n.global.t)).toBe(BUILD_DESC)
+    expect(localizeAgentDescription('toString', BUILD_DESC, zhI18n.global.t)).toBe(BUILD_DESC)
   })
 
   it('renders localized built-in descriptions and preserves overrides in AgentsDialog', async () => {

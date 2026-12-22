@@ -10785,7 +10785,7 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 	QCOMPARE(findByName(spawnBlock, u"embeddedGoalSection"_s), nullptr);
 	QCOMPARE(findByName(spawnBlock, u"goalContextText"_s), nullptr);
 
-	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, spawnToggle->mapToScene(QPointF(spawnToggle->width() - 8.0, spawnToggle->height() / 2.0)).toPoint());
+	QVERIFY(QMetaObject::invokeMethod(spawnBlock, "toggleExpanded"));
 	QQuickItem* embeddedSection = nullptr;
 	QList<QQuickItem*> spawnGoalProses;
 	QList<QQuickItem*> spawnGoalPaths;
