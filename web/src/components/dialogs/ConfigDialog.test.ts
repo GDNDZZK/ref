@@ -934,7 +934,7 @@ describe('ConfigDialog', () => {
     const { wrapper, notices, deleteConfigFile } = await setup(externalInfo)
 
     expect(wrapper.get('.file-path').text()).toBe(externalPath)
-    await wrapper.find('button[title="Delete"]').trigger('click')
+    await wrapper.find('button[title="Remove"]').trigger('click')
     expect(wrapper.get('.prompt-bar').text()).toContain('Only its entry in profiles.json is removed')
     expect(wrapper.get('.prompt-bar').text()).toContain('the source file on disk is kept')
 

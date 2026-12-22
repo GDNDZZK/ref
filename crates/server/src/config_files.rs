@@ -840,18 +840,17 @@ fn normalized_dedup_key(config_dir: &Path, path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+struct CollectedProfiles {
+    active: ResolvedProfile,
+    discovered: BTreeMap<String, ResolvedProfile>,
+    warnings: Vec<String>,
+}
+
 fn collect_manifest_profiles(
     config_dir: &Path,
     home: Option<&Path>,
     manifest: &ProfileManifest,
-) -> Result<
-    (
-        ResolvedProfile,
-        BTreeMap<String, ResolvedProfile>,
-        Vec<String>,
-    ),
-    ApiError,
-> {
+) -> Result<CollectedProfiles, ApiError> {
     let active = active_profile(config_dir, home, manifest)?;
     let mut map: BTreeMap<String, ResolvedProfile> = BTreeMap::new();
     let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
@@ -893,7 +892,11 @@ fn collect_manifest_profiles(
             }
         }
     }
-    Ok((active, map, warnings))
+    Ok(CollectedProfiles {
+        active,
+        discovered: map,
+        warnings,
+    })
 }
 
 fn ensure_registered_if_needed(
@@ -1087,8 +1090,11 @@ async fn build_info(
         };
         let manifest = load_manifest(&config_dir)?;
         let states = load_states(&config_dir).map_err(ApiError::from)?;
-        let (active, discovered, mut extra_warnings) =
-            collect_manifest_profiles(&config_dir, home, &manifest)?;
+        let CollectedProfiles {
+            active,
+            discovered,
+            warnings: mut extra_warnings,
+        } = collect_manifest_profiles(&config_dir, home, &manifest)?;
 
         let selected = match selected_raw
             .as_deref()
@@ -1785,7 +1791,7 @@ fn pick_next_active(
     manifest: &ProfileManifest,
     deleted_key: &str,
 ) -> Result<Option<String>, ApiError> {
-    let (_, discovered, _) = collect_manifest_profiles(config_dir, home, manifest)?;
+    let discovered = collect_manifest_profiles(config_dir, home, manifest)?.discovered;
     let mut best: Option<(i64, String)> = None;
     let mut ref_json_valid = false;
 
