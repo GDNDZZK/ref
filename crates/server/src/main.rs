@@ -190,6 +190,16 @@ fn pick_or_given_port(cli: &Cli, bind: &str) -> anyhow::Result<u16> {
     }
 }
 
+/// Generates a random 32-hex token distinct from `other`.
+fn random_distinct_token(other: &str) -> String {
+    loop {
+        let candidate = ref_server::util::random_hex(32);
+        if candidate != other {
+            return candidate;
+        }
+    }
+}
+
 async fn serve(cli: Cli) -> anyhow::Result<()> {
     let pid = std::process::id();
     let log = match cli.log.clone() {
@@ -215,7 +225,7 @@ async fn serve(cli: Cli) -> anyhow::Result<()> {
             anyhow::ensure!(t != token, "--observer-token must differ from --token");
             t
         }
-        None => ref_server::util::random_hex(32),
+        None => random_distinct_token(&token),
     };
     let (auth, warnings) = ws::resolve_hosts(&allow, token.clone());
     let auth = auth.with_observer_token(Some(observer_token.clone()));
@@ -301,7 +311,7 @@ async fn stdin_closed() {
 /// `--mock`: serve until stdin closes, a signal arrives or the last client leaves.
 async fn serve_mock(port: Option<u16>, idle_timeout: Option<i64>) -> anyhow::Result<()> {
     let token = ref_server::util::random_hex(32);
-    let observer_token = ref_server::util::random_hex(32);
+    let observer_token = random_distinct_token(&token);
     let idle_timeout = idle_timeout.unwrap_or(ref_server::mock::DEFAULT_IDLE_TIMEOUT);
     let mock = ref_server::mock::start_with_observer(
         port.unwrap_or(0),

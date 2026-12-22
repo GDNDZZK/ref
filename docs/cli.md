@@ -76,15 +76,15 @@ ref-web [DIR] [options]
 | `--host ADDR` | Address to listen on (default `127.0.0.1`). Any other address opens `ref-web` to the network and enables HTTPS with a self-signed certificate by default; pass `--no-tls` for plain HTTP. |
 | `--no-tls` | Serve plain `http://` even on a non-loopback `--host` (for example behind a reverse proxy). On a loopback `--host` this is a silent no-op. |
 | `--key KEY` | The key browsers sign in with, at least 16 characters; not written to disk. Also read from the environment variable `REF_WEB_KEY`, which keeps it out of the process list. Default: the login token. See [Signing in](web.md#signing-in). |
-| `--observer-key KEY` | Read-only observer key browsers sign in with, at least 16 characters and distinct from `--key`; not written to disk. Also read from `REF_WEB_OBSERVER_KEY`. When set, prints an extra `observer: <url>` line. |
+| `--observer-key KEY` | Read-only observer key browsers sign in with, at least 16 characters and distinct from `--key`; not written to disk. Also read from `REF_WEB_OBSERVER_KEY`. Default: a random observer token kept in `<state dir>/web/observer-token` (disabled when `--server` is used without `--observer-token`). When enabled, prints both `full:` and `read-only:` lines. |
 | `--no-open` | Do not open the browser. |
 | `--server ws://host:port` | Connect to this backend instead of finding or starting one. |
 | `--token T` | Token of the backend given with `--server` (not the browser's key, see `--key`). Needs `--server`. |
-| `--observer-token T` | Read-only observer token of the backend given with `--server` (required when combining `--server` with `--observer-key`). Also read from `REF_WEB_OBSERVER_TOKEN`. |
+| `--observer-token T` | Read-only observer token of the backend given with `--server` (required when combining `--server` with `--observer-key`; when omitted with `--server`, observer mode is disabled). Also read from `REF_WEB_OBSERVER_TOKEN`. |
 | `--mock` | Use a private fake backend (for development). Cannot be combined with `--server`. |
 | `-V`, `--version`, `-h`, `--help` | Version and help. |
 
-Without `--server`, `ref-web` resolves the backend lazily when a browser connects: if the browser sends an explicit saved backend (`ref.backend.v1`) over the sealed control channel, `ref-web` connects directly to it without starting a local `ref-server`; otherwise it finds or starts one the same way `ref` does. Observer logins without `--server` discover an already-running local `ref-server`'s `observer_token` without starting a new `ref-server` or keeping it alive, and cannot override the backend via `ref.backend.v1`. Without `--key`, the key for browsers is the login token kept in `<state dir>/web/login-token`.
+Without `--server`, `ref-web` resolves the backend lazily when a browser connects: if the browser sends an explicit saved backend (`ref.backend.v1`) over the sealed control channel, `ref-web` connects directly to it without starting a local `ref-server`; otherwise it finds or starts one the same way `ref` does. Observer logins without `--server` discover an already-running local `ref-server`'s `observer_token` without starting a new `ref-server` or keeping it alive, and cannot override the backend via `ref.backend.v1`. Without `--key`, the full-access key for browsers is the login token kept in `<state dir>/web/login-token`; without `--observer-key`, the read-only key is the observer token kept in `<state dir>/web/observer-token` (except with `--server` and no `--observer-token`).
 
 ## `ref-server`
 
@@ -146,6 +146,7 @@ ref --server ws://127.0.0.1:7777 --token <token>
 | `~/.local/state/ref/tui.json` | Preferences of `ref` (saved default `backendUrl` and `backendToken`). Readable only by you (mode 600 on Unix). |
 | `~/.local/state/ref/gui.json` | Settings of `ref-gui` ([Settings](gui.md#settings)). |
 | `~/.local/state/ref/web/login-token` | Login token of `ref-web`, the default key. Readable only by you (mode 600). Delete it while `ref-web` is stopped to get a new one. |
+| `~/.local/state/ref/web/observer-token` | Read-only observer token of `ref-web`, the default `--observer-key` (auto-created unless `--server` is used without `--observer-token`). Readable only by you (mode 600). Delete it while `ref-web` is stopped to get a new one. |
 | `~/.local/state/ref/web/salt` | Salt for the key (16 random bytes as hex, not secret; mode 600). Browsers keep a value derived from the key and the salt; a new salt makes them ask for the key again. |
 | `~/.local/state/ref/web/port` | The port `ref-web` used last, tried first when no `--port` is given. |
 | `~/.local/state/ref/web/instances/<pid>.json` | One file per running `ref-web`: port, host, tls, version, start time. No secret; mode 600. |

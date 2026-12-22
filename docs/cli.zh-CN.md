@@ -76,15 +76,15 @@ ref-web [DIR] [options]
 | `--host ADDR` | 监听地址（默认 `127.0.0.1`）。其他地址会向网络开放 `ref-web`，并默认使用自签名证书启用 HTTPS；加 `--no-tls` 改用普通 HTTP。 |
 | `--no-tls` | 即使在非回环 `--host` 上也只提供普通 `http://`（例如放在反向代理后面时）。在回环 `--host` 上为空操作且无提示。 |
 | `--key KEY` | 浏览器登录用的密钥，至少 16 个字符，不写入磁盘。也可通过环境变量 `REF_WEB_KEY` 给出，避免出现在进程列表中。默认使用登录 token。见[登录](web.zh-CN.md#登录)。 |
-| `--observer-key KEY` | 浏览器只读观察者登录密钥，至少 16 个字符且不能与 `--key` 相同，不写入磁盘。也可通过环境变量 `REF_WEB_OBSERVER_KEY` 给出。设置后会额外打印一行 `observer: <url>`。 |
+| `--observer-key KEY` | 浏览器只读观察者登录密钥，至少 16 个字符且不能与 `--key` 相同，不写入磁盘。也可通过环境变量 `REF_WEB_OBSERVER_KEY` 给出。默认使用保存在 `<state 目录>/web/observer-token` 中的随机观察者 token（使用 `--server` 且未传 `--observer-token` 时禁用）。启用时会同时打印 `full:` 和 `read-only:` 两行地址。 |
 | `--no-open` | 不打开浏览器。 |
 | `--server ws://host:port` | 连接指定的后端，而不是查找或启动本地后端。 |
 | `--token T` | `--server` 所指后端的令牌（不是浏览器的密钥，浏览器密钥见 `--key`），必须与 `--server` 一起使用。 |
-| `--observer-token T` | `--server` 所指后端的只读观察者令牌（将 `--server` 与 `--observer-key` 配合使用时必填）。也可通过环境变量 `REF_WEB_OBSERVER_TOKEN` 给出。 |
+| `--observer-token T` | `--server` 所指后端的只读观察者令牌（将 `--server` 与 `--observer-key` 配合使用时必填；配合 `--server` 省略时禁用观察者模式）。也可通过环境变量 `REF_WEB_OBSERVER_TOKEN` 给出。 |
 | `--mock` | 使用私有的假后端（用于开发），不能与 `--server` 同时使用。 |
 | `-V`, `--version`, `-h`, `--help` | 版本和帮助。 |
 
-不带 `--server` 时，`ref-web` 会在浏览器连接时按需解析后端：如果浏览器通过加密控制通道指定了已保存的显式后端（`ref.backend.v1`），`ref-web` 会直接连接该地址，不会启动本地 `ref-server`；否则以与 `ref` 相同的方式查找或启动本地后端。未传 `--server` 的观察者登录仅自动发现已在运行的本地 `ref-server` 的 `observer_token`，不会拉起新的 `ref-server` 或为其保活，也无法通过 `ref.backend.v1` 覆盖后端。不带 `--key` 时，浏览器的密钥是保存在 `<state 目录>/web/login-token` 中的登录 token。
+不带 `--server` 时，`ref-web` 会在浏览器连接时按需解析后端：如果浏览器通过加密控制通道指定了已保存的显式后端（`ref.backend.v1`），`ref-web` 会直接连接该地址，不会启动本地 `ref-server`；否则以与 `ref` 相同的方式查找或启动本地后端。未传 `--server` 的观察者登录仅自动发现已在运行的本地 `ref-server` 的 `observer_token`，不会拉起新的 `ref-server` 或为其保活，也无法通过 `ref.backend.v1` 覆盖后端。不带 `--key` 时，浏览器的全权限密钥是保存在 `<state 目录>/web/login-token` 中的登录 token；不带 `--observer-key` 时，只读密钥是保存在 `<state 目录>/web/observer-token` 中的观察者 token（使用 `--server` 且未传 `--observer-token` 时除外）。
 
 ## `ref-server`
 
@@ -146,6 +146,7 @@ ref --server ws://127.0.0.1:7777 --token <token>
 | `~/.local/state/ref/tui.json` | `ref` 的偏好设置（保存的默认 `backendUrl` 与 `backendToken`）。Unix 下仅本人可读（权限 600）。 |
 | `~/.local/state/ref/gui.json` | `ref-gui` 的设置（[设置](gui.zh-CN.md#设置)）。 |
 | `~/.local/state/ref/web/login-token` | `ref-web` 的登录 token，即默认密钥，仅你本人可读（权限 600）。在 `ref-web` 停止时删除它即可换新 token。 |
+| `~/.local/state/ref/web/observer-token` | `ref-web` 的只读观察者 token，即默认 `--observer-key`（除使用 `--server` 且未传 `--observer-token` 外自动创建），仅你本人可读（权限 600）。在 `ref-web` 停止时删除它即可换新 token。 |
 | `~/.local/state/ref/web/salt` | 密钥的 salt（16 个随机字节的十六进制，非秘密；权限 600）。浏览器保存由密钥和 salt 推导出的值；换了 salt 后，浏览器会重新询问密钥。 |
 | `~/.local/state/ref/web/port` | `ref-web` 上次使用的端口；未指定 `--port` 时先试它。 |
 | `~/.local/state/ref/web/instances/<pid>.json` | 每个运行中的 `ref-web` 一个文件：端口、host、tls、版本、启动时间。不含密钥，权限 600。 |

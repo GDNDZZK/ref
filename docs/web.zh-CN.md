@@ -31,17 +31,20 @@ ref-web --port 8080 --no-open # 固定端口，不打开浏览器
 
 ## 登录
 
-启动时，`ref-web` 会打印一个带密钥的地址并在浏览器中打开：
+启动时，`ref-web` 会打印全权限和只读两个带密钥的地址，并在浏览器中打开全权限地址：
 
 ```
-http://127.0.0.1:<端口>/?dir=/home/you/src/project#key=…
+ref-web: full:      http://127.0.0.1:<端口>/?dir=/home/you/src/project#key=…
+ref-web: read-only: http://127.0.0.1:<端口>/#key=…
 ```
+
+使用 `--server` 且未传入 `--observer-token` 时，观察者模式关闭，仅打印单个全权限地址。
 
 密钥位于 `#` 之后（即 URL fragment）。浏览器从不会把 fragment 发送给服务器，因此密钥不会出现在任何请求、`Referer` 头或日志中。页面读取密钥后，会立即将其从地址栏移除并完成登录。整个过程不使用 Cookie，也没有单独的登录路由。
 
 **密钥。** 未指定 `--key` 时，密钥即登录 token：由 64 位十六进制字符组成，首次启动时自动生成，保存在 `<state 目录>/web/login-token`（权限 600；在 Unix 上若发现权限过宽会自动修正并给出提示）。如果该文件内容不符合此格式，`ref-web` 会报错 *does not hold a valid login token* 并退出。通过 `--key KEY` 或环境变量 `REF_WEB_KEY` 可为本次运行指定临时密钥（至少 16 个字符，不写入磁盘，此时既不读取也不创建 token 文件）。写在命令行上的密钥会暴露在进程列表和 Shell 历史中，而使用 `REF_WEB_KEY` 可避免其出现在进程列表里。默认的随机密钥足够长，建议优先使用。
 
-**观察者密钥。** 传入 `--observer-key KEY`（或环境变量 `REF_WEB_OBSERVER_KEY`，至少 16 个字符、不能与 `--key` 相同，且不写入磁盘）可启用只读观察者登录。启动时 `ref-web` 会额外打印一行带 `#key=<observer-key>` 的 `observer: <url>` 地址。将 `--server` 与 `--observer-key` 配合使用时，还需同时传入 `--observer-token T`（`REF_WEB_OBSERVER_TOKEN`）。未传 `--server` 时，观察者登录仅自动发现已在运行的本地 `ref-server` 的 `observer_token`，不会拉起新的 `ref-server` 或为其保活，并会忽略浏览器中保存的显式后端（`ref.backend.v1`）。
+**观察者密钥。** 未指定 `--observer-key` 时，`ref-web` 会自动生成并持久化一个 64 位十六进制随机只读观察者 token，保存在 `<state 目录>/web/observer-token`（权限 600；在 Unix 上若发现权限过宽会自动修正并给出提示）；仅在使用 `--server` 且未传入 `--observer-token` 时关闭观察者模式。通过 `--observer-key KEY`（或环境变量 `REF_WEB_OBSERVER_KEY`，至少 16 个字符、不能与 `--key` 相同，且不写入磁盘）可为本次运行覆盖，此时既不读取也不创建该 token 文件。启动时 `ref-web` 会打印分别带 `#key=<full-key>` 和 `#key=<observer-key>` 的 `full:` 与 `read-only:` 两行地址。将 `--server` 与 `--observer-key` 配合使用时，还需同时传入 `--observer-token T`（`REF_WEB_OBSERVER_TOKEN`）。未传 `--server` 时，观察者登录仅自动发现已在运行的本地 `ref-server` 的 `observer_token`，不会拉起新的 `ref-server` 或为其保活，并会忽略浏览器中保存的显式后端（`ref.backend.v1`）。
 
 **页面如何登录。** 密钥本身从不传输。页面打开 WebSocket 时，`ref-web` 发送一个新的随机数和一个 salt；页面回复自己的随机数和一个由密钥算出的证明，双方再由密钥和这两个随机数推导出本次连接专用的密钥。此后双向的每条消息都经过加密和认证（XChaCha20-Poly1305）。截获的连接无法用于重放登录，因为下一次连接会使用新的随机数。salt 是 `<state 目录>/web/salt` 中的 16 个随机字节（权限 600），它不是秘密。
 
@@ -59,13 +62,13 @@ http://127.0.0.1:<端口>/?dir=/home/you/src/project#key=…
 
 **输入密钥页面。** 当页面没有密钥、保存的密钥是使用另一个 salt 生成的，或 `ref-web` 拒绝该密钥时，页面会显示“输入密钥”界面，提供密码框和“登录”按钮。页面在派生密钥时会显示“正在检查密钥…”（在手机上最多约一秒）；若密钥错误，则提示“密钥未被接受。”。在需要输入密钥期间，页面不会自动重连。
 
-**重启与更换密钥。** 重启 `ref-web` 时密钥和 salt 保持不变，已打开的页面会自动重连并维持登录状态。如需更换密钥，请先停止 `ref-web`，删除 `<state 目录>/web/login-token` 后重新启动；若使用 `--key`，改用新密钥启动即可。之后所有浏览器都会重新显示输入密钥页面，使用 `ref-web` 新打印的地址即可重新登录。删除 `<state 目录>/web/salt` 同样会让所有浏览器重新要求输入密钥。
+**重启与更换密钥。** 重启 `ref-web` 时密钥、观察者密钥和 salt 保持不变，已打开的页面会自动重连并维持登录状态。如需更换密钥或观察者密钥，请先停止 `ref-web`，删除 `<state 目录>/web/login-token` 或 `<state 目录>/web/observer-token` 后重新启动；若使用 `--key` 或 `--observer-key`，改用新密钥启动即可。之后使用被替换密钥的所有浏览器都会重新显示输入密钥页面，使用 `ref-web` 新打印的地址即可重新登录。删除 `<state 目录>/web/salt` 同样会让所有浏览器重新要求输入密钥。
 
 **退出登录。** 通过 `ref-web` 使用密钥认证连接时（非直连模式），点击**退出登录**（位于*设置*中，或在观察者模式右上角）会清除 `localStorage` 中保存的密钥并返回输入密钥页面。
 
 ## 查找已运行的实例
 
-每个运行中的 `ref-web` 都会在 `<state 目录>/web/instances/<pid>.json` 写入一条记录（包含 pid、端口、host、tls、版本和启动时间；不含密钥；权限 600），并在退出时删除。再次启动 `ref-web` 时，会按从新到旧的顺序检查这些记录：若某条记录属于密钥相同的 `ref-web`，便会打印该实例的地址（附带本次的 `DIR` 和密钥；若启用了 TLS，则先打印 `certificate SHA-256` 指纹），打开浏览器，并以退出码 0 退出。指定 `--port N` 时仅检查该端口上的实例。已运行的实例会保留其原有的 `--server`、`--mock`、`--host` 和 `--no-tls` 设置，第二次启动传入的这些参数不会生效，且程序会给出提示。`ref-web` 通过 `/api/ping` 的应答识别自身实例——该应答使用由密钥派生的密钥签名（若记录为 `tls: true`，则通过固定证书的 TLS 连接探测），且 `/api/ping` 仅响应来自本机的调用。对应进程已不存在的记录会被自动清理。
+每个运行中的 `ref-web` 都会在 `<state 目录>/web/instances/<pid>.json` 写入一条记录（包含 pid、端口、host、tls、版本和启动时间；不含密钥；权限 600），并在退出时删除。再次启动 `ref-web` 时，会按从新到旧的顺序检查这些记录：若某条记录属于密钥相同的 `ref-web`，便会打印该实例的地址（附带本次的 `DIR` 和密钥；若观察者密钥也匹配，则同时打印 `full:` 和 `read-only:` 两行；若启用了 TLS，则先打印 `certificate SHA-256` 指纹），打开浏览器到全权限地址，并以退出码 0 退出。指定 `--port N` 时仅检查该端口上的实例。已运行的实例会保留其原有的 `--server`、`--mock`、`--host` 和 `--no-tls` 设置，第二次启动传入的这些参数不会生效，且程序会给出提示。`ref-web` 通过 `/api/ping` 的应答识别自身实例——该应答使用由密钥派生的密钥签名（启用观察者模式时还会附带由观察者密钥派生的 `observer_proof`；若记录为 `tls: true`，则通过固定证书的 TLS 连接探测），且 `/api/ping` 仅响应来自本机的调用。对应进程已不存在的记录会被自动清理。
 
 若没有匹配的实例，则启动一个新实例。指定 `--port N` 时，如果记录中该端口运行着密钥不同的 `ref-web`，启动会报错 *a ref-web with a different key is running on port N (pid P); stop it, or pass the same --key*；若端口被其他程序（或使用另一 state 目录的 `ref-web`）占用，则报错 *port N is in use by another program or by a ref-web with a different key*。这两种情况均以退出码 1 退出。如果同时发起两次启动，可能会各自拉起一个实例，这不会造成不良影响。
 

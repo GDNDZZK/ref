@@ -17,23 +17,17 @@ impl Drop for ChildGuard {
     }
 }
 
-fn spawn_backend_with_observer(env: &Env, port: u16) -> ChildGuard {
+fn spawn_backend(env: &Env, port: u16, extra_args: &[&str]) -> ChildGuard {
     std::fs::create_dir_all(env.tmp_dir()).unwrap();
     let config_home = env.dir.join("config");
     std::fs::create_dir_all(&config_home).unwrap();
     let web = std::path::PathBuf::from(env!("CARGO_BIN_EXE_ref-web"));
     let server = web.with_file_name(format!("ref-server{}", std::env::consts::EXE_SUFFIX));
+    let port_str = port.to_string();
     let child = std::process::Command::new(server)
-        .args([
-            "--port",
-            &port.to_string(),
-            "--idle-timeout",
-            "-1",
-            "--token",
-            FULL_TOKEN,
-            "--observer-token",
-            OBSERVER_TOKEN,
-        ])
+        .args(["--port", &port_str, "--idle-timeout", "-1"])
+        .args(extra_args)
+        .env_remove("REF_OBSERVER_TOKEN")
         .env("TMPDIR", env.tmp_dir())
         .env("XDG_CONFIG_HOME", &config_home)
         .env("REF_STATE_DIR", env.state_dir())
@@ -44,6 +38,24 @@ fn spawn_backend_with_observer(env: &Env, port: u16) -> ChildGuard {
         .spawn()
         .unwrap();
     ChildGuard(child)
+}
+
+#[cfg(unix)]
+fn mode_of(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn assert_dual_urls(out: &str, full_key: &str, observer_key: &str) {
+    let full_frag = format!("#key={full_key}");
+    let obs_frag = format!("#key={observer_key}");
+    let has_full = out
+        .lines()
+        .any(|l| l.starts_with("ref-web: full:") && l.contains(&full_frag));
+    let has_ro = out
+        .lines()
+        .any(|l| l.starts_with("ref-web: read-only:") && l.contains(&obs_frag));
+    assert!(has_full && has_ro, "expected both URLs in:\n{out}");
 }
 
 fn live_backend_instance(env: &Env) -> Option<ref_proto::InstanceInfo> {
@@ -225,7 +237,11 @@ async fn observer_connects_to_running_local_backend_and_server_enforces_read_onl
     require_ref_server();
     let env = Env::new("obs-local-backend");
     let port = free_port();
-    let _backend = spawn_backend_with_observer(&env, port);
+    let _backend = spawn_backend(
+        &env,
+        port,
+        &["--token", FULL_TOKEN, "--observer-token", OBSERVER_TOKEN],
+    );
     wait_until("backend instance file with observer_token", || {
         live_backend_instance(&env)
             .and_then(|i| i.observer_token)
@@ -306,4 +322,130 @@ async fn observer_connects_to_running_local_backend_and_server_enforces_read_onl
             break;
         }
     }
+}
+
+#[tokio::test]
+async fn default_startup_auto_creates_observer_key_prints_both_urls_and_authenticates() {
+    require_ref_server();
+    let env = Env::new("obs-auto-default");
+    let port = free_port();
+    let _backend = spawn_backend(&env, port, &[]);
+    wait_until("backend instance file with observer_token", || {
+        live_backend_instance(&env)
+            .and_then(|i| i.observer_token)
+            .is_some()
+    })
+    .await;
+
+    let web = env.start(&[]).await;
+    let login_path = env.state_dir().join("web/login-token");
+    let obs_path = env.state_dir().join("web/observer-token");
+    let login_token = std::fs::read_to_string(&login_path).unwrap();
+    let obs_key = std::fs::read_to_string(&obs_path).unwrap();
+    assert!(!login_token.is_empty());
+    assert!(!obs_key.is_empty());
+    assert_ne!(obs_key, login_token);
+    #[cfg(unix)]
+    {
+        assert_eq!(mode_of(&login_path), 0o600);
+        assert_eq!(mode_of(&obs_path), 0o600);
+    }
+    assert_dual_urls(&web.stdout(), &login_token, &obs_key);
+
+    let mut obs = Channel::sign_in_only(web.ws().await, &obs_key)
+        .await
+        .unwrap();
+    assert_eq!(obs.info["readonly"], true);
+    assert_eq!(obs.info["cwd"], "");
+    obs.connect_upstream("auto", None, None).await.unwrap();
+    let cwd = env.dir.to_string_lossy().into_owned();
+    let obs_hello = send_hello(&mut obs, 1, &cwd).await;
+    assert_eq!(obs_hello["ok"], true, "{obs_hello}");
+    assert_eq!(obs_hello["result"]["readonly"], true);
+    assert_eq!(obs_hello["result"]["cwd"], "");
+
+    obs.send_text(r#"{"id":2,"op":"list_sessions"}"#).await;
+    loop {
+        let msg: serde_json::Value = serde_json::from_str(&obs.next_text().await).unwrap();
+        if msg["id"] == 2 {
+            assert_eq!(msg["ok"], true, "{msg}");
+            break;
+        }
+    }
+
+    let create = serde_json::json!({ "id": 3, "op": "create_session", "cwd": cwd }).to_string();
+    obs.send_text(&create).await;
+    loop {
+        let msg: serde_json::Value = serde_json::from_str(&obs.next_text().await).unwrap();
+        if msg["id"] == 3 {
+            assert_eq!(msg["ok"], false, "{msg}");
+            assert_eq!(msg["code"], ref_proto::ERR_READ_ONLY);
+            break;
+        }
+    }
+
+    let second = env.run(&["--no-open"]);
+    assert!(second.status.success(), "{second:?}");
+    let second_out = String::from_utf8_lossy(&second.stdout);
+    assert!(second_out.contains("already running on port"), "{second_out}");
+    assert_dual_urls(&second_out, &login_token, &obs_key);
+}
+
+#[tokio::test]
+async fn explicit_server_with_observer_token_auto_creates_observer_key_and_prints_both_urls() {
+    let env = Env::new("obs-auto-explicit");
+    let upstream = fake_upstream().await;
+    let url = format!("ws://{LOOPBACK}:{}/", upstream.port);
+    let web = env
+        .start(&[
+            "--server",
+            &url,
+            "--token",
+            FULL_TOKEN,
+            "--observer-token",
+            OBSERVER_TOKEN,
+        ])
+        .await;
+
+    let obs_key = std::fs::read_to_string(env.state_dir().join("web/observer-token")).unwrap();
+    assert_dual_urls(&web.stdout(), &web.key, &obs_key);
+
+    let mut obs = Channel::sign_in_only(web.ws().await, &obs_key)
+        .await
+        .unwrap();
+    assert_eq!(obs.info["readonly"], true);
+    assert_eq!(obs.info["cwd"], "");
+    obs.connect_upstream("cli_default", None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        upstream.handshake_query.borrow().as_deref(),
+        Some(format!("token={OBSERVER_TOKEN}").as_str())
+    );
+}
+
+#[tokio::test]
+async fn explicit_server_without_observer_token_omits_observer_key_and_readonly_url() {
+    let env = Env::new("obs-explicit-disabled");
+    let upstream = fake_upstream().await;
+    let url = format!("ws://{LOOPBACK}:{}/", upstream.port);
+    let web = env.start(&["--server", &url, "--token", FULL_TOKEN]).await;
+
+    assert!(!env.state_dir().join("web/observer-token").exists());
+    assert!(!web.stdout().contains("read-only:"), "{}", web.stdout());
+}
+
+#[tokio::test]
+async fn mock_mode_auto_creates_observer_key_and_prints_both_urls() {
+    require_ref_server();
+    let env = Env::new("obs-auto-mock");
+    let web = env.start(&["--mock"]).await;
+
+    let obs_key = std::fs::read_to_string(env.state_dir().join("web/observer-token")).unwrap();
+    assert_dual_urls(&web.stdout(), &web.key, &obs_key);
+
+    let obs = Channel::sign_in_only(web.ws().await, &obs_key)
+        .await
+        .unwrap();
+    assert_eq!(obs.info["readonly"], true);
 }

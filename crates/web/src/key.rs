@@ -52,9 +52,15 @@ pub async fn load(explicit: Option<&str>) -> anyhow::Result<Key> {
         .context("key derivation failed")
 }
 
-pub async fn load_observer(explicit: &str, salt: &Salt) -> anyhow::Result<Key> {
-    validate_observer(explicit)?;
-    let text = explicit.to_string();
+/// With `--observer-key` the observer token file is neither read nor created.
+pub async fn load_observer(explicit: Option<&str>, salt: &Salt) -> anyhow::Result<Key> {
+    let text = match explicit {
+        Some(key) => {
+            validate_observer(key)?;
+            key.to_string()
+        }
+        None => token::load_or_create(token::OBSERVER_TOKEN).await?,
+    };
     let salt = *salt;
     tokio::task::spawn_blocking(move || Key::new(text, salt))
         .await
@@ -78,7 +84,11 @@ fn validate(key: &str) -> anyhow::Result<()> {
 }
 
 fn validate_observer(key: &str) -> anyhow::Result<()> {
-    validate_min_len(key, "--observer-key", ".")
+    validate_min_len(
+        key,
+        "--observer-key",
+        ". Leave it out to use the random observer token (kept in <state dir>/web/observer-token)",
+    )
 }
 
 #[cfg(test)]
@@ -97,7 +107,13 @@ mod tests {
         );
         assert!(validate("").is_err());
         assert!(validate_observer(&"a".repeat(MIN_KEY_LEN)).is_ok());
-        assert!(validate_observer(&"a".repeat(MIN_KEY_LEN - 1)).is_err());
+        let observer_error = validate_observer(&"a".repeat(MIN_KEY_LEN - 1))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            observer_error.contains("at least 16") && observer_error.contains("Leave it out"),
+            "{observer_error}"
+        );
     }
 
     #[test]

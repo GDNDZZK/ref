@@ -112,6 +112,9 @@ struct Ping {
     version: &'static str,
     /// HMAC of the caller's nonce, keyed with the key (see `ping`).
     proof: String,
+    /// HMAC of the caller's nonce, keyed with the observer key when enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observer_proof: Option<String>,
 }
 
 /// Lets a second ref-web recognise this one (see `ping`). A remote host gets no (nonce, proof)
@@ -134,6 +137,10 @@ async fn ping(
         app: APP_NAME,
         version: ref_proto::APP_VERSION,
         proof: ping::proof(state.key.root(), &nonce),
+        observer_proof: state
+            .observer_key
+            .as_ref()
+            .map(|obs| ping::proof(obs.root(), &nonce)),
     })
     .into_response()
 }

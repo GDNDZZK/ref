@@ -45,20 +45,30 @@ pub fn is_valid_nonce(nonce: &str) -> bool {
 struct PingBody {
     app: String,
     proof: String,
+    #[serde(default)]
+    observer_proof: Option<String>,
 }
 
-/// True when a ref-web that shares our key answers on `host:port`. Always probes from a loopback
-/// source address so `routes::ping` accepts the probe even when the instance bound a LAN IP.
-/// When `tls` is true, connects over TLS using the pinned leaf certificate in `<state dir>/web/tls/cert.pem`.
-pub async fn is_our_ref_web(host: &str, port: u16, key: &Key, tls: bool) -> bool {
+/// Result of probing a running `ref-web` instance via `/api/ping`.
+pub struct ProbeMatch {
+    pub observer_matches: bool,
+}
+
+/// Returns `Some` when a ref-web that shares our key answers on `host:port`. Always probes from a
+/// loopback source address so `routes::ping` accepts the probe even when the instance bound a
+/// LAN IP. When `tls` is true, connects over TLS using the pinned leaf certificate in
+/// `<state dir>/web/tls/cert.pem`.
+pub async fn probe_our_ref_web(
+    host: &str,
+    port: u16,
+    key: &Key,
+    observer_key: Option<&Key>,
+    tls: bool,
+) -> Option<ProbeMatch> {
     let nonce = token::random_hex();
     let expected_der = if tls {
-        let Ok(cert) = tls::cert_path() else {
-            return false;
-        };
-        let Ok(der) = tls_pin::load_cert_der(&cert) else {
-            return false;
-        };
+        let cert = tls::cert_path().ok()?;
+        let der = tls_pin::load_cert_der(&cert).ok()?;
         Some(der)
     } else {
         None
@@ -77,16 +87,22 @@ pub async fn is_our_ref_web(host: &str, port: u16, key: &Key, tls: bool) -> bool
     };
     let response = match tokio::time::timeout(PROBE_TIMEOUT, probe).await {
         Ok(Ok(response)) => String::from_utf8_lossy(&response).into_owned(),
-        Ok(Err(_)) | Err(_) => return false,
+        Ok(Err(_)) | Err(_) => return None,
     };
-    let Some((_, body)) = response.split_once(HEADERS_END) else {
-        return false;
+    let (_, body) = response.split_once(HEADERS_END)?;
+    let body = serde_json::from_str::<PingBody>(body).ok()?;
+    if body.app != crate::routes::APP_NAME
+        || !constant_time_eq(body.proof.as_bytes(), proof(key.root(), &nonce).as_bytes())
+    {
+        return None;
+    }
+    let observer_matches = match (observer_key, body.observer_proof.as_deref()) {
+        (Some(obs), Some(obs_proof)) => {
+            constant_time_eq(obs_proof.as_bytes(), proof(obs.root(), &nonce).as_bytes())
+        }
+        _ => false,
     };
-    let Ok(body) = serde_json::from_str::<PingBody>(body) else {
-        return false;
-    };
-    body.app == crate::routes::APP_NAME
-        && constant_time_eq(body.proof.as_bytes(), proof(key.root(), &nonce).as_bytes())
+    Some(ProbeMatch { observer_matches })
 }
 
 async fn exchange_ping<S>(

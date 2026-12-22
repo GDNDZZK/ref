@@ -1,6 +1,6 @@
-//! The secret files of ref-web: the login token (the default key) and the salt, created on
-//! first start in `<state_dir>/web/` so that they survive restarts. Delete a file to get a
-//! new value. Also random hex ids.
+//! The secret files of ref-web: the login token (the default key), the observer token, and
+//! the salt, created on first start in `<state_dir>/web/` so that they survive restarts. Delete
+//! a file to get a new value. Also random hex ids.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -44,6 +44,13 @@ impl Secret {
 pub const LOGIN_TOKEN: Secret = Secret {
     file: "login-token",
     what: "login token",
+    bytes: TOKEN_BYTES,
+};
+
+/// The read-only observer key when `--observer-key` is not given.
+pub const OBSERVER_TOKEN: Secret = Secret {
+    file: "observer-token",
+    what: "observer token",
     bytes: TOKEN_BYTES,
 };
 
@@ -189,6 +196,25 @@ mod tests {
         let first = load_or_create_in(&dir, LOGIN_TOKEN).await.unwrap();
         assert!(LOGIN_TOKEN.is_valid(&first));
         assert_eq!(load_or_create_in(&dir, LOGIN_TOKEN).await.unwrap(), first);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn observer_token_is_independent_and_reused() {
+        let dir = temp_dir("observer");
+        let observer = load_or_create_in(&dir, OBSERVER_TOKEN).await.unwrap();
+        assert!(OBSERVER_TOKEN.is_valid(&observer));
+        assert_eq!(load_or_create_in(&dir, OBSERVER_TOKEN).await.unwrap(), observer);
+        let login = load_or_create_in(&dir, LOGIN_TOKEN).await.unwrap();
+        assert_ne!(observer, login);
+        let file = dir.join("observer-token");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), observer);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & PERMISSION_BITS;
+            assert_eq!(mode, PRIVATE_FILE_MODE);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

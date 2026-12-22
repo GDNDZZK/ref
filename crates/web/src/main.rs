@@ -47,8 +47,10 @@ const TUNNEL_CLOSE_GRACE: Duration = Duration::from_secs(3);
     after_help = "Starting ref-web again opens the browser on the running one (and passes DIR on \
         to the page) when it has the same key.\n\n\
         Without --key, the key is a random login token, created on first start and kept in \
-        <state dir>/web/login-token. Delete that file (while ref-web is stopped) to get a new \
-        one; every browser then has to enter the new key. The address ref-web prints ends with \
+        <state dir>/web/login-token. Without --observer-key, a random read-only observer token \
+        is created and kept in <state dir>/web/observer-token (except with --server and no \
+        --observer-token). Delete a token file (while ref-web is stopped) to get a new one; \
+        every browser using it then has to enter the new key. Addresses ref-web prints end with \
         #key=<key>: the browser never sends that part to a server.\n\n\
         Non-loopback --host enables HTTPS with a self-signed certificate kept in \
         <state dir>/web/tls/ (check the printed SHA-256 fingerprint on first visit); pass \
@@ -74,7 +76,9 @@ struct Cli {
     /// environment variable REF_WEB_KEY does not.
     #[arg(long, env = "REF_WEB_KEY", hide_env_values = true)]
     key: Option<String>,
-    /// Read-only observer key the browser signs in with, at least 16 characters.
+    /// Read-only observer key the browser signs in with, at least 16 characters. Default: a
+    /// random observer token kept in <state dir>/web/observer-token (disabled when --server is
+    /// used without --observer-token). REF_WEB_OBSERVER_KEY avoids exposing it in `ps`.
     #[arg(
         long = "observer-key",
         env = "REF_WEB_OBSERVER_KEY",
@@ -90,7 +94,8 @@ struct Cli {
     /// Token of the backend given with --server (not the key of the browser, see --key).
     #[arg(long, requires = "server")]
     token: Option<String>,
-    /// Read-only observer token of the backend given with --server (required with --server and --observer-key).
+    /// Read-only observer token of the backend given with --server (required with --server and
+    /// --observer-key; when omitted with --server, observer mode is disabled).
     #[arg(
         long = "observer-token",
         env = "REF_WEB_OBSERVER_TOKEN",
@@ -172,23 +177,32 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     }
     let cwd = start_dir(cli.dir.as_deref())?;
     let key = key::load(cli.key.as_deref()).await?;
+    let has_explicit_observer_token = cli.observer_token.as_deref().is_some_and(|t| !t.is_empty());
     let observer_key = match cli.observer_key.as_deref() {
         Some(explicit) => {
+            if cli.server.is_some() && !has_explicit_observer_token {
+                anyhow::bail!(
+                    "--observer-token is required when combining --server with --observer-key"
+                );
+            }
             anyhow::ensure!(
                 explicit != key.text(),
                 "--observer-key must differ from --key"
             );
-            Some(key::load_observer(explicit, key.salt()).await?)
+            Some(key::load_observer(Some(explicit), key.salt()).await?)
+        }
+        None if cli.server.is_none() || has_explicit_observer_token => {
+            let obs = key::load_observer(None, key.salt()).await?;
+            anyhow::ensure!(
+                obs.text() != key.text(),
+                "observer key must differ from full-access key; delete \
+                 <state dir>/web/observer-token or pass --observer-key"
+            );
+            Some(obs)
         }
         None => None,
     };
-    if cli.server.is_some()
-        && observer_key.is_some()
-        && cli.observer_token.as_deref().is_none_or(str::is_empty)
-    {
-        anyhow::bail!("--observer-token is required when combining --server with --observer-key");
-    }
-    if open_running(&cli, &key, &cwd).await? {
+    if open_running(&cli, &key, observer_key.as_ref(), &cwd).await? {
         return Ok(());
     }
 
@@ -225,10 +239,13 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         }
         say!("certificate SHA-256 {}", loaded.fingerprint);
     }
-    say!("{url}");
-    if let Some(obs) = &observer_key {
-        let observer_url = launch::key_url(&url_host, port, obs.text(), None, use_tls);
-        say!("observer: {observer_url}");
+    match &observer_key {
+        Some(obs) => {
+            let observer_url = launch::key_url(&url_host, port, obs.text(), None, use_tls);
+            say!("full:      {url}");
+            say!("read-only: {observer_url}");
+        }
+        None => say!("{url}"),
     }
     if let Some(loaded) = &loaded_tls {
         say_err!(
@@ -287,13 +304,20 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
 
 /// If a ref-web with our key is running (on `--port` when given), points the browser at it
 /// and returns true. With `--port`, another key on that port is an error.
-async fn open_running(cli: &Cli, key: &Key, cwd: &str) -> anyhow::Result<bool> {
+async fn open_running(
+    cli: &Cli,
+    key: &Key,
+    observer_key: Option<&Key>,
+    cwd: &str,
+) -> anyhow::Result<bool> {
     for record in instance::list_live()? {
         if cli.port.is_some_and(|port| port != record.port) {
             continue;
         }
         let host = launch::reachable_host(&record.host);
-        if !ping::is_our_ref_web(&host, record.port, key, record.tls).await {
+        let Some(probe) =
+            ping::probe_our_ref_web(&host, record.port, key, observer_key, record.tls).await
+        else {
             anyhow::ensure!(
                 cli.port.is_none(),
                 "a ref-web with a different key is running on port {} (pid {}); stop it, or pass \
@@ -302,7 +326,7 @@ async fn open_running(cli: &Cli, key: &Key, cwd: &str) -> anyhow::Result<bool> {
                 record.pid
             );
             continue;
-        }
+        };
         let url = launch::key_url(&host, record.port, key.text(), Some(cwd), record.tls);
         if record.tls {
             match tls::cert_path().and_then(|cert| tls_pin::load_cert_der(&cert)) {
@@ -313,12 +337,24 @@ async fn open_running(cli: &Cli, key: &Key, cwd: &str) -> anyhow::Result<bool> {
                 Err(err) => say_err!("could not read TLS certificate fingerprint: {err:#}"),
             }
         }
-        println!(
-            "{} is already running on port {} (pid {}): {url}",
-            routes::APP_NAME,
-            record.port,
-            record.pid
-        );
+        if let Some(obs) = observer_key.filter(|_| probe.observer_matches) {
+            let observer_url = launch::key_url(&host, record.port, obs.text(), None, record.tls);
+            println!(
+                "{} is already running on port {} (pid {}):",
+                routes::APP_NAME,
+                record.port,
+                record.pid
+            );
+            say!("full:      {url}");
+            say!("read-only: {observer_url}");
+        } else {
+            println!(
+                "{} is already running on port {} (pid {}): {url}",
+                routes::APP_NAME,
+                record.port,
+                record.pid
+            );
+        }
         let ignored_options =
             cli.server.is_some() || cli.mock || cli.host != DEFAULT_HOST || cli.no_tls;
         if ignored_options {

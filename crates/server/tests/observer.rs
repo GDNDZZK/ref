@@ -529,3 +529,111 @@ async fn observer_does_not_keep_server_alive_when_idle_timeout_is_zero() {
     .await;
     drop(obs);
 }
+
+#[tokio::test]
+async fn ref_server_binary_auto_creates_distinct_full_and_observer_tokens() {
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    struct DirGuard(std::path::PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir = temp_dir("bin-auto-tokens");
+    let _dir_guard = DirGuard(dir.clone());
+    let state_dir = dir.join("state");
+    let data_dir = dir.join("data");
+    let config_dir = dir.join("config");
+    let tmp_dir = dir.join("tmp");
+    let work = dir.join("work");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut child = ChildGuard(
+        std::process::Command::new(env!("CARGO_BIN_EXE_ref-server"))
+            .args(["--port", &port.to_string(), "--idle-timeout", "-1"])
+            .env_remove("REF_OBSERVER_TOKEN")
+            .env("REF_STATE_DIR", &state_dir)
+            .env("REF_DATA_DIR", &data_dir)
+            .env("XDG_CONFIG_HOME", &config_dir)
+            .env("TMPDIR", &tmp_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    let inst_path = state_dir
+        .join("instances")
+        .join(format!("{}.json", child.0.id()));
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    let info: ref_proto::InstanceInfo = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            panic!("ref-server exited early with {status}");
+        }
+        if let Ok(raw) = std::fs::read_to_string(&inst_path)
+            && let Ok(info) = serde_json::from_str(&raw)
+        {
+            break info;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for instance file {}",
+            inst_path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    let is_32_hex = |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    assert!(is_32_hex(&info.token), "unexpected token: {}", info.token);
+    let obs = info
+        .observer_token
+        .as_deref()
+        .expect("observer_token must be auto-created");
+    assert!(is_32_hex(obs), "unexpected observer_token: {obs}");
+    assert_ne!(obs, info.token);
+
+    let url = format!("ws://127.0.0.1:{}/", info.port);
+    let (mut full_ws, _) = tokio_tungstenite::connect_async(url.clone()).await.unwrap();
+    send(&mut full_ws, 1, hello_req(&work, Some(&info.token), vec![])).await;
+    let (ok, res, err, _) = response_coded(&mut full_ws, 1, &mut Vec::new()).await;
+    assert!(ok, "{err:?}");
+    assert!(res.get("readonly").is_none());
+
+    let (mut obs_ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    send(&mut obs_ws, 1, hello_req(&work, Some(obs), vec![])).await;
+    let (ok, res, err, _) = response_coded(&mut obs_ws, 1, &mut Vec::new()).await;
+    assert!(ok, "{err:?}");
+    assert_eq!(res["readonly"], true);
+    assert_eq!(res["cwd"], "");
+
+    send(
+        &mut obs_ws,
+        2,
+        Request::CreateSession {
+            cwd: work.to_string_lossy().into(),
+            agent: None,
+            model: None,
+            name: None,
+            goal: None,
+        },
+    )
+    .await;
+    let (ok, _, _, code) = response_coded(&mut obs_ws, 2, &mut Vec::new()).await;
+    assert!(!ok);
+    assert_eq!(code.as_deref(), Some(ERR_READ_ONLY));
+}
