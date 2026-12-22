@@ -165,7 +165,7 @@ scripts/package.sh --version v0.2.8 --target x86_64-unknown-linux-gnu \
 
 Two GitHub Actions workflows live in `.github/workflows/`. Both build the frontend first with the actions in `.github/actions/` (Node 24, pnpm with a cached store, `pnpm install --frozen-lockfile`, `pnpm build`).
 
-- **`ci.yml`** runs on every push and pull request: `cargo fmt --check` and `cargo clippy -D warnings` on Linux, `cargo test` on Linux, macOS (Apple Silicon) and Windows, `pnpm check` for the frontend, the GUI build with its tests (`ctest`) on the same three systems (`ubuntu-24.04`, `windows-2025`, `macos-15`), and `gui tests with ASan and UBSan` (`gui-sanitizers`) on Linux. The GUI libraries come from `gui/scripts` and are cached by the hash of those scripts, and the GUI C++ compilation is cached with `ccache` (using MSVC `Embedded` debug info on Windows). When tests or the frontend check fail, their output is repeated in the run summary.
+- **`ci.yml`** runs on every push and pull request: `cargo fmt --check` and `cargo clippy -D warnings` on Linux, `cargo test` on Linux, macOS (Apple Silicon) and Windows, `pnpm check` for the frontend, the GUI build with its tests (`ctest`) on the same three systems (`ubuntu-24.04`, `windows-2025`, `macos-26`), and `gui tests with ASan and UBSan` (`gui-sanitizers`) on Linux. The GUI libraries come from `gui/scripts` and are cached by the hash of those scripts, and the GUI C++ compilation is cached with `ccache` (using MSVC `Embedded` debug info on Windows). When tests or the frontend check fail, their output is repeated in the run summary.
 - **`release.yml`** runs when a `v*` tag is pushed. Its jobs: build the frontend once; in parallel, build `ref`, `ref-server` and `ref-web` for six targets on native runners (`build`, one `cargo build --release --workspace` per target) and build and deploy the GUI for each target (`gui`, with `-DREF_GUI_BUILD_TESTS=OFF` and `ccache`); pack the four archives with `scripts/package.sh` and check the GUI archive with `scripts/verify-gui-package.sh`; write the `SHA256SUMS` file and, for tags, publish a GitHub Release. Every package job lists the archive sizes in the run summary.
 
 | Target | Runner (Linux GUI and packaging) | Archive |
@@ -173,7 +173,7 @@ Two GitHub Actions workflows live in `.github/workflows/`. Both build the fronte
 | `x86_64-unknown-linux-gnu` | Ubuntu 22.04 (24.04) | `.tar.gz` |
 | `aarch64-unknown-linux-gnu` | Ubuntu 22.04 arm64 (24.04 arm64) | `.tar.gz` |
 | `x86_64-apple-darwin` | macOS 15 Intel | `.tar.gz` |
-| `aarch64-apple-darwin` | macOS 15 | `.tar.gz` |
+| `aarch64-apple-darwin` | macOS 26 (`MACOSX_DEPLOYMENT_TARGET=15.0`) | `.tar.gz` |
 | `x86_64-pc-windows-msvc` | Windows Server 2025 | `.zip` |
 | `aarch64-pc-windows-msvc` | Windows 11 arm64 | `.zip` |
 

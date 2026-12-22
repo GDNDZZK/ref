@@ -20,6 +20,7 @@ set -euo pipefail
 MAX_GLIBC=2.38
 MAX_GLIBCXX=3.4.32
 MAX_CXXABI=1.3.14
+MAX_MACOS=15.0
 SMOKE_TIMEOUT_SECONDS=60
 SYNTAX_HIGHLIGHTING_QMLDIR=org/kde/syntaxhighlighting/qmldir
 PE_SUBSYSTEM_GUI=2
@@ -115,15 +116,30 @@ verify_macos() {
   codesign --verify --deep --strict "$app" || fail "the signature is not valid"
   pass "signature"
 
+  local highest
   while IFS= read -r binary; do
     # Qt's plugins are universal binaries: otool prints "<file> (architecture ...):" before each
     # slice's libraries, and those header lines hold the path of the file itself.
     # Files in a framework that are no programs ("<file>: is not an object file") have no libraries.
     foreign="$(otool -L "$binary" 2>/dev/null | grep -v -e ':$' -e 'is not an object file' | grep -E "$MACOS_FOREIGN_PATH_REGEX" || true)"
     [[ -z "$foreign" ]] || fail "$binary refers to the build machine: $foreign"
+    highest="$({ otool -l "$binary" 2>/dev/null || true; } | awk -v max="$MAX_MACOS" '
+      function cmp(a, b,    na, nb, pa, pb, i, n) {
+        na = split(a, pa, "."); nb = split(b, pb, ".")
+        n = (na > nb ? na : nb)
+        for (i = 1; i <= n; i++) if ((pa[i] + 0) != (pb[i] + 0)) return (pa[i] + 0) - (pb[i] + 0)
+        return 0
+      }
+      /cmd LC_BUILD_VERSION/ { mode = "build"; next }
+      /cmd LC_VERSION_MIN_MACOSX/ { mode = "min"; next }
+      /cmd / { mode = ""; next }
+      mode == "build" && $1 == "minos" { v = $2; mode = ""; if (cmp(v, max) > 0 && (bad == "" || cmp(v, bad) > 0)) bad = v; next }
+      mode == "min" && $1 == "version" { v = $2; mode = ""; if (cmp(v, max) > 0 && (bad == "" || cmp(v, bad) > 0)) bad = v; next }
+      END { print bad }
+    ')"
+    [[ -z "$highest" ]] || fail "$binary needs macOS $highest, at most $MAX_MACOS is allowed"
   done < <(find "$app" -type f \( -name '*.dylib' -o -name '*.so' -o -path '*/Contents/MacOS/*' -o -path '*.framework/Versions/*/*' \) ! -name '*.plist')
-  pass "no references outside the bundle"
-
+  pass "no references outside the bundle; macOS <= $MAX_MACOS"
   check_syntax_highlighting_module
   check_controls_styles
   smoke "$app/Contents/MacOS/ref-gui" env

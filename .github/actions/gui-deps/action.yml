@@ -57,6 +57,11 @@ runs:
         if [[ "$RUNNER_OS" == Windows && "$RUNNER_ARCH" == ARM64 ]]; then
           echo "AQT_ARCH=win64_msvc2022_arm64" >> "$GITHUB_ENV"
         fi
+        if [[ "$RUNNER_OS" == macOS && -n "${MACOSX_DEPLOYMENT_TARGET:-}" ]]; then
+          echo "REF_DEPS_TARGET_TAG=macos${MACOSX_DEPLOYMENT_TARGET}-" >> "$GITHUB_ENV"
+        else
+          echo "REF_DEPS_TARGET_TAG=" >> "$GITHUB_ENV"
+        fi
 
     # The key holds the scripts, which pin the versions: changing one rebuilds everything.
     - name: Restore the dependencies
@@ -66,7 +71,7 @@ runs:
         path: |
           ${{ env.REF_DEPS_DIR }}/Qt
           ${{ env.REF_DEPS_DIR }}/prefix
-        key: gui-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gui/scripts/**') }}
+        key: gui-deps-${{ runner.os }}-${{ runner.arch }}-${{ env.REF_DEPS_TARGET_TAG }}${{ hashFiles('gui/scripts/**') }}
 
     - name: Install the dependencies
       if: steps.cache.outputs.cache-hit != 'true'
