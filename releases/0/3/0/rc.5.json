@@ -1,0 +1,154 @@
+{
+  "tag": "v0.3.0-rc.5",
+  "name": "v0.3.0-rc.5",
+  "published_at": "2026-12-22T12:14:48Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.3.0-rc.5",
+  "body": "# ref 0.3.0-rc.5\n\nChanges since `v0.3.0-rc.4`:\n\n- **Zero-config dual keys on startup and dual URL output (`ref-server`, `ref-web`).**\n  - **Automatic full-access & read-only keys:** `ref-server` guarantees distinct randomly generated full-access `token` and read-only `observer_token` secrets on startup. `ref-web` now automatically creates and persists a 64-hex read-only observer token in `<state dir>/web/observer-token` (mode 600 on Unix) whenever `--observer-key` is omitted (except when `--server` is used without `--observer-token`, where observer mode stays disabled). Passing `--observer-key` / `REF_WEB_OBSERVER_KEY` overrides it for one run without reading or creating the file.\n  - **Dual startup URLs:** On startup, `ref-web` prints both `full:` and `read-only:` URLs (while opening the full-access URL in the browser). Re-invoking `ref-web` against an already-running instance verifies both keys via `/api/ping` (`observer_proof`) and prints both URLs when the observer key matches.\n- **Refined built-in `plan` and `ref` prompts and simplified goal tool descriptions (`ref-config`, `ref-server`).**\n  - Updated the built-in `plan` agent prompt for clearer planning workflows without hard-coding specific tool or handoff agent names, and synced the `ref` agent prompt and description with `profiles.json` manifests, remote config subscriptions, and `ref_update`.\n  - Simplified `goal`, `create_session`, and `resume_session` tool descriptions to refer directly to Markdown (`.md`) or image files.\n- **Localized built-in agent descriptions in WebUI and GUI (`ref-web`, `ref-gui`).**\n  - Built-in agents' default English descriptions are now localized in `AgentsDialog` and `/agent` completion across both WebUI and GUI when they exactly match the built-in defaults, while custom agents, user-overridden descriptions, and model-facing English prompt injection remain unchanged.\n- **Embedded goal cards inside collapsible message blocks (`ref-web`, `ref-gui`).**\n  - Merged `goal_context` injection snapshots directly inside expanded `peer`, `spawn`, and compaction blocks in both WebUI and GUI for a cleaner, 1:1 conversation layout.\n- **Fixed GUI double-Esc interrupt reliability (`ref-gui`).**\n  - Stopped `SessionController` from emitting spurious `turnInProgressChanged` / `activelyWorkingChanged` signals on streaming `ConversationFeed::pendingChanged` flips while `isBusy()` stays true, fixing `\"Press Esc again to interrupt\"` disappearing milliseconds after pressing Esc during streamed output.\n  - Added plain-`Escape` double-Esc fallback in `SessionPane` and `FloatingBallWindow` (with auto-repeat filtering in `Composer`) so double-Esc still interrupts even after clicking a conversation card or collapsing the floating mini-composer.\n- **Removed fixed `Today's date` from the system prompt `<env>` block (`ref-server`).**\n  - Dropped the session-start date line from `<env>` so long-running, cross-day, or compacted sessions never mislead the model with a stale date while keeping prompt cache stability intact.\n- **Masked remote subscription URLs in status bars (`ref-gui`, `ref-web`).**\n  - The remote subscription status bar in both GUI and WebUI now displays only the host domain (stripping scheme, userinfo, path, query, and fragment) and removes the full-URL hover tooltip so embedded secret keys are not exposed.\n- **Fixed nested `SmoothScroller` bounce at scroll bounds (`ref-gui`).**\n  - Stopped nested `SmoothScroller` instances (such as multi-line fields in Settings) from jumping backward when fast touchpad scrolling hits the top or bottom bound.\n\n---\n\n# ref 0.3.0-rc.5（简体中文）\n\n相比 `v0.3.0-rc.4` 的本次改动：\n\n- **启动自动生成全权限与只读双密钥，并在 `ref-web` 启动时打印双链接（`ref-server`、`ref-web`）。**\n  - **零配置双密钥：** `ref-server` 启动时确保自动生成互不相同的全权限 `token` 与只读 `observer_token`。`ref-web` 未指定 `--observer-key` 时现在会自动生成并持久化 64 位十六进制只读观察者密钥至 `<state 目录>/web/observer-token`（Unix 权限 600；仅在使用 `--server` 且未提供 `--observer-token` 时保持关闭）；传入 `--observer-key` / `REF_WEB_OBSERVER_KEY` 可为本次运行覆盖且不读写该文件。\n  - **启动打印双链接：** `ref-web` 启动时同时打印 `full:`（全权限）与 `read-only:`（只读观察者）两个访问地址（自动打开浏览器仍使用全权限地址）。再次启动 `ref-web` 复用已运行实例时，通过 `/api/ping` 新增的 `observer_proof` 校验只读密钥，匹配时同样打印双链接。\n- **优化内置 `plan` / `ref` 提示词与目标工具描述（`ref-config`、`ref-server`）。**\n  - 修订内置 `plan` 智能体提示词（去除对特定工具或下游智能体名的硬编码），并同步更新 `ref` 智能体提示词与描述，完整覆盖 `profiles.json` 清单、远程配置订阅与 `ref_update` 能力。\n  - 精简 `goal`、`create_session`、`resume_session` 工具描述，直接写明支持 Markdown（`.md`）或图片文件。\n- **WebUI 与 GUI 内置智能体描述国际化（`ref-web`、`ref-gui`）。**\n  - 在 `AgentsDialog` 与 `/agent` 补全列表中，仅对精确匹配默认英文文案的内置智能体描述显示本地化翻译；用户自定义描述、自定义智能体以及注入给模型的英文描述均保持原样。\n- **目标注入卡片内嵌至折叠消息块（`ref-web`、`ref-gui`）。**\n  - WebUI 与 GUI 1:1 将 `peer`、`spawn` 与上下文压缩块上的 `goal_context` 合并展示在对应折叠块内部，减少气泡外的冗余胶囊提示。\n- **修复 GUI 双击 Esc 中断失效问题（`ref-gui`）。**\n  - 根治 `SessionController` 在 `isBusy()` 持续为真时因流式渲染 `ConversationFeed::pendingChanged` 频繁误发 `turnInProgressChanged` / `activelyWorkingChanged` 的问题，解决模型流式输出期间“再按一次 Esc 中断”提示瞬间消失导致难以中断的缺陷。\n  - 为 `SessionPane` 与 `FloatingBallWindow` 补齐非输入框焦点（如点击对话卡片正文或收起悬浮球输入框）下的纯 `Esc` 双击中断兜底，并在 `Composer` 中过滤 `Esc` 长按自动重复事件。\n- **移除系统提示词 `<env>` 中固定的 `Today's date` 注入（`ref-server`）。**\n  - 移除创建会话时写死的日期行，避免跨天或压缩后的长会话用过时日期误导模型，同时保持 Prompt Cache 稳定性。\n- **隐藏远程订阅状态栏中的完整 URL（`ref-gui`、`ref-web`）。**\n  - GUI 与 WebUI 的远程订阅状态栏现在仅显示主机域名（剥离协议、userinfo、路径、查询参数与片段），并移除完整 URL 的悬停提示，避免暴露内嵌密钥。\n- **修复嵌套 `SmoothScroller` 触界回跳问题（`ref-gui`）。**\n  - 修复设置等界面中嵌套的 `SmoothScroller`（如多行文本框）在触控板快速滚动到达顶部或底部边界时向后回跳的问题。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.3.0-rc.5-aarch64-apple-darwin.tar.gz",
+      "size": 73892192,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.5/ref-all-v0.3.0-rc.5-aarch64-apple-darwin.tar.gz",
+      "sha256": "8c20adcf1679bb07b3d6c5d1b0369dcb8d8ced96008db98539f964b2f64e7dbe"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.5-aarch64-pc-windows-msvc.zip",
+      "size": 65236939,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.5/ref-all-v0.3.0-rc.5-aarch64-pc-windows-msvc.zip",
+      "sha256": "46e537234f0cdcae5dc906f8f037c881e5ad039cb14b11ff3daa14eb3cc2a17e"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.5-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 79830990,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.5/ref-all-v0.3.0-rc.5-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "c5d1d136a333a3c066a362e6fd77dca93fe3d391e7efad58db1ec54c301dab9c"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.5-x86_64-apple-darwin.tar.gz",
+      "size": 76212173,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.5/ref-all-v0.3.0-rc.5-x86_64-apple-darwin.tar.gz",
+      "sha256": "c23d76560e1e5c41f586888ea50ae7c030ce38f54aed5c77a5975bbfd8f51848"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.5-x86_64-pc-windows-msvc.zip",
+      "size": 63327845,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.5/ref-all-v0.3.0-rc.5-x86_64-pc-windows-msvc.zip",
+      "sha256": "bb9f6bb407a6cd0bd5f842d75f54e4a1b47b6a352919371111c201e83d3088f9"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.5-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 81027025,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.5/ref-all-v0.3.0-rc.5-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "0dbbba3d703ee5ff8bc157f53d04b590fec226d87b33cf37bab3a2409da13695"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.5-aarch64-apple-darwin.tar.gz",
+      "size": 62262685,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.5/ref-gui-v0.3.0-rc.5-aarch64-apple-darwin.tar.gz",
+      "sha256": "bd5fa771104f51d8ae63bd4eebd846b050d13a47372f9d0eeaa3a864c392082e"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.5-aarch64-pc-windows-msvc.zip",
+      "size": 53966230,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.5/ref-gui-v0.3.0-rc.5-aarch64-pc-windows-msvc.zip",
+      "sha256": "97bb7656e116b97f3a55243fe547b1c67957d47552762b81dba8f215d66b34ea"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.5-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 67683969,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.5/ref-gui-v0.3.0-rc.5-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "fe3673e0de3b28100c589ddf89a8081365f3a828e6a07da7dbe96366e8b5175e"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.5-x86_64-apple-darwin.tar.gz",
+      "size": 63966260,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.5/ref-gui-v0.3.0-rc.5-x86_64-apple-darwin.tar.gz",
+      "sha256": "c565db0f736cb9bbeef308ea296c088f7e34339543b774e3a87ce71ae5f15eb2"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.5-x86_64-pc-windows-msvc.zip",
+      "size": 51760063,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.5/ref-gui-v0.3.0-rc.5-x86_64-pc-windows-msvc.zip",
+      "sha256": "5fcd3e62814612cccb38077fcbaf13f642fe7013ac5499d056b46d1b3ea140cf"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.5-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 68372401,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.5/ref-gui-v0.3.0-rc.5-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "469b9cfd43b41b8cac9061f0fd2fc96a7aeb42672dd967453fb4d1c38f2227f3"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.5-aarch64-apple-darwin.tar.gz",
+      "size": 15388570,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.5/ref-tui-v0.3.0-rc.5-aarch64-apple-darwin.tar.gz",
+      "sha256": "eb39f5d8fc8c77f7ecf037b6ad47b4086faecf1b821c9bd2ddd6af6528ebf4b6"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.5-aarch64-pc-windows-msvc.zip",
+      "size": 15144915,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.5/ref-tui-v0.3.0-rc.5-aarch64-pc-windows-msvc.zip",
+      "sha256": "63e6c6dbb52ceeb7c8e3370693057ac9174ac1e79a5754d07d00354ae4c481ae"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.5-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 16129924,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.5/ref-tui-v0.3.0-rc.5-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "3fcb7bd7c99ddb60d49f0f6f95191a3649b65d04ea7b1042c9ea5dd10be239a4"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.5-x86_64-apple-darwin.tar.gz",
+      "size": 16526133,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.5/ref-tui-v0.3.0-rc.5-x86_64-apple-darwin.tar.gz",
+      "sha256": "a23285aefd05092560f0f45e17aa7d2cc247a6f52c4a049a79f67d4121b5c651"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.5-x86_64-pc-windows-msvc.zip",
+      "size": 16039279,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.5/ref-tui-v0.3.0-rc.5-x86_64-pc-windows-msvc.zip",
+      "sha256": "a08043d7e498c312d5d245f90e0ae6160850d3659ddfbb4d528d5b82dbc6a726"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.5-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 17125856,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.5/ref-tui-v0.3.0-rc.5-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "f53c0eef6ed51132a2ae12b1e9c82644f973b69e4aedee4e6448de40254b6545"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.5-aarch64-apple-darwin.tar.gz",
+      "size": 19851123,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.5/ref-web-v0.3.0-rc.5-aarch64-apple-darwin.tar.gz",
+      "sha256": "6d0c0c00380eb1d3f6041e3cd636b29dbe1373ee661de90a37088e65c0ebcdee"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.5-aarch64-pc-windows-msvc.zip",
+      "size": 19509486,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.5/ref-web-v0.3.0-rc.5-aarch64-pc-windows-msvc.zip",
+      "sha256": "cba725f2654bdeb0598069cff5bec2cc1ea52c5bf454b2f7a5b40ff0259ee8cc"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.5-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 20150460,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.5/ref-web-v0.3.0-rc.5-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "d332dd01fbd036942eb7483d5a387fc6295d6e5090e036cedf204fe3613abfc1"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.5-x86_64-apple-darwin.tar.gz",
+      "size": 20752585,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.5/ref-web-v0.3.0-rc.5-x86_64-apple-darwin.tar.gz",
+      "sha256": "574fc04f400ae184366e590f837c8337d8f5e5146121c020048f99dd24ebe8a6"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.5-x86_64-pc-windows-msvc.zip",
+      "size": 20265529,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.5/ref-web-v0.3.0-rc.5-x86_64-pc-windows-msvc.zip",
+      "sha256": "0206fc23eb60e06db326bfd0d524abc9cad8d397a5a49a93f7dac70f74419e8d"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.5-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 21159613,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.5/ref-web-v0.3.0-rc.5-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "1b59bc1dee4bbaf4a1c97d70e3034e44245541374cdbcba8a0bb004d70726ff6"
+    }
+  ]
+}
