@@ -1,0 +1,154 @@
+{
+  "tag": "v0.3.0-rc.4",
+  "name": "v0.3.0-rc.4",
+  "published_at": "2026-12-22T04:20:10Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.3.0-rc.4",
+  "body": "# ref 0.3.0-rc.4\n\nChanges since `v0.3.0-rc.3`:\n\n- **Added manifest-driven config profiles (`profiles.json`) and remote config subscriptions across the server, WebUI, and GUI (protocol v7).**\n  - **Separated profile manifest (`~/.config/ref/profiles.json`):** Replaced the `.bak` file-swapping workflow with an editable JSONC manifest that points `active` to any relative, `~/…`, or absolute config path (falling back to `ref.json` when unset for full backward compatibility, while continuing to discover legacy `ref.json.<n>.bak` files). Switching profiles only updates `active`; deleting an external profile removes only its manifest reference and never deletes the source file on disk.\n  - **Remote HTTP/HTTPS config subscriptions:** Bind profiles to `http://` or `https://` URLs with per-subscription `auto_update`, `interval_minutes` (minimum 5 min, default 60 min), and `update_on_startup` settings stored in `profiles.json`, while runtime sync metadata (`last_checked_at`, `last_updated_at`, `etag`, `last_modified`, `content_sha256`, `last_error`) is kept separately in `subscriptions-state.json`. Requests send `User-Agent: ref/<version>`, honor global `proxy` settings, enforce a 2 MiB size limit and JSONC object validation, self-heal if the local cache is missing or modified, redact query strings from errors, and keep the last valid local cache on fetch failure.\n  - **Manual refresh & silent background auto-update:** Global configuration reloads (`/reload`, sidebar, Settings, and active `ConfigDialog` Reload) automatically `GET` the active subscription before reloading runtime config (reporting fetch errors as warnings without overwriting the cached file). Background auto-update silently refreshes all `auto_update: true` subscriptions on disk according to their intervals without triggering `reload_all` or interrupting active sessions.\n  - **WebUI & GUI `ConfigDialog` management (`ref-web`, `ref-gui`):** Added 1:1 profile badges (`Active`, `URL`, `External`), `+ New` Local / `From URL` creation with interval presets (`15m`, `1h`, `6h`, `24h`) and custom minutes, subscription status bar with `Edit` / `Unlink` / `Subscribe`, independent refresh for inactive subscribed profiles, and a prominent warning when editing a subscribed profile—saving local edits automatically detaches the subscription while preserving subdirectory/external profile registration.\n\n---\n\n# ref 0.3.0-rc.4（简体中文）\n\n相比 `v0.3.0-rc.3` 的本次改动：\n\n- **新增基于 `profiles.json` 的配置文件清单管理与远程配置订阅（协议 v7）。**\n  - **配置清单与正文分离（`~/.config/ref/profiles.json`）：** 彻底取代旧版 `ref.json` 与 `.bak` 换名流程，通过支持 JSONC 的清单文件指定 `active` 激活路径（支持相对路径、`~/…` 与绝对路径；未指定时默认使用 `ref.json`，并继续兼容发现历史 `ref.json.<n>.bak`）。切换配置仅更新 `active`；删除外部路径配置仅从清单移除引用，绝不删除外部磁盘源文件。\n  - **远程 HTTP/HTTPS 配置订阅：** 支持为配置绑定 `http://` 或 `https://` 远程地址，并在 `profiles.json` 中独立配置 `auto_update`、`interval_minutes`（最小 5 分钟、默认 60 分钟）与 `update_on_startup`；运行状态（同步时间、`etag`、`last_modified`、`content_sha256`、`last_error`）独立存放在 `subscriptions-state.json`。请求自动携带 `User-Agent: ref/<version>` 并遵循全局 `proxy` 设置，内置 2 MiB 体积上限与 JSONC 对象校验、本地缓存缺失/篡改自愈、错误 URL 查询参数脱敏，拉取失败时保留本地缓存不覆盖。\n  - **手动刷新与后台静默自动更新：** 触发全局刷新配置（`/reload`、侧边栏、设置及激活配置的 Reload）时，若当前激活配置绑定了远程 URL 则先发 `GET` 更新后再重载（失败保留缓存并以 warning 提示）。后台定时任务对所有开启 `auto_update: true` 的订阅按间隔静默更新本地文件，不触发 `reload_all`，不打断正在运行的会话。\n  - **WebUI 与 GUI `ConfigDialog` 1:1 管理体验（`ref-web`、`ref-gui`）：** 新增 `当前` / `URL` / `外部` 标识、`+ 新建` 本地与 `从 URL 创建`（含 `15m`/`1h`/`6h`/`24h` 预设与自定义分钟）、订阅状态条与 `编辑` / `解除订阅` / `订阅 URL` 入口、非激活订阅独立拉取预览，以及编辑已订阅配置时的醒目提示——保存本地修改后自动解除订阅关联并保留子目录/外部路径登记。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.3.0-rc.4-aarch64-apple-darwin.tar.gz",
+      "size": 74203873,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.4/ref-all-v0.3.0-rc.4-aarch64-apple-darwin.tar.gz",
+      "sha256": "b00596435b6de150ca00fdfbe1fb36c1155cc397fc7de09f67e6aa2803a11736"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.4-aarch64-pc-windows-msvc.zip",
+      "size": 65171290,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.4/ref-all-v0.3.0-rc.4-aarch64-pc-windows-msvc.zip",
+      "sha256": "ce84ce0e31c8035f90615b67ff08a99483d5a6c8ea9efae15c6909c222fff54d"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.4-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 79772488,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.4/ref-all-v0.3.0-rc.4-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "584bb8c98967562c0a8d4e8041f2b1b2a165b488f02c00ceaef3d4a80293dd5b"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.4-x86_64-apple-darwin.tar.gz",
+      "size": 76186001,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.4/ref-all-v0.3.0-rc.4-x86_64-apple-darwin.tar.gz",
+      "sha256": "fff542de8c78e07261f8e0ea79d482a892fe7abd424cc70dd167469163cc9085"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.4-x86_64-pc-windows-msvc.zip",
+      "size": 63288939,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.4/ref-all-v0.3.0-rc.4-x86_64-pc-windows-msvc.zip",
+      "sha256": "c36baf0a7a797c378b5fd9d1a3f163d68370e59d1557cddfce66e74074c640f0"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.4-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 80963893,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.4/ref-all-v0.3.0-rc.4-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "e1afc9b865ab254e4466ba78fcad584e14b8b08ed4cb9d08ef91295359692c7e"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.4-aarch64-apple-darwin.tar.gz",
+      "size": 62577836,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.4/ref-gui-v0.3.0-rc.4-aarch64-apple-darwin.tar.gz",
+      "sha256": "eb99bffe64685a5603cb8a4bd1094a0c8fad856324e0d784cbead134482c1ea2"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.4-aarch64-pc-windows-msvc.zip",
+      "size": 53900266,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.4/ref-gui-v0.3.0-rc.4-aarch64-pc-windows-msvc.zip",
+      "sha256": "62dba350fccd6109734002e809423258fa74711179dcaada54c51c6970031acc"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.4-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 67636031,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.4/ref-gui-v0.3.0-rc.4-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "75a0096168ecbc1f9829882ea0e8c2d8d23ff7a8c2bc61d324764e81bcdb5049"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.4-x86_64-apple-darwin.tar.gz",
+      "size": 63928527,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.4/ref-gui-v0.3.0-rc.4-x86_64-apple-darwin.tar.gz",
+      "sha256": "f7ac1be34dda62236ab6ce2ef125c885cacdcd1eb20e6d765aa9241cff0a6c92"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.4-x86_64-pc-windows-msvc.zip",
+      "size": 51735900,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.4/ref-gui-v0.3.0-rc.4-x86_64-pc-windows-msvc.zip",
+      "sha256": "432be15d68c7c330f8f470571991cb4c8e507a87c5d49bc9bba86dac9c90c89a"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.4-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 68326121,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.4/ref-gui-v0.3.0-rc.4-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "728b8201bd7377f9d9b994041fa25046f420ee635543945b74fe808af26ae4a1"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.4-aarch64-apple-darwin.tar.gz",
+      "size": 15383581,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.4/ref-tui-v0.3.0-rc.4-aarch64-apple-darwin.tar.gz",
+      "sha256": "5a75a485a821744d0bb6f96d7469d93b539333f6e70c486a7cab968d97c78928"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.4-aarch64-pc-windows-msvc.zip",
+      "size": 15098540,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.4/ref-tui-v0.3.0-rc.4-aarch64-pc-windows-msvc.zip",
+      "sha256": "768afb0f8ffd4ec9108f6dce02435ff44b63ddb4b50916c4a9678ebf6cbedfc7"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.4-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 16125230,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.4/ref-tui-v0.3.0-rc.4-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "e851853ac1e7fc3ff41b5833fb8ab8fa56c36c2b030109d54db0ebff665d73c1"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.4-x86_64-apple-darwin.tar.gz",
+      "size": 16517443,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.4/ref-tui-v0.3.0-rc.4-x86_64-apple-darwin.tar.gz",
+      "sha256": "df847b22473357137b824900d2c8ffea1481799ac977cc1bd9193496e417ae3c"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.4-x86_64-pc-windows-msvc.zip",
+      "size": 16036917,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.4/ref-tui-v0.3.0-rc.4-x86_64-pc-windows-msvc.zip",
+      "sha256": "3803a2693f1fab54609446067a08a48f45d79ae7252be046d19347dbf88f7bda"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.4-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 17124193,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.4/ref-tui-v0.3.0-rc.4-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "ecd6e1a3e9b1a61b56bf29448c5f5c3b34a570d890b7e2e5e6ac609acf9294ed"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.4-aarch64-apple-darwin.tar.gz",
+      "size": 19845839,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.4/ref-web-v0.3.0-rc.4-aarch64-apple-darwin.tar.gz",
+      "sha256": "b5bfca7f5831bc81e0d011c13699838921788bc47d93ad366cbe3cf1117f4f3e"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.4-aarch64-pc-windows-msvc.zip",
+      "size": 19463422,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.4/ref-web-v0.3.0-rc.4-aarch64-pc-windows-msvc.zip",
+      "sha256": "b001aaf4d24e948d1ccad9e2aa0a800308599d853baaa79c033129936c953f34"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.4-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 20132710,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.4/ref-web-v0.3.0-rc.4-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "059b07330d43592bca6297ff032356648c25672351fd577b19b82f64319f9182"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.4-x86_64-apple-darwin.tar.gz",
+      "size": 20738676,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.4/ref-web-v0.3.0-rc.4-x86_64-apple-darwin.tar.gz",
+      "sha256": "0ade8956c951b075c572859953fc71f84588d4e54a2e9c64ccc8d2884acf75de"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.4-x86_64-pc-windows-msvc.zip",
+      "size": 20248422,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.4/ref-web-v0.3.0-rc.4-x86_64-pc-windows-msvc.zip",
+      "sha256": "d811b0f944b4064eb5dc13a20fcf18c4e66bc6c40df68ba01be0163e7e42ac57"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.4-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 21143117,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.4/ref-web-v0.3.0-rc.4-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "be46c6f7043811ae7933a6d45de771e48fb27e57c6208b6ca727dd667bb80676"
+    }
+  ]
+}
