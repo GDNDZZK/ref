@@ -169,15 +169,6 @@ pub(crate) fn fmt_time(ms: i64) -> String {
     }
 }
 
-/// `YYYY-MM-DD` in local time.
-pub(crate) fn fmt_date(ms: i64) -> String {
-    use chrono::TimeZone;
-    match chrono::Local.timestamp_millis_opt(ms).single() {
-        Some(t) => t.format("%Y-%m-%d").to_string(),
-        None => String::new(),
-    }
-}
-
 /// Human duration like `3h 12m` / `45s`.
 pub(crate) fn fmt_duration(secs: i64) -> String {
     let s = secs.max(0);

@@ -648,7 +648,7 @@ pub(crate) async fn prepare(
     s: &Arc<Session>,
     cancel: &CancellationToken,
 ) -> Result<Prep, String> {
-    let (cfg, agent, cwd, model_ref, cached_system, date) = {
+    let (cfg, agent, cwd, model_ref, cached_system) = {
         let mut st = s.lock();
         // The agent is read here for the request, so a switch made during the run is told now.
         crate::agent_switch::deliver(hub, &mut st);
@@ -658,7 +658,6 @@ pub(crate) async fn prepare(
             st.info.cwd.clone(),
             st.info.model.clone(),
             st.system.clone(),
-            st.date.clone(),
         )
     };
     let servers = hub.mcp.servers_for(&cfg);
@@ -685,7 +684,6 @@ pub(crate) async fn prepare(
                 agent: &agent2,
                 cwd: std::path::Path::new(&cwd),
                 home: home.as_deref(),
-                date: &date,
                 mcp_instructions,
             })
         })

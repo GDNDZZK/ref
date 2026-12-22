@@ -25,7 +25,6 @@ pub(crate) struct PromptInput<'a> {
     pub(crate) agent: &'a str,
     pub(crate) cwd: &'a Path,
     pub(crate) home: Option<&'a Path>,
-    pub(crate) date: &'a str,
     /// (server name, instructions) of connected MCP servers, sorted by name.
     pub(crate) mcp_instructions: Vec<(String, String)>,
 }
@@ -57,11 +56,10 @@ pub(crate) fn build(inp: &PromptInput) -> Vec<String> {
     // An explicit project root (mock mode) hides the repository the directory may lie in.
     let git = inp.cfg.project_root.is_none() && git_root(inp.cwd).is_some();
     parts.push(format!(
-        "<env>\nWorking directory: {}\nPlatform: {}\nShell: bash\nGit repository: {}\nToday's date: {}\n</env>",
+        "<env>\nWorking directory: {}\nPlatform: {}\nShell: bash\nGit repository: {}\n</env>",
         inp.cwd.display(),
         std::env::consts::OS,
-        if git { "yes" } else { "no" },
-        inp.date
+        if git { "yes" } else { "no" }
     ));
     let instr = instructions(inp.cfg, inp.cwd, inp.home);
     if !instr.is_empty() {
@@ -409,13 +407,12 @@ mod tests {
             agent: "build",
             cwd: &cwd,
             home: None,
-            date: "2026-01-02",
             mcp_instructions: vec![],
         });
         let all = parts.join("\n---\n");
         assert!(all.contains("- build: Builder"));
         assert!(all.contains("Git repository: yes"));
-        assert!(all.contains("Today's date: 2026-01-02"));
+        assert!(!all.contains("Today's date:"));
         let ri = all.find("root rules").unwrap();
         let si = all.find("sub rules").unwrap();
         assert!(ri < si);

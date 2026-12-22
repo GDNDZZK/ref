@@ -59,8 +59,6 @@ pub struct SessionState {
     pub cfg: Arc<Config>,
     /// Cached system prompt parts (kept byte-identical between requests).
     pub system: Option<Vec<String>>,
-    /// Date (YYYY-MM-DD) fixed when the session was created / loaded.
-    pub date: String,
     /// must_report: whether the session has reported since the last relevant user input.
     pub reported: bool,
     /// Consecutive must_report reminders.
@@ -104,7 +102,6 @@ impl Session {
             id: info.id.clone(),
             hashes: Arc::new(HashStore::new()),
             state: Mutex::new(SessionState {
-                date: crate::util::fmt_date(ref_proto::now_ms()),
                 title_started: !info.title.is_empty(),
                 title_manual: false,
                 info,
