@@ -57,8 +57,7 @@ SessionController::SessionController(client::Backend& backend, QObject* parent)
 			reattach();
 		}
 	});
-	connect(&m_feed, &ConversationFeed::pendingChanged, this, &SessionController::turnInProgressChanged);
-	connect(&m_feed, &ConversationFeed::pendingChanged, this, &SessionController::activelyWorkingChanged);
+	connect(&m_feed, &ConversationFeed::pendingChanged, this, &SessionController::syncTurnState);
 	connect(&backend, &client::Backend::stateChanged, this, [this] {
 		if(!isConnected())
 		{
@@ -930,6 +929,22 @@ void SessionController::syncMoreBefore()
 	}
 }
 
+void SessionController::syncTurnState()
+{
+	const bool inProgress = isTurnInProgress();
+	if(inProgress != m_lastTurnInProgress)
+	{
+		m_lastTurnInProgress = inProgress;
+		emit turnInProgressChanged();
+	}
+	const bool working = isActivelyWorking();
+	if(working != m_lastActivelyWorking)
+	{
+		m_lastActivelyWorking = working;
+		emit activelyWorkingChanged();
+	}
+}
+
 void SessionController::setLoadingOlder(bool loading)
 {
 	if(loading != m_loadingOlder)
@@ -951,8 +966,6 @@ void SessionController::setLoadingNewer(bool loading)
 void SessionController::setInfo(const proto::SessionInfo& info)
 {
 	const bool wasBusy = isBusy();
-	const bool wasInProgress = isTurnInProgress();
-	const bool wasWorking = isActivelyWorking();
 	m_info = info;
 	if(m_info.status.state == proto::SessionStatus::State::Idle)
 	{
@@ -963,14 +976,7 @@ void SessionController::setInfo(const proto::SessionInfo& info)
 	{
 		emit busyChanged();
 	}
-	if(isTurnInProgress() != wasInProgress)
-	{
-		emit turnInProgressChanged();
-	}
-	if(isActivelyWorking() != wasWorking)
-	{
-		emit activelyWorkingChanged();
-	}
+	syncTurnState();
 }
 
 void SessionController::applyCompactionStream(const proto::CompactionStreamEvent& event)

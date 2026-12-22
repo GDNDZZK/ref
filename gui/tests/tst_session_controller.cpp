@@ -181,6 +181,7 @@ private slots:
 	void preservesLastCompactionSeqAcrossJumpAndOffWindowCompaction();
 	void locateAndJumpResolvesInWindowAndOlderMeta();
 	void readOnlyForcesBackgroundAttachAndRejectsWrites();
+	void streamingPendingChangesDoNotEmitSpuriousTurnSignals();
 };
 
 void TestSessionController::createShowsTheSnapshot()
@@ -1236,6 +1237,31 @@ void TestSessionController::readOnlyForcesBackgroundAttachAndRejectsWrites()
 	QCOMPARE(roFake.requests().last().value(u"op"_s).toString(), u"attach"_s);
 	QCOMPARE(roFake.requests().last().value(u"foreground"_s).toBool(), false);
 	roBackend.shutdown();
+}
+
+void TestSessionController::streamingPendingChangesDoNotEmitSpuriousTurnSignals()
+{
+	Fixture f;
+	QVERIFY(await(f.controller.attach(u"ses_1"_s)));
+	f.fake.send(infoFrame(u"ses_1"_s, u"busy"_s));
+	QTRY_VERIFY(f.controller.isBusy());
+	QVERIFY(f.controller.isTurnInProgress());
+	QVERIFY(f.controller.isActivelyWorking());
+
+	QSignalSpy turnSpy(&f.controller, &SessionController::turnInProgressChanged);
+	QSignalSpy workingSpy(&f.controller, &SessionController::activelyWorkingChanged);
+
+	f.fake.send(messageFrame(u"ses_1"_s, messageJson(u"a2"_s, u"assistant"_s, QString(), false)));
+	f.fake.send(deltaFrame(u"ses_1"_s, u"a2"_s, 0, u"Hello "_s));
+	QTRY_VERIFY(f.controller.model().partText(u"a2"_s, 0) == u"Hello "_s);
+	f.fake.send(deltaFrame(u"ses_1"_s, u"a2"_s, 0, u"world"_s));
+	QTRY_VERIFY(f.controller.model().partText(u"a2"_s, 0) == u"Hello world"_s);
+	QTest::qWait(SettleMs);
+
+	QCOMPARE(turnSpy.count(), 0);
+	QCOMPARE(workingSpy.count(), 0);
+	QVERIFY(f.controller.isTurnInProgress());
+	QVERIFY(f.controller.isActivelyWorking());
 }
 
 QTEST_GUILESS_MAIN(TestSessionController)

@@ -820,13 +820,19 @@ Item {
 				}
 				const plainEsc = event.key === Qt.Key_Escape
 					&& (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier | Qt.ShiftModifier)) === 0
-				if (plainEsc && root.activeSession.lastToolDelayed) {
-					if (!event.isAutoRepeat) {
-						root.activeSession.cancelDelayedTool()
-						Workspace.showToast(ToastLevel.info, qsTr("Cancelled the delayed tool call"))
+				if (plainEsc) {
+					if (root.activeSession.lastToolDelayed) {
+						if (!event.isAutoRepeat) {
+							root.activeSession.cancelDelayedTool()
+							Workspace.showToast(ToastLevel.info, qsTr("Cancelled the delayed tool call"))
+						}
+						event.accepted = true
+						return
 					}
-					event.accepted = true
-					return
+					if (!event.isAutoRepeat && root.activeSession.composer.escape()) {
+						event.accepted = true
+						return
+					}
 				}
 				if ((event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) !== 0)
 					return

@@ -1132,6 +1132,7 @@ private slots:
 	void instructionsBlockRendersDedicatedPillAndExpandsAsMarkdownWithoutWarnings();
 	void sessionToolGoalSectionRendersInCreateAndResumeWithoutWarnings();
 	void configDialogSubscriptionBarDetachWarningAndZeroWarnings();
+	void doubleEscapeInterruptsEvenWhenConversationCardHasFocus();
 	void cleanupTestCase();
 };
 
@@ -11114,6 +11115,68 @@ void TestMainWindow::configDialogSubscriptionBarDetachWarningAndZeroWarnings()
 	QTRY_VERIFY(!detachBanner->isVisible());
 	QTRY_VERIFY(subscribeBtn->isVisible());
 	QVERIFY2(warningSpy.isEmpty(), "ConfigDialog subscription UI emitted QML warnings");
+}
+
+void TestMainWindow::doubleEscapeInterruptsEvenWhenConversationCardHasFocus()
+{
+	MainFixture f;
+	const QJsonObject busyInfo = sessionInfoJson(u"ses_a"_s, {.title = u"Session ses_a"_s, .createdAt = 1, .state = u"busy"_s, .attached = 1});
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_a"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"info"_s}, {u"info"_s, busyInfo}}}});
+	ChatSession* session = f.workspace->current();
+	QVERIFY(session != nullptr);
+	QTRY_VERIFY(session->isBusy());
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	window->resize(1000, 700);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+
+	QQuickItem* prose = nullptr;
+	QTRY_VERIFY([&] {
+		prose = findItem(window->contentItem(), [](QQuickItem* item) {
+			return item->isVisible()
+			       && QByteArray(item->metaObject()->className()).startsWith("ProseText_QMLTYPE")
+			       && item->property("markdownSource").toString().contains(u"Reply "_s);
+		});
+		return prose != nullptr;
+	}());
+	prose->forceActiveFocus();
+	QTRY_VERIFY(prose->hasActiveFocus());
+
+	const auto abortCount = [&] {
+		int count = 0;
+		for(const QJsonObject& req : f.fake.requests())
+		{
+			if(req.value(u"op"_s).toString() == u"abort"_s && req.value(u"session_id"_s).toString() == u"ses_a"_s)
+			{
+				++count;
+			}
+		}
+		return count;
+	};
+
+	QVERIFY(!session->composer()->isInterruptArmed());
+	QTest::keyClick(window, Qt::Key_Escape);
+	QTRY_VERIFY(session->composer()->isInterruptArmed());
+	QCOMPARE(abortCount(), 0);
+
+	QTest::keyClick(window, Qt::Key_Escape);
+	QTRY_COMPARE(abortCount(), 1);
+	QVERIFY(!session->composer()->isInterruptArmed());
+	QVERIFY2(warningSpy.isEmpty(), "Double-Escape interrupt from ProseText focus emitted QML warnings");
 }
 QTEST_MAIN(TestMainWindow)
 #include "tst_main_window.moc"

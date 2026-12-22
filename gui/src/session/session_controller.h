@@ -195,6 +195,7 @@ private:
 	void setQuestions(QList<proto::QuestionRequest> questions);
 	void setMoreBefore(bool moreBefore);
 	void syncMoreBefore();
+	void syncTurnState();
 	void setLoadingOlder(bool loading);
 	void setLoadingNewer(bool loading);
 	void applyCompactionStream(const proto::CompactionStreamEvent& event);
@@ -211,6 +212,8 @@ private:
 	QList<proto::QuestionRequest> m_questions;
 	bool m_moreBefore = false;
 	bool m_lastMoreBefore = false;
+	bool m_lastTurnInProgress = false;
+	bool m_lastActivelyWorking = false;
 	bool m_loadingOlder = false;
 	bool m_loadingNewer = false;
 	bool m_compactingActive = false;

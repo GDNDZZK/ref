@@ -476,6 +476,10 @@ Item {
 				function handleEscape(event) {
 					if (event.key !== Qt.Key_Escape)
 						return false
+					if (event.isAutoRepeat) {
+						event.accepted = true
+						return true
+					}
 					const nothingToClose = !popup.open && !composer.model.shellMode
 					if (nothingToClose && composer.session.lastToolDelayed) {
 						event.accepted = true

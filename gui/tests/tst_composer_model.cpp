@@ -283,6 +283,7 @@ private slots:
 	void escapeClosesTheListFirst();
 	void doubleEscapeInterrupts();
 	void secondEscapeComesTooLate();
+	void streamingDeltasDoNotDisarmInterrupt();
 	void withdrawingFillsTheDraft();
 	void withdrawingASentPromptTellsSo();
 	void customCommandSendsTheExpandedText();
@@ -578,6 +579,53 @@ void TestComposerModel::secondEscapeComesTooLate()
 	QTRY_VERIFY(!f.composer.isInterruptArmed());
 	QVERIFY(f.composer.escape()); // arms again
 	QCOMPARE(interrupts.count(), 0);
+}
+
+void TestComposerModel::streamingDeltasDoNotDisarmInterrupt()
+{
+	Fixture f;
+	f.composer.setInterruptWindow(5000);
+	QSignalSpy interrupts(&f.composer, &ComposerModel::interruptRequested);
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_1"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"info"_s}, {u"info"_s, [] {
+		                                                           QJsonObject info = infoJson();
+		                                                           info[u"status"_s] = QJsonObject{{u"state"_s, u"busy"_s}};
+		                                                           return info;
+	                                                           }()}}}});
+	QTRY_VERIFY(f.controller.isTurnInProgress());
+
+	QVERIFY(f.composer.escape());
+	QVERIFY(f.composer.isInterruptArmed());
+	QCOMPARE(interrupts.count(), 0);
+
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_1"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"message"_s},
+	                                      {u"message"_s, QJsonObject{{u"id"_s, u"a2"_s},
+	                                                               {u"role"_s, u"assistant"_s},
+	                                                               {u"time"_s, 1},
+	                                                               {u"parts"_s, QJsonArray()}}}}}});
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_1"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"delta"_s},
+	                                      {u"message_id"_s, u"a2"_s},
+	                                      {u"index"_s, 0},
+	                                      {u"delta"_s, QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Hello "_s}}}}}});
+	QTRY_VERIFY(f.controller.model().partText(u"a2"_s, 0) == u"Hello "_s);
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_1"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"delta"_s},
+	                                      {u"message_id"_s, u"a2"_s},
+	                                      {u"index"_s, 0},
+	                                      {u"delta"_s, QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"world"_s}}}}}});
+	QTRY_VERIFY(f.controller.model().partText(u"a2"_s, 0) == u"Hello world"_s);
+
+	QVERIFY(f.composer.isInterruptArmed());
+	QCOMPARE(interrupts.count(), 0);
+	QVERIFY(f.composer.escape());
+	QCOMPARE(interrupts.count(), 1);
+	QVERIFY(!f.composer.isInterruptArmed());
 }
 
 void TestComposerModel::withdrawingFillsTheDraft()

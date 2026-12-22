@@ -479,7 +479,12 @@ ComposerModel::ComposerModel(const workspace::BackendConfig& config,
 			updateCompletion();
 		}
 	});
-	connect(&m_controller, &session::SessionController::turnInProgressChanged, this, &ComposerModel::disarmInterrupt);
+	connect(&m_controller, &session::SessionController::turnInProgressChanged, this, [this] {
+		if(!m_controller.isTurnInProgress())
+		{
+			disarmInterrupt();
+		}
+	});
 	connect(&m_controller, &session::SessionController::connectionChanged, this, &ComposerModel::readyChanged);
 	connect(&m_config, &workspace::BackendConfig::changed, this, [this] {
 		emit labelsChanged();

@@ -198,11 +198,15 @@ Item {
 		}
 		const plainEsc = event.key === Qt.Key_Escape
 			&& (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier | Qt.ShiftModifier)) === 0
-		if (plainEsc && pane.session.lastToolDelayed) {
+		if (!plainEsc)
+			return
+		if (pane.session.lastToolDelayed) {
 			if (!event.isAutoRepeat) {
 				pane.session.cancelDelayedTool()
 				Workspace.showToast(ToastLevel.info, qsTr("Cancelled the delayed tool call"))
 			}
+			event.accepted = true
+		} else if (!event.isAutoRepeat && pane.session.composer.escape()) {
 			event.accepted = true
 		}
 	}
