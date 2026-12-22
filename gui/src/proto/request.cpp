@@ -72,6 +72,24 @@ QJsonObject toJson(const GoalUpdate& goal)
 	return json;
 }
 
+QJsonObject toJson(const ConfigSubscriptionInput& subscription)
+{
+	QJsonObject json{
+		{u"url"_s, subscription.url},
+		{u"auto_update"_s, subscription.autoUpdate},
+		{u"interval_minutes"_s, subscription.intervalMinutes},
+	};
+	if(subscription.name && !subscription.name->isEmpty())
+	{
+		json.insert(u"name"_s, *subscription.name);
+	}
+	if(subscription.updateOnStartup)
+	{
+		json.insert(u"update_on_startup"_s, *subscription.updateOnStartup);
+	}
+	return json;
+}
+
 } // namespace
 
 QJsonObject hello(const QString& client,
@@ -456,7 +474,9 @@ QJsonObject saveConfigFile(const QString& file, const QString& content, const st
 QJsonObject createConfigFile(const std::optional<QString>& label,
                              bool cloneCurrent,
                              const std::optional<QString>& content,
-                             const std::optional<QString>& cwd)
+                             const std::optional<QString>& cwd,
+                             const std::optional<QString>& file,
+                             const std::optional<ConfigSubscriptionInput>& subscription)
 {
 	QJsonObject json = op(u"create_config_file"_s);
 	if(label)
@@ -471,6 +491,14 @@ QJsonObject createConfigFile(const std::optional<QString>& label,
 	if(cwd)
 	{
 		json.insert(u"cwd"_s, *cwd);
+	}
+	if(file && !file->isEmpty())
+	{
+		json.insert(u"file"_s, *file);
+	}
+	if(subscription)
+	{
+		json.insert(u"subscription"_s, toJson(*subscription));
 	}
 	return json;
 }
@@ -489,6 +517,34 @@ QJsonObject selectConfigFile(const QString& file, const std::optional<QString>& 
 QJsonObject deleteConfigFile(const QString& file, const std::optional<QString>& cwd)
 {
 	QJsonObject json = op(u"delete_config_file"_s);
+	json.insert(u"file"_s, file);
+	if(cwd)
+	{
+		json.insert(u"cwd"_s, *cwd);
+	}
+	return json;
+}
+
+QJsonObject setConfigSubscription(const QString& file,
+                                  const std::optional<ConfigSubscriptionInput>& subscription,
+                                  const std::optional<QString>& cwd)
+{
+	QJsonObject json = op(u"set_config_subscription"_s);
+	json.insert(u"file"_s, file);
+	if(subscription)
+	{
+		json.insert(u"subscription"_s, toJson(*subscription));
+	}
+	if(cwd)
+	{
+		json.insert(u"cwd"_s, *cwd);
+	}
+	return json;
+}
+
+QJsonObject refreshConfigSubscription(const QString& file, const std::optional<QString>& cwd)
+{
+	QJsonObject json = op(u"refresh_config_subscription"_s);
 	json.insert(u"file"_s, file);
 	if(cwd)
 	{

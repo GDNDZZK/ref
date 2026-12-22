@@ -1229,6 +1229,8 @@ impl Mock {
             | Request::SaveConfigFile { .. }
             | Request::CreateConfigFile { .. }
             | Request::SelectConfigFile { .. }
+            | Request::SetConfigSubscription { .. }
+            | Request::RefreshConfigSubscription { .. }
             | Request::DeleteConfigFile { .. } => {
                 self.err(request_id, "not supported by the mock backend")
             }

@@ -35,15 +35,20 @@ public:
 
 	QString m_activeRaw;
 	QString m_backupRaw;
+	QString m_backupFile{u"ref.json.1.bak"_s};
 	bool m_hasBackup = true;
 	bool m_activeExists = true;
+	bool m_backupExternal = false;
+	std::optional<QJsonObject> m_activeSubscription;
+	std::optional<QJsonObject> m_backupSubscription;
+	int m_refreshCalls = 0;
+	QString m_lastRefreshedFile;
 	QStringList m_warnings;
 	QStringList m_anthropicVariants;
 	QList<QJsonObject> m_requests;
 	bool m_holdReload = false;
 	std::optional<QJsonObject> m_heldReload;
 	bool m_holdConfigAndMcp = false;
-
 	void releaseReload()
 	{
 		m_holdReload = false;
@@ -77,8 +82,7 @@ private:
 			}
 			return {};
 		};
-		QJsonArray files;
-		files.append(QJsonObject{
+		QJsonObject activeEntry{
 			{u"file"_s, u"ref.json"_s},
 			{u"active"_s, true},
 			{u"exists"_s, m_activeExists},
@@ -86,20 +90,32 @@ private:
 			{u"summary"_s, u"1 provider · anthropic/claude-sonnet-4"_s},
 			{u"modified_at"_s, 1760000060000LL},
 			{u"size"_s, m_activeRaw.size()},
-		});
+			{u"is_external"_s, false},
+		};
+		if(m_activeSubscription)
+		{
+			activeEntry.insert(u"subscription"_s, *m_activeSubscription);
+		}
+		QJsonArray files;
+		files.append(activeEntry);
 		if(m_hasBackup)
 		{
-			files.append(QJsonObject{
-				{u"file"_s, u"ref.json.1.bak"_s},
+			QJsonObject backupEntry{
+				{u"file"_s, m_backupFile},
 				{u"active"_s, false},
 				{u"exists"_s, true},
 				{u"label"_s, labelOf(m_backupRaw)},
 				{u"summary"_s, u"openai/gpt-5"_s},
 				{u"modified_at"_s, 1760000000000LL},
 				{u"size"_s, m_backupRaw.size()},
-			});
+				{u"is_external"_s, m_backupExternal},
+			};
+			if(m_backupSubscription)
+			{
+				backupEntry.insert(u"subscription"_s, *m_backupSubscription);
+			}
+			files.append(backupEntry);
 		}
-
 		QJsonObject res{
 			{u"config_dir"_s, u"/tmp/ref-cfg"_s},
 			{u"files"_s, files},
@@ -151,7 +167,7 @@ private:
 		else if(op == u"get_config_files"_s)
 		{
 			const QString file = request.value(u"file"_s).toString(u"ref.json"_s);
-			if(file != u"ref.json"_s && !(file == u"ref.json.1.bak"_s && m_hasBackup))
+			if(file != u"ref.json"_s && !(file == m_backupFile && m_hasBackup))
 			{
 				m_fake.fail(request, u"Configuration file not found"_s, u"not_found"_s);
 				return;
@@ -166,10 +182,12 @@ private:
 			{
 				m_activeRaw = content;
 				m_activeExists = true;
+				m_activeSubscription.reset();
 			}
 			else
 			{
 				m_backupRaw = content;
+				m_backupSubscription.reset();
 			}
 			m_fake.respond(request, buildFilesResponse(file));
 		}
@@ -177,6 +195,8 @@ private:
 		{
 			const bool cloneCurrent = request.value(u"clone_current"_s).toBool();
 			const QString label = request.value(u"label"_s).toString();
+			const QString requestedFile = request.value(u"file"_s).toString();
+			const QJsonValue subVal = request.value(u"subscription"_s);
 			QJsonObject obj;
 			if(cloneCurrent)
 			{
@@ -193,17 +213,73 @@ private:
 			QString selected;
 			if(m_activeExists)
 			{
+				m_backupFile = requestedFile.isEmpty() ? u"ref.json.1.bak"_s : requestedFile;
 				m_backupRaw = createdRaw;
 				m_hasBackup = true;
-				selected = u"ref.json.1.bak"_s;
+				m_backupExternal = false;
+				if(subVal.isObject())
+				{
+					QJsonObject sub = subVal.toObject();
+					sub.insert(u"last_checked_at"_s, 1760000100000LL);
+					sub.insert(u"last_updated_at"_s, 1760000100000LL);
+					m_backupSubscription = sub;
+				}
+				else
+				{
+					m_backupSubscription.reset();
+				}
+				selected = m_backupFile;
 			}
 			else
 			{
 				m_activeRaw = createdRaw;
 				m_activeExists = true;
+				if(subVal.isObject())
+				{
+					QJsonObject sub = subVal.toObject();
+					sub.insert(u"last_checked_at"_s, 1760000100000LL);
+					sub.insert(u"last_updated_at"_s, 1760000100000LL);
+					m_activeSubscription = sub;
+				}
+				else
+				{
+					m_activeSubscription.reset();
+				}
 				selected = u"ref.json"_s;
 			}
 			m_fake.respond(request, buildFilesResponse(selected));
+		}
+		else if(op == u"set_config_subscription"_s)
+		{
+			const QString file = request.value(u"file"_s).toString();
+			const QJsonValue subVal = request.value(u"subscription"_s);
+			std::optional<QJsonObject> nextSub;
+			if(subVal.isObject())
+			{
+				nextSub = subVal.toObject();
+			}
+			if(file == u"ref.json"_s)
+			{
+				m_activeSubscription = nextSub;
+			}
+			else
+			{
+				m_backupSubscription = nextSub;
+			}
+			m_fake.respond(request, buildFilesResponse(file));
+		}
+		else if(op == u"refresh_config_subscription"_s)
+		{
+			const QString file = request.value(u"file"_s).toString();
+			++m_refreshCalls;
+			m_lastRefreshedFile = file;
+			auto& targetSub = (file == u"ref.json"_s) ? m_activeSubscription : m_backupSubscription;
+			if(targetSub)
+			{
+				targetSub->insert(u"last_checked_at"_s, 1760000200000LL);
+				targetSub->insert(u"last_updated_at"_s, 1760000200000LL);
+			}
+			m_fake.respond(request, buildFilesResponse(file));
 		}
 		else if(op == u"select_config_file"_s)
 		{
@@ -226,9 +302,11 @@ private:
 					m_activeExists = false;
 				}
 			}
-			else if(file == u"ref.json.1.bak"_s)
+			else if(file == m_backupFile)
 			{
 				m_hasBackup = false;
+				m_backupExternal = false;
+				m_backupSubscription.reset();
 			}
 			m_fake.respond(request, buildFilesResponse(u"ref.json"_s));
 		}
@@ -584,7 +662,7 @@ private slots:
 		QVERIFY(f.editor.isSelectedFileActive());
 		QCOMPARE(f.editor.valueAt({u"model"_s}).toString(), u"anthropic/claude-sonnet-4"_s);
 		QCOMPARE(toastSpy.count(), 1);
-		QCOMPARE(toastSpy.last().at(1).toString(), u"Configuration reloaded"_s);
+		QCOMPARE(toastSpy.last().at(1).toString(), u"Reloaded ref.json"_s);
 	}
 
 	void variantOptionsMergesEditedAndBackendVariantsAndFallsBackToTopLevelModel()
@@ -678,6 +756,86 @@ private slots:
 		backendConfig.reset();
 		connection.backend().client().close();
 		QCoreApplication::processEvents();
+	}
+
+	void subscriptionLifecycleAutoDetachRefreshAndExternalFlag()
+	{
+		EditorFixture f;
+		QTRY_VERIFY(f.connection.isConnected());
+		f.editor.open(u"/work"_s);
+		QTRY_VERIFY(!f.editor.isLoading());
+		QVERIFY(!f.editor.isSelectedFileSubscribed());
+		QVERIFY(!f.editor.isSelectedFileExternal());
+
+		QSignalSpy toastSpy(&f.editor, &workspace::ConfigEditorController::toastRequested);
+		QSignalSpy savedSpy(&f.editor, &workspace::ConfigEditorController::saved);
+
+		// Validation rejects invalid URL and too-small interval without sending a request.
+		const qsizetype reqCountBefore = f.stub.m_requests.size();
+		f.editor.createSubscriptionProfile(u"ftp://bad.example/ref.json"_s, u"Bad"_s, u"bad.json"_s, true, 60, true);
+		QVERIFY(!f.editor.errorText().isEmpty());
+		f.editor.createSubscriptionProfile(u"https://example.com/team.json"_s, u"Bad"_s, u"bad.json"_s, true, 2, true);
+		QVERIFY(!f.editor.errorText().isEmpty());
+		QCOMPARE(f.stub.m_requests.size(), reqCountBefore);
+
+		// Create a subscribed profile.
+		toastSpy.clear();
+		f.editor.createSubscriptionProfile(u"https://example.com/team.json"_s, u"Team"_s, u"team.json"_s, true, 30, true);
+		QTRY_COMPARE(f.editor.selectedFile(), u"team.json"_s);
+		QVERIFY(!f.editor.isSelectedFileActive());
+		QVERIFY(f.editor.isSelectedFileSubscribed());
+		QCOMPARE(f.editor.selectedSubscription().value(u"url"_s).toString(), u"https://example.com/team.json"_s);
+		QCOMPARE(f.editor.selectedSubscription().value(u"intervalMinutes"_s).toInt(), 30);
+		QTRY_COMPARE(toastSpy.count(), 1);
+		QCOMPARE(toastSpy.last().at(1).toString(), u"Created subscription profile team.json"_s);
+
+		// Reloading an inactive subscribed profile calls refresh_config_subscription (not reload_config).
+		toastSpy.clear();
+		f.editor.reloadFromDisk();
+		QTRY_COMPARE(f.stub.m_refreshCalls, 1);
+		QCOMPARE(f.stub.m_lastRefreshedFile, u"team.json"_s);
+		QTRY_COMPARE(toastSpy.count(), 1);
+		QCOMPARE(toastSpy.last().at(1).toString(), u"Refreshed subscription team.json"_s);
+		for(const QJsonObject& req : std::as_const(f.stub.m_requests))
+		{
+			QVERIFY(req.value(u"op"_s).toString() != u"reload_config"_s);
+		}
+
+		// Saving local edits automatically detaches the subscription.
+		toastSpy.clear();
+		f.editor.setStringAt({u"default_agent"_s}, u"plan"_s);
+		f.editor.save();
+		QTRY_COMPARE(savedSpy.count(), 1);
+		QVERIFY(!f.editor.isSelectedFileSubscribed());
+		QTRY_COMPARE(toastSpy.count(), 1);
+		QCOMPARE(toastSpy.last().at(1).toString(), u"Saved team.json and detached remote subscription"_s);
+
+		// Re-subscribe and unlink while keeping local file.
+		toastSpy.clear();
+		f.editor.saveSubscription(u"team.json"_s, u"https://example.com/team-v2.json"_s, u"Team v2"_s, false, 60, false);
+		QTRY_VERIFY(f.editor.isSelectedFileSubscribed());
+		QCOMPARE(f.editor.selectedSubscription().value(u"url"_s).toString(), u"https://example.com/team-v2.json"_s);
+		QCOMPARE(f.editor.selectedSubscription().value(u"autoUpdate"_s).toBool(), false);
+		QTRY_COMPARE(toastSpy.count(), 1);
+		QCOMPARE(toastSpy.last().at(1).toString(), u"Subscription updated"_s);
+
+		toastSpy.clear();
+		f.editor.unlinkSubscription(u"team.json"_s);
+		QTRY_VERIFY(!f.editor.isSelectedFileSubscribed());
+		QTRY_COMPARE(toastSpy.count(), 1);
+		QCOMPARE(toastSpy.last().at(1).toString(), u"Detached from remote subscription — local file kept"_s);
+
+		// External profile deletion emits removal message.
+		f.stub.m_backupFile = u"/opt/external/ref.json"_s;
+		f.stub.m_backupExternal = true;
+		f.stub.m_hasBackup = true;
+		f.editor.loadFile(u"/opt/external/ref.json"_s);
+		QTRY_VERIFY(f.editor.isSelectedFileExternal());
+		toastSpy.clear();
+		f.editor.deleteProfile(u"/opt/external/ref.json"_s);
+		QTRY_COMPARE(f.editor.files().size(), 1);
+		QTRY_COMPARE(toastSpy.count(), 1);
+		QCOMPARE(toastSpy.last().at(1).toString(), u"Removed reference to /opt/external/ref.json"_s);
 	}
 };
 

@@ -257,9 +257,11 @@ QCoro::Task<Result<proto::ConfigFilesInfo>> ServerClient::saveConfigFile(QString
 QCoro::Task<Result<proto::ConfigFilesInfo>> ServerClient::createConfigFile(std::optional<QString> label,
                                                                            bool cloneCurrent,
                                                                            std::optional<QString> content,
-                                                                           std::optional<QString> cwd)
+                                                                           std::optional<QString> cwd,
+                                                                           std::optional<QString> file,
+                                                                           std::optional<proto::ConfigSubscriptionInput> subscription)
 {
-	co_return asResult(co_await request(proto::request::createConfigFile(label, cloneCurrent, content, cwd)), proto::parseConfigFilesResult);
+	co_return asResult(co_await request(proto::request::createConfigFile(label, cloneCurrent, content, cwd, file, subscription)), proto::parseConfigFilesResult);
 }
 
 QCoro::Task<Result<proto::ConfigFilesInfo>> ServerClient::selectConfigFile(QString file, std::optional<QString> cwd)
@@ -270,6 +272,18 @@ QCoro::Task<Result<proto::ConfigFilesInfo>> ServerClient::selectConfigFile(QStri
 QCoro::Task<Result<proto::ConfigFilesInfo>> ServerClient::deleteConfigFile(QString file, std::optional<QString> cwd)
 {
 	co_return asResult(co_await request(proto::request::deleteConfigFile(file, cwd)), proto::parseConfigFilesResult);
+}
+
+QCoro::Task<Result<proto::ConfigFilesInfo>> ServerClient::setConfigSubscription(QString file,
+                                                                                std::optional<proto::ConfigSubscriptionInput> subscription,
+                                                                                std::optional<QString> cwd)
+{
+	co_return asResult(co_await request(proto::request::setConfigSubscription(file, subscription, cwd)), proto::parseConfigFilesResult);
+}
+
+QCoro::Task<Result<proto::ConfigFilesInfo>> ServerClient::refreshConfigSubscription(QString file, std::optional<QString> cwd)
+{
+	co_return asResult(co_await request(proto::request::refreshConfigSubscription(file, cwd)), proto::parseConfigFilesResult);
 }
 
 QCoro::Task<Result<QList<proto::SessionInfo>>> ServerClient::listSessions()

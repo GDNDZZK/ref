@@ -434,6 +434,8 @@ fn requests() -> Samples<ClientFrame> {
                     clone_current: true,
                     content: None,
                     cwd: Some(PROJECT_DIR.into()),
+                    file: None,
+                    subscription: None,
                 },
             ),
         ),
@@ -453,6 +455,33 @@ fn requests() -> Samples<ClientFrame> {
                 42,
                 Request::DeleteConfigFile {
                     file: "ref.json.1.bak".into(),
+                    cwd: Some(PROJECT_DIR.into()),
+                },
+            ),
+        ),
+        (
+            "set_config_subscription",
+            frame(
+                70,
+                Request::SetConfigSubscription {
+                    file: "ref.json".into(),
+                    subscription: Some(ConfigSubscriptionInput {
+                        name: Some("Team config".into()),
+                        url: "https://example.com/ref.json".into(),
+                        auto_update: true,
+                        interval_minutes: DEFAULT_SUBSCRIPTION_INTERVAL_MINUTES,
+                        update_on_startup: Some(true),
+                    }),
+                    cwd: Some(PROJECT_DIR.into()),
+                },
+            ),
+        ),
+        (
+            "refresh_config_subscription",
+            frame(
+                71,
+                Request::RefreshConfigSubscription {
+                    file: "ref.json".into(),
                     cwd: Some(PROJECT_DIR.into()),
                 },
             ),
@@ -866,6 +895,20 @@ fn server_frames() -> Samples<ServerFrame> {
             "response_delete_config_file",
             response(
                 42,
+                serde_json::to_value(config_files_info()).expect("config_files_info"),
+            ),
+        ),
+        (
+            "response_set_config_subscription",
+            response(
+                70,
+                serde_json::to_value(config_files_info()).expect("config_files_info"),
+            ),
+        ),
+        (
+            "response_refresh_config_subscription",
+            response(
+                71,
                 serde_json::to_value(config_files_info()).expect("config_files_info"),
             ),
         ),

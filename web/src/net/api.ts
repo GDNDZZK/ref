@@ -3,6 +3,7 @@
 
 import type {
   ConfigFilesInfo,
+  ConfigSubscriptionInput,
   GoalUpdate,
   ImageData,
   McpServerStatus,
@@ -75,6 +76,8 @@ export class RefApi {
       label?: string
       cloneCurrent?: boolean
       content?: string
+      file?: string
+      subscription?: ConfigSubscriptionInput
       cwd?: string
     } = {},
   ): Promise<ConfigFilesInfo> {
@@ -83,6 +86,8 @@ export class RefApi {
       ...(options.label !== undefined ? { label: options.label } : {}),
       clone_current: options.cloneCurrent ?? true,
       ...(options.content !== undefined ? { content: options.content } : {}),
+      ...(options.file !== undefined ? { file: options.file } : {}),
+      ...(options.subscription !== undefined ? { subscription: options.subscription } : {}),
       ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
     })
   }
@@ -98,6 +103,27 @@ export class RefApi {
   async deleteConfigFile(file: string, cwd?: string): Promise<ConfigFilesInfo> {
     return this.callWhole({
       op: 'delete_config_file',
+      file,
+      ...(cwd !== undefined ? { cwd } : {}),
+    })
+  }
+
+  async setConfigSubscription(
+    file: string,
+    subscription: ConfigSubscriptionInput | null,
+    cwd?: string,
+  ): Promise<ConfigFilesInfo> {
+    return this.callWhole({
+      op: 'set_config_subscription',
+      file,
+      subscription,
+      ...(cwd !== undefined ? { cwd } : {}),
+    })
+  }
+
+  async refreshConfigSubscription(file: string, cwd?: string): Promise<ConfigFilesInfo> {
+    return this.callWhole({
+      op: 'refresh_config_subscription',
       file,
       ...(cwd !== undefined ? { cwd } : {}),
     })

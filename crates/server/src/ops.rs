@@ -389,6 +389,15 @@ pub(crate) fn apply_reloaded_config(
 /// Reloads configuration across all live sessions and reconciles MCP servers.
 /// Broadcasts `ServerFrame::ConfigChanged` to connected frontends and returns deduplicated warnings.
 pub async fn reload_all(hub: &Arc<Hub>, trigger_cwd: Option<&str>) -> Result<Vec<String>, String> {
+    reload_all_with_warnings(hub, trigger_cwd, Vec::new()).await
+}
+
+/// Like [`reload_all`], merging `extra_warnings` into both the broadcast and returned list.
+pub(crate) async fn reload_all_with_warnings(
+    hub: &Arc<Hub>,
+    trigger_cwd: Option<&str>,
+    extra_warnings: Vec<String>,
+) -> Result<Vec<String>, String> {
     let mut cwds = Vec::new();
     if let Some(c) = trigger_cwd.map(str::trim).filter(|c| !c.is_empty()) {
         cwds.push(hub.effective_cwd(c));
@@ -407,6 +416,7 @@ pub async fn reload_all(hub: &Arc<Hub>, trigger_cwd: Option<&str>) -> Result<Vec
 
     let mut configs = std::collections::BTreeMap::new();
     let mut warnings = Vec::new();
+    push_unique_warnings(&mut warnings, &extra_warnings);
     for cwd in &cwds {
         let cfg = load_config(hub, cwd).await?;
         push_unique_warnings(&mut warnings, &cfg.warnings);

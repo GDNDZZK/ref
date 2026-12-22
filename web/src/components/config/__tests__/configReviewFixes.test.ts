@@ -39,6 +39,7 @@ function makeConfigInfo(parsed: JsonObject): ConfigFilesInfo {
         summary: '',
         modified_at: 1000,
         size: raw.length,
+        is_external: false,
       },
       {
         file: 'ref.json.1.bak',
@@ -48,6 +49,7 @@ function makeConfigInfo(parsed: JsonObject): ConfigFilesInfo {
         summary: '',
         modified_at: 900,
         size: 32,
+        is_external: false,
       },
     ],
     selected_file: 'ref.json',

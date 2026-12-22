@@ -75,8 +75,35 @@ Markdown 智能体和命令从上述全局目录以及各级 `.opencode/` 和 `.
 `ref-gui` 和 `ref-web` 内置针对全局 `~/.config/ref/ref.json` 的图形化配置编辑器。可通过 `/config`（`/configuration`）、命令面板 → *配置*、侧边栏底部的配置按钮或*设置* → *编辑 ref.json…* 打开。按 `ctrl+s`（macOS 上为 `cmd+s`）保存；若存在未保存的修改，关闭或切换方案前会提示确认。保存、新建、切换/启用或删除配置方案仅将文件持久化到磁盘，不会打断运行中的会话；需要让变更生效时，点击*重新加载*按钮（或运行 `/reload` / `/reload-config`）即可应用到运行中的会话与 MCP 服务器。
 
 - **可视化与 JSON 双模式。** *可视化*模式将全部配置项划分为六个分区（*通用*、*提供商与模型*、*智能体*、*权限与延迟*、*MCP 服务器*、*命令与技能*），提供提供商预设、模型与变体管理、内置智能体覆盖、有序权限规则表和工具延迟表；*JSON* 模式直接编辑原始 JSONC 文本。编辑操作基于未展开的原始 JSON 对象做无损补丁更新：未触碰的键、`extraBody` 以及 `{env:VAR}` / `{file:...}` 占位符均原样保留。密钥输入框默认掩码显示明文 API 密钥（`•••`）并支持显示/隐藏切换，同时保持 `{env:VAR}` 和 `{file:...}` 占位符明文可见，并在旁侧实时显示 `{VAR} 已设置` / `{VAR} 未设置` 状态徽标（展开后的真实密钥值绝不会发送给前端）。
-- **多方案管理与防崩溃写时复制。** 方案切换器管理 `~/.config/ref/`（Unix 下目录权限 `0700`，文件权限 `0600`）中的当前 `ref.json` 以及按序号排列的备份方案 `ref.json.<n>.bak`。可通过顶层可选字段 `"$name"` 在切换器中显示方案名称。新建方案（克隆当前配置或创建空白配置）时，若 `ref.json` 已存在，会新建 `ref.json.<next>.bak` 备份方案而不会覆盖当前 `ref.json`（仅在 `ref.json` 不存在时直接创建 `ref.json`）；激活某个 `.bak` 方案时，会先将原 `ref.json` 备份为 `ref.json.<next>.bak`，再将该方案切换为当前 `ref.json`。每次写入均通过同目录 `.tmp.json` 临时文件 + `fsync` + 原子重命名完成，任何时机崩溃都不会丢失方案；删除当前 `ref.json` 时会自动提升最新的 `.bak` 方案（若无备份则重置全局 `ref.json`）。`ref-server` 启动时会自动清理残留的 `*.tmp.json` 普通文件。
-- **覆盖优先级提示。** 由于配置合并遵循后加载优先规则，当同目录下存在 `ref.jsonc`、设置了 `$REF_CONFIG` / `$OPENCODE_CONFIG` 环境变量，或当前工作区存在项目级配置文件覆盖 `ref.json` 中的配置项时，编辑器顶部会显示提示横幅。
+- **配置方案（`profiles.json`）与防崩溃原子写入。** 方案切换器通过 `~/.config/ref/profiles.json` 管理多个配置方案（同时兼容旧版 `ref.json` 与 `ref.json.<n>.bak`，Unix 下目录权限 `0700`、文件权限 `0600`）。相对路径基于 `~/.config/ref/`（或 `$XDG_CONFIG_HOME/ref/`）解析，`~` 与 `~/` 基于用户主目录解析。引用配置目录以外的外部文件时不会复制或删除源文件——移除外部方案仅删除 `profiles.json` 中的引用条目。可在配置文件顶层设置可选的 `"$name"` 字段作为显示名称。每次写入均通过同目录 `.tmp.json` 临时文件 + `fsync` + 原子重命名完成，任何时机崩溃都不会损坏方案；`ref-server` 启动时会自动清理残留的 `*.tmp.json` 普通文件。
+- **远程配置订阅。** 任一配置方案均可订阅 `http://` 或 `https://` JSON/JSONC URL（上限 2 MiB），既可在编辑器中操作（*+ 新建* → *从 URL 订阅* 或 *订阅 URL*），也可直接手动编辑 `profiles.json`。动态同步状态（`last_checked_at`、`last_updated_at`、`last_error`）单独存储在 `~/.config/ref/subscriptions-state.json`（权限 `0600`、原子写入）中，保持 `profiles.json` 简洁干净，便于手动维护与 dotfiles 版本管理。手写 `profiles.json` 支持 JSONC 注释与尾随逗号；通过 UI 修改方案清单或订阅时会以标准 JSON 重写该文件（不保留注释）。若订阅 URL 含查询令牌，请勿将 `profiles.json` 提交到公开仓库：
+
+```jsonc
+// ~/.config/ref/profiles.json（手写支持 JSONC；通过 UI 修改时以标准 JSON 重写）
+{
+  "active": "work.json",
+  "files": [
+    "ref.json",
+    "work.json",
+    "~/dotfiles/ref/shared.jsonc"
+  ],
+  "subscriptions": [
+    {
+      "name": "Team config",
+      "file": "team.json",
+      "url": "https://example.com/ref.json",
+      "auto_update": true,
+      "interval_minutes": 60,      // 默认 60，最小 5
+      "update_on_startup": true,   // 默认跟随 auto_update
+    },
+  ],
+}
+```
+
+  - **后台静默自动更新。** 开启 `"auto_update": true` 的订阅会按 `interval_minutes`（默认 `60`，最小 `5`）在后台静默检查更新，并支持随服务启动检查（`update_on_startup`）；下载校验通过后原子写入目标文件，不打断运行中的会话。若拉取失败，错误会写入 `subscriptions-state.json` 并展示在编辑器的订阅状态栏中。
+  - **手动点击*重新加载*触发拉取。** 在非当前活跃的已订阅方案上点击*重新加载*时，会立即发起 HTTP `GET` 拉取并刷新该文件预览，不影响当前运行中的活跃配置；在当前活跃方案上点击*重新加载*会热重载运行中的会话与 MCP 服务器；在非活跃本地方案上点击*重新加载*会从磁盘重新读取该文件。
+  - **本地修改保存后自动解绑。** 编辑已订阅方案时，编辑器会显示醒目警告横幅；保存本地修改后会自动移除 `profiles.json` 中对应的 `subscriptions` 条目并将其转为本地配置，避免后续自动更新覆盖你的本地修改。也可点击*解除订阅*手动解绑并保留本地文件。
+- **覆盖优先级提示。** 由于配置合并遵循后加载优先规则，当同目录下存在 `ref.jsonc`、设置了 `$REF_CONFIG` / `$OPENCODE_CONFIG` 环境变量，或当前工作区存在项目级配置文件覆盖当前配置中的项时，编辑器顶部会显示提示横幅。
 
 ## 语法
 

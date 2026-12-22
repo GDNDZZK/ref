@@ -25,6 +25,7 @@ function makeInfo(overrides: Partial<ConfigFilesInfo> = {}): ConfigFilesInfo {
         summary: '1 provider · anthropic/claude-sonnet-4-5',
         modified_at: 1000,
         size: raw.length,
+        is_external: false,
       },
       {
         file: 'ref.json.1.bak',
@@ -34,6 +35,7 @@ function makeInfo(overrides: Partial<ConfigFilesInfo> = {}): ConfigFilesInfo {
         summary: '1 provider · openai/gpt-5',
         modified_at: 900,
         size: 120,
+        is_external: false,
       },
     ],
     selected_file: 'ref.json',
@@ -87,6 +89,10 @@ describe('ConfigDialog', () => {
       .mockResolvedValue(makeInfo({ raw_text: '{\n  "$name": "Lab"\n}\n', parsed: { $name: 'Lab' } }))
     const selectConfigFile = vi.spyOn(connection, 'selectConfigFile').mockResolvedValue(initial)
     const deleteConfigFile = vi.spyOn(connection, 'deleteConfigFile').mockResolvedValue(initial)
+    const setConfigSubscription = vi.spyOn(connection, 'setConfigSubscription').mockResolvedValue(initial)
+    const refreshConfigSubscription = vi
+      .spyOn(connection, 'refreshConfigSubscription')
+      .mockResolvedValue(initial)
     const reloadConfig = vi.spyOn(connection, 'reloadConfig').mockResolvedValue({
       config: {
         agents: [],
@@ -116,6 +122,8 @@ describe('ConfigDialog', () => {
       createConfigFile,
       selectConfigFile,
       deleteConfigFile,
+      setConfigSubscription,
+      refreshConfigSubscription,
       reloadConfig,
     }
   }
@@ -268,7 +276,7 @@ describe('ConfigDialog', () => {
     expect(createConfigFile).toHaveBeenCalledWith({ label: 'Lab', cloneCurrent: true, cwd: '/work' })
 
     await wrapper.find('button[title="Delete"]').trigger('click')
-    expect(wrapper.text()).toContain('newest backup will become active')
+    expect(wrapper.text()).toContain('Another profile will become active')
     await wrapper
       .findAll('.prompt-bar button')
       .find((b) => b.text() === 'Delete')!
@@ -296,6 +304,7 @@ describe('ConfigDialog', () => {
             summary: 'empty',
             modified_at: 1100,
             size: 18,
+            is_external: false,
           },
         ],
         raw_text: '{\n  "$name": "Lab"\n}\n',
@@ -311,10 +320,10 @@ describe('ConfigDialog', () => {
     await flushPromises()
     expect(wrapper.get('.file-path').text()).toBe('/home/user/.config/ref/ref.json.2.bak')
     expect(notices.notices.map((n) => n.text)).toContain(
-      'Created backup profile ref.json.2.bak (active config unchanged)',
+      'Created profile ref.json.2.bak (active config unchanged)',
     )
 
-    // Saving the backup profile shows backup-specific toast
+    // Saving the non-active profile shows profile-specific toast
     notices.clear()
     await wrapper.get('input[placeholder="e.g. Work, Local"]').setValue('Lab Edited')
     await wrapper
@@ -322,9 +331,29 @@ describe('ConfigDialog', () => {
       .find((b) => b.text() === 'Save')!
       .trigger('click')
     await flushPromises()
-    expect(notices.notices.map((n) => n.text)).toEqual(['Saved backup profile ref.json.2.bak'])
+    expect(notices.notices.map((n) => n.text)).toEqual(['Saved profile ref.json.2.bak'])
 
-    // Reload button refreshes current backup view (or falls back to active ref.json if backup disappeared)
+    // Reload on a non-active local profile re-reads disk without calling reloadConfig
+    notices.clear()
+    const reloadDiskBtn = wrapper.get('button[aria-label="Reload profile from disk"]')
+    await reloadDiskBtn.trigger('click')
+    await flushPromises()
+    expect(reloadConfig).not.toHaveBeenCalled()
+    expect(getConfigFiles).toHaveBeenCalledWith('ref.json.2.bak', '/work')
+    expect(notices.notices.map((n) => n.text)).toEqual(['Reloaded ref.json.2.bak'])
+
+    notices.clear()
+    getConfigFiles.mockRejectedValueOnce(
+      new RefError('Config profile not found: ref.json.2.bak', 'not_found'),
+    )
+    getConfigFiles.mockResolvedValueOnce(makeInfo())
+    await reloadDiskBtn.trigger('click')
+    await flushPromises()
+    expect(getConfigFiles).toHaveBeenLastCalledWith(undefined, '/work')
+    expect(wrapper.get('.file-path').text()).toBe('/home/user/.config/ref/ref.json')
+    expect(notices.notices.map((n) => n.text)).toEqual(['Reloaded ref.json.2.bak'])
+
+    // Reload on the active profile calls reloadConfig and clears release catalog
     notices.clear()
     const update = useUpdateStore()
     update.releases = [
@@ -345,21 +374,10 @@ describe('ConfigDialog', () => {
     await reloadBtn.trigger('click')
     await flushPromises()
     expect(reloadConfig).toHaveBeenCalledWith('/work')
-    expect(getConfigFiles).toHaveBeenCalledWith('ref.json.2.bak', '/work')
+    expect(getConfigFiles).toHaveBeenLastCalledWith('ref.json', '/work')
     expect(update.releases).toEqual([])
     expect(update.releasesLoaded).toBe(false)
     expect(update.releasesIncludePrerelease).toBeNull()
-    expect(notices.notices.map((n) => n.text)).toEqual(['Configuration reloaded'])
-
-    notices.clear()
-    getConfigFiles.mockRejectedValueOnce(
-      new RefError('Config profile not found: ref.json.2.bak', 'not_found'),
-    )
-    getConfigFiles.mockResolvedValueOnce(makeInfo())
-    await reloadBtn.trigger('click')
-    await flushPromises()
-    expect(getConfigFiles).toHaveBeenLastCalledWith(undefined, '/work')
-    expect(wrapper.get('.file-path').text()).toBe('/home/user/.config/ref/ref.json')
     expect(notices.notices.map((n) => n.text)).toEqual(['Configuration reloaded'])
 
     // Saving active ref.json prompts user to click Reload to apply
@@ -522,6 +540,413 @@ describe('ConfigDialog', () => {
     expect(saveConfigFile).toHaveBeenCalledTimes(1)
     const savedJson = JSON.parse(saveConfigFile.mock.calls[0]![1])
     expect(savedJson.mcp.broken.command).toEqual(['npx', '@browsermcp/mcp@latest', '--port', '3000'])
+    wrapper.unmount()
+  })
+
+  it('formats profile option badges and creates a remote subscription profile with validation', async () => {
+    const subscribedInfo = makeInfo({
+      files: [
+        {
+          file: 'ref.json',
+          active: true,
+          exists: true,
+          label: 'Work',
+          summary: '1 provider',
+          modified_at: 1000,
+          size: 100,
+          is_external: false,
+          subscription: {
+            name: 'Work sub',
+            url: 'https://example.com/work.json',
+            auto_update: true,
+            interval_minutes: 60,
+            update_on_startup: true,
+          },
+        },
+        {
+          file: '/shared/ext.json',
+          active: false,
+          exists: true,
+          label: 'Shared',
+          summary: '1 provider',
+          modified_at: 900,
+          size: 90,
+          is_external: true,
+        },
+      ],
+    })
+    const { wrapper, notices, createConfigFile } = await setup(subscribedInfo)
+
+    const optionTexts = wrapper.findAll('select.profile-select option').map((o) => o.text())
+    expect(optionTexts[0]).toContain('Work (ref.json) (Active) [URL]')
+    expect(optionTexts[1]).toContain('Shared (/shared/ext.json) [External]')
+
+    // Open + New and switch to From URL mode
+    await wrapper.get('button[title="New"]').trigger('click')
+    await wrapper.get('.create-header [role="radio"]:last-child').trigger('click')
+
+    // Validate empty URL and invalid URL scheme
+    const createBtn = () => wrapper.findAll('.create-bar button').find((b) => b.text() === 'Create')!
+    await createBtn().trigger('click')
+    expect(wrapper.get('.sub-form-error').text()).toBe('Subscription URL is required.')
+    expect(createConfigFile).not.toHaveBeenCalled()
+
+    const urlInput = wrapper.get('.create-bar input[type="url"]')
+    await urlInput.setValue('ftp://example.com/ref.json')
+    await createBtn().trigger('click')
+    expect(wrapper.get('.sub-form-error').text()).toBe('Enter a valid http:// or https:// URL.')
+
+    // Validate minimum interval of 5 minutes
+    await urlInput.setValue('https://example.com/team.json')
+    const intervalInput = wrapper.get('.create-bar .interval-input')
+    await intervalInput.setValue('3')
+    await createBtn().trigger('click')
+    expect(wrapper.get('.sub-form-error').text()).toBe('Interval must be an integer of at least 5 minutes.')
+
+    // Clicking a preset sets interval and clears validation error
+    await wrapper
+      .findAll('.create-bar .preset-btn')
+      .find((b) => b.text() === '6h')!
+      .trigger('click')
+    expect(wrapper.find('.sub-form-error').exists()).toBe(false)
+    expect((intervalInput.element as HTMLInputElement).value).toBe('360')
+
+    // Fill optional display name and custom file name
+    await wrapper.get('.create-bar .sub-name-input').setValue('Team')
+    await wrapper.get('.create-bar .file-input').setValue('team.json')
+
+    createConfigFile.mockResolvedValueOnce(
+      makeInfo({
+        selected_file: 'team.json',
+        raw_text: '{\n  "$name": "Team"\n}\n',
+        parsed: { $name: 'Team' },
+      }),
+    )
+    await createBtn().trigger('click')
+    await flushPromises()
+
+    expect(createConfigFile).toHaveBeenCalledWith({
+      label: 'Team',
+      file: 'team.json',
+      cloneCurrent: false,
+      subscription: {
+        name: 'Team',
+        url: 'https://example.com/team.json',
+        auto_update: true,
+        interval_minutes: 360,
+        update_on_startup: true,
+      },
+      cwd: '/work',
+    })
+    expect(notices.notices.map((n) => n.text)).toContain('Created subscription profile team.json')
+    wrapper.unmount()
+  })
+
+  it('shows subscription bar with last_error, warns on dirty edit, and detaches on save', async () => {
+    const subUrl = 'https://example.com/very-long-team-config.json'
+    const subscribedInfo = makeInfo({
+      files: [
+        {
+          file: 'ref.json',
+          active: true,
+          exists: true,
+          label: 'Work',
+          summary: '1 provider',
+          modified_at: 1000,
+          size: 120,
+          is_external: false,
+          subscription: {
+            name: 'Team',
+            url: subUrl,
+            auto_update: true,
+            interval_minutes: 60,
+            update_on_startup: true,
+            last_updated_at: 1760000060000,
+            last_error: 'HTTP 502 Bad Gateway',
+          },
+        },
+      ],
+    })
+    const { wrapper, notices, saveConfigFile } = await setup(subscribedInfo)
+
+    expect(wrapper.get('.sub-url').text()).toBe(subUrl)
+    expect(wrapper.get('.sub-url').attributes('title')).toBe(subUrl)
+    expect(wrapper.get('.sub-pill').text()).toBe('Auto · every 60m')
+    expect(wrapper.get('.sub-time').text()).toContain('Updated ')
+    expect(wrapper.get('.sub-error').text()).toContain('HTTP 502 Bad Gateway')
+    expect(wrapper.find('.detach-warning').exists()).toBe(false)
+
+    // Any local edit triggers the detach warning immediately
+    await wrapper.get('input[placeholder="e.g. Work, Local"]').setValue('Work Local')
+    expect(wrapper.get('.detach-warning').text()).toBe(
+      'Unsaved local changes — saving will detach this profile from its remote subscription.',
+    )
+
+    // Server returns updated entry without subscription after save
+    saveConfigFile.mockImplementationOnce(async (file, content) =>
+      makeInfo({
+        selected_file: file,
+        raw_text: content,
+        parsed: JSON.parse(content),
+        files: [
+          {
+            file: 'ref.json',
+            active: true,
+            exists: true,
+            label: 'Work Local',
+            summary: '1 provider',
+            modified_at: 2000,
+            size: content.length,
+            is_external: false,
+            subscription: null,
+          },
+        ],
+      }),
+    )
+    await wrapper
+      .findAll('.footer-actions button')
+      .find((b) => b.text() === 'Save')!
+      .trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('.subscription-bar').exists()).toBe(false)
+    expect(wrapper.find('.detach-warning').exists()).toBe(false)
+    expect(notices.notices.map((n) => n.text)).toEqual([
+      'Saved ref.json and detached remote subscription — click Reload to apply',
+    ])
+    wrapper.unmount()
+  })
+
+  it('subscribes, edits, and unlinks subscriptions via setConfigSubscription', async () => {
+    const { wrapper, notices, setConfigSubscription } = await setup()
+
+    // Local profile shows Subscribe button in topbar
+    await wrapper.get('button.subscribe-btn').trigger('click')
+    await wrapper.get('.sub-editor input[type="url"]').setValue('https://example.com/ref.json')
+    await wrapper.get('.sub-editor .sub-name-input').setValue('Remote')
+
+    const afterSubscribe = makeInfo({
+      files: [
+        {
+          file: 'ref.json',
+          active: true,
+          exists: true,
+          label: 'Work',
+          summary: '1 provider',
+          modified_at: 1000,
+          size: 120,
+          is_external: false,
+          subscription: {
+            name: 'Remote',
+            url: 'https://example.com/ref.json',
+            auto_update: true,
+            interval_minutes: 60,
+            update_on_startup: true,
+          },
+        },
+      ],
+    })
+    setConfigSubscription.mockResolvedValueOnce(afterSubscribe)
+    await wrapper
+      .findAll('.sub-editor button')
+      .find((b) => b.text() === 'Save')!
+      .trigger('click')
+    await flushPromises()
+
+    expect(setConfigSubscription).toHaveBeenCalledWith(
+      'ref.json',
+      {
+        name: 'Remote',
+        url: 'https://example.com/ref.json',
+        auto_update: true,
+        interval_minutes: 60,
+        update_on_startup: true,
+      },
+      '/work',
+    )
+    expect(wrapper.find('.subscription-bar').exists()).toBe(true)
+    expect(notices.notices.map((n) => n.text)).toContain('Subscription updated')
+
+    // Edit existing subscription to manual mode
+    notices.clear()
+    await wrapper
+      .findAll('.sub-actions button')
+      .find((b) => b.text() === 'Edit')!
+      .trigger('click')
+    await wrapper.get('.sub-editor button[aria-label="Auto-update"]').trigger('click')
+    expect(wrapper.find('.sub-editor .interval-presets').exists()).toBe(false)
+
+    const afterManual = makeInfo({
+      files: [
+        {
+          ...afterSubscribe.files[0]!,
+          subscription: {
+            ...afterSubscribe.files[0]!.subscription!,
+            auto_update: false,
+          },
+        },
+      ],
+    })
+    setConfigSubscription.mockResolvedValueOnce(afterManual)
+    await wrapper
+      .findAll('.sub-editor button')
+      .find((b) => b.text() === 'Save')!
+      .trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('.sub-pill').text()).toBe('Manual')
+
+    // Unlink calls setConfigSubscription(file, null) and respects dirty guard
+    notices.clear()
+    await wrapper.get('input[placeholder="e.g. Work, Local"]').setValue('DirtyEdit')
+    await wrapper
+      .findAll('.sub-actions button')
+      .find((b) => b.text() === 'Unlink')!
+      .trigger('click')
+    expect(setConfigSubscription).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('Unsaved changes')
+
+    setConfigSubscription.mockResolvedValueOnce(makeInfo())
+    await wrapper
+      .findAll('.prompt-bar button')
+      .find((b) => b.text() === 'Discard')!
+      .trigger('click')
+    await flushPromises()
+
+    expect(setConfigSubscription).toHaveBeenLastCalledWith('ref.json', null, '/work')
+    expect(wrapper.find('.subscription-bar').exists()).toBe(false)
+    expect(notices.notices.map((n) => n.text)).toEqual([
+      'Detached from remote subscription — local file kept',
+    ])
+    wrapper.unmount()
+  })
+
+  it('routes Reload differently for active vs non-active subscribed profiles', async () => {
+    const subEntry = {
+      file: 'team.json',
+      active: false,
+      exists: true,
+      label: 'Team',
+      summary: '1 provider',
+      modified_at: 900,
+      size: 120,
+      is_external: false,
+      subscription: {
+        name: 'Team',
+        url: 'https://example.com/team.json',
+        auto_update: true,
+        interval_minutes: 60,
+        update_on_startup: true,
+      },
+    }
+    const activeSubInfo = makeInfo({
+      selected_file: 'ref.json',
+      files: [
+        {
+          file: 'ref.json',
+          active: true,
+          exists: true,
+          label: 'Work',
+          summary: '1 provider',
+          modified_at: 1000,
+          size: 120,
+          is_external: false,
+          subscription: {
+            name: 'Work',
+            url: 'https://example.com/work.json',
+            auto_update: true,
+            interval_minutes: 60,
+            update_on_startup: true,
+          },
+        },
+        subEntry,
+      ],
+    })
+    const { wrapper, notices, getConfigFiles, refreshConfigSubscription, reloadConfig } =
+      await setup(activeSubInfo)
+
+    // Active subscribed profile calls reloadConfig + getConfigFiles
+    await wrapper.get('button[aria-label="Reload and apply active configuration"]').trigger('click')
+    await flushPromises()
+    expect(reloadConfig).toHaveBeenCalledWith('/work')
+    expect(refreshConfigSubscription).not.toHaveBeenCalled()
+    expect(getConfigFiles).toHaveBeenLastCalledWith('ref.json', '/work')
+
+    // Switch to non-active subscribed profile -> Reload calls refreshConfigSubscription only
+    getConfigFiles.mockResolvedValueOnce({
+      ...activeSubInfo,
+      selected_file: 'team.json',
+      raw_text: '{\n  "$name": "Team"\n}\n',
+      parsed: { $name: 'Team' },
+    })
+    const select = wrapper.get('select.profile-select')
+    ;(select.element as HTMLSelectElement).value = 'team.json'
+    await select.trigger('change')
+    await flushPromises()
+
+    notices.clear()
+    reloadConfig.mockClear()
+    refreshConfigSubscription.mockResolvedValueOnce({
+      ...activeSubInfo,
+      selected_file: 'team.json',
+      raw_text: '{\n  "$name": "Team Updated"\n}\n',
+      parsed: { $name: 'Team Updated' },
+    })
+    await wrapper.get('button[aria-label="Refresh remote subscription"]').trigger('click')
+    await flushPromises()
+
+    expect(reloadConfig).not.toHaveBeenCalled()
+    expect(refreshConfigSubscription).toHaveBeenCalledWith('team.json', '/work')
+    expect(notices.notices.map((n) => n.text)).toEqual(['Refreshed subscription team.json'])
+    expect((wrapper.get('input[placeholder="e.g. Work, Local"]').element as HTMLInputElement).value).toBe(
+      'Team Updated',
+    )
+    wrapper.unmount()
+  })
+
+  it('shows reference-only removal prompt for external profiles', async () => {
+    const externalPath = '/shared/team.json'
+    const externalInfo = makeInfo({
+      selected_file: externalPath,
+      files: [
+        {
+          file: 'ref.json',
+          active: true,
+          exists: true,
+          label: 'Work',
+          summary: '1 provider',
+          modified_at: 1000,
+          size: 120,
+          is_external: false,
+        },
+        {
+          file: externalPath,
+          active: false,
+          exists: true,
+          label: 'Shared Team',
+          summary: '1 provider',
+          modified_at: 900,
+          size: 120,
+          is_external: true,
+        },
+      ],
+    })
+    const { wrapper, notices, deleteConfigFile } = await setup(externalInfo)
+
+    expect(wrapper.get('.file-path').text()).toBe(externalPath)
+    await wrapper.find('button[title="Delete"]').trigger('click')
+    expect(wrapper.get('.prompt-bar').text()).toContain('Only its entry in profiles.json is removed')
+    expect(wrapper.get('.prompt-bar').text()).toContain('the source file on disk is kept')
+
+    const removeBtn = wrapper.findAll('.prompt-bar button').find((b) => b.text() === 'Remove')!
+    expect(removeBtn.exists()).toBe(true)
+
+    deleteConfigFile.mockResolvedValueOnce(makeInfo())
+    await removeBtn.trigger('click')
+    await flushPromises()
+
+    expect(deleteConfigFile).toHaveBeenCalledWith(externalPath, '/work')
+    expect(notices.notices.map((n) => n.text)).toEqual([`Removed reference to ${externalPath}`])
     wrapper.unmount()
   })
 })

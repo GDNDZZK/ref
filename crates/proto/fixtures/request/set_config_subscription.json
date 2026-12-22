@@ -1,0 +1,13 @@
+{
+  "id": 70,
+  "op": "set_config_subscription",
+  "file": "ref.json",
+  "subscription": {
+    "name": "Team config",
+    "url": "https://example.com/ref.json",
+    "auto_update": true,
+    "interval_minutes": 60,
+    "update_on_startup": true
+  },
+  "cwd": "/home/user/project"
+}

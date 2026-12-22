@@ -17,9 +17,10 @@ use ts_rs::TS;
 /// matching semantics. Version 3 added questions; version 4 added structured error codes,
 /// edit/write permission previews, structured edit warnings, and strict version negotiation;
 /// version 5 adds config profile management, hot reload, binary completions, and `ListDirs` files;
-/// version 6 adds lightweight layout metadata, sequence range paging, `RetryNow`, and Stash groups.
+/// version 6 adds lightweight layout metadata, sequence range paging, `RetryNow`, and Stash groups;
+/// version 7 adds remote config subscriptions and external config profile paths.
 /// Run all clients from the version of the server.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Display version of the ref build: `REF_VERSION` env var (injected by CI from the git tag,
 /// e.g. `0.2.6-rc.4`) when non-empty, else `<CARGO_PKG_VERSION>-dev`.
@@ -862,15 +863,57 @@ pub struct ServerConfigInfo {
     pub warnings: Vec<String>,
 }
 
+pub const DEFAULT_SUBSCRIPTION_INTERVAL_MINUTES: u32 = 60;
+pub const MIN_SUBSCRIPTION_INTERVAL_MINUTES: u32 = 5;
+
+fn default_subscription_interval_minutes() -> u32 {
+    DEFAULT_SUBSCRIPTION_INTERVAL_MINUTES
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ConfigSubscriptionInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub name: Option<String>,
+    pub url: String,
+    #[serde(default)]
+    pub auto_update: bool,
+    #[serde(default = "default_subscription_interval_minutes")]
+    pub interval_minutes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub update_on_startup: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ConfigSubscription {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub name: Option<String>,
+    pub url: String,
+    pub auto_update: bool,
+    pub interval_minutes: u32,
+    pub update_on_startup: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub last_checked_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub last_updated_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub last_error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct ConfigFileEntry {
-    /// File name in the global config directory: `"ref.json"` or `"ref.json.<num>.bak"`.
+    /// File name in the global config directory (or registered path for external configs).
     pub file: String,
-    /// True for `"ref.json"`.
+    /// True for the currently active profile.
     pub active: bool,
-    /// False only when `"ref.json"` has not been created on disk yet.
+    /// False when the file has not been created on disk yet.
     pub exists: bool,
-    /// Optional human label from top-level `"$name"` in the JSON object.
+    /// Optional human label from `profiles.json` or top-level `"$name"` in the JSON object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub label: Option<String>,
@@ -878,6 +921,13 @@ pub struct ConfigFileEntry {
     pub summary: String,
     pub modified_at: i64,
     pub size: u64,
+    /// True when the file lives outside the global config directory.
+    #[serde(default)]
+    pub is_external: bool,
+    /// Optional remote subscription metadata for this config file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub subscription: Option<ConfigSubscription>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -1509,6 +1559,12 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional = nullable)]
         cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        file: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        subscription: Option<ConfigSubscriptionInput>,
     },
     /// Swap `ref.json.<num>.bak` into `ref.json`, backing up current `ref.json`. -> `ConfigFilesInfo`
     SelectConfigFile {
@@ -1519,6 +1575,23 @@ pub enum Request {
     },
     /// Delete a backup profile or `ref.json` (promoting newest `.bak` if present). -> `ConfigFilesInfo`
     DeleteConfigFile {
+        file: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        cwd: Option<String>,
+    },
+    /// Set, update, or clear a remote config subscription. -> `ConfigFilesInfo`
+    SetConfigSubscription {
+        file: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        subscription: Option<ConfigSubscriptionInput>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        cwd: Option<String>,
+    },
+    /// Fetch and refresh a subscribed config file immediately. -> `ConfigFilesInfo`
+    RefreshConfigSubscription {
         file: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional = nullable)]

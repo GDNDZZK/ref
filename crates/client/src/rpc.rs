@@ -991,7 +991,13 @@ mod tests {
             vec![],
         );
         let ev = events.recv().await.unwrap();
-        assert!(matches!(ev, ClientEvent::Connected { protocol: 6, .. }));
+        assert!(matches!(
+            ev,
+            ClientEvent::Connected {
+                protocol: PROTOCOL_VERSION,
+                ..
+            }
+        ));
 
         let snap = client.attach("ses_1", true, None).await.unwrap();
         assert_eq!(snap.total_messages, 5);

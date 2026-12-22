@@ -18,7 +18,7 @@ namespace refgui::proto
 {
 
 // Sent in Hello; the backend answers with its own version.
-constexpr int ProtocolVersion = 6;
+constexpr int ProtocolVersion = 7;
 
 // Written by ref-server to `<state dir>/instances/<pid>.json`.
 struct InstanceInfo
@@ -436,6 +436,30 @@ struct ServerConfig
 	QStringList warnings{};
 };
 
+constexpr int DefaultSubscriptionIntervalMinutes = 60;
+constexpr int MinSubscriptionIntervalMinutes = 5;
+
+struct ConfigSubscriptionInput
+{
+	std::optional<QString> name{};
+	QString url;
+	bool autoUpdate = false;
+	int intervalMinutes = DefaultSubscriptionIntervalMinutes;
+	std::optional<bool> updateOnStartup{};
+};
+
+struct ConfigSubscription
+{
+	std::optional<QString> name{};
+	QString url;
+	bool autoUpdate = false;
+	int intervalMinutes = DefaultSubscriptionIntervalMinutes;
+	bool updateOnStartup = false;
+	std::optional<qint64> lastCheckedAt{};
+	std::optional<qint64> lastUpdatedAt{};
+	std::optional<QString> lastError{};
+};
+
 struct ConfigFileEntry
 {
 	QString file;
@@ -445,6 +469,8 @@ struct ConfigFileEntry
 	QString summary;
 	qint64 modifiedAt = 0;
 	quint64 size = 0;
+	bool isExternal = false;
+	std::optional<ConfigSubscription> subscription{};
 };
 
 struct ConfigFilesInfo

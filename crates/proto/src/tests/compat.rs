@@ -855,3 +855,167 @@ fn goal_fields_optional_and_roundtrip() {
         other => panic!("not set_goal: {other:?}"),
     }
 }
+
+#[test]
+fn config_subscription_fields_optional_and_roundtrip() {
+    assert_eq!(DEFAULT_SUBSCRIPTION_INTERVAL_MINUTES, 60);
+    assert_eq!(MIN_SUBSCRIPTION_INTERVAL_MINUTES, 5);
+
+    let legacy_entry: ConfigFileEntry = serde_json::from_value(json!({
+        "file": "ref.json",
+        "active": true,
+        "exists": true,
+        "summary": "1 provider",
+        "modified_at": 1_760_000_000_000i64,
+        "size": 42,
+    }))
+    .expect("legacy ConfigFileEntry parses");
+    assert!(!legacy_entry.is_external);
+    assert_eq!(legacy_entry.subscription, None);
+    let legacy_entry_val = serde_json::to_value(&legacy_entry).unwrap();
+    assert_eq!(legacy_entry_val["is_external"], json!(false));
+    assert!(legacy_entry_val.get("subscription").is_none());
+
+    let full_entry = ConfigFileEntry {
+        is_external: true,
+        subscription: Some(ConfigSubscription {
+            name: Some("Team".into()),
+            url: "https://example.com/ref.json".into(),
+            auto_update: true,
+            interval_minutes: 30,
+            update_on_startup: false,
+            last_checked_at: Some(1_760_000_001_000),
+            last_updated_at: Some(1_760_000_001_000),
+            last_error: Some("timeout".into()),
+        }),
+        ..legacy_entry
+    };
+    let full_entry_json = serde_json::to_string(&full_entry).unwrap();
+    let full_entry_back: ConfigFileEntry = serde_json::from_str(&full_entry_json).unwrap();
+    assert_eq!(full_entry_back, full_entry);
+
+    let create_legacy: ClientFrame = serde_json::from_value(json!({
+        "id": 40,
+        "op": "create_config_file",
+        "label": "Experiment",
+        "clone_current": true,
+    }))
+    .expect("legacy create_config_file parses");
+    match &create_legacy.req {
+        Request::CreateConfigFile {
+            label,
+            clone_current,
+            content,
+            cwd,
+            file,
+            subscription,
+        } => {
+            assert_eq!(label.as_deref(), Some("Experiment"));
+            assert!(*clone_current);
+            assert_eq!(*content, None);
+            assert_eq!(*cwd, None);
+            assert_eq!(*file, None);
+            assert_eq!(*subscription, None);
+        }
+        other => panic!("not create_config_file: {other:?}"),
+    }
+    let create_legacy_val = serde_json::to_value(&create_legacy).unwrap();
+    assert!(create_legacy_val.get("file").is_none());
+    assert!(create_legacy_val.get("subscription").is_none());
+
+    let minimal_input: ConfigSubscriptionInput = serde_json::from_value(json!({
+        "url": "https://example.com/ref.json",
+    }))
+    .expect("minimal ConfigSubscriptionInput parses");
+    assert_eq!(minimal_input.name, None);
+    assert!(!minimal_input.auto_update);
+    assert_eq!(
+        minimal_input.interval_minutes,
+        DEFAULT_SUBSCRIPTION_INTERVAL_MINUTES
+    );
+    assert_eq!(minimal_input.update_on_startup, None);
+
+    let set_sub = ClientFrame {
+        id: Some(70),
+        req: Request::SetConfigSubscription {
+            file: "/tmp/external.json".into(),
+            subscription: Some(ConfigSubscriptionInput {
+                name: Some("Team config".into()),
+                url: "https://example.com/ref.json".into(),
+                auto_update: true,
+                interval_minutes: 15,
+                update_on_startup: Some(true),
+            }),
+            cwd: Some("/home/user/project".into()),
+        },
+    };
+    let set_sub_json = serde_json::to_string(&set_sub).unwrap();
+    let set_sub_back: ClientFrame = serde_json::from_str(&set_sub_json).unwrap();
+    match set_sub_back.req {
+        Request::SetConfigSubscription {
+            file,
+            subscription,
+            cwd,
+        } => {
+            assert_eq!(file, "/tmp/external.json");
+            assert_eq!(cwd.as_deref(), Some("/home/user/project"));
+            assert_eq!(subscription.unwrap().interval_minutes, 15);
+        }
+        other => panic!("not set_config_subscription: {other:?}"),
+    }
+
+    let clear_sub: ClientFrame = serde_json::from_value(json!({
+        "id": 71,
+        "op": "set_config_subscription",
+        "file": "ref.json",
+    }))
+    .expect("clear set_config_subscription parses");
+    match &clear_sub.req {
+        Request::SetConfigSubscription {
+            file,
+            subscription,
+            cwd,
+        } => {
+            assert_eq!(file, "ref.json");
+            assert_eq!(*subscription, None);
+            assert_eq!(*cwd, None);
+        }
+        other => panic!("not set_config_subscription: {other:?}"),
+    }
+    let clear_sub_val = serde_json::to_value(&clear_sub).unwrap();
+    assert!(clear_sub_val.get("subscription").is_none());
+    assert!(clear_sub_val.get("cwd").is_none());
+
+    let refresh = ClientFrame {
+        id: Some(72),
+        req: Request::RefreshConfigSubscription {
+            file: "ref.json".into(),
+            cwd: Some("/home/user/project".into()),
+        },
+    };
+    let refresh_json = serde_json::to_string(&refresh).unwrap();
+    let refresh_back: ClientFrame = serde_json::from_str(&refresh_json).unwrap();
+    match refresh_back.req {
+        Request::RefreshConfigSubscription { file, cwd } => {
+            assert_eq!(file, "ref.json");
+            assert_eq!(cwd.as_deref(), Some("/home/user/project"));
+        }
+        other => panic!("not refresh_config_subscription: {other:?}"),
+    }
+
+    let refresh_minimal: ClientFrame = serde_json::from_value(json!({
+        "id": 73,
+        "op": "refresh_config_subscription",
+        "file": "ref.json",
+    }))
+    .expect("minimal refresh_config_subscription parses");
+    let refresh_minimal_val = serde_json::to_value(&refresh_minimal).unwrap();
+    assert_eq!(
+        refresh_minimal_val,
+        json!({
+            "id": 73,
+            "op": "refresh_config_subscription",
+            "file": "ref.json",
+        })
+    );
+}

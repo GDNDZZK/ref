@@ -18,7 +18,7 @@
 namespace refgui::workspace
 {
 
-// State and backend operations for ConfigDialog (`ref.json` and `ref.json.<n>.bak` profiles):
+// State and backend operations for ConfigDialog (`profiles.json` profiles and remote subscriptions):
 // lossless Visual <-> JSONC sync via ConfigJsonPatcher, dirty tracking, and profile CRUD.
 class ConfigEditorController : public QObject
 {
@@ -32,6 +32,9 @@ class ConfigEditorController : public QObject
 	Q_PROPERTY(QString selectedFile READ selectedFile NOTIFY filesChanged)
 	Q_PROPERTY(bool selectedFileActive READ isSelectedFileActive NOTIFY filesChanged)
 	Q_PROPERTY(bool selectedFileExists READ selectedFileExists NOTIFY filesChanged)
+	Q_PROPERTY(bool selectedFileExternal READ isSelectedFileExternal NOTIFY filesChanged)
+	Q_PROPERTY(bool selectedFileSubscribed READ isSelectedFileSubscribed NOTIFY filesChanged)
+	Q_PROPERTY(QVariantMap selectedSubscription READ selectedSubscription NOTIFY filesChanged)
 	Q_PROPERTY(bool hasJsoncOverride READ hasJsoncOverride NOTIFY filesChanged)
 	Q_PROPERTY(QString envConfigOverride READ envConfigOverride NOTIFY filesChanged)
 	Q_PROPERTY(QStringList projectOverrides READ projectOverrides NOTIFY filesChanged)
@@ -56,6 +59,9 @@ public:
 	const QString& selectedFile() const { return m_selectedFile; }
 	bool isSelectedFileActive() const { return m_selectedFileActive; }
 	bool selectedFileExists() const { return m_selectedFileExists; }
+	bool isSelectedFileExternal() const { return m_selectedFileExternal; }
+	bool isSelectedFileSubscribed() const { return m_selectedFileSubscribed; }
+	QVariantMap selectedSubscription() const { return m_selectedSubscription; }
 	bool hasJsoncOverride() const { return m_hasJsoncOverride; }
 	const QString& envConfigOverride() const { return m_envConfigOverride; }
 	const QStringList& projectOverrides() const { return m_projectOverrides; }
@@ -80,13 +86,31 @@ public:
 	Q_INVOKABLE void discard();
 	// Clears all editor state and cancels pending fetches (e.g. on backend switch).
 	void reset();
-	// Creates a new profile: `ref.json` when absent, or a backup `ref.json.<n>.bak` when `ref.json` already exists.
-	Q_INVOKABLE void createProfile(const QString& label, bool cloneCurrent);
-	// Swaps `fileName` (`ref.json.<n>.bak`) into active `ref.json` (click Reload to apply).
+	// Creates a new local profile (`file` optional, e.g. `"work.json"`).
+	Q_INVOKABLE void createProfile(const QString& label, bool cloneCurrent, const QString& file = {});
+	// Creates a new profile subscribed to a remote HTTP/HTTPS JSON/JSONC URL.
+	Q_INVOKABLE void createSubscriptionProfile(const QString& url,
+	                                             const QString& name,
+	                                             const QString& file,
+	                                             bool autoUpdate,
+	                                             int intervalMinutes,
+	                                             bool updateOnStartup);
+	// Attaches or updates the remote subscription for `file`.
+	Q_INVOKABLE void saveSubscription(const QString& file,
+	                                  const QString& url,
+	                                  const QString& name,
+	                                  bool autoUpdate,
+	                                  int intervalMinutes,
+	                                  bool updateOnStartup);
+	// Removes the remote subscription link for `file` while keeping the local file.
+	Q_INVOKABLE void unlinkSubscription(const QString& file);
+	// Immediately fetches and refreshes the remote subscription for `file`.
+	Q_INVOKABLE void refreshSubscription(const QString& file);
+	// Activates `fileName` in `profiles.json` (click Reload to apply).
 	Q_INVOKABLE void activateProfile(const QString& fileName);
-	// Deletes `fileName` (promoting newest backup when `fileName == "ref.json"`; click Reload to apply).
+	// Deletes `fileName` (or removes external reference from `profiles.json`; click Reload to apply if active).
 	Q_INVOKABLE void deleteProfile(const QString& fileName);
-	// Reloads runtime config across live sessions/MCP and re-reads the selected profile from disk.
+	// Active profile: reloads runtime config and re-reads file. Inactive subscribed: refreshes remote URL. Inactive local: re-reads file.
 	Q_INVOKABLE void reloadFromDisk();
 
 	// Switches between `"visual"` and `"json"`. Returns false when `"json" -> "visual"` is blocked
@@ -148,10 +172,15 @@ private:
 	QString uniqueKeyUnder(const QStringList& parentPath, const QString& baseName) const;
 
 	QCoro::Task<> fetchTask(std::optional<QString> fileName, bool resetModeOnValid);
-	QCoro::Task<> saveTask(QString fileName, QString content);
-	QCoro::Task<> createTask(std::optional<QString> label, bool cloneCurrent);
+	QCoro::Task<> saveTask(QString fileName, QString content, bool wasSubscribed);
+	QCoro::Task<> createTask(std::optional<QString> label,
+	                         bool cloneCurrent,
+	                         std::optional<QString> file,
+	                         std::optional<proto::ConfigSubscriptionInput> subscription);
+	QCoro::Task<> setSubscriptionTask(QString fileName, std::optional<proto::ConfigSubscriptionInput> subscription);
+	QCoro::Task<> refreshSubscriptionTask(QString fileName);
 	QCoro::Task<> activateTask(QString fileName);
-	QCoro::Task<> deleteTask(QString fileName);
+	QCoro::Task<> deleteTask(QString fileName, bool wasActive, bool wasExternal);
 	QCoro::Task<> reloadTask();
 
 	Connection& m_connection;
@@ -170,6 +199,9 @@ private:
 	QString m_selectedFile{QStringLiteral("ref.json")};
 	bool m_selectedFileActive = true;
 	bool m_selectedFileExists = false;
+	bool m_selectedFileExternal = false;
+	bool m_selectedFileSubscribed = false;
+	QVariantMap m_selectedSubscription;
 	bool m_hasJsoncOverride = false;
 	QString m_envConfigOverride;
 	QStringList m_projectOverrides;

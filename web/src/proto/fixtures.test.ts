@@ -103,6 +103,8 @@ const REQUEST_OPS = [
   'create_config_file',
   'select_config_file',
   'delete_config_file',
+  'set_config_subscription',
+  'refresh_config_subscription',
   'list_binaries',
   'complete_shell',
   'retry_now',

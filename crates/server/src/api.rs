@@ -158,7 +158,14 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
         }
         Request::ReloadConfig { cwd } => {
             let cwd = resolve_req_cwd(hub, conn, cwd);
-            let warnings = crate::ops::reload_all(hub, Some(&cwd)).await?;
+            let mut extra_warnings = Vec::new();
+            if let Some(warning) =
+                crate::subscriptions::refresh_active_if_subscribed(hub, Some(&cwd)).await
+            {
+                extra_warnings.push(warning);
+            }
+            let warnings =
+                crate::ops::reload_all_with_warnings(hub, Some(&cwd), extra_warnings).await?;
             let config = config_info(hub, &cwd).await?;
             Ok(json!({ "config": config, "warnings": warnings }))
         }
@@ -175,9 +182,20 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             clone_current,
             content,
             cwd,
+            file,
+            subscription,
         } => {
             let cwd = resolve_req_cwd(hub, conn, cwd);
-            crate::config_files::create_config_file(hub, label, clone_current, content, cwd).await
+            crate::config_files::create_config_file(
+                hub,
+                label,
+                clone_current,
+                content,
+                file,
+                subscription,
+                cwd,
+            )
+            .await
         }
         Request::SelectConfigFile { file, cwd } => {
             let cwd = resolve_req_cwd(hub, conn, cwd);
@@ -186,6 +204,18 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
         Request::DeleteConfigFile { file, cwd } => {
             let cwd = resolve_req_cwd(hub, conn, cwd);
             crate::config_files::delete_config_file(hub, file, cwd).await
+        }
+        Request::SetConfigSubscription {
+            file,
+            subscription,
+            cwd,
+        } => {
+            let cwd = resolve_req_cwd(hub, conn, cwd);
+            crate::config_files::set_config_subscription(hub, file, subscription, cwd).await
+        }
+        Request::RefreshConfigSubscription { file, cwd } => {
+            let cwd = resolve_req_cwd(hub, conn, cwd);
+            crate::config_files::refresh_config_subscription(hub, file, cwd).await
         }
         Request::ListBinaries { query, limit } => list_binaries(hub, &query, limit).await,
         Request::CompleteShell {

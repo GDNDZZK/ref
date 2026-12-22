@@ -6,7 +6,7 @@
 //!
 //! # Files (merged in order, later wins; objects deep-merged, arrays replaced)
 //! 1. `~/.config/opencode/opencode.json`, `opencode.jsonc`, `config.json`
-//! 2. `~/.config/ref/ref.json`, `ref.jsonc`
+//! 2. `~/.config/ref/ref.json`, `ref.jsonc` (or `profiles.json`'s `active` file if set)
 //! 3. `$OPENCODE_CONFIG` file if set, `$REF_CONFIG` file if set
 //! 4. For each directory from the filesystem root (or $HOME) down to `cwd`:
 //!    `opencode.json(c)`, `.opencode/opencode.json(c)`, `ref.json(c)`, `.ref/ref.json(c)`
@@ -31,6 +31,7 @@ mod load;
 mod markdown;
 mod parse;
 mod permission;
+mod profiles;
 #[cfg(test)]
 mod tests;
 
@@ -54,6 +55,11 @@ use load::load_with;
 pub use load::{load_in, project_config_files};
 pub use markdown::split_frontmatter;
 pub use permission::{Action, PermissionRules};
+pub use profiles::{
+    DEFAULT_SUBSCRIPTION_INTERVAL_MINUTES, MIN_SUBSCRIPTION_INTERVAL_MINUTES, PROFILES_FILE,
+    ProfileManifest, SubscriptionSpec, load_active_profile, load_profiles_manifest,
+    parse_profiles_manifest, resolve_profile_path,
+};
 
 /// Fully resolved configuration (for one working directory).
 #[derive(Debug, Clone, PartialEq)]

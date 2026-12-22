@@ -92,6 +92,7 @@ public:
 	void setTodos(const QString& id, const QJsonArray& todos) { m_sessions[id][u"todos"_s] = todos; }
 	QString savedConfigRawText() const { return m_configRawText; }
 	void setConfigRawText(const QString& text) { m_configRawText = text; }
+	void setConfigSubscription(std::optional<QJsonObject> sub) { m_configSubscription = std::move(sub); }
 	int saveConfigCalls() const { return m_saveConfigCalls; }
 	int setAgentCalls() const { return m_setAgentCalls; }
 	QStringList shellCommands() const { return m_shellCommands; }
@@ -399,16 +400,22 @@ private:
 		{
 			m_fake.respond(request, {{u"servers"_s, QJsonArray()}});
 		}
-		else if(op == u"get_config_files"_s || op == u"save_config_file"_s || op == u"create_config_file"_s || op == u"select_config_file"_s || op == u"delete_config_file"_s)
+		else if(op == u"get_config_files"_s || op == u"save_config_file"_s || op == u"create_config_file"_s || op == u"select_config_file"_s || op == u"delete_config_file"_s || op == u"set_config_subscription"_s || op == u"refresh_config_subscription"_s)
 		{
 			if(op == u"save_config_file"_s)
 			{
 				m_configRawText = request.value(u"content"_s).toString();
+				m_configSubscription.reset();
 				++m_saveConfigCalls;
+			}
+			else if(op == u"set_config_subscription"_s)
+			{
+				const QJsonValue subVal = request.value(u"subscription"_s);
+				m_configSubscription = subVal.isObject() ? std::optional<QJsonObject>(subVal.toObject()) : std::nullopt;
 			}
 			const auto parsed = refgui::workspace::ConfigJsonPatcher::parseJsonc(m_configRawText);
 			const QJsonObject rootObj = parsed ? parsed->root() : QJsonObject{};
-			const QJsonObject fileEntry{
+			QJsonObject fileEntry{
 				{u"file"_s, u"ref.json"_s},
 				{u"active"_s, true},
 				{u"exists"_s, true},
@@ -416,7 +423,12 @@ private:
 				{u"summary"_s, u"anthropic/claude-sonnet-4-5"_s},
 				{u"modified_at"_s, 1700000000},
 				{u"size"_s, m_configRawText.toUtf8().size()},
+				{u"is_external"_s, false},
 			};
+			if(m_configSubscription)
+			{
+				fileEntry.insert(u"subscription"_s, *m_configSubscription);
+			}
 			QJsonObject infoObj{
 				{u"config_dir"_s, u"/tmp/ref-cfg"_s},
 				{u"files"_s, QJsonArray{fileEntry}},
@@ -875,6 +887,7 @@ private:
 	QList<std::pair<quint64, quint64>> m_rangeRequests;
 	int m_created = 0;
 	QString m_configRawText = u"// Keep user header comment\n{\n  \"model\": \"anthropic/claude-sonnet-4-5\",\n  \"extraFutureSetting\": {\"preserve\": true}\n}\n"_s;
+	std::optional<QJsonObject> m_configSubscription;
 	int m_saveConfigCalls = 0;
 	int m_setAgentCalls = 0;
 	QStringList m_shellCommands;
@@ -1118,6 +1131,7 @@ private slots:
 	void goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWarnings();
 	void instructionsBlockRendersDedicatedPillAndExpandsAsMarkdownWithoutWarnings();
 	void sessionToolGoalSectionRendersInCreateAndResumeWithoutWarnings();
+	void configDialogSubscriptionBarDetachWarningAndZeroWarnings();
 	void cleanupTestCase();
 };
 
@@ -10992,6 +11006,71 @@ void TestMainWindow::sessionToolGoalSectionRendersInCreateAndResumeWithoutWarnin
 	QVERIFY(plainGoalSection);
 	QVERIFY(!plainGoalSection->isVisible());
 	QVERIFY2(warningSpy.isEmpty(), "SessionBody goal section emitted QML warnings");
+}
+
+void TestMainWindow::configDialogSubscriptionBarDetachWarningAndZeroWarnings()
+{
+	MainFixture f;
+	f.stub.setConfigSubscription(QJsonObject{
+		{u"name"_s, u"Team config"_s},
+		{u"url"_s, u"https://example.com/ref.json"_s},
+		{u"auto_update"_s, true},
+		{u"interval_minutes"_s, 60},
+		{u"update_on_startup"_s, true},
+		{u"last_checked_at"_s, 1760000060000LL},
+		{u"last_updated_at"_s, 1760000060000LL},
+		{u"last_error"_s, u"HTTP 502 Bad Gateway"_s},
+	});
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+
+	const auto findByName = [](QQuickItem* root, const QString& name) {
+		return findItem(root, [&name](QQuickItem* item) { return item->objectName() == name; });
+	};
+
+	f.workspace->commands()->run(u"config"_s);
+	QQuickItem* configDialog = nullptr;
+	QTRY_VERIFY([&] {
+		configDialog = findByName(window->contentItem(), u"configDialog"_s);
+		return configDialog != nullptr && !f.workspace->configEditor()->isLoading();
+	}());
+
+	QQuickItem* subBar = findByName(configDialog, u"configSubscriptionBar"_s);
+	QQuickItem* subErrorRow = findByName(configDialog, u"configSubscriptionErrorRow"_s);
+	QQuickItem* subscribeBtn = findByName(configDialog, u"configSubscribeButton"_s);
+	QQuickItem* detachBanner = findByName(configDialog, u"configDetachWarningBanner"_s);
+	QVERIFY(subBar && subErrorRow && subscribeBtn && detachBanner);
+	QVERIFY(subBar->isVisible());
+	QVERIFY(subErrorRow->isVisible());
+	QVERIFY(!subscribeBtn->isVisible());
+	QVERIFY(!detachBanner->isVisible());
+
+	// Dirty edit triggers detach warning banner immediately.
+	f.workspace->configEditor()->setStringAt({u"$name"_s}, u"Local Override"_s);
+	QVERIFY(f.workspace->configEditor()->isDirty());
+	QTRY_VERIFY(detachBanner->isVisible());
+
+	// Saving detaches the subscription cleanly.
+	QMetaObject::invokeMethod(configDialog, "triggerSave");
+	QTRY_COMPARE(f.stub.saveConfigCalls(), 1);
+	QTRY_VERIFY(!f.workspace->configEditor()->isSelectedFileSubscribed());
+	QTRY_VERIFY(!subBar->isVisible());
+	QTRY_VERIFY(!detachBanner->isVisible());
+	QTRY_VERIFY(subscribeBtn->isVisible());
+	QVERIFY2(warningSpy.isEmpty(), "ConfigDialog subscription UI emitted QML warnings");
 }
 QTEST_MAIN(TestMainWindow)
 #include "tst_main_window.moc"

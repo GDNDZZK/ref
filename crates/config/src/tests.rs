@@ -1626,3 +1626,245 @@ fn project_config_overrides_top_level_update() {
     assert!(!c.update.prerelease);
     assert!(!c.update.auto_download);
 }
+
+#[test]
+fn profiles_manifest_parse_and_defaults() {
+    let raw = r#"{
+  // active profile
+  "active": "  work.json  ",
+  "files": ["work.json", "alt.json",],
+  "subscriptions": [
+    {
+      /* defaults applied */
+      "file": "remote.json",
+      "url": "https://example.com/profile.json",
+    },
+  ],
+}"#;
+    let m = parse_profiles_manifest(raw).unwrap();
+    assert_eq!(m.active.as_deref(), Some("work.json"));
+    assert_eq!(m.files, vec!["work.json", "alt.json"]);
+    assert_eq!(m.subscriptions.len(), 1);
+    let sub = &m.subscriptions[0];
+    assert_eq!(sub.name, None);
+    assert_eq!(sub.file, "remote.json");
+    assert_eq!(sub.url, "https://example.com/profile.json");
+    assert!(!sub.auto_update);
+    assert_eq!(sub.interval_minutes, DEFAULT_SUBSCRIPTION_INTERVAL_MINUTES);
+    assert_eq!(sub.update_on_startup, None);
+
+    let blank = parse_profiles_manifest(r#"{"active": "   "}"#).unwrap();
+    assert_eq!(blank.active, None);
+
+    assert!(parse_profiles_manifest("[1, 2]").is_err());
+    assert!(parse_profiles_manifest(r#""str""#).is_err());
+    assert!(parse_profiles_manifest("{bad").is_err());
+}
+
+#[test]
+fn resolve_profile_path_handles_home_abs_and_rel() {
+    let t = TempDir::new();
+    let cfg = t.path().join("cfg");
+    let home = t.path().join("home");
+    let abs = t.path().join("abs/profile.json");
+
+    assert_eq!(resolve_profile_path(&cfg, Some(&home), "~"), home);
+    assert_eq!(resolve_profile_path(&cfg, None, "~"), PathBuf::from("~"));
+    assert_eq!(
+        resolve_profile_path(&cfg, Some(&home), "~/p.json"),
+        home.join("p.json")
+    );
+    assert_eq!(
+        resolve_profile_path(&cfg, None, "~/p.json"),
+        PathBuf::from("~/p.json")
+    );
+    assert_eq!(
+        resolve_profile_path(&cfg, Some(&home), r"~\sub\p.json"),
+        home.join(r"sub\p.json")
+    );
+    assert_eq!(
+        resolve_profile_path(&cfg, None, r"~\sub\p.json"),
+        PathBuf::from(r"~\sub\p.json")
+    );
+    assert_eq!(
+        resolve_profile_path(&cfg, Some(&home), abs.to_str().unwrap()),
+        abs
+    );
+    assert_eq!(
+        resolve_profile_path(&cfg, Some(&home), "work.json"),
+        cfg.join("work.json")
+    );
+}
+
+#[test]
+fn profiles_manifest_absent_keeps_default_ref_loading() {
+    let fx = Fx::new();
+    fx.write(
+        "home/.config/ref/ref.json",
+        r#"{"model": "p/from-ref", "small_model": "p/small-ref"}"#,
+    );
+    fx.write("home/.config/ref/ref.jsonc", r#"{"default_agent": "plan"}"#);
+
+    let c = fx.load();
+    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    assert_eq!(c.model, ModelRef::parse("p/from-ref"));
+    assert_eq!(c.small_model, ModelRef::parse("p/small-ref"));
+    assert_eq!(c.default_agent, "plan");
+    let ref_dir = fx.home().join(".config/ref");
+    assert_eq!(load_profiles_manifest(&ref_dir), Ok(None));
+}
+
+#[test]
+fn profiles_manifest_relative_active_skips_default_ref_files() {
+    let fx = Fx::new();
+    fx.write_global_config(r#"{"small_model": "p/compat"}"#);
+    fx.write(
+        "home/.config/ref/opencode.json",
+        r#"{"instructions": ["compat.md"]}"#,
+    );
+    fx.write(
+        "home/.config/ref/ref.json",
+        r#"{"model": "p/ignored-ref", "tui": {"from_ref": true}}"#,
+    );
+    fx.write(
+        "home/.config/ref/ref.jsonc",
+        r#"{"default_agent": "plan", "tui": {"from_refc": true}}"#,
+    );
+    fx.write(
+        "home/.config/ref/work.json",
+        r#"{"model": "p/work", "tui": {"from_work": true}}"#,
+    );
+    fx.write(
+        "home/.config/ref/profiles.json",
+        r#"{"active": "work.json"}"#,
+    );
+
+    let c = fx.load();
+    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    assert_eq!(c.model, ModelRef::parse("p/work"));
+    assert_eq!(c.small_model, ModelRef::parse("p/compat"));
+    assert_eq!(c.default_agent, "build");
+    assert_eq!(c.instructions, ["compat.md"]);
+    assert_eq!(c.tui, serde_json::json!({"from_work": true}));
+}
+
+#[test]
+fn profiles_manifest_home_and_abs_paths_resolve_file_substitutions() {
+    let fx = Fx::new();
+    fx.write("home/profiles/prompts/sys.txt", "  from home profile\n");
+    fx.write(
+        "home/profiles/home_active.json",
+        r#"{"agent": {"p1": {"prompt": "{file:./prompts/sys.txt}"}}}"#,
+    );
+    fx.write(
+        "home/.config/ref/profiles.json",
+        r#"{"active": "~/profiles/home_active.json"}"#,
+    );
+
+    let c = fx.load();
+    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    assert_eq!(c.agents["p1"].prompt, "from home profile");
+
+    fx.write("ext/prompts/abs.txt", "  from abs profile\n");
+    let abs_profile = fx.write(
+        "ext/abs_active.json",
+        r#"{"agent": {"p2": {"prompt": "{file:./prompts/abs.txt}"}}}"#,
+    );
+    let manifest = format!(
+        r#"{{"active": {}}}"#,
+        serde_json::to_string(&abs_profile).unwrap()
+    );
+    fx.write("home/.config/ref/profiles.json", &manifest);
+
+    let c = fx.load();
+    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    assert_eq!(c.agents["p2"].prompt, "from abs profile");
+}
+
+#[test]
+fn profiles_manifest_accepts_jsonc_comments_and_trailing_commas() {
+    let fx = Fx::new();
+    fx.write("home/.config/ref/ref.json", r#"{"model": "p/default"}"#);
+    fx.write("home/.config/ref/custom.jsonc", r#"{"model": "p/custom",}"#);
+    fx.write(
+        "home/.config/ref/profiles.json",
+        r#"{
+  // active profile
+  "active": "custom.jsonc", /* inline */
+  "files": ["custom.jsonc",],
+}"#,
+    );
+
+    let c = fx.load();
+    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    assert_eq!(c.model, ModelRef::parse("p/custom"));
+}
+
+#[test]
+fn profiles_manifest_missing_active_warns_without_fallback() {
+    let fx = Fx::new();
+    fx.write(
+        "home/.config/ref/ref.json",
+        r#"{"model": "p/should-not-load"}"#,
+    );
+    fx.write(
+        "home/.config/ref/ref.jsonc",
+        r#"{"small_model": "p/also-ignored"}"#,
+    );
+    fx.write(
+        "home/.config/ref/profiles.json",
+        r#"{"active": "missing.json"}"#,
+    );
+
+    let c = fx.load();
+    assert_eq!(c.model, None);
+    assert_eq!(c.small_model, None);
+    assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+    assert!(c.warnings[0].contains(PROFILES_FILE), "{:?}", c.warnings);
+    assert!(c.warnings[0].contains("missing.json"), "{:?}", c.warnings);
+    assert!(c.warnings[0].contains("not found"), "{:?}", c.warnings);
+}
+
+#[test]
+fn profiles_manifest_invalid_syntax_warns_and_falls_back() {
+    let fx = Fx::new();
+    fx.write("home/.config/ref/ref.json", r#"{"model": "p/fallback"}"#);
+    fx.write("home/.config/ref/profiles.json", r#"{"active": }"#);
+
+    let c = fx.load();
+    assert_eq!(c.model, ModelRef::parse("p/fallback"));
+    assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+    assert!(c.warnings[0].contains(PROFILES_FILE), "{:?}", c.warnings);
+}
+
+#[test]
+fn profiles_manifest_malformed_subscriptions_still_loads_active() {
+    let fx = Fx::new();
+    fx.write("home/.config/ref/ref.json", r#"{"model": "p/leak"}"#);
+    fx.write("home/.config/ref/work.json", r#"{"model": "p/work"}"#);
+    fx.write(
+        "home/.config/ref/profiles.json",
+        r#"{
+  // malformed subscription entry must not break active resolution
+  "active": "  work.json  ",
+  "subscriptions": [{"url": 123, "bad": true},],
+}"#,
+    );
+
+    let c = fx.load();
+    assert_eq!(c.model, ModelRef::parse("p/work"));
+    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+
+    let ref_dir = fx.home().join(".config/ref");
+    assert_eq!(load_active_profile(&ref_dir), Ok(Some("work.json".into())));
+    fx.write("home/.config/ref/profiles.json", r#"{"active": null}"#);
+    assert_eq!(load_active_profile(&ref_dir), Ok(None));
+    fx.write("home/.config/ref/profiles.json", r#"{"active": "   "}"#);
+    assert_eq!(load_active_profile(&ref_dir), Ok(None));
+    fx.write("home/.config/ref/profiles.json", r#"{}"#);
+    assert_eq!(load_active_profile(&ref_dir), Ok(None));
+    fx.write("home/.config/ref/profiles.json", r#"{"active": 42}"#);
+    assert!(load_active_profile(&ref_dir).is_err());
+    fx.write("home/.config/ref/profiles.json", r#"[]"#);
+    assert!(load_active_profile(&ref_dir).is_err());
+}

@@ -138,7 +138,7 @@ ref --server ws://127.0.0.1:7777 --token <token>
 
 | Path | Contents |
 |---|---|
-| `~/.config/ref/`, `~/.config/opencode/` | Configuration, including `ref.json` and numbered backup profiles `ref.json.<n>.bak` (mode 700 / 600 on Unix; leftover `*.tmp.json` files are cleaned up on `ref-server` start). See [Configuration](configuration.md#where-configuration-is-read-from). |
+| `~/.config/ref/`, `~/.config/opencode/` | Configuration, including `ref.json`, `profiles.json`, `subscriptions-state.json`, and legacy `ref.json.<n>.bak` profiles (mode 700 / 600 on Unix; leftover `*.tmp.json` files are cleaned up on `ref-server` start). See [Configuration](configuration.md#where-configuration-is-read-from). |
 | `~/.local/share/ref/sessions/` | Saved sessions. |
 | `~/.local/share/ref/ref.db` | SQLite session database; image attachments are persisted alongside messages in `ref.db` (no separate image directory). |
 | `~/.local/state/ref/instances/<pid>.json` | One file per running backend: port, token, `observer_token`, and settings. Readable only by you (mode 600). |

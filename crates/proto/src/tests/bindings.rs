@@ -20,6 +20,8 @@ fn export(cfg: &Config) {
     StashGroup::export_all(cfg).expect("StashGroup");
     ServerConfigInfo::export_all(cfg).expect("ServerConfigInfo");
     ConfigFilesInfo::export_all(cfg).expect("ConfigFilesInfo");
+    ConfigSubscription::export_all(cfg).expect("ConfigSubscription");
+    ConfigSubscriptionInput::export_all(cfg).expect("ConfigSubscriptionInput");
     McpServerStatus::export_all(cfg).expect("McpServerStatus");
     NamedImage::export_all(cfg).expect("NamedImage");
     InstanceInfo::export_all(cfg).expect("InstanceInfo");

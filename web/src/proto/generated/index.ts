@@ -4,6 +4,8 @@ export type { ClientFrame } from "./ClientFrame";
 export type { CommandInfo } from "./CommandInfo";
 export type { ConfigFileEntry } from "./ConfigFileEntry";
 export type { ConfigFilesInfo } from "./ConfigFilesInfo";
+export type { ConfigSubscription } from "./ConfigSubscription";
+export type { ConfigSubscriptionInput } from "./ConfigSubscriptionInput";
 export type { ContextUsage } from "./ContextUsage";
 export type { Delta } from "./Delta";
 export type { EditPreview } from "./EditPreview";
@@ -48,4 +50,4 @@ export type { UpdateStatusInfo } from "./UpdateStatusInfo";
 export type { Usage } from "./Usage";
 export type { JsonValue } from "./serde_json/JsonValue";
 
-export const PROTOCOL_VERSION = 6;
+export const PROTOCOL_VERSION = 7;

@@ -79,9 +79,15 @@ public:
 	QCoro::Task<Result<proto::ConfigFilesInfo>> createConfigFile(std::optional<QString> label,
 	                                                             bool cloneCurrent,
 	                                                             std::optional<QString> content = {},
-	                                                             std::optional<QString> cwd = {});
+	                                                             std::optional<QString> cwd = {},
+	                                                             std::optional<QString> file = {},
+	                                                             std::optional<proto::ConfigSubscriptionInput> subscription = {});
 	QCoro::Task<Result<proto::ConfigFilesInfo>> selectConfigFile(QString file, std::optional<QString> cwd = {});
 	QCoro::Task<Result<proto::ConfigFilesInfo>> deleteConfigFile(QString file, std::optional<QString> cwd = {});
+	QCoro::Task<Result<proto::ConfigFilesInfo>> setConfigSubscription(QString file,
+	                                                                  std::optional<proto::ConfigSubscriptionInput> subscription,
+	                                                                  std::optional<QString> cwd = {});
+	QCoro::Task<Result<proto::ConfigFilesInfo>> refreshConfigSubscription(QString file, std::optional<QString> cwd = {});
 	QCoro::Task<Result<QList<proto::SessionInfo>>> listSessions();
 	// Persisted sessions, newest first; of every directory when `cwd` is empty.
 	QCoro::Task<Result<QList<proto::SessionInfo>>> listHistory(QString cwd, int limit, QString creator = {}, QString query = {});

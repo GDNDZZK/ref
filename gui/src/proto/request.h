@@ -70,9 +70,15 @@ QJsonObject saveConfigFile(const QString& file, const QString& content, const st
 QJsonObject createConfigFile(const std::optional<QString>& label,
                              bool cloneCurrent,
                              const std::optional<QString>& content = {},
-                             const std::optional<QString>& cwd = {});
+                             const std::optional<QString>& cwd = {},
+                             const std::optional<QString>& file = {},
+                             const std::optional<ConfigSubscriptionInput>& subscription = {});
 QJsonObject selectConfigFile(const QString& file, const std::optional<QString>& cwd = {});
 QJsonObject deleteConfigFile(const QString& file, const std::optional<QString>& cwd = {});
+QJsonObject setConfigSubscription(const QString& file,
+                                  const std::optional<ConfigSubscriptionInput>& subscription,
+                                  const std::optional<QString>& cwd = {});
+QJsonObject refreshConfigSubscription(const QString& file, const std::optional<QString>& cwd = {});
 QJsonObject listBinaries(const QString& query, const std::optional<int>& limit = {});
 QJsonObject completeShell(const QString& cwd,
                           const QString& line,

@@ -1263,11 +1263,6 @@ $ARGUMENTS</translation>
         <translation>当前生效</translation>
     </message>
     <message>
-        <location filename="../src/app/ConfigDialog.qml" line="429"/>
-        <source>Backup</source>
-        <translation>备份</translation>
-    </message>
-    <message>
         <location filename="../src/app/ConfigDialog.qml" line="448"/>
         <source>Unsaved</source>
         <translation>未保存</translation>
@@ -1310,11 +1305,6 @@ $ARGUMENTS</translation>
         <translation>JSON</translation>
     </message>
     <message>
-        <location filename="../src/app/ConfigDialog.qml" line="610"/>
-        <source>New profile label (e.g. Work, Local vLLM)</source>
-        <translation>新配置档标签（如 Work、本地 vLLM）</translation>
-    </message>
-    <message>
         <location filename="../src/app/ConfigDialog.qml" line="625"/>
         <location filename="../src/app/ConfigDialog.qml" line="635"/>
         <source>Clone current</source>
@@ -1331,16 +1321,6 @@ $ARGUMENTS</translation>
         <location filename="../src/app/ConfigDialog.qml" line="1013"/>
         <source>Cancel</source>
         <translation>取消</translation>
-    </message>
-    <message>
-        <location filename="../src/app/ConfigDialog.qml" line="677"/>
-        <source>Delete %1? The newest backup (if any) will be promoted to active.</source>
-        <translation>删除 %1？最新的备份配置（若有）将提升为当前生效配置。</translation>
-    </message>
-    <message>
-        <location filename="../src/app/ConfigDialog.qml" line="678"/>
-        <source>Permanently delete backup profile %1?</source>
-        <translation>永久删除备份配置档 %1？</translation>
     </message>
     <message>
         <location filename="../src/app/ConfigDialog.qml" line="693"/>
@@ -1427,6 +1407,146 @@ $ARGUMENTS</translation>
         <location filename="../src/app/ConfigDialog.qml" line="1104"/>
         <source>Save</source>
         <translation>保存</translation>
+    </message>
+    <message>
+        <source>Auto · every %1m</source>
+        <translation>自动 · 每 %1 分钟</translation>
+    </message>
+    <message>
+        <source>Manual</source>
+        <translation>手动</translation>
+    </message>
+    <message>
+        <source>Updated %1</source>
+        <translation>上次更新 %1</translation>
+    </message>
+    <message>
+        <source>Checked %1</source>
+        <translation>上次检查 %1</translation>
+    </message>
+    <message>
+        <source>Refresh remote subscription</source>
+        <translation>刷新远程订阅配置</translation>
+    </message>
+    <message>
+        <source>Reload profile from disk</source>
+        <translation>从磁盘重新读取此配置</translation>
+    </message>
+    <message>
+        <source>(Active)</source>
+        <translation>（当前）</translation>
+    </message>
+    <message>
+        <source>URL</source>
+        <translation>URL</translation>
+    </message>
+    <message>
+        <source>External</source>
+        <translation>外部</translation>
+    </message>
+    <message>
+        <source>Subscription URL is required.</source>
+        <translation>请输入订阅 URL。</translation>
+    </message>
+    <message>
+        <source>Enter a valid http:// or https:// URL.</source>
+        <translation>请输入有效的 http:// 或 https:// 地址。</translation>
+    </message>
+    <message>
+        <source>Interval must be an integer of at least %1 minutes.</source>
+        <translation>更新间隔必须为至少 %1 分钟的整数。</translation>
+    </message>
+    <message>
+        <source>Subscribed</source>
+        <translation>已订阅</translation>
+    </message>
+    <message>
+        <source>Profile</source>
+        <translation>配置档</translation>
+    </message>
+    <message>
+        <source>Subscribe</source>
+        <translation>订阅 URL</translation>
+    </message>
+    <message>
+        <source>Remove external profile reference</source>
+        <translation>移除外部配置引用</translation>
+    </message>
+    <message>
+        <source>Local</source>
+        <translation>本地</translation>
+    </message>
+    <message>
+        <source>From URL</source>
+        <translation>从 URL 订阅</translation>
+    </message>
+    <message>
+        <source>Profile name (optional)</source>
+        <translation>配置名称（可选）</translation>
+    </message>
+    <message>
+        <source>File name, e.g. work.json (optional)</source>
+        <translation>文件名，如 work.json（可选）</translation>
+    </message>
+    <message>
+        <source>https://example.com/ref.json</source>
+        <translation>https://example.com/ref.json</translation>
+    </message>
+    <message>
+        <source>Display name (optional)</source>
+        <translation>显示名称（可选）</translation>
+    </message>
+    <message>
+        <source>File name, e.g. team.json (optional)</source>
+        <translation>文件名，如 team.json（可选）</translation>
+    </message>
+    <message>
+        <source>Auto-update</source>
+        <translation>自动更新</translation>
+    </message>
+    <message>
+        <source>Interval (min)</source>
+        <translation>间隔（分钟）</translation>
+    </message>
+    <message>
+        <source>m</source>
+        <translation>分钟</translation>
+    </message>
+    <message>
+        <source>Update on startup</source>
+        <translation>启动时更新</translation>
+    </message>
+    <message>
+        <source>Remove external profile %1? Only its entry in profiles.json is removed; the source file on disk is kept.</source>
+        <translation>从 profiles.json 移除外部配置引用 %1？不会删除磁盘上的源文件。</translation>
+    </message>
+    <message>
+        <source>Delete active profile %1? Another profile will become active.</source>
+        <translation>删除当前活跃配置 %1？将自动切换到其他配置。</translation>
+    </message>
+    <message>
+        <source>Delete active profile %1 and reset global configuration to defaults?</source>
+        <translation>删除当前活跃配置 %1 并将全局配置重置为默认值？</translation>
+    </message>
+    <message>
+        <source>Delete profile %1?</source>
+        <translation>删除配置 %1？</translation>
+    </message>
+    <message>
+        <source>Remove</source>
+        <translation>移除</translation>
+    </message>
+    <message>
+        <source>Edit</source>
+        <translation>编辑</translation>
+    </message>
+    <message>
+        <source>Unlink</source>
+        <translation>解除订阅</translation>
+    </message>
+    <message>
+        <source>Unsaved local changes — saving will detach this profile from its remote subscription.</source>
+        <translation>存在未保存的本地修改 — 保存后将自动解除远程订阅关联并转为本地配置。</translation>
     </message>
 </context>
 <context>
@@ -5729,6 +5849,50 @@ $ARGUMENTS</translation>
         <location filename="../src/workspace/config_editor_controller.cpp" line="1219"/>
         <source>Configuration reloaded</source>
         <translation>配置已重新加载</translation>
+    </message>
+    <message>
+        <source>Subscription URL is required.</source>
+        <translation>请输入订阅 URL。</translation>
+    </message>
+    <message>
+        <source>Enter a valid http:// or https:// URL.</source>
+        <translation>请输入有效的 http:// 或 https:// 地址。</translation>
+    </message>
+    <message>
+        <source>Interval must be an integer of at least %1 minutes.</source>
+        <translation>更新间隔必须为至少 %1 分钟的整数。</translation>
+    </message>
+    <message>
+        <source>Saved %1 and detached remote subscription — click Reload to apply</source>
+        <translation>已保存 %1 并解除远程订阅关联 — 点击“重新加载”生效</translation>
+    </message>
+    <message>
+        <source>Saved %1 and detached remote subscription</source>
+        <translation>已保存 %1 并解除远程订阅关联</translation>
+    </message>
+    <message>
+        <source>Created subscription profile %1</source>
+        <translation>已创建订阅配置 %1</translation>
+    </message>
+    <message>
+        <source>Subscription updated</source>
+        <translation>订阅设置已更新</translation>
+    </message>
+    <message>
+        <source>Detached from remote subscription — local file kept</source>
+        <translation>已解除远程订阅关联，本地文件已保留</translation>
+    </message>
+    <message>
+        <source>Refreshed subscription %1</source>
+        <translation>已刷新订阅 %1</translation>
+    </message>
+    <message>
+        <source>Removed reference to %1</source>
+        <translation>已移除 %1 的引用</translation>
+    </message>
+    <message>
+        <source>Reloaded %1</source>
+        <translation>已重新读取 %1</translation>
     </message>
 </context>
 <context>

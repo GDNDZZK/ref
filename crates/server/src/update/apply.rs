@@ -14,8 +14,9 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::http::build_http_client;
 use crate::hub::Hub;
-use crate::update::github::{GithubAsset, GithubRelease, build_http_client};
+use crate::update::github::{GithubAsset, GithubRelease};
 use crate::update::install::{InstallLayout, detect_install_layout};
 use crate::update::resume::{UpdateResultFile, write_result};
 use crate::util::write_atomic;

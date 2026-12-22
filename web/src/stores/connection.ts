@@ -21,7 +21,7 @@ import { keys } from '../net/keystore.ts'
 import { directServerUrl, webSocket, webSocketTransport } from '../net/transport.ts'
 import type { ServerInfo } from '../net/transport.ts'
 import { PROTOCOL_VERSION } from '../proto/generated'
-import type { ConfigFilesInfo, ServerConfigInfo } from '../proto/generated'
+import type { ConfigFilesInfo, ConfigSubscriptionInput, ServerConfigInfo } from '../proto/generated'
 import { useNoticesStore } from './notices.ts'
 import { useSettingsStore } from './settings.ts'
 
@@ -275,6 +275,8 @@ export const useConnectionStore = defineStore('connection', () => {
       label?: string
       cloneCurrent?: boolean
       content?: string
+      file?: string
+      subscription?: ConfigSubscriptionInput
       cwd?: string
     } = {},
   ): Promise<ConfigFilesInfo> {
@@ -291,6 +293,22 @@ export const useConnectionStore = defineStore('connection', () => {
 
   async function deleteConfigFile(file: string, cwd?: string): Promise<ConfigFilesInfo> {
     const info = await getApi().deleteConfigFile(file, cwd)
+    pushWarnings(info.warnings)
+    return info
+  }
+
+  async function setConfigSubscription(
+    file: string,
+    subscription: ConfigSubscriptionInput | null,
+    cwd?: string,
+  ): Promise<ConfigFilesInfo> {
+    const info = await getApi().setConfigSubscription(file, subscription, cwd)
+    pushWarnings(info.warnings)
+    return info
+  }
+
+  async function refreshConfigSubscription(file: string, cwd?: string): Promise<ConfigFilesInfo> {
+    const info = await getApi().refreshConfigSubscription(file, cwd)
     pushWarnings(info.warnings)
     return info
   }
@@ -366,6 +384,8 @@ export const useConnectionStore = defineStore('connection', () => {
     createConfigFile,
     selectConfigFile,
     deleteConfigFile,
+    setConfigSubscription,
+    refreshConfigSubscription,
     listBinaries,
     getApi,
     shutdownServer,

@@ -1,0 +1,6 @@
+{
+  "id": 71,
+  "op": "refresh_config_subscription",
+  "file": "ref.json",
+  "cwd": "/home/user/project"
+}

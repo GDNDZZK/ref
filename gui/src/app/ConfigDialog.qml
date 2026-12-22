@@ -3,7 +3,7 @@ import QtQuick
 import QtQuick.Controls
 import RefGui
 
-// Full graphical and raw JSONC editor for ref.json and ref.json.<n>.bak profiles.
+// Full graphical and raw JSONC editor for `profiles.json` profiles and remote subscriptions.
 FocusScope {
 	id: dialog
 	objectName: "configDialog"
@@ -15,7 +15,11 @@ FocusScope {
 	property string selectedCategory: "general"
 	property bool creatingNew: false
 	property bool confirmingDelete: false
-	// `{ type: "close" | "quitWindow" | "load" | "new" | "activate" | "reload", file?: string }` or null
+	property string createMode: "local" // "local" | "url"
+	property string createSubError: ""
+	property bool editingSubscription: false
+	property string editSubError: ""
+	// `{ type: "close" | "quitWindow" | "load" | "new" | "activate" | "reload" | "subscribe" | "unlinkSubscription", file?: string }` or null
 	property var pendingDirtyAction: null
 	property var continueAfterSave: null
 	property bool rawMutating: false
@@ -23,6 +27,52 @@ FocusScope {
 	property bool sectionHasPending: false
 
 	signal quitWindowConfirmed()
+
+	readonly property var intervalPresets: [15, 60, 360, 1440]
+	readonly property int defaultIntervalMinutes: 60
+	readonly property int minIntervalMinutes: 5
+
+	readonly property bool isExternalProfile: editor.selectedFileExternal
+	readonly property bool isSubscribedProfile: editor.selectedFileSubscribed
+	readonly property bool canDeleteProfile: editor.selectedFileExists || editor.selectedFileExternal || editor.files.length > 1
+	readonly property string selectedSubUrl: String(editor.selectedSubscription.url ?? "")
+	readonly property string selectedSubError: String(editor.selectedSubscription.lastError ?? "")
+	readonly property bool selectedSubAuto: Boolean(editor.selectedSubscription.autoUpdate)
+	readonly property int selectedSubInterval: {
+		const raw = Number(editor.selectedSubscription.intervalMinutes ?? defaultIntervalMinutes)
+		return (Number.isFinite(raw) && raw > 0) ? Math.trunc(raw) : defaultIntervalMinutes
+	}
+	readonly property string subscriptionScheduleText: !isSubscribedProfile
+		? ""
+		: (selectedSubAuto ? qsTr("Auto · every %1m").arg(selectedSubInterval) : qsTr("Manual"))
+	readonly property string subscriptionTimestampText: {
+		const updated = Number(editor.selectedSubscription.lastUpdatedAt ?? 0)
+		if (updated > 0)
+			return qsTr("Updated %1").arg(Format.relativeTime(updated))
+		const checked = Number(editor.selectedSubscription.lastCheckedAt ?? 0)
+		if (checked > 0)
+			return qsTr("Checked %1").arg(Format.relativeTime(checked))
+		return ""
+	}
+	readonly property string subscriptionTimestampFull: {
+		const updated = Number(editor.selectedSubscription.lastUpdatedAt ?? 0)
+		if (updated > 0)
+			return Format.fullDateTime(updated)
+		const checked = Number(editor.selectedSubscription.lastCheckedAt ?? 0)
+		if (checked > 0)
+			return Format.fullDateTime(checked)
+		return ""
+	}
+	readonly property string displayHeaderPath: {
+		const file = editor.selectedFile
+		const isAbs = file.startsWith("/") || /^[A-Za-z]:[\\/]/.test(file)
+		if (isExternalProfile || isAbs || editor.configDir === "")
+			return file
+		return editor.configDir + "/" + file
+	}
+	readonly property string reloadTooltipText: editor.selectedFileActive
+		? qsTr("Reload and apply active configuration")
+		: (isSubscribedProfile ? qsTr("Refresh remote subscription") : qsTr("Reload profile from disk"))
 
 	readonly property bool effectiveDirty: editor.dirty
 		|| (editor.mode === "visual" && (sectionHasPending || sectionHasError))
@@ -44,10 +94,14 @@ FocusScope {
 		const label = String(entry.label ?? "")
 		const summary = String(entry.summary ?? "")
 		const active = Boolean(entry.active)
-		const prefix = active ? "★ " : ""
-		const head = label !== "" ? (prefix + label + " (" + file + ")") : (prefix + file)
+		const isRemote = Boolean(entry.subscription && entry.subscription.url)
+		const isExternal = Boolean(entry.isExternal)
+		const base = label !== "" ? (label + " (" + file + ")") : file
+		const activeTag = active ? (" " + qsTr("(Active)")) : ""
+		const remoteTag = isRemote ? (" [" + qsTr("URL") + "]") : ""
+		const externalTag = isExternal ? (" [" + qsTr("External") + "]") : ""
 		return {
-			label: head,
+			label: base + activeTag + remoteTag + externalTag,
 			value: file,
 			description: summary
 		}
@@ -98,6 +152,117 @@ FocusScope {
 		Workspace.closeDialog()
 	}
 
+	function formatIntervalPreset(minutes) {
+		return minutes < 60 ? (minutes + "m") : (Math.round(minutes / 60) + "h")
+	}
+
+	function isValidSubscriptionUrl(raw) {
+		const trimmed = String(raw ?? "").trim()
+		if (trimmed === "" || /\s/.test(trimmed))
+			return false
+		return /^https?:\/\/[^\s/?#]+(\S*)$/i.test(trimmed)
+	}
+
+	function validateSubForm(urlText, autoUpdate, intervalField) {
+		const trimmed = String(urlText ?? "").trim()
+		if (trimmed === "")
+			return qsTr("Subscription URL is required.")
+		if (!isValidSubscriptionUrl(trimmed))
+			return qsTr("Enter a valid http:// or https:// URL.")
+		if (!autoUpdate)
+			return ""
+		if (intervalField.hasError
+				|| typeof intervalField.value !== "number"
+				|| !Number.isInteger(intervalField.value)
+				|| intervalField.value < minIntervalMinutes) {
+			return qsTr("Interval must be an integer of at least %1 minutes.").arg(minIntervalMinutes)
+		}
+		return ""
+	}
+
+	function resetCreateForm() {
+		createMode = "local"
+		createSubError = ""
+		newProfileLabelField.text = ""
+		newProfileFileField.text = ""
+		cloneProfileSwitch.checked = true
+		createSubUrlField.text = ""
+		createSubNameField.text = ""
+		createSubFileField.text = ""
+		createSubAutoSwitch.checked = true
+		createSubIntervalField.value = defaultIntervalMinutes
+		createSubIntervalField.resetState()
+		createSubStartupSwitch.checked = true
+	}
+
+	function resetEditSubForm() {
+		editSubError = ""
+		const sub = editor.selectedSubscription
+		let fallbackName = ""
+		for (let i = 0; i < editor.files.length; ++i) {
+			if (String(editor.files[i].file ?? "") === editor.selectedFile) {
+				fallbackName = String(editor.files[i].label ?? "")
+				break
+			}
+		}
+		editSubUrlField.text = String(sub.url ?? "")
+		editSubNameField.text = String(sub.name ?? "") !== "" ? String(sub.name) : fallbackName
+		editSubAutoSwitch.checked = sub.url ? Boolean(sub.autoUpdate) : true
+		const rawInterval = Number(sub.intervalMinutes ?? defaultIntervalMinutes)
+		editSubIntervalField.value = (Number.isFinite(rawInterval) && rawInterval >= minIntervalMinutes)
+			? Math.trunc(rawInterval)
+			: defaultIntervalMinutes
+		editSubIntervalField.resetState()
+		editSubStartupSwitch.checked = sub.url ? Boolean(sub.updateOnStartup) : true
+	}
+
+	function submitCreateProfile() {
+		focusSink.forceActiveFocus()
+		if (createMode === "url") {
+			const err = validateSubForm(createSubUrlField.text, createSubAutoSwitch.checked, createSubIntervalField)
+			if (err !== "") {
+				createSubError = err
+				return
+			}
+			createSubError = ""
+			const interval = (createSubAutoSwitch.checked && typeof createSubIntervalField.value === "number")
+				? Math.trunc(createSubIntervalField.value)
+				: defaultIntervalMinutes
+			creatingNew = false
+			editor.createSubscriptionProfile(
+				createSubUrlField.text,
+				createSubNameField.text,
+				createSubFileField.text,
+				createSubAutoSwitch.checked,
+				interval,
+				createSubStartupSwitch.checked)
+			return
+		}
+		creatingNew = false
+		editor.createProfile(newProfileLabelField.text, cloneProfileSwitch.checked, newProfileFileField.text)
+	}
+
+	function submitEditSubscription() {
+		focusSink.forceActiveFocus()
+		const err = validateSubForm(editSubUrlField.text, editSubAutoSwitch.checked, editSubIntervalField)
+		if (err !== "") {
+			editSubError = err
+			return
+		}
+		editSubError = ""
+		const interval = (editSubAutoSwitch.checked && typeof editSubIntervalField.value === "number")
+			? Math.trunc(editSubIntervalField.value)
+			: defaultIntervalMinutes
+		editingSubscription = false
+		editor.saveSubscription(
+			editor.selectedFile,
+			editSubUrlField.text,
+			editSubNameField.text,
+			editSubAutoSwitch.checked,
+			interval,
+			editSubStartupSwitch.checked)
+	}
+
 	function executeAction(action) {
 		if (!action)
 			return
@@ -110,22 +275,36 @@ FocusScope {
 		} else if (action.type === "load") {
 			creatingNew = false
 			confirmingDelete = false
+			editingSubscription = false
 			resetSectionSubEditors()
 			editor.loadFile(action.file)
 		} else if (action.type === "new") {
 			confirmingDelete = false
-			newProfileLabelField.text = ""
-			cloneProfileSwitch.checked = true
+			editingSubscription = false
+			resetCreateForm()
 			creatingNew = true
 			newProfileLabelField.inputItem.forceActiveFocus()
+		} else if (action.type === "subscribe") {
+			creatingNew = false
+			confirmingDelete = false
+			resetEditSubForm()
+			editingSubscription = true
+			editSubUrlField.inputItem.forceActiveFocus()
+		} else if (action.type === "unlinkSubscription") {
+			creatingNew = false
+			confirmingDelete = false
+			editingSubscription = false
+			editor.unlinkSubscription(action.file)
 		} else if (action.type === "activate") {
 			creatingNew = false
 			confirmingDelete = false
+			editingSubscription = false
 			resetSectionSubEditors()
 			editor.activateProfile(action.file)
 		} else if (action.type === "reload") {
 			creatingNew = false
 			confirmingDelete = false
+			editingSubscription = false
 			resetSectionSubEditors()
 			editor.reloadFromDisk()
 		}
@@ -136,6 +315,7 @@ FocusScope {
 		if (effectiveDirty) {
 			creatingNew = false
 			confirmingDelete = false
+			editingSubscription = false
 			pendingDirtyAction = action
 			return
 		}
@@ -241,6 +421,11 @@ FocusScope {
 				event.accepted = true
 				return
 			}
+			if (dialog.editingSubscription) {
+				dialog.editingSubscription = false
+				event.accepted = true
+				return
+			}
 			if (dialog.confirmingDelete) {
 				dialog.confirmingDelete = false
 				event.accepted = true
@@ -260,6 +445,8 @@ FocusScope {
 		target: dialog.editor
 		function onFilesChanged() {
 			profileSelect.value = dialog.editor.selectedFile
+			dialog.editingSubscription = false
+			dialog.confirmingDelete = false
 		}
 		function onRawTextChanged() {
 			if (!dialog.rawMutating && rawEditor.text !== dialog.editor.rawText) {
@@ -369,6 +556,57 @@ FocusScope {
 		}
 	}
 
+	component CompactActionButton: Rectangle {
+		id: compactBtn
+		property string text: ""
+		property string iconName: ""
+		property bool active: false
+		property bool danger: false
+		property int horizontalPadding: 9
+		signal clicked()
+
+		implicitWidth: compactRow.implicitWidth + 2 * horizontalPadding
+		implicitHeight: 28
+		radius: Theme.radiusSmall + 2
+		color: compactBtn.active
+			? Theme.userBubble
+			: (compactHover.hovered && compactBtn.enabled ? Theme.surfaceHover : Theme.surface)
+		border.width: 1
+		border.color: compactBtn.active
+			? Theme.userBubbleBorder
+			: (compactBtn.danger && compactHover.hovered && compactBtn.enabled ? Theme.errorBorder : Theme.border)
+		opacity: compactBtn.enabled ? 1 : Theme.disabledOpacity
+
+		Row {
+			id: compactRow
+			anchors.centerIn: parent
+			spacing: 5
+
+			Icon {
+				visible: compactBtn.iconName !== ""
+				anchors.verticalCenter: parent.verticalCenter
+				name: compactBtn.iconName
+				size: 16
+				color: compactBtn.danger ? Theme.dangerText : (compactBtn.active ? Theme.accentText : Theme.textMuted)
+			}
+
+			Text {
+				textFormat: Text.PlainText
+				visible: compactBtn.text !== ""
+				anchors.verticalCenter: parent.verticalCenter
+				text: compactBtn.text
+				color: compactBtn.danger ? Theme.dangerText : (compactBtn.active ? Theme.accentText : Theme.text)
+				font.pixelSize: Theme.smallFontSize
+			}
+		}
+
+		HoverHandler { id: compactHover; enabled: compactBtn.enabled; cursorShape: Qt.PointingHandCursor }
+		TapHandler { enabled: compactBtn.enabled; onTapped: compactBtn.clicked() }
+		Accessible.role: Accessible.Button
+		Accessible.name: compactBtn.text
+		Accessible.onPressAction: if (compactBtn.enabled) compactBtn.clicked()
+	}
+
 	Rectangle {
 		id: panel
 		objectName: "configDialogPanel"
@@ -430,8 +668,48 @@ FocusScope {
 							id: statusBadgeText
 							textFormat: Text.PlainText
 							anchors.centerIn: parent
-							text: dialog.editor.selectedFileActive ? qsTr("Active") : qsTr("Backup")
+							text: dialog.editor.selectedFileActive
+								? qsTr("Active")
+								: (dialog.isSubscribedProfile ? qsTr("Subscribed") : qsTr("Profile"))
 							color: dialog.editor.selectedFileActive ? Theme.successText : Theme.warningText
+							font.pixelSize: Theme.microFontSize
+						}
+					}
+
+					Rectangle {
+						visible: dialog.isSubscribedProfile && dialog.editor.selectedFileActive
+						anchors.verticalCenter: parent.verticalCenter
+						width: urlBadgeText.implicitWidth + 12
+						height: 20
+						radius: 10
+						color: Theme.codeBackground
+						border.color: Theme.border
+
+						Text {
+							id: urlBadgeText
+							textFormat: Text.PlainText
+							anchors.centerIn: parent
+							text: qsTr("URL")
+							color: Theme.infoText
+							font.pixelSize: Theme.microFontSize
+						}
+					}
+
+					Rectangle {
+						visible: dialog.isExternalProfile
+						anchors.verticalCenter: parent.verticalCenter
+						width: externalBadgeText.implicitWidth + 12
+						height: 20
+						radius: 10
+						color: Theme.codeBackground
+						border.color: Theme.border
+
+						Text {
+							id: externalBadgeText
+							textFormat: Text.PlainText
+							anchors.centerIn: parent
+							text: qsTr("External")
+							color: Theme.textMuted
 							font.pixelSize: Theme.microFontSize
 						}
 					}
@@ -459,9 +737,7 @@ FocusScope {
 						textFormat: Text.PlainText
 						anchors.verticalCenter: parent.verticalCenter
 						width: Math.max(0, parent.width - x)
-						text: dialog.editor.configDir !== ""
-							? (dialog.editor.configDir + "/" + dialog.editor.selectedFile)
-							: dialog.editor.selectedFile
+						text: dialog.displayHeaderPath
 						color: Theme.textMuted
 						font { family: Theme.monoFamily; pixelSize: Theme.smallFontSize }
 						elide: Text.ElideMiddle
@@ -541,17 +817,34 @@ FocusScope {
 						}
 					}
 
+					CompactActionButton {
+						objectName: "configSubscribeButton"
+						visible: !dialog.isSubscribedProfile
+						anchors.verticalCenter: parent.verticalCenter
+						iconName: "globe"
+						text: qsTr("Subscribe")
+						enabled: !dialog.editor.busy
+						onClicked: {
+							if (dialog.editingSubscription) {
+								dialog.editingSubscription = false
+								return
+							}
+							dialog.guardOrRun({ type: "subscribe" })
+						}
+					}
+
 					IconButton {
 						objectName: "configDeleteProfileButton"
 						anchors.verticalCenter: parent.verticalCenter
 						buttonSize: 32
 						iconName: "trash"
 						iconSize: 16
-						enabled: dialog.editor.selectedFileExists && !dialog.editor.busy
-						tooltipText: qsTr("Delete profile")
-						Accessible.name: qsTr("Delete profile")
+						enabled: dialog.canDeleteProfile && !dialog.editor.busy
+						tooltipText: dialog.isExternalProfile ? qsTr("Remove external profile reference") : qsTr("Delete profile")
+						Accessible.name: dialog.isExternalProfile ? qsTr("Remove external profile reference") : qsTr("Delete profile")
 						onClicked: {
 							dialog.creatingNew = false
+							dialog.editingSubscription = false
 							dialog.pendingDirtyAction = null
 							dialog.confirmingDelete = !dialog.confirmingDelete
 						}
@@ -564,8 +857,8 @@ FocusScope {
 						iconName: "retry"
 						iconSize: 16
 						enabled: !dialog.editor.busy
-						tooltipText: qsTr("Reload and apply active configuration")
-						Accessible.name: qsTr("Reload and apply active configuration")
+						tooltipText: dialog.reloadTooltipText
+						Accessible.name: dialog.reloadTooltipText
 						onClicked: dialog.guardOrRun({ type: "reload" })
 					}
 
@@ -595,69 +888,437 @@ FocusScope {
 				}
 			}
 
-			// Inline + New profile bar
+			// Inline + New profile bar (Local or From URL)
 			Rectangle {
 				visible: dialog.creatingNew
 				width: parent.width
-				height: visible ? 54 : 0
+				height: visible ? newBarColumn.implicitHeight + 20 : 0
 				color: Theme.codeBackground
 
 				Rectangle { width: parent.width; height: 1; color: Theme.border }
 
-				Item {
-					anchors { fill: parent; leftMargin: Theme.dialogPadding; rightMargin: Theme.dialogPadding }
+				Column {
+					id: newBarColumn
+					x: Theme.dialogPadding
+					y: 10
+					width: parent.width - 2 * Theme.dialogPadding
+					spacing: 10
 
-					DialogField {
-						id: newProfileLabelField
-						objectName: "newProfileLabelField"
-						anchors { left: parent.left; right: newBarRight.left; rightMargin: 12; verticalCenter: parent.verticalCenter }
-						placeholderText: qsTr("New profile label (e.g. Work, Local vLLM)")
-						onAccepted: {
-							dialog.editor.createProfile(newProfileLabelField.text, cloneProfileSwitch.checked)
-							dialog.creatingNew = false
-						}
-					}
+					Item {
+						width: parent.width
+						height: 30
 
-					Row {
-						id: newBarRight
-						anchors { right: parent.right; verticalCenter: parent.verticalCenter }
-						spacing: 8
-
-						Text {
-							textFormat: Text.PlainText
-							anchors.verticalCenter: parent.verticalCenter
-							text: qsTr("Clone current")
-							color: Theme.textMuted
-							font.pixelSize: Theme.smallFontSize
-						}
-
-						Switch {
-							id: cloneProfileSwitch
-							objectName: "newProfileCloneSwitch"
-							anchors.verticalCenter: parent.verticalCenter
-							checked: true
-							accessibleName: qsTr("Clone current")
-							onToggled: val => checked = val
-						}
-
-						DialogButton {
-							objectName: "confirmCreateProfileButton"
-							anchors.verticalCenter: parent.verticalCenter
-							small: true
-							kind: DialogButton.Primary
-							text: qsTr("Create")
-							onClicked: {
-								dialog.editor.createProfile(newProfileLabelField.text, cloneProfileSwitch.checked)
-								dialog.creatingNew = false
+						Segmented {
+							id: createModeTabs
+							objectName: "createModeTabs"
+							anchors { left: parent.left; verticalCenter: parent.verticalCenter }
+							width: 220
+							height: 28
+							model: [
+								{ text: qsTr("Local"), value: "local" },
+								{ text: qsTr("From URL"), value: "url" },
+							]
+							value: dialog.createMode
+							onActivated: modeVal => {
+								dialog.createMode = String(modeVal)
+								dialog.createSubError = ""
 							}
 						}
 
-						DialogButton {
-							anchors.verticalCenter: parent.verticalCenter
-							small: true
-							text: qsTr("Cancel")
-							onClicked: dialog.creatingNew = false
+						Row {
+							anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+							spacing: 6
+
+							DialogButton {
+								small: true
+								text: qsTr("Cancel")
+								onClicked: dialog.creatingNew = false
+							}
+
+							DialogButton {
+								objectName: "confirmCreateProfileButton"
+								small: true
+								kind: DialogButton.Primary
+								enabled: !dialog.editor.busy
+								text: qsTr("Create")
+								onClicked: dialog.submitCreateProfile()
+							}
 						}
+					}
+
+					// Local profile form
+					Item {
+						visible: dialog.createMode === "local"
+						width: parent.width
+						height: Theme.fieldHeight
+
+						DialogField {
+							id: newProfileLabelField
+							objectName: "newProfileLabelField"
+							anchors { left: parent.left; right: newProfileFileField.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
+							placeholderText: qsTr("Profile name (optional)")
+							onAccepted: dialog.submitCreateProfile()
+						}
+
+						DialogField {
+							id: newProfileFileField
+							objectName: "newProfileFileField"
+							width: Math.min(240, Math.round(parent.width * 0.3))
+							anchors { right: cloneWrap.left; rightMargin: 12; verticalCenter: parent.verticalCenter }
+							placeholderText: qsTr("File name, e.g. work.json (optional)")
+							onAccepted: dialog.submitCreateProfile()
+						}
+
+						Row {
+							id: cloneWrap
+							anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+							spacing: 8
+
+							Text {
+								textFormat: Text.PlainText
+								anchors.verticalCenter: parent.verticalCenter
+								text: qsTr("Clone current")
+								color: Theme.textMuted
+								font.pixelSize: Theme.smallFontSize
+							}
+
+							Switch {
+								id: cloneProfileSwitch
+								objectName: "newProfileCloneSwitch"
+								anchors.verticalCenter: parent.verticalCenter
+								checked: true
+								accessibleName: qsTr("Clone current")
+								onToggled: val => checked = val
+							}
+						}
+					}
+
+					// Remote subscription form
+					Column {
+						visible: dialog.createMode === "url"
+						width: parent.width
+						spacing: 8
+
+						Item {
+							width: parent.width
+							height: Theme.fieldHeight
+
+							DialogField {
+								id: createSubUrlField
+								objectName: "createSubUrlField"
+								anchors { left: parent.left; right: createSubNameField.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
+								placeholderText: qsTr("https://example.com/ref.json")
+								onEdited: dialog.createSubError = ""
+								onAccepted: dialog.submitCreateProfile()
+							}
+
+							DialogField {
+								id: createSubNameField
+								objectName: "createSubNameField"
+								width: Math.min(190, Math.round(parent.width * 0.24))
+								anchors { right: createSubFileField.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
+								placeholderText: qsTr("Display name (optional)")
+								onAccepted: dialog.submitCreateProfile()
+							}
+
+							DialogField {
+								id: createSubFileField
+								objectName: "createSubFileField"
+								width: Math.min(200, Math.round(parent.width * 0.24))
+								anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+								placeholderText: qsTr("File name, e.g. team.json (optional)")
+								onAccepted: dialog.submitCreateProfile()
+							}
+						}
+
+						Flow {
+							width: parent.width
+							spacing: 10
+
+							Row {
+								height: Theme.fieldHeight
+								spacing: 8
+
+								Text {
+									textFormat: Text.PlainText
+									anchors.verticalCenter: parent.verticalCenter
+									text: qsTr("Auto-update")
+									color: Theme.textMuted
+									font.pixelSize: Theme.smallFontSize
+								}
+
+								Switch {
+									id: createSubAutoSwitch
+									objectName: "createSubAutoSwitch"
+									anchors.verticalCenter: parent.verticalCenter
+									checked: true
+									accessibleName: qsTr("Auto-update")
+									onToggled: val => {
+										checked = val
+										dialog.createSubError = ""
+									}
+								}
+							}
+
+							Row {
+								visible: createSubAutoSwitch.checked
+								height: Theme.fieldHeight
+								spacing: 4
+
+								Repeater {
+									model: dialog.intervalPresets
+
+									CompactActionButton {
+										required property int modelData
+										anchors.verticalCenter: parent.verticalCenter
+										horizontalPadding: 8
+										text: dialog.formatIntervalPreset(modelData)
+										active: createSubIntervalField.value === modelData
+										onClicked: {
+											createSubIntervalField.value = modelData
+											createSubIntervalField.resetState()
+											dialog.createSubError = ""
+										}
+									}
+								}
+							}
+
+							Row {
+								visible: createSubAutoSwitch.checked
+								height: Math.max(Theme.fieldHeight, createSubIntervalField.implicitHeight)
+
+								Text {
+									textFormat: Text.PlainText
+									anchors.verticalCenter: parent.verticalCenter
+									text: qsTr("Interval (min)")
+									color: Theme.textMuted
+									font.pixelSize: Theme.smallFontSize
+								}
+
+								NumberField {
+									id: createSubIntervalField
+									objectName: "createSubIntervalField"
+									width: 112
+									anchors.verticalCenter: parent.verticalCenter
+									value: dialog.defaultIntervalMinutes
+									minimum: dialog.minIntervalMinutes
+									step: 5
+									suffix: qsTr("m")
+									onValueModified: dialog.createSubError = ""
+								}
+							}
+
+							Row {
+								visible: createSubAutoSwitch.checked
+								height: Theme.fieldHeight
+								spacing: 8
+
+								Text {
+									textFormat: Text.PlainText
+									anchors.verticalCenter: parent.verticalCenter
+									text: qsTr("Update on startup")
+									color: Theme.textMuted
+									font.pixelSize: Theme.smallFontSize
+								}
+
+								Switch {
+									id: createSubStartupSwitch
+									objectName: "createSubStartupSwitch"
+									anchors.verticalCenter: parent.verticalCenter
+									checked: true
+									accessibleName: qsTr("Update on startup")
+									onToggled: val => checked = val
+								}
+							}
+						}
+
+						Text {
+							id: createSubErrorText
+							objectName: "createSubErrorText"
+							textFormat: Text.PlainText
+							visible: dialog.createSubError !== ""
+							width: parent.width
+							text: dialog.createSubError
+							color: Theme.dangerText
+							font.pixelSize: Theme.smallFontSize
+							wrapMode: Text.Wrap
+						}
+					}
+				}
+			}
+
+			// Inline Subscribe / Edit Subscription bar
+			Rectangle {
+				objectName: "configSubEditorBar"
+				visible: dialog.editingSubscription
+				width: parent.width
+				height: visible ? editSubColumn.implicitHeight + 20 : 0
+				color: Theme.codeBackground
+
+				Rectangle { width: parent.width; height: 1; color: Theme.border }
+
+				Column {
+					id: editSubColumn
+					x: Theme.dialogPadding
+					y: 10
+					width: parent.width - 2 * Theme.dialogPadding
+					spacing: 8
+
+					Item {
+						width: parent.width
+						height: Theme.fieldHeight
+
+						DialogField {
+							id: editSubUrlField
+							objectName: "editSubUrlField"
+							anchors { left: parent.left; right: editSubNameField.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
+							placeholderText: qsTr("https://example.com/ref.json")
+							onEdited: dialog.editSubError = ""
+							onAccepted: dialog.submitEditSubscription()
+						}
+
+						DialogField {
+							id: editSubNameField
+							objectName: "editSubNameField"
+							width: Math.min(200, Math.round(parent.width * 0.24))
+							anchors { right: editSubBtns.left; rightMargin: 10; verticalCenter: parent.verticalCenter }
+							placeholderText: qsTr("Display name (optional)")
+							onAccepted: dialog.submitEditSubscription()
+						}
+
+						Row {
+							id: editSubBtns
+							anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+							spacing: 6
+
+							DialogButton {
+								small: true
+								text: qsTr("Cancel")
+								onClicked: dialog.editingSubscription = false
+							}
+
+							DialogButton {
+								objectName: "confirmSaveSubButton"
+								small: true
+								kind: DialogButton.Primary
+								enabled: !dialog.editor.busy
+								text: qsTr("Save")
+								onClicked: dialog.submitEditSubscription()
+							}
+						}
+					}
+
+					Flow {
+						width: parent.width
+						spacing: 10
+
+						Row {
+							height: Theme.fieldHeight
+							spacing: 8
+
+							Text {
+								textFormat: Text.PlainText
+								anchors.verticalCenter: parent.verticalCenter
+								text: qsTr("Auto-update")
+								color: Theme.textMuted
+								font.pixelSize: Theme.smallFontSize
+							}
+
+							Switch {
+								id: editSubAutoSwitch
+								objectName: "editSubAutoSwitch"
+								anchors.verticalCenter: parent.verticalCenter
+								checked: true
+								accessibleName: qsTr("Auto-update")
+								onToggled: val => {
+									checked = val
+									dialog.editSubError = ""
+								}
+							}
+						}
+
+						Row {
+							visible: editSubAutoSwitch.checked
+							height: Theme.fieldHeight
+							spacing: 4
+
+							Repeater {
+								model: dialog.intervalPresets
+
+								CompactActionButton {
+									required property int modelData
+									anchors.verticalCenter: parent.verticalCenter
+									horizontalPadding: 8
+									text: dialog.formatIntervalPreset(modelData)
+									active: editSubIntervalField.value === modelData
+									onClicked: {
+										editSubIntervalField.value = modelData
+										editSubIntervalField.resetState()
+										dialog.editSubError = ""
+									}
+								}
+							}
+						}
+
+						Row {
+							visible: editSubAutoSwitch.checked
+							height: Math.max(Theme.fieldHeight, editSubIntervalField.implicitHeight)
+
+							Text {
+								textFormat: Text.PlainText
+								anchors.verticalCenter: parent.verticalCenter
+								text: qsTr("Interval (min)")
+								color: Theme.textMuted
+								font.pixelSize: Theme.smallFontSize
+							}
+
+							NumberField {
+								id: editSubIntervalField
+								objectName: "editSubIntervalField"
+								width: 112
+								anchors.verticalCenter: parent.verticalCenter
+								value: dialog.defaultIntervalMinutes
+								minimum: dialog.minIntervalMinutes
+								step: 5
+								suffix: qsTr("m")
+								onValueModified: dialog.editSubError = ""
+							}
+						}
+
+						Row {
+							visible: editSubAutoSwitch.checked
+							height: Theme.fieldHeight
+							spacing: 8
+
+							Text {
+								textFormat: Text.PlainText
+								anchors.verticalCenter: parent.verticalCenter
+								text: qsTr("Update on startup")
+								color: Theme.textMuted
+								font.pixelSize: Theme.smallFontSize
+							}
+
+							Switch {
+								id: editSubStartupSwitch
+								objectName: "editSubStartupSwitch"
+								anchors.verticalCenter: parent.verticalCenter
+								checked: true
+								accessibleName: qsTr("Update on startup")
+								onToggled: val => checked = val
+							}
+						}
+					}
+
+					Text {
+						id: editSubErrorText
+						objectName: "editSubErrorText"
+						textFormat: Text.PlainText
+						visible: dialog.editSubError !== ""
+						width: parent.width
+						text: dialog.editSubError
+						color: Theme.dangerText
+						font.pixelSize: Theme.smallFontSize
+						wrapMode: Text.Wrap
 					}
 				}
 			}
@@ -666,7 +1327,7 @@ FocusScope {
 			Rectangle {
 				visible: dialog.confirmingDelete
 				width: parent.width
-				height: visible ? 50 : 0
+				height: visible ? Math.max(50, deletePromptLabel.implicitHeight + 20) : 0
 				color: Theme.errorSurface
 
 				Rectangle { width: parent.width; height: 1; color: Theme.errorBorder }
@@ -675,14 +1336,19 @@ FocusScope {
 					anchors { fill: parent; leftMargin: Theme.dialogPadding; rightMargin: Theme.dialogPadding }
 
 					Text {
+						id: deletePromptLabel
 						textFormat: Text.PlainText
 						anchors { left: parent.left; right: delBarBtns.left; rightMargin: 12; verticalCenter: parent.verticalCenter }
-						text: dialog.editor.selectedFileActive
-							? qsTr("Delete %1? The newest backup (if any) will be promoted to active.").arg(dialog.editor.selectedFile)
-							: qsTr("Permanently delete backup profile %1?").arg(dialog.editor.selectedFile)
+						text: dialog.isExternalProfile
+							? qsTr("Remove external profile %1? Only its entry in profiles.json is removed; the source file on disk is kept.").arg(dialog.editor.selectedFile)
+							: (dialog.editor.selectedFileActive
+								? (dialog.editor.files.length > 1
+									? qsTr("Delete active profile %1? Another profile will become active.").arg(dialog.editor.selectedFile)
+									: qsTr("Delete active profile %1 and reset global configuration to defaults?").arg(dialog.editor.selectedFile))
+								: qsTr("Delete profile %1?").arg(dialog.editor.selectedFile))
 						color: Theme.dangerText
 						font.pixelSize: Theme.smallFontSize
-						elide: Text.ElideRight
+						wrapMode: Text.Wrap
 					}
 
 					Row {
@@ -694,7 +1360,7 @@ FocusScope {
 							objectName: "confirmDeleteProfileButton"
 							small: true
 							kind: DialogButton.Danger
-							text: qsTr("Delete")
+							text: dialog.isExternalProfile ? qsTr("Remove") : qsTr("Delete")
 							onClicked: {
 								dialog.confirmingDelete = false
 								dialog.resetSectionSubEditors()
@@ -711,6 +1377,158 @@ FocusScope {
 				}
 			}
 
+			// Remote subscription status bar
+			Rectangle {
+				objectName: "configSubscriptionBar"
+				visible: !dialog.editor.loading && dialog.isSubscribedProfile
+				width: parent.width
+				height: visible ? subBarColumn.implicitHeight + 16 : 0
+				color: Theme.codeBackground
+
+				Rectangle { width: parent.width; height: 1; color: Theme.border }
+
+				Column {
+					id: subBarColumn
+					x: Theme.dialogPadding
+					y: 8
+					width: parent.width - 2 * Theme.dialogPadding
+					spacing: 6
+
+					Item {
+						id: subMainItem
+						width: parent.width
+						height: Math.max(28, subMetaRow.implicitHeight)
+
+						Row {
+							id: subMetaRow
+							anchors { left: parent.left; right: subActionsRow.left; rightMargin: 10; verticalCenter: parent.verticalCenter }
+							spacing: 8
+
+							Icon {
+								id: subGlobeIcon
+								anchors.verticalCenter: parent.verticalCenter
+								name: "globe"
+								size: 16
+								color: Theme.infoText
+							}
+
+							Item {
+								anchors.verticalCenter: parent.verticalCenter
+								width: Math.max(80, Math.min(subUrlLabel.implicitWidth, subMainItem.width - subActionsRow.width - subGlobeIcon.width - subScheduleBadge.width - (subTimeWrap.visible ? subTimeWrap.width + 8 : 0) - 34))
+								height: subUrlLabel.implicitHeight
+
+								Text {
+									id: subUrlLabel
+									textFormat: Text.PlainText
+									width: parent.width
+									text: dialog.selectedSubUrl
+									color: Theme.text
+									font { family: Theme.monoFamily; pixelSize: Theme.smallFontSize }
+									elide: Text.ElideMiddle
+								}
+
+								HoverHandler { id: subUrlHover }
+								PlainToolTip {
+									parent: subUrlLabel
+									visible: subUrlHover.hovered && dialog.selectedSubUrl !== ""
+									text: dialog.selectedSubUrl
+									delay: 300
+								}
+							}
+
+							Rectangle {
+								id: subScheduleBadge
+								anchors.verticalCenter: parent.verticalCenter
+								width: subScheduleLabel.implicitWidth + 12
+								height: 20
+								radius: 10
+								color: Theme.surface
+								border.color: Theme.border
+
+								Text {
+									id: subScheduleLabel
+									textFormat: Text.PlainText
+									anchors.centerIn: parent
+									text: dialog.subscriptionScheduleText
+									color: Theme.textMuted
+									font.pixelSize: Theme.microFontSize
+								}
+							}
+
+							Item {
+								id: subTimeWrap
+								visible: dialog.subscriptionTimestampText !== ""
+								anchors.verticalCenter: parent.verticalCenter
+								width: subTimeLabel.implicitWidth
+								height: subTimeLabel.implicitHeight
+
+								Text {
+									id: subTimeLabel
+									textFormat: Text.PlainText
+									text: dialog.subscriptionTimestampText
+									color: Theme.textMuted
+									font.pixelSize: Theme.smallFontSize
+								}
+
+								HoverHandler { id: subTimeHover }
+								PlainToolTip {
+									parent: subTimeLabel
+									visible: subTimeHover.hovered && dialog.subscriptionTimestampFull !== ""
+									text: dialog.subscriptionTimestampFull
+									delay: 300
+								}
+							}
+						}
+
+						Row {
+							id: subActionsRow
+							anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+							spacing: 6
+
+							CompactActionButton {
+								objectName: "configSubscriptionEditButton"
+								iconName: "pencil"
+								text: qsTr("Edit")
+								enabled: !dialog.editor.busy
+								onClicked: dialog.guardOrRun({ type: "subscribe" })
+							}
+
+							CompactActionButton {
+								objectName: "configSubscriptionUnlinkButton"
+								danger: true
+								text: qsTr("Unlink")
+								enabled: !dialog.editor.busy
+								onClicked: dialog.guardOrRun({ type: "unlinkSubscription", file: dialog.editor.selectedFile })
+							}
+						}
+					}
+
+					Row {
+						objectName: "configSubscriptionErrorRow"
+						visible: dialog.selectedSubError !== ""
+						width: parent.width
+						spacing: 6
+
+						Icon {
+							anchors.top: parent.top
+							anchors.topMargin: 1
+							name: "error"
+							size: 16
+							color: Theme.dangerText
+						}
+
+						Text {
+							textFormat: Text.PlainText
+							width: Math.max(0, parent.width - 22)
+							text: dialog.selectedSubError
+							color: Theme.dangerText
+							font.pixelSize: Theme.smallFontSize
+							wrapMode: Text.Wrap
+						}
+					}
+				}
+			}
+
 			// Override & diagnostic banners
 			Column {
 				id: bannersColumn
@@ -719,6 +1537,13 @@ FocusScope {
 				topPadding: visibleChildren.length > 0 ? 4 : 0
 				bottomPadding: visibleChildren.length > 0 ? 8 : 0
 				spacing: 6
+
+				StatusBanner {
+					objectName: "configDetachWarningBanner"
+					visible: !dialog.editor.loading && dialog.isSubscribedProfile && dialog.effectiveDirty
+					tone: "warn"
+					message: qsTr("Unsaved local changes — saving will detach this profile from its remote subscription.")
+				}
 
 				StatusBanner {
 					visible: dialog.editor.hasJsoncOverride

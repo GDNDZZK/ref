@@ -1,0 +1,148 @@
+//! Shared outbound HTTP client builder honoring global `ProxyConfig`.
+
+use anyhow::{Result, anyhow, bail};
+use ref_config::ProxyConfig;
+use reqwest::Url;
+use std::time::Duration;
+
+const API_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn is_loopback(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn validate_proxy_url(raw: &str) -> Result<Url> {
+    let url = Url::parse(raw).map_err(|e| anyhow!("invalid proxy URL: {e}"))?;
+    if !matches!(
+        url.scheme(),
+        "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
+    ) {
+        bail!("unsupported proxy scheme {:?}", url.scheme());
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        bail!("proxy URL must include a non-empty host");
+    }
+    Ok(url)
+}
+
+fn redact_proxy_url(url: &Url) -> String {
+    if url.username().is_empty() && url.password().is_none() {
+        return url.to_string();
+    }
+    let mut redacted = url.clone();
+    if !url.username().is_empty() {
+        let _ = redacted.set_username("***");
+    }
+    if url.password().is_some() {
+        let _ = redacted.set_password(Some("***"));
+    }
+    redacted.to_string()
+}
+
+pub(crate) fn resolve_desktop_proxy(
+    target_url: &Url,
+    proxy: &ProxyConfig,
+) -> Option<ref_sys::proxy::SystemProxy> {
+    match proxy {
+        ProxyConfig::System if !is_loopback(target_url) => ref_sys::proxy::linux_desktop_proxy(),
+        _ => None,
+    }
+}
+
+fn apply_system_proxy(
+    mut builder: reqwest::ClientBuilder,
+    sys_proxy: &ref_sys::proxy::SystemProxy,
+) -> reqwest::ClientBuilder {
+    let no_proxy = sys_proxy
+        .no_proxy_csv()
+        .as_deref()
+        .and_then(reqwest::NoProxy::from_string);
+    if let Some(url) = &sys_proxy.http {
+        match reqwest::Proxy::http(url) {
+            Ok(p) => builder = builder.proxy(p.no_proxy(no_proxy.clone())),
+            Err(e) => tracing::warn!(
+                "http: ignoring invalid system HTTP proxy: {}",
+                e.without_url()
+            ),
+        }
+    }
+    if let Some(url) = &sys_proxy.https {
+        match reqwest::Proxy::https(url) {
+            Ok(p) => builder = builder.proxy(p.no_proxy(no_proxy.clone())),
+            Err(e) => tracing::warn!(
+                "http: ignoring invalid system HTTPS proxy: {}",
+                e.without_url()
+            ),
+        }
+    }
+    if let Some(url) = &sys_proxy.all {
+        match reqwest::Proxy::all(url) {
+            Ok(p) => builder = builder.proxy(p.no_proxy(no_proxy.clone())),
+            Err(e) => tracing::warn!(
+                "http: ignoring invalid system ALL proxy: {}",
+                e.without_url()
+            ),
+        }
+    }
+    builder
+}
+
+/// Builds a `reqwest::Client` using an already-resolved desktop proxy snapshot.
+pub(crate) fn build_http_client_with_desktop_proxy(
+    target_url: &Url,
+    proxy: &ProxyConfig,
+    request_timeout: Option<Duration>,
+    desktop_proxy: Option<&ref_sys::proxy::SystemProxy>,
+) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(API_CONNECT_TIMEOUT)
+        .user_agent(format!("ref/{}", ref_proto::APP_VERSION));
+    if let Some(t) = request_timeout {
+        builder = builder.timeout(t);
+    }
+    if is_loopback(target_url) {
+        builder = builder.no_proxy();
+    } else {
+        match proxy {
+            ProxyConfig::System => {
+                if let Some(desktop) = desktop_proxy {
+                    builder = apply_system_proxy(builder, desktop);
+                }
+            }
+            ProxyConfig::Direct => {
+                builder = builder.no_proxy();
+            }
+            ProxyConfig::Custom(raw) => {
+                let proxy_url = validate_proxy_url(raw)?;
+                let redacted = redact_proxy_url(&proxy_url);
+                let req_proxy = reqwest::Proxy::all(proxy_url)
+                    .map_err(|e| anyhow!("invalid proxy {redacted}: {}", e.without_url()))?;
+                builder = builder.no_proxy().proxy(req_proxy);
+            }
+            ProxyConfig::Invalid(reason) => {
+                bail!("invalid proxy configuration: {reason}");
+            }
+        }
+    }
+    builder
+        .build()
+        .map_err(|e| anyhow!("building HTTP client: {}", e.without_url()))
+}
+
+/// Builds a `reqwest::Client` honoring top-level `ProxyConfig` (failing closed on `Invalid`).
+pub(crate) fn build_http_client(
+    target_url: &Url,
+    proxy: &ProxyConfig,
+    request_timeout: Option<Duration>,
+) -> Result<reqwest::Client> {
+    let desktop_proxy = resolve_desktop_proxy(target_url, proxy);
+    build_http_client_with_desktop_proxy(target_url, proxy, request_timeout, desktop_proxy.as_ref())
+}

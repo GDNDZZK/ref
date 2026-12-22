@@ -256,6 +256,7 @@ async fn serve(cli: Cli) -> anyhow::Result<()> {
 
     let hub = running.hub.clone();
     ref_server::update::spawn_startup_check(hub.clone());
+    ref_server::subscriptions::spawn_auto_update_loop(hub.clone(), hub.shutdown.clone());
     let mut signals = StopSignals::new()?;
     tokio::select! {
         _ = hub.shutdown.cancelled() => {}

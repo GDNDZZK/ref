@@ -1,19 +1,17 @@
 //! Config file discovery, substitution, layering and merging.
 
 use crate::markdown;
+use crate::profiles::{self, PROFILES_FILE};
 use crate::{Config, PermissionRules, parse};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Global config file names tried (in order) in every global config dir.
-const GLOBAL_FILES: &[&str] = &[
-    "opencode.json",
-    "opencode.jsonc",
-    "config.json",
-    "ref.json",
-    "ref.jsonc",
-];
+/// Compatible opencode global config file names tried (in order) in every global config dir.
+const GLOBAL_COMPAT_FILES: &[&str] = &["opencode.json", "opencode.jsonc", "config.json"];
+
+/// Default ref global config file names tried when no profile is active.
+const GLOBAL_REF_FILES: &[&str] = &["ref.json", "ref.jsonc"];
 
 /// Config keys shared between loading (layers) and parsing (typed config).
 pub(crate) const KEY_AGENT: &str = "agent";
@@ -109,9 +107,7 @@ pub fn load_in(
         }
         push_dir(&mut global_config_dirs, dir);
         push_dir(&mut config_dirs, dir);
-        for f in GLOBAL_FILES {
-            load_file(&mut ctx, &dir.join(f), &mut layers);
-        }
+        load_global_dir(&mut ctx, dir, &mut layers);
         load_markdown(&mut ctx, dir, &mut layers);
     }
 
@@ -154,6 +150,34 @@ pub fn load_in(
     cfg.project_root = project_root.map(Path::to_path_buf);
     cfg.warnings = ctx.warnings;
     cfg
+}
+
+fn load_global_dir(ctx: &mut Ctx, dir: &Path, layers: &mut Vec<Layer>) {
+    for f in GLOBAL_COMPAT_FILES {
+        load_file(ctx, &dir.join(f), layers);
+    }
+    let active = match profiles::load_active_profile(dir) {
+        Ok(active) => active,
+        Err(err) => {
+            ctx.warn(format!("{PROFILES_FILE}: {err}"));
+            None
+        }
+    };
+    let Some(active_raw) = active else {
+        for f in GLOBAL_REF_FILES {
+            load_file(ctx, &dir.join(f), layers);
+        }
+        return;
+    };
+    let active_path = profiles::resolve_profile_path(dir, ctx.home, &active_raw);
+    if active_path.is_file() {
+        load_file(ctx, &active_path, layers);
+    } else {
+        ctx.warn(format!(
+            "{PROFILES_FILE}: active config file \"{}\" not found",
+            active_path.display()
+        ));
+    }
 }
 
 fn push_existing_files(out: &mut Vec<PathBuf>, dir: &Path, names: &[String]) {

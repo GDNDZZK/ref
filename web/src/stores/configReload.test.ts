@@ -46,6 +46,7 @@ const SAMPLE_FILES: ConfigFilesInfo = {
       summary: '1 provider',
       modified_at: 1,
       size: 20,
+      is_external: false,
     },
   ],
   selected_file: 'ref.json',

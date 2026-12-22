@@ -138,7 +138,7 @@ ref --server ws://127.0.0.1:7777 --token <token>
 
 | 路径 | 内容 |
 |---|---|
-| `~/.config/ref/`, `~/.config/opencode/` | 配置目录，含 `ref.json` 及编号备份方案 `ref.json.<n>.bak`（Unix 下目录权限 700、文件权限 600；`ref-server` 启动时会自动清理残留的 `*.tmp.json` 文件）。参见[配置](configuration.zh-CN.md#配置文件的读取位置)。 |
+| `~/.config/ref/`, `~/.config/opencode/` | 配置目录，含 `ref.json`、`profiles.json`、`subscriptions-state.json` 及兼容保留的旧版 `ref.json.<n>.bak` 方案（Unix 下目录权限 700、文件权限 600；`ref-server` 启动时会自动清理残留的 `*.tmp.json` 文件）。参见[配置](configuration.zh-CN.md#配置文件的读取位置)。 |
 | `~/.local/share/ref/sessions/` | 保存的会话。 |
 | `~/.local/share/ref/ref.db` | SQLite 会话数据库；图片附件随消息持久化在 `ref.db` 中（无单独图片目录）。 |
 | `~/.local/state/ref/instances/<pid>.json` | 每个运行中的后端一个文件：端口、令牌、`observer_token` 和设置。只有你自己可读（权限 600）。 |

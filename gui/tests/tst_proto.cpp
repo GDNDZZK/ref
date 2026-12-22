@@ -98,7 +98,7 @@ void checkResponseResult(const QString& name, const QJsonObject& result)
 	{
 		QVERIFY(parseReloadConfigResult(result));
 	}
-	else if(name == u"response_get_config_files")
+	else if(name == u"response_get_config_files" || name == u"response_set_config_subscription" || name == u"response_refresh_config_subscription")
 	{
 		QVERIFY(parseConfigFilesResult(result));
 	}
@@ -301,6 +301,24 @@ private slots:
 		QCOMPARE(request::saveConfigFile(u"ref.json"_s, u"{\n  \"$name\": \"Work\",\n  \"model\": \"anthropic/claude-sonnet-4\"\n}\n"_s, u"/home/user/project"_s),
 		         withoutId(u"save_config_file"_s));
 		QCOMPARE(request::createConfigFile(u"Experiment"_s, true, std::nullopt, u"/home/user/project"_s), withoutId(u"create_config_file"_s));
+		const ConfigSubscriptionInput subInput{
+			.name = u"Team config"_s,
+			.url = u"https://example.com/ref.json"_s,
+			.autoUpdate = true,
+			.intervalMinutes = 60,
+			.updateOnStartup = true,
+		};
+		const QJsonObject createSubReq = request::createConfigFile(
+			u"Team config"_s, false, std::nullopt, u"/home/user/project"_s, u"team.json"_s, subInput);
+		QCOMPARE(createSubReq.value(u"file"_s).toString(), u"team.json"_s);
+		QCOMPARE(createSubReq.value(u"subscription"_s).toObject().value(u"url"_s).toString(), u"https://example.com/ref.json"_s);
+		QCOMPARE(createSubReq.value(u"subscription"_s).toObject().value(u"interval_minutes"_s).toInt(), 60);
+		QCOMPARE(request::setConfigSubscription(u"ref.json"_s, subInput, u"/home/user/project"_s), withoutId(u"set_config_subscription"_s));
+		const QJsonObject unlinkReq = request::setConfigSubscription(u"ref.json"_s, std::nullopt);
+		QVERIFY(!unlinkReq.contains(u"subscription"_s));
+		QVERIFY(!unlinkReq.contains(u"cwd"_s));
+		QCOMPARE(request::refreshConfigSubscription(u"ref.json"_s, u"/home/user/project"_s), withoutId(u"refresh_config_subscription"_s));
+		QVERIFY(!request::refreshConfigSubscription(u"ref.json"_s).contains(u"cwd"_s));
 		QCOMPARE(request::selectConfigFile(u"ref.json.1.bak"_s, u"/home/user/project"_s), withoutId(u"select_config_file"_s));
 		QCOMPARE(request::deleteConfigFile(u"ref.json.1.bak"_s, u"/home/user/project"_s), withoutId(u"delete_config_file"_s));
 		QCOMPARE(request::listBinaries(u"car"_s, 20), withoutId(u"list_binaries"_s));
@@ -412,8 +430,20 @@ private slots:
 		QVERIFY(files.files.at(0).active);
 		QVERIFY(files.files.at(0).exists);
 		QCOMPARE(files.files.at(0).label, u"Work"_s);
+		QVERIFY(!files.files.at(0).isExternal);
+		QVERIFY(files.files.at(0).subscription.has_value());
+		QCOMPARE(files.files.at(0).subscription->name, u"Team config"_s);
+		QCOMPARE(files.files.at(0).subscription->url, u"https://example.com/ref.json"_s);
+		QVERIFY(files.files.at(0).subscription->autoUpdate);
+		QCOMPARE(files.files.at(0).subscription->intervalMinutes, 60);
+		QVERIFY(files.files.at(0).subscription->updateOnStartup);
+		QCOMPARE(files.files.at(0).subscription->lastCheckedAt, 1760000060000LL);
+		QCOMPARE(files.files.at(0).subscription->lastUpdatedAt, 1760000060000LL);
+		QVERIFY(!files.files.at(0).subscription->lastError.has_value());
 		QVERIFY(!files.files.at(1).active);
 		QVERIFY(!files.files.at(1).label.has_value());
+		QVERIFY(!files.files.at(1).isExternal);
+		QVERIFY(!files.files.at(1).subscription.has_value());
 		QVERIFY(files.parsed.isObject());
 		QVERIFY(!files.parseError.has_value());
 		QCOMPARE(files.envStatus.value(u"ANTHROPIC_API_KEY"_s), true);

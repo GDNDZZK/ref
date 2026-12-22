@@ -75,8 +75,35 @@ Problems such as invalid JSON, unknown permission actions, or a missing `templat
 `ref-gui` and `ref-web` include a graphical editor for the global `~/.config/ref/ref.json` file. Open it with `/config` (`/configuration`), Command Palette → *Configuration*, the configuration button in the sidebar footer, or *Settings* → *Edit ref.json…*. Press `ctrl+s` (`cmd+s` on macOS) to save; unsaved changes prompt for confirmation before closing or switching profiles. Saving, creating, switching/activating, or deleting profiles only persists files on disk without interrupting running sessions—click *Reload* (or run `/reload` / `/reload-config`) when ready to apply changes to live sessions and MCP servers.
 
 - **Visual and JSON modes.** *Visual* mode groups every configuration key into six sections (*General*, *Providers & Models*, *Agents*, *Permissions & Delays*, *MCP Servers*, *Commands & Skills*), with provider presets, model and variant editors, built-in agent overrides, ordered permission rule tables, and tool-delay tables; *JSON* mode edits the raw JSONC text directly. Edits patch the unexpanded JSON object in place: untouched keys, `extraBody`, and `{env:VAR}` / `{file:...}` placeholders remain intact. Secret fields mask literal API keys (`•••`) with a show/hide toggle while keeping `{env:VAR}` and `{file:...}` placeholders visible alongside live `{VAR} set` / `{VAR} unset` badges (expanded secret values are never sent to the UI).
-- **Multiple profiles and crash-safe rotation.** The switcher manages `ref.json` (active) and numbered backup profiles `ref.json.<n>.bak` in `~/.config/ref/` (created with mode `0700` for the directory and `0600` for files on Unix). Set top-level `"$name"` to give a profile a readable label. Creating a profile (cloning the current one or starting blank) creates a new `ref.json.<next>.bak` profile without overwriting `ref.json` when `ref.json` already exists (or creates `ref.json` when it does not); activating a `.bak` profile backs up the previous `ref.json` to `ref.json.<next>.bak` and promotes the chosen profile into `ref.json`. Each file is written via a sibling `.tmp.json` + `fsync` + atomic rename so no crash point loses a profile; deleting the active `ref.json` promotes the newest `.bak` if one exists, or resets global `ref.json` otherwise. Leftover `*.tmp.json` regular files are cleaned up when `ref-server` starts.
-- **Override notices.** Because later files win when configuration is merged, the editor shows a banner whenever `ref.jsonc` in the same directory, `$REF_CONFIG` / `$OPENCODE_CONFIG`, or project-level config files in the current workspace override keys in `ref.json`.
+- **Profiles (`profiles.json`) and crash-safe writes.** The switcher manages profiles declared in `~/.config/ref/profiles.json` alongside legacy `ref.json` / `ref.json.<n>.bak` files (created with mode `0700` for the directory and `0600` for files on Unix). Relative paths resolve against `~/.config/ref/` (or `$XDG_CONFIG_HOME/ref/`); `~` and `~/` resolve against your home directory. External paths outside the config directory are never copied or deleted—removing an external profile only removes its entry from `profiles.json`. Set top-level `"$name"` inside a profile to give it a readable label. Each write uses a sibling `.tmp.json` + `fsync` + atomic rename so no crash point corrupts a profile; leftover `*.tmp.json` regular files are cleaned up when `ref-server` starts.
+- **Remote config subscriptions.** Any profile can subscribe to an `http://` or `https://` JSON/JSONC URL (2 MiB limit) directly in the editor (*+ New* → *From URL* or *Subscribe*) or by editing `profiles.json`. Dynamic sync metadata (`last_checked_at`, `last_updated_at`, `last_error`) is stored separately in `~/.config/ref/subscriptions-state.json` (`0600`, atomic writes) so `profiles.json` stays clean for manual editing and version control. Hand-edited `profiles.json` supports JSONC comments and trailing commas, while modifying profiles or subscriptions through the UI rewrites it as standard JSON (comments are not preserved). If a subscription URL embeds a query token or secret, do not commit `profiles.json` to a public repository:
+
+```jsonc
+// ~/.config/ref/profiles.json (hand-edited JSONC; UI writes standard JSON)
+{
+  "active": "work.json",
+  "files": [
+    "ref.json",
+    "work.json",
+    "~/dotfiles/ref/shared.jsonc"
+  ],
+  "subscriptions": [
+    {
+      "name": "Team config",
+      "file": "team.json",
+      "url": "https://example.com/ref.json",
+      "auto_update": true,
+      "interval_minutes": 60,      // default 60, minimum 5
+      "update_on_startup": true,   // defaults to auto_update
+    },
+  ],
+}
+```
+
+  - **Silent background auto-update.** Subscriptions with `"auto_update": true` check for updates silently in the background every `interval_minutes` (default `60`, minimum `5`) and optionally on server startup (`update_on_startup`), writing valid payloads atomically without interrupting running sessions. Any fetch error is recorded in `subscriptions-state.json` and shown in the editor's subscription status bar.
+  - **Manual refresh via *Reload*.** On an inactive subscribed profile, clicking *Reload* triggers an immediate HTTP `GET` to refresh that file for preview without touching the active runtime config. On the active profile, *Reload* reloads the runtime configuration across live sessions and MCP servers. On an inactive local profile, *Reload* re-reads it from disk.
+  - **Automatic detach on local edit/save.** Editing a subscribed profile displays a warning banner; saving local changes automatically removes its entry from `subscriptions` in `profiles.json` and converts it into a local profile so later refreshes never overwrite your edits. You can also click *Unlink* to detach while keeping the local file.
+- **Override notices.** Because later files win when configuration is merged, the editor shows a banner whenever `ref.jsonc` in the same directory, `$REF_CONFIG` / `$OPENCODE_CONFIG`, or project-level config files in the current workspace override keys in the active profile.
 
 ## Syntax
 

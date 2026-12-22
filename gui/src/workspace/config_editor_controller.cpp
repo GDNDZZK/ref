@@ -5,7 +5,7 @@
 #include <QJsonValue>
 #include <QPointer>
 #include <QSet>
-
+#include <QUrl>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -218,13 +218,78 @@ void collectProviderModels(
 	}
 }
 
+QVariantMap subscriptionToMap(const std::optional<proto::ConfigSubscription>& sub)
+{
+	if(!sub.has_value())
+	{
+		return {};
+	}
+	QVariantMap map{
+		{u"name"_s, sub->name.value_or(QString())},
+		{u"url"_s, sub->url},
+		{u"autoUpdate"_s, sub->autoUpdate},
+		{u"intervalMinutes"_s, sub->intervalMinutes},
+		{u"updateOnStartup"_s, sub->updateOnStartup},
+		{u"lastError"_s, sub->lastError.value_or(QString())},
+	};
+	if(sub->lastCheckedAt.has_value())
+	{
+		map.insert(u"lastCheckedAt"_s, *sub->lastCheckedAt);
+	}
+	if(sub->lastUpdatedAt.has_value())
+	{
+		map.insert(u"lastUpdatedAt"_s, *sub->lastUpdatedAt);
+	}
+	return map;
+}
+
+QString validateSubscriptionInput(const QString& url, bool autoUpdate, int intervalMinutes)
+{
+	const QString trimmed = url.trimmed();
+	if(trimmed.isEmpty())
+	{
+		return ConfigEditorController::tr("Subscription URL is required.");
+	}
+	const QUrl parsed(trimmed);
+	if(!parsed.isValid() || (parsed.scheme() != "http"_L1 && parsed.scheme() != "https"_L1) || parsed.host().isEmpty())
+	{
+		return ConfigEditorController::tr("Enter a valid http:// or https:// URL.");
+	}
+	if(autoUpdate && intervalMinutes < proto::MinSubscriptionIntervalMinutes)
+	{
+		return ConfigEditorController::tr("Interval must be an integer of at least %1 minutes.")
+			.arg(proto::MinSubscriptionIntervalMinutes);
+	}
+	return {};
+}
+
+proto::ConfigSubscriptionInput buildSubscriptionInput(
+	const QString& url,
+	const QString& name,
+	bool autoUpdate,
+	int intervalMinutes,
+	bool updateOnStartup)
+{
+	const QString trimmedName = name.trimmed();
+	const int effectiveInterval = intervalMinutes >= proto::MinSubscriptionIntervalMinutes
+		? intervalMinutes
+		: proto::DefaultSubscriptionIntervalMinutes;
+	return proto::ConfigSubscriptionInput{
+		.name = trimmedName.isEmpty() ? std::nullopt : std::optional<QString>(trimmedName),
+		.url = url.trimmed(),
+		.autoUpdate = autoUpdate,
+		.intervalMinutes = effectiveInterval,
+		.updateOnStartup = updateOnStartup,
+	};
+}
+
 QVariantMap fileEntryToMap(const proto::ConfigFileEntry& entry)
 {
 	const QString label = entry.label.value_or(QString());
 	const QString displayLabel = label.isEmpty()
 		? u"%1 — %2"_s.arg(entry.file, entry.summary)
 		: u"%1 — %2 (%3)"_s.arg(label, entry.summary, entry.file);
-	return {
+	QVariantMap map{
 		{u"file"_s, entry.file},
 		{u"active"_s, entry.active},
 		{u"exists"_s, entry.exists},
@@ -233,7 +298,13 @@ QVariantMap fileEntryToMap(const proto::ConfigFileEntry& entry)
 		{u"modifiedAt"_s, entry.modifiedAt},
 		{u"size"_s, entry.size},
 		{u"displayLabel"_s, displayLabel},
+		{u"isExternal"_s, entry.isExternal},
 	};
+	if(entry.subscription.has_value())
+	{
+		map.insert(u"subscription"_s, subscriptionToMap(entry.subscription));
+	}
+	return map;
 }
 
 } // namespace
@@ -303,7 +374,8 @@ void ConfigEditorController::save()
 		contentToSave = m_patcher.toJson();
 	}
 
-	saveTask(m_selectedFile.isEmpty() ? u"ref.json"_s : m_selectedFile, std::move(contentToSave));
+	const bool wasSubscribed = m_selectedFileSubscribed;
+	saveTask(m_selectedFile.isEmpty() ? u"ref.json"_s : m_selectedFile, std::move(contentToSave), wasSubscribed);
 }
 
 void ConfigEditorController::discard()
@@ -327,15 +399,89 @@ void ConfigEditorController::discard()
 	emit rawTextChanged();
 }
 
-void ConfigEditorController::createProfile(const QString& label, bool cloneCurrent)
+void ConfigEditorController::createProfile(const QString& label, bool cloneCurrent, const QString& file)
 {
 	if(m_connection.isReadOnly() || isBusy())
 	{
 		return;
 	}
 	setErrorText({});
-	const QString trimmed = label.trimmed();
-	createTask(trimmed.isEmpty() ? std::nullopt : std::optional<QString>(trimmed), cloneCurrent);
+	const QString trimmedLabel = label.trimmed();
+	const QString trimmedFile = file.trimmed();
+	createTask(trimmedLabel.isEmpty() ? std::nullopt : std::optional<QString>(trimmedLabel),
+	           cloneCurrent,
+	           trimmedFile.isEmpty() ? std::nullopt : std::optional<QString>(trimmedFile),
+	           std::nullopt);
+}
+
+void ConfigEditorController::createSubscriptionProfile(const QString& url,
+                                                       const QString& name,
+                                                       const QString& file,
+                                                       bool autoUpdate,
+                                                       int intervalMinutes,
+                                                       bool updateOnStartup)
+{
+	if(m_connection.isReadOnly() || isBusy())
+	{
+		return;
+	}
+	const QString validationError = validateSubscriptionInput(url, autoUpdate, intervalMinutes);
+	if(!validationError.isEmpty())
+	{
+		setErrorText(validationError);
+		return;
+	}
+	setErrorText({});
+	const QString trimmedName = name.trimmed();
+	const QString trimmedFile = file.trimmed();
+	createTask(trimmedName.isEmpty() ? std::nullopt : std::optional<QString>(trimmedName),
+	           false,
+	           trimmedFile.isEmpty() ? std::nullopt : std::optional<QString>(trimmedFile),
+	           buildSubscriptionInput(url, name, autoUpdate, intervalMinutes, updateOnStartup));
+}
+
+void ConfigEditorController::saveSubscription(const QString& file,
+                                              const QString& url,
+                                              const QString& name,
+                                              bool autoUpdate,
+                                              int intervalMinutes,
+                                              bool updateOnStartup)
+{
+	const QString trimmedFile = file.trimmed();
+	if(m_connection.isReadOnly() || isBusy() || trimmedFile.isEmpty())
+	{
+		return;
+	}
+	const QString validationError = validateSubscriptionInput(url, autoUpdate, intervalMinutes);
+	if(!validationError.isEmpty())
+	{
+		setErrorText(validationError);
+		return;
+	}
+	setErrorText({});
+	setSubscriptionTask(trimmedFile, buildSubscriptionInput(url, name, autoUpdate, intervalMinutes, updateOnStartup));
+}
+
+void ConfigEditorController::unlinkSubscription(const QString& file)
+{
+	const QString trimmedFile = file.trimmed();
+	if(m_connection.isReadOnly() || isBusy() || trimmedFile.isEmpty())
+	{
+		return;
+	}
+	setErrorText({});
+	setSubscriptionTask(trimmedFile, std::nullopt);
+}
+
+void ConfigEditorController::refreshSubscription(const QString& file)
+{
+	const QString trimmedFile = file.trimmed();
+	if(m_connection.isReadOnly() || isBusy() || trimmedFile.isEmpty())
+	{
+		return;
+	}
+	setErrorText({});
+	refreshSubscriptionTask(trimmedFile);
 }
 
 void ConfigEditorController::activateProfile(const QString& fileName)
@@ -350,12 +496,25 @@ void ConfigEditorController::activateProfile(const QString& fileName)
 
 void ConfigEditorController::deleteProfile(const QString& fileName)
 {
-	if(m_connection.isReadOnly() || isBusy() || fileName.trimmed().isEmpty())
+	const QString trimmed = fileName.trimmed();
+	if(m_connection.isReadOnly() || isBusy() || trimmed.isEmpty())
 	{
 		return;
 	}
+	bool wasActive = (trimmed == m_selectedFile && m_selectedFileActive);
+	bool wasExternal = (trimmed == m_selectedFile && m_selectedFileExternal);
+	for(const QVariant& item : std::as_const(m_files))
+	{
+		const QVariantMap map = item.toMap();
+		if(map.value(u"file"_s).toString() == trimmed)
+		{
+			wasActive = map.value(u"active"_s).toBool();
+			wasExternal = map.value(u"isExternal"_s).toBool();
+			break;
+		}
+	}
 	setErrorText({});
-	deleteTask(fileName.trimmed());
+	deleteTask(trimmed, wasActive, wasExternal);
 }
 
 void ConfigEditorController::reloadFromDisk()
@@ -997,6 +1156,9 @@ void ConfigEditorController::applyServerInfo(const proto::ConfigFilesInfo& info,
 	m_selectedFile = info.selectedFile;
 	m_selectedFileActive = (info.selectedFile == "ref.json"_L1);
 	m_selectedFileExists = false;
+	m_selectedFileExternal = false;
+	m_selectedFileSubscribed = false;
+	m_selectedSubscription.clear();
 
 	QVariantList mappedFiles;
 	mappedFiles.reserve(info.files.size());
@@ -1006,6 +1168,9 @@ void ConfigEditorController::applyServerInfo(const proto::ConfigFilesInfo& info,
 		{
 			m_selectedFileActive = entry.active;
 			m_selectedFileExists = entry.exists;
+			m_selectedFileExternal = entry.isExternal;
+			m_selectedFileSubscribed = entry.subscription.has_value();
+			m_selectedSubscription = subscriptionToMap(entry.subscription);
 		}
 		mappedFiles.append(fileEntryToMap(entry));
 	}
@@ -1139,7 +1304,7 @@ QCoro::Task<> ConfigEditorController::fetchTask(std::optional<QString> fileName,
 	applyServerInfo(*result, resetModeOnValid);
 }
 
-QCoro::Task<> ConfigEditorController::saveTask(QString fileName, QString content)
+QCoro::Task<> ConfigEditorController::saveTask(QString fileName, QString content, bool wasSubscribed)
 {
 	++m_fetchSerial;
 	const int epoch = m_mutationEpoch;
@@ -1156,25 +1321,50 @@ QCoro::Task<> ConfigEditorController::saveTask(QString fileName, QString content
 		setErrorText(result.error().message);
 		co_return;
 	}
+	bool stillSubscribed = false;
+	for(const proto::ConfigFileEntry& entry : result->files)
+	{
+		if(entry.file == fileName)
+		{
+			stillSubscribed = entry.subscription.has_value();
+			break;
+		}
+	}
+	const bool detached = wasSubscribed && !stillSubscribed;
 	applyServerInfo(*result, false);
 	emit saved();
-	emit toastRequested(ToastLevel::Info,
-	                    m_selectedFileActive
-	                        ? tr("Saved %1 — click Reload to apply").arg(m_selectedFile)
-	                        : tr("Saved backup profile %1").arg(m_selectedFile));
+	QString message;
+	if(detached)
+	{
+		message = m_selectedFileActive
+			? tr("Saved %1 and detached remote subscription — click Reload to apply").arg(m_selectedFile)
+			: tr("Saved %1 and detached remote subscription").arg(m_selectedFile);
+	}
+	else
+	{
+		message = m_selectedFileActive
+			? tr("Saved %1 — click Reload to apply").arg(m_selectedFile)
+			: tr("Saved backup profile %1").arg(m_selectedFile);
+	}
+	emit toastRequested(ToastLevel::Info, message);
 	if(!result->warnings.isEmpty())
 	{
 		emit toastRequested(ToastLevel::Warn, toastText(result->warnings.join(u"; "_s)));
 	}
 }
 
-QCoro::Task<> ConfigEditorController::createTask(std::optional<QString> label, bool cloneCurrent)
+QCoro::Task<> ConfigEditorController::createTask(std::optional<QString> label,
+                                                  bool cloneCurrent,
+                                                  std::optional<QString> file,
+                                                  std::optional<proto::ConfigSubscriptionInput> subscription)
 {
 	++m_fetchSerial;
 	const int epoch = m_mutationEpoch;
+	const bool isSubscription = subscription.has_value();
 	const QPointer<ConfigEditorController> self(this);
 	setSaving(true);
-	const auto result = co_await m_connection.backend().client().createConfigFile(std::move(label), cloneCurrent, std::nullopt, optionalCwd());
+	const auto result = co_await m_connection.backend().client().createConfigFile(
+		std::move(label), cloneCurrent, std::nullopt, optionalCwd(), std::move(file), std::move(subscription));
 	if(!self || epoch != m_mutationEpoch)
 	{
 		co_return;
@@ -1186,10 +1376,73 @@ QCoro::Task<> ConfigEditorController::createTask(std::optional<QString> label, b
 		co_return;
 	}
 	applyServerInfo(*result, true);
+	QString message;
+	if(isSubscription)
+	{
+		message = tr("Created subscription profile %1").arg(m_selectedFile);
+	}
+	else
+	{
+		message = m_selectedFileActive
+			? tr("Created %1 — click Reload to apply").arg(m_selectedFile)
+			: tr("Created backup profile %1").arg(m_selectedFile);
+	}
+	emit toastRequested(ToastLevel::Info, message);
+	if(!result->warnings.isEmpty())
+	{
+		emit toastRequested(ToastLevel::Warn, toastText(result->warnings.join(u"; "_s)));
+	}
+}
+
+QCoro::Task<> ConfigEditorController::setSubscriptionTask(QString fileName, std::optional<proto::ConfigSubscriptionInput> subscription)
+{
+	++m_fetchSerial;
+	const int epoch = m_mutationEpoch;
+	const bool linking = subscription.has_value();
+	const QPointer<ConfigEditorController> self(this);
+	setSaving(true);
+	const auto result = co_await m_connection.backend().client().setConfigSubscription(
+		std::move(fileName), std::move(subscription), optionalCwd());
+	if(!self || epoch != m_mutationEpoch)
+	{
+		co_return;
+	}
+	setSaving(false);
+	if(!result)
+	{
+		setErrorText(result.error().message);
+		co_return;
+	}
+	applyServerInfo(*result, false);
 	emit toastRequested(ToastLevel::Info,
-	                    m_selectedFileActive
-	                        ? tr("Created %1 — click Reload to apply").arg(m_selectedFile)
-	                        : tr("Created backup profile %1").arg(m_selectedFile));
+	                    linking
+	                        ? tr("Subscription updated")
+	                        : tr("Detached from remote subscription — local file kept"));
+	if(!result->warnings.isEmpty())
+	{
+		emit toastRequested(ToastLevel::Warn, toastText(result->warnings.join(u"; "_s)));
+	}
+}
+
+QCoro::Task<> ConfigEditorController::refreshSubscriptionTask(QString fileName)
+{
+	const int serial = ++m_fetchSerial;
+	const QPointer<ConfigEditorController> self(this);
+	setLoading(true);
+	const auto result = co_await m_connection.backend().client().refreshConfigSubscription(fileName, optionalCwd());
+	if(!self || serial != m_fetchSerial)
+	{
+		co_return;
+	}
+	setLoading(false);
+	if(!result)
+	{
+		setErrorText(result.error().message);
+		emit toastRequested(ToastLevel::Error, toastText(result.error().message));
+		co_return;
+	}
+	applyServerInfo(*result, false);
+	emit toastRequested(ToastLevel::Info, tr("Refreshed subscription %1").arg(m_selectedFile));
 	if(!result->warnings.isEmpty())
 	{
 		emit toastRequested(ToastLevel::Warn, toastText(result->warnings.join(u"; "_s)));
@@ -1221,7 +1474,7 @@ QCoro::Task<> ConfigEditorController::activateTask(QString fileName)
 	}
 }
 
-QCoro::Task<> ConfigEditorController::deleteTask(QString fileName)
+QCoro::Task<> ConfigEditorController::deleteTask(QString fileName, bool wasActive, bool wasExternal)
 {
 	++m_fetchSerial;
 	const int epoch = m_mutationEpoch;
@@ -1239,10 +1492,20 @@ QCoro::Task<> ConfigEditorController::deleteTask(QString fileName)
 		co_return;
 	}
 	applyServerInfo(*result, false);
-	emit toastRequested(ToastLevel::Info,
-	                    fileName == u"ref.json"_s
-	                        ? tr("Deleted %1 — click Reload to apply").arg(fileName)
-	                        : tr("Deleted %1").arg(fileName));
+	QString message;
+	if(wasExternal)
+	{
+		message = tr("Removed reference to %1").arg(fileName);
+	}
+	else if(wasActive || fileName == u"ref.json"_s)
+	{
+		message = tr("Deleted %1 — click Reload to apply").arg(fileName);
+	}
+	else
+	{
+		message = tr("Deleted %1").arg(fileName);
+	}
+	emit toastRequested(ToastLevel::Info, message);
 	if(!result->warnings.isEmpty())
 	{
 		emit toastRequested(ToastLevel::Warn, toastText(result->warnings.join(u"; "_s)));
@@ -1251,21 +1514,59 @@ QCoro::Task<> ConfigEditorController::deleteTask(QString fileName)
 
 QCoro::Task<> ConfigEditorController::reloadTask()
 {
+	const QString currentFile = m_selectedFile;
+	const bool isActive = m_selectedFileActive;
+	const bool isSubscribed = m_selectedFileSubscribed;
+	if(!isActive && isSubscribed)
+	{
+		co_await refreshSubscriptionTask(currentFile);
+		co_return;
+	}
 	const int serial = ++m_fetchSerial;
 	const QPointer<ConfigEditorController> self(this);
 	setLoading(true);
-	const auto reloaded = co_await m_backendConfig.reload(optionalCwd());
-	if(!self || serial != m_fetchSerial)
+	if(isActive)
 	{
-		co_return;
-	}
-	if(!reloaded)
-	{
+		const auto reloaded = co_await m_backendConfig.reload(optionalCwd());
+		if(!self || serial != m_fetchSerial)
+		{
+			co_return;
+		}
+		if(!reloaded)
+		{
+			setLoading(false);
+			setErrorText(reloaded.error().message);
+			co_return;
+		}
+		const std::optional<QString> targetFile = currentFile.isEmpty() ? std::nullopt : std::optional<QString>(currentFile);
+		auto filesResult = co_await m_connection.backend().client().getConfigFiles(targetFile, optionalCwd());
+		if(!self || serial != m_fetchSerial)
+		{
+			co_return;
+		}
+		if(!filesResult && targetFile && *targetFile != "ref.json"_L1 && filesResult.error().code == "not_found"_L1)
+		{
+			filesResult = co_await m_connection.backend().client().getConfigFiles(std::nullopt, optionalCwd());
+			if(!self || serial != m_fetchSerial)
+			{
+				co_return;
+			}
+		}
 		setLoading(false);
-		setErrorText(reloaded.error().message);
+		if(!filesResult)
+		{
+			setErrorText(filesResult.error().message);
+			co_return;
+		}
+		applyServerInfo(*filesResult, false);
+		emit toastRequested(ToastLevel::Info, tr("Configuration reloaded"));
+		if(!reloaded->warnings.isEmpty())
+		{
+			emit toastRequested(ToastLevel::Warn, toastText(reloaded->warnings.join(u"; "_s)));
+		}
 		co_return;
 	}
-	const std::optional<QString> targetFile = m_selectedFile.isEmpty() ? std::nullopt : std::optional<QString>(m_selectedFile);
+	const std::optional<QString> targetFile = currentFile.isEmpty() ? std::nullopt : std::optional<QString>(currentFile);
 	auto filesResult = co_await m_connection.backend().client().getConfigFiles(targetFile, optionalCwd());
 	if(!self || serial != m_fetchSerial)
 	{
@@ -1286,11 +1587,7 @@ QCoro::Task<> ConfigEditorController::reloadTask()
 		co_return;
 	}
 	applyServerInfo(*filesResult, false);
-	emit toastRequested(ToastLevel::Info, tr("Configuration reloaded"));
-	if(!reloaded->warnings.isEmpty())
-	{
-		emit toastRequested(ToastLevel::Warn, toastText(reloaded->warnings.join(u"; "_s)));
-	}
+	emit toastRequested(ToastLevel::Info, tr("Reloaded %1").arg(m_selectedFile));
 }
 
 void ConfigEditorController::reset()
@@ -1307,6 +1604,9 @@ void ConfigEditorController::reset()
 	m_selectedFile = u"ref.json"_s;
 	m_selectedFileActive = true;
 	m_selectedFileExists = false;
+	m_selectedFileExternal = false;
+	m_selectedFileSubscribed = false;
+	m_selectedSubscription.clear();
 	m_hasJsoncOverride = false;
 	m_envConfigOverride.clear();
 	m_projectOverrides.clear();

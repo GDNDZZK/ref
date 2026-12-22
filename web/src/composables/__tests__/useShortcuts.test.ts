@@ -26,6 +26,7 @@ function makeConfigInfo(): ConfigFilesInfo {
         summary: '',
         modified_at: 1000,
         size: raw.length,
+        is_external: false,
       },
     ],
     selected_file: 'ref.json',

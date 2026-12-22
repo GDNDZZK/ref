@@ -1,6 +1,10 @@
 #include "proto/parse.h"
 #include "proto/parse_internal.h"
 
+#include <algorithm>
+#include <limits>
+#include <utility>
+
 using namespace Qt::StringLiterals;
 
 namespace refgui::proto
@@ -93,15 +97,40 @@ ServerConfig readServerConfig(const Fields& fields)
 	        .warnings = readStrings(fields, "warnings"_L1)};
 }
 
+ConfigSubscription readConfigSubscription(const Fields& fields)
+{
+	const qint64 rawInterval = fields.integerOr("interval_minutes"_L1, DefaultSubscriptionIntervalMinutes);
+	if(rawInterval < 0)
+	{
+		fail(fields.childPath("interval_minutes"_L1), u"expected a non-negative integer"_s);
+	}
+	const int intervalMinutes = static_cast<int>(std::min<qint64>(rawInterval, std::numeric_limits<int>::max()));
+	return {.name = fields.optionalString("name"_L1),
+	        .url = fields.string("url"_L1),
+	        .autoUpdate = fields.booleanOr("auto_update"_L1, false),
+	        .intervalMinutes = intervalMinutes,
+	        .updateOnStartup = fields.booleanOr("update_on_startup"_L1, false),
+	        .lastCheckedAt = fields.optionalInteger("last_checked_at"_L1),
+	        .lastUpdatedAt = fields.optionalInteger("last_updated_at"_L1),
+	        .lastError = fields.optionalString("last_error"_L1)};
+}
+
 ConfigFileEntry readConfigFileEntry(const Fields& fields)
 {
+	std::optional<ConfigSubscription> subscription;
+	if(const std::optional<Fields> subFields = fields.optionalChild("subscription"_L1))
+	{
+		subscription = readConfigSubscription(*subFields);
+	}
 	return {.file = fields.string("file"_L1),
 	        .active = fields.boolean("active"_L1),
 	        .exists = fields.boolean("exists"_L1),
 	        .label = fields.optionalString("label"_L1),
 	        .summary = fields.string("summary"_L1),
 	        .modifiedAt = fields.integer("modified_at"_L1),
-	        .size = fields.unsignedInteger("size"_L1)};
+	        .size = fields.unsignedInteger("size"_L1),
+	        .isExternal = fields.booleanOr("is_external"_L1, false),
+	        .subscription = std::move(subscription)};
 }
 
 QMap<QString, bool> readEnvStatus(const Fields& fields)
