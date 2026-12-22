@@ -157,6 +157,7 @@ const selectedEntry = computed(() => files.value.find((entry) => entry.file === 
 const selectedSubscription = computed<ConfigSubscription | null>(
   () => selectedEntry.value?.subscription ?? null,
 )
+const subscriptionHostText = computed(() => subscriptionHost(selectedSubscription.value?.url ?? ''))
 const isExternal = computed(() => selectedEntry.value?.is_external === true)
 const otherProfileCount = computed(() => files.value.filter((entry) => !entry.active).length)
 const canDelete = computed(
@@ -231,6 +232,17 @@ function formatTimestamp(ms: number): string {
     hour: '2-digit',
     minute: '2-digit',
   })
+}
+
+function subscriptionHost(rawUrl: string): string {
+  const trimmed = rawUrl.trim()
+  if (trimmed === '') return ''
+  let authority = trimmed.replace(/^[a-z][a-z\d+.-]*:\/\//i, '')
+  const pathEnd = authority.search(/[/?#]/)
+  if (pathEnd >= 0) authority = authority.slice(0, pathEnd)
+  const atIndex = authority.lastIndexOf('@')
+  if (atIndex >= 0) authority = authority.slice(atIndex + 1)
+  return authority
 }
 
 function isValidSubscriptionUrl(raw: string): boolean {
@@ -1079,7 +1091,7 @@ onBeforeUnmount(() => {
       <div class="sub-main">
         <div class="sub-meta">
           <Icon icon="globe-16" class="sub-icon" />
-          <span class="sub-url" :title="selectedSubscription.url">{{ selectedSubscription.url }}</span>
+          <span class="sub-url">{{ subscriptionHostText }}</span>
           <span class="sub-pill">{{ subscriptionScheduleText }}</span>
           <span v-if="subscriptionTimestampText" class="sub-time" :title="subscriptionTimestampTitle">
             {{ subscriptionTimestampText }}

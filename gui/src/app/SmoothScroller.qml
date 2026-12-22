@@ -12,6 +12,7 @@ SmoothWheelItem {
 	property bool followMode: false
 	property bool canEngageFollow: false
 
+	allowTargetHorizontalWheel: target ? target.contentWidth > target.width + boundEpsilon : false
 	readonly property real minContentY: target ? target.originY - target.topMargin : 0
 	readonly property real maxContentY: target
 		? Math.max(minContentY, target.originY + target.contentHeight + target.bottomMargin - target.height)
@@ -78,6 +79,7 @@ SmoothWheelItem {
 	}
 
 	function attachToTarget() {
+		scroller.setWheelFilterTarget(target)
 		if (!target)
 			return
 		if (scroller.parent !== target)
@@ -357,7 +359,7 @@ SmoothWheelItem {
 			event.accepted = false
 			return false
 		}
-		if (resetMotion && motion.coasting && deltaY * coastVelocity < 0)
+		if (resetMotion && motion.coasting)
 			stopCoast()
 		const prevY = target.contentY
 		motion.touchScrolling = true
@@ -471,7 +473,10 @@ SmoothWheelItem {
 		onWheel: event => {
 			event.accepted = true
 			scroller.handleWheel(event)
-			scroller.setConsumeCurrentWheel(scroller.propagateAtBounds && event.accepted)
+			const consume = scroller.propagateAtBounds && event.accepted
+			scroller.setConsumeCurrentWheel(consume)
+			const hasVerticalIntent = event.pixelDelta.y !== 0 || event.angleDelta.y !== 0
+			scroller.setSkipTargetWheel(scroller.propagateAtBounds && !event.accepted && (hasVerticalIntent || !scroller.allowTargetHorizontalWheel))
 		}
 	}
 

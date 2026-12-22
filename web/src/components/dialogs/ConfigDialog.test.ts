@@ -643,7 +643,7 @@ describe('ConfigDialog', () => {
   })
 
   it('shows subscription bar with last_error, warns on dirty edit, and detaches on save', async () => {
-    const subUrl = 'https://example.com/very-long-team-config.json'
+    const subUrl = 'https://user:secret@example.com/very-long-team-config.json?key=tok123'
     const subscribedInfo = makeInfo({
       files: [
         {
@@ -669,8 +669,8 @@ describe('ConfigDialog', () => {
     })
     const { wrapper, notices, saveConfigFile } = await setup(subscribedInfo)
 
-    expect(wrapper.get('.sub-url').text()).toBe(subUrl)
-    expect(wrapper.get('.sub-url').attributes('title')).toBe(subUrl)
+    expect(wrapper.get('.sub-url').text()).toBe('example.com')
+    expect(wrapper.get('.sub-url').attributes('title')).toBeUndefined()
     expect(wrapper.get('.sub-pill').text()).toBe('Auto · every 60m')
     expect(wrapper.get('.sub-time').text()).toContain('Updated ')
     expect(wrapper.get('.sub-error').text()).toContain('HTTP 502 Bad Gateway')

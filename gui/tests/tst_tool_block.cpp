@@ -229,6 +229,7 @@ private slots:
 	void windowedScrubberStaysAnchoredWhileJumpInflight();
 	void scrubberIsMonotonicAndConstantSizeWithMixedMessageHeights();
 	void smoothScrollerHorizontalAndBoundsPropagation();
+	void nestedSmoothScrollerTouchpadDoesNotJumpBackAtBounds();
 	void loadOlderDoesNotChainWithoutUserScroll();
 	void grepBodyShowsFilterChipsWhileRunningAndWithoutMatches();
 	void findBodyShowsQueryBoxAndHorizontallyScrollsLongCriteria();
@@ -1420,6 +1421,228 @@ Item {
 	QVERIFY(outerScroller->property("wheeling").toBool());
 	QTRY_VERIFY(!outerScroller->property("wheeling").toBool());
 	QVERIFY(outerFlick->property("contentY").toReal() < 200.0);
+}
+
+void TestToolBlock::nestedSmoothScrollerTouchpadDoesNotJumpBackAtBounds()
+{
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	QSignalSpy warningsSpy(&engine, &QQmlEngine::warnings);
+
+	const QByteArray qml = R"QML(
+import QtQuick
+import RefGui
+Item {
+	width: 400
+	height: 400
+	Flickable {
+		id: outerFlick
+		objectName: "outerFlick"
+		anchors.fill: parent
+		contentWidth: width
+		contentHeight: 1600
+		boundsBehavior: Flickable.StopAtBounds
+		SmoothScroller {
+			id: outerScroller
+			objectName: "outerScroller"
+			target: outerFlick
+		}
+		Item {
+			y: 400
+			width: 400
+			height: 200
+			Flickable {
+				id: innerFlick
+				objectName: "innerFlick"
+				anchors.fill: parent
+				contentWidth: width
+				contentHeight: 400
+				boundsBehavior: Flickable.StopAtBounds
+				SmoothScroller {
+					id: innerScroller
+					objectName: "innerScroller"
+					target: innerFlick
+					propagateAtBounds: true
+				}
+			}
+		}
+	}
+}
+)QML";
+	QQmlComponent component(&engine);
+	component.setData(qml, QUrl(u"qrc:/qt/qml/RefGui/NestedTouchpadBoundsTest.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	QQuickWindow window;
+	window.resize(400, 400);
+	window.show();
+	QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* root = qobject_cast<QQuickItem*>(created.get());
+	QVERIFY(root);
+	root->setParentItem(window.contentItem());
+
+	auto* outerFlick = root->findChild<QQuickItem*>(u"outerFlick"_s);
+	auto* innerFlick = root->findChild<QQuickItem*>(u"innerFlick"_s);
+	auto* innerScroller = root->findChild<QObject*>(u"innerScroller"_s);
+	QVERIFY(outerFlick && innerFlick && innerScroller);
+	QVERIFY(!innerScroller->property("allowTargetHorizontalWheel").toBool());
+
+	const auto sendPhase = [&](Qt::ScrollPhase phase, const QPoint& pixelDelta) {
+		const QPointF innerCenter = innerFlick->mapToScene(QPointF(innerFlick->width() / 2.0, innerFlick->height() / 2.0));
+		QVERIFY(innerCenter.y() >= 0.0 && innerCenter.y() < window.height());
+		QWheelEvent ev(innerCenter, window.mapToGlobal(innerCenter), pixelDelta, QPoint(),
+		               Qt::NoButton, Qt::NoModifier, phase, false);
+		QCoreApplication::sendEvent(&window, &ev);
+	};
+
+	// a) Fast downward touchpad gesture with initial horizontal tremor stays pinned at maxContentY.
+	constexpr qreal startOuterY = 300.0;
+	constexpr qreal maxInnerY = 200.0;
+	outerFlick->setProperty("contentY", startOuterY);
+	innerFlick->setProperty("contentY", 0.0);
+	qreal prevInnerY = 0.0;
+	bool reachedBottom = false;
+	const auto checkDownStep = [&] {
+		const qreal y = innerFlick->property("contentY").toReal();
+		QVERIFY2(y >= prevInnerY - 0.01, qPrintable(u"innerFlick jumped back: %1 -> %2"_s.arg(prevInnerY).arg(y)));
+		if(reachedBottom)
+		{
+			QVERIFY2(std::abs(y - maxInnerY) <= 0.5, qPrintable(u"innerFlick left bottom bound: %1"_s.arg(y)));
+		}
+		else if(y >= maxInnerY - 0.5)
+		{
+			reachedBottom = true;
+		}
+		prevInnerY = y;
+	};
+
+	sendPhase(Qt::ScrollBegin, QPoint(1, 0));
+	checkDownStep();
+	if(QTest::currentTestFailed()) return;
+	for(int i = 0; i < 4; ++i)
+	{
+		QTest::qWait(8);
+		sendPhase(Qt::ScrollUpdate, QPoint(0, -60));
+		checkDownStep();
+		if(QTest::currentTestFailed()) return;
+	}
+	QVERIFY(reachedBottom);
+	sendPhase(Qt::ScrollUpdate, QPoint(0, -30));
+	checkDownStep();
+	if(QTest::currentTestFailed()) return;
+	sendPhase(Qt::ScrollUpdate, QPoint(1, -30));
+	checkDownStep();
+	if(QTest::currentTestFailed()) return;
+	sendPhase(Qt::ScrollMomentum, QPoint(0, -25));
+	checkDownStep();
+	if(QTest::currentTestFailed()) return;
+	sendPhase(Qt::ScrollEnd, QPoint(0, 0));
+	checkDownStep();
+	if(QTest::currentTestFailed()) return;
+	QTest::qWait(50);
+	checkDownStep();
+	if(QTest::currentTestFailed()) return;
+	QVERIFY2(outerFlick->property("contentY").toReal() > startOuterY,
+	         qPrintable(u"outerFlick did not scroll down: %1"_s.arg(outerFlick->property("contentY").toReal())));
+
+	// b) Fast upward touchpad gesture with initial horizontal tremor stays pinned at 0.
+	outerFlick->setProperty("contentY", startOuterY);
+	innerFlick->setProperty("contentY", maxInnerY);
+	prevInnerY = maxInnerY;
+	bool reachedTop = false;
+	const auto checkUpStep = [&] {
+		const qreal y = innerFlick->property("contentY").toReal();
+		QVERIFY2(y <= prevInnerY + 0.01, qPrintable(u"innerFlick jumped forward: %1 -> %2"_s.arg(prevInnerY).arg(y)));
+		if(reachedTop)
+		{
+			QVERIFY2(std::abs(y) <= 0.5, qPrintable(u"innerFlick left top bound: %1"_s.arg(y)));
+		}
+		else if(y <= 0.5)
+		{
+			reachedTop = true;
+		}
+		prevInnerY = y;
+	};
+
+	sendPhase(Qt::ScrollBegin, QPoint(-1, 0));
+	checkUpStep();
+	if(QTest::currentTestFailed()) return;
+	for(int i = 0; i < 4; ++i)
+	{
+		QTest::qWait(8);
+		sendPhase(Qt::ScrollUpdate, QPoint(0, 60));
+		checkUpStep();
+		if(QTest::currentTestFailed()) return;
+	}
+	QVERIFY(reachedTop);
+	sendPhase(Qt::ScrollUpdate, QPoint(0, 30));
+	checkUpStep();
+	if(QTest::currentTestFailed()) return;
+	sendPhase(Qt::ScrollUpdate, QPoint(-1, 30));
+	checkUpStep();
+	if(QTest::currentTestFailed()) return;
+	sendPhase(Qt::ScrollMomentum, QPoint(0, 25));
+	checkUpStep();
+	if(QTest::currentTestFailed()) return;
+	sendPhase(Qt::ScrollEnd, QPoint(0, 0));
+	checkUpStep();
+	if(QTest::currentTestFailed()) return;
+	QTest::qWait(50);
+	checkUpStep();
+	if(QTest::currentTestFailed()) return;
+	QVERIFY2(outerFlick->property("contentY").toReal() < startOuterY,
+	         qPrintable(u"outerFlick did not scroll up: %1"_s.arg(outerFlick->property("contentY").toReal())));
+
+	// c) Pure horizontal wheel still scrolls a horizontally-scrollable Flickable with SmoothScroller.
+	const QByteArray horizQml = R"QML(
+import QtQuick
+import RefGui
+Item {
+	width: 400
+	height: 200
+	Flickable {
+		id: horizFlick
+		objectName: "horizFlick"
+		anchors.fill: parent
+		contentWidth: 800
+		contentHeight: 600
+		boundsBehavior: Flickable.StopAtBounds
+		SmoothScroller {
+			id: horizScroller
+			objectName: "horizScroller"
+			target: horizFlick
+		}
+	}
+}
+)QML";
+	QQmlComponent horizComponent(&engine);
+	horizComponent.setData(horizQml, QUrl(u"qrc:/qt/qml/RefGui/HorizontalScrollerTest.qml"_s));
+	QVERIFY2(horizComponent.isReady(), qPrintable(horizComponent.errorString()));
+
+	std::unique_ptr<QObject> horizCreated(horizComponent.create());
+	QVERIFY2(horizCreated, qPrintable(horizComponent.errorString()));
+	auto* horizRoot = qobject_cast<QQuickItem*>(horizCreated.get());
+	QVERIFY(horizRoot);
+	horizRoot->setParentItem(window.contentItem());
+
+	auto* horizFlick = horizRoot->findChild<QQuickItem*>(u"horizFlick"_s);
+	auto* horizScroller = horizRoot->findChild<QObject*>(u"horizScroller"_s);
+	QVERIFY(horizFlick && horizScroller);
+	QVERIFY(horizScroller->property("allowTargetHorizontalWheel").toBool());
+	QCOMPARE(horizFlick->property("contentX").toReal(), 0.0);
+
+	const QPointF horizCenter = horizFlick->mapToScene(QPointF(horizFlick->width() / 2.0, horizFlick->height() / 2.0));
+	QWheelEvent horizWheel(horizCenter, window.mapToGlobal(horizCenter), QPoint(), QPoint(-120, 0),
+	                       Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+	QCoreApplication::sendEvent(&window, &horizWheel);
+	QTRY_VERIFY2(horizFlick->property("contentX").toReal() > 0.0,
+	             qPrintable(u"horizFlick did not scroll horizontally: %1"_s.arg(horizFlick->property("contentX").toReal())));
+
+	// d) No QML warnings.
+	QVERIFY2(warningsSpy.isEmpty(), qPrintable(u"Unexpected QML warnings: %1"_s.arg(warningsSpy.count())));
 }
 void TestToolBlock::loadOlderDoesNotChainWithoutUserScroll()
 {

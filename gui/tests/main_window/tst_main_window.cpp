@@ -11055,9 +11055,10 @@ void TestMainWindow::sessionToolGoalSectionRendersInCreateAndResumeWithoutWarnin
 void TestMainWindow::configDialogSubscriptionBarDetachWarningAndZeroWarnings()
 {
 	MainFixture f;
+	const QString secretUrl = u"https://user:secret@example.com/ref/secret-token?key=topsecret"_s;
 	f.stub.setConfigSubscription(QJsonObject{
 		{u"name"_s, u"Team config"_s},
-		{u"url"_s, u"https://example.com/ref.json"_s},
+		{u"url"_s, secretUrl},
 		{u"auto_update"_s, true},
 		{u"interval_minutes"_s, 60},
 		{u"update_on_startup"_s, true},
@@ -11101,6 +11102,28 @@ void TestMainWindow::configDialogSubscriptionBarDetachWarningAndZeroWarnings()
 	QVERIFY(subErrorRow->isVisible());
 	QVERIFY(!subscribeBtn->isVisible());
 	QVERIFY(!detachBanner->isVisible());
+
+	QQuickItem* subHostLabel = findByName(subBar, u"configSubscriptionHostLabel"_s);
+	QVERIFY(subHostLabel);
+	QVERIFY(subHostLabel->isVisible());
+	const QString displayedHost = subHostLabel->property("text").toString();
+	QCOMPARE(displayedHost, u"example.com"_s);
+	QVERIFY(!displayedHost.contains(u"user"_s));
+	QVERIFY(!displayedHost.contains(u"secret"_s));
+	QVERIFY(!displayedHost.contains(u"secret-token"_s));
+	QVERIFY(!displayedHost.contains(u"topsecret"_s));
+
+	// No tooltip under the subscription bar may expose the full URL or secret segments.
+	for(QObject* child : subBar->findChildren<QObject*>())
+	{
+		if(!QByteArray(child->metaObject()->className()).startsWith("PlainToolTip"))
+		{
+			continue;
+		}
+		const QString tip = child->property("text").toString();
+		QVERIFY2(tip != secretUrl && !tip.contains(u"secret-token"_s) && !tip.contains(u"topsecret"_s),
+		         "Subscription bar tooltip exposed URL or secret token");
+	}
 
 	// Dirty edit triggers detach warning banner immediately.
 	f.workspace->configEditor()->setStringAt({u"$name"_s}, u"Local Override"_s);

@@ -36,6 +36,7 @@ FocusScope {
 	readonly property bool isSubscribedProfile: editor.selectedFileSubscribed
 	readonly property bool canDeleteProfile: editor.selectedFileExists || editor.selectedFileExternal || editor.files.length > 1
 	readonly property string selectedSubUrl: String(editor.selectedSubscription.url ?? "")
+	readonly property string selectedSubHost: subscriptionHost(selectedSubUrl)
 	readonly property string selectedSubError: String(editor.selectedSubscription.lastError ?? "")
 	readonly property bool selectedSubAuto: Boolean(editor.selectedSubscription.autoUpdate)
 	readonly property int selectedSubInterval: {
@@ -154,6 +155,20 @@ FocusScope {
 
 	function formatIntervalPreset(minutes) {
 		return minutes < 60 ? (minutes + "m") : (Math.round(minutes / 60) + "h")
+	}
+
+	function subscriptionHost(rawUrl) {
+		const trimmed = String(rawUrl ?? "").trim()
+		if (trimmed === "")
+			return ""
+		let authority = trimmed.replace(/^[a-z][a-z\d+.-]*:\/\//i, "")
+		const pathEnd = authority.search(/[/?#]/)
+		if (pathEnd >= 0)
+			authority = authority.slice(0, pathEnd)
+		const atIndex = authority.lastIndexOf("@")
+		if (atIndex >= 0)
+			authority = authority.slice(atIndex + 1)
+		return authority
 	}
 
 	function isValidSubscriptionUrl(raw) {
@@ -1419,20 +1434,13 @@ FocusScope {
 
 								Text {
 									id: subUrlLabel
+									objectName: "configSubscriptionHostLabel"
 									textFormat: Text.PlainText
 									width: parent.width
-									text: dialog.selectedSubUrl
+									text: dialog.selectedSubHost
 									color: Theme.text
 									font { family: Theme.monoFamily; pixelSize: Theme.smallFontSize }
-									elide: Text.ElideMiddle
-								}
-
-								HoverHandler { id: subUrlHover }
-								PlainToolTip {
-									parent: subUrlLabel
-									visible: subUrlHover.hovered && dialog.selectedSubUrl !== ""
-									text: dialog.selectedSubUrl
-									delay: 300
+									elide: Text.ElideRight
 								}
 							}
 
