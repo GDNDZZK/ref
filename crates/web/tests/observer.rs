@@ -387,7 +387,10 @@ async fn default_startup_auto_creates_observer_key_prints_both_urls_and_authenti
     let second = env.run(&["--no-open"]);
     assert!(second.status.success(), "{second:?}");
     let second_out = String::from_utf8_lossy(&second.stdout);
-    assert!(second_out.contains("already running on port"), "{second_out}");
+    assert!(
+        second_out.contains("already running on port"),
+        "{second_out}"
+    );
     assert_dual_urls(&second_out, &login_token, &obs_key);
 }
 

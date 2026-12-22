@@ -204,7 +204,10 @@ mod tests {
         let dir = temp_dir("observer");
         let observer = load_or_create_in(&dir, OBSERVER_TOKEN).await.unwrap();
         assert!(OBSERVER_TOKEN.is_valid(&observer));
-        assert_eq!(load_or_create_in(&dir, OBSERVER_TOKEN).await.unwrap(), observer);
+        assert_eq!(
+            load_or_create_in(&dir, OBSERVER_TOKEN).await.unwrap(),
+            observer
+        );
         let login = load_or_create_in(&dir, LOGIN_TOKEN).await.unwrap();
         assert_ne!(observer, login);
         let file = dir.join("observer-token");
