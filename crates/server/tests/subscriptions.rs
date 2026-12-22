@@ -175,9 +175,11 @@ async fn subscription_lifecycle_headers_caching_dedup_errors_and_auto_unsubscrib
     let mode = Arc::new(Mutex::new("v1"));
     let mode_c = mode.clone();
     let v1_body =
-        "{\n  \"$name\": \"Remote V1\",\n  \"model\": \"p/m1\",\n  \"proxy\": \"direct\"\n}\n".to_string();
+        "{\n  \"$name\": \"Remote V1\",\n  \"model\": \"p/m1\",\n  \"proxy\": \"direct\"\n}\n"
+            .to_string();
     let v2_body =
-        "{\n  \"$name\": \"Remote V2\",\n  \"model\": \"p/m2\",\n  \"proxy\": \"direct\"\n}\n".to_string();
+        "{\n  \"$name\": \"Remote V2\",\n  \"model\": \"p/m2\",\n  \"proxy\": \"direct\"\n}\n"
+            .to_string();
     let v1_c = v1_body.clone();
     let v2_c = v2_body.clone();
 
@@ -232,7 +234,10 @@ async fn subscription_lifecycle_headers_caching_dedup_errors_and_auto_unsubscrib
     )
     .await
     .unwrap_err();
-    assert!(bad_interval.message.contains("at least 5"), "{bad_interval}");
+    assert!(
+        bad_interval.message.contains("at least 5"),
+        "{bad_interval}"
+    );
 
     // 1. Create subscription in subdirectory using http:// and verify User-Agent header.
     let sub_url = format!("{base}/team.json?token=super-secret");
@@ -261,8 +266,20 @@ async fn subscription_lifecycle_headers_caching_dedup_errors_and_auto_unsubscrib
         .expect("subscribed entry listed");
     assert_eq!(entry.label.as_deref(), Some("Team Sub"));
     assert!(!entry.is_external);
-    let first_updated = entry.subscription.as_ref().unwrap().last_updated_at.unwrap();
-    assert!(entry.subscription.as_ref().unwrap().last_checked_at.is_some());
+    let first_updated = entry
+        .subscription
+        .as_ref()
+        .unwrap()
+        .last_updated_at
+        .unwrap();
+    assert!(
+        entry
+            .subscription
+            .as_ref()
+            .unwrap()
+            .last_checked_at
+            .is_some()
+    );
     assert_eq!(
         recorded.lock().unwrap()[0].path,
         "/team.json?token=super-secret"
@@ -352,9 +369,16 @@ async fn subscription_lifecycle_headers_caching_dedup_errors_and_auto_unsubscrib
     let heal_req = recorded.lock().unwrap().last().unwrap().clone();
     assert!(!heal_req.headers.contains_key("if-none-match"));
     assert!(!heal_req.headers.contains_key("if-modified-since"));
-    assert_eq!(std::fs::read_to_string(cfg_dir.join("profiles/team.json")).unwrap(), v1_body);
+    assert_eq!(
+        std::fs::read_to_string(cfg_dir.join("profiles/team.json")).unwrap(),
+        v1_body
+    );
 
-    std::fs::write(cfg_dir.join("profiles/team.json"), "{\"model\":\"p/tampered\"}\n").unwrap();
+    std::fs::write(
+        cfg_dir.join("profiles/team.json"),
+        "{\"model\":\"p/tampered\"}\n",
+    )
+    .unwrap();
     let hits_before_tamper_heal = hits.load(Ordering::SeqCst);
     let _ = call(
         &hub,
@@ -369,7 +393,10 @@ async fn subscription_lifecycle_headers_caching_dedup_errors_and_auto_unsubscrib
     let tamper_req = recorded.lock().unwrap().last().unwrap().clone();
     assert!(!tamper_req.headers.contains_key("if-none-match"));
     assert!(!tamper_req.headers.contains_key("if-modified-since"));
-    assert_eq!(std::fs::read_to_string(cfg_dir.join("profiles/team.json")).unwrap(), v1_body);
+    assert_eq!(
+        std::fs::read_to_string(cfg_dir.join("profiles/team.json")).unwrap(),
+        v1_body
+    );
 
     // 4. Invalid JSON / non-object / 500 preserve local cache and redact URL query string from last_error.
     for bad in ["bad_json", "array", "500"] {
@@ -384,7 +411,10 @@ async fn subscription_lifecycle_headers_caching_dedup_errors_and_auto_unsubscrib
         )
         .await
         .unwrap_err();
-        assert!(!err.message.contains("super-secret"), "leaked query in {err}");
+        assert!(
+            !err.message.contains("super-secret"),
+            "leaked query in {err}"
+        );
         assert_eq!(
             std::fs::read_to_string(cfg_dir.join("profiles/team.json")).unwrap(),
             v1_body
@@ -456,7 +486,9 @@ async fn subscription_lifecycle_headers_caching_dedup_errors_and_auto_unsubscrib
     let reload_warn = call(&hub, &conn, Request::ReloadConfig { cwd: None }).await;
     let warn_list: Vec<String> = serde_json::from_value(reload_warn["warnings"].clone()).unwrap();
     assert!(
-        warn_list.iter().any(|w| w.contains("profiles/team.json") && w.contains("500")),
+        warn_list
+            .iter()
+            .any(|w| w.contains("profiles/team.json") && w.contains("500")),
         "{warn_list:?}"
     );
     let broadcast_has_warn = conn.out.drain().into_iter().any(|f| match f {
@@ -465,7 +497,10 @@ async fn subscription_lifecycle_headers_caching_dedup_errors_and_auto_unsubscrib
         }
         _ => false,
     });
-    assert!(broadcast_has_warn, "ConfigChanged should carry subscription warning");
+    assert!(
+        broadcast_has_warn,
+        "ConfigChanged should carry subscription warning"
+    );
 
     // 7. SaveConfigFile auto-unsubscribes, cleans state, and registers subdirectory file in profiles.json.files.
     let edited = "{\"$name\":\"Edited Local\",\"model\":\"p/local\"}\n".to_string();
@@ -488,10 +523,9 @@ async fn subscription_lifecycle_headers_caching_dedup_errors_and_auto_unsubscrib
         .find(|f| f.file == "profiles/team.json")
         .expect("subdir profile must stay visible after auto-unsubscribe");
     assert!(edited_entry.subscription.is_none());
-    let manifest_raw: Value = serde_json::from_str(
-        &std::fs::read_to_string(cfg_dir.join("profiles.json")).unwrap(),
-    )
-    .unwrap();
+    let manifest_raw: Value =
+        serde_json::from_str(&std::fs::read_to_string(cfg_dir.join("profiles.json")).unwrap())
+            .unwrap();
     assert!(manifest_raw.get("subscriptions").is_none());
     assert!(
         manifest_raw["files"]
@@ -640,8 +674,9 @@ async fn external_profile_delete_never_removes_source_file_on_disk() {
         .await,
     )
     .unwrap();
-    assert_eq!(selected.selected_file, ext_str);
-    let ext_entry = selected.files.iter().find(|f| f.file == ext_str).unwrap();
+    let ext_norm = ext_str.replace('\\', "/");
+    assert_eq!(selected.selected_file, ext_norm);
+    let ext_entry = selected.files.iter().find(|f| f.file == ext_norm).unwrap();
     assert!(ext_entry.is_external);
     assert!(ext_entry.active);
 
@@ -658,7 +693,7 @@ async fn external_profile_delete_never_removes_source_file_on_disk() {
         .await,
     )
     .unwrap();
-    assert!(!after_del.files.iter().any(|f| f.file == ext_str));
+    assert!(!after_del.files.iter().any(|f| f.file == ext_norm));
     assert_eq!(std::fs::read_to_string(&ext_path).unwrap(), ext_content);
 }
 
@@ -702,8 +737,14 @@ async fn bad_registered_symlink_warns_without_blocking_list_or_delete() {
     assert!(listed.files.iter().any(|f| f.file == "ref.json"));
     assert!(!listed.files.iter().any(|f| f.file == "profiles/bad.json"));
     let warnings = &listed.warnings;
-    assert!(warnings.iter().any(|w| w.contains("profiles/bad.json")), "{warnings:?}");
-    assert!(warnings.iter().any(|w| w.contains("../escape.json")), "{warnings:?}");
+    assert!(
+        warnings.iter().any(|w| w.contains("profiles/bad.json")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("../escape.json")),
+        "{warnings:?}"
+    );
 
     // DeleteConfigFile safely unregisters the symlink entry without removing the symlink or target.
     let after_del: ConfigFilesInfo = serde_json::from_value(
@@ -718,9 +759,17 @@ async fn bad_registered_symlink_warns_without_blocking_list_or_delete() {
         .await,
     )
     .unwrap();
-    assert!(!after_del.files.iter().any(|f| f.file == "profiles/bad.json"));
+    assert!(
+        !after_del
+            .files
+            .iter()
+            .any(|f| f.file == "profiles/bad.json")
+    );
     assert!(bad_link.symlink_metadata().is_ok());
-    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "{\"$name\":\"Outside\"}\n");
+    assert_eq!(
+        std::fs::read_to_string(&outside).unwrap(),
+        "{\"$name\":\"Outside\"}\n"
+    );
     let manifest_raw = std::fs::read_to_string(cfg_dir.join("profiles.json")).unwrap();
     assert!(!manifest_raw.contains("profiles/bad.json"));
 }

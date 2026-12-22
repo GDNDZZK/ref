@@ -87,7 +87,9 @@ pub fn validate_subscription_url(raw: &str) -> Result<String, String> {
 pub(crate) fn validate_interval_minutes(interval_minutes: u32) -> Result<(), String> {
     let min = ref_proto::MIN_SUBSCRIPTION_INTERVAL_MINUTES;
     if interval_minutes < min {
-        return Err(format!("Subscription interval must be at least {min} minutes."));
+        return Err(format!(
+            "Subscription interval must be at least {min} minutes."
+        ));
     }
     Ok(())
 }
@@ -99,7 +101,10 @@ pub(crate) fn load_states(
         return Ok(BTreeMap::new());
     }
     let path = config_dir.join(SUBSCRIPTIONS_STATE_FILE);
-    if regular_metadata_opt(&path, SUBSCRIPTIONS_STATE_FILE).map_err(|e| e.message)?.is_none() {
+    if regular_metadata_opt(&path, SUBSCRIPTIONS_STATE_FILE)
+        .map_err(|e| e.message)?
+        .is_none()
+    {
         return Ok(BTreeMap::new());
     }
     let raw = std::fs::read_to_string(&path)
@@ -154,8 +159,8 @@ pub(crate) async fn fetch_subscription(
 ) -> Result<FetchOutcome, String> {
     let validated = validate_subscription_url(url_str)?;
     let url = Url::parse(&validated).map_err(|e| format!("Invalid subscription URL: {e}"))?;
-    let client = build_http_client(&url, proxy, Some(API_REQUEST_TIMEOUT))
-        .map_err(|e| format!("{e:#}"))?;
+    let client =
+        build_http_client(&url, proxy, Some(API_REQUEST_TIMEOUT)).map_err(|e| format!("{e:#}"))?;
     let mut req = client.get(url);
     if let Some(tag) = etag.map(str::trim).filter(|s| !s.is_empty()) {
         req = req.header(IF_NONE_MATCH, tag);
@@ -219,7 +224,10 @@ pub(crate) async fn fetch_subscription(
 }
 
 fn read_existing_sha256(path: &Path, label: &str) -> Result<Option<String>, String> {
-    if regular_metadata_opt(path, label).map_err(|e| e.message)?.is_none() {
+    if regular_metadata_opt(path, label)
+        .map_err(|e| e.message)?
+        .is_none()
+    {
         return Ok(None);
     }
     let bytes = std::fs::read(path).map_err(|e| format!("Cannot read {label}: {e}"))?;
@@ -293,7 +301,8 @@ pub(crate) async fn refresh_one_subscription(
     proxy: &ProxyConfig,
 ) -> Result<bool, String> {
     let home = effective_home(hub).map(Path::to_path_buf);
-    let resolved = resolve_profile(config_dir, home.as_deref(), &spec.file).map_err(|e| e.message)?;
+    let resolved =
+        resolve_profile(config_dir, home.as_deref(), &spec.file).map_err(|e| e.message)?;
     let url = validate_subscription_url(&spec.url)?;
 
     let (etag, last_modified) = {
@@ -303,26 +312,28 @@ pub(crate) async fn refresh_one_subscription(
         let path = resolved.path.clone();
         let label = resolved.display_file.clone();
         let is_external = resolved.is_external;
-        tokio::task::spawn_blocking(move || -> Result<(Option<String>, Option<String>), String> {
-            let states = load_states(&dir)?;
-            let Some(st) = states.get(&key) else {
-                return Ok((None, None));
-            };
-            if st.etag.is_none() && st.last_modified.is_none() {
-                return Ok((None, None));
-            }
-            let Some(recorded_sha) = st.content_sha256.as_deref() else {
-                return Ok((None, None));
-            };
-            if !is_external {
-                config_files::verify_regular_parents(&dir, &path).map_err(|e| e.message)?;
-            }
-            let disk_sha = read_existing_sha256(&path, &label)?;
-            if disk_sha.as_deref() != Some(recorded_sha) {
-                return Ok((None, None));
-            }
-            Ok((st.etag.clone(), st.last_modified.clone()))
-        })
+        tokio::task::spawn_blocking(
+            move || -> Result<(Option<String>, Option<String>), String> {
+                let states = load_states(&dir)?;
+                let Some(st) = states.get(&key) else {
+                    return Ok((None, None));
+                };
+                if st.etag.is_none() && st.last_modified.is_none() {
+                    return Ok((None, None));
+                }
+                let Some(recorded_sha) = st.content_sha256.as_deref() else {
+                    return Ok((None, None));
+                };
+                if !is_external {
+                    config_files::verify_regular_parents(&dir, &path).map_err(|e| e.message)?;
+                }
+                let disk_sha = read_existing_sha256(&path, &label)?;
+                if disk_sha.as_deref() != Some(recorded_sha) {
+                    return Ok((None, None));
+                }
+                Ok((st.etag.clone(), st.last_modified.clone()))
+            },
+        )
         .await
         .map_err(|e| format!("reading subscription state failed: {e}"))??
     };
@@ -403,26 +414,31 @@ pub(crate) async fn refresh_active_if_subscribed(
         let _guard = hub.config_files_lock.lock().await;
         let dir = config_dir.clone();
         let home_opt = home.clone();
-        let res = tokio::task::spawn_blocking(move || -> Result<Option<SubscriptionSpec>, String> {
-            let manifest = load_manifest(&dir).map_err(|e| e.message)?;
-            let active_raw = manifest.active.as_deref().unwrap_or(ACTIVE_FILE);
-            let active = resolve_profile(&dir, home_opt.as_deref(), active_raw)
-                .map_err(|e| e.message)?;
-            let spec = manifest
-                .subscriptions
-                .into_iter()
-                .find(|s| spec_matches_key(&dir, home_opt.as_deref(), s, &active.state_key));
-            Ok(spec)
-        })
-        .await;
+        let res =
+            tokio::task::spawn_blocking(move || -> Result<Option<SubscriptionSpec>, String> {
+                let manifest = load_manifest(&dir).map_err(|e| e.message)?;
+                let active_raw = manifest.active.as_deref().unwrap_or(ACTIVE_FILE);
+                let active = resolve_profile(&dir, home_opt.as_deref(), active_raw)
+                    .map_err(|e| e.message)?;
+                let spec = manifest
+                    .subscriptions
+                    .into_iter()
+                    .find(|s| spec_matches_key(&dir, home_opt.as_deref(), s, &active.state_key));
+                Ok(spec)
+            })
+            .await;
         match res {
             Ok(Ok(Some(spec))) => spec,
             Ok(Ok(None)) => return None,
             Ok(Err(err)) => {
-                return Some(format!("Failed to inspect remote config subscriptions: {err}"));
+                return Some(format!(
+                    "Failed to inspect remote config subscriptions: {err}"
+                ));
             }
             Err(err) => {
-                return Some(format!("Failed to inspect remote config subscriptions: {err}"));
+                return Some(format!(
+                    "Failed to inspect remote config subscriptions: {err}"
+                ));
             }
         }
     };

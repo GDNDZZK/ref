@@ -1081,12 +1081,9 @@ onBeforeUnmount(() => {
           <Icon icon="globe-16" class="sub-icon" />
           <span class="sub-url" :title="selectedSubscription.url">{{ selectedSubscription.url }}</span>
           <span class="sub-pill">{{ subscriptionScheduleText }}</span>
-          <span
-            v-if="subscriptionTimestampText"
-            class="sub-time"
-            :title="subscriptionTimestampTitle"
-            >{{ subscriptionTimestampText }}</span
-          >
+          <span v-if="subscriptionTimestampText" class="sub-time" :title="subscriptionTimestampTitle">
+            {{ subscriptionTimestampText }}
+          </span>
         </div>
         <div class="sub-actions">
           <button

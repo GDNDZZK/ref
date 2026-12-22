@@ -301,7 +301,10 @@ pub(crate) fn resolve_profile(
         return Err(invalid());
     }
     let parts: Vec<&str> = rest.split('/').collect();
-    if parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || *p == "." || *p == "..")
+    {
         return Err(invalid());
     }
     let file_name = *parts.last().ok_or_else(invalid)?;
@@ -312,7 +315,9 @@ pub(crate) fn resolve_profile(
         return Err(invalid());
     }
     let display_file = parts.join("/");
-    let path = parts.iter().fold(config_dir.to_path_buf(), |acc, p| acc.join(p));
+    let path = parts
+        .iter()
+        .fold(config_dir.to_path_buf(), |acc, p| acc.join(p));
     let auto_discovered = parts.len() == 1;
     Ok(ResolvedProfile {
         state_key: display_file.clone(),
@@ -335,10 +340,10 @@ fn resolve_external_profile(
     }
     let is_tilde = slashed.starts_with("~/");
     if is_tilde && home.is_none() {
-        return Err(
-            format!("Cannot expand '~' for profile {trimmed:?}: home directory is not configured.")
-                .into(),
-        );
+        return Err(format!(
+            "Cannot expand '~' for profile {trimmed:?}: home directory is not configured."
+        )
+        .into());
     }
     if slashed.split('/').any(|p| p == "..") {
         return Err(invalid());
@@ -355,10 +360,10 @@ fn resolve_external_profile(
         return Err(format!("Reserved temp file cannot be used as a profile: {trimmed:?}").into());
     }
     if !has_external_extension(file_name) {
-        return Err(
-            format!("External config profile must end with .json, .jsonc, or .bak: {trimmed:?}")
-                .into(),
-        );
+        return Err(format!(
+            "External config profile must end with .json, .jsonc, or .bak: {trimmed:?}"
+        )
+        .into());
     }
     for reserved in RESERVED_FILES {
         if path == config_dir.join(reserved) {
@@ -483,10 +488,7 @@ pub(crate) fn load_manifest(config_dir: &Path) -> Result<ProfileManifest, ApiErr
 
 fn save_manifest(config_dir: &Path, manifest: &ProfileManifest) -> Result<(), ApiError> {
     let manifest_path = config_dir.join(PROFILES_FILE);
-    if manifest.active.is_none()
-        && manifest.files.is_empty()
-        && manifest.subscriptions.is_empty()
-    {
+    if manifest.active.is_none() && manifest.files.is_empty() && manifest.subscriptions.is_empty() {
         match std::fs::symlink_metadata(&manifest_path) {
             Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {
                 std::fs::remove_file(&manifest_path)
@@ -842,7 +844,14 @@ fn collect_manifest_profiles(
     config_dir: &Path,
     home: Option<&Path>,
     manifest: &ProfileManifest,
-) -> Result<(ResolvedProfile, BTreeMap<String, ResolvedProfile>, Vec<String>), ApiError> {
+) -> Result<
+    (
+        ResolvedProfile,
+        BTreeMap<String, ResolvedProfile>,
+        Vec<String>,
+    ),
+    ApiError,
+> {
     let active = active_profile(config_dir, home, manifest)?;
     let mut map: BTreeMap<String, ResolvedProfile> = BTreeMap::new();
     let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
@@ -1011,7 +1020,11 @@ fn generate_unique_profile(
     let taken: BTreeSet<String> = manifest
         .files
         .iter()
-        .filter_map(|f| resolve_profile(config_dir, home, f).ok().map(|r| r.state_key))
+        .filter_map(|f| {
+            resolve_profile(config_dir, home, f)
+                .ok()
+                .map(|r| r.state_key)
+        })
         .chain(manifest.subscriptions.iter().filter_map(|s| {
             resolve_profile(config_dir, home, &s.file)
                 .ok()
@@ -1149,7 +1162,13 @@ async fn build_info(
             };
             let sub_view = subs_by_key.get(key).cloned();
             let is_active = key == &active.state_key;
-            files.push(build_entry(prof, is_active, meta.as_ref(), &decoded, sub_view));
+            files.push(build_entry(
+                prof,
+                is_active,
+                meta.as_ref(),
+                &decoded,
+                sub_view,
+            ));
             if is_selected {
                 selected_decoded = Some(decoded);
             }
@@ -1423,21 +1442,18 @@ async fn create_subscribed_config_file(
         let url_c = url.clone();
         tokio::task::spawn_blocking(move || -> Result<ResolvedProfile, ApiError> {
             let manifest = load_manifest(&dir)?;
-            let res = if let Some(raw_file) = file
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                resolve_profile(&dir, home_opt.as_deref(), raw_file)?
-            } else {
-                let stem = sub_name_c
-                    .as_deref()
-                    .and_then(slugify_profile_name)
-                    .or_else(|| label_c.as_deref().and_then(slugify_profile_name))
-                    .or_else(|| url_stem_hint(&url_c))
-                    .or_else(|| Some("subscription".to_string()));
-                generate_unique_profile(&dir, home_opt.as_deref(), &manifest, stem)?
-            };
+            let res =
+                if let Some(raw_file) = file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    resolve_profile(&dir, home_opt.as_deref(), raw_file)?
+                } else {
+                    let stem = sub_name_c
+                        .as_deref()
+                        .and_then(slugify_profile_name)
+                        .or_else(|| label_c.as_deref().and_then(slugify_profile_name))
+                        .or_else(|| url_stem_hint(&url_c))
+                        .or_else(|| Some("subscription".to_string()));
+                    generate_unique_profile(&dir, home_opt.as_deref(), &manifest, stem)?
+                };
             if !res.is_external {
                 verify_regular_parents(&dir, &res.path)?;
             }
@@ -1449,11 +1465,9 @@ async fn create_subscribed_config_file(
                 .iter()
                 .any(|s| spec_matches_key(&dir, home_opt.as_deref(), s, &res.state_key))
             {
-                return Err(format!(
-                    "Config profile is already subscribed: {}",
-                    res.display_file
-                )
-                .into());
+                return Err(
+                    format!("Config profile is already subscribed: {}", res.display_file).into(),
+                );
             }
             Ok(res)
         })
@@ -1494,11 +1508,7 @@ async fn create_subscribed_config_file(
             verify_regular_parents(&dir_for_write, &target_c.path)?;
         }
         if regular_metadata_opt(&target_c.path, &target_c.display_file)?.is_some() {
-            return Err(format!(
-                "Config profile already exists: {}",
-                target_c.display_file
-            )
-            .into());
+            return Err(format!("Config profile already exists: {}", target_c.display_file).into());
         }
         if manifest
             .subscriptions
@@ -1807,9 +1817,8 @@ fn pick_next_active(
         match &best {
             Some((best_mtime, best_name))
                 if mtime < *best_mtime
-                    || (mtime == *best_mtime && prof.display_file.as_str() >= best_name.as_str()) =>
-            {
-            }
+                    || (mtime == *best_mtime
+                        && prof.display_file.as_str() >= best_name.as_str()) => {}
             _ => best = Some((mtime, prof.display_file)),
         }
     }
@@ -1887,8 +1896,12 @@ pub(crate) async fn delete_config_file(
         }
 
         let mut manifest_changed = false;
-        manifest_changed |=
-            remove_from_files(&dir_for_del, home.as_deref(), &mut manifest, &target.state_key);
+        manifest_changed |= remove_from_files(
+            &dir_for_del,
+            home.as_deref(),
+            &mut manifest,
+            &target.state_key,
+        );
         manifest_changed |= remove_from_subscriptions(
             &dir_for_del,
             home.as_deref(),
@@ -1900,12 +1913,8 @@ pub(crate) async fn delete_config_file(
         }
 
         let next_active = if is_current_active {
-            let picked = pick_next_active(
-                &dir_for_del,
-                home.as_deref(),
-                &manifest,
-                &target.state_key,
-            )?;
+            let picked =
+                pick_next_active(&dir_for_del, home.as_deref(), &manifest, &target.state_key)?;
             if manifest.active != picked {
                 manifest.active = picked.clone();
                 manifest_changed = true;
@@ -1940,8 +1949,11 @@ mod tests {
 
     #[test]
     fn resolve_profile_validation() {
-        let cfg_dir = Path::new("/tmp/ref-cfg-test");
-        let home = Path::new("/home/alice");
+        let base = std::env::temp_dir();
+        let cfg_dir_buf = base.join("ref-cfg-test");
+        let home_buf = base.join("home-alice");
+        let cfg_dir = cfg_dir_buf.as_path();
+        let home = home_buf.as_path();
 
         let root = resolve_profile(cfg_dir, Some(home), "ref.json").unwrap();
         assert_eq!(root.display_file, "ref.json");
@@ -1962,18 +1974,21 @@ mod tests {
         assert_eq!(jsonc.display_file, "ref.jsonc");
         assert!(jsonc.auto_discovered);
 
+        let expected_work = home.join("configs").join("work.jsonc");
+        let expected_work_key = normalize_slashes(&expected_work.to_string_lossy());
         let ext_tilde = resolve_profile(cfg_dir, Some(home), "~/configs/work.jsonc").unwrap();
         assert_eq!(ext_tilde.display_file, "~/configs/work.jsonc");
-        assert_eq!(ext_tilde.state_key, "/home/alice/configs/work.jsonc");
+        assert_eq!(ext_tilde.state_key, expected_work_key);
         assert!(ext_tilde.is_external);
         assert!(!ext_tilde.auto_discovered);
 
-        let ext_abs =
-            resolve_profile(cfg_dir, Some(home), "/home/alice/configs/work.jsonc").unwrap();
+        let ext_abs = resolve_profile(cfg_dir, Some(home), &expected_work_key).unwrap();
         assert_eq!(ext_abs.state_key, ext_tilde.state_key);
         assert!(ext_abs.is_external);
 
-        let ext_bak = resolve_profile(cfg_dir, Some(home), "/etc/ref/team.bak").unwrap();
+        let team_bak = base.join("etc-ref").join("team.bak");
+        let team_bak_str = normalize_slashes(&team_bak.to_string_lossy());
+        let ext_bak = resolve_profile(cfg_dir, Some(home), &team_bak_str).unwrap();
         assert!(ext_bak.is_external);
 
         for bad in [
