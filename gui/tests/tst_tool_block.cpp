@@ -1493,7 +1493,7 @@ Item {
 	const auto sendPhase = [&](Qt::ScrollPhase phase, const QPoint& pixelDelta) {
 		const QPointF innerCenter = innerFlick->mapToScene(QPointF(innerFlick->width() / 2.0, innerFlick->height() / 2.0));
 		QVERIFY(innerCenter.y() >= 0.0 && innerCenter.y() < window.height());
-		QWheelEvent ev(innerCenter, window.mapToGlobal(innerCenter), pixelDelta, QPoint(),
+		QWheelEvent ev(innerCenter, window.mapToGlobal(innerCenter), pixelDelta, pixelDelta * 2,
 		               Qt::NoButton, Qt::NoModifier, phase, false);
 		QCoreApplication::sendEvent(&window, &ev);
 	};
