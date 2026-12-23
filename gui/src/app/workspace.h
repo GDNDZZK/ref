@@ -242,6 +242,8 @@ public:
 	Q_INVOKABLE void exportTranscript(const QString& sessionId, const QString& path, const QJSValue& cb);
 	// `command` is peers, peers-name, peers-inbox or peers-outbox; `cb` gets the text to show.
 	Q_INVOKABLE void peerCommand(const QString& sessionId, const QString& command, const QString& args, const QJSValue& cb);
+	// Reads a bound goal file fresh from disk for preview; `cb` gets (ok, {kind, path, bytes, ...} | error).
+	Q_INVOKABLE void fetchGoalFile(const QString& sessionId, const QString& messageId, const QString& callId, const QString& path, const QJSValue& cb);
 	// The sub-directories (and optionally files) of `path`; `cb` gets {path, dirs, files}.
 	Q_INVOKABLE void listDirs(const QString& path, const QJSValue& cb, const QString& cwd = {}, bool includeFiles = false);
 	Q_INVOKABLE void reloadConfig(const QJSValue& cb = {});

@@ -484,6 +484,66 @@ private slots:
 		QCOMPARE(withoutCatalog->status.currentVersion, u"0.2.7"_s);
 		QVERIFY(!withoutCatalog->catalog.has_value());
 	}
+
+	void getGoalFileRoundtripsTextImageAndError()
+	{
+		FakeBackend backend;
+		int callIndex = 0;
+		backend.onRequest = [&](const QJsonObject& request) {
+			QCOMPARE(request.value(u"op"_s).toString(), u"get_goal_file"_s);
+			QCOMPARE(request.value(u"session_id"_s).toString(), u"ses_1"_s);
+			QCOMPARE(request.value(u"message_id"_s).toString(), u"msg_1"_s);
+			QCOMPARE(request.value(u"call_id"_s).toString(), u"call_goal"_s);
+			++callIndex;
+			if(callIndex == 1)
+			{
+				QCOMPARE(request.value(u"path"_s).toString(), u"/work/plan.md"_s);
+				backend.respond(request,
+				                {{u"file"_s,
+				                  QJsonObject{{u"type"_s, u"text"_s},
+				                              {u"path"_s, u"/work/plan.md"_s},
+				                              {u"bytes"_s, 11},
+				                              {u"text"_s, u"# Hello\nOk\n"_s}}}});
+				return;
+			}
+			if(callIndex == 2)
+			{
+				QCOMPARE(request.value(u"path"_s).toString(), u"/work/pic.png"_s);
+				backend.respond(request,
+				                {{u"file"_s,
+				                  QJsonObject{{u"type"_s, u"image"_s},
+				                              {u"path"_s, u"/work/pic.png"_s},
+				                              {u"bytes"_s, 70},
+				                              {u"image"_s,
+				                               QJsonObject{{u"mime"_s, u"image/png"_s},
+				                                           {u"data"_s, u"AAAA"_s},
+				                                           {u"size"_s, 70}}}}}});
+				return;
+			}
+			backend.fail(request, u"Path is not a goal file of this tool call: /work/other.md"_s);
+		};
+		ServerClient client;
+		QVERIFY(open(client, backend));
+
+		const auto textResult = await(client.getGoalFile(u"ses_1"_s, u"msg_1"_s, u"call_goal"_s, u"/work/plan.md"_s)).value();
+		QVERIFY(textResult);
+		QVERIFY(std::holds_alternative<proto::GoalFileText>(*textResult));
+		const auto& textFile = std::get<proto::GoalFileText>(*textResult);
+		QCOMPARE(textFile.bytes, quint64(11));
+		QCOMPARE(textFile.text, u"# Hello\nOk\n"_s);
+
+		const auto imageResult = await(client.getGoalFile(u"ses_1"_s, u"msg_1"_s, u"call_goal"_s, u"/work/pic.png"_s)).value();
+		QVERIFY(imageResult);
+		QVERIFY(std::holds_alternative<proto::GoalFileImage>(*imageResult));
+		const auto& imageFile = std::get<proto::GoalFileImage>(*imageResult);
+		QCOMPARE(imageFile.image.mime, u"image/png"_s);
+		QCOMPARE(imageFile.image.data, u"AAAA"_s);
+		QCOMPARE(imageFile.image.size, std::optional<quint64>(quint64(70)));
+
+		const auto failed = await(client.getGoalFile(u"ses_1"_s, u"msg_1"_s, u"call_goal"_s, u"/work/other.md"_s)).value();
+		QVERIFY(!failed);
+		QCOMPARE(failed.error().message, u"Path is not a goal file of this tool call: /work/other.md"_s);
+	}
 };
 QTEST_GUILESS_MAIN(TestServerClient)
 #include "tst_server_client.moc"

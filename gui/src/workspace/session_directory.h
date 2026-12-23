@@ -85,6 +85,8 @@ public:
 	QCoro::Task<Result<QString>> exportTranscript(QString sessionId, QString path);
 	// The answer is the text the command printed.
 	QCoro::Task<Result<QString>> peerCommand(QString sessionId, QString command, QString args);
+	// A goal file recorded on a successful `create_session` / `resume_session` call; allowed in read-only mode.
+	QCoro::Task<Result<proto::GoalFileContent>> goalFile(QString sessionId, QString messageId, QString callId, QString path);
 	// Ends a live session.
 	QCoro::Task<Result<void>> close(QString sessionId);
 	// Deletes a persisted session.

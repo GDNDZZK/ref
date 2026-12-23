@@ -111,6 +111,8 @@ set(REFGUI_APP_QML_NAMES
 	StashDialog.qml
 	BackendDialog.qml
 	UpdateDialog.qml
+	DialogLightbox.qml
+	GoalFileDialog.qml
 	FloatingBallWindow.qml
 	FloatingSessionBrowser.qml
 	Icon.qml

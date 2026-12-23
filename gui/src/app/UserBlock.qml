@@ -207,14 +207,18 @@ Block {
 						}
 					}
 
-					ProseText {
+					RichContent {
 						objectName: "goalContextText"
-						width: goalEntry.width
-						visible: (goalEntry.modelData.body ?? "") !== ""
-						textFormat: TextEdit.MarkdownText
-						markdownSource: goalEntry.modelData.body ?? ""
-						color: Theme.textMuted
-						font.pixelSize: Theme.compactFontSize
+						readonly property string body: goalEntry.modelData.body ?? ""
+						visible: body !== ""
+						contentWidth: goalEntry.width
+						segments: visible ? ToolInfo.parseRichContent(body) : []
+						textColor: Theme.textMuted
+						fontSize: Theme.compactFontSize
+						onImageClicked: image => {
+							if (block.chat)
+								block.chat.imageClicked(image)
+						}
 					}
 				}
 			}
@@ -1053,14 +1057,18 @@ Block {
 									}
 								}
 
-								ProseText {
+								RichContent {
 									objectName: "instructionEntryText"
-									width: instrEntry.width
-									visible: (instrEntry.modelData.body ?? "") !== ""
-									textFormat: TextEdit.MarkdownText
-									markdownSource: instrEntry.modelData.body ?? ""
-									color: Theme.textMuted
-									font.pixelSize: Theme.compactFontSize
+									readonly property string body: instrEntry.modelData.body ?? ""
+									visible: body !== ""
+									contentWidth: instrEntry.width
+									segments: visible ? ToolInfo.parseRichContent(body) : []
+									textColor: Theme.textMuted
+									fontSize: Theme.compactFontSize
+									onImageClicked: image => {
+										if (block.chat)
+											block.chat.imageClicked(image)
+									}
 								}
 							}
 						}

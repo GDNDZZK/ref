@@ -42,6 +42,7 @@ Parsed<ResolveSessionsResult> parseResolveSessionsResult(const QJsonObject& resu
 Parsed<PromptResult> parsePromptResult(const QJsonObject& result);             // prompt
 Parsed<MessagesPage> parseMessagesResult(const QJsonObject& result);           // messages
 Parsed<ImageData> parseImageResult(const QJsonObject& result);                 // get_image
+Parsed<GoalFileContent> parseGoalFileResult(const QJsonObject& result);        // get_goal_file
 Parsed<ServerConfig> parseConfigResult(const QJsonObject& result);             // get_config
 Parsed<ReloadConfigResult> parseReloadConfigResult(const QJsonObject& result); // reload_config
 Parsed<ConfigFilesInfo> parseConfigFilesResult(const QJsonObject& result);     // *_config_file(s)

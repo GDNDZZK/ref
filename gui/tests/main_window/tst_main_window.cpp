@@ -56,6 +56,7 @@
 #include <QtTest>
 #include <memory>
 #include <algorithm>
+#include <functional>
 
 using namespace Qt::StringLiterals;
 using namespace refgui;
@@ -79,6 +80,7 @@ public:
 	}
 
 	void setReadOnly(bool readonly) { m_readonly = readonly; }
+	void setGoalFileHandler(std::function<void(const QJsonObject&)> handler) { m_goalFileHandler = std::move(handler); }
 	void add(const QString& id, qint64 created)
 	{
 		m_sessions.insert(id, sessionInfoJson(id, {.title = u"Session "_s + id, .createdAt = created}));
@@ -449,6 +451,17 @@ private:
 		else if(op == u"get_image"_s)
 		{
 			m_fake.respond(request, {{u"image"_s, QJsonObject{{u"mime"_s, u"image/png"_s}, {u"data"_s, Png1x1Base64}, {u"id"_s, request.value(u"image_id"_s)}}}});
+		}
+		else if(op == u"get_goal_file"_s)
+		{
+			if(m_goalFileHandler)
+			{
+				m_goalFileHandler(request);
+			}
+			else
+			{
+				m_fake.fail(request, u"unexpected get_goal_file"_s);
+			}
 		}
 		else if(op == u"create_session"_s)
 		{
@@ -914,6 +927,7 @@ private:
 	int m_pinSeq = 0;
 	bool m_defaultReleasesIncludePrerelease = false;
 	bool m_readonly = false;
+	std::function<void(const QJsonObject&)> m_goalFileHandler;
 };
 
 QJsonArray manyMessagesJson()
@@ -1133,6 +1147,10 @@ private slots:
 	void sessionToolGoalSectionRendersInCreateAndResumeWithoutWarnings();
 	void configDialogSubscriptionBarDetachWarningAndZeroWarnings();
 	void doubleEscapeInterruptsEvenWhenConversationCardHasFocus();
+	void sessionToolGoalFileChipOpensPreviewDialog();
+	void goalFileDialogShowsErrorAndRetries();
+	void goalFileDialogImageZoomAndEscOrder();
+	void goalFileDialogWorksInReadOnlyMode();
 	void cleanupTestCase();
 };
 
@@ -10741,10 +10759,14 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 		return panel->isVisible() && goalProses.size() == 2 && goalPaths.size() == 1;
 	}());
 	QCOMPARE(goalPaths.at(0)->property("text").toString(), u"/repo/spec&plan.md"_s);
-	QCOMPARE(goalProses.at(0)->property("textFormat").toInt(), static_cast<int>(Qt::MarkdownText));
-	QCOMPARE(goalProses.at(0)->property("markdownSource").toString(), u"**Important** goal"_s);
-	QCOMPARE(goalProses.at(1)->property("textFormat").toInt(), static_cast<int>(Qt::MarkdownText));
-	QCOMPARE(goalProses.at(1)->property("markdownSource").toString(), u"# Spec\nDetails"_s);
+	const QVariantList firstGoalSegments = goalProses.at(0)->property("segments").toList();
+	QCOMPARE(firstGoalSegments.size(), 1);
+	QCOMPARE(firstGoalSegments.at(0).toMap().value(u"kind"_s).toString(), u"markdown"_s);
+	QCOMPARE(firstGoalSegments.at(0).toMap().value(u"content"_s).toString(), u"**Important** goal"_s);
+	const QVariantList secondGoalSegments = goalProses.at(1)->property("segments").toList();
+	QCOMPARE(secondGoalSegments.size(), 1);
+	QCOMPARE(secondGoalSegments.at(0).toMap().value(u"kind"_s).toString(), u"markdown"_s);
+	QCOMPARE(secondGoalSegments.at(0).toMap().value(u"content"_s).toString(), u"# Spec\nDetails"_s);
 
 	const auto hasBold = [](QTextDocument* doc, const QString& needle) {
 		for(QTextBlock tb = doc->begin(); tb.isValid(); tb = tb.next())
@@ -10759,12 +10781,22 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 		}
 		return false;
 	};
-	auto* textDoc = goalProses.at(0)->property("textDocument").value<QQuickTextDocument*>();
+	QQuickItem* firstGoalProse = nullptr;
+	QQuickItem* secondGoalProse = nullptr;
+	QTRY_VERIFY([&] {
+		firstGoalProse = findByTypePrefix(goalProses.at(0), "ProseText_QMLTYPE");
+		secondGoalProse = findByTypePrefix(goalProses.at(1), "ProseText_QMLTYPE");
+		return firstGoalProse && secondGoalProse;
+	}());
+	QCOMPARE(firstGoalProse->property("textFormat").toInt(), static_cast<int>(Qt::MarkdownText));
+	QCOMPARE(firstGoalProse->property("markdownSource").toString(), u"**Important** goal"_s);
+	auto* textDoc = firstGoalProse->property("textDocument").value<QQuickTextDocument*>();
 	QVERIFY(textDoc && textDoc->textDocument());
 	QTRY_VERIFY(hasBold(textDoc->textDocument(), u"Important"_s));
 	QVERIFY(!textDoc->textDocument()->toPlainText().contains(u"<session_goal>"_s));
 	QVERIFY(!textDoc->textDocument()->toPlainText().contains(u"<text>"_s));
-	auto* fileDoc = goalProses.at(1)->property("textDocument").value<QQuickTextDocument*>();
+	QCOMPARE(secondGoalProse->property("textFormat").toInt(), static_cast<int>(Qt::MarkdownText));
+	auto* fileDoc = secondGoalProse->property("textDocument").value<QQuickTextDocument*>();
 	QVERIFY(fileDoc && fileDoc->textDocument());
 	QTRY_VERIFY(fileDoc->textDocument()->toPlainText().contains(u"Spec"_s));
 	QVERIFY(!fileDoc->textDocument()->toPlainText().contains(u"<file"_s));
@@ -10798,8 +10830,17 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 	}());
 	QVERIFY(!spawnIndicator->isVisible());
 	QCOMPARE(spawnGoalPaths.at(0)->property("text").toString(), u"/repo/spec&plan.md"_s);
-	QCOMPARE(spawnGoalProses.at(0)->property("textFormat").toInt(), static_cast<int>(Qt::MarkdownText));
-	auto* spawnTextDoc = spawnGoalProses.at(0)->property("textDocument").value<QQuickTextDocument*>();
+	const QVariantList spawnGoalSegments = spawnGoalProses.at(0)->property("segments").toList();
+	QCOMPARE(spawnGoalSegments.size(), 1);
+	QCOMPARE(spawnGoalSegments.at(0).toMap().value(u"kind"_s).toString(), u"markdown"_s);
+	QCOMPARE(spawnGoalSegments.at(0).toMap().value(u"content"_s).toString(), u"**Important** goal"_s);
+	QQuickItem* spawnGoalProse = nullptr;
+	QTRY_VERIFY([&] {
+		spawnGoalProse = findByTypePrefix(spawnGoalProses.at(0), "ProseText_QMLTYPE");
+		return spawnGoalProse != nullptr;
+	}());
+	QCOMPARE(spawnGoalProse->property("textFormat").toInt(), static_cast<int>(Qt::MarkdownText));
+	auto* spawnTextDoc = spawnGoalProse->property("textDocument").value<QQuickTextDocument*>();
 	QVERIFY(spawnTextDoc && spawnTextDoc->textDocument());
 	QTRY_VERIFY(hasBold(spawnTextDoc->textDocument(), u"Important"_s));
 	QVERIFY2(warningSpy.isEmpty(), "Goal injection panel emitted QML warnings");
@@ -10906,8 +10947,10 @@ void TestMainWindow::instructionsBlockRendersDedicatedPillAndExpandsAsMarkdownWi
 	}());
 	QCOMPARE(paths.at(0)->property("text").toString(), u"/home/user/project/src/AGENTS.md"_s);
 	QCOMPARE(paths.at(1)->property("text").toString(), u"/home/user/project/gui/CLAUDE.md"_s);
-	QCOMPARE(bodies.at(0)->property("textFormat").toInt(), static_cast<int>(Qt::MarkdownText));
-	QCOMPARE(bodies.at(0)->property("markdownSource").toString(), u"Keep **parser** pure."_s);
+	const QVariantList firstInstrSegments = bodies.at(0)->property("segments").toList();
+	QCOMPARE(firstInstrSegments.size(), 1);
+	QCOMPARE(firstInstrSegments.at(0).toMap().value(u"kind"_s).toString(), u"markdown"_s);
+	QCOMPARE(firstInstrSegments.at(0).toMap().value(u"content"_s).toString(), u"Keep **parser** pure."_s);
 	const auto hasBold = [](QTextDocument* doc, const QString& needle) {
 		for(QTextBlock tb = doc->begin(); tb.isValid(); tb = tb.next())
 		{
@@ -10921,7 +10964,14 @@ void TestMainWindow::instructionsBlockRendersDedicatedPillAndExpandsAsMarkdownWi
 		}
 		return false;
 	};
-	auto* firstDoc = bodies.at(0)->property("textDocument").value<QQuickTextDocument*>();
+	QQuickItem* firstInstrProse = nullptr;
+	QTRY_VERIFY([&] {
+		firstInstrProse = findByTypePrefix(bodies.at(0), "ProseText_QMLTYPE");
+		return firstInstrProse != nullptr;
+	}());
+	QCOMPARE(firstInstrProse->property("textFormat").toInt(), static_cast<int>(Qt::MarkdownText));
+	QCOMPARE(firstInstrProse->property("markdownSource").toString(), u"Keep **parser** pure."_s);
+	auto* firstDoc = firstInstrProse->property("textDocument").value<QQuickTextDocument*>();
 	QVERIFY(firstDoc && firstDoc->textDocument());
 	QTRY_VERIFY(hasBold(firstDoc->textDocument(), u"parser"_s));
 	QVERIFY(!firstDoc->textDocument()->toPlainText().contains(u"<instructions"_s));
@@ -11033,7 +11083,10 @@ void TestMainWindow::sessionToolGoalSectionRendersInCreateAndResumeWithoutWarnin
 	QVERIFY(createGoalSection && createGoalText && createGoalFiles);
 	QVERIFY(createGoalSection->isVisible());
 	QVERIFY(createGoalText->isVisible());
-	QCOMPARE(createGoalText->property("text").toString(), u"Ship cleanly"_s);
+	const QVariantList createGoalSegments = createGoalText->property("segments").toList();
+	QCOMPARE(createGoalSegments.size(), 1);
+	QCOMPARE(createGoalSegments.at(0).toMap().value(u"kind"_s).toString(), u"markdown"_s);
+	QCOMPARE(createGoalSegments.at(0).toMap().value(u"content"_s).toString(), u"Ship cleanly"_s);
 	QVERIFY(createGoalFiles->isVisible());
 	QCOMPARE(findAllVisibleByName(createGoalFiles, u"sessionToolGoalFileChip"_s).size(), 2);
 
@@ -11043,7 +11096,10 @@ void TestMainWindow::sessionToolGoalSectionRendersInCreateAndResumeWithoutWarnin
 	QVERIFY(resumeGoalSection && resumeGoalText && resumeGoalFiles);
 	QVERIFY(resumeGoalSection->isVisible());
 	QVERIFY(resumeGoalText->isVisible());
-	QCOMPARE(resumeGoalText->property("text").toString(), u"Keep tests green"_s);
+	const QVariantList resumeGoalSegments = resumeGoalText->property("segments").toList();
+	QCOMPARE(resumeGoalSegments.size(), 1);
+	QCOMPARE(resumeGoalSegments.at(0).toMap().value(u"kind"_s).toString(), u"markdown"_s);
+	QCOMPARE(resumeGoalSegments.at(0).toMap().value(u"content"_s).toString(), u"Keep tests green"_s);
 	QVERIFY(!resumeGoalFiles->isVisible());
 
 	QQuickItem* plainGoalSection = findByName(createPlainBlock, u"sessionToolGoalSection"_s);
@@ -11200,6 +11256,374 @@ void TestMainWindow::doubleEscapeInterruptsEvenWhenConversationCardHasFocus()
 	QTRY_COMPARE(abortCount(), 1);
 	QVERIFY(!session->composer()->isInterruptArmed());
 	QVERIFY2(warningSpy.isEmpty(), "Double-Escape interrupt from ProseText focus emitted QML warnings");
+}
+
+void TestMainWindow::sessionToolGoalFileChipOpensPreviewDialog()
+{
+	MainFixture f;
+	const QString boundPath = u"/repo/docs/plan.md"_s;
+	const QString mdBody = u"# Plan\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n```mermaid\ngraph LR\n  A-->B\n```\n"_s;
+	int fetchCalls = 0;
+	f.stub.setGoalFileHandler([&](const QJsonObject& req) {
+		++fetchCalls;
+		QCOMPARE(req.value(u"session_id"_s).toString(), u"ses_a"_s);
+		QCOMPARE(req.value(u"message_id"_s).toString(), u"a_goal_preview"_s);
+		QCOMPARE(req.value(u"call_id"_s).toString(), u"c_with_meta"_s);
+		QCOMPARE(req.value(u"path"_s).toString(), boundPath);
+		f.fake.respond(req, {{u"file"_s, QJsonObject{{u"type"_s, u"text"_s},
+		                                             {u"path"_s, boundPath},
+		                                             {u"bytes"_s, mdBody.toUtf8().size()},
+		                                             {u"text"_s, mdBody}}}});
+	});
+	const auto makeToolPart = [](const QString& callId, const QJsonObject& input, const QJsonObject& meta) {
+		return QJsonObject{{u"type"_s, u"tool"_s},
+		                   {u"call_id"_s, callId},
+		                   {u"name"_s, u"create_session"_s},
+		                   {u"purpose"_s, u"Spawn worker"_s},
+		                   {u"input"_s, input},
+		                   {u"state"_s, u"done"_s},
+		                   {u"output"_s, u"Created session \"worker\" (id ses_b)."_s},
+		                   {u"meta"_s, meta},
+		                   {u"time"_s, 1}};
+	};
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_a"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"message"_s},
+	                                      {u"message"_s, QJsonObject{{u"id"_s, u"a_goal_preview"_s},
+	                                                               {u"role"_s, u"assistant"_s},
+	                                                               {u"time"_s, 310},
+	                                                               {u"time_end"_s, 311},
+	                                                               {u"parts"_s, QJsonArray{
+	                                                                   makeToolPart(u"c_with_meta"_s,
+	                                                                                QJsonObject{{u"name"_s, u"worker"_s},
+	                                                                                            {u"prompt"_s, u"Run"_s},
+	                                                                                            {u"goal_files"_s, QJsonArray{u"docs/plan.md"_s}}},
+	                                                                                QJsonObject{{u"session_id"_s, u"ses_b"_s},
+	                                                                                            {u"goal_files"_s, QJsonArray{boundPath}}}),
+	                                                                   makeToolPart(u"c_no_meta"_s,
+	                                                                                QJsonObject{{u"name"_s, u"legacy"_s},
+	                                                                                            {u"prompt"_s, u"Old"_s},
+	                                                                                            {u"goal_files"_s, QJsonArray{u"docs/old.md"_s}}},
+	                                                                                QJsonObject{{u"session_id"_s, u"ses_c"_s}})
+	                                                               }}}}}}});
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	window->resize(1000, 900);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+
+	const auto findToolByCallId = [&](const QString& callId) {
+		return findItem(window->contentItem(), [&](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("ToolBlock_QMLTYPE")
+			       && item->property("callId").toString() == callId;
+		});
+	};
+	const auto findByName = [](QQuickItem* root, const QString& name) {
+		return findItem(root, [&name](QQuickItem* item) { return item->objectName() == name; });
+	};
+
+	QQuickItem* boundBlock = nullptr;
+	QQuickItem* legacyBlock = nullptr;
+	QTRY_VERIFY([&] {
+		boundBlock = findToolByCallId(u"c_with_meta"_s);
+		legacyBlock = findToolByCallId(u"c_no_meta"_s);
+		return boundBlock && legacyBlock;
+	}());
+	QVERIFY(QMetaObject::invokeMethod(boundBlock, "toggleExpanded"));
+	QVERIFY(QMetaObject::invokeMethod(legacyBlock, "toggleExpanded"));
+	QTRY_VERIFY(boundBlock->property("open").toBool() && !boundBlock->property("folding").toBool());
+	QTRY_VERIFY(legacyBlock->property("open").toBool() && !legacyBlock->property("folding").toBool());
+
+	QQuickItem* boundChip = findByName(boundBlock, u"sessionToolGoalFileChip"_s);
+	QQuickItem* legacyChip = findByName(legacyBlock, u"sessionToolGoalFileChip"_s);
+	QVERIFY(boundChip && legacyChip);
+	QVERIFY(boundChip->property("previewable").toBool());
+	QVERIFY(!legacyChip->property("previewable").toBool());
+
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, boundChip->mapToScene(QPointF(boundChip->width() / 2.0, boundChip->height() / 2.0)).toPoint());
+	QTRY_COMPARE(f.workspace->dialog(), u"goal-file"_s);
+	const QVariantMap args = f.workspace->dialogArgs();
+	QCOMPARE(args.value(u"sessionId"_s).toString(), u"ses_a"_s);
+	QCOMPARE(args.value(u"messageId"_s).toString(), u"a_goal_preview"_s);
+	QCOMPARE(args.value(u"callId"_s).toString(), u"c_with_meta"_s);
+	QCOMPARE(args.value(u"path"_s).toString(), boundPath);
+
+	QQuickItem* contentItem = nullptr;
+	QTRY_VERIFY([&] {
+		contentItem = findByName(window->contentItem(), u"goalFileContent"_s);
+		return contentItem && contentItem->isVisible() && fetchCalls == 1;
+	}());
+	const QVariantList segments = contentItem->property("segments").toList();
+	bool hasTable = false;
+	bool hasMermaid = false;
+	for(const QVariant& entry : segments)
+	{
+		const QVariantMap seg = entry.toMap();
+		const QString kind = seg.value(u"kind"_s).toString();
+		if(kind == u"table"_s)
+		{
+			hasTable = true;
+		}
+		if(kind == u"code"_s && seg.value(u"language"_s).toString() == u"mermaid"_s)
+		{
+			hasMermaid = true;
+		}
+	}
+	QVERIFY(hasTable);
+	QVERIFY(hasMermaid);
+	QVERIFY2(warningSpy.isEmpty(), "Goal file preview dialog emitted QML warnings");
+}
+
+void TestMainWindow::goalFileDialogShowsErrorAndRetries()
+{
+	MainFixture f;
+	const QString boundPath = u"/repo/src/main.rs"_s;
+	const QString sourceText = u"fn main() {}\n"_s;
+	int attempt = 0;
+	f.stub.setGoalFileHandler([&](const QJsonObject& req) {
+		++attempt;
+		if(attempt == 1)
+		{
+			f.fake.fail(req, u"Cannot read goal file: No such file or directory"_s);
+			return;
+		}
+		f.fake.respond(req, {{u"file"_s, QJsonObject{{u"type"_s, u"text"_s},
+		                                             {u"path"_s, boundPath},
+		                                             {u"bytes"_s, sourceText.toUtf8().size()},
+		                                             {u"text"_s, sourceText}}}});
+	});
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_a"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"message"_s},
+	                                      {u"message"_s, QJsonObject{{u"id"_s, u"a_goal_err"_s},
+	                                                               {u"role"_s, u"assistant"_s},
+	                                                               {u"time"_s, 320},
+	                                                               {u"time_end"_s, 321},
+	                                                               {u"parts"_s, QJsonArray{QJsonObject{
+	                                                                   {u"type"_s, u"tool"_s},
+	                                                                   {u"call_id"_s, u"c_err"_s},
+	                                                                   {u"name"_s, u"create_session"_s},
+	                                                                   {u"purpose"_s, u"Spawn"_s},
+	                                                                   {u"input"_s, QJsonObject{{u"name"_s, u"worker"_s}, {u"prompt"_s, u"Run"_s}, {u"goal_files"_s, QJsonArray{boundPath}}}},
+	                                                                   {u"state"_s, u"done"_s},
+	                                                                   {u"output"_s, u"Created session \"worker\" (id ses_b)."_s},
+	                                                                   {u"meta"_s, QJsonObject{{u"session_id"_s, u"ses_b"_s}, {u"goal_files"_s, QJsonArray{boundPath}}}},
+	                                                                   {u"time"_s, 1}}}}}}}}});
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	window->resize(1000, 900);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+
+	const auto findByName = [](QQuickItem* root, const QString& name) {
+		return findItem(root, [&name](QQuickItem* item) { return item->objectName() == name; });
+	};
+	f.workspace->openDialog(u"goal-file"_s, {{u"sessionId"_s, u"ses_a"_s}, {u"messageId"_s, u"a_goal_err"_s}, {u"callId"_s, u"c_err"_s}, {u"path"_s, boundPath}});
+	QQuickItem* errorBox = nullptr;
+	QQuickItem* errorText = nullptr;
+	QQuickItem* retryBtn = nullptr;
+	QTRY_VERIFY([&] {
+		errorBox = findByName(window->contentItem(), u"goalFileError"_s);
+		errorText = findByName(window->contentItem(), u"goalFileErrorText"_s);
+		retryBtn = findByName(window->contentItem(), u"goalFileRetry"_s);
+		return errorBox && errorBox->isVisible() && errorText && retryBtn && retryBtn->isVisible() && attempt == 1;
+	}());
+	QVERIFY(errorText->property("text").toString().contains(u"No such file or directory"_s));
+
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, retryBtn->mapToScene(QPointF(retryBtn->width() / 2.0, retryBtn->height() / 2.0)).toPoint());
+	QQuickItem* contentItem = nullptr;
+	QTRY_VERIFY([&] {
+		contentItem = findByName(window->contentItem(), u"goalFileContent"_s);
+		return contentItem && contentItem->isVisible() && attempt == 2;
+	}());
+	const QVariantList segments = contentItem->property("segments").toList();
+	QCOMPARE(segments.size(), 1);
+	const QVariantMap codeSeg = segments.at(0).toMap();
+	QCOMPARE(codeSeg.value(u"kind"_s).toString(), u"code"_s);
+	QCOMPARE(codeSeg.value(u"language"_s).toString(), u"rs"_s);
+	QCOMPARE(codeSeg.value(u"content"_s).toString(), sourceText);
+	QVERIFY(!errorBox->isVisible());
+	QVERIFY2(warningSpy.isEmpty(), "Goal file retry flow emitted QML warnings");
+}
+
+void TestMainWindow::goalFileDialogImageZoomAndEscOrder()
+{
+	MainFixture f;
+	const QString boundPath = u"/repo/shot.png"_s;
+	f.stub.setGoalFileHandler([&](const QJsonObject& req) {
+		f.fake.respond(req, {{u"file"_s, QJsonObject{{u"type"_s, u"image"_s},
+		                                             {u"path"_s, boundPath},
+		                                             {u"bytes"_s, 70},
+		                                             {u"image"_s, QJsonObject{{u"mime"_s, u"image/png"_s}, {u"data"_s, Png1x1Base64}, {u"size"_s, 70}}}}}});
+	});
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	window->resize(1000, 900);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+
+	const auto findByName = [](QQuickItem* root, const QString& name) {
+		return findItem(root, [&name](QQuickItem* item) { return item->objectName() == name; });
+	};
+	f.workspace->openDialog(u"goal-file"_s, {{u"sessionId"_s, u"ses_a"_s}, {u"messageId"_s, u"a_img"_s}, {u"callId"_s, u"c_img"_s}, {u"path"_s, boundPath}});
+	constexpr int ImageReady = 1;
+	QQuickItem* previewImage = nullptr;
+	QTRY_VERIFY([&] {
+		previewImage = findByName(window->contentItem(), u"goalFileImage"_s);
+		return previewImage && previewImage->isVisible() && previewImage->property("status").toInt() == ImageReady && previewImage->height() > 0.0;
+	}());
+
+	const auto clickImage = [&] {
+		QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, previewImage->mapToScene(QPointF(previewImage->width() / 2.0, previewImage->height() / 2.0)).toPoint());
+	};
+	clickImage();
+	QQuickItem* lightbox = nullptr;
+	QTRY_VERIFY([&] {
+		lightbox = findByTypePrefix(window->contentItem(), "Lightbox");
+		return lightbox && lightbox->property("shown").toBool();
+	}());
+	QTRY_VERIFY(qFuzzyCompare(lightbox->opacity(), 1.0));
+
+	// Clicking the lightbox scrim closes only the lightbox, not GoalFileDialog.
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, lightbox->mapToScene(QPointF(20.0, 20.0)).toPoint());
+	QTRY_VERIFY(findByTypePrefix(window->contentItem(), "Lightbox") == nullptr);
+	QCOMPARE(f.workspace->dialog(), u"goal-file"_s);
+
+	// Re-open lightbox and verify Esc closes lightbox first, then GoalFileDialog.
+	clickImage();
+	QTRY_VERIFY([&] {
+		lightbox = findByTypePrefix(window->contentItem(), "Lightbox");
+		return lightbox && lightbox->property("shown").toBool();
+	}());
+	QTest::keyClick(window, Qt::Key_Escape);
+	QTRY_VERIFY(!lightbox->property("shown").toBool());
+	QCOMPARE(f.workspace->dialog(), u"goal-file"_s);
+
+	QTest::keyClick(window, Qt::Key_Escape);
+	QTRY_VERIFY(f.workspace->dialog().isEmpty());
+	QVERIFY2(warningSpy.isEmpty(), "Goal file image zoom or Esc ordering emitted QML warnings");
+}
+
+void TestMainWindow::goalFileDialogWorksInReadOnlyMode()
+{
+	QTemporaryDir dir;
+	FakeBackend fake;
+	StubMainServer stub(fake);
+	stub.setReadOnly(true);
+	const QString boundPath = u"/repo/notes.md"_s;
+	stub.setGoalFileHandler([&](const QJsonObject& req) {
+		fake.respond(req, {{u"file"_s, QJsonObject{{u"type"_s, u"text"_s},
+		                                           {u"path"_s, boundPath},
+		                                           {u"bytes"_s, 10},
+		                                           {u"text"_s, u"Read only\n"_s}}}});
+	});
+	stub.add(u"ses_a"_s, 1);
+	stub.setMessages(u"ses_a"_s, {QJsonObject{
+		{u"id"_s, u"a_ro_goal"_s},
+		{u"role"_s, u"assistant"_s},
+		{u"time"_s, 10},
+		{u"time_end"_s, 11},
+		{u"parts"_s, QJsonArray{QJsonObject{
+			{u"type"_s, u"tool"_s},
+			{u"call_id"_s, u"c_ro"_s},
+			{u"name"_s, u"create_session"_s},
+			{u"purpose"_s, u"Spawn"_s},
+			{u"input"_s, QJsonObject{{u"name"_s, u"worker"_s}, {u"prompt"_s, u"Inspect"_s}, {u"goal_files"_s, QJsonArray{boundPath}}}},
+			{u"state"_s, u"done"_s},
+			{u"output"_s, u"Created session \"worker\" (id ses_b)."_s},
+			{u"meta"_s, QJsonObject{{u"session_id"_s, u"ses_b"_s}, {u"goal_files"_s, QJsonArray{boundPath}}}},
+			{u"time"_s, 1}}}}}});
+
+	refgui::cli::LaunchOptions options;
+	options.directory = u"/work"_s;
+	options.source = Backend::Mode::Remote{{fake.url(), u"observer"_s}};
+	options.start = {.kind = refgui::cli::SessionStart::Kind::Attach, .sessionId = u"ses_a"_s};
+	auto workspace = std::make_unique<Workspace>(options, dir.filePath(u"gui.json"_s));
+	Workspace::setInstance(workspace.get());
+	auto notifications = std::make_unique<refgui::notify::NotificationCenter>(workspace->connection().backend(),
+	                                                                          refgui::notify::createPlatformNotifier());
+	NotificationCenterForeign::instance = notifications.get();
+	const auto cleanup = qScopeGuard([&] {
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		NotificationCenterForeign::instance = nullptr;
+		Workspace::setInstance(nullptr);
+	});
+	QTRY_VERIFY(workspace->isReadOnly());
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	window->resize(1000, 900);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+
+	const auto findByName = [](QQuickItem* root, const QString& name) {
+		return findItem(root, [&name](QQuickItem* item) { return item->objectName() == name; });
+	};
+	QQuickItem* toolBlock = nullptr;
+	QTRY_VERIFY([&] {
+		toolBlock = findItem(window->contentItem(), [](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("ToolBlock_QMLTYPE")
+			       && item->property("callId").toString() == u"c_ro"_s;
+		});
+		return toolBlock != nullptr;
+	}());
+	QVERIFY(QMetaObject::invokeMethod(toolBlock, "toggleExpanded"));
+	QTRY_VERIFY(toolBlock->property("open").toBool() && !toolBlock->property("folding").toBool());
+
+	QQuickItem* chip = findByName(toolBlock, u"sessionToolGoalFileChip"_s);
+	QVERIFY(chip);
+	QVERIFY(chip->property("previewable").toBool());
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, chip->mapToScene(QPointF(chip->width() / 2.0, chip->height() / 2.0)).toPoint());
+	QTRY_COMPARE(workspace->dialog(), u"goal-file"_s);
+	QQuickItem* contentItem = nullptr;
+	QTRY_VERIFY([&] {
+		contentItem = findByName(window->contentItem(), u"goalFileContent"_s);
+		return contentItem && contentItem->isVisible();
+	}());
+	const QVariantList segments = contentItem->property("segments").toList();
+	QCOMPARE(segments.size(), 1);
+	QCOMPARE(segments.at(0).toMap().value(u"content"_s).toString(), u"Read only\n"_s);
+	QVERIFY2(warningSpy.isEmpty(), "Read-only goal file preview emitted QML warnings");
 }
 QTEST_MAIN(TestMainWindow)
 #include "tst_main_window.moc"

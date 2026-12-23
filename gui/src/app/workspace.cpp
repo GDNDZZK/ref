@@ -56,9 +56,11 @@ bool isUnknownOpFailure(const refgui::client::Failure& failure)
 	return lower.contains(u"unknown variant"_s) && lower.contains(u"resolve_sessions"_s);
 }
 
+constexpr QLatin1StringView GoalFileDialogId = "goal-file"_L1; // matches DialogId.goalFile
+
 bool isDialogAllowedInReadOnly(const QString& dialog)
 {
-	return dialog == u"backend"_s;
+	return dialog == u"backend"_s || dialog == GoalFileDialogId;
 }
 
 } // namespace

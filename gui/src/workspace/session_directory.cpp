@@ -470,6 +470,11 @@ QCoro::Task<SessionDirectory::Result<QString>> SessionDirectory::peerCommand(QSt
 	co_return co_await m_backend.client().peerCommand(std::move(sessionId), std::move(command), std::move(args));
 }
 
+QCoro::Task<SessionDirectory::Result<proto::GoalFileContent>> SessionDirectory::goalFile(QString sessionId, QString messageId, QString callId, QString path)
+{
+	co_return co_await m_backend.client().getGoalFile(std::move(sessionId), std::move(messageId), std::move(callId), std::move(path));
+}
+
 QCoro::Task<SessionDirectory::Result<void>> SessionDirectory::close(QString sessionId)
 {
 	if(m_connection.isReadOnly())

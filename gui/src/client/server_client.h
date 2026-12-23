@@ -148,6 +148,7 @@ public:
 	                                                       quint64 endSeq,
 	                                                       std::optional<int> limit = {});
 	QCoro::Task<Result<proto::ImageData>> getImage(QString sessionId, QString imageId);
+	QCoro::Task<Result<proto::GoalFileContent>> getGoalFile(QString sessionId, QString messageId, QString callId, QString path);
 	QCoro::Task<Result<proto::RetryNowResult>> retryNow(QString sessionId);
 	QCoro::Task<Result<proto::RunToolNowResult>> runToolNow(QString sessionId, QString callId = {});
 	QCoro::Task<Result<QList<proto::StashGroup>>> listGroups();

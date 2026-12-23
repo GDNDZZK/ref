@@ -140,7 +140,8 @@ Item {
 			[DialogId.deleteHistory]: deleteHistory,
 			[DialogId.stash]: stashDialog,
 			[DialogId.backend]: backendDialog,
-			[DialogId.update]: updateDialog
+			[DialogId.update]: updateDialog,
+			[DialogId.goalFile]: goalFileDialog
 		}
 		if (!Fields.has(components, id)) {
 			console.error("No dialog for id", id)
@@ -168,4 +169,5 @@ Item {
 	Component { id: stashDialog; StashDialog {} }
 	Component { id: backendDialog; BackendDialog {} }
 	Component { id: updateDialog; UpdateDialog {} }
+	Component { id: goalFileDialog; GoalFileDialog {} }
 }

@@ -607,6 +607,15 @@ QJsonObject getImage(const QString& sessionId, const QString& imageId)
 	return json;
 }
 
+QJsonObject getGoalFile(const QString& sessionId, const QString& messageId, const QString& callId, const QString& path)
+{
+	QJsonObject json = sessionOp(u"get_goal_file"_s, sessionId);
+	json.insert(u"message_id"_s, messageId);
+	json.insert(u"call_id"_s, callId);
+	json.insert(u"path"_s, path);
+	return json;
+}
+
 QJsonObject retryNow(const QString& sessionId)
 {
 	return sessionOp(u"retry_now"_s, sessionId);

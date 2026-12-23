@@ -176,6 +176,10 @@ void checkResponseResult(const QString& name, const QJsonObject& result)
 	{
 		QVERIFY(parseReleaseSummaryResult(result));
 	}
+	else if(name == u"response_get_goal_file" || name == u"response_get_goal_file_image")
+	{
+		QVERIFY(parseGoalFileResult(result));
+	}
 }
 } // namespace
 
@@ -386,6 +390,8 @@ private slots:
 		QVERIFY(!request::applyUpdate().contains(u"tag"_s));
 		QCOMPARE(request::applyUpdate(u"v0.2.7-rc.1"_s, true).value(u"include_prerelease"_s).toBool(), true);
 		QCOMPARE(request::ackUpdated(), withoutId(u"ack_updated"_s));
+		QCOMPARE(request::getGoalFile(u"ses_a1b2c3d4"_s, u"msg_0f1e2d3c"_s, u"call_goal"_s, u"/home/user/project/docs/plan.md"_s),
+		         withoutId(u"get_goal_file"_s));
 
 		const QJsonObject helloWithRelaunch = request::hello(u"ref-gui"_s, u"/home/user/project"_s, u"3f9c1d2e"_s, {}, 4242, {u"--watch"_s, u"/work"_s}, u"/launch/dir"_s);
 		QCOMPARE(helloWithRelaunch.value(u"client_pid"_s).toInteger(), qint64(4242));
@@ -1002,6 +1008,32 @@ private slots:
 		QVERIFY(parsedMsg.goalContext->text.contains(u"<session_goal>"_s));
 		QCOMPARE(parsedMsg.goalContext->images.size(), 1);
 		QCOMPARE(parsedMsg.goalContext->images.first().id, std::optional<QString>(u"img_goal_1"_s));
+	}
+	void goalFileResultParsesTextImageAndRejectsUnknownType()
+	{
+		const QJsonObject textRes = fixtureObject(u"server_frame"_s, u"response_get_goal_file"_s).value(u"result"_s).toObject();
+		const GoalFileContent textContent = parsedOrFail(parseGoalFileResult(textRes));
+		QVERIFY(std::holds_alternative<GoalFileText>(textContent));
+		const auto& textFile = std::get<GoalFileText>(textContent);
+		QCOMPARE(textFile.path, u"/home/user/project/docs/plan.md"_s);
+		QCOMPARE(textFile.bytes, quint64(30));
+		QCOMPARE(textFile.text, u"# Plan\n\nDetails for the goal.\n"_s);
+
+		const QJsonObject imageRes = fixtureObject(u"server_frame"_s, u"response_get_goal_file_image"_s).value(u"result"_s).toObject();
+		const GoalFileContent imageContent = parsedOrFail(parseGoalFileResult(imageRes));
+		QVERIFY(std::holds_alternative<GoalFileImage>(imageContent));
+		const auto& imageFile = std::get<GoalFileImage>(imageContent);
+		QCOMPARE(imageFile.path, u"/home/user/project/docs/diagram.png"_s);
+		QCOMPARE(imageFile.bytes, quint64(70));
+		QCOMPARE(imageFile.image.mime, u"image/png"_s);
+		QVERIFY(!imageFile.image.id.has_value());
+		QCOMPARE(imageFile.image.size, std::optional<quint64>(quint64(70)));
+
+		const QJsonObject unknownType{{u"file"_s, QJsonObject{{u"type"_s, u"binary"_s}, {u"path"_s, u"/tmp/x"_s}, {u"bytes"_s, 1}}}};
+		const auto bad = parseGoalFileResult(unknownType);
+		QVERIFY(!bad);
+		QVERIFY(bad.error().unknown);
+		QVERIFY(bad.error().message.contains(u"file.type"_s));
 	}
 };
 QTEST_GUILESS_MAIN(TestProto)

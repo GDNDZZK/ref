@@ -154,6 +154,23 @@ struct GoalInjection
 	QList<ImageData> images{};
 };
 
+// A goal file read fresh from disk for preview (`GetGoalFile`).
+struct GoalFileText
+{
+	QString path;
+	quint64 bytes = 0;
+	QString text;
+};
+
+struct GoalFileImage
+{
+	QString path;
+	quint64 bytes = 0;
+	ImageData image;
+};
+
+using GoalFileContent = std::variant<GoalFileText, GoalFileImage>;
+
 // An image with its file name that was taken back: the removed prompt's images in the
 // answer to RemoveQueued (and Undo), with their bytes.
 struct NamedImage

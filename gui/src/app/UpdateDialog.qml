@@ -1086,6 +1086,7 @@ FocusScope {
 						segments: dialog.selectedReleaseSegments
 						contentWidth: Math.max(120, rightFlickable.width - 32)
 						fontSize: Theme.secondaryFontSize
+						onImageClicked: image => dialogLightbox.open(image, "")
 					}
 				}
 
@@ -1193,5 +1194,10 @@ FocusScope {
 				}
 			}
 		}
+	}
+
+	DialogLightbox {
+		id: dialogLightbox
+		hostDialog: dialog
 	}
 }

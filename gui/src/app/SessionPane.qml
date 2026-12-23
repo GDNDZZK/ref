@@ -240,6 +240,12 @@ Item {
 		onLoadOlderRequested: pane.session.loadOlder()
 		onLoadNewerRequested: pane.session.loadNewer()
 		onImageClicked: image => pane.openLightbox(image, pane.session.allImages())
+		onGoalFileClicked: (messageId, callId, path) => Workspace.openDialog(DialogId.goalFile, {
+			sessionId: pane.session.sessionId,
+			messageId: messageId,
+			callId: callId,
+			path: path
+		})
 		onCancelRequested: pane.session.cancelDelayedTool()
 		onRunNowRequested: callId => pane.session.runDelayedTool(callId)
 		onUndoRequested: messageId => pane.session.undo(messageId)

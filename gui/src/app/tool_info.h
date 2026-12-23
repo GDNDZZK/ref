@@ -1,6 +1,7 @@
 #pragma once
 
 #include "session/tool_content.h"
+#include "session/blocks.h"
 
 #include <QObject>
 #include <QtQmlIntegration>
@@ -32,5 +33,10 @@ public:
 	Q_INVOKABLE QString firstText(const QVariantMap& input, const QStringList& keys) const
 	{
 		return refgui::session::tool_content::firstText(input, keys);
+	}
+	// Independent from Workspace::parseRichContent so chat delegates and tst_tool_block do not depend on Workspace.
+	Q_INVOKABLE QVariantList parseRichContent(const QString& markdown) const
+	{
+		return refgui::session::buildRichSegments(markdown);
 	}
 };

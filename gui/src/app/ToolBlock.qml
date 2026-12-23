@@ -19,6 +19,7 @@ Block {
 	required property string output
 	required property bool failed
 	required property string callId
+	required property string messageId
 	required property real time
 	required property real timeEnd
 	required property real runAt

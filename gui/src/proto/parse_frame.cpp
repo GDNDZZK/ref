@@ -477,6 +477,27 @@ Parsed<ImageData> parseImageResult(const QJsonObject& result)
 	return json::guarded([&] { return json::readImageData(json::resultFields(result).child("image"_L1)); });
 }
 
+Parsed<GoalFileContent> parseGoalFileResult(const QJsonObject& result)
+{
+	return json::guarded([&]() -> GoalFileContent {
+		const json::Fields file = json::resultFields(result).child("file"_L1);
+		const QString type = file.string("type"_L1);
+		if(type == "text"_L1)
+		{
+			return GoalFileText{.path = file.string("path"_L1),
+			                    .bytes = file.unsignedInteger("bytes"_L1),
+			                    .text = file.string("text"_L1)};
+		}
+		if(type == "image"_L1)
+		{
+			return GoalFileImage{.path = file.string("path"_L1),
+			                     .bytes = file.unsignedInteger("bytes"_L1),
+			                     .image = json::readImageData(file.child("image"_L1))};
+		}
+		json::failUnknown(file.childPath("type"_L1), u"unknown goal file type \"%1\""_s.arg(type));
+	});
+}
+
 Parsed<RetryNowResult> parseRetryNowResult(const QJsonObject& result)
 {
 	return json::guarded([&] {

@@ -90,6 +90,8 @@ QJsonObject messages(const QString& sessionId, const QString& before, int limit)
 QJsonObject messagesRange(const QString& sessionId, quint64 startSeq, quint64 endSeq, std::optional<int> limit = {});
 // The bytes of an image the messages only name.
 QJsonObject getImage(const QString& sessionId, const QString& imageId);
+// A goal file bound by a successful `create_session` / `resume_session` call, read fresh from disk.
+QJsonObject getGoalFile(const QString& sessionId, const QString& messageId, const QString& callId, const QString& path);
 QJsonObject retryNow(const QString& sessionId);
 QJsonObject runToolNow(const QString& sessionId, const QString& callId = {});
 QJsonObject listGroups();

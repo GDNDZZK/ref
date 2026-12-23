@@ -18,7 +18,7 @@ ToolBodyBase {
 	readonly property string said: ToolInfo.firstText(input, ["message", "prompt"])
 	readonly property bool isGoalCapableTool: call.toolName === "create_session" || call.toolName === "resume_session"
 	readonly property string goalText: isGoalCapableTool ? ToolInfo.firstText(input, ["goal_text"]).trim() : ""
-	readonly property var goalFiles: {
+	readonly property var inputGoalFiles: {
 		if (!isGoalCapableTool || !input)
 			return []
 		const raw = Fields.toArray(input.goal_files)
@@ -33,6 +33,10 @@ ToolBodyBase {
 		}
 		return out
 	}
+	readonly property bool hasBoundGoalFiles: isGoalCapableTool && call.meta !== null && typeof call.meta === "object" && Fields.isArray(call.meta.goal_files)
+	readonly property var boundGoalFiles: hasBoundGoalFiles ? Fields.toArray(call.meta.goal_files).filter(f => typeof f === "string" && f !== "") : []
+	readonly property var goalFiles: hasBoundGoalFiles ? boundGoalFiles : inputGoalFiles
+	readonly property bool goalFilesPreviewable: hasBoundGoalFiles && call.chat !== null
 	readonly property bool hasGoalSection: goalText !== "" || goalFiles.length > 0
 	readonly property var richSegments: call.richBlocks ?? []
 	readonly property bool hasRichSegments: richSegments.length > 0
@@ -42,6 +46,11 @@ ToolBodyBase {
 	function ensureTargetLookup() {
 		if (rawTarget !== "" && !hasTargetLink && call && call.chat && typeof call.chat.requestSessionLookup === "function")
 			call.chat.requestSessionLookup(rawTarget)
+	}
+
+	function openGoalFile(path) {
+		if (call.chat)
+			call.chat.goalFileClicked(call.messageId, call.callId, path)
 	}
 
 	Component.onCompleted: ensureTargetLookup()
@@ -151,15 +160,18 @@ ToolBodyBase {
 				}
 			}
 
-			ProseText {
+			RichContent {
 				id: goalBodyText
 				objectName: "sessionToolGoalText"
 				visible: body.goalText !== ""
-				width: goalSectionColumn.width
-				text: body.goalText
-				textFormat: TextEdit.PlainText
-				color: Theme.text
-				font.pixelSize: Theme.codeFontSize
+				contentWidth: goalSectionColumn.width
+				segments: visible ? ToolInfo.parseRichContent(body.goalText) : []
+				textColor: Theme.text
+				fontSize: Theme.codeFontSize
+				onImageClicked: image => {
+					if (body.call.chat)
+						body.call.chat.imageClicked(image)
+				}
 			}
 
 			Flow {
@@ -176,12 +188,19 @@ ToolBodyBase {
 						id: goalFileChip
 						objectName: "sessionToolGoalFileChip"
 						required property string modelData
+						readonly property bool previewable: body.goalFilesPreviewable
 						readonly property real maxChipWidth: Math.max(0, goalFilesFlow.width)
 						width: Math.min(goalFileChipRow.implicitWidth + 14, maxChipWidth)
 						height: 24
 						radius: Theme.radiusSmall
-						color: Theme.codeBackground
+						color: goalFileHover.hovered && previewable ? Theme.surfaceHover : Theme.codeBackground
 						border.color: Theme.border
+
+						Behavior on color { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
+
+						Accessible.role: previewable ? Accessible.Button : Accessible.StaticText
+						Accessible.name: previewable ? qsTr("Preview %1").arg(modelData) : modelData
+						Accessible.onPressAction: if (previewable) body.openGoalFile(modelData)
 
 						Row {
 							id: goalFileChipRow
@@ -193,24 +212,31 @@ ToolBodyBase {
 								anchors.verticalCenter: parent.verticalCenter
 								name: "file-text"
 								size: 16
-								color: Theme.textMuted
+								color: goalFileHover.hovered && goalFileChip.previewable ? Theme.text : Theme.textMuted
 							}
 							Text {
 								textFormat: Text.PlainText
 								anchors.verticalCenter: parent.verticalCenter
 								width: Math.min(implicitWidth, Math.max(0, goalFileChip.maxChipWidth - 14 - goalFileIcon.width - goalFileChipRow.spacing))
 								text: goalFileChip.modelData
-								color: Theme.textMuted
+								color: goalFileHover.hovered && goalFileChip.previewable ? Theme.text : Theme.textMuted
 								font.family: Theme.monoFamily
 								font.pixelSize: Theme.smallFontSize
 								elide: Text.ElideMiddle
 							}
 						}
 
-						HoverHandler { id: goalFileHover }
+						HoverHandler {
+							id: goalFileHover
+							cursorShape: goalFileChip.previewable ? Qt.PointingHandCursor : Qt.ArrowCursor
+						}
+						TapHandler {
+							enabled: goalFileChip.previewable
+							onTapped: body.openGoalFile(goalFileChip.modelData)
+						}
 						PlainToolTip {
 							visible: goalFileHover.hovered
-							text: goalFileChip.modelData
+							text: goalFileChip.previewable ? qsTr("Preview %1").arg(goalFileChip.modelData) : goalFileChip.modelData
 						}
 					}
 				}

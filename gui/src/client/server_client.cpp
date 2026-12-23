@@ -473,6 +473,11 @@ QCoro::Task<Result<proto::ImageData>> ServerClient::getImage(QString sessionId, 
 	co_return asResult(co_await request(proto::request::getImage(sessionId, imageId)), proto::parseImageResult);
 }
 
+QCoro::Task<Result<proto::GoalFileContent>> ServerClient::getGoalFile(QString sessionId, QString messageId, QString callId, QString path)
+{
+	co_return asResult(co_await request(proto::request::getGoalFile(sessionId, messageId, callId, path)), proto::parseGoalFileResult);
+}
+
 QCoro::Task<Result<proto::RetryNowResult>> ServerClient::retryNow(QString sessionId)
 {
 	co_return asResult(co_await request(proto::request::retryNow(sessionId)), proto::parseRetryNowResult);

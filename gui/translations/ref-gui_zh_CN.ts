@@ -3047,6 +3047,44 @@ $ARGUMENTS</translation>
     </message>
 </context>
 <context>
+    <name>GoalFileDialog</name>
+    <message>
+        <location filename="../src/app/GoalFileDialog.qml" line="90"/>
+        <source>%1 · Current content on disk</source>
+        <translation>%1 · 磁盘上的当前内容</translation>
+    </message>
+    <message>
+        <location filename="../src/app/GoalFileDialog.qml" line="104"/>
+        <source>Loading file…</source>
+        <translation>正在读取文件…</translation>
+    </message>
+    <message>
+        <location filename="../src/app/GoalFileDialog.qml" line="128"/>
+        <source>Cannot preview this file</source>
+        <translation>无法预览此文件</translation>
+    </message>
+    <message>
+        <location filename="../src/app/GoalFileDialog.qml" line="167"/>
+        <source>Open %1 in the image viewer</source>
+        <translation>在图片查看器中打开 %1</translation>
+    </message>
+    <message>
+        <location filename="../src/app/GoalFileDialog.qml" line="179"/>
+        <source>The image could not be decoded.</source>
+        <translation>图片无法解码。</translation>
+    </message>
+    <message>
+        <location filename="../src/app/GoalFileDialog.qml" line="204"/>
+        <source>Retry</source>
+        <translation>重试</translation>
+    </message>
+    <message>
+        <location filename="../src/app/GoalFileDialog.qml" line="208"/>
+        <source>Close</source>
+        <translation>关闭</translation>
+    </message>
+</context>
+<context>
     <name>GrepBody</name>
     <message numerus="yes">
         <location filename="../src/app/GrepBody.qml" line="63"/>
@@ -4144,15 +4182,21 @@ $ARGUMENTS</translation>
 <context>
     <name>SessionBody</name>
     <message>
-        <location filename="../src/app/SessionBody.qml" line="43"/>
-        <location filename="../src/app/SessionBody.qml" line="77"/>
+        <location filename="../src/app/SessionBody.qml" line="85"/>
+        <location filename="../src/app/SessionBody.qml" line="119"/>
         <source>Jump to session</source>
         <translation>跳转到目标会话</translation>
     </message>
     <message>
-        <location filename="../src/app/SessionBody.qml" line="143"/>
+        <location filename="../src/app/SessionBody.qml" line="156"/>
         <source>Goal</source>
         <translation>目标</translation>
+    </message>
+    <message>
+        <location filename="../src/app/SessionBody.qml" line="202"/>
+        <location filename="../src/app/SessionBody.qml" line="239"/>
+        <source>Preview %1</source>
+        <translation>预览 %1</translation>
     </message>
 </context>
 <context>

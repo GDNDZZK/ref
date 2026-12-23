@@ -9,6 +9,7 @@
 
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 using refgui::client::Result;
 using refgui::proto::ModelRef;
@@ -19,6 +20,27 @@ namespace
 
 // The onOk of a request whose answer the caller does not get.
 constexpr auto noPayload = [] { return QVariant(); };
+
+QVariant goalFileToVariant(const refgui::proto::GoalFileContent& file)
+{
+	if(const auto* text = std::get_if<refgui::proto::GoalFileText>(&file))
+	{
+		return QVariantMap{
+			{u"kind"_s, u"text"_s},
+			{u"path"_s, text->path},
+			{u"bytes"_s, text->bytes},
+			{u"text"_s, text->text},
+		};
+	}
+	const auto& image = std::get<refgui::proto::GoalFileImage>(file);
+	return QVariantMap{
+		{u"kind"_s, u"image"_s},
+		{u"path"_s, image.path},
+		{u"bytes"_s, image.bytes},
+		{u"mime"_s, image.image.mime},
+		{u"sourceUrl"_s, u"data:%1;base64,%2"_s.arg(image.image.mime, image.image.data)},
+	};
+}
 
 } // namespace
 
@@ -246,6 +268,11 @@ void Workspace::peerCommand(const QString& sessionId, const QString& command, co
 void Workspace::peerText(const QString& sessionId, const QString& command, const QString& args, Reply reply)
 {
 	perform(m_directory.peerCommand(sessionId, command, args), std::move(reply), [](const QString& text) { return QVariant(text); });
+}
+
+void Workspace::fetchGoalFile(const QString& sessionId, const QString& messageId, const QString& callId, const QString& path, const QJSValue& cb)
+{
+	perform(m_directory.goalFile(sessionId, messageId, callId, path), wrap(cb), goalFileToVariant);
 }
 
 void Workspace::listDirs(const QString& path, const QJSValue& cb, const QString& cwd, bool includeFiles)

@@ -22,6 +22,7 @@ QtObject {
 	readonly property string stash: "stash"
 	readonly property string backend: "backend"
 	readonly property string update: "update"
+	readonly property string goalFile: "goal-file"
 
 	readonly property string closeMode: "close" // `mode` argument of the sessions dialog: a click closes a live session
 }
