@@ -46,6 +46,7 @@ TextEdit {
 		streaming: prose.streaming
 		linkColor: Theme.accentText
 		codeBackground: Theme.codeBackground
+		markBackground: Theme.matchBackground
 		quoteColor: Theme.textMuted
 		monoFamily: Theme.monoFamily
 		textColor: prose.color

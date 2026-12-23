@@ -18,6 +18,7 @@ struct MarkdownStyle
 	QColor linkColor;
 	QColor codeBackground;
 	QColor quoteColor;
+	QColor markBackground;
 };
 
 struct ImportContext

@@ -15,6 +15,7 @@
 #include <QTextTableFormat>
 #include <QtGlobal>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -40,7 +41,8 @@ constexpr unsigned ParserFlags =
 	| MD_FLAG_STRIKETHROUGH
 	| MD_FLAG_TASKLISTS
 	| MD_FLAG_PERMISSIVEURLAUTOLINKS
-	| MD_FLAG_NOHTML;
+	// Inline raw HTML is parsed so whitelisted tags can format (planRawHtml); it is never rendered as HTML.
+	| MD_FLAG_NOHTMLBLOCKS;
 
 constexpr qreal BlockQuoteIndent = 20.0;
 constexpr qreal TableBorderWidth = 1.0;
@@ -50,6 +52,64 @@ constexpr uint32_t SurrogateStart = 0xD800u;
 constexpr uint32_t SurrogateEnd = 0xDFFFu;
 constexpr char16_t ReplacementChar = 0xFFFD;
 constexpr char16_t HardLineBreakChar = 0x2028;
+
+// Attribute-free inline tags: <b> <strong> <i> <em> <u> <ins> <s> <del> <sup> <sub> <code> <kbd> <mark>
+// (exactly "<name>" / "</name>", any letter case) format their content when they open and close in the
+// same container (block and Markdown span); <br>, <br/>, <br /> break the line. Anything else stays text.
+enum class InlineTag : quint8
+{
+	Bold,
+	Italic,
+	Underline,
+	Strike,
+	Superscript,
+	Subscript,
+	Code,
+	Kbd,
+	Mark,
+};
+
+struct InlineTagName
+{
+	QStringView name;
+	InlineTag tag;
+};
+
+constexpr std::array InlineTagNames{
+	InlineTagName{u"b", InlineTag::Bold},
+	InlineTagName{u"strong", InlineTag::Bold},
+	InlineTagName{u"i", InlineTag::Italic},
+	InlineTagName{u"em", InlineTag::Italic},
+	InlineTagName{u"u", InlineTag::Underline},
+	InlineTagName{u"ins", InlineTag::Underline},
+	InlineTagName{u"s", InlineTag::Strike},
+	InlineTagName{u"del", InlineTag::Strike},
+	InlineTagName{u"sup", InlineTag::Superscript},
+	InlineTagName{u"sub", InlineTag::Subscript},
+	InlineTagName{u"code", InlineTag::Code},
+	InlineTagName{u"kbd", InlineTag::Kbd},
+	InlineTagName{u"mark", InlineTag::Mark},
+};
+
+struct TagToken
+{
+	qsizetype nameIndex = 0; // into InlineTagNames; closing tags must repeat the same name
+	bool closing = false;
+};
+
+enum class RawHtmlRole : quint8
+{
+	Literal,
+	LineBreak,
+	Open,
+	Close,
+};
+
+struct RawHtmlPlan
+{
+	RawHtmlRole role = RawHtmlRole::Literal;
+	InlineTag tag = InlineTag::Bold; // meaningful for Open and Close only
+};
 
 struct ListLevel
 {
@@ -220,6 +280,182 @@ Qt::Alignment alignmentFor(MD_ALIGN align)
 	}
 }
 
+bool matchesAsciiLower(QStringView input, QStringView lowerName)
+{
+	if(input.size() != lowerName.size())
+	{
+		return false;
+	}
+	for(qsizetype i = 0; i < input.size(); ++i)
+	{
+		char16_t ch = input.at(i).unicode();
+		if(ch >= u'A' && ch <= u'Z')
+		{
+			ch = static_cast<char16_t>(ch - u'A' + u'a');
+		}
+		if(ch != lowerName.at(i).unicode())
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+bool isBareBreakTag(QStringView html)
+{
+	if(html.size() < 4 || !matchesAsciiLower(html.first(3), u"<br"))
+	{
+		return false;
+	}
+	QStringView rest = html.sliced(3);
+	while(!rest.isEmpty() && (rest.front() == u' ' || rest.front() == u'\t'))
+	{
+		rest = rest.sliced(1);
+	}
+	return rest == u">" || rest == u"/>";
+}
+
+std::optional<TagToken> parseInlineTag(QStringView html)
+{
+	if(html.size() < 3 || !html.startsWith(u'<') || !html.endsWith(u'>'))
+	{
+		return std::nullopt;
+	}
+	QStringView name = html.sliced(1, html.size() - 2);
+	const bool closing = name.startsWith(u'/');
+	if(closing)
+	{
+		name = name.sliced(1);
+	}
+	for(std::size_t i = 0; i < InlineTagNames.size(); ++i)
+	{
+		if(matchesAsciiLower(name, InlineTagNames[i].name))
+		{
+			return TagToken{static_cast<qsizetype>(i), closing};
+		}
+	}
+	return std::nullopt;
+}
+
+struct PendingTag
+{
+	qsizetype planIndex = 0;
+	qsizetype nameIndex = 0;
+};
+
+// First md4c pass: decides the role of every MD_TEXT_HTML callback before anything is written,
+// because an opening tag only formats when its closing tag follows in the same container.
+struct RawHtmlPlanner
+{
+	QList<RawHtmlPlan> plans;
+	QList<QList<PendingTag>> frames{QList<PendingTag>{}};
+	// md4c emits "\n" between lines of a multi-line HTML span; the next chunk continues that span.
+	bool lastWasHtmlLineBreak = false;
+
+	void openContainer() { frames.append(QList<PendingTag>{}); }
+	void closeContainer() { frames.removeLast(); }
+
+	void onText(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size)
+	{
+		if(size == 0)
+		{
+			return;
+		}
+		const bool isHtmlLineBreak = (type == MD_TEXT_HTML && size == 1 && text[0] == '\n');
+		const bool continuesSpan = std::exchange(lastWasHtmlLineBreak, isHtmlLineBreak);
+		if(type != MD_TEXT_HTML)
+		{
+			return;
+		}
+
+		const qsizetype planIndex = plans.size();
+		plans.append(RawHtmlPlan{});
+		if(isHtmlLineBreak || continuesSpan)
+		{
+			return;
+		}
+
+		const QString html = QString::fromUtf8(text, static_cast<qsizetype>(size));
+		if(isBareBreakTag(html))
+		{
+			plans[planIndex].role = RawHtmlRole::LineBreak;
+			return;
+		}
+
+		const std::optional<TagToken> token = parseInlineTag(html);
+		if(!token)
+		{
+			return;
+		}
+
+		QList<PendingTag>& frame = frames.last();
+		if(!token->closing)
+		{
+			frame.append(PendingTag{planIndex, token->nameIndex});
+			return;
+		}
+
+		for(qsizetype k = frame.size() - 1; k >= 0; --k)
+		{
+			if(frame[k].nameIndex == token->nameIndex)
+			{
+				const InlineTag tag = InlineTagNames[static_cast<std::size_t>(token->nameIndex)].tag;
+				plans[frame[k].planIndex] = RawHtmlPlan{RawHtmlRole::Open, tag};
+				plans[planIndex] = RawHtmlPlan{RawHtmlRole::Close, tag};
+				frame.resize(k);
+				return;
+			}
+		}
+	}
+};
+
+int plannerEnterBlockCallback(MD_BLOCKTYPE /*type*/, void* /*detail*/, void* userdata)
+{
+	static_cast<RawHtmlPlanner*>(userdata)->openContainer();
+	return 0;
+}
+
+int plannerLeaveBlockCallback(MD_BLOCKTYPE /*type*/, void* /*detail*/, void* userdata)
+{
+	static_cast<RawHtmlPlanner*>(userdata)->closeContainer();
+	return 0;
+}
+
+int plannerEnterSpanCallback(MD_SPANTYPE /*type*/, void* /*detail*/, void* userdata)
+{
+	static_cast<RawHtmlPlanner*>(userdata)->openContainer();
+	return 0;
+}
+
+int plannerLeaveSpanCallback(MD_SPANTYPE /*type*/, void* /*detail*/, void* userdata)
+{
+	static_cast<RawHtmlPlanner*>(userdata)->closeContainer();
+	return 0;
+}
+
+int plannerTextCallback(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* userdata)
+{
+	static_cast<RawHtmlPlanner*>(userdata)->onText(type, text, size);
+	return 0;
+}
+
+QList<RawHtmlPlan> planRawHtml(const QByteArray& utf8)
+{
+	RawHtmlPlanner planner;
+	MD_PARSER parser{};
+	parser.abi_version = 0;
+	parser.flags = ParserFlags;
+	parser.enter_block = &plannerEnterBlockCallback;
+	parser.leave_block = &plannerLeaveBlockCallback;
+	parser.enter_span = &plannerEnterSpanCallback;
+	parser.leave_span = &plannerLeaveSpanCallback;
+	parser.text = &plannerTextCallback;
+	const int rc = md_parse(utf8.constData(), static_cast<MD_SIZE>(utf8.size()), &parser, &planner);
+	if(rc != 0)
+		qFatal("md_parse failed: %d", rc);
+	return planner.plans;
+}
+
 struct ImporterState
 {
 	ImporterState(
@@ -227,12 +463,14 @@ struct ImporterState
 		QTextCursor cur,
 		const MarkdownStyle& st,
 		const ImportContext& ctx,
-		const QList<InlineMathToken>& tokens)
+		const QList<InlineMathToken>& tokens,
+		const QList<RawHtmlPlan>& htmlPlans)
 		: document(doc)
 		, cursor(std::move(cur))
 		, style(st)
 		, context(ctx)
 		, mathTokens(tokens)
+		, rawHtmlPlans(htmlPlans)
 	{
 		charFormatStack.push_back(QTextCharFormat{});
 	}
@@ -242,6 +480,8 @@ struct ImporterState
 	const MarkdownStyle& style;
 	const ImportContext& context;
 	const QList<InlineMathToken>& mathTokens;
+	const QList<RawHtmlPlan>& rawHtmlPlans;
+	qsizetype nextRawHtmlPlan = 0;
 	QList<InlineMathAnchor> anchors;
 	QList<QTextCharFormat> charFormatStack;
 	QList<ListLevel> listStack;
@@ -295,6 +535,88 @@ struct ImporterState
 			fmt.setForeground(style.linkColor);
 		}
 		charFormatStack.push_back(fmt);
+	}
+
+	QTextCharFormat codeSpanFormat() const
+	{
+		QTextCharFormat fmt = charFormatStack.back();
+		fmt.setFontFamilies({style.monoFamily});
+		fmt.setFontFixedPitch(true);
+		if(style.codeBackground.isValid())
+		{
+			fmt.setBackground(style.codeBackground);
+		}
+		return fmt;
+	}
+
+	QTextCharFormat inlineTagFormat(InlineTag tag) const
+	{
+		QTextCharFormat fmt = charFormatStack.back();
+		switch(tag)
+		{
+		case InlineTag::Bold:
+			fmt.setFontWeight(QFont::Bold);
+			break;
+		case InlineTag::Italic:
+			fmt.setFontItalic(true);
+			break;
+		case InlineTag::Underline:
+			fmt.setFontUnderline(true);
+			break;
+		case InlineTag::Strike:
+			fmt.setFontStrikeOut(true);
+			break;
+		case InlineTag::Superscript:
+			fmt.setVerticalAlignment(QTextCharFormat::AlignSuperScript);
+			break;
+		case InlineTag::Subscript:
+			fmt.setVerticalAlignment(QTextCharFormat::AlignSubScript);
+			break;
+		case InlineTag::Code:
+		case InlineTag::Kbd:
+			return codeSpanFormat();
+		case InlineTag::Mark:
+			if(style.markBackground.isValid())
+			{
+				fmt.setBackground(style.markBackground);
+			}
+			break;
+		}
+		return fmt;
+	}
+
+	void onRawHtml(const QString& chunk)
+	{
+		const RawHtmlPlan plan = rawHtmlPlans.at(nextRawHtmlPlan++);
+		switch(plan.role)
+		{
+		case RawHtmlRole::Literal:
+			if(chunk == u"\n")
+			{
+				flushTextBuffer();
+				cursor.insertText(u" "_s, charFormatStack.back());
+				return;
+			}
+			if(textBufferIsCode && !textBuffer.isEmpty())
+			{
+				flushTextBuffer();
+			}
+			textBufferIsCode = false;
+			textBuffer += chunk;
+			break;
+		case RawHtmlRole::LineBreak:
+			flushTextBuffer();
+			cursor.insertText(QString(QChar(HardLineBreakChar)), charFormatStack.back());
+			break;
+		case RawHtmlRole::Open:
+			flushTextBuffer();
+			charFormatStack.push_back(inlineTagFormat(plan.tag));
+			break;
+		case RawHtmlRole::Close:
+			flushTextBuffer();
+			charFormatStack.pop_back();
+			break;
+		}
 	}
 
 	void clearTightParagraphFlag()
@@ -711,17 +1033,8 @@ struct ImporterState
 			break;
 		}
 		case MD_SPAN_CODE:
-		{
-			QTextCharFormat fmt = charFormatStack.back();
-			fmt.setFontFamilies({style.monoFamily});
-			fmt.setFontFixedPitch(true);
-			if(style.codeBackground.isValid())
-			{
-				fmt.setBackground(style.codeBackground);
-			}
-			charFormatStack.push_back(fmt);
+			charFormatStack.push_back(codeSpanFormat());
 			break;
-		}
 		default:
 			break;
 		}
@@ -831,6 +1144,9 @@ struct ImporterState
 			flushTextBuffer();
 			cursor.insertText(QString(QChar(ReplacementChar)), charFormatStack.back());
 			break;
+		case MD_TEXT_HTML:
+			onRawHtml(QString::fromUtf8(text, static_cast<qsizetype>(size)));
+			break;
 		default:
 			break;
 		}
@@ -871,11 +1187,12 @@ ImportResult runImport(
 	const ImportContext& context)
 {
 	const PreparedMarkdown prepared = prepareMarkdown(markdown, context.cjkEmphasis, context.mathPlaceholders);
-	ImporterState state(document, cursor, style, context, prepared.inlineMath);
+	const QByteArray utf8 = prepared.text.toUtf8();
+	const QList<RawHtmlPlan> rawHtmlPlans = utf8.contains('<') ? planRawHtml(utf8) : QList<RawHtmlPlan>{};
+	ImporterState state(document, cursor, style, context, prepared.inlineMath, rawHtmlPlans);
 
 	if(!prepared.text.isEmpty())
 	{
-		const QByteArray utf8 = prepared.text.toUtf8();
 		MD_PARSER parser{};
 		parser.abi_version = 0;
 		parser.flags = ParserFlags;

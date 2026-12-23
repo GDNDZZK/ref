@@ -1163,6 +1163,10 @@ void TestConversationModel::stripsSessionEnvelopesAndParsesRichBlocks()
 	QCOMPARE(parsed.at(4).tableHeaders, (QStringList{u"Col"_s, u"Val"_s}));
 	QCOMPARE(parsed.at(4).tableAlignments, (QStringList{u"left"_s, u"right"_s}));
 	QCOMPARE(parsed.at(4).tableRows, (QList<QStringList>{{u"x"_s, u"1"_s}}));
+	const QList<Block> inlineTagTable = parseRichBlocks(u"| a | b |\n|---|---|\n| <b>1</b><br>2 | 3 |"_s);
+	QCOMPARE(inlineTagTable.size(), 1);
+	QCOMPARE(inlineTagTable.at(0).kind, Block::Kind::Table);
+	QCOMPARE(inlineTagTable.at(0).tableRows, (QList<QStringList>{{u"<b>1</b><br>2"_s, u"3"_s}}));
 	for(const Block& b : parsed)
 	{
 		QVERIFY(!b.streaming);

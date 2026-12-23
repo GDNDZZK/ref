@@ -144,6 +144,17 @@ void MarkdownDocument::setCodeBackground(const QColor& color)
 	emit codeBackgroundChanged();
 }
 
+void MarkdownDocument::setMarkBackground(const QColor& color)
+{
+	if(m_markBackground == color)
+	{
+		return;
+	}
+	m_markBackground = color;
+	fullImport();
+	emit markBackgroundChanged();
+}
+
 void MarkdownDocument::setQuoteColor(const QColor& color)
 {
 	if(m_quoteColor == color)
@@ -472,7 +483,7 @@ void MarkdownDocument::onFormulaFinished(const QString& key, bool ok, const QByt
 
 refgui::session::MarkdownStyle MarkdownDocument::currentStyle() const
 {
-	return {m_monoFamily, m_linkColor, m_codeBackground, m_quoteColor};
+	return {m_monoFamily, m_linkColor, m_codeBackground, m_quoteColor, m_markBackground};
 }
 
 QList<MarkdownDocument::MathSpan> MarkdownDocument::makeMathSpans(const QList<refgui::session::InlineMathAnchor>& anchors) const

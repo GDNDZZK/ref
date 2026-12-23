@@ -33,6 +33,7 @@ class MarkdownDocument : public QObject, public QQmlParserStatus
 	Q_PROPERTY(bool streaming READ isStreaming WRITE setStreaming NOTIFY streamingChanged FINAL)
 	Q_PROPERTY(QColor linkColor READ linkColor WRITE setLinkColor NOTIFY linkColorChanged FINAL)
 	Q_PROPERTY(QColor codeBackground READ codeBackground WRITE setCodeBackground NOTIFY codeBackgroundChanged FINAL)
+	Q_PROPERTY(QColor markBackground READ markBackground WRITE setMarkBackground NOTIFY markBackgroundChanged FINAL)
 	Q_PROPERTY(QColor quoteColor READ quoteColor WRITE setQuoteColor NOTIFY quoteColorChanged FINAL)
 	Q_PROPERTY(QString monoFamily READ monoFamily WRITE setMonoFamily NOTIFY monoFamilyChanged FINAL)
 	Q_PROPERTY(QColor textColor READ textColor WRITE setTextColor NOTIFY textColorChanged FINAL)
@@ -65,6 +66,9 @@ public:
 	QColor codeBackground() const { return m_codeBackground; }
 	void setCodeBackground(const QColor& color);
 
+	QColor markBackground() const { return m_markBackground; }
+	void setMarkBackground(const QColor& color);
+
 	QColor quoteColor() const { return m_quoteColor; }
 	void setQuoteColor(const QColor& color);
 
@@ -90,6 +94,7 @@ signals:
 	void streamingChanged();
 	void linkColorChanged();
 	void codeBackgroundChanged();
+	void markBackgroundChanged();
 	void quoteColorChanged();
 	void monoFamilyChanged();
 	void textColorChanged();
@@ -126,6 +131,7 @@ private:
 	bool m_streaming = false;
 	QColor m_linkColor;
 	QColor m_codeBackground;
+	QColor m_markBackground;
 	QColor m_quoteColor;
 	QString m_monoFamily;
 	QColor m_textColor;

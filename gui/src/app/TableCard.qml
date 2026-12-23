@@ -34,7 +34,10 @@ Rectangle {
 	}
 
 	function plainCellEstimate(text) {
+		// MarkdownDocument breaks lines at a bare <br> and hides whitelisted tags, so measure what it shows.
 		return String(text ?? "")
+			.replace(/<br[ \t]*\/?>/gi, "\n")
+			.replace(/<\/?(?:b|strong|i|em|u|ins|s|del|sup|sub|code|kbd|mark)>/gi, "")
 			.replace(/!?\[([^\]]+)\]\([^)]*\)/g, "$1")
 			.replace(/[*_`~]/g, "")
 	}

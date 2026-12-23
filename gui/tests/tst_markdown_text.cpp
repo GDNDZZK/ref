@@ -60,6 +60,12 @@ private slots:
 	void codeSpanInheritsDefaultBold();
 	void imagesBecomeLinks();
 	void rawHtmlIsText();
+	void singleTildeStaysLiteral();
+	void bareBreakTagBecomesLineBreak();
+	void whitelistedInlineTagsFormat();
+	void unmatchedAndForeignTagsStayLiteral();
+	void inlineTagsKeepMathAnchors();
+	void tableCellsUseInlineTags();
 	void entitiesDecode();
 	void nullCharBecomesReplacement();
 	void tablesRender();
@@ -82,6 +88,7 @@ MarkdownStyle testStyle()
 		QColor(u"#1f6feb"_s),
 		QColor(u"#2b2f36"_s),
 		QColor(u"#6e7681"_s),
+		QColor(u"#fff1c2"_s),
 	};
 }
 
@@ -511,6 +518,26 @@ bool isPlainAt(const QTextDocument& doc, const QString& needle, qsizetype from =
 		from);
 }
 
+bool hasFormatAnywhere(const QTextDocument& doc, const std::function<bool(const QTextCharFormat&)>& predicate)
+{
+	for(QTextBlock block = doc.begin(); block.isValid(); block = block.next())
+	{
+		for(QTextBlock::iterator it = block.begin(); !it.atEnd(); ++it)
+		{
+			if(predicate(it.fragment().charFormat()))
+			{
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+qsizetype lineBreaksIn(const QTextDocument& doc)
+{
+	return doc.toRawText().count(QChar(QChar::LineSeparator));
+}
+
 } // namespace
 
 void TestMarkdownText::cjkFriendlyEmphasisBoldAndMultiSpan()
@@ -901,9 +928,406 @@ void TestMarkdownText::imagesBecomeLinks()
 void TestMarkdownText::rawHtmlIsText()
 {
 	QTextDocument doc;
-	const QString raw = u"a <img src=x> <b>y</b>"_s;
+	const QString raw = u"a <img src=x> <span>y</span>"_s;
 	importMarkdown(&doc, raw, testStyle(), ImportContext{});
 	QCOMPARE(doc.toPlainText(), raw);
+}
+
+void TestMarkdownText::singleTildeStaysLiteral()
+{
+	const auto hasStrike = [](const QTextCharFormat& fmt) { return fmt.fontStrikeOut(); };
+	QTextDocument doc;
+	{
+		const QString raw = u"R1~R14 清单 ... SQL-1~5 只读核查"_s;
+		QCOMPARE(prepareMarkdown(raw, true, true).text, raw);
+		renderMarkdownDocument(doc, raw);
+		QCOMPARE(doc.toPlainText(), raw);
+		QVERIFY(isPlainAt(doc, raw));
+	}
+	{
+		renderMarkdownDocument(doc, u"- R1~R14 与 SQL-1~5"_s);
+		QCOMPARE(doc.toPlainText(), u"R1~R14 与 SQL-1~5"_s);
+		QVERIFY(!hasFormatAnywhere(doc, hasStrike));
+	}
+	{
+		renderMarkdownDocument(doc, u"R1~R14\nSQL-1~5"_s);
+		QCOMPARE(doc.toPlainText(), u"R1~R14 SQL-1~5"_s);
+		QVERIFY(!hasFormatAnywhere(doc, hasStrike));
+	}
+	{
+		renderMarkdownDocument(doc, u"`R1`~`R14` 与 `SQL-1`~`5`"_s);
+		QCOMPARE(doc.toPlainText(), u"R1~R14 与 SQL-1~5"_s);
+		QVERIFY(!hasFormatAnywhere(doc, hasStrike));
+	}
+	{
+		const QString raw = u"范围：~5 到 10~。"_s;
+		QCOMPARE(prepareMarkdown(raw, true, true).text, raw);
+		renderMarkdownDocument(doc, raw);
+		QCOMPARE(doc.toPlainText(), raw);
+		QVERIFY(isPlainAt(doc, raw));
+	}
+	{
+		const QString raw = u"“甲”~“乙”与“丙”~“丁”"_s;
+		renderMarkdownDocument(doc, raw);
+		QCOMPARE(doc.toPlainText(), raw);
+		QVERIFY(isPlainAt(doc, raw));
+	}
+	{
+		renderMarkdownDocument(doc, u"~~strike~~"_s);
+		QCOMPARE(doc.toPlainText(), u"strike"_s);
+		QVERIFY(isStrikeAt(doc, u"strike"_s));
+	}
+	{
+		renderMarkdownDocument(doc, u"想要~~“旧方案”~~且保留"_s);
+		QCOMPARE(doc.toPlainText(), u"想要“旧方案”且保留"_s);
+		QVERIFY(isPlainAt(doc, u"想要"_s));
+		QVERIFY(isStrikeAt(doc, u"“旧方案”"_s));
+		QVERIFY(isPlainAt(doc, u"且保留"_s));
+	}
+	{
+		renderMarkdownDocument(doc, u"~~旧~值~~"_s);
+		QCOMPARE(doc.toPlainText(), u"旧~值"_s);
+		QVERIFY(isStrikeAt(doc, u"旧~值"_s));
+	}
+	{
+		renderMarkdownDocument(doc, u"**a ~b** c~"_s);
+		QCOMPARE(doc.toPlainText(), u"a ~b c~"_s);
+		QVERIFY(isBoldAt(doc, u"a ~b"_s));
+		QVERIFY(isPlainAt(doc, u" c~"_s));
+		QVERIFY(!hasFormatAnywhere(doc, hasStrike));
+	}
+	{
+		const QString raw = u"a ~~~foo~~~ b"_s;
+		renderMarkdownDocument(doc, raw);
+		QCOMPARE(doc.toPlainText(), raw);
+		QVERIFY(isPlainAt(doc, raw));
+	}
+	{
+		renderMarkdownDocument(doc, u"~~~\na~b~c\n~~~"_s);
+		QCOMPARE(doc.toPlainText(), u"a~b~c"_s);
+		QVERIFY(firstCharFormatFor(doc, u"a~b~c"_s).fontFixedPitch());
+		QVERIFY(!hasFormatAnywhere(doc, hasStrike));
+	}
+	{
+		renderMarkdownDocument(doc, u"`a~b` 和 `c~d`"_s);
+		QCOMPARE(doc.toPlainText(), u"a~b 和 c~d"_s);
+		QVERIFY(!hasFormatAnywhere(doc, hasStrike));
+	}
+	{
+		renderMarkdownDocument(doc, u"[a~b](https://x.example/~u/a~b)"_s);
+		QCOMPARE(doc.toPlainText(), u"a~b"_s);
+		QCOMPARE(anchorHrefAt(doc, u"a~b"_s), u"https://x.example/~u/a~b"_s);
+		QVERIFY(!hasFormatAnywhere(doc, hasStrike));
+	}
+	{
+		renderMarkdownDocument(doc, u"$a~b$ 与 $c~d$"_s);
+		QVERIFY(!hasFormatAnywhere(doc, hasStrike));
+	}
+	{
+		renderMarkdownDocument(doc, u"\\~a\\~ \\~\\~b\\~\\~"_s);
+		QCOMPARE(doc.toPlainText(), u"~a~ ~~b~~"_s);
+		QVERIFY(isPlainAt(doc, u"~a~ ~~b~~"_s));
+	}
+	{
+		renderMarkdownDocument(doc, u"| h |\n|---|\n| 范围：~5 到 10~。 |"_s);
+		QVERIFY(doc.toPlainText().contains(u"范围：~5 到 10~。"_s));
+		QVERIFY(!hasFormatAnywhere(doc, hasStrike));
+	}
+	{
+		renderMarkdownDocument(doc, u"## R1~R14 与 SQL-1~5"_s);
+		QCOMPARE(doc.toPlainText(), u"R1~R14 与 SQL-1~5"_s);
+		QVERIFY(!hasFormatAnywhere(doc, hasStrike));
+	}
+}
+
+void TestMarkdownText::bareBreakTagBecomesLineBreak()
+{
+	QTextDocument doc;
+	{
+		renderMarkdownDocument(doc, u"快速 / 深度思考<br>deepseek-flash"_s);
+		QCOMPARE(doc.blockCount(), 1);
+		QCOMPARE(lineBreaksIn(doc), qsizetype{1});
+		QCOMPARE(doc.toRawText(), u"快速 / 深度思考\u2028deepseek-flash"_s);
+	}
+	for(const QString& tag : {u"<br>"_s, u"<br/>"_s, u"<br />"_s, u"<BR>"_s, u"<Br >"_s, u"<br\t/>"_s})
+	{
+		renderMarkdownDocument(doc, u"a"_s + tag + u"b"_s);
+		QCOMPARE(doc.blockCount(), 1);
+		QCOMPARE(lineBreaksIn(doc), qsizetype{1});
+		QCOMPARE(doc.toRawText(), u"a\u2028b"_s);
+	}
+	{
+		renderMarkdownDocument(doc, u"a<br><br>b"_s);
+		QCOMPARE(doc.blockCount(), 1);
+		QCOMPARE(lineBreaksIn(doc), qsizetype{2});
+		QCOMPARE(doc.toRawText(), u"a\u2028\u2028b"_s);
+	}
+	for(const QString& raw : {u"a<br class=\"x\">b"_s, u"a</br>b"_s, u"a<br/ >b"_s, u"a<brx>b"_s})
+	{
+		renderMarkdownDocument(doc, raw);
+		QCOMPARE(doc.toPlainText(), raw);
+		QCOMPARE(lineBreaksIn(doc), qsizetype{0});
+	}
+	{
+		renderMarkdownDocument(doc, u"a<br\n>b"_s);
+		QCOMPARE(lineBreaksIn(doc), qsizetype{0});
+		QCOMPARE(doc.toPlainText(), u"a<br >b"_s);
+	}
+	{
+		renderMarkdownDocument(doc, u"<br>"_s);
+		QCOMPARE(doc.blockCount(), 1);
+		QCOMPARE(lineBreaksIn(doc), qsizetype{1});
+		QCOMPARE(doc.toRawText(), u"\u2028"_s);
+	}
+}
+
+void TestMarkdownText::whitelistedInlineTagsFormat()
+{
+	const MarkdownStyle style = testStyle();
+	const auto isUnderline = [](const QTextCharFormat& fmt) { return fmt.fontUnderline(); };
+	const auto isSuper = [](const QTextCharFormat& fmt) {
+		return fmt.verticalAlignment() == QTextCharFormat::AlignSuperScript;
+	};
+	const auto isSub = [](const QTextCharFormat& fmt) {
+		return fmt.verticalAlignment() == QTextCharFormat::AlignSubScript;
+	};
+	QTextDocument doc;
+	{
+		importMarkdown(&doc, u"<b>粗</b><strong>体</strong>"_s, style, ImportContext{});
+		QCOMPARE(doc.toPlainText(), u"粗体"_s);
+		QVERIFY(isBoldAt(doc, u"粗"_s));
+		QVERIFY(isBoldAt(doc, u"体"_s));
+	}
+	{
+		importMarkdown(&doc, u"<i>a</i><em>b</em>"_s, style, ImportContext{});
+		QCOMPARE(doc.toPlainText(), u"ab"_s);
+		QVERIFY(isItalicAt(doc, u"a"_s));
+		QVERIFY(isItalicAt(doc, u"b"_s));
+	}
+	{
+		importMarkdown(&doc, u"<u>c</u><ins>d</ins>"_s, style, ImportContext{});
+		QCOMPARE(doc.toPlainText(), u"cd"_s);
+		QVERIFY(hasFormatOver(doc, u"c"_s, isUnderline));
+		QVERIFY(hasFormatOver(doc, u"d"_s, isUnderline));
+	}
+	{
+		importMarkdown(&doc, u"<s>e</s><del>f</del>"_s, style, ImportContext{});
+		QCOMPARE(doc.toPlainText(), u"ef"_s);
+		QVERIFY(isStrikeAt(doc, u"e"_s));
+		QVERIFY(isStrikeAt(doc, u"f"_s));
+	}
+	{
+		importMarkdown(&doc, u"x<sup>2</sup> H<sub>2</sub>O"_s, style, ImportContext{});
+		QCOMPARE(doc.toPlainText(), u"x2 H2O"_s);
+		QVERIFY(hasFormatOver(doc, u"2"_s, isSuper, 1));
+		QVERIFY(hasFormatOver(doc, u"2"_s, isSub, 4));
+	}
+	{
+		importMarkdown(&doc, u"<code>a*b*</code>"_s, style, ImportContext{});
+		QCOMPARE(doc.toPlainText(), u"ab"_s);
+		const QTextCharFormat fmtA = firstCharFormatFor(doc, u"a"_s);
+		const QTextCharFormat fmtB = firstCharFormatFor(doc, u"b"_s);
+		QVERIFY(fmtA.fontFixedPitch());
+		QCOMPARE(fmtA.background().color(), style.codeBackground);
+		QVERIFY(!fmtA.fontItalic());
+		QVERIFY(fmtB.fontFixedPitch());
+		QCOMPARE(fmtB.background().color(), style.codeBackground);
+		QVERIFY(fmtB.fontItalic());
+	}
+	{
+		importMarkdown(&doc, u"<kbd>Ctrl</kbd>+<kbd>C</kbd>"_s, style, ImportContext{});
+		QCOMPARE(doc.toPlainText(), u"Ctrl+C"_s);
+		QVERIFY(firstCharFormatFor(doc, u"Ctrl"_s).fontFixedPitch());
+		QCOMPARE(firstCharFormatFor(doc, u"Ctrl"_s).background().color(), style.codeBackground);
+		QVERIFY(!firstCharFormatFor(doc, u"+"_s).fontFixedPitch());
+		QVERIFY(firstCharFormatFor(doc, u"C"_s).fontFixedPitch());
+		QCOMPARE(firstCharFormatFor(doc, u"C"_s).background().color(), style.codeBackground);
+	}
+	{
+		importMarkdown(&doc, u"<mark>hi</mark>"_s, style, ImportContext{});
+		QCOMPARE(doc.toPlainText(), u"hi"_s);
+		const QTextCharFormat fmt = firstCharFormatFor(doc, u"hi"_s);
+		QVERIFY(fmt.background().style() != Qt::NoBrush);
+		QCOMPARE(fmt.background().color(), style.markBackground);
+	}
+	{
+		importMarkdown(&doc, u"<B>x</b> <STRONG>y</strong>"_s, style, ImportContext{});
+		QCOMPARE(doc.toPlainText(), u"x y"_s);
+		QVERIFY(isBoldAt(doc, u"x"_s));
+		QVERIFY(isBoldAt(doc, u"y"_s));
+	}
+	{
+		importMarkdown(&doc, u"<b><i>x</i></b>"_s, style, ImportContext{});
+		QCOMPARE(doc.toPlainText(), u"x"_s);
+		QVERIFY(isBoldAt(doc, u"x"_s));
+		QVERIFY(isItalicAt(doc, u"x"_s));
+	}
+	{
+		importMarkdown(&doc, u"<b>a\nb</b>"_s, style, ImportContext{});
+		QCOMPARE(doc.toPlainText(), u"a b"_s);
+		QVERIFY(isBoldAt(doc, u"a b"_s));
+	}
+	{
+		importMarkdown(&doc, u"[<b>a</b>](https://x.example)"_s, style, ImportContext{});
+		QCOMPARE(doc.toPlainText(), u"a"_s);
+		QVERIFY(isBoldAt(doc, u"a"_s));
+		QCOMPARE(anchorHrefAt(doc, u"a"_s), u"https://x.example"_s);
+	}
+	{
+		importMarkdown(&doc, u"- <b>a</b>\n\n# <u>t</u>"_s, style, ImportContext{});
+		QCOMPARE(doc.toPlainText(), u"a\nt"_s);
+		QVERIFY(isBoldAt(doc, u"a"_s));
+		QVERIFY(hasFormatOver(doc, u"t"_s, isUnderline));
+	}
+}
+
+void TestMarkdownText::unmatchedAndForeignTagsStayLiteral()
+{
+	const auto isBold = [](const QTextCharFormat& fmt) { return fmt.fontWeight() >= QFont::Bold; };
+	const auto isItalic = [](const QTextCharFormat& fmt) { return fmt.fontItalic(); };
+	const auto isUnderline = [](const QTextCharFormat& fmt) { return fmt.fontUnderline(); };
+	const auto hasBg = [](const QTextCharFormat& fmt) { return fmt.background().style() != Qt::NoBrush; };
+	QTextDocument doc;
+	{
+		const QString raw = u"<b>x</strong>"_s;
+		renderMarkdownDocument(doc, raw);
+		QCOMPARE(doc.toPlainText(), raw);
+		QVERIFY(!hasFormatAnywhere(doc, isBold));
+	}
+	{
+		const QString raw = u"hello <u>world"_s;
+		renderMarkdownDocument(doc, raw);
+		QCOMPARE(doc.toPlainText(), raw);
+		QVERIFY(!hasFormatAnywhere(doc, isUnderline));
+	}
+	{
+		const QString raw = u"</b> 把 <b> 改成 <strong>"_s;
+		renderMarkdownDocument(doc, raw);
+		QCOMPARE(doc.toPlainText(), raw);
+		QVERIFY(!hasFormatAnywhere(doc, isBold));
+	}
+	{
+		renderMarkdownDocument(doc, u"用 <b> 和 </b> 包住"_s);
+		QCOMPARE(doc.toPlainText(), u"用  和  包住"_s);
+		QVERIFY(isPlainAt(doc, u"用 "_s));
+		QVERIFY(isBoldAt(doc, u" 和 "_s));
+		QVERIFY(isPlainAt(doc, u" 包住"_s));
+	}
+	{
+		renderMarkdownDocument(doc, u"<b><i>x</b></i>"_s);
+		QCOMPARE(doc.toPlainText(), u"<i>x</i>"_s);
+		QVERIFY(isBoldAt(doc, u"<i>x"_s));
+		QVERIFY(isPlainAt(doc, u"</i>"_s));
+		QVERIFY(!hasFormatAnywhere(doc, isItalic));
+	}
+	{
+		renderMarkdownDocument(doc, u"**<b>x**</b>"_s);
+		QCOMPARE(doc.toPlainText(), u"<b>x</b>"_s);
+		QVERIFY(isBoldAt(doc, u"<b>x"_s));
+		QVERIFY(isPlainAt(doc, u"</b>"_s));
+	}
+	{
+		renderMarkdownDocument(doc, u"<b>a\n\nb</b>"_s);
+		QCOMPARE(doc.toPlainText(), u"<b>a\nb</b>"_s);
+		QVERIFY(!hasFormatAnywhere(doc, isBold));
+	}
+	for(const QString& raw : {
+			u"<b class=\"x\">y</b>"_s,
+			u"<b onclick=alert(1)>y</b>"_s,
+			u"<mark style=\"color:red\">y</mark>"_s,
+			u"<b >y</b>"_s,
+		})
+	{
+		renderMarkdownDocument(doc, raw);
+		QCOMPARE(doc.toPlainText(), raw);
+		QVERIFY(!hasFormatAnywhere(doc, isBold));
+		QVERIFY(!hasFormatAnywhere(doc, hasBg));
+	}
+	{
+		const QString raw = u"<script>x</script><span>y</span><a>z</a><div>w</div><img src=x>"_s;
+		renderMarkdownDocument(doc, raw);
+		QCOMPARE(doc.toPlainText(), raw);
+		QCOMPARE(imagesInDocument(doc), 0);
+	}
+	{
+		renderMarkdownDocument(doc, u"`<b>x</b>`"_s);
+		QCOMPARE(doc.toPlainText(), u"<b>x</b>"_s);
+		QVERIFY(firstCharFormatFor(doc, u"<b>x</b>"_s).fontFixedPitch());
+		QVERIFY(!hasFormatAnywhere(doc, isBold));
+	}
+	{
+		renderMarkdownDocument(doc, u"```\n<b>x</b>\n```\n\n    <u>y</u>\n"_s);
+		QCOMPARE(doc.toPlainText(), u"<b>x</b>\n<u>y</u>"_s);
+		QVERIFY(!hasFormatAnywhere(doc, isBold));
+		QVERIFY(!hasFormatAnywhere(doc, isUnderline));
+	}
+	{
+		renderMarkdownDocument(doc, u"\\<b>x\\</b>"_s);
+		QCOMPARE(doc.toPlainText(), u"<b>x</b>"_s);
+		QVERIFY(!hasFormatAnywhere(doc, isBold));
+	}
+	{
+		renderMarkdownDocument(doc, u"&lt;b&gt;x&lt;/b&gt;"_s);
+		QCOMPARE(doc.toPlainText(), u"<b>x</b>"_s);
+		QVERIFY(!hasFormatAnywhere(doc, isBold));
+	}
+	{
+		const QString raw = u"<!-- <b>x</b> <br> -->"_s;
+		renderMarkdownDocument(doc, raw);
+		QCOMPARE(doc.toPlainText(), raw);
+		QVERIFY(!hasFormatAnywhere(doc, isBold));
+		QCOMPARE(lineBreaksIn(doc), qsizetype{0});
+	}
+	{
+		renderMarkdownDocument(doc, u"<!--\n<b>\n<br>\n-->"_s);
+		QCOMPARE(doc.toPlainText(), u"<!-- <b> <br> -->"_s);
+		QVERIFY(!hasFormatAnywhere(doc, isBold));
+		QCOMPARE(lineBreaksIn(doc), qsizetype{0});
+	}
+	{
+		const QString raw = u"<constructor>x</constructor>"_s;
+		renderMarkdownDocument(doc, raw);
+		QCOMPARE(doc.toPlainText(), raw);
+	}
+}
+
+void TestMarkdownText::inlineTagsKeepMathAnchors()
+{
+	QTextDocument doc;
+	const ImportResult res = importMarkdown(&doc, u"a <b>$x^2$</b> b"_s, testStyle(), ImportContext{});
+	QCOMPARE(res.inlineMath.size(), 1);
+	QCOMPARE(res.inlineMath.at(0).tex, u"x^2"_s);
+	QCOMPARE(doc.toPlainText().mid(res.inlineMath.at(0).start, res.inlineMath.at(0).length), u"x²"_s);
+	QCOMPARE(res.inlineMath.at(0).start, 2);
+	QCOMPARE(res.inlineMath.at(0).length, 2);
+	QVERIFY(firstCharFormatFor(doc, u"x²"_s).fontWeight() >= QFont::Bold);
+}
+
+void TestMarkdownText::tableCellsUseInlineTags()
+{
+	QTextDocument doc;
+	importMarkdown(&doc, u"| A | B | C |\n|---|---|---|\n| <b>x</b> | <u>y | 快速<br>flash |"_s, testStyle(), ImportContext{});
+	QTextTable* table = nullptr;
+	for(QTextFrame* frame : doc.rootFrame()->childFrames())
+	{
+		if(auto* candidate = qobject_cast<QTextTable*>(frame))
+		{
+			table = candidate;
+			break;
+		}
+	}
+	QVERIFY(table != nullptr);
+	const auto cellBlock = [table](int row, int col) {
+		return table->cellAt(row, col).firstCursorPosition().block();
+	};
+	const QTextBlock c0 = cellBlock(1, 0);
+	QCOMPARE(c0.text(), u"x"_s);
+	QVERIFY(c0.begin().fragment().charFormat().fontWeight() >= QFont::Bold);
+	const QTextBlock c1 = cellBlock(1, 1);
+	QCOMPARE(c1.text(), u"<u>y"_s);
+	QVERIFY(!c1.begin().fragment().charFormat().fontUnderline());
+	const QTextBlock c2 = cellBlock(1, 2);
+	QCOMPARE(c2.text(), u"快速\u2028flash"_s);
 }
 
 void TestMarkdownText::entitiesDecode()
@@ -1046,6 +1470,7 @@ void TestMarkdownText::appendEqualsFullImport()
 		u"想要**“一”**和*“二”*吗\n\n**注意，**这里要改\n\n~~“删除线”~~和“正常”。"_s,
 		u"&amp; &copy; &#x1F600; ![alt](http://e/a.png) ![](http://e/b.png) <b>raw</b>\n\n---\n\nFinal."_s,
 		u"# Mix\r\n\r\n- item\r\n\r\n  > quoted in list\r\n\r\n|a|b|\r\n|-|-|\r\n|1|2|\r\n\r\nTail paragraph."_s,
+		u"- R1~R14 清单\n- SQL-1~5 只读核查\n\n范围：~5 到 10~。~~删除~~保留\n\n<b>粗</b> <u>下划线</u> x<sup>2</sup> <mark>高亮</mark> hello <u>world\n\n| 模式 | 说明 |\n|---|---|\n| 快速<br>flash | <kbd>Ctrl</kbd> |\n\na<br/>b <b><i>x</b></i>"_s,
 	};
 
 	for(const QString& corpus : corpora)

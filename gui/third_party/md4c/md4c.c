@@ -3283,7 +3283,8 @@ md_collect_marks(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines, int table_m
                 while(tmp < line->end  &&  CH(tmp) == _T('~'))
                     tmp++;
 
-                if(tmp - off < 3) {
+                /* ref local patch: only a "~~" run marks strikethrough; a single "~" stays text. */
+                if(tmp - off == 2) {
                     unsigned flags = 0;
 
                     if(tmp < line->end  &&  !ISUNICODEWHITESPACE(tmp))

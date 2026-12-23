@@ -1,4 +1,4 @@
-# Vendored md4c 0.5.2 (unmodified upstream C sources).
+# Vendored md4c 0.5.2 with one local patch in md_collect_marks: only "~~" marks strikethrough (a single "~" stays text). Re-apply it when upgrading.
 # Source: https://github.com/mity/md4c/archive/refs/tags/release-0.5.2.tar.gz
 # Tarball SHA256: 55d0111d48fb11883aaee91465e642b8b640775a4d6993c2d0e7a8092758ef21
 
