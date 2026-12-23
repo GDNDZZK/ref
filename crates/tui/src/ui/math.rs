@@ -1055,14 +1055,14 @@ fn needs_sqrt_parens(s: &str) -> bool {
     has_top_level_op(s, true)
 }
 
-fn format_sup_inline(s: &str) -> String {
+pub(super) fn format_sup_inline(s: &str) -> String {
     if let Some(u) = to_unicode_sup(s) {
         return u;
     }
     format_fallback_script('^', s)
 }
 
-fn format_sub_inline(s: &str) -> String {
+pub(super) fn format_sub_inline(s: &str) -> String {
     if let Some(u) = to_unicode_sub(s) {
         return u;
     }

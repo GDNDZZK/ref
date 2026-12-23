@@ -22,6 +22,60 @@ const QUOTE_PREFIX_WIDTH: usize = 2;
 const MIN_COLUMN_WIDTH: usize = 2;
 /// List bullets by nesting depth; deeper levels reuse the last one.
 const BULLETS: [&str; 3] = ["• ", "◦ ", "▪ "];
+/// pulldown-cmark reports a `~x~` pair as subscript; it is shown as the text it came from, so
+/// only `~~x~~` strikes through (as in the GUI and the web UI).
+const SUBSCRIPT_DELIMITER: &str = "~";
+
+/// Attribute-free inline tags: <b> <strong> <i> <em> <u> <ins> <s> <del> <sup> <sub> <code> <kbd>
+/// <mark> (exactly "<name>" / "</name>", any letter case) format their content when they open and
+/// close in the same container (block and Markdown span); <br>, <br/>, <br /> break the line.
+/// Anything else stays text.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum InlineTag {
+    Bold,
+    Italic,
+    Underline,
+    Strike,
+    Superscript,
+    Subscript,
+    Code,
+    Kbd,
+    Mark,
+}
+
+const INLINE_TAG_NAMES: [(&str, InlineTag); 13] = [
+    ("b", InlineTag::Bold),
+    ("strong", InlineTag::Bold),
+    ("i", InlineTag::Italic),
+    ("em", InlineTag::Italic),
+    ("u", InlineTag::Underline),
+    ("ins", InlineTag::Underline),
+    ("s", InlineTag::Strike),
+    ("del", InlineTag::Strike),
+    ("sup", InlineTag::Superscript),
+    ("sub", InlineTag::Subscript),
+    ("code", InlineTag::Code),
+    ("kbd", InlineTag::Kbd),
+    ("mark", InlineTag::Mark),
+];
+
+/// How an `Event::InlineHtml` is rendered, decided by `plan_inline_html` before rendering.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HtmlRole {
+    Literal,
+    LineBreak,
+    Open(InlineTag),
+    Close(InlineTag),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Script {
+    Super,
+    Sub,
+}
+
+/// A table cell's logical lines; a hard break (`<br>`) starts a new one.
+type Cell = Vec<Vec<Span<'static>>>;
 
 #[derive(Clone)]
 enum Container {
@@ -31,9 +85,9 @@ enum Container {
 
 struct Table {
     aligns: Vec<pulldown_cmark::Alignment>,
-    rows: Vec<Vec<Vec<Span<'static>>>>,
+    rows: Vec<Vec<Cell>>,
     head_rows: usize,
-    cur_row: Vec<Vec<Span<'static>>>,
+    cur_row: Vec<Cell>,
 }
 
 struct MarkdownRenderer {
@@ -51,6 +105,8 @@ struct MarkdownRenderer {
     link: Vec<String>,
     table: Option<Table>,
     cjk_sentinel: Option<char>,
+    html_roles: std::vec::IntoIter<HtmlRole>,
+    scripts: Vec<Script>,
 }
 
 /// Renders markdown into rows of at most `width` columns using `base` as the text style.
@@ -62,8 +118,11 @@ pub fn render(src: &str, width: usize, base: Style) -> Vec<Row> {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
+    opts.insert(Options::ENABLE_SUBSCRIPT);
     opts.insert(Options::ENABLE_TASKLISTS);
     opts.insert(Options::ENABLE_MATH);
+    let events: Vec<Event<'_>> = Parser::new_ext(&src, opts).collect();
+    let html_roles = plan_inline_html(&events).into_iter();
     let mut r = MarkdownRenderer {
         width,
         base,
@@ -78,8 +137,10 @@ pub fn render(src: &str, width: usize, base: Style) -> Vec<Row> {
         link: Vec::new(),
         table: None,
         cjk_sentinel,
+        html_roles,
+        scripts: Vec::new(),
     };
-    for ev in Parser::new_ext(&src, opts) {
+    for ev in events {
         r.event(ev);
     }
     r.flush();
@@ -103,6 +164,96 @@ fn strip_sentinel_char(sentinel: Option<char>, t: &str) -> Cow<'_, str> {
     }
 }
 
+fn is_bare_break_tag(html: &str) -> bool {
+    let Some(head) = html.get(..3) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case("<br") {
+        return false;
+    }
+    let rest = html[3..].trim_start_matches([' ', '\t']);
+    matches!(rest, ">" | "/>")
+}
+
+fn parse_inline_tag(html: &str) -> Option<(usize, bool)> {
+    let inner = html.strip_prefix('<')?.strip_suffix('>')?;
+    let (name, closing) = match inner.strip_prefix('/') {
+        Some(rest) => (rest, true),
+        None => (inner, false),
+    };
+    let idx = INLINE_TAG_NAMES
+        .iter()
+        .position(|(tag, _)| tag.eq_ignore_ascii_case(name))?;
+    Some((idx, closing))
+}
+
+struct PendingOpen {
+    role_index: usize,
+    name_index: usize,
+}
+
+fn plan_inline_html(events: &[Event<'_>]) -> Vec<HtmlRole> {
+    let mut roles = Vec::new();
+    let mut frames: Vec<Vec<PendingOpen>> = vec![Vec::new()];
+    for ev in events {
+        match ev {
+            Event::Start(_) => frames.push(Vec::new()),
+            Event::End(_) => {
+                frames.pop();
+            }
+            Event::InlineHtml(t) => {
+                let role_index = roles.len();
+                roles.push(HtmlRole::Literal);
+                if is_bare_break_tag(t) {
+                    roles[role_index] = HtmlRole::LineBreak;
+                    continue;
+                }
+                let Some((name_index, closing)) = parse_inline_tag(t) else {
+                    continue;
+                };
+                let frame = frames.last_mut().expect("at least one frame");
+                if !closing {
+                    frame.push(PendingOpen {
+                        role_index,
+                        name_index,
+                    });
+                    continue;
+                }
+                if let Some(pos) = frame.iter().rposition(|p| p.name_index == name_index) {
+                    let open_index = frame[pos].role_index;
+                    let tag = INLINE_TAG_NAMES[name_index].1;
+                    roles[open_index] = HtmlRole::Open(tag);
+                    roles[role_index] = HtmlRole::Close(tag);
+                    frame.truncate(pos);
+                }
+            }
+            _ => {}
+        }
+    }
+    roles
+}
+
+fn inline_tag_style(tag: InlineTag, s: Style) -> Style {
+    match tag {
+        InlineTag::Bold => s.fg(theme::MD_STRONG).add_modifier(Modifier::BOLD),
+        InlineTag::Italic => s.fg(theme::MD_EMPH).add_modifier(Modifier::ITALIC),
+        InlineTag::Underline => s.add_modifier(Modifier::UNDERLINED),
+        InlineTag::Strike => s.add_modifier(Modifier::CROSSED_OUT),
+        InlineTag::Superscript | InlineTag::Subscript => s,
+        InlineTag::Code => Style::new().fg(theme::MD_CODE),
+        InlineTag::Kbd => Style::new().fg(theme::MD_CODE).bg(theme::ELEMENT),
+        InlineTag::Mark => s.fg(theme::ELEMENT).bg(theme::MD_MARK),
+    }
+}
+
+fn cell_width(cell: &[Vec<Span<'static>>]) -> usize {
+    cell.iter()
+        .map(|l| text::spans_width(l))
+        .max()
+        .unwrap_or(0)
+        .max(1)
+}
+
 impl MarkdownRenderer {
     fn strip_sentinel<'a>(&self, t: &'a str) -> Cow<'a, str> {
         strip_sentinel_char(self.cjk_sentinel, t)
@@ -124,26 +275,25 @@ impl MarkdownRenderer {
     }
 
     fn push_text(&mut self, t: &str, style: Style) {
-        if let Some(tb) = self.table.as_mut() {
+        let target = if let Some(tb) = self.table.as_mut() {
             if tb.cur_row.is_empty() {
-                tb.cur_row.push(Vec::new());
+                tb.cur_row.push(vec![Vec::new()]);
             }
-            if let Some(cell) = tb.cur_row.last_mut() {
-                cell.push(Span::styled(t.replace('\n', " "), style));
-            }
-            return;
-        }
-        if self.inline.is_empty() {
-            self.inline.push(Vec::new());
+            tb.cur_row.last_mut().expect("cur_row is non-empty")
+        } else {
+            &mut self.inline
+        };
+        if target.is_empty() {
+            target.push(Vec::new());
         }
         let mut first = true;
         for piece in t.split('\n') {
             if !first {
-                self.inline.push(Vec::new());
+                target.push(Vec::new());
             }
             first = false;
             if !piece.is_empty()
-                && let Some(l) = self.inline.last_mut()
+                && let Some(l) = target.last_mut()
             {
                 l.push(Span::styled(piece.to_string(), style));
             }
@@ -278,7 +428,11 @@ impl MarkdownRenderer {
             Event::Text(t) => {
                 let st = self.style();
                 let t = self.strip_sentinel(&t);
-                self.push_text(&t, st);
+                match self.scripts.last() {
+                    Some(Script::Super) => self.push_text(&math::format_sup_inline(&t), st),
+                    Some(Script::Sub) => self.push_text(&math::format_sub_inline(&t), st),
+                    None => self.push_text(&t, st),
+                }
             }
             Event::Code(t) => {
                 let st = Style::new().fg(theme::MD_CODE);
@@ -295,12 +449,46 @@ impl MarkdownRenderer {
                 let t = self.strip_sentinel(&t);
                 self.display_math(&t);
             }
-            Event::Html(t) | Event::InlineHtml(t) => {
-                let st = theme::muted();
+            Event::InlineHtml(t) => {
+                let role = self
+                    .html_roles
+                    .next()
+                    .expect("plan_inline_html covers every inline HTML event");
+                match role {
+                    HtmlRole::LineBreak => {
+                        let st = self.style();
+                        self.push_text("\n", st);
+                    }
+                    HtmlRole::Open(tag) => {
+                        self.push_style(|s| inline_tag_style(tag, s));
+                        match tag {
+                            InlineTag::Superscript => self.scripts.push(Script::Super),
+                            InlineTag::Subscript => self.scripts.push(Script::Sub),
+                            _ => {}
+                        }
+                    }
+                    HtmlRole::Close(tag) => {
+                        self.pop_style();
+                        if matches!(tag, InlineTag::Superscript | InlineTag::Subscript) {
+                            self.scripts.pop();
+                        }
+                    }
+                    HtmlRole::Literal => {
+                        let t = self.strip_sentinel(&t);
+                        self.push_text(&t, theme::muted());
+                    }
+                }
+            }
+            Event::Html(t) => {
                 let t = self.strip_sentinel(&t);
-                self.push_text(t.trim_end_matches('\n'), st);
-                let ends_block = t.ends_with('\n');
-                if ends_block {
+                let body = t.trim_end_matches('\n');
+                if is_bare_break_tag(body) {
+                    let st = self.style();
+                    self.push_text("\n", st);
+                } else {
+                    self.push_text(body, theme::muted());
+                }
+                if t.ends_with('\n') {
                     self.flush();
                 }
             }
@@ -399,7 +587,11 @@ impl MarkdownRenderer {
             }
             Tag::Strong => self.push_style(|s| s.fg(theme::MD_STRONG).add_modifier(Modifier::BOLD)),
             Tag::Strikethrough => self.push_style(|s| s.add_modifier(Modifier::CROSSED_OUT)),
-            Tag::Superscript | Tag::Subscript => self.push_style(|s| s),
+            Tag::Superscript => self.push_style(|s| s),
+            Tag::Subscript => {
+                let st = self.style();
+                self.push_text(SUBSCRIPT_DELIMITER, st);
+            }
             Tag::Link { dest_url, .. } => {
                 self.link.push(self.strip_sentinel(&dest_url).into_owned());
                 self.push_style(|s| s.fg(theme::MD_LINK_TEXT).add_modifier(Modifier::UNDERLINED));
@@ -426,7 +618,7 @@ impl MarkdownRenderer {
             }
             Tag::TableCell => {
                 if let Some(t) = self.table.as_mut() {
-                    t.cur_row.push(Vec::new());
+                    t.cur_row.push(vec![Vec::new()]);
                 }
             }
             Tag::FootnoteDefinition(_)
@@ -480,11 +672,13 @@ impl MarkdownRenderer {
                 }
                 self.suppress_blank = false;
             }
-            TagEnd::Emphasis
-            | TagEnd::Strong
-            | TagEnd::Strikethrough
-            | TagEnd::Superscript
-            | TagEnd::Subscript => self.pop_style(),
+            TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Superscript => {
+                self.pop_style()
+            }
+            TagEnd::Subscript => {
+                let st = self.style();
+                self.push_text(SUBSCRIPT_DELIMITER, st);
+            }
             TagEnd::Link => {
                 self.pop_style();
                 let url = self.link.pop().expect("a link start pushed its url");
@@ -585,7 +779,7 @@ impl MarkdownRenderer {
         let mut widths = vec![1usize; ncols];
         for r in &t.rows {
             for (i, c) in r.iter().enumerate() {
-                widths[i] = widths[i].max(text::spans_width(c).max(1));
+                widths[i] = widths[i].max(cell_width(c));
             }
         }
         let pw = self.prefix_width();
@@ -609,7 +803,12 @@ impl MarkdownRenderer {
                 if i > 0 {
                     spans.push(Span::styled(" │ ", theme::fg(theme::BORDER)));
                 }
-                spans.extend(c.iter().cloned());
+                for (li, line) in c.iter().enumerate() {
+                    if li > 0 {
+                        spans.push(Span::raw(" "));
+                    }
+                    spans.extend(line.iter().cloned());
+                }
             }
             self.emit_wrapped(vec![spans], false);
         }
@@ -633,13 +832,18 @@ impl MarkdownRenderer {
             let head = ri < t.head_rows;
             let cells: Vec<Vec<Line<'static>>> = (0..ncols)
                 .map(|i| {
-                    let mut spans = r.get(i).cloned().unwrap_or_default();
-                    if head {
-                        for s in &mut spans {
-                            s.style = s.style.add_modifier(Modifier::BOLD);
-                        }
-                    }
-                    text::wrap_spans(&spans, widths[i])
+                    let logical_lines = r.get(i).cloned().unwrap_or_else(|| vec![Vec::new()]);
+                    logical_lines
+                        .into_iter()
+                        .flat_map(|mut spans| {
+                            if head {
+                                for s in &mut spans {
+                                    s.style = s.style.add_modifier(Modifier::BOLD);
+                                }
+                            }
+                            text::wrap_spans(&spans, widths[i])
+                        })
+                        .collect()
                 })
                 .collect();
             let h = cells
@@ -1312,6 +1516,67 @@ mod tests {
     }
 
     #[test]
+    fn bare_break_tag_breaks_lines_everywhere() {
+        assert_eq!(
+            plain("快速 / 深度思考<br>deepseek-flash", 60),
+            vec!["快速 / 深度思考", "deepseek-flash"]
+        );
+        for br in ["<br>", "<br/>", "<br />", "<BR>", "<Br >", "<br\t/>"] {
+            assert_eq!(plain(&format!("a{br}b"), 40), vec!["a", "b"], "{br}");
+        }
+        assert_eq!(plain("a<br><br>b", 40), vec!["a", "", "b"]);
+        for bad in ["<br class=\"x\">", "</br>", "<br/ >", "<brx>"] {
+            let src = format!("a{bad}b");
+            assert_eq!(plain(&src, 40), vec![src.clone()], "{bad}");
+            assert_eq!(span_with(&src, bad).map(|s| s.style), Some(theme::muted()));
+        }
+        let nl_br = plain("a<br\n>b", 40);
+        assert!(!is_bare_break_tag("<br\n>"));
+        assert!(nl_br.iter().any(|l| l.contains("<br")));
+        assert!(nl_br.iter().any(|l| l.contains(">b")));
+        assert_eq!(
+            span_with("a<br\n>b", "<br").map(|s| s.style),
+            Some(theme::muted())
+        );
+        assert_eq!(plain("<br>", 40), vec![""]);
+        assert_eq!(plain("<br/>", 40), vec![""]);
+        assert_eq!(plain("<br />", 40), vec![""]);
+        assert_eq!(plain("<br>\n\nb", 40), vec!["", "", "b"]);
+
+        let tbl = "| 模式 | 说明 |\n|---|---|\n| 快速 / 深度思考<br>deepseek-flash | 高峰：2.4<br>空闲：1.2 |";
+        let out = plain(tbl, 60);
+        assert!(!out.iter().any(|l| l.contains("<br")));
+        for r in render(tbl, 60, theme::text()) {
+            assert!(text::line_width(&r.line) <= 60);
+        }
+        assert!(
+            out.windows(2).any(|w| {
+                w[0].contains("快速 / 深度思考")
+                    && w[0].contains("高峰：2.4")
+                    && w[1].contains("deepseek-flash")
+                    && w[1].contains("空闲：1.2")
+            }),
+            "{out:?}"
+        );
+        let narrow = plain(tbl, 12);
+        assert!(!narrow.iter().any(|l| l.contains("<br")));
+        for r in render(tbl, 12, theme::text()) {
+            assert!(text::line_width(&r.line) <= 12);
+        }
+        assert_eq!(
+            plain("| a | b |\n|---|---|\n| x<br>y | z |", 8),
+            vec!["a │ b", "x y │ z"]
+        );
+
+        let gap = plain("| col |\n|---|\n| a<br><br>b |", 20);
+        assert!(
+            gap.windows(3)
+                .any(|w| w[0] == "│ a   │" && w[1] == "│     │" && w[2] == "│ b   │"),
+            "{gap:?}"
+        );
+    }
+
+    #[test]
     fn quote_and_link() {
         let out = plain("> quoted text\n\n[site](https://x.y)", 40);
         assert_eq!(out[0], "│ quoted text");
@@ -1320,7 +1585,7 @@ mod tests {
 
     #[test]
     fn never_exceeds_width() {
-        let src = "# 标题很长很长很长很长很长\n\n中文段落，包含很多很多字符以测试换行是否正确处理宽字符。\n\n| 列一 | 列二 |\n|---|---|\n| 很长的单元格内容很长 | x |\n\n```\nlong code line that goes on and on and on\n```";
+        let src = "# 标题很长很长很长很长很长\n\n中文段落，包含很多很多字符以测试换行是否正确处理宽字符。\n\n| 列一 | 列二 |\n|---|---|\n| 很长的单元格内容很长 | x |\n\n| <b>列</b> | x<sup>2</sup> |\n|---|---|\n| 很长<br>的单元格<mark>内容</mark> | <kbd>Ctrl</kbd> |\n\n```\nlong code line that goes on and on and on\n```";
         for w in [10usize, 17, 25] {
             for r in render(src, w, theme::text()) {
                 assert!(
@@ -1513,6 +1778,18 @@ mod tests {
             .any(|s| s.content.as_ref() == needle && !s.style.add_modifier.contains(m))
     }
 
+    fn no_mod(src: &str, m: Modifier) -> bool {
+        !all_spans(src, 120)
+            .iter()
+            .any(|s| s.style.add_modifier.contains(m))
+    }
+
+    fn span_with(src: &str, needle: &str) -> Option<Span<'static>> {
+        all_spans(src, 120)
+            .into_iter()
+            .find(|s| s.content.as_ref() == needle)
+    }
+
     #[test]
     fn cjk_emphasis_user_repro_and_adjacent_quotes() {
         let repro = "想要**“除浏览器外一切照常自动打开”**且不想被更新覆盖";
@@ -1595,6 +1872,332 @@ mod tests {
                     .any(|s| s.style.add_modifier.contains(Modifier::CROSSED_OUT))
             );
         }
+    }
+
+    #[test]
+    fn single_tilde_is_literal_and_only_double_tilde_strikes() {
+        for raw in [
+            "R1~R14 清单 ... SQL-1~5 只读核查",
+            "`R1`~`R14` 与 `SQL-1`~`5`",
+            "范围：~5 到 10~。",
+            "“甲”~“乙”与“丙”~“丁”",
+            "a ~~~foo~~~ b",
+            "见 https://x.example/~v/c~d 与 ~/.config",
+            "\\~a\\~",
+            "\\~\\~a\\~\\~",
+        ] {
+            let expected = raw.replace("\\~", "~");
+            assert_eq!(plain(raw, 120), vec![expected], "{raw}");
+            assert!(no_mod(raw, Modifier::CROSSED_OUT), "{raw}");
+        }
+        assert_eq!(
+            plain("- R1~R14 与 SQL-1~5", 120),
+            vec!["• R1~R14 与 SQL-1~5"]
+        );
+        assert!(no_mod("- R1~R14 与 SQL-1~5", Modifier::CROSSED_OUT));
+        assert_eq!(plain("R1~R14\nSQL-1~5", 120), vec!["R1~R14 SQL-1~5"]);
+        assert!(no_mod("R1~R14\nSQL-1~5", Modifier::CROSSED_OUT));
+        assert_eq!(
+            plain("## R1~R14 与 SQL-1~5", 120),
+            vec!["R1~R14 与 SQL-1~5"]
+        );
+        assert!(no_mod("## R1~R14 与 SQL-1~5", Modifier::CROSSED_OUT));
+
+        let strike = "~~strike~~";
+        assert_eq!(plain(strike, 120), vec!["strike"]);
+        assert!(has_mod(
+            &all_spans(strike, 120),
+            "strike",
+            Modifier::CROSSED_OUT
+        ));
+
+        let inner = "~~旧~值~~";
+        assert_eq!(plain(inner, 120), vec!["旧~值"]);
+        assert!(has_mod(
+            &all_spans(inner, 120),
+            "旧~值",
+            Modifier::CROSSED_OUT
+        ));
+
+        let crossed_bold = "**a ~b** c~";
+        assert_eq!(plain(crossed_bold, 120), vec!["a ~b c~"]);
+        let spans = all_spans(crossed_bold, 120);
+        assert!(has_mod(&spans, "a ~b", Modifier::BOLD));
+        assert!(has_no_mod(&spans, " c~", Modifier::BOLD));
+        assert!(no_mod(crossed_bold, Modifier::CROSSED_OUT));
+
+        assert_eq!(plain("~~~\na~b~c\n~~~", 40), vec!["  a~b~c"]);
+        assert_eq!(plain("`a~b` 和 `c~d`", 40), vec!["a~b 和 c~d"]);
+        assert!(no_mod("`a~b` 和 `c~d`", Modifier::CROSSED_OUT));
+        assert_eq!(
+            plain("[a~b](https://x.example/~u/a~b)", 120),
+            vec!["a~b (https://x.example/~u/a~b)"]
+        );
+        assert!(no_mod(
+            "[a~b](https://x.example/~u/a~b)",
+            Modifier::CROSSED_OUT
+        ));
+        assert!(no_mod("$a~b$ 与 $c~d$", Modifier::CROSSED_OUT));
+        let tbl = "| col |\n|---|\n| 范围：~5 到 10~。 |";
+        assert!(
+            plain(tbl, 40)
+                .iter()
+                .any(|l| l.contains("│ 范围：~5 到 10~。 │"))
+        );
+        assert!(no_mod(tbl, Modifier::CROSSED_OUT));
+    }
+
+    #[test]
+    fn whitelisted_inline_tags_map_to_terminal_styles() {
+        let bold = "<b>粗</b><strong>体</strong>";
+        assert_eq!(plain(bold, 120), vec!["粗体"]);
+        assert!(has_mod(&all_spans(bold, 120), "粗体", Modifier::BOLD));
+        assert_eq!(
+            span_with(bold, "粗体").and_then(|s| s.style.fg),
+            Some(theme::MD_STRONG)
+        );
+
+        let italic = "<i>a</i><em>b</em>";
+        assert_eq!(plain(italic, 120), vec!["ab"]);
+        assert!(has_mod(&all_spans(italic, 120), "ab", Modifier::ITALIC));
+        assert_eq!(
+            span_with(italic, "ab").and_then(|s| s.style.fg),
+            Some(theme::MD_EMPH)
+        );
+
+        let under = "<u>c</u><ins>d</ins>";
+        assert_eq!(plain(under, 120), vec!["cd"]);
+        assert!(has_mod(&all_spans(under, 120), "cd", Modifier::UNDERLINED));
+
+        let strike = "<s>e</s><del>f</del>";
+        assert_eq!(plain(strike, 120), vec!["ef"]);
+        assert!(has_mod(
+            &all_spans(strike, 120),
+            "ef",
+            Modifier::CROSSED_OUT
+        ));
+
+        assert_eq!(plain("x<sup>2</sup> H<sub>2</sub>O", 120), vec!["x² H₂O"]);
+        assert_eq!(plain("<sup>注</sup>", 120), vec!["^注"]);
+        assert_eq!(plain("<sup>注释</sup>", 120), vec!["^(注释)"]);
+        assert_eq!(plain("<sub>注</sub>", 120), vec!["_注"]);
+        assert_eq!(plain("<sub>注释</sub>", 120), vec!["_(注释)"]);
+
+        let code = "<code>a*b*</code>";
+        assert_eq!(plain(code, 120), vec!["ab"]);
+        assert_eq!(
+            span_with(code, "a").and_then(|s| s.style.fg),
+            Some(theme::MD_CODE)
+        );
+        assert!(has_mod(&all_spans(code, 120), "b", Modifier::ITALIC));
+
+        let kbd = "<kbd>Ctrl</kbd>+<kbd>C</kbd>";
+        assert_eq!(plain(kbd, 120), vec!["Ctrl+C"]);
+        assert_eq!(
+            span_with(kbd, "Ctrl").and_then(|s| s.style.bg),
+            Some(theme::ELEMENT)
+        );
+        assert_eq!(
+            span_with(kbd, "Ctrl").and_then(|s| s.style.fg),
+            Some(theme::MD_CODE)
+        );
+        assert_eq!(
+            span_with(kbd, "C").and_then(|s| s.style.bg),
+            Some(theme::ELEMENT)
+        );
+        assert_ne!(
+            span_with(kbd, "+").and_then(|s| s.style.bg),
+            Some(theme::ELEMENT)
+        );
+
+        let mark = "<mark>hi</mark>";
+        assert_eq!(plain(mark, 120), vec!["hi"]);
+        assert_eq!(
+            span_with(mark, "hi").and_then(|s| s.style.fg),
+            Some(theme::ELEMENT)
+        );
+        assert_eq!(
+            span_with(mark, "hi").and_then(|s| s.style.bg),
+            Some(theme::MD_MARK)
+        );
+
+        for case_src in ["<B>x</b>", "<STRONG>x</strong>"] {
+            assert_eq!(plain(case_src, 120), vec!["x"], "{case_src}");
+            assert!(
+                has_mod(&all_spans(case_src, 120), "x", Modifier::BOLD),
+                "{case_src}"
+            );
+        }
+        assert_eq!(plain("<b><i>x</i></b>", 120), vec!["x"]);
+        assert!(has_mod(
+            &all_spans("<b><i>x</i></b>", 120),
+            "x",
+            Modifier::BOLD | Modifier::ITALIC
+        ));
+        assert_eq!(plain("<b>a\nb</b>", 120), vec!["a b"]);
+        assert!(has_mod(
+            &all_spans("<b>a\nb</b>", 120),
+            "a b",
+            Modifier::BOLD
+        ));
+        assert_eq!(
+            plain("[<b>a</b>](https://x.example)", 120),
+            vec!["a (https://x.example)"]
+        );
+        assert!(has_mod(
+            &all_spans("[<b>a</b>](https://x.example)", 120),
+            "a",
+            Modifier::BOLD | Modifier::UNDERLINED
+        ));
+        assert_eq!(plain("- <b>a</b>", 120), vec!["• a"]);
+        assert!(has_mod(&all_spans("- <b>a</b>", 120), "a", Modifier::BOLD));
+        assert_eq!(plain("## <u>t</u>", 120), vec!["t"]);
+        assert!(has_mod(
+            &all_spans("## <u>t</u>", 120),
+            "t",
+            Modifier::UNDERLINED
+        ));
+        assert_eq!(plain("<b>$x^2$</b>", 120), vec!["x²"]);
+        assert!(has_mod(
+            &all_spans("<b>$x^2$</b>", 120),
+            "x²",
+            Modifier::BOLD
+        ));
+    }
+
+    #[test]
+    fn unmatched_and_foreign_inline_html_stays_literal() {
+        let mismatch = "<b>x</strong>";
+        assert_eq!(plain(mismatch, 120), vec![mismatch]);
+        assert_eq!(
+            span_with(mismatch, "<b>").map(|s| s.style),
+            Some(theme::muted())
+        );
+        assert_eq!(
+            span_with(mismatch, "</strong>").map(|s| s.style),
+            Some(theme::muted())
+        );
+        assert!(no_mod(mismatch, Modifier::BOLD));
+
+        let unclosed = "hello <u>world";
+        assert_eq!(plain(unclosed, 120), vec![unclosed]);
+        assert_eq!(
+            span_with(unclosed, "<u>").map(|s| s.style),
+            Some(theme::muted())
+        );
+        assert!(has_no_mod(
+            &all_spans(unclosed, 120),
+            "world",
+            Modifier::UNDERLINED
+        ));
+
+        let stray = "</b> 把 <b> 改成 <strong>";
+        assert_eq!(plain(stray, 120), vec![stray]);
+        assert!(no_mod(stray, Modifier::BOLD));
+        assert_eq!(
+            span_with(stray, "</b>").map(|s| s.style),
+            Some(theme::muted())
+        );
+
+        let paired_prose = "用 <b> 和 </b> 包住";
+        assert_eq!(plain(paired_prose, 120), vec!["用  和  包住"]);
+        assert!(has_mod(
+            &all_spans(paired_prose, 120),
+            " 和 ",
+            Modifier::BOLD
+        ));
+
+        let crossed = "<b><i>x</b></i>";
+        assert_eq!(plain(crossed, 120), vec!["<i>x</i>"]);
+        assert_eq!(
+            span_with(crossed, "<i>").map(|s| s.style),
+            Some(theme::muted())
+        );
+        assert_eq!(
+            span_with(crossed, "</i>").map(|s| s.style),
+            Some(theme::muted())
+        );
+        assert!(has_mod(&all_spans(crossed, 120), "x", Modifier::BOLD));
+        assert!(no_mod(crossed, Modifier::ITALIC));
+
+        let cross_md = "**<b>x**</b>";
+        assert_eq!(plain(cross_md, 120), vec!["<b>x</b>"]);
+        assert_eq!(
+            span_with(cross_md, "<b>").map(|s| s.style),
+            Some(theme::muted())
+        );
+        assert_eq!(
+            span_with(cross_md, "</b>").map(|s| s.style),
+            Some(theme::muted())
+        );
+        assert!(has_mod(&all_spans(cross_md, 120), "x", Modifier::BOLD));
+
+        let cross_para = "<b>a\n\nb</b>";
+        assert_eq!(plain(cross_para, 120), vec!["<b>a", "", "b</b>"]);
+        assert!(no_mod(cross_para, Modifier::BOLD));
+        assert_eq!(
+            span_with(cross_para, "<b>").map(|s| s.style),
+            Some(theme::muted())
+        );
+        assert_eq!(
+            span_with(cross_para, "</b>").map(|s| s.style),
+            Some(theme::muted())
+        );
+
+        for raw in [
+            "<b class=\"x\">y</b>",
+            "<b onclick=alert(1)>y</b>",
+            "<mark style=\"color:red\">y</mark>",
+            "<b >y</b>",
+            "<script>x</script><span>y</span><a>z</a><div>w</div><img src=x>",
+            "<constructor>x</constructor>",
+        ] {
+            assert_eq!(plain(raw, 120), vec![raw], "{raw}");
+            assert!(no_mod(raw, Modifier::BOLD), "{raw}");
+            assert!(
+                all_spans(raw, 120)
+                    .iter()
+                    .all(|s| s.style.bg != Some(theme::MD_MARK)),
+                "{raw}"
+            );
+        }
+
+        let comment = "a <!-- <b>x</b> <br> --> b";
+        assert_eq!(plain(comment, 120), vec![comment]);
+        assert!(no_mod(comment, Modifier::BOLD));
+        assert_eq!(
+            span_with(comment, "<!-- <b>x</b> <br> -->").map(|s| s.style),
+            Some(theme::muted())
+        );
+
+        assert_eq!(plain("`<b>x</b>`", 120), vec!["<b>x</b>"]);
+        assert!(no_mod("`<b>x</b>`", Modifier::BOLD));
+        assert_eq!(plain("```\n<b>x</b>\n```", 120), vec!["  <b>x</b>"]);
+        assert!(no_mod("```\n<b>x</b>\n```", Modifier::BOLD));
+        assert_eq!(plain(r"\<b>x\</b>", 120), vec!["<b>x</b>"]);
+        assert!(no_mod(r"\<b>x\</b>", Modifier::BOLD));
+        assert_eq!(plain("&lt;b&gt;x&lt;/b&gt;", 120), vec!["<b>x</b>"]);
+        assert!(no_mod("&lt;b&gt;x&lt;/b&gt;", Modifier::BOLD));
+        assert!(no_mod("$<b>x</b>$", Modifier::BOLD));
+    }
+
+    #[test]
+    fn inline_tags_in_table_cells() {
+        let tbl = "| a | b | c |\n|---|---|---|\n| <b>x</b> | <u>y | 快速<br>flash |";
+        let out = plain(tbl, 60);
+        assert!(
+            out.windows(2).any(|w| {
+                w[0].contains("x")
+                    && w[0].contains("<u>y")
+                    && w[0].contains("快速")
+                    && w[1].contains("flash")
+            }),
+            "{out:?}"
+        );
+        let spans = all_spans(tbl, 60);
+        assert!(has_mod(&spans, "x", Modifier::BOLD));
+        assert_eq!(span_with(tbl, "<u>").map(|s| s.style), Some(theme::muted()));
+        assert!(has_no_mod(&spans, "y", Modifier::UNDERLINED));
     }
 
     #[test]

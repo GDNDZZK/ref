@@ -40,6 +40,7 @@ pub const MD_CODE: Color = SUCCESS;
 pub const MD_QUOTE: Color = rgb(0xe5c07b);
 pub const MD_EMPH: Color = rgb(0xe5c07b);
 pub const MD_STRONG: Color = WARNING;
+pub const MD_MARK: Color = MD_EMPH;
 pub const MD_LIST: Color = PRIMARY;
 pub const MD_ENUM: Color = INFO;
 
