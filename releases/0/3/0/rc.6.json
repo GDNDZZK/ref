@@ -1,0 +1,154 @@
+{
+  "tag": "v0.3.0-rc.6",
+  "name": "v0.3.0-rc.6",
+  "published_at": "2026-12-23T14:05:10Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.3.0-rc.6",
+  "body": "# ref 0.3.0-rc.6\n\nChanges since `v0.3.0-rc.5`:\n\n- **Keep single `~` literal across all three clients (`ref-gui`, `ref`, `ref-web`).**\n  - Only double-tilde `~~text~~` renders as strikethrough across GUI, TUI, and WebUI; ranges such as `R1~R14` and `SQL-1~5` appearing in the same paragraph or list item are no longer misparsed as strikethrough.\n- **Safe attribute-free inline HTML formatting and `<br>` line breaks (`ref-gui`, `ref`, `ref-web`).**\n  - Bare `<br>`, `<br/>`, and `<br />` (case-insensitive, no attributes) now break lines in paragraphs, lists, headings, and table cells across all three clients; TUI tables now render multi-line cells natively.\n  - Attribute-free paired inline tags (`<b>`, `<strong>`, `<i>`, `<em>`, `<u>`, `<ins>`, `<s>`, `<del>`, `<sup>`, `<sub>`, `<code>`, `<kbd>`, `<mark>`) format their content when opened and closed within the same block and Markdown span. Unclosed, mismatched, attributed, or non-whitelisted HTML tags stay literal text, and tags inside code blocks, inline code, math, or escapes remain untouched (keeping strict CSP and zero raw HTML passthrough in WebUI).\n- **Unified `RichContent` rendering for goals, instructions, and release notes (`ref-gui`, `ref-web`).**\n  - GUI goal cards (including embedded peer/spawn/compaction goal files) and directory instruction (`AGENTS.md` / `CLAUDE.md`) cards now reuse `RichContent` so Markdown tables, code blocks, Mermaid diagrams, and math render with full card styling and lightbox zoom.\n  - Both GUI and WebUI now render `goal_text` inside `create_session` / `resume_session` tool cards with `RichContent` instead of plain text.\n  - GUI `UpdateDialog` release notes now open clicked Mermaid diagrams in a dialog-layered lightbox.\n- **Clickable `goal_files` preview in session tool cards (`ref-proto`, `ref-server`, `ref-gui`, `ref-web`).**\n  - `create_session` and `resume_session` now record resolved canonical `goal_files` paths in tool result `meta.goal_files`, and a new read-only `GetGoalFile` RPC reads a bound file fresh from disk (re-checking live session, exact `meta.goal_files` membership, `read == Allow` permission, canonical path stability, and 64 KiB text / 10 MiB image limits; also available in read-only Observer mode).\n  - Clicking a bound goal file chip in GUI or WebUI opens a wide preview dialog rendering Markdown with `RichContent`, other UTF-8 text as a highlighted code block, and images with click-to-zoom lightbox support, explicit error reporting, and retry.\n\n---\n\n# ref 0.3.0-rc.6（简体中文）\n\n相比 `v0.3.0-rc.5` 的本次改动：\n\n- **全三端禁用单波浪线 `~` 删除线（`ref-gui`、`ref`、`ref-web`）。**\n  - GUI、TUI 与 WebUI 统一仅将双波浪线 `~~文字~~` 渲染为删除线；同一段落或列表项中出现多处 `R1~R14`、`SQL-1~5` 等范围写法时不再被误配成删除线。\n- **安全支持无属性行内 HTML 格式标签与 `<br>` 换行（`ref-gui`、`ref`、`ref-web`）。**\n  - 无属性裸 `<br>`、`<br/>`、`<br />`（不区分大小写）在三端的段落、列表、标题与表格单元格中均正常换行；TUI 表格同步支持单元格多行排版。\n  - 支持无属性成对行内标签（`<b>`、`<strong>`、`<i>`、`<em>`、`<u>`、`<ins>`、`<s>`、`<del>`、`<sup>`、`<sub>`、`<code>`、`<kbd>`、`<mark>`），仅在同一块与同一 Markdown 行内结构内成对闭合时生效；未闭合（含流式输出中）、交叉错配、带属性及名单外的 HTML 标签一律保持字面文本，代码块、反引号行内代码、数学公式与转义内的标签不受影响（WebUI 保持严格 CSP 与零原始 HTML 透传）。\n- **统一 Goal、目录指令与工具卡片的 `RichContent` 渲染（`ref-gui`、`ref-web`）。**\n  - GUI 中 Goal 卡片（含 peer / spawn / 压缩块内嵌的目标 `.md` 文件）与目录 `AGENTS.md` / `CLAUDE.md` 指令折叠块统一改为复用 `RichContent`，完整支持表格卡片、代码块、Mermaid 图表与灯箱放大以及数学公式卡片。\n  - GUI 与 WebUI 的 `create_session` / `resume_session` 工具卡片中的 `goal_text` 统一改为 `RichContent` 渲染，不再显示纯文本源码。\n  - GUI 更新弹窗（`UpdateDialog`）的发布说明现支持点击 Mermaid 图表在弹窗灯箱中放大查看。\n- **会话工具卡片 `goal_files` 芯片支持点击预览（`ref-proto`、`ref-server`、`ref-gui`、`ref-web`）。**\n  - 成功的 `create_session` / `resume_session` 调用会将规范化后的绝对路径写入工具结果 `meta.goal_files`，新增只读 RPC `GetGoalFile` 按需从磁盘读取已绑定文件（严格校验会话在线、路径精确匹配 `meta.goal_files`、`read == Allow` 权限复检、规范路径未被符号链接替换以及 64 KiB 文本 / 10 MiB 图片上限；只读观察者模式同样可用）。\n  - 在 GUI 与 WebUI 中点击目标文件芯片可弹出宽模态预览窗：`.md` 复用 `RichContent` 渲染、其他 UTF-8 文本走高亮代码块、图片支持点击进灯箱放大，并提供明确的错误展示与重试。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.3.0-rc.6-aarch64-apple-darwin.tar.gz",
+      "size": 73992349,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.6/ref-all-v0.3.0-rc.6-aarch64-apple-darwin.tar.gz",
+      "sha256": "65eeead4b94a00d4145186ddc3baf95403b3f98372dc2d9caa974beceadf990b"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.6-aarch64-pc-windows-msvc.zip",
+      "size": 65308667,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.6/ref-all-v0.3.0-rc.6-aarch64-pc-windows-msvc.zip",
+      "sha256": "173ca04b7d34a424e25ae46819bf044184da540ed328401d33178a98d93e3d3e"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.6-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 80006163,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.6/ref-all-v0.3.0-rc.6-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "554702bca9ce61e1e5a43b167a5c6b53b9518f79e69c631fde2788f594214503"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.6-x86_64-apple-darwin.tar.gz",
+      "size": 76307034,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.6/ref-all-v0.3.0-rc.6-x86_64-apple-darwin.tar.gz",
+      "sha256": "df989d1bd82111ebe62970c296c25bb8873cbdbc315788805dd46526bc55fb33"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.6-x86_64-pc-windows-msvc.zip",
+      "size": 63442094,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.6/ref-all-v0.3.0-rc.6-x86_64-pc-windows-msvc.zip",
+      "sha256": "85d7597f5d785215651c53f253d308a4742641edb7706f63559064465bd393d1"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.6-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 81231602,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.6/ref-all-v0.3.0-rc.6-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "fbb318830e96a5b84f3edaab7bb74271e66a07c420f995f565b8be1d9dbea457"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.6-aarch64-apple-darwin.tar.gz",
+      "size": 62343114,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.6/ref-gui-v0.3.0-rc.6-aarch64-apple-darwin.tar.gz",
+      "sha256": "fe5a9e9a2eb85b7e1cc2cfa651cdf89680bfdb9e89a79b1c5c4810fe041c7769"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.6-aarch64-pc-windows-msvc.zip",
+      "size": 54024409,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.6/ref-gui-v0.3.0-rc.6-aarch64-pc-windows-msvc.zip",
+      "sha256": "c7d5ea510b6bd1367675498b63b21b8b3538242fe4795c1837041c0edcb25b0c"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.6-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 67845878,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.6/ref-gui-v0.3.0-rc.6-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "5692eea3e862a5b72fe64c09541f325f7318f39b15b595c2a98e8eb252448a10"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.6-x86_64-apple-darwin.tar.gz",
+      "size": 64051065,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.6/ref-gui-v0.3.0-rc.6-x86_64-apple-darwin.tar.gz",
+      "sha256": "dc8a17652f78328e60205e28f01caed0224cdcf737dcc68c5a7a7f20a2aa1c91"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.6-x86_64-pc-windows-msvc.zip",
+      "size": 51857160,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.6/ref-gui-v0.3.0-rc.6-x86_64-pc-windows-msvc.zip",
+      "sha256": "21dc238738c7e65a10abebed1778240403c4d1fab0c541354c749f248d09ae43"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.6-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 68532734,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.6/ref-gui-v0.3.0-rc.6-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "a2be3716c017236540045614e7747214cc4b354b06c185005e486e6da6ffd7fc"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.6-aarch64-apple-darwin.tar.gz",
+      "size": 15422413,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.6/ref-tui-v0.3.0-rc.6-aarch64-apple-darwin.tar.gz",
+      "sha256": "c1cc57e79e5a8b6e818450560c4b2adb2395070120af1f4a8736a107f99916c7"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.6-aarch64-pc-windows-msvc.zip",
+      "size": 15148928,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.6/ref-tui-v0.3.0-rc.6-aarch64-pc-windows-msvc.zip",
+      "sha256": "8218af9fc4faf01137a013b9615874bff11329cb3d50744d74761dde906f0514"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.6-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 16176374,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.6/ref-tui-v0.3.0-rc.6-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "a3b375124ce7d30747e3bbfceadfeb2dd95989d5c6dfb5b6f727b190e67f08e2"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.6-x86_64-apple-darwin.tar.gz",
+      "size": 16539850,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.6/ref-tui-v0.3.0-rc.6-x86_64-apple-darwin.tar.gz",
+      "sha256": "85edbb99c9310d35db2e2cd2af48a1f5cd8db8cd2181c49e810dc5b7182c5bfb"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.6-x86_64-pc-windows-msvc.zip",
+      "size": 16082738,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.6/ref-tui-v0.3.0-rc.6-x86_64-pc-windows-msvc.zip",
+      "sha256": "a54775d3215f30e69554cf87c36a65cd882dd338339fed1926a8b46810658572"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.6-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 17191428,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.6/ref-tui-v0.3.0-rc.6-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "a1dc87abe9c1104ad01eecab3347dfd6ddb406d9f962debae92decf988feb697"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.6-aarch64-apple-darwin.tar.gz",
+      "size": 19863419,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.6/ref-web-v0.3.0-rc.6-aarch64-apple-darwin.tar.gz",
+      "sha256": "08502d9bfd9de271c9a233f2285baa7f81b2da7397f88be1479ecb10458eacfa"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.6-aarch64-pc-windows-msvc.zip",
+      "size": 19520394,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.6/ref-web-v0.3.0-rc.6-aarch64-pc-windows-msvc.zip",
+      "sha256": "9177569845b0823a323588127c6c6bff2addd1987bf9cdb48b7a301316645faf"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.6-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 20200467,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.6/ref-web-v0.3.0-rc.6-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "6ddb67e83f3b0c85a087735d714192bea8316f0ae6fbb319576aea40f443fba0"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.6-x86_64-apple-darwin.tar.gz",
+      "size": 20762589,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.6/ref-web-v0.3.0-rc.6-x86_64-apple-darwin.tar.gz",
+      "sha256": "bda6bc8b4fcc6f3f2aaca27584f448ab44d668cc9eb65cfc4d1ca2c80056c0af"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.6-x86_64-pc-windows-msvc.zip",
+      "size": 20313734,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.6/ref-web-v0.3.0-rc.6-x86_64-pc-windows-msvc.zip",
+      "sha256": "da01bcbc428b9984c81450764ec5f8929aecee9a8a07fc0a2b6121f74c9dc8fb"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.6-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 21220085,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.6/ref-web-v0.3.0-rc.6-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "00e8e03546b1b3990e1aa0eecaba1f8833c2f84bb8fd574f0434eb460cb1f3f5"
+    }
+  ]
+}
