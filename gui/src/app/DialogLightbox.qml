@@ -56,6 +56,10 @@ Item {
 			target: lightboxLoader.item
 			function onClosed() {
 				root.pendingImage = null
+				if (lightboxLoader.item)
+					(lightboxLoader.item as Lightbox).focus = false
+				lightboxLoader.focus = false
+				root.focus = false
 				if (root.hostDialog)
 					root.hostDialog.forceActiveFocus()
 				if (lightboxLoader.item && !(lightboxLoader.item as Lightbox).shown && (lightboxLoader.item as Lightbox).opacity <= 0)

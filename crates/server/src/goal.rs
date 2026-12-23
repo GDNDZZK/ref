@@ -282,9 +282,7 @@ fn read_goal_file(
             return Err(GoalReadError::ImageTooLarge { mime, len });
         }
         let extra = max_image.saturating_sub(buf.len()) as u64 + 1;
-        file.take(extra)
-            .read_to_end(&mut buf)
-            .map_err(unreadable)?;
+        file.take(extra).read_to_end(&mut buf).map_err(unreadable)?;
         if buf.len() > max_image {
             return Err(GoalReadError::ImageTooLarge {
                 mime,
@@ -300,9 +298,7 @@ fn read_goal_file(
         return Err(GoalReadError::TextTooLarge(len));
     }
     let extra = max_text.saturating_sub(buf.len()) as u64 + 1;
-    file.take(extra)
-        .read_to_end(&mut buf)
-        .map_err(unreadable)?;
+    file.take(extra).read_to_end(&mut buf).map_err(unreadable)?;
     if buf.len() > max_text {
         return Err(GoalReadError::TextTooLarge(buf.len() as u64));
     }

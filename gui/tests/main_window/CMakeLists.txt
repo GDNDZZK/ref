@@ -61,6 +61,9 @@ refgui_add_test(tst_main_window
 if(WIN32)
 	target_link_libraries(tst_main_window PRIVATE user32)
 endif()
+if(MSVC)
+	target_compile_options(tst_main_window PRIVATE /bigobj)
+endif()
 qt_add_qml_module(tst_main_window
 	URI RefGui
 	QML_FILES ${main_window_qml_files}

@@ -1342,10 +1342,10 @@ async fn get_goal_file(
                 .and_then(|m| find_tool_part(m, &call_id).cloned())
         }
     };
-    let part = part
-        .ok_or_else(|| "Tool call not found (the message may have been removed).".to_string())?;
-    let allowed = crate::peers::bound_goal_files(&part)
-        .is_some_and(|files| files.contains(&path.as_str()));
+    let part =
+        part.ok_or_else(|| "Tool call not found (the message may have been removed).".to_string())?;
+    let allowed =
+        crate::peers::bound_goal_files(&part).is_some_and(|files| files.contains(&path.as_str()));
     if !allowed {
         return Err(format!("Path is not a goal file of this tool call: {path}").into());
     }

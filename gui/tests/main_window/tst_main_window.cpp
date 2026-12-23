@@ -7709,8 +7709,11 @@ void TestMainWindow::sessionMessagesFoldRenderRichContentAndJumpToSource()
 	const auto verifyRichContentTree = [&](QQuickItem* root, bool expectMarkdownProse) {
 		QQuickItem* rich = nullptr;
 		QTRY_VERIFY([&] {
-			rich = findByTypePrefix(root, "RichContent_QMLTYPE");
-			return rich != nullptr && rich->isVisible() && rich->height() > 0.0;
+			rich = findItem(root, [](QQuickItem* item) {
+				return QByteArray(item->metaObject()->className()).startsWith("RichContent_QMLTYPE")
+				       && item->isVisible() && item->height() > 0.0;
+			});
+			return rich != nullptr;
 		}());
 		QList<QQuickItem*> proseItems;
 		findItem(rich, [&](QQuickItem* item) {
@@ -11321,6 +11324,8 @@ void TestMainWindow::sessionToolGoalFileChipOpensPreviewDialog()
 	QVERIFY(window);
 	window->resize(1000, 900);
 	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
 
 	const auto findToolByCallId = [&](const QString& callId) {
 		return findItem(window->contentItem(), [&](QQuickItem* item) {
@@ -11341,14 +11346,23 @@ void TestMainWindow::sessionToolGoalFileChipOpensPreviewDialog()
 	}());
 	QVERIFY(QMetaObject::invokeMethod(boundBlock, "toggleExpanded"));
 	QVERIFY(QMetaObject::invokeMethod(legacyBlock, "toggleExpanded"));
-	QTRY_VERIFY(boundBlock->property("open").toBool() && !boundBlock->property("folding").toBool());
-	QTRY_VERIFY(legacyBlock->property("open").toBool() && !legacyBlock->property("folding").toBool());
+	QTRY_VERIFY([&] {
+		QQuickItem* body = findByName(boundBlock, u"toolCardBody"_s);
+		return boundBlock->property("open").toBool() && !boundBlock->property("folding").toBool()
+		       && body && qFuzzyCompare(body->property("openProgress").toReal(), 1.0) && body->height() > 0.0;
+	}());
+	QTRY_VERIFY([&] {
+		QQuickItem* body = findByName(legacyBlock, u"toolCardBody"_s);
+		return legacyBlock->property("open").toBool() && !legacyBlock->property("folding").toBool()
+		       && body && qFuzzyCompare(body->property("openProgress").toReal(), 1.0) && body->height() > 0.0;
+	}());
 
 	QQuickItem* boundChip = findByName(boundBlock, u"sessionToolGoalFileChip"_s);
 	QQuickItem* legacyChip = findByName(legacyBlock, u"sessionToolGoalFileChip"_s);
 	QVERIFY(boundChip && legacyChip);
 	QVERIFY(boundChip->property("previewable").toBool());
 	QVERIFY(!legacyChip->property("previewable").toBool());
+	QTRY_VERIFY(boundChip->width() > 0.0 && boundChip->height() > 0.0);
 
 	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, boundChip->mapToScene(QPointF(boundChip->width() / 2.0, boundChip->height() / 2.0)).toPoint());
 	QTRY_COMPARE(f.workspace->dialog(), u"goal-file"_s);
@@ -11491,6 +11505,8 @@ void TestMainWindow::goalFileDialogImageZoomAndEscOrder()
 	QVERIFY(window);
 	window->resize(1000, 900);
 	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
 
 	const auto findByName = [](QQuickItem* root, const QString& name) {
 		return findItem(root, [&name](QQuickItem* item) { return item->objectName() == name; });
@@ -11507,12 +11523,12 @@ void TestMainWindow::goalFileDialogImageZoomAndEscOrder()
 		QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, previewImage->mapToScene(QPointF(previewImage->width() / 2.0, previewImage->height() / 2.0)).toPoint());
 	};
 	clickImage();
-	QQuickItem* lightbox = nullptr;
+	QPointer<QQuickItem> lightbox;
 	QTRY_VERIFY([&] {
 		lightbox = findByTypePrefix(window->contentItem(), "Lightbox");
 		return lightbox && lightbox->property("shown").toBool();
 	}());
-	QTRY_VERIFY(qFuzzyCompare(lightbox->opacity(), 1.0));
+	QTRY_VERIFY(lightbox && qFuzzyCompare(lightbox->opacity(), 1.0));
 
 	// Clicking the lightbox scrim closes only the lightbox, not GoalFileDialog.
 	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, lightbox->mapToScene(QPointF(20.0, 20.0)).toPoint());
@@ -11526,7 +11542,7 @@ void TestMainWindow::goalFileDialogImageZoomAndEscOrder()
 		return lightbox && lightbox->property("shown").toBool();
 	}());
 	QTest::keyClick(window, Qt::Key_Escape);
-	QTRY_VERIFY(!lightbox->property("shown").toBool());
+	QTRY_VERIFY(!lightbox || !lightbox->property("shown").toBool());
 	QCOMPARE(f.workspace->dialog(), u"goal-file"_s);
 
 	QTest::keyClick(window, Qt::Key_Escape);
@@ -11595,6 +11611,8 @@ void TestMainWindow::goalFileDialogWorksInReadOnlyMode()
 	QVERIFY(window);
 	window->resize(1000, 900);
 	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
 
 	const auto findByName = [](QQuickItem* root, const QString& name) {
 		return findItem(root, [&name](QQuickItem* item) { return item->objectName() == name; });
@@ -11608,11 +11626,16 @@ void TestMainWindow::goalFileDialogWorksInReadOnlyMode()
 		return toolBlock != nullptr;
 	}());
 	QVERIFY(QMetaObject::invokeMethod(toolBlock, "toggleExpanded"));
-	QTRY_VERIFY(toolBlock->property("open").toBool() && !toolBlock->property("folding").toBool());
+	QTRY_VERIFY([&] {
+		QQuickItem* body = findByName(toolBlock, u"toolCardBody"_s);
+		return toolBlock->property("open").toBool() && !toolBlock->property("folding").toBool()
+		       && body && qFuzzyCompare(body->property("openProgress").toReal(), 1.0) && body->height() > 0.0;
+	}());
 
 	QQuickItem* chip = findByName(toolBlock, u"sessionToolGoalFileChip"_s);
 	QVERIFY(chip);
 	QVERIFY(chip->property("previewable").toBool());
+	QTRY_VERIFY(chip->width() > 0.0 && chip->height() > 0.0);
 	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, chip->mapToScene(QPointF(chip->width() / 2.0, chip->height() / 2.0)).toPoint());
 	QTRY_COMPARE(workspace->dialog(), u"goal-file"_s);
 	QQuickItem* contentItem = nullptr;

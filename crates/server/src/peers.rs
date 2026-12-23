@@ -38,10 +38,7 @@ fn with_bound_goal_files(mut meta: Value, files: Option<Vec<String>>) -> Value {
 /// server; no client RPC can create or import them. Re-evaluate if session import is ever added.
 pub(crate) fn bound_goal_files(part: &Part) -> Option<Vec<&str>> {
     let Part::Tool {
-        name,
-        state,
-        meta,
-        ..
+        name, state, meta, ..
     } = part
     else {
         return None;
