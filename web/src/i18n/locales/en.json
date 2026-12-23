@@ -581,7 +581,16 @@
     "injected": "Goal injected",
     "imagesAttached": "{count} image | {count} images",
     "expand": "Expand injected goal",
-    "collapse": "Collapse injected goal"
+    "collapse": "Collapse injected goal",
+    "file": {
+      "open": "Preview {path}",
+      "loading": "Loading file…",
+      "failed": "Cannot preview this file",
+      "retry": "Retry",
+      "onDisk": "{size} · Current content on disk",
+      "imageDecodeFailed": "The image could not be decoded.",
+      "openImage": "Open {name} in the image viewer"
+    }
   },
   "instructions": {
     "loaded": "Loaded instructions",

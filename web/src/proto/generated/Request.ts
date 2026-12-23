@@ -18,7 +18,7 @@ start_seq?: number | null,
 /**
  * Optional 0-based exclusive end sequence for range/jump queries.
  */
-end_seq?: number | null, limit?: number | null, } | { "op": "get_image", session_id: string, image_id: string, } | { "op": "detach", session_id: string, } | { "op": "watch_all", enabled: boolean, } | { "op": "prompt", session_id: string, text: string, images: Array<ImageData>, } | { "op": "remove_queued", session_id: string, message_id: string, } | { "op": "shell", session_id: string, command: string, } | { "op": "abort", session_id: string, } | { "op": "permission_reply", session_id: string, call_id: string, allow: boolean, 
+end_seq?: number | null, limit?: number | null, } | { "op": "get_image", session_id: string, image_id: string, } | { "op": "get_goal_file", session_id: string, message_id: string, call_id: string, path: string, } | { "op": "detach", session_id: string, } | { "op": "watch_all", enabled: boolean, } | { "op": "prompt", session_id: string, text: string, images: Array<ImageData>, } | { "op": "remove_queued", session_id: string, message_id: string, } | { "op": "shell", session_id: string, command: string, } | { "op": "abort", session_id: string, } | { "op": "permission_reply", session_id: string, call_id: string, allow: boolean, 
 /**
  * Remember for the rest of the session for this tool.
  */

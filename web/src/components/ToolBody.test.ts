@@ -4,12 +4,15 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
+import { chatSessionKey } from '../composables/chatSessionContext.ts'
 import { createAppI18n } from '../i18n/index.ts'
 import { preloadMathEngine } from '../markdown/math.ts'
 import type { ToolBlock } from '../model/blocks.ts'
+import type { ChatSession } from '../model/chatSession.ts'
 import { info } from '../model/testMessages.ts'
 import type { RefApi } from '../net/api.ts'
 import { useConnectionStore } from '../stores/connection.ts'
+import { useDialogsStore } from '../stores/dialogs.ts'
 import { useNoticesStore } from '../stores/notices.ts'
 import { useWorkspaceStore } from '../stores/workspace.ts'
 import ToolBody from './ToolBody.vue'
@@ -43,11 +46,15 @@ function mountToolBody(block: ToolBlock, locale: 'en' | 'zh-CN' = 'en') {
   const pinia = createPinia()
   setActivePinia(pinia)
   const workspace = useWorkspaceStore(pinia)
+  const dialogs = useDialogsStore(pinia)
   const wrapper = mount(ToolBody, {
     props: { block },
-    global: { plugins: [pinia, createAppI18n([locale])] },
+    global: {
+      plugins: [pinia, createAppI18n([locale])],
+      provide: { [chatSessionKey as symbol]: { id: 'ses_1' } as ChatSession },
+    },
   })
-  return { wrapper, workspace }
+  return { wrapper, workspace, dialogs }
 }
 
 describe('ToolBody peer layout', () => {
@@ -262,7 +269,10 @@ describe('ToolBody peer layout', () => {
           meta: { session_id: 'ses_old_id', message_id: 'msg_10' },
         }),
       },
-      global: { plugins: [pinia, createAppI18n(['en'])] },
+      global: {
+        plugins: [pinia, createAppI18n(['en'])],
+        provide: { [chatSessionKey as symbol]: { id: 'ses_1' } as ChatSession },
+      },
     })
     const nameWrapper = mount(ToolBody, {
       props: {
@@ -274,7 +284,10 @@ describe('ToolBody peer layout', () => {
           meta: null,
         }),
       },
-      global: { plugins: [pinia, createAppI18n(['en'])] },
+      global: {
+        plugins: [pinia, createAppI18n(['en'])],
+        provide: { [chatSessionKey as symbol]: { id: 'ses_1' } as ChatSession },
+      },
     })
 
     await vi.waitFor(() => expect(resolveSessions).toHaveBeenCalledTimes(1))
@@ -326,7 +339,10 @@ describe('ToolBody peer layout', () => {
           meta: { session_id: 'ses_legacy' },
         }),
       },
-      global: { plugins: [pinia, createAppI18n(['en'])] },
+      global: {
+        plugins: [pinia, createAppI18n(['en'])],
+        provide: { [chatSessionKey as symbol]: { id: 'ses_1' } as ChatSession },
+      },
     })
 
     await vi.waitFor(() => expect(resolveSessions).toHaveBeenCalledTimes(1))
@@ -1019,5 +1035,57 @@ describe('ToolBody session goal section', () => {
     )
     expect(sendMsg.wrapper.find('.peer-goal').exists()).toBe(false)
     sendMsg.wrapper.unmount()
+  })
+
+  it('renders goal_text as Markdown via RichContent', () => {
+    const { wrapper } = mountToolBody(
+      makeToolBlock({
+        name: 'create_session',
+        input: { name: 'helper', goal_text: 'Keep **API** typed', prompt: 'Go' },
+        output: 'Created session "helper" (id ses_child).',
+        meta: { session_id: 'ses_child' },
+      }),
+    )
+    expect(wrapper.get('.peer-goal-text .rich-content strong').text()).toBe('API')
+    wrapper.unmount()
+  })
+
+  it('opens goalFile dialog for meta.goal_files chips and keeps unbound chips inert', async () => {
+    const bound = mountToolBody(
+      makeToolBlock({
+        name: 'create_session',
+        messageId: 'msg_parent',
+        callId: 'call_42',
+        input: { name: 'helper', goal_files: ['docs/spec.md'], prompt: 'Go' },
+        output: 'Created session "helper" (id ses_child).',
+        meta: { session_id: 'ses_child', goal_files: ['/repo/docs/spec.md'] },
+      }),
+    )
+    const button = bound.wrapper.get('button.peer-goal-file.previewable')
+    expect(button.text()).toBe('/repo/docs/spec.md')
+    expect(button.attributes('aria-label')).toBe('Preview /repo/docs/spec.md')
+    await button.trigger('click')
+    expect(bound.dialogs.current).toEqual({
+      kind: 'goalFile',
+      sessionId: 'ses_1',
+      messageId: 'msg_parent',
+      callId: 'call_42',
+      path: '/repo/docs/spec.md',
+    })
+    bound.wrapper.unmount()
+
+    const unbound = mountToolBody(
+      makeToolBlock({
+        name: 'create_session',
+        input: { name: 'helper', goal_files: ['docs/spec.md'], prompt: 'Go' },
+        output: 'Created session "helper" (id ses_child).',
+        meta: { session_id: 'ses_child' },
+      }),
+    )
+    const chip = unbound.wrapper.get('.peer-goal-file')
+    expect(chip.element.tagName).toBe('DIV')
+    expect(chip.classes('previewable')).toBe(false)
+    expect(chip.text()).toBe('docs/spec.md')
+    unbound.wrapper.unmount()
   })
 })

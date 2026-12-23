@@ -69,6 +69,7 @@ const REQUEST_OPS = [
   'attach',
   'messages',
   'get_image',
+  'get_goal_file',
   'detach',
   'watch_all',
   'prompt',

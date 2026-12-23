@@ -4,6 +4,7 @@
 // shows its input and output as they are.
 import { computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useChatSession } from '../composables/chatSessionContext.ts'
 import { isFinalToolState } from '../model/blocks.ts'
 import type { ToolBlock } from '../model/blocks.ts'
 import {
@@ -11,6 +12,7 @@ import {
   metaFlag,
   metaNumber,
   metaString,
+  metaStringList,
   metaStrings,
   parseBashOptions,
   parseFindFilters,
@@ -22,6 +24,7 @@ import {
   stringArg,
 } from '../model/toolContent.ts'
 import { useNoticesStore } from '../stores/notices.ts'
+import { useDialogsStore } from '../stores/dialogs.ts'
 import { useWorkspaceStore } from '../stores/workspace.ts'
 import CommandBox from './CommandBox.vue'
 import DiffView from './DiffView.vue'
@@ -55,6 +58,8 @@ const { t } = useI18n()
 
 const workspace = useWorkspaceStore()
 const notices = useNoticesStore()
+const dialogs = useDialogsStore()
+const session = useChatSession()
 const name = computed(() => props.block.name)
 const meta = computed(() => props.block.meta)
 const output = computed(() => props.block.output ?? '')
@@ -113,12 +118,17 @@ const goalText = computed(() => {
   if (!isGoalTool.value) return ''
   return stringArg(props.block.input, 'goal_text')?.trim() ?? ''
 })
-const goalFiles = computed(() => {
+const inputGoalFiles = computed(() => {
   if (!isGoalTool.value) return []
   return metaStrings(props.block.input, 'goal_files')
     .map((item) => item.trim())
     .filter((item) => item !== '')
 })
+const boundGoalFiles = computed(() =>
+  isGoalTool.value ? metaStringList(meta.value, 'goal_files') : undefined,
+)
+const goalFiles = computed(() => boundGoalFiles.value ?? inputGoalFiles.value)
+const goalFilesPreviewable = computed(() => boundGoalFiles.value !== undefined)
 const hasGoal = computed(() => goalText.value !== '' || goalFiles.value.length > 0)
 const url = computed(() => metaString(meta.value, 'url') ?? stringArg(props.block.input, 'url'))
 
@@ -195,6 +205,15 @@ function openPeer(): void {
     run = workspace.openSession(id)
   }
   run.catch((error) => notices.pushError(error))
+}
+function openGoalFile(path: string): void {
+  dialogs.open({
+    kind: 'goalFile',
+    sessionId: session.id,
+    messageId: props.block.messageId,
+    callId: props.block.callId,
+    path,
+  })
 }
 function open(target: string): void {
   if (!isWebUrl(target)) return
@@ -351,17 +370,32 @@ function open(target: string): void {
             <Icon icon="todo-16" class="peer-goal-icon" />
             <span>{{ t('goal.label') }}</span>
           </div>
-          <div v-if="goalText" class="peer-goal-text">{{ goalText }}</div>
+          <div v-if="goalText" class="peer-goal-text">
+            <RichContent
+              :text="goalText"
+              :key-prefix="`${block.key}:goal`"
+              :message-id="block.messageId"
+              :stale="block.stale"
+            />
+          </div>
           <div v-if="goalFiles.length > 0" class="peer-goal-files">
-            <div
-              v-for="(file, index) in goalFiles"
-              :key="`${index}:${file}`"
-              class="peer-goal-file"
-              :title="file"
-            >
-              <Icon icon="file-text-16" class="peer-goal-file-icon" />
-              <span class="peer-goal-file-path">{{ file }}</span>
-            </div>
+            <template v-for="(file, index) in goalFiles" :key="`${index}:${file}`">
+              <button
+                v-if="goalFilesPreviewable"
+                type="button"
+                class="peer-goal-file previewable"
+                :title="file"
+                :aria-label="t('goal.file.open', { path: file })"
+                @click="openGoalFile(file)"
+              >
+                <Icon icon="file-text-16" class="peer-goal-file-icon" />
+                <span class="peer-goal-file-path">{{ file }}</span>
+              </button>
+              <div v-else class="peer-goal-file" :title="file">
+                <Icon icon="file-text-16" class="peer-goal-file-icon" />
+                <span class="peer-goal-file-path">{{ file }}</span>
+              </div>
+            </template>
           </div>
         </div>
         <blockquote v-if="message" class="quote">
@@ -512,7 +546,6 @@ function open(target: string): void {
   color: var(--text);
   font-size: 13px;
   line-height: 1.45;
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
@@ -535,6 +568,21 @@ function open(target: string): void {
   background: var(--code-background);
   color: var(--text-muted);
   font: var(--small-font-size) / 1.3 var(--font-mono);
+}
+
+.peer-goal-file.previewable {
+  cursor: pointer;
+  transition: background-color var(--motion-quick) var(--motion-ease);
+}
+
+.peer-goal-file.previewable:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.peer-goal-file.previewable:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .peer-goal-file-path {

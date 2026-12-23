@@ -274,6 +274,17 @@ describe('ChatSession', () => {
     expect(getImage).toHaveBeenCalledTimes(2)
   })
 
+  it('fetches goal files fresh without caching', async () => {
+    const { api, session } = setup()
+    const file = { type: 'text' as const, path: '/repo/plan.md', bytes: 5, text: 'hello' }
+    const getGoalFile = vi.fn().mockResolvedValue(file)
+    Object.assign(api, { getGoalFile })
+    expect(await session.goalFile('msg_1', 'call_1', '/repo/plan.md')).toEqual(file)
+    await session.goalFile('msg_1', 'call_1', '/repo/plan.md')
+    expect(getGoalFile).toHaveBeenCalledTimes(2)
+    expect(getGoalFile).toHaveBeenLastCalledWith('ses_1', 'msg_1', 'call_1', '/repo/plan.md')
+  })
+
   it('toggles the default folds', () => {
     const { session } = setup()
     session.toggleReasoning()
@@ -839,6 +850,12 @@ describe('ChatSession', () => {
       runToolNow: vi.fn().mockResolvedValue(true),
       permissionReply: vi.fn().mockResolvedValue(undefined),
       questionReply: vi.fn().mockResolvedValue(undefined),
+      getGoalFile: vi.fn().mockResolvedValue({
+        type: 'text',
+        path: '/repo/plan.md',
+        bytes: 4,
+        text: 'plan',
+      }),
     }
     const session = new ChatSession(
       'ses_ro',
@@ -871,5 +888,13 @@ describe('ChatSession', () => {
     expect(api.runToolNow).not.toHaveBeenCalled()
     expect(api.permissionReply).not.toHaveBeenCalled()
     expect(api.questionReply).not.toHaveBeenCalled()
+
+    await expect(session.goalFile('msg_1', 'call_1', '/repo/plan.md')).resolves.toEqual({
+      type: 'text',
+      path: '/repo/plan.md',
+      bytes: 4,
+      text: 'plan',
+    })
+    expect(api.getGoalFile).toHaveBeenCalledWith('ses_ro', 'msg_1', 'call_1', '/repo/plan.md')
   })
 })

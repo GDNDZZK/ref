@@ -581,7 +581,16 @@
     "injected": "已注入目标",
     "imagesAttached": "{count} 张图片",
     "expand": "展开注入的目标",
-    "collapse": "折叠注入的目标"
+    "collapse": "折叠注入的目标",
+    "file": {
+      "open": "预览 {path}",
+      "loading": "正在读取文件…",
+      "failed": "无法预览此文件",
+      "retry": "重试",
+      "onDisk": "{size} · 磁盘上的当前内容",
+      "imageDecodeFailed": "图片无法解码。",
+      "openImage": "在图片查看器中打开 {name}"
+    }
   },
   "instructions": {
     "loaded": "已载入指令",

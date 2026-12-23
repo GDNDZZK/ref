@@ -367,6 +367,13 @@ export function metaStrings(meta: JsonValue | null | undefined, key: string): st
   return value.filter((item): item is string => typeof item === 'string')
 }
 
+// Non-empty strings when `meta[key]` is an array; undefined when absent or not an array.
+export function metaStringList(meta: JsonValue | null | undefined, key: string): string[] | undefined {
+  const value = asObject(meta)?.[key]
+  if (!Array.isArray(value)) return undefined
+  return value.filter((item): item is string => typeof item === 'string' && item !== '')
+}
+
 export interface AnsweredQuestion {
   header: string
   answer: string

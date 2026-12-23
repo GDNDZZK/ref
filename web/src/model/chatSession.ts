@@ -15,6 +15,7 @@ import { useFrame } from '../motion/useFrame.ts'
 import { RefError } from '../net/connection.ts'
 import type { RefApi } from '../net/api.ts'
 import type {
+  GoalFileContent,
   Message,
   MessageLayoutMeta,
   NamedImage,
@@ -642,6 +643,11 @@ export class ChatSession {
     if (text === '') return false
     await navigator.clipboard.writeText(text)
     return true
+  }
+
+  // Reads a bound goal file fresh from disk. Never cached and allowed in observer mode.
+  goalFile(messageId: string, callId: string, path: string): Promise<GoalFileContent> {
+    return this.deps.api().getGoalFile(this.id, messageId, callId, path)
   }
 
   // The picture a message carries as a stub, as a `data:` URL. Asked once per picture.

@@ -4,6 +4,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import { createAppI18n } from '../i18n/index.ts'
 import { useDialogsStore } from '../stores/dialogs.ts'
+import { useWorkspaceStore } from '../stores/workspace.ts'
+import type { ChatSession } from '../model/chatSession.ts'
 import DialogHost from './DialogHost.vue'
 
 function mountHost() {
@@ -129,5 +131,29 @@ describe('DialogHost', () => {
     expect(wrapper.find('.scrim').exists()).toBe(true)
     expect(wrapper.text()).toContain('No models configured')
     expect(wrapper.text()).toContain('Open configuration…')
+  })
+
+  it('mounts GoalFileDialog for the goalFile request', async () => {
+    const { wrapper, dialogs } = mountHost()
+    const workspace = useWorkspaceStore()
+    const goalFile = vi.fn().mockResolvedValue({
+      type: 'text',
+      path: '/repo/docs/plan.md',
+      bytes: 4,
+      text: 'plan',
+    })
+    vi.spyOn(workspace, 'chat').mockReturnValue({ goalFile } as unknown as ChatSession)
+
+    dialogs.open({
+      kind: 'goalFile',
+      sessionId: 's1',
+      messageId: 'm1',
+      callId: 'c1',
+      path: '/repo/docs/plan.md',
+    })
+    await nextTick()
+
+    expect(wrapper.find('[role="dialog"]').attributes('aria-label')).toBe('plan.md')
+    expect(goalFile).toHaveBeenCalledWith('m1', 'c1', '/repo/docs/plan.md')
   })
 })

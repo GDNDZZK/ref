@@ -4,6 +4,7 @@ import {
   MAX_BASH_TIMEOUT_SECS,
   isWebUrl,
   limitLines,
+  metaStringList,
   metaStrings,
   parseBashOptions,
   parseDiff,
@@ -282,6 +283,19 @@ describe('metaStrings', () => {
     ])
     expect(metaStrings({ warnings: 'not-an-array' }, 'warnings')).toEqual([])
     expect(metaStrings(null, 'warnings')).toEqual([])
+  })
+})
+
+describe('metaStringList', () => {
+  it('distinguishes absent keys from arrays and filters to non-empty strings', () => {
+    expect(metaStringList({ goal_files: ['/a.md', '', 42, '/b.png'] }, 'goal_files')).toEqual([
+      '/a.md',
+      '/b.png',
+    ])
+    expect(metaStringList({ goal_files: [] }, 'goal_files')).toEqual([])
+    expect(metaStringList({}, 'goal_files')).toBeUndefined()
+    expect(metaStringList({ goal_files: 'not-an-array' }, 'goal_files')).toBeUndefined()
+    expect(metaStringList(null, 'goal_files')).toBeUndefined()
   })
 })
 

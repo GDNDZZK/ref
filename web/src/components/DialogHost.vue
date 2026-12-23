@@ -13,6 +13,7 @@ import BackendDialog from './dialogs/BackendDialog.vue'
 import ConfigDialog from './dialogs/ConfigDialog.vue'
 import ConfirmDialog from './dialogs/ConfirmDialog.vue'
 import ExportDialog from './dialogs/ExportDialog.vue'
+import GoalFileDialog from './dialogs/GoalFileDialog.vue'
 import HelpDialog from './dialogs/HelpDialog.vue'
 import McpDialog from './dialogs/McpDialog.vue'
 import ModelsDialog from './dialogs/ModelsDialog.vue'
@@ -97,6 +98,13 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
           <ConfigDialog v-else-if="shown.kind === 'config'" :section="shown.section" />
           <BackendDialog v-else-if="shown.kind === 'backend'" />
           <StashDialog v-else-if="shown.kind === 'stash'" />
+          <GoalFileDialog
+            v-else-if="shown.kind === 'goalFile'"
+            :session-id="shown.sessionId"
+            :message-id="shown.messageId"
+            :call-id="shown.callId"
+            :path="shown.path"
+          />
           <UpdateDialog
             v-else-if="shown.kind === 'update'"
             :highlight-current="shown.highlightCurrent"

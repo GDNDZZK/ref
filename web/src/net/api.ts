@@ -4,6 +4,7 @@
 import type {
   ConfigFilesInfo,
   ConfigSubscriptionInput,
+  GoalFileContent,
   GoalUpdate,
   ImageData,
   McpServerStatus,
@@ -360,6 +361,19 @@ export class RefApi {
   // The bytes of an image the messages only carry as a stub.
   async getImage(sessionId: string, imageId: string): Promise<{ mime: string; data: string }> {
     return this.call({ op: 'get_image', session_id: sessionId, image_id: imageId }, 'image')
+  }
+
+  // A goal file recorded in a create_session / resume_session call's meta, read fresh from disk.
+  async getGoalFile(
+    sessionId: string,
+    messageId: string,
+    callId: string,
+    path: string,
+  ): Promise<GoalFileContent> {
+    return this.call(
+      { op: 'get_goal_file', session_id: sessionId, message_id: messageId, call_id: callId, path },
+      'file',
+    )
   }
 
   // Removes the message and all after it (the last human prompt without `messageId`).

@@ -9,6 +9,7 @@ export type { ConfigSubscriptionInput } from "./ConfigSubscriptionInput";
 export type { ContextUsage } from "./ContextUsage";
 export type { Delta } from "./Delta";
 export type { EditPreview } from "./EditPreview";
+export type { GoalFileContent } from "./GoalFileContent";
 export type { GoalInjection } from "./GoalInjection";
 export type { GoalUpdate } from "./GoalUpdate";
 export type { HistoryChange } from "./HistoryChange";
