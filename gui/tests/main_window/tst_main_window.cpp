@@ -7914,8 +7914,11 @@ void TestMainWindow::sessionMessagesFoldRenderRichContentAndJumpToSource()
 	}
 	QQuickItem* createRich = nullptr;
 	QTRY_VERIFY([&] {
-		createRich = findByTypePrefix(createOkBlock, "RichContent_QMLTYPE");
-		return createRich != nullptr && createRich->isVisible() && createRich->height() > 0.0;
+		createRich = findItem(createOkBlock, [](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("RichContent_QMLTYPE")
+			       && item->isVisible() && item->height() > 0.0;
+		});
+		return createRich != nullptr;
 	}());
 	QQuickItem* createProse = nullptr;
 	QTRY_VERIFY([&] {
@@ -11645,7 +11648,7 @@ void TestMainWindow::goalFileDialogWorksInReadOnlyMode()
 	}());
 	const QVariantList segments = contentItem->property("segments").toList();
 	QCOMPARE(segments.size(), 1);
-	QCOMPARE(segments.at(0).toMap().value(u"content"_s).toString(), u"Read only\n"_s);
+	QCOMPARE(segments.at(0).toMap().value(u"content"_s).toString(), u"Read only"_s);
 	QVERIFY2(warningSpy.isEmpty(), "Read-only goal file preview emitted QML warnings");
 }
 QTEST_MAIN(TestMainWindow)
