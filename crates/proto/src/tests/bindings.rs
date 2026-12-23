@@ -27,6 +27,7 @@ fn export(cfg: &Config) {
     InstanceInfo::export_all(cfg).expect("InstanceInfo");
     UpdateStatusInfo::export_all(cfg).expect("UpdateStatusInfo");
     ReleaseListPage::export_all(cfg).expect("ReleaseListPage");
+    GoalFileContent::export_all(cfg).expect("GoalFileContent");
 }
 
 /// `index.ts`: one re-export per generated type, plus the protocol version.

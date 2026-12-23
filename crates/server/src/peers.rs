@@ -7,7 +7,7 @@ use crate::util::lock;
 use ref_llm::ToolDef;
 use ref_proto::{
     Message, MessageSource, PEER_COMMAND_INBOX, PEER_COMMAND_NAME, PEER_COMMAND_OUTBOX,
-    PEER_COMMAND_PEERS, Part, Role, SessionStatus,
+    PEER_COMMAND_PEERS, Part, Role, SessionStatus, ToolState,
 };
 use ref_tools::ToolOutput;
 use serde_json::{Value, json};
@@ -21,6 +21,38 @@ pub(crate) const READ_SESSION: &str = "read_session";
 pub(crate) const CREATE_SESSION: &str = "create_session";
 pub(crate) const RESUME_SESSION: &str = "resume_session";
 pub(crate) const CLOSE_SESSION: &str = "close_session";
+/// `Part::Tool.meta` key storing canonical goal file paths bound by a successful spawn/resume call.
+const GOAL_FILES_META_KEY: &str = "goal_files";
+
+fn with_bound_goal_files(mut meta: Value, files: Option<Vec<String>>) -> Value {
+    if let (Some(obj), Some(files)) = (meta.as_object_mut(), files) {
+        obj.insert(GOAL_FILES_META_KEY.into(), json!(files));
+    }
+    meta
+}
+
+/// Returns canonical goal file paths recorded by the server on a completed
+/// `create_session` or `resume_session` call.
+///
+/// Authorization premise: assistant tool parts and their `meta` are written only by the
+/// server; no client RPC can create or import them. Re-evaluate if session import is ever added.
+pub(crate) fn bound_goal_files(part: &Part) -> Option<Vec<&str>> {
+    let Part::Tool {
+        name,
+        state,
+        meta,
+        ..
+    } = part
+    else {
+        return None;
+    };
+    let is_goal_tool = name == CREATE_SESSION || name == RESUME_SESSION;
+    if !is_goal_tool || *state != ToolState::Done {
+        return None;
+    }
+    let arr = meta.as_ref()?.get(GOAL_FILES_META_KEY)?.as_array()?;
+    Some(arr.iter().filter_map(Value::as_str).collect())
+}
 
 /// `list_sessions` paging: default and largest page size.
 const LIST_PAGE_SIZE_DEFAULT: u64 = 50;
@@ -786,6 +818,7 @@ async fn create_session(
     }
     let goal_text = crate::goal::parse_opt_text(input, "goal_text")?;
     let goal_files = crate::goal::parse_opt_files(input, "goal_files")?;
+    let files_requested = goal_files.is_some();
     let goal = if goal_text.is_some() || goal_files.is_some() {
         if let Some(ref f) = goal_files {
             crate::goal::check_read_permissions(&cfg, &my_agent, f)?;
@@ -835,6 +868,8 @@ async fn create_session(
     // Agent's own model wins; otherwise inherit the creator's model (never a random fallback).
     let has_own_model =
         cfg.agents.get(&agent).is_some_and(|a| a.model.is_some()) || cfg.model.is_some();
+    let bound_files =
+        files_requested.then(|| goal.as_ref().map_or_else(Vec::new, |g| g.files.clone()));
     let opts = crate::ops::CreateOpts {
         cwd: cwd.clone(),
         agent: Some(agent.clone()),
@@ -877,7 +912,10 @@ async fn create_session(
     }
     Ok(ok_with_meta(
         out,
-        json!({ "session_id": child.id, "message_id": msg_id }),
+        with_bound_goal_files(
+            json!({ "session_id": child.id, "message_id": msg_id }),
+            bound_files,
+        ),
     ))
 }
 
@@ -978,6 +1016,7 @@ async fn resume_session(
         text: crate::goal::parse_opt_text(input, "goal_text")?,
         files: crate::goal::parse_opt_files(input, "goal_files")?,
     };
+    let files_requested = goal_update.files.is_some();
     if let Some(target) = resolve_live(hub, q, None)? {
         if prompt.is_some() && target.id == s.id {
             return Err("Error: that is your own session; choose another session.".into());
@@ -994,6 +1033,14 @@ async fn resume_session(
         if apply_resume_goal(hub, &target, &caller_cfg, &agent, &caller_cwd, goal_update)? {
             out.push_str(" Updated goal.");
         }
+        let bound_files = files_requested.then(|| {
+            target
+                .lock()
+                .info
+                .goal
+                .as_ref()
+                .map_or_else(Vec::new, |g| g.files.clone())
+        });
         let meta = if let Some(text) = prompt {
             let (msg_id, queued) = deliver(hub, s, &target, text);
             out.push_str(&format!(" Delivered prompt (message id {msg_id})."));
@@ -1004,7 +1051,7 @@ async fn resume_session(
         } else {
             json!({ "session_id": target.id })
         };
-        return Ok(ok_with_meta(out, meta));
+        return Ok(ok_with_meta(out, with_bound_goal_files(meta, bound_files)));
     }
     let store = hub.store.clone();
     let q_owned = q.to_string();
@@ -1027,6 +1074,14 @@ async fn resume_session(
     if apply_resume_goal(hub, &resumed, &caller_cfg, &agent, &caller_cwd, goal_update)? {
         out.push_str(" Updated goal.");
     }
+    let bound_files = files_requested.then(|| {
+        resumed
+            .lock()
+            .info
+            .goal
+            .as_ref()
+            .map_or_else(Vec::new, |g| g.files.clone())
+    });
     let meta = if let Some(text) = prompt {
         let (msg_id, queued) = deliver(hub, s, &resumed, text);
         out.push_str(&format!(" Delivered prompt (message id {msg_id})."));
@@ -1037,7 +1092,7 @@ async fn resume_session(
     } else {
         json!({ "session_id": resumed.id })
     };
-    Ok(ok_with_meta(out, meta))
+    Ok(ok_with_meta(out, with_bound_goal_files(meta, bound_files)))
 }
 
 async fn close_session(

@@ -249,6 +249,22 @@ pub struct GoalInjection {
     pub images: Vec<ImageData>,
 }
 
+/// A goal file read fresh from disk for preview (`GetGoalFile`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum GoalFileContent {
+    Text {
+        path: String,
+        bytes: u64,
+        text: String,
+    },
+    Image {
+        path: String,
+        bytes: u64,
+        image: ImageData,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct SessionInfo {
     pub id: String,
@@ -1365,6 +1381,14 @@ pub enum Request {
     GetImage {
         session_id: String,
         image_id: String,
+    },
+    /// A goal file bound by a successful `create_session` / `resume_session` call, read fresh
+    /// from disk. `path` must be one of the call's `meta.goal_files`. -> `{file: GoalFileContent}`
+    GetGoalFile {
+        session_id: String,
+        message_id: String,
+        call_id: String,
+        path: String,
     },
     Detach {
         session_id: String,

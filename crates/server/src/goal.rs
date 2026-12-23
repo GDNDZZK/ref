@@ -5,7 +5,10 @@ use crate::prompt::xml_escape;
 use crate::session::{Session, SessionState};
 use base64::Engine as _;
 use ref_config::{Action, Config};
-use ref_proto::{GoalInjection, GoalUpdate, ImageData, Message, MessageSource, Role, SessionGoal};
+use ref_proto::{
+    GoalFileContent, GoalInjection, GoalUpdate, ImageData, Message, MessageSource, Role,
+    SessionGoal,
+};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::io::Read;
@@ -236,6 +239,131 @@ fn append_image_too_large(out: &mut String, escaped_path: &str, mime: &str, len:
     ));
 }
 
+enum GoalFileBody {
+    Text(String),
+    Image { mime: &'static str, bytes: Vec<u8> },
+}
+
+struct GoalFileRead {
+    len: u64,
+    body: GoalFileBody,
+}
+
+enum GoalReadError {
+    Unreadable(String),
+    NotRegularFile,
+    NotText,
+    TextTooLarge(u64),
+    ImageTooLarge { mime: &'static str, len: u64 },
+}
+
+fn unreadable(err: std::io::Error) -> GoalReadError {
+    GoalReadError::Unreadable(err.to_string())
+}
+
+fn read_goal_file(
+    path: &Path,
+    max_text: usize,
+    max_image: usize,
+) -> Result<GoalFileRead, GoalReadError> {
+    let mut file = std::fs::File::open(path).map_err(unreadable)?;
+    let meta = file.metadata().map_err(unreadable)?;
+    if !meta.is_file() {
+        return Err(GoalReadError::NotRegularFile);
+    }
+    let len = meta.len();
+    let mut buf = Vec::new();
+    file.by_ref()
+        .take(IMAGE_PROBE_BYTES as u64)
+        .read_to_end(&mut buf)
+        .map_err(unreadable)?;
+    if let Some(mime) = ref_tools::image_mime(&buf) {
+        if len > max_image as u64 {
+            return Err(GoalReadError::ImageTooLarge { mime, len });
+        }
+        let extra = max_image.saturating_sub(buf.len()) as u64 + 1;
+        file.take(extra)
+            .read_to_end(&mut buf)
+            .map_err(unreadable)?;
+        if buf.len() > max_image {
+            return Err(GoalReadError::ImageTooLarge {
+                mime,
+                len: buf.len() as u64,
+            });
+        }
+        return Ok(GoalFileRead {
+            len,
+            body: GoalFileBody::Image { mime, bytes: buf },
+        });
+    }
+    if len > max_text as u64 {
+        return Err(GoalReadError::TextTooLarge(len));
+    }
+    let extra = max_text.saturating_sub(buf.len()) as u64 + 1;
+    file.take(extra)
+        .read_to_end(&mut buf)
+        .map_err(unreadable)?;
+    if buf.len() > max_text {
+        return Err(GoalReadError::TextTooLarge(buf.len() as u64));
+    }
+    if buf.contains(&0) {
+        return Err(GoalReadError::NotText);
+    }
+    let text = String::from_utf8(buf).map_err(|_| GoalReadError::NotText)?;
+    Ok(GoalFileRead {
+        len,
+        body: GoalFileBody::Text(text),
+    })
+}
+
+/// Reads a single previously canonicalized goal file fresh from disk for UI preview.
+///
+/// Blocking: callers should run this inside `spawn_blocking`.
+pub(crate) fn read_preview(path: &str) -> Result<GoalFileContent, String> {
+    let canonical =
+        dunce::canonicalize(path).map_err(|e| format!("Cannot read goal file {path}: {e}"))?;
+    if canonical.to_string_lossy() != path {
+        return Err(format!("Goal file {path} now resolves to another path."));
+    }
+    let read = read_goal_file(
+        &canonical,
+        MAX_TEXT_FILE_BYTES as usize,
+        MAX_IMAGE_FILE_BYTES as usize,
+    )
+    .map_err(|err| match err {
+        GoalReadError::Unreadable(msg) => format!("Cannot read goal file {path}: {msg}"),
+        GoalReadError::NotRegularFile => format!("Goal file is not a regular file: {path}"),
+        GoalReadError::NotText => {
+            "Goal file is not valid UTF-8 text or a supported image (PNG/JPEG/GIF/WebP)."
+                .to_string()
+        }
+        GoalReadError::TextTooLarge(len) => format!(
+            "Goal file is too large to preview ({len} bytes; limit is {MAX_TEXT_FILE_BYTES} bytes)."
+        ),
+        GoalReadError::ImageTooLarge { len, .. } => format!(
+            "Goal image is too large to preview ({len} bytes; limit is {MAX_IMAGE_FILE_BYTES} bytes)."
+        ),
+    })?;
+    match read.body {
+        GoalFileBody::Text(text) => Ok(GoalFileContent::Text {
+            path: path.to_string(),
+            bytes: read.len,
+            text,
+        }),
+        GoalFileBody::Image { mime, bytes } => {
+            let size = bytes.len() as u64;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            let mut image = ImageData::new(mime, b64);
+            image.size = Some(size);
+            Ok(GoalFileContent::Image {
+                path: path.to_string(),
+                bytes: size,
+                image,
+            })
+        }
+    }
+}
+
 fn append_file(
     out: &mut String,
     images: &mut Vec<ImageData>,
@@ -246,101 +374,59 @@ fn append_file(
     path: &str,
 ) {
     let escaped = xml_escape(path);
-    let mut file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) => {
-            append_unreadable(out, &escaped, &format!("Could not read file: {e}"));
+    let max_text = (MAX_TEXT_FILE_BYTES as usize).min(*remaining_text_budget);
+    let max_image = (MAX_IMAGE_FILE_BYTES as usize).min(*remaining_image_budget);
+    let read = match read_goal_file(Path::new(path), max_text, max_image) {
+        Ok(r) => r,
+        Err(GoalReadError::Unreadable(msg)) => {
+            append_unreadable(out, &escaped, &format!("Could not read file: {msg}"));
             return;
         }
-    };
-    let meta = match file.metadata() {
-        Ok(m) => m,
-        Err(e) => {
-            append_unreadable(out, &escaped, &format!("Could not read file: {e}"));
+        Err(GoalReadError::NotRegularFile) => {
+            append_unreadable(out, &escaped, "Could not read file: not a regular file.");
             return;
         }
-    };
-    if !meta.is_file() {
-        append_unreadable(out, &escaped, "Could not read file: not a regular file.");
-        return;
-    }
-    let len = meta.len();
-    let mut buf = Vec::new();
-    if let Err(e) = file
-        .by_ref()
-        .take(IMAGE_PROBE_BYTES as u64)
-        .read_to_end(&mut buf)
-    {
-        append_unreadable(out, &escaped, &format!("Could not read file: {e}"));
-        return;
-    }
-    if let Some(mime) = ref_tools::image_mime(&buf) {
-        let max_img = (MAX_IMAGE_FILE_BYTES as usize).min(*remaining_image_budget);
-        if len > max_img as u64 {
-            append_image_too_large(out, &escaped, mime, len);
-            return;
-        }
-        let extra = max_img.saturating_sub(buf.len()) as u64 + 1;
-        if let Err(e) = file.take(extra).read_to_end(&mut buf) {
-            append_unreadable(out, &escaped, &format!("Could not read file: {e}"));
-            return;
-        }
-        if buf.len() > max_img {
-            append_image_too_large(out, &escaped, mime, buf.len() as u64);
-            return;
-        }
-        *remaining_image_budget = remaining_image_budget.saturating_sub(buf.len());
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&buf);
-        let raw = ImageData::new(mime, b64);
-        let fitted = if auto_resize {
-            ref_tools::imgfit::fit_image_data(&raw).unwrap_or(raw)
-        } else {
-            raw
-        };
-        let final_mime = fitted.mime.clone();
-        *image_index += 1;
-        images.push(fitted);
-        out.push_str(&format!(
-            "<file path=\"{escaped}\" type=\"image\" mime=\"{final_mime}\" bytes=\"{len}\">\nAttached as image #{image_index} below.\n</file>\n"
-        ));
-        return;
-    }
-    let max_read = (MAX_TEXT_FILE_BYTES as usize).min(*remaining_text_budget);
-    if len > max_read as u64 {
-        append_text_too_large(out, &escaped, len);
-        return;
-    }
-    let extra = max_read.saturating_sub(buf.len()) as u64 + 1;
-    if let Err(e) = file.take(extra).read_to_end(&mut buf) {
-        append_unreadable(out, &escaped, &format!("Could not read file: {e}"));
-        return;
-    }
-    if buf.len() > max_read {
-        append_text_too_large(out, &escaped, buf.len() as u64);
-        return;
-    }
-    if buf.contains(&0) {
-        append_unreadable(
-            out,
-            &escaped,
-            "File is not valid UTF-8 text or supported image.",
-        );
-        return;
-    }
-    match String::from_utf8(buf) {
-        Ok(text) => {
-            *remaining_text_budget = remaining_text_budget.saturating_sub(text.len());
-            out.push_str(&format!(
-                "<file path=\"{escaped}\">\n{}\n</file>\n",
-                text.trim_end()
-            ));
-        }
-        Err(_) => {
+        Err(GoalReadError::NotText) => {
             append_unreadable(
                 out,
                 &escaped,
                 "File is not valid UTF-8 text or supported image.",
             );
+            return;
+        }
+        Err(GoalReadError::TextTooLarge(len)) => {
+            append_text_too_large(out, &escaped, len);
+            return;
+        }
+        Err(GoalReadError::ImageTooLarge { mime, len }) => {
+            append_image_too_large(out, &escaped, mime, len);
+            return;
+        }
+    };
+    let len = read.len;
+    match read.body {
+        GoalFileBody::Image { mime, bytes } => {
+            *remaining_image_budget = remaining_image_budget.saturating_sub(bytes.len());
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            let raw = ImageData::new(mime, b64);
+            let fitted = if auto_resize {
+                ref_tools::imgfit::fit_image_data(&raw).unwrap_or(raw)
+            } else {
+                raw
+            };
+            let final_mime = fitted.mime.clone();
+            *image_index += 1;
+            images.push(fitted);
+            out.push_str(&format!(
+                "<file path=\"{escaped}\" type=\"image\" mime=\"{final_mime}\" bytes=\"{len}\">\nAttached as image #{image_index} below.\n</file>\n"
+            ));
+        }
+        GoalFileBody::Text(text) => {
+            *remaining_text_budget = remaining_text_budget.saturating_sub(text.len());
+            out.push_str(&format!(
+                "<file path=\"{escaped}\">\n{}\n</file>\n",
+                text.trim_end()
+            ));
         }
     }
 }
@@ -505,5 +591,76 @@ pub(crate) fn parse_opt_files(input: &Value, key: &str) -> Result<Option<Vec<Str
         Some(_) => Err(format!(
             "Error: parameter `{key}` must be an array of strings."
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_test_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ref-goal-unit-{tag}-{}-{}",
+            std::process::id(),
+            crate::util::random_hex(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn read_goal_file_text_size_boundary() {
+        let dir = temp_test_dir("text-boundary");
+        let limit = MAX_TEXT_FILE_BYTES as usize;
+        let exact = dir.join("exact.txt");
+        let over = dir.join("over.txt");
+        std::fs::write(&exact, vec![b'a'; limit]).unwrap();
+        std::fs::write(&over, vec![b'a'; limit + 1]).unwrap();
+
+        match read_goal_file(&exact, limit, MAX_IMAGE_FILE_BYTES as usize) {
+            Ok(read) => {
+                assert_eq!(read.len, MAX_TEXT_FILE_BYTES);
+                match read.body {
+                    GoalFileBody::Text(text) => assert_eq!(text.len(), limit),
+                    GoalFileBody::Image { .. } => panic!("expected text"),
+                }
+            }
+            Err(_) => panic!("expected exact limit file to succeed"),
+        }
+
+        match read_goal_file(&over, limit, MAX_IMAGE_FILE_BYTES as usize) {
+            Err(GoalReadError::TextTooLarge(n)) => assert_eq!(n, MAX_TEXT_FILE_BYTES + 1),
+            _ => panic!("expected TextTooLarge for limit + 1"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_goal_file_returns_truncated_png_header_as_image() {
+        let dir = temp_test_dir("truncated-png");
+        let path = dir.join("broken.png");
+        let header = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        std::fs::write(&path, header).unwrap();
+
+        match read_goal_file(
+            &path,
+            MAX_TEXT_FILE_BYTES as usize,
+            MAX_IMAGE_FILE_BYTES as usize,
+        ) {
+            Ok(read) => {
+                assert_eq!(read.len, header.len() as u64);
+                match read.body {
+                    GoalFileBody::Image { mime, bytes } => {
+                        assert_eq!(mime, "image/png");
+                        assert_eq!(bytes, header);
+                    }
+                    GoalFileBody::Text(_) => panic!("expected image"),
+                }
+            }
+            Err(_) => panic!("expected PNG header to be returned as image"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

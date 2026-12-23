@@ -1460,6 +1460,10 @@ impl Mock {
                 limit,
             ),
             Request::GetImage { .. } => self.err(request_id, "Image not found"),
+            Request::GetGoalFile { .. } => self.err(
+                request_id,
+                "Goal file preview is not available in mock mode",
+            ),
             Request::McpStatus { .. } => self.on_mcp_status(request_id),
             Request::RetryNow { session_id } => self.on_retry_now(request_id, &session_id),
             Request::RunToolNow {

@@ -154,6 +154,18 @@ fn requests() -> Samples<ClientFrame> {
                 },
             ),
         ),
+        (
+            "get_goal_file",
+            frame(
+                72,
+                Request::GetGoalFile {
+                    session_id: sid(),
+                    message_id: MESSAGE_ID.into(),
+                    call_id: "call_goal".into(),
+                    path: "/home/user/project/docs/plan.md".into(),
+                },
+            ),
+        ),
         ("detach", frame(9, Request::Detach { session_id: sid() })),
         ("watch_all", frame(10, Request::WatchAll { enabled: true })),
         (
@@ -800,6 +812,37 @@ fn server_frames() -> Samples<ServerFrame> {
             ),
         ),
         ("response_get_image", response(8, json!({"image": image}))),
+        (
+            "response_get_goal_file",
+            response(
+                72,
+                json!({
+                    "file": GoalFileContent::Text {
+                        path: "/home/user/project/docs/plan.md".into(),
+                        bytes: 30,
+                        text: "# Plan\n\nDetails for the goal.\n".into(),
+                    }
+                }),
+            ),
+        ),
+        (
+            "response_get_goal_file_image",
+            response(
+                72,
+                json!({
+                    "file": GoalFileContent::Image {
+                        path: "/home/user/project/docs/diagram.png".into(),
+                        bytes: 70,
+                        image: ImageData {
+                            mime: "image/png".into(),
+                            data: PNG_BASE64.into(),
+                            id: None,
+                            size: Some(70),
+                        },
+                    }
+                }),
+            ),
+        ),
         (
             "response_watch_all",
             response(10, json!({"sessions": [info(), retrying_info()]})),

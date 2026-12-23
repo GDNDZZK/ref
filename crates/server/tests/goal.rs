@@ -2,7 +2,9 @@ mod common;
 
 use base64::Engine as _;
 use common::*;
-use ref_proto::{GoalUpdate, MessageSource, Request, Role, SessionGoal, ToolState};
+use ref_proto::{
+    GoalFileContent, GoalUpdate, MessageSource, Part, Request, Role, SessionGoal, ToolState,
+};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
@@ -742,4 +744,685 @@ async fn goal_tool_respects_read_permissions_and_allows_user_set_and_deleted_kee
     .await;
     let info: ref_proto::SessionInfo = serde_json::from_value(updated["session"].clone()).unwrap();
     assert_eq!(info.goal.as_ref().unwrap().text, "v2");
+}
+
+struct SpawnFixture {
+    _mock: Mock,
+    hub: Arc<ref_server::Hub>,
+    work: std::path::PathBuf,
+    parent: Arc<ref_server::session::Session>,
+    msg_id: String,
+    call_id: String,
+}
+
+fn find_tool_call(
+    s: &Arc<ref_server::session::Session>,
+    target_call_id: &str,
+) -> (String, String, ToolState, Option<Value>) {
+    for msg in messages(s) {
+        for part in msg.parts {
+            let Part::Tool {
+                call_id,
+                state,
+                meta,
+                ..
+            } = part
+            else {
+                continue;
+            };
+            if call_id == target_call_id {
+                return (msg.id, call_id, state, meta);
+            }
+        }
+    }
+    panic!("tool call {target_call_id} not found");
+}
+
+async fn spawn_with_goal_files(tag: &str, file_specs: Vec<(&str, Vec<u8>)>) -> SpawnFixture {
+    let spawned = Arc::new(AtomicBool::new(false));
+    let spawned_cb = spawned.clone();
+    let child_dir_holder: Arc<std::sync::Mutex<String>> = Arc::default();
+    let child_dir_cb = child_dir_holder.clone();
+    let names: Vec<String> = file_specs.iter().map(|(n, _)| (*n).to_string()).collect();
+    let names_cb = names.clone();
+
+    let m = mock(Arc::new(move |_, body| {
+        let is_child = body["messages"].as_array().is_some_and(|ms| {
+            ms.iter()
+                .any(|m| m["role"] == "user" && user_message_text(m).contains("do child task"))
+        });
+        if is_child {
+            return Reply::Text("child done".into());
+        }
+        if !spawned_cb.swap(true, Ordering::SeqCst) {
+            let child_cwd = child_dir_cb.lock().unwrap().clone();
+            return Reply::Tools(vec![tool(
+                "s1",
+                "create_session",
+                json!({
+                    "purpose": "Spawn worker with goal files",
+                    "name": "worker1",
+                    "agent": WORKER,
+                    "cwd": child_cwd,
+                    "prompt": "do child task",
+                    "must_report": false,
+                    "goal_files": names_cb
+                }),
+            )]);
+        }
+        Reply::Text("parent spawned".into())
+    }))
+    .await;
+
+    let (hub, work) = hub(config(&m.url), tag);
+    let parent_dir = work.join("parent");
+    let child_dir = work.join("child");
+    std::fs::create_dir_all(&parent_dir).unwrap();
+    std::fs::create_dir_all(&child_dir).unwrap();
+    for (name, bytes) in file_specs {
+        std::fs::write(parent_dir.join(name), bytes).unwrap();
+    }
+    *child_dir_holder.lock().unwrap() = child_dir.to_string_lossy().into_owned();
+
+    let parent = session(&hub, &parent_dir, MAIN_SESSION, BUILD).await;
+    prompt(&hub, &parent, "spawn worker");
+    wait_idle(&parent).await;
+
+    wait_until("child session created", TIMEOUT, || {
+        hub.infos().iter().any(|i| i.id != parent.id)
+    })
+    .await;
+    let child_id = hub
+        .infos()
+        .into_iter()
+        .find(|i| i.id != parent.id)
+        .unwrap()
+        .id;
+    let child = hub.session(&child_id).unwrap();
+    wait_idle(&child).await;
+
+    let (msg_id, call_id, state, _) = find_tool_call(&parent, "s1");
+    assert_eq!(state, ToolState::Done);
+    SpawnFixture {
+        _mock: m,
+        hub,
+        work,
+        parent,
+        msg_id,
+        call_id,
+    }
+}
+
+#[tokio::test]
+async fn create_and_resume_session_record_resolved_goal_files_in_meta() {
+    let step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let step_cb = step.clone();
+    let child_dir_holder: Arc<std::sync::Mutex<String>> = Arc::default();
+    let child_dir_cb = child_dir_holder.clone();
+    let child_id_holder: Arc<std::sync::Mutex<String>> = Arc::default();
+    let child_id_cb = child_id_holder.clone();
+
+    let m = mock(Arc::new(move |_, body| {
+        let has_user_text = |needle: &str| {
+            body["messages"].as_array().is_some_and(|ms| {
+                ms.iter()
+                    .any(|m| m["role"] == "user" && user_message_text(m).contains(needle))
+            })
+        };
+        if has_user_text("do child task") {
+            return Reply::Text("child done".into());
+        }
+        let target = child_id_cb.lock().unwrap().clone();
+        let cur = step_cb.load(Ordering::SeqCst);
+        if has_user_text("step spawn") && cur == 0 {
+            step_cb.store(1, Ordering::SeqCst);
+            let child_cwd = child_dir_cb.lock().unwrap().clone();
+            return Reply::Tools(vec![tool(
+                "c1",
+                "create_session",
+                json!({
+                    "purpose": "Spawn worker with goal file",
+                    "name": "worker1",
+                    "agent": WORKER,
+                    "cwd": child_cwd,
+                    "prompt": "do child task",
+                    "must_report": false,
+                    "goal_files": ["parent_spec.txt"]
+                }),
+            )]);
+        }
+        if has_user_text("step resume files") && cur == 1 {
+            step_cb.store(2, Ordering::SeqCst);
+            return Reply::Tools(vec![tool(
+                "r_files",
+                "resume_session",
+                json!({
+                    "purpose": "Resume worker with new file",
+                    "session": target,
+                    "goal_files": ["resume_spec.txt"]
+                }),
+            )]);
+        }
+        if has_user_text("step resume text") && cur == 2 {
+            step_cb.store(3, Ordering::SeqCst);
+            return Reply::Tools(vec![tool(
+                "r_text",
+                "resume_session",
+                json!({
+                    "purpose": "Resume worker with text only",
+                    "session": target,
+                    "goal_text": "Only text"
+                }),
+            )]);
+        }
+        if has_user_text("step resume empty") && cur == 3 {
+            step_cb.store(4, Ordering::SeqCst);
+            return Reply::Tools(vec![tool(
+                "r_empty",
+                "resume_session",
+                json!({
+                    "purpose": "Resume worker clearing files",
+                    "session": target,
+                    "goal_files": []
+                }),
+            )]);
+        }
+        Reply::Text("ok".into())
+    }))
+    .await;
+
+    let (hub, work) = hub(config(&m.url), "goal-meta-records");
+    let parent_dir = work.join("parent");
+    let child_dir = work.join("child");
+    std::fs::create_dir_all(&parent_dir).unwrap();
+    std::fs::create_dir_all(&child_dir).unwrap();
+    let parent_spec = parent_dir.join("parent_spec.txt");
+    let resume_spec = parent_dir.join("resume_spec.txt");
+    std::fs::write(&parent_spec, "from parent").unwrap();
+    std::fs::write(&resume_spec, "from resume").unwrap();
+    *child_dir_holder.lock().unwrap() = child_dir.to_string_lossy().into_owned();
+
+    let parent = session(&hub, &parent_dir, MAIN_SESSION, BUILD).await;
+    prompt(&hub, &parent, "step spawn");
+    wait_idle(&parent).await;
+    wait_until("child session created", TIMEOUT, || {
+        hub.infos().iter().any(|i| i.id != parent.id)
+    })
+    .await;
+    let child_id = hub
+        .infos()
+        .into_iter()
+        .find(|i| i.id != parent.id)
+        .unwrap()
+        .id;
+    *child_id_holder.lock().unwrap() = child_id;
+
+    prompt(&hub, &parent, "step resume files");
+    wait_idle(&parent).await;
+    prompt(&hub, &parent, "step resume text");
+    wait_idle(&parent).await;
+    prompt(&hub, &parent, "step resume empty");
+    wait_idle(&parent).await;
+
+    let (_, _, c_state, c_meta) = find_tool_call(&parent, "c1");
+    assert_eq!(c_state, ToolState::Done);
+    assert_eq!(
+        c_meta.unwrap()["goal_files"],
+        json!([canonical_string(&parent_spec)])
+    );
+
+    let (_, _, rf_state, rf_meta) = find_tool_call(&parent, "r_files");
+    assert_eq!(rf_state, ToolState::Done);
+    assert_eq!(
+        rf_meta.unwrap()["goal_files"],
+        json!([canonical_string(&resume_spec)])
+    );
+
+    let (_, _, rt_state, rt_meta) = find_tool_call(&parent, "r_text");
+    assert_eq!(rt_state, ToolState::Done);
+    assert!(rt_meta.unwrap().get("goal_files").is_none());
+
+    let (_, _, re_state, re_meta) = find_tool_call(&parent, "r_empty");
+    assert_eq!(re_state, ToolState::Done);
+    assert_eq!(re_meta.unwrap()["goal_files"], json!([]));
+}
+
+#[tokio::test]
+async fn get_goal_file_reads_bound_text_and_image() {
+    let md_body = "# Spec\n\nPreview body.\n";
+    let png = png_bytes();
+    let fx = spawn_with_goal_files(
+        "goal-preview-ok",
+        vec![
+            ("spec.md", md_body.as_bytes().to_vec()),
+            ("pic.png", png.clone()),
+        ],
+    )
+    .await;
+    let spec_path = canonical_string(&fx.work.join("parent").join("spec.md"));
+    let pic_path = canonical_string(&fx.work.join("parent").join("pic.png"));
+    let conn = hello_conn(&fx.hub);
+
+    let text_res = call(
+        &fx.hub,
+        &conn,
+        Request::GetGoalFile {
+            session_id: fx.parent.id.clone(),
+            message_id: fx.msg_id.clone(),
+            call_id: fx.call_id.clone(),
+            path: spec_path.clone(),
+        },
+    )
+    .await;
+    let text_file: GoalFileContent = serde_json::from_value(text_res["file"].clone()).unwrap();
+    assert_eq!(
+        text_file,
+        GoalFileContent::Text {
+            path: spec_path,
+            bytes: md_body.len() as u64,
+            text: md_body.into(),
+        }
+    );
+
+    let img_res = call(
+        &fx.hub,
+        &conn,
+        Request::GetGoalFile {
+            session_id: fx.parent.id.clone(),
+            message_id: fx.msg_id,
+            call_id: fx.call_id,
+            path: pic_path.clone(),
+        },
+    )
+    .await;
+    let img_file: GoalFileContent = serde_json::from_value(img_res["file"].clone()).unwrap();
+    match img_file {
+        GoalFileContent::Image { path, bytes, image } => {
+            assert_eq!(path, pic_path);
+            assert_eq!(bytes, png.len() as u64);
+            assert_eq!(image.mime, "image/png");
+            assert_eq!(image.data, PNG_1X1_B64);
+            assert_eq!(image.id, None);
+            assert_eq!(image.size, Some(png.len() as u64));
+        }
+        GoalFileContent::Text { .. } => panic!("expected image content"),
+    }
+}
+
+#[tokio::test]
+async fn get_goal_file_rejects_unbound_paths_and_unknown_calls() {
+    let fx = spawn_with_goal_files("goal-preview-reject", vec![("bound.md", b"ok".to_vec())]).await;
+    let sibling = fx.work.join("parent").join("other.md");
+    std::fs::write(&sibling, "not bound").unwrap();
+    let sibling_path = canonical_string(&sibling);
+    let bound_path = canonical_string(&fx.work.join("parent").join("bound.md"));
+    let conn = hello_conn(&fx.hub);
+
+    for bad_path in [sibling_path, "/etc/hosts".to_string()] {
+        let err = ref_server::api::handle(
+            &fx.hub,
+            &conn,
+            Request::GetGoalFile {
+                session_id: fx.parent.id.clone(),
+                message_id: fx.msg_id.clone(),
+                call_id: fx.call_id.clone(),
+                path: bad_path.clone(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.message.contains("not a goal file"),
+            "unexpected error for {bad_path}: {}",
+            err.message
+        );
+    }
+
+    let bad_call = ref_server::api::handle(
+        &fx.hub,
+        &conn,
+        Request::GetGoalFile {
+            session_id: fx.parent.id.clone(),
+            message_id: fx.msg_id.clone(),
+            call_id: "missing_call".into(),
+            path: bound_path.clone(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        bad_call.message.contains("Tool call not found"),
+        "{}",
+        bad_call.message
+    );
+
+    let bad_msg = ref_server::api::handle(
+        &fx.hub,
+        &conn,
+        Request::GetGoalFile {
+            session_id: fx.parent.id.clone(),
+            message_id: "msg_missing".into(),
+            call_id: fx.call_id,
+            path: bound_path,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        bad_msg.message.contains("Tool call not found"),
+        "{}",
+        bad_msg.message
+    );
+
+    // A failed create_session tool call (state == Error) must not authorize preview.
+    let err_m = mock(Arc::new(|n, _| match n {
+        0 => Reply::Tools(vec![tool(
+            "bad_spawn",
+            "create_session",
+            json!({
+                "purpose": "Attempt spawn with missing goal file",
+                "name": "badworker",
+                "agent": WORKER,
+                "prompt": "hi",
+                "goal_files": ["does_not_exist.md"]
+            }),
+        )]),
+        _ => Reply::Text("done".into()),
+    }))
+    .await;
+    let (err_hub, err_work) = hub(config(&err_m.url), "goal-preview-err-state");
+    let err_parent = session(&err_hub, &err_work, MAIN_SESSION, BUILD).await;
+    prompt(&err_hub, &err_parent, "go");
+    wait_idle(&err_parent).await;
+    let (err_msg_id, err_call_id, err_state, _) = find_tool_call(&err_parent, "bad_spawn");
+    assert_eq!(err_state, ToolState::Error);
+    let err_conn = hello_conn(&err_hub);
+    let not_done = ref_server::api::handle(
+        &err_hub,
+        &err_conn,
+        Request::GetGoalFile {
+            session_id: err_parent.id.clone(),
+            message_id: err_msg_id,
+            call_id: err_call_id,
+            path: err_work
+                .join("does_not_exist.md")
+                .to_string_lossy()
+                .into_owned(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        not_done.message.contains("not a goal file"),
+        "{}",
+        not_done.message
+    );
+}
+
+#[tokio::test]
+async fn get_goal_file_reports_disk_errors() {
+    let fx = spawn_with_goal_files(
+        "goal-preview-disk",
+        vec![
+            ("del.md", b"delete me".to_vec()),
+            ("grow.md", b"small".to_vec()),
+            ("bin.md", b"text".to_vec()),
+            ("sym.md", b"original".to_vec()),
+            ("noperm.md", b"locked".to_vec()),
+        ],
+    )
+    .await;
+    let parent_dir = fx.work.join("parent");
+    let del = parent_dir.join("del.md");
+    let grow = parent_dir.join("grow.md");
+    let bin = parent_dir.join("bin.md");
+    let sym = parent_dir.join("sym.md");
+    let noperm = parent_dir.join("noperm.md");
+    let del_path = canonical_string(&del);
+    let grow_path = canonical_string(&grow);
+    let bin_path = canonical_string(&bin);
+    let sym_path = canonical_string(&sym);
+    let noperm_path = canonical_string(&noperm);
+    let conn = hello_conn(&fx.hub);
+
+    std::fs::remove_file(&del).unwrap();
+    let err_del = ref_server::api::handle(
+        &fx.hub,
+        &conn,
+        Request::GetGoalFile {
+            session_id: fx.parent.id.clone(),
+            message_id: fx.msg_id.clone(),
+            call_id: fx.call_id.clone(),
+            path: del_path,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err_del.message.contains("Cannot read goal file"),
+        "{}",
+        err_del.message
+    );
+
+    std::fs::write(&grow, vec![b'x'; 64 * 1024 + 1]).unwrap();
+    let err_grow = ref_server::api::handle(
+        &fx.hub,
+        &conn,
+        Request::GetGoalFile {
+            session_id: fx.parent.id.clone(),
+            message_id: fx.msg_id.clone(),
+            call_id: fx.call_id.clone(),
+            path: grow_path,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err_grow.message.contains("too large"),
+        "{}",
+        err_grow.message
+    );
+
+    std::fs::write(&bin, b"abc\0def").unwrap();
+    let err_bin = ref_server::api::handle(
+        &fx.hub,
+        &conn,
+        Request::GetGoalFile {
+            session_id: fx.parent.id.clone(),
+            message_id: fx.msg_id.clone(),
+            call_id: fx.call_id.clone(),
+            path: bin_path,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err_bin.message.contains("not valid UTF-8"),
+        "{}",
+        err_bin.message
+    );
+
+    #[cfg(unix)]
+    {
+        let target = parent_dir.join("target.md");
+        std::fs::write(&target, "redirected").unwrap();
+        std::fs::remove_file(&sym).unwrap();
+        std::os::unix::fs::symlink(&target, &sym).unwrap();
+        let err_sym = ref_server::api::handle(
+            &fx.hub,
+            &conn,
+            Request::GetGoalFile {
+                session_id: fx.parent.id.clone(),
+                message_id: fx.msg_id.clone(),
+                call_id: fx.call_id.clone(),
+                path: sym_path,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_sym.message.contains("resolves to another path"),
+            "{}",
+            err_sym.message
+        );
+
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&noperm, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let err_perm = ref_server::api::handle(
+                &fx.hub,
+                &conn,
+                Request::GetGoalFile {
+                    session_id: fx.parent.id.clone(),
+                    message_id: fx.msg_id,
+                    call_id: fx.call_id,
+                    path: noperm_path,
+                },
+            )
+            .await
+            .unwrap_err();
+            let _ = std::fs::set_permissions(&noperm, std::fs::Permissions::from_mode(0o600));
+            assert!(
+                err_perm.message.contains("Cannot read goal file"),
+                "{}",
+                err_perm.message
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (sym_path, noperm_path);
+    }
+}
+
+#[tokio::test]
+async fn observer_can_preview_bound_goal_files_only() {
+    let fx = spawn_with_goal_files(
+        "goal-preview-observer",
+        vec![("spec.md", b"observer ok".to_vec())],
+    )
+    .await;
+    let spec_path = canonical_string(&fx.work.join("parent").join("spec.md"));
+    let other = fx.work.join("parent").join("other.md");
+    std::fs::write(&other, "nope").unwrap();
+    let other_path = canonical_string(&other);
+
+    let observer = hello_conn(&fx.hub);
+    observer.lock().readonly = true;
+    let res = call(
+        &fx.hub,
+        &observer,
+        Request::GetGoalFile {
+            session_id: fx.parent.id.clone(),
+            message_id: fx.msg_id.clone(),
+            call_id: fx.call_id.clone(),
+            path: spec_path.clone(),
+        },
+    )
+    .await;
+    let file: GoalFileContent = serde_json::from_value(res["file"].clone()).unwrap();
+    assert_eq!(
+        file,
+        GoalFileContent::Text {
+            path: spec_path,
+            bytes: 11,
+            text: "observer ok".into(),
+        }
+    );
+
+    let err = ref_server::api::handle(
+        &fx.hub,
+        &observer,
+        Request::GetGoalFile {
+            session_id: fx.parent.id.clone(),
+            message_id: fx.msg_id,
+            call_id: fx.call_id,
+            path: other_path,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_ne!(err.code, Some(ref_proto::ERR_READ_ONLY));
+    assert!(err.message.contains("not a goal file"), "{}", err.message);
+}
+
+#[tokio::test]
+async fn get_goal_file_requires_live_session() {
+    let fx = spawn_with_goal_files(
+        "goal-preview-not-live",
+        vec![("spec.md", b"hello".to_vec())],
+    )
+    .await;
+    let spec_path = canonical_string(&fx.work.join("parent").join("spec.md"));
+    let parent_id = fx.parent.id.clone();
+    let conn = hello_conn(&fx.hub);
+    call(
+        &fx.hub,
+        &conn,
+        Request::Close {
+            session_id: parent_id.clone(),
+        },
+    )
+    .await;
+    wait_until("parent closed", TIMEOUT, || {
+        fx.hub.session(&parent_id).is_none()
+    })
+    .await;
+
+    let err = ref_server::api::handle(
+        &fx.hub,
+        &conn,
+        Request::GetGoalFile {
+            session_id: parent_id,
+            message_id: fx.msg_id,
+            call_id: fx.call_id,
+            path: spec_path,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.message.contains("not live"), "{}", err.message);
+}
+
+#[tokio::test]
+async fn get_goal_file_rechecks_read_permission() {
+    let fx = spawn_with_goal_files(
+        "goal-preview-recheck-perm",
+        vec![("spec.md", b"hello".to_vec())],
+    )
+    .await;
+    let spec_path = canonical_string(&fx.work.join("parent").join("spec.md"));
+    let conn = hello_conn(&fx.hub);
+    call(
+        &fx.hub,
+        &conn,
+        Request::GetGoalFile {
+            session_id: fx.parent.id.clone(),
+            message_id: fx.msg_id.clone(),
+            call_id: fx.call_id.clone(),
+            path: spec_path.clone(),
+        },
+    )
+    .await;
+
+    {
+        let mut st = fx.parent.lock();
+        let mut cfg = (*st.cfg).clone();
+        cfg.permission = perms(json!({ "read": { "*": "deny" } }));
+        st.cfg = Arc::new(cfg);
+    }
+
+    let err = ref_server::api::handle(
+        &fx.hub,
+        &conn,
+        Request::GetGoalFile {
+            session_id: fx.parent.id.clone(),
+            message_id: fx.msg_id,
+            call_id: fx.call_id,
+            path: spec_path,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.message.contains("`read` permission"), "{}", err.message);
 }

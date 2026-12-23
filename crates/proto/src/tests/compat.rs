@@ -1019,3 +1019,34 @@ fn config_subscription_fields_optional_and_roundtrip() {
         })
     );
 }
+
+#[test]
+fn goal_file_content_roundtrips_with_type_tag() {
+    let text = GoalFileContent::Text {
+        path: "/home/user/project/docs/plan.md".into(),
+        bytes: 7,
+        text: "# Hello".into(),
+    };
+    let text_val = serde_json::to_value(&text).unwrap();
+    assert_eq!(text_val["type"], "text");
+    assert_eq!(text_val["bytes"], 7);
+    let text_back: GoalFileContent = serde_json::from_value(text_val).unwrap();
+    assert_eq!(text_back, text);
+
+    let image = GoalFileContent::Image {
+        path: "/home/user/project/docs/shot.png".into(),
+        bytes: 70,
+        image: ImageData {
+            mime: "image/png".into(),
+            data: "AAAA".into(),
+            id: None,
+            size: Some(70),
+        },
+    };
+    let image_val = serde_json::to_value(&image).unwrap();
+    assert_eq!(image_val["type"], "image");
+    assert!(image_val["image"].get("id").is_none());
+    assert_eq!(image_val["image"]["size"], 70);
+    let image_back: GoalFileContent = serde_json::from_value(image_val).unwrap();
+    assert_eq!(image_back, image);
+}

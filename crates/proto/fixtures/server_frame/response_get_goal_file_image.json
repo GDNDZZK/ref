@@ -1,0 +1,18 @@
+{
+  "kind": "response",
+  "id": 72,
+  "ok": true,
+  "result": {
+    "file": {
+      "type": "image",
+      "path": "/home/user/project/docs/diagram.png",
+      "bytes": 70,
+      "image": {
+        "mime": "image/png",
+        "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==",
+        "size": 70
+      }
+    }
+  },
+  "error": null
+}

@@ -112,6 +112,7 @@ fn allowed_for_observer(req: &Request) -> bool {
             | Request::Detach { .. }
             | Request::Messages { .. }
             | Request::GetImage { .. }
+            | Request::GetGoalFile { .. }
     )
 }
 
@@ -278,6 +279,12 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             session_id,
             image_id,
         } => get_image(hub, conn, session_id, image_id).await,
+        Request::GetGoalFile {
+            session_id,
+            message_id,
+            call_id,
+            path,
+        } => get_goal_file(hub, session_id, message_id, call_id, path).await,
         Request::Detach { session_id } => {
             if let Some(s) = hub.session(&session_id) {
                 let mut st = s.lock();
@@ -1295,6 +1302,60 @@ async fn get_image(hub: &Arc<Hub>, conn: &Conn, session_id: String, image_id: St
     let image =
         image.ok_or_else(|| "Image not found (the message may have been removed).".to_string())?;
     Ok(json!({ "image": image }))
+}
+
+fn find_tool_part<'a>(msg: &'a Message, call_id: &str) -> Option<&'a Part> {
+    msg.parts
+        .iter()
+        .find(|p| matches!(p, Part::Tool { call_id: id, .. } if id == call_id))
+}
+
+/// Reads a goal file recorded in a completed `create_session` / `resume_session` tool call.
+async fn get_goal_file(
+    hub: &Arc<Hub>,
+    session_id: String,
+    message_id: String,
+    call_id: String,
+    path: String,
+) -> Reply {
+    let s = live(hub, &session_id)?;
+    let (cfg, agent, mem_part) = {
+        let st = s.lock();
+        let part = st
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.id == message_id)
+            .and_then(|m| find_tool_part(m, &call_id).cloned());
+        (st.cfg.clone(), st.info.agent.clone(), part)
+    };
+    let part = match mem_part {
+        Some(p) => Some(p),
+        None => {
+            let store = hub.store.clone();
+            let sid = session_id.clone();
+            let mid = message_id.clone();
+            let msg = tokio::task::spawn_blocking(move || store.load_message(&sid, &mid))
+                .await
+                .map_err(|e| e.to_string())??;
+            msg.as_ref()
+                .and_then(|m| find_tool_part(m, &call_id).cloned())
+        }
+    };
+    let part = part
+        .ok_or_else(|| "Tool call not found (the message may have been removed).".to_string())?;
+    let allowed = crate::peers::bound_goal_files(&part)
+        .is_some_and(|files| files.contains(&path.as_str()));
+    if !allowed {
+        return Err(format!("Path is not a goal file of this tool call: {path}").into());
+    }
+    if cfg.permission_for(&agent, "read", &path) != ref_config::Action::Allow {
+        return Err(format!("Preview blocked by `read` permission: {path}").into());
+    }
+    let content = tokio::task::spawn_blocking(move || crate::goal::read_preview(&path))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(json!({ "file": content }))
 }
 
 /// Switches the agent of a live session.

@@ -1,0 +1,14 @@
+{
+  "kind": "response",
+  "id": 72,
+  "ok": true,
+  "result": {
+    "file": {
+      "type": "text",
+      "path": "/home/user/project/docs/plan.md",
+      "bytes": 30,
+      "text": "# Plan\n\nDetails for the goal.\n"
+    }
+  },
+  "error": null
+}
