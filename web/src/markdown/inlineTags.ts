@@ -90,7 +90,7 @@ function pairInlineTags(state: StateInline): boolean {
     }
     if (token.type !== PENDING_TAG) continue
 
-    const meta = token.meta as PendingTagMeta
+    const meta = token.meta as unknown as PendingTagMeta
     const frame = frames[frames.length - 1]!
 
     if (!meta.closing) {

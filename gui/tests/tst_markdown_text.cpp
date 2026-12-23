@@ -1069,9 +1069,9 @@ void TestMarkdownText::bareBreakTagBecomesLineBreak()
 		QCOMPARE(lineBreaksIn(doc), qsizetype{0});
 	}
 	{
-		renderMarkdownDocument(doc, u"a<br\n>b"_s);
+		renderMarkdownDocument(doc, u"a<br\n/>b"_s);
 		QCOMPARE(lineBreaksIn(doc), qsizetype{0});
-		QCOMPARE(doc.toPlainText(), u"a<br >b"_s);
+		QCOMPARE(doc.toPlainText(), u"a<br />b"_s);
 	}
 	{
 		renderMarkdownDocument(doc, u"<br>"_s);
@@ -1279,8 +1279,8 @@ void TestMarkdownText::unmatchedAndForeignTagsStayLiteral()
 		QCOMPARE(lineBreaksIn(doc), qsizetype{0});
 	}
 	{
-		renderMarkdownDocument(doc, u"<!--\n<b>\n<br>\n-->"_s);
-		QCOMPARE(doc.toPlainText(), u"<!-- <b> <br> -->"_s);
+		renderMarkdownDocument(doc, u"<!-- note\n<b>\n<br>\n-->"_s);
+		QCOMPARE(doc.toPlainText(), u"<!-- note <b> <br> -->"_s);
 		QVERIFY(!hasFormatAnywhere(doc, isBold));
 		QCOMPARE(lineBreaksIn(doc), qsizetype{0});
 	}
