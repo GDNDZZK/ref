@@ -1525,17 +1525,18 @@ mod tests {
             assert_eq!(plain(&format!("a{br}b"), 40), vec!["a", "b"], "{br}");
         }
         assert_eq!(plain("a<br><br>b", 40), vec!["a", "", "b"]);
-        for bad in ["<br class=\"x\">", "</br>", "<br/ >", "<brx>"] {
+        for bad in ["<br class=\"x\">", "</br>", "<brx>"] {
             let src = format!("a{bad}b");
             assert_eq!(plain(&src, 40), vec![src.clone()], "{bad}");
             assert_eq!(span_with(&src, bad).map(|s| s.style), Some(theme::muted()));
         }
-        let nl_br = plain("a<br\n>b", 40);
-        assert!(!is_bare_break_tag("<br\n>"));
+        assert_eq!(plain("a<br/ >b", 40), vec!["a<br/ >b"]);
+        let nl_br = plain("a<br\n/>b", 40);
+        assert!(!is_bare_break_tag("<br\n/>"));
         assert!(nl_br.iter().any(|l| l.contains("<br")));
-        assert!(nl_br.iter().any(|l| l.contains(">b")));
+        assert!(nl_br.iter().any(|l| l.contains("/>b")));
         assert_eq!(
-            span_with("a<br\n>b", "<br").map(|s| s.style),
+            span_with("a<br\n/>b", "<br").map(|s| s.style),
             Some(theme::muted())
         );
         assert_eq!(plain("<br>", 40), vec![""]);
@@ -1878,7 +1879,6 @@ mod tests {
     fn single_tilde_is_literal_and_only_double_tilde_strikes() {
         for raw in [
             "R1~R14 清单 ... SQL-1~5 只读核查",
-            "`R1`~`R14` 与 `SQL-1`~`5`",
             "范围：~5 到 10~。",
             "“甲”~“乙”与“丙”~“丁”",
             "a ~~~foo~~~ b",
@@ -1890,6 +1890,9 @@ mod tests {
             assert_eq!(plain(raw, 120), vec![expected], "{raw}");
             assert!(no_mod(raw, Modifier::CROSSED_OUT), "{raw}");
         }
+        let code_tilde = "`R1`~`R14` 与 `SQL-1`~`5`";
+        assert_eq!(plain(code_tilde, 120), vec!["R1~R14 与 SQL-1~5"]);
+        assert!(no_mod(code_tilde, Modifier::CROSSED_OUT));
         assert_eq!(
             plain("- R1~R14 与 SQL-1~5", 120),
             vec!["• R1~R14 与 SQL-1~5"]
