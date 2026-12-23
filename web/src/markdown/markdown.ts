@@ -1,14 +1,16 @@
 // Markdown -> HTML for assistant prose, reasoning and plain messages.
 //
 // CommonMark plus GFM tables, strikethrough, task lists and bare-URL autolinks (what Qt's
-// GitHub dialect gives the GUI). Raw HTML in the source is shown as text, never rendered. The
-// output carries no `style` attributes and no remote images, so it also passes a strict CSP:
+// GitHub dialect gives the GUI). Raw HTML in the source is shown as text, never rendered; only
+// attribute-free inline formatting tags and <br> become markup (inlineTags.ts). The output
+// carries no `style` attributes and no remote images, so it also passes a strict CSP:
 // table alignment becomes a class, Markdown images become links, and math becomes SVG data URLs.
 
 import MarkdownIt from 'markdown-it'
 import type { Token } from 'markdown-it'
 import { colors } from '../theme/generated/theme.ts'
 import { cjkFriendlyPlugin } from './cjkFriendly.ts'
+import { inlineTagsPlugin } from './inlineTags.ts'
 import { mathEngineVersion, mathPlugin } from './math.ts'
 const TASK_MARKER = /^\[([ xX])\] +/
 const ALIGN_STYLE = /^text-align:\s*(left|center|right)$/
@@ -17,6 +19,7 @@ const markdown = new MarkdownIt({ html: false, linkify: true, typographer: false
 markdown.linkify.set({ fuzzyLink: false, fuzzyEmail: false })
 markdown.use(cjkFriendlyPlugin)
 markdown.use(mathPlugin)
+markdown.use(inlineTagsPlugin)
 
 // The GUI opens the same schemes (Links.qml); anything else stays plain text.
 const LINK_SCHEMES = /^(https?|mailto):/i

@@ -200,6 +200,24 @@ textarea:focus-visible {
   padding: 0.1em 0.35em;
 }
 
+.prose kbd {
+  font: 0.9em var(--font-mono);
+  background: var(--code-background);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+  padding: 0.05em 0.35em;
+}
+
+.prose mark {
+  background: var(--match-background);
+  color: inherit;
+}
+
+.prose sub,
+.prose sup {
+  line-height: 0;
+}
+
 .prose blockquote {
   padding-left: 12px;
   border-left: 3px solid var(--border);

@@ -13,10 +13,91 @@ describe('renderMarkdown', () => {
   })
 
   it('shows raw HTML as text', () => {
-    const html = renderMarkdown('<script>alert(1)</script>\n\n<b>x</b>')
+    const html = renderMarkdown('<script>alert(1)</script>\n\n<span>x</span>')
     expect(html).not.toContain('<script>')
     expect(html).toContain('&lt;script&gt;')
-    expect(html).not.toContain('<b>')
+    expect(html).not.toContain('<span>')
+    expect(html).toContain('&lt;span&gt;')
+  })
+
+  it('renders bare <br> tags as line breaks', () => {
+    expect(renderMarkdown('快速 / 深度思考<br>deepseek-flash')).toBe(
+      '<p>快速 / 深度思考<br>\ndeepseek-flash</p>\n',
+    )
+    for (const tag of ['<br>', '<br/>', '<br />', '<BR>', '<Br >', '<br\t/>']) {
+      expect(renderMarkdown(`a${tag}b`), tag).toBe('<p>a<br>\nb</p>\n')
+    }
+    expect(renderMarkdown('a<br><br>b')).toBe('<p>a<br>\n<br>\nb</p>\n')
+    expect(renderMarkdown('a<br class="x">b')).toBe('<p>a&lt;br class=&quot;x&quot;&gt;b</p>\n')
+    expect(renderMarkdown('a</br>b')).toBe('<p>a&lt;/br&gt;b</p>\n')
+    expect(renderMarkdown('a<br/ >b')).toBe('<p>a&lt;br/ &gt;b</p>\n')
+    expect(renderMarkdown('a<brx>b')).toBe('<p>a&lt;brx&gt;b</p>\n')
+    expect(renderMarkdown('a<br\n>b')).not.toContain('<br>')
+    expect(renderMarkdown('<br>')).toBe('<p><br>\n</p>\n')
+  })
+
+  it('renders attribute-free inline tags as formatting', () => {
+    const cases: readonly (readonly [string, string])[] = [
+      ['<b>粗</b><strong>体</strong>', '<p><strong>粗</strong><strong>体</strong></p>\n'],
+      [
+        '<i>a</i><em>b</em><u>c</u><ins>d</ins><s>e</s><del>f</del>',
+        '<p><em>a</em><em>b</em><u>c</u><u>d</u><s>e</s><s>f</s></p>\n',
+      ],
+      ['x<sup>2</sup> H<sub>2</sub>O', '<p>x<sup>2</sup> H<sub>2</sub>O</p>\n'],
+      [
+        '<code>a*b*</code> <kbd>Ctrl</kbd>+<kbd>C</kbd> <mark>hi</mark>',
+        '<p><code>a<em>b</em></code> <kbd>Ctrl</kbd>+<kbd>C</kbd> <mark>hi</mark></p>\n',
+      ],
+      ['<B>x</b>', '<p><strong>x</strong></p>\n'],
+      ['<b><i>x</i></b>', '<p><strong><em>x</em></strong></p>\n'],
+      ['<b>a\nb</b>', '<p><strong>a\nb</strong></p>\n'],
+    ]
+    for (const [input, expected] of cases) {
+      const html = renderMarkdown(input)
+      expect(html, input).toBe(expected)
+      expect(html, input).not.toMatch(/<[a-z]+\s[^>]*style=/i)
+    }
+
+    const table = renderMarkdown('| a | b | c |\n|---|---|---|\n| <b>x</b> | <u>y | 快速<br>flash |')
+    expect(table).toContain('<td><strong>x</strong></td>')
+    expect(table).toContain('<td>&lt;u&gt;y</td>')
+    expect(table).toContain('<td>快速<br>\nflash</td>')
+    expect(table).not.toMatch(/<[a-z]+\s[^>]*style=/i)
+
+    const link = renderMarkdown('[<b>a</b>](https://x.example)')
+    expect(link).toContain('><strong>a</strong></a>')
+    expect(link).not.toMatch(/<[a-z]+\s[^>]*style=/i)
+
+    const list = renderMarkdown('- <b>a</b>')
+    expect(list).toContain('<li><strong>a</strong></li>')
+    expect(list).not.toMatch(/<[a-z]+\s[^>]*style=/i)
+  })
+
+  it('keeps unmatched, crossed, attributed and foreign tags literal', () => {
+    const cases: readonly (readonly [string, string])[] = [
+      ['hello <u>world', '<p>hello &lt;u&gt;world</p>\n'],
+      ['</b> 把 <b> 改成 <strong>', '<p>&lt;/b&gt; 把 &lt;b&gt; 改成 &lt;strong&gt;</p>\n'],
+      ['<b>x</strong>', '<p>&lt;b&gt;x&lt;/strong&gt;</p>\n'],
+      ['<b><i>x</b></i>', '<p><strong>&lt;i&gt;x</strong>&lt;/i&gt;</p>\n'],
+      ['**<b>x**</b>', '<p><strong>&lt;b&gt;x</strong>&lt;/b&gt;</p>\n'],
+      ['<b>a\n\nb</b>', '<p>&lt;b&gt;a</p>\n<p>b&lt;/b&gt;</p>\n'],
+      ['<b class="x">y</b>', '<p>&lt;b class=&quot;x&quot;&gt;y&lt;/b&gt;</p>\n'],
+      ['<b onclick=alert(1)>y</b>', '<p>&lt;b onclick=alert(1)&gt;y&lt;/b&gt;</p>\n'],
+      ['<mark style="color:red">y</mark>', '<p>&lt;mark style=&quot;color:red&quot;&gt;y&lt;/mark&gt;</p>\n'],
+      ['<b >y</b>', '<p>&lt;b &gt;y&lt;/b&gt;</p>\n'],
+      [
+        '<script>x</script><span>y</span><a>z</a><div>w</div>',
+        '<p>&lt;script&gt;x&lt;/script&gt;&lt;span&gt;y&lt;/span&gt;&lt;a&gt;z&lt;/a&gt;&lt;div&gt;w&lt;/div&gt;</p>\n',
+      ],
+      ['`<b>x</b>`', '<p><code>&lt;b&gt;x&lt;/b&gt;</code></p>\n'],
+      ['```\n<b>x</b>\n```', '<pre><code>&lt;b&gt;x&lt;/b&gt;\n</code></pre>\n'],
+      ['\\<b>x\\</b>', '<p>&lt;b&gt;x&lt;/b&gt;</p>\n'],
+      ['&lt;b&gt;x&lt;/b&gt;', '<p>&lt;b&gt;x&lt;/b&gt;</p>\n'],
+      ['<constructor>x</constructor>', '<p>&lt;constructor&gt;x&lt;/constructor&gt;</p>\n'],
+    ]
+    for (const [input, expected] of cases) {
+      expect(renderMarkdown(input), input).toBe(expected)
+    }
   })
 
   it('refuses javascript: links', () => {
@@ -68,6 +149,31 @@ describe('renderMarkdown', () => {
     expect(renderMarkdown('~~gone~~')).toContain('<s>gone</s>')
   })
 
+  it('keeps single tildes literal and strikes through only ~~ pairs', async () => {
+    const range = 'R1~R14 清单 ... SQL-1~5 只读核查'
+    expect(renderMarkdown(range)).toBe(`<p>${range}</p>\n`)
+    expect(renderMarkdown('- R1~R14 与 SQL-1~5\n- ~~旧~~ 新')).toBe(
+      '<ul>\n<li>R1~R14 与 SQL-1~5</li>\n<li><s>旧</s> 新</li>\n</ul>\n',
+    )
+    expect(renderMarkdown('`R1`~`R14` 与 `SQL-1`~`5`')).toBe(
+      '<p><code>R1</code>~<code>R14</code> 与 <code>SQL-1</code>~<code>5</code></p>\n',
+    )
+    expect(renderMarkdown('范围：~5 到 10~。')).toBe('<p>范围：~5 到 10~。</p>\n')
+    expect(renderMarkdown('“甲”~“乙”与“丙”~“丁”')).toBe('<p>“甲”~“乙”与“丙”~“丁”</p>\n')
+    expect(renderMarkdown('~~旧~值~~')).toBe('<p><s>旧~值</s></p>\n')
+    expect(renderMarkdown('**a ~b** c~')).toBe('<p><strong>a ~b</strong> c~</p>\n')
+    expect(renderMarkdown('~a ~~b~ c~~')).toBe('<p>~a <s>b~ c</s></p>\n')
+    expect(renderMarkdown('~~~\na~b~c\n~~~')).toBe('<pre><code>a~b~c\n</code></pre>\n')
+    expect(renderMarkdown('\\~a\\~ \\~\\~b\\~\\~')).toBe('<p>~a~ ~~b~~</p>\n')
+    const linkHtml = renderMarkdown('[a~b](https://x.example/~u/a~b)')
+    expect(linkHtml).toContain('href="https://x.example/~u/a~b"')
+    expect(linkHtml).not.toContain('<s>')
+    await preloadMathEngine()
+    const mathHtml = renderMarkdown('$a~b$ 与 $c~d$')
+    expect(mathHtml).toContain('math-inline')
+    expect(mathHtml).not.toContain('<s>')
+  })
+
   it('renders tables inside a horizontal scroll wrapper with alignment classes instead of style attributes', () => {
     const html = renderMarkdown('| a | b |\n|:-:|--:|\n| 1 | 2 |')
     expect(html).toMatch(/<div class="table-wrap">\s*<table>/)
@@ -83,6 +189,13 @@ describe('renderMarkdown', () => {
     expect(baseCss).toMatch(
       /\.prose\s+th,\s*\.prose\s+td\s*\{[^}]*min-width:\s*[^;]+;[^}]*overflow-wrap:\s*break-word;/s,
     )
+  })
+
+  it('styles kbd, mark and scripts from theme variables in base.css', () => {
+    const baseCss = readFileSync(resolve(process.cwd(), 'src/styles/base.css'), 'utf8')
+    expect(baseCss).toMatch(/\.prose\s+kbd\s*\{[^}]*var\(--code-background\)[^}]*var\(--border\)/s)
+    expect(baseCss).toMatch(/\.prose\s+mark\s*\{[^}]*var\(--match-background\)/s)
+    expect(baseCss).toMatch(/\.prose\s+sub,\s*\.prose\s+sup\s*\{[^}]*line-height:\s*0;/s)
   })
 
   it('renders task lists as disabled checkboxes', () => {
