@@ -11466,6 +11466,19 @@ void TestMainWindow::goalFileDialogShowsErrorAndRetries()
 		return errorBox && errorBox->isVisible() && errorText && retryBtn && retryBtn->isVisible() && attempt == 1;
 	}());
 	QVERIFY(errorText->property("text").toString().contains(u"No such file or directory"_s));
+	QQuickItem* goalDialog = findByName(window->contentItem(), u"goalFileDialog"_s);
+	QVERIFY(goalDialog);
+	QQuickItem* panel = findByTypePrefix(goalDialog, "QQuickRectangle");
+	QQuickItem* scroller = findByTypePrefix(goalDialog, "QQuickFlickable");
+	QVERIFY(panel && scroller);
+	QTRY_VERIFY([&] {
+		const qreal chromeHeight = panel->height() - scroller->height();
+		const qreal targetPanelHeight = std::min(goalDialog->property("maxPanelHeight").toReal(),
+		                                         chromeHeight + scroller->property("contentHeight").toReal());
+		return qFuzzyCompare(panel->scale(), 1.0)
+		       && qFuzzyCompare(panel->property("dropOffset").toReal() + 1.0, 1.0)
+		       && std::abs(panel->height() - targetPanelHeight) <= 1.0;
+	}());
 
 	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, retryBtn->mapToScene(QPointF(retryBtn->width() / 2.0, retryBtn->height() / 2.0)).toPoint());
 	QQuickItem* contentItem = nullptr;
@@ -11520,6 +11533,25 @@ void TestMainWindow::goalFileDialogImageZoomAndEscOrder()
 	QTRY_VERIFY([&] {
 		previewImage = findByName(window->contentItem(), u"goalFileImage"_s);
 		return previewImage && previewImage->isVisible() && previewImage->property("status").toInt() == ImageReady && previewImage->height() > 0.0;
+	}());
+	// Wait for the dialog's open and height transitions to finish so the image center lies inside scroller.
+	QQuickItem* goalDialog = findByName(window->contentItem(), u"goalFileDialog"_s);
+	QVERIFY(goalDialog);
+	QQuickItem* panel = findByTypePrefix(goalDialog, "QQuickRectangle");
+	QQuickItem* scroller = findByTypePrefix(goalDialog, "QQuickFlickable");
+	QVERIFY(panel && scroller);
+	QTRY_VERIFY([&] {
+		const qreal chromeHeight = panel->height() - scroller->height();
+		const qreal targetPanelHeight = std::min(goalDialog->property("maxPanelHeight").toReal(),
+		                                         chromeHeight + scroller->property("contentHeight").toReal());
+		const QPointF center = previewImage->mapToScene(QPointF(previewImage->width() / 2.0, previewImage->height() / 2.0));
+		const QPointF scrollerTopLeft = scroller->mapToScene(QPointF(0.0, 0.0));
+		const bool settled = qFuzzyCompare(panel->scale(), 1.0)
+		                     && qFuzzyCompare(panel->property("dropOffset").toReal() + 1.0, 1.0)
+		                     && std::abs(panel->height() - targetPanelHeight) <= 1.0;
+		const bool inScroller = center.y() > scrollerTopLeft.y() + 4.0
+		                        && center.y() < scrollerTopLeft.y() + scroller->height() - 4.0;
+		return settled && inScroller;
 	}());
 
 	const auto clickImage = [&] {
