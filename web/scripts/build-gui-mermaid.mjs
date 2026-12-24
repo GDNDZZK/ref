@@ -39,6 +39,16 @@ function downlevelUnicodePropertyEscapes(code) {
   return lowered
 }
 
+// QJSEngine V4 miscompiles \ud800-\udfff inside /u character classes, matching valid
+// surrogate pairs and dropping only the low surrogate to leave lone high surrogates.
+function stripUnicodeSurrogateRange(code) {
+  const stripped = code.replace(/\\u[dD]800-\\u[dD][fF][fF][fF]/g, '')
+  if (/\\u\{?[dD]800\}?-\\u\{?[dD][fF][fF][fF]\}?/.test(stripped)) {
+    throw new Error('Unhandled surrogate range (\\ud800-\\udfff) remains for QJSEngine')
+  }
+  return stripped
+}
+
 function main() {
   const { input, output } = parseArgs(process.argv.slice(2))
   const source = fs.readFileSync(input, 'utf8')
@@ -57,7 +67,7 @@ function main() {
       .join('\n')
     throw new Error(`Failed to transpile ${input} to ES2016:\n${summary}`)
   }
-  const es2016 = downlevelUnicodePropertyEscapes(result.outputText)
+  const es2016 = stripUnicodeSurrogateRange(downlevelUnicodePropertyEscapes(result.outputText))
   fs.mkdirSync(path.dirname(output), { recursive: true })
   const tmpOutput = `${output}.tmp.${process.pid}`
   fs.writeFileSync(tmpOutput, es2016, 'utf8')

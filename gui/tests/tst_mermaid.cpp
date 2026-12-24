@@ -124,6 +124,25 @@ QList<ParsedSvgText> parseSvgTexts(const QByteArray& svg)
 	return items;
 }
 
+bool hasLoneSurrogate(const QString& text)
+{
+	const qsizetype len = text.size();
+	for(qsizetype i = 0; i < len; ++i)
+	{
+		const QChar ch = text.at(i);
+		if(ch.isHighSurrogate() && i + 1 < len && text.at(i + 1).isLowSurrogate())
+		{
+			++i;
+			continue;
+		}
+		if(ch.isSurrogate())
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
 } // namespace
 
 class TstMermaid : public QObject
@@ -1078,6 +1097,116 @@ private slots:
 		QCOMPARE(trialSpy.count(), 0);
 		QCOMPARE(failedSpy.count(), 0);
 		QCOMPARE(finishedSpy.count(), 0);
+	}
+
+	void postProcessSvgSanitizesLoneSurrogatesBeforeRegexPasses()
+	{
+		const MermaidTheme theme = darkTheme();
+		const QString raw =
+			u"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 100\">"_s
+			+ u"<rect fill=\"var(--_s)\" style=\"rx:var(--_r)\" />"_s
+			+ u"<text x=\"0\" y=\"20\">"_s
+			+ u"<tspan x=\"0\" y=\"20\">"_s + QString(QChar(0xD83D)) + u"📜</tspan>"_s
+			+ u"<tspan x=\"0\" y=\"40\">"_s + QString(QChar(0xDCDC)) + u"ok</tspan>"_s
+			+ u"</text>"_s
+			+ u"</svg>"_s;
+
+		const QByteArray svgBytes = postProcessSvg(raw, theme);
+		const QString out = QString::fromUtf8(svgBytes);
+
+		QVERIFY(!hasLoneSurrogate(out));
+		QVERIFY(out.contains(u"📜"_s));
+		QCOMPARE(out.count(QChar::ReplacementCharacter), static_cast<qsizetype>(2));
+		QVERIFY(out.contains(u"fill=\"%1\""_s.arg(theme.surface)));
+		QVERIFY(!out.contains(u"var(--_"_s));
+		QVERIFY(out.contains(u"rx=\"4\" ry=\"4\""_s));
+		QVERIFY(!out.contains(u"<tspan"_s));
+		QVERIFY(out.contains(u"<rect x=\"0\" y=\"0\" width=\"200\" height=\"100\" fill=\"%1\" />"_s.arg(theme.bg)));
+
+		QXmlStreamReader xml(svgBytes);
+		while(!xml.atEnd())
+		{
+			xml.readNext();
+		}
+		QVERIFY2(!xml.hasError(), qPrintable(xml.errorString()));
+
+		QString rasterError;
+		const QImage img = rasterizeMermaidSvg(svgBytes, QSizeF(200.0, 100.0), 1.0, {}, &rasterError);
+		QVERIFY2(!img.isNull(), qPrintable(rasterError));
+	}
+
+	void rendersAstralEmojiFlowchartInDarkTheme()
+	{
+		MermaidRenderer renderer;
+		if(!renderer.isAvailable())
+		{
+			QVERIFY2(qEnvironmentVariableIntValue("REF_GUI_REQUIRE_MERMAID") == 0,
+			         "Mermaid bundle pele.global.js is required when REF_GUI_REQUIRE_MERMAID is set");
+			QSKIP("Mermaid bundle pele.global.js is not embedded");
+		}
+
+		const MermaidTheme theme = darkTheme();
+		const QString source =
+			u"flowchart LR\n"_s
+			u"  subgraph Pipeline[\"📜 渲染管线\"]\n"_s
+			u"    A[\"🧱 第一行模块<br/>🛣️ 第二行路径<br/>⚡ 第三行加速\"] --> B[\"❌ 错误分支\"]\n"_s
+			u"  end"_s;
+
+		const MermaidRenderResult res = renderer.renderSync(source, theme);
+		QVERIFY2(res.ok, qPrintable(res.error));
+
+		QXmlStreamReader xml(res.svg);
+		while(!xml.atEnd())
+		{
+			xml.readNext();
+		}
+		QVERIFY2(!xml.hasError(),
+		         qPrintable(u"XML error at line %1, column %2: %3"_s
+		                    .arg(xml.lineNumber())
+		                    .arg(xml.columnNumber())
+		                    .arg(xml.errorString())));
+
+		const QString svg = QString::fromUtf8(res.svg);
+		QVERIFY(!svg.contains(u"<tspan"_s));
+		QVERIFY(!svg.contains(u"var(--_"_s));
+		QVERIFY(!svg.contains(u"color-mix("_s));
+		QVERIFY(!hasLoneSurrogate(svg));
+		QVERIFY(svg.contains(u"📜"_s));
+		QVERIFY(svg.contains(u"🧱"_s));
+		QVERIFY(svg.contains(u"🛣"_s));
+		QVERIFY(svg.contains(u"fill=\"%1\""_s.arg(theme.surface)));
+		QVERIFY(svg.contains(u"fill=\"%1\""_s.arg(theme.bg)));
+
+		const QList<ParsedSvgText> texts = parseSvgTexts(res.svg);
+		QList<double> lineYs;
+		const QStringList expectedLines = {u"第一行模块"_s, u"第二行路径"_s, u"第三行加速"_s};
+		for(const QString& expected : expectedLines)
+		{
+			double foundY = 0.0;
+			bool found = false;
+			for(const ParsedSvgText& item : texts)
+			{
+				if(item.text.trimmed().contains(expected))
+				{
+					bool okY = false;
+					foundY = item.y.toDouble(&okY);
+					found = okY && std::isfinite(foundY);
+					break;
+				}
+			}
+			QVERIFY2(found, qPrintable(expected));
+			lineYs.push_back(foundY);
+		}
+		QCOMPARE(lineYs.size(), static_cast<qsizetype>(3));
+		QVERIFY(lineYs.at(0) < lineYs.at(1));
+		QVERIFY(lineYs.at(1) < lineYs.at(2));
+
+		QString rasterError;
+		const QImage img = rasterizeMermaidSvg(res.svg, res.logicalSize, 2.0, {}, &rasterError);
+		QVERIFY2(!img.isNull(), qPrintable(rasterError));
+		QVERIFY(img.width() > 0 && img.height() > 0);
+		QCOMPARE(img.devicePixelRatio(), 2.0);
+		QCOMPARE(img.pixelColor(0, 0), QColor(theme.bg));
 	}
 };
 
