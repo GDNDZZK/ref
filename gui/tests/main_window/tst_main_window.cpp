@@ -10663,7 +10663,7 @@ void TestMainWindow::sessionLabelsUpdateDynamicallyOnTitleChange()
 void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWarnings()
 {
 	MainFixture f;
-	const QString goalSnapshot = u"<session_goal>\n<text>\n**Important** goal\n</text>\n<file path=\"/repo/spec&amp;plan.md\">\n# Spec\nDetails\n</file>\n</session_goal>"_s;
+	const QString goalSnapshot = u"<session_goal>\n<text>\n**Important** goal\n</text>\n<file path=\"/repo/spec&amp;plan.md\">\n# Spec\nDetails\n</file>\n<file path=\"/repo/empty.md\">\n</file>\n</session_goal>"_s;
 	const QJsonObject goalCtx{
 		{u"text"_s, goalSnapshot},
 		{u"images"_s, QJsonArray{
@@ -10759,20 +10759,23 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, toggle->mapToScene(QPointF(toggle->width() / 2.0, toggle->height() / 2.0)).toPoint());
 	QList<QQuickItem*> goalProses;
 	QList<QQuickItem*> goalPaths;
+	QList<QQuickItem*> goalEntries;
 	QTRY_VERIFY([&] {
 		goalProses = findAllVisibleByName(userBlock, u"goalContextText"_s);
 		goalPaths = findAllVisibleByName(userBlock, u"goalEntryPath"_s);
-		return panel->isVisible() && goalProses.size() == 2 && goalPaths.size() == 1;
+		goalEntries = findAllVisibleByName(userBlock, u"goalEntry"_s);
+		return panel->isVisible() && goalProses.size() == 1 && goalPaths.size() == 2 && goalEntries.size() == 3;
 	}());
 	QCOMPARE(goalPaths.at(0)->property("text").toString(), u"/repo/spec&plan.md"_s);
+	QCOMPARE(goalPaths.at(1)->property("text").toString(), u"/repo/empty.md"_s);
+	QCOMPARE(goalEntries.at(0)->property("foldable").toBool(), false);
+	QCOMPARE(goalEntries.at(1)->property("foldable").toBool(), true);
+	QCOMPARE(goalEntries.at(1)->property("expanded").toBool(), false);
+	QCOMPARE(goalEntries.at(2)->property("foldable").toBool(), false);
 	const QVariantList firstGoalSegments = goalProses.at(0)->property("segments").toList();
 	QCOMPARE(firstGoalSegments.size(), 1);
 	QCOMPARE(firstGoalSegments.at(0).toMap().value(u"kind"_s).toString(), u"markdown"_s);
 	QCOMPARE(firstGoalSegments.at(0).toMap().value(u"content"_s).toString(), u"**Important** goal"_s);
-	const QVariantList secondGoalSegments = goalProses.at(1)->property("segments").toList();
-	QCOMPARE(secondGoalSegments.size(), 1);
-	QCOMPARE(secondGoalSegments.at(0).toMap().value(u"kind"_s).toString(), u"markdown"_s);
-	QCOMPARE(secondGoalSegments.at(0).toMap().value(u"content"_s).toString(), u"# Spec\nDetails"_s);
 
 	const auto hasBold = [](QTextDocument* doc, const QString& needle) {
 		for(QTextBlock tb = doc->begin(); tb.isValid(); tb = tb.next())
@@ -10788,11 +10791,9 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 		return false;
 	};
 	QQuickItem* firstGoalProse = nullptr;
-	QQuickItem* secondGoalProse = nullptr;
 	QTRY_VERIFY([&] {
 		firstGoalProse = findByTypePrefix(goalProses.at(0), "ProseText_QMLTYPE");
-		secondGoalProse = findByTypePrefix(goalProses.at(1), "ProseText_QMLTYPE");
-		return firstGoalProse && secondGoalProse;
+		return firstGoalProse != nullptr;
 	}());
 	QCOMPARE(firstGoalProse->property("textFormat").toInt(), static_cast<int>(Qt::MarkdownText));
 	QCOMPARE(firstGoalProse->property("markdownSource").toString(), u"**Important** goal"_s);
@@ -10801,11 +10802,47 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 	QTRY_VERIFY(hasBold(textDoc->textDocument(), u"Important"_s));
 	QVERIFY(!textDoc->textDocument()->toPlainText().contains(u"<session_goal>"_s));
 	QVERIFY(!textDoc->textDocument()->toPlainText().contains(u"<text>"_s));
+
+	QQuickItem* fileHeader = findByName(goalEntries.at(1), u"goalEntryHeader"_s);
+	QVERIFY(fileHeader && fileHeader->isVisible());
+	QTRY_VERIFY(fileHeader->width() > 0.0 && fileHeader->height() > 0.0 && panel->height() > 0.0);
+	const auto inWindow = [&](const QPoint& pt) {
+		return pt.x() >= 0 && pt.x() < window->width() && pt.y() >= 0 && pt.y() < window->height();
+	};
+	const qreal collapsedPanelHeight = panel->height();
+	const QPoint expandClickPt = fileHeader->mapToScene(QPointF(fileHeader->width() / 2.0, fileHeader->height() / 2.0)).toPoint();
+	QVERIFY2(inWindow(expandClickPt), "goalEntryHeader expand click point is outside window bounds");
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, expandClickPt);
+	QTRY_VERIFY([&] {
+		goalProses = findAllVisibleByName(userBlock, u"goalContextText"_s);
+		return goalProses.size() == 2
+		       && goalEntries.at(1)->property("expanded").toBool()
+		       && panel->height() > collapsedPanelHeight;
+	}());
+	const QVariantList secondGoalSegments = goalProses.at(1)->property("segments").toList();
+	QCOMPARE(secondGoalSegments.size(), 1);
+	QCOMPARE(secondGoalSegments.at(0).toMap().value(u"kind"_s).toString(), u"markdown"_s);
+	QCOMPARE(secondGoalSegments.at(0).toMap().value(u"content"_s).toString(), u"# Spec\nDetails"_s);
+	QQuickItem* secondGoalProse = nullptr;
+	QTRY_VERIFY([&] {
+		secondGoalProse = findByTypePrefix(goalProses.at(1), "ProseText_QMLTYPE");
+		return secondGoalProse != nullptr;
+	}());
 	QCOMPARE(secondGoalProse->property("textFormat").toInt(), static_cast<int>(Qt::MarkdownText));
 	auto* fileDoc = secondGoalProse->property("textDocument").value<QQuickTextDocument*>();
 	QVERIFY(fileDoc && fileDoc->textDocument());
 	QTRY_VERIFY(fileDoc->textDocument()->toPlainText().contains(u"Spec"_s));
 	QVERIFY(!fileDoc->textDocument()->toPlainText().contains(u"<file"_s));
+
+	const QPoint collapseClickPt = fileHeader->mapToScene(QPointF(fileHeader->width() / 2.0, fileHeader->height() / 2.0)).toPoint();
+	QVERIFY2(inWindow(collapseClickPt), "goalEntryHeader collapse click point is outside window bounds");
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, collapseClickPt);
+	QTRY_VERIFY([&] {
+		goalProses = findAllVisibleByName(userBlock, u"goalContextText"_s);
+		return goalProses.size() == 1
+		       && !goalEntries.at(1)->property("expanded").toBool()
+		       && std::abs(panel->height() - collapsedPanelHeight) <= 1.0;
+	}());
 
 	QQuickItem* spawnBlock = nullptr;
 	QTRY_VERIFY([&] {
@@ -10824,18 +10861,30 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 	QCOMPARE(findByName(spawnBlock, u"embeddedGoalSection"_s), nullptr);
 	QCOMPARE(findByName(spawnBlock, u"goalContextText"_s), nullptr);
 
+	QTRY_VERIFY(spawnBlock->height() > 0.0);
+	const qreal spawnHeaderHeight = spawnBlock->height();
 	QVERIFY(QMetaObject::invokeMethod(spawnBlock, "toggleExpanded"));
 	QQuickItem* embeddedSection = nullptr;
 	QList<QQuickItem*> spawnGoalProses;
 	QList<QQuickItem*> spawnGoalPaths;
+	QList<QQuickItem*> spawnGoalEntries;
 	QTRY_VERIFY([&] {
 		embeddedSection = findByName(spawnBlock, u"embeddedGoalSection"_s);
 		spawnGoalProses = findAllVisibleByName(spawnBlock, u"goalContextText"_s);
 		spawnGoalPaths = findAllVisibleByName(spawnBlock, u"goalEntryPath"_s);
-		return embeddedSection && embeddedSection->isVisible() && spawnGoalProses.size() == 2 && spawnGoalPaths.size() == 1;
+		spawnGoalEntries = findAllVisibleByName(spawnBlock, u"goalEntry"_s);
+		return embeddedSection && embeddedSection->isVisible()
+		       && spawnGoalProses.size() == 1
+		       && spawnGoalPaths.size() == 2
+		       && spawnGoalEntries.size() == 3;
 	}());
 	QVERIFY(!spawnIndicator->isVisible());
 	QCOMPARE(spawnGoalPaths.at(0)->property("text").toString(), u"/repo/spec&plan.md"_s);
+	QCOMPARE(spawnGoalPaths.at(1)->property("text").toString(), u"/repo/empty.md"_s);
+	QCOMPARE(spawnGoalEntries.at(0)->property("foldable").toBool(), false);
+	QCOMPARE(spawnGoalEntries.at(1)->property("foldable").toBool(), true);
+	QCOMPARE(spawnGoalEntries.at(1)->property("expanded").toBool(), false);
+	QCOMPARE(spawnGoalEntries.at(2)->property("foldable").toBool(), false);
 	const QVariantList spawnGoalSegments = spawnGoalProses.at(0)->property("segments").toList();
 	QCOMPARE(spawnGoalSegments.size(), 1);
 	QCOMPARE(spawnGoalSegments.at(0).toMap().value(u"kind"_s).toString(), u"markdown"_s);
@@ -10849,6 +10898,18 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 	auto* spawnTextDoc = spawnGoalProse->property("textDocument").value<QQuickTextDocument*>();
 	QVERIFY(spawnTextDoc && spawnTextDoc->textDocument());
 	QTRY_VERIFY(hasBold(spawnTextDoc->textDocument(), u"Important"_s));
+
+	// Wait for sessionBody's open animation to settle so spawnBlock->height() reflects the expanded body.
+	QTRY_VERIFY(embeddedSection->height() > 0.0 && !spawnBlock->property("folding").toBool() && spawnBlock->height() > spawnHeaderHeight);
+	const qreal collapsedEmbeddedHeight = embeddedSection->height();
+	const qreal collapsedSpawnHeight = spawnBlock->height();
+	QVERIFY(spawnGoalEntries.at(1)->setProperty("expanded", true));
+	QTRY_VERIFY([&] {
+		spawnGoalProses = findAllVisibleByName(spawnBlock, u"goalContextText"_s);
+		return spawnGoalProses.size() == 2
+		       && embeddedSection->height() > collapsedEmbeddedHeight
+		       && spawnBlock->height() > collapsedSpawnHeight;
+	}());
 	QVERIFY2(warningSpy.isEmpty(), "Goal injection panel emitted QML warnings");
 }
 

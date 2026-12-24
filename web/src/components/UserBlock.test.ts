@@ -510,25 +510,28 @@ describe('UserBlock', () => {
     const imageUrl = vi.fn((id: string) => Promise.resolve(`data:image/png;base64,${id}`))
     const pinia = createPinia()
     setActivePinia(pinia)
+    const goalText = [
+      '<session_goal>',
+      '<text>',
+      'Keep **parser** panic-free',
+      '</text>',
+      '<file path="/repo/docs/spec.md">',
+      '- Preserve exact API',
+      '</file>',
+      '<file path="/repo/big.md" omitted="too_large" bytes="81920">',
+      'File is too large to inline.',
+      '</file>',
+      '<file path="/repo/empty.md">',
+      '</file>',
+      '</session_goal>',
+    ].join('\n')
     const wrapper = mount(UserBlock, {
       props: {
         block: makeBlock({
           key: 'm1:user',
           text: 'Fix the failing test',
           goalContext: {
-            text: [
-              '<session_goal>',
-              '<text>',
-              'Keep **parser** panic-free',
-              '</text>',
-              '<file path="/repo/docs/spec.md">',
-              '- Preserve exact API',
-              '</file>',
-              '<file path="/repo/big.md" omitted="too_large" bytes="81920">',
-              'File is too large to inline.',
-              '</file>',
-              '</session_goal>',
-            ].join('\n'),
+            text: goalText,
             images: [{ id: 'm1:g:0', name: null, mime: 'image/png', size: 128 }],
           },
         }),
@@ -562,14 +565,65 @@ describe('UserBlock', () => {
     expect(wrapper.text()).not.toContain('<session_goal>')
     expect(wrapper.text()).not.toContain('<file ')
     const fileSections = wrapper.findAll('.goal-file')
-    expect(fileSections).toHaveLength(2)
-    expect(fileSections[0]?.get('.goal-file-path').text()).toBe('/repo/docs/spec.md')
-    expect(fileSections[0]?.find('.rich-content li').text()).toBe('Preserve exact API')
-    expect(fileSections[1]?.get('.goal-file-path').text()).toBe('/repo/big.md')
-    expect(fileSections[1]?.get('.goal-file-badge').text()).toBe('too large')
-    expect(fileSections[1]?.get('.goal-file-bytes').text()).toBe('80.0 KB')
+    expect(fileSections).toHaveLength(3)
+    const [specFile, bigFile, emptyFile] = fileSections
+    expect(specFile?.get('.goal-file-path').text()).toBe('/repo/docs/spec.md')
+    const specToggle = specFile?.get('button.goal-file-toggle')
+    expect(specToggle?.attributes('aria-expanded')).toBe('false')
+    expect(specFile?.find('.rich-content').exists()).toBe(false)
+    expect(specFile?.find('.goal-file-body.open').exists()).toBe(false)
+
+    expect(bigFile?.get('.goal-file-path').text()).toBe('/repo/big.md')
+    expect(bigFile?.get('.goal-file-badge').text()).toBe('too large')
+    expect(bigFile?.get('.goal-file-bytes').text()).toBe('80.0 KB')
+    const bigToggle = bigFile?.get('button.goal-file-toggle')
+    expect(bigToggle?.attributes('aria-expanded')).toBe('false')
+    expect(bigFile?.find('.rich-content').exists()).toBe(false)
+    expect(bigFile?.find('.goal-file-body.open').exists()).toBe(false)
+
+    expect(emptyFile?.get('.goal-file-path').text()).toBe('/repo/empty.md')
+    expect(emptyFile?.find('div.goal-file-header').exists()).toBe(true)
+    expect(emptyFile?.find('button').exists()).toBe(false)
+    expect(emptyFile?.find('.goal-file-chevron').exists()).toBe(false)
+    expect(emptyFile?.find('.rich-content').exists()).toBe(false)
+
     expect(wrapper.find('.goal-content .thumbs').exists()).toBe(true)
     expect(imageUrl).toHaveBeenCalledWith('m1:g:0')
+
+    // Clicking a foldable file header lazily mounts its body; re-collapsing keeps it mounted for animation.
+    await specToggle?.trigger('click')
+    expect(specToggle?.attributes('aria-expanded')).toBe('true')
+    expect(specFile?.find('.goal-file-body.open').exists()).toBe(true)
+    expect(specFile?.get('.rich-content li').text()).toBe('Preserve exact API')
+    await specToggle?.trigger('click')
+    expect(specToggle?.attributes('aria-expanded')).toBe('false')
+    expect(specFile?.find('.goal-file-body.open').exists()).toBe(false)
+    expect(specFile?.find('.rich-content').exists()).toBe(true)
+
+    // Omitted file entries also expand on click to show the server explanation.
+    await bigToggle?.trigger('click')
+    expect(bigToggle?.attributes('aria-expanded')).toBe('true')
+    expect(bigFile?.get('.rich-content').text()).toContain('File is too large to inline.')
+
+    // Re-expand file 0, then verify switching block key resets per-file expanded and mounted state.
+    await specToggle?.trigger('click')
+    expect(specToggle?.attributes('aria-expanded')).toBe('true')
+    await wrapper.setProps({
+      block: makeBlock({
+        key: 'm1-reset:user',
+        messageId: 'm1-reset',
+        text: 'Fix the failing test',
+        goalContext: { text: goalText, images: [] },
+      }),
+    })
+    expect(wrapper.get('button.goal-toggle').attributes('aria-expanded')).toBe('false')
+    await wrapper.get('button.goal-toggle').trigger('click')
+    const resetFiles = wrapper.findAll('.goal-file')
+    expect(resetFiles).toHaveLength(3)
+    expect(resetFiles[0]?.get('button.goal-file-toggle').attributes('aria-expanded')).toBe('false')
+    expect(resetFiles[0]?.find('.rich-content').exists()).toBe(false)
+    expect(resetFiles[1]?.get('button.goal-file-toggle').attributes('aria-expanded')).toBe('false')
+    expect(resetFiles[1]?.find('.rich-content').exists()).toBe(false)
 
     // Switching block key resets expanded state back to collapsed.
     await wrapper.setProps({
@@ -651,6 +705,12 @@ describe('UserBlock', () => {
     expect(embeddedCard.get('.goal-header .goal-meta').text()).toContain('1 image')
     expect(embeddedCard.get('.goal-text strong').text()).toBe('embedded')
     expect(embeddedCard.get('.goal-file-path').text()).toBe('/repo/spec.md')
+    const embeddedFileToggle = embeddedCard.get('button.goal-file-toggle')
+    expect(embeddedFileToggle.attributes('aria-expanded')).toBe('false')
+    expect(embeddedCard.find('.goal-file .rich-content').exists()).toBe(false)
+    await embeddedFileToggle.trigger('click')
+    expect(embeddedFileToggle.attributes('aria-expanded')).toBe('true')
+    expect(embeddedCard.get('.goal-file .rich-content li').text()).toBe('Single card')
     expect(embeddedCard.find('.thumbs').exists()).toBe(true)
     expect(imageUrl).toHaveBeenCalledWith('s1:g:0')
 

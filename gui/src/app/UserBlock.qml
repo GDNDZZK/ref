@@ -135,8 +135,14 @@ Block {
 
 				delegate: Column {
 					id: goalEntry
+					objectName: "goalEntry"
 					required property var modelData
 					required property int index
+					readonly property string body: modelData.body ?? ""
+					readonly property bool hasHeader: !(modelData.isText === true) && (modelData.path ?? "") !== ""
+					readonly property bool foldable: hasHeader && body !== ""
+					property bool expanded: false
+					readonly property bool bodyShown: foldable ? expanded : body !== ""
 					width: goalEntriesColumn.width
 					spacing: 6
 
@@ -147,77 +153,107 @@ Block {
 						color: Theme.border
 					}
 
-					Row {
+					Rectangle {
 						id: goalEntryHeader
+						objectName: "goalEntryHeader"
+						readonly property int inset: 6 // hover fill reaches past the text; < the 10px card padding
 						readonly property string omittedCode: goalEntry.modelData.omitted ?? ""
 						readonly property real byteCount: Number(goalEntry.modelData.bytes ?? 0)
 						readonly property bool hasOmittedSize: omittedCode !== "" && isFinite(byteCount) && byteCount > 0
-						visible: !(goalEntry.modelData.isText === true) && (goalEntry.modelData.path ?? "") !== ""
-						width: goalEntry.width
-						spacing: 6
+						visible: goalEntry.hasHeader
+						x: -inset
+						width: goalEntry.width + 2 * inset
+						height: goalEntryRow.implicitHeight + 8
+						radius: Theme.radiusSmall
+						color: goalEntryHover.hovered ? Theme.surfaceHover : "transparent"
+						Behavior on color { ColorAnimation { duration: Motion.quick; easing.type: Motion.ease } }
 
-						Icon {
-							id: goalEntryIcon
+						Row {
+							id: goalEntryRow
+							x: goalEntryHeader.inset
 							anchors.verticalCenter: parent.verticalCenter
-							name: "file-text"
-							size: 16
-							color: Theme.textMuted
-						}
-						Text {
-							id: goalEntryPath
-							objectName: "goalEntryPath"
-							textFormat: Text.PlainText
-							anchors.verticalCenter: parent.verticalCenter
-							width: Math.min(implicitWidth, Math.max(0, goalEntryHeader.width - goalEntryIcon.width - goalEntryHeader.spacing - (goalOmittedBadge.visible ? goalOmittedBadge.width + goalEntryHeader.spacing : 0) - (goalOmittedBytes.visible ? goalOmittedBytes.width + goalEntryHeader.spacing : 0)))
-							text: goalEntry.modelData.path ?? ""
-							color: Theme.text
-							font.family: Theme.monoFamily
-							font.pixelSize: Theme.smallFontSize
-							elide: Text.ElideMiddle
-						}
-						Rectangle {
-							id: goalOmittedBadge
-							objectName: "goalEntryOmittedBadge"
-							visible: goalEntryHeader.omittedCode !== ""
-							anchors.verticalCenter: parent.verticalCenter
-							width: goalOmittedLabel.implicitWidth + 10
-							height: 18
-							radius: Theme.radiusSmall
-							color: Theme.warningSurface
-							border.color: Theme.warningBorder
+							width: Math.max(0, goalEntry.width - (goalEntryChevron.visible ? goalEntryChevron.implicitWidth + spacing : 0))
+							spacing: 6
 
+							Icon {
+								id: goalEntryIcon
+								anchors.verticalCenter: parent.verticalCenter
+								name: "file-text"
+								size: 16
+								color: Theme.textMuted
+							}
 							Text {
-								id: goalOmittedLabel
+								id: goalEntryPath
+								objectName: "goalEntryPath"
 								textFormat: Text.PlainText
-								anchors.centerIn: parent
-								text: block.omittedLabel(goalEntryHeader.omittedCode)
-								color: Theme.warningText
-								font.pixelSize: Theme.microFontSize
+								anchors.verticalCenter: parent.verticalCenter
+								width: Math.min(implicitWidth, Math.max(0, goalEntryRow.width - goalEntryIcon.width - goalEntryRow.spacing - (goalOmittedBadge.visible ? goalOmittedBadge.width + goalEntryRow.spacing : 0) - (goalOmittedBytes.visible ? goalOmittedBytes.width + goalEntryRow.spacing : 0)))
+								text: goalEntry.modelData.path ?? ""
+								color: Theme.text
+								font.family: Theme.monoFamily
+								font.pixelSize: Theme.smallFontSize
+								elide: Text.ElideMiddle
+							}
+							Rectangle {
+								id: goalOmittedBadge
+								objectName: "goalEntryOmittedBadge"
+								visible: goalEntryHeader.omittedCode !== ""
+								anchors.verticalCenter: parent.verticalCenter
+								width: goalOmittedLabel.implicitWidth + 10
+								height: 18
+								radius: Theme.radiusSmall
+								color: Theme.warningSurface
+								border.color: Theme.warningBorder
+
+								Text {
+									id: goalOmittedLabel
+									textFormat: Text.PlainText
+									anchors.centerIn: parent
+									text: block.omittedLabel(goalEntryHeader.omittedCode)
+									color: Theme.warningText
+									font.pixelSize: Theme.microFontSize
+								}
+							}
+							Text {
+								id: goalOmittedBytes
+								objectName: "goalEntryOmittedBytes"
+								visible: goalEntryHeader.hasOmittedSize
+								textFormat: Text.PlainText
+								anchors.verticalCenter: parent.verticalCenter
+								text: goalEntryHeader.hasOmittedSize ? Format.bytes(goalEntryHeader.byteCount) : ""
+								color: Theme.textMuted
+								font.pixelSize: Theme.smallFontSize
 							}
 						}
-						Text {
-							id: goalOmittedBytes
-							objectName: "goalEntryOmittedBytes"
-							visible: goalEntryHeader.hasOmittedSize
-							textFormat: Text.PlainText
-							anchors.verticalCenter: parent.verticalCenter
-							text: goalEntryHeader.hasOmittedSize ? Format.bytes(goalEntryHeader.byteCount) : ""
-							color: Theme.textMuted
-							font.pixelSize: Theme.smallFontSize
+						Chevron {
+							id: goalEntryChevron
+							visible: goalEntry.foldable
+							anchors { right: parent.right; rightMargin: goalEntryHeader.inset; verticalCenter: parent.verticalCenter }
+							rotation: goalEntry.expanded ? 90 : 0
+							Behavior on rotation { NumberAnimation { duration: Motion.standard; easing.type: Motion.ease } }
 						}
+
+						HoverHandler { id: goalEntryHover; enabled: goalEntry.foldable; cursorShape: Qt.PointingHandCursor }
+						TapHandler { enabled: goalEntry.foldable; onTapped: goalEntry.expanded = !goalEntry.expanded }
+						Accessible.role: goalEntry.foldable ? Accessible.Button : Accessible.StaticText
+						Accessible.name: goalEntry.modelData.path ?? ""
+						Accessible.onPressAction: if (goalEntry.foldable) goalEntry.expanded = !goalEntry.expanded
 					}
 
-					RichContent {
-						objectName: "goalContextText"
-						readonly property string body: goalEntry.modelData.body ?? ""
-						visible: body !== ""
-						contentWidth: goalEntry.width
-						segments: visible ? ToolInfo.parseRichContent(body) : []
-						textColor: Theme.textMuted
-						fontSize: Theme.compactFontSize
-						onImageClicked: image => {
-							if (block.chat)
-								block.chat.imageClicked(image)
+					Loader {
+						width: goalEntry.width
+						visible: goalEntry.bodyShown
+						active: goalEntry.bodyShown
+						sourceComponent: RichContent {
+							objectName: "goalContextText"
+							contentWidth: goalEntry.width
+							segments: ToolInfo.parseRichContent(goalEntry.body)
+							textColor: Theme.textMuted
+							fontSize: Theme.compactFontSize
+							onImageClicked: image => {
+								if (block.chat)
+									block.chat.imageClicked(image)
+							}
 						}
 					}
 				}

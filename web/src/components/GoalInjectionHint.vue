@@ -6,7 +6,7 @@ import { useI18n } from 'vue-i18n'
 import { chatSessionKey } from '../composables/chatSessionContext.ts'
 import type { GoalContextView } from '../model/blocks.ts'
 import { formatBytes } from '../model/format.ts'
-import { omittedMessageKey, parseGoalInjection } from '../model/injectedBlocks.ts'
+import { type InjectedFileSection, omittedMessageKey, parseGoalInjection } from '../model/injectedBlocks.ts'
 import Chevron from './Chevron.vue'
 import Icon from './Icon.vue'
 import ImageThumbs from './ImageThumbs.vue'
@@ -23,6 +23,8 @@ const currentSession = inject(chatSessionKey, undefined)
 const hasImageLoader = computed(() => typeof currentSession?.imageUrl === 'function')
 const expanded = ref(false)
 const opened = ref(false)
+const expandedFiles = ref(new Set<number>())
+const mountedFiles = ref(new Set<number>()) // stays after collapse so the fold animates closed
 
 const parsed = computed(() => parseGoalInjection(props.goalContext.text))
 
@@ -31,6 +33,8 @@ watch(
   () => {
     expanded.value = false
     opened.value = false
+    expandedFiles.value = new Set()
+    mountedFiles.value = new Set()
   },
 )
 
@@ -41,6 +45,16 @@ const imagesLabel = computed(() =>
 function toggle(): void {
   expanded.value = !expanded.value
   opened.value ||= expanded.value
+}
+
+function isFoldable(file: InjectedFileSection): boolean {
+  return file.path !== '' && file.body !== ''
+}
+
+function toggleFile(index: number): void {
+  if (expandedFiles.value.delete(index)) return
+  expandedFiles.value.add(index)
+  mountedFiles.value.add(index)
 }
 </script>
 
@@ -74,9 +88,26 @@ function toggle(): void {
             v-for="(file, index) in parsed.files"
             :key="`${blockKey}:goal:file:${index}`"
             class="goal-file"
-            :class="{ separated: Boolean(parsed.text) || index > 0 }"
+            :class="{ separated: Boolean(parsed.text) || index > 0, foldable: isFoldable(file) }"
           >
-            <div v-if="file.path" class="goal-file-header">
+            <button
+              v-if="isFoldable(file)"
+              type="button"
+              class="goal-file-header goal-file-toggle"
+              :aria-expanded="expandedFiles.has(index)"
+              @click="toggleFile(index)"
+            >
+              <Icon icon="file-text-16" class="goal-file-icon" />
+              <span class="goal-file-path" :title="file.path">{{ file.path }}</span>
+              <span v-if="file.omitted" class="goal-file-badge">{{
+                t(omittedMessageKey(file.omitted))
+              }}</span>
+              <span v-if="file.omitted && file.bytes !== undefined" class="goal-file-bytes">
+                {{ formatBytes(file.bytes) }}
+              </span>
+              <Chevron class="chevron goal-file-chevron" :class="{ open: expandedFiles.has(index) }" />
+            </button>
+            <div v-else-if="file.path" class="goal-file-header">
               <Icon icon="file-text-16" class="goal-file-icon" />
               <span class="goal-file-path" :title="file.path">{{ file.path }}</span>
               <span v-if="file.omitted" class="goal-file-badge">{{
@@ -86,7 +117,19 @@ function toggle(): void {
                 {{ formatBytes(file.bytes) }}
               </span>
             </div>
-            <RichContent v-if="file.body" :text="file.body" :key-prefix="`${blockKey}:goal:file:${index}`" />
+
+            <div v-if="isFoldable(file)" class="goal-file-body" :class="{ open: expandedFiles.has(index) }">
+              <div class="goal-fold">
+                <div v-if="mountedFiles.has(index)" class="goal-file-text">
+                  <RichContent :text="file.body" :key-prefix="`${blockKey}:goal:file:${index}`" />
+                </div>
+              </div>
+            </div>
+            <RichContent
+              v-else-if="file.body"
+              :text="file.body"
+              :key-prefix="`${blockKey}:goal:file:${index}`"
+            />
           </div>
           <ImageThumbs
             v-if="goalContext.images.length > 0 && hasImageLoader"
@@ -218,6 +261,10 @@ function toggle(): void {
   min-width: 0;
 }
 
+.goal-file.foldable {
+  gap: 0;
+}
+
 .goal-file.separated {
   padding-top: 10px;
   border-top: 1px solid var(--border);
@@ -228,8 +275,25 @@ function toggle(): void {
   align-items: center;
   gap: 6px;
   min-width: 0;
+  margin: 0 -6px;
+  padding: 4px 6px;
+  border-radius: var(--radius-small);
   color: var(--text);
   font: var(--code-font-size) / 1.4 var(--font-mono);
+}
+
+.goal-file-toggle {
+  text-align: start;
+  transition: background var(--motion-quick) var(--motion-ease);
+}
+
+.goal-file-toggle:hover {
+  background: var(--surface-hover);
+}
+
+.goal-file-chevron {
+  margin-inline-start: auto;
+  color: var(--text-muted);
 }
 
 .goal-file-path {
@@ -251,6 +315,22 @@ function toggle(): void {
   flex: none;
   color: var(--text-muted);
   font-size: var(--small-font-size);
+}
+
+.goal-file-body {
+  display: grid;
+  grid-template-rows: 0fr;
+  grid-template-columns: minmax(0, 1fr);
+  transition: grid-template-rows var(--motion-standard) var(--motion-ease);
+}
+
+.goal-file-body.open {
+  grid-template-rows: 1fr;
+}
+
+.goal-file-text {
+  padding-top: 4px;
+  min-width: 0;
 }
 
 .goal-images-fallback {
