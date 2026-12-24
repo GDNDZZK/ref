@@ -10806,13 +10806,33 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 	QQuickItem* fileHeader = findByName(goalEntries.at(1), u"goalEntryHeader"_s);
 	QVERIFY(fileHeader && fileHeader->isVisible());
 	QTRY_VERIFY(fileHeader->width() > 0.0 && fileHeader->height() > 0.0 && panel->height() > 0.0);
-	const auto inWindow = [&](const QPoint& pt) {
-		return pt.x() >= 0 && pt.x() < window->width() && pt.y() >= 0 && pt.y() < window->height();
+	QQuickItem* chatView = findByTypePrefix(window->contentItem(), "ChatView");
+	QVERIFY(chatView);
+	auto* chatContentItem = chatView->property("contentItem").value<QQuickItem*>();
+	QVERIFY(chatContentItem);
+	const auto clickInChat = [&](QQuickItem* target, const QPointF& localPt) {
+		const auto inChatViewport = [&] {
+			const qreal chatTop = chatView->mapToScene(QPointF(0.0, 0.0)).y();
+			const qreal chatBottom = chatTop + chatView->height();
+			const qreal ptY = target->mapToScene(localPt).y();
+			const qreal minVisibleY = chatView->property("atYBeginning").toBool() ? 4.0 : 48.0;
+			return ptY >= chatTop + minVisibleY && ptY <= chatBottom - 4.0;
+		};
+		if(!inChatViewport() || (chatView->property("following").toBool() && !chatView->property("atYEnd").toBool()))
+		{
+			chatView->setProperty("following", false);
+			QMetaObject::invokeMethod(chatView, "stopScrollMotion");
+			const qreal targetY = target->mapToItem(chatContentItem, QPointF(0.0, 0.0)).y();
+			const qreal minY = chatView->property("minContentY").toReal();
+			const qreal maxY = chatView->property("maxContentY").toReal();
+			const qreal desiredY = std::clamp(targetY - 64.0, minY, maxY);
+			QMetaObject::invokeMethod(chatView, "scrollTo", Q_ARG(QVariant, desiredY), Q_ARG(QVariant, false));
+		}
+		QTRY_VERIFY(inChatViewport());
+		QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, target->mapToScene(localPt).toPoint());
 	};
 	const qreal collapsedPanelHeight = panel->height();
-	const QPoint expandClickPt = fileHeader->mapToScene(QPointF(fileHeader->width() / 2.0, fileHeader->height() / 2.0)).toPoint();
-	QVERIFY2(inWindow(expandClickPt), "goalEntryHeader expand click point is outside window bounds");
-	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, expandClickPt);
+	clickInChat(fileHeader, QPointF(fileHeader->width() / 2.0, fileHeader->height() / 2.0));
 	QTRY_VERIFY([&] {
 		goalProses = findAllVisibleByName(userBlock, u"goalContextText"_s);
 		return goalProses.size() == 2
@@ -10834,9 +10854,7 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 	QTRY_VERIFY(fileDoc->textDocument()->toPlainText().contains(u"Spec"_s));
 	QVERIFY(!fileDoc->textDocument()->toPlainText().contains(u"<file"_s));
 
-	const QPoint collapseClickPt = fileHeader->mapToScene(QPointF(fileHeader->width() / 2.0, fileHeader->height() / 2.0)).toPoint();
-	QVERIFY2(inWindow(collapseClickPt), "goalEntryHeader collapse click point is outside window bounds");
-	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, collapseClickPt);
+	clickInChat(fileHeader, QPointF(fileHeader->width() / 2.0, fileHeader->height() / 2.0));
 	QTRY_VERIFY([&] {
 		goalProses = findAllVisibleByName(userBlock, u"goalContextText"_s);
 		return goalProses.size() == 1
