@@ -2878,10 +2878,18 @@ impl App {
         v.queued.clear();
         v.info.status = SessionStatus::Idle;
         v.busy_since = None;
-        if self.perm.as_ref().is_some_and(|p| pending.contains(&p.call_id)) {
+        if self
+            .perm
+            .as_ref()
+            .is_some_and(|p| pending.contains(&p.call_id))
+        {
             self.perm = None;
         }
-        if self.question.as_ref().is_some_and(|q| pending.contains(&q.call_id)) {
+        if self
+            .question
+            .as_ref()
+            .is_some_and(|q| pending.contains(&q.call_id))
+        {
             self.question = None;
         }
     }

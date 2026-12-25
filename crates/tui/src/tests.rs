@@ -16029,8 +16029,8 @@ fn reconnect_clears_the_stale_run_of_an_offered_view() {
             request: question.clone(),
         });
         v.info.status = SessionStatus::Running;
-        v.busy_since = Some(std::time::Instant::now());
-        v.queued.push(crate::state::Queued::new("queued".into(), vec![]));
+        v.queued
+            .push(crate::state::Queued::new("queued".into(), vec![]));
     }
     // The permission modal is up: it takes every key and click, the restore line with them.
     render(&mut app, 100, 30);
