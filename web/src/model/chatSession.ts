@@ -451,6 +451,14 @@ export class ChatSession {
     this.applySnapshot(snapshot)
   }
 
+  // The backend stopped with this session open and has not loaded it again: the view shows what a
+  // load makes of it, idle as the session list has it.
+  markStopped(info: SessionInfo): void {
+    this.recordMessageImages(this.transcript.queued)
+    this.transcript.markStopped(performance.now())
+    this.setInfo(info)
+  }
+
   async send(text: string): Promise<void> {
     if (this.isReadonly) return
     this.transcript.clearError()

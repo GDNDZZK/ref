@@ -17,7 +17,7 @@ import type {
   SessionInfo,
   SessionSnapshot,
 } from '../proto/generated'
-import { reuseIfEqual } from './blocks.ts'
+import { isFinalToolState, reuseIfEqual } from './blocks.ts'
 import type { Block } from './blocks.ts'
 import { buildBlocks, messageText } from './buildBlocks.ts'
 import type { MessageEntry } from './buildBlocks.ts'
@@ -72,6 +72,11 @@ function streamKey(messageId: string, index: number): string {
 function parseStreamKey(stream: string): { messageId: string; index: number } {
   const at = stream.indexOf(STREAM_SEPARATOR)
   return { index: Number(stream.slice(0, at)), messageId: stream.slice(at + 1) }
+}
+
+// A tool call the backend did not finish before it stopped.
+function unfinishedTool(part: Part): part is Extract<Part, { type: 'tool' }> {
+  return part.type === 'tool' && !isFinalToolState(part.state)
 }
 
 export class Transcript {
@@ -358,6 +363,26 @@ export class Transcript {
     for (const request of snapshot.pending_questions) this.questions.set(request.call_id, request)
     this.replaceWindow(snapshot.messages, snapshot.start_seq ?? 0, snapshot.total_messages, false)
     this._lastCompactionSeq = maxSeq(snapshot.last_compaction_seq ?? undefined, this.scanLastCompactionSeq())
+  }
+
+  // The backend stopped before it loaded the session again: as on a load, unfinished tool calls
+  // are cancelled, nothing waits for an answer, and the queued prompts are part of the history.
+  markStopped(now: number): void {
+    const stopped = Date.now()
+    for (const { entry } of this.entries) {
+      const { message } = entry
+      if (!message.parts.some((part) => part.type === 'tool')) continue
+      message.parts = message.parts.map((part): Part =>
+        unfinishedTool(part) ? { ...part, state: 'cancelled', time_end: stopped, run_at: null } : part,
+      )
+      this.markDirty(message.id) // built again, without the card its call may have had
+    }
+    this.permissions.clear()
+    this.questions.clear()
+    this.errorText = ''
+    this.tailChanged = true
+    for (const message of this.queued) this.upsertMessage(message, now)
+    this.queued = []
   }
 
   apply(event: SessionEvent, now: number): void {

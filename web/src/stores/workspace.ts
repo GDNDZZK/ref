@@ -26,6 +26,7 @@ import type { Startup } from '../net/startup.ts'
 import type {
   HistoryChange,
   ModelRef,
+  RestoreCandidate,
   RestoreOffer,
   SessionGoal,
   SessionInfo,
@@ -582,7 +583,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       session.attachment === 'foreground' &&
       session.loaded
     if (!alreadyCurrent) {
-      await session.attach(true)
+      await attachUndeferred(id, () => session.attach(true))
       if (mine !== latestOpen) {
         const stillWanted = id === latestOpenTarget || id === currentId.value
         if (!stillWanted) await session.detach()
@@ -601,7 +602,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   async function openFromSplit(id: string, mine: number, target?: SessionJumpTarget): Promise<void> {
     if (mine !== latestOpen) return
     const session = chat(id)
-    if (session.attachment !== 'foreground') await session.setForeground(true)
+    // A view that waited for the offer loads again as it attaches: its state is from before the stop.
+    if (deferred.has(id)) await attachUndeferred(id, () => session.attach(true))
+    else if (session.attachment !== 'foreground') await session.setForeground(true)
     if (mine !== latestOpen) {
       const stillWanted = id === latestOpenTarget || id === currentId.value
       if (!stillWanted) await session.detach()
@@ -1887,15 +1890,18 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       const sessions = mode.value === 'split' ? await api.watchAll(true) : await api.listSessions()
       setLive(sessions)
       // A session closed while the connection was down never sent its `closed` event. One that the
-      // offer brings back keeps its view until the offer is answered, and is attached again then.
+      // offer brings back keeps its view until the offer is answered, shown as the backend left it,
+      // and is attached again then.
       deferred.clear()
       for (const id of [...chats.keys()]) {
         if (sessions.some((session) => session.id === id)) continue
-        if (!isOffered(id)) {
+        const candidate = offered(id)
+        if (!candidate) {
           await discard(id)
           continue
         }
         deferred.add(id)
+        chat(id).markStopped(candidate.info)
       }
       const attached = [...chats.values()].filter((session) => !deferred.has(session.id))
       await Promise.all(attached.map((session) => session.resync()))
@@ -1937,8 +1943,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
+  function offered(id: string): RestoreCandidate | undefined {
+    return restoreOffer.value?.sessions.find((session) => session.info.id === id)
+  }
+
   function isOffered(id: string): boolean {
-    return restoreOffer.value?.sessions.some((session) => session.info.id === id) ?? false
+    return offered(id) !== undefined
   }
 
   // A new offer shows its card. Without one the offer was answered or dropped: the views that
@@ -1995,18 +2005,23 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
-  // A prompt in a view that waits for the offer attaches the session first: the backend makes it
-  // live, which drops the offer as for any session that comes back by itself. The view no longer
-  // waits, so the frame that follows keeps it and closes the other views. An attach that fails
-  // leaves the offer in place, and the view waiting for it.
-  async function attachIfDeferred(id: string): Promise<void> {
-    if (!deferred.delete(id)) return
+  // Attaches a view that waited for the offer. The attach makes the backend drop the offer, and
+  // the frame that follows leaves the view alone. An attach that fails leaves the offer in place,
+  // and the view waiting for it.
+  async function attachUndeferred<T>(id: string, attach: () => Promise<T>): Promise<T> {
+    const wasDeferred = deferred.delete(id)
     try {
-      await chat(id).resync()
+      return await attach()
     } catch (error) {
-      deferred.add(id)
+      if (wasDeferred) deferred.add(id)
       throw error
     }
+  }
+
+  // A prompt in a view that waits for the offer attaches the session first, as it was attached.
+  async function attachIfDeferred(id: string): Promise<void> {
+    if (!deferred.has(id)) return
+    await attachUndeferred(id, () => chat(id).resync())
   }
 
   return {

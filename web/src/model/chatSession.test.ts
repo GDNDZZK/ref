@@ -235,6 +235,37 @@ describe('ChatSession', () => {
     }
   })
 
+  it('shows a stopped session as idle with nothing to answer, as a load would', async () => {
+    const { api, session } = setup()
+    const request = {
+      session_id: 'ses_1',
+      message_id: 'a1',
+      call_id: 'c1',
+      tool: 'bash',
+      purpose: '',
+      input: {},
+      time: 1,
+    }
+    api.attach.mockResolvedValue(
+      snapshot([assistantMessage('a1', [toolPart('c1')])], {
+        info: info({ status: { state: 'waiting_permission' } }),
+        pending_permissions: [request],
+        queued: [userMessage('u2', 'next')],
+      }),
+    )
+    await session.attach(true)
+    expect(session.busy).toBe(true)
+    expect(session.queued).toHaveLength(1)
+
+    session.markStopped(info({ live: false }))
+    await afterFrame()
+
+    expect(session.busy).toBe(false)
+    expect(session.pendingPermission).toBeUndefined()
+    expect(session.queued).toEqual([])
+    expect(session.blocks[0]).toMatchObject({ kind: 'tool', state: 'cancelled', permission: undefined })
+  })
+
   it('exposes lastDelayedCallId and runs a delayed tool now', async () => {
     const { api, session } = setup()
     const runToolNow = vi.fn().mockResolvedValue(true)

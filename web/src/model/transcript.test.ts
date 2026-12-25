@@ -10,6 +10,7 @@ import {
 import {
   assistantMessage,
   info,
+  questionRequest,
   reasoningPart,
   snapshot,
   textPart,
@@ -409,6 +410,56 @@ describe('Transcript: permissions', () => {
     transcript.apply({ type: 'permission_resolved', call_id: 'c1' }, 0)
     transcript.flush(0)
     expect(transcript.blocks[0]).toMatchObject({ kind: 'tool', permission: undefined })
+  })
+})
+
+describe('Transcript: stopped before the backend loads the session again', () => {
+  it('shows a stopped session as a load does: unfinished tools cancelled, nothing pending, the queue in the history', () => {
+    const { transcript } = setup()
+    const reply = assistantMessage('a1', [
+      toolPart('c1'),
+      toolPart('c2', 'awaiting_permission'),
+      toolPart('c3', 'done'),
+    ])
+    transcript.load(
+      snapshot([userMessage('u1', 'run it'), reply], {
+        info: info({ status: { state: 'waiting_permission' } }),
+        pending_permissions: [
+          {
+            session_id: 'ses_1',
+            message_id: 'a1',
+            call_id: 'c2',
+            tool: 'bash',
+            purpose: 'p',
+            input: {},
+            time: 0,
+          },
+        ],
+        pending_questions: [questionRequest()],
+        queued: [userMessage('u2', 'next')],
+      }),
+    )
+    transcript.apply({ type: 'error', text: 'rate limited' }, 0)
+    transcript.flush(0)
+    expect(transcript.busy).toBe(true)
+    expect(kinds(transcript.blocks).at(-1)).toBe('error')
+    expect(content(transcript.blocks)[2]).toMatchObject({ kind: 'tool', permission: { call_id: 'c2' } })
+    expect(content(transcript.blocks)[1]).toMatchObject({ kind: 'tool', question: { call_id: 'c1' } })
+
+    transcript.markStopped(0)
+    transcript.flush(LATER)
+
+    expect(transcript.permissions.size).toBe(0)
+    expect(transcript.questions.size).toBe(0)
+    expect(transcript.queued).toEqual([])
+    expect(transcript.totalMessages).toBe(3)
+    expect(kinds(transcript.blocks)).toEqual(['user', 'tool', 'tool', 'tool', 'user'])
+    const states = content(transcript.blocks).flatMap((block) => (block.kind === 'tool' ? [block.state] : []))
+    expect(states).toEqual(['cancelled', 'cancelled', 'done'])
+    const shown = content(transcript.blocks)
+    expect(shown[2]).toMatchObject({ timeEnd: expect.any(Number), permission: undefined })
+    expect(shown[1]).toMatchObject({ question: undefined })
+    expect(texts(transcript.blocks)).toContain('next')
   })
 })
 

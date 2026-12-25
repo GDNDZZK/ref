@@ -586,6 +586,113 @@ describe('restore offer', () => {
     expect(api.attach).toHaveBeenCalledTimes(1)
     expect(workspace.currentId).toBeUndefined()
   })
+
+  it('opens a waiting session from the history as any other, kept open when the offer drops', async () => {
+    const workspace = setup([session('ses_1'), session('ses_2')])
+    await workspace.openSession('ses_1')
+    await workspace.openSession('ses_2')
+    api.attach.mockClear()
+    api.detach.mockClear()
+    api.listSessions.mockResolvedValue([])
+    connection.hello = helloWith(offerOf('ses_1', 'ses_2'))
+    await workspace.onConnected(true, startup)
+    const gone: string[] = []
+    workspace.onGone((id) => {
+      gone.push(id)
+    })
+    // Making the session live drops the offer before the backend answers the attach.
+    api.attach.mockImplementation(async (id: string) => {
+      workspace.onFrame({ kind: 'restore_offer', offer: null, restored_ids: [] })
+      return snapshot([userMessage('u1', 'hi')], { info: session(id) })
+    })
+
+    await workspace.openSession('ses_1')
+
+    expect(api.attach).toHaveBeenCalledTimes(1)
+    expect(api.attach).toHaveBeenCalledWith('ses_1', true, expect.any(Number))
+    expect(api.detach).not.toHaveBeenCalled()
+    expect(workspace.currentId).toBe('ses_1')
+    expect(workspace.chat('ses_1').attachment).toBe('foreground')
+    expect(workspace.restoreOffer).toBeUndefined()
+    expect(gone).toEqual(['ses_2'])
+  })
+
+  it('keeps a session waiting when opening it from the history fails', async () => {
+    const workspace = setup([session('ses_1'), session('ses_2')])
+    await workspace.openSession('ses_1')
+    await workspace.openSession('ses_2')
+    api.attach.mockClear()
+    api.listSessions.mockResolvedValue([])
+    connection.hello = helloWith(offerOf('ses_1', 'ses_2'))
+    await workspace.onConnected(true, startup)
+    const gone: string[] = []
+    workspace.onGone((id) => {
+      gone.push(id)
+    })
+    api.attach.mockRejectedValueOnce(new Error('Directory does not exist: /gone'))
+
+    await expect(workspace.openSession('ses_1')).rejects.toThrow('Directory does not exist: /gone')
+
+    // The offer stands, so both views still close when it is dropped.
+    await answered(workspace, [])
+
+    expect(workspace.restoreOffer).toBeUndefined()
+    expect(workspace.currentId).toBeUndefined()
+    expect(gone).toEqual(['ses_1', 'ses_2'])
+  })
+
+  it('opens a waiting session from the history in split view with a fresh load', async () => {
+    const workspace = setup([session('ses_1')])
+    await workspace.openSession('ses_1')
+    await workspace.enterSplit()
+    api.watchAll.mockResolvedValue([])
+    connection.hello = helloWith(offerOf('ses_1'))
+    await workspace.onConnected(true, startup)
+    api.attach.mockClear()
+    api.attach.mockImplementation(async (id: string) => {
+      workspace.onFrame({ kind: 'restore_offer', offer: null, restored_ids: [] })
+      return snapshot([userMessage('u1', 'hi')], { info: session(id) })
+    })
+
+    await workspace.openSession('ses_1')
+
+    expect(api.attach).toHaveBeenCalledWith('ses_1', true, expect.any(Number))
+    expect(workspace.mode).toBe('single')
+    expect(workspace.currentId).toBe('ses_1')
+    expect(workspace.restoreOffer).toBeUndefined()
+  })
+
+  it('shows waiting views as the backend left them: idle, with nothing to answer', async () => {
+    const request = {
+      session_id: 'ses_1',
+      message_id: 'a1',
+      call_id: 'c1',
+      tool: 'bash',
+      purpose: '',
+      input: {},
+      time: 1,
+    }
+    const workspace = setup([session('ses_1')])
+    api.attach.mockImplementation(async () => {
+      return snapshot([assistantMessage('a1', [toolPart('c1', 'awaiting_permission')])], {
+        info: session('ses_1', { status: { state: 'waiting_permission' } }),
+        pending_permissions: [request],
+        queued: [userMessage('u2', 'next')],
+      })
+    })
+    await workspace.openSession('ses_1')
+    expect(workspace.chat('ses_1').busy).toBe(true)
+
+    api.listSessions.mockResolvedValue([])
+    connection.hello = helloWith(offerOf('ses_1'))
+    await workspace.onConnected(true, startup)
+
+    const view = workspace.chat('ses_1')
+    expect(view.busy).toBe(false)
+    expect(view.permissions).toEqual([])
+    expect(view.queued).toEqual([])
+    expect(view.info).toMatchObject({ live: false })
+  })
 })
 
 describe('closing sessions', () => {
