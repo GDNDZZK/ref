@@ -1779,7 +1779,9 @@ pub enum Request {
     /// -> `{restored_ids: [String], failed: [{session_id, name, error}]}`: `failed` lists the
     /// sessions that could not be restored, and why. Fails with `ERR_NO_RESTORE_OFFER` when there
     /// is no offer (any more).
-    AnswerRestore { accept: bool },
+    AnswerRestore {
+        accept: bool,
+    },
 }
 
 // ---------------------------------------------------------------------------
