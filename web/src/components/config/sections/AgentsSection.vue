@@ -242,6 +242,18 @@ function variantOptionsFor(name: string): SelectOption[] {
   const modelRef = getStringAt(agentObj(name), ['model']) ?? ''
   return configuredVariantOptions(props.doc, modelRef, props.serverModels)
 }
+
+// User-facing description: `display_description` unless blank, else `description`.
+function agentShownDescription(name: string): string {
+  const obj = agentObj(name)
+  const display = getStringAt(obj, ['display_description']) ?? ''
+  if (display.trim() !== '') return display
+  return getStringAt(obj, ['description']) ?? ''
+}
+
+function inputValue(event: Event): string {
+  return (event.target as HTMLInputElement).value
+}
 </script>
 <template>
   <div class="section-body">
@@ -272,6 +284,20 @@ function variantOptionsFor(name: string): SelectOption[] {
             class="text-input"
             @input="patchAgentProse(meta.name, ['description'], ($event.target as HTMLInputElement).value)"
             @blur="patchAgentString(meta.name, ['description'], ($event.target as HTMLInputElement).value)"
+          />
+        </FormRow>
+
+        <FormRow
+          :label="t('config.editor.agents.displayDescription')"
+          :description="t('config.editor.agents.displayDescriptionDesc')"
+        >
+          <input
+            :value="getStringAt(agentObj(meta.name), ['display_description']) ?? ''"
+            type="text"
+            class="text-input"
+            :aria-label="t('config.editor.agents.displayDescription')"
+            @input="patchAgentProse(meta.name, ['display_description'], inputValue($event))"
+            @blur="patchAgentString(meta.name, ['display_description'], inputValue($event))"
           />
         </FormRow>
 
@@ -452,9 +478,7 @@ function variantOptionsFor(name: string): SelectOption[] {
         <button type="button" class="expand-btn" @click="toggleAgent(name)">
           <Chevron :open="openAgents.has(name)" :size="12" />
           <span class="card-id">{{ name }}</span>
-          <span v-if="getStringAt(agentObj(name), ['description'])" class="card-sub">
-            {{ getStringAt(agentObj(name), ['description']) }}
-          </span>
+          <span v-if="agentShownDescription(name)" class="card-sub">{{ agentShownDescription(name) }}</span>
         </button>
         <button
           type="button"
@@ -496,6 +520,20 @@ function variantOptionsFor(name: string): SelectOption[] {
             class="text-input"
             @input="patchAgentProse(name, ['description'], ($event.target as HTMLInputElement).value)"
             @blur="patchAgentString(name, ['description'], ($event.target as HTMLInputElement).value)"
+          />
+        </FormRow>
+
+        <FormRow
+          :label="t('config.editor.agents.displayDescription')"
+          :description="t('config.editor.agents.displayDescriptionDesc')"
+        >
+          <input
+            :value="getStringAt(agentObj(name), ['display_description']) ?? ''"
+            type="text"
+            class="text-input"
+            :aria-label="t('config.editor.agents.displayDescription')"
+            @input="patchAgentProse(name, ['display_description'], inputValue($event))"
+            @blur="patchAgentString(name, ['display_description'], inputValue($event))"
           />
         </FormRow>
 

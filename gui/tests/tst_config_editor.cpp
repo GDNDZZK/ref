@@ -3,6 +3,7 @@
 #include "coro_test.h"
 #include "fake_backend.h"
 
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -726,6 +727,34 @@ private slots:
 		QVERIFY(f.editor.variantOptions(u"noslash"_s).isEmpty());
 		QVERIFY(f.editor.variantOptions(u"anthropic/"_s).isEmpty());
 		QVERIFY(f.editor.variantOptions(u"/model"_s).isEmpty());
+	}
+
+	void agentOptionsPreferDisplayDescription()
+	{
+		EditorFixture f;
+		f.stub.m_activeRaw = u"{\n"
+		                     "  \"agent\": {\n"
+		                     "    \"build\": { \"display_description\": \"Builder UI\" },\n"
+		                     "    \"plan\": { \"description\": \"Planner\", \"display_description\": \"   \" },\n"
+		                     "    \"rev\": { \"description\": \"For model\", \"display_description\": \"For users\" },\n"
+		                     "    \"plain\": { \"description\": \"Only\" }\n"
+		                     "  }\n"
+		                     "}\n"_s;
+		QTRY_VERIFY(f.connection.isConnected());
+		f.editor.open(u"/work"_s);
+		QTRY_VERIFY(!f.editor.isLoading());
+
+		QHash<QString, QString> shown;
+		for(const QVariant& item : f.editor.agentOptions())
+		{
+			const QVariantMap m = item.toMap();
+			shown.insert(m.value(u"value"_s).toString(), m.value(u"description"_s).toString());
+		}
+		QCOMPARE(shown.value(u"build"_s), u"Builder UI"_s);
+		QCOMPARE(shown.value(u"plan"_s), u"Planner"_s);
+		QCOMPARE(shown.value(u"rev"_s), u"For users"_s);
+		QCOMPARE(shown.value(u"plain"_s), u"Only"_s);
+		QCOMPARE(shown.value(u"explore"_s), u"Fast read-only exploration"_s);
 	}
 
 	void backendConfigDestructionWhileLoadAndLoadMcpInFlightDoesNotCrash()

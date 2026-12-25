@@ -894,6 +894,16 @@
         <translation>显示在智能体选择器与子会话说明中</translation>
     </message>
     <message>
+        <location filename="../src/app/ConfigAgentsSection.qml" line="564"/>
+        <source>Display description</source>
+        <translation>展示描述</translation>
+    </message>
+    <message>
+        <location filename="../src/app/ConfigAgentsSection.qml" line="565"/>
+        <source>Shown in agent lists instead of Description. Models always receive Description.</source>
+        <translation>在智能体列表中代替“描述”显示。模型始终读取“描述”。</translation>
+    </message>
+    <message>
         <location filename="../src/app/ConfigAgentsSection.qml" line="552"/>
         <source>Default model</source>
         <translation>默认模型</translation>

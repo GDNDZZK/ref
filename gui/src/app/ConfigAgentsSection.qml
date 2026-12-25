@@ -245,6 +245,7 @@ Column {
 				renameInput.errorText = ""
 			}
 			descField.text = strField("description")
+			displayDescField.text = strField("display_description")
 			modeSelect.value = strField("mode")
 			modelSelect.value = strField("model")
 			variantSelect.value = strField("variant")
@@ -324,6 +325,11 @@ Column {
 			if (descField.text !== trimmedDesc) {
 				descField.text = trimmedDesc
 				cardMutate(() => setAgentStringField("description", trimmedDesc))
+			}
+			const trimmedDisplay = displayDescField.text.trim()
+			if (displayDescField.text !== trimmedDisplay) {
+				displayDescField.text = trimmedDisplay
+				cardMutate(() => setAgentStringField("display_description", trimmedDisplay))
 			}
 			if (!optionsEditor.commitPending() || !agentPermEditor.commitPending())
 				return false
@@ -449,6 +455,9 @@ Column {
 					text: {
 						if (section.editor.revision < 0)
 							return ""
+						const shown = card.strField("display_description")
+						if (shown.trim() !== "")
+							return shown
 						const d = card.strField("description")
 						return d !== "" ? d : card.builtinSummary
 					}
@@ -547,6 +556,28 @@ Column {
 						if (text !== trimmed)
 							text = trimmed
 						card.cardMutate(() => card.setAgentStringField("description", trimmed))
+					}
+				}
+			}
+
+			FormRow {
+				label: qsTr("Display description")
+				description: qsTr("Shown in agent lists instead of Description. Models always receive Description.")
+				badge: "display_description"
+				showDivider: true
+				showReset: section.editor.revision >= 0 && section.editor.contains(["agent", card.agentName, "display_description"])
+				onResetClicked: card.resetKey("display_description")
+
+				DialogField {
+					id: displayDescField
+					objectName: "agentDisplayDescField_" + card.agentName
+					width: parent.width
+					onEdited: card.cardMutate(() => card.setAgentStringField("display_description", text.trim() === "" ? "" : text))
+					onEditingFinished: {
+						const trimmed = text.trim()
+						if (text !== trimmed)
+							text = trimmed
+						card.cardMutate(() => card.setAgentStringField("display_description", trimmed))
 					}
 				}
 			}

@@ -168,6 +168,43 @@ describe('Prose config fields preserve trailing spaces during @input and trim on
   })
 })
 
+describe('Agent display_description', () => {
+  it('edits display_description separately and shows it in the custom card header', async () => {
+    let doc: JsonObject = { agent: { reviewer: { description: 'For model' } } }
+    const wrapper = mount(AgentsSection, {
+      props: {
+        doc,
+        'onUpdate:doc': (next: JsonObject) => {
+          doc = next
+          void wrapper.setProps({ doc: next })
+        },
+      },
+      global: i18nGlobal(),
+    })
+    const selector = 'input[aria-label="Display description"]'
+    const agents = () => doc.agent as JsonObject
+
+    // Built-in: trailing space kept while typing, trimmed on blur, description untouched.
+    const buildCard = wrapper.findAll('.card')[0]!
+    await buildCard.get('.expand-btn').trigger('click')
+    await buildCard.get(selector).setValue('Builder UI ')
+    expect(agents().build).toEqual({ display_description: 'Builder UI ' })
+    await buildCard.get(selector).trigger('blur')
+    expect(agents().build).toEqual({ display_description: 'Builder UI' })
+    // Blank removes the key and prunes the empty override.
+    await buildCard.get(selector).setValue('   ')
+    expect(agents().build).toBeUndefined()
+
+    // Custom: header falls back to description, then shows display_description.
+    const customCard = () => wrapper.findAll('.card')[BUILTIN_AGENTS.length]!
+    expect(customCard().get('.card-sub').text()).toBe('For model')
+    await customCard().get('.expand-btn').trigger('click')
+    await customCard().get(selector).setValue('For users')
+    expect(agents().reviewer).toEqual({ description: 'For model', display_description: 'For users' })
+    expect(customCard().get('.card-sub').text()).toBe('For users')
+  })
+})
+
 describe('Opencode alias keys (thinking, modalities.input, spawn)', () => {
   it('clears thinking when toggling or resetting model reasoning, and removes image modality when toggling attachment off', async () => {
     let doc: JsonObject = {

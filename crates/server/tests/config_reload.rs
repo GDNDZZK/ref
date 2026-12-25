@@ -1922,3 +1922,53 @@ async fn get_config_merges_agent_variant_without_overwriting_explicit_hash_varia
         })
     );
 }
+
+#[tokio::test]
+async fn get_config_prefers_agent_display_description() {
+    let dir = temp_dir("cfg-agent-display-desc");
+    let cfg_dir = dir.join("config");
+    let work = dir.join("work");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(
+        cfg_dir.join("ref.json"),
+        serde_json::to_string_pretty(&json!({
+            "agent": {
+                "build": { "display_description": "Builder UI" },
+                "rev": { "description": "For model", "display_description": "For users" },
+                "plain": { "description": "Only", "display_description": "   " }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let cfg_dir_loader = cfg_dir.clone();
+    let mut opts = hub_options(Config::default(), &dir);
+    opts.config_loader = Arc::new(move |cwd| {
+        ref_config::load_in(
+            None,
+            std::slice::from_ref(&cfg_dir_loader),
+            None,
+            cwd,
+            &|_| None,
+        )
+    });
+    let hub = ref_server::Hub::new(opts);
+    let conn = hello_conn(&hub);
+    conn.lock().cwd = work.to_string_lossy().into_owned();
+
+    let cfg_res = call(&hub, &conn, Request::GetConfig { cwd: None }).await;
+    let info: ServerConfigInfo = serde_json::from_value(cfg_res["config"].clone()).unwrap();
+    let desc = |name: &str| {
+        info.agents
+            .iter()
+            .find(|a| a.name == name)
+            .unwrap_or_else(|| panic!("{name} agent"))
+            .description
+            .clone()
+    };
+    assert_eq!(desc("build"), "Builder UI");
+    assert_eq!(desc("rev"), "For users");
+    assert_eq!(desc("plain"), "Only");
+}

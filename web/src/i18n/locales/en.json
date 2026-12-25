@@ -901,6 +901,8 @@
         "addAgent": "Add custom agent",
         "agentNamePlaceholder": "Agent name (e.g. reviewer)",
         "description": "Description",
+        "displayDescription": "Display description",
+        "displayDescriptionDesc": "Shown in agent lists instead of Description. Models always receive Description.",
         "mode": "Mode",
         "model": "Model override",
         "variant": "Default variant",

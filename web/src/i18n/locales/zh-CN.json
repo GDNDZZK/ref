@@ -901,6 +901,8 @@
         "addAgent": "添加自定义智能体",
         "agentNamePlaceholder": "智能体名称（例如 reviewer）",
         "description": "描述",
+        "displayDescription": "展示描述",
+        "displayDescriptionDesc": "在智能体列表中代替“描述”显示。模型始终读取“描述”。",
         "mode": "模式",
         "model": "覆盖模型",
         "variant": "默认变体",

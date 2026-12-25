@@ -421,6 +421,35 @@ mod tests {
     }
 
     #[test]
+    fn agent_list_ignores_display_description() {
+        let dir = std::env::temp_dir().join(format!("ref-disp-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let mut cfg = Config::default();
+        cfg.agents.insert(
+            "build".into(),
+            ref_config::AgentConfig {
+                name: "build".into(),
+                can_spawn: true,
+                creatable: true,
+                description: "Builder".into(),
+                display_description: Some("Shown to users".into()),
+                ..Default::default()
+            },
+        );
+        let parts = build(&PromptInput {
+            cfg: &cfg,
+            agent: "build",
+            cwd: &dir,
+            home: None,
+            mcp_instructions: vec![],
+        });
+        let _ = std::fs::remove_dir_all(dir);
+        let all = parts.join("\n");
+        assert!(all.contains("- build: Builder"));
+        assert!(!all.contains("Shown to users"));
+    }
+
+    #[test]
     fn instructions_stop_at_an_explicit_project_root() {
         let dir = std::env::temp_dir().join(format!("ref-root-{}", crate::util::random_hex(8)));
         std::fs::create_dir_all(dir.join(".git")).unwrap();

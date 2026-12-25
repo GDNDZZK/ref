@@ -514,6 +514,58 @@ fn markdown_agents_and_commands() {
 }
 
 #[test]
+fn agent_display_description() {
+    let fx = Fx::new();
+    fx.write_global_config(
+        r#"{"agent": {
+            "build": {"display_description": "Builder UI"},
+            "rev": {"description": "For model", "display_description": "For users"},
+            "blank": {"description": "Only", "display_description": "  "},
+            "cleared": {"display_description": "Global"},
+            "nulled": {"display_description": "Global"}
+        }}"#,
+    );
+    fx.write(
+        "proj/opencode.json",
+        r#"{"agent": {"cleared": {"display_description": ""}, "nulled": {"display_description": null}}}"#,
+    );
+    fx.write(
+        "proj/.ref/agents/md.md",
+        "---\ndescription: Md model\ndisplay_description: Md users\n---\nBody",
+    );
+    let c = fx.load();
+    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+
+    let build = &c.agents["build"];
+    assert_eq!(build.description, "Default agent with full tool access.");
+    assert_eq!(build.display_description.as_deref(), Some("Builder UI"));
+
+    let rev = &c.agents["rev"];
+    assert_eq!(rev.description, "For model");
+    assert_eq!(rev.display_description.as_deref(), Some("For users"));
+    assert!(
+        !rev.options.contains_key("display_description"),
+        "not a model option"
+    );
+
+    assert_eq!(c.agents["blank"].display_description, None);
+    assert_eq!(
+        c.agents["cleared"].display_description,
+        None,
+        "project \"\" clears global"
+    );
+    assert_eq!(
+        c.agents["nulled"].display_description,
+        None,
+        "project null clears global"
+    );
+
+    let md = &c.agents["md"];
+    assert_eq!(md.description, "Md model");
+    assert_eq!(md.display_description.as_deref(), Some("Md users"));
+}
+
+#[test]
 fn permission_precedence() {
     let fx = Fx::new();
     fx.write_global_config(r#"{"tools": {"webfetch": false, "bash": false}, "permission": {"bash": "ask", "*": "allow"}}"#,

@@ -779,6 +779,7 @@ fn commands(ctx: &mut Ctx, v: Option<&Value>) -> BTreeMap<String, CommandConfig>
 const AGENT_KEYS: &[&str] = &[
     "name",
     "description",
+    "display_description",
     "prompt",
     "model",
     "variant",
@@ -854,6 +855,9 @@ fn agents(
 fn apply_agent(ctx: &mut Ctx, a: &mut AgentConfig, m: &Map<String, Value>, what: &str) {
     if let Some(s) = get_str(m, "description") {
         a.description = s;
+    }
+    if let Some(s) = get_str(m, "display_description") {
+        a.display_description = Some(s).filter(|s| !s.trim().is_empty());
     }
     if let Some(s) = get_str(m, "prompt") {
         a.prompt = s;

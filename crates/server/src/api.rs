@@ -1936,7 +1936,10 @@ async fn config_info(hub: &Arc<Hub>, cwd: &str) -> Result<ServerConfigInfo, Stri
         .filter(|a| !a.hidden)
         .map(|a| AgentInfo {
             name: a.name.clone(),
-            description: a.description.clone(),
+            description: a
+                .display_description
+                .clone()
+                .unwrap_or_else(|| a.description.clone()),
             model: a.model.clone().map(|mut m| {
                 if m.variant.is_none() {
                     m.variant = a.variant.clone();

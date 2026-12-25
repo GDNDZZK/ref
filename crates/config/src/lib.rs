@@ -221,6 +221,9 @@ pub struct ModelConfig {
 pub struct AgentConfig {
     pub name: String,
     pub description: String,
+    /// ref extension `display_description`: shown to users instead of `description`
+    /// (models always get `description`). `Some` is never blank.
+    pub display_description: Option<String>,
     /// Agent prompt (system prompt prefix). Empty = no extra prompt.
     pub prompt: String,
     pub model: Option<ModelRef>,

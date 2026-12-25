@@ -269,6 +269,7 @@ ref 支持三种 API。除非设置了 `api`，否则根据 `npm` 选择：
 "agent": {
   "reviewer": {
     "description": "Reviews diffs and reports problems.",
+    "display_description": "Code reviewer",
     "prompt": "{file:./prompts/reviewer.md}",
     "model": "anthropic/claude-sonnet-4-5",
     "variant": "high",
@@ -288,7 +289,8 @@ ref 支持三种 API。除非设置了 `api`，否则根据 `npm` 选择：
 
 | 字段 | 默认值 | 含义 |
 |---|---|---|
-| `description` | `""` | 显示在智能体列表中，也会提供给能创建会话的智能体，让它们知道何时选用该智能体。 |
+| `description` | `""` | 提供给能创建会话的智能体，让它们知道何时选用该智能体；未设置 `display_description` 时也显示在智能体列表中。 |
+| `display_description` | | **ref** 在 TUI、GUI 和 Web UI 中代替 `description` 显示；模型仍只看到 `description`。为空或仅含空白时回退到 `description`。 |
 | `prompt` | `""` | 智能体提示词，放在系统提示词的开头。通常用 `{file:...}` 把它放在单独的文件里。 |
 | `model`、`variant` | | 使用此智能体的会话的默认模型。 |
 | `temperature`、`top_p` | | 采样参数。 |

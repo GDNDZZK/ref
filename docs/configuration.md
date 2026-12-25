@@ -269,6 +269,7 @@ You can change any built-in agent by defining an agent with the same name; only 
 "agent": {
   "reviewer": {
     "description": "Reviews diffs and reports problems.",
+    "display_description": "Code reviewer",
     "prompt": "{file:./prompts/reviewer.md}",
     "model": "anthropic/claude-sonnet-4-5",
     "variant": "high",
@@ -288,7 +289,8 @@ You can change any built-in agent by defining an agent with the same name; only 
 
 | Field | Default | Meaning |
 |---|---|---|
-| `description` | `""` | Shown in the agent list and to agents that can create sessions, so they know when to use this one. |
+| `description` | `""` | Given to agents that can create sessions, so they know when to use this one. Also shown in the agent list unless `display_description` is set. |
+| `display_description` | | **ref** Shown in the TUI, GUI and Web UI instead of `description`. Models still get `description`. Empty or blank falls back to `description`. |
 | `prompt` | `""` | Agent prompt, placed at the start of the system prompt. `{file:...}` is the usual way to keep it in a separate file. |
 | `model`, `variant` | | Default model for sessions with this agent. |
 | `temperature`, `top_p` | | Sampling parameters. |

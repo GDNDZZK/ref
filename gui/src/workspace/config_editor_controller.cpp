@@ -307,6 +307,17 @@ QVariantMap fileEntryToMap(const proto::ConfigFileEntry& entry)
 	return map;
 }
 
+// User-facing agent description: `display_description` unless blank, else `description` or `fallback`.
+QString agentShownDescription(const OrderedJsonObject& agent, const QString& fallback)
+{
+	const QString display = agent.value(u"display_description"_s).toString();
+	if(!display.trimmed().isEmpty())
+	{
+		return display;
+	}
+	return agent.value(u"description"_s).toString(fallback);
+}
+
 } // namespace
 
 ConfigEditorController::ConfigEditorController(Connection& connection, BackendConfig& backendConfig, QObject* parent)
@@ -1087,7 +1098,7 @@ QVariantList ConfigEditorController::agentOptions() const
 		{
 			continue;
 		}
-		appendAgent(builtin.name, overrideObj.value(u"description"_s).toString(builtin.description));
+		appendAgent(builtin.name, agentShownDescription(overrideObj, builtin.description));
 	}
 
 	for(const OrderedJsonObject::Entry& entry : agentsObj.entries())
@@ -1097,7 +1108,7 @@ QVariantList ConfigEditorController::agentOptions() const
 		{
 			continue;
 		}
-		appendAgent(entry.key, obj.value(u"description"_s).toString());
+		appendAgent(entry.key, agentShownDescription(obj, {}));
 	}
 
 	for(const proto::AgentInfo& agent : m_backendConfig.config().agents)
