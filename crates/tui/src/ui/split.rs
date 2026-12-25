@@ -72,6 +72,11 @@ pub fn root_task(
     Some((root.to_string(), name))
 }
 
+/// A session's place among its siblings: creation time, then id.
+fn creation_key(s: &SessionInfo) -> (i64, &str) {
+    (s.created_at, s.id.as_str())
+}
+
 /// Puts split tiles in reading order so that a task tree reads as one block (the GUI and the Web
 /// UI order theirs the same way). Tiles are grouped by root task, following `parent` through the
 /// live and history sessions whether or not the ancestors have a tile of their own; the groups go
@@ -93,7 +98,6 @@ pub fn order_tiles<'a>(
 ) -> Vec<&'a SessionInfo> {
     let tile_by_id: HashMap<&str, &SessionInfo> =
         tiles.iter().map(|s| (s.id.as_str(), *s)).collect();
-    let creation_key = |s: &SessionInfo| (s.created_at, s.id.as_str());
     // Every tile with its root task and its path.
     let mut placed: Vec<(&str, Vec<(i64, &str)>, &SessionInfo)> = Vec::with_capacity(tiles.len());
     // The creation time of the oldest tile of each root task's group.
@@ -507,7 +511,11 @@ mod tests {
         }
     }
 
-    fn tile_ids(tiles: &[&SessionInfo], live: &[SessionInfo], history: &[SessionInfo]) -> Vec<&str> {
+    fn tile_ids<'a>(
+        tiles: &[&'a SessionInfo],
+        live: &'a [SessionInfo],
+        history: &'a [SessionInfo],
+    ) -> Vec<&'a str> {
         order_tiles(tiles, live, history)
             .into_iter()
             .map(|s| s.id.as_str())

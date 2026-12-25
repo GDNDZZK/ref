@@ -16,7 +16,8 @@ const creationKey = (session: SessionInfo): CreationKey => [session.created_at, 
 // `<` orders strings by UTF-16 code unit, which for the ASCII session ids is the byte order of the
 // TUI and of QString in the GUI.
 function compareIds(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0
+  if (a === b) return 0
+  return a < b ? -1 : 1
 }
 
 function compareCreationKeys(a: CreationKey, b: CreationKey): number {

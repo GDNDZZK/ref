@@ -406,6 +406,39 @@ void Workspace::syncTiles()
 	}
 }
 
+// Orders the tiles again for a change in the known history, which only their order depends on. Which
+// sessions are tiles waits for the next live update: until the backend lists its sessions again, the
+// directory still counts a session that was just put in the background as attached.
+void Workspace::reorderTiles()
+{
+	if(!m_split)
+	{
+		return;
+	}
+	const QList<ChatSession*> current = m_tiles.tiles();
+	QList<const refgui::proto::SessionInfo*> infos;
+	QStringList currentIds;
+	for(const ChatSession* tile : current)
+	{
+		infos.append(&tile->controllerInfo());
+		currentIds.append(tile->sessionId());
+	}
+	const QStringList ordered = orderTileIds(infos, m_directory);
+	if(ordered == currentIds)
+	{
+		return;
+	}
+	QList<ChatSession*> tiles;
+	tiles.reserve(ordered.size());
+	for(const QString& id : ordered)
+	{
+		tiles.append(findSession(id));
+	}
+	m_tiles.setTiles(tiles);
+	m_directory.live().setTileIds(ordered);
+	emit visibleSessionIdsChanged();
+}
+
 void Workspace::drainTileAttachQueue()
 {
 	while(m_split && m_tileAttaching.size() < MaxConcurrentTileAttaches && !m_tileAttachQueue.isEmpty())

@@ -406,6 +406,7 @@ private:
 	QCoro::Task<> zoomTask(QString sessionId);
 	QCoro::Task<> unzoomTask();
 	void syncTiles();
+	void reorderTiles();
 	void drainTileAttachQueue();
 	QStringList backgroundTileIds() const;
 	QStringList wantedTileIds() const;
