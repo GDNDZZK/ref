@@ -10870,33 +10870,35 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 		});
 		return spawnBlock != nullptr;
 	}());
+
+	// The goal is this session's own, not the sender's: a spawn message gets the same chip outside
+	// the bubble as a human message, with no header icon and no embedded card.
 	QQuickItem* spawnIndicator = findByName(spawnBlock, u"goalContextIndicator"_s);
-	QQuickItem* spawnHeaderIcon = findByName(spawnBlock, u"sessionHeaderGoalIcon"_s);
-	QQuickItem* spawnToggle = findByName(spawnBlock, u"sessionMessageToggle"_s);
-	QVERIFY(spawnIndicator && spawnHeaderIcon && spawnToggle);
-	QVERIFY(!spawnIndicator->isVisible());
-	QVERIFY(spawnHeaderIcon->isVisible());
+	QQuickItem* spawnToggle = findByName(spawnBlock, u"goalContextToggle"_s);
+	QQuickItem* spawnPanel = findByName(spawnBlock, u"goalContextPanel"_s);
+	QVERIFY(spawnIndicator && spawnToggle && spawnPanel);
+	QVERIFY(spawnIndicator->isVisible());
+	QVERIFY(!spawnPanel->isVisible());
+	QCOMPARE(findByName(spawnBlock, u"sessionHeaderGoalIcon"_s), nullptr);
 	QCOMPARE(findByName(spawnBlock, u"embeddedGoalSection"_s), nullptr);
 	QCOMPARE(findByName(spawnBlock, u"goalContextText"_s), nullptr);
-
 	QTRY_VERIFY(spawnBlock->height() > 0.0);
-	const qreal spawnHeaderHeight = spawnBlock->height();
-	QVERIFY(QMetaObject::invokeMethod(spawnBlock, "toggleExpanded"));
-	QQuickItem* embeddedSection = nullptr;
+
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, spawnToggle->mapToScene(QPointF(spawnToggle->width() / 2.0, spawnToggle->height() / 2.0)).toPoint());
 	QList<QQuickItem*> spawnGoalProses;
 	QList<QQuickItem*> spawnGoalPaths;
 	QList<QQuickItem*> spawnGoalEntries;
 	QTRY_VERIFY([&] {
-		embeddedSection = findByName(spawnBlock, u"embeddedGoalSection"_s);
 		spawnGoalProses = findAllVisibleByName(spawnBlock, u"goalContextText"_s);
 		spawnGoalPaths = findAllVisibleByName(spawnBlock, u"goalEntryPath"_s);
 		spawnGoalEntries = findAllVisibleByName(spawnBlock, u"goalEntry"_s);
-		return embeddedSection && embeddedSection->isVisible()
+		return spawnPanel->isVisible()
 		       && spawnGoalProses.size() == 1
 		       && spawnGoalPaths.size() == 2
 		       && spawnGoalEntries.size() == 3;
 	}());
-	QVERIFY(!spawnIndicator->isVisible());
+	// Opening the chip leaves the message itself folded.
+	QVERIFY(!spawnBlock->property("expanded").toBool());
 	QCOMPARE(spawnGoalPaths.at(0)->property("text").toString(), u"/repo/spec&plan.md"_s);
 	QCOMPARE(spawnGoalPaths.at(1)->property("text").toString(), u"/repo/empty.md"_s);
 	QCOMPARE(spawnGoalEntries.at(0)->property("foldable").toBool(), false);
@@ -10917,17 +10919,22 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 	QVERIFY(spawnTextDoc && spawnTextDoc->textDocument());
 	QTRY_VERIFY(hasBold(spawnTextDoc->textDocument(), u"Important"_s));
 
-	// Wait for sessionBody's open animation to settle so spawnBlock->height() reflects the expanded body.
-	QTRY_VERIFY(embeddedSection->height() > 0.0 && !spawnBlock->property("folding").toBool() && spawnBlock->height() > spawnHeaderHeight);
-	const qreal collapsedEmbeddedHeight = embeddedSection->height();
+	const qreal collapsedPanelHeight = spawnPanel->height();
 	const qreal collapsedSpawnHeight = spawnBlock->height();
 	QVERIFY(spawnGoalEntries.at(1)->setProperty("expanded", true));
 	QTRY_VERIFY([&] {
 		spawnGoalProses = findAllVisibleByName(spawnBlock, u"goalContextText"_s);
 		return spawnGoalProses.size() == 2
-		       && embeddedSection->height() > collapsedEmbeddedHeight
+		       && spawnPanel->height() > collapsedPanelHeight
 		       && spawnBlock->height() > collapsedSpawnHeight;
 	}());
+
+	// Unfolding the message keeps the chip in place and the card open.
+	QVERIFY(QMetaObject::invokeMethod(spawnBlock, "toggleExpanded"));
+	QTRY_VERIFY(spawnBlock->property("expanded").toBool() && !spawnBlock->property("folding").toBool());
+	QTRY_VERIFY(findAllVisibleByName(spawnBlock, u"goalContextText"_s).size() == 2);
+	QVERIFY(spawnIndicator->isVisible());
+	QCOMPARE(findByName(spawnBlock, u"embeddedGoalSection"_s), nullptr);
 	QVERIFY2(warningSpy.isEmpty(), "Goal injection panel emitted QML warnings");
 }
 

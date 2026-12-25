@@ -644,7 +644,6 @@ Block {
 				readonly property real sessionRightWidth: sessionChevron.implicitWidth
 					+ (sessionCopy.visible ? sessionCopy.implicitWidth + 8 : 0)
 					+ (sessionTime.visible ? sessionTime.implicitWidth + 8 : 0)
-					+ (sessionGoalIcon.visible ? sessionGoalIcon.width + 8 : 0)
 				readonly property real maxHeaderRowWidth: Math.max(0, width - sessionRightWidth - 8)
 				readonly property real maxSenderWidth: Math.max(
 					0,
@@ -771,43 +770,6 @@ Block {
 						top: parent.top
 						bottom: parent.bottom
 					}
-
-					Item {
-						id: sessionGoalIcon
-						objectName: "sessionHeaderGoalIcon"
-						property bool tipWanted: false
-						visible: block.hasGoalContext
-						anchors {
-							right: sessionTime.visible ? sessionTime.left : (sessionCopy.visible ? sessionCopy.left : sessionChevron.left)
-							rightMargin: 8
-							verticalCenter: parent.verticalCenter
-						}
-						width: 16
-						height: 16
-						opacity: 0.75
-
-						Icon {
-							anchors.centerIn: parent
-							name: "todo"
-							size: 16
-							color: Theme.textMuted
-						}
-						HoverHandler {
-							id: sessionGoalHover
-							onHoveredChanged: {
-								if (hovered)
-									sessionGoalIcon.tipWanted = true
-							}
-						}
-						Loader {
-							active: block.hasGoalContext && sessionGoalIcon.tipWanted
-							sourceComponent: PlainToolTip {
-								parent: sessionGoalIcon
-								visible: block.hasGoalContext && sessionGoalHover.hovered
-								text: block.goalSummaryLabel
-							}
-						}
-					}
 					Text {
 						id: sessionTime
 						textFormat: Text.PlainText
@@ -876,13 +838,6 @@ Block {
 						id: sessionBodyColumn
 						width: sessionBodyLoader.width
 						spacing: 8
-
-						Loader {
-							width: sessionBodyColumn.width
-							visible: block.hasGoalContext
-							active: block.hasGoalContext
-							sourceComponent: embeddedGoalComponent
-						}
 
 						RichContent {
 							contentWidth: sessionBodyColumn.width
@@ -1116,7 +1071,7 @@ Block {
 		Column {
 			id: goalIndicator
 			objectName: "goalContextIndicator"
-			visible: block.hasGoalContext && !block.isSessionMessage && !block.isCompaction
+			visible: block.hasGoalContext && !block.isCompaction
 			width: parent.width
 			spacing: 4
 
