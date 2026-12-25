@@ -506,12 +506,12 @@ mod tests {
     #[test]
     fn classify_text_frame_reads_the_hello_restore_offer() {
         const RESULT_PREFIX: &str =
-            r#"{"kind":"response","id":18446744073709551615,"ok":true,"result":{"#;
-        let hello = |result: &str| format!("{RESULT_PREFIX}{result}}}");
+            r#"{"kind":"response","id":18446744073709551615,"ok":true,"result":"#;
+        let hello = |result: &str| format!("{RESULT_PREFIX}{result}}}}}");
 
-        let null = hello(r#""protocol":5,"restore_offer":null}"#);
-        let offered = hello(r#""protocol":5,"restore_offer":{"sessions":[],"viewed":"ses_a"}"#);
-        let malformed = hello(r#""protocol":5,"restore_offer":{"viewed":"ses_a"}"#);
+        let null = hello(r#"{"protocol":5,"restore_offer":null}"#);
+        let offered = hello(r#"{"protocol":5,"restore_offer":{"sessions":[],"viewed":"ses_a"}}"#);
+        let malformed = hello(r#"{"protocol":5,"restore_offer":{"viewed":"ses_a"}}"#);
 
         // Null: nothing to restore.
         assert!(matches!(
