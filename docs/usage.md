@@ -39,6 +39,8 @@ When you start `ref`, it resolves the backend from `--server`, then any saved de
 - Sessions are saved in `~/.local/share/ref/sessions/`. `ctrl+x l` lists live sessions and history; opening an old one loads it again.
 - Several windows can show the same session at the same time.
 
+When the backend stops while sessions are open—a crash, a power loss, or `ref-server --stop`—the next one offers to bring them back. The TUI shows a line above the input box, `Restore 3 sessions from last time? (1 interrupted)  [Restore]  [Ignore]` (click the buttons, or run `/restore` / `/restore ignore`); the GUI and Web UI show a card under *Running* in the sidebar. **Restore** loads every offered session: a session that was busy gets a reminder that its last turn was cut off and starts a new turn; tool calls that were still running appear as cancelled and are not rerun, though they may have partly run—check before repeating them. Idle sessions simply come back. **Ignore** leaves them in history. Either answer ends the offer for every frontend, as does opening or creating any session; a view that still shows an offered session attaches it first when you send a prompt in it (in the GUI also when you change one of its settings), which ends the offer too. After a restore, a window with nothing open shows the session some frontend had in front when the backend stopped. Sessions that could not be restored are listed in an error message.
+
 ## The screen
 
 - **Welcome screen / Transcript**: when no session is open, shows the current directory, active backend summary, and a clickable `Switch Backend…` button; when a session is open, shows your prompts, the model's replies, reasoning and tool calls.
@@ -123,6 +125,7 @@ Other keys: `ctrl+p` opens the command palette, `tab` cycles agents, `ctrl+t` cy
 | `/retry` | Retry immediately (skip the retry backoff wait; clicking the retrying status line does the same) |
 | `/stash [name]` | Stash all live sessions into a new group (TUI, `ref-gui`, and `ref-web`) |
 | `/stashed` (`/groups`, `/stash-groups`) | Open the Stash Groups manager (`ref-web` uses `/stashed` or `/groups`) |
+| `/restore [ignore]` | Restore the sessions that were open when the backend stopped, or ignore them (TUI; the GUI and Web UI have a card for it) |
 | `/backend` (`/server`) | Switch backend connection interactively, or pass `auto` / `URL [TOKEN]` temporarily in TUI |
 | `/window [N\|reset]` | Set resident message window size in TUI (`50` default, `0` = unlimited / load all), saved in `tui.json` |
 | `/jump <N\|first\|last>` (`/j`, `/goto`) | Jump to message `N` (1-based), `first` (`top`), or `last` (`end`) |
