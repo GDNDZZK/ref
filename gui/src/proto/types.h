@@ -691,6 +691,26 @@ struct HistoryChangedFrame
 	std::optional<int> total{};
 };
 
+struct RestoreCandidate
+{
+	SessionInfo info;
+	bool interrupted = false; // restoring also sends it a reminder and starts a turn
+};
+
+// The sessions that were open when ref-server last stopped.
+struct RestoreOffer
+{
+	QList<RestoreCandidate> sessions{};
+	std::optional<QString> viewed{}; // the session to open once they are restored
+};
+
+// `offer` is nullopt once it was answered or dropped; `restoredIds` came back with the answer.
+struct RestoreOfferFrame
+{
+	std::optional<RestoreOffer> offer{};
+	QStringList restoredIds{};
+};
+
 struct UpdateStatusInfo
 {
 	QString currentVersion;
@@ -750,7 +770,7 @@ struct UpdateApplyingFrame
 	bool relaunch = false;
 };
 
-using ServerFrame = std::variant<ResponseFrame, EventFrame, SessionsFrame, ToastFrame, NotifyFrame, ConfigChangedFrame, GroupsChangedFrame, HistoryChangedFrame, UpdateStatusFrame, UpdateApplyingFrame>;
+using ServerFrame = std::variant<ResponseFrame, EventFrame, SessionsFrame, ToastFrame, NotifyFrame, ConfigChangedFrame, GroupsChangedFrame, HistoryChangedFrame, UpdateStatusFrame, UpdateApplyingFrame, RestoreOfferFrame>;
 
 // ---- Results of requests --------------------------------------------------------------
 
@@ -759,6 +779,7 @@ struct HelloResult
 	QString serverVersion;
 	int protocol = 1; // older backends do not report it
 	bool readonly = false;
+	std::optional<RestoreOffer> restoreOffer{};
 };
 
 struct PromptResult

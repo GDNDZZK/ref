@@ -1,0 +1,18 @@
+{
+  "kind": "response",
+  "id": 73,
+  "ok": true,
+  "result": {
+    "restored_ids": [
+      "ses_a1b2c3d4"
+    ],
+    "failed": [
+      {
+        "session_id": "ses_e5f6a7b8",
+        "name": "docs",
+        "error": "Session not found: ses_e5f6a7b8"
+      }
+    ]
+  },
+  "error": null
+}

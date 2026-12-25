@@ -223,6 +223,7 @@ export class RefConnection {
       case 'history_changed':
       case 'update_status':
       case 'update_applying':
+      case 'restore_offer':
         for (const listener of [...this.frameListeners]) this.callListener(() => listener(frame))
         return
       default:

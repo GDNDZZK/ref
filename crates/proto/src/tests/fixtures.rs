@@ -733,6 +733,10 @@ fn requests() -> Samples<ClientFrame> {
             ),
         ),
         ("ack_updated", frame(67, Request::AckUpdated)),
+        (
+            "answer_restore",
+            frame(73, Request::AnswerRestore { accept: true }),
+        ),
     ]
 }
 
@@ -743,6 +747,34 @@ fn response(id: u64, result: Value) -> ServerFrame {
         result,
         error: None,
         code: None,
+    }
+}
+
+const IDLE_CANDIDATE_ID: &str = "ses_e5f6a7b8";
+
+fn restore_offer() -> RestoreOffer {
+    // Read from disk: open when the server stopped, not live now.
+    let stored = SessionInfo {
+        closed_at: None,
+        ..closed_info()
+    };
+    let idle = SessionInfo {
+        id: IDLE_CANDIDATE_ID.into(),
+        name: "docs".into(),
+        ..stored.clone()
+    };
+    RestoreOffer {
+        sessions: vec![
+            RestoreCandidate {
+                info: stored,
+                interrupted: true,
+            },
+            RestoreCandidate {
+                info: idle,
+                interrupted: false,
+            },
+        ],
+        viewed: Some(SESSION_ID.into()),
     }
 }
 
@@ -766,6 +798,7 @@ fn hello_result() -> Value {
         "protocol": PROTOCOL_VERSION,
         "instance": instance,
         "cwd": PROJECT_DIR,
+        "restore_offer": restore_offer(),
     })
 }
 
@@ -1192,6 +1225,34 @@ fn server_frames() -> Samples<ServerFrame> {
                 to_version: "0.2.7".into(),
                 relaunch: true,
             },
+        ),
+        (
+            "restore_offer",
+            ServerFrame::RestoreOffer {
+                offer: Some(restore_offer()),
+                restored_ids: Vec::new(),
+            },
+        ),
+        (
+            "restore_offer_cleared",
+            ServerFrame::RestoreOffer {
+                offer: None,
+                restored_ids: vec![SESSION_ID.into()],
+            },
+        ),
+        (
+            "response_answer_restore",
+            response(
+                73,
+                json!({
+                    "restored_ids": [SESSION_ID],
+                    "failed": [{
+                        "session_id": IDLE_CANDIDATE_ID,
+                        "name": "docs",
+                        "error": "Session not found: ses_e5f6a7b8",
+                    }],
+                }),
+            ),
         ),
     ]
 }

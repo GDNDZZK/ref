@@ -238,6 +238,37 @@ ReleaseListPage readReleaseListPage(const Fields& fields)
 	                       .includePrerelease = fields.booleanOr("include_prerelease"_L1, false)};
 }
 
+RestoreCandidate readRestoreCandidate(const Fields& fields)
+{
+	return {.info = readSessionInfo(fields.child("info"_L1)), .interrupted = fields.boolean("interrupted"_L1)};
+}
+
+std::optional<RestoreOffer> readRestoreOffer(const Fields& fields, QLatin1StringView key)
+{
+	const std::optional<Fields> offer = fields.optionalChild(key);
+	if(!offer)
+	{
+		return std::nullopt;
+	}
+	return RestoreOffer{.sessions = offer->list<RestoreCandidate>("sessions"_L1, readRestoreCandidate),
+	                    .viewed = offer->optionalString("viewed"_L1)};
+}
+
+QStringList readStrings(const Fields& fields, QLatin1StringView key)
+{
+	QStringList strings;
+	const QJsonArray array = fields.arrayOrEmpty(key);
+	for(qsizetype i = 0; i < array.size(); ++i)
+	{
+		if(!array.at(i).isString())
+		{
+			fail(fields.childPath(key) + u"[%1]"_s.arg(i), u"expected a string"_s);
+		}
+		strings.append(array.at(i).toString());
+	}
+	return strings;
+}
+
 ServerFrame readServerFrame(const Fields& fields)
 {
 	const QString kind = fields.string("kind"_L1);
@@ -271,17 +302,7 @@ ServerFrame readServerFrame(const Fields& fields)
 	}
 	if(kind == "config_changed"_L1)
 	{
-		QStringList warnings;
-		const QJsonArray array = fields.arrayOrEmpty("warnings"_L1);
-		for(qsizetype i = 0; i < array.size(); ++i)
-		{
-			if(!array.at(i).isString())
-			{
-				fail(fields.childPath("warnings"_L1) + u"[%1]"_s.arg(i), u"expected a string"_s);
-			}
-			warnings.append(array.at(i).toString());
-		}
-		return ConfigChangedFrame{.warnings = std::move(warnings)};
+		return ConfigChangedFrame{.warnings = readStrings(fields, "warnings"_L1)};
 	}
 	if(kind == "groups_changed"_L1)
 	{
@@ -313,6 +334,11 @@ ServerFrame readServerFrame(const Fields& fields)
 		return UpdateApplyingFrame{.fromVersion = fields.string("from_version"_L1),
 		                           .toVersion = fields.string("to_version"_L1),
 		                           .relaunch = fields.booleanOr("relaunch"_L1, false)};
+	}
+	if(kind == "restore_offer"_L1)
+	{
+		return RestoreOfferFrame{.offer = readRestoreOffer(fields, "offer"_L1),
+		                         .restoredIds = readStrings(fields, "restored_ids"_L1)};
 	}
 	failUnknown(fields.childPath("kind"_L1), u"unknown frame kind \"%1\""_s.arg(kind));
 }
@@ -354,7 +380,8 @@ Parsed<HelloResult> parseHelloResult(const QJsonObject& result)
 		const json::Fields fields(result, u"hello"_s);
 		return HelloResult{.serverVersion = fields.string("server_version"_L1),
 		                   .protocol = static_cast<int>(fields.integerOr("protocol"_L1, 1)),
-		                   .readonly = fields.booleanOr("readonly"_L1, false)};
+		                   .readonly = fields.booleanOr("readonly"_L1, false),
+		                   .restoreOffer = json::readRestoreOffer(fields, "restore_offer"_L1)};
 	});
 }
 

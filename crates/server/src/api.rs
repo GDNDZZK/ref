@@ -714,6 +714,10 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             let status = hub.update.ack_updated(hub, is_local);
             Ok(json!({ "status": status }))
         }
+        Request::AnswerRestore { .. } => Err(ApiError::coded(
+            ref_proto::ERR_NO_RESTORE_OFFER,
+            "Nothing to restore.",
+        )),
     }
 }
 

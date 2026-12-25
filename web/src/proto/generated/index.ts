@@ -32,6 +32,8 @@ export type { QuestionRequest } from "./QuestionRequest";
 export type { ReleaseListPage } from "./ReleaseListPage";
 export type { ReleaseSummary } from "./ReleaseSummary";
 export type { Request } from "./Request";
+export type { RestoreCandidate } from "./RestoreCandidate";
+export type { RestoreOffer } from "./RestoreOffer";
 export type { Role } from "./Role";
 export type { ServerConfigInfo } from "./ServerConfigInfo";
 export type { ServerFrame } from "./ServerFrame";

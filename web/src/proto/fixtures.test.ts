@@ -51,6 +51,7 @@ const SERVER_FRAME_KINDS = {
   history_changed: 0,
   update_status: 0,
   update_applying: 0,
+  restore_offer: 0,
 } satisfies Record<ServerFrame['kind'], 0>
 const HISTORY_CHANGE_KINDS = {
   upserted: 0,
@@ -130,6 +131,7 @@ const REQUEST_OPS = [
   'get_release_notes',
   'apply_update',
   'ack_updated',
+  'answer_restore',
 ] satisfies ClientFrame['op'][]
 describe('request samples', () => {
   const samples = fixtures<ClientFrame>('request')

@@ -54,6 +54,7 @@ pub const ERR_NOT_FOUND: &str = "not_found";
 pub const ERR_DIR_NOT_FOUND: &str = "dir_not_found";
 pub const ERR_PROTOCOL_MISMATCH: &str = "protocol_mismatch";
 pub const ERR_READ_ONLY: &str = "read_only";
+pub const ERR_NO_RESTORE_OFFER: &str = "no_restore_offer";
 fn home_from(
     home_env: Option<std::ffi::OsString>,
     os_home: impl FnOnce() -> Option<std::path::PathBuf>,
@@ -1289,6 +1290,8 @@ pub const PEER_COMMAND_OUTBOX: &str = "peers-outbox";
 #[ts(optional_fields = nullable)]
 pub enum Request {
     /// Must be the first frame. Registers the frontend and its working directory.
+    /// -> `{server_version, protocol, instance, cwd, readonly?, restore_offer?}`
+    /// (`restore_offer`: `RestoreOffer | null`, absent on read-only connections).
     Hello {
         client: String,
         version: u32,
@@ -1772,6 +1775,11 @@ pub enum Request {
     },
     // Clear the post-update banner marker (`just_updated_from`). -> `{status: UpdateStatusInfo}`
     AckUpdated,
+    /// Restore (`accept`) or drop the sessions of the `RestoreOffer`.
+    /// -> `{restored_ids: [String], failed: [{session_id, name, error}]}`: `failed` lists the
+    /// sessions that could not be restored, and why. Fails with `ERR_NO_RESTORE_OFFER` when there
+    /// is no offer (any more).
+    AnswerRestore { accept: bool },
 }
 
 // ---------------------------------------------------------------------------
@@ -1848,6 +1856,13 @@ pub enum ServerFrame {
         to_version: String,
         relaunch: bool,
     },
+    /// The restore offer changed (sent to every client). `offer: null`: it was answered or
+    /// dropped, and `restored_ids` are the sessions the answer brought back.
+    RestoreOffer {
+        offer: Option<RestoreOffer>,
+        #[serde(default)]
+        restored_ids: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -1857,6 +1872,26 @@ pub enum HistoryChange {
     Deleted { session_id: String },
     Pinned { session: SessionInfo },
     Reload,
+}
+
+/// Sessions that were open when ref-server last stopped, offered back until the user answers
+/// (`Request::AnswerRestore`) or another session goes live.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct RestoreOffer {
+    pub sessions: Vec<RestoreCandidate>,
+    /// The session a frontend last attached in the foreground, when it is one of `sessions`:
+    /// a client without a view of its own opens it once the sessions are restored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub viewed: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct RestoreCandidate {
+    pub info: SessionInfo,
+    /// Was working, waiting for permission / an answer, or had queued messages when the server
+    /// stopped: restoring sends it a reminder and starts a turn. Otherwise it only comes back.
+    pub interrupted: bool,
 }
 
 // Update phase reported in UpdateStatusInfo.

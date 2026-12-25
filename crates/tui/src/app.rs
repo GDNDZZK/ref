@@ -1533,6 +1533,8 @@ impl App {
                     self.on_update_applying(from_version, to_version, relaunch);
                 }
             }
+            // The TUI does not show restore offers yet.
+            ServerFrame::RestoreOffer { .. } => {}
         }
     }
 
