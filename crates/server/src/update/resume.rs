@@ -20,7 +20,7 @@ const RESUME_FILE: &str = "update-resume.json";
 const RESULT_FILE: &str = "update-result.json";
 
 const UPDATE_CONTINUE_REMINDER: &str = "[Reminder] This session was paused for a ref update restart and has been restored. Check the current state and continue your work from where you left off.";
-const STOPPED_CONTINUE_REMINDER: &str = "[Reminder] ref-server stopped while this session was working, and the session has been restored. Tool calls that were still running are marked cancelled and were not run again; they may have partly or fully run. Check the current state before you continue from where you left off.";
+const STOPPED_TOOLS_NOTE: &str = "Tool calls that were still running are marked cancelled and were not run again; they may have partly or fully run.";
 
 /// Why a restored session was interrupted; picks the reminder it gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -354,14 +354,16 @@ pub(crate) fn resume_by_kind(
         }
         ResumeKind::Continue => match cause {
             RestartCause::Update => UPDATE_CONTINUE_REMINDER.to_string(),
-            RestartCause::Stopped => STOPPED_CONTINUE_REMINDER.to_string(),
+            RestartCause::Stopped => format!(
+                "[Reminder] ref-server stopped while this session was working, and the session has been restored. {STOPPED_TOOLS_NOTE} Check the current state before you continue from where you left off."
+            ),
         },
         ResumeKind::Reprompt { wait_kind, detail } => match cause {
             RestartCause::Update => format!(
                 "[Reminder] This session was paused for a ref update restart while waiting for user input ({wait_kind}: {detail}). Re-issue the pending {wait_kind} request for confirmation without skipping it."
             ),
             RestartCause::Stopped => format!(
-                "[Reminder] ref-server stopped while this session was waiting for user input ({wait_kind}: {detail}), and the session has been restored. Re-issue the pending {wait_kind} request for confirmation without skipping it."
+                "[Reminder] ref-server stopped while this session was waiting for user input ({wait_kind}: {detail}), and the session has been restored. {STOPPED_TOOLS_NOTE} Check the current state before you continue from where you left off. Re-issue the pending {wait_kind} request for confirmation without skipping it."
             ),
         },
     };
@@ -897,6 +899,10 @@ mod tests {
             let sent = sent.expect("a reminder was sent");
             assert!(sent.starts_with(crate::session::REMINDER_PREFIX), "{sent}");
             assert!(sent.contains(expected), "{sent}");
+            if cause == RestartCause::Stopped {
+                // Both stopped reminders warn about the cancelled tool calls.
+                assert!(sent.contains(STOPPED_TOOLS_NOTE), "{sent}");
+            }
         }
 
         let idle = test_session("ses_idle", &cwd, SessionStatus::Idle, vec![]);
