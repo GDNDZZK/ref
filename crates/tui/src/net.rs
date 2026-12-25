@@ -468,6 +468,7 @@ pub async fn run_with_control(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn classify_text_frame_surfaces_invalid_and_ignores_unknown_variant() {
@@ -505,15 +506,18 @@ mod tests {
 
     #[test]
     fn classify_text_frame_reads_the_hello_restore_offer() {
-        const RESULT_PREFIX: &str =
-            r#"{"kind":"response","id":18446744073709551615,"ok":true,"result":"#;
-        let hello = |result: &str| format!("{RESULT_PREFIX}{result}}}}}");
-
-        let null = hello(r#"{"protocol":5,"restore_offer":null}"#);
-        let offered = hello(r#"{"protocol":5,"restore_offer":{"sessions":[],"viewed":"ses_a"}}"#);
-        let malformed = hello(r#"{"protocol":5,"restore_offer":{"viewed":"ses_a"}}"#);
+        let hello = |restore_offer: serde_json::Value| {
+            let frame = json!({
+                "kind": "response",
+                "id": HELLO_ID,
+                "ok": true,
+                "result": {"protocol": 5, "restore_offer": restore_offer},
+            });
+            frame.to_string()
+        };
 
         // Null: nothing to restore.
+        let null = hello(json!(null));
         assert!(matches!(
             classify_text_frame(&null),
             Ok(Some(Incoming::HelloAccepted {
@@ -522,6 +526,7 @@ mod tests {
             }))
         ));
 
+        let offered = hello(json!({"sessions": [], "viewed": "ses_a"}));
         let offer = RestoreOffer {
             sessions: Vec::new(),
             viewed: Some("ses_a".into()),
@@ -535,6 +540,7 @@ mod tests {
         ));
 
         // A malformed offer is a malformed frame, not a missing one.
+        let malformed = hello(json!({"viewed": "ses_a"}));
         assert!(classify_text_frame(&malformed).is_err());
     }
 }
