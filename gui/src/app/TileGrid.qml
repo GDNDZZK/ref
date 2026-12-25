@@ -125,6 +125,8 @@ Item {
 		contentHeight: grid.zoomed ? Math.max(grid.gridHeight, flick.contentY + height) : grid.gridHeight
 		interactive: !grid.zoomed
 		boundsBehavior: Flickable.StopAtBounds
+		// Mouse drags belong to the tiles, else the grid steals them; wheel, touchpad and touch still scroll.
+		acceptedButtons: Qt.NoButton
 
 		ScrollBar.vertical: ThemedScrollBar {
 			visible: !grid.zoomed

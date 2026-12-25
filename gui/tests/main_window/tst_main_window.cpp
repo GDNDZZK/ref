@@ -1080,6 +1080,7 @@ private slots:
 	void mainWindowInstantiatesFramelessAndBlocksModalWheel();
 	void tileHeaderInsetsAndRoundsInsideFrameBorder();
 	void splitViewQuickToggleKeepsTilesOnTheGrid();
+	void splitViewMouseDragOnATileScrollBarLeavesTheGridInPlace();
 	void sidebarFolderButtonDoesNotTriggerNewSession();
 	void standaloneDialogHostBlocksWheelEvents();
 	void statusLineRetryTooltipShowsFullErrorWithoutWarnings();
@@ -1417,6 +1418,94 @@ void TestMainWindow::splitViewQuickToggleKeepsTilesOnTheGrid()
 	}());
 
 	QVERIFY(warningSpy.isEmpty());
+}
+
+void TestMainWindow::splitViewMouseDragOnATileScrollBarLeavesTheGridInPlace()
+{
+	MainFixture f;
+	f.stub.add(u"ses_c"_s, 3); // a second tile, so the grid scrolls
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	window->resize(900, 460);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+
+	f.workspace->toggleSplit();
+	QTRY_VERIFY(f.workspace->isSplitView());
+	QQuickItem* tileGrid = findByTypePrefix(window->contentItem(), "TileGrid");
+	QVERIFY(tileGrid);
+	QQuickItem* flick = findByTypePrefix(tileGrid, "QQuickFlickable");
+	QVERIFY(flick);
+	QQuickItem* tileB = nullptr;
+	QTRY_VERIFY([&] {
+		QList<QQuickItem*> tiles;
+		collectTiles(tileGrid, tiles);
+		for(QQuickItem* tile : tiles)
+		{
+			if(tile->property("sessionId").toString() == u"ses_b"_s && tile->property("arrived").toBool())
+			{
+				tileB = tile;
+			}
+		}
+		return tiles.size() == 2 && tileB != nullptr && flick->property("contentHeight").toReal() > flick->height() + 150.0;
+	}());
+
+	QQuickItem* chat = findByTypePrefix(tileB, "ChatView");
+	QVERIFY(chat);
+	QQuickItem* scrollBar = findItem(chat, [](QQuickItem* item) { return item->objectName() == u"chatScrollBar"_s; });
+	QVERIFY(scrollBar);
+	QQuickItem* handle = findByTypePrefix(scrollBar, "ScrollHandle");
+	QVERIFY(handle);
+	QTRY_VERIFY(handle->height() > 2.0 && qAbs(scrollBar->property("displayFraction").toReal() - 1.0) < 0.001);
+	QTRY_VERIFY(chat->property("contentY").toReal() > chat->property("minContentY").toReal() + 200.0);
+
+	// Away from both ends, so the grid could follow a drag either way.
+	constexpr qreal GridY = 100.0;
+	flick->setProperty("contentY", GridY);
+	const qreal chatEndY = chat->property("contentY").toReal();
+
+	const QPoint grab = handle->mapToScene(QPointF(handle->width() / 2.0, handle->height() / 2.0)).toPoint();
+	QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, grab);
+	for(const int distance : {30, 60, 90}) // several moves past the drag threshold
+	{
+		QTest::mouseMove(window, grab - QPoint(0, distance));
+	}
+	QVERIFY(scrollBar->property("pressed").toBool());
+	QCOMPARE(flick->property("contentY").toReal(), GridY);
+	QVERIFY(chat->property("contentY").toReal() < chatEndY - 100.0);
+	QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, grab - QPoint(0, 90));
+	QCOMPARE(flick->property("contentY").toReal(), GridY);
+
+	// Touch swipes and the wheel still scroll the grid, here from its left padding.
+	const QPoint padding = flick->mapToScene(QPointF(tileGrid->property("padding").toInt() / 2.0, flick->height() / 2.0)).toPoint();
+	const std::unique_ptr<QPointingDevice> touchScreen(QTest::createTouchDevice());
+	QTest::touchEvent(window, touchScreen.get()).press(0, padding, window);
+	for(const int distance : {30, 60, 90})
+	{
+		QTest::touchEvent(window, touchScreen.get()).move(0, padding - QPoint(0, distance), window);
+	}
+	QTest::touchEvent(window, touchScreen.get()).release(0, padding - QPoint(0, 90), window);
+	QVERIFY(flick->property("contentY").toReal() > GridY);
+	QTRY_VERIFY(!flick->property("moving").toBool());
+
+	const qreal swipedY = flick->property("contentY").toReal();
+	QWheelEvent wheelUp(padding, window->mapToGlobal(QPointF(padding)), QPoint(), QPoint(0, 120),
+	                    Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+	QCoreApplication::sendEvent(window, &wheelUp);
+	QTRY_VERIFY(flick->property("contentY").toReal() < swipedY);
+
+	QVERIFY2(warningSpy.isEmpty(), "Split view scroll gestures emitted QML warnings");
 }
 
 void TestMainWindow::sidebarFolderButtonDoesNotTriggerNewSession()
