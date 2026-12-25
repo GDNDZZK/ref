@@ -1401,7 +1401,7 @@ void Workspace::closeSession(const QString& sessionId)
 
 QCoro::Task<> Workspace::closeTask(QString sessionId)
 {
-	const Result<void> closed = co_await whenLive(sessionId, [sessionId] { return m_directory.close(sessionId); });
+	const Result<void> closed = co_await whenLive(sessionId, [this, sessionId] { return m_directory.close(sessionId); });
 	if(toastFailure(closed))
 	{
 		co_return;
@@ -1742,7 +1742,7 @@ void Workspace::onRestoreOfferChanged(const QStringList& restoredIds, const QStr
 	{
 		return; // Hello announced it: the deferred sessions keep waiting
 	}
-	const QSet<QString> deferred = std::exchange(m_restoreDeferred, {});
+	const QSet<QString> deferred = std::exchange(m_restoreDeferred, QSet<QString>{});
 	for(const QString& id : deferred)
 	{
 		ChatSession* session = findSession(id);

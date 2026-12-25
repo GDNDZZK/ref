@@ -113,7 +113,7 @@ void Workspace::renameSession(const QString& sessionId, const QString& name, con
 	{
 		return;
 	}
-	perform(whenLive(sessionId, [sessionId, name] { return m_directory.setTitle(sessionId, name); }), wrap(cb), noPayload);
+	perform(whenLive(sessionId, [this, sessionId, name] { return m_directory.setTitle(sessionId, name); }), wrap(cb), noPayload);
 }
 
 void Workspace::setSessionPinned(const QString& sessionId, bool pinned, const QJSValue& cb)
@@ -130,13 +130,13 @@ void Workspace::setSessionCwd(const QString& sessionId, const QString& path, con
 	{
 		return;
 	}
-	perform(whenLive(sessionId, [sessionId, path] { return m_directory.setCwd(sessionId, path); }), wrap(cb), noPayload);
+	perform(whenLive(sessionId, [this, sessionId, path] { return m_directory.setCwd(sessionId, path); }), wrap(cb), noPayload);
 }
 
 void Workspace::applyGoal(const QString& sessionId, std::optional<refgui::proto::SessionGoal> goal, const QString& okText)
 {
 	const std::optional<refgui::proto::SessionGoal> payload = goal && !goal->isEmpty() ? std::move(goal) : std::nullopt;
-	perform(whenLive(sessionId, [sessionId, payload] { return m_directory.setGoal(sessionId, payload); }),
+	perform(whenLive(sessionId, [this, sessionId, payload] { return m_directory.setGoal(sessionId, payload); }),
 	        [this, okText](bool ok, const QVariant& data) {
 		        toast(ok ? refgui::workspace::ToastLevel::Info : refgui::workspace::ToastLevel::Error, ok ? okText : data.toString());
 	        },
@@ -176,7 +176,7 @@ void Workspace::setModel(const QString& sessionId, const QString& provider, cons
 		return;
 	}
 	ModelRef ref{provider, model, variant.isEmpty() ? std::nullopt : std::optional<QString>(variant)};
-	perform(whenLive(sessionId, [sessionId, ref] { return m_directory.setModel(sessionId, ref); }), {}, noPayload);
+	perform(whenLive(sessionId, [this, sessionId, ref] { return m_directory.setModel(sessionId, ref); }), {}, noPayload);
 }
 
 void Workspace::setAgent(const QString& sessionId, const QString& agent)
@@ -185,7 +185,7 @@ void Workspace::setAgent(const QString& sessionId, const QString& agent)
 	{
 		return;
 	}
-	perform(whenLive(sessionId, [sessionId, agent] { return m_directory.setAgent(sessionId, agent); }), {}, noPayload);
+	perform(whenLive(sessionId, [this, sessionId, agent] { return m_directory.setAgent(sessionId, agent); }), {}, noPayload);
 }
 
 void Workspace::setVariant(const QString& sessionId, const QString& variant)
@@ -195,7 +195,7 @@ void Workspace::setVariant(const QString& sessionId, const QString& variant)
 		return;
 	}
 	const std::optional<QString> wanted = variant.isEmpty() ? std::nullopt : std::optional<QString>(variant);
-	perform(whenLive(sessionId, [sessionId, wanted] { return m_directory.setVariant(sessionId, wanted); }), {}, noPayload);
+	perform(whenLive(sessionId, [this, sessionId, wanted] { return m_directory.setVariant(sessionId, wanted); }), {}, noPayload);
 }
 
 void Workspace::clearVariant(const QString& sessionId)
@@ -204,7 +204,7 @@ void Workspace::clearVariant(const QString& sessionId)
 	{
 		return;
 	}
-	perform(whenLive(sessionId, [sessionId] { return m_directory.setVariant(sessionId, QString()); }), {}, noPayload);
+	perform(whenLive(sessionId, [this, sessionId] { return m_directory.setVariant(sessionId, QString()); }), {}, noPayload);
 }
 
 void Workspace::cycleAgent(const QString& sessionId, int direction)
@@ -239,7 +239,7 @@ void Workspace::compact(const QString& sessionId)
 	{
 		return;
 	}
-	perform(whenLive(sessionId, [sessionId] { return m_directory.compact(sessionId); }), {}, noPayload);
+	perform(whenLive(sessionId, [this, sessionId] { return m_directory.compact(sessionId); }), {}, noPayload);
 }
 
 void Workspace::exportTranscript(const QString& sessionId, const QString& path, const QJSValue& cb)
@@ -267,7 +267,7 @@ void Workspace::peerCommand(const QString& sessionId, const QString& command, co
 
 void Workspace::peerText(const QString& sessionId, const QString& command, const QString& args, Reply reply)
 {
-	perform(whenLive(sessionId, [sessionId, command, args] { return m_directory.peerCommand(sessionId, command, args); }),
+	perform(whenLive(sessionId, [this, sessionId, command, args] { return m_directory.peerCommand(sessionId, command, args); }),
 	        std::move(reply),
 	        [](const QString& text) { return QVariant(text); });
 }

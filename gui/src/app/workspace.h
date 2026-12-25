@@ -412,7 +412,7 @@ private:
 	// backend: while its reattach waits for the restore offer the backend would answer that it is
 	// not live, so the session is attached first; that drops the offer (onRestoreOfferChanged
 	// closes the views the answer never brings back). The request runs after an await, so once the
-	// caller returned: `request` must capture what it uses by value.
+	// caller returned: `request` captures what it uses by value, and `this` for the directory.
 	template<typename MakeRequest>
 	auto whenLive(QString sessionId, MakeRequest request)
 		-> QCoro::Task<typename std::invoke_result_t<MakeRequest>::value_type>
