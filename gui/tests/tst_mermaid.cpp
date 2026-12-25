@@ -1099,42 +1099,6 @@ private slots:
 		QCOMPARE(finishedSpy.count(), 0);
 	}
 
-	void postProcessSvgSanitizesLoneSurrogatesBeforeRegexPasses()
-	{
-		const MermaidTheme theme = darkTheme();
-		const QString raw =
-			u"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 100\">"_s
-			+ u"<rect fill=\"var(--_s)\" style=\"rx:var(--_r)\" />"_s
-			+ u"<text x=\"0\" y=\"20\">"_s
-			+ u"<tspan x=\"0\" y=\"20\">"_s + QString(QChar(0xD83D)) + u"📜</tspan>"_s
-			+ u"<tspan x=\"0\" y=\"40\">"_s + QString(QChar(0xDCDC)) + u"ok</tspan>"_s
-			+ u"</text>"_s
-			+ u"</svg>"_s;
-
-		const QByteArray svgBytes = postProcessSvg(raw, theme);
-		const QString out = QString::fromUtf8(svgBytes);
-
-		QVERIFY(!hasLoneSurrogate(out));
-		QVERIFY(out.contains(u"📜"_s));
-		QCOMPARE(out.count(QChar::ReplacementCharacter), static_cast<qsizetype>(2));
-		QVERIFY(out.contains(u"fill=\"%1\""_s.arg(theme.surface)));
-		QVERIFY(!out.contains(u"var(--_"_s));
-		QVERIFY(out.contains(u"rx=\"4\" ry=\"4\""_s));
-		QVERIFY(!out.contains(u"<tspan"_s));
-		QVERIFY(out.contains(u"<rect x=\"0\" y=\"0\" width=\"200\" height=\"100\" fill=\"%1\" />"_s.arg(theme.bg)));
-
-		QXmlStreamReader xml(svgBytes);
-		while(!xml.atEnd())
-		{
-			xml.readNext();
-		}
-		QVERIFY2(!xml.hasError(), qPrintable(xml.errorString()));
-
-		QString rasterError;
-		const QImage img = rasterizeMermaidSvg(svgBytes, QSizeF(200.0, 100.0), 1.0, {}, &rasterError);
-		QVERIFY2(!img.isNull(), qPrintable(rasterError));
-	}
-
 	void rendersAstralEmojiFlowchartInDarkTheme()
 	{
 		MermaidRenderer renderer;

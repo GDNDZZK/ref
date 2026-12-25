@@ -243,33 +243,6 @@ struct EngineState
 	}
 };
 
-// PCRE2 UTF-16 validation makes QRegularExpression return zero matches on the entire
-// subject when any lone surrogate is present; replace unpaired units with U+FFFD.
-QString sanitizeLoneSurrogates(const QString& input)
-{
-	QString out;
-	const qsizetype len = input.size();
-	for(qsizetype i = 0; i < len; ++i)
-	{
-		const QChar ch = input.at(i);
-		if(ch.isHighSurrogate() && i + 1 < len && input.at(i + 1).isLowSurrogate())
-		{
-			++i;
-			continue;
-		}
-		if(!ch.isSurrogate())
-		{
-			continue;
-		}
-		if(out.isEmpty())
-		{
-			out = input;
-		}
-		out[i] = QChar::ReplacementCharacter;
-	}
-	return out.isEmpty() ? input : out;
-}
-
 template<typename Callback>
 QString replaceWith(const QString& input, const QRegularExpression& regex, Callback&& callback)
 {
@@ -1554,11 +1527,8 @@ QByteArray postProcessSvg(const QString& rawSvg, const MermaidTheme& theme)
 	const QString fontFamily = theme.fontFamily.trimmed().isEmpty() ? DefaultFontFamily : theme.fontFamily.trimmed();
 	const QHash<QString, QString> vars = buildVarTable(theme);
 
-	// 0. Replace lone UTF-16 surrogates so PCRE2 regex passes do not silently fail.
-	const QString sanitized = sanitizeLoneSurrogates(rawSvg);
-
 	// 1. Drop --_* custom property definitions on inline style attributes.
-	const QString withoutPrivateVars = replaceWith(sanitized, reStyleAttr, [](const QRegularExpressionMatch& match) {
+	const QString withoutPrivateVars = replaceWith(rawSvg, reStyleAttr, [](const QRegularExpressionMatch& match) {
 		QString rawStyle = match.captured(2);
 		rawStyle.replace(rePrivateVarDecl, QString{});
 		const QString cleaned = cleanCssDeclarations(rawStyle);
