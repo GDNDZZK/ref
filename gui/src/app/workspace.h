@@ -168,7 +168,7 @@ public:
 	refgui::workspace::SessionListModel* sessionChoices() { return &m_directory.choices(); }
 	QVariantMap knownSessions() const;
 	bool historyLoaded() const { return m_directory.historyLoaded(); }
-	QVariantList restoreOffer() const;
+	QVariantList restoreOffer();
 	bool isRestoreBusy() const { return m_restoreBusy; }
 	const QString& historyCreatorFilter() const { return m_historyCreatorFilter; }
 	const QString& historyCreatorId() const { return m_historyCreatorId; }

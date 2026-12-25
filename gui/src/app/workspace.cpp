@@ -1674,7 +1674,7 @@ void Workspace::onLiveChanged()
 	emit backendChanged(); // canRestartBackend depends on the sessions' states
 }
 
-QVariantList Workspace::restoreOffer() const
+QVariantList Workspace::restoreOffer()
 {
 	const std::optional<refgui::proto::RestoreOffer>& offer = m_connection.backend().restoreOffer();
 	if(!offer)
