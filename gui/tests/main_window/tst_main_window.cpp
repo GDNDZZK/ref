@@ -1043,7 +1043,10 @@ void typeAsciiText(QQuickWindow* window, const QString& text)
 
 struct MainFixture
 {
-	MainFixture()
+	// Watch: what `ref-gui -w` starts with, split view and no current session.
+	enum class Start { Attach, Watch };
+
+	explicit MainFixture(Start start = Start::Attach)
 	{
 		stub.add(u"ses_a"_s, 1);
 		stub.add(u"ses_b"_s, 2);
@@ -1053,14 +1056,28 @@ struct MainFixture
 		refgui::cli::LaunchOptions options;
 		options.directory = u"/work"_s;
 		options.source = Backend::Mode::Remote{{fake.url(), u"token"_s}};
-		options.start = {.kind = refgui::cli::SessionStart::Kind::Attach, .sessionId = u"ses_a"_s};
+		if(start == Start::Watch)
+		{
+			options.watch = true;
+		}
+		else
+		{
+			options.start = {.kind = refgui::cli::SessionStart::Kind::Attach, .sessionId = u"ses_a"_s};
+		}
 		workspace = std::make_unique<Workspace>(options, dir.filePath(u"gui.json"_s));
 		Workspace::setInstance(workspace.get());
 
 		notifications = std::make_unique<refgui::notify::NotificationCenter>(workspace->connection().backend(),
 		                                                                     refgui::notify::createPlatformNotifier());
 		NotificationCenterForeign::instance = notifications.get();
-		QTRY_VERIFY(workspace->current() != nullptr);
+		if(start == Start::Watch)
+		{
+			QTRY_VERIFY(workspace->isSplitView());
+		}
+		else
+		{
+			QTRY_VERIFY(workspace->current() != nullptr);
+		}
 	}
 
 	~MainFixture()
@@ -1130,6 +1147,7 @@ private slots:
 	void sessionRowSplitClickTogglesTileFocusUnlessZoomed();
 	void lightboxRendersMermaidSvgWithViewportVectorRedraw();
 	void mathBlockRendersFormulaAndTogglesSource();
+	void watchViewZoomedTileModelChipOpensModelsDialog();
 	void sidebarHistoryTouchpadActivatesScrollBarAndRefreshKeepsScrollPosition();
 	void delayedToolButtonsAndComposerEscPriorityWorkCleanly();
 	void customProviderModelBooleanSwitchesAndResetOperateByRealMouseClicks();
@@ -6476,6 +6494,112 @@ void TestMainWindow::sessionRowSplitClickTogglesTileFocusUnlessZoomed()
 	QVERIFY(!rowB->property("renaming").toBool());
 
 	QVERIFY2(warningSpy.isEmpty(), "SessionRow split click toggle test emitted QML warnings");
+}
+
+// `ref-gui -w` shows the background sessions as tiles and has no current session. Zooming in
+// on a tile and clicking its model chip must open the models dialog over the grid, modal, as
+// it does from a tile that is only focused.
+void TestMainWindow::watchViewZoomedTileModelChipOpensModelsDialog()
+{
+	MainFixture f{MainFixture::Start::Watch};
+	QCOMPARE(f.workspace->currentId(), QString());
+	f.stub.setModels(QJsonArray{
+		QJsonObject{{u"provider"_s, u"p"_s}, {u"provider_name"_s, u"Provider"_s}, {u"id"_s, u"m1"_s}, {u"name"_s, u"Model One"_s}, {u"variants"_s, QJsonArray{u"low"_s, u"high"_s}}},
+		QJsonObject{{u"provider"_s, u"p"_s}, {u"provider_name"_s, u"Provider"_s}, {u"id"_s, u"m2"_s}, {u"name"_s, u"Model Two"_s}, {u"variants"_s, QJsonArray{u"low"_s, u"high"_s}}},
+	});
+	f.workspace->reloadConfig();
+	QTRY_COMPARE(f.workspace->config()->models().size(), 2);
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	window->resize(900, 600);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+
+	QQuickItem* tileGrid = findByTypePrefix(window->contentItem(), "TileGrid");
+	QVERIFY(tileGrid);
+	QQuickItem* tileB = nullptr;
+	QTRY_VERIFY([&] {
+		QList<QQuickItem*> tiles;
+		collectTiles(tileGrid, tiles);
+		for(QQuickItem* candidate : tiles)
+		{
+			if(candidate->property("sessionId").toString() == u"ses_b"_s && candidate->width() > 100.0)
+			{
+				tileB = candidate;
+			}
+		}
+		return tileB != nullptr;
+	}());
+
+	// Zoom in on ses_b: the tile fills the grid and has the focus, still without a current session.
+	f.workspace->zoomTile(u"ses_b"_s);
+	QTRY_COMPARE(f.workspace->zoomedId(), u"ses_b"_s);
+	QCOMPARE(f.workspace->focusedTileId(), u"ses_b"_s);
+	QCOMPARE(f.workspace->currentId(), QString());
+	QTRY_VERIFY(qFuzzyCompare(tileB->width(), tileGrid->width()) && qFuzzyCompare(tileB->height(), tileGrid->height()));
+	const auto commandEnabled = [&f](const QString& id) {
+		for(const QVariant& entry : f.workspace->commands()->matching(QString(), false))
+		{
+			const QVariantMap command = entry.toMap();
+			if(command.value(u"id"_s).toString() == id)
+			{
+				return command.value(u"enabled"_s).toBool();
+			}
+		}
+		return false;
+	};
+	QVERIFY2(commandEnabled(u"models"_s), "models command unavailable with a zoomed tile and no current session");
+
+	// The model chip of the zoomed tile's composer opens the models dialog over the grid.
+	QQuickItem* pane = findByTypePrefix(tileB, "SessionPane");
+	QVERIFY(pane);
+	QQuickItem* modelChip = nullptr;
+	QTRY_VERIFY([&] {
+		modelChip = findItem(pane, [](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("ComposerChip_QMLTYPE")
+			       && item->property("iconName").toString() == u"model"_s && item->isVisible() && item->width() > 0.0;
+		});
+		return modelChip != nullptr;
+	}());
+	const QPoint chipCenter = modelChip->mapToScene(QPointF(modelChip->width() / 2.0, modelChip->height() / 2.0)).toPoint();
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, chipCenter);
+	QTRY_COMPARE(f.workspace->dialog(), u"models"_s);
+	QCOMPARE(f.workspace->dialogArgs().value(u"sessionId"_s).toString(), u"ses_b"_s);
+
+	QQuickItem* dialogHost = findByTypePrefix(window->contentItem(), "DialogHost_QMLTYPE");
+	QVERIFY(dialogHost != nullptr);
+	QTRY_VERIFY(dialogHost->property("open").toBool() && dialogHost->isVisible());
+	QQuickItem* modelsDlg = nullptr;
+	QTRY_VERIFY([&] {
+		modelsDlg = findByTypePrefix(dialogHost, "ModelsDialog_QMLTYPE");
+		return modelsDlg != nullptr && modelsDlg->isVisible();
+	}());
+	QQuickItem* modelsList = findByTypePrefix(modelsDlg, "PickList_QMLTYPE");
+	QVERIFY(modelsList != nullptr);
+	QTRY_COMPARE(modelsList->property("count").toInt(), 2);
+	// Modal: the page under the dialog, zoomed tile included, takes no input.
+	QQuickItem* sidebar = findByTypePrefix(window->contentItem(), "Sidebar_QMLTYPE");
+	QVERIFY(sidebar != nullptr && !sidebar->parentItem()->isEnabled());
+
+	QTest::keyClick(window, Qt::Key_Escape);
+	QTRY_VERIFY(f.workspace->dialog().isEmpty());
+	QTRY_VERIFY(!dialogHost->isVisible());
+	QVERIFY(sidebar->parentItem()->isEnabled());
+	QCOMPARE(f.workspace->zoomedId(), u"ses_b"_s);
+	QCOMPARE(f.workspace->focusedTileId(), u"ses_b"_s);
+
+	QVERIFY2(warningSpy.isEmpty(), "Models dialog over a zoomed watch-view tile emitted QML warnings");
 }
 
 void TestMainWindow::lightboxRendersMermaidSvgWithViewportVectorRedraw()
