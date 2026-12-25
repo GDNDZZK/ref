@@ -628,7 +628,10 @@ mod tests {
 
         crate::ops::shutdown_all(&hub).await;
 
-        assert!(claim(&state_dir).is_some(), "released once the sessions are saved");
+        assert!(
+            claim(&state_dir).is_some(),
+            "released once the sessions are saved"
+        );
         assert_eq!(written(&dir), vec![(s.id.clone(), ResumeKind::None)]);
         std::fs::remove_file(file_path(&dir)).unwrap();
         hub.last_open.observe(&hub);
@@ -679,7 +682,10 @@ mod tests {
         open_session(&hub, &dir).await;
         hub.last_open.observe(&hub);
         assert!(file_path(&dir).is_dir());
-        assert!(claim(&dir.join("state")).is_some(), "the lock is given up as well");
+        assert!(
+            claim(&dir.join("state")).is_some(),
+            "the lock is given up as well"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
