@@ -10919,14 +10919,14 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 	QVERIFY(spawnTextDoc && spawnTextDoc->textDocument());
 	QTRY_VERIFY(hasBold(spawnTextDoc->textDocument(), u"Important"_s));
 
-	const qreal collapsedPanelHeight = spawnPanel->height();
-	const qreal collapsedSpawnHeight = spawnBlock->height();
+	const qreal spawnPanelHeight = spawnPanel->height();
+	const qreal spawnBlockHeight = spawnBlock->height();
 	QVERIFY(spawnGoalEntries.at(1)->setProperty("expanded", true));
 	QTRY_VERIFY([&] {
 		spawnGoalProses = findAllVisibleByName(spawnBlock, u"goalContextText"_s);
 		return spawnGoalProses.size() == 2
-		       && spawnPanel->height() > collapsedPanelHeight
-		       && spawnBlock->height() > collapsedSpawnHeight;
+		       && spawnPanel->height() > spawnPanelHeight
+		       && spawnBlock->height() > spawnBlockHeight;
 	}());
 
 	// Unfolding the message keeps the chip in place and the card open.

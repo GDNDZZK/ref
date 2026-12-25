@@ -723,7 +723,7 @@ describe('UserBlock', () => {
     expect(hintEl.parentElement).toBe(wrapper.get('.user').element)
     expect(hintEl.compareDocumentPosition(bubbleEl) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy()
     await wrapper.get('.fold-toggle').trigger('click')
-    expect(wrapper.get('.session-content > .rich-content').exists()).toBe(true)
+    expect(wrapper.find('.session-content > .rich-content').exists()).toBe(true)
     expect(wrapper.find('.bubble .goal-hint').exists()).toBe(false)
     expect(wrapper.get('.goal-text strong').text()).toBe('embedded')
     wrapper.unmount()
