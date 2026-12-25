@@ -4231,7 +4231,7 @@ void TestWorkspace::aPromptInADeferredViewAttachesTheSessionFirst()
 
 	f.reconnectWithOffer({f.stub.candidate(u"ses_a"_s, true), f.stub.candidate(u"ses_b"_s, false)}, u"ses_a"_s);
 
-	f.workspace->current()->sendPrompt(u"Hi"_s);
+	f.workspace->current()->send(u"Hi"_s);
 
 	QTRY_COMPARE(f.stub.requests(u"prompt"_s).size(), 1);
 	QTRY_COMPARE(f.stub.requests(u"attach"_s).size(), attaches + 1);
@@ -4297,10 +4297,9 @@ void TestWorkspace::openingADeferredSessionAttachesItAndEndsTheOffer()
 	f.reconnectWithOffer({f.stub.candidate(u"ses_a"_s, true), f.stub.candidate(u"ses_b"_s, false)});
 	const qsizetype attaches = f.stub.requests(u"attach"_s).size();
 	QSignalSpy dropped(f.workspace.get(), &Workspace::sessionDropped);
-	f.stub.setMessages(u"ses_a"_s, {QJsonObject{{u"id"_s, u"u1"_s},
-	                                        {u"role"_s, u"user"_s},
-	                                        {u"time"_s, 1},
-	                                        {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Hello"_s}, {u"time"_s, 1}}}}}}});
+	const QJsonObject helloPart{{u"type"_s, u"text"_s}, {u"text"_s, u"Hello"_s}, {u"time"_s, 1}};
+	const QJsonObject hello{{u"id"_s, u"u1"_s}, {u"role"_s, u"user"_s}, {u"time"_s, 1}, {u"parts"_s, QJsonArray{helloPart}}};
+	f.stub.setMessages(u"ses_a"_s, {hello});
 
 	f.workspace->openSession(u"ses_a"_s);
 
