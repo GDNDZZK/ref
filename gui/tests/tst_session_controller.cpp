@@ -108,25 +108,31 @@ struct Fixture
 		}
 		else if(op == u"attach")
 		{
-			live = true;
-			fake.respond(request, snapshot);
-		}
-		else if(op == u"prompt")
-		{
-			if(!live)
+			if(!failAttach.isEmpty())
 			{
-				fake.fail(request, u"Session ses_1 is not live (attach to it first)."_s);
+				fake.fail(request, failAttach);
 				return;
 			}
-			fake.respond(request, {{u"queued"_s, false}, {u"message_id"_s, u"u2"_s}});
+			live = true;
+			fake.respond(request, snapshot);
 		}
 		else if(op == u"messages")
 		{
 			fake.respond(request, {{u"messages"_s, olderPage}, {u"more_before"_s, olderHasMore}});
 		}
-		else if(op == u"abort" || op == u"detach" || op == u"question_reply")
+		else if(op == u"detach")
 		{
 			fake.respond(request, {});
+		}
+		else if(op == u"prompt"_s || op == u"abort"_s || op == u"question_reply"_s || op == u"retry_now"_s || op == u"run_tool_now"_s
+		        || op == u"permission_reply"_s)
+		{
+			if(!live) // like the backend: only a live session takes these
+			{
+				fake.fail(request, u"Session ses_1 is not live (attach to it first)."_s);
+				return;
+			}
+			fake.respond(request, op == u"prompt" ? QJsonObject{{u"queued"_s, false}, {u"message_id"_s, u"u2"_s}} : QJsonObject{});
 		}
 	}
 
@@ -160,6 +166,7 @@ struct Fixture
 	QJsonArray olderPage;
 	bool olderHasMore = false;
 	bool live = true; // whether the backend has ses_1 live; only attach makes it so
+	QString failAttach;  // while set, attach fails with this text
 };
 
 } // namespace
@@ -178,6 +185,10 @@ private slots:
 	void attachesAgainAfterReconnect();
 	void waitsWithTheReattachWhileTheSessionIsOffered();
 	void aRequestInTheDeferredViewAttachesFirst();
+	void aDeferredViewForgetsTheInterruptedRunAndItsRequestsAreRefused();
+	void aFailedDeferredReattachStaysDeferred();
+	void aFailedAttachOfADeferredSessionKeepsItDeferred();
+	void aHelloWithoutTheOfferKeepsTheReattachWaiting();
 	void passesOnErrors();
 	void watcherAttachDoesNotTakeTheForeground();
 	void upgradingAWatcherKeepsTheConversation();
@@ -345,6 +356,148 @@ void TestSessionController::aRequestInTheDeferredViewAttachesFirst()
 	QVERIFY(await(f.controller.send(u"Hi again"_s)));
 
 	QTRY_COMPARE(f.ops(), (QStringList{u"hello"_s, u"attach"_s, u"hello"_s, u"attach"_s, u"prompt"_s}));
+	QVERIFY(!f.controller.isReattachDeferred());
+}
+
+// The run the backend stopped does not go on: the deferred view shows the session idle, without
+// the queued prompt and the question, and Stop, Retry, Run now and the answers go to the backend
+// as they are, which refuses them. Attaching first would drop the offer.
+void TestSessionController::aDeferredViewForgetsTheInterruptedRunAndItsRequestsAreRefused()
+{
+	Fixture f;
+	QVERIFY(await(f.controller.attach(u"ses_1"_s)));
+	QJsonObject running = infoJson(u"ses_1"_s, u"waiting_question"_s);
+	running.insert(u"busy_since"_s, 5);
+	f.fake.send(eventFrame(u"ses_1"_s, {{u"type"_s, u"info"_s}, {u"info"_s, running}}));
+	f.fake.send(questionFrame(u"c1"_s, u"Continue?"_s));
+	const QJsonObject queued = messageJson(u"u2"_s, u"user"_s, u"Later"_s, false);
+	f.fake.send(eventFrame(u"ses_1"_s, {{u"type"_s, u"queue"_s}, {u"messages"_s, QJsonArray{queued}}}));
+	QTRY_COMPARE(f.controller.pendingQuestions().size(), 1);
+	QTRY_COMPARE(f.controller.queued().size(), 1);
+	QVERIFY(f.controller.isBusy());
+	QCOMPARE(f.controller.info().busySince.value_or(0), 5);
+	f.offerOnHello();
+
+	f.fake.socket()->close();
+
+	QTRY_VERIFY_WITH_TIMEOUT(f.backend.isRestoreOffered(u"ses_1"_s), ReconnectTimeoutMs);
+	QTest::qWait(SettleMs);
+	QVERIFY(f.controller.isReattachDeferred());
+	QCOMPARE(f.controller.info().status.state, proto::SessionStatus::State::Idle);
+	QVERIFY(!f.controller.info().busySince.has_value());
+	QVERIFY(!f.controller.isTurnInProgress());
+	QVERIFY(f.controller.pendingQuestions().isEmpty());
+	QVERIFY(f.controller.queued().isEmpty());
+
+	const QString notLive = u"Session ses_1 is not live (attach to it first)."_s;
+	const auto stopped = await(f.controller.abort());
+	QVERIFY(stopped && !stopped->has_value());
+	QCOMPARE(stopped->error().message, notLive);
+	const auto retried = await(f.controller.retryNow());
+	QVERIFY(retried && !retried->has_value());
+	QCOMPARE(retried->error().message, notLive);
+	const auto run = await(f.controller.runDelayedTool(u"c1"_s));
+	QVERIFY(run && !run->has_value());
+	QCOMPARE(run->error().message, notLive);
+	const auto allowed = await(f.controller.permissionReply(u"c1"_s, true, false));
+	QVERIFY(allowed && !allowed->has_value());
+	QCOMPARE(allowed->error().message, notLive);
+	const auto answered = await(f.controller.questionReply(u"c1"_s, std::nullopt));
+	QVERIFY(answered && !answered->has_value());
+	QCOMPARE(answered->error().message, notLive);
+
+	QCOMPARE(f.ops(),
+	         (QStringList{u"hello"_s, u"attach"_s, u"hello"_s, u"abort"_s, u"retry_now"_s, u"run_tool_now"_s, u"permission_reply"_s,
+	                   u"question_reply"_s}));
+	QVERIFY(f.controller.isReattachDeferred());
+	QVERIFY(f.backend.isRestoreOffered(u"ses_1"_s)); // nothing attached the session, so the offer stands
+}
+
+// Attaching again fails (the session is gone, the connection dropped): the reattach keeps waiting
+// for the offer; the view is neither attached nor let go by mistake.
+void TestSessionController::aFailedDeferredReattachStaysDeferred()
+{
+	Fixture f;
+	QVERIFY(await(f.controller.attach(u"ses_1"_s)));
+	f.offerOnHello();
+	f.failAttach = u"no such session"_s;
+
+	f.fake.socket()->close();
+
+	QTRY_VERIFY_WITH_TIMEOUT(f.backend.isRestoreOffered(u"ses_1"_s), ReconnectTimeoutMs);
+	QTest::qWait(SettleMs);
+	QVERIFY(f.controller.isReattachDeferred());
+	QSignalSpy failures(&f.controller, &SessionController::reattachFailed);
+
+	const auto failed = await(f.controller.resumeDeferredReattach());
+
+	QVERIFY(failed && !failed->has_value());
+	QCOMPARE(failed->error().message, u"no such session"_s);
+	QCOMPARE(failures.count(), 1);
+	QVERIFY(f.controller.isReattachDeferred());
+
+	f.failAttach.clear();
+	QVERIFY(await(f.controller.resumeDeferredReattach()));
+
+	QVERIFY(!f.controller.isReattachDeferred());
+	QCOMPARE(f.ops(), (QStringList{u"hello"_s, u"attach"_s, u"hello"_s, u"attach"_s, u"attach"_s}));
+}
+
+// The same for attach(), which takes the waiting reattach as done once it is out.
+void TestSessionController::aFailedAttachOfADeferredSessionKeepsItDeferred()
+{
+	Fixture f;
+	QVERIFY(await(f.controller.attach(u"ses_1"_s)));
+	f.offerOnHello();
+
+	f.fake.socket()->close();
+
+	QTRY_VERIFY_WITH_TIMEOUT(f.backend.isRestoreOffered(u"ses_1"_s), ReconnectTimeoutMs);
+	QTest::qWait(SettleMs);
+	QVERIFY(f.controller.isReattachDeferred());
+	f.failAttach = u"no such session"_s;
+
+	const auto failed = await(f.controller.attach(u"ses_1"_s));
+
+	QVERIFY(failed && !failed->has_value());
+	QVERIFY(f.controller.isReattachDeferred());
+	QVERIFY(!f.controller.isAttaching());
+
+	f.failAttach.clear();
+	QVERIFY(await(f.controller.attach(u"ses_1"_s)));
+
+	QVERIFY(!f.controller.isReattachDeferred());
+	QCOMPARE(f.controller.info().status.state, proto::SessionStatus::State::Idle);
+}
+
+// Another front end answered the offer while we were disconnected: the next Hello has none, which
+// does not say whether the session came back. The reattach keeps waiting for Workspace, which
+// resumes it once the live list has the session.
+void TestSessionController::aHelloWithoutTheOfferKeepsTheReattachWaiting()
+{
+	Fixture f;
+	QVERIFY(await(f.controller.attach(u"ses_1"_s)));
+	f.offerOnHello();
+
+	f.fake.socket()->close();
+
+	QTRY_VERIFY_WITH_TIMEOUT(f.backend.isRestoreOffered(u"ses_1"_s), ReconnectTimeoutMs);
+	QTest::qWait(SettleMs);
+	QVERIFY(f.controller.isReattachDeferred());
+	f.fake.onHello = {}; // the default Hello: no offer
+	f.live = true;       // the other front end brought the session back
+
+	f.fake.socket()->close();
+
+	QTRY_COMPARE_WITH_TIMEOUT(f.ops(), (QStringList{u"hello"_s, u"attach"_s, u"hello"_s, u"hello"_s}), ReconnectTimeoutMs);
+	QTest::qWait(SettleMs);
+	QVERIFY(!f.backend.isRestoreOffered(u"ses_1"_s));
+	QVERIFY(f.controller.isReattachDeferred());
+	QVERIFY(f.controller.isAttached());
+
+	QVERIFY(await(f.controller.resumeDeferredReattach()));
+
+	QCOMPARE(f.ops(), (QStringList{u"hello"_s, u"attach"_s, u"hello"_s, u"hello"_s, u"attach"_s}));
 	QVERIFY(!f.controller.isReattachDeferred());
 }
 

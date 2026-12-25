@@ -56,6 +56,12 @@ SessionController::SessionController(client::Backend& backend, QObject* parent)
 		{
 			return;
 		}
+		// A reattach that still waits keeps waiting: without an offer, another front end may have
+		// answered it while we were disconnected, and only the live list tells (Workspace).
+		if(m_reattachDeferred)
+		{
+			return;
+		}
 		// The backend stopped while the session was open and offers to restore it. Attaching now
 		// would load it as it is and drop the offer, so Workspace resumes the reattach once the
 		// offer was answered.
@@ -63,7 +69,16 @@ SessionController::SessionController(client::Backend& backend, QObject* parent)
 		if(!m_reattachDeferred)
 		{
 			reattach();
+			return;
 		}
+		// The run the backend stopped does not go on: its state, queued prompts and questions would
+		// only offer buttons the backend cannot answer.
+		m_info.status = {};
+		m_info.busySince = std::nullopt;
+		setInfo(m_info);
+		m_model.setPendingPermissions({});
+		setQueued({});
+		setQuestions({});
 	});
 	connect(&m_feed, &ConversationFeed::pendingChanged, this, &SessionController::syncTurnState);
 	connect(&backend, &client::Backend::stateChanged, this, [this] {
@@ -150,6 +165,7 @@ QCoro::Task<SessionController::Result<void>> SessionController::attach(QString s
 	m_attaching = false;
 	if(!snapshot)
 	{
+		m_reattachDeferred = wasDeferred; // nothing was attached, so the reattach still waits
 		co_return std::unexpected(snapshot.error());
 	}
 	m_foreground = foreground;
@@ -602,7 +618,7 @@ QCoro::Task<SessionController::Result<void>> SessionController::abort()
 		co_return readOnlyError();
 	}
 	Q_ASSERT(hasSession());
-	co_return co_await whenLive([&] { return m_backend.client().abort(m_sessionId); });
+	co_return co_await m_backend.client().abort(m_sessionId);
 }
 
 QCoro::Task<SessionController::Result<proto::RetryNowResult>> SessionController::retryNow()
@@ -612,7 +628,7 @@ QCoro::Task<SessionController::Result<proto::RetryNowResult>> SessionController:
 		co_return readOnlyError();
 	}
 	Q_ASSERT(hasSession());
-	co_return co_await whenLive([&] { return m_backend.client().retryNow(m_sessionId); });
+	co_return co_await m_backend.client().retryNow(m_sessionId);
 }
 
 QCoro::Task<SessionController::Result<proto::RunToolNowResult>> SessionController::runDelayedTool(QString callId)
@@ -622,7 +638,7 @@ QCoro::Task<SessionController::Result<proto::RunToolNowResult>> SessionControlle
 		co_return readOnlyError();
 	}
 	Q_ASSERT(hasSession());
-	co_return co_await whenLive([&] { return m_backend.client().runToolNow(m_sessionId, std::move(callId)); });
+	co_return co_await m_backend.client().runToolNow(m_sessionId, std::move(callId));
 }
 
 QCoro::Task<SessionController::Result<proto::RemovedPrompt>> SessionController::undo(std::optional<QString> messageId)
@@ -722,8 +738,7 @@ QCoro::Task<SessionController::Result<void>> SessionController::permissionReply(
 		co_return readOnlyError();
 	}
 	Q_ASSERT(hasSession());
-	co_return co_await whenLive(
-		[&] { return m_backend.client().permissionReply(m_sessionId, std::move(callId), allow, always); });
+	co_return co_await m_backend.client().permissionReply(m_sessionId, std::move(callId), allow, always);
 }
 
 QCoro::Task<SessionController::Result<void>> SessionController::questionReply(QString callId, std::optional<QList<QStringList>> answers)
@@ -733,8 +748,7 @@ QCoro::Task<SessionController::Result<void>> SessionController::questionReply(QS
 		co_return readOnlyError();
 	}
 	Q_ASSERT(hasSession());
-	co_return co_await whenLive(
-		[&] { return m_backend.client().questionReply(m_sessionId, std::move(callId), std::move(answers)); });
+	co_return co_await m_backend.client().questionReply(m_sessionId, std::move(callId), std::move(answers));
 }
 
 void SessionController::dropQuestion(const QString& callId)
@@ -776,12 +790,18 @@ QCoro::Task<SessionController::Result<void>> SessionController::resumeDeferredRe
 	{
 		co_return Result<void>();
 	}
+	const QPointer<SessionController> self(this); // the controller can be gone when the answer arrives
 	m_reattachDeferred = false;
 	if(!m_attached)
 	{
 		co_return Result<void>();
 	}
-	co_return co_await reattach();
+	const Result<void> reattached = co_await reattach();
+	if(self && !reattached)
+	{
+		m_reattachDeferred = true; // still offered: the offer's end or the view's next request attaches again
+	}
+	co_return reattached;
 }
 
 void SessionController::adopt(const proto::SessionSnapshot& snapshot)
