@@ -160,6 +160,7 @@ struct Fixture
 	QJsonArray olderPage;
 	bool olderHasMore = false;
 	bool live = true; // whether the backend has ses_1 live; only attach makes it so
+};
 
 } // namespace
 
