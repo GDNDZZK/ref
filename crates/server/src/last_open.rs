@@ -375,6 +375,7 @@ mod tests {
         MessageSource, Part, PermissionRequest, Request, Role, ServerFrame, SessionStatus,
         ToolState, now_ms,
     };
+    use std::time::{Duration, Instant};
 
     fn temp_dir(name: &str) -> PathBuf {
         let name = format!("ref-last-open-{name}-{}", crate::util::random_hex(6));
@@ -454,6 +455,16 @@ mod tests {
     fn written(dir: &Path) -> Vec<(String, ResumeKind)> {
         let file = read(&file_path(dir)).unwrap();
         file.sessions.into_iter().map(|s| (s.id, s.kind)).collect()
+    }
+
+    async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        const POLL: Duration = Duration::from_millis(10);
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < TIMEOUT, "timed out waiting for {what}");
+            tokio::time::sleep(POLL).await;
+        }
     }
 
     fn offer_of(hub: &Hub) -> Option<RestoreOffer> {
@@ -570,6 +581,22 @@ mod tests {
         std::fs::remove_file(file_path(&dir)).unwrap();
         hub.last_open.observe(&hub);
         assert!(!file_path(&dir).exists(), "rewritten without a change");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn broadcaster_observes_the_open_sessions() {
+        let dir = temp_dir("broadcaster");
+        let hub = hub_in(&dir);
+        start(&hub).await;
+        let s = open_session(&hub, &dir).await;
+
+        // Going live marks the sessions dirty; the broadcaster observes once debounced.
+        wait_until("the broadcaster to write the file", || {
+            written(&dir) == vec![(s.id.clone(), ResumeKind::None)]
+        })
+        .await;
+
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -816,6 +843,28 @@ mod tests {
         hub.last_open.freeze(&hub);
 
         assert_eq!(written(&dir), vec![(old.id.clone(), ResumeKind::Continue)]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn tracking_resumes_once_the_restore_ends() {
+        let dir = temp_dir("restored");
+        let hub = hub_in(&dir);
+        let old = stored_session(&hub, &dir).await;
+        leave_file(&dir, &[(old.id.as_str(), ResumeKind::None)]);
+        start(&hub).await;
+
+        answer(&hub, true).await.unwrap();
+        let new = open_session(&hub, &dir).await;
+        hub.last_open.observe(&hub);
+
+        let mut expected = vec![
+            (old.id.clone(), ResumeKind::None),
+            (new.id.clone(), ResumeKind::None),
+        ];
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(written(&dir), expected);
+        crate::ops::shutdown_all(&hub).await;
         let _ = std::fs::remove_dir_all(dir);
     }
 
