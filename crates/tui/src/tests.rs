@@ -15578,7 +15578,13 @@ fn sends_prompt(frame: &ClientFrame, text: &str) -> bool {
 
 /// Whether `frame` attaches a session in the foreground.
 fn is_fg_attach(frame: &ClientFrame) -> bool {
-    matches!(&frame.req, Request::Attach { foreground: true, .. })
+    matches!(
+        &frame.req,
+        Request::Attach {
+            foreground: true,
+            ..
+        }
+    )
 }
 
 /// Whether `frame` answers the restore offer.

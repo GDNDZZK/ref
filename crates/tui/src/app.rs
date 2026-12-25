@@ -2865,7 +2865,7 @@ impl App {
         // Only the replaced offer knows which session a frontend last looked at.
         let viewed = self.restore_offer.take().and_then(|o| o.viewed);
         self.restore_offer = offer;
-        if offer.is_some() {
+        if self.restore_offer.is_some() {
             return;
         }
         for (sid, fg) in std::mem::take(&mut self.restore_deferred) {
