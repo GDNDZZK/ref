@@ -124,11 +124,18 @@ pub fn order_tiles<'a>(
             .entry(root)
             .and_modify(|time| *time = (*time).min(s.created_at))
             .or_insert(s.created_at);
-        placed.push(Placed { root, path, tile: s });
+        placed.push(Placed {
+            root,
+            path,
+            tile: s,
+        });
     }
     // Groups by their oldest tile, then their root task; inside a group by the path.
-    let group_key = |entry: &Placed| (oldest[entry.root], entry.root);
-    placed.sort_by(|a, b| group_key(a).cmp(&group_key(b)).then_with(|| a.path.cmp(&b.path)));
+    placed.sort_by(|a, b| {
+        (oldest[a.root], a.root)
+            .cmp(&(oldest[b.root], b.root))
+            .then_with(|| a.path.cmp(&b.path))
+    });
     placed.into_iter().map(|placed| placed.tile).collect()
 }
 

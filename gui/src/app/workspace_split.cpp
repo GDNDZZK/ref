@@ -420,7 +420,8 @@ void Workspace::reorderTiles()
 	QStringList currentIds;
 	for(const ChatSession* tile : current)
 	{
-		infos.append(&tile->controllerInfo());
+		// The session's info as the directory lists it: a tile still attaching has none of its own yet.
+		infos.append(m_directory.find(tile->sessionId()));
 		currentIds.append(tile->sessionId());
 	}
 	const QStringList ordered = orderTileIds(infos, m_directory);
