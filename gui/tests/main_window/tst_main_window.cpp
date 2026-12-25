@@ -10688,6 +10688,15 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 	                                                               {u"source"_s, QJsonObject{{u"kind"_s, u"spawn"_s}, {u"from_id"_s, u"ses_b"_s}, {u"from_name"_s, u"beta"_s}}},
 	                                                               {u"goal_context"_s, goalCtx},
 	                                                               {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"spawn task"_s}}}}}}}}});
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_a"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"message"_s},
+	                                      {u"message"_s, QJsonObject{{u"id"_s, u"u_comp_goal"_s},
+	                                                               {u"role"_s, u"user"_s},
+	                                                               {u"time"_s, 220},
+	                                                               {u"source"_s, QJsonObject{{u"kind"_s, u"compaction"_s}}},
+	                                                               {u"goal_context"_s, goalCtx},
+	                                                               {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"## Summary\nOlder context was replaced."_s}}}}}}}}});
 
 	QQmlEngine engine;
 	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
@@ -10884,7 +10893,7 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 	QCOMPARE(findByName(spawnBlock, u"goalContextText"_s), nullptr);
 	QTRY_VERIFY(spawnBlock->height() > 0.0);
 
-	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, spawnToggle->mapToScene(QPointF(spawnToggle->width() / 2.0, spawnToggle->height() / 2.0)).toPoint());
+	clickInChat(spawnToggle, QPointF(spawnToggle->width() / 2.0, spawnToggle->height() / 2.0));
 	QList<QQuickItem*> spawnGoalProses;
 	QList<QQuickItem*> spawnGoalPaths;
 	QList<QQuickItem*> spawnGoalEntries;
@@ -10935,6 +10944,34 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 	QTRY_VERIFY(findAllVisibleByName(spawnBlock, u"goalContextText"_s).size() == 2);
 	QVERIFY(spawnIndicator->isVisible());
 	QCOMPARE(findByName(spawnBlock, u"embeddedGoalSection"_s), nullptr);
+
+	// A compaction summary keeps the goal embedded in its own section above the summary text.
+	QQuickItem* compactionBlock = nullptr;
+	QTRY_VERIFY([&] {
+		compactionBlock = findItem(window->contentItem(), [](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("UserBlock_QMLTYPE")
+			       && item->property("messageId").toString() == u"u_comp_goal"_s;
+		});
+		return compactionBlock != nullptr;
+	}());
+	QCOMPARE(findByName(compactionBlock, u"goalContextIndicator"_s), nullptr);
+	QCOMPARE(findByName(compactionBlock, u"embeddedGoalSection"_s), nullptr);
+	QVERIFY(QMetaObject::invokeMethod(compactionBlock, "toggleExpanded"));
+	QQuickItem* compactionSection = nullptr;
+	QList<QQuickItem*> compactionGoalEntries;
+	QTRY_VERIFY([&] {
+		compactionSection = findByName(compactionBlock, u"embeddedGoalSection"_s);
+		compactionGoalEntries = findAllVisibleByName(compactionBlock, u"goalEntry"_s);
+		return compactionSection && compactionSection->isVisible()
+		       && !compactionBlock->property("folding").toBool()
+		       && compactionGoalEntries.size() == 3
+		       && findAllVisibleByName(compactionBlock, u"goalEntryPath"_s).size() == 2;
+	}());
+	QCOMPARE(compactionGoalEntries.at(1)->property("foldable").toBool(), true);
+	const qreal compactionSectionHeight = compactionSection->height();
+	QVERIFY(compactionGoalEntries.at(1)->setProperty("expanded", true));
+	QTRY_VERIFY(compactionSection->height() > compactionSectionHeight
+	            && findAllVisibleByName(compactionBlock, u"goalContextText"_s).size() == 2);
 	QVERIFY2(warningSpy.isEmpty(), "Goal injection panel emitted QML warnings");
 }
 
