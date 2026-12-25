@@ -550,13 +550,11 @@ fn agent_display_description() {
 
     assert_eq!(c.agents["blank"].display_description, None);
     assert_eq!(
-        c.agents["cleared"].display_description,
-        None,
+        c.agents["cleared"].display_description, None,
         "project \"\" clears global"
     );
     assert_eq!(
-        c.agents["nulled"].display_description,
-        None,
+        c.agents["nulled"].display_description, None,
         "project null clears global"
     );
 
