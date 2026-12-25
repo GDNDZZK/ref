@@ -10954,7 +10954,8 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 		});
 		return compactionBlock != nullptr;
 	}());
-	QCOMPARE(findByName(compactionBlock, u"goalContextIndicator"_s), nullptr);
+	QQuickItem* compactionIndicator = findByName(compactionBlock, u"goalContextIndicator"_s);
+	QVERIFY(compactionIndicator && !compactionIndicator->isVisible());
 	QCOMPARE(findByName(compactionBlock, u"embeddedGoalSection"_s), nullptr);
 	QVERIFY(QMetaObject::invokeMethod(compactionBlock, "toggleExpanded"));
 	QQuickItem* compactionSection = nullptr;
