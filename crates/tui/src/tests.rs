@@ -15628,6 +15628,13 @@ fn reconnect_with_offer(app: &mut App, offer: RestoreOffer) {
     });
 }
 
+/// Opens the test session's view and makes it current.
+fn open_test_view(app: &mut App) {
+    app.views
+        .insert(TEST_SESSION.into(), SessionView::new(info(), true));
+    app.current = Some(TEST_SESSION.into());
+}
+
 #[test]
 fn restore_line_shows_counts_and_actions_above_the_prompt() {
     use crossterm::event::{MouseButton, MouseEventKind};
@@ -15843,12 +15850,6 @@ fn reconnect_defers_offered_views_until_the_offer_is_answered() {
         sessions: vec![candidate(TEST_SESSION, "ref-a1b2", true)],
         viewed: Some(TEST_SESSION.into()),
     };
-    fn open_test_view(app: &mut App) {
-        app.views
-            .insert(TEST_SESSION.into(), SessionView::new(info(), true));
-        app.current = Some(TEST_SESSION.into());
-    }
-
     // Reconnect: the other view re-attaches, the offered one waits for the answer.
     reconnect_with_offer(&mut app, offered.clone());
     assert_eq!(app.restore_offer, Some(offered.clone()));
