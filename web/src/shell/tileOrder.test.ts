@@ -38,10 +38,25 @@ describe('orderTiles', () => {
     ]
     const history = [session('mid', 1, 'top')]
     const tiles = live.slice(1)
-    // d2 belongs to top's group through the closed mid, so it comes before the older u.
-    expect(ids(tiles, [...history, ...live])).toEqual(['d3', 'd2', 'd1', 'u'])
+    // d2 belongs to top's group through the closed mid, whose age (1) puts it before the older
+    // tile d3 (4); the whole group comes before the older u.
+    expect(ids(tiles, [...history, ...live])).toEqual(['d2', 'd3', 'd1', 'u'])
     // Without the history, mid is as far as the chain goes and d2 forms a group of its own.
     expect(ids(tiles, live)).toEqual(['d3', 'd1', 'u', 'd2'])
+  })
+
+  it('keeps the tiles a parent spawned together where it has no tile', () => {
+    // Neither root nor a has a tile; a1 is older and a2 younger than b's tiles.
+    const live = [
+      session('root', 0),
+      session('a', 1, 'root'),
+      session('b', 2, 'root'),
+      session('a1', 10, 'a'),
+      session('b1', 11, 'b'),
+      session('b2', 12, 'b'),
+      session('a2', 13, 'a'),
+    ]
+    expect(ids(live.slice(2), live)).toEqual(['a1', 'a2', 'b', 'b1', 'b2'])
   })
 
   it('breaks ties by id', () => {

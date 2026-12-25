@@ -7,7 +7,7 @@ type CreationKey = [createdAt: number, id: string]
 
 interface Placed {
   root: string
-  path: CreationKey[] // the tiles from the top of the tree down to this one
+  path: CreationKey[] // the known ancestors from the top of the tree down to this one
   session: SessionInfo
 }
 
@@ -51,18 +51,19 @@ function ancestorIds(session: SessionInfo, known: ReadonlyMap<string, SessionInf
 
 // Puts split tiles in reading order so that a task tree reads as one block. Tiles are grouped by root
 // task (following `parent` through the `known` live and history sessions, whether or not the ancestors
-// have a tile), the groups go by their oldest tile, and inside a group a parent comes before its
-// children and siblings go by creation time, then id.
+// have a tile), the groups go by their oldest tile, and inside a group the tree is walked
+// depth-first through every known session, so that the tiles spawned under a session without a tile
+// (closed, current, or open in another window) stay together; siblings go by creation time, then id.
+// Sorting by each tile's path (its known ancestors from the top down, then itself) gives that order.
 export function orderTiles(tiles: readonly SessionInfo[], known: readonly SessionInfo[]): SessionInfo[] {
   const knownById = new Map([...known, ...tiles].map((session) => [session.id, session]))
-  const tileIds = new Set(tiles.map((session) => session.id))
   const oldest = new Map<string, number>() // of each root task's tiles
   const placed: Placed[] = tiles.map((session) => {
     const ancestors = ancestorIds(session, knownById)
     const root = ancestors[ancestors.length - 1] ?? session.id
     const path: CreationKey[] = [...ancestors]
       .reverse()
-      .filter((id) => tileIds.has(id))
+      .filter((id) => knownById.has(id))
       .map((id) => creationKey(knownById.get(id)!))
     path.push(creationKey(session))
     oldest.set(root, Math.min(oldest.get(root) ?? session.created_at, session.created_at))

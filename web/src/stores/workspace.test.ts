@@ -1367,8 +1367,9 @@ describe('stash groups and splitFilter', () => {
       session('ses_mid', { created_at: 2, attached: 0, live: false, parent: 'ses_root' }),
     ])
     await workspace.refreshHistory()
-    // ses_d2 is a sibling of ses_d3 and ses_d1 under ses_root, before the older user-created ses_u.
-    expect(workspace.tileIds).toEqual(['ses_d3', 'ses_d2', 'ses_d1', 'ses_u'])
+    // The closed ses_mid (2) comes before its sibling ses_d3 (4) under ses_root, so ses_d2 leads
+    // the group, which comes before the older user-created ses_u.
+    expect(workspace.tileIds).toEqual(['ses_d2', 'ses_d3', 'ses_d1', 'ses_u'])
   })
 
   it('restores a group member at targetIndex, protects pending order across setLive, clamps pins, and rolls back on failure', async () => {

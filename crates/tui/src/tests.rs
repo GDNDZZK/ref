@@ -8645,7 +8645,8 @@ fn watch_tiles_group_by_root_task_through_live_and_history() {
         s
     };
     // Open in another window and closed, ses_root and ses_mid have no tile of their own but still
-    // group the sessions spawned under them.
+    // group and order the sessions spawned under them: the closed ses_mid (2) comes before the
+    // older tile ses_d3 (4).
     app.live = vec![
         tile("ses_root", 1, None, 1),
         tile("ses_u", 6, None, 0),
@@ -8654,7 +8655,7 @@ fn watch_tiles_group_by_root_task_through_live_and_history() {
         tile("ses_d3", 4, Some("ses_root"), 0),
     ];
     app.history_list = vec![tile("ses_mid", 2, Some("ses_root"), 0)];
-    assert_eq!(app.tile_ids(), vec!["ses_d3", "ses_d2", "ses_d1", "ses_u"]);
+    assert_eq!(app.tile_ids(), vec!["ses_d2", "ses_d3", "ses_d1", "ses_u"]);
     // Without the history the chain stops at ses_mid, and ses_d2 forms a group of its own.
     app.history_list.clear();
     assert_eq!(app.tile_ids(), vec!["ses_d3", "ses_d1", "ses_u", "ses_d2"]);

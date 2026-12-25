@@ -30,6 +30,15 @@ const VERTICAL_WEIGHT: i64 = 2;
 const TILE_INPUT_ROWS: u16 = 2;
 const ROOT_CHIP_NAME_MAX: usize = 16;
 
+/// The session `id` among the live + history sessions, if either lists it.
+fn known_session<'a>(
+    id: &str,
+    live: &'a [SessionInfo],
+    history: &'a [SessionInfo],
+) -> Option<&'a SessionInfo> {
+    live.iter().chain(history.iter()).find(|s| s.id == id)
+}
+
 /// Walks `parent` up the live + history session lists, giving the ancestors of `info` from its
 /// direct parent to the root task. The walk ends at a session without a parent, at an id nobody
 /// knows (which stands as the root) or where the chain forms a cycle. A session without a
@@ -39,7 +48,6 @@ fn ancestor_ids<'a>(
     live: &'a [SessionInfo],
     history: &'a [SessionInfo],
 ) -> Vec<&'a str> {
-    let find = |id: &str| live.iter().chain(history.iter()).find(|s| s.id == id);
     let mut visited = HashSet::from([info.id.as_str()]);
     let mut ids = Vec::new();
     let mut next = info.parent.as_deref().filter(|p| !p.is_empty());
@@ -48,7 +56,7 @@ fn ancestor_ids<'a>(
             break;
         }
         ids.push(id);
-        next = find(id)
+        next = known_session(id, live, history)
             .and_then(|s| s.parent.as_deref())
             .filter(|p| !p.is_empty());
     }
@@ -63,10 +71,7 @@ pub fn root_task(
     history: &[SessionInfo],
 ) -> Option<(String, String)> {
     let root = *ancestor_ids(info, live, history).last()?;
-    let name = live
-        .iter()
-        .chain(history.iter())
-        .find(|s| s.id == root)
+    let name = known_session(root, live, history)
         .map(crate::util::session_label)
         .unwrap_or_else(|| root.to_string());
     Some((root.to_string(), name))
@@ -79,34 +84,31 @@ fn creation_key(s: &SessionInfo) -> CreationKey<'_> {
     (s.created_at, s.id.as_str())
 }
 
-/// A tile with the root task of its group and its path of tiles from the top down to itself.
+/// A tile with the root task of its group and its path of known ancestors from the top down to
+/// itself.
 struct Placed<'a> {
-    root: &'a str,
-    path: Vec<CreationKey<'a>>,
-    tile: &'a SessionInfo,
-}
 
 /// Puts split tiles in reading order so that a task tree reads as one block (the GUI and the Web
 /// UI order theirs the same way). Tiles are grouped by root task, following `parent` through the
 /// live and history sessions whether or not the ancestors have a tile of their own; the groups go
-/// by their oldest tile, then the root id. Inside a group a tile follows its nearest ancestor with
-/// a tile, and siblings go by creation time, then id:
+/// by their oldest tile, then the root id. Inside a group the tree is walked depth-first through
+/// every known session, so that the tiles spawned under a session without a tile of its own
+/// (closed, current, or open in another window) stay together; siblings go by creation time,
+/// then id:
 ///
 /// ```text
-///   root-a ── c1 ── gc1                   c1, gc1, c2, b1
-///         └─ c2                becomes
-///   root-b ── b1
+///   root ── a ── a1, a2           a1, a2, b1
+///         └─ b ── b1     becomes
 /// ```
 ///
-/// Sorting by each tile's path (its tile ancestors from the top down, then itself) gives that
-/// order, since a parent's path is the prefix of its children's.
+/// (`root`, `a` and `b` have no tile; a1 is older and a2 younger than b1.) Sorting by each tile's
+/// path (its known ancestors from the top down, then itself) gives that order, since a parent's
+/// path is the prefix of its children's.
 pub fn order_tiles<'a>(
     tiles: &[&'a SessionInfo],
     live: &'a [SessionInfo],
     history: &'a [SessionInfo],
 ) -> Vec<&'a SessionInfo> {
-    let tile_by_id: HashMap<&str, &SessionInfo> =
-        tiles.iter().map(|s| (s.id.as_str(), *s)).collect();
     let mut placed: Vec<Placed> = Vec::with_capacity(tiles.len());
     // The creation time of the oldest tile of each root task's group.
     let mut oldest: HashMap<&str, i64> = HashMap::new();
@@ -116,7 +118,7 @@ pub fn order_tiles<'a>(
         let path: Vec<CreationKey> = ancestors
             .iter()
             .rev()
-            .filter_map(|id| tile_by_id.get(*id).copied())
+            .filter_map(|id| known_session(id, live, history))
             .chain(std::iter::once(s))
             .map(creation_key)
             .collect();
@@ -573,10 +575,27 @@ mod tests {
         ];
         let history = vec![tile("mid", 1, Some("top"))];
         let tiles: Vec<&SessionInfo> = live[1..].iter().collect();
-        // d2 belongs to top's group through the closed `mid`, so it comes before the older u.
-        assert_eq!(tile_ids(&tiles, &live, &history), ["d3", "d2", "d1", "u"]);
+        // d2 belongs to top's group through the closed mid, whose age (1) puts it before the older
+        // tile d3 (4); the whole group comes before the older u.
+        assert_eq!(tile_ids(&tiles, &live, &history), ["d2", "d3", "d1", "u"]);
         // Without the history, mid is as far as the chain goes and d2 forms a group of its own.
         assert_eq!(tile_ids(&tiles, &live, &[]), ["d3", "d1", "u", "d2"]);
+    }
+
+    #[test]
+    fn order_tiles_keeps_a_subtree_together_under_a_parent_without_a_tile() {
+        // Neither root nor a has a tile; a1 is older and a2 younger than b's tiles.
+        let live = vec![
+            tile("root", 0, None),
+            tile("a", 1, Some("root")),
+            tile("b", 2, Some("root")),
+            tile("a1", 10, Some("a")),
+            tile("b1", 11, Some("b")),
+            tile("b2", 12, Some("b")),
+            tile("a2", 13, Some("a")),
+        ];
+        let tiles: Vec<&SessionInfo> = live[2..].iter().collect();
+        assert_eq!(tile_ids(&tiles, &live, &[]), ["a1", "a2", "b", "b1", "b2"]);
     }
 
     #[test]

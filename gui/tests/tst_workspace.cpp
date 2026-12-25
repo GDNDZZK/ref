@@ -2847,6 +2847,9 @@ void TestWorkspace::splitTilesGroupByTaskTree()
 		stub.add(u"ses_c1"_s, 10, u"/work"_s, u"ses_a"_s);
 		stub.add(u"ses_gc1"_s, 12, u"/work"_s, u"ses_c1"_s);
 		stub.add(u"ses_c2"_s, 11, u"/work"_s, u"ses_a"_s);
+		// p1 and p2 hang off the closed ses_p, created either side of c1 and its child.
+		stub.add(u"ses_p1"_s, 7, u"/work"_s, u"ses_p"_s);
+		stub.add(u"ses_p2"_s, 13, u"/work"_s, u"ses_p"_s);
 		// Under closed links the history does not list yet.
 		stub.add(u"ses_hc1"_s, 8, u"/work"_s, u"ses_mid"_s);
 		stub.add(u"ses_hc2"_s, 4, u"/work"_s, u"ses_root"_s);
@@ -2855,17 +2858,19 @@ void TestWorkspace::splitTilesGroupByTaskTree()
 		stub.add(u"ses_orphan"_s, 5, u"/work"_s, u"ses_gone"_s);
 	});
 	f.workspace->toggleSplit();
-	QTRY_COMPARE(f.workspace->tiles()->rowCount(), 7);
+	QTRY_COMPARE(f.workspace->tiles()->rowCount(), 9);
 	// Groups by their oldest tile, each unknown link a root of its own: ses_root (4), ses_gone (5),
-	// ses_u (6), ses_mid (8), ses_a (10).
-	QTRY_COMPARE(f.workspace->visibleSessionIds(), (QStringList{u"ses_hc2"_s, u"ses_orphan"_s, u"ses_u"_s, u"ses_hc1"_s, u"ses_c1"_s, u"ses_gc1"_s, u"ses_c2"_s}));
+	// ses_u (6), ses_p (7), ses_mid (8), ses_a (10).
+	QTRY_COMPARE(f.workspace->visibleSessionIds(), (QStringList{u"ses_hc2"_s, u"ses_orphan"_s, u"ses_u"_s, u"ses_p1"_s, u"ses_p2"_s, u"ses_hc1"_s, u"ses_c1"_s, u"ses_gc1"_s, u"ses_c2"_s}));
 
-	// The history lists the closed links: hc1 is a sibling of hc2 under ses_root. Inside a group the
-	// tree from the top down and siblings by creation time: gc1 follows its parent c1, before c2.
+	// The history lists the closed links, which take their descendants' place in the order: the
+	// closed ses_mid (1) comes before its sibling hc2 (4) under ses_root, and the closed ses_p (9)
+	// keeps p1 and p2 together ahead of c1, although p2 is the youngest of the group.
 	f.stub.addHistory(u"ses_root"_s, 0);
 	f.stub.addHistory(u"ses_mid"_s, 1, u"/work"_s, u"ses_root"_s);
+	f.stub.addHistory(u"ses_p"_s, 9, u"/work"_s, u"ses_a"_s);
 	f.workspace->refreshHistory();
-	QTRY_COMPARE(f.workspace->visibleSessionIds(), (QStringList{u"ses_hc2"_s, u"ses_hc1"_s, u"ses_orphan"_s, u"ses_u"_s, u"ses_c1"_s, u"ses_gc1"_s, u"ses_c2"_s}));
+	QTRY_COMPARE(f.workspace->visibleSessionIds(), (QStringList{u"ses_hc1"_s, u"ses_hc2"_s, u"ses_orphan"_s, u"ses_u"_s, u"ses_p1"_s, u"ses_p2"_s, u"ses_c1"_s, u"ses_gc1"_s, u"ses_c2"_s}));
 }
 
 void TestWorkspace::switchBackendResetsWorkspaceAndConnectsToNewEndpoint()

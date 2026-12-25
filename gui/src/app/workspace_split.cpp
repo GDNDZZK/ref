@@ -57,26 +57,22 @@ QStringList ancestorIds(const refgui::proto::SessionInfo& info, const refgui::wo
 }
 
 // Puts split tiles in reading order so that a task tree reads as one block, as the TUI and the Web
-// UI order theirs. Tiles are grouped by root task, following `parent` through the directory whether or
-// not the ancestors have a tile of their own; the groups go by their oldest tile, then the root id.
-// Inside a group a tile follows its nearest ancestor with a tile, and siblings go by creation time,
-// then id:
+// UI order theirs. Tiles are grouped by root task, following `parent` through the directory whether
+// or not the ancestors have a tile of their own; the groups go by their oldest tile, then the
+// root id. Inside a group the tree is walked depth-first through every known session, so that
+// the tiles spawned under a session without a tile of its own (closed, current, or open in
+// another window) stay together; siblings go by creation time, then id:
 //
-//   root-a ── c1 ── gc1                  c1, gc1, c2, b1
-//         └─ c2                becomes
-//   root-b ── b1
+//   root ── a ── a1, a2           a1, a2, b1
+//         └─ b ── b1     becomes
 //
-// Sorting by each tile's path (its tile ancestors from the top down, then itself) gives that order,
-// since a parent's path is the prefix of its children's.
+// (`root`, `a` and `b` have no tile; a1 is older and a2 younger than b1.) Sorting by each tile's
+// path (its known ancestors from the top down, then itself) gives that order, since a parent's
+// path is the prefix of its children's.
 QStringList orderTileIds(const QList<const refgui::proto::SessionInfo*>& tiles, const refgui::workspace::SessionDirectory& directory)
 {
 	using Key = std::pair<qint64, QString>; // creation time, then id
 	const auto creationKey = [](const refgui::proto::SessionInfo* info) { return Key{info->createdAt, info->id}; };
-	QHash<QString, const refgui::proto::SessionInfo*> tileById;
-	for(const refgui::proto::SessionInfo* info : tiles)
-	{
-		tileById.insert(info->id, info);
-	}
 	struct Placed
 	{
 		QString root;
@@ -91,7 +87,7 @@ QStringList orderTileIds(const QList<const refgui::proto::SessionInfo*>& tiles, 
 		QList<Key> path;
 		for(auto it = ancestors.crbegin(); it != ancestors.crend(); ++it)
 		{
-			if(const refgui::proto::SessionInfo* ancestor = tileById.value(*it))
+			if(const refgui::proto::SessionInfo* ancestor = directory.findAny(*it))
 			{
 				path.append(creationKey(ancestor));
 			}
