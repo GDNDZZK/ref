@@ -756,8 +756,8 @@ pub struct App {
     pub readonly: bool,
     /// Sessions the backend offers to restore; `None` once answered or dropped.
     pub restore_offer: Option<RestoreOffer>,
-    /// Views of offered sessions whose re-attach waits for the offer's answer: (session id,
-    /// foreground).
+    /// Views that wait before re-attaching after a reconnection: (session id, foreground).
+    /// The session list settles them, except for offered sessions, which wait for the answer.
     restore_deferred: Vec<(String, bool)>,
     /// Clickable `[Restore]` / `[Ignore]` regions of the restore line at last draw.
     pub restore_rects: Option<(Rect, Rect)>,
@@ -1338,23 +1338,7 @@ impl App {
                 self.update_autocomplete();
                 if reconnect {
                     self.toasts.info("Reconnected");
-                    // Re-attach everything we had, except views of offered sessions: attaching
-                    // would load them live and dismiss the offer, so they wait for its answer.
-                    let ids: Vec<(String, bool)> = self
-                        .views
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.foreground))
-                        .collect();
-                    self.restore_deferred = ids
-                        .iter()
-                        .filter(|(sid, _)| self.restore_is_offered(sid))
-                        .cloned()
-                        .collect();
-                    for (sid, fg) in ids {
-                        if !self.restore_is_offered(&sid) {
-                            self.send_attach(sid, fg);
-                        }
-                    }
+                    self.defer_views_for_reconnect();
                 } else if let Some(plan) = self.init.take() {
                     self.run_init(plan);
                 }
@@ -2722,6 +2706,7 @@ impl App {
             prev != next
         };
         self.live = sessions;
+        self.resolve_deferred_views();
         if let Some(zoom_sid) = self.watch.zoom.clone()
             && !self.live.iter().any(|s| s.live && s.id == zoom_sid)
         {
@@ -2859,11 +2844,73 @@ impl App {
         self.req(Request::AnswerRestore { accept }, Pending::AnswerRestore);
     }
 
+    /// After a reconnection nothing attaches before the session list says which sessions are
+    /// still live: one that another client let go of meanwhile (offer ignored, session closed)
+    /// must not be loaded back. Views of offered sessions also wait for the answer, and the run
+    /// the backend was on when it stopped is over for them.
+    fn defer_views_for_reconnect(&mut self) {
+        self.restore_deferred = self
+            .views
+            .iter()
+            .map(|(k, v)| (k.clone(), v.foreground))
+            .collect();
+        let offered: Vec<String> = self
+            .restore_deferred
+            .iter()
+            .filter(|(sid, _)| self.restore_is_offered(sid))
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        for sid in &offered {
+            self.clear_run_state(sid);
+        }
+    }
+
+    /// A view of an offered session keeps what was loaded, but the run the backend was on when
+    /// it stopped is over: a pending request would raise a modal nothing can answer while the
+    /// session is not live, and the busy state is not the restored session's. The snapshot
+    /// after the restore brings back what still applies.
+    fn clear_run_state(&mut self, sid: &str) {
+        let v = &mut self.views[sid];
+        let mut pending: Vec<String> = v.permissions.iter().map(|p| p.call_id.clone()).collect();
+        pending.extend(v.questions.iter().map(|q| q.call_id.clone()));
+        v.permissions.clear();
+        v.questions.clear();
+        v.queued.clear();
+        v.info.status = SessionStatus::Idle;
+        v.busy_since = None;
+        if self.perm.as_ref().is_some_and(|p| pending.contains(&p.call_id)) {
+            self.perm = None;
+        }
+        if self.question.as_ref().is_some_and(|q| pending.contains(&q.call_id)) {
+            self.question = None;
+        }
+    }
+
+    /// The session list after a reconnection settles the views that waited for it: a session
+    /// that is live attaches again, one still offered keeps waiting for the answer, any other
+    /// one (ignored, closed by another client) closes its view and stays in history.
+    fn resolve_deferred_views(&mut self) {
+        for (sid, fg) in std::mem::take(&mut self.restore_deferred) {
+            // Detached while the list was pending: nothing left to resolve.
+            if !self.views.contains_key(&sid) {
+                continue;
+            }
+            let live = self.live.iter().any(|s| s.id == sid && s.live);
+            if self.restore_is_offered(&sid) {
+                self.restore_deferred.push((sid, fg));
+            } else if live {
+                self.send_attach(sid, fg);
+            } else {
+                self.close_view(&sid);
+            }
+        }
+    }
+
     /// The offer changed. A replacement offer is only shown; otherwise the offer was answered
-    /// or dropped: deferred views of `restored_ids` attach now, the other ones close.
+    /// or dropped: deferred views of `restored_ids` attach now, the other offered ones close.
     fn on_restore_offer(&mut self, offer: Option<RestoreOffer>, restored_ids: Vec<String>) {
         // Only the replaced offer knows which session a frontend last looked at.
-        let viewed = self.restore_offer.take().and_then(|o| o.viewed);
+        let previous = self.restore_offer.take();
         self.restore_offer = offer;
         if self.restore_offer.is_some() {
             return;
@@ -2873,13 +2920,20 @@ impl App {
             if !self.views.contains_key(&sid) {
                 continue;
             }
-            if restored_ids.contains(&sid) {
+            let was_offered = previous
+                .as_ref()
+                .is_some_and(|o| o.sessions.iter().any(|c| c.info.id == sid));
+            if !was_offered {
+                // Not the offer's business: the session list settles it.
+                self.restore_deferred.push((sid, fg));
+            } else if restored_ids.contains(&sid) {
                 self.send_attach(sid, fg);
             } else {
-                self.drop_deferred_view(&sid);
+                self.close_view(&sid);
             }
         }
         // A client without a view of its own opens the session a frontend last looked at.
+        let viewed = previous.and_then(|o| o.viewed);
         let viewed = viewed.filter(|sid| restored_ids.contains(sid));
         if self.mode == Mode::Chat
             && self.current.is_none()
@@ -2889,8 +2943,8 @@ impl App {
         }
     }
 
-    /// A deferred view whose session was not restored: the session stays in history.
-    fn drop_deferred_view(&mut self, sid: &str) {
+    /// Closes the view of `sid` without touching the session, which stays in history.
+    fn close_view(&mut self, sid: &str) {
         self.watch.inputs.remove(sid);
         self.watch.shell_modes.remove(sid);
         if self.current.as_deref() == Some(sid) {
@@ -6514,6 +6568,8 @@ impl App {
         self.history_filtered = None;
         self.sessions_due = None;
         self.attaching.clear();
+        self.restore_offer = None;
+        self.restore_deferred = Vec::new();
         self.groups.clear();
         self.groups_loaded = false;
         self.config = None;
@@ -6545,6 +6601,7 @@ impl App {
         self.watch = Watch::default();
         self.status_jump_rect = None;
         self.status_update_rect = None;
+        self.restore_rects = None;
         self.mode = Mode::Chat;
         self.clear_autocomplete();
         self.exit_shell_mode();
@@ -7347,6 +7404,12 @@ impl App {
             self.exit_shell_mode();
             match self.current.clone() {
                 Some(sid) if self.views.get(&sid).is_some_and(|v| !v.closed) => {
+                    // Like a prompt: a view still waiting for the restore offer attaches
+                    // first, so the command reaches a live session.
+                    let deferred = self.restore_deferred.iter().any(|(d, _)| *d == sid);
+                    if deferred && self.connected {
+                        self.send_attach(sid.clone(), true);
+                    }
                     self.req(
                         Request::Shell {
                             session_id: sid,

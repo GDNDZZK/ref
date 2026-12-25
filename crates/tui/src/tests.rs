@@ -1115,7 +1115,8 @@ fn retry_status_and_reconnect() {
         "{s}"
     );
     assert!(s.contains("retrying in 12s (#3)"));
-    // Disconnect → banner; reconnect → re-attach current session as foreground.
+    // Disconnect → banner; reconnect → the session list re-attaches the current session in
+    // the foreground.
     app.on_net(crate::net::NetEvent::Disconnected(
         "connection closed".into(),
     ));
@@ -1125,6 +1126,8 @@ fn retry_status_and_reconnect() {
         readonly: false,
         restore_offer: None,
     });
+    let live = app.views[TEST_SESSION].info.clone();
+    live_list(&mut app, vec![live]);
     assert!(app.pending.values().any(
         |p| matches!(p, crate::app::Pending::Attach { sid, fg: true } if sid == TEST_SESSION)
     ));
@@ -1518,6 +1521,8 @@ fn reattach_failure_of_empty_session_deselects_without_creating() {
         readonly: false,
         restore_offer: None,
     });
+    let live = app.views[TEST_SESSION].info.clone();
+    live_list(&mut app, vec![live]);
     fail_pending(
         &mut app,
         |p| matches!(p, Pending::Attach { fg: true, .. }),
@@ -8686,6 +8691,10 @@ fn stash_dialog_and_backend_switch_reset_state() {
     assert!(app.dialog.is_none());
 
     // Backend switch clears current/views/groups and disconnects cleanly.
+    app.restore_offer = Some(RestoreOffer {
+        sessions: vec![candidate("ses_a", "fix-ci", false)],
+        viewed: None,
+    });
     app.switch_backend(
         ref_client::BackendTarget::Explicit {
             url: "ws://127.0.0.1:9999".into(),
@@ -8696,6 +8705,10 @@ fn stash_dialog_and_backend_switch_reset_state() {
     assert!(app.current.is_none());
     assert!(app.views.is_empty());
     assert!(app.groups.is_empty());
+    assert!(
+        app.restore_offer.is_none(),
+        "the previous backend's line goes"
+    );
     assert!(!app.connected);
 }
 
@@ -15641,6 +15654,15 @@ fn open_test_view(app: &mut App) {
     app.current = Some(TEST_SESSION.into());
 }
 
+/// The backend's answer to the session list asked for right after connecting.
+fn live_list(app: &mut App, sessions: Vec<SessionInfo>) {
+    respond(
+        app,
+        |p| matches!(p, crate::app::Pending::LiveList),
+        json!({ "sessions": sessions }),
+    );
+}
+
 #[test]
 fn restore_line_shows_counts_and_actions_above_the_prompt() {
     use crossterm::event::{MouseButton, MouseEventKind};
@@ -15856,9 +15878,17 @@ fn reconnect_defers_offered_views_until_the_offer_is_answered() {
         sessions: vec![candidate(TEST_SESSION, "ref-a1b2", true)],
         viewed: Some(TEST_SESSION.into()),
     };
-    // Reconnect: the other view re-attaches, the offered one waits for the answer.
+    // Reconnect: nothing attaches before the session list. There, the live session's view
+    // re-attaches while the offered one keeps waiting for the answer.
     reconnect_with_offer(&mut app, offered.clone());
     assert_eq!(app.restore_offer, Some(offered.clone()));
+    assert!(attaches(&mut rx).is_empty());
+    let mut offered_info = crate::util::placeholder_info(TEST_SESSION, TEST_CWD);
+    offered_info.live = false;
+    live_list(
+        &mut app,
+        vec![offered_info, crate::util::placeholder_info(OTHER, TEST_CWD)],
+    );
     assert_eq!(attaches(&mut rx), vec![(OTHER.to_string(), false)]);
     assert_eq!(attach_pending(&app, TEST_SESSION), None);
     assert_eq!(attach_pending(&app, OTHER), Some(false));
@@ -15885,12 +15915,10 @@ fn reconnect_defers_offered_views_until_the_offer_is_answered() {
     assert_eq!(app.current.as_deref(), Some(TEST_SESSION));
     assert!(attaches(&mut rx).is_empty());
 
-    // Declined: the offered view closes, the other one stays.
+    // Declined: the offered view closes.
     reconnect_with_offer(&mut app, offered.clone());
-    let _ = attaches(&mut rx);
     app.on_net(restore_frame(None, &[]));
     assert!(!app.views.contains_key(TEST_SESSION));
-    assert!(app.views.contains_key(OTHER));
     assert_eq!(app.current, None);
     assert!(attaches(&mut rx).is_empty());
 
@@ -15958,4 +15986,170 @@ fn restore_frame_opens_the_last_viewed_session_without_a_view() {
     app.on_net(restore_frame(None, &["ses_a", "ses_b"]));
     assert_eq!(app.mode, Mode::Watch);
     assert_eq!(app.current, None);
+}
+
+#[test]
+fn reconnect_clears_the_stale_run_of_an_offered_view() {
+    let (mut app, mut rx) = test_app_with_requests(false);
+    open_test_view(&mut app);
+    let permission = PermissionRequest {
+        session_id: TEST_SESSION.into(),
+        message_id: "m_p".into(),
+        call_id: "call_p".into(),
+        tool: "bash".into(),
+        purpose: "Run test".into(),
+        input: json!({"command": "cargo test"}),
+        time: 0,
+        preview: None,
+    };
+    let question = QuestionRequest {
+        session_id: TEST_SESSION.into(),
+        message_id: "m_q".into(),
+        call_id: "call_q".into(),
+        questions: vec![Question {
+            question: "Pick one?".into(),
+            header: "Choice".into(),
+            options: vec![QuestionOption {
+                label: "A".into(),
+                description: "Option A".into(),
+                default: true,
+            }],
+            multiple: false,
+            custom: true,
+        }],
+        time: 0,
+    };
+    {
+        let v = app.views.get_mut(TEST_SESSION).unwrap();
+        v.apply(SessionEvent::Permission {
+            request: permission.clone(),
+        });
+        v.apply(SessionEvent::Question {
+            request: question.clone(),
+        });
+        v.info.status = SessionStatus::Running;
+        v.busy_since = Some(std::time::Instant::now());
+        v.queued.push(crate::state::Queued::new("queued".into(), vec![]));
+    }
+    // The permission modal is up: it takes every key and click, the restore line with them.
+    render(&mut app, 100, 30);
+    assert!(app.perm.is_some());
+    let offered = RestoreOffer {
+        sessions: vec![candidate(TEST_SESSION, "ref-a1b2", true)],
+        viewed: None,
+    };
+    reconnect_with_offer(&mut app, offered.clone());
+    let v = &app.views[TEST_SESSION];
+    assert!(v.permissions.is_empty());
+    assert!(v.questions.is_empty());
+    assert!(v.queued.is_empty());
+    assert_eq!(v.info.status, SessionStatus::Idle);
+    assert!(v.busy_since.is_none());
+    assert!(app.perm.is_none());
+    assert!(app.active_question().is_none());
+
+    // The keys reach the editor again: the offer can be answered.
+    type_text(&mut app, "/restore ignore");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(answer_sent(&mut rx), Some(false));
+
+    // A question modal up when the backend stopped goes the same way.
+    app.views
+        .get_mut(TEST_SESSION)
+        .unwrap()
+        .apply(SessionEvent::Question { request: question });
+    render(&mut app, 100, 30);
+    assert!(app.question.is_some());
+    reconnect_with_offer(&mut app, offered);
+    assert!(app.question.is_none());
+    assert!(app.views[TEST_SESSION].questions.is_empty());
+}
+
+#[test]
+fn shell_command_on_a_deferred_view_attaches_first() {
+    let (mut app, mut rx) = test_app_with_requests(false);
+    open_test_view(&mut app);
+    reconnect_with_offer(
+        &mut app,
+        RestoreOffer {
+            sessions: vec![candidate(TEST_SESSION, "ref-a1b2", false)],
+            viewed: None,
+        },
+    );
+
+    type_text(&mut app, "!ls");
+    press(&mut app, KeyCode::Enter);
+    let frames = drain_requests(&mut rx);
+    let shell_at = frames
+        .iter()
+        .position(|f| matches!(&f.req, Request::Shell { command, .. } if command == "ls"));
+    assert_eq!(
+        frames.iter().position(is_fg_attach).map(|i| i + 1),
+        shell_at,
+        "attach right before the command"
+    );
+    assert!(app.editor.text.is_empty());
+}
+
+#[test]
+fn reconnect_without_an_offer_follows_the_live_sessions() {
+    const OTHER: &str = "ses_other";
+    let (mut app, mut rx) = test_app_with_requests(false);
+    open_test_view(&mut app);
+    app.views.insert(
+        OTHER.into(),
+        SessionView::new(crate::util::placeholder_info(OTHER, TEST_CWD), false),
+    );
+    // Another client answered the offer while this one was down: the Hello brings none.
+    app.on_net(crate::net::NetEvent::Disconnected(
+        "connection closed".into(),
+    ));
+    app.on_net(crate::net::NetEvent::Connected {
+        readonly: false,
+        restore_offer: None,
+    });
+    assert!(
+        attaches(&mut rx).is_empty(),
+        "nothing attaches before the session list"
+    );
+
+    // The ignored session is not live: its view closes instead of loading it back.
+    let mut ignored = crate::util::placeholder_info(TEST_SESSION, TEST_CWD);
+    ignored.live = false;
+    live_list(
+        &mut app,
+        vec![ignored, crate::util::placeholder_info(OTHER, TEST_CWD)],
+    );
+    assert_eq!(attaches(&mut rx), vec![(OTHER.to_string(), false)]);
+    assert!(!app.views.contains_key(TEST_SESSION));
+    assert_eq!(app.current, None);
+}
+
+#[test]
+fn answer_broadcast_before_the_session_list_leaves_the_other_views_to_it() {
+    const OTHER: &str = "ses_other";
+    let (mut app, mut rx) = test_app_with_requests(false);
+    open_test_view(&mut app);
+    app.views.insert(
+        OTHER.into(),
+        SessionView::new(crate::util::placeholder_info(OTHER, TEST_CWD), false),
+    );
+    reconnect_with_offer(
+        &mut app,
+        RestoreOffer {
+            sessions: vec![candidate(TEST_SESSION, "ref-a1b2", false)],
+            viewed: None,
+        },
+    );
+    app.on_net(restore_frame(None, &[TEST_SESSION]));
+    assert_eq!(attaches(&mut rx), vec![(TEST_SESSION.to_string(), true)]);
+
+    live_list(
+        &mut app,
+        vec![
+            crate::util::placeholder_info(TEST_SESSION, TEST_CWD),
+            crate::util::placeholder_info(OTHER, TEST_CWD),
+        ],
+    );
+    assert_eq!(attaches(&mut rx), vec![(OTHER.to_string(), false)]);
 }
