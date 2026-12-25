@@ -14797,12 +14797,10 @@ fn row_with<'a>(rows: &'a [crate::ui::Row], needle: &str) -> &'a crate::ui::Row 
 
 /// The whole-row toggle part of `r`, if it has one.
 fn row_toggle_part(r: &crate::ui::Row) -> Option<usize> {
-    r.hits
-        .iter()
-        .find_map(|z| match &z.hit {
-            crate::ui::Hit::Toggle { part, .. } => Some(*part),
-            _ => None,
-        })
+    r.hits.iter().find_map(|z| match &z.hit {
+        crate::ui::Hit::Toggle { part, .. } => Some(*part),
+        _ => None,
+    })
 }
 
 /// Part index of the whole-row toggle on the first row containing `needle`.
@@ -14958,7 +14956,8 @@ fn goal_chip_file_header_toggles_its_own_body() {
 #[test]
 fn goal_file_header_shows_omitted_badge_and_bytes() {
     let too_large = "<file path=\"/repo/big.log\" omitted=\"too_large\" bytes=\"70000\">\nFile is too large to inline.\n</file>";
-    let unreadable = "<file path=\"/repo/lock\" omitted=\"unreadable\">\nCould not read file: denied.\n</file>";
+    let unreadable =
+        "<file path=\"/repo/lock\" omitted=\"unreadable\">\nCould not read file: denied.\n</file>";
     let empty = "<file path=\"/repo/empty.txt\">\n\n</file>";
     let m = goal_message(
         "m_goal",
@@ -15111,9 +15110,15 @@ fn goal_compact_mode_stays_static() {
     let chip_part = toggle_part(&goal_rows(&human, &[], "/repo"), "goal injected");
     let file_part = toggle_part(&goal_rows(&human, &[chip_part], "/repo"), "▸ a.md");
 
-    for source in [MessageSource::Human, peer_source(), MessageSource::Compaction] {
+    for source in [
+        MessageSource::Human,
+        peer_source(),
+        MessageSource::Compaction,
+    ] {
         let m = goal_message("m_goal", source, "Start implementing", &[GOAL_FILE_A], 0);
-        let sets: Vec<&[usize]> = vec![&[], &[0], &[chip_part], &[0, chip_part, file_part]];
+        let chip_only = [chip_part];
+        let header_chip_and_file = [0, chip_part, file_part];
+        let sets: Vec<&[usize]> = vec![&[], &[0], &chip_only, &header_chip_and_file];
         for toggled in sets {
             let set: std::collections::BTreeSet<usize> = toggled.iter().copied().collect();
             let mut cx = ctx(false);
@@ -15146,7 +15151,7 @@ fn goal_chip_click_expands_card_then_file() {
     let (term, s) = render(&mut app, 100, 40);
     let chip_y = screen_row(&s, "▸ ◎ goal injected (1 file)");
     click_at(&mut app, find_col(&term, chip_y, "▸").unwrap(), chip_y);
-    let (term, s) = render(&mut app, 100, 40);
+    let (_, s) = render(&mut app, 100, 40);
     assert!(s.contains("▾ ◎ goal injected (1 file)"), "{s}");
     assert!(s.contains(GOAL_TEXT) && s.contains("▸ /repo/a.md"), "{s}");
     assert!(!s.contains("A_BODY"), "{s}");
