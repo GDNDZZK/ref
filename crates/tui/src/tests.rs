@@ -15171,6 +15171,7 @@ fn goal_chip_click_expands_card_then_file() {
         assert!(!s.contains(hidden), "{hidden} leaked: {s}");
     }
     let chip_y = screen_row(&s, "▸ ◎ goal injected");
+    app.last_click = None;
     click_at(&mut app, find_col(&term, chip_y, "▸").unwrap(), chip_y);
     let (_, s) = render(&mut app, 100, 40);
     assert!(s.contains("▾ /repo/a.md") && s.contains("A_BODY"), "{s}");
@@ -15218,6 +15219,7 @@ fn goal_embedded_click_in_peer_message() {
         assert!(!s.contains(hidden), "{hidden} leaked: {s}");
     }
     let y = screen_row(&s, "▸ ↘ message from");
+    app.last_click = None;
     click_at(&mut app, header_close_quote_x(&s, y), y);
     let (_, s) = render(&mut app, 100, 40);
     assert!(s.contains("▾ /repo/a.md") && s.contains("A_BODY"), "{s}");

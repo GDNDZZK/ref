@@ -132,7 +132,9 @@ fn str_hash(s: &str) -> u64 {
 fn set_hash(s: Option<&BTreeSet<usize>>) -> u64 {
     s.map(|s| {
         s.iter().fold(SET_HASH_SEED, |a, x| {
-            a.wrapping_mul(SET_HASH_MUL).wrapping_add(*x as u64 + 1)
+            a.wrapping_mul(SET_HASH_MUL)
+                .wrapping_add(*x as u64)
+                .wrapping_add(1)
         })
     })
     .unwrap_or(0)
