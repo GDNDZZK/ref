@@ -15572,8 +15572,13 @@ fn rect_text(term: &Terminal<TestBackend>, r: ratatui::layout::Rect) -> String {
 }
 
 /// Whether `frame` carries the prompt `text`.
-fn is_prompt(frame: &ClientFrame, text: &str) -> bool {
+fn sends_prompt(frame: &ClientFrame, text: &str) -> bool {
     matches!(&frame.req, Request::Prompt { text: t, .. } if t == text)
+}
+
+/// Whether `frame` attaches a session in the foreground.
+fn is_fg_attach(frame: &ClientFrame) -> bool {
+    matches!(&frame.req, Request::Attach { foreground: true, .. })
 }
 
 /// Whether `frame` answers the restore offer.
@@ -15717,7 +15722,7 @@ fn restore_line_shows_counts_and_actions_above_the_prompt() {
     type_text(&mut app, "hello");
     press(&mut app, KeyCode::Enter);
     let frames = drain_requests(&mut rx);
-    assert!(frames.iter().any(|f| is_prompt(f, "hello")));
+    assert!(frames.iter().any(|f| sends_prompt(f, "hello")));
     assert!(!frames.iter().any(is_answer));
 }
 
@@ -15802,7 +15807,10 @@ fn restore_command_answers_the_offer_and_reports_failures() {
         error: Some("no restore offer".into()),
         code: Some(ERR_NO_RESTORE_OFFER.into()),
     }));
-    assert!(app.toasts.items.is_empty(), "ERR_NO_RESTORE_OFFER is silent");
+    assert!(
+        app.toasts.items.is_empty(),
+        "ERR_NO_RESTORE_OFFER is silent"
+    );
 
     // Any other failure is shown.
     type_text(&mut app, "/restore");
@@ -15854,12 +15862,8 @@ fn reconnect_defers_offered_views_until_the_offer_is_answered() {
     type_text(&mut app, "hello");
     press(&mut app, KeyCode::Enter);
     let frames = drain_requests(&mut rx);
-    let attach_at = frames
-        .iter()
-        .position(|f| matches!(&f.req, Request::Attach { foreground: true, .. }));
-    let prompt_at = frames
-        .iter()
-        .position(|f| matches!(&f.req, Request::Prompt { text, .. } if text == "hello"));
+    let attach_at = frames.iter().position(is_fg_attach);
+    let prompt_at = frames.iter().position(|f| sends_prompt(f, "hello"));
     assert_eq!(
         attach_at.map(|i| i + 1),
         prompt_at,

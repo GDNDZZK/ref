@@ -1072,7 +1072,8 @@ impl App {
     fn send_attach_with_goal(&mut self, sid: String, fg: bool, goal: Option<GoalUpdate>) {
         let fg = fg && !self.readonly;
         // Attaching loads the session live, which ends its restore deferral.
-        self.restore_deferred.retain(|(deferred, _)| *deferred != sid);
+        self.restore_deferred
+            .retain(|(deferred, _)| *deferred != sid);
         self.attaching.insert(sid.clone());
         let limit = self.views.get(&sid).map_or_else(
             || SessionView::page_size_for(self.message_window_size),
@@ -2862,7 +2863,7 @@ impl App {
     /// or dropped: deferred views of `restored_ids` attach now, the other ones close.
     fn on_restore_offer(&mut self, offer: Option<RestoreOffer>, restored_ids: Vec<String>) {
         // Only the replaced offer knows which session a frontend last looked at.
-        let viewed = self.restore_offer.as_ref().map(|o| o.viewed.clone());
+        let viewed = self.restore_offer.take().and_then(|o| o.viewed);
         self.restore_offer = offer;
         if offer.is_some() {
             return;
@@ -2880,7 +2881,10 @@ impl App {
         }
         // A client without a view of its own opens the session a frontend last looked at.
         let viewed = viewed.filter(|sid| restored_ids.contains(sid));
-        if self.mode == Mode::Chat && self.current.is_none() && let Some(sid) = viewed {
+        if self.mode == Mode::Chat
+            && self.current.is_none()
+            && let Some(sid) = viewed
+        {
             self.attach_fg(&sid);
         }
     }
@@ -2910,7 +2914,8 @@ impl App {
         let failed = match parse_field::<Vec<RestoreFailure>>(result, "failed") {
             Ok(failed) => failed,
             Err(e) => {
-                self.toasts.error(format!("Malformed answer_restore response: {e}"));
+                self.toasts
+                    .error(format!("Malformed answer_restore response: {e}"));
                 return;
             }
         };
@@ -2925,7 +2930,8 @@ impl App {
             .join("; ");
         let plural = if n == 1 { "" } else { "s" };
         let msg = format!("{n} session{plural} could not be restored: {details}");
-        self.toasts.error(text::truncate(&msg, TOAST_ERROR_MAX_CHARS));
+        self.toasts
+            .error(text::truncate(&msg, TOAST_ERROR_MAX_CHARS));
     }
 
     // -----------------------------------------------------------------------
