@@ -87,6 +87,10 @@ fn creation_key(s: &SessionInfo) -> CreationKey<'_> {
 /// A tile with the root task of its group and its path of known ancestors from the top down to
 /// itself.
 struct Placed<'a> {
+    root: &'a str,
+    path: Vec<CreationKey<'a>>,
+    tile: &'a SessionInfo,
+}
 
 /// Puts split tiles in reading order so that a task tree reads as one block (the GUI and the Web
 /// UI order theirs the same way). Tiles are grouped by root task, following `parent` through the
