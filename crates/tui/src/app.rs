@@ -1577,6 +1577,7 @@ impl App {
                 offer,
                 restored_ids,
             } => self.on_restore_offer(offer, restored_ids),
+        }
     }
 
     fn on_error(&mut self, p: Pending, err: ReplyError) {
