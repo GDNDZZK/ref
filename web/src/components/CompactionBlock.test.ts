@@ -64,6 +64,7 @@ describe('CompactionBlock', () => {
     expect(wrapper.find('button.goal-toggle').exists()).toBe(false)
     const embeddedCard = wrapper.get('.goal-content.embedded')
     expect(embeddedCard.get('.goal-header-title').text()).toBe('Goal')
+    expect(embeddedCard.get('.goal-header .goal-meta').text()).toContain('1 image')
     expect(embeddedCard.get('.goal-text strong').text()).toBe('clean')
     expect(embeddedCard.get('.goal-file-path').text()).toBe('/repo/plan.md')
     const fileToggle = embeddedCard.get('button.goal-file-toggle')
