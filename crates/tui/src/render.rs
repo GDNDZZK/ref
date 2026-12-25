@@ -672,7 +672,7 @@ impl SbSection {
 fn context_bar(c: ref_proto::ContextUsage, bw: usize) -> Vec<Span<'static>> {
     let fillw = ((c.used as f64 / c.max as f64).min(1.0) * bw as f64).round() as usize;
     let mark = |t: u64| -> Option<usize> {
-        (t > 0).then(|| ((t as f64 / c.max as f64) * bw as f64) as usize)
+        (t > 0).then_some(((t as f64 / c.max as f64) * bw as f64) as usize)
     };
     let (rm, am) = (mark(c.recommend), mark(c.auto));
     let col = if c.auto > 0 && c.used >= c.auto {
