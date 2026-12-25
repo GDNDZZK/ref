@@ -1758,7 +1758,7 @@ void Workspace::answerRestore(bool accept)
 void Workspace::onRestoreOfferChanged(const QStringList& restoredIds, const QString& previousViewed)
 {
 	emit restoreOfferChanged();
-	const client::Backend& backend = m_connection.backend();
+	const refgui::client::Backend& backend = m_connection.backend();
 	if(backend.restoreOffer())
 	{
 		return; // Hello announced it: the deferred sessions keep waiting
@@ -1772,7 +1772,7 @@ void Workspace::onRestoreOfferChanged(const QStringList& restoredIds, const QStr
 			m_restoreDeferred.insert(session->sessionId());
 		}
 	}
-	if(backend.state() != client::Backend::State::Connected)
+	if(backend.state() != refgui::client::Backend::State::Connected)
 	{
 		// Hello without the offer, before connected(): another front end may have answered it while
 		// we were disconnected. Which sessions came back tells the live list (onLiveChanged).
