@@ -450,7 +450,7 @@ fn compaction_rows(m: &Message, cx: &Ctx<'_>, raw: &str, w: usize) -> Vec<Row> {
     }
     if expanded {
         if let Some(goal) = &m.goal_context {
-            rows.extend(goal_embedded_rows(&m.id, goal, cx, w, PAD));
+            rows.extend(goal_embedded_rows(&m.id, goal, cx, w));
             rows.push(Row::new(Line::default()).decor());
         }
         for r in render_rich_text(raw, w.saturating_sub(PAD + 4), theme::muted()) {
@@ -858,14 +858,9 @@ fn goal_injection_hint(goal: &GoalInjection) -> String {
     }
 }
 
-fn goal_hint_row(goal: &GoalInjection, w: usize, pad: usize) -> Row {
-    let hint = text::truncate(&goal_injection_hint(goal), w.saturating_sub(pad).max(1));
-    let mut spans = Vec::new();
-    if pad > 0 {
-        spans.push(Span::raw(" ".repeat(pad)));
-    }
-    spans.push(Span::styled(hint, theme::muted()));
-    Row::new(Line::from(spans)).decor()
+fn goal_hint_row(goal: &GoalInjection, w: usize) -> Row {
+    let hint = text::truncate(&goal_injection_hint(goal), w.max(1));
+    Row::new(Line::from(vec![Span::styled(hint, theme::muted())])).decor()
 }
 
 /// `▸ ◎ goal injected (…)` chip, and the card content once the chip is expanded.
@@ -892,21 +887,15 @@ fn goal_chip_row(msg_id: &str, goal: &GoalInjection, expanded: bool, w: usize) -
         })
 }
 
-/// Static `◎ goal` title and the card content, shown with an expanded compaction summary. The
-/// caller decides that by the message's own toggle; the card has none.
-fn goal_embedded_rows(
-    msg_id: &str,
-    goal: &GoalInjection,
-    cx: &Ctx<'_>,
-    w: usize,
-    pad: usize,
-) -> Vec<Row> {
-    let mut rows = vec![goal_embedded_title_row(goal, w, pad)];
-    rows.extend(goal_card_content_rows(msg_id, goal, cx, w, pad));
+/// Static `◎ goal` title and the card content at the compaction summary's `PAD` indent. The
+/// caller decides whether the summary is expanded; the card has no toggle.
+fn goal_embedded_rows(msg_id: &str, goal: &GoalInjection, cx: &Ctx<'_>, w: usize) -> Vec<Row> {
+    let mut rows = vec![goal_embedded_title_row(goal, w)];
+    rows.extend(goal_card_content_rows(msg_id, goal, cx, w, PAD));
     rows
 }
 
-fn goal_embedded_title_row(goal: &GoalInjection, w: usize, pad: usize) -> Row {
+fn goal_embedded_title_row(goal: &GoalInjection, w: usize) -> Row {
     let title = Span::styled(GOAL_EMBEDDED_TITLE, theme::bold(theme::MUTED));
     let mut spans = vec![title];
     if !goal.images.is_empty() {
@@ -915,9 +904,9 @@ fn goal_embedded_title_row(goal: &GoalInjection, w: usize, pad: usize) -> Row {
             theme::muted(),
         ));
     }
-    let title_w = w.saturating_sub(pad).max(1);
+    let title_w = w.saturating_sub(PAD).max(1);
     Row::new(Line::from(truncate_spans(spans, title_w)))
-        .indent(vec![Span::raw(" ".repeat(pad))])
+        .indent(vec![Span::raw(" ".repeat(PAD))])
         .decor()
 }
 
@@ -1298,7 +1287,7 @@ fn render_user_compact(m: &Message, cx: &Ctx<'_>, w: usize, color: Color) -> Vec
         spans.push(Span::styled("─".repeat(fill), border_style));
         let mut rows = vec![Row::new(Line::from(spans)).decor()];
         if let Some(goal) = &m.goal_context {
-            rows.push(goal_hint_row(goal, w, 0));
+            rows.push(goal_hint_row(goal, w));
         }
         return rows;
     }
