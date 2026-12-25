@@ -2,7 +2,8 @@
 //!
 //!   running  broadcaster ──observe──► last-open.json [offer ++ live: {id, kind}] + viewed
 //!            foreground Attach ──note_viewed──► viewed (last session opened in front)
-//!   stop     shutdown_all ──freeze (before abort)──► same file, then no more writes
+//!   stop     shutdown_all ──freeze (before abort)──► same file, then no more writes; once the
+//!            sessions are saved the lock is released for the next ref-server
 //!   crash    the last observe stays
 //!   start    claim last-open.lock ─► read ─► drop live / missing / closed ─► offer
 //!            accept ─► resume::load_suspended + resume_by_kind (RestartCause::Stopped)
@@ -109,6 +110,12 @@ impl LastOpen {
             tracker.sync(hub);
             tracker.frozen = true;
         }
+    }
+
+    /// Gives up the lock once nothing writes the file anymore, so the next ref-server can claim
+    /// it while this one is still closing.
+    pub(crate) fn release(&self) {
+        *lock(&self.tracker) = None;
     }
 
     /// A frontend opened `session_id` in the foreground; the following `observe` writes it.
@@ -369,10 +376,9 @@ mod tests {
         Hub::new(opts)
     }
 
-    /// Shuts `old` down and releases its lock, then starts the next server on `dir`.
+    /// Shuts `old` down, which releases its lock, then starts the next server on `dir`.
     async fn restart(old: &Arc<Hub>, dir: &Path) -> Arc<Hub> {
         crate::ops::shutdown_all(old).await;
-        *lock(&old.last_open.tracker) = None;
         let hub = hub_in(dir);
         start(&hub).await;
         hub
@@ -565,6 +571,25 @@ mod tests {
         hub.last_open.observe(&hub);
 
         assert_eq!(written(&dir), vec![(s.id.clone(), ResumeKind::Continue)]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_releases_the_lock_for_the_next_server() {
+        let dir = temp_dir("release");
+        let hub = hub_in(&dir);
+        start(&hub).await;
+        let s = open_session(&hub, &dir).await;
+        let state_dir = dir.join("state");
+        assert!(claim(&state_dir).is_none(), "held while the server runs");
+
+        crate::ops::shutdown_all(&hub).await;
+
+        assert!(claim(&state_dir).is_some(), "released once the sessions are saved");
+        assert_eq!(written(&dir), vec![(s.id.clone(), ResumeKind::None)]);
+        std::fs::remove_file(file_path(&dir)).unwrap();
+        hub.last_open.observe(&hub);
+        assert!(!file_path(&dir).exists(), "written after the release");
         let _ = std::fs::remove_dir_all(dir);
     }
 

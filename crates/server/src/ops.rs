@@ -314,6 +314,9 @@ pub async fn shutdown_all(hub: &Arc<Hub>) {
         Ok(Err(e)) => tracing::warn!("flushing the session store failed: {e}"),
         Err(e) => tracing::warn!("flush task failed: {e}"),
     }
+    // The sessions are saved and nothing writes the file anymore: the next ref-server can claim
+    // it while the MCP clients close.
+    hub.last_open.release();
     hub.mcp.close_all().await;
 }
 
