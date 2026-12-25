@@ -156,7 +156,9 @@ pub(crate) fn append_only(hub: &Arc<Hub>, s: &Arc<Session>, msg: Message) {
 }
 
 fn start_run_locked(hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState) {
-    if st.run.is_some() || st.closed {
+    // No run starts during shutdown: queued messages stay queued, and the shutdown persist writes
+    // them to the transcript.
+    if st.run.is_some() || st.closed || hub.shutdown.is_cancelled() {
         return;
     }
     let cancel = CancellationToken::new();
@@ -1763,14 +1765,56 @@ fn maybe_title(hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState, msg: &Me
 
 #[cfg(test)]
 mod tests {
-    use super::{CANCELLED_OUTPUT, effective_retry_after, title_source_text};
+    use super::{
+        CANCELLED_OUTPUT, abort, effective_retry_after, submit, title_source_text, wait_idle,
+    };
     use crate::peers::{REPORT_REMINDER_PREFIX, spawn_header};
     use crate::session::{cancel_unfinished, new_message, user_message};
     use ref_config::Config;
     use ref_llm::RetryHints;
     use ref_proto::{MessageSource, Part, Role, ToolState};
     use serde_json::json;
+    use std::sync::Arc;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn no_new_run_after_shutdown_cancelled() {
+        let name = format!("ref-engine-shutdown-{}", crate::util::random_hex(6));
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut opts = crate::HubOptions::new(dir.join("data"));
+        opts.home = None;
+        opts.config_loader = Arc::new(|_| Config::default());
+        let hub = crate::Hub::new(opts);
+        let create = crate::ops::CreateOpts {
+            cwd: dir.to_string_lossy().to_string(),
+            agent: None,
+            model: None,
+            name: None,
+            unique_suffix: false,
+            parent: None,
+            must_report: false,
+            goal: None,
+        };
+        let s = crate::ops::create_session(&hub, create).await.unwrap();
+        let human = |text: &str| user_message(MessageSource::Human, text.into(), vec![]);
+        submit(&hub, &s, human("running"));
+        assert!(submit(&hub, &s, human("queued")));
+
+        hub.shutdown.cancel();
+        abort(&hub, &s, true);
+        assert!(wait_idle(&s, Duration::from_secs(5)).await);
+
+        {
+            let st = s.lock();
+            assert!(st.run.is_none());
+            assert_eq!(st.queue.len(), 1);
+        }
+        let persisted = s.persisted().messages;
+        assert_eq!(persisted.last().unwrap().raw_text(), "queued");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn effective_retry_after_follows_toggles_and_header_first_precedence() {
         let hints = RetryHints {
