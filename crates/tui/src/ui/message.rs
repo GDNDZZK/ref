@@ -379,9 +379,6 @@ fn render_user(m: &Message, cx: &Ctx<'_>, w: usize) -> Vec<Row> {
     };
     let inner = w.saturating_sub(USER_BOX_CHROME).max(1);
     let mut rows = Vec::new();
-    if let Some(goal) = &m.goal_context {
-        rows.push(goal_hint_row(goal, w, 0));
-    }
     if let Some((from_id, from_name, is_spawn, target)) = match &m.source {
         MessageSource::Peer {
             from_id,
@@ -421,10 +418,19 @@ fn render_user(m: &Message, cx: &Ctx<'_>, w: usize) -> Vec<Row> {
         if !expanded {
             return rows;
         }
+        if let Some(goal) = &m.goal_context {
+            for r in goal_embedded_rows(&m.id, goal, cx, inner, 0) {
+                rows.push(bubble.wrap_filled(r));
+            }
+            rows.push(bubble.wrap(Row::new(Line::default())).decor());
+        }
         rows.extend(user_body_rows(m, &raw, inner, &bubble));
         rows.extend(image_badge_row(m, inner, &bubble));
         rows.push(user_meta_row(m, inner, &bubble, cx.readonly));
         return rows;
+    }
+    if let Some(goal) = &m.goal_context {
+        rows.extend(goal_chip_rows(&m.id, goal, cx, w));
     }
     rows.push(bubble.wrap(Row::new(user_header(&m.source, bg))).decor());
     rows.extend(user_body_rows(m, &raw, inner, &bubble));
@@ -448,10 +454,11 @@ fn compaction_rows(m: &Message, cx: &Ctx<'_>, raw: &str, w: usize) -> Vec<Row> {
             .decor(),
         );
     }
-    if let Some(goal) = &m.goal_context {
-        rows.push(goal_hint_row(goal, w, PAD));
-    }
     if expanded {
+        if let Some(goal) = &m.goal_context {
+            rows.extend(goal_embedded_rows(&m.id, goal, cx, w, PAD));
+            rows.push(Row::new(Line::default()).decor());
+        }
         for r in render_rich_text(raw, w.saturating_sub(PAD + 4), theme::muted()) {
             rows.push(r.indent(vec![
                 Span::raw(" ".repeat(PAD)),
@@ -661,6 +668,179 @@ fn instructions_compact_rows(cx: &Ctx<'_>, paths: &[String], w: usize) -> Vec<Ro
     vec![Row::new(Line::from(truncate_spans(spans, w))).decor()]
 }
 
+const SESSION_GOAL_OPEN: &str = "<session_goal>";
+const SESSION_GOAL_CLOSE: &str = "</session_goal>";
+const GOAL_TEXT_OPEN: &str = "<text>";
+const GOAL_TEXT_CLOSE: &str = "</text>";
+const GOAL_FILE_OPEN: &str = "<file";
+const GOAL_FILE_CLOSE: &str = "</file>";
+
+/// `omitted` reasons written by the server (`server/src/goal.rs`, `server/src/instructions.rs`).
+const OMITTED_TOO_LARGE: &str = "too_large";
+const OMITTED_BUDGET_EXCEEDED: &str = "budget_exceeded";
+const OMITTED_UNREADABLE: &str = "unreadable";
+
+/// Rail on the left of goal card content.
+const GOAL_RAIL: &str = "│ ";
+/// Indent of a file body under its header path; also the placeholder for a missing arrow.
+const GOAL_FILE_BODY_INDENT: &str = "  ";
+/// Columns goal card content needs besides `pad`: rail and a right margin.
+const GOAL_CARD_CHROME: usize = 3;
+/// Static title of a goal card embedded in a session / compaction message.
+const GOAL_EMBEDDED_TITLE: &str = "◎ goal";
+
+const BYTES_PER_KIB: u64 = 1024;
+const BYTES_PER_MIB: u64 = BYTES_PER_KIB * BYTES_PER_KIB;
+
+/// Toggle indices of a user message's goal card, counted down from `usize::MAX` so they stay
+/// clear of real part indices and of the header toggle at part 0:
+///   usize::MAX      chip (whole card; chip entry only)
+///   usize::MAX - 1  file #0
+///   usize::MAX - 2  file #1 …
+const GOAL_CARD_PART: usize = usize::MAX;
+
+fn goal_file_part(file_index: usize) -> usize {
+    GOAL_CARD_PART - 1 - file_index
+}
+
+/// One `<file>` section of a goal injection.
+struct GoalFile {
+    path: String,
+    omitted: Option<String>,
+    bytes: Option<u64>,
+    body: String,
+}
+
+impl GoalFile {
+    /// Has a header to click and a body to reveal (WebUI `isFoldable`).
+    fn foldable(&self) -> bool {
+        !self.path.is_empty() && !self.body.is_empty()
+    }
+}
+
+/// Goal prose and the files the server inlined, split out of `GoalInjection::text`.
+struct ParsedGoal {
+    text: String,
+    files: Vec<GoalFile>,
+}
+
+/// Splits the server's `<session_goal>` block (WebUI `parseGoalInjection`). Text that is not
+/// wrapped in it, or wrapped but without any `<text>` / `<file>` section, is plain goal text.
+fn parse_goal_injection(raw: &str) -> ParsedGoal {
+    let Some(inner) = raw
+        .trim()
+        .strip_prefix(SESSION_GOAL_OPEN)
+        .and_then(|s| s.strip_suffix(SESSION_GOAL_CLOSE))
+    else {
+        return ParsedGoal {
+            text: raw.to_string(),
+            files: Vec::new(),
+        };
+    };
+    let inner = inner.trim();
+    let text = goal_text_section(inner);
+    let files = goal_file_sections(inner);
+    if text.is_none() && files.is_empty() {
+        return ParsedGoal {
+            text: inner.to_string(),
+            files,
+        };
+    }
+    ParsedGoal {
+        text: text.unwrap_or_default(),
+        files,
+    }
+}
+
+/// First complete `<text>…</text>` section; `None` when there is none.
+fn goal_text_section(inner: &str) -> Option<String> {
+    let after_open = inner.find(GOAL_TEXT_OPEN)? + GOAL_TEXT_OPEN.len();
+    let close = inner[after_open..].find(GOAL_TEXT_CLOSE)? + after_open;
+    Some(strip_wrapper_newlines(&inner[after_open..close]).to_string())
+}
+
+/// Every complete `<file …>…</file>` section of `inner`, in order (WebUI `GOAL_FILE_RE`).
+/// Search stops at a `<file` that is never closed: nothing after it could match either.
+fn goal_file_sections(inner: &str) -> Vec<GoalFile> {
+    let mut files = Vec::new();
+    let mut rest = inner;
+    while let Some(open) = rest.find(GOAL_FILE_OPEN) {
+        let after_name = &rest[open + GOAL_FILE_OPEN.len()..];
+        if !after_name.starts_with(char::is_whitespace) {
+            rest = after_name;
+            continue;
+        }
+        let Some(tag_end) = after_name.find('>') else {
+            break;
+        };
+        let body_and_rest = &after_name[tag_end + 1..];
+        let Some(close) = body_and_rest.find(GOAL_FILE_CLOSE) else {
+            break;
+        };
+        files.push(goal_file(&after_name[..tag_end], &body_and_rest[..close]));
+        rest = &body_and_rest[close + GOAL_FILE_CLOSE.len()..];
+    }
+    files
+}
+
+/// Builds one section from the attribute text between `<file` and `>`.
+fn goal_file(attrs: &str, raw_body: &str) -> GoalFile {
+    let bytes = parse_xml_attr(attrs, "bytes")
+        .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|v| v.parse::<u64>().ok());
+    GoalFile {
+        path: parse_xml_attr(attrs, "path").unwrap_or_default(),
+        omitted: parse_xml_attr(attrs, "omitted").filter(|v| !v.is_empty()),
+        bytes,
+        body: strip_wrapper_newlines(raw_body).to_string(),
+    }
+}
+
+/// Drops the one newline the server writes on each side of a wrapped body (WebUI
+/// `stripWrapperNewlines`).
+fn strip_wrapper_newlines(body: &str) -> &str {
+    let body = body
+        .strip_prefix("\r\n")
+        .or_else(|| body.strip_prefix('\n'))
+        .unwrap_or(body);
+    body.strip_suffix("\r\n")
+        .or_else(|| body.strip_suffix('\n'))
+        .unwrap_or(body)
+}
+
+/// Badge text for a file's `omitted` reason (WebUI `omittedMessageKey`, en locale).
+fn goal_omitted_label(reason: &str) -> &'static str {
+    match reason {
+        OMITTED_TOO_LARGE => "too large",
+        OMITTED_BUDGET_EXCEEDED => "budget exceeded",
+        OMITTED_UNREADABLE => "unreadable",
+        _ => "omitted",
+    }
+}
+
+/// `512 B`, `68.4 KB`, `5.0 MB` (WebUI `formatBytes`).
+fn fmt_bytes(bytes: u64) -> String {
+    if bytes < BYTES_PER_KIB {
+        format!("{bytes} B")
+    } else if bytes < BYTES_PER_MIB {
+        format!("{:.1} KB", bytes as f64 / BYTES_PER_KIB as f64)
+    } else {
+        format!("{:.1} MB", bytes as f64 / BYTES_PER_MIB as f64)
+    }
+}
+
+fn disclosure_arrow(expanded: bool) -> &'static str {
+    if expanded { "▾ " } else { "▸ " }
+}
+
+fn image_count_label(count: usize) -> String {
+    if count == 1 {
+        "1 image".to_string()
+    } else {
+        format!("{count} images")
+    }
+}
+
 fn goal_injection_hint(goal: &GoalInjection) -> String {
     let file_count = goal
         .text
@@ -694,6 +874,199 @@ fn goal_hint_row(goal: &GoalInjection, w: usize, pad: usize) -> Row {
     Row::new(Line::from(spans)).decor()
 }
 
+/// `▸ ◎ goal injected (…)` chip, and the card content once the chip is expanded.
+fn goal_chip_rows(msg_id: &str, goal: &GoalInjection, cx: &Ctx<'_>, w: usize) -> Vec<Row> {
+    let expanded = cx.expanded(GOAL_CARD_PART, false);
+    let mut rows = vec![goal_chip_row(msg_id, goal, expanded, w)];
+    if !expanded {
+        return rows;
+    }
+    rows.extend(goal_card_content_rows(msg_id, goal, cx, w, 0));
+    rows
+}
+
+fn goal_chip_row(msg_id: &str, goal: &GoalInjection, expanded: bool, w: usize) -> Row {
+    let spans = vec![
+        Span::styled(disclosure_arrow(expanded), theme::fg(theme::DIM)),
+        Span::styled(goal_injection_hint(goal), theme::muted()),
+    ];
+    Row::new(Line::from(truncate_spans(spans, w)))
+        .decor()
+        .hit(Hit::Toggle {
+            msg: msg_id.to_string(),
+            part: GOAL_CARD_PART,
+        })
+}
+
+/// Static `◎ goal` title and the card content, for session / compaction messages whose body
+/// is expanded. The caller decides that by the message's own toggle; the card has none.
+fn goal_embedded_rows(
+    msg_id: &str,
+    goal: &GoalInjection,
+    cx: &Ctx<'_>,
+    w: usize,
+    pad: usize,
+) -> Vec<Row> {
+    let mut rows = vec![goal_embedded_title_row(goal, w, pad)];
+    rows.extend(goal_card_content_rows(msg_id, goal, cx, w, pad));
+    rows
+}
+
+fn goal_embedded_title_row(goal: &GoalInjection, w: usize, pad: usize) -> Row {
+    let title = Span::styled(GOAL_EMBEDDED_TITLE, theme::bold(theme::MUTED));
+    let mut spans = vec![title];
+    if !goal.images.is_empty() {
+        spans.push(Span::styled(
+            format!(" · {}", image_count_label(goal.images.len())),
+            theme::muted(),
+        ));
+    }
+    let title_w = w.saturating_sub(pad).max(1);
+    Row::new(Line::from(truncate_spans(spans, title_w)))
+        .indent(vec![Span::raw(" ".repeat(pad))])
+        .decor()
+}
+
+/// Goal text, file sections and image badge behind a `│` rail. Entry rows (chip, title) are the
+/// caller's. `w` counts every column of the card including `pad`.
+fn goal_card_content_rows(
+    msg_id: &str,
+    goal: &GoalInjection,
+    cx: &Ctx<'_>,
+    w: usize,
+    pad: usize,
+) -> Vec<Row> {
+    let lead = vec![
+        Span::raw(" ".repeat(pad)),
+        Span::styled(GOAL_RAIL, theme::fg(theme::BORDER)),
+    ];
+    let inner = w.saturating_sub(pad + GOAL_CARD_CHROME).max(1);
+    let parsed = parse_goal_injection(&goal.text);
+    let mut rows = Vec::new();
+    if !parsed.text.is_empty() {
+        for r in render_rich_text(&parsed.text, inner, theme::muted()) {
+            rows.push(r.indent(lead.clone()));
+        }
+    }
+    for (i, file) in parsed.files.iter().enumerate() {
+        let separated = !parsed.text.is_empty() || i > 0;
+        if separated {
+            rows.push(Row::new(Line::default()).indent(lead.clone()).decor());
+        }
+        rows.extend(goal_file_rows(msg_id, i, file, cx, &lead, inner));
+    }
+    if !goal.images.is_empty() {
+        rows.push(goal_images_row(goal.images.len(), inner).indent(lead.clone()));
+    }
+    rows
+}
+
+/// Header (if the file has a path) and, when revealed, the body of goal file `index`.
+fn goal_file_rows(
+    msg_id: &str,
+    index: usize,
+    file: &GoalFile,
+    cx: &Ctx<'_>,
+    lead: &[Span<'static>],
+    inner: usize,
+) -> Vec<Row> {
+    let foldable = file.foldable();
+    let expanded = foldable && cx.expanded(goal_file_part(index), false);
+    let mut rows = Vec::new();
+    if !file.path.is_empty() {
+        let header = goal_file_header_row(msg_id, index, file, expanded, cx.session_cwd, inner);
+        rows.push(header.indent(lead.to_vec()));
+    }
+    let body_shown = if foldable {
+        expanded
+    } else {
+        !file.body.is_empty()
+    };
+    if !body_shown {
+        return rows;
+    }
+    // Under a header the body sits behind the arrow, in line with the path.
+    let (body_lead, body_w) = if foldable {
+        let mut body_lead = lead.to_vec();
+        body_lead.push(Span::raw(GOAL_FILE_BODY_INDENT));
+        let indent = width(GOAL_FILE_BODY_INDENT);
+        (body_lead, inner.saturating_sub(indent).max(1))
+    } else {
+        (lead.to_vec(), inner)
+    };
+    for r in render_rich_text(&file.body, body_w, theme::muted()) {
+        rows.push(r.indent(body_lead.clone()));
+    }
+    rows
+}
+
+/// `▸ path [ too large] [ 68.4 KB]`. The whole row toggles the body when the file is foldable.
+fn goal_file_header_row(
+    msg_id: &str,
+    index: usize,
+    file: &GoalFile,
+    expanded: bool,
+    cwd: &str,
+    inner: usize,
+) -> Row {
+    let foldable = file.foldable();
+    let marker = if foldable {
+        disclosure_arrow(expanded)
+    } else {
+        GOAL_FILE_BODY_INDENT
+    };
+    // Sized before the path so the badges are never what gets truncated.
+    let mut badges = Vec::new();
+    if let Some(reason) = &file.omitted {
+        badges.push(Span::raw(" "));
+        badges.push(Span::styled(
+            format!(" {} ", goal_omitted_label(reason)),
+            Style::new().fg(theme::WARNING).bg(theme::PANEL_HOVER),
+        ));
+        if let Some(bytes) = file.bytes {
+            badges.push(Span::styled(
+                format!(" {}", fmt_bytes(bytes)),
+                theme::muted(),
+            ));
+        }
+    }
+    let path_budget = inner
+        .saturating_sub(width(marker))
+        .saturating_sub(text::spans_width(&badges));
+    let path = text::tail_fit(&shorten_instruction_path(&file.path, cwd), path_budget);
+    let mut spans = vec![
+        Span::styled(marker, theme::fg(theme::DIM)),
+        Span::styled(path, theme::text()),
+    ];
+    spans.extend(badges);
+    let row = Row::new(Line::from(truncate_spans(spans, inner))).decor();
+    if !foldable {
+        return row;
+    }
+    row.hit(Hit::Toggle {
+        msg: msg_id.to_string(),
+        part: goal_file_part(index),
+    })
+}
+
+/// ` image  N images attached ` badge: the TUI cannot show the images themselves.
+fn goal_images_row(count: usize, inner: usize) -> Row {
+    let spans = vec![
+        Span::styled(
+            " image ",
+            Style::new()
+                .fg(theme::PANEL)
+                .bg(theme::ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {} attached ", image_count_label(count)),
+            Style::new().fg(theme::MUTED).bg(theme::PANEL_HOVER),
+        ),
+    ];
+    Row::new(Line::from(truncate_spans(spans, inner))).decor()
+}
+
 /// The coloured bar and background that frame the rows of a user message.
 struct Bubble {
     bar: Span<'static>,
@@ -716,6 +1089,17 @@ impl Bubble {
             r.end = Some((BUBBLE_INSET + lw) as u16);
         }
         r
+    }
+
+    /// `wrap` for rows built without the bubble background: fills it in on spans that lack one.
+    fn wrap_filled(&self, mut r: Row) -> Row {
+        let bg = self.bg;
+        for s in &mut r.line.spans {
+            if s.style.bg.is_none() {
+                s.style = s.style.bg(bg);
+            }
+        }
+        self.wrap(r)
     }
 }
 
@@ -2915,6 +3299,138 @@ mod tests {
                 }
             ),
             ""
+        );
+    }
+
+    #[test]
+    fn parse_goal_injection_reads_text_files_and_metadata() {
+        let raw = concat!(
+            "<session_goal>\n<text>\nKeep **parser** pure and test `edge & cases`.\n</text>\n",
+            "<file path=\"/repo/docs/a &amp; &quot;b&quot;.md\">\n# Heading\n\n- item 1\n- item 2\n</file>\n",
+            "<file path=\"/repo/big.log\" omitted=\"too_large\" bytes=\"131072\">\nFile is too large to inline.\n</file>\n",
+            "<file path=\"/repo/pic.png\" type=\"image\" mime=\"image/png\" bytes=\"4096\">\nAttached as image #1 below.\n</file>\n",
+            "</session_goal>",
+        );
+        let parsed = parse_goal_injection(raw);
+        assert_eq!(parsed.text, "Keep **parser** pure and test `edge & cases`.");
+        assert_eq!(parsed.files.len(), 3);
+
+        let md = &parsed.files[0];
+        assert_eq!(md.path, "/repo/docs/a & \"b\".md");
+        assert_eq!(md.omitted.as_deref(), None);
+        assert_eq!(md.bytes, None);
+        assert_eq!(md.body, "# Heading\n\n- item 1\n- item 2");
+
+        let log = &parsed.files[1];
+        assert_eq!(log.path, "/repo/big.log");
+        assert_eq!(log.omitted.as_deref(), Some("too_large"));
+        assert_eq!(log.bytes, Some(131072));
+        assert_eq!(log.body, "File is too large to inline.");
+
+        let png = &parsed.files[2];
+        assert_eq!(png.path, "/repo/pic.png");
+        assert_eq!(png.omitted.as_deref(), None);
+        assert_eq!(png.bytes, Some(4096));
+        assert_eq!(png.body, "Attached as image #1 below.");
+    }
+
+    #[test]
+    fn parse_goal_injection_does_not_double_unescape() {
+        let raw = "<session_goal>\n<file path=\"/tmp/&amp;lt;tag&amp;gt;.md\">\nbody\n</file>\n</session_goal>";
+        let parsed = parse_goal_injection(raw);
+        assert_eq!(parsed.text, "");
+        assert_eq!(parsed.files.len(), 1);
+        assert_eq!(parsed.files[0].path, "/tmp/&lt;tag&gt;.md");
+    }
+
+    #[test]
+    fn parse_goal_injection_shorthand_and_plain_fallback() {
+        let shorthand = parse_goal_injection("<session_goal>next</session_goal>");
+        assert_eq!(shorthand.text, "next");
+        assert!(shorthand.files.is_empty());
+
+        let plain = parse_goal_injection("Plain **goal** text");
+        assert_eq!(plain.text, "Plain **goal** text");
+        assert!(plain.files.is_empty());
+    }
+
+    #[test]
+    fn parse_goal_injection_rejects_non_numeric_bytes() {
+        let section = |attrs: &str| {
+            let raw = format!("<session_goal>\n<file {attrs}>\nbody\n</file>\n</session_goal>");
+            let mut files = parse_goal_injection(&raw).files;
+            assert_eq!(files.len(), 1, "{attrs}");
+            files.remove(0)
+        };
+        assert_eq!(section("path=\"a\" bytes=\"+12\"").bytes, None);
+        assert_eq!(section("path=\"a\" bytes=\"12kb\"").bytes, None);
+        assert_eq!(section("path=\"a\" bytes=\"70000\"").bytes, Some(70000));
+        assert_eq!(section("path=\"a\" omitted=\"\"").omitted, None);
+    }
+
+    #[test]
+    fn parse_goal_injection_skips_non_file_tags() {
+        let raw = concat!(
+            "<session_goal>\n",
+            "<filex path=\"x\">skip</filex>\n",
+            "<file path=\"a.md\">\nbody\n</file>\n",
+            "</session_goal>",
+        );
+        let parsed = parse_goal_injection(raw);
+        assert_eq!(parsed.text, "");
+        assert_eq!(parsed.files.len(), 1);
+        assert_eq!(parsed.files[0].path, "a.md");
+        assert_eq!(parsed.files[0].body, "body");
+    }
+
+    #[test]
+    fn goal_file_part_is_distinct_from_card_and_zero() {
+        let first = goal_file_part(0);
+        assert_eq!(first, usize::MAX - 1);
+        assert_ne!(first, GOAL_CARD_PART);
+        assert_ne!(first, 0);
+        assert_eq!(goal_file_part(1), usize::MAX - 2);
+    }
+
+    #[test]
+    fn fmt_bytes_matches_web_format() {
+        assert_eq!(fmt_bytes(512), "512 B");
+        assert_eq!(fmt_bytes(70000), "68.4 KB");
+        assert_eq!(fmt_bytes(131072), "128.0 KB");
+        assert_eq!(fmt_bytes(5 * 1024 * 1024), "5.0 MB");
+    }
+
+    #[test]
+    fn goal_omitted_label_maps_known_reasons() {
+        assert_eq!(goal_omitted_label("too_large"), "too large");
+        assert_eq!(goal_omitted_label("budget_exceeded"), "budget exceeded");
+        assert_eq!(goal_omitted_label("unreadable"), "unreadable");
+        assert_eq!(goal_omitted_label("something_else"), "omitted");
+    }
+
+    #[test]
+    fn bubble_wrap_filled_fills_missing_backgrounds() {
+        let bubble = Bubble {
+            bar: Span::raw("┃"),
+            bg: theme::PANEL,
+            w: 20,
+        };
+        let row = Row::new(Line::from(vec![
+            Span::raw("plain"),
+            Span::styled("badge", Style::new().bg(theme::ACCENT)),
+        ]));
+        let wrapped = bubble.wrap_filled(row);
+        let backgrounds: Vec<Option<Color>> =
+            wrapped.line.spans.iter().map(|s| s.style.bg).collect();
+        assert_eq!(
+            backgrounds,
+            vec![
+                None,
+                Some(theme::PANEL),
+                Some(theme::PANEL),
+                Some(theme::ACCENT),
+                Some(theme::PANEL),
+            ]
         );
     }
 }

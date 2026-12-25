@@ -14720,11 +14720,522 @@ fn goal_context_renders_lightweight_hint_without_body_dump() {
         .map(|r| text::line_text(&r.line))
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(
-        comp_joined.contains("◎ goal injected (1 file)"),
-        "{comp_joined}"
-    );
+    // Collapsed: the embedded goal card only appears together with the summary.
+    assert!(comp_joined.contains("◇ Context compacted"), "{comp_joined}");
+    assert!(!comp_joined.contains("goal injected"), "{comp_joined}");
+    assert!(!comp_joined.contains("◎ goal"), "{comp_joined}");
     assert!(!comp_joined.contains("SECRET_GOAL_BODY"), "{comp_joined}");
+}
+
+// ---------------------------------------------------------------------------
+// goal card: chip entry (Human / Reminder / Shell), embedded entry (Peer / Spawn, Compaction)
+// ---------------------------------------------------------------------------
+
+/// Goal prose of the fixture injections.
+const GOAL_TEXT: &str = "Keep tests green";
+/// Foldable text files under `/repo`.
+const GOAL_FILE_A: &str = "<file path=\"/repo/a.md\">\nA_BODY\n</file>";
+const GOAL_FILE_B: &str = "<file path=\"/repo/b.md\">\nB_BODY\n</file>";
+
+/// Goal injection as the server formats it: `GOAL_TEXT`, each raw `<file>` section, `images`.
+fn goal_injection(files: &[&str], images: usize) -> GoalInjection {
+    GoalInjection {
+        text: format!(
+            "<session_goal>\n<text>\n{GOAL_TEXT}\n</text>\n{}\n</session_goal>",
+            files.join("\n")
+        ),
+        images: (0..images)
+            .map(|_| ImageData {
+                mime: "image/png".into(),
+                data: String::new(),
+                ..Default::default()
+            })
+            .collect(),
+    }
+}
+
+/// User message `id` from `source` with body `body`, carrying a goal injection.
+fn goal_message(
+    id: &str,
+    source: MessageSource,
+    body: &str,
+    files: &[&str],
+    images: usize,
+) -> Message {
+    let mut m = msg(id, Role::User, source, ts(14, 1, 0), body);
+    m.goal_context = Some(goal_injection(files, images));
+    m
+}
+
+/// Renders `m` at 80 columns with the given parts toggled and `cwd` to shorten goal paths.
+fn goal_rows(m: &Message, toggled: &[usize], cwd: &str) -> Vec<crate::ui::Row> {
+    let toggled: std::collections::BTreeSet<usize> = toggled.iter().copied().collect();
+    let mut cx = ctx(false);
+    cx.toggled = Some(&toggled);
+    cx.session_cwd = cwd;
+    crate::ui::message::render(m, &cx, 80)
+}
+
+fn rows_text(rows: &[crate::ui::Row]) -> String {
+    rows.iter()
+        .map(|r| text::line_text(&r.line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Index of the first row containing `needle`.
+fn row_index(rows: &[crate::ui::Row], needle: &str) -> usize {
+    rows.iter()
+        .position(|r| text::line_text(&r.line).contains(needle))
+        .unwrap_or_else(|| panic!("no row containing {needle}"))
+}
+
+/// First row containing `needle`.
+fn row_with<'a>(rows: &'a [crate::ui::Row], needle: &str) -> &'a crate::ui::Row {
+    &rows[row_index(rows, needle)]
+}
+
+/// The whole-row toggle part of `r`, if it has one.
+fn row_toggle_part(r: &crate::ui::Row) -> Option<usize> {
+    r.hits
+        .iter()
+        .find_map(|z| match &z.hit {
+            crate::ui::Hit::Toggle { part, .. } => Some(*part),
+            _ => None,
+        })
+}
+
+/// Part index of the whole-row toggle on the first row containing `needle`.
+fn toggle_part(rows: &[crate::ui::Row], needle: &str) -> usize {
+    row_toggle_part(row_with(rows, needle))
+        .unwrap_or_else(|| panic!("no toggle on the row containing {needle}"))
+}
+
+/// Every `Hit::Toggle` part on `rows`, in row order.
+fn toggle_parts(rows: &[crate::ui::Row]) -> Vec<usize> {
+    rows.iter().filter_map(row_toggle_part).collect()
+}
+
+/// App whose fixture session shows exactly `msgs`.
+fn app_with_messages(msgs: Vec<Message>) -> (App, mpsc::UnboundedReceiver<ClientFrame>) {
+    let (mut app, mut rx) = test_app_with_requests(false);
+    let inf = app.views[TEST_SESSION].info.clone();
+    let total = msgs.len() as u64;
+    app.views
+        .get_mut(TEST_SESSION)
+        .unwrap()
+        .load_snapshot(SessionSnapshot {
+            info: inf,
+            messages: msgs,
+            more_before: false,
+            total_messages: total,
+            start_seq: 0,
+            layout_metas: vec![],
+            last_compaction_seq: None,
+            pending_permissions: vec![],
+            pending_questions: vec![],
+            queued: vec![],
+        });
+    let _ = drain_requests(&mut rx);
+    (app, rx)
+}
+
+/// Screen row of the first dumped line containing `needle`.
+fn screen_row(s: &str, needle: &str) -> u16 {
+    s.lines()
+        .position(|l| l.contains(needle))
+        .unwrap_or_else(|| panic!("no screen row with {needle}")) as u16
+}
+
+fn peer_source() -> MessageSource {
+    MessageSource::Peer {
+        from_id: "ses_worker".into(),
+        from_name: "worker-1".into(),
+        msg_id: "pm_1".into(),
+    }
+}
+
+/// Column of the closing quote after the sender name on the session header row `y`: inside
+/// the header's toggle, outside the session link on the name.
+fn header_close_quote_x(s: &str, y: u16) -> u16 {
+    find_text_col(s, y, "\"worker-1\"").unwrap() + 1 + text::width("worker-1") as u16
+}
+
+#[test]
+fn goal_chip_collapsed_is_clickable() {
+    use crate::ui::Hit;
+    let omitted = "<file path=\"/repo/big.log\" omitted=\"too_large\" bytes=\"70000\">\nFile is too large to inline.\n</file>";
+    let m = goal_message(
+        "m_goal",
+        MessageSource::Human,
+        "Start implementing",
+        &[GOAL_FILE_A, GOAL_FILE_B, omitted],
+        0,
+    );
+    let rows = goal_rows(&m, &[], "/repo");
+    let joined = rows_text(&rows);
+    assert!(joined.contains("▸ ◎ goal injected (3 files)"), "{joined}");
+    for hidden in [GOAL_TEXT, "a.md", "b.md", "big.log", "A_BODY", "too large"] {
+        assert!(!joined.contains(hidden), "{hidden} leaked: {joined}");
+    }
+
+    let chip = row_index(&rows, "goal injected");
+    assert_eq!(rows[chip].hits.len(), 1, "{:?}", rows[chip].hits);
+    assert!(matches!(
+        &rows[chip].hits[0].hit,
+        Hit::Toggle { msg, part } if msg == "m_goal" && *part != 0
+    ));
+    // The chip sits above the bubble.
+    let body = row_index(&rows, "Start implementing");
+    assert!(chip < body, "{joined}");
+    assert!(rows_text(&rows[chip + 1..]).starts_with('┃'), "{joined}");
+}
+
+#[test]
+fn goal_chip_expanded_shows_text_and_file_headers_only() {
+    let m = goal_message(
+        "m_goal",
+        MessageSource::Human,
+        "Start implementing",
+        &[GOAL_FILE_A, GOAL_FILE_B],
+        0,
+    );
+    let chip_part = toggle_part(&goal_rows(&m, &[], ""), "goal injected");
+    let rows = goal_rows(&m, &[chip_part], "/repo");
+    let joined = rows_text(&rows);
+    assert!(joined.contains("▾ ◎ goal injected (2 files)"), "{joined}");
+    assert!(joined.contains("│ Keep tests green"), "{joined}");
+    assert!(
+        joined.contains("▸ a.md") && joined.contains("▸ b.md"),
+        "{joined}"
+    );
+    assert!(
+        !joined.contains("A_BODY") && !joined.contains("B_BODY"),
+        "{joined}"
+    );
+    assert!(!joined.contains("/repo/"), "{joined}");
+
+    let parts = toggle_parts(&rows);
+    assert_eq!(parts.len(), 3, "{parts:?}");
+    let unique: std::collections::BTreeSet<usize> = parts.iter().copied().collect();
+    assert_eq!(unique.len(), 3, "{parts:?}");
+    assert!(!unique.contains(&0), "{parts:?}");
+}
+
+#[test]
+fn goal_chip_file_header_toggles_its_own_body() {
+    let m = goal_message(
+        "m_goal",
+        MessageSource::Human,
+        "Start implementing",
+        &[GOAL_FILE_A, GOAL_FILE_B],
+        0,
+    );
+    let chip_part = toggle_part(&goal_rows(&m, &[], "/repo"), "goal injected");
+    let expanded = goal_rows(&m, &[chip_part], "/repo");
+    let file_a = toggle_part(&expanded, "▸ a.md");
+    let file_b = toggle_part(&expanded, "▸ b.md");
+    assert_ne!(file_a, file_b);
+
+    let joined = rows_text(&goal_rows(&m, &[chip_part, file_a], "/repo"));
+    assert!(
+        joined.contains("▾ a.md") && joined.contains("A_BODY"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains("▸ b.md") && !joined.contains("B_BODY"),
+        "{joined}"
+    );
+
+    // A file bit alone does not open the card: the two levels are independent.
+    let file_only = rows_text(&goal_rows(&m, &[file_a], "/repo"));
+    assert!(
+        !file_only.contains("a.md") && !file_only.contains("A_BODY"),
+        "{file_only}"
+    );
+}
+
+#[test]
+fn goal_file_header_shows_omitted_badge_and_bytes() {
+    let too_large = "<file path=\"/repo/big.log\" omitted=\"too_large\" bytes=\"70000\">\nFile is too large to inline.\n</file>";
+    let unreadable = "<file path=\"/repo/lock\" omitted=\"unreadable\">\nCould not read file: denied.\n</file>";
+    let empty = "<file path=\"/repo/empty.txt\">\n\n</file>";
+    let m = goal_message(
+        "m_goal",
+        MessageSource::Human,
+        "Start implementing",
+        &[too_large, unreadable, empty],
+        0,
+    );
+    let chip_part = toggle_part(&goal_rows(&m, &[], ""), "goal injected");
+    let rows = goal_rows(&m, &[chip_part], "/repo");
+
+    let big = text::line_text(&row_with(&rows, "big.log").line);
+    assert!(big.contains("▸ big.log  too large  68.4 KB"), "{big}");
+    let lock = text::line_text(&row_with(&rows, "lock").line);
+    assert!(lock.contains("▸ lock  unreadable"), "{lock}");
+    assert!(!lock.contains(" B") && !lock.contains("KB"), "{lock}");
+
+    // An empty body has nothing to reveal: no arrow, no click target.
+    let empty_row = row_with(&rows, "empty.txt");
+    let empty_text = text::line_text(&empty_row.line);
+    assert!(empty_text.contains("empty.txt"), "{empty_text}");
+    assert!(
+        !empty_text.contains('▸') && !empty_text.contains('▾'),
+        "{empty_text}"
+    );
+    assert!(empty_row.hits.is_empty(), "{empty_text}");
+}
+
+#[test]
+fn goal_chip_expanded_shows_images_row() {
+    let m = goal_message(
+        "m_goal",
+        MessageSource::Human,
+        "Start implementing",
+        &[GOAL_FILE_A],
+        1,
+    );
+    let collapsed = rows_text(&goal_rows(&m, &[], ""));
+    assert!(
+        collapsed.contains("▸ ◎ goal injected (1 image)"),
+        "{collapsed}"
+    );
+    let chip_part = toggle_part(&goal_rows(&m, &[], ""), "goal injected");
+    let joined = rows_text(&goal_rows(&m, &[chip_part], ""));
+    assert!(joined.contains(" image  1 image attached "), "{joined}");
+}
+
+#[test]
+fn goal_embedded_in_session_message_follows_session_expansion() {
+    let spawn = MessageSource::Spawn {
+        from_id: "ses_parent".into(),
+        from_name: "main".into(),
+    };
+    for source in [peer_source(), spawn] {
+        let m = goal_message("m_peer", source, "Start implementing", &[GOAL_FILE_A], 0);
+        let collapsed = goal_rows(&m, &[], "/repo");
+        let collapsed_text = rows_text(&collapsed);
+        assert_eq!(collapsed.len(), 1, "{collapsed_text}");
+        assert_eq!(toggle_part(&collapsed, "▸ ↘"), 0, "{collapsed_text}");
+        for hidden in ["goal injected", "◎ goal", "a.md", GOAL_TEXT] {
+            assert!(
+                !collapsed_text.contains(hidden),
+                "{hidden} leaked: {collapsed_text}"
+            );
+        }
+
+        let open = goal_rows(&m, &[0], "/repo");
+        let open_text = rows_text(&open);
+        assert!(
+            open_text.contains("▾ ↘") && open_text.contains("◎ goal"),
+            "{open_text}"
+        );
+        assert!(!open_text.contains("goal injected"), "{open_text}");
+        let header = row_index(&open, "▾ ↘");
+        let title = row_index(&open, "◎ goal");
+        let body = row_index(&open, "Start implementing");
+        assert!(header < title && title < body, "{open_text}");
+        assert!(open[title].hits.is_empty(), "{open_text}");
+        // Every card row sits inside the bubble.
+        for r in &open[header + 1..body] {
+            assert!(text::line_text(&r.line).starts_with('┃'), "{open_text}");
+        }
+        let file_part = toggle_part(&open, "▸ a.md");
+        assert_ne!(file_part, 0);
+
+        let both = rows_text(&goal_rows(&m, &[0, file_part], "/repo"));
+        assert!(both.contains("▾ a.md") && both.contains("A_BODY"), "{both}");
+        assert!(both.contains("Start implementing"), "{both}");
+        // The file bit does not leak into the collapsed session.
+        assert_eq!(
+            rows_text(&goal_rows(&m, &[file_part], "/repo")),
+            collapsed_text
+        );
+    }
+}
+
+#[test]
+fn goal_embedded_in_compaction_follows_summary_expansion() {
+    let m = goal_message(
+        "m_comp",
+        MessageSource::Compaction,
+        "summary text",
+        &[GOAL_FILE_A],
+        0,
+    );
+    let collapsed = goal_rows(&m, &[], "/repo");
+    let collapsed_text = rows_text(&collapsed);
+    assert!(
+        collapsed_text.contains("◇ Context compacted"),
+        "{collapsed_text}"
+    );
+    for hidden in ["◎ goal", "a.md", "summary text", GOAL_TEXT] {
+        assert!(
+            !collapsed_text.contains(hidden),
+            "{hidden} leaked: {collapsed_text}"
+        );
+    }
+
+    let open = goal_rows(&m, &[0], "/repo");
+    let open_text = rows_text(&open);
+    assert!(open_text.contains("  ◎ goal"), "{open_text}");
+    let title = row_index(&open, "◎ goal");
+    let summary = row_index(&open, "summary text");
+    assert!(title < summary, "{open_text}");
+    assert!(open[title].hits.is_empty(), "{open_text}");
+    let file_part = toggle_part(&open, "▸ a.md");
+    assert_ne!(file_part, 0);
+
+    let both = rows_text(&goal_rows(&m, &[0, file_part], "/repo"));
+    assert!(
+        both.contains("A_BODY") && both.contains("summary text"),
+        "{both}"
+    );
+    // The file bit does not leak into the collapsed compaction.
+    assert_eq!(
+        rows_text(&goal_rows(&m, &[file_part], "/repo")),
+        collapsed_text
+    );
+}
+
+#[test]
+fn goal_compact_mode_stays_static() {
+    let human = goal_message(
+        "m_goal",
+        MessageSource::Human,
+        "Start implementing",
+        &[GOAL_FILE_A],
+        0,
+    );
+    let chip_part = toggle_part(&goal_rows(&human, &[], "/repo"), "goal injected");
+    let file_part = toggle_part(&goal_rows(&human, &[chip_part], "/repo"), "▸ a.md");
+
+    for source in [MessageSource::Human, peer_source(), MessageSource::Compaction] {
+        let m = goal_message("m_goal", source, "Start implementing", &[GOAL_FILE_A], 0);
+        let sets: Vec<&[usize]> = vec![&[], &[0], &[chip_part], &[0, chip_part, file_part]];
+        for toggled in sets {
+            let set: std::collections::BTreeSet<usize> = toggled.iter().copied().collect();
+            let mut cx = ctx(false);
+            cx.compact = true;
+            cx.toggled = Some(&set);
+            let rows = crate::ui::message::render(&m, &cx, 80);
+            let joined = rows_text(&rows);
+            assert!(joined.contains("◎ goal injected (1 file)"), "{joined}");
+            for hidden in ["a.md", "A_BODY", GOAL_TEXT, "▾"] {
+                assert!(!joined.contains(hidden), "{hidden} leaked: {joined}");
+            }
+            assert!(toggle_parts(&rows).is_empty(), "{joined}");
+        }
+    }
+}
+
+#[test]
+fn goal_chip_click_expands_card_then_file() {
+    let m = goal_message(
+        "m_goal",
+        MessageSource::Human,
+        "Start implementing",
+        &[GOAL_FILE_A],
+        0,
+    );
+    let (mut app, mut rx) = app_with_messages(vec![m]);
+    // The app's cwd (`TEST_CWD`) does not contain `/repo`, so goal paths show in full.
+
+    // 1. Click the chip: text and file headers appear, bodies stay folded.
+    let (term, s) = render(&mut app, 100, 40);
+    let chip_y = screen_row(&s, "▸ ◎ goal injected (1 file)");
+    click_at(&mut app, find_col(&term, chip_y, "▸").unwrap(), chip_y);
+    let (term, s) = render(&mut app, 100, 40);
+    assert!(s.contains("▾ ◎ goal injected (1 file)"), "{s}");
+    assert!(s.contains(GOAL_TEXT) && s.contains("▸ /repo/a.md"), "{s}");
+    assert!(!s.contains("A_BODY"), "{s}");
+
+    // 2. Click the file header: its body appears.
+    let file_y = screen_row(&s, "▸ /repo/a.md");
+    click_at(&mut app, find_text_col(&s, file_y, "a.md").unwrap(), file_y);
+    let (term, s) = render(&mut app, 100, 40);
+    assert!(s.contains("▾ /repo/a.md") && s.contains("A_BODY"), "{s}");
+
+    // 3. Click the chip again: the card folds away with the file still expanded.
+    let chip_y = screen_row(&s, "▾ ◎ goal injected");
+    click_at(&mut app, find_col(&term, chip_y, "▾").unwrap(), chip_y);
+    let (term, s) = render(&mut app, 100, 40);
+    assert!(s.contains("▸ ◎ goal injected"), "{s}");
+    for hidden in ["a.md", "A_BODY", GOAL_TEXT] {
+        assert!(!s.contains(hidden), "{hidden} leaked: {s}");
+    }
+    let chip_y = screen_row(&s, "▸ ◎ goal injected");
+    click_at(&mut app, find_col(&term, chip_y, "▸").unwrap(), chip_y);
+    let (_, s) = render(&mut app, 100, 40);
+    assert!(s.contains("▾ /repo/a.md") && s.contains("A_BODY"), "{s}");
+    assert!(drain_requests(&mut rx).is_empty());
+}
+
+#[test]
+fn goal_embedded_click_in_peer_message() {
+    let m = goal_message("p1", peer_source(), "Start implementing", &[GOAL_FILE_A], 0);
+    let (mut app, mut rx) = app_with_messages(vec![m]);
+    app.live = vec![bg_session("ses_worker", "worker-1", SessionStatus::Idle, 0)];
+
+    // 1. Collapsed: only the session header.
+    let (_, s) = render(&mut app, 100, 40);
+    assert!(s.contains("▸ ↘ message from \"worker-1\""), "{s}");
+    for hidden in ["◎ goal", "a.md", "Start implementing"] {
+        assert!(!s.contains(hidden), "{hidden} leaked: {s}");
+    }
+
+    // 2. Click the header next to the (clickable) sender name: the card appears above the body.
+    let y = screen_row(&s, "▸ ↘ message from");
+    click_at(&mut app, header_close_quote_x(&s, y), y);
+    let (_, s) = render(&mut app, 100, 40);
+    assert!(s.contains("▾ ↘ message from \"worker-1\""), "{s}");
+    assert!(s.contains("◎ goal") && s.contains("▸ /repo/a.md"), "{s}");
+    assert!(
+        s.contains("Start implementing") && !s.contains("A_BODY"),
+        "{s}"
+    );
+    assert_eq!(app.current.as_deref(), Some(TEST_SESSION));
+    assert!(drain_requests(&mut rx).is_empty());
+
+    // 3. Click the file header: its body appears.
+    let y = screen_row(&s, "▸ /repo/a.md");
+    click_at(&mut app, find_text_col(&s, y, "a.md").unwrap(), y);
+    let (_, s) = render(&mut app, 100, 40);
+    assert!(s.contains("▾ /repo/a.md") && s.contains("A_BODY"), "{s}");
+
+    // 4. Fold the session: the card goes with it. Reopen: the file is still expanded.
+    let y = screen_row(&s, "▾ ↘ message from");
+    click_at(&mut app, header_close_quote_x(&s, y), y);
+    let (_, s) = render(&mut app, 100, 40);
+    assert!(s.contains("▸ ↘ message from"), "{s}");
+    for hidden in ["◎ goal", "a.md", "A_BODY"] {
+        assert!(!s.contains(hidden), "{hidden} leaked: {s}");
+    }
+    let y = screen_row(&s, "▸ ↘ message from");
+    click_at(&mut app, header_close_quote_x(&s, y), y);
+    let (_, s) = render(&mut app, 100, 40);
+    assert!(s.contains("▾ /repo/a.md") && s.contains("A_BODY"), "{s}");
+}
+
+#[test]
+fn goal_file_header_hover_highlights_arrow_in_bubble() {
+    use ratatui::style::Modifier;
+    let m = goal_message("p1", peer_source(), "Start implementing", &[GOAL_FILE_A], 0);
+    let (mut app, _rx) = app_with_messages(vec![m]);
+    let v = app.views.get_mut(TEST_SESSION).unwrap();
+    v.chat.toggle("p1", 0);
+    let (term, s) = render(&mut app, 100, 40);
+    let y = screen_row(&s, "▸ /repo/a.md");
+    let arrow_x = find_col(&term, y, "▸").unwrap();
+    let path_x = find_text_col(&s, y, "a.md").unwrap();
+
+    app.views.get_mut(TEST_SESSION).unwrap().chat.hover = Some((path_x, y));
+    let (term, _) = render(&mut app, 100, 40);
+    let buf = term.backend().buffer();
+    assert_eq!(buf[(arrow_x, y)].fg, crate::ui::theme::PRIMARY);
+    assert!(buf[(arrow_x, y)].modifier.contains(Modifier::BOLD));
+    assert_ne!(buf[(path_x, y)].fg, crate::ui::theme::PRIMARY);
 }
 
 #[test]
