@@ -14728,7 +14728,7 @@ fn goal_context_renders_lightweight_hint_without_body_dump() {
 }
 
 // ---------------------------------------------------------------------------
-// goal card: chip entry (Human / Reminder / Shell), embedded entry (Peer / Spawn, Compaction)
+// goal card: chip entry (every user message), embedded entry (Compaction)
 // ---------------------------------------------------------------------------
 
 /// Goal prose of the fixture injections.
@@ -15006,47 +15006,61 @@ fn goal_chip_expanded_shows_images_row() {
 }
 
 #[test]
-fn goal_embedded_in_session_message_follows_session_expansion() {
+fn goal_chip_in_session_message_sits_above_header() {
     let spawn = MessageSource::Spawn {
         from_id: "ses_parent".into(),
         from_name: "main".into(),
     };
     for source in [peer_source(), spawn] {
         let m = goal_message("m_peer", source, "Start implementing", &[GOAL_FILE_A], 0);
+        // The goal is this session's own: its chip shows whether or not the session is folded.
         let collapsed = goal_rows(&m, &[], "/repo");
         let collapsed_text = rows_text(&collapsed);
-        assert_eq!(collapsed.len(), 1, "{collapsed_text}");
-        assert_eq!(toggle_part(&collapsed, "▸ ↘"), 0, "{collapsed_text}");
-        for hidden in ["goal injected", "◎ goal", "a.md", GOAL_TEXT] {
+        assert_eq!(collapsed.len(), 2, "{collapsed_text}");
+        let chip = row_index(&collapsed, "▸ ◎ goal injected (1 file)");
+        let header = row_index(&collapsed, "▸ ↘");
+        assert!(chip < header, "{collapsed_text}");
+        for hidden in [GOAL_TEXT, "a.md", "Start implementing"] {
             assert!(
                 !collapsed_text.contains(hidden),
                 "{hidden} leaked: {collapsed_text}"
             );
         }
+        let chip_part = toggle_part(&collapsed, "goal injected");
+        assert_ne!(chip_part, 0);
+        assert_eq!(toggle_part(&collapsed, "▸ ↘"), 0, "{collapsed_text}");
 
-        let open = goal_rows(&m, &[0], "/repo");
+        // The chip opens the card between itself and the header; the body stays folded.
+        let open = goal_rows(&m, &[chip_part], "/repo");
         let open_text = rows_text(&open);
         assert!(
-            open_text.contains("▾ ↘") && open_text.contains("◎ goal"),
+            open_text.contains("▾ ◎ goal injected (1 file)"),
             "{open_text}"
         );
-        assert!(!open_text.contains("goal injected"), "{open_text}");
-        let header = row_index(&open, "▾ ↘");
-        let title = row_index(&open, "◎ goal");
-        let body = row_index(&open, "Start implementing");
-        assert!(header < title && title < body, "{open_text}");
-        assert!(open[title].hits.is_empty(), "{open_text}");
-        // Every card row sits inside the bubble.
-        for r in &open[header + 1..body] {
-            assert!(text::line_text(&r.line).starts_with('┃'), "{open_text}");
-        }
+        let title = row_index(&open, "│ Keep tests green");
+        let file = row_index(&open, "▸ a.md");
+        let header = row_index(&open, "▸ ↘");
+        assert!(chip < title && title < file && file < header, "{open_text}");
+        assert!(!open_text.contains("Start implementing"), "{open_text}");
         let file_part = toggle_part(&open, "▸ a.md");
-        assert_ne!(file_part, 0);
+        assert_ne!(file_part, chip_part);
 
-        let both = rows_text(&goal_rows(&m, &[0, file_part], "/repo"));
+        // Folding or unfolding the session leaves chip and card alone.
+        let body = rows_text(&goal_rows(&m, &[0], "/repo"));
+        assert!(
+            body.contains("▸ ◎ goal injected") && body.contains("Start implementing"),
+            "{body}"
+        );
+        assert!(!body.contains(GOAL_TEXT), "{body}");
+        let both = rows_text(&goal_rows(&m, &[chip_part, file_part], "/repo"));
         assert!(both.contains("▾ a.md") && both.contains("A_BODY"), "{both}");
-        assert!(both.contains("Start implementing"), "{both}");
-        // The file bit does not leak into the collapsed session.
+        assert!(!both.contains("Start implementing"), "{both}");
+        let all = rows_text(&goal_rows(&m, &[0, chip_part, file_part], "/repo"));
+        assert!(
+            all.contains("A_BODY") && all.contains("Start implementing"),
+            "{all}"
+        );
+        // A file bit alone still folds the card away.
         assert_eq!(
             rows_text(&goal_rows(&m, &[file_part], "/repo")),
             collapsed_text
@@ -15179,26 +15193,28 @@ fn goal_chip_click_expands_card_then_file() {
 }
 
 #[test]
-fn goal_embedded_click_in_peer_message() {
+fn goal_chip_click_in_peer_message() {
     let m = goal_message("p1", peer_source(), "Start implementing", &[GOAL_FILE_A], 0);
     let (mut app, mut rx) = app_with_messages(vec![m]);
     app.live = vec![bg_session("ses_worker", "worker-1", SessionStatus::Idle, 0)];
 
-    // 1. Collapsed: only the session header.
-    let (_, s) = render(&mut app, 100, 40);
+    // 1. Collapsed: the chip above the session header, no card, no body.
+    let (term, s) = render(&mut app, 100, 40);
     assert!(s.contains("▸ ↘ message from \"worker-1\""), "{s}");
-    for hidden in ["◎ goal", "a.md", "Start implementing"] {
+    for hidden in [GOAL_TEXT, "a.md", "Start implementing"] {
         assert!(!s.contains(hidden), "{hidden} leaked: {s}");
     }
 
-    // 2. Click the header next to the (clickable) sender name: the card appears above the body.
-    let y = screen_row(&s, "▸ ↘ message from");
-    click_at(&mut app, header_close_quote_x(&s, y), y);
+    // 2. Click the chip above the header: the card opens; the session itself stays folded.
+    let chip_y = screen_row(&s, "▸ ◎ goal injected (1 file)");
+    let header_y = screen_row(&s, "▸ ↘ message from");
+    assert!(chip_y < header_y, "{s}");
+    click_at(&mut app, find_col(&term, chip_y, "▸").unwrap(), chip_y);
     let (_, s) = render(&mut app, 100, 40);
-    assert!(s.contains("▾ ↘ message from \"worker-1\""), "{s}");
-    assert!(s.contains("◎ goal") && s.contains("▸ /repo/a.md"), "{s}");
+    assert!(s.contains("▾ ◎ goal injected (1 file)"), "{s}");
+    assert!(s.contains(GOAL_TEXT) && s.contains("▸ /repo/a.md"), "{s}");
     assert!(
-        s.contains("Start implementing") && !s.contains("A_BODY"),
+        !s.contains("Start implementing") && !s.contains("A_BODY"),
         "{s}"
     );
     assert_eq!(app.current.as_deref(), Some(TEST_SESSION));
@@ -15207,31 +15223,37 @@ fn goal_embedded_click_in_peer_message() {
     // 3. Click the file header: its body appears.
     let y = screen_row(&s, "▸ /repo/a.md");
     click_at(&mut app, find_text_col(&s, y, "a.md").unwrap(), y);
-    let (_, s) = render(&mut app, 100, 40);
+    let (term, s) = render(&mut app, 100, 40);
     assert!(s.contains("▾ /repo/a.md") && s.contains("A_BODY"), "{s}");
 
-    // 4. Fold the session: the card goes with it. Reopen: the file is still expanded.
-    let y = screen_row(&s, "▾ ↘ message from");
-    click_at(&mut app, header_close_quote_x(&s, y), y);
+    // 4. Click the chip again: the card folds; the file stays expanded.
+    let chip_y = screen_row(&s, "▾ ◎ goal injected");
+    click_at(&mut app, find_col(&term, chip_y, "▾").unwrap(), chip_y);
     let (_, s) = render(&mut app, 100, 40);
-    assert!(s.contains("▸ ↘ message from"), "{s}");
-    for hidden in ["◎ goal", "a.md", "A_BODY"] {
+    assert!(s.contains("▸ ◎ goal injected"), "{s}");
+    for hidden in [GOAL_TEXT, "a.md", "A_BODY"] {
         assert!(!s.contains(hidden), "{hidden} leaked: {s}");
     }
+
+    // 5. The header toggle is independent: the body opens with the card still folded.
     let y = screen_row(&s, "▸ ↘ message from");
-    app.last_click = None;
     click_at(&mut app, header_close_quote_x(&s, y), y);
     let (_, s) = render(&mut app, 100, 40);
-    assert!(s.contains("▾ /repo/a.md") && s.contains("A_BODY"), "{s}");
+    assert!(
+        s.contains("▾ ↘ message from") && s.contains("Start implementing"),
+        "{s}"
+    );
+    assert!(!s.contains("a.md"), "{s}");
 }
 
 #[test]
-fn goal_file_header_hover_highlights_arrow_in_bubble() {
+fn goal_file_header_hover_highlights_arrow() {
     use ratatui::style::Modifier;
     let m = goal_message("p1", peer_source(), "Start implementing", &[GOAL_FILE_A], 0);
+    let chip_part = toggle_part(&goal_rows(&m, &[], ""), "goal injected");
     let (mut app, _rx) = app_with_messages(vec![m]);
     let v = app.views.get_mut(TEST_SESSION).unwrap();
-    v.chat.toggle("p1", 0);
+    v.chat.toggle("p1", chip_part);
     let (term, s) = render(&mut app, 100, 40);
     let y = screen_row(&s, "▸ /repo/a.md");
     let arrow_x = find_col(&term, y, "▸").unwrap();

@@ -379,6 +379,9 @@ fn render_user(m: &Message, cx: &Ctx<'_>, w: usize) -> Vec<Row> {
     };
     let inner = w.saturating_sub(USER_BOX_CHROME).max(1);
     let mut rows = Vec::new();
+    if let Some(goal) = &m.goal_context {
+        rows.extend(goal_chip_rows(&m.id, goal, cx, w));
+    }
     if let Some((from_id, from_name, is_spawn, target)) = match &m.source {
         MessageSource::Peer {
             from_id,
@@ -418,19 +421,10 @@ fn render_user(m: &Message, cx: &Ctx<'_>, w: usize) -> Vec<Row> {
         if !expanded {
             return rows;
         }
-        if let Some(goal) = &m.goal_context {
-            for r in goal_embedded_rows(&m.id, goal, cx, inner, 0) {
-                rows.push(bubble.wrap_filled(r));
-            }
-            rows.push(bubble.wrap(Row::new(Line::default())).decor());
-        }
         rows.extend(user_body_rows(m, &raw, inner, &bubble));
         rows.extend(image_badge_row(m, inner, &bubble));
         rows.push(user_meta_row(m, inner, &bubble, cx.readonly));
         return rows;
-    }
-    if let Some(goal) = &m.goal_context {
-        rows.extend(goal_chip_rows(&m.id, goal, cx, w));
     }
     rows.push(bubble.wrap(Row::new(user_header(&m.source, bg))).decor());
     rows.extend(user_body_rows(m, &raw, inner, &bubble));
@@ -686,7 +680,7 @@ const GOAL_RAIL: &str = "│ ";
 const GOAL_FILE_BODY_INDENT: &str = "  ";
 /// Columns goal card content needs besides `pad`: rail and a right margin.
 const GOAL_CARD_CHROME: usize = 3;
-/// Static title of a goal card embedded in a session / compaction message.
+/// Static title of a goal card embedded in a compaction message.
 const GOAL_EMBEDDED_TITLE: &str = "◎ goal";
 
 const BYTES_PER_KIB: u64 = 1024;
@@ -898,8 +892,8 @@ fn goal_chip_row(msg_id: &str, goal: &GoalInjection, expanded: bool, w: usize) -
         })
 }
 
-/// Static `◎ goal` title and the card content, for session / compaction messages whose body
-/// is expanded. The caller decides that by the message's own toggle; the card has none.
+/// Static `◎ goal` title and the card content, shown with an expanded compaction summary. The
+/// caller decides that by the message's own toggle; the card has none.
 fn goal_embedded_rows(
     msg_id: &str,
     goal: &GoalInjection,
@@ -1089,17 +1083,6 @@ impl Bubble {
             r.end = Some((BUBBLE_INSET + lw) as u16);
         }
         r
-    }
-
-    /// `wrap` for rows built without the bubble background: fills it in on spans that lack one.
-    fn wrap_filled(&self, mut r: Row) -> Row {
-        let bg = self.bg;
-        for s in &mut r.line.spans {
-            if s.style.bg.is_none() {
-                s.style = s.style.bg(bg);
-            }
-        }
-        self.wrap(r)
     }
 }
 
@@ -3406,31 +3389,5 @@ mod tests {
         assert_eq!(goal_omitted_label("budget_exceeded"), "budget exceeded");
         assert_eq!(goal_omitted_label("unreadable"), "unreadable");
         assert_eq!(goal_omitted_label("something_else"), "omitted");
-    }
-
-    #[test]
-    fn bubble_wrap_filled_fills_missing_backgrounds() {
-        let bubble = Bubble {
-            bar: Span::raw("┃"),
-            bg: theme::PANEL,
-            w: 20,
-        };
-        let row = Row::new(Line::from(vec![
-            Span::raw("plain"),
-            Span::styled("badge", Style::new().bg(theme::ACCENT)),
-        ]));
-        let wrapped = bubble.wrap_filled(row);
-        let backgrounds: Vec<Option<Color>> =
-            wrapped.line.spans.iter().map(|s| s.style.bg).collect();
-        assert_eq!(
-            backgrounds,
-            vec![
-                None,
-                Some(theme::PANEL),
-                Some(theme::PANEL),
-                Some(theme::ACCENT),
-                Some(theme::PANEL),
-            ]
-        );
     }
 }
