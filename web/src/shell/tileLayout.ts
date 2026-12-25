@@ -1,10 +1,14 @@
 // Where the tiles of the split view go.
 //
-//   cols = min(ceil(sqrt(n)), floor((W - 2*pad + gap) / (minWidth + gap)))   at least 1
+//   fitCols = floor((W - 2*pad + gap) / (minWidth + gap))                    at least 1
+//   fitRows = floor((H - 2*pad + gap) / (minHeight + gap))                   at least 1
+//   cols = min(ceil(sqrt(n)), fitCols)
+//          min(fitCols, ceil(n / fitRows))                                   if those take more than fitRows rows
 //   rows = ceil(n / cols)
 //   tile height = max(minHeight, (H - 2*pad - (rows - 1)*gap) / rows)       the grid scrolls if taller than H
 //
-// The tiles of a partly filled last row share its width.
+// So the grid scrolls only when the tiles cannot all fit at the minimum size. The tiles of a partly
+// filled last row share its width.
 
 import { metrics } from '../theme/generated/theme.ts'
 
@@ -43,11 +47,20 @@ export interface Rect {
   height: number
 }
 
+// About square. When that would scroll, just enough columns for one page, else all that fit.
+function columnCount(count: number, width: number, height: number, spec: TileSpec): number {
+  const { minWidth, minHeight, gap, padding } = spec
+  const fitColumns = Math.max(1, Math.floor((width - 2 * padding + gap) / (minWidth + gap)))
+  const fitRows = Math.max(1, Math.floor((height - 2 * padding + gap) / (minHeight + gap)))
+  const squareColumns = Math.min(Math.ceil(Math.sqrt(count)), fitColumns)
+  if (Math.ceil(count / squareColumns) <= fitRows) return squareColumns
+  return Math.min(fitColumns, Math.ceil(count / fitRows))
+}
+
 export function tileRects(count: number, width: number, height: number, spec: TileSpec): Rect[] {
   if (count === 0) return []
-  const { minWidth, minHeight, gap, padding } = spec
-  const fitting = Math.max(1, Math.floor((width - 2 * padding + gap) / (minWidth + gap)))
-  const columns = Math.min(Math.ceil(Math.sqrt(count)), fitting)
+  const { minHeight, gap, padding } = spec
+  const columns = columnCount(count, width, height, spec)
   const rows = Math.ceil(count / columns)
   const tileHeight = Math.max(minHeight, (height - 2 * padding - (rows - 1) * gap) / rows)
 

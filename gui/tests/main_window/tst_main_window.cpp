@@ -1399,6 +1399,23 @@ void TestMainWindow::splitViewQuickToggleKeepsTilesOnTheGrid()
 	window->resize(window->size() + QSize(320, 120));
 	QTRY_VERIFY(tilesOnTheGrid(window->contentItem(), tileGrid));
 
+	// Three tiles fit side by side but not in two rows: they take a third column rather than
+	// scroll, and the width a tile settles its content on follows the same rule.
+	f.stub.add(u"ses_c"_s, 3);
+	f.stub.add(u"ses_d"_s, 4);
+	f.stub.broadcastSessions();
+	window->resize(1700, 600);
+	QTRY_COMPARE(tileGrid->property("columns").toInt(), 3);
+	QCOMPARE(tileGrid->property("rows").toInt(), 1);
+	QTRY_VERIFY(tilesOnTheGrid(window->contentItem(), tileGrid));
+	QTRY_VERIFY([&] {
+		tiles.clear();
+		collectTiles(window->contentItem(), tiles);
+		return tiles.size() == 3 && std::all_of(tiles.cbegin(), tiles.cend(), [](const QQuickItem* tile) {
+			return qFuzzyCompare(tile->property("stableWidth").toReal(), tile->width());
+		});
+	}());
+
 	QVERIFY(warningSpy.isEmpty());
 }
 

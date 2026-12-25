@@ -3,9 +3,9 @@ import QtQuick
 import QtQuick.Controls
 import RefGui
 
-// Split view: the tiles on a grid. Columns follow the width (at most as many as fit at the
-// minimum tile width, else about square); a partly filled last row shares its width. When the
-// grid is taller than the area it scrolls.
+// Split view: the tiles on a grid, about square as far as tiles of the minimum width fit, with
+// more columns when those keep every tile on one page. A partly filled last row shares its
+// width. When the grid is taller than the area it scrolls.
 Item {
 	id: grid
 
@@ -24,8 +24,7 @@ Item {
 	property bool sidebarAnimating: false
 	property real minAreaWidth: width
 	readonly property real stableWidth: sidebarAnimating ? minAreaWidth : width
-	readonly property int fit: Math.max(1, Math.floor((width - 2 * padding + gap) / (Theme.tileMinWidth + gap)))
-	readonly property int columns: Math.max(1, Math.min(Math.ceil(Math.sqrt(count)), fit))
+	readonly property int columns: columnsFor(width)
 	readonly property int rows: Math.ceil(count / columns)
 	readonly property real tileHeight: rows === 0 ? 0 : Math.max(Theme.tileMinHeight, (height - contentTop - padding - (rows - 1) * gap) / rows)
 	readonly property real gridHeight: rows === 0 ? 0 : contentTop + padding + rows * tileHeight + (rows - 1) * gap
@@ -44,6 +43,16 @@ Item {
 		target: Workspace.tileStage
 		property: "lingerMs"
 		value: Motion.slow
+	}
+
+	// About square. When that would scroll, just enough columns for one page, else all that fit.
+	function columnsFor(areaWidth: real): int {
+		const fitColumns = Math.max(1, Math.floor((areaWidth - 2 * padding + gap) / (Theme.tileMinWidth + gap)))
+		const fitRows = Math.max(1, Math.floor((height - contentTop - padding + gap) / (Theme.tileMinHeight + gap)))
+		const squareColumns = Math.max(1, Math.min(Math.ceil(Math.sqrt(count)), fitColumns))
+		if (Math.ceil(count / squareColumns) <= fitRows)
+			return squareColumns
+		return Math.min(fitColumns, Math.ceil(count / fitRows))
 	}
 
 	function syncLightboxOpen() {
@@ -156,8 +165,7 @@ Item {
 				readonly property int row: Math.floor(place / grid.columns)
 				readonly property int inRow: Math.max(1, row === grid.rows - 1 ? grid.count - row * grid.columns : grid.columns)
 				readonly property real slotWidth: (grid.width - 2 * grid.padding - (inRow - 1) * grid.gap) / inRow
-				readonly property int stableFit: Math.max(1, Math.floor((grid.stableWidth - 2 * grid.padding + grid.gap) / (Theme.tileMinWidth + grid.gap)))
-				readonly property int stableColumns: Math.max(1, Math.min(Math.ceil(Math.sqrt(grid.count)), stableFit))
+				readonly property int stableColumns: grid.columnsFor(grid.stableWidth)
 				readonly property int stableRows: Math.ceil(grid.count / stableColumns)
 				readonly property int stableRow: Math.floor(place / stableColumns)
 				readonly property int stableInRow: Math.max(1, stableRow === stableRows - 1 ? grid.count - stableRow * stableColumns : stableColumns)

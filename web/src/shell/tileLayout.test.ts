@@ -38,6 +38,20 @@ describe('tileRects', () => {
     expect(rects[0]!.height).toBe(300)
     expect(gridHeight(rects, 16)).toBeGreaterThan(400)
   })
+
+  // 2180 x 644 holds exactly 5 columns and 2 rows of minimum tiles.
+  it('adds columns beyond ceil(sqrt(n)) so that tiles which fit do not scroll', () => {
+    const rects = tileRects(10, 2180, 644, spec)
+    expect(new Set(rects.map((rect) => rect.x)).size).toBe(5)
+    expect(rects[0]).toMatchObject({ width: 420, height: 300 })
+    expect(gridHeight(rects, 16)).toBe(644)
+  })
+
+  it('uses every column that fits when the tiles have to scroll anyway', () => {
+    const rects = tileRects(12, 2180, 644, spec)
+    expect(new Set(rects.slice(0, 5).map((rect) => rect.y)).size).toBe(1)
+    expect(gridHeight(rects, 16)).toBeGreaterThan(644)
+  })
 })
 
 describe('neighbor', () => {
