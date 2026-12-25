@@ -1,14 +1,15 @@
 //! Hub: registry of live sessions and frontend connections, event routing, session-list
 //! broadcasting (debounced) and the idle-timeout logic.
 
+use crate::last_open::LastOpen;
 use crate::mcp::McpManager;
 use crate::session::{Session, SessionState};
 use crate::store::Store;
 use crate::util::lock;
 use ref_config::Config;
 use ref_proto::{
-    HistoryChange, IDLE_EXIT_NOW, IDLE_NEVER, InstanceInfo, Message, NotifyKind, ServerFrame,
-    SessionEvent, SessionInfo, SessionStatus,
+    HistoryChange, IDLE_EXIT_NOW, IDLE_NEVER, InstanceInfo, Message, NotifyKind, RestoreOffer,
+    ServerFrame, SessionEvent, SessionInfo, SessionStatus,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -275,6 +276,7 @@ pub struct Hub {
     pub(crate) shell_completer: tokio::sync::Mutex<crate::shell_complete::ShellCompleter>,
     pub instance: Mutex<Option<InstanceInfo>>,
     pub update: Arc<crate::update::UpdateManager>,
+    pub(crate) last_open: LastOpen,
 }
 
 impl Hub {
@@ -308,6 +310,7 @@ impl Hub {
             ),
             instance: Mutex::new(None),
             update,
+            last_open: LastOpen::default(),
         });
         tokio::spawn(broadcaster(Arc::downgrade(&hub)));
         hub
@@ -347,6 +350,7 @@ impl Hub {
     pub(crate) fn insert_session(&self, s: Arc<Session>) {
         lock(&self.sessions).insert(s.id.clone(), s);
         self.mark_dirty();
+        self.last_open.dismiss(self);
     }
 
     pub fn remove_session(&self, id: &str) -> Option<Arc<Session>> {
@@ -483,6 +487,21 @@ impl Hub {
         }
     }
 
+    pub(crate) fn broadcast_restore_offer(
+        &self,
+        offer: Option<RestoreOffer>,
+        restored_ids: Vec<String>,
+    ) {
+        for c in self.conns() {
+            if c.lock().receives_broadcasts() {
+                c.send(ServerFrame::RestoreOffer {
+                    offer: offer.clone(),
+                    restored_ids: restored_ids.clone(),
+                });
+            }
+        }
+    }
+
     pub fn broadcast_update_status(&self, status: &ref_proto::UpdateStatusInfo) {
         self.update.notify_status(status);
         for c in self.conns() {
@@ -611,6 +630,8 @@ async fn broadcaster(hub: Weak<Hub>) {
         tokio::time::sleep(SESSIONS_DEBOUNCE).await;
         let Some(h) = hub.upgrade() else { return };
         let infos = h.infos();
+        // Before the check below: attaching again in the foreground changes only `viewed`.
+        h.last_open.observe(&h);
         if last.as_ref() == Some(&infos) {
             continue;
         }

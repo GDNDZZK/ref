@@ -4,7 +4,7 @@ use crate::hub::{Conn, Hub};
 use crate::util::lock;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use ref_proto::{ClientFrame, InstanceInfo, Request, ServerFrame};
+use ref_proto::{ClientFrame, InstanceInfo, Request, RestoreOffer, ServerFrame};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -441,12 +441,14 @@ async fn handle_hello(
     }
     tracing::info!(conn = conn.id, %client, version, readonly, "hello");
     if let Some(id) = frame.id {
-        conn.send(ServerFrame::Response {
-            id,
-            ok: true,
-            result: hello_result(hub, &cwd, readonly),
-            error: None,
-            code: None,
+        hub.last_open.send_with_offer(|offer| {
+            conn.send(ServerFrame::Response {
+                id,
+                ok: true,
+                result: hello_result(hub, &cwd, readonly, offer),
+                error: None,
+                code: None,
+            });
         });
     }
     conn.send(ServerFrame::Sessions {
@@ -504,7 +506,7 @@ impl From<&InstanceInfo> for PublicInstance {
 }
 
 /// Result of the hello request.
-fn hello_result(hub: &Hub, cwd: &str, readonly: bool) -> Value {
+fn hello_result(hub: &Hub, cwd: &str, readonly: bool, offer: Option<RestoreOffer>) -> Value {
     let instance = (!readonly)
         .then(|| lock(&hub.instance).as_ref().map(PublicInstance::from))
         .flatten();
@@ -516,6 +518,8 @@ fn hello_result(hub: &Hub, cwd: &str, readonly: bool) -> Value {
     });
     if readonly {
         res["readonly"] = Value::Bool(true);
+    } else {
+        res["restore_offer"] = json!(offer);
     }
     res
 }
@@ -572,6 +576,22 @@ mod tests {
     type ClientWs = tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >;
+
+    #[tokio::test]
+    async fn hello_result_carries_the_offer_for_frontends_only() {
+        let name = format!("ref-hello-{}", crate::util::random_hex(6));
+        let hub = Hub::new(crate::HubOptions::new(std::env::temp_dir().join(name)));
+        let offer = RestoreOffer {
+            sessions: Vec::new(),
+            viewed: None,
+        };
+
+        let frontend = hello_result(&hub, "/work", false, Some(offer.clone()));
+        assert_eq!(frontend["restore_offer"], json!(offer));
+
+        let observer = hello_result(&hub, "", true, Some(offer));
+        assert!(observer.get("restore_offer").is_none());
+    }
 
     async fn send_frame(ws: &mut ClientWs, id: u64, req: Request) {
         let text = serde_json::to_string(&ClientFrame { id: Some(id), req }).unwrap();

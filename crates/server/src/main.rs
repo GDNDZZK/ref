@@ -244,6 +244,7 @@ async fn serve(cli: Cli) -> anyhow::Result<()> {
     ref_server::update::cleanup_stale_artifacts();
     let running = ref_server::start(opts, &bind, port, auth).await?;
     ref_server::update::restore_after_update(&running.hub).await;
+    ref_server::last_open::start(&running.hub).await;
     let info = InstanceInfo {
         pid,
         port: running.addr.port(),

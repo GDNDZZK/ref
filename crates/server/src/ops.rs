@@ -298,6 +298,8 @@ pub async fn close_session(hub: &Arc<Hub>, s: &Arc<Session>) {
 
 /// Graceful shutdown: abort every run, persist all sessions, close MCP clients.
 pub async fn shutdown_all(hub: &Arc<Hub>) {
+    // Before the aborts below turn every session idle.
+    hub.last_open.freeze(hub);
     let all = hub.sessions();
     for s in &all {
         crate::engine::abort(hub, s, true);

@@ -714,10 +714,7 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             let status = hub.update.ack_updated(hub, is_local);
             Ok(json!({ "status": status }))
         }
-        Request::AnswerRestore { .. } => Err(ApiError::coded(
-            ref_proto::ERR_NO_RESTORE_OFFER,
-            "Nothing to restore.",
-        )),
+        Request::AnswerRestore { accept } => crate::last_open::answer(hub, accept).await,
     }
 }
 
@@ -1111,6 +1108,10 @@ async fn attach(
         };
         (snapshot, goal_changed)
     };
+    let opened_in_front = foreground && conn.lock().frontend;
+    if opened_in_front {
+        hub.last_open.note_viewed(&session_id);
+    }
     if goal_changed {
         crate::ops::persist(hub, &s);
     }
