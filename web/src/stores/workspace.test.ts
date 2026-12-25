@@ -638,7 +638,7 @@ describe('restore offer', () => {
 
     expect(workspace.restoreOffer).toBeUndefined()
     expect(workspace.currentId).toBeUndefined()
-    expect(gone).toEqual(['ses_1', 'ses_2'])
+    expect(gone.sort()).toEqual(['ses_1', 'ses_2'])
   })
 
   it('opens a waiting session from the history in split view with a fresh load', async () => {
