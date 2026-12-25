@@ -27,6 +27,18 @@ QString moreLines(int lines)
 	return QCoreApplication::translate("LineView", "Show %n more line(s)", "", lines);
 }
 
+// The title of the restore card, and its toast about sessions that stayed lost.
+QString restoreQuestion(int sessions)
+{
+	return QCoreApplication::translate("RestoreCard", "Restore %n session(s) from last time?", "", sessions);
+}
+
+QString restoreFailures(int sessions)
+{
+	return QCoreApplication::translate("Workspace", "%n session(s) could not be restored: %1", "", sessions)
+	    .arg(u"fix-ci: Directory does not exist: /x"_s);
+}
+
 } // namespace
 
 class TestAppTranslator : public QObject
@@ -56,6 +68,10 @@ private slots:
 		QCOMPARE(grepChip(1, 3), u"1 match in 3 files"_s);
 		QCOMPARE(QCoreApplication::translate("FindBody", "%n result(s)", "", 0), u"0 results"_s);
 		QCOMPARE(QCoreApplication::translate("BashBody", "%n earlier line(s)", "", 1), u"1 earlier line"_s);
+		QCOMPARE(restoreQuestion(1), u"Restore 1 session from last time?"_s);
+		QCOMPARE(restoreQuestion(2), u"Restore 2 sessions from last time?"_s);
+		QCOMPARE(restoreFailures(1), u"1 session could not be restored: fix-ci: Directory does not exist: /x"_s);
+		QCOMPARE(restoreFailures(2), u"2 sessions could not be restored: fix-ci: Directory does not exist: /x"_s);
 	}
 
 	void aLanguageWithoutAFileShowsEnglishPlurals()
@@ -97,6 +113,10 @@ private slots:
 		QCOMPARE(grepChip(1, 1), u"1 个文件中有 1 处匹配"_s);
 		QCOMPARE(grepChip(5, 2), u"2 个文件中有 5 处匹配"_s);
 		QCOMPARE(moreLines(3), u"再显示 3 行"_s);
+		QCOMPARE(restoreQuestion(2), u"恢复上次的 2 个会话？"_s);
+		QCOMPARE(QCoreApplication::translate("RestoreCard", "Interrupted"), u"被中断"_s);
+		QCOMPARE(QCoreApplication::translate("RestoreCard", "Idle"), u"空闲"_s);
+		QCOMPARE(restoreFailures(2), u"2 个会话未能恢复：fix-ci: Directory does not exist: /x"_s);
 		QCOMPARE(QCoreApplication::translate("ConfigDialog", "Providers & Models"), u"提供商与模型"_s);
 		QCOMPARE(QCoreApplication::translate("Commands", "Reload configuration"), u"重新加载配置"_s);
 		QCOMPARE(QCoreApplication::translate("refgui::composer::ComposerModel", "Unknown command /%1 — did you mean /%2?")

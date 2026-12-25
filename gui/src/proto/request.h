@@ -110,6 +110,7 @@ QJsonObject removeFromGroup(const QString& groupId, const QString& sessionId);
 QJsonObject mergeGroups(const QString& sourceGroupId, const QString& targetGroupId);
 QJsonObject restoreGroup(const QString& groupId);
 QJsonObject restoreGroupMember(const QString& groupId, const QString& sessionId);
+QJsonObject answerRestore(bool accept);
 QJsonObject getUpdateStatus();
 QJsonObject checkUpdate(bool force = false, std::optional<bool> includePrerelease = std::nullopt);
 QJsonObject listReleases(std::optional<int> page = 1,

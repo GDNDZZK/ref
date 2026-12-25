@@ -23,7 +23,8 @@ Rectangle {
 	readonly property real minRunningHeight: Theme.sidebarMinRunningRows * (Theme.sidebarRowHeight + runningRowSpacing)
 	readonly property real minHistoryHeight: Theme.sidebarMinHistoryRows * Theme.sidebarHistoryRowHeight
 	readonly property real chromeHeight: Theme.sidebarHeaderHeight + newRowHeight + 2 * Theme.sidebarSectionHeight + Theme.sidebarFooterHeight
-	readonly property real bodySpace: Math.max(0, height - chromeHeight)
+	// The restore card takes its room off the top, whatever is folded.
+	readonly property real bodySpace: Math.max(0, height - chromeHeight - restoreCard.height)
 	readonly property real historyOverhead: searchHeight + historyGap
 	readonly property bool todoExpanded: Workspace.settings.sidebarTodoExpanded
 	readonly property bool runningExpanded: Workspace.settings.sidebarRunningExpanded
@@ -759,10 +760,15 @@ Rectangle {
 			}
 		}
 
+		RestoreCard {
+			id: restoreCard
+			anchors.top: runningHeader.bottom
+		}
+
 		ListView {
 			id: running
 			objectName: "runningList"
-			anchors.top: runningHeader.bottom
+			anchors.top: restoreCard.bottom
 			width: parent.width
 			height: sidebar.runningTargetHeight
 			visible: height > 0

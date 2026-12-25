@@ -170,6 +170,7 @@ public:
 	QCoro::Task<Result<QList<proto::StashGroup>>> mergeGroups(QString sourceGroupId, QString targetGroupId);
 	QCoro::Task<Result<proto::RestoreGroupResult>> restoreGroup(QString groupId);
 	QCoro::Task<Result<proto::RestoreGroupMemberResult>> restoreGroupMember(QString groupId, QString sessionId);
+	QCoro::Task<Result<proto::RestoreAnswer>> answerRestore(bool accept);
 	QCoro::Task<Result<proto::UpdateStatusInfo>> getUpdateStatus();
 	QCoro::Task<Result<proto::CheckUpdateResult>> checkUpdate(bool force = false, std::optional<bool> includePrerelease = std::nullopt);
 	QCoro::Task<Result<proto::ReleaseListPage>> listReleases(std::optional<int> page = 1,

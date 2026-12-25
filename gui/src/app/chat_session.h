@@ -109,6 +109,14 @@ public:
 	QCoro::Task<refgui::client::Result<QByteArray>> fetchImage(QString imageId);
 	// Stays shown but no longer in the foreground (split view). Precondition: attached.
 	QCoro::Task<refgui::client::Result<void>> background();
+	// Attaches again when the reconnect left that to the restore offer; the task fails when the
+	// backend refuses (SessionController::resumeDeferredReattach).
+	QCoro::Task<refgui::client::Result<void>> resumeDeferredReattach() { return m_controller.resumeDeferredReattach(); }
+	// The reconnect left the attach to the restore offer: the view is open, the backend does not
+	// have the session live until it is attached again.
+	bool isReattachDeferred() const { return m_controller.isReattachDeferred(); }
+	// An attach is on its way (SessionController::isAttaching).
+	bool isAttaching() const { return m_controller.isAttaching(); }
 
 	QAbstractItemModel* blocks();
 	// A reply is being produced or still being shown.

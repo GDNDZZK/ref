@@ -6,6 +6,7 @@
 #include <QDir>
 
 #include <utility>
+#include <variant>
 
 using namespace Qt::StringLiterals;
 using namespace std::chrono_literals;
@@ -66,6 +67,7 @@ Backend::Backend(Source source, QString cwd, QObject* parent)
 	, m_client(this)
 	, m_stop(std::make_shared<StopSource>())
 {
+	connect(&m_client, &ServerClient::frameReceived, this, &Backend::onFrame);
 }
 
 Backend::~Backend()
@@ -95,6 +97,7 @@ void Backend::switchSource(Source source)
 	emit loopCancelled();
 	m_mock.reset();
 	m_hello = {};
+	setRestoreOffer(std::nullopt);
 	m_stop = std::make_shared<StopSource>();
 	if(m_started && !m_stopping)
 	{
@@ -133,6 +136,7 @@ QCoro::Task<> Backend::run(quint64 generation, std::shared_ptr<StopSource> stop)
 			continue;
 		}
 
+		setRestoreOffer(m_hello.restoreOffer);
 		setState(State::Connected);
 		emit connected();
 		if(m_stopping || generation != m_generation)
@@ -224,6 +228,41 @@ QCoro::Task<std::expected<Endpoint, QString>> Backend::startMock(quint64 generat
 	}
 	m_mock = std::move(*mock);
 	co_return m_mock->endpoint();
+}
+
+bool Backend::isRestoreOffered(const QString& sessionId) const
+{
+	if(!m_restoreOffer)
+	{
+		return false;
+	}
+	for(const proto::RestoreCandidate& candidate : m_restoreOffer->sessions)
+	{
+		if(candidate.info.id == sessionId)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+void Backend::setRestoreOffer(std::optional<proto::RestoreOffer> offer, QStringList restoredIds)
+{
+	QString previousViewed;
+	if(m_restoreOffer && m_restoreOffer->viewed)
+	{
+		previousViewed = *m_restoreOffer->viewed;
+	}
+	m_restoreOffer = std::move(offer);
+	emit restoreOfferChanged(std::move(restoredIds), previousViewed);
+}
+
+void Backend::onFrame(const proto::ServerFrame& frame)
+{
+	if(const auto* restore = std::get_if<proto::RestoreOfferFrame>(&frame))
+	{
+		setRestoreOffer(restore->offer, restore->restoredIds);
+	}
 }
 
 void Backend::setState(State state, QString reason)

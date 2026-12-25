@@ -58,6 +58,9 @@ bool isUnknownOpFailure(const refgui::client::Failure& failure)
 
 constexpr QLatin1StringView GoalFileDialogId = "goal-file"_L1; // matches DialogId.goalFile
 
+// The backend's error code once the restore offer is gone, e.g. answered from another front end.
+const QString NoRestoreOfferCode = u"no_restore_offer"_s;
+
 bool isDialogAllowedInReadOnly(const QString& dialog)
 {
 	return dialog == u"backend"_s || dialog == GoalFileDialogId;
@@ -97,6 +100,7 @@ Workspace::Workspace(refgui::cli::LaunchOptions options, QString settingsPath, Q
 	connect(&m_connection, &refgui::workspace::Connection::updateStatusReceived, this, [this](const refgui::proto::UpdateStatusInfo& status) { applyUpdateStatus(status); });
 	connect(&m_connection, &refgui::workspace::Connection::updateApplyingReceived, this, &Workspace::onUpdateApplying);
 	connect(&m_directory, &refgui::workspace::SessionDirectory::liveChanged, this, &Workspace::onLiveChanged);
+	connect(&m_connection.backend(), &refgui::client::Backend::restoreOfferChanged, this, &Workspace::onRestoreOfferChanged);
 	connect(&m_directory, &refgui::workspace::SessionDirectory::historyLoadedChanged, this, [this] {
 		emit historyLoadedChanged();
 		rebuildKnownSessions(m_directory.historyLoaded());
@@ -1397,7 +1401,7 @@ void Workspace::closeSession(const QString& sessionId)
 
 QCoro::Task<> Workspace::closeTask(QString sessionId)
 {
-	const Result<void> closed = co_await m_directory.close(sessionId);
+	const Result<void> closed = co_await whenLive(sessionId, [sessionId] { return m_directory.close(sessionId); });
 	if(toastFailure(closed))
 	{
 		co_return;
@@ -1613,10 +1617,18 @@ void Workspace::onLiveChanged()
 	syncKnownSessionsFromDirectory();
 	for(auto it = before.cbegin(); it != before.cend(); ++it)
 	{
-		if(!now.contains(it.key()))
+		if(now.contains(it.key()))
 		{
-			handleGone(it.key());
+			continue;
 		}
+		// A session the backend offers to restore may come back with that; it stays open until the
+		// offer was answered (onRestoreOfferChanged).
+		if(m_connection.backend().isRestoreOffered(it.key()))
+		{
+			m_restoreDeferred.insert(it.key());
+			continue;
+		}
+		handleGone(it.key());
 	}
 	// Closed sessions the backend no longer lists cannot come back.
 	m_leaving.removeIf([this, &now](const QString& id) { return !now.contains(id) && !m_chats.contains(id); });
@@ -1660,4 +1672,106 @@ void Workspace::onLiveChanged()
 	syncConfigCwd();
 	emit splitCreatorsChanged();
 	emit backendChanged(); // canRestartBackend depends on the sessions' states
+}
+
+QVariantList Workspace::restoreOffer() const
+{
+	const std::optional<refgui::proto::RestoreOffer>& offer = m_connection.backend().restoreOffer();
+	if(!offer)
+	{
+		return {};
+	}
+	QVariantList rows;
+	rows.reserve(offer->sessions.size());
+	for(const refgui::proto::RestoreCandidate& candidate : offer->sessions)
+	{
+		rows.append(QVariantMap{{u"name"_s, refgui::workspace::SessionListModel::displayTitleFor(candidate.info)},
+		                        {u"interrupted"_s, candidate.interrupted}});
+	}
+	return rows;
+}
+
+void Workspace::answerRestore(bool accept)
+{
+	if(m_restoreBusy)
+	{
+		return;
+	}
+	m_restoreBusy = true;
+	emit restoreBusyChanged();
+	[](QPointer<Workspace> self, bool accepted) -> QCoro::Task<> {
+		const Result<refgui::proto::RestoreAnswer> answer = co_await self->m_connection.backend().client().answerRestore(accepted);
+		if(!self)
+		{
+			co_return;
+		}
+		self->m_restoreBusy = false;
+		emit self->restoreBusyChanged();
+		if(!answer)
+		{
+			// Another front end answered first: its frame already did what was needed.
+			if(answer.error().code != NoRestoreOfferCode)
+			{
+				self->toastFailure(answer);
+			}
+			co_return;
+		}
+		if(answer->failed.isEmpty())
+		{
+			co_return;
+		}
+		QStringList reasons;
+		for(const refgui::proto::RestoreFailure& failure : answer->failed)
+		{
+			reasons.append(u"%1: %2"_s.arg(failure.name, failure.error));
+		}
+		const int failedCount = static_cast<int>(answer->failed.size());
+		const QString text = tr("%n session(s) could not be restored: %1", nullptr, failedCount).arg(reasons.join(u"; "_s));
+		self->toast(refgui::workspace::ToastLevel::Error, refgui::workspace::toastText(text));
+	}(QPointer<Workspace>(this), accept);
+}
+
+// The backend announced, answered or dropped the restore offer. The sessions the answer brought
+// back attach again; the others are gone after all, unless the session was attached meanwhile (a
+// request of its view, see whenLive, or opening it: that brings it back too, and drops the
+// offer). Without a current session, the one some front end had in front is opened.
+void Workspace::onRestoreOfferChanged(const QStringList& restoredIds, const QString& previousViewed)
+{
+	emit restoreOfferChanged();
+	if(m_connection.backend().restoreOffer())
+	{
+		return; // Hello announced it: the deferred sessions keep waiting
+	}
+	const QSet<QString> deferred = std::exchange(m_restoreDeferred, {});
+	for(const QString& id : deferred)
+	{
+		ChatSession* session = findSession(id);
+		if(restoredIds.contains(id))
+		{
+			if(session != nullptr)
+			{
+				session->resumeDeferredReattach();
+			}
+			continue;
+		}
+		// Attached meanwhile, or being attached: the backend made it live and the list says so a
+		// moment later.
+		const bool attaching = session != nullptr && !session->isReattachDeferred() && (session->isAttached() || session->isAttaching());
+		if(!attaching)
+		{
+			handleGone(id);
+		}
+	}
+	const bool nothingToOpen = m_current != nullptr || previousViewed.isEmpty() || !restoredIds.contains(previousViewed);
+	if(nothingToOpen)
+	{
+		return;
+	}
+	[](QPointer<Workspace> self, QString id) -> QCoro::Task<> {
+		const Result<void> shown = co_await self->show(id);
+		if(self)
+		{
+			self->toastFailure(shown);
+		}
+	}(QPointer<Workspace>(this), previousViewed);
 }

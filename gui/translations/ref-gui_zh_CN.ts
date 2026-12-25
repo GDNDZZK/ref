@@ -4124,6 +4124,41 @@ $ARGUMENTS</translation>
     </message>
 </context>
 <context>
+    <name>RestoreCard</name>
+    <message numerus="yes">
+        <location filename="../src/app/RestoreCard.qml" line="41"/>
+        <source>Restore %n session(s) from last time?</source>
+        <translation>
+            <numerusform>恢复上次的 %n 个会话？</numerusform>
+        </translation>
+    </message>
+    <message>
+        <location filename="../src/app/RestoreCard.qml" line="82"/>
+        <source>Interrupted</source>
+        <translation>被中断</translation>
+    </message>
+    <message>
+        <location filename="../src/app/RestoreCard.qml" line="82"/>
+        <source>Idle</source>
+        <translation>空闲</translation>
+    </message>
+    <message>
+        <location filename="../src/app/RestoreCard.qml" line="94"/>
+        <source>%1 more</source>
+        <translation>还有 %1 个</translation>
+    </message>
+    <message>
+        <location filename="../src/app/RestoreCard.qml" line="114"/>
+        <source>Restore</source>
+        <translation>恢复</translation>
+    </message>
+    <message>
+        <location filename="../src/app/RestoreCard.qml" line="121"/>
+        <source>Ignore</source>
+        <translation>忽略</translation>
+    </message>
+</context>
+<context>
     <name>SecretField</name>
     <message>
         <location filename="../src/app/SecretField.qml" line="10"/>
@@ -5553,6 +5588,13 @@ $ARGUMENTS</translation>
         <location filename="../src/app/workspace.cpp" line="1262"/>
         <source>Read-only observer mode.</source>
         <translation>只读观察者模式。</translation>
+    </message>
+    <message numerus="yes">
+        <location filename="../src/app/workspace.cpp" line="1728"/>
+        <source>%n session(s) could not be restored: %1</source>
+        <translation>
+            <numerusform>%n 个会话未能恢复：%1</numerusform>
+        </translation>
     </message>
 </context>
 <context>

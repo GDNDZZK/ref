@@ -63,6 +63,7 @@ Parsed<StashGroupResult> parseStashAllResult(const QJsonObject& result);       /
 Parsed<StashGroupResult> parseCreateGroupResult(const QJsonObject& result);    // create_group
 Parsed<RestoreGroupResult> parseRestoreGroupResult(const QJsonObject& result); // restore_group
 Parsed<RestoreGroupMemberResult> parseRestoreGroupMemberResult(const QJsonObject& result); // restore_group_member
+Parsed<RestoreAnswer> parseRestoreAnswerResult(const QJsonObject& result);    // answer_restore
 Parsed<UpdateStatusInfo> parseUpdateStatusResult(const QJsonObject& result); // get_update_status, apply_update, ack_updated
 Parsed<CheckUpdateResult> parseCheckUpdateResult(const QJsonObject& result); // check_update
 Parsed<ReleaseListPage> parseReleaseListResult(const QJsonObject& result);   // list_releases

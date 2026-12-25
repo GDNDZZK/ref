@@ -743,6 +743,13 @@ QJsonObject restoreGroupMember(const QString& groupId, const QString& sessionId)
 	return json;
 }
 
+QJsonObject answerRestore(bool accept)
+{
+	QJsonObject json = op(u"answer_restore"_s);
+	json.insert(u"accept"_s, accept);
+	return json;
+}
+
 QJsonObject getUpdateStatus()
 {
 	return op(u"get_update_status"_s);

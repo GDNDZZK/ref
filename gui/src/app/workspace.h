@@ -25,6 +25,7 @@
 
 #include <functional>
 #include <optional>
+#include <type_traits>
 
 class QJSEngine;
 class QQmlEngine;
@@ -66,6 +67,11 @@ class Workspace : public QObject
 	Q_PROPERTY(refgui::workspace::SessionListModel* sessionChoices READ sessionChoices CONSTANT)
 	Q_PROPERTY(QVariantMap knownSessions READ knownSessions NOTIFY knownSessionsChanged)
 	Q_PROPERTY(bool historyLoaded READ historyLoaded NOTIFY historyLoadedChanged)
+	// The sessions the backend offers to bring back because they were open when it last stopped,
+	// each as {name, interrupted}; empty when there is no offer.
+	Q_PROPERTY(QVariantList restoreOffer READ restoreOffer NOTIFY restoreOfferChanged)
+	// The answer to the offer is on its way; the card's buttons wait for it.
+	Q_PROPERTY(bool restoreBusy READ isRestoreBusy NOTIFY restoreBusyChanged)
 	Q_PROPERTY(QString historyCreatorFilter READ historyCreatorFilter NOTIFY historyFilterChanged)
 	Q_PROPERTY(QString historyCreatorId READ historyCreatorId NOTIFY historyFilterChanged)
 	Q_PROPERTY(QString historyCreatorLabel READ historyCreatorLabel NOTIFY historyFilterChanged)
@@ -162,6 +168,8 @@ public:
 	refgui::workspace::SessionListModel* sessionChoices() { return &m_directory.choices(); }
 	QVariantMap knownSessions() const;
 	bool historyLoaded() const { return m_directory.historyLoaded(); }
+	QVariantList restoreOffer() const;
+	bool isRestoreBusy() const { return m_restoreBusy; }
 	const QString& historyCreatorFilter() const { return m_historyCreatorFilter; }
 	const QString& historyCreatorId() const { return m_historyCreatorId; }
 	QString historyCreatorLabel() const;
@@ -229,6 +237,8 @@ public:
 	Q_INVOKABLE void setSessionPinned(const QString& sessionId, bool pinned, const QJSValue& cb = {});
 	Q_INVOKABLE void moveRunningSession(const QString& sessionId, int toIndex);
 	Q_INVOKABLE void restoreStashedSessionAt(const QString& groupId, const QString& sessionId, int targetIndex, bool pinned = false);
+	// Restores (`accept`) or ignores the sessions of restoreOffer().
+	Q_INVOKABLE void answerRestore(bool accept);
 	Q_INVOKABLE void setSessionCwd(const QString& sessionId, const QString& path, const QJSValue& cb = {});
 	Q_INVOKABLE void setModel(const QString& sessionId, const QString& provider, const QString& model, const QString& variant = {});
 	Q_INVOKABLE void setAgent(const QString& sessionId, const QString& agent);
@@ -301,6 +311,8 @@ signals:
 	void windowActiveChanged();
 	void mcpServersChanged();
 	void historyLoadedChanged();
+	void restoreOfferChanged();
+	void restoreBusyChanged();
 	void knownSessionsChanged();
 	void historyFilterChanged();
 	void historySearchChanged();
@@ -354,6 +366,7 @@ private:
 	void updateHistoryCreatorLabel();
 	void updateHighlight();
 	void onLiveChanged();
+	void onRestoreOfferChanged(const QStringList& restoredIds, const QString& previousViewed);
 	void preservePendingRestoreOrder(QStringList& order) const;
 	void dropChat(const QString& sessionId);
 	ChatSession& chat(const QString& sessionId);
@@ -395,6 +408,25 @@ private:
 	static QCoro::Task<> detachUnwaited(ChatSession* session);
 	template<typename T, typename OnOk>
 	QCoro::Task<> perform(QCoro::Task<refgui::client::Result<T>> request, Reply reply, OnOk onOk);
+	// Sends the request that `request` makes, a call into the directory, once the session is live on the
+	// backend: while its reattach waits for the restore offer the backend would answer that it is
+	// not live, so the session is attached first; that drops the offer (onRestoreOfferChanged
+	// closes the views the answer never brings back). The request runs after an await, so once the
+	// caller returned: `request` must capture what it uses by value.
+	template<typename MakeRequest>
+	auto whenLive(QString sessionId, MakeRequest request)
+		-> QCoro::Task<typename std::invoke_result_t<MakeRequest>::value_type>
+	{
+		if(ChatSession* session = findSession(sessionId); session != nullptr && session->isReattachDeferred())
+		{
+			const refgui::client::Result<void> attached = co_await session->resumeDeferredReattach();
+			if(!attached)
+			{
+				co_return std::unexpected(attached.error());
+			}
+		}
+		co_return co_await request();
+	}
 	void exportTo(const QString& sessionId, const QString& path, Reply reply);
 	void peerText(const QString& sessionId, const QString& command, const QString& args, Reply reply);
 
@@ -474,6 +506,8 @@ private:
 	QSet<QString> m_pinnedLive;
 	QSet<QString> m_pendingRestoreOrderIds;
 	QSet<QString> m_leaving; // closed sessions that the backend may still list; they must not come back
+	QSet<QString> m_restoreDeferred; // open sessions that left the live list while offered for restore
+	bool m_restoreBusy = false; // answer_restore is out
 	QString m_failure;
 	QVariantMap m_knownSessions;
 	QHash<QString, QString> m_knownLocalNames;

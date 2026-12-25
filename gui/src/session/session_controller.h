@@ -11,6 +11,7 @@
 #include <QSet>
 
 #include <optional>
+#include <type_traits>
 
 namespace refgui::session
 {
@@ -70,6 +71,10 @@ public:
 	// The backend sends this session's events and the snapshot is in the model. False before
 	// the first attach and after detach().
 	bool isAttached() const { return m_attached; }
+	// The reconnect left the attach to the restore offer (resumeDeferredReattach).
+	bool isReattachDeferred() const { return m_reattachDeferred; }
+	// An attach is on its way (attach()): the backend makes the session live with it.
+	bool isAttaching() const { return m_attaching; }
 	bool isForeground() const { return m_attached && m_foreground; }
 	// The session has work going on (an LLM response, tools, a question to the user).
 	bool isBusy() const;
@@ -98,6 +103,11 @@ public:
 	// Gives up the foreground but keeps following the session: the backend no longer counts
 	// this window as attached, and the events come on through a WatchAll. Precondition: attached.
 	QCoro::Task<Result<void>> background();
+	// Attaches again after a reconnect that found the session offered for restore (see
+	// Backend::isRestoreOffered), which attached nothing: the answer brought it back, or a
+	// request for it needs it live (whenLive). Attaching loads it as it is and drops the offer.
+	// Does nothing while no reattach waits or the session is not attached.
+	QCoro::Task<Result<void>> resumeDeferredReattach();
 
 	// Shows streamed text that is still waiting for its turn on screen.
 	void showPendingNow() { m_feed.flush(); }
@@ -184,7 +194,20 @@ signals:
 	void reattachFailed(const QString& reason);
 
 private:
-	QCoro::Task<> reattach();
+	QCoro::Task<Result<void>> reattach();
+	// Sends `request`, a call into the client, once the session is live on the backend: while its
+	// reattach waits for the restore offer the backend would answer that it is not live, so the
+	// session is attached first, which drops the offer.
+	template<typename MakeRequest>
+	auto whenLive(MakeRequest request) -> QCoro::Task<typename std::invoke_result_t<MakeRequest>::value_type>
+	{
+		const Result<void> attached = co_await resumeDeferredReattach();
+		if(!attached)
+		{
+			co_return std::unexpected(attached.error());
+		}
+		co_return co_await request();
+	}
 	void adopt(const proto::SessionSnapshot& snapshot);
 	void onFrame(const proto::ServerFrame& frame);
 	void onEvent(const proto::SessionEvent& event);
@@ -207,6 +230,8 @@ private:
 	QString m_sessionId;
 	bool m_attached = false;
 	bool m_foreground = true;
+	bool m_reattachDeferred = false; // the reattach a reconnect left to resumeDeferredReattach()
+	bool m_attaching = false; // attach() is out
 	proto::SessionInfo m_info;
 	QList<proto::Message> m_queued;
 	QList<proto::QuestionRequest> m_questions;

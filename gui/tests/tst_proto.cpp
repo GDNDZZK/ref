@@ -156,6 +156,16 @@ void checkResponseResult(const QString& name, const QJsonObject& result)
 	{
 		QVERIFY(parseRestoreGroupMemberResult(result));
 	}
+	else if(name == u"response_answer_restore")
+	{
+		const Parsed<RestoreAnswer> parsed = parseRestoreAnswerResult(result);
+		QVERIFY(parsed);
+		QCOMPARE(parsed->restoredIds, QStringList{u"ses_a1b2c3d4"_s});
+		QCOMPARE(parsed->failed.size(), 1);
+		QCOMPARE(parsed->failed.first().sessionId, u"ses_e5f6a7b8"_s);
+		QCOMPARE(parsed->failed.first().name, u"docs"_s);
+		QCOMPARE(parsed->failed.first().error, u"Session not found: ses_e5f6a7b8"_s);
+	}
 	else if(name == u"response_resolve_sessions")
 	{
 		QVERIFY(parseResolveSessionsResult(result));
@@ -369,6 +379,7 @@ private slots:
 		QCOMPARE(request::mergeGroups(u"grp_e5f6a7b8"_s, u"grp_a1b2c3d4"_s), withoutId(u"merge_groups"_s));
 		QCOMPARE(request::restoreGroup(u"grp_a1b2c3d4"_s), withoutId(u"restore_group"_s));
 		QCOMPARE(request::restoreGroupMember(u"grp_a1b2c3d4"_s, u"ses_a1b2c3d4"_s), withoutId(u"restore_group_member"_s));
+		QCOMPARE(request::answerRestore(true), withoutId(u"answer_restore"_s));
 		QCOMPARE(request::resolveSessions({u"ses_a1b2c3d4"_s, u"worker"_s, u"ses_missing"_s}), withoutId(u"resolve_sessions"_s));
 		QCOMPARE(request::getUpdateStatus(), withoutId(u"get_update_status"_s));
 		QCOMPARE(request::checkUpdate(true, false), withoutId(u"check_update"_s));

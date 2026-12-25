@@ -81,6 +81,28 @@
     </message>
 </context>
 <context>
+    <name>RestoreCard</name>
+    <message numerus="yes">
+        <location filename="../src/app/RestoreCard.qml" line="41"/>
+        <source>Restore %n session(s) from last time?</source>
+        <translation>
+            <numerusform>Restore %n session from last time?</numerusform>
+            <numerusform>Restore %n sessions from last time?</numerusform>
+        </translation>
+    </message>
+</context>
+<context>
+    <name>Workspace</name>
+    <message numerus="yes">
+        <location filename="../src/app/workspace.cpp" line="1728"/>
+        <source>%n session(s) could not be restored: %1</source>
+        <translation>
+            <numerusform>%n session could not be restored: %1</numerusform>
+            <numerusform>%n sessions could not be restored: %1</numerusform>
+        </translation>
+    </message>
+</context>
+<context>
     <name>refgui::workspace::StashController</name>
     <message numerus="yes">
         <location filename="../src/workspace/stash_controller.cpp" line="180"/>

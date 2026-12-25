@@ -9,8 +9,10 @@
 #include <QCoroTask>
 #include <QObject>
 #include <QString>
+#include <QStringList>
 
 #include <memory>
+#include <optional>
 
 namespace refgui::client
 {
@@ -72,18 +74,28 @@ public:
 	const proto::HelloResult& hello() const { return m_hello; }
 	// What Hello of the current connection asked for; `setNotifyKinds` may have changed since.
 	const QList<proto::NotifyFrame::Kind>& helloNotifyKinds() const { return m_helloNotifyKinds; }
+	// The sessions the backend offers to bring back because they were open when it last stopped;
+	// nullopt once the offer was answered or dropped.
+	const std::optional<proto::RestoreOffer>& restoreOffer() const { return m_restoreOffer; }
+	bool isRestoreOffered(const QString& sessionId) const;
 
 signals:
 	void stateChanged();
 	// The connection is up and Hello is done.
 	void connected();
 	void loopCancelled();
+	// The offer of restoreOffer() changed: Hello announced one, or it was answered or dropped.
+	// `restoredIds` are the sessions the answer brought back; `previousViewed` is the `viewed` of
+	// the offer that was replaced, empty when there was none.
+	void restoreOfferChanged(QStringList restoredIds, QString previousViewed);
 
 private:
 	QCoro::Task<> run(quint64 generation, std::shared_ptr<StopSource> stop);
 	QCoro::Task<std::expected<Endpoint, QString>> connectOnce(quint64 generation, StopSource& stop);
 	QCoro::Task<launcher::ConnectAttempt> tryConnect(const Endpoint& endpoint, std::chrono::milliseconds timeout);
 	QCoro::Task<std::expected<Endpoint, QString>> startMock(quint64 generation, StopSource& stop);
+	void setRestoreOffer(std::optional<proto::RestoreOffer> offer, QStringList restoredIds = {});
+	void onFrame(const proto::ServerFrame& frame);
 	void setState(State state, QString reason = {});
 
 	Source m_source;
@@ -93,6 +105,7 @@ private:
 	ServerClient m_client;
 	std::unique_ptr<MockBackend> m_mock;
 	proto::HelloResult m_hello;
+	std::optional<proto::RestoreOffer> m_restoreOffer;
 	State m_state = State::Connecting;
 	QString m_reason;
 	bool m_started = false;

@@ -556,6 +556,11 @@ QCoro::Task<Result<proto::RestoreGroupMemberResult>> ServerClient::restoreGroupM
 	co_return asResult(co_await request(proto::request::restoreGroupMember(groupId, sessionId)), proto::parseRestoreGroupMemberResult);
 }
 
+QCoro::Task<Result<proto::RestoreAnswer>> ServerClient::answerRestore(bool accept)
+{
+	co_return asResult(co_await request(proto::request::answerRestore(accept)), proto::parseRestoreAnswerResult);
+}
+
 QCoro::Task<Result<proto::UpdateStatusInfo>> ServerClient::getUpdateStatus()
 {
 	co_return asResult(co_await request(proto::request::getUpdateStatus()), proto::parseUpdateStatusResult);

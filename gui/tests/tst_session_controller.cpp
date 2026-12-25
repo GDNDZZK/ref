@@ -108,10 +108,16 @@ struct Fixture
 		}
 		else if(op == u"attach")
 		{
+			live = true;
 			fake.respond(request, snapshot);
 		}
 		else if(op == u"prompt")
 		{
+			if(!live)
+			{
+				fake.fail(request, u"Session ses_1 is not live (attach to it first)."_s);
+				return;
+			}
 			fake.respond(request, {{u"queued"_s, false}, {u"message_id"_s, u"u2"_s}});
 		}
 		else if(op == u"messages")
@@ -122,6 +128,19 @@ struct Fixture
 		{
 			fake.respond(request, {});
 		}
+	}
+
+	// Answers Hello with an offer to restore ses_1, as the backend does after it stopped with the
+	// session open; from then on the session is not live until it is attached again.
+	void offerOnHello()
+	{
+		live = false;
+		fake.onHello = [this](const QJsonObject& hello) {
+			const QJsonObject candidate{{u"info"_s, infoJson(u"ses_1"_s, u"idle"_s)}, {u"interrupted"_s, true}};
+			QJsonObject result{{u"server_version"_s, FakeServerVersion}, {u"protocol"_s, proto::ProtocolVersion}};
+			result.insert(u"restore_offer"_s, QJsonObject{{u"sessions"_s, QJsonArray{candidate}}});
+			fake.respond(hello, result);
+		};
 	}
 
 	QStringList ops() const
@@ -140,7 +159,7 @@ struct Fixture
 	QJsonObject snapshot;
 	QJsonArray olderPage;
 	bool olderHasMore = false;
-};
+	bool live = true; // whether the backend has ses_1 live; only attach makes it so
 
 } // namespace
 
@@ -156,6 +175,8 @@ private slots:
 	void sendDoesNotEchoThePrompt();
 	void abortAsksTheBackend();
 	void attachesAgainAfterReconnect();
+	void waitsWithTheReattachWhileTheSessionIsOffered();
+	void aRequestInTheDeferredViewAttachesFirst();
 	void passesOnErrors();
 	void watcherAttachDoesNotTakeTheForeground();
 	void upgradingAWatcherKeepsTheConversation();
@@ -283,6 +304,47 @@ void TestSessionController::attachesAgainAfterReconnect()
 	QTRY_COMPARE_WITH_TIMEOUT(f.ops(), (QStringList{u"hello"_s, u"attach"_s, u"hello"_s, u"attach"_s}), ReconnectTimeoutMs);
 	QTRY_COMPARE(render(f.controller.model()).last(), u"markdown:Hi there, and more"_s);
 	QCOMPARE(f.fake.requests().last().value(u"session_id"_s).toString(), u"ses_1"_s);
+}
+
+// The backend stopped while the session was open and offers to restore it: attaching would load
+// it without that, so the reattach waits for resumeDeferredReattach().
+void TestSessionController::waitsWithTheReattachWhileTheSessionIsOffered()
+{
+	Fixture f;
+	QVERIFY(await(f.controller.attach(u"ses_1"_s)));
+	f.offerOnHello();
+
+	f.fake.socket()->close();
+
+	QTRY_VERIFY_WITH_TIMEOUT(f.backend.isRestoreOffered(u"ses_1"_s), ReconnectTimeoutMs); // Hello of the new connection
+	QTest::qWait(SettleMs);
+	QCOMPARE(f.ops(), (QStringList{u"hello"_s, u"attach"_s, u"hello"_s}));
+	QVERIFY(f.controller.isAttached());
+	QVERIFY(f.controller.isReattachDeferred());
+
+	f.controller.resumeDeferredReattach();
+
+	QTRY_COMPARE(f.ops(), (QStringList{u"hello"_s, u"attach"_s, u"hello"_s, u"attach"_s}));
+}
+
+// A prompt in the deferred view attaches first, as in the TUI: the backend does not have the
+// session live, and attaching it drops the offer.
+void TestSessionController::aRequestInTheDeferredViewAttachesFirst()
+{
+	Fixture f;
+	QVERIFY(await(f.controller.attach(u"ses_1"_s)));
+	f.offerOnHello();
+
+	f.fake.socket()->close();
+
+	QTRY_VERIFY_WITH_TIMEOUT(f.backend.isRestoreOffered(u"ses_1"_s), ReconnectTimeoutMs);
+	QTest::qWait(SettleMs);
+	QVERIFY(f.controller.isReattachDeferred());
+
+	QVERIFY(await(f.controller.send(u"Hi again"_s)));
+
+	QTRY_COMPARE(f.ops(), (QStringList{u"hello"_s, u"attach"_s, u"hello"_s, u"attach"_s, u"prompt"_s}));
+	QVERIFY(!f.controller.isReattachDeferred());
 }
 
 void TestSessionController::passesOnErrors()

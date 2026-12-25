@@ -12,6 +12,7 @@
 #include <QFile>
 #include <QJsonDocument>
 #include <QScopeGuard>
+#include <QSet>
 #include <QtTest>
 
 #include <algorithm>
@@ -32,6 +33,15 @@ constexpr int ReconnectTimeoutMs = 8000; // the backend retries after a second
 constexpr int settleMs = 100; // time for the messages in flight to be handled
 constexpr int QuietMs = 200;  // long enough for a request that should not go out to show
 
+// The requests the server answers only for a live session; attach loads one that is not.
+bool needsLiveSession(const QString& op)
+{
+	static const QSet<QString> ops{u"prompt"_s,          u"abort"_s,         u"remove_queued"_s, u"shell"_s,        u"question_reply"_s,
+		                          u"permission_reply"_s, u"retry_now"_s,     u"run_tool_now"_s,  u"get_image"_s,    u"messages"_s,
+		                          u"set_model"_s,        u"set_agent"_s,     u"set_variant"_s,   u"rename"_s,       u"set_title"_s,
+		                          u"set_goal"_s,         u"set_cwd"_s,       u"compact"_s,       u"peer_command"_s, u"close"_s};
+	return ops.contains(op);
+}
 
 // A backend with a few sessions that answers like the real one for what the workspace asks.
 class StubServer
@@ -42,7 +52,16 @@ public:
 	{
 		fake.onRequest = [this](const QJsonObject& request) { answer(request); };
 		fake.onHello = [this](const QJsonObject& hello) {
-			m_fake.respondHello(hello, m_protocol, m_readonly);
+			QJsonObject result{{u"server_version"_s, FakeServerVersion}, {u"protocol"_s, m_protocol}};
+			if(m_readonly)
+			{
+				result.insert(u"readonly"_s, true);
+			}
+			if(m_restoreOffer)
+			{
+				result.insert(u"restore_offer"_s, *m_restoreOffer);
+			}
+			m_fake.respond(hello, result);
 		};
 	}
 
@@ -62,6 +81,36 @@ public:
 	}
 	void setProtocol(int protocol) { m_protocol = protocol; }
 	void setReadOnly(bool readonly) { m_readonly = readonly; }
+	// What Hello offers for restore (RestoreOffer.sessions as {info, interrupted} objects), and the
+	// session a front end had in front. The stub answers answer_restore like the server: the live
+	// sessions come back first, then the frame that ends the offer, then the response.
+	void offerRestore(const QJsonArray& sessions, const QString& viewed = {})
+	{
+		QJsonObject offer{{u"sessions"_s, sessions}};
+		if(!viewed.isEmpty())
+		{
+			offer.insert(u"viewed"_s, viewed);
+		}
+		m_restoreOffer = offer;
+	}
+	// One offered session, as the offer lists it.
+	QJsonObject candidate(const QString& id, bool interrupted) const
+	{
+		return {{u"info"_s, m_sessions.value(id)}, {u"interrupted"_s, interrupted}};
+	}
+	// A session goes back to history, as after a backend restart.
+	void setNotLive(const QString& id) { m_sessions[id][u"live"_s] = false; }
+	// Like the server when any session goes live: the offer ends at once for every front end; the
+	// list of live sessions follows (broadcast) a moment later.
+	void dismissOffer()
+	{
+		if(!m_restoreOffer)
+		{
+			return;
+		}
+		m_restoreOffer.reset();
+		m_fake.send({{u"kind"_s, u"restore_offer"_s}, {u"offer"_s, QJsonValue::Null}, {u"restored_ids"_s, QJsonArray{}}});
+	}
 
 	// The to-do list the session's info carries.
 	void setTodos(const QString& id, const QJsonArray& todos) { m_sessions[id][u"todos"_s] = todos; }
@@ -251,6 +300,11 @@ public:
 	{
 		const QString op = request.value(u"op"_s).toString();
 		const QString id = request.value(u"session_id"_s).toString();
+		if(needsLiveSession(op) && m_sessions.contains(id) && !m_sessions.value(id).value(u"live"_s).toBool(true))
+		{
+			m_fake.fail(request, u"Session %1 is not live (attach to it first)."_s.arg(id));
+			return;
+		}
 		if(op == u"create_session"_s)
 		{
 			const QString created = u"ses_new%1"_s.arg(++m_created);
@@ -260,6 +314,7 @@ public:
 				info[u"agent"_s] = request.value(u"agent"_s).toString();
 			}
 			m_sessions.insert(created, info);
+			dismissOffer();
 			m_fake.respond(request, {{u"session"_s, info}});
 			broadcast();
 		}
@@ -337,6 +392,10 @@ public:
 			}
 			m_fake.respond(request, {{u"session"_s, m_sessions.value(id)}});
 			broadcast();
+		}
+		else if(op == u"prompt"_s)
+		{
+			m_fake.respond(request, {{u"queued"_s, false}, {u"message_id"_s, u"u2"_s}});
 		}
 		else if(op == u"peer_command"_s)
 		{
@@ -875,6 +934,37 @@ public:
 			m_updateStatus = st;
 			m_fake.respond(request, {{u"status"_s, st}});
 		}
+		else if(op == u"answer_restore"_s)
+		{
+			if(!m_restoreOffer)
+			{
+				m_fake.fail(request, u"Nothing to restore."_s, u"no_restore_offer"_s);
+				return;
+			}
+			QJsonArray restoredIds;
+			QJsonArray failed;
+			if(request.value(u"accept"_s).toBool())
+			{
+				for(const QJsonValue& value : m_restoreOffer->value(u"sessions"_s).toArray())
+				{
+					const QJsonObject info = value.toObject().value(u"info"_s).toObject();
+					const QString sid = info.value(u"id"_s).toString();
+					if(m_sessions.contains(sid))
+					{
+						m_sessions[sid][u"live"_s] = true;
+						restoredIds.append(sid);
+					}
+					else
+					{
+						failed.append(QJsonObject{{u"session_id"_s, sid}, {u"name"_s, info.value(u"name"_s)}, {u"error"_s, u"no such session"_s}});
+					}
+				}
+			}
+			m_restoreOffer.reset();
+			broadcast();
+			m_fake.send({{u"kind"_s, u"restore_offer"_s}, {u"offer"_s, QJsonValue::Null}, {u"restored_ids"_s, restoredIds}});
+			m_fake.respond(request, {{u"restored_ids"_s, restoredIds}, {u"failed"_s, failed}});
+		}
 		else
 		{
 			m_fake.respond(request, {});
@@ -904,9 +994,14 @@ public:
 	{
 		const QString id = request.value(u"session_id"_s).toString();
 		QJsonObject info = m_sessions.value(id);
+		const bool wasLive = info.value(u"live"_s).toBool(true);
 		info[u"live"_s] = true;
 		info[u"attached"_s] = request.value(u"foreground"_s).toBool() ? 1 : 0;
 		m_sessions[id] = info;
+		if(!wasLive)
+		{
+			dismissOffer();
+		}
 		m_fake.respond(request, {{u"snapshot"_s, QJsonObject{{u"info"_s, info},
 		                                                            {u"messages"_s, m_messages.value(id)},
 		                                                            {u"pending_questions"_s, m_questions.value(id)},
@@ -975,6 +1070,7 @@ public:
 	QMap<QString, QString> m_releaseNotesErrors;
 	bool m_holdReleaseNotes = false;
 	QList<QJsonObject> m_heldReleaseNotes;
+	std::optional<QJsonObject> m_restoreOffer;
 	bool defaultIncludePrerelease() const
 	{
 		if(m_defaultReleasesIncludePrerelease)
@@ -1078,6 +1174,23 @@ struct Fixture
 
 	~Fixture() { Workspace::setInstance(nullptr); }
 
+	// The backend stopped with the sessions of the window open: they go back to history, and its
+	// next start offers `sessions` back, with `viewed` in front (StubServer::offerRestore). Returns
+	// once the window reconnected and the offer arrived.
+	void reconnectWithOffer(const QJsonArray& sessions, const QString& viewed = {})
+	{
+		const auto* model = workspace->sessions();
+		for(int row = 0; row < model->rowCount(); ++row)
+		{
+			stub.setNotLive(model->data(model->index(row, 0), refgui::workspace::SessionListModel::SessionIdRole).toString());
+		}
+		stub.offerRestore(sessions, viewed);
+		fake.socket()->close();
+		QTRY_COMPARE_WITH_TIMEOUT(workspace->restoreOffer().size(), sessions.size(), ReconnectTimeoutMs); // Hello of the new connection
+		QTRY_COMPARE(workspace->sessions()->rowCount(), 0); // none of them is live now
+		QTest::qWait(settleMs);
+	}
+
 	QTemporaryDir dir;
 	FakeBackend fake;
 	StubServer stub{fake};
@@ -1167,6 +1280,14 @@ private slots:
 	void observerModeLocksSplitViewSkipsDisallowedRpcsAndResetsOnSwitch();
 	void goalCommandManagesGoalAndSendsSetGoalRpc();
 	void startupGoalIsSentOnceOnAttachAndCreate();
+	void anOfferedSessionStaysOpenUntilRestored();
+	void ignoredOfferedSessionsAreClosedAfterAll();
+	void failedRestoresAreAnErrorToast();
+	void theViewedSessionIsOpenedAfterRestoreWhenNothingIsCurrent();
+	void aPromptInADeferredViewAttachesTheSessionFirst();
+	void aSettingOfADeferredSessionAttachesItFirst();
+	void closingADeferredSessionAttachesItFirst();
+	void openingADeferredSessionAttachesItAndEndsTheOffer();
 };
 
 void TestWorkspace::opensTheSessionFromTheCommandLine()
@@ -3989,6 +4110,207 @@ void TestWorkspace::startupGoalIsSentOnceOnAttachAndCreate()
 		QCOMPARE(stub.requests(u"attach"_s).size(), 1);
 		QVERIFY(!stub.requests(u"attach"_s).first().contains(u"goal"_s));
 	}
+}
+
+// The backend stopped with ses_a and ses_b open and offers both back. Until the answer the views
+// stay as they are: nothing is attached again and nothing is closed.
+void TestWorkspace::anOfferedSessionStaysOpenUntilRestored()
+{
+	Fixture f(refgui::proto::ProtocolVersion, true);
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_b"_s);
+	QSignalSpy dropped(f.workspace.get(), &Workspace::sessionDropped);
+	const qsizetype attaches = f.stub.requests(u"attach"_s).size();
+
+	f.reconnectWithOffer({f.stub.candidate(u"ses_a"_s, true), f.stub.candidate(u"ses_b"_s, false)}, u"ses_a"_s);
+
+	QCOMPARE(dropped.count(), 0);
+	QCOMPARE(f.workspace->currentId(), u"ses_b"_s);
+	QVERIFY(f.workspace->session(u"ses_a"_s) != nullptr);
+	QCOMPARE(f.stub.requests(u"attach"_s).size(), attaches);
+	QCOMPARE(f.workspace->restoreOffer().size(), 2);
+	QCOMPARE(f.workspace->restoreOffer().first().toMap().value(u"name"_s).toString(), u"Title ses_a"_s);
+	QVERIFY(f.workspace->restoreOffer().first().toMap().value(u"interrupted"_s).toBool());
+
+	f.workspace->answerRestore(true);
+
+	QTRY_COMPARE(f.stub.requests(u"attach"_s).size(), attaches + 1); // ses_b, the attached one; ses_a stays as it was
+	QCOMPARE(f.stub.requests(u"attach"_s).last().value(u"session_id"_s).toString(), u"ses_b"_s);
+	QTRY_COMPARE(f.workspace->sessions()->rowCount(), 2);
+	QTRY_VERIFY(!f.workspace->isRestoreBusy());
+	QVERIFY(f.workspace->restoreOffer().isEmpty());
+	QCOMPARE(f.workspace->currentId(), u"ses_b"_s); // the viewed ses_a does not replace the session in front
+	QCOMPARE(dropped.count(), 0);
+}
+
+// Ignored, the offered sessions are closed after all: their views go, the sessions stay in history.
+void TestWorkspace::ignoredOfferedSessionsAreClosedAfterAll()
+{
+	Fixture f(refgui::proto::ProtocolVersion, true);
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_b"_s);
+	QSignalSpy dropped(f.workspace.get(), &Workspace::sessionDropped);
+	const qsizetype attaches = f.stub.requests(u"attach"_s).size();
+
+	f.reconnectWithOffer({f.stub.candidate(u"ses_a"_s, true), f.stub.candidate(u"ses_b"_s, false)}, u"ses_a"_s);
+	QCOMPARE(dropped.count(), 0);
+
+	f.workspace->answerRestore(false);
+
+	QTRY_VERIFY(f.workspace->current() == nullptr);
+	QVERIFY(f.workspace->session(u"ses_a"_s) == nullptr);
+	QVERIFY(f.workspace->session(u"ses_b"_s) == nullptr);
+	QTRY_VERIFY(!f.workspace->isRestoreBusy());
+	QVERIFY(f.workspace->restoreOffer().isEmpty());
+	QCOMPARE(f.stub.requests(u"attach"_s).size(), attaches); // nothing was attached again
+	QCOMPARE(dropped.count(), 2);
+}
+
+// Sessions the backend cannot restore are named in an error toast; the others come back.
+void TestWorkspace::failedRestoresAreAnErrorToast()
+{
+	Fixture f;
+	const QJsonObject gone{{u"info"_s, sessionInfoJson(u"ses_gone"_s, {.name = u"gone"_s})}, {u"interrupted"_s, false}};
+	f.reconnectWithOffer({f.stub.candidate(u"ses_a"_s, true), gone}, u"ses_a"_s);
+	QCOMPARE(f.workspace->currentId(), u"ses_a"_s);
+	QTest::qWait(settleMs); // a toast of the reconnect would not be the one asked for
+	QSignalSpy toasts(f.workspace.get(), &Workspace::toastRequested);
+
+	f.workspace->answerRestore(true);
+
+	QTRY_COMPARE(toasts.count(), 1);
+	QCOMPARE(toasts.last().at(0).toString(), u"error"_s);
+	QCOMPARE(toasts.last().at(1).toString(), u"1 session(s) could not be restored: gone: no such session"_s);
+	QTRY_COMPARE(f.workspace->sessions()->rowCount(), 1);
+	QTRY_VERIFY(!f.workspace->isRestoreBusy());
+	QVERIFY(f.workspace->restoreOffer().isEmpty());
+	QCOMPARE(f.workspace->currentId(), u"ses_a"_s);
+}
+
+// A window without a session of its own opens the one some front end had in front once the answer
+// brought it back.
+void TestWorkspace::theViewedSessionIsOpenedAfterRestoreWhenNothingIsCurrent()
+{
+	QTemporaryDir dir;
+	FakeBackend fake;
+	StubServer stub(fake);
+	stub.addHistory(u"ses_v"_s, 1);
+	refgui::cli::LaunchOptions options;
+	options.directory = u"/work"_s;
+	options.source = Backend::Mode::Remote{{fake.url(), u"token"_s}};
+	options.start = {.kind = refgui::cli::SessionStart::Kind::None};
+	Workspace workspace(options, dir.filePath(u"gui.json"_s));
+	QTRY_COMPARE(workspace.connectionState(), u"connected"_s);
+	QSignalSpy toasts(&workspace, &Workspace::toastRequested);
+
+	stub.offerRestore({stub.candidate(u"ses_v"_s, true)}, u"ses_v"_s);
+	fake.socket()->close();
+
+	QTRY_COMPARE_WITH_TIMEOUT(workspace.restoreOffer().size(), 1, ReconnectTimeoutMs);
+	QTest::qWait(settleMs);
+	QVERIFY(workspace.current() == nullptr);
+
+	workspace.answerRestore(true);
+
+	QTRY_COMPARE(workspace.currentId(), u"ses_v"_s);
+	QTRY_VERIFY(!workspace.isRestoreBusy());
+	QVERIFY(workspace.restoreOffer().isEmpty());
+	QCOMPARE(stub.requests(u"attach"_s).size(), 1);
+	QCOMPARE(toasts.count(), 0);
+}
+
+// A prompt in a deferred view attaches the session first, as in the TUI: the backend does not have
+// it live, and attaching it drops the offer, which closes the other offered views.
+void TestWorkspace::aPromptInADeferredViewAttachesTheSessionFirst()
+{
+	Fixture f(refgui::proto::ProtocolVersion, true);
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_b"_s);
+	QSignalSpy dropped(f.workspace.get(), &Workspace::sessionDropped);
+	const qsizetype attaches = f.stub.requests(u"attach"_s).size();
+
+	f.reconnectWithOffer({f.stub.candidate(u"ses_a"_s, true), f.stub.candidate(u"ses_b"_s, false)}, u"ses_a"_s);
+
+	f.workspace->current()->sendPrompt(u"Hi"_s);
+
+	QTRY_COMPARE(f.stub.requests(u"prompt"_s).size(), 1);
+	QTRY_COMPARE(f.stub.requests(u"attach"_s).size(), attaches + 1);
+	QVERIFY(f.stub.ops().lastIndexOf(u"attach"_s) < f.stub.ops().lastIndexOf(u"prompt"_s));
+	QTRY_COMPARE(f.workspace->sessions()->rowCount(), 1); // ses_b is live again, ses_a stays in history
+	QTRY_VERIFY(f.workspace->session(u"ses_a"_s) == nullptr);
+	QCOMPARE(f.workspace->currentId(), u"ses_b"_s);
+	QVERIFY(f.workspace->restoreOffer().isEmpty());
+	QCOMPARE(dropped.count(), 1);
+}
+
+// Changing the model of a deferred session attaches it first as well, which ends the offer.
+void TestWorkspace::aSettingOfADeferredSessionAttachesItFirst()
+{
+	Fixture f(refgui::proto::ProtocolVersion, true);
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_b"_s);
+	QSignalSpy toasts(f.workspace.get(), &Workspace::toastRequested);
+	const qsizetype attaches = f.stub.requests(u"attach"_s).size();
+
+	f.reconnectWithOffer({f.stub.candidate(u"ses_a"_s, true), f.stub.candidate(u"ses_b"_s, false)});
+	QTest::qWait(settleMs);
+
+	f.workspace->setModel(u"ses_b"_s, u"p"_s, u"m2"_s);
+
+	QTRY_COMPARE(f.stub.requests(u"set_model"_s).size(), 1);
+	QTRY_COMPARE(f.stub.requests(u"attach"_s).size(), attaches + 1);
+	QVERIFY(f.stub.ops().lastIndexOf(u"attach"_s) < f.stub.ops().lastIndexOf(u"set_model"_s));
+	QTRY_COMPARE(f.stub.info(u"ses_b"_s).value(u"model"_s).toObject().value(u"model"_s).toString(), u"m2"_s);
+	QTRY_COMPARE(f.workspace->sessions()->rowCount(), 1);
+	QTRY_VERIFY(f.workspace->session(u"ses_a"_s) == nullptr);
+	QVERIFY(f.workspace->restoreOffer().isEmpty());
+	QTest::qWait(settleMs); // the answer, were it a failure, would be a toast
+	QCOMPARE(toasts.count(), 0);
+}
+
+// Closing a deferred session attaches it first too: the backend closes only a live one.
+void TestWorkspace::closingADeferredSessionAttachesItFirst()
+{
+	Fixture f;
+	f.reconnectWithOffer({f.stub.candidate(u"ses_a"_s, true)});
+	const qsizetype attaches = f.stub.requests(u"attach"_s).size();
+	QSignalSpy toasts(f.workspace.get(), &Workspace::toastRequested);
+
+	f.workspace->closeSession(u"ses_a"_s);
+
+	QTRY_COMPARE(f.stub.requests(u"close"_s).size(), 1);
+	QTRY_COMPARE(f.stub.requests(u"attach"_s).size(), attaches + 1);
+	QVERIFY(f.stub.ops().lastIndexOf(u"attach"_s) < f.stub.ops().lastIndexOf(u"close"_s));
+	QTRY_VERIFY(f.workspace->current() == nullptr);
+	QVERIFY(f.workspace->restoreOffer().isEmpty());
+	QTest::qWait(settleMs);
+	QCOMPARE(toasts.count(), 0);
+}
+
+// Opening a deferred session that is not in front attaches it, as from the history: the view takes
+// the restored conversation and the offer ends.
+void TestWorkspace::openingADeferredSessionAttachesItAndEndsTheOffer()
+{
+	Fixture f(refgui::proto::ProtocolVersion, true);
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_b"_s);
+	f.reconnectWithOffer({f.stub.candidate(u"ses_a"_s, true), f.stub.candidate(u"ses_b"_s, false)});
+	const qsizetype attaches = f.stub.requests(u"attach"_s).size();
+	QSignalSpy dropped(f.workspace.get(), &Workspace::sessionDropped);
+	f.stub.setMessages(u"ses_a"_s, {QJsonObject{{u"id"_s, u"u1"_s},
+	                                        {u"role"_s, u"user"_s},
+	                                        {u"time"_s, 1},
+	                                        {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Hello"_s}, {u"time"_s, 1}}}}}}});
+
+	f.workspace->openSession(u"ses_a"_s);
+
+	QTRY_COMPARE(f.stub.requests(u"attach"_s).size(), attaches + 1);
+	QTRY_COMPARE(f.workspace->current()->totalMessages(), 1);
+	QCOMPARE(f.workspace->currentId(), u"ses_a"_s);
+	QTRY_VERIFY(f.workspace->restoreOffer().isEmpty());
+	QTRY_VERIFY(f.workspace->session(u"ses_b"_s) == nullptr); // the offer is gone, and ses_b was not restored
+	QCOMPARE(dropped.count(), 1);
+	QTRY_COMPARE(f.workspace->sessions()->rowCount(), 1);
 }
 QTEST_MAIN(TestWorkspace)
 #include "tst_workspace.moc"

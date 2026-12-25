@@ -452,6 +452,12 @@ private:
 		{
 			m_fake.respond(request, {{u"image"_s, QJsonObject{{u"mime"_s, u"image/png"_s}, {u"data"_s, Png1x1Base64}, {u"id"_s, request.value(u"image_id"_s)}}}});
 		}
+		else if(op == u"answer_restore"_s)
+		{
+			// Like the server: the frame that ends the offer goes out before the response.
+			m_fake.send({{u"kind"_s, u"restore_offer"_s}, {u"offer"_s, QJsonValue::Null}, {u"restored_ids"_s, QJsonArray{}}});
+			m_fake.respond(request, {{u"restored_ids"_s, QJsonArray{}}, {u"failed"_s, QJsonArray{}}});
+		}
 		else if(op == u"get_goal_file"_s)
 		{
 			if(m_goalFileHandler)
@@ -1155,6 +1161,7 @@ private slots:
 	void goalFileDialogShowsErrorAndRetries();
 	void goalFileDialogImageZoomAndEscOrder();
 	void goalFileDialogWorksInReadOnlyMode();
+	void restoreCardListsTheOfferUnderRunningAndEndsWhenIgnored();
 	void cleanupTestCase();
 };
 
@@ -11986,5 +11993,99 @@ void TestMainWindow::goalFileDialogWorksInReadOnlyMode()
 	QCOMPARE(segments.at(0).toMap().value(u"content"_s).toString(), u"Read only"_s);
 	QVERIFY2(warningSpy.isEmpty(), "Read-only goal file preview emitted QML warnings");
 }
+
+void TestMainWindow::restoreCardListsTheOfferUnderRunningAndEndsWhenIgnored()
+{
+	MainFixture f;
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	window->resize(1000, 700);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+
+	const auto findByName = [](QQuickItem* root, const QString& name) {
+		return findItem(root, [&name](QQuickItem* item) { return item->objectName() == name; });
+	};
+	auto* sidebar = findByTypePrefix(window->contentItem(), "Sidebar_QMLTYPE");
+	QVERIFY(sidebar);
+	QQuickItem* card = nullptr;
+	QTRY_VERIFY([&] {
+		card = findByName(sidebar, u"restoreCard"_s);
+		return card != nullptr;
+	}());
+	auto* runningHeader = findByName(sidebar, u"runningSectionHeader"_s);
+	auto* runningList = findByName(sidebar, u"runningList"_s);
+	QVERIFY(runningHeader && runningList);
+	QTRY_VERIFY(runningList->isVisible());
+	// No offer: the card is invisible and leaves the list hanging on the header.
+	QVERIFY(!card->isVisible());
+	QCOMPARE(card->height(), 0.0);
+	QTRY_VERIFY(qFuzzyCompare(runningList->y(), runningHeader->y() + runningHeader->height()));
+
+	// The backend stopped with two sessions open and offers them back while the window is up.
+	const QJsonObject sesX = sessionInfoJson(u"ses_x"_s, {.name = u"fix-ci"_s, .title = QString(), .createdAt = 3});
+	const QJsonObject sesY = sessionInfoJson(u"ses_y"_s, {.title = u"Session ses_y"_s, .createdAt = 4});
+	const QJsonArray offered{
+		QJsonObject{{u"info"_s, sesX}, {u"interrupted"_s, true}},
+		QJsonObject{{u"info"_s, sesY}, {u"interrupted"_s, false}},
+	};
+	f.fake.send({{u"kind"_s, u"restore_offer"_s}, {u"offer"_s, QJsonObject{{u"sessions"_s, offered}}}, {u"restored_ids"_s, QJsonArray{}}});
+	QTRY_COMPARE(f.workspace->restoreOffer().size(), 2);
+	QTRY_VERIFY(card->isVisible());
+	QVERIFY(card->height() > 40.0);
+
+	// The title counts the sessions; each row names one and says whether the stop cut it short.
+	const auto showsText = [&card](const QString& text) {
+		return findItem(card, [&text](QQuickItem* item) { return item->property("text").toString() == text; }) != nullptr;
+	};
+	QTRY_VERIFY([&] {
+		return findItem(card, [](QQuickItem* item) { return item->property("text").toString().startsWith(u"Restore 2 session"_s); }) != nullptr;
+	}());
+	QVERIFY(showsText(u"fix-ci"_s));
+	QVERIFY(showsText(u"Interrupted"_s));
+	QVERIFY(showsText(u"Session ses_y"_s));
+	QVERIFY(showsText(u"Idle"_s));
+
+	// The card sits between the Running header and its list, and stays when Running is folded.
+	QTRY_VERIFY(qFuzzyCompare(card->y(), runningHeader->y() + runningHeader->height()));
+	QTRY_VERIFY(qFuzzyCompare(runningList->y(), card->y() + card->height()));
+	f.workspace->settings()->setSidebarRunningExpanded(false);
+	QTRY_VERIFY(!runningList->isVisible());
+	QVERIFY(card->isVisible());
+	f.workspace->settings()->setSidebarRunningExpanded(true);
+	QTRY_VERIFY(runningList->isVisible());
+
+	// Ignore answers the offer with a single request; the frame that ends it hides the card.
+	QQuickItem* ignoreButton = findByName(card, u"restoreIgnoreButton"_s);
+	QVERIFY(ignoreButton && ignoreButton->isVisible());
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+	                   ignoreButton->mapToScene(QPointF(ignoreButton->width() / 2.0, ignoreButton->height() / 2.0)).toPoint());
+	QTRY_VERIFY(!card->isVisible());
+	QCOMPARE(f.workspace->restoreOffer().size(), 0);
+	int answers = 0;
+	for(const QJsonObject& request : f.fake.requests())
+	{
+		if(request.value(u"op"_s).toString() == u"answer_restore"_s)
+		{
+			++answers;
+			QVERIFY(!request.value(u"accept"_s).toBool(true));
+		}
+	}
+	QCOMPARE(answers, 1);
+	QTRY_COMPARE(card->height(), 0.0);
+	QTRY_VERIFY(qFuzzyCompare(runningList->y(), runningHeader->y() + runningHeader->height()));
+	QVERIFY2(warningSpy.isEmpty(), "The restore card emitted QML warnings");
+}
+
 QTEST_MAIN(TestMainWindow)
 #include "tst_main_window.moc"

@@ -269,6 +269,13 @@ QStringList readStrings(const Fields& fields, QLatin1StringView key)
 	return strings;
 }
 
+RestoreFailure readRestoreFailure(const Fields& fields)
+{
+	return {.sessionId = fields.string("session_id"_L1),
+	        .name = fields.string("name"_L1),
+	        .error = fields.string("error"_L1)};
+}
+
 ServerFrame readServerFrame(const Fields& fields)
 {
 	const QString kind = fields.string("kind"_L1);
@@ -594,6 +601,15 @@ Parsed<RestoreGroupMemberResult> parseRestoreGroupMemberResult(const QJsonObject
 		const json::Fields fields = json::resultFields(result);
 		return RestoreGroupMemberResult{.restored = fields.booleanOr("restored"_L1, false),
 		                                .groups = fields.listOrEmpty<StashGroup>("groups"_L1, json::readStashGroup)};
+	});
+}
+
+Parsed<RestoreAnswer> parseRestoreAnswerResult(const QJsonObject& result)
+{
+	return json::guarded([&] {
+		const json::Fields fields = json::resultFields(result);
+		return RestoreAnswer{.restoredIds = json::readStrings(fields, "restored_ids"_L1),
+		                     .failed = fields.listOrEmpty<RestoreFailure>("failed"_L1, json::readRestoreFailure)};
 	});
 }
 

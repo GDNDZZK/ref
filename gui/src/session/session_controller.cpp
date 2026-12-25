@@ -52,7 +52,15 @@ SessionController::SessionController(client::Backend& backend, QObject* parent)
 {
 	connect(&backend.client(), &client::ServerClient::frameReceived, this, &SessionController::onFrame);
 	connect(&backend, &client::Backend::connected, this, [this] {
-		if(m_attached)
+		if(!m_attached)
+		{
+			return;
+		}
+		// The backend stopped while the session was open and offers to restore it. Attaching now
+		// would load it as it is and drop the offer, so Workspace resumes the reattach once the
+		// offer was answered.
+		m_reattachDeferred = m_backend.isRestoreOffered(m_sessionId);
+		if(!m_reattachDeferred)
 		{
 			reattach();
 		}
@@ -128,12 +136,21 @@ QCoro::Task<SessionController::Result<void>> SessionController::attach(QString s
 		foreground = false;
 	}
 	const QPointer<SessionController> self(this); // the controller can be gone when the answer arrives
-	const bool onlyModeChanges = m_attached && sessionId == m_sessionId;
+	// Attaching loads the session as it is, which drops an offer to restore it; the reattach that
+	// waited for the answer is gone with it, and the view takes the snapshot as after a reconnect.
+	const bool wasDeferred = std::exchange(m_reattachDeferred, false);
+	const bool onlyModeChanges = m_attached && sessionId == m_sessionId && !wasDeferred;
 	const int limit = static_cast<int>(m_model.pageSize());
+	m_attaching = true;
 	const auto snapshot = co_await m_backend.client().attach(sessionId, foreground, limit, std::move(goal));
-	if(const std::optional<Result<void>> failed = failureOf(self, snapshot))
+	if(!self)
 	{
-		co_return *failed;
+		co_return std::unexpected(destroyedError());
+	}
+	m_attaching = false;
+	if(!snapshot)
+	{
+		co_return std::unexpected(snapshot.error());
 	}
 	m_foreground = foreground;
 	if(onlyModeChanges)
@@ -575,7 +592,7 @@ QCoro::Task<SessionController::Result<proto::PromptResult>> SessionController::s
 	}
 	Q_ASSERT(hasSession());
 	m_model.setTailError({}); // a new prompt starts afresh
-	co_return co_await m_backend.client().prompt(m_sessionId, std::move(text), std::move(images));
+	co_return co_await whenLive([&] { return m_backend.client().prompt(m_sessionId, std::move(text), std::move(images)); });
 }
 
 QCoro::Task<SessionController::Result<void>> SessionController::abort()
@@ -585,7 +602,7 @@ QCoro::Task<SessionController::Result<void>> SessionController::abort()
 		co_return readOnlyError();
 	}
 	Q_ASSERT(hasSession());
-	co_return co_await m_backend.client().abort(m_sessionId);
+	co_return co_await whenLive([&] { return m_backend.client().abort(m_sessionId); });
 }
 
 QCoro::Task<SessionController::Result<proto::RetryNowResult>> SessionController::retryNow()
@@ -595,7 +612,7 @@ QCoro::Task<SessionController::Result<proto::RetryNowResult>> SessionController:
 		co_return readOnlyError();
 	}
 	Q_ASSERT(hasSession());
-	co_return co_await m_backend.client().retryNow(m_sessionId);
+	co_return co_await whenLive([&] { return m_backend.client().retryNow(m_sessionId); });
 }
 
 QCoro::Task<SessionController::Result<proto::RunToolNowResult>> SessionController::runDelayedTool(QString callId)
@@ -605,7 +622,7 @@ QCoro::Task<SessionController::Result<proto::RunToolNowResult>> SessionControlle
 		co_return readOnlyError();
 	}
 	Q_ASSERT(hasSession());
-	co_return co_await m_backend.client().runToolNow(m_sessionId, std::move(callId));
+	co_return co_await whenLive([&] { return m_backend.client().runToolNow(m_sessionId, std::move(callId)); });
 }
 
 QCoro::Task<SessionController::Result<proto::RemovedPrompt>> SessionController::undo(std::optional<QString> messageId)
@@ -615,7 +632,7 @@ QCoro::Task<SessionController::Result<proto::RemovedPrompt>> SessionController::
 		co_return readOnlyError();
 	}
 	Q_ASSERT(hasSession());
-	co_return co_await m_backend.client().undo(m_sessionId, std::move(messageId));
+	co_return co_await whenLive([&] { return m_backend.client().undo(m_sessionId, std::move(messageId)); });
 }
 
 QCoro::Task<SessionController::Result<proto::RemovedPrompt>> SessionController::removeQueued(QString messageId)
@@ -624,7 +641,7 @@ QCoro::Task<SessionController::Result<proto::RemovedPrompt>> SessionController::
 	{
 		co_return readOnlyError();
 	}
-	co_return co_await m_backend.client().removeQueued(m_sessionId, std::move(messageId));
+	co_return co_await whenLive([&] { return m_backend.client().removeQueued(m_sessionId, std::move(messageId)); });
 }
 
 QCoro::Task<SessionController::Result<void>> SessionController::runShell(QString command)
@@ -633,7 +650,7 @@ QCoro::Task<SessionController::Result<void>> SessionController::runShell(QString
 	{
 		co_return readOnlyError();
 	}
-	co_return co_await m_backend.client().shell(m_sessionId, std::move(command));
+	co_return co_await whenLive([&] { return m_backend.client().shell(m_sessionId, std::move(command)); });
 }
 
 QCoro::Task<SessionController::Result<QStringList>> SessionController::listFiles(QString query, int limit)
@@ -705,7 +722,8 @@ QCoro::Task<SessionController::Result<void>> SessionController::permissionReply(
 		co_return readOnlyError();
 	}
 	Q_ASSERT(hasSession());
-	co_return co_await m_backend.client().permissionReply(m_sessionId, std::move(callId), allow, always);
+	co_return co_await whenLive(
+		[&] { return m_backend.client().permissionReply(m_sessionId, std::move(callId), allow, always); });
 }
 
 QCoro::Task<SessionController::Result<void>> SessionController::questionReply(QString callId, std::optional<QList<QStringList>> answers)
@@ -715,7 +733,8 @@ QCoro::Task<SessionController::Result<void>> SessionController::questionReply(QS
 		co_return readOnlyError();
 	}
 	Q_ASSERT(hasSession());
-	co_return co_await m_backend.client().questionReply(m_sessionId, std::move(callId), std::move(answers));
+	co_return co_await whenLive(
+		[&] { return m_backend.client().questionReply(m_sessionId, std::move(callId), std::move(answers)); });
 }
 
 void SessionController::dropQuestion(const QString& callId)
@@ -729,7 +748,7 @@ void SessionController::dropQuestion(const QString& callId)
 }
 
 // The connection is new, so the backend knows nothing of our attachment.
-QCoro::Task<> SessionController::reattach()
+QCoro::Task<Result<void>> SessionController::reattach()
 {
 	const QPointer<SessionController> self(this); // the controller can be gone when the answer arrives
 	if(isReadOnly())
@@ -740,14 +759,29 @@ QCoro::Task<> SessionController::reattach()
 	const auto snapshot = co_await m_backend.client().attach(m_sessionId, m_foreground, limit);
 	if(!self)
 	{
-		co_return;
+		co_return std::unexpected(destroyedError());
 	}
 	if(!snapshot)
 	{
 		emit reattachFailed(snapshot.error());
-		co_return;
+		co_return std::unexpected(snapshot.error());
 	}
 	adopt(*snapshot);
+	co_return Result<void>();
+}
+
+QCoro::Task<Result<void>> SessionController::resumeDeferredReattach()
+{
+	if(!m_reattachDeferred)
+	{
+		co_return Result<void>();
+	}
+	m_reattachDeferred = false;
+	if(!m_attached)
+	{
+		co_return Result<void>();
+	}
+	co_return co_await reattach();
 }
 
 void SessionController::adopt(const proto::SessionSnapshot& snapshot)

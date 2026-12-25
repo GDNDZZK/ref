@@ -62,6 +62,7 @@ set(REFGUI_APP_QML_NAMES
 	Crossfade.qml
 	ToastHost.qml
 	BackendBanner.qml
+	RestoreCard.qml
 	TileGrid.qml
 	Tile.qml
 	LiveInfo.qml

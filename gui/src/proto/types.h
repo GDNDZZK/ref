@@ -832,6 +832,20 @@ struct RestoreGroupMemberResult
 	QList<StashGroup> groups{};
 };
 
+// answer_restore: `failed` lists the sessions that could not be restored, and why.
+struct RestoreFailure
+{
+	QString sessionId;
+	QString name;
+	QString error;
+};
+
+struct RestoreAnswer
+{
+	QStringList restoredIds{};
+	QList<RestoreFailure> failed{};
+};
+
 struct ResolveSessionsResult
 {
 	QHash<QString, std::optional<QString>> resolved;
