@@ -462,7 +462,7 @@ Item {
 					Accessible.name: qsTr("Filter history")
 					onClicked: historyFilterMenu.visible ? historyFilterMenu.close() : historyFilterMenu.open()
 
-					Popup {
+					ModalPopup {
 						id: historyFilterMenu
 						objectName: "floatingHistoryFilterMenu"
 						readonly property int menuPadding: 4
@@ -474,20 +474,8 @@ Item {
 						width: menuInner.width
 						height: menuInner.height
 						margins: 8
-						padding: 0
-						modal: true
 						focus: true
-						Overlay.modal: Rectangle { color: "transparent" }
 						closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
-						background: null
-
-						enter: Transition {
-							NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Motion.quick; easing.type: Motion.ease }
-							NumberAnimation { property: "scale"; from: Motion.popScale; to: 1; duration: Motion.quick; easing.type: Motion.ease }
-						}
-						exit: Transition {
-							NumberAnimation { property: "opacity"; to: 0; duration: Motion.quick; easing.type: Motion.ease }
-						}
 
 						contentItem: Item {
 							// Swallow clicks inside the popup padding so they cannot bleed through to rows underneath.

@@ -270,7 +270,7 @@ FocusScope {
 		}
 	}
 
-	Popup {
+	ModalPopup {
 		id: popup
 		objectName: "selectPopup"
 		readonly property real uiScale: UiScale.factor
@@ -278,18 +278,9 @@ FocusScope {
 		y: box.height + 4
 		width: popupInner.width * uiScale
 		height: popupInner.height * uiScale
-		padding: 0
 		visible: false
-		closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
-		background: null
-
-		enter: Transition {
-			NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Motion.quick; easing.type: Motion.ease }
-			NumberAnimation { property: "scale"; from: Motion.popScale; to: 1; duration: Motion.quick; easing.type: Motion.ease }
-		}
-		exit: Transition {
-			NumberAnimation { property: "opacity"; to: 0; duration: Motion.quick; easing.type: Motion.ease }
-		}
+		// Includes the field itself: its toggle handler sits under the overlay while the popup is open.
+		closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
 
 		contentItem: Item {
 			Item {

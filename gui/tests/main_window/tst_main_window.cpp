@@ -1097,6 +1097,7 @@ private slots:
 	void tileZoomRemovesBorderRepeatsSlowTravelAndCompensatesScroll();
 	void reusableConfigFormControlsInstantiateAndOperateWithoutWarnings();
 	void configDialogSwitchesCategoriesEditsVisualAndJsoncAndGuardsDirtyClose();
+	void configDropdownBlocksClicksOnSaveAndDiscardBeneathIt();
 	void paletteAndComposerCompletionsAndShellModeOperateWithoutWarnings();
 	void configControlsValidateStrictInputsAndPreserveJsonStrings();
 	void configDialogSupportsOpencodeAliasesInlineRenameTopBarLockAndQuitGuard();
@@ -2228,6 +2229,114 @@ void TestMainWindow::configDialogSwitchesCategoriesEditsVisualAndJsoncAndGuardsD
 	QMetaObject::invokeMethod(configDialog, "requestClose");
 	QCOMPARE(f.workspace->dialog(), QString());
 	QVERIFY2(warningSpy.isEmpty(), "ConfigDialog operations emitted QML warnings");
+}
+
+void TestMainWindow::configDropdownBlocksClicksOnSaveAndDiscardBeneathIt()
+{
+	MainFixture f;
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+
+	f.workspace->commands()->run(u"config"_s);
+	const auto findByName = [](QQuickItem* root, const QString& name) {
+		return findItem(root, [&name](QQuickItem* item) { return item->objectName() == name; });
+	};
+	QQuickItem* configDialog = nullptr;
+	QTRY_VERIFY([&] {
+		configDialog = findByName(window->contentItem(), u"configDialog"_s);
+		return configDialog != nullptr && !f.workspace->configEditor()->isLoading();
+	}());
+	// Unsaved edits enable Discard and arm the close guard.
+	f.workspace->configEditor()->setStringAt({u"$name"_s}, u"Unsaved Edit"_s);
+	QVERIFY(f.workspace->configEditor()->isDirty());
+
+	QQuickItem* profileSelect = findByName(configDialog, u"configProfileSelect"_s);
+	QVERIFY(profileSelect);
+	QTRY_VERIFY(profileSelect->property("enabled").toBool());
+	QObject* dropdown = nullptr;
+	for(QObject* ch : profileSelect->children())
+	{
+		if(ch->objectName() == u"selectPopup"_s)
+		{
+			dropdown = ch;
+			break;
+		}
+	}
+	QVERIFY(dropdown);
+	const auto openDropdown = [&] {
+		QMetaObject::invokeMethod(profileSelect, "openPopup");
+		return dropdown->property("opened").toBool();
+	};
+	const auto centerOf = [](QQuickItem* item) {
+		return item->mapToScene(QPointF(item->width() / 2.0, item->height() / 2.0)).toPoint();
+	};
+	// A click on a control outside the dropdown closes it; the control must not react.
+	const auto clickOutsideDropdown = [&](QQuickItem* item) {
+		QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, centerOf(item));
+	};
+	const auto dropdownClosed = [&] {
+		return !dropdown->property("opened").toBool();
+	};
+
+	// The dropdown ends above the footer, so Save and Discard there lie outside it.
+	QQuickItem* saveBtn = findByName(configDialog, u"configSaveButton"_s);
+	QQuickItem* discardBtn = findByName(configDialog, u"configDiscardButton"_s);
+	QVERIFY(saveBtn && discardBtn);
+	QVERIFY(saveBtn->isEnabled() && discardBtn->isEnabled());
+	QTRY_VERIFY(openDropdown());
+	clickOutsideDropdown(saveBtn);
+	QTRY_VERIFY(dropdownClosed());
+	QVERIFY(!f.workspace->configEditor()->isSaving());
+
+	QTRY_VERIFY(openDropdown());
+	clickOutsideDropdown(discardBtn);
+	QTRY_VERIFY(dropdownClosed());
+	QVERIFY(f.workspace->configEditor()->isDirty());
+
+	// The dirty guard bar continues a pending action; its buttons must not fire either.
+	QMetaObject::invokeMethod(configDialog, "requestClose");
+	QVERIFY(configDialog->property("pendingDirtyAction").isValid());
+	QQuickItem* dirtyDiscardBtn = findByName(configDialog, u"configDirtyDiscardButton"_s);
+	QQuickItem* dirtySaveBtn = findByName(configDialog, u"configDirtySaveButton"_s);
+	QVERIFY(dirtyDiscardBtn && dirtySaveBtn);
+	QTRY_VERIFY(dirtyDiscardBtn->isEnabled() && dirtySaveBtn->isEnabled());
+
+	QTRY_VERIFY(openDropdown());
+	clickOutsideDropdown(dirtyDiscardBtn);
+	QTRY_VERIFY(dropdownClosed());
+	QVERIFY(configDialog->property("pendingDirtyAction").isValid());
+	QVERIFY(f.workspace->configEditor()->isDirty());
+	QCOMPARE(f.workspace->dialog(), u"config"_s);
+
+	QTRY_VERIFY(openDropdown());
+	clickOutsideDropdown(dirtySaveBtn);
+	QTRY_VERIFY(dropdownClosed());
+	QVERIFY(configDialog->property("pendingDirtyAction").isValid());
+	QVERIFY(!f.workspace->configEditor()->isSaving());
+
+	// The dropdown itself still takes its clicks: the first option is picked.
+	QTRY_VERIFY(openDropdown());
+	QQuickItem* optionList = findByTypePrefix(dropdown->property("contentItem").value<QQuickItem*>(), "QQuickListView");
+	QVERIFY(optionList);
+	const qreal optionRowHeight = profileSelect->property("optionRowHeight").toReal();
+	QTRY_VERIFY(optionList->property("contentHeight").toReal() >= optionRowHeight);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+	                  optionList->mapToScene(QPointF(optionList->width() / 2.0, optionRowHeight / 2.0)).toPoint());
+	QTRY_VERIFY(dropdownClosed());
+	QCOMPARE(f.stub.saveConfigCalls(), 0);
+	QVERIFY2(warningSpy.isEmpty(), "Config dropdown modality emitted QML warnings");
 }
 
 void TestMainWindow::paletteAndComposerCompletionsAndShellModeOperateWithoutWarnings()

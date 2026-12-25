@@ -88,7 +88,7 @@ Item {
 	Accessible.name: qsTr("Todo %1").arg(root.counts)
 	Accessible.onPressAction: popup.opened ? popup.close() : popup.open()
 
-	Popup {
+	ModalPopup {
 		id: popup
 		readonly property real uiScale: UiScale.factor
 
@@ -97,18 +97,9 @@ Item {
 		y: -popupInner.height - root.popupGap
 		width: popupInner.width * uiScale
 		height: popupInner.height * uiScale
-		padding: 0
 		focus: true
-		closePolicy: Popup.CloseOnPressOutsideParent
-		background: null
-
-		enter: Transition {
-			NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Motion.quick; easing.type: Motion.ease }
-			NumberAnimation { property: "scale"; from: Motion.popScale; to: 1; duration: Motion.quick; easing.type: Motion.ease }
-		}
-		exit: Transition {
-			NumberAnimation { property: "opacity"; to: 0; duration: Motion.quick; easing.type: Motion.ease }
-		}
+		// Includes the item itself: its toggle handler sits under the overlay while the popup is open.
+		closePolicy: Popup.CloseOnPressOutside
 
 		onAboutToShow: x = Math.max(root.mapFromItem(root.bounds, 0, 0).x, root.width - popupInner.width)
 

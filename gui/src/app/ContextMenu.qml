@@ -5,7 +5,7 @@ import QtQuick.Layouts
 import RefGui
 
 // A small pop-up menu. `entries` is a list of {text, danger, checked}; `triggered(index)` tells the choice.
-Popup {
+ModalPopup {
 	id: menu
 
 	property var entries: []
@@ -27,20 +27,8 @@ Popup {
 
 	width: menuInner.width * uiScale
 	height: menuInner.height * uiScale
-	padding: 0
-	modal: true
 	focus: true
-	Overlay.modal: Rectangle { color: "transparent" }
 	closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
-	background: null
-
-	enter: Transition {
-		NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Motion.quick; easing.type: Motion.ease }
-		NumberAnimation { property: "scale"; from: Motion.popScale; to: 1; duration: Motion.quick; easing.type: Motion.ease }
-	}
-	exit: Transition {
-		NumberAnimation { property: "opacity"; to: 0; duration: Motion.quick; easing.type: Motion.ease }
-	}
 
 	contentItem: Item {
 		// Swallow clicks inside the popup padding so they cannot bleed through to rows underneath.

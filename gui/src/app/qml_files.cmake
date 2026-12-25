@@ -57,6 +57,7 @@ set(REFGUI_APP_QML_NAMES
 	SessionRow.qml
 	HistoryRow.qml
 	SessionDot.qml
+	ModalPopup.qml
 	ContextMenu.qml
 	ThemedScrollBar.qml
 	Crossfade.qml

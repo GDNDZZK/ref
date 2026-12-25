@@ -261,6 +261,7 @@ set(tool_block_qml_names
 	QuestionBody.qml
 	TodoBody.qml
 	TodoList.qml
+	ModalPopup.qml
 	TodoProgress.qml
 	CommandBox.qml
 	QueryBox.qml
