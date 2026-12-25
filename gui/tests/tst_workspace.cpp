@@ -100,6 +100,7 @@ public:
 	}
 	// A session goes back to history, as after a backend restart.
 	void setNotLive(const QString& id) { m_sessions[id][u"live"_s] = false; }
+	void setLive(const QString& id) { m_sessions[id][u"live"_s] = true; }
 	// Like the server when any session goes live: the offer ends at once for every front end; the
 	// list of live sessions follows (broadcast) a moment later.
 	void dismissOffer()
@@ -111,6 +112,8 @@ public:
 		m_restoreOffer.reset();
 		m_fake.send({{u"kind"_s, u"restore_offer"_s}, {u"offer"_s, QJsonValue::Null}, {u"restored_ids"_s, QJsonArray{}}});
 	}
+	// Another front end answered the offer while no window was connected: the next Hello has none.
+	void forgetOffer() { m_restoreOffer.reset(); }
 
 	// The to-do list the session's info carries.
 	void setTodos(const QString& id, const QJsonArray& todos) { m_sessions[id][u"todos"_s] = todos; }
@@ -1191,6 +1194,22 @@ struct Fixture
 		QTest::qWait(settleMs);
 	}
 
+	// While the window was disconnected, another front end answered the offer: `restored` are live
+	// again and Hello has none of it (StubServer::forgetOffer). Returns once the window
+	// reconnected and the live list arrived.
+	void reconnectAnsweredElsewhere(const QStringList& restored)
+	{
+		for(const QString& id : restored)
+		{
+			stub.setLive(id);
+		}
+		stub.forgetOffer();
+		fake.socket()->close();
+		QTRY_COMPARE_WITH_TIMEOUT(workspace->restoreOffer().size(), 0, ReconnectTimeoutMs); // Hello of the new connection
+		QTRY_COMPARE(workspace->sessions()->rowCount(), restored.size());
+		QTest::qWait(settleMs);
+	}
+
 	QTemporaryDir dir;
 	FakeBackend fake;
 	StubServer stub{fake};
@@ -1288,6 +1307,9 @@ private slots:
 	void aSettingOfADeferredSessionAttachesItFirst();
 	void closingADeferredSessionAttachesItFirst();
 	void openingADeferredSessionAttachesItAndEndsTheOffer();
+	void anOfferAnsweredElsewhereKeepsTheViewsAndAttachesTheLiveOnes();
+	void anOfferIgnoredElsewhereClosesTheViewsWithoutAttaching();
+	void theViewedSessionIsNotOpenedInFrontInSplitView();
 };
 
 void TestWorkspace::opensTheSessionFromTheCommandLine()
@@ -4316,5 +4338,88 @@ void TestWorkspace::openingADeferredSessionAttachesItAndEndsTheOffer()
 	QCOMPARE(dropped.count(), 1);
 	QTRY_COMPARE(f.workspace->sessions()->rowCount(), 1);
 }
+
+// Another front end answered the offer while the window was disconnected, so Hello has none: the
+// views stay, and the attached one attaches again once the live list has the session.
+void TestWorkspace::anOfferAnsweredElsewhereKeepsTheViewsAndAttachesTheLiveOnes()
+{
+	Fixture f(refgui::proto::ProtocolVersion, true);
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_b"_s);
+	QSignalSpy dropped(f.workspace.get(), &Workspace::sessionDropped);
+	const qsizetype attaches = f.stub.requests(u"attach"_s).size();
+
+	f.reconnectWithOffer({f.stub.candidate(u"ses_a"_s, true), f.stub.candidate(u"ses_b"_s, false)}, u"ses_a"_s);
+	f.reconnectAnsweredElsewhere({u"ses_a"_s, u"ses_b"_s});
+
+	QVERIFY(f.workspace->restoreOffer().isEmpty());
+	QTRY_COMPARE(f.stub.requests(u"attach"_s).size(), attaches + 1); // ses_b, the attached one; ses_a stays as it was
+	QCOMPARE(f.stub.requests(u"attach"_s).last().value(u"session_id"_s).toString(), u"ses_b"_s);
+	QVERIFY(f.workspace->session(u"ses_a"_s) != nullptr);
+	QVERIFY(f.workspace->session(u"ses_b"_s)->isAttached());
+	QVERIFY(!f.workspace->session(u"ses_b"_s)->isReattachDeferred());
+	QCOMPARE(f.workspace->currentId(), u"ses_b"_s);
+	QCOMPARE(dropped.count(), 0);
+}
+
+// Ignored by the other front end: nothing came back, so the views go, and nothing is attached on
+// the way, which would load the sessions as they are.
+void TestWorkspace::anOfferIgnoredElsewhereClosesTheViewsWithoutAttaching()
+{
+	Fixture f(refgui::proto::ProtocolVersion, true);
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_b"_s);
+	QSignalSpy dropped(f.workspace.get(), &Workspace::sessionDropped);
+	const qsizetype attaches = f.stub.requests(u"attach"_s).size();
+
+	f.reconnectWithOffer({f.stub.candidate(u"ses_a"_s, true), f.stub.candidate(u"ses_b"_s, false)}, u"ses_a"_s);
+	f.reconnectAnsweredElsewhere({});
+
+	QVERIFY(f.workspace->restoreOffer().isEmpty());
+	QTRY_VERIFY(f.workspace->current() == nullptr);
+	QVERIFY(f.workspace->session(u"ses_a"_s) == nullptr);
+	QVERIFY(f.workspace->session(u"ses_b"_s) == nullptr);
+	QTRY_COMPARE(dropped.count(), 2);
+	QTest::qWait(QuietMs);
+	QCOMPARE(f.stub.requests(u"attach"_s).size(), attaches);
+}
+
+// In split view the restored sessions are tiles again by themselves; the one some front end had in
+// front is not opened, which would only hide it as the current session.
+void TestWorkspace::theViewedSessionIsNotOpenedInFrontInSplitView()
+{
+	QTemporaryDir dir;
+	FakeBackend fake;
+	StubServer stub(fake);
+	stub.addHistory(u"ses_v"_s, 1);
+	refgui::cli::LaunchOptions options;
+	options.directory = u"/work"_s;
+	options.source = Backend::Mode::Remote{{fake.url(), u"token"_s}};
+	options.start = {.kind = refgui::cli::SessionStart::Kind::None};
+	Workspace workspace(options, dir.filePath(u"gui.json"_s));
+	QTRY_COMPARE(workspace.connectionState(), u"connected"_s);
+	workspace.toggleSplit();
+	QTRY_VERIFY(workspace.isSplitView());
+	QSignalSpy toasts(&workspace, &Workspace::toastRequested);
+
+	stub.offerRestore({stub.candidate(u"ses_v"_s, true)}, u"ses_v"_s);
+	fake.socket()->close();
+
+	QTRY_COMPARE_WITH_TIMEOUT(workspace.restoreOffer().size(), 1, ReconnectTimeoutMs);
+	QTest::qWait(settleMs);
+	QVERIFY(workspace.current() == nullptr);
+
+	workspace.answerRestore(true);
+
+	QTRY_VERIFY(!workspace.isRestoreBusy());
+	QVERIFY(workspace.restoreOffer().isEmpty());
+	QTRY_COMPARE(workspace.tiles()->rowCount(), 1); // a tile again, attached in the background
+	QCOMPARE(stub.requests(u"attach"_s).size(), 1);
+	QVERIFY(!stub.requests(u"attach"_s).last().value(u"foreground"_s).toBool());
+	QTest::qWait(settleMs);
+	QVERIFY(workspace.current() == nullptr);
+	QCOMPARE(toasts.count(), 0);
+}
+
 QTEST_MAIN(TestWorkspace)
 #include "tst_workspace.moc"

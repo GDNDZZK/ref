@@ -1630,6 +1630,25 @@ void Workspace::onLiveChanged()
 		}
 		handleGone(it.key());
 	}
+	// Sessions that wait for the restore offer (onRestoreOfferChanged): one the backend lists now came
+	// back and attaches again; one it neither lists nor offers was not restored: gone.
+	const QSet<QString> waiting = m_restoreDeferred;
+	for(const QString& id : waiting)
+	{
+		if(now.contains(id))
+		{
+			m_restoreDeferred.remove(id);
+			if(ChatSession* session = findSession(id))
+			{
+				session->resumeDeferredReattach();
+			}
+		}
+		else if(!m_connection.backend().isRestoreOffered(id))
+		{
+			m_restoreDeferred.remove(id);
+			handleGone(id);
+		}
+	}
 	// Closed sessions the backend no longer lists cannot come back.
 	m_leaving.removeIf([this, &now](const QString& id) { return !now.contains(id) && !m_chats.contains(id); });
 	m_pendingRestoreOrderIds.removeIf([&now](const QString& id) { return now.contains(id); });
@@ -1734,13 +1753,30 @@ void Workspace::answerRestore(bool accept)
 // The backend announced, answered or dropped the restore offer. The sessions the answer brought
 // back attach again; the others are gone after all, unless the session was attached meanwhile (a
 // request of its view, see whenLive, or opening it: that brings it back too, and drops the
-// offer). Without a current session, the one some front end had in front is opened.
+// offer). Without a current session, the one some front end had in front is opened (not in split
+// view, where the tiles follow the live list).
 void Workspace::onRestoreOfferChanged(const QStringList& restoredIds, const QString& previousViewed)
 {
 	emit restoreOfferChanged();
-	if(m_connection.backend().restoreOffer())
+	const client::Backend& backend = m_connection.backend();
+	if(backend.restoreOffer())
 	{
 		return; // Hello announced it: the deferred sessions keep waiting
+	}
+	// The views that wait with their reattach (SessionController::isReattachDeferred) stay open
+	// only until the offer decides, like the sessions that left the live list while it was pending.
+	for(ChatSession* session : std::as_const(m_chats))
+	{
+		if(session->isReattachDeferred())
+		{
+			m_restoreDeferred.insert(session->sessionId());
+		}
+	}
+	if(backend.state() != client::Backend::State::Connected)
+	{
+		// Hello without the offer, before connected(): another front end may have answered it while
+		// we were disconnected. Which sessions came back tells the live list (onLiveChanged).
+		return;
 	}
 	const QSet<QString> deferred = std::exchange(m_restoreDeferred, QSet<QString>{});
 	for(const QString& id : deferred)
@@ -1762,7 +1798,7 @@ void Workspace::onRestoreOfferChanged(const QStringList& restoredIds, const QStr
 			handleGone(id);
 		}
 	}
-	const bool nothingToOpen = m_current != nullptr || previousViewed.isEmpty() || !restoredIds.contains(previousViewed);
+	const bool nothingToOpen = m_split || m_current != nullptr || previousViewed.isEmpty() || !restoredIds.contains(previousViewed);
 	if(nothingToOpen)
 	{
 		return;

@@ -446,6 +446,7 @@ void Workspace::applyBackendSwitch(refgui::client::Backend::Source source)
 	m_stage.setRetainedIds({});
 	m_tileAttachQueue.clear();
 	m_lastSplitRetained.clear();
+	m_restoreDeferred.clear(); // every chat goes, so nothing waits for an offer anymore
 	m_tiles.setTiles({});
 	if(wasZoomed)
 	{
