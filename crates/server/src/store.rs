@@ -576,15 +576,13 @@ impl Store {
     }
 
     /// Persisted `SessionInfo` rows for the given valid session ids (skips missing/corrupt rows).
-    pub(crate) fn infos(&self, ids: Vec<String>) -> Vec<SessionInfo> {
+    /// Fails when they cannot be read, e.g. because the store is closed.
+    pub(crate) fn infos(&self, ids: Vec<String>) -> Result<Vec<SessionInfo>, String> {
         let ids: Vec<String> = ids.into_iter().filter(|id| valid_id(id)).collect();
         if ids.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        self.call(|r| Cmd::Infos(ids, r)).unwrap_or_else(|e| {
-            tracing::warn!("loading session infos failed: {e}");
-            Vec::new()
-        })
+        self.call(|r| Cmd::Infos(ids, r))
     }
 
     pub fn set_pinned(

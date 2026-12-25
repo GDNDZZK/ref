@@ -6,6 +6,7 @@
 //!            sessions are saved the lock is released for the next ref-server
 //!   crash    the last observe stays
 //!   start    claim last-open.lock ─► read ─► drop live / missing / closed ─► offer
+//!            file or store unreadable ─► no tracking, the file waits for the next start
 //!            accept ─► resume::load_suspended + resume_by_kind (RestartCause::Stopped)
 //!            ignore, or any session going live ─► offer dropped
 //!
@@ -210,7 +211,9 @@ impl LastOpen {
 }
 
 /// Claims the file and offers what the last ref-server left in it. Called after the update
-/// restore, so the sessions that brought back are not offered again.
+/// restore, so the sessions that brought back are not offered again. When the file or the
+/// stored sessions cannot be read, nothing is tracked and the lock is given up: writing the
+/// file then would drop the sessions the next start should offer.
 pub async fn start(hub: &Arc<Hub>) {
     let Some(state_dir) = hub.opts.state_dir.as_deref() else {
         return;
@@ -219,13 +222,28 @@ pub async fn start(hub: &Arc<Hub>) {
         return;
     };
     let path = state_dir.join(FILE);
-    let file = read(&path);
+    let file = match read(&path) {
+        Ok(file) => file,
+        Err(e) => {
+            tracing::warn!(
+                "cannot read {}: {e}; not tracking the open sessions",
+                path.display()
+            );
+            return;
+        }
+    };
 
     let ids: Vec<String> = file.sessions.iter().map(|s| s.id.clone()).collect();
     let store = hub.store.clone();
-    match tokio::task::spawn_blocking(move || store.infos(ids)).await {
+    let infos = tokio::task::spawn_blocking(move || store.infos(ids))
+        .await
+        .map_err(|e| e.to_string())
+        .flatten();
+    match infos {
         Ok(infos) => hub.last_open.install(hub, claimed, path, file, infos),
-        Err(e) => tracing::warn!("loading the last open sessions failed: {e}"),
+        Err(e) => tracing::warn!(
+            "loading the stored sessions failed: {e}; not tracking the open sessions"
+        ),
     }
 }
 
@@ -294,20 +312,18 @@ fn claim(state_dir: &Path) -> Option<File> {
     }
 }
 
-/// The content of the file; empty when it is missing or unreadable.
-fn read(path: &Path) -> LastOpenFile {
+/// The content of the file: empty when it is missing or corrupt. Any other read error is
+/// returned for the caller to leave the file alone.
+fn read(path: &Path) -> io::Result<LastOpenFile> {
     let raw = match std::fs::read(path) {
         Ok(raw) => raw,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return LastOpenFile::default(),
-        Err(e) => {
-            tracing::warn!("cannot read {}: {e}", path.display());
-            return LastOpenFile::default();
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(LastOpenFile::default()),
+        Err(e) => return Err(e),
     };
-    serde_json::from_slice(&raw).unwrap_or_else(|e| {
+    Ok(serde_json::from_slice(&raw).unwrap_or_else(|e| {
         tracing::warn!("ignoring corrupt {}: {e}", path.display());
         LastOpenFile::default()
-    })
+    }))
 }
 
 fn write(path: &Path, file: &LastOpenFile) -> io::Result<()> {
@@ -436,7 +452,7 @@ mod tests {
     }
 
     fn written(dir: &Path) -> Vec<(String, ResumeKind)> {
-        let file = read(&file_path(dir));
+        let file = read(&file_path(dir)).unwrap();
         file.sessions.into_iter().map(|s| (s.id, s.kind)).collect()
     }
 
@@ -623,6 +639,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn unreadable_file_is_left_alone() {
+        let dir = temp_dir("unreadable");
+        let hub = hub_in(&dir);
+        // A directory in the place of the file cannot be read as one, on any platform.
+        std::fs::create_dir_all(file_path(&dir)).unwrap();
+
+        start(&hub).await;
+
+        assert!(lock(&hub.last_open.tracker).is_none());
+        open_session(&hub, &dir).await;
+        hub.last_open.observe(&hub);
+        assert!(file_path(&dir).is_dir());
+        assert!(claim(&dir.join("state")).is_some(), "the lock is given up as well");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn failed_store_lookup_leaves_the_file_alone() {
+        let dir = temp_dir("store-closed");
+        let hub = hub_in(&dir);
+        let old = stored_session(&hub, &dir).await;
+        leave_file(&dir, &[(old.id.as_str(), ResumeKind::Continue)]);
+        let before = std::fs::read(file_path(&dir)).unwrap();
+        // A closed store fails every lookup.
+        hub.store.close().unwrap();
+
+        start(&hub).await;
+
+        assert!(lock(&hub.last_open.tracker).is_none());
+        assert_eq!(std::fs::read(file_path(&dir)).unwrap(), before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn second_tracker_cannot_claim_the_lock() {
         let dir = temp_dir("lock");
@@ -748,7 +798,7 @@ mod tests {
         assert_eq!(restore_frames(&conn), vec![(false, vec![])]);
         assert!(hub.session(&old.id).is_none());
         assert!(written(&dir).is_empty());
-        assert_eq!(hub.store.infos(vec![old.id.clone()]).len(), 1);
+        assert_eq!(hub.store.infos(vec![old.id.clone()]).unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 

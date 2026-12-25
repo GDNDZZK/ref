@@ -980,7 +980,9 @@ async fn filter_live_sessions(
             let store = hub.store.clone();
             let parents = tokio::task::spawn_blocking(move || store.infos(missing_parents))
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
+                .inspect_err(|e| tracing::warn!("loading the parent sessions failed: {e}"))
+                .unwrap_or_default();
             for p in parents {
                 by_id.entry(p.id.clone()).or_insert(p);
             }

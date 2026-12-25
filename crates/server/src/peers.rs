@@ -435,7 +435,9 @@ async fn list_sessions(
         let store = hub.store.clone();
         let parent_infos = tokio::task::spawn_blocking(move || store.infos(missing_parents))
             .await
-            .map_err(|e| format!("loading parent names failed: {e}"))?;
+            .map_err(|e| format!("loading parent names failed: {e}"))?
+            .inspect_err(|e| tracing::warn!("loading the parent sessions failed: {e}"))
+            .unwrap_or_default();
         for p in parent_infos {
             names.entry(p.id).or_insert(p.name);
         }
