@@ -315,7 +315,10 @@ describe('Sidebar', () => {
       const first = info({ id: 'o1', name: 'parser-fix', title: 'Fix the failing parser test' })
       const second = info({ id: 'o2', name: 'review-api', title: '' })
       workspace.restoreOffer = {
-        sessions: [{ info: first, interrupted: true }, { info: second, interrupted: false }],
+        sessions: [
+          { info: first, interrupted: true },
+          { info: second, interrupted: false },
+        ],
         viewed: 'o1',
       }
       await nextTick()
