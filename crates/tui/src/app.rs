@@ -2870,7 +2870,9 @@ impl App {
     /// session is not live, and the busy state is not the restored session's. The snapshot
     /// after the restore brings back what still applies.
     fn clear_run_state(&mut self, sid: &str) {
-        let v = &mut self.views[sid];
+        let Some(v) = self.views.get_mut(sid) else {
+            return;
+        };
         let mut pending: Vec<String> = v.permissions.iter().map(|p| p.call_id.clone()).collect();
         pending.extend(v.questions.iter().map(|q| q.call_id.clone()));
         v.permissions.clear();
