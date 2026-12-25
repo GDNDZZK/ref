@@ -34,13 +34,6 @@ const currentSession = inject(chatSessionKey, undefined)
 const divider = useTemplateRef<HTMLElement>('divider')
 const isSessionMessage = computed(() => props.block.source === 'peer' || props.block.source === 'spawn')
 const fullDate = computed(() => new Date(props.block.time).toLocaleString())
-const goalSummaryTooltip = computed(() => {
-  const goal = props.block.goalContext
-  if (!goal) return ''
-  if (goal.images.length === 0) return t('goal.injected')
-  const images = t('goal.imagesAttached', { count: goal.images.length }, goal.images.length)
-  return `${t('goal.injected')} · ${images}`
-})
 const { copied, copy } = useCopyFeedback(
   () => currentSession?.copyMessage(props.block.messageId) ?? Promise.resolve(),
   motion.slow,
@@ -159,15 +152,6 @@ onMounted(() => {
             >{{ sessionCaption.name }}</button><span v-else class="sender-name">{{ sessionCaption.name }}</span><span v-if="sessionCaption.suffix" class="sender-affix">{{ sessionCaption.suffix }}</span></span>
         </span>
         <span class="session-actions">
-          <span
-            v-if="block.goalContext"
-            class="session-goal-icon"
-            :title="goalSummaryTooltip"
-            :aria-label="goalSummaryTooltip"
-            role="img"
-          >
-            <Icon icon="todo-16" />
-          </span>
           <span v-if="block.time > 0" class="session-time" :title="fullDate">{{
             formatClock(block.time)
           }}</span>
@@ -192,12 +176,6 @@ onMounted(() => {
       <div v-if="isSessionMessage" class="session-body" :class="{ open: expanded }">
         <div class="session-fold">
           <div v-if="opened" class="session-content">
-            <GoalInjectionHint
-              v-if="block.goalContext"
-              :goal-context="block.goalContext"
-              :block-key="block.key"
-              embedded
-            />
             <RichContent
               :text="displayBody"
               :key-prefix="block.key"
@@ -226,11 +204,7 @@ onMounted(() => {
       :images="block.images"
       :height="USER_THUMBNAIL_HEIGHT"
     />
-    <GoalInjectionHint
-      v-if="block.goalContext && !isSessionMessage"
-      :goal-context="block.goalContext"
-      :block-key="block.key"
-    />
+    <GoalInjectionHint v-if="block.goalContext" :goal-context="block.goalContext" :block-key="block.key" />
   </div>
 </template>
 
@@ -355,13 +329,6 @@ onMounted(() => {
   flex: none;
   font-weight: normal;
   color: var(--text-muted);
-}
-
-.session-goal-icon {
-  display: inline-flex;
-  align-items: center;
-  flex: none;
-  opacity: 0.75;
 }
 
 .session-time {

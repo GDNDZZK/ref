@@ -655,7 +655,7 @@ describe('UserBlock', () => {
     standalone.wrapper.unmount()
   })
 
-  it('embeds goal card inside spawn message body and shows header icon without external toggle pill', async () => {
+  it('shows goal chip outside spawn message without header icon or embedded card', async () => {
     const imageUrl = vi.fn((id: string) => Promise.resolve(`data:image/png;base64,${id}`))
     const pinia = createPinia()
     setActivePinia(pinia)
@@ -689,35 +689,43 @@ describe('UserBlock', () => {
       },
     })
 
-    // Collapsed spawn message hides standalone pill, shows lightweight header icon, and lazy-loads content.
-    expect(wrapper.find('button.goal-toggle').exists()).toBe(false)
-    const headerIcon = wrapper.get('.session-goal-icon')
-    expect(headerIcon.attributes('title')).toBe('Goal injected · 1 image')
-    expect(headerIcon.find('[data-icon="todo-16"]').exists()).toBe(true)
+    // Collapsed spawn message: the chip sits outside the bubble like a human message's; no header
+    // icon, no embedded card, and both the card and the body are lazy.
+    expect(wrapper.find('.session-goal-icon').exists()).toBe(false)
+    expect(wrapper.find('.bubble .goal-hint').exists()).toBe(false)
+    const toggle = wrapper.get('button.goal-toggle')
+    expect(toggle.text()).toContain('Goal injected')
+    expect(toggle.text()).toContain('1 image')
     expect(wrapper.find('.goal-content').exists()).toBe(false)
+    expect(wrapper.find('.session-content').exists()).toBe(false)
     expect(imageUrl).not.toHaveBeenCalled()
 
-    // Expanding renders embedded goal card above the message body without a second toggle pill.
-    await wrapper.get('.fold-toggle').trigger('click')
-    expect(wrapper.find('button.goal-toggle').exists()).toBe(false)
-    const embeddedCard = wrapper.get('.goal-content.embedded')
-    expect(embeddedCard.get('.goal-header-title').text()).toBe('Goal')
-    expect(embeddedCard.get('.goal-header .goal-meta').text()).toContain('1 image')
-    expect(embeddedCard.get('.goal-text strong').text()).toBe('embedded')
-    expect(embeddedCard.get('.goal-file-path').text()).toBe('/repo/spec.md')
-    const embeddedFileToggle = embeddedCard.get('button.goal-file-toggle')
-    expect(embeddedFileToggle.attributes('aria-expanded')).toBe('false')
-    expect(embeddedCard.find('.goal-file .rich-content').exists()).toBe(false)
-    await embeddedFileToggle.trigger('click')
-    expect(embeddedFileToggle.attributes('aria-expanded')).toBe('true')
-    expect(embeddedCard.get('.goal-file .rich-content li').text()).toBe('Single card')
-    expect(embeddedCard.find('.thumbs').exists()).toBe(true)
+    // Expanding the chip opens the card outside the bubble; the message itself stays folded.
+    await toggle.trigger('click')
+    expect(wrapper.find('.session-content').exists()).toBe(false)
+    const card = wrapper.get('.goal-content')
+    expect(card.classes()).not.toContain('embedded')
+    expect(card.find('.goal-header').exists()).toBe(false)
+    expect(card.get('.goal-text strong').text()).toBe('embedded')
+    expect(card.get('.goal-file-path').text()).toBe('/repo/spec.md')
+    const fileToggle = card.get('button.goal-file-toggle')
+    expect(fileToggle.attributes('aria-expanded')).toBe('false')
+    expect(card.find('.goal-file .rich-content').exists()).toBe(false)
+    await fileToggle.trigger('click')
+    expect(fileToggle.attributes('aria-expanded')).toBe('true')
+    expect(card.get('.goal-file .rich-content li').text()).toBe('Single card')
+    expect(card.find('.thumbs').exists()).toBe(true)
     expect(imageUrl).toHaveBeenCalledWith('s1:g:0')
 
-    const bodyEl = wrapper.get('.session-content > .rich-content').element
-    expect(
-      embeddedCard.element.compareDocumentPosition(bodyEl) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy()
+    // The chip stays below the bubble when the message unfolds, as for a human message.
+    const bubbleEl = wrapper.get('.bubble').element
+    const hintEl = wrapper.get('.goal-hint').element
+    expect(hintEl.parentElement).toBe(wrapper.get('.user').element)
+    expect(hintEl.compareDocumentPosition(bubbleEl) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy()
+    await wrapper.get('.fold-toggle').trigger('click')
+    expect(wrapper.get('.session-content > .rich-content').exists()).toBe(true)
+    expect(wrapper.find('.bubble .goal-hint').exists()).toBe(false)
+    expect(wrapper.get('.goal-text strong').text()).toBe('embedded')
     wrapper.unmount()
   })
 })
