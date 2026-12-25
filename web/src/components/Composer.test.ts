@@ -56,6 +56,7 @@ function setup(
     slashCommands: () => [...COMMANDS, ...(options.extraCommands ?? [])],
     runSlash: vi.fn(async () => {}),
     abort: vi.fn(async () => {}),
+    attachIfDeferred: vi.fn(async () => {}),
     toast: () => {},
     reportError: () => {},
   }

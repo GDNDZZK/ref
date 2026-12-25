@@ -37,6 +37,7 @@ function setup(options: { busy?: boolean; delayed?: boolean } = {}) {
     slashCommands: () => COMMANDS,
     runSlash: vi.fn<ComposerHost['runSlash']>(async () => {}),
     abort: vi.fn<ComposerHost['abort']>(async () => {}),
+    attachIfDeferred: vi.fn<ComposerHost['attachIfDeferred']>(async () => {}),
     toast: (level: ToastLevel, key: string, params?: Record<string, string>) =>
       void toasts.push([level, key, params]),
     reportError: vi.fn<ComposerHost['reportError']>(),
@@ -85,12 +86,34 @@ describe('submit', () => {
     expect(host.reportError).toHaveBeenCalledWith(failure)
   })
 
+  it('attaches the session before the prompt when the host defers its reattach', async () => {
+    const { composer, api, host } = setup()
+    type(composer, 'hello')
+    await composer.submit()
+    expect(host.attachIfDeferred).toHaveBeenCalledTimes(1)
+    expect(host.attachIfDeferred.mock.invocationCallOrder[0]!).toBeLessThan(
+      api.prompt.mock.invocationCallOrder[0]!,
+    )
+  })
+
+  it('keeps the prompt in the box and tells about it when the attach fails', async () => {
+    const { composer, api, host } = setup()
+    const failure = new Error('Directory does not exist: /gone')
+    host.attachIfDeferred.mockRejectedValueOnce(failure)
+    type(composer, 'precious')
+    await composer.submit()
+    expect(api.prompt).not.toHaveBeenCalled()
+    expect(composer.draft.text).toBe('precious')
+    expect(host.reportError).toHaveBeenCalledWith(failure)
+  })
+
   it('runs a shell line and leaves shell mode', async () => {
-    const { composer, api, pushed } = setup()
+    const { composer, api, host, pushed } = setup()
     composer.enterShell()
     type(composer, 'ls -la')
     await composer.submit()
     expect(api.shell).toHaveBeenCalledWith('s1', 'ls -la')
+    expect(host.attachIfDeferred).toHaveBeenCalledTimes(1)
     expect(api.prompt).not.toHaveBeenCalled()
     expect(composer.draft.shell).toBe(false)
     expect(pushed).toEqual(['!ls -la'])
@@ -131,7 +154,7 @@ describe('submit', () => {
   })
 
   it('expands a bound leading custom command with trailing args and attached images', async () => {
-    const { composer, api } = setup()
+    const { composer, api, host } = setup()
     type(composer, '/rev')
     composer.acceptCompletion(false)
     expect(composer.draft.text).toBe('/review')
@@ -142,6 +165,7 @@ describe('submit', () => {
     ]
     await composer.submit()
     expect(api.expandCommand).toHaveBeenCalledWith('review', 'the diff [Image 1]', '/work')
+    expect(host.attachIfDeferred).toHaveBeenCalledTimes(1)
     expect(api.prompt).toHaveBeenCalledWith('s1', 'expanded text', [{ mime: 'image/png', data: 'AAA' }])
     expect(composer.draft.commandSpans).toEqual([])
   })

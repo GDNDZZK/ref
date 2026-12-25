@@ -102,6 +102,7 @@ export const useComposerStore = defineStore('composer', () => {
       goalFiles: () => workspace.infoOf(sessionId)?.goal?.files ?? [],
       runSlash: (line) => commands.runSlash(line, sessionId).then(() => undefined),
       abort: () => session().stop(),
+      attachIfDeferred: () => workspace.attachIfDeferred(sessionId),
       toast: (level, messageKey, params) => notices.push(level, translate(messageKey, params)),
       reportError: (error) => notices.pushError(error),
     }

@@ -31,6 +31,7 @@ function makeComposer(id: string): SessionComposer {
     slashCommands: () => [],
     runSlash: async () => {},
     abort: async () => {},
+    attachIfDeferred: async () => {},
     toast: () => {},
     reportError: () => {},
   }

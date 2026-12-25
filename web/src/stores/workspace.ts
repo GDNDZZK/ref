@@ -1995,6 +1995,20 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
+  // A prompt in a view that waits for the offer attaches the session first: the backend makes it
+  // live, which drops the offer as for any session that comes back by itself. The view no longer
+  // waits, so the frame that follows keeps it and closes the other views. An attach that fails
+  // leaves the offer in place, and the view waiting for it.
+  async function attachIfDeferred(id: string): Promise<void> {
+    if (!deferred.delete(id)) return
+    try {
+      await chat(id).resync()
+    } catch (error) {
+      deferred.add(id)
+      throw error
+    }
+  }
+
   return {
     live,
     history,
@@ -2081,6 +2095,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     restoreOffer,
     answeringRestore,
     answerRestore,
+    attachIfDeferred,
     onFrame,
     onConnected,
   }

@@ -48,6 +48,9 @@ export interface ComposerHost {
   goalFiles?(): readonly string[]
   runSlash(line: string): Promise<void> // a built-in command, e.g. "/rename Work"
   abort(): Promise<void> // stops the running turn
+  // Attaches the session first when its reattach waits for the restore offer: a request needs it
+  // live, and attaching makes the backend drop the offer.
+  attachIfDeferred(): Promise<void>
   toast(level: ToastLevel, messageKey: string, params?: Record<string, string>): void
   reportError(error: unknown): void
 }
@@ -415,6 +418,7 @@ export class SessionComposer {
     this.host.history.push(SHELL_PREFIX + command)
     clearDraft(this.draft)
     try {
+      await this.host.attachIfDeferred()
       await this.host.api().shell(this.host.sessionId, command)
     } catch (error) {
       this.draft.shell = true
@@ -485,6 +489,7 @@ export class SessionComposer {
     originalSpans: CommandSpan[],
   ): Promise<void> {
     try {
+      await this.host.attachIfDeferred()
       await this.host.api().prompt(this.host.sessionId, text, images)
     } catch (error) {
       this.restore(originalText, namedImages, originalSpans)
@@ -495,6 +500,7 @@ export class SessionComposer {
   // On failure the prompt goes back into the box, so nothing typed is lost.
   private async sendPrompt(text: string, images: NamedImage[]): Promise<void> {
     try {
+      await this.host.attachIfDeferred()
       await this.host.api().prompt(this.host.sessionId, text, images)
     } catch (error) {
       this.restore(text, images)

@@ -539,6 +539,53 @@ describe('restore offer', () => {
     await workspace.answerRestore(true)
     expect(api.answerRestore).toHaveBeenCalledTimes(1)
   })
+
+  it('attaches a waiting view before a prompt in it, and keeps it when the offer drops', async () => {
+    const workspace = setup([session('ses_1'), session('ses_2')])
+    await workspace.openSession('ses_1')
+    await workspace.openSession('ses_2')
+    api.attach.mockClear()
+    api.listSessions.mockResolvedValue([])
+    connection.hello = helloWith(offerOf('ses_1', 'ses_2'))
+    await workspace.onConnected(true, startup)
+    const gone: string[] = []
+    workspace.onGone((id) => {
+      gone.push(id)
+    })
+
+    await workspace.attachIfDeferred('ses_2')
+    await workspace.attachIfDeferred('ses_2')
+
+    expect(api.attach).toHaveBeenCalledTimes(1)
+    expect(api.attach).toHaveBeenCalledWith('ses_2', true, expect.any(Number))
+
+    // The attach made the session live, which drops the offer as a session opened from history does.
+    await answered(workspace, [])
+
+    expect(workspace.restoreOffer).toBeUndefined()
+    expect(api.attach).toHaveBeenCalledTimes(1)
+    expect(workspace.currentId).toBe('ses_2')
+    expect(gone).toEqual(['ses_1'])
+  })
+
+  it('keeps a view waiting when the attach before its prompt fails', async () => {
+    const workspace = setup([session('ses_1')])
+    await workspace.openSession('ses_1')
+    api.attach.mockClear()
+    api.listSessions.mockResolvedValue([])
+    connection.hello = helloWith(offerOf('ses_1'))
+    await workspace.onConnected(true, startup)
+    api.attach.mockRejectedValueOnce(new Error('Directory does not exist: /gone'))
+
+    await expect(workspace.attachIfDeferred('ses_1')).rejects.toThrow('Directory does not exist: /gone')
+
+    // The backend keeps the offer while the session does not load: the view still closes on Ignore.
+    await answered(workspace, [])
+
+    expect(workspace.restoreOffer).toBeUndefined()
+    expect(api.attach).toHaveBeenCalledTimes(1)
+    expect(workspace.currentId).toBeUndefined()
+  })
 })
 
 describe('closing sessions', () => {
