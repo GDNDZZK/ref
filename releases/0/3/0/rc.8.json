@@ -1,0 +1,154 @@
+{
+  "tag": "v0.3.0-rc.8",
+  "name": "v0.3.0-rc.8",
+  "published_at": "2026-12-25T04:33:26Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.3.0-rc.8",
+  "body": "# ref 0.3.0-rc.8\n\nChanges since `v0.3.0-rc.7`:\n\n- **Optional separate user-facing agent description via `display_description` (`ref-config`, `ref-server`, `ref-gui`, `ref-web`).**\n  - Added the optional `display_description` **ref** extension field to agent configurations (supported in `ref.json`, Markdown agent frontmatter under `.ref/agents/*.md`, and `{env:...}` / `{file:...}` template expansion).\n  - Kept full backward compatibility: `description` continues to be injected into system prompts for agents that can spawn sessions (`Agents available for create_session:`) and serves as the fallback shown to users when `display_description` is omitted or blank; setting a non-blank `display_description` overrides only the user-facing description shown across TUI, GUI, and WebUI without changing what models receive or altering the wire protocol.\n  - Added `Display description` (`display_description`) inputs, card-header fallback, and translations to both GUI (`ConfigAgentsSection.qml`, `ConfigEditorController::agentOptions()`) and WebUI (`AgentsSection.vue`) config editors, and updated configuration docs (`docs/configuration.md`, `docs/configuration.zh-CN.md`).\n- **Rust 1.101 clippy compatibility (`ref`).**\n  - Updated `crates/tui/src/render.rs` to use `bool::then_some` in `context_bar` to satisfy Rust 1.101 `clippy::unnecessary_lazy_evaluations`.\n\n---\n\n# ref 0.3.0-rc.8（简体中文）\n\n相比 `v0.3.0-rc.7` 的本次改动：\n\n- **智能体配置新增可选的用户展示描述字段 `display_description`（`ref-config`、`ref-server`、`ref-gui`、`ref-web`）。**\n  - 为智能体配置新增 **ref** 扩展字段 `display_description`，同时支持 `ref.json`、`.ref/agents/*.md` frontmatter 及 `{env:...}` / `{file:...}` 模板展开。\n  - 保持完全向后兼容：既有 `description` 字段继续注入给具备创建会话能力的模型（`Agents available for create_session:`），并在 `display_description` 未填写或为空白时回退作为用户展示描述；填写非空白的 `display_description` 后，仅覆盖 TUI、GUI 与 WebUI 中展示给用户的描述，不影响注入给模型的内容，也不变更通信协议。\n  - 在 GUI（`ConfigAgentsSection.qml`、`ConfigEditorController::agentOptions()`）与 WebUI（`AgentsSection.vue`）配置编辑器中同步新增“展示描述（`display_description`）”输入框、卡片头回退与中英文译文，并更新中英文配置文档。\n- **适配 Rust 1.101 Clippy（`ref`）。**\n  - 将 `crates/tui/src/render.rs` 中 `context_bar` 的 `bool::then` 调整为 `bool::then_some`，消除 Rust 1.101 `clippy::unnecessary_lazy_evaluations` 告警。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.3.0-rc.8-aarch64-apple-darwin.tar.gz",
+      "size": 74154587,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.8/ref-all-v0.3.0-rc.8-aarch64-apple-darwin.tar.gz",
+      "sha256": "5dc897b7a4ee4f172b3e5727ccc602dcdda2c1edf94cc4f3326a0fae9a7623ed"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.8-aarch64-pc-windows-msvc.zip",
+      "size": 65359950,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.8/ref-all-v0.3.0-rc.8-aarch64-pc-windows-msvc.zip",
+      "sha256": "bca525762126747f7b7eb711a018765214d392ef08a8175b5027c912e9a4fd23"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.8-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 79986631,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.8/ref-all-v0.3.0-rc.8-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "151434aeabeaa90e38117af3a5f5ec3fa4eda29cfbd13b47c627b06869c8d669"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.8-x86_64-apple-darwin.tar.gz",
+      "size": 76017117,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.8/ref-all-v0.3.0-rc.8-x86_64-apple-darwin.tar.gz",
+      "sha256": "1f088ed9bf2d5d7931f93e863a921c4faeac0ae2e25384dfc11403cbd73f009e"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.8-x86_64-pc-windows-msvc.zip",
+      "size": 63381477,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.8/ref-all-v0.3.0-rc.8-x86_64-pc-windows-msvc.zip",
+      "sha256": "33177bba7884136f73f329309f3b4b30fa4376235dc945e2c45e82e644aa0e3c"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.8-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 81106385,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.8/ref-all-v0.3.0-rc.8-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "98ef2ec98d63f948ade54e65bbfb39161736458650bd36331b2c692d3baad3ae"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.8-aarch64-apple-darwin.tar.gz",
+      "size": 62348773,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.8/ref-gui-v0.3.0-rc.8-aarch64-apple-darwin.tar.gz",
+      "sha256": "f9658620a76f2e48c9fe80f35f6d3ce68642c98329acc3b5a0114ca4a42eb5b6"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.8-aarch64-pc-windows-msvc.zip",
+      "size": 54090819,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.8/ref-gui-v0.3.0-rc.8-aarch64-pc-windows-msvc.zip",
+      "sha256": "70d5299a4a6c2a3eee56b37da4c2f69bed3b5ae9cca1cb5f22722d959a01d265"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.8-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 67859527,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.8/ref-gui-v0.3.0-rc.8-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "6f992fa3f8c568520ccb2c271f9775bb2e87151d65018e88d3db8fbcc2542fc9"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.8-x86_64-apple-darwin.tar.gz",
+      "size": 64018311,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.8/ref-gui-v0.3.0-rc.8-x86_64-apple-darwin.tar.gz",
+      "sha256": "c841d5ce3933c190f5a2342697985314614cbf8fb9a3454fd1088e8dc6ee55de"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.8-x86_64-pc-windows-msvc.zip",
+      "size": 51899669,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.8/ref-gui-v0.3.0-rc.8-x86_64-pc-windows-msvc.zip",
+      "sha256": "552899ad87f3d6a350d99029c0837c5472b639515dd5cbdbeebc35e061f39d6a"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.8-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 68486011,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.8/ref-gui-v0.3.0-rc.8-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "25e2f2bbffa409fcdf2fd64f7636752a33dcd7a00c5c7f96f6ed3063c008c5d2"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.8-aarch64-apple-darwin.tar.gz",
+      "size": 15599049,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.8/ref-tui-v0.3.0-rc.8-aarch64-apple-darwin.tar.gz",
+      "sha256": "fe2e8fb7582eb89712977fda93253712f58e275d5f4dd76b78004276cf5beb10"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.8-aarch64-pc-windows-msvc.zip",
+      "size": 15224727,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.8/ref-tui-v0.3.0-rc.8-aarch64-pc-windows-msvc.zip",
+      "sha256": "f7269aa53f8c69c5508a986382971b0fd3f4abe23f96fbd85c0bfc6f26441639"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.8-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 16186288,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.8/ref-tui-v0.3.0-rc.8-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "3144f080733f2222c74eb3fec7c516ffcb17471e210a2b15f12ab8886a707056"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.8-x86_64-apple-darwin.tar.gz",
+      "size": 16297594,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.8/ref-tui-v0.3.0-rc.8-x86_64-apple-darwin.tar.gz",
+      "sha256": "3c2a48fddded5573fa989d5250c52f34c93573e0448428a9f67be89bd0e6b439"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.8-x86_64-pc-windows-msvc.zip",
+      "size": 16076656,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.8/ref-tui-v0.3.0-rc.8-x86_64-pc-windows-msvc.zip",
+      "sha256": "a6ceef3cdf3738768a4302859e37e7ed16dbfebea0c056373661d5ba01b76f58"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.8-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 17124838,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.8/ref-tui-v0.3.0-rc.8-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "26edf14cf8e93ea53d4ad8425dcb572e2e7e71cfb5eaa154d973592dada9d741"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.8-aarch64-apple-darwin.tar.gz",
+      "size": 19823915,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.8/ref-web-v0.3.0-rc.8-aarch64-apple-darwin.tar.gz",
+      "sha256": "1861ed160840f3b5a98f99f664aa397283a997c0fa2379a80482f18d5cc6c7e6"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.8-aarch64-pc-windows-msvc.zip",
+      "size": 19542362,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.8/ref-web-v0.3.0-rc.8-aarch64-pc-windows-msvc.zip",
+      "sha256": "78eae564dcd86870208720c2e4df6cdfd11b292922a7b1c33ba9ec16f30ee186"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.8-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 20134374,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.8/ref-web-v0.3.0-rc.8-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "e1c86176e749e669cf0c27de0ab99f34f8f3f0d5260278ccccf6d6658bf49114"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.8-x86_64-apple-darwin.tar.gz",
+      "size": 20667023,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.8/ref-web-v0.3.0-rc.8-x86_64-apple-darwin.tar.gz",
+      "sha256": "bb9ec60601b6fc218b13b2db4a2100fa60fd281bc6ee53917ff222c4297882fc"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.8-x86_64-pc-windows-msvc.zip",
+      "size": 20279660,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.8/ref-web-v0.3.0-rc.8-x86_64-pc-windows-msvc.zip",
+      "sha256": "708d99986019680fc47a431e35d2e5db75022b22e63d58332823f215e9757ce7"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.8-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 21079482,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.8/ref-web-v0.3.0-rc.8-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "fb0c3c542621ebb9e34d94ac2122ea1d33b776aefe201d9446fbc43babcf1978"
+    }
+  ]
+}
