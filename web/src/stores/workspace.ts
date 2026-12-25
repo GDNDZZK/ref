@@ -21,6 +21,7 @@ import { writeLocation } from '../net/location.ts'
 import { creatorKeywords, isWorkingSession, matchesQuery, sessionLabel } from '../shell/sessionRow.ts'
 import { neighbor } from '../shell/tileLayout.ts'
 import type { Rect } from '../shell/tileLayout.ts'
+import { orderTiles } from '../shell/tileOrder.ts'
 import type { Startup } from '../net/startup.ts'
 import type {
   HistoryChange,
@@ -222,11 +223,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const allSplitTileIds = computed<readonly string[]>(() =>
     live.value.filter(isSplitTileEligible).map((session) => session.id),
   )
+  // The tiles in reading order: a task tree reads as one block. Closed ancestors are looked up in the
+  // history lists, so that a tree still groups under its root when a link of it is closed.
   const tileIds = computed(() => {
     const filter = splitFilter.value
-    return live.value
-      .filter((session) => isSplitTileEligible(session) && matchesSplitFilter(session, filter))
-      .map((session) => session.id)
+    const tiles = live.value.filter(
+      (session) => isSplitTileEligible(session) && matchesSplitFilter(session, filter),
+    )
+    const known = [...history.value, ...sidebarHistory.value, ...live.value]
+    return orderTiles(tiles, known).map((session) => session.id)
   })
   const visibleSessionIds = computed<string[]>(() => {
     if (mode.value === 'single') return currentId.value ? [currentId.value] : []

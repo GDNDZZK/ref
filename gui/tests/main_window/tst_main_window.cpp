@@ -1011,8 +1011,10 @@ bool tilesOnTheGrid(QQuickItem* windowContent, QQuickItem* grid)
 		const int place = tile->property("place").toInt();
 		const int row = place / columns;
 		const int inRow = std::max(1, row == rows - 1 ? count - row * columns : columns);
+		// Every other row runs right to left.
+		const int column = row % 2 == 0 ? place - row * columns : inRow - 1 - (place - row * columns);
 		const qreal slotWidth = (grid->width() - 2 * padding - (inRow - 1) * gap) / inRow;
-		const qreal slotX = padding + (place - row * columns) * (slotWidth + gap);
+		const qreal slotX = padding + column * (slotWidth + gap);
 		const qreal slotY = grid->property("contentTop").toReal() + row * (tileHeight + gap);
 		if(std::abs(tile->x() - slotX) > Tolerance || std::abs(tile->y() - slotY) > Tolerance
 		   || std::abs(tile->width() - slotWidth) > Tolerance || std::abs(tile->height() - tileHeight) > Tolerance)
@@ -1080,6 +1082,7 @@ private slots:
 	void mainWindowInstantiatesFramelessAndBlocksModalWheel();
 	void tileHeaderInsetsAndRoundsInsideFrameBorder();
 	void splitViewQuickToggleKeepsTilesOnTheGrid();
+	void splitGridSnakesAndMovesTheFocusByScreenPosition();
 	void splitViewMouseDragOnATileScrollBarLeavesTheGridInPlace();
 	void sidebarFolderButtonDoesNotTriggerNewSession();
 	void standaloneDialogHostBlocksWheelEvents();
@@ -1417,6 +1420,71 @@ void TestMainWindow::splitViewQuickToggleKeepsTilesOnTheGrid()
 		});
 	}());
 
+	QVERIFY(warningSpy.isEmpty());
+}
+
+// Five tiles in three columns: the second row runs right to left, so that tiles of one group stay one
+// run, and Alt+arrows still go by where the tiles are on screen.
+void TestMainWindow::splitGridSnakesAndMovesTheFocusByScreenPosition()
+{
+	MainFixture f;
+	f.stub.add(u"ses_c"_s, 3);
+	f.stub.add(u"ses_d"_s, 4);
+	f.stub.add(u"ses_e"_s, 5);
+	f.stub.add(u"ses_f"_s, 6);
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+
+	f.workspace->toggleSplit();
+	QTRY_VERIFY(f.workspace->isSplitView());
+	window->resize(1700, 600);
+	QQuickItem* tileGrid = findByTypePrefix(window->contentItem(), "TileGrid");
+	QVERIFY(tileGrid);
+	QTRY_COMPARE(tileGrid->property("columns").toInt(), 3);
+	QTRY_COMPARE(tileGrid->property("rows").toInt(), 2);
+	QTRY_VERIFY(tilesOnTheGrid(window->contentItem(), tileGrid));
+	const auto tileOf = [&](const QString& id) -> QQuickItem* {
+		QList<QQuickItem*> tiles;
+		collectTiles(window->contentItem(), tiles);
+		for(QQuickItem* tile : tiles)
+		{
+			if(tile->property("sessionId").toString() == id)
+			{
+				return tile;
+			}
+		}
+		return nullptr;
+	};
+	QQuickItem* const b = tileOf(u"ses_b"_s);
+	QQuickItem* const c = tileOf(u"ses_c"_s);
+	QQuickItem* const d = tileOf(u"ses_d"_s);
+	QQuickItem* const e = tileOf(u"ses_e"_s);
+	QQuickItem* const last = tileOf(u"ses_f"_s);
+	QVERIFY(b && c && d && e && last);
+	// The first row runs left to right and the second right to left; both end at the same right edge.
+	QVERIFY(b->x() < c->x() && c->x() < d->x());
+	QVERIFY(last->x() < e->x());
+	QVERIFY(qAbs((d->x() + d->width()) - (e->x() + e->width())) < 0.5);
+
+	// Down from the end of the first row is the first tile of the second; left of it is the next one.
+	f.workspace->focusTile(u"ses_d"_s);
+	QTest::keyClick(window, Qt::Key_Down, Qt::AltModifier);
+	QTRY_COMPARE(f.workspace->focusedTileId(), u"ses_e"_s);
+	QTest::keyClick(window, Qt::Key_Left, Qt::AltModifier);
+	QTRY_COMPARE(f.workspace->focusedTileId(), u"ses_f"_s);
 	QVERIFY(warningSpy.isEmpty());
 }
 

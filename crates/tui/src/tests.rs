@@ -8618,6 +8618,32 @@ fn watch_direct_parent_filter_pill_cycles_and_filters_tiles() {
 }
 
 #[test]
+fn watch_tiles_group_by_root_task_through_live_and_history() {
+    let mut app = test_app(false);
+    app.mode = Mode::Watch;
+    let tile = |id: &str, created_at: i64, parent: Option<&str>, attached: u32| {
+        let mut s = bg_session(id, "worker", SessionStatus::Idle, attached);
+        s.created_at = created_at;
+        s.parent = parent.map(String::from);
+        s
+    };
+    // Open in another window and closed, ses_root and ses_mid have no tile of their own but still
+    // group the sessions spawned under them.
+    app.live = vec![
+        tile("ses_root", 1, None, 1),
+        tile("ses_u", 6, None, 0),
+        tile("ses_d1", 10, Some("ses_root"), 0),
+        tile("ses_d2", 8, Some("ses_mid"), 0),
+        tile("ses_d3", 4, Some("ses_root"), 0),
+    ];
+    app.history_list = vec![tile("ses_mid", 2, Some("ses_root"), 0)];
+    assert_eq!(app.tile_ids(), ["ses_d3", "ses_d2", "ses_d1", "ses_u"]);
+    // Without the history the chain stops at ses_mid, and ses_d2 forms a group of its own.
+    app.history_list.clear();
+    assert_eq!(app.tile_ids(), ["ses_d3", "ses_d1", "ses_u", "ses_d2"]);
+}
+
+#[test]
 fn stash_dialog_and_backend_switch_reset_state() {
     let (mut app, mut rx) = test_app_with_requests(false);
     let info = app.views[TEST_SESSION].info.clone();

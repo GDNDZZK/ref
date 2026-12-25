@@ -7,8 +7,9 @@
 //   rows = ceil(n / cols)
 //   tile height = max(minHeight, (H - 2*pad - (rows - 1)*gap) / rows)       the grid scrolls if taller than H
 //
-// So the grid scrolls only when the tiles cannot all fit at the minimum size. The tiles of a partly
-// filled last row share its width.
+// So the grid scrolls only when the tiles cannot all fit at the minimum size. The rows alternate
+// direction (a serpentine), so that tiles of one task tree stay one run; the tiles of a partly
+// filled last row share its width, in their row's direction.
 
 import { metrics } from '../theme/generated/theme.ts'
 
@@ -68,7 +69,9 @@ export function tileRects(count: number, width: number, height: number, spec: Ti
   for (let row = 0; row < rows; row++) {
     const inRow = Math.min(columns, count - row * columns)
     const tileWidth = (width - 2 * padding - (inRow - 1) * gap) / inRow
-    for (let column = 0; column < inRow; column++) {
+    for (let index = 0; index < inRow; index++) {
+      // Every other row runs right to left: its first tile sits at the right.
+      const column = row % 2 === 0 ? index : inRow - 1 - index
       rects.push({
         x: padding + column * (tileWidth + gap),
         y: padding + row * (tileHeight + gap),

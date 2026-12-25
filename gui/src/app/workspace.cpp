@@ -106,6 +106,7 @@ Workspace::Workspace(refgui::cli::LaunchOptions options, QString settingsPath, Q
 		if(!m_directory.isUpdatingLive())
 		{
 			syncKnownSessionsFromDirectory();
+			syncTiles(); // the tiles group by ancestors only the history may know
 		}
 		emit splitCreatorsChanged();
 		if(m_splitFilter != u"all"_s && m_splitFilter != u"user"_s)

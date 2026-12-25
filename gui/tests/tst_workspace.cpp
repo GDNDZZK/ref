@@ -1149,6 +1149,7 @@ private slots:
 	void historyFiltersPersistAndCreatorFilterIsEphemeralAndAllImagesCollectsOrder();
 	void stashControllerGroupLifecycleAndRealtimeSync();
 	void splitFilterFiltersByDirectParentAndUserCreated();
+	void splitTilesGroupByTaskTree();
 	void switchBackendResetsWorkspaceAndConnectsToNewEndpoint();
 	void pinningSortsSessionsRefreshesHistoryAndClampsLiveReorder();
 	void splitViewThrottlesTileAttachesAndSkipsNoOpVisibleBroadcasts();
@@ -2716,6 +2717,30 @@ void TestWorkspace::splitFilterFiltersByDirectParentAndUserCreated()
 	QTRY_VERIFY(!f.workspace->session(u"ses_parent"_s)->isAttached());
 	QTRY_VERIFY(!f.workspace->session(u"ses_child"_s)->isAttached());
 	QTRY_VERIFY(!f.workspace->session(u"ses_grandchild"_s)->isAttached());
+}
+
+void TestWorkspace::splitTilesGroupByTaskTree()
+{
+	Fixture f(refgui::proto::ProtocolVersion, false, {}, [](StubServer& stub) {
+		// Under the current session ses_a, which has no tile of its own: c1 with its child gc1, and c2.
+		stub.add(u"ses_c1"_s, 10, u"/work"_s, u"ses_a"_s);
+		stub.add(u"ses_gc1"_s, 12, u"/work"_s, u"ses_c1"_s);
+		stub.add(u"ses_c2"_s, 11, u"/work"_s, u"ses_a"_s);
+		// Under a closed root, one of them through a closed link that only the history knows.
+		stub.addHistory(u"ses_root"_s, 0);
+		stub.addHistory(u"ses_mid"_s, 1, u"/work"_s, u"ses_root"_s);
+		stub.add(u"ses_hc1"_s, 8, u"/work"_s, u"ses_mid"_s);
+		stub.add(u"ses_hc2"_s, 4, u"/work"_s, u"ses_root"_s);
+		// A user-created session, and one whose parent nobody knows.
+		stub.add(u"ses_u"_s, 6);
+		stub.add(u"ses_orphan"_s, 5, u"/work"_s, u"ses_gone"_s);
+	});
+	f.workspace->toggleSplit();
+	QTRY_COMPARE(f.workspace->tiles()->rowCount(), 7);
+	// Groups by their oldest tile: ses_root (4), ses_gone (5), ses_u (6), ses_a (10). Inside a group
+	// the tree from the top down and siblings by creation time: gc1 follows its parent c1, before c2;
+	// hc1 has no tile ancestor, so it counts as a sibling of hc2 and follows the older one.
+	QTRY_COMPARE(f.workspace->visibleSessionIds(), (QStringList{u"ses_hc2"_s, u"ses_hc1"_s, u"ses_orphan"_s, u"ses_u"_s, u"ses_c1"_s, u"ses_gc1"_s, u"ses_c2"_s}));
 }
 
 void TestWorkspace::switchBackendResetsWorkspaceAndConnectsToNewEndpoint()

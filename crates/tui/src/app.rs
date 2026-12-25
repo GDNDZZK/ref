@@ -2690,9 +2690,10 @@ impl App {
     }
 
     /// Background sessions shown in split view (excluding the current foreground session),
-    /// filtered by the direct-parent filter pill (`watch.filter`).
+    /// filtered by the direct-parent filter pill (`watch.filter`) and grouped by task tree
+    /// ([`crate::ui::split::order_tiles`]).
     pub fn tile_ids(&self) -> Vec<String> {
-        let mut v: Vec<&SessionInfo> = self
+        let tiles: Vec<&SessionInfo> = self
             .live
             .iter()
             .filter(|s| {
@@ -2702,8 +2703,10 @@ impl App {
                     && self.matches_watch_filter(s)
             })
             .collect();
-        v.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
-        v.into_iter().map(|s| s.id.clone()).collect()
+        crate::ui::split::order_tiles(&tiles, &self.live, &self.history_list)
+            .into_iter()
+            .map(|s| s.id.clone())
+            .collect()
     }
 
     fn matches_watch_filter(&self, s: &SessionInfo) -> bool {

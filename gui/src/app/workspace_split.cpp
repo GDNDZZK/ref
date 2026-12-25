@@ -4,6 +4,8 @@
 #include "workspace/toast_text.h"
 
 #include <algorithm>
+#include <optional>
+#include <utility>
 
 using refgui::client::Result;
 using namespace Qt::StringLiterals;
@@ -20,6 +22,104 @@ bool matchesSplitFilter(const refgui::proto::SessionInfo& info, const QString& f
 		return info.parent && *info.parent == filter;
 	}
 	return true;
+}
+
+// The `parent` of `info`, or none when `info` is a root task.
+std::optional<QString> parentOf(const refgui::proto::SessionInfo& info)
+{
+	if(!info.parent || info.parent->isEmpty())
+	{
+		return std::nullopt;
+	}
+	return *info.parent;
+}
+
+// The ids of the ancestors of `info`, from its direct parent up to the root task, as the TUI's
+// split::ancestor_ids: the walk ends at a session without a parent, at an id nobody knows (which
+// stands as the root) or where the chain forms a cycle.
+QStringList ancestorIds(const refgui::proto::SessionInfo& info, const refgui::workspace::SessionDirectory& directory)
+{
+	QStringList ids;
+	QSet<QString> visited{info.id};
+	std::optional<QString> next = parentOf(info);
+	while(next)
+	{
+		if(visited.contains(*next))
+		{
+			break;
+		}
+		visited.insert(*next);
+		ids.append(*next);
+		const refgui::proto::SessionInfo* ancestor = directory.findAny(*next);
+		next = ancestor != nullptr ? parentOf(*ancestor) : std::nullopt;
+	}
+	return ids;
+}
+
+// Puts split tiles in reading order so that a task tree reads as one block, as the TUI and the Web
+// UI order theirs. Tiles are grouped by root task, following `parent` through the directory whether or
+// not the ancestors have a tile of their own; the groups go by their oldest tile, then the root id.
+// Inside a group a tile follows its nearest ancestor with a tile, and siblings go by creation time,
+// then id:
+//
+//   root-a ── c1 ── gc1                  c1, gc1, c2, b1
+//         └─ c2                becomes
+//   root-b ── b1
+//
+// Sorting by each tile's path (its tile ancestors from the top down, then itself) gives that order,
+// since a parent's path is the prefix of its children's.
+QStringList orderTileIds(const QList<const refgui::proto::SessionInfo*>& tiles, const refgui::workspace::SessionDirectory& directory)
+{
+	using Key = std::pair<qint64, QString>; // creation time, then id
+	const auto creationKey = [](const refgui::proto::SessionInfo* info) { return Key{info->createdAt, info->id}; };
+	QHash<QString, const refgui::proto::SessionInfo*> tileById;
+	for(const refgui::proto::SessionInfo* info : tiles)
+	{
+		tileById.insert(info->id, info);
+	}
+	struct Placed
+	{
+		QString root;
+		QList<Key> path;
+		const refgui::proto::SessionInfo* tile;
+	};
+	QHash<QString, qint64> oldest; // creation time of the oldest tile of each root task's group
+	QList<Placed> placed;
+	for(const refgui::proto::SessionInfo* info : tiles)
+	{
+		const QStringList ancestors = ancestorIds(*info, directory);
+		QList<Key> path;
+		for(auto it = ancestors.crbegin(); it != ancestors.crend(); ++it)
+		{
+			if(const refgui::proto::SessionInfo* ancestor = tileById.value(*it))
+			{
+				path.append(creationKey(ancestor));
+			}
+		}
+		path.append(creationKey(info));
+		const QString& root = ancestors.isEmpty() ? info->id : ancestors.last();
+		if(!oldest.contains(root) || info->createdAt < oldest.value(root))
+		{
+			oldest.insert(root, info->createdAt);
+		}
+		placed.append({root, path, info});
+	}
+	std::ranges::sort(placed, [&oldest](const Placed& a, const Placed& b) {
+		const Key groupA{oldest.value(a.root), a.root};
+		const Key groupB{oldest.value(b.root), b.root};
+		if(groupA != groupB)
+		{
+			return groupA < groupB;
+		}
+		return std::lexicographical_compare(a.path.cbegin(), a.path.cend(), b.path.cbegin(), b.path.cend());
+	});
+	QStringList ids;
+	ids.reserve(placed.size());
+	for(const Placed& entry : std::as_const(placed))
+	{
+		ids.append(entry.tile->id);
+	}
+	return ids;
 }
 } // namespace
 
@@ -137,7 +237,7 @@ QCoro::Task<> Workspace::leaveSplit(bool adoptZoomed, QString openId, QVariantMa
 	}
 }
 
-// Live, free background sessions excluding the current and leaving ones, oldest first.
+// Live, free background sessions excluding the current and leaving ones, grouped by task tree.
 QStringList Workspace::collectTileIds(bool applyFilter) const
 {
 	QList<const refgui::proto::SessionInfo*> infos;
@@ -159,14 +259,7 @@ QStringList Workspace::collectTileIds(bool applyFilter) const
 			infos.append(&info);
 		}
 	}
-	std::ranges::sort(infos, [](const auto* a, const auto* b) { return a->createdAt != b->createdAt ? a->createdAt < b->createdAt : a->id < b->id; });
-	QStringList ids;
-	ids.reserve(infos.size());
-	for(const auto* info : infos)
-	{
-		ids.append(info->id);
-	}
-	return ids;
+	return orderTileIds(infos, m_directory);
 }
 
 QStringList Workspace::backgroundTileIds() const

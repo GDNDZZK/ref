@@ -12,15 +12,30 @@ describe('tileRects', () => {
     expect(tileRects(1, 1000, 800, spec)).toEqual([{ x: 16, y: 16, width: 968, height: 768 }])
   })
 
-  it('uses as many columns as ceil(sqrt(n)) when they fit', () => {
+  it('uses as many columns as ceil(sqrt(n)) when they fit, the second row right to left', () => {
     const rects = tileRects(4, 1000, 800, spec)
     expect(rects.map((rect) => [rect.x, rect.y])).toEqual([
       [16, 16],
       [16 + 478 + 12, 16],
-      [16, 16 + 378 + 12],
       [16 + 478 + 12, 16 + 378 + 12],
+      [16, 16 + 378 + 12],
     ])
     expect(rects[0]).toMatchObject({ width: 478, height: 378 })
+  })
+
+  it('runs every other row right to left, the partly filled last row included', () => {
+    const rects = tileRects(5, 1700, 600, spec) // 3 columns: 0 1 2 over 4 3
+    expect(rects.map((rect) => [rect.x, rect.y])).toEqual([
+      [16, 16],
+      [16 + 548 + 12, 16],
+      [16 + 2 * (548 + 12), 16],
+      [16 + 828 + 12, 16 + 300 + 12],
+      [16, 16 + 300 + 12],
+    ])
+    expect(rects[2]).toMatchObject({ width: 548, height: 300 })
+    expect(rects[3]).toMatchObject({ width: 828, height: 300 })
+    // Down from the end of the first row is the first tile of the second.
+    expect(neighbor(rects, 2, 0, 1)).toBe(3)
   })
 
   it('uses fewer columns when the tiles would get narrower than the minimum', () => {
@@ -55,13 +70,13 @@ describe('tileRects', () => {
 })
 
 describe('neighbor', () => {
-  const rects = tileRects(4, 1000, 800, spec) // 2 x 2
+  const rects = tileRects(4, 1000, 800, spec) // 2 x 2, snaking: 0 1 over 3 2
 
   it('moves to the tile in that direction', () => {
     expect(neighbor(rects, 0, 1, 0)).toBe(1)
-    expect(neighbor(rects, 0, 0, 1)).toBe(2)
-    expect(neighbor(rects, 3, -1, 0)).toBe(2)
-    expect(neighbor(rects, 3, 0, -1)).toBe(1)
+    expect(neighbor(rects, 0, 0, 1)).toBe(3)
+    expect(neighbor(rects, 2, -1, 0)).toBe(3)
+    expect(neighbor(rects, 2, 0, -1)).toBe(1)
   })
 
   it('stays when there is no tile that way', () => {

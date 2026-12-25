@@ -1198,6 +1198,25 @@ describe('stash groups and splitFilter', () => {
     expect(workspace.groups).toEqual([])
   })
 
+  it('groups split tiles by root task, following closed ancestors through the history', async () => {
+    const workspace = setup([
+      session('ses_root', { created_at: 0, attached: 1 }), // open in another window: no tile
+      session('ses_u', { created_at: 6, attached: 0, parent: null }),
+      session('ses_d1', { created_at: 10, attached: 0, parent: 'ses_root' }),
+      session('ses_d2', { created_at: 8, attached: 0, parent: 'ses_mid' }),
+      session('ses_d3', { created_at: 4, attached: 0, parent: 'ses_root' }),
+    ])
+    // Until the history tells otherwise, the chain of ses_d2 ends at the closed ses_mid.
+    expect(workspace.tileIds).toEqual(['ses_d3', 'ses_d1', 'ses_u', 'ses_d2'])
+
+    api.listHistory.mockResolvedValue([
+      session('ses_mid', { created_at: 2, attached: 0, live: false, parent: 'ses_root' }),
+    ])
+    await workspace.refreshHistory()
+    // ses_d2 is a sibling of ses_d3 and ses_d1 under ses_root, before the older user-created ses_u.
+    expect(workspace.tileIds).toEqual(['ses_d3', 'ses_d2', 'ses_d1', 'ses_u'])
+  })
+
   it('restores a group member at targetIndex, protects pending order across setLive, clamps pins, and rolls back on failure', async () => {
     let resolveRestore!: (value: { restored: boolean; groups: unknown[] }) => void
     const restorePromise = new Promise<{ restored: boolean; groups: unknown[] }>((resolve) => {
