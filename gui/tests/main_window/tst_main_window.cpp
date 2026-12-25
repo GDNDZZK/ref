@@ -1491,12 +1491,14 @@ void TestMainWindow::splitViewMouseDragOnATileScrollBarLeavesTheGridInPlace()
 	const QPoint padding = flick->mapToScene(QPointF(tileGrid->property("padding").toInt() / 2.0, flick->height() / 2.0)).toPoint();
 	const std::unique_ptr<QPointingDevice> touchScreen(QTest::createTouchDevice());
 	QTest::touchEvent(window, touchScreen.get()).press(0, padding, window);
-	for(const int distance : {30, 60, 90})
-	{
-		QTest::touchEvent(window, touchScreen.get()).move(0, padding - QPoint(0, distance), window);
-	}
-	QTest::touchEvent(window, touchScreen.get()).release(0, padding - QPoint(0, 90), window);
-	QVERIFY(flick->property("contentY").toReal() > GridY);
+	// Qt Quick merges the touch moves of one frame: move on, frame by frame, until the grid follows.
+	int swipe = 0;
+	QTRY_VERIFY([&] {
+		swipe += 30;
+		QTest::touchEvent(window, touchScreen.get()).move(0, padding - QPoint(0, swipe), window);
+		return flick->property("contentY").toReal() > GridY;
+	}());
+	QTest::touchEvent(window, touchScreen.get()).release(0, padding - QPoint(0, swipe), window);
 	QTRY_VERIFY(!flick->property("moving").toBool());
 
 	const qreal swipedY = flick->property("contentY").toReal();
