@@ -1121,7 +1121,10 @@ fn retry_status_and_reconnect() {
     ));
     let (_, s) = render(&mut app, 100, 30);
     assert!(s.contains("Disconnected — reconnecting…"));
-    app.on_net(crate::net::NetEvent::Connected { readonly: false });
+    app.on_net(crate::net::NetEvent::Connected {
+        readonly: false,
+        restore_offer: None,
+    });
     assert!(app.pending.values().any(
         |p| matches!(p, crate::app::Pending::Attach { sid, fg: true } if sid == TEST_SESSION)
     ));
@@ -1511,7 +1514,10 @@ fn reattach_failure_of_empty_session_deselects_without_creating() {
     app.on_net(crate::net::NetEvent::Disconnected(
         "connection closed".into(),
     ));
-    app.on_net(crate::net::NetEvent::Connected { readonly: false });
+    app.on_net(crate::net::NetEvent::Connected {
+        readonly: false,
+        restore_offer: None,
+    });
     fail_pending(
         &mut app,
         |p| matches!(p, Pending::Attach { fg: true, .. }),
@@ -8471,7 +8477,10 @@ fn empty_startup_welcome_draft_config_and_lazy_create() {
     use crate::app::Pending;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = App::new(Client::new(tx), TEST_CWD.into(), InitPlan::default());
-    app.on_net(crate::net::NetEvent::Connected { readonly: false });
+    app.on_net(crate::net::NetEvent::Connected {
+        readonly: false,
+        restore_offer: None,
+    });
     // Empty startup: no CreateSession sent on connect, current stays None.
     let frames = drain_requests(&mut rx);
     assert!(
@@ -8534,7 +8543,10 @@ fn continue_without_history_warns_and_stays_empty() {
             ..Default::default()
         },
     );
-    app.on_net(crate::net::NetEvent::Connected { readonly: false });
+    app.on_net(crate::net::NetEvent::Connected {
+        readonly: false,
+        restore_offer: None,
+    });
     let _ = drain_requests(&mut rx);
     respond(
         &mut app,
@@ -8841,7 +8853,10 @@ fn handle_backend_action_preserves_message_window_size() {
 fn welcome_logo_rows_align_vertically() {
     let (tx, _rx) = mpsc::unbounded_channel();
     let mut app = App::new(Client::new(tx), TEST_CWD.into(), InitPlan::default());
-    app.on_net(crate::net::NetEvent::Connected { readonly: false });
+    app.on_net(crate::net::NetEvent::Connected {
+        readonly: false,
+        restore_offer: None,
+    });
     assert!(app.current.is_none());
 
     for w in [100, 101] {
@@ -13122,7 +13137,10 @@ fn releases_catalog_selection_toggle_and_on_demand_notes_return() {
     );
     app.dialog = None;
     app.on_net(crate::net::NetEvent::Disconnected("eof".into()));
-    app.on_net(crate::net::NetEvent::Connected { readonly: false });
+    app.on_net(crate::net::NetEvent::Connected {
+        readonly: false,
+        restore_offer: None,
+    });
     let _ = drain_requests(&mut rx);
     app.open_releases_dialog();
     let req_reopen = drain_requests(&mut rx)
@@ -13240,7 +13258,10 @@ fn releases_cache_error_does_not_retry_on_every_keystroke() {
 
     // Reconnecting clears the failure flag so autocomplete fetches again.
     app.editor.clear();
-    app.on_net(crate::net::NetEvent::Connected { readonly: false });
+    app.on_net(crate::net::NetEvent::Connected {
+        readonly: false,
+        restore_offer: None,
+    });
     let _ = drain_requests(&mut rx);
     type_text(&mut app, "/update notes ");
     let retry_req = drain_requests(&mut rx)
@@ -13746,7 +13767,10 @@ fn empty_startup_config_agent_model_variant_sets_effective_draft_variant() {
     use crate::app::Pending;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = App::new(Client::new(tx), TEST_CWD.into(), InitPlan::default());
-    app.on_net(crate::net::NetEvent::Connected { readonly: false });
+    app.on_net(crate::net::NetEvent::Connected {
+        readonly: false,
+        restore_offer: None,
+    });
     let _ = drain_requests(&mut rx);
 
     respond(
@@ -13798,7 +13822,10 @@ fn draft_agent_switch_clears_manual_variant_for_new_agent_default_variant() {
     use crate::app::Pending;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = App::new(Client::new(tx), TEST_CWD.into(), InitPlan::default());
-    app.on_net(crate::net::NetEvent::Connected { readonly: false });
+    app.on_net(crate::net::NetEvent::Connected {
+        readonly: false,
+        restore_offer: None,
+    });
     let _ = drain_requests(&mut rx);
 
     respond(
@@ -13890,7 +13917,10 @@ fn observer_app_with_sessions(
 ) -> (App, mpsc::UnboundedReceiver<ClientFrame>) {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = App::new(Client::new(tx), TEST_CWD.into(), InitPlan::default());
-    app.on_net(crate::net::NetEvent::Connected { readonly: true });
+    app.on_net(crate::net::NetEvent::Connected {
+        readonly: true,
+        restore_offer: None,
+    });
     let _ = drain_requests(&mut rx);
     let live: Vec<SessionInfo> = sessions.iter().map(|(i, _)| i.clone()).collect();
     app.on_net(crate::net::NetEvent::Frame(ServerFrame::Sessions {
@@ -13916,7 +13946,10 @@ fn observer_readonly_hello_forces_locked_split_and_zero_forbidden_rpcs() {
         ..Default::default()
     };
     let mut app = App::new(Client::new(tx), TEST_CWD.into(), plan);
-    app.on_net(crate::net::NetEvent::Connected { readonly: true });
+    app.on_net(crate::net::NetEvent::Connected {
+        readonly: true,
+        restore_offer: None,
+    });
 
     assert!(app.readonly);
     assert_eq!(app.mode, Mode::Watch);
@@ -14223,7 +14256,10 @@ fn observer_links_never_send_resolve_sessions_and_only_resolve_live() {
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = App::new(Client::new(tx), TEST_CWD.into(), InitPlan::default());
-    app.on_net(crate::net::NetEvent::Connected { readonly: true });
+    app.on_net(crate::net::NetEvent::Connected {
+        readonly: true,
+        restore_offer: None,
+    });
     let _ = drain_requests(&mut rx);
 
     app.on_net(crate::net::NetEvent::Frame(ServerFrame::Sessions {
@@ -14660,7 +14696,10 @@ fn init_plan_forwards_goal_to_create_session_and_attach() {
             ..Default::default()
         },
     );
-    app.on_net(crate::net::NetEvent::Connected { readonly: false });
+    app.on_net(crate::net::NetEvent::Connected {
+        readonly: false,
+        restore_offer: None,
+    });
     let create_req = drain_requests(&mut rx)
         .into_iter()
         .find(|f| matches!(f.req, Request::CreateSession { .. }))
@@ -14687,7 +14726,10 @@ fn init_plan_forwards_goal_to_create_session_and_attach() {
             ..Default::default()
         },
     );
-    app.on_net(crate::net::NetEvent::Connected { readonly: false });
+    app.on_net(crate::net::NetEvent::Connected {
+        readonly: false,
+        restore_offer: None,
+    });
     let attach_req = drain_requests(&mut rx)
         .into_iter()
         .find(|f| matches!(f.req, Request::Attach { .. }))
@@ -15500,4 +15542,409 @@ fn create_and_resume_session_cards_show_goal_text_and_files() {
     ));
     assert!(!plain.contains("goal:"), "{plain}");
     assert!(!plain.contains("files:"), "{plain}");
+}
+
+// ---------------------------------------------------------------------------
+// Restore offer: line above the prompt, /restore, deferred re-attach
+// ---------------------------------------------------------------------------
+
+/// A restore candidate for session `id`, named `name`.
+fn candidate(id: &str, name: &str, interrupted: bool) -> RestoreCandidate {
+    let mut info = crate::util::placeholder_info(id, TEST_CWD);
+    info.name = name.into();
+    RestoreCandidate { info, interrupted }
+}
+
+/// The server's `RestoreOffer` broadcast: a new offer, or the outcome of its answer.
+fn restore_frame(offer: Option<RestoreOffer>, restored_ids: &[&str]) -> crate::net::NetEvent {
+    crate::net::NetEvent::Frame(ServerFrame::RestoreOffer {
+        offer,
+        restored_ids: restored_ids.iter().map(|s| s.to_string()).collect(),
+    })
+}
+
+/// Text drawn in `r` at last draw.
+fn rect_text(term: &Terminal<TestBackend>, r: ratatui::layout::Rect) -> String {
+    let cells = r.x..r.x + r.width;
+    cells
+        .map(|x| term.backend().buffer()[(x, r.y)].symbol().to_string())
+        .collect()
+}
+
+/// Whether `frame` carries the prompt `text`.
+fn is_prompt(frame: &ClientFrame, text: &str) -> bool {
+    matches!(&frame.req, Request::Prompt { text: t, .. } if t == text)
+}
+
+/// Whether `frame` answers the restore offer.
+fn is_answer(frame: &ClientFrame) -> bool {
+    matches!(&frame.req, Request::AnswerRestore { .. })
+}
+
+/// The `AnswerRestore` request sent since the last drain, as its `accept`.
+fn answer_sent(rx: &mut mpsc::UnboundedReceiver<ClientFrame>) -> Option<bool> {
+    drain_requests(rx).into_iter().find_map(|f| match f.req {
+        Request::AnswerRestore { accept } => Some(accept),
+        _ => None,
+    })
+}
+
+/// `(session, foreground)` of every `Attach` request sent since the last drain.
+fn attaches(rx: &mut mpsc::UnboundedReceiver<ClientFrame>) -> Vec<(String, bool)> {
+    drain_requests(rx)
+        .into_iter()
+        .filter_map(|f| match f.req {
+            Request::Attach {
+                session_id,
+                foreground,
+                ..
+            } => Some((session_id, foreground)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Foreground flag of the pending `Attach` of `sid`.
+fn attach_pending(app: &App, sid: &str) -> Option<bool> {
+    app.pending.values().find_map(|p| match p {
+        crate::app::Pending::Attach { sid: s, fg } if s == sid => Some(*fg),
+        _ => None,
+    })
+}
+
+/// Disconnects `app` and connects again to a backend offering `offer`.
+fn reconnect_with_offer(app: &mut App, offer: RestoreOffer) {
+    app.on_net(crate::net::NetEvent::Disconnected(
+        "connection closed".into(),
+    ));
+    app.on_net(crate::net::NetEvent::Connected {
+        readonly: false,
+        restore_offer: Some(offer),
+    });
+}
+
+#[test]
+fn restore_line_shows_counts_and_actions_above_the_prompt() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let (mut app, mut rx) = test_app_with_requests(false);
+
+    // Without an offer the chat keeps its full height.
+    render(&mut app, 100, 30);
+    let plain = crate::render::chat_layout(&app, app.screen);
+    assert!(plain.restore.is_none());
+    assert!(app.restore_rects.is_none());
+
+    // Three sessions, one interrupted: a row off the chat's bottom, right above the prompt.
+    let offer = RestoreOffer {
+        sessions: vec![
+            candidate("ses_a", "fix-ci", false),
+            candidate("ses_b", "api-a1b2", true),
+            candidate("ses_c", "docs", false),
+        ],
+        viewed: Some("ses_a".into()),
+    };
+    app.restore_offer = Some(offer.clone());
+    let (term, s) = render(&mut app, 100, 30);
+    let lay = crate::render::chat_layout(&app, app.screen);
+    let row = lay.restore.expect("restore row");
+    let row_text = s.lines().nth(row.y as usize).unwrap();
+    assert!(
+        row_text.contains("Restore 3 sessions from last time? (1 interrupted)"),
+        "{s}"
+    );
+    assert_eq!(row.y + 1, lay.prompt.y);
+    assert_eq!(lay.chat.height, plain.chat.height - 1);
+    let (restore, ignore) = app.restore_rects.expect("click targets");
+    assert_eq!(rect_text(&term, restore), "[Restore]");
+    assert_eq!(rect_text(&term, ignore), "[Ignore]");
+    assert_eq!(restore.y, row.y);
+    assert_eq!(ignore.y, row.y);
+
+    // [Restore] accepts, [Ignore] declines; the line stays until the server confirms.
+    send_mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        restore.x,
+        restore.y,
+    );
+    assert_eq!(answer_sent(&mut rx), Some(true));
+    assert_eq!(app.restore_offer, Some(offer.clone()));
+    send_mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        ignore.x + ignore.width - 1,
+        ignore.y,
+    );
+    assert_eq!(answer_sent(&mut rx), Some(false));
+
+    // Singular wording.
+    app.restore_offer = Some(RestoreOffer {
+        sessions: vec![candidate("ses_a", "fix-ci", false)],
+        viewed: None,
+    });
+    let (_, s) = render(&mut app, 100, 30);
+    assert!(s.contains("Restore 1 session from last time?"), "{s}");
+    app.restore_offer = Some(RestoreOffer {
+        sessions: vec![candidate("ses_a", "fix-ci", true)],
+        viewed: None,
+    });
+    let (_, s) = render(&mut app, 100, 30);
+    assert!(
+        s.contains("Restore 1 session from last time? (interrupted)"),
+        "{s}"
+    );
+
+    // Narrow terminal: the question without the buttons.
+    let (mut narrow, _rx) = test_app_with_requests(false);
+    narrow.restore_offer = Some(offer.clone());
+    render(&mut narrow, 40, 30);
+    let lay = crate::render::chat_layout(&narrow, narrow.screen);
+    assert!(lay.restore.is_some());
+    assert!(narrow.restore_rects.is_none());
+
+    // Observers never get the line.
+    let mut observer = test_app(false);
+    observer.readonly = true;
+    observer.restore_offer = Some(offer.clone());
+    render(&mut observer, 100, 30);
+    let lay = crate::render::chat_layout(&observer, observer.screen);
+    assert!(lay.restore.is_none());
+    assert!(observer.restore_rects.is_none());
+
+    // The prompt works as usual under the offer.
+    app.restore_offer = Some(offer);
+    render(&mut app, 100, 30);
+    type_text(&mut app, "hello");
+    press(&mut app, KeyCode::Enter);
+    let frames = drain_requests(&mut rx);
+    assert!(frames.iter().any(|f| is_prompt(f, "hello")));
+    assert!(!frames.iter().any(is_answer));
+}
+
+#[test]
+fn restore_command_answers_the_offer_and_reports_failures() {
+    use crate::app::Pending;
+    let (mut app, mut rx) = test_app_with_requests(false);
+    let offer = RestoreOffer {
+        sessions: vec![candidate("ses_a", "fix-ci", false)],
+        viewed: None,
+    };
+
+    // No offer: nothing to answer.
+    type_text(&mut app, "/restore");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(answer_sent(&mut rx), None);
+    let t = app.toasts.items.last().unwrap();
+    assert_eq!(
+        (t.level, t.text.as_str()),
+        (ToastLevel::Warn, "Nothing to restore.")
+    );
+
+    // `/restore ignore` declines, `/restore` accepts.
+    app.toasts.items.clear();
+    app.restore_offer = Some(offer.clone());
+    type_text(&mut app, "/restore ignore");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(answer_sent(&mut rx), Some(false));
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::AnswerRestore),
+        json!({ "restored_ids": [], "failed": [] }),
+    );
+    assert!(app.toasts.items.is_empty(), "nothing failed: no toast");
+
+    type_text(&mut app, "/restore");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(answer_sent(&mut rx), Some(true));
+    respond(
+        &mut app,
+        |p| matches!(p, Pending::AnswerRestore),
+        json!({
+            "restored_ids": ["ses_a"],
+            "failed": [
+                {
+                    "session_id": "ses_b",
+                    "name": "fix-ci",
+                    "error": "Directory does not exist: /x"
+                },
+                {
+                    "session_id": "ses_c",
+                    "name": "api-a1b2",
+                    "error": "Session not found: ses_c"
+                }
+            ]
+        }),
+    );
+    let t = app.toasts.items.last().unwrap();
+    assert_eq!(t.level, ToastLevel::Error);
+    assert_eq!(
+        t.text,
+        "2 sessions could not be restored: fix-ci: Directory does not exist: /x; \
+         api-a1b2: Session not found: ses_c"
+    );
+
+    // Answered by another client meanwhile: nothing to report.
+    app.toasts.items.clear();
+    app.restore_offer = Some(offer.clone());
+    type_text(&mut app, "/restore");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(answer_sent(&mut rx), Some(true));
+    let id = *app
+        .pending
+        .iter()
+        .find(|(_, p)| matches!(p, Pending::AnswerRestore))
+        .map(|(k, _)| k)
+        .unwrap();
+    app.on_net(crate::net::NetEvent::Frame(ServerFrame::Response {
+        id,
+        ok: false,
+        result: serde_json::Value::Null,
+        error: Some("no restore offer".into()),
+        code: Some(ERR_NO_RESTORE_OFFER.into()),
+    }));
+    assert!(app.toasts.items.is_empty(), "ERR_NO_RESTORE_OFFER is silent");
+
+    // Any other failure is shown.
+    type_text(&mut app, "/restore");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(answer_sent(&mut rx), Some(true));
+    fail_pending(&mut app, |p| matches!(p, Pending::AnswerRestore), "boom");
+    let t = app.toasts.items.last().unwrap();
+    assert_eq!((t.level, t.text.as_str()), (ToastLevel::Error, "boom"));
+
+    // Unknown argument.
+    app.toasts.items.clear();
+    type_text(&mut app, "/restore later");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(answer_sent(&mut rx), None);
+    assert_eq!(
+        app.toasts.items.last().unwrap().text,
+        "Usage: /restore [ignore]"
+    );
+}
+
+#[test]
+fn reconnect_defers_offered_views_until_the_offer_is_answered() {
+    const OTHER: &str = "ses_other";
+    let (mut app, mut rx) = test_app_with_requests(false);
+    app.views.insert(
+        OTHER.into(),
+        SessionView::new(crate::util::placeholder_info(OTHER, TEST_CWD), false),
+    );
+    let offered = RestoreOffer {
+        sessions: vec![candidate(TEST_SESSION, "ref-a1b2", true)],
+        viewed: Some(TEST_SESSION.into()),
+    };
+    fn open_test_view(app: &mut App) {
+        app.views
+            .insert(TEST_SESSION.into(), SessionView::new(info(), true));
+        app.current = Some(TEST_SESSION.into());
+    }
+
+    // Reconnect: the other view re-attaches, the offered one waits for the answer.
+    reconnect_with_offer(&mut app, offered.clone());
+    assert_eq!(app.restore_offer, Some(offered.clone()));
+    assert_eq!(attaches(&mut rx), vec![(OTHER.to_string(), false)]);
+    assert_eq!(attach_pending(&app, TEST_SESSION), None);
+    assert_eq!(attach_pending(&app, OTHER), Some(false));
+    assert!(app.views.contains_key(TEST_SESSION), "the view stays");
+    assert_eq!(app.current.as_deref(), Some(TEST_SESSION));
+
+    // A prompt to the deferred view attaches first, then goes out.
+    type_text(&mut app, "hello");
+    press(&mut app, KeyCode::Enter);
+    let frames = drain_requests(&mut rx);
+    let attach_at = frames
+        .iter()
+        .position(|f| matches!(&f.req, Request::Attach { foreground: true, .. }));
+    let prompt_at = frames
+        .iter()
+        .position(|f| matches!(&f.req, Request::Prompt { text, .. } if text == "hello"));
+    assert_eq!(
+        attach_at.map(|i| i + 1),
+        prompt_at,
+        "attach right before the prompt"
+    );
+    assert_eq!(attach_pending(&app, TEST_SESSION), Some(true));
+
+    // Attaching ended the deferral: an empty outcome leaves the view alone.
+    app.on_net(restore_frame(None, &[]));
+    assert!(app.restore_offer.is_none());
+    assert!(app.views.contains_key(TEST_SESSION));
+    assert_eq!(app.current.as_deref(), Some(TEST_SESSION));
+    assert!(attaches(&mut rx).is_empty());
+
+    // Declined: the offered view closes, the other one stays.
+    reconnect_with_offer(&mut app, offered.clone());
+    let _ = attaches(&mut rx);
+    app.on_net(restore_frame(None, &[]));
+    assert!(!app.views.contains_key(TEST_SESSION));
+    assert!(app.views.contains_key(OTHER));
+    assert_eq!(app.current, None);
+    assert!(attaches(&mut rx).is_empty());
+
+    // Accepted: the view attaches as foreground.
+    open_test_view(&mut app);
+    reconnect_with_offer(&mut app, offered.clone());
+    let _ = attaches(&mut rx);
+    app.on_net(restore_frame(None, &[TEST_SESSION]));
+    assert_eq!(attaches(&mut rx), vec![(TEST_SESSION.to_string(), true)]);
+    assert_eq!(attach_pending(&app, TEST_SESSION), Some(true));
+    assert!(app.views.contains_key(TEST_SESSION));
+
+    // Detached while the offer was pending: nothing re-attaches.
+    reconnect_with_offer(
+        &mut app,
+        RestoreOffer {
+            viewed: None,
+            ..offered.clone()
+        },
+    );
+    let _ = attaches(&mut rx);
+    app.detach_current();
+    let _ = drain_requests(&mut rx);
+    app.on_net(restore_frame(None, &[TEST_SESSION]));
+    assert!(attaches(&mut rx).is_empty());
+    assert!(!app.views.contains_key(TEST_SESSION));
+    assert_eq!(app.current, None);
+}
+
+#[test]
+fn restore_frame_opens_the_last_viewed_session_without_a_view() {
+    let (mut app, _rx) = test_app_with_requests(false);
+    app.views.clear();
+    app.current = None;
+    let offer = RestoreOffer {
+        sessions: vec![
+            candidate("ses_a", "fix-ci", false),
+            candidate("ses_b", "api-a1b2", true),
+        ],
+        viewed: Some("ses_a".into()),
+    };
+
+    // Restored while nothing is open: the last viewed session comes up.
+    app.restore_offer = Some(offer.clone());
+    app.on_net(restore_frame(None, &["ses_a", "ses_b"]));
+    assert_eq!(app.current.as_deref(), Some("ses_a"));
+    assert_eq!(attach_pending(&app, "ses_a"), Some(true));
+
+    // A current session of its own wins.
+    app.pending.clear();
+    app.restore_offer = Some(offer.clone());
+    app.on_net(restore_frame(None, &["ses_a", "ses_b"]));
+    assert_eq!(attach_pending(&app, "ses_a"), None);
+
+    // Not restored: nothing opens.
+    app.current = None;
+    app.views.clear();
+    app.restore_offer = Some(offer.clone());
+    app.on_net(restore_frame(None, &["ses_b"]));
+    assert_eq!(app.current, None);
+
+    // Watch mode stays watch mode.
+    app.restore_offer = Some(offer);
+    app.mode = Mode::Watch;
+    app.on_net(restore_frame(None, &["ses_a", "ses_b"]));
+    assert_eq!(app.mode, Mode::Watch);
+    assert_eq!(app.current, None);
 }

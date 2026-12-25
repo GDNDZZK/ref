@@ -38,6 +38,8 @@ const MIN_PROMPT_ROWS: u16 = 3;
 const BANNER_MIN_SCREEN_H: u16 = 4;
 pub struct Layout {
     pub chat: Rect,
+    /// Row borrowed from the chat's bottom for the restore offer, directly above the prompt.
+    pub restore: Option<Rect>,
     pub prompt: Rect,
     pub editor: Rect,
     pub status: Rect,
@@ -72,7 +74,12 @@ pub fn chat_layout(app: &App, area: Rect) -> Layout {
     let avail = main.height.saturating_sub(status_h);
     let prompt_h = prompt_h.min(avail.saturating_sub(MIN_PROMPT_ROWS).max(MIN_PROMPT_ROWS));
     let chat_h = avail.saturating_sub(prompt_h);
-    let chat = Rect::new(main.x, main.y, main.width, chat_h);
+    let mut chat = Rect::new(main.x, main.y, main.width, chat_h);
+    let mut restore = None;
+    if app.restore_offer.is_some() && !app.readonly && chat.height > 0 {
+        chat.height -= 1;
+        restore = Some(Rect::new(chat.x, chat.y + chat.height, chat.width, 1));
+    }
     let prompt = Rect::new(px, main.y + chat_h, pw, prompt_h);
     let editor = Rect::new(
         px + PROMPT_TEXT_INSET,
@@ -88,6 +95,7 @@ pub fn chat_layout(app: &App, area: Rect) -> Layout {
     );
     Layout {
         chat,
+        restore,
         prompt,
         editor,
         status,
@@ -102,6 +110,7 @@ pub fn draw(f: &mut Frame<'_>, app: &mut App) {
     app.watch.filter_pill_rect = None;
     app.status_jump_rect = None;
     app.status_update_rect = None;
+    app.restore_rects = None;
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -340,6 +349,10 @@ fn draw_chat_mode(
         }
         None => draw_empty_chat(buf, lay.chat, app),
     }
+    // Restore offer line.
+    if let Some(r) = lay.restore {
+        draw_restore_line(buf, r, app);
+    }
     // Sidebar.
     if let Some(sb) = lay.sidebar {
         draw_sidebar(buf, sb, app, now, tick);
@@ -351,9 +364,10 @@ fn draw_chat_mode(
     // Prompt box.
     let focused = app.dialog.is_none() && app.perm.is_none();
     let cursor = draw_prompt(buf, &lay, app, focused);
-    // Autocomplete popup above the prompt.
+    // Autocomplete popup above the prompt, or above the restore line when there is one.
+    let popup_anchor = lay.restore.unwrap_or(lay.prompt);
     if let Some(ac) = app.ac.as_mut() {
-        crate::ui::autocomplete::draw(buf, lay.prompt, lay.chat.height, ac);
+        crate::ui::autocomplete::draw(buf, popup_anchor, lay.chat.height, ac);
     }
     let view = app.current.as_ref().and_then(|c| app.views.get(c));
     let hint = app.hint.as_ref().map(|h| (h.0.clone(), h.1));
@@ -622,6 +636,64 @@ fn draw_prompt(buf: &mut Buffer, lay: &Layout, app: &mut App, focused: bool) -> 
     }
     buf.set_line(p.x + PROMPT_TEXT_INSET, my, &meta, mw as u16);
     cursor
+}
+
+/// Labels of the restore line's actions.
+const RESTORE_ACTION: &str = "[Restore]";
+const IGNORE_ACTION: &str = "[Ignore]";
+/// Columns between the question and the actions, and between the two actions.
+const RESTORE_GAP: usize = 2;
+/// Columns the two actions take, gap included.
+const RESTORE_ACTIONS_W: usize = RESTORE_ACTION.len() + RESTORE_GAP + IGNORE_ACTION.len();
+/// Columns the question keeps next to the actions. On narrower lines the actions are left
+/// out and `/restore` remains the way to answer.
+const RESTORE_QUESTION_MIN_W: usize = 20;
+const RESTORE_BUTTON: Style = Style::new()
+    .fg(theme::TEXT)
+    .bg(theme::ELEMENT)
+    .add_modifier(Modifier::BOLD);
+
+/// The restore offer above the prompt: `Restore N sessions from last time?` on the left,
+/// `[Restore]` and `[Ignore]` on the right.
+fn draw_restore_line(buf: &mut Buffer, area: Rect, app: &mut App) {
+    let Some(offer) = &app.restore_offer else {
+        return;
+    };
+    let n = offer.sessions.len();
+    let interrupted = offer.sessions.iter().filter(|c| c.interrupted).count();
+    let note = match (n, interrupted) {
+        (_, 0) => String::new(),
+        (1, _) => " (interrupted)".to_string(),
+        (_, m) => format!(" ({m} interrupted)"),
+    };
+    let plural = if n == 1 { "" } else { "s" };
+    let question = format!("Restore {n} session{plural} from last time?{note}");
+
+    let x = area.x + PROMPT_MARGIN_X;
+    let w = area.width.saturating_sub(2 * PROMPT_MARGIN_X) as usize;
+    let show_actions = w >= RESTORE_ACTIONS_W + RESTORE_GAP + RESTORE_QUESTION_MIN_W;
+    let question_w = if show_actions {
+        w - RESTORE_ACTIONS_W - RESTORE_GAP
+    } else {
+        w
+    };
+    let question = text::truncate(&question, question_w);
+    buf.set_stringn(x, area.y, &question, w, theme::bold(theme::WARNING));
+    if !show_actions {
+        return;
+    }
+    let actions_x = x + (w - RESTORE_ACTIONS_W) as u16;
+    let restore = draw_action(buf, actions_x, area.y, RESTORE_ACTION);
+    let ignore_x = actions_x + restore.width + RESTORE_GAP as u16;
+    let ignore = draw_action(buf, ignore_x, area.y, IGNORE_ACTION);
+    app.restore_rects = Some((restore, ignore));
+}
+
+/// Draws `label` as a button at `(x, y)` and returns its rect.
+fn draw_action(buf: &mut Buffer, x: u16, y: u16, label: &str) -> Rect {
+    let rect = Rect::new(x, y, width(label) as u16, 1);
+    buf.set_stringn(x, y, label, rect.width as usize, RESTORE_BUTTON);
+    rect
 }
 
 /// Click target of a sidebar row.

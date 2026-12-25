@@ -51,6 +51,7 @@ pub mod cmd {
     pub const PIN: &str = "pin";
     pub const JUMP: &str = "jump";
     pub const UPDATE: &str = "update";
+    pub const RESTORE: &str = "restore";
     pub const GOAL: &str = "goal";
 }
 

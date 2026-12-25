@@ -7,9 +7,9 @@ use ratatui::layout::Rect;
 use ratatui::style::Color;
 use ref_client::BackendTarget;
 use ref_proto::{
-    GoalUpdate, ImageData, Message, ModelRef, Part, ReleaseListPage, ReleaseSummary, Request, Role,
-    ServerConfigInfo, ServerFrame, SessionEvent, SessionGoal, SessionInfo, SessionSnapshot,
-    SessionStatus, StashGroup, UpdatePhase, UpdateStatusInfo,
+    GoalUpdate, ImageData, Message, ModelRef, Part, ReleaseListPage, ReleaseSummary, Request,
+    RestoreOffer, Role, ServerConfigInfo, ServerFrame, SessionEvent, SessionGoal, SessionInfo,
+    SessionSnapshot, SessionStatus, StashGroup, UpdatePhase, UpdateStatusInfo,
 };
 use serde_json::Value;
 
@@ -251,6 +251,8 @@ pub enum Pending {
     ApplyUpdate,
     /// `AckUpdated` response (`{ status }`).
     AckUpdated,
+    /// `AnswerRestore` response (`{ restored_ids, failed }`).
+    AnswerRestore,
 }
 
 /// Error from a `ServerFrame::Response` with `ok: false`.
@@ -410,6 +412,13 @@ pub const COMMANDS: &[Cmd] = &[
         name: cmd::STASHED,
         aliases: &["groups", "stash-groups"],
         desc: "Manage stashed session groups",
+        key: "",
+        requires_args: false,
+    },
+    Cmd {
+        name: cmd::RESTORE,
+        aliases: &[],
+        desc: "Restore the sessions open when the backend stopped (/restore ignore to dismiss)",
         key: "",
         requires_args: false,
     },
@@ -593,6 +602,13 @@ struct ReleasesBrowserState {
     saved_selected_tag: Option<String>,
 }
 
+/// One session an `AnswerRestore` reply lists as not restored.
+#[derive(serde::Deserialize)]
+struct RestoreFailure {
+    name: String,
+    error: String,
+}
+
 pub struct App {
     pub client: Client,
     pub cwd: String,
@@ -738,6 +754,13 @@ pub struct App {
     release_notes_gen: u64,
     /// Connected with a read-only observer token (`Hello.readonly == true`).
     pub readonly: bool,
+    /// Sessions the backend offers to restore; `None` once answered or dropped.
+    pub restore_offer: Option<RestoreOffer>,
+    /// Views of offered sessions whose re-attach waits for the offer's answer: (session id,
+    /// foreground).
+    restore_deferred: Vec<(String, bool)>,
+    /// Clickable `[Restore]` / `[Ignore]` regions of the restore line at last draw.
+    pub restore_rects: Option<(Rect, Rect)>,
 }
 /// Poll interval for MCP status while any server is connecting.
 const MCP_POLL: Duration = Duration::from_secs(5);
@@ -964,6 +987,9 @@ impl App {
             releases_browser_gen: 0,
             release_notes_gen: 0,
             readonly: false,
+            restore_offer: None,
+            restore_deferred: Vec::new(),
+            restore_rects: None,
         }
     }
 
@@ -1045,6 +1071,8 @@ impl App {
 
     fn send_attach_with_goal(&mut self, sid: String, fg: bool, goal: Option<GoalUpdate>) {
         let fg = fg && !self.readonly;
+        // Attaching loads the session live, which ends its restore deferral.
+        self.restore_deferred.retain(|(deferred, _)| *deferred != sid);
         self.attaching.insert(sid.clone());
         let limit = self.views.get(&sid).map_or_else(
             || SessionView::page_size_for(self.message_window_size),
@@ -1232,11 +1260,15 @@ impl App {
         match ev {
             NetEvent::Status(s) => self.net_status = Some(s),
             NetEvent::Warn(msg) => self.toasts.warn(msg),
-            NetEvent::Connected { readonly } => {
+            NetEvent::Connected {
+                readonly,
+                restore_offer,
+            } => {
                 let reconnect = self.ever_connected;
                 self.connected = true;
                 self.ever_connected = true;
                 self.readonly = readonly;
+                self.restore_offer = restore_offer;
                 self.net_status = None;
                 self.refused = None;
                 self.backend_too_old = None;
@@ -1305,14 +1337,22 @@ impl App {
                 self.update_autocomplete();
                 if reconnect {
                     self.toasts.info("Reconnected");
-                    // Re-attach everything we had.
+                    // Re-attach everything we had, except views of offered sessions: attaching
+                    // would load them live and dismiss the offer, so they wait for its answer.
                     let ids: Vec<(String, bool)> = self
                         .views
                         .iter()
                         .map(|(k, v)| (k.clone(), v.foreground))
                         .collect();
+                    self.restore_deferred = ids
+                        .iter()
+                        .filter(|(sid, _)| self.restore_is_offered(sid))
+                        .cloned()
+                        .collect();
                     for (sid, fg) in ids {
-                        self.send_attach(sid, fg);
+                        if !self.restore_is_offered(&sid) {
+                            self.send_attach(sid, fg);
+                        }
                     }
                 } else if let Some(plan) = self.init.take() {
                     self.run_init(plan);
@@ -1533,9 +1573,10 @@ impl App {
                     self.on_update_applying(from_version, to_version, relaunch);
                 }
             }
-            // The TUI does not show restore offers yet.
-            ServerFrame::RestoreOffer { .. } => {}
-        }
+            ServerFrame::RestoreOffer {
+                offer,
+                restored_ids,
+            } => self.on_restore_offer(offer, restored_ids),
     }
 
     fn on_error(&mut self, p: Pending, err: ReplyError) {
@@ -1718,6 +1759,12 @@ impl App {
             }
             Pending::ReleaseNotes { generation, .. } => {
                 if generation == self.release_notes_gen {
+                    self.toasts.error(err.message);
+                }
+            }
+            Pending::AnswerRestore => {
+                // Answered by another client, or a new session dropped the offer meanwhile.
+                if err.code.as_deref() != Some(ref_proto::ERR_NO_RESTORE_OFFER) {
                     self.toasts.error(err.message);
                 }
             }
@@ -2153,6 +2200,7 @@ impl App {
                     self.update_status = Some(status);
                 }
             }
+            Pending::AnswerRestore => self.on_answer_restore_response(&result),
         }
     }
     fn on_config_response(&mut self, result: &Value, toast_warnings: bool) {
@@ -2782,6 +2830,104 @@ impl App {
     }
 
     // -----------------------------------------------------------------------
+    // Restore offer
+    // -----------------------------------------------------------------------
+
+    /// Whether `sid` is one of the sessions the backend currently offers to restore.
+    fn restore_is_offered(&self, sid: &str) -> bool {
+        self.restore_offer
+            .as_ref()
+            .is_some_and(|o| o.sessions.iter().any(|c| c.info.id == sid))
+    }
+
+    /// `/restore`: bring back the offered sessions; `/restore ignore` leaves them in history.
+    fn run_restore_command(&mut self, args: &str) {
+        if self.restore_offer.is_none() {
+            self.toasts.warn("Nothing to restore.");
+            return;
+        }
+        match args.to_ascii_lowercase().as_str() {
+            "" => self.answer_restore(true),
+            "ignore" => self.answer_restore(false),
+            _ => self.toasts.warn("Usage: /restore [ignore]"),
+        }
+    }
+
+    pub(crate) fn answer_restore(&mut self, accept: bool) {
+        self.req(Request::AnswerRestore { accept }, Pending::AnswerRestore);
+    }
+
+    /// The offer changed. A replacement offer is only shown; otherwise the offer was answered
+    /// or dropped: deferred views of `restored_ids` attach now, the other ones close.
+    fn on_restore_offer(&mut self, offer: Option<RestoreOffer>, restored_ids: Vec<String>) {
+        // Only the replaced offer knows which session a frontend last looked at.
+        let viewed = self.restore_offer.as_ref().map(|o| o.viewed.clone());
+        self.restore_offer = offer;
+        if offer.is_some() {
+            return;
+        }
+        for (sid, fg) in std::mem::take(&mut self.restore_deferred) {
+            // Detached while the offer was pending: nothing left to resolve.
+            if !self.views.contains_key(&sid) {
+                continue;
+            }
+            if restored_ids.contains(&sid) {
+                self.send_attach(sid, fg);
+            } else {
+                self.drop_deferred_view(&sid);
+            }
+        }
+        // A client without a view of its own opens the session a frontend last looked at.
+        let viewed = viewed.filter(|sid| restored_ids.contains(sid));
+        if self.mode == Mode::Chat && self.current.is_none() && let Some(sid) = viewed {
+            self.attach_fg(&sid);
+        }
+    }
+
+    /// A deferred view whose session was not restored: the session stays in history.
+    fn drop_deferred_view(&mut self, sid: &str) {
+        self.watch.inputs.remove(sid);
+        self.watch.shell_modes.remove(sid);
+        if self.current.as_deref() == Some(sid) {
+            self.perm = None;
+            self.question = None;
+            self.leave_closed_session(sid);
+            return;
+        }
+        self.views.remove(sid);
+        if self.watch.drag_tile.as_deref() == Some(sid) {
+            self.watch.drag_tile = None;
+        }
+        if self.watch.scrub_tile.as_deref() == Some(sid) {
+            self.watch.scrub_tile = None;
+        }
+    }
+
+    /// `AnswerRestore` reply. The sessions come back through the `RestoreOffer` frame, so
+    /// only the ones that failed need a word.
+    fn on_answer_restore_response(&mut self, result: &Value) {
+        let failed = match parse_field::<Vec<RestoreFailure>>(result, "failed") {
+            Ok(failed) => failed,
+            Err(e) => {
+                self.toasts.error(format!("Malformed answer_restore response: {e}"));
+                return;
+            }
+        };
+        if failed.is_empty() {
+            return;
+        }
+        let n = failed.len();
+        let details = failed
+            .iter()
+            .map(|f| format!("{}: {}", f.name, f.error))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let plural = if n == 1 { "" } else { "s" };
+        let msg = format!("{n} session{plural} could not be restored: {details}");
+        self.toasts.error(text::truncate(&msg, TOAST_ERROR_MAX_CHARS));
+    }
+
+    // -----------------------------------------------------------------------
     // Session actions
     // -----------------------------------------------------------------------
 
@@ -2879,6 +3025,12 @@ impl App {
     pub fn send_prompt(&mut self, sid: &str, text: String, images: Vec<ImageData>) {
         if self.readonly {
             return;
+        }
+        // A view still waiting for the restore offer attaches first, like the startup prompt
+        // does after `attach_fg`: loading the session dismisses the offer on the backend.
+        let deferred = self.restore_deferred.iter().any(|(d, _)| d == sid);
+        if deferred && self.connected {
+            self.send_attach(sid.to_string(), true);
         }
         let mut key = None;
         if let Some(v) = self.views.get_mut(sid) {
@@ -5018,6 +5170,7 @@ impl App {
                 self.req(Request::ReloadConfig { cwd }, Pending::ReloadConfig);
             }
             cmd::UPDATE => self.run_update_command(args),
+            cmd::RESTORE => self.run_restore_command(args),
             cmd::EDITOR => self.run_editor = true,
             cmd::HELP => self.open_help(),
             cmd::MCP => {

@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use ref_proto::{ClientFrame, PROTOCOL_VERSION, Request, ServerFrame};
+use ref_proto::{ClientFrame, PROTOCOL_VERSION, Request, RestoreOffer, ServerFrame};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 
@@ -20,6 +20,8 @@ pub enum NetEvent {
     /// Connected and Hello acknowledged.
     Connected {
         readonly: bool,
+        /// Sessions the backend offers to restore (`Hello.restore_offer`); observers get none.
+        restore_offer: Option<RestoreOffer>,
     },
     /// Backend speaks an older protocol than this client (`protocol < PROTOCOL_VERSION`).
     BackendTooOld {
@@ -85,7 +87,11 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 
 /// What a text frame from the server means to the transport.
 enum Incoming {
-    HelloAccepted { protocol: u32, readonly: bool },
+    HelloAccepted {
+        protocol: u32,
+        readonly: bool,
+        restore_offer: Option<RestoreOffer>,
+    },
     HelloRejected(String),
     HelloMismatch(String),
     Frame(Box<ServerFrame>),
@@ -147,7 +153,13 @@ fn classify_text_frame(text: &str) -> Result<Option<Incoming>, String> {
             .get("readonly")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
-        return Ok(Some(Incoming::HelloAccepted { protocol, readonly }));
+        // Absent on read-only connections; null when there is nothing to restore.
+        let restore_offer = restore_offer_of(result)?;
+        return Ok(Some(Incoming::HelloAccepted {
+            protocol,
+            readonly,
+            restore_offer,
+        }));
     }
     let reason = error.clone().unwrap_or_else(|| "hello rejected".into());
     if code.as_deref() == Some(ref_proto::ERR_PROTOCOL_MISMATCH) {
@@ -155,6 +167,16 @@ fn classify_text_frame(text: &str) -> Result<Option<Incoming>, String> {
     }
     Ok(Some(Incoming::HelloRejected(reason)))
 }
+
+fn restore_offer_of(result: &serde_json::Value) -> Result<Option<RestoreOffer>, String> {
+    match result.get("restore_offer") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value(v.clone())
+            .map(Some)
+            .map_err(|e| format!("malformed server frame: restore_offer: {e}")),
+    }
+}
+
 async fn pump(
     ws: &mut Ws,
     out: &mut mpsc::UnboundedReceiver<ClientFrame>,
@@ -213,8 +235,18 @@ async fn pump(
                         }
                         Ok(Some(Incoming::HelloMismatch(reason))) => return PumpExit::Fatal(reason),
                         Ok(Some(Incoming::HelloRejected(reason))) => return PumpExit::Lost(reason),
-                        Ok(Some(Incoming::HelloAccepted { protocol, readonly })) => {
-                            if events.send(NetEvent::Connected { readonly }).is_err() {
+                        Ok(Some(Incoming::HelloAccepted {
+                            protocol,
+                            readonly,
+                            restore_offer,
+                        })) => {
+                            if events
+                                .send(NetEvent::Connected {
+                                    readonly,
+                                    restore_offer,
+                                })
+                                .is_err()
+                            {
                                 return PumpExit::Stop;
                             }
                             if protocol < PROTOCOL_VERSION
@@ -455,7 +487,8 @@ mod tests {
             ),
             Ok(Some(Incoming::HelloAccepted {
                 protocol: 5,
-                readonly: true
+                readonly: true,
+                restore_offer: None
             }))
         ));
         assert!(matches!(
@@ -464,8 +497,44 @@ mod tests {
             ),
             Ok(Some(Incoming::HelloAccepted {
                 protocol: 5,
-                readonly: false
+                readonly: false,
+                restore_offer: None
             }))
         ));
+    }
+
+    #[test]
+    fn classify_text_frame_reads_the_hello_restore_offer() {
+        const RESULT_PREFIX: &str =
+            r#"{"kind":"response","id":18446744073709551615,"ok":true,"result":{"#;
+        let hello = |result: &str| format!("{RESULT_PREFIX}{result}}}");
+
+        let null = hello(r#""protocol":5,"restore_offer":null}"#);
+        let offered = hello(r#""protocol":5,"restore_offer":{"sessions":[],"viewed":"ses_a"}"#);
+        let malformed = hello(r#""protocol":5,"restore_offer":{"viewed":"ses_a"}"#);
+
+        // Null: nothing to restore.
+        assert!(matches!(
+            classify_text_frame(&null),
+            Ok(Some(Incoming::HelloAccepted {
+                restore_offer: None,
+                ..
+            }))
+        ));
+
+        let offer = RestoreOffer {
+            sessions: Vec::new(),
+            viewed: Some("ses_a".into()),
+        };
+        assert!(matches!(
+            classify_text_frame(&offered),
+            Ok(Some(Incoming::HelloAccepted {
+                restore_offer: Some(o),
+                ..
+            })) if o == offer
+        ));
+
+        // A malformed offer is a malformed frame, not a missing one.
+        assert!(classify_text_frame(&malformed).is_err());
     }
 }

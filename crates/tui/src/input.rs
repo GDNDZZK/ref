@@ -1521,6 +1521,15 @@ fn mouse(app: &mut App, me: MouseEvent) {
     if autocomplete_mouse(app, me) {
         return;
     }
+    // Restore line actions.
+    if matches!(me.kind, MouseEventKind::Down(MouseButton::Left))
+        && let Some((restore, ignore)) = app.restore_rects
+        && (restore.contains(pos) || ignore.contains(pos))
+    {
+        app.clear_selection();
+        app.answer_restore(restore.contains(pos));
+        return;
+    }
     // Wheel over the sidebar scrolls the sidebar (never the chat).
     if let MouseEventKind::ScrollUp | MouseEventKind::ScrollDown = me.kind
         && let Some(sb) = lay.sidebar
