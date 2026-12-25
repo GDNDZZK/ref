@@ -8649,10 +8649,10 @@ fn watch_tiles_group_by_root_task_through_live_and_history() {
         tile("ses_d3", 4, Some("ses_root"), 0),
     ];
     app.history_list = vec![tile("ses_mid", 2, Some("ses_root"), 0)];
-    assert_eq!(app.tile_ids(), ["ses_d3", "ses_d2", "ses_d1", "ses_u"]);
+    assert_eq!(app.tile_ids(), vec!["ses_d3", "ses_d2", "ses_d1", "ses_u"]);
     // Without the history the chain stops at ses_mid, and ses_d2 forms a group of its own.
     app.history_list.clear();
-    assert_eq!(app.tile_ids(), ["ses_d3", "ses_d1", "ses_u", "ses_d2"]);
+    assert_eq!(app.tile_ids(), vec!["ses_d3", "ses_d1", "ses_u", "ses_d2"]);
 }
 
 #[test]

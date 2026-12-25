@@ -73,8 +73,17 @@ pub fn root_task(
 }
 
 /// A session's place among its siblings: creation time, then id.
-fn creation_key(s: &SessionInfo) -> (i64, &str) {
+type CreationKey<'a> = (i64, &'a str);
+
+fn creation_key(s: &SessionInfo) -> CreationKey<'_> {
     (s.created_at, s.id.as_str())
+}
+
+/// A tile with the root task of its group and its path of tiles from the top down to itself.
+struct Placed<'a> {
+    root: &'a str,
+    path: Vec<CreationKey<'a>>,
+    tile: &'a SessionInfo,
 }
 
 /// Puts split tiles in reading order so that a task tree reads as one block (the GUI and the Web
@@ -98,14 +107,13 @@ pub fn order_tiles<'a>(
 ) -> Vec<&'a SessionInfo> {
     let tile_by_id: HashMap<&str, &SessionInfo> =
         tiles.iter().map(|s| (s.id.as_str(), *s)).collect();
-    // Every tile with its root task and its path.
-    let mut placed: Vec<(&str, Vec<(i64, &str)>, &SessionInfo)> = Vec::with_capacity(tiles.len());
+    let mut placed: Vec<Placed> = Vec::with_capacity(tiles.len());
     // The creation time of the oldest tile of each root task's group.
     let mut oldest: HashMap<&str, i64> = HashMap::new();
     for &s in tiles {
         let ancestors = ancestor_ids(s, live, history);
         let root = ancestors.last().copied().unwrap_or(s.id.as_str());
-        let path: Vec<(i64, &str)> = ancestors
+        let path: Vec<CreationKey> = ancestors
             .iter()
             .rev()
             .filter_map(|id| tile_by_id.get(*id).copied())
@@ -116,10 +124,12 @@ pub fn order_tiles<'a>(
             .entry(root)
             .and_modify(|time| *time = (*time).min(s.created_at))
             .or_insert(s.created_at);
-        placed.push((root, path, s));
+        placed.push(Placed { root, path, tile: s });
     }
-    placed.sort_by(|a, b| (oldest[a.0], a.0, &a.1).cmp(&(oldest[b.0], b.0, &b.1)));
-    placed.into_iter().map(|(_, _, s)| s).collect()
+    // Groups by their oldest tile, then their root task; inside a group by the path.
+    let group_key = |entry: &Placed| (oldest[entry.root], entry.root);
+    placed.sort_by(|a, b| group_key(a).cmp(&group_key(b)).then_with(|| a.path.cmp(&b.path)));
+    placed.into_iter().map(|placed| placed.tile).collect()
 }
 
 /// Resolves the immediate direct parent `(parent_id, display_name)` of `info` (never walking to root).
