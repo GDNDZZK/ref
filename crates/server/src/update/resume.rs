@@ -19,6 +19,16 @@ const MAX_FUTURE_SKEW_MS: i64 = 60 * 1000;
 const RESUME_FILE: &str = "update-resume.json";
 const RESULT_FILE: &str = "update-result.json";
 
+const UPDATE_CONTINUE_REMINDER: &str = "[Reminder] This session was paused for a ref update restart and has been restored. Check the current state and continue your work from where you left off.";
+const STOPPED_CONTINUE_REMINDER: &str = "[Reminder] ref-server stopped while this session was working, and the session has been restored. Tool calls that were still running are marked cancelled and were not run again; they may have partly or fully run. Check the current state before you continue from where you left off.";
+
+/// Why a restored session was interrupted; picks the reminder it gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestartCause {
+    Update,
+    Stopped,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ResumeKind {
@@ -76,7 +86,7 @@ pub fn result_path(state_dir: &Path) -> PathBuf {
     state_dir.join(RESULT_FILE)
 }
 
-fn infer_resume_kind(st: &SessionState) -> ResumeKind {
+pub(crate) fn infer_resume_kind(st: &SessionState) -> ResumeKind {
     match &st.info.status {
         SessionStatus::Idle => ResumeKind::None,
         SessionStatus::Busy
@@ -294,45 +304,69 @@ fn settle_pending_update_tool(
     (ToolState::Error, ref_tools::ToolOutput::err(text))
 }
 
-fn resume_restored_session(
+/// Loads a suspended session and queues the messages that were drained from it, returning it with
+/// the kind of resumption it needs.
+pub(crate) async fn load_suspended(
+    hub: &Arc<Hub>,
+    entry: SuspendedSession,
+) -> Result<(Arc<Session>, ResumeKind), String> {
+    let session = crate::ops::get_or_load(hub, &entry.id).await?;
+    let mut restored_queue = false;
+    if !entry.queue.is_empty() {
+        let mut st = session.lock();
+        let existing_ids: HashSet<String> = st
+            .messages
+            .iter()
+            .chain(st.queue.iter())
+            .map(|m| m.id.clone())
+            .collect();
+        for msg in entry.queue {
+            if !existing_ids.contains(&msg.id) {
+                st.queue.push_back(msg);
+                restored_queue = true;
+            }
+        }
+        if restored_queue {
+            st.force_persist = true;
+            crate::engine::emit_queue(hub, &session, &st);
+        }
+    }
+    if restored_queue {
+        crate::ops::persist(hub, &session);
+    }
+    Ok((session, entry.kind))
+}
+
+/// Sends the reminder `kind` calls for, which starts a turn. A session that needs none only runs
+/// when it has queued messages.
+pub(crate) fn resume_by_kind(
     hub: &Arc<Hub>,
     session: &Arc<Session>,
     kind: ResumeKind,
-    pending: Option<&PendingUpdateTool>,
-    update_succeeded: bool,
-    error_text: Option<&str>,
+    cause: RestartCause,
 ) {
-    if let Some(pt) = pending {
-        let (state, out) = settle_pending_update_tool(pt, update_succeeded, error_text);
-        // `ops::get_or_load` marks unfinished tools as `Cancelled` on load; `finish_tool` overwrites it to final `Done`/`Error`.
-        crate::engine::finish_tool(hub, session, &pt.message_id, pt.part_index, state, out);
-        crate::ops::persist(hub, session);
-        crate::engine::resume_run(hub, session);
-        return;
-    }
-    match kind {
-        ResumeKind::Continue => {
-            let msg = user_message(
-                MessageSource::Reminder,
-                "[Reminder] This session was paused for a ref update restart and has been restored. Check the current state and continue your work from where you left off."
-                    .to_string(),
-                vec![],
-            );
-            crate::engine::submit(hub, session, msg);
-        }
-        ResumeKind::Reprompt { wait_kind, detail } => {
-            let text = format!(
-                "[Reminder] This session was paused for a ref update restart while waiting for user input ({wait_kind}: {detail}). Re-issue the pending {wait_kind} request for confirmation without skipping it."
-            );
-            let msg = user_message(MessageSource::Reminder, text, vec![]);
-            crate::engine::submit(hub, session, msg);
-        }
+    let text = match kind {
         ResumeKind::None => {
             if !session.lock().queue.is_empty() {
                 crate::engine::resume_run(hub, session);
             }
+            return;
         }
-    }
+        ResumeKind::Continue => match cause {
+            RestartCause::Update => UPDATE_CONTINUE_REMINDER.to_string(),
+            RestartCause::Stopped => STOPPED_CONTINUE_REMINDER.to_string(),
+        },
+        ResumeKind::Reprompt { wait_kind, detail } => match cause {
+            RestartCause::Update => format!(
+                "[Reminder] This session was paused for a ref update restart while waiting for user input ({wait_kind}: {detail}). Re-issue the pending {wait_kind} request for confirmation without skipping it."
+            ),
+            RestartCause::Stopped => format!(
+                "[Reminder] ref-server stopped while this session was waiting for user input ({wait_kind}: {detail}), and the session has been restored. Re-issue the pending {wait_kind} request for confirmation without skipping it."
+            ),
+        },
+    };
+    let msg = user_message(MessageSource::Reminder, text, vec![]);
+    crate::engine::submit(hub, session, msg);
 }
 
 /// Called right after `ref_server::start` (non-mock): consumes `update-result.json` and
@@ -367,46 +401,33 @@ pub async fn restore_after_update(hub: &Arc<Hub>) {
 
     let mut restored = 0usize;
     for entry in resume.sessions {
-        match crate::ops::get_or_load(hub, &entry.id).await {
-            Ok(session) => {
-                let mut restored_queue = false;
-                if !entry.queue.is_empty() {
-                    let mut st = session.lock();
-                    let existing_ids: HashSet<String> = st
-                        .messages
-                        .iter()
-                        .chain(st.queue.iter())
-                        .map(|m| m.id.clone())
-                        .collect();
-                    for msg in entry.queue {
-                        if !existing_ids.contains(&msg.id) {
-                            st.queue.push_back(msg);
-                            restored_queue = true;
-                        }
-                    }
-                    if restored_queue {
-                        st.force_persist = true;
-                        crate::engine::emit_queue(hub, &session, &st);
-                    }
-                }
-                if restored_queue {
-                    crate::ops::persist(hub, &session);
-                }
-                let matched_tool = pending_tool.filter(|pt| pt.session_id == entry.id);
-                resume_restored_session(
+        let id = entry.id.clone();
+        let (session, kind) = match load_suspended(hub, entry).await {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                tracing::warn!(session = %id, "cannot restore suspended session: {e}");
+                continue;
+            }
+        };
+        match pending_tool.filter(|pt| pt.session_id == id) {
+            Some(pt) => {
+                let (state, out) =
+                    settle_pending_update_tool(pt, update_succeeded, error_text.as_deref());
+                // `ops::get_or_load` marks unfinished tools as `Cancelled` on load; `finish_tool` overwrites it to final `Done`/`Error`.
+                crate::engine::finish_tool(
                     hub,
                     &session,
-                    entry.kind,
-                    matched_tool,
-                    update_succeeded,
-                    error_text.as_deref(),
+                    &pt.message_id,
+                    pt.part_index,
+                    state,
+                    out,
                 );
-                restored += 1;
+                crate::ops::persist(hub, &session);
+                crate::engine::resume_run(hub, &session);
             }
-            Err(e) => {
-                tracing::warn!(session = %entry.id, "cannot restore suspended session: {e}");
-            }
+            None => resume_by_kind(hub, &session, kind, RestartCause::Update),
         }
+        restored += 1;
     }
     tracing::info!(
         restored,
@@ -831,6 +852,64 @@ mod tests {
             )
         );
         assert_eq!(just_mis, None);
+    }
+
+    #[tokio::test]
+    async fn resume_by_kind_text_depends_on_cause() {
+        let dir = temp_dir("cause");
+        let mut opts = crate::HubOptions::new(dir.join("data"));
+        opts.home = None;
+        let hub = Hub::new(opts);
+        let cwd = dir.to_string_lossy().to_string();
+
+        let reprompt = ResumeKind::Reprompt {
+            wait_kind: "permission".into(),
+            detail: "bash".into(),
+        };
+        let cases = [
+            (
+                ResumeKind::Continue,
+                RestartCause::Update,
+                "paused for a ref update restart and has been restored",
+            ),
+            (
+                ResumeKind::Continue,
+                RestartCause::Stopped,
+                "ref-server stopped while this session was working",
+            ),
+            (
+                reprompt.clone(),
+                RestartCause::Update,
+                "update restart while waiting for user input (permission: bash)",
+            ),
+            (
+                reprompt,
+                RestartCause::Stopped,
+                "stopped while this session was waiting for user input (permission: bash)",
+            ),
+        ];
+        for (i, (kind, cause, expected)) in cases.into_iter().enumerate() {
+            let s = test_session(&format!("ses_{i}"), &cwd, SessionStatus::Idle, vec![]);
+            hub.insert_session(s.clone());
+            resume_by_kind(&hub, &s, kind, cause);
+
+            let sent = s.lock().messages.last().map(Message::raw_text);
+            let sent = sent.expect("a reminder was sent");
+            assert!(sent.starts_with(crate::session::REMINDER_PREFIX), "{sent}");
+            assert!(sent.contains(expected), "{sent}");
+        }
+
+        let idle = test_session("ses_idle", &cwd, SessionStatus::Idle, vec![]);
+        hub.insert_session(idle.clone());
+        resume_by_kind(&hub, &idle, ResumeKind::None, RestartCause::Stopped);
+        {
+            let st = idle.lock();
+            assert!(st.messages.is_empty());
+            assert!(st.run.is_none());
+        }
+
+        crate::ops::shutdown_all(&hub).await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
