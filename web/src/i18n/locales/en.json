@@ -331,6 +331,15 @@
     "updateAvailable": "Update available",
     "updateAvailableVersion": "Update available: {version}"
   },
+  "restore": {
+    "title": "Restore {count} session from last time? | Restore {count} sessions from last time?",
+    "interrupted": "Interrupted",
+    "idle": "Idle",
+    "restore": "Restore",
+    "ignore": "Ignore",
+    "more": "and {count} more",
+    "failed": "{count} session could not be restored: {details} | {count} sessions could not be restored: {details}"
+  },
   "workspace": {
     "empty": "No session open"
   },

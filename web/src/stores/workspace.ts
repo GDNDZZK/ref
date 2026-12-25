@@ -14,13 +14,22 @@ import { translate } from '../i18n/index.ts'
 import { ChatSession } from '../model/chatSession.ts'
 import type { SessionJumpTarget } from '../model/chatSession.ts'
 import { collapseWhitespace } from '../model/oneLine.ts'
+import { RefError } from '../net/connection.ts'
 import type { EventFrame } from '../net/connection.ts'
+import type { RestoreFailure } from '../net/api.ts'
 import { writeLocation } from '../net/location.ts'
 import { creatorKeywords, isWorkingSession, matchesQuery, sessionLabel } from '../shell/sessionRow.ts'
 import { neighbor } from '../shell/tileLayout.ts'
 import type { Rect } from '../shell/tileLayout.ts'
 import type { Startup } from '../net/startup.ts'
-import type { HistoryChange, ModelRef, SessionGoal, SessionInfo, StashGroup } from '../proto/generated'
+import type {
+  HistoryChange,
+  ModelRef,
+  RestoreOffer,
+  SessionGoal,
+  SessionInfo,
+  StashGroup,
+} from '../proto/generated'
 import { useConnectionStore } from './connection.ts'
 import { useNoticesStore } from './notices.ts'
 import { useSettingsStore } from './settings.ts'
@@ -46,6 +55,7 @@ export const HISTORY_PAGE_SIZE = 50
 const ERROR_TOAST_MAX_CHARS = 200
 const RESOLVE_BATCH_LIMIT = 100
 const READ_ONLY_ERROR = 'read_only'
+const NO_RESTORE_OFFER = 'no_restore_offer' // the code of a request that finds no offer
 
 // Live sessions pinned first, then in custom order, then by creation time and id.
 export function sortLive(sessions: readonly SessionInfo[], order: readonly string[] = []): SessionInfo[] {
@@ -102,6 +112,12 @@ export function errorToast(name: string, text: string): string {
   return `${characters.slice(0, ERROR_TOAST_MAX_CHARS - 1).join('')}…`
 }
 
+// "2 sessions could not be restored: fix-ci: Directory does not exist: /x; docs: Session not found: …"
+function restoreFailureText(failed: readonly RestoreFailure[]): string {
+  const details = failed.map(({ name, error }) => `${name}: ${collapseWhitespace(error)}`).join('; ')
+  return translate('restore.failed', { count: failed.length, details }, failed.length)
+}
+
 export const useWorkspaceStore = defineStore('workspace', () => {
   const connection = useConnectionStore()
   const notices = useNoticesStore()
@@ -154,6 +170,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   let resolveFlushScheduled = false
   let resolveGeneration = 0
   let resolveUnsupported = false
+  // The sessions open when the backend last stopped, offered back until answered. A session of the
+  // offer that this window had open waits for the answer instead of being attached again:
+  // attaching loads it, which drops the offer.
+  const restoreOffer = shallowRef<RestoreOffer>()
+  const answeringRestore = ref(false) // the answer to the offer is on its way
+  const deferred = new Set<string>() // ids of offered sessions this window had open
+  let pendingRequested: string | undefined // `?session` naming an offered session, opened once restored
+  let pendingSplit = false // `?view=split` waits for `pendingRequested` to be settled
 
   function syncSidebarHistoryFromSlots(): void {
     syncingSlotsToSidebarHistory = true
@@ -1605,6 +1629,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (frame.kind === 'event') onSessionEvent(frame)
     if (connection.readonly) return
     if (frame.kind === 'groups_changed') groups.value = frame.groups
+    if (frame.kind === 'restore_offer') onRestoreOffer(frame)
     if (frame.kind === 'history_changed') {
       invalidateResolvedSessions()
       if (frame.change && frame.change.kind !== 'reload') {
@@ -1793,6 +1818,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     attachingTiles.clear()
     detachingTiles.clear()
     pendingRestoreOrderIds.clear()
+    restoreOffer.value = undefined
+    deferred.clear()
+    pendingRequested = undefined
+    pendingSplit = false
     sidebarHistoryLoadedPages.clear()
     sidebarHistoryLoadingPages.clear()
     activeSidebarHistoryFilter = {}
@@ -1847,17 +1876,33 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       await syncTiles()
       return
     }
+    restoreOffer.value = connection.hello?.restore_offer ?? undefined
     if (isReconnect) {
       await connection.loadConfig(effectiveCwd.value)
       const sessions = mode.value === 'split' ? await api.watchAll(true) : await api.listSessions()
       setLive(sessions)
-      // A session closed while the connection was down never sent its `closed` event.
+      // A session closed while the connection was down never sent its `closed` event. One that the
+      // offer brings back keeps its view until the offer is answered, and is attached again then.
+      deferred.clear()
       for (const id of [...chats.keys()]) {
         if (sessions.some((session) => session.id === id)) continue
-        await discard(id)
+        if (!isOffered(id)) {
+          await discard(id)
+          continue
+        }
+        deferred.add(id)
       }
-      await Promise.all([...chats.values()].map((session) => session.resync()))
+      const attached = [...chats.values()].filter((session) => !deferred.has(session.id))
+      await Promise.all(attached.map((session) => session.resync()))
       void refreshGroups().catch(notices.pushError)
+      // The address named a session that was still waiting for the offer. With no offer left it is
+      // live again or in the history, and opens as at startup.
+      if (pendingRequested !== undefined && !isOffered(pendingRequested)) {
+        await openRequested(pendingRequested)
+        if (pendingSplit) await enterSplit()
+        pendingRequested = undefined
+        pendingSplit = false
+      }
       return
     }
     const prevEffectiveCwd = effectiveCwd.value
@@ -1867,6 +1912,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     setLive(await api.listSessions())
     void refreshAllHistory().catch(notices.pushError)
     void refreshGroups().catch(notices.pushError)
+    if (start.sessionId !== undefined && isOffered(start.sessionId)) {
+      // Attaching the requested session would load it and so drop the offer: it opens once the
+      // offer is answered, as a view that survived a reconnect does.
+      pendingRequested = start.sessionId
+      pendingSplit = start.split
+      return
+    }
     await openRequested(start.sessionId)
     if (start.split) await enterSplit()
   }
@@ -1877,6 +1929,64 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       await openSession(sessionId)
     } catch (error) {
       notices.pushError(error)
+    }
+  }
+
+  function isOffered(id: string): boolean {
+    return restoreOffer.value?.sessions.some((session) => session.info.id === id) ?? false
+  }
+
+  // A new offer shows its card. Without one the offer was answered or dropped: the views that
+  // waited for it show their sessions again or close, and a window without a view of its own
+  // opens the session that was last in front.
+  function onRestoreOffer(frame: Extract<EventFrame, { kind: 'restore_offer' }>): void {
+    const viewed = restoreOffer.value?.viewed
+    restoreOffer.value = frame.offer ?? undefined
+    if (frame.offer) return
+    void settleRestoreOffer(frame.restored_ids, viewed).catch(notices.pushError)
+  }
+
+  async function settleRestoreOffer(
+    restoredIds: readonly string[],
+    viewed: string | null | undefined,
+  ): Promise<void> {
+    const restored = new Set(restoredIds)
+    const waiting = [...deferred]
+    deferred.clear()
+    const restoredViews = waiting.filter((id) => restored.has(id))
+    const resyncs = restoredViews.map((id) => chat(id).resync().catch(notices.pushError))
+    for (const id of waiting) {
+      if (!restored.has(id)) await discard(id)
+    }
+    await Promise.all(resyncs)
+
+    const requested = pendingRequested // the session the address named, when it waited for the offer
+    const split = pendingSplit
+    pendingRequested = undefined
+    pendingSplit = false
+    // A requested session the answer did not bring back leaves the address: it stays in the history.
+    if (requested !== undefined && !restored.has(requested)) writeLocation({ sessionId: undefined })
+    // A window without a view of its own opens the session its address named, else the one that
+    // was last in front, when the answer brought it back.
+    const noView = currentId.value === undefined && mode.value === 'single'
+    const candidates = [requested, viewed ?? undefined]
+    const toOpen = candidates.find((id) => id !== undefined && restored.has(id))
+    if (noView && toOpen !== undefined) await openRequested(toOpen)
+    if (split) await enterSplit()
+  }
+
+  // Answers the offer: every offered session comes back, or none. Another window may answer
+  // first: the request fails then, and the frame that follows tells every window alike.
+  async function answerRestore(accept: boolean): Promise<void> {
+    if (connection.readonly || answeringRestore.value) return
+    answeringRestore.value = true
+    try {
+      const { failed } = await connection.getApi().answerRestore(accept)
+      if (failed.length > 0) notices.push('error', restoreFailureText(failed))
+    } catch (error) {
+      if (!(error instanceof RefError && error.code === NO_RESTORE_OFFER)) notices.pushError(error)
+    } finally {
+      answeringRestore.value = false
     }
   }
 
@@ -1963,6 +2073,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     restoreGroup,
     restoreGroupMember,
     resetForBackendSwitch,
+    restoreOffer,
+    answeringRestore,
+    answerRestore,
     onFrame,
     onConnected,
   }

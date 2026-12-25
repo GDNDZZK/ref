@@ -29,8 +29,9 @@ export function createAppI18n(preferred: readonly string[] = navigator.languages
   return created
 }
 
-// For text made outside components (toasts from stores).
-export function translate(key: string, named: Record<string, unknown> = {}): string {
+// For text made outside components (toasts from stores). `plural` picks a form of a plural message.
+export function translate(key: string, named: Record<string, unknown> = {}, plural?: number): string {
   if (!appI18n) throw new Error('the interface language has not been set up')
-  return appI18n.global.t(key, named)
+  if (plural === undefined) return appI18n.global.t(key, named)
+  return appI18n.global.t(key, named, plural)
 }

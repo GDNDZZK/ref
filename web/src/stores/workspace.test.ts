@@ -1,9 +1,12 @@
+import { flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import { createAppI18n } from '../i18n/index.ts'
 import { assistantMessage, info, snapshot, toolPart, userMessage } from '../model/testMessages.ts'
-import type { SessionInfo } from '../proto/generated'
+import type { RestoreOffer, SessionInfo } from '../proto/generated'
+import type { RestoreAnswer } from '../net/api.ts'
+import { RefError } from '../net/connection.ts'
 import type { ConnectionState } from '../net/connection.ts'
 import { STORAGE_KEY } from '../settings/model.ts'
 import { useNoticesStore } from './notices.ts'
@@ -29,17 +32,22 @@ const api = {
   peerCommand: vi.fn(),
   messagesRange: vi.fn(),
   resolveSessions: vi.fn(),
+  answerRestore: vi.fn(),
 }
 const connection = {
   getApi: () => api,
   state: 'open' as ConnectionState,
-  hello: { cwd: '/server' } as { cwd?: string } | undefined,
+  hello: { cwd: '/server' } as { cwd?: string; restore_offer?: RestoreOffer | null } | undefined,
   config: undefined as unknown,
   loadConfig: vi.fn().mockResolvedValue(undefined),
   readonly: false,
 }
 
-vi.mock('./connection.ts', () => ({ useConnectionStore: () => connection }))
+// The real module stays for the rest (RefError); only the store is replaced.
+vi.mock('./connection.ts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./connection.ts')>()),
+  useConnectionStore: () => connection,
+}))
 
 const session = (id: string, overrides: Partial<SessionInfo> = {}) =>
   info({ id, name: id, created_at: Number(id.replace(/\D/g, '')), ...overrides })
@@ -65,10 +73,12 @@ beforeEach(() => {
   api.listHistoryPage.mockResolvedValue({ sessions: [], total: 0 })
   api.listGroups.mockResolvedValue([])
   api.resolveSessions.mockResolvedValue({})
+  api.answerRestore.mockResolvedValue({ restored_ids: [], failed: [] })
   connection.state = 'open'
   connection.config = { agents: [{ name: 'build' }, { name: 'plan' }, { name: 'review' }] }
   connection.loadConfig.mockReset().mockResolvedValue(undefined)
   connection.readonly = false
+  connection.hello = { cwd: '/server' }
 })
 
 describe('sortLive', () => {
@@ -341,6 +351,193 @@ describe('reconnecting', () => {
     await workspace.setSessionCwd('ses_1', '/new')
     expect(workspace.cwd).toBe('/new')
     expect(connection.loadConfig).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('restore offer', () => {
+  const startup = { url: 'ws://x/ws', cwd: '/work', sessionId: undefined, split: false }
+  const helloWith = (restore_offer: RestoreOffer) => ({ cwd: '/server', restore_offer })
+  const offerOf = (...ids: string[]): RestoreOffer => ({
+    sessions: ids.map((id) => ({ info: session(id, { live: false }), interrupted: false })),
+  })
+
+  // The offer is gone (`offer: null`); `restoredIds` names the sessions that came back.
+  const answered = (workspace: ReturnType<typeof useWorkspaceStore>, restoredIds: string[]) => {
+    workspace.onFrame({ kind: 'restore_offer', offer: null, restored_ids: restoredIds })
+    return flushPromises()
+  }
+
+  it('keeps the views of offered sessions across a reconnect until the offer is answered', async () => {
+    const workspace = setup([session('ses_1'), session('ses_2')])
+    await workspace.openSession('ses_1')
+    await workspace.openSession('ses_2')
+    api.attach.mockClear()
+    api.listSessions.mockResolvedValue([]) // nothing is live again before the answer
+    connection.hello = helloWith(offerOf('ses_1', 'ses_2'))
+
+    await workspace.onConnected(true, startup)
+
+    expect(workspace.restoreOffer).toEqual(offerOf('ses_1', 'ses_2'))
+    expect(api.attach).not.toHaveBeenCalled()
+    expect(workspace.currentId).toBe('ses_2')
+
+    // The restored session is attached again; a dropped one loses its view and stays in history.
+    await answered(workspace, ['ses_2'])
+
+    expect(workspace.restoreOffer).toBeUndefined()
+    expect(api.attach).toHaveBeenCalledTimes(1)
+    expect(api.attach).toHaveBeenCalledWith('ses_2', true, expect.any(Number))
+    expect(workspace.currentId).toBe('ses_2')
+  })
+
+  it('closes the views of offered sessions once the offer is dropped', async () => {
+    const workspace = setup([session('ses_1')])
+    await workspace.openSession('ses_1')
+    api.attach.mockClear()
+    api.listSessions.mockResolvedValue([])
+    connection.hello = helloWith(offerOf('ses_1'))
+    await workspace.onConnected(true, startup)
+
+    await answered(workspace, [])
+
+    expect(api.attach).not.toHaveBeenCalled()
+    expect(workspace.currentId).toBeUndefined()
+  })
+
+  it('closes offered views when the offer is answered while this window reconnects', async () => {
+    const workspace = setup([session('ses_1')])
+    await workspace.openSession('ses_1')
+    api.attach.mockClear()
+    connection.hello = helloWith(offerOf('ses_1'))
+    api.listSessions.mockResolvedValue([])
+    connection.loadConfig.mockImplementation(async () => {
+      // Another window answers the offer before this one has finished reconnecting.
+      workspace.onFrame({ kind: 'restore_offer', offer: null, restored_ids: [] })
+    })
+
+    await workspace.onConnected(true, startup)
+
+    expect(workspace.restoreOffer).toBeUndefined()
+    expect(api.attach).not.toHaveBeenCalled()
+    expect(workspace.currentId).toBeUndefined()
+  })
+
+  it('opens the requested session after a reconnect that brings no offer', async () => {
+    const workspace = setup([])
+    connection.hello = helloWith(offerOf('ses_1'))
+    history.replaceState(null, '', '?session=ses_1')
+    await workspace.onConnected(false, { ...startup, sessionId: 'ses_1' })
+    expect(api.attach).not.toHaveBeenCalled()
+
+    connection.hello = { cwd: '/server' }
+    await workspace.onConnected(true, startup)
+
+    expect(api.attach).toHaveBeenCalledWith('ses_1', true, expect.any(Number))
+    expect(workspace.currentId).toBe('ses_1')
+    history.replaceState(null, '', location.pathname)
+  })
+
+  it('opens the requested session of an offer only once it is restored', async () => {
+    const workspace = setup([])
+    connection.hello = helloWith(offerOf('ses_1'))
+    history.replaceState(null, '', '?session=ses_1')
+
+    await workspace.onConnected(false, { ...startup, sessionId: 'ses_1', split: true })
+    expect(api.attach).not.toHaveBeenCalled()
+    expect(workspace.mode).toBe('single')
+
+    await answered(workspace, ['ses_1'])
+
+    expect(api.attach).toHaveBeenCalledWith('ses_1', true, expect.any(Number))
+    expect(workspace.currentId).toBe('ses_1')
+    expect(workspace.mode).toBe('split')
+    history.replaceState(null, '', location.pathname)
+  })
+
+  it('drops the requested session from the address when it is not restored', async () => {
+    const workspace = setup([])
+    connection.hello = helloWith(offerOf('ses_1'))
+    history.replaceState(null, '', '?session=ses_1')
+    await workspace.onConnected(false, { ...startup, sessionId: 'ses_1' })
+
+    await answered(workspace, [])
+
+    expect(api.attach).not.toHaveBeenCalled()
+    expect(workspace.currentId).toBeUndefined()
+    expect(location.search).toBe('')
+    history.replaceState(null, '', location.pathname)
+  })
+
+  it('opens the session that was last in front when the window had no view', async () => {
+    const workspace = setup([])
+    connection.hello = helloWith({ ...offerOf('ses_1', 'ses_2'), viewed: 'ses_2' })
+    await workspace.onConnected(false, startup)
+
+    await answered(workspace, ['ses_1', 'ses_2'])
+
+    expect(api.attach).toHaveBeenCalledTimes(1)
+    expect(api.attach).toHaveBeenCalledWith('ses_2', true, expect.any(Number))
+    expect(workspace.currentId).toBe('ses_2')
+  })
+
+  it('opens the requested session rather than the one that was last in front', async () => {
+    const workspace = setup([])
+    connection.hello = helloWith({ ...offerOf('ses_1', 'ses_2'), viewed: 'ses_2' })
+    history.replaceState(null, '', '?session=ses_1')
+    await workspace.onConnected(false, { ...startup, sessionId: 'ses_1' })
+
+    await answered(workspace, ['ses_1', 'ses_2'])
+
+    expect(api.attach).toHaveBeenCalledTimes(1)
+    expect(api.attach).toHaveBeenCalledWith('ses_1', true, expect.any(Number))
+    expect(workspace.currentId).toBe('ses_1')
+    history.replaceState(null, '', location.pathname)
+  })
+
+  it('answers the offer and reports the sessions that could not be restored', async () => {
+    const workspace = setup([])
+    api.answerRestore.mockResolvedValue({
+      restored_ids: ['ses_1'],
+      failed: [{ session_id: 'ses_2', name: 'docs', error: 'Directory does not exist:\n/x' }],
+    })
+
+    await workspace.answerRestore(true)
+
+    expect(api.answerRestore).toHaveBeenCalledWith(true)
+    expect(useNoticesStore().notices.map((notice) => notice.text)).toEqual([
+      '1 session could not be restored: docs: Directory does not exist: /x',
+    ])
+  })
+
+  it('stays quiet when another window answered first, and tells about other failures', async () => {
+    const workspace = setup([])
+
+    api.answerRestore.mockRejectedValueOnce(new RefError('no offer', 'no_restore_offer'))
+    await workspace.answerRestore(false)
+    expect(useNoticesStore().notices).toEqual([])
+
+    api.answerRestore.mockRejectedValueOnce(new Error('backend down'))
+    await workspace.answerRestore(false)
+    expect(useNoticesStore().notices.map((notice) => notice.text)).toEqual(['backend down'])
+  })
+
+  it('sends one answer at a time, and none on a read-only connection', async () => {
+    const workspace = setup([])
+    let finish!: (answer: RestoreAnswer) => void
+    api.answerRestore.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)))
+
+    const first = workspace.answerRestore(true)
+    expect(workspace.answeringRestore).toBe(true)
+    await workspace.answerRestore(false)
+    expect(api.answerRestore).toHaveBeenCalledTimes(1)
+
+    finish({ restored_ids: [], failed: [] })
+    await first
+    expect(workspace.answeringRestore).toBe(false)
+
+    connection.readonly = true
+    await workspace.answerRestore(true)
+    expect(api.answerRestore).toHaveBeenCalledTimes(1)
   })
 })
 

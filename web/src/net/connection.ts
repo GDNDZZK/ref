@@ -9,7 +9,7 @@
 
 import { describeError } from '../errorMessage.ts'
 import { PROTOCOL_VERSION } from '../proto/generated'
-import type { JsonValue, NotifyKind, Request, ServerFrame } from '../proto/generated'
+import type { JsonValue, NotifyKind, Request, RestoreOffer, ServerFrame } from '../proto/generated'
 import type { ServerInfo, Transport, TransportFactory } from './transport.ts'
 
 export type ConnectionState = 'connecting' | 'open' | 'closed'
@@ -21,6 +21,7 @@ export interface HelloResult {
   protocol?: number // absent in servers older than protocol 2
   cwd: string
   readonly?: boolean
+  restore_offer?: RestoreOffer | null // absent on read-only connections
 }
 
 const PROTOCOL_WITHOUT_FIELD = 1 // servers older than protocol 2 do not report theirs

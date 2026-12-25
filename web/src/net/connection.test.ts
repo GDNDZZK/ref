@@ -166,8 +166,9 @@ describe('RefConnection', () => {
     socket.serverSends({ kind: 'sessions', sessions: [] })
     socket.serverSends({ kind: 'toast', level: 'info', text: 'hi' })
     socket.serverSends({ kind: 'event', session_id: 's', event: { type: 'closed' } })
+    socket.serverSends({ kind: 'restore_offer', offer: null, restored_ids: [] })
 
-    expect(seen).toEqual(['sessions', 'toast', 'event'])
+    expect(seen).toEqual(['sessions', 'toast', 'event', 'restore_offer'])
   })
 
   it('reports malformed frames instead of dropping them silently', async () => {

@@ -307,6 +307,77 @@ describe('Sidebar', () => {
     })
   })
 
+  describe('restore card', () => {
+    it('lists the offered sessions above Running and keeps them outside the fold', async () => {
+      const { workspace, wrapper } = mountSidebar()
+      expect(wrapper.find('.restore-card').exists()).toBe(false)
+
+      const first = info({ id: 'o1', name: 'parser-fix', title: 'Fix the failing parser test' })
+      const second = info({ id: 'o2', name: 'review-api', title: '' })
+      workspace.restoreOffer = {
+        sessions: [{ info: first, interrupted: true }, { info: second, interrupted: false }],
+        viewed: 'o1',
+      }
+      await nextTick()
+
+      const card = wrapper.get('.lists .restore-card')
+      const names = card.findAll('.session .name').map((name) => name.text())
+      const states = card.findAll('.session .state').map((state) => state.text())
+      expect(card.get('h3.title').text()).toBe('Restore 2 sessions from last time?')
+      expect(names).toEqual(['Fix the failing parser test', 'review-api'])
+      expect(states).toEqual(['Interrupted', 'Idle'])
+      expect(wrapper.find('.running-slot .restore-card').exists()).toBe(false)
+
+      // The card is not part of the list that folds away.
+      useLayoutStore().toggleSidebarRunning()
+      await nextTick()
+      expect(wrapper.get('.running-slot').attributes('inert')).toBeDefined()
+      expect(card.attributes('inert')).toBeUndefined()
+
+      workspace.restoreOffer = undefined
+      await nextTick()
+      expect(wrapper.find('.restore-card').exists()).toBe(false)
+    })
+
+    it('names five sessions at most and counts the rest', async () => {
+      const { workspace, wrapper } = mountSidebar()
+      workspace.restoreOffer = {
+        sessions: Array.from({ length: 7 }, (_, index) => ({
+          info: info({ id: `o${index + 1}`, name: `session-${index + 1}`, title: '' }),
+          interrupted: false,
+        })),
+      }
+      await nextTick()
+
+      const card = wrapper.get('.lists .restore-card')
+      expect(card.get('h3.title').text()).toBe('Restore 7 sessions from last time?')
+      const names = card.findAll('.session .name').map((name) => name.text())
+      expect(names).toEqual(['session-1', 'session-2', 'session-3', 'session-4', 'session-5'])
+      expect(card.get('.more').text()).toBe('and 2 more')
+    })
+
+    it('answers the offer with Restore or Ignore, one answer at a time', async () => {
+      const { workspace, wrapper } = mountSidebar()
+      const answer = vi.spyOn(workspace, 'answerRestore').mockResolvedValue(undefined)
+      workspace.restoreOffer = {
+        sessions: [{ info: info({ id: 'o1', name: 'parser-fix' }), interrupted: true }],
+      }
+      await nextTick()
+
+      const buttons = wrapper.get('.lists .restore-card').findAll('button')
+      expect(buttons.map((button) => button.text())).toEqual(['Restore', 'Ignore'])
+      await buttons[0]!.trigger('click')
+      expect(answer).toHaveBeenLastCalledWith(true)
+      await buttons[1]!.trigger('click')
+      expect(answer).toHaveBeenLastCalledWith(false)
+
+      workspace.answeringRestore = true
+      await nextTick()
+      expect(buttons[0]!.attributes('disabled')).toBeDefined()
+      expect(buttons[1]!.attributes('disabled')).toBeDefined()
+    })
+  })
+
   it('marks sidebar content inert while collapsed so Tab skips hidden controls', async () => {
     const { wrapper } = mountSidebar()
     const layout = useLayoutStore()

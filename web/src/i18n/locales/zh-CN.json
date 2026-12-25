@@ -331,6 +331,15 @@
     "updateAvailable": "有可用更新",
     "updateAvailableVersion": "发现新版本：{version}"
   },
+  "restore": {
+    "title": "恢复上次的 {count} 个会话？",
+    "interrupted": "被中断",
+    "idle": "空闲",
+    "restore": "恢复",
+    "ignore": "忽略",
+    "more": "还有 {count} 个",
+    "failed": "{count} 个会话未能恢复：{details}"
+  },
   "workspace": {
     "empty": "未打开会话"
   },

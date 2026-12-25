@@ -35,6 +35,7 @@ import type { MenuItem } from './ContextMenu.vue'
 import HistoryRow from './HistoryRow.vue'
 import Icon from './Icon.vue'
 import McpDots from './McpDots.vue'
+import RestoreCard from './RestoreCard.vue'
 import SidebarRow from './SidebarRow.vue'
 import ScrollTrack from './ScrollTrack.vue'
 import SidebarTodo from './SidebarTodo.vue'
@@ -800,6 +801,7 @@ onBeforeUnmount(() => {
               <Chevron class="section-chevron" :class="{ open: layout.sidebarRunningExpanded }" />
             </button>
           </h2>
+          <RestoreCard :offer="workspace.restoreOffer" />
           <div
             ref="runningSlot"
             class="running-slot"

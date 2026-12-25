@@ -40,6 +40,15 @@ export interface CheckUpdateResult {
   status: UpdateStatusInfo
   catalog?: ReleaseListPage
 }
+export interface RestoreFailure {
+  session_id: string
+  name: string
+  error: string
+}
+export interface RestoreAnswer {
+  restored_ids: string[]
+  failed: RestoreFailure[]
+}
 export class RefApi {
   private readonly connection: RefConnection
 
@@ -592,5 +601,11 @@ export class RefApi {
 
   async ackUpdated(): Promise<UpdateStatusInfo> {
     return this.call({ op: 'ack_updated' }, 'status')
+  }
+
+  // Restores the offered sessions (`accept`), or drops the offer. A session that could not be
+  // restored is in `failed` with the reason; the others are restored all the same.
+  async answerRestore(accept: boolean): Promise<RestoreAnswer> {
+    return this.callWhole({ op: 'answer_restore', accept })
   }
 }
