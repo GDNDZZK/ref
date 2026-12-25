@@ -748,7 +748,7 @@ void SessionController::dropQuestion(const QString& callId)
 }
 
 // The connection is new, so the backend knows nothing of our attachment.
-QCoro::Task<Result<void>> SessionController::reattach()
+QCoro::Task<SessionController::Result<void>> SessionController::reattach()
 {
 	const QPointer<SessionController> self(this); // the controller can be gone when the answer arrives
 	if(isReadOnly())
@@ -770,7 +770,7 @@ QCoro::Task<Result<void>> SessionController::reattach()
 	co_return Result<void>();
 }
 
-QCoro::Task<Result<void>> SessionController::resumeDeferredReattach()
+QCoro::Task<SessionController::Result<void>> SessionController::resumeDeferredReattach()
 {
 	if(!m_reattachDeferred)
 	{
