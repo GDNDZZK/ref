@@ -10688,15 +10688,6 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 	                                                               {u"source"_s, QJsonObject{{u"kind"_s, u"spawn"_s}, {u"from_id"_s, u"ses_b"_s}, {u"from_name"_s, u"beta"_s}}},
 	                                                               {u"goal_context"_s, goalCtx},
 	                                                               {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"spawn task"_s}}}}}}}}});
-	f.fake.send({{u"kind"_s, u"event"_s},
-	             {u"session_id"_s, u"ses_a"_s},
-	             {u"event"_s, QJsonObject{{u"type"_s, u"message"_s},
-	                                      {u"message"_s, QJsonObject{{u"id"_s, u"u_comp_goal"_s},
-	                                                               {u"role"_s, u"user"_s},
-	                                                               {u"time"_s, 220},
-	                                                               {u"source"_s, QJsonObject{{u"kind"_s, u"compaction"_s}}},
-	                                                               {u"goal_context"_s, goalCtx},
-	                                                               {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"## Summary\nOlder context was replaced."_s}}}}}}}}});
 
 	QQmlEngine engine;
 	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
@@ -10946,6 +10937,18 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 	QCOMPARE(findByName(spawnBlock, u"embeddedGoalSection"_s), nullptr);
 
 	// A compaction summary keeps the goal embedded in its own section above the summary text.
+	// Sent only after the clicks above: with the summary already in the transcript, the
+	// file-header click missed on the Windows runner.
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_a"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"message"_s},
+	                                      {u"message"_s, QJsonObject{{u"id"_s, u"u_comp_goal"_s},
+	                                                               {u"role"_s, u"user"_s},
+	                                                               {u"time"_s, 220},
+	                                                               {u"source"_s, QJsonObject{{u"kind"_s, u"compaction"_s}}},
+	                                                               {u"goal_context"_s, goalCtx},
+	                                                               {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"## Summary\nOlder context was replaced."_s}}}}}}}}});
+
 	QQuickItem* compactionBlock = nullptr;
 	QTRY_VERIFY([&] {
 		compactionBlock = findItem(window->contentItem(), [](QQuickItem* item) {
