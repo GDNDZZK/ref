@@ -1123,6 +1123,7 @@ private slots:
 	void splitJumpToEndResizeBlurFadeAndSidebarDragWork();
 	void sidebarSectionsCollapseExpandAndResizeWithoutOscillation();
 	void composerUndoRedoSyncsAttachmentsAndHistoryAvoidsCollision();
+	void composerContextMenuBlocksClicksOnTheControlsBeneathIt();
 	void switchClicksWithHitPaddingInsideConfigFlickableAndResetButtonsClearFields();
 	void sidebarRunningRowsReorderByLongPressDragAndPersistAcrossFrames();
 	void uiZoomSettingsShortcutsResizeAndPopupsScaleCleanly();
@@ -3425,6 +3426,63 @@ void TestMainWindow::composerUndoRedoSyncsAttachmentsAndHistoryAvoidsCollision()
 	QCOMPARE(composer->text(), u"make"_s);
 	QCOMPARE(composer->attachments()->rowCount(), 0);
 	QVERIFY2(warningSpy.isEmpty(), "Composer undo/redo and token collision test emitted QML warnings");
+}
+
+void TestMainWindow::composerContextMenuBlocksClicksOnTheControlsBeneathIt()
+{
+	MainFixture f;
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	QQuickItem* composerItem = findByTypePrefix(window->contentItem(), "Composer");
+	QVERIFY(composerItem);
+	QMetaObject::invokeMethod(composerItem, "focusInput");
+	QQuickItem* textArea = nullptr;
+	QTRY_VERIFY([&] {
+		textArea = qobject_cast<QQuickItem*>(window->activeFocusItem());
+		return textArea != nullptr && textArea->hasActiveFocus();
+	}());
+	auto* composer = f.workspace->current()->composer();
+	QVERIFY(composer);
+	composer->edit(u"hello"_s, 5);
+
+	QObject* contextMenu = textArea->findChild<QObject*>(u"composerContextMenu"_s);
+	QQuickItem* sendButton = findByTypePrefix(composerItem, "SendButton");
+	QVERIFY(contextMenu && sendButton);
+	QTRY_VERIFY(sendButton->property("canSend").toBool());
+	const auto menuOpen = [&] {
+		return contextMenu->property("opened").toBool();
+	};
+	const auto clickCenter = [&](QQuickItem* item) {
+		QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, item->mapToScene(QPointF(item->width() / 2.0, item->height() / 2.0)).toPoint());
+	};
+
+	// Opened at the input's top-left, the menu covers the bottom-left of the composer; the send button at the
+	// bottom-right lies outside it. A click there dismisses the menu and must not send.
+	QMetaObject::invokeMethod(contextMenu, "open");
+	QTRY_VERIFY(menuOpen());
+	clickCenter(sendButton);
+	QTRY_VERIFY(!menuOpen());
+	QCOMPARE(composer->text(), u"hello"_s);
+
+	// The same click with no menu open sends.
+	clickCenter(sendButton);
+	QTRY_COMPARE(composer->text(), QString());
+	QVERIFY2(warningSpy.isEmpty(), "Composer context menu and send button test emitted QML warnings");
 }
 
 void TestMainWindow::switchClicksWithHitPaddingInsideConfigFlickableAndResetButtonsClearFields()

@@ -273,6 +273,10 @@ Item {
 				Basic.ContextMenu.menu: Basic.Menu {
 					id: editMenu
 					objectName: "composerContextMenu"
+					// Modal behind a transparent overlay like ModalPopup: a press outside closes the menu without
+					// reaching the control beneath. A plain Menu is non-modal and lets that press through.
+					modal: true
+					Basic.Overlay.modal: Rectangle { color: "transparent" }
 					font.pixelSize: Math.round(Theme.secondaryFontSize * UiScale.factor)
 					palette.window: Theme.surface
 					palette.windowText: Theme.text
