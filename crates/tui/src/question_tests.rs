@@ -8,7 +8,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::app::App;
 use crate::net::NetEvent;
 use crate::tests::{
-    PAST_GRACE, TEST_SESSION, mouse, press, render, test_app_with_requests, type_text,
+    PAST_GRACE, TEST_SESSION, live_list, mouse, press, render, test_app_with_requests, type_text,
 };
 
 fn option(label: &str, description: &str, default: bool) -> QuestionOption {
@@ -727,7 +727,8 @@ fn reconnect(
     reconnect_after_drop(app, rx, pending);
 }
 
-/// The connection is already down: connect again and attach.
+/// The connection is already down: connect again, let the session list re-attach the
+/// session, and answer the attach with `pending`.
 fn reconnect_after_drop(
     app: &mut App,
     rx: &mut UnboundedReceiver<ClientFrame>,
@@ -737,6 +738,9 @@ fn reconnect_after_drop(
         readonly: false,
         restore_offer: None,
     });
+    let _ = sent(rx);
+    let live = app.views[TEST_SESSION].info.clone();
+    live_list(app, vec![live]);
     let attach = sent(rx)
         .into_iter()
         .find(|f| matches!(f.req, Request::Attach { .. }))

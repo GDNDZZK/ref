@@ -15656,7 +15656,7 @@ fn open_test_view(app: &mut App) {
 }
 
 /// The backend's answer to the session list asked for right after connecting.
-fn live_list(app: &mut App, sessions: Vec<SessionInfo>) {
+pub fn live_list(app: &mut App, sessions: Vec<SessionInfo>) {
     respond(
         app,
         |p| matches!(p, crate::app::Pending::LiveList),
