@@ -1154,6 +1154,7 @@ private slots:
 	void inlineMathRendersSvgAndFallsBackOnErrorAndThemeSwitch();
 	void composerAttachmentOpensLightboxAndRemoveDoesNot();
 	void configDialogGeneralDefaultModelVariantSelectsPersistsAndResets();
+	void configModelDropdownClosesWhenTheTypedModelMatchesNoOption();
 	void proseLinkHoverShowsTargetUrlAndMarksBlockedSchemes();
 	void metaBlockAgentColorMatchesAgentPickerAndComposerTags();
 	void undoRemovesTailRowsInOneBatchAndSettlesAtTheNewEnd();
@@ -7574,6 +7575,80 @@ void TestMainWindow::configDialogGeneralDefaultModelVariantSelectsPersistsAndRes
 	QVERIFY(!f.workspace->configEditor()->contains({u"proxy"_s}));
 	QTRY_VERIFY(!generalProxyReset->isVisible());
 	QVERIFY2(warningSpy.isEmpty(), "Default model variant selection or reset emitted QML warnings");
+}
+
+void TestMainWindow::configModelDropdownClosesWhenTheTypedModelMatchesNoOption()
+{
+	MainFixture f;
+	f.stub.setConfigRawText(u"{\n  \"model\": \"anthropic/claude-sonnet-4#medium\"\n}\n"_s);
+	f.stub.setModels(QJsonArray{
+		QJsonObject{{u"provider"_s, u"anthropic"_s}, {u"provider_name"_s, u"Anthropic"_s}, {u"id"_s, u"claude-sonnet-4"_s}, {u"name"_s, u"Claude Sonnet 4"_s}, {u"variants"_s, QJsonArray{u"low"_s, u"medium"_s, u"high"_s}}},
+		QJsonObject{{u"provider"_s, u"openai"_s}, {u"provider_name"_s, u"OpenAI"_s}, {u"id"_s, u"gpt-5"_s}, {u"name"_s, u"GPT-5"_s}, {u"variants"_s, QJsonArray{u"high"_s}}},
+	});
+	f.workspace->reloadConfig();
+	QTRY_COMPARE(f.workspace->config()->models().size(), 2);
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	window->resize(1100, 720);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	f.workspace->commands()->run(u"config"_s);
+	QQuickItem* configDialog = nullptr;
+	QTRY_VERIFY([&] {
+		configDialog = findItem(window->contentItem(), [](QQuickItem* item) { return item->objectName() == u"configDialog"_s; });
+		return configDialog != nullptr && !f.workspace->configEditor()->isLoading();
+	}());
+	QQuickItem* modelSelect = findItem(configDialog, [](QQuickItem* item) { return item->objectName() == u"generalModelSelect"_s; });
+	QVERIFY(modelSelect);
+	QTRY_COMPARE(modelSelect->property("value").toString(), u"anthropic/claude-sonnet-4"_s);
+	QObject* dropdown = nullptr;
+	for(QObject* ch : modelSelect->children())
+	{
+		if(ch->objectName() == u"selectPopup"_s)
+		{
+			dropdown = ch;
+			break;
+		}
+	}
+	QQuickItem* editor = findByTypePrefix(modelSelect, "QQuickTextInput");
+	QVERIFY(dropdown && editor);
+
+	// Typing into the model field opens the dropdown.
+	editor->forceActiveFocus();
+	QTRY_VERIFY(editor->hasActiveFocus());
+	QMetaObject::invokeMethod(editor, "selectAll");
+	typeAsciiText(window, u"openai/gpt"_s);
+	QTRY_VERIFY(dropdown->property("opened").toBool());
+	QCOMPARE(modelSelect->property("value").toString(), u"openai/gpt"_s);
+
+	// The config moves a "#variant" suffix out of the field's value, so the text no longer equals it and no
+	// option contains it: the dropdown must close, not stay open as an empty sheet whose modal overlay
+	// swallows the first click on Save.
+	typeAsciiText(window, u"#high"_s);
+	QTRY_VERIFY(!dropdown->property("opened").toBool());
+	QCOMPARE(modelSelect->property("value").toString(), u"openai/gpt"_s);
+	QCOMPARE(f.workspace->configEditor()->valueAt({u"model"_s}).toString(), u"openai/gpt#high"_s);
+
+	QQuickItem* saveBtn = findItem(configDialog, [](QQuickItem* item) { return item->objectName() == u"configSaveButton"_s; });
+	QVERIFY(saveBtn);
+	QTRY_VERIFY(saveBtn->isEnabled());
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, saveBtn->mapToScene(QPointF(saveBtn->width() / 2.0, saveBtn->height() / 2.0)).toPoint());
+	QTRY_COMPARE(f.stub.saveConfigCalls(), 1);
+	QVERIFY(f.stub.savedConfigRawText().contains(u"\"model\": \"openai/gpt#high\""_s));
+	QVERIFY2(warningSpy.isEmpty(), "Typing a model with a variant into the config dialog emitted QML warnings");
 }
 
 void TestMainWindow::proseLinkHoverShowsTargetUrlAndMarksBlockedSchemes()

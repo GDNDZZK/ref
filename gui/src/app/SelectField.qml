@@ -33,14 +33,26 @@ FocusScope {
 		}
 	})
 
-	readonly property var filteredOptions: {
-		if (!editable || !popup.opened)
-			return normalizedOptions
+	// Options matching the typed text. Plain keystrokes mirror the text into `value`, so the list is
+	// only filtered once the owner rewrites the value, as the config does with "model#variant".
+	function matchingOptions() {
 		const needle = editor.text.trim().toLowerCase()
 		if (needle === "" || needle === value.toLowerCase())
 			return normalizedOptions
 		return normalizedOptions.filter(opt =>
 			(opt.label + " " + opt.value + " " + opt.description).toLowerCase().includes(needle))
+	}
+
+	readonly property var filteredOptions: !editable || !popup.opened ? normalizedOptions : matchingOptions()
+	// A typed text that matches no option leaves nothing to list: close instead of staying open as
+	// an empty sheet whose modal overlay blocks the whole dialog. Deferred, because closing inside
+	// the change handler re-enters the filteredOptions binding, whose loop guard leaves it stale.
+	onFilteredOptionsChanged: if (filteredOptions.length === 0)
+		Qt.callLater(closeIfNothingToList)
+
+	function closeIfNothingToList() {
+		if (filteredOptions.length === 0)
+			popup.close()
 	}
 
 	readonly property string displayLabel: {
@@ -52,17 +64,18 @@ FocusScope {
 	}
 
 	function openPopup() {
-		if (!enabled || (filteredOptions.length === 0 && !editable))
+		// While closed, filteredOptions is the unfiltered list, so the match is evaluated here.
+		const options = editable ? matchingOptions() : normalizedOptions
+		if (!enabled || options.length === 0)
 			return
 		animateHighlight = false
 		hoverGuard.reset()
-		let idx = filteredOptions.findIndex(opt => opt.value === value)
-		if (idx < 0 && filteredOptions.length > 0)
+		let idx = options.findIndex(opt => opt.value === value)
+		if (idx < 0)
 			idx = 0
 		listView.currentIndex = idx
 		popup.open()
-		if (idx >= 0)
-			listView.positionViewAtIndex(idx, ListView.Contain)
+		listView.positionViewAtIndex(idx, ListView.Contain)
 	}
 
 	function moveSelection(delta) {
@@ -191,13 +204,15 @@ FocusScope {
 			focus: field.editable
 			Accessible.name: field.placeholderText
 			onTextEdited: {
-				if (!popup.opened && field.filteredOptions.length > 0)
-					field.openPopup()
 				const trimmed = text.trim()
 				if (trimmed !== field.value) {
 					field.value = trimmed
 					field.activated(trimmed)
 				}
+				// Opened after the handlers: an owner may rewrite the value, and openPopup lists what matches
+				// the text against that value.
+				if (!popup.opened)
+					field.openPopup()
 			}
 			onActiveFocusChanged: {
 				if (!activeFocus)
