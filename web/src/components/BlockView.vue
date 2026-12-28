@@ -125,7 +125,7 @@ watch(
   >
     <UserBlock v-if="block.kind === 'user'" :block="block" :fresh="fresh" />
     <ReasoningBlock v-else-if="block.kind === 'reasoning'" :block="block" />
-    <MarkdownBlock v-else-if="block.kind === 'markdown'" :block="block" />
+    <MarkdownBlock v-else-if="block.kind === 'markdown'" :block="block" :leaving="leaving" />
     <MathBlock v-else-if="block.kind === 'math'" :block="block" />
     <MermaidBlock v-else-if="block.kind === 'code' && isMermaidLanguage(block.language)" :block="block" />
     <CodeBlock v-else-if="block.kind === 'code'" :block="block" />

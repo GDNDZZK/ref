@@ -1,5 +1,21 @@
 {
   "chat": {
+    "preview": {
+      "image": "Image",
+      "loading": "Loading image…",
+      "retry": "Retry",
+      "source": "Open original",
+      "link": "Open link",
+      "copy": "Copy address",
+      "copied": "Copied",
+      "preview_permission": "Permission required or unsafe destination",
+      "preview_redirect": "Redirect blocked",
+      "preview_unavailable": "Image unavailable",
+      "preview_timeout": "Image timed out",
+      "preview_busy": "Image service busy",
+      "preview_limit": "Image exceeds resource limits",
+      "preview_invalid_image": "Invalid or unsupported image"
+    },
     "empty": "What are we building?",
     "jumpToLatest": "Jump to latest",
     "thinking": "Thinking",

@@ -185,7 +185,14 @@ function toolBlock(part: ToolPart, key: string, base: BlockBase, context: BuildC
   }
 }
 
-function segmentBlocks(view: PartView, key: string, streaming: boolean, base: BlockBase): Block[] {
+function segmentBlocks(
+  view: PartView,
+  key: string,
+  streaming: boolean,
+  base: BlockBase,
+  partIndex: number,
+  previewReady: boolean,
+): Block[] {
   return view.segments.map((segment, segmentIndex) => {
     const isLast = segmentIndex === view.segments.length - 1
     const segmentBase = {
@@ -196,7 +203,8 @@ function segmentBlocks(view: PartView, key: string, streaming: boolean, base: Bl
     }
     if (segment.kind === 'code') return { ...segmentBase, kind: 'code', language: segment.language }
     if (segment.kind === 'math') return { ...segmentBase, kind: 'math' }
-    return { ...segmentBase, kind: 'markdown' }
+    const partText = previewReady ? view.shown : undefined
+    return { ...segmentBase, kind: 'markdown', partIndex, previewReady, partText }
   })
 }
 
@@ -225,7 +233,8 @@ function assistantBlocks(entry: MessageEntry, context: BuildContext): Block[] {
       return
     }
 
-    blocks.push(...segmentBlocks(view, key, streaming, base))
+    const previewReady = message.time_end !== null && message.error === null && !streaming
+    blocks.push(...segmentBlocks(view, key, streaming, base, index, previewReady))
   })
 
   const pacing = message.parts.some((_, index) => context.isPacing(index))

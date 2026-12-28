@@ -3,14 +3,17 @@ import { createPinia } from 'pinia'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { effectScope, nextTick, reactive } from 'vue'
 import type { EffectScope } from 'vue'
+import { chatSessionKey } from '../composables/chatSessionContext.ts'
 import type { MarkdownBlock as MarkdownBlockModel } from '../model/blocks.ts'
 import MarkdownBlock from '../components/MarkdownBlock.vue'
 import { useIncrementalMarkdown } from './useIncrementalMarkdown.ts'
 
 const renderSpy = vi.fn((src: string) => `<p>${src}</p>`)
+const previewSpy = vi.fn(() => ({ html: '<p>complete</p>', images: [] }))
 
 vi.mock('./markdown.ts', () => ({
   renderMarkdown: (src: string) => renderSpy(src),
+  renderPreviewMarkdown: () => previewSpy(),
 }))
 
 let activeScope: EffectScope | undefined
@@ -40,6 +43,31 @@ afterEach(() => {
 })
 
 describe('useIncrementalMarkdown', () => {
+  it('preview after completion', async () => {
+    const block: MarkdownBlockModel = {
+      kind: 'markdown',
+      key: 'a:0:0',
+      messageId: 'a',
+      partIndex: 0,
+      streaming: true,
+      stale: false,
+      text: '![image][r]',
+    }
+    const session = { previewsEnabled: true, setPreviewImages: vi.fn(), markdownImageUrl: vi.fn() }
+    const wrapper = mount(MarkdownBlock, {
+      props: { block },
+      global: { plugins: [createPinia()], provide: { [chatSessionKey as symbol]: session } },
+    })
+    await wrapper.setProps({ block: { ...block, streaming: false } })
+    expect(previewSpy).not.toHaveBeenCalled()
+    expect(session.markdownImageUrl).not.toHaveBeenCalled()
+    const partText = `${block.text}\n\n[r]: file:///picture.png`
+    await wrapper.setProps({ block: { ...block, streaming: false, previewReady: true, partText } })
+    expect(previewSpy).toHaveBeenCalledOnce()
+    expect(wrapper.text()).toBe('complete')
+    wrapper.unmount()
+  })
+
   it('committedRenderedOnce', async () => {
     const { state, segments } = setupIncremental({
       text: 'first paragraph\n\nsecond',

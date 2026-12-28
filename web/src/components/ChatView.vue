@@ -17,7 +17,7 @@ import {
 import { useI18n } from 'vue-i18n'
 import { clamp } from '../clamp.ts'
 import { chatScrollKey } from '../composables/chatScroll.ts'
-import { imageCaption, imageLightboxKey } from '../composables/imageLightboxContext.ts'
+import { imageCaption, imageLightboxKey, previewErrorKey } from '../composables/imageLightboxContext.ts'
 import { Key } from '../keys.ts'
 import type { Block, ImageRef } from '../model/blocks.ts'
 import type { ChatSession } from '../model/chatSession.ts'
@@ -1112,6 +1112,9 @@ provide(chatScrollKey, {
 const sessionImages = computed<ImageRef[]>(() => {
   const list: ImageRef[] = []
   for (const block of blocks.value) {
+    if (block.kind === 'markdown' && block.previewReady) {
+      list.push(...props.session.previewImages(block.key))
+    }
     if (block.kind !== 'user' && block.kind !== 'tool') continue
     for (const image of block.images) {
       if (image.id !== null) list.push(image)
@@ -1119,51 +1122,98 @@ const sessionImages = computed<ImageRef[]>(() => {
   }
   return list
 })
-const resolvedUrls = ref<Record<string, string>>({})
+const resolvedUrls = ref(new Map<string, string>())
 const lightboxOpen = ref(false)
-const lightboxIndex = ref(0)
+const selectedKey = ref<string>()
 const everOpenedLightbox = ref(false)
+const pageVisible = ref(!document.hidden)
+
+function visibilityChanged(): void {
+  pageVisible.value = !document.hidden
+}
+
+function imageKey(image: ImageRef): string {
+  return image.token ?? image.id!
+}
+
+const lightboxIndex = computed({
+  get: () => sessionImages.value.findIndex((image) => imageKey(image) === selectedKey.value),
+  set: (index: number) => {
+    selectedKey.value = imageKey(sessionImages.value[index]!)
+  },
+})
+
 const lightboxItems = computed<LightboxItem[]>(() =>
-  sessionImages.value.map((image) => ({
-    url: (image.id ? resolvedUrls.value[image.id] : undefined) ?? '',
-    caption: imageCaption(image),
-  })),
+  sessionImages.value.map((image) => {
+    const id = image.id!
+    const preview = image.preview !== undefined
+    const url = preview ? props.session.previewUrl(id) : resolvedUrls.value.get(id)
+    const code = preview ? props.session.previewError(id) : undefined
+    const caption = imageCaption(image) || t('chat.preview.image')
+    return { url: url ?? '', caption, error: code ? t(previewErrorKey(code)) : undefined }
+  }),
 )
 
-function ensureImageUrl(imageId: string | null | undefined): void {
-  if (!imageId || resolvedUrls.value[imageId]) return
-  props.session.imageUrl(imageId).then(
+function ensureImageUrl(image: ImageRef | undefined): void {
+  if (!image?.id || image.preview || resolvedUrls.value.has(image.id)) return
+  const id = image.id
+  props.session.imageUrl(id).then(
     (url) => {
-      resolvedUrls.value = { ...resolvedUrls.value, [imageId]: url }
+      if (sessionImages.value.some((item) => item.id === id)) resolvedUrls.value.set(id, url)
     },
-    () => undefined,
+    () => resolvedUrls.value.delete(id),
   )
 }
 
-watch([lightboxOpen, lightboxIndex, sessionImages], ([open, index, list]) => {
-  if (!open || list.length === 0) return
-  const clamped = Math.max(0, Math.min(index, list.length - 1))
-  ensureImageUrl(list[clamped]?.id)
-  ensureImageUrl(list[clamped - 1]?.id)
-  ensureImageUrl(list[clamped + 1]?.id)
+watch(sessionImages, (list) => {
+  if (lightboxIndex.value < 0) lightboxOpen.value = false
+  const ids = new Set(list.map((image) => image.id))
+  for (const id of resolvedUrls.value.keys()) if (!ids.has(id)) resolvedUrls.value.delete(id)
 })
+
+watch(
+  () => props.session.previewGeneration,
+  () => {
+    lightboxOpen.value = false
+    resolvedUrls.value.clear()
+  },
+)
+
+let selectedRequest: AbortController | undefined
+async function loadSelected(index: number, retry = false): Promise<void> {
+  selectedRequest?.abort()
+  if (!lightboxOpen.value || !pageVisible.value) return
+  const image = sessionImages.value[index]
+  if (!image) return
+  ensureImageUrl(sessionImages.value[index - 1])
+  ensureImageUrl(sessionImages.value[index + 1])
+  if (!image.preview) return ensureImageUrl(image)
+  const { messageId, partIndex, src } = image.preview
+  selectedRequest = new AbortController()
+  const { signal } = selectedRequest
+  try {
+    await props.session.markdownImageUrl(messageId, partIndex, src, retry, signal)
+  } catch {
+    // The item's error is reactive. Close if its binding was removed instead.
+    if (!signal.aborted && !props.session.previewError(image.id!)) lightboxOpen.value = false
+  }
+}
+
+watch([lightboxOpen, lightboxIndex, pageVisible], () => void loadSelected(lightboxIndex.value))
 
 provide(imageLightboxKey, {
   open(target: ImageRef) {
     const list = sessionImages.value
-    let index = list.indexOf(target)
-    if (index < 0 && target.id !== null) {
-      index = list.findIndex((candidate) => candidate.id === target.id)
-    }
+    const index = list.findIndex((candidate) => imageKey(candidate) === imageKey(target))
     if (index < 0) return
     lightboxIndex.value = index
     everOpenedLightbox.value = true
     lightboxOpen.value = true
-    ensureImageUrl(list[index]?.id)
   },
 })
 
 onMounted(() => {
+  document.addEventListener('visibilitychange', visibilityChanged)
   window.addEventListener('keydown', onKeydown)
   if (rows.value) sizeObserver.observe(rows.value)
   if (scroller.value) sizeObserver.observe(scroller.value)
@@ -1182,6 +1232,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', visibilityChanged)
+  selectedRequest?.abort()
   window.removeEventListener('keydown', onKeydown)
   sizeObserver.disconnect()
   holdObserver.disconnect()
@@ -1269,6 +1321,7 @@ onBeforeUnmount(() => {
       v-model:index="lightboxIndex"
       :open="lightboxOpen"
       :images="lightboxItems"
+      @retry="loadSelected($event, true)"
       @close="lightboxOpen = false"
     />
   </div>

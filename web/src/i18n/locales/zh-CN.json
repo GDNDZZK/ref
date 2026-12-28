@@ -1,5 +1,21 @@
 {
   "chat": {
+    "preview": {
+      "image": "图片",
+      "loading": "正在加载图片…",
+      "retry": "重试",
+      "source": "打开原图",
+      "link": "打开链接",
+      "copy": "复制地址",
+      "copied": "已复制",
+      "preview_permission": "需要授权或目标不安全",
+      "preview_redirect": "重定向受限",
+      "preview_unavailable": "图片不可用",
+      "preview_timeout": "图片加载超时",
+      "preview_busy": "图片服务繁忙",
+      "preview_limit": "图片超出资源限制",
+      "preview_invalid_image": "图片损坏或格式不受支持"
+    },
     "empty": "我们要做点什么？",
     "jumpToLatest": "回到最新",
     "thinking": "思考中",

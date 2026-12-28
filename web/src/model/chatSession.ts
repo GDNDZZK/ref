@@ -26,7 +26,8 @@ import type {
   SessionSnapshot,
   ToastLevel,
 } from '../proto/generated'
-import type { Block } from './blocks.ts'
+import type { Block, ImageRef } from './blocks.ts'
+import { ImagePreviews, markdownImageId } from './imagePreviews.ts'
 import { QuestionForm } from './questionForm.ts'
 import { metaString } from './toolContent.ts'
 import { DEFAULT_MESSAGE_WINDOW_SIZE, Transcript } from './transcript.ts'
@@ -113,6 +114,7 @@ export class ChatSession {
     queued: [] as readonly Message[], // waiting for the next safe point, in delivery order
     loaded: false,
     generation: 0, // counts the times the history was loaded or replaced
+    previewGeneration: 0,
     attachment: 'detached' as Attachment,
     loadedStart: 0,
     loadedEnd: 0,
@@ -137,6 +139,8 @@ export class ChatSession {
   private readonly flushing = ref(false) // something waits for the next frame
   private readonly images = new Map<string, Promise<string>>() // image id -> data URL
   private readonly messageImages = new Map<string, Set<string>>() // message id -> image ids
+  private readonly gallery = shallowReactive(new Map<string, readonly ImageRef[]>())
+  private readonly previews = new ImagePreviews()
   private readonly forms = new Map<string, QuestionForm>() // call id -> what the user chose so far
   private windowSerial = 0
   private windowSize = DEFAULT_MESSAGE_WINDOW_SIZE
@@ -196,6 +200,14 @@ export class ChatSession {
 
   get generation(): number {
     return this.state.generation
+  }
+
+  get previewGeneration(): number {
+    return this.state.previewGeneration
+  }
+
+  get previewsEnabled(): boolean {
+    return !this.isReadonly && this.attachment !== 'detached' && this.info?.live === true
   }
 
   get attachment(): Attachment {
@@ -386,6 +398,7 @@ export class ChatSession {
     this.cancelWindowLoads()
     await this.deps.api().detach(this.id)
     this.state.attachment = 'detached'
+    this.invalidateImagePreviews()
     this.clearCompactionStream()
     this.images.clear() // pictures are fetched again when the session is shown again
     this.messageImages.clear()
@@ -415,6 +428,8 @@ export class ChatSession {
       return
     }
     if (event.type === 'closed') {
+      this.state.attachment = 'detached'
+      this.invalidateImagePreviews()
       this.clearCompactionStream()
     } else if (event.type === 'info' && event.info.status.state === 'idle') {
       this.clearCompactionStream()
@@ -425,17 +440,24 @@ export class ChatSession {
     ) {
       this.clearCompactionStream()
     }
-    if (event.type === 'message') this.recordMessageImages([event.message])
-    else if (event.type === 'reset') {
+    if (event.type === 'message') {
+      this.dropPreviewMessage(event.message.id)
+      this.recordMessageImages([event.message])
+    } else if (event.type === 'reset') {
+      this.invalidateImagePreviews()
       this.cancelWindowLoads()
       this.olderMeta = event.layout_metas ?? []
       this.messageImages.clear()
       this.recordMessageImages(event.messages)
       this.clearCompactionStream()
     } else if (event.type === 'part') {
+      this.dropPreviewMessage(event.message_id)
       this.recordPartImages(event.message_id, event.part)
+    } else if (event.type === 'delta' && this.transcript.canPreview(event.message_id, event.index)) {
+      this.dropPreviewMessage(event.message_id)
     } else if (event.type === 'removed') {
       this.cancelWindowLoads()
+      this.dropEvictedImages([event.message_id])
     }
     this.transcript.apply(event, performance.now())
     this.publish()
@@ -612,6 +634,7 @@ export class ChatSession {
           if (generation !== this.state.generation || serial !== this.windowSerial) return
         }
       }
+      this.invalidateImagePreviews()
       this.messageImages.clear()
       this.recordMessageImages(page.messages)
       this.transcript.replaceRange(
@@ -658,8 +681,64 @@ export class ChatSession {
     return this.deps.api().getGoalFile(this.id, messageId, callId, path)
   }
 
+  setPreviewImages(blockKey: string, entries: readonly ImageRef[]): void {
+    if (entries.length) this.gallery.set(blockKey, entries)
+    else this.gallery.delete(blockKey)
+  }
+
+  previewImages(blockKey: string): readonly ImageRef[] {
+    return this.gallery.get(blockKey) ?? []
+  }
+
+  previewUrl(id: string): string | undefined {
+    return this.previews.url(id)
+  }
+
+  previewError(id: string): string | undefined {
+    return this.previews.error(id)
+  }
+
+  markdownImageUrl(
+    messageId: string,
+    partIndex: number,
+    src: string,
+    retry = false,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    if (!this.previewsEnabled || !src || !this.transcript.canPreview(messageId, partIndex)) {
+      return Promise.reject(new RefError('Unavailable', 'preview_unbound'))
+    }
+    const id = markdownImageId(messageId, partIndex, src)
+    let ids = this.messageImages.get(messageId)
+    if (!ids) {
+      ids = new Set()
+      this.messageImages.set(messageId, ids)
+    }
+    ids.add(id)
+    return this.imageUrl(id, retry, signal)
+  }
+
+  invalidateImagePreviews(): void {
+    this.state.previewGeneration++
+    this.gallery.clear()
+    this.previews.clear()
+    for (const [mid, ids] of this.messageImages) {
+      for (const id of ids) if (id.startsWith(`${mid}:m`)) ids.delete(id)
+      if (!ids.size) this.messageImages.delete(mid)
+    }
+  }
+
   // The picture a message carries as a stub, as a `data:` URL. Asked once per picture.
-  imageUrl(imageId: string): Promise<string> {
+  imageUrl(imageId: string, retry = false, signal?: AbortSignal): Promise<string> {
+    const match = /^(.*):m(\d+):[0-9a-f]{64}$/s.exec(imageId)
+    if (match) {
+      const mid = match[1]!
+      const known = this.messageImages.get(mid)?.has(imageId)
+      if (!known || !this.previewsEnabled || !this.transcript.canPreview(mid, Number(match[2]))) {
+        return Promise.reject(new RefError('Unavailable', 'preview_unbound'))
+      }
+      return this.previews.load(this.deps.api(), this.id, imageId, retry, signal)
+    }
     const cached = this.images.get(imageId)
     if (cached) return cached
     const loading = this.deps
@@ -667,7 +746,9 @@ export class ChatSession {
       .getImage(this.id, imageId)
       .then((image) => `data:${image.mime};base64,${image.data}`)
     this.images.set(imageId, loading)
-    loading.catch(() => this.images.delete(imageId)) // a failed load can be tried again
+    loading.catch(() => {
+      if (this.images.get(imageId) === loading) this.images.delete(imageId)
+    })
     return loading
   }
 
@@ -732,6 +813,8 @@ export class ChatSession {
 
   dispose(): void {
     this.cancelWindowLoads()
+    this.state.attachment = 'detached'
+    this.invalidateImagePreviews()
     this.state.pendingScrollSeq = undefined
     this.olderMeta = []
     this.images.clear()
@@ -769,8 +852,23 @@ export class ChatSession {
     for (const id of ids) set.add(id)
   }
 
+  private dropPreviewMessage(messageId: string): void {
+    const ids = this.messageImages.get(messageId)
+    if (ids) {
+      for (const id of ids) {
+        if (!id.startsWith(`${messageId}:m`)) continue
+        this.previews.drop(id)
+        ids.delete(id)
+      }
+    }
+    for (const [key, entries] of this.gallery) {
+      if (entries[0]?.preview?.messageId === messageId) this.gallery.delete(key)
+    }
+  }
+
   private dropEvictedImages(evictedMessageIds: readonly string[]): void {
     for (const messageId of evictedMessageIds) {
+      this.dropPreviewMessage(messageId)
       const ids = this.messageImages.get(messageId)
       if (ids) {
         for (const imageId of ids) this.images.delete(imageId)
@@ -787,6 +885,7 @@ export class ChatSession {
 
   private applySnapshot(snapshot: SessionSnapshot): void {
     this.olderMeta = snapshot.layout_metas ?? []
+    this.invalidateImagePreviews()
     this.messageImages.clear()
     this.clearCompactionStream()
     this.recordMessageImages(snapshot.messages)
@@ -814,6 +913,9 @@ export class ChatSession {
   }
 
   private publish(): void {
+    const next = this.transcript.info
+    const changed = this.info?.cwd !== next?.cwd || this.info?.agent !== next?.agent
+    if (changed || this.info?.live !== next?.live) this.invalidateImagePreviews()
     this.state.info = this.transcript.info
     this.state.loadedStart = this.transcript.loadedStart
     this.state.loadedEnd = this.transcript.loadedEnd

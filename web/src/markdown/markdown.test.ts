@@ -1,11 +1,36 @@
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { beforeAll, describe, expect, it } from 'vitest'
+import vectors from '../../../crates/proto/fixtures/markdown-images.json'
+import { markdownImageId } from '../model/imagePreviews.ts'
 import { colors } from '../theme/generated/theme.ts'
-import { renderMarkdown } from './markdown.ts'
+import { renderMarkdown, renderPreviewMarkdown } from './markdown.ts'
 import { preloadMathEngine } from './math.ts'
 
 describe('renderMarkdown', () => {
+  it('preview destinations', () => {
+    for (const { name, markdown, sources } of vectors) {
+      const { html, images } = renderPreviewMarkdown(markdown, false, markdown)
+      expect(images.map((entry) => entry.src), name).toEqual(sources)
+      expect(html).not.toContain('<img')
+      for (const { src } of images) {
+        const digest = createHash('sha256').update(src).digest('hex')
+        expect(markdownImageId('a:b', 2, src)).toBe(`a:b:m2:${digest}`)
+      }
+    }
+    const source = '[before ![**bold** ![inner](skip)][r] after](https://page.example/)'
+    const part = `${source}\n\n\`\`\`\n[r]: wrong\n\`\`\`\n\n[r]: ./图.gif "标题"`
+    const { html, images } = renderPreviewMarkdown(source, true, part)
+    expect(images).toEqual([
+      { src: './图.gif', title: '标题', alt: 'bold inner', outerHref: 'https://page.example/' },
+    ])
+    const host = document.createElement('div')
+    host.innerHTML = html
+    expect(host.querySelector('a [data-preview]')).toBeNull()
+    expect(host.querySelectorAll('a[href="https://page.example/"]')).toHaveLength(2)
+  })
+
   it('renders CommonMark', () => {
     expect(renderMarkdown('# Title\n\nSome *emphasis* and `code`.')).toBe(
       '<h1>Title</h1>\n<p>Some <em>emphasis</em> and <code>code</code>.</p>\n',

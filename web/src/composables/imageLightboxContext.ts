@@ -20,3 +20,17 @@ export function imageCaption(image: ImageRef): string {
     .filter(Boolean)
     .join(' · ')
 }
+
+export function previewErrorKey(code: string): string {
+  switch (code) {
+    case 'preview_permission':
+    case 'preview_redirect':
+    case 'preview_timeout':
+    case 'preview_busy':
+    case 'preview_limit':
+    case 'preview_invalid_image':
+      return `chat.preview.${code}`
+    default:
+      return 'chat.preview.preview_unavailable'
+  }
+}

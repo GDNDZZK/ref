@@ -15,11 +15,16 @@ import { mathEngineVersion, mathPlugin } from './math.ts'
 const TASK_MARKER = /^\[([ xX])\] +/
 const ALIGN_STYLE = /^text-align:\s*(left|center|right)$/
 
-const markdown = new MarkdownIt({ html: false, linkify: true, typographer: false })
-markdown.linkify.set({ fuzzyLink: false, fuzzyEmail: false })
-markdown.use(cjkFriendlyPlugin)
-markdown.use(mathPlugin)
-markdown.use(inlineTagsPlugin)
+function parser(html: boolean): MarkdownIt {
+  const md = new MarkdownIt({ html, linkify: true, typographer: false })
+  md.linkify.set({ fuzzyLink: false, fuzzyEmail: false })
+  md.use(cjkFriendlyPlugin)
+  md.use(mathPlugin)
+  md.use(inlineTagsPlugin)
+  return md
+}
+
+const markdown = parser(false)
 
 // The GUI opens the same schemes (Links.qml); anything else stays plain text.
 const LINK_SCHEMES = /^(https?|mailto):/i
@@ -39,6 +44,7 @@ const defaultLinkOpen =
   markdown.renderer.rules.link_open ??
   ((tokens, index, options, _env, self) => self.renderToken(tokens, index, options))
 markdown.renderer.rules.link_open = (tokens, index, options, env, self) => {
+  if (!markdown.validateLink(tokens[index]!.attrGet('href') ?? '')) return '<span></span>'
   addLinkAttributes(tokens[index]!)
   return defaultLinkOpen(tokens, index, options, env, self)
 }
@@ -107,4 +113,95 @@ export function renderMarkdown(source: string, dark = false): string {
   void mathEngineVersion.value
   const mathColor = dark ? colors.dark.text : colors.light.text
   return markdown.render(source, { mathColor })
+}
+
+export interface PreviewAnchor {
+  src: string
+  alt: string
+  title: string
+  outerHref?: string
+}
+
+// Parse only. Recognize HTML boundaries so attributes cannot become images, then escape
+// all raw HTML. Only the regular, scheme-restricted renderer produces the final markup.
+const preview = parser(true)
+preview.normalizeLink = (src) => src
+preview.validateLink = (src) => Boolean(src)
+preview.core.ruler.after('inline', 'escape-html', ({ tokens }) => {
+  for (const token of tokens) {
+    if (token.type === 'html_block') token.type = 'text'
+    for (const child of token.children ?? []) {
+      if (child.type === 'html_inline') child.type = 'text'
+    }
+  }
+})
+preview.core.ruler.push('task-lists', taskLists)
+preview.core.ruler.push('align-classes', alignmentClasses)
+
+export function safeLink(src: string): string | undefined {
+  const href = markdown.normalizeLink(src)
+  return markdown.validateLink(href) ? href : undefined
+}
+
+function imageText(tokens: Token[]): string {
+  return tokens.map((token) => (token.children ? imageText(token.children) : token.content)).join('')
+}
+
+function placeholder(token: Token, images: PreviewAnchor[], outerHref?: string): void {
+  const src = token.attrGet('src')
+  const alt = imageText(token.children ?? [])
+  token.type = 'text'
+  token.content = alt
+  if (!src) return
+  const index = images.length
+  images.push({ src, alt, title: token.attrGet('title') ?? '', outerHref })
+  token.type = 'html_inline'
+  const label = markdown.utils.escapeHtml(alt)
+  token.content = `<span data-preview="${index}"><span hidden>${label}</span></span>`
+}
+
+// Keep the text in a wrapped image link clickable, but never wrap a preview button in <a>.
+function prepareInline(tokens: Token[], images: PreviewAnchor[]): Token[] {
+  const result: Token[] = []
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!
+    if (token.type === 'image') placeholder(token, images)
+    if (token.type !== 'link_open') {
+      result.push(token)
+      continue
+    }
+    const href = safeLink(token.attrGet('href') ?? '')
+    if (href) token.attrSet('href', href)
+    const start = ++i
+    while (i < tokens.length && tokens[i]!.type !== 'link_close') i++
+    const contents = tokens.slice(start, i)
+    const close = tokens[i]!
+    if (href && !contents.some((child) => child.type === 'image')) {
+      result.push(token, ...contents, close)
+      continue
+    }
+    for (const child of contents) {
+      if (child.type === 'image') placeholder(child, images, href)
+      else if (href && child.nesting === 0 && child.content.trim()) {
+        result.push(token, child, close)
+        continue
+      }
+      result.push(child)
+    }
+  }
+  return result
+}
+
+export function renderPreviewMarkdown(source: string, dark: boolean, partText: string) {
+  void mathEngineVersion.value
+  const env = { mathColor: dark ? colors.dark.text : colors.light.text }
+  // Collect definitions across code and math splits, never from inside the fences.
+  if (source !== partText) preview.block.parse(partText.replace(/\r\n?/g, '\n'), preview, env, [])
+  const tokens = preview.parse(source, env)
+  const images: PreviewAnchor[] = []
+  for (const token of tokens) {
+    if (token.type === 'inline') token.children = prepareInline(token.children ?? [], images)
+  }
+  const html = markdown.renderer.render(tokens, markdown.options, env)
+  return { html, images }
 }

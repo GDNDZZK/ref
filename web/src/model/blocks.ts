@@ -14,6 +14,8 @@ export interface ImageRef {
   name: string | null
   mime: string
   size: number | null
+  token?: string
+  preview?: { messageId: string; partIndex: number; src: string }
 }
 
 // Snapshot of a session goal injected at the start of a context epoch.
@@ -51,6 +53,9 @@ export interface ReasoningBlock extends BlockBase {
 export interface MarkdownBlock extends BlockBase {
   kind: 'markdown'
   text: string
+  partIndex?: number
+  previewReady?: boolean
+  partText?: string
 }
 
 export interface CodeBlock extends BlockBase {

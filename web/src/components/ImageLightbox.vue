@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // A picture fitted to the window over a scrim (ImageBlock.qml) with prev/next, zoom, and pan.
-import { computed, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { clamp } from '../clamp.ts'
 import { Key } from '../keys.ts'
@@ -12,6 +12,7 @@ import { LIGHTBOX_MARGIN } from './toolLimits.ts'
 export interface LightboxItem {
   url: string
   caption: string
+  error?: string
 }
 
 const MIN_SCALE = 0.25
@@ -42,7 +43,7 @@ const props = withDefaults(
   }>(),
   { open: true, images: () => [], index: 0, url: '', caption: '' },
 )
-const emit = defineEmits<{ close: []; 'update:index': [index: number] }>()
+const emit = defineEmits<{ close: []; 'update:index': [index: number]; retry: [index: number] }>()
 
 const { t } = useI18n()
 
@@ -515,17 +516,32 @@ watch([() => props.open, currentIndex, () => currentItem.value?.url], () => {
   resetView()
 })
 
+const closeButton = useTemplateRef<HTMLButtonElement>('closeButton')
+let returnFocus: HTMLElement | undefined
+
+function restoreFocus(): void {
+  returnFocus?.focus({ preventScroll: true })
+  returnFocus = undefined
+}
+
 // Capture phase: the composer and the permission keys must not see these shortcuts while open.
 watch(
   () => props.open && currentItem.value !== undefined,
   (isOpen) => {
-    if (isOpen) window.addEventListener('keydown', onKeydown, true)
-    else window.removeEventListener('keydown', onKeydown, true)
+    if (isOpen) {
+      if (document.activeElement instanceof HTMLElement) returnFocus = document.activeElement
+      window.addEventListener('keydown', onKeydown, true)
+      void nextTick(() => closeButton.value?.focus({ preventScroll: true }))
+    } else {
+      window.removeEventListener('keydown', onKeydown, true)
+      restoreFocus()
+    }
   },
   { immediate: true },
 )
 
 onBeforeUnmount(() => {
+  restoreFocus()
   clearSuppressTimer()
   clearWheelGesture()
   activeTouchPointers.clear()
@@ -578,7 +594,13 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <button type="button" class="close" :aria-label="t('tool.closeImage')" @click.stop="emit('close')">
+        <button
+          ref="closeButton"
+          type="button"
+          class="close"
+          :aria-label="t('tool.closeImage')"
+          @click.stop="emit('close')"
+        >
           <AnimatedIcon name="close" />
         </button>
 
@@ -632,7 +654,13 @@ onBeforeUnmount(() => {
               @pointercancel="handlePointerEnd"
               @lostpointercapture="handlePointerEnd"
             />
-            <div v-else class="loading-placeholder">
+            <div v-else-if="currentItem.error" class="preview-error" role="status" @pointerdown.stop>
+              {{ currentItem.error }}
+              <button type="button" @click.stop="emit('retry', currentIndex)">
+                {{ t('chat.preview.retry') }}
+              </button>
+            </div>
+            <div v-else class="loading-placeholder" role="status" :aria-label="t('chat.preview.loading')">
               <Icon icon="image-20" />
             </div>
           </div>
@@ -800,6 +828,16 @@ onBeforeUnmount(() => {
 .picture.pinching,
 .picture.wheel-panning {
   transition: none;
+}
+
+.preview-error {
+  color: white;
+}
+
+.preview-error button {
+  color: inherit;
+  cursor: pointer;
+  text-decoration: underline;
 }
 
 .loading-placeholder {

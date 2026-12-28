@@ -10,7 +10,7 @@ import type { Component } from 'vue'
 import { chatScrollKey } from '../composables/chatScroll.ts'
 import { chatSessionKey } from '../composables/chatSessionContext.ts'
 import { createAppI18n } from '../i18n/index.ts'
-import { renderMarkdown } from '../markdown/markdown.ts'
+import { renderMarkdown, renderPreviewMarkdown } from '../markdown/markdown.ts'
 import { preloadMathEngine } from '../markdown/math.ts'
 import type { CompactionBlock, MarkdownBlock, ReasoningBlock, ToolBlock, UserBlock } from '../model/blocks.ts'
 import CompactionBlockView from './CompactionBlock.vue'
@@ -125,6 +125,26 @@ describe('rendered text', () => {
       expect(() => expectInert(host, payload), payload).toThrow()
       delete window.__xss
     }
+  })
+
+  it('preview inert HTML', () => {
+    const source = [
+      ...PAYLOADS,
+      '<span data-preview="4" onclick="alert(1)">fake</span>',
+      '[file](file:///fake.png) [nested][ref]',
+      '[![<img onerror=x>](./图.png)](javascript:alert(1))',
+      '[normal](https://img.example/a) ![alt](https://img.example/a)',
+      '[ref]: ./图.png',
+    ].join('\n\n')
+    const { html, images } = renderPreviewMarkdown(source, false, source)
+    const host = document.createElement('div')
+    host.innerHTML = html
+    expectInert(host, source)
+    expect(host.querySelectorAll('[data-preview]')).toHaveLength(images.length)
+    expect(host.querySelector('a[href^="file:"], a[href^="./"], a [data-preview]')).toBeNull()
+    expect(host.querySelectorAll('a[href="https://img.example/a"]')).toHaveLength(1)
+    expect(host.querySelectorAll('img:not([src^="data:image/svg+xml"])')).toHaveLength(0)
+    expect(images.find((image) => image.src === './图.png')?.outerHref).toBeUndefined()
   })
 
   it('renderMarkdown keeps HTML out', () => {

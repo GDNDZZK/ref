@@ -3,7 +3,15 @@ import type { RefApi } from '../net/api.ts'
 import { RefError } from '../net/connection.ts'
 import type { MessageLayoutMeta, Part } from '../proto/generated'
 import { ChatSession } from './chatSession.ts'
-import { assistantMessage, info, snapshot, toolPart, userMessage } from './testMessages.ts'
+import {
+  assistantMessage,
+  chatSessionWith,
+  info,
+  snapshot,
+  textPart,
+  toolPart,
+  userMessage,
+} from './testMessages.ts'
 import { DEFAULT_MESSAGE_WINDOW_SIZE } from './transcript.ts'
 
 const FRAME_WAIT_MS = 60 // the session shows changes on the next animation frame
@@ -25,6 +33,95 @@ function setup(sessionInfo = info({ id: 'ses_1' })) {
 }
 
 describe('ChatSession', () => {
+  it('preview eviction', async () => {
+    const part = textPart('![a](abc)\n\n```ts\ncode\n```\n\n![b](abc)')
+    const message = assistantMessage('a:b', [toolPart('a'), toolPart('b'), part], { time_end: 1 })
+    const response = { mime: 'image/webp', data: 'YWJj' }
+    const getImage = vi.fn().mockResolvedValue(response)
+    const attach = vi.fn().mockResolvedValue(snapshot([message]))
+    const session = chatSessionWith({ getImage, attach, detach: vi.fn() })
+    const load = (retry = false) => session.markdownImageUrl('a:b', 2, 'abc', retry)
+    const imageId = 'a:b:m2:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
+    await expect(load()).rejects.toMatchObject({ code: 'preview_unbound' })
+    await session.attach(true)
+    const blocks = session.blocks.filter((block) => block.kind === 'markdown')
+    expect(blocks.map((block) => block.partIndex)).toEqual([2, 2])
+    expect(blocks.every((block) => block.previewReady)).toBe(true)
+    await expect(session.markdownImageUrl('a:b', 0, 'abc')).rejects.toThrow()
+    await Promise.all([load(), load()])
+    expect(await load()).toBe('data:image/webp;base64,YWJj')
+    expect(getImage).toHaveBeenCalledOnce()
+    expect(getImage).toHaveBeenCalledWith('ses_1', imageId)
+    session.setInfo(info({ cwd: '/other' }))
+    getImage.mockRejectedValueOnce(new RefError('private', 'preview_busy'))
+    await expect(load()).rejects.toMatchObject({ code: 'preview_busy' })
+    await expect(load()).rejects.toMatchObject({ code: 'preview_busy' })
+    expect(getImage).toHaveBeenCalledTimes(2)
+    await load(true)
+    expect(getImage).toHaveBeenCalledTimes(3)
+    session.setInfo(info({ agent: 'other' }))
+    let finish!: (value: typeof response) => void
+    getImage.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)))
+    const stale = load()
+    session.invalidateImagePreviews()
+    await load()
+    finish({ ...response, data: 'AAAA' })
+    await expect(stale).rejects.toThrow()
+    expect(session.previewUrl(imageId)).toBe('data:image/webp;base64,YWJj')
+    session.applyEvent({ type: 'removed', message_id: 'a:b' })
+    expect(session.previewUrl(imageId)).toBeUndefined()
+    await expect(load()).rejects.toThrow()
+    await session.detach()
+    session.dispose()
+  })
+
+  it('shares preview slots but not cached images across tiles, and drops invisible work', async () => {
+    const part = textPart('![](a) ![](b) ![](c)')
+    const message = assistantMessage('m', [part], { time_end: 1 })
+    const attach = vi.fn().mockResolvedValue(snapshot([message]))
+    const getImage = vi.fn().mockResolvedValue({ mime: 'image/jpeg', data: 'AAAA' })
+    const api = { attach, getImage }
+    const a = chatSessionWith(api, 'A')
+    const b = chatSessionWith(api, 'B')
+    await Promise.all([a.attach(false), b.attach(false)])
+    const first = a.markdownImageUrl('m', 0, 'a')
+    const second = b.markdownImageUrl('m', 0, 'a')
+    const controller = new AbortController()
+    const third = a.markdownImageUrl('m', 0, 'b', false, controller.signal)
+    controller.abort()
+    await expect(third).rejects.toThrow()
+    await Promise.all([first, second])
+    expect(getImage.mock.calls.map(([sid]) => sid)).toEqual(['A', 'B'])
+    a.dispose()
+    b.dispose()
+  })
+
+  it('blocks observer previews and rejects non-image or malformed data URLs', async () => {
+    const message = assistantMessage('m', [textPart('![](a)')], { time_end: 1 })
+    const attach = vi.fn().mockResolvedValue(snapshot([message]))
+    const getImage = vi.fn()
+    const api = () => ({ getImage, attach }) as unknown as RefApi
+    let observer = true
+    const session = new ChatSession('s', {
+      api,
+      notify: vi.fn(),
+      draftRestored: vi.fn(),
+      readonly: () => observer,
+    })
+    await session.attach(true)
+    const load = () => session.markdownImageUrl('m', 0, 'a', true)
+    await expect(load()).rejects.toThrow()
+    expect(getImage).not.toHaveBeenCalled()
+    observer = false
+    getImage.mockResolvedValueOnce({ mime: 'image/svg+xml', data: 'AAAA' })
+    getImage.mockResolvedValueOnce({ mime: 'image/png', data: '?#==' })
+    getImage.mockResolvedValueOnce({ mime: 'image/png', data: 'A'.repeat(28 * 1024 * 1024) })
+    await expect(load()).rejects.toMatchObject({ code: 'preview_invalid_image' })
+    await expect(load()).rejects.toMatchObject({ code: 'preview_invalid_image' })
+    await expect(load()).rejects.toMatchObject({ code: 'preview_limit' })
+    session.dispose()
+  })
+
   it('knows what the session list says before it is attached', () => {
     const { session } = setup()
     expect(session.info?.name).toBe('test')

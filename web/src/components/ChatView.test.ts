@@ -1,11 +1,15 @@
-import { mount, type VueWrapper } from '@vue/test-utils'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { createPinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick, onMounted, shallowReactive } from 'vue'
 import { useChatScroll } from '../composables/chatScroll.ts'
 import type { ChatScroll } from '../composables/chatScroll.ts'
+import { chatSessionKey } from '../composables/chatSessionContext.ts'
 import { createAppI18n } from '../i18n/index.ts'
 import type { Activity, ChatSession } from '../model/chatSession.ts'
 import type { Block } from '../model/blocks.ts'
+import { assistantMessage, chatSessionWith, snapshot, textPart } from '../model/testMessages.ts'
+import { RefError } from '../net/connection.ts'
 import ChatView from './ChatView.vue'
 
 interface ResizeEntryStub {
@@ -163,7 +167,73 @@ describe('ChatView scroll geometry', () => {
   afterEach(() => {
     vi.useRealTimers()
     vi.restoreAllMocks()
+    vi.unstubAllGlobals()
     globalThis.ResizeObserver = originalResizeObserver
+  })
+
+  it('preview lightbox', async () => {
+    vi.useRealTimers()
+    const observers = new Map<Element, (visible: boolean) => void>()
+    class Observer {
+      readonly callback: (entries: { isIntersecting: boolean }[]) => void
+      constructor(callback: Observer['callback']) {
+        this.callback = callback
+      }
+      observe(target: Element): void {
+        observers.set(target, (visible) => this.callback([{ isIntersecting: visible }]))
+      }
+      disconnect(): void {
+        observers.clear()
+      }
+    }
+    vi.stubGlobal('IntersectionObserver', Observer)
+    const text = '[![one](a)](https://page.example/) ![two](a) ![three](b)'
+    const message = assistantMessage('m', [textPart(text)], { time_end: 1 })
+    const getImage = vi.fn().mockResolvedValue({ mime: 'image/gif', data: 'R0lGODlh' })
+    const session = chatSessionWith({ getImage, attach: vi.fn().mockResolvedValue(snapshot([message])) })
+    await session.attach(true)
+    const wrapper = mount(ChatView, {
+      props: { session },
+      attachTo: document.body,
+      global: {
+        plugins: [createPinia(), createAppI18n(['en'])],
+        provide: { [chatSessionKey as symbol]: session },
+        stubs: { MetaRow: true },
+      },
+    })
+    await flushPromises()
+    const placeholders = wrapper.element.querySelectorAll('.inline-preview')
+    expect(placeholders).toHaveLength(3)
+    expect(getImage).not.toHaveBeenCalled()
+    observers.get(placeholders[1]!)!(true)
+    await flushPromises()
+    expect(getImage).toHaveBeenCalledOnce()
+    expect(placeholders[0]!.querySelector('a')?.href).toBe('https://page.example/')
+    const thumb = placeholders[1]!.querySelector<HTMLButtonElement>('button.preview-thumb')!
+    thumb.focus()
+    thumb.click()
+    await flushPromises()
+    const counter = () => document.body.querySelector('.scrim .counter')?.textContent?.trim()
+    expect(counter()).toBe('2 / 3')
+    expect(getImage).toHaveBeenCalledOnce()
+    getImage.mockRejectedValueOnce(new RefError('never show this', 'preview_timeout'))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' }))
+    await flushPromises()
+    expect(counter()).toBe('3 / 3')
+    expect(document.body.textContent).not.toContain('never show this')
+    const retry = document.querySelector<HTMLButtonElement>('.scrim .preview-error button')!
+    retry.click()
+    await flushPromises()
+    expect(getImage).toHaveBeenCalledTimes(3)
+    expect(document.querySelector('.scrim img')?.getAttribute('src')).toBe('data:image/gif;base64,R0lGODlh')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await nextTick()
+    expect(document.activeElement).toBe(thumb)
+    session.invalidateImagePreviews()
+    await flushPromises()
+    expect(wrapper.element.querySelector('.inline-preview img')).toBeNull()
+    wrapper.unmount()
+    session.dispose()
   })
 
   it.each<Activity>(['thinking', 'running', 'compacting', 'waiting_permission', 'waiting_question', 'idle'])(

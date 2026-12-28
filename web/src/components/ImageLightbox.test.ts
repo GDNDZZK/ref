@@ -16,6 +16,25 @@ describe('ImageLightbox', () => {
     document.body.innerHTML = ''
   })
 
+  it('retry selected image', async () => {
+    const images = [
+      { url: '', caption: 'a' },
+      { url: '', caption: 'b', error: 'Image unavailable' },
+    ]
+    const wrapper = mount(ImageLightbox, {
+      props: { images, index: 1 },
+      attachTo: document.body,
+      global: { plugins: [createAppI18n(['en'])] },
+    })
+    const retry = document.body.querySelector<HTMLButtonElement>('.preview-error button')!
+    retry.click()
+    expect(wrapper.emitted('retry')).toEqual([[1]])
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft' }))
+    await nextTick()
+    expect(document.body.querySelector('.loading-placeholder')).not.toBeNull()
+    wrapper.unmount()
+  })
+
   it('prevents wheel events on the lightbox scrim and image from scrolling behind it and zooms', async () => {
     const wrapper = mount(ImageLightbox, {
       props: { url: 'https://example.invalid/pic.png', caption: 'pic' },

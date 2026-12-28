@@ -59,6 +59,7 @@ export async function boot(): Promise<StartupError | undefined> {
       return
     }
     if (frame.kind === 'config_changed') {
+      workspace.invalidateImagePreviews()
       if (connection.readonly) return
       const disposition = connection.noteConfigChanged()
       if (disposition === 'external') {

@@ -1810,6 +1810,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
+  function invalidateImagePreviews(): void {
+    for (const session of chats.values()) session.invalidateImagePreviews()
+  }
+
   function resetForBackendSwitch(options: { resetMode?: boolean } = {}): void {
     latestOpen++
     latestOpenTarget = undefined
@@ -2106,6 +2110,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     mergeGroups,
     restoreGroup,
     restoreGroupMember,
+    invalidateImagePreviews,
     resetForBackendSwitch,
     restoreOffer,
     answeringRestore,
