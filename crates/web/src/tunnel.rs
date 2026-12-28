@@ -120,22 +120,50 @@ pub async fn ws_handler(State(state): State<Arc<AppState>>, req: Request) -> Res
         return text_response(StatusCode::FORBIDDEN, "Forbidden: origin not allowed\n");
     };
     let Ok(permit) = state.handshakes.clone().try_acquire_owned() else {
-        return text_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Too many connections are starting\n",
-        );
+        return unavailable();
     };
-    let (response, pending) = match ws::prepare_upgrade(req, pre_auth_config()) {
+    let upgrade = match ws::prepare_upgrade(req, pre_auth_config()) {
         Ok(pair) => pair,
         Err((status, message)) => return text_response(status, message),
     };
-    let tunnels = state.tunnels.clone();
-    tunnels.spawn(async move {
-        if let Some(browser) = pending.finish().await {
-            tunnel(state, browser, permit, origin).await;
+    register_upgrade(state, upgrade, permit, origin)
+}
+
+fn unavailable() -> Response {
+    text_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Too many connections are starting\n",
+    )
+}
+
+fn register_upgrade(
+    state: Arc<AppState>,
+    (response, pending): (Response, ws::PendingUpgrade),
+    permit: OwnedSemaphorePermit,
+    origin: String,
+) -> Response {
+    let tab = state.clone();
+    let task = async move {
+        if let Some(browser) = wait_upgrade(&tab.shutdown, pending.finish()).await {
+            tunnel(tab, browser, permit, origin).await;
         }
-    });
-    response
+    };
+    if state.tunnels.try_spawn(&state.shutdown, task) {
+        response
+    } else {
+        unavailable()
+    }
+}
+
+async fn wait_upgrade(
+    shutdown: &CancellationToken,
+    finish: impl Future<Output = Option<BrowserSocket>>,
+) -> Option<BrowserSocket> {
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => None,
+        browser = finish => browser,
+    }
 }
 
 /// What sealed frame 0 tells the page (it replaces the former `GET /api/info`).
@@ -1004,6 +1032,7 @@ mod tests {
     use crate::channel::{SALT_LEN, auth_json, parse_hello};
     use crate::guard::HostPolicy;
     use crate::key::Key;
+    use crate::routes::TunnelGroup;
     use crate::upstream::Upstream;
     use axum::Router;
     use axum::routing::get;
@@ -1012,7 +1041,6 @@ mod tests {
     use tokio::sync::oneshot;
     use tokio::time::timeout;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
-    use tokio_util::task::TaskTracker;
 
     const TEST_HEARTBEAT: Heartbeat = Heartbeat {
         ping_interval: Duration::from_millis(50),
@@ -1090,7 +1118,7 @@ mod tests {
             upstream: Upstream::explicit(upstream_url, None, None),
             heartbeat: TEST_HEARTBEAT,
             shutdown: CancellationToken::new(),
-            tunnels: TaskTracker::new(),
+            tunnels: TunnelGroup::new(),
         }
     }
 
@@ -1243,18 +1271,20 @@ mod tests {
     type TestPipe = tokio::io::Join<tokio::io::DuplexStream, tokio::io::DuplexStream>;
     type TestPage = tokio_tungstenite::WebSocketStream<TestPipe>;
 
-    // A single byte of any server frame (even Ping) proves the write is pending.
-    async fn narrow_page(state: Arc<AppState>) -> TestPage {
+    async fn test_upgrade<F>(
+        window: usize,
+        handler: impl Fn(Request) -> F + Send + 'static,
+    ) -> Result<TestPage, WsError>
+    where
+        F: Future<Output = Response> + Send + 'static,
+    {
         let (up_read, up_write) = tokio::io::duplex(FAST_BYTES);
-        let (down_read, down_write) = tokio::io::duplex(1);
+        let (down_read, down_write) = tokio::io::duplex(window);
         let server = tokio::io::join(up_read, down_write);
         tokio::spawn(async move {
             let service = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
-                let state = state.clone();
-                async move {
-                    let req = req.map(|_| axum::body::Body::empty());
-                    Ok::<_, std::convert::Infallible>(ws_handler(State(state), req).await)
-                }
+                let response = handler(req.map(|_| axum::body::Body::empty()));
+                async move { Ok::<_, std::convert::Infallible>(response.await) }
             });
             hyper::server::conn::http1::Builder::new()
                 .serve_connection(hyper_util::rt::TokioIo::new(server), service)
@@ -1269,8 +1299,14 @@ mod tests {
         let client = tokio::io::join(down_read, up_write);
         tokio_tungstenite::client_async(request, client)
             .await
+            .map(|(page, _)| page)
+    }
+
+    // A single byte of any server frame (even Ping) proves the write is pending.
+    async fn narrow_page(state: Arc<AppState>) -> TestPage {
+        test_upgrade(1, move |req| ws_handler(State(state.clone()), req))
+            .await
             .unwrap()
-            .0
     }
 
     async fn sealed_reply(page: &mut TestPage, opener: &mut Opener) -> serde_json::Value {
@@ -1452,6 +1488,111 @@ mod tests {
         timeout(Heartbeat::DEFAULT.ping_interval, blocked_upstream_write())
             .await
             .unwrap();
+    }
+
+    async fn pause_registration(state: Arc<AppState>, registered: bool) {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let http = state.clone();
+        let paused = barrier.clone();
+        let request = test_upgrade(PRE_AUTH_BUFFER, move |req| {
+            let state = http.clone();
+            let barrier = paused.clone();
+            async move {
+                let permit = state.handshakes.clone().try_acquire_owned().unwrap();
+                let upgrade = ws::prepare_upgrade(req, pre_auth_config()).unwrap();
+                let origin = format!("http://{LOOPBACK}");
+                let register = || register_upgrade(state, upgrade, permit, origin);
+                let pause = async {
+                    barrier.wait().await;
+                    barrier.wait().await;
+                };
+                if registered {
+                    let response = register();
+                    // Hyper cannot finish the upgrade until we return this 101.
+                    pause.await;
+                    response
+                } else {
+                    pause.await;
+                    register()
+                }
+            }
+        });
+        let shutdown = async {
+            barrier.wait().await;
+            assert_eq!(state.handshakes.available_permits(), MAX_HANDSHAKES - 1);
+            assert_eq!(state.tunnels.is_empty(), !registered);
+            state.shutdown.cancel();
+            state.tunnels.close();
+            state.tunnels.wait().await;
+            assert!(state.tunnels.is_empty());
+            let free = if registered {
+                MAX_HANDSHAKES
+            } else {
+                MAX_HANDSHAKES - 1
+            };
+            assert_eq!(state.handshakes.available_permits(), free);
+            barrier.wait().await;
+        };
+        let (response, ()) = tokio::join!(request, shutdown);
+        match response {
+            Ok(_) if registered => {}
+            Err(WsError::Http(response)) if !registered => {
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            }
+            _ => panic!("wrong upgrade decision"),
+        }
+    }
+
+    #[tokio::test]
+    async fn upgrade_registration_is_fenced() {
+        let stop = CancellationToken::new();
+        let (started, waiting) = oneshot::channel();
+        let pending = async {
+            started.send(()).unwrap();
+            std::future::pending().await
+        };
+        let cancel = async {
+            waiting.await.unwrap();
+            stop.cancel();
+        };
+        let interrupted = async { tokio::join!(wait_upgrade(&stop, pending), cancel) };
+        let (socket, ()) = timeout(WAIT, interrupted).await.unwrap();
+        assert!(socket.is_none());
+        let never = async { panic!("upgrade polled after shutdown") };
+        assert!(wait_upgrade(&stop, never).await.is_none());
+
+        let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        for registered in [false, true] {
+            let state = Arc::new(test_state(url.clone()));
+            timeout(WAIT, pause_registration(state.clone(), registered))
+                .await
+                .unwrap();
+            assert!(state.tunnels.is_empty());
+            assert_eq!(state.handshakes.available_permits(), MAX_HANDSHAKES);
+            assert_eq!(state.active.available_permits(), MAX_ACTIVE);
+        }
+
+        let state = Arc::new(test_state(url));
+        let mut page = timeout(WAIT, narrow_page(state.clone())).await.unwrap();
+        let hello = timeout(WAIT, page.next()).await.unwrap().unwrap().unwrap();
+        assert!(hello.is_text());
+        state.shutdown.cancel();
+        state.tunnels.close();
+        let close = timeout(WAIT, page.next()).await.unwrap().unwrap().unwrap();
+        let UpMessage::Close(Some(frame)) = close else {
+            panic!("upgraded page lost shutdown close");
+        };
+        assert_eq!(u16::from(frame.code), CLOSE_GOING_AWAY);
+        timeout(WAIT, state.tunnels.wait()).await.unwrap();
+        assert!(state.tunnels.is_empty());
+        assert_eq!(state.handshakes.available_permits(), MAX_HANDSHAKES);
+        assert_eq!(state.active.available_permits(), MAX_ACTIVE);
+        assert!(
+            timeout(TEST_HEARTBEAT.ping_interval, listener.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

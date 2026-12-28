@@ -349,6 +349,121 @@ async fn active_slots_are_separate_from_handshakes() {
 }
 
 #[cfg(target_os = "linux")]
+async fn racing_upgrade(stream: &mut tokio::net::TcpStream) {
+    use tokio::io::AsyncReadExt as _;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    let mut bytes = Vec::new();
+    if let Err(e) = stream.read_to_end(&mut bytes).await {
+        assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+    // HTTP can drop an unfinished request before it reaches the handler.
+    if bytes.is_empty() || bytes.starts_with(b"HTTP/1.1 503 ") {
+        return;
+    }
+    assert!(bytes.starts_with(b"HTTP/1.1 101 "));
+    let start = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    if start == bytes.len() {
+        // Registration succeeded but cancellation won before OnUpgrade.
+        return;
+    }
+    let mut socket = tokio_tungstenite::WebSocketStream::from_partially_read(
+        stream,
+        bytes.split_off(start),
+        Role::Client,
+        None,
+    )
+    .await;
+    let first = socket.next().await.unwrap().unwrap();
+    let close = if let Message::Text(hello) = first {
+        assert!(channel::parse_hello(&hello).is_some());
+        socket.next().await.unwrap().unwrap()
+    } else {
+        first
+    };
+    let Message::Close(Some(frame)) = close else {
+        panic!("unexpected handshake frame during shutdown");
+    };
+    assert_eq!(frame.code, CloseCode::Away);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn shutdown_racing_http_upgrade() {
+    use std::io::ErrorKind;
+    use tokio::io::AsyncWriteExt as _;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::timeout;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    let env = Env::new("upgrade-stop");
+    let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let url = format!("ws://{}/", listener.local_addr().unwrap());
+    let mut web = env.start(&["--server", &url]).await;
+    let accept = async {
+        let tcp = listener.accept().await.unwrap().0;
+        tokio_tungstenite::accept_async(tcp).await.unwrap()
+    };
+    let (mut live, backend) = tokio::join!(web.channel(), timeout(STEP_TIMEOUT, accept));
+    let mut backend = backend.unwrap();
+    let request = format!(
+        "GET /ws HTTP/1.1\r\nHost: {LOOPBACK}:{}\r\nOrigin: {}\r\n\
+         Connection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n",
+        web.port,
+        web.origin()
+    );
+    let mut racing = Vec::new();
+    for _ in 0..MAX_HANDSHAKES {
+        let mut tcp = TcpStream::connect((LOOPBACK, web.port)).await.unwrap();
+        tcp.set_nodelay(true).unwrap();
+        tcp.write_all(request.as_bytes()).await.unwrap();
+        racing.push(tcp);
+    }
+    let mut signed_out = web.ws().await;
+    let hello = next_text(&mut signed_out).await;
+    assert!(channel::parse_hello(&hello).is_some());
+    let pid = web.pid();
+    let record = env.state_dir().join(format!("web/instances/{pid}.json"));
+    assert!(record.exists());
+    for (index, tcp) in racing.iter_mut().enumerate() {
+        if index == MAX_HANDSHAKES / 2 {
+            assert!(ref_sys::terminate(pid));
+        }
+        if let Err(e) = tcp.write_all(b"\r\n").await {
+            assert!(index >= MAX_HANDSHAKES / 2);
+            assert!(matches!(
+                e.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+            ));
+        }
+    }
+    assert!(web.wait_exit().await.success());
+    assert!(!record.exists());
+    let warnings = web.stderr();
+    assert!(!warnings.contains("HTTP drain timed out"));
+    assert!(!warnings.contains("some tabs did not close"));
+    let going_away = (
+        u16::from(CloseCode::Away),
+        "ref-web is shutting down".to_owned(),
+    );
+    assert_eq!(live.next_close().await, going_away);
+    let Message::Close(Some(frame)) = next_message(&mut signed_out).await else {
+        panic!("waiting tab missed shutdown close");
+    };
+    assert_eq!(frame.code, CloseCode::Away);
+    let closed = timeout(STEP_TIMEOUT, backend.next()).await.unwrap();
+    assert!(matches!(closed, Some(Ok(Message::Close(_)))));
+    assert!(timeout(SETTLE, listener.accept()).await.is_err());
+    for tcp in &mut racing {
+        timeout(STEP_TIMEOUT, racing_upgrade(tcp)).await.unwrap();
+    }
+    let err = TcpStream::connect((LOOPBACK, web.port)).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn idle_sigterm_needs_no_drain_timeout() {
     let env = Env::new("idle-stop");

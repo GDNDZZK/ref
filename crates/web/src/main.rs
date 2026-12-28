@@ -28,12 +28,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
 
 use crate::guard::HostPolicy;
 use crate::image_get::ImageStore;
 use crate::key::Key;
-use crate::routes::{AppState, ClientAddr};
+use crate::routes::{AppState, ClientAddr, TunnelGroup};
 use crate::tunnel::{HANDSHAKE_TIMEOUT, Heartbeat, MAX_ACTIVE, MAX_HANDSHAKES};
 use crate::upstream::Upstream;
 
@@ -296,7 +295,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         upstream,
         heartbeat: Heartbeat::DEFAULT,
         shutdown: shutdown.clone(),
-        tunnels: TaskTracker::new(),
+        tunnels: TunnelGroup::new(),
     });
     let cleanup = tokio::spawn(state.images.clone().cleanup(shutdown.clone()));
     let app = routes::router(state.clone()).into_make_service_with_connect_info::<ClientAddr>();
@@ -322,7 +321,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
 async fn drain_server(
     serve: impl Future<Output = std::io::Result<()>>,
     shutdown: &CancellationToken,
-    tunnels: &TaskTracker,
+    tunnels: &TunnelGroup,
 ) -> std::io::Result<()> {
     tokio::pin!(serve);
     let finished = tokio::select! {
@@ -342,7 +341,13 @@ async fn drain_server(
         }
     };
     let (result, closed) = tokio::join!(http, tokio::time::timeout_at(deadline, tunnels.wait()));
-    if closed.is_err() {
+    let mut tab_timeout = closed.is_err();
+    if !tab_timeout && !tunnels.is_empty() {
+        tab_timeout = tokio::time::timeout_at(deadline, tunnels.wait())
+            .await
+            .is_err();
+    }
+    if tab_timeout || !tunnels.is_empty() {
         say_err!("some tabs did not close in time");
     }
     result.unwrap_or_else(|| {
@@ -448,7 +453,7 @@ mod tests {
             if already_cancelled {
                 shutdown.cancel();
             }
-            let tunnels = TaskTracker::new();
+            let tunnels = TunnelGroup::new();
             let server = async {
                 tokio::task::yield_now().await;
                 Err(std::io::Error::other("synthetic serve failure"))
@@ -458,6 +463,68 @@ mod tests {
             assert!(tunnels.is_closed());
             assert_eq!(error.to_string(), "synthetic serve failure");
         }
+    }
+
+    async fn stalled_drain(http: bool, tab: bool) {
+        let shutdown = CancellationToken::new();
+        let tunnels = TunnelGroup::new();
+        let (release, held) = tokio::sync::oneshot::channel();
+        if tab {
+            assert!(tunnels.try_spawn(&shutdown, async move {
+                held.await.unwrap();
+            }));
+        }
+        shutdown.cancel();
+        let server = async {
+            if http {
+                std::future::pending().await
+            } else {
+                Err(std::io::Error::other("serve failed during drain"))
+            }
+        };
+        let started = tokio::time::Instant::now();
+        let result = drain_server(server, &shutdown, &tunnels).await;
+        assert!(started.elapsed() >= TUNNEL_CLOSE_GRACE);
+        assert!(tunnels.is_closed());
+        assert_eq!(tunnels.is_empty(), !tab);
+        if http {
+            result.unwrap();
+        } else {
+            assert_eq!(result.unwrap_err().to_string(), "serve failed during drain");
+        }
+        if tab {
+            release.send(()).unwrap();
+            tunnels.wait().await;
+        }
+        assert!(tunnels.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_fences_late_upgrades_at_one_deadline() {
+        let shutdown = CancellationToken::new();
+        let tunnels = TunnelGroup::new();
+        shutdown.cancel();
+        assert!(!tunnels.try_spawn(&shutdown, async { panic!("cancelled admission") }));
+        let late_http = async {
+            tunnels.wait().await;
+            assert!(tunnels.is_closed() && tunnels.is_empty());
+            let live = CancellationToken::new();
+            assert!(!tunnels.try_spawn(&live, async { panic!("late admission") }));
+            Ok(())
+        };
+        drain_server(late_http, &shutdown, &tunnels).await.unwrap();
+        assert!(tunnels.is_empty());
+
+        let cases = async {
+            tokio::join!(
+                stalled_drain(true, false),
+                stalled_drain(false, true),
+                stalled_drain(true, true),
+            );
+        };
+        tokio::time::timeout(TUNNEL_CLOSE_GRACE + TUNNEL_CLOSE_GRACE / 2, cases)
+            .await
+            .expect("HTTP and tabs must not get consecutive grace periods");
     }
 
     #[test]

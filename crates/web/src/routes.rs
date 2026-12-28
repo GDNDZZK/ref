@@ -1,7 +1,7 @@
 //! HTTP routes: the ping, WebSocket, leased images and embedded frontend.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Json;
@@ -58,7 +58,53 @@ pub struct AppState {
     pub shutdown: CancellationToken,
     /// Open tunnels: an upgraded connection is no longer tracked by the HTTP server, so
     /// shutdown waits for them here to let each tab receive its close frame.
-    pub tunnels: TaskTracker,
+    pub(crate) tunnels: TunnelGroup,
+}
+
+/// TaskTracker::close alone still permits new tasks after an empty wait.
+pub(crate) struct TunnelGroup {
+    gate: Mutex<()>,
+    tracker: TaskTracker,
+}
+
+impl TunnelGroup {
+    pub(crate) fn new() -> Self {
+        Self {
+            gate: Mutex::new(()),
+            tracker: TaskTracker::new(),
+        }
+    }
+
+    pub(crate) fn try_spawn(
+        &self,
+        shutdown: &CancellationToken,
+        task: impl Future<Output = ()> + Send + 'static,
+    ) -> bool {
+        let _gate = self.gate.lock().unwrap();
+        if shutdown.is_cancelled() || self.tracker.is_closed() {
+            return false;
+        }
+        self.tracker.spawn(task);
+        true
+    }
+
+    pub(crate) fn close(&self) {
+        let _gate = self.gate.lock().unwrap();
+        self.tracker.close();
+    }
+
+    pub(crate) async fn wait(&self) {
+        self.tracker.wait().await;
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.tracker.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.tracker.is_closed()
+    }
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
