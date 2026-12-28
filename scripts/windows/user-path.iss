@@ -51,6 +51,8 @@ function PathQueryDevice(Device, Buffer: String; Capacity: Cardinal): Cardinal;
   external 'QueryDosDeviceW@kernel32.dll stdcall setuponly';
 function PathDriveType(Root: String): Cardinal;
   external 'GetDriveTypeW@kernel32.dll stdcall setuponly';
+function PathShortName(LongName, Buffer: String; Capacity: Cardinal): Cardinal;
+  external 'GetShortPathNameW@kernel32.dll stdcall uninstallonly';
 #ifndef RefSetupTest
 function PathCurrentProcess: NativeInt;
   external 'GetCurrentProcess@kernel32.dll stdcall';
@@ -404,18 +406,42 @@ begin
   if Length(Result.Added) > 0 then PersistentPath(Result.After, MachinePath);
 end;
 
+function PathMatchesRef(Entry: String; const LongParts, ShortParts: TArrayOfString): Boolean;
+var
+  Parts: TArrayOfString;
+  I: Integer;
+begin
+  Result := False;
+  Parts := StringSplit(NormalizeEntry(Entry, False), ['\'], stAll);
+  if Length(Parts) <> Length(LongParts) then Exit;
+  for I := 0 to Length(Parts) - 1 do
+    if not PathSame(Parts[I], LongParts[I]) and not PathSame(Parts[I], ShortParts[I]) then Exit;
+  Result := True;
+end;
+
 { Return a raw offset, zero if absent, or -1 for an ambiguous/rewritten entry.
   Expanded directories can disprove ownership but can never establish it. }
 function PathRefOffset(const Current: TPathValue; Expected: String): Integer;
 var
-  Entries: TArrayOfString;
+  Entries, LongParts, ShortParts: TArrayOfString;
+  Buffer: String;
+  Size: Cardinal;
   I, Matches: Integer;
 begin
+  { Only query the verified launcher directory, never a directory from PATH. }
+  if Expected <> ExpandConstant('{app}\.ref-setup\bin') then PathInvalid;
+  SetLength(Buffer, PathMaxUnits);
+  Size := PathShortName(Expected, Buffer, PathMaxUnits);
+  if (Size = 0) or (Size >= PathMaxUnits) then PathInvalid;
+  LongParts := StringSplit(Expected, ['\'], stAll);
+  ShortParts := StringSplit(Copy(Buffer, 1, Size), ['\'], stAll);
+  if Length(LongParts) <> Length(ShortParts) then PathInvalid;
+
   Result := Pos(';' + Expected + ';', ';' + Current.Raw + ';');
   Entries := StringSplit(PathEffective(Current, True), [';'], stExcludeEmpty);
   Matches := 0;
   for I := 0 to Length(Entries) - 1 do
-    if PathSame(NormalizeEntry(Entries[I], False), Expected) then Inc(Matches);
+    if PathMatchesRef(Entries[I], LongParts, ShortParts) then Inc(Matches);
   if Result = 0 then begin
     if Matches <> 0 then Result := -1;
   end else if Matches <> 1 then Result := -1;
