@@ -14024,6 +14024,177 @@ fn observer_readonly_hello_forces_locked_split_and_zero_forbidden_rpcs() {
 }
 
 #[test]
+fn observer_snapshot_precedes_warning_and_reset() {
+    use crate::app::Pending;
+    use crate::net::NetEvent;
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut app = App::new(Client::new(tx), TEST_CWD.into(), InitPlan::default());
+    let live = bg_session(TEST_SESSION, "worker", SessionStatus::Idle, 1);
+    let event = |event| {
+        NetEvent::Frame(ServerFrame::Event {
+            session_id: TEST_SESSION.into(),
+            event,
+        })
+    };
+    let error = |text: &str| event(SessionEvent::Error { text: text.into() });
+    let kept = msg("keep", Role::User, MessageSource::Human, 1, "kept row");
+    let reset = || {
+        event(SessionEvent::Reset {
+            messages: vec![kept.clone()],
+            more_before: true,
+            total_messages: 2,
+            start_seq: 1,
+            layout_metas: vec![],
+            last_compaction_seq: None,
+        })
+    };
+    let mut removed = msg("drop", Role::User, MessageSource::Human, 2, "removed row");
+    removed.parts.push(Part::Image {
+        name: Some("sample.png".into()),
+        image: ImageData {
+            id: Some("drop:1:0".into()),
+            mime: "image/png".into(),
+            size: Some(12),
+            data: String::new(),
+        },
+    });
+    let mut messages = vec![kept.clone()];
+    messages.extend(long_transcript("middle", 10));
+    messages.push(removed);
+    let mut snapshot = observer_snapshot(live.clone(), messages);
+    snapshot.start_seq = 1;
+    snapshot.more_before = true;
+    snapshot.total_messages += 1;
+
+    for reconnect in [false, true] {
+        if reconnect {
+            app.on_net(NetEvent::Disconnected("offline".into()));
+        }
+        app.on_net(NetEvent::Connected {
+            readonly: true,
+            restore_offer: None,
+        });
+        app.on_net(NetEvent::Frame(ServerFrame::Sessions {
+            sessions: vec![live.clone()],
+        }));
+        let mut attach = None;
+        for frame in drain_requests(&mut rx) {
+            match frame.req {
+                Request::ListSessions | Request::WatchAll { enabled: true } => {}
+                Request::Attach {
+                    session_id,
+                    foreground: false,
+                    goal: None,
+                    ..
+                } if session_id == TEST_SESSION => {
+                    assert!(attach.is_none(), "duplicate attach");
+                    attach = Some(frame.id.expect("missing request id"));
+                }
+                _ => panic!("unexpected observer request"),
+            }
+        }
+        let id = attach.expect("missing attach");
+        assert!(matches!(
+            app.pending.get(&id),
+            Some(Pending::Attach { sid, fg: false }) if sid == TEST_SESSION
+        ));
+        assert_eq!(app.views[TEST_SESSION].loaded, reconnect);
+        let before = app.views[TEST_SESSION].history_gen;
+        if !reconnect {
+            // Old order: neither event is buffered while the initial reply is pending.
+            app.on_net(error("early"));
+            app.on_net(reset());
+            assert!(app.toasts.items.is_empty());
+            assert_eq!(app.views[TEST_SESSION].history_gen, before);
+        }
+        app.on_net(NetEvent::Frame(ServerFrame::Response {
+            id,
+            ok: true,
+            result: json!({"snapshot": snapshot}),
+            error: None,
+            code: None,
+        }));
+        assert!(!app.pending.contains_key(&id));
+        let view = &app.views[TEST_SESSION];
+        assert!(view.loaded && !view.foreground && view.history_gen > before);
+        assert!(view.last_message().is_some_and(|m| {
+            m.id == "drop"
+                && matches!(
+                    m.parts.last(),
+                    Some(Part::Image { image, .. })
+                        if image.id.as_deref() == Some("drop:1:0") && image.data.is_empty()
+                )
+        }));
+        if !reconnect {
+            assert!(view.error.is_none());
+        }
+        let generation = view.history_gen;
+        if reconnect {
+            // Two Error events compete for one tail slot, even if both toasts survive.
+            app.on_net(error("conflict only"));
+            app.on_net(error("barrier only"));
+            app.toasts.items.clear();
+            let (_, screen) = render(&mut app, 120, 32);
+            assert!(screen.contains("barrier only") && !screen.contains("conflict only"));
+        }
+        let warning = if reconnect {
+            "Save conflict. History barrier."
+        } else {
+            "History barrier."
+        };
+        app.on_net(error(warning));
+        assert!(app.views[TEST_SESSION].error.as_deref() == Some(warning));
+        assert!(app.toasts.items.iter().any(|t| t.text.contains(warning)));
+        // The transcript must show the entire warning without the background toast.
+        app.toasts.items.clear();
+        app.zoom(TEST_SESSION);
+        let (_, screen) = render(&mut app, 120, 32);
+        assert!(screen.contains(warning));
+        assert!(screen.contains("removed row") && screen.contains("sample.png"));
+
+        scroll_to_top_and_load_older(&mut app);
+        let (page, start, end) = range_request(&app).expect("missing older page");
+        assert_eq!((start, end), (0, 1));
+        let requests = drain_requests(&mut rx);
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].id == Some(page));
+        assert!(matches!(
+            &requests[0].req,
+            Request::Messages { session_id, before: Some(anchor), .. }
+                if session_id == TEST_SESSION && anchor == &kept.id
+        ));
+        // Same first id and page boundary: the intervening Reset invalidates this reply.
+        app.on_net(reset());
+        assert!(app.views[TEST_SESSION].history_gen > generation);
+        respond_to_range(
+            &mut app,
+            page,
+            json!({
+                "messages": [msg("late", Role::User, MessageSource::Human, 0, "late row")],
+                "start_seq": 0, "end_seq": 1, "more_before": false,
+            }),
+        );
+        assert!(!app.pending.contains_key(&page));
+        let view = app.views.get_mut(TEST_SESSION).expect("observer view");
+        assert_eq!((view.loaded_start, view.total_messages), (1, 2));
+        assert!(matches!(view.messages.as_slice(), [only] if only.id == kept.id));
+        assert!(
+            !view.messages[0]
+                .parts
+                .iter()
+                .any(|p| matches!(p, Part::Image { .. }))
+        );
+        view.chat.scroll_to_bottom(false);
+        let (_, screen) = render(&mut app, 120, 32);
+        assert!(screen.contains("kept row"));
+        assert!(!screen.contains("removed row") && !screen.contains("sample.png"));
+        assert!(!screen.contains("late row"));
+        assert!(drain_requests(&mut rx).is_empty());
+    }
+}
+
+#[test]
 fn observer_zoom_hides_composer_and_exits_on_esc_or_session_close() {
     let s1 = bg_session("ses_1", "alpha", SessionStatus::Idle, 1);
     let s2 = bg_session("ses_2", "beta", SessionStatus::Busy, 0);
