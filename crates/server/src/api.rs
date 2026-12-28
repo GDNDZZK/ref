@@ -1116,6 +1116,21 @@ async fn filter_live_sessions(
         .collect())
 }
 
+fn attach_warning(conn: &Conn, readonly: bool, sid: &str, text: &str) {
+    let frame = if readonly {
+        ref_proto::ServerFrame::Event {
+            session_id: sid.into(),
+            event: ref_proto::SessionEvent::Error { text: text.into() },
+        }
+    } else {
+        ref_proto::ServerFrame::Toast {
+            level: ref_proto::ToastLevel::Warn,
+            text: text.into(),
+        }
+    };
+    conn.send(frame);
+}
+
 /// Attaches the connection to a session (loading it if needed) and returns its snapshot.
 async fn attach(
     hub: &Arc<Hub>,
@@ -1149,10 +1164,16 @@ async fn attach(
     let foreground = if readonly { false } else { foreground };
     let (snapshot, goal_changed) = {
         let mut st = s.lock();
+        if !same_live(hub, &s, &st) || conn.kill.is_cancelled() || conn.lock().readonly != readonly {
+            return Err("Session is no longer available.".into());
+        }
         let mut goal_changed = false;
         if let Some(next) = next_goal
             && st.info.goal != next
         {
+            if st.text_base.conflicted() {
+                return Err(crate::ops::SAVE_CONFLICT.into());
+            }
             st.info.goal = next;
             if st.info.goal.is_some() {
                 st.force_persist = true;
@@ -1173,8 +1194,14 @@ async fn attach(
         if !readonly {
             hub.emit_info(&st);
         }
+        if st.history_barrier {
+            attach_warning(conn, readonly, &session_id, HISTORY_BARRIER);
+        }
+        if st.text_base.conflicted() {
+            attach_warning(conn, readonly, &session_id, crate::ops::SAVE_CONFLICT);
+        }
         let total_messages = st.window_start_seq + st.messages.len() as u64;
-        let (messages, _) = crate::session::page(&st.messages, st.messages.len(), limit);
+        let messages = st.display_page(limit);
         let start_seq = total_messages.saturating_sub(messages.len() as u64);
         let more_before = start_seq > 0;
         let mut queued: Vec<Message> = st.queue.iter().cloned().collect();
@@ -1203,6 +1230,33 @@ async fn attach(
     Ok(json!({ "snapshot": snapshot }))
 }
 
+/// Only Messages.before may resolve a synthetic anchor. The display projection
+/// mints that id exclusively for an existing damaged row at the given sequence.
+fn disk_anchor(
+    store: &crate::store::Store,
+    sid: &str,
+    id: &str,
+    window: u64,
+) -> Result<u64, &'static str> {
+    let seq = if let Some(raw) = id.strip_prefix("history-gap@") {
+        let seq = raw.parse::<u64>().map_err(|_| MESSAGE_GONE)?;
+        if raw != seq.to_string() {
+            return Err(MESSAGE_GONE);
+        }
+        seq
+    } else {
+        store.message_seq(sid, id).map_err(|_| MESSAGE_GONE)?.ok_or(MESSAGE_GONE)?
+    };
+    if seq >= window {
+        return Err(MESSAGE_GONE);
+    }
+    let row = store.load_display_range(sid, seq, seq + 1).map_err(|_| MESSAGE_GONE)?;
+    if !matches!(row.as_slice(), [m] if m.id == id) {
+        return Err(MESSAGE_GONE);
+    }
+    Ok(seq)
+}
+
 async fn messages(
     hub: &Arc<Hub>,
     session_id: String,
@@ -1220,10 +1274,16 @@ async fn messages(
         enum BeforePlan {
             Memory(Vec<Message>, u64, u64),
             DiskBefore(u64),
-            LookupDisk,
+            LookupDisk(u64),
         }
         let plan = {
             let st = s.lock();
+            if !same_live(hub, &s, &st) || st.queue.iter().any(|m| m.id == before_id) {
+                return Err(MESSAGE_GONE.into());
+            }
+            if before_id.starts_with("history-gap@") && st.find_message(&before_id).is_some() {
+                return Err(MESSAGE_GONE.into());
+            }
             match st.find_message(&before_id) {
                 Some(idx) if idx > 0 => {
                     let before_seq = st.window_start_seq + idx as u64;
@@ -1240,48 +1300,40 @@ async fn messages(
                 }
                 None => {
                     if st.window_start_seq == 0 {
-                        return Err("That message is no longer in the conversation.".into());
+                        return Err(MESSAGE_GONE.into());
                     }
-                    BeforePlan::LookupDisk
+                    BeforePlan::LookupDisk(st.window_start_seq)
                 }
             }
         };
         let (msgs, start, end) = match plan {
             BeforePlan::Memory(msgs, start, end) => (msgs, start, end),
-            BeforePlan::DiskBefore(before_seq) => {
-                let store = hub.store.clone();
-                let sid = session_id.clone();
-                tokio::task::spawn_blocking(move || {
-                    store.load_messages_before(
-                        &sid,
-                        before_seq,
-                        effective_limit,
-                        crate::session::PAGE_BYTES,
-                    )
-                })
-                .await
-                .map_err(|e| e.to_string())??
-            }
-            BeforePlan::LookupDisk => {
+            BeforePlan::DiskBefore(window) | BeforePlan::LookupDisk(window) => {
+                let first = matches!(plan, BeforePlan::DiskBefore(_));
                 let store = hub.store.clone();
                 let sid = session_id.clone();
                 let bid = before_id.clone();
-                let before_seq = tokio::task::spawn_blocking(move || store.message_seq(&sid, &bid))
-                    .await
-                    .map_err(|e| e.to_string())??
-                    .ok_or_else(|| "That message is no longer in the conversation.".to_string())?;
-                let store = hub.store.clone();
-                let sid = session_id.clone();
-                tokio::task::spawn_blocking(move || {
-                    store.load_messages_before(
-                        &sid,
-                        before_seq,
-                        effective_limit,
-                        crate::session::PAGE_BYTES,
-                    )
+                let page = tokio::task::spawn_blocking(move || {
+                    let seq = if first {
+                        window
+                    } else {
+                        disk_anchor(&store, &sid, &bid, window)?
+                    };
+                    store
+                        .load_messages_before(&sid, seq, effective_limit, crate::session::PAGE_BYTES)
+                        .map_err(|_| MESSAGE_GONE)
                 })
                 .await
-                .map_err(|e| e.to_string())??
+                .map_err(|_| MESSAGE_GONE)??;
+                let st = s.lock();
+                if !same_live(hub, &s, &st)
+                    || st.window_start_seq != window
+                    || st.find_message(&before_id) != first.then_some(0)
+                    || st.queue.iter().any(|m| m.id == before_id)
+                {
+                    return Err(MESSAGE_GONE.into());
+                }
+                page
             }
         };
         return Ok(json!({
@@ -1300,11 +1352,15 @@ async fn messages(
         DiskAndMem {
             req_start: u64,
             disk_end: u64,
-            mem_tail: Vec<Message>,
+            window: u64,
+            ids: Vec<String>,
         },
     }
     let plan = {
         let st = s.lock();
+        if !same_live(hub, &s, &st) {
+            return Err(MESSAGE_GONE.into());
+        }
         let total = st.window_start_seq + st.messages.len() as u64;
         let req_start = start_seq.unwrap_or(0).min(total);
         let req_end = end_seq.unwrap_or(total).min(total);
@@ -1321,11 +1377,12 @@ async fn messages(
             } else {
                 let disk_end = capped_end.min(st.window_start_seq);
                 let mem_take = capped_end.saturating_sub(st.window_start_seq) as usize;
-                let mem_tail = st.messages.iter().take(mem_take).cloned().collect();
+                let ids = st.messages[..mem_take].iter().map(|m| m.id.clone()).collect();
                 RangePlan::DiskAndMem {
                     req_start,
                     disk_end,
-                    mem_tail,
+                    window: st.window_start_seq,
+                    ids,
                 }
             }
         }
@@ -1335,16 +1392,28 @@ async fn messages(
         RangePlan::DiskAndMem {
             req_start,
             disk_end,
-            mem_tail,
+            window,
+            ids,
         } => {
             let store = hub.store.clone();
             let sid = session_id.clone();
             let mut combined = tokio::task::spawn_blocking(move || {
-                store.load_messages_range(&sid, req_start, disk_end)
+                store.load_display_range(&sid, req_start, disk_end)
             })
             .await
-            .map_err(|e| e.to_string())??;
-            combined.extend(mem_tail);
+            .map_err(|_| MESSAGE_GONE)?
+            .map_err(|_| MESSAGE_GONE)?;
+            {
+                let st = s.lock();
+                if !same_live(hub, &s, &st) || st.window_start_seq != window {
+                    return Err(MESSAGE_GONE.into());
+                }
+                let tail = st.messages.get(..ids.len()).ok_or(MESSAGE_GONE)?;
+                if !tail.iter().map(|m| &m.id).eq(&ids) {
+                    return Err(MESSAGE_GONE.into());
+                }
+                combined.extend_from_slice(tail);
+            }
             let msgs = crate::session::page_forward(&combined, 0, combined.len(), limit);
             let actual_end = req_start + msgs.len() as u64;
             (msgs, req_start, actual_end)
