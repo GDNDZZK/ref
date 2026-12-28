@@ -425,15 +425,31 @@ fn requests() -> Samples<ClientFrame> {
             ),
         ),
         (
+            "preview_config_reset",
+            frame(
+                74,
+                Request::PreviewConfigReset {
+                    file: "ref.json".into(),
+                    expected_revision: CONFIG_REVISION.into(),
+                    content: "{\"model\":\"p/a\",\"local\":true,\"extra\":false}\n".into(),
+                    release_ids: vec![],
+                    target: ResetTarget::Items {
+                        ids: vec![MODEL_CHANGE_ID.into()],
+                        draft_paths: vec![vec!["local".into()]],
+                    },
+                },
+            ),
+        ),
+        (
             "save_config_file",
             frame(
                 39,
                 Request::SaveConfigFile {
                     file: "ref.json".into(),
-                    content:
-                        "{\n  \"$name\": \"Work\",\n  \"model\": \"anthropic/claude-sonnet-4\"\n}\n"
-                            .into(),
+                    content: SAVED_CONFIG.into(),
                     cwd: Some(PROJECT_DIR.into()),
+                    expected_revision: Some(CONFIG_REVISION.into()),
+                    release_ids: vec![MODEL_CHANGE_ID.into()],
                 },
             ),
         ),
@@ -468,6 +484,7 @@ fn requests() -> Samples<ClientFrame> {
                 Request::DeleteConfigFile {
                     file: "ref.json.1.bak".into(),
                     cwd: Some(PROJECT_DIR.into()),
+                    expected_revision: None,
                 },
             ),
         ),
@@ -485,6 +502,7 @@ fn requests() -> Samples<ClientFrame> {
                         update_on_startup: Some(true),
                     }),
                     cwd: Some(PROJECT_DIR.into()),
+                    expected_revision: Some(CONFIG_REVISION.into()),
                 },
             ),
         ),
@@ -947,11 +965,26 @@ fn server_frames() -> Samples<ServerFrame> {
             ),
         ),
         (
-            "response_save_config_file",
+            "response_preview_config_reset",
             response(
-                39,
-                serde_json::to_value(config_files_info()).expect("config_files_info"),
+                74,
+                json!(ConfigResetPreview {
+                    file: "ref.json".into(),
+                    revision: CONFIG_REVISION.into(),
+                    raw_text: "{\"model\":\"p/b\",\"extra\":false}\n".into(),
+                    release_ids: vec![MODEL_CHANGE_ID.into()],
+                    changes: vec![ConfigChange {
+                        id: None,
+                        path: vec!["extra".into()],
+                        kind: ChangeKind::Added,
+                        blocked: false,
+                    }],
+                }),
             ),
+        ),
+        (
+            "response_save_config_file",
+            response(39, json!(saved_config_files_info())),
         ),
         (
             "response_create_config_file",

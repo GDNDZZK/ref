@@ -101,6 +101,7 @@ const REQUEST_OPS = [
   'list_dirs',
   'reload_config',
   'get_config_files',
+  'preview_config_reset',
   'save_config_file',
   'create_config_file',
   'select_config_file',

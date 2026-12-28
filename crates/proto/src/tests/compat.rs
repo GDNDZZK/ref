@@ -980,6 +980,7 @@ fn config_subscription_fields_optional_and_roundtrip() {
                 update_on_startup: Some(true),
             }),
             cwd: Some("/home/user/project".into()),
+            expected_revision: Some("rev-1".into()),
         },
     };
     let set_sub_json = serde_json::to_string(&set_sub).unwrap();
@@ -989,10 +990,12 @@ fn config_subscription_fields_optional_and_roundtrip() {
             file,
             subscription,
             cwd,
+            expected_revision,
         } => {
             assert_eq!(file, "/tmp/external.json");
             assert_eq!(cwd.as_deref(), Some("/home/user/project"));
             assert_eq!(subscription.unwrap().interval_minutes, 15);
+            assert_eq!(expected_revision.as_deref(), Some("rev-1"));
         }
         other => panic!("not set_config_subscription: {other:?}"),
     }
@@ -1008,16 +1011,19 @@ fn config_subscription_fields_optional_and_roundtrip() {
             file,
             subscription,
             cwd,
+            expected_revision,
         } => {
             assert_eq!(file, "ref.json");
             assert_eq!(*subscription, None);
             assert_eq!(*cwd, None);
+            assert_eq!(*expected_revision, None);
         }
         other => panic!("not set_config_subscription: {other:?}"),
     }
     let clear_sub_val = serde_json::to_value(&clear_sub).unwrap();
     assert!(clear_sub_val.get("subscription").is_none());
     assert!(clear_sub_val.get("cwd").is_none());
+    assert!(clear_sub_val.get("expected_revision").is_none());
 
     let refresh = ClientFrame {
         id: Some(72),
@@ -1051,6 +1057,85 @@ fn config_subscription_fields_optional_and_roundtrip() {
             "file": "ref.json",
         })
     );
+
+    for wire in [
+        json!({"op": "save_config_file", "file": "ref.json", "content": "{}"}),
+        json!({"op": "delete_config_file", "file": "ref.json"}),
+        json!({"op": "delete_config_file", "file": "team.json", "expected_revision": "rev-1"}),
+    ] {
+        let request: Request = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), wire);
+    }
+
+    let info = super::samples::config_files_info();
+    let mut legacy = serde_json::to_value(&info).unwrap();
+    let parsed: ConfigFilesInfo = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(parsed, info);
+    legacy.as_object_mut().unwrap().remove("subscription_edits");
+    let parsed: ConfigFilesInfo = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(parsed.subscription_edits, None);
+    assert_eq!(serde_json::to_value(parsed).unwrap(), legacy);
+}
+
+#[test]
+fn reset_target_is_explicit() {
+    let all = json!({"kind": "all"});
+    let items = json!({
+        "kind": "items",
+        "ids": ["saved"],
+        "draft_paths": [["a.b", "0", "", "a/b"]],
+    });
+    for target in [all, items] {
+        let wire = json!({
+            "id": 74,
+            "op": "preview_config_reset",
+            "file": "ref.json",
+            "expected_revision": "rev-1",
+            "content": "{}",
+            "release_ids": [],
+            "target": target,
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(frame).unwrap(), wire);
+        for key in [
+            "file",
+            "expected_revision",
+            "content",
+            "release_ids",
+            "target",
+        ] {
+            let mut missing = wire.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(serde_json::from_value::<ClientFrame>(missing).is_err());
+        }
+    }
+
+    for ambiguous in [
+        json!({}),
+        json!({"ids": ["saved"], "draft_paths": []}),
+        json!({"kind": "all", "ids": []}),
+        json!({"kind": "all", "draft_paths": []}),
+        json!({"kind": "items", "ids": ["saved"]}),
+        json!({"kind": "items", "draft_paths": [["a"]]}),
+        json!({"kind": "items", "ids": [], "draft_paths": ["a.b"]}),
+        json!({"kind": "items", "ids": ["saved"], "draft_paths": [], "all": true}),
+    ] {
+        assert!(serde_json::from_value::<ResetTarget>(ambiguous).is_err());
+    }
+}
+
+#[test]
+fn reset_preview_keeps_draft_changes_distinct_from_saved_ids() {
+    let wire = json!({
+        "file": "ref.json",
+        "revision": "rev-1",
+        "raw_text": "{\"extra\":false}\n",
+        "release_ids": ["saved"],
+        "changes": [{"path": ["extra"], "kind": "added", "blocked": false}],
+    });
+    let preview: ConfigResetPreview = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(preview.changes[0].id, None);
+    assert_eq!(serde_json::to_value(preview).unwrap(), wire);
 }
 
 #[test]
