@@ -392,7 +392,17 @@ function readEnvironment(name: string): Record<string, string> {
   return getStringMapAt(obj, ['env'])
 }
 
+function allowEmptyEnvironment(name: string, canRename: () => boolean): boolean {
+  const server = getObjectAt(currentMcpMap(), [name])
+  if (!server) return false
+  // An empty map removes both spellings. Only the final result can unmount this card.
+  const keys = Object.keys(server)
+  const pruned = keys.length > 0 && keys.every((key) => key === 'env' || key === 'environment')
+  return !pruned || canSwitchKind(name, canRename)
+}
+
 function writeEnvironment(name: string, map: Record<string, string>): void {
+  if (!Object.hasOwn(currentMcpMap(), name)) return
   let next = setAt(props.doc, ['mcp', name, 'env'], undefined)
   next = setAt(next, ['mcp', name, 'environment'], Object.keys(map).length > 0 ? map : undefined)
   emitDoc(next)
@@ -617,6 +627,7 @@ function writeHeaders(name: string, map: Record<string, string>): void {
           >
             <KeyValueEditor
               secret-values
+              :allow-empty-map="() => allowEmptyEnvironment(name, canRename)"
               :model-value="readEnvironment(name)"
               :env-status="envStatus"
               @update:model-value="writeEnvironment(name, $event)"
