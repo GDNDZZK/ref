@@ -2,6 +2,7 @@
 
 #include <QPointer>
 #include <QSet>
+#include <QSignalBlocker>
 #include <QUuid>
 #include <algorithm>
 #include <utility>
@@ -1126,25 +1127,64 @@ void ConfigEditorController::adoptReset(ResetReview review)
 void ConfigEditorController::restoreDraft(const DraftState& state, const OrderedJsonObject& root)
 {
 	const bool changedMode = m_mode != state.mode;
-	m_mode = state.mode;
-	m_rawText = state.rawText;
-	m_releaseIds = state.releaseIds;
-	m_anchor = state.anchor;
-	m_origins = state.origins;
-	m_anchorChanges = state.changes;
-	setDraftSelection(state.start, state.end);
-	m_patcher.setOrderedRoot(root);
-	setParseError({});
-	setErrorText({});
-	++m_revision;
-	updateDirty(m_rawText != m_baselineRawText);
-	updateChanges(false);
-	if(changedMode)
+	const auto oldParseError = m_parseError;
+	const auto oldError = m_errorText;
+	const bool wasDirty = m_dirty;
+	{
+		// No observer may see a new anchor paired with old markers, history or dirty state.
+		const QSignalBlocker blocker(this);
+		m_mode = state.mode;
+		m_rawText = state.rawText;
+		m_releaseIds = state.releaseIds;
+		m_anchor = state.anchor;
+		m_origins = state.origins;
+		m_anchorChanges = state.changes;
+		setDraftSelection(state.start, state.end);
+		m_patcher.setOrderedRoot(root);
+		setParseError({});
+		setErrorText({});
+		++m_revision;
+		updateDirty(m_rawText != m_baselineRawText);
+		updateChanges(false);
+	}
+
+	// Direct connections may synchronously discard, reset, edit again or destroy us.
+	const QPointer<ConfigEditorController> self(this);
+	const auto current = [this, self, epoch = m_mutationEpoch, serial = m_fetchSerial, version = m_draftSerial] {
+		return self && epoch == m_mutationEpoch && serial == m_fetchSerial && version == m_draftSerial;
+	};
+	if(oldParseError != m_parseError)
+	{
+		emit parseErrorChanged();
+	}
+	if(current() && oldError != m_errorText)
+	{
+		emit errorTextChanged();
+	}
+	if(current() && wasDirty != m_dirty)
+	{
+		emit dirtyChanged();
+	}
+	if(current())
+	{
+		emit draftEditsChanged();
+	}
+	if(current() && changedMode)
 	{
 		emit modeChanged();
 	}
-	emit parsedChanged();
-	emit rawTextChanged();
+	if(current())
+	{
+		emit parsedChanged();
+	}
+	if(current())
+	{
+		emit rawTextChanged();
+	}
+	if(!current())
+	{
+		return;
+	}
 	emit draftReplaced(state.start, state.end);
 }
 
@@ -1161,9 +1201,9 @@ void ConfigEditorController::undoReset(bool redo)
 	// the native text undo stack is cleared when replacing the document.
 	const bool ordinary = !redo && (m_rawText != from.last().after.rawText || m_releaseIds != from.last().after.releaseIds);
 	auto step = ordinary ? ResetStep{from.last().after, draft()} : from.last();
-	const auto& destination = redo ? step.after : step.before;
+	const auto destination = redo ? step.after : step.before;
 	const auto checked = ConfigJsonPatcher::parseJsonc(destination.rawText);
-	if(!checked)
+	if(!checked || !ConfigJsonPatcher::comparisonRoot(destination.rawText))
 	{
 		return;
 	}
@@ -1171,13 +1211,12 @@ void ConfigEditorController::undoReset(bool redo)
 	{
 		from.removeLast();
 	}
-	restoreDraft(destination, checked->orderedRoot());
 	to.append(std::move(step));
 	if(to.size() > MaxResetSteps)
 	{
 		to.removeFirst();
 	}
-	emit draftEditsChanged();
+	restoreDraft(destination, checked->orderedRoot());
 }
 
 } // namespace refgui::workspace
