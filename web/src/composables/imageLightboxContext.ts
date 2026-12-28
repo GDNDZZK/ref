@@ -24,6 +24,8 @@ export function imageCaption(image: ImageRef): string {
 
 export function previewErrorKey(code: string): string {
   switch (code) {
+    case 'attachment_missing':
+    case 'attachment_damaged':
     case 'image_bridge_required':
     case 'preview_permission':
     case 'preview_redirect':
