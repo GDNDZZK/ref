@@ -2,7 +2,7 @@
 const
   PathString = 1;                 { REG_SZ }
   PathExpandString = 2;           { REG_EXPAND_SZ }
-  PathQueryFlags = $10010006;     { NOEXPAND | WOW6464KEY | REG_SZ | REG_EXPAND_SZ }
+  PathQueryAccess = $0101;        { KEY_QUERY_VALUE | KEY_WOW64_64KEY }
   PathNotFound = 2;               { ERROR_FILE_NOT_FOUND }
   PathParentNotFound = 3;         { ERROR_PATH_NOT_FOUND }
   PathFixedDrive = 3;             { DRIVE_FIXED }
@@ -22,46 +22,6 @@ const
   PathTestKey = 'Software\GDNDZZK.ref.Test';
   PathUserKey = 'Software\GDNDZZK.ref.Test\Environment';
   PathMachineKey = 'Software\GDNDZZK.ref.Test\Machine';
-#if defined(RefSetupTest) && defined(RefLateTrace)
-  { DWORD indices into the two closed tables in test-setup.ps1. Zero is unknown. }
-  LateInit = 1;
-  LateArgs = 2;
-  LateInitRefuse = 3;
-  LateInitOK = 4;
-  LateWizard = 5;
-  LateWizardOK = 6;
-  LateSelect = 7;
-  LateLayout = 8;
-  LateGit = 9;
-  LateTargets = 10;
-  LateRejectOther = 11;
-  LateNextOK = 12;
-  LatePlanError = 13;
-  LateAmbiguous = 14;
-  LateShadow = 15;
-  LateQuery = 16;
-  LateBounds = 17;
-  LateData = 18;
-  LateType = 19;
-  LateNul = 20;
-  LateKindChange = 21;
-  LatePadU = 22;
-  LatePadM = 23;
-  LateLength = 24;
-  LateVariable = 25;
-  LatePrepare = 26;
-  LateInstall = 27;
-  LatePost = 28;
-  LateInjected = 29;
-
-  LateReadSame = 1;
-  LateReadPad = 2;
-  LateReadOther = 3;
-  LateReadKind = 4;
-  LateReadShape = 5;
-  LateReadChanged = 6;
-  LateReadError = 7;
-#endif
 #else
   PathUserKey = 'Environment';
   PathMachineKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
@@ -78,17 +38,18 @@ var
 #ifdef RefSetupTest
   PathRechecking: Boolean;
 #endif
-#if defined(RefSetupTest) && defined(RefLateTrace)
-  LateTraceGate, LateTraceFault: Cardinal;
-  LateTracePlanning: Boolean;
-#endif
 
-function PathQuerySize(Key: HKEY; Subkey, Name: String; Flags: Cardinal;
+function PathOpenKey(Key: HKEY; Subkey: String; Options, Access: Cardinal;
+  var Handle: HKEY): Integer;
+  external 'RegOpenKeyExW@advapi32.dll stdcall';
+function PathCloseKey(Handle: HKEY): Integer;
+  external 'RegCloseKey@advapi32.dll stdcall';
+function PathQuerySize(Key: HKEY; Name: String; Reserved: NativeInt;
   var Kind: Cardinal; Data: NativeInt; var Bytes: Cardinal): Integer;
-  external 'RegGetValueW@advapi32.dll stdcall';
-function PathQueryData(Key: HKEY; Subkey, Name: String; Flags: Cardinal;
+  external 'RegQueryValueExW@advapi32.dll stdcall';
+function PathQueryData(Key: HKEY; Name: String; Reserved: NativeInt;
   var Kind: Cardinal; Data: String; var Bytes: Cardinal): Integer;
-  external 'RegGetValueW@advapi32.dll stdcall';
+  external 'RegQueryValueExW@advapi32.dll stdcall';
 function PathAttributes(FileName: String): Cardinal;
   external 'GetFileAttributesW@kernel32.dll stdcall';
 function PathQueryDevice(Device, Buffer: String; Capacity: Cardinal): Cardinal;
@@ -131,10 +92,10 @@ end;
 
 function PathReadVariable(UserScope: Boolean; Name: String): TPathValue;
 var
-  Key: HKEY;
+  Key, Handle: HKEY;
   Subkey, Buffer: String;
-  Kind, Bytes, Capacity: Cardinal;
-  Status: Integer;
+  Kind, DataKind, Capacity, Bytes: Cardinal;
+  Status, CloseStatus: Integer;
 begin
   Key := HKCU;
   Subkey := PathUserKey;
@@ -148,69 +109,37 @@ begin
   Result.Exists := False;
   Result.Kind := 0;
   Result.Raw := '';
-  Status := PathQuerySize(Key, Subkey, Name, PathQueryFlags, Kind, 0, Bytes);
+  Status := PathOpenKey(Key, Subkey, 0, PathQueryAccess, Handle);
   if Status = PathNotFound then Exit;
-  if Status <> 0 then begin
-#if defined(RefSetupTest) && defined(RefLateTrace)
-    if LateTracePlanning then LateTraceFault := LateQuery;
-#endif
-    RaiseException('PATH: ' + SysErrorMessage(Status));
-  end;
-  if (Bytes < 2) or (Bytes mod 2 <> 0) then begin
-#if defined(RefSetupTest) && defined(RefLateTrace)
-    if LateTracePlanning then LateTraceFault := LateBounds;
-#endif
-    PathInvalid;
-  end;
-#if defined(RefSetupTest) && defined(RefLateTrace)
-  if LateTracePlanning and ((Bytes div 2) - 1 >= PathMaxUnits) then LateTraceFault := LateBounds;
-#endif
-  PathCheckSize((Bytes div 2) - 1);
-#if defined(RefSetupTest) && defined(RefLateTrace)
-  if LateTracePlanning then LateTraceFault := LatePlanError;
-#endif
+  if Status <> 0 then RaiseException('PATH: ' + SysErrorMessage(Status));
+  try
+    { Query the stored bytes: RegGetValueW can reserve or supply a terminator. }
+    Kind := 0;
+    DataKind := 0;
+    Capacity := 0;
+    Bytes := 0;
+    Status := PathQuerySize(Handle, Name, 0, Kind, 0, Capacity);
+    if Status <> PathNotFound then begin
+      if Status <> 0 then RaiseException('PATH: ' + SysErrorMessage(Status));
+      if (Kind <> PathString) and (Kind <> PathExpandString) then PathInvalid;
+      if (Capacity < 2) or (Capacity mod 2 <> 0) then PathInvalid;
+      if Capacity > 2 * PathMaxUnits then PathCheckSize(PathMaxUnits);
 
-  Capacity := Bytes;
-  SetLength(Buffer, Capacity div 2);
-  Status := PathQueryData(Key, Subkey, Name, PathQueryFlags, Result.Kind, Buffer, Bytes);
-  if Status <> 0 then begin
-#if defined(RefSetupTest) && defined(RefLateTrace)
-    if LateTracePlanning then LateTraceFault := LateData;
-#endif
-    RaiseException('PATH: ' + SysErrorMessage(Status));
-  end;
-  if (Kind <> Result.Kind) or (Bytes <> Capacity) then begin
-#if defined(RefSetupTest) && defined(RefLateTrace)
-    if LateTracePlanning then begin
-      if Kind <> Result.Kind then LateTraceFault := LateKindChange
-      else begin
-        LateTraceFault := LateLength;
-        if (Capacity >= 4) and (Bytes >= 2) and (Bytes mod 2 = 0) and
-           (Bytes = Capacity - 2) and (Pos(#0, Buffer) = Bytes div 2) then begin
-          if UserScope and (Name = 'Path') and (Kind = PathExpandString) then
-            LateTraceFault := LatePadU
-          else if not UserScope and (Name = 'TOOLSDIR') and (Kind = PathString) then
-            LateTraceFault := LatePadM;
-        end;
-      end;
+      SetLength(Buffer, Capacity div 2);
+      Bytes := Capacity;
+      Status := PathQueryData(Handle, Name, 0, DataKind, Buffer, Bytes);
+      if Status <> 0 then RaiseException('PATH: ' + SysErrorMessage(Status));
+      if (Kind <> DataKind) or (Bytes <> Capacity) then PathInvalid;
+      if Length(Buffer) <> Capacity div 2 then PathInvalid;
+      if Pos(#0, Buffer) <> Length(Buffer) then PathInvalid;
+      Result.Raw := Copy(Buffer, 1, Length(Buffer) - 1);
+      Result.Kind := Kind;
+      Result.Exists := True;
     end;
-#endif
-    PathInvalid;
+  finally
+    CloseStatus := PathCloseKey(Handle);
   end;
-  if (Kind <> PathString) and (Kind <> PathExpandString) then begin
-#if defined(RefSetupTest) && defined(RefLateTrace)
-    if LateTracePlanning then LateTraceFault := LateType;
-#endif
-    PathInvalid;
-  end;
-  if Pos(#0, Buffer) <> Length(Buffer) then begin
-#if defined(RefSetupTest) && defined(RefLateTrace)
-    if LateTracePlanning then LateTraceFault := LateNul;
-#endif
-    PathInvalid;
-  end;
-  Result.Raw := Copy(Buffer, 1, Length(Buffer) - 1);
-  Result.Exists := True;
+  if CloseStatus <> 0 then RaiseException('PATH: ' + SysErrorMessage(CloseStatus));
 end;
 
 function ReadPath(UserScope: Boolean): TPathValue;
@@ -229,12 +158,7 @@ begin
     Result := '{#FixtureRoot}';
     Exit;
   end;
-  if (Value.Kind <> PathString) or (Value.Raw = '') then begin
-#if defined(RefSetupTest) && defined(RefLateTrace)
-    if LateTracePlanning then LateTraceFault := LateVariable;
-#endif
-    PathInvalid;
-  end;
+  if (Value.Kind <> PathString) or (Value.Raw = '') then PathInvalid;
   Result := Value.Raw;
 end;
 #else
@@ -286,13 +210,7 @@ begin
     Parts[I] := '%' + Name + '%';
 #endif
     Units := Units + Length(Parts[I]) + Length(Parts[I + 1]);
-#if defined(RefSetupTest) && defined(RefLateTrace)
-    if LateTracePlanning and (Units >= PathMaxUnits) then LateTraceFault := LateBounds;
-#endif
     PathCheckSize(Units);
-#if defined(RefSetupTest) && defined(RefLateTrace)
-    if LateTracePlanning then LateTraceFault := LatePlanError;
-#endif
     I := I + 2;
   end;
   Result := StringJoin('', Parts);
@@ -316,13 +234,7 @@ begin
   UserText := PathEffective(UserPath, True);
   if (Result <> '') and (UserText <> '') then Result := Result + ';';
   Result := Result + UserText;
-#if defined(RefSetupTest) && defined(RefLateTrace)
-  if LateTracePlanning and (Length(Result) >= PathMaxUnits) then LateTraceFault := LateBounds;
-#endif
   PathCheckSize(Length(Result));
-#if defined(RefSetupTest) && defined(RefLateTrace)
-  if LateTracePlanning then LateTraceFault := LatePlanError;
-#endif
 end;
 
 function NormalizeEntry(Entry: String; Expand: Boolean): String;
@@ -371,75 +283,6 @@ var
   Fault: String;
 begin
   Result := RegQueryStringValue(HKCU, PathTestKey, 'PathFailure', Fault) and (Fault = Mode);
-end;
-#endif
-
-#if defined(RefSetupTest) && defined(RefLateTrace)
-{ A fresh observation at teardown, independent of the page rejection. }
-function LateQueryClass(UserValue: Boolean): Cardinal;
-var
-  Subkey, Name, Expected, Buffer: String;
-  ExpectedKind, Kind, DataKind, Capacity, Bytes: Cardinal;
-begin
-  if UserValue then begin
-    Subkey := PathUserKey;
-    Name := 'Path';
-    Expected := '%TOOLSDIR%';
-    ExpectedKind := PathExpandString;
-  end else begin
-    Subkey := PathMachineKey;
-    Name := 'TOOLSDIR';
-    Expected := '{#FixtureRoot}\desktop';
-    ExpectedKind := PathString;
-  end;
-  Kind := 0;
-  DataKind := 0;
-  Capacity := 0;
-  Bytes := 0;
-  Result := LateReadError;
-  if PathQuerySize(HKCU, Subkey, Name, PathQueryFlags, Kind, 0, Capacity) <> 0 then Exit;
-  Result := LateReadShape;
-  if (Capacity < 2) or (Capacity > 65536) or (Capacity mod 2 <> 0) then Exit;
-  SetLength(Buffer, Capacity div 2);
-  Bytes := Length(Buffer) * 2;
-  Result := LateReadError;
-  if PathQueryData(HKCU, Subkey, Name, PathQueryFlags, DataKind, Buffer, Bytes) <> 0 then Exit;
-  Result := LateReadKind;
-  if (Kind <> DataKind) or (Kind <> ExpectedKind) then Exit;
-  Result := LateReadShape;
-  if (Bytes < 2) or (Bytes > Capacity) or (Bytes mod 2 <> 0) then Exit;
-  if Pos(#0, Copy(Buffer, 1, Bytes div 2)) <> Bytes div 2 then Exit;
-  Result := LateReadChanged;
-  if Copy(Buffer, 1, (Bytes div 2) - 1) <> Expected then Exit;
-  if Capacity = Bytes then Result := LateReadSame
-  else if Capacity = Bytes + 2 then Result := LateReadPad
-  else Result := LateReadOther;
-end;
-
-procedure PublishLateTrace;
-var
-  Arm, Gate: Cardinal;
-begin
-  Gate := LateTraceGate;
-  try
-    if not RegQueryDWordValue(HKCU, PathTestKey, 'LateTraceArm', Arm) then Exit;
-    if (Arm <> 1) or not PathFailure('late-tools') then Exit;
-  except
-    Exit;
-  end;
-  { Missing DWORDs decode as unknown. Keep the three channels independent. }
-  try
-    RegWriteDWordValue(HKCU, PathTestKey, 'LateTraceGate', Gate);
-  except
-  end;
-  try
-    RegWriteDWordValue(HKCU, PathTestKey, 'LateTraceU', LateQueryClass(True));
-  except
-  end;
-  try
-    RegWriteDWordValue(HKCU, PathTestKey, 'LateTraceM', LateQueryClass(False));
-  except
-  end;
 end;
 #endif
 
@@ -564,13 +407,7 @@ begin
   if not Plan.After.Exists then Plan.After.Kind := PathExpandString;
   Plan.After.Exists := True;
   Plan.After.Raw := Plan.After.Raw + Entry;
-#if defined(RefSetupTest) && defined(RefLateTrace)
-  if LateTracePlanning and (Length(Plan.After.Raw) >= PathMaxUnits) then LateTraceFault := LateBounds;
-#endif
   PathCheckSize(Length(Plan.After.Raw));
-#if defined(RefSetupTest) && defined(RefLateTrace)
-  if LateTracePlanning then LateTraceFault := LatePlanError;
-#endif
   PathPush(Plan.Added, Entry);
 end;
 
@@ -748,13 +585,9 @@ begin
   end else begin
     for I := 0 to Length(Plan.Requested) - 1 do PathRequireCommand(Plan.Requested[I]);
 #ifdef RefSetupTest
-    if PathFailure('late-tools') then begin
+    if PathFailure('late-tools') then
       if not RegWriteStringValue(HKCU, PathMachineKey, 'TOOLSDIR', '{#FixtureRoot}\late-tools') then
         RaiseException('Could not simulate a changed PATH dependency.');
-#if defined(RefSetupTest) && defined(RefLateTrace)
-      LateTraceGate := LateInjected;
-#endif
-    end;
     PathRechecking := True;
     try
 #endif

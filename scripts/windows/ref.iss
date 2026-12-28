@@ -117,6 +117,10 @@ en.GitPathUncertain=Could not verify the Git PATH change. Check your user PATH b
 zhCN.GitPathUncertain=无法确认 Git PATH 是否已写入。请先核查用户 PATH，避免重复添加 Git。
 en.UninstallStopped=Uninstall stopped. Check the installation folder before trying again.
 zhCN.UninstallStopped=卸载已停止。请核查安装目录后重试。
+en.UninstallPathCheck=Cannot safely read your user PATH. Check and repair it, then retry uninstall from Installed apps as the same user.
+zhCN.UninstallPathCheck=无法安全读取用户 PATH。请核查并修复后，以同一用户从“已安装的应用”重试卸载。
+en.UninstallPathRetry=Uninstall is incomplete and ref startup is blocked. Check your user PATH, resolve the problem, then retry uninstall from Installed apps as the same user.
+zhCN.UninstallPathRetry=卸载尚未完成，ref 启动已停用。请核查用户 PATH，解决问题后以同一用户从“已安装的应用”重试卸载。
 en.Retained=Modified or unrecognized items were kept: %1. Check your installation folder and shortcuts.
 zhCN.Retained=已保留 %1 个修改过或无法确认归属的项目。请检查安装目录和快捷方式。
 en.InstallPayload=Installing and verifying ref…
@@ -497,35 +501,16 @@ begin
     Requested[High(Requested)] := Plan.RootDir + '\git\cmd';
   end;
   try
-#if defined(RefSetupTest) && defined(RefLateTrace)
-    { Include both ReadPath arguments, but never DetectGit or preparation. }
-    LateTracePlanning := LateTraceGate = LateSelect;
-    if LateTracePlanning then LateTraceFault := LatePlanError;
-#endif
     Plan.Paths := PlanPath(ReadPath(True), ReadPath(False), Requested);
-#if defined(RefSetupTest) && defined(RefLateTrace)
-    LateTracePlanning := False;
-#endif
     if GetArrayLength(Plan.Paths.Conflicts) = 0 then exit;
     Conflict := Plan.Paths.Conflicts[0];
     if SameText(ChangeFileExt(ExtractFileName(Conflict), ''), 'git') then
       ProblemControl := GitPathCheck;
-    if PathStartsWith(Conflict, 'unknown\', False) then begin
-      Result := FmtMessage(CustomMessage('UnknownCommand'), [ExtractFileName(Conflict)]);
-#if defined(RefSetupTest) && defined(RefLateTrace)
-      if LateTraceGate = LateSelect then LateTraceFault := LateAmbiguous;
-#endif
-    end else begin
-      Result := CustomMessage('PathConflict') + #13#10 + Conflict;
-#if defined(RefSetupTest) && defined(RefLateTrace)
-      if LateTraceGate = LateSelect then LateTraceFault := LateShadow;
-#endif
-    end;
+    if PathStartsWith(Conflict, 'unknown\', False) then
+      Result := FmtMessage(CustomMessage('UnknownCommand'), [ExtractFileName(Conflict)])
+    else Result := CustomMessage('PathConflict') + #13#10 + Conflict;
   except
     Result := GetExceptionMessage;
-#if defined(RefSetupTest) && defined(RefLateTrace)
-    LateTracePlanning := False;
-#endif
   end;
 end;
 
@@ -851,9 +836,6 @@ function InitializeSetup: Boolean;
 var
   Reason: String;
 begin
-#if defined(RefSetupTest) && defined(RefLateTrace)
-  LateTraceGate := LateInit;
-#endif
   SetupResult := ExitIncomplete;
   InstallPlan.Target := '{#Target}';
   InstallPlan.Version := '{#DisplayVersion}';
@@ -867,17 +849,9 @@ begin
   InstallPlan.WantStartMenu := True;
 #endif
   if IsAdmin then Reason := CustomMessage('OrdinaryUser')
-  else if not ParseSetupArguments(InstallPlan) then begin
-#if defined(RefSetupTest) && defined(RefLateTrace)
-    LateTraceGate := LateArgs;
-#endif
-    Reason := CustomMessage('InvalidOptions');
-  end else Reason := CheckFirstInstall;
+  else if not ParseSetupArguments(InstallPlan) then Reason := CustomMessage('InvalidOptions')
+  else Reason := CheckFirstInstall;
   Result := Reason = '';
-#if defined(RefSetupTest) && defined(RefLateTrace)
-  if Result then LateTraceGate := LateInitOK
-  else if LateTraceGate <> LateArgs then LateTraceGate := LateInitRefuse;
-#endif
   if not Result then begin
     if WizardSilent then Log(Reason) else MsgBox(Reason, mbError, MB_OK);
   end;
@@ -885,16 +859,10 @@ end;
 
 procedure InitializeWizard;
 begin
-#if defined(RefSetupTest) && defined(RefLateTrace)
-  LateTraceGate := LateWizard;
-#endif
   ExtractTemporaryFile('ref-preflight.exe');
   DetectGit(InstallPlan);
   CreateFirstPage;
   CreateGitPage;
-#if defined(RefSetupTest) && defined(RefLateTrace)
-  LateTraceGate := LateWizardOK;
-#endif
 end;
 
 type
@@ -923,6 +891,7 @@ const
 var
   BoundId, StageError: String;
   CreatedApp, ChangedEnvironment: Boolean;
+  UninstallCheckAdded: Boolean;
   KeptItems: Cardinal;
 #ifdef RefSetupTest
   ReportInjected: Boolean;
@@ -1224,38 +1193,23 @@ var
 begin
   ProblemControl := RootEdit;
   Result := LayoutError;
-#if defined(RefSetupTest) && defined(RefLateTrace)
-  if (LateTraceGate = LateSelect) and (Result <> '') then LateTraceFault := LateLayout;
-#endif
   if Result <> '' then exit;
   if not PathSame(WizardDirValue, Plan.AppDir) then begin
     Result := CustomMessage('InvalidRoot');
-#if defined(RefSetupTest) && defined(RefLateTrace)
-    if LateTraceGate = LateSelect then LateTraceFault := LateLayout;
-#endif
     exit;
   end;
   CanProbe := DetectGit(Plan);
   RefreshOptions(Plan);
   if Plan.WantPortable and Plan.Git.Usable then begin
     Result := CustomMessage('GitExists');
-#if defined(RefSetupTest) && defined(RefLateTrace)
-    if LateTraceGate = LateSelect then LateTraceFault := LateGit;
-#endif
     exit;
   end;
   if Plan.WantPortable and not CanProbe then begin
     ProblemControl := PortableCheck;
     Result := CustomMessage('GitUnavailable');
-#if defined(RefSetupTest) && defined(RefLateTrace)
-    if LateTraceGate = LateSelect then LateTraceFault := LateGit;
-#endif
     exit;
   end;
   Result := CheckTargets(Plan, False);
-#if defined(RefSetupTest) && defined(RefLateTrace)
-  if (LateTraceGate = LateSelect) and (Result <> '') then LateTraceFault := LateTargets;
-#endif
   if Result = '' then Result := PlanEntries(Plan);
 end;
 
@@ -1266,19 +1220,9 @@ var
 begin
   Result := True;
   if CurPageID <> wpSelectDir then exit;
-#if defined(RefSetupTest) && defined(RefLateTrace)
-  LateTraceGate := LateSelect;
-  LateTraceFault := LateRejectOther;
-#endif
   Reason := CheckSelection(InstallPlan);
-#if defined(RefSetupTest) && defined(RefLateTrace)
-  if Reason = '' then LateTraceGate := LateNextOK;
-#endif
   if Reason = '' then exit;
   Result := False;
-#if defined(RefSetupTest) && defined(RefLateTrace)
-  LateTraceGate := LateTraceFault;
-#endif
   if WizardSilent or (ProblemControl <> PortableCheck) then begin
     ShowProblem(Reason);
     exit;
@@ -1289,15 +1233,8 @@ begin
     CustomMessage('ChangeRoot'), CustomMessage('RefOnly')], 0);
   if Choice = IDNO then begin
     SkipPortable;
-#if defined(RefSetupTest) && defined(RefLateTrace)
-    LateTraceGate := LateSelect;
-    LateTraceFault := LateRejectOther;
-#endif
     Reason := CheckSelection(InstallPlan);
     Result := Reason = '';
-#if defined(RefSetupTest) && defined(RefLateTrace)
-    if Result then LateTraceGate := LateNextOK else LateTraceGate := LateTraceFault;
-#endif
     if not Result then ShowProblem(Reason);
   end else if RootEdit.CanFocus then WizardForm.ActiveControl := RootEdit;
 end;
@@ -1341,9 +1278,6 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Choice: Integer;
 begin
-#if defined(RefSetupTest) && defined(RefLateTrace)
-  LateTraceGate := LatePrepare;
-#endif
   NeedsRestart := False;
   InstallPlan.Fresh := False;
   try
@@ -1397,9 +1331,6 @@ begin
     EndEntries;
   end;
   if (Notice <> '') and not WizardSilent then MsgBox(Notice, mbError, MB_OK);
-#if defined(RefSetupTest) && defined(RefLateTrace)
-  PublishLateTrace;
-#endif
 end;
 
 function GetCustomSetupExitCode: Integer;
@@ -1749,9 +1680,6 @@ var
 begin
   case CurStep of
     ssInstall: begin
-#if defined(RefSetupTest) && defined(RefLateTrace)
-      LateTraceGate := LateInstall;
-#endif
       if BeginEntries then Reason := CheckTargets(InstallPlan, False)
       else Reason := CustomMessage('InUse');
       if Reason = '' then Reason := CheckGitSelection(InstallPlan);
@@ -1763,9 +1691,6 @@ begin
       end;
     end;
     ssPostInstall: begin
-#if defined(RefSetupTest) && defined(RefLateTrace)
-      LateTraceGate := LatePost;
-#endif
       try
         try
           FinishInstall;
@@ -1887,10 +1812,12 @@ var
   Report: TMaintReport;
 begin
   Result := False;
+  UninstallCheckAdded := False;
   if IsAdmin then StageError := CustomMessage('OrdinaryUser')
   else if RunMaintenance(MaintExe, 'check', '', Report) then begin
     BoundId := Report.InstallId;
     CreatedApp := Report.Created;
+    UninstallCheckAdded := Report.Added;
     Result := True;
     exit;
   end;
@@ -1923,9 +1850,23 @@ var
   Report: TMaintReport;
 begin
   Result := False;
+  { Avoid freezing on an unreadable value. Only remove-plan authorizes removal. }
+  if UninstallCheckAdded then begin
+    try
+      ReadPath(True);
+    except
+      StageError := CustomMessage('UninstallPathCheck');
+      exit;
+    end;
+  end;
   if not RunMaintenance(MaintExe, 'remove-plan', '', Report) then exit;
-  if not RemoveRefEntry(Report) then begin
-    StageError := CustomMessage('PathUncertain');
+  try
+    if not RemoveRefEntry(Report) then begin
+      StageError := WithCause(CustomMessage('PathUncertain'), CustomMessage('UninstallPathRetry'));
+      exit;
+    end;
+  except
+    StageError := WithCause(GetExceptionMessage, CustomMessage('UninstallPathRetry'));
     exit;
   end;
   if not RunMaintenance(MaintExe, 'remove-execute', '', Report) then exit;
