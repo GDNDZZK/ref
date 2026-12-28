@@ -18,9 +18,10 @@ use ts_rs::TS;
 /// edit/write permission previews, structured edit warnings, and strict version negotiation;
 /// version 5 adds config profile management, hot reload, binary completions, and `ListDirs` files;
 /// version 6 adds lightweight layout metadata, sequence range paging, `RetryNow`, and Stash groups;
-/// version 7 adds remote config subscriptions and external config profile paths.
-/// Run all clients from the version of the server.
-pub const PROTOCOL_VERSION: u32 = 7;
+/// version 7 adds remote config subscriptions and external config profile paths;
+/// version 8 adds reset previews and revision-checked edits that preserve subscriptions.
+/// A v7 server would detach a subscription on save. Run matching clients and server.
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// Display version of the ref build: `REF_VERSION` env var (injected by CI from the git tag,
 /// e.g. `0.2.6-rc.4`) when non-empty, else `<CARGO_PKG_VERSION>-dev`.
@@ -55,6 +56,13 @@ pub const ERR_DIR_NOT_FOUND: &str = "dir_not_found";
 pub const ERR_PROTOCOL_MISMATCH: &str = "protocol_mismatch";
 pub const ERR_READ_ONLY: &str = "read_only";
 pub const ERR_NO_RESTORE_OFFER: &str = "no_restore_offer";
+pub const ERR_CONFIG_STALE: &str = "config_stale";
+pub const ERR_CONFIG_UNAVAILABLE: &str = "config_unavailable";
+pub const ERR_CONFIG_CONFLICT: &str = "config_conflict";
+pub const ERR_CONFIG_TRUST_REQUIRED: &str = "config_trust_required";
+pub const ERR_INVALID_RESET: &str = "invalid_reset";
+pub const ERR_CONFIG_COMMIT_UNKNOWN: &str = "config_commit_unknown";
+
 fn home_from(
     home_env: Option<std::ffi::OsString>,
     os_home: impl FnOnce() -> Option<std::path::PathBuf>,
@@ -942,6 +950,89 @@ pub struct ConfigSubscription {
     pub last_error: Option<String>,
 }
 
+/// Saved edits for the selected subscription. No baseline or patch values are exposed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SubscriptionEdits {
+    /// Opaque server token scoped to this file, binding and generation.
+    pub revision: String,
+    pub status: EditStatus,
+    pub changes: Vec<ConfigChange>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum EditStatus {
+    Ready,
+    Conflict,
+    TrustRequired,
+    BaselineMissing,
+    Drift,
+    Damaged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ConfigChange {
+    /// Opaque saved operation ID. Draft-only changes have no ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub id: Option<String>,
+    /// Literal object keys, not a dotted path or JSON Pointer.
+    pub path: Vec<String>,
+    pub kind: ChangeKind,
+    pub blocked: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeKind {
+    Set,
+    Added,
+    Removed,
+}
+
+/// Reset saved operations by ID and draft-only changes by key segments, or reset all.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResetTarget {
+    Items {
+        ids: Vec<String>,
+        draft_paths: Vec<Vec<String>>,
+    },
+    All,
+}
+
+impl<'de> Deserialize<'de> for ResetTarget {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Serde ignores extra fields on internally tagged unit variants, even with
+        // deny_unknown_fields. Decode `all` as an empty struct to reject mixed targets.
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+        enum Target {
+            Items {
+                ids: Vec<String>,
+                draft_paths: Vec<Vec<String>>,
+            },
+            All {},
+        }
+
+        Ok(match Target::deserialize(deserializer)? {
+            Target::Items { ids, draft_paths } => Self::Items { ids, draft_paths },
+            Target::All {} => Self::All,
+        })
+    }
+}
+
+/// Unsaved draft only; the selected file and its revision have not changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ConfigResetPreview {
+    pub file: String,
+    pub revision: String,
+    pub raw_text: String,
+    /// Cumulative IDs to carry into the next preview or explicit save.
+    pub release_ids: Vec<String>,
+    pub changes: Vec<ConfigChange>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct ConfigFileEntry {
     /// File name in the global config directory (or registered path for external configs).
@@ -995,6 +1086,10 @@ pub struct ConfigFilesInfo {
     pub project_overrides: Vec<String>,
     /// Non-fatal warnings from loading the effective merged config.
     pub warnings: Vec<String>,
+    /// Present only for a selected subscription.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub subscription_edits: Option<SubscriptionEdits>,
 }
 
 /// Values of [`PartLayoutMeta::kind`].
@@ -1585,13 +1680,28 @@ pub enum Request {
         #[ts(optional = nullable)]
         cwd: Option<String>,
     },
-    /// Save a global config profile via atomic copy-on-write. -> `ConfigFilesInfo`
+    /// Simulate a reset on the current draft without writing or refreshing. -> `ConfigResetPreview`
+    PreviewConfigReset {
+        file: String,
+        expected_revision: String,
+        content: String,
+        release_ids: Vec<String>,
+        target: ResetTarget,
+    },
+    /// Save the final draft without detaching a subscription. -> `ConfigFilesInfo`
     SaveConfigFile {
         file: String,
         content: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional = nullable)]
         cwd: Option<String>,
+        /// Required for existing subscriptions; omit for local files.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        expected_revision: Option<String>,
+        /// Release saved operations before applying the final content, not after.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        release_ids: Vec<String>,
     },
     /// Back up existing `ref.json` and create a new active `ref.json`. -> `ConfigFilesInfo`
     CreateConfigFile {
@@ -1626,6 +1736,9 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional = nullable)]
         cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        expected_revision: Option<String>,
     },
     /// Set, update, or clear a remote config subscription. -> `ConfigFilesInfo`
     SetConfigSubscription {
@@ -1636,6 +1749,9 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional = nullable)]
         cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        expected_revision: Option<String>,
     },
     /// Fetch and refresh a subscribed config file immediately. -> `ConfigFilesInfo`
     RefreshConfigSubscription {

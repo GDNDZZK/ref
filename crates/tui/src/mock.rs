@@ -1226,6 +1226,7 @@ impl Mock {
             | Request::SetFocus { .. }
             | Request::Shutdown => self.ok(request_id, json!({})),
             Request::GetConfigFiles { .. }
+            | Request::PreviewConfigReset { .. }
             | Request::SaveConfigFile { .. }
             | Request::CreateConfigFile { .. }
             | Request::SelectConfigFile { .. }

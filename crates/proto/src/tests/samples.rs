@@ -19,6 +19,10 @@ pub const RATE_LIMIT_ERROR: &str = "429 Too Many Requests: rate limit exceeded";
 pub const SESSION_ID: &str = "ses_a1b2c3d4";
 pub const MESSAGE_ID: &str = "msg_0f1e2d3c";
 pub const CALL_ID: &str = "call_9x8y7z";
+pub const CONFIG_REVISION: &str = "rev-1";
+pub const MODEL_CHANGE_ID: &str = "change-1";
+pub const SAVED_CONFIG: &str =
+    "{\n  \"$name\": \"Work\",\n  \"model\": \"anthropic/claude-sonnet-4\"\n}\n";
 
 pub fn model() -> ModelRef {
     ModelRef {
@@ -618,7 +622,38 @@ pub fn config_files_info() -> ConfigFilesInfo {
         env_config_override: None,
         project_overrides: vec!["/home/user/project/.ref/ref.json".into()],
         warnings: vec![],
+        subscription_edits: Some(SubscriptionEdits {
+            revision: CONFIG_REVISION.into(),
+            status: EditStatus::Ready,
+            changes: vec![ConfigChange {
+                id: Some(MODEL_CHANGE_ID.into()),
+                path: vec!["model".into()],
+                kind: ChangeKind::Set,
+                blocked: false,
+            }],
+        }),
     }
+}
+
+/// The save releases the model pin and deletes the provider block, keeping the binding.
+pub fn saved_config_files_info() -> ConfigFilesInfo {
+    let mut info = config_files_info();
+    info.raw_text = SAVED_CONFIG.into();
+    info.parsed = serde_json::from_str(SAVED_CONFIG).expect("saved config");
+    info.env_status.clear();
+    info.files[0].size = SAVED_CONFIG.len() as u64;
+    info.files[0].summary = "anthropic/claude-sonnet-4".into();
+    info.subscription_edits = Some(SubscriptionEdits {
+        revision: "rev-2".into(),
+        status: EditStatus::Ready,
+        changes: vec![ConfigChange {
+            id: Some("change-2".into()),
+            path: vec!["provider".into()],
+            kind: ChangeKind::Removed,
+            blocked: false,
+        }],
+    });
+    info
 }
 
 pub fn mcp_servers() -> Vec<McpServerStatus> {
