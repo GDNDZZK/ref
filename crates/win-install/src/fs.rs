@@ -830,6 +830,25 @@ fn probe_ancestor(dir: &File) -> R<()> {
     Ok(())
 }
 
+fn check_probe_name(dir: &File, name: &str) -> R<()> {
+    // A custom 8.3 alias need not contain '~'. Avoid unrelated SMB normalization queries.
+    const DOS_STEM: usize = 8;
+    const DOS_EXT: usize = 3;
+    let (stem, ext) = name.split_once('.').unwrap_or((name, ""));
+    let possible_alias = stem.encode_utf16().count() <= DOS_STEM
+        && ext.encode_utf16().count() <= DOS_EXT;
+    if !possible_alias && ordinal(name) != ordinal(CONTROL) {
+        return Ok(());
+    }
+    let path = final_name(dir, VOLUME_NAME_NONE, i16::MAX as usize + 1)?;
+    let path = OsString::from_wide(&path);
+    let actual = Path::new(&path).file_name().ok_or_else(|| unsafe_path("marker name"))?;
+    if actual.as_encoded_bytes().eq_ignore_ascii_case(CONTROL.as_bytes()) {
+        return Err(unsafe_path("reserved product location"));
+    }
+    Ok(())
+}
+
 fn probe_directory(root: File, parts: Components<'_>) -> R<Vec<File>> {
     probe_ancestor(&root)?;
     let mut chain = vec![root];
@@ -845,6 +864,7 @@ fn probe_directory(root: File, parts: Components<'_>) -> R<Vec<File>> {
         let access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
         let next = relative(parent, name, access, SHARE_RW, nt::FILE_OPEN, 0).map_err(nt_error)?;
         probe_ancestor(&next)?;
+        check_probe_name(&next, name)?;
         chain.push(next);
     }
     Ok(chain)
@@ -1626,18 +1646,49 @@ mod tests {
         fs::remove_dir(root).unwrap();
     }
 
-    #[test]
-    fn short_name_never_authorizes_a_portable_write() {
-        let root = sandbox();
-        let path = root.join("Long directory name");
-        fs::create_dir(&path).unwrap();
+    fn short_path(path: &Path) -> PathBuf {
         let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
         let capacity = unsafe { GetShortPathNameW(wide.as_ptr(), null_mut(), 0) };
         assert_ne!(capacity, 0);
         let mut short = vec![0; capacity as usize];
         let len = unsafe { GetShortPathNameW(wide.as_ptr(), short.as_mut_ptr(), capacity) };
         assert!(len > 0 && (len as usize) < short.len());
-        let alias = PathBuf::from(OsString::from_wide(&short[..len as usize]));
+        PathBuf::from(OsString::from_wide(&short[..len as usize]))
+    }
+
+    #[test]
+    fn control_alias_is_not_a_portable_ancestor() {
+        let root = sandbox();
+        let control = root.join(".ReF-SeTuP");
+        let work = control.join("work");
+        fs::create_dir(&control).unwrap();
+        fs::create_dir(&work).unwrap();
+        let short = short_path(&control);
+        let alias = root.join(short.file_name().unwrap());
+        for dir in [&control, &alias] {
+            let app = dir.join("work");
+            assert_eq!(marker(dir).unwrap_err().stage, "reserved product location");
+            assert_eq!(marker(&app).unwrap_err().stage, "reserved product location");
+            assert!(crate::enter_product(&app.join("unused.exe")).is_err());
+        }
+        fs::remove_dir(work).unwrap();
+        fs::remove_dir(control).unwrap();
+
+        for name in ["Tools~Preview", "TOOLS~1", ".ref-setup-old"] {
+            let dir = root.join(name);
+            fs::create_dir(&dir).unwrap();
+            assert!(!marker(&dir).unwrap());
+            fs::remove_dir(dir).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn short_name_never_authorizes_a_portable_write() {
+        let root = sandbox();
+        let path = root.join("Long directory name");
+        fs::create_dir(&path).unwrap();
+        let alias = short_path(&path);
         // Volumes with short-name creation disabled can return the original spelling.
         if alias != path {
             assert!(walk_portable(&alias).is_err());
