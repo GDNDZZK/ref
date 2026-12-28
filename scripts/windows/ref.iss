@@ -233,7 +233,7 @@ var
   StopGitRequested, ExitRequested: Boolean;
   RootEdit: TNewEdit;
   InstallButton, OptionsButton: TNewButton;
-  PageTop, PageHeight: Integer;
+  PageTop, PageHeight, CancelLeft: Integer;
   RefPathCheck, DesktopCheck, MenuCheck, PortableCheck, GitPathCheck: TNewCheckBox;
   ProblemControl: TWinControl;
   InitialRoot, LayoutError: String;
@@ -413,6 +413,8 @@ begin
     Result := FmtMessage(CustomMessage('ChooseParent'), [Leaf]);
     exit;
   end;
+  { Inno may reconnect a mapped drive before NextButtonClick, even in silent mode. }
+  if ProbeLocalDirectory(Value + '\ref') = LocalFileUnknown then exit;
   Plan.RootDir := Value;
   Plan.AppDir := Value + '\ref';
   WizardForm.DirEdit.Text := Plan.AppDir;
@@ -544,7 +546,8 @@ procedure BrowseRoot(Sender: TObject);
 var
   Folder: String;
 begin
-  Folder := RootEdit.Text;
+  LayoutError := ResolveLayout(RootEdit.Text, InstallPlan);
+  if LayoutError = '' then Folder := InstallPlan.RootDir else Folder := '';
   if BrowseForFolder(CustomMessage('Root'), Folder, False) then
     RootEdit.Text := Folder;
 end;
@@ -566,6 +569,7 @@ end;
 procedure InstallClick(Sender: TObject);
 begin
   { Inno validates the hidden DirEdit before NextButtonClick. }
+  LayoutError := ResolveLayout(RootEdit.Text, InstallPlan);
   if LayoutError <> '' then begin
     ProblemControl := RootEdit;
     ShowProblem(LayoutError);
@@ -634,6 +638,7 @@ begin
   WizardForm.DirBrowseButton.Visible := False;
   PageTop := WizardForm.InnerNotebook.Top;
   PageHeight := WizardForm.InnerNotebook.Height;
+  CancelLeft := WizardForm.CancelButton.Left;
   W := WizardForm.InnerNotebook.Width;
   Gap := ScaleX(8);
   Y := CreateHeading;
@@ -681,11 +686,15 @@ begin
     WizardForm.InnerNotebook.Top := 0;
     WizardForm.InnerNotebook.Height := PageHeight + PageTop;
     WizardForm.NextButton.Visible := False;
-    WizardForm.CancelButton.Visible := False;
+    { Inno routes window close through CancelButton.CanFocus. }
+    WizardForm.CancelButton.TabStop := False;
+    WizardForm.CancelButton.Left := -WizardForm.CancelButton.Width;
     WizardForm.ActiveControl := InstallButton;
   end else begin
     WizardForm.InnerNotebook.Top := PageTop;
     WizardForm.InnerNotebook.Height := PageHeight;
+    WizardForm.CancelButton.Left := CancelLeft;
+    WizardForm.CancelButton.TabStop := True;
   end;
 end;
 
