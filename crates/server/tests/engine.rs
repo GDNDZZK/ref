@@ -4058,6 +4058,15 @@ async fn private_process(test: &str) -> Option<PrivateLog> {
                     panic!("{id} in diagnostics");
                 }
             }
+            match test {
+                "attachment_plain_option_diagnostics" if report.contains("F2_OPTIONS_OVERPROTECTED") => {
+                    panic!("plain option diagnostics overprotected");
+                }
+                "attachment_summary_inherits_main_scope" if report.contains("F2_SUMMARY_OVERPROTECTED") => {
+                    panic!("plain summary diagnostics overprotected");
+                }
+                _ => {}
+            }
             panic!("isolated check failed");
         }
         assert!(report.contains("1 passed;"), "isolated check missing");
@@ -4109,9 +4118,31 @@ async fn notifications(hub: &Arc<Hub>) -> Arc<Conn> {
     conn
 }
 
+const DIAG_MAIN: &str = "diag-c62b-main";
+const DIAG_RETRY: &str = "diag-c62b-retry";
+const DIAG_END: &str = "diag-c62b-end";
+
+// Only whole, expected diagnostic fields may carry the synthetic plain markers.
+// This is additional to the unmodified private-material checks, never used on logs.
+fn check_plain_fields(value: &Value, fields: &[(&str, &str)]) {
+    let mut text = value.to_string();
+    for (key, expected) in fields {
+        let field = format!("\"{key}\":{}", json!(expected));
+        text = text.replace(&field, "");
+    }
+    assert_private(&text, &["diag-c62b-".into()]);
+}
+
 fn check_notes(conn: &Conn, expected: &[(NotifyKind, Option<&str>)], needles: &[String]) {
     let frames = conn.out.drain();
     assert_private(&json!(frames).to_string(), needles);
+    if let [(_, Some(detail))] = expected {
+        for frame in &frames {
+            if matches!(frame, ServerFrame::Notify { .. }) {
+                check_plain_fields(&json!(frame), &[("detail", detail)]);
+            }
+        }
+    }
     let found = frames.iter().filter_map(|frame| match frame {
         ServerFrame::Notify { notify_kind, detail, .. } => Some((*notify_kind, detail.as_deref())),
         _ => None,
@@ -4123,6 +4154,7 @@ fn check_failed(s: &Arc<Session>, expected: &str, needles: &[String]) {
     let info = s.info();
     assert_private(&json!(info).to_string(), needles);
     assert!(info.last_error.as_deref() == Some(expected));
+    check_plain_fields(&json!(info), &[("last_error", expected)]);
     let history = messages(s);
     let last = history.last().unwrap();
     assert!(last.role == Role::Assistant && last.error.as_deref() == Some(expected));
@@ -4137,6 +4169,7 @@ async fn check_reopen(hub: &Arc<Hub>, s: &Session, expected: &str, needles: &[St
     assert!(saved.messages.last().unwrap().error.as_deref() == Some(expected));
     let snapshot = call(hub, &conn, attach_request(s, None)).await;
     assert_private(&snapshot.to_string(), needles);
+    check_plain_fields(&snapshot, &[("last_error", expected), ("error", expected)]);
     assert!(snapshot["snapshot"]["info"]["last_error"] == expected);
     let req = Request::Messages {
         session_id: s.id.clone(),
@@ -4147,6 +4180,7 @@ async fn check_reopen(hub: &Arc<Hub>, s: &Session, expected: &str, needles: &[St
     };
     let page = call(hub, &conn, req).await;
     assert_private(&page.to_string(), needles);
+    check_plain_fields(&page, &[("error", expected)]);
     assert!(page["messages"].as_array().unwrap().last().unwrap()["error"] == expected);
 }
 
@@ -4395,6 +4429,261 @@ async fn protected_sources(log: &PrivateLog) {
     }
 }
 
+fn encrypted_include() -> Value {
+    json!(["reasoning.encrypted_content"])
+}
+
+fn diagnostic_needles() -> Vec<String> {
+    [DIAG_MAIN, DIAG_RETRY, DIAG_END].map(String::from).into()
+}
+
+fn diagnostic_retry() -> Reply {
+    Reply::StatusWithHeaders(
+        RATE_LIMIT,
+        vec![("retry-after".into(), "30".into())],
+        DIAG_RETRY.into(),
+    )
+}
+
+async fn diagnostic_status(s: &Arc<Session>, began: i64) -> SessionStatus {
+    wait_session(s, "diagnostic retry", |s| {
+        matches!(s.info().status, SessionStatus::Retrying { .. })
+    })
+    .await;
+    let status = s.info().status;
+    assert!(matches!(status, SessionStatus::Retrying { attempt: 1, next_at, .. }
+        if next_at >= began + 30_000 && next_at <= ref_proto::now_ms() + 30_000));
+    status
+}
+
+async fn retry_diagnostic(hub: &Arc<Hub>, s: &Arc<Session>, conn: &Arc<Conn>) {
+    let req = Request::RetryNow { session_id: s.id.clone() };
+    assert!(call(hub, conn, req).await["retried"] == true);
+    wait_idle(s).await;
+}
+
+fn check_terminal(
+    s: &Arc<Session>,
+    notes: &Conn,
+    evs: &[SessionEvent],
+    expected: &str,
+    needles: &[String],
+) {
+    assert_private(&json!(evs).to_string(), needles);
+    let errors = evs.iter().filter_map(|event| match event {
+        SessionEvent::Error { text } => Some(text.as_str()),
+        _ => None,
+    });
+    assert!(errors.eq([expected]));
+    assert!(evs.iter().any(|event| matches!(event, SessionEvent::Info { info }
+        if info.status.is_idle() && info.last_error.as_deref() == Some(expected))));
+    assert!(evs.iter().any(|event| matches!(event, SessionEvent::Message { message }
+        if message.role == Role::Assistant && message.error.as_deref() == Some(expected))));
+    assert!(s.info().status.is_idle());
+    check_failed(s, expected, needles);
+    check_notes(notes, &[(NotifyKind::TurnError, Some(expected))], needles);
+}
+
+async fn option_diagnostic(
+    log: &PrivateLog,
+    api: ApiKind,
+    options: Value,
+    reasoning: bool,
+    temperature: Option<f64>,
+    protected: bool,
+) -> bool {
+    let m = mock(Arc::new(|_, _| Reply::Status(RATE_LIMIT, DIAG_END.into()))).await;
+    let mut cfg = api_config(&m, api, false);
+    let model = cfg.providers.get_mut("mock").unwrap().models.get_mut("m").unwrap();
+    model.reasoning = reasoning;
+    model.temperature = temperature;
+    cfg.agents.get_mut(BUILD).unwrap().options = options.as_object().unwrap().clone();
+    let (hub, s) = diagnostic_session(cfg, 1).await;
+    let conn = attached_conn(&hub, &s).await;
+    let notes = notifications(&hub).await;
+    prompt(&hub, &s, "plain-probe");
+    wait_idle(&s).await;
+    assert!(m.count() == 1 && s.lock().window_start_seq == 0);
+    let body = &m.bodies()[0];
+    assert!(body["model"] == "m");
+    let overlay = |field: &str| {
+        options["body"].get(field).or_else(|| options["extraBody"].get(field))
+    };
+    let t = temperature.map(Value::from);
+    let sampling = overlay("temperature").or_else(|| options.get("temperature")).or(t.as_ref());
+    assert!(body.get("temperature") == sampling);
+    if options.get("thinking").is_some() {
+        assert!(body["thinking"]["type"] == "enabled");
+    }
+    if api == OpenAIResponses {
+        assert!(body["store"] == false);
+        let default = (reasoning || options.get("reasoningEffort").is_some()).then(encrypted_include);
+        assert!(body.get("include") == options.get("include").or(default.as_ref()));
+        if options.get("reasoningEffort").is_some() {
+            assert!(body["reasoning"] == json!({"effort":"high","summary":"auto"}));
+        }
+        let input = json!([{"role":"user","content":[{"type":"input_text","text":"plain-probe"}]}]);
+        assert!(body.get("input") == Some(overlay("input").unwrap_or(&input)));
+    } else {
+        assert!(body.get("include").is_none());
+        if let Some(messages) = overlay("messages") {
+            assert!(body.get("messages") == Some(messages));
+        } else {
+            let user = non_system(body);
+            assert!(user.len() == 1 && user[0]["role"] == "user");
+            if api == OpenAIChat {
+                assert!(user[0]["content"] == "plain-probe");
+            } else {
+                assert!(user[0]["content"][0]["text"] == "plain-probe");
+            }
+        }
+    }
+    let plain = format!("HTTP 429: {DIAG_END}");
+    let overprotected = !protected && s.info().last_error.as_deref() == Some(PUBLIC_RATE);
+    let expected = if protected || overprotected { PUBLIC_RATE } else { &plain };
+    let mut needles = diagnostic_needles();
+    if !protected && !overprotected {
+        needles.retain(|n| n != DIAG_END);
+    }
+    let evs = events(&conn);
+    check_terminal(&s, &notes, &evs, expected, &needles);
+    check_plain_fields(&json!(evs), &[("error", expected), ("last_error", expected), ("text", expected)]);
+    check_reopen(&hub, &s, expected, &needles).await;
+    assert_private(&log.take(), &diagnostic_needles());
+    !overprotected
+}
+
+async fn option_sources(log: &PrivateLog, options: Value) {
+    for source in ["new", "legacy", "goal", "tool", "summary", "window"] {
+        let m = mock(Arc::new(move |n, _| match (source, n) {
+            ("new", 0) => diagnostic_retry(),
+            ("tool", 0) => Reply::Tools(vec![tool(
+                "shot", "read", json!({"purpose":"check","path":"shot.png"}),
+            )]),
+            _ => Reply::Status(RATE_LIMIT, DIAG_END.into()),
+        }))
+        .await;
+        let mut cfg = api_config(&m, OpenAIChat, matches!(source, "new" | "tool"));
+        cfg.agents.get_mut(BUILD).unwrap().options = options.as_object().unwrap().clone();
+        let (hub, s) = diagnostic_session(cfg, if source == "new" { 2 } else { 1 }).await;
+        let conn = attached_conn(&hub, &s).await;
+        let notes = notifications(&hub).await;
+        let image = tiny_png(101);
+        let mut needles = private_needles(&hub, &image);
+        needles.extend(diagnostic_needles());
+        let mut msg = history_text("source-probe");
+        match source {
+            "legacy" => msg = ref_server::session::user_message(
+                MessageSource::Human, "source-probe".into(), vec![image.clone()],
+            ),
+            "goal" => msg.goal_context = Some(ref_proto::GoalInjection {
+                text: "goal".into(),
+                images: vec![image.clone()],
+            }),
+            "tool" => {
+                let path = std::path::Path::new(&s.info().cwd).join("shot.png");
+                assert!(std::fs::write(path, STANDARD.decode(&image.data).unwrap()).is_ok());
+            }
+            "summary" => s.lock().messages.push(summary_row()),
+            "window" => {
+                s.lock().messages.push(history_text("window-prefix"));
+                ref_server::ops::persist(&hub, &s);
+                assert!(hub.store.flush().is_ok());
+                let mut st = s.lock();
+                st.messages.clear();
+                st.window_start_seq = 1;
+            }
+            "new" => {}
+            _ => unreachable!(),
+        }
+        if source == "new" {
+            let began = ref_proto::now_ms();
+            let req = image_prompt(&s, "source-probe", std::slice::from_ref(&image));
+            call(&hub, &conn, req).await;
+            let status = diagnostic_status(&s, began).await;
+            assert!(matches!(status, SessionStatus::Retrying { error, .. } if error == PUBLIC_RATE));
+            assert!(m.count() == 1 && messages(&s)[0].prompt_images()[0].image.is_stub());
+            check_notes(&notes, &[], &needles);
+            retry_diagnostic(&hub, &s, &conn).await;
+        } else {
+            ref_server::engine::submit(&hub, &s, msg);
+            wait_idle(&s).await;
+        }
+        let bodies = m.bodies();
+        assert!(bodies.len() == 1 + usize::from(matches!(source, "new" | "tool")));
+        for (n, body) in bodies.iter().enumerate() {
+            let wire = body.to_string();
+            assert!(wire.contains("source-probe") && body.get("include").is_none());
+            assert!(body.get("temperature") == options.pointer("/body/temperature"));
+            match source {
+                "new" => assert!(wire.contains(&image.data) && wire.contains("![image1](file:///")),
+                "legacy" | "goal" => assert!(wire.contains("[image omitted:")),
+                "tool" => assert!(wire.contains(&image.data) == (n == 1)),
+                "summary" => assert!(non_system(body)[0]["content"].as_str().unwrap().contains("summary")),
+                "window" => assert!(s.lock().window_start_seq == 1 && !wire.contains("window-prefix")),
+                _ => unreachable!(),
+            }
+        }
+        let evs = events(&conn);
+        if source == "new" {
+            assert!(evs.iter().any(|e| matches!(e, SessionEvent::Info { info }
+                if matches!(&info.status, SessionStatus::Retrying { error, .. } if error == PUBLIC_RATE))));
+        }
+        check_terminal(&s, &notes, &evs, PUBLIC_RATE, &needles);
+        assert_private(&log.take(), &needles);
+    }
+}
+
+#[tokio::test]
+async fn attachment_plain_option_diagnostics() {
+    let Some(log) = private_process("attachment_plain_option_diagnostics").await else {
+        return;
+    };
+    let include = encrypted_include();
+    let mut mismatches = 0;
+    for api in [OpenAIChat, OpenAIResponses, Anthropic] {
+        let reasoning = api == OpenAIResponses;
+        let base = if reasoning { json!({"store":false}) } else { json!({}) };
+        assert!(option_diagnostic(&log, api, base.clone(), reasoning, None, false).await);
+        let mut explicit = base;
+        explicit["include"] = include.clone();
+        mismatches += usize::from(!option_diagnostic(&log, api, explicit, reasoning, None, false).await);
+        let (canonical, t) = if api == Anthropic {
+            (json!({}), Some(0.3))
+        } else {
+            (json!({"temperature":0.3}), None)
+        };
+        assert!(option_diagnostic(&log, api, canonical, false, t, false).await);
+        for options in [json!({"body":{"temperature":0.3}}), json!({"extraBody":{"temperature":0.3}})] {
+            mismatches += usize::from(!option_diagnostic(&log, api, options, false, None, false).await);
+        }
+    }
+    for options in [
+        json!({"reasoningEffort":"high","reasoningSummary":"auto","include":include}),
+        json!({"reasoningEffort":"high","reasoningSummary":"auto","include":include,
+               "body":{"temperature":0.3}}),
+    ] {
+        mismatches += usize::from(!option_diagnostic(&log, OpenAIResponses, options, false, None, false).await);
+    }
+    let replacement = json!([{"role":"user","content":"external"}]);
+    for (api, options, reasoning) in [
+        (OpenAIChat, json!({"body":{"temperature":0.3,"messages":replacement}}), false),
+        (OpenAIResponses, json!({"body":{"temperature":0.3,"input":replacement}}), false),
+        (OpenAIChat, json!({"extraBody":{"messages":replacement},"body":{"temperature":0.3}}), false),
+        (OpenAIResponses, json!({"include":include,"body":{"input":replacement}}), true),
+        (OpenAIResponses, json!({"include":["unknown"]}), true),
+        (OpenAIResponses, json!({"include":include}), false),
+        (OpenAIChat, json!({"body":{"temperature":"0.3"}}), false),
+        (Anthropic, json!({"thinking":{"type":"enabled"},"body":{"temperature":0.3}}), false),
+    ] {
+        assert!(option_diagnostic(&log, api, options, reasoning, None, true).await);
+    }
+    option_sources(&log, json!({"include":include})).await;
+    option_sources(&log, json!({"body":{"temperature":0.3}})).await;
+    assert_private(&log.take(), &diagnostic_needles());
+    assert!(mismatches == 0, "F2_OPTIONS_OVERPROTECTED");
+}
+
 async fn unavailable_depot(log: &PrivateLog) {
     let m = mock(Arc::new(|_, _| Reply::Text("ok".into()))).await;
     let root = std::env::current_dir().unwrap().join("unavailable");
@@ -4594,6 +4883,242 @@ async fn clipped_overflow(log: &PrivateLog, summary_succeeds: bool) {
     );
     check_failed(&s, &failure, &needles);
     check_notes(&notes, &[(NotifyKind::TurnError, Some(&failure))], &needles);
+}
+
+const SUMMARY_SYSTEM: &str = "isolated summary system";
+const FIRST_TEXT: &str = "initial-probe";
+const FIRST_REPLY: &str = "initial-answer";
+const TAIL_TEXT: &str = "tail-probe";
+const EXTERNAL_TEXT: &str = "main-replacement";
+
+fn check_summary_wire(body: &Value, api: ApiKind, options: &Value) {
+    let text = body.to_string();
+    assert_private(&text, &[]);
+    assert!(!text.contains(TAIL_TEXT) && !text.contains(EXTERNAL_TEXT));
+    assert!(body["model"] == "small-wire" && body.get("tools").is_none());
+    assert!(body.get("temperature") == options.pointer("/body/temperature"));
+    assert!(body.get("previous_response_id") == options.get("previous_response_id"));
+    let expected = [FIRST_TEXT, FIRST_REPLY, ref_server::compaction::SUMMARY_REQUEST];
+    if api == OpenAIResponses {
+        assert!(body["instructions"] == SUMMARY_SYSTEM);
+        assert!(body["include"] == encrypted_include() && body.get("reasoning").is_none());
+        let items = body["input"].as_array().expect("summary input");
+        assert!(items.len() == expected.len());
+        for (i, item) in items.iter().enumerate() {
+            let kind = if i == 1 { "output_text" } else { "input_text" };
+            assert!(item["content"].as_array().is_some_and(|parts| parts.len() == 1));
+            assert!(item["content"][0]["type"] == kind && item["content"][0]["text"] == expected[i]);
+        }
+    } else {
+        assert!(api == OpenAIChat && body["messages"][0]["content"] == SUMMARY_SYSTEM);
+        let input = non_system(body);
+        assert!(input.iter().map(|msg| msg["content"].as_str()).eq(expected.map(Some)));
+    }
+}
+
+async fn text_overflow(
+    log: &PrivateLog,
+    main_options: Value,
+    summary_api: ApiKind,
+    summary_options: Value,
+    main_protected: bool,
+    summary_protected: bool,
+) {
+    let m = mock(Arc::new(|n, _| match n {
+        0 => Reply::Text(FIRST_REPLY.into()),
+        1 => Reply::Status(TOO_LARGE, DIAG_MAIN.into()),
+        2 => diagnostic_retry(),
+        _ => Reply::Status(RATE_LIMIT, DIAG_END.into()),
+    }))
+    .await;
+    let mut cfg = api_config(&m, OpenAIChat, false);
+    cfg.compaction.auto = false;
+    cfg.agents.get_mut(BUILD).unwrap().options = main_options.as_object().unwrap().clone();
+    cfg.providers.get_mut("mock").unwrap().models.insert(
+        "small".into(),
+        ref_config::ModelConfig {
+            key: "small".into(),
+            id: "small-wire".into(),
+            name: "Small".into(),
+            context: MOCK_CONTEXT,
+            ..Default::default()
+        },
+    );
+    let provider = if summary_api == OpenAIResponses {
+        let mut other = cfg.providers["mock"].clone();
+        other.id = "summary-responses".into();
+        other.api = Some("responses".into());
+        cfg.providers.insert(other.id.clone(), other);
+        "summary-responses"
+    } else {
+        "mock"
+    };
+    cfg.agents.insert(
+        "compaction".into(),
+        ref_config::AgentConfig {
+            name: "compaction".into(),
+            hidden: true,
+            prompt: SUMMARY_SYSTEM.into(),
+            model: Some(ref_proto::ModelRef {
+                provider: provider.into(),
+                model: "small".into(),
+                variant: None,
+            }),
+            options: summary_options.as_object().unwrap().clone(),
+            ..Default::default()
+        },
+    );
+    let (hub, s) = diagnostic_session(cfg, 2).await;
+    prompt(&hub, &s, FIRST_TEXT);
+    wait_idle(&s).await;
+    assert!(m.count() == 1 && last_text(&s) == FIRST_REPLY && s.info().last_error.is_none());
+    let conn = attached_conn(&hub, &s).await;
+    let notes = notifications(&hub).await;
+    let began = ref_proto::now_ms();
+    prompt(&hub, &s, TAIL_TEXT);
+    let status = diagnostic_status(&s, began).await;
+    assert!(m.count() == 3);
+    {
+        let st = s.lock();
+        assert!(st.window_start_seq == 0 && st.info.goal.is_none());
+        assert!(st.messages.len() == 3);
+        for (msg, text) in st.messages.iter().zip([FIRST_TEXT, FIRST_REPLY, TAIL_TEXT]) {
+            assert!(msg.goal_context.is_none() && msg.source == MessageSource::Human);
+            assert!(matches!(&msg.parts[..], [Part::Text { text: t, .. }] if t == text));
+        }
+    }
+    let t_case = !summary_protected && summary_options == json!({"body":{"temperature":0.3}});
+    let overprotected = t_case && matches!(&status, SessionStatus::Retrying { error, .. }
+        if error == &format!("Compaction failed: {PUBLIC_RATE}"));
+    let mut needles = diagnostic_needles();
+    if !main_protected {
+        needles.retain(|n| n != DIAG_MAIN);
+    }
+    if !summary_protected && !overprotected {
+        needles.retain(|n| n != DIAG_RETRY && n != DIAG_END);
+    }
+    check_notes(&notes, &[], &needles);
+    retry_diagnostic(&hub, &s, &conn).await;
+    let bodies = m.bodies();
+    assert!(bodies.len() == 4 && bodies[0]["model"] == "m" && bodies[1]["model"] == "m");
+    if main_options.pointer("/body/messages").is_some() {
+        assert!(bodies[1]["messages"] == json!([{"role":"user","content":EXTERNAL_TEXT}]));
+    } else {
+        let main = non_system(&bodies[1]);
+        assert!(main.len() == 3 && main[2]["content"] == TAIL_TEXT);
+    }
+    for body in &bodies[2..] {
+        check_summary_wire(body, summary_api, &summary_options);
+    }
+    assert!(messages(&s).len() == 4 && messages(&s).iter().all(|m| m.source != MessageSource::Compaction));
+    let main = if main_protected { PUBLIC_LIMIT.into() } else { format!("HTTP 413: {DIAG_MAIN}") };
+    let (retry, end) = if summary_protected || overprotected {
+        (PUBLIC_RATE.into(), PUBLIC_RATE.into())
+    } else {
+        (format!("HTTP 429: {DIAG_RETRY}"), format!("HTTP 429: {DIAG_END}"))
+    };
+    let retry_error = format!("Compaction failed: {retry}");
+    let note = format!("Retrying after error (attempt 1): {retry}");
+    let failure = format!("Context window exceeded ({main}) and compaction failed: {end}");
+    assert!(matches!(&status, SessionStatus::Retrying { error, .. } if error == &retry_error));
+    let evs = events(&conn);
+    check_compaction(&evs, &needles, &note, Some(&failure));
+    let steps = evs.iter().filter_map(|event| match event {
+        SessionEvent::CompactionStream { reset: true, done: false, note: None, .. } => Some(0),
+        SessionEvent::Info { info } if info.status == status => Some(1),
+        SessionEvent::CompactionStream { reset: true, done: false, note: Some(_), .. } => Some(2),
+        SessionEvent::CompactionStream { reset: false, done: true, .. } => Some(3),
+        SessionEvent::Error { .. } => Some(4),
+        _ => None,
+    });
+    let mut steps: Vec<_> = steps.collect();
+    steps.dedup(); // Info can repeat while a title completes.
+    assert!(steps == [0, 1, 2, 3, 4]);
+    check_terminal(&s, &notes, &evs, &failure, &needles);
+    check_plain_fields(&json!(evs), &[
+        ("note", &note), ("error", &retry_error), ("error", &failure),
+        ("text", &failure), ("last_error", &failure),
+    ]);
+    check_reopen(&hub, &s, &failure, &needles).await;
+    assert_private(&log.take(), &diagnostic_needles());
+    assert!(!overprotected, "F2_SUMMARY_OVERPROTECTED");
+}
+
+async fn retry_scope_is_sticky(log: &PrivateLog) {
+    for protected in [true, false] {
+        let m = mock(Arc::new(|n, _| match n {
+            0 => diagnostic_retry(),
+            _ => Reply::Status(RATE_LIMIT, DIAG_END.into()),
+        }))
+        .await;
+        let cfg = config(&m.url);
+        assert!(cfg.agents[BUILD].options.is_empty() && cfg.providers["mock"].models["m"].options.is_empty());
+        let (hub, s) = diagnostic_session(cfg, 2).await;
+        let conn = attached_conn(&hub, &s).await;
+        let notes = notifications(&hub).await;
+        let mut msg = history_text("sticky-probe");
+        if protected {
+            msg.source = MessageSource::Compaction;
+        }
+        let began = ref_proto::now_ms();
+        ref_server::engine::submit(&hub, &s, msg.clone());
+        let status = diagnostic_status(&s, began).await;
+        assert!(m.count() == 1);
+        let (retry, end) = if protected {
+            (PUBLIC_RATE.into(), PUBLIC_RATE.into())
+        } else {
+            (format!("HTTP 429: {DIAG_RETRY}"), format!("HTTP 429: {DIAG_END}"))
+        };
+        assert!(matches!(&status, SessionStatus::Retrying { error, .. } if error == &retry));
+        let mut needles = diagnostic_needles();
+        if !protected {
+            needles.retain(|n| n == DIAG_MAIN);
+        }
+        check_notes(&notes, &[], &needles);
+        {
+            // Test-only source weakening at the retry barrier. No production edit API.
+            let mut st = s.lock();
+            assert!(st.window_start_seq == 0 && st.info.goal.is_none());
+            assert!(st.messages.len() == 1);
+            let only = &st.messages[0];
+            assert!(only.id == msg.id && only.role == Role::User && only.source == msg.source);
+            assert!(only.goal_context.is_none());
+            assert!(matches!(&only.parts[..], [Part::Text { text, .. }] if text == "sticky-probe"));
+            if protected {
+                st.messages[0].source = MessageSource::Human;
+            }
+        }
+        retry_diagnostic(&hub, &s, &conn).await;
+        let bodies = m.bodies();
+        assert!(bodies.len() == 2 && bodies[0]["messages"] == bodies[1]["messages"]);
+        let user = non_system(&bodies[1]);
+        assert!(user.len() == 1 && user[0]["content"] == "sticky-probe");
+        let evs = events(&conn);
+        assert!(evs.iter().any(|e| matches!(e, SessionEvent::Info { info } if info.status == status)));
+        check_terminal(&s, &notes, &evs, &end, &needles);
+        check_plain_fields(&json!(evs), &[
+            ("error", &retry), ("error", &end), ("text", &end), ("last_error", &end),
+        ]);
+        assert_private(&log.take(), &diagnostic_needles());
+    }
+}
+
+#[tokio::test]
+async fn attachment_summary_inherits_main_scope() {
+    let Some(log) = private_process("attachment_summary_inherits_main_scope").await else {
+        return;
+    };
+    let external = json!({"body":{"messages":[{"role":"user","content":EXTERNAL_TEXT}]}});
+    let sampling = json!({"body":{"temperature":0.3}});
+    text_overflow(&log, external.clone(), OpenAIChat, json!({}), true, true).await; // I
+    text_overflow(&log, json!({}), OpenAIChat, json!({}), false, false).await; // P
+    let prior = json!({"previous_response_id":"summary-prior"});
+    text_overflow(&log, json!({}), OpenAIChat, prior, false, true).await; // S
+    let include = json!({"include":encrypted_include()});
+    text_overflow(&log, json!({}), OpenAIResponses, include, false, true).await; // X
+    text_overflow(&log, external, OpenAIChat, sampling.clone(), true, true).await; // J
+    retry_scope_is_sticky(&log).await;
+    text_overflow(&log, json!({}), OpenAIChat, sampling, false, false).await; // T
 }
 
 #[tokio::test]
