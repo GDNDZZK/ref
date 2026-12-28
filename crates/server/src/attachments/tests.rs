@@ -18,6 +18,19 @@ fn input(bytes: &[u8]) -> ImageData {
     ImageData::new(mime_of(bytes).unwrap(), STANDARD.encode(bytes))
 }
 
+pub(crate) fn same_size_pair(depot: &Depot) -> [ImageData; 2] {
+    let mut bytes = sample(ImageFormat::Jpeg);
+    let app1 = b"\xff\xe1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x01\0\0\0\0\0\0\0";
+    bytes.splice(2..2, *app1);
+    [1, 2].map(|value| {
+        bytes[30] = value;
+        let stub = depot.publish(input(&bytes)).unwrap();
+        let key = Key::parse(&stub).unwrap().unwrap();
+        assert!(depot.read(&key).unwrap() == bytes);
+        stub
+    })
+}
+
 fn fixture() -> (PathBuf, Store) {
     let dir = std::env::temp_dir().join(format!("ref 图片 (#%)-{}", crate::util::random_hex(16)));
     let store = Store::new(dir.clone());
@@ -550,4 +563,186 @@ fn one_delete_rotates_fairly() {
     }
     assert!(paths.iter().all(|p| !p.exists()));
     disk::remove_dir_all(dir).unwrap();
+}
+
+use gc::Phase;
+const WEEK: i64 = 604_800_000;
+
+fn traced(dir: &Path, wall: i64, steps: &[(Phase, u64, i64)]) -> Vec<Phase> {
+    let db = Connection::open(dir.join("ref.db")).unwrap();
+    let (opened, trace) = gc::probe(wall, steps, || gc::open(dir, &db, true));
+    assert!(matches!(opened, Ok(Opened::Shared { depot: Some(_), .. })));
+    assert!(trace.contains(&Phase::BeforeLease) && trace.ends_with(&[Phase::Finish]));
+    trace
+}
+
+fn orphan() -> (PathBuf, PathBuf, PathBuf) {
+    let (dir, store) = fixture();
+    let depot = store.attachments().unwrap();
+    let key = publish(&depot, picture());
+    let file = key.path(&depot.root.path);
+    let mark = depot.root.path.join(".gc").join(key.hex);
+    store.close().unwrap();
+    (dir, file, mark)
+}
+
+#[test]
+fn sweep_clock_begins_under_exclusion() {
+    for late in [false, true] {
+        let (dir, file, mark) = orphan();
+        let now = if late { 1 } else { WEEK + 1 };
+        if !late { drop(cold(&dir, 1)); }
+        let delta = if late { WEEK } else { -WEEK + 10 };
+        let trace = traced(&dir, now, &[(Phase::BeforeLease, WEEK as u64, delta)]);
+        assert!(trace.contains(&Phase::Start) && trace.contains(&Phase::Seal));
+        assert!(!trace.contains(&Phase::Unlink) && file.is_file());
+        let saved: serde_json::Value = serde_json::from_slice(&disk::read(&mark).unwrap()).unwrap();
+        let complete = disk::read(mark.with_file_name("complete")).unwrap();
+        let seal: serde_json::Value = serde_json::from_slice(&complete[40..]).unwrap();
+        let since = if late { WEEK + 1 } else { 1 };
+        assert!(saved["since"] == since && seal["at"] == now + delta);
+        drop(cold(&dir, since + WEEK - 1));
+        assert!(file.exists());
+        let trace = traced(&dir, since + WEEK, &[]);
+        assert_eq!(trace.iter().filter(|&&p| p == Phase::Unlink).count(), 1);
+        assert!(!file.exists());
+        disk::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn rollback_at_final_guard_keeps_object() {
+    for changes in [
+        vec![(Phase::Start, 0, 100), (Phase::BeforeUnlink, 1, -50)],
+        vec![(Phase::Start, 0, 100), (Phase::BeforeSeal, 1, -50)],
+        vec![(Phase::BeforeUnlink, 0, 2000)],
+        vec![(Phase::BeforeUnlink, 2000, 0)],
+        vec![(Phase::BeforeLease, 0, -(WEEK + 1))],
+    ] {
+        let (dir, file, _) = orphan();
+        drop(cold(&dir, 1));
+        let trace = traced(&dir, WEEK + 1, &changes);
+        assert!(file.exists() && !trace.contains(&Phase::Unlink));
+        if changes.iter().any(|c| c.0 == Phase::BeforeSeal) { assert!(!trace.contains(&Phase::Seal)); }
+        disk::remove_dir_all(dir).unwrap();
+    }
+}
+
+fn null_sessions(dir: &Path, n: usize) {
+    let db = Connection::open(dir.join("ref.db")).unwrap();
+    db.execute("WITH RECURSIVE nums(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM nums WHERE n<?)
+        INSERT INTO sessions(id,info) SELECT printf('s%d',n),'{}' FROM nums", [n as i64]).unwrap();
+}
+
+#[test]
+fn empty_inventory_skips_history() {
+    let (dir, store) = fixture();
+    assert!(store.attachments().is_ok());
+    store.close().unwrap();
+    null_sessions(&dir, 100_001);
+    let root = dir.join("attachments");
+    for old in [false, true] {
+        if old {
+            let data = fs::data_dir(&dir).unwrap();
+            let gc = fs::open_root(&data, false).unwrap().child(".gc", true).unwrap();
+            gc.publish("complete", b"preserved", || Ok(())).unwrap();
+            disk::write(root.join("unknown"), b"untouched").unwrap();
+        }
+        let trace = traced(&dir, 1, &[]);
+        assert!(trace.contains(&Phase::DirEof));
+        for p in [Phase::Transaction, Phase::History, Phase::Handoff, Phase::Seal] {
+            assert!(!trace.contains(&p));
+        }
+        if old { assert!(disk::read(root.join(".gc/complete")).unwrap() == b"preserved"); }
+        else { assert!(!root.join(".gc").exists()); }
+    }
+    disk::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn null_stashes_consume_budget() {
+    for extra in [0, 1] {
+        let (dir, file, mark) = orphan();
+        null_sessions(&dir, 100_000 + extra);
+        let trace = traced(&dir, 1, &[]);
+        assert!(trace.contains(&Phase::History) && file.exists());
+        assert_eq!(trace.contains(&Phase::Seal), extra == 0);
+        assert_eq!(mark.exists(), extra == 0);
+        disk::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn expired_scan_starts_no_more_io() {
+    for cut in [Phase::RowsEof, Phase::DirEof, Phase::ReadBlock, Phase::AfterHash,
+        Phase::BeforeVerify, Phase::BeforeUnlink] {
+        let (dir, file, _) = orphan();
+        drop(cold(&dir, 1));
+        let trace = traced(&dir, WEEK + 1, &[(cut, 2000, 0)]);
+        let at = trace.iter().position(|p| *p == cut).unwrap();
+        assert!(file.exists());
+        assert!(!trace[at + 1..].iter().any(|p| matches!(p, Phase::Transaction | Phase::History |
+            Phase::Handoff | Phase::Read | Phase::Sync | Phase::Verify | Phase::Seal | Phase::Unlink)));
+        let good = traced(&dir, WEEK + 2, &[]);
+        assert!(good.contains(&Phase::Unlink) && !file.exists());
+        disk::remove_dir_all(dir).unwrap();
+    }
+}
+
+// Separate negative denominator. Never select expectations using supports_sweep().
+#[test]
+#[ignore = "requires an independently provisioned unsupported volume"]
+fn unsupported_storage_keeps_all_evidence() {
+    let (dir, file, mark) = orphan();
+    for t in [1, WEEK + 1, 2 * WEEK + 1] {
+        let trace = traced(&dir, t, &[]);
+        assert!(!trace.contains(&Phase::History) && !trace.contains(&Phase::Seal));
+        assert!(file.is_file() && !mark.exists() && !mark.with_file_name("complete").exists());
+    }
+    let depot = cold(&dir, WEEK * 3);
+    let key = publish(&depot, picture());
+    assert!(depot.read(&key).unwrap() == sample(ImageFormat::Png));
+    drop(depot);
+    disk::remove_dir_all(dir).unwrap();
+}
+
+// Run alone, with an isolated VM controller observing this test's temp root.
+// The controller changes the actual namespace and signals only after verifying
+// the requested view; the server never receives an override for mount identity.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "VM controller required: bind, different device, hide and restore"]
+fn sweep_rejects_split_mounts() {
+    for target in ["gc", "handoff", "shard", "lease", "hidden"] {
+        let (dir, file, mark) = orphan();
+        let depot = cold(&dir, 1);
+        depot.root.child(".handoff", true).unwrap();
+        drop(depot);
+        let complete = mark.with_file_name("complete");
+        let before = disk::read(&complete).unwrap();
+        let old = disk::read(&mark).unwrap();
+        let barrier = |phase: &str| {
+            let ready = dir.join(format!("{target}-{phase}"));
+            disk::write(&ready, []).unwrap();
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while ready.exists() {
+                assert!(std::time::Instant::now() < end, "VM barrier missed");
+                std::thread::yield_now();
+            }
+        };
+        barrier("split");
+        let db = Connection::open(dir.join("ref.db")).unwrap();
+        let opened = gc::open_at(&dir, &db, true, WEEK + 1).unwrap();
+        if let Opened::Shared { depot: Some(depot), .. } = opened {
+            assert!(depot.publish(picture()).is_err());
+        }
+        drop(db);
+        barrier("restore");
+        assert!(file.exists() && disk::read(&mark).unwrap() == old && disk::read(complete).unwrap() == before);
+        for t in [WEEK + 1, WEEK * 2 + 1] {
+            drop(cold(&dir, t));
+            assert!(file.exists());
+        }
+        disk::remove_dir_all(dir).unwrap();
+    }
 }

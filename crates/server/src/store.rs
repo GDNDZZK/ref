@@ -1595,6 +1595,8 @@ fn save(
     };
     let info_hash = hash_json(&(&p.info, &extra));
     let already_exists = exists(db, id)?;
+    #[cfg(test)]
+    tests::after_exists(id);
     let known = already_exists && cache.contains_key(id);
     if !already_exists && p.messages.is_empty() && !p.force_persist && p.window_start_seq == 0 {
         // Never persisted and still empty: nothing worth keeping.
@@ -3255,6 +3257,185 @@ mod tests {
         (dir, store, image)
     }
 
+    type Stop = (mpsc::SyncSender<()>, mpsc::Receiver<()>);
+    static PAUSES: std::sync::LazyLock<Mutex<HashMap<String, Stop>>> =
+        std::sync::LazyLock::new(Default::default);
+
+    pub(super) fn after_exists(sid: &str) {
+        let pause = PAUSES.lock().unwrap().remove(sid);
+        if let Some((ready, resume)) = pause {
+            ready.send(()).unwrap();
+            resume.recv_timeout(DB_BUSY_TIMEOUT).unwrap();
+        }
+    }
+
+    fn snapshot(db: &Connection, sid: &str) -> Vec<Vec<SqlValue>> {
+        let mut result = Vec::new();
+        for sql in [
+            "SELECT * FROM sessions WHERE id=?1",
+            "SELECT seq,id,time,data,layout_meta FROM messages WHERE session_id=?1 ORDER BY seq",
+        ] {
+            let mut stmt = db.prepare(sql).unwrap();
+            let n = stmt.column_count();
+            let mut rows = stmt.query([sid]).unwrap();
+            while let Some(r) = rows.next().unwrap() {
+                result.push((0..n).map(|i| r.get(i).unwrap()).collect());
+            }
+        }
+        result
+    }
+
+    // Pre-fix adapter: the only available acknowledgement is a separate check.
+    fn delivered(a: &Store, p: Persisted, base: Arc<TextBase>) -> Result<(), String> {
+        a.save_live(p, base.clone());
+        a.check_text_save(base)
+    }
+
+    fn delete_elsewhere(dir: &Path) {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "store::tests::shared_window_requires_its_physical_prefix"])
+            .env("REF_TEST_WINDOW_CHILD", dir.file_name().unwrap())
+            .output().unwrap();
+        assert!(status.status.success());
+        assert!(!exists(&Connection::open(dir.join(DB_FILE)).unwrap(), "s").unwrap());
+    }
+
+    #[test]
+    fn shared_window_requires_its_physical_prefix() {
+        if let Ok(name) = std::env::var("REF_TEST_WINDOW_CHILD") {
+            let suffix = name.strip_prefix("ref-store-test-").unwrap();
+            assert!(suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp").join(name);
+            let b = Store::new(dir);
+            assert!(b.reference_lease().unwrap() && b.exists("s"));
+            b.delete("s").unwrap();
+            b.close().unwrap();
+            return;
+        }
+        for degraded in [false, true] {
+            for case in ["deleted", "empty", "force", "head", "hole", "changed", "short", "orphan"] {
+                let (dir, store, image) = mixed_store();
+                let mut first = msg("first", "one");
+                first.parts.push(Part::Image { image, name: None });
+                let mut summary = msg("summary", "summary");
+                summary.source = MessageSource::Compaction;
+                let full = persisted("s", "/", 2, vec![first, summary, msg("last", "two")]);
+                store.save(full.clone());
+                store.close().unwrap();
+                let marker = dir.join("attachments/.store-id");
+                let hidden = dir.join("off");
+                if degraded { std::fs::rename(&marker, &hidden).unwrap(); }
+                let a = Store::new(dir.clone());
+                assert!(a.reference_lease().unwrap() && a.attachments().is_err() == degraded);
+                if degraded { std::fs::rename(hidden, marker).unwrap(); }
+                let db = Connection::open(&a.path).unwrap();
+                if case == "empty" { db.execute("UPDATE messages SET data='{' WHERE seq=2", []).unwrap(); }
+                let (mut p, base) = a.load_for_live("s").unwrap();
+                assert_eq!((p.window_start_seq, p.messages.len()), if case == "empty" { (3, 0) } else { (1, 2) });
+                p.force_persist = case == "force";
+                let sql = match case {
+                    "head" => "DELETE FROM messages WHERE seq=0",
+                    "hole" => "DELETE FROM messages WHERE seq=1",
+                    "short" => "DELETE FROM messages WHERE seq>=1",
+                    "orphan" => "DELETE FROM sessions",
+                    "changed" => "UPDATE messages SET data=json_set(data,'$.parts[0].text','changed') WHERE seq=0",
+                    _ => { delete_elsewhere(&dir); "" }
+                };
+                db.execute_batch(sql).unwrap();
+                if case == "changed" { a.load("s").unwrap(); }
+                let before = snapshot(&db, "s");
+                assert!(delivered(&a, p, base.clone()).is_err() && base.conflicted());
+                assert!(delivered(&a, full, base).is_err());
+                assert!(snapshot(&db, "s") == before);
+                drop(db);
+                a.close().unwrap();
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn shared_exists_and_write_are_one_transaction() {
+        for append in [false, true] {
+            let dir = tmp();
+            let sid = crate::util::random_hex(24);
+            let a = Store::new(dir.clone());
+            assert!(a.reference_lease().unwrap());
+            let mut p = persisted(&sid, "/", 1, vec![msg("a", "one")]);
+            a.save(p.clone());
+            let (_, base) = a.load_for_live(&sid).unwrap();
+            let db = Connection::open(&a.path).unwrap();
+            db.busy_timeout(Duration::ZERO).unwrap();
+            if append { p.messages.push(msg("b", "two")); } else { p.info.title = "new".into(); }
+            let (ready, paused) = mpsc::sync_channel(1);
+            let (go, resume) = mpsc::sync_channel(1);
+            PAUSES.lock().unwrap().insert(sid.clone(), (ready, resume));
+            a.save_live(p.clone(), base.clone());
+            paused.recv_timeout(DB_BUSY_TIMEOUT).unwrap();
+            let begin = db.execute_batch("BEGIN IMMEDIATE");
+            if begin.is_ok() {
+                db.execute_batch("DELETE FROM messages; DELETE FROM sessions; COMMIT").unwrap();
+            }
+            go.send(()).unwrap();
+            let result = a.check_text_save(base.clone());
+            assert!(matches!(begin, Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)));
+            result.unwrap();
+            let saved = a.load_for_live(&sid).unwrap().0;
+            assert!(saved.info == p.info && saved.messages.len() == p.messages.len());
+            db.execute_batch("BEGIN IMMEDIATE; DELETE FROM messages; DELETE FROM sessions; COMMIT").unwrap();
+            delivered(&a, p.clone(), base.clone()).unwrap();
+            assert_eq!(a.total_history_sessions(&[]), Some(1));
+            let before = snapshot(&db, &sid);
+            db.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT,'stop'); END").unwrap();
+            p.info.title = "fail".into();
+            p.messages.push(msg("third", "abort"));
+            assert!(delivered(&a, p, base.clone()).is_err() && base.conflicted());
+            assert!(before == snapshot(&db, &sid));
+            assert_eq!(a.total_history_sessions(&[]), Some(1));
+            drop(db);
+            a.close().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        let base = TextBase::fresh();
+        let p = persisted("s", "/", 1, vec![msg("a", "a")]);
+        let mut narrow = p.clone();
+        narrow.window_start_seq = 1;
+        assert_eq!(superseded_saves(&[Cmd::SaveLive(Box::new(narrow), base.clone()),
+            Cmd::SaveLive(Box::new(p), base)]), [false, false]);
+    }
+
+    #[test]
+    fn checked_save_requires_actual_delivery() {
+        for text in [false, true] {
+            let dir = tmp();
+            let a = Store::new(dir.clone());
+            a.save(persisted("s", "/", 1, vec![msg("a", "one")]));
+            a.close().unwrap();
+            let a = if text { unleased(&dir) } else { Store::new(dir.clone()) };
+            let (_, loaded) = a.load_for_live("s").unwrap();
+            for base in [TextBase::fresh(), loaded] {
+                assert!(a.check_text_save(base.clone()).is_err() && base.conflicted());
+            }
+            let mut p = persisted("empty", "/", 1, vec![]);
+            let b = TextBase::fresh();
+            delivered(&a, p.clone(), b.clone()).unwrap();
+            assert!(!a.exists("empty"));
+            p.force_persist = true;
+            delivered(&a, p.clone(), b.clone()).unwrap();
+            assert!(a.exists("empty"));
+            let db = Connection::open(&a.path).unwrap();
+            db.execute("UPDATE sessions SET title='external' WHERE id='empty'", []).unwrap();
+            assert!(a.check_text_save(b).is_err());
+            let (_, other) = a.load_for_live("s").unwrap();
+            assert!(delivered(&a, p.clone(), other).is_err());
+            drop(db);
+            a.close().unwrap();
+            let b = TextBase::fresh();
+            assert!(delivered(&a, p, b.clone()).is_err() && b.conflicted());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[test]
     fn degraded_store_blocks_cold_sweep() {
         let (dir, store, image) = mixed_store();
@@ -3274,9 +3455,17 @@ mod tests {
             assert!(attachments::tests::cold(&dir, time).read(&key).is_ok());
         }
         assert!(!dir.join("attachments/.gc").exists());
-        a.save_live(p, base);
-        assert!(a.load("s").is_ok());
+        delivered(&a, p, base).unwrap();
+        assert_eq!(a.total_history_sessions(&[]), Some(1));
+        assert_eq!(rows(&a.path, "s"), [(0, "first".into()), (1, "image".into()), (2, "last".into())]);
         a.close().unwrap();
+        for _ in 0..2 {
+            let b = Store::new(dir.clone());
+            let (p, _) = b.load_for_live("s").unwrap();
+            assert_eq!((p.window_start_seq, p.messages.len()), (0, 3));
+            assert!(b.attachments().unwrap().read(&key).is_ok());
+            b.close().unwrap();
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3293,10 +3482,39 @@ mod tests {
     fn unleased_store_never_revives_references() {
         let (dir, store, image) = mixed_store();
         let m = store.load("s").unwrap().messages[1].clone();
-        let raw = serde_json::json!({"kind":"none","pending_queue":[m]}).to_string();
-        store.set_stashed_resume("s", Some(raw)).unwrap();
+        let stash = |m: Message| serde_json::json!({"kind":{"kind":"none"},"pending_queue":[m]}).to_string();
+        let raw = stash(m);
+        let parsed: crate::stash::StashedResume = serde_json::from_str(&raw).unwrap();
+        let message = &parsed.pending_queue[0];
+        assert!(message.role == Role::User && message.source == MessageSource::Human);
+        assert!(matches!(&message.parts[1], Part::Image {image, ..}
+            if attachments::Key::parse(image).unwrap().is_some()));
+        for id in ["s", "stash", "bad", "plain", "inline"] {
+            if id != "s" { store.save(persisted(id, "/", 1, vec![msg("a", "one")])); }
+            let mut m = msg("m", "ok");
+            let data = match id {
+                "plain" => stash(m),
+                "inline" => {
+                    m.parts.push(Part::Image { image: attachments::tests::picture(), name: None });
+                    stash(m)
+                }
+                "bad" => "{".into(),
+                _ => raw.clone(),
+            };
+            store.set_stashed_resume(id, Some(data)).unwrap();
+        }
         store.close().unwrap();
         let a = unleased(&dir);
+        let db = Connection::open(&store.path).unwrap();
+        for id in ["bad", "stash"] {
+            assert_eq!(a.load_for_live(id).unwrap().1.floor(), 0);
+            let before = snapshot(&db, id);
+            assert!(a.take_stashed_resume(id).is_err());
+            assert!(a.set_stashed_resume(id, Some(stash(msg("m", "replace")))).is_err());
+            assert!(a.delete(id).is_err() && snapshot(&db, id) == before);
+        }
+        for id in ["plain", "inline"] { assert!(a.take_stashed_resume(id).unwrap().is_some()); }
+        drop(db);
         assert!(a.take_stashed_resume("s").is_err());
         assert!(a.set_stashed_resume("s", None).is_err());
         assert!(a.check_delete("s").is_err() && a.delete("s").is_err());
@@ -3308,6 +3526,8 @@ mod tests {
         a.save_live(p.clone(), base.clone());
         a.check_text_save(base.clone()).unwrap();
         let b = Store::new(dir.clone());
+        assert!(b.take_stashed_resume("stash").unwrap() == Some(raw));
+        assert!(b.take_stashed_resume("stash").unwrap().is_none());
         let saved = b.load("s").unwrap();
         assert_eq!(saved.messages.len(), 4);
         assert!(matches!(&saved.messages[1].parts[1], Part::Image {image: i, ..} if *i == image));
@@ -3322,24 +3542,44 @@ mod tests {
 
     #[test]
     fn text_base_rejects_changed_rows_and_tail() {
-        let (dir, store, _) = mixed_store();
-        store.close().unwrap();
-        let db = Connection::open(&store.path).unwrap();
-        db.execute("UPDATE messages SET data='{' WHERE seq=0", []).unwrap();
-        let a = unleased(&dir);
-        for change in ["UPDATE messages SET data=json_set(data,'$.parts[1].image.id','other') WHERE seq=1",
-            "DELETE FROM messages WHERE seq=2"] {
+        for change in ["key", "unknown", "tail"] {
+            let (dir, store, _) = mixed_store();
+            let [one, two] = attachments::tests::same_size_pair(&store.attachments().unwrap());
+            let mut original = store.load("s").unwrap();
+            let slot = |m: &Message| match &m.parts[1] {
+                Part::Image { image, .. } => attachments::Key::parse(image).unwrap().unwrap(),
+                _ => panic!("image slot"),
+            };
+            original.messages[1].parts[1] = Part::Image { image: one.clone(), name: None };
+            let old = slot(&original.messages[1]);
+            store.save(original);
+            store.close().unwrap();
+            let db = Connection::open(&store.path).unwrap();
+            db.execute("UPDATE messages SET data='{' WHERE seq=0", []).unwrap();
+            let a = unleased(&dir);
             let (p, base) = a.load_for_live("s").unwrap();
             assert_eq!((p.window_start_seq, base.floor()), (1, 2));
-            db.execute(change, []).unwrap();
-            let _other = a.load_for_live("s").unwrap();
-            a.save_live(p, base.clone());
-            assert!(a.check_text_save(base).is_err());
+            match change {
+                "key" => {
+                    db.execute("UPDATE messages SET data=json_set(data,'$.parts[1].id',?) WHERE seq=1", [&two.id]).unwrap();
+                    let data: String = db.query_row("SELECT data FROM messages WHERE seq=1 AND id='image'", [], |r| r.get(0)).unwrap();
+                    let new: Message = serde_json::from_str(&data).unwrap();
+                    assert!(new.id == "image" && slot(&new) != old && slot(&new) == attachments::Key::parse(&two).unwrap().unwrap());
+                    assert!(one.mime == two.mime && one.size == two.size);
+                }
+                "unknown" => { db.execute("UPDATE messages SET data=json_set(data,'$.unknown',1) WHERE seq=1", []).unwrap(); }
+                _ => { db.execute("DELETE FROM messages WHERE seq=2", []).unwrap(); }
+            }
+            let before = snapshot(&db, "s");
+            let (other, _) = a.load_for_live("s").unwrap();
+            assert!(crate::session::same_handoff_message(&p.messages[0], &other.messages[0]));
+            assert!(delivered(&a, p, base).is_err());
+            assert!(before == snapshot(&db, "s"));
+            assert_eq!(rows(&store.path, "s").len(), if change == "tail" { 2 } else { 3 });
+            drop(db);
+            a.close().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
         }
-        assert_eq!(rows(&store.path, "s").len(), 2);
-        drop(db);
-        a.close().unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

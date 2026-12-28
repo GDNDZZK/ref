@@ -143,13 +143,19 @@ pub(crate) fn open(
     db: &Connection,
     allow_gc: bool,
 ) -> Result<Opened, Failure> {
-    let now = std::time::SystemTime::now()
+    #[cfg(test)]
+    let (_, wall) = clock_pair();
+    #[cfg(not(test))]
+    let wall = std::time::SystemTime::now();
+    let now = wall
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .and_then(|t| i64::try_from(t.as_millis()).ok())
         .unwrap_or(0);
-    open_at(data_dir, db, allow_gc, now)
+    open_inner(data_dir, db, allow_gc, now)
 }
+
+#[cfg(test)]
 
 pub(super) fn open_at(
     data_dir: &Path,
@@ -157,12 +163,18 @@ pub(super) fn open_at(
     allow_gc: bool,
     now: i64,
 ) -> Result<Opened, Failure> {
+    probe(now, &[], || open(data_dir, db, allow_gc)).0
+}
+
+fn open_inner(data_dir: &Path, db: &Connection, allow_gc: bool, now: i64) -> Result<Opened, Failure> {
     let Ok(data) = fs::data_dir(data_dir) else {
         return Ok(Opened::TextOnly);
     };
     let data_id = data.id();
     let mut expected = None;
     let mut disabled = false;
+    #[cfg(test)]
+    at_phase(Phase::BeforeLease);
     if let Ok(lease) = Lease::acquire(&data, true) {
         if matches!(identity(db), Ok((_, false))) {
             let previous: i64 = db.pragma_query_value(None, "synchronous", |r| r.get(0))
@@ -178,6 +190,8 @@ pub(super) fn open_at(
                     .map_err(|_| Unavailable)?;
                 db.busy_timeout(Duration::ZERO).map_err(|_| Unavailable)?;
                 let result = sweep(&depot, db, now);
+                #[cfg(test)]
+                at_phase(Phase::Finish);
                 db.busy_timeout(Duration::from_millis(previous)).map_err(|_| Unavailable)?;
                 match result {
                     Ok(SweepOutcome::Complete | SweepOutcome::Removed) => {}
@@ -392,6 +406,65 @@ pub(crate) fn retire_checked(depot: &Depot, db: &Connection, claim: &Claimed) ->
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Phase {
+    BeforeLease, Start, Transaction, History, RowsEof, Handoff, DirEof, Read, ReadBlock,
+    AfterHash, BeforeSeal, Seal, BeforeVerify, Verify, BeforeUnlink, Unlink, Sync, Finish,
+}
+
+#[cfg(test)]
+struct Clock {
+    tick: Instant,
+    wall: i64,
+    moves: Vec<(Phase, u64, i64)>,
+    log: Vec<Phase>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CLOCK: std::cell::RefCell<Option<Clock>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn probe<T>(wall: i64, changes: &[(Phase, u64, i64)], run: impl FnOnce() -> T) -> (T, Vec<Phase>) {
+    struct Restore(Option<Clock>);
+    impl Drop for Restore {
+        fn drop(&mut self) { CLOCK.replace(self.0.take()); }
+    }
+    let _restore = Restore(CLOCK.replace(Some(Clock {
+        tick: Instant::now(), wall, moves: changes.to_vec(), log: Vec::new(),
+    })));
+    let result = run();
+    let c = CLOCK.take().unwrap();
+    assert!(c.moves.is_empty(), "clock breakpoint missed");
+    (result, c.log)
+}
+
+#[cfg(test)]
+pub(super) fn at_phase(phase: Phase) {
+    CLOCK.with_borrow_mut(|c| {
+        let Some(c) = c else { return };
+        if c.log.last() == Some(&Phase::Finish) { return; }
+        if phase == Phase::BeforeLease { c.log.clear(); }
+        c.log.push(phase);
+        if let Some(&(next, tick, wall)) = c.moves.first() && phase == next {
+            c.moves.remove(0);
+            c.tick += Duration::from_millis(tick);
+            c.wall += wall;
+        }
+    });
+}
+
+#[cfg(test)]
+fn clock_pair() -> (Instant, std::time::SystemTime) {
+    use std::time::SystemTime;
+    CLOCK.with_borrow(|c| match c {
+        Some(c) => (c.tick, SystemTime::UNIX_EPOCH + Duration::from_millis(c.wall.max(0) as u64)),
+        None => (Instant::now(), SystemTime::now()),
+    })
+}
+
+#[cfg(test)]
 thread_local! {
     pub(super) static FAIL_AFTER_MARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static EXPIRE_AT_HASH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -406,9 +479,12 @@ struct Budget {
 
 impl Budget {
     fn check(&self) -> Result<(), Failure> {
+        #[cfg(test)]
+        let (tick, wall) = clock_pair();
+        #[cfg(not(test))]
+        let (tick, wall) = (Instant::now(), std::time::SystemTime::now());
         require(
-            self.rows <= MAX_RECORDS && self.files <= MAX_RECORDS && Instant::now() < self.deadline
-                && std::time::SystemTime::now() >= self.wall,
+            self.rows <= MAX_RECORDS && self.files <= MAX_RECORDS && tick < self.deadline && wall >= self.wall,
         )
     }
 
@@ -436,6 +512,8 @@ fn roots(depot: &Depot, db: &Connection, budget: &mut Budget) -> Result<HashSet<
         ("SELECT CASE WHEN length(CAST(data AS BLOB)) <= ?1 THEN data END FROM messages", false),
         ("SELECT CASE WHEN length(CAST(stashed_resume AS BLOB)) <= ?1 THEN stashed_resume END FROM sessions WHERE stashed_resume IS NOT NULL", true),
     ] {
+        #[cfg(test)]
+        at_phase(Phase::History);
         let mut stmt = db.prepare(query).map_err(|_| Unavailable)?;
         let mut rows = stmt.query([MAX_ROW as i64]).map_err(|_| Unavailable)?;
         while let Some(row) = rows.next().map_err(|_| Unavailable)? {
@@ -457,7 +535,11 @@ fn roots(depot: &Depot, db: &Connection, budget: &mut Budget) -> Result<HashSet<
             }
             budget.check()?;
         }
+        #[cfg(test)]
+        at_phase(Phase::RowsEof);
     }
+    #[cfg(test)]
+    at_phase(Phase::Handoff);
     let dir = match depot.root.child(".handoff", false) {
         Ok(dir) => dir,
         Err(Missing) => return Ok(keep),
@@ -749,6 +831,8 @@ fn plan(depot: &Depot, db: &Connection, now: i64, budget: &mut Budget) -> Result
         }
         item.checked(depot)?;
         #[cfg(test)]
+        at_phase(Phase::AfterHash);
+        #[cfg(test)]
         EXPIRE_AT_HASH.with(|n| {
             if n.get() == 1 {
                 budget.deadline = Instant::now();
@@ -823,6 +907,8 @@ fn seal(depot: &Depot, tx: &Transaction<'_>, scan: &Scan, budget: &mut Budget) -
     }
     check()?;
     // No authority during this gap. A torn round can only lose observations.
+    #[cfg(test)]
+    at_phase(Phase::BeforeSeal);
     gc.publish(COMPLETE, &bytes, check)?;
     check()?;
     require(read_seal(&gc, depot, scan.seal.at)?.as_ref() == Some(&scan.seal))
@@ -856,7 +942,11 @@ fn apply_one(depot: &Depot, db: &Connection, scan: &Scan, budget: &mut Budget) -
     })();
     let Ok(file) = checked else { return SweepOutcome::Deferred };
     let attempted = std::cell::Cell::new(false);
+    #[cfg(test)]
+    at_phase(Phase::BeforeVerify);
     if file.remove(|| {
+        #[cfg(test)]
+        at_phase(Phase::BeforeUnlink);
         guard(depot, db, budget)?;
         attempted.set(true);
         Ok(())
@@ -871,10 +961,15 @@ fn apply_one(depot: &Depot, db: &Connection, scan: &Scan, budget: &mut Budget) -
 
 fn sweep(depot: &Depot, db: &Connection, now: i64) -> Result<SweepOutcome, Failure> {
     require(depot.root.supports_sweep())?;
+    #[cfg(test)]
+    let (tick, wall) = clock_pair();
+    #[cfg(not(test))]
+    let (tick, wall) = (Instant::now(), std::time::SystemTime::now());
     let mut budget = Budget {
-        deadline: Instant::now() + Duration::from_secs(2), rows: 0, files: 0,
-        wall: std::time::SystemTime::now(),
+        deadline: tick + Duration::from_secs(2), rows: 0, files: 0, wall,
     };
+    #[cfg(test)]
+    { at_phase(Phase::Start); at_phase(Phase::Transaction); }
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate).map_err(|_| Unavailable)?;
     let scan = plan(depot, &tx, now, &mut budget)?;
     if scan.gc.is_none() && scan.seal.marks.is_empty() && scan.target.is_none() {

@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+use super::gc::{Phase, at_phase};
+
 pub(super) const LEASE: &str = ".attachments.lock";
 const SLOT_LOCK: &str = "update-resume.lock";
 pub(super) const WRITER: &str = ".attachments-write.lock";
@@ -218,6 +221,8 @@ impl Dir {
     }
 
     pub(super) fn sync(&self) -> Result<()> {
+        #[cfg(test)]
+        at_phase(Phase::Sync);
         #[cfg(unix)]
         self.file.sync_all().map_err(|_| Unavailable)?;
         // Windows has no unprivileged directory fsync. Pin directories against
@@ -355,6 +360,8 @@ impl Entry {
     }
 
     pub(crate) fn verify(&self) -> Result<()> {
+        #[cfg(test)]
+        at_phase(Phase::Verify);
         self.dir.verify()?;
         require(platform::inspect(&self.file, self.kind)? == self.id)?;
         let fresh = platform::file(&self.dir, &self.name, false).map_err(lookup)?;
@@ -369,7 +376,21 @@ impl Entry {
         let len = self.len()?;
         require(len <= max)?;
         let mut bytes = Vec::with_capacity(len as usize);
+        #[cfg(not(test))]
         (&self.file).take(max + 1).read_to_end(&mut bytes).map_err(|_| Unavailable)?;
+        #[cfg(test)]
+        {
+            struct Reader<'a>(&'a File, u64);
+            impl Read for Reader<'_> {
+                fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                    at_phase(Phase::Read);
+                    let n = self.0.read(buf)?;
+                    if self.1 > 32 && n != 0 { at_phase(Phase::ReadBlock); }
+                    Ok(n)
+                }
+            }
+            Reader(&self.file, len).take(max + 1).read_to_end(&mut bytes).map_err(|_| Unavailable)?;
+        }
         require(bytes.len() as u64 == len && self.len()? == len)?;
         self.verify()?;
         Ok(bytes)
@@ -466,6 +487,8 @@ mod platform {
                 *errno = 0;
                 let entry = libc::readdir(stream.ptr());
                 if entry.is_null() {
+                    #[cfg(test)]
+                    at_phase(Phase::DirEof);
                     return (*errno != 0).then_some(Err(Unavailable));
                 }
                 std::ffi::CStr::from_ptr((*entry).d_name.as_ptr())
@@ -538,6 +561,8 @@ mod platform {
         let fd = entry.dir.file.as_raw_fd();
         let from = CString::new(entry.name.as_str()).map_err(|_| Unavailable)?;
         let to = CString::new(name).map_err(|_| Unavailable)?;
+        #[cfg(test)]
+        if name == "complete" { at_phase(Phase::Seal); }
         // SAFETY: both NUL-terminated components are relative to the same
         // held directory. Never emulate no-replace with a check then rename.
         #[cfg(target_os = "linux")]
@@ -566,6 +591,10 @@ mod platform {
     pub(super) fn remove(entry: &Entry, check: impl Fn() -> Result<()>) -> Result<()> {
         let name = CString::new(entry.name.as_str()).map_err(|_| Unavailable)?;
         check()?;
+        #[cfg(test)]
+        if entry.name.ends_with(".png") || entry.name.ends_with(".gif") || entry.name.starts_with(".tmp-") {
+            at_phase(Phase::Unlink);
+        }
         // SAFETY: verified private parent and leaf, exclusive writer/GC.
         let ok = unsafe { libc::unlinkat(entry.dir.file.as_raw_fd(), name.as_ptr(), 0) == 0 };
         ok.then_some(()).ok_or(Unavailable)

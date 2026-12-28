@@ -764,6 +764,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_close_conflict_keeps_draft() {
+        use ref_proto::ServerFrame;
+        for case in ["failed", "pending", "close", "delete", "cancel", "success"] {
+            let (hub, s) = fixture(false).await;
+            let conn = hub.add_conn();
+            conn.lock().hello = true;
+            conn.lock().watch.insert(s.id.clone());
+            persist(&hub, &s);
+            assert!(hub.store.reference_lease().unwrap() && hub.store.exists(&s.id));
+            let db = rusqlite::Connection::open(&hub.store.path).unwrap();
+            let base = s.lock().text_base.clone();
+            let queued = user_message(MessageSource::Human, "queued".into(), vec![]);
+            {
+                let mut st = s.lock();
+                st.queue.push_back(queued.clone());
+                st.messages.push(user_message(MessageSource::Human, "copy this".into(), vec![]));
+            }
+            let close = Request::Close { session_id: s.id.clone() };
+            if case == "success" {
+                assert!(crate::api::handle(&hub, &conn, close).await.is_ok());
+                assert!(!registered(&hub, &s));
+                assert_eq!(conn.out.drain().iter().filter(|f| matches!(f,
+                    ServerFrame::Event { event: SessionEvent::Closed, .. })).count(), 1);
+                continue;
+            }
+            db.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT,'stop'); END").unwrap();
+            if case == "cancel" {
+                db.execute_batch("BEGIN IMMEDIATE").unwrap();
+                {
+                    let edit = hub.update.session_edit().unwrap_or_else(|_| panic!("edit"));
+                    let mut work = std::pin::pin!(close_in_edit(&hub, &s, &edit));
+                    assert!(futures_util::poll!(&mut work).is_pending() && s.lock().closed);
+                }
+                db.execute_batch("ROLLBACK").unwrap();
+            } else {
+                if matches!(case, "failed" | "pending") {
+                    persist(&hub, &s);
+                    if case == "failed" {
+                        assert!(hub.store.exists(&s.id) && base.conflicted());
+                    }
+                }
+                let req = if case == "delete" { Request::Delete { session_id: s.id.clone() } } else { close };
+                assert!(crate::api::handle(&hub, &conn, req).await.is_err());
+            }
+            assert!(registered(&hub, &s) && base.conflicted());
+            {
+                let st = s.lock();
+                assert!(Arc::ptr_eq(&base, &st.text_base) && !st.closed && st.info.closed_at.is_none());
+                assert!(st.messages[1].raw_text() == "copy this" && st.queue.front().is_some_and(|m| m.id == queued.id));
+            }
+            assert!(hub.store.exists(&s.id));
+            let count: i64 = db.query_row("SELECT count(*) FROM messages", [], |r| r.get(0)).unwrap();
+            assert_eq!(count, 1);
+            tokio::time::timeout(SESSION_STOP_WAIT, async {
+                loop {
+                    let frames = conn.out.drain();
+                    assert!(!frames.iter().any(|f| matches!(f, ServerFrame::Event { event: SessionEvent::Closed, .. })));
+                    if frames.iter().any(|f| matches!(f, ServerFrame::Event {
+                        event: SessionEvent::Error { text }, .. } if text == SAVE_CONFLICT)) { break; }
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+            let request = Request::Attach { session_id: s.id.clone(), foreground: true, limit: None, goal: None };
+            assert!(matches!(crate::api::handle(&hub, &conn, request).await, Ok(v) if v.to_string().contains("copy this")));
+            assert!(conn.out.drain().iter().any(|f| matches!(f, ServerFrame::Toast { text, .. } if text == SAVE_CONFLICT)));
+            let weak = Arc::downgrade(&s);
+            hub.remove_session(&s.id);
+            drop(s);
+            assert!(weak.upgrade().is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn text_conflict_keeps_live_draft() {
         use ref_proto::ServerFrame;
         for cancel in [false, true] {
