@@ -471,6 +471,102 @@ async fn dispatch() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
         [mode, case] if mode == "run" => run(case, &install, &cwd).await,
+        #[cfg(windows)]
+        [mode] if mode == "roots" => {
+            use std::ffi::OsStr;
+
+            let bits = match usize::BITS {
+                32 => "thirty two",
+                64 => "sixty four",
+                _ => bail!("unknown probe width"),
+            };
+            // Snapshot both views before discovery. Only key names ignore ASCII case.
+            let names = [
+                "PROBE_ROOT_R",
+                "PROBE_ROOT_E",
+                "PROBE_ROOT_X",
+                "PROBE_ROOT_L",
+                "ProgramFiles",
+                "ProgramW6432",
+                "ProgramFiles(x86)",
+                "LOCALAPPDATA",
+            ];
+            let values = names.map(env::var_os);
+            let block: Vec<_> = env::vars_os().collect();
+            let mut consistent = true;
+            for (name, value) in names.into_iter().zip(&values) {
+                let mut entries = block.iter().filter(|(key, _)| {
+                    key.as_os_str().eq_ignore_ascii_case(OsStr::new(name))
+                });
+                consistent &= value.is_some()
+                    && entries.next().map(|(_, v)| v.as_os_str()) == value.as_deref()
+                    && entries.next().is_none();
+            }
+            let (aliases, roots) = values.split_at(4);
+            for (i, alias) in aliases.iter().enumerate() {
+                let path = alias.as_deref().context("missing root alias")?;
+                ensure!(
+                    !path.is_empty() && !aliases[..i].contains(alias),
+                    "invalid root alias"
+                );
+            }
+            let labels = ["P", "W", "X", "L"];
+            let mut summary = format!("detail=roots bits {bits}");
+            for (label, value) in labels.into_iter().zip(roots) {
+                let class = match value.as_deref() {
+                    None => "unset",
+                    Some(path) => aliases
+                        .iter()
+                        .position(|alias| alias.as_deref() == Some(path))
+                        .map_or("other", |i| ["R", "E", "X", "L"][i]),
+                };
+                summary.push_str(&format!(" {label} {class}"));
+            }
+            summary.push_str(if consistent {
+                " enumeration consistent"
+            } else {
+                " enumeration inconsistent"
+            });
+
+            // R can be visible yet absent from the list if none of the actual keys points to it.
+            let shells = ref_tools::windows_shells();
+            let mut metadata_error = None;
+            let mut real_file = false;
+            let reference = std::iter::once(("R", &aliases[0]));
+            for (label, value) in reference.chain(labels.into_iter().zip(roots)) {
+                let Some(base) = value else {
+                    summary.push_str(&format!(" {label} unset absent"));
+                    continue;
+                };
+                let bash = Path::new(base).join("Git").join("bin").join("bash.exe");
+                let state = match fs::metadata(&bash) {
+                    Ok(meta) if meta.is_file() => {
+                        real_file |= label == "R";
+                        "file"
+                    }
+                    Ok(_) => "nonfile",
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        if value == &aliases[0] {
+                            metadata_error.get_or_insert(e);
+                        }
+                        "missing"
+                    }
+                    Err(e) => {
+                        metadata_error.get_or_insert(e);
+                        "inaccessible"
+                    }
+                };
+                let listed = if shells.contains(&bash) { "listed" } else { "absent" };
+                summary.push_str(&format!(" {label} {state} {listed}"));
+            }
+            println!("{summary}");
+            if let Some(e) = metadata_error {
+                return Err(e).context("roots metadata");
+            }
+            ensure!(real_file, "invalid reference file");
+            ensure!(consistent, "roots enumeration mismatch");
+            Ok(())
+        }
         [mode] if mode == "check" => {
             #[cfg(windows)]
             if env::var_os("PROBE_CHECK_COPY").is_some() {

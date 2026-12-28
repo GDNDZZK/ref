@@ -161,7 +161,40 @@ jobs:
             $start.RedirectStandardError = $true
             $start.Environment.Clear()
             foreach ($key in $vars.Keys) { $start.Environment[$key] = $vars[$key] }
-            if ($Probe -and $case -in $rootCases) {
+            $rootsOnly = $Probe -and $arguments.Count -eq 1 -and $arguments[0] -ceq 'roots'
+            if ($rootsOnly) {
+              $block = $start.Environment
+              if ($pair -cnotin 'RE', 'RR', 'ER' -or $block['PATH'] -cne $systemPath) {
+                throw 'Invalid roots input'
+              }
+              $requested = $pair + 'XL'
+              if (($rootAliases.Values | Sort-Object -Unique).Count -ne 4) { throw 'Duplicate root alias' }
+              foreach ($id in 'R', 'E', 'X', 'L') {
+                $base = $block["PROBE_ROOT_$id"]
+                if (![string]::Equals($base, $rootAliases[$id], [StringComparison]::Ordinal) -or
+                    ![IO.Directory]::Exists($base)) { throw 'Invalid root alias' }
+                if ($id -eq 'R') {
+                  if ("$base\Git" -ne $gitRoot -or ![IO.File]::Exists("$base\Git\bin\bash.exe")) {
+                    throw 'Missing direct Git root'
+                  }
+                } elseif ([IO.Directory]::GetFileSystemEntries($base).Length -ne 0) {
+                  throw 'Contaminated empty root'
+                }
+              }
+              for ($i = 0; $i -lt $fallbacks.Count; $i++) {
+                $actual = $block[$fallbacks[$i]]
+                $expected = $rootAliases[$requested.Substring($i, 1)]
+                if (![string]::Equals($actual, $expected, [StringComparison]::Ordinal)) { throw 'Invalid root key' }
+              }
+              Write-Host "roots inputPWXL=$requested"
+              $summary = '^detail=roots bits (?:thirty two|sixty four)'
+              foreach ($id in 'P', 'W', 'X', 'L') { $summary += " $id ([REXL]|other|unset)" }
+              $summary += ' enumeration (?:consistent|inconsistent)'
+              foreach ($id in 'R', 'P', 'W', 'X', 'L') {
+                $summary += " $id (?:file|missing|nonfile|inaccessible|unset) (?:listed|absent)"
+              }
+              $summary += '$'
+            } elseif ($Probe -and $case -in $rootCases) {
               $consistent = $true
               $visible = $false
               foreach ($key in $fallbacks) {
@@ -207,16 +240,25 @@ jobs:
                 }
                 $rounds = 0
                 foreach ($line in ($stdout.Result + "`n" + $stderr.Result) -split '\r?\n') {
-                  if ($line -match '^case=[a-z-]+ phase=(A|B|reuse|C) version=[\d.rc-]+ \{[a-z0-9_":,-]+\} expected=(true|false)$') {
+                  if ($line -match '^Error: stage=[a-zA-Z0-9 -]+ os_error=(None|Some\(-?\d+\))$') {
+                    Write-Host $line
+                  } elseif ($rootsOnly) {
+                    if (!$line) { continue }
+                    if ($line -cnotmatch $summary) { throw 'Invalid roots summary' }
+                    $observed = $Matches[1] + $Matches[2] + $Matches[3] + $Matches[4]
+                    Write-Host $line
+                    Write-Host "roots observationOnly=True requestMatchesLookup=$($observed -ceq $requested)"
+                    $rounds++
+                  } elseif ($line -match '^case=[a-z-]+ phase=(A|B|reuse|C) version=[\d.rc-]+ \{[a-z0-9_":,-]+\} expected=(true|false)$') {
                     Write-Host $line
                     $rounds++
                   } elseif ($line -match '^detail=[a-zA-Z ]+$') {
                     Write-Host $line
-                  } elseif ($line -match '^Error: stage=[a-zA-Z0-9 -]+ os_error=(None|Some\(-?\d+\))$') {
-                    Write-Host $line
                   }
                 }
-                if ($rounds -ne 4) { throw 'Incomplete probe' }
+                if ($rootsOnly) {
+                  if ($rounds -ne 1) { throw 'Incomplete roots probe' }
+                } elseif ($rounds -ne 4) { throw 'Incomplete probe' }
               }
               # A new robocopy destination must report files copied, with no extras or mismatches.
               $success = if ($CopyGit) { 1 } else { 0 }
@@ -272,6 +314,25 @@ jobs:
               $stage = 'environment'
               Set-Control $case $vars $root $gitRoot
               if ($case -ne 'runner') { Assert-ControlledPath $vars.PATH }
+              if ($case -eq 'default-root') {
+                Write-Host "roots parent64=$([Environment]::Is64BitProcess) os64=$([Environment]::Is64BitOperatingSystem)"
+                $rootAliases = @{ R = $vars.ProgramFiles; E = "$root\empty root"; X = "$root\empty x"; L = "$root\empty l" }
+                foreach ($pair in 'RE', 'RR', 'ER') {
+                  try {
+                    foreach ($id in 'X', 'L') { [IO.Directory]::CreateDirectory($rootAliases[$id]) | Out-Null }
+                    $trial = $vars.Clone()
+                    foreach ($id in $rootAliases.Keys) { $trial["PROBE_ROOT_$id"] = $rootAliases[$id] }
+                    $trial.ProgramFiles = $rootAliases[$pair.Substring(0, 1)]
+                    $trial.ProgramW6432 = $rootAliases[$pair.Substring(1, 1)]
+                    $trial['ProgramFiles(x86)'] = $rootAliases.X
+                    $trial.LOCALAPPDATA = $rootAliases.L
+                    Invoke-Child "$install\bash_restart.exe" @('roots') $trial -Probe
+                  } catch {
+                    $failed += "roots-$pair"
+                    Write-Host "roots inputPW=$pair failed=True line=$($_.InvocationInfo.ScriptLineNumber)"
+                  }
+                }
+              }
               $stage = 'probe'
               Invoke-Child "$install\bash_restart.exe" @('run', $case) $vars -Probe
             } catch {
@@ -289,4 +350,4 @@ jobs:
             }
           }
           if ($failed.Count) { throw "Unexpected cases: $($failed -join ', ')" }
-          Write-Host "All $($cases.Count) controls matched their predictions."
+          Write-Host "All $($cases.Count) restart controls matched their predictions. Roots observations are separate."
