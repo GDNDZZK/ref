@@ -3027,6 +3027,26 @@ mod tests {
     }
 
     #[test]
+    fn m4_cross_default_routes() {
+        // Both selectors and variants are explicit, but a fixed lower
+        // agent.plan.body.model can still redirect the shared note.
+        let open = r#""proxy":"direct","default_agent":"build","agent":{
+            "build":{"model":"p/m","variant":""},"plan":{"model":"p/m","variant":""}}"#;
+        let note = |s: &str| format!(r#"{s},"instructions":["note"]"#);
+        let switch = |s: &str| s.replace(r#""default_agent":"build""#, r#""default_agent":"plan""#);
+        moved(open, &note(open), &switch(open), &["instructions"]);
+
+        // Mask both lower maps. The two builtins now share the same top
+        // model, with no lower agent request overlay on either side.
+        let masked = r#""proxy":"direct","default_agent":"build","model":"p/m","mode":null,"agent":null"#;
+        let base = routed(masked);
+        let pin = saved_pin(&base, &routed(&note(masked)), &["instructions"]);
+        let next = switch(masked);
+        let effective = rebase(&base, &routed(&next), &pin).unwrap();
+        equivalent(&effective, &routed(&note(&next)).raw);
+    }
+
+    #[test]
     fn masked_model_and_direct_body_routes() {
         let top = r#""model":"p/m""#;
         let prompt = &["agent", "build", "prompt"];
