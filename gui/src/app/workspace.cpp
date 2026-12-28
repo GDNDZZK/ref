@@ -720,6 +720,10 @@ void Workspace::onBackendConnected()
 {
 	emit clearImageCacheRequested();
 	const bool readOnly = m_connection.isReadOnly();
+	if(readOnly)
+	{
+		m_configEditor.reset();
+	}
 	setReadOnly(readOnly);
 	m_resolveUnsupported = false;
 	const bool hadResolved = invalidateResolvedSessions();

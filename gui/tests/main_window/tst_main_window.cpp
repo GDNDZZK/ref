@@ -108,6 +108,15 @@ public:
 	void setConfigRawText(const QString& text) { m_configRawText = text; }
 	void setConfigSubscription(std::optional<QJsonObject> sub) { m_configSubscription = std::move(sub); }
 	int saveConfigCalls() const { return m_saveConfigCalls; }
+	QString configRevision() const { return u"v%1"_s.arg(configGeneration); }
+	int configGeneration = 1;
+	bool rejectConfigRead = false;
+	QJsonArray configChanges;
+	QString previewText;
+	QJsonArray previewChanges;
+	QJsonObject lastPreview;
+	QJsonObject lastSave;
+	std::optional<QJsonArray> savedChanges;
 	int setAgentCalls() const { return m_setAgentCalls; }
 	QStringList shellCommands() const { return m_shellCommands; }
 	QList<QJsonObject> listDirsRequests() const { return m_listDirsRequests; }
@@ -417,27 +426,54 @@ private:
 		else if(op == u"preview_config_reset"_s)
 		{
 			QVERIFY(m_configSubscription);
-			QVERIFY(request.value(u"expected_revision"_s).toString() == u"v1"_s);
-			QVERIFY(request.value(u"release_ids"_s).toArray().isEmpty());
+			lastPreview = request;
+			QCOMPARE(request.value(u"file"_s).toString(), u"ref.json"_s);
+			QCOMPARE(request.value(u"expected_revision"_s).toString(), configRevision());
 			const auto target = request.value(u"target"_s).toObject();
-			if(target.value(u"kind"_s).toString() == u"items"_s)
+			auto released = request.value(u"release_ids"_s).toArray();
+			if(target.value(u"kind"_s).toString() == u"items"_s && configChanges.isEmpty())
 			{
 				const auto draftPaths = target.value(u"draft_paths"_s).toArray();
 				QCOMPARE(draftPaths.size(), 1);
 				QCOMPARE(draftPaths.first().toArray(), QJsonArray{u"model"_s});
 			}
-			m_fake.respond(request, {{u"file"_s, u"ref.json"_s}, {u"revision"_s, u"v1"_s},
-			                         {u"raw_text"_s, m_configRawText}, {u"release_ids"_s, QJsonArray{}},
-			                         {u"changes"_s, QJsonArray{}}});
+			for(const auto& change : std::as_const(configChanges))
+			{
+				const auto id = change.toObject().value(u"id"_s);
+				if(!released.contains(id) && (target.value(u"kind"_s).toString() == "all"_L1 || target.value(u"ids"_s).toArray().contains(id)))
+				{
+					released.append(id);
+				}
+			}
+			m_fake.respond(request, {{u"file"_s, u"ref.json"_s}, {u"revision"_s, configRevision()},
+			                         {u"raw_text"_s, previewText.isEmpty() ? m_configRawText : previewText},
+			                         {u"release_ids"_s, released}, {u"changes"_s, previewChanges}});
 		}
 		else if(op == u"get_config_files"_s || op == u"save_config_file"_s || op == u"create_config_file"_s || op == u"select_config_file"_s || op == u"delete_config_file"_s || op == u"set_config_subscription"_s || op == u"refresh_config_subscription"_s)
 		{
+			if(op == u"get_config_files"_s && rejectConfigRead)
+			{
+				m_fake.fail(request, u"unavailable"_s, u"not_found"_s);
+				return;
+			}
 			if(op == u"save_config_file"_s)
 			{
+				lastSave = request;
 				m_configRawText = request.value(u"content"_s).toString();
 				if(m_configSubscription)
 				{
-					QVERIFY(request.contains(u"expected_revision"_s));
+					QCOMPARE(request.value(u"expected_revision"_s).toString(), configRevision());
+					++configGeneration;
+					QJsonArray retained;
+					for(const auto& mark : std::as_const(configChanges))
+					{
+						if(!request.value(u"release_ids"_s).toArray().contains(mark.toObject().value(u"id"_s)))
+						{
+							retained.append(mark);
+						}
+					}
+					configChanges = savedChanges.value_or(retained);
+					savedChanges.reset();
 				}
 				++m_saveConfigCalls;
 			}
@@ -475,7 +511,7 @@ private:
 			};
 			if(m_configSubscription)
 			{
-				infoObj.insert(u"subscription_edits"_s, QJsonObject{{u"revision"_s, u"v1"_s}, {u"status"_s, u"ready"_s}, {u"changes"_s, QJsonArray{}}});
+				infoObj.insert(u"subscription_edits"_s, QJsonObject{{u"revision"_s, configRevision()}, {u"status"_s, u"ready"_s}, {u"changes"_s, configChanges}});
 			}
 			if(!parsed)
 			{
@@ -1137,6 +1173,46 @@ struct MainFixture
 	std::unique_ptr<refgui::notify::NotificationCenter> notifications;
 };
 
+QJsonObject configPin(const QString& name)
+{
+	return {{u"id"_s, u"pin-"_s + name}, {u"path"_s, QJsonArray{name}}, {u"kind"_s, u"set"_s}, {u"blocked"_s, false}};
+}
+
+struct ConfigWindow : MainFixture
+{
+	QQmlEngine engine;
+	QSignalSpy warnings{&engine, &QQmlEngine::warnings};
+	std::unique_ptr<QObject> created;
+	QQuickWindow* window = nullptr;
+	QQuickItem* dialog = nullptr;
+
+	void open(const QString& raw, bool subscribed = true)
+	{
+		stub.setConfigRawText(raw);
+		if(subscribed)
+		{
+			stub.setConfigSubscription(QJsonObject{{u"url"_s, u"https://example.org/config"_s}});
+		}
+		engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+		engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(workspace.get())](const QString& id) {
+			return ws ? ws->session(id) : nullptr;
+		}));
+		QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+		QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+		created.reset(component.create());
+		window = qobject_cast<QQuickWindow*>(created.get());
+		QVERIFY(window && QTest::qWaitForWindowExposed(window));
+		workspace->commands()->run(u"config"_s);
+		QTRY_VERIFY((dialog = findItem(window->contentItem(), [](auto* item) { return item->objectName() == "configDialog"_L1; })));
+		QTRY_VERIFY(!workspace->configEditor()->isLoading());
+	}
+
+	QQuickItem* item(const QString& name) const
+	{
+		return findItem(dialog, [&](auto* node) { return node->objectName() == name; });
+	}
+};
+
 } // namespace
 
 class TestMainWindow : public QObject
@@ -1233,6 +1309,11 @@ private slots:
 	void instructionsBlockRendersDedicatedPillAndExpandsAsMarkdownWithoutWarnings();
 	void sessionToolGoalSectionRendersInCreateAndResumeWithoutWarnings();
 	void configDialogSubscriptionBarDraftAndZeroWarnings();
+	void configDelayNeverResetsTools();
+	void configRuleOrderAndPrecision();
+	void configFlushBeforeRepeaterRebuild();
+	void configResetBranchUndoRedo();
+	void configReadOnlyReconnectCanQuit();
 	void configJsonPreviewKeepsOriginalAndSubscription();
 	void configJsonPreviewPreservesTokens();
 	void configJsonHighlightsVisibleDocumentOnly();
@@ -13463,6 +13544,198 @@ void TestMainWindow::configJsonPreviewKeepsOriginalAndSubscription()
 	QVERIFY(editor->isSelectedFileSubscribed());
 	QVERIFY(f.stub.savedConfigRawText() == u"{\"a\":7}"_s);
 	QVERIFY(warningSpy.isEmpty());
+}
+
+void TestMainWindow::configDelayNeverResetsTools()
+{
+	ConfigWindow f;
+	f.stub.configChanges = {configPin(u"tools"_s)};
+	f.open(uR"({"tools":{"bash":false},"delay":2})"_s);
+	QVERIFY(f.dialog);
+	auto* editor = f.workspace->configEditor();
+	QVERIFY(QMetaObject::invokeMethod(f.dialog, "selectCategory", Q_ARG(QVariant, u"permissions"_s)));
+	auto* reset = f.item(u"configDelayModeRow_reset"_s);
+	QVERIFY(reset && !reset->isVisible());
+	f.stub.configChanges.append(configPin(u"delay"_s));
+	f.stub.previewText = f.stub.savedConfigRawText();
+	f.stub.previewChanges = {configPin(u"tools"_s)};
+	f.stub.setConfigRawText(uR"({"tools":{"bash":false},"delay":3})"_s);
+	editor->loadFile(u"ref.json"_s);
+	QTRY_VERIFY(reset->isVisible());
+	QVERIFY(QMetaObject::invokeMethod(reset, "clicked"));
+	QTRY_VERIFY(editor->canUndoReset());
+	const auto target = f.stub.lastPreview.value(u"target"_s).toObject();
+	QCOMPARE(target.value(u"ids"_s).toArray(), QJsonArray{u"pin-delay"_s});
+	QVERIFY(target.value(u"draft_paths"_s).toArray().isEmpty());
+	QVERIFY(f.item(u"globalDelayField"_s));
+	QCOMPARE(f.item(u"globalDelayField"_s)->property("value").toInt(), 2);
+	f.dialog->forceActiveFocus();
+	QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier);
+	QTRY_COMPARE(f.stub.saveConfigCalls(), 1);
+	QTRY_VERIFY(!editor->isBusy());
+	QCOMPARE(f.stub.lastSave.value(u"release_ids"_s).toArray(), QJsonArray{u"pin-delay"_s});
+	QVERIFY(!editor->boolAt({u"tools"_s, u"bash"_s}, true));
+	QCOMPARE(editor->subscriptionChanges().size(), 1);
+	QVERIFY(f.warnings.isEmpty());
+}
+
+void TestMainWindow::configRuleOrderAndPrecision()
+{
+	ConfigWindow f;
+	f.open(uR"({"permission":{"bash":{"foo":"DENY","bar":"ask"},"*":"allow"},"delay":0.1234567})"_s);
+	QVERIFY(f.dialog);
+	auto* editor = f.workspace->configEditor();
+	QVERIFY(QMetaObject::invokeMethod(f.dialog, "selectCategory", Q_ARG(QVariant, u"permissions"_s)));
+	auto* rules = f.item(u"globalPermissionEditor"_s);
+	auto* delay = f.item(u"globalDelayField"_s);
+	QVERIFY(rules && delay);
+	QCOMPARE(rules->property("rules").toList().size(), 3);
+	QCOMPARE(rules->property("rules").toList().first().toMap().value(u"action"_s).toString(), u"deny"_s);
+	QCOMPARE(delay->property("inputText").toString(), u"0.1234567"_s);
+	auto* input = findByTypePrefix(delay, "QQuickTextInput");
+	QVERIFY(input);
+	QVERIFY(QMetaObject::invokeMethod(input, "editingFinished"));
+	QVERIFY(!editor->isDirty());
+	for(const auto& text : {u"0.10000000000000001"_s, u"9007199254740993"_s})
+	{
+		input->setProperty("text", text);
+		QVERIFY(QMetaObject::invokeMethod(input, "textEdited"));
+		QVERIFY(delay->property("hasValidationError").toBool());
+		QVERIFY(!editor->isDirty());
+	}
+	QVERIFY(QMetaObject::invokeMethod(delay, "resetState"));
+	QVERIFY(QMetaObject::invokeMethod(rules, "moveRule", Q_ARG(QVariant, 1), Q_ARG(QVariant, 1)));
+	QVERIFY(rules->property("hasValidationError").toBool());
+	const QVariantMap patch{{u"action"_s, u"deny"_s}};
+	QVERIFY(QMetaObject::invokeMethod(rules, "updateRule", Q_ARG(QVariant, 2), Q_ARG(QVariant, patch)));
+	QVERIFY(!f.dialog->property("canSave").toBool());
+	QVERIFY(!editor->isDirty());
+	QVERIFY(QMetaObject::invokeMethod(rules, "moveRule", Q_ARG(QVariant, 2), Q_ARG(QVariant, -1)));
+	QVERIFY(!rules->property("hasValidationError").toBool());
+	QCOMPARE(editor->valueAt({u"permission"_s, u"bash"_s, u"foo"_s}).toString(), u"deny"_s);
+	QCOMPARE(editor->valueAt({u"permission"_s, u"bash"_s, u"bar"_s}).toString(), u"deny"_s);
+	QCOMPARE(editor->keysAt({u"permission"_s}), (QStringList{u"bash"_s, u"*"_s}));
+	QVERIFY(f.warnings.isEmpty());
+}
+
+void TestMainWindow::configFlushBeforeRepeaterRebuild()
+{
+	ConfigWindow f;
+	f.open(uR"({
+		"agent":{"A":{}},
+		"provider":{"p":{
+			"options":{"api_key":"old","base_url":"local"},
+			"models":{"m":{"variants":{"v":{}}}}
+		}}
+	})"_s);
+	QVERIFY(f.dialog);
+	auto* editor = f.workspace->configEditor();
+	const auto draft = [&](const QString& name) {
+		auto* kv = f.item(name);
+		QVERIFY(kv);
+		QList<QQuickItem*> inputs;
+		findItem(kv, [&](QQuickItem* item) {
+			if(QByteArray(item->metaObject()->className()).startsWith("QQuickTextInput"))
+			{
+				inputs.append(item);
+			}
+			return false;
+		});
+		QVERIFY(inputs.size() >= 2);
+		inputs.at(inputs.size() - 2)->setProperty("text", u"x"_s);
+		inputs.last()->setProperty("text", u"1"_s);
+		QVERIFY(QMetaObject::invokeMethod(kv, "updateDraftValidation"));
+		QVERIFY(kv->property("hasUncommittedEdit").toBool());
+	};
+	QVERIFY(QMetaObject::invokeMethod(f.dialog, "selectCategory", Q_ARG(QVariant, u"agents"_s)));
+	draft(u"agentOptionsEditor_A"_s);
+	QVERIFY(f.item(u"newCustomAgentField"_s));
+	QVERIFY(f.item(u"newCustomAgentField"_s)->setProperty("text", u"B"_s));
+	QVERIFY(QMetaObject::invokeMethod(f.dialog, "selectCategory", Q_ARG(QVariant, u"providers"_s)));
+	QCOMPARE(editor->valueAt({u"agent"_s, u"A"_s, u"options"_s, u"x"_s}).toInt(), 1);
+	QVERIFY(editor->contains({u"agent"_s, u"B"_s}));
+	auto* api = f.item(u"providerApiKey_p"_s);
+	QVERIFY(api && api->setProperty("text", u"synthetic"_s));
+	QVERIFY(QMetaObject::invokeMethod(api, "edited"));
+	QCOMPARE(editor->valueAt({u"provider"_s, u"p"_s, u"options"_s, u"api_key"_s}).toString(), u"synthetic"_s);
+	QVERIFY(!editor->contains({u"provider"_s, u"p"_s, u"options"_s, u"apiKey"_s}));
+	draft(u"variantOptionsEditor_p_m_v"_s);
+	draft(u"modelOptionsEditor_p_m"_s);
+	QVERIFY(f.item(u"newVariantField_p_m"_s) && f.item(u"newModelField_p"_s));
+	QVERIFY(f.item(u"newVariantField_p_m"_s)->setProperty("text", u"other"_s));
+	QVERIFY(f.item(u"newModelField_p"_s)->setProperty("text", u"second"_s));
+	QVERIFY(QMetaObject::invokeMethod(f.dialog, "triggerSave"));
+	QTRY_COMPARE(f.stub.saveConfigCalls(), 1);
+	QTRY_VERIFY(!editor->isBusy());
+	const QStringList models{u"provider"_s, u"p"_s, u"models"_s};
+	QVERIFY(editor->contains(models + QStringList{u"second"_s}));
+	QVERIFY(editor->contains(models + QStringList{u"m"_s, u"variants"_s, u"other"_s}));
+	QCOMPARE(editor->valueAt(models + QStringList{u"m"_s, u"options"_s, u"x"_s}).toInt(), 1);
+	QCOMPARE(editor->valueAt(models + QStringList{u"m"_s, u"variants"_s, u"v"_s, u"x"_s}).toInt(), 1);
+	QVERIFY(f.warnings.isEmpty());
+}
+
+void TestMainWindow::configResetBranchUndoRedo()
+{
+	ConfigWindow f;
+	f.stub.configChanges = {configPin(u"model"_s)};
+	f.open(uR"({"model":"p/a","delay":2})"_s);
+	QVERIFY(f.dialog);
+	auto* editor = f.workspace->configEditor();
+	QVERIFY(f.item(u"generalModelRow_reset"_s));
+	QVERIFY(QMetaObject::invokeMethod(f.item(u"generalModelRow_reset"_s), "clicked"));
+	QTRY_VERIFY(editor->canUndoReset());
+	QVERIFY(editor->isDirty()); // Same text, but an ID was released.
+	editor->setValueAt({u"delay"_s}, 9);
+	auto* undo = f.item(u"configUndoResetButton"_s);
+	auto* redo = f.item(u"configRedoResetButton"_s);
+	QVERIFY(undo && redo);
+	QVERIFY(QMetaObject::invokeMethod(undo, "clicked"));
+	QCOMPARE(editor->valueAt({u"delay"_s}).toInt(), 2);
+	QVERIFY(editor->isDirty());
+	QVERIFY(QMetaObject::invokeMethod(undo, "clicked"));
+	QVERIFY(!editor->isDirty());
+	QVERIFY(QMetaObject::invokeMethod(redo, "clicked"));
+	QVERIFY(editor->isDirty());
+	QVERIFY(QMetaObject::invokeMethod(redo, "clicked"));
+	QCOMPARE(editor->valueAt({u"delay"_s}).toInt(), 9);
+	QVERIFY(QMetaObject::invokeMethod(undo, "clicked"));
+	editor->setValueAt({u"delay"_s}, 6);
+	QVERIFY(!editor->canRedoReset());
+	QVERIFY(f.warnings.isEmpty());
+}
+
+void TestMainWindow::configReadOnlyReconnectCanQuit()
+{
+	ConfigWindow f;
+	f.stub.rejectConfigRead = true;
+	f.open(u"{}"_s, false);
+	QVERIFY(f.dialog);
+	auto* editor = f.workspace->configEditor();
+	QVERIFY(!editor->canEdit());
+	f.dialog->forceActiveFocus();
+	QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier);
+	QTest::keyClick(f.window, Qt::Key_S, Qt::MetaModifier);
+	QVERIFY(!editor->isBusy());
+	f.stub.rejectConfigRead = false;
+	editor->reloadFromDisk();
+	QTRY_VERIFY(editor->canEdit());
+	f.stub.rejectConfigRead = true;
+	auto* select = f.item(u"configProfileSelect"_s);
+	QVERIFY(select && QMetaObject::invokeMethod(select, "chooseOption", Q_ARG(QVariant, u"team.json"_s)));
+	QTRY_VERIFY(!editor->isBusy());
+	QCOMPARE(select->property("value").toString(), u"ref.json"_s);
+	editor->setStringAt({u"model"_s}, u"p/private-draft"_s);
+	QVERIFY(editor->isDirty());
+	f.stub.setReadOnly(true);
+	f.fake.socket()->close();
+	QTRY_VERIFY(f.workspace->isReadOnly());
+	QTRY_VERIFY(f.workspace->dialog().isEmpty());
+	QVERIFY(!editor->isDirty() && !editor->isBusy() && !editor->canEdit());
+	QVERIFY(!editor->rawText().contains(u"private-draft"_s));
+	QCOMPARE(f.stub.saveConfigCalls(), 0);
+	QVERIFY(f.window->close());
+	QVERIFY(f.warnings.isEmpty());
 }
 
 void TestMainWindow::configDialogSubscriptionBarDraftAndZeroWarnings()

@@ -10,6 +10,10 @@ Column {
 
 	required property ConfigEditorController editor
 	property bool mutating: false
+	// Structural edits are queued only during this synchronous flush. No delegate
+	// may disappear while another card still owns an uncommitted row.
+	property bool flushing: false
+	property var structuralEdits: []
 	property var providerKeys: []
 	property var expandedProviders: ({})
 	property var expandedModels: ({})
@@ -120,12 +124,16 @@ Column {
 	}
 
 	function triggerPreset(presetId) {
+		if (!commitPending())
+			return
 		const created = editor.addProviderPreset(presetId)
 		if (created !== "")
 			setProviderExpanded(created, true)
 	}
 
 	function addCustomProvider() {
+		if (!flushing && customProviderIdField.text.trim() !== "")
+			return commitPending()
 		const requested = customProviderIdField.text.trim()
 		if (requested === "") {
 			customProviderIdField.errorText = qsTr("Enter a provider ID.")
@@ -144,14 +152,42 @@ Column {
 	}
 
 	function commitPending() {
-		if (showingCustomInput && customProviderIdField.text.trim() !== "" && !addCustomProvider())
+		if (flushing || hasValidationError)
 			return false
-		for (let i = 0; i < provRepeater.count; ++i) {
-			const c = provRepeater.itemAt(i) as ProvCard
-			if (c && !c.commitPending())
+		flushing = true
+		let complete = false
+		try {
+			for (let i = 0; i < provRepeater.count; ++i) {
+				const c = provRepeater.itemAt(i) as ProvCard
+				if (!c || !c.commitPending())
+					return false
+			}
+			if (hasValidationError)
 				return false
+			if (showingCustomInput && customProviderIdField.text.trim() !== "")
+				structuralEdits.push({ parentPath: ["provider"], field: customProviderIdField, apply: () => section.addCustomProvider() })
+			const targets = new Set()
+			for (const edit of structuralEdits) {
+				const path = edit.parentPath.concat([edit.field.text.trim()])
+				const key = JSON.stringify(path)
+				if (targets.has(key) || editor.contains(path)) {
+					edit.field.errorText = qsTranslate("KeyValueEditor", "Duplicate key.")
+					return false
+				}
+				targets.add(key)
+			}
+			for (const edit of structuralEdits) {
+				if (!edit.apply())
+					return false
+			}
+			complete = true
+		} finally {
+			flushing = false
+			structuralEdits = []
+			if (complete)
+				resetSubEditors()
 		}
-		return !hasValidationError
+		return !hasValidationError && !hasPendingChanges
 	}
 
 	function resetSubEditors() {
@@ -173,7 +209,7 @@ Column {
 
 	Connections {
 		target: section.editor
-		function onParsedChanged() { section.syncKeys() }
+		function onParsedChanged() { if (!section.flushing) section.syncKeys() }
 	}
 
 	component VariantCard: Rectangle {
@@ -214,6 +250,8 @@ Column {
 		Connections {
 			target: section.editor
 			function onParsedChanged() {
+				if (section.flushing || varBox.hasPendingChanges || varBox.hasValidationError)
+					return
 				if (!varBox.varMutating)
 					varBox.syncVariant()
 			}
@@ -247,7 +285,7 @@ Column {
 					Accessible.name: qsTr("Delete variant")
 					onClicked: {
 						section.editor.removeAt(varBox.variantPath, false)
-						if (section.editor.keysAt(["provider", varBox.providerId, "models", varBox.modelKey, "variants"]).length === 0)
+						if (!section.editor.selectedFileSubscribed && section.editor.keysAt(["provider", varBox.providerId, "models", varBox.modelKey, "variants"]).length === 0)
 							section.editor.removeAt(["provider", varBox.providerId, "models", varBox.modelKey, "variants"], false)
 					}
 				}
@@ -284,7 +322,7 @@ Column {
 		signal beginParentMutate()
 		signal endParentMutate()
 
-		readonly property string pendingModelRenameTarget: modelRenameField.text.trim()
+		readonly property string pendingModelRenameTarget: modelRenameField.text === modelKey ? "" : modelRenameField.text.trim()
 		readonly property bool variantsHaveValidationError: {
 			if (variantsRevision < 0 || variantKeys.length < 0)
 				return false
@@ -372,7 +410,7 @@ Column {
 				return
 			}
 			section.editor.removeAt(mPath(["modalities", "input"]), false)
-			if (section.editor.keysAt(mPath(["modalities"])).length === 0)
+			if (!section.editor.selectedFileSubscribed && section.editor.keysAt(mPath(["modalities"])).length === 0)
 				section.editor.removeAt(mPath(["modalities"]), false)
 		}
 
@@ -381,7 +419,7 @@ Column {
 		}
 
 		function pruneEmptyModelLimit() {
-			if (section.editor.keysAt(mPath(["limit"])).length === 0)
+			if (!section.editor.selectedFileSubscribed && section.editor.keysAt(mPath(["limit"])).length === 0)
 				section.editor.removeAt(mPath(["limit"]), false)
 		}
 
@@ -441,11 +479,12 @@ Column {
 			}
 			modelRenameField.errorText = ""
 			section.renameModelExpanded(providerId, modelKey, target)
-			section.editor.renameKeyAt(["provider", providerId, "models"], modelKey, target)
-			return true
+			return section.editor.renameKeyAt(["provider", providerId, "models"], modelKey, target)
 		}
 
 		function addVariant() {
+			if (!section.flushing && newVariantField.text.trim() !== "")
+				return section.commitPending()
 			const vKey = newVariantField.text.trim()
 			if (vKey === "") {
 				newVariantField.errorText = qsTr("Enter a variant name.")
@@ -462,6 +501,11 @@ Column {
 		}
 
 		function commitPending() {
+			for (let i = 0; i < varRepeater.count; ++i) {
+				const v = varRepeater.itemAt(i) as VariantCard
+				if (!v || !v.commitPending())
+					return false
+			}
 			const trimmedModelName = modelNameField.text.trim()
 			if (modelNameField.text !== trimmedModelName) {
 				modelNameField.text = trimmedModelName
@@ -472,18 +516,15 @@ Column {
 						section.editor.setValueAt(mPath(["name"]), trimmedModelName)
 				})
 			}
-			if (newVariantField.text.trim() !== "" && !addVariant())
-				return false
 			if (!mHeadersEditor.commitPending() || !mOptionsEditor.commitPending())
 				return false
-			for (let i = 0; i < varRepeater.count; ++i) {
-				const v = varRepeater.itemAt(i) as VariantCard
-				if (v && !v.commitPending())
-					return false
-			}
 			if (hasValidationError)
 				return false
-			return commitModelRename()
+			if (newVariantField.text.trim() !== "")
+				section.structuralEdits.push({ parentPath: mPath(["variants"]), field: newVariantField, apply: () => modelCard.addVariant() })
+			if (pendingModelRenameTarget !== "" && pendingModelRenameTarget !== modelKey)
+				section.structuralEdits.push({ parentPath: ["provider", providerId, "models"], field: modelRenameField, apply: () => modelCard.commitModelRename() })
+			return true
 		}
 
 		function resetModelState() {
@@ -517,6 +558,8 @@ Column {
 		Connections {
 			target: section.editor
 			function onParsedChanged() {
+				if (section.flushing || modelCard.hasPendingChanges || modelCard.hasValidationError)
+					return
 				if (!modelCard.modelMutating)
 					modelCard.syncModelCard()
 				else {
@@ -606,8 +649,8 @@ Column {
 						width: parent.width - mRenameBtn.width - 6
 						placeholderText: qsTr("Model key")
 						onEdited: modelCard.validateModelRenameLive()
-						onAccepted: modelCard.commitModelRename()
-						onEditingFinished: modelCard.commitModelRename()
+						onAccepted: section.commitPending()
+						onEditingFinished: { if (!section.flushing && modelCard.hasPendingChanges) section.commitPending() }
 					}
 
 					DialogButton {
@@ -616,7 +659,7 @@ Column {
 						enabled: modelCard.pendingModelRenameTarget !== ""
 							&& modelCard.pendingModelRenameTarget !== modelCard.modelKey
 							&& !modelRenameField.hasError
-						onClicked: modelCard.commitModelRename()
+						onClicked: section.commitPending()
 					}
 				}
 			}
@@ -920,7 +963,7 @@ Column {
 					valuePlaceholder: "1"
 					emptyText: qsTr("No per-model headers")
 					onEntriesModified: nextEntries => modelCard.mMutate(() => {
-						section.editor.setOrderedObjectAt(modelCard.mPath(["headers"]), nextEntries, true, false)
+						section.editor.setOrderedObjectAt(modelCard.mPath(["headers"]), nextEntries, !section.editor.selectedFileSubscribed, false)
 					})
 				}
 			}
@@ -944,7 +987,7 @@ Column {
 					valuePlaceholder: "\"medium\""
 					emptyText: qsTr("No model request options")
 					onEntriesModified: nextEntries => modelCard.mMutate(() => {
-						section.editor.setOrderedObjectAt(modelCard.mPath(["options"]), nextEntries, true, false)
+						section.editor.setOrderedObjectAt(modelCard.mPath(["options"]), nextEntries, !section.editor.selectedFileSubscribed, false)
 					})
 				}
 			}
@@ -983,6 +1026,7 @@ Column {
 
 						DialogField {
 							id: newVariantField
+							objectName: "newVariantField_" + modelCard.providerId + "_" + modelCard.modelKey
 							anchors { left: parent.left; right: addVarBtn.left; rightMargin: 8; top: parent.top }
 							placeholderText: qsTr("Variant name (e.g. high, low, off)")
 							onEdited: errorText = ""
@@ -1019,7 +1063,7 @@ Column {
 			return proxyModeFromValue(section.editor.valueAt(["provider", providerId, "options", "proxy"]))
 		}
 
-		readonly property string pendingRenameTarget: provRenameField.text.trim()
+		readonly property string pendingRenameTarget: provRenameField.text === providerId ? "" : provRenameField.text.trim()
 		readonly property bool modelsHaveValidationError: {
 			if (modelsRevision < 0 || modelKeys.length < 0)
 				return false
@@ -1079,31 +1123,42 @@ Column {
 			return Fields.isArray(v) ? Fields.toArray(v).map(x => String(x ?? "")) : []
 		}
 
+		property string baseSpelling: "baseURL"
+		property string keySpelling: "apiKey"
+
+		function optionSpelling(keys) {
+			const present = keys.filter(k => section.editor.contains(["provider", providerId, "options", k]))
+			return present.length > 1 ? "" : (present[0] ?? keys[0])
+		}
+
 		function readBaseUrl() {
-			const primary = provStr(["options", "baseURL"])
-			if (primary !== "")
-				return primary
-			const camel = provStr(["options", "baseUrl"])
-			if (camel !== "")
-				return camel
-			return provStr(["options", "base_url"])
+			for (const key of ["base_url", "baseUrl", "baseURL"]) {
+				const value = provStr(["options", key])
+				if (value.trim() !== "")
+					return value
+			}
+			return ""
 		}
 
 		function readApiKey() {
-			const primary = provStr(["options", "apiKey"])
-			if (primary !== "")
-				return primary
-			return provStr(["options", "api_key"])
+			const last = provStr(["options", "api_key"])
+			return last.trim() !== "" ? last : provStr(["options", "apiKey"])
 		}
 
 		function pruneEmptyProviderOptions() {
-			if (section.editor.keysAt(["provider", providerId, "options"]).length === 0)
+			if (!section.editor.selectedFileSubscribed && section.editor.keysAt(["provider", providerId, "options"]).length === 0)
 				section.editor.removeAt(["provider", providerId, "options"], false)
 		}
 
 		function setProviderOptionString(optKey, aliasesToClear, textVal) {
-			for (const aliasKey of aliasesToClear)
-				section.editor.removeAt(["provider", providerId, "options", aliasKey], false)
+			if (section.editor.selectedFileSubscribed) {
+				optKey = optKey === "apiKey" ? keySpelling : baseSpelling
+				if (optKey === "")
+					return
+			} else {
+				for (const aliasKey of aliasesToClear)
+					section.editor.removeAt(["provider", providerId, "options", aliasKey], false)
+			}
 			if (textVal === "") {
 				section.editor.removeAt(["provider", providerId, "options", optKey], false)
 				pruneEmptyProviderOptions()
@@ -1150,13 +1205,13 @@ Column {
 		function writeExtraProviderOptions(extraEntries) {
 			cardMutate(() => {
 				const existingOpts = section.editor.orderedEntriesAt(["provider", providerId, "options"])
-				const extraByKey = {}
+				const extraByKey = Object.create(null)
 				for (const item of extraEntries) {
 					if (!section.knownProviderOptionKeys.includes(item.key))
 						extraByKey[item.key] = item
 				}
 				const merged = []
-				const seenExtra = {}
+				const seenExtra = Object.create(null)
 				for (const oldItem of existingOpts) {
 					if (section.knownProviderOptionKeys.includes(oldItem.key)) {
 						merged.push(oldItem)
@@ -1169,7 +1224,7 @@ Column {
 					if (!section.knownProviderOptionKeys.includes(item.key) && !Fields.has(seenExtra, item.key))
 						merged.push(item)
 				}
-				section.editor.setOrderedObjectAt(["provider", providerId, "options"], merged, true, false)
+				section.editor.setOrderedObjectAt(["provider", providerId, "options"], merged, !section.editor.selectedFileSubscribed, false)
 			})
 		}
 
@@ -1183,6 +1238,8 @@ Column {
 			provNameField.text = provStr(["name"])
 			provApiSelect.value = provStr(["api"])
 			provNpmSelect.value = provStr(["npm"])
+			baseSpelling = optionSpelling(["baseURL", "baseUrl", "base_url"])
+			keySpelling = optionSpelling(["apiKey", "api_key"])
 			baseUrlField.text = readBaseUrl()
 			apiKeyField.text = readApiKey()
 			envVarsEditor.values = provList(["env"])
@@ -1229,11 +1286,12 @@ Column {
 			}
 			provRenameField.errorText = ""
 			section.renameProviderExpanded(providerId, target)
-			section.editor.renameKeyAt(["provider"], providerId, target)
-			return true
+			return section.editor.renameKeyAt(["provider"], providerId, target)
 		}
 
 		function addModel() {
+			if (!section.flushing && newModelField.text.trim() !== "")
+				return section.commitPending()
 			const mKey = newModelField.text.trim()
 			if (mKey === "") {
 				newModelField.errorText = qsTr("Enter a model key.")
@@ -1251,6 +1309,11 @@ Column {
 		}
 
 		function commitPending() {
+			for (let i = 0; i < modelRepeater.count; ++i) {
+				const m = modelRepeater.itemAt(i) as ModelCard
+				if (!m || !m.commitPending())
+					return false
+			}
 			const trimmedName = provNameField.text.trim()
 			if (provNameField.text !== trimmedName) {
 				provNameField.text = trimmedName
@@ -1274,22 +1337,19 @@ Column {
 					}
 				})
 			}
-			if (newModelField.text.trim() !== "" && !addModel())
-				return false
 			if (!envVarsEditor.commitPending()
 				|| !provHeadersEditor.commitPending()
 				|| !whitelistEditor.commitPending()
 				|| !blacklistEditor.commitPending()
 				|| !extraProvOptsEditor.commitPending())
 				return false
-			for (let i = 0; i < modelRepeater.count; ++i) {
-				const m = modelRepeater.itemAt(i) as ModelCard
-				if (m && !m.commitPending())
-					return false
-			}
 			if (hasValidationError)
 				return false
-			return commitProviderRename()
+			if (newModelField.text.trim() !== "")
+				section.structuralEdits.push({ parentPath: ["provider", providerId, "models"], field: newModelField, apply: () => provCard.addModel() })
+			if (pendingRenameTarget !== "" && pendingRenameTarget !== providerId)
+				section.structuralEdits.push({ parentPath: ["provider"], field: provRenameField, apply: () => provCard.commitProviderRename() })
+			return true
 		}
 
 		function resetCardState() {
@@ -1325,6 +1385,8 @@ Column {
 		Connections {
 			target: section.editor
 			function onParsedChanged() {
+				if (section.flushing || provCard.hasPendingChanges || provCard.hasValidationError)
+					return
 				if (!provCard.cardMutating)
 					provCard.syncProviderCard()
 				else {
@@ -1440,8 +1502,8 @@ Column {
 						width: parent.width - provRenameBtn.width - 6
 						placeholderText: qsTr("Provider ID")
 						onEdited: provCard.validateProviderRenameLive()
-						onAccepted: provCard.commitProviderRename()
-						onEditingFinished: provCard.commitProviderRename()
+						onAccepted: section.commitPending()
+						onEditingFinished: { if (!section.flushing && provCard.hasPendingChanges) section.commitPending() }
 					}
 
 					DialogButton {
@@ -1451,7 +1513,7 @@ Column {
 						enabled: provCard.pendingRenameTarget !== ""
 							&& provCard.pendingRenameTarget !== provCard.providerId
 							&& !provRenameField.hasError
-						onClicked: provCard.commitProviderRename()
+						onClicked: section.commitPending()
 					}
 				}
 			}
@@ -1576,6 +1638,7 @@ Column {
 
 				DialogField {
 					id: baseUrlField
+					enabled: !section.editor.selectedFileSubscribed || provCard.baseSpelling !== ""
 					objectName: "providerBaseUrl_" + provCard.providerId
 					width: parent.width
 					placeholderText: "https://api.example.com/v1"
@@ -1584,7 +1647,6 @@ Column {
 						const trimmed = text.trim()
 						if (text !== trimmed)
 							text = trimmed
-						provCard.cardMutate(() => provCard.setProviderOptionString("baseURL", ["baseUrl", "base_url"], trimmed))
 					}
 				}
 			}
@@ -1606,6 +1668,7 @@ Column {
 
 				SecretField {
 					id: apiKeyField
+					enabled: !section.editor.selectedFileSubscribed || provCard.keySpelling !== ""
 					objectName: "providerApiKey_" + provCard.providerId
 					width: parent.width
 					envStatus: section.editor.envStatus
@@ -1828,7 +1891,7 @@ Column {
 					valuePlaceholder: "{env:ORG_ID}"
 					emptyText: qsTr("No custom provider headers")
 					onEntriesModified: nextEntries => provCard.cardMutate(() => {
-						section.editor.setOrderedObjectAt(["provider", provCard.providerId, "options", "headers"], nextEntries, true, false)
+						section.editor.setOrderedObjectAt(["provider", provCard.providerId, "options", "headers"], nextEntries, !section.editor.selectedFileSubscribed, false)
 						provCard.pruneEmptyProviderOptions()
 					})
 				}

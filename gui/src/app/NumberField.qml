@@ -55,7 +55,20 @@ FocusScope {
 	function formatValue(val) {
 		if (typeof val !== "number" || !Number.isFinite(val))
 			return ""
-		return decimals ? String(Math.round(val * 1000000) / 1000000) : String(Math.trunc(val))
+		return String(val)
+	}
+
+	// Compare decimal coefficients, not two already-rounded JS numbers.
+	function canonical(text) {
+		const parts = text.toLowerCase().split("e")
+		const mantissa = parts[0].replace(/^-/, "")
+		const point = mantissa.indexOf(".")
+		const digits = mantissa.replace(".", "").replace(/^0+/, "")
+		if (digits === "")
+			return "0"
+		const coefficient = digits.replace(/0+$/, "")
+		const scale = (point < 0 ? 0 : mantissa.length - point - 1) - Number(parts[1] ?? "0")
+		return (text.startsWith("-") ? "-" : "") + coefficient + "e" + (digits.length - coefficient.length - scale)
 	}
 
 	function isOutOfBounds(parsed) {
@@ -91,14 +104,15 @@ FocusScope {
 			}
 			return
 		}
-		const pattern = decimals ? /^-?(?:\d+\.?\d*|\.\d+)$/ : /^-?\d+$/
+		const pattern = decimals ? /^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/ : /^-?\d+$/
 		if (!pattern.test(raw)) {
 			invalidSyntax = true
 			outOfRange = false
 			return
 		}
-		const parsed = decimals ? parseFloat(raw) : parseInt(raw, 10)
-		if (!Number.isFinite(parsed)) {
+		const exact = canonical(raw)
+		const parsed = Number(raw)
+		if (!Number.isFinite(parsed) || Math.abs(parsed) > 9007199254740991 || canonical(String(parsed)) !== exact) {
 			invalidSyntax = true
 			outOfRange = false
 			return
@@ -123,25 +137,31 @@ FocusScope {
 	}
 
 	function stepBy(direction) {
-		if (!enabled)
+		if (!enabled || invalidSyntax || outOfRange)
 			return
 		const minAllowed = exclusiveMinimum
 			? (Number.isFinite(minimum) ? minimum + step : -Infinity)
 			: minimum
 		const base = hasValue ? value : (Number.isFinite(minAllowed) && minAllowed > 0 ? minAllowed : 0)
-		let next = base + direction * step
-		if (decimals)
-			next = Math.round(next * 1000000) / 1000000
-		else
-			next = Math.round(next)
-		next = Math.min(maximum, Math.max(minAllowed, next))
-		invalidSyntax = false
-		outOfRange = false
-		value = next
-		const formatted = formatValue(next)
-		input.text = formatted
-		inputText = formatted
-		valueModified(next)
+		// Add integer coefficients at a common scale. Reject steps which
+		// cannot be represented exactly instead of rounding the existing value.
+		const a = canonical(String(base)).split("e")
+		const b = canonical(String(step)).split("e")
+		const ae = Number(a[1] ?? 0)
+		const be = Number(b[1] ?? 0)
+		const exp = Math.min(ae, be, 0)
+		const left = Number(a[0]) * Math.pow(10, ae - exp)
+		const right = Number(b[0]) * Math.pow(10, be - exp)
+		const sum = left + direction * right
+		const exact = String(sum) + "e" + exp
+		const result = Number(exact)
+		if (![left, right, sum].every(n => Number.isSafeInteger(n)) || !Number.isFinite(result)
+				|| canonical(String(result)) !== canonical(exact)) {
+			invalidSyntax = true
+			return
+		}
+		input.text = String(Math.min(maximum, Math.max(minAllowed, result)))
+		parseAndEmit(true)
 	}
 
 	implicitWidth: 180
@@ -183,7 +203,10 @@ FocusScope {
 			focus: true
 			Accessible.name: numField.placeholderText
 			onTextEdited: numField.parseAndEmit(false)
-			onEditingFinished: numField.parseAndEmit(true)
+			onEditingFinished: {
+				if (text !== numField.formatValue(numField.value) || numField.hasError)
+					numField.parseAndEmit(true)
+			}
 			Keys.onUpPressed: event => {
 				numField.stepBy(1)
 				event.accepted = true

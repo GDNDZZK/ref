@@ -108,7 +108,12 @@ QString normalizePermissionAction(const QVariant& raw)
 	{
 		return raw.toBool() ? u"allow"_s : u"deny"_s;
 	}
-	const QString text = raw.toString().trimmed();
+	QString text = raw.toString().trimmed();
+	if(raw.metaType().id() != QMetaType::QString || std::any_of(text.cbegin(), text.cend(), [](QChar c) { return c.unicode() > 127; }))
+	{
+		return {};
+	}
+	text = text.toLower();
 	if(text == "deny"_L1 || text == "reject"_L1 || text == "no"_L1 || text == "false"_L1)
 	{
 		return u"deny"_s;
@@ -117,52 +122,85 @@ QString normalizePermissionAction(const QVariant& raw)
 	{
 		return u"ask"_s;
 	}
-	return u"allow"_s;
-}
-
-void appendNestedPermissionRules(const QString& toolKey, const OrderedJsonObject& nested, QVariantList& out)
-{
-	for(const OrderedJsonObject::Entry& sub : nested.entries())
+	if(text == "allow"_L1 || text == "auto"_L1 || text == "yes"_L1 || text == "true"_L1)
 	{
-		out.append(QVariantMap{
-			{u"tool"_s, toolKey},
-			{u"pattern"_s, sub.key},
-			{u"action"_s, normalizePermissionAction(sub.value.toVariant())},
-		});
+		return u"allow"_s;
 	}
+	return {};
 }
 
-OrderedJsonObject buildPermissionObjectFromRules(const QVariantList& rules)
+QVariantMap permissionRow(const QString& tool, const QString& pattern, const QString& action)
+{
+	return {{u"tool"_s, tool}, {u"pattern"_s, pattern}, {u"action"_s, action}};
+}
+
+// An empty pattern in the editor denotes a scalar, not an empty subject glob.
+std::optional<QVariantList> permissionRows(const OrderedJsonObject& object)
+{
+	QVariantList rows;
+	for(const auto& entry : object.entries())
+	{
+		if(entry.key.trimmed().isEmpty())
+		{
+			return std::nullopt;
+		}
+		if(!entry.value.isObject())
+		{
+			const auto action = normalizePermissionAction(entry.value.toVariant());
+			if(action.isEmpty())
+			{
+				return std::nullopt;
+			}
+			rows.append(permissionRow(entry.key, {}, action));
+			continue;
+		}
+		const auto nested = entry.value.toObject();
+		if(nested.isEmpty())
+		{
+			return std::nullopt;
+		}
+		for(const auto& sub : nested.entries())
+		{
+			const auto action = normalizePermissionAction(sub.value.toVariant());
+			if(sub.key.isEmpty() || !sub.value.isString() || action.isEmpty())
+			{
+				return std::nullopt;
+			}
+			rows.append(permissionRow(entry.key, sub.key, action));
+		}
+	}
+	return rows;
+}
+
+std::optional<OrderedJsonObject> buildPermissionObjectFromRules(const QVariantList& rules)
 {
 	OrderedJsonObject out;
-	for(const QVariant& item : rules)
+	QVariantList expected;
+	for(const auto& item : rules)
 	{
-		const QVariantMap rule = item.toMap();
-		const QString tool = rule.value(u"tool"_s).toString().trimmed();
-		if(tool.isEmpty())
+		const auto rule = item.toMap();
+		const auto tool = rule.value(u"tool"_s).toString();
+		const auto pattern = rule.value(u"pattern"_s).toString();
+		const auto action = normalizePermissionAction(rule.value(u"action"_s));
+		if(tool.trimmed().isEmpty() || action.isEmpty() || (!pattern.isEmpty() && rule.value(u"action"_s).metaType().id() == QMetaType::Bool))
 		{
-			continue;
+			return std::nullopt;
 		}
-		const QString pattern = rule.value(u"pattern"_s).toString().trimmed();
-		const QString action = normalizePermissionAction(rule.value(u"action"_s));
-		if(pattern.isEmpty() && !out.contains(tool))
+		expected.append(permissionRow(tool, pattern, action));
+		if(pattern.isEmpty())
 		{
 			out.set(tool, OrderedJsonValue(action));
-			continue;
 		}
-		const QString effectivePattern = pattern.isEmpty() ? u"*"_s : pattern;
-		OrderedJsonObject nested;
-		const OrderedJsonValue existing = out.value(tool);
-		if(existing.isObject())
+		else
 		{
-			nested = existing.toObject();
+			auto nested = out.value(tool).toObject();
+			nested.set(pattern, OrderedJsonValue(action));
+			out.set(tool, OrderedJsonValue(std::move(nested)));
 		}
-		else if(existing.isString())
-		{
-			nested.set(u"*"_s, existing);
-		}
-		nested.set(effectivePattern, OrderedJsonValue(action));
-		out.set(tool, OrderedJsonValue(std::move(nested)));
+	}
+	if(permissionRows(out) != expected)
+	{
+		return std::nullopt;
 	}
 	return out;
 }
@@ -271,6 +309,43 @@ proto::ConfigSubscriptionInput buildSubscriptionInput(
 	};
 }
 
+// Never infer a missing local file from an absent or ambiguous selected entry.
+bool validSelection(const proto::ConfigFilesInfo& info, bool active = false, bool allowLegacyRead = false)
+{
+	const proto::ConfigFileEntry* selected = nullptr;
+	int activeCount = 0;
+	for(const auto& entry : info.files)
+	{
+		activeCount += entry.active;
+		if(entry.file == info.selectedFile)
+		{
+			if(selected || entry.file.trimmed().isEmpty())
+			{
+				return false;
+			}
+			selected = &entry;
+		}
+	}
+	if(!selected || (active && (!selected->active || activeCount != 1)))
+	{
+		return false;
+	}
+	if(!info.subscriptionEdits)
+	{
+		return !selected->subscription || allowLegacyRead;
+	}
+	QSet<QString> ids;
+	for(const auto& change : info.subscriptionEdits->changes)
+	{
+		if(!change.id || change.id->isEmpty() || ids.contains(*change.id))
+		{
+			return false;
+		}
+		ids.insert(*change.id);
+	}
+	return selected->subscription && !info.subscriptionEdits->revision.isEmpty();
+}
+
 QVariantMap fileEntryToMap(const proto::ConfigFileEntry& entry)
 {
 	const QString label = entry.label.value_or(QString());
@@ -314,6 +389,20 @@ ConfigEditorController::ConfigEditorController(Connection& connection, BackendCo
 	, m_backendConfig(backendConfig)
 {
 	connect(&m_connection, &Connection::stateChanged, this, [this] {
+		const bool wasSaving = m_saving;
+		if(m_loaded || isBusy())
+		{
+			setErrorText(editError(wasSaving ? u"config_commit_unknown"_s : QString()));
+		}
+		m_loaded = false;
+		++m_fetchSerial;
+		++m_mutationEpoch;
+		setLoading(false);
+		setSaving(false);
+		if(wasSaving)
+		{
+			emit saveFailed();
+		}
 		++m_draftSerial;
 		emit draftEditsChanged();
 	});
@@ -331,6 +420,9 @@ void ConfigEditorController::open(const QString& targetCwd)
 	{
 		return;
 	}
+	m_loaded = false;
+	++m_draftSerial;
+	emit draftEditsChanged();
 	m_cwd = targetCwd;
 	setErrorText({});
 	fetchTask(std::nullopt, true);
@@ -384,7 +476,7 @@ void ConfigEditorController::save()
 	}
 
 	const bool wasSubscribed = m_selectedFileSubscribed;
-	saveTask(m_selectedFile.isEmpty() ? u"ref.json"_s : m_selectedFile, std::move(contentToSave), wasSubscribed);
+	saveTask(m_selectedFile, std::move(contentToSave), wasSubscribed);
 }
 
 void ConfigEditorController::discard()
@@ -416,7 +508,7 @@ void ConfigEditorController::discard()
 
 void ConfigEditorController::createProfile(const QString& label, bool cloneCurrent, const QString& file)
 {
-	if(!writable() || isBusy() || m_dirty)
+	if(!m_loaded || !writable() || isBusy() || m_dirty)
 	{
 		return;
 	}
@@ -436,7 +528,7 @@ void ConfigEditorController::createSubscriptionProfile(const QString& url,
                                                        int intervalMinutes,
                                                        bool updateOnStartup)
 {
-	if(!writable() || isBusy() || m_dirty)
+	if(!m_loaded || !writable() || isBusy() || m_dirty)
 	{
 		return;
 	}
@@ -463,7 +555,7 @@ void ConfigEditorController::saveSubscription(const QString& file,
                                               bool updateOnStartup)
 {
 	const QString trimmedFile = file.trimmed();
-	if(!writable() || isBusy() || m_dirty || trimmedFile.isEmpty() || trimmedFile != m_selectedFile || (m_selectedFileSubscribed && !m_edits))
+	if(!m_loaded || !writable() || isBusy() || m_dirty || trimmedFile.isEmpty() || trimmedFile != m_selectedFile || (m_selectedFileSubscribed && !m_edits))
 	{
 		return;
 	}
@@ -480,7 +572,7 @@ void ConfigEditorController::saveSubscription(const QString& file,
 void ConfigEditorController::unlinkSubscription(const QString& file)
 {
 	const QString trimmedFile = file.trimmed();
-	if(!writable() || isBusy() || m_dirty || trimmedFile.isEmpty() || trimmedFile != m_selectedFile || (m_selectedFileSubscribed && !m_edits))
+	if(!m_loaded || !writable() || isBusy() || m_dirty || trimmedFile.isEmpty() || trimmedFile != m_selectedFile || (m_selectedFileSubscribed && !m_edits))
 	{
 		return;
 	}
@@ -491,7 +583,7 @@ void ConfigEditorController::unlinkSubscription(const QString& file)
 void ConfigEditorController::refreshSubscription(const QString& file)
 {
 	const QString trimmedFile = file.trimmed();
-	if(!writable() || isBusy() || m_dirty || trimmedFile.isEmpty() || trimmedFile != m_selectedFile || (m_selectedFileSubscribed && !m_edits))
+	if(!m_loaded || !writable() || isBusy() || m_dirty || trimmedFile.isEmpty() || trimmedFile != m_selectedFile || (m_selectedFileSubscribed && !m_edits))
 	{
 		return;
 	}
@@ -501,7 +593,7 @@ void ConfigEditorController::refreshSubscription(const QString& file)
 
 void ConfigEditorController::activateProfile(const QString& fileName)
 {
-	if(!writable() || isBusy() || m_dirty || fileName.trimmed().isEmpty())
+	if(!m_loaded || !writable() || isBusy() || m_dirty || fileName.trimmed().isEmpty())
 	{
 		return;
 	}
@@ -512,7 +604,7 @@ void ConfigEditorController::activateProfile(const QString& fileName)
 void ConfigEditorController::deleteProfile(const QString& fileName)
 {
 	const QString trimmed = fileName.trimmed();
-	if(!writable() || isBusy() || m_dirty || trimmed.isEmpty() || trimmed != m_selectedFile || (m_selectedFileSubscribed && !m_edits))
+	if(!m_loaded || !writable() || isBusy() || m_dirty || trimmed.isEmpty() || trimmed != m_selectedFile || (m_selectedFileSubscribed && !m_edits))
 	{
 		return;
 	}
@@ -539,6 +631,11 @@ void ConfigEditorController::reloadFromDisk()
 		return;
 	}
 	setErrorText({});
+	if(!m_loaded)
+	{
+		fetchTask(std::nullopt, true);
+		return;
+	}
 	reloadTask();
 }
 
@@ -699,12 +796,13 @@ void ConfigEditorController::setOrderedObjectAt(
 	for(const QVariant& item : entries)
 	{
 		const QVariantMap map = item.toMap();
-		const QString key = map.value(u"key"_s).toString().trimmed();
-		if(key.isEmpty())
+		const QString key = map.value(u"key"_s).toString();
+		if(!map.contains(u"key"_s) || nextObj.contains(key))
 		{
-			continue;
+			setErrorText(tr("Use JSON to preserve numeric precision and key order."));
+			return;
 		}
-		if(map.contains(u"json"_s))
+		if(map.value(u"json"_s).isValid())
 		{
 			if(const auto parsedVal = ConfigJsonPatcher::parseJsoncValue(map.value(u"json"_s).toString(), m_selectedFileSubscribed))
 			{
@@ -718,10 +816,12 @@ void ConfigEditorController::setOrderedObjectAt(
 			}
 		}
 		const OrderedJsonValue val = variantToOrderedJson(map.value(u"value"_s));
-		if(!val.isUndefined())
+		if(val.isUndefined())
 		{
-			nextObj.set(key, val);
+			setErrorText(tr("Use JSON to preserve numeric precision and key order."));
+			return;
 		}
+		nextObj.set(key, val);
 	}
 
 	if(removeWhenEmpty && nextObj.isEmpty())
@@ -745,33 +845,15 @@ QVariant ConfigEditorController::permissionAt(const QStringList& path) const
 	{
 		return {};
 	}
-	if(val.isBool() || val.isString())
+	if(val.isObject())
 	{
-		return val.toVariant();
-	}
-	if(!val.isObject())
-	{
-		return {};
-	}
-
-	QVariantList rules;
-	const OrderedJsonObject permObject = val.toObject();
-	for(const OrderedJsonObject::Entry& entry : permObject.entries())
-	{
-		if(entry.value.isObject())
+		if(const auto rows = permissionRows(val.toObject()))
 		{
-			appendNestedPermissionRules(entry.key, entry.value.toObject(), rules);
-		}
-		else
-		{
-			rules.append(QVariantMap{
-				{u"tool"_s, entry.key},
-				{u"pattern"_s, QString()},
-				{u"action"_s, normalizePermissionAction(entry.value.toVariant())},
-			});
+			return *rows;
 		}
 	}
-	return rules;
+	// An invalid action disables only this projection; null/undefined mean inherit.
+	return val.isString() ? normalizePermissionAction(val.toVariant()) : QString();
 }
 
 void ConfigEditorController::setPermissionAt(const QStringList& path, const QVariant& permission, bool pruneEmptyAncestors)
@@ -780,59 +862,37 @@ void ConfigEditorController::setPermissionAt(const QStringList& path, const QVar
 	{
 		return;
 	}
-	if(!permission.isValid() || permission.isNull() || permission.metaType().id() == QMetaType::Nullptr)
+	if(!permission.isValid() || permission.metaType().id() == QMetaType::Nullptr)
 	{
 		removeAt(path, pruneEmptyAncestors);
 		return;
 	}
-	if(permission.metaType().id() == QMetaType::QString || permission.metaType().id() == QMetaType::Bool)
+	if(permission.metaType().id() == QMetaType::QString)
 	{
-		const QString action = permission.metaType().id() == QMetaType::Bool
-			? normalizePermissionAction(permission)
-			: permission.toString().trimmed();
-		if(action.isEmpty())
+		const auto action = normalizePermissionAction(permission);
+		if(!action.isEmpty())
 		{
-			removeAt(path, pruneEmptyAncestors);
+			setValueAt(path, action);
 			return;
 		}
-		const OrderedJsonValue nextVal(action);
-		if(m_patcher.orderedValueAt(path) == nextVal)
-		{
-			return;
-		}
-		m_patcher.setOrderedValueAt(path, nextVal);
-		afterPatcherMutated();
-		return;
 	}
 	if(permission.metaType().id() == QMetaType::QVariantList)
 	{
-		OrderedJsonObject built = buildPermissionObjectFromRules(permission.toList());
-		if(built.isEmpty())
+		if(const auto built = buildPermissionObjectFromRules(permission.toList()))
 		{
-			removeAt(path, pruneEmptyAncestors);
+			if(built->isEmpty())
+			{
+				removeAt(path, pruneEmptyAncestors);
+			}
+			else if(const OrderedJsonValue value(*built); m_patcher.orderedValueAt(path) != value)
+			{
+				m_patcher.setOrderedValueAt(path, value);
+				afterPatcherMutated();
+			}
 			return;
 		}
-		const OrderedJsonValue nextVal(std::move(built));
-		if(m_patcher.orderedValueAt(path) == nextVal)
-		{
-			return;
-		}
-		m_patcher.setOrderedValueAt(path, nextVal);
-		afterPatcherMutated();
-		return;
 	}
-	const OrderedJsonValue fallback = variantToOrderedJson(permission);
-	if(!fallback.isObject() || fallback.toObject().isEmpty())
-	{
-		removeAt(path, pruneEmptyAncestors);
-		return;
-	}
-	if(m_patcher.orderedValueAt(path) == fallback)
-	{
-		return;
-	}
-	m_patcher.setOrderedValueAt(path, fallback);
-	afterPatcherMutated();
+	setErrorText(tr("Use JSON to preserve numeric precision and key order."));
 }
 
 void ConfigEditorController::setValueAt(const QStringList& path, const QVariant& value)
@@ -948,7 +1008,7 @@ void ConfigEditorController::removeAt(const QStringList& path, bool pruneEmptyAn
 	{
 		return;
 	}
-	m_patcher.removeAt(path, pruneEmptyAncestors);
+	m_patcher.removeAt(path, pruneEmptyAncestors && !m_selectedFileSubscribed);
 	afterPatcherMutated();
 }
 
@@ -1190,6 +1250,7 @@ QVariantList ConfigEditorController::variantOptions(const QString& modelRef) con
 
 void ConfigEditorController::applyServerInfo(const proto::ConfigFilesInfo& info, bool resetModeOnValid)
 {
+	m_loaded = false;
 	m_configDir = info.configDir;
 	m_selectedFile = info.selectedFile;
 	m_selectedFileActive = (info.selectedFile == "ref.json"_L1);
@@ -1208,6 +1269,7 @@ void ConfigEditorController::applyServerInfo(const proto::ConfigFilesInfo& info,
 			m_selectedFileExists = entry.exists;
 			m_selectedFileExternal = entry.isExternal;
 			m_selectedFileSubscribed = entry.subscription.has_value();
+			m_loaded = !m_selectedFileSubscribed || info.subscriptionEdits.has_value();
 			m_selectedSubscription = subscriptionToMap(entry.subscription);
 		}
 		mappedFiles.append(fileEntryToMap(entry));
@@ -1357,7 +1419,7 @@ QCoro::Task<> ConfigEditorController::fetchTask(std::optional<QString> fileName,
 		setErrorText(result.error().message);
 		co_return;
 	}
-	if(fileName && *fileName != result->selectedFile)
+	if((fileName && *fileName != result->selectedFile) || !validSelection(*result, !fileName, true))
 	{
 		setErrorText(editError({}));
 		co_return;
@@ -1367,6 +1429,11 @@ QCoro::Task<> ConfigEditorController::fetchTask(std::optional<QString> fileName,
 
 QCoro::Task<> ConfigEditorController::saveTask(QString fileName, QString content, bool wasSubscribed)
 {
+	if(!canEdit() || fileName != m_selectedFile || wasSubscribed != m_selectedFileSubscribed)
+	{
+		emit saveFailed();
+		co_return;
+	}
 	const int serial = ++m_fetchSerial;
 	const int epoch = m_mutationEpoch;
 	const auto version = m_draftSerial;
@@ -1380,13 +1447,15 @@ QCoro::Task<> ConfigEditorController::saveTask(QString fileName, QString content
 		co_return;
 	}
 	setSaving(false);
-	const bool stillBound = result && result->subscriptionEdits && std::any_of(
-		result->files.cbegin(), result->files.cend(), [&](const auto& entry) {
-			return entry.file == fileName && entry.subscription.has_value();
-		});
-	if(!result || version != m_draftSerial || serial != m_fetchSerial || !writable()
-	   || expected != expectedRevision() || result->selectedFile != fileName || (wasSubscribed && !stillBound))
+	if(!result || version != m_draftSerial || serial != m_fetchSerial || !canEdit()
+	   || expected != expectedRevision() || result->selectedFile != fileName || !validSelection(*result)
+	   || wasSubscribed != result->subscriptionEdits.has_value())
 	{
+		if(result || result.error().code == "config_commit_unknown"_L1)
+		{
+			m_loaded = false;
+			emit draftEditsChanged();
+		}
 		setErrorText(!result && !wasSubscribed ? result.error().message
 		             : editError(result || !writable() ? u"config_commit_unknown"_s : result.error().code));
 		emit saveFailed();
@@ -1423,8 +1492,11 @@ QCoro::Task<> ConfigEditorController::createTask(std::optional<QString> label,
 		co_return;
 	}
 	setSaving(false);
-	if(version != m_draftSerial || !writable())
+	if(version != m_draftSerial || !writable() || (result ? !validSelection(*result) || isSubscription != result->subscriptionEdits.has_value()
+	                                                     : result.error().code == "config_commit_unknown"_L1))
 	{
+		m_loaded = false;
+		emit draftEditsChanged();
 		setErrorText(editError(u"config_commit_unknown"_s));
 		co_return;
 	}
@@ -1458,6 +1530,7 @@ QCoro::Task<> ConfigEditorController::setSubscriptionTask(QString fileName, std:
 	const int epoch = m_mutationEpoch;
 	const auto version = m_draftSerial;
 	const bool linking = subscription.has_value();
+	const bool missingUnlink = !linking && m_selectedFileSubscribed && !m_selectedFileExists && !m_selectedFileActive;
 	const QPointer<ConfigEditorController> self(this);
 	setSaving(true);
 	const auto result = co_await m_connection.backend().client().setConfigSubscription(
@@ -1467,8 +1540,10 @@ QCoro::Task<> ConfigEditorController::setSubscriptionTask(QString fileName, std:
 		co_return;
 	}
 	setSaving(false);
-	if(version != m_draftSerial || !writable())
+	if(version != m_draftSerial || !writable() || (!result && result.error().code == "config_commit_unknown"_L1))
 	{
+		m_loaded = false;
+		emit draftEditsChanged();
 		setErrorText(editError(u"config_commit_unknown"_s));
 		co_return;
 	}
@@ -1477,9 +1552,14 @@ QCoro::Task<> ConfigEditorController::setSubscriptionTask(QString fileName, std:
 		setErrorText(editError(result.error().code));
 		co_return;
 	}
-	if(result->selectedFile != fileName || linking != result->subscriptionEdits.has_value())
+	const bool fallback = missingUnlink && std::none_of(result->files.cbegin(), result->files.cend(), [&](const auto& entry) {
+		return entry.file == fileName;
+	});
+	if(!validSelection(*result, fallback) || (!fallback && (result->selectedFile != fileName || linking != result->subscriptionEdits.has_value())))
 	{
-		setErrorText(editError({}));
+		m_loaded = false;
+		emit draftEditsChanged();
+		setErrorText(editError(u"config_commit_unknown"_s));
 		co_return;
 	}
 	applyServerInfo(*result, false);
@@ -1519,7 +1599,7 @@ QCoro::Task<> ConfigEditorController::refreshSubscriptionTask(QString fileName)
 		}
 		co_return;
 	}
-	if(result->selectedFile != fileName)
+	if(result->selectedFile != fileName || !validSelection(*result) || !result->subscriptionEdits)
 	{
 		setErrorText(editError({}));
 		co_return;
@@ -1550,8 +1630,10 @@ QCoro::Task<> ConfigEditorController::activateTask(QString fileName)
 		co_return;
 	}
 	setSaving(false);
-	if(version != m_draftSerial || !writable())
+	if(version != m_draftSerial || !writable() || (result ? !validSelection(*result, true) : result.error().code == "config_commit_unknown"_L1))
 	{
+		m_loaded = false;
+		emit draftEditsChanged();
 		setErrorText(editError(u"config_commit_unknown"_s));
 		co_return;
 	}
@@ -1581,8 +1663,10 @@ QCoro::Task<> ConfigEditorController::deleteTask(QString fileName, bool wasActiv
 		co_return;
 	}
 	setSaving(false);
-	if(version != m_draftSerial || !writable())
+	if(version != m_draftSerial || !writable() || (result ? !validSelection(*result) : result.error().code == "config_commit_unknown"_L1))
 	{
+		m_loaded = false;
+		emit draftEditsChanged();
 		setErrorText(editError(u"config_commit_unknown"_s));
 		co_return;
 	}
@@ -1643,7 +1727,7 @@ QCoro::Task<> ConfigEditorController::reloadTask()
 			}
 			co_return;
 		}
-		const std::optional<QString> targetFile = currentFile.isEmpty() ? std::nullopt : std::optional<QString>(currentFile);
+		std::optional<QString> targetFile = currentFile.isEmpty() ? std::nullopt : std::optional<QString>(currentFile);
 		auto filesResult = co_await m_connection.backend().client().getConfigFiles(targetFile, optionalCwd());
 		if(!self || serial != m_fetchSerial)
 		{
@@ -1651,6 +1735,7 @@ QCoro::Task<> ConfigEditorController::reloadTask()
 		}
 		if(!filesResult && targetFile && *targetFile != "ref.json"_L1 && filesResult.error().code == "not_found"_L1)
 		{
+			targetFile.reset();
 			filesResult = co_await m_connection.backend().client().getConfigFiles(std::nullopt, optionalCwd());
 			if(!self || serial != m_fetchSerial)
 			{
@@ -1658,7 +1743,8 @@ QCoro::Task<> ConfigEditorController::reloadTask()
 			}
 		}
 		setLoading(false);
-		if(version != m_draftSerial || !writable())
+		if(version != m_draftSerial || !writable() || (filesResult && (!validSelection(*filesResult, !targetFile)
+		   || (targetFile && filesResult->selectedFile != *targetFile))))
 		{
 			setErrorText(editError({}));
 			co_return;
@@ -1681,7 +1767,7 @@ QCoro::Task<> ConfigEditorController::reloadTask()
 		}
 		co_return;
 	}
-	const std::optional<QString> targetFile = currentFile.isEmpty() ? std::nullopt : std::optional<QString>(currentFile);
+	std::optional<QString> targetFile = currentFile.isEmpty() ? std::nullopt : std::optional<QString>(currentFile);
 	auto filesResult = co_await m_connection.backend().client().getConfigFiles(targetFile, optionalCwd());
 	if(!self || serial != m_fetchSerial)
 	{
@@ -1689,6 +1775,7 @@ QCoro::Task<> ConfigEditorController::reloadTask()
 	}
 	if(!filesResult && targetFile && *targetFile != "ref.json"_L1 && filesResult.error().code == "not_found"_L1)
 	{
+		targetFile.reset();
 		filesResult = co_await m_connection.backend().client().getConfigFiles(std::nullopt, optionalCwd());
 		if(!self || serial != m_fetchSerial)
 		{
@@ -1696,7 +1783,8 @@ QCoro::Task<> ConfigEditorController::reloadTask()
 		}
 	}
 	setLoading(false);
-	if(version != m_draftSerial || !writable())
+	if(version != m_draftSerial || !writable() || (filesResult && (!validSelection(*filesResult, !targetFile)
+	   || (targetFile && filesResult->selectedFile != *targetFile))))
 	{
 		setErrorText(editError({}));
 		co_return;
@@ -1712,6 +1800,7 @@ QCoro::Task<> ConfigEditorController::reloadTask()
 
 void ConfigEditorController::reset()
 {
+	m_loaded = false;
 	++m_fetchSerial;
 	++m_mutationEpoch;
 	setLoading(false);

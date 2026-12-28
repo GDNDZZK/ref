@@ -85,7 +85,7 @@ bool ConfigEditorController::writable() const
 
 bool ConfigEditorController::canEdit() const
 {
-	return writable() && (!m_selectedFileSubscribed || (m_edits && (m_edits->status == "ready"_L1 || m_edits->status == "conflict"_L1)));
+	return m_loaded && writable() && (!m_selectedFileSubscribed || (m_edits && (m_edits->status == "ready"_L1 || m_edits->status == "conflict"_L1)));
 }
 
 QString ConfigEditorController::editStatus() const
@@ -132,6 +132,7 @@ void ConfigEditorController::restoreSavedEdits()
 {
 	m_releaseIds.clear();
 	m_anchor = m_baselineRoot;
+	m_origins.clear();
 	m_anchorChanges = m_edits ? m_edits->changes : QList<proto::ConfigChange>{};
 	m_changes = m_anchorChanges;
 	m_selectionStart = m_selectionEnd = 0;
@@ -156,6 +157,14 @@ void ConfigEditorController::updateChanges(bool branch)
 	m_changes = m_anchorChanges;
 	if(m_edits && m_parseError.isEmpty())
 	{
+		QMap<QStringList, QString> retained;
+		for(const auto& saved : std::as_const(m_edits->changes))
+		{
+			if(saved.id && !saved.path.isEmpty() && !m_releaseIds.contains(*saved.id))
+			{
+				retained.insert(saved.path, *saved.id);
+			}
+		}
 		QList<proto::ConfigChange> delta;
 		collectChanges(OrderedJsonValue(m_anchor), OrderedJsonValue(m_patcher.orderedRoot()), {}, delta);
 		for(const auto& change : std::as_const(delta))
@@ -180,6 +189,17 @@ void ConfigEditorController::updateChanges(bool branch)
 				}
 			}
 		}
+		for(auto& item : m_changes)
+		{
+			if(!item.id && retained.contains(item.path))
+			{
+				item.id = retained.value(item.path);
+			}
+		}
+		m_changes.removeIf([&](const auto& item) {
+			const auto origin = m_origins.constFind(item.path);
+			return !item.id && origin != m_origins.cend() && origin.value() == m_patcher.orderedValueAt(item.path);
+		});
 	}
 	emit draftEditsChanged();
 }
@@ -249,7 +269,7 @@ void ConfigEditorController::setDraftSelection(int start, int end)
 
 ConfigEditorController::DraftState ConfigEditorController::draft() const
 {
-	return {m_rawText, m_releaseIds, m_anchor, m_anchorChanges, m_mode, m_selectionStart, m_selectionEnd};
+	return {m_rawText, m_releaseIds, m_anchor, m_anchorChanges, m_origins, m_mode, m_selectionStart, m_selectionEnd};
 }
 
 void ConfigEditorController::resetOverrides(const QVariantMap& target, bool all)
@@ -266,6 +286,26 @@ void ConfigEditorController::resetOverrides(const QVariantMap& target, bool all)
 		for(const auto& path : paths)
 		{
 			selection.draftPaths.append(path.toStringList());
+		}
+		// Flushing a child editor may have renamed or removed the selected row.
+		const auto current = [&](const auto& matches) {
+			return std::any_of(m_changes.cbegin(), m_changes.cend(), matches);
+		};
+		for(const auto& id : std::as_const(selection.ids))
+		{
+			if(!current([&](const auto& item) { return item.id == id; }))
+			{
+				setErrorText(editError(u"invalid_reset"_s));
+				return;
+			}
+		}
+		for(const auto& path : std::as_const(selection.draftPaths))
+		{
+			if(path.isEmpty() || !current([&](const auto& item) { return !item.id && item.path == path; }))
+			{
+				setErrorText(editError(u"invalid_reset"_s));
+				return;
+			}
 		}
 		if(selection.ids.isEmpty() && selection.draftPaths.isEmpty())
 		{
@@ -297,20 +337,63 @@ QCoro::Task<> ConfigEditorController::previewResetTask(QString file, QString exp
 		co_return;
 	}
 	QSet<QString> saved;
+	QMap<QString, QStringList> savedPaths;
 	for(const auto& item : std::as_const(m_edits->changes))
 	{
 		if(item.id)
 		{
 			saved.insert(*item.id);
+			savedPaths.insert(*item.id, item.path);
 		}
 	}
 	const QSet<QString> released(result->releaseIds.cbegin(), result->releaseIds.cend());
 	const auto required = before.releaseIds + target.ids;
-	if(!saved.contains(released) || (target.all && saved != released)
+	QSet<QString> seen;
+	const auto invalidChange = [&](const auto& item) {
+		if(!item.id)
+		{
+			return item.path.isEmpty();
+		}
+		if(!saved.contains(*item.id) || released.contains(*item.id) || seen.contains(*item.id))
+		{
+			return true;
+		}
+		const auto path = savedPaths.value(*item.id);
+		if(!path.isEmpty() && !item.path.isEmpty() && path != item.path)
+		{
+			return true;
+		}
+		seen.insert(*item.id);
+		return false;
+	};
+	// Alias groups can release hidden siblings. Visible unrelated saved paths cannot
+	// disappear from the release ledger or be silently added by another preview.
+	const bool onlyRules = std::all_of(target.ids.cbegin(), target.ids.cend(), [&](const auto& id) {
+		return isRuleBlock(savedPaths.value(id));
+	}) && std::all_of(target.draftPaths.cbegin(), target.draftPaths.cend(), isRuleBlock);
+	const auto unexpected = [&](const auto& item) {
+		if(target.all || !item.id || !released.contains(*item.id) || required.contains(*item.id))
+		{
+			return false;
+		}
+		if(item.path.isEmpty())
+		{
+			return onlyRules;
+		}
+		for(const auto& path : std::as_const(target.draftPaths))
+		{
+			if(isPrefix(path, item.path))
+			{
+				return false;
+			}
+		}
+		return true;
+	};
+	if(released.size() != result->releaseIds.size() || !saved.contains(released)
+	   || (target.all && (saved != released || !result->changes.isEmpty()))
 	   || !released.contains(QSet<QString>(required.cbegin(), required.cend()))
-	   || std::any_of(result->changes.cbegin(), result->changes.cend(), [&](const auto& item) {
-		   return item.id && !saved.contains(*item.id);
-	   }))
+	   || std::any_of(m_edits->changes.cbegin(), m_edits->changes.cend(), unexpected)
+	   || std::any_of(result->changes.cbegin(), result->changes.cend(), invalidChange))
 	{
 		setErrorText(editError({}));
 		co_return;
@@ -337,7 +420,30 @@ bool ConfigEditorController::applyResetDraft(const proto::ConfigResetPreview& pr
 	}
 	const auto mode = m_mode == "visual"_L1 && !visualRoundTripSafe(preview.rawText) ? u"json"_s : m_mode;
 	m_redo.clear();
-	restoreDraft({preview.rawText, preview.releaseIds, parsed->orderedRoot(), preview.changes, mode}, parsed->orderedRoot());
+	DraftOrigins origins;
+	// First conflict preview changes the upstream basis. Never infer C from E.
+	if(editStatus() != "conflict"_L1)
+	{
+		const ConfigJsonPatcher previous(m_anchor);
+		for(const auto& change : preview.changes)
+		{
+			if(change.id || change.path.isEmpty())
+			{
+				continue;
+			}
+			if(m_origins.contains(change.path))
+			{
+				origins.insert(change.path, m_origins.value(change.path));
+			}
+			else if(std::none_of(m_anchorChanges.cbegin(), m_anchorChanges.cend(), [&](const auto& mark) {
+				return isPrefix(mark.path, change.path) || isPrefix(change.path, mark.path);
+			}))
+			{
+				origins.insert(change.path, previous.orderedValueAt(change.path));
+			}
+		}
+	}
+	restoreDraft({preview.rawText, preview.releaseIds, parsed->orderedRoot(), preview.changes, origins, mode}, parsed->orderedRoot());
 	return true;
 }
 
@@ -348,6 +454,7 @@ void ConfigEditorController::restoreDraft(const DraftState& state, const Ordered
 	m_rawText = state.rawText;
 	m_releaseIds = state.releaseIds;
 	m_anchor = state.anchor;
+	m_origins = state.origins;
 	m_anchorChanges = state.changes;
 	setDraftSelection(state.start, state.end);
 	m_patcher.setOrderedRoot(root);
@@ -373,18 +480,27 @@ void ConfigEditorController::undoReset(bool redo)
 	{
 		return;
 	}
-	const auto checked = ConfigJsonPatcher::parseJsonc(redo ? from.last().after.rawText : from.last().before.rawText);
+	// Coalesce ordinary edits between two reset boundaries. Undo them separately
+	// before crossing the reset; keep the exact edited state for redo, even if
+	// the native text undo stack is cleared when replacing the document.
+	const bool ordinary = !redo && (m_rawText != from.last().after.rawText || m_releaseIds != from.last().after.releaseIds);
+	auto step = ordinary ? ResetStep{from.last().after, draft()} : from.last();
+	const auto& destination = redo ? step.after : step.before;
+	const auto checked = ConfigJsonPatcher::parseJsonc(destination.rawText);
 	if(!checked)
 	{
 		return;
 	}
-	auto step = from.takeLast();
-	if(!redo)
+	if(!ordinary)
 	{
-		step.after = draft();
+		from.removeLast();
 	}
-	restoreDraft(redo ? step.after : step.before, checked->orderedRoot());
+	restoreDraft(destination, checked->orderedRoot());
 	to.append(std::move(step));
+	if(to.size() > MaxResetSteps)
+	{
+		to.removeFirst();
+	}
 	emit draftEditsChanged();
 }
 

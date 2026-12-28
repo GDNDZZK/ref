@@ -21,6 +21,16 @@ using refgui::client::Backend;
 namespace
 {
 
+QJsonObject change(const QString& key, const QString& id = {})
+{
+	QJsonObject mark{{u"path"_s, QJsonArray{key}}, {u"kind"_s, u"set"_s}, {u"blocked"_s, false}};
+	if(!id.isEmpty())
+	{
+		mark.insert(u"id"_s, id);
+	}
+	return mark;
+}
+
 class StubConfigServer
 {
 public:
@@ -42,8 +52,20 @@ public:
 	bool m_backupExternal = false;
 	std::optional<QJsonObject> m_activeSubscription;
 	std::optional<QJsonObject> m_backupSubscription;
-	QJsonArray m_changes;
-	QString m_preview;
+	struct Script
+	{
+		int generation = 1;
+		QString status = u"ready"_s;
+		QJsonArray changes;
+		QString preview;
+		QJsonArray previewChanges;
+		std::optional<QJsonArray> savedChanges;
+	};
+	QHash<QString, Script> m_scripts;
+	QString revision(const QString& file) const { return file + u':' + QString::number(m_scripts.value(file).generation); }
+	bool m_rejectLoad = false;
+	int m_activeCopies = 1;
+	bool m_backupExists = true;
 	bool m_rejectSave = false;
 	bool m_hideEdits = false;
 	bool m_holdPreview = false;
@@ -112,13 +134,16 @@ private:
 			activeEntry.insert(u"subscription"_s, *m_activeSubscription);
 		}
 		QJsonArray files;
-		files.append(activeEntry);
+		for(int i = 0; i < m_activeCopies; ++i)
+		{
+			files.append(activeEntry);
+		}
 		if(m_hasBackup)
 		{
 			QJsonObject backupEntry{
 				{u"file"_s, m_backupFile},
 				{u"active"_s, false},
-				{u"exists"_s, true},
+				{u"exists"_s, m_backupExists},
 				{u"label"_s, labelOf(m_backupRaw)},
 				{u"summary"_s, u"openai/gpt-5"_s},
 				{u"modified_at"_s, 1760000000000LL},
@@ -144,7 +169,8 @@ private:
 		};
 		if(!m_hideEdits && (selected == u"ref.json"_s ? m_activeSubscription.has_value() : m_backupSubscription.has_value()))
 		{
-			res.insert(u"subscription_edits"_s, QJsonObject{{u"revision"_s, u"rev"_s}, {u"status"_s, u"ready"_s}, {u"changes"_s, m_changes}});
+			const auto script = m_scripts.value(selected);
+			res.insert(u"subscription_edits"_s, QJsonObject{{u"revision"_s, revision(selected)}, {u"status"_s, script.status}, {u"changes"_s, script.changes}});
 		}
 		if(!parseErr.isEmpty())
 		{
@@ -157,6 +183,15 @@ private:
 	{
 		m_requests.append(request);
 		const QString op = request.value(u"op"_s).toString();
+		const QString targetFile = request.value(u"file"_s).toString(u"ref.json"_s);
+		auto& script = m_scripts[targetFile];
+		const auto& previous = targetFile == "ref.json"_L1 ? m_activeSubscription : m_backupSubscription;
+		if(previous && (op == "preview_config_reset"_L1 || op == "save_config_file"_L1 || op == "set_config_subscription"_L1)
+		   && request.value(u"expected_revision"_s).toString() != revision(targetFile))
+		{
+			m_fake.fail(request, u"stale"_s, u"config_stale"_s);
+			return;
+		}
 		if(op == u"get_config"_s)
 		{
 			if(m_holdConfigAndMcp)
@@ -186,7 +221,7 @@ private:
 		else if(op == u"get_config_files"_s)
 		{
 			const QString file = request.value(u"file"_s).toString(u"ref.json"_s);
-			if(file != u"ref.json"_s && !(file == m_backupFile && m_hasBackup))
+			if(m_rejectLoad || (file != u"ref.json"_s && !(file == m_backupFile && m_hasBackup)))
 			{
 				m_fake.fail(request, u"Configuration file not found"_s, u"not_found"_s);
 				return;
@@ -200,9 +235,19 @@ private:
 				m_heldPreview = request;
 				return;
 			}
-			m_fake.respond(request, {{u"file"_s, request.value(u"file"_s)}, {u"revision"_s, u"rev"_s},
-			                         {u"raw_text"_s, m_preview}, {u"release_ids"_s, QJsonArray{u"saved"_s}},
-			                         {u"changes"_s, QJsonArray{}}});
+			const auto target = request.value(u"target"_s).toObject();
+			auto release = request.value(u"release_ids"_s).toArray();
+			for(const auto& mark : std::as_const(script.changes))
+			{
+				const auto id = mark.toObject().value(u"id"_s);
+				if(!release.contains(id) && (target.value(u"kind"_s).toString() == "all"_L1 || target.value(u"ids"_s).toArray().contains(id)))
+				{
+					release.append(id);
+				}
+			}
+			m_fake.respond(request, {{u"file"_s, targetFile}, {u"revision"_s, revision(targetFile)},
+			                         {u"raw_text"_s, script.preview}, {u"release_ids"_s, release},
+			                         {u"changes"_s, script.previewChanges}});
 		}
 		else if(op == u"save_config_file"_s)
 		{
@@ -211,7 +256,20 @@ private:
 				m_fake.fail(request, u"do-not-echo"_s, u"config_stale"_s);
 				return;
 			}
-			m_changes = {};
+			if(previous)
+			{
+				QJsonArray retained;
+				for(const auto& mark : std::as_const(script.changes))
+				{
+					if(!request.value(u"release_ids"_s).toArray().contains(mark.toObject().value(u"id"_s)))
+					{
+						retained.append(mark);
+					}
+				}
+				script.changes = script.savedChanges.value_or(retained);
+				script.savedChanges.reset();
+				++script.generation;
+			}
 			const QString file = request.value(u"file"_s).toString();
 			const QString content = request.value(u"content"_s).toString();
 			if(file == u"ref.json"_s)
@@ -281,6 +339,7 @@ private:
 				}
 				selected = u"ref.json"_s;
 			}
+			m_scripts[selected] = Script{};
 			m_fake.respond(request, buildFilesResponse(selected));
 		}
 		else if(op == u"set_config_subscription"_s)
@@ -291,6 +350,18 @@ private:
 			if(subVal.isObject())
 			{
 				nextSub = subVal.toObject();
+				if(previous && previous->value(u"url"_s) != nextSub->value(u"url"_s)
+				   && (!script.changes.isEmpty() || script.status == "conflict"_L1))
+				{
+					m_fake.fail(request, u"conflict"_s, u"config_conflict"_s);
+					return;
+				}
+			}
+			++script.generation;
+			if(!nextSub)
+			{
+				script.changes = {};
+				script.status = u"ready"_s;
 			}
 			if(file == u"ref.json"_s)
 			{
@@ -299,12 +370,19 @@ private:
 			else
 			{
 				m_backupSubscription = nextSub;
+				if(!nextSub && !m_backupExists)
+				{
+					m_hasBackup = false;
+					m_fake.respond(request, buildFilesResponse(u"ref.json"_s));
+					return;
+				}
 			}
 			m_fake.respond(request, buildFilesResponse(file));
 		}
 		else if(op == u"refresh_config_subscription"_s)
 		{
 			const QString file = request.value(u"file"_s).toString();
+			++script.generation;
 			++m_refreshCalls;
 			m_lastRefreshedFile = file;
 			auto& targetSub = (file == u"ref.json"_s) ? m_activeSubscription : m_backupSubscription;
@@ -820,14 +898,180 @@ private slots:
 		QCoreApplication::processEvents();
 	}
 
+	void failedLoadCannotCreate()
+	{
+		EditorFixture f;
+		QTRY_VERIFY(f.connection.isConnected());
+		f.stub.m_rejectLoad = true;
+		f.editor.open();
+		QTRY_VERIFY(!f.editor.isBusy());
+		QVERIFY(!f.editor.canEdit());
+		const auto count = f.stub.m_requests.size();
+		f.editor.save();
+		QVERIFY(!f.editor.isBusy());
+		QCOMPARE(f.stub.m_requests.size(), count);
+		f.stub.m_rejectLoad = false;
+		f.stub.m_activeExists = false;
+		f.stub.m_activeRaw = u"{}\n"_s;
+		for(const int copies : {0, 2})
+		{
+			f.stub.m_activeCopies = copies;
+			f.editor.reloadFromDisk();
+			QTRY_VERIFY(!f.editor.isBusy());
+			QVERIFY(!f.editor.canEdit());
+			f.editor.save();
+			QVERIFY(!f.editor.isBusy());
+		}
+		f.stub.m_activeCopies = 1;
+		f.editor.reloadFromDisk();
+		QTRY_VERIFY(f.editor.canEdit());
+		QVERIFY(!f.editor.isDirty() && !f.editor.selectedFileExists());
+		f.editor.save();
+		QTRY_VERIFY(f.editor.selectedFileExists());
+		QCOMPARE(f.stub.m_requests.last().value(u"op"_s).toString(), u"save_config_file"_s);
+		QVERIFY(!f.stub.m_requests.last().contains(u"expected_revision"_s));
+		f.stub.m_rejectLoad = true;
+		f.editor.loadFile(f.stub.m_backupFile);
+		QTRY_VERIFY(!f.editor.isBusy());
+		QCOMPARE(f.editor.selectedFile(), u"ref.json"_s);
+		QVERIFY(f.editor.canEdit());
+		f.editor.setStringAt({u"model"_s}, u"p/local"_s);
+		QSignalSpy reconnect(&f.connection, &workspace::Connection::connected);
+		f.fake.socket()->close();
+		QTRY_VERIFY(!reconnect.isEmpty());
+		QVERIFY(f.editor.isDirty() && !f.editor.canEdit());
+		f.editor.save();
+		QVERIFY(!f.editor.isBusy());
+		QCOMPARE(f.editor.valueAt({u"model"_s}).toString(), u"p/local"_s);
+	}
+
+	void missingUnlinkUsesActive()
+	{
+		EditorFixture f;
+		QTRY_VERIFY(f.connection.isConnected());
+		f.stub.m_backupFile = u"team.json"_s;
+		f.stub.m_backupExists = false;
+		f.stub.m_backupRaw = u"{}"_s;
+		f.stub.m_backupSubscription = QJsonObject{{u"url"_s, u"https://example.org/team"_s}};
+		f.stub.m_activeSubscription = QJsonObject{{u"url"_s, u"https://example.org/active"_s}};
+		f.stub.m_scripts[f.stub.m_backupFile].status = u"drift"_s;
+		f.editor.loadFile(f.stub.m_backupFile);
+		QTRY_COMPARE(f.editor.editStatus(), u"drift"_s);
+		QVERIFY(!f.editor.canEdit());
+		const auto expected = f.stub.revision(f.stub.m_backupFile);
+		f.editor.unlinkSubscription(f.stub.m_backupFile);
+		QTRY_VERIFY(!f.editor.isBusy());
+		QCOMPARE(f.stub.m_requests.last().value(u"expected_revision"_s).toString(), expected);
+		QCOMPARE(f.editor.selectedFile(), u"ref.json"_s);
+		QVERIFY(f.editor.isSelectedFileActive() && f.editor.isSelectedFileSubscribed() && f.editor.canEdit());
+		QCOMPARE(f.editor.rawText(), f.stub.m_activeRaw);
+		QVERIFY(f.editor.errorText().isEmpty());
+	}
+
+	void leafRemovalKeepsSiblingUpdates()
+	{
+		EditorFixture f;
+		QTRY_VERIFY(f.connection.isConnected());
+		f.stub.m_activeSubscription = QJsonObject{{u"url"_s, u"https://example.org/"_s}};
+		f.stub.m_activeRaw = uR"({"retry":{"max_delay":2}})"_s;
+		f.stub.m_scripts[u"ref.json"_s].preview = f.stub.m_activeRaw;
+		f.editor.open();
+		QTRY_VERIFY(f.editor.canEdit());
+		const QStringList leaf{u"retry"_s, u"max_delay"_s};
+		f.editor.removeAt(leaf);
+		QVERIFY(f.editor.contains({u"retry"_s}));
+		f.editor.resetOverrides(f.editor.resetTarget({QVariant(leaf)}), false);
+		QTRY_VERIFY(f.editor.canUndoReset());
+		QCOMPARE(f.editor.valueAt(leaf).toInt(), 2);
+		f.editor.setValueAt(leaf, {});
+		QVERIFY(f.editor.contains({u"retry"_s}));
+		QCOMPARE(f.editor.subscriptionChanges().first().toMap().value(u"path"_s).toStringList(), leaf);
+		f.editor.removeAt({u"retry"_s});
+		QVERIFY(!f.editor.contains({u"retry"_s}));
+	}
+
+	void resetKeepsUnreleasedIds()
+	{
+		EditorFixture f;
+		QTRY_VERIFY(f.connection.isConnected());
+		f.stub.m_activeSubscription = QJsonObject{{u"url"_s, u"https://example.org/"_s}};
+		f.stub.m_activeRaw = uR"({"a":9,"b":9,"c":1})"_s;
+		auto& script = f.stub.m_scripts[u"ref.json"_s];
+		script.changes = {change(u"a"_s, u"pin-a"_s), change(u"b"_s, u"pin-b"_s)};
+		script.preview = uR"({"a":1,"b":1,"c":2})"_s;
+		script.previewChanges = {change(u"a"_s, u"pin-a"_s)}; // Cannot retain a released ID.
+		f.editor.open();
+		QTRY_VERIFY(f.editor.canEdit());
+		f.editor.setValueAt({u"b"_s}, 1);
+		f.editor.setValueAt({u"c"_s}, 2);
+		const auto before = f.editor.rawText();
+		f.editor.resetOverrides(f.editor.resetGroup({u"a"_s}), false);
+		QTRY_VERIFY(!f.editor.isBusy());
+		QCOMPARE(f.editor.rawText(), before);
+		QVERIFY(!f.editor.errorText().isEmpty() && !f.editor.canUndoReset());
+		script.previewChanges = {change(u"c"_s)};
+		f.editor.resetOverrides(f.editor.resetGroup({u"a"_s}), false);
+		QTRY_VERIFY(f.editor.canUndoReset());
+		f.editor.setValueAt({u"c"_s}, 1);
+		QVERIFY(f.editor.subscriptionChanges().isEmpty());
+		f.editor.setValueAt({u"b"_s}, 7);
+		f.editor.undoReset(false);
+		QCOMPARE(f.editor.rawText(), script.preview);
+		f.editor.undoReset(false);
+		QCOMPARE(f.editor.valueAt({u"a"_s}).toInt(), 9);
+		f.editor.undoReset(true);
+		f.editor.undoReset(true);
+		QCOMPARE(f.editor.valueAt({u"b"_s}).toInt(), 7);
+		const auto target = f.editor.resetGroup({u"b"_s});
+		QCOMPARE(target.value(u"ids"_s).toStringList(), QStringList{u"pin-b"_s});
+		QVERIFY(target.value(u"draftPaths"_s).toList().isEmpty());
+		script.preview = uR"({"a":1,"b":1,"c":1})"_s;
+		script.previewChanges = {};
+		f.editor.resetOverrides(target, false);
+		QTRY_COMPARE(f.editor.rawText(), script.preview);
+		QCOMPARE(f.stub.m_requests.last().value(u"release_ids"_s).toArray(), QJsonArray{u"pin-a"_s});
+		QCOMPARE(f.stub.m_requests.last().value(u"target"_s).toObject().value(u"ids"_s).toArray(), QJsonArray{u"pin-b"_s});
+		f.editor.save();
+		QTRY_VERIFY(!f.editor.isDirty());
+		QCOMPARE(f.stub.m_requests.last().value(u"release_ids"_s).toArray(), (QJsonArray{u"pin-a"_s, u"pin-b"_s}));
+	}
+
+	void permissionProjectionAndLiteralKeys()
+	{
+		EditorFixture f;
+		QTRY_VERIFY(f.connection.isConnected());
+		f.stub.m_activeRaw = uR"({"permission":{"bash":" DENY ","edit":"ask"},"agent":{"a":{"permission":{"bash":"NO","edit":"ask"},"options":{"":1," ":2," k ":3}}}})"_s;
+		f.editor.open();
+		QTRY_VERIFY(f.editor.canEdit());
+		for(const QStringList& path : {QStringList{u"permission"_s}, QStringList{u"agent"_s, u"a"_s, u"permission"_s}})
+		{
+			auto rows = f.editor.permissionAt(path).toList();
+			QCOMPARE(rows.size(), 2);
+			auto edit = rows.last().toMap();
+			edit.insert(u"action"_s, u"allow"_s);
+			rows.last() = edit;
+			f.editor.setPermissionAt(path, rows);
+			QCOMPARE(f.editor.valueAt(path + QStringList{u"bash"_s}).toString(), u"deny"_s);
+			const auto previous = f.editor.rawText();
+			rows.append(rows.first());
+			f.editor.setPermissionAt(path, rows);
+			QCOMPARE(f.editor.rawText(), previous);
+		}
+		const QStringList options{u"agent"_s, u"a"_s, u"options"_s};
+		auto entries = f.editor.orderedEntriesAt(options);
+		entries.append(QVariantMap{{u"key"_s, u"k"_s}, {u"json"_s, u"4"_s}});
+		f.editor.setOrderedObjectAt(options, entries);
+		QCOMPARE(f.editor.keysAt(options), (QStringList{u""_s, u" "_s, u" k "_s, u"k"_s}));
+	}
+
 	void configOverridesResetLatest()
 	{
 		EditorFixture f;
 		QTRY_VERIFY(f.connection.isConnected());
 		f.stub.m_activeSubscription = QJsonObject{{u"url"_s, u"https://example.org"_s}};
-		f.stub.m_changes = QJsonArray{QJsonObject{{u"id"_s, u"saved"_s}, {u"path"_s, QJsonArray{u"a.b"_s}},
+		f.stub.m_scripts[u"ref.json"_s].changes = QJsonArray{QJsonObject{{u"id"_s, u"saved"_s}, {u"path"_s, QJsonArray{u"a.b"_s}},
 		                                          {u"kind"_s, u"set"_s}, {u"blocked"_s, false}}};
-		f.stub.m_activeRaw = f.stub.m_preview = u"{\"a.b\":9}"_s;
+		f.stub.m_activeRaw = f.stub.m_scripts[u"ref.json"_s].preview = u"{\"a.b\":9}"_s;
 		f.editor.open();
 		QTRY_VERIFY(f.editor.isSelectedFileSubscribed());
 		QSignalSpy saved(&f.editor, &workspace::ConfigEditorController::saved);
@@ -853,11 +1097,12 @@ private slots:
 		QVERIFY(f.editor.isDirty());
 		f.editor.discard();
 		QVERIFY(!f.editor.isDirty());
-		f.stub.m_preview = u"{\"a.b\":10}"_s;
+		f.stub.m_scripts[u"ref.json"_s].preview = u"{\"a.b\":10}"_s;
 		f.editor.resetOverrides({}, true);
-		QTRY_VERIFY(f.editor.rawText() == f.stub.m_preview);
-		QVERIFY(f.stub.m_activeRaw != f.stub.m_preview);
+		QTRY_VERIFY(f.editor.rawText() == f.stub.m_scripts[u"ref.json"_s].preview);
+		QVERIFY(f.stub.m_activeRaw != f.stub.m_scripts[u"ref.json"_s].preview);
 		f.editor.setRawText(u"{\"a.b\":7}"_s);
+		f.stub.m_scripts[u"ref.json"_s].savedChanges = QJsonArray{change(u"a.b"_s, u"new"_s)};
 		f.stub.m_rejectSave = true;
 		f.editor.save();
 		QTRY_COMPARE(failed.count(), 1);
@@ -867,7 +1112,7 @@ private slots:
 		f.stub.m_rejectSave = false;
 		f.editor.save();
 		QTRY_COMPARE(saved.count(), 1);
-		QCOMPARE(f.stub.m_requests.last().value(u"expected_revision"_s).toString(), u"rev"_s);
+		QCOMPARE(f.stub.m_requests.last().value(u"expected_revision"_s).toString(), u"ref.json:1"_s);
 		QCOMPARE(f.stub.m_requests.last().value(u"release_ids"_s).toArray(), QJsonArray{u"saved"_s});
 		QVERIFY(f.stub.m_activeRaw.contains(u'7'));
 		QVERIFY(!f.editor.isDirty());
@@ -879,7 +1124,7 @@ private slots:
 		EditorFixture f;
 		QTRY_VERIFY(f.connection.isConnected());
 		f.stub.m_activeSubscription = QJsonObject{{u"url"_s, u"https://example.org"_s}};
-		f.stub.m_changes = QJsonArray{QJsonObject{{u"id"_s, u"saved"_s}, {u"path"_s, QJsonArray{}},
+		f.stub.m_scripts[u"ref.json"_s].changes = QJsonArray{QJsonObject{{u"id"_s, u"saved"_s}, {u"path"_s, QJsonArray{}},
 		                                          {u"kind"_s, u"removed"_s}, {u"blocked"_s, true}}};
 		f.stub.m_activeRaw = u"{}"_s;
 		f.editor.open();
@@ -898,7 +1143,7 @@ private slots:
 		QVERIFY(!f.editor.resetTarget({QVariant(base)}).value(u"available"_s).toBool());
 		QVERIFY(f.editor.resetTarget({QVariant(base)}).value(u"modified"_s).toBool());
 		QVERIFY(f.editor.resetTarget({QVariant(base + QStringList{u"permission"_s})}).value(u"available"_s).toBool());
-		f.stub.m_preview = u"{\"next\":true}"_s;
+		f.stub.m_scripts[u"ref.json"_s].preview = u"{\"next\":true}"_s;
 		f.stub.m_holdPreview = true;
 		f.editor.resetOverrides(removed.value(u"target"_s).toMap(), false);
 		QTRY_VERIFY(f.stub.m_heldPreview);
@@ -1011,18 +1256,27 @@ private slots:
 		}
 
 		// Saving local edits preserves the subscription.
+		const auto beforeSave = f.stub.revision(u"team.json"_s);
+		f.stub.m_scripts[u"team.json"_s].savedChanges = QJsonArray{change(u"default_agent"_s, u"agent-pin"_s)};
 		toastSpy.clear();
 		f.editor.setStringAt({u"default_agent"_s}, u"plan"_s);
 		f.editor.save();
 		QTRY_COMPARE(savedSpy.count(), 1);
 		QVERIFY(f.editor.isSelectedFileSubscribed());
 		QTRY_COMPARE(toastSpy.count(), 1);
-		QCOMPARE(f.stub.m_requests.last().value(u"expected_revision"_s).toString(), u"rev"_s);
+		QCOMPARE(f.stub.m_requests.last().value(u"expected_revision"_s).toString(), beforeSave);
+		QCOMPARE(f.editor.subscriptionChanges().size(), 1);
 
 		// Re-subscribe and unlink while keeping local file.
 		toastSpy.clear();
 		f.editor.saveSubscription(u"team.json"_s, u"https://example.com/team-v2.json"_s, u"Team v2"_s, false, 60, false);
-		QTRY_COMPARE(f.editor.selectedSubscription().value(u"url"_s).toString(), u"https://example.com/team-v2.json"_s);
+		QTRY_VERIFY(!f.editor.isBusy());
+		QVERIFY(!f.editor.errorText().isEmpty());
+		QVERIFY(toastSpy.isEmpty());
+		QCOMPARE(f.editor.selectedSubscription().value(u"url"_s).toString(), u"https://example.com/team.json"_s);
+		f.editor.saveSubscription(u"team.json"_s, u"https://example.com/team.json"_s, u"Team v2"_s, false, 60, false);
+		QTRY_VERIFY(!f.editor.isBusy());
+		QCOMPARE(f.editor.subscriptionChanges().size(), 1);
 		QCOMPARE(f.editor.selectedSubscription().value(u"autoUpdate"_s).toBool(), false);
 		QTRY_COMPARE(toastSpy.count(), 1);
 		QCOMPARE(toastSpy.last().at(1).toString(), u"Subscription updated"_s);
@@ -1032,6 +1286,17 @@ private slots:
 		QTRY_VERIFY(!f.editor.isSelectedFileSubscribed());
 		QTRY_COMPARE(toastSpy.count(), 1);
 		QCOMPARE(toastSpy.last().at(1).toString(), u"Detached from remote subscription — local file kept"_s);
+
+		f.editor.saveSubscription(u"team.json"_s, u"https://example.com/team-v2.json"_s, u"Team v2"_s, false, 60, false);
+		QTRY_COMPARE(f.editor.selectedSubscription().value(u"url"_s).toString(), u"https://example.com/team-v2.json"_s);
+		QVERIFY(f.editor.subscriptionChanges().isEmpty());
+		f.stub.m_scripts[u"team.json"_s].status = u"conflict"_s;
+		f.editor.saveSubscription(u"team.json"_s, u"https://example.com/team-v3.json"_s, u"Team v3"_s, false, 60, false);
+		QTRY_VERIFY(!f.editor.isBusy());
+		QVERIFY(!f.editor.errorText().isEmpty());
+		QCOMPARE(f.editor.selectedSubscription().value(u"url"_s).toString(), u"https://example.com/team-v2.json"_s);
+		f.editor.unlinkSubscription(u"team.json"_s);
+		QTRY_VERIFY(!f.editor.isSelectedFileSubscribed());
 
 		// External profile deletion emits removal message.
 		f.stub.m_backupFile = u"/opt/external/ref.json"_s;

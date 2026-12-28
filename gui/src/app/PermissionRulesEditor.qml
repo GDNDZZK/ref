@@ -34,15 +34,46 @@ Column {
 	]
 	readonly property bool hasEmptyToolRule: mode === "rules"
 		&& rules.some((r, idx) => effectiveRowTool(idx, r).trim() === "")
-	readonly property bool hasValidationError: hasEmptyToolRule
-	readonly property bool hasUncommittedEdit: Object.keys(rowDrafts).length > 0
+	readonly property bool hasValidationError: mode === "rules" && !representable(pendingRows())
+	readonly property bool hasUncommittedEdit: hasValidationError || Object.keys(rowDrafts).length > 0
 
 	function normalizeAction(raw) {
-		if (raw === false || raw === "deny" || raw === "reject" || raw === "no")
-			return "deny"
-		if (raw === "ask" || raw === "confirm" || raw === "prompt")
-			return "ask"
-		return "allow"
+		if (typeof raw !== "string")
+			return ""
+		const action = raw.trim()
+		if (!/^[a-zA-Z]+$/.test(action))
+			return ""
+		switch (action.toLowerCase()) {
+		case "deny": case "reject": case "no": case "false": return "deny"
+		case "ask": case "confirm": case "prompt": return "ask"
+		case "allow": case "auto": case "yes": case "true": return "allow"
+		default: return ""
+		}
+	}
+
+	function pendingRows() {
+		return rules.map((r, i) => Object.assign({}, r, rowDrafts[i] ?? {}))
+	}
+
+	function representable(rows) {
+		const seen = new Set()
+		let last = null
+		let patterns = new Set()
+		for (const row of rows) {
+			if (row.tool.trim() === "" || !normalizeAction(row.action))
+				return false
+			if (last !== row.tool) {
+				if (seen.has(row.tool))
+					return false
+				last = row.tool
+				seen.add(last)
+				patterns = new Set()
+			}
+			if (patterns.has(row.pattern) || patterns.has("") || (row.pattern === "" && patterns.size))
+				return false
+			patterns.add(row.pattern)
+		}
+		return true
 	}
 
 	function effectiveRowTool(index, ruleObj) {
@@ -59,7 +90,7 @@ Column {
 			out.push({
 				tool: toolKey,
 				pattern: patKey,
-				action: normalizeAction(entryObj[patKey])
+				action: patKey === "" ? "" : normalizeAction(entryObj[patKey])
 			})
 		}
 	}
@@ -73,7 +104,7 @@ Column {
 			if (entry !== null && typeof entry === "object" && !Fields.isArray(entry))
 				appendNestedObjectRules(toolKey, entry, loaded)
 			else
-				loaded.push({ tool: toolKey, pattern: "", action: normalizeAction(entry) })
+				loaded.push({ tool: toolKey, pattern: "", action: typeof entry === "boolean" ? (entry ? "allow" : "deny") : normalizeAction(entry) })
 		}
 		return loaded
 	}
@@ -86,7 +117,7 @@ Column {
 			return
 		}
 		if (typeof val === "string" || typeof val === "boolean") {
-			mode = normalizeAction(val)
+			mode = normalizeAction(val) || "unsupported"
 			rules = []
 			return
 		}
@@ -97,12 +128,16 @@ Column {
 				pattern: String(item.pattern ?? ""),
 				action: normalizeAction(item.action)
 			}))
+			if (!representable(rules))
+				mode = "unsupported"
 			return
 		}
 		if (typeof val === "object") {
 			mode = "rules"
 			rules = loadRulesFromObject(val)
 		}
+		if (!representable(rules))
+			mode = "unsupported"
 	}
 
 	function resetState() {
@@ -115,8 +150,8 @@ Column {
 		if (mode === "allow" || mode === "ask" || mode === "deny")
 			return mode
 		return rules.map(r => ({
-			tool: String(r.tool ?? "").trim(),
-			pattern: String(r.pattern ?? "").trim(),
+			tool: String(r.tool ?? ""),
+			pattern: String(r.pattern ?? ""),
 			action: normalizeAction(r.action)
 		}))
 	}
@@ -126,12 +161,12 @@ Column {
 			return undefined
 		if (mode === "allow" || mode === "ask" || mode === "deny")
 			return mode
-		const out = {}
+		const out = Object.create(null)
 		for (const r of rules) {
-			const tool = String(r.tool ?? "").trim()
+			const tool = String(r.tool ?? "")
 			if (tool === "")
 				continue
-			const pattern = String(r.pattern ?? "").trim()
+			const pattern = String(r.pattern ?? "")
 			const action = normalizeAction(r.action)
 			if (pattern === "" && !Fields.has(out, tool)) {
 				out[tool] = action
@@ -139,7 +174,7 @@ Column {
 			}
 			const pat = pattern === "" ? "*" : pattern
 			if (!Fields.has(out, tool) || typeof out[tool] !== "object") {
-				const previous = Fields.has(out, tool) ? { "*": out[tool] } : {}
+				const previous = Object.create(null)
 				out[tool] = previous
 			}
 			out[tool][pat] = action
@@ -148,7 +183,7 @@ Column {
 	}
 
 	function emitCurrent() {
-		if (hasValidationError)
+		if (mode === "unsupported" || hasValidationError || hasUncommittedEdit)
 			return
 		orderedPermissionModified(toOrderedValue())
 		permissionModified(toValue())
@@ -160,49 +195,24 @@ Column {
 		rowDrafts = next
 	}
 
-	function clearRowDraftField(index, fieldName) {
-		if (!Fields.has(rowDrafts, index))
-			return
-		const entry = Object.assign({}, rowDrafts[index])
-		delete entry[fieldName]
-		const next = Object.assign({}, rowDrafts)
-		if (Object.keys(entry).length === 0)
-			delete next[index]
-		else
-			next[index] = entry
-		rowDrafts = next
-	}
-
 	function updateRule(index, patch) {
-		if (index < 0 || index >= rules.length)
+		if (index < 0 || index >= rules.length || mode !== "rules")
 			return
-		for (const k of Object.keys(patch))
-			clearRowDraftField(index, k)
-		const next = rules.slice()
+		const next = pendingRows()
 		next[index] = Object.assign({}, next[index], patch)
+		rowDrafts = ({})
 		rules = next
 		emitCurrent()
 	}
 
 	function commitPending() {
-		const indices = Object.keys(rowDrafts).map(k => Number(k))
-		if (indices.length > 0) {
-			const next = rules.slice()
-			for (const idx of indices) {
-				if (idx < 0 || idx >= next.length)
-					continue
-				const d = rowDrafts[idx]
-				const patch = {}
-				if (d.tool !== undefined)
-					patch.tool = String(d.tool).trim()
-				if (d.pattern !== undefined)
-					patch.pattern = String(d.pattern).trim()
-				next[idx] = Object.assign({}, next[idx], patch)
-			}
+		if (hasValidationError)
+			return false
+		if (hasUncommittedEdit) {
+			const next = pendingRows()
 			rowDrafts = ({})
 			rules = next
-			if (!hasValidationError)
-				emitCurrent()
+			emitCurrent()
 		}
 		return !hasValidationError
 	}
@@ -211,8 +221,8 @@ Column {
 		const target = index + delta
 		if (index < 0 || index >= rules.length || target < 0 || target >= rules.length)
 			return
+		const next = pendingRows()
 		rowDrafts = ({})
-		const next = rules.slice()
 		const moved = next[index]
 		next[index] = next[target]
 		next[target] = moved
@@ -223,15 +233,16 @@ Column {
 	function removeRule(index) {
 		if (index < 0 || index >= rules.length)
 			return
+		const next = pendingRows()
 		rowDrafts = ({})
-		const next = rules.slice()
 		next.splice(index, 1)
 		rules = next
 		emitCurrent()
 	}
 
 	function addRule() {
-		const next = rules.concat([{ tool: "bash", pattern: "*", action: "ask" }])
+		const next = pendingRows().concat([{ tool: "bash", pattern: "*", action: "ask" }])
+		rowDrafts = ({})
 		rules = next
 		emitCurrent()
 	}
@@ -240,12 +251,21 @@ Column {
 	width: parent ? parent.width : 560
 	opacity: enabled ? 1 : Theme.disabledOpacity
 
+	Text {
+		visible: rulesEditor.mode === "unsupported" || (rulesEditor.hasValidationError && !rulesEditor.hasEmptyToolRule)
+		width: parent.width
+		text: qsTr("Rules cannot be represented in this order. Keep each tool together with unique patterns or use JSON.")
+		wrapMode: Text.Wrap
+		color: Theme.dangerText
+	}
+
 	Segmented {
+		visible: rulesEditor.mode !== "unsupported"
 		width: parent.width
 		model: rulesEditor.modeTabs
 		value: rulesEditor.mode
 		onActivated: newMode => {
-			if (rulesEditor.mode === newMode)
+			if (rulesEditor.mode === newMode || !rulesEditor.commitPending())
 				return
 			rulesEditor.rowDrafts = ({})
 			rulesEditor.mode = newMode
@@ -307,7 +327,10 @@ Column {
 						clip: true
 						Accessible.name: qsTr("Tool glob")
 						onTextEdited: rulesEditor.setRowDraft(ruleRow.index, { tool: text })
-						onEditingFinished: rulesEditor.updateRule(ruleRow.index, { tool: text.trim() })
+						onEditingFinished: {
+							if (rulesEditor.rowDrafts[ruleRow.index] !== undefined)
+								rulesEditor.commitPending()
+						}
 
 						PlaceholderText {
 							anchors.fill: parent
@@ -345,7 +368,10 @@ Column {
 						clip: true
 						Accessible.name: qsTr("Pattern")
 						onTextEdited: rulesEditor.setRowDraft(ruleRow.index, { pattern: text })
-						onEditingFinished: rulesEditor.updateRule(ruleRow.index, { pattern: text.trim() })
+						onEditingFinished: {
+							if (rulesEditor.rowDrafts[ruleRow.index] !== undefined)
+								rulesEditor.commitPending()
+						}
 
 						PlaceholderText {
 							anchors.fill: parent
@@ -363,7 +389,7 @@ Column {
 					width: ruleRow.actionWidth
 					height: 30
 					model: rulesEditor.actionTabs
-					value: String(ruleRow.modelData.action ?? "allow")
+					value: String(ruleRow.modelData.action ?? "")
 					onActivated: act => rulesEditor.updateRule(ruleRow.index, { action: act })
 				}
 

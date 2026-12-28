@@ -31,8 +31,8 @@ Column {
 
 	readonly property bool hasValidationError: Object.keys(rowErrors).length > 0 || draftError !== ""
 	readonly property bool hasUncommittedEdit: Object.keys(rowDrafts).length > 0
-		|| draftKeyText.trim() !== ""
-		|| draftValText.trim() !== ""
+		|| draftKeyText !== ""
+		|| draftValText !== ""
 
 	function formatEntryValue(entry) {
 		if (!entry || typeof entry !== "object")
@@ -141,12 +141,9 @@ Column {
 	}
 
 	function toMap(list) {
-		const out = {}
-		for (const item of list) {
-			const k = String(item.key ?? "").trim()
-			if (k !== "")
-				out[k] = item.value
-		}
+		const out = Object.create(null)
+		for (const item of list)
+			out[String(item.key ?? "")] = item.value
 		return out
 	}
 
@@ -179,13 +176,13 @@ Column {
 
 	function onRowEdited(index, keyText, valText) {
 		setRowDraft(index, keyText, valText)
-		const trimmedKey = keyText.trim()
-		if (trimmedKey === "") {
-			setRowError(index, "")
+		const key = keyText
+		if (key.trim() === "" && key !== entries[index].key) {
+			setRowError(index, qsTr("Enter a key."))
 			return
 		}
-		if (hasDuplicateKey(trimmedKey, index)) {
-			setRowError(index, qsTr("Key \"%1\" already exists.").arg(trimmedKey))
+		if (hasDuplicateKey(key, index)) {
+			setRowError(index, qsTr("Duplicate key."))
 			return
 		}
 		const checked = validateAndParseCell(valText)
@@ -201,15 +198,13 @@ Column {
 	function updateRow(index, newKey, newValText) {
 		if (index < 0 || index >= entries.length)
 			return false
-		const trimmedKey = newKey.trim()
-		if (trimmedKey === "") {
-			clearRowDraft(index)
-			setRowError(index, "")
-			removeRow(index)
-			return true
+		const key = newKey
+		if (key.trim() === "" && key !== entries[index].key) {
+			setRowError(index, qsTr("Enter a key."))
+			return false
 		}
-		if (hasDuplicateKey(trimmedKey, index)) {
-			setRowError(index, qsTr("Key \"%1\" already exists.").arg(trimmedKey))
+		if (hasDuplicateKey(key, index)) {
+			setRowError(index, qsTr("Duplicate key."))
 			return false
 		}
 		const checked = validateAndParseCell(newValText)
@@ -220,14 +215,14 @@ Column {
 		clearRowDraft(index)
 		setRowError(index, "")
 		const nextEntry = {
-			key: trimmedKey,
+			key: key,
 			value: checked.value,
 			json: checked.json
 		}
 		const prev = entries[index]
 		const prevFormatted = formatEntryValue(prev)
 		const nextFormatted = formatEntryValue(nextEntry)
-		if (prev.key === trimmedKey && prevFormatted === nextFormatted && prev.value === checked.value)
+		if (prev.key === key && prevFormatted === nextFormatted)
 			return true
 		const next = entries.slice()
 		next[index] = nextEntry
@@ -237,7 +232,7 @@ Column {
 
 	function moveRow(index, delta) {
 		const target = index + delta
-		if (index < 0 || index >= entries.length || target < 0 || target >= entries.length)
+		if (index < 0 || index >= entries.length || target < 0 || target >= entries.length || !commitPending())
 			return
 		rowDrafts = ({})
 		rowErrors = ({})
@@ -249,7 +244,7 @@ Column {
 	}
 
 	function removeRow(index) {
-		if (index < 0 || index >= entries.length)
+		if (index < 0 || index >= entries.length || Object.keys(rowDrafts).some(k => Number(k) !== index))
 			return
 		rowDrafts = ({})
 		rowErrors = ({})
@@ -261,11 +256,15 @@ Column {
 	function updateDraftValidation() {
 		draftKeyText = newKeyInput.text
 		draftValText = newValInput.text
-		if (draftKeyText.trim() === "" && draftValText.trim() === "") {
+		if (draftKeyText === "" && draftValText === "") {
 			draftError = ""
 			return
 		}
-		if (draftKeyText.trim() !== "" && valueMode !== "string" && draftValText.trim() !== "") {
+		if (draftKeyText.trim() === "" || hasDuplicateKey(draftKeyText, -1)) {
+			draftError = draftKeyText.trim() === "" ? qsTr("Enter a key.") : qsTr("Duplicate key.")
+			return
+		}
+		if (valueMode !== "string") {
 			const checked = validateAndParseCell(draftValText)
 			draftError = checked.ok ? "" : checked.error
 			return
@@ -274,13 +273,13 @@ Column {
 	}
 
 	function tryCommitDraft(refocusKey) {
-		const k = newKeyInput.text.trim()
+		const k = newKeyInput.text
 		const rawVal = newValInput.text
-		if (k === "" && rawVal.trim() === "") {
+		if (k === "" && rawVal === "") {
 			draftError = ""
 			return true
 		}
-		if (k === "") {
+		if (k.trim() === "") {
 			draftError = qsTr("Enter a key.")
 			return false
 		}
@@ -291,12 +290,11 @@ Column {
 		}
 		draftError = ""
 		const newEntry = { key: k, value: checked.value, json: checked.json }
-		const existingIdx = entries.findIndex(item => item.key === k)
-		const next = entries.slice()
-		if (existingIdx >= 0)
-			next[existingIdx] = newEntry
-		else
-			next.push(newEntry)
+		if (hasDuplicateKey(k, -1)) {
+			draftError = qsTr("Duplicate key.")
+			return false
+		}
+		const next = entries.concat([newEntry])
 		newKeyInput.text = ""
 		newValInput.text = ""
 		draftKeyText = ""
@@ -308,10 +306,14 @@ Column {
 	}
 
 	function addDraft() {
-		tryCommitDraft(true)
+		if (commitPending())
+			newKeyInput.forceActiveFocus()
 	}
 
 	function commitPending() {
+		updateDraftValidation()
+		if (hasValidationError)
+			return false
 		const draftIndices = Object.keys(rowDrafts).map(k => Number(k)).sort((a, b) => b - a)
 		for (const idx of draftIndices) {
 			const d = rowDrafts[idx]
@@ -383,7 +385,7 @@ Column {
 						font { family: Theme.monoFamily; pixelSize: Theme.codeFontSize }
 						clip: true
 						onTextEdited: kvEditor.onRowEdited(kvRow.index, text, valInput.text)
-						onEditingFinished: kvEditor.updateRow(kvRow.index, text, valInput.text)
+						onEditingFinished: { if (kvEditor.rowDrafts[kvRow.index]) kvEditor.updateRow(kvRow.index, text, valInput.text) }
 					}
 				}
 
@@ -413,7 +415,7 @@ Column {
 						font { family: Theme.monoFamily; pixelSize: Theme.codeFontSize }
 						clip: true
 						onTextEdited: kvEditor.onRowEdited(kvRow.index, keyInput.text, text)
-						onEditingFinished: kvEditor.updateRow(kvRow.index, keyInput.text, text)
+						onEditingFinished: { if (kvEditor.rowDrafts[kvRow.index]) kvEditor.updateRow(kvRow.index, keyInput.text, text) }
 					}
 
 					Icon {

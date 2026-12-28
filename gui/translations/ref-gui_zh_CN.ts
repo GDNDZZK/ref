@@ -1262,6 +1262,14 @@ $ARGUMENTS</translation>
 <context>
     <name>ConfigDialog</name>
     <message>
+        <source>Redo</source>
+        <translation>重做</translation>
+    </message>
+    <message>
+        <source>Undo</source>
+        <translation>撤销</translation>
+    </message>
+    <message>
         <location filename="../src/app/ConfigDialog.qml" line="33"/>
         <source>General</source>
         <translation>通用</translation>
@@ -3305,6 +3313,10 @@ $ARGUMENTS</translation>
 <context>
     <name>KeyValueEditor</name>
     <message>
+        <source>Duplicate key.</source>
+        <translation>键名重复。</translation>
+    </message>
+    <message>
         <location filename="../src/app/KeyValueEditor.qml" line="16"/>
         <source>Key</source>
         <translation>键</translation>
@@ -3934,6 +3946,10 @@ $ARGUMENTS</translation>
 </context>
 <context>
     <name>PermissionRulesEditor</name>
+    <message>
+        <source>Rules cannot be represented in this order. Keep each tool together with unique patterns or use JSON.</source>
+        <translation>无法按此顺序表示规则。请将同一工具的规则放在一起，确保匹配模式不重复，或改用 JSON。</translation>
+    </message>
     <message>
         <location filename="../src/app/PermissionRulesEditor.qml" line="23"/>
         <source>Rule table</source>

@@ -10,6 +10,10 @@ Column {
 
 	required property ConfigEditorController editor
 	property bool mutating: false
+	// Structural edits are queued only during this synchronous flush. No delegate
+	// may disappear while another card still owns an uncommitted row.
+	property bool flushing: false
+	property var structuralEdits: []
 	property var customAgentKeys: []
 	property var modelOpts: []
 	property var expandedMap: ({})
@@ -100,6 +104,8 @@ Column {
 	}
 
 	function addCustomAgent() {
+		if (!flushing && newAgentField.text.trim() !== "")
+			return commitPending()
 		const name = newAgentField.text.trim()
 		if (name === "") {
 			newAgentField.errorText = qsTr("Enter an agent name.")
@@ -124,19 +130,46 @@ Column {
 	}
 
 	function commitPending() {
-		if (newAgentField.text.trim() !== "" && !addCustomAgent())
+		if (flushing || hasValidationError)
 			return false
-		for (let i = 0; i < builtinRepeater.count; ++i) {
-			const c = builtinRepeater.itemAt(i) as AgentCard
-			if (c && !c.commitPending())
+		flushing = true
+		let complete = false
+		try {
+			for (let i = 0; i < builtinRepeater.count; ++i) {
+				const c = builtinRepeater.itemAt(i) as AgentCard
+				if (!c || !c.commitPending())
+					return false
+			}
+			for (let i = 0; i < customRepeater.count; ++i) {
+				const c = customRepeater.itemAt(i) as AgentCard
+				if (!c || !c.commitPending())
+					return false
+			}
+			if (hasValidationError)
 				return false
+			if (newAgentField.text.trim() !== "")
+				structuralEdits.push({ field: newAgentField, apply: () => section.addCustomAgent() })
+			const names = new Set(Fields.toArray(editor.keysAt(["agent"])))
+			for (const edit of structuralEdits) {
+				const name = edit.field.text.trim()
+				if (builtinNames.includes(name) || names.has(name)) {
+					edit.field.errorText = qsTranslate("KeyValueEditor", "Duplicate key.")
+					return false
+				}
+				names.add(name)
+			}
+			for (const edit of structuralEdits) {
+				if (!edit.apply())
+					return false
+			}
+			complete = true
+		} finally {
+			flushing = false
+			structuralEdits = []
+			if (complete)
+				resetSubEditors()
 		}
-		for (let i = 0; i < customRepeater.count; ++i) {
-			const c = customRepeater.itemAt(i) as AgentCard
-			if (c && !c.commitPending())
-				return false
-		}
-		return !hasValidationError
+		return !hasValidationError && !hasPendingChanges
 	}
 
 	function resetSubEditors() {
@@ -162,7 +195,7 @@ Column {
 
 	Connections {
 		target: section.editor
-		function onParsedChanged() { section.syncSection() }
+		function onParsedChanged() { if (!section.flushing) section.syncSection() }
 	}
 
 	Connections {
@@ -183,7 +216,7 @@ Column {
 		property string delayMode: "inherit"
 		property var variantOpts: []
 
-		readonly property string pendingRenameTarget: isBuiltin ? "" : renameInput.text.trim()
+		readonly property string pendingRenameTarget: isBuiltin || renameInput.text === agentName ? "" : renameInput.text.trim()
 		readonly property bool hasValidationError: (!isBuiltin && renameInput.hasError)
 			|| colorPicker.hasValidationError
 			|| tempField.hasValidationError
@@ -316,8 +349,7 @@ Column {
 			}
 			renameInput.errorText = ""
 			section.renameCustomExpanded(agentName, target)
-			section.editor.renameKeyAt(["agent"], agentName, target)
-			return true
+			return section.editor.renameKeyAt(["agent"], agentName, target)
 		}
 
 		function commitPending() {
@@ -337,7 +369,9 @@ Column {
 				return false
 			if (hasValidationError)
 				return false
-			return commitRename()
+			if (pendingRenameTarget !== "" && pendingRenameTarget !== agentName)
+				section.structuralEdits.push({ field: renameInput, apply: () => card.commitRename() })
+			return true
 		}
 
 		function resetCardState() {
@@ -360,7 +394,7 @@ Column {
 			section.forceActiveFocus()
 			section.editor.removeAt(["agent", agentName, aliasKey], false)
 			section.editor.removeAt(["agent", agentName, primaryKey], isBuiltin)
-			if (isBuiltin && section.editor.keysAt(["agent", agentName]).length === 0)
+			if (!section.editor.selectedFileSubscribed && isBuiltin && section.editor.keysAt(["agent", agentName]).length === 0)
 				section.editor.removeAt(["agent", agentName], true)
 		}
 
@@ -376,6 +410,8 @@ Column {
 		Connections {
 			target: section.editor
 			function onParsedChanged() {
+				if (section.flushing || card.hasPendingChanges || card.hasValidationError)
+					return
 				if (!card.cardMutating)
 					card.syncCard()
 				else
@@ -534,8 +570,8 @@ Column {
 						width: parent.width - renameBtn.width - 6
 						placeholderText: qsTr("Agent name")
 						onEdited: card.validateRenameLive()
-						onAccepted: card.commitRename()
-						onEditingFinished: card.commitRename()
+						onAccepted: section.commitPending()
+						onEditingFinished: { if (!section.flushing && card.hasPendingChanges) section.commitPending() }
 					}
 
 					DialogButton {
@@ -544,7 +580,7 @@ Column {
 						enabled: card.pendingRenameTarget !== ""
 							&& card.pendingRenameTarget !== card.agentName
 							&& !renameInput.hasError
-						onClicked: card.commitRename()
+						onClicked: section.commitPending()
 					}
 				}
 			}
@@ -874,7 +910,7 @@ Column {
 					valuePlaceholder: qsTr("JSON value (e.g. \"high\")")
 					emptyText: qsTr("No extra request options")
 					onEntriesModified: nextEntries => card.cardMutate(() => {
-						section.editor.setOrderedObjectAt(["agent", card.agentName, "options"], nextEntries, true, card.isBuiltin)
+						section.editor.setOrderedObjectAt(["agent", card.agentName, "options"], nextEntries, !section.editor.selectedFileSubscribed, card.isBuiltin)
 					})
 				}
 			}

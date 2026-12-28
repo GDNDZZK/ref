@@ -33,8 +33,9 @@ FocusScope {
 	property bool showChanges: false
 	readonly property bool showingPreview: editor.mode === "json" && previewText !== ""
 	readonly property TextEdit activeTextEdit: showingPreview ? previewEditor : rawEditor
+	readonly property bool canCreateSelected: editor.canEdit && !editor.selectedFileExists && !isSubscribedProfile
 	readonly property bool canSave: editor.canEdit && !editor.busy && !showingPreview && !hasBlockingError
-		&& (effectiveDirty || (!editor.selectedFileExists && !isSubscribedProfile))
+		&& (effectiveDirty || canCreateSelected)
 	readonly property bool canReset: editor.canEdit && !editor.busy && !hasBlockingError && !pendingDirtyAction
 	readonly property var changes: editor.subscriptionChanges
 	property bool sectionHasError: false
@@ -177,9 +178,21 @@ FocusScope {
 			return
 		}
 		confirmingReset = false
+		// A rename during focus loss can turn a previously selected ID into a
+		// removal. Require a new click in that case, but allow unrelated edits.
+		const selection = () => {
+			if (all)
+				return ""
+			const ids = Fields.toArray(target.ids)
+			const paths = Fields.toArray(target.draftPaths).map(path => JSON.stringify(Fields.toArray(path)))
+			return JSON.stringify(Fields.toArray(dialog.changes).filter(row =>
+				Fields.toArray(row.target.ids).some(id => ids.includes(id)) || paths.includes(JSON.stringify(Fields.toArray(row.path)))
+			).map(row => [Fields.toArray(row.path), row.kind, row.blocked]))
+		}
+		const original = selection()
 		editor.setDraftSelection(rawEditor.selectionStart, rawEditor.selectionEnd)
 		focusSink.forceActiveFocus()
-		if (!commitSectionPending() || hasBlockingError)
+		if (!commitSectionPending() || hasBlockingError || selection() !== original)
 			return
 		editor.resetOverrides(target, all)
 	}
@@ -446,7 +459,7 @@ FocusScope {
 		focusSink.forceActiveFocus()
 		if (editor.mode === "visual" && !commitSectionPending())
 			return false
-		if (hasBlockingError || (!editor.dirty && (editor.selectedFileExists || isSubscribedProfile)))
+		if (!canSave || (!editor.dirty && !canCreateSelected))
 			return false
 		confirmingReset = false
 		editor.save()
@@ -897,15 +910,9 @@ FocusScope {
 					placeholderText: "ref.json"
 					enabled: !dialog.editor.busy
 					onActivated: targetFile => {
-						if (targetFile === "" || targetFile === dialog.editor.selectedFile)
-							return
-						focusSink.forceActiveFocus()
-						if (dialog.effectiveDirty) {
-							profileSelect.value = dialog.editor.selectedFile
+						profileSelect.value = dialog.editor.selectedFile
+						if (targetFile !== "" && targetFile !== dialog.editor.selectedFile)
 							dialog.guardOrRun({ type: "load", file: targetFile })
-							return
-						}
-						dialog.executeAction({ type: "load", file: targetFile })
 					}
 				}
 
@@ -1649,14 +1656,14 @@ FocusScope {
 						}
 						CompactActionButton {
 							objectName: "configUndoResetButton"
-							text: qsTr("Undo reset")
+							text: qsTr("Undo")
 							visible: dialog.editor.canUndoReset && !dialog.confirmingReset
 							enabled: dialog.canReset
 							onClicked: dialog.undoReset(false)
 						}
 						CompactActionButton {
 							objectName: "configRedoResetButton"
-							text: qsTr("Redo reset")
+							text: qsTr("Redo")
 							visible: dialog.editor.canRedoReset && !dialog.confirmingReset
 							enabled: dialog.canReset
 							onClicked: dialog.undoReset(true)
@@ -1784,7 +1791,7 @@ FocusScope {
 				}
 
 				StatusBanner {
-					visible: !dialog.editor.selectedFileExists && !dialog.editor.loading
+					visible: dialog.canCreateSelected && !dialog.editor.loading
 					tone: "info"
 					message: qsTr("%1 does not exist on disk yet — click Save to create it.").arg(dialog.editor.selectedFile)
 				}
@@ -2090,10 +2097,10 @@ FocusScope {
 							}
 						}
 						Keys.onPressed: event => {
-							if (event.matches(StandardKey.Undo) && !rawEditor.canUndo && dialog.editor.canUndoReset) {
+							if (event.matches(StandardKey.Undo) && dialog.editor.canUndoReset && dialog.canReset) {
 								dialog.undoReset(false)
 								event.accepted = true
-							} else if (event.matches(StandardKey.Redo) && !rawEditor.canRedo && dialog.editor.canRedoReset) {
+							} else if (event.matches(StandardKey.Redo) && dialog.editor.canRedoReset && dialog.canReset) {
 								dialog.undoReset(true)
 								event.accepted = true
 							}

@@ -175,7 +175,8 @@ Column {
 
 	FormRow {
 		subscriptionEditor: section.editor
-		subscriptionPaths: [["tools"], ["delay"]]
+		objectName: "configDelayModeRow"
+		subscriptionPaths: [["delay"]]
 		label: qsTr("Delay mode")
 		badge: "delay"
 		stacked: true

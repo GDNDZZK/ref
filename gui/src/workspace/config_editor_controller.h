@@ -6,6 +6,7 @@
 #include "workspace/connection.h"
 
 #include <QCoroTask>
+#include <QMap>
 #include <QObject>
 #include <QString>
 #include <QStringList>
@@ -188,12 +189,14 @@ signals:
 
 private:
 	// A preview is a new comparison point for local markers, never a new disk baseline.
+	using DraftOrigins = QMap<QStringList, OrderedJsonValue>;
 	struct DraftState
 	{
 		QString rawText;
 		QStringList releaseIds;
 		OrderedJsonObject anchor;
 		QList<proto::ConfigChange> changes;
+		DraftOrigins origins;
 		QString mode;
 		int start = 0;
 		int end = 0;
@@ -242,6 +245,7 @@ private:
 	QStringList m_releaseIds;
 	OrderedJsonObject m_anchor;
 	QList<proto::ConfigChange> m_anchorChanges;
+	DraftOrigins m_origins;
 	QList<proto::ConfigChange> m_changes;
 	QList<ResetStep> m_undo;
 	QList<ResetStep> m_redo;
@@ -257,6 +261,7 @@ private:
 	QString m_selectedFile{QStringLiteral("ref.json")};
 	bool m_selectedFileActive = true;
 	bool m_selectedFileExists = false;
+	bool m_loaded = false;
 	bool m_selectedFileExternal = false;
 	bool m_selectedFileSubscribed = false;
 	QVariantMap m_selectedSubscription;
