@@ -44,6 +44,11 @@ async function loadPreview(retry = false): Promise<void> {
   }
 }
 
+function activate(): void {
+  if (url.value) lightbox?.open(props.image)
+  else if (error.value) void loadPreview(true)
+}
+
 function decodeFailed(event: Event): void {
   const image = event.target as HTMLImageElement
   if (image.isConnected) session.previewDecodeFailed(props.image.id!, image.src, generation)
@@ -80,16 +85,23 @@ onBeforeUnmount(() => {
 
 <template>
   <span ref="root" class="inline-preview" :title="anchor.title || undefined">
-    <button v-if="url" type="button" class="preview-thumb" @click="lightbox?.open(image)">
-      <img :src="url" :alt="alt" @error="decodeFailed" />
-      <span class="selection" aria-hidden="true">{{ alt }}</span>
+    <!-- Keep the focus target when the lightbox evicts this thumbnail. -->
+    <button
+      type="button"
+      :class="{ 'preview-thumb': url, retry: error }"
+      :aria-disabled="!url && !error"
+      :tabindex="url || error ? 0 : -1"
+      @click="activate"
+    >
+      <template v-if="url">
+        <img :src="url" :alt="alt" @error="decodeFailed" />
+        <span class="selection" aria-hidden="true">{{ alt }}</span>
+      </template>
+      <span v-else role="status">
+        {{ alt }} · {{ error ? t(previewErrorKey(error)) : t('chat.preview.loading') }}
+        <span v-if="error" class="retry-label">{{ t('chat.preview.retry') }}</span>
+      </span>
     </button>
-    <span v-else role="status">
-      {{ alt }} · {{ error ? t(previewErrorKey(error)) : t('chat.preview.loading') }}
-      <button v-if="error" type="button" class="retry" @click="loadPreview(true)">
-        {{ t('chat.preview.retry') }}
-      </button>
-    </span>
     <span class="actions">
       <a v-if="source" :href="source" :title="source" target="_blank" rel="noopener noreferrer">
         {{ t('chat.preview.source') }}
@@ -124,7 +136,7 @@ onBeforeUnmount(() => {
   color: var(--text-muted);
 }
 
-.inline-preview [role='status'] {
+.inline-preview > button {
   max-height: 100%;
   overflow-y: auto;
 }
@@ -160,7 +172,7 @@ onBeforeUnmount(() => {
 }
 
 .actions button,
-.retry {
+.retry-label {
   color: var(--accent);
   text-decoration: underline;
   cursor: pointer;

@@ -34,6 +34,22 @@ describe('renderMarkdown', () => {
     expect(result.images).toHaveLength(1)
   })
 
+  it('keeps standalone formatting tags inline and consumes only image definitions', () => {
+    for (const tag of ['b', 'i', 'mark', 'sup', 'KBD']) {
+      const link = `<${tag}>\n[报告](https://example.invalid/)\n</${tag}>`
+      const mixed = `![x](pic)\n\n${link}`
+      expect(renderPreviewMarkdown(mixed, false, mixed).html).toContain(renderMarkdown(link))
+    }
+    const literal = '<b onclick="x">\n![fake](skip)\n</b>'
+    const ordinary = '[报告][r]\n\n[r]: ./report.pdf'
+    const source = `![alt][i]\n\n${ordinary}\n[i]: ./pic.gif\n\n${literal}`
+    const { html, images } = renderPreviewMarkdown(source, false, source)
+    expect(html).toContain(renderMarkdown(ordinary))
+    expect(html).not.toContain('./pic.gif')
+    expect(html).not.toContain('<b onclick')
+    expect(images.map((image) => image.src)).toEqual(['./pic.gif'])
+  })
+
   it('preview destinations', () => {
     for (const { name, markdown, sources } of vectors) {
       const { html, images } = renderPreviewMarkdown(markdown, false, markdown)

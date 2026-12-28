@@ -216,14 +216,14 @@ describe('ChatView scroll geometry', () => {
       expect(getImage).toHaveBeenCalledTimes(3)
       session.invalidateImagePreviews()
       await flushPromises()
-      expect(document.querySelector('.scrim img')).toBeNull()
+      expect(document.querySelector('.scrim')).toBeNull()
     } finally {
       wrapper.unmount()
       session.dispose()
     }
   })
 
-  it('releases covered thumbnails for a large lightbox selection without refetch loops', async () => {
+  it('restores focus after evicting the opener without refetch loops', async () => {
     vi.useRealTimers()
     const enter: Array<() => void> = []
     class Observer {
@@ -260,7 +260,11 @@ describe('ChatView scroll geometry', () => {
       await flushPromises()
       const thumbs = wrapper.element.querySelectorAll('button.preview-thumb')
       expect(thumbs).toHaveLength(2)
-      ;(thumbs[1] as HTMLButtonElement).click()
+      const opener = thumbs[0] as HTMLButtonElement
+      opener.focus()
+      opener.click()
+      await flushPromises()
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' }))
       await flushPromises()
       getImage.mockRejectedValueOnce(new RefError('timeout', 'preview_timeout'))
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' }))
@@ -269,10 +273,14 @@ describe('ChatView scroll geometry', () => {
       await flushPromises()
       expect(document.querySelector('.scrim img')?.getAttribute('src')).toBe(small)
       expect(getImage).toHaveBeenCalledTimes(4)
+      expect(opener.querySelector('img')).toBeNull()
+      expect(opener.isConnected).toBe(true)
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
       await flushPromises()
       expect(wrapper.element.querySelectorAll('button.preview-thumb')).toHaveLength(2)
       expect(getImage).toHaveBeenCalledTimes(5)
+      expect(document.activeElement).toBe(opener)
+      expect(opener.querySelector('img')?.alt).toBe('a')
     } finally {
       wrapper.unmount()
       session.dispose()

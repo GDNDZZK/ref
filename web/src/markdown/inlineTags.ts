@@ -40,6 +40,12 @@ interface PendingTagEntry {
   rendered: string
 }
 
+export function startsWithInlineTag(source: string): boolean {
+  if (BARE_BREAK_TAG.test(source)) return true
+  const name = INLINE_TAG.exec(source)?.[2]?.toLowerCase()
+  return !!name && RENDERED_TAG.has(name)
+}
+
 function inlineTag(state: StateInline, silent: boolean): boolean {
   if (state.src.charCodeAt(state.pos) !== LESS_THAN) return false
 

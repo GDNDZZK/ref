@@ -526,7 +526,7 @@ const closeButton = useTemplateRef<HTMLButtonElement>('closeButton')
 let returnFocus: HTMLElement | undefined
 
 function restoreFocus(): void {
-  returnFocus?.focus({ preventScroll: true })
+  if (returnFocus?.isConnected) returnFocus.focus({ preventScroll: true })
   returnFocus = undefined
 }
 

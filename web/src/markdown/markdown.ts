@@ -10,7 +10,7 @@ import MarkdownIt from 'markdown-it'
 import type { Token } from 'markdown-it'
 import { colors } from '../theme/generated/theme.ts'
 import { cjkFriendlyPlugin } from './cjkFriendly.ts'
-import { inlineTagsPlugin } from './inlineTags.ts'
+import { inlineTagsPlugin, startsWithInlineTag } from './inlineTags.ts'
 import { mathEngineVersion, mathPlugin } from './math.ts'
 const TASK_MARKER = /^\[([ xX])\] +/
 const ALIGN_STYLE = /^text-align:\s*(left|center|right)$/
@@ -138,12 +138,12 @@ const parseReference = syntax.block.ruler.getRules('')[0]!
 syntax.block.ruler.enableOnly('html_block')
 const parseHtmlBlock = syntax.block.ruler.getRules('')[0]!
 for (const md of [preview, raw]) {
-  // A standalone <br> belongs to inlineTags, not an HTML block extending to the next blank line.
+  // Keep allowed formatting inline instead of swallowing the paragraph as raw HTML.
   md.block.ruler.at(
     'html_block',
     (state, start, end, silent) => {
       const pos = state.bMarks[start]! + state.tShift[start]!
-      if (/^<br[ \t]*\/?>/i.test(state.src.slice(pos, state.eMarks[start]))) return false
+      if (startsWithInlineTag(state.src.slice(pos, state.eMarks[start]))) return false
       return parseHtmlBlock(state, start, end, silent)
     },
     { alt: ['paragraph', 'reference', 'blockquote'] },
@@ -171,9 +171,16 @@ preview.block.ruler.at('reference', (state, start, end, silent) => {
     if (silent) return true
     const label = state.tokens.at(-1)!.meta?.label as string
     if (env.references?.[label] || (env.imageLabels as Set<string>).has(label)) return true
+
+    // Don't fall back to paragraph parsing: it would swallow adjacent image definitions.
     state.tokens.pop()
-    state.line = start
-    return false
+    state.push('paragraph_open', 'p', 1).map = [start, state.line]
+    const inline = state.push('inline', '', 0)
+    inline.content = state.getLines(start, state.line, state.blkIndent, false).trim()
+    inline.map = [start, state.line]
+    inline.children = []
+    state.push('paragraph_close', 'p', -1)
+    return true
   } finally {
     state.md = md
     state.env = env
