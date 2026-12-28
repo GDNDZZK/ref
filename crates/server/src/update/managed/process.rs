@@ -34,6 +34,15 @@ impl ProcessRef {
     }
 }
 
+#[derive(Debug)]
+struct ProcessGone;
+
+impl std::fmt::Display for ProcessGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("process no longer exists")
+    }
+}
+
 /// A verifiable foreign frontend may disconnect, but never belongs to our
 /// relaunch list. Failure to query a claimed local process is not a mismatch.
 fn owned_process(pid: u32, expected: &Path) -> Result<Option<ProcessRef>> {
@@ -45,7 +54,11 @@ fn owned_process(pid: u32, expected: &Path) -> Result<Option<ProcessRef>> {
     let handle = unsafe {
         let raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid);
         if raw.is_null() {
-            return Err(io::Error::last_os_error()).context("cannot verify ref process");
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER as i32) {
+                return Err(error).context(ProcessGone);
+            }
+            return Err(error).context("cannot verify ref process");
         }
         let handle = OwnedHandle::from_raw_handle(raw);
         if QueryFullProcessImageNameW(raw, 0, name.as_mut_ptr(), &mut len) == 0
@@ -67,15 +80,12 @@ fn owned_process(pid: u32, expected: &Path) -> Result<Option<ProcessRef>> {
 }
 
 pub(in crate::update) fn is_receiver(app: &Path, receiver: Option<(u32, u64)>) -> Result<bool> {
-    use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
-
     let Some((pid, created)) = receiver else { return Ok(true) };
     ensure!(pid != 0 && created != 0, "invalid restart receiver");
     let server = match owned_process(pid, &app.join("ref-server.exe")) {
         Ok(Some(server)) => server,
         Ok(None) => bail!("unexpected receiver image"),
-        Err(e) if e.downcast_ref::<io::Error>().and_then(io::Error::raw_os_error)
-            == Some(ERROR_INVALID_PARAMETER as i32) => return Ok(true),
+        Err(e) if e.is::<ProcessGone>() => return Ok(true),
         Err(e) => return Err(e),
     };
     ensure!(created == server.created, "restart receiver identity changed");
@@ -153,6 +163,9 @@ pub(super) fn relaunch_managed(
     let started = ref_proto::now_ms();
     let mut server = build_detached_command(&plan.server_exe, &plan.server_args, Some(&plan.server_cwd)).spawn()?;
     let pid = server.id();
+    // A process was created. If its image cannot be verified, publish an
+    // explicitly invalid receiver rather than authorizing a manual takeover.
+    *receiver = Some((pid, 0));
     let child = owned_process(pid, &plan.server_exe)?.context("unexpected server image after restart")?;
     *receiver = Some((pid, child.created));
     let path = plan.state_dir.join("instances").join(format!("{pid}.json"));

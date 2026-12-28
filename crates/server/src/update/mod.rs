@@ -137,7 +137,8 @@ impl UpdateManager {
     }
 
     pub fn is_busy(&self) -> bool {
-        Self::is_busy_phase(lock(&self.state).phase)
+        let state = lock(&self.state);
+        state.restoring || Self::is_busy_phase(state.phase)
     }
 
     pub fn set_pending_update_tool(&self, tool: resume::PendingUpdateTool) {
@@ -183,6 +184,7 @@ impl UpdateManager {
 
     #[cfg(windows)]
     fn checked_scope(&self) -> install::CheckedScope {
+        if self.is_mock { return Ok(None); }
         let cached = self.scope.as_ref().map_err(Clone::clone)?;
         let fresh = install::detect_scope()?;
         if cached == &fresh {
@@ -207,7 +209,9 @@ impl UpdateManager {
             Err(_) => return false,
             Ok(Some(owner)) => return install::managed_writable(&owner.app),
             Ok(None) => {
-                if apply::portable_root(&layout.install_dir).is_err() {
+                if apply::portable_root(&layout.install_dir).is_err()
+                    || ref_win_install::check_portable_slot(&layout.install_dir.join(apply::STAGING_DIR_NAME)).is_err()
+                {
                     return false;
                 }
             }
@@ -421,7 +425,7 @@ impl UpdateManager {
                 hub.broadcast_update_status(&status);
 
                 if cfg.update.auto_download
-                    && status.phase != UpdatePhase::Error && status.error.is_none()
+                    && (!cfg!(windows) || (status.phase != UpdatePhase::Error && status.error.is_none()))
                     && status.can_apply_update
                     && let (Some(rel), Some(layout), Some(target)) =
                         (release, self.layout.clone(), ref_proto::RELEASE_TARGET)
@@ -446,7 +450,8 @@ impl UpdateManager {
     ) {
         {
             let mut st = lock(&self.state);
-            if st.restoring || Self::is_busy_phase(st.phase) || st.phase == UpdatePhase::Error || st.error.is_some() {
+            let blocked = cfg!(windows) && (st.phase == UpdatePhase::Error || st.error.is_some());
+            if st.restoring || Self::is_busy_phase(st.phase) || blocked {
                 return;
             }
             st.phase = UpdatePhase::Downloading;
@@ -458,8 +463,13 @@ impl UpdateManager {
         hub.broadcast_update_status(&status);
 
         #[cfg(windows)]
-        if !matches!(self.checked_scope(), Ok(None)) {
-            let result = managed::managed_stage(hub, release, layout, proxy, true).await;
+        let managed = match self.checked_scope() {
+            Ok(Some(_)) => Some(managed::managed_stage(hub, release, layout, proxy, true).await),
+            Ok(None) => None,
+            Err(e) => Some(Err(anyhow::Error::msg(e))),
+        };
+        #[cfg(windows)]
+        if let Some(result) = managed {
             {
                 let mut st = lock(&self.state);
                 st.downloaded_bytes = 0;
@@ -985,6 +995,10 @@ impl UpdateManager {
             {
                 let msg = format!("{e:#}");
                 tracing::error!("update failed: {msg}");
+                #[cfg(windows)]
+                if hub_clone.shutdown.is_cancelled() && matches!(&hub_clone.update.scope, Ok(Some(_))) {
+                    return;
+                }
                 fail_pending_update_tool(&hub_clone, &msg);
                 let status = {
                     let mut st = lock(&hub_clone.update.state);

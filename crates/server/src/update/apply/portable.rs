@@ -43,10 +43,10 @@ fn safe_name(name: &std::ffi::OsStr) -> Result<()> {
 pub(crate) fn portable_root(app: &Path) -> Result<()> {
     ensure!(app.is_absolute() && app.parent().is_some(), "invalid install root");
     for parent in app.ancestors().collect::<Vec<_>>().into_iter().rev() {
-        plain(parent, true, false)?;
         if let Some(name) = parent.file_name() {
             safe_name(name)?;
         }
+        plain(parent, true, false)?;
     }
     ensure!(
         matches!(classify(app, windows_target()), Scope::Portable),
@@ -165,5 +165,8 @@ pub(super) fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
         return Err(Error::last_os_error());
     }
     check_portable_tree(to).map_err(Error::other)?;
+    if check_portable_slot(from).map_err(Error::other)? {
+        return Err(Error::other("portable source reappeared during rename"));
+    }
     Ok(())
 }

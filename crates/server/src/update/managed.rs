@@ -241,39 +241,48 @@ pub(super) async fn run_pipeline(
     proxy: &ProxyConfig,
     state_dir: &Path,
 ) -> Result<()> {
-    let stage = managed_stage(hub, release, layout, proxy, false).await?
+    let mut stage = managed_stage(hub, release, layout, proxy, false).await?
         .context("missing managed update preparation")?;
     phase(hub, UpdatePhase::Applying);
     let from_version = ref_proto::APP_VERSION.to_owned();
     let to_version = semver::normalize_version(&release.tag);
-    let dir = resume::handoff_dir(state_dir, stage.root.owner().install_id, stage.tx)?;
-    resume::reserve(&dir)?;
-    let mut process = UpdatePlan {
-        server_pid: std::process::id(),
-        server_exe: layout.install_dir.join("ref-server.exe"),
-        server_args: hub.opts.server_args.clone(),
-        server_cwd: hub.opts.server_cwd.clone().unwrap_or(std::env::current_dir()?),
-        clients: apply::collect_managed_clients(hub, layout),
-        install_dir: layout.install_dir.clone(),
-        staging_root: PathBuf::new(),
-        backup_dir: PathBuf::new(),
-        macos_app_only: false,
-        state_dir: state_dir.to_owned(),
-        from_version: from_version.clone(),
-        to_version: to_version.clone(),
-    };
-    let created = process::capture(&mut process)?;
-    let plan = ManagedPlan {
-        install_id: stage.root.owner().install_id,
-        tx_id: stage.tx, generation: stage.generation, archive_sha: stage.sha,
-        process, created,
-    };
-    let (mut stage, handoff) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let handoff = {
-            let _image = txn::pin_helper(&stage.root, stage.tx)?;
-            handoff::spawn_managed(&stage.updater, stage.root.writer(), &plan)?
+    let build = || -> Result<_> {
+        let dir = resume::handoff_dir(state_dir, stage.root.owner().install_id, stage.tx)?;
+        resume::reserve(&dir)?;
+        let mut process = UpdatePlan {
+            server_pid: std::process::id(),
+            server_exe: layout.install_dir.join("ref-server.exe"),
+            server_args: hub.opts.server_args.clone(),
+            server_cwd: hub.opts.server_cwd.clone().unwrap_or(std::env::current_dir()?),
+            clients: apply::collect_managed_clients(hub, layout),
+            install_dir: layout.install_dir.clone(),
+            staging_root: PathBuf::new(),
+            backup_dir: PathBuf::new(),
+            macos_app_only: false,
+            state_dir: state_dir.to_owned(),
+            from_version: from_version.clone(),
+            to_version: to_version.clone(),
         };
-        Ok((stage, handoff))
+        let created = process::capture(&mut process)?;
+        Ok((dir, ManagedPlan {
+            install_id: stage.root.owner().install_id,
+            tx_id: stage.tx, generation: stage.generation, archive_sha: stage.sha,
+            process, created,
+        }))
+    };
+    let (dir, plan) = match build() {
+        Ok(pair) => pair,
+        Err(e) => return stage.fail(e),
+    };
+    let (mut stage, handoff) = tokio::task::spawn_blocking(move || {
+        let launch = || -> Result<_> {
+            let _image = txn::pin_helper(&stage.root, stage.tx)?;
+            handoff::spawn_managed(&stage.updater, stage.root.writer(), &plan)
+        };
+        match launch() {
+            Ok(channel) => Ok((stage, channel)),
+            Err(e) => stage.fail(e),
+        }
     }).await??;
     // No queue has been drained until the child has verified the complete
     // preparation and replied READY. No await/cancellation point before GO.
@@ -286,7 +295,10 @@ pub(super) async fn run_pipeline(
     };
     let suspended = match resume::suspend_with(hub, &from_version, &to_version, pending, publish) {
         Ok(suspended) => suspended,
-        Err(e) => return stage.fail(e),
+        Err(e) => {
+            handoff.reject();
+            return stage.fail(e);
+        }
     };
     match handoff.go() {
         Ok(()) => stage.armed = false,
@@ -452,7 +464,10 @@ mod tests {
         let begin = || -> Result<_> {
             ManagedStage::begin(ref_win_install::lock(&owner, false)?, &spec)
         };
-        let hub = Hub::new(crate::HubOptions::new(base.join("handoff/test-data")));
+        let mut opts = crate::HubOptions::new(base.join("handoff").join("test-data"));
+        opts.home = None;
+        opts.state_dir = Some(base.join("handoff").join("test-state"));
+        let hub = Hub::new(opts);
         for cache_only in [true, false] {
             for count in [0, bytes.len() / 2, bytes.len()] {
                 let mut stage = begin()?;

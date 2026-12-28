@@ -729,8 +729,8 @@ fn spawn_detached(exe: &Path, args: &[String], cwd: Option<&Path>) -> Result<u32
 }
 
 /// Entrypoint for `ref-server --apply-update <plan.json>`.
-/// Waits for processes to exit, atomically swaps binaries (rolling back on any error),
-/// relaunches `ref-server` + local `ref-web`/`ref-gui` clients, and cleans up.
+/// Waits for exit, then swaps top-level entries. Windows preserves the
+/// evidence and never attempts relaunch after an unconfirmed swap.
 pub fn run_apply_update(plan_path: &Path) -> Result<()> {
     let raw = std::fs::read(plan_path)
         .with_context(|| format!("cannot read update plan {}", plan_path.display()))?;
@@ -742,11 +742,16 @@ pub fn run_apply_update(plan_path: &Path) -> Result<()> {
         validate_portable_plan(&plan)?;
         portable::verify_helper(&plan, plan_path)?;
     }
-    if let Err(err) = wait_for_processes_to_exit(&plan) {
-        #[cfg(windows)]
+    let waited = wait_for_processes_to_exit(&plan);
+    #[cfg(windows)]
+    {
+        portable::verify_helper(&plan, plan_path)?;
+        anyhow::ensure!(std::fs::read(plan_path)? == raw, "portable update plan changed");
         validate_portable_plan(&plan)?;
+    }
+    if let Err(err) = waited {
         let err_msg = format!("{err:#}");
-        let _ = write_result(
+        let reported = write_result(
             &plan.state_dir,
             &UpdateResultFile {
                 created_at_ms: ref_proto::now_ms(),
@@ -755,6 +760,9 @@ pub fn run_apply_update(plan_path: &Path) -> Result<()> {
                 error: err_msg.clone(),
             },
         );
+        if let Err(e) = reported {
+            eprintln!("ref-server --apply-update: {err_msg}; cannot publish failure: {e:#}");
+        }
         #[cfg(windows)]
         cleanup_plan_dirs(&plan, plan_path).with_context(|| format!("{err_msg}; cleanup failed"))?;
         #[cfg(not(windows))]
@@ -764,8 +772,6 @@ pub fn run_apply_update(plan_path: &Path) -> Result<()> {
         bail!("update aborted before swap: {err_msg}");
     }
 
-    #[cfg(windows)]
-    validate_portable_plan(&plan)?;
     let swap_result = swap_staged_files(&plan);
     #[cfg(windows)]
     if let Err(err) = swap_result {

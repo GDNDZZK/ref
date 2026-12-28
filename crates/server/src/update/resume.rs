@@ -336,15 +336,14 @@ fn verify_result(result: &ManagedResult, owner: &Identity, last: &Outcome) -> an
         "wrong restart transaction or versions");
     ensure!(is_fresh(result.created_at_ms, ref_proto::now_ms()), "expired restart feedback");
     ensure!(result.decision == Some(last.decision), "unconfirmed installation decision; inspect .ref-setup");
-    ensure!(last.decision != Decision::Cancelled && result.restart != Restart::NotAttempted,
-        "update cancelled or restart not attempted; inspect the suspended sessions manually");
+    ensure!(last.decision != Decision::Cancelled, "update cancelled; inspect suspended sessions manually");
     match result.restart {
         Restart::Started => {
             ensure!(result.receiver.is_some(), "missing restart receiver");
             ensure!(result.error.is_none() == (last.decision == Decision::Committed), "conflicting restart feedback");
         }
         Restart::Failed => ensure!(result.error.is_some(), "missing restart error"),
-        Restart::NotAttempted => unreachable!(),
+        Restart::NotAttempted => anyhow::bail!("restart not attempted; inspect suspended sessions manually"),
     }
     super::managed::is_receiver(&owner.app, result.receiver)
 }
@@ -365,13 +364,14 @@ async fn claim_managed(
             if !verify_result(&feedback, owner, last)? { return Ok(None); }
             break;
         }
+        if !resume.try_exists()? { return Ok(None); }
         ensure!(tokio::time::Instant::now() < until, "restart feedback unconfirmed; inspect the update handoff");
         tokio::time::sleep(super::apply::PROCESS_POLL_INTERVAL).await;
     }
     // Only this open object can be renamed. A competing reader may win or
     // force both to stop, but can never execute a second copy.
     let Some((file, data)) = read_envelope::<ManagedResume>(&resume, true)? else { return Ok(None) };
-    let (_report, feedback) = read_envelope::<ManagedResult>(&result, true)?.context("restart feedback lost")?;
+    let (report, feedback) = read_envelope::<ManagedResult>(&result, true)?.context("restart feedback lost")?;
     verify_resume(&data, owner, last)?;
     if !verify_result(&feedback, owner, last)? { return Ok(None); }
     let latest = txn::last(owner)?.context("lost maintenance decision")?;
@@ -381,6 +381,7 @@ async fn claim_managed(
     let expected = if last.decision == Decision::Committed { &last.to_version } else { &last.from_version };
     ensure!(txn::current_version(owner)? == *expected, "installed generation changed");
     rename_once(&file, &dir.join(CLAIMED_FILE)).context("cannot claim suspended sessions")?;
+    delete_open(&report).context("cannot clear claimed feedback; inspect manually")?;
     delete_open(&file).context("cannot clear claimed sessions; inspect manually")?;
     Ok(Some((data.resume, feedback)))
 }
@@ -1360,7 +1361,7 @@ mod tests {
         feedback.tx_id = last.tx_id;
         feedback.to_version.push('x');
         assert!(verify_result(&feedback, &owner, &last).is_err());
-        feedback.to_version.pop();
+        assert_eq!(feedback.to_version.pop(), Some('x'));
         feedback.created_at_ms -= RESUME_TTL_MS + 1;
         assert!(verify_result(&feedback, &owner, &last).is_err());
         feedback.created_at_ms = ref_proto::now_ms();
@@ -1375,7 +1376,14 @@ mod tests {
         assert!(claim_managed(&dir, &owner, &last).await.is_err());
         assert_eq!(std::fs::read(&claimed)?, b"existing");
         std::fs::remove_file(claimed)?;
-        let (a, b) = tokio::join!(claim_managed(&dir, &owner, &last), claim_managed(&dir, &owner, &last));
+        std::fs::remove_file(&result)?;
+        let a = claim_managed(&dir, &owner, &last);
+        let b = claim_managed(&dir, &owner, &last);
+        tokio::pin!(a, b);
+        assert!(futures_util::poll!(&mut a).is_pending());
+        assert!(futures_util::poll!(&mut b).is_pending());
+        publish_once(&result, &serde_json::to_vec(&feedback)?)?;
+        let (a, b) = tokio::join!(a, b);
         assert_ne!(a?.is_some(), b?.is_some());
         assert!(claim_managed(&dir, &owner, &last).await?.is_none());
         assert!(!path.exists());

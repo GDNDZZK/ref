@@ -204,16 +204,31 @@ pub(super) struct Handoff {
 }
 
 impl Handoff {
+    fn disconnect(self, until: Instant) {
+        drop(self.channel);
+        let remaining = until.saturating_duration_since(Instant::now()).as_millis() as u32;
+        if unsafe { WaitForSingleObject(self.child.as_raw_handle(), remaining) } != WAIT_OBJECT_0 {
+            tracing::warn!("updater exit not confirmed; cancellation must preserve any occupied files");
+        }
+    }
+
+    pub(super) fn reject(self) {
+        self.disconnect(Instant::now() + super::apply::PROCESS_EXIT_WAIT);
+    }
+
     pub(super) fn go(self) -> Result<(), GoFailure> {
         if unsafe { WaitForSingleObject(self.child.as_raw_handle(), 0) } != WAIT_TIMEOUT {
             return Err(GoFailure::NotSent(io::Error::other("updater unavailable before GO")));
         }
-        let n = self.channel.transfer(Operation::Write(b"G"), Instant::now() + READY_TIMEOUT)?;
-        match n {
-            1 => Ok(()),
-            0 => Err(GoFailure::NotSent(io::ErrorKind::WriteZero.into())),
-            _ => Err(GoFailure::Uncertain(io::Error::other("invalid GO count"))),
-        }
+        let until = Instant::now() + READY_TIMEOUT;
+        let result = match self.channel.transfer(Operation::Write(b"G"), until) {
+            Ok(1) => Ok(()),
+            Ok(0) => Err(GoFailure::NotSent(io::ErrorKind::WriteZero.into())),
+            Ok(_) => Err(GoFailure::Uncertain(io::Error::other("invalid GO count"))),
+            Err(e) => Err(e),
+        };
+        if matches!(&result, Err(GoFailure::NotSent(_))) { self.disconnect(until); }
+        result
     }
 }
 
@@ -224,15 +239,23 @@ pub(super) fn spawn_managed(exe: &Path, writer: &File, plan: &ManagedPlan) -> Re
     let nonce = crate::util::random_hex(NONCE_LEN);
     let channel = Channel::listen(&nonce)?;
     let child = launch(exe, &nonce)?;
-    channel.accept(&child, until)?;
-    let remote = send_writer(&child, writer)?;
-    channel.write_all(&remote.to_le_bytes(), until)?;
-    channel.write_all(&(bytes.len() as u32).to_le_bytes(), until)?;
-    channel.write_all(&bytes, until)?;
-    let mut ready = [0];
-    channel.read_exact(&mut ready, until)?;
-    ensure!(ready == *b"R" && Instant::now() < until, "invalid or late updater READY");
-    Ok(Handoff { channel, child })
+    let handshake = (|| -> Result<()> {
+        channel.accept(&child, until)?;
+        let remote = send_writer(&child, writer)?;
+        channel.write_all(&remote.to_le_bytes(), until)?;
+        channel.write_all(&(bytes.len() as u32).to_le_bytes(), until)?;
+        channel.write_all(&bytes, until)?;
+        let mut ready = [0];
+        channel.read_exact(&mut ready, until)?;
+        ensure!(ready == *b"R" && Instant::now() < until, "invalid or late updater READY");
+        Ok(())
+    })();
+    let handoff = Handoff { channel, child };
+    if let Err(e) = handshake {
+        handoff.disconnect(until);
+        return Err(e);
+    }
+    Ok(handoff)
 }
 
 enum Operation<'a> {
@@ -315,16 +338,16 @@ impl Channel {
             if event.is_null() {
                 return Err(NotSent(io::Error::last_os_error()));
             }
-            let event = OwnedHandle::from_raw_handle(event);
             let mut ov = OVERLAPPED { hEvent: event.as_raw_handle(), ..Default::default() };
             let mut handles = [ov.hEvent, null_mut()];
+            let pending = &raw mut ov;
             let started = match op {
                 Operation::Accept(child) => {
                     handles[1] = child.as_raw_handle();
-                    ConnectNamedPipe(pipe, &mut ov)
+                    ConnectNamedPipe(pipe, pending)
                 }
-                Operation::Read(out) => ReadFile(pipe, out.as_mut_ptr(), out.len() as u32, null_mut(), &mut ov),
-                Operation::Write(data) => WriteFile(pipe, data.as_ptr(), data.len() as u32, null_mut(), &mut ov),
+                Operation::Read(out) => ReadFile(pipe, out.as_mut_ptr(), out.len() as u32, null_mut(), pending),
+                Operation::Write(data) => WriteFile(pipe, data.as_ptr(), data.len() as u32, null_mut(), pending),
             };
             let mut interrupted = None;
             if started == 0 {
@@ -344,7 +367,7 @@ impl Channel {
                     } else {
                         io::Error::other("updater exited or wait failed")
                     };
-                    let cancellation = ok(CancelIoEx(pipe, &ov));
+                    let cancellation = ok(CancelIoEx(pipe, pending));
                     interrupted = Some(match cancellation {
                         Err(e) if e.raw_os_error() != Some(ERROR_NOT_FOUND as i32) => e,
                         _ => reason,
@@ -352,7 +375,7 @@ impl Channel {
                 }
             }
             let mut done = 0;
-            if GetOverlappedResult(pipe, &ov, &mut done, 1) == 0 {
+            if GetOverlappedResult(pipe, pending, &mut done, 1) == 0 {
                 let e = io::Error::last_os_error();
                 return Err(Uncertain(interrupted.unwrap_or(e)));
             }
@@ -397,7 +420,7 @@ impl Channel {
         #[cfg(not(test))]
         let image = {
             let app = image.ancestors().nth(4).context("missing updater root")?;
-            let helper = app.join(".ref-setup/work").join(plan.tx_id.to_string()).join("updater.exe");
+            let helper = app.join(".ref-setup").join("work").join(plan.tx_id.to_string()).join("updater.exe");
             ensure!(image == helper, "unexpected updater location");
             app.join("ref-server.exe")
         };
@@ -530,15 +553,48 @@ mod tests {
         let until = Instant::now() + Duration::from_millis(100);
         assert!(parent.write_all(&vec![1; MAX_PLAN], until).is_err());
         assert!(parent.read_exact(&mut [0], until).is_err());
-        assert!(matches!(parent.transfer(Operation::Write(b"G"), until), Err(GoFailure::NotSent(_))));
+        assert!(matches!(parent.transfer(Operation::Write(b"G"), Instant::now()), Err(GoFailure::NotSent(_))));
         Ok(())
+    }
+
+    fn probe(image: &Path, inherit_all: bool) -> Result<(Channel, OwnedHandle)> {
+        use std::os::windows::io::AsHandle;
+        use std::process::{Command, Stdio};
+
+        let nonce = crate::util::random_hex(NONCE_LEN);
+        let channel = Channel::listen(&nonce)?;
+        let test = "update::managed::handoff::tests::parallel_spawn_cannot_inherit";
+        let filter = format!("side-channel:{nonce}");
+        let child = if inherit_all {
+            let image: Vec<u16> = image.as_os_str().encode_wide().chain([0]).collect();
+            let mut command: Vec<u16> = format!("probe.exe --exact {test} --skip {filter}")
+                .encode_utf16().chain([0]).collect();
+            let startup = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+            let mut info = PROCESS_INFORMATION::default();
+            // Deliberately request unrestricted inheritance only in this test child.
+            unsafe {
+                ok(CreateProcessW(image.as_ptr(), command.as_mut_ptr(), null(), null(), 1,
+                    CREATE_NO_WINDOW, null(), null(), &startup, &mut info))?;
+                drop(OwnedHandle::from_raw_handle(info.hThread));
+                OwnedHandle::from_raw_handle(info.hProcess)
+            }
+        } else {
+            let child = Command::new(image).args(["--exact", test, "--skip", &filter])
+                .stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
+            child.as_handle().try_clone_to_owned()?
+        };
+        let until = Instant::now() + READY_TIMEOUT;
+        channel.accept(&child, until)?;
+        Ok((channel, child))
     }
 
     #[test]
     fn parallel_spawn_cannot_inherit() -> Result<()> {
-        use std::process::{Command, Stdio};
-        if std::env::args().any(|arg| arg == "side-process") {
-            std::thread::sleep(Duration::from_secs(4));
+        if let Some(nonce) = std::env::args().find_map(|s| s.strip_prefix("side-channel:").map(str::to_owned)) {
+            let side = Channel::connect(&nonce)?;
+            let mut code = [0];
+            side.read_exact(&mut code, Instant::now() + READY_TIMEOUT)?;
+            assert_eq!(code, *b"X");
             return Ok(());
         }
         let (writer, plan) = fixture()?;
@@ -546,32 +602,34 @@ mod tests {
         let nonce = crate::util::random_hex(NONCE_LEN);
         let channel = Channel::listen(&nonce)?;
         let until = Instant::now() + READY_TIMEOUT;
-        let spawn = || -> io::Result<_> {
-            let mut flags = 0;
-            unsafe { ok(GetHandleInformation(channel.pipe.as_raw_handle(), &mut flags))?; }
-            assert_eq!(flags & HANDLE_FLAG_INHERIT, 0);
-            Command::new(image).args(["--exact", "update::managed::handoff::tests::parallel_spawn_cannot_inherit",
-                "--skip", "side-process"]).stdout(Stdio::piped()).spawn()
-        };
-        let before = spawn()?;
+        let before = probe(image, true)?;
+        let (wrong, _client) = pair()?;
+        assert!(wrong.accept(&before.1, until).is_err());
         let child = launch(image, &nonce)?;
         channel.accept(&child, until)?;
-        let connected = spawn()?;
+        let connected = probe(image, false)?;
         let remote = send_writer(&child, &writer)?;
-        let directed = spawn()?;
+        let directed = probe(image, true)?;
         let bytes = serde_json::to_vec(&plan)?;
         channel.write_all(&remote.to_le_bytes(), until)?;
         channel.write_all(&(bytes.len() as u32).to_le_bytes(), until)?;
         channel.write_all(&bytes, until)?;
-        channel.read_exact(&mut [0], until)?;
+        let mut ready = [0];
+        channel.read_exact(&mut ready, until)?;
+        assert_eq!(ready, *b"R");
         drop(writer);
         assert_eq!(File::open(&plan.process.state_dir).unwrap_err().raw_os_error(), Some(32));
         channel.write_all(b"G", until)?;
         complete(&child)?;
+        let mut eof = [0];
+        let closed = channel.read_exact(&mut eof, Instant::now() + Duration::from_secs(1)).unwrap_err();
+        assert_ne!(closed.kind(), io::ErrorKind::TimedOut);
         std::fs::remove_file(&plan.process.state_dir)?;
-        let mut probes = [before, connected, directed];
-        for probe in &mut probes { assert!(probe.try_wait()?.is_none()); }
-        for probe in &mut probes { assert!(probe.wait()?.success()); }
+        for (side, probe) in [before, connected, directed] {
+            assert_eq!(unsafe { WaitForSingleObject(probe.as_raw_handle(), 0) }, WAIT_TIMEOUT);
+            side.write_all(b"X", until)?;
+            complete(&probe)?;
+        }
         Ok(())
     }
 }
