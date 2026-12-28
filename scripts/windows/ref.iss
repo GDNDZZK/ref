@@ -148,6 +148,8 @@ en.CheckAgain=Check again
 zhCN.CheckAgain=重新检查
 en.GitUnavailable=Cannot safely determine whether PortableGit is needed. Check your PATH or install ref only.
 zhCN.GitUnavailable=无法确认是否需要 PortableGit。请检查 PATH 或仅安装 ref。
+en.GitChanged=Git, Git Bash or the persistent PATH changed during installation. Check the selected commands. No PATH changes were made.
+zhCN.GitChanged=安装期间 Git、Git Bash 或持久 PATH 发生变化。请核查命令来源。本次未更改 PATH。
 en.GitExists=A usable Git installation already exists. PortableGit was not installed.
 zhCN.GitExists=已有可用的 Git，未另装 PortableGit。
 en.GitFailed=Could not install PortableGit
@@ -234,6 +236,7 @@ var
   RefPathCheck, DesktopCheck, MenuCheck, PortableCheck, GitPathCheck: TNewCheckBox;
   ProblemControl: TWinControl;
   InitialRoot, LayoutError: String;
+  PlannedGitSearch, StagedGitId, StagedBashId: String;
   SetupResult: Integer;
 
 procedure OpenLocation(Value: String);
@@ -445,7 +448,8 @@ begin
   Bases := StandardBases;
   Active := ProbeGit(ProcessPath, Bases);
   try
-    Plan.Git := ProbeGit(PersistentPath(ReadPath(True), ReadPath(False)), Bases);
+    PlannedGitSearch := PersistentPath(ReadPath(True), ReadPath(False));
+    Plan.Git := ProbeGit(PlannedGitSearch, Bases);
     if not Plan.Git.Usable and Active.Usable then
       Log('Git is available only in this process environment.');
     Result := Plan.Git.Source <> 'unknown';
@@ -1109,6 +1113,66 @@ begin
   Result := ConfirmedPath(Report, Added);
 end;
 
+function GitProgramId(Tree, Relative: String): String;
+var
+  FileName: String;
+  Directory: Boolean;
+begin
+  FileName := AddBackslash(Tree) + Relative;
+  if ProbeLocalFile(FileName) <> LocalFilePresent then GitUnsafe(FileName);
+  Result := GitIdentity(FileName, Directory);
+  if Directory then GitUnsafe(FileName);
+end;
+
+function SelectedPublishedGit(const Probe: TGitProbe): Boolean;
+begin
+  Result := Probe.Usable and SameText(Probe.Root, PendingGit.FinalDir) and
+    SameText(Probe.Bash, PendingGit.FinalDir + '\' + GitShell);
+end;
+
+function CheckGitSelection(const Plan: TInstallPlan): String;
+var
+  Search: String;
+  Machine: TPathValue;
+  Current, Projected: TGitProbe;
+  Bases: TArrayOfString;
+begin
+  Result := '';
+  if not Plan.WantPortable then exit;
+  Result := CustomMessage('GitChanged');
+  try
+    Machine := ReadPath(False);
+    Search := PersistentPath(ReadPath(True), Machine);
+    if Search <> PlannedGitSearch then exit;
+    Bases := StandardBases;
+    Current := ProbeGit(Search, Bases);
+    if Current.Source = 'unknown' then exit;
+
+    { The move can make our pair visible in a standard root or an existing PATH entry. }
+    if PendingGit.Committed then begin
+      if GitProgramId(PendingGit.FinalDir, GitWrapper) <> StagedGitId then exit;
+      if GitProgramId(PendingGit.FinalDir, GitShell) <> StagedBashId then exit;
+    end;
+    if Current.Usable then begin
+      if not PendingGit.Committed or not SelectedPublishedGit(Current) then exit;
+      if not SameText(Current.FirstGit, Plan.Git.FirstGit) and
+         not SameText(Current.FirstGit, PendingGit.FinalDir + '\' + GitWrapper) then exit;
+    end else if (Current.Source <> Plan.Git.Source) or
+      not SameText(Current.FirstGit, Plan.Git.FirstGit) or
+      not SameText(Current.Bash, Plan.Git.Bash) or
+      not SameText(Current.Conflict, Plan.Git.Conflict) then exit;
+
+    if PendingGit.Committed and Plan.WantGitPath then begin
+      Projected := ProbeGit(PersistentPath(Plan.Paths.After, Machine), Bases);
+      if not SelectedPublishedGit(Projected) then exit;
+      if not SameText(Projected.FirstGit, PendingGit.FinalDir + '\' + GitWrapper) then exit;
+    end;
+    Result := '';
+  except
+    Log(CustomMessage('GitChanged'));
+  end;
+end;
+
 function RegisterPath(const Paths: TPathPlan): Boolean;
 var
   Params: String;
@@ -1126,6 +1190,12 @@ begin
     exit;
   end;
   if Length(Paths.Requested) <> 0 then begin
+    if CheckGitSelection(InstallPlan) <> '' then begin
+      { No write attempted: release only this transaction's intent. }
+      if not ConfirmPath(False) then Log(CustomMessage('MaintError'));
+      StageError := CustomMessage('GitChanged');
+      exit;
+    end;
     if not CommitPath(Paths) then begin
       if not PathWriteUncertain then
         if not ConfirmPath(False) then Log(CustomMessage('MaintError'));
@@ -1157,6 +1227,10 @@ begin
   if not InitializeProduct then exit;
   SetupResult := ExitRegistration;
   if InstallPlan.WantPortable then begin
+    StagedGitId := GitProgramId(PendingGit.Root, GitWrapper);
+    StagedBashId := GitProgramId(PendingGit.Root, GitShell);
+    StageError := CheckGitSelection(InstallPlan);
+    if StageError <> '' then exit;
     if not PublishPortable(PendingGit) then begin
       RollbackPortable(PendingGit);
       if RegisterPath(EmptyPaths) then
@@ -1179,6 +1253,7 @@ begin
   case CurStep of
     ssInstall: begin
       Reason := CheckTargets(InstallPlan, False);
+      if Reason = '' then Reason := CheckGitSelection(InstallPlan);
       if Reason <> '' then begin
         Log(Reason);
         if not WizardSilent then MsgBox(Reason, mbError, MB_OK);
@@ -1216,7 +1291,8 @@ begin
   if SetupResult = ExitRegistration then begin
     Result := CustomMessage('RegistrationFailed') + #13#10 + InstallPlan.AppDir +
       #13#10 + StageError + #13#10;
-    if (not ChangedEnvironment) and (Length(InstallPlan.Paths.Requested) > 0) then
+    if (not ChangedEnvironment) and (Length(InstallPlan.Paths.Requested) > 0) and
+       (not InstallPlan.WantPortable or PendingGit.Committed) then
       Result := Result + CustomMessage('PathManual') + #13#10 +
         StringJoin(#13#10, InstallPlan.Paths.Requested) + #13#10;
   end;
