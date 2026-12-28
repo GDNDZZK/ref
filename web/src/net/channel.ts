@@ -228,6 +228,7 @@ function parseInfo(text: string): ServerInfo | undefined {
       mock: info.mock as boolean,
       ...(typeof info.cli_server === 'boolean' ? { cli_server: info.cli_server } : {}),
       ...(typeof info.channel_control === 'boolean' ? { channel_control: info.channel_control } : {}),
+      ...(info.image_get_v1 === true ? { image_get_v1: true } : {}),
       ...(info.readonly === true ? { readonly: true } : {}),
     }
   } catch {

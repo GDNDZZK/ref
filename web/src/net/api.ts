@@ -23,6 +23,9 @@ import type {
   UpdateStatusInfo,
 } from '../proto/generated'
 import type { RefConnection } from './connection.ts'
+import { RefError } from './connection.ts'
+import { acceptLink } from './imageGet.ts'
+import type { ImageLink } from './imageGet.ts'
 
 export type ShellCompletionItem = { value: string; description?: string }
 export interface MessagesPage {
@@ -367,9 +370,33 @@ export class RefApi {
       limit: limit ?? null,
     })
   }
-  // The bytes of an image the messages only carry as a stub.
-  async getImage(sessionId: string, imageId: string): Promise<{ mime: string; data: string }> {
-    return this.call({ op: 'get_image', session_id: sessionId, image_id: imageId }, 'image')
+  // Only ref-web can replace the upstream image bytes with a same-origin lease.
+  async getImage(sessionId: string, imageId: string, retry = false): Promise<ImageLink> {
+    const info = this.connection.transportInfo
+    if (info?.image_get_v1 !== true) {
+      throw new RefError('Image bridge required', 'image_bridge_required')
+    }
+    const checkTransport = () => {
+      if (this.connection.state !== 'open' || this.connection.transportInfo !== info) {
+        throw new RefError('Image request expired', 'preview_unbound')
+      }
+    }
+    const request: Request & { web_retry?: true } = {
+      op: 'get_image',
+      session_id: sessionId,
+      image_id: imageId,
+    }
+    if (retry) request.web_retry = true
+    checkTransport()
+    const started = performance.now()
+    const result = await this.callWhole<{ image?: unknown }>(request).catch((error: unknown) => {
+      if (error instanceof RefError && error.code) throw error
+      throw new RefError('Image unavailable', 'preview_unavailable')
+    })
+    checkTransport()
+    const link = await acceptLink(info, result?.image, started, retry)
+    checkTransport()
+    return link
   }
 
   // A goal file recorded in a create_session / resume_session call's meta, read fresh from disk.

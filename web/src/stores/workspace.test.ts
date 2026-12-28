@@ -1,7 +1,7 @@
 import { flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { nextTick } from 'vue'
+import { nextTick, ref } from 'vue'
 import { createAppI18n } from '../i18n/index.ts'
 import { assistantMessage, info, snapshot, toolPart, userMessage } from '../model/testMessages.ts'
 import type { RestoreOffer, SessionInfo } from '../proto/generated'
@@ -14,6 +14,7 @@ import { useSettingsStore } from './settings.ts'
 import { errorToast, sortHistory, sortLive, useWorkspaceStore } from './workspace.ts'
 const api = {
   attach: vi.fn(),
+  getImage: vi.fn(),
   detach: vi.fn(),
   close: vi.fn(),
   deleteSession: vi.fn(),
@@ -34,9 +35,12 @@ const api = {
   resolveSessions: vi.fn(),
   answerRestore: vi.fn(),
 }
+let connectionState = ref<ConnectionState>('open')
 const connection = {
   getApi: () => api,
-  state: 'open' as ConnectionState,
+  get state() {
+    return connectionState.value
+  },
   hello: { cwd: '/server' } as { cwd?: string; restore_offer?: RestoreOffer | null } | undefined,
   config: undefined as unknown,
   loadConfig: vi.fn().mockResolvedValue(undefined),
@@ -74,11 +78,49 @@ beforeEach(() => {
   api.listGroups.mockResolvedValue([])
   api.resolveSessions.mockResolvedValue({})
   api.answerRestore.mockResolvedValue({ restored_ids: [], failed: [] })
-  connection.state = 'open'
+  connectionState = ref<ConnectionState>('open')
   connection.config = { agents: [{ name: 'build' }, { name: 'plan' }, { name: 'review' }] }
   connection.loadConfig.mockReset().mockResolvedValue(undefined)
   connection.readonly = false
   connection.hello = { cwd: '/server' }
+})
+
+describe('workspace image leases', () => {
+  it('clears both caches on config changes and requires a new snapshot after connection loss', async () => {
+    const workspace = setup([session('ses_1')])
+    const chat = workspace.chat('ses_1')
+    const id = 'u1:1:0'
+    const prompt = userMessage('u1', 'image')
+    prompt.parts.push({ type: 'image', name: null, mime: 'image/png', data: '', id, size: 12 })
+    const prose = assistantMessage('m', [{ type: 'text', text: '![](a)', time: 0 }], { time_end: 1 })
+    api.attach.mockResolvedValue(snapshot([prompt, prose]))
+    api.getImage.mockResolvedValue({
+      url: `${location.origin}/api/image/v1/${'a'.repeat(64)}/${'b'.repeat(64)}`,
+      size: 12,
+      mime: 'image/png',
+      expiresAt: performance.now() + 29_000,
+    })
+    await chat.attach(true)
+    const load = () => Promise.all([chat.imageUrl(id), chat.markdownImageUrl('m', 0, 'a')])
+    await load()
+    const generation = chat.previewGeneration
+    workspace.invalidateImagePreviews()
+    expect(chat.storedUrl(id)).toBeUndefined()
+    expect(chat.previewGeneration).toBeGreaterThan(generation)
+    await load()
+    expect(api.getImage).toHaveBeenCalledTimes(4)
+    connectionState.value = 'connecting'
+    expect(chat.storedUrl(id)).toBeUndefined()
+    expect(chat.previewsEnabled).toBe(false)
+    connectionState.value = 'open'
+    expect(chat.storedImagesEnabled).toBe(false)
+    await chat.resync()
+    await load()
+    expect(api.getImage).toHaveBeenCalledTimes(6)
+    workspace.resetForBackendSwitch()
+    expect(chat.storedUrl(id)).toBeUndefined()
+    expect(chat.storedImagesEnabled).toBe(false)
+  })
 })
 
 describe('sortLive', () => {

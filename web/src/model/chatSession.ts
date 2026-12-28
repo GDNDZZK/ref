@@ -114,8 +114,9 @@ export class ChatSession {
     queued: [] as readonly Message[], // waiting for the next safe point, in delivery order
     loaded: false,
     generation: 0, // counts the times the history was loaded or replaced
+    imageGeneration: 0,
     previewGeneration: 0,
-    previewSubscribed: false,
+    imageSnapshotReady: false,
     attachment: 'detached' as Attachment,
     loadedStart: 0,
     loadedEnd: 0,
@@ -138,7 +139,7 @@ export class ChatSession {
   private readonly scope: EffectScope = effectScope()
   private transcript: Transcript
   private readonly flushing = ref(false) // something waits for the next frame
-  private readonly images = new Map<string, Promise<string>>() // image id -> data URL
+  private readonly images = new ImagePreviews('stored')
   private readonly messageImages = new Map<string, Set<string>>() // message id -> image ids
   private readonly gallery = shallowReactive(new Map<string, readonly ImageRef[]>())
   private readonly previews = new ImagePreviews()
@@ -203,12 +204,20 @@ export class ChatSession {
     return this.state.generation
   }
 
+  get imageGeneration(): number {
+    return this.state.imageGeneration
+  }
+
+  get storedImagesEnabled(): boolean {
+    return this.state.imageSnapshotReady && (!this.isReadonly || this.info?.live === true)
+  }
+
   get previewGeneration(): number {
     return this.state.previewGeneration
   }
 
   get previewsEnabled(): boolean {
-    return this.state.previewSubscribed && !this.isReadonly && this.info?.live === true
+    return this.state.imageSnapshotReady && !this.isReadonly && this.info?.live === true
   }
 
   get attachment(): Attachment {
@@ -391,7 +400,11 @@ export class ChatSession {
     const receivingEvents = this.state.loaded && this.state.attachment !== 'detached'
     if (!receivingEvents) return this.attach(foreground)
     if (foreground) await this.deps.api().attach(this.id, true, this.transcript.pageSize)
-    else await this.deps.api().detach(this.id)
+    else {
+      await this.deps.api().detach(this.id)
+      this.invalidateImagePreviews()
+      this.invalidateStoredImages()
+    }
     this.state.attachment = foreground ? 'foreground' : 'watching'
   }
 
@@ -401,7 +414,7 @@ export class ChatSession {
     this.state.attachment = 'detached'
     this.suspendImagePreviews()
     this.clearCompactionStream()
-    this.images.clear() // pictures are fetched again when the session is shown again
+    this.invalidateStoredImages()
     this.messageImages.clear()
     if (this.state.loaded) {
       const evicted = this.transcript.trimToTail(this.transcript.pageSize)
@@ -430,6 +443,7 @@ export class ChatSession {
     }
     if (event.type === 'closed') {
       this.suspendImagePreviews()
+      this.invalidateStoredImages()
       this.clearCompactionStream()
     } else if (event.type === 'info' && event.info.status.state === 'idle') {
       this.clearCompactionStream()
@@ -441,23 +455,37 @@ export class ChatSession {
       this.clearCompactionStream()
     }
     if (event.type === 'message') {
+      this.dropEvictedImages([event.message.id])
       this.recordMessageImages([event.message])
     } else if (event.type === 'reset') {
       this.invalidateImagePreviews()
+      this.invalidateStoredImages()
       this.cancelWindowLoads()
       this.olderMeta = event.layout_metas ?? []
       this.messageImages.clear()
       this.recordMessageImages(event.messages)
+      this.recordMessageImages(this.transcript.queued)
       this.clearCompactionStream()
     } else if (event.type === 'part') {
+      this.dropPreviewMessage(event.message_id, event.index)
+      this.dropStoredPart(event.message_id, event.index)
       this.recordPartImages(event.message_id, event.part)
+    } else if (event.type === 'queue') {
+      // The server promotes queued prompts with `message` before publishing the empty queue.
+      // Revoke the old grants in either case but keep the index for promoted messages.
+      for (const { id } of this.transcript.queued) {
+        const ids = this.messageImages.get(id)
+        if (!ids) continue
+        for (const imageId of ids) this.images.drop(imageId)
+        if (this.seqOf(id) === undefined) this.messageImages.delete(id)
+      }
+      this.recordMessageImages(event.messages)
     } else if (event.type === 'removed') {
       this.cancelWindowLoads()
       this.dropEvictedImages([event.message_id])
     }
     this.transcript.apply(event, performance.now())
-    if (event.type === 'message') this.dropChangedPreviews(event.message.id)
-    if (event.type === 'part' || (event.type === 'delta' && event.delta.type === 'text')) {
+    if (event.type === 'delta' && event.delta.type === 'text') {
       this.dropChangedPreviews(event.message_id, event.index)
     }
     this.publish()
@@ -635,8 +663,10 @@ export class ChatSession {
         }
       }
       this.invalidateImagePreviews()
+      this.invalidateStoredImages()
       this.messageImages.clear()
       this.recordMessageImages(page.messages)
+      this.recordMessageImages(this.transcript.queued)
       this.transcript.replaceRange(
         page.messages,
         page.start_seq ?? requestStart,
@@ -713,17 +743,12 @@ export class ChatSession {
       return Promise.reject(new RefError('Unavailable', 'preview_unbound'))
     }
     const id = markdownImageId(messageId, partIndex, src)
-    let ids = this.messageImages.get(messageId)
-    if (!ids) {
-      ids = new Set()
-      this.messageImages.set(messageId, ids)
-    }
-    ids.add(id)
+    this.recordImage(messageId, id)
     return this.imageUrl(id, retry, signal)
   }
 
   suspendImagePreviews(): void {
-    this.state.previewSubscribed = false
+    this.state.imageSnapshotReady = false
     this.invalidateImagePreviews()
   }
 
@@ -737,7 +762,24 @@ export class ChatSession {
     }
   }
 
-  // The picture a message carries as a stub, as a `data:` URL. Asked once per picture.
+  invalidateStoredImages(): void {
+    this.state.imageGeneration++
+    this.images.clear()
+  }
+
+  storedUrl(id: string): string | undefined {
+    return this.images.url(id)
+  }
+
+  storedError(id: string): string | undefined {
+    return this.images.error(id)
+  }
+
+  storedFailed(id: string, url: string, generation: number): void {
+    if (generation === this.imageGeneration) this.images.decodeFailed(id, url)
+  }
+
+  // New viewers always go through load, even if a mounted node still has a URL.
   imageUrl(imageId: string, retry = false, signal?: AbortSignal): Promise<string> {
     const match = /^(.*):m(\d+):[0-9a-f]{64}$/s.exec(imageId)
     if (match) {
@@ -748,17 +790,8 @@ export class ChatSession {
       }
       return this.previews.load(this.deps.api(), this.id, imageId, retry, signal)
     }
-    const cached = this.images.get(imageId)
-    if (cached) return cached
-    const loading = this.deps
-      .api()
-      .getImage(this.id, imageId)
-      .then((image) => `data:${image.mime};base64,${image.data}`)
-    this.images.set(imageId, loading)
-    loading.catch(() => {
-      if (this.images.get(imageId) === loading) this.images.delete(imageId)
-    })
-    return loading
+    if (!this.storedImagesEnabled) return Promise.reject(new RefError('Unavailable', 'preview_unbound'))
+    return this.images.load(this.deps.api(), this.id, imageId, retry, signal)
   }
 
   toggleReasoning(): void {
@@ -826,7 +859,7 @@ export class ChatSession {
     this.suspendImagePreviews()
     this.state.pendingScrollSeq = undefined
     this.olderMeta = []
-    this.images.clear()
+    this.invalidateStoredImages()
     this.messageImages.clear()
     this.scope.stop()
   }
@@ -841,34 +874,48 @@ export class ChatSession {
   private recordMessageImages(messages: readonly Message[]): void {
     for (const message of messages) {
       for (const part of message.parts) this.recordPartImages(message.id, part)
+      for (const image of message.goal_context?.images ?? []) {
+        if (image.id) this.recordImage(message.id, image.id)
+      }
     }
   }
 
   private recordPartImages(messageId: string, part: Message['parts'][number]): void {
-    const ids: string[] = []
-    if (part.type === 'image' && part.id) ids.push(part.id)
-    else if (part.type === 'tool' && part.images) {
-      for (const image of part.images) {
-        if (image.id) ids.push(image.id)
+    if (part.type === 'image' && part.id) this.recordImage(messageId, part.id)
+    if (part.type === 'tool') {
+      for (const image of part.images ?? []) {
+        if (image.id) this.recordImage(messageId, image.id)
       }
     }
-    if (ids.length === 0) return
+  }
+
+  private recordImage(messageId: string, id: string): void {
     let set = this.messageImages.get(messageId)
     if (!set) {
       set = new Set<string>()
       this.messageImages.set(messageId, set)
     }
-    for (const id of ids) set.add(id)
+    set.add(id)
   }
 
-  private dropChangedPreviews(messageId: string, index?: number): void {
+  private dropStoredPart(messageId: string, index: number): void {
+    const ids = this.messageImages.get(messageId)
+    if (!ids) return
+    const prefix = `${messageId}:${index}:`
+    for (const id of ids) {
+      if (!id.startsWith(prefix)) continue
+      this.images.drop(id)
+      ids.delete(id)
+    }
+  }
+
+  private dropChangedPreviews(messageId: string, index: number): void {
     if (!this.gallery.size && !this.messageImages.has(messageId)) return
     for (const block of this.blocks) {
       if (block.messageId !== messageId || block.kind !== 'markdown' || !block.previewReady) continue
-      const part = block.partIndex!
-      if (index !== undefined && index !== part) continue
-      if (block.partText !== this.transcript.previewText(messageId, part)) {
-        this.dropPreviewMessage(messageId, part)
+      if (index !== block.partIndex) continue
+      if (block.partText !== this.transcript.previewText(messageId, index)) {
+        this.dropPreviewMessage(messageId, index)
       }
     }
   }
@@ -895,7 +942,7 @@ export class ChatSession {
       this.dropPreviewMessage(messageId)
       const ids = this.messageImages.get(messageId)
       if (ids) {
-        for (const imageId of ids) this.images.delete(imageId)
+        for (const imageId of ids) this.images.drop(imageId)
         this.messageImages.delete(messageId)
       }
     }
@@ -910,11 +957,13 @@ export class ChatSession {
   private applySnapshot(snapshot: SessionSnapshot): void {
     this.olderMeta = snapshot.layout_metas ?? []
     this.invalidateImagePreviews()
+    this.invalidateStoredImages()
     this.messageImages.clear()
     this.clearCompactionStream()
     this.recordMessageImages(snapshot.messages)
+    this.recordMessageImages(snapshot.queued)
     this.transcript.load(snapshot)
-    this.state.previewSubscribed = this.attachment !== 'detached'
+    this.state.imageSnapshotReady = this.attachment !== 'detached'
     this.showHistory()
   }
 
@@ -940,7 +989,10 @@ export class ChatSession {
   private publish(): void {
     const next = this.transcript.info
     const changed = this.info?.cwd !== next?.cwd || this.info?.agent !== next?.agent
-    if (changed || this.info?.live !== next?.live) this.invalidateImagePreviews()
+    if (changed || this.info?.live !== next?.live) {
+      this.invalidateImagePreviews()
+      this.invalidateStoredImages()
+    }
     this.state.info = this.transcript.info
     this.state.loadedStart = this.transcript.loadedStart
     this.state.loadedEnd = this.transcript.loadedEnd

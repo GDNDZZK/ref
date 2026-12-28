@@ -227,6 +227,19 @@ describe('channelTransport', () => {
     expect(binaryFirst.keys.rootFor).not.toHaveBeenCalled()
   })
 
+  it('only enables image GET for a true flag in the first sealed frame', async () => {
+    const keys = channelKeys(hex(fixture.root, 32), hex(fixture.sn, 16), hex(fixture.cn, 16))
+    for (const flag of [undefined, false, 'true', 1, true]) {
+      const t = setup()
+      t.server.open()
+      await t.server.send(helloText({ image_get_v1: true }))
+      const info = { version: '0.2.4', cwd: '/work', mock: false, image_get_v1: flag }
+      await t.server.send(new Sealer(keys.toPage).seal(KIND_TEXT, utf8(JSON.stringify(info))))
+      expect(t.handlers.opened).toHaveBeenCalledOnce()
+      expect(t.transport.info?.image_get_v1).toBe(flag === true ? true : undefined)
+    }
+  })
+
   it('stops when frame 0 is not the start information', async () => {
     const keys = channelKeys(hex(fixture.root, 32), hex(fixture.sn, 16), hex(fixture.cn, 16))
     for (const body of ['not json', '{"version":"0.2.1"}', '{"version":1,"cwd":"/","mock":false}']) {

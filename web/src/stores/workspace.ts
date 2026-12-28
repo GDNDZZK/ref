@@ -297,7 +297,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     (next, prev) => {
       if (prev !== 'open' || next === 'open') return
       invalidateResolvedSessions()
-      for (const session of chats.values()) session.suspendImagePreviews()
+      for (const session of chats.values()) suspendImages(session)
     },
     { flush: 'sync' },
   )
@@ -1547,6 +1547,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       .filter((session) => !prevLiveIds.has(session.id))
       .map((session) => session.id)
     const liveIds = new Set(sessions.map((session) => session.id))
+    for (const id of prevLiveIds) {
+      if (liveIds.has(id)) continue
+      suspendImages(chats.get(id))
+    }
     if (connection.readonly) {
       live.value = sortLive(sessions, settingsStore.settings.sidebarRunningOrder)
       if (liveIdentityChanged(prevLive, live.value)) invalidateResolvedSessions()
@@ -1642,6 +1646,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (frame.kind === 'restore_offer') onRestoreOffer(frame)
     if (frame.kind === 'history_changed') {
       invalidateResolvedSessions()
+      if (frame.change?.kind === 'deleted') suspendImages(chats.get(frame.change.session_id))
       if (frame.change && frame.change.kind !== 'reload') {
         applyHistoryChange(frame.change, frame.total)
       } else {
@@ -1812,8 +1817,17 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
+  function suspendImages(session: ChatSession | undefined): void {
+    session?.suspendImagePreviews()
+    session?.invalidateStoredImages()
+  }
+
   function invalidateImagePreviews(): void {
-    for (const session of chats.values()) session.invalidateImagePreviews()
+    // The bridge revokes the whole scope's objects on config_changed.
+    for (const session of chats.values()) {
+      session.invalidateImagePreviews()
+      session.invalidateStoredImages()
+    }
   }
 
   function resetForBackendSwitch(options: { resetMode?: boolean } = {}): void {
