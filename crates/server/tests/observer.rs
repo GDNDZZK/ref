@@ -980,108 +980,240 @@ async fn observer_does_not_keep_server_alive_when_idle_timeout_is_zero() {
 
 #[tokio::test]
 async fn ref_server_binary_auto_creates_distinct_full_and_observer_tokens() {
+    use std::io::ErrorKind;
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::{Instant, timeout_at};
+
+    const POLL: Duration = Duration::from_millis(10);
+    const HEADER_LIMIT: usize = 8 * 1024;
+    const HEADER_END: &[u8] = b"\r\n\r\n";
+    const INDEX_GET: &str = "GET /index.json HTTP/1.1";
+    const NOT_FOUND: &[u8] =
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    fn checked<T, E>(result: Result<T, E>, code: &'static str) -> T {
+        result.unwrap_or_else(|_| panic!("{code}"))
+    }
+
     struct ChildGuard(std::process::Child);
     impl Drop for ChildGuard {
         fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(Some(_))) {
+                return;
+            }
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
     }
-    struct DirGuard(std::path::PathBuf);
+    struct DirGuard(Option<std::path::PathBuf>);
     impl Drop for DirGuard {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            if let Some(dir) = &self.0 {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    async fn read_index_get(socket: &mut TcpStream, addr: SocketAddr) {
+        let mut buf = [0; HEADER_LIMIT];
+        let mut used = 0;
+        let head = loop {
+            assert!(used < buf.len(), "B01");
+            let n = checked(socket.read(&mut buf[used..]).await, "B02");
+            assert!(n > 0, "B03");
+            used += n;
+            let end = buf[..used].windows(HEADER_END.len()).position(|w| w == HEADER_END);
+            if let Some(end) = end {
+                assert!(end + HEADER_END.len() == used, "B04");
+                break checked(std::str::from_utf8(&buf[..end]), "B05");
+            }
+        };
+
+        let mut lines = head.split("\r\n");
+        assert!(lines.next() == Some(INDEX_GET), "B06");
+        let mut host = None;
+        for line in lines {
+            let (name, value) = line.split_once(':').expect("B07");
+            assert!(value.bytes().all(|b| b.is_ascii_graphic() || b == b' '), "B08");
+            // Cold GET only: no credentials, validators or body framing.
+            match name.to_ascii_lowercase().as_str() {
+                "host" => assert!(host.replace(value.trim()).is_none(), "B09"),
+                "accept" | "accept-encoding" | "user-agent" => {}
+                _ => panic!("B10"),
+            }
+        }
+        assert!(host == Some(addr.to_string().as_str()), "B11");
+    }
+
+    async fn update_status(ws: &mut Ws, id: u64) -> ref_proto::UpdateStatusInfo {
+        send(ws, id, Request::GetUpdateStatus).await;
+        let (ok, mut res, _, _) = response_coded(ws, id, &mut Vec::new()).await;
+        assert!(ok, "B12");
+        let raw = res.get_mut("status").expect("B13");
+        // Serde also accepts a missing Option as None.
+        for field in ["checked_at", "latest_tag", "latest_version", "latest_url"] {
+            assert!(raw.get(field).is_some(), "B14");
+        }
+        let status: ref_proto::UpdateStatusInfo = checked(serde_json::from_value(raw.take()), "B15");
+        assert!(status.latest_tag.is_none(), "B16");
+        assert!(status.latest_version.is_none(), "B17");
+        assert!(status.latest_url.is_none(), "B18");
+        assert!(!status.has_update && status.downloaded_bytes == 0, "B19");
+        status
+    }
+
+    async fn check_startup(ws: &mut Ws, mut socket: TcpStream, addr: SocketAddr) {
+        read_index_get(&mut socket, addr).await;
+        // Hold the response until the same frontend has observed the cold state.
+        let mut id = 2;
+        assert!(update_status(ws, id).await.checked_at.is_none(), "B20");
+        checked(socket.write_all(NOT_FOUND).await, "B21");
+        checked(socket.shutdown().await, "B22");
+        // Reject a body or pipelined request even if it arrived in a later segment.
+        assert!(matches!(socket.read(&mut [0]).await, Ok(0)), "B23");
+
+        loop {
+            id += 1;
+            if let Some(ts) = update_status(ws, id).await.checked_at {
+                assert!(ts > 0, "B24");
+                return;
+            }
+            tokio::time::sleep(POLL).await;
         }
     }
 
     let dir = temp_dir("bin-auto-tokens");
-    let _dir_guard = DirGuard(dir.clone());
+    // The root must contain neither cached state nor a configuration/subscription store.
+    assert!(checked(dir.read_dir(), "B25").next().is_none(), "B26");
+    let mut dir_guard = DirGuard(Some(dir.clone()));
     let state_dir = dir.join("state");
     let data_dir = dir.join("data");
     let config_dir = dir.join("config");
     let tmp_dir = dir.join("tmp");
     let work = dir.join("work");
-    std::fs::create_dir_all(&config_dir).unwrap();
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    std::fs::create_dir_all(&work).unwrap();
+    for path in [&config_dir, &tmp_dir, &work] {
+        checked(std::fs::create_dir(path), "B27");
+    }
+    // Stop project config discovery here even for an in-tree Cargo target.
+    checked(std::fs::create_dir(dir.join(".git")), "B28");
 
-    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mut child = ChildGuard(
+    let loopback = (ref_proto::LOOPBACK_V4, 0);
+    let updates = checked(TcpListener::bind(loopback).await, "B29");
+    let addr = checked(updates.local_addr(), "B30");
+    let ws_bind = checked(std::net::TcpListener::bind(loopback), "B31");
+    let port = checked(ws_bind.local_addr(), "B32").port();
+    assert!(port != addr.port(), "B33");
+    drop(ws_bind);
+
+    let mut child = ChildGuard(checked(
         std::process::Command::new(env!("CARGO_BIN_EXE_ref-server"))
+            .current_dir(&work)
             .args(["--port", &port.to_string(), "--idle-timeout", "-1"])
             .env_remove("REF_OBSERVER_TOKEN")
+            .env("REF_UPDATE_API_BASE", format!("http://{addr}"))
             .env("REF_STATE_DIR", &state_dir)
             .env("REF_DATA_DIR", &data_dir)
             .env("XDG_CONFIG_HOME", &config_dir)
             .env("TMPDIR", &tmp_dir)
+            .env("TEMP", &tmp_dir)
+            .env("TMP", &tmp_dir)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+            .spawn(),
+        "B34",
+    ));
 
+    let deadline = Instant::now() + TIMEOUT;
     let inst_path = state_dir
         .join("instances")
         .join(format!("{}.json", child.0.id()));
-    let deadline = std::time::Instant::now() + TIMEOUT;
-    let info: ref_proto::InstanceInfo = loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            panic!("ref-server exited early with {status}");
-        }
-        if let Ok(raw) = std::fs::read_to_string(&inst_path)
-            && let Ok(info) = serde_json::from_str(&raw)
-        {
-            break info;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for instance file {}",
-            inst_path.display()
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    let ready = async {
+        let info: ref_proto::InstanceInfo = loop {
+            assert!(matches!(child.0.try_wait(), Ok(None)), "B35");
+            match std::fs::read(&inst_path) {
+                Ok(raw) => break checked(serde_json::from_slice(&raw), "B36"),
+                Err(e) if e.kind() == ErrorKind::NotFound => tokio::time::sleep(POLL).await,
+                Err(_) => panic!("B37"),
+            }
+        };
+        assert!(info.pid == child.0.id(), "B38");
+        assert!(info.bind == ref_proto::LOOPBACK_V4 && info.port == port, "B39");
+        let (socket, peer) = checked(updates.accept().await, "B40");
+        assert!(peer.ip().is_loopback(), "B41");
+        assert!(matches!(child.0.try_wait(), Ok(None)), "B35");
+        (info, socket)
     };
+    let (info, socket) = checked(timeout_at(deadline, ready).await, "B42");
 
     let is_32_hex = |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
-    assert!(is_32_hex(&info.token), "unexpected token: {}", info.token);
-    let obs = info
-        .observer_token
-        .as_deref()
-        .expect("observer_token must be auto-created");
-    assert!(is_32_hex(obs), "unexpected observer_token: {obs}");
-    assert_ne!(obs, info.token);
+    assert!(is_32_hex(&info.token), "B43");
+    let obs = info.observer_token.as_deref().expect("B44");
+    assert!(is_32_hex(obs), "B45");
+    assert!(obs != info.token, "B46");
 
-    let url = format!("ws://127.0.0.1:{}/", info.port);
-    let (mut full_ws, _) = tokio_tungstenite::connect_async(url.clone()).await.unwrap();
-    send(&mut full_ws, 1, hello_req(&work, Some(&info.token), vec![])).await;
-    let (ok, res, err, _) = response_coded(&mut full_ws, 1, &mut Vec::new()).await;
-    assert!(ok, "{err:?}");
-    assert!(res.get("readonly").is_none());
+    let exercise = async {
+        let url = format!("ws://127.0.0.1:{port}/");
+        let (mut full_ws, _) = checked(tokio_tungstenite::connect_async(url.as_str()).await, "B47");
+        send(&mut full_ws, 1, hello_req(&work, Some(&info.token), vec![])).await;
+        let (ok, res, _, _) = response_coded(&mut full_ws, 1, &mut Vec::new()).await;
+        assert!(ok && res.get("readonly").is_none(), "B48");
+        assert!(res["cwd"].as_str() == Some(work.to_string_lossy().as_ref()), "B49");
+        check_startup(&mut full_ws, socket, addr).await;
 
-    let (mut obs_ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-    send(&mut obs_ws, 1, hello_req(&work, Some(obs), vec![])).await;
-    let (ok, res, err, _) = response_coded(&mut obs_ws, 1, &mut Vec::new()).await;
-    assert!(ok, "{err:?}");
-    assert_eq!(res["readonly"], true);
-    assert_eq!(res["cwd"], "");
+        let (mut obs_ws, _) = checked(tokio_tungstenite::connect_async(url).await, "B50");
+        send(&mut obs_ws, 1, hello_req(&work, Some(obs), vec![])).await;
+        let (ok, res, _, _) = response_coded(&mut obs_ws, 1, &mut Vec::new()).await;
+        assert!(ok && res["readonly"].as_bool() == Some(true), "B51");
+        assert!(res["cwd"] == "", "B51");
 
-    send(
-        &mut obs_ws,
-        2,
-        Request::CreateSession {
-            cwd: work.to_string_lossy().into(),
-            agent: None,
-            model: None,
-            name: None,
-            goal: None,
-        },
-    )
-    .await;
-    let (ok, _, _, code) = response_coded(&mut obs_ws, 2, &mut Vec::new()).await;
-    assert!(!ok);
-    assert_eq!(code.as_deref(), Some(ERR_READ_ONLY));
+        send(
+            &mut obs_ws,
+            2,
+            Request::CreateSession {
+                cwd: work.to_string_lossy().into(),
+                agent: None,
+                model: None,
+                name: None,
+                goal: None,
+            },
+        )
+        .await;
+        let (ok, _, _, code) = response_coded(&mut obs_ws, 2, &mut Vec::new()).await;
+        assert!(!ok && code.as_deref() == Some(ERR_READ_ONLY), "B52");
+    };
+    tokio::select! {
+        biased;
+        _ = updates.accept() => panic!("B53"),
+        result = timeout_at(deadline, exercise) => checked(result, "B54"),
+    }
+    assert!(Instant::now() < deadline, "B54");
+
+    assert!(matches!(child.0.try_wait(), Ok(None)), "B55");
+    checked(child.0.kill(), "B56");
+    let status = checked(child.0.wait(), "B57");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert!(status.signal() == Some(libc::SIGKILL), "B58");
+    }
+    #[cfg(windows)]
+    {
+        const CHILD_KILL_EXIT_CODE: i32 = 1;
+        assert!(status.code() == Some(CHILD_KILL_EXIT_CODE), "B59");
+    }
+    drop(child);
+
+    // Check the nonblocking accept queue again after the child can no longer connect.
+    let listener = checked(updates.into_std(), "B60");
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == ErrorKind::WouldBlock),
+        "B61"
+    );
+    drop(listener);
+    checked(std::fs::remove_dir_all(&dir), "B62");
+    dir_guard.0 = None;
+    assert!(matches!(dir.try_exists(), Ok(false)), "B63");
 }
