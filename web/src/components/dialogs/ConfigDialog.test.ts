@@ -96,7 +96,7 @@ describe('ConfigDialog', () => {
     vi.unstubAllGlobals()
   })
 
-  async function setup(initial = makeInfo(), section?: 'providers' | 'agents' | 'mcp') {
+  async function setup(initial = makeInfo(), section?: 'providers' | 'agents' | 'mcp', locale = 'en') {
     const connection = useConnectionStore()
     const config: ServerConfigInfo = {
       agents: [],
@@ -157,7 +157,7 @@ describe('ConfigDialog', () => {
     const wrapper = mount(ConfigDialog, {
       props: { section },
       attachTo: document.body,
-      global: { plugins: [pinia, createAppI18n(['en'])] },
+      global: { plugins: [pinia, createAppI18n([locale])] },
     })
     await flushPromises()
     return {
@@ -1203,6 +1203,7 @@ describe('ConfigDialog', () => {
     await flushPromises()
     expect(previewConfigReset.mock.calls[0]?.[4]).toEqual({ kind: 'items', ids: ['a', 'b'], draft_paths: [] })
     expect(saveConfigFile).not.toHaveBeenCalled()
+    expect(wrapper.find('.prompt-bar').exists()).toBe(false)
     await wrapper.get('input[placeholder="e.g. Work, Local"]').setValue('After')
     saveConfigFile.mockImplementationOnce(async (_file, content) => subscribed(content, { revision: 'r2' }))
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
@@ -1269,6 +1270,170 @@ describe('ConfigDialog', () => {
     wrapper.unmount()
   })
 
+  const aliasPath = ['agent', 'a', 'can_spawn']
+  const hidden = { id: 'opaque', path: [], kind: 'removed' as const, blocked: false }
+  const visible = { id: 'known', path: aliasPath, kind: 'set' as const, blocked: false }
+  const aliasRaw = '{"agent":{"a":{"can_spawn":false}}}'
+
+  it.each([
+    ['n'],
+    ['model'],
+    ['permission'],
+    ['agent', 'a', 'tools'],
+    ['agent', 'a', 'can_spawn', 'child'],
+    ['x', 'a', 'can_spawn'],
+    ['provider', 'p.options', 'baseURL'],
+    ['mcp', 's', 'env', 'key'],
+  ].map((path) => ({ path })))('rejects unrelated hidden releases #%#', async ({ path }) => {
+    const initial = subscribed(aliasRaw, { changes: [{ ...visible, path }, hidden] })
+    const { wrapper, previewConfigReset, saveConfigFile } = await setup(initial)
+    previewConfigReset.mockResolvedValueOnce(result('{}', ['known', 'opaque']))
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    await flushPromises()
+    expect(previewConfigReset).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('.prompt-bar').exists()).toBe(false)
+    expect(wrapper.text()).toContain('Modified: 2')
+    expect(wrapper.text()).not.toContain('Undo reset')
+    await shortcut('s')
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each([
+    result('{}', ['known', 'opaque', 'third']),
+    result('{}', ['known', 'known']),
+    result('{}', ['opaque']),
+    result('{}', ['known', 'unknown']),
+    result('{"a":1,"a":2}', ['known']),
+    { ...result('{}', ['known']), changes: [{ ...hidden, blocked: true }] },
+    { ...result('{}', ['known']), changes: [{ ...hidden, kind: 'set' as const }] },
+    { ...result('{}', ['known']), changes: [visible] },
+  ])('rejects impossible or malformed release sets #%#', async (reply) => {
+    const initial = subscribed(aliasRaw, { changes: [visible, hidden, { ...hidden, id: 'third' }] })
+    const { wrapper, previewConfigReset } = await setup(initial)
+    previewConfigReset.mockResolvedValueOnce(reply)
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Copy your draft')
+    expect(wrapper.find('.prompt-bar').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Undo reset')
+    wrapper.unmount()
+  })
+
+  it.each(['unrelated', 'multiple', 'valid', 'child'])('checks reverse alias groups #%#', async (scenario) => {
+    const path = scenario === 'unrelated' ? ['n'] : scenario === 'child' ? [...aliasPath, 'x'] : aliasPath
+    const changes = [hidden, { ...visible, path }]
+    if (scenario === 'multiple') changes.push({ ...visible, id: 'third', path: ['mcp', 'a', 'env'] })
+    const { wrapper, previewConfigReset, saveConfigFile } = await setup(subscribed(aliasRaw, { changes }))
+    previewConfigReset.mockResolvedValueOnce(result('{}', changes.map((item) => item.id)))
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    await flushPromises()
+    if (scenario === 'valid' || scenario === 'child') {
+      expect(wrapper.get('.prompt-bar').text()).toContain('0 hidden and 1 visible')
+      await wrapper.get('.prompt-bar button:first-child').trigger('click')
+    } else expect(wrapper.text()).toContain('Copy your draft')
+    expect(wrapper.text()).not.toContain('Undo reset')
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each(['{}', 'null', 'false', '[]', '1'])('uses saved type for draft parents #%#', async (value) => {
+    const initial = subscribed(`{"parent":${value}}`, { changes: [hidden] })
+    const { wrapper, previewConfigReset } = await setup(initial)
+    await wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
+    await wrapper.get('.json-pane textarea').setValue('{"parent":42}')
+    previewConfigReset.mockResolvedValueOnce(result('{}', ['opaque']))
+    await wrapper.findAll('[role="listitem"] button')[1]!.trigger('click')
+    await flushPromises()
+    expect(previewConfigReset.mock.calls[0]![4]).toEqual({ kind: 'items', ids: [], draft_paths: [['parent']] })
+    expect(wrapper.find('.prompt-bar').exists()).toBe(value === '{}')
+    expect(wrapper.text()).not.toContain('Undo reset')
+    wrapper.unmount()
+  })
+
+  it.each(['escape', 'scrim', 'button', 'cancel', 'hello', 'offline', 'readonly', 'unmount', 'ids', 'changes', 'ledger'])(
+    'confirms only possible opaque groups #%#',
+    async (action) => {
+      const initial = subscribed(aliasRaw, { changes: [visible, hidden, { ...hidden, id: 'other' }] })
+      const dialog = await setup(initial, undefined, 'zh-CN')
+      const { wrapper, connection, dialogs, previewConfigReset, saveConfigFile } = dialog
+      await wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
+      const reply = result('{"sensitive-data":true}', ['known', 'opaque'])
+      previewConfigReset.mockResolvedValueOnce(reply)
+      await wrapper.get('[role="listitem"] button').trigger('click')
+      await flushPromises()
+      const prompt = wrapper.get('.prompt-bar')
+      expect(prompt.text()).toContain('另有 1 个隐藏项和 0 个可见项')
+      expect(prompt.text()).toContain('一并重置到草稿')
+      expect(document.activeElement).toBe(prompt.get('button').element)
+      expect(wrapper.text()).not.toMatch(/sensitive-data|opaque/)
+      expect((wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toBe(aliasRaw)
+      if (action === 'escape' || action === 'scrim' || action === 'button') dialogs.requestClose(action)
+      if (action === 'cancel') await prompt.get('button').trigger('click')
+      if (action === 'hello') connection.hello = { ...connection.hello! }
+      if (action === 'offline') connection.state = 'connecting'
+      if (action === 'readonly') connection.hello = { ...connection.hello!, readonly: true }
+      if (action === 'unmount') wrapper.unmount()
+      if (action === 'ids' || action === 'changes' || action === 'ledger') {
+        if (action === 'ids') reply.release_ids[1] = 'other'
+        if (action === 'changes') reply.changes.push({ path: ['x'], kind: 'added', blocked: false })
+        if (action === 'ledger') initial.subscription_edits!.changes[0] = { ...visible, kind: 'added' }
+        await prompt.get('button:last-child').trigger('click')
+      }
+      await flushPromises()
+      expect(previewConfigReset).toHaveBeenCalledTimes(1)
+      expect(saveConfigFile).not.toHaveBeenCalled()
+      if (action === 'unmount') return
+      expect(wrapper.find('.prompt-bar').exists()).toBe(false)
+      if (action !== 'readonly') {
+        expect(dialogs.current?.kind).toBe('config')
+        expect((wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toBe(aliasRaw)
+      }
+      wrapper.unmount()
+    },
+  )
+
+  it('recovers atomic ancestor after zero delta and never reuses a released ID', async () => {
+    const changes = [
+      { ...visible, id: 'X', path: ['x'] },
+      { ...visible, id: 'Y', path: ['y'] },
+    ]
+    const initial = subscribed('{"x":{"a":1,"b":1},"y":1}', { changes })
+    const { wrapper, previewConfigReset } = await setup(initial)
+    const base = '{"x":{"a":1,"b":2}}'
+    const edited = base.replace(':2', ':3')
+    await wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
+    const area = () => wrapper.get('.json-pane textarea')
+    await area().setValue(initial.raw_text.replace('"b":1', '"b":2'))
+    previewConfigReset.mockResolvedValueOnce(result(base, ['Y']))
+    await wrapper.findAll('[role="listitem"] button')[1]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Modified: 0')
+    await area().setValue(edited)
+    await shortcut('z')
+    await shortcut('y')
+    previewConfigReset.mockResolvedValueOnce(result(base, ['X', 'Y']))
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    await flushPromises()
+    expect(previewConfigReset.mock.calls[1]?.slice(2)).toEqual([
+      edited,
+      ['Y'],
+      { kind: 'items', ids: ['X'], draft_paths: [] },
+    ])
+    await area().setValue(edited)
+    previewConfigReset.mockResolvedValueOnce(result(base, ['X']))
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    await flushPromises()
+    expect(previewConfigReset.mock.calls[2]?.slice(2)).toEqual([
+      edited,
+      ['X', 'Y'],
+      { kind: 'items', ids: [], draft_paths: [['x', 'b']] },
+    ])
+    expect((area().element as HTMLTextAreaElement).value).toBe(edited)
+    expect(wrapper.text()).toContain('Copy your draft')
+    wrapper.unmount()
+  })
+
   it('requests one alias ID but saves every release returned for its group', async () => {
     // subscription_patch::tests::aliases_and_invalid_targets: the old spawn
     // removal has an ID, but its dynamic path is deliberately not exposed.
@@ -1288,6 +1453,16 @@ describe('ConfigDialog', () => {
       ids: ['op0'],
       draft_paths: [],
     })
+    expect(wrapper.get('.prompt-bar').text()).toContain('1 hidden and 0 visible')
+    expect(wrapper.text()).toContain('Modified: 2')
+    await shortcut('s')
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    const confirm = wrapper.get('.prompt-bar button:last-child')
+    await Promise.all([confirm.trigger('click'), confirm.trigger('click')])
+    await flushPromises()
+    expect(previewConfigReset).toHaveBeenCalledTimes(1)
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('Undo reset')
     saveConfigFile.mockResolvedValueOnce(subscribed(base, { revision: 'r2', changes: [] }))
     await shortcut('s')
     expect(saveConfigFile.mock.calls).toEqual([['ref.json', base, '/work', 'r1', ['op0', 'op1']]])
