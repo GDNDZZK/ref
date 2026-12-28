@@ -147,7 +147,7 @@ qt_add_lrelease(TS_FILES ${PROJECT_SOURCE_DIR}/translations/ref-gui_zh_CN.ts ${P
 	QM_FILES_OUTPUT_VARIABLE translator_test_qm_files)
 qt_add_resources(tst_app_translator translator_test_i18n PREFIX "/i18n" BASE "${CMAKE_CURRENT_BINARY_DIR}" FILES ${translator_test_qm_files})
 
-refgui_add_test(tst_markdown_text LIBS refgui_session Qt6::Gui)
+refgui_add_test(tst_markdown_text LIBS refgui_session Qt6::Gui DEFINITIONS REF_FIXTURES_DIR="${PROJECT_SOURCE_DIR}/../crates/proto/fixtures")
 set_tests_properties(tst_markdown_text PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 refgui_add_test(tst_tool_content LIBS refgui_session)

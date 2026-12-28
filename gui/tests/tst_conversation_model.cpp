@@ -38,6 +38,7 @@ class TestConversationModel : public QObject
 
 private slots:
 	void splitsAssistantTextIntoBlocks();
+	void markdownTimeEndTracksWholeMessage();
 	void interleavesReasoningTextAndTools();
 	void marksOnlyTheLastBlockStreaming();
 	void streamsDeltasWithoutReset();
@@ -81,6 +82,33 @@ private slots:
 	void exposesPeerMessageIdAndSessionToolRichBlocks();
 	void looksUpSeqOfMessageAndToolMatches();
 };
+
+void TestConversationModel::markdownTimeEndTracksWholeMessage()
+{
+	ConversationModel model;
+	const QString markdown = u"![a][r]\n\n```\n[r]: code\n```\n\n|images|alt|\n|---|---|\n|![b][r]|abc|\n\n[r]: first\n[r]: last"_s;
+	auto message = assistant(u"a:b"_s, {text(markdown), text(u"trailing"_s)}, false);
+	model.setMessage(message);
+	QVERIFY(!roleOf(model, 0, ConversationModel::StreamingRole).toBool());
+	QCOMPARE(roleOf(model, 0, ConversationModel::TimeEndRole).toLongLong(), 0);
+	message.timeEnd = 42;
+	model.setMessage(message);
+	QCOMPARE(roleOf(model, 0, ConversationModel::TimeEndRole).toLongLong(), 42);
+	QCOMPARE(roleOf(model, 2, ConversationModel::KindRole).toString(), u"table"_s);
+	for(int row : {2, 0})
+	{
+		const QVariantMap ctx = roleOf(model, row, ConversationModel::PreviewContextRole).toMap();
+		QCOMPARE(ctx.value(u"definitions"_s).toString(), u"[r]: first\n[r]: last\n"_s);
+		const QVariantMap entry{{u"segment"_s, row}, {u"cell"_s, 0}, {u"id"_s, u"same"_s}};
+		model.setPreviewImages(row, message.id, 0, {entry});
+	}
+	QCOMPARE(model.allImages().size(), 2);
+	QCOMPARE(model.allImages().first().toMap().value(u"segment"_s).toInt(), 0);
+	message.error = u"aborted"_s;
+	model.setMessage(message);
+	QVERIFY(model.allImages().isEmpty());
+	QCOMPARE(roleOf(model, 0, ConversationModel::TimeEndRole).toLongLong(), 0);
+}
 
 void TestConversationModel::splitsAssistantTextIntoBlocks()
 {

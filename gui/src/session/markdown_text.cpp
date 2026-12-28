@@ -821,7 +821,7 @@ QString prepareInlineSegment(QStringView markdown, bool mathPlaceholders, QList<
 				if(!inner.trimmed().isEmpty())
 				{
 					const QString marker = makeInlineMathMarker(inlineMath.size());
-					inlineMath.append(InlineMathToken{inner.toString(), latexToUnicode(inner)});
+					inlineMath.append(InlineMathToken{inner.toString(), latexToUnicode(inner), u"("_s + inner.toString() + u")"_s});
 					out += marker;
 					i = close + 2;
 					continue;
@@ -850,7 +850,7 @@ QString prepareInlineSegment(QStringView markdown, bool mathPlaceholders, QList<
 					if(!inner.trimmed().isEmpty())
 					{
 						const QString marker = makeInlineMathMarker(inlineMath.size());
-						inlineMath.append(InlineMathToken{inner.toString(), latexToUnicode(inner)});
+						inlineMath.append(InlineMathToken{inner.toString(), latexToUnicode(inner), u"$$"_s + inner.toString() + u"$$"_s});
 						out += marker;
 						i = close + 2;
 						continue;
@@ -867,7 +867,7 @@ QString prepareInlineSegment(QStringView markdown, bool mathPlaceholders, QList<
 				if(!inner.trimmed().isEmpty())
 				{
 					const QString marker = makeInlineMathMarker(inlineMath.size());
-					inlineMath.append(InlineMathToken{inner.toString(), latexToUnicode(inner)});
+					inlineMath.append(InlineMathToken{inner.toString(), latexToUnicode(inner), u"$"_s + inner.toString() + u"$"_s});
 					out += marker;
 					i = close + 1;
 					continue;

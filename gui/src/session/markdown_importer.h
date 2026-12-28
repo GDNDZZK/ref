@@ -41,11 +41,25 @@ struct InlineMathAnchor
 	int length = 0;
 };
 
+struct InlineImageAnchor
+{
+	QString src;
+	QString alt;
+	QString title;
+	QString outerHref;
+	int start = 0;
+	int length = 0;
+};
+
 struct ImportResult
 {
 	QList<InlineMathAnchor> inlineMath;
 	int nextBlockNumber = 0;
+	QList<InlineImageAnchor> inlineImages{};
 };
+
+// Valid definitions in source order, including those outside a rendered cell or segment.
+QString imageReferenceDefinitions(QStringView part);
 
 // Clears `document` and imports `markdown` starting at block 0.
 ImportResult importMarkdown(

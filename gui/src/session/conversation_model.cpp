@@ -157,6 +157,7 @@ QList<int> changedRoles(const Block& before, const Block& after)
 		{Role::RawInputRole, before.rawInput != after.rawInput},
 		{Role::CallIdRole, before.callId != after.callId},
 		{Role::TimeEndRole, before.timeEnd != after.timeEnd},
+		{Role::PreviewContextRole, before.previewContext != after.previewContext},
 		{Role::RunAtRole, before.runAt != after.runAt},
 		{Role::MetaRole, before.meta != after.meta},
 		{Role::LiveOutputRole, before.liveOutput != after.liveOutput},
@@ -380,6 +381,8 @@ QVariant ConversationModel::data(const QModelIndex& index, int role) const
 		return block.callId;
 	case TimeEndRole:
 		return block.timeEnd;
+	case PreviewContextRole:
+		return m_pacing.contains({block.messageId, block.partIndex}) ? QVariantMap{} : block.previewContext;
 	case RunAtRole:
 		return block.runAt;
 	case MetaRole:
@@ -541,6 +544,7 @@ QHash<int, QByteArray> ConversationModel::roleNames() const
 		{RawInputRole, "rawInput"},
 		{CallIdRole, "callId"},
 		{TimeEndRole, "timeEnd"},
+		{PreviewContextRole, "previewContext"},
 		{RunAtRole, "runAt"},
 		{MetaRole, "meta"},
 		{LiveOutputRole, "liveOutput"},
@@ -594,6 +598,7 @@ void ConversationModel::reset(const QList<proto::Message>& messages,
                               quint64 startSeq,
                               std::optional<quint64> lastCompactionSeq)
 {
+	m_pacing.clear();
 	auto [nodes, rows] = buildNodes(messages, startSeq);
 	const quint64 nextTotal = std::max<quint64>(totalMessages, startSeq + static_cast<quint64>(messages.size()));
 
@@ -614,6 +619,7 @@ void ConversationModel::replaceHistory(const QList<proto::Message>& messages,
                                        quint64 startSeq,
                                        std::optional<quint64> lastCompactionSeq)
 {
+	m_pacing.clear();
 	auto [nodes, rows] = buildNodes(messages, startSeq);
 	const quint64 nextTotal = std::max<quint64>(totalMessages, startSeq + static_cast<quint64>(messages.size()));
 
@@ -1059,6 +1065,7 @@ void ConversationModel::removeMessage(const QString& messageId)
 		return;
 	}
 
+	emit messagesEvicted({messageId});
 	const quint64 removedSeq = m_loadedStart + static_cast<quint64>(messageIndex);
 	const qsizetype first = firstRowOf(messageIndex);
 	const qsizetype count = m_messages.at(messageIndex).rows();
@@ -1667,6 +1674,55 @@ void ConversationModel::notifyOpensTurn(qsizetype row)
 	emit dataChanged(changed, changed, {OpensTurnRole});
 }
 
+void ConversationModel::setPreviewPacing(const QString& messageId, qsizetype partIndex, bool pacing)
+{
+	const PartKey key{messageId, partIndex};
+	if(pacing)
+	{
+		m_pacing.insert(key);
+		return;
+	}
+	if(!m_pacing.remove(key))
+	{
+		return;
+	}
+	const qsizetype messageIndex = indexOf(messageId);
+	if(messageIndex < 0 || partIndex >= m_messages.at(messageIndex).parts.size())
+	{
+		return;
+	}
+	const qsizetype first = firstRowOfPart(messageIndex, partIndex);
+	const qsizetype count = m_messages.at(messageIndex).parts.at(partIndex).rows;
+	for(qsizetype i = first; i < first + count; ++i)
+	{
+		if(!m_rows.at(i).previewContext.isEmpty())
+		{
+			emitRoleChanged(i, PreviewContextRole);
+		}
+	}
+}
+
+void ConversationModel::setPreviewImages(int row, const QString& messageId, int partIndex, const QVariantList& entries)
+{
+	if(row < 0 || row >= m_rows.size() || entries.isEmpty())
+	{
+		return;
+	}
+	Block& block = m_rows[row];
+	const QVariantMap first = entries.first().toMap();
+	if(block.messageId != messageId || block.partIndex != partIndex || block.previewContext.isEmpty()
+	   || block.previewContext.value(u"segment"_s) != first.value(u"segment"_s))
+	{
+		return;
+	}
+	const int cell = first.value(u"cell"_s).toInt();
+	if(block.previewImages.value(cell) != entries)
+	{
+		block.previewImages.insert(cell, entries);
+		emit previewImagesChanged();
+	}
+}
+
 QVariantList ConversationModel::allImages() const
 {
 	QVariantList list;
@@ -1675,6 +1731,10 @@ QVariantList ConversationModel::allImages() const
 		if(block.kind == Block::Kind::Image || block.kind == Block::Kind::Tool)
 		{
 			list.append(imagesToVariant(block.images));
+		}
+		for(const QVariantList& cell : block.previewImages)
+		{
+			list.append(cell);
 		}
 	}
 	return list;

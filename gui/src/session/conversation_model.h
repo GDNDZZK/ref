@@ -60,7 +60,8 @@ public:
 		InputJsonRole, // the arguments, formatted
 		RawInputRole,  // the arguments while they are still streaming
 		CallIdRole,
-		TimeEndRole,   // tool and meta blocks, 0 while unfinished
+		TimeEndRole,   // tool, meta and successfully finished assistant prose
+		PreviewContextRole,
 		RunAtRole,     // delayed tool blocks: when the tool starts
 		MetaRole,      // tool blocks: display extras of the tool as a map
 		LiveOutputRole,
@@ -195,10 +196,13 @@ public:
 	std::optional<QString> partText(const QString& messageId, qsizetype index) const;
 	// Number of parts of a message, -1 when it is unknown.
 	qsizetype partCount(const QString& messageId) const;
+	void setPreviewPacing(const QString& messageId, qsizetype partIndex, bool pacing);
+	Q_INVOKABLE void setPreviewImages(int row, const QString& messageId, int partIndex, const QVariantList& entries);
 	// All images across the conversation in display order, each as {id, mime, size, name}.
 	QVariantList allImages() const;
 
 signals:
+	void previewImagesChanged();
 	void toolSummaryChanged();
 	void windowChanged();
 	void aboutToTrimHead();
@@ -278,6 +282,7 @@ private:
 
 	using PartKey = std::pair<QString, qsizetype>; // message id, part index
 
+	QSet<PartKey> m_pacing;
 	QList<MessageNode> m_messages;
 	QList<Block> m_rows;
 	Block m_tailBlock;

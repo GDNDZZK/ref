@@ -129,11 +129,21 @@ void ConversationFeed::applyMessage(proto::Message message)
 			deferred.append(*chunk);
 		}
 	}
-	m_model.setMessage(message);
 	for(const StreamPacer::Chunk& chunk : deferred)
 	{
 		push(chunk);
 	}
+	if(message.timeEnd && !message.error)
+	{
+		for(qsizetype i = 0; i < message.parts.size(); ++i)
+		{
+			if(!m_pacer.pendingText(message.id, i).isEmpty())
+			{
+				m_model.setPreviewPacing(message.id, i, true);
+			}
+		}
+	}
+	m_model.setMessage(message);
 }
 
 bool ConversationFeed::hasIncompatiblePart(const proto::Message& message, qsizetype known) const
@@ -269,6 +279,10 @@ void ConversationFeed::show(const QList<StreamPacer::Chunk>& chunks)
 	for(const StreamPacer::Chunk& chunk : chunks)
 	{
 		m_model.appendDelta(chunk.messageId, chunk.partIndex, {chunk.kind, chunk.text});
+		if(m_pacer.pendingText(chunk.messageId, chunk.partIndex).isEmpty())
+		{
+			m_model.setPreviewPacing(chunk.messageId, chunk.partIndex, false);
+		}
 	}
 }
 

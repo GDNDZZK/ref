@@ -1,4 +1,5 @@
 #include "session/blocks.h"
+#include "session/markdown_importer.h"
 
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -252,6 +253,23 @@ QList<Block> textBlocks(const MessageHeader& header, qsizetype index, const QStr
 		if(!blocks.isEmpty())
 		{
 			blocks.last().streaming = false;
+		}
+	}
+	if(!streaming && header.role == proto::Role::Assistant && header.timeEnd && !header.error)
+	{
+		const QString definitions = text.contains(u"![") ? imageReferenceDefinitions(text) : QString();
+		for(qsizetype i = 0; i < blocks.size(); ++i)
+		{
+			Block& block = blocks[i];
+			if(block.kind != Block::Kind::Markdown && block.kind != Block::Kind::Table)
+			{
+				continue;
+			}
+			block.timeEnd = *header.timeEnd;
+			if(block.content.contains(u"!["))
+			{
+				block.previewContext = {{u"segment"_s, static_cast<int>(i)}, {u"definitions"_s, definitions}};
+			}
 		}
 	}
 	return blocks;

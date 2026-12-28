@@ -126,12 +126,6 @@ struct ListItemState
 	bool inImplicitTightPara = false;
 };
 
-struct ImageSpanState
-{
-	int startPos = 0;
-	QString src;
-};
-
 QString decodeNumericEntity(const char* text, MD_SIZE size)
 {
 	const bool isHex = size >= 5 && (text[2] == 'x' || text[2] == 'X');
@@ -486,7 +480,8 @@ struct ImporterState
 	QList<QTextCharFormat> charFormatStack;
 	QList<ListLevel> listStack;
 	QList<ListItemState> listItemStack;
-	QList<ImageSpanState> imageSpanStack;
+	QList<InlineImageAnchor> imageSpanStack;
+	QList<InlineImageAnchor> images;
 	QTextTable* currentTable = nullptr;
 	int tableRow = -1;
 	int tableCol = -1;
@@ -991,6 +986,34 @@ struct ImporterState
 		return 0;
 	}
 
+	// Preprocessing may mistake escaped path parentheses for inline TeX.
+	QString imageAttribute(const MD_ATTRIBUTE& attr) const
+	{
+		QString value = resolveAttribute(attr);
+		if(context.cjkEmphasis)
+		{
+			value.remove(CjkEmphasisSentinel);
+		}
+		qsizetype pos = 0;
+		while((pos = value.indexOf(MathPlaceholderOpen, pos)) >= 0)
+		{
+			const qsizetype close = value.indexOf(MathPlaceholderClose, pos + 1);
+			if(close < 0)
+			{
+				break;
+			}
+			const auto idx = decodeMathIndex(QStringView(value).sliced(pos + 1, close - pos - 1));
+			if(!idx || *idx >= mathTokens.size())
+			{
+				break;
+			}
+			const QString& literal = mathTokens.at(*idx).literal;
+			value.replace(pos, close - pos + 1, literal);
+			pos += literal.size();
+		}
+		return value;
+	}
+
 	int enterSpan(MD_SPANTYPE type, const void* detail)
 	{
 		flushTextBuffer();
@@ -1027,8 +1050,9 @@ struct ImporterState
 		case MD_SPAN_IMG:
 		{
 			const auto* imgDetail = static_cast<const MD_SPAN_IMG_DETAIL*>(detail);
-			const QString src = resolveAttribute(imgDetail->src);
-			imageSpanStack.push_back({cursor.position(), src});
+			const QString src = imageAttribute(imgDetail->src);
+			imageSpanStack.append(InlineImageAnchor{src, {}, imageAttribute(imgDetail->title),
+			                                         charFormatStack.back().anchorHref(), cursor.position()});
 			pushLinkFormat(src);
 			break;
 		}
@@ -1055,10 +1079,21 @@ struct ImporterState
 			break;
 		case MD_SPAN_IMG:
 		{
-			const ImageSpanState img = imageSpanStack.takeLast();
-			if(cursor.position() == img.startPos)
+			InlineImageAnchor img = imageSpanStack.takeLast();
+			if(cursor.position() == img.start)
 			{
 				cursor.insertText(img.src, charFormatStack.back());
+			}
+			else
+			{
+				QTextCursor selection(cursor);
+				selection.setPosition(img.start, QTextCursor::KeepAnchor);
+				img.alt = selection.selectedText();
+			}
+			if(imageSpanStack.isEmpty() && !img.src.isEmpty())
+			{
+				img.length = cursor.position() - img.start;
+				images.append(std::move(img));
 			}
 			charFormatStack.pop_back();
 			break;
@@ -1210,10 +1245,34 @@ ImportResult runImport(
 	const int nextBlockNumber = state.isFreshEmptyBlock
 	                              ? state.cursor.block().blockNumber()
 	                              : document->lastBlock().blockNumber() + 1;
-	return {std::move(state.anchors), nextBlockNumber};
+	return {std::move(state.anchors), nextBlockNumber, std::move(state.images)};
 }
 
 } // namespace
+
+QString imageReferenceDefinitions(QStringView part)
+{
+	if(!part.contains(u"]:"))
+	{
+		return {};
+	}
+	QString definitions;
+	MD_PARSER parser{};
+	parser.flags = ParserFlags & ~static_cast<unsigned>(MD_FLAG_NOHTMLBLOCKS);
+	parser.enter_block = parser.leave_block = [](MD_BLOCKTYPE, void*, void*) { return 0; };
+	parser.enter_span = parser.leave_span = [](MD_SPANTYPE, void*, void*) { return 0; };
+	parser.text = [](MD_TEXTTYPE, const MD_CHAR*, MD_SIZE, void*) { return 0; };
+	parser.ref_definition_line = [](const MD_CHAR* line, MD_SIZE size, void* data) {
+		*static_cast<QString*>(data) += QString::fromUtf8(line, size) + u'\n';
+	};
+	const QByteArray utf8 = part.toUtf8();
+	const int rc = md_parse(utf8.constData(), static_cast<MD_SIZE>(utf8.size()), &parser, &definitions);
+	if(rc != 0)
+	{
+		qFatal("md_parse failed: %d", rc);
+	}
+	return definitions;
+}
 
 ImportContext importContextFor(QStringView wholeSource)
 {

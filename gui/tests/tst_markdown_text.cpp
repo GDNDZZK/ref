@@ -4,6 +4,10 @@
 
 #include <QColor>
 #include <QFont>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QGuiApplication>
 #include <QRandomGenerator>
 #include <QTextBlock>
@@ -59,6 +63,7 @@ private slots:
 	void strongEmLinkCodeSpanInherit();
 	void codeSpanInheritsDefaultBold();
 	void imagesBecomeLinks();
+	void recordsOnlyImageSpans();
 	void rawHtmlIsText();
 	void singleTildeStaysLiteral();
 	void bareBreakTagBecomesLineBreak();
@@ -902,6 +907,42 @@ void TestMarkdownText::codeSpanInheritsDefaultBold()
 	const QTextCharFormat fmt = firstCharFormatFor(doc, u"b"_s);
 	QVERIFY(!fmt.hasProperty(QTextFormat::FontWeight));
 	QVERIFY(fmt.font().bold());
+}
+
+void TestMarkdownText::recordsOnlyImageSpans()
+{
+	QFile fixtures(QStringLiteral(REF_FIXTURES_DIR "/markdown-images.json"));
+	QVERIFY(fixtures.open(QIODevice::ReadOnly));
+	const QJsonArray vectors = QJsonDocument::fromJson(fixtures.readAll()).array();
+	QVERIFY(!vectors.isEmpty());
+	QTextDocument doc;
+	for(const QJsonValue& value : vectors)
+	{
+		const QJsonObject vector = value.toObject();
+		const QString source = vector.value(u"markdown"_s).toString();
+		const ImportResult result = importMarkdown(&doc, source, testStyle(), importContextFor(source));
+		QJsonArray actual;
+		for(const auto& image : result.inlineImages)
+		{
+			actual.append(image.src);
+			QVERIFY(image.length > 0);
+		}
+		QCOMPARE(actual, vector.value(u"sources"_s).toArray());
+	}
+	const QString defs = refgui::session::imageReferenceDefinitions(u"```\n[r]: code\n```\n\n[r]: first\n[r]: last");
+	const QString cell = defs + u"\n![b][r] ![no][missing]"_s;
+	const auto refs = importMarkdown(&doc, cell, testStyle(), importContextFor(cell));
+	QCOMPARE(refs.inlineImages.size(), 1);
+	QCOMPARE(refs.inlineImages.first().src, u"first"_s);
+	const QString wrapped = u"[![**one** ![two](nested)](abc \"title\")](https://example.org) $x$"_s;
+	const ImportResult result = importMarkdown(&doc, wrapped, testStyle(), importContextFor(wrapped));
+	QCOMPARE(result.inlineImages.size(), 1);
+	const auto& image = result.inlineImages.first();
+	QCOMPARE(image.src, u"abc"_s);
+	QCOMPARE(image.title, u"title"_s);
+	QCOMPARE(image.alt, u"one two"_s);
+	QCOMPARE(image.outerHref, u"https://example.org"_s);
+	QCOMPARE(result.inlineMath.size(), 1);
 }
 
 void TestMarkdownText::imagesBecomeLinks()
