@@ -118,6 +118,7 @@ pub(crate) fn insert_summary(
         vec![],
     );
     st.messages.insert(at, msg.clone());
+    st.fresh_goal_text = None;
     if at == len {
         hub.emit_message(&s.id, &msg);
     } else {

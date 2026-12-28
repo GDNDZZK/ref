@@ -86,6 +86,8 @@ pub struct SessionState {
     pub model_explicit: bool,
     pub(crate) history_barrier: bool,
     pub(crate) text_base: Arc<crate::store::TextBase>,
+    /// Window, summary ID, prompt ID and binding of a new text-only RPC prompt.
+    pub(crate) fresh_goal_text: Option<(u64, Option<String>, String, [u8; 32])>,
     /// 0-based sequence index of `messages[0]` in the persisted transcript.
     pub window_start_seq: u64,
     /// Persist the session row even when `messages` is empty (used when stashing empty sessions).
@@ -135,6 +137,7 @@ impl Session {
                 window_start_seq: 0,
                 history_barrier: false,
                 text_base: crate::store::TextBase::fresh(),
+                fresh_goal_text: None,
                 force_persist: false,
             }),
         })

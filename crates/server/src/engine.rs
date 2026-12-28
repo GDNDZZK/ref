@@ -122,6 +122,7 @@ pub(crate) fn submit_prompt(
         if !live(hub, s, &st) {
             return Err("Session is no longer available.".into());
         }
+        crate::goal::remember_fresh_text(&mut st, &msg);
         submit_locked(hub, s, &mut st, msg)
     };
     crate::ops::persist(hub, s);
@@ -187,6 +188,11 @@ pub(crate) fn remove_queued(
             return None;
         }
         let removed = st.queue.remove(index)?;
+        if let Some((_, _, id, _)) = &st.fresh_goal_text
+            && *id == removed.id
+        {
+            st.fresh_goal_text = None;
+        }
         emit_queue(hub, s, &st);
         removed
     };
