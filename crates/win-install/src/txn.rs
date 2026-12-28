@@ -418,11 +418,50 @@ pub fn cache(root: &Locked, work: Workspace) -> R<()> {
     persist(root, &mut state)
 }
 
+fn stage_bytes(package_bytes: u64, current: Option<&Manifest>) -> R<u64> {
+    let helper = match current {
+        None => 0,
+        Some(m) => match m.items.get(&fs::parse_rel("ref-server.exe")?) {
+            Some(Item::File(f)) => f.bytes,
+            _ => return Err(recovery()),
+        },
+    };
+    package_bytes.checked_add(helper).ok_or_else(recovery)
+}
+
+fn budget(pkg: &Package, prior: Option<&Manifest>) -> R<u64> {
+    // Simulate even unchanged items as replacements. Max-width numeric IDs dominate
+    // any subsequently observed ID. The rollback state includes both complete trees.
+    let wide = FileId { volume: u64::MAX, id: [u8::MAX; 16] };
+    let placeholder = FileRec { id: wide, bytes: u64::MAX, sha256: Digest([0; 32]) };
+    let mut items = BTreeMap::new();
+    for dir in &pkg.dirs { items.insert(dir.clone(), Item::Dir(wide)); }
+    for f in &pkg.files { items.insert(f.path.clone(), Item::File(placeholder.clone())); }
+    let candidate = Manifest { generation: u64::MAX, spec: pkg.spec.clone(), items };
+    let mut paths: BTreeSet<_> = candidate.items.keys().collect();
+    if let Some(old) = prior { paths.extend(old.items.keys()); }
+    let ops = paths.into_iter().map(|path| Op {
+        path: path.clone(), before: prior.and_then(|m| m.items.get(path)).cloned(),
+        after: candidate.items.get(path).cloned(), absent: false,
+    }).collect();
+    let mut upper = State::initial(Id([0; 16]));
+    upper.seq = u64::MAX;
+    upper.current = prior.cloned();
+    upper.pending = Some(Txn {
+        tx_id: Id([0; 16]), generation: u64::MAX, spec: pkg.spec.clone(),
+        old_display: prior.map_or(pkg.spec.display_version.as_str(), Manifest::version).into(),
+        directory: Some(wide), new: Some(wide), old: Some(wide),
+        archive: Some(placeholder.clone()), updater: Some(placeholder),
+        candidate: Some(candidate), ops,
+    });
+    store::check_budget(&upper)?;
+    stage_bytes(pkg.files.iter().map(|f| f.bytes).sum(), prior)
+}
+
 fn stage(root: &Locked, state: &mut State, work: &Workspace, pkg: &Package) -> R<Txn> {
     let mut tx = state.pending(work.tx_id)?.clone();
     let dir = tx.directory(root)?;
-    let required_bytes = pkg.files.iter().map(|f| f.bytes).sum::<u64>()
-        + pkg.files.iter().find(|f| f.path.as_str() == "ref-server.exe").map_or(0, |f| f.bytes);
+    let required_bytes = budget(pkg, state.current.as_ref())?;
     if fs::free_space(&dir)? < required_bytes {
         return Err(MaintenanceError::new(ErrorKind::Capacity, "work"));
     }
@@ -1009,13 +1048,24 @@ fn manifest_bytes(pkg: &Package) -> R<Vec<u8>> {
         .map_err(|_| MaintenanceError::new(ErrorKind::InvalidPackage, "manifest"))
 }
 
+fn archive_digest(mut file: &File) -> R<Digest> {
+    let len = file.metadata()?.len();
+    let invalid = || MaintenanceError::new(ErrorKind::InvalidPackage, "archive");
+    if !(1..=package::MAX_ARCHIVE_BYTES).contains(&len) { return Err(invalid()) }
+    file.rewind()?;
+    let mut hash = Sha256::new();
+    if io::copy(&mut file.take(len), &mut hash)? != len { return Err(invalid()) }
+    Ok(Digest(hash.finalize().into()))
+}
+
 pub fn write_manifest(archive: &Path, out: &Path, target: String, tag: String, version: String) -> R<()> {
     let source = required(archive, Mode::Read).map_err(field("archive"))?;
     let spec = PackageSpec {
         archive_name: filename(archive)?.into(), tag, target, display_version: version,
-        archive_sha256: digest(source.file())?,
+        archive_sha256: archive_digest(source.file())?,
     };
     let pkg = package::inspect(source.file(), &spec)?;
+    budget(&pkg, None)?;
     let bytes = manifest_bytes(&pkg)?;
     let dir = required(out.parent().ok_or_else(identity_error)?, Mode::Read).map_err(field("manifest"))?;
     if !dir.empty()? { return Err(MaintenanceError::new(ErrorKind::Conflict, "manifest")) }
@@ -1040,7 +1090,7 @@ fn init_from_setup(archive: &Path, manifest: &Path, uninstall: &Path, created: b
     if spec.target != TARGET || spec.archive_name != filename(archive)? { return Err(invalid()) }
     let pkg = package::inspect(source.file(), &spec)?;
     if manifest_bytes(&pkg)? != bytes { return Err(invalid()) }
-    let unpacked: u64 = pkg.files.iter().map(|f| f.bytes).sum();
+    let unpacked = budget(&pkg, None)?;
     if fs::free_space(&app)? < unpacked + source.file().metadata()?.len() + 2 * store::SLOT_BYTES as u64 {
         return Err(MaintenanceError::new(ErrorKind::Capacity, "app"));
     }
@@ -1226,6 +1276,18 @@ mod tests {
         drop(directory);
         assert!(reclaim(&parent, &name, &expected_dir).unwrap());
         assert!(reclaim(&parent, &name, &expected_dir).unwrap());
+    }
+
+    #[test]
+    fn reserve_before_staging() {
+        let old = manifest(&[("ref-server.exe", test_file(7))]);
+        assert_eq!(stage_bytes(10, None).unwrap(), 10);
+        assert_eq!(stage_bytes(10, Some(&old)).unwrap(), 11);
+        assert!(stage_bytes(u64::MAX, Some(&old)).is_err());
+        let prefix = format!("{}/", "文".repeat(240)).repeat(4);
+        let dirs = (0..4000).map(|n| fs::parse_rel(&format!("{prefix}{n}")).unwrap()).collect();
+        let pkg = Package { spec: old.spec.clone(), dirs, files: vec![] };
+        assert_eq!(budget(&pkg, None).unwrap_err().kind, ErrorKind::Capacity);
     }
 
     #[test]

@@ -213,6 +213,25 @@ pub(crate) const SLOT_BYTES: usize = 16 * 1024 * 1024;
 const HEADER: usize = 48;
 const MAGIC: &[u8; 8] = b"REFOWN01";
 
+/// Count using the exact persisted serde representation, without materializing large JSON.
+pub(crate) fn check_budget(upper: &State) -> R<()> {
+    struct Counter(usize);
+    impl Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    let mut count = Counter(HEADER + 32);
+    serde_json::to_writer(&mut count, upper).map_err(|_| recovery())?;
+    // Leave room for the bounded diagnostic and phase names in the final decision.
+    if count.0 > SLOT_BYTES - 65536 {
+        return Err(MaintenanceError::new(ErrorKind::Capacity, "state"));
+    }
+    Ok(())
+}
+
 fn frame(state: &State) -> R<Vec<u8>> {
     let body = serde_json::to_vec(state).map_err(|_| recovery())?;
     if body.len() > SLOT_BYTES - HEADER - 32 {
@@ -301,12 +320,11 @@ pub(crate) fn guard(owner: &Identity) -> R<()> {
     }
 }
 
-fn write_slot(mut file: &File, state: &State, index: usize) -> R<()> {
-    let bytes = frame(state)?;
+fn write_slot(mut file: &File, bytes: &[u8], id: Id, index: usize) -> R<()> {
     file.seek(SeekFrom::Start(0))?;
-    file.write_all(&bytes)?;
+    file.write_all(bytes)?;
     file.sync_all()?;
-    let got = read_slot(file, state.install_id, index)?.ok_or_else(recovery)?;
+    let got = read_slot(file, id, index)?.ok_or_else(recovery)?;
     if frame(&got)? != bytes {
         return Err(recovery());
     }
@@ -322,7 +340,7 @@ pub(crate) fn create_slot(control: &Node, install: Id, index: usize) -> R<FileId
     for _ in 0..SLOT_BYTES / 65536 {
         file.write_all(&[0; 65536])?;
     }
-    write_slot(file, &initial, index)?;
+    write_slot(file, &frame(&initial)?, install, index)?;
     Ok(node.id())
 }
 
@@ -342,10 +360,11 @@ pub(crate) fn persist(root: &Locked, state: &mut State) -> R<()> {
     state.validate()?;
     let index = (state.seq % 2) as usize;
     state.seq = state.seq.checked_add(1).ok_or_else(recovery)?;
+    let bytes = frame(state)?;
     let node = slot(&root.owner, index, Mode::SlotWrite)?;
     // An uncertain commit is never converted into a rollback in this process.
     root.poisoned.store(true, Ordering::Release);
-    write_slot(node.file(), state, index)?;
+    write_slot(node.file(), &bytes, state.install_id, index)?;
     root.poisoned.store(false, Ordering::Release);
     Ok(())
 }
