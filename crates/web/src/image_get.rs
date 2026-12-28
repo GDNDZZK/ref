@@ -2,6 +2,7 @@
 //! HTTP can bind a cookie and redeem a lease, never create or extend one.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry as MapEntry;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -93,6 +94,7 @@ struct Grant {
 }
 
 struct Entry {
+    // Latest decision in request order. No version at that order means no grant.
     committed: u64,
     version: Option<Grant>,
     _slot: OwnedSemaphorePermit,
@@ -100,6 +102,7 @@ struct Entry {
 
 struct BindCode {
     key: Arc<Key>,
+    order: u64,
     expires: Instant,
     _slot: OwnedSemaphorePermit,
 }
@@ -165,7 +168,9 @@ impl Tunnel {
         self.entries
             .get_key_value(&generation.key)
             .is_some_and(|(key, entry)| {
-                Arc::ptr_eq(key, &generation.key) && generation.order >= entry.committed
+                Arc::ptr_eq(key, &generation.key)
+                    && (generation.order > entry.committed
+                        || (generation.order == entry.committed && entry.version.is_some()))
             })
     }
 
@@ -361,6 +366,33 @@ impl ImageStore {
             .is_some_and(|t| t.current(generation))
     }
 
+    /// Record an explicit upstream refusal without retiring newer in-flight requests.
+    pub(crate) fn deny(&self, generation: &Generation) -> bool {
+        let mut tunnels = self.tunnels.lock().unwrap();
+        let Some(tunnel) = tunnels.get_mut(&generation.scope.0) else {
+            return false;
+        };
+        let MapEntry::Occupied(entry) = tunnel.entries.entry(generation.key.clone()) else {
+            return false;
+        };
+        if !Arc::ptr_eq(entry.key(), &generation.key) {
+            return false;
+        }
+        // Even a late refusal retires older codes, not those of a newer grant.
+        tunnel.codes.retain(|_, code| {
+            code.order > generation.order || !Arc::ptr_eq(&code.key, &generation.key)
+        });
+        let entry = entry.into_mut();
+        if generation.order <= entry.committed {
+            return false;
+        }
+        entry.committed = generation.order;
+        if let Some(grant) = entry.version.take() {
+            tunnel.objects.remove(&grant.object);
+        }
+        true
+    }
+
     /// Called only on a permit-limited blocking worker. No decoding, hashing of
     /// image data, or async I/O while holding the registry lock.
     pub(crate) fn prepare(
@@ -419,6 +451,7 @@ impl ImageStore {
         }
         let code = BindCode {
             key: generation.key.clone(),
+            order: generation.order,
             expires: now + BIND_TTL,
             _slot: slot(&self.codes, 1)?,
         };
@@ -680,14 +713,26 @@ mod tests {
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 
     fn request(store: &ImageStore, scope: &Scope, part: usize) -> PendingImage {
-        let image = format!("mid:{part}:0");
+        image_request(store, scope, part, None)
+    }
+
+    fn image_request(
+        store: &ImageStore,
+        scope: &Scope,
+        part: usize,
+        digest: Option<&str>,
+    ) -> PendingImage {
+        let image = match digest {
+            Some(digest) => format!("mid:m{part}:{digest}"),
+            None => format!("mid:{part}:0"),
+        };
         PendingImage {
             id: 1,
             scope: scope.clone(),
             generation: store
                 .generation(scope, "sid", &image, "mid", Some(part))
                 .unwrap(),
-            markdown: false,
+            markdown: digest.is_some(),
             retry: false,
             deadline: Instant::now() + Duration::from_secs(60),
         }
@@ -748,20 +793,61 @@ mod tests {
     fn late_or_out_of_order_work_cannot_revive_a_generation() {
         let store = ImageStore::new();
         let scope = store.open(ORIGIN.into(), false);
-        let older = request(&store, &scope, 0);
-        let other_part = request(&store, &scope, 1);
-        let newer = request(&store, &scope, 0);
+        let digest = "a".repeat(64);
+        let next = || image_request(&store, &scope, 0, Some(&digest));
+        let other_part = image_request(&store, &scope, 1, Some(&digest));
+        let other_digest = image_request(&store, &scope, 0, Some(&"b".repeat(64)));
+        store.prepare(&other_part, png()).unwrap();
+        store.prepare(&other_digest, png()).unwrap();
+
+        // A newer success wins even if the older response is a refusal.
+        let older = next();
+        let newer = next();
         let link = store.prepare(&newer, png()).unwrap();
+        assert!(!store.deny(&older.generation));
+        assert!(store.current(&newer.generation));
         assert!(matches!(
             store.prepare(&older, png()),
             Err(ImageError::Unbound)
         ));
-        store.invalidate(&scope, Some("sid"), Some("mid"), Some(0));
-        let again = request(&store, &scope, 0);
-        assert!(!store.current(&newer.generation));
+
+        // A refusal retires committed and in-flight work through its own order.
+        let late = next();
+        let denied = next();
+        let pending = next();
+        assert!(store.deny(&denied.generation));
+        assert!(!store.deny(&denied.generation));
+        store.prune(Instant::now());
+        {
+            let mut tunnels = store.tunnels.lock().unwrap();
+            let tunnel = tunnels.get_mut(&scope.0).unwrap();
+            assert!(!tunnel.objects.contains_key(&link.object));
+            assert!(tunnel.bind(&link.bind, ORIGIN, Instant::now()).is_none());
+        }
+        for stale in [&newer, &late, &denied] {
+            assert!(!store.current(&stale.generation));
+            assert!(matches!(store.prepare(stale, png()), Err(ImageError::Unbound)));
+        }
         assert!(store.current(&other_part.generation));
-        assert_ne!(store.prepare(&again, png()).unwrap().object, link.object);
+        assert!(store.current(&other_digest.generation));
+        assert!(store.current(&pending.generation));
+        let fresh = store.prepare(&pending, png()).unwrap();
+        assert_ne!(fresh.object, link.object);
+        assert!(!store.deny(&denied.generation));
+        assert!(store.current(&pending.generation));
+
+        // Before the replacement's first commit, only Arc identity distinguishes it.
+        let retired = next();
+        store.invalidate(&scope, Some("sid"), Some("mid"), Some(0));
+        assert!(!store.deny(&retired.generation));
+        let again = next();
+        assert!(!store.deny(&retired.generation));
+        assert!(!store.current(&retired.generation));
+        assert!(!store.current(&other_digest.generation));
+        assert!(store.current(&other_part.generation));
+        assert_ne!(store.prepare(&again, png()).unwrap().object, fresh.object);
         store.close(&scope);
+        assert!(!store.deny(&again.generation));
         assert!(!store.current(&again.generation));
         assert!(!store.current(&other_part.generation));
     }

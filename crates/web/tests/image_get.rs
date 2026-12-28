@@ -104,6 +104,20 @@ impl Tab {
         .await;
     }
 
+    async fn reject(&mut self, id: u64, code: &str, expected: &str) {
+        self.send(json!({
+            "kind":"response", "id":id, "ok":false,
+            "code":code, "error":"sensitive-source-path"
+        }))
+        .await;
+        let denied = self.receive().await;
+        assert_eq!(denied["id"], id);
+        assert_eq!(denied["ok"], false);
+        assert_eq!(denied["code"], expected);
+        assert!(denied["result"].is_null());
+        assert!(!denied.to_string().contains("sensitive-source-path"));
+    }
+
     async fn receive(&mut self) -> Value {
         let text = self.page.next_text().await;
         assert!(!text.contains("\"data\""));
@@ -333,15 +347,7 @@ async fn invalidations_and_late_frames() {
     assert_eq!(late["code"], "preview_unbound");
     assert!(late["result"]["image"].is_null());
     tab.ask(4, &markdown(), false).await;
-    tab.send(json!({
-        "kind":"response", "id":4, "ok":false,
-        "code":"preview_permission", "error":"sensitive-source-path"
-    }))
-    .await;
-    let denied = tab.receive().await;
-    assert_eq!(denied["ok"], false);
-    assert_eq!(denied["code"], "preview_permission");
-    assert!(!denied.to_string().contains("sensitive-source-path"));
+    tab.reject(4, "preview_permission", "preview_permission").await;
     let replaced = tab.link(5, &markdown(), GIF, false).await;
     assert_ne!(replaced.path(), link.path());
     let tag = first(replaced.get(&web, &cookie), GIF).await;
@@ -356,6 +362,71 @@ async fn invalidations_and_late_frames() {
     tab.ask(6, STORED, false).await;
     tab.answer(6, b"<svg/>").await;
     assert_eq!(tab.receive().await["code"], "preview_invalid_image");
+}
+
+#[tokio::test]
+async fn deny_without_broadcast_revokes_old_links() {
+    let env = Env::new("images-deny");
+    let (web, listener) = start(&env, &[]).await;
+    let mut tab = Tab::open(&web, &listener, false).await;
+    let image = markdown();
+    let neighbor = format!("message:m0:{}", "b".repeat(64));
+    let mut link = tab.link(2, &image, GIF, false).await;
+    let cookie = link.bind(&web).await;
+    let mut tag = first(link.get(&web, &cookie), GIF).await;
+
+    for (id, code) in [
+        (10, "preview_permission"),
+        (20, "preview_unbound"),
+        (30, ref_proto::ERR_READ_ONLY),
+    ] {
+        let unused = tab.link(id, &image, GIF, false).await;
+        assert_eq!(unused.path(), link.path());
+        let other = tab.link(id + 1, &neighbor, GIF, false).await;
+        let other_tag = first(other.get(&web, &cookie), GIF).await;
+
+        // The later request has the smaller RPC id and is refused first.
+        tab.ask(id + 3, &image, false).await;
+        tab.ask(id + 2, &image, false).await;
+        tab.reject(id + 2, code, code).await;
+        deny(link.get(&web, &cookie)).await;
+        deny(link.get(&web, &cookie).header("If-None-Match", tag.as_str())).await;
+        deny(unused.post(&web)).await;
+        revalidate(other.get(&web, &cookie), &other_tag).await;
+        assert_eq!(other.bind(&web).await, cookie);
+
+        tab.answer(id + 3, GIF).await;
+        let late = tab.receive().await;
+        assert_eq!(late["id"], id + 3);
+        assert_eq!(late["ok"], false);
+        assert_eq!(late["code"], "preview_unbound");
+        assert!(late["result"].is_null());
+        deny(link.get(&web, &cookie).header("If-None-Match", tag.as_str())).await;
+
+        let fresh = tab.link(id + 4, &image, GIF, false).await;
+        assert_ne!(fresh.path(), link.path());
+        let req = fresh.get(&web, &cookie).header("If-None-Match", tag.as_str());
+        let fresh_tag = first(req, GIF).await;
+        assert_ne!(fresh_tag, tag);
+        link = fresh;
+        tag = fresh_tag;
+    }
+
+    // The newer success commits first. Only the pre-refusal code is retired.
+    tab.ask(41, &image, false).await;
+    let newer = tab.link(40, &image, GIF, false).await;
+    assert_eq!(newer.path(), link.path());
+    tab.reject(41, "preview_permission", "preview_unbound").await;
+    deny(link.post(&web)).await;
+    assert_eq!(first(newer.get(&web, &cookie), GIF).await, tag);
+    revalidate(newer.get(&web, &cookie), &tag).await;
+    assert_eq!(newer.bind(&web).await, cookie);
+
+    for (id, code) in [(42, "preview_busy"), (43, "preview_timeout")] {
+        tab.ask(id, &image, false).await;
+        tab.reject(id, code, code).await;
+        revalidate(newer.get(&web, &cookie), &tag).await;
+    }
 }
 
 #[tokio::test]
@@ -376,6 +447,14 @@ async fn origin_and_tls() {
         let wrong_port = format!("{scheme}://{LOOPBACK}:1");
         let post = || web.http.post(&bind).header("Origin", web.origin());
         deny(web.http.post(&bind).json(&body)).await;
+        deny(
+            web.http
+                .post(&bind)
+                .header("Origin", "null")
+                .header("Sec-Fetch-Site", "same-origin")
+                .json(&body),
+        )
+        .await;
         deny(
             web.http
                 .post(&bind)
