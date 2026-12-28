@@ -525,6 +525,10 @@ begin
   end;
 end;
 
+#ifdef GitFixture
+procedure GitCheckLongPath(Path: String); forward;
+#endif
+
 // For new directories the filesystem also requires emptiness at disposition.
 procedure GitRemoveOwned(Path, Expected: String; Directory: Boolean; Digest: String);
 var
@@ -540,6 +544,9 @@ begin
     H := GitOpenExistingItem(Path, GitDelete or GitReadAttributes, GitShareRead, Info);
     try
       if GitID(Info) <> Expected then GitUnsafe(Path);
+#ifdef GitFixture
+      GitCheckLongPath(Path);
+#endif
       GitDispose(H, Path);
     finally
       GitRelease(H);
@@ -748,6 +755,41 @@ begin
   Result := Compared - GitEqual;
 end;
 
+function GitLongName(const Found: TGitFindData): String;
+var
+  I: Integer;
+begin
+  Result := '';
+  for I := 0 to 259 do begin
+    if Found.Name[I] = 0 then Break;
+    Result := Result + Chr(Found.Name[I]);
+  end;
+end;
+
+// An ID survives a case-only rename. With the path pinned, query each actual
+// long name, never the short alias or the spelling passed to CreateFileW.
+procedure GitCheckLongPath(Path: String);
+var
+  Found: TGitFindData;
+  H: NativeInt;
+  Name: String;
+begin
+  while Length(Path) > 3 do begin
+    H := GitFindFirst(Path, Found);
+    if H = -1 then GitWinError(Path, DLLGetLastError);
+    try
+      Name := GitLongName(Found);
+      if GitOrder(Name, ExtractFileName(Path), False) <> 0 then begin
+        Log('PortableGit long name changed: ' + AddBackslash(ExtractFileDir(Path)) + Name);
+        GitUnsafe(Path);
+      end;
+    finally
+      if not GitFindClose(H) then GitWinError(Path, DLLGetLastError);
+    end;
+    Path := ExtractFileDir(Path);
+  end;
+end;
+
 procedure GitCheckName(Name: String);
 var
   Stem: String;
@@ -773,11 +815,7 @@ var
   Name: String;
   I: Integer;
 begin
-  Name := '';
-  for I := 0 to 259 do begin
-    if Found.Name[I] = 0 then Break;
-    Name := Name + Chr(Found.Name[I]);
-  end;
+  Name := GitLongName(Found);
   if (Name = '.') or (Name = '..') then Exit;
   GitCheckName(Name);
   if (Found.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then GitUnsafe(Name);
@@ -909,6 +947,7 @@ var
 begin
   try
     GitPinPath(Tree, ExpectedRootID, Locks);
+    GitCheckLongPath(Tree);
     GitCheckStreams(Tree, True);
     Remaining := GitUnpackedBytes;
     Remaining := Remaining + GitPostBytes;
@@ -1012,7 +1051,7 @@ end;
 function OnExtract(const ArchiveName, FileName: String; const Progress, ProgressMax: Int64): Boolean;
 begin
   Result := GitProgress('extract', Progress, ProgressMax);
-  if not GitExtractReported and (Progress > 0) then begin
+  if not GitExtractReported and (Progress > 0) and (Progress < ProgressMax) then begin
     GitExtractReported := True;
     try
       GitFixtureBarrier('extract');
@@ -1129,8 +1168,10 @@ begin
     Action := GitOpenExistingItem(Path, GitDelete or GitReadAttributes, GitShareRead, Info);
     try
       GitMatchFile(Item, Path, Info);
+      GitCheckLongPath(Path);
       if Destination = '' then GitDispose(Action, Path)
       else begin
+        GitCheckLongPath(ExtractFileDir(Destination));
         GitRename(Action, Destination);
         Item.Moved := True;
         Item.FinalID := Item.SourceID;
@@ -1251,6 +1292,7 @@ begin
     // The install preflight checked the private NTFS parent. Never put this
     // tree under {tmp}: Inno recursively cleans {tmp} even after cancellation.
     GitPinPath(Parent, ParentID, Locks);
+    GitCheckLongPath(Parent);
     Stage.Root := GitNewDirectory(Parent);
     Stage.PrivateID := GitPin(Stage.Root, '', Locks);
     if GitEmptyTarget(Stage.Root) <> Stage.PrivateID then GitUnsafe(Stage.Root);
@@ -1263,6 +1305,8 @@ begin
         GetExceptionMessage);
     end;
     if GitExtractCancelled then GitReportCancellation;
+    if not GitExtractReported then
+      RaiseException('GitFixture: missing intermediate extraction progress');
     if not GitProgress('init', 0, 0) then GitReportCancellation;
     GitFixtureBarrier('before-bind');
     GitBindSource(Stage);
@@ -1363,6 +1407,7 @@ begin
   try
     GitPinPath(ExtractFileDir(Stage.Root), Stage.ParentID, Locks);
     Destination := GitPinParents(Stage, Rel, True, Locks);
+    GitCheckLongPath(ExtractFileDir(Destination));
     if not CreateDir(Destination) then GitUnsafe(Destination);
     Stage.Pending[Index].CreatedFinal := True;
     Stage.Pending[Index].FinalID := GitPin(Destination, '', Locks);
