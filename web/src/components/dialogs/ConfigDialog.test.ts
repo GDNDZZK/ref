@@ -1,12 +1,13 @@
+import { isDeepStrictEqual } from 'node:util'
 import { flushPromises, mount } from '@vue/test-utils'
-import { createPinia, setActivePinia } from 'pinia'
+import { createPinia, disposePinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readConfig } from '../../config/configPreview.ts'
 import { parseJsonc } from '../../config/jsonc.ts'
 import { coversUnpickedChild, nextKnownPaths, reviewPreview } from '../../config/subscriptionEdits.ts'
 import { highlight, type Highlighted } from '../../highlight/highlighter.ts'
 import { createAppI18n } from '../../i18n/index.ts'
-import { RefError, RefResponseError } from '../../net/connection.ts'
+import { RefConnection, RefError, RefResponseError } from '../../net/connection.ts'
 import { PROTOCOL_VERSION } from '../../proto/generated'
 import type {
   ConfigChange,
@@ -1135,6 +1136,224 @@ describe('ConfigDialog', () => {
     expect(wrapper.text()).not.toContain('Undo reset')
     wrapper.unmount()
   })
+
+  // Drive the real store/API, including response provenance and the pre-send access gate.
+  function startSaveWire() {
+    const sockets: SaveSocket[] = []
+    const sent: Record<string, unknown>[] = []
+    const seen = new Set<number>()
+    class SaveSocket {
+      onopen?: () => void
+      onmessage?: (event: { data: string }) => void
+      onclose?: (event: { code: number; reason: string }) => void
+
+      constructor() {
+        sockets.push(this)
+      }
+
+      send(raw: string): void {
+        sent.push(JSON.parse(raw) as Record<string, unknown>)
+      }
+
+      close(): void {
+        this.onclose?.({ code: 1000, reason: 'closed' })
+      }
+    }
+
+    vi.stubGlobal('WebSocket', SaveSocket)
+    const connection = useConnectionStore()
+    connection.start('ws://direct/ws', '/work', { direct: true })
+    const socket = sockets[0]!
+    socket.onopen!()
+
+    function idle(): void {
+      expect(sockets.length).toBe(1)
+      expect(connection.state).toBe('open')
+      expect(sent.length).toBe(0)
+    }
+
+    async function reply(expected: Record<string, unknown>, response: object): Promise<void> {
+      expect(sent.length).toBe(1)
+      const { id, ...request } = sent.shift()!
+      if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1 || seen.has(id)) {
+        throw new Error('invalid request id')
+      }
+      seen.add(id)
+      if (expected['op'] === 'hello') {
+        expect(request['op']).toBe('hello')
+        expect(request['version']).toBe(PROTOCOL_VERSION)
+      } else expect(isDeepStrictEqual(request, expected)).toBe(true)
+      socket.onmessage!({ data: JSON.stringify({ kind: 'response', id, ...response }) })
+      await flushPromises()
+      idle()
+    }
+    return { connection, idle, reply }
+  }
+
+  const refusals = [
+    { code: undefined, locked: false, reason: 'rejected' },
+    { code: null, locked: false, reason: 'rejected' },
+    { code: 'config_conflict', locked: false, reason: 'config_conflict' },
+    { code: 'config_trust_required', locked: false, reason: 'config_trust_required' },
+    { code: 'invalid_reset', locked: false, reason: 'invalid_reset' },
+    { code: 'config_stale', locked: true, reason: 'config_stale' },
+    { code: 'config_commit_unknown', locked: true, reason: 'config_commit_unknown' },
+    { code: 'config_unavailable', locked: true, reason: 'config_unavailable' },
+    { code: 'sensitive-future', locked: true, reason: 'config_commit_unknown' },
+    { code: 'attachment_missing', locked: true, reason: 'config_commit_unknown' },
+    { code: '  ', locked: true, reason: 'config_commit_unknown' },
+    { code: '', locked: true, reason: 'config_commit_unknown' }, // malformed, not codeless
+    { code: 'config_unavailable', locked: true, reason: 'config_unavailable', denied: true },
+  ]
+  it.each(refusals.flatMap((row) => [true, false].map((local) => ({ ...row, local }))))(
+    'save refusal gate uses provenance and code %#',
+    async ({ local, code, locked, reason, denied }) => {
+      const i18n = createAppI18n(['en'])
+      const { connection, reply, idle } = startSaveWire()
+      const notices = useNoticesStore()
+      const dialogs = useDialogsStore()
+      const base = '{"model":"p/a"}'
+      const draft = '{"model":"p/a","small_model":"p/b"}'
+      const corrected = draft.replace('p/b', 'p/c')
+      const file = 'ref.json'
+      const read = { op: 'get_config_files' }
+      const write = (content: string, fresh: boolean) => ({
+        op: 'save_config_file',
+        file,
+        content,
+        ...(local ? {} : { expected_revision: fresh ? 'r2' : 'r1' }),
+        release_ids: local || fresh ? [] : ['pin'],
+      })
+      const snapshot = (raw: string, revision: string) => {
+        const info = local
+          ? makeInfo({ raw_text: raw, parsed: JSON.parse(raw) })
+          : subscribed(raw, revision === 'r1' ? {} : { revision, changes: [] })
+        return { ok: true, result: { ...info, warnings: [] } }
+      }
+      let unmount: (() => void) | undefined
+      try {
+        await reply({ op: 'hello' }, {
+          ok: true,
+          result: { server_version: 'test', protocol: PROTOCOL_VERSION, cwd: '/work' },
+        })
+        const hello = connection.hello
+        dialogs.open({ kind: 'config' })
+        const wrapper = mount(ConfigDialog, { attachTo: document.body, global: { plugins: [pinia, i18n] } })
+        unmount = () => wrapper.unmount()
+        await reply(read, snapshot(base, 'r1'))
+        await wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
+        const area = () => wrapper.get('.json-pane textarea')
+        const input = () => area().element as HTMLTextAreaElement
+        const save = () => wrapper.get('.footer-actions button:last-child')
+        const saveDisabled = () => save().attributes('disabled') !== undefined
+        const discard = () => wrapper.get('.footer-actions button:first-child').trigger('click')
+        const reload = () => wrapper.get('button[aria-label="Reload profile from disk"]').trigger('click')
+        const dirty = () => wrapper.findAll('.footer-actions button').length === 2
+        const selected = () => (wrapper.get('select.profile-select').element as HTMLSelectElement).value
+        if (!local) {
+          const preview = {
+            op: 'preview_config_reset',
+            file,
+            content: base,
+            expected_revision: 'r1',
+            release_ids: [],
+            target: { kind: 'items', ids: ['pin'], draft_paths: [] },
+          }
+          const reset = async () => {
+            await wrapper.get('[role="listitem"] button').trigger('click')
+            await flushPromises()
+          }
+          if (code === 'config_unavailable' && !denied) {
+            await reset()
+            await reply(preview, { ok: false, code, error: 'sensitive-data' })
+            expect(wrapper.text().includes('sensitive-data')).toBe(false)
+          }
+          await reset()
+          await reply(preview, { ok: true, result: result(base) })
+          expect(dirty() && wrapper.text().includes('Undo reset')).toBe(true)
+        }
+        await area().setValue(draft)
+        expect(saveDisabled()).toBe(false)
+        await wrapper.get('select.profile-select').setValue('ref.json.1.bak')
+        // Only the access check changes; restore it before probing the editor's own gate.
+        const access = denied
+          ? vi.spyOn(RefConnection.prototype, 'readonly', 'get').mockReturnValue(true)
+          : undefined
+        try {
+          await wrapper.get('.prompt-bar button:last-child').trigger('click')
+          await flushPromises()
+          if (access) {
+            expect(access).toHaveBeenCalledOnce()
+            idle()
+          } else await reply(write(draft, false), { ok: false, code, error: 'sensitive-data' })
+        } finally {
+          access?.mockRestore()
+        }
+        const message = i18n.global.t(`config.editor.subscription.${reason}`)
+        expect(wrapper.get('.banner.error > span:last-child').text() === message).toBe(true)
+        expect(/sensitive-|attachment_missing/.test(wrapper.text())).toBe(false)
+        expect(wrapper.find('.prompt-bar').exists()).toBe(false)
+        expect(selected() === file && connection.hello === hello).toBe(true)
+        expect(input().value === draft && !input().disabled && dirty()).toBe(true)
+        expect(notices.notices.length).toBe(0)
+        if (locked) {
+          await shortcut('s')
+          idle()
+        }
+        expect(saveDisabled()).toBe(locked)
+        if (!local) {
+          // Undo the text edit, then the equal-value release; replay both without another request.
+          await shortcut('z')
+          expect(input().value === base && dirty()).toBe(true)
+          expect(wrapper.findAll('[role="listitem"]').length).toBe(0)
+          await shortcut('z')
+          expect(dirty()).toBe(false)
+          expect(wrapper.findAll('[role="listitem"]').length).toBe(1)
+          await shortcut('y')
+          expect(dirty()).toBe(true)
+          await shortcut('y')
+          expect(input().value === draft).toBe(true)
+          expect(saveDisabled()).toBe(locked)
+          idle()
+        }
+        if (locked) {
+          // Discard and even a failed fresh read must leave the gate closed on an edited draft.
+          for (const failedRead of [false, true]) {
+            await discard()
+            expect(!dirty() && input().value === base).toBe(true)
+            idle()
+            if (failedRead) {
+              await reload()
+              await reply(read, { ok: false, error: 'sensitive-data' })
+              expect(wrapper.text().includes('sensitive-data')).toBe(false)
+            }
+            await area().setValue(draft)
+            await shortcut('s')
+            idle()
+            expect(dirty() && saveDisabled()).toBe(true)
+          }
+          await discard()
+          await reload()
+          await reply(read, snapshot(base, 'r2'))
+        }
+        await area().setValue(corrected)
+        expect(saveDisabled()).toBe(false)
+        expect(notices.notices.length).toBe(0)
+        await shortcut('s')
+        await reply(write(corrected, locked), snapshot(corrected, 'r3'))
+        expect(!dirty() && selected() === file && dialogs.current?.kind === 'config').toBe(true)
+        expect(notices.notices.length).toBe(1)
+        expect(notices.notices[0]?.level).toBe('info')
+        expect(notices.notices[0]?.text === 'Saved ref.json — click Reload to apply').toBe(true)
+        expect(notices.notices[0]?.repeats).toBe(0)
+      } finally {
+        unmount?.()
+        connection.stop()
+        notices.clear()
+        disposePinia(pinia)
+      }
+    },
+  )
 
   it('keeps the draft writable after a codeless rejection without continuing the switch', async () => {
     const { wrapper, saveConfigFile, getConfigFiles } = await setup(subscribed())
