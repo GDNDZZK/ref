@@ -18,6 +18,7 @@ import { parseJsoncObject } from '../../config/jsonc.ts'
 import type { JsonObject } from '../../config/jsonPatch.ts'
 import { provideConfigSubEditorHost } from '../../config/subEditorState.ts'
 import {
+  coversUnpickedChild,
   draftChanges,
   equivalentDraft,
   itemsTarget,
@@ -310,6 +311,7 @@ const changes = computed(() => {
     if (!item.id) {
       for (let i = 1; i <= item.path.length; i++) {
         const pin = visiblePins.value.get(JSON.stringify(item.path.slice(0, i)))
+        if (pin?.kind === 'removed' && i < item.path.length) continue
         if (pin) {
           mark = { ...pin, kind: i === item.path.length ? item.kind : 'set', blocked: false }
           break
@@ -840,6 +842,7 @@ function validDraft(): boolean {
 function currentTarget(target: ResetTarget, before: ConfigDocument | undefined): boolean {
   if (target.kind === 'all') return true
   const list = changes.value ?? []
+  if (coversUnpickedChild(target, retained.value) || coversUnpickedChild(target, list)) return false
   const ids = new Map(list.filter((item) => item.id).map((item) => [item.id, item]))
   const paths = new Map(list.filter((item) => !item.id).map((item) => [JSON.stringify(item.path), item]))
   const hidden = retained.value.some((item) => !item.path.length)

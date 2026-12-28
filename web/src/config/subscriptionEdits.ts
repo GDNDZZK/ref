@@ -74,6 +74,21 @@ function groupKey(path: string[]): string {
   return JSON.stringify(group)
 }
 
+// A draft-only parent must not silently select an old child through another
+// spelling. Keep the literal paths for the request, including empty segments.
+export function coversUnpickedChild(target: ResetTarget, retained: readonly ConfigChange[]): boolean {
+  if (target.kind === 'all' || !target.draft_paths.length) return false
+  const ids = new Set(target.ids)
+  const parents = new Set(target.draft_paths.map(groupKey))
+  return retained.some(({ id, path }) => {
+    if (!id || ids.has(id)) return false
+    for (let i = 1; i < path.length; i++) {
+      if (parents.has(groupKey(path.slice(0, i)))) return true
+    }
+    return false
+  })
+}
+
 export function itemsTarget(changes: ConfigChange[]): ResetTarget | undefined {
   if (!changes.length) return undefined
   const ids = new Set<string>()
@@ -410,6 +425,8 @@ function reviewItems(
   const picked = new Set(target.ids)
   if (!picked.size && !target.draft_paths.length) return reject
   if (picked.size !== target.ids.length || target.draft_paths.length > MAX_CHANGES) return reject
+  const retained = [...ledger.values()].filter((item) => !previous.has(item.id!))
+  if (coversUnpickedChild(target, retained)) return reject
   const groups = new Set<string>()
   const literal = new Set<string>()
   for (const { path } of ledger.values()) {
@@ -523,6 +540,8 @@ export function reviewPreview(
   if (!preview.release_ids.every((id) => ledger.has(id))) return reject
   const previous = new Set(released)
   if (previous.size !== released.length || !released.every((id) => next.has(id))) return reject
+  if (edits.status === 'conflict' && !next.size) return reject
+  if (edits.changes.some((item) => item.blocked && !next.has(item.id!))) return reject
   for (const change of preview.changes) {
     if (!change.id) continue
     const path = ledger.get(change.id)?.path
