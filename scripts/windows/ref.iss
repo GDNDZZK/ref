@@ -1621,18 +1621,18 @@ end;
 procedure PlanGitOnlyFixture(var Plan: TInstallPlan);
 var
   Requested: TArrayOfString;
-  GitDir, Scenario: String;
+  FixtureGitCmdDir, Scenario: String;
 begin
   if Plan.WantPortable or not PathFailure('uncertain') then exit;
   if Plan.WantRefPath then Scenario := 'ref-existing-git' else Scenario := 'git-only';
   if not PathSame(Plan.RootDir, '{#FixtureRoot}\' + Scenario) then exit;
-  GitDir := Plan.RootDir + '\git\cmd';
-  if Plan.WantRefPath then Requested := [Plan.AppDir + '\.ref-setup\bin', GitDir]
-  else Requested := [GitDir];
+  FixtureGitCmdDir := Plan.RootDir + '\git\cmd';
+  if Plan.WantRefPath then Requested := [Plan.AppDir + '\.ref-setup\bin', FixtureGitCmdDir]
+  else Requested := [FixtureGitCmdDir];
   Plan.Paths := PlanPath(ReadPath(True), ReadPath(False), Requested);
   if (Length(Plan.Paths.Conflicts) <> 0) or (Length(Plan.Paths.Added) <> 1) then
     RaiseException('Expected exactly one fixture PATH increment.');
-  if not PathSame(Plan.Paths.Added[0], GitDir) then RaiseException('Expected only Git on PATH.');
+  if not PathSame(Plan.Paths.Added[0], FixtureGitCmdDir) then RaiseException('Expected only Git on PATH.');
   Log('Fixture: ' + Scenario + ' PlanPath');
 end;
 #endif
