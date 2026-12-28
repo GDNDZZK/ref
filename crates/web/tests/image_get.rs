@@ -5,7 +5,8 @@ mod common;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use common::*;
-use futures_util::SinkExt as _;
+use futures_util::future::join_all;
+use futures_util::{SinkExt as _, StreamExt as _};
 use ref_server::session::{RunHandle, Session, user_message};
 use reqwest::{RequestBuilder, Response};
 use serde::Deserialize;
@@ -354,50 +355,127 @@ async fn idle_until(tab: &mut Tab, deadline: tokio::time::Instant) {
     }
 }
 
+async fn expect_full(web: &Web, listener: &TcpListener) {
+    tokio::time::timeout(STEP_TIMEOUT, async {
+        let mut extra = Channel::sign_in_only(web.ws().await, &web.key).await.unwrap();
+        assert_eq!(extra.info["channel_control"], true);
+        assert_eq!(extra.next_close().await, (4429, "bridge busy".into()));
+        let settle = Duration::from_millis(400);
+        assert!(tokio::time::timeout(settle, listener.accept()).await.is_err());
+    })
+    .await
+    .unwrap();
+}
+
 async fn replace_while_stalled(web: &Web, listener: &TcpListener, image: &[u8], resume: bool) {
     use tokio::io::AsyncReadExt as _;
 
-    let mut tab = Tab::open(web, listener, false).await;
-    let cookie = tab.link(2, GOAL, GIF, false).await.bind(web).await;
-    let started = Instant::now();
-    let old = tab.link(3, STORED, image, false).await;
-    let tag = first(old.get(web, &cookie), image).await;
-    let mut reader = tokio::time::timeout(STEP_TIMEOUT, stalled_get(web, &old, &cookie, &tag))
-        .await
-        .unwrap();
-    revalidate(old.get(web, &cookie), &tag).await;
-    if resume {
-        tab.ask(4, STORED, false).await;
-        tab.reject(4, "attachment_missing", "attachment_missing").await;
-    } else {
-        let expires = tokio::time::Instant::now() + Duration::from_millis(old.ttl_ms);
-        idle_until(&mut tab, expires).await;
-    }
-    revoked(web, &old, &cookie, &tag).await;
-    if resume {
-        assert!(started.elapsed() < STEP_TIMEOUT);
-    }
-    let fresh = tab.link(5, STORED, GIF, true).await;
-    assert!(fresh.object != old.object);
-    let fresh_tag = first(fresh.get(web, &cookie), GIF).await;
-    assert!(fresh_tag != tag);
-    disconnect(tab).await;
-    revoked(web, &fresh, &cookie, &fresh_tag).await;
+    // Opening each page has a real key handshake. Drive both hops of earlier
+    // neighbors throughout setup and while the old HTTP reader is paused.
+    let live = async |tabs: &mut [Tab]| {
+        let sockets = tabs.iter_mut().flat_map(|tab| [&mut tab.page.ws, &mut tab.backend]);
+        join_all(sockets.map(|ws| async move {
+            loop {
+                let msg = ws.next().await.unwrap().unwrap();
+                assert!(matches!(msg, Message::Ping(_) | Message::Pong(_)));
+                ws.flush().await.unwrap();
+            }
+        }))
+        .await;
+    };
+    let mut peers = Vec::new();
+    let mut tab = loop {
+        let open = async {
+            let mut tab = Tab::open(web, listener, false).await;
+            small_rpc(&mut tab).await;
+            tab
+        };
+        let tab = tokio::select! {
+            _ = live(&mut peers), if !peers.is_empty() => unreachable!(),
+            tab = tokio::time::timeout(STEP_TIMEOUT, open) => tab.unwrap(),
+        };
+        if !resume || peers.len() == 15 {
+            break tab;
+        }
+        peers.push(tab);
+    };
 
-    let mut next = Tab::open(web, listener, false).await;
-    let same = next.link(2, STORED, GIF, false).await;
-    let other = next.link(3, "new:0:0", GIF, false).await;
-    assert!(same.scope != old.scope);
-    let new_cookie = same.bind(web).await;
-    first(same.get(web, &new_cookie), GIF).await;
-    let other_tag = first(other.get(web, &new_cookie), GIF).await;
-    revoked(web, &old, &cookie, &tag).await;
-    deny(
-        old.get(web, &new_cookie)
-            .header("If-None-Match", tag.as_str()),
-    )
-    .await;
+    let replace = async {
+        let cookie = tab.link(2, GOAL, GIF, false).await.bind(web).await;
+        let started = Instant::now();
+        let old = tab.link(3, STORED, image, false).await;
+        let tag = first(old.get(web, &cookie), image).await;
+        let reader = tokio::time::timeout(STEP_TIMEOUT, stalled_get(web, &old, &cookie, &tag))
+            .await
+            .unwrap();
+        revalidate(old.get(web, &cookie), &tag).await;
+        if resume {
+            expect_full(web, listener).await;
+            tab.ask(4, STORED, false).await;
+            tab.reject(4, "attachment_missing", "attachment_missing").await;
+        } else {
+            // This bind code has also expired; its 404 is not evidence of revocation.
+            let expires = tokio::time::Instant::now() + Duration::from_millis(old.ttl_ms);
+            idle_until(&mut tab, expires).await;
+        }
+        revoked(web, &old, &cookie, &tag).await;
+        if resume {
+            assert!(started.elapsed() < STEP_TIMEOUT);
+        }
+        let issued = Instant::now();
+        let fresh = tab.link(5, STORED, GIF, true).await;
+        assert!(fresh.object != old.object);
+        let fresh_tag = first(fresh.get(web, &cookie), GIF).await;
+        assert!(fresh_tag != tag);
+        disconnect(tab).await;
+        revoked(web, &fresh, &cookie, &fresh_tag).await;
+        assert!(issued.elapsed() < STEP_TIMEOUT);
+
+        let mut next = tokio::time::timeout(STEP_TIMEOUT, Tab::open(web, listener, false))
+            .await
+            .unwrap();
+        let same = next.link(2, STORED, GIF, false).await;
+        let other = next.link(3, "new:0:0", GIF, false).await;
+        assert!(same.scope != old.scope);
+        let new_cookie = same.bind(web).await;
+        first(same.get(web, &new_cookie), GIF).await;
+        let other_tag = first(other.get(web, &new_cookie), GIF).await;
+        revoked(web, &old, &cookie, &tag).await;
+        deny(
+            old.get(web, &new_cookie)
+                .header("If-None-Match", tag.as_str()),
+        )
+        .await;
+        (next, other, new_cookie, other_tag, reader)
+    };
+    let (next, other, new_cookie, other_tag, mut reader) = tokio::select! {
+        _ = live(&mut peers), if resume => unreachable!(),
+        result = replace => result,
+    };
     if resume {
+        // Fence any preceding upstream probe with an actual request and response
+        // on each of the same fifteen sockets before trying page seventeen again.
+        let check = async |peer: &mut Tab| {
+            let ping = json!({"id":91,"op":"ping"});
+            peer.page.send_text(&ping.to_string()).await;
+            loop {
+                match next_message(&mut peer.backend).await {
+                    Message::Ping(data) if data.len() == 8 => peer.backend.flush().await.unwrap(),
+                    Message::Text(text) => {
+                        assert!(serde_json::from_str::<Value>(&text).unwrap() == ping);
+                        break;
+                    }
+                    _ => panic!("missing neighbor RPC"),
+                }
+            }
+            let reply = json!({"kind":"response","id":91,"ok":true,"result":{}});
+            peer.send(reply.clone()).await;
+            assert!(peer.receive().await == reply);
+        };
+        tokio::time::timeout(STEP_TIMEOUT, join_all(peers.iter_mut().map(check)))
+            .await
+            .unwrap();
+        expect_full(web, listener).await;
         let mut rest = Vec::new();
         tokio::time::timeout(STEP_TIMEOUT, reader.read_to_end(&mut rest))
             .await
@@ -408,6 +486,9 @@ async fn replace_while_stalled(web: &Web, listener: &TcpListener, image: &[u8], 
     drop(reader);
     revalidate(other.get(web, &new_cookie), &other_tag).await;
     disconnect(next).await;
+    for peer in peers {
+        disconnect(peer).await;
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -417,21 +498,36 @@ async fn stop_bridge(env: &Env, web: &mut Web, stalled: bool) {
     let record = env.state_dir().join(format!("web/instances/{pid}.json"));
     assert!(record.try_exists().unwrap());
     let started = Instant::now();
+    let deadline = (started + STEP_TIMEOUT).into();
     assert!(ref_sys::terminate(pid));
-    assert!(web.wait_exit().await.success());
+    let status = tokio::time::timeout_at(deadline, web.wait_exit())
+        .await
+        .unwrap();
     let elapsed = started.elapsed();
     assert!(elapsed < STEP_TIMEOUT);
+    assert_eq!(status.code(), Some(0));
     assert!(process_gone(pid));
     assert!(!record.try_exists().unwrap());
-    let probe = tokio::net::TcpStream::connect((LOOPBACK, web.port)).await;
+    let connect = tokio::net::TcpStream::connect((LOOPBACK, web.port));
+    let probe = tokio::time::timeout_at(deadline, connect).await.unwrap();
     assert_eq!(
         probe.unwrap_err().kind(),
         std::io::ErrorKind::ConnectionRefused
     );
-    let stderr = web.stderr();
-    let warnings = stderr.matches("HTTP drain timed out").count();
+    // Exactly one child per private root. Do not accept a missing or unreadable
+    // stream as empty (Web::stderr defaults to an empty string on read errors).
+    let mut logs = std::fs::read_dir(&env.dir)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("stderr-"));
+    let stderr = std::fs::read_to_string(logs.next().unwrap().path()).unwrap();
+    assert!(logs.next().is_none() && stderr == web.stderr());
+    let http = "ref-web: HTTP drain timed out; closing remaining connections on exit\n";
+    let tabs = "ref-web: some tabs did not close in time\n";
+    let warnings = stderr.split_inclusive('\n').filter(|s| *s == http).count();
     assert_eq!(warnings, usize::from(stalled));
-    assert!(!stderr.contains("some tabs did not close"));
+    assert!(!stderr.split_inclusive('\n').any(|s| s == tabs));
+    assert!(stderr == if stalled { http } else { "" });
     eprintln!("exit ms={} http_timeouts={warnings}", elapsed.as_millis());
 }
 
@@ -456,19 +552,35 @@ async fn stop_while_stalled(env: &Env, mut web: Web, listener: &TcpListener, ima
         .await
         .unwrap();
     assert!(matches!(next_message(&mut worker.backend).await, Message::Pong(p) if p[..] == [42]));
-    stop_bridge(env, &mut web, true).await;
-    let away = u16::from(CloseCode::Away);
-    assert_eq!(tab.page.next_close().await.0, away);
-    let mut event = worker.page.next_event().await;
-    if let Event::Text(ref text) = event {
-        let frame: Value = serde_json::from_str(text).unwrap();
-        assert_eq!(frame["id"], 2);
-        assert_eq!(frame["ok"], true);
-        let link: Link = serde_json::from_value(frame["result"]["image"].clone()).unwrap();
-        assert_eq!(link.size, image.len());
-        event = worker.page.next_event().await;
-    }
-    assert!(matches!(event, Event::Close(code, _) if code == away));
+    let closes = async {
+        let away = u16::from(CloseCode::Away);
+        assert_eq!(tab.page.next_close().await.0, away);
+        let mut event = worker.page.next_event().await;
+        if let Event::Text(ref text) = event {
+            assert!(!text.contains("\"data\""));
+            let frame: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(frame.as_object().unwrap().len(), 4);
+            assert_eq!(frame["kind"], "response");
+            assert_eq!(frame["id"], 2);
+            assert_eq!(frame["ok"], true);
+            assert_eq!(frame["result"].as_object().unwrap().len(), 1);
+            let link: Link = serde_json::from_value(frame["result"]["image"].clone()).unwrap();
+            for hex in [&link.scope, &link.object, &link.bind] {
+                assert_eq!(hex.len(), 64);
+                assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+            }
+            assert_eq!(link.size, image.len());
+            assert_eq!(link.mime, "image/gif");
+            assert!((1..=30_000).contains(&link.ttl_ms));
+            event = worker.page.next_event().await;
+        }
+        assert!(matches!(event, Event::Close(code, _) if code == away));
+    };
+    tokio::time::timeout(STEP_TIMEOUT, async {
+        tokio::join!(stop_bridge(env, &mut web, true), closes);
+    })
+    .await
+    .unwrap();
 
     // Leave the reader paused until after wait_exit. Require actual truncation.
     let mut rest = Vec::new();
@@ -529,14 +641,26 @@ async fn resource_series(cold: bool) {
         revalidate(link.get(&web, &cookie), &tag).await;
         disconnect(tab).await;
         revoked(&web, &link, &cookie, &tag).await;
-        let drained = tokio::time::Instant::now();
+        // Only an external denial boundary; not the last worker or HTTP owner.
+        let revoked_at = tokio::time::Instant::now();
         eprintln!("revoked round={round}");
         if cold {
             break;
         }
         for ms in delays {
-            idle_until(&mut peer, drained + Duration::from_millis(ms)).await;
-            eprintln!("idle round={round} ms={}", drained.elapsed().as_millis());
+            let target = revoked_at + Duration::from_millis(ms);
+            while tokio::time::Instant::now() + STEP_TIMEOUT < target {
+                idle_until(&mut peer, tokio::time::Instant::now() + STEP_TIMEOUT).await;
+            }
+            tokio::time::sleep_until(target).await;
+            let sample = tokio::time::Instant::now();
+            assert!(sample >= target);
+            small_rpc(&mut peer).await;
+            eprintln!(
+                "idle round={round} target_ms={ms} late_us={} peer_us={}",
+                (sample - target).as_micros(),
+                sample.elapsed().as_micros()
+            );
         }
         let refreshed = peer.link(2, STORED, GIF, false).await;
         assert!(refreshed.scope == anchor.scope && refreshed.object == anchor.object);
@@ -1379,12 +1503,204 @@ impl Drop for Busy {
     }
 }
 
-enum V8 {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistoryPath {
+    Direct,
+    Bridge,
+    HeldReply,
+}
+
+// Only the third path has this extra hop. Hold the Hub's original response,
+// not a reconstruction. This proves pending RPC overlap, not a running worker.
+async fn relay_history(
+    listener: TcpListener,
+    target: std::net::SocketAddr,
+    token: &'static str,
+    rpc_id: u64,
+    held: tokio::sync::oneshot::Sender<()>,
+    mut release: tokio::sync::oneshot::Receiver<()>,
+) {
+    use tokio::time::{Instant, timeout, timeout_at};
+    use tokio_tungstenite::tungstenite::handshake::server::Request;
+
+    assert_eq!(rpc_id, 8);
+    assert!(target.ip().is_loopback());
+    let connect = async {
+        let (socket, peer) = listener.accept().await.unwrap();
+        assert!(peer.ip().is_loopback());
+        #[allow(clippy::result_large_err)]
+        let check = |req: &Request, response| {
+            assert!(req.uri().path() == "/");
+            assert!(req.uri().query() == Some(format!("token={token}").as_str()));
+            Ok(response)
+        };
+        let web = tokio_tungstenite::accept_hdr_async_with_config(
+            TestStream::Plain(socket),
+            check,
+            Some(wide_window()),
+        )
+        .await
+        .unwrap();
+        let stream = tokio::net::TcpStream::connect(target).await.unwrap();
+        let (hub, _) = tokio_tungstenite::client_async_with_config(
+            format!("ws://{target}/?token={token}"),
+            TestStream::Plain(stream),
+            Some(wide_window()),
+        )
+        .await
+        .unwrap();
+        (web, hub)
+    };
+    let (mut web, mut hub) = timeout(STEP_TIMEOUT, connect).await.unwrap();
+    let forward = async {
+        let mut held = Some(held);
+        let mut saved = None;
+        let mut released = false;
+        let mut hold_until = None;
+        let mut sid: Option<String> = None;
+        let mut image_key: Option<String> = None;
+        // IDs are unique even for repeated snapshots and ranges.
+        let mut expected = [
+            (1, "hello"),
+            (2, "create_session"),
+            (3, "list_sessions"),
+            (4, "attach"),
+            (16, "messages"),
+            (6, "close"),
+            (7, "list_history"),
+            (15, "attach"),
+            (17, "messages"),
+            (12, "prompt"),
+            (8, "get_image"),
+            (9, "prompt"),
+            (5, "messages"),
+            (18, "attach"),
+            (10, "remove_queued"),
+            (13, "remove_queued"),
+            (11, "undo"),
+            (14, "ping"),
+        ]
+        .into_iter();
+        let mut pending = std::collections::VecDeque::new();
+        let mut finished = false;
+        loop {
+            let step = Instant::now() + STEP_TIMEOUT;
+            let until = step.min(hold_until.unwrap_or(step));
+            let closed = timeout_at(until, async {
+                tokio::select! {
+                    result = &mut release, if !released => {
+                        result.unwrap();
+                        web.send(saved.take().unwrap()).await.unwrap();
+                        released = true;
+                        hold_until = None;
+                    }
+                    msg = web.next() => match msg.unwrap().unwrap() {
+                        Message::Text(text) => {
+                            let req: Value = serde_json::from_str(&text).unwrap();
+                            let (id, op) = expected.next().unwrap();
+                            assert!(req["id"].as_u64() == Some(id) && req["op"] == op);
+                            if id == 1 {
+                                assert!(req["version"] == 8 && req["client"] == "ref-web-test");
+                                assert!(req["token"].is_null());
+                            }
+                            if id == rpc_id {
+                                assert!(held.is_some() && pending.is_empty());
+                                assert!(req["image_id"] == image_key.as_deref().unwrap());
+                            }
+                            if !matches!(id, 1..=3 | 7 | 14) {
+                                assert!(req["session_id"] == sid.as_deref().unwrap());
+                            }
+                            if id == 9 || id == 5 {
+                                assert!(saved.is_some());
+                            }
+                            pending.push_back(id);
+                            drop(req);
+                            hub.send(Message::Text(text)).await.unwrap();
+                        }
+                        Message::Ping(_) | Message::Pong(_) => web.flush().await.unwrap(),
+                        Message::Close(None) => {
+                            assert!(expected.next().is_none());
+                            assert!(finished && released && saved.is_none() && pending.is_empty());
+                            hub.close(None).await.unwrap();
+                            return true;
+                        }
+                        _ => panic!("unexpected Web frame"),
+                    },
+                    msg = hub.next() => match msg.unwrap().unwrap() {
+                        Message::Text(text) => {
+                            let frame: Value = serde_json::from_str(&text).unwrap();
+                            let response = frame["kind"] == "response";
+                            if response {
+                                let id = frame["id"].as_u64().unwrap();
+                                assert_eq!(pending.pop_front(), Some(id));
+                                assert_eq!(frame["ok"], true);
+                                let result = &frame["result"];
+                                match id {
+                                    1 => assert_eq!(result["protocol"], 8),
+                                    2 => {
+                                        let id = result["session"]["id"].as_str().unwrap();
+                                        sid = Some(id.to_owned());
+                                    }
+                                    4 | 15 | 18 => {
+                                        let snapshot = &result["snapshot"];
+                                        assert!(snapshot["info"]["id"] == sid.as_deref().unwrap());
+                                        let mid = snapshot["messages"][0]["id"].as_str().unwrap();
+                                        image_key = Some(ref_proto::image_id(mid, 1, 0));
+                                    }
+                                    14 => finished = true,
+                                    _ => {}
+                                }
+                            }
+                            if response && frame["id"] == rpc_id {
+                                let expected = ref_proto::ImageData::new(
+                                    "image/gif", STANDARD.encode(GIF),
+                                );
+                                assert_eq!(frame.as_object().unwrap().len(), 5);
+                                assert!(frame.get("error") == Some(&Value::Null));
+                                assert!(frame["result"] == json!({"image":expected}));
+                                assert!(saved.replace(Message::Text(text)).is_none());
+                                hold_until = Some(Instant::now() + STEP_TIMEOUT);
+                                held.take().unwrap().send(()).unwrap();
+                            } else {
+                                drop(frame);
+                                web.send(Message::Text(text)).await.unwrap();
+                            }
+                        }
+                        Message::Ping(_) | Message::Pong(_) => hub.flush().await.unwrap(),
+                        _ => panic!("unexpected Hub frame or early close"),
+                    },
+                }
+                false
+            })
+            .await
+            .unwrap();
+            assert!(Instant::now() < until);
+            if closed {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = listener.accept() => panic!("second history connection"),
+        () = forward => {}
+    }
+}
+
+enum HistorySocket {
     Direct(Box<Ws>),
     Bridge(Box<Channel>),
 }
 
-impl V8 {
+struct V8<'a> {
+    path: HistoryPath,
+    socket: HistorySocket,
+    hub: &'a ref_server::Hub,
+    sid: Option<String>,
+    received_image: Option<Instant>,
+}
+
+impl V8<'_> {
     async fn rpc(&mut self, request: Value) -> Value {
         let ([reply], events) = self.exchange([request]).await;
         assert!(events.is_empty());
@@ -1394,38 +1710,169 @@ impl V8 {
     // Queue events precede their submit/remove replies. Image conversion can
     // reorder responses, so correlate the whole batch, not just the last id.
     async fn exchange<const N: usize>(&mut self, requests: [Value; N]) -> ([Value; N], Vec<Value>) {
+        self.exchange_gated(requests, None).await
+    }
+
+    async fn exchange_gated<const N: usize>(
+        &mut self,
+        requests: [Value; N],
+        mut gate: Option<(
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        )>,
+    ) -> ([Value; N], Vec<Value>) {
+        use tokio::time::{timeout, timeout_at};
+
+        let path = self.path;
         let ids = requests.each_ref().map(|r| r["id"].as_u64().unwrap());
+        let ops = requests.each_ref().map(|r| r["op"].as_str().unwrap().to_owned());
+        let gated = gate.is_some();
+        if gated {
+            assert!(path == HistoryPath::HeldReply && ids.as_slice() == [8, 9, 5]);
+        }
+        let mut release = None;
         for request in requests {
+            let id = request["id"].as_u64().unwrap();
             let text = request.to_string();
-            match self {
-                Self::Direct(ws) => ws.send(Message::text(text)).await.unwrap(),
-                Self::Bridge(page) => {
+            eprintln!("v8 {path:?} request id={id} bytes={}", text.len());
+            let send = match &mut self.socket {
+                HistorySocket::Direct(ws) => ws.as_mut().send(Message::text(text)),
+                HistorySocket::Bridge(page) => {
                     let wire = page.seal(channel::Kind::Text, text.as_bytes());
-                    page.ws.send(Message::binary(wire)).await.unwrap();
+                    page.ws.send(Message::binary(wire))
                 }
+            };
+            timeout(STEP_TIMEOUT, send).await.unwrap().unwrap();
+            if let Some((held, resume)) = gate.take() {
+                assert_eq!(id, 8);
+                timeout(STEP_TIMEOUT, held).await.unwrap().unwrap();
+                release = Some(resume);
             }
         }
         let mut replies: [Option<Value>; N] = [const { None }; N];
         let mut events = Vec::new();
+        let mut deadline = Instant::now() + STEP_TIMEOUT;
         while replies.iter().any(Option::is_none) {
-            let text = match self {
-                Self::Direct(ws) => next_text(ws).await,
-                Self::Bridge(page) => page.next_text().await,
-            };
+            let text = timeout_at(deadline.into(), async {
+                match &mut self.socket {
+                    HistorySocket::Direct(ws) => next_text(ws).await,
+                    HistorySocket::Bridge(page) => page.next_text().await,
+                }
+            })
+            .await
+            .unwrap();
+            let received = Instant::now();
+            assert!(received < deadline);
             let mut frame: Value = serde_json::from_str(&text).unwrap();
-            if frame["kind"] == "event" && frame["event"]["type"] == "queue" {
-                eprintln!("v8 queue bytes={}", text.len());
-                events.push(frame);
-                continue;
-            }
+            let fields = frame.as_object().unwrap().len();
             if frame["kind"] != "response" {
+                assert!(frame.get("id").is_none() && frame.get("result").is_none());
+                match frame["kind"].as_str() {
+                    Some("event") => {
+                        assert_eq!(fields, 3);
+                        assert!(frame["session_id"] == self.sid.as_deref().unwrap());
+                        let event = &frame["event"];
+                        match event["type"].as_str() {
+                            Some("queue") => {
+                                assert_eq!(event.as_object().unwrap().len(), 2);
+                                assert!(events.is_empty());
+                                eprintln!("v8 {path:?} queue bytes={}", text.len());
+                                events.push(frame);
+                            }
+                            Some("info") => assert!(event["info"]["id"] == frame["session_id"]),
+                            Some("closed") => assert!(ids.contains(&6)),
+                            Some("reset") => {
+                                assert!(ids.contains(&11));
+                                assert!(event["messages"] == json!([]));
+                                assert_eq!(event["total_messages"], 0);
+                            }
+                            _ => panic!("unexpected session event"),
+                        }
+                    }
+                    Some("sessions") => {
+                        assert_eq!(fields, 2);
+                        let list = frame["sessions"].as_array().unwrap();
+                        assert!(list.len() <= 1);
+                        if let Some(info) = list.first() {
+                            let id = info["id"].as_str().unwrap();
+                            let known = self.sid.get_or_insert_with(|| id.to_owned());
+                            assert!(known.as_str() == id);
+                        }
+                    }
+                    Some("history_changed") => {
+                        let change = &frame["change"];
+                        assert_eq!(change["kind"], "upserted");
+                        assert!(change["session"]["id"] == self.sid.as_deref().unwrap());
+                    }
+                    _ => panic!("unexpected history notification"),
+                }
                 continue;
             }
             let id = frame["id"].as_u64().unwrap();
             let index = ids.iter().position(|&expected| expected == id).unwrap();
             assert_eq!(frame["ok"], true);
-            eprintln!("v8 response index={index} bytes={}", text.len());
-            assert!(replies[index].replace(frame["result"].take()).is_none());
+            if id == 8 && path != HistoryPath::Direct {
+                assert_eq!(fields, 4);
+            } else {
+                assert_eq!(fields, 5);
+                assert!(frame.get("error") == Some(&Value::Null));
+            }
+            let result = frame["result"].take();
+            let keys: &[&str] = match ops[index].as_str() {
+                "hello" => &["server_version", "protocol", "instance", "cwd", "restore_offer"],
+                "create_session" => &["session"],
+                "list_sessions" => &["sessions"],
+                "attach" => &["snapshot"],
+                "get_image" => &["image"],
+                "messages" => &["messages", "more_before", "start_seq", "end_seq"],
+                "close" | "ping" => &[],
+                "list_history" => &["sessions", "total"],
+                "prompt" => &["queued", "message_id"],
+                "undo" => &["text", "images"],
+                "remove_queued" => &["removed", "text", "images"],
+                _ => panic!("unknown history response"),
+            };
+            assert_eq!(result.as_object().unwrap().len(), keys.len());
+            assert!(keys.iter().all(|key| result.get(*key).is_some()));
+            if id == 2 {
+                let id = result["session"]["id"].as_str().unwrap();
+                let known = self.sid.get_or_insert_with(|| id.to_owned());
+                assert!(known.as_str() == id);
+            }
+            if matches!(id, 5 | 16 | 17) {
+                assert_eq!(result["start_seq"], 0);
+                assert_eq!(result["end_seq"], 1);
+                assert_eq!(result["more_before"], false);
+            }
+            if id == 8 {
+                assert!(release.is_none() && self.received_image.replace(received).is_none());
+            }
+            if gated && id == 9 {
+                assert_eq!(events.len(), 1);
+                assert_eq!(result["queued"], true);
+                let mid = result["message_id"].as_str().unwrap();
+                assert!(events[0]["event"]["messages"][1]["id"] == mid);
+            }
+            eprintln!("v8 {path:?} response id={id} bytes={}", text.len());
+            assert!(replies[index].replace(result).is_none());
+            if let [None, Some(_), Some(page)] = replies.as_slice()
+                && let Some(resume) = release.take()
+            {
+                let session = self.hub.session(self.sid.as_deref().unwrap()).unwrap();
+                let mut queue = session.lock().queue.clone();
+                assert_eq!(queue.len(), 2);
+                for message in &mut queue {
+                    message.strip_image_data();
+                }
+                assert!(events[0]["event"]["messages"] == json!(queue));
+                drop(queue);
+                let mut past = session.lock().messages.clone();
+                assert_eq!(past.len(), 1);
+                past[0].strip_image_data();
+                assert!(page["messages"] == json!(past));
+                resume.send(()).unwrap();
+            }
+            deadline = Instant::now() + STEP_TIMEOUT;
         }
         (replies.map(Option::unwrap), events)
     }
@@ -1437,47 +1884,79 @@ fn check_queue(events: Vec<Value>, sid: &str, expected: &Value) {
     assert!(events[0]["event"]["messages"] == *expected);
 }
 
-async fn history_round(bridged: bool) {
+async fn history_round(path: HistoryPath) {
+    use tokio::sync::oneshot;
+    use tokio::time::{timeout, timeout_at};
+
     const TOKEN: &str = "history-test-only";
     let env = Env::new("v8-history");
     let (running, _) = real_backend(&env, TOKEN).await;
-    let url = format!("ws://{}/", running.addr);
-    let web = if bridged {
+    let listener = if path == HistoryPath::HeldReply {
+        Some(TcpListener::bind((LOOPBACK, 0)).await.unwrap())
+    } else {
+        None
+    };
+    let addr = listener
+        .as_ref()
+        .map_or(running.addr, |l| l.local_addr().unwrap());
+    let url = format!("ws://{addr}/");
+    let mut web = if path != HistoryPath::Direct {
         Some(env.start(&["--server", &url, "--token", TOKEN]).await)
     } else {
         None
     };
-    let mut client = match &web {
-        Some(web) => {
-            let ws = web
-                .try_ws_with_config(Some(web.origin()), None, Some(wide_window()))
+    let (gate, relay) = if let Some(listener) = listener {
+        let (held, ready) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        let task = tokio::spawn(relay_history(listener, running.addr, TOKEN, 8, held, wait));
+        (Some((ready, release)), Some(task))
+    } else {
+        (None, None)
+    };
+    let socket = timeout(STEP_TIMEOUT, async {
+        match &web {
+            Some(web) => {
+                let ws = web
+                    .try_ws_with_config(Some(web.origin()), None, Some(wide_window()))
+                    .await
+                    .unwrap();
+                let page = Channel::sign_in(ws, &web.key).await.unwrap();
+                assert_eq!(page.info["image_get_v1"], true);
+                HistorySocket::Bridge(Box::new(page))
+            }
+            None => {
+                let stream = tokio::net::TcpStream::connect(running.addr).await.unwrap();
+                let (ws, _) = tokio_tungstenite::client_async_with_config(
+                    format!("{url}?token={TOKEN}"),
+                    TestStream::Plain(stream),
+                    Some(wide_window()),
+                )
                 .await
                 .unwrap();
-            V8::Bridge(Box::new(Channel::sign_in(ws, &web.key).await.unwrap()))
+                HistorySocket::Direct(Box::new(ws))
+            }
         }
-        None => {
-            let stream = tokio::net::TcpStream::connect(running.addr).await.unwrap();
-            let (ws, _) = tokio_tungstenite::client_async_with_config(
-                format!("{url}?token={TOKEN}"),
-                TestStream::Plain(stream),
-                Some(wide_window()),
-            )
-            .await
-            .unwrap();
-            V8::Direct(Box::new(ws))
-        }
+    })
+    .await
+    .unwrap();
+    let mut client = V8 {
+        path,
+        socket,
+        hub: &running.hub,
+        sid: None,
+        received_image: None,
     };
     let cwd = env.dir.to_string_lossy();
     let hello = json!({
         "op":"hello", "id":1, "client":"ref-web-test", "cwd":cwd, "version":8
     });
-    eprintln!("v8 bridge={bridged}");
     assert_eq!(client.rpc(hello).await["protocol"], 8);
     let created = client
         .rpc(json!({"id":2,"op":"create_session","cwd":cwd}))
         .await;
     let sid = created["session"]["id"].as_str().unwrap();
     let sessions = client.rpc(json!({"id":3,"op":"list_sessions"})).await;
+    assert_eq!(sessions["sessions"].as_array().unwrap().len(), 1);
     assert!(sessions["sessions"][0]["id"] == sid);
 
     // One real message can exceed the nominal page budget. No wire padding.
@@ -1510,16 +1989,23 @@ async fn history_round(bridged: bool) {
             assert!(running.hub.session(sid).is_none());
             running.hub.store.flush().unwrap();
             let history = client.rpc(json!({"id":7,"op":"list_history"})).await;
+            assert_eq!(history["total"], 1);
+            assert_eq!(history["sessions"].as_array().unwrap().len(), 1);
             assert!(history["sessions"][0]["id"] == sid);
         }
-        let attached = client.rpc(attach.clone()).await;
+        let mut open = attach.clone();
+        open["id"] = (if reopened { 15 } else { 4 }).into();
+        let attached = client.rpc(open).await;
         let snapshot = &attached["snapshot"];
         assert!(snapshot["info"]["id"] == sid);
+        assert_eq!(snapshot["info"]["attached"], 1);
         assert_eq!(snapshot["total_messages"], 1);
         assert_eq!(snapshot["start_seq"], 0);
         assert!(snapshot["messages"] == expected);
         assert!(snapshot["queued"] == json!([]));
-        let page = client.rpc(range.clone()).await;
+        let mut read = range.clone();
+        read["id"] = (if reopened { 17 } else { 16 }).into();
+        let page = client.rpc(read).await;
         assert_eq!(page["start_seq"], 0);
         assert_eq!(page["end_seq"], 1);
         assert!(page["messages"] == expected);
@@ -1531,6 +2017,8 @@ async fn history_round(bridged: bool) {
     let first_prompt = json!({"id":12,"op":"prompt","session_id":sid,"text":"first"});
     let ([head], events) = client.exchange([first_prompt]).await;
     let first_item = reopened.lock().queue.front().unwrap().clone();
+    assert_eq!(head["queued"], true);
+    assert!(first_item.id != message_id);
     assert!(head["message_id"] == first_item.id);
     check_queue(events, sid, &json!([first_item]));
     let get = json!({
@@ -1538,19 +2026,39 @@ async fn history_round(bridged: bool) {
     });
     let prompt = json!({"id":9,"op":"prompt","session_id":sid,"text":text,"images":[image]});
     // Send the large prompt before asking for a large range in the other direction.
-    let ([got, queued, page], events) = client.exchange([get, prompt, range]).await;
+    let started = Instant::now();
+    let batch = client.exchange_gated([get, prompt, range], gate);
+    let limit = Duration::from_secs(60);
+    let ([got, queued, page], events) = timeout_at((started + limit).into(), batch)
+        .await
+        .unwrap();
+    assert!(started.elapsed() < limit);
     assert!(page["messages"] == expected);
     drop(page);
     drop(expected);
     if let Some(web) = &web {
         let link: Link = serde_json::from_value(got["image"].clone()).unwrap();
-        let cookie = link.bind(web).await;
-        first(link.get(web, &cookie), GIF).await;
+        for hex in [&link.scope, &link.object, &link.bind] {
+            assert_eq!(hex.len(), 64);
+            assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        }
+        assert_eq!(link.mime, "image/gif");
+        assert_eq!(link.size, GIF.len());
+        assert!((1..=30_000).contains(&link.ttl_ms));
+        let received = client.received_image.unwrap();
+        let cookie = timeout_at((received + STEP_TIMEOUT).into(), link.bind(web))
+            .await
+            .unwrap();
+        assert!(received.elapsed() < STEP_TIMEOUT);
+        timeout(STEP_TIMEOUT, first(link.get(web, &cookie), GIF))
+            .await
+            .unwrap();
     } else {
         assert!(got["image"] == json!(image));
     }
     assert_eq!(queued["queued"], true);
     let mid = queued["message_id"].as_str().unwrap();
+    assert!(mid != first_item.id && mid != message_id);
     let mut waiting = reopened.lock().queue.back().unwrap().clone();
     assert!(waiting.id == mid);
     let images = waiting.prompt_images();
@@ -1559,7 +2067,12 @@ async fn history_round(bridged: bool) {
     waiting.strip_image_data();
     let full = json!([first_item, waiting]);
     check_queue(events, sid, &full);
-    assert!(client.rpc(attach).await["snapshot"]["queued"] == full);
+    let mut final_attach = attach;
+    final_attach["id"] = 18.into();
+    let attached = client.rpc(final_attach).await;
+    assert!(attached["snapshot"]["info"]["id"] == sid);
+    assert!(attached["snapshot"]["queued"] == full);
+    drop(attached);
     drop(full);
     drop(waiting);
 
@@ -1578,19 +2091,55 @@ async fn history_round(bridged: bool) {
     let input = client.rpc(undo).await;
     assert!(input["text"] == text && input["images"] == json!([image]));
     assert!(reopened.lock().messages.is_empty());
+    // Fence duplicates through this reply only, not through an unbounded future.
+    let pong = client.rpc(json!({"id":14,"op":"ping"})).await;
+    assert!(pong == json!({}));
+    assert_eq!(reopened.lock().info.attached, 1);
+    timeout(STEP_TIMEOUT, async {
+        match &mut client.socket {
+            HistorySocket::Direct(ws) => ws.as_mut().close(None).await.unwrap(),
+            HistorySocket::Bridge(page) => {
+                #[cfg(target_os = "linux")]
+                {
+                    let close = async {
+                        assert_eq!(page.next_close().await.0, u16::from(CloseCode::Away));
+                    };
+                    tokio::join!(stop_bridge(&env, web.as_mut().unwrap(), false), close);
+                }
+                #[cfg(not(target_os = "linux"))]
+                page.ws.close(None).await.unwrap();
+            }
+        }
+        if let Some(relay) = relay {
+            relay.await.unwrap();
+        }
+        // The Hub removes the attachment in finish; a Close reply is not promised.
+        wait_until("history detach", || reopened.lock().info.attached == 0).await;
+    })
+    .await
+    .unwrap();
     drop(client);
+    #[cfg(not(target_os = "linux"))]
+    if let Some(web) = web.as_mut() {
+        // Page initiated close above. Explicit child cleanup, not a signal test.
+        web.kill_hard();
+    }
+    drop(web);
+    drop(reopened);
     running.hub.shutdown.cancel();
-    tokio::time::timeout(STEP_TIMEOUT, running.task)
-        .await
-        .unwrap()
-        .unwrap();
+    timeout(STEP_TIMEOUT, running.task).await.unwrap().unwrap();
+    // These are store barriers, not joins of every detached server thread.
+    running.hub.store.flush().unwrap();
+    running.hub.store.close().unwrap();
+    drop(running.hub);
 }
 
 #[tokio::test]
 async fn v8_history_queue_and_restored_input() {
     let _serial = LARGE_CASE.lock().await;
-    history_round(false).await;
-    history_round(true).await;
+    history_round(HistoryPath::Direct).await;
+    history_round(HistoryPath::Bridge).await;
+    history_round(HistoryPath::HeldReply).await;
 }
 
 async fn gap_links(web: &Web, a: &mut Channel, get: &Value, info: &Value) -> (Link, String) {
