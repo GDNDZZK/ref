@@ -225,6 +225,8 @@ Item {
 		Basic.ScrollView {
 			id: inputScroll
 			objectName: "composerViewport"
+			// The inner scroller handles wheels. Don't consume events it passed to the dock or grid.
+			wheelEnabled: false
 			anchors {
 				left: parent.left
 				right: parent.right
