@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/proto", "crates/config", "crates/llm", "crates/tools", "crates/mcp", "crates/sys", "crates/server", "crates/client", "crates/tui", "crates/web"]
+members = ["crates/proto", "crates/config", "crates/llm", "crates/tools", "crates/mcp", "crates/sys", "crates/server", "crates/client", "crates/tui", "crates/web", "crates/win-install"]
 
 [workspace.package]
 version = "0.3.0"
@@ -16,6 +16,10 @@ ref-mcp = { path = "crates/mcp" }
 ref-sys = { path = "crates/sys" }
 ref-client = { path = "crates/client" }
 ref-server = { path = "crates/server" }
+ref-win-install = { path = "crates/win-install" }
+rawzip = "0.5.3"
+crc32fast = "1"
+semver = "1"
 axum = { version = "0.8", features = ["ws"] }
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }

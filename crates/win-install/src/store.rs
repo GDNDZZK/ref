@@ -1,0 +1,344 @@
+//! The registry is a projection of the active generation, not an ownership database.
+use std::io::SeekFrom;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::Ordering;
+
+use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+use windows_sys::Win32::System::Registry::*;
+
+use super::*;
+use txn::{Manifest, Txn};
+
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain([0]).collect()
+}
+
+fn reg_error(code: u32) -> MaintenanceError {
+    let mut e = MaintenanceError::new(ErrorKind::Registry, "uninstall registry value");
+    e.code = Some(code as i32);
+    e
+}
+
+fn checked(code: u32) -> R<()> {
+    if code == 0 { Ok(()) } else { Err(reg_error(code)) }
+}
+
+pub(crate) struct Key(HKEY);
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        unsafe { RegCloseKey(self.0) };
+    }
+}
+
+impl Key {
+    pub fn open(write: bool) -> R<Option<Self>> {
+        let name = wide(&format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{APP_ID}_is1"));
+        let access = KEY_QUERY_VALUE | KEY_WOW64_64KEY | if write { KEY_SET_VALUE } else { 0 };
+        let mut handle = null_mut();
+        // SAFETY: the UTF-16 name lives through the call; only a successful open owns a key.
+        let code = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, name.as_ptr(), 0, access, &mut handle) };
+        if code == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        checked(code)?;
+        Ok(Some(Self(handle)))
+    }
+
+    pub fn existing(write: bool) -> R<Self> {
+        Self::open(write)?.ok_or_else(|| reg_error(ERROR_FILE_NOT_FOUND))
+    }
+
+    fn value(&self, name: &str) -> R<Option<Vec<u16>>> {
+        let mut data = vec![0u16; 32768];
+        let mut bytes = (data.len() * 2) as u32;
+        let mut kind = 0;
+        // Query the original bytes, never expand strings or repair a missing terminator.
+        let code = unsafe {
+            RegQueryValueExW(self.0, wide(name).as_ptr(), null(), &mut kind,
+                data.as_mut_ptr().cast(), &mut bytes)
+        };
+        if code == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        checked(code)?;
+        data.truncate(bytes as usize / 2);
+        if kind != REG_SZ || bytes % 2 != 0 || data.last() != Some(&0)
+            || data[..data.len() - 1].contains(&0) {
+            return Err(reg_error(13));
+        }
+        Ok(Some(data))
+    }
+
+    fn string(&self, name: &str) -> R<String> {
+        let mut data = self.value(name)?.ok_or_else(|| reg_error(ERROR_FILE_NOT_FOUND))?;
+        data.pop();
+        String::from_utf16(&data).map_err(|_| reg_error(13))
+    }
+
+    fn set(&self, name: &str, value: &str) -> R<()> {
+        let data = wide(value);
+        checked(unsafe {
+            RegSetValueExW(self.0, wide(name).as_ptr(), 0, REG_SZ, data.as_ptr().cast(),
+                (2 * data.len()) as u32)
+        })
+    }
+
+    fn flush(&self) -> R<()> {
+        checked(unsafe { RegFlushKey(self.0) })
+    }
+
+    fn location(&self) -> R<PathBuf> {
+        let raw = self.string("InstallLocation")?;
+        let location = PathBuf::from(raw.strip_suffix('\\').unwrap_or(&raw));
+        ensure(location.is_absolute())?;
+        Ok(location)
+    }
+
+    pub fn verify(&self, owner: &Identity) -> R<()> {
+        let command = self.string("UninstallString")?;
+        let quoted = format!("\"{}\"", owner.uninstaller.to_str().ok_or_else(identity_error)?);
+        ensure(self.location()?.as_os_str() == owner.app.as_os_str()
+            && self.string("DisplayName")? == "ref"
+            && (command == quoted || command == format!("{quoted} /LOG")))
+    }
+
+    pub fn anchors(&self, id: Id, hash: Digest) -> R<()> {
+        ensure(self.string("RefInstallId")? == id.to_string()
+            && self.string("RefOwnerHash")? == hash.to_string())
+    }
+
+    pub fn bind_first(&self, owner: &Identity, hash: Digest, display: &str) -> R<()> {
+        self.verify(owner)?;
+        ensure(self.string("DisplayVersion")? == display
+            && self.value("RefInstallId")?.is_none() && self.value("RefOwnerHash")?.is_none())?;
+        self.set("RefInstallId", &owner.install_id.to_string())?;
+        self.set("RefOwnerHash", &hash.to_string())?;
+        self.flush()?;
+        self.anchors(owner.install_id, hash)
+    }
+}
+
+pub(crate) fn exclude_registered(app: &Path) -> R<()> {
+    if let Some(key) = Key::open(false)? {
+        let here = app.to_str().ok_or_else(identity_error)?.trim_start_matches(r"\\?\");
+        let registered = key.location()?;
+        let other = registered.to_str().ok_or_else(identity_error)?.trim_start_matches(r"\\?\");
+        ensure(here.replace('/', "\\").trim_end_matches('\\').to_uppercase()
+            != other.replace('/', "\\").to_uppercase())?;
+    }
+    Ok(())
+}
+
+/// A strictly checked REG_SZ with one terminator has a unique UTF-16 representation.
+/// Thus storing the display string loses neither the registry type nor any raw bytes.
+pub(crate) fn display(root: &Locked, want: &str, allow_from: Option<&str>, writing: bool) -> R<()> {
+    root.recheck()?;
+    let key = Key::existing(writing)?;
+    key.verify(&root.owner)?;
+    let raw = serde_json::to_vec(&root.owner).map_err(|_| identity_error())?;
+    key.anchors(root.owner.install_id, Digest(Sha256::digest(raw).into()))?;
+    let actual = key.string("DisplayVersion")?;
+    if actual != want {
+        if !writing || allow_from != Some(actual.as_str()) {
+            return Err(reg_error(13));
+        }
+        key.set("DisplayVersion", want)?;
+    }
+    if allow_from.is_some() {
+        key.flush()?;
+        ensure(key.string("DisplayVersion")? == want)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u32)]
+pub(crate) enum Phase {
+    Installing = 1,
+    Ready,
+    Preparing,
+    Prepared,
+    Committed,
+    RolledBack,
+    Removing,
+    RemovedPayload,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct State {
+    pub seq: u64,
+    pub install_id: Id,
+    pub phase: Phase,
+    pub current: Option<Manifest>,
+    pub pending: Option<Txn>,
+    pub last: Option<Outcome>,
+    pub cache: Option<Txn>,
+    pub garbage: Option<Txn>,
+}
+
+impl State {
+    pub fn initial(install_id: Id) -> Self {
+        Self {
+            seq: 0, install_id, phase: Phase::Installing, current: None,
+            pending: None, last: None, cache: None, garbage: None,
+        }
+    }
+
+    pub fn current(&self) -> R<&Manifest> {
+        self.current.as_ref().ok_or_else(recovery)
+    }
+
+    pub fn pending(&self, id: Id) -> R<&Txn> {
+        self.pending.as_ref().filter(|tx| tx.tx_id == id).ok_or_else(recovery)
+    }
+}
+
+pub(crate) const SLOT_BYTES: usize = 16 * 1024 * 1024;
+const HEADER: usize = 48;
+const MAGIC: &[u8; 8] = b"REFOWN01";
+
+fn frame(state: &State) -> R<Vec<u8>> {
+    let body = serde_json::to_vec(state).map_err(|_| recovery())?;
+    if body.len() > SLOT_BYTES - HEADER - 32 {
+        return Err(MaintenanceError::new(ErrorKind::Capacity, "state slot"));
+    }
+    let mut data = Vec::with_capacity(HEADER + body.len() + 32);
+    data.extend(MAGIC);
+    data.extend(1u32.to_le_bytes());
+    data.extend((state.phase as u32).to_le_bytes());
+    data.extend(state.seq.to_le_bytes());
+    data.extend(state.install_id.0);
+    data.extend((body.len() as u32).to_le_bytes());
+    data.extend([0; 4]);
+    data.extend(body);
+    let sum = Sha256::digest(&data);
+    data.extend(sum);
+    Ok(data)
+}
+
+fn decode(raw: &[u8], id: Id, slot: usize) -> R<Option<State>> {
+    if raw.len() < HEADER + 32 || raw.len() > SLOT_BYTES {
+        return Ok(None);
+    }
+    let end = raw.len() - 32;
+    if Sha256::digest(&raw[..end])[..] != raw[end..] {
+        return Ok(None);
+    }
+    // A checksummed foreign schema/installation is not a torn write. Do not fall back.
+    let state: State = serde_json::from_slice(&raw[HEADER..end]).map_err(|_| recovery())?;
+    if state.install_id != id || state.seq == 0 || (state.seq - 1) % 2 != slot as u64
+        || frame(&state)? != raw {
+        return Err(recovery());
+    }
+    state.validate()?;
+    Ok(Some(state))
+}
+
+fn read_slot(mut file: &File, id: Id, slot: usize) -> R<Option<State>> {
+    if file.metadata()?.len() != SLOT_BYTES as u64 {
+        return Err(recovery());
+    }
+    file.rewind()?;
+    let mut data = vec![0; HEADER];
+    file.read_exact(&mut data)?;
+    let len = u32::from_le_bytes(data[40..44].try_into().unwrap()) as usize;
+    if len == 0 || len > SLOT_BYTES - HEADER - 32 {
+        return Ok(None);
+    }
+    data.resize(HEADER + len + 32, 0);
+    file.read_exact(&mut data[HEADER..])?;
+    decode(&data, id, slot)
+}
+
+fn select(a: Option<State>, b: Option<State>, torn_ok: bool) -> R<State> {
+    match (a, b) {
+        (Some(a), Some(b)) if a.seq.abs_diff(b.seq) == 1 => Ok(if a.seq > b.seq { a } else { b }),
+        (Some(s), None) | (None, Some(s)) if torn_ok => Ok(s),
+        _ => Err(recovery()),
+    }
+}
+
+fn slot(owner: &Identity, index: usize, mode: Mode) -> R<Node> {
+    owner.checked(&format!("owner.{index}"), owner.slots[index], false, mode)
+}
+
+pub(crate) fn read(owner: &Identity, torn_ok: bool) -> R<State> {
+    let get = |i| read_slot(slot(owner, i, Mode::SlotRead)?.file(), owner.install_id, i);
+    select(get(0)?, get(1)?, torn_ok)
+}
+
+pub(crate) fn guard(owner: &Identity) -> R<()> {
+    let state = read(owner, false)?;
+    match state.phase {
+        Phase::Ready => Ok(()),
+        Phase::Preparing => match owner.checked("writer.lock", owner.writer, false, Mode::Probe) {
+            Err(e) if e.code == Some(32) => Ok(()),
+            _ => Err(recovery()),
+        },
+        _ => Err(recovery()),
+    }
+}
+
+fn write_slot(mut file: &File, state: &State, index: usize) -> R<()> {
+    let bytes = frame(state)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    let got = read_slot(file, state.install_id, index)?.ok_or_else(recovery)?;
+    if frame(&got)? != bytes {
+        return Err(recovery());
+    }
+    Ok(())
+}
+
+pub(crate) fn create_slot(control: &Node, install: Id, index: usize) -> R<FileId> {
+    let node = fs::create(control, &format!("owner.{index}"), false)?;
+    let mut file = node.file();
+    let mut initial = State::initial(install);
+    initial.seq = index as u64 + 1;
+    // Reserve space for the largest rollback decision before publishing anything.
+    for _ in 0..SLOT_BYTES / 65536 {
+        file.write_all(&[0; 65536])?;
+    }
+    write_slot(file, &initial, index)?;
+    Ok(node.id())
+}
+
+pub(crate) fn load(root: &Locked) -> R<State> {
+    root.recheck()?;
+    read(&root.owner, false)
+}
+
+pub(crate) fn persist(root: &Locked, state: &mut State) -> R<()> {
+    if root.poisoned.load(Ordering::Acquire) {
+        return Err(recovery());
+    }
+    let active = read(&root.owner, true)?;
+    if state.seq != active.seq || state.install_id != active.install_id {
+        return Err(recovery());
+    }
+    state.validate()?;
+    let index = (state.seq % 2) as usize;
+    state.seq = state.seq.checked_add(1).ok_or_else(recovery)?;
+    let node = slot(&root.owner, index, Mode::SlotWrite)?;
+    // An uncertain commit is never converted into a rollback in this process.
+    root.poisoned.store(true, Ordering::Release);
+    write_slot(node.file(), state, index)?;
+    root.poisoned.store(false, Ordering::Release);
+    Ok(())
+}
+
+pub(crate) fn resync(root: &Locked) -> R<State> {
+    root.recheck()?;
+    let mut state = read(&root.owner, true)?;
+    let index = ((state.seq - 1) % 2) as usize;
+    let active = slot(&root.owner, index, Mode::SlotWrite)?;
+    active.file().sync_all()?;
+    drop(active);
+    if read(&root.owner, false).is_err() {
+        persist(root, &mut state)?;
+    }
+    load(root)
+}

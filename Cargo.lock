@@ -3121,6 +3121,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rawzip"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebe3170012078772481d436f07d89252ed3334a1173de1ea99247459a2931313"
+
+[[package]]
 name = "rcgen"
 version = "0.14.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3254,6 +3260,7 @@ dependencies = [
  "ref-proto",
  "ref-sys",
  "ref-tools",
+ "ref-win-install",
  "regex",
  "reqwest",
  "rusqlite",
@@ -3274,6 +3281,7 @@ name = "ref-sys"
 version = "0.3.0"
 dependencies = [
  "libc",
+ "ref-win-install",
  "windows-sys 0.61.2",
 ]
 
@@ -3374,6 +3382,22 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "ref-win-install"
+version = "0.3.0"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "rand 0.9.5",
+ "rawzip",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "windows-core",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -1,0 +1,36 @@
+[package]
+name = "ref-win-install"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+maint-cli = []
+
+[[bin]]
+name = "ref-maint"
+path = "src/bin/ref-maint.rs"
+required-features = ["maint-cli"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ref_setup_fixture)"] }
+
+[target.'cfg(windows)'.dependencies]
+crc32fast.workspace = true
+flate2.workspace = true
+rand.workspace = true
+rawzip.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+windows-core = "0.62.2"
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation", "Win32_Globalization", "Win32_Storage_FileSystem",
+    "Win32_Security", "Win32_Security_Authorization", "Win32_System_Registry",
+    "Win32_System_Threading", "Win32_System_IO", "Win32_System_SystemServices",
+    "Win32_System_WindowsProgramming", "Wdk_Foundation", "Wdk_Storage_FileSystem",
+    "Win32_UI_Shell", "Win32_System_Com",
+    "Wdk_System_SystemServices",
+] }
