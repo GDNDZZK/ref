@@ -797,6 +797,8 @@
         "resetField": "重置整个字段",
         "resetAll": "全部重置",
         "resetBlocked": "重置冲突项",
+        "confirmExtra": "另有 {hidden} 个隐藏项和 {visible} 个可见项可能关联，无法核实归属。确认将一并重置到草稿，保存后才生效。",
+        "applyExtra": "一并重置到草稿",
         "confirmReset": "用最新订阅替换整个草稿（含全部未保存的编辑）？只有保存后才会写入文件。",
         "undo": "撤销重置",
         "redo": "重做重置",

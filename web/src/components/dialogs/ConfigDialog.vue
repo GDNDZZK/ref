@@ -25,7 +25,7 @@ import {
   resetTarget,
   saveRow,
   validEdits,
-  validPreview,
+  reviewPreview,
 } from '../../config/subscriptionEdits.ts'
 import { highlight, type HighlightToken } from '../../highlight/highlighter.ts'
 import type { IconKey } from '../../icons/generated/icons.ts'
@@ -129,6 +129,8 @@ const preview = shallowRef<ConfigResetPreview>()
 const origins = shallowRef<Map<string, string>>()
 const releaseIds = computed(() => preview.value?.release_ids ?? [])
 const confirmingReset = ref(false)
+const extraReset = shallowRef<{ hidden: number; visible: number; finish: (accept: boolean) => void }>()
+const extraPrompt = useTemplateRef<HTMLElement>('extraPrompt')
 const original = ref(false)
 const tokens = shallowRef<HighlightToken[]>()
 const editorKey = ref(0)
@@ -868,6 +870,28 @@ function currentTarget(target: ResetTarget, before: ConfigDocument | undefined):
   )
 }
 
+function confirmExtraReset(hidden: number, visible: number): Promise<boolean> {
+  return new Promise((finish) => {
+    extraReset.value = { hidden, visible, finish }
+    void nextTick(() => extraPrompt.value?.querySelector('button')?.focus())
+  })
+}
+
+function finishExtraReset(accept: boolean): void {
+  const pending = extraReset.value
+  extraReset.value = undefined
+  pending?.finish(accept)
+}
+
+function copyTarget(target: ResetTarget): ResetTarget {
+  if (target.kind === 'all') return { kind: 'all' }
+  return { kind: 'items', ids: [...target.ids], draft_paths: target.draft_paths.map((path) => [...path]) }
+}
+
+function sameChanges(a: ConfigChange[], b: ConfigChange[]): boolean {
+  return a.length === b.length && a.every((item, index) => sameChange(item, b[index]))
+}
+
 async function previewReset(target: ResetTarget): Promise<void> {
   confirmingReset.value = false
   const metadata = edits.value
@@ -881,17 +905,45 @@ async function previewReset(target: ResetTarget): Promise<void> {
     if (incomplete.value || !formReady.value || !currentTarget(target, before)) {
       throw new RefError('Incomplete draft', 'invalid_reset')
     }
+    const prior = { ...metadata, changes: copyChanges(metadata.changes) }
+    const saved = readConfig(savedRawText.value)
+    const requested = copyTarget(target)
+    const content = rawText.value
+    const released = [...releaseIds.value]
     const result = await connection.previewConfigReset(
       file,
-      metadata.revision,
-      rawText.value,
-      releaseIds.value,
-      target,
+      prior.revision,
+      content,
+      [...released],
+      copyTarget(requested),
     )
-    check()
-    if (incomplete.value || !formReady.value) throw stale()
-    if (!validPreview(result, file, metadata, releaseIds.value, target)) throw stale()
-    applyResetDraft(result)
+    const review = () => {
+      check()
+      if (!writable.value || !editable.value || incomplete.value || !formReady.value) throw stale()
+      if (metadata !== edits.value || prior.status !== metadata.status || prior.revision !== metadata.revision) {
+        throw stale()
+      }
+      if (!validEdits(metadata) || !sameChanges(prior.changes, metadata.changes)) throw stale()
+      if (content !== rawText.value || !sameList(released, releaseIds.value)) throw stale()
+      if (!currentTarget(requested, before)) throw stale()
+      return reviewPreview(result, file, prior, released, requested, saved)
+    }
+    const decision = review()
+    if (decision.kind === 'reject') throw stale()
+    if (decision.kind === 'confirm') {
+      const raw = result.raw_text
+      const ids = [...result.release_ids]
+      const changes = copyChanges(result.changes)
+      if (!(await confirmExtraReset(decision.hidden, decision.visible))) return
+      const again = review()
+      if (again.kind !== 'confirm' || again.hidden !== decision.hidden || again.visible !== decision.visible) {
+        throw stale()
+      }
+      if (raw !== result.raw_text || !sameList(ids, result.release_ids) || !sameChanges(changes, result.changes)) {
+        throw stale()
+      }
+    }
+    applyResetDraft({ ...result, release_ids: [...result.release_ids], changes: copyChanges(result.changes) })
   })
 }
 
@@ -1360,6 +1412,7 @@ function onWindowKeydown(event: KeyboardEvent): void {
 }
 
 function invalidate(): void {
+  finishExtraReset(false)
   disposed = true
   requestSerial++
   draftSerial++
@@ -1403,8 +1456,14 @@ watch(
   { flush: 'sync' },
 )
 
+watch([connected, () => connection.hello], () => finishExtraReset(false), { flush: 'sync' })
+
 onMounted(() => {
-  dialogs.setCloseGuard(() => guardDirty({ kind: 'close' }))
+  dialogs.setCloseGuard(() => {
+    if (!extraReset.value) return guardDirty({ kind: 'close' })
+    finishExtraReset(false)
+    return false
+  })
   window.addEventListener('keydown', onWindowKeydown)
   void fetchInitial()
 })
@@ -1819,6 +1878,21 @@ onBeforeUnmount(() => {
       <div v-if="statusText || (selectedSubscription.last_error && !preview)" class="sub-error" role="alert">
         <Icon icon="error-16" class="sub-icon" />
         <span>{{ statusText || t('config.editor.subscription.failed') }}</span>
+      </div>
+    </div>
+
+    <div v-if="extraReset" ref="extraPrompt" class="prompt-bar warn" role="alert">
+      <span class="prompt-text">
+        {{ t('config.editor.subscription.confirmExtra', { hidden: extraReset.hidden, visible: extraReset.visible }) }}
+      </span>
+      <div class="prompt-actions">
+        <DialogButton small :label="t('dialog.cancel')" @click="finishExtraReset(false)" />
+        <DialogButton
+          small
+          kind="danger"
+          :label="t('config.editor.subscription.applyExtra')"
+          @click="finishExtraReset(true)"
+        />
       </div>
     </div>
 

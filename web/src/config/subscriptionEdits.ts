@@ -10,6 +10,9 @@ import type {
 import { readConfig, type ConfigDocument, type ConfigNode } from './configPreview.ts'
 import { MANAGED_PROVIDER_OPTION_KEYS } from './sectionHelpers.ts'
 
+const MAX_CHANGES = 4096
+const MAX_PATH = 64
+
 type Paths = readonly (readonly string[])[]
 export type EditHost = {
   subscribed: () => boolean
@@ -39,18 +42,35 @@ function matches(path: string[], field: readonly string[]): boolean {
 
 // A single target resets every spelling of that field on the server. Prefer
 // an opaque saved ID over a path even if the draft spelling came first.
+const ALIASES: Partial<Record<Scope, readonly (readonly string[])[]>> = {
+  providerOptions: [
+    ['baseURL', 'baseUrl', 'base_url'],
+    ['apiKey', 'api_key'],
+  ],
+  model: [['reasoning', 'thinking']],
+  agent: [
+    ['disable', 'disabled'],
+    ['can_spawn', 'spawn'],
+  ],
+  mcp: [['environment', 'env']],
+}
+
+type Alias = { index: number; names: readonly string[] }
+
+function aliasAt(path: readonly string[]): Alias | undefined {
+  let scope: Scope = 'root'
+  for (const [index, key] of path.entries()) {
+    const names = ALIASES[scope]?.find((group) => group.includes(key))
+    if (names) return { index, names }
+    scope = childScope(scope, key)
+  }
+}
+
 function groupKey(path: string[]): string {
-  const [root, , field] = path
+  const alias = aliasAt(path)
+  if (!alias) return JSON.stringify(path)
   const group = [...path]
-  if (root === 'provider' && field === 'options') {
-    if (group[3] === 'api_key') group[3] = 'apiKey'
-    if (group[3] === 'baseUrl' || group[3] === 'base_url') group[3] = 'baseURL'
-  } else if (root === 'provider' && field === 'models' && group[4] === 'thinking') {
-    group[4] = 'reasoning'
-  } else if (root === 'agent' || root === 'mode') {
-    if (field === 'spawn') group[2] = 'can_spawn'
-    if (field === 'disabled') group[2] = 'disable'
-  } else if (root === 'mcp' && field === 'env') group[2] = 'environment'
+  group[alias.index] = alias.names[0]!
   return JSON.stringify(group)
 }
 
@@ -220,7 +240,7 @@ export function draftChanges(
     path: string[],
     scope: Scope,
   ): void {
-    if (changes.size > 4096) return
+    if (changes.size > MAX_CHANGES) return
     const ordered = scope === 'rules'
     const key = JSON.stringify(path)
     const mark = changes.get(key)
@@ -240,15 +260,18 @@ export function draftChanges(
     else changes.set(key, { ...mark, path, kind, blocked: mark?.blocked ?? false })
   }
   diff(anchor.root, draft.root, [], 'root')
-  return changes.size <= 4096 ? [...changes.values()] : undefined
+  return changes.size <= MAX_CHANGES ? [...changes.values()] : undefined
 }
 
 function validChanges(changes: ConfigChange[], saved: boolean): boolean {
   const ids = new Set<string>()
   const paths = new Set<string>()
-  if (!Array.isArray(changes) || changes.length > 4096) return false
+  if (!Array.isArray(changes) || changes.length > MAX_CHANGES) return false
   return changes.every((change) => {
-    if (!change || !Array.isArray(change.path) || (!change.path.length && !change.id)) return false
+    if (!change || !Array.isArray(change.path) || change.path.length > MAX_PATH) return false
+    if (!strings(change.path)) return false
+    if (!change.path.length && (!change.id || change.kind !== 'removed')) return false
+    if (!saved && change.blocked) return false
     if (change.path.length) {
       const key = JSON.stringify(change.path)
       if (paths.has(key)) return false
@@ -259,7 +282,6 @@ function validChanges(changes: ConfigChange[], saved: boolean): boolean {
       ids.add(change.id)
     } else if (saved) return false
     return (
-      change.path.every((part: unknown) => typeof part === 'string') &&
       ['set', 'added', 'removed'].includes(change.kind) &&
       typeof change.blocked === 'boolean'
     )
@@ -334,47 +356,174 @@ export function saveRow(
   return row
 }
 
-export function validPreview(
+type PreviewDecision = { kind: 'reject' } | { kind: 'apply' } | { kind: 'confirm'; hidden: number; visible: number }
+const reject: PreviewDecision = { kind: 'reject' }
+const apply: PreviewDecision = { kind: 'apply' }
+
+function hits(groups: Set<string>, path: string[]): boolean {
+  return path.some((_, i) => groups.has(groupKey(path.slice(0, i + 1))))
+}
+
+// A tombstone cannot sit below a scalar, array, rule block or saved operation.
+// A missing ancestor is possible: deleting its child need not insert it into E.
+function mayContainRemoval(saved: ConfigDocument, path: string[], occupied: Set<string>): boolean {
+  if (path.length >= MAX_PATH) return false
+  let node: ConfigNode | undefined = saved.root
+  let scope: Scope = 'root'
+  for (const [index, key] of path.entries()) {
+    if (occupied.has(JSON.stringify(path.slice(0, index + 1)))) return false
+    node = node?.fields?.get(key)
+    scope = childScope(scope, key)
+    if (scope === 'rules' || (node && !node.fields)) return false
+  }
+  return true
+}
+
+// For a saved Put, a second spelling may coexist only as a whole Remove.
+// Count each possible spelling once, independent of how many children were hit.
+function aliasSlots(saved: ConfigDocument, path: string[], occupied: Set<string>): Set<string> {
+  const slots = new Set<string>()
+  const alias = aliasAt(path)
+  if (!alias) return slots
+  const parent = path.slice(0, alias.index)
+  if (!mayContainRemoval(saved, parent, occupied)) return slots
+  let node: ConfigNode | undefined = saved.root
+  for (const key of parent) node = node?.fields?.get(key)
+  for (const name of alias.names) {
+    const key = JSON.stringify([...parent, name])
+    if (!occupied.has(key) && !node?.fields?.has(name)) slots.add(key)
+  }
+  return slots
+}
+
+function reviewItems(
+  saved: ConfigDocument | undefined,
+  ledger: Map<string, ConfigChange>,
+  previous: Set<string>,
+  next: Set<string>,
+  target: Extract<ResetTarget, { kind: 'items' }>,
+): PreviewDecision {
+  const picked = new Set(target.ids)
+  if (!picked.size && !target.draft_paths.length) return reject
+  if (picked.size !== target.ids.length || target.draft_paths.length > MAX_CHANGES) return reject
+  const groups = new Set<string>()
+  const literal = new Set<string>()
+  for (const { path } of ledger.values()) {
+    if (path.length) literal.add(JSON.stringify(path))
+  }
+  const occupied = new Set(literal)
+  const spellings = new Map<string, string>()
+  for (const { path } of ledger.values()) {
+    if (!path.length) continue
+    for (let i = 1; i < path.length; i++) {
+      if (literal.has(JSON.stringify(path.slice(0, i)))) return reject
+    }
+    const alias = aliasAt(path)
+    if (!alias) continue
+    const root = path.slice(0, alias.index + 1)
+    const key = groupKey(root)
+    const name = root[alias.index]!
+    if (spellings.has(key) && spellings.get(key) !== name) return reject
+    spellings.set(key, name)
+    occupied.add(JSON.stringify(root))
+  }
+  const slots = new Set<string>()
+  let hiddenTargets = 0
+  for (const id of picked) {
+    const item = ledger.get(id)
+    if (!item || previous.has(id) || !next.has(id)) return reject
+    const path = item.path
+    if (!path.length) {
+      hiddenTargets++
+      continue
+    }
+    groups.add(groupKey(path))
+    const alias = aliasAt(path)
+    if (saved && alias && path.length === alias.index + 1 && item.kind !== 'removed') {
+      for (const key of aliasSlots(saved, path, occupied)) slots.add(key)
+    }
+  }
+  let possibleParent = false
+  for (const path of target.draft_paths) {
+    if (!path.length || path.length > MAX_PATH) return reject
+    groups.add(groupKey(path))
+    if (!saved) continue
+    if (mayContainRemoval(saved, path, literal)) possibleParent = true
+    const alias = aliasAt(path)
+    if (alias && path.length === alias.index + 1) {
+      for (const key of aliasSlots(saved, path, occupied)) slots.add(key)
+    }
+  }
+
+  let hidden = 0
+  let visible = 0
+  const reverse = new Set<string>()
+  const remaining = new Set<string>()
+  for (const [id, { path }] of ledger) {
+    if (previous.has(id) || picked.has(id)) continue
+    if (!path.length) {
+      if (next.has(id)) hidden++
+      continue
+    }
+    if (hits(groups, path)) {
+      if (!next.has(id)) return reject
+      continue
+    }
+    const alias = aliasAt(path)
+    if (!alias) {
+      if (next.has(id)) return reject
+      continue
+    }
+    const key = groupKey(path.slice(0, alias.index + 1))
+    if (!next.has(id)) {
+      remaining.add(key)
+      continue
+    }
+    // An opaque target could be the Remove opposite these visible Put(s).
+    if (!saved || !hiddenTargets) return reject
+    visible++
+    if (reverse.has(key)) continue
+    reverse.add(key)
+    const candidates = aliasSlots(saved, path, occupied)
+    if (!candidates.size) return reject
+    for (const slot of candidates) slots.add(slot)
+  }
+  if (!hidden && !visible) return apply
+  if (!saved || saved.duplicate || reverse.size > hiddenTargets) return reject
+  for (const key of reverse) if (remaining.has(key)) return reject
+  // An unassigned hidden target may be a whole alias removal opposite
+  // other opaque removals. v8 cannot expose which dynamic parent they share.
+  const opaquePair =
+    hiddenTargets > reverse.size &&
+    ['provider', 'agent', 'mode', 'mcp'].some((root) => mayContainRemoval(saved, [root], literal))
+  if (!possibleParent && !opaquePair && hidden + reverse.size > slots.size) return reject
+  return { kind: 'confirm', hidden, visible }
+}
+
+export function reviewPreview(
   preview: ConfigResetPreview,
   file: string,
   edits: SubscriptionEdits,
-  released: string[],
+  released: readonly string[],
   target: ResetTarget,
-): boolean {
-  if (preview.file !== file || preview.revision !== edits.revision) return false
-  if (!Array.isArray(preview.release_ids) || !validChanges(preview.changes, false)) return false
-  const saved = new Map<string, string[]>()
-  for (const item of edits.changes) {
-    if (!item.id) return false
-    saved.set(item.id, item.path)
-  }
+  saved: ConfigDocument | undefined,
+): PreviewDecision {
+  if (!validEdits(edits) || preview?.file !== file || preview.revision !== edits.revision) return reject
+  if (typeof preview.raw_text !== 'string' || !validChanges(preview.changes, false)) return reject
+  const parsed = readConfig(preview.raw_text)
+  if (!parsed || parsed.duplicate) return reject
+  const ledger = new Map(edits.changes.map((item) => [item.id!, item]))
+  if (!Array.isArray(preview.release_ids) || preview.release_ids.length > ledger.size) return reject
   const next = new Set(preview.release_ids)
-  if (next.size !== preview.release_ids.length || !preview.release_ids.every((id) => saved.has(id))) {
-    return false
-  }
-  if (!released.every((id) => next.has(id))) return false
-  if (target.kind === 'all') return next.size === saved.size && !preview.changes.length
-
+  if (next.size !== preview.release_ids.length || !preview.release_ids.every((id) => ledger.has(id))) return reject
   const previous = new Set(released)
-  const groups = new Set(target.draft_paths.map(groupKey))
-  let hidden = false
-  for (const id of target.ids) {
-    const path = saved.get(id)
-    if (!path || previous.has(id) || !next.has(id)) return false
-    if (path.length) groups.add(groupKey(path))
-    else hidden = true
+  if (previous.size !== released.length || !released.every((id) => next.has(id))) return reject
+  for (const change of preview.changes) {
+    if (!change.id) continue
+    const path = ledger.get(change.id)?.path
+    if (!path || next.has(change.id)) return reject
+    if (path.length && change.path.length && JSON.stringify(path) !== JSON.stringify(change.path)) return reject
   }
-  // A group must be released in full. A hidden removal's grouping cannot
-  // be proven by the client; leave that part of the check to the server.
-  for (const [id, path] of saved) {
-    if (!path.length || previous.has(id)) continue
-    const hit = path.some((_, i) => groups.has(groupKey(path.slice(0, i + 1))))
-    if (hit ? !next.has(id) : !hidden && next.has(id)) return false
-  }
-  return preview.changes.every((change) => {
-    if (!change.id) return true
-    const path = saved.get(change.id)
-    if (!path || next.has(change.id)) return false
-    return !path.length || !change.path.length || JSON.stringify(path) === JSON.stringify(change.path)
-  })
+  if (target.kind === 'all') return next.size === ledger.size && !preview.changes.length ? apply : reject
+  return reviewItems(saved, ledger, previous, next, target)
 }

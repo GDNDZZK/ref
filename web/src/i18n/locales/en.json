@@ -797,6 +797,8 @@
         "resetField": "Reset whole field",
         "resetAll": "Reset all",
         "resetBlocked": "Reset conflicting items",
+        "confirmExtra": "Another {hidden} hidden and {visible} visible items may be related. We cannot verify the grouping. Reset them together in this draft? Changes take effect only after you save.",
+        "applyExtra": "Reset together in draft",
         "confirmReset": "Replace this entire draft with the latest subscription, including all unsaved edits? Nothing is written until you save.",
         "undo": "Undo reset",
         "redo": "Redo reset",
