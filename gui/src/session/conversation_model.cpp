@@ -1,5 +1,6 @@
 // Adapted from an early version of LightBlueCube/qutie
 #include "session/conversation_model.h"
+#include "session/fence_splitter.h"
 #include "session/markdown_importer.h"
 #include "session/preview_image.h"
 
@@ -7,6 +8,7 @@
 
 #include <QDateTime>
 #include <QJsonDocument>
+#include <QStringTokenizer>
 #include <algorithm>
 #include <limits>
 #include <utility>
@@ -237,6 +239,115 @@ QList<proto::Part> partsOf(const auto& nodes)
 	return parts;
 }
 
+// Match only the outer envelope emitted by the server's summary_text. Keep the
+// original line endings and never interpret an older summary inside this one.
+QString compactionDisplayText(const QString& raw)
+{
+	constexpr QStringView Header = u"[Context compacted. Summary of the conversation so far:]";
+	constexpr QStringView Todo = u"[Todo list at compaction time (may be stale or inaccurate; prefer the summary above):]";
+	constexpr QStringView Footer = u"[Continue from here.]";
+	const auto leadingGap = [](QStringView text) -> qsizetype {
+		if(text.startsWith(u"\r\n\r\n"))
+		{
+			return 4;
+		}
+		return text.startsWith(u"\n\n") ? 2 : 0;
+	};
+	const auto trailingGap = [](QStringView text) -> qsizetype {
+		if(text.endsWith(u"\r\n\r\n"))
+		{
+			return 4;
+		}
+		return text.endsWith(u"\n\n") && !text.endsWith(u"\r\n\n") ? 2 : 0;
+	};
+
+	if(!raw.startsWith(Header) || !raw.endsWith(Footer))
+	{
+		return raw;
+	}
+	const QStringView inner = QStringView(raw).sliced(Header.size()).chopped(Footer.size());
+	const qsizetype leading = leadingGap(inner);
+	const qsizetype trailing = trailingGap(inner);
+	if(!leading || !trailing || inner.size() <= leading + trailing)
+	{
+		return raw;
+	}
+	const QStringView body = inner.sliced(leading).chopped(trailing);
+	if(body.trimmed().isEmpty())
+	{
+		return raw;
+	}
+
+	// Only the last standalone heading can introduce the snapshot. An identical
+	// phrase in an item's description must not obscure that heading.
+	qsizetype heading = -1;
+	qsizetype itemsStart = -1;
+	for(qsizetype pos = body.indexOf(Todo); pos >= 0; pos = body.indexOf(Todo, pos + Todo.size()))
+	{
+		const qsizetype after = pos + Todo.size();
+		const qsizetype gap = leadingGap(body.sliced(after));
+		if(gap && (pos == 0 || trailingGap(body.first(pos))))
+		{
+			heading = pos;
+			itemsStart = after + gap;
+		}
+	}
+	if(heading < 0)
+	{
+		return body.toString();
+	}
+	const QStringView summary = body.first(heading);
+	if(summary.trimmed().isEmpty())
+	{
+		return raw;
+	}
+
+	// A multiline description may have unmarked continuation lines. In that
+	// case (or for any unknown task format) keep the heading and the whole list.
+	const QStringView items = body.sliced(itemsStart);
+	if(items.isEmpty() || items.endsWith(u'\n') || items.endsWith(u'\r'))
+	{
+		return body.toString();
+	}
+	for(QStringView line : items.tokenize(QChar(u'\n')))
+	{
+		if(line.endsWith(u'\r'))
+		{
+			line.chop(1);
+		}
+		const bool marked = line.startsWith(u"- [ ] ") || line.startsWith(u"- [~] ")
+		                    || line.startsWith(u"- [x] ") || line.startsWith(u"- [-] ");
+		if(!marked || line.contains(u'\r') || line.sliced(6).trimmed().isEmpty())
+		{
+			return body.toString();
+		}
+	}
+
+	if(summary.contains(u"```") || summary.contains(u"~~~"))
+	{
+		// Include the gap before the heading so feed sees the last complete line.
+		bool inCode = false;
+		for(const auto& event : FenceSplitter{}.feed(summary))
+		{
+			if(std::holds_alternative<FenceSplitter::CodeOpened>(event))
+			{
+				inCode = true;
+			}
+			else if(std::holds_alternative<FenceSplitter::CodeClosed>(event))
+			{
+				inCode = false;
+			}
+		}
+		if(inCode)
+		{
+			return body.toString();
+		}
+	}
+	QString display = summary.toString();
+	display.append(items);
+	return display;
+}
+
 void ensureRichBlocksCache(const Block& block)
 {
 	const bool foldableUser = isFoldableUser(block);
@@ -261,9 +372,13 @@ void ensureRichBlocksCache(const Block& block)
 	block.richBlocksCache.source = cacheSource;
 	block.richBlocksCache.segments.clear();
 
-	const QString sourceText = richTool
+	QString sourceText = richTool
 	    ? extractRichToolText(block.inputJson)
 	    : (isSessionSource(block.sourceKind) ? stripSessionEnvelope(*block.sourceKind, block.content) : block.content);
+	if(block.kind == Block::Kind::User && block.sourceKind == SourceKind::Compaction)
+	{
+		sourceText = compactionDisplayText(block.content);
+	}
 	block.richBlocksCache.segments = buildRichSegments(sourceText);
 }
 

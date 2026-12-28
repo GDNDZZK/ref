@@ -90,6 +90,7 @@ private slots:
 	void splitsMathBlocksAndStreamsRows();
 	void stripsSessionEnvelopesAndParsesRichBlocks();
 	void exposesSenderIdAndRichBlocksAndFoldsSessionMessages();
+	void compactionDisplayPreservesRawText();
 	void exposesPeerMessageIdAndSessionToolRichBlocks();
 	void looksUpSeqOfMessageAndToolMatches();
 };
@@ -1626,6 +1627,119 @@ void TestConversationModel::exposesSenderIdAndRichBlocksAndFoldsSessionMessages(
 	QCOMPARE(compSegments.at(0).toMap().value(u"kind"_s).toString(), u"markdown"_s);
 	QCOMPARE(compSegments.at(1).toMap().value(u"kind"_s).toString(), u"code"_s);
 	QCOMPARE(compSegments.at(1).toMap().value(u"language"_s).toString(), u"sh"_s);
+}
+
+void TestConversationModel::compactionDisplayPreservesRawText()
+{
+	using Kind = refgui::proto::MessageSource::Kind;
+	using refgui::session::buildRichSegments;
+	ConversationModel model;
+	const QString id = u"summary"_s;
+	const QString header = u"[Context compacted. Summary of the conversation so far:]"_s;
+	const QString todo = u"[Todo list at compaction time (may be stale or inaccurate; prefer the summary above):]"_s;
+	const QString footer = u"[Continue from here.]"_s;
+	const QString gap = u"\n\n"_s;
+	const auto wrap = [&](const QString& body) -> QString { return header + gap + body + gap + footer; };
+	const QString summary = u"## 进度\n正文中提到 [Continue from here.]，这句要保留。"_s;
+	const QString items = u"- [ ] 等待\n- [~] 处理 **中文**\n- [x] 已完成\n- [-] 取消，说明含 [Continue from here.]"_s;
+	const QString snapshot = gap + todo + gap + items;
+	const QString raw = wrap(summary + snapshot);
+	const QString display = summary + gap + items;
+
+	// Use the same id throughout to exercise invalidation after reading the cache.
+	const auto check = [&](const QString& input, const QString& expected) {
+		model.setMessage(user(id, input, {.kind = Kind::Compaction}));
+		const QVariantList segments = roleOf(model, 0, ConversationModel::RichBlocksRole).toList();
+		QCOMPARE(segments, buildRichSegments(expected));
+		QCOMPARE(roleOf(model, 0, ConversationModel::RichBlocksRole).toList(), segments);
+		QCOMPARE(roleOf(model, 0, ConversationModel::ContentRole).toString(), input);
+		QCOMPARE(model.messageText(id), input);
+	};
+	check(raw, display);
+	QCOMPARE(roleOf(model, 0, ConversationModel::RichBlocksRole).toList().value(0).toMap().value(u"content"_s).toString(), display);
+	{
+		QSignalSpy changed(&model, &QAbstractItemModel::dataChanged);
+		check(wrap(summary), summary);
+		QVERIFY(!changed.isEmpty());
+		QVERIFY(changed.first().at(2).value<QList<int>>().contains(ConversationModel::RichBlocksRole));
+	}
+	const auto crlf = [](QString text) { return text.replace(u"\n"_s, u"\r\n"_s); };
+	check(crlf(raw), crlf(display));
+	check(crlf(wrap(summary)), crlf(summary));
+	check(wrap(summary + crlf(gap) + todo + gap + items), summary + crlf(gap) + items);
+	check(wrap(raw), raw); // never peel a nested summary
+	check(wrap(summary + snapshot + snapshot), summary + snapshot + gap + items);
+	const QString repeated = u"- [~]   [link](https://example.com) "_s + todo + u"\n- [~]   [link](https://example.com) "_s + todo;
+	check(wrap(items + gap + todo + gap + repeated), items + gap + repeated);
+
+	// No reliable envelope or no summary before the snapshot: preserve everything.
+	const QStringList unchanged{summary, raw.sliced(1), raw.chopped(1), u"prefix "_s + raw, raw + u'\n', raw + u" extra"_s,
+	                            header.toLower() + gap + summary + gap + footer, header + gap + summary + gap + footer.toUpper(),
+	                            header + u'\n' + summary + gap + footer, header + gap + summary + u'\n' + footer,
+	                            header + gap + summary + u"\r\n\n"_s + footer, wrap(snapshot),
+	                            header + gap + footer, wrap(QString()), wrap(u" \t "_s), wrap(todo + gap + items), wrap(u" \t"_s + snapshot)};
+	for(const QString& input : unchanged)
+	{
+		check(input, input);
+	}
+
+	// A questionable snapshot is still part of the body, including its heading.
+	const QStringList suspect{QString(), u"- [ ]"_s, u"- [~] \t "_s, u"- [X] done"_s, u"- [?] unknown"_s, u" - [x] indented"_s,
+	                          u"- [x]\tmissing space"_s, items + u"\n- continuation"_s, items + u"\n\n- [ ] gap"_s,
+	                          items + u"\nextra"_s, items + u'\n', items + u"\r- continuation"_s};
+	for(const QString& list : suspect)
+	{
+		const QString body = summary + gap + todo + gap + list;
+		check(wrap(body), body);
+	}
+	const QStringList ambiguous{summary + u"\n> "_s + todo + gap + items, summary + u'\n' + todo + gap + items,
+	                            summary + gap + todo + u'\n' + items, summary + gap + todo.toUpper() + gap + items,
+	                            summary + snapshot + gap + todo + gap + u"- note"_s,
+	                            summary + u"\n\n~~~md"_s + snapshot, summary + u"\n\n````md\n```"_s + snapshot};
+	for(const QString& body : ambiguous)
+	{
+		check(wrap(body), body);
+	}
+
+	const QString rich = u"```text\n"_s + raw + u"\n```\n\n$$x^2$$\n\n| A | B |\n| --- | --- |\n| 1 | 2 |"_s;
+	check(wrap(rich + snapshot), rich + gap + items);
+	const QVariantList segments = roleOf(model, 0, ConversationModel::RichBlocksRole).toList();
+	QCOMPARE(segments.size(), 4);
+	QCOMPARE(segments.at(0).toMap().value(u"kind"_s).toString(), u"code"_s);
+	QCOMPARE(segments.at(0).toMap().value(u"content"_s).toString(), raw);
+	QCOMPARE(segments.at(1).toMap().value(u"kind"_s).toString(), u"math"_s);
+	QCOMPARE(segments.at(2).toMap().value(u"kind"_s).toString(), u"table"_s);
+	QCOMPARE(segments.at(3).toMap().value(u"content"_s).toString(), items);
+
+	// A reset and an older page must derive each display from its own message.
+	model.reset({user(id, raw, {.kind = Kind::Compaction})}, 2, 1);
+	QCOMPARE(roleOf(model, 0, ConversationModel::RichBlocksRole).toList(), buildRichSegments(display));
+	model.prependPage({user(u"old"_s, wrap(summary), {.kind = Kind::Compaction})}, 0);
+	QVERIFY(roleOf(model, 0, ConversationModel::StaleRole).toBool());
+	QCOMPARE(roleOf(model, 0, ConversationModel::RichBlocksRole).toList(), buildRichSegments(summary));
+	QCOMPARE(model.messageText(u"old"_s), wrap(summary));
+	QCOMPARE(roleOf(model, 1, ConversationModel::RichBlocksRole).toList(), buildRichSegments(display));
+	QCOMPARE(model.messageText(id), raw);
+
+	// Same text (and id), different source: never reuse the stripped segments.
+	model.reset({user(id, raw, {.kind = Kind::Compaction})});
+	QCOMPARE(roleOf(model, 0, ConversationModel::RichBlocksRole).toList(), buildRichSegments(display));
+	for(Kind kind : {Kind::Peer, Kind::Spawn})
+	{
+		model.setMessage(user(id, raw, {.kind = kind}));
+		QCOMPARE(roleOf(model, 0, ConversationModel::RichBlocksRole).toList(), buildRichSegments(raw));
+		check(raw, display);
+	}
+	model.setMessage(user(id, raw));
+	auto send = tool(u"send_message"_s, u"send"_s, ToolState::Done);
+	std::get<refgui::proto::ToolPart>(send).input = QJsonObject{{u"message"_s, raw}};
+	model.setMessage(assistant(u"assistant"_s, {text(raw), send}));
+	for(int row : {0, 1})
+	{
+		QCOMPARE(roleOf(model, row, ConversationModel::ContentRole).toString(), raw);
+		QVERIFY(roleOf(model, row, ConversationModel::RichBlocksRole).toList().isEmpty());
+	}
+	QCOMPARE(roleOf(model, 2, ConversationModel::RichBlocksRole).toList(), buildRichSegments(raw));
 }
 
 void TestConversationModel::exposesPeerMessageIdAndSessionToolRichBlocks()
