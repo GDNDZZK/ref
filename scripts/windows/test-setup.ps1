@@ -347,7 +347,7 @@ function Invoke-DisposableUser {
             $child = [Diagnostics.Process]::Start($start)
             $stdout = $child.StandardOutput.ReadToEndAsync()
             $stderr = $child.StandardError.ReadToEndAsync()
-            $result = Wait-Result $child 1200
+            $result = Wait-Result $child 2100
             $text = $stdout.WaitAsync([TimeSpan]::FromSeconds(10)).GetAwaiter().GetResult()
             $err = $stderr.WaitAsync([TimeSpan]::FromSeconds(10)).GetAwaiter().GetResult()
             if ($result -ne 0 -or $err) {
@@ -366,11 +366,15 @@ function Invoke-DisposableUser {
     }
 }
 
-function Invoke-SetupCase([string] $Exe, [string[]] $Arguments, [int] $Expected) {
+function Start-SetupCase([string] $Exe, [string[]] $Arguments) {
     $start = [Diagnostics.ProcessStartInfo]::new($Exe)
     $start.WorkingDirectory = $root
     foreach ($arg in $Arguments) { $start.ArgumentList.Add($arg) }
-    $code = Wait-Result ([Diagnostics.Process]::Start($start)) 240
+    return [Diagnostics.Process]::Start($start)
+}
+
+function Invoke-SetupCase([string] $Exe, [string[]] $Arguments, [int] $Expected) {
+    $code = Wait-Result (Start-SetupCase $Exe $Arguments) 240
     if ($Expected -eq $anyFailure) {
         if ($code -gt 0 -and $code -lt 10) { return }
         throw "Expected an Inno refusal, got $code"
@@ -482,6 +486,86 @@ function Read-PortableEvidence([string] $Target, [string] $Work) {
     return $evidence
 }
 
+function Get-ByteDigest([byte[]] $Bytes) {
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Bytes)).ToLowerInvariant()
+}
+
+function New-GitArchive {
+    $runtime = if ($Target.StartsWith('aarch64')) { 'clangarm64' } else { 'ucrt64' }
+    $source = (New-Item -Type Directory "$root\source").FullName
+    $records = [Collections.Generic.SortedDictionary[string,string]]::new([StringComparer]::Ordinal)
+    $total = 0L
+    foreach ($rel in 'cmd/git.exe', 'bin/bash.exe', 'usr/bin/bash.exe', 'git-bash.exe', 'LICENSE.txt',
+             "$runtime/bin/git.exe", 'post-install.bat', 'etc/post-install/fixture.post', 'docs/中文.txt', 'docs/filler') {
+        $text = if ($rel -ceq 'docs/filler') { 'x' * (1MB + 17) } else { "fixture:$rel" }
+        $bytes = [Text.Encoding]::UTF8.GetBytes($text)
+        $path = [IO.Path]::Combine($source, $rel)
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+        [IO.File]::WriteAllBytes($path, $bytes)
+        $records.Add($rel, "F|$rel|$($bytes.Length)|$(Get-ByteDigest $bytes)")
+        $total += $bytes.Length
+        while ($rel.Contains('/')) {
+            $rel = $rel.Substring(0, $rel.LastIndexOf('/'))
+            $records[$rel] = "D|$rel"
+        }
+    }
+    if ($records.Count -ne 19) { throw 'Wrong synthetic inventory' }
+    $payload = "$root\synthetic.7z"
+    Push-Location -LiteralPath $source
+    try {
+        & "$PSScriptRoot\7zr.exe" a -t7z -mx=0 -mhc=off $payload '*' | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not encode fixed synthetic input' }
+    } finally { Pop-Location }
+    $slice = [IO.File]::ReadAllBytes($payload)
+    $offset = [BitConverter]::ToUInt64($slice, 12)
+    $size = [BitConverter]::ToUInt64($slice, 20)
+    if ($slice.Length -le 1MB -or $slice.Length % 1MB -eq 0 -or $offset + $size + 32 -ne $slice.Length) {
+        throw 'Unexpected synthetic 7z bounds'
+    }
+    $prefix = [byte[]]::new(96)
+    [Array]::Copy($slice, 0, $prefix, 8, 8)
+    $suffix = [Text.Encoding]::ASCII.GetBytes('tail')
+    $pack = [byte[]]::new($prefix.Length + $slice.Length + $suffix.Length)
+    $prefix.CopyTo($pack, 0)
+    $slice.CopyTo($pack, $prefix.Length)
+    $suffix.CopyTo($pack, $pack.Length - $suffix.Length)
+    [IO.File]::WriteAllBytes("$root\git-fixture.bin", $pack)
+    $whole = Get-ByteDigest $pack
+    $digest = Get-ByteDigest $slice
+    $manifest = "GIT1|$Target|$whole|$digest`n" + ($records.Values -join "`n") + "`n"
+    $defines = @{
+        SHA256 = $whole; Bytes = $pack.Length; Start = $prefix.Length; NextOffset = $offset; NextSize = $size
+        HeaderHex = [Convert]::ToHexString($slice, 0, 32).ToLowerInvariant(); SliceSHA256 = $digest
+        TreeSHA256 = Get-ByteDigest ([Text.Encoding]::Unicode.GetBytes($manifest))
+        EntryCount = $records.Count; UnpackedBytes = $total
+    }
+    return @{ records = $records; defines = $defines; bytes = $pack }
+}
+
+function Get-GitDefines([string] $Case) {
+    $values = $synthetic.defines.Clone()
+    '/DGitFixture=1'
+    switch -CaseSensitive ($Case) {
+        'control' { }
+        'start-minus' { $values.Start-- }
+        'start-plus' { $values.Start++ }
+        'bad-slice' { $values.SliceSHA256 = '0' * 64 }
+        'bad-tree' { '/DGitBarrier=before-bind'; $values.TreeSHA256 = '0' * 64 }
+        'bad-offset' { $values.NextOffset = $values.Bytes }
+        'bad-size' { $values.NextSize = 0 }
+        'post' { '/DGitBarrier=after-init'; '/DGitFailure=post' }
+        'extract-cancel' { '/DGitBarrier=extract'; '/DGitFailure=extract-cancel' }
+        'publish' { '/DGitBarrier=after-move'; '/DGitFailure=publish' }
+        'init' { '/DGitBarrier=before-init'; '/DGitFailure=init' }
+        'slice-cancel' { '/DGitFailure=slice-cancel' }
+        { $_ -cin 'extract','before-bind','before-init','after-init','before-move','after-move','undo' } {
+            "/DGitBarrier=$Case"
+        }
+        default { throw 'Unknown synthetic Setup profile' }
+    }
+    foreach ($key in $values.Keys) { "/DFixtureGit$key=$($values[$key])" }
+}
+
 function New-Fixture([string] $Case) {
     $out = (New-Item -Type Directory "$root\build-$Case").FullName
     $defines = $common + @('/DRefSetupTest=1', "/DFixtureRoot=$root")
@@ -489,10 +573,11 @@ function New-Fixture([string] $Case) {
         $defines = @($defines | Where-Object { !$_.StartsWith('/DMaint=') }) + "/DMaint=$inputs\probe1.exe"
     }
     if ($Case -eq 'shortcuts') { $defines += '/DRefSetupShortcuts=1' }
-    if ($Case -in 'real', 'init', 'publish') {
-        throw 'PortableGit execution is blocked pending archive and script review'
+    if ($Case -in 'hash', 'cancel') { $defines += "/DGitFailure=$Case" }
+    if ($Case -notin 'offline', 'bad-report', 'shortcuts', 'hash', 'cancel') {
+        if ($RealArchive) { throw 'Real PortableGit execution is not authorized' }
+        $defines += @(Get-GitDefines $Case)
     }
-    if ($Case -in 'hash', 'cancel', 'init', 'publish') { $defines += "/DGitFailure=$Case" }
     & "$inputs\inno\ISCC.exe" @defines "/O$out" "$PSScriptRoot\ref.iss" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($Case)" }
     return (Get-Item -LiteralPath "$out\ref-setup-v0.0.1-$Target.exe").FullName
@@ -625,17 +710,25 @@ public static string ShortPath(string path) {
 [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)]
 private static extern bool GetFileInformationByHandleEx(Microsoft.Win32.SafeHandles.SafeFileHandle h,
     int infoClass, [System.Runtime.InteropServices.Out] byte[] buffer, uint size);
-public static string Read(Microsoft.Win32.SafeHandles.SafeFileHandle handle) {
-    const int FileIdInfo = 18;
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode, SetLastError=true)]
+private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(string path, uint access, uint share,
+    IntPtr security, uint creation, uint flags, IntPtr template);
+public static string Read(string path) {
+    const uint Attributes = 0x80, ShareAll = 7, OpenExisting = 3, ReparseAndBackup = 0x02200000;
+    using var handle = CreateFile(path, Attributes, ShareAll, IntPtr.Zero, OpenExisting, ReparseAndBackup, IntPtr.Zero);
+    if (handle.IsInvalid) throw new System.ComponentModel.Win32Exception();
+    const int FileStandardInfo = 1, FileIdInfo = 18;
+    byte[] info = new byte[24];
+    if (!GetFileInformationByHandleEx(handle, FileStandardInfo, info, (uint)info.Length))
+        throw new System.ComponentModel.Win32Exception();
     byte[] id = new byte[24]; // volume serial and FILE_ID_128
     if (!GetFileInformationByHandleEx(handle, FileIdInfo, id, (uint)id.Length))
         throw new System.ComponentModel.Win32Exception();
-    return Convert.ToHexString(id);
+    return Convert.ToHexString(id) + ":" + BitConverter.ToUInt32(info, 16);
 }
 '@
     }
-    $handle = [IO.File]::OpenHandle($Path, 'Open', 'Read', 'ReadWrite, Delete')
-    try { return [Fixture.FileIdentity]::Read($handle) } finally { $handle.Dispose() }
+    return [Fixture.FileIdentity]::Read($Path)
 }
 
 function Test-ShortPath([string] $Bin, [string] $Uninstaller) {
@@ -967,11 +1060,306 @@ function Test-GitCommands([string] $Tree) {
     }
 }
 
-function Get-TreeSnapshot([string] $Tree) {
-    $items = foreach ($file in Get-ChildItem -LiteralPath $Tree -Force -Recurse -File) {
-        $file.FullName + ':' + (Get-FileHash -LiteralPath $file.FullName).Hash
+function Get-ItemSnapshot([string] $Path) {
+    $node = Get-Item -Force -LiteralPath $Path
+    $record = "$Path|$(Get-TestFileId $Path)|$($node.Attributes)"
+    if ($node.Attributes -band [IO.FileAttributes]::ReparsePoint) { return "$record|$($node.LinkTarget)" }
+    if (!$node.PSIsContainer) { $record += '|' + (Get-FileHash -LiteralPath $Path).Hash }
+    foreach ($stream in Get-Item -LiteralPath $Path -Stream '*' -Force) {
+        if ($stream.Stream -ceq ':$DATA') { continue }
+        $record += '|' + $stream.Stream + ':' + (Get-ByteDigest ([IO.File]::ReadAllBytes("${Path}:$($stream.Stream)")))
     }
-    return (($items | Sort-Object) -join "`n")
+    return $record
+}
+
+function Get-TreeSnapshot([string] $Tree) {
+    $items = @(Get-ItemSnapshot $Tree)
+    foreach ($node in Get-ChildItem -LiteralPath $Tree -Force -Recurse) {
+        $items += Get-ItemSnapshot $node.FullName
+    }
+    [Array]::Sort($items, [StringComparer]::Ordinal)
+    return ($items -join "`n")
+}
+
+function Assert-PortableResult([string] $Tree, [hashtable] $Evidence, [string] $Phase) {
+    $expected = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    foreach ($item in $Evidence.records.GetEnumerator()) { $expected.Add($item.Key, $item.Value) }
+    if ($Phase -ne 'before-init') {
+        [void]$expected.Remove('post-install.bat')
+        if ($Phase -ne 'post-failure') {
+            $hash = Get-ByteDigest ([Text.Encoding]::ASCII.GetBytes('initialized'))
+            $expected.Add('init.ok', "F|init.ok|11|$hash")
+        }
+    }
+    foreach ($node in Get-ChildItem -Force -Recurse -LiteralPath $Tree) {
+        $path = $node.FullName
+        $rel = [IO.Path]::GetRelativePath($Tree, $path).Replace('\', '/')
+        if ($node.Attributes -band [IO.FileAttributes]'ReparsePoint,Hidden,System') { throw 'Unexpected archive metadata' }
+        if (Get-Item -Force -LiteralPath $path -Stream '*' | Where-Object { $_.Stream -cne ':$DATA' }) {
+            throw 'Unexpected archive stream'
+        }
+        $record = "D|$rel"
+        if (!$node.PSIsContainer) {
+            if (!(Get-TestFileId $path).EndsWith(':1')) { throw 'Unexpected archive link' }
+            $hash = (Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()
+            $record = "F|$rel|$($node.Length)|$hash"
+        }
+        if (!$record.Equals($expected[$rel]) -or !$expected.Remove($rel)) { throw 'Unexpected synthetic entry' }
+    }
+    if ($expected.Count) { throw 'Missing synthetic entries' }
+}
+
+function Assert-NoEntries([string] $App, [hashtable] $Before) {
+    Assert-UserPath $Before (Read-UserPath) @()
+    foreach ($link in $links) { if (Test-Path -LiteralPath $link) { throw 'Unexpected shortcut' } }
+    if (!$App) {
+        if (Test-Path $fixtureKey) { throw 'Unexpected installation' }
+        return
+    }
+    Assert-Generation $App '0.0.1' $fixtureKey
+    Assert-Tree $App $fixtureArchive
+    $report = Invoke-Probe "$App\.ref-setup\ref-maint.exe" entries-read 0
+    if ($report -cnotmatch ' added=0 existed=0 sep=0 desktop=0 menu=0 kept=0 pending=0 os=0\r?\n\z') {
+        throw 'Unexpected entry receipt'
+    }
+}
+
+function Test-SliceFailures([string] $Control) {
+    $parent = (New-Item -Type Directory "$root\bounds").FullName
+    $request = $silent + @('/LOG','/LANG=en',"/ROOT=$parent",'/REFPATH=yes','/PORTABLEGIT=yes','/GITPATH=yes')
+    $before = Read-UserPath
+    $source = "$root\git-fixture.bin"
+    $expected = @{
+        'start-minus' = 'path: H'; 'start-plus' = 'path: H'; 'bad-offset' = 'path: O'; 'bad-size' = 'path: N'
+        'bad-slice' = 'payload.7z'; 'slice-cancel' = 'PortableGit installation cancelled.'
+        'tail' = 'PortableGit SHA-256 mismatch.'; 'truncated' = 'git-fixture.bin'; 'sharing' = 'git-fixture.bin'
+    }
+    foreach ($case in $expected.Keys) {
+        $exe = if ($case -in 'tail','truncated','sharing') { $Control } else { New-Fixture $case }
+        $old = @(Get-SetupLogs)
+        $held = $null
+        try {
+            if ($case -eq 'sharing') { $held = [IO.File]::Open($source, 'Open', 'Read', 'None') }
+            if ($case -eq 'tail') {
+                $bytes = $synthetic.bytes.Clone()
+                $bytes[-1] = 0
+                [IO.File]::WriteAllBytes($source, $bytes)
+            }
+            if ($case -eq 'truncated') { [IO.File]::WriteAllBytes($source, [byte[]]::new(31)) }
+            Invoke-SetupCase $exe $request 7
+        } finally {
+            if ($held) { $held.Dispose() }
+            if ($case -in 'truncated','tail') { [IO.File]::WriteAllBytes($source, $synthetic.bytes) }
+        }
+        $log = Read-NewSetupLog $old
+        if (!$log.Contains($expected[$case]) -or (Get-ChildItem -Force -LiteralPath $parent)) { throw 'Slice gate missed' }
+        Assert-NoEntries '' $before
+    }
+}
+
+function Wait-GitBarrier($Process, [string] $Point, [string] $Parent) {
+    $ready = "$root\git-$Point.ready"
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ($Process.HasExited -or $timer.Elapsed.TotalSeconds -ge 120) { throw 'Missing Git barrier' }
+        if ([IO.File]::Exists($ready)) {
+            try { $signal = [IO.File]::ReadAllBytes($ready) } catch [IO.IOException] {
+                # CREATE_NEW may be visible while the writer still holds its exclusive handle.
+                if (($_.Exception.HResult -band 65535) -ne 32) { throw }
+                continue
+            }
+            if (![Text.Encoding]::ASCII.GetString($signal).Equals($Point)) { throw 'Wrong Git barrier' }
+            $dirs = @(Get-ChildItem -LiteralPath $Parent -Force -Directory -Filter '.git-*')
+            if ($dirs.Length -ne 1 -or $dirs[0].Name -cnotmatch '\A\.git-[0-9a-fA-F]{16}\z') { throw 'Wrong stage' }
+            Assert-DirectoryChain $dirs[0].FullName
+            return $dirs[0].FullName
+        }
+        Start-Sleep -Milliseconds 50
+    } while ($true)
+}
+
+function Set-GitMutation([string] $Kind, [string] $Stage, [string] $Final, [string] $Outside) {
+    $marker = "$Stage\sentinel.txt"
+    switch ($Kind) {
+        'none' { return }
+        'source' { }
+        'target' { $marker = "$Final\sentinel.txt" }
+        { $_ -in 'case-source','case-target' } {
+            $dir = if ($Kind -eq 'case-source') { "$Stage\cmd" } else { $Final }
+            $old = if ($Kind -eq 'case-source') { "$dir\git.exe" } else { "$dir\LICENSE.txt" }
+            $marker = if ($Kind -eq 'case-source') { "$dir\GIT.EXE" } else { "$dir\license.txt" }
+            $id = Get-TestFileId $old
+            [IO.File]::Move($old, "$dir\other-name")
+            [IO.File]::Move("$dir\other-name", $marker)
+            if ((Get-TestFileId $marker) -cne $id) { throw 'Case change replaced file' }
+            return $marker
+        }
+        'hidden' { $marker = "$Stage\docs\hidden.txt" }
+        'post' { $marker = "$Stage\etc\post-install\x.post" }
+        'dll' { $marker = "$Stage\extra.dll" }
+        'empty' { return (New-Item -Type Directory "$Stage\docs\empty").FullName }
+        'missing' { Remove-Item -LiteralPath "$Stage\bin\bash.exe"; return }
+        'stream' {
+            $marker = "$Stage\LICENSE.txt"
+            [IO.File]::WriteAllText("${marker}:extra", 'private')
+            return $marker
+        }
+        'junction' { return (New-Item -Type Junction -Path "$Stage\docs\extra" -Target $Outside).FullName }
+        'hardlink' {
+            $marker = "$Stage\LICENSE.txt"
+            New-Item -Type HardLink -Path "$Outside\linked" -Target $marker | Out-Null
+            return $marker
+        }
+        'content' {
+            $marker = "$Stage\LICENSE.txt"
+            $data = [IO.File]::ReadAllBytes($marker)
+            $data[0] = $data[0] -bxor 1
+            [IO.File]::WriteAllBytes($marker, $data)
+            return $marker
+        }
+        { $_ -in 'bat','replace','moved' } {
+            $marker = if ($Kind -eq 'bat') { "$Stage\post-install.bat" }
+                      elseif ($Kind -eq 'moved') { "$Final\LICENSE.txt" } else { "$Stage\LICENSE.txt" }
+            $id = Get-TestFileId $marker
+            [IO.File]::Move($marker, "$Outside\original")
+            [IO.File]::Copy("$Outside\original", $marker)
+            if ((Get-TestFileId $marker) -ceq $id) { throw 'Replacement reused ID' }
+            if ($Kind -eq 'bat') { [IO.File]::WriteAllText($marker, 'unexpected') }
+            return $marker
+        }
+        default { throw 'Unknown injection' }
+    }
+    New-Item -Type File -Path $marker -Value ([guid]::NewGuid().ToString('N')) | Out-Null
+    if ($Kind -eq 'hidden') { [IO.File]::SetAttributes($marker, 'Hidden') }
+    return $marker
+}
+
+function Test-PortableOwnership([string] $Case, [bool] $Real) {
+    if ($Real) { throw 'Real archives are not authorized' }
+    $profile, $kind = $Case.Split(':')
+    $point = switch ($profile) {
+        'bad-tree' { 'before-bind' }
+        'init' { 'before-init' }
+        'post' { 'after-init' }
+        'publish' { 'after-move' }
+        'extract-cancel' { 'extract' }
+        default { $profile }
+    }
+    if (!$gitSetups.ContainsKey($profile)) { $gitSetups[$profile] = New-Fixture $profile }
+    $parent = (New-Item -Type Directory "$root\应用 $profile-$kind").FullName
+    $outside = (New-Item -Type Directory "$parent\other").FullName
+    [IO.File]::WriteAllText("$outside\keep", 'personal')
+    $final = "$parent\git"
+    $parentID = Get-TestFileId $parent
+    $control = $profile -eq 'control'
+    if (!$control) {
+        New-Item -Type Directory $final | Out-Null
+        $finalID = Get-TestFileId $final
+    }
+    $expected = if ($point -in 'before-move','after-move','undo','control') { 20 } else { 7 }
+    $before = Read-UserPath
+    $old = @(Get-SetupLogs)
+    $request = $silent + @('/LOG','/LANG=en',"/ROOT=$parent",'/REFPATH=yes','/PORTABLEGIT=yes','/GITPATH=yes')
+    $outsideSnapshot = Get-TreeSnapshot $outside
+    $signal = "$root\git-$point"
+    if ((Test-Path "$signal.ready") -or (Test-Path "$signal.go")) { throw 'Stale Git barrier' }
+    $process = Start-SetupCase $gitSetups[$profile] $request
+    $marker = $stage = $null
+    try {
+        if (!$control) {
+            $stage = Wait-GitBarrier $process $point $parent
+            $stageID = Get-TestFileId $stage
+            switch ($point) {
+                'extract' {
+                    $part = @(Get-ChildItem -LiteralPath $stage -Recurse -Force -File)
+                    if (!$part.Count -or $part.Count -ge 10) { throw 'Not a partial extraction' }
+                }
+                { $_ -in 'before-bind','before-init' } { Assert-PortableResult $stage $synthetic before-init }
+                'after-init' {
+                    $phase = if ($profile -eq 'post') { 'post-failure' } else { 'after-init' }
+                    Assert-PortableResult $stage $synthetic $phase
+                }
+                'before-move' { Assert-PortableResult $stage $synthetic after-init }
+                'after-move' {
+                    $moved = @(Get-ChildItem -LiteralPath $final -Force -Recurse -File)
+                    if ($moved.Count -ne 1 -or $moved[0].Name -cne 'LICENSE.txt') { throw 'Expected first file moved' }
+                }
+                'undo' { Assert-PortableResult $final $synthetic published }
+            }
+            $marker = Set-GitMutation $kind $stage $final $outside
+            if ($marker) { $sentinel = Get-ItemSnapshot $marker }
+            if ($point -eq 'before-bind') { $unbound = Get-TreeSnapshot $stage }
+            $outsideSnapshot = Get-TreeSnapshot $outside
+            [IO.File]::Open("$signal.go", 'CreateNew', 'Write', 'None').Dispose()
+        }
+        if ((Wait-Result $process 240) -ne $expected) { throw 'Wrong Git transaction outcome' }
+    } finally {
+        if (!$process.HasExited) { $process.Kill($true); $process.WaitForExit() }
+    }
+    $log = Read-NewSetupLog $old
+    if (!$control) { Remove-Item -LiteralPath "$signal.ready", "$signal.go" }
+    $verified = $log.Contains('GitFixture: verified publication; rolling back before commit')
+    if ($verified -ne ($control -or $point -eq 'undo') -or $log.Contains('GitFixture timeout:')) {
+        throw 'Unexpected publication result'
+    }
+    if ($expected -eq 20 -and !$log.Contains('PortableGit publish: ')) { throw 'Missing publication attempt' }
+    if ($profile -eq 'init' -and !$log.Contains('PortableGit: initialization failure fixture')) { throw 'Missed init' }
+    if ($profile -eq 'publish' -and !$log.Contains('PortableGit: partial publish fixture')) { throw 'Missed move' }
+    if ($expected -eq 20) {
+        Assert-NoEntries "$parent\ref" $before
+        Uninstall-Test "$parent\ref"
+    }
+    Assert-NoEntries '' $before
+    if ((Test-Path "$parent\ref") -or (Get-TestFileId $parent) -cne $parentID -or
+        $outsideSnapshot -cne (Get-TreeSnapshot $outside)) { throw 'Changed adjacent files' }
+    if ($control) {
+        if (Test-Path $final) { throw 'Unexpected target directory' }
+    } else {
+        if ((Get-TestFileId $final) -cne $finalID) { throw 'Replaced existing target' }
+        $left = @(Get-ChildItem -LiteralPath $final -Force -Recurse)
+        $count = if ($kind -in 'target','moved','case-target') { 1 } else { 0 }
+        if ($left.Count -ne $count) { throw 'Unexpected published items' }
+    }
+    if ($marker -and $sentinel -cne (Get-ItemSnapshot $marker)) { throw 'Lost sentinel' }
+    if ($kind -in 'case-source','case-target' -and
+        (!([IO.Directory]::GetFiles((Split-Path -Parent $marker)) -ccontains $marker) -or
+         !$log.Contains('PortableGit: check files left in: '))) { throw 'Lost case change or retention notice' }
+    if ($point -eq 'before-bind' -and $unbound -cne (Get-TreeSnapshot $stage)) { throw 'Claimed unbound tree' }
+    $remaining = @(Get-ChildItem -LiteralPath $parent -Force -Filter '.git-*')
+    if ($point -in 'extract','before-bind' -or ($marker -and $marker.StartsWith("$stage\"))) {
+        if ($remaining.Count -ne 1 -or (Get-TestFileId $stage) -cne $stageID -or
+            !$log.Contains("PortableGit: check files left in: $stage")) { throw 'Missing retention evidence' }
+    } elseif ($remaining.Count) { throw 'Unexpected rollback residue' }
+}
+
+function Test-GitRace([string] $Exe, [string] $Point) {
+    $parent = (New-Item -Type Directory "$root\$Point").FullName
+    $machine = "HKCU:\$testKey\Machine"
+    $late = "$root\late-git"
+    foreach ($path in 'cmd\git.exe','bin\bash.exe') {
+        New-Item -Type File -Force "$late\$path" -Value 'personal' | Out-Null
+    }
+    $snapshot = Get-TreeSnapshot $late
+    Set-TestPath Machine $null
+    Set-TestPath Environment '%TOOLSDIR%\cmd' ExpandString
+    Set-ItemProperty $machine TOOLSDIR "$root\empty"
+    Set-ItemProperty "HKCU:\$testKey" PathFailure $Point
+    $before = Read-UserPath
+    try {
+        Invoke-SetupCase $Exe ($silent + @("/ROOT=$parent",'/REFPATH=yes','/PORTABLEGIT=yes','/GITPATH=yes')) 20
+        if ((Get-ItemPropertyValue $machine TOOLSDIR) -cne $late) { throw 'Git race did not occur' }
+        Assert-NoEntries "$parent\ref" $before
+        if ($Point -eq 'git-after') { $saved = Get-TreeSnapshot "$parent\git" }
+        elseif (Test-Path "$parent\git") { throw 'Published despite race' }
+        Uninstall-Test "$parent\ref"
+        Assert-NoEntries '' $before
+        if ($Point -eq 'git-after' -and $saved -cne (Get-TreeSnapshot "$parent\git")) { throw 'Changed Git' }
+        if ($snapshot -cne (Get-TreeSnapshot $late)) { throw 'Changed external tools' }
+    } finally {
+        Remove-ItemProperty $machine TOOLSDIR
+        Set-ItemProperty "HKCU:\$testKey" PathFailure ''
+        Set-TestPath Environment $null
+    }
 }
 
 function Test-PortableGit {
@@ -1106,6 +1494,19 @@ $offline = New-Fixture offline
 Test-Preflight
 Test-PathDependencies
 Test-GitSelection
+$synthetic = New-GitArchive
+$gitSetups = @{ control = New-Fixture control }
+Test-SliceFailures $gitSetups.control
+foreach ($case in 'control:none','init:none','post:none','publish:none',
+         'extract-cancel:none','extract-cancel:source','extract:source',
+         'before-bind:hidden','before-bind:empty','before-bind:post','before-bind:bat',
+         'before-bind:missing','before-bind:content','before-bind:stream','before-bind:hardlink','before-bind:junction',
+         'bad-tree:none','before-init:replace','before-init:case-source','before-init:source','after-init:dll',
+         'before-move:source','before-move:target','after-move:source','after-move:target','after-move:moved',
+         'after-move:case-source','undo:source','undo:target','undo:moved','undo:case-target') {
+    Test-PortableOwnership $case $false
+}
+Test-GitRace $gitSetups.control git-before
 foreach ($case in 'existing', 'machine', 'empty', 'process', 'race', 'write', 'verify', 'notify', 'late-remote', 'generations') {
     Invoke-OwnershipCase $offline $Target $root $case
 }
