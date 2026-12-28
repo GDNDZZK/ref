@@ -209,8 +209,7 @@ struct ListLevel
 
 struct ListItemState
 {
-	bool isTask = false;
-	bool taskChecked = false;
+	char taskMark = 0;
 	bool firstBlockUsed = false;
 	bool hasAnyChildBlock = false;
 	bool inImplicitTightPara = false;
@@ -872,6 +871,7 @@ struct ImporterState
 	QList<ListItemState> listItemStack;
 	QList<InlineImageAnchor> imageSpanStack;
 	QList<InlineImageAnchor> images;
+	QList<CodeAnchor> codeBlocks;
 	ReferenceBindings bindings;
 	QTextTable* currentTable = nullptr;
 	int tableRow = -1;
@@ -1008,11 +1008,21 @@ struct ImporterState
 			{
 				item.firstBlockUsed = true;
 				attachToList = true;
-				if(item.isTask)
+				switch(item.taskMark)
 				{
-					effectiveFmt.setMarker(item.taskChecked
-					                           ? QTextBlockFormat::MarkerType::Checked
-					                           : QTextBlockFormat::MarkerType::Unchecked);
+				case 'x':
+				case 'X':
+					effectiveFmt.setMarker(QTextBlockFormat::MarkerType::Checked);
+					break;
+				case '~':
+				case '-':
+					effectiveFmt.setProperty(TaskMarkProperty, static_cast<int>(item.taskMark));
+					[[fallthrough]];
+				case ' ':
+					effectiveFmt.setMarker(QTextBlockFormat::MarkerType::Unchecked);
+					break;
+				default:
+					break;
 				}
 			}
 			else
@@ -1126,8 +1136,10 @@ struct ImporterState
 		{
 			const auto* liDetail = static_cast<const MD_BLOCK_LI_DETAIL*>(detail);
 			ListItemState item;
-			item.isTask = (liDetail->is_task != 0);
-			item.taskChecked = item.isTask && (liDetail->task_mark != ' ');
+			if(liDetail->is_task)
+			{
+				item.taskMark = liDetail->task_mark;
+			}
 			listItemStack.push_back(item);
 			break;
 		}
@@ -1164,6 +1176,11 @@ struct ImporterState
 			pendingCodeNewline = false;
 			codeBlockFormat = QTextBlockFormat{};
 			applyContainerBlockProperties(codeBlockFormat, false);
+			if(style.embedCodeBlocks)
+			{
+				codeBlockFormat.setLayoutDirection(Qt::LeftToRight);
+				codeBlockFormat.setAlignment(Qt::AlignLeft | Qt::AlignAbsolute);
+			}
 			codeCharFormat = charFormatStack.back();
 			codeCharFormat.setFontFamilies({style.monoFamily});
 			codeCharFormat.setFontFixedPitch(true);
@@ -1174,7 +1191,12 @@ struct ImporterState
 			}
 			inExplicitLeafBlock = true;
 			startLeafBlock(codeBlockFormat, codeCharFormat);
-			if(!listStack.isEmpty())
+			if(style.embedCodeBlocks)
+			{
+				codeBlocks.append(CodeAnchor{cursor.position(), {}});
+				cursor.insertText(u"\u200B"_s, codeCharFormat);
+			}
+			else if(!listStack.isEmpty())
 			{
 				codeBlockFormat.setIndent(static_cast<int>(listStack.size()));
 			}
@@ -1437,33 +1459,36 @@ struct ImporterState
 		}
 		if(inCodeBlock)
 		{
-			if(size == 1 && text[0] == '\n')
+			// MD4C terminates every line, even an unterminated last line. Emit a
+			// break only once the following line has actually begun.
+			if(pendingCodeNewline)
 			{
-				if(pendingCodeNewline)
+				if(style.embedCodeBlocks)
+				{
+					codeBlocks.last().text += u'\n';
+				}
+				else
 				{
 					cursor.insertBlock(codeBlockFormat, codeCharFormat);
 					cursor.setCharFormat(codeCharFormat);
 				}
-				pendingCodeNewline = true;
-				return 0;
 			}
+			pendingCodeNewline = size == 1 && text[0] == '\n';
 			if(pendingCodeNewline)
 			{
-				cursor.insertBlock(codeBlockFormat, codeCharFormat);
-				cursor.setCharFormat(codeCharFormat);
-				pendingCodeNewline = false;
+				return 0;
 			}
-			if(type == MD_TEXT_NULLCHAR)
+			QString chunk = type == MD_TEXT_NULLCHAR ? QString(QChar(ReplacementChar)) : QString::fromUtf8(text, size);
+			if(context.cjkEmphasis)
 			{
-				cursor.insertText(QString(QChar(ReplacementChar)), codeCharFormat);
+				chunk.remove(CjkEmphasisSentinel);
+			}
+			if(style.embedCodeBlocks)
+			{
+				codeBlocks.last().text += chunk;
 			}
 			else
 			{
-				QString chunk = QString::fromUtf8(text, static_cast<qsizetype>(size));
-				if(context.cjkEmphasis)
-				{
-					chunk.remove(CjkEmphasisSentinel);
-				}
 				cursor.insertText(chunk, codeCharFormat);
 			}
 			return 0;
@@ -1550,7 +1575,7 @@ ImportResult runImport(
 	const int nextBlockNumber = state.isFreshEmptyBlock
 	                              ? state.cursor.block().blockNumber()
 	                              : document->lastBlock().blockNumber() + 1;
-	return {std::move(state.anchors), nextBlockNumber, std::move(state.images)};
+	return {std::move(state.anchors), nextBlockNumber, std::move(state.images), std::move(state.codeBlocks)};
 }
 
 // The gallery needs occurrences even for rows which have never had a QML delegate.

@@ -8,11 +8,14 @@
 #include <QMetaType>
 #include <memory>
 #include <QStringView>
+#include <QTextFormat>
 
 class QTextDocument;
 
 namespace refgui::session
 {
+
+inline constexpr int TaskMarkProperty = QTextFormat::UserProperty + 1;
 
 struct MarkdownStyle
 {
@@ -21,6 +24,7 @@ struct MarkdownStyle
 	QColor codeBackground;
 	QColor quoteColor;
 	QColor markBackground;
+	bool embedCodeBlocks = false;
 };
 
 struct ImageReferencePool;
@@ -86,11 +90,18 @@ struct InlineImageAnchor
 // On the model/document thread only, like the part's reference pool.
 bool isWebImageSource(const InlineImageAnchor& anchor, const ImportContext& context);
 
+struct CodeAnchor
+{
+	int start = 0;
+	QString text;
+};
+
 struct ImportResult
 {
 	QList<InlineMathAnchor> inlineMath;
 	int nextBlockNumber = 0;
 	QList<InlineImageAnchor> inlineImages{};
+	QList<CodeAnchor> codeBlocks{};
 };
 
 QList<InlineImageAnchor> imageIndex(const QString& text, const ImageReferences& references);

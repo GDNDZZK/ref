@@ -1,5 +1,7 @@
 # Vendored md4c 0.5.2. Re-apply these local patches when upgrading:
 # - md_collect_marks: only "~~" marks strikethrough (a single "~" stays text).
+# - md_analyze_line: [~] and [-] list tasks with a nonempty same-line body.
+# - md_process_verbatim_block_contents: retain complete tabs after code dedent.
 # - MD_PARSER::ref_definition_line: report definition lines without container prefixes.
 # - collect_refs/shared_refs/bind_ref: transfer dictionaries in md_parse, skip inline
 #   processing on collection, pass signed slots via link dummy marks to A/IMG details.
