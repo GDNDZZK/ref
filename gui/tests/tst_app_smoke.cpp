@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <utility>
 
 #ifdef Q_OS_WIN
@@ -574,7 +575,7 @@ void StartupCase::onHttp()
 
 void StartupCase::sendRequest(QJsonObject body)
 {
-	if(fault != Fault::None || pending || closing || !sameServer() || deadline.hasExpired())
+	if(fault != Fault::None || pending || closing || id < 0 || id == (std::numeric_limits<int>::max)() || !sameServer() || deadline.hasExpired())
 	{
 		fail(Fault::Status);
 		return;
@@ -590,7 +591,7 @@ void StartupCase::sendRequest(QJsonObject body)
 
 void StartupCase::advance()
 {
-	if(fault != Fault::None || !held || !hello || pending || closing || (replied && !httpClosed))
+	if(fault != Fault::None || !held || !hello || pending || closing || checked > 0 || (replied && !httpClosed))
 	{
 		return;
 	}
@@ -663,6 +664,19 @@ void StartupCase::onFrame(const QString& text)
 		return;
 	}
 
+	if(checked > 0)
+	{
+		// Only the Ping following the final status can be outstanding now.
+		if(!result.isEmpty() || closing || !httpClosed || !sameServer() || fault != Fault::None || deadline.hasExpired())
+		{
+			fail(Fault::Status);
+			return;
+		}
+		closing = true;
+		control.close();
+		return;
+	}
+
 	const QJsonObject status = result.value(u"status"_s).toObject();
 	if(result.size() != 1 || !emptyStatus(status, version))
 	{
@@ -697,8 +711,8 @@ void StartupCase::onFrame(const QString& text)
 		fail(Fault::Status);
 		return;
 	}
-	closing = true;
-	control.close();
+	// Read through one more ordered RPC response instead of closing on the last status.
+	sendRequest(proto::request::ping());
 }
 
 bool StartupCase::checkCache() const
