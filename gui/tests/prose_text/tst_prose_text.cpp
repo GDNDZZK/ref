@@ -257,6 +257,7 @@ private slots:
 	void tailInlineMathRendersAfterStreamingEndsAndAppendsCleanly();
 	void linkReferenceDefinitionResolvesAcrossBlocksWhenStreamingEnds();
 	void inlinePreviewUsesOnlyChatProvider();
+	void cachesWebImageSources();
 };
 
 void TestProseText::initTestCase()
@@ -924,6 +925,104 @@ void TestProseText::inlinePreviewUsesOnlyChatProvider()
 	provider->requests.last()->complete();
 	QVERIFY(!markdown->activateInlineImage(stale));
 	QCOMPARE(f.doc->toPlainText(), u"new text"_s);
+	QVERIFY(f.warningSpy->isEmpty());
+}
+
+void TestProseText::cachesWebImageSources()
+{
+	using namespace refgui::session;
+	// Exercise the real document without connecting openLink/copyAddress to external handlers.
+	ProseFixture f;
+	QVERIFY(f.create(QByteArrayLiteral(R"qml(
+import QtQuick
+import RefGui
+
+TextEdit {
+	id: editor
+	width: 600
+	height: 400
+	textFormat: TextEdit.RichText
+	readOnly: true
+	MarkdownDocument { document: editor.textDocument; enabled: true }
+}
+)qml")));
+	auto* provider = new PreviewProvider;
+	f.engine->addImageProvider(u"chatimage"_s, provider);
+	auto* markdown = f.prose->findChild<MarkdownDocument*>();
+	QVERIFY(markdown);
+	const auto useReferences = [&](const ImageReferences& refs) {
+		markdown->setImageContext({{u"sessionId"_s, u"s"_s}, {u"messageId"_s, u"m"_s}, {u"partIndex"_s, 2},
+		                           {u"revision"_s, refs.revision}, {u"references"_s, QVariant::fromValue(refs)}});
+	};
+	const auto links = [&](QStringView suffix) {
+		QStringList result;
+		const auto actions = markdown->imageActions();
+		for(const auto& action : actions)
+		{
+			const QString link = action.toMap().value(u"link"_s).toString();
+			if(link.endsWith(suffix))
+			{
+				result.append(link);
+			}
+		}
+		return result;
+	};
+
+	const QString one = u"![][r]"_s;
+	const QString many = u"![][r] "_s.repeated(1000);
+	const QString base = u"https://example.invalid/"_s + QString(256 * 1024, u'x');
+	const ImageReferences refs(many + u"\n\n[r]: "_s + base + u"?x=1&amp;y=%2F"_s, u"v1"_s);
+	const auto indexed = imageIndex(one, refs);
+	QCOMPARE(indexed.size(), 1);
+	QCOMPARE(refs.stats().webAddressParses, 0);
+	useReferences(refs);
+	f.doc->setLayoutEnabled(false); // Skip layout, not prepareImages/writeImage, for the large paragraph.
+	markdown->setSource(many);
+	QCOMPARE(links(u"/source").size(), 1000);
+	QCOMPARE(links(u"/copy").size(), 1000);
+	QCOMPARE(refs.stats().webAddressParses, 1);
+	markdown->setSource(one);
+	f.doc->setLayoutEnabled(true);
+	markdown->setLinkColor(Qt::blue);
+	QVERIFY(provider->keys.isEmpty());
+	markdown->updateImageVisibility(f.prose);
+	QCOMPARE(provider->keys.size(), 1);
+	provider->requests.last()->complete();
+	const auto before = findFirstImageFormat(f.doc);
+	QVERIFY(before && before->width() > 70);
+	markdown->resizeImages(70);
+	const auto after = findFirstImageFormat(f.doc);
+	QVERIFY(after && after->width() <= 70);
+	QCOMPARE(refs.stats().webAddressParses, 1);
+	QCOMPARE(refs.stats().definitionDigests, 1);
+
+	QSignalSpy opened(markdown, &MarkdownDocument::openLink);
+	QSignalSpy copied(markdown, &MarkdownDocument::copyAddress);
+	QVERIFY(markdown->activateInlineImage(links(u"/source").value(0)));
+	QVERIFY(markdown->activateInlineImage(links(u"/copy").value(0)));
+	QCOMPARE(opened.size(), 1);
+	QCOMPARE(copied.size(), 1);
+	QCOMPARE(opened.first().first().toString(), base + u"?x=1&y=%2F"_s);
+	QCOMPARE(copied.first().first().toString(), opened.first().first().toString());
+
+	const ImageReferences invalid(one + u"\n\n[r]: https://user@example.invalid/x"_s, u"v2"_s);
+	useReferences(invalid);
+	markdown->setSource(u"![][r] ![][r]"_s);
+	QVERIFY(links(u"/source").isEmpty());
+	QCOMPARE(links(u"/copy").size(), 2);
+	QCOMPARE(invalid.stats().webAddressParses, 1);
+
+	const ImportContext context{true, true, refs.pool};
+	auto changed = indexed.first();
+	changed.src[0] = u'x';
+	QVERIFY(!isWebImageSource(changed, context));
+	QCOMPARE(refs.stats().webAddressParses, 2);
+	QVERIFY(isWebImageSource(indexed.first(), context));
+	QCOMPARE(refs.stats().webAddressParses, 2);
+	const auto direct = imageIndex(u"![](http://example.invalid/%zz)"_s, refs);
+	QCOMPARE(direct.size(), 1);
+	QVERIFY(!isWebImageSource(direct.first(), context));
+	QCOMPARE(refs.stats().webAddressParses, 3);
 	QVERIFY(f.warningSpy->isEmpty());
 }
 

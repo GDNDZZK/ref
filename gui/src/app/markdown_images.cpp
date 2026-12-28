@@ -62,13 +62,6 @@ bool intersectsImage(const QTextCursor& cursor, const QRectF& visible)
 	return false;
 }
 
-bool webAddress(const QString& address)
-{
-	const QUrl url(address, QUrl::StrictMode);
-	return url.isValid() && !url.host().isEmpty() && url.userInfo().isEmpty()
-	       && (url.scheme() == u"https" || url.scheme() == u"http");
-}
-
 } // namespace
 
 void MarkdownDocument::setImageContext(const QVariantMap& context)
@@ -203,7 +196,7 @@ void MarkdownDocument::writeImage(InlineImageSpan& span)
 		}
 	}
 	linkText(u"/copy"_s, tr("Copy image address"), u"⧉"_s);
-	if(webAddress(span.anchor.src))
+	if(refgui::session::isWebImageSource(span.anchor, m_context))
 	{
 		linkText(u"/source"_s, tr("Open original image"), u"↗"_s);
 	}

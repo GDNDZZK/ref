@@ -34,6 +34,7 @@ struct ImageReferenceStats
 	quint64 indexCalls = 0;
 	quint64 definitionBinds = 0;
 	quint64 definitionDigests = 0;
+	quint64 webAddressParses = 0;
 };
 
 // Copies through QVariant/QML share the pool for the lifetime of one part revision.
@@ -81,6 +82,9 @@ struct InlineImageAnchor
 	int length = 0;
 	std::shared_ptr<const PreviewSource> boundSource{};
 };
+
+// On the model/document thread only, like the part's reference pool.
+bool isWebImageSource(const InlineImageAnchor& anchor, const ImportContext& context);
 
 struct ImportResult
 {

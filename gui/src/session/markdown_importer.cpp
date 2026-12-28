@@ -16,6 +16,7 @@
 #include <QTextTable>
 #include <QTextTableCell>
 #include <QTextTableFormat>
+#include <QUrl>
 #include <QtGlobal>
 
 #include <array>
@@ -40,12 +41,19 @@ struct PreviewSource
 {
 	const QString src;
 	const QString digest;
+	// Memoize only on the model/document thread. Gallery-only bindings never need a QUrl.
+	mutable std::optional<bool> webAddress{};
+
+	bool matches(const QString& address) const
+	{
+		return src.size() == address.size() && src.constData() == address.constData();
+	}
 };
 
 QString previewId(const QString& messageId, int partIndex, const InlineImageAnchor& anchor)
 {
 	const auto& source = anchor.boundSource;
-	if(source && source->src.size() == anchor.src.size() && source->src.constData() == anchor.src.constData())
+	if(source && source->matches(anchor.src))
 	{
 		return previewPart(messageId, partIndex) + u':' + source->digest;
 	}
@@ -79,6 +87,29 @@ struct ImageReferencePool
 
 	bool ensureReady();
 };
+
+bool isWebImageSource(const InlineImageAnchor& anchor, const ImportContext& context)
+{
+	const auto& source = anchor.boundSource;
+	const bool bound = source && source->matches(anchor.src);
+	if(bound && source->webAddress.has_value())
+	{
+		return *source->webAddress;
+	}
+
+	if(context.previewAttributes)
+	{
+		++context.previewAttributes->stats.webAddressParses;
+	}
+	const QUrl url(anchor.src, QUrl::StrictMode);
+	const bool web = url.isValid() && !url.host().isEmpty() && url.userInfo().isEmpty()
+	                 && (url.scheme() == u"https" || url.scheme() == u"http");
+	if(bound)
+	{
+		source->webAddress = web;
+	}
+	return web;
+}
 
 ImageReferences::ImageReferences() : ImageReferences({}, {}) {}
 
