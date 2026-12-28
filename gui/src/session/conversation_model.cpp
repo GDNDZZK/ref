@@ -594,7 +594,7 @@ ConversationModel::Built ConversationModel::buildNodes(const QList<proto::Messag
 }
 
 // Undo and jumps replace history without going through removeMessage or either trim path.
-void ConversationModel::reconcileImages(QList<Block>& rows)
+QStringList ConversationModel::reconcileImages(QList<Block>& rows) const
 {
 	QSet<QString> removed;
 	QHash<QString, const Block*> previews;
@@ -627,9 +627,15 @@ void ConversationModel::reconcileImages(QList<Block>& rows)
 	{
 		removed.insert(old->messageId);
 	}
-	if(!removed.isEmpty())
+	return removed.values();
+}
+
+void ConversationModel::invalidateImages(const QStringList& ids)
+{
+	if(!ids.isEmpty())
 	{
-		emit messagesEvicted(removed.values());
+		emit messagesEvicted(ids);
+		emit previewImagesChanged();
 	}
 }
 
@@ -640,7 +646,7 @@ void ConversationModel::reset(const QList<proto::Message>& messages,
 {
 	m_pacing.clear();
 	auto [nodes, rows] = buildNodes(messages, startSeq);
-	reconcileImages(rows);
+	const QStringList removed = reconcileImages(rows);
 	const quint64 nextTotal = std::max<quint64>(totalMessages, startSeq + static_cast<quint64>(messages.size()));
 
 	beginResetModel();
@@ -652,6 +658,7 @@ void ConversationModel::reset(const QList<proto::Message>& messages,
 	m_lastCompactionSeq = maxSeq(lastCompactionSeq, scanLastCompactionSeq());
 	endResetModel();
 	refreshDerivedState();
+	invalidateImages(removed);
 	emit windowChanged();
 }
 
@@ -662,7 +669,7 @@ void ConversationModel::replaceHistory(const QList<proto::Message>& messages,
 {
 	m_pacing.clear();
 	auto [nodes, rows] = buildNodes(messages, startSeq);
-	reconcileImages(rows);
+	const QStringList removed = reconcileImages(rows);
 	const quint64 nextTotal = std::max<quint64>(totalMessages, startSeq + static_cast<quint64>(messages.size()));
 
 	const qsizetype comparable = std::min(m_rows.size(), rows.size());
@@ -696,6 +703,7 @@ void ConversationModel::replaceHistory(const QList<proto::Message>& messages,
 	}
 	m_lastCompactionSeq = maxSeq(lastCompactionSeq, scanLastCompactionSeq());
 	refreshDerivedState();
+	invalidateImages(removed);
 	emit windowChanged();
 }
 
@@ -1107,7 +1115,6 @@ void ConversationModel::removeMessage(const QString& messageId)
 		return;
 	}
 
-	emit messagesEvicted({messageId});
 	const quint64 removedSeq = m_loadedStart + static_cast<quint64>(messageIndex);
 	const qsizetype first = firstRowOf(messageIndex);
 	const qsizetype count = m_messages.at(messageIndex).rows();
@@ -1131,6 +1138,7 @@ void ConversationModel::removeMessage(const QString& messageId)
 			}
 		}
 		refreshDerivedState();
+		invalidateImages({messageId});
 		emit windowChanged();
 		return;
 	}
@@ -1160,6 +1168,7 @@ void ConversationModel::removeMessage(const QString& messageId)
 		}
 	}
 	refreshDerivedState();
+	invalidateImages({messageId});
 	emit windowChanged();
 }
 
@@ -1668,6 +1677,15 @@ void ConversationModel::updateAfterPartChange(qsizetype messageIndex, qsizetype 
 void ConversationModel::replaceRows(qsizetype first, qsizetype oldCount, const QList<Block>& fresh)
 {
 	const qsizetype common = std::min(oldCount, fresh.size());
+	QSet<QString> discarded;
+	for(qsizetype i = 0; i < oldCount; ++i)
+	{
+		const Block& old = m_rows.at(first + i);
+		if(!old.previewContext.isEmpty() && (i >= common || old.previewContext != fresh.at(i).previewContext))
+		{
+			discarded.insert(old.messageId);
+		}
+	}
 	for(qsizetype i = 0; i < common; ++i)
 	{
 		// The position in the conversation is not the builders' to say, see refreshContext().
@@ -1679,6 +1697,10 @@ void ConversationModel::replaceRows(qsizetype first, qsizetype oldCount, const Q
 		   && row.toolName == previous.toolName && row.inputJson == previous.inputJson)
 		{
 			row.richBlocksCache = previous.richBlocksCache;
+			if(row.partIndex == previous.partIndex && row.previewContext == previous.previewContext)
+			{
+				row.previewImages = previous.previewImages;
+			}
 		}
 		const QList<int> roles = changedRoles(previous, row);
 		if(roles.isEmpty())
@@ -1708,6 +1730,7 @@ void ConversationModel::replaceRows(qsizetype first, qsizetype oldCount, const Q
 		m_rows.remove(first + fresh.size(), oldCount - fresh.size());
 		endRemoveRows();
 	}
+	invalidateImages(discarded.values());
 }
 
 void ConversationModel::notifyOpensTurn(qsizetype row)
@@ -1746,14 +1769,15 @@ void ConversationModel::setPreviewPacing(const QString& messageId, qsizetype par
 
 void ConversationModel::setPreviewImages(int row, const QString& messageId, int partIndex, const QVariantList& entries)
 {
-	if(row < 0 || row >= m_rows.size() || entries.isEmpty())
+	if(row < 0 || row >= m_rows.size() || entries.isEmpty() || m_pacing.contains({messageId, partIndex}))
 	{
 		return;
 	}
 	Block& block = m_rows[row];
 	const QVariantMap first = entries.first().toMap();
 	if(block.messageId != messageId || block.partIndex != partIndex || block.previewContext.isEmpty()
-	   || block.previewContext.value(u"segment"_s) != first.value(u"segment"_s))
+	   || block.previewContext.value(u"segment"_s) != first.value(u"segment"_s)
+	   || block.previewContext.value(u"revision"_s) != first.value(u"revision"_s))
 	{
 		return;
 	}

@@ -35,6 +35,7 @@ class TestConversationFeed : public QObject
 
 private slots:
 	void paceTextDeltas();
+	void previewWaitsForLastChunkInBatch();
 	void showsToolInputAtOnce();
 	void wholePartExtendingShownTextIsPaced();
 	void textThatDoesNotContinueReplacesAtOnce();
@@ -44,6 +45,30 @@ private slots:
 	void removalFlushesFirst();
 	void ignoresDeltasOfUnknownMessages();
 };
+
+void TestConversationFeed::previewWaitsForLastChunkInBatch()
+{
+	ConversationModel model;
+	ConversationFeed feed(model);
+	const QString id = u"reply"_s;
+	const QString image = u"![a](abc)"_s;
+	const QString full = image + u" final"_s;
+	feed.apply(MessageEvent{assistant(id, {text({}), text({})}, false)});
+	feed.apply(textDelta(id, 0, image));
+	feed.apply(textDelta(id, 1, u"B"_s));
+	feed.apply(textDelta(id, 0, u" final"_s));
+	feed.apply(MessageEvent{assistant(id, {text(full), text(u"B"_s)})});
+	const auto check = [&] {
+		if(!roleOf(model, 0, ConversationModel::PreviewContextRole).toMap().isEmpty())
+		{
+			QCOMPARE(model.partText(id, 0), full);
+		}
+	};
+	connect(&model, &ConversationModel::dataChanged, this, check);
+	connect(&model, &ConversationModel::rowsInserted, this, check);
+	feed.flush();
+	QVERIFY(!roleOf(model, 0, ConversationModel::PreviewContextRole).toMap().isEmpty());
+}
 
 void TestConversationFeed::paceTextDeltas()
 {

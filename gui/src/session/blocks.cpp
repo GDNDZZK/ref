@@ -1,6 +1,7 @@
 #include "session/blocks.h"
 #include "session/markdown_importer.h"
 
+#include <QCryptographicHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QVariantMap>
@@ -257,7 +258,9 @@ QList<Block> textBlocks(const MessageHeader& header, qsizetype index, const QStr
 	}
 	if(!streaming && header.role == proto::Role::Assistant && header.timeEnd && !header.error)
 	{
-		const QString definitions = text.contains(u"![") ? imageReferenceDefinitions(text) : QString();
+		const bool hasImages = text.contains(u"![");
+		const QString definitions = hasImages ? imageReferenceDefinitions(text) : QString();
+		const QString revision = hasImages ? QString::fromLatin1(QCryptographicHash::hash(text.toUtf8(), QCryptographicHash::Sha256).toHex()) : QString();
 		for(qsizetype i = 0; i < blocks.size(); ++i)
 		{
 			Block& block = blocks[i];
@@ -268,7 +271,7 @@ QList<Block> textBlocks(const MessageHeader& header, qsizetype index, const QStr
 			block.timeEnd = *header.timeEnd;
 			if(block.content.contains(u"!["))
 			{
-				block.previewContext = {{u"segment"_s, static_cast<int>(i)}, {u"definitions"_s, definitions}};
+				block.previewContext = {{u"segment"_s, static_cast<int>(i)}, {u"definitions"_s, definitions}, {u"revision"_s, revision}};
 			}
 		}
 	}

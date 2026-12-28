@@ -2,6 +2,7 @@
 
 #include <QByteArray>
 #include <QFont>
+#include <QSet>
 #include <QTextBlock>
 #include <QTextBlockFormat>
 #include <QTextCharFormat>
@@ -482,6 +483,7 @@ struct ImporterState
 	QList<ListItemState> listItemStack;
 	QList<InlineImageAnchor> imageSpanStack;
 	QList<InlineImageAnchor> images;
+	QSet<QString> imageAttributes;
 	QTextTable* currentTable = nullptr;
 	int tableRow = -1;
 	int tableCol = -1;
@@ -986,6 +988,12 @@ struct ImporterState
 		return 0;
 	}
 
+	// A long reference title or source may be used by many occurrences in one document.
+	QString imageAttribute(const MD_ATTRIBUTE& attribute)
+	{
+		return *imageAttributes.insert(resolveAttribute(attribute));
+	}
+
 	int enterSpan(MD_SPANTYPE type, const void* detail)
 	{
 		flushTextBuffer();
@@ -1022,8 +1030,8 @@ struct ImporterState
 		case MD_SPAN_IMG:
 		{
 			const auto* imgDetail = static_cast<const MD_SPAN_IMG_DETAIL*>(detail);
-			const QString src = resolveAttribute(imgDetail->src);
-			imageSpanStack.append(InlineImageAnchor{src, {}, resolveAttribute(imgDetail->title),
+			const QString src = imageAttribute(imgDetail->src);
+			imageSpanStack.append(InlineImageAnchor{src, {}, imageAttribute(imgDetail->title),
 			                                         charFormatStack.back().anchorHref(), cursor.position()});
 			pushLinkFormat(src);
 			break;

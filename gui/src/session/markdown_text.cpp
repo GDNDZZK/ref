@@ -805,6 +805,27 @@ QString makeInlineMathMarker(qsizetype index)
 qsizetype linkRefDefLineEnd(QStringView text, qsizetype lineStart);
 qsizetype linkDestinationEnd(QStringView text, qsizetype openParenPos);
 
+// Reference labels must compare with the original definition, including TeX delimiters.
+qsizetype imageLabelEnd(QStringView markdown, qsizetype open)
+{
+	for(qsizetype i = open + 1; i < markdown.size(); ++i)
+	{
+		if(markdown.at(i) == u'\\')
+		{
+			++i;
+		}
+		else if(markdown.at(i) == u'[')
+		{
+			break; // nested brackets are not reference labels
+		}
+		else if(markdown.at(i) == u']')
+		{
+			return i + 1;
+		}
+	}
+	return -1;
+}
+
 QString prepareInlineSegment(QStringView markdown, bool mathPlaceholders, QList<InlineMathToken>& inlineMath)
 {
 	QString out;
@@ -824,6 +845,14 @@ QString prepareInlineSegment(QStringView markdown, bool mathPlaceholders, QList<
 		else if(i == 0 || markdown.at(i - 1) == u'\n')
 		{
 			linkEnd = linkRefDefLineEnd(markdown, i);
+		}
+		if(linkEnd < 0 && current == u'[' && i > 0 && (markdown.at(i - 1) == u'!' || markdown.at(i - 1) == u']'))
+		{
+			const qsizetype labelEnd = imageLabelEnd(markdown, i);
+			if(labelEnd > i && (labelEnd == markdown.size() || markdown.at(labelEnd) != u'('))
+			{
+				linkEnd = labelEnd;
+			}
 		}
 		if(linkEnd > i)
 		{
@@ -1272,6 +1301,14 @@ qsizetype linkRefDefLineEnd(QStringView text, qsizetype lineStart)
 	while(pos < text.size() && (text.at(pos) == u' ' || text.at(pos) == u'\t'))
 	{
 		++pos;
+	}
+	if(pos < text.size() && text.at(pos) == u'\n')
+	{
+		++pos;
+		while(pos < text.size() && (text.at(pos) == u' ' || text.at(pos) == u'\t'))
+		{
+			++pos;
+		}
 	}
 	if(pos >= text.size() || text.at(pos) == u'\n')
 	{

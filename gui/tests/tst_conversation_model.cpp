@@ -99,7 +99,7 @@ void TestConversationModel::markdownTimeEndTracksWholeMessage()
 	{
 		const QVariantMap ctx = roleOf(model, row, ConversationModel::PreviewContextRole).toMap();
 		QCOMPARE(ctx.value(u"definitions"_s).toString(), u"[r]: first\n[r]: last\n"_s);
-		const QVariantMap entry{{u"segment"_s, row}, {u"cell"_s, 0}, {u"id"_s, u"same"_s}};
+		const QVariantMap entry{{u"revision"_s, ctx.value(u"revision"_s)}, {u"segment"_s, row}, {u"cell"_s, 0}, {u"id"_s, u"same"_s}};
 		model.setPreviewImages(row, message.id, 0, {entry});
 	}
 	QCOMPARE(model.allImages().size(), 2);
@@ -108,7 +108,9 @@ void TestConversationModel::markdownTimeEndTracksWholeMessage()
 	model.setMessage(message);
 	QVERIFY(model.setPart(message.id, 2, tool(u"read"_s, u"reading"_s, ToolState::Done, u"result"_s)));
 	QCOMPARE(model.allImages().size(), 2);
+	const QVariantList stale{model.allImages().first()};
 	QSignalSpy evicted(&model, &ConversationModel::messagesEvicted);
+	connect(&model, &ConversationModel::messagesEvicted, this, [&] { QVERIFY(model.allImages().isEmpty()); });
 	model.replaceHistory({message});
 	QCOMPARE(model.allImages().size(), 2);
 	QVERIFY(evicted.isEmpty());
@@ -118,8 +120,19 @@ void TestConversationModel::markdownTimeEndTracksWholeMessage()
 	model.reset({message});
 	model.reset({user(u"other"_s, u"jump"_s)});
 	QCOMPARE(evicted.size(), 2);
-	message.error = u"aborted"_s;
 	model.reset({message});
+	model.setPreviewPacing(message.id, 0, true);
+	model.setPreviewImages(0, message.id, 0, stale);
+	QVERIFY(model.allImages().isEmpty());
+	model.setPreviewPacing(message.id, 0, false);
+	message.parts[0] = text(u"![new](new)"_s);
+	model.setMessage(message);
+	model.setPreviewImages(0, message.id, 0, stale);
+	QVERIFY(model.allImages().isEmpty());
+	const qsizetype beforeAbort = evicted.size();
+	message.error = u"aborted"_s;
+	model.setMessage(message);
+	QCOMPARE(evicted.size(), beforeAbort + 1);
 	QVERIFY(model.allImages().isEmpty());
 	QCOMPARE(roleOf(model, 0, ConversationModel::TimeEndRole).toLongLong(), 0);
 }

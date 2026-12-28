@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <utility>
 
 using namespace std::chrono_literals;
 
@@ -276,12 +277,18 @@ void ConversationFeed::tick()
 
 void ConversationFeed::show(const QList<StreamPacer::Chunk>& chunks)
 {
+	// The entire batch has already left the pacer. A later chunk can still extend this part.
+	QSet<std::pair<QString, qsizetype>> touched;
 	for(const StreamPacer::Chunk& chunk : chunks)
 	{
 		m_model.appendDelta(chunk.messageId, chunk.partIndex, {chunk.kind, chunk.text});
-		if(m_pacer.pendingText(chunk.messageId, chunk.partIndex).isEmpty())
+		touched.insert({chunk.messageId, chunk.partIndex});
+	}
+	for(const auto& [id, part] : std::as_const(touched))
+	{
+		if(m_pacer.pendingText(id, part).isEmpty())
 		{
-			m_model.setPreviewPacing(chunk.messageId, chunk.partIndex, false);
+			m_model.setPreviewPacing(id, part, false);
 		}
 	}
 }

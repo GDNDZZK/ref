@@ -128,7 +128,7 @@ void MarkdownDocument::prepareImages(refgui::session::ImportResult& result)
 		const QString token = span.id + u":%1:%2:%3"_s.arg(segment).arg(cell).arg(entries.size());
 		const QString alt = anchor.alt.isEmpty() ? tr("Image") : anchor.alt;
 		span.picture = {{u"token"_s, token}, {u"id"_s, span.id}, {u"name"_s, alt}, {u"preview"_s, true},
-		                {u"segment"_s, segment}, {u"cell"_s, cell}, {u"size"_s, 0}, {u"mime"_s, QString()}};
+		                {u"segment"_s, segment}, {u"cell"_s, cell}, {u"revision"_s, m_imageContext.value(u"revision"_s)}, {u"size"_s, 0}, {u"mime"_s, QString()}};
 		span.link = u"preview:"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
 		span.cursor = QTextCursor(m_textDocument);
 		span.cursor.setPosition(anchor.start);

@@ -62,7 +62,7 @@ Item {
 				|| !chat || !chat.previewsAllowed || !chat.sessionId || !chat.session || !chat.session.previewsReady)
 			return ({})
 		return { sessionId: chat.sessionId, messageId, partIndex, segment: context.segment,
-			definitions: context.definitions, epoch: chat.previewEpoch }
+			definitions: context.definitions, revision: context.revision, epoch: chat.previewEpoch }
 	}
 
 	ListView.onRemove: {
