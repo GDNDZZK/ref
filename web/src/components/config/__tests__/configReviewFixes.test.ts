@@ -872,6 +872,105 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     wrapper.unmount()
   })
 
+  const panelId = '.add-panel input.text-input'
+  const presetSelect = '.add-panel select'
+  const createProvider = '.add-panel-footer button:last-child'
+
+  it('typed id survives a matching suggestion', async (): Promise<void> => {
+    const host = await mountConfigDialog({}, 'providers')
+    const { wrapper } = host
+    try {
+      const section = wrapper.getComponent(ProvidersSection)
+      await wrapper.get('.top-actions button').trigger('click')
+      const input = wrapper.get(panelId).element as HTMLInputElement
+      await wrapper.get(panelId).setValue('openai')
+      await wrapper.get(presetSelect).setValue('openai')
+      await wrapper.get(presetSelect).setValue('anthropic')
+      await shortcut()
+      expect(wrapper.get(panelId).element).toBe(input)
+      expect({
+        id: input.value,
+        pending: wrapper.find('.add-panel [role="status"]').exists(),
+        cards: wrapper.findAll('.card').length,
+        updates: section.emitted('update:doc')?.length ?? 0,
+        saves: host.saveConfigFile.mock.calls.length,
+      }).toEqual({ id: 'openai', pending: true, cards: 0, updates: 0, saves: 0 })
+      await checkBlocked(host)
+      expect((wrapper.get(presetSelect).element as HTMLSelectElement).value).toBe('anthropic')
+      await wrapper.get(createProvider).trigger('click')
+      expect(wrapper.findAll('.card-id').map((node) => node.text())).toEqual(['openai'])
+      await shortcut()
+      const options = { apiKey: '{env:ANTHROPIC_API_KEY}' }
+      await expectSaved(host, { provider: { openai: { options } } })
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it.each(['automatic', 'empty', 'duplicate', 'restored', 'same', 'cancel', 'created', 'ime', 'sibling'])(
+    'automatic suggestions are scoped to one panel #%#',
+    async (scenario: string): Promise<void> => {
+      const provider: JsonObject = { p: {} }
+      if (scenario === 'automatic') provider.openai = {}
+      const host = await mountConfigDialog({ provider }, 'providers')
+      const { wrapper } = host
+      try {
+        const section = wrapper.getComponent(ProvidersSection)
+        const open = () => wrapper.get('.top-actions button').trigger('click')
+        const readId = () => (wrapper.get(panelId).element as HTMLInputElement).value
+        await open()
+        expect(readId()).toBe('anthropic')
+        const input = wrapper.get(panelId)
+        let expected = 'openai'
+        if (scenario === 'automatic') {
+          expected = 'openai-2'
+        } else if (scenario === 'empty' || scenario === 'duplicate') {
+          expected = scenario === 'empty' ? '' : 'p'
+          await input.setValue(expected)
+          await input.trigger('keydown.enter')
+          expect(wrapper.get(createProvider).attributes('disabled')).toBeDefined()
+          expect(section.emitted('update:doc')).toBeUndefined()
+        } else if (scenario === 'restored' || scenario === 'same') {
+          if (scenario === 'restored') await input.setValue('other')
+          inputEvent(input.element as HTMLInputElement, 'anthropic')
+          await nextTick()
+          expect(wrapper.find('.add-panel [role="status"]').exists()).toBe(false)
+          expect(wrapper.findAll('.footer-actions button')).toHaveLength(1)
+          expected = 'anthropic'
+        } else if (scenario === 'cancel' || scenario === 'created') {
+          await input.setValue(' custom-id ')
+          if (scenario === 'cancel') await wrapper.get('.add-panel-footer button').trigger('click')
+          else await input.trigger('keydown.enter')
+          expect(wrapper.find('.add-panel').exists()).toBe(false)
+          if (scenario === 'created') expect(cardOf(host, 'custom-id').exists()).toBe(true)
+          await open()
+          expect(readId()).toBe('anthropic')
+        } else if (scenario === 'ime') {
+          await input.trigger('compositionstart')
+          inputEvent(input.element as HTMLInputElement, 'anthropic')
+          await input.trigger('keydown', { key: 'Enter', isComposing: true })
+          expect(section.emitted('update:doc')).toBeUndefined()
+          await input.trigger('compositionend')
+          expected = 'anthropic'
+        } else {
+          await input.setValue('openai')
+          await expandCard(host, 'p')
+          await cardOf(host, 'p').get('input[placeholder="p"]').setValue('changed')
+        }
+        await wrapper.get(presetSelect).setValue('openai')
+        expect(readId()).toBe(expected)
+        if (scenario === 'sibling') {
+          await wrapper.get(presetSelect).setValue('anthropic')
+          expect(readId()).toBe('openai')
+        }
+        await shortcut()
+        expectNoRequest(host)
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
   it('keeps two variant additions independent across edits and discard', async () => {
     const { wrapper, getConfigFiles, saveConfigFile } = await mountConfigDialog(
       { provider: { p: { models: { a: {}, b: {} } } } },
