@@ -3,7 +3,7 @@
 
 use crate::hub::Hub;
 use crate::session::{Session, SessionState, cancel_unfinished};
-use crate::store::TextBase;
+use crate::store::{SaveWait, TextBase};
 use crate::update::SessionEdit;
 use ref_config::Config;
 use ref_proto::{HistoryChange, ModelRef, SessionEvent, SessionGoal, SessionInfo, SessionStatus};
@@ -224,9 +224,6 @@ fn registered(hub: &Hub, s: &Session) -> bool {
 }
 
 fn watch_text_conflict(hub: &Arc<Hub>, s: &Arc<Session>) {
-    if !hub.store.needs_text_check() {
-        return;
-    }
     let base = s.lock().text_base.clone();
     let notice = base.wait_conflict();
     let shutdown = hub.shutdown.clone();
@@ -325,14 +322,27 @@ pub(crate) fn persist_locked(hub: &Hub, s: &Session, st: &SessionState, force: b
         return false;
     }
     let Some(mut snapshot) = st.persisted_locked() else {
+        st.text_base.mark_conflict();
         tracing::warn!("conflicting session handoff; save refused");
         return false;
     };
     snapshot.force_persist |= force;
     #[cfg(test)]
     tests::after_snapshot();
-    hub.store.save_live(snapshot, st.text_base.clone());
-    true
+    hub.store.save_live(snapshot, st.text_base.clone())
+}
+
+pub(crate) fn persist_checked_locked(hub: &Hub, s: &Session, st: &SessionState, force: bool)
+    -> Result<SaveWait, String> {
+    if st.closed || !registered(hub, s) || st.text_base.conflicted() {
+        return Err(SAVE_CONFLICT.into());
+    }
+    let Some(mut snapshot) = st.persisted_locked() else {
+        st.text_base.mark_conflict();
+        return Err(SAVE_CONFLICT.into());
+    };
+    snapshot.force_persist |= force;
+    hub.store.save_checked(snapshot, st.text_base.clone()).map_err(|_| SAVE_CONFLICT.into())
 }
 
 /// Abort, persist and unload a live session; clients learn of the new history entry.
@@ -390,45 +400,46 @@ pub(crate) async fn close_in_edit(
     if !crate::engine::wait_idle(s, SESSION_STOP_WAIT).await {
         return Err("The session did not stop in time.".into());
     }
-    let (closed_info, mut draft) = {
+    let deadline = tokio::time::Instant::now() + SESSION_STOP_WAIT;
+    let (closed_info, mut draft, queued) = {
         let mut st = s.lock();
         can_close(hub, s, &st)?;
         if st.run.is_some() {
             return Err("Session restarted. Please retry close.".into());
         }
-        let mut snapshot = st.persisted_locked().ok_or(SAVE_CONFLICT)?;
+        let Some(mut snapshot) = st.persisted_locked() else {
+            st.text_base.mark_conflict();
+            return Err(SAVE_CONFLICT.into());
+        };
         let previous = st.info.closed_at;
         st.closed = true;
         st.info.closed_at = Some(ref_proto::now_ms());
         snapshot.info.closed_at = st.info.closed_at;
         let info = snapshot.info.clone();
         let base = st.text_base.clone();
-        let armed = hub.store.needs_text_check();
-        hub.store.save_live(snapshot, base.clone());
+        let queued = hub.store.save_checked(snapshot, base.clone());
         let draft = CloseDraft {
             session: s.clone(),
             base,
             previous,
-            armed,
+            armed: true,
         };
-        (info, draft)
+        (info, draft, queued)
     };
-    if draft.armed {
-        let store = hub.store.clone();
-        let base = draft.base.clone();
-        let check = tokio::task::spawn_blocking(move || store.check_text_save(base));
-        if !matches!(tokio::time::timeout(SESSION_STOP_WAIT, check).await, Ok(Ok(Ok(())))) {
-            return Err(SAVE_CONFLICT.into());
-        }
+    // Propagate only outside the session lock: dropping the guard takes it again.
+    let wait = queued.map_err(|_| SAVE_CONFLICT)?;
+    let receipt = tokio::task::spawn_blocking(move || {
+        wait.wait(deadline.saturating_duration_since(tokio::time::Instant::now()))
+    });
+    if !matches!(tokio::time::timeout_at(deadline, receipt).await, Ok(Ok(Ok(_)))) {
+        return Err(SAVE_CONFLICT.into());
     }
     {
         let st = s.lock();
-        if !st.closed || !registered(hub, s) || !Arc::ptr_eq(&draft.base, &st.text_base) {
+        if !st.closed || st.run.is_some() || !registered(hub, s) || !Arc::ptr_eq(&draft.base, &st.text_base) {
             return Err(SESSION_GONE.into());
         }
-        if draft.base.conflicted() {
-            // A failed enqueue can signal conflict even after shared admission.
-            draft.armed = true;
+        if draft.base.conflicted() || tokio::time::Instant::now() >= deadline {
             return Err(SAVE_CONFLICT.into());
         }
         draft.armed = false;
@@ -466,35 +477,38 @@ pub async fn shutdown_all(hub: &Arc<Hub>) {
         crate::engine::abort(hub, s, true);
     }
     let edits = hub.update.settle_edits().await;
-    let mut bases = Vec::new();
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_WAIT;
+    let mut pending = Vec::new();
     for s in hub.sessions() {
         if s.lock().run.is_some() {
             crate::engine::abort(hub, &s, true);
         }
-        if !crate::engine::wait_idle(&s, SHUTDOWN_WAIT).await {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if !crate::engine::wait_idle(&s, remaining).await {
             tracing::warn!("session still running at final save");
         }
         let st = s.lock();
-        if !persist_locked(hub, &s, &st, false) {
-            tracing::warn!("session not saved on shutdown");
-        } else if hub.store.needs_text_check() {
-            bases.push(st.text_base.clone());
+        match persist_checked_locked(hub, &s, &st, false) {
+            Ok(wait) => pending.push((st.text_base.clone(), wait)),
+            Err(_) => tracing::warn!("session not saved on shutdown"),
         }
     }
     drop(edits);
-    let store = hub.store.clone();
-    let flush = tokio::task::spawn_blocking(move || {
-        for base in bases {
-            if store.check_text_save(base).is_err() {
-                tracing::warn!("session save not confirmed on shutdown");
-            }
+    for (base, wait) in pending {
+        let receipt = tokio::task::spawn_blocking(move || {
+            wait.wait(deadline.saturating_duration_since(tokio::time::Instant::now()))
+        });
+        if !matches!(tokio::time::timeout_at(deadline, receipt).await, Ok(Ok(Ok(_)))) {
+            base.mark_conflict();
+            tracing::warn!("session save not confirmed on shutdown");
         }
-        store.flush()
-    });
-    if !matches!(flush.await, Ok(Ok(()))) {
+    }
+    let store = hub.store.clone();
+    let flush = tokio::task::spawn_blocking(move || store.flush());
+    if !matches!(tokio::time::timeout_at(deadline, flush).await, Ok(Ok(Ok(())))) {
         tracing::warn!("flushing the session store failed");
     }
-    // The sessions are saved and nothing writes the file anymore: the next ref-server can claim
+    // No more writes to the last-open file: the next ref-server can claim
     // it while the MCP clients close.
     hub.last_open.release();
     hub.mcp.close_all().await;

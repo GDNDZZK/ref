@@ -134,6 +134,7 @@ enum Cmd {
     Save(Box<Persisted>),
     Load(String, Reply<Persisted>),
     SaveLive(Box<Persisted>, Arc<TextBase>),
+    SaveChecked(Box<Persisted>, Arc<TextBase>, Reply<SaveResult>),
     CheckTextSave(Arc<TextBase>, Reply<()>),
     CheckDelete(String, Reply<()>),
     CheckStash(String, Reply<()>),
@@ -372,11 +373,24 @@ impl Store {
         self.needs_check.load(Ordering::Acquire)
     }
 
-    pub(crate) fn save_live(&self, p: Persisted, base: Arc<TextBase>) {
-        if !valid_id(&p.info.id) || self.tx.send(Cmd::SaveLive(Box::new(p), base.clone())).is_err() {
+    pub(crate) fn save_live(&self, p: Persisted, base: Arc<TextBase>) -> bool {
+        if !base.bind(&p.info.id) || self.tx.send(Cmd::SaveLive(Box::new(p), base.clone())).is_err() {
             base.mark_conflict();
             tracing::warn!("session save unavailable");
+            return false;
         }
+        true
+    }
+
+    pub(crate) fn save_checked(&self, p: Persisted, base: Arc<TextBase>) -> Result<SaveWait, String> {
+        let (reply, rx) = mpsc::channel();
+        if !base.bind(&p.info.id)
+            || self.tx.send(Cmd::SaveChecked(Box::new(p), base.clone(), reply)).is_err()
+        {
+            base.mark_conflict();
+            return Err(conflict().0);
+        }
+        Ok(SaveWait { base, rx })
     }
 
     pub(crate) fn check_text_save(&self, base: Arc<TextBase>) -> Result<(), String> {
@@ -820,9 +834,47 @@ pub(crate) struct StrictRange {
     pub(crate) seal: [u8; 32],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SaveResult {
+    Committed,
+    SkippedEmpty,
+}
+
+pub(crate) struct SaveWait {
+    base: Arc<TextBase>,
+    rx: mpsc::Receiver<Result<SaveResult, String>>,
+}
+
+impl SaveWait {
+    pub(crate) fn wait(self, limit: Duration) -> Result<SaveResult, String> {
+        match self.rx.recv_timeout(limit) {
+            Ok(Ok(done)) if !self.base.conflicted() => Ok(done),
+            _ => {
+                self.base.mark_conflict();
+                Err(conflict().0)
+            }
+        }
+    }
+}
+
+struct LastSave {
+    sid: String,
+    result: SaveResult,
+    shared_parent: Option<[u8; 32]>,
+}
+
+#[derive(PartialEq, Eq)]
+struct SharedStamp {
+    sid: String,
+    end: u64,
+    seal: [u8; 32],
+}
+
 pub(crate) struct TextBase {
     floor: u64,
     state: Mutex<TextState>,
+    sid: std::sync::OnceLock<String>,
+    last: Mutex<Option<LastSave>>,
     failed: AtomicBool,
     notice: tokio::sync::watch::Sender<bool>,
 }
@@ -830,6 +882,7 @@ pub(crate) struct TextBase {
 enum TextState {
     Fresh,
     Loaded(TextStamp),
+    Shared { window: u64, stamp: SharedStamp },
     Conflict,
 }
 
@@ -843,10 +896,22 @@ struct TextStamp {
 
 impl TextBase {
     fn new(floor: u64, state: TextState) -> Arc<Self> {
+        let sid = std::sync::OnceLock::new();
+        match &state {
+            TextState::Loaded(old) => { let _ = sid.set(old.sid.clone()); }
+            TextState::Shared { stamp, .. } => { let _ = sid.set(stamp.sid.clone()); }
+            _ => {}
+        }
         Arc::new(Self {
             floor, state: Mutex::new(state), failed: AtomicBool::new(false),
+            sid, last: Mutex::new(None),
             notice: tokio::sync::watch::channel(false).0,
         })
+    }
+
+    // Never wait on the DB thread's state mutex from a session lock.
+    fn bind(&self, sid: &str) -> bool {
+        valid_id(sid) && !self.conflicted() && self.sid.get_or_init(|| sid.to_owned()) == sid
     }
 
     pub(crate) fn fresh() -> Arc<Self> {
@@ -881,8 +946,8 @@ fn ensure(ok: bool) -> DbResult<()> {
     ok.then_some(()).ok_or_else(conflict)
 }
 
-/// Per-session hashes of what is currently in the database.
-#[derive(Default)]
+/// A hint only. Never evidence of any physical row or permission to skip a write.
+#[derive(PartialEq, Eq)]
 struct Cached {
     info: u64,
     window_start_seq: u64,
@@ -1165,8 +1230,7 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
         .unwrap_or(0);
     let mut cache: HashMap<String, Cached> = HashMap::new();
     while let Ok(first) = rx.recv() {
-        // Coalesce: of several queued saves for the same session only the last one matters
-        // (each save carries the full state).
+        // Only coalesce compatible snapshots within an uninterrupted save run.
         let mut batch = vec![first];
         while let Ok(c) = rx.try_recv() {
             batch.push(c);
@@ -1179,29 +1243,45 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
             };
             match c {
                 Cmd::Save(_) | Cmd::SaveLive(..) if skip => {}
-                cmd @ (Cmd::Save(_) | Cmd::SaveLive(..)) => {
-                    let (p, base) = match cmd {
-                        Cmd::Save(p) => (p, None),
-                        Cmd::SaveLive(p, base) => (p, Some(base)),
+                cmd @ (Cmd::Save(_) | Cmd::SaveLive(..) | Cmd::SaveChecked(..)) => {
+                    let (p, base, reply) = match cmd {
+                        Cmd::Save(p) => (p, None, None),
+                        Cmd::SaveLive(p, base) => (p, Some(base), None),
+                        Cmd::SaveChecked(p, base, r) => (p, Some(base), Some(r)),
                         _ => unreachable!(),
                     };
                     let result = if text_only {
-                        let base = base.unwrap_or_else(TextBase::fresh);
-                        let result = save_text_only(db, &mut total_sessions, &p, &base);
-                        if result.is_err() {
-                            base.mark_conflict();
-                        }
-                        result
+                        let b = base.clone().unwrap_or_else(TextBase::fresh);
+                        save_text_only(db, &mut cache, &mut total_sessions, &p, &b)
+                    } else if let Some(b) = &base {
+                        save_shared(db, &mut cache, &mut total_sessions, &p, Some(b))
                     } else {
-                        save(db, &mut cache, &mut total_sessions, &p)
-                    };
+                        let saved = save(db, &mut cache, &mut total_sessions, &p);
+                        if saved.is_err() {
+                            cache.remove(&p.info.id);
+                            tracing::warn!("persisting session failed; check storage before closing");
+                        }
+                        continue;
+                    }.and_then(|done| {
+                        if reply.is_some() {
+                            check_text_save(db, base.as_deref().ok_or_else(conflict)?)?;
+                        }
+                        Ok(done)
+                    });
                     if result.is_err() {
-                        tracing::warn!("persisting session failed; check storage before closing");
+                        if let Some(b) = &base {
+                            b.mark_conflict();
+                            if let Ok(mut state) = b.state.lock() { *state = TextState::Conflict; }
+                        }
                         cache.remove(&p.info.id);
+                        tracing::warn!("persisting session failed; check storage before closing");
+                    }
+                    if let Some(r) = reply {
+                        answer(r, result.map_err(|_| conflict()));
                     }
                 }
                 Cmd::CheckTextSave(base, r) => {
-                    let result = if text_only { check_text_save(db, &base) } else { Ok(()) };
+                    let result = check_text_save(db, &base);
                     if result.is_err() {
                         base.mark_conflict();
                     }
@@ -1497,7 +1577,7 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
     drop(opened);
 }
 
-/// Never coalesce across a read, a changed baseline or a wider earlier window.
+/// Never coalesce across a read, an acknowledgement, a changed base or a window shift.
 fn superseded_saves(batch: &[Cmd]) -> Vec<bool> {
     let mut skip = vec![false; batch.len()];
     for (i, current) in batch.iter().enumerate() {
@@ -1508,7 +1588,7 @@ fn superseded_saves(batch: &[Cmd]) -> Vec<bool> {
                 _ => break,
             };
             if q.info.id == p.info.id {
-                skip[i] = q.window_start_seq <= p.window_start_seq
+                skip[i] = q.window_start_seq == p.window_start_seq
                     && (!p.force_persist || q.force_persist)
                     && (p.messages.is_empty() || !q.messages.is_empty());
                 break;
@@ -1528,6 +1608,10 @@ fn fail(c: Cmd, msg: &str) {
     match c {
         Cmd::Save(_) => {}
         Cmd::SaveLive(_, base) => base.mark_conflict(),
+        Cmd::SaveChecked(_, base, r) => {
+            base.mark_conflict();
+            answer(r, Err(conflict()));
+        }
         Cmd::CheckTextSave(base, r) => {
             base.mark_conflict();
             answer(r, Err(m));
@@ -1587,175 +1671,293 @@ fn save(
     total_sessions: &mut usize,
     p: &Persisted,
 ) -> DbResult<()> {
-    let id = p.info.id.as_str();
-    let extra = Extra {
-        reported: p.reported,
-        context_notice: p.context_notice,
-        model_explicit: p.model_explicit,
-    };
-    let info_hash = hash_json(&(&p.info, &extra));
-    let already_exists = exists(db, id)?;
-    #[cfg(test)]
-    tests::after_exists(id);
-    let known = already_exists && cache.contains_key(id);
-    if !already_exists && p.messages.is_empty() && !p.force_persist && p.window_start_seq == 0 {
-        // Never persisted and still empty: nothing worth keeping.
-        return Ok(());
+    save_shared(db, cache, total_sessions, p, None).map(|_| ())
+}
+
+struct StagedSave {
+    sid: String,
+    next: TextState,
+    last: LastSave,
+    cached: Option<Cached>,
+    total: Option<usize>,
+}
+
+fn save_shared(db: &mut Connection, cache: &mut HashMap<String, Cached>, total_sessions: &mut usize,
+    p: &Persisted, base: Option<&TextBase>) -> DbResult<SaveResult> {
+    commit_save(db, cache, total_sessions, p, base, false)
+}
+
+fn save_text_only(db: &mut Connection, cache: &mut HashMap<String, Cached>, total_sessions: &mut usize,
+    p: &Persisted, base: &TextBase) -> DbResult<SaveResult> {
+    commit_save(db, cache, total_sessions, p, Some(base), true)
+}
+
+fn commit_save(db: &mut Connection, cache: &mut HashMap<String, Cached>, total_sessions: &mut usize,
+    p: &Persisted, base: Option<&TextBase>, text_only: bool) -> DbResult<SaveResult> {
+    ensure(base.is_none_or(|b| !b.conflicted()))?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let staged = stage_save(&tx, p, base, text_only)?;
+    ensure(base.is_none_or(|b| !b.conflicted()))?;
+    tx.commit()?;
+    publish_save(staged, base, cache, total_sessions)
+}
+
+// Only the database thread publishes a staged result, once, after outer COMMIT.
+fn publish_save(staged: StagedSave, base: Option<&TextBase>, cache: &mut HashMap<String, Cached>,
+    total_sessions: &mut usize) -> DbResult<SaveResult> {
+    let StagedSave { sid, next, last, cached, total } = staged;
+    let result = last.result;
+    if let Some(b) = base {
+        ensure(b.bind(&sid))?;
+        let mut state = b.state.lock().map_err(|_| conflict())?;
+        let mut saved = b.last.lock().map_err(|_| conflict())?;
+        *state = next;
+        *saved = Some(last);
     }
-    let hashes: Vec<u64> = p.messages.iter().map(hash_json).collect();
-    let entry = cache.entry(id.to_string()).or_default();
-    let cache_valid = known && entry.window_start_seq == p.window_start_seq;
-    let tx = db.transaction()?;
-    if !known || entry.info != info_hash {
-        let info = serde_json::to_string(&p.info)?;
-        let extra = serde_json::to_string(&extra)?;
-        tx.execute(
-            "INSERT INTO sessions (id, info, cwd, title, name, created_at, updated_at, extra, parent, pinned_at, closed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-             ON CONFLICT(id) DO UPDATE SET info = excluded.info, cwd = excluded.cwd, title = excluded.title,
-                 name = excluded.name, created_at = excluded.created_at, updated_at = excluded.updated_at,
-                 extra = excluded.extra, parent = excluded.parent, pinned_at = excluded.pinned_at,
-                 closed_at = excluded.closed_at",
-            params![
-                id,
-                info,
-                p.info.cwd,
-                p.info.title,
-                p.info.name,
-                p.info.created_at,
-                p.info.updated_at,
-                extra,
-                p.info.parent,
-                p.info.pinned_at,
-                p.info.closed_at
-            ],
-        )?;
+    match cached {
+        Some(c) if cache.get(&sid) != Some(&c) => { cache.insert(sid, c); }
+        None => { cache.remove(&sid); }
+        _ => {}
     }
-    {
-        let mut up = tx.prepare_cached(
-            "INSERT INTO messages (session_id, seq, id, time, data, layout_meta)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(session_id, seq) DO UPDATE SET id = excluded.id, time = excluded.time,
-                 data = excluded.data, layout_meta = excluded.layout_meta",
-        )?;
-        for (idx, (m, h)) in p.messages.iter().zip(&hashes).enumerate() {
-            if cache_valid && entry.msgs.get(idx) == Some(h) {
-                continue;
+    if let Some(n) = total { *total_sessions = n; }
+    ensure(base.is_none_or(|b| !b.conflicted()))?;
+    Ok(result)
+}
+
+const PARENT: &str = "SELECT id,info,cwd,title,name,created_at,updated_at,extra,parent,pinned_at,closed_at
+    FROM sessions WHERE id=?1";
+
+fn parent_seal(db: &Connection, sid: &str) -> DbResult<[u8; 32]> {
+    let mut stmt = db.prepare_cached(PARENT)?;
+    let mut rows = stmt.query([sid])?;
+    let row = rows.next()?.ok_or_else(conflict)?;
+    let info: SessionInfo = serde_json::from_str(row.get_ref(1)?.as_str().map_err(|_| conflict())?)?;
+    ensure(info.id == sid)?;
+    let mut hash = Sha256::new().chain_update(b"ref/store/parent/v1\0");
+    hash_columns(&mut hash, row, 11)?;
+    Ok(hash.finalize().into())
+}
+
+fn parent_values(db: &Connection, sid: &str) -> DbResult<Vec<SqlValue>> {
+    Ok(db.prepare_cached(PARENT)?.query_row([sid], |row| (0..11).map(|i| row.get(i)).collect())?)
+}
+
+fn write_parent(tx: &rusqlite::Transaction<'_>, p: &Persisted, extra: &Extra, fresh: bool)
+    -> DbResult<Vec<SqlValue>> {
+    let i = &p.info;
+    let mut values = vec![
+        SqlValue::Text(i.id.clone()), serde_json::to_string(i)?.into(), i.cwd.clone().into(),
+        i.title.clone().into(), i.name.clone().into(), i.created_at.into(), i.updated_at.into(),
+        serde_json::to_string(extra)?.into(), i.parent.clone().into(), i.pinned_at.into(), i.closed_at.into(),
+    ];
+    if fresh {
+        ensure(tx.execute("INSERT INTO sessions(id,info,cwd,title,name,created_at,updated_at,extra,parent,pinned_at,closed_at)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)", params_from_iter(&values))? == 1)?;
+    } else {
+        let old = parent_values(tx, &i.id)?;
+        // Preserve compatible encodings, including fields ignored by this reader.
+        if let SqlValue::Text(raw) = &old[1] && serde_json::from_str::<SessionInfo>(raw)? == *i {
+            values[1] = old[1].clone();
+        }
+        if let SqlValue::Text(raw) = &old[7] && let Ok(previous) = serde_json::from_str::<Extra>(raw)
+            && serde_json::to_string(&previous)? == serde_json::to_string(extra)?
+        {
+            values[7] = old[7].clone();
+        }
+        let mut changed = Vec::new();
+        let mut args = vec![&values[0]];
+        for (idx, column) in ["id", "info", "cwd", "title", "name", "created_at", "updated_at",
+            "extra", "parent", "pinned_at", "closed_at"].into_iter().enumerate().skip(1)
+        {
+            if old[idx] != values[idx] {
+                args.push(&values[idx]);
+                changed.push(format!("{column}=?{}", args.len()));
             }
-            let seq = p.window_start_seq + idx as u64;
-            let data = serde_json::to_string(m)?;
-            let meta = serde_json::to_string(&compute_layout_meta(seq, m))?;
-            up.execute(params![id, seq as i64, m.id, m.time, data, meta])?;
+        }
+        if !changed.is_empty() {
+            let sql = format!("UPDATE sessions SET {} WHERE id=?1", changed.join(","));
+            ensure(tx.execute(&sql, params_from_iter(args))? == 1)?;
         }
     }
-    let end_seq = p.window_start_seq + hashes.len() as u64;
-    let prev_end_seq = entry.window_start_seq + entry.msgs.len() as u64;
-    if !cache_valid || prev_end_seq > end_seq {
-        tx.execute(
-            "DELETE FROM messages WHERE session_id = ?1 AND seq >= ?2",
-            params![id, end_seq as i64],
-        )?;
+    Ok(values)
+}
+
+// Stream raw columns, including unreadable data before W. Only the writable
+// range is decoded, never the entire history to check a narrow live window.
+fn shared_rows(db: &Connection, sid: &str, window: Option<&Persisted>,
+    mut compare: impl FnMut(bool) -> DbResult<()>) -> DbResult<(SharedStamp, [u8; 32])> {
+    ensure(valid_id(sid))?;
+    let w = window.map_or(0, |p| p.window_start_seq);
+    let mut hash = Sha256::new().chain_update(b"ref/store/shared/v1\0")
+        .chain_update((sid.len() as u64).to_le_bytes()).chain_update(sid);
+    let mut prefix = hash.clone().chain_update(b"prefix\0").chain_update(w.to_le_bytes());
+    let mut ids = HashSet::new();
+    let mut end = 0u64;
+    let mut stmt = db.prepare_cached("SELECT seq,id,time,data,layout_meta FROM messages
+        WHERE session_id=?1 ORDER BY seq")?;
+    let mut rows = stmt.query([sid])?;
+    while let Some(row) = rows.next()? {
+        let seq: u64 = row.get(0)?;
+        let id: String = row.get(1)?;
+        ensure(seq == end && valid_id(&id))?;
+        end = seq.checked_add(1).ok_or_else(conflict)?;
+        hash_columns(&mut hash, row, 5)?;
+        if seq < w {
+            hash_columns(&mut prefix, row, 5)?;
+        } else if let Some(p) = window {
+            let m: Message = serde_json::from_str(row.get_ref(3)?.as_str().map_err(|_| conflict())?)?;
+            let meta: ref_proto::MessageLayoutMeta =
+                serde_json::from_str(row.get_ref(4)?.as_str().map_err(|_| conflict())?)?;
+            let time: Option<i64> = row.get(2)?;
+            let actual = compute_layout_meta(seq, &m);
+            ensure(m.id == id && time.is_none_or(|v| v == m.time) && meta.seq == seq
+                && meta.id == id && meta.role == actual.role && meta.source_kind == actual.source_kind)?;
+            if let Some(expected) = p.messages.get(usize::try_from(seq - w).map_err(|_| conflict())?) {
+                compare(meta == actual && crate::session::same_handoff_message(&m, expected))?;
+            }
+        }
+        ensure(ids.insert(id))?;
     }
-    tx.commit()?;
-    if !already_exists {
-        *total_sessions += 1;
-    }
-    entry.info = info_hash;
-    entry.window_start_seq = p.window_start_seq;
-    entry.msgs = hashes;
-    Ok(())
+    ensure(w <= end && i64::try_from(end).is_ok())?;
+    hash.update(end.to_le_bytes());
+    Ok((SharedStamp { sid: sid.into(), end, seal: hash.finalize().into() }, prefix.finalize().into()))
+}
+
+fn shared_stamp(db: &Connection, sid: &str) -> DbResult<SharedStamp> {
+    parent_seal(db, sid)?;
+    Ok(shared_rows(db, sid, None, |_| Ok(()))?.0)
 }
 
 fn check_text_save(db: &Connection, base: &TextBase) -> DbResult<()> {
     ensure(!base.conflicted())?;
     let state = base.state.lock().map_err(|_| conflict())?;
-    match &*state {
-        TextState::Fresh => Ok(()),
-        TextState::Conflict => Err(conflict()),
-        TextState::Loaded(old) => {
-            let tx = db.unchecked_transaction()?;
-            let (current, floor) = text_stamp(&tx, &old.sid)?;
-            ensure(&current == old && floor == base.floor && !base.conflicted())
+    let saved = base.last.lock().map_err(|_| conflict())?;
+    let last = saved.as_ref().ok_or_else(conflict)?;
+    ensure(base.sid.get() == Some(&last.sid))?;
+    let tx = db.unchecked_transaction()?;
+    match (&*state, last.result, last.shared_parent) {
+        (TextState::Fresh, SaveResult::SkippedEmpty, None) => {
+            ensure(!exists(&tx, &last.sid)? && physical_end(&tx, &last.sid)? == 0)?;
         }
+        (TextState::Loaded(old), SaveResult::Committed, None) => {
+            let (current, floor) = text_stamp(&tx, &last.sid)?;
+            ensure(&current == old && floor == base.floor)?;
+        }
+        (TextState::Shared { stamp, .. }, SaveResult::Committed, Some(parent)) => {
+            ensure(parent_seal(&tx, &last.sid)? == parent
+                && &shared_rows(&tx, &last.sid, None, |_| Ok(()))?.0 == stamp)?;
+        }
+        _ => return Err(conflict()),
     }
-}
-
-fn save_text_only(db: &mut Connection, total_sessions: &mut usize, p: &Persisted, base: &TextBase)
-    -> DbResult<()> {
-    ensure(!base.conflicted())?;
-    let mut state = base.state.lock().map_err(|_| conflict())?;
-    let previous = std::mem::replace(&mut *state, TextState::Conflict);
-    let sid = p.info.id.as_str();
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let w = p.window_start_seq;
-    let n = w.checked_add(p.messages.len() as u64).ok_or_else(conflict)?;
-    let floor = base.floor;
-    let (end, fresh) = match previous {
-        TextState::Fresh => {
-            ensure(w == 0 && !exists(&tx, sid)? && physical_end(&tx, sid)? == 0)?;
-            if p.messages.is_empty() && !p.force_persist {
-                tx.commit()?;
-                *state = TextState::Fresh;
-                return Ok(());
-            }
-            (0, true)
-        }
-        TextState::Loaded(old) => {
-            let (current, current_floor) = text_stamp(&tx, sid)?;
-            ensure(current == old && current_floor == floor)?;
-            (old.end, false)
-        }
-        TextState::Conflict => return Err(conflict()),
-    };
-    ensure(w <= end && n >= floor && i64::try_from(n).is_ok())?;
-    let first = w.max(floor);
-    // Never reconstruct a frozen row from its projection, even if it compares equal.
-    let prefix = walk_rows(&tx, sid, 0, first, |seq, m| {
-        if seq >= w {
-            let mut source = m.ok_or_else(conflict)?;
-            text_projection(&mut source)?;
-            ensure(crate::session::same_handoff_message(&source, &p.messages[(seq - w) as usize]))?;
-        }
-        Ok(())
-    })?;
-    write_text_tail(&tx, p, first, end, fresh)?;
-    let (stamp, new_floor) = text_stamp(&tx, sid)?;
-    ensure(stamp.end == n && new_floor == floor)?;
-    ensure(walk_rows(&tx, sid, 0, first, |_, _| Ok(()))? == prefix)?;
-    ensure(!base.conflicted())?;
     tx.commit()?;
-    *state = TextState::Loaded(stamp);
-    if fresh {
-        *total_sessions += 1;
-    }
-    Ok(())
+    ensure(!base.conflicted())
 }
 
-fn write_text_tail(tx: &rusqlite::Transaction<'_>, p: &Persisted, first: u64, end: u64,
-    new_session: bool) -> DbResult<()> {
-    let sid = &p.info.id;
-    let extra = Extra { reported: p.reported, context_notice: p.context_notice, model_explicit: p.model_explicit };
-    let stmt = if new_session {
-        "INSERT INTO sessions(id,info,cwd,title,name,created_at,updated_at,extra,parent,pinned_at,closed_at)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"
+fn stage_save(tx: &rusqlite::Transaction<'_>, p: &Persisted, base: Option<&TextBase>,
+    text_only: bool) -> DbResult<StagedSave> {
+    let sid = p.info.id.as_str();
+    ensure(valid_id(sid) && base.is_none_or(|b| b.bind(sid)))?;
+    let state = base.map(|b| b.state.lock().map_err(|_| conflict())).transpose()?;
+    let previous = state.as_deref().unwrap_or(&TextState::Fresh);
+    let w = p.window_start_seq;
+    let n = w.checked_add(u64::try_from(p.messages.len()).map_err(|_| conflict())?).ok_or_else(conflict)?;
+    let mut ids = HashSet::new();
+    ensure(i64::try_from(n).is_ok() && p.messages.iter().all(|m| valid_id(&m.id) && ids.insert(&m.id)))?;
+    let fresh = !exists(tx, sid)?;
+    #[cfg(test)]
+    tests::after_exists(sid);
+    let floor = base.map_or(0, TextBase::floor);
+    let first = w.max(floor);
+    let mut same = Vec::new();
+    let mut prefix = None;
+    let end = if text_only {
+        match previous {
+            TextState::Fresh if fresh => 0,
+            TextState::Loaded(old) if !fresh => {
+                let (current, current_floor) = text_stamp(tx, sid)?;
+                ensure(&current == old && current_floor == floor)?;
+                old.end
+            }
+            _ => return Err(conflict()),
+        }
     } else {
-        "UPDATE sessions SET info=?2,cwd=?3,title=?4,name=?5,created_at=?6,updated_at=?7,
-         extra=?8,parent=?9,pinned_at=?10,closed_at=?11 WHERE id=?1"
+        ensure(floor == 0 && matches!(previous, TextState::Fresh | TextState::Shared { .. }))?;
+        if fresh {
+            0
+        } else {
+            parent_seal(tx, sid)?;
+            let (current, raw) = shared_rows(tx, sid, Some(p), |equal| { same.push(equal); Ok(()) })?;
+            match previous {
+                TextState::Shared { window, stamp } if w != 0 || *window != 0 => ensure(stamp == &current)?,
+                _ => ensure(w == 0)?,
+            }
+            prefix = Some(raw);
+            current.end
+        }
     };
-    ensure(tx.execute(stmt, params![sid, serde_json::to_string(&p.info)?, p.info.cwd, p.info.title,
-        p.info.name, p.info.created_at, p.info.updated_at, serde_json::to_string(&extra)?,
-        p.info.parent, p.info.pinned_at, p.info.closed_at])? == 1)?;
+    ensure(w <= end && n >= floor)?;
+    let mut last = LastSave { sid: sid.into(), result: SaveResult::Committed, shared_parent: None };
+    if fresh {
+        ensure(w == 0 && physical_end(tx, sid)? == 0)?;
+        if n == 0 && !p.force_persist {
+            last.result = SaveResult::SkippedEmpty;
+            return Ok(StagedSave { sid: sid.into(), next: TextState::Fresh, last, cached: None, total: None });
+        }
+    }
+    if text_only {
+        prefix = Some(walk_rows(tx, sid, 0, first, |seq, m| {
+            if seq >= w {
+                let mut source = m.ok_or_else(conflict)?;
+                text_projection(&mut source)?;
+                let idx = usize::try_from(seq - w).map_err(|_| conflict())?;
+                ensure(crate::session::same_handoff_message(&source, &p.messages[idx]))?;
+            }
+            Ok(())
+        })?);
+    }
+    ensure(base.is_none_or(|b| !b.conflicted()))?;
+    let extra = Extra { reported: p.reported, context_notice: p.context_notice, model_explicit: p.model_explicit };
+    let parent = write_parent(tx, p, &extra, fresh)?;
+    write_tail(tx, p, first, end, text_only, &same)?;
+    ensure(parent_values(tx, sid)? == parent)?;
+    let (next, cached) = if text_only {
+        let (stamp, new_floor) = text_stamp(tx, sid)?;
+        ensure(stamp.end == n && new_floor == floor)?;
+        ensure(Some(walk_rows(tx, sid, 0, first, |_, _| Ok(()))?) == prefix)?;
+        (TextState::Loaded(stamp), None)
+    } else {
+        let (stamp, raw) = shared_rows(tx, sid, Some(p), ensure)?;
+        ensure(stamp.end == n && prefix.is_none_or(|before| raw == before))?;
+        last.shared_parent = Some(parent_seal(tx, sid)?);
+        let cached = Cached { info: hash_json(&(&p.info, &extra)), window_start_seq: w,
+            msgs: p.messages.iter().map(hash_json).collect() };
+        (TextState::Shared { window: w, stamp }, Some(cached))
+    };
+    let total = if fresh {
+        Some(tx.query_row("SELECT count(*) FROM sessions", [], |row| row.get(0))?)
+    } else { None };
+    ensure(base.is_none_or(|b| !b.conflicted()))?;
+    Ok(StagedSave { sid: sid.into(), next, last, cached, total })
+}
+
+fn write_tail(tx: &rusqlite::Transaction<'_>, p: &Persisted, first: u64, end: u64,
+    text_only: bool, same: &[bool]) -> DbResult<()> {
+    let sid = &p.info.id;
     let mut seq = first;
-    for m in &p.messages[(first - p.window_start_seq) as usize..] {
-        ensure(valid_id(&m.id) && attachments::valid_import(m))?;
+    let start = usize::try_from(first - p.window_start_seq).map_err(|_| conflict())?;
+    for (idx, m) in p.messages.iter().enumerate().skip(start) {
+        ensure(!text_only || attachments::valid_import(m))?;
+        if !text_only && seq < end && *same.get(idx).ok_or_else(conflict)? {
+            seq += 1;
+            continue;
+        }
         let data = serde_json::to_string(m)?;
         let meta = serde_json::to_string(&compute_layout_meta(seq, m))?;
         let statement = if seq < end {
-            let same: bool = tx.query_row(
+            if text_only && tx.query_row(
                 "SELECT data=?3 FROM messages WHERE session_id=?1 AND seq=?2",
-                params![sid, seq, data], |r| r.get(0),
-            )?;
-            if same {
+                params![sid, seq, data], |r| r.get::<_, bool>(0),
+            )? {
                 seq += 1;
                 continue;
             }
@@ -1763,7 +1965,7 @@ fn write_text_tail(tx: &rusqlite::Transaction<'_>, p: &Persisted, first: u64, en
         } else {
             "INSERT INTO messages(session_id,seq,id,time,data,layout_meta) VALUES(?1,?2,?3,?4,?5,?6)"
         };
-        ensure(tx.execute(statement, params![sid, seq, m.id, m.time, data, meta])? == 1)?;
+        ensure(tx.prepare_cached(statement)?.execute(params![sid, seq, m.id, m.time, data, meta])? == 1)?;
         seq += 1;
     }
     if seq < end {
@@ -1940,15 +2142,18 @@ fn load_for_live(db: &Connection, cache: &mut HashMap<String, Cached>, id: &str,
     -> DbResult<(Persisted, Arc<TextBase>)> {
     cache.remove(id);
     let tx = db.unchecked_transaction()?;
-    let mut p = load_from(&tx, cache, id, true)?;
+    let mut candidate = HashMap::new();
+    let mut p = load_from(&tx, &mut candidate, id, true)?;
     let base = if text_only {
         let (stamp, floor) = text_stamp(&tx, id)?;
         project(&mut p.messages, true)?;
         TextBase::new(floor, TextState::Loaded(stamp))
     } else {
-        TextBase::fresh()
+        let stamp = shared_stamp(&tx, id)?;
+        TextBase::new(0, TextState::Shared { window: p.window_start_seq, stamp })
     };
     tx.commit()?;
+    if !text_only { cache.extend(candidate); }
     Ok((p, base))
 }
 
@@ -2028,7 +2233,7 @@ fn load_from(
             },
         );
     } else {
-        // Rows do not map 1:1 to positions: rewrite everything on the next save.
+        // A tolerant read cannot establish a writable physical window.
         cache.remove(id);
     }
     Ok(p)
@@ -3284,11 +3489,11 @@ mod tests {
         }
         result
     }
-
-    // Pre-fix adapter: the only available acknowledgement is a separate check.
     fn delivered(a: &Store, p: Persisted, base: Arc<TextBase>) -> Result<(), String> {
-        a.save_live(p, base.clone());
-        a.check_text_save(base)
+        let force = p.force_persist;
+        let done = a.save_checked(p, base)?.wait(DB_BUSY_TIMEOUT)?;
+        assert!(!force || done == SaveResult::Committed);
+        Ok(())
     }
 
     fn delete_elsewhere(dir: &Path) {
@@ -3418,7 +3623,9 @@ mod tests {
             }
             let mut p = persisted("empty", "/", 1, vec![]);
             let b = TextBase::fresh();
-            delivered(&a, p.clone(), b.clone()).unwrap();
+            let wait = a.save_checked(p.clone(), b.clone()).unwrap();
+            assert_eq!(wait.wait(DB_BUSY_TIMEOUT).unwrap(), SaveResult::SkippedEmpty);
+            a.check_text_save(b.clone()).unwrap();
             assert!(!a.exists("empty"));
             p.force_persist = true;
             delivered(&a, p.clone(), b.clone()).unwrap();
@@ -3428,6 +3635,20 @@ mod tests {
             assert!(a.check_text_save(b).is_err());
             let (_, other) = a.load_for_live("s").unwrap();
             assert!(delivered(&a, p.clone(), other).is_err());
+            let (mut draft, old) = a.load_for_live("s").unwrap();
+            delivered(&a, draft.clone(), old.clone()).unwrap();
+            let before = snapshot(&db, "s");
+            db.execute_batch("BEGIN IMMEDIATE").unwrap();
+            draft.messages.push(msg("b", "pending"));
+            let wait = a.save_checked(draft, old.clone()).unwrap();
+            assert!(wait.wait(Duration::ZERO).is_err() && old.conflicted());
+            db.execute_batch("ROLLBACK").unwrap();
+            assert!(a.check_text_save(old).is_err() && snapshot(&db, "s") == before);
+            let (tx, rx) = mpsc::channel();
+            drop(tx);
+            let base = TextBase::fresh();
+            let disconnected = SaveWait { base: base.clone(), rx };
+            assert!(disconnected.wait(DB_BUSY_TIMEOUT).is_err() && base.conflicted());
             drop(db);
             a.close().unwrap();
             let b = TextBase::fresh();
