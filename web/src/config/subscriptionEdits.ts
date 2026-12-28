@@ -380,6 +380,7 @@ const reject: PreviewDecision = { kind: 'reject' }
 const apply: PreviewDecision = { kind: 'apply' }
 
 function hits(groups: Set<string>, path: string[]): boolean {
+  if (!groups.size) return false
   return path.some((_, i) => groups.has(groupKey(path.slice(0, i + 1))))
 }
 
@@ -409,11 +410,11 @@ export function matchesKnownPaths(
 
 // Only accepted preview rows can refine a redacted ID. This is a tentative
 // union, not an edit to the old evidence or a source of new reset authority.
-export function nextKnownPaths(
+function collectPaths(
   edits: SubscriptionEdits,
   known: KnownPaths,
   changes: readonly ConfigChange[],
-): Map<string, string[]> | undefined {
+): (ScopeIndex & { known: Map<string, string[]> }) | undefined {
   if (!matchesKnownPaths(edits, known, changes)) return
   const saved = new Map(edits.changes.map(({ id, path }) => [id!, path]))
   const result = new Map<string, string[]>()
@@ -421,13 +422,40 @@ export function nextKnownPaths(
     if (saved.get(id)?.length !== 0 || !path.length) return
     result.set(id, [...path])
   }
+  const seen = new Set<string>()
   for (const { id, path } of changes) {
     if (!id) continue
     const original = saved.get(id)
-    if (!original) return
+    if (!original || seen.has(id)) return
+    seen.add(id)
     if (!original.length && path.length) result.set(id, [...path])
   }
-  return result
+  const paths = new Map<string, string[]>()
+  const literal = new Set<string>()
+  const parents = new Set<string>()
+  for (const [id, original] of saved) {
+    const path = original.length ? original : result.get(id)
+    if (!path) continue
+    if (path.length > MAX_PATH || !strings(path)) return
+    const key = JSON.stringify(path)
+    if (literal.has(key) || parents.has(key)) return
+    for (let i = 1; i < path.length; i++) {
+      const parent = JSON.stringify(path.slice(0, i))
+      if (literal.has(parent)) return
+      parents.add(parent)
+    }
+    paths.set(id, path)
+    literal.add(key)
+  }
+  return { known: result, paths, literal, parents, aliases: new Map() }
+}
+
+export function nextKnownPaths(
+  edits: SubscriptionEdits,
+  known: KnownPaths,
+  changes: readonly ConfigChange[],
+): Map<string, string[]> | undefined {
+  return collectPaths(edits, known, changes)?.known
 }
 
 function aliasFacts(saved: ConfigDocument, path: string[], alias: Alias, index: ScopeIndex): AliasFacts {
@@ -456,33 +484,17 @@ function compatible(facts: AliasFacts, name: string, whole: boolean): boolean {
   return true
 }
 
-function indexScope(
-  saved: ConfigDocument,
-  ledger: Map<string, ConfigChange>,
-  known: KnownPaths,
-): ScopeIndex | undefined {
-  const index: ScopeIndex = { paths: new Map(), literal: new Set(), parents: new Set(), aliases: new Map() }
-  for (const [id, item] of ledger) {
-    const path = item.path.length ? item.path : [...(known.get(id) ?? [])]
-    if (!path.length) continue
-    const literal = JSON.stringify(path)
-    if (index.literal.has(literal) || index.parents.has(literal)) return
+function indexScope(saved: ConfigDocument, ledger: Map<string, ConfigChange>, index: ScopeIndex): boolean {
+  for (const [id, path] of index.paths) {
     let node: ConfigNode | undefined = saved.root
     let scope: Scope = 'root'
-    for (const [i, key] of path.entries()) {
-      if (scope === 'rules' || (node && !node.fields)) return
-      if (i) {
-        const parent = JSON.stringify(path.slice(0, i))
-        if (index.literal.has(parent)) return
-        index.parents.add(parent)
-      }
+    for (const key of path) {
+      if (scope === 'rules' || (node && !node.fields)) return false
       node = node?.fields?.get(key)
       scope = childScope(scope, key)
     }
-    const removed = item.kind === 'removed'
-    if (removed !== (node === undefined)) return
-    index.paths.set(id, path)
-    index.literal.add(literal)
+    const removed = ledger.get(id)!.kind === 'removed'
+    if (removed !== (node === undefined)) return false
     const alias = aliasAt(path)
     if (!alias) continue
     const facts = aliasFacts(saved, path, alias, index)
@@ -495,9 +507,9 @@ function indexScope(
     if (!alias) continue
     const facts = aliasFacts(saved, path, alias, index)
     const name = path[alias.index]!
-    if (!compatible(facts, name, facts.whole.has(name))) return
+    if (!compatible(facts, name, facts.whole.has(name))) return false
   }
-  return index
+  return true
 }
 
 // A missing ancestor is possible: deleting a child need not insert it in E.
@@ -624,7 +636,7 @@ function reviewItems(
   const reserved = new Set<string>()
   let subtree = false
   function available(path: string[]): Set<string> {
-    if (kept.has(groupKey(path)) || hits(priorGroups, path)) return new Set()
+    if (kept.has(groupKey(path))) return new Set()
     const free = aliasSlots(saved, path, index)
     for (const key of free) if (draft.has(key)) free.delete(key)
     return free
@@ -710,9 +722,8 @@ export function reviewPreview(
   if (edits.status === 'conflict' && !next.size) return reject
   if (edits.changes.some((item) => item.blocked && !next.has(item.id!))) return reject
   if (!saved || saved.duplicate || preview.changes.some((item) => item.id && next.has(item.id))) return reject
-  const known = nextKnownPaths(edits, evidence.known, preview.changes)
-  const index = known && indexScope(saved, ledger, known)
-  if (!index) return reject
+  const index = collectPaths(edits, evidence.known, preview.changes)
+  if (!index || !indexScope(saved, ledger, index)) return reject
   const priorGroups = releasedGroups(index, previous)
   if (!priorGroups || !releasedGroups(index, next)) return reject
   if (target.kind === 'all') return next.size === ledger.size && !preview.changes.length ? apply : reject

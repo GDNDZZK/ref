@@ -944,6 +944,7 @@ async function previewReset(target: ResetTarget): Promise<void> {
     const checkEvidence = () => {
       check()
       if (!writable.value || !editable.value || incomplete.value || !formReady.value) throw stale()
+      if (metadata !== filesInfo.value?.subscription_edits || saved?.raw !== savedRawText.value) throw stale()
       if (metadata !== edits.value || prior.status !== metadata.status) throw stale()
       if (prior.revision !== metadata.revision) throw stale()
       if (!validEdits(metadata) || !sameChanges(prior.changes, metadata.changes)) throw stale()
@@ -1384,13 +1385,14 @@ function checkSave(info: ConfigFilesInfo, sent: SaveSnapshot): 'saved' | 'struct
   if (sent.ids.some((id) => byId.has(id))) throw stale()
   if (!sent.prior || !matchesKnownPaths(sent.prior, sent.known, next.changes)) throw stale()
   if (next.revision !== sent.revision) return 'saved'
-  if (sent.ids.length || sent.prior?.status !== 'ready' || info.raw_text !== sent.base) throw stale()
+  if (sent.ids.length || sent.prior.status !== 'ready' || info.raw_text !== sent.base) throw stale()
   const prior = sent.prior.changes
   if (prior.length !== byId.size || prior.some((item) => !sameChange(item, byId.get(item.id)))) throw stale()
   return 'structureOnly'
 }
 
 async function save(continueAfter = false): Promise<void> {
+  const known = knownPaths
   if (!canSave.value || !(await flushForm()) || !writable.value || !validDraft()) return
   if (!changed.value && !missingLocal.value) return
   const action = continueAfter ? pendingDirtyAction.value : null
@@ -1398,12 +1400,12 @@ async function save(continueAfter = false): Promise<void> {
   const ok = await runRequest(async (check) => {
     await nextTick()
     check()
+    if (known !== knownPaths) throw stale()
     if (incomplete.value || !formReady.value || !validDraft()) {
       throw new RefError('Incomplete draft', 'invalid_reset')
     }
     const active = selectedEntry.value?.active ?? false
     const prior = edits.value
-    const known = knownPaths
     const sent: SaveSnapshot = {
       file: selectedFile.value,
       content: rawText.value,
