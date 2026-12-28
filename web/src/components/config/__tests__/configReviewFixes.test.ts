@@ -463,7 +463,8 @@ describe('subscription form reset host', () => {
     await buttons[0]!.trigger('click')
     expect(request).toHaveBeenLastCalledWith({ kind: 'items', ids: ['baseUrl'], draft_paths: [] })
     await buttons[1]!.trigger('click')
-    expect(request).toHaveBeenLastCalledWith({ kind: 'items', ids: ['api_key', 'apiKey'], draft_paths: [] })
+    // One group target; the server expands it to every saved ID in release_ids.
+    expect(request).toHaveBeenLastCalledWith({ kind: 'items', ids: ['api_key'], draft_paths: [] })
     await buttons[2]!.trigger('click')
     expect(request).toHaveBeenLastCalledWith({
       kind: 'items',
@@ -487,7 +488,7 @@ describe('subscription form reset host', () => {
         ['agent', 'build', 'can_spawn'],
         ['agent', 'build', 'spawn'],
       ]),
-    ).toEqual({ kind: 'items', ids: ['old'], draft_paths: [['agent', 'build', 'can_spawn']] })
+    ).toEqual({ kind: 'items', ids: ['old'], draft_paths: [] })
   })
 })
 

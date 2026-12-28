@@ -1,7 +1,8 @@
 // The connection to the backend: state, handshake result and the typed API.
 
 import { defineStore } from 'pinia'
-import { computed, onScopeDispose, ref, shallowRef } from 'vue'
+import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
+import { translate } from '../i18n/index.ts'
 import { RefApi } from '../net/api.ts'
 import {
   clearSavedBackend,
@@ -28,6 +29,7 @@ import type {
   ResetTarget,
   ServerConfigInfo,
 } from '../proto/generated'
+import { useDialogsStore } from './dialogs.ts'
 import { useNoticesStore } from './notices.ts'
 import { useSettingsStore } from './settings.ts'
 
@@ -51,6 +53,8 @@ export interface StartOptions {
 export const useConnectionStore = defineStore('connection', () => {
   const notices = useNoticesStore()
   const settings = useSettingsStore()
+  const dialogs = useDialogsStore()
+  let deferredDefault = false
   const state = ref<ConnectionState>('connecting')
   const detail = ref('')
   const hello = shallowRef<HelloResult>()
@@ -173,6 +177,7 @@ export const useConnectionStore = defineStore('connection', () => {
   }
 
   function resetConnectionState(): void {
+    deferredDefault = false
     const leavingReadonly = readonly.value
     settleKey(false)
     connection?.close()
@@ -194,7 +199,7 @@ export const useConnectionStore = defineStore('connection', () => {
   function signOut(): void {
     if (backendSource.value === 'direct') return
     keys.clear()
-    if (readonly.value) savedBackend.value = readSavedBackend()
+    if (readonly.value || deferredDefault) savedBackend.value = readSavedBackend()
     temporaryBackend.value = undefined
     resetConnectionState()
     keyRequired.value = true
@@ -202,20 +207,30 @@ export const useConnectionStore = defineStore('connection', () => {
 
   function switchBackend(action: SwitchBackendAction): void {
     if (readonly.value || address.value?.direct) return
-    if (action.mode === 'temporary') {
+    let target: BackendConfig | undefined
+    if (action.mode === 'restoreDefault') {
+      if (!temporaryBackend.value && !savedBackend.value && !deferredDefault) return
+    } else {
       const checked = validateBackendUrl(action.url)
       if (!checked.ok) throw new Error(checked.errorKey)
-      const token = action.token?.trim() || undefined
-      temporaryBackend.value = token ? { url: checked.url, token } : { url: checked.url }
-    } else if (action.mode === 'saveDefault') {
-      savedBackend.value = writeSavedBackend({ url: action.url, token: action.token })
-      temporaryBackend.value = undefined
+      const token = action.token?.trim()
+      target = token ? { url: checked.url, token } : { url: checked.url }
+    }
+    if (dialogs.current?.kind === 'config') {
+      dialogs.requestClose('button')
+      // A veto cancels this action, including its credentials. Never replay it.
+      if (dialogs.current) return
+    }
+    if (action.mode === 'temporary') {
+      if (deferredDefault) savedBackend.value = readSavedBackend()
+      temporaryBackend.value = target
     } else {
-      const hadOverride = temporaryBackend.value !== undefined || savedBackend.value !== undefined
+      if (target) savedBackend.value = writeSavedBackend(target)
+      else {
+        clearSavedBackend()
+        savedBackend.value = undefined
+      }
       temporaryBackend.value = undefined
-      clearSavedBackend()
-      savedBackend.value = undefined
-      if (!hadOverride) return
     }
     resetConnectionState()
     const addr = address.value
@@ -223,18 +238,34 @@ export const useConnectionStore = defineStore('connection', () => {
     start(addr.url, addr.cwd, { temporary: temporaryBackend.value })
   }
 
-  const stopStorageSync = subscribeBackendStorage((next) => {
-    // A read-only connection cannot switch. Keep showing its own target until sign-out.
+  function syncDefault(next: BackendConfig | undefined): void {
     if (readonly.value) return
     const previous = savedBackend.value
-    savedBackend.value = next
-    const same = previous?.url === next?.url && previous?.token === next?.token
+    if (previous?.url === next?.url && previous?.token === next?.token) return
     const addr = address.value
-    if (same || !addr || temporaryBackend.value || backendSource.value === 'direct') return
+    if (!addr || addr.direct || temporaryBackend.value || keyRequired.value) {
+      savedBackend.value = next
+      return
+    }
+    if (dialogs.current?.kind === 'config') {
+      if (!deferredDefault) notices.push('warn', translate('config.editor.defaultChanged'))
+      deferredDefault = true
+      return
+    }
+    savedBackend.value = next
     resetConnectionState()
     start(addr.url, addr.cwd)
-  })
-  onScopeDispose(stopStorageSync)
+  }
+
+  onScopeDispose(subscribeBackendStorage(syncDefault))
+  watch(
+    () => dialogs.current?.kind,
+    (kind) => {
+      if (!deferredDefault || kind === 'config') return
+      deferredDefault = false
+      syncDefault(readSavedBackend())
+    },
+  )
 
   // The key-entry page: signs in with the typed key. True when ref-web accepted it.
   function submitKey(key: string): Promise<boolean> {

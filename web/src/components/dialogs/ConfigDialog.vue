@@ -13,6 +13,8 @@ import {
 } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { indentedConfigPreview, readConfig, updateVisual } from '../../config/configPreview.ts'
+import type { ConfigDocument } from '../../config/configPreview.ts'
+import { parseJsoncObject } from '../../config/jsonc.ts'
 import type { JsonObject } from '../../config/jsonPatch.ts'
 import { provideConfigSubEditorHost } from '../../config/subEditorState.ts'
 import {
@@ -112,12 +114,16 @@ const busy = ref(false)
 const actionError = ref<string | null>(null)
 
 const filesInfo = shallowRef<ConfigFilesInfo>()
+const loadedHello = shallowRef<typeof connection.hello>()
+const projectionFailed = ref(false)
 const savedRawText = ref('')
 const rawText = ref('')
 const doc = shallowRef<JsonObject>({})
 const jsonParseError = ref<string | null>(null)
 const documentDraft = computed(() => readConfig(rawText.value))
 const preview = shallowRef<ConfigResetPreview>()
+// Only known values for *draft-only* operations, never a reconstructed remote file.
+const origins = shallowRef<Map<string, string>>()
 const releaseIds = computed(() => preview.value?.release_ids ?? [])
 const confirmingReset = ref(false)
 const original = ref(false)
@@ -165,9 +171,22 @@ watch(
 )
 
 const changed = computed(() => rawText.value !== savedRawText.value || releaseIds.value.length > 0)
-const dirty = computed(() => !loading.value && (changed.value || subEditors.hasUncommittedDraft.value))
-const unavailable = computed(() => connection.readonly || connection.backendTooOld)
-const writable = computed(() => !unavailable.value && !verifyBeforeWriting.value)
+const incomplete = computed(() => projectionFailed.value || subEditors.hasUncommittedDraft.value)
+const dirty = computed(() => !loading.value && (changed.value || incomplete.value))
+const unavailable = computed(() => connection.readonly || connection.backendTooOld || connection.keyRequired)
+const connected = computed(() => !unavailable.value && connection.state === 'open' && !!connection.hello)
+const outdated = computed(
+  () => !!filesInfo.value && (!connected.value || loadedHello.value !== connection.hello),
+)
+const writable = computed(
+  () => !!filesInfo.value && connected.value && !outdated.value && !verifyBeforeWriting.value,
+)
+const formReady = computed(
+  () =>
+    !projectionFailed.value &&
+    !subEditors.hasValidationError.value &&
+    (!subEditors.hasUncommittedDraft.value || subEditors.hasCommittableDraft.value),
+)
 const canSave = computed(
   () =>
     !loading.value &&
@@ -178,7 +197,7 @@ const canSave = computed(
     !confirmingReset.value &&
     writable.value &&
     editable.value &&
-    !subEditors.hasValidationError.value &&
+    formReady.value &&
     (changed.value || subEditors.hasCommittableDraft.value || missingLocal.value),
 )
 
@@ -210,10 +229,91 @@ const editable = computed(() => {
   return edits.value?.status === 'ready' || edits.value?.status === 'conflict'
 })
 const anchor = computed(() => readConfig(preview.value?.raw_text ?? savedRawText.value))
+const retained = computed(() => {
+  const released = new Set(releaseIds.value)
+  return edits.value?.changes.filter((item) => item.id && !released.has(item.id)) ?? []
+})
+const visiblePins = computed(() => {
+  const paths = new Map<string, ConfigChange>()
+  for (const pin of retained.value) {
+    if (pin.path.length) paths.set(JSON.stringify(pin.path), pin)
+  }
+  return paths
+})
+
+function valueAt(source: ConfigDocument | undefined, path: string[]): string | undefined {
+  let node = source?.root
+  for (const key of path) node = node?.fields?.get(key)
+  return node && source?.raw.slice(node.start, node.end)
+}
+
+function pureOrigins(result: ConfigResetPreview): Map<string, string> {
+  const next = new Map<string, string>()
+  // A conflict preview adopts C. E cannot prove any previous value in C.
+  if (edits.value?.status === 'conflict' && !preview.value) return next
+  // A parent enclosing a saved op or another draft mark is not a known base.
+  const covered = new Set<string>()
+  const parents = new Set<string>()
+  const previous = preview.value?.changes ?? retained.value
+  const hidden = previous.some((item) => !item.path.length)
+  for (const item of previous) {
+    if (!item.path.length) continue
+    covered.add(JSON.stringify(item.path))
+    for (let i = 1; i < item.path.length; i++) parents.add(JSON.stringify(item.path.slice(0, i)))
+  }
+  for (const item of result.changes) {
+    if (item.id || item.kind === 'added') continue
+    const key = JSON.stringify(item.path)
+    const original = origins.value?.get(key)
+    if (original !== undefined) {
+      next.set(key, original)
+      continue
+    }
+    const overlaps = item.path.some((_, i) => covered.has(JSON.stringify(item.path.slice(0, i + 1))))
+    if (parents.has(key) || overlaps) continue
+    const value = valueAt(anchor.value, item.path)
+    if (value !== undefined && !(hidden && value.startsWith('{'))) next.set(key, value)
+  }
+  return next
+}
+
+function reverted(change: ConfigChange): boolean {
+  if (change.id || !origins.value?.size) return false
+  const original = origins.value.get(JSON.stringify(change.path))
+  if (original === undefined) return false
+  const current = valueAt(documentDraft.value, change.path)
+  if (current === valueAt(anchor.value, change.path)) return false
+  if (current === undefined || current === original) return current === original
+  // Compare just this subtree in its schema context (ordered rules, exact numbers).
+  const wrap = (text: string) =>
+    readConfig(change.path.reduceRight((child, key) => `{${JSON.stringify(key)}:${child}}`, text))
+  const before = wrap(original)
+  const after = wrap(current)
+  return !!before && !!after && draftChanges(before, after, [])?.length === 0
+}
+
 const changes = computed(() => {
   if (!edits.value) return []
   const marks = preview.value?.changes ?? edits.value.changes
-  return draftChanges(anchor.value, documentDraft.value, marks)
+  const list = draftChanges(anchor.value, documentDraft.value, marks)
+  if (!list || !preview.value || !documentDraft.value || documentDraft.value.duplicate) return list
+  // A zero delta in a preview does not release the old ID. A later edit below
+  // an atomic Put must still address that one Put, never a guessed child path.
+  const mapped = new Map<string, ConfigChange>()
+  for (const item of list) {
+    let mark = item
+    if (!item.id) {
+      for (let i = 1; i <= item.path.length; i++) {
+        const pin = visiblePins.value.get(JSON.stringify(item.path.slice(0, i)))
+        if (pin) {
+          mark = { ...pin, kind: i === item.path.length ? item.kind : 'set', blocked: false }
+          break
+        }
+      }
+    }
+    if (!reverted(mark)) mapped.set(mark.id ? `id:${mark.id}` : JSON.stringify(mark.path), mark)
+  }
+  return [...mapped.values()]
 })
 const warnings = computed(() => {
   const messages = filesInfo.value?.warnings ?? []
@@ -227,6 +327,7 @@ const canReset = computed(
   () =>
     editable.value &&
     writable.value &&
+    formReady.value &&
     !busy.value &&
     !creatingProfile.value &&
     !editingSubscription.value &&
@@ -270,6 +371,7 @@ const deleteConfirmLabel = computed(() =>
 )
 
 const reloadLabel = computed(() => {
+  if (!writable.value) return t('config.editor.reloadFile')
   if (selectedEntry.value?.active) return t('config.editor.reload')
   if (selectedSubscription.value) return t('config.editor.reloadSubscription')
   return t('config.editor.reloadFile')
@@ -427,6 +529,7 @@ function saveNoticeText(targetFile: string, wasActive: boolean): string {
 interface DraftState {
   text: string
   preview?: ConfigResetPreview
+  origins?: Map<string, string>
   mode: EditorMode
   section: ConfigSectionId
   start: number
@@ -442,6 +545,7 @@ function snapshot(): DraftState {
   return {
     text: rawText.value,
     preview: preview.value,
+    origins: origins.value,
     mode: editorMode.value,
     section: activeSection.value,
     start: area?.selectionStart ?? 0,
@@ -453,13 +557,15 @@ function restoreDraft(state: DraftState): void {
   const serial = ++draftSerial
   rawText.value = state.text
   preview.value = state.preview
+  origins.value = state.origins
+  projectionFailed.value = false
   original.value = true
   activeSection.value = state.section
   const parsed = documentDraft.value
   doc.value = parsed?.value ?? {}
   editorMode.value = parsed?.visualSafe ? state.mode : 'json'
   actionError.value = null
-  jsonParseError.value = parsed ? null : t('config.editor.invalidJson')
+  validDraft()
   confirmingReset.value = false
   pendingDirtyAction.value = null
   subEditors.notifyExternalReset()
@@ -474,7 +580,14 @@ function restoreDraft(state: DraftState): void {
 function discardEdits(): void {
   undo.value = []
   redo.value = []
-  restoreDraft({ ...snapshot(), text: savedRawText.value, preview: undefined, start: 0, end: 0 })
+  restoreDraft({
+    ...snapshot(),
+    text: savedRawText.value,
+    preview: undefined,
+    origins: undefined,
+    start: 0,
+    end: 0,
+  })
   original.value = false
   if (filesInfo.value?.parse_error) {
     jsonParseError.value = t('config.editor.invalidJson')
@@ -483,7 +596,8 @@ function discardEdits(): void {
 }
 
 function applyFilesInfo(info: ConfigFilesInfo): void {
-  if (!info.files.some((entry) => entry.file === info.selected_file)) throw stale()
+  if (info.files.filter((entry) => entry.file === info.selected_file).length !== 1) throw stale()
+  loadedHello.value = connection.hello
   filesInfo.value = info
   savedRawText.value = info.raw_text
   verifyBeforeWriting.value = false
@@ -521,7 +635,7 @@ function configError(error: unknown): string {
 // All async editor actions share a single flight. Check again *between* requests
 // so a reload on one backend cannot trigger a read or a save on the next one.
 async function runRequest(action: (check: () => void) => Promise<void>): Promise<boolean> {
-  if (disposed || busy.value || unavailable.value) return false
+  if (disposed || busy.value || !connected.value || (!loading.value && outdated.value)) return false
   const request = ++requestSerial
   const draft = draftSerial
   const source = filesInfo.value
@@ -533,7 +647,7 @@ async function runRequest(action: (check: () => void) => Promise<void>): Promise
       disposed ||
       request !== requestSerial ||
       draft !== draftSerial ||
-      unavailable.value ||
+      !connected.value ||
       source !== filesInfo.value ||
       hello !== connection.hello ||
       revision !== edits.value?.revision ||
@@ -545,8 +659,9 @@ async function runRequest(action: (check: () => void) => Promise<void>): Promise
   busy.value = true
   actionError.value = null
   try {
+    check()
     await action(check)
-    return !disposed && request === requestSerial
+    return !disposed && request === requestSerial && connected.value && hello === connection.hello
   } catch (error) {
     if (!disposed && request === requestSerial) {
       actionError.value = configError(error)
@@ -560,7 +675,7 @@ async function runRequest(action: (check: () => void) => Promise<void>): Promise
 
 async function fetchInitial(): Promise<void> {
   loading.value = true
-  if (unavailable.value) actionError.value = t('config.editor.subscription.config_unavailable')
+  if (!connected.value) actionError.value = t('config.editor.subscription.config_unavailable')
   await runRequest(async (check) => {
     const info = await connection.getConfigFiles(undefined, workspace.effectiveCwd)
     check()
@@ -577,16 +692,24 @@ function recordEdit(text: string): void {
   original.value = true
   confirmingReset.value = false
   confirmingDelete.value = false
-  if (jsonParseError.value && documentDraft.value) jsonParseError.value = null
+  if (jsonParseError.value) validDraft()
 }
 
 function onUpdateDoc(nextDoc: JsonObject): void {
   const parsed = documentDraft.value
   const next = parsed && updateVisual(parsed, nextDoc)
   if (next === undefined) {
-    actionError.value = t('config.editor.unsafeVisual')
+    // Keep this input in the visual model for correction, not in the last
+    // representable raw draft. Only a successful whole projection clears it.
+    doc.value = nextDoc
+    draftSerial++
+    redo.value = []
+    projectionFailed.value = true
+    actionError.value = t('config.editor.unrepresentable')
     return
   }
+  if (projectionFailed.value) actionError.value = null
+  projectionFailed.value = false
   doc.value = nextDoc
   recordEdit(next)
 }
@@ -609,25 +732,37 @@ function onUpdateRawText(nextRaw: string): void {
   recordEdit(raw.slice(0, offset(first)) + middle + raw.slice(offset(normalized.length - tail)))
 }
 
-function flushForm(): boolean {
-  if (
-    subEditors.hasValidationError.value ||
-    (subEditors.hasUncommittedDraft.value && !subEditors.hasCommittableDraft.value)
-  ) {
-    actionError.value = t('config.editor.invalidForm')
-    return false
+// Each flush can emit a replacement document. Let Vue distribute that document
+// before the next scope commits, or two children could write over each other.
+async function flushForm(): Promise<boolean> {
+  if (disposed || busy.value) return false
+  busy.value = true
+  try {
+    for (let i = 0; i < 64 && incomplete.value && formReady.value; i++) {
+      subEditors.flushPendingDrafts()
+      await nextTick()
+      if (disposed) return false
+    }
+    if (!formReady.value || incomplete.value) {
+      const key = projectionFailed.value ? 'config.editor.unrepresentable' : 'config.editor.invalidForm'
+      actionError.value = t(key)
+      return false
+    }
+    return true
+  } finally {
+    busy.value = false
   }
-  subEditors.flushPendingDrafts()
-  return true
 }
 
-function switchSection(section: ConfigSectionId): void {
-  if (busy.value || activeSection.value === section || !flushForm()) return
+async function switchSection(section: ConfigSectionId): Promise<void> {
+  if (busy.value || activeSection.value === section) return
+  if ((incomplete.value || !formReady.value) && !(await flushForm())) return
   activeSection.value = section
 }
 
-function switchEditorMode(target: EditorMode): void {
-  if (busy.value || target === editorMode.value || !flushForm()) return
+async function switchEditorMode(target: EditorMode): Promise<void> {
+  if (busy.value || target === editorMode.value) return
+  if ((incomplete.value || !formReady.value) && !(await flushForm())) return
   if (target === 'json') {
     original.value = false
     editorMode.value = 'json'
@@ -635,7 +770,7 @@ function switchEditorMode(target: EditorMode): void {
   }
   const parsed = documentDraft.value
   if (!parsed) {
-    jsonParseError.value = t('config.editor.invalidJson')
+    if (validDraft()) actionError.value = t('config.editor.unsafeVisual')
     return
   }
   if (!parsed.visualSafe) {
@@ -685,7 +820,10 @@ function requestReset(target: ResetTarget): void {
 }
 
 function validDraft(): boolean {
-  if (!documentDraft.value || (selectedSubscription.value && documentDraft.value.duplicate)) {
+  const valid = selectedSubscription.value
+    ? !!documentDraft.value && !documentDraft.value.duplicate
+    : parseJsoncObject(rawText.value).ok
+  if (!valid) {
     jsonParseError.value = t('config.editor.invalidJson')
     return false
   }
@@ -693,15 +831,50 @@ function validDraft(): boolean {
   return true
 }
 
+function currentTarget(target: ResetTarget, before: ConfigDocument | undefined): boolean {
+  if (target.kind === 'all') return true
+  const list = changes.value ?? []
+  const ids = new Map(list.filter((item) => item.id).map((item) => [item.id, item]))
+  const paths = new Map(list.filter((item) => !item.id).map((item) => [JSON.stringify(item.path), item]))
+  const hidden = retained.value.some((item) => !item.path.length)
+  const parents = new Set<string>()
+  for (const { path } of retained.value) {
+    for (let i = 1; i < path.length; i++) parents.add(JSON.stringify(path.slice(0, i)))
+  }
+  const unchanged = (path: string[]) => {
+    if (before === documentDraft.value) return true
+    // Renames can leave a removal at the old key. Require a new click even
+    // if the path still occurs in the list after flushing the form.
+    const old = valueAt(before, path)
+    return path.length > 0 && old !== undefined && old === valueAt(documentDraft.value, path)
+  }
+  return (
+    target.ids.every((id) => {
+      const pin = ids.get(id)
+      return pin && unchanged(pin.path)
+    }) &&
+    target.draft_paths.every((path) => {
+      const key = JSON.stringify(path)
+      const item = paths.get(key)
+      // Never turn an ambiguous addition into a probe for a hidden tombstone
+      // or reset saved descendants implicitly via a draft-only parent.
+      if (!item || parents.has(key) || (hidden && item.kind === 'added')) return false
+      return unchanged(path)
+    })
+  )
+}
+
 async function previewReset(target: ResetTarget): Promise<void> {
   confirmingReset.value = false
   const metadata = edits.value
-  if (!canReset.value || !metadata || !flushForm() || !validDraft()) return
+  const before = documentDraft.value
+  if (!canReset.value || !metadata || !(await flushForm())) return
+  if (!canReset.value || metadata !== edits.value || !validDraft()) return
   const file = selectedFile.value
   await runRequest(async (check) => {
     await nextTick()
     check()
-    if (subEditors.hasValidationError.value || subEditors.hasUncommittedDraft.value) {
+    if (incomplete.value || !formReady.value || !currentTarget(target, before)) {
       throw new RefError('Incomplete draft', 'invalid_reset')
     }
     const result = await connection.previewConfigReset(
@@ -712,6 +885,7 @@ async function previewReset(target: ResetTarget): Promise<void> {
       target,
     )
     check()
+    if (incomplete.value || !formReady.value) throw stale()
     if (!validPreview(result, file, metadata, releaseIds.value, target)) throw stale()
     applyResetDraft(result)
   })
@@ -725,9 +899,20 @@ function applyResetDraft(result: ConfigResetPreview): void {
     ...before,
     text: result.raw_text,
     preview: result,
+    origins: pureOrigins(result),
     mode: parsed.visualSafe ? before.mode : 'json',
   }
-  const history = [...undo.value.slice(-19), { before, after }]
+  const history = [...undo.value]
+  const last = history.at(-1)?.after
+  if (last && last.text !== before.text) history.push({ before: last, after: before })
+  history.push({ before, after })
+  undo.value = trimHistory(history)
+  redo.value = []
+  restoreDraft(after)
+}
+
+function trimHistory(history: ResetStep[]): ResetStep[] {
+  if (history.length > 20) history.splice(0, history.length - 20)
   let size = 0
   for (let i = history.length - 1; i >= 0; i--) {
     const step = history[i]!
@@ -737,21 +922,27 @@ function applyResetDraft(result: ConfigResetPreview): void {
       break
     }
   }
-  undo.value = history
-  redo.value = []
-  restoreDraft(after)
+  return history
 }
 
 function undoReset(forward: boolean): void {
-  if (busy.value || subEditors.hasUncommittedDraft.value) return
+  if (busy.value || incomplete.value || !formReady.value) return
   const from = forward ? redo : undo
   const to = forward ? undo : redo
   const step = from.value.at(-1)
   if (!step) return
+  const boundary = forward ? step.before : step.after
+  if (preview.value !== boundary.preview) return
+  if (rawText.value !== boundary.text) {
+    if (forward) return
+    // Ordinary edits after a reset have their own reversible step. In
+    // particular, never overwrite the reset boundary with the latest D.
+    redo.value = trimHistory([...redo.value, { before: boundary, after: snapshot() }])
+    restoreDraft(boundary)
+    return
+  }
   from.value = from.value.slice(0, -1)
-  // A deliberate button undo after subsequent typing must also be reversible.
-  if (!forward && rawText.value !== step.after.text) step.after = snapshot()
-  to.value = [...to.value, step]
+  to.value = trimHistory([...to.value, step])
   restoreDraft(forward ? step.after : step.before)
 }
 
@@ -795,6 +986,7 @@ async function confirmDiscardAndProceed(): Promise<void> {
 
 async function proceed(action: PendingDirtyAction): Promise<void> {
   if (action.kind === 'close') return dialogs.close()
+  if (outdated.value && action.kind !== 'reload') return
   if (action.kind === 'select') return loadProfile(action.file)
   if (action.kind === 'activate') return activateProfile(action.file)
   if (action.kind === 'reload') return reloadCurrent()
@@ -807,11 +999,9 @@ async function proceed(action: PendingDirtyAction): Promise<void> {
 function onProfileSelectChange(event: Event): void {
   const select = event.target as HTMLSelectElement
   const targetFile = select.value
+  select.value = selectedFile.value
   if (targetFile === selectedFile.value) return
-  if (!guardDirty({ kind: 'select', file: targetFile })) {
-    select.value = selectedFile.value
-    return
-  }
+  if (outdated.value || !guardDirty({ kind: 'select', file: targetFile })) return
   void loadProfile(targetFile)
 }
 
@@ -832,6 +1022,7 @@ function requestActivateProfile(): void {
 }
 
 async function activateProfile(file: string): Promise<void> {
+  if (!writable.value || file !== selectedFile.value) return
   await runRequest(async (check) => {
     const info = await connection.selectConfigFile(file, workspace.effectiveCwd)
     check()
@@ -886,6 +1077,11 @@ async function submitCreateProfile(): Promise<void> {
       cwd: workspace.effectiveCwd,
     })
     check()
+    if (trimmedFile && info.selected_file !== trimmedFile) throw stale()
+    const created = info.files.find((entry) => entry.file === info.selected_file)
+    if (!!created?.subscription !== isUrlMode || (isUrlMode && !validEdits(info.subscription_edits))) {
+      throw stale()
+    }
     applyFilesInfo(info)
     if (isUrlMode) {
       notices.push('info', t('config.editor.createdSubscription', { file: info.selected_file }))
@@ -947,12 +1143,19 @@ function requestUnlinkSubscription(): void {
 async function unlinkSubscription(file: string): Promise<void> {
   const revision = edits.value?.revision
   if (!writable.value || !revision || file !== selectedFile.value) return
+  const missing = selectedEntry.value?.exists === false
   await runRequest(async (check) => {
     const info = await connection.setConfigSubscription(file, null, workspace.effectiveCwd, revision)
     check()
-    if (info.selected_file !== file || info.files.find((item) => item.file === file)?.subscription) {
-      throw stale()
-    }
+    if (info.files.some((entry) => entry.file === file && entry.subscription)) throw stale()
+    if (info.selected_file !== file) {
+      const active = info.files.filter((entry) => entry.active)
+      const selected = active[0]
+      if (!missing || active.length !== 1 || !selected || selected.file !== info.selected_file) throw stale()
+      if (selected.subscription ? !validEdits(info.subscription_edits) : !!info.subscription_edits) {
+        throw stale()
+      }
+    } else if (info.subscription_edits) throw stale()
     applyFilesInfo(info)
     notices.push('info', t('config.editor.subscription.unlinked'))
   })
@@ -997,6 +1200,12 @@ function requestReload(): void {
 }
 
 async function reloadCurrent(): Promise<void> {
+  // Reconnect/uncertain commit: read only. Never reload, refresh or write the
+  // profile identified by an old hello, not even if it used to be active.
+  if (!writable.value) {
+    if (connected.value && !dirty.value) await fetchInitial()
+    return
+  }
   const file = selectedFile.value
   const active = selectedEntry.value?.active ?? false
   const subscribed = !!selectedSubscription.value
@@ -1036,7 +1245,7 @@ async function reloadCurrent(): Promise<void> {
 }
 
 async function save(continueAfter = false): Promise<void> {
-  if (!canSave.value || !flushForm() || !validDraft()) return
+  if (!canSave.value || !(await flushForm()) || !writable.value || !validDraft()) return
   if (!changed.value && !missingLocal.value) return
   const action = continueAfter ? pendingDirtyAction.value : null
   pendingDirtyAction.value = null
@@ -1046,7 +1255,7 @@ async function save(continueAfter = false): Promise<void> {
   const ok = await runRequest(async (check) => {
     await nextTick()
     check()
-    if (subEditors.hasValidationError.value || subEditors.hasUncommittedDraft.value) {
+    if (incomplete.value || !formReady.value) {
       throw new RefError('Incomplete draft', 'invalid_reset')
     }
     const cwd = workspace.effectiveCwd
@@ -1060,7 +1269,7 @@ async function save(continueAfter = false): Promise<void> {
       throw new RefError('Unconfirmed save', 'config_commit_unknown')
     }
     check()
-    if (subEditors.hasUncommittedDraft.value) throw stale()
+    if (incomplete.value || !formReady.value) throw stale()
     if (info.selected_file !== file) throw stale()
     const subscribed = !!info.files.find((entry) => entry.file === file)?.subscription
     if (subscribed !== !!revision || (subscribed && !validEdits(info.subscription_edits))) throw stale()
@@ -1070,7 +1279,7 @@ async function save(continueAfter = false): Promise<void> {
     const notice = unchanged ? t('config.editor.subscription.structureOnly') : saveNoticeText(file, active)
     notices.push('info', notice)
   })
-  if (ok && action && !disposed && !dirty.value) await proceed(action)
+  if (ok && action && !disposed && writable.value && !dirty.value) await proceed(action)
 }
 
 function onWindowKeydown(event: KeyboardEvent): void {
@@ -1084,10 +1293,7 @@ function onWindowKeydown(event: KeyboardEvent): void {
   if (creatingProfile.value || editingSubscription.value || (key !== 'z' && key !== 'y')) return
   const forward = key === 'y' || event.shiftKey
   const step = (forward ? redo : undo).value.at(-1)
-  if (!step || subEditors.hasUncommittedDraft.value) return
-  const boundary = forward ? step.before : step.after
-  // Let the control undo ordinary input until it reaches this exact reset unit.
-  if (preview.value !== boundary.preview || rawText.value !== boundary.text) return
+  if (!step || incomplete.value || !formReady.value) return
   event.preventDefault()
   undoReset(forward)
 }
@@ -1098,6 +1304,12 @@ function invalidate(): void {
   draftSerial++
   highlightSerial++
   filesInfo.value = undefined
+  loadedHello.value = undefined
+  origins.value = undefined
+  projectionFailed.value = false
+  newProfileFile.value = ''
+  newProfileLabel.value = ''
+  editorKey.value++
   savedRawText.value = ''
   rawText.value = ''
   doc.value = {}
@@ -1120,12 +1332,15 @@ const stopSwitch = connection.onBeforeSwitch(() => {
   if (dialogs.current?.kind === 'config') dialogs.close()
 })
 
-watch(unavailable, (blocked) => {
-  if (blocked) {
+watch(
+  unavailable,
+  (blocked) => {
+    if (!blocked) return
     invalidate()
-    dialogs.close()
-  }
-})
+    if (dialogs.current?.kind === 'config') dialogs.close()
+  },
+  { flush: 'sync' },
+)
 
 onMounted(() => {
   dialogs.setCloseGuard(() => guardDirty({ kind: 'close' }))
@@ -1150,7 +1365,7 @@ onBeforeUnmount(() => {
             ref="profileSelectEl"
             class="profile-select"
             :value="selectedFile"
-            :disabled="loading || busy || files.length === 0"
+            :disabled="loading || busy || !connected || outdated || files.length === 0"
             :aria-label="t('config.editor.profileLabel')"
             @change="onProfileSelectChange"
           >
@@ -1165,7 +1380,7 @@ onBeforeUnmount(() => {
           v-if="selectedEntry && !selectedEntry.active"
           type="button"
           class="tool-btn primary"
-          :disabled="loading || busy"
+          :disabled="loading || busy || !writable"
           :title="t('config.editor.setActiveHint')"
           @click="requestActivateProfile"
         >
@@ -1174,7 +1389,7 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="tool-btn"
-          :disabled="loading || busy"
+          :disabled="loading || busy || !writable"
           :title="t('config.editor.newProfile')"
           @click="openCreateBar"
         >
@@ -1186,7 +1401,7 @@ onBeforeUnmount(() => {
           v-if="selectedEntry && !selectedSubscription"
           type="button"
           class="tool-btn subscribe-btn"
-          :disabled="loading || busy"
+          :disabled="loading || busy || !writable"
           :title="t('config.editor.subscription.subscribe')"
           @click="requestOpenSubscriptionEditor"
         >
@@ -1208,7 +1423,7 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="tool-btn icon-only"
-          :disabled="loading || busy"
+          :disabled="loading || busy || !connected"
           :aria-label="reloadLabel"
           :title="reloadLabel"
           @click="requestReload"
@@ -1517,13 +1732,13 @@ onBeforeUnmount(() => {
         <span v-else class="sub-error">{{ t('config.editor.subscription.limit') }}</span>
         <TextButton
           v-if="undo.length"
-          :disabled="busy || subEditors.hasUncommittedDraft.value"
+          :disabled="busy || incomplete"
           :label="t('config.editor.subscription.undo')"
           @click="undoReset(false)"
         />
         <TextButton
           v-if="redo.length"
-          :disabled="busy || subEditors.hasUncommittedDraft.value"
+          :disabled="busy || incomplete"
           :label="t('config.editor.subscription.redo')"
           @click="undoReset(true)"
         />
@@ -1570,6 +1785,10 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="!loading && filesInfo" class="banners">
+      <div v-if="outdated" class="banner warn" role="alert">
+        <Icon icon="warning-16" class="banner-icon" />
+        <span>{{ t('config.editor.reconnect') }}</span>
+      </div>
       <div v-if="activeEntry && !activeEntry.exists" class="banner info">
         <Icon icon="info-16" class="banner-icon" />
         <span>{{ t('config.editor.bannerNotCreated') }}</span>
@@ -1609,6 +1828,7 @@ onBeforeUnmount(() => {
 
     <div
       v-else-if="editorMode === 'visual'"
+      :key="editorKey"
       class="visual-layout"
       :inert="busy || !editable || creatingProfile || editingSubscription"
     >

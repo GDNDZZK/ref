@@ -3,6 +3,7 @@
 
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createAppI18n } from '../i18n/index.ts'
 import {
   KIND_BINARY,
   KIND_TEXT,
@@ -18,6 +19,8 @@ import { STORAGE_KEY, keys } from '../net/keystore.ts'
 import { PROTOCOL_VERSION } from '../proto/generated'
 import fixture from '../../../crates/web/fixtures/channel.json'
 import { useConnectionStore } from './connection.ts'
+import { useDialogsStore } from './dialogs.ts'
+import { useNoticesStore } from './notices.ts'
 
 const hex = (text: string, length: number): Uint8Array => fromHex(text, length)!
 const ROOT = hex(fixture.root, 32)
@@ -403,6 +406,66 @@ describe('connection store through ref-web', () => {
       token: 'tab-tok',
     })
     expect(FakeRefWeb.opened.at(-1)?.hello).toMatchObject({ token: null })
+  })
+
+  it('defers cross-tab default changes until config closes and then reads the latest pair', async () => {
+    createAppI18n(['en'])
+    const saved = { url: 'wss://old/ws', token: 'old' }
+    localStorage.setItem(BACKEND_STORAGE_KEY, JSON.stringify(saved))
+    const connection = withStoredKey()
+    const dialogs = useDialogsStore()
+    const guard = vi.fn(() => false)
+    const beforeSwitch = vi.fn()
+    connection.onBeforeSwitch(beforeSwitch)
+    connection.start('ws://ref-web/ws')
+    await until(() => connection.state === 'open')
+    const hello = connection.hello
+    dialogs.open({ kind: 'config' })
+    dialogs.setCloseGuard(guard)
+    connection.switchBackend({ mode: 'restoreDefault' })
+    connection.switchBackend({ mode: 'saveDefault', url: 'ws://veto/ws', token: 'cancel' })
+    expect(guard).toHaveBeenCalledTimes(2)
+    expect(localStorage.getItem(BACKEND_STORAGE_KEY)).toBe(JSON.stringify(saved))
+    const newValue = JSON.stringify({ url: 'wss://other/ws', token: 'sentinel' })
+    localStorage.setItem(BACKEND_STORAGE_KEY, newValue)
+    window.dispatchEvent(new StorageEvent('storage', { key: BACKEND_STORAGE_KEY, newValue }))
+    expect(guard).toHaveBeenCalledTimes(2)
+    expect(connection.hello).toBe(hello)
+    expect(connection.savedBackend).toEqual(saved)
+    expect(connection.activeBackendToken).toBe('old')
+    expect(beforeSwitch).not.toHaveBeenCalled()
+    expect(FakeRefWeb.opened).toHaveLength(1)
+    const warning = useNoticesStore().notices.at(-1)?.text
+    expect(warning).toContain('another tab')
+    expect(warning).not.toContain('sentinel')
+    const latest = { url: 'wss://latest/ws', token: 'latest' }
+    localStorage.setItem(BACKEND_STORAGE_KEY, JSON.stringify(latest))
+    dialogs.close()
+    await until(() => connection.state === 'open' && connection.hello !== hello)
+    expect(beforeSwitch).toHaveBeenCalledTimes(1)
+    expect(FakeRefWeb.opened).toHaveLength(2)
+    expect(FakeRefWeb.opened[1]!.control).toEqual({ op: 'connect_upstream', mode: 'explicit', ...latest })
+  })
+
+  it('never replays a postponed switch after signing out of an open editor', async () => {
+    createAppI18n(['en'])
+    const connection = withStoredKey()
+    const dialogs = useDialogsStore()
+    connection.start('ws://ref-web/ws')
+    await until(() => connection.state === 'open')
+    dialogs.open({ kind: 'config' })
+    const newValue = JSON.stringify({ url: 'wss://other/ws', token: 'old' })
+    window.dispatchEvent(new StorageEvent('storage', { key: BACKEND_STORAGE_KEY, newValue }))
+    const invalidated = vi.fn()
+    connection.onBeforeSwitch(invalidated)
+    connection.signOut()
+    dialogs.close()
+    await Promise.resolve()
+    expect(invalidated).toHaveBeenCalledTimes(1)
+    expect(connection.hello).toBeUndefined()
+    expect(connection.activeBackendToken).toBeUndefined()
+    expect(connection.keyRequired).toBe(true)
+    expect(FakeRefWeb.opened).toHaveLength(1)
   })
 
   it('never borrows a token, including when the same endpoint is saved or DEV is configured', async () => {

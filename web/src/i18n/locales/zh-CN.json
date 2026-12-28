@@ -759,6 +759,9 @@
       "unsafeVisual": "请在 JSON 原文中编辑，以保留数字精度、重复键和键顺序。",
       "invalidJson": "请检查 JSON 对象及文档大小或深度。",
       "invalidForm": "请先完成或修正待提交的字段。",
+      "unrepresentable": "表单无法安全表示这项修改，请改用 JSON 原文编辑。",
+      "defaultChanged": "其他标签页修改了默认后端。关闭配置编辑器后再切换。",
+      "reconnect": "连接已变更。请先复制草稿，再丢弃并从磁盘重新读取后保存。",
       "discard": "放弃更改",
       "subscription": {
         "subscribe": "订阅 URL",

@@ -30,38 +30,94 @@ function matches(path: string[], field: readonly string[]): boolean {
   return true
 }
 
+// A single target resets every spelling of that field on the server. Prefer
+// an opaque saved ID over a path even if the draft spelling came first.
+function groupKey(path: string[]): string {
+  const [root, , field] = path
+  const group = [...path]
+  if (root === 'provider' && field === 'options') {
+    if (group[3] === 'api_key') group[3] = 'apiKey'
+    if (group[3] === 'baseUrl' || group[3] === 'base_url') group[3] = 'baseURL'
+  } else if (root === 'provider' && field === 'models' && group[4] === 'thinking') {
+    group[4] = 'reasoning'
+  } else if (root === 'agent' || root === 'mode') {
+    if (field === 'spawn') group[2] = 'can_spawn'
+    if (field === 'disabled') group[2] = 'disable'
+  } else if (root === 'mcp' && field === 'env') group[2] = 'environment'
+  return JSON.stringify(group)
+}
+
 export function itemsTarget(changes: ConfigChange[]): ResetTarget | undefined {
   if (!changes.length) return undefined
-  const ids: string[] = []
-  const draft_paths: string[][] = []
+  const ids = new Set<string>()
+  const groups = new Map<string, ConfigChange>()
   for (const change of changes) {
-    if (change.id) ids.push(change.id)
-    else if (change.path.length) draft_paths.push(change.path)
-    else return undefined
+    if (!change.path.length) {
+      if (!change.id) return undefined
+      groups.set(`id:${change.id}`, change)
+      continue
+    }
+    const key = groupKey(change.path)
+    if (!groups.has(key) || (change.id && !groups.get(key)?.id)) groups.set(key, change)
   }
-  return { kind: 'items', ids, draft_paths }
+  const draft_paths: string[][] = []
+  for (const change of groups.values()) {
+    if (change.id) ids.add(change.id)
+    else draft_paths.push(change.path)
+  }
+  return { kind: 'items', ids: [...ids], draft_paths }
 }
 
 export function resetTarget(changes: ConfigChange[], paths: Paths): ResetTarget | undefined {
-  return itemsTarget(changes.filter((change) => paths.some((path) => matches(change.path, path))))
+  const selected = changes.filter((change) => paths.some((path) => matches(change.path, path)))
+  if (!selected.length) return undefined
+  const groups = new Set(selected.map((change) => groupKey(change.path)))
+  return itemsTarget(changes.filter((change) => groups.has(groupKey(change.path))))
 }
 
-function same(left: ConfigNode | undefined, right: ConfigNode | undefined, ordered: boolean): boolean {
+function runtimeNumber(path: string[]): boolean {
+  const [root, , field, , modelField] = path
+  if (root === 'mcp') return ['timeout', 'headers', 'environment', 'env'].includes(field ?? '')
+  if (root === 'provider') {
+    if (field === 'options' || field === 'headers') return true
+    return field === 'models' && ['limit', 'options', 'headers', 'variants'].includes(modelField ?? '')
+  }
+  // Agent options also include unknown straight-through request fields.
+  return (root === 'agent' || root === 'mode') && !ruleBlock(path.slice(0, 3))
+}
+
+function same(
+  left: ConfigNode | undefined,
+  right: ConfigNode | undefined,
+  path: string[],
+  before: string,
+  after: string,
+  ordered = ruleBlock(path),
+): boolean {
   if (!left || !right) return left === right
   if (left.fields && right.fields) {
     if (left.fields.size !== right.fields.size) return false
     const keys = right.fields.keys()
     for (const [key, node] of left.fields) {
       if (ordered && key !== keys.next().value) return false
-      if (!same(node, right.fields.get(key), ordered)) return false
+      const child = [...path, key]
+      if (!same(node, right.fields.get(key), child, before, after, ordered || ruleBlock(child))) return false
     }
     return true
   }
   if (left.items && right.items) {
     if (left.items.length !== right.items.length) return false
-    return left.items.every((node, index) => same(node, right.items![index], ordered))
+    return left.items.every((node, index) => same(node, right.items![index], path, before, after, ordered))
   }
-  if (left.numberKey || right.numberKey) return left.numberKey === right.numberKey
+  if (left.numberKey || right.numberKey) {
+    if (left.numberKey !== right.numberKey) return false
+    // u64 fields and serialized request/header values distinguish 1.0 from 1.
+    // Unknown root metadata still compares by exact decimal magnitude.
+    if (runtimeNumber(path)) {
+      return before.slice(left.start, left.end) === after.slice(right.start, right.end)
+    }
+    return true
+  }
   return left.value === right.value
 }
 
@@ -82,6 +138,8 @@ export function draftChanges(
   marks: ConfigChange[],
 ): ConfigChange[] | undefined {
   if (!anchor || !draft || draft.duplicate || anchor.raw === draft.raw) return marks
+  const source = anchor.raw
+  const text = draft.raw
   const changes = new Map<string, ConfigChange>()
   for (const change of marks) {
     changes.set(change.path.length ? JSON.stringify(change.path) : `id:${change.id}`, change)
@@ -98,10 +156,10 @@ export function draftChanges(
       for (const name of names) diff(before?.fields?.get(name), after.fields.get(name), [...path, name])
       return
     }
-    if (same(before, after, ordered)) return
+    if (same(before, after, path, source, text)) return
     let kind: ConfigChange['kind'] = 'set'
     if (!after) kind = 'removed'
-    else if (!before || mark?.kind === 'added') kind = 'added'
+    else if ((!before && !mark) || mark?.kind === 'added') kind = 'added'
     if (!after && mark?.kind === 'added' && !mark.id) changes.delete(key)
     else changes.set(key, { ...mark, path, kind, blocked: mark?.blocked ?? false })
   }
@@ -111,9 +169,15 @@ export function draftChanges(
 
 function validChanges(changes: ConfigChange[], saved: boolean): boolean {
   const ids = new Set<string>()
+  const paths = new Set<string>()
   if (!Array.isArray(changes) || changes.length > 4096) return false
   return changes.every((change) => {
     if (!change || !Array.isArray(change.path) || (!change.path.length && !change.id)) return false
+    if (change.path.length) {
+      const key = JSON.stringify(change.path)
+      if (paths.has(key)) return false
+      paths.add(key)
+    }
     if (change.id != null) {
       if (typeof change.id !== 'string' || !change.id || ids.has(change.id)) return false
       ids.add(change.id)
@@ -145,13 +209,38 @@ export function validPreview(
 ): boolean {
   if (preview.file !== file || preview.revision !== edits.revision) return false
   if (!Array.isArray(preview.release_ids) || !validChanges(preview.changes, false)) return false
-  const ids = new Set(edits.changes.map((change) => change.id))
+  const saved = new Map<string, string[]>()
+  for (const item of edits.changes) {
+    if (!item.id) return false
+    saved.set(item.id, item.path)
+  }
   const next = new Set(preview.release_ids)
-  const required = target.kind === 'all' ? [...ids] : target.ids
-  return (
-    next.size === preview.release_ids.length &&
-    preview.release_ids.every((id) => ids.has(id)) &&
-    [...released, ...required].every((id) => id && next.has(id)) &&
-    preview.changes.every((change) => !change.id || (ids.has(change.id) && !next.has(change.id)))
-  )
+  if (next.size !== preview.release_ids.length || !preview.release_ids.every((id) => saved.has(id))) {
+    return false
+  }
+  if (!released.every((id) => next.has(id))) return false
+  if (target.kind === 'all') return next.size === saved.size && !preview.changes.length
+
+  const previous = new Set(released)
+  const groups = new Set(target.draft_paths.map(groupKey))
+  let hidden = false
+  for (const id of target.ids) {
+    const path = saved.get(id)
+    if (!path || previous.has(id) || !next.has(id)) return false
+    if (path.length) groups.add(groupKey(path))
+    else hidden = true
+  }
+  // A group must be released in full. A hidden removal's grouping cannot
+  // be proven by the client; leave that part of the check to the server.
+  for (const [id, path] of saved) {
+    if (!path.length || previous.has(id)) continue
+    const hit = path.some((_, i) => groups.has(groupKey(path.slice(0, i + 1))))
+    if (hit ? !next.has(id) : !hidden && next.has(id)) return false
+  }
+  return preview.changes.every((change) => {
+    if (!change.id) return true
+    const path = saved.get(change.id)
+    if (!path || next.has(change.id)) return false
+    return !path.length || !change.path.length || JSON.stringify(path) === JSON.stringify(change.path)
+  })
 }

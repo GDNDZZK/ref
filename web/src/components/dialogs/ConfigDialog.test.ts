@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { highlight, type Highlighted } from '../../highlight/highlighter.ts'
 import { createAppI18n } from '../../i18n/index.ts'
 import { RefError } from '../../net/connection.ts'
+import { PROTOCOL_VERSION } from '../../proto/generated'
 import type { ConfigFilesInfo, ConfigResetPreview, SubscriptionEdits } from '../../proto/generated'
 import { useConnectionStore } from '../../stores/connection.ts'
 import { useDialogsStore } from '../../stores/dialogs.ts'
@@ -91,12 +92,19 @@ describe('ConfigDialog', () => {
 
   async function setup(initial = makeInfo(), section?: 'providers' | 'agents' | 'mcp') {
     const connection = useConnectionStore()
+    connection.state = 'open'
+    connection.hello = { server_version: '0.2.8', cwd: '/work', protocol: PROTOCOL_VERSION }
     const dialogs = useDialogsStore()
     const notices = useNoticesStore()
     const workspace = useWorkspaceStore()
     workspace.cwd = '/work'
 
+    // A newly saved backup must be present in subsequent listings, including
+    // a reload of the same file. Never synthesize a missing selected entry.
+    const saved = new Map<string, ConfigFilesInfo>()
     const getConfigFiles = vi.spyOn(connection, 'getConfigFiles').mockImplementation(async (file) => {
+      const latest = file && saved.get(file)
+      if (latest) return latest
       if (!file || file === initial.selected_file) return initial
       return makeInfo({
         selected_file: file,
@@ -110,6 +118,7 @@ describe('ConfigDialog', () => {
       if (!info.files.some((entry) => entry.file === file)) {
         info.files.push({ ...info.files[0]!, file, active: false })
       }
+      saved.set(file, info)
       return info
     })
     const createConfigFile = vi
@@ -146,6 +155,7 @@ describe('ConfigDialog', () => {
     })
     await flushPromises()
     return {
+      connection,
       wrapper,
       dialogs,
       notices,
@@ -160,6 +170,116 @@ describe('ConfigDialog', () => {
       reloadConfig,
     }
   }
+
+  async function shortcut(key: string): Promise<void> {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key, ctrlKey: true }))
+    await flushPromises()
+  }
+
+  it('never reports success for a response with no matching selected entry', async () => {
+    const initial = makeInfo({ selected_file: 'ref.json.1.bak' })
+    const { wrapper, notices, createConfigFile } = await setup(initial)
+    const invalid = makeInfo({ selected_file: 'team.json' })
+    createConfigFile.mockResolvedValueOnce(invalid)
+    await wrapper.get('button[title="New"]').trigger('click')
+    await wrapper.get('.create-bar .file-input').setValue('team.json')
+    await wrapper
+      .findAll('.create-bar button')
+      .find((btn) => btn.text() === 'Create')!
+      .trigger('click')
+    await flushPromises()
+    expect(createConfigFile).toHaveBeenCalledTimes(1)
+    expect(notices.notices).toEqual([])
+    expect(wrapper.text()).toContain('Copy your draft')
+    expect(wrapper.get('.file-path').text()).toContain('ref.json.1.bak')
+    wrapper.unmount()
+
+    const fresh = await setup(initial)
+    fresh.getConfigFiles.mockResolvedValueOnce({ ...initial, files: [initial.files[0]!] })
+    await fresh.wrapper.get('button[aria-label="Reload profile from disk"]').trigger('click')
+    await flushPromises()
+    expect(fresh.wrapper.text()).toContain('Copy your draft')
+    expect(fresh.notices.notices).toEqual([])
+    fresh.wrapper.unmount()
+  })
+
+  it('cancels a vetoed backend change, including after an explicit discard', async () => {
+    const { wrapper, connection, dialogs } = await setup()
+    const action = { mode: 'temporary', url: 'wss://new/ws', token: 'discarded' } as const
+    await wrapper.get('input[placeholder="e.g. Work, Local"]').setValue('Unsaved')
+    connection.switchBackend(action)
+    await flushPromises()
+    expect(connection.temporaryBackend).toBeUndefined()
+    await wrapper.get('.prompt-bar button:first-child').trigger('click')
+    expect(dialogs.current?.kind).toBe('config')
+    connection.switchBackend(action)
+    await flushPromises()
+    await wrapper
+      .findAll('.prompt-bar button')
+      .find((btn) => btn.text() === 'Discard')!
+      .trigger('click')
+    await flushPromises()
+    expect(dialogs.current).toBeUndefined()
+    expect(connection.temporaryBackend).toBeUndefined()
+    connection.switchBackend({ mode: 'temporary', url: action.url })
+    expect(connection.temporaryBackend).toEqual({ url: action.url })
+    wrapper.unmount()
+  })
+
+  it('requires a guarded disk read after idle reconnect, including for unversioned edits', async () => {
+    const { wrapper, connection, getConfigFiles, reloadConfig, saveConfigFile } = await setup()
+    await wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
+    const draft = '{"secret":"copy this"}'
+    await wrapper.get('.json-pane textarea').setValue(draft)
+    connection.state = 'connecting'
+    await shortcut('s')
+    connection.hello = { ...connection.hello! }
+    connection.state = 'open'
+    await shortcut('s')
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    expect(getConfigFiles).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('Connection changed')
+    expect((wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toBe(draft)
+    await wrapper.get('button[aria-label="Reload profile from disk"]').trigger('click')
+    expect(getConfigFiles).toHaveBeenCalledTimes(1)
+    await wrapper
+      .findAll('.prompt-bar button')
+      .find((btn) => btn.text() === 'Discard')!
+      .trigger('click')
+    await flushPromises()
+    expect(reloadConfig).not.toHaveBeenCalled()
+    expect(getConfigFiles).toHaveBeenLastCalledWith(undefined, '/work')
+    expect(getConfigFiles).toHaveBeenCalledTimes(2)
+    await wrapper.get('.json-pane textarea').setValue('{"new":1}')
+    await shortcut('s')
+    expect(saveConfigFile.mock.calls).toEqual([['ref.json', '{"new":1}', '/work']])
+    wrapper.unmount()
+  })
+
+  it('drops a preview across hello changes and clears the retained draft on observer downgrade', async () => {
+    const { wrapper, connection, dialogs, previewConfigReset, saveConfigFile } = await setup(subscribed())
+    let finish!: (value: ConfigResetPreview) => void
+    previewConfigReset.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
+    await wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
+    await wrapper.get('.json-pane textarea').setValue('{"model":"p/b"}')
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    await flushPromises()
+    connection.hello = { ...connection.hello! }
+    finish(result('{}'))
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('Undo reset')
+    expect((wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toContain('p/b')
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    await shortcut('s')
+    expect(previewConfigReset).toHaveBeenCalledTimes(1)
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    connection.hello = { ...connection.hello!, readonly: true }
+    expect(dialogs.current).toBeUndefined()
+    await flushPromises()
+    expect(wrapper.find('.subscription-bar').exists()).toBe(false)
+    expect((wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toBe('')
+    wrapper.unmount()
+  })
 
   it('loads profiles, displays override banners, and preserves untouched keys across visual edits and save', async () => {
     const { wrapper, getConfigFiles, saveConfigFile } = await setup()
@@ -373,6 +493,7 @@ describe('ConfigDialog', () => {
     await flushPromises()
     expect(reloadConfig).not.toHaveBeenCalled()
     expect(getConfigFiles).toHaveBeenCalledWith('ref.json.2.bak', '/work')
+    expect(wrapper.get('.file-path').text()).toContain('ref.json.2.bak')
     expect(notices.notices.map((n) => n.text)).toEqual(['Reloaded ref.json.2.bak'])
 
     notices.clear()
@@ -528,6 +649,7 @@ describe('ConfigDialog', () => {
     // Discard clears the unsplit paste draft
     await discardBtn!.trigger('click')
     await flushPromises()
+    await wrapper.get('.card .expand-btn').trigger('click')
     expect((wrapper.get('input[placeholder*="npx -y"]').element as HTMLInputElement).value).toBe('')
 
     // Re-enter paste command without clicking Split, then Save directly
@@ -540,6 +662,7 @@ describe('ConfigDialog', () => {
     expect(saveConfigFile).toHaveBeenCalledTimes(1)
     const savedJson = JSON.parse(saveConfigFile.mock.calls[0]![1])
     expect(savedJson.mcp.srv.command).toEqual(['npx', '-y', '@mcp/github', '--readonly'])
+    await wrapper.get('.card .expand-btn').trigger('click')
     expect((wrapper.get('input[placeholder*="npx -y"]').element as HTMLInputElement).value).toBe('')
     wrapper.unmount()
   })
@@ -652,6 +775,22 @@ describe('ConfigDialog', () => {
     createConfigFile.mockResolvedValueOnce(
       makeInfo({
         selected_file: 'team.json',
+        files: [
+          ...subscribedInfo.files,
+          {
+            ...subscribedInfo.files[0]!,
+            active: false,
+            file: 'team.json',
+            label: 'Team',
+            subscription: {
+              ...subscribedInfo.files[0]!.subscription!,
+              name: 'Team',
+              url: 'https://example.com/team.json',
+              interval_minutes: 360,
+            },
+          },
+        ],
+        subscription_edits: { revision: 'team-r1', status: 'ready', changes: [] },
         raw_text: '{\n  "$name": "Team"\n}\n',
         parsed: { $name: 'Team' },
       }),
@@ -672,6 +811,8 @@ describe('ConfigDialog', () => {
       },
       cwd: '/work',
     })
+    expect(wrapper.get('.file-path').text()).toContain('team.json')
+    expect(wrapper.get('.sub-pill').text()).toContain('360m')
     expect(notices.notices.map((n) => n.text)).toContain('Created subscription profile team.json')
     wrapper.unmount()
   })
@@ -862,14 +1003,241 @@ describe('ConfigDialog', () => {
     wrapper.unmount()
   })
 
-  it('drops a late reset response on backend change', async () => {
+  it('recovers an omitted pin after a reset, keeping later typing on its own undo branch', async () => {
+    const initial = subscribed('{"model":"p/b","delay":9}', {
+      changes: [
+        { id: 'pin', path: ['model'], kind: 'set', blocked: false },
+        { id: 'wait', path: ['delay'], kind: 'set', blocked: false },
+      ],
+    })
+    const { wrapper, previewConfigReset } = await setup(initial)
+    await wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
+    const area = () => wrapper.get('.json-pane textarea')
+    const value = () => (area().element as HTMLTextAreaElement).value
+    const before = '{"model":"p/a","delay":9}'
+    const boundary = '{"model":"p/a","delay":1}'
+    const after = '{"model":"p/c","delay":1}'
+    await area().setValue(before)
+    previewConfigReset.mockResolvedValueOnce(result(boundary, ['wait']))
+    await wrapper.findAll('[role="listitem"] button')[1]!.trigger('click')
+    await flushPromises()
+    expect(previewConfigReset).toHaveBeenCalledWith('ref.json', 'r1', before, [], {
+      kind: 'items',
+      ids: ['wait'],
+      draft_paths: [],
+    })
+    expect(wrapper.text()).toContain('Modified: 0')
+    await area().setValue(after)
+    await shortcut('z')
+    expect(value()).toBe(boundary)
+    await shortcut('z')
+    expect(value()).toBe(before)
+    await shortcut('y')
+    expect(value()).toBe(boundary)
+    await shortcut('y')
+    expect(value()).toBe(after)
+    previewConfigReset.mockResolvedValueOnce(result(boundary, ['wait', 'pin']))
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    await flushPromises()
+    expect(previewConfigReset).toHaveBeenLastCalledWith('ref.json', 'r1', after, ['wait'], {
+      kind: 'items',
+      ids: ['pin'],
+      draft_paths: [],
+    })
+    expect(value()).toBe(boundary)
+    wrapper.unmount()
+  })
+
+  it('requests one alias ID but saves every release returned for its group', async () => {
+    // subscription_patch::tests::aliases_and_invalid_targets: the old spawn
+    // removal has an ID, but its dynamic path is deliberately not exposed.
+    const initial = subscribed('{"agent":{"a":{"can_spawn":false}},"list":[1]}', {
+      changes: [
+        { id: 'op0', path: ['agent', 'a', 'can_spawn'], kind: 'added', blocked: false },
+        { id: 'op1', path: [], kind: 'removed', blocked: false },
+      ],
+    })
+    const { wrapper, previewConfigReset, saveConfigFile } = await setup(initial)
+    const base = '{"agent":{"a":{"spawn":true}},"list":[1]}'
+    previewConfigReset.mockResolvedValueOnce(result(base, ['op0', 'op1']))
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    await flushPromises()
+    expect(previewConfigReset).toHaveBeenCalledWith('ref.json', 'r1', initial.raw_text, [], {
+      kind: 'items',
+      ids: ['op0'],
+      draft_paths: [],
+    })
+    saveConfigFile.mockResolvedValueOnce(subscribed(base, { revision: 'r2', changes: [] }))
+    await shortcut('s')
+    expect(saveConfigFile.mock.calls).toEqual([['ref.json', base, '/work', 'r1', ['op0', 'op1']]])
+    wrapper.unmount()
+  })
+
+  it('never adopts a preview that releases another visible pin', async () => {
+    const initial = subscribed('{"model":"p/b","delay":9}', {
+      changes: [
+        { id: 'pin', path: ['model'], kind: 'set', blocked: false },
+        { id: 'wait', path: ['delay'], kind: 'set', blocked: false },
+      ],
+    })
+    const { wrapper, previewConfigReset, saveConfigFile } = await setup(initial)
+    previewConfigReset.mockResolvedValueOnce(result('{}', ['pin', 'wait']))
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    await flushPromises()
+    expect(previewConfigReset.mock.calls[0]?.[4]).toEqual({ kind: 'items', ids: ['pin'], draft_paths: [] })
+    expect(wrapper.text()).toContain('Modified: 2')
+    expect(wrapper.text()).not.toContain('Undo reset')
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('clears and restores just the last retry leaf, not its parent', async () => {
+    const initial = subscribed('{"retry":{"max_delay":2}}', { changes: [] })
+    const { wrapper, previewConfigReset, saveConfigFile } = await setup(initial)
+    const delay = () => wrapper.get('input[aria-label="Max retry delay (seconds)"]')
+    await delay().setValue('')
+    previewConfigReset.mockResolvedValueOnce(result(initial.raw_text, []))
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    await flushPromises()
+    expect(previewConfigReset).toHaveBeenCalledWith('ref.json', 'r1', '{"retry":{}}', [], {
+      kind: 'items',
+      ids: [],
+      draft_paths: [['retry', 'max_delay']],
+    })
+    expect((delay().element as HTMLInputElement).value).toBe('2')
+    await delay().setValue('')
+    saveConfigFile.mockResolvedValueOnce(
+      subscribed('{"retry":{}}', {
+        revision: 'r2',
+        changes: [{ id: 'retry', path: ['retry', 'max_delay'], kind: 'removed', blocked: false }],
+      }),
+    )
+    await shortcut('s')
+    expect(saveConfigFile.mock.calls).toEqual([['ref.json', '{"retry":{}}', '/work', 'r1', []]])
+    wrapper.unmount()
+  })
+
+  it('removes reverted pure markers without inferring a conflict candidate from the old E', async () => {
+    for (const status of ['ready', 'conflict'] as const) {
+      const initial = subscribed('{"model":"p/b","a":1}', { status })
+      const { wrapper, previewConfigReset } = await setup(initial)
+      await wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
+      const area = () => wrapper.get('.json-pane textarea')
+      await area().setValue('{"model":"p/b","a":2,"extra":true}')
+      previewConfigReset.mockResolvedValueOnce({
+        ...result('{"model":"p/a","a":2,"extra":true}'),
+        changes: [
+          { path: ['a'], kind: 'set', blocked: false },
+          { path: ['extra'], kind: 'added', blocked: false },
+        ],
+      })
+      await wrapper.get('[role="listitem"] button').trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('Modified: 2')
+      await area().setValue('{"model":"p/a","a":1}')
+      expect(wrapper.text()).toContain(status === 'ready' ? 'Modified: 0' : 'Modified: 1')
+      await shortcut('z')
+      await shortcut('y')
+      expect(wrapper.text()).toContain(status === 'ready' ? 'Modified: 0' : 'Modified: 1')
+      wrapper.unmount()
+    }
+  })
+
+  it('re-masks a revealed API key on preview and undo, even for the same provider', async () => {
+    const raw = '{"provider":{"p":{"options":{"apiKey":"synthetic-old"}}}}'
+    const initial = subscribed(raw, {
+      changes: [{ id: 'pin', path: ['provider', 'p', 'options', 'apiKey'], kind: 'set', blocked: false }],
+    })
+    const { wrapper, previewConfigReset } = await setup(initial, 'providers')
+    const reveal = async (value: string) => {
+      await wrapper.get('.card .expand-btn').trigger('click')
+      const input = wrapper.get('.secret-field .input')
+      expect(input.attributes('type')).toBe('password')
+      expect((input.element as HTMLInputElement).value).toBe(value)
+      await wrapper.get('.secret-field .toggle').trigger('click')
+      expect(input.attributes('type')).toBe('text')
+    }
+    await reveal('synthetic-old')
+    previewConfigReset.mockResolvedValueOnce(result(raw.replace('old', 'new')))
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    await flushPromises()
+    await reveal('synthetic-new')
+    await shortcut('z')
+    await reveal('synthetic-old')
+    wrapper.unmount()
+  })
+
+  it('keeps the Visual edit after an equal reset as a separate reversible step', async () => {
+    const initial = subscribed()
+    const { wrapper, previewConfigReset, saveConfigFile } = await setup(initial)
+    const name = () => wrapper.get('input[placeholder="e.g. Work, Local"]')
+    previewConfigReset.mockResolvedValueOnce(result(initial.raw_text))
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    await flushPromises()
+    await name().setValue('Edited')
+    await wrapper
+      .findAll('.subscription-bar button')
+      .find((btn) => btn.text() === 'Undo reset')!
+      .trigger('click')
+    await flushPromises()
+    expect((name().element as HTMLInputElement).value).toBe('')
+    expect(wrapper.text()).toContain('Modified: 0')
+    await shortcut('z')
+    expect(wrapper.text()).toContain('Modified: 1')
+    await shortcut('y')
+    await shortcut('y')
+    expect((name().element as HTMLInputElement).value).toBe('Edited')
+    await shortcut('z')
+    await name().setValue('Branch')
+    expect(wrapper.text()).not.toContain('Redo reset')
+    saveConfigFile.mockImplementationOnce(async (_file, text) => subscribed(text, { revision: 'r2' }))
+    await shortcut('s')
+    const branch = expect.stringContaining('Branch')
+    expect(saveConfigFile).toHaveBeenCalledWith('ref.json', branch, '/work', 'r1', ['pin'])
+    wrapper.unmount()
+  })
+
+  it('keeps an ordinary local JSON object writable beyond the preview node budget', async () => {
+    const raw = `{"array":[${'0,'.repeat(250_000)}1],"n":1,"n":2}`
+    const { wrapper, saveConfigFile } = await setup(makeInfo({ raw_text: raw, parsed: JSON.parse(raw) }))
+    await shortcut('s')
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    expect(wrapper.text()).not.toContain('JSON syntax error')
+    const draft = raw.replace('"n":2', '"n":3')
+    await wrapper.get('.json-pane textarea').setValue(draft)
+    await shortcut('s')
+    expect(saveConfigFile.mock.calls).toEqual([['ref.json', draft, '/work']])
+    wrapper.unmount()
+  })
+
+  it('does not reuse a reset target after a pending server rename changes its path', async () => {
+    const initial = subscribed('{"mcp":{"old":{"type":"local","command":["uvx"]}}}', {
+      changes: [{ id: 'pin', path: ['mcp', 'old', 'command'], kind: 'set', blocked: false }],
+    })
+    const { wrapper, previewConfigReset, saveConfigFile } = await setup(initial, 'mcp')
+    await wrapper.get('.card .expand-btn').trigger('click')
+    await wrapper.get('.rename-row input').setValue('new')
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.card .expand-btn').text()).toContain('new')
+    expect(previewConfigReset).not.toHaveBeenCalled()
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('vetoes a backend switch during preview and invalidates on sign-out', async () => {
     const { wrapper, dialogs, previewConfigReset, saveConfigFile } = await setup(subscribed())
     let resolve!: (value: ConfigResetPreview) => void
     previewConfigReset.mockImplementationOnce(() => new Promise((done) => (resolve = done)))
     await wrapper.get('[role="listitem"] button').trigger('click')
     await flushPromises()
     useConnectionStore().switchBackend({ mode: 'temporary', url: 'ws://example.test/ws' })
+    expect(dialogs.current?.kind).toBe('config')
+    expect(useConnectionStore().temporaryBackend).toBeUndefined()
     resolve(result('{"model":"late"}'))
+    await flushPromises()
+    expect(wrapper.text()).toContain('Undo reset')
+    useConnectionStore().signOut()
     await flushPromises()
     expect(dialogs.current).toBeUndefined()
     expect(wrapper.find('.subscription-bar').exists()).toBe(false)
@@ -1025,6 +1393,36 @@ describe('ConfigDialog', () => {
     ])
     wrapper.unmount()
   })
+
+  it.each(['missing', 'existing', 'still bound', 'missing metadata', 'duplicate active'])(
+    'checks active fallback after unlink: %s',
+    async (scenario) => {
+      const initial = subscribed('{}', { revision: 'team-r1', status: 'drift', changes: [] })
+      const team = { ...initial.files[0]!, file: 'team.json', active: false, exists: scenario === 'existing' }
+      initial.files = [makeInfo().files[0]!, team]
+      initial.selected_file = team.file
+      const { wrapper, notices, setConfigSubscription, getConfigFiles } = await setup(initial)
+      const active = subscribed()
+      if (scenario === 'still bound') active.files.push(team)
+      if (scenario === 'missing metadata') delete active.subscription_edits
+      if (scenario === 'duplicate active') active.files[1]!.active = true
+      setConfigSubscription.mockResolvedValueOnce(active)
+      await wrapper.get('.sub-actions button.danger').trigger('click')
+      await flushPromises()
+      expect(setConfigSubscription.mock.calls).toEqual([['team.json', null, '/work', 'team-r1']])
+      expect(getConfigFiles).toHaveBeenCalledTimes(1)
+      if (scenario === 'missing') {
+        expect(wrapper.get('.file-path').text()).toContain('/ref.json')
+        expect(wrapper.text()).toContain('Modified: 1')
+        expect(notices.notices).toHaveLength(1)
+      } else {
+        expect(wrapper.get('.file-path').text()).toContain('/team.json')
+        expect(notices.notices).toEqual([])
+        expect(wrapper.text()).toContain('Copy your draft')
+      }
+      wrapper.unmount()
+    },
+  )
 
   it('routes Reload differently for active vs non-active subscribed profiles', async () => {
     const subEntry = {
