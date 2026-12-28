@@ -49,6 +49,11 @@ set(REF_GUI_MATH_BUNDLE "" CACHE FILEPATH "Path to mathjax-svg.global.js for nat
 option(REF_GUI_REQUIRE_MATH "Fail configure if mathjax-svg.global.js is not found" OFF)
 add_subdirectory(src/math)
 
+if(WIN32)
+	include(cmake/InstallGate.cmake)
+	refgui_add_install_gate()
+endif()
+
 add_subdirectory(src)
 
 if(REF_GUI_BUILD_TESTS)

@@ -1,34 +1,86 @@
-#include <QtTest>
 #include "../src/app/install_gate.h"
 
-class InstallGateTest : public QObject
+#include <string_view>
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+namespace
 {
-	Q_OBJECT
+using refgui::install::allowed;
 
-private slots:
-	void ownerV1()
+constexpr int Blocked = 40;
+constexpr int Portable = 41;
+constexpr int Managed = 42;
+constexpr int InvalidCommand = 50;
+constexpr int InvalidResult = 51;
+constexpr int HoldFailed = 52;
+
+int report()
+{
+	const auto result = refgui::install::enter();
+	switch(result)
 	{
-		using namespace refgui::install;
-		// Header, installation ID, three body bytes, digest, unused space.
-		const QByteArray id("000102030405060708090a0b0c0d0e0f");
-		auto frame = QByteArray::fromHex("5245464f574e303101000000020000000300000000000000")
-		             + QByteArray::fromHex(id) + QByteArray::fromHex("0300000000000000") + "abc";
-		frame += QCryptographicHash::hash(frame, QCryptographicHash::Sha256);
-		frame.resize(16 * 1024 * 1024);
-		const auto ready = header(frame, id);
-		QVERIFY(ready.has_value());
-		QCOMPARE(ready->phase, 2u);
-		QCOMPARE(ready->seq, quint64(3));
-		QVERIFY(validPair(ready, Header{4, 3}));
-		QVERIFY(!validPair(ready, Header{6, 2}));
-		QVERIFY(!validPair(Header{4, 2}, ready));
-		QVERIFY(!validPair(ready, std::nullopt));
-		QVERIFY(!header(frame, QByteArray(32, '0')));
-		frame[48] = 'x';
-		QVERIFY(!header(frame, id));
-		QVERIFY(!header(frame.left(48), id));
+	case 0: return !allowed(result) ? Blocked : InvalidResult;
+	case 1: return allowed(result) ? Portable : InvalidResult;
+	case 2: return allowed(result) ? Managed : InvalidResult;
+	default: return InvalidResult;
 	}
-};
+}
 
-QTEST_APPLESS_MAIN(InstallGateTest)
-#include "tst_install_gate.moc"
+bool waitForRelease()
+{
+	const auto input = GetStdHandle(STD_INPUT_HANDLE);
+	const auto output = GetStdHandle(STD_OUTPUT_HANDLE);
+	if(GetFileType(input) != FILE_TYPE_PIPE || GetFileType(output) != FILE_TYPE_PIPE)
+	{
+		return false;
+	}
+
+	// The parent tests shared and exclusive access between R (ready) and Q (quit).
+	DWORD count = 0;
+	if(!WriteFile(output, "R", 1, &count, nullptr) || count != 1)
+	{
+		return false;
+	}
+
+	constexpr ULONGLONG TimeoutMs = 60000;
+	constexpr DWORD PollMs = 10;
+	const auto start = GetTickCount64();
+	while(GetTickCount64() - start < TimeoutMs)
+	{
+		DWORD available = 0;
+		if(!PeekNamedPipe(input, nullptr, 0, nullptr, &available, nullptr))
+		{
+			return false;
+		}
+		if(available)
+		{
+			char command = 0;
+			return ReadFile(input, &command, 1, &count, nullptr) && count == 1 && command == 'Q';
+		}
+		Sleep(PollMs);
+	}
+	return false;
+}
+} // namespace
+
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR args, int)
+{
+	const std::wstring_view command(args);
+	if(command == L"--self-test")
+	{
+		const bool acceptsKnown = allowed(1) && allowed(2);
+		const bool rejectsOthers = !allowed(0) && !allowed(-1) && !allowed(3);
+		return acceptsKnown && rejectsOthers ? 0 : InvalidResult;
+	}
+	if(command == L"--report")
+	{
+		return report();
+	}
+	if(command == L"--hold")
+	{
+		return report() == Managed && waitForRelease() ? Managed : HoldFailed;
+	}
+	return InvalidCommand;
+}

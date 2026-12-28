@@ -137,6 +137,10 @@ QT_QPA_PLATFORM=offscreen QML_IMPORT_PATH=$REF_DEPS_DIR/prefix/lib/qml \
 
 配置时传入 `-DREF_GUI_BUILD_TESTS=OFF` 可跳过构建 GUI 测试套件。
 
+**仅 Windows。** 在带 Windows SDK 的 MSVC 开发者终端中构建，确保 MSVC 的 `link.exe` 在 Git Bash 同名工具之前。安装稳定版 Rust（含 Cargo），执行 `rustup target add <target>`，目标须与 MSVC、Qt 一致：`x86_64-pc-windows-msvc` 或 `aarch64-pc-windows-msvc`。CI 传入 `-DREF_GUI_RUST_TARGET=<target>` 核对目标。使用 `-DCMAKE_BUILD_TYPE=Release`，调试时选 `RelWithDebInfo`；守卫要求发布版动态 CRT（`/MD`），不支持 `/MDd` 或 `/MT`。
+
+即使关闭测试，`cmake --build` 也会构建并静态链接 `ref-win-install` 启动守卫。链接 GUI 无需先构建服务器；不跑后端测试时可省略上面的服务器构建命令和 `-DREF_SERVER`。首次构建较慢：Cargo 会获取锁定的依赖，在 CMake 构建树中编译。离线构建前，在仓库根目录执行 `cargo fetch --locked --target <target>` 预填同一份 Cargo 缓存，离线时设置 `CARGO_NET_OFFLINE=true`。缺少工具、库或目标不匹配时构建失败，不回退到 C++ 实现。其他平台不会为此守卫查找 Cargo。
+
 `ref-gui` 在运行时加载 KSyntaxHighlighting 的 QML 模块。它位于 `$REF_DEPS_DIR/prefix/lib/qml`，所以从构建目录运行程序时，这个目录必须在 `QML_IMPORT_PATH` 中。部署后的包自带这个模块。
 
 ### 部署
@@ -155,7 +159,7 @@ scripts/package.sh --version v0.2.8 --target x86_64-unknown-linux-gnu \
 
 - **Linux**：库放在 `lib/`，程序的运行路径是 `$ORIGIN/lib`；`qt.conf` 让 Qt 到 `plugins/` 和 `qml/` 中查找。部署时显式包含 `qwayland`（及其 `wayland-*` 辅助插件）与 `libqxcb.so` 一起打包，因此设置 `WAYLAND_DISPLAY` 时 Qt 会自动使用原生 Wayland，否则回退到 `xcb`；内置的 `fcitx5-qt` 插件也让 `QT_IM_MODULE=fcitx` 在两种模式下都能工作。安装阶段还会运行 `gui/cmake/FixLinuxRpath.cmake`，通过 `patchelf` 将已部署共享库（如 `KF6::SyntaxHighlighting` 及其 QML 插件）缺失或指向构建机绝对路径的 RPATH/RUNPATH 重写为指向 `lib/` 的 `$ORIGIN` 相对路径，确保压缩包在干净机器上可自包含运行。桌面用不到的插件（QML 调试、嵌入式显示）不会部署。
 - **macOS**：`macdeployqt` 生成 `ref-gui.app`。`package.sh` 把它改名为 `ref.app`，把 `ref-server` 放进 `Contents/MacOS`，再运行 `scripts/sign-macos-app.sh`：由内向外重新做 ad-hoc 签名（没有开发者证书），并用 `codesign --verify --deep --strict` 检查。`all` 压缩包里的 `ref-server` 是指向 app 内那一份的符号链接。
-- **Windows**：`windeployqt` 把 DLL 和 Visual C++ 运行库复制到 `ref-gui.exe` 旁边，不含软件 OpenGL 后备。程序使用 GUI 子系统（不弹控制台窗口），并带有图标和版本资源。
+- **Windows**：`windeployqt` 复制 Qt DLL，CMake 把 Visual C++ 运行库放在 `ref-gui.exe` 旁边，不含软件 OpenGL 后备。程序使用 GUI 子系统（不弹控制台窗口），并带有图标和版本资源。静态守卫无需 Rust 运行时或单独的 DLL。GUI 暂存目录、`programs.tar.gz`、便携 ZIP 和 `dist` 都不应包含 `.lib`、测试探针或维护工具。分别在 x64 和 ARM64 干净构建中对照 `native-static-libs` 输出和 `gui/cmake/InstallGate.cmake`，检查链接警告、`dumpbin /imports ref-gui.exe`、程序体积、冷启动和部署后的冒烟测试。
 
 `scripts/verify-gui-package.sh DIR` 检查解压后的 `ref-gui` 压缩包，必须在它所构建的平台上运行（CI 在打包后运行它）。它会检查：不依赖构建机环境时每个库都能找到、KSyntaxHighlighting 模块在包里、Controls 样式只有 Basic，以及 `ref-gui --smoke --mock` 能连接后端并输出 `ready`（Linux 上在 `xvfb-run` 下运行）。此外，Linux 上还会检查包对系统的要求，macOS 上检查签名以及是否引用了 app 之外的路径，Windows 上检查 `ref-gui.exe` 使用 GUI 子系统。
 

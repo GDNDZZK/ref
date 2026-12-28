@@ -43,7 +43,7 @@ refgui_add_test(tst_backend_shutdown LIBS refgui_client)
 
 refgui_add_test(tst_launcher SOURCES coro_test.h LIBS refgui_client)
 if(WIN32)
-	refgui_add_test(tst_install_gate LIBS Qt6::Core)
+	add_subdirectory(install_gate)
 endif()
 
 refgui_add_test(tst_conversation_feed SOURCES session_test_data.h LIBS refgui_session)

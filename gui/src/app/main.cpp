@@ -30,6 +30,13 @@
 
 #ifdef Q_OS_WIN
 #include "install_gate.h"
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 #include <chrono>
@@ -44,12 +51,12 @@ namespace
 #ifdef Q_OS_WIN
 bool enterProduct()
 {
-	if(refgui::install::enter())
+	if(refgui::install::allowed(refgui::install::enter()))
 	{
 		return true;
 	}
-	MessageBoxW(nullptr, L"ref is busy or its installation could not be verified. Close ref and retry. "
-	                     L"If this persists, check .ref-setup and use the verified ref-maint.exe recover tool.",
+	MessageBoxW(nullptr, L"ref is busy or its installation could not be verified. "
+	                     L"Try again later. If this persists, check your installation.",
 	            L"ref-gui", MB_OK | MB_ICONERROR);
 	return false;
 }

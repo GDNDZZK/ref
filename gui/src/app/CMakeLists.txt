@@ -67,7 +67,7 @@ qt_add_translations(ref-gui
 
 target_link_libraries(ref-gui PRIVATE refgui_workspace refgui_session refgui_composer refgui_notify refgui_cli refgui_icons refgui_mermaid refgui_math KF6::SyntaxHighlighting Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2)
 if(WIN32)
-	target_link_libraries(ref-gui PRIVATE user32)
+	target_link_libraries(ref-gui PRIVATE user32 refgui_install_gate)
 endif()
 target_compile_definitions(ref-gui PRIVATE REF_GUI_VERSION="${REF_GUI_DISPLAY_VERSION}")
 refgui_configure_target(ref-gui)
