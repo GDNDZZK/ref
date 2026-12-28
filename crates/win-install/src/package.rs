@@ -220,6 +220,11 @@ struct Index {
     dirs: BTreeSet<Rel>,
 }
 
+// These names come from the archive, not from a live filesystem conflict.
+fn member_path(raw: &str) -> R<Rel> {
+    parse_rel(raw).map_err(|_| invalid("archive"))
+}
+
 impl Index {
     fn read(zip: &mut (impl Read + Seek), len: u64, root: &str) -> R<Self> {
         let mut buffer = vec![0; CHUNK];
@@ -250,9 +255,9 @@ impl Index {
             let unique = if tail.is_empty() {
                 !std::mem::replace(&mut explicit_root, true)
             } else if let Some(dir) = tail.strip_suffix('/') {
-                index.dirs.insert(parse_rel(dir)?)
+                index.dirs.insert(member_path(dir)?)
             } else {
-                index.files.insert(parse_rel(tail)?, (bytes, payload)).is_none()
+                index.files.insert(member_path(tail)?, (bytes, payload)).is_none()
             };
             if !unique {
                 return Err(invalid("duplicate ZIP path"));
@@ -282,7 +287,7 @@ impl Index {
         for path in self.files.keys().chain(&explicit) {
             let mut tail = path.as_str();
             while let Some((parent, _)) = tail.rsplit_once('/') {
-                if !self.dirs.insert(parse_rel(parent)?) {
+                if !self.dirs.insert(member_path(parent)?) {
                     break;
                 }
                 tail = parent;
@@ -291,7 +296,7 @@ impl Index {
                 }
             }
         }
-        validate_tree(self.files.keys(), &self.dirs)?;
+        validate_tree(self.files.keys(), &self.dirs).map_err(|_| invalid("archive"))?;
         self.check_layout()
     }
 
@@ -449,13 +454,18 @@ const MAX_SECTIONS: usize = 96;
 const EXECUTABLE: u16 = 0x0002;
 const DLL: u16 = 0x2000;
 const GUI_SUBSYSTEM: u16 = 2;
+const CONSOLE_SUBSYSTEM: u16 = 3;
+const MEM_EXECUTE: u32 = 0x2000_0000;
+const MACHINE_ARM64: u16 = 0xaa64;
+const PAGE_SIZE: u64 = 4096;
+const FILE_ALIGNMENTS: std::ops::RangeInclusive<u64> = 512..=65536;
 const READ_ONLY_DATA: u32 = 0x4000_0040;
 const STAMP_SIZE: usize = 176;
 
 fn machine(target: &str) -> R<u16> {
     match target {
         "x86_64-pc-windows-msvc" => Ok(0x8664),
-        "aarch64-pc-windows-msvc" => Ok(0xaa64),
+        "aarch64-pc-windows-msvc" => Ok(MACHINE_ARM64),
         _ => Err(invalid("Windows target")),
     }
 }
@@ -504,12 +514,11 @@ impl BuildStamp {
 
 struct Image {
     machine: u16,
-    subsystem: u16,
     stamp_at: Option<u64>,
 }
 
 impl Image {
-    fn parse(header: &[u8], len: u64) -> R<Self> {
+    fn parse(header: &[u8], len: u64, name: &str) -> R<Self> {
         if header.len() < DOS_HEADER || &header[..2] != b"MZ" {
             return Err(invalid("DOS header"));
         }
@@ -525,39 +534,74 @@ impl Image {
         if !executable || !plus || !(1..=MAX_SECTIONS).contains(&count) {
             return Err(invalid("PE32+ executable"));
         }
+        let subsystem = if name == GUI { GUI_SUBSYSTEM } else { CONSOLE_SUBSYSTEM };
+        if word(optional, 68) != subsystem {
+            return Err(invalid("PE subsystem"));
+        }
         let table = optional.get(OPTIONAL_SIZE..OPTIONAL_SIZE + SECTION_SIZE * count)
             .ok_or_else(|| invalid("PE section table"))?;
-        let mut file_end = u64::from(dword(optional, 60));
+        let entry = u64::from(dword(optional, 16));
+        let machine = word(pe, 4);
+        let entry_width = if machine == MACHINE_ARM64 { 4 } else { 1 };
+        // ImageBase is 64 KiB aligned. ARM64 entry must address a complete word.
+        if word(optional, 24) != 0 || !entry.is_multiple_of(entry_width) {
+            return Err(invalid("PE image/entry alignment"));
+        }
+        let section_align = u64::from(dword(optional, 32));
+        let file_align = u64::from(dword(optional, 36));
+        let image_size = u64::from(dword(optional, 56));
+        let headers = u64::from(dword(optional, 60));
+        let file_ok = file_align.is_power_of_two() && FILE_ALIGNMENTS.contains(&file_align);
+        let section_ok = section_align.is_power_of_two() && section_align >= file_align;
+        let low_alignment = section_align < PAGE_SIZE;
+        if !file_ok || !section_ok || (low_alignment && section_align != file_align) {
+            return Err(invalid("PE alignment"));
+        }
         let table_end = offset + COFF_END + OPTIONAL_SIZE + table.len();
-        if file_end < table_end as u64 || file_end > len {
+        if headers < table_end as u64 || headers > len || !headers.is_multiple_of(file_align) {
             return Err(invalid("PE headers extent"));
         }
-        let mut virtual_end = file_end;
+
+        // Widen the 32-bit PE fields before adding or rounding up. Only the
+        // intersection of the virtual section and its file data can back entry.
+        let mut file_end = headers;
+        let mut next_rva = headers.next_multiple_of(section_align);
+        let mut executable_entry = false;
         let mut stamp_at = None;
         for section in table.chunks_exact(SECTION_SIZE) {
             let size = u64::from(dword(section, 8));
             let address = u64::from(dword(section, 12));
             let raw = u64::from(dword(section, 16));
             let start = u64::from(dword(section, 20));
+            let flags = dword(section, 36);
             if raw != 0 {
-                if start < file_end || start + raw > len {
+                let aligned = start.is_multiple_of(file_align) && raw.is_multiple_of(file_align);
+                let mapped = !low_alignment || address == start;
+                if !aligned || !mapped || start < file_end || start + raw > len {
                     return Err(invalid("PE file section extent"));
                 }
                 file_end = start + raw;
             }
-            if address < virtual_end || address + size > u64::from(dword(optional, 56)) {
+            if address != next_rva || size == 0 {
                 return Err(invalid("PE virtual section extent"));
             }
-            virtual_end = address + size;
+            next_rva = (address + size.max(raw)).next_multiple_of(section_align);
+            let entry_mapped = address <= entry && entry + entry_width <= address + size.min(raw);
+            if flags & MEM_EXECUTE != 0 && entry_mapped {
+                executable_entry = true;
+            }
             if &section[..8] == b".refver\0" {
                 let exact = size == STAMP_SIZE as u64 && raw >= size;
-                if stamp_at.is_some() || !exact || dword(section, 36) != READ_ONLY_DATA {
+                if stamp_at.is_some() || !exact || flags != READ_ONLY_DATA {
                     return Err(invalid("ambiguous server stamp section"));
                 }
                 stamp_at = Some(start);
             }
         }
-        Ok(Self { machine: word(pe, 4), subsystem: word(optional, 68), stamp_at })
+        if next_rva != image_size || !executable_entry {
+            return Err(invalid("PE image size/entry point"));
+        }
+        Ok(Self { machine, stamp_at })
     }
 }
 
@@ -567,7 +611,7 @@ pub fn read_stamp(mut server: &File) -> R<BuildStamp> {
     server.rewind()?;
     let mut header = vec![0; len.min(PE_HEADERS as u64) as usize];
     server.read_exact(&mut header)?;
-    let image = Image::parse(&header, len)?;
+    let image = Image::parse(&header, len, SERVER)?;
     let start = image.stamp_at.ok_or_else(|| invalid("missing server stamp"))?;
     let mut bytes = [0; STAMP_SIZE];
     server.seek(SeekFrom::Start(start))?;
@@ -604,10 +648,9 @@ impl ImageProbe {
             if self.header.len() < limit {
                 return Ok(());
             }
-            let image = Image::parse(&self.header, self.len)?;
-            let wrong_gui = name == GUI && image.subsystem != GUI_SUBSYSTEM;
-            if image.machine != machine(&expected.target)? || wrong_gui {
-                return Err(invalid("PE architecture/subsystem"));
+            let image = Image::parse(&self.header, self.len, name)?;
+            if image.machine != machine(&expected.target)? {
+                return Err(invalid("PE architecture"));
             }
             if name == SERVER {
                 let start = image.stamp_at.ok_or_else(|| invalid("missing server stamp"))?;
@@ -650,7 +693,13 @@ mod tests {
     const ARM: &str = "aarch64-pc-windows-msvc";
     const VERSION: &str = "1.2.3-rc.2+build.7";
     const PE: usize = 128;
-    const SECTION: usize = PE + COFF_END + OPTIONAL_SIZE;
+    const OPTIONAL: usize = PE + COFF_END;
+    const SECTION: usize = OPTIONAL + OPTIONAL_SIZE;
+    const STAMP_SECTION: usize = SECTION + SECTION_SIZE;
+    const FILE_ALIGN: usize = 512;
+    const STAMP_OFFSET: usize = FILE_ALIGN * 2;
+    const TEXT_RVA: u32 = 0x1000;
+    const CODE_RX: u32 = 0x6000_0020;
 
     fn spec(target: &str) -> PackageSpec {
         PackageSpec {
@@ -670,30 +719,51 @@ mod tests {
         out[start..start + 4].copy_from_slice(&value.to_le_bytes());
     }
 
-    fn image(target: &str, name: &str, start: usize) -> Vec<u8> {
-        let mut exe = vec![0; start + 512];
+    fn image(target: &str, name: &str, stamp_offset: usize) -> Vec<u8> {
+        let server = name == SERVER;
+        let code_size = (stamp_offset - FILE_ALIGN) as u32;
+        let stamp_rva = (TEXT_RVA + code_size).next_multiple_of(TEXT_RVA);
+        let image_size = if server { stamp_rva + TEXT_RVA } else { stamp_rva };
+        let len = if server { stamp_offset + FILE_ALIGN } else { stamp_offset };
+        let mut exe = vec![0; len];
         exe[..2].copy_from_slice(b"MZ");
         put32(&mut exe, 60, PE as u32);
         exe[PE..PE + 4].copy_from_slice(b"PE\0\0");
         put16(&mut exe, PE + 4, machine(target).unwrap());
-        put16(&mut exe, PE + 6, 1);
+        put16(&mut exe, PE + 6, if server { 2 } else { 1 });
         put16(&mut exe, PE + 20, OPTIONAL_SIZE as u16);
         put16(&mut exe, PE + 22, EXECUTABLE);
-        let optional = PE + COFF_END;
-        put16(&mut exe, optional, PE32_PLUS);
-        put32(&mut exe, optional + 56, 8192);
-        put32(&mut exe, optional + 60, 512);
-        put16(&mut exe, optional + 68, if name == GUI { GUI_SUBSYSTEM } else { 3 });
-        put32(&mut exe, SECTION + 8, STAMP_SIZE as u32);
-        put32(&mut exe, SECTION + 12, 4096);
-        put32(&mut exe, SECTION + 16, 512);
-        put32(&mut exe, SECTION + 20, start as u32);
-        put32(&mut exe, SECTION + 36, READ_ONLY_DATA);
-        if name == SERVER {
-            exe[SECTION..SECTION + 8].copy_from_slice(b".refver\0");
-            exe[start..start + STAMP_SIZE].copy_from_slice(&crate::build_stamp(VERSION, target));
+        put16(&mut exe, OPTIONAL, PE32_PLUS);
+        put32(&mut exe, OPTIONAL + 4, code_size);
+        put32(&mut exe, OPTIONAL + 16, TEXT_RVA + 16);
+        put32(&mut exe, OPTIONAL + 20, TEXT_RVA);
+        exe[OPTIONAL + 24..OPTIONAL + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes());
+        put32(&mut exe, OPTIONAL + 32, TEXT_RVA);
+        put32(&mut exe, OPTIONAL + 36, FILE_ALIGN as u32);
+        put32(&mut exe, OPTIONAL + 56, image_size);
+        put32(&mut exe, OPTIONAL + 60, FILE_ALIGN as u32);
+        put16(&mut exe, OPTIONAL + 68, if name == GUI { GUI_SUBSYSTEM } else { CONSOLE_SUBSYSTEM });
+        put32(&mut exe, OPTIONAL + 108, 16);
+
+        exe[SECTION..SECTION + 5].copy_from_slice(b".text");
+        put32(&mut exe, SECTION + 8, code_size);
+        put32(&mut exe, SECTION + 12, TEXT_RVA);
+        put32(&mut exe, SECTION + 16, code_size);
+        put32(&mut exe, SECTION + 20, FILE_ALIGN as u32);
+        put32(&mut exe, SECTION + 36, CODE_RX);
+        if target == ARM {
+            put32(&mut exe, FILE_ALIGN + 16, 0xd65f_03c0); // ret
         } else {
-            exe[SECTION..SECTION + 5].copy_from_slice(b".text");
+            exe[FILE_ALIGN + 16] = 0xc3; // ret
+        }
+        if server {
+            exe[STAMP_SECTION..STAMP_SECTION + 8].copy_from_slice(b".refver\0");
+            put32(&mut exe, STAMP_SECTION + 8, STAMP_SIZE as u32);
+            put32(&mut exe, STAMP_SECTION + 12, stamp_rva);
+            put32(&mut exe, STAMP_SECTION + 16, FILE_ALIGN as u32);
+            put32(&mut exe, STAMP_SECTION + 20, stamp_offset as u32);
+            put32(&mut exe, STAMP_SECTION + 36, READ_ONLY_DATA);
+            exe[stamp_offset..stamp_offset + STAMP_SIZE].copy_from_slice(&crate::build_stamp(VERSION, target));
         }
         exe
     }
@@ -707,7 +777,7 @@ mod tests {
     fn files(target: &str) -> Vec<(&'static str, Vec<u8>)> {
         let mut files = vec![("", vec![]), ("empty/", vec![])];
         for exe in EXES {
-            files.push((exe, image(target, exe, 512)));
+            files.push((exe, image(target, exe, STAMP_OFFSET)));
         }
         for name in REQUIRED.into_iter().chain([
             "docs/中文 path.txt",
@@ -833,7 +903,11 @@ mod tests {
             let mut items = files(X64);
             items.push((path, vec![]));
             let zip = archive(&expected, &items);
-            assert!(inspect_bytes(&zip, expected.clone()).is_err(), "{path}");
+            let err = inspect_bytes(&zip, expected.clone()).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::InvalidPackage, "{path}");
+            if matches!(path, "docs/CON.txt" | "REF.EXE" | ".ref-backup/") {
+                assert_eq!(err.stage, "archive", "{path}");
+            }
         }
     }
 
@@ -921,8 +995,10 @@ mod tests {
             assert!(inspect_bytes(&archive(&expected, &items), expected.clone()).is_err());
         }
         for (name, index) in [
-            (GUI, PE + COFF_END + 68), ("ref.exe", PE + 4), (SERVER, SECTION),
-            (SERVER, 512), (SERVER, 520), (SERVER, 524), (SERVER, 528), (SERVER, 640), (SERVER, 656),
+            (GUI, OPTIONAL + 68), ("ref.exe", OPTIONAL + 68), (SERVER, OPTIONAL + 68),
+            ("ref-web.exe", OPTIONAL + 68), ("ref.exe", PE + 4), (SERVER, STAMP_SECTION),
+            (SERVER, STAMP_OFFSET), (SERVER, STAMP_OFFSET + 8), (SERVER, STAMP_OFFSET + 12),
+            (SERVER, STAMP_OFFSET + 16), (SERVER, STAMP_OFFSET + 128), (SERVER, STAMP_OFFSET + 144),
         ] {
             let mut items = files(X64);
             let (_, exe) = items.iter_mut().find(|(path, _)| *path == name).unwrap();
@@ -932,8 +1008,48 @@ mod tests {
     }
 
     #[test]
+    fn rejects_unmapped_or_non_executable_entry_and_bad_alignment() {
+        let valid = image(X64, SERVER, STAMP_OFFSET);
+        let len = valid.len() as u64;
+        assert!(Image::parse(&valid, len, SERVER).is_ok());
+        for (field, bad) in [
+            (OPTIONAL + 24, 1),
+            (OPTIONAL + 32, 0), (OPTIONAL + 32, 3072), (OPTIONAL + 32, 256),
+            (OPTIONAL + 36, 0), (OPTIONAL + 36, 768), (OPTIONAL + 36, 256),
+            (OPTIONAL + 56, 8192), (OPTIONAL + 56, 12289), (OPTIONAL + 56, 16384),
+            (OPTIONAL + 60, 0), (OPTIONAL + 60, 511), (OPTIONAL + 60, 1024),
+            (OPTIONAL + 16, 0), (OPTIONAL + 16, 512), (OPTIONAL + 16, TEXT_RVA + 512),
+            (OPTIONAL + 16, 8192), (OPTIONAL + 16, u32::MAX),
+            (SECTION + 8, 16), (SECTION + 12, TEXT_RVA + 1), (SECTION + 16, 0),
+            (SECTION + 16, 511), (SECTION + 20, 513), (SECTION + 36, READ_ONLY_DATA),
+            (STAMP_SECTION + 12, TEXT_RVA), (STAMP_SECTION + 20, 512),
+        ] {
+            let mut exe = valid.clone();
+            put32(&mut exe, field, bad);
+            assert!(Image::parse(&exe, len, SERVER).is_err(), "offset {field}, value {bad}");
+        }
+        let mut bss_tail = valid;
+        put32(&mut bss_tail, SECTION + 8, 1024);
+        put32(&mut bss_tail, OPTIONAL + 16, TEXT_RVA + 512);
+        assert!(Image::parse(&bss_tail, len, SERVER).is_err());
+    }
+
+    #[test]
+    fn gui_entry_need_not_be_in_a_section_named_text() {
+        let mut gui = image(ARM, GUI, STAMP_OFFSET);
+        gui[SECTION..SECTION + 5].copy_from_slice(b".code");
+        put32(&mut gui, SECTION + 8, 128);
+        assert!(Image::parse(&gui, gui.len() as u64, GUI).is_ok());
+        put32(&mut gui, OPTIONAL + 16, TEXT_RVA + 17);
+        assert!(Image::parse(&gui, gui.len() as u64, GUI).is_err());
+        put32(&mut gui, OPTIONAL + 16, TEXT_RVA + 16);
+        put32(&mut gui, SECTION + 8, 19);
+        assert!(Image::parse(&gui, gui.len() as u64, GUI).is_err());
+    }
+
+    #[test]
     fn stamp_window_crossing_and_duplicate_sections() {
-        for start in [512, PE_HEADERS - 32, PE_HEADERS, 2 * PE_HEADERS] {
+        for start in [STAMP_OFFSET, PE_HEADERS - FILE_ALIGN, PE_HEADERS, 2 * PE_HEADERS] {
             let exe = image(ARM, SERVER, start);
             let mut probe = ImageProbe::new(exe.len() as u64);
             for chunk in exe.chunks(137) {
@@ -941,15 +1057,18 @@ mod tests {
             }
             probe.finish(SERVER, &spec(ARM)).unwrap();
         }
-        let mut exe = image(X64, SERVER, 512);
-        let second = SECTION + SECTION_SIZE;
-        exe.copy_within(SECTION..second, second);
-        exe.resize(1536, 0);
-        put16(&mut exe, PE + 6, 2);
-        put32(&mut exe, second + 12, 6144);
-        put32(&mut exe, second + 20, 1024);
-        assert!(Image::parse(&exe, exe.len() as u64).is_err());
+        let mut exe = image(X64, SERVER, STAMP_OFFSET);
+        let third = STAMP_SECTION + SECTION_SIZE;
+        exe.copy_within(STAMP_SECTION..third, third);
+        exe.resize(4 * FILE_ALIGN, 0);
+        put16(&mut exe, PE + 6, 3);
+        put32(&mut exe, OPTIONAL + 56, 4 * TEXT_RVA);
+        put32(&mut exe, third + 12, 3 * TEXT_RVA);
+        put32(&mut exe, third + 20, 3 * FILE_ALIGN as u32);
+        assert!(Image::parse(&exe, exe.len() as u64, SERVER).is_err());
+        exe[third..third + 8].copy_from_slice(b".rdata\0\0");
+        assert!(Image::parse(&exe, exe.len() as u64, SERVER).is_ok());
         put32(&mut exe, 60, u32::MAX);
-        assert!(Image::parse(&exe, exe.len() as u64).is_err());
+        assert!(Image::parse(&exe, exe.len() as u64, SERVER).is_err());
     }
 }
