@@ -1224,8 +1224,8 @@ begin
   end;
   InstallPlan.Expanded := True;
   RefreshOptions(InstallPlan);
-  Choice := TaskDialogMsgBox(CustomMessage('GitFailed'), Reason, mbError, MB_YESNO,
-    [CustomMessage('ChangeRoot'), CustomMessage('RefOnly')], 0);
+  Choice := TaskDialogMsgBox(CustomMessage('GitFailed'), Reason, mbError, MB_YESNO, [
+    CustomMessage('ChangeRoot'), CustomMessage('RefOnly')], 0);
   if Choice = IDNO then begin
     SkipPortable;
     Reason := CheckSelection(InstallPlan);
@@ -1291,8 +1291,8 @@ begin
         Log(Result);
         exit;
       end;
-      Choice := TaskDialogMsgBox(CustomMessage('GitFailed'), Result, mbError, MB_YESNOCANCEL,
-        [CustomMessage('Retry'), CustomMessage('RefOnly'), CustomMessage('Cancel')], 0);
+      Choice := TaskDialogMsgBox(CustomMessage('GitFailed'), Result, mbError, MB_YESNOCANCEL, [
+        CustomMessage('Retry'), CustomMessage('RefOnly'), CustomMessage('Cancel')], 0);
       if Choice = IDNO then SkipPortable
       else if Choice <> IDYES then begin
         ExitRequested := True;
