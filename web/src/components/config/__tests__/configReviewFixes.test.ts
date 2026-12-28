@@ -699,6 +699,57 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     wrapper.unmount()
   })
 
+  it.each([{ v: null }, { v: 1 }, { v: [] }, { v: {} }])('variant snapshot survives #%#', async ({ v }) => {
+    const models = { 'm::1': { variants: { '变:v': v } } }
+    const { wrapper, previewConfigReset, saveConfigFile } = await mountConfigDialog(
+      { provider: { a: { models }, b: {} } },
+      'providers',
+      ['provider', 'a'],
+    )
+    for (const toggle of wrapper.findAll('.card .expand-btn')) await toggle.trigger('click')
+    await wrapper.get('.model-card .expand-btn').trigger('click')
+    const variant = wrapper.get('.variant-card textarea')
+    await variant.setValue('{bad')
+    await variant.trigger('blur')
+    const [first, second] = wrapper.findAll('.rename-row input')
+    await second!.setValue('c')
+    await second!.trigger('blur')
+    expect(wrapper.findAll('.card-id')[1]!.text()).toBe('c')
+    await first!.setValue('d')
+    await first!.trigger('blur')
+    expect(wrapper.get('.card-id').text()).toBe('a')
+    await first!.setValue('a')
+    for (let i = 0; i < 2; i++) await wrapper.get('.card .expand-btn').trigger('click')
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
+    await flushPromises()
+    expect((wrapper.get('.variant-card textarea').element as HTMLTextAreaElement).value).toBe('{bad')
+    expect(wrapper.get('.variant-card .error').text()).not.toBe('')
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    expect(previewConfigReset).not.toHaveBeenCalled()
+    await variant.setValue('{"ok":true}')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
+    await flushPromises()
+    expect(saveConfigFile).toHaveBeenCalledExactlyOnceWith('ref.json', expect.any(String), '/work', 'r1', [])
+    expect(JSON.parse(saveConfigFile.mock.calls[0]![1]).provider.a.models['m::1'].variants['变:v']).toEqual({
+      ok: true,
+    })
+    wrapper.unmount()
+  })
+
+  it('does not normalize untouched null variants on rename', async () => {
+    const models = { m: { variants: { v: null } } }
+    const { wrapper, saveConfigFile } = await mountConfigDialog({ provider: { a: { models } } }, 'providers')
+    await wrapper.get('.card .expand-btn').trigger('click')
+    await wrapper.get('.model-card .expand-btn').trigger('click')
+    await wrapper.get('.rename-row input').setValue('c')
+    await wrapper.get('.rename-row input').trigger('blur')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
+    await flushPromises()
+    expect(JSON.parse(saveConfigFile.mock.calls[0]![1]).provider.c.models).toEqual(models)
+    wrapper.unmount()
+  })
+
   it('keeps invalid model and variant drafts mounted and blocks rename, save and preview', async () => {
     const { wrapper, previewConfigReset, saveConfigFile } = await mountConfigDialog(
       { provider: { p: { name: 'P', models: { 'm::1': { variants: { v: {} } } } } } },
