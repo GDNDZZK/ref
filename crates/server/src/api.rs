@@ -1,11 +1,12 @@
 //! Request dispatch for one frontend connection.
 
+use crate::attachments::{self, Failure};
 use crate::hub::{Conn, Hub};
-use crate::session::{PermReply, REMINDER_PREFIX, Session, user_message};
+use crate::session::{PermReply, REMINDER_PREFIX, Session, SessionState, user_message};
 use crate::util::lock;
 use ref_proto::{
-    AgentInfo, CommandInfo, GoalUpdate, HistoryChange, Message, MessageSource, ModelInfo, Part,
-    Request, Role, ServerConfigInfo, SessionInfo, SessionSnapshot,
+    AgentInfo, CommandInfo, GoalUpdate, HistoryChange, ImageData, Message, MessageSource, ModelInfo,
+    Part, Request, Role, ServerConfigInfo, SessionInfo, SessionSnapshot,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -356,32 +357,20 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             if text.trim().is_empty() && images.is_empty() {
                 return Err("Prompt is empty.".into());
             }
-            if images.iter().any(ref_proto::ImageData::is_stub) {
+            if images.iter().any(ImageData::is_stub) {
                 return Err("An attached image has no data.".into());
             }
             reload_config(hub, &s).await;
-            let images = if s.lock().cfg.images_auto_resize {
-                fit_images(images).await?
-            } else {
-                images
-            };
+            let images = attachments::ingest(hub.store.clone(), images).await?;
             let msg = user_message(MessageSource::Human, text, images);
             let id = msg.id.clone();
-            let queued = crate::engine::submit(hub, &s, msg);
+            let queued = crate::engine::submit_prompt(hub, &s, msg)?;
             Ok(json!({ "queued": queued, "message_id": id }))
         }
         Request::RemoveQueued {
             session_id,
             message_id,
-        } => {
-            let s = live(hub, &session_id)?;
-            Ok(match crate::engine::remove_queued(hub, &s, &message_id) {
-                Some(m) => {
-                    json!({ "removed": true, "text": m.raw_text(), "images": m.prompt_images() })
-                }
-                None => json!({ "removed": false }),
-            })
-        }
+        } => remove_queued(hub, &session_id, &message_id).await,
         Request::Shell {
             session_id,
             command,
@@ -1318,6 +1307,115 @@ async fn messages(
     }))
 }
 
+fn attachment_error(error: Failure) -> ApiError {
+    match error {
+        Failure::Missing => ApiError::coded("attachment_missing", error.message()),
+        Failure::Damaged => ApiError::coded("attachment_damaged", error.message()),
+        _ => error.message().into(),
+    }
+}
+
+fn is_prompt(m: &Message) -> bool {
+    m.role == Role::User && m.source == MessageSource::Human
+}
+
+fn same_live(hub: &Hub, s: &Arc<Session>, st: &SessionState) -> bool {
+    !st.closed
+        && !hub.shutdown.is_cancelled()
+        && hub.session(&s.id).is_some_and(|now| Arc::ptr_eq(&now, s))
+}
+
+/// Goal images and tool output can be bound to a message too, but never to the depot.
+fn bound_image(m: &Message, id: &str) -> Option<(ImageData, bool)> {
+    let image = m.image(id)?;
+    if is_prompt(m)
+        && let Some((_, i, n)) = ref_proto::parse_image_id(id)
+        && matches!(m.parts.get(i), Some(Part::Image { .. }))
+    {
+        if image.is_stub() && ref_proto::image_id(&m.id, i, n) != id {
+            return None;
+        }
+        Some((image.clone(), true))
+    } else if image.is_stub() {
+        None
+    } else {
+        Some((ImageData::new(&image.mime, &image.data), false))
+    }
+}
+
+const IMAGE_GONE: &str = "Image not found (the message may have been removed).";
+
+#[derive(PartialEq)]
+enum ImageLocation {
+    Message(u64, usize),
+    Queued(u64, usize),
+    Stored(Option<u64>, u64),
+}
+
+async fn image_binding(
+    hub: &Hub,
+    session: Option<&Arc<Session>>,
+    sid: &str,
+    mid: &str,
+    id: &str,
+) -> Result<(ImageLocation, ImageData, bool), ApiError> {
+    let window = if let Some(s) = session {
+        let st = s.lock();
+        if !same_live(hub, s, &st) {
+            return Err(IMAGE_GONE.into());
+        }
+        let start = st.window_start_seq;
+        if let Some(i) = st.find_message(mid) {
+            let (image, prompt) = bound_image(&st.messages[i], id).ok_or(IMAGE_GONE)?;
+            return Ok((ImageLocation::Message(start, i), image, prompt));
+        }
+        if let Some((i, m)) = st.queue.iter().enumerate().find(|(_, m)| m.id == mid) {
+            let (image, prompt) = bound_image(m, id).ok_or(IMAGE_GONE)?;
+            return Ok((ImageLocation::Queued(start, i), image, prompt));
+        }
+        if start == 0 {
+            return Err(IMAGE_GONE.into());
+        }
+        Some(start)
+    } else {
+        None
+    };
+
+    // Async saves may still contain a withdrawn message. For a live session only the
+    // prefix is authoritative on disk. Read that exact row and check its message id.
+    let store = hub.store.clone();
+    let (session_id, message_id) = (sid.to_owned(), mid.to_owned());
+    let (seq, message) = tokio::task::spawn_blocking(move || {
+        let seq = store.message_seq(&session_id, &message_id).ok()??;
+        if window.is_some_and(|start| seq >= start) {
+            return None;
+        }
+        let message = store
+            .load_messages_range(&session_id, seq, seq + 1)
+            .ok()?
+            .pop()?;
+        Some((seq, message))
+    })
+    .await
+    .ok()
+    .flatten()
+    .ok_or(IMAGE_GONE)?;
+    if let Some(s) = session {
+        let st = s.lock();
+        if !same_live(hub, s, &st)
+            || Some(st.window_start_seq) != window
+            || st.find_message(mid).is_some()
+            || st.queue.iter().any(|m| m.id == mid)
+        {
+            return Err(IMAGE_GONE.into());
+        }
+    } else if hub.session(sid).is_some() {
+        return Err(IMAGE_GONE.into());
+    }
+    let (image, prompt) = bound_image(&message, id).ok_or(IMAGE_GONE)?;
+    Ok((ImageLocation::Stored(window, seq), image, prompt))
+}
+
 /// Stored images and on-demand previews have separate authorization and lookup rules.
 async fn get_image(
     hub: &Arc<Hub>,
@@ -1340,37 +1438,32 @@ async fn get_image(
     {
         return Err(crate::markdown_preview::PreviewError::Unbound.into());
     }
-    if conn.lock().readonly {
-        let _ = live(hub, &session_id)?;
+    let observer = conn.lock().readonly;
+    let session = hub.session(&session_id);
+    if observer && session.is_none() {
+        return Err(IMAGE_GONE.into());
     }
-    let mid = ref_proto::image_message_id(&image_id)
-        .ok_or_else(|| format!("Invalid image id: {image_id}"))?
-        .to_string();
-    let mem_image = hub.session(&session_id).and_then(|s| {
-        let st = s.lock();
-        st.messages
-            .iter()
-            .rev()
-            .chain(st.queue.iter())
-            .find(|m| m.id == mid)
-            .and_then(|m| m.image(&image_id))
-            .filter(|i| !i.is_stub())
-            .cloned()
-    });
-    let image = match mem_image {
-        Some(img) => Some(img),
-        None => {
-            let store = hub.store.clone();
-            let sid = session_id.clone();
-            let mid2 = mid.clone();
-            let msg = tokio::task::spawn_blocking(move || store.load_message(&sid, &mid2))
-                .await
-                .map_err(|e| e.to_string())??;
-            msg.and_then(|m| m.image(&image_id).filter(|i| !i.is_stub()).cloned())
+    let mid = ref_proto::image_message_id(&image_id).ok_or(IMAGE_GONE)?;
+    let lookup = || image_binding(hub, session.as_ref(), &session_id, mid, &image_id);
+    let (location, image, prompt) = lookup().await?;
+    let result = if prompt {
+        // Inline history does not wait for the depot. Only a reference needs to be
+        // retained and compared after I/O, including on missing/damaged failures.
+        let expected = image.is_stub().then(|| image.clone());
+        let result = attachments::resolve(hub.store.clone(), image, observer).await;
+        if let Some(expected) = expected
+            && lookup().await? != (location, expected, true)
+        {
+            return Err(IMAGE_GONE.into());
         }
+        result
+    } else {
+        Ok(image)
     };
-    let image =
-        image.ok_or_else(|| "Image not found (the message may have been removed).".to_string())?;
+    if conn.kill.is_cancelled() || hub.shutdown.is_cancelled() || conn.lock().readonly != observer {
+        return Err(IMAGE_GONE.into());
+    }
+    let image = result.map_err(attachment_error)?;
     Ok(json!({ "image": image }))
 }
 
@@ -1489,51 +1582,119 @@ fn set_variant(hub: &Arc<Hub>, session_id: String, variant: Option<String>) -> R
     Ok(json!({ "session": info }))
 }
 
+/// Count the escaped JSON, including the original images, without allocating a second
+/// serialized copy. Reserve room for the response envelope in a 64 MiB message.
+fn check_restore_size(value: &Value) -> Result<(), Failure> {
+    struct Budget(usize);
+    impl std::io::Write for Budget {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(buf.len())
+                .ok_or_else(|| std::io::Error::other("response too large"))?;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Budget((64 << 20) - 128), value).map_err(|_| Failure::Limit)
+}
+
+async fn restore_prompt(hub: &Hub, m: &Message, queued: bool) -> Result<Value, Failure> {
+    let text = if queued || m.source == MessageSource::Human {
+        m.raw_text()
+    } else {
+        String::new()
+    };
+    let mut images = if is_prompt(m) || queued {
+        m.prompt_images()
+    } else {
+        Vec::new()
+    };
+    let referenced = images.iter().any(|item| item.image.is_stub());
+    if is_prompt(m) {
+        images = attachments::restore(hub.store.clone(), images).await?;
+    } else if referenced {
+        return Err(Failure::Unavailable);
+    }
+    let mut reply = json!({ "text": text, "images": images });
+    if queued {
+        reply["removed"] = Value::Bool(true);
+    }
+    if referenced {
+        check_restore_size(&reply)?;
+    }
+    Ok(reply)
+}
+
+async fn remove_queued(hub: &Arc<Hub>, session_id: &str, message_id: &str) -> Reply {
+    let s = live(hub, session_id)?;
+    let expected = s.lock().queue.iter().find(|m| m.id == message_id).cloned();
+    let Some(expected) = expected else {
+        return Ok(json!({ "removed": false }));
+    };
+    match restore_prompt(hub, &expected, true).await {
+        Ok(reply) if crate::engine::remove_queued(hub, &s, &expected).is_some() => Ok(reply),
+        Err(error) => {
+            let st = s.lock();
+            if same_live(hub, &s, &st)
+                && st
+                    .queue
+                    .iter()
+                    .any(|m| crate::engine::same_prompt(m, &expected))
+            {
+                return Err(attachment_error(error));
+            }
+            Ok(json!({ "removed": false }))
+        }
+        Ok(_) => Ok(json!({ "removed": false })),
+    }
+}
+
+const UNDO_CHANGED: &str = "The conversation changed. Please retry undo.";
+
+fn undo_index(messages: &[Message], id: Option<&str>) -> Option<usize> {
+    match id {
+        Some(id) => messages.iter().rposition(|m| m.id == id),
+        None => messages.iter().rposition(is_prompt),
+    }
+}
+
 /// Drops the conversation from a message on and returns the prompt to edit again.
 async fn undo(hub: &Arc<Hub>, session_id: String, message_id: Option<String>) -> Reply {
     let s = live(hub, &session_id)?;
-    if s.lock().run.is_some() {
-        crate::engine::abort(hub, &s, true);
-        if !crate::engine::wait_idle(&s, crate::ops::SESSION_STOP_WAIT).await {
-            return Err("The session did not stop in time.".into());
-        }
-    }
-
-    // If the target message sits before `window_start_seq`, reload from the previous compaction
-    // boundary so truncating across compaction boundaries stays consistent.
-    let need_reload_upto = {
+    let (run, window_start, ids, queued, current) = {
         let st = s.lock();
-        match &message_id {
-            Some(id) => match st.find_message(id) {
-                Some(0) if st.window_start_seq > 0 => Some((st.window_start_seq, true)),
-                Some(_) => None,
-                None if st.window_start_seq > 0 => Some((st.window_start_seq, false)),
-                None => return Err("That message is no longer in the conversation.".into()),
-            },
-            None => {
-                let in_mem = st
-                    .messages
-                    .iter()
-                    .rposition(|m| m.role == Role::User && m.source == MessageSource::Human);
-                match in_mem {
-                    Some(_) => None,
-                    None if st.window_start_seq > 0 => Some((st.window_start_seq, false)),
-                    None => return Err("Nothing to undo.".into()),
-                }
-            }
-        }
+        let index = undo_index(&st.messages, message_id.as_deref());
+        let ids = st.messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+        let queued = st.queue.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+        (
+            st.run.as_ref().map(|r| r.id),
+            st.window_start_seq,
+            ids,
+            queued,
+            index.map(|i| (i, st.messages[i].clone())),
+        )
     };
+    let index = current.as_ref().map(|(i, _)| *i);
 
-    if let Some((window_start, only_previous_epoch)) = need_reload_upto {
+    // Keep the earlier epoch private until commit. Even a failed cross-window undo
+    // must not expand the live window, reset clients or write a changed transcript.
+    let previous_epoch = message_id.is_some() && index == Some(0);
+    let reload = window_start > 0 && (previous_epoch || index.is_none());
+    let (new_start, target_seq, mut prefix) = if reload {
         let store = hub.store.clone();
         let sid = session_id.clone();
         let mid_opt = message_id.clone();
-        let (new_start, prefix) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-            let target_seq = if only_previous_epoch {
+        tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let target_seq = if previous_epoch {
                 window_start
             } else if let Some(id) = mid_opt {
                 store
                     .message_seq(&sid, &id)?
+                    .filter(|seq| *seq < window_start)
                     .ok_or_else(|| "That message is no longer in the conversation.".to_string())?
             } else {
                 store
@@ -1542,39 +1703,82 @@ async fn undo(hub: &Arc<Hub>, session_id: String, message_id: Option<String>) ->
             };
             let new_start = store.compaction_seq_before(&sid, target_seq)?;
             let prefix = store.load_messages_range(&sid, new_start, window_start)?;
-            Ok((new_start, prefix))
+            Ok((new_start, target_seq, prefix))
         })
         .await
-        .map_err(|e| e.to_string())??;
+        .map_err(|e| e.to_string())??
+    } else {
+        (window_start, window_start, Vec::new())
+    };
 
-        let mut st = s.lock();
-        if st.window_start_seq == window_start && !prefix.is_empty() {
-            let mut combined = prefix;
-            combined.append(&mut st.messages);
-            st.messages = combined;
-            st.window_start_seq = new_start;
+    let (i, target) = match current.as_ref() {
+        Some((i, m)) => (prefix.len() + i, m),
+        None => {
+            let i = undo_index(&prefix, message_id.as_deref()).ok_or(if message_id.is_some() {
+                "That message is no longer in the conversation."
+            } else {
+                "Nothing to undo."
+            })?;
+            (i, &prefix[i])
+        }
+    };
+    let restored = restore_prompt(hub, target, false).await;
+    if index.is_none() {
+        // This target came from the prefix, not from the live snapshot. Don't accept
+        // a different row (including a skipped corrupt last-human row) after restore.
+        let store = hub.store.clone();
+        let sid = session_id.clone();
+        let latest = tokio::task::spawn_blocking(move || {
+            store
+                .load_messages_range(&sid, target_seq, target_seq + 1)
+                .ok()?
+                .pop()
+        })
+        .await
+        .ok()
+        .flatten();
+        if !latest.is_some_and(|m| crate::engine::same_prompt(&m, target)) {
+            return Err(UNDO_CHANGED.into());
         }
     }
-
-    let (text, images) = {
+    let unchanged = |st: &SessionState| {
+        same_live(hub, &s, st)
+            && st.window_start_seq == window_start
+            && st.messages.iter().map(|m| &m.id).eq(&ids)
+            && st.queue.iter().map(|m| &m.id).eq(&queued)
+            && undo_index(&st.messages, message_id.as_deref()) == index
+            && index.is_none_or(|i| crate::engine::same_prompt(&st.messages[i], target))
+    };
+    if let Some(run) = run {
+        // Abort may deliver queued prompts. Don't stop a replacement run, or stop
+        // anything at all when the original prompt cannot be restored.
+        {
+            let st = s.lock();
+            if !unchanged(&st) || st.run.as_ref().map(|r| r.id) != Some(run) {
+                return Err(UNDO_CHANGED.into());
+            }
+            if let Err(error) = &restored {
+                return Err(attachment_error(*error));
+            }
+        }
+        if !crate::engine::abort_for_undo(hub, &s, run) {
+            return Err(UNDO_CHANGED.into());
+        }
+        if !crate::engine::wait_idle(&s, crate::ops::SESSION_STOP_WAIT).await {
+            return Err("The session did not stop in time.".into());
+        }
+    }
+    let reply = {
         let mut st = s.lock();
-        let i = match &message_id {
-            Some(id) => st
-                .find_message(id)
-                .ok_or_else(|| "That message is no longer in the conversation.".to_string())?,
-            None => st
-                .messages
-                .iter()
-                .rposition(|m| m.role == Role::User && m.source == MessageSource::Human)
-                .ok_or_else(|| "Nothing to undo.".to_string())?,
-        };
-        // Only human prompts go back into the editor.
-        let m = &st.messages[i];
-        let (text, images) = if m.source == MessageSource::Human {
-            (m.raw_text(), m.prompt_images())
-        } else {
-            (String::new(), Vec::new())
-        };
+        if st.run.is_some() || !unchanged(&st) {
+            return Err(UNDO_CHANGED.into());
+        }
+        let reply = restored.map_err(attachment_error)?;
+        if !prefix.is_empty() {
+            prefix.append(&mut st.messages);
+            st.messages = prefix;
+            st.window_start_seq = new_start;
+        }
         st.messages.truncate(i);
         crate::agent_switch::truncated(&mut st);
         if !st.queue.is_empty() {
@@ -1584,10 +1788,10 @@ async fn undo(hub: &Arc<Hub>, session_id: String, message_id: Option<String>) ->
         st.info.updated_at = ref_proto::now_ms();
         hub.emit(&s.id, st.reset_event());
         hub.emit_info(&st);
-        (text, images)
+        reply
     };
     crate::ops::persist(hub, &s);
-    Ok(json!({ "text": text, "images": images }))
+    Ok(reply)
 }
 
 /// Writes the session as Markdown to `path` (relative to its working directory, expanding `~`).
@@ -1960,23 +2164,6 @@ fn filter_binaries(all: &[String], query: &str, limit: usize) -> Vec<String> {
         }
     }
     prefix.into_iter().chain(substring).take(limit).collect()
-}
-
-/// Downscales / recompresses prompt images (`images.auto_resize`); undecodable ones are kept.
-async fn fit_images(
-    images: Vec<ref_proto::ImageData>,
-) -> Result<Vec<ref_proto::ImageData>, String> {
-    if images.is_empty() {
-        return Ok(images);
-    }
-    tokio::task::spawn_blocking(move || {
-        images
-            .into_iter()
-            .map(|i| ref_tools::imgfit::fit_image_data(&i).unwrap_or(i))
-            .collect()
-    })
-    .await
-    .map_err(|_| "Processing the attached images failed.".to_string())
 }
 
 /// Reload the session config before a human prompt; invalidate the cached system prompt

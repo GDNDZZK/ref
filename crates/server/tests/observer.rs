@@ -1,5 +1,6 @@
 mod common;
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use common::*;
 use futures_util::{SinkExt, StreamExt};
 use ref_proto::{
@@ -97,6 +98,199 @@ async fn observer_cannot_trigger_preview() {
     assert_eq!(code.as_deref(), Some(ERR_READ_ONLY));
     running.hub.shutdown.cancel();
     running.task.await.unwrap();
+}
+
+fn private_jpeg() -> ImageData {
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+        .encode_image(&image::RgbImage::new(2, 3))
+        .unwrap();
+    // APP1 with a little-endian EXIF ImageDescription, not part of the pixels.
+    let app1 = b"\xff\xe1\0\x2aExif\0\0II*\0\x08\0\0\0\x01\0\x0e\x01\x02\0\
+                 \x08\0\0\0\x1a\0\0\0\0\0\0\0private\0";
+    bytes.splice(2..2, app1.iter().copied());
+    ImageData::new("image/jpeg", STANDARD.encode(bytes))
+}
+
+#[tokio::test]
+async fn observer_bound_attachment() {
+    let (running, url, work) = start_server(-1).await;
+    let hub = &running.hub;
+    let s = session(hub, &work, MAIN_SESSION, BUILD).await;
+    let owner = hello_conn(hub);
+    let (mut obs, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    send(&mut obs, 1, hello_req(&work, Some(OBSERVER_TOKEN), vec![])).await;
+    assert!(response_coded(&mut obs, 1, &mut vec![]).await.0);
+
+    let original = private_jpeg();
+    let prompt = |image| Request::Prompt {
+        session_id: s.id.clone(),
+        text: "look [Image 1]".into(),
+        images: vec![image],
+    };
+    let mut supplied = original.clone();
+    supplied.id = Some("untrusted".into());
+    supplied.size = Some(1);
+    let sent = call(hub, &owner, prompt(supplied)).await;
+    wait_idle(&s).await;
+    let mid = sent["message_id"].as_str().unwrap();
+    let id = ref_proto::image_id(mid, 1, 0);
+    let internal = s.lock().messages[0].image(&id).unwrap().clone();
+    assert!(internal.is_stub());
+    let len = STANDARD.decode(&original.data).unwrap().len() as u64;
+    assert_eq!(internal.size, Some(len));
+    let key = internal.id.clone().unwrap();
+    assert!(key.starts_with("blob:v1:"));
+    let forged = prompt(internal.clone());
+    assert!(ref_server::api::handle(hub, &owner, forged).await.is_err());
+
+    send(&mut obs, 2, attach_request(&s, None)).await;
+    let (ok, snapshot, _, _) = response_coded(&mut obs, 2, &mut vec![]).await;
+    assert!(ok && !snapshot.to_string().contains(&key));
+    let stub = &snapshot["snapshot"]["messages"][0]["parts"][1]["image"];
+    assert!(stub["id"] == id && stub["data"] == "");
+    let get = |image_id: String| Request::GetImage {
+        session_id: s.id.clone(),
+        image_id,
+    };
+    let full = call(hub, &owner, get(id.clone())).await;
+    assert!(full["image"] == json!(original));
+    send(&mut obs, 3, get(id.clone())).await;
+    let (ok, result, _, _) = response_coded(&mut obs, 3, &mut vec![]).await;
+    assert!(ok);
+    let image: ImageData = serde_json::from_value(result["image"].clone()).unwrap();
+    assert!(image.id.is_none() && image.size.is_none() && image.data != original.data);
+    let display = STANDARD.decode(image.data).unwrap();
+    assert!(!display.windows(4).any(|w| w == b"Exif"));
+    assert!(!display.windows(7).any(|w| w == b"private"));
+    let decoded = image::load_from_memory(&display).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (2, 3));
+
+    let alias = format!("{mid}:01:0");
+    for forged in [key.clone(), ref_proto::image_id(mid, 0, 0), alias] {
+        send(&mut obs, 4, get(forged)).await;
+        let (ok, result, error, code) = response_coded(&mut obs, 4, &mut vec![]).await;
+        assert!(!ok && result.is_null() && !error.unwrap().contains(&key));
+        assert!(!matches!(
+            code.as_deref(),
+            Some("attachment_missing" | "attachment_damaged")
+        ));
+    }
+    // Assistants also carry MessageSource::Human. Source alone cannot authorize
+    // a reference, and an older prompt on disk must not override this live role.
+    s.lock().messages[0].role = ref_proto::Role::Assistant;
+    send(&mut obs, 4, get(id.clone())).await;
+    let (ok, result, _, code) = response_coded(&mut obs, 4, &mut vec![]).await;
+    assert!(!ok && result.is_null() && code.is_none());
+    s.lock().messages[0].role = ref_proto::Role::User;
+    for req in [
+        prompt(original.clone()),
+        undo_request(&s, None),
+        Request::RemoveQueued {
+            session_id: s.id.clone(),
+            message_id: mid.into(),
+        },
+        get(format!("{mid}:m0:{}", "a".repeat(64))),
+    ] {
+        send(&mut obs, 5, req).await;
+        let (ok, _, _, code) = response_coded(&mut obs, 5, &mut vec![]).await;
+        assert!(!ok && code.as_deref() == Some(ERR_READ_ONLY));
+    }
+
+    // Simulate a dangling reference and an inconsistent length in this isolated live
+    // transcript. The persisted row is still good: it must not mask either failure.
+    let replace = |value| {
+        let mut st = s.lock();
+        let ref_proto::Part::Image { image, .. } = &mut st.messages[0].parts[1] else {
+            panic!("expected a user image");
+        };
+        *image = value;
+    };
+    let mut missing = internal.clone();
+    let mut absent = key.clone();
+    let last = absent.pop().unwrap();
+    absent.push(if last == '0' { '1' } else { '0' });
+    missing.id = Some(absent);
+    let mut changed = internal.clone();
+    changed.size = Some(len + 1);
+    let cases = [
+        (missing, "attachment_missing"),
+        (changed, "attachment_damaged"),
+    ];
+    for (value, expected) in cases {
+        replace(value.clone());
+        send(&mut obs, 6, get(id.clone())).await;
+        let (ok, result, error, code) = response_coded(&mut obs, 6, &mut vec![]).await;
+        assert!(!ok && result.is_null() && code.as_deref() == Some(expected));
+        let error = error.unwrap();
+        assert!(!error.contains("blob:") && !error.contains("attachments/"));
+        let undo = undo_request(&s, Some(mid.into()));
+        let failed = ref_server::api::handle(hub, &owner, undo).await;
+        assert!(matches!(failed, Err(e) if e.code == Some(expected)));
+        assert!(s.lock().messages[0].image(&id) == Some(&value));
+    }
+    replace(internal);
+    let undone = call(hub, &owner, undo_request(&s, None)).await;
+    assert!(undone["images"][0] == json!(original));
+    send(&mut obs, 7, get(id)).await;
+    let (ok, _, _, code) = response_coded(&mut obs, 7, &mut vec![]).await;
+    assert!(!ok && code.is_none());
+    running.hub.shutdown.cancel();
+    running.task.await.unwrap();
+}
+
+// Hold the only blocking worker until GetImage has captured the binding. Then finish
+// the read but delay polling its result until a competing undo or close has committed.
+#[test]
+fn observer_attachment_rechecks_after_io() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(attachment_races());
+}
+
+async fn attachment_races() {
+    use ref_server::api::handle;
+
+    let (_mock, hub, _, s) = run_turn(
+        Arc::new(|_, _| Reply::Text("ok".into())),
+        "observer-attachment-races",
+    )
+    .await;
+    let owner = hello_conn(&hub);
+    let observer = hello_conn(&hub);
+    observer.lock().readonly = true;
+    for close in [false, true] {
+        let req = Request::Prompt {
+            session_id: s.id.clone(),
+            text: "[Image 1]".into(),
+            images: vec![private_jpeg()],
+        };
+        let sent = call(&hub, &owner, req).await;
+        wait_idle(&s).await;
+        let mid = sent["message_id"].as_str().unwrap();
+        let get = Request::GetImage {
+            session_id: s.id.clone(),
+            image_id: ref_proto::image_id(mid, 1, 0),
+        };
+        let (release, held) = std::sync::mpsc::channel();
+        let worker = tokio::task::spawn_blocking(move || held.recv_timeout(TIMEOUT).unwrap());
+        let mut read = std::pin::pin!(handle(&hub, &observer, get.clone()));
+        assert!(futures_util::poll!(&mut read).is_pending());
+        release.send(()).unwrap();
+        worker.await.unwrap();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        if close {
+            ref_server::ops::close_session(&hub, &s).await;
+            assert!(call(&hub, &owner, get.clone()).await["image"] == json!(private_jpeg()));
+        } else {
+            call(&hub, &owner, undo_request(&s, None)).await;
+        }
+        assert!(matches!(read.await, Err(e) if e.code.is_none()));
+        assert!(matches!(handle(&hub, &observer, get).await, Err(e) if e.code.is_none()));
+    }
 }
 
 #[tokio::test]
