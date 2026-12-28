@@ -1590,6 +1590,59 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::net::TcpListener;
 
+        #[cfg(target_os = "linux")]
+        fn watch_note(path: &std::path::Path) -> (std::fs::File, i32) {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            use std::os::unix::ffi::OsStrExt;
+
+            let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: the flags are valid; a successful call returns a new fd.
+            let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+            assert!(fd >= 0, "inotify_init1: {}", std::io::Error::last_os_error());
+            // SAFETY: this is the sole owner of the new descriptor.
+            let file = unsafe { std::fs::File::from_raw_fd(fd) };
+            // SAFETY: the live descriptor and NUL-terminated path outlive the call.
+            let wd = unsafe {
+                libc::inotify_add_watch(file.as_raw_fd(), name.as_ptr(), libc::IN_OPEN | libc::IN_ACCESS)
+            };
+            assert!(wd >= 0, "inotify_add_watch: {}", std::io::Error::last_os_error());
+            (file, wd)
+        }
+
+        #[cfg(target_os = "linux")]
+        fn check_note(watch: &(std::fs::File, i32), expect_read: bool) {
+            use std::io::{ErrorKind, Read};
+
+            let mut reader = &watch.0;
+            let mut buf = [0u8; 4096];
+            let mut accessed = false;
+            loop {
+                let n = match reader.read(&mut buf) {
+                    Ok(0) => panic!("unexpected end of inotify stream"),
+                    Ok(n) => n,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("inotify read: {e}"),
+                };
+                let mut events = &buf[..n];
+                while !events.is_empty() {
+                    let header = size_of::<libc::inotify_event>();
+                    assert!(events.len() >= header);
+                    // SAFETY: the complete integer header is in bounds and
+                    // is copied without assuming alignment of the byte array.
+                    let event = unsafe { events.as_ptr().cast::<libc::inotify_event>().read_unaligned() };
+                    assert_eq!(event.wd, watch.1);
+                    assert_eq!(event.len, 0, "unexpected directory event");
+                    assert_ne!(event.mask, 0);
+                    assert_eq!(event.mask & !(libc::IN_OPEN | libc::IN_ACCESS), 0);
+                    assert!(expect_read, "unverified configuration opened fixture-note");
+                    accessed |= event.mask & libc::IN_ACCESS != 0;
+                    events = &events[header..];
+                }
+            }
+            assert_eq!(accessed, expect_read);
+        }
+
         const CHILD: &str = "REF_TEST_UPDATE_EXPLICIT_ROOT";
         let fixture = std::env::var_os(CHILD).map(PathBuf::from);
         let dir = fixture.clone().unwrap_or_else(|| std::env::temp_dir().join(crate::util::random_hex(16)));
@@ -1661,7 +1714,34 @@ mod tests {
         let hub = Hub::new(opts);
         hub.update.set_api_base(format!("http://{addr}"));
         assert!(!hub.update.is_mock);
+        #[cfg(target_os = "linux")]
+        let note = fixture.as_ref().map(|_| {
+            // Calibrate the exact expansion target without invoking the
+            // protected layer, global discovery or the production Hub.
+            let cwd = dir.join("calibration");
+            std::fs::create_dir(&cwd).unwrap();
+            let source = root.join("calibration.json");
+            std::fs::write(&source, r#"{"instructions":["{file:fixture-note}"]}"#).unwrap();
+            let watch = watch_note(&root.join("fixture-note"));
+            ref_config::load_in(None, &[], Some(&cwd), &cwd, &|key| {
+                (key == "REF_CONFIG").then(|| source.to_str().unwrap().to_owned())
+            });
+            check_note(&watch, true);
+            std::fs::remove_file(source).unwrap();
+            watch
+        });
+        #[cfg(not(target_os = "linux"))]
+        if fixture.is_some() {
+            eprintln!("Unverified: no fixture-note read observer on this platform");
+        }
+        let assert_unread = || {
+            #[cfg(target_os = "linux")]
+            if let Some(watch) = &note {
+                check_note(watch, false);
+            }
+        };
         let clean = hub.try_load_config(&dir).unwrap();
+        assert_unread();
         if fixture.is_some() {
             assert_eq!(clean.model.unwrap().model, if control { "team" } else { "override" });
         }
@@ -1675,11 +1755,15 @@ mod tests {
             }
             if fixture.is_some() && control {
                 assert_eq!(hub.try_load_config(&dir).unwrap().model.unwrap().model, "team");
+                assert_unread();
                 continue;
             }
             assert!(hub.try_load_config(&dir).is_err());
+            assert_unread();
             check_startup_config(hub.clone()).await;
+            assert_unread();
             let result = hub.update.check_update(&hub, &dir.to_string_lossy(), true, None, true).await;
+            assert_unread();
             assert!(result.is_err());
             assert_eq!(calls.load(Ordering::SeqCst), usize::from(fixture.is_none()));
             assert_eq!(connections.load(Ordering::SeqCst), 0);
@@ -1701,13 +1785,15 @@ mod tests {
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
             command.args(["--exact", "update::tests::drift_stops_update_before_network"])
                 .current_dir(&child)
+                .env_clear()
                 .env(CHILD, &child)
                 .env("REF_TEST_UPDATE_MODE", mode)
                 .env("HOME", &child)
-                .env("XDG_CONFIG_HOME", child.join("xdg"))
-                .env_remove("OPENCODE_CONFIG_DIR")
-                .env_remove("OPENCODE_CONFIG")
-                .env_remove("REF_CONFIG");
+                .env("XDG_CONFIG_HOME", child.join("xdg"));
+            #[cfg(windows)]
+            if let Some(system) = std::env::var_os("SystemRoot") {
+                command.env("SystemRoot", system);
+            }
             match mode {
                 "absolute" => { command.env("REF_CONFIG", child.join("xdg/ref/ref.jsonc")); }
                 "relative" => { command.env("OPENCODE_CONFIG", "xdg/ref/ref.jsonc"); }
@@ -1718,7 +1804,21 @@ mod tests {
                 "tilde" => { command.env("REF_CONFIG", "~/xdg/ref/ref.jsonc"); }
                 _ => {}
             }
-            assert!(command.status().unwrap().success() && child.join("done").is_file(), "{mode}");
+            let mut process = command.spawn().unwrap();
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                if let Some(status) = process.try_wait().unwrap() {
+                    assert!(status.success(), "{mode}");
+                    break;
+                }
+                if std::time::Instant::now() >= until {
+                    let _ = process.kill();
+                    process.wait().unwrap();
+                    panic!("{mode} timed out");
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(std::fs::read(child.join("done")).unwrap(), b"done", "{mode}");
             let _ = std::fs::remove_dir_all(child);
         }
     }
