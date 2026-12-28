@@ -71,7 +71,7 @@ impl Kind {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Shortcut {
     kind: Kind,
@@ -82,7 +82,7 @@ pub(crate) struct Shortcut {
     sha256: Digest,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MenuDir {
     path: PathBuf,
@@ -110,7 +110,7 @@ impl Selection {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct EntryReceipt {
     pub(crate) confirmed: EntryFlags,
@@ -303,7 +303,7 @@ impl EntryReceipt {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Envelope {
     schema: u32,
@@ -341,6 +341,12 @@ impl Envelope {
         }
         record.receipt.validate(app)?;
         Ok(record)
+    }
+
+    fn has_prefix(&mut self, body: &[u8]) -> R<bool> {
+        let mut encoded = self.encode().map_err(|_| invalid())?;
+        encoded.resize(FRAME_BYTES - 2, b' ');
+        Ok(encoded.starts_with(body))
     }
 
     fn append(&mut self, image: &mut [u8]) -> R<bool> {
@@ -449,20 +455,39 @@ fn check_short(frame: &[u8], prev: &Envelope, app: &Path) -> R<()> {
     }
     let end = frame.iter().position(|b| *b == UNUSED).ok_or_else(invalid)?;
     let body = &frame[1..end];
-    if frame[end..].iter().any(|b| *b != UNUSED) || body.iter().any(|b| *b < b' ') {
+    if frame[end..].iter().any(|b| *b != UNUSED) {
         return Err(invalid());
     }
-    let id = prev.install_id;
-    let header = format!(r#"{{"schema":{SCHEMA},"installId":"{id}","receipt":{{"#);
-    let common = header.len().min(body.len());
-    if body[..common] != header.as_bytes()[..common] {
+
+    // EOF alone does not prove that any canonical successor fits this frame.
+    let mut next = prev.clone();
+    let Some(selected) = prev.receipt.selection else {
+        for desktop in [false, true] {
+            for menu in [false, true] {
+                next.receipt.selection = Some(Selection { desktop, menu });
+                if next.has_prefix(body)? {
+                    return Ok(());
+                }
+            }
+        }
+        return Err(invalid());
+    };
+    if selected.desktop == prev.receipt.desktop() && selected.menu == prev.receipt.menu() {
+        next.receipt.sealed = true;
+    } else {
+        // Never invent a missing path or FileId. Only the outer checksum may be partial.
+        let id = prev.install_id;
+        let header = format!(r#"{{"schema":{SCHEMA},"installId":"{id}","receipt":"#);
+        let bytes = body.strip_prefix(header.as_bytes()).ok_or_else(invalid)?;
+        let mut de = serde_json::Deserializer::from_slice(bytes);
+        next.receipt = EntryReceipt::deserialize(&mut de).map_err(|_| invalid())?;
+    }
+    next.receipt.validate(app)?;
+    next.receipt.follows(&prev.receipt)?;
+    if !next.has_prefix(body)? {
         return Err(invalid());
     }
-    match serde_json::from_slice::<Envelope>(body) {
-        Err(e) if e.is_eof() => Ok(()),
-        Err(_) => Err(invalid()),
-        Ok(_) => Envelope::decode(unpad(body), id, app)?.receipt.follows(&prev.receipt),
-    }
+    Ok(())
 }
 
 fn decode_frames(bytes: &[u8], install: Id, app: &Path) -> R<Envelope> {
@@ -1303,10 +1328,14 @@ mod tests {
         cut[start..MAX_FRAMES * FRAME_BYTES].fill(UNUSED);
         let before = decode_image(&cut)?;
         let body = unpad(&image[start..start + FRAME_BYTES - 1]);
-        for len in [1, 12, body.len() / 2, body.len() - 1, body.len(), FRAME_BYTES - 1] {
+        let digest = b",\"sha256\":";
+        let receipt_end = body.windows(digest.len()).rposition(|w| w == digest).unwrap();
+        let needs_new_object = (4..=7).contains(&index);
+        for len in [1, 12, body.len() / 2, receipt_end - 1, receipt_end,
+            body.len() - 1, body.len(), FRAME_BYTES - 1] {
             let range = start..start + len;
             cut[range.clone()].copy_from_slice(&image[range]);
-            if !before.receipt.committed {
+            if !before.receipt.committed || needs_new_object && len < receipt_end {
                 rejected(&cut);
                 continue;
             }
@@ -1316,6 +1345,44 @@ mod tests {
             assert_eq!(lower.sha256, before.sha256);
             assert_ne!(lower.image_hash, before.image_hash);
             assert!(lower.append(&mut cut).is_err());
+        }
+        Ok(())
+    }
+
+    fn check_short_prefixes(image: &[u8]) -> R<()> {
+        let after = |index: usize, field: &str| {
+            let start = index * FRAME_BYTES;
+            let frame = &image[start..start + FRAME_BYTES];
+            let offset = frame.windows(field.len()).position(|w| w == field.as_bytes()).unwrap();
+            start + offset + field.len()
+        };
+        let end = MAX_FRAMES * FRAME_BYTES;
+        let mut cut = image.to_owned();
+        let body = after(3, "\"receipt\":{");
+        cut[body..end].fill(UNUSED);
+        assert!(decode_image(&cut)?.torn);
+        cut[body..4 * FRAME_BYTES - 1].fill(b' ');
+        rejected(&cut);
+
+        for (index, field, impossible) in [
+            (3, "\"selection\":", b'n'),
+            (3, "\"added\":", b'f'),
+            (8, "\"sealed\":", b'f'),
+        ] {
+            let value = after(index, field);
+            cut.copy_from_slice(image);
+            cut[value + 1..end].fill(UNUSED);
+            let lower = decode_image(&cut)?;
+            assert!(lower.torn && !lower.receipt.sealed);
+            assert_eq!(lower.used, index);
+            cut[value] = impossible;
+            rejected(&cut);
+        }
+        for field in ["\"path\":\"", "\"id\":["] {
+            let value = after(4, field);
+            cut.copy_from_slice(image);
+            cut[value + 1..end].fill(UNUSED);
+            rejected(&cut);
         }
         Ok(())
     }
@@ -1331,6 +1398,7 @@ mod tests {
             check_interruptions(&image, index)?;
             rejected(&image[..index * FRAME_BYTES]);
         }
+        check_short_prefixes(&image)?;
         rejected(&replace_last(&image, 1, |r| r.schema = 1)?);
         rejected(&replace_last(&image, 4, |r| r.install_id = Id([9; 16]))?);
         rejected(&replace_last(&image, 4, |r| r.receipt.confirmed.sep = false)?);
