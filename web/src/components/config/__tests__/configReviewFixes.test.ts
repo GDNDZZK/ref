@@ -916,6 +916,65 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     wrapper.unmount()
   })
 
+  it.each(['args', 'env', 'headers', 'exec', 'paste', 'mixed', 'rename', 'duplicate'])(
+    'kind change keeps branch drafts #%#',
+    async (field) => {
+      const remote = field === 'headers' || field === 'duplicate'
+      const type = remote ? 'remote' : 'local'
+      const a = { type, command: ['tool', 'old'], headers: { K: 'v' } }
+      const { wrapper, saveConfigFile } = await mountConfigDialog({ mcp: { a, b: { type: 'local' } } }, 'mcp')
+      const [first, second] = wrapper.findAll('.card')
+      for (const card of wrapper.findAll('.card')) await card.get('.expand-btn').trigger('click')
+      if (field === 'env' || remote || field === 'mixed') {
+        await first!.get('.kv-editor .footer button').trigger('click')
+        await first!.findAll('.kv-row .secret-field input').at(-1)!.setValue('draft')
+        if (field === 'duplicate') await first!.findAll('.key-input').at(-1)!.setValue('K')
+      }
+      if (field === 'rename') await first!.get('.rename-row input').setValue('next')
+      if (field === 'exec') await first!.get('.mcp-exec-input').setValue('')
+      if (field === 'args' || field === 'mixed') {
+        await first!.get('.mcp-args-editor .add-row input').setValue('--arg')
+        expect(first!.get('.paste-row input').attributes('disabled')).toBeDefined()
+      }
+      if (field === 'paste') {
+        await first!.get('.paste-row input').setValue('""')
+        await first!.get('.paste-row button').trigger('click')
+        expect(first!.get('.mcp-exec-input').attributes('disabled')).toBeDefined()
+      }
+      await first!.findAll('.segmented button')[remote ? 0 : 1]!.trigger('click')
+      await second!.findAll('.segmented button')[1]!.trigger('click')
+      expect(first!.get('.segmented .chosen').text()).toBe(remote ? 'Remote' : 'Local')
+      expect(second!.get('.segmented .chosen').text()).toBe('Remote')
+      if (field === 'args' || field === 'mixed') {
+        expect((first!.get('.mcp-args-editor .add-row input').element as HTMLInputElement).value).toBe('--arg')
+      }
+      if (field === 'paste') expect((first!.get('.paste-row input').element as HTMLInputElement).value).toBe('""')
+      if (field === 'exec' || field === 'paste' || field === 'env' || field === 'mixed' || remote) {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
+        await flushPromises()
+        expect(saveConfigFile).not.toHaveBeenCalled()
+      }
+      wrapper.unmount()
+    },
+  )
+
+  it('switches a repaired card both ways without rewriting other fields', async () => {
+    const a = { type: 'local', command: ['tool', 'old'], env: { K: 'v' }, other: 1 }
+    const { wrapper, saveConfigFile } = await mountConfigDialog({ mcp: { a } }, 'mcp')
+    await wrapper.get('.card .expand-btn').trigger('click')
+    await wrapper.get('.mcp-exec-input').setValue('')
+    await wrapper.get('.mcp-exec-input').setValue('new')
+    const buttons = wrapper.findAll('.card .segmented button')
+    await buttons[1]!.trigger('click')
+    expect(wrapper.find('.mcp-exec-input').exists()).toBe(false)
+    await buttons[0]!.trigger('click')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
+    await flushPromises()
+    expect(saveConfigFile).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(saveConfigFile.mock.calls[0]![1]).mcp.a).toEqual({ ...a, command: ['new', 'old'] })
+    wrapper.unmount()
+  })
+
   it('keeps a folded MCP draft invalid until the key is supplied', async () => {
     const { wrapper, saveConfigFile } = await mountConfigDialog(
       { mcp: { test: { type: 'local', command: ['tool'] } } },
