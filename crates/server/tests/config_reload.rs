@@ -1817,6 +1817,12 @@ async fn prepare_skips_stale_system_cache_after_concurrent_reload_or_set_agent()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reload_all_preserves_new_session_mcp_and_aborts_hung_connecting_mcp() {
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+    use tokio::time::timeout;
+
+    const RELOADED_PROMPT: &str = "W2_SECOND_PASS_PROMPT";
+
     let m = mock(Arc::new(|_, _| Reply::Text("ok".into()))).await;
     let dir = temp_dir("reload-mcp-races");
     let work_1 = dir.join("w1");
@@ -1875,37 +1881,50 @@ async fn reload_all_preserves_new_session_mcp_and_aborts_hung_connecting_mcp() {
             },
         );
     }
-    let w1_cfg = Arc::new(Mutex::new(cfg_hung.clone()));
-    let entered = Arc::new(AtomicBool::new(false));
-    let proceed = Arc::new(AtomicBool::new(false));
-    let block_next_w1 = Arc::new(AtomicBool::new(false));
+    let w1_cfg = Arc::new(Mutex::new(cfg_hung));
+    let reads = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let loader_reads = reads.clone();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    // Dropping the only sender on early failure also unblocks the loader.
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let gate = Mutex::new(Some((entered_tx, wait)));
     let w1_for_loader = w1_canon.clone();
     let w2_for_loader = w2_canon.clone();
     let w1_cfg_loader = w1_cfg.clone();
     let cfg_w2_loader = cfg_w2.clone();
-    let entered_l = entered.clone();
-    let proceed_l = proceed.clone();
-    let block_l = block_next_w1.clone();
     let mut opts = hub_options(config(&m.url), &dir);
-    opts.config_loader = Arc::new(move |cwd| {
-        if cwd == w2_for_loader {
+    opts.config_loader = Arc::new(move |cwd: &Path| {
+        if cwd == w1_for_loader {
+            let cfg = w1_cfg_loader.lock().unwrap().clone();
+            let event = if cfg.mcp.contains_key("hung") {
+                "w1/hung"
+            } else {
+                "w1/clean"
+            };
+            loader_reads.lock().unwrap().push(event);
+            return cfg;
+        }
+        assert!(cwd == w2_for_loader, "unexpected config loader cwd");
+        let first = gate.lock().unwrap().take();
+        if let Some((entered, wait)) = first {
+            loader_reads.lock().unwrap().push("w2/create");
+            entered.send(()).expect("notify w2 loader entry");
+            wait.recv_timeout(TIMEOUT).expect("wait for w2 release");
             return cfg_w2_loader.clone();
         }
-        if cwd == w1_for_loader && block_l.swap(false, Ordering::SeqCst) {
-            entered_l.store(true, Ordering::SeqCst);
-            while !proceed_l.load(Ordering::SeqCst) {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        }
-        w1_cfg_loader.lock().unwrap().clone()
+        loader_reads.lock().unwrap().push("w2/reload");
+        let mut cfg = cfg_w2_loader.clone();
+        cfg.agents.get_mut(BUILD).unwrap().prompt = RELOADED_PROMPT.into();
+        cfg
     });
     let hub = ref_server::Hub::new(opts);
     let conn = hello_conn(&hub);
     let w1_str = w1_canon.to_string_lossy().into_owned();
     conn.lock().cwd = w1_str.clone();
 
-    // 1. Start hung MCP server in Connecting state (60s timeout).
-    let _ = call(
+    // Start hung in Connecting state without registering a session.
+    let started = Instant::now();
+    let status = call(
         &hub,
         &conn,
         Request::McpStatus {
@@ -1913,29 +1932,59 @@ async fn reload_all_preserves_new_session_mcp_and_aborts_hung_connecting_mcp() {
         },
     )
     .await;
+    assert!(
+        status["servers"]
+            .as_array()
+            .expect("McpStatus servers")
+            .iter()
+            .any(|s| s["name"] == "hung" && s["status"] == ref_proto::MCP_CONNECTING),
+        "hung must be connecting before reload"
+    );
+    assert!(hub.sessions().is_empty(), "McpStatus created a session");
     wait_until("hung mcp spawned", TIMEOUT, || hung_pid_file.exists()).await;
     let hung_pid: u32 = std::fs::read_to_string(&hung_pid_file)
-        .unwrap()
+        .expect("read hung PID")
         .trim()
         .parse()
-        .unwrap();
-    assert!(ref_sys::pid_alive(hung_pid));
+        .expect("parse hung PID");
+    assert!(ref_sys::pid_alive(hung_pid), "hung exited at startup");
 
-    // 2. Disable hung server in w1, block reload_all inside load_config(w1), and create session in w2!
+    // Hold the config lock in w2 creation, before the session is registered.
     *w1_cfg.lock().unwrap() = config(&m.url);
-    block_next_w1.store(true, Ordering::SeqCst);
-    let hub_reload = hub.clone();
-    let w1_trigger = w1_str.clone();
-    let reload_task =
-        tokio::spawn(
-            async move { ref_server::ops::reload_all(&hub_reload, Some(&w1_trigger)).await },
-        );
-    wait_until("reload_all inside load_config", TIMEOUT, || {
-        entered.load(Ordering::SeqCst)
-    })
-    .await;
+    let mut creating = Box::pin(session(&hub, &work_2, "new-w2-sess", BUILD));
+    tokio::select! {
+        _ = &mut creating => panic!("w2 creation finished before loader release"),
+        entered = timeout(TIMEOUT, entered_rx) => {
+            entered
+                .expect("timeout entering w2 loader")
+                .expect("w2 loader dropped entry signal");
+        }
+    }
+    assert!(hub.sessions().is_empty(), "w2 registered before reload");
 
-    let _s2 = session(&hub, &work_2, "new-w2-sess", BUILD).await;
+    // reload_all snapshots [w1] before its first await on the config lock.
+    // Keep it local so waking it cannot resume the first pass until keep is connected.
+    let mut reload = Box::pin(ref_server::ops::reload_all(&hub, Some(&w1_str)));
+    assert!(
+        futures_util::poll!(&mut reload).is_pending(),
+        "reload must wait for the config lock"
+    );
+    assert_eq!(reads.lock().unwrap().as_slice(), ["w1/hung", "w2/create"]);
+    release.send(()).expect("release w2 loader");
+
+    let s2 = timeout(TIMEOUT, &mut creating)
+        .await
+        .expect("timeout creating w2 session");
+    let registered = hub.session(&s2.id).expect("w2 session registered");
+    assert!(Arc::ptr_eq(&registered, &s2), "wrong w2 session registered");
+    {
+        let st = s2.lock();
+        assert_eq!(Path::new(&st.info.cwd), w2_canon);
+        assert!(
+            st.cfg.agents[BUILD].prompt != RELOADED_PROMPT,
+            "w2 already has the second-pass prompt at creation"
+        );
+    }
     wait_until("keep mcp connected", TIMEOUT, || {
         keep_pid_file.exists()
             && hub
@@ -1946,33 +1995,61 @@ async fn reload_all_preserves_new_session_mcp_and_aborts_hung_connecting_mcp() {
     })
     .await;
     let keep_pid: u32 = std::fs::read_to_string(&keep_pid_file)
-        .unwrap()
+        .expect("read keep PID")
         .trim()
         .parse()
-        .unwrap();
-    assert!(ref_sys::pid_alive(keep_pid));
+        .expect("parse keep PID");
+    assert!(ref_sys::pid_alive(keep_pid), "keep exited before reload");
+    assert!(ref_sys::pid_alive(hung_pid), "hung exited before reload");
+    assert_eq!(reads.lock().unwrap().as_slice(), ["w1/hung", "w2/create"]);
 
-    proceed.store(true, Ordering::SeqCst);
-    reload_task.await.unwrap().unwrap();
+    // Only the second pass can discover w2 and apply its new prompt.
+    let result = timeout(TIMEOUT, &mut reload)
+        .await
+        .expect("timeout resuming reload_all");
+    let reloaded = Instant::now();
+    assert!(result.is_ok(), "reload_all failed");
+    assert_eq!(
+        reads.lock().unwrap().as_slice(),
+        ["w1/hung", "w2/create", "w1/clean", "w2/reload"]
+    );
+    assert!(
+        s2.lock().cfg.agents[BUILD].prompt == RELOADED_PROMPT,
+        "w2 did not apply the second-pass config"
+    );
 
-    // Hung Connecting child was aborted & killed immediately (not waiting 60s), while s2's MCP stayed alive!
     wait_until(
         "hung connecting mcp killed immediately",
-        std::time::Duration::from_secs(5),
+        Duration::from_secs(5),
         || !ref_sys::pid_alive(hung_pid),
     )
     .await;
+    assert!(reloaded.elapsed() < Duration::from_secs(5), "late hung kill");
+    assert!(
+        started.elapsed() < Duration::from_secs(60),
+        "hung may have exited naturally"
+    );
     assert!(
         ref_sys::pid_alive(keep_pid),
         "newly created session's MCP must not be evicted"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&keep_pid_file)
+            .expect("keep PID after reload")
+            .trim(),
+        keep_pid.to_string(),
+        "reload replaced keep"
     );
     assert!(
         hub.mcp
             .status(&cfg_w2)
             .iter()
-            .any(|s| { s.name == "keep" && s.status == ref_proto::MCP_CONNECTED })
+            .any(|s| s.name == "keep" && s.status == ref_proto::MCP_CONNECTED),
+        "keep must remain connected without a retry"
     );
-    ref_server::ops::shutdown_all(&hub).await;
+    timeout(TIMEOUT, ref_server::ops::shutdown_all(&hub))
+        .await
+        .expect("timeout shutting down MCP servers");
     wait_until("keep mcp closed on shutdown", TIMEOUT, || {
         !ref_sys::pid_alive(keep_pid)
     })
