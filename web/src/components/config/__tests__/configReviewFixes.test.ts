@@ -1226,6 +1226,125 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     },
   )
 
+  const mcpUrl = 'input[placeholder="https://mcp.example.com/mcp"]'
+  const valueInput = '.kv-row .secret-field input'
+  const addPair = '.kv-editor .footer button'
+
+  it.each(['missing', 'duplicate', 'same-tick', 'spaces'])(
+    'inferred kind cannot discard headers #%#',
+    async (scenario: string): Promise<void> => {
+      const url = 'https://m.example.test/r'
+      const duplicate = scenario === 'duplicate'
+      const pinned = scenario === 'spaces'
+      const a: JsonObject = { url, command: ['tool'] }
+      if (duplicate) a.headers = { K: 'v' }
+      const host = await mountConfigDialog({ mcp: { a } }, 'mcp', pinned ? ['mcp', 'a', 'url'] : undefined)
+      const { wrapper } = host
+      try {
+        await expandCard(host, 'a')
+        const section = wrapper.getComponent(McpSection)
+        const card = cardOf(host, 'a').element
+        await wrapper.get(addPair).trigger('click')
+        const input = wrapper.get(mcpUrl).element as HTMLInputElement
+        const value = wrapper.findAll(valueInput).at(-1)!.element as HTMLInputElement
+        inputEvent(value, 'draft')
+        if (scenario !== 'same-tick') await nextTick()
+        if (duplicate) await wrapper.findAll('.key-input').at(-1)!.setValue('K')
+        inputEvent(input, pinned ? '   ' : '')
+        const immediate = input.value
+        await nextTick()
+        const current = cardOf(host, 'a')
+        const row = current.findAll(valueInput).at(-1)?.element as HTMLInputElement | undefined
+        const retained = {
+          immediate,
+          url: current.element.querySelector<HTMLInputElement>(mcpUrl)?.value,
+          identity: current.element === card && current.element.querySelector(mcpUrl) === input,
+          remote: current.get('.segmented .chosen').text().includes('Remote'),
+          local: current.find('.mcp-exec-input').exists(),
+          row: row === value,
+          value: row?.value,
+          error: current.find('.kv-editor [role="alert"]').exists(),
+          hint: current.find('[role="status"]').exists(),
+          updates: section.emitted('update:doc')?.length ?? 0,
+        }
+        await shortcut()
+        expect({ ...retained, saves: host.saveConfigFile.mock.calls.length }).toEqual({
+          immediate: url,
+          url,
+          identity: true,
+          remote: true,
+          local: false,
+          row: true,
+          value: 'draft',
+          error: true,
+          hint: true,
+          updates: 0,
+          saves: 0,
+        })
+        await checkBlocked(host, pinned)
+        await wrapper.findAll('.key-input').at(-1)!.setValue('X')
+        await shortcut()
+        const headers = duplicate ? { K: 'v', X: 'draft' } : { X: 'draft' }
+        await expectSaved(host, { mcp: { a: { ...a, headers } } }, pinned)
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
+  it.each(['edit', 'http', 'rename'])(
+    'only a branch change needs a clean card #%#',
+    async (scenario: string): Promise<void> => {
+      const url = 'https://m.example.test/r'
+      const base = { command: ['tool'], other: {} }
+      const a: JsonObject = { url, ...base }
+      if (scenario === 'http') a.type = 'http'
+      const host = await mountConfigDialog({ mcp: { a, b: { type: 'local' } } }, 'mcp')
+      const { wrapper } = host
+      try {
+        await expandCard(host, 'a')
+        await expandCard(host, 'b')
+        const section = wrapper.getComponent(McpSection)
+        const card = () => cardOf(host, 'a')
+        const rename = scenario === 'rename'
+        if (rename) {
+          await card().get('.rename-row input').setValue('b')
+          await card().get('.rename-row input').trigger('blur')
+          expect(card().get('.error').text()).not.toBe('')
+        } else {
+          await card().get(addPair).trigger('click')
+          await card().get(valueInput).setValue('draft')
+        }
+        const next = scenario === 'edit' ? `${url}2` : ''
+        await card().get(mcpUrl).setValue(next)
+        expect(section.emitted('update:doc')?.length ?? 0).toBe(rename ? 0 : 1)
+        expect((card().get(mcpUrl).element as HTMLInputElement).value).toBe(rename ? url : next)
+        expect(card().get('.segmented .chosen').text()).toContain('Remote')
+        await cardOf(host, 'b').findAll('.segmented button')[1]!.trigger('click')
+        expect(cardOf(host, 'b').get('.segmented .chosen').text()).toContain('Remote')
+        await checkBlocked(host)
+        if (rename) {
+          await card().get('.rename-row input').setValue('a')
+        } else {
+          expect((card().get(valueInput).element as HTMLInputElement).value).toBe('draft')
+          await card().get('.key-input').setValue('X')
+        }
+        const expected: JsonObject = { ...base }
+        if (scenario === 'http') expected.type = 'http'
+        else {
+          await card().get(mcpUrl).setValue('')
+          expect(card().get('.segmented .chosen').text()).toContain('Local')
+          expect((card().get('.mcp-exec-input').element as HTMLInputElement).value).toBe('tool')
+        }
+        if (!rename) expected.headers = { X: 'draft' }
+        await shortcut()
+        await expectSaved(host, { mcp: { a: expected, b: { type: 'remote' } } })
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
   it('rechecks the args gate before accepting paste in the same tick', async () => {
     const { wrapper, saveConfigFile } = await mountConfigDialog(
       { mcp: { a: { type: 'local', command: ['tool'] } } },
