@@ -150,7 +150,12 @@ mod cli {
                     "identity" | "registry" | "path" | "desktop" | "menu" | "state" | "work" => error.stage,
                     _ => default,
                 };
-                (code, field, error.code.unwrap_or_default() as u32, Report::default())
+                let mut report = Report::default();
+                if let Some((id, created)) = error.binding() {
+                    report.id = Some(id);
+                    report.created = created;
+                }
+                (code, field, error.code.unwrap_or_default() as u32, report)
             }
         };
         let id = report.id.map_or_else(|| "-".to_owned(), |id| id.to_string());
@@ -194,10 +199,18 @@ mod cli {
         }
 
         #[test]
-        fn fixed_report() {
+        fn fixed_report() -> R<()> {
             let (code, line) = encode("init", Err(invalid()));
             assert_eq!(code, 10);
             assert_eq!(line, "REFMAINT1 cmd=init code=10 field=none id=- created=0 added=0 existed=0 sep=0 desktop=0 menu=0 kept=0 pending=0 os=0");
+
+            let mut error = MaintenanceError::new(ErrorKind::Io, "state");
+            error.path = Some("not for stdout".into());
+            error.code = Some(5);
+            let (code, line) = encode("entries-commit", Err(error));
+            assert_eq!(code, 18);
+            assert_eq!(line, "REFMAINT1 cmd=entries-commit code=18 field=state id=- created=0 added=0 existed=0 sep=0 desktop=0 menu=0 kept=0 pending=0 os=5");
+            Ok(())
         }
     }
 }

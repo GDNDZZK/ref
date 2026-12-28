@@ -1,7 +1,7 @@
 //! Setup owns the PATH write. This ledger only records its explicit acknowledgement.
 
 use std::fs::File;
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -11,8 +11,11 @@ use crate::fs::{self, FileId, Mode, Node};
 use crate::{Digest, ErrorKind, Id, Locked, MaintenanceError, R};
 
 const RECEIPT: &str = "entries.json";
-const SCHEMA: u32 = 1;
-const MAX_RECEIPT: u64 = 64 * 1024;
+const SCHEMA: u32 = 2;
+const FRAME_BYTES: usize = 65536;
+const MAX_FRAMES: usize = 9;
+pub(crate) const RECEIPT_BYTES: u64 = (FRAME_BYTES * MAX_FRAMES + 1) as u64;
+const UNUSED: u8 = b'\t';
 const MAX_LINK: u64 = 1024 * 1024;
 const MENU_DIR: &str = "ref";
 const GUI: &str = "ref-gui.exe";
@@ -22,7 +25,6 @@ pub(crate) enum EntryAction {
     Commit(bool),
     Shortcuts { desktop: bool, menu: bool },
     Read,
-    Remove,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,7 +71,7 @@ impl Kind {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Shortcut {
     kind: Kind,
@@ -80,7 +82,7 @@ pub(crate) struct Shortcut {
     sha256: Digest,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MenuDir {
     path: PathBuf,
@@ -107,8 +109,6 @@ pub(crate) struct EntryReceipt {
     menu_dir: Option<MenuDir>,
     pub(crate) shortcuts: Vec<Shortcut>,
     pub(crate) sealed: bool,
-    #[serde(skip)]
-    pub(crate) kept: u32,
 }
 
 fn invalid() -> MaintenanceError {
@@ -125,7 +125,9 @@ fn retry(same: bool) -> R<()> {
 
 fn at(field: &'static str) -> impl FnOnce(MaintenanceError) -> MaintenanceError {
     move |mut error| {
-        error.stage = field;
+        if error.stage != "state" {
+            error.stage = field;
+        }
         error
     }
 }
@@ -176,6 +178,55 @@ impl EntryReceipt {
             return Err(conflict());
         }
         self.selection = Some(selection);
+        Ok(())
+    }
+
+    pub(crate) fn is_initial(&self) -> bool {
+        !self.committed && self.intent.is_none()
+    }
+
+    // Both snapshots already satisfy validate. Exactly one new fact may appear.
+    fn follows(&self, prev: &Self) -> R<()> {
+        if prev.is_initial() {
+            return self.intent.map(|_| ()).ok_or_else(invalid);
+        }
+        if let Some(intent) = prev.intent {
+            let acknowledged = self.confirmed == intent || self.confirmed == EntryFlags::default();
+            if !self.committed || !acknowledged || self.selection.is_some() {
+                return Err(invalid());
+            }
+            return Ok(());
+        }
+        if prev.sealed || !self.committed || self.confirmed != prev.confirmed {
+            return Err(invalid());
+        }
+        if prev.selection.is_none() {
+            let empty = self.menu_dir.is_none() && self.shortcuts.is_empty();
+            if self.selection.is_none() || !empty || self.sealed {
+                return Err(invalid());
+            }
+            return Ok(());
+        }
+        if self.selection != prev.selection || !self.shortcuts.starts_with(&prev.shortcuts) {
+            return Err(invalid());
+        }
+        // Path equality alone normalizes separators and dot components.
+        for (old, new) in prev.shortcuts.iter().zip(&self.shortcuts) {
+            if old.path.as_os_str() != new.path.as_os_str() {
+                return Err(invalid());
+            }
+        }
+        if let Some(old) = &prev.menu_dir {
+            let new = self.menu_dir.as_ref().ok_or_else(invalid)?;
+            if old != new || old.path.as_os_str() != new.path.as_os_str() {
+                return Err(invalid());
+            }
+        }
+        let directory = prev.menu_dir.is_none() && self.menu_dir.is_some();
+        let links = self.shortcuts.len() - prev.shortcuts.len();
+        if links + usize::from(directory) + usize::from(self.sealed) != 1 {
+            return Err(invalid());
+        }
         Ok(())
     }
 
@@ -247,6 +298,14 @@ struct Envelope {
     install_id: Id,
     receipt: EntryReceipt,
     sha256: Digest,
+    #[serde(skip)]
+    used: usize,
+    #[serde(skip)]
+    torn: bool,
+    #[serde(skip)]
+    app: PathBuf,
+    #[serde(skip)]
+    image_hash: [u8; 32],
 }
 
 impl Envelope {
@@ -255,7 +314,7 @@ impl Envelope {
             .map_err(|_| invalid())?;
         self.sha256 = Digest(Sha256::digest(body).into());
         let bytes = serde_json::to_vec(self).map_err(|_| invalid())?;
-        if bytes.len() as u64 > MAX_RECEIPT {
+        if bytes.len() > FRAME_BYTES - 2 {
             return Err(MaintenanceError::new(ErrorKind::Capacity, "state"));
         }
         Ok(bytes)
@@ -263,38 +322,173 @@ impl Envelope {
 
     fn decode(bytes: &[u8], install: Id, app: &Path) -> R<Self> {
         let mut record: Self = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-        if record.schema != SCHEMA || record.install_id != install || record.encode()? != bytes {
+        if record.schema != SCHEMA || record.install_id != install
+            || record.encode().map_err(|_| invalid())? != bytes
+        {
             return Err(invalid());
         }
         record.receipt.validate(app)?;
         Ok(record)
     }
 
-    fn persist(&mut self, mut file: &File) -> R<()> {
-        let previous = self.sha256;
-        let bytes = self.encode()?;
-        if previous != self.sha256 {
-            file.rewind()?;
-            file.write_all(&bytes)?;
-            file.set_len(bytes.len() as u64)?;
-        }
-        // A retry after an uncertain acknowledgement must still cross the barrier.
-        file.sync_all()?;
-        if read_bytes(file)? != bytes {
+    fn append(&mut self, image: &mut [u8]) -> R<bool> {
+        if self.torn || self.used != 0 && image_hash(image) != self.image_hash {
             return Err(invalid());
         }
+        let previous = self.sha256;
+        let body = self.encode()?;
+        if self.used != 0 && self.sha256 == previous {
+            return Ok(false);
+        }
+        if self.used == MAX_FRAMES {
+            return Err(invalid());
+        }
+        let offset = self.used * FRAME_BYTES;
+        let frame = &mut image[offset..offset + FRAME_BYTES];
+        frame.fill(b' ');
+        frame[0] = if self.used == 0 { b'[' } else { b',' };
+        frame[1..=body.len()].copy_from_slice(&body);
+        frame[FRAME_BYTES - 1] = b'\n';
+        Ok(true)
+    }
+
+    fn persist(&mut self, file: &File) -> R<()> {
+        self.write_image(file).map_err(at("state"))
+    }
+
+    #[cfg(ref_setup_fixture)]
+    fn fixture(&self, case: &str) -> bool {
+        let root = Path::new(env!("REF_SETUP_FIXTURE_ROOT"));
+        self.app == root.join(case).join("ref")
+    }
+
+    fn write_image(&mut self, mut file: &File) -> R<()> {
+        let mut image = if self.used == 0 {
+            reserved_image()
+        } else {
+            read_bytes(file)?
+        };
+        let changed = self.append(&mut image)?;
+        let next = decode_frames(&image, self.install_id, &self.app)?;
+        if changed {
+            let offset = self.used * FRAME_BYTES;
+            let end = if self.used == 0 { image.len() } else { offset + FRAME_BYTES };
+            file.seek(SeekFrom::Start(offset as u64))?;
+            #[cfg(all(test, ref_setup_fixture))]
+            if next.fixture("receipt-full") && next.receipt.selection.is_some() {
+                use windows_sys::Win32::Foundation::ERROR_DISK_FULL;
+                file.write_all(&image[offset..offset + 128])?;
+                return Err(std::io::Error::from_raw_os_error(ERROR_DISK_FULL as i32).into());
+            }
+            file.write_all(&image[offset..end])?;
+        }
+        // A retry after an uncertain acknowledgement must still cross the barrier.
+        #[cfg(ref_setup_fixture)]
+        if next.receipt.committed && next.receipt.selection.is_none() {
+            if next.fixture("commit-sync-twice") || changed && next.fixture("commit-sync-once") {
+                return Err(MaintenanceError::new(ErrorKind::Io, "state"));
+            }
+        }
+        file.sync_all()?;
+        #[cfg(ref_setup_fixture)]
+        if changed && next.receipt.intent.is_some() && next.fixture("plan-reread") {
+            return Err(MaintenanceError::new(ErrorKind::Io, "state"));
+        }
+        if read_bytes(file)? != image {
+            return Err(invalid());
+        }
+        *self = next;
         Ok(())
     }
 }
 
+fn reserved_image() -> Vec<u8> {
+    let mut bytes = vec![UNUSED; FRAME_BYTES * MAX_FRAMES];
+    bytes.push(b']');
+    bytes
+}
+
+fn image_hash(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
 fn read_bytes(mut file: &File) -> R<Vec<u8>> {
-    file.rewind()?;
-    let mut bytes = Vec::new();
-    file.take(MAX_RECEIPT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_RECEIPT {
+    if file.metadata()?.len() != RECEIPT_BYTES {
         return Err(invalid());
     }
+    file.rewind()?;
+    let mut bytes = vec![0; RECEIPT_BYTES as usize];
+    file.read_exact(&mut bytes)?;
     Ok(bytes)
+}
+
+fn unpad(mut bytes: &[u8]) -> &[u8] {
+    while bytes.last() == Some(&b' ') {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    bytes
+}
+
+// Only a sequential prefix followed entirely by untouched reservation can be torn.
+// It never contributes a fact, even if the JSON is complete and only LF is missing.
+fn check_short(frame: &[u8], prev: &Envelope, app: &Path) -> R<()> {
+    if !prev.receipt.committed || prev.receipt.sealed || frame[0] != b',' {
+        return Err(invalid());
+    }
+    let end = frame.iter().position(|b| *b == UNUSED).ok_or_else(invalid)?;
+    let body = &frame[1..end];
+    if frame[end..].iter().any(|b| *b != UNUSED) || body.iter().any(|b| *b < b' ') {
+        return Err(invalid());
+    }
+    let id = prev.install_id;
+    let header = format!(r#"{{"schema":{SCHEMA},"installId":"{id}","receipt":{{"#);
+    let common = header.len().min(body.len());
+    if body[..common] != header.as_bytes()[..common] {
+        return Err(invalid());
+    }
+    match serde_json::from_slice::<Envelope>(body) {
+        Err(e) if e.is_eof() => Ok(()),
+        Err(_) => Err(invalid()),
+        Ok(_) => Envelope::decode(unpad(body), id, app)?.receipt.follows(&prev.receipt),
+    }
+}
+
+fn decode_frames(bytes: &[u8], install: Id, app: &Path) -> R<Envelope> {
+    if bytes.len() as u64 != RECEIPT_BYTES || bytes.last() != Some(&b']') {
+        return Err(invalid());
+    }
+    let mut last: Option<Envelope> = None;
+    let frames = &bytes[..bytes.len() - 1];
+    for (index, frame) in frames.chunks_exact(FRAME_BYTES).enumerate() {
+        if frame[FRAME_BYTES - 1] != b'\n' {
+            let prev = last.as_mut().ok_or_else(invalid)?;
+            if frame.iter().any(|b| *b != UNUSED) {
+                check_short(frame, prev, app)?;
+                prev.torn = true;
+            }
+            if frames[(index + 1) * FRAME_BYTES..].iter().any(|b| *b != UNUSED) {
+                return Err(invalid());
+            }
+            break;
+        }
+        let delimiter = if index == 0 { b'[' } else { b',' };
+        if frame[0] != delimiter {
+            return Err(invalid());
+        }
+        let body = unpad(&frame[1..FRAME_BYTES - 1]);
+        let mut next = Envelope::decode(body, install, app)?;
+        if let Some(prev) = last {
+            next.receipt.follows(&prev.receipt)?;
+        } else if !next.receipt.is_initial() {
+            return Err(invalid());
+        }
+        next.used = index + 1;
+        last = Some(next);
+    }
+    let mut record = last.ok_or_else(invalid)?;
+    record.app = app.into();
+    record.image_hash = image_hash(bytes);
+    Ok(record)
 }
 
 pub(crate) fn initialize(control: &Node, install: Id) -> R<FileId> {
@@ -304,32 +498,72 @@ pub(crate) fn initialize(control: &Node, install: Id) -> R<FileId> {
         install_id: install,
         receipt: EntryReceipt::default(),
         sha256: Digest([0; 32]),
+        used: 0,
+        torn: false,
+        app: control.path().parent().ok_or_else(invalid)?.into(),
+        image_hash: [0; 32],
     };
-    record.persist(node.file()).map_err(at("state"))?;
+    record.persist(node.file())?;
     Ok(node.id())
 }
 
 fn load(root: &Locked, mode: Mode) -> R<(Node, Envelope)> {
     let owner = root.owner();
     let node = owner.checked(RECEIPT, owner.entries, false, mode)?;
-    let record = Envelope::decode(&read_bytes(node.file())?, owner.install_id, &owner.app)?;
+    let record = decode_frames(&read_bytes(node.file())?, owner.install_id, &owner.app)?;
     Ok((node, record))
 }
 
-pub(crate) fn finish(root: &Locked) -> R<()> {
-    let (node, record) = load(root, Mode::Modify).map_err(at("state"))?;
+pub(crate) struct PinnedReceipt {
+    node: Node,
+    pub(crate) receipt: EntryReceipt,
+    pub(crate) digest: Digest,
+}
+
+impl PinnedReceipt {
+    pub(crate) fn remove_links(&self) -> R<u32> {
+        self.receipt.remove_links()
+    }
+
+    pub(crate) fn finish(self) -> R<()> {
+        fs::remove(self.node).map_err(at("state"))
+    }
+}
+
+pub(crate) fn snapshot(root: &Locked, mode: Mode) -> R<PinnedReceipt> {
+    if !matches!(mode, Mode::Read | Mode::SlotWrite | Mode::Modify) {
+        return Err(invalid());
+    }
+    let (node, record) = load(root, mode).map_err(at("state"))?;
     if record.receipt.intent.is_some() {
         return Err(invalid());
     }
-    fs::remove(node).map_err(at("state"))
+    if mode == Mode::SlotWrite {
+        node.file().sync_all().map_err(MaintenanceError::from).map_err(at("state"))?;
+        let bytes = read_bytes(node.file()).map_err(at("state"))?;
+        if image_hash(&bytes) != record.image_hash {
+            return Err(invalid());
+        }
+    }
+    if mode == Mode::Modify {
+        fs::check_movable(&node).map_err(at("state"))?;
+    }
+    Ok(PinnedReceipt {
+        node,
+        receipt: record.receipt,
+        digest: Digest(record.image_hash),
+    })
 }
 
 pub(crate) fn entries(root: &Locked, action: EntryAction) -> R<EntryReceipt> {
     let mode = match action {
-        EntryAction::Read | EntryAction::Remove => Mode::Read,
+        EntryAction::Read => Mode::Read,
         _ => Mode::SlotWrite,
     };
     let (node, mut record) = load(root, mode).map_err(at("state"))?;
+    if mode == Mode::SlotWrite && record.torn {
+        return Err(invalid());
+    }
     let file = node.file();
     match action {
         EntryAction::Read => return Ok(record.receipt),
@@ -339,12 +573,8 @@ pub(crate) fn entries(root: &Locked, action: EntryAction) -> R<EntryReceipt> {
             record.install_links(root, file, Selection { desktop, menu })?;
             return Ok(record.receipt);
         }
-        EntryAction::Remove => {
-            record.receipt.kept = record.receipt.remove_links()?;
-            return Ok(record.receipt);
-        }
     }
-    record.persist(file).map_err(at("state"))?;
+    record.persist(file)?;
     Ok(record.receipt)
 }
 
@@ -360,7 +590,7 @@ impl Envelope {
     fn install_links(&mut self, root: &Locked, file: &File, selected: Selection) -> R<()> {
         self.receipt.select(selected)?;
         if !self.receipt.sealed {
-            self.persist(file).map_err(at("state"))?;
+            self.persist(file)?;
         }
         // Keep all three objects pinned through the final group acknowledgement.
         let mut pins = Vec::new();
@@ -382,7 +612,7 @@ impl Envelope {
             }
         }
         self.receipt.sealed = true;
-        self.persist(file).map_err(at("state"))
+        self.persist(file)
     }
 
     fn menu_dir(&mut self, file: &File) -> R<Node> {
@@ -777,6 +1007,10 @@ mod tests {
             install_id: INSTALL,
             receipt,
             sha256: Digest([0; 32]),
+            used: 0,
+            torn: false,
+            app: APP.into(),
+            image_hash: [0; 32],
         }
     }
 
@@ -886,6 +1120,229 @@ mod tests {
             id: file_id(id),
             sha256: Digest([id; 32]),
         }
+    }
+
+    fn decode_image(image: &[u8]) -> R<Envelope> {
+        decode_frames(image, INSTALL, Path::new(APP))
+    }
+
+    fn advance(image: &mut [u8], record: &mut Envelope) -> R<()> {
+        let used = record.used;
+        let prefix = image[..used * FRAME_BYTES].to_owned();
+        assert!(record.append(image)?);
+        assert_eq!(prefix, &image[..used * FRAME_BYTES]);
+        *record = decode_image(image)?;
+        assert_eq!(record.used, used + 1);
+        assert!(!record.torn);
+        assert!(!record.append(image)?);
+        Ok(())
+    }
+
+    fn sequence(selected: Selection, plan: EntryFlags, added: bool) -> R<Vec<u8>> {
+        let mut image = reserved_image();
+        let mut record = envelope(EntryReceipt::default());
+        advance(&mut image, &mut record)?;
+        assert!(record.receipt.is_initial());
+        record.receipt.plan(plan)?;
+        advance(&mut image, &mut record)?;
+        assert_eq!(record.receipt.intent, Some(plan));
+        assert!(record.receipt.remove_links().is_err());
+        record.receipt.commit(added)?;
+        advance(&mut image, &mut record)?;
+        assert!(!record.receipt.is_initial());
+        assert_eq!(record.receipt.confirmed, if added { plan } else { EntryFlags::default() });
+        record.receipt.select(selected)?;
+        advance(&mut image, &mut record)?;
+        if selected.desktop {
+            let mut desktop = menu_link(Kind::Desktop, 5);
+            desktop.path = r"C:\desktop\ref.lnk".into();
+            desktop.parent = file_id(6);
+            record.receipt.shortcuts.push(desktop);
+            advance(&mut image, &mut record)?;
+        }
+        if selected.menu {
+            record.receipt.menu_dir = Some(MenuDir {
+                path: r"C:\menu\ref".into(),
+                parent: file_id(1),
+                id: file_id(2),
+                created: added,
+            });
+            advance(&mut image, &mut record)?;
+            for (kind, id) in [(Kind::Menu, 3), (Kind::Folder, 4)] {
+                record.receipt.shortcuts.push(menu_link(kind, id));
+                advance(&mut image, &mut record)?;
+            }
+        }
+        record.receipt.sealed = true;
+        advance(&mut image, &mut record)?;
+        Ok(image)
+    }
+
+    #[test]
+    fn bounded_frames() -> R<()> {
+        let options = [NONE, Selection { desktop: true, ..NONE },
+            Selection { menu: true, ..NONE }, Selection { desktop: true, menu: true }];
+        for selected in options {
+            for (plan, added) in [(EntryFlags::default(), false), (ADDED, true), (ADDED, false)] {
+                let image = sequence(selected, plan, added)?;
+                let expected = 5 + usize::from(selected.desktop) + 3 * usize::from(selected.menu);
+                let frames: Vec<Envelope> = serde_json::from_slice(&image).unwrap();
+                assert_eq!(frames.len(), expected);
+                let record = decode_image(&image)?;
+                assert_eq!(record.used, expected);
+                assert_eq!(record.receipt.desktop(), selected.desktop);
+                assert_eq!(record.receipt.menu(), selected.menu);
+                assert!(record.receipt.sealed);
+            }
+        }
+        let mut oversized = envelope(EntryReceipt::default());
+        let mut link = menu_link(Kind::Desktop, 9);
+        link.path = "x".repeat(FRAME_BYTES).into();
+        oversized.receipt.shortcuts.push(link);
+        assert_eq!(oversized.encode().unwrap_err().kind, ErrorKind::Capacity);
+        Ok(())
+    }
+
+    fn rejected(image: &[u8]) {
+        let error = decode_image(image).err().expect("invalid receipt accepted");
+        assert_eq!((error.kind, error.stage), (ErrorKind::NeedsRecovery, "state"));
+    }
+
+    fn replace_last(image: &[u8], count: usize, change: impl FnOnce(&mut Envelope)) -> R<Vec<u8>> {
+        let mut copy = image.to_owned();
+        let end = count * FRAME_BYTES;
+        copy[end..MAX_FRAMES * FRAME_BYTES].fill(UNUSED);
+        let mut record = decode_image(&copy)?;
+        change(&mut record);
+        let body = record.encode()?;
+        let slot = &mut copy[end - FRAME_BYTES + 1..end - 1];
+        slot.fill(b' ');
+        slot[..body.len()].copy_from_slice(&body);
+        Ok(copy)
+    }
+
+    fn check_interruptions(image: &[u8], index: usize) -> R<()> {
+        let start = index * FRAME_BYTES;
+        let mut cut = image.to_owned();
+        cut[start..MAX_FRAMES * FRAME_BYTES].fill(UNUSED);
+        let before = decode_image(&cut)?;
+        let body = unpad(&image[start..start + FRAME_BYTES - 1]);
+        for len in [1, 12, body.len() / 2, body.len() - 1, body.len(), FRAME_BYTES - 1] {
+            let range = start..start + len;
+            cut[range.clone()].copy_from_slice(&image[range]);
+            if !before.receipt.committed {
+                rejected(&cut);
+                continue;
+            }
+            let mut lower = decode_image(&cut)?;
+            assert!(lower.torn);
+            assert_eq!(lower.used, index);
+            assert_eq!(lower.sha256, before.sha256);
+            assert_ne!(lower.image_hash, before.image_hash);
+            assert!(lower.append(&mut cut).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interrupt_receipt() -> R<()> {
+        let both = Selection { desktop: true, menu: true };
+        let image = sequence(both, ADDED, true)?;
+        assert_eq!(decode_image(&image)?.used, MAX_FRAMES);
+        rejected(&reserved_image());
+        rejected(&envelope(EntryReceipt::default()).encode()?);
+        for index in 1..MAX_FRAMES {
+            check_interruptions(&image, index)?;
+            rejected(&image[..index * FRAME_BYTES]);
+        }
+        rejected(&replace_last(&image, 1, |r| r.schema = 1)?);
+        rejected(&replace_last(&image, 4, |r| r.install_id = Id([9; 16]))?);
+        rejected(&replace_last(&image, 4, |r| r.receipt.confirmed.sep = false)?);
+        rejected(&replace_last(&image, 7, |r| r.receipt.menu_dir.as_mut().unwrap().parent = file_id(8))?);
+        rejected(&replace_last(&image, 8, |r| r.receipt.shortcuts[0].parent = file_id(8))?);
+        let mut bad = image.clone();
+        *bad.last_mut().unwrap() = b' ';
+        rejected(&bad);
+        let range = 3 * FRAME_BYTES..4 * FRAME_BYTES;
+        for byte in [0, UNUSED] {
+            bad.clone_from(&image);
+            bad[range.clone()].fill(byte);
+            rejected(&bad);
+        }
+        bad.clone_from(&image);
+        bad.copy_within(FRAME_BYTES..2 * FRAME_BYTES, 3 * FRAME_BYTES);
+        rejected(&bad);
+        bad.clone_from(&image);
+        bad.copy_within(4 * FRAME_BYTES..5 * FRAME_BYTES, 3 * FRAME_BYTES);
+        rejected(&bad);
+        let mut short = sequence(NONE, ADDED, true)?;
+        short[5 * FRAME_BYTES] = b',';
+        rejected(&short);
+        let end = 4 * FRAME_BYTES;
+        short[end..MAX_FRAMES * FRAME_BYTES].fill(UNUSED);
+        let hash = unpad(&short[..end - 1]).len() - 3;
+        short[hash] = if short[hash] == b'0' { b'1' } else { b'0' };
+        rejected(&short);
+        short[end - 1] = UNUSED;
+        rejected(&short);
+        short[hash..end].fill(UNUSED);
+        short[hash - 1] = b'\n';
+        rejected(&short);
+        short[hash - 1] = b'"';
+        short[hash] = b'!';
+        rejected(&short);
+        #[cfg(ref_setup_fixture)]
+        interrupt_file()?;
+        Ok(())
+    }
+
+    #[cfg(ref_setup_fixture)]
+    fn interrupt_file() -> R<()> {
+        let parent = directory(Path::new(env!("REF_SETUP_FIXTURE_ROOT")))?;
+        for case in ["plan-reread", "commit-sync-once", "commit-sync-twice", "receipt-full"] {
+            let name = format!("receipt-{:032x}.tmp", rand::random::<u128>());
+            let node = fs::create(&parent, &name, false)?;
+            let id = node.id();
+            let mut record = envelope(EntryReceipt::default());
+            record.app = parent.path().join(case).join("ref");
+            record.persist(node.file())?;
+            record.receipt.plan(ADDED)?;
+            if case != "plan-reread" {
+                record.persist(node.file())?;
+                record.receipt.commit(true)?;
+            }
+            let full = case == "receipt-full";
+            if full {
+                record.persist(node.file())?;
+                record.receipt.select(NONE)?;
+            }
+            let before = read_bytes(node.file())?;
+            let error = at("menu")(record.persist(node.file()).unwrap_err());
+            assert_eq!(error.stage, "state");
+            assert_eq!(error.kind, if full { ErrorKind::Capacity } else { ErrorKind::Io });
+            drop(node);
+
+            let path = parent.path().join(name);
+            let reopened = fs::open(&path, Mode::SlotWrite)?.ok_or_else(invalid)?;
+            assert_eq!(reopened.id(), id);
+            let after = read_bytes(reopened.file())?;
+            let prefix = record.used * FRAME_BYTES;
+            assert_eq!(before[..prefix], after[..prefix]);
+            let mut retry = decode_frames(&after, INSTALL, &record.app)?;
+            assert_eq!(retry.torn, full);
+            let result = retry.persist(reopened.file());
+            match case {
+                "receipt-full" => assert_eq!(result.unwrap_err().kind, ErrorKind::NeedsRecovery),
+                "commit-sync-twice" => assert_eq!(result.unwrap_err().kind, ErrorKind::Io),
+                _ => result?,
+            }
+            assert_eq!(read_bytes(reopened.file())?, after);
+            drop(reopened);
+            let cleanup = fs::open(&path, Mode::Modify)?.ok_or_else(invalid)?;
+            assert_eq!(cleanup.id(), id);
+            fs::remove(cleanup)?;
+        }
+        Ok(())
     }
 
     #[test]

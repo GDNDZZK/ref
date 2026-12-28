@@ -14,7 +14,7 @@ pub enum Decision {
     Cancelled,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Outcome {
     pub tx_id: Id,
@@ -26,7 +26,7 @@ pub struct Outcome {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct FileRec {
+pub(crate) struct FileRec {
     id: FileId,
     bytes: u64,
     sha256: Digest,
@@ -71,7 +71,7 @@ impl Item {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Manifest {
     generation: u64,
@@ -80,7 +80,7 @@ pub(crate) struct Manifest {
 }
 
 impl Manifest {
-    fn version(&self) -> &str {
+    pub(crate) fn version(&self) -> &str {
         &self.spec.display_version
     }
 
@@ -119,7 +119,7 @@ struct Op {
     absent: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Txn {
     pub tx_id: Id,
@@ -162,39 +162,250 @@ impl Txn {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) enum Garbage {
+    Switch(Txn),
+    Stage(Txn),
+    Helper { tx_id: Id, directory: FileId, updater: FileRec },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Removal {
+    confirmed: entries::EntryFlags,
+    digest: Digest,
+}
+
+fn prove(ok: bool) -> R<()> {
+    if ok { Ok(()) } else { Err(recovery()) }
+}
+
+impl Txn {
+    fn helper(&self) -> Option<Garbage> {
+        Some(Garbage::Helper {
+            tx_id: self.tx_id, directory: self.directory?, updater: self.updater.clone()?,
+        })
+    }
+
+    fn cached(&self) -> bool {
+        self.archive.as_ref().is_some_and(|f| f.sha256 == self.spec.archive_sha256)
+            && self.new.is_none() && self.candidate.is_none()
+    }
+
+    fn validate(&self, current: Option<&Manifest>, committed: bool) -> R<()> {
+        self.spec.validate()?;
+        prove(self.tx_id.0 != [0; 16] && self.spec.target == TARGET
+            && self.generation < u64::MAX && self.new.is_some() == self.old.is_some()
+            && (self.new.is_none() || self.archive.is_some())
+            && (self.archive.is_none() || self.directory.is_some()))?;
+        let mut prior;
+        let (old, candidate) = if committed {
+            // The commit consumed candidate. Reconstruct O's items only for checking plan(O,N).
+            let new = current.ok_or_else(recovery)?;
+            prove(self.candidate.is_none())?;
+            prior = new.clone();
+            prior.generation = self.generation;
+            for op in &self.ops {
+                if let Some(item) = &op.before {
+                    prior.items.insert(op.path.clone(), item.clone());
+                } else {
+                    prior.items.remove(&op.path);
+                }
+            }
+            if self.generation == 0 { prove(prior.items.is_empty())? } else { prior.validate()? }
+            ((self.generation > 0).then_some(&prior), Some(new))
+        } else {
+            prove(current.map_or(0, |m| m.generation) == self.generation
+                && current.is_none_or(|m| self.old_display == m.version()))?;
+            (current, self.candidate.as_ref())
+        };
+        prove((self.generation == 0) == (self.old_display == self.spec.display_version))?;
+        let mut ids = HashSet::new();
+        if let Some(m) = old { ids.extend(m.items.values().map(Item::id)) }
+        for id in [self.directory, self.new, self.old, self.archive.as_ref().map(|a| a.id),
+            self.updater.as_ref().map(|u| u.id)].into_iter().flatten() {
+            prove(ids.insert(id))?;
+        }
+        prove(self.ops.len() <= 2 * package::MAX_ENTRIES
+            && self.ops.windows(2).all(|p| p[0].path < p[1].path))?;
+        for op in &self.ops {
+            let before = old.and_then(|m| m.items.get(&op.path));
+            prove(self.new.is_some() && before == op.before.as_ref() && op.before != op.after
+                && (!op.absent || (op.after.is_none() && candidate.is_some())))?;
+            if let Some(item) = &op.after { prove(ids.insert(item.id()))? }
+        }
+        let Some(new) = candidate else { return prove(self.updater.is_none()) };
+        new.validate()?;
+        prove(new.generation == self.generation + 1 && new.spec == self.spec && self.new.is_some()
+            && self.archive.as_ref().is_some_and(|a| a.sha256 == self.spec.archive_sha256))?;
+        if let Some(old) = old {
+            let updater = self.updater.as_ref().ok_or_else(recovery)?;
+            let Some(Item::File(server)) = old.items.get(&fs::parse_rel("ref-server.exe")?)
+                else { return Err(recovery()) };
+            prove(server.sha256 == updater.sha256 && server.bytes == updater.bytes)?;
+        } else {
+            prove(self.updater.is_none())?;
+        }
+        let expected = plan(old, new)?;
+        prove(expected.len() == self.ops.len() && expected.iter().zip(&self.ops).all(|(a, b)|
+            a.path == b.path && a.before == b.before && a.after == b.after))
+    }
+
+    fn extends(&self, prev: &Txn) -> bool {
+        if prev.candidate.is_some() { return false }
+        // The final candidate may only annotate a complete, already journaled batch.
+        if self.candidate.is_some() && (prev.ops.len() != self.ops.len() || prev.new.is_none()) {
+            return false;
+        }
+        let archive_matches = match (&prev.archive, &self.archive) {
+            (None, _) => true,
+            (Some(old), Some(new)) => old == new || (old.bytes == 0 && old.id == new.id && prev.new.is_none()),
+            _ => false,
+        };
+        self.tx_id == prev.tx_id && self.spec == prev.spec && self.generation == prev.generation
+            && self.old_display == prev.old_display && archive_matches
+            && prev.directory.is_none_or(|id| self.directory == Some(id))
+            && prev.old.is_none_or(|id| self.old == Some(id))
+            && prev.new.is_none_or(|id| self.new == Some(id))
+            && self.ops.len() >= prev.ops.len() && prev.ops.iter().zip(&self.ops).all(|(a, b)|
+                a.path == b.path && a.before == b.before && a.after == b.after)
+    }
+}
+
 impl State {
+    pub(crate) fn ready(&self) -> bool {
+        self.phase == Phase::Ready && matches!(self.garbage, None | Some(Garbage::Helper { .. }))
+    }
+
     pub(crate) fn validate(&self) -> R<()> {
+        use Phase::*;
+        prove(self.install_id.0 != [0; 16] && self.seq != 0)?;
+        if self.seq <= 2 {
+            let mut initial = State::initial(self.install_id);
+            initial.seq = self.seq;
+            return prove(*self == initial);
+        }
+        let removing = matches!(self.phase, Removing | RemovedPayload);
+        let decided = matches!(self.phase, Committed | RolledBack);
+        let preparing = matches!(self.phase, Installing | Preparing);
+        let active = self.pending.is_some() as u8 + self.cache.is_some() as u8 + self.garbage.is_some() as u8;
+        prove(active <= 1 && self.removal.is_some() == removing && (!removing || active == 0))?;
+        if let Some(r) = self.removal {
+            prove(r.confirmed.added || r.confirmed == entries::EntryFlags::default())?;
+        }
         if let Some(m) = &self.current {
             m.validate()?;
+            let last = self.last.as_ref().ok_or_else(recovery)?;
+            let version = if last.decision == Decision::Committed { &last.to_version } else { &last.from_version };
+            prove(self.phase != Installing && version == m.version()
+                && (!self.entry_open || (m.generation == 1 && last.decision == Decision::Committed)))?;
+        } else {
+            prove(!self.entry_open && !matches!(self.phase, Ready | Preparing | Committed))?;
         }
-        let mut ids = HashSet::new();
-        for tx in [&self.pending, &self.garbage, &self.cache].into_iter().flatten() {
-            ensure(ids.insert(tx.tx_id) && tx.spec.target == TARGET)?;
-            tx.spec.validate()?;
-            if let Some(m) = &tx.candidate {
-                m.validate()?;
-                ensure(m.spec == tx.spec && tx.generation.checked_add(1) == Some(m.generation))?;
-            }
-            let mut paths = BTreeSet::new();
-            for op in &tx.ops {
-                ensure(paths.insert(op.path.clone()) && (op.before.is_some() || op.after.is_some())
-                    && (!op.absent || op.after.is_none()))?;
-            }
+        if let Some(last) = &self.last {
+            prove(last.tx_id.0 != [0; 16] && last.failure.is_none() == (last.decision == Decision::Committed)
+                && !last.from_version.is_empty() && !last.to_version.is_empty()
+                && last.from_version.len() < 128 && last.to_version.len() < 128)?;
         }
-        match self.phase {
-            Phase::Installing => ensure(self.current.is_none()),
-            Phase::Preparing => ensure(self.current.is_some() && self.pending.is_some()),
-            Phase::Prepared => {
+        prove(!matches!(self.phase, Preparing | Prepared) || self.pending.is_some())?;
+        if let Some(tx) = &self.pending {
+            prove(!self.entry_open && (preparing || (self.phase == Prepared && tx.candidate.is_some()))
+                && self.last.as_ref().is_none_or(|o| o.tx_id != tx.tx_id))?;
+            tx.validate(self.current.as_ref(), false)?;
+        }
+        if let Some(tx) = &self.cache {
+            prove(self.phase == Ready && !self.entry_open && tx.cached()
+                && self.last.as_ref().is_none_or(|o| o.tx_id != tx.tx_id))?;
+            tx.validate(self.current.as_ref(), false)?;
+        }
+        if decided { prove(matches!(self.garbage, Some(Garbage::Switch(_))))? }
+        let Some(debt) = &self.garbage else { return Ok(()) };
+        prove(decided || matches!(self.phase, Ready | Installing))?;
+        match debt {
+            Garbage::Switch(tx) => {
+                let last = self.last.as_ref().ok_or_else(recovery)?;
+                let committed = last.decision == Decision::Committed;
+                prove(last.decision != Decision::Cancelled && (committed || tx.candidate.is_some())
+                    && *last == tx.outcome(last.decision, last.failure.clone())
+                    && (!decided || (self.phase == Committed) == committed)
+                    && self.entry_open == (committed && tx.generation == 0))?;
+                tx.validate(self.current.as_ref(), committed)
+            }
+            Garbage::Stage(tx) => {
+                prove(!self.entry_open)?;
+                if let Some(last) = &self.last {
+                    prove(if last.tx_id == tx.tx_id {
+                        *last == tx.outcome(Decision::Cancelled, last.failure.clone())
+                    } else { tx.cached() })?;
+                }
+                tx.validate(self.current.as_ref(), false)
+            }
+            Garbage::Helper { tx_id, .. } => prove(self.phase == Ready && !self.entry_open
+                && self.last.as_ref().is_some_and(|o| o.tx_id == *tx_id)),
+        }
+    }
+
+    // Start from the whole prior frame. Only fields named by this edge may change.
+    pub(crate) fn follows(&self, prev: &State) -> R<()> {
+        use Phase::*;
+        prove(prev.seq.checked_add(1) == Some(self.seq))?;
+        let mut next = prev.clone();
+        next.seq = self.seq;
+        next.phase = self.phase;
+        match (prev.phase, self.phase) {
+            (Installing, Installing) if prev.seq == 1 => {}
+            (Installing | Preparing, Prepared) => prove(prev.pending.is_some())?,
+            (Prepared, Committed | RolledBack) => {
+                let mut tx = next.pending.take().ok_or_else(recovery)?;
+                if self.phase == Committed {
+                    next.current = tx.candidate.take();
+                    next.entry_open = tx.generation == 0;
+                }
+                next.garbage = Some(Garbage::Switch(tx));
+                next.last.clone_from(&self.last);
+            }
+            (Committed | RolledBack, Ready | Installing) => {}
+            (Preparing, Ready) | (Installing, Installing) if prev.pending.is_some() && self.pending.is_none() => {
+                let tx = next.pending.take().ok_or_else(recovery)?;
+                if self.cache.is_some() {
+                    next.cache = Some(tx);
+                } else {
+                    if prev.phase == Preparing {
+                        next.last = Some(tx.outcome(Decision::Cancelled, Some("preparation interrupted".into())));
+                    }
+                    next.garbage = Some(Garbage::Stage(tx));
+                }
+            }
+            (Preparing, Preparing) | (Installing, Installing) | (Ready, Preparing) if self.pending.is_some() => {
                 let tx = self.pending.as_ref().ok_or_else(recovery)?;
-                ensure(tx.candidate.is_some() && tx.old.is_some() && tx.new.is_some()
-                    && self.current.as_ref().map_or(0, |m| m.generation) == tx.generation)
+                if let Some(prior) = &prev.pending {
+                    prove(tx.extends(prior))?;
+                } else if let Some(cache) = next.cache.take() {
+                    prove(cache == *tx)?;
+                } else {
+                    prove(tx.directory.is_none() && (prev.phase == Ready || prev.seq == 2))?;
+                }
+                next.pending = Some(tx.clone());
             }
-            Phase::Committed | Phase::RolledBack => ensure(self.garbage.is_some()
-                && self.pending.is_none() && self.last.is_some()),
-            Phase::Ready => ensure(self.current.is_some() && self.pending.is_none()),
-            Phase::Removing | Phase::RemovedPayload => ensure(self.pending.is_none()
-                && self.garbage.is_none() && self.cache.is_none()),
+            (Ready, Ready) | (Installing, Installing) => {
+                if let Some(cache) = next.cache.take() {
+                    next.garbage = Some(Garbage::Stage(cache));
+                } else if let Some(debt) = next.garbage.take() {
+                    if self.garbage.is_some() {
+                        let (Garbage::Switch(tx) | Garbage::Stage(tx)) = debt else { return Err(recovery()) };
+                        next.garbage = tx.helper();
+                    }
+                } else {
+                    prove(next.entry_open)?;
+                    next.entry_open = false;
+                }
+            }
+            (Ready | Installing, Removing) => next.removal = self.removal,
+            (Removing, RemovedPayload) => {}
+            _ => return Err(recovery()),
         }
+        prove(*self == next)
     }
 }
 
@@ -241,7 +452,8 @@ fn verified(node: Option<Node>, item: &Item, path: &Rel) -> R<Node> {
     Err(conflict(path))
 }
 
-fn verify_tree(root: &Locked, m: &Manifest, ops: &[Op], forward: bool) -> R<()> {
+fn verify_tree(root: &Locked, m: &Manifest, ops: &[Op], forward: bool) -> R<Vec<Node>> {
+    let mut pinned = Vec::with_capacity(m.items.len());
     for (path, item) in &m.items {
         let actual = product(root, m, path, Mode::Read)?;
         if !forward && ops.iter().any(|op| op.path == *path && op.absent) {
@@ -249,7 +461,7 @@ fn verify_tree(root: &Locked, m: &Manifest, ops: &[Op], forward: bool) -> R<()> 
                 return Err(conflict(path));
             }
         } else {
-            verified(actual, item, path)?;
+            pinned.push(verified(actual, item, path)?);
         }
     }
     for op in ops {
@@ -259,7 +471,7 @@ fn verify_tree(root: &Locked, m: &Manifest, ops: &[Op], forward: bool) -> R<()> 
             return Err(conflict(&op.path));
         }
     }
-    Ok(())
+    Ok(pinned)
 }
 
 /// Union of two signed-off manifests, not an enumeration of the installation directory.
@@ -309,16 +521,12 @@ fn diff(root: &Locked, old: Option<&Manifest>, new: &Manifest) -> R<Vec<Op>> {
 }
 
 pub fn current_version(owner: &Identity) -> R<String> {
-    let state = store::read(owner, false)?;
-    let version = state.current()?.version();
-    ensure(store::Key::existing(false)?.display()? == version)?;
-    Ok(version.into())
+    Ok(store::runnable(owner)?.current()?.version().into())
 }
 
 pub fn last(owner: &Identity) -> R<Option<Outcome>> {
     ensure(identity(&owner.app)? == *owner)?;
-    store::guard(owner)?;
-    Ok(store::read(owner, false)?.last)
+    Ok(store::runnable(owner)?.last)
 }
 
 pub struct Workspace {
@@ -376,14 +584,22 @@ fn next_workspace(root: &Locked, state: &mut State, spec: &PackageSpec) -> R<Wor
     result
 }
 
-pub fn begin(root: &Locked, spec: &PackageSpec) -> R<Workspace> {
-    let mut state = load(root)?;
-    ensure(state.phase == Phase::Ready)?;
-    if state.garbage.is_some() {
-        collect(root)?;
-        state = load(root)?;
-        if state.garbage.is_some() { return Err(recovery()) }
+fn check_update(state: &State) -> R<()> {
+    if state.entry_open {
+        return Err(MaintenanceError::new(ErrorKind::NeedsRecovery, "finish Setup entry registration"));
     }
+    prove(state.phase == Phase::Ready)
+}
+
+pub fn update_allowed(owner: &Identity) -> R<()> {
+    ensure(identity(&owner.app)? == *owner)?;
+    check_update(&store::runnable(owner)?)
+}
+
+pub fn begin(root: &Locked, spec: &PackageSpec) -> R<Workspace> {
+    let mut state = store::resync(root)?;
+    check_update(&state)?;
+    if !collect_inner(root, &mut state)?.is_empty() { return Err(helper_busy()) }
     if state.cache.as_ref().is_some_and(|tx| tx.spec != *spec) {
         evict_cache(root, &mut state)?;
     }
@@ -399,13 +615,15 @@ fn inspect_work(root: &Locked, state: &mut State, work: &Workspace) -> R<Package
     if !work.cached {
         file.sync_all()?;
     }
+    // A cache hit is already pinned and authenticated; never rewrite its receipt.
+    if !work.cached {
+        tx.archive = Some(FileRec::from_node(&work.node)?);
+        state.pending = Some(tx.clone());
+        persist(root, state)?;
+    }
     if file.metadata()?.len() > package::MAX_ARCHIVE_BYTES {
         return Err(MaintenanceError::new(ErrorKind::InvalidPackage, "archive"));
     }
-    // Record an incomplete or corrupt download by its actual digest before rejecting it.
-    tx.archive = Some(FileRec::from_node(&work.node)?);
-    state.pending = Some(tx.clone());
-    persist(root, state)?;
     package::inspect(file, &tx.spec)
 }
 
@@ -447,13 +665,16 @@ fn budget(pkg: &Package, prior: Option<&Manifest>) -> R<u64> {
     let mut upper = State::initial(Id([0; 16]));
     upper.seq = u64::MAX;
     upper.current = prior.cloned();
-    upper.pending = Some(Txn {
+    let tx = Txn {
         tx_id: Id([0; 16]), generation: u64::MAX, spec: pkg.spec.clone(),
         old_display: prior.map_or(pkg.spec.display_version.as_str(), Manifest::version).into(),
         directory: Some(wide), new: Some(wide), old: Some(wide),
         archive: Some(placeholder.clone()), updater: Some(placeholder),
         candidate: Some(candidate), ops,
-    });
+    };
+    upper.last = Some(tx.outcome(Decision::RolledBack, Some(String::new())));
+    upper.garbage = Some(Garbage::Switch(tx));
+    upper.removal = Some(Removal { confirmed: entries::EntryFlags::default(), digest: Digest([0; 32]) });
     store::check_budget(&upper)?;
     stage_bytes(pkg.files.iter().map(|f| f.bytes).sum(), prior)
 }
@@ -516,6 +737,8 @@ fn stage(root: &Locked, state: &mut State, work: &Workspace, pkg: &Package) -> R
             None
         };
         tx.ops.push(Op { path, before: prior.cloned(), after, absent: false });
+        #[cfg(ref_setup_fixture)]
+        fixture_boundary("stage", index);
         if tx.ops.len() % 64 == 0 {
             state.pending = Some(tx.clone());
             persist(root, state)?;
@@ -542,6 +765,7 @@ pub fn prepare(root: &Locked, work: Workspace) -> R<PathBuf> {
     ensure(state.phase == Phase::Preparing)?;
     let pkg = inspect_work(root, &mut state, &work)?;
     let mut tx = stage(root, &mut state, &work, &pkg)?;
+    check_moves(root, &state, &tx, Mode::Read)?;
     let old = state.current()?;
     let path = fs::parse_rel("ref-server.exe")?;
     let Some(Item::File(expected)) = old.items.get(&path) else { return Err(recovery()) };
@@ -614,6 +838,157 @@ fn move_item(node: Node, target: &Node, name: &str, item: &Item, path: &Rel) -> 
     Ok(())
 }
 
+fn check_moves(root: &Locked, state: &State, tx: &Txn, mode: Mode) -> R<()> {
+    let new = tx.candidate.as_ref().ok_or_else(recovery)?;
+    let new_area = tx.area(root, true)?;
+    let old_area = tx.area(root, false)?;
+    for i in positions(&tx.ops, false) {
+        let op = &tx.ops[i];
+        let old = state.current()?;
+        let item = op.before.as_ref().ok_or_else(recovery)?;
+        let source = verified(product(root, old, &op.path, mode)?, item, &op.path)?;
+        fs::check_movable(&source)?;
+        fs::can_add(&old_area, false)?;
+        fs::can_add(&parent(root, old, &op.path)?.ok_or_else(recovery)?, false)?;
+    }
+    for i in positions(&tx.ops, true) {
+        let op = &tx.ops[i];
+        let item = op.after.as_ref().ok_or_else(recovery)?;
+        let source = verified(slot(&new_area, i, mode)?, item, &op.path)?;
+        fs::check_movable(&source)?;
+        let target = match parent(root, new, &op.path)? {
+            Some(node) => node,
+            None => {
+                let path = fs::parse_rel(parents(&op.path).last().ok_or_else(recovery)?)?;
+                let j = tx.ops.binary_search_by(|op| op.path.cmp(&path)).map_err(|_| recovery())?;
+                let expected = new.items.get(&path).ok_or_else(recovery)?;
+                verified(slot(&new_area, j, Mode::Read)?, expected, &path)?
+            }
+        };
+        fs::can_add(&target, source.is_dir())?;
+        fs::can_add(&new_area, source.is_dir())?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Prepared,
+    Before,
+    After,
+    ClearNew,
+    ClearOld,
+}
+
+impl Layout {
+    fn cleaning(self) -> bool {
+        matches!(self, Self::ClearOld | Self::ClearNew)
+    }
+
+    fn permits(self, new: bool) -> bool {
+        match self {
+            Self::Prepared => true,
+            Self::Before | Self::ClearNew => new,
+            Self::After | Self::ClearOld => !new,
+        }
+    }
+}
+
+fn work_proof(ok: bool) -> R<()> {
+    prove(ok).map_err(field("work"))
+}
+
+fn verify_area(dir: &Node, tx: &Txn, layout: Layout, new: bool) -> R<()> {
+    let (name, id) = if new { ("new", tx.new) } else { ("old", tx.old) };
+    let Some(area) = fs::open(&dir.path().join(name), Mode::Read)? else {
+        return work_proof(id.is_none() || layout.cleaning());
+    };
+    work_proof(area.is_dir() && Some(area.id()) == id)?;
+    if !layout.permits(new) { return work_proof(area.empty()?) }
+    let mut allowed = Vec::new();
+    for i in positions(&tx.ops, new) {
+        let op = &tx.ops[i];
+        let item = if new { &op.after } else { &op.before };
+        allowed.push(i.to_string());
+        let Some(node) = slot(&area, i, Mode::Read)? else {
+            work_proof(layout.cleaning() || layout == Layout::Prepared)?;
+            continue;
+        };
+        work_proof(item.as_ref().ok_or_else(recovery)?.matches(&node)?
+            && (!node.is_dir() || node.empty()?))?;
+    }
+    let allowed: Vec<_> = allowed.iter().map(String::as_str).collect();
+    work_proof(fs::only_children(&area, &allowed)?)
+}
+
+fn verify_work(root: &Locked, tx: &Txn, layout: Layout) -> R<()> {
+    let Some(dir) = fs::open(&tx.path(root), Mode::Read)? else {
+        return work_proof(tx.directory.is_none() || layout.cleaning());
+    };
+    work_proof(dir.is_dir() && Some(dir.id()) == tx.directory)?;
+    work_proof(fs::only_children(&dir, &["old", "new", "package.zip", "updater.exe"])?)?;
+    for (name, expected) in [("package.zip", &tx.archive), ("updater.exe", &tx.updater)] {
+        match fs::open(&dir.path().join(name), Mode::Read)? {
+            Some(node) => work_proof(match expected { Some(f) => f.matches(&node)?, None => false })?,
+            None => work_proof(expected.is_none() || layout.cleaning())?,
+        }
+    }
+    verify_area(&dir, tx, layout, false)?;
+    verify_area(&dir, tx, layout, true)
+}
+
+fn check_positions(root: &Locked, state: &State, tx: &Txn) -> R<()> {
+    verify_work(root, tx, Layout::Prepared)?;
+    let old_area = tx.area(root, false)?;
+    let new_area = tx.area(root, true)?;
+    let new = tx.candidate.as_ref().ok_or_else(recovery)?;
+    if let Some(m) = &state.current {
+        for (path, item) in &m.items {
+            if tx.ops.binary_search_by(|op| op.path.cmp(path)).is_err() {
+                verified(product(root, m, path, Mode::Read)?, item, path)?;
+            }
+        }
+    }
+    for (i, op) in tx.ops.iter().enumerate() {
+        let m = if op.before.is_some() { state.current()? } else { new };
+        let actual = product(root, m, &op.path, Mode::Read)?;
+        let backed = slot(&old_area, i, Mode::Read)?.is_some();
+        let staged = slot(&new_area, i, Mode::Read)?.is_some();
+        let old_here = !op.absent && op.before.is_some() && !backed;
+        let new_here = op.after.is_some() && !staged;
+        prove(!(old_here && new_here))?;
+        if !old_here && !new_here {
+            prove(actual.is_none())?;
+            continue;
+        }
+        let want = if old_here { &op.before } else { &op.after };
+        let node = verified(actual, want.as_ref().ok_or_else(recovery)?, &op.path)?;
+        if new_here && node.is_dir() {
+            let children: Vec<_> = new.items.keys().filter(|path|
+                parents(path).last() == Some(op.path.as_str())).map(name).collect();
+            prove(fs::only_children(&node, &children)?)?;
+        }
+    }
+    root.recheck()?;
+    let actual = store::Key::existing(false)?.display()?;
+    prove(actual == tx.old_display || actual == new.version())
+}
+
+// Only the isolated libtest child participates. No path or success frame is injected.
+#[cfg(ref_setup_fixture)]
+fn fixture_boundary(event: &str, index: usize) {
+    if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("--exact"))
+        || std::env::args_os().nth(2).as_deref() != Some(std::ffi::OsStr::new("interrupt_child")) {
+        return;
+    }
+    let mut output = io::stdout().lock();
+    writeln!(output, "\nBOUNDARY {event} {index}").unwrap();
+    output.flush().unwrap();
+    let mut signal = [0];
+    io::stdin().read_exact(&mut signal).unwrap();
+    assert_eq!(signal, *b"+");
+}
+
 fn switch(root: &Locked, state: &State, tx: &Txn) -> R<()> {
     let new = tx.candidate.as_ref().ok_or_else(recovery)?;
     let old_area = tx.area(root, false)?;
@@ -623,6 +998,8 @@ fn switch(root: &Locked, state: &State, tx: &Txn) -> R<()> {
         let item = op.before.as_ref().ok_or_else(recovery)?;
         let node = verified(product(root, state.current()?, &op.path, Mode::Modify)?, item, &op.path)?;
         move_item(node, &old_area, &i.to_string(), item, &op.path)?;
+        #[cfg(ref_setup_fixture)]
+        fixture_boundary("backup", i);
     }
     for i in positions(&tx.ops, true) {
         let op = &tx.ops[i];
@@ -630,82 +1007,109 @@ fn switch(root: &Locked, state: &State, tx: &Txn) -> R<()> {
         let target = parent(root, new, &op.path)?.ok_or_else(recovery)?;
         let node = verified(slot(&new_area, i, Mode::Modify)?, item, &op.path)?;
         move_item(node, &target, name(&op.path), item, &op.path)?;
+        #[cfg(ref_setup_fixture)]
+        fixture_boundary("publish", i);
     }
-    verify_tree(root, new, &tx.ops, true)?;
-    for i in positions(&tx.ops, false) {
-        let op = &tx.ops[i];
-        verified(slot(&old_area, i, Mode::Read)?, op.before.as_ref().ok_or_else(recovery)?, &op.path)?;
-    }
+    let _pins = verify_tree(root, new, &tx.ops, true)?;
+    verify_work(root, tx, Layout::After)?;
     // Recheck O immediately before the one permitted registry transition.
     display(root, &tx.old_display, None, true)?;
-    display(root, new.version(), Some(&tx.old_display), true)
+    display(root, new.version(), Some(&tx.old_display), true)?;
+    #[cfg(ref_setup_fixture)]
+    fixture_boundary("display", 0);
+    Ok(())
 }
 
 /// The last valid snapshot is still Prepared. A present file is never removed to clear
 /// a collision: each transfer requires exactly one known source and an absent destination.
 fn rollback(root: &Locked, state: &mut State, failure: String) -> R<Outcome> {
-    ensure(state.phase == Phase::Prepared && root.run.is_some())?;
+    prove(state.phase == Phase::Prepared && root.run.is_some() && store::resync(root)? == *state)?;
     let tx = state.pending.as_ref().ok_or_else(recovery)?;
+    check_positions(root, state, tx)?;
+    reverse_moves(root, state, tx)?;
+    verify_work(root, tx, Layout::Before)?;
+    if let Some(m) = &state.current {
+        verify_tree(root, m, &tx.ops, false)?;
+    } else {
+        prove(fs::only_children(&root.app, &[CONTROL])?)?;
+    }
+    display(root, &tx.old_display, Some(&tx.spec.display_version), true)?;
+    let outcome = tx.outcome(Decision::RolledBack, Some(failure));
+    decide(root, state, outcome)
+}
+
+fn reverse_moves(root: &Locked, state: &State, tx: &Txn) -> R<()> {
     let new = tx.candidate.as_ref().ok_or_else(recovery)?;
     let new_area = tx.area(root, true)?;
     let old_area = tx.area(root, false)?;
     for i in positions(&tx.ops, true).into_iter().rev() {
         let op = &tx.ops[i];
         let item = op.after.as_ref().ok_or_else(recovery)?;
-        let actual = product(root, new, &op.path, Mode::Modify)?;
         if let Some(staged) = slot(&new_area, i, Mode::Read)? {
             verified(Some(staged), item, &op.path)?;
-            if let Some(actual) = actual {
-                verified(Some(actual), op.before.as_ref().ok_or_else(recovery)?, &op.path)?;
-            }
         } else {
-            let node = verified(actual, item, &op.path)?;
+            let node = verified(product(root, new, &op.path, Mode::Modify)?, item, &op.path)?;
             move_item(node, &new_area, &i.to_string(), item, &op.path)?;
+            #[cfg(ref_setup_fixture)]
+            fixture_boundary("unpublish", i);
         }
     }
     for i in positions(&tx.ops, false).into_iter().rev() {
         let op = &tx.ops[i];
         let item = op.before.as_ref().ok_or_else(recovery)?;
-        if let Some(backup) = slot(&old_area, i, Mode::Modify)? {
+        if slot(&old_area, i, Mode::Read)?.is_some() {
+            let backup = slot(&old_area, i, Mode::Modify)?.ok_or_else(recovery)?;
             let target = parent(root, state.current()?, &op.path)?.ok_or_else(recovery)?;
             let node = verified(Some(backup), item, &op.path)?;
             move_item(node, &target, name(&op.path), item, &op.path)?;
+            #[cfg(ref_setup_fixture)]
+            fixture_boundary("restore", i);
         } else {
             verified(product(root, state.current()?, &op.path, Mode::Read)?, item, &op.path)?;
         }
     }
-    if let Some(m) = &state.current {
-        verify_tree(root, m, &tx.ops, false)?;
-    } else if !fs::only_children(&root.app, &[CONTROL])? {
-        return Err(recovery());
-    }
-    display(root, &tx.old_display, Some(new.version()), true)?;
-    let outcome = tx.outcome(Decision::RolledBack, Some(failure));
-    decide(root, state, outcome)
+    Ok(())
 }
 
-fn verify_decision(root: &Locked, state: &State) -> R<()> {
-    let tx = state.garbage.as_ref().ok_or_else(recovery)?;
-    let last = state.last.as_ref().ok_or_else(recovery)?;
-    ensure(tx.tx_id == last.tx_id)?;
-    let committed = last.decision == Decision::Committed;
+fn verify_decision(root: &Locked, state: &State) -> R<Vec<Node>> {
+    prove(root.run.is_some() && store::resync(root)? == *state)?;
+    let Some(Garbage::Switch(tx)) = &state.garbage else { return Err(recovery()) };
+    let committed = state.last.as_ref().ok_or_else(recovery)?.decision == Decision::Committed;
+    let cleaning = matches!(state.phase, Phase::Ready | Phase::Installing);
+    let layout = match (committed, cleaning) {
+        (true, true) => Layout::ClearOld,
+        (true, false) => Layout::After,
+        (false, true) => Layout::ClearNew,
+        (false, false) => Layout::Before,
+    };
+    verify_work(root, tx, layout)?;
+    if committed { retired(root, state.current()?, tx, cleaning, false)?; }
     if let Some(m) = &state.current {
-        verify_tree(root, m, &tx.ops, committed)?;
+        verify_tree(root, m, &tx.ops, committed)
     } else {
-        ensure(!committed && fs::only_children(&root.app, &[CONTROL])?)?;
+        prove(fs::only_children(&root.app, &[CONTROL])?)?;
+        Ok(Vec::new())
     }
-    let (wanted, other) = if committed {
+}
+
+fn decision_display(root: &Locked, state: &State, repair: bool) -> R<()> {
+    let last = state.last.as_ref().ok_or_else(recovery)?;
+    let (wanted, other) = if last.decision == Decision::Committed {
         (&last.to_version, &last.from_version)
     } else {
         (&last.from_version, &last.to_version)
     };
-    display(root, wanted, Some(other), true)
+    display(root, wanted, repair.then_some(other.as_str()), repair)
 }
 
 fn complete(root: &Locked, state: &mut State) -> R<()> {
-    verify_decision(root, state)?;
+    let pins = verify_decision(root, state)?;
+    decision_display(root, state, true)?;
     state.phase = if state.current.is_some() { Phase::Ready } else { Phase::Installing };
     persist(root, state)?;
+    drop(pins);
+    #[cfg(ref_setup_fixture)]
+    fixture_boundary("ready", 0);
     // A still-running updater is expected to survive this pass. Its ledger is not discarded.
     collect_inner(root, state)?;
     Ok(())
@@ -716,14 +1120,14 @@ fn decide(root: &Locked, state: &mut State, outcome: Outcome) -> R<Outcome> {
     if outcome.decision == Decision::Committed {
         state.current = Some(tx.candidate.take().ok_or_else(recovery)?);
         state.phase = Phase::Committed;
+        state.entry_open = tx.generation == 0;
     } else {
         state.phase = Phase::RolledBack;
     }
-    state.garbage = Some(tx);
+    state.garbage = Some(Garbage::Switch(tx));
     state.last = Some(outcome.clone());
     persist(root, state)?;
-    let mut durable = load(root)?;
-    complete(root, &mut durable)?;
+    complete(root, state)?;
     Ok(outcome)
 }
 
@@ -732,19 +1136,13 @@ fn check_intent(root: &Locked, state: &State, id: Id) -> R<()> {
     let tx = state.pending(id)?;
     let new = tx.candidate.as_ref().ok_or_else(recovery)?;
     ensure(diff(root, state.current.as_ref(), new)? == tx.ops)?;
-    let new_area = tx.area(root, true)?;
-    let old_area = tx.area(root, false)?;
-    ensure(old_area.empty()?)?;
-    for i in positions(&tx.ops, true) {
-        let op = &tx.ops[i];
-        let item = op.after.as_ref().ok_or_else(recovery)?;
-        verified(slot(&new_area, i, Mode::Read)?, item, &op.path)?;
-    }
+    verify_work(root, tx, Layout::Before)?;
+    check_moves(root, state, tx, Mode::Modify)?;
     display(root, &tx.old_display, None, true)
 }
 
 pub fn apply(root: &Locked, id: Id) -> R<Outcome> {
-    let mut state = load(root)?;
+    let mut state = store::resync(root)?;
     ensure(root.run.is_some())?;
     if let Err(e) = check_intent(root, &state, id) {
         if state.phase == Phase::Preparing && state.pending(id).is_ok() {
@@ -755,6 +1153,8 @@ pub fn apply(root: &Locked, id: Id) -> R<Outcome> {
     state.phase = Phase::Prepared;
     persist(root, &mut state)?;
     let tx = state.pending(id)?;
+    #[cfg(ref_setup_fixture)]
+    fixture_boundary("prepared", 0);
     if let Err(e) = switch(root, &state, tx) {
         return rollback(root, &mut state, e.to_string());
     }
@@ -764,15 +1164,26 @@ pub fn apply(root: &Locked, id: Id) -> R<Outcome> {
 }
 
 pub fn abort(root: &Locked, id: Id) -> R<Outcome> {
-    let mut state = load(root)?;
-    ensure(state.phase == Phase::Preparing)?;
-    let outcome = state.pending(id)?.outcome(Decision::Cancelled, Some("preparation interrupted".into()));
+    let mut state = store::resync(root)?;
+    prove(state.phase == Phase::Preparing)?;
+    let tx = state.pending(id)?;
+    check_unpublished(root, &state, tx)?;
+    let outcome = tx.outcome(Decision::Cancelled, Some("preparation interrupted".into()));
     state.last = Some(outcome.clone());
-    state.garbage = state.pending.take();
+    state.garbage = state.pending.take().map(Garbage::Stage);
     state.phase = Phase::Ready;
     persist(root, &mut state)?;
     collect_inner(root, &mut state)?;
     Ok(outcome)
+}
+
+fn check_unpublished(root: &Locked, state: &State, tx: &Txn) -> R<()> {
+    display(root, &tx.old_display, None, false)?;
+    if state.current.is_none() { prove(fs::only_children(&root.app, &[CONTROL])?)? }
+    if let Some(new) = &tx.candidate {
+        prove(diff(root, state.current.as_ref(), new)? == tx.ops)?;
+    }
+    verify_work(root, tx, Layout::Before)
 }
 
 #[derive(Clone, Debug)]
@@ -807,72 +1218,116 @@ fn clean_area(dir: &Node, tx: &Txn, new: bool) -> R<bool> {
     reclaim(dir, name, &Item::Dir(id))
 }
 
+fn retired(root: &Locked, current: &Manifest, tx: &Txn, cleaning: bool, remove: bool) -> R<()> {
+    let mut dirs = current.clone();
+    for op in &tx.ops {
+        if let Some(Item::Dir(id)) = op.before {
+            dirs.items.insert(op.path.clone(), Item::Dir(id));
+        }
+    }
+    for op in tx.ops.iter().rev() {
+        let Some(Item::Dir(id)) = op.before else { continue };
+        let Some(node) = product(root, &dirs, &op.path, Mode::Read)? else {
+            prove(cleaning || op.absent)?;
+            continue;
+        };
+        prove(!op.absent && node.id() == id && node.is_dir())?;
+        // Disown obsolete directories containing personal files.
+        if !remove || !node.empty()? { continue }
+        drop(node);
+        let parent = parent(root, &dirs, &op.path)?.ok_or_else(recovery)?;
+        prove(reclaim(&parent, name(&op.path), &Item::Dir(id))?)?;
+    }
+    Ok(())
+}
+
+fn helper_busy() -> MaintenanceError {
+    MaintenanceError::new(ErrorKind::Busy, "work")
+}
+
+fn clean_work(root: &Locked, tx: &Txn, committed: bool) -> R<Option<Garbage>> {
+    let Some(dir) = fs::open(&tx.path(root), Mode::Read)? else { return Ok(None) };
+    let id = tx.directory.ok_or_else(recovery)?;
+    root.owner.check(&dir, id, true)?;
+    let forbidden = if committed { ("new", tx.new) } else { ("old", tx.old) };
+    if let (name, Some(id)) = forbidden {
+        work_proof(reclaim(&dir, name, &Item::Dir(id))?)?;
+    }
+    work_proof(clean_area(&dir, tx, !committed)?)?;
+    if let Some(file) = &tx.archive {
+        work_proof(reclaim(&dir, "package.zip", &Item::File(file.clone()))?)?;
+    }
+    if tx.updater.is_some() {
+        work_proof(fs::only_children(&dir, &["updater.exe"])?)?;
+        return Ok(tx.helper());
+    }
+    drop(dir);
+    work_proof(reclaim(&root.work, &tx.tx_id.to_string(), &Item::Dir(id))?)?;
+    Ok(None)
+}
+
+fn clean_helper(root: &Locked, tx_id: Id, directory: FileId, updater: &FileRec) -> R<Vec<OwnedItem>> {
+    let name = tx_id.to_string();
+    let Some(dir) = fs::open(&root.work.path().join(&name), Mode::Read)? else { return Ok(vec![]) };
+    work_proof(dir.is_dir() && dir.id() == directory && fs::only_children(&dir, &["updater.exe"])?)?;
+    if let Some(file) = fs::open(&dir.path().join("updater.exe"), Mode::Read)? {
+        work_proof(updater.matches(&file)?)?;
+        let exe = std::env::current_exe()?;
+        if exe == file.path() && required(&exe, Mode::Read)?.id() == updater.id {
+            return Ok(vec![OwnedItem { tx_id, name: "updater.exe".into() }]);
+        }
+        drop(file);
+        work_proof(reclaim(&dir, "updater.exe", &Item::File(updater.clone()))?)?;
+    }
+    drop(dir);
+    work_proof(reclaim(&root.work, &name, &Item::Dir(directory))?)?;
+    Ok(vec![])
+}
+
 fn collect_inner(root: &Locked, state: &mut State) -> R<Vec<OwnedItem>> {
-    let Some(tx) = &state.garbage else { return Ok(vec![]) };
-    let mut left = Vec::new();
-    let mut keep = |name: &str| left.push(OwnedItem { tx_id: tx.tx_id, name: name.into() });
-    if state.last.as_ref().is_some_and(|o| o.tx_id == tx.tx_id && o.decision == Decision::Committed) {
-        // Reconstruct the old parent IDs only for directories proven to have been created by us.
-        let mut dirs = state.current()?.clone();
-        for op in &tx.ops {
-            if let Some(Item::Dir(id)) = op.before {
-                dirs.items.insert(op.path.clone(), Item::Dir(id));
-            }
+    if let Some(m) = &state.current { display(root, m.version(), None, false)?; }
+    if state.garbage.is_none() { return Ok(vec![]) }
+    prove(store::resync(root)? == *state)?;
+    let remaining = match &state.garbage {
+        Some(Garbage::Switch(tx)) => {
+            let _pins = verify_decision(root, state)?;
+            decision_display(root, state, false)?;
+            let committed = state.last.as_ref().ok_or_else(recovery)?.decision == Decision::Committed;
+            if committed { retired(root, state.current()?, tx, true, true)?; }
+            clean_work(root, tx, committed)?
         }
-        for op in tx.ops.iter().rev() {
-            if !op.absent && let Some(Item::Dir(id)) = op.before
-                && let Some(parent) = parent(root, &dirs, &op.path)? {
-                // An obsolete directory containing personal items is intentionally disowned.
-                reclaim(&parent, name(&op.path), &Item::Dir(id))?;
-            }
+        Some(Garbage::Stage(tx)) => {
+            verify_work(root, tx, Layout::ClearNew)?;
+            display(root, &tx.old_display, None, false)?;
+            clean_work(root, tx, false)?
         }
+        Some(Garbage::Helper { .. }) => state.garbage.clone(),
+        None => return Err(recovery()),
+    };
+    if remaining != state.garbage {
+        state.garbage = remaining;
+        persist(root, state)?;
     }
-    if let Some(id) = tx.directory {
-        if let Some(dir) = fs::open(&tx.path(root), Mode::Read)? {
-            root.owner.check(&dir, id, true)?;
-            for new in [true, false] {
-                if !clean_area(&dir, tx, new)? { keep(if new { "new" } else { "old" }) }
-            }
-            if let Some(file) = &tx.archive
-                && !reclaim(&dir, "package.zip", &Item::File(file.clone()))? {
-                keep("package.zip");
-            }
-            if let Some(file) = &tx.updater {
-                match reclaim(&dir, "updater.exe", &Item::File(file.clone())) {
-                    Ok(true) => {}
-                    Ok(false) => keep("updater.exe"),
-                    Err(e) if matches!(e.code, Some(5 | 32 | 33)) => keep("updater.exe"),
-                    Err(e) => return Err(e),
-                }
-            }
-            drop(dir);
-            if !reclaim(&root.work, &tx.tx_id.to_string(), &Item::Dir(id))? { keep("work") }
-        }
-    } else if fs::open(&tx.path(root), Mode::Read)?.is_some() {
-        keep("work");
-    }
-    if left.is_empty() {
+    if let Some(Garbage::Helper { tx_id, directory, updater }) = &state.garbage {
+        display(root, state.current()?.version(), None, false)?;
+        let left = clean_helper(root, *tx_id, *directory, updater)?;
+        if !left.is_empty() { return Ok(left) }
         state.garbage = None;
         persist(root, state)?;
     }
-    Ok(left)
+    Ok(vec![])
 }
 
 pub fn collect(root: &Locked) -> R<Vec<OwnedItem>> {
     let mut state = load(root)?;
-    ensure(state.phase == Phase::Ready)?;
-    if state.garbage.is_some() {
-        // A prior process may have died before the last Ready flush returned.
-        state = store::resync(root)?;
-        ensure(state.phase == Phase::Ready)?;
-    }
+    prove(state.phase == Phase::Ready)?;
     collect_inner(root, &mut state)
 }
 
 fn evict_cache(root: &Locked, state: &mut State) -> R<()> {
     if state.cache.is_some() {
         ensure(state.garbage.is_none())?;
-        state.garbage = state.cache.take();
+        state.garbage = state.cache.take().map(Garbage::Stage);
         persist(root, state)?;
         if !collect_inner(root, state)?.is_empty() { return Err(recovery()) }
     }
@@ -883,17 +1338,21 @@ pub fn recover(root: &Locked) -> R<Outcome> {
     ensure(root.run.is_some())?;
     let mut state = store::resync(root)?;
     match state.phase {
-        Phase::Preparing => return abort(root, state.pending.as_ref().ok_or_else(recovery)?.tx_id),
-        Phase::Prepared => return rollback(root, &mut state, "interrupted before commit".into()),
+        Phase::Preparing => { abort(root, state.pending.as_ref().ok_or_else(recovery)?.tx_id)?; }
+        Phase::Prepared => { rollback(root, &mut state, "interrupted before commit".into())?; }
         Phase::Committed | Phase::RolledBack => complete(root, &mut state)?,
-        Phase::Ready => {
-            let m = state.current()?;
-            display(root, m.version(), None, false)?;
-            if !collect_inner(root, &mut state)?.is_empty() { return Err(recovery()) }
+        Phase::Ready | Phase::Installing if matches!(state.garbage, Some(Garbage::Switch(_))) => {
+            let pins = verify_decision(root, &state)?;
+            decision_display(root, &state, true)?;
+            drop(pins);
+            collect_inner(root, &mut state)?;
         }
+        Phase::Ready => { collect_inner(root, &mut state)?; }
         Phase::Installing | Phase::Removing | Phase::RemovedPayload => return Err(recovery()),
     }
-    state.last.ok_or_else(recovery)
+    let durable = load(root)?;
+    if durable.garbage.is_some() { return Err(helper_busy()) }
+    durable.last.ok_or_else(recovery)
 }
 
 fn remove_product(root: &Locked, m: &Manifest) -> R<u32> {
@@ -913,42 +1372,97 @@ fn remove_product(root: &Locked, m: &Manifest) -> R<u32> {
     Ok(kept)
 }
 
-fn remove_plan(root: &Locked) -> R<()> {
-    ensure(root.run.is_some())?;
+fn setup_absent(sid: &str) -> R<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND};
+    use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+
+    let name: Vec<_> = format!(r"Global\{APP_ID}.Entries.{sid}").encode_utf16().chain([0]).collect();
+    // A veto only. Never create or wait on Setup's mutex while holding the writer.
+    let handle = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+    if handle.is_null() {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) { return Ok(()) }
+        return Err(error.into());
+    }
+    if unsafe { CloseHandle(handle) } == 0 { return Err(io::Error::last_os_error().into()) }
+    Err(MaintenanceError::new(ErrorKind::Busy, "Setup entry registration"))
+}
+
+fn check_receipt(state: &State, receipt: &entries::EntryReceipt) -> R<()> {
+    if state.current.is_none() {
+        prove(receipt.is_initial())
+    } else {
+        prove(state.entry_open || receipt.sealed)
+    }
+}
+
+fn frozen(state: &State, snapshot: &entries::PinnedReceipt) -> R<Removal> {
+    let receipt = &snapshot.receipt;
+    check_receipt(state, receipt)?;
+    prove(receipt.intent.is_none())?;
+    let removal = Removal { confirmed: receipt.confirmed, digest: snapshot.digest };
+    prove(state.removal.is_none_or(|plan| plan == removal))?;
+    Ok(removal)
+}
+
+fn check_display(root: &Locked, state: &State) -> R<()> {
+    if let Some(m) = &state.current { return display(root, m.version(), None, false) }
+    if let Some(last) = &state.last { return display(root, &last.from_version, None, false) }
+    if let Some(tx) = &state.pending { return display(root, &tx.old_display, None, false) }
+    // Identity can be bound before even the first Installing intent exists.
+    prove(!store::Key::existing(false)?.display()?.is_empty())
+}
+
+fn remove_plan(root: &Locked) -> R<Removal> {
+    prove(root.run.is_some())?;
+    setup_absent(&root.owner.sid)?;
     let state = store::resync(root)?;
-    ensure(entries(root, EntryAction::Read)?.intent.is_none())?;
+    prove(state.phase != Phase::RemovedPayload)?;
+    let initial = frozen(&state, &entries::snapshot(root, Mode::Read)?)?;
     match state.phase {
-        Phase::Removing => return Ok(()),
-        Phase::RemovedPayload => return Err(recovery()),
-        Phase::Installing => {}
+        Phase::Removing => {
+            check_display(root, &state)?;
+            return state.removal.ok_or_else(recovery);
+        }
+        Phase::Installing => prove(fs::only_children(&root.app, &[CONTROL])?)?,
         _ => { recover(root)?; }
     }
     let mut state = load(root)?;
-    if state.phase == Phase::Installing && state.pending.is_some() {
-        ensure(state.current.is_none() && state.garbage.is_none())?;
-        state.garbage = state.pending.take();
+    if let Some(tx) = &state.pending {
+        prove(state.phase == Phase::Installing)?;
+        check_unpublished(root, &state, tx)?;
+        state.garbage = state.pending.take().map(Garbage::Stage);
         persist(root, &mut state)?;
     }
-    if !collect_inner(root, &mut state)?.is_empty() { return Err(recovery()) }
+    if !collect_inner(root, &mut state)?.is_empty() { return Err(helper_busy()) }
     evict_cache(root, &mut state)?;
-    // The current generation is itself the immutable deletion set for this phase.
+    check_display(root, &state)?;
+    let receipt = entries::snapshot(root, Mode::SlotWrite)?;
+    let plan = frozen(&state, &receipt)?;
+    prove(initial == plan)?;
+    state.removal = Some(plan);
     state.phase = Phase::Removing;
-    persist(root, &mut state)
+    persist(root, &mut state)?;
+    Ok(plan)
 }
 
-fn remove_execute(root: &Locked) -> R<u32> {
-    ensure(root.run.is_some())?;
-    let mut state = store::resync(root)?;
-    ensure(state.phase == Phase::Removing && entries(root, EntryAction::Read)?.intent.is_none())?;
-    let mut kept = entries(root, EntryAction::Remove)?.kept;
+fn remove_execute(root: Locked) -> R<u32> {
+    prove(root.run.is_some())?;
+    setup_absent(&root.owner.sid)?;
+    let state = store::resync(&root)?;
+    prove(state.phase == Phase::Removing)?;
+    check_display(&root, &state)?;
+    let receipt = entries::snapshot(&root, Mode::Read)?;
+    frozen(&state, &receipt)?;
+    let mut kept = receipt.remove_links()?;
     if let Some(m) = &state.current {
-        kept += remove_product(root, m)?;
+        kept += remove_product(&root, m)?;
     }
     if !fs::only_children(&root.app, &[CONTROL])? { kept += 1 }
-    root.recheck()?;
-    state.phase = Phase::RemovedPayload;
-    persist(root, &mut state)?;
-    Ok(kept)
+    drop(receipt);
+    let tail = reserve_tail(root, &state)?;
+    store::persist_removed(&tail.owner, &tail.slots, &state)?;
+    Ok(kept + finish_removed(tail)?)
 }
 
 /// Keep the returned capability live through CreateProcess/READY.
@@ -964,8 +1478,7 @@ pub fn pin_helper(root: &Locked, id: Id) -> R<impl Sized> {
 
 pub fn pin_entry(owner: &Identity, name: &str) -> R<impl Sized> {
     ensure(ENTRIES.contains(&name) && identity(&owner.app)? == *owner)?;
-    let state = store::read(owner, false)?;
-    ensure(state.phase == Phase::Ready)?;
+    let state = store::runnable(owner)?;
     let path = fs::parse_rel(name)?;
     let item = state.current()?.items.get(&path).ok_or_else(recovery)?;
     let node = required(&owner.app.join(name), Mode::Read)?;
@@ -1091,48 +1604,93 @@ fn init_from_setup(archive: &Path, manifest: &Path, uninstall: &Path, created: b
     let pkg = package::inspect(source.file(), &spec)?;
     if manifest_bytes(&pkg)? != bytes { return Err(invalid()) }
     let unpacked = budget(&pkg, None)?;
-    if fs::free_space(&app)? < unpacked + source.file().metadata()?.len() + 2 * store::SLOT_BYTES as u64 {
+    let needed = unpacked + source.file().metadata()?.len() + 2 * store::SLOT_BYTES as u64
+        + entries::RECEIPT_BYTES;
+    if fs::free_space(&app)? < needed {
         return Err(MaintenanceError::new(ErrorKind::Capacity, "app"));
     }
     let owner = create_identity(&app, uninstall, &spec, created)?;
-    let root = lock(&owner, true)?;
-    let mut state = load(&root)?;
-    let mut work = next_workspace(&root, &mut state, &spec)?;
-    let mut zip = source.file();
-    zip.rewind()?;
-    io::copy(&mut zip, &mut work.archive)?;
-    let pkg = inspect_work(&root, &mut state, &work)?;
-    let tx = stage(&root, &mut state, &work, &pkg)?;
-    let id = tx.tx_id;
-    state.pending = Some(tx);
-    persist(&root, &mut state)?;
-    drop(work);
-    ensure(fs::only_children(&root.app, &[CONTROL])?)?;
-    if apply(&root, id)?.decision != Decision::Committed { return Err(recovery()) }
+    let publish = || -> R<()> {
+        let root = lock(&owner, true)?;
+        let mut state = load(&root)?;
+        let mut work = next_workspace(&root, &mut state, &spec)?;
+        let mut zip = source.file();
+        zip.rewind()?;
+        io::copy(&mut zip, &mut work.archive)?;
+        let pkg = inspect_work(&root, &mut state, &work)?;
+        let tx = stage(&root, &mut state, &work, &pkg)?;
+        let id = tx.tx_id;
+        state.pending = Some(tx);
+        persist(&root, &mut state)?;
+        drop(work);
+        ensure(fs::only_children(&root.app, &[CONTROL])?)?;
+        prove(apply(&root, id)?.decision == Decision::Committed)
+    };
+    publish().map_err(|e| e.bound(&owner))?;
     Ok(owner)
 }
 
-/// Once the first dynamic receipt goes away there is intentionally no more automatic retry.
-fn finish_removed(root: Locked) -> R<u32> {
-    ensure(load(&root)?.phase == Phase::RemovedPayload && root.run.is_some())?;
-    let owner = &root.owner;
-    let record = owner.checked("identity.json", owner.identity_file, false, Mode::Modify)?;
-    let bytes = serde_json::to_vec(owner).map_err(|_| identity_error())?;
-    ensure(digest(record.file())? == Digest(Sha256::digest(&bytes).into()))?;
-    let a = owner.checked("owner.0", owner.slots[0], false, Mode::Modify)?;
-    let b = owner.checked("owner.1", owner.slots[1], false, Mode::Modify)?;
-    store::check_tail(owner, &a, &b)?;
-    entries::finish(&root)?;
+struct Tail {
+    owner: Identity,
+    _control: Node,
+    record: Node,
+    receipt: entries::PinnedReceipt,
+    work: Option<Node>,
+    slots: [Node; 2],
+    writer: Node,
+    run: Node,
+}
+
+fn reserve_tail(root: Locked, state: &State) -> R<Tail> {
+    prove(load(&root)? == *state && state.phase == Phase::Removing)?;
+    check_display(&root, state)?;
+    let receipt = entries::snapshot(&root, Mode::Modify)?;
+    frozen(state, &receipt)?;
     let Locked { work, control, writer, run, owner, .. } = root;
     let Writer::Original(writer) = writer else { return Err(recovery()) };
-    drop(work);
-    let kept = !reclaim(&control, "work", &Item::Dir(owner.work))?;
-    fs::remove(a)?;
-    fs::remove(b)?;
-    fs::remove(run.ok_or_else(recovery)?)?;
-    fs::remove(writer)?;
-    fs::remove(record)?;
-    Ok(u32::from(kept))
+    let run = run.ok_or_else(recovery)?;
+    for (lock, id) in [(&writer, owner.writer), (&run, owner.run)] {
+        owner.check(lock, id, false)?;
+        empty_lock(lock.file())?;
+        fs::check_movable(lock)?;
+    }
+    let record = owner.checked("identity.json", owner.identity_file, false, Mode::Modify)?;
+    fs::check_movable(&record)?;
+    let bytes = serde_json::to_vec(&owner).map_err(|_| identity_error())?;
+    let hash = Digest(Sha256::digest(&bytes).into());
+    ensure(digest(record.file())? == hash)?;
+    let reserve = |index: usize| -> R<Node> {
+        let mode = if index == (state.seq % 2) as usize { Mode::TailSlot } else { Mode::Modify };
+        let node = owner.checked(&format!("owner.{index}"), owner.slots[index], false, mode)?;
+        fs::check_movable(&node)?;
+        Ok(node)
+    };
+    let slots = [reserve(0)?, reserve(1)?];
+    let work = if work.empty()? {
+        drop(work);
+        let dir = owner.checked("work", owner.work, true, Mode::Modify)?;
+        fs::check_movable(&dir)?;
+        prove(dir.empty()?)?;
+        Some(dir)
+    } else {
+        None
+    };
+    let key = store::Key::existing(false)?;
+    key.verify(&owner)?;
+    key.anchors(owner.install_id, hash)?;
+    Ok(Tail { owner, _control: control, record, receipt, work, slots, writer, run })
+}
+
+// After this boundary, a partial teardown requires manual inspection.
+fn finish_removed(tail: Tail) -> R<u32> {
+    let kept = u32::from(tail.work.is_none());
+    tail.receipt.finish()?;
+    if let Some(work) = tail.work { fs::remove(work)?; }
+    for slot in tail.slots { fs::remove(slot)?; }
+    fs::remove(tail.run)?;
+    fs::remove(tail.writer)?;
+    fs::remove(tail.record)?;
+    Ok(kept)
 }
 
 pub enum Action {
@@ -1169,21 +1727,29 @@ pub fn maintain(action: Action) -> R<Report> {
     } else {
         read_identity(&app, uninstalling)?
     };
+    maintain_bound(&owner, action, uninstalling).map_err(|e| e.bound(&owner))
+}
+
+fn maintain_bound(owner: &Identity, action: Action, uninstalling: bool) -> R<Report> {
     let mut report = Report { id: Some(owner.install_id), created: owner.created_app_dir, ..Report::default() };
     if matches!(action, Action::Init { .. }) { return Ok(report) }
-    let mut root = acquire(&owner, None, uninstalling)?;
-    root.exclusive_run()?;
+    let mut root = acquire(owner, None, uninstalling)?;
+    if uninstalling || matches!(action, Action::Recover) { root.exclusive_run()?; }
     let change = match action {
         Action::Check | Action::Read => EntryAction::Read,
         Action::Plan { added, existed, sep } => EntryAction::Plan(entries::EntryFlags { added, existed, sep }),
         Action::Commit(added) => EntryAction::Commit(added),
         Action::Shortcuts { desktop, menu } => EntryAction::Shortcuts { desktop, menu },
         Action::RemovePlan => {
-            remove_plan(&root)?;
-            EntryAction::Read
+            let flags = remove_plan(&root)?.confirmed;
+            report.added = flags.added;
+            report.existed = flags.existed;
+            report.sep = flags.sep;
+            report.pending = true;
+            return Ok(report);
         }
         Action::RemoveExecute => {
-            report.kept = remove_execute(&root)? + finish_removed(root)?;
+            report.kept = remove_execute(root)?;
             return Ok(report);
         }
         Action::Recover => {
@@ -1192,14 +1758,39 @@ pub fn maintain(action: Action) -> R<Report> {
         }
         Action::Init { .. } => return Err(identity_error()),
     };
-    let state = store::read(&owner, true)?;
-    if state.phase == Phase::RemovedPayload { return Err(recovery()) }
-    if !matches!(change, EntryAction::Read) {
-        let state = load(&root)?;
-        ensure(state.phase == Phase::Ready && state.current()?.generation == 1
-            && state.pending.is_none() && state.garbage.is_none())?;
-    }
-    let receipt = entries(&root, change)?;
+    let mut state = load(&root).map_err(field("state"))?;
+    prove(state.phase != Phase::RemovedPayload)?;
+    let receipt = if state.phase == Phase::Removing {
+        prove(matches!(change, EntryAction::Read))?;
+        check_display(&root, &state)?;
+        let pinned = entries::snapshot(&root, Mode::Read)?;
+        frozen(&state, &pinned)?;
+        pinned.receipt
+    } else if matches!(change, EntryAction::Read) {
+        if state.phase == Phase::Ready { check_display(&root, &state)?; }
+        let receipt = entries(&root, change)?;
+        check_receipt(&state, &receipt)?;
+        receipt
+    } else {
+        prove(state.phase == Phase::Ready && state.current()?.generation == 1
+            && state.cache.is_none() && state.garbage.is_none())?;
+        check_display(&root, &state)?;
+        let seal = matches!(change, EntryAction::Shortcuts { .. });
+        if !state.entry_open {
+            prove(seal && entries(&root, EntryAction::Read)?.sealed)?;
+        }
+        prove(store::resync(&root).map_err(field("state"))? == state)?;
+        let receipt = entries(&root, change)?;
+        if seal {
+            prove(receipt.sealed && receipt.intent.is_none())?;
+            if state.entry_open {
+                state.entry_open = false;
+                persist(&root, &mut state).map_err(field("state"))?;
+            }
+            prove(store::resync(&root).map_err(field("state"))? == state)?;
+        }
+        receipt
+    };
     report.added = receipt.confirmed.added;
     report.existed = receipt.confirmed.existed;
     report.sep = receipt.confirmed.sep;

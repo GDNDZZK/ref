@@ -7,7 +7,7 @@ use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows_sys::Win32::System::Registry::*;
 
 use super::*;
-use txn::{Manifest, Txn};
+use txn::{Garbage, Manifest, Removal, Txn};
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain([0]).collect()
@@ -197,7 +197,7 @@ pub(crate) enum Phase {
     RemovedPayload,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct State {
     pub seq: u64,
@@ -207,7 +207,9 @@ pub(crate) struct State {
     pub pending: Option<Txn>,
     pub last: Option<Outcome>,
     pub cache: Option<Txn>,
-    pub garbage: Option<Txn>,
+    pub garbage: Option<Garbage>,
+    pub entry_open: bool,
+    pub removal: Option<Removal>,
 }
 
 impl State {
@@ -215,6 +217,7 @@ impl State {
         Self {
             seq: 0, install_id, phase: Phase::Installing, current: None,
             pending: None, last: None, cache: None, garbage: None,
+            entry_open: false, removal: None,
         }
     }
 
@@ -250,7 +253,7 @@ pub(crate) fn check_budget(upper: &State) -> R<()> {
     Ok(())
 }
 
-fn frame(state: &State) -> R<Vec<u8>> {
+pub(crate) fn frame(state: &State) -> R<Vec<u8>> {
     let body = serde_json::to_vec(state).map_err(|_| recovery())?;
     if body.len() > SLOT_BYTES - HEADER - 32 {
         return Err(MaintenanceError::new(ErrorKind::Capacity, "state slot"));
@@ -269,7 +272,7 @@ fn frame(state: &State) -> R<Vec<u8>> {
     Ok(data)
 }
 
-fn decode(raw: &[u8], id: Id, slot: usize) -> R<Option<State>> {
+pub(crate) fn decode(raw: &[u8], id: Id, slot: usize) -> R<Option<State>> {
     if raw.len() < HEADER + 32 || raw.len() > SLOT_BYTES {
         return Ok(None);
     }
@@ -283,7 +286,7 @@ fn decode(raw: &[u8], id: Id, slot: usize) -> R<Option<State>> {
         || frame(&state)? != raw {
         return Err(recovery());
     }
-    state.validate()?;
+    state.validate().map_err(|_| recovery())?;
     Ok(Some(state))
 }
 
@@ -303,39 +306,52 @@ fn read_slot(mut file: &File, id: Id, slot: usize) -> R<Option<State>> {
     decode(&data, id, slot)
 }
 
-fn select(a: Option<State>, b: Option<State>, torn_ok: bool) -> R<State> {
-    match (a, b) {
-        (Some(a), Some(b)) if a.seq.abs_diff(b.seq) == 1 => Ok(if a.seq > b.seq { a } else { b }),
-        (Some(s), None) | (None, Some(s)) if torn_ok => Ok(s),
-        _ => Err(recovery()),
-    }
+// A torn next write and a lost *latest* decision cannot be distinguished.
+fn select(a: Option<State>, b: Option<State>) -> R<State> {
+    let (Some(a), Some(b)) = (a, b) else { return Err(recovery()) };
+    let (prev, active) = if a.seq < b.seq { (a, b) } else { (b, a) };
+    active.follows(&prev)?;
+    Ok(active)
 }
 
 fn slot(owner: &Identity, index: usize, mode: Mode) -> R<Node> {
     owner.checked(&format!("owner.{index}"), owner.slots[index], false, mode)
 }
 
-pub(crate) fn read(owner: &Identity, torn_ok: bool) -> R<State> {
-    let get = |i| read_slot(slot(owner, i, Mode::SlotRead)?.file(), owner.install_id, i);
-    select(get(0)?, get(1)?, torn_ok)
+fn pair(owner: &Identity, a: &Node, b: &Node) -> R<State> {
+    select(read_slot(a.file(), owner.install_id, 0)?, read_slot(b.file(), owner.install_id, 1)?)
 }
 
-pub(crate) fn check_tail(owner: &Identity, a: &Node, b: &Node) -> R<()> {
-    let state = select(read_slot(a.file(), owner.install_id, 0)?,
-        read_slot(b.file(), owner.install_id, 1)?, false)?;
-    ensure(state.phase == Phase::RemovedPayload)
+pub(crate) fn read(owner: &Identity) -> R<State> {
+    pair(owner, &slot(owner, 0, Mode::SlotRead)?, &slot(owner, 1, Mode::SlotRead)?)
+}
+
+fn check_tail(owner: &Identity, a: &Node, b: &Node) -> R<()> {
+    ensure(pair(owner, a, b)?.phase == Phase::RemovedPayload)
+}
+
+pub(crate) fn persist_removed(owner: &Identity, slots: &[Node; 2], expected: &State) -> R<()> {
+    if expected.phase != Phase::Removing || pair(owner, &slots[0], &slots[1])? != *expected {
+        return Err(recovery());
+    }
+    let mut next = expected.clone();
+    next.phase = Phase::RemovedPayload;
+    let bytes = advance(&mut next, expected)?;
+    let index = (expected.seq % 2) as usize;
+    write_slot(slots[index].file(), &bytes, owner.install_id, index)?;
+    check_tail(owner, &slots[0], &slots[1])
+}
+
+pub(crate) fn runnable(owner: &Identity) -> R<State> {
+    let state = read(owner)?;
+    if !state.ready() || Key::existing(false)?.display()? != state.current()?.version() {
+        return Err(recovery());
+    }
+    Ok(state)
 }
 
 pub(crate) fn guard(owner: &Identity) -> R<()> {
-    let state = read(owner, false)?;
-    match state.phase {
-        Phase::Ready => Ok(()),
-        Phase::Preparing => match owner.checked("writer.lock", owner.writer, false, Mode::Probe) {
-            Err(e) if e.code == Some(32) => Ok(()),
-            _ => Err(recovery()),
-        },
-        _ => Err(recovery()),
-    }
+    runnable(owner).map(drop)
 }
 
 fn write_slot(mut file: &File, bytes: &[u8], id: Id, index: usize) -> R<()> {
@@ -364,21 +380,20 @@ pub(crate) fn create_slot(control: &Node, install: Id, index: usize) -> R<FileId
 
 pub(crate) fn load(root: &Locked) -> R<State> {
     root.recheck()?;
-    read(&root.owner, false)
+    read(&root.owner)
+}
+
+fn advance(state: &mut State, active: &State) -> R<Vec<u8>> {
+    state.seq = state.seq.checked_add(1).ok_or_else(recovery)?;
+    state.validate().map_err(|_| recovery())?;
+    state.follows(active)?;
+    frame(state)
 }
 
 pub(crate) fn persist(root: &Locked, state: &mut State) -> R<()> {
-    if root.poisoned.load(Ordering::Acquire) {
-        return Err(recovery());
-    }
-    let active = read(&root.owner, true)?;
-    if state.seq != active.seq || state.install_id != active.install_id {
-        return Err(recovery());
-    }
-    state.validate()?;
-    let index = (state.seq % 2) as usize;
-    state.seq = state.seq.checked_add(1).ok_or_else(recovery)?;
-    let bytes = frame(state)?;
+    let active = load(root)?;
+    let index = (active.seq % 2) as usize;
+    let bytes = advance(state, &active)?;
     let node = slot(&root.owner, index, Mode::SlotWrite)?;
     // An uncertain commit is never converted into a rollback in this process.
     root.poisoned.store(true, Ordering::Release);
@@ -388,16 +403,15 @@ pub(crate) fn persist(root: &Locked, state: &mut State) -> R<()> {
 }
 
 pub(crate) fn resync(root: &Locked) -> R<State> {
-    root.recheck()?;
-    let mut state = read(&root.owner, true)?;
+    let state = load(root)?;
     let index = ((state.seq - 1) % 2) as usize;
     let active = slot(&root.owner, index, Mode::SlotWrite)?;
+    root.poisoned.store(true, Ordering::Release);
     active.file().sync_all()?;
     drop(active);
-    if read(&root.owner, false).is_err() {
-        persist(root, &mut state)?;
-    }
-    load(root)
+    if read(&root.owner)? != state { return Err(recovery()) }
+    root.poisoned.store(false, Ordering::Release);
+    Ok(state)
 }
 
 #[cfg(test)]
@@ -414,7 +428,7 @@ mod tests {
 
     #[test]
     fn guard_vectors() {
-        let body = br#"{"seq":1,"installId":"11111111111111111111111111111111","phase":"Installing","current":null,"pending":null,"last":null,"cache":null,"garbage":null}"#;
+        let body = br#"{"seq":1,"installId":"11111111111111111111111111111111","phase":"Installing","current":null,"pending":null,"last":null,"cache":null,"garbage":null,"entryOpen":false,"removal":null}"#;
         let encoded = frame(&state(1)).unwrap();
         assert_eq!(&encoded[..8], b"REFOWN01");
         assert_eq!(&encoded[8..12], &1u32.to_le_bytes());
@@ -429,10 +443,18 @@ mod tests {
         assert_eq!(decode(&encoded, ID, 0).unwrap().unwrap().seq, 1);
         assert!(decode(&encoded, ID, 1).is_err());
         assert!(decode(&encoded, Id([2; 16]), 0).is_err());
-        assert_eq!(select(Some(state(3)), Some(state(2)), false).unwrap().seq, 3);
-        assert!(select(Some(state(1)), Some(state(4)), false).is_err());
-        assert!(select(None, None, true).is_err());
-        assert!(select(Some(state(1)), None, false).is_err());
+        assert_eq!(select(Some(state(1)), Some(state(2))).unwrap().seq, 2);
+        assert!(select(Some(state(3)), Some(state(2))).is_err());
+        assert!(select(Some(state(1)), Some(state(4))).is_err());
+        assert!(select(None, None).is_err());
+        assert!(select(Some(state(1)), None).is_err());
+        assert!(select(None, Some(state(2))).is_err());
+        let mut abc = encoded[..HEADER].to_vec();
+        abc[40..44].copy_from_slice(&3u32.to_le_bytes());
+        abc.extend(b"abc");
+        let checksum = Sha256::digest(&abc);
+        abc.extend(checksum);
+        assert!(decode(&abc, ID, 0).is_err());
     }
 
     #[test]
@@ -443,6 +465,10 @@ mod tests {
             let mut torn = bytes.clone();
             torn[at] ^= 1;
             assert!(decode(&torn, ID, 1).unwrap().is_none());
+            assert!(select(Some(state(1)), decode(&torn, ID, 1).unwrap()).is_err());
+            let mut older = frame(&state(1)).unwrap();
+            older[at] ^= 1;
+            assert!(select(decode(&older, ID, 0).unwrap(), Some(state(2))).is_err());
         }
         let mut lie = bytes[..bytes.len() - 32].to_vec();
         lie[12] = Phase::Ready as u8;

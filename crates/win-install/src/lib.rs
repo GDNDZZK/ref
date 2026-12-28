@@ -43,11 +43,21 @@ pub struct MaintenanceError {
     pub stage: &'static str,
     pub code: Option<i32>,
     pub path: Option<String>,
+    binding: Option<(Id, bool)>,
 }
 
 impl MaintenanceError {
     pub fn new(kind: ErrorKind, stage: &'static str) -> Self {
-        Self { kind, stage, code: None, path: None }
+        Self { kind, stage, code: None, path: None, binding: None }
+    }
+
+    fn bound(mut self, owner: &Identity) -> Self {
+        self.binding = Some((owner.install_id, owner.created_app_dir));
+        self
+    }
+
+    pub fn binding(&self) -> Option<(Id, bool)> {
+        self.binding
     }
 
     pub fn writer_busy(&self) -> bool {
@@ -84,7 +94,7 @@ impl From<io::Error> for MaintenanceError {
             Some(39 | 112 | 206) => ErrorKind::Capacity,
             _ => ErrorKind::Io,
         };
-        Self { kind, stage: "file operation", code, path: None }
+        Self { kind, stage: "file operation", code, path: None, binding: None }
     }
 }
 
@@ -564,7 +574,7 @@ pub fn preflight(app: &Path, portable: bool, create_root: bool) -> R<bool> {
         parent_path = parent_path.parent().ok_or_else(identity_error)?;
     };
     fs::writable(&parent).map_err(field("root"))?;
-    if fs::free_space(&parent)? < 2 * store::SLOT_BYTES as u64 {
+    if fs::free_space(&parent)? < 2 * store::SLOT_BYTES as u64 + entries::RECEIPT_BYTES {
         return Err(MaintenanceError::new(ErrorKind::Capacity, "root"));
     }
     if create_root {
