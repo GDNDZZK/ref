@@ -448,7 +448,7 @@ void ConfigEditorController::save()
 	{
 		return;
 	}
-	if(!canEdit())
+	if(!canEdit() || (m_selectedFileSubscribed && !m_parseError.isEmpty()))
 	{
 		emit saveFailed();
 		return;
@@ -1427,6 +1427,24 @@ QCoro::Task<> ConfigEditorController::fetchTask(std::optional<QString> fileName,
 	applyServerInfo(*result, resetModeOnValid);
 }
 
+void ConfigEditorController::reportWriteFailure(const client::Result<proto::ConfigFilesInfo>& result)
+{
+	// A missing/invalid success payload is no more conclusive than losing the connection.
+	// Only an explicit server rejection can leave the current revision safe to retry.
+	const auto code = !result && result.error().serverRejected ? result.error().code : u"config_commit_unknown"_s;
+	if(code == "config_commit_unknown"_L1 || code == "config_stale"_L1 || code == "config_unavailable"_L1)
+	{
+		m_loaded = false;
+		emit draftEditsChanged();
+	}
+	else if(code != "config_conflict"_L1 && code != "config_trust_required"_L1 && code != "invalid_reset"_L1)
+	{
+		setErrorText(tr("The server rejected the save. Check your draft and try again."));
+		return;
+	}
+	setErrorText(editError(code));
+}
+
 QCoro::Task<> ConfigEditorController::saveTask(QString fileName, QString content, bool wasSubscribed)
 {
 	if(!canEdit() || fileName != m_selectedFile || wasSubscribed != m_selectedFileSubscribed)
@@ -1449,15 +1467,13 @@ QCoro::Task<> ConfigEditorController::saveTask(QString fileName, QString content
 	setSaving(false);
 	if(!result || version != m_draftSerial || serial != m_fetchSerial || !canEdit()
 	   || expected != expectedRevision() || result->selectedFile != fileName || !validSelection(*result)
-	   || wasSubscribed != result->subscriptionEdits.has_value())
+	   || wasSubscribed != result->subscriptionEdits.has_value() || result->parseError || !result->parsed.isObject()
+	   || !ConfigJsonPatcher::parseJsonc(result->rawText) || (wasSubscribed && !ConfigJsonPatcher::comparisonRoot(result->rawText))
+	   || std::none_of(result->files.cbegin(), result->files.cend(), [&](const auto& entry) {
+		   return entry.file == fileName && entry.exists;
+	   }))
 	{
-		if(result || result.error().code == "config_commit_unknown"_L1)
-		{
-			m_loaded = false;
-			emit draftEditsChanged();
-		}
-		setErrorText(!result && !wasSubscribed ? result.error().message
-		             : editError(result || !writable() ? u"config_commit_unknown"_s : result.error().code));
+		reportWriteFailure(result);
 		emit saveFailed();
 		co_return;
 	}
@@ -1492,17 +1508,10 @@ QCoro::Task<> ConfigEditorController::createTask(std::optional<QString> label,
 		co_return;
 	}
 	setSaving(false);
-	if(version != m_draftSerial || !writable() || (result ? !validSelection(*result) || isSubscription != result->subscriptionEdits.has_value()
-	                                                     : result.error().code == "config_commit_unknown"_L1))
+	if(version != m_draftSerial || !writable() || !result || !validSelection(*result)
+	   || isSubscription != result->subscriptionEdits.has_value())
 	{
-		m_loaded = false;
-		emit draftEditsChanged();
-		setErrorText(editError(u"config_commit_unknown"_s));
-		co_return;
-	}
-	if(!result)
-	{
-		setErrorText(isSubscription ? editError(result.error().code) : result.error().message);
+		reportWriteFailure(result);
 		co_return;
 	}
 	applyServerInfo(*result, true);
@@ -1540,16 +1549,9 @@ QCoro::Task<> ConfigEditorController::setSubscriptionTask(QString fileName, std:
 		co_return;
 	}
 	setSaving(false);
-	if(version != m_draftSerial || !writable() || (!result && result.error().code == "config_commit_unknown"_L1))
+	if(version != m_draftSerial || !writable() || !result)
 	{
-		m_loaded = false;
-		emit draftEditsChanged();
-		setErrorText(editError(u"config_commit_unknown"_s));
-		co_return;
-	}
-	if(!result)
-	{
-		setErrorText(editError(result.error().code));
+		reportWriteFailure(result);
 		co_return;
 	}
 	const bool fallback = missingUnlink && std::none_of(result->files.cbegin(), result->files.cend(), [&](const auto& entry) {
@@ -1557,9 +1559,7 @@ QCoro::Task<> ConfigEditorController::setSubscriptionTask(QString fileName, std:
 	});
 	if(!validSelection(*result, fallback) || (!fallback && (result->selectedFile != fileName || linking != result->subscriptionEdits.has_value())))
 	{
-		m_loaded = false;
-		emit draftEditsChanged();
-		setErrorText(editError(u"config_commit_unknown"_s));
+		reportWriteFailure(result);
 		co_return;
 	}
 	applyServerInfo(*result, false);
@@ -1630,16 +1630,9 @@ QCoro::Task<> ConfigEditorController::activateTask(QString fileName)
 		co_return;
 	}
 	setSaving(false);
-	if(version != m_draftSerial || !writable() || (result ? !validSelection(*result, true) : result.error().code == "config_commit_unknown"_L1))
+	if(version != m_draftSerial || !writable() || !result || !validSelection(*result, true))
 	{
-		m_loaded = false;
-		emit draftEditsChanged();
-		setErrorText(editError(u"config_commit_unknown"_s));
-		co_return;
-	}
-	if(!result)
-	{
-		setErrorText(m_selectedFileSubscribed ? editError(result.error().code) : result.error().message);
+		reportWriteFailure(result);
 		co_return;
 	}
 	applyServerInfo(*result, false);
@@ -1663,16 +1656,9 @@ QCoro::Task<> ConfigEditorController::deleteTask(QString fileName, bool wasActiv
 		co_return;
 	}
 	setSaving(false);
-	if(version != m_draftSerial || !writable() || (result ? !validSelection(*result) : result.error().code == "config_commit_unknown"_L1))
+	if(version != m_draftSerial || !writable() || !result || !validSelection(*result))
 	{
-		m_loaded = false;
-		emit draftEditsChanged();
-		setErrorText(editError(u"config_commit_unknown"_s));
-		co_return;
-	}
-	if(!result)
-	{
-		setErrorText(m_selectedFileSubscribed ? editError(result.error().code) : result.error().message);
+		reportWriteFailure(result);
 		co_return;
 	}
 	applyServerInfo(*result, false);

@@ -148,6 +148,8 @@ public:
 	static client::Result<ConfigJsonPatcher> parseJsonc(QStringView text);
 	// Parses any single JSONC value (object, array, string, number, bool, or null) preserving key order.
 	static client::Result<OrderedJsonValue> parseJsoncValue(QStringView text, bool requireSafe = false);
+	// Subscription change markers only. Tagged leaves are not configuration values; never serialize this tree.
+	static client::Result<OrderedJsonObject> comparisonRoot(QStringView text);
 
 	const OrderedJsonObject& orderedRoot() const { return m_root; }
 	void setOrderedRoot(OrderedJsonObject root) { m_root = std::move(root); }

@@ -650,6 +650,11 @@ void ServerClient::onTextMessage(const QString& text)
 	if(const auto* response = std::get_if<proto::ResponseFrame>(&*frame))
 	{
 		Result<QJsonObject> result = response->ok ? Result<QJsonObject>(response->result) : std::unexpected(Failure(response->error, response->code));
+		if(!result)
+		{
+			// The frame reader also defaults missing/null ok to false. That is not an explicit rejection.
+			result.error().serverRejected = document.object().value(u"ok"_s).isBool();
+		}
 		complete(response->id, std::move(result));
 		return;
 	}

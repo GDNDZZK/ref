@@ -189,12 +189,13 @@ signals:
 
 private:
 	// A preview is a new comparison point for local markers, never a new disk baseline.
+	// Anchors and origins contain only comparisonRoot values, never the editable tree.
 	using DraftOrigins = QMap<QStringList, OrderedJsonValue>;
 	struct DraftState
 	{
 		QString rawText;
 		QStringList releaseIds;
-		OrderedJsonObject anchor;
+		std::optional<OrderedJsonObject> anchor;
 		QList<proto::ConfigChange> changes;
 		DraftOrigins origins;
 		QString mode;
@@ -209,6 +210,7 @@ private:
 	bool visualRoundTripSafe(QStringView raw) const;
 	std::optional<QString> expectedRevision() const;
 	QString editError(const QString& code) const;
+	void reportWriteFailure(const client::Result<proto::ConfigFilesInfo>& result);
 	QCoro::Task<> previewResetTask(QString file, QString expected, DraftState draft, proto::ResetTarget target);
 	bool applyResetDraft(const proto::ConfigResetPreview& preview);
 
@@ -243,7 +245,7 @@ private:
 	bool m_hasValidBaseline = true;
 	std::optional<proto::SubscriptionEdits> m_edits;
 	QStringList m_releaseIds;
-	OrderedJsonObject m_anchor;
+	std::optional<OrderedJsonObject> m_anchor;
 	QList<proto::ConfigChange> m_anchorChanges;
 	DraftOrigins m_origins;
 	QList<proto::ConfigChange> m_changes;

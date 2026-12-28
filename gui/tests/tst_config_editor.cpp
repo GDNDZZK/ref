@@ -253,7 +253,7 @@ private:
 		{
 			if(m_rejectSave)
 			{
-				m_fake.fail(request, u"do-not-echo"_s, u"config_stale"_s);
+				m_fake.fail(request, u"do-not-echo"_s);
 				return;
 			}
 			if(previous)
@@ -1101,22 +1101,191 @@ private slots:
 		f.editor.resetOverrides({}, true);
 		QTRY_VERIFY(f.editor.rawText() == f.stub.m_scripts[u"ref.json"_s].preview);
 		QVERIFY(f.stub.m_activeRaw != f.stub.m_scripts[u"ref.json"_s].preview);
-		f.editor.setRawText(u"{\"a.b\":7}"_s);
+		// Over the server's depth limit, but still valid JSON for the editor.
+		const auto rejected = uR"({"a.b":7,"deep":)"_s + QString(65, u'[') + u'0' + QString(65, u']') + u'}';
+		f.editor.setRawText(rejected);
 		f.stub.m_scripts[u"ref.json"_s].savedChanges = QJsonArray{change(u"a.b"_s, u"new"_s)};
 		f.stub.m_rejectSave = true;
 		f.editor.save();
 		QTRY_COMPARE(failed.count(), 1);
 		QVERIFY(!f.editor.errorText().contains(u"do-not-echo"_s));
+		QVERIFY(f.editor.errorText().contains(u"rejected"_s));
+		QVERIFY(f.editor.canEdit());
+		QCOMPARE(f.editor.rawText(), rejected);
+		QCOMPARE(f.stub.m_requests.last().value(u"content"_s).toString(), rejected);
+		QVERIFY(f.editor.canUndoReset());
 		QVERIFY(f.editor.isDirty());
 		QVERIFY(saved.isEmpty());
 		f.stub.m_rejectSave = false;
+		f.editor.setRawText(uR"({"a.b":8})"_s);
 		f.editor.save();
 		QTRY_COMPARE(saved.count(), 1);
 		QCOMPARE(f.stub.m_requests.last().value(u"expected_revision"_s).toString(), u"ref.json:1"_s);
 		QCOMPARE(f.stub.m_requests.last().value(u"release_ids"_s).toArray(), QJsonArray{u"saved"_s});
-		QVERIFY(f.stub.m_activeRaw.contains(u'7'));
+		QCOMPARE(f.stub.m_activeRaw, uR"({"a.b":8})"_s);
 		QVERIFY(!f.editor.isDirty());
 		QVERIFY(f.editor.isSelectedFileSubscribed());
+	}
+
+	void saveRequiresFreshRead_data()
+	{
+		QTest::addColumn<QString>("reply");
+		QTest::addColumn<bool>("unknown");
+		QTest::newRow("stale") << u"config_stale"_s << false;
+		QTest::newRow("unavailable") << u"config_unavailable"_s << false;
+		QTest::newRow("commit-unknown") << u"config_commit_unknown"_s << true;
+		QTest::newRow("missing-ok") << u"missing"_s << true;
+		QTest::newRow("invalid-success") << u"malformed"_s << true;
+		QTest::newRow("mismatched-selection") << u"mismatch"_s << true;
+		QTest::newRow("disconnect") << u"disconnect"_s << true;
+	}
+
+	void saveRequiresFreshRead()
+	{
+		QFETCH(QString, reply);
+		QFETCH(bool, unknown);
+		EditorFixture f;
+		QTRY_VERIFY(f.connection.isConnected());
+		f.stub.m_activeSubscription = QJsonObject{{u"url"_s, u"https://example.org"_s}};
+		f.stub.m_activeRaw = uR"({"x":1})"_s;
+		f.editor.open();
+		QTRY_VERIFY(f.editor.canEdit());
+		QVERIFY(f.editor.setMode(u"json"_s));
+		const auto draft = uR"({"x":0.10000000000000001})"_s;
+		f.editor.setRawText(draft);
+		QSignalSpy saved(&f.editor, &workspace::ConfigEditorController::saved);
+		QSignalSpy failed(&f.editor, &workspace::ConfigEditorController::saveFailed);
+		QSignalSpy reconnect(&f.connection, &workspace::Connection::connected);
+		int saves = 0;
+		const auto answer = f.fake.onRequest;
+		f.fake.onRequest = [&, answer](const QJsonObject& request) {
+			if(request.value(u"op"_s).toString() != "save_config_file"_L1)
+			{
+				answer(request);
+				return;
+			}
+			++saves;
+			if(reply == "disconnect"_L1)
+			{
+				f.fake.socket()->close();
+			}
+			else if(reply == "missing"_L1)
+			{
+				f.fake.send({{u"kind"_s, u"response"_s}, {u"id"_s, request.value(u"id"_s)}, {u"error"_s, u"do-not-echo"_s}});
+			}
+			else if(reply == "malformed"_L1)
+			{
+				f.fake.respond(request, {});
+			}
+			else if(reply == "mismatch"_L1)
+			{
+				f.stub.m_activeCopies = 2;
+				answer(request);
+				f.stub.m_activeCopies = 1;
+			}
+			else
+			{
+				f.fake.fail(request, u"do-not-echo"_s, reply);
+			}
+		};
+		f.editor.save();
+		QTRY_COMPARE(failed.count(), 1);
+		QVERIFY(saved.isEmpty());
+		QVERIFY(f.editor.isDirty() && !f.editor.canEdit());
+		QCOMPARE(f.editor.rawText(), draft);
+		QVERIFY(!f.editor.errorText().contains(u"do-not-echo"_s));
+		QVERIFY(f.editor.errorText().contains(unknown ? u"outcome unknown"_s : u"stale or unavailable"_s));
+		f.editor.save();
+		QVERIFY(!f.editor.isBusy());
+		QCOMPARE(saves, 1);
+		if(reply == "disconnect"_L1)
+		{
+			QTRY_VERIFY(!reconnect.isEmpty());
+		}
+		QVERIFY(f.connection.isConnected());
+		QVERIFY(!f.editor.canEdit());
+		f.editor.discard();
+		QVERIFY(!f.editor.canEdit());
+		f.editor.reloadFromDisk();
+		QTRY_VERIFY(f.editor.canEdit());
+		QCOMPARE(saves, 1);
+	}
+
+	void exactNumbersAcrossResetAndUndo()
+	{
+		EditorFixture f;
+		QTRY_VERIFY(f.connection.isConnected());
+		f.stub.m_activeSubscription = QJsonObject{{u"url"_s, u"https://example.org"_s}};
+		f.stub.m_activeRaw = uR"({"a":9,"n":0.10000000000000001})"_s;
+		auto& script = f.stub.m_scripts[u"ref.json"_s];
+		script.changes = {change(u"a"_s, u"pin-a"_s)};
+		script.previewChanges = {change(u"n"_s)};
+		f.editor.open();
+		QTRY_VERIFY(f.editor.canEdit());
+		QCOMPARE(f.editor.mode(), u"json"_s);
+		const auto draft = uR"({"a":9,"n":0.1})"_s;
+		f.editor.setRawText(draft);
+		const auto n = [&] { return f.editor.resetGroup({u"n"_s}).value(u"available"_s).toBool(); };
+		QVERIFY(n());
+		script.preview = uR"({"a":1,"n":0.1,"\u006e":1})"_s;
+		f.editor.resetOverrides(f.editor.resetGroup({u"a"_s}), false);
+		QTRY_VERIFY(!f.editor.isBusy());
+		QCOMPARE(f.editor.rawText(), draft);
+		QVERIFY(!f.editor.canUndoReset());
+		script.preview = uR"({"a":1,"n":0.1})"_s;
+		f.editor.resetOverrides(f.editor.resetGroup({u"a"_s}), false);
+		QTRY_VERIFY(f.editor.canUndoReset());
+		QVERIFY(n());
+		const auto equivalent = uR"({"a":1,"n":10000000000000001e-17})"_s;
+		f.editor.setRawText(equivalent);
+		QVERIFY(!n());
+		f.editor.undoReset(false);
+		QVERIFY(n());
+		f.editor.undoReset(false);
+		QCOMPARE(f.editor.rawText(), draft);
+		QVERIFY(n());
+		f.editor.undoReset(true);
+		f.editor.undoReset(true);
+		QCOMPARE(f.editor.rawText(), equivalent);
+		QVERIFY(!n());
+		f.editor.save();
+		QTRY_VERIFY(!f.editor.isDirty());
+		const auto request = f.stub.m_requests.last();
+		QCOMPARE(request.value(u"content"_s).toString(), equivalent);
+		QCOMPARE(request.value(u"release_ids"_s).toArray(), QJsonArray{u"pin-a"_s});
+	}
+
+	void numericRuntimeResetPaths()
+	{
+		EditorFixture f;
+		QTRY_VERIFY(f.connection.isConnected());
+		f.stub.m_activeSubscription = QJsonObject{{u"url"_s, u"https://example.org"_s}};
+		f.stub.m_activeRaw = uR"({"n":1.00e3,"provider":{"p":{"options":{"chunkTimeout":1000.0},"models":{"m":{"limit":{"context":1000.0}}}}},"delay":{"bash":0.10000000000000001},"list":[0.10000000000000001]})"_s;
+		f.editor.open();
+		QTRY_VERIFY(f.editor.canEdit());
+		const auto raw = uR"({"n":1000,"provider":{"p":{"options":{"chunkTimeout":1000},"models":{"m":{"limit":{"context":1000}}}}},"delay":{"bash":0.1},"list":[0.1]})"_s;
+		f.editor.setRawText(raw);
+		QCOMPARE(f.editor.subscriptionChanges().size(), 4);
+		QVERIFY(!f.editor.resetGroup({u"n"_s}).value(u"modified"_s).toBool());
+		const QStringList options{u"provider"_s, u"p"_s, u"options"_s, u"chunkTimeout"_s};
+		const QStringList limit{u"provider"_s, u"p"_s, u"models"_s, u"m"_s, u"limit"_s, u"context"_s};
+		for(const auto& path : {options, limit, QStringList{u"delay"_s}, QStringList{u"list"_s}})
+		{
+			const auto target = f.editor.resetTarget({QVariant(path)});
+			QCOMPARE(target.value(u"draftPaths"_s).toList(), QVariantList{QVariant(path)});
+		}
+		f.stub.m_scripts[u"ref.json"_s].preview = f.stub.m_activeRaw;
+		f.editor.resetOverrides(f.editor.resetTarget({QVariant(options), QVariant(limit), QVariant(QStringList{u"delay"_s}),
+		                                               QVariant(QStringList{u"list"_s})}), false);
+		QTRY_VERIFY(f.editor.canUndoReset());
+		const auto request = f.stub.m_requests.last();
+		QCOMPARE(request.value(u"content"_s).toString(), raw);
+		const auto paths = request.value(u"target"_s).toObject().value(u"draft_paths"_s).toArray();
+		QCOMPARE(paths.size(), 4);
+		QVERIFY(paths.contains(QJsonArray::fromStringList(options)));
+		QVERIFY(paths.contains(QJsonArray::fromStringList(limit)));
+		QVERIFY(paths.contains(QJsonArray{u"delay"_s}));
+		QVERIFY(paths.contains(QJsonArray{u"list"_s}));
 	}
 
 	void configSubscriptionTargetsAndLatePreview()

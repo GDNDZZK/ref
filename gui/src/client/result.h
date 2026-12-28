@@ -14,6 +14,8 @@ struct Failure
 {
 	QString message;
 	QString code{};
+	// Local provenance only; transport and response parsing errors can also have no code.
+	bool serverRejected = false;
 
 	Failure() = default;
 	Failure(QString text, QString errorCode = {})
@@ -22,7 +24,7 @@ struct Failure
 	{
 	}
 	operator const QString&() const { return message; }
-	bool operator==(const Failure&) const = default;
+	bool operator==(const Failure& other) const { return message == other.message && code == other.code; }
 };
 
 // The result of a request: the answer, or the reason it failed (the backend's error text,

@@ -85,7 +85,8 @@ bool ConfigEditorController::writable() const
 
 bool ConfigEditorController::canEdit() const
 {
-	return m_loaded && writable() && (!m_selectedFileSubscribed || (m_edits && (m_edits->status == "ready"_L1 || m_edits->status == "conflict"_L1)));
+	return m_loaded && writable() && (!m_selectedFileSubscribed
+	       || (m_edits && m_anchor && (m_edits->status == "ready"_L1 || m_edits->status == "conflict"_L1)));
 }
 
 QString ConfigEditorController::editStatus() const
@@ -131,7 +132,14 @@ QString ConfigEditorController::editError(const QString& code) const
 void ConfigEditorController::restoreSavedEdits()
 {
 	m_releaseIds.clear();
-	m_anchor = m_baselineRoot;
+	m_anchor.reset();
+	if(m_edits)
+	{
+		if(const auto root = ConfigJsonPatcher::comparisonRoot(m_baselineRawText))
+		{
+			m_anchor = *root;
+		}
+	}
 	m_origins.clear();
 	m_anchorChanges = m_edits ? m_edits->changes : QList<proto::ConfigChange>{};
 	m_changes = m_anchorChanges;
@@ -155,8 +163,16 @@ void ConfigEditorController::updateChanges(bool branch)
 		m_redo.clear();
 	}
 	m_changes = m_anchorChanges;
-	if(m_edits && m_parseError.isEmpty())
+	if(m_edits && m_anchor && m_parseError.isEmpty())
 	{
+		const auto root = ConfigJsonPatcher::comparisonRoot(m_rawText);
+		if(!root)
+		{
+			setParseError(root.error().message);
+			emit draftEditsChanged();
+			return;
+		}
+		const ConfigJsonPatcher current(*root);
 		QMap<QStringList, QString> retained;
 		for(const auto& saved : std::as_const(m_edits->changes))
 		{
@@ -166,7 +182,7 @@ void ConfigEditorController::updateChanges(bool branch)
 			}
 		}
 		QList<proto::ConfigChange> delta;
-		collectChanges(OrderedJsonValue(m_anchor), OrderedJsonValue(m_patcher.orderedRoot()), {}, delta);
+		collectChanges(OrderedJsonValue(*m_anchor), OrderedJsonValue(*root), {}, delta);
 		for(const auto& change : std::as_const(delta))
 		{
 			// Keep the ID even if the draft appears to have returned to the upstream value.
@@ -198,7 +214,7 @@ void ConfigEditorController::updateChanges(bool branch)
 		}
 		m_changes.removeIf([&](const auto& item) {
 			const auto origin = m_origins.constFind(item.path);
-			return !item.id && origin != m_origins.cend() && origin.value() == m_patcher.orderedValueAt(item.path);
+			return !item.id && origin != m_origins.cend() && origin.value() == current.orderedValueAt(item.path);
 		});
 	}
 	emit draftEditsChanged();
@@ -414,7 +430,8 @@ QCoro::Task<> ConfigEditorController::previewResetTask(QString file, QString exp
 bool ConfigEditorController::applyResetDraft(const proto::ConfigResetPreview& preview)
 {
 	const auto parsed = ConfigJsonPatcher::parseJsonc(preview.rawText);
-	if(!parsed)
+	const auto anchor = ConfigJsonPatcher::comparisonRoot(preview.rawText);
+	if(!parsed || !anchor)
 	{
 		return false;
 	}
@@ -422,9 +439,9 @@ bool ConfigEditorController::applyResetDraft(const proto::ConfigResetPreview& pr
 	m_redo.clear();
 	DraftOrigins origins;
 	// First conflict preview changes the upstream basis. Never infer C from E.
-	if(editStatus() != "conflict"_L1)
+	if(m_anchor && editStatus() != "conflict"_L1)
 	{
-		const ConfigJsonPatcher previous(m_anchor);
+		const ConfigJsonPatcher previous(*m_anchor);
 		for(const auto& change : preview.changes)
 		{
 			if(change.id || change.path.isEmpty())
@@ -443,7 +460,7 @@ bool ConfigEditorController::applyResetDraft(const proto::ConfigResetPreview& pr
 			}
 		}
 	}
-	restoreDraft({preview.rawText, preview.releaseIds, parsed->orderedRoot(), preview.changes, origins, mode}, parsed->orderedRoot());
+	restoreDraft({preview.rawText, preview.releaseIds, *anchor, preview.changes, origins, mode}, parsed->orderedRoot());
 	return true;
 }
 
