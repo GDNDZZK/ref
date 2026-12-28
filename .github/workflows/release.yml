@@ -1,7 +1,7 @@
 # Builds the release archives (ref-tui, ref-web, ref-gui and ref-all) for 6 platforms.
 # Pushing a tag like v0.2.0 publishes them as a GitHub Release.
 # v0.3.0-rc.12 is blocked pending protected review and safe artifact handling.
-# Manual branch runs may only collect read-only evidence, without uploading artifacts.
+# Manual verification is blocked before checkout, including PortableGit evidence collection.
 name: Release
 
 on:
@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Windows verification stage (real-fixture and test are blocked pending review)
+        description: Windows verification stage (all modes blocked pending review)
         type: choice
         required: true
         default: evidence
@@ -30,15 +30,29 @@ jobs:
     outputs:
       setup: ${{ steps.windows.outputs.mode }}
     steps:
-      - name: Require a branch for manual builds and a new tag for releases
+      - name: Reject unauthorized manual verification and require a new release tag
         shell: bash
+        env:
+          REQUESTED_MODE: ${{ inputs.mode }}
         run: |
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            [[ "$GITHUB_REF_TYPE" == branch ]] || { echo 'Run manual builds from a branch.'; exit 1; }
-          else
-            [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag &&
-               '${{ github.event.created }}' == true && '${{ github.event.deleted }}' == false &&
-               "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9a-zA-Z.-]+)?$ ]] || exit 1
+            [[ "$GITHUB_REF_TYPE" == branch ]] || { echo '::error::Manual verification requires a branch.'; exit 1; }
+            case "$REQUESTED_MODE" in
+              evidence)
+                echo '::error::PortableGit evidence uses 7zr to list and extract. Independent source review (A) and controlled parsing are not in place.' ;;
+              real-fixture|test)
+                echo '::error::Protected execution review and private artifact handling are unavailable.' ;;
+              *) echo '::error::Unsupported verification mode.' ;;
+            esac
+            exit 1
+          fi
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag &&
+             '${{ github.event.created }}' == true && '${{ github.event.deleted }}' == false &&
+             "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9a-zA-Z.-]+)?$ ]] || exit 1
+          # Actions expressions ignore case. Never route an alias through the ordinary ZIP path.
+          if [[ "${GITHUB_REF_NAME,,}" == v0.3.0-rc.12 && "$GITHUB_REF_NAME" != v0.3.0-rc.12 ]]; then
+            echo '::error::Noncanonical spelling of v0.3.0-rc.12.'
+            exit 1
           fi
       - uses: actions/checkout@v7
         if: github.event_name == 'push'
@@ -61,19 +75,10 @@ jobs:
         shell: bash
         env:
           APPROVED_TAG: ${{ vars.WINDOWS_SETUP_TAG }}
-          REQUESTED_MODE: ${{ inputs.mode }}
         run: |
           # Archive review, basic extraction and installer distribution are separate approvals.
           readonly distribution_approved=false
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            case "$REQUESTED_MODE" in
-              evidence) mode=evidence ;;
-              real-fixture|test)
-                echo '::error::Protected execution review and private artifact handling are unavailable.'
-                exit 1 ;;
-              *) exit 1 ;;
-            esac
-          elif [[ "$GITHUB_REF_NAME" == v0.3.0-rc.12 ]]; then
+          if [[ "${GITHUB_REF_NAME,,}" == v0.3.0-rc.12 ]]; then
             [[ "$GITHUB_REPOSITORY" == GDNDZZK/ref && "$GITHUB_RUN_ATTEMPT" == 1 &&
                "$APPROVED_TAG" == "$GITHUB_REF_NAME" && "$distribution_approved" == true ]] || {
               echo '::error::rc.12 requires a new approved repository tag and distribution clearance.'
@@ -90,29 +95,6 @@ jobs:
             mode=zip
           fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
-
-  evidence:
-    needs: frontend
-    if: github.event_name == 'workflow_dispatch' && needs.frontend.outputs.setup == 'evidence'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { target: x86_64-pc-windows-msvc, os: windows-2025 }
-          - { target: aarch64-pc-windows-msvc, os: windows-11-arm }
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Inspect PortableGit without executing the archive or its contents
-        shell: pwsh
-        env:
-          TARGET: ${{ matrix.target }}
-          HOSTED: ${{ runner.environment }}
-        run: |
-          ./scripts/windows/test-setup.ps1 -Target $env:TARGET -RealArchive -EvidenceOnly `
-            -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"
 
   # No manual run may enter the artifact-producing graph on a public repository.
   web:
@@ -468,7 +450,9 @@ jobs:
           from pathlib import Path
           env = os.environ
           version = env['GITHUB_REF_NAME'] if env['GITHUB_EVENT_NAME'] == 'push' else env['GITHUB_SHA'][:7]
-          rc12 = version == 'v0.3.0-rc.12'
+          rc12 = version.casefold() == 'v0.3.0-rc.12'
+          if rc12 and version != 'v0.3.0-rc.12':
+              raise SystemExit('Noncanonical spelling of v0.3.0-rc.12')
           if rc12 and env['SETUP_MODE'] != 'publish':
               raise SystemExit('rc.12 cannot be released without both installers')
           targets = [f'{arch}-{os}' for arch in ('aarch64', 'x86_64')
@@ -638,13 +622,10 @@ jobs:
       - name: Require independent final-byte acceptance
         shell: bash
         run: |
-          # Actions expressions ignore case; only the exact tag has this additional policy.
-          if [[ "$GITHUB_REF_NAME" == v0.3.0-rc.12 ]]; then
-            # Must bind H, tag, run/attempt, targets, artifact IDs, tools, final digests,
-            # VM results and reviewers to a protected record before pinning SHA256SUMS.
-            echo '::error::No protected rc.12 final-byte acceptance is connected.'
-            exit 1
-          fi
+          # Must bind H, tag, run/attempt, targets, artifact IDs, tools, final digests,
+          # VM results and reviewers to a protected record before pinning SHA256SUMS.
+          echo '::error::No protected rc.12 final-byte acceptance is connected.'
+          exit 1
 
   publish:
     name: checksums and release
@@ -667,7 +648,7 @@ jobs:
       - name: Require dedicated rc.12 notes and protected publication approval
         shell: bash
         run: |
-          if [[ "$GITHUB_REF_NAME" == v0.3.0-rc.12 ]]; then
+          if [[ "${GITHUB_REF_NAME,,}" == v0.3.0-rc.12 ]]; then
             notes_file=.github/release-notes/v0.3.0-rc.12.md
             notices=https://github.com/GDNDZZK/ref/blob/v0.3.0-rc.12/docs/third-party-notices.md
             [[ -f "$notes_file" && ! -L "$notes_file" ]] &&
