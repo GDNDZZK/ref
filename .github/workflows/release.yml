@@ -1,13 +1,20 @@
 # Builds the release archives (ref-tui, ref-web, ref-gui and ref-all) for 6 platforms.
 # Pushing a tag like v0.2.0 publishes them as a GitHub Release.
-# Running it by hand (Actions tab -> Release -> Run workflow) only builds; the archives
-# can then be downloaded from the run page.
+# v0.3.0-rc.12 is blocked pending protected review and safe artifact handling.
+# Manual branch runs may only collect read-only evidence, without uploading artifacts.
 name: Release
 
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Windows verification stage (real-fixture and test are blocked pending review)
+        type: choice
+        required: true
+        default: evidence
+        options: [evidence, real-fixture, test]
 
 permissions:
   contents: read
@@ -17,9 +24,8 @@ env:
   MACOSX_DEPLOYMENT_TARGET: "15.0"
 
 jobs:
-  # The frontend is built once; every platform embeds the same files.
   frontend:
-    name: build web frontend
+    name: check release prerequisites
     runs-on: ubuntu-24.04
     outputs:
       setup: ${{ steps.windows.outputs.mode }}
@@ -35,6 +41,7 @@ jobs:
                "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9a-zA-Z.-]+)?$ ]] || exit 1
           fi
       - uses: actions/checkout@v7
+        if: github.event_name == 'push'
         with:
           persist-credentials: false
 
@@ -54,18 +61,69 @@ jobs:
         shell: bash
         env:
           APPROVED_TAG: ${{ vars.WINDOWS_SETUP_TAG }}
+          REQUESTED_MODE: ${{ inputs.mode }}
         run: |
           # Archive review, basic extraction and installer distribution are separate approvals.
           readonly distribution_approved=false
-          mode=zip
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            mode=evidence
+            case "$REQUESTED_MODE" in
+              evidence) mode=evidence ;;
+              real-fixture|test)
+                echo '::error::Protected execution review and private artifact handling are unavailable.'
+                exit 1 ;;
+              *) exit 1 ;;
+            esac
+          elif [[ "$GITHUB_REF_NAME" == v0.3.0-rc.12 ]]; then
+            [[ "$GITHUB_REPOSITORY" == GDNDZZK/ref && "$GITHUB_RUN_ATTEMPT" == 1 &&
+               "$APPROVED_TAG" == "$GITHUB_REF_NAME" && "$distribution_approved" == true ]] || {
+              echo '::error::rc.12 requires a new approved repository tag and distribution clearance.'
+              exit 1
+            }
+            # A repository variable and this code flag cannot attest to the frozen commit H,
+            # all preflight reviews or private custody of intermediate artifacts. Never fall back.
+            echo '::error::Protected rc.12 authorization and artifact custody are not connected.'
+            exit 1
           elif [[ "$distribution_approved" == true && "$GITHUB_EVENT_NAME" == push &&
                   "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == "$APPROVED_TAG" ]]; then
             mode=publish
+          else
+            mode=zip
           fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
 
+  evidence:
+    needs: frontend
+    if: github.event_name == 'workflow_dispatch' && needs.frontend.outputs.setup == 'evidence'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-pc-windows-msvc, os: windows-2025 }
+          - { target: aarch64-pc-windows-msvc, os: windows-11-arm }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Inspect PortableGit without executing the archive or its contents
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          HOSTED: ${{ runner.environment }}
+        run: |
+          ./scripts/windows/test-setup.ps1 -Target $env:TARGET -RealArchive -EvidenceOnly `
+            -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"
+
+  # No manual run may enter the artifact-producing graph on a public repository.
+  web:
+    name: build web frontend
+    needs: frontend
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/web-build
       - uses: actions/upload-artifact@v7
         with:
@@ -97,7 +155,7 @@ jobs:
   # 22.04 (glibc 2.35), so they run on more distributions.
   build:
     name: build (${{ matrix.target }})
-    needs: frontend
+    needs: web
     strategy:
       fail-fast: false
       matrix:
@@ -169,7 +227,7 @@ jobs:
   # CI already runs the full suite and release only needs the deployed binary.
   gui:
     name: gui (${{ matrix.target }})
-    needs: frontend
+    needs: web
     strategy:
       fail-fast: false
       matrix:
@@ -356,16 +414,6 @@ jobs:
           if ($digest -cne (Get-FileHash -LiteralPath $zip).Hash) { throw 'ZIP changed during inspection' }
           "INSPECTED_ZIP=$digest" >> $env:GITHUB_ENV
 
-      - name: Inspect PortableGit without executing the archive or its contents
-        if: runner.os == 'Windows' && env.SETUP_MODE == 'evidence' && github.event_name == 'workflow_dispatch'
-        shell: pwsh
-        env:
-          TARGET: ${{ matrix.target }}
-          HOSTED: ${{ runner.environment }}
-        run: |
-          ./scripts/windows/test-setup.ps1 -Target $env:TARGET -RealArchive -EvidenceOnly `
-            -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"
-
       - uses: TheMrMilchmann/setup-msvc-dev@v4
         if: runner.os == 'Windows' && (env.SETUP_MODE == 'test' || env.SETUP_MODE == 'publish')
         with:
@@ -416,20 +464,25 @@ jobs:
           py=python3
           if [[ "$RUNNER_OS" == Windows ]]; then py=python; fi
           "$py" - <<'PY'
-          import hashlib, os
+          import hashlib, os, posixpath, stat, tarfile, zipfile
           from pathlib import Path
           env = os.environ
           version = env['GITHUB_REF_NAME'] if env['GITHUB_EVENT_NAME'] == 'push' else env['GITHUB_SHA'][:7]
+          rc12 = version == 'v0.3.0-rc.12'
+          if rc12 and env['SETUP_MODE'] != 'publish':
+              raise SystemExit('rc.12 cannot be released without both installers')
           targets = [f'{arch}-{os}' for arch in ('aarch64', 'x86_64')
                      for os in ('unknown-linux-gnu', 'apple-darwin', 'pc-windows-msvc')]
           def names(target):
               win = target.endswith('-windows-msvc')
               suffix = '.zip' if win else '.tar.gz'
               expected = {f'ref-{kind}-{version}-{target}{suffix}' for kind in ('tui', 'web', 'gui', 'all')}
-              if win and env['SETUP_MODE'] == 'publish':
+              if win and (rc12 or env['SETUP_MODE'] == 'publish'):
                   expected.add(f'ref-setup-{version}-{target}.exe')
               return expected
           def exact(directory, expected, folders=False):
+              if directory.is_symlink() or not directory.is_dir():
+                  raise SystemExit('Invalid asset directory')
               entries = list(directory.iterdir())
               if {e.name for e in entries} != expected:
                   raise SystemExit(f'Unexpected asset set in {directory}')
@@ -437,9 +490,67 @@ jobs:
                   valid = e.is_dir() if folders else e.is_file() and e.stat().st_size > 0
                   if e.is_symlink() or not valid:
                       raise SystemExit(f'Invalid asset in {directory}')
+
+          def verify_notices(archive: Path, root: str) -> None:
+              files = ('LICENSE', 'README.md', 'README.zh-CN.md',
+                       'docs/third-party-notices.md', 'docs/third-party-licenses.md')
+              required = {f'{root}/{p}'.casefold(): p for p in files}
+              seen = set()
+              zipped = archive.suffix == '.zip'
+              try:
+                  with (zipfile.ZipFile(archive) if zipped else tarfile.open(archive, 'r:gz')) as src:
+                      for member in (src.infolist() if zipped else src):
+                          name = member.filename if zipped else member.name
+                          key = posixpath.normpath(name.replace('\\', '/')).casefold()
+                          if key in (root.casefold(), f'{root}/docs'.casefold()):
+                              directory = member.is_dir() if zipped else member.isdir()
+                              if zipped:
+                                  attrs = member.external_attr
+                                  directory = (directory and not (attrs & 0x448) and
+                                               stat.S_IFMT(attrs >> 16) in (0, stat.S_IFDIR))
+                              if not directory:
+                                  raise SystemExit('Invalid notice directory')
+                          if key not in required:
+                              continue
+                          path = required[key]
+                          if name != f'{root}/{path}' or path in seen:
+                              raise SystemExit('Aliased or duplicate notice')
+                          seen.add(path)
+                          local = Path(path)
+                          if local.is_symlink() or local.parent.is_symlink() or not local.is_file():
+                              raise SystemExit('Invalid checkout notice')
+                          expected = local.read_bytes()
+                          if zipped:
+                              # Windows 7-Zip may omit the Unix type. Reject DOS directory,
+                              # volume, device and reparse attributes as well as Unix links.
+                              attrs = member.external_attr
+                              regular = (member.orig_filename == name and not (attrs & 0x458) and
+                                         stat.S_IFMT(attrs >> 16) in (0, stat.S_IFREG))
+                              size = member.file_size
+                          else:
+                              regular = member.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and not member.issparse()
+                              size = member.size
+                          if not regular or not expected or size != len(expected):
+                              raise SystemExit('Invalid notice member')
+                          with (src.open(member) if zipped else src.extractfile(member)) as f:
+                              if f.read(size + 1) != expected:
+                                  raise SystemExit('Notice differs from checkout')
+              except Exception as error:
+                  raise SystemExit(f'Cannot read notices in {archive.name}') from error
+              if seen != set(files):
+                  raise SystemExit('Missing release notices')
+
           dist = Path('dist')
           if env['TARGET'] != 'aggregate':
-              exact(dist, names(env['TARGET']))
+              target = env['TARGET']
+              if target not in targets or target.endswith('-windows-msvc') != (env['RUNNER_OS'] == 'Windows'):
+                  raise SystemExit('Unexpected package target')
+              expected = names(target)
+              exact(dist, expected)
+              if rc12 or env['SETUP_MODE'] == 'test':
+                  for name in expected:
+                      if name.endswith(('.zip', '.tar.gz')):
+                          verify_notices(dist / name, name.removesuffix('.zip').removesuffix('.tar.gz'))
               if env['RUNNER_OS'] == 'Windows':
                   checked = {'all': ('zip', 'INSPECTED_ZIP')}
                   if env['SETUP_MODE'] == 'publish':
@@ -464,6 +575,8 @@ jobs:
                   (source / name).rename(dist / name)
               assets.update(expected)
           exact(dist, assets)
+          if rc12 and len(assets) != 26:
+              raise SystemExit('rc.12 requires 24 archives and two installers')
           digests = set()
           with (dist / 'SHA256SUMS').open('x', encoding='ascii') as out:
               for name in sorted(assets):
@@ -473,6 +586,10 @@ jobs:
                       raise SystemExit('Duplicate release digest')
                   digests.add(digest)
                   print(f'{digest}  {name}', file=out)
+          if rc12:
+              exact(dist, assets | {'SHA256SUMS'})
+              if len((dist / 'SHA256SUMS').read_bytes().splitlines()) != 26:
+                  raise SystemExit('Expected 26 rc.12 checksums')
           PY
           if [[ "$TARGET" == aggregate ]]; then (cd dist && sha256sum --strict --quiet -c SHA256SUMS); fi
 
@@ -484,7 +601,7 @@ jobs:
 
   checksums:
     name: manual checksums
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && needs.frontend.outputs.setup == 'test'
     needs: [frontend, package]
     runs-on: ubuntu-24.04
     steps:
@@ -508,10 +625,35 @@ jobs:
           path: dist/SHA256SUMS
           if-no-files-found: error
 
+  # Not an approval: do not name an environment until its protections have been verified.
+  rc12-acceptance:
+    if: github.event_name == 'push' && github.ref == 'refs/tags/v0.3.0-rc.12'
+    needs: [frontend, package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - *get-packages
+      - *checksums
+      - name: Require independent final-byte acceptance
+        shell: bash
+        run: |
+          # Actions expressions ignore case; only the exact tag has this additional policy.
+          if [[ "$GITHUB_REF_NAME" == v0.3.0-rc.12 ]]; then
+            # Must bind H, tag, run/attempt, targets, artifact IDs, tools, final digests,
+            # VM results and reviewers to a protected record before pinning SHA256SUMS.
+            echo '::error::No protected rc.12 final-byte acceptance is connected.'
+            exit 1
+          fi
+
   publish:
     name: checksums and release
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [frontend, package]
+    needs: [frontend, package, rc12-acceptance]
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' && !cancelled() && !failure() &&
+      needs.frontend.result == 'success' && needs.package.result == 'success' &&
+      ((github.ref == 'refs/tags/v0.3.0-rc.12' && needs.rc12-acceptance.result == 'success') ||
+       (github.ref != 'refs/tags/v0.3.0-rc.12' && needs.rc12-acceptance.result == 'skipped'))
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -522,6 +664,21 @@ jobs:
           persist-credentials: false
       - *get-packages
       - *checksums
+      - name: Require dedicated rc.12 notes and protected publication approval
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_NAME" == v0.3.0-rc.12 ]]; then
+            notes_file=.github/release-notes/v0.3.0-rc.12.md
+            notices=https://github.com/GDNDZZK/ref/blob/v0.3.0-rc.12/docs/third-party-notices.md
+            [[ -f "$notes_file" && ! -L "$notes_file" ]] &&
+              grep -Fq -e "]($notices)" -e "<$notices>" -- "$notes_file" || {
+              echo '::error::Missing dedicated rc.12 notes or notices link.'
+              exit 1
+            }
+            # No approved source URL, protected manifest comparison or public readback yet.
+            echo '::error::Protected rc.12 publication is not connected.'
+            exit 1
+          fi
       - *upload-checksums
 
       # The text of the release is .github/release-notes/<tag>.md when that file exists
@@ -552,7 +709,9 @@ jobs:
   sync-meta:
     name: sync release metadata
     needs: publish
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' &&
+      !cancelled() && !failure() && needs.publish.result == 'success'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
