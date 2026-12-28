@@ -396,7 +396,7 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
         Request::RemoveQueued {
             session_id,
             message_id,
-        } => remove_queued(hub, &session_id, &message_id).await,
+        } => remove_queued(hub, conn, &session_id, &message_id).await,
         Request::Shell {
             session_id,
             command,
@@ -1370,6 +1370,23 @@ fn is_prompt(m: &Message) -> bool {
     m.role == Role::User && m.source == MessageSource::Human
 }
 
+pub(crate) fn can_restore(conn: &Conn) -> bool {
+    !conn.kill.is_cancelled() && !conn.lock().readonly
+}
+
+fn projected_slot(image: &ImageData) -> bool {
+    image.is_stub() && image.id.is_none() && image.size.is_none()
+}
+
+async fn projected_unavailable(store: &crate::store::Store, image: &ImageData) -> bool {
+    if !projected_slot(image) {
+        return false;
+    }
+    let store = store.clone();
+    let check = tokio::task::spawn_blocking(move || store.reference_lease());
+    !matches!(check.await, Ok(Ok(true)))
+}
+
 fn same_live(hub: &Hub, s: &Arc<Session>, st: &SessionState) -> bool {
     !st.closed
         && !hub.shutdown.is_cancelled()
@@ -1442,10 +1459,10 @@ async fn image_binding(
             return None;
         }
         let message = store
-            .load_messages_range(&session_id, seq, seq + 1)
+            .load_messages_range(&session_id, seq, seq.checked_add(1)?)
             .ok()?
             .pop()?;
-        Some((seq, message))
+        (message.id == message_id).then_some((seq, message))
     })
     .await
     .ok()
@@ -1498,13 +1515,13 @@ async fn get_image(
     let lookup = || image_binding(hub, session.as_ref(), &session_id, mid, &image_id);
     let (location, image, prompt) = lookup().await?;
     let result = if prompt {
-        // Inline history does not wait for the depot. Only a reference needs to be
-        // retained and compared after I/O, including on missing/damaged failures.
-        let expected = image.is_stub().then(|| image.clone());
-        let result = attachments::resolve(hub.store.clone(), image, observer).await;
-        if let Some(expected) = expected
-            && lookup().await? != (location, expected, true)
-        {
+        let result = if projected_unavailable(&hub.store, &image).await {
+            Err(Failure::Unavailable)
+        } else {
+            attachments::resolve(hub.store.clone(), image.clone(), observer).await
+        };
+        // Even an inline history row may have changed during the disk read.
+        if lookup().await? != (location, image, true) {
             return Err(IMAGE_GONE.into());
         }
         result
@@ -1654,7 +1671,7 @@ fn check_restore_size(value: &Value) -> Result<(), Failure> {
 }
 
 async fn restore_prompt(hub: &Hub, m: &Message, queued: bool) -> Result<Value, Failure> {
-    let text = if queued || m.source == MessageSource::Human {
+    let text = if queued || is_prompt(m) {
         m.raw_text()
     } else {
         String::new()
@@ -1666,6 +1683,11 @@ async fn restore_prompt(hub: &Hub, m: &Message, queued: bool) -> Result<Value, F
     };
     let referenced = images.iter().any(|item| item.image.is_stub());
     if is_prompt(m) {
+        if let Some(item) = images.iter().find(|item| projected_slot(&item.image))
+            && projected_unavailable(&hub.store, &item.image).await
+        {
+            return Err(Failure::Unavailable);
+        }
         images = attachments::restore(hub.store.clone(), images).await?;
     } else if referenced {
         return Err(Failure::Unavailable);
@@ -1674,34 +1696,63 @@ async fn restore_prompt(hub: &Hub, m: &Message, queued: bool) -> Result<Value, F
     if queued {
         reply["removed"] = Value::Bool(true);
     }
-    if referenced {
-        check_restore_size(&reply)?;
-    }
+    check_restore_size(&reply)?;
     Ok(reply)
 }
 
-async fn remove_queued(hub: &Arc<Hub>, session_id: &str, message_id: &str) -> Reply {
+fn check_restore_authority(conn: &Conn, st: &SessionState) -> Result<(), ApiError> {
+    if !can_restore(conn) {
+        return Err(attachment_error(Failure::Unavailable));
+    }
+    if st.text_base.conflicted() {
+        return Err(crate::ops::SAVE_CONFLICT.into());
+    }
+    Ok(())
+}
+
+fn unique_queued<'a>(st: &'a SessionState, id: &str) -> Result<Option<&'a Message>, ApiError> {
+    let mut matches = st.queue.iter().filter(|m| m.id == id);
+    let first = matches.next();
+    if matches.next().is_some() {
+        return Err(attachment_error(Failure::Unavailable));
+    }
+    Ok(first)
+}
+
+async fn remove_queued(
+    hub: &Arc<Hub>,
+    conn: &Arc<Conn>,
+    session_id: &str,
+    message_id: &str,
+) -> Reply {
     let s = live(hub, session_id)?;
-    let expected = s.lock().queue.iter().find(|m| m.id == message_id).cloned();
+    let expected = {
+        let st = s.lock();
+        check_restore_authority(conn, &st)?;
+        if !same_live(hub, &s, &st) {
+            return Err(attachment_error(Failure::Unavailable));
+        }
+        unique_queued(&st, message_id)?.cloned()
+    };
     let Some(expected) = expected else {
         return Ok(json!({ "removed": false }));
     };
-    match restore_prompt(hub, &expected, true).await {
-        Ok(reply) if crate::engine::remove_queued(hub, &s, &expected).is_some() => Ok(reply),
-        Err(error) => {
-            let st = s.lock();
-            if same_live(hub, &s, &st)
-                && st
-                    .queue
-                    .iter()
-                    .any(|m| crate::engine::same_prompt(m, &expected))
-            {
-                return Err(attachment_error(error));
-            }
-            Ok(json!({ "removed": false }))
-        }
-        Ok(_) => Ok(json!({ "removed": false })),
+    let restored = restore_prompt(hub, &expected, true).await;
+    if restored.is_ok()
+        && crate::engine::remove_queued(hub, conn, &s, &expected).is_some()
+    {
+        return restored.map_err(attachment_error);
     }
+    let st = s.lock();
+    check_restore_authority(conn, &st)?;
+    if same_live(hub, &s, &st)
+        && let Some(current) = unique_queued(&st, message_id)?
+        && crate::engine::same_prompt(current, &expected)
+        && let Err(error) = restored
+    {
+        return Err(attachment_error(error));
+    }
+    Ok(json!({ "removed": false }))
 }
 
 const UNDO_CHANGED: &str = "The conversation changed. Please retry undo.";
