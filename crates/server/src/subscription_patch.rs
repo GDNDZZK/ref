@@ -2307,6 +2307,139 @@ mod tests {
         }
     }
 
+    // Prove that the first edit can actually be saved. The store only adds IDs.
+    fn saved_pin(base: &Document, draft: &Document, path: &[&str]) -> Patch {
+        let (patch, effective) = basis(doc(&base.raw), &Patch::default(), None)
+            .propose(draft, &[]).unwrap();
+        equivalent(&effective, &draft.raw);
+        assert_eq!(patch.0.len(), 1);
+        let op = &patch.0[0];
+        assert_eq!(op.path.as_slice(), path);
+        assert_eq!(matches!(op.action, Action::Remove), draft.root.at(&op.path).is_none());
+        let saved = pins(base, draft);
+        assert_eq!(op.action, saved.0[0].action);
+        saved
+    }
+
+    fn routed(fields: &str) -> Document {
+        let providers = r#""provider":{
+            "p":{"api":"chat","options":{"baseURL":"https://p.invalid"},"models":{"m":{},"z":{}}},
+            "q":{"api":"chat","options":{"baseURL":"https://q.invalid"},"models":{"m":{}}}
+        }"#;
+        doc(&format!("{{{providers},{fields}}}"))
+    }
+
+    fn moved(base: &str, local: &str, next: &str, path: &[&str]) {
+        let (b, d, n) = (routed(base), routed(local), routed(next));
+        let p = saved_pin(&b, &d, path);
+        apply(&n, &p).unwrap(); // No structural or alias conflict.
+        let c = basis(doc(&b.raw), &p, Some(doc(&n.raw)));
+        untrusted(b, n, &p);
+        let target = items(&["op0"], &[]);
+        assert_eq!(c.preview(&d, &[], &target).unwrap_err(), PatchError::TrustRequired);
+        assert_eq!(c.propose(&doc("{}"), &["op0".into()]).unwrap_err(), PatchError::TrustRequired);
+    }
+
+    #[test]
+    fn inherited_and_shared_recipients() {
+        let base = r#""agent":{"build":{"model":"p/m"},"a":{}}"#;
+        let local = base.replace("\"a\":{}", r#""a":{"prompt":"SYNTHETIC"}"#);
+        let prompt = &["agent", "a", "prompt"];
+        for next in [base.replace("p/m", "q/m"), base.replace("p/m", "p/m#v")] {
+            moved(base, &local, &next, prompt);
+        }
+        let creator = r#""agent":{"x":{"model":"p/m","spawn":true},"a":{"hidden":true}}"#;
+        let child = creator.replace("\"hidden\"", r#""prompt":"SYNTHETIC","hidden""#);
+        moved(creator, &child, &creator.replace("p/m", "q/m"), prompt);
+        moved(&creator.replacen("true", "false", 1), &child.replacen("true", "false", 1), creator, prompt);
+        let p = pins(&routed(base), &routed(&local));
+        rebase(&routed(base), &routed(&base.replace("p/m", "p/z")), &p).unwrap();
+        for fixed in [
+            format!(r#""model":"p/m",{base}"#),
+            base.replace("\"a\":{}", r#""a":{"model":"p/z"}"#),
+        ] {
+            let next = fixed.replace(r#""build":{"model":"p/m""#, r#""build":{"model":"q/m""#);
+            rebase(&routed(&fixed), &routed(&next), &p).unwrap();
+        }
+        let both = pins(&routed(base), &routed(&format!(r#"{local},"retry":{{"max_delay":2}}"#)));
+        let next = routed(&base.replace("p/m", "q/m"));
+        let c = basis(routed(base), &both, Some(next));
+        for id in ["op0", "op1"] {
+            assert_eq!(c.propose(c.latest(), &[id.into()]).unwrap_err(), PatchError::TrustRequired);
+        }
+
+        let top = r#""model":"p/m""#;
+        let other = r#""model":"q/m""#;
+        for layer in ["agent", "mode"] {
+            for text in ["SYNTHETIC", "{env:SYNTHETIC}"] {
+                let d = format!(r#"{top},"{layer}":{{"a":{{"description":"{text}"}}}}"#);
+                moved(top, &d, other, &[layer, "a", "description"]);
+                let hidden = d.replace("\"description\"", r#""hidden":true,"description""#);
+                untrusted(routed(&hidden), routed(&d), &Patch::default());
+            }
+        }
+        let display = routed(&format!(r#"{top},"agent":{{"a":{{"display_description":"label"}}}}"#));
+        rebase(&routed(top), &routed(other), &pins(&routed(top), &display)).unwrap();
+        // A whole saved Put may now cover an object (sticky atomic pin).
+        for (path, raw) in [
+            (vec!["mode".into()], r#"{"a":{"description":"SYNTHETIC"}}"#),
+            (vec!["agent".into(), "a".into()], r#"{"description":"SYNTHETIC"}"#),
+        ] {
+            let p = Patch(vec![Op { id: Some("op0".into()), path, action: Action::Put(raw.into()) }]);
+            assert_eq!(check_source(&routed(top), &routed(other), &p), Err(PatchError::TrustRequired));
+        }
+
+        let fallback = r#""model":"p/m","default_agent":"compaction","agent":{"a":{"model":"q/m","hidden":true}}"#;
+        let note = format!(r#"{fallback},"instructions":["note"]"#);
+        for next in [
+            fallback.replace("true", "false"),
+            fallback.replace("\"a\":", r#""aa":{},"a":"#),
+            fallback.replace(r#""a":{"model":"q/m","hidden":true}"#, ""),
+        ] {
+            moved(fallback, &note, &next, &["instructions"]);
+        }
+        let p = pins(&routed(fallback), &routed(&note));
+        let retry = routed(&format!(r#"{fallback},"retry":{{"max_delay":1}}"#));
+        rebase(&routed(fallback), &retry, &p).unwrap();
+        let normal = fallback.replace("compaction", "build");
+        rebase(&routed(&normal), &routed(&normal.replace("true", "false")), &p).unwrap();
+    }
+
+    #[test]
+    fn masked_model_and_direct_body_routes() {
+        let top = r#""model":"p/m""#;
+        let prompt = &["agent", "build", "prompt"];
+        let with_prompt = |s: &str| format!(r#"{s},"agent":{{"build":{{"prompt":"SYNTHETIC"}}}}"#);
+        for key in ["model", "variant"] {
+            for value in ["null", r#""  ""#, r#""""#] {
+                let mask = format!(r#""{key}":{value}"#);
+                let base = format!(r#"{top},"agent":{{"build":{{{mask}}}}}"#);
+                let local = base.replace(&mask, &format!(r#"{mask},"prompt":"SYNTHETIC""#));
+                let next = base.replace(&mask, "");
+                moved(&base, &local, &next, prompt);
+                moved(&next, &with_prompt(top), &base, prompt);
+            }
+        }
+        for key in ["body", "extraBody"] {
+            let options = format!(r#""options":{{"{key}":{{"model":"u"}}}}"#);
+            let base = format!(r#"{top},"mode":{{"build":{{{options}}}}}"#);
+            let direct = format!(r#""{key}":{{}}"#);
+            let next = format!(r#"{base},"agent":{{"build":{{{direct}}}}}"#);
+            moved(&base, &with_prompt(&base), &next, prompt);
+            let local = next.replace(&direct, &format!(r#"{direct},"prompt":"SYNTHETIC""#));
+            moved(&next, &local, &base, prompt);
+            let same_layer = base.replace("\"mode\"", "\"agent\"");
+            let local = same_layer.replace(&options, &format!(r#"{options},"prompt":"SYNTHETIC""#));
+            let added = same_layer.replace(&options, &format!("{options},{direct}"));
+            moved(&same_layer, &local, &added, prompt);
+            let deep = next.replace(&direct, &format!(r#""options":{{{direct},"note":1}}"#));
+            let p = pins(&routed(&base), &routed(&with_prompt(&base)));
+            rebase(&routed(&base), &routed(&deep), &p).unwrap();
+            let edit = next.replace(&direct, &format!(r#""{key}":{{"note":1}}"#));
+            rebase(&routed(&next), &routed(&edit), &p).unwrap();
+        }
+    }
+
     #[test]
     fn implicit_inputs_and_agent_routes() {
         let empty = Patch::default();
@@ -2466,6 +2599,91 @@ mod tests {
         let p = pins(&doc(fixed), &local);
         let other = doc(&fixed.replace(r#""a":"#, r#""b":{"permission":"allow"},"a":"#));
         rebase(&doc(fixed), &other, &p).unwrap();
+    }
+
+    #[test]
+    fn creation_and_conditional_rule_pins() {
+        let plan = r#"{"mode":{"plan":{"disable":true}},"agent":{"plan":{}}}"#;
+        let restored = r#"{"agent":{"plan":{}}}"#;
+        for (base, local, next, path) in [
+            ("{}", r#"{"mode":{"a":{"creatable":false}}}"#,
+             r#"{"agent":{"a":{"creatable":true}}}"#, "mode.a.creatable"),
+            (r#"{"agent":{"a":{"spawn":true}}}"#, r#"{"agent":{"a":{}}}"#,
+             r#"{"agent":{"a":{"spawn":true}},"mode":{"a":{"can_spawn":true}}}"#, "agent.a.spawn"),
+            (plan, r#"{"mode":{"plan":{"disable":true}},"agent":{"plan":{}},"permission":{"edit":"deny"}}"#,
+             restored, "permission"),
+            (r#"{"agent":{"a":{}}}"#, r#"{"agent":{"a":{}},"mode":{"a":{"delay":5}}}"#,
+             r#"{"agent":{"a":{}},"mode":{"a":{"disable":true}}}"#, "mode.a.delay"),
+            (r#"{"agent":{"a":{"can_spawn":true}}}"#, r#"{"agent":{"a":{}}}"#,
+             r#"{"mode":{"a":{"spawn":true}}}"#, "agent.a.can_spawn"),
+            ("{}", r#"{"mode":{"a":{"delay":{"bash":5}}}}"#,
+             r#"{"mode":{"a":{"disabled":true}},"agent":{"a":{}}}"#, "mode.a.delay"),
+        ] {
+            let (b, d, n) = (doc(base), doc(local), doc(next));
+            let p = saved_pin(&b, &d, &path.split('.').collect::<Vec<_>>());
+            apply(&n, &p).unwrap();
+            let blocked = PatchError::Conflict(vec!["op0".into()]);
+            assert_eq!(rebase(&b, &n, &p).unwrap_err(), blocked);
+            let c = basis(b, &p, Some(n));
+            assert_eq!(c.propose(&d, &[]).unwrap_err(), blocked);
+            for target in [items(&["op0"], &[]), ResetTarget::All] {
+                let reset = c.preview(&d, &[], &target).unwrap();
+                assert_eq!(reset.raw_text, next);
+                assert_eq!(reset.release_ids, ["op0"]);
+                let (patch, result) = c.propose(&doc(&reset.raw_text), &reset.release_ids).unwrap();
+                assert!(patch.0.is_empty());
+                assert_eq!(result.raw, next);
+            }
+        }
+
+        let b = doc(r#"{"model":"p/m"}"#);
+        let empty = doc(r#"{"model":"p/m","mode":{"a":{}}}"#);
+        let parent = saved_pin(&b, &empty, &["mode", "a"]);
+        let d = doc(r#"{"model":"p/m","mode":{"a":{"creatable":false}}}"#);
+        let n = doc(r#"{"model":"p/m","agent":{"a":{"creatable":true}}}"#);
+        let c = basis(b, &parent, None);
+        let (p, _) = c.propose(&d, &[]).unwrap();
+        assert_eq!(p.0[0].path, ["mode", "a"]);
+        assert_eq!(rebase(&c.base, &n, &p).unwrap_err(), PatchError::Conflict(vec!["op0".into()]));
+
+        let b = doc(r#"{"agent":{"b":{"spawn":true}},"x":{"v":1}}"#);
+        let d = doc(r#"{"agent":{"b":{"spawn":false}},"mode":{"a":{"creatable":false}},"retry":{"max_delay":2},"x":{"v":2}}"#);
+        let n = doc(r#"{"agent":{"b":{"can_spawn":true},"a":{"creatable":true}},"x":null}"#);
+        let p = pins(&b, &d);
+        let all = PatchError::Conflict(vec!["op0".into(), "op1".into(), "op3".into()]);
+        assert_eq!(rebase(&b, &n, &p).unwrap_err(), all);
+        let c = basis(b, &p, Some(n));
+        assert_eq!(c.propose(c.latest(), &["op2".into()]).unwrap_err(), all);
+        assert_eq!(c.propose(&d, &["bad".into()]).unwrap_err(), PatchError::InvalidReset);
+        assert_eq!(c.preview(&d, &[], &items(&["op0", "op3"], &[])).unwrap_err(),
+            PatchError::Conflict(vec!["op1".into()]));
+        let reset = c.preview(&d, &[], &items(&["op0", "op1", "op3"], &[])).unwrap();
+        assert_eq!(reset.changes.len(), 1);
+        assert_eq!(reset.changes[0].id.as_deref(), Some("op2"));
+
+        // Releasing the pin which kept the mode active must not make us
+        // forget that the delay itself was blocked in the original replay.
+        let b = doc(r#"{"mode":{"a":{"disabled":true}},"agent":{"a":{}}}"#);
+        let d = doc(r#"{"mode":{"a":{"disabled":false,"delay":5}},"agent":{"a":{}}}"#);
+        let n = doc(r#"{"mode":{"a":{"disabled":true}},"agent":{"a":{"disable":true}}}"#);
+        let p = pins(&b, &d);
+        let c = basis(b, &p, Some(n));
+        assert_eq!(c.propose(c.latest(), &["op0".into()]).unwrap_err(),
+            PatchError::Conflict(vec!["op1".into()]));
+
+        for (base, local, next) in [
+            (plan, r#"{"mode":{"plan":{"disable":true}},"agent":{"plan":{}},"tools":{"read":false}}"#, restored),
+            ("{}", r#"{"mode":{"a":{"creatable":false}}}"#, r#"{"agent":{"b":{"creatable":true}}}"#),
+            ("{}", r#"{"mode":{"a":{"delay":{"bash":5}}}}"#,
+             r#"{"mode":{"a":{"disable":false}},"agent":{"a":{"delay":{"shell":0}}}}"#),
+            (r#"{"agent":{"a":{"spawn":true}}}"#, r#"{"agent":{"a":{"can_spawn":false}}}"#,
+             r#"{"agent":{"a":{"spawn":true}},"mode":{"a":{"can_spawn":true}}}"#),
+            (r#"{"agent":{"a":{"creatable":false}}}"#, r#"{"agent":{"a":{"creatable":false}},"mode":{"a":{"creatable":false}}}"#,
+             r#"{"agent":{"a":{"creatable":false,"display_description":"label"}}}"#),
+        ] {
+            let p = pins(&doc(base), &doc(local));
+            rebase(&doc(base), &doc(next), &p).unwrap();
+        }
     }
 
     #[test]
