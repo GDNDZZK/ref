@@ -1514,6 +1514,357 @@ private slots:
 		QVERIFY(paths.contains(QJsonArray{u"list"_s}));
 	}
 
+	void resetReleaseScope_data()
+	{
+		QTest::addColumn<QString>("scenario");
+		QTest::addColumn<QString>("outcome");
+		const auto row = [](const char* name, const QString& outcome) {
+			QTest::newRow(name) << QString::fromLatin1(name) << outcome;
+		};
+		for(const auto* name : {"scalar", "array", "null", "rules", "mixed", "non-alias", "suffix", "over-count",
+		                        "reverse-scalar", "reverse-two-groups", "unrelated", "missing-visible", "duplicate",
+		                        "unknown", "missing-id", "wrong-path", "duplicate-path", "blocked-preview", "released-in-changes",
+		                        "wrong-file", "wrong-revision", "duplicate-key", "array-frame", "incomplete-all"})
+		{
+			row(name, u"reject"_s);
+		}
+		for(const auto* name : {"explicit-hidden", "all", "blocked", "visible-group"})
+		{
+			row(name, u"direct"_s);
+		}
+		for(const auto* name : {"alias", "reverse", "reverse-suffix", "two-hidden", "parent", "triple"})
+		{
+			row(name, u"review"_s);
+		}
+	}
+
+	void resetReleaseScope()
+	{
+		QFETCH(QString, scenario);
+		QFETCH(QString, outcome);
+		EditorFixture f;
+		QTRY_VERIFY(f.connection.isConnected());
+		const auto file = u"ref.json"_s;
+		f.stub.m_activeSubscription = QJsonObject{{u"url"_s, u"https://example.org/"_s}};
+		f.stub.m_activeRaw = uR"({"n":2,"obj":{},"array":[],"null":null,"scalar":2,"agent":{"a":{"can_spawn":true}}})"_s;
+		auto pin = change(u"n"_s, u"N"_s);
+		auto hidden = hiddenChange(u"H"_s);
+		const auto agent = QJsonArray{u"agent"_s, u"a"_s, u"can_spawn"_s};
+		const bool reverse = scenario.startsWith(u"reverse"_s);
+		const bool all = scenario == "all"_L1 || scenario == "incomplete-all"_L1;
+		if(scenario == "alias"_L1 || scenario == "over-count"_L1 || scenario == "reverse"_L1 || scenario == "reverse-two-groups"_L1)
+		{
+			pin.insert(u"path"_s, agent);
+		}
+		if(scenario == "non-alias"_L1)
+		{
+			pin.insert(u"path"_s, QJsonArray{u"other"_s, u"a"_s, u"can_spawn"_s});
+		}
+		if(scenario == "suffix"_L1 || scenario == "reverse-suffix"_L1)
+		{
+			pin.insert(u"path"_s, QJsonArray{u"mcp"_s, u"m"_s, u"env"_s, u"key"_s});
+		}
+		if(scenario == "triple"_L1)
+		{
+			pin.insert(u"path"_s, QJsonArray{u"provider"_s, u"p"_s, u"options"_s, u"base_url"_s});
+		}
+		if(scenario == "two-hidden"_L1)
+		{
+			pin = hiddenChange(u"N"_s);
+		}
+		if(scenario == "rules"_L1)
+		{
+			pin = change(u"tools"_s, u"N"_s);
+		}
+		if(scenario == "blocked"_L1)
+		{
+			pin.insert(u"blocked"_s, true);
+			hidden.insert(u"blocked"_s, true);
+			f.stub.m_scripts[file].status = u"conflict"_s;
+		}
+		QJsonArray marks{pin, hidden};
+		QJsonArray release{u"N"_s, u"H"_s};
+		QJsonArray changes;
+		auto other = change(u"obj"_s, u"O"_s);
+		if(scenario == "over-count"_L1 || scenario == "triple"_L1)
+		{
+			marks.append(hiddenChange(u"J"_s));
+			release.append(u"J"_s);
+		}
+		if(scenario == "reverse-two-groups"_L1)
+		{
+			other.insert(u"path"_s, QJsonArray{u"mode"_s, u"a"_s, u"can_spawn"_s});
+			marks.append(other);
+			release.append(u"O"_s);
+		}
+		if(scenario == "mixed"_L1)
+		{
+			marks.append(change(u"permission"_s, u"P"_s));
+			release.append(u"P"_s);
+		}
+		if(scenario == "unrelated"_L1 || scenario == "wrong-path"_L1)
+		{
+			marks.append(other);
+			release = {u"N"_s};
+			if(scenario == "unrelated"_L1)
+			{
+				release.append(u"O"_s);
+			}
+			else
+			{
+				changes.append(change(u"other"_s, u"O"_s));
+			}
+		}
+		if(scenario == "missing-visible"_L1 || scenario == "visible-group"_L1)
+		{
+			pin.insert(u"path"_s, agent);
+			other.insert(u"path"_s, QJsonArray{u"agent"_s, u"a"_s, u"spawn"_s});
+			other.insert(u"kind"_s, u"removed"_s);
+			marks = {pin, other};
+			release = {u"N"_s};
+			if(scenario == "visible-group"_L1)
+			{
+				release.append(u"O"_s);
+			}
+		}
+		const bool draft = scenario == "scalar"_L1 || scenario == "parent"_L1 || scenario == "array"_L1 || scenario == "null"_L1;
+		if(draft || scenario == "explicit-hidden"_L1 || scenario == "missing-id"_L1)
+		{
+			release = {u"H"_s};
+		}
+		if(scenario == "incomplete-all"_L1)
+		{
+			release = {u"N"_s};
+		}
+		if(scenario == "duplicate"_L1 || scenario == "unknown"_L1)
+		{
+			release = {u"N"_s, scenario == "duplicate"_L1 ? u"N"_s : u"unknown"_s};
+		}
+		if(scenario == "duplicate-path"_L1 || scenario == "blocked-preview"_L1 || scenario == "released-in-changes"_L1)
+		{
+			release = {u"N"_s};
+			auto mark = change(u"draft"_s);
+			mark.insert(u"blocked"_s, scenario == "blocked-preview"_L1);
+			changes = {scenario == "released-in-changes"_L1 ? pin : mark};
+			if(scenario == "duplicate-path"_L1)
+			{
+				changes.append(mark);
+			}
+		}
+		f.stub.m_scripts[file].changes = marks;
+		f.stub.m_scripts[file].previewRelease = release;
+		f.stub.m_scripts[file].previewChanges = changes;
+		f.stub.m_scripts[file].preview = scenario == "duplicate-key"_L1 ? uR"({"a":1,"\u0061":2})"_s : u"{}"_s;
+		f.editor.open();
+		QTRY_VERIFY(f.editor.canEdit());
+		QVERIFY(f.editor.subscriptionChanges().size() >= 2);
+		const int index = reverse || scenario == "explicit-hidden"_L1 ? 1 : 0;
+		auto target = f.editor.subscriptionChanges().at(index).toMap().value(u"target"_s).toMap();
+		if(draft)
+		{
+			const QStringList path{scenario == "parent"_L1 ? u"obj"_s : scenario};
+			f.editor.setValueAt(path, 3);
+			target = f.editor.resetGroup(path);
+		}
+		if(scenario == "mixed"_L1)
+		{
+			target.insert(u"ids"_s, QStringList{u"N"_s, u"P"_s});
+		}
+		if(scenario == "wrong-file"_L1 || scenario == "wrong-revision"_L1 || scenario == "array-frame"_L1)
+		{
+			const auto answer = f.fake.onRequest;
+			f.fake.onRequest = [&, answer](const QJsonObject& request) {
+				if(request.value(u"op"_s) != u"preview_config_reset"_s)
+				{
+					answer(request);
+					return;
+				}
+				f.stub.m_requests.append(request);
+				if(scenario == "array-frame"_L1)
+				{
+					f.fake.send({{u"kind"_s, u"response"_s}, {u"id"_s, request.value(u"id"_s)}, {u"ok"_s, true}, {u"result"_s, QJsonArray{}}});
+					return;
+				}
+				f.fake.respond(request, {{u"file"_s, scenario == "wrong-file"_L1 ? u"other"_s : file},
+				                         {u"revision"_s, scenario == "wrong-revision"_L1 ? u"other"_s : f.stub.revision(file)},
+				                         {u"release_ids"_s, QJsonArray{u"N"_s}}, {u"changes"_s, QJsonArray{}}, {u"raw_text"_s, u"{}"_s}});
+			};
+		}
+		const auto before = f.editor.rawText();
+		const auto serial = f.editor.draftSerial();
+		const auto count = f.stub.m_requests.size();
+		f.editor.resetOverrides(target, all);
+		QTRY_COMPARE(f.stub.m_requests.size(), count + 1);
+		QTRY_VERIFY(!f.editor.isLoading());
+		QVERIFY(f.editor.canEdit());
+		if(outcome == "direct"_L1)
+		{
+			QVERIFY(f.editor.canUndoReset() && !f.editor.isBusy());
+			return;
+		}
+		QVERIFY(!f.editor.canUndoReset() && f.editor.rawText() == before);
+		QCOMPARE(f.editor.draftSerial(), serial);
+		const auto review = f.editor.resetReview();
+		if(outcome == "reject"_L1)
+		{
+			QVERIFY(!f.editor.errorText().isEmpty() && review.isEmpty() && !f.editor.isBusy());
+			return;
+		}
+		QCOMPARE(review.size(), 3);
+		const int extras = scenario == "triple"_L1 ? 2 : 1;
+		QCOMPARE(review.value(u"count"_s).toInt(), extras);
+		QCOMPARE(review.value(u"hiddenCount"_s).toInt(), reverse ? 0 : extras);
+		f.editor.resolveResetReview(review.value(u"ticket"_s).toString(), true);
+		QVERIFY(f.editor.canUndoReset() && !f.editor.isBusy());
+		f.editor.save();
+		QTRY_VERIFY(!f.editor.isDirty());
+		QVERIFY(f.stub.m_requests.last().value(u"release_ids"_s).toArray() == release);
+	}
+
+	void resetKeepsCumulativeAuthorization()
+	{
+		EditorFixture f;
+		QTRY_VERIFY(f.connection.isConnected());
+		const auto file = u"ref.json"_s;
+		f.stub.m_activeSubscription = QJsonObject{{u"url"_s, u"https://example.org/"_s}};
+		f.stub.m_activeRaw = uR"({"n":2,"x":{"a":2}})"_s;
+		const auto n = change(u"n"_s, u"N"_s);
+		const auto x = change(u"x"_s, u"X"_s);
+		f.stub.m_scripts[file].changes = {hiddenChange(u"H"_s), n, x};
+		f.stub.m_scripts[file].preview = f.stub.m_activeRaw;
+		f.stub.m_scripts[file].previewChanges = {n, x};
+		f.editor.open();
+		QTRY_VERIFY(f.editor.canEdit());
+		QCOMPARE(f.editor.subscriptionChanges().size(), 3);
+		const auto hidden = f.editor.subscriptionChanges().first().toMap().value(u"target"_s).toMap();
+		f.editor.resetOverrides(hidden, false);
+		QTRY_VERIFY(f.editor.canUndoReset());
+		const auto count = f.stub.m_requests.size();
+		f.editor.setValueAt({u"x"_s, u"a"_s}, 7);
+		f.editor.setValueAt({u"x.a"_s}, 3);
+		f.editor.resetOverrides(hidden, false);
+		f.editor.resetOverrides({}, false);
+		f.editor.resetOverrides({{u"ids"_s, QStringList{u"N"_s, u"N"_s}}}, false);
+		const QVariant dotted = QStringList{u"x.a"_s};
+		const QVariant child = QStringList{u"x"_s, u"a"_s};
+		for(const auto& paths : {QVariantList{child}, QVariantList{dotted, dotted}, QVariantList{QVariant(QStringList{})}})
+		{
+			f.editor.resetOverrides({{u"draftPaths"_s, paths}}, false);
+			QVERIFY(!f.editor.isBusy() && !f.editor.errorText().isEmpty());
+		}
+		const auto target = f.editor.resetGroup({u"n"_s});
+		const auto before = f.editor.draftSerial();
+		f.stub.m_scripts[file].previewRelease = QJsonArray{u"N"_s};
+		f.stub.m_scripts[file].previewChanges = {x, change(u"x.a"_s)};
+		f.stub.m_scripts[file].preview = uR"({"n":1,"x":{"a":7},"x.a":3})"_s;
+		f.editor.resetOverrides(target, false);
+		QTRY_COMPARE(f.stub.m_requests.size(), count + 1);
+		QTRY_VERIFY(!f.editor.isBusy());
+		QCOMPARE(f.editor.draftSerial(), before);
+		QVERIFY(!f.editor.errorText().isEmpty());
+		f.editor.resetOverrides(target, false);
+		QTRY_VERIFY(!f.editor.isBusy());
+		QVERIFY(f.editor.draftSerial() != before && f.editor.resetReview().isEmpty());
+		f.editor.save();
+		QTRY_VERIFY(!f.editor.isDirty());
+		QVERIFY((f.stub.m_requests.last().value(u"release_ids"_s).toArray() == QJsonArray{u"H"_s, u"N"_s}));
+	}
+
+	void neutralPreviewUsesOnlyLiteralPutAncestors()
+	{
+		EditorFixture f;
+		QTRY_VERIFY(f.connection.isConnected());
+		const auto file = u"ref.json"_s;
+		f.stub.m_activeSubscription = QJsonObject{{u"url"_s, u"https://example.org/"_s}};
+		f.stub.m_activeRaw = uR"({"x":{},"y":9,"list":[1],"permission":{}})"_s;
+		auto removed = change(u"retry"_s, u"R"_s);
+		removed.insert(u"kind"_s, u"removed"_s);
+		f.stub.m_scripts[file].changes = {change(u"x"_s, u"X"_s), change(u"y"_s, u"Y"_s), removed};
+		f.stub.m_scripts[file].preview = uR"({"x":{},"y":1,"list":[1],"permission":{}})"_s;
+		f.editor.open();
+		QTRY_VERIFY(f.editor.canEdit());
+		QVERIFY(f.editor.setMode(u"json"_s));
+		f.editor.resetOverrides(f.editor.resetGroup({u"y"_s}), false);
+		QTRY_VERIFY(f.editor.canUndoReset());
+		f.editor.setRawText(uR"({"x":{"":2},"xx":{"a":1},"y":1,"retry":{"max_delay":1},"list":[2],"permission":{"a":"ask"},"":2,"0":2,"/":1})"_s);
+		QVERIFY(f.editor.resetGroup({u"x"_s}).value(u"ids"_s).toStringList() == QStringList{u"X"_s});
+		const QList<QStringList> leaves{{u"xx"_s, u"a"_s}, {u"retry"_s, u"max_delay"_s}, {u"list"_s},
+		                                {u"permission"_s}, {u""_s}, {u"0"_s}, {u"/"_s}};
+		for(const auto& path : leaves)
+		{
+			const auto target = f.editor.resetTarget({QVariant(path)});
+			QVERIFY(target.value(u"draftPaths"_s).toList() == QVariantList{QVariant(path)});
+		}
+		f.editor.setRawText(f.stub.m_scripts[file].preview);
+		QVERIFY(f.editor.subscriptionChanges().isEmpty());
+	}
+
+	void resetReviewIsSingleUse()
+	{
+		EditorFixture f;
+		QTRY_VERIFY(f.connection.isConnected());
+		const auto file = u"ref.json"_s;
+		f.stub.m_activeSubscription = QJsonObject{{u"url"_s, u"https://example.org/"_s}};
+		f.stub.m_activeRaw = uR"({"agent":{"a":{"can_spawn":true}}})"_s;
+		auto pin = change({}, u"A"_s);
+		pin.insert(u"path"_s, QJsonArray{u"agent"_s, u"a"_s, u"can_spawn"_s});
+		f.stub.m_scripts[file].changes = {pin, hiddenChange(u"H"_s)};
+		f.stub.m_scripts[file].preview = uR"({"agent":{"a":{"spawn":false}}})"_s;
+		f.editor.open();
+		QTRY_VERIFY(f.editor.canEdit());
+		const auto target = f.editor.resetGroup({u"agent"_s});
+		const auto ticket = [&] { return f.editor.resetReview().value(u"ticket"_s).toString(); };
+		const auto begin = [&] {
+			f.stub.m_scripts[file].previewRelease = QJsonArray{u"A"_s, u"H"_s};
+			f.editor.resetOverrides(target, false);
+			QTRY_VERIFY(!ticket().isEmpty());
+			QVERIFY(f.editor.isBusy() && !f.editor.isLoading() && !f.editor.isSaving());
+		};
+		QSignalSpy replaced(&f.editor, &workspace::ConfigEditorController::draftReplaced);
+		begin();
+		const auto first = ticket();
+		const auto count = f.stub.m_requests.size();
+		f.editor.save();
+		f.editor.loadFile(f.stub.m_backupFile);
+		f.editor.open();
+		f.editor.resetOverrides({}, true);
+		f.editor.resolveResetReview(first, false);
+		QVERIFY(!f.editor.isBusy() && replaced.isEmpty());
+		begin();
+		QCOMPARE(f.stub.m_requests.size(), count + 1);
+		const auto second = ticket();
+		QVERIFY(first != second);
+		f.editor.resolveResetReview(first, true);
+		QVERIFY(ticket() == second && replaced.isEmpty());
+		f.editor.resolveResetReview(second, true);
+		f.editor.resolveResetReview(second, true);
+		QCOMPARE(replaced.size(), 1);
+		f.editor.undoReset(false);
+		QVERIFY(f.editor.canRedoReset() && !f.editor.canUndoReset());
+		begin();
+		f.editor.resolveResetReview(ticket(), false);
+		QVERIFY(f.editor.canRedoReset() && !f.editor.canUndoReset());
+		begin();
+		const auto stale = ticket();
+		f.editor.setValueAt({u"other"_s}, 1);
+		f.editor.resolveResetReview(stale, true);
+		QVERIFY(!f.editor.isBusy() && f.editor.contains({u"other"_s}));
+		begin();
+		f.editor.discard();
+		QVERIFY(!f.editor.isBusy() && !f.editor.isDirty());
+		begin();
+		QVERIFY(f.editor.setMode(u"json"_s));
+		QVERIFY(!f.editor.isBusy() && ticket().isEmpty());
+		begin();
+		const auto disconnected = ticket();
+		QSignalSpy connected(&f.connection, &workspace::Connection::connected);
+		f.fake.socket()->close();
+		QTRY_VERIFY(!connected.isEmpty());
+		f.editor.resolveResetReview(disconnected, true);
+		QVERIFY(!f.editor.isBusy() && !f.editor.canEdit());
+		QCOMPARE(replaced.size(), 3); // Accepted, undone, discarded.
+	}
+
 	void configSubscriptionTargetsAndLatePreview()
 	{
 		EditorFixture f;
