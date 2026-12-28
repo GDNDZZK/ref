@@ -1299,6 +1299,44 @@ fn resolve_include_prerelease(override_flag: Option<bool>, cfg_prerelease: bool)
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn session_edits_exclude_handoff_until_departure() {
+        use futures_util::poll;
+        use std::task::Poll;
+
+        let update = UpdateManager::new(true, None);
+        let first = update.session_edit().unwrap();
+        let second = update.session_edit().unwrap();
+        assert!(update.begin_handoff().is_err());
+
+        let mut settling = std::pin::pin!(update.settle_edits());
+        assert!(poll!(&mut settling).is_pending());
+        drop(first);
+        assert!(poll!(&mut settling).is_pending());
+        drop(second);
+        let Poll::Ready(fence) = poll!(&mut settling) else {
+            panic!("shutdown blocked after last edit");
+        };
+        assert!(update.session_edit().is_err());
+        assert!(update.begin_handoff().is_err());
+        drop(fence);
+
+        let handoff = update.begin_handoff().unwrap();
+        assert!(update.session_edit().is_err());
+        assert!(update.begin_handoff().is_err());
+        drop(handoff);
+        assert!(update.session_edit().is_ok());
+
+        let handoff = update.begin_handoff().unwrap();
+        let mut shutdown = std::pin::pin!(update.settle_edits());
+        assert!(poll!(&mut shutdown).is_pending());
+        update.departing.store(true, Ordering::Release);
+        drop(handoff);
+        assert!(poll!(&mut shutdown).is_ready());
+        assert!(update.session_edit().is_err());
+        assert!(update.begin_handoff().is_err());
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn startup_download_preserves_error() {
