@@ -2753,6 +2753,327 @@ async fn attachment_cross_epoch() {
     assert!(ref_server::api::handle(&hub, &conn, get).await.is_err());
 }
 
+// Compare the actual rows, not the tolerant loader's (possibly shorter) view.
+type HistoryRow = (i64, String, i64, String, Option<String>);
+
+fn history_db(hub: &Hub) -> rusqlite::Connection {
+    assert!(hub.store.flush().is_ok());
+    rusqlite::Connection::open(&hub.store.path).unwrap_or_else(|_| panic!("fixture database"))
+}
+
+fn history_rows(hub: &Hub, s: &Session) -> Vec<HistoryRow> {
+    let db = history_db(hub);
+    let mut query = db
+        .prepare("SELECT seq,id,time,data,layout_meta FROM messages WHERE session_id=?1 ORDER BY seq")
+        .unwrap_or_else(|_| panic!("history query"));
+    let rows = query
+        .query_map([&s.id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap_or_else(|_| panic!("history selection"));
+    rows.collect::<Result<_, _>>()
+        .unwrap_or_else(|_| panic!("history rows"))
+}
+
+fn damage_rows(hub: &Hub, s: &Session, seqs: &[i64]) {
+    let db = history_db(hub);
+    for seq in seqs {
+        let changed = db.execute(
+            "UPDATE messages SET data='{bad' WHERE session_id=?1 AND seq=?2",
+            (&s.id, seq),
+        );
+        assert!(matches!(changed, Ok(1)));
+    }
+}
+
+fn history_text(text: &str) -> ref_proto::Message {
+    ref_server::session::user_message(MessageSource::Human, text.into(), vec![])
+}
+
+fn summary_row() -> ref_proto::Message {
+    ref_server::session::user_message(MessageSource::Compaction, "summary".into(), vec![])
+}
+
+const HISTORY_WARNING: &str =
+    "历史记录损坏，已保留原记录。模型只使用损坏处之后的上下文，较早消息仍可向上翻阅。";
+const GAP_TEXT: &str = "此条历史已损坏，原记录已保留。";
+
+#[tokio::test]
+async fn undo_corrupt_prefix_is_read_only() {
+    let _fixture = ATTACHMENT_FIXTURE.lock().await;
+    let m = mock(Arc::new(|_, _| Reply::Text("ok".into()))).await;
+    let (hub, work) = hub(vision_config(&m), "undo-prefix");
+    let conn = hello_conn(&hub);
+    for with_image in [false, true] {
+        let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
+        s.lock().title_started = true;
+        let img = tiny_png(31);
+        let target = if with_image {
+            let send = image_prompt(&s, "target", std::slice::from_ref(&img));
+            call(&hub, &conn, send).await;
+            wait_idle(&s).await;
+            messages(&s)[0].clone()
+        } else {
+            history_text("target")
+        };
+        let mut history = vec![history_text("damaged")];
+        if with_image {
+            let mut earlier = target.clone();
+            earlier.id = history_text("earlier").id;
+            history.insert(0, earlier);
+            history.push(history_text("survivor"));
+        }
+        let keep = history.len();
+        history.extend([target, summary_row()]);
+        s.lock().messages = history;
+        ref_server::ops::close_session(&hub, &s).await;
+        damage_rows(&hub, &s, &[i64::from(with_image)]);
+        let rows = history_rows(&hub, &s);
+        let snap = call(&hub, &conn, attach_request(&s, None)).await;
+        assert!(snap["snapshot"]["start_seq"] == keep + 1);
+        assert!(snap["snapshot"]["total_messages"] == keep + 2);
+        let s = hub.session(&s.id).expect("reloaded");
+        conn.out.drain();
+        let undone = call(&hub, &conn, undo_request(&s, None)).await;
+        assert!(undone["text"] == "target");
+        assert!(history_rows(&hub, &s) == rows[..keep]);
+        let events = events(&conn);
+        let reset = events.iter().position(|e| matches!(e, SessionEvent::Reset { .. }));
+        let warning = events.iter().position(|e| {
+            matches!(e, SessionEvent::Error { text } if text == HISTORY_WARNING)
+        });
+        assert!(matches!((reset, warning), (Some(a), Some(b)) if a < b));
+        assert!(s.lock().info.last_error.is_none());
+        if with_image {
+            assert!(undone["images"] == json!([img]));
+            assert_eq!(s.lock().window_start_seq, 2);
+            assert_eq!(messages(&s).len(), 1);
+            assert!(messages(&s)[0].raw_text() == "survivor");
+            let get = get_attachment(&s, &rows[0].1);
+            assert!(call(&hub, &conn, get).await["image"] == json!(img));
+        } else {
+            assert_eq!(s.lock().window_start_seq, 1);
+            assert!(messages(&s).is_empty());
+            assert!(events.iter().any(|e| matches!(e, SessionEvent::Reset {
+                messages, start_seq: 0, ..
+            } if messages.len() == 1 && messages[0].id == "history-gap@0")));
+        }
+        ref_server::ops::close_session(&hub, &s).await;
+        assert!(history_rows(&hub, &s) == rows[..keep]);
+    }
+}
+
+fn history_page(s: &Session, before: Option<&str>, start_seq: Option<u64>, limit: u32) -> Request {
+    Request::Messages {
+        session_id: s.id.clone(),
+        before: before.map(str::to_owned),
+        start_seq,
+        end_seq: None,
+        limit: Some(limit),
+    }
+}
+
+async fn check_gap_pages(hub: &Arc<Hub>, conn: &Arc<Conn>, s: &Session, first: &str) {
+    let ids = [first, "history-gap@1", "history-gap@2"];
+    for (i, id) in ids.iter().enumerate() {
+        let seq = i as u64;
+        let req = history_page(s, None, Some(seq), 1);
+        let page = call(hub, conn, req).await;
+        assert!(page["start_seq"] == seq && page["end_seq"] == seq + 1);
+        assert!(page["more_before"] == (seq > 0));
+        assert!(page["messages"][0]["id"] == *id);
+        if i > 0 {
+            let gap = &page["messages"][0];
+            assert!(gap["source"]["kind"] == "reminder" && gap["role"] == "user");
+            assert!(gap["parts"][0]["text"] == GAP_TEXT);
+            assert!(gap["parts"].as_array().is_some_and(|p| p.len() == 1));
+        }
+        if let Some(next) = ids.get(i + 1) {
+            let older = history_page(s, Some(next), None, 1);
+            assert!(call(hub, conn, older).await == page);
+        }
+    }
+    for invalid in ["history-gap@02", "history-gap@0", "history-gap@3"] {
+        let req = history_page(s, Some(invalid), None, 1);
+        assert!(ref_server::api::handle(hub, conn, req).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn history_barrier_survives_append_and_reopen() {
+    let _fixture = ATTACHMENT_FIXTURE.lock().await;
+    let (m, hub, _, seed) = run_turn(
+        Arc::new(|_, _| Reply::Text("ok".into())),
+        "history-barrier",
+    )
+    .await;
+    let earlier = history_text("hidden-before-gap");
+    let first = earlier.id.clone();
+    seed.lock().messages = vec![earlier, history_text("bad1"), history_text("bad2")];
+    ref_server::ops::close_session(&hub, &seed).await;
+    let intact = history_rows(&hub, &seed);
+    damage_rows(&hub, &seed, &[1, 2]);
+    let frozen = history_rows(&hub, &seed);
+    for pass in 0..2 {
+        let owner = hello_conn(&hub);
+        let snap = call(&hub, &owner, attach_request(&seed, Some(1))).await;
+        let s = hub.session(&seed.id).expect("live session");
+        s.lock().title_started = true;
+        assert_eq!(s.lock().window_start_seq, 3);
+        assert!(owner.out.drain().iter().any(|f| matches!(f, ServerFrame::Toast {
+            level: ref_proto::ToastLevel::Warn, text
+        } if text == HISTORY_WARNING)));
+        let watch = hello_conn(&hub);
+        watch.lock().readonly = true;
+        call(&hub, &watch, attach_request(&s, Some(1))).await;
+        let frames = watch.out.drain();
+        assert!(!frames.iter().any(|f| matches!(f, ServerFrame::Toast { .. })));
+        assert!(frames.iter().any(|f| matches!(f, ServerFrame::Event {
+            session_id, event: SessionEvent::Error { text }
+        } if session_id == &s.id && text == HISTORY_WARNING)));
+        check_gap_pages(&hub, &watch, &s, &first).await;
+        let before = history_rows(&hub, &s);
+        for id in [&first[..], "history-gap@2"] {
+            let req = undo_request(&s, Some(id.into()));
+            assert!(ref_server::api::handle(&hub, &owner, req).await.is_err());
+        }
+        assert!(!events(&owner).iter().any(|e| matches!(e, SessionEvent::Reset { .. })));
+        assert!(history_rows(&hub, &s) == before);
+        if pass == 0 {
+            assert!(messages(&s).is_empty());
+            let snap = &snap["snapshot"];
+            assert!(snap["total_messages"] == 3 && snap["start_seq"] == 2);
+            assert!(snap["messages"][0]["id"] == "history-gap@2" && snap["more_before"] == true);
+            prompt(&hub, &s, "after-gap");
+            wait_idle(&s).await;
+            let body = m.bodies()[0].to_string();
+            assert!(body.contains("after-gap") && !body.contains("hidden-before-gap"));
+            assert!(!body.contains(GAP_TEXT) && !body.contains(HISTORY_WARNING));
+            let page = call(&hub, &owner, history_page(&s, None, Some(2), 2)).await;
+            assert!(page["start_seq"] == 2 && page["end_seq"] == 4);
+            assert!(page["messages"][0]["id"] == "history-gap@2");
+            assert!(page["messages"][1]["id"] == messages(&s)[0].id);
+        } else {
+            assert!(before.len() == 5 && before[3].0 == 3);
+            let req = undo_request(&s, Some(before[3].1.clone()));
+            assert!(call(&hub, &owner, req).await["text"] == "after-gap");
+            assert!(messages(&s).is_empty());
+            assert_eq!(s.lock().window_start_seq, 3);
+            assert!(history_rows(&hub, &s) == frozen);
+            // The display anchor is only valid while that exact row is still bad.
+            let restored = history_db(&hub).execute(
+                "UPDATE messages SET data=?1 WHERE session_id=?2 AND seq=2",
+                (&intact[2].3, &s.id),
+            );
+            assert!(matches!(restored, Ok(1)));
+            let stale = history_page(&s, Some("history-gap@2"), None, 1);
+            assert!(ref_server::api::handle(&hub, &owner, stale).await.is_err());
+            damage_rows(&hub, &s, &[2]);
+        }
+        ref_server::ops::close_session(&hub, &s).await;
+        assert!(history_rows(&hub, &s).starts_with(&frozen));
+    }
+}
+
+#[tokio::test]
+async fn undo_requires_an_intact_suffix_and_physical_sequence() {
+    let _fixture = ATTACHMENT_FIXTURE.lock().await;
+    let m = mock(Arc::new(|_, _| Reply::Text("ok".into()))).await;
+    let (hub, work) = hub(vision_config(&m), "undo-invalid");
+    for (i, mutation) in [
+        "DELETE FROM messages WHERE session_id=?1 AND seq=0",
+        "UPDATE messages SET data='{bad' WHERE session_id=?1 AND seq=1",
+        "UPDATE messages SET data='{bad' WHERE session_id=?1 AND seq=2",
+        "UPDATE messages SET id='changed' WHERE session_id=?1 AND seq=0",
+        "UPDATE messages SET layout_meta=json_set(layout_meta,'$.seq',8) WHERE session_id=?1 AND seq=1",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let s = session(&hub, &work, &format!("invalid-{i}"), BUILD).await;
+        let target = history_text("target");
+        let mid = target.id.clone();
+        let mut tail = history_text("tail");
+        tail.role = Role::Assistant;
+        s.lock().messages = vec![history_text("older"), target, tail, summary_row()];
+        ref_server::ops::close_session(&hub, &s).await;
+        let owner = attached_conn(&hub, &s).await;
+        let s = hub.session(&s.id).expect("live session");
+        assert!(matches!(history_db(&hub).execute(mutation, [&s.id]), Ok(1)));
+        let rows = history_rows(&hub, &s);
+        for id in [Some(mid), None] {
+            let req = undo_request(&s, id);
+            assert!(ref_server::api::handle(&hub, &owner, req).await.is_err());
+            assert_eq!(s.lock().window_start_seq, 3);
+            assert_eq!(messages(&s).len(), 1);
+            assert!(history_rows(&hub, &s) == rows);
+            assert!(!events(&owner).iter().any(|e| matches!(e, SessionEvent::Reset { .. })));
+        }
+    }
+}
+
+#[tokio::test]
+async fn attach_rejects_a_false_compaction_or_reserved_id() {
+    let _fixture = ATTACHMENT_FIXTURE.lock().await;
+    let m = mock(Arc::new(|_, _| Reply::Text("ok".into()))).await;
+    let (hub, work) = hub(vision_config(&m), "false-epoch");
+    let owner = hello_conn(&hub);
+    for (name, change) in [
+        ("false-summary", "layout_meta=json_set(layout_meta,'$.source_kind','compaction')"),
+        ("reserved-id", "id='history-gap@1', data=json_set(data,'$.id','history-gap@1'),
+          layout_meta=json_set(layout_meta,'$.id','history-gap@1')"),
+    ] {
+        let s = session(&hub, &work, name, BUILD).await;
+        s.lock().messages = vec![history_text("first"), history_text("second")];
+        ref_server::ops::close_session(&hub, &s).await;
+        let sql = format!("UPDATE messages SET {change} WHERE session_id=?1 AND seq=1");
+        assert!(matches!(history_db(&hub).execute(&sql, [&s.id]), Ok(1)));
+        let rows = history_rows(&hub, &s);
+        let req = attach_request(&s, None);
+        assert!(ref_server::api::handle(&hub, &owner, req).await.is_err());
+        assert!(hub.session(&s.id).is_none());
+        assert!(history_rows(&hub, &s) == rows);
+    }
+}
+
+fn single_worker(test: impl std::future::Future<Output = ()>) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("test runtime")
+        .block_on(test);
+}
+
+#[test]
+fn undo_rechecks_the_entire_disk_prefix() {
+    single_worker(async {
+        let _fixture = ATTACHMENT_FIXTURE.lock().await;
+        let (_, hub, _, s) = run_turn(Arc::new(|_, _| Reply::Text("ok".into())), "prefix-change").await;
+        s.lock().messages = vec![history_text("before"), history_text("target"), summary_row()];
+        ref_server::ops::close_session(&hub, &s).await;
+        let conn = attached_conn(&hub, &s).await;
+        let s = hub.session(&s.id).expect("live session");
+        let req = undo_request(&s, None);
+        let mut undo = std::pin::pin!(ref_server::api::handle(&hub, &conn, req));
+        assert!(futures_util::poll!(&mut undo).is_pending());
+        // Finish the first range read, but don't poll its result until a non-target
+        // row changes without changing its id, layout, time, or byte count.
+        assert!(tokio::task::spawn_blocking(|| ()).await.is_ok());
+        let updated = history_db(&hub).execute(
+            "UPDATE messages SET data=replace(data,'before','edited') WHERE session_id=?1 AND seq=0",
+            [&s.id],
+        );
+        assert!(matches!(updated, Ok(1)));
+        let rows = history_rows(&hub, &s);
+        assert!(rows[0].3.contains("edited"));
+        assert!(undo.await.is_err());
+        assert_eq!(s.lock().window_start_seq, 2);
+        assert!(history_rows(&hub, &s) == rows);
+        assert!(!events(&conn).iter().any(|e| matches!(e, SessionEvent::Reset { .. })));
+    });
+}
+
 /// Hold the queue at a real run boundary without relying on a sleep.
 fn hold_queue(hub: &Arc<Hub>, s: &Arc<Session>) -> tokio::sync::oneshot::Sender<()> {
     let (tx, rx) = tokio::sync::oneshot::channel();
