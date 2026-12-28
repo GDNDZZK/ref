@@ -327,6 +327,7 @@ function writeCommandList(name: string, items: readonly string[]): void {
 }
 
 function writeCommandParts(name: string, executable: string, args: readonly string[]): void {
+  if (hasPaste(name)) return
   const cleanArgs = [...args]
   if (executable.trim() === '' && cleanArgs.length > 0) {
     commandDrafts.set(name, { executable, args: cleanArgs })
@@ -337,15 +338,24 @@ function writeCommandParts(name: string, executable: string, args: readonly stri
   writeCommandList(name, nextCommand)
 }
 
-function updateExecutable(name: string, rawValue: string): void {
-  const { args } = readCommandParts(name)
-  const nextExec = rawValue.trim() === '' ? '' : rawValue
-  writeCommandParts(name, nextExec, args)
+function updateExecutable(name: string, event: Event): void {
+  const input = event.target as HTMLInputElement
+  const { executable, args } = readCommandParts(name)
+  if (hasPaste(name)) {
+    input.value = executable
+    return
+  }
+  writeCommandParts(name, input.value.trim() === '' ? '' : input.value, args)
 }
 
-function commitExecutable(name: string, rawValue: string): void {
-  const { args } = readCommandParts(name)
-  writeCommandParts(name, rawValue.trim(), args)
+function commitExecutable(name: string, event: Event): void {
+  const input = event.target as HTMLInputElement
+  const { executable, args } = readCommandParts(name)
+  if (hasPaste(name)) {
+    input.value = executable
+    return
+  }
+  writeCommandParts(name, input.value.trim(), args)
 }
 
 function executableHasSpaces(name: string): boolean {
@@ -353,6 +363,7 @@ function executableHasSpaces(name: string): boolean {
 }
 
 function splitExecutableIntoArgs(name: string): void {
+  if (hasPaste(name)) return
   const { executable, args } = readCommandParts(name)
   const trimmed = executable.trim()
   if (trimmed === '') return
@@ -549,8 +560,8 @@ function writeHeaders(name: string, map: Record<string, string>): void {
               spellcheck="false"
               autocomplete="off"
               placeholder="npx"
-              @input="updateExecutable(name, ($event.target as HTMLInputElement).value)"
-              @blur="commitExecutable(name, ($event.target as HTMLInputElement).value)"
+              @input="updateExecutable(name, $event)"
+              @blur="commitExecutable(name, $event)"
             />
             <div v-if="executableHasSpaces(name)" class="warn-banner" role="alert">
               <div class="warn-banner-head">
@@ -576,6 +587,7 @@ function writeHeaders(name: string, map: Record<string, string>): void {
             <StringListEditor
               class="mcp-args-editor"
               :disabled="hasPaste(name)"
+              :can-edit-now="() => !hasPaste(name)"
               monospace
               :model-value="readCommandParts(name).args"
               :placeholder="t('config.editor.mcp.argsPlaceholder')"
