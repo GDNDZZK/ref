@@ -247,6 +247,23 @@ fn is_reserved_name(file_name: &str) -> bool {
             .any(|reserved| file_name.eq_ignore_ascii_case(reserved))
 }
 
+fn reserved_in_root(dir: &Path, path: &Path) -> bool {
+    path.strip_prefix(dir).is_ok_and(|relative| {
+        relative
+            .iter()
+            .any(|part| part.to_str().is_some_and(is_reserved_name))
+    })
+}
+
+// Check the actual spelling too (notably Windows short names). Unsafe paths
+// stay unresolved for listing/unregistration; snapshot refuses to open them.
+fn check_reserved_path(dir: &Path, path: &Path) -> Result<(), ApiError> {
+    if reserved_in_root(dir, path) || reserved_in_root(dir, &normalized_dedup_key(dir, path)) {
+        return Err("Reserved config file cannot be used as a profile.".into());
+    }
+    Ok(())
+}
+
 fn is_json_or_jsonc(file_name: &str) -> bool {
     let lower = file_name.to_ascii_lowercase();
     lower.ends_with(".json") || lower.ends_with(".jsonc")
@@ -320,9 +337,6 @@ pub(crate) fn resolve_profile(
         return Err(invalid());
     }
     let file_name = *parts.last().ok_or_else(invalid)?;
-    if parts.iter().any(|name| is_reserved_name(name)) {
-        return Err("Reserved config file cannot be used as a profile.".into());
-    }
     if !is_json_or_jsonc(file_name) && !is_legacy_bak(file_name) {
         return Err(invalid());
     }
@@ -330,6 +344,7 @@ pub(crate) fn resolve_profile(
     let path = parts
         .iter()
         .fold(config_dir.to_path_buf(), |acc, p| acc.join(p));
+    check_reserved_path(config_dir, &path)?;
     let auto_discovered = parts.len() == 1;
     Ok(ResolvedProfile {
         state_key: display_file.clone(),
@@ -370,8 +385,7 @@ fn resolve_external_profile(
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(invalid)?;
-    if (is_reserved_name(file_name) && path.starts_with(config_dir))
-        || file_name.eq_ignore_ascii_case(SUBSCRIPTIONS_STATE_FILE)
+    if file_name.eq_ignore_ascii_case(SUBSCRIPTIONS_STATE_FILE)
         || file_name.eq_ignore_ascii_case(PROFILES_FILE)
         || file_name.eq_ignore_ascii_case(UPDATE_CHECK_FILE)
         || file_name.to_ascii_lowercase().starts_with(".ref-subscriptions.")
@@ -384,6 +398,7 @@ fn resolve_external_profile(
         )
         .into());
     }
+    check_reserved_path(config_dir, &path)?;
     let display_file = if is_tilde {
         collapse_slashes(&slashed)
     } else {
@@ -503,31 +518,10 @@ pub(crate) fn load_manifest(config_dir: &Path) -> Result<ProfileManifest, ApiErr
 
 fn save_manifest(
     guard: &StoreGuard,
-    config_dir: &Path,
+    _config_dir: &Path,
     manifest: &ProfileManifest,
 ) -> Result<(), ApiError> {
-    if !manifest.subscriptions.is_empty() {
-        return store::write_manifest(guard, manifest);
-    }
-    let manifest_path = config_dir.join(PROFILES_FILE);
-    if manifest.active.is_none() && manifest.files.is_empty() {
-        match std::fs::symlink_metadata(&manifest_path) {
-            Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {
-                std::fs::remove_file(&manifest_path)
-                    .map_err(|e| ApiError::from(format!("Cannot remove {PROFILES_FILE}: {e}")))?;
-            }
-            Ok(_) => {
-                return Err(format!("Refusing to remove non-regular {PROFILES_FILE}").into());
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("Cannot stat {PROFILES_FILE}: {e}").into()),
-        }
-        return Ok(());
-    }
-    let mut bytes = serde_json::to_vec_pretty(manifest)
-        .map_err(|e| ApiError::from(format!("Cannot serialize {PROFILES_FILE}: {e}")))?;
-    bytes.push(b'\n');
-    write_cow_json(&manifest_path, &bytes).map_err(ApiError::from)
+    store::write_manifest(guard, manifest)
 }
 
 fn modified_ms(meta: &std::fs::Metadata) -> i64 {
@@ -582,7 +576,35 @@ fn active_profile(
     manifest: &ProfileManifest,
 ) -> Result<ResolvedProfile, ApiError> {
     let raw = manifest.active.as_deref().unwrap_or(ACTIVE_FILE);
-    resolve_profile(config_dir, home, raw)
+    let requested = resolve_profile(config_dir, home, raw)?;
+    let identity = profile_identity(config_dir, &requested.path);
+    let mut bound = None;
+    for spec in &manifest.subscriptions {
+        let Ok(target) = resolve_profile(config_dir, home, &spec.file) else {
+            continue;
+        };
+        if profile_identity(config_dir, &target.path) != identity {
+            continue;
+        }
+        if bound.is_some() {
+            return Err(PatchError::Unavailable.into());
+        }
+        bound = Some(target);
+    }
+    if let Some(target) = bound {
+        return Ok(target);
+    }
+    // An explicit external registration takes precedence over discovery,
+    // including discovery of the default ref.json under its relative name.
+    for file in &manifest.files {
+        if let Ok(target) = resolve_profile(config_dir, home, file)
+            && target.is_external
+            && profile_identity(config_dir, &target.path) == identity
+        {
+            return Ok(target);
+        }
+    }
+    Ok(requested)
 }
 
 fn parse_raw_object(raw: &str) -> (Value, Option<String>) {
@@ -846,20 +868,88 @@ fn require_config_dir(hub: &Hub) -> Result<PathBuf, ApiError> {
 }
 
 fn normalized_dedup_key(config_dir: &Path, path: &Path) -> PathBuf {
-    let is_symlink = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
-    if is_symlink {
+    if store::check_path(path).is_err() {
+        // Never canonicalize through a broken link. The entry can still be
+        // identified lexically for a warning or removal from files[].
         return path.to_path_buf();
     }
-    if let Ok(rel) = path.strip_prefix(config_dir) {
-        return config_dir.join(rel);
+    let mut parent = path;
+    let mut missing = Vec::new();
+    loop {
+        match dunce::canonicalize(parent) {
+            Ok(mut real) => {
+                real.extend(missing.into_iter().rev());
+                if let Ok(root) = dunce::canonicalize(config_dir)
+                    && let Ok(relative) = real.strip_prefix(root)
+                {
+                    return config_dir.join(relative);
+                }
+                return real;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let (Some(name), Some(next)) = (parent.file_name(), parent.parent()) else {
+                    return path.to_path_buf();
+                };
+                missing.push(name);
+                parent = next;
+            }
+            Err(_) => return path.to_path_buf(),
+        }
     }
-    if let Ok(canon_dir) = std::fs::canonicalize(config_dir)
-        && let Ok(canon_path) = std::fs::canonicalize(path)
-        && let Ok(rel) = canon_path.strip_prefix(&canon_dir)
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum ProfileIdentity {
+    #[cfg(unix)]
+    File(u64, u64),
+    Path(PathBuf),
+}
+
+fn profile_identity(dir: &Path, path: &Path) -> ProfileIdentity {
+    #[cfg(unix)]
+    if store::check_path(path).is_ok()
+        && let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.is_file()
     {
-        return config_dir.join(rel);
+        use std::os::unix::fs::MetadataExt;
+        return ProfileIdentity::File(meta.dev(), meta.ino());
     }
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    ProfileIdentity::Path(normalized_dedup_key(dir, path))
+}
+
+fn check_registration(dir: &Path, home: Option<&Path>, snap: &Snapshot) -> Result<(), ApiError> {
+    let identity = profile_identity(dir, &snap.target.path);
+    let mut registered = None;
+    for raw in snap.manifest.files.iter().chain(&snap.manifest.active) {
+        let Ok(entry) = resolve_profile(dir, home, raw) else {
+            continue;
+        };
+        let other = profile_identity(dir, &entry.path);
+        if other != identity {
+            #[cfg(any(windows, target_os = "macos"))]
+            if snap.effective.is_none() {
+                let folded = |path: &Path| {
+                    normalized_dedup_key(dir, path).to_string_lossy().to_lowercase()
+                };
+                if folded(&snap.target.path) == folded(&entry.path) {
+                    return Err(PatchError::Unavailable.into());
+                }
+            }
+            continue;
+        }
+        // When old references disagree, only the external entry can safely
+        // represent the target. Its deletion must remain an unregistration.
+        if registered.is_none() || entry.is_external {
+            registered = Some(entry.display_file);
+        }
+        if entry.is_external {
+            break;
+        }
+    }
+    if registered.is_some_and(|file| file != snap.file) {
+        return Err("Use the existing profile entry instead of an alias.".into());
+    }
+    Ok(())
 }
 
 struct CollectedProfiles {
@@ -875,13 +965,13 @@ fn collect_manifest_profiles(
 ) -> Result<CollectedProfiles, ApiError> {
     let active = active_profile(config_dir, home, manifest)?;
     let mut map: BTreeMap<String, ResolvedProfile> = BTreeMap::new();
-    let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut seen_paths = BTreeSet::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut insert_profile = |prof: ResolvedProfile| {
         if map.contains_key(&prof.state_key) {
             return;
         }
-        if !seen_paths.insert(normalized_dedup_key(config_dir, &prof.path)) {
+        if !seen_paths.insert(profile_identity(config_dir, &prof.path)) {
             return;
         }
         map.insert(prof.state_key.clone(), prof);
@@ -896,9 +986,6 @@ fn collect_manifest_profiles(
         }
     }
     insert_profile(active.clone());
-    for item in discover_root_profiles(config_dir)? {
-        insert_profile(item);
-    }
     for raw in &manifest.files {
         match resolve_profile(config_dir, home, raw) {
             Ok(res) => insert_profile(res),
@@ -910,6 +997,9 @@ fn collect_manifest_profiles(
                 }
             }
         }
+    }
+    for item in discover_root_profiles(config_dir)? {
+        insert_profile(item);
     }
     Ok(CollectedProfiles {
         active,
@@ -924,20 +1014,31 @@ fn ensure_registered_if_needed(
     manifest: &mut ProfileManifest,
     resolved: &ResolvedProfile,
 ) -> bool {
-    if resolved.auto_discovered {
-        return false;
-    }
-    let in_files = manifest.files.iter().any(|f| {
-        resolve_profile(config_dir, home, f)
-            .ok()
-            .is_some_and(|r| r.state_key == resolved.state_key)
+    let before = manifest.files.len();
+    let identity = profile_identity(config_dir, &resolved.path);
+    let registered = |file: &str| {
+        resolve_profile(config_dir, home, file)
+            .is_ok_and(|r| profile_identity(config_dir, &r.path) == identity)
+    };
+    let bound = manifest.subscriptions.iter().any(|s| registered(&s.file));
+    let mut kept = false;
+    let mut changed = false;
+    manifest.files.retain_mut(|file| {
+        if !registered(file) {
+            return true;
+        }
+        if bound || kept {
+            return false;
+        }
+        kept = true;
+        if resolved.is_external && !is_external_raw(file.trim()) {
+            file.clone_from(&resolved.display_file);
+            changed = true;
+        }
+        true
     });
-    let in_subs = manifest
-        .subscriptions
-        .iter()
-        .any(|s| spec_matches_key(config_dir, home, s, &resolved.state_key));
-    if in_files || in_subs {
-        return false;
+    if resolved.auto_discovered || bound || kept {
+        return changed || before != manifest.files.len();
     }
     manifest.files.push(resolved.display_file.clone());
     true
@@ -949,11 +1050,15 @@ fn remove_from_files(
     manifest: &mut ProfileManifest,
     state_key: &str,
 ) -> bool {
+    let Ok(target) = resolve_profile(config_dir, home, state_key) else {
+        return false;
+    };
+    let identity = profile_identity(config_dir, &target.path);
     let before = manifest.files.len();
     manifest.files.retain(|f| {
         resolve_profile(config_dir, home, f)
             .ok()
-            .is_none_or(|r| r.state_key != state_key)
+            .is_none_or(|r| profile_identity(config_dir, &r.path) != identity)
     });
     manifest.files.len() != before
 }
@@ -969,29 +1074,6 @@ fn remove_from_subscriptions(
         .subscriptions
         .retain(|s| !spec_matches_key(config_dir, home, s, state_key));
     manifest.subscriptions.len() != before
-}
-
-fn manifest_tracks_key(
-    config_dir: &Path,
-    home: Option<&Path>,
-    manifest: &ProfileManifest,
-    state_key: &str,
-) -> bool {
-    let matches_active = manifest.active.as_deref().is_some_and(|raw| {
-        resolve_profile(config_dir, home, raw)
-            .ok()
-            .is_some_and(|r| r.state_key == state_key)
-    });
-    let matches_files = manifest.files.iter().any(|raw| {
-        resolve_profile(config_dir, home, raw)
-            .ok()
-            .is_some_and(|r| r.state_key == state_key)
-    });
-    let matches_subs = manifest
-        .subscriptions
-        .iter()
-        .any(|s| spec_matches_key(config_dir, home, s, state_key));
-    matches_active || matches_files || matches_subs
 }
 
 fn slugify_profile_name(raw: &str) -> Option<String> {
@@ -1184,17 +1266,10 @@ fn subscription_edits(snap: &Snapshot) -> Result<Option<SubscriptionEdits>, ApiE
     }))
 }
 
-/// Use the same ceiling as a local store snapshot while listing unselected files.
+// The subscription image budget is not a local profile size limit.
 fn read_listed_profile(path: &Path) -> Result<Vec<u8>, ApiError> {
-    use std::io::Read;
-    const LIMIT: usize = 8 * 1024 * 1024;
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(LIMIT as u64 + 1).read_to_end(&mut bytes))
-        .map_err(|_| PatchError::Unavailable)?;
-    if bytes.len() > LIMIT {
-        return Err(PatchError::Limit.into());
-    }
+    let bytes = std::fs::read(path).map_err(|_| PatchError::Unavailable)?;
+    store::check_path(path)?;
     Ok(bytes)
 }
 
@@ -1222,14 +1297,15 @@ fn build_info(
     }
     let selected = &snap.target;
     let subscription_edits = subscription_edits(&snap)?;
-    let states = match load_states(config_dir) {
-        Ok(states) => states,
-        Err(_) => {
+    let states = if manifest.subscriptions.is_empty() {
+        BTreeMap::new()
+    } else {
+        load_states(config_dir).unwrap_or_else(|_| {
             extra_warnings.push("Subscription state unavailable.".into());
             BTreeMap::new()
-        }
+        })
     };
-    let selected_dedup_key = normalized_dedup_key(config_dir, &selected.path);
+    let selected_dedup_key = profile_identity(config_dir, &selected.path);
     if !discovered.contains_key(&selected.state_key) && snap.effective.is_none() {
         return Err(ApiError::coded(ERR_NOT_FOUND, "Config profile not found."));
     }
@@ -1250,7 +1326,7 @@ fn build_info(
     let mut files = Vec::with_capacity(discovered.len());
     for (key, prof) in &discovered {
         let is_selected = key == &selected.state_key
-            || normalized_dedup_key(config_dir, &prof.path) == selected_dedup_key;
+            || profile_identity(config_dir, &prof.path) == selected_dedup_key;
         if is_selected {
             continue;
         }
@@ -1280,7 +1356,7 @@ fn build_info(
     }
     let meta = regular_metadata_opt(&selected.path, &selected.display_file)?;
     let selected_active = active.state_key == selected.state_key
-        || normalized_dedup_key(config_dir, &active.path) == selected_dedup_key;
+        || profile_identity(config_dir, &active.path) == selected_dedup_key;
     files.push(build_entry(
         selected,
         selected_active,
@@ -1298,9 +1374,11 @@ fn build_info(
 
     let selected_content = selected_decoded;
     let env_status = build_env_status(&selected_content.parsed, is_mock);
+    let override_path = config_dir.join(JSONC_OVERRIDE_FILE);
+    let override_safe = manifest.active.is_some() || store::check_path(&override_path).is_ok();
     let has_jsonc_override = manifest.active.is_none()
-        && regular_metadata_opt(&config_dir.join(JSONC_OVERRIDE_FILE), JSONC_OVERRIDE_FILE)?
-            .is_some();
+        && override_safe
+        && regular_metadata_opt(&override_path, JSONC_OVERRIDE_FILE)?.is_some();
     let env_override = env_config_override(is_mock);
     let globals = global_dirs_for_overrides(config_dir, home, is_mock);
     let project_overrides = ref_config::project_config_files(
@@ -1313,8 +1391,17 @@ fn build_info(
     .map(|p| p.to_string_lossy().into_owned())
     .collect();
 
-    let merged = hub.load_config_locked(Path::new(cwd));
-    let mut warnings = merged.warnings;
+    // This view already holds the root lock. Do not re-enter try_load_config
+    // or expand managed layers outside its effective-file checks.
+    let mut warnings = if manifest.subscriptions.is_empty()
+        && override_safe
+        && store::check_path(&active.path).is_ok()
+    {
+        hub.load_config_locked(Path::new(cwd)).warnings
+    } else {
+        vec!["Merged configuration warnings unavailable.".into()]
+    };
+    guard.finish_read()?;
     warnings.extend(extra_warnings);
     let info = ConfigFilesInfo {
         config_dir: config_dir.to_string_lossy().into_owned(),
@@ -1383,17 +1470,17 @@ fn write_local(
     if snap.spec.is_some() {
         return Err(PatchError::Stale.into());
     }
+    check_registration(dir, home, snap)?;
     let mut manifest = snap.manifest.clone();
-    ensure_registered_if_needed(dir, home, &mut manifest, &snap.target);
-    store::commit(
-        guard,
-        snap,
-        CommitPlan {
-            manifest,
-            state: snap.state.clone(),
-            effective: Some(content.into_bytes()),
-        },
-    )
+    let register = ensure_registered_if_needed(dir, home, &mut manifest, &snap.target);
+    guard.finish_read()?;
+    store::check_path(&snap.target.path)?;
+    write_cow_json(&snap.target.path, content.as_bytes())
+        .map_err(|_| ApiError::from("Cannot write config profile."))?;
+    if register {
+        save_manifest(guard, dir, &manifest).map_err(|_| unknown())?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn save_config_file(
@@ -1485,8 +1572,8 @@ pub(crate) async fn create_config_file(
         let mut map = if let Some(raw) = content {
             require_object(&raw)?
         } else if clone_current {
-            let active = manifest.active.as_deref().unwrap_or(ACTIVE_FILE);
-            let source = store::snapshot(guard, home, active)?;
+            let active = active_profile(dir, home, &manifest)?;
+            let source = store::snapshot(guard, home, &active.display_file)?;
             match source.effective {
                 Some(bytes) => {
                     let raw = std::str::from_utf8(&bytes).map_err(|_| INVALID_UTF8_ERROR)?;
@@ -1560,6 +1647,7 @@ async fn create_subscribed_config_file(
         if snap.effective.is_some() || snap.spec.is_some() {
             return Err("Config profile already exists.".into());
         }
+        check_registration(&config_dir, home, &snap)?;
         let spec = subscription_spec(snap.file.clone(), sub_in)?;
         Ok((snap, spec))
     })
@@ -1580,7 +1668,11 @@ async fn fetch_binding(
     with_store(hub, Access::Write, move |hub, dir, guard| {
         let home = effective_home(hub);
         let snap = store::snapshot(guard, home, &expected.file)?;
-        if !expected.same_target(&snap) {
+        // Removing an external registration changes neither the file nor its
+        // identity. Only initial bindings depend on the registration snapshot.
+        if !expected.same_target(&snap)
+            || (expected.spec.is_none() && expected.manifest != snap.manifest)
+        {
             return Err(PatchError::Stale.into());
         }
         let FetchOutcome::Updated(download) = fetched? else {
@@ -1615,12 +1707,27 @@ pub(crate) async fn select_config_file(
         let home = effective_home(hub);
         let snap = store::snapshot(guard, home, &file)?;
         let target = &snap.target;
+        if snap.spec.is_some() {
+            require_editable(&snap)?;
+        } else {
+            check_registration(dir, home, &snap)?;
+        }
         regular_metadata_req(&target.path, &target.display_file)?;
         let bytes = snap.effective.as_deref().ok_or(PatchError::Stale)?;
         require_object(std::str::from_utf8(bytes).map_err(|_| INVALID_UTF8_ERROR)?)?;
-        let mut manifest = snap.manifest;
-        manifest.active = (target.state_key != ACTIVE_FILE).then(|| target.display_file.clone());
+        let mut manifest = snap.manifest.clone();
+        let active = active_profile(dir, home, &manifest)?;
+        if profile_identity(dir, &active.path) != profile_identity(dir, &target.path) {
+            manifest.active =
+                (target.state_key != ACTIVE_FILE).then(|| target.display_file.clone());
+            if manifest.active.is_none() && !override_ready(guard, dir, home, &manifest)? {
+                return Err(PatchError::Unavailable.into());
+            }
+        }
         ensure_registered_if_needed(dir, home, &mut manifest, target);
+        if manifest == snap.manifest {
+            return build_info(hub, dir, guard, Some(&snap.file), &cwd);
+        }
         save_manifest(guard, dir, &manifest)?;
         after_write(hub, dir, guard, Some(&snap.file), &cwd)
     })
@@ -1647,8 +1754,10 @@ pub(crate) async fn set_config_subscription(
         let mut manifest = snap.manifest.clone();
         let key = &snap.target.state_key;
         let state = if let Some(input) = subscription {
-            let spec = subscription_spec(snap.file.clone(), input)?;
+            let spelling = snap.spec.as_ref().map_or(&snap.file, |old| &old.file);
+            let spec = subscription_spec(spelling.clone(), input)?;
             let Some(old) = &snap.spec else {
+                check_registration(dir, home, &snap)?;
                 return Ok(Binding::Fetch(Box::new(snap), spec));
             };
             require_editable(&snap)?;
@@ -1720,54 +1829,100 @@ pub(crate) async fn refresh_config_subscription(
     .await
 }
 
+fn override_ready(
+    guard: &StoreGuard,
+    dir: &Path,
+    home: Option<&Path>,
+    manifest: &ProfileManifest,
+) -> Result<bool, ApiError> {
+    let mut layer = manifest.clone();
+    layer.active = Some(JSONC_OVERRIDE_FILE.into());
+    let target = active_profile(dir, home, &layer)?;
+    if store::check_path(&target.path).is_err() {
+        return Ok(false);
+    }
+    let snap = store::snapshot(guard, home, &target.display_file)?;
+    Ok(snap.spec.is_none() || require_editable(&snap).is_ok())
+}
+
 fn pick_next_active(
+    guard: &StoreGuard,
     config_dir: &Path,
     home: Option<&Path>,
     manifest: &ProfileManifest,
     deleted_key: &str,
 ) -> Result<Option<String>, ApiError> {
     let discovered = collect_manifest_profiles(config_dir, home, manifest)?.discovered;
-    let mut best: Option<(i64, String)> = None;
-    let mut ref_json_valid = false;
-
-    for (key, prof) in discovered {
-        if key == deleted_key {
-            continue;
-        }
-        if store::check_path(&prof.path).is_err() {
+    let deleted = resolve_profile(config_dir, home, deleted_key)?;
+    let removed = profile_identity(config_dir, &deleted.path);
+    let default_path = config_dir.join(ACTIVE_FILE);
+    let default = profile_identity(config_dir, &default_path);
+    let override_path = config_dir.join(JSONC_OVERRIDE_FILE);
+    let removing_override = removed == profile_identity(config_dir, &override_path);
+    let override_ok = if removing_override {
+        !deleted.is_external
+    } else {
+        override_ready(guard, config_dir, home, manifest)?
+    };
+    let mut candidates = Vec::new();
+    for prof in discovered.into_values() {
+        let id = profile_identity(config_dir, &prof.path);
+        if id == removed || store::check_path(&prof.path).is_err() {
             continue;
         }
         let Ok(Some(meta)) = regular_metadata_opt(&prof.path, &prof.display_file) else {
             continue;
         };
-        let Ok(bytes) = read_listed_profile(&prof.path) else {
+        candidates.push((
+            id != default,
+            std::cmp::Reverse(modified_ms(&meta)),
+            prof.display_file,
+        ));
+    }
+    candidates.sort();
+    for (non_default, _, file) in candidates {
+        // Only a bad candidate is skippable. A failed snapshot may mean we
+        // lost the lock or a transaction is unresolved.
+        let snap = store::snapshot(guard, home, &file)?;
+        if snap.spec.is_some() && require_editable(&snap).is_err() {
+            continue;
+        }
+        let Some(bytes) = snap.effective else {
             continue;
         };
-        let is_valid = std::str::from_utf8(&bytes)
-            .ok()
-            .is_some_and(|raw| require_object(raw).is_ok());
-        if !is_valid {
-            tracing::warn!("skipping corrupt config profile");
-            continue;
-        }
-        if key == ACTIVE_FILE {
-            ref_json_valid = true;
-            continue;
-        }
-        let mtime = modified_ms(&meta);
-        match &best {
-            Some((best_mtime, best_name))
-                if mtime < *best_mtime
-                    || (mtime == *best_mtime
-                        && prof.display_file.as_str() >= best_name.as_str()) => {}
-            _ => best = Some((mtime, prof.display_file)),
+        if std::str::from_utf8(&bytes).is_ok_and(|raw| require_object(raw).is_ok()) {
+            return Ok((non_default || !override_ok).then_some(file));
         }
     }
 
-    if ref_json_valid {
-        return Ok(None);
+    // None implicitly loads both default layers. Never fall through to an
+    // invalid binding, or re-select an external file via its local alias.
+    let empty_default = if default == removed {
+        !deleted.is_external
+    } else {
+        let mut fallback = manifest.clone();
+        fallback.active = None;
+        let target = active_profile(config_dir, home, &fallback)?;
+        let snap = store::snapshot(guard, home, &target.display_file)?;
+        snap.spec.is_none() && snap.effective.is_none()
+    };
+    if !empty_default || !override_ok {
+        return Err(PatchError::Unavailable.into());
     }
-    Ok(best.map(|(_, name)| name))
+    Ok(None)
+}
+
+fn remove_local(
+    guard: &StoreGuard,
+    home: Option<&Path>,
+    snap: &Snapshot,
+) -> Result<(), ApiError> {
+    let current = store::snapshot(guard, home, &snap.file)?;
+    if !snap.same_target(&current) {
+        return Err(PatchError::Stale.into());
+    }
+    std::fs::remove_file(&snap.target.path)
+        .map_err(|_| ApiError::from("Cannot remove config profile."))
 }
 
 pub(crate) async fn delete_config_file(
@@ -1788,11 +1943,15 @@ pub(crate) async fn delete_config_file(
             && std::fs::symlink_metadata(&target.path).is_ok_and(|m| m.is_symlink())
         {
             let mut manifest = load_manifest(dir)?;
-            if !manifest.subscriptions.iter().any(|s| spec_matches_key(dir, home, s, key))
-                && remove_from_files(dir, home, &mut manifest, key)
-            {
-                if active_profile(dir, home, &manifest)?.state_key == *key {
-                    manifest.active = pick_next_active(dir, home, &manifest, key)?;
+            let identity = profile_identity(dir, &target.path);
+            let bound = manifest.subscriptions.iter().any(|s| {
+                resolve_profile(dir, home, &s.file)
+                    .is_ok_and(|r| profile_identity(dir, &r.path) == identity)
+            });
+            if !bound && remove_from_files(dir, home, &mut manifest, key) {
+                let active = active_profile(dir, home, &manifest)?;
+                if profile_identity(dir, &active.path) == identity {
+                    manifest.active = pick_next_active(guard, dir, home, &manifest, key)?;
                 }
                 save_manifest(guard, dir, &manifest)?;
                 return after_write(hub, dir, guard, None, &cwd);
@@ -1801,35 +1960,47 @@ pub(crate) async fn delete_config_file(
         let snap = store::snapshot(guard, home, &file)?;
         verify_revision(&snap, expected_revision.as_deref())?;
         let mut manifest = snap.manifest.clone();
-        let active = active_profile(dir, home, &manifest)?.state_key == *key;
-        let tracked = manifest_tracks_key(dir, home, &manifest, key);
+        if snap.spec.is_none() {
+            check_registration(dir, home, &snap)?;
+        }
+        let current = active_profile(dir, home, &manifest)?;
+        let active = profile_identity(dir, &current.path) == profile_identity(dir, &target.path);
+        let listed = remove_from_files(dir, home, &mut manifest, key);
+        let tracked = listed || snap.spec.is_some() || (active && manifest.active.is_some());
         if !tracked && (target.is_external || (!active && snap.effective.is_none())) {
             return Err(ApiError::coded(ERR_NOT_FOUND, "Config profile not found."));
         }
-        remove_from_files(dir, home, &mut manifest, key);
         remove_from_subscriptions(dir, home, &mut manifest, key);
         if active {
-            manifest.active = pick_next_active(dir, home, &manifest, key)?;
+            manifest.active = pick_next_active(guard, dir, home, &manifest, key)?;
         }
-        let effective = if target.is_external {
-            snap.effective.clone()
-        } else {
-            None
-        };
-        if manifest != snap.manifest || effective != snap.effective {
+        let change_manifest = manifest != snap.manifest;
+        let remove_file = !target.is_external && snap.effective.is_some();
+        if !change_manifest && !remove_file {
+            return build_info(hub, dir, guard, None, &cwd);
+        }
+        if snap.spec.is_some() {
             store::commit(
                 guard,
                 &snap,
                 CommitPlan {
                     manifest,
-                    state: if snap.spec.is_some() {
+                    state: None,
+                    effective: if remove_file {
                         None
                     } else {
-                        snap.state.clone()
+                        snap.effective.clone()
                     },
-                    effective,
                 },
             )?;
+        } else {
+            if change_manifest {
+                save_manifest(guard, dir, &manifest)?;
+            }
+            if remove_file {
+                remove_local(guard, home, &snap)
+                    .map_err(|err| if change_manifest { unknown() } else { err })?;
+            }
         }
         after_write(hub, dir, guard, None, &cwd)
     })
@@ -1891,6 +2062,12 @@ mod tests {
         let team_bak_str = normalize_slashes(&team_bak.to_string_lossy());
         let ext_bak = resolve_profile(cfg_dir, Some(home), &team_bak_str).unwrap();
         assert!(ext_bak.is_external);
+
+        for slot in ["profiles.json", "subscriptions.txn", "subscriptions-state.json"] {
+            let file = format!("~/{slot}/team.json");
+            assert!(resolve_profile(cfg_dir, Some(cfg_dir), &file).is_err());
+            assert!(resolve_profile(cfg_dir, Some(home), &file).is_ok());
+        }
 
         for bad in [
             "",

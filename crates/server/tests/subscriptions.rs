@@ -815,13 +815,19 @@ fn preview(
 }
 
 fn disk(dir: &std::path::Path) -> Vec<(Vec<u8>, std::time::SystemTime)> {
-    ["profiles.json", "subscriptions-state.json", TEAM]
-        .map(|file| {
-            let path = dir.join(file);
-            let mtime = path.metadata().unwrap().modified().unwrap();
-            (std::fs::read(path).unwrap(), mtime)
-        })
-        .into()
+    [
+        "profiles.json",
+        "subscriptions-state.json",
+        TEAM,
+        "subscriptions.lock",
+        "profiles/.ref-subscriptions.lock",
+    ]
+    .map(|file| {
+        let path = dir.join(file);
+        let mtime = path.metadata().unwrap().modified().unwrap();
+        (std::fs::read(path).unwrap(), mtime)
+    })
+    .into()
 }
 
 #[tokio::test]
@@ -963,6 +969,20 @@ fn set_url(info: &ConfigFilesInfo, url: String) -> Request {
     }
 }
 
+fn team_state(cfg: &std::path::Path) -> Value {
+    let bytes = std::fs::read(cfg.join("subscriptions-state.json")).unwrap();
+    serde_json::from_slice::<Value>(&bytes).unwrap()[TEAM].clone()
+}
+
+fn assert_preserved(old: &Value, current: &Value) {
+    for field in ["etag", "last_modified", "last_updated_at", "content_sha256"] {
+        assert_eq!(old[field], current[field]);
+    }
+    for field in ["binding", "base", "patch", "effective_sha256"] {
+        assert_eq!(old["record"][field], current["record"][field]);
+    }
+}
+
 #[tokio::test]
 async fn conflict_keeps_effective_and_redacts() {
     let reply = Arc::new(Mutex::new(MockResp::ok_json(B1.into(), Some("\"v1\""), None)));
@@ -977,6 +997,7 @@ async fn conflict_keeps_effective_and_redacts() {
     let replace = set_url(&edited, format!("{}/other", srv.base));
     assert!(ref_server::api::handle(&hub, &conn, replace).await.is_err());
     assert_eq!(srv.hits.load(Ordering::SeqCst), 1);
+    let previous = team_state(&cfg);
     let candidate = r#"{"retry":"remote-sentinel","model":"p/b","new":123}"#;
     *reply.lock().unwrap() = MockResp::ok_json(candidate.into(), Some("\"v2\""), None);
     let err = ref_server::api::handle(&hub, &conn, refresh()).await.unwrap_err();
@@ -984,6 +1005,7 @@ async fn conflict_keeps_effective_and_redacts() {
     assert!(!err.message.contains("sentinel"));
     assert!(!err.message.contains("private-path"));
     let conflict = info(call(&hub, &conn, get_team()).await);
+    assert_preserved(&previous, &team_state(&cfg));
     assert_eq!(conflict.raw_text, edited.raw_text);
     assert_ne!(revision(&conflict), revision(&edited));
     let edits = conflict.subscription_edits.as_ref().unwrap();
@@ -1092,6 +1114,15 @@ async fn refresh_races_and_reset() {
     let create = dispatch(&hub, create_team(&base));
     arrived(&mut rx).await.send(ok(r#"{"a":1}"#)).unwrap();
     let initial = info(create.await.unwrap().unwrap());
+    // A different binding can change the manifest and table during a refresh.
+    let pending = dispatch(&hub, refresh());
+    let response = arrived(&mut rx).await;
+    let another = dispatch(&other, create_at(&base, "other.json"));
+    arrived(&mut rx).await.send(ok(B1)).unwrap();
+    another.await.unwrap().unwrap();
+    response.send(MockResp::not_modified()).unwrap();
+    let unchanged = info(pending.await.unwrap().unwrap());
+    assert_eq!(revision(&initial), revision(&unchanged));
     let pending = dispatch(&other, refresh());
     let late = arrived(&mut rx).await;
     let saved = info(call(&hub, &conn, save(&initial, r#"{"a":9}"#, vec![])).await);
@@ -1194,7 +1225,10 @@ async fn reload_and_updater_read_effective() {
     let live = session(&hub, &work, "existing", BUILD).await;
     let req = save(&original, &local.to_string(), vec![]);
     let saved = info(call(&hub, &conn, req).await);
+    let disk_before = disk(&cfg);
     let _ = call(&hub, &conn, reset_all(&saved)).await;
+    assert!(disk_before == disk(&cfg));
+    assert_eq!(srv.hits.load(Ordering::SeqCst), 1);
     assert_eq!(live.info().model.key(), "p/a");
     let new = session(&hub, &work, "new", BUILD).await;
     assert_eq!(new.info().model.key(), "p/b");
@@ -1316,7 +1350,7 @@ async fn create_and_initial_bind_recheck_the_file_after_http() {
     let bind = Request::SetConfigSubscription {
         file: TEAM.into(),
         expected_revision: None,
-        subscription: Some(sub_input(None, base, false, 30)),
+        subscription: Some(sub_input(None, base.clone(), false, 30)),
         cwd: None,
     };
     let binding = dispatch(&hub, bind);
@@ -1327,5 +1361,485 @@ async fn create_and_initial_bind_recheck_the_file_after_http() {
     assert_eq!(std::fs::read_to_string(cfg.join(TEAM)).unwrap(), EDIT);
     assert!(!cfg.join("profiles.json").exists());
     assert!(!cfg.join("subscriptions-state.json").exists());
+
+    // Deleting an external reference leaves the file and its identity intact.
+    let external = dir.join("external.json");
+    let file = external.to_string_lossy().into_owned();
+    let other = make_hub_with_cfg_dir(&dir.join("other"), &cfg);
+    for response in [
+        MockResp::ok_json(B2.into(), None, None),
+        MockResp::not_modified(),
+        MockResp::error(500, "Error", "sentinel"),
+    ] {
+        let register = Request::SaveConfigFile {
+            file: file.clone(),
+            content: B1.into(),
+            expected_revision: None,
+            release_ids: vec![],
+            cwd: None,
+        };
+        dispatch(&other, register).await.unwrap().unwrap();
+        let before = external.metadata().unwrap();
+        let binding = dispatch(&hub, bind_at(&base, &file));
+        let request = arrived(&mut rx).await;
+        let remove = Request::DeleteConfigFile {
+            file: file.clone(),
+            expected_revision: None,
+            cwd: None,
+        };
+        dispatch(&other, remove).await.unwrap().unwrap();
+        request.send(response).unwrap();
+        assert_eq!(
+            binding.await.unwrap().unwrap_err().code,
+            Some(ref_proto::ERR_CONFIG_STALE)
+        );
+        assert_eq!(std::fs::read_to_string(&external).unwrap(), B1);
+        let after = external.metadata().unwrap();
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+        assert_eq!(before.permissions(), after.permissions());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(before.ino(), after.ino());
+        }
+        assert!(!cfg.join("profiles.json").exists());
+        assert!(!cfg.join("subscriptions-state.json").exists());
+    }
     server.abort();
+}
+
+fn create_at(base: &str, file: &str) -> Request {
+    Request::CreateConfigFile {
+        label: None,
+        clone_current: false,
+        content: None,
+        cwd: None,
+        file: Some(file.into()),
+        subscription: Some(sub_input(None, base.into(), false, 30)),
+    }
+}
+
+fn bind_at(base: &str, file: &str) -> Request {
+    Request::SetConfigSubscription {
+        file: file.into(),
+        expected_revision: None,
+        subscription: Some(sub_input(None, base.into(), false, 30)),
+        cwd: None,
+    }
+}
+
+fn get_active() -> Request {
+    Request::GetConfigFiles {
+        file: None,
+        cwd: None,
+    }
+}
+
+#[tokio::test]
+async fn reserved_parent_never_created() {
+    let srv = start_http_server(Arc::new(|_| MockResp::ok_json(B1.into(), None, None))).await;
+    let dir = temp_dir("reserved-parent");
+    let cfg = dir.join("config");
+    let hub = make_hub_with_cfg_dir(&dir, &cfg);
+    let conn = client(&hub);
+    for reserved in [
+        "profiles.json",
+        "subscriptions.txn",
+        "subscriptions-state.json",
+        "nested/UPDATE-CHECK.JSON",
+        "nested/.ref-subscriptions.private",
+    ] {
+        let parent = cfg.join(reserved);
+        let file = parent.join("a.json").to_string_lossy().into_owned();
+        for request in [
+            create_at(&srv.base, &file),
+            bind_at(&srv.base, &file),
+            Request::SaveConfigFile {
+                file: file.clone(),
+                expected_revision: None,
+                release_ids: vec![],
+                content: B1.into(),
+                cwd: None,
+            },
+        ] {
+            assert!(ref_server::api::handle(&hub, &conn, request).await.is_err());
+            assert!(!parent.exists());
+            assert_eq!(srv.hits.load(Ordering::SeqCst), 0);
+        }
+    }
+    let created = info(call(&hub, &conn, create_team(&srv.base)).await);
+    assert_eq!(created.raw_text, B1);
+    assert_eq!(srv.hits.load(Ordering::SeqCst), 1);
+    let outside = dir.join("profiles.json/a.json");
+    let save = Request::SaveConfigFile {
+        file: outside.to_string_lossy().into_owned(),
+        expected_revision: None,
+        release_ids: vec![],
+        content: B2.into(),
+        cwd: None,
+    };
+    let _ = call(&hub, &conn, save).await;
+    assert_eq!(std::fs::read_to_string(outside).unwrap(), B2);
+    srv.handle.abort();
+}
+
+#[tokio::test]
+async fn active_alias_roundtrip() {
+    let srv = start_http_server(Arc::new(|_| MockResp::ok_json(B1.into(), None, None))).await;
+    for (name, external) in [("ref.json", true), ("team.json", true), ("team.json", false)] {
+        let dir = temp_dir("active-alias");
+        let cfg = dir.join("config");
+        let hub = make_hub_with_cfg_dir(&dir, &cfg);
+        let conn = client(&hub);
+        let absolute = cfg.join(name).to_string_lossy().replace('\\', "/");
+        let (file, alias) = if external {
+            (absolute.as_str(), name)
+        } else {
+            (name, absolute.as_str())
+        };
+        let created = info(call(&hub, &conn, create_at(&srv.base, file)).await);
+        let path = cfg.join("profiles.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        if name != "ref.json" {
+            // An existing deployment may already have active under the other spelling.
+            manifest["active"] = json!(alias);
+            std::fs::write(&path, manifest.to_string()).unwrap();
+        }
+        std::fs::write(cfg.join("ref.jsonc"), "{}").unwrap();
+        let active = info(call(&hub, &conn, get_active()).await);
+        assert_eq!(active.selected_file, file);
+        assert_eq!(active.has_jsonc_override, name == "ref.json");
+        assert_eq!(revision(&active), revision(&created));
+        let clone = Request::CreateConfigFile {
+            file: Some("copy.json".into()),
+            clone_current: true,
+            content: None,
+            label: None,
+            subscription: None,
+            cwd: None,
+        };
+        let copied = info(call(&hub, &conn, clone).await);
+        assert_eq!(copied.parsed, active.parsed);
+        assert_eq!(copied.files.iter().filter(|f| f.active).count(), 1);
+        assert_eq!(copied.files[0].file, file);
+        assert_eq!(copied.files[0].is_external, external);
+        assert!(!copied.files.iter().any(|f| f.file == alias));
+        let hits = srv.hits.load(Ordering::SeqCst);
+        let _ = call(&hub, &conn, Request::ReloadConfig { cwd: None }).await;
+        assert_eq!(srv.hits.load(Ordering::SeqCst), hits + 1);
+        let overwrite = Request::SaveConfigFile {
+            file: alias.into(),
+            expected_revision: None,
+            content: B2.into(),
+            release_ids: vec![],
+            cwd: None,
+        };
+        assert!(ref_server::api::handle(&hub, &conn, overwrite).await.is_err());
+        let mut ambiguous = manifest.clone();
+        let mut duplicate = manifest["subscriptions"][0].clone();
+        duplicate["file"] = json!(alias);
+        ambiguous["subscriptions"].as_array_mut().unwrap().push(duplicate);
+        std::fs::write(&path, ambiguous.to_string()).unwrap();
+        let overwrite = save(&active, EDIT, vec![]);
+        for req in [get_active(), overwrite] {
+            assert!(ref_server::api::handle(&hub, &conn, req).await.is_err());
+        }
+        assert_eq!(std::fs::read_to_string(cfg.join(name)).unwrap(), B1);
+        assert_eq!(srv.hits.load(Ordering::SeqCst), hits + 1);
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        let delete = Request::DeleteConfigFile {
+            file: file.into(),
+            expected_revision: Some(revision(&active)),
+            cwd: None,
+        };
+        let deleted = info(call(&hub, &conn, delete).await);
+        assert_ne!(deleted.selected_file, file);
+        assert_ne!(deleted.selected_file, alias);
+        assert_eq!(cfg.join(name).exists(), external);
+        if external {
+            assert_eq!(std::fs::read_to_string(cfg.join(name)).unwrap(), B1);
+        }
+    }
+
+    for external in [false, true] {
+        let dir = temp_dir("new-alias");
+        let cfg = dir.join("config");
+        let hub = make_hub_with_cfg_dir(&dir, &cfg);
+        let conn = client(&hub);
+        let absolute = cfg.join("team.json").to_string_lossy().into_owned();
+        let (registered, alias) = if external {
+            (absolute.as_str(), "team.json")
+        } else {
+            ("team.json", absolute.as_str())
+        };
+        let local = Request::SaveConfigFile {
+            file: registered.into(),
+            expected_revision: None,
+            content: B1.into(),
+            release_ids: vec![],
+            cwd: None,
+        };
+        let _ = call(&hub, &conn, local).await;
+        let select = Request::SelectConfigFile {
+            file: registered.into(),
+            cwd: None,
+        };
+        let _ = call(&hub, &conn, select).await;
+        let hits = srv.hits.load(Ordering::SeqCst);
+        let req = bind_at(&srv.base, alias);
+        assert!(ref_server::api::handle(&hub, &conn, req).await.is_err());
+        assert_eq!(srv.hits.load(Ordering::SeqCst), hits);
+        assert_eq!(std::fs::read_to_string(cfg.join("team.json")).unwrap(), B1);
+        assert!(!cfg.join("subscriptions-state.json").exists());
+    }
+    srv.handle.abort();
+}
+
+#[tokio::test]
+async fn delete_checks_fallback_before_mutating() {
+    let srv = start_http_server(Arc::new(|_| MockResp::ok_json(B1.into(), None, None))).await;
+    let dir = temp_dir("delete-fallback");
+    let cfg = dir.join("config");
+    let hub = make_hub_with_cfg_dir(&dir, &cfg);
+    let conn = client(&hub);
+    let _ = call(&hub, &conn, create_at(&srv.base, "ref.json")).await;
+    let select = |file: &str| Request::SelectConfigFile {
+        file: file.into(),
+        cwd: None,
+    };
+    let delete = |file: &str| Request::DeleteConfigFile {
+        file: file.into(),
+        expected_revision: None,
+        cwd: None,
+    };
+    std::fs::write(cfg.join("first.json"), B1).unwrap();
+    std::fs::write(cfg.join("second.json"), B2).unwrap();
+    let _ = call(&hub, &conn, select("first.json")).await;
+    std::fs::write(cfg.join("ref.json"), EDIT).unwrap();
+    let req = select("ref.json");
+    assert!(ref_server::api::handle(&hub, &conn, req).await.is_err());
+    let view = info(call(&hub, &conn, delete("first.json")).await);
+    assert_eq!(view.selected_file, "second.json");
+    assert_eq!(view.raw_text, B2);
+    let before = std::fs::read(cfg.join("profiles.json")).unwrap();
+    let remove = || ref_server::api::handle(&hub, &conn, delete("second.json"));
+    let err = remove().await.unwrap_err();
+    assert_eq!(err.code, Some(ref_proto::ERR_CONFIG_UNAVAILABLE));
+    std::fs::write(cfg.join("subscriptions.txn"), "{").unwrap();
+    let err = remove().await.unwrap_err();
+    assert_eq!(err.code, Some(ref_proto::ERR_CONFIG_COMMIT_UNKNOWN));
+    assert_eq!(std::fs::read(cfg.join("profiles.json")).unwrap(), before);
+    assert_eq!(std::fs::read_to_string(cfg.join("second.json")).unwrap(), B2);
+    assert_eq!(std::fs::read_to_string(cfg.join("ref.json")).unwrap(), EDIT);
+    assert_eq!(srv.hits.load(Ordering::SeqCst), 1);
+    srv.handle.abort();
+}
+
+#[tokio::test]
+async fn missing_unlink_returns_active_and_leaf_removal_follows_siblings() {
+    let source = Arc::new(Mutex::new(r#"{"retry":{"max_delay":1}}"#));
+    let current = source.clone();
+    let srv = start_http_server(Arc::new(move |_| {
+        MockResp::ok_json(current.lock().unwrap().to_string(), None, None)
+    }))
+    .await;
+    let dir = temp_dir("missing-unlink");
+    let cfg = dir.join("config");
+    let hub = make_hub_with_cfg_dir(&dir, &cfg);
+    let conn = client(&hub);
+    let initial = info(call(&hub, &conn, create_at(&srv.base, "ref.json")).await);
+    let request = save(&initial, r#"{"retry":{}}"#, vec![]);
+    let saved = info(call(&hub, &conn, request).await);
+    let marks = &saved.subscription_edits.as_ref().unwrap().changes;
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0].path, ["retry", "max_delay"]);
+    let _ = call(&hub, &conn, create_at(&srv.base, "team.json")).await;
+    std::fs::remove_file(cfg.join("team.json")).unwrap();
+    let get = Request::GetConfigFiles {
+        file: Some("team.json".into()),
+        cwd: None,
+    };
+    let missing = info(call(&hub, &conn, get).await);
+    let status = missing.subscription_edits.as_ref().unwrap().status;
+    assert_eq!(status, EditStatus::Drift);
+    let unlink = Request::SetConfigSubscription {
+        file: "team.json".into(),
+        subscription: None,
+        expected_revision: Some(revision(&missing)),
+        cwd: None,
+    };
+    let view = info(call(&hub, &conn, unlink).await);
+    assert_eq!(view.selected_file, "ref.json");
+    assert_eq!(view.files.len(), 1);
+    assert!(view.files[0].active && view.files[0].subscription.is_some());
+    assert_eq!(view.subscription_edits, saved.subscription_edits);
+    assert_eq!(srv.hits.load(Ordering::SeqCst), 2);
+    *source.lock().unwrap() = r#"{"retry":{"max_delay":3,"respect_headers":true}}"#;
+    let refresh = Request::RefreshConfigSubscription {
+        file: "ref.json".into(),
+        cwd: None,
+    };
+    let next = info(call(&hub, &conn, refresh).await);
+    assert_eq!(next.parsed, json!({"retry":{"respect_headers":true}}));
+    assert_eq!(srv.hits.load(Ordering::SeqCst), 3);
+    srv.handle.abort();
+}
+
+#[tokio::test]
+async fn unsafe_effective_never_loaded() {
+    let srv = start_http_server(Arc::new(|_| {
+        let raw = json!({
+            "proxy":"direct", "update":{"check":"off"}, "model":"p/a",
+            "provider":{"p":{"api":"chat","models":{"a":{}}}}
+        });
+        MockResp::ok_json(raw.to_string(), None, None)
+    }))
+    .await;
+    let dir = temp_dir("unsafe-effective");
+    let cfg = dir.join("config");
+    let work = dir.join("work");
+    let setup = make_hub_with_cfg_dir(&dir, &cfg);
+    let loader = setup.opts.config_loader.clone();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = reads.clone();
+    let mut opts = hub_options(Config::default(), &dir.join("counted"));
+    opts.config_dir = Some(cfg.clone());
+    opts.server_cwd = Some(work.clone());
+    opts.config_loader = Arc::new(move |cwd| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        loader(cwd)
+    });
+    let hub = ref_server::Hub::new(opts);
+    let conn = client(&hub);
+    let _ = call(&hub, &conn, create_team(&srv.base)).await;
+    let _ = call(&hub, &conn, create_at(&srv.base, "ref.jsonc")).await;
+    let live = session(&hub, &work, "existing", BUILD).await;
+    assert_eq!(live.info().model.key(), "p/a");
+    let _ = conn.out.drain();
+    let path = cfg.join("ref.jsonc");
+    let before = reads.load(Ordering::SeqCst);
+    for replacement in [Some("{"), Some(r#"{"model":"p/b"}"#), None] {
+        match replacement {
+            Some(raw) => std::fs::write(&path, raw).unwrap(),
+            None => std::fs::remove_file(&path).unwrap(),
+        }
+        let _ = call(&hub, &conn, get_team()).await;
+        for req in [
+            Request::GetConfig { cwd: None },
+            Request::ReloadConfig { cwd: None },
+            refresh(),
+            create_at(&srv.base, "new.json"),
+        ] {
+            assert!(ref_server::api::handle(&hub, &conn, req).await.is_err());
+        }
+        assert_eq!(live.info().model.key(), "p/a");
+        assert_eq!(reads.load(Ordering::SeqCst), before);
+        assert_eq!(srv.hits.load(Ordering::SeqCst), 2);
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(cfg.join(TEAM), &path).unwrap();
+        let _ = call(&hub, &conn, get_team()).await;
+        let req = Request::ReloadConfig { cwd: None };
+        assert!(ref_server::api::handle(&hub, &conn, req).await.is_err());
+        assert_eq!(reads.load(Ordering::SeqCst), before);
+        assert_eq!(srv.hits.load(Ordering::SeqCst), 2);
+        std::fs::remove_file(&path).unwrap();
+    }
+    let frames = conn.out.drain();
+    assert!(!frames.iter().any(|f| matches!(f, ServerFrame::ConfigChanged { .. })));
+
+    // With explicit active, the missing second default is no longer a layer.
+    let select = Request::SelectConfigFile {
+        file: TEAM.into(),
+        cwd: None,
+    };
+    let _ = call(&hub, &conn, select).await;
+    let _ = call(&hub, &conn, Request::ReloadConfig { cwd: None }).await;
+    assert_eq!(srv.hits.load(Ordering::SeqCst), 3);
+    let _ = conn.out.drain();
+    let before = reads.load(Ordering::SeqCst);
+    std::fs::write(cfg.join(TEAM), B2).unwrap();
+    let drift = info(call(&hub, &conn, get_active()).await);
+    assert_eq!(drift.subscription_edits.unwrap().status, EditStatus::Drift);
+    let req = Request::ReloadConfig { cwd: None };
+    assert!(ref_server::api::handle(&hub, &conn, req).await.is_err());
+    assert_eq!(live.info().model.key(), "p/a");
+    assert_eq!(reads.load(Ordering::SeqCst), before);
+    assert_eq!(srv.hits.load(Ordering::SeqCst), 3);
+    let frames = conn.out.drain();
+    assert!(!frames.iter().any(|f| matches!(f, ServerFrame::ConfigChanged { .. })));
+    srv.handle.abort();
+}
+
+#[tokio::test]
+async fn trust_and_permission_replay() {
+    let body = Arc::new(Mutex::new(r#"{"tools":{"bash":true}}"#));
+    let current = body.clone();
+    let srv = start_http_server(Arc::new(move |_| {
+        MockResp::ok_json(current.lock().unwrap().to_string(), Some("\"v1\""), None)
+    }))
+    .await;
+    let dir = temp_dir("subscription-permission");
+    let cfg = dir.join("config");
+    let hub = make_hub_with_cfg_dir(&dir, &cfg);
+    let conn = client(&hub);
+    let initial = info(call(&hub, &conn, create_team(&srv.base)).await);
+    let select = Request::SelectConfigFile {
+        file: TEAM.into(),
+        cwd: None,
+    };
+    let _ = call(&hub, &conn, select).await;
+    let req = save(&initial, r#"{"tools":{"bash":false}}"#, vec![]);
+    let pinned = info(call(&hub, &conn, req).await);
+    let previous = team_state(&cfg);
+    let mut revision_before = revision(&pinned);
+    for (candidate, expected, code) in [
+        (
+            r#"{"tools":{"bash":true},"permission":{"shell":"allow"}}"#,
+            EditStatus::Conflict,
+            ref_proto::ERR_CONFIG_CONFLICT,
+        ),
+        (
+            r#"{"tools":{"bash":true},"instructions":["sentinel.txt"]}"#,
+            EditStatus::TrustRequired,
+            ref_proto::ERR_CONFIG_TRUST_REQUIRED,
+        ),
+    ] {
+        *body.lock().unwrap() = candidate;
+        let err = ref_server::api::handle(&hub, &conn, refresh()).await.unwrap_err();
+        assert_eq!(err.code, Some(code));
+        assert!(!err.message.contains("sentinel"));
+        let view = info(call(&hub, &conn, get_team()).await);
+        assert_eq!(view.raw_text, pinned.raw_text);
+        assert_ne!(revision(&view), revision_before);
+        revision_before = revision(&view);
+        assert_eq!(view.subscription_edits.as_ref().unwrap().status, expected);
+        let state = team_state(&cfg);
+        assert_preserved(&previous, &state);
+        assert_eq!(state["record"]["candidate"]["raw"], candidate);
+        let work = dir.join("work");
+        let loaded = ref_config::load_in(
+            None,
+            std::slice::from_ref(&cfg),
+            Some(&work),
+            &work,
+            &|_| None,
+        );
+        assert_eq!(
+            loaded.permission_for(BUILD, "bash", "fixture"),
+            ref_config::Action::Deny
+        );
+        if expected == EditStatus::TrustRequired {
+            let before = disk(&cfg);
+            let err = ref_server::api::handle(&hub, &conn, reset_all(&view)).await.unwrap_err();
+            assert_eq!(err.code, Some(code));
+            assert!(before == disk(&cfg));
+        }
+    }
+    assert_eq!(srv.hits.load(Ordering::SeqCst), 3);
+    let requests = srv.recorded.lock().unwrap();
+    assert!(requests[1].headers.contains_key("if-none-match"));
+    assert!(!requests[2].headers.contains_key("if-none-match"));
+    srv.handle.abort();
 }

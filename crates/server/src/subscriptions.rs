@@ -396,6 +396,22 @@ pub(crate) async fn refresh_one_subscription(
         })
 }
 
+// Refresh needs an existing E. Compare checked files, not display/state keys;
+// the store still rejects ambiguous bindings when taking the snapshot.
+#[cfg(unix)]
+fn refresh_identity(path: &Path) -> Result<(u64, u64), ApiError> {
+    use std::os::unix::fs::MetadataExt;
+    store::check_path(path)?;
+    let meta = std::fs::symlink_metadata(path).map_err(|_| PatchError::Unavailable)?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn refresh_identity(path: &Path) -> Result<PathBuf, ApiError> {
+    store::check_path(path)?;
+    dunce::canonicalize(path).map_err(|_| PatchError::Unavailable.into())
+}
+
 pub(crate) async fn refresh_active_if_subscribed(
     hub: &Arc<Hub>,
     cwd: Option<&str>,
@@ -407,7 +423,26 @@ pub(crate) async fn refresh_active_if_subscribed(
             return Ok(None);
         }
         let file = manifest.active.as_deref().unwrap_or(ACTIVE_FILE);
-        Ok(store::snapshot(guard, effective_home(hub), file)?.spec)
+        let home = effective_home(hub);
+        let target = resolve_profile(dir, home, file)?;
+        store::check_path(&target.path)?;
+        if !target.path.try_exists().map_err(|_| PatchError::Unavailable)? {
+            return Ok(None);
+        }
+        let active = refresh_identity(&target.path)?;
+        for spec in &manifest.subscriptions {
+            let Ok(other) = resolve_profile(dir, home, &spec.file) else {
+                continue;
+            };
+            if refresh_identity(&other.path).is_ok_and(|id| id == active) {
+                let snap = store::snapshot(guard, home, &spec.file)?;
+                if snap.manifest != manifest || snap.spec.as_ref() != Some(spec) {
+                    return Err(PatchError::Stale.into());
+                }
+                return Ok(snap.spec);
+            }
+        }
+        Ok(None)
     })
     .await;
     let spec = match active {

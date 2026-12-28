@@ -1190,6 +1190,121 @@ async fn list_sessions_pagination_creator_filter_past_200_and_title_sanitization
 }
 
 #[tokio::test]
+async fn local_profiles_do_not_require_subscription_storage() {
+    let dir = temp_dir("local-profiles");
+    let cfg = dir.join("config");
+    std::fs::create_dir_all(&cfg).unwrap();
+    let manifest = cfg.join("profiles.json");
+    let state = cfg.join("subscriptions-state.json");
+    let original = "{\"files\":[\"profiles/local.json\"]}\n";
+    std::fs::write(&manifest, original).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let mut opts = hub_options(Config::default(), &dir);
+    opts.config_dir = Some(cfg.clone());
+    let hub = ref_server::Hub::new(opts);
+    let conn = hello_conn(&hub);
+    conn.lock().cwd = dir.to_string_lossy().into_owned();
+    let get = || Request::GetConfigFiles {
+        file: None,
+        cwd: None,
+    };
+    let save = |file: &str, raw: &str| Request::SaveConfigFile {
+        file: file.into(),
+        content: raw.into(),
+        release_ids: vec![],
+        expected_revision: None,
+        cwd: None,
+    };
+    let delete = |file: &str| Request::DeleteConfigFile {
+        file: file.into(),
+        expected_revision: None,
+        cwd: None,
+    };
+    let view: ConfigFilesInfo = serde_json::from_value(call(&hub, &conn, get()).await).unwrap();
+    assert!(view.files.iter().any(|f| f.file == "profiles/local.json"));
+    assert!(!cfg.join("subscriptions.lock").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o775)).unwrap();
+    }
+
+    let raw = "// local\r\n{\"n\": 1.00e3,}\r\n";
+    let saved = call(&hub, &conn, save("profiles/local.json", raw)).await;
+    assert_eq!(saved["raw_text"], raw);
+    assert!(saved["subscription_edits"].is_null());
+    assert_eq!(std::fs::read_to_string(&manifest).unwrap(), original);
+    assert!(!state.exists());
+
+    std::fs::create_dir(cfg.join("blocked.json.tmp.json")).unwrap();
+    let blocked = save("blocked.json", raw);
+    let err = ref_server::api::handle(&hub, &conn, blocked).await.unwrap_err();
+    assert_ne!(err.code, Some(ref_proto::ERR_CONFIG_COMMIT_UNKNOWN));
+    assert!(!cfg.join("blocked.json").exists());
+    let blocked_manifest = cfg.join("profiles.json.tmp.json");
+    std::fs::create_dir(&blocked_manifest).unwrap();
+    let partial = save("profiles/partial.json", raw);
+    let err = ref_server::api::handle(&hub, &conn, partial).await.unwrap_err();
+    assert_eq!(err.code, Some(ref_proto::ERR_CONFIG_COMMIT_UNKNOWN));
+    assert_eq!(
+        std::fs::read_to_string(cfg.join("profiles/partial.json")).unwrap(),
+        raw
+    );
+    assert_eq!(std::fs::read_to_string(&manifest).unwrap(), original);
+    std::fs::remove_dir(blocked_manifest).unwrap();
+
+    let large = format!("{}{}", " ".repeat(8 * 1024 * 1024), raw);
+    std::fs::write(&state, "{").unwrap();
+    let saved = call(&hub, &conn, save("Large.json", &large)).await;
+    assert_eq!(saved["raw_text"], large);
+    assert_eq!(
+        std::fs::read(cfg.join("Large.json")).unwrap(),
+        large.as_bytes()
+    );
+    let listed: ConfigFilesInfo = serde_json::from_value(call(&hub, &conn, get()).await).unwrap();
+    assert!(listed.files.iter().any(|f| f.file == "Large.json"));
+    assert_eq!(std::fs::read(&state).unwrap(), b"{");
+    if !cfg.join("large.json").exists() {
+        let _ = call(&hub, &conn, save("large.json", "{}")).await;
+        let _ = call(&hub, &conn, delete("large.json")).await;
+        assert!(cfg.join("Large.json").exists());
+    }
+
+    std::fs::write(&state, "{}").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(cfg.metadata().unwrap().permissions().mode() & 0o777, 0o775);
+    }
+    let external = dir.join("external.json");
+    let path = external.to_string_lossy();
+    let _ = call(&hub, &conn, save(&path, raw)).await;
+    let _ = call(&hub, &conn, delete(&path)).await;
+    assert_eq!(std::fs::read_to_string(&external).unwrap(), raw);
+    assert_eq!(std::fs::read(&state).unwrap(), b"{}");
+
+    // An unrelated binding with a broken table cannot block local E-only writes.
+    let mixed = json!({
+        "subscriptions":[{"file":"team.json","url":"http://127.0.0.1:1/unused"}]
+    });
+    std::fs::write(&manifest, mixed.to_string()).unwrap();
+    std::fs::write(&state, "{").unwrap();
+    std::fs::write(cfg.join("ref.json.1.bak"), b"\xff").unwrap();
+    let _ = call(&hub, &conn, save("ref.json", raw)).await;
+    let _ = call(&hub, &conn, delete("Large.json")).await;
+    assert!(!cfg.join("Large.json").exists());
+    assert_eq!(std::fs::read_to_string(cfg.join("ref.json")).unwrap(), raw);
+    assert_eq!(std::fs::read_to_string(&manifest).unwrap(), mixed.to_string());
+    assert_eq!(std::fs::read(&state).unwrap(), b"{");
+    assert!(!cfg.join("subscriptions.txn").exists());
+}
+
+#[tokio::test]
 async fn config_files_resilience_corrupt_backups_symlink_dir_and_noop_delete() {
     let dir = temp_dir("cfg-resilience");
     let cfg_dir = dir.join("config");
