@@ -109,7 +109,7 @@ void MarkdownDocument::prepareImages(refgui::session::ImportResult& result)
 	{
 		InlineImageSpan span;
 		span.anchor = anchor;
-		span.id = refgui::session::previewId(mid, part, anchor.src);
+		span.id = refgui::session::previewId(mid, part, anchor);
 		// The stable occurrence key is not a clickable link. Each import gets fresh action capabilities.
 		const QString alt = anchor.alt.isEmpty() ? tr("Image") : anchor.alt;
 		span.picture = refgui::session::previewPicture(m_imageContext, span.id, alt, cell, entries.size());
