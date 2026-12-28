@@ -55,6 +55,7 @@ watch(
   (next) => {
     localIndex.value = next
   },
+  { flush: 'sync' },
 )
 
 const items = computed<readonly LightboxItem[]>(() => {
