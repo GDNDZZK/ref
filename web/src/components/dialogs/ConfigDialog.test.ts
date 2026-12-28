@@ -7,6 +7,7 @@ import { createAppI18n } from '../../i18n/index.ts'
 import { RefError, RefResponseError } from '../../net/connection.ts'
 import { PROTOCOL_VERSION } from '../../proto/generated'
 import type {
+  ConfigChange,
   ConfigFilesInfo,
   ConfigResetPreview,
   ServerConfigInfo,
@@ -1317,6 +1318,433 @@ describe('ConfigDialog', () => {
   const visible = { id: 'known', path: aliasPath, kind: 'set' as const, blocked: false }
   const aliasRaw = '{"agent":{"a":{"can_spawn":false}}}'
 
+  const pin = (id: string, ...path: string[]): ConfigChange => ({ ...visible, id, path })
+  const tomb = (id: string): ConfigChange => ({ ...hidden, id })
+  const leaf = (key: string): ConfigChange => ({ path: [key], kind: 'set', blocked: false })
+  const modelPath = ['provider', 'p', 'models', 'm']
+  const modelRaw = (m: object) => JSON.stringify({ provider: { p: { models: { m } } } })
+  const deep = pin('A', ...modelPath, 'reasoning', 'a')
+
+  async function resetDialog(initial: ConfigFilesInfo, draft = initial.raw_text) {
+    const dialog = await setup(initial)
+    const { wrapper, previewConfigReset, saveConfigFile } = dialog
+    await wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
+    const area = () => wrapper.get('.json-pane textarea')
+    const input = () => area().element as HTMLTextAreaElement
+    if (draft !== initial.raw_text) await area().setValue(draft)
+    const state = () => ({
+      raw: input().value,
+      selection: [input().selectionStart, input().selectionEnd],
+      marks: wrapper.findAll('[role="listitem"]').map((row) => row.text()),
+      history: wrapper.findAll('.subscription-bar button').map((button) => button.text()),
+    })
+    async function pick(
+      index: number,
+      reply: ConfigResetPreview,
+      target: string | string[],
+      released: string[] = [],
+    ) {
+      input().setSelectionRange(1, 2)
+      const before = state()
+      const count = previewConfigReset.mock.calls.length
+      previewConfigReset.mockResolvedValueOnce(reply)
+      await wrapper.findAll('[role="listitem"] button')[index]!.trigger('click')
+      await flushPromises()
+      const ids = typeof target === 'string' ? [target] : []
+      const draft_paths = typeof target === 'string' ? [] : [target]
+      expect(previewConfigReset).toHaveBeenCalledTimes(count + 1)
+      expect(previewConfigReset).toHaveBeenLastCalledWith('ref.json', 'r1', before.raw, released, {
+        kind: 'items',
+        ids,
+        draft_paths,
+      })
+      expect(saveConfigFile).not.toHaveBeenCalled()
+      return before
+    }
+    async function rejected(before: ReturnType<typeof state>) {
+      expect(wrapper.find('.prompt-bar').exists()).toBe(false)
+      expect(wrapper.text()).toContain('Copy your draft')
+      expect(input().disabled).toBe(false)
+      expect(state()).toEqual(before)
+      await shortcut('s')
+      expect(saveConfigFile).not.toHaveBeenCalled()
+    }
+    async function answer(accept: boolean) {
+      await wrapper.get(`.prompt-bar button:${accept ? 'last' : 'first'}-child`).trigger('click')
+      await flushPromises()
+      expect(wrapper.find('.prompt-bar').exists()).toBe(false)
+      expect(saveConfigFile).not.toHaveBeenCalled()
+    }
+    return { ...dialog, area, state, pick, rejected, answer }
+  }
+
+  it.each([
+    ['agent', 'a', 'can_spawn', 'true', 'permission'],
+    ['agent', 'a', 'can_spawn', 'true', 'unchanged'],
+    ['agent', 'a', 'spawn', 'true', 'unchanged'],
+    ['mode', 'a.b', 'disable', 'null', 'unchanged'],
+    ['agent', 'a/b', 'disabled', '[]', 'unchanged'],
+    ['agent', '', 'can_spawn', 'true', 'unchanged'],
+    ['other', 'a', 'spawn', 'true', 'unchanged'],
+    ['agent', 'a', 'can_spawn', 'true', 'valid'],
+  ])('rejects an impossible draft alias release #%#', async (root, name, key, value, scenario) => {
+    const raw = JSON.stringify({ [root]: { [name]: { [key]: JSON.parse(value) } } })
+    const d = await resetDialog(subscribed(raw, { changes: [hidden] }), raw.replace(value, 'false'))
+    const reply = result(raw, ['opaque'])
+    if (scenario === 'permission') reply.raw_text = '{"agent":{"a":{"can_spawn":true,"permission":{"*":"ask"}}}}'
+    if (scenario === 'valid') {
+      reply.release_ids = []
+      reply.changes = [hidden]
+    }
+    const before = await d.pick(1, reply, [root, name, key])
+    if (scenario === 'valid') {
+      expect(d.state().raw).toBe(raw)
+      expect(d.wrapper.text()).toContain('Undo reset')
+      expect(d.state().marks).toHaveLength(1)
+    } else await d.rejected(before)
+    d.wrapper.unmount()
+  })
+
+  it.each([1, 3])('allows reverse alias siblings but not other groups: %i siblings', async (count) => {
+    const raw = modelRaw({ reasoning: { a: 2 } })
+    const siblings = Array.from({ length: count }, (_, i) => `k${i}`)
+    const restored = modelRaw({ reasoning: { a: 1, ...Object.fromEntries(siblings.map((k) => [k, 1])) } })
+    const changes = [deep, ...siblings.map(tomb), tomb('H')]
+    const d = await resetDialog(subscribed(raw, { changes }))
+    const ids = ['A', 'H', ...siblings]
+    for (const accept of [false, true]) {
+      const before = await d.pick(count + 1, result(restored, ids), 'H')
+      expect(d.wrapper.get('.prompt-bar').text()).toContain(`${count} hidden and 1 visible`)
+      expect(d.wrapper.text()).not.toContain('reasoning')
+      expect(d.state()).toEqual(before)
+      await d.answer(accept)
+      if (!accept) expect(d.state()).toEqual(before)
+    }
+    expect(d.state().raw).toBe(restored)
+    expect(d.state().marks).toEqual([])
+    await shortcut('z')
+    expect(d.state().raw).toBe(raw)
+    expect(d.state().marks).toHaveLength(count + 2)
+    expect(d.wrapper.text()).not.toContain('Undo reset')
+    await shortcut('y')
+    expect(d.state().raw).toBe(restored)
+    expect(d.previewConfigReset).toHaveBeenCalledTimes(2)
+    d.saveConfigFile.mockResolvedValueOnce(subscribed(restored, { revision: 'r2', changes: [] }))
+    await shortcut('s')
+    expect(d.saveConfigFile.mock.calls).toEqual([['ref.json', restored, '/work', 'r1', ids]])
+    expect(d.notices.notices).toHaveLength(1)
+    d.wrapper.unmount()
+  })
+
+  it.each(['leaf', 'unrelated', 'missing', 'two roots', 'atomic'])(
+    'allows reverse alias siblings but not other groups: %s',
+    async (scenario) => {
+      const changes = [tomb('H'), deep, tomb('K')]
+      const reasoning = { a: 2, b: 3 }
+      let raw = modelRaw({ reasoning })
+      if (scenario === 'atomic') changes[1] = pin('A', ...modelPath, 'reasoning')
+      if (scenario === 'missing') changes.push(pin('B', ...modelPath, 'reasoning', 'b'))
+      if (scenario === 'unrelated') {
+        raw = raw.replace('{', '{"n":1,')
+        changes.push(pin('N', 'n'))
+      }
+      if (scenario === 'two roots') {
+        raw = raw.replace('{', '{"agent":{"a":{"spawn":true}},')
+        changes.push(pin('N', 'agent', 'a', 'spawn'))
+      }
+      const d = await resetDialog(subscribed(raw, { changes }))
+      const ids = changes.map((c) => c.id!).filter((id) => id !== 'B')
+      const leaf = scenario === 'leaf'
+      await d.rejected(await d.pick(leaf ? 1 : 0, result(raw, ids), leaf ? 'A' : 'H'))
+      d.wrapper.unmount()
+    },
+  )
+
+  it.each(['alias', 'other', 'added'])('guards canonical parents, removals and conflicts: %s', async (kind) => {
+    const added = kind === 'added'
+    const raw = added ? '{"agent":{"a":{}}}' : modelRaw({ reasoning: { a: 2 } })
+    const draft = added ? aliasRaw : modelRaw({ [kind === 'other' ? 'thinking2' : 'thinking']: {} })
+    const d = await resetDialog(subscribed(raw, { changes: [added ? hidden : deep] }), draft)
+    if (kind === 'other') {
+      const reply = result(modelRaw({}), [])
+      await d.pick(2, reply, [...modelPath, 'thinking2'])
+      expect(d.state().raw).toBe(reply.raw_text)
+    } else {
+      const before = d.state()
+      d.previewConfigReset.mockResolvedValueOnce(result(modelRaw({}), ['A']))
+      await d.wrapper.findAll('[role="listitem"] button').at(-1)!.trigger('click')
+      await flushPromises()
+      expect(d.wrapper.text()).toContain('Cannot reset this selection')
+      expect(d.area().attributes('disabled')).toBeUndefined()
+      expect(d.previewConfigReset).not.toHaveBeenCalled()
+      expect(d.wrapper.find('.prompt-bar').exists()).toBe(false)
+      expect(d.state()).toEqual(before)
+    }
+    d.wrapper.unmount()
+  })
+
+  it('guards canonical parents, removals and conflicts: neutral Remove is not an atomic Put', async () => {
+    const changes = [{ ...tomb('U'), path: ['retry'] }, pin('Y', 'y')]
+    const restored = '{"retry":{"max_delay":1}}'
+    const d = await resetDialog(subscribed('{"y":2}', { changes }), '{"retry":{"max_delay":1},"y":2}')
+    await d.pick(1, result(restored, ['Y']), 'Y')
+    expect(d.state().marks).toEqual([])
+    await d.area().setValue('{"retry":{"max_delay":2}}')
+    await d.pick(0, result(restored, ['Y']), ['retry', 'max_delay'], ['Y'])
+    expect(d.state().raw).toBe(restored)
+    d.wrapper.unmount()
+  })
+
+  it.each(['single', 'empty', 'all', 'resolved', 'rollback'])(
+    'guards canonical parents, removals and conflicts: %s',
+    async (kind) => {
+      const empty = kind === 'empty' || kind === 'all'
+      const raw = '{"a":{"n":2},"b":{"n":2},"old":1,"mine":1}'
+      const changes = empty ? [] : ['a', 'b'].map((id) => ({ ...pin(id, id, 'n'), blocked: true }))
+      const d = await resetDialog(subscribed(raw, { changes, status: 'conflict' }), raw.replace('mine":1', 'mine":9'))
+      const candidate = '{"a":null,"b":"upstream","new":1,"mine":9}'
+      if (kind === 'single') await d.rejected(await d.pick(0, result(candidate, ['a']), 'a'))
+      else if (kind === 'empty') await d.rejected(await d.pick(0, result(candidate, []), ['mine']))
+      else if (kind === 'all') {
+        const before = d.state()
+        d.previewConfigReset.mockResolvedValueOnce(result(candidate, []))
+        await d.wrapper.get('.subscription-bar button:last-child.text-button').trigger('click')
+        expect(d.previewConfigReset).not.toHaveBeenCalled()
+        await d.answer(true)
+        expect(d.previewConfigReset.mock.calls[0]?.slice(2)).toEqual([before.raw, [], { kind: 'all' }])
+        await d.rejected(before)
+      } else {
+        const ids = ['a', 'b']
+        d.previewConfigReset.mockResolvedValueOnce({ ...result(candidate, ids), changes: [leaf('mine')] })
+        await d.wrapper
+          .findAll('.subscription-bar button')
+          .find((button) => button.text() === 'Reset conflicting items')!
+          .trigger('click')
+        await flushPromises()
+        expect(d.previewConfigReset.mock.calls[0]?.[4]).toEqual({ kind: 'items', ids, draft_paths: [] })
+        expect(d.state().raw).toBe(candidate)
+        await d.area().setValue(candidate.replace('new":1', 'new":7'))
+        const after = candidate.replace('mine":9', 'mine":1')
+        const reply = result(kind === 'rollback' ? after : after.replace('new":1', 'new":7'), ids)
+        reply.changes = [leaf('new')]
+        const before = await d.pick(0, reply, ['mine'], ids)
+        if (kind === 'rollback') await d.rejected(before)
+        else expect(d.state().raw).toBe(reply.raw_text)
+      }
+      d.wrapper.unmount()
+    },
+  )
+
+  const firstDraft = '{"x":3,"y":2}'
+  const firstResult = '{"x":3,"y":1}'
+  const shown = pin('H', 'x')
+  const yPin = pin('Y', 'y')
+
+  async function reveal(visibleK = false) {
+    const k = visibleK ? pin('K', ...aliasPath) : tomb('K')
+    const withK = (raw: string) => (visibleK ? raw.replace('{', `${aliasRaw.slice(0, -1)},`) : raw)
+    const initial = subscribed(withK('{"y":2}'), { changes: [tomb('H'), k, yPin] })
+    const d = await resetDialog(initial, withK(firstDraft))
+    const reply = { ...result(withK(firstResult), ['Y']), changes: [shown, k] }
+    await d.pick(2, reply, 'Y')
+    expect(d.state().raw).toBe(reply.raw_text)
+    expect(d.state().marks).toHaveLength(2)
+    return d
+  }
+
+  it.each([
+    'H',
+    'K',
+    'H with K',
+    'K with H',
+    'H with visible K',
+    'visible K with H',
+    'restore all',
+    'move',
+    'undo',
+    'redo',
+    'branch',
+    'discard',
+    'hide',
+    'omit',
+  ])('keeps adopted ID path constraints: %s', async (scenario) => {
+    const d = await reveal(scenario.includes('visible'))
+    if (['undo', 'redo', 'branch'].includes(scenario)) await shortcut('z')
+    if (scenario === 'redo') await shortcut('y')
+    if (scenario === 'branch') await d.area().setValue('{"x":4,"y":2}')
+    if (scenario === 'discard') await d.wrapper.get('.footer-actions button:first-child').trigger('click')
+    if (scenario === 'hide' || scenario === 'omit') {
+      await d.area().setValue('{"y":1,"v":2}')
+      const changes = scenario === 'hide' ? [tomb('H'), tomb('K')] : [tomb('K')]
+      await d.pick(2, { ...result('{"y":1}', ['Y']), changes }, ['v'], ['Y'])
+      expect(d.state().raw).toBe('{"y":1}')
+    }
+    const prior = ['undo', 'branch', 'discard'].includes(scenario) ? [] : ['Y']
+    const pickK = ['K', 'K with H', 'visible K with H', 'move', 'hide', 'omit'].includes(scenario)
+    const id = pickK ? 'K' : 'H'
+    const valid = scenario === id
+    const ids = valid || scenario === 'move' ? [...prior, id] : [...prior, 'H', 'K']
+    let raw = d.state().raw
+    if (!pickK) raw = raw.replace('x":3', 'x":1')
+    if (scenario === 'restore all') raw = '{"x":1,"y":1,"z":1}'
+    if (scenario === 'K') raw = '{"x":3,"y":1,"z":1}'
+    const reply = result(raw, ids)
+    if (valid) reply.changes = pickK ? [shown] : [tomb('K')]
+    if (scenario === 'move') reply.changes = [pin('H', 'y')]
+    const before = await d.pick(pickK && scenario !== 'omit' ? 1 : 0, reply, id, prior)
+    if (valid) {
+      expect(d.state().raw).toBe(raw)
+      expect(d.state().marks).toHaveLength(1)
+      expect(d.wrapper.find('.prompt-bar').exists()).toBe(false)
+    } else await d.rejected(before)
+    d.wrapper.unmount()
+  })
+
+  it.each(['valid', 'missing', 'move'])('keeps adopted ID path constraints: alias %s', async (kind) => {
+    const initial = subscribed(aliasRaw.replace('{', '{"y":2,'), { changes: [visible, hidden, yPin] })
+    const raw = '{"y":1,"agent":{"a":{"spawn":false}}}'
+    const d = await resetDialog(initial, raw.replace('y":1', 'y":2'))
+    const spawn = pin('opaque', 'agent', 'a', 'spawn')
+    await d.pick(2, { ...result(raw, ['Y']), changes: [spawn] }, 'Y')
+    expect(d.state().raw).toBe(raw)
+    if (kind === 'move') {
+      await d.area().setValue(raw.replace('y":1', 'y":3'))
+      const reply = { ...result(raw, ['Y']), changes: [pin('opaque', ...aliasPath)] }
+      await d.rejected(await d.pick(1, reply, ['y'], ['Y']))
+    } else {
+      const ids = kind === 'valid' ? ['Y', 'known', 'opaque'] : ['Y', 'opaque']
+      const base = raw.replace('false', 'true')
+      const before = await d.pick(0, result(base, ids), 'opaque', ['Y'])
+      if (kind === 'missing') await d.rejected(before)
+      else {
+        expect(d.wrapper.get('.prompt-bar').text()).toContain('0 hidden and 1 visible')
+        expect(d.state()).toEqual(before)
+        await d.answer(true)
+        expect(d.state().raw).toBe(base)
+      }
+    }
+    d.wrapper.unmount()
+  })
+
+  it.each([
+    ['"x":9', '"x":1', false],
+    ['"x":9', '"x":9', true],
+    ['', '"x":null', false],
+    ['"x":null', '', false],
+    ['"x":[1,2]', '"x":[2,1]', false],
+    ['"permission":{"a":1,"b":2}', '"permission":{"b":2,"a":1}', false],
+    ['"x":0.10000000000000001', '"x":0.1', false],
+    ['"mcp":{"s":{"timeout":1}}', '"mcp":{"s":{"timeout":1.0}}', false],
+    ['"agent":{"a":{"extra":1}}', '"agent":{"a":{"extra":1.0}}', false],
+    ['"x":{"a":1.00e3,"b":2}', '"x":{ "b":2, "a":1000 }', true],
+  ] as const)('protects unselected roots on the same basis #%#', async (left, right, valid) => {
+    const draft = left ? `{"n":2,${left}}` : '{"n":2}'
+    const raw = right ? `{"n":1,${right}}` : '{"n":1}'
+    const d = await resetDialog(subscribed('{"n":2,"x":1}', { changes: [pin('N', 'n')] }), draft)
+    const before = await d.pick(0, { ...result(raw, ['N']), changes: [leaf('x')] }, 'N')
+    if (valid) {
+      expect(d.state().raw).toBe(raw)
+      expect(d.wrapper.text()).toContain('Undo reset')
+    } else await d.rejected(before)
+    d.wrapper.unmount()
+  })
+
+  it('protects unselected roots on the same basis before offering an alias release', async () => {
+    const raw = aliasRaw.replace('{', '{"x":9,')
+    const d = await resetDialog(subscribed(raw, { changes: [visible, hidden] }))
+    await d.rejected(await d.pick(0, result(aliasRaw, ['known', 'opaque']), 'known'))
+    d.wrapper.unmount()
+  })
+
+  it.each(['move', 'same', 'retained', 'omitted', 'hidden'])(
+    'checks binding and retained paths before accepting a revision: revealed %s',
+    async (kind) => {
+      const d = await reveal()
+      const valid = !['move', 'same'].includes(kind)
+      if (kind === 'hidden') await d.area().setValue('{"y":1}')
+      if (kind === 'omitted') await d.area().setValue('{"x":1,"y":1}')
+      const raw = d.state().raw
+      const changes = [tomb('K')]
+      if (kind !== 'omitted') changes.push(kind === 'hidden' ? tomb('H') : pin('H', valid ? 'x' : 'y'))
+      const reply = subscribed(raw, { revision: kind === 'same' ? 'r1' : 'r2', changes })
+      d.saveConfigFile.mockResolvedValueOnce(reply)
+      await d.wrapper.get('select.profile-select').setValue('ref.json.1.bak')
+      await d.wrapper.get('.prompt-bar button:last-child').trigger('click')
+      await flushPromises()
+      if (!valid) {
+        expect(d.wrapper.text()).toContain('Copy your draft')
+        expect(d.wrapper.text()).toContain('Undo reset')
+        expect(d.state().raw).toBe(raw)
+        await shortcut('s')
+      }
+      expect(d.saveConfigFile.mock.calls).toEqual([['ref.json', raw, '/work', 'r1', ['Y']]])
+      expect(d.getConfigFiles).toHaveBeenCalledTimes(valid ? 2 : 1)
+      expect(d.notices.notices).toHaveLength(valid ? 1 : 0)
+      d.wrapper.unmount()
+    },
+  )
+
+  it.each([
+    'move',
+    'same',
+    'url',
+    'name',
+    'auto',
+    'interval',
+    'startup',
+    'subscribe',
+    'unlink',
+    'timestamps',
+  ])('checks binding and retained paths before accepting a revision: %s', async (kind) => {
+    const base = '{"n":2,"m":1,"k":1}'
+    const draft = base.replace('k":1', 'k":3')
+    const local = (raw: string) => makeInfo({ raw_text: raw, parsed: JSON.parse(raw) })
+    const initial = kind === 'subscribe' ? local(base) : subscribed(base, { changes: [pin('X', 'n')] })
+    const d = await resetDialog(initial, draft)
+    const moved = kind === 'move' || kind === 'same'
+    const changes = [pin('X', moved ? 'm' : 'n'), pin('K', 'k')]
+    const reply = subscribed(draft, { revision: kind === 'same' ? 'r1' : 'r2', changes })
+    const sub = reply.files[0]!.subscription!
+    if (kind === 'url') sub.url += '/'
+    if (kind === 'name') sub.name = ''
+    if (kind === 'auto') sub.auto_update = false
+    if (kind === 'interval') sub.interval_minutes++
+    if (kind === 'startup') sub.update_on_startup = false
+    if (kind === 'timestamps') Object.assign(sub, { last_checked_at: 1, last_updated_at: 2, last_error: 'x' })
+    d.saveConfigFile.mockResolvedValueOnce(kind === 'unlink' ? local(draft) : reply)
+    await shortcut('s')
+    if (kind === 'timestamps') expect(d.notices.notices).toHaveLength(1)
+    else {
+      expect(d.state().raw).toBe(draft)
+      expect(d.wrapper.text()).toContain('Copy your draft')
+      expect(d.notices.notices).toEqual([])
+      await shortcut('s')
+    }
+    expect(d.saveConfigFile).toHaveBeenCalledTimes(1)
+    expect(d.saveConfigFile.mock.calls[0]?.slice(3)).toEqual(kind === 'subscribe' ? [] : ['r1', []])
+    d.wrapper.unmount()
+  })
+
+  it.each([0, 1])('cannot settle a new prompt with old callbacks #%#', async (index) => {
+    const d = await resetDialog(subscribed(aliasRaw, { changes: [visible, hidden] }))
+    const reply = result('{"agent":{"a":{"spawn":true}}}', ['known', 'opaque'])
+    await d.pick(0, reply, 'known')
+    // Retain the handler value, not an element whose listener can be patched.
+    const buttons = d.wrapper.findAllComponents({ name: 'DialogButton' })
+    const old = buttons.filter((b) => b.element.closest('.prompt-bar'))[index]!.vm.$.vnode.props!.onClick
+    expect(typeof old).toBe('function')
+    await d.answer(false)
+    const before = await d.pick(0, reply, 'known')
+    old()
+    await flushPromises()
+    expect(d.wrapper.get('.prompt-bar').text()).toContain('1 hidden and 0 visible')
+    expect(d.state()).toEqual(before)
+    await d.answer(true)
+    expect(d.state().raw).toBe(reply.raw_text)
+    expect(d.previewConfigReset).toHaveBeenCalledTimes(2)
+    d.wrapper.unmount()
+  })
+
   it.each([
     ['n'],
     ['model'],
@@ -1327,7 +1755,8 @@ describe('ConfigDialog', () => {
     ['provider', 'p.options', 'baseURL'],
     ['mcp', 's', 'env', 'key'],
   ].map((path) => ({ path })))('rejects unrelated hidden releases #%#', async ({ path }) => {
-    const initial = subscribed(aliasRaw, { changes: [{ ...visible, path }, hidden] })
+    const raw = path.reduceRight((value, key) => `{${JSON.stringify(key)}:${value}}`, 'false')
+    const initial = subscribed(raw, { changes: [{ ...visible, path }, hidden] })
     const { wrapper, previewConfigReset, saveConfigFile } = await setup(initial)
     previewConfigReset.mockResolvedValueOnce(result('{}', ['known', 'opaque']))
     await wrapper.get('[role="listitem"] button').trigger('click')
@@ -1387,7 +1816,9 @@ describe('ConfigDialog', () => {
     if (scenario === 'child') path = [...aliasPath, 'x']
     const changes = [hidden, { ...visible, path }]
     if (scenario === 'multiple') changes.push({ ...visible, id: 'third', path: ['mcp', 'a', 'env'] })
-    const raw = scenario === 'child' ? aliasRaw.replace('false', '{"x":false}') : aliasRaw
+    let raw = scenario === 'child' ? aliasRaw.replace('false', '{"x":false}') : aliasRaw
+    if (scenario === 'unrelated') raw = '{"n":1}'
+    if (scenario === 'multiple') raw = raw.replace('{', '{"mcp":{"a":{"env":{}}},')
     const { wrapper, previewConfigReset, saveConfigFile } = await setup(subscribed(raw, { changes }))
     previewConfigReset.mockResolvedValueOnce(result('{}', changes.map((item) => item.id)))
     await wrapper.get('[role="listitem"] button').trigger('click')
@@ -1436,7 +1867,7 @@ describe('ConfigDialog', () => {
     const dialog = await setup(initial, undefined, 'zh-CN')
     const { wrapper, connection, dialogs, previewConfigReset, saveConfigFile } = dialog
     await wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
-    const reply = result('{"sensitive-data":true}', ['known', 'opaque'])
+    const reply = result('{"agent":{"sensitive-data":true}}', ['known', 'opaque'])
     previewConfigReset.mockResolvedValueOnce(reply)
     await wrapper.get('[role="listitem"] button').trigger('click')
     await flushPromises()
