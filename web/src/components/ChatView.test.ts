@@ -202,7 +202,7 @@ describe('ChatView scroll geometry', () => {
       },
     })
     await flushPromises()
-    const placeholders = wrapper.element.querySelectorAll('.inline-preview')
+    const placeholders = (wrapper.element as Element).querySelectorAll('.inline-preview')
     expect(placeholders).toHaveLength(3)
     expect(getImage).not.toHaveBeenCalled()
     observers.get(placeholders[1]!)!(true)

@@ -15,7 +15,7 @@ import { mathEngineVersion, mathPlugin } from './math.ts'
 const TASK_MARKER = /^\[([ xX])\] +/
 const ALIGN_STYLE = /^text-align:\s*(left|center|right)$/
 
-function parser(html: boolean): MarkdownIt {
+function parser(html: boolean) {
   const md = new MarkdownIt({ html, linkify: true, typographer: false })
   md.linkify.set({ fuzzyLink: false, fuzzyEmail: false })
   md.use(cjkFriendlyPlugin)
@@ -44,7 +44,7 @@ const defaultLinkOpen =
   markdown.renderer.rules.link_open ??
   ((tokens, index, options, _env, self) => self.renderToken(tokens, index, options))
 markdown.renderer.rules.link_open = (tokens, index, options, env, self) => {
-  if (!markdown.validateLink(tokens[index]!.attrGet('href') ?? '')) return '<span></span>'
+  if (!markdown.validateLink(String(tokens[index]!.attrGet('href') ?? ''))) return ''
   addLinkAttributes(tokens[index]!)
   return defaultLinkOpen(tokens, index, options, env, self)
 }
@@ -148,13 +148,13 @@ function imageText(tokens: Token[]): string {
 }
 
 function placeholder(token: Token, images: PreviewAnchor[], outerHref?: string): void {
-  const src = token.attrGet('src')
+  const src = String(token.attrGet('src') ?? '')
   const alt = imageText(token.children ?? [])
   token.type = 'text'
   token.content = alt
   if (!src) return
   const index = images.length
-  images.push({ src, alt, title: token.attrGet('title') ?? '', outerHref })
+  images.push({ src, alt, title: String(token.attrGet('title') ?? ''), outerHref })
   token.type = 'html_inline'
   const label = markdown.utils.escapeHtml(alt)
   token.content = `<span data-preview="${index}"><span hidden>${label}</span></span>`
@@ -170,7 +170,7 @@ function prepareInline(tokens: Token[], images: PreviewAnchor[]): Token[] {
       result.push(token)
       continue
     }
-    const href = safeLink(token.attrGet('href') ?? '')
+    const href = safeLink(String(token.attrGet('href') ?? ''))
     if (href) token.attrSet('href', href)
     const start = ++i
     while (i < tokens.length && tokens[i]!.type !== 'link_close') i++
