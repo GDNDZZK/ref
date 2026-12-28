@@ -8,6 +8,7 @@ mod channel;
 #[cfg(test)]
 mod channel_tests;
 mod guard;
+mod image_get;
 mod instance;
 mod key;
 mod launch;
@@ -30,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::guard::HostPolicy;
+use crate::image_get::ImageStore;
 use crate::key::Key;
 use crate::routes::{AppState, ClientAddr};
 use crate::tunnel::{HANDSHAKE_TIMEOUT, Heartbeat, MAX_HANDSHAKES};
@@ -54,7 +56,9 @@ const TUNNEL_CLOSE_GRACE: Duration = Duration::from_secs(3);
         #key=<key>: the browser never sends that part to a server.\n\n\
         Non-loopback --host enables HTTPS with a self-signed certificate kept in \
         <state dir>/web/tls/ (check the printed SHA-256 fingerprint on first visit); pass \
-        --no-tls to serve plain HTTP instead (for example behind a reverse proxy)."
+        --no-tls to serve plain HTTP instead (for example behind a reverse proxy). Chat images \
+        use same-origin HTTP GET outside the encrypted WebSocket. Without TLS, images, binding \
+        codes and image cookies travel in plaintext; use a trusted link or a TLS/SSH tunnel."
 )]
 struct Cli {
     /// Directory new sessions start in (default: current directory).
@@ -68,6 +72,7 @@ struct Cli {
     #[arg(long, default_value = DEFAULT_HOST)]
     host: String,
     /// Serve plain HTTP even on a non-loopback --host (e.g. behind a TLS-terminating reverse proxy).
+    /// Exposes chat images, binding codes and image cookies in plaintext.
     /// On a loopback --host this is a silent no-op.
     #[arg(long)]
     no_tls: bool,
@@ -251,17 +256,18 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     }
     if let Some(loaded) = &loaded_tls {
         say_err!(
-            "listening on {}, reachable from the network. Traffic is encrypted with the key and \
-             with TLS (self-signed certificate, SHA-256 {}). Check the fingerprint in the \
-             browser's warning page. Anyone with the key can run commands as you.",
+            "listening on {}, reachable from the network. WebSocket data is protected by the key \
+             and TLS; chat images rely on TLS alone (self-signed certificate, SHA-256 {}). Check \
+             the fingerprint in the browser's warning page. Anyone with the key can run commands as you.",
             cli.host,
             loaded.fingerprint
         );
     } else if !tls::is_loopback(&cli.host) {
         say_err!(
-            "listening on {} without TLS. The traffic is encrypted with the key, but anyone on the \
-             network can change the page you load and steal the key. Anyone with the key can run \
-             commands as you.",
+            "listening on {} without TLS. Only WebSocket data is encrypted with the key. Chat \
+             images, paths, binding codes and image cookies are plaintext and can be replayed \
+             briefly. Anyone on the network can change images or the page and steal the key. \
+             Anyone with the key can run commands as you. Use TLS/SSH or a trusted link.",
             cli.host
         );
     }
@@ -276,12 +282,14 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         handshakes: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
         handshake_timeout: HANDSHAKE_TIMEOUT,
         hosts: hosts.clone(),
+        images: Arc::new(ImageStore::new()),
         cwd,
         upstream,
         heartbeat: Heartbeat::DEFAULT,
         shutdown: shutdown.clone(),
         tunnels: TaskTracker::new(),
     });
+    let cleanup = tokio::spawn(state.images.clone().cleanup(shutdown.clone()));
     let app = routes::router(state.clone()).into_make_service_with_connect_info::<ClientAddr>();
     let served = if let Some(loaded) = loaded_tls {
         let tls_listener = tls::TlsListener::new(listener, loaded.acceptor, hosts);
@@ -293,6 +301,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             .with_graceful_shutdown(async move { shutdown.cancelled().await })
             .await
     };
+    state.shutdown.cancel();
+    let _ = cleanup.await;
     if tokio::time::timeout(TUNNEL_CLOSE_GRACE, state.tunnels.wait())
         .await
         .is_err()

@@ -1,4 +1,4 @@
-//! HTTP routes: the ping, the WebSocket and the embedded frontend.
+//! HTTP routes: the ping, WebSocket, leased images and embedded frontend.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use axum::http::header::{ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTE
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::serve::IncomingStream;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
@@ -21,6 +21,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::assets::{self, Asset};
 use crate::guard::{self, HostPolicy, text_response};
+use crate::image_get::{self, ImageStore};
 use crate::key::Key;
 use crate::ping;
 use crate::tunnel;
@@ -47,6 +48,7 @@ pub struct AppState {
     pub handshakes: Arc<Semaphore>,
     pub handshake_timeout: Duration,
     pub hosts: HostPolicy,
+    pub images: Arc<ImageStore>,
     /// Directory new sessions start in ([DIR]).
     pub cwd: String,
     pub upstream: Upstream,
@@ -61,8 +63,11 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route(PING_PATH, get(ping))
         .route(WS_PATH, get(tunnel::ws_handler))
+        .route("/api/image/v1/{scope}/bind", post(image_get::bind))
+        .route("/api/image/v1/{scope}/{object}", get(image_get::serve))
         .fallback(get(static_file))
         .layer(middleware::from_fn_with_state(state.clone(), guard::guard))
+        .layer(middleware::from_fn(image_get::normalize_errors))
         .layer(middleware::from_fn(guard::security_headers))
         .with_state(state)
 }

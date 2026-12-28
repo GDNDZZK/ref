@@ -1,0 +1,462 @@
+//! Browser-like sealed control channel, private upstream, real ref-web HTTP listener.
+
+mod common;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use common::*;
+use futures_util::SinkExt as _;
+use reqwest::{RequestBuilder, Response};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message;
+
+const GIF: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\
+    \0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+const STORED: &str = "message:0:0";
+const GOAL: &str = "message:g:0";
+
+fn markdown() -> String {
+    format!("message:m0:{}", "a".repeat(64))
+}
+
+async fn start(env: &Env, options: &[&str]) -> (Web, TcpListener) {
+    let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let url = format!("ws://{}/", listener.local_addr().unwrap());
+    let mut args = vec!["--server", &url];
+    args.extend_from_slice(options);
+    (env.start(&args).await, listener)
+}
+
+struct Tab {
+    page: Channel,
+    backend: Ws,
+}
+
+impl Tab {
+    async fn open(web: &Web, listener: &TcpListener, explicit: bool) -> Self {
+        let accept = async {
+            let stream = listener.accept().await.unwrap().0;
+            tokio_tungstenite::accept_async(TestStream::Plain(stream))
+                .await
+                .unwrap()
+        };
+        let sign_in = async {
+            if !explicit {
+                return web.channel().await;
+            }
+            let url = format!("ws://{}/", listener.local_addr().unwrap());
+            let mut page = Channel::sign_in_only(web.ws().await, &web.key).await.unwrap();
+            page.connect_upstream("explicit", Some(&url), None)
+                .await
+                .unwrap();
+            page
+        };
+        let (page, backend) = tokio::join!(sign_in, tokio::time::timeout(STEP_TIMEOUT, accept));
+        assert_eq!(page.info["image_get_v1"], true);
+        let mut tab = Self {
+            page,
+            backend: backend.unwrap(),
+        };
+        tab.request(json!({
+            "op":"hello", "id":1, "client":"web", "version":ref_proto::PROTOCOL_VERSION,
+            "cwd":"/", "token":null
+        }))
+        .await;
+        tab.send(json!({"kind":"response","id":1,"ok":true,"result":{}}))
+            .await;
+        assert_eq!(tab.receive().await["ok"], true);
+        tab
+    }
+
+    async fn request(&mut self, frame: Value) {
+        self.page.send_text(&frame.to_string()).await;
+        let upstream: Value = serde_json::from_str(&next_text(&mut self.backend).await).unwrap();
+        assert_eq!(upstream["id"], frame["id"]);
+        assert_eq!(upstream["op"], frame["op"]);
+        assert_eq!(upstream["image_id"], frame["image_id"]);
+        assert!(upstream.get("web_retry").is_none());
+    }
+
+    async fn ask(&mut self, id: u64, image: &str, retry: bool) {
+        let mut request = json!({
+            "op":"get_image", "id":id, "session_id":"session", "image_id":image
+        });
+        if retry {
+            request["web_retry"] = true.into();
+        }
+        self.request(request).await;
+    }
+
+    async fn send(&mut self, frame: Value) {
+        self.backend
+            .send(Message::text(frame.to_string()))
+            .await
+            .unwrap();
+    }
+
+    async fn answer(&mut self, id: u64, bytes: &[u8]) {
+        self.send(json!({
+            "kind":"response", "id":id, "ok":true,
+            "result":{"image":{"mime":"image/gif", "data":STANDARD.encode(bytes)}}
+        }))
+        .await;
+    }
+
+    async fn receive(&mut self) -> Value {
+        let text = self.page.next_text().await;
+        assert!(!text.contains("\"data\""));
+        assert!(!text.contains(&STANDARD.encode(GIF)));
+        serde_json::from_str(&text).unwrap()
+    }
+
+    async fn link(&mut self, id: u64, image: &str, bytes: &[u8], retry: bool) -> Link {
+        self.ask(id, image, retry).await;
+        self.answer(id, bytes).await;
+        let frame = self.receive().await;
+        assert_eq!(frame["id"], id);
+        assert_eq!(frame["ok"], true);
+        let link: Link = serde_json::from_value(frame["result"]["image"].clone()).unwrap();
+        for hex in [&link.scope, &link.object, &link.bind] {
+            assert_eq!(hex.len(), 64);
+            assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        }
+        assert_eq!(link.mime, "image/gif");
+        assert_eq!(link.size, bytes.len());
+        assert!((1..=30_000).contains(&link.ttl_ms));
+        link
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Link {
+    scope: String,
+    object: String,
+    bind: String,
+    size: usize,
+    ttl_ms: u64,
+    mime: String,
+}
+
+impl Link {
+    fn path(&self) -> String {
+        format!("/api/image/v1/{}/{}", self.scope, self.object)
+    }
+
+    fn binding(&self, web: &Web) -> String {
+        web.url(&format!("/api/image/v1/{}/bind", self.scope))
+    }
+
+    fn post(&self, web: &Web) -> RequestBuilder {
+        web.http
+            .post(self.binding(web))
+            .header("Origin", web.origin())
+            .header("X-Forwarded-Proto", if web.tls { "http" } else { "https" })
+            .json(&json!({"bind": self.bind}))
+    }
+
+    async fn bind(&self, web: &Web) -> String {
+        let response = self.post(web).send().await.unwrap();
+        assert_eq!(response.status(), 204);
+        let headers = response.headers();
+        assert_eq!(headers["cache-control"], "no-store");
+        assert!(!headers.contains_key("access-control-allow-origin"));
+        let set = headers["set-cookie"].to_str().unwrap();
+        let pair = set.split(';').next().unwrap();
+        let value = pair
+            .strip_prefix(&format!("ref_img_{}=", self.scope))
+            .unwrap();
+        assert_eq!(value.len(), 64);
+        assert_ne!(value, self.bind);
+        assert!(set.contains(&format!("; Path=/api/image/v1/{}/;", self.scope)));
+        for flag in ["HttpOnly", "SameSite=Strict", "Max-Age=120"] {
+            assert!(set.split("; ").any(|s| s == flag));
+        }
+        assert_eq!(set.contains("; Secure"), web.tls);
+        assert!(!set.to_ascii_lowercase().contains("domain="));
+        pair.to_owned()
+    }
+
+    fn get(&self, web: &Web, cookie: &str) -> RequestBuilder {
+        web.http.get(web.url(&self.path())).header("Cookie", cookie)
+    }
+}
+
+async fn deny(req: RequestBuilder) {
+    let response = req.send().await.unwrap();
+    assert_eq!(response.status(), 404);
+    let headers = response.headers();
+    assert_eq!(headers["cache-control"], "no-store");
+    for forbidden in ["etag", "set-cookie", "location", "access-control-allow-origin"] {
+        assert!(!headers.contains_key(forbidden));
+    }
+    assert!(response.bytes().await.unwrap().is_empty());
+}
+
+fn cache_headers(response: &Response) -> String {
+    let headers = response.headers();
+    assert_eq!(headers["cache-control"], "private, no-cache, must-revalidate");
+    assert_eq!(headers["vary"], "Cookie");
+    assert_eq!(headers["cross-origin-resource-policy"], "same-origin");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(headers["referrer-policy"], "no-referrer");
+    assert!(!headers.contains_key("access-control-allow-origin"));
+    let tag = headers["etag"].to_str().unwrap();
+    assert!(tag.starts_with('"') && tag.ends_with('"'));
+    tag.to_owned()
+}
+
+async fn first(req: RequestBuilder, bytes: &[u8]) -> String {
+    let response = req.send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["content-type"], "image/gif");
+    assert_eq!(response.content_length(), Some(bytes.len() as u64));
+    let tag = cache_headers(&response);
+    assert_eq!(response.bytes().await.unwrap().as_ref(), bytes);
+    tag
+}
+
+async fn revalidate(req: RequestBuilder, tag: &str) {
+    let response = req.header("If-None-Match", tag).send().await.unwrap();
+    assert_eq!(response.status(), 304);
+    assert_eq!(cache_headers(&response), tag);
+    assert!(response.bytes().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn roundtrip_and_revalidate() {
+    let env = Env::new("images-roundtrip");
+    let (web, listener) = start(&env, &[]).await;
+    let mut tab = Tab::open(&web, &listener, false).await;
+    let mut cookie = None;
+    let mut objects = Vec::new();
+    let mut id = 2;
+    for image in [STORED, GOAL, &markdown()] {
+        let link = tab.link(id, image, GIF, false).await;
+        assert!(!objects.contains(&link.object));
+        objects.push(link.object.clone());
+        let bound = link.bind(&web).await;
+        assert_eq!(cookie.get_or_insert(bound.clone()), &bound);
+        deny(link.post(&web)).await;
+        let tag = first(link.get(&web, &bound), GIF).await;
+        revalidate(link.get(&web, &bound), &tag).await;
+        let same = tab.link(id + 1, image, GIF, false).await;
+        assert_eq!(same.path(), link.path());
+        assert_ne!(same.bind, link.bind);
+        revalidate(same.get(&web, &bound), &tag).await;
+        id += 2;
+    }
+    let cookie = cookie.unwrap();
+    let original = tab.link(id, &markdown(), GIF, false).await;
+    let tag = first(original.get(&web, &cookie), GIF).await;
+    let mut changed = GIF.to_vec();
+    changed[13] = 127; // same length, different colour table
+    let new = tab.link(id + 1, &markdown(), &changed, false).await;
+    assert_ne!(original.path(), new.path());
+    deny(original.get(&web, &cookie).header("If-None-Match", tag.as_str())).await;
+    let req = new.get(&web, &cookie).header("If-None-Match", tag.as_str());
+    assert_ne!(first(req, &changed).await, tag);
+    let retry = tab.link(id + 2, &markdown(), &changed, true).await;
+    assert_ne!(retry.path(), new.path());
+    deny(new.get(&web, &cookie)).await;
+    assert_eq!(retry.bind(&web).await, cookie);
+}
+
+#[tokio::test]
+async fn isolation_and_expiry() {
+    // Wall-clock expiry boundaries are exercised with synthetic Instants in image_get.rs.
+    let env = Env::new("images-isolation");
+    let (web, listener) = start(&env, &[]).await;
+    let other = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let mut a = Tab::open(&web, &listener, false).await;
+    let mut b = Tab::open(&web, &other, true).await;
+    let one = a.link(2, STORED, GIF, false).await;
+    let two = b.link(2, STORED, GIF, false).await;
+    assert_ne!(one.scope, two.scope);
+    assert_ne!(one.object, two.object);
+    deny(
+        web.http
+            .post(one.binding(&web))
+            .header("Origin", web.origin())
+            .json(&json!({"bind":two.bind})),
+    )
+    .await;
+    let ca = one.bind(&web).await;
+    let cb = two.bind(&web).await;
+    let tag = first(one.get(&web, &ca), GIF).await;
+    let url = web.url(&one.path());
+    deny(web.http.get(&url).header("If-None-Match", tag.as_str())).await;
+    for invalid in [
+        &cb,
+        &format!("{ca}; {ca}"),
+        &format!("{ca}; {cb}"),
+        &cb.replace(&two.scope, &one.scope),
+    ] {
+        deny(one.get(&web, invalid).header("If-None-Match", tag.as_str())).await;
+    }
+    deny(two.get(&web, &ca).header("If-None-Match", "*")).await;
+    let unused = a.link(3, GOAL, GIF, false).await;
+    drop(a);
+    tokio::time::timeout(STEP_TIMEOUT, async {
+        loop {
+            let response = one.get(&web, &ca).send().await.unwrap();
+            if response.status() == 404 {
+                break;
+            }
+            tokio::time::sleep(POLL_FAST).await;
+        }
+    })
+    .await
+    .unwrap();
+    deny(one.get(&web, &ca).header("If-None-Match", tag.as_str())).await;
+    deny(unused.post(&web)).await;
+    first(two.get(&web, &cb), GIF).await;
+}
+
+#[tokio::test]
+async fn invalidations_and_late_frames() {
+    let env = Env::new("images-revoke");
+    let (web, listener) = start(&env, &[]).await;
+    let mut tab = Tab::open(&web, &listener, false).await;
+    let link = tab.link(2, &markdown(), GIF, false).await;
+    let cookie = link.bind(&web).await;
+    let tag = first(link.get(&web, &cookie), GIF).await;
+    tab.ask(3, &markdown(), false).await;
+    tab.send(json!({"kind":"config_changed","warnings":[]})).await;
+    assert_eq!(tab.receive().await["kind"], "config_changed");
+    deny(link.get(&web, &cookie).header("If-None-Match", tag.as_str())).await;
+    tab.answer(3, GIF).await;
+    let late = tab.receive().await;
+    assert_eq!(late["id"], 3);
+    assert_eq!(late["code"], "preview_unbound");
+    assert!(late["result"]["image"].is_null());
+    tab.ask(4, &markdown(), false).await;
+    tab.send(json!({
+        "kind":"response", "id":4, "ok":false,
+        "code":"preview_permission", "error":"sensitive-source-path"
+    }))
+    .await;
+    let denied = tab.receive().await;
+    assert_eq!(denied["ok"], false);
+    assert_eq!(denied["code"], "preview_permission");
+    assert!(!denied.to_string().contains("sensitive-source-path"));
+    let replaced = tab.link(5, &markdown(), GIF, false).await;
+    assert_ne!(replaced.path(), link.path());
+    let tag = first(replaced.get(&web, &cookie), GIF).await;
+    tab.send(json!({
+        "kind":"event", "session_id":"session",
+        "event":{"type":"removed","message_id":"message"}
+    }))
+    .await;
+    assert_eq!(tab.receive().await["event"]["type"], "removed");
+    deny(replaced.get(&web, &cookie).header("If-None-Match", tag.as_str())).await;
+    deny(replaced.post(&web)).await;
+    tab.ask(6, STORED, false).await;
+    tab.answer(6, b"<svg/>").await;
+    assert_eq!(tab.receive().await["code"], "preview_invalid_image");
+}
+
+#[tokio::test]
+async fn origin_and_tls() {
+    for tls in [false, true] {
+        let env = Env::new("images-origin");
+        let mut options = vec!["--host", "0.0.0.0"];
+        if !tls {
+            options.push("--no-tls");
+        }
+        let (web, listener) = start(&env, &options).await;
+        assert_eq!(web.tls, tls);
+        let mut tab = Tab::open(&web, &listener, false).await;
+        let link = tab.link(2, GOAL, GIF, false).await;
+        let bind = link.binding(&web);
+        let body = json!({"bind":link.bind});
+        let scheme = if tls { "https" } else { "http" };
+        let wrong_port = format!("{scheme}://{LOOPBACK}:1");
+        let post = || web.http.post(&bind).header("Origin", web.origin());
+        deny(web.http.post(&bind).json(&body)).await;
+        deny(
+            web.http
+                .post(&bind)
+                .header("Origin", wrong_port.as_str())
+                .json(&body),
+        )
+        .await;
+        let spoof = if tls { "http" } else { "https" };
+        deny(
+            web.http
+                .post(&bind)
+                .header("Origin", format!("{spoof}://{LOOPBACK}:{}", web.port))
+                .header("X-Forwarded-Proto", spoof)
+                .json(&body),
+        )
+        .await;
+        deny(post().body(body.to_string())).await;
+        deny(post().json(&json!([link.bind]))).await;
+        let duplicate = format!(r#"{{"bind":"{0}","bind":"{0}"}}"#, link.bind);
+        deny(post().header("Content-Type", "application/json").body(duplicate)).await;
+        deny(post().json(&json!({"bind":link.bind,"extra":0}))).await;
+        deny(
+            post().header("Content-Type", "application/json")
+                .body(format!("{body}{}", " ".repeat(256))),
+        )
+        .await;
+        deny(
+            web.http
+                .post(format!("{bind}?x=y"))
+                .header("Origin", web.origin())
+                .json(&body),
+        )
+        .await;
+        deny(web.http.get(&bind)).await;
+        let pair = link.bind(&web).await;
+        let cookie = pair.as_str();
+        let next = tab.link(3, STORED, GIF, false).await;
+        let (a, b) = tokio::join!(next.post(&web).send(), next.post(&web).send());
+        let statuses = (a.unwrap().status().as_u16(), b.unwrap().status().as_u16());
+        assert!(matches!(statuses, (204, 404) | (404, 204)));
+        let get = || link.get(&web, cookie).header("If-None-Match", "*");
+        let url = web.url(&link.path());
+        for (header, value) in [
+            ("Origin", "https://example.invalid"),
+            ("Origin", &wrong_port),
+            ("Host", "127.0.0.1:1"),
+            ("Host", &format!("localhost:{}", web.port)),
+            ("Range", "bytes=0-1"),
+            ("Sec-Fetch-Site", "cross-site"),
+            ("Sec-Fetch-Site", "same-site"),
+            ("Sec-Fetch-Dest", "document"),
+            ("Sec-Fetch-Mode", "navigate"),
+        ] {
+            deny(get().header(header, value)).await;
+        }
+        deny(web.http.get(format!("{url}?x=1")).header("Cookie", cookie)).await;
+        deny(web.http.head(&url).header("Cookie", cookie)).await;
+        deny(web.http.post(&url).header("Cookie", cookie)).await;
+        deny(web.http.get(format!("{url}/")).header("Cookie", cookie)).await;
+        let encoded = format!("%{:02X}{}", link.object.as_bytes()[0], &link.object[1..]);
+        deny(
+            web.http
+                .get(url.replace(&link.object, &encoded))
+                .header("Cookie", cookie),
+        )
+        .await;
+        let valid = link
+            .get(&web, cookie)
+            .header("Origin", web.origin())
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-Dest", "image");
+        first(valid, GIF).await;
+        let log = web.stderr() + &web.stdout();
+        for secret in [
+            &link.scope,
+            &link.object,
+            &link.bind,
+            &pair,
+            &STANDARD.encode(GIF),
+        ] {
+            assert!(!log.contains(secret));
+        }
+    }
+}

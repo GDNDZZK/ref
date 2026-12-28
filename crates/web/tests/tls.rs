@@ -230,6 +230,9 @@ async fn no_tls_on_non_loopback_serves_plain_http() {
 
     let stderr = web.stderr();
     assert!(stderr.contains("without TLS"), "{stderr}");
+    assert!(stderr.contains("Chat images, paths, binding codes and image cookies are plaintext"));
+    assert!(stderr.contains("replayed"));
+    assert!(!stderr.contains("The traffic is encrypted"));
 }
 
 #[tokio::test]
