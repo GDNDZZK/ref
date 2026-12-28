@@ -655,15 +655,17 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
       if (!file || file === initial.selected_file) return initial
       return { ...initial, selected_file: file }
     })
-    const saveConfigFile = vi.spyOn(connection, 'saveConfigFile').mockImplementation(async (_file, content) => {
-      const info = makeConfigInfo(JSON.parse(content) as JsonObject)
-      info.raw_text = content
-      if (initial.subscription_edits) {
-        info.files = initial.files
-        info.subscription_edits = { ...initial.subscription_edits, revision: 'r2' }
-      }
-      return info
-    })
+    const saveConfigFile = vi
+      .spyOn(connection, 'saveConfigFile')
+      .mockImplementation(async (_file, content) => {
+        const info = makeConfigInfo(JSON.parse(content) as JsonObject)
+        info.raw_text = content
+        if (initial.subscription_edits) {
+          info.files = initial.files
+          info.subscription_edits = { ...initial.subscription_edits, revision: 'r2' }
+        }
+        return info
+      })
     const selectConfigFile = vi
       .spyOn(connection, 'selectConfigFile')
       .mockResolvedValue(makeConfigInfo(parsed))
@@ -727,6 +729,8 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     expect(wrapper.get('.card-id').text()).toBe('a')
     await first!.setValue('a')
     for (let i = 0; i < 2; i++) await wrapper.get('.card .expand-btn').trigger('click')
+    await wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
+    expect(wrapper.find('.json-pane').exists()).toBe(false)
     await wrapper.get('[role="listitem"] button').trigger('click')
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
     await flushPromises()
@@ -787,7 +791,7 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     expect(wrapper.text()).toContain(zh ? '请先添加此项' : 'Add this item first')
     const name = zh ? '/next' : '__proto__'
     await input.setValue(name)
-    await input.trigger('keydown.enter', { isComposing: true })
+    await input.trigger('keydown', { key: 'Enter', isComposing: true })
     if (nested) {
       const rename = wrapper.get('.rename-row input')
       await rename.setValue('q')
@@ -823,8 +827,48 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     expect(saveConfigFile).toHaveBeenCalledExactlyOnceWith('ref.json', expect.any(String), '/work')
     const saved = JSON.parse(saveConfigFile.mock.calls[0]![1])
     const models = saved.provider.anthropic.models
-    const map = field === 'variants' ? models.m.variants : field === 'models' ? models : saved[field]
+    let map = saved[field]
+    if (field === 'models') map = models
+    if (field === 'variants') map = models.m.variants
     expect(Object.hasOwn(map, zh ? 'next' : name)).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('does not auto-create an inline addition on preview, mode change or save and continue', async () => {
+    const { wrapper, previewConfigReset, saveConfigFile, dialogs } = await mountConfigDialog(
+      { model: 'm' },
+      'commands',
+      ['model'],
+    )
+    const input = wrapper.get('.add-inline input')
+    await input.setValue('/next')
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    await wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
+    await wrapper.get('.nav-item').trigger('click')
+    dialogs.requestClose()
+    await flushPromises()
+    await wrapper.get('.prompt-bar button:last-child').trigger('click')
+    await flushPromises()
+    expect((wrapper.get('.add-inline input').element as HTMLInputElement).value).toBe('/next')
+    expect(previewConfigReset).not.toHaveBeenCalled()
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    await wrapper.get('.prompt-bar button').trigger('click')
+    await input.setValue('')
+    dialogs.requestClose()
+    expect(dialogs.current).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it.each(['providers', 'mcp'] as const)('opening and cancelling add leaves no draft #%#', async (section) => {
+    const { wrapper, saveConfigFile, dialogs } = await mountConfigDialog({}, section)
+    await wrapper.get('.top-actions button').trigger('click')
+    expect(wrapper.text()).not.toContain('Add this item first')
+    await wrapper.get('.add-panel input.text-input').setValue('')
+    expect(wrapper.text()).toContain('Add this item first')
+    await wrapper.get('.add-panel-footer button').trigger('click')
+    dialogs.requestClose()
+    expect(dialogs.current).toBeUndefined()
+    expect(saveConfigFile).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 
@@ -952,9 +996,13 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
       expect(first!.get('.segmented .chosen').text()).toContain(remote ? 'Remote' : 'Local')
       expect(second!.get('.segmented .chosen').text()).toContain('Remote')
       if (field === 'args' || field === 'mixed') {
-        expect((first!.get('.mcp-args-editor .add-row input').element as HTMLInputElement).value).toBe('--arg')
+        const args = first!.get('.mcp-args-editor .add-row input')
+        expect((args.element as HTMLInputElement).value).toBe('--arg')
       }
-      if (field === 'paste') expect((first!.get('.paste-row input').element as HTMLInputElement).value).toBe('""')
+      if (field === 'paste') {
+        expect((first!.get('.paste-row input').element as HTMLInputElement).value).toBe('""')
+        expect(first!.get('.mcp-args-editor .add-row input').attributes('disabled')).toBeDefined()
+      }
       if (field === 'exec' || field === 'paste' || field === 'env' || field === 'mixed' || remote) {
         window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
         await flushPromises()
@@ -963,6 +1011,23 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
       wrapper.unmount()
     },
   )
+
+  it('rechecks the args gate before accepting paste in the same tick', async () => {
+    const { wrapper, saveConfigFile } = await mountConfigDialog(
+      { mcp: { a: { type: 'local', command: ['tool'] } } },
+      'mcp',
+    )
+    await wrapper.get('.card .expand-btn').trigger('click')
+    const paste = wrapper.get('.paste-row input')
+    const args = wrapper.get('.mcp-args-editor .add-row input')
+    await Promise.all([args.setValue('--arg'), paste.setValue('other command')])
+    expect((paste.element as HTMLInputElement).value).toBe('')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
+    await flushPromises()
+    expect(saveConfigFile).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(saveConfigFile.mock.calls[0]![1]).mcp.a.command).toEqual(['tool', '--arg'])
+    wrapper.unmount()
+  })
 
   it('switches a repaired card both ways without rewriting other fields', async () => {
     const a = { type: 'local', command: ['tool', 'old'], env: { K: 'v' }, other: 1 }

@@ -1356,11 +1356,33 @@ describe('ConfigDialog', () => {
     wrapper.unmount()
   })
 
+  it.each(['possible', 'occupied', 'excess'])('counts only available baseURL aliases #%#', async (scenario) => {
+    const options = scenario === 'occupied' ? { baseURL: 'a', base_url: 'b' } : { baseURL: 'a' }
+    const raw = JSON.stringify({ provider: { 'p.q': { options } } })
+    const path = ['provider', 'p.q', 'options', 'baseURL']
+    const changes = [{ ...visible, path }, hidden, { ...hidden, id: 'third' }]
+    if (scenario === 'excess') changes.push({ ...hidden, id: 'fourth' })
+    const { wrapper, previewConfigReset } = await setup(subscribed(raw, { changes }))
+    previewConfigReset.mockResolvedValueOnce(result('{}', changes.map((item) => item.id)))
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    await flushPromises()
+    expect(previewConfigReset).toHaveBeenCalledTimes(1)
+    if (scenario === 'possible') {
+      expect(wrapper.get('.prompt-bar').text()).toContain('2 hidden and 0 visible')
+      await wrapper.get('.prompt-bar button:first-child').trigger('click')
+    } else expect(wrapper.text()).toContain('Copy your draft')
+    expect(wrapper.text()).not.toContain('Undo reset')
+    wrapper.unmount()
+  })
+
   it.each(['unrelated', 'multiple', 'valid', 'child'])('checks reverse alias groups #%#', async (scenario) => {
-    const path = scenario === 'unrelated' ? ['n'] : scenario === 'child' ? [...aliasPath, 'x'] : aliasPath
+    let path = aliasPath
+    if (scenario === 'unrelated') path = ['n']
+    if (scenario === 'child') path = [...aliasPath, 'x']
     const changes = [hidden, { ...visible, path }]
     if (scenario === 'multiple') changes.push({ ...visible, id: 'third', path: ['mcp', 'a', 'env'] })
-    const { wrapper, previewConfigReset, saveConfigFile } = await setup(subscribed(aliasRaw, { changes }))
+    const raw = scenario === 'child' ? aliasRaw.replace('false', '{"x":false}') : aliasRaw
+    const { wrapper, previewConfigReset, saveConfigFile } = await setup(subscribed(raw, { changes }))
     previewConfigReset.mockResolvedValueOnce(result('{}', changes.map((item) => item.id)))
     await wrapper.get('[role="listitem"] button').trigger('click')
     await flushPromises()
