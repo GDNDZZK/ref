@@ -2,7 +2,7 @@
 //! the loaded session window. A skipped pass is preferable to a guess.
 use super::*;
 use crate::stash::StashedResume;
-use crate::update::resume::UpdateResume;
+use crate::update::resume::{Claimed, Scope, UpdateResume};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -230,6 +230,8 @@ struct Binding {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
+    scope: Scope,
+    payload: String,
     store: String,
     created: i64,
     from: String,
@@ -239,8 +241,12 @@ struct Manifest {
 
 fn bindings(resume: &UpdateResume) -> Result<Vec<Binding>, Failure> {
     let mut bindings = Vec::new();
+    let mut sessions = HashSet::new();
+    let mut messages = HashSet::new();
     for s in &resume.sessions {
+        require(crate::store::valid_id(&s.id) && sessions.insert(&s.id))?;
         for m in &s.queue {
+            require(crate::store::valid_id(&m.id) && messages.insert(&m.id))?;
             for (part, image) in human_images(m) {
                 if let Some(key) = Key::parse(image)? {
                     require(bindings.len() < MAX_RECORDS)?;
@@ -258,13 +264,29 @@ fn bindings(resume: &UpdateResume) -> Result<Vec<Binding>, Failure> {
     Ok(bindings)
 }
 
-fn handoff(store: &Store, resume: &UpdateResume, retire: bool) -> Result<(), Failure> {
-    let bindings = bindings(resume)?;
-    if bindings.is_empty() {
-        return Ok(());
+struct Payload {
+    sha: Sha256,
+    remaining: usize,
+}
+
+impl std::io::Write for Payload {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.remaining = self.remaining.checked_sub(bytes.len()).ok_or(std::io::ErrorKind::InvalidData)?;
+        self.sha.update(bytes);
+        Ok(bytes.len())
     }
-    let depot = store.attachments().map_err(|_| Unavailable)?;
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn manifest(depot: &Depot, resume: &UpdateResume, scope: &Scope, bindings: Vec<Binding>) -> Result<Vec<u8>, Failure> {
+    let mut payload = Payload { sha: Sha256::new(), remaining: MAX_ROW };
+    serde_json::to_writer(&mut payload, resume).map_err(|_| Unavailable)?;
     let manifest = Manifest {
+        scope: scope.clone(),
+        payload: format!("{:x}", payload.sha.finalize()),
         store: depot.identity.clone(),
         created: resume.created_at_ms,
         from: resume.updated_from.clone(),
@@ -273,51 +295,100 @@ fn handoff(store: &Store, resume: &UpdateResume, retire: bool) -> Result<(), Fai
     };
     let bytes = serde_json::to_vec(&manifest).map_err(|_| Unavailable)?;
     require(bytes.len() as u64 <= MAX_MANIFEST)?;
-    let name = digest(&bytes);
-    // Flush isn't a save receipt. Verify the persisted message and exact
-    // human part for *every* binding, or leave this manifest indefinitely.
-    if retire {
-        for b in &manifest.bindings {
-            let m = store
-                .load_message(&b.sid, &b.mid)
-                .map_err(|_| Unavailable)?
-                .ok_or(Unavailable)?;
-            require(m.id == b.mid && human_images(&m).any(|(p, i)| p == b.part && *i == b.image))?;
-        }
-    }
-    let writer = depot.writer()?;
-    let dir = depot.root.child(".handoff", !retire)?;
-    let entry = match dir.open(&name) {
-        Ok(entry) => entry,
-        Err(Missing) if !retire => {
-            writer.verify()?;
-            depot.check()?;
-            dir.publish(&name, &bytes, || {
-                writer.verify()?;
-                depot.check()
-            })?;
-            dir.open(&name)?
-        }
-        Err(e) => return Err(e),
-    };
-    require(entry.read(MAX_MANIFEST)? == bytes)?;
-    writer.verify()?;
+    Ok(bytes)
+}
+
+fn check_manifest(depot: &Depot, bytes: &[u8]) -> Result<fs::Entry, Failure> {
     depot.check()?;
-    if retire {
-        entry.remove(|| {
-            writer.verify()?;
-            depot.check()
-        })?;
+    let entry = depot.root.child(".handoff", false)?.open(&digest(bytes))?;
+    require(entry.read(MAX_MANIFEST)? == bytes)?;
+    depot.check()?;
+    Ok(entry)
+}
+
+pub(crate) fn pin_handoff(store: &Store, resume: &UpdateResume, scope: &Scope) -> Result<(), String> {
+    let bindings = bindings(resume).map_err(Failure::message)?;
+    if bindings.is_empty() {
+        return Ok(());
+    }
+    let depot = store.attachments()?;
+    let bytes = manifest(&depot, resume, scope, bindings).map_err(Failure::message)?;
+    let writer = depot.writer().map_err(Failure::message)?;
+    let check = || {
+        writer.verify()?;
+        depot.check()
+    };
+    check().map_err(Failure::message)?;
+    let dir = depot.root.child(".handoff", true).map_err(Failure::message)?;
+    dir.publish(&digest(&bytes), &bytes, check).map_err(Failure::message)?;
+    check_manifest(&depot, &bytes).map_err(Failure::message)?;
+    check().map_err(Failure::message)
+}
+
+pub(crate) fn verify_handoff(store: &Store, resume: &UpdateResume, scope: &Scope) -> Result<(), String> {
+    let bindings = bindings(resume).map_err(Failure::message)?;
+    if bindings.is_empty() {
+        return Ok(());
+    }
+    let depot = store.attachments()?;
+    let bytes = manifest(&depot, resume, scope, bindings).map_err(Failure::message)?;
+    check_manifest(&depot, &bytes).map_err(Failure::message)?;
+    Ok(())
+}
+
+pub(crate) fn retire_handoff(store: &Store, claim: Claimed) -> Result<(), String> {
+    if bindings(claim.parts().0).map_err(Failure::message)?.is_empty() {
+        return Ok(());
+    }
+    store.retire_handoff(claim)
+}
+
+fn check_receipts(db: &Connection, bindings: &[Binding]) -> Result<(), Failure> {
+    let mut stmt = db.prepare(
+        "SELECT seq,id,CASE WHEN length(CAST(data AS BLOB))<=?3 THEN data END
+         FROM messages WHERE session_id=?1 AND id=?2 AND EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
+    ).map_err(|_| Unavailable)?;
+    for group in bindings.chunk_by(|a, b| a.sid == b.sid && a.mid == b.mid) {
+        let first = &group[0];
+        let mut rows = stmt.query(rusqlite::params![first.sid, first.mid, MAX_ROW as i64])
+            .map_err(|_| Unavailable)?;
+        let row = rows.next().map_err(|_| Unavailable)?.ok_or(Unavailable)?;
+        let _: u64 = row.get(0).map_err(|_| Unavailable)?;
+        require(row.get::<_, String>(1).map_err(|_| Unavailable)? == first.mid)?;
+        let raw = row.get_ref(2).map_err(|_| Unavailable)?.as_str().map_err(|_| Unavailable)?;
+        let m: Message = serde_json::from_str(raw).map_err(|_| Unavailable)?;
+        require(m.id == first.mid && rows.next().map_err(|_| Unavailable)?.is_none())?;
+        for b in group {
+            require(human_images(&m).any(|(part, img)| part == b.part && *img == b.image))?;
+        }
     }
     Ok(())
 }
 
-pub(crate) fn pin_handoff(store: &Store, resume: &UpdateResume) -> Result<(), String> {
-    handoff(store, resume, false).map_err(Failure::message)
-}
-
-pub(crate) fn retire_handoff(store: &Store, resume: &UpdateResume) -> Result<(), String> {
-    handoff(store, resume, true).map_err(Failure::message)
+pub(crate) fn retire_checked(depot: &Depot, db: &Connection, claim: &Claimed) -> Result<(), Failure> {
+    let (resume, scope) = claim.parts();
+    let writer = depot.writer()?;
+    let bindings = bindings(resume)?;
+    require(!bindings.is_empty())?;
+    // NORMAL WAL commits are not durability receipts. Do not release a pin
+    // unless checkpointing completed and no other writer intervened.
+    let version = || db.pragma_query_value(None, "data_version", |r| r.get::<_, i64>(0))
+        .map_err(|_| Unavailable);
+    let prior = version()?;
+    let (busy, frames, copied): (i64, i64, i64) = db.query_row("PRAGMA wal_checkpoint(FULL)", [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(|_| Unavailable)?;
+    require(busy == 0 && frames >= 0 && copied == frames)?;
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate).map_err(|_| Unavailable)?;
+    require(prior == version()? && depot.matches_database(&tx))?;
+    check_receipts(&tx, &bindings)?;
+    let bytes = manifest(depot, resume, scope, bindings)?;
+    let entry = check_manifest(depot, &bytes)?;
+    let id = entry.id;
+    entry.remove(|| {
+        writer.verify()?;
+        require(depot.matches_database(&tx) && check_manifest(depot, &bytes)?.id == id)
+    })?;
+    tx.commit().map_err(|_| Unavailable)
 }
 
 #[cfg(test)]
@@ -400,6 +471,7 @@ fn roots(depot: &Depot, db: &Connection, budget: &mut Budget) -> Result<HashSet<
         budget.check()?;
         let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|_| Unavailable)?;
         require(manifest.store == depot.identity && !manifest.bindings.is_empty())?;
+        require(manifest.scope.valid() && hex(&manifest.payload, 64) && manifest.created > 0)?;
         require(manifest.bindings.windows(2).all(|pair| {
             let [a, b] = [&pair[0], &pair[1]];
             (&a.sid, &a.mid, a.part) < (&b.sid, &b.mid, b.part)
@@ -407,7 +479,7 @@ fn roots(depot: &Depot, db: &Connection, budget: &mut Budget) -> Result<HashSet<
         for b in manifest.bindings {
             budget.rows += 1;
             budget.check()?;
-            require(!b.sid.is_empty() && !b.mid.is_empty())?;
+            require(crate::store::valid_id(&b.sid) && crate::store::valid_id(&b.mid))?;
             keep.insert(Key::parse(&b.image)?.ok_or(Unavailable)?.hex);
             require(keep.len() <= MAX_RECORDS)?;
         }

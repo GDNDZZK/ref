@@ -14,6 +14,7 @@
 //! directory is then renamed to `sessions.imported`.
 
 use crate::attachments::{self, Depot};
+use crate::update::resume::Claimed;
 use ref_proto::{Message, SessionInfo, compute_layout_meta};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
@@ -135,6 +136,7 @@ enum Cmd {
     SaveLive(Box<Persisted>, Arc<TextBase>),
     CheckTextSave(Arc<TextBase>, Reply<()>),
     CheckDelete(String, Reply<()>),
+    CheckStash(String, Reply<()>),
     ReferenceLease(Reply<bool>),
     LoadForLive(String, Reply<(Persisted, Arc<TextBase>)>),
     LoadMessagesRangeStrict(String, u64, u64, Reply<StrictRange>),
@@ -251,6 +253,7 @@ enum Cmd {
         reply: Reply<Vec<RawGroup>>,
     },
     Attachments(Reply<Arc<Depot>>),
+    RetireHandoff(Box<Claimed>, Reply<()>),
     Flush(Reply<()>),
     Close(Reply<()>),
 }
@@ -261,7 +264,7 @@ pub struct Store {
     tx: mpsc::Sender<Cmd>,
     needs_check: Arc<AtomicBool>,
 }
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_ID_LEN
         && id
@@ -357,6 +360,10 @@ impl Store {
         self.call(|r| Cmd::DeleteSession(id.to_string(), r))
     }
 
+    pub(crate) fn retire_handoff(&self, claim: Claimed) -> Result<(), String> {
+        self.call(|r| Cmd::RetireHandoff(Box::new(claim), r))
+    }
+
     pub(crate) fn reference_lease(&self) -> Result<bool, String> {
         self.call(Cmd::ReferenceLease)
     }
@@ -378,6 +385,13 @@ impl Store {
             base.mark_conflict();
         }
         result
+    }
+
+    pub(crate) fn check_stash(&self, id: &str) -> Result<(), String> {
+        if !valid_id(id) {
+            return Err("Invalid session id".into());
+        }
+        self.call(|r| Cmd::CheckStash(id.into(), r))
     }
 
     pub(crate) fn check_delete(&self, id: &str) -> Result<(), String> {
@@ -1194,6 +1208,14 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
                     answer(r, result.map_err(|_| conflict()));
                 }
                 Cmd::ReferenceLease(r) => answer(r, Ok(opened.shared())),
+                Cmd::CheckStash(id, r) => {
+                    let result = if text_only {
+                        db.unchecked_transaction().map_err(StoreError::from).and_then(|tx| {
+                            if exists(&tx, &id)? { check_stash(&tx, &id) } else { Ok(()) }
+                        })
+                    } else { Ok(()) };
+                    answer(r, result.map_err(|_| conflict()));
+                }
                 Cmd::CheckDelete(id, r) => {
                     let result = if text_only {
                         db.unchecked_transaction().map_err(StoreError::from)
@@ -1443,6 +1465,12 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
                         finish_restore_group_member(db, &group_id, &session_id),
                     );
                 }
+                Cmd::RetireHandoff(claim, r) => {
+                    let result = opened.checkout(db).ok_or_else(conflict).and_then(|depot| {
+                        attachments::retire_checked(depot, db, &claim).map_err(|_| conflict())
+                    });
+                    answer(r, result);
+                }
                 Cmd::Attachments(r) => {
                     let result = opened.checkout(db)
                         .cloned()
@@ -1505,7 +1533,7 @@ fn fail(c: Cmd, msg: &str) {
             answer(r, Err(m));
         }
         Cmd::ReferenceLease(r) => answer(r, Err(m)),
-        Cmd::CheckDelete(_, r) => answer(r, Err(m)),
+        Cmd::CheckStash(_, r) | Cmd::CheckDelete(_, r) => answer(r, Err(m)),
         Cmd::LoadForLive(_, r) => answer(r, Err(m)),
         Cmd::LoadMessagesRangeStrict(_, _, _, r) => answer(r, Err(m)),
         Cmd::LoadDisplayRange(_, _, _, r) => answer(r, Err(m)),
@@ -1526,6 +1554,7 @@ fn fail(c: Cmd, msg: &str) {
         Cmd::Infos(_, r) => answer(r, Err(m)),
         Cmd::DeleteSession(_, r) => answer(r, Err(m)),
         Cmd::Attachments(r) => answer(r, Err(m)),
+        Cmd::RetireHandoff(_, r) => answer(r, Err(m)),
         Cmd::Flush(r) => answer(r, Err(m)),
         Cmd::SetPinned(_, _, r) => answer(r, Err(m)),
         Cmd::SetStashedResume(_, _, r) => answer(r, Err(m)),

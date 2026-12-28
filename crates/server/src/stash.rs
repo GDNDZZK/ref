@@ -4,6 +4,7 @@ use crate::api::ApiError;
 use crate::hub::Hub;
 use crate::session::{Session, user_message};
 use crate::store::RawGroup;
+use crate::update::SessionEdit;
 use ref_proto::{Message, MessageSource, SessionStatus, StashGroup, StashMember};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -75,9 +76,35 @@ pub(crate) async fn list_groups_hydrated(hub: &Arc<Hub>) -> Result<Vec<StashGrou
     Ok(hydrate_groups(hub, raw))
 }
 
-async fn stash_live_session(hub: &Arc<Hub>, s: &Arc<Session>) -> Result<(), ApiError> {
+const RETRY: &str = "Session stash unavailable; check storage and restart before retrying.";
+
+fn in_edit<T: Send + 'static>(edit: &Arc<SessionEdit>, work: impl FnOnce() -> T + Send + 'static)
+    -> tokio::task::JoinHandle<T> {
+    let ticket = edit.clone();
+    tokio::task::spawn_blocking(move || {
+        let _ticket = ticket;
+        work()
+    })
+}
+
+async fn preflight(hub: &Hub, sid: &str) -> Result<(), ApiError> {
+    let store = hub.store.clone();
+    let sid = sid.to_owned();
+    tokio::task::spawn_blocking(move || store.check_stash(&sid))
+        .await.map_err(|_| ApiError::from(RETRY))?.map_err(ApiError::from)
+}
+
+async fn stash_live_session(hub: &Arc<Hub>, s: &Arc<Session>, edit: &Arc<SessionEdit>) -> Result<(), ApiError> {
+    preflight(hub, &s.id).await?;
     let (kind, pending_queue) = {
         let mut st = s.lock();
+        let active = st.run.is_some() || !st.queue.is_empty() || !matches!(st.info.status, SessionStatus::Idle);
+        if st.text_base.conflicted() || st.closed || hub.shutdown.is_cancelled()
+            || !hub.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, s))
+            || (hub.store.needs_text_check() && active)
+        {
+            return Err(ApiError::from(RETRY));
+        }
         let kind = match &st.info.status {
             SessionStatus::Idle => StashResumeKind::None,
             SessionStatus::Busy
@@ -131,11 +158,26 @@ async fn stash_live_session(hub: &Arc<Hub>, s: &Arc<Session>) -> Result<(), ApiE
         Some(serde_json::to_string(&payload).map_err(|e| ApiError::from(e.to_string()))?)
     };
 
-    crate::ops::close_session(hub, s).await;
+    if let Err(error) = crate::ops::close_in_edit(hub, s, edit).await {
+        if let Some(raw) = resume_json.as_ref() {
+            let payload: StashedResume = serde_json::from_str(raw).map_err(|_| ApiError::from(RETRY))?;
+            let mut st = s.lock();
+            if !st.closed && hub.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, s)) {
+                for m in payload.pending_queue.into_iter().rev() {
+                    st.queue.push_front(m);
+                }
+                crate::engine::emit_queue(hub, s, &st);
+                if !crate::ops::persist_locked(hub, s, &st, true) {
+                    tracing::warn!("stash recovery snapshot refused");
+                }
+            }
+        }
+        return Err(ApiError::from(error));
+    }
 
     let store = hub.store.clone();
     let sid = s.id.clone();
-    tokio::task::spawn_blocking(move || store.set_stashed_resume(&sid, resume_json))
+    in_edit(edit, move || store.set_stashed_resume(&sid, resume_json))
         .await
         .map_err(|e| ApiError::from(e.to_string()))?
         .map_err(ApiError::from)?;
@@ -146,14 +188,24 @@ async fn prepare_session_for_group(
     hub: &Arc<Hub>,
     session_id: &str,
     stash_live: bool,
+    edit: &Arc<SessionEdit>,
 ) -> Result<(), ApiError> {
     if let Some(s) = hub.session(session_id) {
         if stash_live {
-            stash_live_session(hub, &s).await?;
+            stash_live_session(hub, &s, edit).await?;
         } else {
-            let mut persisted = s.persisted();
-            persisted.force_persist = true;
-            hub.store.save(persisted);
+            let base = {
+                let st = s.lock();
+                if !crate::ops::persist_locked(hub, &s, &st, true) {
+                    return Err(ApiError::from(RETRY));
+                }
+                st.text_base.clone()
+            };
+            if hub.store.needs_text_check() {
+                let store = hub.store.clone();
+                in_edit(edit, move || store.check_text_save(base))
+                    .await.map_err(|_| ApiError::from(RETRY))?.map_err(ApiError::from)?;
+            }
         }
         return Ok(());
     }
@@ -168,8 +220,12 @@ async fn prepare_session_for_group(
     Ok(())
 }
 
-async fn restore_session(hub: &Arc<Hub>, session_id: &str) -> Result<bool, ApiError> {
-    if hub.session(session_id).is_some() {
+async fn restore_session(hub: &Arc<Hub>, session_id: &str, edit: &Arc<SessionEdit>) -> Result<bool, ApiError> {
+    preflight(hub, session_id).await?;
+    if let Some(live) = hub.session(session_id) {
+        if live.lock().text_base.conflicted() {
+            return Err(ApiError::from(RETRY));
+        }
         return Ok(false);
     }
     let s = crate::ops::get_or_load(hub, session_id)
@@ -178,7 +234,7 @@ async fn restore_session(hub: &Arc<Hub>, session_id: &str) -> Result<bool, ApiEr
 
     let store = hub.store.clone();
     let sid = session_id.to_string();
-    let raw_resume = tokio::task::spawn_blocking(move || store.take_stashed_resume(&sid))
+    let raw_resume = in_edit(edit, move || store.take_stashed_resume(&sid))
         .await
         .map_err(|e| ApiError::from(e.to_string()))?
         .map_err(ApiError::from)?;
@@ -195,6 +251,9 @@ async fn restore_session(hub: &Arc<Hub>, session_id: &str) -> Result<bool, ApiEr
     };
     if !resume.pending_queue.is_empty() {
         let mut st = s.lock();
+        if st.closed || st.text_base.conflicted() || !hub.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, &s)) {
+            return Err(ApiError::from(RETRY));
+        }
         st.queue.extend(resume.pending_queue);
         crate::engine::emit_queue(hub, &s, &st);
     }
@@ -222,6 +281,7 @@ pub(crate) async fn list_groups(hub: &Arc<Hub>) -> Result<Value, ApiError> {
 }
 
 pub(crate) async fn stash_all(hub: &Arc<Hub>, name: Option<String>) -> Result<Value, ApiError> {
+    let edit = Arc::new(hub.update.session_edit().map_err(ApiError::from)?);
     let _guard = hub.stash_lock.lock().await;
     let mut live = hub.sessions();
     if live.is_empty() {
@@ -237,7 +297,7 @@ pub(crate) async fn stash_all(hub: &Arc<Hub>, name: Option<String>) -> Result<Va
     let group_name = normalize_group_name(name);
     let store = hub.store.clone();
     let gid = group_id.clone();
-    tokio::task::spawn_blocking(move || store.create_group(gid, group_name, Vec::new()))
+    in_edit(&edit, move || store.create_group(gid, group_name, Vec::new()))
         .await
         .map_err(|e| ApiError::from(e.to_string()))?
         .map_err(ApiError::from)?;
@@ -245,19 +305,16 @@ pub(crate) async fn stash_all(hub: &Arc<Hub>, name: Option<String>) -> Result<Va
     let mut added = 0usize;
     for s in live {
         let step: Result<(), ApiError> = async {
-            stash_live_session(hub, &s).await?;
+            stash_live_session(hub, &s, &edit).await?;
             let store = hub.store.clone();
             let gid = group_id.clone();
             let sid = s.id.clone();
-            if let Err(e) = tokio::task::spawn_blocking(move || store.add_to_group(gid, sid, None))
+            if let Err(e) = in_edit(&edit, move || store.add_to_group(gid, sid, None))
                 .await
                 .map_err(|e| ApiError::from(e.to_string()))
                 .and_then(|r| r.map_err(ApiError::from))
             {
-                let store = hub.store.clone();
-                let sid = s.id.clone();
-                let _ =
-                    tokio::task::spawn_blocking(move || store.set_stashed_resume(&sid, None)).await;
+                tracing::warn!("group membership failed; retaining stashed queue");
                 return Err(e);
             }
             Ok(())
@@ -269,7 +326,9 @@ pub(crate) async fn stash_all(hub: &Arc<Hub>, name: Option<String>) -> Result<Va
                 if added == 0 {
                     let store = hub.store.clone();
                     let gid = group_id.clone();
-                    let _ = tokio::task::spawn_blocking(move || store.delete_group(gid)).await;
+                    if !matches!(in_edit(&edit, move || store.delete_group(gid)).await, Ok(Ok(_))) {
+                        tracing::warn!("empty stash group cleanup failed");
+                    }
                 } else if let Ok(groups) = list_groups_hydrated(hub).await {
                     hub.broadcast_groups_changed(groups);
                 }
@@ -290,6 +349,7 @@ pub(crate) async fn create_group(
     session_ids: Vec<String>,
     stash_live: bool,
 ) -> Result<Value, ApiError> {
+    let edit = Arc::new(hub.update.session_edit().map_err(ApiError::from)?);
     let _guard = hub.stash_lock.lock().await;
     let mut dedup = Vec::new();
     for sid in session_ids {
@@ -298,13 +358,13 @@ pub(crate) async fn create_group(
         }
     }
     for sid in &dedup {
-        prepare_session_for_group(hub, sid, stash_live).await?;
+        prepare_session_for_group(hub, sid, stash_live, &edit).await?;
     }
     let group_id = format!("grp_{}", crate::util::random_hex(8));
     let group_name = normalize_group_name(name);
     let store = hub.store.clone();
     let gid = group_id.clone();
-    let raw = tokio::task::spawn_blocking(move || store.create_group(gid, group_name, dedup))
+    let raw = in_edit(&edit, move || store.create_group(gid, group_name, dedup))
         .await
         .map_err(|e| ApiError::from(e.to_string()))?
         .map_err(ApiError::from)?;
@@ -373,11 +433,12 @@ pub(crate) async fn add_to_group(
     position: Option<u32>,
     stash_live: bool,
 ) -> Result<Value, ApiError> {
+    let edit = Arc::new(hub.update.session_edit().map_err(ApiError::from)?);
     let _guard = hub.stash_lock.lock().await;
-    prepare_session_for_group(hub, &session_id, stash_live).await?;
+    prepare_session_for_group(hub, &session_id, stash_live, &edit).await?;
     let store = hub.store.clone();
     let raw =
-        tokio::task::spawn_blocking(move || store.add_to_group(group_id, session_id, position))
+        in_edit(&edit, move || store.add_to_group(group_id, session_id, position))
             .await
             .map_err(|e| ApiError::from(e.to_string()))?
             .map_err(ApiError::from)?;
@@ -394,10 +455,11 @@ pub(crate) async fn move_group_member(
     position: u32,
     stash_live: bool,
 ) -> Result<Value, ApiError> {
+    let edit = Arc::new(hub.update.session_edit().map_err(ApiError::from)?);
     let _guard = hub.stash_lock.lock().await;
-    prepare_session_for_group(hub, &session_id, stash_live).await?;
+    prepare_session_for_group(hub, &session_id, stash_live, &edit).await?;
     let store = hub.store.clone();
-    let raw = tokio::task::spawn_blocking(move || {
+    let raw = in_edit(&edit, move || {
         store.move_group_member(from_group_id, to_group_id, session_id, position)
     })
     .await
@@ -442,6 +504,7 @@ pub(crate) async fn merge_groups(
 }
 
 pub(crate) async fn restore_group(hub: &Arc<Hub>, group_id: String) -> Result<Value, ApiError> {
+    let edit = Arc::new(hub.update.session_edit().map_err(ApiError::from)?);
     let _guard = hub.stash_lock.lock().await;
     let groups_before = list_groups_hydrated(hub).await?;
     let group = groups_before
@@ -451,17 +514,15 @@ pub(crate) async fn restore_group(hub: &Arc<Hub>, group_id: String) -> Result<Va
 
     let mut restored_ids = Vec::new();
     for m in &group.members {
-        match restore_session(hub, &m.session_id).await {
+        match restore_session(hub, &m.session_id, &edit).await {
             Ok(true) => restored_ids.push(m.session_id.clone()),
             Ok(false) => {}
-            Err(e) => {
-                tracing::warn!(session = %m.session_id, "restoring stashed group member failed: {e}");
-            }
+            Err(_) => return Err(ApiError::from(RETRY)),
         }
     }
 
     let store = hub.store.clone();
-    let raw = tokio::task::spawn_blocking(move || store.finish_restore_group(group_id))
+    let raw = in_edit(&edit, move || store.finish_restore_group(group_id))
         .await
         .map_err(|e| ApiError::from(e.to_string()))?
         .map_err(ApiError::from)?;
@@ -475,6 +536,7 @@ pub(crate) async fn restore_group_member(
     group_id: String,
     session_id: String,
 ) -> Result<Value, ApiError> {
+    let edit = Arc::new(hub.update.session_edit().map_err(ApiError::from)?);
     let _guard = hub.stash_lock.lock().await;
     let groups_before = list_groups_hydrated(hub).await?;
     let group = groups_before
@@ -487,9 +549,9 @@ pub(crate) async fn restore_group_member(
         )));
     }
 
-    let restored = restore_session(hub, &session_id).await?;
+    let restored = restore_session(hub, &session_id, &edit).await?;
     let store = hub.store.clone();
-    let raw = tokio::task::spawn_blocking(move || {
+    let raw = in_edit(&edit, move || {
         store.finish_restore_group_member(group_id, session_id)
     })
     .await
@@ -560,7 +622,9 @@ mod tests {
         let key = Key::parse(&image).unwrap().unwrap();
         let queued = user_message(MessageSource::Human, "held".into(), vec![image]);
         s.lock().queue.push_back(queued.clone());
-        stash_live_session(&hub, &s).await.unwrap();
+        let edit = Arc::new(hub.update.session_edit().unwrap());
+        stash_live_session(&hub, &s, &edit).await.unwrap();
+        drop(edit);
         assert!(hub.store.load(&s.id).unwrap().messages.is_empty());
         hub.store.close().unwrap();
         drop(cold(&dir, 1));

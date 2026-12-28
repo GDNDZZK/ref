@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(super) const LEASE: &str = ".attachments.lock";
+const SLOT_LOCK: &str = "update-resume.lock";
 pub(super) const WRITER: &str = ".attachments-write.lock";
 pub(super) type Id = (u64, u64);
 type Result<T> = std::result::Result<T, Failure>;
@@ -46,7 +47,7 @@ enum Kind {
     Sealed,
 }
 
-pub(super) struct Dir {
+pub(crate) struct Dir {
     pub(super) path: PathBuf,
     file: File,
     id: Id,
@@ -55,7 +56,7 @@ pub(super) struct Dir {
     ancestors: Vec<File>,
 }
 
-pub(super) struct Entry {
+pub(crate) struct Entry {
     dir: Arc<Dir>,
     name: String,
     file: File,
@@ -63,7 +64,7 @@ pub(super) struct Entry {
     pub(super) id: Id,
 }
 
-pub(super) fn data_dir(path: &Path) -> Result<Arc<Dir>> {
+pub(crate) fn data_dir(path: &Path) -> Result<Arc<Dir>> {
     #[cfg(windows)]
     let (ancestors, file) = platform::anchor(path)?;
     #[cfg(windows)]
@@ -136,7 +137,7 @@ impl Dir {
         false
     }
 
-    pub(super) fn id(&self) -> Id {
+    pub(crate) fn id(&self) -> Id {
         self.id
     }
 
@@ -160,7 +161,7 @@ impl Dir {
         self.parent.as_ref().expect("not the data directory")
     }
 
-    pub(super) fn verify(&self) -> Result<()> {
+    pub(crate) fn verify(&self) -> Result<()> {
         let kind = if let Some(parent) = &self.parent {
             parent.verify()?;
             Kind::Directory
@@ -252,7 +253,22 @@ impl Dir {
             .or_else(|_| self.open(name))
     }
 
-    pub(super) fn publish(
+    pub(crate) fn slot_lock(self: &Arc<Self>) -> Result<Entry> {
+        lock(self, SLOT_LOCK, true)
+    }
+
+    pub(crate) fn slot_file(self: &Arc<Self>, name: &str) -> Result<Option<Entry>> {
+        match self.scratch(name) {
+            Ok(entry) => Ok(Some(entry)),
+            Err(Missing) => {
+                self.verify()?;
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) fn publish(
         self: &Arc<Self>,
         name: &str,
         bytes: &[u8],
@@ -310,6 +326,27 @@ impl Dir {
 }
 
 impl Entry {
+    pub(crate) fn identity(&self) -> Id {
+        self.id
+    }
+
+    pub(crate) fn claim(mut self, name: &str, check: impl Fn() -> Result<()>) -> Result<Self> {
+        component(name)?;
+        self.verify()?;
+        #[cfg(windows)]
+        {
+            self.file = platform::delete_handle(&self)?;
+        }
+        check()?;
+        platform::publish(&self, name)?;
+        self.dir.sync()?;
+        require(self.dir.slot_file(&self.name)?.is_none())?;
+        self.name = name.into();
+        self.verify()?;
+        check()?;
+        Ok(self)
+    }
+
     pub(super) fn resync(&self) -> Result<()> {
         self.verify()?;
         self.file.sync_all().map_err(|_| Unavailable)?;
@@ -317,7 +354,7 @@ impl Entry {
         self.verify()
     }
 
-    pub(super) fn verify(&self) -> Result<()> {
+    pub(crate) fn verify(&self) -> Result<()> {
         self.dir.verify()?;
         require(platform::inspect(&self.file, self.kind)? == self.id)?;
         let fresh = platform::file(&self.dir, &self.name, false).map_err(lookup)?;
@@ -328,7 +365,7 @@ impl Entry {
         self.file.metadata().map(|m| m.len()).map_err(|_| Unavailable)
     }
 
-    pub(super) fn read(&self, max: u64) -> Result<Vec<u8>> {
+    pub(crate) fn read(&self, max: u64) -> Result<Vec<u8>> {
         let len = self.len()?;
         require(len <= max)?;
         let mut bytes = Vec::with_capacity(len as usize);
@@ -338,7 +375,7 @@ impl Entry {
         Ok(bytes)
     }
 
-    pub(super) fn remove(self, check: impl Fn() -> Result<()>) -> Result<()> {
+    pub(crate) fn remove(self, check: impl Fn() -> Result<()>) -> Result<()> {
         self.verify()?;
         platform::remove(&self, check)?;
         drop(self.file);
@@ -348,7 +385,7 @@ impl Entry {
 }
 
 pub(super) fn lock(data: &Arc<Dir>, name: &str, exclusive: bool) -> Result<Entry> {
-    require(matches!(name, LEASE | WRITER))?;
+    require(matches!(name, LEASE | WRITER | SLOT_LOCK))?;
     let entry = match data.entry(name, Kind::Private, false) {
         Err(Missing) if exclusive || name != LEASE => match data.entry(name, Kind::Private, true) {
             Ok(created) => {
@@ -489,7 +526,7 @@ mod platform {
     pub(super) fn file(dir: &Dir, name: &str, create: bool) -> io::Result<File> {
         let flags = if create {
             libc::O_RDWR | libc::O_CREAT | libc::O_EXCL
-        } else if matches!(name, LEASE | WRITER) {
+        } else if matches!(name, LEASE | WRITER | SLOT_LOCK) {
             libc::O_RDWR
         } else {
             libc::O_RDONLY
@@ -809,7 +846,7 @@ mod platform {
     }
 
     pub(super) fn file(dir: &Dir, name: &str, create: bool) -> io::Result<File> {
-        let lock = matches!(name, LEASE | WRITER);
+        let lock = matches!(name, LEASE | WRITER | SLOT_LOCK);
         let mut access = GENERIC_READ | SYNCHRONIZE;
         if create || lock {
             access |= GENERIC_WRITE;
@@ -877,10 +914,15 @@ mod platform {
         require(status == STATUS_SUCCESS)
     }
 
-    pub(super) fn remove(entry: &Entry, check: impl Fn() -> Result<()>) -> Result<()> {
+    pub(super) fn delete_handle(entry: &Entry) -> Result<File> {
         let held = relative(&entry.dir.file, OsStr::new(&entry.name), GENERIC_READ | DELETE | SYNCHRONIZE | FILE_WRITE_ATTRIBUTES,
             ALL, nt::FILE_OPEN, nt::FILE_NON_DIRECTORY_FILE, null_mut()).map_err(lookup)?;
         require(inspect(&held, entry.kind)? == entry.id)?;
+        Ok(held)
+    }
+
+    pub(super) fn remove(entry: &Entry, check: impl Fn() -> Result<()>) -> Result<()> {
+        let held = delete_handle(entry)?;
         check()?;
         // Ignore read-only only on this verified handle, never make a path
         // writable. Older volumes without disposition-ex keep the orphan.

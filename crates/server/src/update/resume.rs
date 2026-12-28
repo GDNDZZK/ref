@@ -9,9 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::hub::Hub;
 use crate::session::{Session, SessionState, user_message};
-use crate::util::write_atomic;
+use crate::attachments::{self, StateDir, StateFile};
+use crate::store::Store;
+use sha2::{Digest, Sha256};
 
-#[cfg(windows)]
 use anyhow::{Context, ensure};
 #[cfg(windows)]
 use ref_win_install::{Decision, Id, Identity, Outcome, txn};
@@ -353,7 +354,6 @@ fn attempt(hub: &Hub, state: &Path) -> anyhow::Result<Option<(PathBuf, Option<Ou
     Ok(Some((dir, Some(last))))
 }
 
-#[cfg(windows)]
 const CLAIMED_FILE: &str = "update-resume.claimed";
 #[cfg(windows)]
 const FEEDBACK_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -490,7 +490,8 @@ async fn claim_managed(
     dir: &Path,
     owner: &Identity,
     last: &Outcome,
-) -> anyhow::Result<Option<(UpdateResume, ManagedResult)>> {
+    store: Option<&Store>,
+) -> anyhow::Result<Option<(Claimed, ManagedResult)>> {
     let Some(_pins) = pin_dir(dir, false)? else {
         return Ok(None);
     };
@@ -548,10 +549,16 @@ async fn claim_managed(
         txn::current_version(owner)? == *expected,
         "installed generation changed"
     );
+    let scope = Scope::open(dir, Some(format!("{}/{}", owner.install_id, last.tx_id)))?;
+    validate(&data.resume, &scope, store)?;
     rename_once(&file, &dir.join(CLAIMED_FILE)).context("cannot claim suspended sessions")?;
     delete_open(&report).context("cannot clear claimed feedback; inspect manually")?;
     delete_open(&file).context("cannot clear claimed sessions; inspect manually")?;
-    Ok(Some((data.resume, feedback)))
+    drop((file, report));
+    for path in [resume, result, dir.join(CLAIMED_FILE)] {
+        ensure!(matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound), SLOT_ERROR);
+    }
+    Ok(Some((Claimed { resume: data.resume, scope }, feedback)))
 }
 
 #[cfg(windows)]
@@ -602,125 +609,454 @@ pub(crate) fn infer_resume_kind(st: &SessionState) -> ResumeKind {
     }
 }
 
-/// Captures all live sessions, their resume kinds, and pending queues, clearing in-memory queues
-/// and marking every live session for persistence so `ops::shutdown_all` saves them cleanly
-/// without duplicating queued messages or restarting runs during shutdown.
-pub fn suspend_live_sessions(
-    hub: &Hub,
+struct Held {
+    session: Arc<Session>,
+    run: Option<u64>,
+    queue: Arc<[Message]>,
+}
+
+pub(super) struct Suspension {
+    hub: Arc<Hub>,
+    _edit: tokio::sync::OwnedRwLockWriteGuard<()>,
+    held: Vec<Held>,
+    resume: Option<UpdateResume>,
+    slot: Option<PortableSlot>,
+    settled: bool,
+}
+
+fn current(hub: &Hub, session: &Arc<Session>, st: &SessionState) -> bool {
+    !st.closed && hub.session(&session.id).is_some_and(|live| Arc::ptr_eq(&live, session))
+}
+
+impl Held {
+    fn owns(&self, hub: &Hub, st: &SessionState) -> bool {
+        current(hub, &self.session, st)
+            && st.handoff_queue.as_ref().is_some_and(|shadow| Arc::ptr_eq(shadow, &self.queue))
+    }
+
+    fn restore(&self, hub: &Arc<Hub>) -> anyhow::Result<()> {
+        let s = &self.session;
+        let mut st = s.lock();
+        ensure!(self.owns(hub, &st), SLOT_ERROR);
+        let mut restore = Vec::new();
+        for msg in self.queue.iter() {
+            let mut matches = st.messages.iter().chain(&st.queue).filter(|m| m.id == msg.id);
+            if let Some(existing) = matches.next() {
+                ensure!(matches.next().is_none() && crate::session::same_handoff_message(existing, msg), SLOT_ERROR);
+            }
+            if !st.messages.iter().any(|m| m.id == msg.id) {
+                restore.push(msg.clone());
+            }
+        }
+        let held_ids: HashSet<_> = self.queue.iter().map(|m| &m.id).collect();
+        st.queue.retain(|m| !held_ids.contains(&m.id));
+        for msg in restore.into_iter().rev() {
+            st.queue.push_front(msg);
+        }
+        st.handoff_queue = None;
+        let finished = self.run.filter(|id| st.run.is_none() && st.last_run_id == Some(*id)
+            && !st.queue.is_empty() && !hub.shutdown.is_cancelled() && !st.text_base.conflicted());
+        let human = st.queue.iter().any(|m| matches!(m.source, MessageSource::Human | MessageSource::Spawn { .. }));
+        if finished.is_some() && st.user_aborted && !human {
+            while let Some(m) = st.queue.pop_front() {
+                hub.emit_message(&s.id, &m);
+                st.push_message(m);
+            }
+        }
+        crate::engine::emit_queue(hub, s, &st);
+        drop(st);
+        crate::ops::persist(hub, s);
+        if let Some(run) = finished {
+            crate::engine::resume_restored_run(hub, s, run);
+        }
+        Ok(())
+    }
+}
+
+impl Suspension {
+    fn departing(&self) {
+        self.hub.update.departing.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) fn rollback(mut self) -> anyhow::Result<()> {
+        let mut failed = self.slot.as_mut().is_some_and(|slot| slot.discard().is_err());
+        for held in &self.held {
+            if held.restore(&self.hub).is_err() {
+                tracing::error!("update queue ownership changed; retained handoff shadow");
+                failed = true;
+            }
+        }
+        self.settled = true;
+        ensure!(!failed, SLOT_ERROR);
+        Ok(())
+    }
+
+    pub(super) fn commit(mut self) -> UpdateResume {
+        self.departing();
+        self.settled = true;
+        if self.slot.as_mut().is_some_and(|slot| slot.grant().is_err()) {
+            tracing::error!("updater launched but resume grant uncertain; retaining handoff protection");
+            self.hub.update.set_post_update_error(SLOT_ERROR.into());
+        } else {
+            for held in &self.held {
+                let mut st = held.session.lock();
+                if held.owns(&self.hub, &st) {
+                    st.handoff_queue = None;
+                } else {
+                    tracing::error!("session changed after update grant; retaining handoff shadow");
+                }
+            }
+        }
+        self.resume.take().expect("unsettled handoff")
+    }
+
+    #[cfg(windows)]
+    pub(super) fn uncertain(mut self) {
+        self.departing();
+        self.settled = true;
+    }
+}
+
+impl Drop for Suspension {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.departing();
+            tracing::error!("update handoff unresolved; retained queues and protection");
+        }
+    }
+}
+
+pub(super) fn suspend_for_apply(
+    hub: &Arc<Hub>,
     state_dir: &Path,
     from_version: &str,
     to_version: &str,
     pending_tool: Option<PendingUpdateTool>,
-) -> anyhow::Result<UpdateResume> {
-    suspend_with(hub, from_version, to_version, pending_tool, |resume| {
-        write_resume(state_dir, resume)
-    })
+) -> anyhow::Result<Suspension> {
+    let mut slot = PortableSlot::open(state_dir, true)?.context(SLOT_ERROR)?;
+    let scope = Scope::open(state_dir, None)?;
+    ensure!(scope.directory == slot.dir.id(), SLOT_ERROR);
+    let mut suspended = suspend_with(hub, &scope, from_version, to_version, pending_tool,
+        |resume| slot.publish(resume))?;
+    suspended.slot = Some(slot);
+    Ok(suspended)
+}
+
+fn pending_matches(st: &SessionState, tool: &PendingUpdateTool, restoring: bool) -> bool {
+    let Some(index) = st.find_message(&tool.message_id) else { return false };
+    if !st.writable_from().is_some_and(|start| index >= start) {
+        return false;
+    }
+    let message = &st.messages[index];
+    message.role == ref_proto::Role::Assistant && matches!(message.parts.get(tool.part_index),
+        Some(ref_proto::Part::Tool { call_id, name, state, .. }) if call_id == &tool.call_id
+            && name == "ref_update" && (*state == ToolState::Running || (restoring && *state == ToolState::Cancelled)))
 }
 
 pub(super) fn suspend_with(
-    hub: &Hub,
+    hub: &Arc<Hub>,
+    scope: &Scope,
     from_version: &str,
     to_version: &str,
     pending_tool: Option<PendingUpdateTool>,
     publish: impl FnOnce(&UpdateResume) -> anyhow::Result<()>,
-) -> anyhow::Result<UpdateResume> {
-    let mut sessions = Vec::new();
-    let mut captured_tool = if cfg!(windows) {
-        None
-    } else {
-        pending_tool.clone()
+) -> anyhow::Result<Suspension> {
+    let edit = hub.update.begin_handoff().map_err(anyhow::Error::msg)?;
+    ensure!(!hub.shutdown.is_cancelled(), SLOT_ERROR);
+    let mut suspension = Suspension {
+        hub: hub.clone(), _edit: edit, held: Vec::new(), resume: None, slot: None, settled: false,
     };
-    for s in hub.sessions() {
-        let mut st = s.lock();
-        if st.closed {
-            continue;
-        }
-        st.force_persist = true;
-        let kind = if let Some(tool) = pending_tool.as_ref().filter(|pt| pt.session_id == s.id) {
-            #[cfg(windows)]
-            if matches!(&hub.update.scope, Ok(Some(_))) {
-                let part = st
-                    .find_message(&tool.message_id)
-                    .and_then(|index| st.messages[index].parts.get(tool.part_index));
-                let running = matches!(part, Some(ref_proto::Part::Tool {
-                    call_id, name, state: ToolState::Running, ..
-                }) if call_id == &tool.call_id && name == "ref_update");
-                if !running || tool.from_version != from_version || tool.to_version != to_version {
-                    drop(st);
-                    restore_suspended_queues(hub, sessions);
-                    anyhow::bail!("update tool changed before session handoff");
-                }
-            }
-            // The caller may have closed while the helper was preparing.
-            // Never bind an absent session to the remaining live queues.
-            captured_tool = Some(tool.clone());
-            ResumeKind::None
-        } else {
-            infer_resume_kind(&st)
-        };
-        let queue: Vec<Message> = st.queue.drain(..).collect();
-        sessions.push(SuspendedSession {
-            id: s.id.clone(),
-            queue,
-            kind,
-        });
-    }
-    let resume = UpdateResume {
-        created_at_ms: ref_proto::now_ms(),
-        updated_from: from_version.to_string(),
-        updated_to: to_version.to_string(),
-        sessions,
-        pending_update_tool: captured_tool,
-    };
-    let published = crate::attachments::pin_handoff(&hub.store, &resume)
-        .map_err(anyhow::Error::msg)
-        .and_then(|()| publish(&resume));
-    if let Err(e) = published {
-        restore_suspended_queues(hub, resume.sessions);
-        return Err(e);
-    }
-    Ok(resume)
-}
-
-/// Restores previously drained queues back to the front of each live session's queue.
-pub(crate) fn restore_suspended_queues(hub: &Hub, sessions: Vec<SuspendedSession>) {
-    for entry in sessions {
-        if !entry.queue.is_empty()
-            && let Some(s) = hub.session(&entry.id)
-        {
+    let capture = (|| -> anyhow::Result<UpdateResume> {
+        let mut sessions = Vec::new();
+        let mut captured_tool = None;
+        let text_only = !hub.store.reference_lease().map_err(anyhow::Error::msg)?;
+        for s in hub.sessions() {
             let mut st = s.lock();
-            if st.closed || !hub.session(&entry.id).is_some_and(|live| Arc::ptr_eq(&live, &s)) {
+            if st.closed {
                 continue;
             }
-            let mut existing: HashSet<_> = st
-                .messages
-                .iter()
-                .chain(st.queue.iter())
-                .map(|m| m.id.clone())
-                .collect();
-            for msg in entry.queue.into_iter().rev() {
-                if existing.insert(msg.id.clone()) {
-                    st.queue.push_front(msg);
-                }
+            ensure!(current(hub, &s, &st) && st.handoff_queue.is_none() && !st.text_base.conflicted(), SLOT_ERROR);
+            let kind = if let Some(tool) = pending_tool.as_ref().filter(|pt| pt.session_id == s.id) {
+                ensure!(pending_matches(&st, tool, false) && tool.from_version == from_version
+                    && tool.to_version == to_version, SLOT_ERROR);
+                captured_tool = Some(tool.clone());
+                ResumeKind::None
+            } else {
+                infer_resume_kind(&st)
+            };
+            let mut ids = HashSet::new();
+            ensure!(st.queue.iter().all(|m| ids.insert(&m.id)), SLOT_ERROR);
+            ensure!(st.messages.iter().all(|m| !ids.contains(&m.id)), SLOT_ERROR);
+            drop(ids);
+            let queue: Arc<[Message]> = st.queue.drain(..).collect::<Vec<_>>().into();
+            st.handoff_queue = Some(queue.clone());
+            st.force_persist = true;
+            suspension.held.push(Held { session: s.clone(), run: st.run.as_ref().map(|run| run.id), queue: queue.clone() });
+            let base = st.text_base.clone();
+            if text_only {
+                ensure!(crate::ops::persist_locked(hub, &s, &st, true), SLOT_ERROR);
             }
             drop(st);
-            // A run can have completed and saved the drained queue while
-            // publication was in progress. Enqueue the restored snapshot too.
-            crate::ops::persist(hub, &s);
+            if text_only {
+                hub.store.check_text_save(base).map_err(anyhow::Error::msg)?;
+            }
+            sessions.push(SuspendedSession { id: s.id.clone(), queue: queue.to_vec(), kind });
         }
+        let resume = UpdateResume {
+            created_at_ms: ref_proto::now_ms(), updated_from: from_version.to_owned(),
+            updated_to: to_version.to_owned(), sessions, pending_update_tool: captured_tool,
+        };
+        attachments::pin_handoff(&hub.store, &resume, scope).map_err(anyhow::Error::msg)?;
+        for held in &suspension.held {
+            let st = held.session.lock();
+            ensure!(held.owns(hub, &st) && !st.text_base.conflicted(), SLOT_ERROR);
+        }
+        ensure!(!hub.shutdown.is_cancelled(), SLOT_ERROR);
+        publish(&resume)?;
+        Ok(resume)
+    })();
+    match capture {
+        Ok(resume) => {
+            suspension.resume = Some(resume);
+            Ok(suspension)
+        }
+        Err(_) => {
+            super::fail_pending_update_tool(hub, "Session handoff failed.");
+            suspension.rollback()?;
+            anyhow::bail!(SLOT_ERROR)
+        }
+    }
+}
+
+const PENDING_FILE: &str = "update-resume.pending";
+const SLOT_ERROR: &str = "Cannot verify the update handoff. Inspect update state before retrying.";
+const MAX_RESUME: u64 = 128 << 20;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Scope {
+    directory: (u64, u64),
+    attempt: Option<String>,
+}
+
+impl Scope {
+    pub(super) fn open(dir: &Path, attempt: Option<String>) -> anyhow::Result<Self> {
+        let directory = slot(attachments::state_dir(dir))?.id();
+        let scope = Self { directory, attempt };
+        ensure!(scope.valid(), SLOT_ERROR);
+        Ok(scope)
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        self.directory.1 != 0 && self.attempt.as_deref().is_none_or(|attempt| {
+            attempt.len() == 65 && attempt.as_bytes()[32] == b'/'
+                && attempt.bytes().enumerate().all(|(i, c)| i == 32 || matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        })
+    }
+}
+
+pub(crate) struct Claimed {
+    resume: UpdateResume,
+    scope: Scope,
+}
+
+impl Claimed {
+    pub(crate) fn parts(&self) -> (&UpdateResume, &Scope) {
+        (&self.resume, &self.scope)
+    }
+}
+
+fn validate(resume: &UpdateResume, scope: &Scope, store: Option<&Store>) -> anyhow::Result<()> {
+    let mut sessions = HashSet::new();
+    let mut messages = HashSet::new();
+    for s in &resume.sessions {
+        ensure!(crate::store::valid_id(&s.id) && sessions.insert(&s.id), SLOT_ERROR);
+        for m in &s.queue {
+            ensure!(crate::store::valid_id(&m.id) && messages.insert(&m.id), SLOT_ERROR);
+            ensure!(store.is_some() || attachments::valid_import(m), SLOT_ERROR);
+        }
+    }
+    if let Some(tool) = &resume.pending_update_tool {
+        ensure!(sessions.contains(&tool.session_id) && tool.from_version == resume.updated_from
+            && tool.to_version == resume.updated_to, SLOT_ERROR);
+    }
+    if let Some(store) = store {
+        attachments::verify_handoff(store, resume, scope).map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
+    }
+    Ok(())
+}
+
+fn slot<T>(result: Result<T, attachments::Failure>) -> anyhow::Result<T> {
+    result.map_err(|_| anyhow::anyhow!(SLOT_ERROR))
+}
+
+struct Published {
+    pending: StateFile,
+    resume: StateFile,
+    digest: [u8; 32],
+}
+
+struct PortableSlot {
+    dir: Arc<StateDir>,
+    lock: StateFile,
+    published: Option<Published>,
+}
+
+impl PortableSlot {
+    fn open(state_dir: &Path, create: bool) -> anyhow::Result<Option<Self>> {
+        match state_dir.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !create {
+                    return Ok(None);
+                }
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                builder.recursive(true).create(state_dir).map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
+            }
+            Ok(meta) if meta.is_dir() => {}
+            _ => anyhow::bail!(SLOT_ERROR),
+        }
+        let dir = slot(attachments::state_dir(state_dir))?;
+        let lock = slot(dir.slot_lock())?;
+        let this = Self { dir, lock, published: None };
+        this.clear_fences()?;
+        Ok(Some(this))
+    }
+
+    fn scope(&self) -> Scope {
+        Scope { directory: self.dir.id(), attempt: None }
+    }
+
+    fn get(&self, name: &str) -> anyhow::Result<Option<StateFile>> {
+        slot(self.lock.verify())?;
+        slot(self.dir.slot_file(name))
+    }
+
+    fn clear_fences(&self) -> anyhow::Result<()> {
+        ensure!(self.get(PENDING_FILE)?.is_none() && self.get(CLAIMED_FILE)?.is_none(), SLOT_ERROR);
+        Ok(())
+    }
+
+    fn publish(&mut self, resume: &UpdateResume) -> anyhow::Result<()> {
+        self.clear_fences()?;
+        ensure!(self.get(RESUME_FILE)?.is_none() && self.get(RESULT_FILE)?.is_none(), SLOT_ERROR);
+        let bytes = serde_json::to_vec(resume).map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
+        ensure!(bytes.len() as u64 <= MAX_RESUME, SLOT_ERROR);
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        slot(self.dir.publish(PENDING_FILE, &digest, || self.lock.verify()))?;
+        let pending = self.get(PENDING_FILE)?.context(SLOT_ERROR)?;
+        slot(self.dir.publish(RESUME_FILE, &bytes, || {
+            pending.verify()?;
+            self.lock.verify()
+        }))?;
+        let resume = self.get(RESUME_FILE)?.context(SLOT_ERROR)?;
+        self.published = Some(Published { pending, resume, digest });
+        self.verify_published()
+    }
+
+    fn verify_published(&self) -> anyhow::Result<()> {
+        let published = self.published.as_ref().context(SLOT_ERROR)?;
+        let pending = self.get(PENDING_FILE)?.context(SLOT_ERROR)?;
+        let resume = self.get(RESUME_FILE)?.context(SLOT_ERROR)?;
+        ensure!(pending.identity() == published.pending.identity()
+            && resume.identity() == published.resume.identity(), SLOT_ERROR);
+        ensure!(slot(pending.read(32))? == published.digest
+            && <[u8; 32]>::from(Sha256::digest(slot(resume.read(MAX_RESUME))?)) == published.digest, SLOT_ERROR);
+        Ok(())
+    }
+
+    fn discard(&mut self) -> anyhow::Result<()> {
+        self.verify_published()?;
+        let published = self.published.take().context(SLOT_ERROR)?;
+        slot(published.resume.remove(|| {
+            published.pending.verify()?;
+            self.lock.verify()
+        }))?;
+        ensure!(self.get(RESUME_FILE)?.is_none(), SLOT_ERROR);
+        slot(published.pending.remove(|| self.lock.verify()))
+    }
+
+    fn grant(&mut self) -> anyhow::Result<()> {
+        self.verify_published()?;
+        let published = self.published.take().context(SLOT_ERROR)?;
+        slot(published.pending.remove(|| {
+            published.resume.verify()?;
+            self.lock.verify()
+        }))?;
+        slot(published.resume.verify())
+    }
+
+    fn take_resume(&mut self, now: i64, store: Option<&Store>) -> anyhow::Result<Option<Claimed>> {
+        self.clear_fences()?;
+        let Some(file) = self.get(RESUME_FILE)? else { return Ok(None) };
+        let resume: UpdateResume = serde_json::from_slice(&slot(file.read(MAX_RESUME))?)
+            .map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
+        let scope = self.scope();
+        validate(&resume, &scope, store)?;
+        if !is_fresh(resume.created_at_ms, now) {
+            ensure!(resume.sessions.iter().flat_map(|s| &s.queue).all(attachments::valid_import), SLOT_ERROR);
+            slot(file.remove(|| self.lock.verify()))?;
+            return Ok(None);
+        }
+        self.clear_fences()?;
+        let claimed = slot(file.claim(CLAIMED_FILE, || self.lock.verify()))?;
+        ensure!(self.get(RESUME_FILE)?.is_none(), SLOT_ERROR);
+        slot(claimed.remove(|| self.lock.verify()))?;
+        self.clear_fences()?;
+        ensure!(self.get(RESUME_FILE)?.is_none(), SLOT_ERROR);
+        Ok(Some(Claimed { resume, scope }))
+    }
+
+    fn feedback(&self) -> anyhow::Result<Option<(StateFile, UpdateResultFile)>> {
+        let Some(file) = self.get(RESULT_FILE)? else { return Ok(None) };
+        let result = serde_json::from_slice(&slot(file.read(MAX_RESUME))?)
+            .map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
+        Ok(Some((file, result)))
+    }
+
+    fn claim(&mut self, now: i64, store: Option<&Store>) -> anyhow::Result<(Option<Claimed>, Option<UpdateResultFile>)> {
+        let feedback = self.feedback()?;
+        let expected = self.get(RESUME_FILE)?;
+        if let Some((_, result)) = &feedback && let Some(file) = &expected {
+            let resume: UpdateResume = serde_json::from_slice(&slot(file.read(MAX_RESUME))?)
+                .map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
+            ensure!(result.from_version == resume.updated_from && result.to_version == resume.updated_to
+                && result.created_at_ms >= resume.created_at_ms && is_fresh(result.created_at_ms, now), SLOT_ERROR);
+        }
+        if let Some(file) = expected {
+            slot(file.verify())?;
+        }
+        let resume = self.take_resume(now, store)?;
+        let feedback = match feedback {
+            Some((file, result)) => {
+                slot(file.remove(|| self.lock.verify()))?;
+                is_fresh(result.created_at_ms, now).then_some(result)
+            }
+            None => {
+                ensure!(self.get(RESULT_FILE)?.is_none(), SLOT_ERROR);
+                None
+            }
+        };
+        Ok((resume, feedback))
     }
 }
 
 pub fn write_resume(state_dir: &Path, resume: &UpdateResume) -> anyhow::Result<()> {
-    let data = serde_json::to_vec_pretty(resume)?;
-    write_atomic(&resume_path(state_dir), &data, true)?;
-    Ok(())
+    let mut slot = PortableSlot::open(state_dir, true)?.context(SLOT_ERROR)?;
+    validate(resume, &slot.scope(), None)?;
+    slot.publish(resume)?;
+    slot.grant()
 }
 
 pub fn write_result(state_dir: &Path, result: &UpdateResultFile) -> anyhow::Result<()> {
-    let data = serde_json::to_vec_pretty(result)?;
-    write_atomic(&result_path(state_dir), &data, true)?;
-    Ok(())
+    let held = PortableSlot::open(state_dir, true)?.context(SLOT_ERROR)?;
+    let data = serde_json::to_vec(result)?;
+    ensure!(data.len() as u64 <= MAX_RESUME, SLOT_ERROR);
+    slot(held.dir.publish(RESULT_FILE, &data, || held.lock.verify()))
 }
 
 fn is_fresh(created_at_ms: i64, now_ms: i64) -> bool {
@@ -730,64 +1066,41 @@ fn is_fresh(created_at_ms: i64, now_ms: i64) -> bool {
     now_ms.saturating_sub(created_at_ms) <= RESUME_TTL_MS
 }
 
-/// Reads and unconditionally removes `update-resume.json`; returns `Some` only if fresh.
+fn claim_portable(state_dir: &Path, now: i64, store: Option<&Store>) -> anyhow::Result<Option<Claimed>> {
+    let Some(mut slot) = PortableSlot::open(state_dir, false)? else { return Ok(None) };
+    slot.take_resume(now, store)
+}
+
 pub fn consume_resume(state_dir: &Path) -> Option<UpdateResume> {
     consume_resume_at(state_dir, ref_proto::now_ms())
 }
 
 pub(crate) fn consume_resume_at(state_dir: &Path, now_ms: i64) -> Option<UpdateResume> {
-    let path = resume_path(state_dir);
-    let raw = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(e) => {
-            tracing::warn!("cannot read {}: {e}", path.display());
-            let _ = std::fs::remove_file(&path);
-            return None;
-        }
-    };
-    let _ = std::fs::remove_file(&path);
-    match serde_json::from_slice::<UpdateResume>(&raw) {
-        Ok(r) if is_fresh(r.created_at_ms, now_ms) => Some(r),
-        Ok(_) => {
-            tracing::info!("ignoring expired {}", path.display());
-            None
-        }
-        Err(e) => {
-            tracing::warn!("ignoring corrupt {}: {e}", path.display());
+    match claim_portable(state_dir, now_ms, None) {
+        Ok(claim) => claim.map(|c| c.resume),
+        Err(_) => {
+            tracing::warn!("cannot claim update handoff");
             None
         }
     }
 }
 
-/// Reads and unconditionally removes `update-result.json`; returns `Some` only if fresh.
 pub fn consume_result(state_dir: &Path) -> Option<UpdateResultFile> {
     consume_result_at(state_dir, ref_proto::now_ms())
 }
 
 pub(crate) fn consume_result_at(state_dir: &Path, now_ms: i64) -> Option<UpdateResultFile> {
-    let path = result_path(state_dir);
-    let raw = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(e) => {
-            tracing::warn!("cannot read {}: {e}", path.display());
-            let _ = std::fs::remove_file(&path);
-            return None;
-        }
+    let consume = || -> anyhow::Result<Option<UpdateResultFile>> {
+        let Some(slot) = PortableSlot::open(state_dir, false)? else { return Ok(None) };
+        ensure!(slot.get(RESUME_FILE)?.is_none(), SLOT_ERROR);
+        let Some((file, result)) = slot.feedback()? else { return Ok(None) };
+        file.remove(|| slot.lock.verify()).map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
+        Ok(is_fresh(result.created_at_ms, now_ms).then_some(result))
     };
-    let _ = std::fs::remove_file(&path);
-    match serde_json::from_slice::<UpdateResultFile>(&raw) {
-        Ok(r) if is_fresh(r.created_at_ms, now_ms) => Some(r),
-        Ok(_) => {
-            tracing::info!("ignoring expired {}", path.display());
-            None
-        }
-        Err(e) => {
-            tracing::warn!("ignoring corrupt {}: {e}", path.display());
-            None
-        }
-    }
+    consume().unwrap_or_else(|_| {
+        tracing::warn!("cannot claim update feedback");
+        None
+    })
 }
 
 /// Returns `true` only when no post-update error occurred and the running version matches the
@@ -831,36 +1144,77 @@ fn settle_pending_update_tool(
     (ToolState::Error, ref_tools::ToolOutput::err(text))
 }
 
-/// Loads a suspended session and queues the messages that were drained from it, returning it with
-/// the kind of resumption it needs.
-pub(crate) async fn load_suspended(
-    hub: &Arc<Hub>,
-    entry: SuspendedSession,
-) -> Result<(Arc<Session>, ResumeKind), String> {
+fn queue_start(hub: &Hub, s: &Arc<Session>, st: &SessionState, entry: &SuspendedSession) -> Result<usize, String> {
+    if !current(hub, s, st) || st.run.is_some() || st.handoff_queue.is_some()
+        || st.text_base.conflicted() || hub.shutdown.is_cancelled() || !st.queue.is_empty()
+    {
+        return Err(SLOT_ERROR.into());
+    }
+    let ids: HashSet<_> = entry.queue.iter().map(|m| &m.id).collect();
+    if ids.len() != entry.queue.len() {
+        return Err(SLOT_ERROR.into());
+    }
+    let len = st.messages.len();
+    let Some(first) = st.messages.iter().position(|m| ids.contains(&m.id)) else {
+        return Ok(len);
+    };
+    let exact = len - first == entry.queue.len() && st.messages[first..].iter().zip(&entry.queue)
+        .all(|(m, q)| crate::session::same_handoff_message(m, q));
+    if !exact || first < st.writable_from().ok_or(SLOT_ERROR)? {
+        return Err(SLOT_ERROR.into());
+    }
+    Ok(first)
+}
+
+async fn preflight_session(hub: &Arc<Hub>, entry: &SuspendedSession) -> Result<Arc<Session>, String> {
     let session = crate::ops::get_or_load(hub, &entry.id).await?;
-    let mut restored_queue = false;
-    if !entry.queue.is_empty() {
-        let mut st = session.lock();
-        let existing_ids: HashSet<String> = st
-            .messages
-            .iter()
-            .chain(st.queue.iter())
-            .map(|m| m.id.clone())
-            .collect();
-        for msg in entry.queue {
-            if !existing_ids.contains(&msg.id) {
-                st.queue.push_back(msg);
-                restored_queue = true;
+    let window = session.lock().window_start_seq;
+    if window > 0 && !entry.queue.is_empty() {
+        let store = hub.store.clone();
+        let sid = session.id.clone();
+        let ids: Vec<_> = entry.queue.iter().map(|m| m.id.clone()).collect();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            for id in ids {
+                if store.message_seq(&sid, &id)?.is_some_and(|seq| seq < window) {
+                    return Err(SLOT_ERROR.into());
+                }
             }
-        }
-        if restored_queue {
-            st.force_persist = true;
-            crate::engine::emit_queue(hub, &session, &st);
-        }
+            Ok(())
+        }).await.map_err(|_| SLOT_ERROR)??;
     }
-    if restored_queue {
-        crate::ops::persist(hub, &session);
+    {
+        let st = session.lock();
+        if st.window_start_seq != window {
+            return Err(SLOT_ERROR.into());
+        }
+        queue_start(hub, &session, &st, entry)?;
     }
+    Ok(session)
+}
+
+fn install_queue(hub: &Arc<Hub>, session: &Arc<Session>, entry: &SuspendedSession) -> Result<(), String> {
+    let mut st = session.lock();
+    let first = queue_start(hub, session, &st, entry)?;
+    if !entry.queue.is_empty() {
+        st.messages.truncate(first);
+        st.queue.extend(entry.queue.iter().cloned());
+        st.force_persist = true;
+        if !crate::ops::persist_locked(hub, session, &st, true) {
+            return Err(SLOT_ERROR.into());
+        }
+        crate::engine::emit_queue(hub, session, &st);
+    }
+    Ok(())
+}
+
+pub(crate) async fn load_suspended(hub: &Arc<Hub>, entry: SuspendedSession)
+    -> Result<(Arc<Session>, ResumeKind), String> {
+    // The last-open path carries no capability. Attachment queues require Claimed.
+    if !entry.queue.iter().all(attachments::valid_import) {
+        return Err(SLOT_ERROR.into());
+    }
+    let session = preflight_session(hub, &entry).await?;
+    install_queue(hub, &session, &entry)?;
     Ok((session, entry.kind))
 }
 
@@ -923,11 +1277,19 @@ pub async fn restore_after_update(hub: &Arc<Hub>) {
         }
         return;
     };
+    let Ok(edit) = hub.update.begin_handoff() else {
+        hub.update.set_post_update_error(SLOT_ERROR.into());
+        return;
+    };
+    let edit = Arc::new(edit);
+    if hub.shutdown.is_cancelled() {
+        return;
+    }
     #[cfg(windows)]
     match attempt(hub, state_dir) {
         Ok(None) => return,
         Ok(Some((dir, Some(last)))) => {
-            if let Err(e) = restore_managed(hub, &dir, &last).await {
+            if let Err(e) = restore_managed(hub, &dir, &last, &edit).await {
                 hub.update
                     .set_post_update_error(format!("Cannot resume update: {e:#}"));
             }
@@ -940,7 +1302,20 @@ pub async fn restore_after_update(hub: &Arc<Hub>) {
         }
         Ok(Some((_, None))) => {}
     }
-    let update_err = consume_result(state_dir);
+    let dir = state_dir.to_owned();
+    let store = hub.store.clone();
+    let held = edit.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _edit = held;
+        match PortableSlot::open(&dir, false)? {
+            Some(mut slot) => slot.claim(ref_proto::now_ms(), Some(&store)),
+            None => Ok((None, None)),
+        }
+    }).await;
+    let Ok(Ok((claim, update_err))) = result else {
+        hub.update.set_post_update_error(SLOT_ERROR.into());
+        return;
+    };
     let error_text = update_err.as_ref().map(|r| r.error.clone());
     let had_error = if let Some(res) = update_err {
         tracing::warn!(
@@ -955,26 +1330,34 @@ pub async fn restore_after_update(hub: &Arc<Hub>) {
         false
     };
 
-    let Some(resume) = consume_resume(state_dir) else {
+    let Some(resume) = claim else {
         return;
     };
 
     let update_succeeded =
-        should_mark_just_updated(had_error, ref_proto::APP_VERSION, &resume.updated_to);
+        should_mark_just_updated(had_error, ref_proto::APP_VERSION, &resume.resume.updated_to);
     restore_sessions(hub, resume, update_succeeded, error_text).await;
 }
 
 #[cfg(windows)]
-async fn restore_managed(hub: &Arc<Hub>, dir: &Path, last: &Outcome) -> anyhow::Result<()> {
+async fn restore_managed(hub: &Arc<Hub>, dir: &Path, last: &Outcome,
+    edit: &Arc<tokio::sync::OwnedRwLockWriteGuard<()>>) -> anyhow::Result<()> {
     let owner = hub
         .update
         .checked_scope()
         .map_err(anyhow::Error::msg)?
         .context("installation changed")?;
-    let Some((resume, result)) = claim_managed(dir, &owner, last).await? else {
+    let store = hub.store.clone();
+    let (directory, outcome) = (dir.to_owned(), last.clone());
+    let held = edit.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let Some((resume, result)) = tokio::task::spawn_blocking(move || {
+        let _edit = held;
+        runtime.block_on(claim_managed(&directory, &owner, &outcome, Some(&store)))
+    }).await.map_err(|_| anyhow::anyhow!(SLOT_ERROR))?? else {
         return Ok(());
     };
-    let success = restart_succeeded(last, &result, ref_proto::APP_VERSION, &resume.updated_to);
+    let success = restart_succeeded(last, &result, ref_proto::APP_VERSION, &resume.resume.updated_to);
     let error = if success {
         None
     } else {
@@ -990,73 +1373,54 @@ async fn restore_managed(hub: &Arc<Hub>, dir: &Path, last: &Outcome) -> anyhow::
 
 async fn restore_sessions(
     hub: &Arc<Hub>,
-    resume: UpdateResume,
+    claim: Claimed,
     update_succeeded: bool,
     error_text: Option<String>,
 ) {
-    let pending_tool = resume.pending_update_tool.as_ref();
-    let mut restored = 0usize;
-    for entry in resume.sessions.iter().cloned() {
-        let id = entry.id.clone();
-        let (session, kind) = match load_suspended(hub, entry).await {
-            Ok(loaded) => loaded,
-            Err(e) => {
-                tracing::warn!(session = %id, "cannot restore suspended session: {e}");
-                continue;
-            }
+    let resume = &claim.resume;
+    let pending = resume.pending_update_tool.as_ref();
+    let mut loaded = Vec::new();
+    for entry in &resume.sessions {
+        let Ok(session) = preflight_session(hub, entry).await else {
+            hub.update.set_post_update_error(SLOT_ERROR.into());
+            return;
         };
-        match pending_tool.filter(|pt| pt.session_id == id) {
-            Some(pt) => {
-                #[cfg(windows)]
-                if matches!(&hub.update.scope, Ok(Some(_))) {
-                    let st = session.lock();
-                    let part = st
-                        .find_message(&pt.message_id)
-                        .and_then(|index| st.messages[index].parts.get(pt.part_index));
-                    if !matches!(part, Some(ref_proto::Part::Tool { call_id, name, .. })
-                        if call_id == &pt.call_id && name == "ref_update")
-                    {
-                        tracing::warn!(session = %id, "ignoring mismatched deferred update tool");
-                        drop(st);
-                        resume_by_kind(hub, &session, kind, RestartCause::Update);
-                        continue;
-                    }
-                }
-                let (state, out) =
-                    settle_pending_update_tool(pt, update_succeeded, error_text.as_deref());
-                // `ops::get_or_load` marks unfinished tools as `Cancelled` on load; `finish_tool` overwrites it to final `Done`/`Error`.
-                crate::engine::finish_tool(
-                    hub,
-                    &session,
-                    &pt.message_id,
-                    pt.part_index,
-                    state,
-                    out,
-                );
-                crate::ops::persist(hub, &session);
-                crate::engine::resume_run(hub, &session);
-            }
-            None => resume_by_kind(hub, &session, kind, RestartCause::Update),
+        if let Some(tool) = pending.filter(|t| t.session_id == entry.id)
+            && !pending_matches(&session.lock(), tool, true)
+        {
+            hub.update.set_post_update_error(SLOT_ERROR.into());
+            return;
         }
-        restored += 1;
+        loaded.push(session);
     }
-    tracing::info!(
-        restored,
-        from = %resume.updated_from,
-        to = %resume.updated_to,
-        "restored live sessions after restart"
-    );
+    for (session, entry) in loaded.iter().zip(&resume.sessions) {
+        if install_queue(hub, session, entry).is_err() {
+            hub.update.set_post_update_error(SLOT_ERROR.into());
+            return;
+        }
+    }
+    for (session, entry) in loaded.iter().zip(&resume.sessions) {
+        if hub.shutdown.is_cancelled() || session.lock().text_base.conflicted() {
+            hub.update.set_post_update_error(SLOT_ERROR.into());
+            return;
+        }
+        if let Some(pt) = pending.filter(|pt| pt.session_id == entry.id) {
+            let (state, out) = settle_pending_update_tool(pt, update_succeeded, error_text.as_deref());
+            crate::engine::finish_tool(hub, session, &pt.message_id, pt.part_index, state, out);
+            crate::ops::persist(hub, session);
+            crate::engine::resume_run(hub, session);
+        } else {
+            resume_by_kind(hub, session, entry.kind.clone(), RestartCause::Update);
+        }
+    }
     if update_succeeded {
         hub.update.set_just_updated_from(Some(resume.updated_from.clone()));
     }
-    if restored == resume.sessions.len() && resume.sessions.iter().any(|s| !s.queue.is_empty()) {
+    if resume.sessions.iter().any(|s| !s.queue.is_empty()) {
         let store = hub.store.clone();
-        let retired = tokio::task::spawn_blocking(move || {
-            crate::attachments::retire_handoff(&store, &resume)
-        })
-        .await;
+        let retired = tokio::task::spawn_blocking(move || attachments::retire_handoff(&store, claim)).await;
         if !matches!(retired, Ok(Ok(()))) {
-            tracing::warn!("retaining unconfirmed attachment handoff");
+            tracing::warn!("attachment handoff retirement unconfirmed");
         }
     }
 }
@@ -1240,7 +1604,8 @@ mod tests {
         let make = |text: &str| user_message(MessageSource::Human, text.into(), vec![]);
         let delivered = make("delivered");
         s.lock().queue.extend([delivered.clone(), make("held")]);
-        let result = suspend_with(&hub, "1", "2", None, |_| {
+        let scope = Scope::open(&dir, None).unwrap();
+        let result = suspend_with(&hub, &scope, "1", "2", None, |_| {
             {
                 let mut st = s.lock();
                 st.messages.push(delivered);
@@ -1258,46 +1623,164 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[tokio::test]
-    async fn handoff_pins_until_persisted() {
-        use crate::attachments::tests::{cold, picture};
-        use crate::attachments::{Key, retire_handoff};
+    fn queued_fixture() -> (PathBuf, Arc<Hub>, Arc<Session>, Message) {
         let dir = temp_dir("pins");
-        let data = dir.join("data");
-        let hub = Hub::new(crate::HubOptions::new(data.clone()));
+        let hub = Hub::new(crate::HubOptions::new(dir.join("data")));
         let s = test_session("ses_pins", "/", SessionStatus::Idle, vec![]);
         hub.insert_session(s.clone());
-        let image = hub.store.attachments().unwrap().publish(picture()).unwrap();
-        let key = Key::parse(&image).unwrap().unwrap();
+        let image = hub.store.attachments().unwrap().publish(attachments::tests::picture()).unwrap();
         let msg = user_message(MessageSource::Human, "queued".into(), vec![image]);
         s.lock().queue.push_back(msg.clone());
-        let handoff = data.join("attachments/.handoff");
-        let failed = suspend_with(&hub, "1", "2", None, |_| {
-            assert_eq!(handoff.read_dir()?.count(), 1);
-            anyhow::bail!("simulated uncertain publication")
-        });
-        assert!(failed.is_err());
-        assert_eq!(s.lock().queue.front().unwrap().id, msg.id);
-        assert!(hub.store.load_message(&s.id, &msg.id).unwrap().is_some());
-        let resume = suspend_with(&hub, "1", "3", None, |_| Ok(())).unwrap();
-        crate::ops::persist(&hub, &s);
-        assert!(hub.store.load_message(&s.id, &msg.id).unwrap().is_none());
-        assert!(retire_handoff(&hub.store, &resume).is_err());
-        assert_eq!(handoff.read_dir().unwrap().count(), 2);
+        (dir, hub, s, msg)
+    }
+
+    #[tokio::test]
+    async fn handoff_pins_until_persisted() {
+        use crate::attachments::tests::cold;
+        use crate::attachments::{Key, retire_handoff};
+        for case in 0..3 {
+            let (dir, hub, s, msg) = queued_fixture();
+            let data = dir.join("data");
+            let handoff = data.join("attachments/.handoff");
+            let key = Key::parse(&msg.prompt_images()[0].image).unwrap().unwrap();
+            let scope = Scope::open(&dir, None).unwrap();
+            let failed = suspend_with(&hub, &scope, "1", "2", None, |_| {
+                assert_eq!(handoff.read_dir()?.count(), 1);
+                anyhow::bail!("simulated uncertain publication")
+            });
+            assert!(failed.is_err());
+            assert_eq!(s.lock().queue.front().unwrap().id, msg.id);
+            assert!(hub.store.load_message(&s.id, &msg.id).unwrap().is_some());
+            suspend_for_apply(&hub, &dir, "1", "3", None).unwrap().commit();
+            crate::ops::persist(&hub, &s);
+            assert!(hub.store.load_message(&s.id, &msg.id).unwrap().is_none());
+            assert_eq!(handoff.read_dir().unwrap().count(), 2);
+            hub.store.close().unwrap();
+            drop(cold(&data, 1));
+            assert!(cold(&data, 604_800_001).read(&key).is_ok());
+            let store = Store::new(data);
+            let ticket = claim_portable(&dir, ref_proto::now_ms(), Some(&store)).unwrap().unwrap();
+            assert!(claim_portable(&dir, ref_proto::now_ms(), Some(&store)).unwrap().is_none());
+            if case > 0 {
+                let mut saved = msg;
+                if case == 1 {
+                    saved.parts.pop();
+                }
+                s.lock().messages.push(saved);
+                store.save(s.persisted());
+            }
+            assert_eq!(retire_handoff(&store, ticket).is_ok(), case == 2);
+            assert_eq!(handoff.read_dir().unwrap().count(), if case == 2 { 1 } else { 2 });
+            store.close().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn portable_claim_failure_preserves_pin() {
+        let (dir, hub, s, _) = queued_fixture();
+        let held = suspend_for_apply(&hub, &dir, "1", "2", None).unwrap();
+        assert!(dir.join(PENDING_FILE).exists());
+        held.rollback().unwrap();
+        assert_eq!(s.lock().queue.len(), 1);
+        assert!(!resume_path(&dir).exists() && !dir.join(PENDING_FILE).exists());
+        suspend_for_apply(&hub, &dir, "1", "3", None).unwrap().commit();
+        let claimed = dir.join(CLAIMED_FILE);
+        std::fs::write(&claimed, b"occupied").unwrap();
+        for _ in 0..2 {
+            assert!(claim_portable(&dir, ref_proto::now_ms(), Some(&hub.store)).is_err());
+        }
+        assert!(resume_path(&dir).exists());
+        assert_eq!(dir.join("data/attachments/.handoff").read_dir().unwrap().count(), 2);
         hub.store.close().unwrap();
-        drop(cold(&data, 1));
-        assert!(cold(&data, 604_800_001).read(&key).is_ok());
-        let store = crate::store::Store::new(data);
-        let mut wrong = msg.clone();
-        wrong.parts.pop();
-        s.lock().messages.push(wrong);
-        store.save(s.persisted());
-        assert!(retire_handoff(&store, &resume).is_err());
-        s.lock().messages[0] = msg;
-        store.save(s.persisted());
-        retire_handoff(&store, &resume).unwrap();
-        assert_eq!(handoff.read_dir().unwrap().count(), 1);
-        store.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn handoff_receipt_is_store_scoped() {
+        let (dir, hub, _, _) = queued_fixture();
+        let other = Store::new(dir.join("other"));
+        let resume = suspend_for_apply(&hub, &dir, "1", "2", None).unwrap().commit();
+        let now = resume.created_at_ms;
+        assert!(claim_portable(&dir, now, Some(&other)).is_err());
+        assert!(consume_resume_at(&dir, now).is_none());
+        let second = dir.join("second");
+        let mut slot = PortableSlot::open(&second, true).unwrap().unwrap();
+        slot.publish(&resume).unwrap();
+        slot.grant().unwrap();
+        drop(slot);
+        assert!(claim_portable(&second, now, Some(&hub.store)).is_err());
+        assert!(claim_portable(&dir, now, Some(&hub.store)).unwrap().is_some());
+        assert!(claim_portable(&dir, now, Some(&hub.store)).unwrap().is_none());
+        other.close().unwrap();
+        hub.store.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_pin_keeps_idle_attachment_queue() {
+        use ref_proto::Request;
+        let (dir, hub, s, msg) = queued_fixture();
+        let lock = std::fs::OpenOptions::new().read(true).write(true)
+            .open(dir.join("data/.attachments-write.lock")).unwrap();
+        lock.lock().unwrap();
+        assert!(suspend_for_apply(&hub, &dir, "1", "2", None).is_err());
+        drop(lock);
+        assert!(s.lock().run.is_none());
+        assert_eq!(s.lock().queue.len(), 1);
+        assert!(hub.store.load_message(&s.id, &msg.id).unwrap().is_some());
+        let conn = hub.add_conn();
+        conn.lock().hello = true;
+        let undo = Request::Undo { session_id: s.id.clone(), message_id: None };
+        assert!(crate::api::handle(&hub, &conn, undo).await.is_err());
+        let remove = Request::RemoveQueued { session_id: s.id.clone(), message_id: msg.id.clone() };
+        let reply = crate::api::handle(&hub, &conn, remove).await.unwrap();
+        assert!(reply["removed"] == true && reply["images"].as_array().unwrap().len() == 1);
+        assert!(s.lock().queue.is_empty());
+        hub.store.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_cannot_overtake_handoff() {
+        use ref_proto::Request;
+        let (dir, hub, s, msg) = queued_fixture();
+        let held = suspend_for_apply(&hub, &dir, "1", "2", None).unwrap();
+        let conn = hub.add_conn();
+        conn.lock().hello = true;
+        let close = Request::Close { session_id: s.id.clone() };
+        let delete = Request::Delete { session_id: s.id.clone() };
+        for request in [close, delete] {
+            assert!(crate::api::handle(&hub, &conn, request).await.is_err());
+        }
+        assert!(crate::stash::stash_all(&hub, None).await.is_err());
+        crate::ops::persist(&hub, &s);
+        assert!(hub.store.load_message(&s.id, &msg.id).unwrap().is_some());
+        held.rollback().unwrap();
+        assert!(Arc::ptr_eq(&s, &hub.session(&s.id).unwrap()));
+        assert_eq!(s.lock().queue.len(), 1);
+        hub.store.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn finished_run_resumes_queue_once() {
+        let (dir, hub, s, msg) = queued_fixture();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        crate::engine::start_custom_run(&hub, &s, move |_, _, _| async move {
+            rx.await.unwrap();
+        }).unwrap();
+        let first = s.lock().last_run_id.unwrap();
+        let held = suspend_for_apply(&hub, &dir, "1", "2", None).unwrap();
+        tx.send(()).unwrap();
+        assert!(crate::engine::wait_idle(&s, std::time::Duration::from_secs(5)).await);
+        assert!(hub.store.load_message(&s.id, &msg.id).unwrap().is_some());
+        held.rollback().unwrap();
+        assert_ne!(s.lock().last_run_id, Some(first));
+        assert!(s.lock().run.is_some());
+        assert_eq!(s.lock().queue.len(), 1);
+        crate::ops::shutdown_all(&hub).await;
+        hub.store.close().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1345,7 +1828,16 @@ mod tests {
             },
             tx: None,
         });
-        let s_updater = test_session("ses_updater", &cwd, SessionStatus::Running, vec![]);
+        let mut running = user_message(MessageSource::Human, String::new(), vec![]);
+        running.role = Role::Assistant;
+        running.id = "msg_u".into();
+        running.parts = vec![Part::Tool {
+            call_id: "call_u".into(), name: "ref_update".into(), purpose: "apply".into(),
+            input: json!({"action":"apply"}), raw_input: r#"{"action":"apply"}"#.into(),
+            state: ToolState::Running, output: None, meta: None, images: vec![], time: 1,
+            time_end: None, run_at: None, provider_data: None,
+        }];
+        let s_updater = test_session("ses_updater", &cwd, SessionStatus::Running, vec![running]);
 
         for s in [&s_idle, &s_busy, &s_perm, &s_q, &s_updater] {
             hub.insert_session(s.clone());
@@ -1360,7 +1852,7 @@ mod tests {
             to_version: "0.2.7".into(),
         };
         let suspended =
-            suspend_live_sessions(&hub, &state_dir, "0.2.6", "0.2.7", Some(pt.clone())).unwrap();
+            suspend_for_apply(&hub, &state_dir, "0.2.6", "0.2.7", Some(pt.clone())).unwrap().commit();
         assert_eq!(suspended.pending_update_tool, Some(pt));
 
         let kind_of = |id: &str| {
@@ -1418,14 +1910,15 @@ mod tests {
             to_version: "2".into(),
         };
         caller.lock().closed = true;
-        let failed = suspend_with(&hub, "1", "2", Some(pending.clone()), |snapshot| {
+        let scope = Scope::open(&dir, None).unwrap();
+        let failed = suspend_with(&hub, &scope, "1", "2", Some(pending.clone()), |snapshot| {
             assert!(snapshot.pending_update_tool.is_none());
             anyhow::bail!("publication failed before GO")
         });
         assert!(failed.is_err());
         assert_eq!(waiting.lock().queue.front().unwrap().id, message.id);
         assert!(hub.remove_session(&caller.id).is_some());
-        let snapshot = suspend_with(&hub, "1", "2", Some(pending), |snapshot| {
+        let snapshot = suspend_with(&hub, &scope, "1", "2", Some(pending), |snapshot| {
             assert!(snapshot.pending_update_tool.is_none());
             assert_eq!(snapshot.sessions.len(), 1);
             assert_eq!(snapshot.sessions[0].id, waiting.id);
@@ -1433,7 +1926,7 @@ mod tests {
         })
         .unwrap();
         assert!(waiting.lock().queue.is_empty());
-        for entry in snapshot.sessions {
+        for entry in snapshot.commit().sessions {
             load_suspended(&hub, entry).await.unwrap();
         }
         assert!(hub.session(&caller.id).is_none());
@@ -1689,7 +2182,7 @@ mod tests {
         let state = base.join("claim-state");
         std::fs::create_dir(&state)?;
         let dir = handoff_dir(&state, owner.install_id, last.tx_id)?;
-        assert!(claim_managed(&dir, &owner, &last).await?.is_none());
+        assert!(claim_managed(&dir, &owner, &last, None).await?.is_none());
         ensure_no_pending(&state, &owner)?;
         reserve(&dir)?;
         assert!(reserve(&dir).is_err());
@@ -1723,9 +2216,9 @@ mod tests {
         resume.resume.created_at_ms -= RESUME_TTL_MS + 1;
         std::fs::write(&path, serde_json::to_vec(&resume)?)?;
         ensure_no_pending(&state, &owner)?;
-        assert!(claim_managed(&dir, &owner, &last).await.is_err());
+        assert!(claim_managed(&dir, &owner, &last, None).await.is_err());
         std::fs::write(&path, &data)?;
-        let pending = claim_managed(&dir, &owner, &last);
+        let pending = claim_managed(&dir, &owner, &last, None);
         tokio::pin!(pending);
         assert!(futures_util::poll!(&mut pending).is_pending());
         let mut feedback = ManagedResult {
@@ -1751,17 +2244,17 @@ mod tests {
         assert!(verify_result(&feedback, &owner, &last).is_err());
         feedback.created_at_ms = ref_proto::now_ms();
         std::fs::write(&result, b"{}")?;
-        assert!(claim_managed(&dir, &owner, &last).await.is_err());
+        assert!(claim_managed(&dir, &owner, &last, None).await.is_err());
         std::fs::write(&result, serde_json::to_vec(&feedback)?)?;
         let deny_delete = File::options()
             .read(true)
             .share_mode(FILE_SHARE_READ)
             .open(&path)?;
-        assert!(claim_managed(&dir, &owner, &last).await.is_err());
+        assert!(claim_managed(&dir, &owner, &last, None).await.is_err());
         drop(deny_delete);
         let claimed = dir.join(CLAIMED_FILE);
         std::fs::write(&claimed, b"existing")?;
-        assert!(claim_managed(&dir, &owner, &last).await.is_err());
+        assert!(claim_managed(&dir, &owner, &last, None).await.is_err());
         assert_eq!(std::fs::read(&claimed)?, b"existing");
         std::fs::remove_file(claimed)?;
         std::fs::remove_file(&result)?;
@@ -1774,7 +2267,7 @@ mod tests {
             let runtime = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
                 runtime.block_on(async move {
-                    let claim = claim_managed(&dir, &owner, &last);
+                    let claim = claim_managed(&dir, &owner, &last, None);
                     tokio::pin!(claim);
                     let waiting = futures_util::poll!(&mut claim).is_pending();
                     tokio::time::timeout(FEEDBACK_WAIT, barrier.wait())
@@ -1811,7 +2304,7 @@ mod tests {
         }
         assert_eq!(claims, 1);
         ensure_no_pending(&state, &owner)?;
-        assert!(claim_managed(&dir, &owner, &last).await?.is_none());
+        assert!(claim_managed(&dir, &owner, &last, None).await?.is_none());
         assert!(!path.exists());
         Ok(())
     }
