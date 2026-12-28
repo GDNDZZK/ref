@@ -752,9 +752,10 @@ function New-Fixture([string] $Case) {
     if ($Case -eq 'bad-report') {
         $defines = @($defines | Where-Object { !$_.StartsWith('/DMaint=') }) + "/DMaint=$inputs\probe1.exe"
     }
+    if ($Case -eq 'path-edges') { $defines += '/DRefSetupPathEdges=1' }
     if ($Case -eq 'shortcuts') { $defines += '/DRefSetupShortcuts=1' }
     if ($Case -in 'hash', 'cancel') { $defines += "/DGitFailure=$Case" }
-    if ($Case -notin 'offline', 'bad-report', 'shortcuts', 'hash', 'cancel') {
+    if ($Case -notin 'offline', 'path-edges', 'bad-report', 'shortcuts', 'hash', 'cancel') {
         if ($RealArchive) { throw 'Real PortableGit execution is not authorized' }
         $defines += @(Get-GitDefines $Case)
     }
@@ -992,6 +993,53 @@ public static string Read(string path) {
     }
 }
 
+function Initialize-RawPathNative {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
+
+namespace Fixture {
+    public static class RawPath {
+        [DllImport("advapi32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+        private static extern int RegSetValueExW(SafeRegistryHandle key, string name, uint reserved,
+            uint kind, byte[] data, uint bytes);
+        [DllImport("advapi32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+        private static extern int RegQueryValueExW(SafeRegistryHandle key, string name, IntPtr reserved,
+            out uint kind, [Out] byte[] data, ref uint bytes);
+
+        private static RegistryKey Open(bool machine, bool write) {
+            using var root = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, RegistryView.Registry64);
+            return root.OpenSubKey(@"Software\GDNDZZK.ref.Test\" + (machine ? "Machine" : "Environment"), write)
+                ?? throw new InvalidOperationException();
+        }
+
+        public static void Set(bool machine, uint kind, byte[] data) {
+            using var key = Open(machine, true);
+            uint bytes = (uint)data.Length;
+            if (RegSetValueExW(key.Handle, "Path", 0, kind, bytes == 0 ? new byte[1] : data, bytes) != 0)
+                throw new InvalidOperationException();
+        }
+
+        public static void AssertValue(bool machine, uint kind, byte[] data) {
+            using var key = Open(machine, false);
+            byte[] buffer = new byte[65536];
+            uint bytes = (uint)buffer.Length;
+            int status = RegQueryValueExW(key.Handle, "Path", IntPtr.Zero, out uint actual, buffer, ref bytes);
+            if (kind == 0) {
+                if (status != 2 || data.Length != 0) throw new InvalidOperationException();
+                return;
+            }
+            if (status != 0 || actual != kind || bytes != data.Length) throw new InvalidOperationException();
+            for (int i = 0; i < data.Length; ++i)
+                if (buffer[i] != data[i]) throw new InvalidOperationException();
+        }
+    }
+}
+'@
+}
+
 function Get-TestFileId([string] $Path) {
     return [Fixture.FileIdentity]::Read($Path)
 }
@@ -1095,6 +1143,31 @@ function Test-Preflight {
     Set-ItemProperty "HKCU:\$testKey" PathFailure ''
     Set-TestPath Environment $null
     if (Test-Path $fixtureKey) { throw 'Preflight rejection left an installation' }
+}
+
+function Invoke-PathEdge([string] $Exe, [string[]] $Arguments, [int] $Expected, [int] $Mode, [int] $Events) {
+    if ($Mode -lt 21 -or $Mode -gt 25 -or ($Events -band 8388608)) { throw 'Invalid edge request' }
+    $arm = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($testKey, $true)
+    try {
+        $names = $arm.GetValueNames()
+        if ('S4Mode' -in $names -or 'S4Events' -in $names) { throw 'Stale edge' }
+        try {
+            $arm.SetValue('S4Mode', $Mode, 'DWord')
+            Invoke-SetupCase $Exe $Arguments $Expected
+            if ($arm.GetValueKind('S4Mode') -ne 'DWord' -or $arm.GetValue('S4Mode') -ne $Mode -or
+                $arm.GetValueKind('S4Events') -ne 'DWord') { throw 'Invalid edge receipt' }
+            if ($arm.GetValue('S4Events') -ne $Events) {
+                if ($Mode -eq 21) { throw 'Ready refusal events' }
+                if ($Mode -eq 22) { throw 'Freeze events' }
+                if ($Mode -eq 23) { throw 'Frozen refusal events' }
+                if ($Mode -eq 25) { throw 'Unowned events' }
+                if ($Events -eq 5076992) { throw 'Absent events' }
+                throw 'Retry events'
+            }
+        } finally {
+            try { $arm.DeleteValue('S4Mode', $false) } finally { $arm.DeleteValue('S4Events', $false) }
+        }
+    } finally { $arm.Dispose() }
 }
 
 function Test-PathDependencies {
@@ -1546,6 +1619,226 @@ function Test-RemovalGuards([string] $App) {
     [IO.Directory]::Move($saved, $bin)
     if ($original -cne (Get-TreeSnapshot $App)) { throw 'Rejected removal changed installation' }
     Assert-Generation $App '0.0.1' $fixtureKey
+}
+
+function Assert-PathRemovalDone([string] $App) {
+    for ($i = 0; $i -lt 100; $i++) {
+        if (!(Test-Path $fixtureKey) -and !(Test-Path -LiteralPath "$App\.ref-setup")) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    if ((Test-Path $fixtureKey) -or (Test-Path -LiteralPath "$App\.ref-setup") -or
+        !(Test-Path -LiteralPath (Split-Path $App -Parent) -PathType Container)) {
+        throw 'Incomplete path removal'
+    }
+    foreach ($link in $links) {
+        if (Test-Path -LiteralPath $link) { throw 'Residual path removal shortcut' }
+    }
+    $left = @(Get-ChildItem -LiteralPath $App -Recurse -Force)
+    if ($left.Count -ne 2 -or $left.FullName -cnotcontains "$App\docs" -or
+        $left.FullName -cnotcontains "$App\docs\mine.txt") { throw 'Wrong remaining payload' }
+}
+
+function Test-PathRemovalRecovery([string] $Exe) {
+    function Assert-Disarmed {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($testKey)
+        try {
+            $names = $key.GetValueNames()
+            if ('S4Mode' -in $names -or 'S4Events' -in $names -or
+                $key.GetValueKind('PathFailure') -ne 'String' -or $key.GetValue('PathFailure') -cne '') {
+                throw 'Unexpected fault arm'
+            }
+        } finally { $key.Dispose() }
+        [Fixture.RawPath]::AssertValue($true, 0, $empty)
+        if ((Read-UserPath "$testKey\Process").Kind -cne 'Missing') { throw 'Unexpected process path' }
+    }
+
+    function Get-StableRemovalSnapshot {
+        # Only the two slots may advance as remove-plan persists Removing.
+        $items = @(Get-ItemSnapshot $parent)
+        foreach ($node in Get-ChildItem -LiteralPath $parent -Recurse -Force) {
+            if ($node.FullName -cin "$control\owner.0", "$control\owner.1") {
+                $items += "$($node.FullName)|$(Get-TestFileId $node.FullName)|$($node.Attributes)"
+            } else {
+                $items += Get-ItemSnapshot $node.FullName
+            }
+        }
+        [Array]::Sort($items, [StringComparer]::Ordinal)
+        $reg = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("$uninstall\GDNDZZK.ref.Test_is1")
+        try {
+            $values = [ordered]@{}
+            $names = $reg.GetValueNames()
+            [Array]::Sort($names, [StringComparer]::Ordinal)
+            foreach ($name in $names) {
+                $values[$name] = @($reg.GetValueKind($name), $reg.GetValue($name, $null, 'DoNotExpandEnvironmentNames'))
+            }
+            $items += ConvertTo-Json -InputObject $values -Compress -Depth 4
+        } finally { $reg.Dispose() }
+        return ($items -join "`n")
+    }
+
+    function Assert-RemovalFrame([string] $Verb, [int] $Pending) {
+        $frame = Invoke-Probe "$control\ref-maint.exe" $Verb 0
+        if ($frame -cnotmatch "\AREFMAINT1 cmd=$Verb code=0 field=none id=$id created=1 $flags desktop=0 menu=0 kept=0 pending=$Pending os=0\r?\n\z") {
+            throw 'Unexpected removal binding or receipt'
+        }
+    }
+
+    function Assert-RemovalState([int] $Pending, [int] $Gate) {
+        if ($stable -cne (Get-StableRemovalSnapshot)) { throw 'Changed installation before observation' }
+        if ((Get-Uninstaller $app $fixtureKey) -cne $unins) { throw 'Changed path uninstaller' }
+        foreach ($link in $links) {
+            if (Test-Path -LiteralPath $link) { throw 'Unexpected path removal shortcut' }
+        }
+        Assert-RemovalFrame check $Pending
+        Assert-RemovalFrame entries-read $Pending
+        Invoke-Probe "$app\ref-gui.exe" '--report' $Gate | Out-Null
+        Assert-Tree $app $fixtureArchive -Personal
+        if ($stable -cne (Get-StableRemovalSnapshot)) { throw 'Changed installation after observation' }
+        Assert-Disarmed
+    }
+
+    $empty = [byte[]]::new(0)
+    $utf16 = [Text.Encoding]::Unicode
+    foreach ($group in 'A', 'B', 'C', 'D') {
+        $parent = "$root\edge-$group"
+        $app = "$parent\ref"
+        $control = "$app\.ref-setup"
+        $bin = "$control\bin"
+        $git = "$parent\git\cmd"
+        $mine = "$app\docs\mine.txt"
+        if ((Test-Path $fixtureKey) -or (Test-Path -LiteralPath $parent)) { throw 'Occupied edge target' }
+        foreach ($link in $links) {
+            if (Test-Path -LiteralPath $link) { throw 'Occupied edge shortcut' }
+        }
+        Assert-Disarmed
+        # The preceding handoff leaves a valid SZ. Never decode a damaged fixture value.
+        $prior = Read-UserPath
+        if ($prior.Kind -cne 'String') { throw 'Unexpected incoming path type' }
+        $saved = $utf16.GetBytes($prior.Raw + "`0")
+        [Fixture.RawPath]::AssertValue($false, 1, $saved)
+        try {
+            New-Item -Type File -Force -Path "$git\keep" -Value 'keep' | Out-Null
+            $shared = Get-TestFileId $parent
+            $gitTree = Get-TreeSnapshot "$parent\git"
+            $request = '/REFPATH=yes'
+            $flags = 'added=1 existed=0 sep=0'
+            $valid = $utf16.GetBytes($bin + "`0")
+            $bad = $utf16.GetBytes($bin)
+            if ($group -ceq 'A') {
+                $flags = 'added=1 existed=1 sep=1'
+                $initial = $utf16.GetBytes($git + "`0")
+                $valid = $utf16.GetBytes("$git;$bin`0")
+                $bad = $utf16.GetBytes("$git;$bin")
+                [Fixture.RawPath]::Set($false, 1, $initial)
+                [Fixture.RawPath]::AssertValue($false, 1, $initial)
+            } else {
+                Set-TestPath Environment $null
+                [Fixture.RawPath]::AssertValue($false, 0, $empty)
+                if ($group -ceq 'C') {
+                    $request = '/REFPATH=no'
+                    $flags = 'added=0 existed=0 sep=0'
+                }
+            }
+
+            Invoke-SetupCase $Exe ($silent + @("/ROOT=$parent", $request)) 0
+            Assert-Generation $app '0.0.1' $fixtureKey
+            Assert-Tree $app $fixtureArchive
+            $id = (Get-ItemProperty -LiteralPath $fixtureKey).RefInstallId
+            $unins = Get-Uninstaller $app $fixtureKey
+            $null = Get-TestFileId ([IO.Path]::ChangeExtension($unins, '.dat'))
+            foreach ($name in 'identity.json', 'entries.json', 'bin\ref.exe', 'ref-maint.exe', 'work',
+                     'writer.lock', 'run.lock', 'owner.0', 'owner.1') {
+                $null = Get-TestFileId "$control\$name"
+            }
+            [IO.File]::WriteAllText($mine, 'personal')
+            $personal = Get-ItemSnapshot $mine
+            $stable = Get-StableRemovalSnapshot
+            Assert-RemovalState 0 42
+            if ($gitTree -cne (Get-TreeSnapshot "$parent\git")) { throw 'Changed adjacent Git' }
+
+            switch ($group) {
+                'A' {
+                    [Fixture.RawPath]::AssertValue($false, 1, $valid)
+                    [Fixture.RawPath]::Set($false, 1, $bad)
+                    [Fixture.RawPath]::AssertValue($false, 1, $bad)
+                    $ready = Get-TreeSnapshot $parent
+                    Invoke-PathEdge (Get-Uninstaller $app $fixtureKey) $silent $anyFailure 21 5244992
+                    [Fixture.RawPath]::AssertValue($false, 1, $bad)
+                    Assert-RemovalState 0 42
+                    if ($ready -cne (Get-TreeSnapshot $parent)) { throw 'Ready refusal changed tree' }
+                    [Fixture.RawPath]::AssertValue($false, 1, $bad)
+                    [Fixture.RawPath]::Set($false, 1, $valid)
+                    [Fixture.RawPath]::AssertValue($false, 1, $valid)
+                    Invoke-PathEdge (Get-Uninstaller $app $fixtureKey) $silent 0 24 5208064
+                    Assert-PathRemovalDone $app
+                    [Fixture.RawPath]::AssertValue($false, 1, $initial)
+                }
+                'B' {
+                    [Fixture.RawPath]::AssertValue($false, 2, $valid)
+                    Invoke-PathEdge (Get-Uninstaller $app $fixtureKey) $silent $anyFailure 22 6420544
+                    [Fixture.RawPath]::AssertValue($false, 2, $bad)
+                    $frozen = Get-TreeSnapshot $parent
+                    Assert-RemovalState 1 40
+                    if ($frozen -cne (Get-TreeSnapshot $parent)) { throw 'Observation changed frozen tree' }
+
+                    [Fixture.RawPath]::AssertValue($false, 2, $bad)
+                    Invoke-PathEdge (Get-Uninstaller $app $fixtureKey) $silent $anyFailure 23 5244992
+                    [Fixture.RawPath]::AssertValue($false, 2, $bad)
+                    Assert-RemovalState 1 40
+                    if ($frozen -cne (Get-TreeSnapshot $parent)) { throw 'Frozen refusal changed tree' }
+                    [Fixture.RawPath]::AssertValue($false, 2, $bad)
+
+                    # Never use remove-plan to establish the original freeze.
+                    $failure = Invoke-Probe "$control\ref-maint.exe" recover 19
+                    if ($failure -cnotmatch "\AREFMAINT1 cmd=recover code=19 field=state id=$id created=1 added=0 existed=0 sep=0 desktop=0 menu=0 kept=0 pending=0 os=0\r?\n\z") {
+                        throw 'Unexpected recovery authorization'
+                    }
+                    if ($frozen -cne (Get-TreeSnapshot $parent) -or $stable -cne (Get-StableRemovalSnapshot)) {
+                        throw 'Recovery changed frozen installation'
+                    }
+                    [Fixture.RawPath]::AssertValue($false, 2, $bad)
+                    Assert-RemovalFrame remove-plan 1
+                    if ($frozen -cne (Get-TreeSnapshot $parent) -or $stable -cne (Get-StableRemovalSnapshot)) {
+                        throw 'Reentry changed frozen installation'
+                    }
+                    [Fixture.RawPath]::AssertValue($false, 2, $bad)
+                    [Fixture.RawPath]::Set($false, 2, $valid)
+                    [Fixture.RawPath]::AssertValue($false, 2, $valid)
+                    Assert-RemovalState 1 40
+                    if ($frozen -cne (Get-TreeSnapshot $parent)) { throw 'Input repair changed frozen tree' }
+                    [Fixture.RawPath]::AssertValue($false, 2, $valid)
+                    Invoke-PathEdge (Get-Uninstaller $app $fixtureKey) $silent 0 24 5208064
+                    Assert-PathRemovalDone $app
+                    [Fixture.RawPath]::AssertValue($false, 0, $empty)
+                }
+                'C' {
+                    [Fixture.RawPath]::AssertValue($false, 0, $empty)
+                    [Fixture.RawPath]::Set($false, 2, $bad)
+                    [Fixture.RawPath]::AssertValue($false, 2, $bad)
+                    Invoke-PathEdge (Get-Uninstaller $app $fixtureKey) $silent 0 25 5005312
+                    Assert-PathRemovalDone $app
+                    [Fixture.RawPath]::AssertValue($false, 2, $bad)
+                }
+                'D' {
+                    [Fixture.RawPath]::AssertValue($false, 2, $valid)
+                    Set-TestPath Environment $null
+                    [Fixture.RawPath]::AssertValue($false, 0, $empty)
+                    Invoke-PathEdge (Get-Uninstaller $app $fixtureKey) $silent 0 24 5076992
+                    Assert-PathRemovalDone $app
+                    [Fixture.RawPath]::AssertValue($false, 0, $empty)
+                }
+            }
+            if ($shared -cne (Get-TestFileId $parent) -or $gitTree -cne (Get-TreeSnapshot "$parent\git") -or
+                $personal -cne (Get-ItemSnapshot $mine)) { throw 'Lost shared root or sentinel' }
+            Assert-Disarmed
+        } finally {
+            [Fixture.RawPath]::Set($false, 1, $saved)
+            Set-TestPath Machine $null
+            Set-ItemProperty "HKCU:\$testKey" PathFailure ''
+            [Fixture.RawPath]::AssertValue($false, 1, $saved)
+            Assert-Disarmed
+        }
+    }
 }
 
 function Test-RemovalTail([string] $Name) {
@@ -2163,6 +2456,7 @@ $fixtureArchive = New-FixtureArchive 1
 $common = Get-FixtureDefines $Target
 $script:fixtureStage = 'compile'
 $offline = New-Fixture offline
+$edge = New-Fixture path-edges
 $script:fixtureStage = 'preflight'
 Test-Preflight
 Test-PathDependencies
@@ -2192,6 +2486,8 @@ foreach ($case in @('existing', 'machine', 'empty', 'process', 'race', 'write', 
     Invoke-OwnershipCase $offline $Target $root $case
 }
 $script:fixtureStage = 'removal'
+Initialize-RawPathNative
+Test-PathRemovalRecovery $edge
 Invoke-OwnershipCase $offline $Target $root frozen_removal
 foreach ($item in 'identity.json', 'entries.json', 'work', 'owner.0', 'owner.1') { Test-RemovalTail $item }
 $script:fixtureStage = 'compile'
