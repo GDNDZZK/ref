@@ -157,6 +157,125 @@ async function beginRenewal(chat: Awaited<ReturnType<typeof mountImageChat>>, el
   return { thumb, old, resolve, reject }
 }
 
+function deferredImage() {
+  let resolve!: (link: ReturnType<typeof imageLink>) => void
+  let reject!: (error: Error) => void
+  const promise = new Promise<ReturnType<typeof imageLink>>((done, fail) => {
+    resolve = done
+    reject = fail
+  })
+  return { promise, resolve, reject }
+}
+
+async function queuedChat() {
+  const chat = await mountImageChat(snapshot([attachments('u', 4)]))
+  const { wrapper, session, current, getImage } = chat
+  const thumbs = wrapper.findAll('button.thumb')
+  const thumb = thumbs[0]!
+  const enter = observers.get(thumb.element)!
+  const load = vi.spyOn(session, 'imageUrl')
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(performance.now())
+  const revision = session.imageRevision('u:1:0')
+  const first = imageLink('a')
+  const third = deferredImage()
+  const fourth = deferredImage()
+  const renewal = deferredImage()
+  const retry = deferredImage()
+  let initial = true
+  let active = 0
+  let peak = 0
+  function reply(id: string, explicit: boolean) {
+    if (id === 'u:3:0') return third.promise
+    if (id === 'u:4:0') return fourth.promise
+    if (id === 'u:2:0') return Promise.resolve(imageLink('2'))
+    if (id !== 'u:1:0') return Promise.reject(new Error('Unexpected image'))
+    if (explicit) return retry.promise
+    if (!initial) return renewal.promise
+    initial = false
+    return Promise.resolve(first)
+  }
+  getImage.mockImplementation((_sid: string, id: string, explicit: boolean) => {
+    peak = Math.max(peak, ++active)
+    return reply(id, explicit).finally(() => active--)
+  })
+  function calls(...parts: (number | 'retry')[]) {
+    const expected = [1, 2, ...parts].map((part) => {
+      const explicit = part === 'retry'
+      return ['ses_1', `u:${explicit ? 1 : part}:0`, explicit]
+    })
+    expect(getImage.mock.calls).toEqual(expected)
+    expect(peak).toBeLessThanOrEqual(2)
+    expect(session.imageRevision('u:1:0')).toBe(revision)
+  }
+  async function open(elapsed = AFTER_VERSION_EXPIRY) {
+    enter(true)
+    await flushPromises()
+    await thumb.trigger('click')
+    await flushPromises()
+    calls()
+    expect(current()).toBe(first.url)
+    expect(load.mock.calls.map(([id]) => id)).toEqual(['u:1:0', 'u:1:0', 'u:2:0'])
+    const selection = load.mock.calls[1]![2]!
+    expect(load.mock.calls[2]![2]!.aborted).toBe(true)
+    const old = document.querySelector('.scrim img')!
+    const scrim = document.querySelector('.scrim')!
+    enter(false)
+    clock.mockReturnValue(performance.now() + elapsed)
+    await flushPromises()
+    calls()
+    expect(load.mock.calls[0]![2]!.aborted).toBe(true)
+    expect(selection.aborted).toBe(false)
+    expect(document.querySelector('.scrim img')).toBe(old)
+    expect(current()).toBe(first.url)
+    return { old, scrim, selection }
+  }
+  async function occupy(both = true) {
+    observers.get(thumbs[2]!.element)!(true)
+    if (both) observers.get(thumbs[3]!.element)!(true)
+    await flushPromises()
+    expect(active).toBe(both ? 2 : 1)
+  }
+  async function reenter() {
+    enter(true)
+    await flushPromises()
+    expect(session.storedUrl('u:1:0')).toBeUndefined()
+    expect(current()).toBeUndefined()
+    expect(document.querySelector('.scrim .loading-placeholder')).not.toBeNull()
+    const [id, explicit, signal] = load.mock.calls.at(-1)!
+    expect([id, explicit, signal?.aborted]).toEqual(['u:1:0', false, false])
+    return signal!
+  }
+  async function close() {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushPromises()
+    expect(document.querySelector('.scrim')).toBeNull()
+  }
+  async function dispose() {
+    chat.dispose()
+    for (const request of [third, fourth, renewal, retry]) request.resolve(imageLink('0'))
+    await flushPromises()
+    clock.mockRestore()
+    load.mockRestore()
+  }
+  return {
+    session,
+    current,
+    load,
+    thumb,
+    enter,
+    open,
+    close,
+    occupy,
+    reenter,
+    third,
+    fourth,
+    renewal,
+    retry,
+    calls,
+    dispose,
+  }
+}
+
 function makeBlock(key: string, messageId = `m-${key}`): Block {
   return {
     kind: 'markdown',
@@ -313,6 +432,187 @@ describe('ChatView scroll geometry', () => {
       expect(chat.getImage).toHaveBeenCalledTimes(2)
     } finally {
       chat.dispose()
+    }
+  })
+
+  it.each([
+    { elapsed: AFTER_VERSION_EXPIRY, object: 'b' },
+    { elapsed: 31_000, object: 'a' },
+  ])('queued renewal keeps the settled selection: $elapsed', async ({ elapsed, object }): Promise<void> => {
+    const chat = await queuedChat()
+    try {
+      const { old, scrim, selection } = await chat.open(elapsed)
+      await chat.occupy()
+      chat.calls(3, 4)
+      const viewer = await chat.reenter()
+      chat.calls(3, 4)
+      chat.enter(false)
+      await flushPromises()
+      expect(viewer.aborted).toBe(true)
+      expect(selection.aborted).toBe(false)
+      chat.third.resolve(imageLink('3'))
+      await flushPromises()
+      chat.calls(3, 4, 1)
+      const renewed = imageLink(object)
+      chat.renewal.resolve(renewed)
+      await flushPromises()
+      expect(document.querySelector('.scrim')).toBe(scrim)
+      expect(scrim.querySelector('[role=status]')).toBeNull()
+      expect(chat.current()).toBe(renewed.url)
+      expect(chat.thumb.find('img').exists()).toBe(false)
+      expect(old.isConnected).toBe(false)
+      old.dispatchEvent(new Event('error'))
+      chat.fourth.resolve(imageLink('4'))
+      await flushPromises()
+      expect(chat.current()).toBe(renewed.url)
+      expect(chat.load).toHaveBeenCalledTimes(6)
+      expect(selection.aborted).toBe(false)
+      chat.enter(true)
+      await flushPromises()
+      expect(chat.thumb.get('img').attributes('src')).toBe(renewed.url)
+      chat.calls(3, 4, 1)
+    } finally {
+      await chat.dispose()
+    }
+  })
+
+  it('queued renewal failure waits for explicit retry', async (): Promise<void> => {
+    const chat = await queuedChat()
+    try {
+      const { scrim } = await chat.open()
+      await chat.occupy()
+      await chat.reenter()
+      chat.enter(false)
+      chat.calls(3, 4)
+      chat.third.resolve(imageLink('3'))
+      await flushPromises()
+      chat.calls(3, 4, 1)
+      chat.renewal.reject(new RefError('offline', 'preview_timeout'))
+      chat.fourth.resolve(imageLink('4'))
+      await flushPromises()
+      expect(chat.current()).toBeUndefined()
+      expect(scrim.querySelector('.loading-placeholder')).toBeNull()
+      expect(scrim.querySelector('.preview-error')?.textContent).toContain('Image timed out')
+      expect(chat.session.storedUrl('u:3:0')).toBe(imageLink('3').url)
+      expect(chat.session.storedUrl('u:4:0')).toBe(imageLink('4').url)
+      chat.enter(true)
+      await flushPromises()
+      expect(chat.thumb.text()).toContain('Retry')
+      chat.calls(3, 4, 1)
+      scrim.querySelector<HTMLButtonElement>('.preview-error button')!.click()
+      await flushPromises()
+      chat.calls(3, 4, 1, 'retry')
+      chat.retry.resolve(imageLink('b'))
+      await flushPromises()
+      expect(chat.current()).toBe(imageLink('b').url)
+      expect(chat.thumb.get('img').attributes('src')).toBe(chat.current())
+      expect(scrim.querySelector('[role=status]')).toBeNull()
+      // A successful selection can now recheck its expired neighbor.
+      chat.calls(3, 4, 1, 'retry', 2)
+    } finally {
+      await chat.dispose()
+    }
+  })
+
+  const viewers = ['thumbnail', 'lightbox']
+  it.each(viewers)('queued retry outlives its %s', async (source): Promise<void> => {
+    const chat = await queuedChat()
+    try {
+      const { scrim } = await chat.open()
+      await chat.reenter()
+      chat.calls(1)
+      chat.renewal.reject(new RefError('offline', 'preview_timeout'))
+      await flushPromises()
+      expect(chat.thumb.text()).toContain('Retry')
+      expect(scrim.querySelector('.preview-error')?.textContent).toContain('Image timed out')
+      await chat.occupy()
+      if (source === 'thumbnail') {
+        // Exercise the handler, not pointer access through the overlay.
+        await chat.thumb.trigger('click')
+        chat.enter(false)
+      } else {
+        scrim.querySelector<HTMLButtonElement>('.preview-error button')!.click()
+        await chat.close()
+      }
+      await flushPromises()
+      const [id, explicit, signal] = chat.load.mock.calls.at(-1)!
+      expect([id, explicit, signal?.aborted]).toEqual(['u:1:0', true, true])
+      chat.calls(1, 3, 4)
+      chat.third.resolve(imageLink('3'))
+      await flushPromises()
+      chat.calls(1, 3, 4, 'retry')
+      chat.retry.resolve(imageLink('b'))
+      chat.fourth.resolve(imageLink('4'))
+      await flushPromises()
+      expect(chat.session.storedError('u:1:0')).toBeUndefined()
+      if (source === 'thumbnail') {
+        expect(chat.current()).toBe(imageLink('b').url)
+        expect(chat.thumb.find('img').exists()).toBe(false)
+      } else {
+        expect(chat.thumb.get('img').attributes('src')).toBe(imageLink('b').url)
+        expect(document.querySelector('.scrim')).toBeNull()
+      }
+      chat.calls(1, 3, 4, 'retry')
+    } finally {
+      await chat.dispose()
+    }
+  })
+
+  it.each(viewers)('last viewer cancels before dispatch: %s first', async (first): Promise<void> => {
+    const chat = await queuedChat()
+    try {
+      const { selection } = await chat.open()
+      await chat.occupy()
+      const viewer = await chat.reenter()
+      if (first === 'lightbox') await chat.close()
+      chat.enter(false)
+      if (first === 'thumbnail') await chat.close()
+      expect(selection.aborted && viewer.aborted).toBe(true)
+      chat.third.resolve(imageLink('3'))
+      chat.fourth.resolve(imageLink('4'))
+      await flushPromises()
+      chat.calls(3, 4)
+      expect(document.querySelector('.scrim')).toBeNull()
+      expect(chat.session.storedUrl('u:1:0')).toBeUndefined()
+      expect(chat.session.storedError('u:1:0')).toBeUndefined()
+      chat.enter(true)
+      await flushPromises()
+      chat.calls(3, 4, 1)
+      chat.renewal.resolve(imageLink('b'))
+      await flushPromises()
+      expect(chat.thumb.get('img').attributes('src')).toBe(imageLink('b').url)
+      expect(document.querySelector('.scrim')).toBeNull()
+      chat.calls(3, 4, 1)
+    } finally {
+      await chat.dispose()
+    }
+  })
+
+  it.each(['started', 'visible'])('keeps a %s thumbnail renewal', async (mode): Promise<void> => {
+    const chat = await queuedChat()
+    try {
+      await chat.open()
+      const visible = mode === 'visible'
+      await chat.occupy(visible)
+      await chat.reenter()
+      if (visible) {
+        chat.calls(3, 4)
+        chat.third.resolve(imageLink('3'))
+      } else {
+        chat.calls(3, 1)
+        chat.enter(false)
+      }
+      await flushPromises()
+      chat.calls(...(visible ? [3, 4, 1] : [3, 1]))
+      chat.renewal.resolve(imageLink('b'))
+      chat.third.resolve(imageLink('3'))
+      chat.fourth.resolve(imageLink('4'))
+      await flushPromises()
+      expect(chat.current()).toBe(imageLink('b').url)
+      expect(chat.thumb.find('img').exists()).toBe(visible)
+      chat.calls(...(visible ? [3, 4, 1] : [3, 1]))
+    } finally {
+      await chat.dispose()
     }
   })
 

@@ -44,6 +44,73 @@ function setup(sessionInfo = info({ id: 'ses_1' })) {
   return { api, notify, draftRestored, session }
 }
 
+function pendingLink() {
+  let resolve!: (value: ImageLink) => void
+  let reject!: (error: Error) => void
+  const promise = new Promise<ImageLink>((done, fail) => {
+    resolve = done
+    reject = fail
+  })
+  return { promise, resolve, reject }
+}
+
+async function imageQueue() {
+  const { api, session } = setup()
+  const id = 'u:1:0'
+  const size = 48 * 1024 * 1024
+  const message = userMessage('u', 'pictures')
+  message.parts.push({ type: 'image', name: null, id, mime: 'image/png', data: '', size })
+  api.attach.mockImplementation((sid: string) => {
+    return Promise.resolve(snapshot([message], { info: info({ id: sid }) }))
+  })
+  const other = chatSessionWith(api, 'other')
+  const one = pendingLink()
+  const two = pendingLink()
+  const request = vi.fn<(retry: boolean) => Promise<ImageLink>>()
+  request.mockImplementation(() => Promise.resolve(link('b', size)))
+  const getImage = vi.fn((sid: string, key: string, retry: boolean): Promise<ImageLink> => {
+    if (sid === 'other' && key === id) return one.promise
+    if (sid === 'other' && key === 'second') return two.promise
+    if (sid === 'ses_1' && key === id) return request(retry)
+    if (key === 'large') return Promise.resolve(link('c', size))
+    return Promise.resolve(link('d'))
+  })
+  Object.assign(api, { getImage })
+  await Promise.all([session.attach(true), other.attach(false)])
+  const signals: AbortController[] = []
+  function viewer() {
+    const controller = new AbortController()
+    signals.push(controller)
+    return controller
+  }
+  const calls = () => getImage.mock.calls.filter(([sid]) => sid === 'ses_1')
+  function occupy(both = true) {
+    const first = other.imageUrl(id)
+    const blocked = Promise.allSettled(both ? [first, other.imageUrl('second')] : [first])
+    const slots = getImage.mock.calls.filter(([sid]) => sid === 'other').map(([, key]) => key)
+    expect(slots).toEqual(both ? [id, 'second'] : [id])
+    return async () => {
+      // Drain through a FIFO successor while the other slot is still occupied.
+      const tail = other.imageUrl('tail')
+      expect(getImage).not.toHaveBeenCalledWith('other', 'tail', false)
+      one.resolve(link('1'))
+      await expect(tail).resolves.toBe(link('d').url)
+      two.resolve(link('2'))
+      expect((await blocked).every(({ status }) => status === 'fulfilled')).toBe(true)
+      expect(other.storedUrl(id)).toBe(link('1').url)
+      expect(other.storedError(id)).toBeUndefined()
+    }
+  }
+  function dispose() {
+    for (const signal of signals) signal.abort()
+    session.dispose()
+    other.dispose()
+    one.resolve(link())
+    two.resolve(link())
+  }
+  return { api, session, id, message, viewer, request, getImage, calls, occupy, dispose }
+}
+
 describe('ChatSession', () => {
   it('retains active images across cache hits and rejects overflow until a viewer leaves', async () => {
     const message = assistantMessage('m', [textPart('![](a) ![](b) ![](c)')], { time_end: 1 })
@@ -250,6 +317,193 @@ describe('ChatSession', () => {
     expect(getImage.mock.calls.map(([sid]) => sid)).toEqual(['A', 'B'])
     a.dispose()
     b.dispose()
+  })
+
+  it.each(['settled', 'waiter', 'direct', 'mixed', 'none'])(
+    'queued work follows both ownership sets: %s',
+    async (owner): Promise<void> => {
+      const queue = await imageQueue()
+      const { session, id, viewer, request, getImage } = queue
+      const clock = vi.spyOn(performance, 'now').mockReturnValue(performance.now())
+      try {
+        const initial = link()
+        request.mockResolvedValueOnce(initial)
+        await session.imageUrl(id)
+        const holder = viewer()
+        const first = viewer()
+        const second = viewer()
+        const gone = viewer()
+        gone.abort()
+        await expect(session.imageUrl(id, true, gone.signal)).rejects.toBe(gone.signal.reason)
+        expect(await session.imageUrl(id, false, holder.signal)).toBe(initial.url)
+        clock.mockReturnValue(initial.expiresAt)
+        const drain = queue.occupy()
+        const waits = [
+          session.imageUrl(id, false, first.signal),
+          session.imageUrl(id, false, first.signal),
+          session.imageUrl(id, false, second.signal),
+        ]
+        const direct = owner === 'direct' || owner === 'mixed'
+        if (direct) waits.push(session.imageUrl(id))
+        const results = Promise.allSettled(waits)
+        first.abort()
+        if (owner !== 'waiter') second.abort()
+        if (owner !== 'settled' && owner !== 'mixed') holder.abort()
+        expect(session.storedUrl(id)).toBeUndefined()
+        expect(request).toHaveBeenCalledOnce()
+        await drain()
+        const order = getImage.mock.calls.map(([sid, key]) => `${sid}:${key}`)
+        const prefix = [`ses_1:${id}`, `other:${id}`, 'other:second']
+        if (owner !== 'none') prefix.push(`ses_1:${id}`)
+        expect(order).toEqual([...prefix, 'other:tail'])
+        const outcomes = await results
+        for (const [index, signal] of [first.signal, first.signal, second.signal].entries()) {
+          if (signal.aborted) expect(outcomes[index]).toMatchObject({ status: 'rejected' })
+          else expect(outcomes[index]).toEqual({ status: 'fulfilled', value: link('b').url })
+        }
+        if (direct) expect(outcomes[3]).toEqual({ status: 'fulfilled', value: link('b').url })
+        expect(session.storedError(id)).toBeUndefined()
+        if (owner === 'none') {
+          expect(session.storedUrl(id)).toBeUndefined()
+          expect(await session.imageUrl(id)).toBe(link('b').url)
+        }
+        expect(request.mock.calls).toEqual([[false], [false]])
+        expect(session.storedUrl(id)).toBe(link('b').url)
+        if (owner !== 'settled') return
+
+        const pinned = viewer()
+        await session.imageUrl('large', false, pinned.signal)
+        await expect(session.imageUrl('small')).rejects.toMatchObject({ code: 'preview_limit' })
+        expect(session.storedUrl(id)).toBe(link('b').url)
+        expect(session.storedUrl('large')).toBe(link('c').url)
+        holder.abort()
+        await expect(session.imageUrl('small')).rejects.toMatchObject({ code: 'preview_limit' })
+        expect(await session.imageUrl('small', true)).toBe(link('d').url)
+        expect(session.storedUrl(id)).toBeUndefined()
+        expect(session.storedUrl('large')).toBe(link('c').url)
+        expect(queue.calls().slice(2)).toEqual([
+          ['ses_1', 'large', false],
+          ['ses_1', 'small', false],
+          ['ses_1', 'small', true],
+        ])
+      } finally {
+        queue.dispose()
+        clock.mockRestore()
+      }
+    },
+  )
+
+  const lastOwners = ['holder', 'waiter']
+  it.each(lastOwners)('cancelled retry restores the first failure: last %s', async (last): Promise<void> => {
+    const queue = await imageQueue()
+    const { session, id, request, viewer } = queue
+    try {
+      const code = 'attachment_missing'
+      request.mockRejectedValueOnce(new RefError('missing', code))
+      await expect(session.imageUrl(id)).rejects.toMatchObject({ code })
+      const holder = viewer()
+      await expect(session.imageUrl(id, false, holder.signal)).rejects.toMatchObject({ code })
+      const drain = queue.occupy()
+      const first = viewer()
+      const second = viewer()
+      const joined = viewer()
+      const results = Promise.allSettled([
+        session.imageUrl(id, true, first.signal),
+        session.imageUrl(id, true, second.signal),
+        session.imageUrl(id, false, joined.signal),
+      ])
+      if (last === 'waiter') holder.abort()
+      first.abort()
+      second.abort()
+      expect(session.storedError(id)).toBeUndefined()
+      joined.abort()
+      if (last === 'holder') {
+        expect(session.storedError(id)).toBeUndefined()
+        holder.abort()
+      }
+      const restored = session.storedError(id)
+      await drain()
+      expect((await results).map(({ status }) => status)).toEqual(['rejected', 'rejected', 'rejected'])
+      expect(restored).toBe(code)
+      expect(session.storedError(id)).toBe(code)
+      await expect(session.imageUrl(id)).rejects.toMatchObject({ code })
+      expect(request.mock.calls).toEqual([[false]])
+      if (last === 'holder') {
+        expect(await session.imageUrl(id, true)).toBe(link('b').url)
+        expect(session.storedError(id)).toBeUndefined()
+      } else {
+        const damaged = 'attachment_damaged'
+        request.mockRejectedValueOnce(new RefError('damaged', damaged))
+        await expect(session.imageUrl(id, true)).rejects.toMatchObject({ code: damaged })
+        expect(session.storedError(id)).toBe(damaged)
+        await expect(session.imageUrl(id)).rejects.toMatchObject({ code: damaged })
+      }
+      expect(request.mock.calls).toEqual([[false], [true]])
+    } finally {
+      queue.dispose()
+    }
+  })
+
+  describe.each(['queued', 'started'])('revocation wins over queued viewers: %s', (stage) => {
+    it.each(['message', 'part', 'removed', 'invalidate', 'dispose'])('%s', async (event): Promise<void> => {
+      const queue = await imageQueue()
+      const { session, message, id, request, viewer } = queue
+      const late = pendingLink()
+      let fresh = session
+      try {
+        const old = viewer()
+        const owner = viewer()
+        const code = 'attachment_missing'
+        request.mockRejectedValueOnce(new RefError('missing', code))
+        await expect(session.imageUrl(id, false, old.signal)).rejects.toMatchObject({ code })
+        const queued = stage === 'queued'
+        const drain = queue.occupy(queued)
+        if (!queued) request.mockReturnValueOnce(late.promise)
+        const stale = Promise.allSettled([session.imageUrl(id, true, owner.signal), session.imageUrl(id)])
+        const before = queued ? [[false]] : [[false], [true]]
+        expect(request.mock.calls).toEqual(before)
+        expect(session.storedError(id)).toBeUndefined()
+        if (event === 'message') session.applyEvent({ type: 'message', message: { ...message } })
+        if (event === 'part') {
+          session.applyEvent({ type: 'part', message_id: message.id, index: 1, part: message.parts[1]! })
+        }
+        if (event === 'removed') session.applyEvent({ type: 'removed', message_id: message.id })
+        if (event === 'invalidate') session.invalidateStoredImages()
+        if (event === 'dispose') {
+          session.dispose()
+          fresh = chatSessionWith(queue.api)
+          await fresh.attach(true)
+        }
+        expect(session.storedError(id)).toBeUndefined()
+        const load = () => Promise.allSettled([fresh.imageUrl(id, false, viewer().signal)])
+        const replacement = event === 'removed' ? undefined : load()
+        old.abort()
+        owner.abort()
+        expect(request.mock.calls).toEqual(before)
+        await drain()
+        const expected = [{ status: 'fulfilled', value: link('b').url }]
+        if (replacement) expect(await replacement).toEqual(expected)
+        if (!queued && (event === 'part' || event === 'invalidate')) {
+          late.reject(new RefError('damaged', 'attachment_damaged'))
+        } else late.resolve(link('a'))
+        expect((await stale).map(({ status }) => status)).toEqual(['rejected', 'rejected'])
+        if (event === 'removed') {
+          expect(session.storedUrl(id)).toBeUndefined()
+          expect(session.storedError(id)).toBeUndefined()
+          await session.resync()
+          expect(await load()).toEqual(expected)
+        }
+        expect(request.mock.calls).toEqual([...before, [false]])
+        expect(session.storedError(id)).toBeUndefined()
+        expect(fresh.storedError(id)).toBeUndefined()
+        expect(fresh.storedUrl(id)).toBe(link('b').url)
+        if (fresh !== session) expect(session.storedUrl(id)).toBeUndefined()
+      } finally {
+        late.resolve(link())
+        if (fresh !== session) fresh.dispose()
+        queue.dispose()
+      }
+    })
   })
 
   it('allows live observer attachments but blocks previews and enforces their lower size limit', async () => {
