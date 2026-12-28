@@ -41,6 +41,9 @@ pub enum Reply {
     StatusWithHeaders(u16, Vec<(String, String)>, String),
     /// 200 OK SSE stream carrying a single `{"error": ...}` chunk.
     StreamError(Value),
+    RawSse(String),
+    /// Pause before writing even the headers; unlike Hang, no partial answer exists.
+    BeforeFirst(Arc<tokio::sync::Notify>),
     /// Send one text delta then stall (for abort tests).
     Hang(String),
 }
@@ -55,11 +58,15 @@ pub struct Mock {
     pub url: String,
     /// Bodies of all non-title requests, in arrival order.
     pub bodies: Arc<Mutex<Vec<Value>>>,
+    titles: Arc<Mutex<Vec<Value>>>,
 }
 
 impl Mock {
     pub fn bodies(&self) -> Vec<Value> {
         self.bodies.lock().unwrap().clone()
+    }
+    pub fn titles(&self) -> Vec<Value> {
+        self.titles.lock().unwrap().clone()
     }
     pub fn count(&self) -> usize {
         self.bodies.lock().unwrap().len()
@@ -100,6 +107,8 @@ fn sse(reply: &Reply) -> String {
             s.push_str(&chunk(json!({"error": err})));
             return s;
         }
+        Reply::RawSse(data) => return data.clone(),
+        Reply::BeforeFirst(_) => return String::new(),
         Reply::Status(..) | Reply::StatusWithHeaders(..) | Reply::Hang(_) => {}
     }
     s.push_str(&chunk(
@@ -133,6 +142,8 @@ pub async fn mock(handler: Handler) -> Mock {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
     let b2 = bodies.clone();
+    let titles: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let title_requests = titles.clone();
     tokio::spawn(async move {
         loop {
             let (mut sock, _) = match listener.accept().await {
@@ -145,6 +156,7 @@ pub async fn mock(handler: Handler) -> Mock {
             };
             let handler = handler.clone();
             let bodies = b2.clone();
+            let titles = title_requests.clone();
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let mut tmp = [0u8; 8192];
@@ -179,6 +191,7 @@ pub async fn mock(handler: Handler) -> Mock {
                 }
                 let body: Value = serde_json::from_slice(&buf[header_end..]).unwrap_or(Value::Null);
                 let reply = if is_title(&body) {
+                    titles.lock().unwrap().push(body);
                     Reply::Tools(vec![tool(
                         "call_title",
                         ref_server::title::TITLE_TOOL_NAME,
@@ -191,6 +204,15 @@ pub async fn mock(handler: Handler) -> Mock {
                         b.len() - 1
                     };
                     handler(n, &body)
+                };
+                let reply = if let Reply::BeforeFirst(gate) = reply {
+                    tokio::select! {
+                        _ = gate.notified() => Reply::Text("ok".into()),
+                        _ = sock.read(&mut tmp) => return,
+                        _ = tokio::time::sleep(TIMEOUT) => panic!("first frame gate timed out"),
+                    }
+                } else {
+                    reply
                 };
                 match reply {
                     Reply::Status(code, text) => {
@@ -242,7 +264,11 @@ pub async fn mock(handler: Handler) -> Mock {
             });
         }
     });
-    Mock { url, bodies }
+    Mock {
+        url,
+        bodies,
+        titles,
+    }
 }
 
 pub fn config(base_url: &str) -> Config {
@@ -362,7 +388,7 @@ pub async fn session(
         },
     )
     .await
-    .unwrap()
+    .unwrap_or_else(|_| panic!("test session creation failed"))
 }
 
 /// Set-up of a turn test: a mock with `handler`, a hub with the default config and a
@@ -412,9 +438,9 @@ pub async fn wait_idle(s: &Arc<Session>) {
         if start.elapsed() > IDLE_TIMEOUT {
             let st = s.lock();
             panic!(
-                "timed out waiting for: session idle (status={:?}, last_error={:?}, msgs={}, queue={})",
-                st.info.status,
-                st.info.last_error,
+                "timed out waiting for: session idle (status={:?}, has_error={}, msgs={}, queue={})",
+                std::mem::discriminant(&st.info.status),
+                st.info.last_error.is_some(),
                 st.messages.len(),
                 st.queue.len(),
             );
@@ -439,14 +465,16 @@ pub async fn attached_conn(hub: &Arc<Hub>, s: &Arc<Session>) -> Arc<Conn> {
         limit: None,
         goal: None,
     };
-    ref_server::api::handle(hub, &conn, attach).await.unwrap();
+    call(hub, &conn, attach).await;
     conn.out.drain();
     conn
 }
 
 /// Sends `req` through the API and returns its result; panics on an error.
 pub async fn call(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Value {
-    ref_server::api::handle(hub, conn, req).await.unwrap()
+    ref_server::api::handle(hub, conn, req)
+        .await
+        .unwrap_or_else(|_| panic!("unexpected test API failure"))
 }
 
 pub fn undo_request(s: &Session, message_id: Option<String>) -> Request {

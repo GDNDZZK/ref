@@ -78,7 +78,7 @@ async fn markdown_preview_is_bound_to_finished_text() {
         st.messages.clear();
         st.window_start_seq = msgs.len() as u64;
     }
-    assert_eq!(call(&hub, &conn, preview()).await, image);
+    assert!(call(&hub, &conn, preview()).await == image);
     s.lock().window_start_seq = 0;
     unbound(preview()).await;
     s.lock().messages = msgs.clone();
@@ -1169,7 +1169,7 @@ async fn remove_queued_message_before_delivery() {
     let r = call(&hub, &conn, remove(&id)).await;
     assert_eq!(r["removed"], true);
     assert_eq!(r["text"], "withdrawn while busy");
-    assert_eq!(r["images"], json!([]));
+    assert!(r["images"] == json!([]));
     assert!(s.lock().queue.is_empty());
     let snap = call(&hub, &conn, attach).await;
     assert_eq!(snap["snapshot"]["queued"], json!([]));
@@ -1340,7 +1340,7 @@ async fn manual_compaction_never_shows_busy_since_while_idle() {
             i.busy_since.is_some(),
             !i.status.is_idle(),
             "status {:?} with busy_since {:?}",
-            i.status,
+            std::mem::discriminant(&i.status),
             i.busy_since
         );
     }
@@ -2136,6 +2136,53 @@ async fn user_abort_restarts_when_spawn_task_is_queued() {
 // rather than queuing. Keep independent fixtures out of one another's slots.
 static ATTACHMENT_FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+const ECHO_MARKER: &str = "private-echo-b7d259cf";
+
+fn private_needles(hub: &Hub, image: &ImageData) -> Vec<String> {
+    use sha2::{Digest, Sha256};
+
+    let path = original_path(hub, image);
+    let uri = reqwest::Url::from_file_path(&path).unwrap();
+    let hash = format!("{:x}", Sha256::digest(STANDARD.decode(&image.data).unwrap()));
+    let mut needles = vec![
+        path.to_string_lossy().into_owned(),
+        uri.to_string(),
+        hash.clone(),
+        hash[4..].to_owned(),
+        image.data.clone(),
+        ECHO_MARKER.into(),
+    ];
+    const FRAGMENT: usize = 16;
+    for value in [&hash, &image.data] {
+        let last = value.len() - FRAGMENT;
+        for start in [0, last / 2, last] {
+            needles.push(value[start..start + FRAGMENT].into());
+        }
+    }
+    needles
+}
+
+fn assert_private(text: &str, needles: &[String]) {
+    use percent_encoding::percent_decode_str;
+
+    let decoded = percent_decode_str(text).decode_utf8_lossy();
+    let normalized = decoded
+        .replace("\\/", "/")
+        .replace("\\\\", "\\")
+        .replace('\\', "/");
+    assert!(!normalized.contains("blob:v1:"), "private reference");
+    assert!(!normalized.contains("file:///"), "private URI");
+    for needle in needles {
+        let escaped = json!(needle).to_string();
+        let escaped = &escaped[1..escaped.len() - 1];
+        assert!(!text.contains(escaped), "escaped private material");
+        assert!(
+            !normalized.contains(&needle.replace('\\', "/")),
+            "private material"
+        );
+    }
+}
+
 fn vision_config(m: &Mock) -> ref_config::Config {
     let mut cfg = config(&m.url);
     cfg.providers
@@ -2188,7 +2235,10 @@ fn check_original(hub: &Hub, s: &Arc<Session>, original: &ImageData) {
     let path = original_path(hub, original);
     assert!(std::fs::read(path).unwrap() == bytes);
     let live = messages(s);
-    let saved = hub.store.load(&s.id).unwrap();
+    let saved = hub
+        .store
+        .load(&s.id)
+        .unwrap_or_else(|_| panic!("saved history unavailable"));
     for history in [&live, &saved.messages] {
         let images = history[0].prompt_images();
         let image = &images[0].image;
@@ -2263,7 +2313,7 @@ async fn attachment_request_only() {
             }
             assert!(vision || lines.next().is_none());
         }
-        assert_eq!(messages(&s)[2].raw_text(), text);
+        assert!(messages(&s)[2].raw_text() == text);
         let stored = serde_json::to_string(&s.persisted().messages).unwrap();
         assert!(!stored.contains("file:///"));
 
@@ -2372,7 +2422,7 @@ async fn queued_attachment_restore_race() {
     let release = hold_queue(&hub, &s);
     let req = image_prompt(&s, "queued", std::slice::from_ref(&img));
     let r = call(&hub, &conn, req).await;
-    assert_eq!(r["queued"], true);
+    assert!(r["queued"] == true);
     let mid = r["message_id"].as_str().unwrap();
     let remove = Request::RemoveQueued {
         session_id: s.id.clone(),
@@ -2396,7 +2446,7 @@ async fn queued_attachment_restore_race() {
         .filter(|body| body.to_string().contains(&img.data))
         .count();
     assert_eq!(sent, delivered);
-    assert_eq!(call(&hub, &conn, remove).await["removed"], false);
+    assert!(call(&hub, &conn, remove).await["removed"] == false);
 }
 
 // Only ever used on generated fixtures inside this test's private data dir.
@@ -2461,12 +2511,12 @@ async fn missing_attachment_preserves_history_and_queue() {
             undo_request(&a, Some(mid.into())),
             withdraw.clone(),
         ] {
-            let err = ref_server::api::handle(&hub, &conn, req).await.unwrap_err();
-            assert_eq!(err.code, Some(code));
+            let result = ref_server::api::handle(&hub, &conn, req).await;
+            assert!(matches!(result, Err(e) if e.code == Some(code)));
         }
         assert_eq!(messages(&a).len(), before);
-        assert_eq!(messages(&a)[0].raw_text(), text);
-        assert_eq!(b.lock().queue[0].id, qid);
+        assert!(messages(&a)[0].raw_text() == text);
+        assert!(b.lock().queue[0].id == qid);
         // A pre-upgrade inline image must survive independently of the depot.
         let old = ref_server::session::user_message(
             MessageSource::Human,
@@ -2624,10 +2674,16 @@ async fn frontends_get_image_stubs_and_undo_returns_the_bytes() {
     assert!(events.contains("image/png"), "image stubs are still sent");
     assert!(!events.contains(&pasted.data) && !events.contains(&tool_img.data));
     assert!(!events.contains("blob:v1:") && !events.contains("file:///"));
+    let needles = private_needles(&hub, &pasted);
+    assert_private(&events, &needles);
+    wait_until("title request", TIMEOUT, || !m.titles().is_empty()).await;
+    let titles = m.titles();
+    assert_eq!(titles.len(), 1);
+    assert_private(&titles[0].to_string(), &needles);
     let snap = call(&hub, &conn, attach_request(&s, None)).await;
     // Stubs carry an id (and the decoded size); GetImage returns the bytes.
-    let msgs: Vec<ref_proto::Message> =
-        serde_json::from_value(snap["snapshot"]["messages"].clone()).unwrap();
+    let msgs: Vec<ref_proto::Message> = serde_json::from_value(snap["snapshot"]["messages"].clone())
+        .unwrap_or_else(|_| panic!("invalid test snapshot"));
     let stubs: Vec<ref_proto::ImageData> = msgs
         .iter()
         .flat_map(|m| m.parts.iter())
@@ -2650,8 +2706,8 @@ async fn frontends_get_image_stubs_and_undo_returns_the_bytes() {
     };
     for (stub, data) in stubs.iter().zip([&pasted.data, &tool_img.data]) {
         let r = call(&hub, &conn, get(stub.id.as_deref().unwrap())).await;
-        assert_eq!(r["image"]["data"], data.as_str());
-        assert_eq!(r["image"]["mime"], "image/png");
+        assert!(r["image"]["data"] == data.as_str());
+        assert!(r["image"]["mime"] == "image/png");
     }
     assert!(
         ref_server::api::handle(&hub, &conn, get("nonsense"))
@@ -2677,9 +2733,9 @@ async fn frontends_get_image_stubs_and_undo_returns_the_bytes() {
     let r = call(&hub, &conn, get(stubs[0].id.as_deref().unwrap())).await;
     assert!(r["image"] == json!(pasted));
     let r = call(&hub, &conn, get(stubs[1].id.as_deref().unwrap())).await;
-    assert_eq!(r["image"]["data"], tool_img.data.as_str());
+    assert!(r["image"]["data"] == tool_img.data.as_str());
     let r = call(&hub, &conn, attach_request(&s, None)).await;
-    assert_eq!(r["snapshot"]["info"]["id"], s.id.as_str());
+    assert!(r["snapshot"]["info"]["id"] == s.id.as_str());
     let s = hub.session(&s.id).expect("live again");
     // A stub sent back as a prompt image is rejected.
     let stub = ref_proto::ImageData {
@@ -2700,11 +2756,8 @@ async fn frontends_get_image_stubs_and_undo_returns_the_bytes() {
     assert!(e.is_err());
     // Undo returns the prompt with its image bytes.
     let r = call(&hub, &conn, undo_request(&s, None)).await;
-    assert_eq!(r["text"], "look [Image 1]");
-    assert_eq!(
-        r["images"],
-        json!([{"mime": "image/png", "data": pasted.data}])
-    );
+    assert!(r["text"] == "look [Image 1]");
+    assert!(r["images"] == json!([{"mime": "image/png", "data": pasted.data}]));
 }
 
 #[tokio::test]
@@ -3155,7 +3208,7 @@ async fn active_window_range_paging_get_image_and_cross_compaction_undo() {
         },
     )
     .await;
-    assert_eq!(img["image"]["data"], img_b64);
+    assert!(img["image"]["data"] == img_b64);
 
     // Undo a message before window_start_seq reloads previous window cleanly.
     let undone = call(
@@ -3422,7 +3475,7 @@ async fn compaction_streams_deltas_exposes_retry_status_and_finishes_cleanly() {
         .collect();
     assert!(
         resets.len() >= 2,
-        "expected reset on initial attempt and retry: {evs:#?}"
+        "expected reset on initial attempt and retry"
     );
     assert!(evs.iter().any(|e| matches!(
         e,
@@ -3443,7 +3496,7 @@ async fn compaction_streams_deltas_exposes_retry_status_and_finishes_cleanly() {
             _ => None,
         })
         .collect();
-    assert_eq!(streamed_text, "Goal: compacted summary");
+    assert!(streamed_text == "Goal: compacted summary");
     assert!(
         evs.iter()
             .any(|e| matches!(e, SessionEvent::CompactionStream { done: true, .. }))
