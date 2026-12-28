@@ -1,0 +1,154 @@
+{
+  "tag": "v0.3.0-rc.10",
+  "name": "v0.3.0-rc.10",
+  "published_at": "2026-12-28T07:51:41Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.3.0-rc.10",
+  "body": "# ref 0.3.0-rc.10\n\nChanges since `v0.3.0-rc.9`:\n\n- **Offer to restore the sessions open when the backend stopped (`ref`, `ref-server`, `ref-gui`, `ref-web`).**\n  - After a crash, a power loss, or `ref-server --stop`, the next start offers to bring back every session that was open. The TUI shows a line above the input box (`/restore` / `/restore ignore`); the GUI and Web UI show a card under *Running* in the sidebar.\n  - **Restore** brings back all offered sessions. One that was working, waiting for a question or a permission, or holding queued prompts gets a reminder and starts a new turn. Tool calls that were cut off appear as cancelled and are not rerun; the reminder tells the model they may have partly run. Idle sessions only come back.\n  - **Ignore** leaves them in history. Opening or creating any session ends the offer too.\n  - After a restore, a window with nothing open shows the session that was in front when the backend stopped.\n- **Split view groups related tiles and keeps them adjacent (`ref`, `ref-gui`, `ref-web`).**\n  - Tiles are ordered by task tree: the sessions one root task spawned stay together, a parent comes before its children.\n  - Odd rows run left to right and even rows right to left, so neighbours in that order are also next to each other on screen.\n- **Fixed popups in the GUI letting a click through to the controls beneath (`ref-gui`).**\n  - Clicking outside an open dropdown, menu, or the composer's context menu no longer also hits the button under it, such as *Save* or *Discard* in the settings dialog.\n  - Popups no longer dim the window, and close without a fade. Clicking inside the field of an open editable dropdown closes the dropdown first.\n  - An editable dropdown that matches no option closes instead of staying open as an invisible overlay.\n- **Fixed mouse drags inside a split-view tile scrolling the whole grid (`ref-gui`).**\n  - Dragging a tile's scrollbar, or anything else in a tile, no longer moves the grid when the grid can scroll.\n\n---\n\n# ref 0.3.0-rc.10（简体中文）\n\n相比 `v0.3.0-rc.9` 的本次改动：\n\n- **恢复后端停止时打开的会话（`ref`、`ref-server`、`ref-gui`、`ref-web`）。**\n  - 崩溃、断电或 `ref-server --stop` 之后，下次启动会提议恢复当时打开的所有会话。TUI 在输入框上方显示一行（`/restore` / `/restore ignore`）；GUI 和 WebUI 在侧边栏“运行中”下方显示卡片。\n  - **恢复**会带回全部提议的会话。当时正在干活、等待提问或授权、或有排队消息的会话会收到一条提醒并开始新一轮。被打断的工具调用显示为已取消，不会重跑；提醒里告诉模型它们可能已执行了一部分。空闲会话只是回到侧边栏。\n  - **忽略**则把它们留在历史里。打开或新建任何会话同样会结束这次提议。\n  - 恢复后，没有打开会话的窗口会显示后端停止时最前面的那个会话。\n- **分屏视图把相关分块排在一起（`ref`、`ref-gui`、`ref-web`）。**\n  - 分块按任务树排序：同一个根任务派生的会话排在一起，父会话在子会话之前。\n  - 单数行从左到右，双数行从右到左，顺序上相邻的分块在屏幕上也挨着。\n- **修复 GUI 弹层的点击穿透到下方控件（`ref-gui`）。**\n  - 打开的下拉框、菜单和输入框右键菜单外部的点击，不再同时点中下面的按钮（例如设置对话框里的“保存”“放弃”）。\n  - 弹层不再把窗口压暗，关闭时不再淡出。可编辑下拉框开着时，点它的输入框会先关闭下拉框。\n  - 可编辑下拉框没有匹配项时会关闭，不再留下一个看不见的遮挡层。\n- **修复分屏分块内按住鼠标拖动会滚动整个网格（`ref-gui`）。**\n  - 网格可滚动时，拖动分块的滚动条或分块里的其他内容不再带动网格。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.3.0-rc.10-aarch64-apple-darwin.tar.gz",
+      "size": 74253379,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.10/ref-all-v0.3.0-rc.10-aarch64-apple-darwin.tar.gz",
+      "sha256": "111e262754055e34b2cad813b135f33333319b245df859ec8a1f8b3cd021e646"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.10-aarch64-pc-windows-msvc.zip",
+      "size": 65397551,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.10/ref-all-v0.3.0-rc.10-aarch64-pc-windows-msvc.zip",
+      "sha256": "fce8f2f93d95c3bc25d09875edff68ee23b7fe05ad48c78c3bbededaffcbcf91"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.10-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 80105312,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.10/ref-all-v0.3.0-rc.10-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "05871a38ba7db2c3ab635a5b2314f37200a0b17b096c25d2936edb42c3bc2ff0"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.10-x86_64-apple-darwin.tar.gz",
+      "size": 76152694,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.10/ref-all-v0.3.0-rc.10-x86_64-apple-darwin.tar.gz",
+      "sha256": "f1caba3514d2653a4e2c82a37c1992b68911701b8e652c18b138557348f3f171"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.10-x86_64-pc-windows-msvc.zip",
+      "size": 63480667,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.10/ref-all-v0.3.0-rc.10-x86_64-pc-windows-msvc.zip",
+      "sha256": "02b7e73ae45b50a26b2135b76def383a4a7bf4dfff4e1a4da0332dfaf8ae10cb"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.10-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 81248789,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.10/ref-all-v0.3.0-rc.10-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "f04396af734ddb3a50dae7efb18685e6510500cd353f1c50587bfe33b95b98f2"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.10-aarch64-apple-darwin.tar.gz",
+      "size": 62411714,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.10/ref-gui-v0.3.0-rc.10-aarch64-apple-darwin.tar.gz",
+      "sha256": "a66c1e05ddd92ee323a3e601619de8bfbee7a6640ef40f1e6f154681d617d3a3"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.10-aarch64-pc-windows-msvc.zip",
+      "size": 54116711,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.10/ref-gui-v0.3.0-rc.10-aarch64-pc-windows-msvc.zip",
+      "sha256": "513edf20f6cbba85498f46f4edd42ac6b3f092d7decfebe5ddb6e7f0f8d00eb9"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.10-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 67934394,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.10/ref-gui-v0.3.0-rc.10-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "5ad52f333b184c104fcdaf1d8f6bd256d7e977dec3de5f23cdbdfddac1760149"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.10-x86_64-apple-darwin.tar.gz",
+      "size": 64147840,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.10/ref-gui-v0.3.0-rc.10-x86_64-apple-darwin.tar.gz",
+      "sha256": "bfb8798f606499578750e0d13c144744c5ac16eac6090def32d044b2707de13e"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.10-x86_64-pc-windows-msvc.zip",
+      "size": 51929950,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.10/ref-gui-v0.3.0-rc.10-x86_64-pc-windows-msvc.zip",
+      "sha256": "cb3d7ab53ef0529793fe1594d5f148e462f2eb6ac10c6c7e2013c484e16be2fa"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.10-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 68590726,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.10/ref-gui-v0.3.0-rc.10-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "910b8a28c29355b012cde5a8ac06169ddda73ed71b85dd5fbd95c0a51c547a4b"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.10-aarch64-apple-darwin.tar.gz",
+      "size": 15648454,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.10/ref-tui-v0.3.0-rc.10-aarch64-apple-darwin.tar.gz",
+      "sha256": "782f4fff6156663c0ea05425d0787ac45cc52fef967e6c7750ca08f206e34912"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.10-aarch64-pc-windows-msvc.zip",
+      "size": 15229321,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.10/ref-tui-v0.3.0-rc.10-aarch64-pc-windows-msvc.zip",
+      "sha256": "4bf0663331a3d9de0b744122f2b4d10e764497817329dcb207568ba3032a6fa8"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.10-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 16268127,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.10/ref-tui-v0.3.0-rc.10-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "644990a7238e164514069dadaa92cf7b1dcfbf43fe751b3ff0a5e9e30d09ee50"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.10-x86_64-apple-darwin.tar.gz",
+      "size": 16398605,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.10/ref-tui-v0.3.0-rc.10-x86_64-apple-darwin.tar.gz",
+      "sha256": "08ce9d6a961fc9c40cab4859061c772e1c60d22d0632edd4378c4a072b7492cd"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.10-x86_64-pc-windows-msvc.zip",
+      "size": 16143763,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.10/ref-tui-v0.3.0-rc.10-x86_64-pc-windows-msvc.zip",
+      "sha256": "2bc3dce807f94cfa9a8a10f0f52d14eb59ce39d128c95c67d9a9ead86ea61ff2"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.10-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 17209253,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.10/ref-tui-v0.3.0-rc.10-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "4c53d4488d90873b9c536c16fafd63d4331233132d6b48e9793c82896d4aa445"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.10-aarch64-apple-darwin.tar.gz",
+      "size": 19860156,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.10/ref-web-v0.3.0-rc.10-aarch64-apple-darwin.tar.gz",
+      "sha256": "51c76e19518da9ecc7844d99f6072eaddee05275e1b557cbcad7ae992c7783c8"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.10-aarch64-pc-windows-msvc.zip",
+      "size": 19555941,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.10/ref-web-v0.3.0-rc.10-aarch64-pc-windows-msvc.zip",
+      "sha256": "7ad578d1d764bec00cb66d658ebd3458fb2bd8007d082c91fd854376dbb8a26b"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.10-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 20208445,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.10/ref-web-v0.3.0-rc.10-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "06ba131051f635be45dd68acaa7b8c89e6960f0b6b2828d5b4d96a74c3ddd92e"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.10-x86_64-apple-darwin.tar.gz",
+      "size": 20765882,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.10/ref-web-v0.3.0-rc.10-x86_64-apple-darwin.tar.gz",
+      "sha256": "a4b9b467d5529fdc1ece1b7ed21e2d185a80fe39e5a44a01c5773e85c4215299"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.10-x86_64-pc-windows-msvc.zip",
+      "size": 20303616,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.10/ref-web-v0.3.0-rc.10-x86_64-pc-windows-msvc.zip",
+      "sha256": "6d63cbe9c126135dcdaa6b7967d011355f2c8994138d3b0799088d01dfc37718"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.10-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 21162975,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.10/ref-web-v0.3.0-rc.10-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "b852395f9d6e57135491842560cf2d79ca2c3b82a8445a53c5d74bf0f0d6e368"
+    }
+  ]
+}
