@@ -1427,9 +1427,11 @@ async function save(continueAfter = false): Promise<void> {
     } catch (error) {
       if (error instanceof RefError) {
         const code = error.code
-        if (code === 'config_stale' || code === 'config_commit_unknown' || code === 'config_unavailable') {
+        if (code === 'config_unavailable') {
+          if (!disposed) verifyBeforeWriting.value = true
           throw error
         }
+        if (code === 'config_stale' || code === 'config_commit_unknown') throw error
         const refusal = !code || ['config_conflict', 'config_trust_required', 'invalid_reset'].includes(code)
         if (error instanceof RefResponseError && refusal) throw error
       }
