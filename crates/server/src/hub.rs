@@ -506,11 +506,48 @@ struct IdleState {
     generation: u64,
 }
 
+const SESSION_DELETING: &str = "Session deletion is in progress. Please retry.";
+
+#[derive(Default)]
+struct SessionIndex {
+    live: BTreeMap<String, Arc<Session>>,
+    deleting: HashSet<String>,
+    epoch: Arc<()>,
+}
+
+impl SessionIndex {
+    fn loadable(&self, id: &str) -> Result<Option<Arc<Session>>, String> {
+        if self.deleting.contains(id) {
+            return Err(SESSION_DELETING.into());
+        }
+        Ok(self.live.get(id).cloned())
+    }
+
+    fn insert(&mut self, s: Arc<Session>) {
+        self.live.insert(s.id.clone(), s);
+        self.epoch = Arc::new(());
+    }
+}
+
+/// Blocks reload from before close until the database delete finishes.
+pub(crate) struct DeleteLease {
+    hub: Arc<Hub>,
+    sid: String,
+}
+
+impl Drop for DeleteLease {
+    fn drop(&mut self) {
+        let mut index = lock(&self.hub.sessions);
+        index.deleting.remove(&self.sid);
+        index.epoch = Arc::new(());
+    }
+}
+
 pub struct Hub {
     pub opts: HubOptions,
     pub store: Store,
     pub mcp: McpManager,
-    sessions: Mutex<BTreeMap<String, Arc<Session>>>,
+    sessions: Mutex<SessionIndex>,
     conns: Mutex<HashMap<u64, Arc<Conn>>>,
     next_conn: AtomicU64,
     next_run: AtomicU64,
@@ -546,7 +583,7 @@ impl Hub {
             store: Store::new(opts.data_dir.clone()),
             opts,
             mcp: McpManager::default(),
-            sessions: Mutex::new(BTreeMap::new()),
+            sessions: Mutex::new(SessionIndex::default()),
             conns: Mutex::new(HashMap::new()),
             next_conn: AtomicU64::new(1),
             next_run: AtomicU64::new(1),
@@ -744,28 +781,78 @@ impl Hub {
     // ----- sessions -----
 
     pub fn session(&self, id: &str) -> Option<Arc<Session>> {
-        lock(&self.sessions).get(id).cloned()
+        lock(&self.sessions).live.get(id).cloned()
     }
 
     pub fn sessions(&self) -> Vec<Arc<Session>> {
-        lock(&self.sessions).values().cloned().collect()
+        lock(&self.sessions).live.values().cloned().collect()
     }
 
+    /// Take before the first live lookup, not after reading the database.
+    pub(crate) fn load_epoch(&self) -> Arc<()> {
+        lock(&self.sessions).epoch.clone()
+    }
+
+    pub(crate) fn loadable_session(&self, id: &str) -> Result<Option<Arc<Session>>, String> {
+        lock(&self.sessions).loadable(id)
+    }
+
+    /// The caller holds its private candidate's lock. Only the winner notifies after unlock.
+    pub(crate) fn install_loaded(
+        &self,
+        s: Arc<Session>,
+        ticket: &Arc<()>,
+    ) -> Result<Arc<Session>, String> {
+        let mut index = lock(&self.sessions);
+        if let Some(live) = index.loadable(&s.id)? {
+            return Ok(live);
+        }
+        if !Arc::ptr_eq(ticket, &index.epoch) {
+            return Err("Session list changed during load. Please retry.".into());
+        }
+        index.insert(s.clone());
+        Ok(s)
+    }
+
+    pub(crate) fn begin_delete(self: &Arc<Self>, sid: &str) -> Result<DeleteLease, String> {
+        let mut index = lock(&self.sessions);
+        if !index.deleting.insert(sid.to_owned()) {
+            return Err(SESSION_DELETING.into());
+        }
+        index.epoch = Arc::new(());
+        Ok(DeleteLease {
+            hub: self.clone(),
+            sid: sid.to_owned(),
+        })
+    }
+
+    /// Fresh IDs only. Database loads must use `install_loaded`.
     pub(crate) fn insert_session(&self, s: Arc<Session>) {
-        lock(&self.sessions).insert(s.id.clone(), s);
+        lock(&self.sessions).insert(s);
+        self.session_installed();
+    }
+
+    pub(crate) fn session_installed(&self) {
         self.mark_dirty();
         self.last_open.dismiss(self);
     }
 
     pub fn remove_session(&self, id: &str) -> Option<Arc<Session>> {
-        let r = lock(&self.sessions).remove(id);
+        let removed = {
+            let mut index = lock(&self.sessions);
+            let removed = index.live.remove(id);
+            if removed.is_some() {
+                index.epoch = Arc::new(());
+            }
+            removed
+        };
         for c in self.conns() {
             let mut st = c.lock();
             st.fg.remove(id);
             st.watch.remove(id);
         }
         self.mark_dirty();
-        r
+        removed
     }
 
     pub fn infos(&self) -> Vec<SessionInfo> {
