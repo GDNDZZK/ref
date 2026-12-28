@@ -5243,6 +5243,14 @@ void TestMainWindow::markdownPreviewRestoresAnswerEditor()
 	QTRY_VERIFY(window->isActive());
 	auto* pane = findByTypePrefix(window->contentItem(), "SessionPane");
 	QVERIFY(pane);
+	QPointer<QQuickItem> prose;
+	const auto pictureReady = [&] {
+		prose = findItem(pane, [](QQuickItem* item) { return item->property("markdownSource").toString() == u"![picture](abc)"; });
+		auto* doc = prose ? prose->findChild<MarkdownDocument*>() : nullptr;
+		return doc && !doc->previewsPending() && doc->imageActions().size() == 2;
+	};
+	QTRY_VERIFY(pictureReady());
+
 	const QJsonObject option{{u"label"_s, u"Alpha"_s}, {u"description"_s, u"First"_s}, {u"default"_s, true}};
 	const QJsonObject question{{u"header"_s, u"Test"_s}, {u"question"_s, u"Choose?"_s}, {u"options"_s, QJsonArray{option}},
 	                           {u"multiple"_s, false}, {u"custom"_s, true}};
@@ -5250,25 +5258,69 @@ void TestMainWindow::markdownPreviewRestoresAnswerEditor()
 	                          {u"questions"_s, QJsonArray{question}}, {u"time"_s, 1}});
 	auto* prompt = f.workspace->current()->question();
 	QTRY_VERIFY(prompt->isActive());
+	QTRY_COMPARE(prompt->callId(), u"custom"_s);
+	QTRY_VERIFY(f.workspace->current()->answerKeysActive());
+	auto* dock = findItem(pane, [](QQuickItem* item) { return item->objectName() == u"sessionDock"_s; });
+	auto* viewport = findItem(dock, [](QQuickItem* item) { return item->objectName() == u"questionViewport"_s; });
+	QVERIFY(dock && viewport);
 	const auto customRow = [pane] {
 		return findItem(pane, [](QQuickItem* item) {
 			return QByteArray(item->metaObject()->className()).startsWith("QuestionRow") && item->property("custom").toBool();
 		});
 	};
-	QTRY_VERIFY(customRow() && customRow()->isVisible() && customRow()->height() > 0);
-	const QPoint point = customRow()->mapToScene(customRow()->boundingRect().center()).toPoint();
+	const auto center = [](QQuickItem* item) { return item->mapToScene(item->boundingRect().center()); };
+	const auto clickableRow = [&]() -> QQuickItem* {
+		auto* item = customRow();
+		if(!item || !item->isVisible() || !item->isEnabled() || item->width() <= 0 || item->height() <= 0
+		   || item->property("busy").toBool() || item->property("readOnly").toBool())
+			return nullptr;
+		const QPointF point = center(item).toPoint();
+		for(auto* target : {item, viewport, dock, pane, window->contentItem()})
+		{
+			if(!target->contains(target->mapFromScene(point)))
+				return nullptr;
+		}
+		return item;
+	};
+
+	// The card requests reveal after layout. Sample consecutive frames, not repeated polls in one frame.
+	QPointer<QQuickItem> row;
+	{
+		QPointF previous;
+		bool stable = false;
+		QObject frameObserver;
+		connect(window, &QQuickWindow::afterAnimating, &frameObserver, [&] {
+			auto* current = clickableRow();
+			const QPointF point = current ? center(current) : QPointF();
+			stable = current && row == current && previous == point;
+			row = current;
+			previous = point;
+		});
+		const auto ready = [&] {
+			if(stable && row && row == clickableRow() && center(row) == previous)
+				return true;
+			window->update();
+			return false;
+		};
+		QTRY_VERIFY2(ready(), qPrintable(u"Custom row not stable in view; dock scrollable=%1"_s.arg(dock->property("scrollable").toBool())));
+	}
+	QSignalSpy activated(row.data(), SIGNAL(activated()));
+	QVERIFY(activated.isValid());
+	const QPoint point = center(row).toPoint();
+	const bool scrollable = dock->property("scrollable").toBool();
 	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, point);
+	QTRY_VERIFY2(activated.size() == 1, qPrintable(u"Custom row activations=%1 at (%2,%3); dock scrollable=%4"_s
+	                                                .arg(activated.size()).arg(point.x()).arg(point.y()).arg(scrollable)));
 	QTRY_VERIFY(prompt->isEditing());
-	QPointer<QQuickItem> editor = findByTypePrefix(customRow(), "QQuickTextInput");
-	QTRY_VERIFY(editor && editor->hasActiveFocus());
+	// startCustom() can rebuild the row; keep the resulting editor through the preview.
+	QPointer<QQuickItem> editor;
+	QTRY_VERIFY([&] {
+		editor = findByTypePrefix(customRow(), "QQuickTextInput");
+		return editor && editor->hasActiveFocus();
+	}());
 	typeAsciiText(window, u"draft"_s);
 	QCOMPARE(editor->property("text").toString(), u"draft"_s);
-	QQuickItem* prose = nullptr;
-	QTRY_VERIFY([&] {
-		prose = findItem(pane, [](QQuickItem* item) { return item->property("markdownSource").toString() == u"![picture](abc)"; });
-		auto* doc = prose ? prose->findChild<MarkdownDocument*>() : nullptr;
-		return doc && !doc->previewsPending() && doc->imageActions().size() == 2;
-	}());
+	QTRY_VERIFY(pictureReady());
 	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, prose->mapToScene(QPointF(20, 25)).toPoint());
 	QTRY_VERIFY(pane->property("lightboxShowing").toBool());
 	auto* box = findByTypePrefix(pane, "Lightbox");
