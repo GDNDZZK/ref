@@ -82,11 +82,47 @@ function Assert-Publisher([string] $Path) {
 }
 
 function Assert-Compiler([string] $Path) {
-    Assert-Publisher $Path
-    $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
-    if ($version.FileVersionRaw.ToString(3) -cne '7.1.1') { throw 'ISCC 7.1.1 required' }
-    if (Get-ChildItem -LiteralPath (Split-Path -Parent $Path) -Force -Recurse -Filter 'is7z*.dll') {
+    if (![IO.Path]::IsPathFullyQualified($Path) -or [IO.Path]::GetFileName($Path) -ine 'ISCC.exe') {
+        throw 'Expected an absolute ISCC.exe path'
+    }
+    $directory = [IO.Path]::GetDirectoryName($Path)
+    foreach ($file in $Path, (Join-Path $directory 'ISCmplr.dll')) {
+        $item = [IO.FileInfo]::new($file)
+        if (!$item.Exists -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Expected a regular Inno Setup file: $($item.Name)"
+        }
+        try { Assert-Publisher $file } catch { throw "Invalid Inno Setup signature or publisher: $($item.Name)" }
+    }
+    if (Get-ChildItem -LiteralPath $directory -Force -Recurse -Filter 'is7z*.dll') {
         throw 'Enhanced archive libraries are forbidden in the basic compiler copy'
+    }
+
+    # --version reports the loaded engine version, not the ISCC front-end PE version.
+    $start = [Diagnostics.ProcessStartInfo]::new($Path)
+    $start.WorkingDirectory = $directory
+    $start.UseShellExecute = $false
+    $start.ArgumentList.Add('--version')
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    try { $run = [Diagnostics.Process]::Start($start) } catch { throw 'Cannot start ISCC version probe' }
+    try {
+        try {
+            $stdout = $run.StandardOutput.ReadToEndAsync()
+            $stderr = $run.StandardError.ReadToEndAsync()
+            # Include both pipe drains in the same deadline as process exit.
+            $tasks = [Threading.Tasks.Task[]]@($stdout, $stderr, $run.WaitForExitAsync())
+            $done = [Threading.Tasks.Task]::WaitAll($tasks, 30000)
+        } catch { throw 'Cannot read ISCC version probe' }
+        if (!$done) { throw 'ISCC version probe timed out' }
+        if ($run.ExitCode -ne 0) { throw 'ISCC version probe failed' }
+        if ($stderr.Result.Length -ne 0) { throw 'Unexpected stderr from ISCC version probe' }
+        if ($stdout.Result -cnotmatch '\A7\.1\.1(?:\r?\n)?\z') { throw 'ISCC engine 7.1.1 required' }
+    } finally {
+        try {
+            if (!$run.HasExited) { $run.Kill($true) }
+            $run.StandardOutput.Dispose()
+            $run.StandardError.Dispose()
+        } catch { throw 'Cannot clean up ISCC version probe' } finally { $run.Dispose() }
     }
 }
 
