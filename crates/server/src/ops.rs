@@ -2,7 +2,9 @@
 //! create / load / close / persist.
 
 use crate::hub::Hub;
-use crate::session::{Session, cancel_unfinished};
+use crate::session::{Session, SessionState, cancel_unfinished};
+use crate::store::TextBase;
+use crate::update::SessionEdit;
 use ref_config::Config;
 use ref_proto::{HistoryChange, ModelRef, SessionEvent, SessionGoal, SessionInfo, SessionStatus};
 use std::sync::Arc;
@@ -204,6 +206,7 @@ pub async fn create_session(
     let s = Session::new(info, Vec::new(), cfg, false, false);
     s.lock().model_explicit = model_explicit;
     hub.insert_session(s.clone());
+    watch_text_conflict(hub, &s);
     if has_goal {
         s.lock().force_persist = true;
         persist(hub, &s);
@@ -212,23 +215,63 @@ pub async fn create_session(
     Ok(s)
 }
 
+pub(crate) const SAVE_CONFLICT: &str =
+    "保存冲突，本次更改仅在内存。请先复制未保存内容，勿关闭或更新。";
+const SESSION_GONE: &str = "Session is no longer available.";
+
+fn registered(hub: &Hub, s: &Session) -> bool {
+    hub.session(&s.id).is_some_and(|now| std::ptr::eq(&*now, s))
+}
+
+fn watch_text_conflict(hub: &Arc<Hub>, s: &Arc<Session>) {
+    if !hub.store.needs_text_check() {
+        return;
+    }
+    let base = s.lock().text_base.clone();
+    let notice = base.wait_conflict();
+    let shutdown = hub.shutdown.clone();
+    let (hub, session, base) = (Arc::downgrade(hub), Arc::downgrade(s), Arc::downgrade(&base));
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            failed = notice => if !failed { return; },
+        }
+        let (Some(hub), Some(s), Some(base)) = (hub.upgrade(), session.upgrade(), base.upgrade())
+        else {
+            return;
+        };
+        let st = s.lock();
+        if registered(&hub, &s) && Arc::ptr_eq(&base, &st.text_base) && !hub.shutdown.is_cancelled() {
+            hub.emit(&s.id, SessionEvent::Error { text: SAVE_CONFLICT.into() });
+        }
+    });
+}
+
+fn loaded(hub: &Hub, s: Arc<Session>) -> Result<Arc<Session>, String> {
+    if s.lock().closed || !registered(hub, &s) {
+        return Err(SESSION_GONE.into());
+    }
+    Ok(s)
+}
+
 /// Live session by id, loading it from disk if necessary.
 pub async fn get_or_load(hub: &Arc<Hub>, id: &str) -> Result<Arc<Session>, String> {
-    if let Some(s) = hub.session(id) {
-        return Ok(s);
+    let ticket = hub.load_epoch();
+    if let Some(s) = hub.loadable_session(id)? {
+        return loaded(hub, s);
     }
     let store = hub.store.clone();
     let id2 = id.to_string();
-    let mut p = tokio::task::spawn_blocking(move || store.load_active_window(&id2))
+    let (mut p, base) = tokio::task::spawn_blocking(move || store.load_for_live(&id2))
         .await
-        .map_err(|e| format!("loading session failed: {e}"))??;
-    if let Some(s) = hub.session(id) {
-        return Ok(s);
+        .map_err(|_| SESSION_GONE)?
+        .map_err(|_| "Session not found or history unavailable.")?;
+    if let Some(s) = hub.loadable_session(id)? {
+        return loaded(hub, s);
     }
-    cancel_unfinished(&mut p.messages, crate::engine::CANCELLED_OUTPUT, None);
     let cfg = load_config(hub, &p.info.cwd).await?;
-    if let Some(s) = hub.session(id) {
-        return Ok(s);
+    if let Some(s) = hub.loadable_session(id)? {
+        return loaded(hub, s);
     }
     let had_closed_at = p.info.closed_at.is_some();
     p.info.live = true;
@@ -236,7 +279,6 @@ pub async fn get_or_load(hub: &Arc<Hub>, id: &str) -> Result<Arc<Session>, Strin
     p.info.attached = 0;
     p.info.closed_at = None;
     p.info.name = unique_name(hub, &p.info.name, Some(&p.info.id));
-    hub.mcp.start_servers(&cfg);
     let s = Session::new(
         p.info,
         p.messages,
@@ -244,42 +286,155 @@ pub async fn get_or_load(hub: &Arc<Hub>, id: &str) -> Result<Arc<Session>, Strin
         p.reported,
         p.context_notice,
     );
-    let (info_changed, explicit_changed) = {
+    let (info_changed, explicit_changed, cfg) = {
         let mut st = s.lock();
         st.model_explicit = p.model_explicit;
         st.window_start_seq = p.window_start_seq;
-        apply_reloaded_config(hub, &mut st, cfg)
+        st.text_base = base;
+        st.history_barrier = st.window_start_seq > 0
+            && !st.messages.first().is_some_and(|m| {
+                m.role == ref_proto::Role::User && m.source == ref_proto::MessageSource::Compaction
+            });
+        let first = st.writable_from().ok_or(SESSION_GONE)?;
+        cancel_unfinished(&mut st.messages[first..], crate::engine::CANCELLED_OUTPUT, None);
+        let winner = hub.install_loaded(s.clone(), &ticket)?;
+        if !Arc::ptr_eq(&winner, &s) {
+            drop(st);
+            return loaded(hub, winner);
+        }
+        let (info, explicit) = apply_reloaded_config(hub, &mut st, cfg);
+        (info, explicit, st.cfg.clone())
     };
-    hub.insert_session(s.clone());
+    hub.session_installed();
+    watch_text_conflict(hub, &s);
+    hub.mcp.start_servers(&cfg);
     if info_changed || explicit_changed || had_closed_at {
         persist(hub, &s);
     }
-    Ok(s)
+    loaded(hub, s)
 }
 
 /// Queue an (incremental) save of the session; sessions that never had a message are skipped.
 pub fn persist(hub: &Hub, s: &Session) {
-    let snapshot = s.persisted();
+    persist_locked(hub, s, &s.lock(), false);
+}
+
+/// Serialize snapshot through enqueue. Success is not a database receipt.
+pub(crate) fn persist_locked(hub: &Hub, s: &Session, st: &SessionState, force: bool) -> bool {
+    if st.closed || !registered(hub, s) || st.text_base.conflicted() {
+        return false;
+    }
+    let Some(mut snapshot) = st.persisted_locked() else {
+        tracing::warn!("conflicting session handoff; save refused");
+        return false;
+    };
+    snapshot.force_persist |= force;
     #[cfg(test)]
     tests::after_snapshot();
-    hub.store.save(snapshot);
+    hub.store.save_live(snapshot, st.text_base.clone());
+    true
 }
 
 /// Abort, persist and unload a live session; clients learn of the new history entry.
 pub async fn close_session(hub: &Arc<Hub>, s: &Arc<Session>) {
-    crate::engine::abort(hub, s, true);
-    crate::engine::wait_idle(s, SESSION_STOP_WAIT).await;
-    let persisted = {
+    let Ok(edit) = hub.update.session_edit() else {
+        tracing::warn!("session close blocked by update");
+        return;
+    };
+    if close_in_edit(hub, s, &edit).await.is_err() {
+        tracing::warn!("session close failed");
+    }
+}
+
+struct CloseDraft {
+    session: Arc<Session>,
+    base: Arc<TextBase>,
+    previous: Option<i64>,
+    armed: bool,
+}
+
+impl Drop for CloseDraft {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut st = self.session.lock();
+        if st.closed && Arc::ptr_eq(&self.base, &st.text_base) {
+            st.closed = false;
+            st.info.closed_at = self.previous;
+            self.base.mark_conflict();
+        }
+    }
+}
+
+fn can_close(hub: &Hub, s: &Session, st: &SessionState) -> Result<(), String> {
+    if st.closed || !registered(hub, s) || hub.shutdown.is_cancelled() {
+        return Err(SESSION_GONE.into());
+    }
+    if st.text_base.conflicted() {
+        return Err(SAVE_CONFLICT.into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn close_in_edit(
+    hub: &Arc<Hub>,
+    s: &Arc<Session>,
+    _edit: &SessionEdit,
+) -> Result<(), String> {
+    {
         let mut st = s.lock();
+        can_close(hub, s, &st)?;
+        crate::engine::abort_locked(hub, s, &mut st, true);
+    }
+    if !crate::engine::wait_idle(s, SESSION_STOP_WAIT).await {
+        return Err("The session did not stop in time.".into());
+    }
+    let (closed_info, mut draft) = {
+        let mut st = s.lock();
+        can_close(hub, s, &st)?;
+        if st.run.is_some() {
+            return Err("Session restarted. Please retry close.".into());
+        }
+        let mut snapshot = st.persisted_locked().ok_or(SAVE_CONFLICT)?;
+        let previous = st.info.closed_at;
         st.closed = true;
         st.info.closed_at = Some(ref_proto::now_ms());
-        drop(st);
-        s.persisted()
+        snapshot.info.closed_at = st.info.closed_at;
+        let info = snapshot.info.clone();
+        let base = st.text_base.clone();
+        let armed = hub.store.needs_text_check();
+        hub.store.save_live(snapshot, base.clone());
+        let draft = CloseDraft {
+            session: s.clone(),
+            base,
+            previous,
+            armed,
+        };
+        (info, draft)
     };
-    let closed_info = persisted.info.clone();
-    hub.store.save(persisted);
-    hub.emit(&s.id, SessionEvent::Closed);
-    hub.remove_session(&s.id);
+    if draft.armed {
+        let store = hub.store.clone();
+        let base = draft.base.clone();
+        let check = tokio::task::spawn_blocking(move || store.check_text_save(base));
+        if !matches!(tokio::time::timeout(SESSION_STOP_WAIT, check).await, Ok(Ok(Ok(())))) {
+            return Err(SAVE_CONFLICT.into());
+        }
+    }
+    {
+        let st = s.lock();
+        if !st.closed || !registered(hub, s) || !Arc::ptr_eq(&draft.base, &st.text_base) {
+            return Err(SESSION_GONE.into());
+        }
+        if draft.base.conflicted() {
+            // A failed enqueue can signal conflict even after shared admission.
+            draft.armed = true;
+            return Err(SAVE_CONFLICT.into());
+        }
+        draft.armed = false;
+        hub.emit(&s.id, SessionEvent::Closed);
+        hub.remove_session(&s.id);
+    }
     let live_ids: Vec<String> = hub.infos().into_iter().map(|i| i.id).collect();
     let store = hub.store.clone();
     let sid = s.id.clone();
@@ -299,6 +454,7 @@ pub async fn close_session(hub: &Arc<Hub>, s: &Arc<Session>) {
         );
     }
     tracing::info!(session = %s.id, "session closed");
+    Ok(())
 }
 
 /// Graceful shutdown: abort every run, persist all sessions, close MCP clients.
@@ -309,15 +465,34 @@ pub async fn shutdown_all(hub: &Arc<Hub>) {
     for s in &all {
         crate::engine::abort(hub, s, true);
     }
-    for s in &all {
-        crate::engine::wait_idle(s, SHUTDOWN_WAIT).await;
-        persist(hub, s);
+    let edits = hub.update.settle_edits().await;
+    let mut bases = Vec::new();
+    for s in hub.sessions() {
+        if s.lock().run.is_some() {
+            crate::engine::abort(hub, &s, true);
+        }
+        if !crate::engine::wait_idle(&s, SHUTDOWN_WAIT).await {
+            tracing::warn!("session still running at final save");
+        }
+        let st = s.lock();
+        if !persist_locked(hub, &s, &st, false) {
+            tracing::warn!("session not saved on shutdown");
+        } else if hub.store.needs_text_check() {
+            bases.push(st.text_base.clone());
+        }
     }
+    drop(edits);
     let store = hub.store.clone();
-    match tokio::task::spawn_blocking(move || store.flush()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => tracing::warn!("flushing the session store failed: {e}"),
-        Err(e) => tracing::warn!("flush task failed: {e}"),
+    let flush = tokio::task::spawn_blocking(move || {
+        for base in bases {
+            if store.check_text_save(base).is_err() {
+                tracing::warn!("session save not confirmed on shutdown");
+            }
+        }
+        store.flush()
+    });
+    if !matches!(flush.await, Ok(Ok(()))) {
+        tracing::warn!("flushing the session store failed");
     }
     // The sessions are saved and nothing writes the file anymore: the next ref-server can claim
     // it while the MCP clients close.
@@ -493,11 +668,14 @@ mod tests {
         }
     }
 
-    async fn fixture() -> (Arc<Hub>, Arc<Session>) {
+    async fn fixture(text_only: bool) -> (Arc<Hub>, Arc<Session>) {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/tmp")
             .join(format!("ref-ops-{}", crate::util::random_hex(8)));
         assert!(std::fs::create_dir_all(&dir).is_ok());
+        if text_only {
+            assert!(std::fs::create_dir(dir.join(".attachments.lock")).is_ok());
+        }
         let mut opts = crate::HubOptions::new(dir.clone());
         opts.home = None;
         opts.config_loader = Arc::new(|_| Config::default());
@@ -523,7 +701,7 @@ mod tests {
 
     #[tokio::test]
     async fn late_save_cannot_restore_withdrawn_queue() {
-        let (hub, s) = fixture().await;
+        let (hub, s) = fixture(false).await;
         let conn = hub.add_conn();
         conn.lock().hello = true;
         let queued = user_message(MessageSource::Human, "withdraw".into(), vec![]);
@@ -564,13 +742,93 @@ mod tests {
         check();
         assert!(locked);
         close_session(&hub, &s).await;
+        let stale = hub.load_epoch();
+        let deleting = hub.begin_delete(&s.id).unwrap_or_else(|_| panic!("delete"));
+        assert!(get_or_load(&hub, &s.id).await.is_err());
+        assert!(hub.install_loaded(s.clone(), &stale).is_err());
+        let during = hub.load_epoch();
+        drop(deleting);
+        assert!(hub.install_loaded(s.clone(), &during).is_err());
         let reopened = get_or_load(&hub, &s.id).await.unwrap_or_else(|_| panic!("load"));
         assert!(!Arc::ptr_eq(&s, &reopened));
+        let winner = hub.install_loaded(s.clone(), &stale).unwrap_or_else(|_| panic!("winner"));
+        assert!(Arc::ptr_eq(&winner, &reopened));
+        assert!(!persist_locked(&hub, &s, &s.lock(), true));
+        assert!(persist_locked(&hub, &reopened, &reopened.lock(), true));
+        assert!(!reopened.lock().force_persist);
         s.lock().queue.push_back(queued);
         persist(&hub, &s);
         check();
         shutdown_all(&hub).await;
         check();
+    }
+
+    #[tokio::test]
+    async fn text_conflict_keeps_live_draft() {
+        use ref_proto::ServerFrame;
+        for cancel in [false, true] {
+            let (hub, s) = fixture(true).await;
+            let conn = hub.add_conn();
+            conn.lock().hello = true;
+            conn.lock().watch.insert(s.id.clone());
+            persist(&hub, &s);
+            assert!(matches!(hub.store.reference_lease(), Ok(false)));
+            assert!(hub.store.exists(&s.id));
+            s.lock().messages.push(user_message(
+                MessageSource::Human,
+                "copy this".into(),
+                vec![],
+            ));
+            let edit = hub.update.session_edit().unwrap_or_else(|_| panic!("edit"));
+            if cancel {
+                let db = rusqlite::Connection::open(&hub.store.path)
+                    .unwrap_or_else(|_| panic!("fixture"));
+                assert!(db.execute_batch("BEGIN IMMEDIATE").is_ok());
+                {
+                    let mut close = std::pin::pin!(close_in_edit(&hub, &s, &edit));
+                    assert!(futures_util::poll!(&mut close).is_pending());
+                    assert!(s.lock().closed);
+                }
+                assert!(db.execute_batch("ROLLBACK").is_ok());
+            } else {
+                assert!(hub.store.delete(&s.id).is_ok());
+                assert!(close_in_edit(&hub, &s, &edit).await.is_err());
+                assert!(!hub.store.exists(&s.id));
+            }
+            drop(edit);
+            assert!(registered(&hub, &s) && !s.lock().closed);
+            assert!(s.info().closed_at.is_none() && s.lock().text_base.conflicted());
+            assert!(!persist_locked(&hub, &s, &s.lock(), true));
+            let notice = async {
+                loop {
+                    for frame in conn.out.drain() {
+                        if let ServerFrame::Event { event, .. } = frame {
+                            assert!(!matches!(event, SessionEvent::Closed));
+                            if matches!(event, SessionEvent::Error { text } if text == SAVE_CONFLICT) {
+                                return;
+                            }
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            };
+            assert!(tokio::time::timeout(SESSION_STOP_WAIT, notice).await.is_ok());
+            let attach = Request::Attach {
+                session_id: s.id.clone(),
+                foreground: true,
+                limit: None,
+                goal: None,
+            };
+            let result = crate::api::handle(&hub, &conn, attach).await;
+            assert!(matches!(result, Ok(page) if page.to_string().contains("copy this")));
+            assert!(conn.out.drain().iter().any(|f| matches!(
+                f, ServerFrame::Toast { text, .. } if text == SAVE_CONFLICT
+            )));
+            let weak = Arc::downgrade(&s);
+            hub.remove_session(&s.id);
+            drop(s);
+            assert!(weak.upgrade().is_none());
+        }
     }
 
     #[test]
