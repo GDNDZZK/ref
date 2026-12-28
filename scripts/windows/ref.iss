@@ -713,11 +713,101 @@ const
   RegistryNotFound = 2;
   ReadNativeKey = $20119;  { KEY_READ | KEY_WOW64_64KEY }
   CloseWizard = $0010;    { WM_CLOSE }
+  EntriesTokenQuery = $0008;
+  TokenUserClass = 1;
+  InsufficientBuffer = 122;
+  MutexAlreadyExists = 183;
+
+var
+  EntriesMutex: NativeUInt;
 
 function RefOpenKey(Key: HKEY; Name: String; Options, Access: Cardinal; var Handle: HKEY): Integer;
   external 'RegOpenKeyExW@advapi32.dll stdcall';
 function RefCloseKey(Handle: HKEY): Integer;
   external 'RegCloseKey@advapi32.dll stdcall';
+
+function EntriesProcess: NativeInt;
+  external 'GetCurrentProcess@kernel32.dll stdcall setuponly';
+function EntriesToken(Process: NativeInt; Access: DWORD; var Token: NativeUInt): BOOL;
+  external 'OpenProcessToken@advapi32.dll stdcall setuponly';
+function EntriesTokenInfo(Token: NativeUInt; Kind: DWORD; Info: NativeUInt;
+  Capacity: DWORD; var Bytes: DWORD): BOOL;
+  external 'GetTokenInformation@advapi32.dll stdcall setuponly';
+function EntriesAlloc(Flags: DWORD; Bytes: NativeUInt): NativeUInt;
+  external 'LocalAlloc@kernel32.dll stdcall setuponly';
+function EntriesFree(Memory: NativeUInt): NativeUInt;
+  external 'LocalFree@kernel32.dll stdcall setuponly';
+procedure EntriesReadSid(var Sid: NativeUInt; Source, Bytes: NativeUInt);
+  external 'RtlMoveMemory@kernel32.dll stdcall setuponly';
+function EntriesSidText(Sid: NativeUInt; var Text: NativeUInt): BOOL;
+  external 'ConvertSidToStringSidW@advapi32.dll stdcall setuponly';
+function EntriesTextLength(Text: NativeUInt): Integer;
+  external 'lstrlenW@kernel32.dll stdcall setuponly';
+procedure EntriesReadText(Dest: String; Source, Bytes: NativeUInt);
+  external 'RtlMoveMemory@kernel32.dll stdcall setuponly';
+function EntriesCreate(Security: NativeUInt; Owner: BOOL; Name: String): NativeUInt;
+  external 'CreateMutexW@kernel32.dll stdcall setuponly';
+function EntriesClose(Handle: NativeUInt): BOOL;
+  external 'CloseHandle@kernel32.dll stdcall setuponly';
+
+function CurrentUserSid: String;
+var
+  Token, Buffer, Sid, Text: NativeUInt;
+  Capacity, Bytes: DWORD;
+  Count: Integer;
+begin
+  Result := '';
+  if not EntriesToken(EntriesProcess, EntriesTokenQuery, Token) then exit;
+  try
+    if EntriesTokenInfo(Token, TokenUserClass, 0, 0, Capacity) then exit;
+    if (DLLGetLastError <> InsufficientBuffer) or (Capacity < SizeOf(Sid)) then exit;
+    { TOKEN_USER starts with a pointer into this buffer. Keep it pinned through conversion. }
+    Buffer := EntriesAlloc(0, Capacity);
+    if Buffer = 0 then exit;
+    try
+      if not EntriesTokenInfo(Token, TokenUserClass, Buffer, Capacity, Bytes) then exit;
+      EntriesReadSid(Sid, Buffer, SizeOf(Sid));
+      if not EntriesSidText(Sid, Text) then exit;
+      try
+        Count := EntriesTextLength(Text);
+        if Count <= 0 then exit;
+        SetLength(Result, Count);
+        EntriesReadText(Result, Text, Count * 2);  { UTF-16 }
+      finally
+        if EntriesFree(Text) <> 0 then Result := '';
+      end;
+    finally
+      if EntriesFree(Buffer) <> 0 then Result := '';
+    end;
+  finally
+    if not EntriesClose(Token) then Result := '';
+  end;
+end;
+
+procedure EndEntries;
+begin
+  if EntriesMutex = 0 then exit;
+  if not EntriesClose(EntriesMutex) then Log(SysErrorMessage(DLLGetLastError));
+  EntriesMutex := 0;
+end;
+
+function BeginEntries: Boolean;
+var
+  Sid: String;
+  Status: DWORD;
+begin
+  Result := False;
+  Sid := CurrentUserSid;
+  if Sid = '' then exit;
+  { Existence is the signal. Neither setup nor removal waits on the other. }
+  EntriesMutex := EntriesCreate(0, False, 'Global\{#RefAppID}.Entries.' + Sid);
+  Status := DLLGetLastError;
+  if EntriesMutex = 0 then begin
+    Log(SysErrorMessage(Status));
+    exit;
+  end;
+  if Status = MutexAlreadyExists then EndEntries else Result := True;
+end;
 
 function CheckFirstInstall: String;
 var
@@ -1176,7 +1266,11 @@ procedure DeinitializeSetup;
 var
   Notice: String;
 begin
-  Notice := CloseGitStage('');
+  try
+    Notice := CloseGitStage('');
+  finally
+    EndEntries;
+  end;
   if (Notice <> '') and not WizardSilent then MsgBox(Notice, mbError, MB_OK);
 end;
 
@@ -1453,7 +1547,8 @@ var
 begin
   case CurStep of
     ssInstall: begin
-      Reason := CheckTargets(InstallPlan, False);
+      if BeginEntries then Reason := CheckTargets(InstallPlan, False)
+      else Reason := CustomMessage('InUse');
       if Reason = '' then Reason := CheckGitSelection(InstallPlan);
       if Reason <> '' then begin
         Reason := CloseGitStage(Reason);
@@ -1464,13 +1559,17 @@ begin
     end;
     ssPostInstall: begin
       try
-        FinishInstall;
-      except
-        StageError := GetExceptionMessage;
-      end;
-      if SetupResult <> 0 then begin
-        StageError := CloseGitStage(StageError);
-        LogFmt('Installation result %d: %s', [SetupResult, StageError]);
+        try
+          FinishInstall;
+        except
+          StageError := GetExceptionMessage;
+        end;
+        if SetupResult <> 0 then begin
+          StageError := CloseGitStage(StageError);
+          LogFmt('Installation result %d: %s', [SetupResult, StageError]);
+        end;
+      finally
+        EndEntries;
       end;
     end;
   end;
