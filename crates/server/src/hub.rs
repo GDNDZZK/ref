@@ -556,6 +556,8 @@ pub struct Hub {
     pub(crate) preview_slots: Arc<Semaphore>,
     #[cfg(test)]
     pub(crate) preview_gate: std::sync::OnceLock<(Notify, Notify)>,
+    #[cfg(test)]
+    pub(crate) attach_gate: std::sync::OnceLock<(u64, Notify, Notify)>,
     dirty: Arc<Notify>,
     idle: Mutex<IdleState>,
     pub(crate) peer_msgs: Mutex<HashMap<String, PeerRecord>>,
@@ -592,6 +594,8 @@ impl Hub {
             preview_slots: Arc::new(Semaphore::new(GLOBAL_PREVIEWS)),
             #[cfg(test)]
             preview_gate: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            attach_gate: std::sync::OnceLock::new(),
             dirty: Arc::new(Notify::new()),
             idle: Mutex::new(IdleState::default()),
             peer_msgs: Mutex::new(HashMap::new()),
@@ -846,6 +850,8 @@ impl Hub {
             }
             removed
         };
+        #[cfg(test)]
+        tests::pause_at("unlinked");
         for c in self.conns() {
             let mut st = c.lock();
             st.fg.remove(id);
@@ -1067,6 +1073,8 @@ impl Hub {
             let mut st = c.lock();
             (st.fg.drain().collect::<Vec<String>>(), st.frontend)
         };
+        #[cfg(test)]
+        tests::pause_at("disconnect");
         for sid in fg {
             if let Some(s) = self.session(&sid) {
                 let mut st = s.lock();
@@ -1139,8 +1147,73 @@ async fn broadcaster(hub: Weak<Hub>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::sync::mpsc;
+
+    type Gate = (&'static str, mpsc::SyncSender<()>, mpsc::Receiver<()>);
+    thread_local! {
+        static GATE: std::cell::RefCell<Option<Gate>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(crate) fn pause_at(point: &'static str) {
+        if GATE.with(|g| g.borrow().as_ref().is_some_and(|g| g.0 == point)) {
+            let (_, hit, release) = GATE.take().expect("gate missing");
+            assert!(hit.send(()).is_ok());
+            assert!(release.recv_timeout(crate::ops::SESSION_STOP_WAIT).is_ok(), "gate release");
+        }
+    }
+
+    pub(crate) struct Paused<T> {
+        release: mpsc::SyncSender<()>,
+        worker: Option<std::thread::JoinHandle<T>>,
+    }
+
+    impl<T> Paused<T> {
+        pub(crate) fn finish(mut self) -> T {
+            assert!(self.release.send(()).is_ok());
+            self.worker.take().expect("worker").join().unwrap_or_else(|_| panic!("worker failed"))
+        }
+    }
+
+    impl<T> Drop for Paused<T> {
+        fn drop(&mut self) {
+            if let Some(worker) = self.worker.take() {
+                let _ = self.release.try_send(());
+                let _ = worker.join();
+            }
+        }
+    }
+
+    pub(crate) fn paused<T: Send + 'static>(
+        point: &'static str, work: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> Paused<T> {
+        let (hit, ready) = mpsc::sync_channel(1);
+        let (release, wait) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            GATE.set(Some((point, hit, wait)));
+            tokio::runtime::Builder::new_current_thread().enable_all().build()
+                .unwrap_or_else(|_| panic!("runtime")).block_on(work)
+        });
+        let guard = Paused { release, worker: Some(worker) };
+        assert!(ready.recv_timeout(crate::ops::SESSION_STOP_WAIT).is_ok(), "gate hit");
+        guard
+    }
+
+    #[tokio::test]
+    async fn distinct_load_tickets_do_not_cross() {
+        let (hub, s) = crate::ops::tests::fixture(false).await;
+        let candidate = |id: &str| {
+            let mut info = s.info();
+            info.id = id.into();
+            Session::new(info, vec![], Default::default(), false, false)
+        };
+        let (x, y) = (candidate("x"), candidate("y"));
+        let tx = hub.load_epoch();
+        let ty = hub.load_epoch();
+        assert!(hub.install_loaded(x, &tx).is_ok());
+        assert!(hub.install_loaded(y, &ty).is_ok());
+    }
 
     #[test]
     fn explicit_loader_paths_follow_load_in() {

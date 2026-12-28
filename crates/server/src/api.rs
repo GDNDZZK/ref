@@ -357,6 +357,8 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
         } => get_goal_file(hub, session_id, message_id, call_id, path).await,
         Request::Detach { session_id } => {
             if let Some(s) = hub.session(&session_id) {
+                #[cfg(test)]
+                crate::hub::tests::pause_at("detach");
                 let mut st = s.lock();
                 let was_fg = {
                     let mut c = conn.lock();
@@ -479,6 +481,8 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
                 return Err(format!("A live session named \"{name}\" already exists.").into());
             }
             {
+                #[cfg(test)]
+                crate::hub::tests::pause_at("rename");
                 let mut st = s.lock();
                 st.info.name = name;
                 hub.emit_info(&st);
@@ -517,6 +521,8 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
                 )?,
                 None => None,
             };
+            #[cfg(test)]
+            crate::hub::tests::pause_at("goal");
             let info = {
                 let mut st = s.lock();
                 st.info.goal = next;
@@ -545,6 +551,8 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
                 crate::ops::persist(hub, &s);
                 Ok(json!({ "session": info }))
             } else {
+                #[cfg(test)]
+                crate::hub::tests::pause_at("pin-miss");
                 let store = hub.store.clone();
                 let sid = session_id.clone();
                 let live_ids: Vec<String> = hub.infos().into_iter().map(|i| i.id).collect();
@@ -577,6 +585,8 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
         }
         Request::Compact { session_id } => {
             let s = live(hub, &session_id)?;
+            #[cfg(test)]
+            crate::hub::tests::pause_at("compact");
             crate::engine::start_custom_run(hub, &s, crate::compaction::manual)?;
             Ok(json!({}))
         }
@@ -2600,6 +2610,13 @@ async fn run_shell(hub: Arc<Hub>, s: Arc<Session>, command: String) {
         resize_images: false,
         proxy,
     };
+    #[cfg(test)]
+    if command == "\0fixture-output" {
+        crate::hub::tests::pause_at("shell");
+        let msg = user_message(MessageSource::Shell, "result".into(), vec![]);
+        crate::engine::append_only(&hub, &s, msg);
+        return;
+    }
     let out = ref_tools::execute(
         crate::toolset::BASH,
         json!({"command": command, "timeout": SHELL_TIMEOUT_SECS}),
@@ -2903,6 +2920,97 @@ fn export_markdown(info: &SessionInfo, messages: &[Message]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hub::tests::paused;
+    use crate::ops::tests::{attach_req, fixture};
+
+    #[tokio::test]
+    async fn closed_pin_orders_with_install() {
+        for text in [false, true] {
+            let (hub, s) = fixture(text).await;
+            let c = hub.add_conn();
+            c.lock().hello = true;
+            let pin = |pinned| Request::SetPinned { session_id: s.id.clone(), pinned };
+            for pinned in [true, false] {
+                let a = hub.session(&s.id).expect("live");
+                crate::ops::close_session(&hub, &a).await;
+                let (h, id) = (hub.clone(), s.id.clone());
+                let loading = paused("read-history", async move { crate::ops::get_or_load(&h, &id).await });
+                let changed = handle(&hub, &c, pin(pinned)).await;
+                assert!(loading.finish().is_err() && changed.is_ok());
+                let b = crate::ops::get_or_load(&hub, &s.id).await.unwrap_or_else(|_| panic!("load"));
+                assert!(b.info().pinned_at.is_some() == pinned);
+                b.lock().messages.push(user_message(MessageSource::Human, "edit".into(), vec![]));
+                crate::ops::persist(&hub, &b);
+                let saved = hub.store.load(&s.id).unwrap_or_else(|_| panic!("history"));
+                assert!(saved.info.pinned_at == b.info().pinned_at && !b.lock().text_base.conflicted());
+                assert_eq!(saved.messages.len(), b.lock().messages.len());
+            }
+            let b = hub.session(&s.id).expect("live");
+            crate::ops::close_session(&hub, &b).await;
+            let (h, other, req) = (hub.clone(), c.clone(), pin(true));
+            let pending = paused("pin-miss", async move { handle(&h, &other, req).await });
+            assert!(crate::ops::get_or_load(&hub, &s.id).await.is_ok());
+            assert!(pending.finish().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn history_notice_cannot_overtake_delete() {
+        use ref_proto::ServerFrame;
+        let (hub, s) = fixture(false).await;
+        let clients = [hub.add_conn(), hub.add_conn()];
+        for c in &clients { c.lock().hello = true; }
+        let (h, a) = (hub.clone(), s.clone());
+        let close = paused("announce", async move { crate::ops::close_session(&h, &a).await });
+        let delete = || Request::Delete { session_id: s.id.clone() };
+        let early = handle(&hub, &clients[0], delete()).await;
+        close.finish();
+        if early.is_err() {
+            let pin = Request::SetPinned { session_id: s.id.clone(), pinned: true };
+            assert!(handle(&hub, &clients[0], pin).await.is_ok());
+            assert!(handle(&hub, &clients[0], delete()).await.is_ok());
+        }
+        for c in &clients {
+            let order: Vec<_> = c.out.drain().into_iter().filter_map(|f| match f {
+                ServerFrame::HistoryChanged { change: Some(HistoryChange::Upserted { .. }), .. } => Some(1),
+                ServerFrame::HistoryChanged { change: Some(HistoryChange::Pinned { .. }), .. } => Some(2),
+                ServerFrame::HistoryChanged { change: Some(HistoryChange::Deleted { .. }), .. } => Some(3),
+                _ => None,
+            }).collect();
+            assert_eq!(order, [1, 2, 3]);
+        }
+        assert!(early.is_err());
+    }
+
+    #[tokio::test]
+    async fn late_session_edits_are_silent() {
+        for point in ["rename", "goal", "compact", "shell"] {
+            let (hub, s) = fixture(false).await;
+            let c = hub.add_conn();
+            c.lock().hello = true;
+            c.lock().watch_all = true;
+            let (h, a, other) = (hub.clone(), s.clone(), c.clone());
+            let task = paused(point, async move {
+                let session_id = a.id.clone();
+                let req = match point {
+                    "rename" => Request::Rename { session_id, name: "late".into() },
+                    "goal" => Request::SetGoal { session_id, goal: None },
+                    "compact" => Request::Compact { session_id },
+                    _ => {
+                        run_shell(h, a, "\0fixture-output".into()).await;
+                        return true;
+                    }
+                };
+                handle(&h, &other, req).await.is_err()
+            });
+            crate::ops::close_session(&hub, &s).await;
+            assert!(handle(&hub, &c, attach_req(&s, true)).await.is_ok());
+            c.out.drain();
+            assert!(task.finish());
+            assert!(!c.out.drain().iter().any(|f| matches!(f, ref_proto::ServerFrame::Event { .. })));
+            assert_eq!(s.lock().messages.len(), 1);
+        }
+    }
 
     #[test]
     fn restore_reserve_covers_the_response_envelope() {

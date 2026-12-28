@@ -392,8 +392,22 @@ async fn read_loop(
             });
             continue;
         }
+        #[cfg(test)]
+        let attach = matches!(&frame.req, Request::Attach { .. });
         let res = crate::api::handle(hub, conn, frame.req).await;
+        #[cfg(test)]
+        if attach && res.is_ok() && let Some(id) = frame.id {
+            after_attach(hub, id).await;
+        }
         send_rpc_result(conn, frame.id, res, None);
+    }
+}
+
+#[cfg(test)]
+async fn after_attach(hub: &Hub, id: u64) {
+    if let Some((target, hit, release)) = hub.attach_gate.get() && id == *target {
+        hit.notify_one();
+        assert!(tokio::time::timeout(crate::ops::SESSION_STOP_WAIT, release.notified()).await.is_ok());
     }
 }
 
@@ -714,6 +728,86 @@ mod tests {
         }
     }
 
+    async fn through_ping(ws: &mut ClientWs) -> Vec<ServerFrame> {
+        send_frame(ws, 99, Request::Ping).await;
+        tokio::time::timeout(crate::ops::SESSION_STOP_WAIT, async {
+            let mut seen = vec![];
+            while let Some(Ok(WsMsg::Text(t))) = ws.next().await {
+                let f = serde_json::from_str(&t).unwrap_or_else(|_| panic!("decode"));
+                if matches!(f, ServerFrame::Response { id: 99, ok: true, .. }) {
+                    return seen;
+                }
+                seen.push(f);
+            }
+            panic!("missing ping");
+        }).await.expect("ping timeout")
+    }
+
+    #[tokio::test]
+    async fn attach_response_precedes_later_changes() {
+        use crate::ops::tests::attach_req;
+        use ref_proto::{MessageSource, SessionEvent};
+        for watch in [false, true] {
+            let dir = std::env::temp_dir().join(crate::util::random_hex(16));
+            assert!(std::fs::create_dir(&dir).is_ok());
+            let mut opts = crate::HubOptions::new(dir.clone());
+            opts.home = None;
+            opts.config_loader = Arc::new(|_| ref_config::Config::default());
+            let (auth, _) = resolve_hosts(&["127.0.0.1".into()], String::new());
+            let running = crate::start(opts, "127.0.0.1", 0, auth).await.unwrap_or_else(|_| panic!("start"));
+            let hub = &running.hub;
+            let (_, hit, release) = hub.attach_gate.get_or_init(|| (3, Default::default(), Default::default()));
+            let cwd = dir.to_string_lossy().to_string();
+            let s = crate::ops::create_session(hub, crate::ops::CreateOpts {
+                cwd: cwd.clone(), agent: None, model: None, name: None, unique_suffix: false,
+                parent: None, must_report: false, goal: None,
+            }).await.unwrap_or_else(|_| panic!("create"));
+            let msg = crate::session::user_message(MessageSource::Human, "withdraw".into(), vec![]);
+            s.lock().messages.push(msg.clone());
+            let url = format!("ws://{}/", running.addr);
+            let connect = || async {
+                let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap_or_else(|_| panic!("connect"));
+                send_frame(&mut ws, 1, Request::Hello {
+                    client: "test".into(), version: ref_proto::PROTOCOL_VERSION, cwd: cwd.clone(),
+                    token: None, notify: vec![], client_pid: None, relaunch_args: None, client_cwd: None,
+                }).await;
+                assert!(next_response(&mut ws, crate::ops::SESSION_STOP_WAIT).await.1);
+                ws
+            };
+            let (mut c, mut d) = (connect().await, connect().await);
+            send_frame(&mut c, 2, Request::WatchAll { enabled: watch }).await;
+            assert!(next_response(&mut c, crate::ops::SESSION_STOP_WAIT).await.1);
+            send_frame(&mut c, 3, attach_req(&s, true)).await;
+            assert!(tokio::time::timeout(crate::ops::SESSION_STOP_WAIT, hit.notified()).await.is_ok());
+            send_frame(&mut d, 4, Request::Undo { session_id: s.id.clone(), message_id: Some(msg.id) }).await;
+            let undone = next_response(&mut d, crate::ops::SESSION_STOP_WAIT).await.1;
+            release.notify_one();
+            let frames = through_ping(&mut c).await;
+            let mut order = vec![];
+            for frame in frames {
+                match frame {
+                    ServerFrame::Response { id: 3, ok: true, result, .. } => {
+                        assert!(result["snapshot"]["messages"].as_array().is_some_and(|m| m.len() == 1));
+                        order.push(1);
+                    }
+                    ServerFrame::Response { .. } => panic!("unexpected reply"),
+                    ServerFrame::Event { session_id, event: SessionEvent::Reset { messages, .. } } => {
+                        assert!(session_id == s.id && messages.is_empty());
+                        order.push(2);
+                    }
+                    _ => {}
+                }
+            }
+            assert!(undone);
+            assert_eq!(order, [1, 2]);
+            send_frame(&mut d, 5, attach_req(&s, false)).await;
+            let (_, ok, result, _) = next_response(&mut d, crate::ops::SESSION_STOP_WAIT).await;
+            assert!(ok && result["snapshot"]["messages"] == json!([]));
+            hub.shutdown.cancel();
+            assert!(running.task.await.is_ok());
+        }
+    }
+
     #[tokio::test]
     async fn slow_preview_does_not_block_ping() {
         use crate::session::{Session, user_message};
@@ -858,8 +952,9 @@ mod tests {
     }
 
     async fn send_frame(ws: &mut ClientWs, id: u64, req: Request) {
-        let text = serde_json::to_string(&ClientFrame { id: Some(id), req }).unwrap();
-        ws.send(WsMsg::text(text)).await.unwrap();
+        let text = serde_json::to_string(&ClientFrame { id: Some(id), req })
+            .unwrap_or_else(|_| panic!("encode"));
+        assert!(ws.send(WsMsg::text(text)).await.is_ok());
     }
 
     async fn next_response(

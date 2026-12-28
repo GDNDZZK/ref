@@ -2196,6 +2196,59 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    #[tokio::test]
+    async fn retired_append_is_silent() {
+        use crate::ops::tests::{attach_req, fixture};
+        use ref_proto::ServerFrame;
+        let (hub, a) = fixture(false).await;
+        crate::ops::close_session(&hub, &a).await;
+        let c = hub.add_conn();
+        c.lock().hello = true;
+        assert!(crate::api::handle(&hub, &c, attach_req(&a, true)).await.is_ok());
+        let b = hub.session(&a.id).expect("reopened");
+        c.out.drain();
+        let append = |s| super::append_only(&hub, s, user_message(MessageSource::Shell, "late".into(), vec![]));
+        append(&a);
+        assert!(!c.out.drain().iter().any(|f| matches!(f, ServerFrame::Event { .. })));
+        for s in [&a, &b] {
+            let st = s.lock();
+            assert!(st.messages.len() == 1 && st.queue.is_empty());
+        }
+        assert!(hub.store.load(&b.id).is_ok_and(|p| p.messages.len() == 1));
+        append(&b);
+        assert_eq!(b.lock().messages.len(), 2);
+        assert!(super::start_custom_run(&hub, &b, |_, _, _| async {}).is_ok());
+        append(&b);
+        assert_eq!(b.lock().queue.len(), 1);
+        b.lock().queue.clear();
+        assert!(wait_idle(&b, crate::ops::SESSION_STOP_WAIT).await);
+    }
+
+    #[tokio::test]
+    async fn retired_custom_run_never_starts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for temporary in [true, false] {
+            let (hub, s) = crate::ops::tests::fixture(false).await;
+            let c = hub.add_conn();
+            c.lock().hello = true;
+            c.lock().watch_all = true;
+            if temporary {
+                s.lock().closed = true;
+            } else {
+                hub.remove_session(&s.id);
+            }
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let result = super::start_custom_run(&hub, &s, move |_, _, _| async move {
+                count.fetch_add(1, Ordering::SeqCst);
+            });
+            assert!(wait_idle(&s, crate::ops::SESSION_STOP_WAIT).await);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(result.is_err() && s.lock().last_run_id.is_none());
+            assert!(!c.out.drain().iter().any(|f| matches!(f, ref_proto::ServerFrame::Event { .. })));
+        }
+    }
+
     #[test]
     fn withdrawal_checks_user_text_but_not_streamed_assistant_text() {
         let mut before = user_message(MessageSource::Human, "a".into(), vec![]);

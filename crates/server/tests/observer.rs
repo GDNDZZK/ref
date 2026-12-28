@@ -88,6 +88,50 @@ fn hello_req(cwd: &std::path::Path, token: Option<&str>, notify: Vec<NotifyKind>
 }
 
 #[tokio::test]
+async fn observer_attach_reports_barrier_after_reply() {
+    let (running, url, dir) = start_server(-1).await;
+    let hub = &running.hub;
+    let s = session(hub, &dir, MAIN_SESSION, BUILD).await;
+    for text in ["damaged", "suffix"] {
+        s.lock().messages.push(ref_server::session::user_message(MessageSource::Human, text.into(), vec![]));
+    }
+    ref_server::ops::close_session(hub, &s).await;
+    let db = rusqlite::Connection::open(&hub.store.path).unwrap_or_else(|_| panic!("open"));
+    assert!(matches!(db.execute("UPDATE messages SET data='{' WHERE session_id=? AND seq=0", [&s.id]), Ok(1)));
+    drop(db);
+    let live = ref_server::ops::get_or_load(hub, &s.id).await.unwrap_or_else(|_| panic!("load"));
+    let other = hello_conn(hub);
+    other.lock().watch_all = true;
+    for token in [OBSERVER_TOKEN, FULL_TOKEN] {
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap_or_else(|_| panic!("connect"));
+        send(&mut ws, 1, hello_req(&dir, Some(token), vec![])).await;
+        assert!(response_coded(&mut ws, 1, &mut vec![]).await.0);
+        send(&mut ws, 2, attach_request(&live, None)).await;
+        let mut before = vec![];
+        let (ok, value, _, _) = response_coded(&mut ws, 2, &mut before).await;
+        send(&mut ws, 3, Request::Ping).await;
+        let mut after = vec![];
+        assert!(response_coded(&mut ws, 3, &mut after).await.0);
+        assert!(ok && value["snapshot"]["start_seq"] == 1 && value["snapshot"]["total_messages"] == 2);
+        let warnings = |frames: &[ServerFrame]| frames.iter().filter(|f| match f {
+            ServerFrame::Event { session_id, event: SessionEvent::Error { text } } => {
+                assert!(token == OBSERVER_TOKEN && session_id == &s.id && !text.is_empty());
+                true
+            }
+            ServerFrame::Toast { level: ToastLevel::Warn, text } => {
+                assert!(token == FULL_TOKEN && !text.is_empty());
+                true
+            }
+            ServerFrame::Response { .. } => panic!("duplicate reply"),
+            _ => false,
+        }).count();
+        assert_eq!((warnings(&before), warnings(&after), warnings(&other.out.drain())), (0, 1, 0));
+    }
+    hub.shutdown.cancel();
+    assert!(running.task.await.is_ok());
+}
+
+#[tokio::test]
 async fn observer_cannot_trigger_preview() {
     let (running, url, dir) = start_server(-1).await;
     let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();

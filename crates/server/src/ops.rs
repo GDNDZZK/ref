@@ -263,6 +263,8 @@ pub async fn get_or_load(hub: &Arc<Hub>, id: &str) -> Result<Arc<Session>, Strin
         .await
         .map_err(|_| SESSION_GONE)?
         .map_err(|_| "Session not found or history unavailable.")?;
+    #[cfg(test)]
+    crate::hub::tests::pause_at("read-history");
     if let Some(s) = hub.loadable_session(id)? {
         return loaded(hub, s);
     }
@@ -457,6 +459,8 @@ pub(crate) async fn close_in_edit(
     .await
         && saved
     {
+        #[cfg(test)]
+        crate::hub::tests::pause_at("announce");
         hub.broadcast_history_changed(
             Some(HistoryChange::Upserted {
                 session: closed_info,
@@ -664,7 +668,7 @@ pub(crate) async fn reload_all_with_warnings(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::session::user_message;
     use ref_proto::{MessageSource, Request};
@@ -682,7 +686,7 @@ mod tests {
         }
     }
 
-    async fn fixture(text_only: bool) -> (Arc<Hub>, Arc<Session>) {
+    pub(crate) async fn fixture(text_only: bool) -> (Arc<Hub>, Arc<Session>) {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/tmp")
             .join(format!("ref-ops-{}", crate::util::random_hex(8)));
@@ -711,6 +715,97 @@ mod tests {
             vec![],
         ));
         (hub, s)
+    }
+
+    pub(crate) fn attach_req(s: &Session, foreground: bool) -> Request {
+        Request::Attach { session_id: s.id.clone(), foreground, limit: None, goal: None }
+    }
+
+    #[tokio::test]
+    async fn reopen_keeps_only_new_subscriptions() {
+        use crate::api::handle;
+        use ref_proto::ServerFrame;
+        let (hub, a) = fixture(false).await;
+        let [fg, watch, new, all, idle] = std::array::from_fn(|_| {
+            let c = hub.add_conn();
+            c.lock().hello = true;
+            c
+        });
+        all.lock().watch_all = true;
+        assert!(handle(&hub, &fg, attach_req(&a, true)).await.is_ok());
+        assert!(handle(&hub, &watch, attach_req(&a, false)).await.is_ok());
+        let closing = {
+            let (h, s) = (hub.clone(), a.clone());
+            crate::hub::tests::paused("unlinked", async move { close_session(&h, &s).await })
+        };
+        let raced = handle(&hub, &new, attach_req(&a, true)).await;
+        closing.finish();
+        for (c, count) in [(&fg, 1), (&watch, 1), (&new, 0), (&all, 1), (&idle, 0)] {
+            assert_eq!(c.out.drain().iter().filter(|f| matches!(f,
+                ServerFrame::Event { event: SessionEvent::Closed, .. })).count(), count);
+        }
+        if raced.is_err() {
+            assert!(handle(&hub, &new, attach_req(&a, true)).await.is_ok());
+        }
+        let b = hub.session(&a.id).expect("replacement");
+        close_session(&hub, &a).await;
+        assert!(new.lock().fg.contains(&b.id) && b.info().attached == 1);
+        assert!(raced.is_err() && !Arc::ptr_eq(&a, &b));
+        assert!(!fg.lock().fg.contains(&b.id) && !watch.lock().watch.contains(&b.id));
+        for front in [false, true, true, false] {
+            assert!(handle(&hub, &watch, attach_req(&b, front)).await.is_ok());
+        }
+        assert_eq!(b.info().attached, 2);
+        {
+            let st = b.lock();
+            hub.emit_message(&b.id, &st.messages[0]);
+            hub.emit(&b.id, SessionEvent::Queue { messages: vec![] });
+        }
+        for (c, count) in [(&fg, 0), (&watch, 2), (&new, 2), (&all, 2), (&idle, 0)] {
+            assert_eq!(c.out.drain().iter().filter(|f| matches!(f, ServerFrame::Event {
+                event: SessionEvent::Message { .. } | SessionEvent::Queue { .. }, .. })).count(), count);
+        }
+        for _ in 0..2 {
+            let req = Request::Detach { session_id: b.id.clone() };
+            assert!(handle(&hub, &watch, req).await.is_ok());
+            assert_eq!(b.info().attached, 1);
+        }
+        close_session(&hub, &b).await;
+        assert!(handle(&hub, &new, attach_req(&a, true)).await.is_ok());
+        assert_eq!(hub.session(&a.id).expect("second reopen").info().attached, 1);
+    }
+
+    #[tokio::test]
+    async fn disconnect_and_detach_cannot_debit_replacement() {
+        use crate::api::handle;
+        for point in ["disconnect", "detach"] {
+            let (hub, a) = fixture(false).await;
+            let c = hub.add_conn();
+            c.lock().hello = true;
+            assert!(handle(&hub, &c, attach_req(&a, true)).await.is_ok());
+            let late = {
+                let (h, old, session_id) = (hub.clone(), c.clone(), a.id.clone());
+                crate::hub::tests::paused(point, async move {
+                    if point == "disconnect" {
+                        h.remove_conn(old.id);
+                    } else {
+                        assert!(handle(&h, &old, Request::Detach { session_id }).await.is_ok());
+                    }
+                })
+            };
+            close_session(&hub, &a).await;
+            let d = if point == "disconnect" { hub.add_conn() } else { c.clone() };
+            d.lock().hello = true;
+            assert!(handle(&hub, &d, attach_req(&a, true)).await.is_ok());
+            d.out.drain();
+            late.finish();
+            assert!(d.lock().fg.contains(&a.id));
+            assert_eq!(hub.session(&a.id).expect("replacement").info().attached, 1);
+            assert!(!d.out.drain().iter().any(|f| matches!(f, ref_proto::ServerFrame::Event { .. })));
+            hub.remove_conn(d.id);
+            hub.remove_conn(d.id);
+            assert_eq!(hub.session(&a.id).expect("replacement").info().attached, 0);
+        }
     }
 
     #[tokio::test]
@@ -806,10 +901,15 @@ mod tests {
             db.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT,'stop'); END").unwrap();
             if case == "cancel" {
                 db.execute_batch("BEGIN IMMEDIATE").unwrap();
+                let leaving = hub.add_conn();
+                leaving.lock().fg.insert(s.id.clone());
+                s.lock().info.attached = 1;
                 {
                     let edit = hub.update.session_edit().unwrap_or_else(|_| panic!("edit"));
                     let mut work = std::pin::pin!(close_in_edit(&hub, &s, &edit));
                     assert!(futures_util::poll!(&mut work).is_pending() && s.lock().closed);
+                    hub.remove_conn(leaving.id);
+                    assert_eq!(s.info().attached, 0);
                 }
                 db.execute_batch("ROLLBACK").unwrap();
             } else {
@@ -823,6 +923,7 @@ mod tests {
                 assert!(crate::api::handle(&hub, &conn, req).await.is_err());
             }
             assert!(registered(&hub, &s) && base.conflicted());
+            assert!(conn.lock().watch.contains(&s.id));
             {
                 let st = s.lock();
                 assert!(Arc::ptr_eq(&base, &st.text_base) && !st.closed && st.info.closed_at.is_none());
