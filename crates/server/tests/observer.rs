@@ -36,8 +36,9 @@ async fn start_server(idle_timeout: i64) -> (ref_server::Running, String, std::p
 }
 
 async fn send(ws: &mut Ws, id: u64, req: Request) {
-    let text = serde_json::to_string(&ClientFrame { id: Some(id), req }).unwrap();
-    ws.send(WsMsg::text(text)).await.unwrap();
+    let text = serde_json::to_string(&ClientFrame { id: Some(id), req })
+        .unwrap_or_else(|_| panic!("frame encoding failed"));
+    assert!(ws.send(WsMsg::text(text)).await.is_ok(), "send failed");
 }
 
 async fn response_coded(
@@ -47,10 +48,11 @@ async fn response_coded(
 ) -> (bool, Value, Option<String>, Option<String>) {
     let fut = async {
         while let Some(m) = ws.next().await {
-            let Ok(WsMsg::Text(t)) = m else {
+            let WsMsg::Text(t) = m.unwrap_or_else(|_| panic!("receive failed")) else {
                 continue;
             };
-            let f: ServerFrame = serde_json::from_str(&t).unwrap();
+            let f: ServerFrame =
+                serde_json::from_str(&t).unwrap_or_else(|_| panic!("invalid frame"));
             match f {
                 ServerFrame::Response {
                     id: rid,
@@ -62,7 +64,7 @@ async fn response_coded(
                 frame => other.push(frame),
             }
         }
-        panic!("socket closed before response {id}");
+        panic!("socket closed before response");
     };
     tokio::time::timeout(TIMEOUT, fut)
         .await
@@ -158,7 +160,8 @@ async fn observer_bound_attachment() {
     send(&mut obs, 3, get(id.clone())).await;
     let (ok, result, _, _) = response_coded(&mut obs, 3, &mut vec![]).await;
     assert!(ok);
-    let image: ImageData = serde_json::from_value(result["image"].clone()).unwrap();
+    let image: ImageData = serde_json::from_value(result["image"].clone())
+        .unwrap_or_else(|_| panic!("invalid image"));
     assert!(image.id.is_none() && image.size.is_none() && image.data != original.data);
     let display = STANDARD.decode(image.data).unwrap();
     assert!(!display.windows(4).any(|w| w == b"Exif"));
@@ -489,7 +492,7 @@ async fn bad_reset_frame_is_private() {
         let (ok, result, error, code) = response_coded(&mut ws, 2, &mut events).await;
         assert!(!ok && result.is_null());
         assert_eq!(code.as_deref(), Some(ref_proto::ERR_INVALID_RESET));
-        assert_eq!(error.as_deref(), Some("Invalid reset target."));
+        assert!(error.as_deref() == Some("Invalid reset target."));
     }
     let other = json!({"id": 3, "op": "PRIVATE_OP", "url": format!("{}/PRIVATE_URL", http.url)});
     for text in [
@@ -499,7 +502,7 @@ async fn bad_reset_frame_is_private() {
         ws.send(WsMsg::text(text)).await.unwrap();
         let (ok, result, error, code) = response_coded(&mut ws, 3, &mut events).await;
         assert!(!ok && result.is_null() && code.is_none());
-        assert_eq!(error.as_deref(), Some("Invalid request."));
+        assert!(error.as_deref() == Some("Invalid request."));
     }
 
     let mut no_id = bad;
@@ -522,7 +525,7 @@ async fn bad_reset_frame_is_private() {
             _ => panic!("unexpected broadcast or reply"),
         }
     }
-    assert_eq!(toasts, ["Invalid reset target.", "Invalid frame."]);
+    assert!(toasts == ["Invalid reset target.", "Invalid frame."]);
     assert_eq!(http.count(), 0);
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     running.hub.shutdown.cancel();
@@ -551,10 +554,10 @@ async fn auth_classifies_full_observer_invalid_and_prevents_escalation() {
         .await
         .unwrap();
     send(&mut full_ws, 1, hello_req(&work, None, vec![])).await;
-    let (ok, res, err, _) = response_coded(&mut full_ws, 1, &mut Vec::new()).await;
-    assert!(ok, "{err:?}");
+    let (ok, res, _, _) = response_coded(&mut full_ws, 1, &mut Vec::new()).await;
+    assert!(ok);
     assert!(res.get("readonly").is_none());
-    assert_eq!(res["cwd"], work.to_string_lossy().as_ref());
+    assert!(res["cwd"] == work.to_string_lossy().as_ref());
 
     // Observer token via Hello.token -> readonly: true, cwd: "", instance: null.
     let (mut obs_hello_ws, _) = tokio_tungstenite::connect_async(url.clone()).await.unwrap();
@@ -564,11 +567,11 @@ async fn auth_classifies_full_observer_invalid_and_prevents_escalation() {
         hello_req(&work, Some(OBSERVER_TOKEN), vec![NotifyKind::TurnDone]),
     )
     .await;
-    let (ok, res, err, _) = response_coded(&mut obs_hello_ws, 1, &mut Vec::new()).await;
-    assert!(ok, "{err:?}");
-    assert_eq!(res["readonly"], true);
-    assert_eq!(res["cwd"], "");
-    assert_eq!(res["instance"], Value::Null);
+    let (ok, res, _, _) = response_coded(&mut obs_hello_ws, 1, &mut Vec::new()).await;
+    assert!(ok);
+    assert!(res["readonly"] == true);
+    assert!(res["cwd"] == "");
+    assert!(res["instance"] == Value::Null);
 
     // Observer token via ?token= MUST NOT escalate even if Hello.token presents FULL_TOKEN!
     let (mut obs_query_ws, _) =
@@ -581,11 +584,11 @@ async fn auth_classifies_full_observer_invalid_and_prevents_escalation() {
         hello_req(&work, Some(FULL_TOKEN), vec![NotifyKind::TurnDone]),
     )
     .await;
-    let (ok, res, err, _) = response_coded(&mut obs_query_ws, 1, &mut Vec::new()).await;
-    assert!(ok, "{err:?}");
-    assert_eq!(res["readonly"], true);
-    assert_eq!(res["cwd"], "");
-    assert_eq!(res["instance"], Value::Null);
+    let (ok, res, _, _) = response_coded(&mut obs_query_ws, 1, &mut Vec::new()).await;
+    assert!(ok);
+    assert!(res["readonly"] == true);
+    assert!(res["cwd"] == "");
+    assert!(res["instance"] == Value::Null);
 
     // Verify privilege escalation actually failed by calling CreateSession.
     send(
@@ -675,8 +678,8 @@ async fn observer_enforces_strict_allowlist_and_live_only_attach_messages_image(
         },
     )
     .await;
-    let (ok, res, err, _) = response_coded(&mut obs, 5, &mut Vec::new()).await;
-    assert!(ok, "{err:?}");
+    let (ok, res, _, _) = response_coded(&mut obs, 5, &mut Vec::new()).await;
+    assert!(ok);
     assert_eq!(res["snapshot"]["info"]["attached"], 0);
     assert_eq!(live_s.info().attached, 0);
 
@@ -692,8 +695,8 @@ async fn observer_enforces_strict_allowlist_and_live_only_attach_messages_image(
         },
     )
     .await;
-    let (ok, res, err, _) = response_coded(&mut obs, 6, &mut Vec::new()).await;
-    assert!(ok, "{err:?}");
+    let (ok, res, _, _) = response_coded(&mut obs, 6, &mut Vec::new()).await;
+    assert!(ok);
     assert_eq!(res["messages"].as_array().unwrap().len(), 1);
 
     send(
@@ -705,9 +708,9 @@ async fn observer_enforces_strict_allowlist_and_live_only_attach_messages_image(
         },
     )
     .await;
-    let (ok, res, err, _) = response_coded(&mut obs, 7, &mut Vec::new()).await;
-    assert!(ok, "{err:?}");
-    assert_eq!(res["image"]["data"], PNG_BASE64);
+    let (ok, res, _, _) = response_coded(&mut obs, 7, &mut Vec::new()).await;
+    assert!(ok);
+    assert!(res["image"]["data"] == PNG_BASE64);
 
     // Live events stream to observer.
     prompt(&r.hub, &live_s, "hello from owner");
@@ -723,7 +726,7 @@ async fn observer_enforces_strict_allowlist_and_live_only_attach_messages_image(
                 event: SessionEvent::Message { .. }
             } if session_id == &live_s.id
         )),
-        "observer did not receive live session events: {streamed:?}"
+        "observer did not receive live session events"
     );
 
     send(
@@ -883,7 +886,7 @@ async fn observer_does_not_receive_non_observer_broadcasts_or_suppress_owner_not
         },
     )
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("initial focus failed"));
     {
         let mut st = observer.lock();
         st.readonly = true;
@@ -898,9 +901,8 @@ async fn observer_does_not_receive_non_observer_broadcasts_or_suppress_owner_not
             sessions: vec![s.id.clone()],
         },
     )
-    .await
-    .unwrap_err();
-    assert_eq!(set_focus_err.code, Some(ERR_READ_ONLY));
+    .await;
+    assert!(matches!(set_focus_err, Err(e) if e.code == Some(ERR_READ_ONLY)));
 
     hub.toast(ToastLevel::Warn, "secret toast");
     let status = hub.update.status_for(true);
@@ -923,7 +925,7 @@ async fn observer_does_not_receive_non_observer_broadcasts_or_suppress_owner_not
                 | ServerFrame::UpdateApplying { .. }
                 | ServerFrame::Notify { .. }
         )),
-        "observer received restricted broadcast: {obs_frames:?}"
+        "observer received restricted broadcast"
     );
 
     let owner_frames = owner.out.drain();
@@ -935,7 +937,7 @@ async fn observer_does_not_receive_non_observer_broadcasts_or_suppress_owner_not
                 ..
             }
         )),
-        "owner notify was suppressed or missing: {owner_frames:?}"
+        "owner notify was suppressed or missing"
     );
     assert!(
         owner_frames
@@ -1112,6 +1114,7 @@ async fn ref_server_binary_auto_creates_distinct_full_and_observer_tokens() {
             .current_dir(&work)
             .args(["--port", &port.to_string(), "--idle-timeout", "-1"])
             .env_remove("REF_OBSERVER_TOKEN")
+            .env_remove("REF_DUMP_REQUESTS")
             .env("REF_UPDATE_API_BASE", format!("http://{addr}"))
             .env("REF_STATE_DIR", &state_dir)
             .env("REF_DATA_DIR", &data_dir)
