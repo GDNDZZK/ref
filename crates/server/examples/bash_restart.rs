@@ -23,6 +23,8 @@ const COMMAND: &str = r#"echo "BASH=$BASH_VERSION OS=$OSTYPE"; git --version"#;
 const SERVER: &str = "ref-server.exe";
 const MARKER: &str = "swap.marker";
 const COMMAND_NOT_FOUND: i32 = 127;
+const ROOT_CASES: [&str; 3] = ["default-root", "defaults-all", "local-copy"];
+const CACHE_CASES: [&str; 2] = ["negative-cache", "restore-before-shell"];
 const POLL: Duration = Duration::from_millis(100);
 const RPC_LIMIT: Duration = Duration::from_secs(8);
 const EXIT_LIMIT: Duration = Duration::from_secs(12);
@@ -333,7 +335,7 @@ fn report(case: &str, phase: &str, obs: &Observation) -> Result<bool> {
     let expected = if missing {
         obs.no_bash && !obs.bash_version && !obs.git_version
     } else {
-        bash_ok && (git_ok || (case == "default-root" && git_missing))
+        bash_ok && (git_ok || (ROOT_CASES.contains(&case) && git_missing))
     };
     let result = serde_json::to_string(obs)?;
     println!("case={case} phase={phase} version={APP_VERSION} {result} expected={expected}");
@@ -346,34 +348,76 @@ async fn check(case: &str) -> Result<Observation> {
     child
         .arg("check")
         .kill_on_drop(true)
+        .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     if case == "old-env" {
         let path = env::var_os("PROBE_REOPEN_PATH").context("reopen environment")?;
         child.env("PATH", path);
+    } else if CACHE_CASES.contains(&case) {
+        child.env("PROBE_CHECK_COPY", "1");
     }
-    let output = timeout(START_LIMIT + SHELL_LIMIT, child.output()).await??;
+    let output = timeout(START_LIMIT + SHELL_LIMIT, child.spawn()?.wait_with_output()).await??;
     ensure!(output.status.success(), "check failed");
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
 async fn run(case: &str, install: &Path, cwd: &Path) -> Result<()> {
     match case {
-        "runner" | "cmd-only" | "old-env" | "default-root" | "shadow-first" | "real-first"
-        | "negative-cache" => {}
+        "runner" | "cmd-only" | "old-env" | "shadow-first" | "real-first" => {}
+        _ if ROOT_CASES.contains(&case) || CACHE_CASES.contains(&case) => {}
         _ => bail!("unknown case"),
     }
     fs::create_dir(ref_proto::instances_dir().map_err(anyhow::Error::msg)?)?;
+    let mut ok = true;
+    #[cfg(windows)]
+    let mut metadata_error = None;
+    #[cfg(windows)]
+    if ROOT_CASES.contains(&case) {
+        // This OnceLock belongs to the probe, not to any of the servers.
+        let shells = ref_tools::windows_shells();
+        let list = if shells.is_empty() { "empty" } else { "nonempty" };
+        println!("detail=probe candidates {list}");
+        let mut matched = false;
+        for (key, label) in [
+            ("ProgramFiles", "Program Files"),
+            ("ProgramW6432", "Program W"),
+            ("ProgramFiles(x86)", "Program Files x"),
+            ("LOCALAPPDATA", "Local App Data"),
+        ] {
+            let Some(base) = env::var_os(key).map(PathBuf::from) else {
+                println!("detail=probe {label} unset");
+                ok = false;
+                continue;
+            };
+            for (layout, parent) in [("direct", base.clone()), ("nested", base.join("Programs"))] {
+                let bash = parent.join("Git").join("bin").join("bash.exe");
+                let listed = shells.contains(&bash);
+                let candidate = if listed { "listed" } else { "not listed" };
+                let state = match fs::metadata(&bash) {
+                    Ok(meta) if meta.is_file() => {
+                        let expected = case != "local-copy"
+                            || (key == "LOCALAPPDATA" && layout == "nested");
+                        matched |= expected;
+                        ok &= listed;
+                        "file"
+                    }
+                    Ok(_) => "not a file",
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => "missing",
+                    Err(e) => {
+                        // Keep the first error, but still collect the other roots and all phases.
+                        metadata_error.get_or_insert(e);
+                        "inaccessible"
+                    }
+                };
+                println!("detail=probe {label} {layout} {state} {candidate}");
+            }
+        }
+        ok &= matched;
+    }
     let (mut a, old) = connect(&Target::Auto, cwd).await.context("A connect")?;
     let first = observe(&mut a, &old, cwd).await.context("A probe")?;
-    let mut ok = report(case, "A", &first)?;
+    ok &= report(case, "A", &first)?;
 
-    // Only the disposable copy moves. B inherits exactly the same PATH string as A.
-    let root = install.parent().context("install root")?;
-    let copy = root.join("Git copy");
-    let hidden = root.join("Git hidden");
-    if case == "negative-cache" {
-        fs::rename(&copy, &hidden).context("hide copy")?;
-    }
     let new = swap(&mut a, &old, install, cwd).await.context("swap")?;
     let target = Target::Explicit {
         url: format!("ws://{LOOPBACK_V4}:{}/", new.port),
@@ -382,6 +426,17 @@ async fn run(case: &str, install: &Path, cwd: &Path) -> Result<()> {
     let (mut b, live) = connect(&target, cwd).await.context("B connect")?;
     let same_process = live.pid == new.pid && live.started_at == new.started_at;
     ensure!(same_process && live.port == new.port, "B identity");
+
+    // B is already connected with the original PATH. Vary only the first Shell window.
+    let root = install.parent().context("install root")?;
+    let copy = root.join("Git copy");
+    let hidden = root.join("Git hidden");
+    if CACHE_CASES.contains(&case) {
+        fs::rename(&copy, &hidden).context("hide copy")?;
+        if case == "restore-before-shell" {
+            fs::rename(&hidden, &copy).context("restore copy")?;
+        }
+    }
     let second = observe(&mut b, &live, cwd).await.context("B probe")?;
     ok &= report(case, "B", &second)?;
     if case == "negative-cache" {
@@ -401,6 +456,10 @@ async fn run(case: &str, install: &Path, cwd: &Path) -> Result<()> {
     ensure!(cold.started_at > live.started_at, "C start");
     exited(cold.pid).await?;
     ensure!(instance()?.is_none(), "remaining instance");
+    #[cfg(windows)]
+    if let Some(e) = metadata_error {
+        return Err(e).context("default root metadata");
+    }
     ensure!(ok, "unexpected observations");
     Ok(())
 }
@@ -413,6 +472,15 @@ async fn dispatch() -> Result<()> {
     match args.as_slice() {
         [mode, case] if mode == "run" => run(case, &install, &cwd).await,
         [mode] if mode == "check" => {
+            #[cfg(windows)]
+            if env::var_os("PROBE_CHECK_COPY").is_some() {
+                let root = install.parent().context("install root")?;
+                let bash = root.join("Git copy").join("bin").join("bash.exe");
+                let listed = ref_tools::windows_shells().contains(&bash);
+                let result = if listed { "listed" } else { "not listed" };
+                eprintln!("detail=check restored copy {result}");
+                ensure!(listed, "restored copy missing");
+            }
             let (mut ws, info) = connect(&Target::Auto, &cwd)
                 .await
                 .context("check connect")?;

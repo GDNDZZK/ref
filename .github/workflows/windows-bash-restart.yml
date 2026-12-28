@@ -42,6 +42,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $limitMs = 120000
           $fallbacks = 'ProgramFiles', 'ProgramW6432', 'ProgramFiles(x86)', 'LOCALAPPDATA'
+          $rootCases = 'default-root', 'defaults-all', 'local-copy'
           $systemPath = "$env:SystemRoot\System32;$env:SystemRoot"
           $offline = '{"update":{"check":"off","auto_download":false},"proxy":"direct"}'
 
@@ -88,11 +89,12 @@ jobs:
           function Set-Control($case, $vars, $root, $gitRoot) {
             $cmd = "$gitRoot\cmd"
             switch ($case) {
-              'runner' {
-                $vars.PATH = $env:PATH
+              { $_ -in 'runner', 'defaults-all' } {
+                if ($case -eq 'runner') { $vars.PATH = $env:PATH }
                 foreach ($key in $fallbacks) {
                   $base = [Environment]::GetEnvironmentVariable($key)
                   if ($base) { $vars[$key] = $base }
+                  elseif ($case -eq 'defaults-all') { throw 'Missing runner default root' }
                 }
               }
               'cmd-only' { $vars.PATH = "$cmd;$systemPath" }
@@ -100,7 +102,13 @@ jobs:
               'default-root' {
                 foreach ($key in $fallbacks) {
                   $base = [Environment]::GetEnvironmentVariable($key)
-                  if ($base -and ($gitRoot -in "$base\Git", "$base\Programs\Git")) {
+                  if (!$base) { continue }
+                  $listed = $gitRoot -in "$base\Git", "$base\Programs\Git"
+                  $direct = $gitRoot -eq "$base\Git"
+                  $nested = $gitRoot -eq "$base\Programs\Git"
+                  Write-Host "case=$case key=$key listed=$listed direct=$direct nested=$nested"
+                  if ($listed -ne ($direct -or $nested)) { throw 'Default root comparison mismatch' }
+                  if ($listed) {
                     $vars[$key] = $base
                     return
                   }
@@ -116,14 +124,18 @@ jobs:
                 $vars.PATH = if ($case -eq 'shadow-first') { "$shadow;$cmd;$systemPath" }
                              else { "$cmd;$shadow;$systemPath" }
               }
-              'negative-cache' {
+              { $_ -in 'negative-cache', 'restore-before-shell', 'local-copy' } {
                 $copy = "$root\Git copy"
+                if ($case -eq 'local-copy') {
+                  $vars.LOCALAPPDATA = "$root\local data"
+                  $copy = "$($vars.LOCALAPPDATA)\Programs\Git"
+                }
                 $options = @($gitRoot, $copy, '/E', '/XJ', '/R:0', '/W:0', '/NFL', '/NDL', '/NP')
                 Invoke-Child "$env:SystemRoot\System32\robocopy.exe" $options $vars -CopyGit
                 if (![IO.File]::Exists("$copy\bin\bash.exe") -or ![IO.File]::Exists("$copy\cmd\git.exe")) {
                   throw 'Incomplete Git copy'
                 }
-                $vars.PATH = "$copy\cmd;$systemPath"
+                if ($case -ne 'local-copy') { $vars.PATH = "$copy\cmd;$systemPath" }
               }
             }
           }
@@ -149,6 +161,29 @@ jobs:
             $start.RedirectStandardError = $true
             $start.Environment.Clear()
             foreach ($key in $vars.Keys) { $start.Environment[$key] = $vars[$key] }
+            if ($Probe -and $case -in $rootCases) {
+              $consistent = $true
+              $visible = $false
+              foreach ($key in $fallbacks) {
+                $base = $start.Environment[$key]
+                $same = $base -and [string]::Equals($base, $vars[$key], [StringComparison]::Ordinal)
+                $direct = $base -and [IO.File]::Exists("$base\Git\bin\bash.exe")
+                $nested = $base -and [IO.File]::Exists("$base\Programs\Git\bin\bash.exe")
+                Write-Host "case=$case key=$key copied=$same directFile=$direct nestedFile=$nested"
+                $consistent = $consistent -and $same
+                $expected = switch ($case) {
+                  'default-root' {
+                    ($direct -and $gitRoot -eq "$base\Git") -or ($nested -and $gitRoot -eq "$base\Programs\Git")
+                  }
+                  'defaults-all' { $direct -or $nested }
+                  'local-copy' { $key -eq 'LOCALAPPDATA' -and $nested }
+                }
+                $visible = $visible -or $expected
+              }
+              if (!$consistent -or !$visible) {
+                throw [IO.InvalidDataException]::new('Invalid default root environment')
+              }
+            }
             foreach ($value in $arguments) { $start.ArgumentList.Add($value) }
             $ms = $limitMs - $clock.ElapsedMilliseconds
             if ($ms -le 0) { throw 'Case timeout' }
@@ -207,7 +242,9 @@ jobs:
           }
 
           $gitRoot = Find-GitRoot
-          $cases = 'runner', 'cmd-only', 'old-env', 'default-root', 'shadow-first', 'real-first', 'negative-cache'
+          $cases = 'runner', 'cmd-only', 'old-env'
+          $cases += $rootCases
+          $cases += 'shadow-first', 'real-first', 'negative-cache', 'restore-before-shell'
           $failed = @()
           $verified = $false
           foreach ($case in $cases) {
@@ -239,6 +276,7 @@ jobs:
               Invoke-Child "$install\bash_restart.exe" @('run', $case) $vars -Probe
             } catch {
               $failed += $case
+              if ($_.Exception -is [IO.InvalidDataException]) { $stage = 'environment' }
               $code = $_.Exception.GetBaseException().HResult
               Write-Host "case=$case failed=$stage hresult=$code line=$($_.InvocationInfo.ScriptLineNumber) type=$($_.Exception.GetType().Name) elapsed_ms=$($clock.ElapsedMilliseconds)"
             } finally {
@@ -251,4 +289,4 @@ jobs:
             }
           }
           if ($failed.Count) { throw "Unexpected cases: $($failed -join ', ')" }
-          Write-Host 'All seven controls matched their predictions.'
+          Write-Host "All $($cases.Count) controls matched their predictions."
