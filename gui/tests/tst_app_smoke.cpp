@@ -292,6 +292,7 @@ struct StartupCase : QObject
 	bool observeInstance(qint64 directPid);
 	bool sameServer() const;
 	bool awaitProof(QProcess& starter);
+	bool autoGone();
 	bool awaitAutoExit(QDeadlineTimer until);
 	bool listen();
 	void onHttp();
@@ -787,16 +788,103 @@ bool StartupCase::checkLog() const
 	return idle.isEmpty() && term.size() == 1 && term.first() < shutdown.first();
 }
 
-bool StartupCase::awaitAutoExit(QDeadlineTimer until)
+bool StartupCase::autoGone()
 {
-	if(route != Route::Auto || !proved || !instance)
+	if(fault != Fault::None)
 	{
 		return false;
 	}
-	exited = pump(until, [&] {
-		return !client::processIsAlive(instance->pid) && !QFileInfo::exists(QDir(instances).filePath(u"%1.json"_s.arg(instance->pid)));
+	if(route != Route::Auto || !proved || !instance || birth <= 0 || record.isEmpty() || instances != client::instancesDirectory()
+	   || !privateDir(root) || !privateDir(state) || !privateDir(instances))
+	{
+		fail(Fault::Scope);
+		return false;
+	}
+
+	const bool alive = client::processIsAlive(instance->pid);
+	if(alive)
+	{
+		// The image can disappear during exit; that alone does not prove death.
+		const qint64 current = serverBirth(instance->pid);
+		if(current >= 0 && current != birth)
+		{
+			fail(Fault::Identity);
+			return false;
+		}
+	}
+
+	// liveInstances() removes stale records. Inspect every entry first, even
+	// those it would skip, and never wait for a dead process's debris to go away.
+	const QDir dir(instances);
+	const QFileInfo original(dir, u"%1.json"_s.arg(instance->pid));
+	bool sawLock = false, sawRecord = false;
+	std::error_code error;
+	std::filesystem::directory_iterator it(QFileInfo(instances).filesystemFilePath(), error), end;
+	for(; !error && it != end; it.increment(error))
+	{
+		const auto name = it->path().filename();
+		std::error_code statusError;
+		const auto status = it->symlink_status(statusError);
+		const bool regular = !statusError && std::filesystem::is_regular_file(status);
+		if(!sawLock && name == ".spawn.lock" && regular && singleFile(QFileInfo(dir, u".spawn.lock"_s)))
+		{
+			sawLock = true;
+			continue;
+		}
+		if(!alive || sawRecord || name != original.filesystemFilePath().filename())
+		{
+			fail(Fault::Residual);
+			return false;
+		}
+		sawRecord = true;
+		// The live server may unlink the record between enumeration and open.
+		const auto removed = [&](std::filesystem::file_status entry) {
+			return entry.type() == std::filesystem::file_type::not_found && (!statusError || statusError == std::errc::no_such_file_or_directory);
+		};
+		if(removed(status))
+		{
+			continue;
+		}
+		const QByteArray bytes = regular ? evidenceFile(original.filePath()) : QByteArray{};
+		if(regular && bytes.isEmpty() && removed(std::filesystem::symlink_status(it->path(), statusError)))
+		{
+			continue;
+		}
+		QJsonObject current;
+		if(!evidenceObject(bytes, current) || current != record)
+		{
+			fail(Fault::Identity);
+			return false;
+		}
+	}
+	if(error)
+	{
+		fail(Fault::Residual);
+		return false;
+	}
+	if(alive)
+	{
+		return false; // require a fresh enumeration after observing death
+	}
+	if(client::processIsAlive(instance->pid))
+	{
+		fail(Fault::Identity);
+		return false;
+	}
+	return true;
+}
+
+bool StartupCase::awaitAutoExit(QDeadlineTimer until)
+{
+	const bool done = pump(until, [&] {
+		if(fault != Fault::None)
+		{
+			return true;
+		}
+		const bool gone = autoGone();
+		return gone || fault != Fault::None;
 	});
-	return exited && fault == Fault::None;
+	return done && fault == Fault::None && !until.hasExpired();
 }
 
 void StartupCase::release()
@@ -1318,8 +1406,13 @@ void TestAppSmoke::startsTheBackendItself()
 	QVERIFY2(run.exitCode == 0, qPrintable(u"exitCode=%1\nstderr:\n%2"_s.arg(run.exitCode).arg(run.err)));
 	QCOMPARE(run.out, u"ready\n"_s);
 	QVERIFY(c.proved);
-	QTRY_VERIFY_WITH_TIMEOUT(client::liveInstances(client::instancesDirectory()).isEmpty(), ServerExitTimeoutMs);
 	QVERIFY(c.awaitAutoExit(until));
+	QVERIFY(c.fault == Fault::None && !until.hasExpired());
+	QTRY_VERIFY_WITH_TIMEOUT(client::liveInstances(client::instancesDirectory()).isEmpty(), ServerExitTimeoutMs);
+	QVERIFY(c.fault == Fault::None && !until.hasExpired());
+	QVERIFY(c.autoGone());
+	QVERIFY(c.fault == Fault::None && !until.hasExpired());
+	c.exited = true;
 	QVERIFY(c.finish());
 	cleanup.dismiss();
 	m_directory.setAutoRemove(true);
