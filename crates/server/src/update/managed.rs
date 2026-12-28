@@ -37,7 +37,8 @@ pub(super) struct ManagedStage {
 }
 
 impl ManagedStage {
-    fn begin(root: Locked, spec: &PackageSpec) -> Result<Self> {
+    fn begin(root: Locked, spec: &PackageSpec, state: &Path) -> Result<Self> {
+        resume::ensure_no_pending(state, root.owner())?;
         let work = txn::begin(&root, spec)?;
         Ok(Self {
             root, tx: work.tx_id, generation: work.generation, sha: spec.archive_sha256,
@@ -148,6 +149,39 @@ impl Drop for DownloadGuard<'_> {
     }
 }
 
+// A detached blocking job still owns its workspace. Losing its waiter
+// cannot establish clean cancellation or transfer transaction ownership.
+async fn wait_blocking<T: Send + 'static>(
+    hub: &Hub, cache_only: bool, job: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    struct Waiter<'a> {
+        hub: &'a Hub,
+        cache_only: bool,
+        armed: bool,
+    }
+    impl Drop for Waiter<'_> {
+        fn drop(&mut self) {
+            if !self.armed { return; }
+            let message = "Managed update waiter cancelled; verify preparation before retrying";
+            tracing::warn!("{message}");
+            if self.hub.shutdown.is_cancelled() { return; }
+            if !self.cache_only { super::fail_pending_update_tool(self.hub, message); }
+            {
+                let mut state = lock(&self.hub.update.state);
+                state.phase = UpdatePhase::Error;
+                state.error = Some(message.into());
+                state.downloaded_bytes = 0;
+                state.total_bytes = None;
+            }
+            self.hub.broadcast_update_status(&self.hub.update.status_for(true));
+        }
+    }
+    let mut waiter = Waiter { hub, cache_only, armed: true };
+    let result = tokio::task::spawn_blocking(job).await;
+    waiter.armed = false;
+    result?
+}
+
 fn phase(hub: &Hub, phase: UpdatePhase) {
     lock(&hub.update.state).phase = phase;
     hub.broadcast_update_status(&hub.update.status_for(true));
@@ -179,11 +213,12 @@ pub(super) async fn managed_stage(
         archive_name: name,
         archive_sha256: sha,
     };
-    let mut stage = tokio::task::spawn_blocking(move || -> Result<_> {
+    let state = hub.update.state_dir.clone().context("missing update state directory")?;
+    let mut stage = wait_blocking(hub, cache_only, move || {
         let root = ref_win_install::lock(&owner, false)?;
         ensure!(txn::current_version(root.owner())? == ref_proto::APP_VERSION, "installed version changed");
-        ManagedStage::begin(root, &spec)
-    }).await??;
+        ManagedStage::begin(root, &spec, &state)
+    }).await?;
     if stage.work.as_ref().is_some_and(|w| !w.cached) {
         let mut guard = DownloadGuard { stage: &mut stage, hub, cache_only, armed: true };
         let download = async {
@@ -220,7 +255,7 @@ pub(super) async fn managed_stage(
     if !cache_only {
         phase(hub, UpdatePhase::Extracting);
     }
-    tokio::task::spawn_blocking(move || stage.finish(cache_only)).await?
+    wait_blocking(hub, cache_only, move || stage.finish(cache_only)).await
 }
 
 #[derive(Serialize, Deserialize)]
@@ -274,7 +309,7 @@ pub(super) async fn run_pipeline(
         Ok(pair) => pair,
         Err(e) => return stage.fail(e),
     };
-    let (mut stage, handoff) = tokio::task::spawn_blocking(move || {
+    let (mut stage, handoff) = wait_blocking(hub, false, move || {
         let launch = || -> Result<_> {
             let _image = txn::pin_helper(&stage.root, stage.tx)?;
             handoff::spawn_managed(&stage.updater, stage.root.writer(), &plan)
@@ -283,7 +318,7 @@ pub(super) async fn run_pipeline(
             Ok(channel) => Ok((stage, channel)),
             Err(e) => stage.fail(e),
         }
-    }).await??;
+    }).await?;
     // No queue has been drained until the child has verified the complete
     // preparation and replied READY. No await/cancellation point before GO.
     let pending = lock(&hub.update.pending_update_tool).clone();
@@ -461,13 +496,37 @@ mod tests {
             tag: "v0.0.2".into(), display_version: "0.0.2".into(), target: owner.target.clone(),
             archive_name: name, archive_sha256: apply::compute_file_sha256(&archive)?.parse()?,
         };
+        let state = base.join("handoff").join("test-state");
         let begin = || -> Result<_> {
-            ManagedStage::begin(ref_win_install::lock(&owner, false)?, &spec)
+            ManagedStage::begin(ref_win_install::lock(&owner, false)?, &spec, &state)
         };
         let mut opts = crate::HubOptions::new(base.join("handoff").join("test-data"));
         opts.home = None;
-        opts.state_dir = Some(base.join("handoff").join("test-state"));
+        opts.state_dir = Some(state.clone());
         let hub = Hub::new(opts);
+        phase(&hub, UpdatePhase::Downloading);
+        let (running, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (finished, settled) = tokio::sync::oneshot::channel();
+        let job = {
+            let (owner, spec, state) = (owner.clone(), spec.clone(), state.clone());
+            move || -> Result<()> {
+                let stage = ManagedStage::begin(ref_win_install::lock(&owner, false)?, &spec, &state)?;
+                running.send(()).unwrap();
+                wait.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+                drop(stage);
+                finished.send(()).unwrap();
+                Ok(())
+            }
+        };
+        let mut first = Box::pin(wait_blocking(&hub, false, job));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        ready.await?;
+        drop(first);
+        assert_eq!(lock(&hub.update.state).phase, UpdatePhase::Error);
+        assert!(ref_win_install::lock(&owner, false).is_err_and(|e| e.writer_busy()));
+        release.send(()).unwrap();
+        settled.await?;
         for cache_only in [true, false] {
             for count in [0, bytes.len() / 2, bytes.len()] {
                 let mut stage = begin()?;
@@ -507,12 +566,23 @@ mod tests {
         drop(queued);
         let mut stage = begin()?;
         stage.work.as_mut().unwrap().archive.write_all(&bytes)?;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        drop(tokio::task::spawn_blocking(move || {
-            assert!(stage.finish(true).unwrap().is_none());
-            tx.send(()).unwrap();
+        phase(&hub, UpdatePhase::Verifying);
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (finished, settled) = tokio::sync::oneshot::channel();
+        let mut outer = Box::pin(wait_blocking(&hub, true, move || {
+            started.send(()).unwrap();
+            wait.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            assert!(stage.finish(true)?.is_none());
+            finished.send(()).unwrap();
+            Ok(())
         }));
-        rx.await?;
+        assert!(futures_util::poll!(&mut outer).is_pending());
+        running.await?;
+        drop(outer);
+        assert_eq!(lock(&hub.update.state).phase, UpdatePhase::Error);
+        release.send(()).unwrap();
+        settled.await?;
         let mut cached = begin()?;
         assert!(cached.work.as_ref().unwrap().cached);
         assert!(cached.fail::<()>(anyhow!("explicit failure")).is_err());

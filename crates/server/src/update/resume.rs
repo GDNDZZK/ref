@@ -348,6 +348,51 @@ fn verify_result(result: &ManagedResult, owner: &Identity, last: &Outcome) -> an
     super::managed::is_receiver(&owner.app, result.receiver)
 }
 
+/// A second server sharing this private state root must not replace `last`
+/// while the restart receiver is still entitled to claim its queues.
+#[cfg(windows)]
+pub(super) fn ensure_no_pending(state: &Path, owner: &Identity) -> anyhow::Result<()> {
+    let Some(last) = txn::last(owner)? else { return Ok(()) };
+    if last.decision == Decision::Cancelled { return Ok(()); }
+    let dir = handoff_dir(state, owner.install_id, last.tx_id)?;
+    let Some(_pins) = pin_dir(&dir, false)? else { return Ok(()) };
+    let Some((file, data)) = read_envelope::<ManagedResume>(&resume_path(&dir), false)? else {
+        return Ok(());
+    };
+    drop(file);
+    let now = ref_proto::now_ms();
+    if now.saturating_sub(data.resume.created_at_ms) > RESUME_TTL_MS { return Ok(()); }
+    verify_resume(&data, owner, &last)?;
+    if let Some((_, result)) = read_envelope::<ManagedResult>(&result_path(&dir), false)?
+        && result.install_id == owner.install_id && result.tx_id == last.tx_id
+        && result.from_version == last.from_version && result.to_version == last.to_version
+        && result.restart == Restart::NotAttempted
+    {
+        return Ok(());
+    }
+    anyhow::bail!("Waiting for the previous update receiver to claim suspended sessions")
+}
+
+#[cfg(windows)]
+async fn read_exclusive<T: serde::de::DeserializeOwned + Serialize>(
+    path: &Path,
+) -> anyhow::Result<Option<(File, T)>> {
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
+    // A status probe may have opened the file just before this claim.
+    const PROBE_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+    let until = tokio::time::Instant::now() + PROBE_GRACE;
+    loop {
+        match read_envelope(path, true) {
+            Err(e) if e.downcast_ref::<io::Error>().and_then(io::Error::raw_os_error)
+                == Some(ERROR_SHARING_VIOLATION as i32) && tokio::time::Instant::now() < until => {
+                tokio::time::sleep(super::apply::PROCESS_POLL_INTERVAL).await;
+            }
+            other => return other,
+        }
+    }
+}
+
 #[cfg(windows)]
 async fn claim_managed(
     dir: &Path, owner: &Identity, last: &Outcome,
@@ -373,8 +418,8 @@ async fn claim_managed(
     }
     // Only this open object can be renamed. A competing reader may win or
     // force both to stop, but can never execute a second copy.
-    let Some((file, data)) = read_envelope::<ManagedResume>(&resume, true)? else { return Ok(None) };
-    let (report, feedback) = read_envelope::<ManagedResult>(&result, true)?.context("restart feedback lost")?;
+    let Some((file, data)) = read_exclusive::<ManagedResume>(&resume).await? else { return Ok(None) };
+    let (report, feedback) = read_exclusive::<ManagedResult>(&result).await?.context("restart feedback lost")?;
     verify_resume(&data, owner, last)?;
     if !verify_result(&feedback, owner, last)? { return Ok(None); }
     let latest = txn::last(owner)?.context("lost maintenance decision")?;
@@ -1379,7 +1424,7 @@ mod tests {
     }
 
     #[cfg(all(windows, ref_setup_fixture))]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn claim_managed_once() -> anyhow::Result<()> {
         let base = Path::new(env!("REF_SETUP_FIXTURE_ROOT")).join("handoff");
         let owner = super::super::fixture_owner(&base.join("ref"));
@@ -1389,9 +1434,10 @@ mod tests {
         std::fs::create_dir(&state)?;
         let dir = handoff_dir(&state, owner.install_id, last.tx_id)?;
         assert!(claim_managed(&dir, &owner, &last).await?.is_none());
+        ensure_no_pending(&state, &owner)?;
         reserve(&dir)?;
         assert!(reserve(&dir).is_err());
-        let resume = ManagedResume {
+        let mut resume = ManagedResume {
             install_id: owner.install_id, tx_id: last.tx_id,
             resume: UpdateResume {
                 created_at_ms: ref_proto::now_ms(), updated_from: last.from_version.clone(),
@@ -1404,6 +1450,16 @@ mod tests {
         publish_once(&path, &data)?;
         assert!(publish_once(&path, b"unexpected").is_err());
         assert_eq!(std::fs::read(&path)?, data);
+        assert!(ensure_no_pending(&state, &owner).is_err());
+        let denied = File::options().read(true).share_mode(0).open(&path)?;
+        let failure = ensure_no_pending(&state, &owner).unwrap_err();
+        assert_eq!(failure.downcast_ref::<io::Error>().and_then(io::Error::raw_os_error), Some(32));
+        drop(denied);
+        resume.resume.created_at_ms -= RESUME_TTL_MS + 1;
+        std::fs::write(&path, serde_json::to_vec(&resume)?)?;
+        ensure_no_pending(&state, &owner)?;
+        assert!(claim_managed(&dir, &owner, &last).await.is_err());
+        std::fs::write(&path, &data)?;
         let pending = claim_managed(&dir, &owner, &last);
         tokio::pin!(pending);
         assert!(futures_util::poll!(&mut pending).is_pending());
@@ -1436,14 +1492,42 @@ mod tests {
         assert_eq!(std::fs::read(&claimed)?, b"existing");
         std::fs::remove_file(claimed)?;
         std::fs::remove_file(&result)?;
-        let a = claim_managed(&dir, &owner, &last);
-        let b = claim_managed(&dir, &owner, &last);
-        tokio::pin!(a, b);
-        assert!(futures_util::poll!(&mut a).is_pending());
-        assert!(futures_util::poll!(&mut b).is_pending());
+        // Separate blocking threads both observe a missing report. Hold both
+        // there while the second updater obtains the writer and rechecks last.
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let contender = || {
+            let (dir, owner, last) = (dir.clone(), owner.clone(), last.clone());
+            let barrier = barrier.clone();
+            let runtime = tokio::runtime::Handle::current();
+            tokio::task::spawn_blocking(move || runtime.block_on(async move {
+                let claim = claim_managed(&dir, &owner, &last);
+                tokio::pin!(claim);
+                let waiting = futures_util::poll!(&mut claim).is_pending();
+                tokio::time::timeout(FEEDBACK_WAIT, barrier.wait()).await.unwrap();
+                tokio::time::timeout(FEEDBACK_WAIT, barrier.wait()).await.unwrap();
+                assert!(waiting);
+                claim.await
+            }))
+        };
+        let (a, b) = (contender(), contender());
+        tokio::time::timeout(FEEDBACK_WAIT, barrier.wait()).await?;
         publish_once(&result, &serde_json::to_vec(&feedback)?)?;
+        let writer = ref_win_install::lock(&owner, false)?;
+        let blocked = ensure_no_pending(&state, writer.owner());
+        drop(writer);
+        tokio::time::timeout(FEEDBACK_WAIT, barrier.wait()).await?;
+        assert!(blocked.is_err());
         let (a, b) = tokio::join!(a, b);
-        assert_ne!(a?.is_some(), b?.is_some());
+        let mut claims = 0;
+        for result in [a?, b?] {
+            match result {
+                Ok(Some(_)) => claims += 1,
+                Ok(None) => {}
+                Err(e) => assert_eq!(e.downcast_ref::<io::Error>().and_then(io::Error::raw_os_error), Some(32)),
+            }
+        }
+        assert_eq!(claims, 1);
+        ensure_no_pending(&state, &owner)?;
         assert!(claim_managed(&dir, &owner, &last).await?.is_none());
         assert!(!path.exists());
         Ok(())

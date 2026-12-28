@@ -199,6 +199,8 @@ impl UpdateManager {
         let scope = self.checked_scope()?;
         if let Some(owner) = &scope {
             ref_win_install::txn::update_allowed(owner).map_err(|e| e.to_string())?;
+            let state = self.state_dir.as_deref().ok_or("Cannot locate the update state directory")?;
+            resume::ensure_no_pending(state, owner).map_err(|e| format!("{e:#}"))?;
         }
         Ok(scope)
     }
@@ -308,6 +310,8 @@ impl UpdateManager {
         #[cfg(windows)]
         let blocked = if st.restoring {
             Some("Waiting for update restart feedback".to_owned())
+        } else if Self::is_busy_phase(st.phase) {
+            Some("Update already in progress".to_owned())
         } else if self.is_mock {
             None
         } else {
@@ -926,7 +930,7 @@ impl UpdateManager {
         };
 
         #[cfg(windows)]
-        if let Some(owner) = self.checked_scope()? {
+        if let Some(owner) = self.update_scope()? {
             install::managed_eligible(&owner, &release, target)?;
         }
         let has_assets = install::release_has_matching_assets(
@@ -1266,6 +1270,10 @@ mod tests {
         let status = manager.status_for(true);
         assert!(!status.can_apply_update);
         assert_eq!(status.cannot_apply_reason, manager.checked_scope().err());
+        lock(&manager.state).phase = UpdatePhase::Downloading;
+        let busy = manager.status_for(true);
+        assert!(!busy.can_apply_update);
+        assert_eq!(busy.cannot_apply_reason.as_deref(), Some("Update already in progress"));
     }
 
     #[test]
