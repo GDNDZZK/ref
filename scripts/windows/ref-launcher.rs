@@ -3,7 +3,7 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
@@ -11,6 +11,7 @@ use std::process::{self, Command};
 
 const START_FAILED: i32 = 127;
 const WAIT_FAILED: i32 = 126;
+const ERROR_SHARING_VIOLATION: i32 = 32;
 const CTRL_C_EVENT: u32 = 0;
 const CTRL_BREAK_EVENT: u32 = 1;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -100,12 +101,7 @@ fn resolve_target(launcher: &Path) -> io::Result<PathBuf> {
     }
     let app = bin.ancestors().nth(2).ok_or_else(invalid_layout)?;
     open_regular(launcher)?;
-    // Preflight only. The real TUI rechecks state and holds its own lock.
-    let _preflight = open_regular(&app.join(r".ref-setup\run.lock"))?;
-    open_regular(&app.join("ref-server.exe"))?;
-    let target = app.join("ref.exe");
-    open_regular(&target)?;
-    Ok(target)
+    Ok(app.join("ref.exe"))
 }
 
 fn run(target: &Path, args: impl Iterator<Item = OsString>) -> io::Result<i32> {
@@ -117,30 +113,45 @@ fn run(target: &Path, args: impl Iterator<Item = OsString>) -> io::Result<i32> {
         }
     }
 
-    // Deny replacement during spawn, not during the child's lifetime (self-update).
-    let guard = open_regular(target)?;
-    let mut child = Command::new(target).args(args).spawn()?;
-    drop(guard);
+    // File::options creates non-inheritable handles. Keep all three through spawn,
+    // then let the real TUI own its run guard without blocking self-update here.
+    let mut child = {
+        let app = target.parent().ok_or_else(invalid_layout)?;
+        let _lock = open_regular(&app.join(r".ref-setup\run.lock"))?;
+        let _server = open_regular(&app.join("ref-server.exe"))?;
+        let _tui = open_regular(target)?;
+        Command::new(target).args(args).spawn()?
+    };
     match child.wait().map(|status| status.code()) {
         Ok(Some(code)) => Ok(code),
-        _ => {
-            eprintln!("ref: could not wait for the installed TUI");
-            Ok(WAIT_FAILED)
-        }
+        _ => Ok(failure(WAIT_FAILED, "could not wait for the installed TUI")),
     }
+}
+
+fn failure(code: i32, message: &str) -> i32 {
+    // A closed stderr pipe must not replace the failure code or contaminate stdout.
+    if writeln!(io::stderr().lock(), "ref: {message}").is_err() {
+        process::exit(code);
+    }
+    code
 }
 
 fn main() {
     let result = env::current_exe()
         .and_then(|launcher| resolve_target(&launcher))
         .and_then(|target| run(&target, env::args_os().skip(1)));
-    match result {
-        Ok(code) => process::exit(code),
-        Err(_) => {
-            eprintln!(
-                r"ref: cannot start the installed TUI; retry later or run .\.ref-setup\ref-maint.exe recover from the ref installation directory"
-            );
-            process::exit(START_FAILED);
+    let code = match result {
+        Ok(code) => code,
+        Err(error) => {
+            let message = if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+                "installation is busy; retry after maintenance"
+            } else if error.kind() == io::ErrorKind::NotFound {
+                r"installation file missing; retry later or run .\.ref-setup\ref-maint.exe recover from the ref installation directory"
+            } else {
+                "cannot start the installed TUI; check the installation"
+            };
+            failure(START_FAILED, message)
         }
-    }
+    };
+    process::exit(code);
 }
