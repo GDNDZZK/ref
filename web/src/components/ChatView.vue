@@ -1129,7 +1129,22 @@ const sessionImages = computed<ImageRef[]>(() => {
   }
   return list
 })
-const selectedUrl = ref<string>()
+
+type SelectionLease = {
+  session: ChatSession
+  key: string
+  id: string
+  preview: boolean
+  generation: number
+  revision: number
+  signal: AbortSignal
+  selectionId: number
+  fallbackError?: string
+}
+
+const selection = shallowRef<SelectionLease>()
+let selectedRequest: AbortController | undefined
+let selectionSerial = 0
 const lightboxOpen = ref(false)
 const selectedKey = ref<string>()
 const everOpenedLightbox = ref(false)
@@ -1159,30 +1174,50 @@ const selectedRevision = computed(() => {
   const id = selectedImage.value?.id
   return id ? props.session.imageRevision(id) : 0
 })
+
+function currentSelection(lease: SelectionLease): boolean {
+  const { session, signal, preview, generation } = lease
+  if (signal.aborted || signal !== selectedRequest?.signal || session !== props.session) return false
+  if (!lightboxOpen.value || !pageVisible.value || !paneVisible.value) return false
+  const image = selectedImage.value
+  if (!image || image.id !== lease.id || imageKey(image) !== lease.key) return false
+  if ((image.preview !== undefined) !== preview || selectedRevision.value !== lease.revision) return false
+  if (preview) return session.previewsEnabled && session.previewGeneration === generation
+  return session.storedImagesEnabled && session.imageGeneration === generation
+}
+
+function selectionUrl({ session, preview, id }: SelectionLease): string | undefined {
+  return preview ? session.previewUrl(id) : session.storedUrl(id)
+}
+
+function selectionError({ session, preview, id }: SelectionLease): string | undefined {
+  return preview ? session.previewError(id) : session.storedError(id)
+}
+
+// The lease check belongs to the selection. A thumbnail can renew its shared link.
 const lightboxItems = computed<LightboxItem[]>(() =>
-  sessionImages.value.map((image) => {
+  sessionImages.value.map((image, index) => {
     const caption = imageCaption(image) || t('chat.preview.image')
-    if (image !== selectedImage.value) return { caption, url: '' }
-    const id = image.id!
-    const session = props.session
-    const preview = image.preview !== undefined
-    const cached = preview ? session.previewUrl(id) : session.storedUrl(id)
-    const url = cached && cached === selectedUrl.value ? cached : ''
-    const code = preview ? session.previewError(id) : session.storedError(id)
+    const lease = selection.value
+    if (index !== lightboxIndex.value || !lease || !currentSelection(lease)) return { caption, url: '' }
+
+    const { session, preview, id, generation, selectionId, fallbackError } = lease
+    const url = fallbackError ? '' : (selectionUrl(lease) ?? '')
+    const code = fallbackError ?? selectionError(lease)
     const error = code ? t(previewErrorKey(code)) : undefined
-    const generation = preview ? session.previewGeneration : session.imageGeneration
     const decodeFailed = () => {
+      if (!currentSelection(lease) || selectionUrl(lease) !== url) return
       if (preview) session.previewDecodeFailed(id, url, generation)
       else session.storedFailed(id, url, generation)
     }
-    return { url, caption, error, decodeFailed }
+    return { url, caption, error, decodeFailed, selectionId }
   }),
 )
 
 function releaseSelection(): void {
   selectedRequest?.abort()
   selectedRequest = undefined
-  selectedUrl.value = undefined
+  selection.value = undefined
 }
 
 function clearLightbox(): void {
@@ -1202,8 +1237,6 @@ watch(
   },
 )
 watch([() => props.session, () => props.session.imageGeneration], clearLightbox)
-
-let selectedRequest: AbortController | undefined
 
 // Only prefetch adjacent stored pictures. Never read a Markdown source speculatively.
 async function ensureImageUrl(image: ImageRef | undefined, signal: AbortSignal): Promise<void> {
@@ -1228,27 +1261,35 @@ async function loadSelected(index: number, retry = false): Promise<void> {
   if (!image?.id || selectedImage.value !== image) return
   const session = props.session
   const preview = image.preview
-  const revision = selectedRevision.value
-  const generation = preview ? session.previewGeneration : session.imageGeneration
   selectedRequest = new AbortController()
   const { signal } = selectedRequest
+  const lease: SelectionLease = {
+    session,
+    key: imageKey(image),
+    id: image.id,
+    preview: preview !== undefined,
+    generation: preview ? session.previewGeneration : session.imageGeneration,
+    revision: selectedRevision.value,
+    signal,
+    selectionId: ++selectionSerial,
+  }
+  let failed = false
   try {
-    const url = await (preview
+    await (preview
       ? session.markdownImageUrl(preview.messageId, preview.partIndex, preview.src, retry, signal)
       : session.imageUrl(image.id, retry, signal))
-    if (signal.aborted || !lightboxOpen.value || !pageVisible.value || !paneVisible.value) return
-    if (selectedKey.value !== imageKey(image) || selectedImage.value?.id !== image.id) return
-    if (selectedRevision.value !== revision) return
-    if (generation !== (preview ? session.previewGeneration : session.imageGeneration)) return
-    selectedUrl.value = url
-    // Only compete for the cache once the selected image has secured its place.
-    const current = lightboxIndex.value
-    void ensureImageUrl(sessionImages.value[current - 1], signal)
-    void ensureImageUrl(sessionImages.value[current + 1], signal)
   } catch {
-    // The shared cache exposes errors. Removal and global revocation close the viewer;
-    // a local replacement keeps the same selection and starts a new request.
+    failed = true
   }
+  if (!currentSelection(lease)) return
+  if (failed && !selectionError(lease)) lease.fallbackError = 'preview_unavailable'
+  selection.value = lease
+  if (failed) return
+
+  // Only compete for the cache once the selected image has secured its place.
+  const current = lightboxIndex.value
+  void ensureImageUrl(sessionImages.value[current - 1], signal)
+  void ensureImageUrl(sessionImages.value[current + 1], signal)
 }
 
 watch(
@@ -1298,7 +1339,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', visibilityChanged)
-  selectedRequest?.abort()
+  releaseSelection()
   window.removeEventListener('keydown', onKeydown)
   sizeObserver.disconnect()
   holdObserver.disconnect()

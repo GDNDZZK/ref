@@ -12,6 +12,7 @@ import { LIGHTBOX_MARGIN } from './toolLimits.ts'
 export interface LightboxItem {
   url: string
   caption: string
+  selectionId?: number
   error?: string
   decodeFailed?: () => void
 }
@@ -64,6 +65,9 @@ const currentIndex = computed(() =>
   items.value.length === 0 ? 0 : clamp(localIndex.value, 0, items.value.length - 1),
 )
 const currentItem = computed(() => items.value[currentIndex.value])
+const pictureKey = computed(() =>
+  JSON.stringify([currentIndex.value, currentItem.value?.selectionId, currentItem.value?.url]),
+)
 const hasMultiple = computed(() => items.value.length > 1)
 const canPrev = computed(() => currentIndex.value > 0)
 const canNext = computed(() => currentIndex.value < items.value.length - 1)
@@ -513,7 +517,7 @@ function onKeydown(event: KeyboardEvent): void {
   }
 }
 
-watch([() => props.open, currentIndex, () => currentItem.value?.url], () => {
+watch([() => props.open, pictureKey], () => {
   resetView()
 })
 
@@ -647,7 +651,7 @@ onBeforeUnmount(() => {
           >
             <img
               v-if="currentItem.url"
-              :key="currentIndex"
+              :key="pictureKey"
               class="picture"
               :class="{ zoomed: scale > 1, dragging, pinching, 'wheel-panning': wheelPanning }"
               :src="currentItem.url"
