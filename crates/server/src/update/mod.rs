@@ -1230,17 +1230,27 @@ async fn run_apply_pipeline(
         guard.clone()
     };
 
-    // Suspend live sessions to update-resume.json before spawning updater & exiting.
+    const STOPPING: &str = "Server shutdown interrupted session handoff.";
+    anyhow::ensure!(!hub.shutdown.is_cancelled(), STOPPING);
     let suspended =
         resume::suspend_live_sessions(hub, state_dir, &from_version, &to_version, pending_tool)?;
 
-    // Spawn the detached temp updater binary. On failure, restore queues and remove resume file.
-    if let Err(e) = apply::spawn_updater_process(&plan) {
-        fail_pending_update_tool(hub, &format!("{e:#}"));
-        let _ = std::fs::remove_file(resume::resume_path(state_dir));
-        resume::restore_suspended_queues(hub, suspended.sessions);
-        return Err(e);
+    // Keep the slot and exclusive edit guard until the launch decision is final.
+    let launch = if hub.shutdown.is_cancelled() {
+        Err(STOPPING)
+    } else {
+        apply::spawn_updater_process(&plan).map_err(|_| "Could not start the updater.")
+    };
+    if let Err(reason) = launch {
+        fail_pending_update_tool(hub, reason);
+        if suspended.rollback().is_err() {
+            anyhow::bail!("{reason} Handoff rollback incomplete. Verify state before retrying.");
+        }
+        anyhow::bail!("{reason}");
     }
+
+    // A started helper owns the handoff even if clearing its pending marker fails.
+    suspended.commit();
     hub.broadcast_update_applying(from_version, to_version, true);
     tokio::time::sleep(APPLY_FLUSH_GRACE).await;
 
