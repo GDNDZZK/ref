@@ -399,6 +399,7 @@ Item {
 	}
 
 	Text {
+		textFormat: Text.PlainText
 		z: 10
 		anchors.centerIn: parent
 		visible: !!lightbox.image && lightbox.image.preview === true && picture.status === Image.Loading
