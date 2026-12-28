@@ -1076,24 +1076,26 @@ pub fn spawn_startup_check(hub: Arc<Hub>) {
     if hub.update.is_mock {
         return;
     }
-    tokio::spawn(async move {
-        let cwd = hub
-            .opts
-            .server_cwd
-            .clone()
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("."));
-        let guard = hub.config_files_lock.lock().await;
-        let result = tokio::task::spawn_blocking({
-            let hub_cfg = hub.clone();
-            move || hub_cfg.try_load_config(&cwd)
-        })
-        .await;
-        drop(guard);
-        if let Ok(Ok(cfg)) = result {
-            hub.update.startup_check(&hub, &cfg).await;
-        }
-    });
+    tokio::spawn(check_startup_config(hub));
+}
+
+async fn check_startup_config(hub: Arc<Hub>) {
+    let cwd = hub
+        .opts
+        .server_cwd
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let guard = hub.config_files_lock.lock().await;
+    let result = tokio::task::spawn_blocking({
+        let hub_cfg = hub.clone();
+        move || hub_cfg.try_load_config(&cwd)
+    })
+    .await;
+    drop(guard);
+    if let Ok(Ok(cfg)) = result {
+        hub.update.startup_check(&hub, &cfg).await;
+    }
 }
 
 async fn run_apply_pipeline(
@@ -1579,6 +1581,92 @@ mod tests {
 
         drop(hub);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn drift_stops_update_before_network() {
+        use crate::subscription_store::{self as store, CommitPlan, Record};
+        use crate::subscriptions::SubscriptionState;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(crate::util::random_hex(16));
+        let root = dir.join("config");
+        let file = "ref.jsonc"; // Must check the second fallback, not just ref.json.
+        let url = "https://example.invalid/fixture";
+        let raw = r#"{"proxy":"direct","update":{"check":"off"}}"#;
+        {
+            let guard = store::lock(&root, true).unwrap();
+            let snap = store::snapshot(&guard, None, file).unwrap();
+            let mut manifest = snap.manifest.clone();
+            manifest.subscriptions.push(ref_config::SubscriptionSpec {
+                name: None,
+                file: file.into(),
+                url: url.into(),
+                auto_update: false,
+                interval_minutes: 60,
+                update_on_startup: None,
+            });
+            let plan = CommitPlan {
+                manifest,
+                state: Some(SubscriptionState {
+                    record: Some(Record::new(url, raw.into())),
+                    content_sha256: Some(store::sha256(raw.as_bytes())),
+                    ..Default::default()
+                }),
+                effective: Some(raw.as_bytes().to_vec()),
+            };
+            store::commit(&guard, &snap, plan).unwrap();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let hits = connections.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                hits.fetch_add(1, Ordering::SeqCst);
+                drop(socket);
+            }
+        });
+        let mut opts = crate::HubOptions::new(dir.join("data"));
+        opts.home = None;
+        opts.server_cwd = Some(dir.clone());
+        opts.config_dir = Some(root.clone());
+        opts.state_dir = Some(dir.join("state"));
+        opts.is_mock = false;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        opts.config_loader = Arc::new(move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Config {
+                proxy: ref_config::ProxyConfig::Direct,
+                update: ref_config::UpdateConfig {
+                    check: UpdateCheckMode::Startup,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        });
+        let hub = Hub::new(opts);
+        hub.update.set_api_base(format!("http://{addr}"));
+        assert!(!hub.update.is_mock);
+        assert!(hub.try_load_config(&dir).is_ok());
+        let path = root.join(file);
+        for replacement in [Some("{}"), Some("{"), None] {
+            if let Some(text) = replacement {
+                std::fs::write(&path, text).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+            check_startup_config(hub.clone()).await;
+            let result = hub.update.check_update(&hub, &dir.to_string_lossy(), true, None, true).await;
+            assert!(result.is_err());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(connections.load(Ordering::SeqCst), 0);
+        }
+        server.abort();
+        drop(hub);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

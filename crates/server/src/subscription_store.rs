@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 const LOCK: &str = "subscriptions.lock";
 const TXN: &str = "subscriptions.txn";
+const PARENT_LOCK: &str = ".ref-subscriptions.lock";
 const MIB: usize = 1 << 20;
 const MAX_MANIFEST: usize = MIB;
 const MAX_ITEM: usize = 16 * MIB;
@@ -210,6 +211,11 @@ fn wide(path: &Path) -> io::Result<Vec<u16>> {
 
 #[cfg(windows)]
 fn create_private(path: &Path) -> io::Result<File> {
+    create_windows(path, false)?.ok_or_else(|| io::ErrorKind::InvalidInput.into())
+}
+
+#[cfg(windows)]
+fn create_windows(path: &Path, directory: bool) -> io::Result<Option<File>> {
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
@@ -217,7 +223,7 @@ fn create_private(path: &Path) -> io::Result<File> {
     };
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::Storage::FileSystem::{
-        CREATE_NEW, CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
     let name = wide(path)?;
     let dacl = crate::update::user_dacl().map_err(|_| io::ErrorKind::PermissionDenied)?;
@@ -235,6 +241,12 @@ fn create_private(path: &Path) -> io::Result<File> {
             lpSecurityDescriptor: descriptor,
             bInheritHandle: 0,
         };
+        if directory {
+            let ok = CreateDirectoryW(name.as_ptr(), &attrs);
+            let err = io::Error::last_os_error();
+            LocalFree(descriptor);
+            return if ok == 0 { Err(err) } else { Ok(None) };
+        }
         let handle = CreateFileW(
             name.as_ptr(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
             &attrs, CREATE_NEW, 0, std::ptr::null_mut(),
@@ -242,7 +254,7 @@ fn create_private(path: &Path) -> io::Result<File> {
         let result = if handle == INVALID_HANDLE_VALUE {
             Err(io::Error::last_os_error())
         } else {
-            Ok(File::from_raw_handle(handle))
+            Ok(Some(File::from_raw_handle(handle)))
         };
         LocalFree(descriptor);
         result
@@ -288,9 +300,11 @@ fn directory(path: &Path, create: bool) -> Result<()> {
                     use std::os::unix::fs::DirBuilderExt;
                     builder.mode(0o700);
                 }
+                #[cfg(unix)]
+                let result = builder.create(part);
                 #[cfg(windows)]
-                let builder = fs::DirBuilder::new();
-                match builder.create(part) {
+                let result = create_windows(part, true).map(|_| ());
+                match result {
                     Ok(()) => sync_parent(part)?,
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                         require(metadata(part)?.is_some_and(|m| m.is_dir()))?;
@@ -348,8 +362,7 @@ fn check_parent(dir: &Path) -> Result<()> {
     crate::update::check_private(&file).map_err(|_| unavailable())
 }
 
-fn acquire(path: &Path, create: bool) -> Result<File> {
-    check_parent(path.parent().ok_or_else(unavailable)?)?;
+fn acquire(path: &Path, create: bool, exclusive: bool) -> Result<File> {
     let file = if create {
         match create_private(path) {
             Ok(file) => {
@@ -358,17 +371,18 @@ fn acquire(path: &Path, create: bool) -> Result<File> {
                 file
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                open(path, true)?.ok_or_else(unavailable)?
+                open(path, exclusive)?.ok_or_else(unavailable)?
             }
             Err(_) => return Err(unavailable()),
         }
     } else {
-        open(path, true)?.ok_or_else(unavailable)?
+        open(path, exclusive)?.ok_or_else(unavailable)?
     };
     let id = file_id(&file, true)?;
     let until = Instant::now() + Duration::from_secs(3);
     loop {
-        match file.try_lock() {
+        let result = if exclusive { file.try_lock() } else { file.try_lock_shared() };
+        match result {
             Ok(()) => break,
             Err(TryLockError::WouldBlock) if Instant::now() < until => {
                 std::thread::sleep(Duration::from_millis(10));
@@ -383,16 +397,77 @@ fn acquire(path: &Path, create: bool) -> Result<File> {
 pub(crate) struct StoreGuard {
     dir: PathBuf,
     file: Option<File>,
+    exclusive: bool,
+    preview: bool,
+    // Without a lock there may be a first writer. Do not return an optimistic
+    // view if the manifest or the selected object changed during the read.
+    optimistic: Option<Stamp>,
+    selected: std::cell::RefCell<Option<(PathBuf, Stamp)>>,
+    parents: std::cell::RefCell<BTreeMap<PathBuf, Option<File>>>,
 }
 
 impl StoreGuard {
-    pub(crate) fn finish_read(&self) -> Result<()> {
-        let path = self.dir.join(LOCK);
-        match (&self.file, open(&path, false)?) {
-            (None, None) => Ok(()),
-            (Some(a), Some(b)) if file_id(a, true)? == file_id(&b, true)? => Ok(()),
-            _ => Err(stale()),
+    fn new(dir: &Path, file: Option<File>, exclusive: bool) -> Result<Self> {
+        let optimistic = if exclusive {
+            None
+        } else {
+            if metadata(&dir.join(TXN)).map_err(|_| unknown())?.is_some() {
+                return Err(unknown());
+            }
+            Some(stamp(&read(&dir.join(PROFILES_FILE), MAX_MANIFEST, false)?))
+        };
+        Ok(Self {
+            dir: dir.to_owned(),
+            file,
+            exclusive,
+            preview: false,
+            optimistic,
+            selected: Default::default(),
+            parents: Default::default(),
+        })
+    }
+
+    fn observe_parent(&self, path: &Path) -> Result<()> {
+        let parent = path.parent().ok_or_else(unavailable)?;
+        let lock = canonical(parent)?.join(PARENT_LOCK);
+        let mut parents = self.parents.borrow_mut();
+        if let std::collections::btree_map::Entry::Vacant(entry) = parents.entry(lock) {
+            let lock = entry.key();
+            let file = if metadata(lock)?.is_some() {
+                Some(acquire(lock, false, false)?)
+            } else {
+                require(!self.preview)?;
+                None
+            };
+            entry.insert(file);
         }
+        Ok(())
+    }
+
+    fn check_lock(&self) -> Result<()> {
+        check_root(&self.dir)?;
+        for (path, file) in self.parents.borrow().iter() {
+            check_held(path, file.as_ref())?;
+        }
+        check_held(&self.dir.join(LOCK), self.file.as_ref())
+    }
+
+    pub(crate) fn finish_read(&self) -> Result<()> {
+        if let Some(expected) = &self.optimistic {
+            if let Some((path, selected)) = self.selected.borrow().as_ref() {
+                check_path(path)?;
+                if &stamp(&read(path, usize::MAX, false)?) != selected {
+                    return Err(stale());
+                }
+            }
+            if &stamp(&read(&self.dir.join(PROFILES_FILE), MAX_MANIFEST, false)?) != expected {
+                return Err(stale());
+            }
+        }
+        if metadata(&self.dir.join(TXN)).map_err(|_| unknown())?.is_some() {
+            return Err(unknown());
+        }
+        self.check_lock()
     }
 }
 
@@ -407,22 +482,79 @@ pub(crate) fn lock(dir: &Path, create: bool) -> Result<StoreGuard> {
     check_root(dir)?;
     if create {
         directory(dir, true)?;
-    }
-    let file = acquire(&dir.join(LOCK), create)?;
-    Ok(StoreGuard { dir: dir.to_owned(), file: Some(file) })
-}
-
-/// Never create a config directory for a read. A cooperative writer creates
-/// LOCK before changing anything and never removes it. If no lock or manifest
-/// exists, the second check after loading closes the first-write race.
-pub(crate) fn lock_read(dir: &Path) -> Result<StoreGuard> {
-    check_root(dir)?;
-    for name in [LOCK, TXN, PROFILES_FILE] {
-        if metadata(&dir.join(name))?.is_some() {
-            return lock(dir, true);
+        if metadata(&dir.join(TXN)).map_err(|_| unknown())?.is_some()
+            && metadata(&dir.join(LOCK))?.is_none()
+        {
+            return Err(unknown());
         }
     }
-    Ok(StoreGuard { dir: dir.to_owned(), file: None })
+    let file = acquire(&dir.join(LOCK), create, create)?;
+    let mut guard = StoreGuard::new(dir, Some(file), create)?;
+    guard.preview = !create;
+    if !create {
+        guard.finish_read()?;
+    }
+    Ok(guard)
+}
+
+fn migration_candidate(dir: &Path) -> Result<bool> {
+    let m = manifest(&read(&dir.join(PROFILES_FILE), MAX_MANIFEST, false)?)?;
+    if m.subscriptions.is_empty() {
+        return Ok(false);
+    }
+    let rows = table(&read(&dir.join(SUBSCRIPTIONS_STATE_FILE), MAX_STATES, true)?)?;
+    let candidates: HashSet<_> = rows.iter().filter_map(|(key, row)| {
+        (legacy(row) && decode(row).is_some_and(|state| state.content_sha256.is_some()))
+            .then_some(key.as_str())
+    }).collect();
+    // Tilde expansion depends on home, supplied only to recover().
+    Ok(!candidates.is_empty() && m.subscriptions.iter().any(|spec| {
+        spec.file.trim().starts_with('~') || resolve_profile(dir, None, &spec.file)
+            .is_ok_and(|target| candidates.contains(target.state_key.as_str()))
+    }))
+}
+
+/// Reads never mkdir. Upgrade only for a decision or possible legacy work;
+/// recover always reloads the decision and each migration input under lock.
+pub(crate) fn lock_read(dir: &Path) -> Result<StoreGuard> {
+    check_root(dir)?;
+    let path = dir.join(LOCK);
+    let existing = metadata(&path)?.is_some();
+    let shared = if existing { Some(acquire(&path, false, false)?) } else { None };
+    let original = shared.as_ref().map(|file| file_id(file, true)).transpose()?;
+    let pending = metadata(&dir.join(TXN)).map_err(|_| unknown())?.is_some();
+    let migrate = !pending && migration_candidate(dir).unwrap_or(false);
+    if pending || (migrate && check_parent(dir).is_ok()) {
+        drop(shared);
+        if pending && !existing {
+            return Err(unknown());
+        }
+        match acquire(&path, !existing, true) {
+            Ok(file) => {
+                if let Some(id) = original && file_id(&file, true)? != id {
+                    return Err(unknown());
+                }
+                return StoreGuard::new(dir, Some(file), true);
+            }
+            Err(_) if pending => return Err(unknown()),
+            Err(_) => {} // Read-only legacy root; still validate E before use.
+        }
+    } else if let Some(file) = shared {
+        return StoreGuard::new(dir, Some(file), false);
+    }
+    if existing || metadata(&path)?.is_some() {
+        let guard = StoreGuard::new(dir, Some(acquire(&path, false, false)?), false)?;
+        guard.finish_read()?;
+        if let Some(id) = original
+            && file_id(guard.file.as_ref().ok_or_else(unavailable)?, true)? != id
+        {
+            return Err(stale());
+        }
+        return Ok(guard);
+    }
+    let guard = StoreGuard::new(dir, None, false)?;
+    guard.finish_read()?;
+    Ok(guard)
 }
 
 pub(crate) fn cleanup(dir: &Path) {
@@ -430,8 +562,9 @@ pub(crate) fn cleanup(dir: &Path) {
         && fs::read_dir(dir).is_ok_and(|mut it| {
             it.any(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().ends_with(".tmp.json")))
         })
-        && let Ok(_guard) = lock(dir, true)
-        && matches!(metadata(&dir.join(TXN)), Ok(None))
+        && check_parent(dir).is_ok()
+        && let Ok(guard) = lock(dir, true)
+        && guard.finish_read().is_ok()
     {
         config_files::cleanup_incomplete(dir);
     }
@@ -472,12 +605,59 @@ fn canonical(path: &Path) -> Result<PathBuf> {
     let mut root = absolute.as_path();
     let mut tail = Vec::new();
     while metadata(root)?.is_none() {
-        tail.push(root.file_name().ok_or_else(unavailable)?);
+        let name = root.file_name().ok_or_else(unavailable)?;
+        #[cfg(windows)]
+        {
+            let name = name.to_str().ok_or_else(unavailable)?;
+            require(!name.contains(':') && !name.ends_with([' ', '.']))?;
+            // A missing short-name spelling can acquire a different long
+            // identity on creation. Do not use it as a stable destination.
+            require(!name.split('~').skip(1).any(|s| s.starts_with(|c: char| c.is_ascii_digit())))?;
+        }
+        tail.push(name);
         root = root.parent().ok_or_else(unavailable)?;
     }
     let mut real = dunce::canonicalize(root).map_err(|_| unavailable())?;
     real.extend(tail.into_iter().rev());
     Ok(real)
+}
+
+fn check_target(dir: &Path, target: &ResolvedProfile) -> Result<()> {
+    check_path(&target.path)?;
+    let root = canonical(dir)?;
+    let path = canonical(&target.path)?;
+    if let Ok(relative) = path.strip_prefix(root) {
+        for part in relative {
+            let name = part.to_str().ok_or_else(unavailable)?;
+            require(!private_name(name))?;
+            require(!matches!(
+                name.to_ascii_lowercase().as_str(),
+                "opencode.json" | "opencode.jsonc" | "config.json"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+// Existing files are compared by opened identity. Canonicalize only the
+// existing prefix of an absent path; never fold two distinct Linux names.
+fn same_path(a: &Path, b: &Path) -> Result<bool> {
+    if a == b {
+        return Ok(true);
+    }
+    match (open(a, false)?, open(b, false)?) {
+        (Some(x), Some(y)) => Ok(file_id(&x, false)? == file_id(&y, false)?),
+        (None, None) => {
+            let a = canonical(a)?;
+            let b = canonical(b)?;
+            #[cfg(any(windows, target_os = "macos"))]
+            if a != b && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase() {
+                return Err(unavailable());
+            }
+            Ok(a == b)
+        }
+        _ => Ok(false),
+    }
 }
 
 fn bound(
@@ -487,17 +667,20 @@ fn bound(
     target: &ResolvedProfile,
 ) -> Result<Option<SubscriptionSpec>> {
     let mut found = None;
-    let real = canonical(&target.path)?;
     for spec in &manifest.subscriptions {
         let Ok(other) = resolve_profile(dir, home, &spec.file) else { continue };
-        if other.state_key == target.state_key {
-            require(found.is_none())?;
-            found = Some(spec.clone());
-        } else if let Ok(alias) = canonical(&other.path) {
-            let same = alias == real || alias.to_string_lossy().to_lowercase()
-                == real.to_string_lossy().to_lowercase();
-            require(!same)?;
+        if other.state_key != target.state_key && other.path != target.path {
+            // A symlink or other forbidden entry cannot itself be the checked
+            // regular target. Never follow it while inspecting another item.
+            if check_path(&other.path).is_err() {
+                continue;
+            }
+            if !same_path(&other.path, &target.path)? {
+                continue;
+            }
         }
+        require(found.is_none() && other.state_key == target.state_key)?;
+        found = Some(spec.clone());
     }
     Ok(found)
 }
@@ -541,7 +724,7 @@ fn read(path: &Path, max: usize, private: bool) -> Result<Option<Image>> {
     let len = file.metadata().map_err(|_| unavailable())?.len();
     require(len <= max as u64)?;
     let mut bytes = Vec::new();
-    file.take(max as u64 + 1).read_to_end(&mut bytes).map_err(|_| unavailable())?;
+    file.take((max as u64).saturating_add(1)).read_to_end(&mut bytes).map_err(|_| unavailable())?;
     require(bytes.len() as u64 == len)?;
     Ok(Some(Image { id, bytes }))
 }
@@ -687,20 +870,28 @@ fn inspect(snap: &Snapshot, spec: &SubscriptionSpec, row: Option<&RawValue>) -> 
 
 pub(crate) fn snapshot(guard: &StoreGuard, home: Option<&Path>, file: &str) -> Result<Snapshot> {
     let dir = &guard.dir;
-    if metadata(&dir.join(TXN))?.is_some() {
-        return Err(unknown());
-    }
+    guard.finish_read()?;
     let target = resolve_profile(dir, home, file)?;
-    check_path(&target.path)?;
+    check_target(dir, &target)?;
+    guard.observe_parent(&target.path)?;
     let manifest_image = read(&dir.join(PROFILES_FILE), MAX_MANIFEST, false)?;
     let manifest = manifest(&manifest_image)?;
     let spec = bound(dir, home, &manifest, &target)?;
-    let effective = read(&target.path, MAX_LOCAL, false)?;
-    let states = read(&dir.join(SUBSCRIPTIONS_STATE_FILE), MAX_STATES, true).and_then(|image| {
-        let mut rows = table(&image)?;
-        Ok((Some(stamp(&image)), rows.remove(&target.state_key)))
-    });
-    let (state_stamp, row) = states.unwrap_or_default();
+    let limit = if spec.is_some() { MAX_LOCAL } else { usize::MAX };
+    let effective = read(&target.path, limit, false)?;
+    if guard.file.is_none() {
+        guard.selected.replace(Some((target.path.clone(), stamp(&effective))));
+    }
+    let (state_stamp, row) = if spec.is_some() {
+        read(&dir.join(SUBSCRIPTIONS_STATE_FILE), MAX_STATES, true)
+            .and_then(|image| {
+                let mut rows = table(&image)?;
+                Ok((Some(stamp(&image)), rows.remove(&target.state_key)))
+            })
+            .unwrap_or_default()
+    } else {
+        (None, None)
+    };
     let mut snap = Snapshot {
         file: target.display_file.clone(),
         revision: String::new(),
@@ -770,12 +961,135 @@ struct Slot {
     new: Option<Image>,
 }
 
+// A v1 image cannot restore arbitrary permissions. Admit only the single
+// protection we can reproduce on every forward and rollback stage. Verify
+// actual write access as well: deletion/rename permission is not enough.
+fn check_writable(path: &Path) -> Result<Option<FileId>> {
+    let Some(file) = open(path, true)? else { return Ok(None) };
+    let id = file_id(&file, true)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().map_err(|_| unavailable())?;
+        let parent = metadata(path.parent().ok_or_else(unavailable)?)?.ok_or_else(unavailable)?;
+        let gid = if cfg!(target_os = "macos") || parent.mode() & 0o2000 != 0 {
+            parent.gid()
+        } else {
+            // SAFETY: getegid has no preconditions.
+            unsafe { libc::getegid() }
+        };
+        require(meta.mode() & 0o7777 == 0o600 && meta.gid() == gid)?;
+    }
+    check_acl(&file)?;
+    Ok(Some(id))
+}
+
+#[cfg(target_os = "linux")]
+fn check_acl(file: &File) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: query the required size only; no output buffer is accessed.
+    let size = unsafe {
+        libc::fgetxattr(
+            file.as_raw_fd(),
+            c"system.posix_acl_access".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    require(size == -1 && matches!(
+        io::Error::last_os_error().raw_os_error(),
+        Some(libc::ENODATA | libc::ENOTSUP)
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn check_acl(file: &File) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::ffi::c_void;
+    unsafe extern "C" {
+        fn acl_get_fd(fd: i32) -> *mut c_void;
+        fn acl_get_entry(acl: *mut c_void, index: i32, entry: *mut *mut c_void) -> i32;
+        fn acl_free(acl: *mut c_void) -> i32;
+    }
+    // SAFETY: the returned ACL is owned until acl_free; Darwin's
+    // ACL_FIRST_ENTRY is zero and an empty list reports EINVAL.
+    unsafe {
+        let acl = acl_get_fd(file.as_raw_fd());
+        if acl.is_null() {
+            return require(io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT));
+        }
+        let mut entry = std::ptr::null_mut();
+        let empty = acl_get_entry(acl, 0, &mut entry) == -1
+            && io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL);
+        require(acl_free(acl) == 0 && empty)
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn check_acl(_: &File) -> Result<()> {
+    Err(unavailable())
+}
+
+#[cfg(windows)]
+fn check_acl(file: &File) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidA, GetSecurityInfo, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
+        GetSecurityDescriptorControl, IsValidAcl, OWNER_SECURITY_INFORMATION, SE_DACL_PROTECTED,
+    };
+    use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+    use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+
+    let expected = crate::update::user_dacl().map_err(|_| unavailable())?;
+    let mut descriptor = null_mut();
+    let mut owner = null_mut();
+    let mut acl = null_mut();
+    // SAFETY: GetSecurityInfo owns the returned owner and ACL through
+    // descriptor. Both allocations are released after their final uses.
+    unsafe {
+        require(GetSecurityInfo(
+            file.as_raw_handle(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner, null_mut(), &mut acl, null_mut(), &mut descriptor,
+        ) == 0)?;
+        let result = (|| {
+            let mut control = 0;
+            let mut revision = 0;
+            require(GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) != 0)?;
+            require(control & SE_DACL_PROTECTED != 0)?;
+            require(!owner.is_null() && !acl.is_null() && IsValidAcl(acl) != 0 && (*acl).AceCount == 1)?;
+            let mut entry = null_mut();
+            require(GetAce(acl, 0, &mut entry) != 0)?;
+            let header = &*entry.cast::<ACE_HEADER>();
+            require(u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE
+                && header.AceFlags == 0 && usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>())?;
+            let ace = entry.cast::<ACCESS_ALLOWED_ACE>();
+            require((*ace).Mask == FILE_ALL_ACCESS && EqualSid(owner, (&raw mut (*ace).SidStart).cast()) != 0)?;
+            let mut sid = null_mut();
+            require(ConvertSidToStringSidA(owner, &mut sid) != 0)?;
+            let text = std::ffi::CStr::from_ptr(sid.cast()).to_string_lossy();
+            let matches = format!("D:P(A;;GA;;;{text})\0").as_bytes() == expected.as_slice();
+            LocalFree(sid.cast());
+            require(matches)
+        })();
+        LocalFree(descriptor);
+        result
+    }
+}
+
 fn sync_parent(path: &Path) -> Result<()> {
+    #[cfg(test)]
+    before_sync(path)?;
     #[cfg(unix)]
     File::open(path.parent().ok_or_else(unavailable)?)
         .and_then(|d| d.sync_all())
         .map_err(|_| unavailable())?;
-    // Windows publishes using MOVEFILE_WRITE_THROUGH instead of fsync(dir).
+    // Windows renames use MOVEFILE_WRITE_THROUGH. This is NOT a durability
+    // guarantee for remove_file; v1 cannot prove power-loss safe deletion.
     #[cfg(windows)]
     let _ = path;
     boundary();
@@ -783,22 +1097,42 @@ fn sync_parent(path: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn replace(source: &Path, target: &Path) -> Result<()> {
+fn replace(source: &Path, target: &Path, existing: bool) -> Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
     let source = wide(source).map_err(|_| unavailable())?;
     let target = wide(target).map_err(|_| unavailable())?;
+    let flags = MOVEFILE_WRITE_THROUGH | if existing { MOVEFILE_REPLACE_EXISTING } else { 0 };
     // SAFETY: both paths are NUL terminated and live until the call returns.
     require(unsafe {
-        MoveFileExW(
-            source.as_ptr(), target.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        ) != 0
+        MoveFileExW(source.as_ptr(), target.as_ptr(), flags) != 0
     })
 }
 
 #[cfg(unix)]
-fn replace(source: &Path, target: &Path) -> Result<()> {
+fn replace(source: &Path, target: &Path, existing: bool) -> Result<()> {
+    if !existing {
+        use std::os::unix::ffi::OsStrExt;
+        let name = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| unavailable());
+        let source = name(source)?;
+        let target = name(target)?;
+        // SAFETY: both paths are live NUL-terminated names. Do not fall
+        // back to a clobbering rename if the filesystem lacks support.
+        #[cfg(target_os = "linux")]
+        return require(unsafe {
+            libc::syscall(
+                libc::SYS_renameat2, libc::AT_FDCWD, source.as_ptr(),
+                libc::AT_FDCWD, target.as_ptr(), libc::RENAME_NOREPLACE,
+            ) == 0
+        });
+        #[cfg(target_os = "macos")]
+        return require(unsafe {
+            libc::renamex_np(source.as_ptr(), target.as_ptr(), libc::RENAME_EXCL) == 0
+        });
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        return Err(unavailable());
+    }
     fs::rename(source, target).map_err(|_| unavailable())
 }
 
@@ -822,24 +1156,45 @@ impl Drop for Stage {
 
 impl Stage {
     fn write(target: &Path, bytes: &[u8]) -> Result<Self> {
+        let parent = target.parent().ok_or_else(unavailable)?;
+        directory(parent, false)?;
+        check_parent(parent)?;
         let path = target.with_file_name(format!(".ref-subscriptions.{}", token()));
         let mut file = create_private(&path).map_err(|_| unavailable())?;
         let stage = Self { path, id: file_id(&file, true)? };
+        check_acl(&file)?;
         boundary();
         file.write_all(bytes).map_err(|_| unavailable())?;
         boundary();
         file.sync_all().map_err(|_| unavailable())?;
         boundary();
+        drop(file);
+        require(check_writable(&stage.path)? == Some(stage.id))?;
         Ok(stage)
     }
 
-    fn publish(&self, target: &Path, bytes: &[u8]) -> Result<()> {
+    fn verify(&self, target: &Path, bytes: &[u8]) -> Result<()> {
         let parent = target.parent().ok_or_else(unavailable)?;
         directory(parent, false)?;
         check_parent(parent)?;
         let check = read(&self.path, bytes.len(), true)?.ok_or_else(unavailable)?;
         require(check.id == self.id && check.bytes == bytes)?;
-        replace(&self.path, target)?;
+        require(check_writable(&self.path)? == Some(self.id))?;
+        #[cfg(test)]
+        SWAP_AFTER_VERIFY.with(|swap| {
+            if swap.borrow().as_deref() == Some(target) {
+                swap.take();
+                let old = target.with_extension("previous");
+                fs::rename(target, &old).unwrap();
+                create_private(target).unwrap().write_all(&fs::read(old).unwrap()).unwrap();
+            }
+        });
+        boundary();
+        Ok(())
+    }
+
+    fn publish(&self, target: &Path, existing: bool) -> Result<()> {
+        replace(&self.path, target, existing)?;
         boundary();
         sync_parent(target)
     }
@@ -862,25 +1217,48 @@ impl Slot {
         if forward { &self.new } else { &self.old }
     }
 
+    fn preflight(&self, path: &Path) -> Result<()> {
+        if self.old != self.new {
+            let parent = path.parent().ok_or_else(unavailable)?;
+            directory(parent, false)?;
+            check_parent(parent)?;
+            check_writable(path)?;
+        }
+        Ok(())
+    }
+
+    fn current(&self, path: &Path, index: usize) -> Result<Option<Image>> {
+        let image = read(path, LIMITS[index], index == 1)?;
+        if self.old != self.new {
+            require(check_writable(path)? == image.as_ref().map(|i| i.id))?;
+        }
+        Ok(image)
+    }
+
     fn install(&self, path: &Path, index: usize, forward: bool, stage: Option<&Stage>) -> Result<()> {
-        let current = read(path, LIMITS[index], index == 1)?;
         let desired = self.side(forward);
+        self.preflight(path)?;
+        if let (Some(stage), Some(image)) = (stage, desired) {
+            require(stage.id == image.id)?;
+            stage.verify(path, &image.bytes)?;
+        }
+        // Do not read the (potentially large) scratch file between this
+        // destination CAS and rename/unlink.
+        let current = self.current(path, index)?;
         if &current == desired {
             return Ok(());
         }
         if &current != self.side(!forward) {
             return Err(stale());
         }
-        if let Some(image) = desired {
-            let stage = stage.ok_or_else(unavailable)?;
-            require(stage.id == image.id)?;
-            stage.publish(path, &image.bytes)?;
+        if desired.is_some() {
+            stage.ok_or_else(unavailable)?.publish(path, current.is_some())?;
         } else {
             fs::remove_file(path).map_err(|_| unavailable())?;
             boundary();
             sync_parent(path)?;
         }
-        require(&read(path, LIMITS[index], index == 1)? == desired)
+        require(&self.current(path, index)? == desired)
     }
 }
 
@@ -892,29 +1270,45 @@ fn location(dir: &Path, target: &ResolvedProfile) -> Result<String> {
     Ok(sha256(&encode(&(canonical(dir)?, canonical(&target.path)?))?))
 }
 
-// The same external file may be referenced by more than one config root. A
-// separate, common parent lock (always acquired second) serializes publishers.
+fn check_held(path: &Path, held: Option<&File>) -> Result<()> {
+    match (held, open(path, false)?) {
+        (None, None) => Ok(()),
+        (Some(a), Some(b)) if file_id(a, true)? == file_id(&b, true)? => Ok(()),
+        _ => Err(stale()),
+    }
+}
+
+fn check_publisher(target: &ResolvedProfile, held: Option<&File>) -> Result<()> {
+    let parent = target.path.parent().ok_or_else(unavailable)?;
+    directory(parent, false)?;
+    check_held(&parent.join(PARENT_LOCK), held)
+}
+
+// A state-only transaction also relies on E remaining unchanged. Never
+// create a missing target directory just to unlink a missing binding.
 fn publisher(target: &ResolvedProfile, changing: bool, create: bool) -> Result<Option<File>> {
-    if !changing {
+    let parent = target.path.parent().ok_or_else(unavailable)?;
+    directory(parent, changing && create)?;
+    if !changing && metadata(parent)?.is_none() {
         return Ok(None);
     }
-    let parent = target.path.parent().ok_or_else(unavailable)?;
-    directory(parent, create)?;
-    if let Some(meta) = metadata(&target.path)? {
-        require(!meta.permissions().readonly())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            // SAFETY: geteuid has no preconditions. Never replace another user's file.
-            require(meta.uid() == unsafe { libc::geteuid() })?;
-        }
+    let lock = parent.join(PARENT_LOCK);
+    if changing {
+        check_parent(parent)?;
+    } else if metadata(&lock)?.is_none() && (!create || check_parent(parent).is_err()) {
+        return Ok(None);
     }
-    acquire(&parent.join(".ref-subscriptions.lock"), create).map(Some)
+    let held = acquire(&lock, create, true)?;
+    if changing {
+        check_writable(&target.path)?;
+    }
+    Ok(Some(held))
 }
 
 impl Journal {
     fn load(dir: &Path) -> Result<Option<(Self, Stamp)>> {
         let image = read(&dir.join(TXN), MAX_LOG, true)?;
+        require(check_writable(&dir.join(TXN))? == image.as_ref().map(|i| i.id))?;
         let Some(img) = image.as_ref() else { return Ok(None) };
         let (digest, json) = img.bytes.split_at_checked(32).ok_or_else(unavailable)?;
         require(digest == &Sha256::digest(json)[..])?;
@@ -931,19 +1325,30 @@ impl Journal {
         let digest = Sha256::digest(&bytes[32..]);
         bytes[..32].copy_from_slice(&digest);
         let stage = Stage::write(&path, &bytes)?;
-        require(&stamp(&read(&path, MAX_LOG, true)?) == previous)?;
-        stage.publish(&path, &bytes)?;
+        stage.verify(&path, &bytes)?;
+        Self::check_decision(dir, previous)?;
+        stage.publish(&path, previous.is_some())?;
         let expected = Some((stage.id, sha256(&bytes)));
-        require(stamp(&read(&path, MAX_LOG, true)?) == expected)?;
+        Self::check_decision(dir, &expected)?;
         Ok(expected)
+    }
+
+    fn check_decision(dir: &Path, expected: &Stamp) -> Result<()> {
+        directory(dir, false)?;
+        check_parent(dir)?;
+        let path = dir.join(TXN);
+        require(&stamp(&read(&path, MAX_LOG, true)?) == expected)?;
+        require(check_writable(&path)? == expected.as_ref().map(|(id, _)| *id))
     }
 
     fn clean(dir: &Path, expected: &Stamp) -> Result<()> {
         let path = dir.join(TXN);
-        require(&stamp(&read(&path, MAX_LOG, true)?) == expected)?;
+        require(expected.is_some())?;
+        Self::check_decision(dir, expected)?;
         fs::remove_file(&path).map_err(|_| unavailable())?;
         boundary();
-        sync_parent(&path)
+        sync_parent(&path)?;
+        require(metadata(&path)?.is_none())
     }
 
     fn order(&self, forward: bool) -> [usize; 3] {
@@ -952,13 +1357,15 @@ impl Journal {
 
     fn verify(&self, paths: &[PathBuf; 3], forward: bool) -> Result<()> {
         for (i, path) in paths.iter().enumerate() {
-            require(&read(path, LIMITS[i], i == 1)? == self.slots[i].side(forward))?;
+            let slot = &self.slots[i];
+            slot.preflight(path)?;
+            require(&slot.current(path, i)? == slot.side(forward))?;
         }
         Ok(())
     }
 
     fn validate(&self, dir: &Path, home: Option<&Path>, target: &ResolvedProfile) -> Result<()> {
-        check_path(&target.path)?;
+        check_target(dir, target)?;
         require(self.location == location(dir, target)?)?;
         for (i, slot) in self.slots.iter().enumerate() {
             for image in [&slot.old, &slot.new].into_iter().flatten() {
@@ -991,20 +1398,37 @@ impl Journal {
         Ok(())
     }
 
-    fn replay(mut self, dir: &Path, home: Option<&Path>, mut saved: Stamp) -> Result<()> {
-        let target = resolve_profile(dir, home, &self.file)?;
-        self.validate(dir, home, &target)?;
-        let _publisher = publisher(&target, self.slots[0].old != self.slots[0].new, false)?;
-        let paths = paths(dir, &target);
+    fn replay(self, guard: &StoreGuard, home: Option<&Path>, saved: Stamp) -> Result<()> {
+        let target = resolve_profile(&guard.dir, home, &self.file)?;
+        self.validate(&guard.dir, home, &target)?;
+        let held = publisher(&target, self.slots[0].old != self.slots[0].new, false)?;
+        self.repair(guard, &target, held.as_ref(), saved)
+    }
+
+    fn repair(
+        mut self,
+        guard: &StoreGuard,
+        target: &ResolvedProfile,
+        held: Option<&File>,
+        mut saved: Stamp,
+    ) -> Result<()> {
+        let dir = &guard.dir;
+        let paths = paths(dir, target);
+        guard.check_lock()?;
+        check_publisher(target, held)?;
+        Self::check_decision(dir, &saved)?;
         // Validate ALL destinations before making even the first repair.
         for (i, path) in paths.iter().enumerate() {
-            let current = read(path, LIMITS[i], i == 1)?;
+            self.slots[i].preflight(path)?;
+            let current = self.slots[i].current(path, i)?;
             require(current == self.slots[i].old || current == self.slots[i].new)?;
         }
         let forward = self.committed;
         for i in self.order(forward) {
             let path = &paths[i];
-            let current = read(path, LIMITS[i], i == 1)?;
+            guard.check_lock()?;
+            check_publisher(target, held)?;
+            let current = self.slots[i].current(path, i)?;
             if &current == self.slots[i].side(forward) {
                 continue;
             }
@@ -1021,7 +1445,16 @@ impl Journal {
             }
             self.slots[i].install(path, i, forward, stage.as_ref())?;
         }
+        // A previous process may have stopped between rename and fsync,
+        // even where the desired image was already visible on entry.
+        for (slot, path) in self.slots.iter().zip(&paths) {
+            if slot.old != slot.new {
+                sync_parent(path)?;
+            }
+        }
         self.verify(&paths, forward)?;
+        guard.check_lock()?;
+        check_publisher(target, held)?;
         Self::clean(dir, &saved)
     }
 }
@@ -1052,6 +1485,8 @@ fn next_states(
     let mut bytes = encode(&rows)?;
     bytes.push(b'\n');
     require(bytes.len() <= MAX_STATES && rows.len() <= 4096)?;
+    #[cfg(test)]
+    require(bytes.len() <= STATE_BUDGET.with(|budget| budget.get()))?;
     Ok(Some(bytes))
 }
 
@@ -1070,12 +1505,29 @@ fn next_manifest(original: &Option<Image>, plan: &ProfileManifest) -> Result<Opt
 
 pub(crate) fn write_manifest(guard: &StoreGuard, next: &ProfileManifest) -> Result<()> {
     guard.finish_read()?;
-    require(guard.file.is_some() && metadata(&guard.dir.join(TXN))?.is_none())?;
+    require(guard.exclusive)?;
     let path = guard.dir.join(PROFILES_FILE);
     let original = read(&path, MAX_MANIFEST, false)?;
     require(manifest(&original)?.subscriptions == next.subscriptions)?;
     let bytes = next_manifest(&original, next)?;
+    if original.as_ref().map(|image| &image.bytes) == bytes.as_ref() {
+        return Ok(());
+    }
+    if next.subscriptions.is_empty() {
+        guard.finish_read()?;
+        require(stamp(&read(&path, MAX_MANIFEST, false)?) == stamp(&original))?;
+        if let Some(bytes) = bytes {
+            config_files::write_cow_json(&path, &bytes).map_err(|_| unavailable())?;
+        } else {
+            fs::remove_file(&path).map_err(|_| unavailable())?;
+            sync_parent(&path).map_err(|_| unknown())?;
+        }
+        return guard.finish_read().map_err(|_| unknown());
+    }
+    check_parent(&guard.dir)?;
     let (slot, stage) = Slot::stage(&path, original, bytes)?;
+    slot.preflight(&path)?;
+    guard.finish_read()?;
     slot.install(&path, 2, true, stage.as_ref()).map_err(|_| unknown())
 }
 
@@ -1090,30 +1542,46 @@ pub(crate) fn sensitive_warnings(dir: &Path) -> bool {
 pub(crate) fn commit(guard: &StoreGuard, expected: &Snapshot, plan: CommitPlan) -> Result<()> {
     let dir = &guard.dir;
     let home = expected.home.as_deref();
-    require(guard.file.is_some())?;
-    require(expected.state_stamp.is_some())?;
+    require(guard.exclusive)?;
+    check_parent(dir)?;
     guard.finish_read()?;
     let target = resolve_profile(dir, home, &expected.file)?;
     require(target == expected.target && metadata(&dir.join(TXN))?.is_none())?;
-    check_path(&target.path)?;
-    let publisher = publisher(&target, plan.effective != expected.effective, true)?;
+    check_target(dir, &target)?;
+    let next = bound(dir, home, &plan.manifest, &target)?;
+    require(expected.spec.is_some() || next.is_some())?;
+    require(expected.effective.as_ref().is_none_or(|e| e.len() <= MAX_LOCAL))?;
+    require(plan.effective.as_ref().is_none_or(|e| e.len() <= MAX_LOCAL))?;
     let paths = paths(dir, &target);
-    let effective = read(&paths[0], MAX_LOCAL, false)?;
     let states = read(&paths[1], MAX_STATES, true)?;
     let profiles = read(&paths[2], MAX_MANIFEST, false)?;
-    if effective.as_ref().map(|e| e.id) != expected.identity
-        || effective.as_ref().map(|e| &e.bytes) != expected.effective.as_ref()
-        || expected.state_stamp.as_ref() != Some(&stamp(&states))
+    if (expected.spec.is_some() && expected.state_stamp.as_ref() != Some(&stamp(&states)))
         || expected.manifest_stamp != stamp(&profiles)
     {
         return Err(stale());
     }
     let old = manifest(&profiles)?;
     require(old == expected.manifest && bound(dir, home, &old, &target)? == expected.spec)?;
-    let next = bound(dir, home, &plan.manifest, &target)?;
+    // Local snapshots deliberately have no state stamp. Only an initial bind
+    // may establish it here: read, validate, and retain the entire old image
+    // under the root lock. verify(false) rechecks all bytes under both locks.
+    if expected.spec.is_none() {
+        require(!table(&states)?.contains_key(&target.state_key))?;
+    }
     let next_states = next_states(&states, expected, next.as_ref(), plan.state)?;
     let next_profiles = next_manifest(&profiles, &plan.manifest)?;
-    require(plan.effective.as_ref().is_none_or(|e| e.len() <= MAX_LOCAL))?;
+    // No mkdir or publication before the root-side admission checks. Drop
+    // snapshot read locks before taking the common exclusive lock, then
+    // recheck E (including unchanged E) while the publisher is held.
+    guard.finish_read()?;
+    guard.parents.borrow_mut().clear();
+    let publisher = publisher(&target, plan.effective != expected.effective, true)?;
+    let effective = read(&paths[0], MAX_LOCAL, false)?;
+    if effective.as_ref().map(|e| e.id) != expected.identity
+        || effective.as_ref().map(|e| &e.bytes) != expected.effective.as_ref()
+    {
+        return Err(stale());
+    }
     let (e, stage_e) = Slot::stage(&paths[0], effective, plan.effective)?;
     let (s, stage_s) = Slot::stage(&paths[1], states, next_states)?;
     let (m, stage_m) = Slot::stage(&paths[2], profiles, next_profiles)?;
@@ -1130,27 +1598,39 @@ pub(crate) fn commit(guard: &StoreGuard, expected: &Snapshot, plan: CommitPlan) 
         return Ok(());
     }
     log.verify(&paths, false)?;
+    guard.finish_read()?;
+    check_publisher(&target, publisher.as_ref())?;
+    let mut published = None;
     let result = (|| -> Result<()> {
         let prepared = log.publish(dir, &None)?;
+        published = Some(prepared.clone());
         for i in log.order(true) {
+            guard.check_lock()?;
+            check_publisher(&target, publisher.as_ref())?;
             log.slots[i].install(&paths[i], i, true, stages[i].as_ref())?;
         }
         log.verify(&paths, true)?;
-        guard.finish_read()?;
+        guard.check_lock()?;
+        check_publisher(&target, publisher.as_ref())?;
         log.committed = true;
         let committed = log.publish(dir, &prepared)?;
         log.verify(&paths, true)?;
+        guard.check_lock()?;
+        check_publisher(&target, publisher.as_ref())?;
         Journal::clean(dir, &committed)
     })();
-    drop(publisher);
     if result.is_err() {
         // A failure after rename but before directory sync is ambiguous.
         // Only report ordinary failure after a proven rollback.
+        guard.check_lock().map_err(|_| unknown())?;
+        check_publisher(&target, publisher.as_ref()).map_err(|_| unknown())?;
         match Journal::load(dir) {
-            Ok(Some((txn, saved))) if !txn.committed => {
-                txn.replay(dir, home, saved).map_err(|_| unknown())?;
+            Ok(Some((txn, saved))) if !txn.committed && published.as_ref() == Some(&saved) => {
+                // Do not release/reacquire the common lock during rollback.
+                txn.validate(dir, home, &target).map_err(|_| unknown())?;
+                txn.repair(guard, &target, publisher.as_ref(), saved).map_err(|_| unknown())?;
             }
-            Ok(None) if !log.committed && log.verify(&paths, false).is_ok() => {}
+            Ok(None) if published.is_none() && log.verify(&paths, false).is_ok() => {}
             _ => return Err(unknown()),
         }
     }
@@ -1158,14 +1638,16 @@ pub(crate) fn commit(guard: &StoreGuard, expected: &Snapshot, plan: CommitPlan) 
 }
 
 pub(crate) fn recover(guard: &StoreGuard, home: Option<&Path>) -> Result<()> {
-    guard.finish_read()?;
-    if guard.file.is_none() {
-        return Ok(());
+    guard.check_lock()?;
+    if !guard.exclusive {
+        return guard.finish_read();
     }
     let dir = &guard.dir;
     if let Some((txn, saved)) = Journal::load(dir).map_err(|_| unknown())? {
-        txn.replay(dir, home, saved).map_err(|_| unknown())?;
+        check_parent(dir).map_err(|_| unknown())?;
+        txn.replay(guard, home, saved).map_err(|_| unknown())?;
     }
+    guard.finish_read()?;
     // Migration is best effort for untrusted inputs, never for an uncertain
     // commit. A damaged table must not prevent reading an unrelated local E.
     let Ok(Some(profiles)) = read(&dir.join(PROFILES_FILE), MAX_MANIFEST, false) else {
@@ -1185,7 +1667,11 @@ pub(crate) fn recover(guard: &StoreGuard, home: Option<&Path>) -> Result<()> {
         if !legacy(row) {
             continue;
         }
-        let Ok(snap) = snapshot(guard, home, &spec.file) else { continue };
+        guard.parents.borrow_mut().clear();
+        let Ok(snap) = snapshot(guard, home, &spec.file) else {
+            guard.finish_read()?;
+            continue;
+        };
         let Ok(record) = migrate(&snap) else { continue };
         let Some(mut state) = snap.state.clone() else { continue };
         state.schema = VERSION;
@@ -1198,14 +1684,47 @@ pub(crate) fn recover(guard: &StoreGuard, home: Option<&Path>) -> Result<()> {
             effective: snap.effective.clone(),
             state: Some(state),
         };
-        commit(guard, &snap, plan)?;
+        if let Err(err) = commit(guard, &snap, plan) {
+            if err.code == Some(ERR_CONFIG_COMMIT_UNKNOWN) {
+                return Err(err);
+            }
+            // Preflight rejection or a proven rollback is local to this
+            // row. A lost lock or any remaining decision is not.
+            guard.finish_read()?;
+        }
     }
-    Ok(())
+    guard.parents.borrow_mut().clear();
+    guard.finish_read()
 }
 
 #[cfg(test)]
 thread_local! {
     static FAIL_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static STATE_BUDGET: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_STATES) };
+    static FAIL_SYNC: std::cell::RefCell<Option<(PathBuf, usize)>> = const { std::cell::RefCell::new(None) };
+    static STOP_SYNC: std::cell::RefCell<Option<(PathBuf, PathBuf)>> = const { std::cell::RefCell::new(None) };
+    static SWAP_AFTER_VERIFY: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn before_sync(path: &Path) -> Result<()> {
+    STOP_SYNC.with(|stop| {
+        if let Some((target, marker)) = stop.borrow().as_ref() && target == path {
+            fs::write(marker, b"ready").unwrap();
+            // The parent kills this process. Bound the wait if that test fails.
+            std::thread::sleep(Duration::from_secs(30));
+            std::process::exit(91);
+        }
+    });
+    FAIL_SYNC.with(|fail| {
+        if let Some((target, count)) = fail.borrow_mut().as_mut()
+            && target.as_path() == path && *count > 0
+        {
+            *count -= 1;
+            return Err(unavailable());
+        }
+        Ok(())
+    })
 }
 
 #[inline]
@@ -1256,9 +1775,14 @@ mod tests {
     }
 
     fn bind(guard: &StoreGuard, bytes: &[u8]) -> Result<()> {
-        let snap = snapshot(guard, None, TEAM)?;
+        bind_file(guard, TEAM, bytes)
+    }
+
+    fn bind_file(guard: &StoreGuard, name: &str, bytes: &[u8]) -> Result<()> {
+        let snap = snapshot(guard, None, name)?;
         let mut manifest = snap.manifest.clone();
         let mut spec = spec();
+        spec.file = snap.file.clone();
         spec.auto_update = bytes == NEW;
         let mut state = snap.state.clone().unwrap_or_default();
         state.schema = VERSION;
@@ -1343,6 +1867,243 @@ mod tests {
             return;
         }
         panic!("missing prepared boundary");
+    }
+
+    #[test]
+    fn local_read_needs_neither_private_storage_nor_subscription_budget() {
+        let root = Root::new();
+        let local = "local.json";
+        let manifest = ProfileManifest { active: Some(local.into()), ..Default::default() };
+        fs::write(root.0.join(PROFILES_FILE), encode(&manifest).unwrap()).unwrap();
+        fs::write(root.0.join(SUBSCRIPTIONS_STATE_FILE), b"{").unwrap();
+        let mut raw = b"{}".to_vec();
+        raw.resize(MAX_LOCAL + 1, b' ');
+        fs::write(root.0.join(local), &raw).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root.0, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        {
+            let guard = lock_read(&root.0).unwrap();
+            recover(&guard, None).unwrap();
+            let snap = snapshot(&guard, None, local).unwrap();
+            assert!(snap.effective.as_deref() == Some(raw.as_slice()));
+            assert!(snap.state_stamp.is_none());
+            assert!(!root.0.join(LOCK).exists());
+            assert!(!root.0.join(PARENT_LOCK).exists());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root.0, fs::Permissions::from_mode(0o775)).unwrap();
+        }
+        let guard = lock(&root.0, true).unwrap();
+        let mut next = manifest;
+        next.files.push("nested/other.json".into());
+        write_manifest(&guard, &next).unwrap();
+        assert_eq!(fs::read(root.0.join(SUBSCRIPTIONS_STATE_FILE)).unwrap(), b"{");
+        assert!(bind(&guard, NEW).is_err());
+        assert!(!root.0.join("profiles").exists());
+        assert!(!root.0.join(TXN).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn distinct_case_sensitive_files_are_not_aliases() {
+        let root = Root::new();
+        let guard = lock(&root.0, true).unwrap();
+        bind(&guard, OLD).unwrap();
+        let other = "profiles/TEAM.json";
+        if !root.0.join(other).exists() {
+            fs::write(root.0.join(other), NEW).unwrap();
+            assert!(snapshot(&guard, None, other).unwrap().spec.is_none());
+            assert!(snapshot(&guard, None, TEAM).unwrap().spec.is_some());
+        }
+    }
+
+    #[test]
+    fn migration_is_per_row() {
+        // Scale the 16 x 2 MiB / 32 MiB case by 64. The 16th legacy
+        // entry fits, but upgrading its row would overflow the table.
+        STATE_BUDGET.with(|limit| limit.set(MAX_STATES / 64));
+        let root = Root::new();
+        let mut manifest = ProfileManifest::default();
+        let mut rows = BTreeMap::new();
+        let mut bytes = b"{}".to_vec();
+        bytes.resize(2 * MIB / 64, b' ');
+        let row = serde_json::json!({"content_sha256": sha256(&bytes), "etag": "legacy"});
+        for index in 0..16 {
+            let file = format!("p{index}.json");
+            fs::write(root.0.join(&file), &bytes).unwrap();
+            manifest.subscriptions.push(SubscriptionSpec { file: file.clone(), ..spec() });
+            rows.insert(file, row.clone());
+        }
+        create_private(&root.0.join(PROFILES_FILE)).unwrap().write_all(&encode(&manifest).unwrap()).unwrap();
+        let state = root.0.join(SUBSCRIPTIONS_STATE_FILE);
+        create_private(&state).unwrap().write_all(&encode(&rows).unwrap()).unwrap();
+        let mut previous = None;
+        for _ in 0..2 {
+            let guard = lock_read(&root.0).unwrap();
+            recover(&guard, None).unwrap();
+            let table = read_states(&root.0).unwrap();
+            assert_eq!(table.len(), 16);
+            assert!(table["p14.json"].record.is_some());
+            assert_eq!(table["p15.json"].etag.as_deref(), Some("legacy"));
+            let snap = snapshot(&guard, None, "p15.json").unwrap();
+            assert_eq!(snap.status, Some(EditStatus::BaselineMissing));
+            assert!(!snap.revision.is_empty());
+            assert!(migrate(&snap).is_ok());
+            assert!(snapshot(&guard, None, "local.json").unwrap().state_stamp.is_none());
+            let image = fs::read(&state).unwrap();
+            assert_eq!(&*previous.get_or_insert_with(|| image.clone()), &image);
+            assert!(!root.0.join(TXN).exists());
+        }
+        let guard = lock(&root.0, true).unwrap();
+        let snap = snapshot(&guard, None, "p15.json").unwrap();
+        manifest.subscriptions.pop();
+        commit(&guard, &snap, CommitPlan {
+            manifest, state: None, effective: snap.effective.clone(),
+        }).unwrap();
+        assert_eq!(read_states(&root.0).unwrap().len(), 15);
+        assert_eq!(fs::read(root.0.join("p15.json")).unwrap(), bytes);
+        STATE_BUDGET.with(|limit| limit.set(MAX_STATES));
+    }
+
+    #[test]
+    fn private_permissions_roundtrip() {
+        let root = Root::new();
+        let guard = lock(&root.0, true).unwrap();
+        bind(&guard, OLD).unwrap();
+        let path = root.0.join(TEAM);
+        let id = check_writable(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for mode in [0o420, 0o640, 0o400] {
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+                assert!(bind(&guard, NEW).is_err());
+                assert!(!root.0.join(TXN).exists());
+                assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, mode);
+                assert_eq!(fs::read(&path).unwrap(), OLD);
+            }
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let original = fs::metadata(&path).unwrap().permissions();
+            let mut protected = original.clone();
+            protected.set_readonly(true);
+            fs::set_permissions(&path, protected).unwrap();
+            assert!(bind(&guard, NEW).is_err());
+            assert!(!root.0.join(TXN).exists());
+            assert_eq!(fs::read(&path).unwrap(), OLD);
+            fs::set_permissions(&path, original).unwrap();
+        }
+        assert!(check_writable(&path).unwrap() == id);
+        bind(&guard, NEW).unwrap();
+        assert!(check_writable(&path).unwrap().is_some());
+        assert_eq!(fs::read(&path).unwrap(), NEW);
+    }
+
+    #[test]
+    fn interrupted_sync_retries() {
+        let root = Root::new();
+        let guard = lock(&root.0, true).unwrap();
+        bind(&guard, OLD).unwrap();
+        let path = root.0.join(TEAM);
+        // Fail after publishing E and again after renaming the rollback
+        // image. Replay now sees desired E but must still sync its parent.
+        FAIL_SYNC.with(|fail| fail.replace(Some((path.clone(), 3))));
+        assert_eq!(bind(&guard, NEW).unwrap_err().code, Some(ERR_CONFIG_COMMIT_UNKNOWN));
+        assert_eq!(fs::read(&path).unwrap(), OLD);
+        assert_eq!(recover(&guard, None).unwrap_err().code, Some(ERR_CONFIG_COMMIT_UNKNOWN));
+        assert!(root.0.join(TXN).exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+            assert_eq!(recover(&guard, None).unwrap_err().code, Some(ERR_CONFIG_COMMIT_UNKNOWN));
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        recover(&guard, None).unwrap();
+        recover(&guard, None).unwrap();
+        assert!(!root.0.join(TXN).exists());
+        assert!(check_writable(&path).unwrap().is_some());
+        let before = check_writable(&path).unwrap();
+        SWAP_AFTER_VERIFY.with(|swap| swap.replace(Some(path.clone())));
+        assert_eq!(bind(&guard, NEW).unwrap_err().code, Some(ERR_CONFIG_COMMIT_UNKNOWN));
+        assert!(check_writable(&path).unwrap() != before);
+        assert_eq!(fs::read(&path).unwrap(), OLD);
+        assert!(recover(&guard, None).is_err());
+        assert!(root.0.join(TXN).exists());
+    }
+
+    #[tokio::test]
+    async fn shared_target_process_barrier() {
+        use std::process::Command;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const CHILD: &str = "REF_TEST_SUBSCRIPTION_WRITER_ROOT";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let dir = PathBuf::from(root);
+            let name = fs::read_to_string(dir.join("target-name")).unwrap();
+            let guard = lock(&dir, true).unwrap();
+            let target = resolve_profile(&dir, None, &name).unwrap();
+            STOP_SYNC.with(|stop| stop.replace(Some((target.path, dir.join("paused")))));
+            bind_file(&guard, &name, NEW).unwrap();
+            panic!("missed the rename boundary");
+        }
+
+        for external in [false, true] {
+            let a = Root::new();
+            let b = Root::new();
+            let shared = Root::new();
+            let path = if external { shared.0.join("shared.json") } else { a.0.join(TEAM) };
+            let absolute = path.to_str().unwrap();
+            let name = if external { absolute } else { TEAM };
+            bind_file(&lock(&a.0, true).unwrap(), name, OLD).unwrap();
+            fs::write(a.0.join("target-name"), name).unwrap();
+            let manifest = ProfileManifest { active: Some(absolute.into()), ..Default::default() };
+            fs::write(b.0.join(PROFILES_FILE), encode(&manifest).unwrap()).unwrap();
+            let mut opts = crate::HubOptions::new(b.0.join("data"));
+            opts.config_dir = Some(b.0.clone());
+            opts.home = None;
+            let calls = Arc::new(AtomicUsize::new(0));
+            let loaded = calls.clone();
+            opts.config_loader = Arc::new(move |_| {
+                loaded.fetch_add(1, Ordering::SeqCst);
+                ref_config::Config::default()
+            });
+            let hub = crate::Hub::new(opts);
+            assert!(hub.try_load_config(&b.0).is_ok());
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "subscription_store::tests::shared_target_process_barrier"])
+                .env(CHILD, &a.0)
+                .spawn().unwrap();
+            let until = Instant::now() + Duration::from_secs(10);
+            while !a.0.join("paused").exists() {
+                assert!(child.try_wait().unwrap().is_none() && Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(fs::read(&path).unwrap(), NEW);
+            assert!(hub.try_load_config(&b.0).is_err());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            child.kill().unwrap();
+            child.wait().unwrap();
+            // v1 cannot identify a dead foreign publisher. Recover its own
+            // root first; only the live-process barrier is asserted above.
+            for _ in 0..2 {
+                let guard = lock_read(&a.0).unwrap();
+                recover(&guard, None).unwrap();
+                assert_eq!(fs::read(&path).unwrap(), OLD);
+                assert!(!a.0.join(TXN).exists());
+            }
+            assert!(hub.try_load_config(&b.0).is_ok());
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        }
     }
 
     #[test]

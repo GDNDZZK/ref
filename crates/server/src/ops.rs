@@ -430,6 +430,9 @@ pub(crate) async fn reload_all_with_warnings(
         configs.insert(cwd.clone(), cfg);
     }
 
+    // Include sessions created during the first pass in MCP reconciliation,
+    // but finish every fallible load before mutating even the first session.
+    let mut pending = Vec::new();
     for s in hub.sessions() {
         let (cwd, closed) = {
             let st = s.lock();
@@ -447,6 +450,9 @@ pub(crate) async fn reload_all_with_warnings(
                 c
             }
         };
+        pending.push((s, cfg));
+    }
+    for (s, cfg) in pending {
         let (info_changed, explicit_changed) = {
             let mut st = s.lock();
             if st.closed {

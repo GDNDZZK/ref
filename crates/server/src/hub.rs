@@ -352,14 +352,72 @@ impl Hub {
         let Some(dir) = self.opts.config_dir.as_deref() else {
             return Ok(self.load_config_locked(cwd));
         };
-        let guard = crate::subscription_store::lock_read(dir)?;
-        crate::subscription_store::recover(&guard, crate::config_files::effective_home(self))?;
+        use crate::api::ApiError;
+        use crate::{config_files, subscription_store as store};
+        use ref_proto::{ERR_CONFIG_UNAVAILABLE, EditStatus};
+
+        let unavailable = || ApiError::coded(ERR_CONFIG_UNAVAILABLE, "Unsafe configuration layer.");
+        let home = config_files::effective_home(self);
+        let guard = store::lock_read(dir)?;
+        store::recover(&guard, home)?;
+        let manifest = config_files::load_manifest(dir).map_err(|_| unavailable())?;
+        // Match load_global_dir, not the editor selection. An explicit
+        // active file replaces BOTH fallback layers.
+        let layers: &[&str] = match manifest.active.as_deref() {
+            Some(active) => &[active],
+            None => &["ref.json", "ref.jsonc"],
+        };
+        let checked = |raw: &str| -> Result<store::Snapshot, ApiError> {
+            let target = config_files::resolve_profile(dir, home, raw).map_err(|_| unavailable())?;
+            if target.path != ref_config::resolve_profile_path(dir, home, raw) {
+                return Err(unavailable());
+            }
+            store::check_path(&target.path)?;
+            let real = dunce::canonicalize(&target.path).ok();
+            let mut binding = None;
+            for spec in &manifest.subscriptions {
+                let Ok(other) = config_files::resolve_profile(dir, home, &spec.file) else {
+                    continue;
+                };
+                if other.path == target.path
+                    || (real.is_some()
+                        && store::check_path(&other.path).is_ok()
+                        && dunce::canonicalize(&other.path).ok() == real)
+                {
+                    if binding.is_some() {
+                        return Err(unavailable());
+                    }
+                    binding = Some(spec.file.as_str());
+                }
+            }
+            let snap = store::snapshot(&guard, home, binding.unwrap_or(raw))?;
+            if snap.manifest != manifest || snap.spec.is_some() != binding.is_some() {
+                return Err(unavailable());
+            }
+            match snap.status {
+                None | Some(EditStatus::Ready | EditStatus::Conflict | EditStatus::TrustRequired) => {}
+                Some(EditStatus::BaselineMissing) => {
+                    // Legacy data is usable only if migration's exact digest,
+                    // schema, size and object checks all succeed.
+                    store::migrate(&snap)?;
+                }
+                _ => return Err(unavailable()),
+            }
+            Ok(snap)
+        };
+        let before = layers.iter().map(|name| checked(name)).collect::<Result<Vec<_>, _>>()?;
+        guard.finish_read()?;
         let config = self.load_config_locked(cwd);
+        for (name, prior) in layers.iter().zip(before) {
+            if !prior.same_target(&checked(name)?) {
+                return Err(unavailable());
+            }
+        }
         guard.finish_read()?;
         Ok(config)
     }
 
-    /// For build_info, which already holds the subscription store lock.
+    /// Call only under the read barrier, or for a verified local-only view.
     pub(crate) fn load_config_locked(&self, cwd: &Path) -> Config {
         let mut config = (self.opts.config_loader)(cwd);
         if !config.warnings.is_empty()
