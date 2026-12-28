@@ -462,6 +462,7 @@ function Get-FixtureDefines([string] $Triple) {
     . "$PSScriptRoot\build-setup.ps1" -LoadFunctions
     $stage = (New-Item -Type Directory "$root\manifest").FullName
     Assert-Compiler "$inputs\inno\ISCC.exe"
+    Assert-BasicExtraction $PSScriptRoot $Triple
     Get-PayloadDefines "$inputs\ref-maint.exe" $fixtureArchive "$stage\package.json" $Triple 'v0.0.1' '0.0.1' "$inputs\ref.exe" fixture
 }
 
@@ -609,6 +610,14 @@ function Assert-Shortcuts([string] $AppDir) {
 function Get-TestFileId([string] $Path) {
     if (!('Fixture.FileIdentity' -as [type])) {
         Add-Type -Namespace Fixture -Name FileIdentity -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode, SetLastError=true)]
+private static extern uint GetShortPathName(string path, System.Text.StringBuilder buffer, uint size);
+public static string ShortPath(string path) {
+    var buffer = new System.Text.StringBuilder(32768);
+    uint size = GetShortPathName(path, buffer, (uint)buffer.Capacity);
+    if (size == 0 || size >= buffer.Capacity) throw new System.ComponentModel.Win32Exception();
+    return buffer.ToString();
+}
 [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)]
 private static extern bool GetFileInformationByHandleEx(Microsoft.Win32.SafeHandles.SafeFileHandle h,
     int infoClass, [System.Runtime.InteropServices.Out] byte[] buffer, uint size);
@@ -623,6 +632,25 @@ public static string Read(Microsoft.Win32.SafeHandles.SafeFileHandle handle) {
     }
     $handle = [IO.File]::OpenHandle($Path, 'Open', 'Read', 'ReadWrite, Delete')
     try { return [Fixture.FileIdentity]::Read($handle) } finally { $handle.Dispose() }
+}
+
+function Test-ShortPath([string] $Bin, [string] $Uninstaller) {
+    $launcher = "$Bin\ref.exe"
+    $id = Get-TestFileId $launcher
+    $short = [Fixture.FileIdentity]::ShortPath($Bin)
+    if ([string]::Equals($Bin, $short, [StringComparison]::OrdinalIgnoreCase)) { return }
+    $longParts = $Bin.Split('\')
+    $shortParts = $short.Split('\')
+    $changed = @(for ($i = 0; $i -lt $longParts.Length; $i++) { if ($shortParts[$i] -ine $longParts[$i]) { $i } })
+    $longParts[$changed[-1]] = $shortParts[$changed[-1]]
+    $before = Read-UserPath
+    foreach ($value in $short, "$Bin;$short", ($longParts -join '\')) {
+        Set-TestPath Environment $value $before.Kind
+        Invoke-SetupCase $Uninstaller $silent $anyFailure
+        Assert-UserPath @{ Raw = $value; Kind = $before.Kind } (Read-UserPath) @()
+        if ((Get-TestFileId $launcher) -cne $id -or !(Test-Path $fixtureKey)) { throw 'Short-name alias ignored' }
+    }
+    Set-TestPath Environment $before.Raw $before.Kind
 }
 
 function Test-UnownedMessage([string] $App, [string] $Uninstaller) {
@@ -772,6 +800,7 @@ function Invoke-OwnershipCase([string] $Setup, [string] $Target, [string] $Fixtu
         Assert-Tree $app $fixtureArchive
         $unins = Get-Uninstaller $app $fixtureKey
         Test-UnownedMessage $app $unins
+        Test-ShortPath $bin $unins
         $locked = [IO.File]::Open("$control\run.lock", 'Open', 'Read', 'Read')
         try { Invoke-SetupCase $unins $silent $anyFailure } finally { $locked.Dispose() }
         $original = [IO.File]::ReadAllBytes("$control\entries.json")
@@ -827,9 +856,40 @@ function Test-Generations([string] $App) {
     Assert-Tree $App $final -Personal
 }
 
+function Get-SetupLogs {
+    Get-ChildItem -LiteralPath $env:TEMP -Force -File -Filter '*.txt' | ForEach-Object { $_.FullName }
+}
+
+function Read-NewSetupLog([string[]] $Old) {
+    $logs = @(Get-SetupLogs | Where-Object { $_ -notin $Old })
+    if ($logs.Count -ne 1) { throw 'Expected one new Setup log' }
+    $text = [IO.File]::ReadAllText($logs[0])
+    Remove-Item -LiteralPath $logs[0]
+    return $text
+}
+
+function Assert-GitRefusal([string] $Case, [string] $Exe, [string[]] $Arguments) {
+    $before = Read-UserPath
+    $original = Get-TreeSnapshot $tools
+    $old = @(Get-SetupLogs)
+    $exitCode = if ($Case -eq 'reuse') { $anyFailure } else { 7 }
+    Invoke-SetupCase $Exe ($Arguments + @('/LOG', '/LANG=en')) $exitCode
+    $log = Read-NewSetupLog $old
+    $hits = [regex]::Matches($log, 'GitFixture: (offline|hash|cancel)\b')
+    if ($Case -eq 'reuse') {
+        if ($hits.Count -or !$log.Contains('A usable Git installation already exists. PortableGit was not installed.')) {
+            throw 'Expected Git reuse refusal'
+        }
+    } elseif ($hits.Count -ne 1 -or $hits[0].Groups[1].Value -cne $Case) {
+        throw 'Wrong Git failure stage'
+    }
+    Assert-UserPath $before (Read-UserPath) @()
+    if ((Test-Path $fixtureKey) -or $original -cne (Get-TreeSnapshot $tools)) { throw 'Modified existing tools' }
+}
+
 function Assert-Reuse {
     $fresh = "$root\duplicate"
-    Invoke-SetupCase $offline ($silent + @("/ROOT=$fresh", '/PORTABLEGIT=yes')) $anyFailure
+    Assert-GitRefusal reuse $offline ($silent + @("/ROOT=$fresh", '/PORTABLEGIT=yes'))
     if (Test-Path -LiteralPath $fresh) { throw 'Selected download despite reusable Git' }
 }
 
@@ -844,7 +904,8 @@ function Test-GitSelection {
     # A missing pair reaches the offline download (7); valid persistent pairs refuse a second Git.
     Set-TestPath Process "$tools\cmd"
     Set-TestPath Environment "$tools\Windows\System32;$tools\unix"
-    Invoke-SetupCase $offline $request 7
+    Assert-GitRefusal offline $offline $request
+    if ((Test-Path $parent) -and (Get-ChildItem -LiteralPath $parent -Force)) { throw 'Offline attempt left files' }
     Set-TestPath Process $null
     Set-TestPath Environment "$tools\shim"
     Invoke-SetupCase $offline ($request + '/GITPATH=yes') $anyFailure
@@ -864,11 +925,13 @@ function Test-GitSelection {
         $base = "$root\Base$n"
         New-Item -Type Directory $base | Out-Null
         Copy-Item -LiteralPath $tools -Destination "$base\Git" -Recurse
+        $snapshot = Get-TreeSnapshot $base
         Assert-Reuse
+        if ($snapshot -cne (Get-TreeSnapshot $base)) { throw 'Modified standard Git' }
         Remove-Item -LiteralPath $base -Recurse -Force
     }
     foreach ($case in 'hash', 'cancel') {
-        Invoke-SetupCase (New-Fixture $case) ($request + @('/GITPATH=yes','/REFPATH=yes')) 7
+        Assert-GitRefusal $case (New-Fixture $case) ($request + @('/GITPATH=yes','/REFPATH=yes'))
         if (Get-ChildItem -Force -LiteralPath $parent) { throw "Failed $case left files" }
         if ((Read-UserPath).Kind -ne 'Missing') { throw "Failed $case wrote PATH" }
     }

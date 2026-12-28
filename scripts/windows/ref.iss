@@ -33,7 +33,7 @@ SetupIconFile=..\..\assets\app\ref.ico
 SetupArchitecture=x86
 ArchitecturesAllowed={#NativeOS}
 ArchitecturesInstallIn64BitMode={#NativeOS}
-ArchiveExtraction=enhanced/nopassword
+ArchiveExtraction=basic
 PrivilegesRequired=lowest
 SetupMutex={#RefAppID}.Setup
 Uninstallable=yes
@@ -192,10 +192,17 @@ type
     FirstGit, Bash, Root, Source, Conflict: String;
     Usable: Boolean;
   end;
+  TGitBoundItem = record
+    Rel, SourceID, FinalID, SHA256, Stamp: String;
+    Size: Int64;
+    Links: Cardinal;
+    IsDir, CreatedFinal, Moved: Boolean;
+  end;
+  TGitBoundItems = array of TGitBoundItem;
   TGitStage = record
-    Root, FinalDir: String;
-    Pending: TArrayOfString;
-    Committed: Boolean;
+    Root, FinalDir, ParentID, PrivateID, OriginalID, FinalID, Notice: String;
+    Pending: TGitBoundItems;
+    BaseBound, Ready, CreatedFinal, Busy, Committed: Boolean;
   end;
   TPathValue = record
     Exists: Boolean;
@@ -222,6 +229,8 @@ type
 
 const
   MiB = 1048576;
+  VolumeMarginMiB = 64;
+  SevenZipHeaderBytes = 32;
   ExitRegistration = 20;
   ExitIncomplete = 21;
 
@@ -745,9 +754,9 @@ begin
   else if not ParseSetupArguments(InstallPlan) then Reason := CustomMessage('InvalidOptions')
   else Reason := CheckFirstInstall;
   Result := Reason = '';
-  if Result then MapArchiveExtensions('.exe', '.7z')
-  else if WizardSilent then Log(Reason)
-  else MsgBox(Reason, mbError, MB_OK);
+  if not Result then begin
+    if WizardSilent then Log(Reason) else MsgBox(Reason, mbError, MB_OK);
+  end;
 end;
 
 procedure InitializeWizard;
@@ -935,6 +944,55 @@ begin
   end;
 end;
 
+function ReserveBytes(var Free: Int64; Count: Int64): Boolean;
+begin
+  Result := (Count >= 0) and (Free >= Count);
+  if Result then Free := Free - Count;
+end;
+
+function VolumeDevice(Dir: String): String;
+var
+  Buffer: String;
+begin
+  Result := '';
+  SetLength(Buffer, PathDeviceCapacity);
+  if PathQueryDevice(Copy(Dir, 1, 2), Buffer, PathDeviceCapacity) = 0 then exit;
+  Result := Copy(Buffer, 1, Pos(#0, Buffer) - 1);
+end;
+
+function PortableSpace(Root: String; Remaining: Int64; var Location: String): Boolean;
+var
+  TargetDevice, TempDevice: String;
+  TotalBytes: Int64;
+begin
+  Result := False;
+  Location := Root + '\git';
+  if GitMaxRelative > MaxInstallPath - Length(Root) - GitStageSuffixLength - 1 then exit;
+  if not ReserveBytes(Remaining, VolumeMarginMiB * MiB) then exit;
+  if not ReserveBytes(Remaining, GitUnpackedBytes) then exit;
+  if not ReserveBytes(Remaining, GitPostBytes) then exit;
+
+  { A second drive letter can name the same volume. Never spend its free space twice. }
+  Location := ExpandConstant('{tmp}');
+  if Length(Location) + 1 + Length('{#GitAsset}') > MaxInstallPath then exit;
+  if Length(Location) + GitStageSuffixLength + Length('\payload.7z') > MaxInstallPath then exit;
+  if Length(Location) + 1 + Length('{#AllPackage}') > MaxInstallPath then exit;
+  if ProbeLocalDirectory(Location) <> LocalFilePresent then exit;
+  TargetDevice := VolumeDevice(Root);
+  TempDevice := VolumeDevice(Location);
+  if (TargetDevice = '') or (TempDevice = '') then exit;
+  if not SameText(TargetDevice, TempDevice) then begin
+    if not GetSpaceOnDisk64(Location, Remaining, TotalBytes) then exit;
+    if not ReserveBytes(Remaining, VolumeMarginMiB * MiB) then exit;
+  end;
+  if not ReserveBytes(Remaining, StrToInt64Def('{#FileSize(Payload)}', -1)) then exit;
+  if not ReserveBytes(Remaining, StrToInt64Def('{#FileSize(Manifest)}', -1)) then exit;
+  if not ReserveBytes(Remaining, GitBytes) then exit;
+  if not ReserveBytes(Remaining, SevenZipHeaderBytes) then exit;
+  if not ReserveBytes(Remaining, GitNextOffset) then exit;
+  Result := ReserveBytes(Remaining, GitNextSize);
+end;
+
 function CheckTargets(var Plan: TInstallPlan; ProbeWrite: Boolean): String;
 var
   Report: TMaintReport;
@@ -956,9 +1014,16 @@ begin
     exit;
   end;
   Result := CustomMessage('NoSpace') + #13#10 + Plan.AppDir;
-  if Length(Plan.AppDir) + 1 + {#LongestEntry} > MaxInstallPath then exit;
+  if {#LongestEntry} > MaxInstallPath - Length(Plan.AppDir) - 1 then exit;
   if not GetSpaceOnDisk64(Copy(Plan.RootDir, 1, 3), FreeBytes, TotalBytes) then exit;
-  if FreeBytes < StrToInt64('{#PayloadBytes}') then exit;
+  if not ReserveBytes(FreeBytes, StrToInt64Def('{#PayloadBytes}', -1)) then exit;
+  if Plan.WantPortable and not PendingGit.Ready then begin
+    if not PortableSpace(Plan.RootDir, FreeBytes, Location) then begin
+      ProblemControl := PortableCheck;
+      Result := CustomMessage('NoSpace') + #13#10 + Location;
+      exit;
+    end;
+  end;
   if Plan.Fresh and (Report.Created <> CreatedApp) then begin
     Result := CustomMessage('Occupied') + #13#10 + Plan.AppDir;
     exit;
@@ -1025,8 +1090,26 @@ begin
   end else if RootEdit.CanFocus then WizardForm.ActiveControl := RootEdit;
 end;
 
-function TryStage: String;
+function CloseGitStage(Reason: String): String;
 begin
+  Result := Reason;
+  if PendingGit.Committed then exit;
+  if PendingGit.Root <> '' then RollbackPortable(PendingGit);
+  if PendingGit.Notice = '' then exit;
+  if Result <> '' then Result := Result + #13#10;
+  Result := Result + PendingGit.Notice;
+  PendingGit.Notice := '';
+end;
+
+function TryStage: String;
+var
+  Empty: TGitStage;
+begin
+  if PendingGit.Busy or (PendingGit.Root <> '') or PendingGit.Committed then begin
+    Result := CustomMessage('InUse');
+    exit;
+  end;
+  PendingGit := Empty;
   StopGitRequested := False;
   StopGit.Enabled := True;
   if not WizardSilent then begin
@@ -1039,6 +1122,7 @@ begin
   finally
     if not WizardSilent then GitPage.Hide;
   end;
+  if Result <> '' then Result := CloseGitStage(Result);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -1059,7 +1143,10 @@ begin
       if not InstallPlan.WantPortable then break;
       Result := TryStage;
       if Result = '' then break;
-      if WizardSilent then exit;
+      if WizardSilent or PendingGit.Busy then begin
+        Log(Result);
+        exit;
+      end;
       Choice := TaskDialogMsgBox(CustomMessage('GitFailed'), Result, mbError, MB_YESNOCANCEL,
         [CustomMessage('Retry'), CustomMessage('RefOnly'), CustomMessage('Cancel')], 0);
       if Choice = IDNO then SkipPortable
@@ -1070,8 +1157,8 @@ begin
     until False;
     InstallPlan.Fresh := True;
   except
-    Result := GetExceptionMessage;
-    RollbackPortable(PendingGit);
+    Result := CloseGitStage(GetExceptionMessage);
+    Log(Result);
   end;
 end;
 
@@ -1086,8 +1173,11 @@ begin
 end;
 
 procedure DeinitializeSetup;
+var
+  Notice: String;
 begin
-  if not PendingGit.Committed then RollbackPortable(PendingGit);
+  Notice := CloseGitStage('');
+  if (Notice <> '') and not WizardSilent then MsgBox(Notice, mbError, MB_OK);
 end;
 
 function GetCustomSetupExitCode: Integer;
@@ -1313,6 +1403,20 @@ begin
   Result := ConfirmPath(Added);
 end;
 
+function PublishBoundGit: Boolean;
+begin
+  Result := False;
+  try
+    StagedGitId := GitBoundProgramId(PendingGit, GitWrapper);
+    StagedBashId := GitBoundProgramId(PendingGit, GitShell);
+    if GitProgramId(PendingGit.Root, GitWrapper) <> StagedGitId then exit;
+    if GitProgramId(PendingGit.Root, GitShell) <> StagedBashId then exit;
+    Result := PublishPortable(PendingGit);
+  except
+    Log(GetExceptionMessage);
+  end;
+end;
+
 procedure FinishInstall;
 var
   EmptyPaths: TPathPlan;
@@ -1322,14 +1426,12 @@ begin
 #ifdef RefSetupTest
     InjectGitRace('git-before');
 #endif
-    StagedGitId := GitProgramId(PendingGit.Root, GitWrapper);
-    StagedBashId := GitProgramId(PendingGit.Root, GitShell);
     StageError := CheckGitSelection(InstallPlan);
     if StageError <> '' then begin
       RegistrationFailure(StageError, False, False);
       exit;
     end;
-    if not PublishPortable(PendingGit) then begin
+    if not PublishBoundGit then begin
       RollbackPortable(PendingGit);
       if not RegisterPath(EmptyPaths) then exit;
       if not RegisterShortcuts(False, False, False) then exit;
@@ -1354,6 +1456,7 @@ begin
       Reason := CheckTargets(InstallPlan, False);
       if Reason = '' then Reason := CheckGitSelection(InstallPlan);
       if Reason <> '' then begin
+        Reason := CloseGitStage(Reason);
         Log(Reason);
         if not WizardSilent then MsgBox(Reason, mbError, MB_OK);
         Abort;
@@ -1366,7 +1469,7 @@ begin
         StageError := GetExceptionMessage;
       end;
       if SetupResult <> 0 then begin
-        if not PendingGit.Committed then RollbackPortable(PendingGit);
+        StageError := CloseGitStage(StageError);
         LogFmt('Installation result %d: %s', [SetupResult, StageError]);
       end;
     end;
@@ -1415,8 +1518,8 @@ begin
     'Portions Copyright (C) 2000-2026 Martijn Laan. All rights reserved.' + #13#10#13#10 +
     'Made using RemObjects Pascal Script · https://www.remobjects.com/ps' + #13#10 +
     'Copyright (C) 2000-2014 by Carlo Kok and RemObjects Software, LLC' + #13#10#13#10 +
-    '7-Zip · Igor Pavlov · GNU LGPL 2.1 or later' + #13#10 +
-    'https://7-zip.org/ · https://github.com/jrsoftware/is7z', mbInformation, MB_OK);
+    'LZMA SDK · 7z ANSI-C Decoder · Igor Pavlov · Public domain' + #13#10 +
+    'https://www.7-zip.org/sdk.html', mbInformation, MB_OK);
 end;
 
 procedure ShowFinish;

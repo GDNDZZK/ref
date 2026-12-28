@@ -42,6 +42,36 @@ function Assert-Compiler([string] $Path) {
     }
 }
 
+function Assert-BasicExtraction([string] $ScriptRoot, [string] $Target) {
+    if ($Target -cnotin 'x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc') { throw 'Unexpected target' }
+    $scripts = foreach ($file in 'ref.iss', 'user-path.iss', 'portable-git.iss') {
+        Get-Content -LiteralPath (Join-Path $ScriptRoot $file) -Raw -Encoding utf8
+    }
+    $all = $scripts -join "`n"
+    if ($all -match 'MapArchiveExtensions|is7z\w*\.dll|DisablePrecompiledFileVerifications' -or
+        $all -match '(?im)^[ \t]*#[ \t]*(?=[a-z])(?!(?:if|ifdef|ifndef|elif|else|endif|error|define|include)\b)' -or
+        $all -match '(?im)^\s*#\s*define\s+(?:RefSetupTest|RefSetupRealGit|GitFixture|Fixture\w*|Target)\b') {
+        throw 'Unexpected archive bypass or compiler directive'
+    }
+    $includes = [regex]::Matches($all, '(?im)^[ \t]*#[ \t]*include\b[^\r\n]*')
+    if ($includes.Count -ne 2 -or $includes[0].Value -cne '#include "user-path.iss"' -or
+        $includes[1].Value -cne '#include "portable-git.iss"') { throw 'Unexpected Inno includes' }
+    $sections = $scripts[0].Replace("`r`n", "`n").Split("`n[Code]`n", [StringSplitOptions]::None)
+    if ($sections.Length -ne 2 -or [regex]::Matches($all, '(?i)ArchiveExtraction').Count -ne 1 -or
+        $sections[0] -cnotmatch '(?s)\n\[Setup\]\n[^#\[]*(?:\{#[A-Za-z]+\}[^#\[]*)*\nArchiveExtraction=basic\n' -or
+        !$sections[0].Contains("`nSetupArchitecture=x86`n")) {
+        throw 'Expected exactly one literal basic extraction directive in x86 Setup'
+    }
+    $files = [regex]::Match($sections[0], '(?s)\n\[Files\]\n(.+?)\n\[CustomMessages\]').Groups[1].Value
+    $sources = [regex]::Matches($files, '(?m)^Source: "([^"\n]+)";')
+    $expected = '..\..\assets\app\ref.ico', '{#Maint}', '{#Manifest}', '{#Payload}', '{#Maint}', '{#Launcher}'
+    if ($files -match '(?im)extractarchive|^[ \t]*#' -or $sources.Count -ne $expected.Count -or
+        [regex]::Matches($all, '(?im)^\s*Source\s*:').Count -ne $expected.Count) { throw 'Unexpected Setup files' }
+    for ($i = 0; $i -lt $sources.Count; $i++) {
+        if ($sources[$i].Groups[1].Value -cne $expected[$i]) { throw 'Unexpected Setup input' }
+    }
+}
+
 function Install-Compiler([string] $Destination) {
     # Immutable release: https://api.github.com/repos/jrsoftware/issrc/releases/tags/is-7_1_1
     $url = 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x86.exe'
@@ -182,6 +212,8 @@ try {
     $defines = Get-PayloadDefines $Maint $archive $manifest $Target $PackageVersion $DisplayVersion $Launcher production
     if ($InspectOnly) { return }
     $out = (New-Item -Type Directory (Join-Path $stage.FullName 'out')).FullName
+    Assert-BasicExtraction $PSScriptRoot $Target
+    if ($defines -match '^/D(?:RefSetup|Git|Fixture)') { throw 'Fixture macro in production Setup' }
     & $ISCC @defines "/O$out" "$PSScriptRoot\ref.iss"
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
     if ((Get-FileHash -LiteralPath $archive).Hash -ne $digest) { throw 'ZIP changed during compilation' }
