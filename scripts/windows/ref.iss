@@ -37,6 +37,7 @@ ArchiveExtraction=enhanced/nopassword
 PrivilegesRequired=lowest
 SetupMutex={#RefAppID}.Setup
 Uninstallable=yes
+UninstallLogMode=new
 CreateUninstallRegKey=yes
 UninstallDisplayName=ref
 UninstallFilesDir={app}\.ref-setup
