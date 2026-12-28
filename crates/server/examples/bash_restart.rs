@@ -131,7 +131,7 @@ async fn connect(target: &Target, cwd: &Path) -> Result<(Ws, InstanceInfo)> {
         client: "bash-restart-probe".into(),
         version: PROTOCOL_VERSION,
         cwd: cwd.to_string_lossy().into_owned(),
-        token: None,
+        token: endpoint.token.clone(),
         notify: vec![],
         client_pid: Some(std::process::id()),
         relaunch_args: None,
@@ -159,7 +159,8 @@ async fn probe(ws: &mut Ws, cwd: &Path) -> Result<String> {
     };
     let created = rpc(ws, 2, create).await.context("CreateSession")?;
     let session = &created["session"];
-    ensure!(session["cwd"].as_str() == cwd.to_str(), "session cwd");
+    let actual = session["cwd"].as_str().context("missing cwd")?;
+    ensure!(dunce::canonicalize(actual)? == cwd, "session cwd");
     let session_id = session["id"].as_str().context("session id")?;
     let shell = Request::Shell {
         session_id: session_id.into(),
@@ -179,7 +180,8 @@ async fn probe(ws: &mut Ws, cwd: &Path) -> Result<String> {
         };
         let mut page = rpc(ws, id, messages).await.context("Messages")?;
         id += 1;
-        let items: Vec<Message> = serde_json::from_value(page["messages"].take())?;
+        let items: Vec<Message> = serde_json::from_value(page["messages"].take())
+            .context("decode messages")?;
         let Some(msg) = items.iter().find(|m| m.source == MessageSource::Shell) else {
             continue;
         };
@@ -273,7 +275,7 @@ struct Observation {
     spawn_error: bool,
     no_bash: bool,
     bash_version: bool,
-    msys: bool,
+    matched_os: bool,
     git_version: bool,
     exit_code: Option<i32>,
     os_error: Option<i32>,
@@ -301,6 +303,7 @@ async fn observe(ws: &mut Ws, info: &InstanceInfo, cwd: &Path) -> Result<Observa
         .and_then(|(_, rest)| rest.split_once(')')?.0.parse().ok());
     let start_error = output.strip_prefix("Error: failed to start shell: ");
     let no_bash = start_error.is_some_and(|s| s.starts_with("no bash found ("));
+    let expected_os = env::var("PROBE_GIT_OSTYPE").context("missing preflight type")?;
     Ok(Observation {
         pid: info.pid,
         started_at: info.started_at,
@@ -310,7 +313,7 @@ async fn observe(ws: &mut Ws, info: &InstanceInfo, cwd: &Path) -> Result<Observa
         spawn_error: start_error.is_some() && !no_bash,
         no_bash,
         bash_version: fields.is_some_and(|(v, _)| !v.is_empty()),
-        msys: fields.is_some_and(|(_, os)| os == "msys"),
+        matched_os: fields.is_some_and(|(_, os)| os == expected_os),
         git_version,
         exit_code,
         os_error,
@@ -324,7 +327,7 @@ fn report(case: &str, phase: &str, obs: &Observation) -> Result<bool> {
         "negative-cache" => matches!(phase, "B" | "reuse"),
         _ => false,
     };
-    let bash_ok = obs.bash_version && obs.msys && !obs.no_bash;
+    let bash_ok = obs.bash_version && obs.matched_os && !obs.no_bash;
     let git_ok = obs.git_version && obs.exit_code.is_none();
     let git_missing = !obs.git_version && obs.exit_code == Some(COMMAND_NOT_FOUND);
     let expected = if missing {
@@ -425,6 +428,18 @@ async fn dispatch() -> Result<()> {
 async fn main() -> Result<()> {
     // Never display chained errors: they may contain URLs, tokens, paths or server output.
     dispatch().await.map_err(|err| {
+        for cause in err.chain() {
+            let label = cause.to_string();
+            if matches!(label.as_str(), "CreateSession" | "session cwd" | "session id"
+                | "missing cwd" | "Shell ACK" | "Messages" | "decode messages"
+                | "Shell envelope" | "unexpected frame" | "RPC rejected or mismatched"
+                | "RPC disconnected" | "Hello" | "missing instance" | "stale start"
+                | "wrong relaunch port" | "stale credentials" | "instance filename"
+                | "multiple instances" | "dead instance" | "swap marker" | "old PID"
+                | "missing preflight type" | "relaunch timeout" | "idle policy") {
+                eprintln!("detail={label}");
+            }
+        }
         let stage = err
             .downcast_ref::<&'static str>()
             .copied()

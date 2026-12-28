@@ -166,6 +166,7 @@ jobs:
                   Write-Host "bash_exit=$($child.ExitCode) stderr_bytes=$($stderr.Result.Length)"
                   if ($text -notmatch '^BASH=([0-9.()a-z-]+) OS=([a-z0-9._-]+)$') { throw 'Invalid Bash version response' }
                   Write-Host "bash_version=$($Matches[1]) ostype=$($Matches[2])"
+                  $script:gitOSType = $Matches[2]
                   if ($child.ExitCode -ne 0) { throw 'Bash failed to execute the preflight command' }
                   return
                 }
@@ -174,6 +175,8 @@ jobs:
                   if ($line -match '^case=[a-z-]+ phase=(A|B|reuse|C) version=[\d.rc-]+ \{[a-z0-9_":,-]+\} expected=(true|false)$') {
                     Write-Host $line
                     $rounds++
+                  } elseif ($line -match '^detail=[a-zA-Z ]+$') {
+                    Write-Host $line
                   } elseif ($line -match '^Error: stage=[a-zA-Z0-9 -]+ os_error=(None|Some\(-?\d+\))$') {
                     Write-Host $line
                   }
@@ -228,6 +231,7 @@ jobs:
                 Invoke-Child "$gitRoot\bin\bash.exe" @('-c', 'echo "BASH=$BASH_VERSION OS=$OSTYPE"') $vars -Preflight
                 $verified = $true
               }
+              $vars.PROBE_GIT_OSTYPE = $script:gitOSType
               $stage = 'environment'
               Set-Control $case $vars $root $gitRoot
               if ($case -ne 'runner') { Assert-ControlledPath $vars.PATH }
