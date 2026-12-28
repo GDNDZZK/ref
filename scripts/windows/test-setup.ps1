@@ -9,7 +9,8 @@ param(
     [Parameter(Mandatory)][ValidatePattern('\ARefTest-[0-9]+\z')][string] $FixtureRoot,
     [switch] $RealArchive,
     [switch] $EvidenceOnly,
-    [string] $TestSid
+    [string] $TestSid,
+    [ValidatePattern('\A[0-9a-f]{40}\z')][string] $Commit
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,6 +19,10 @@ $testKey = 'Software\GDNDZZK.ref.Test'
 $uninstall = 'Software\Microsoft\Windows\CurrentVersion\Uninstall'
 $silent = '/VERYSILENT', '/SP-', '/SUPPRESSMSGBOXES', '/NORESTART'
 $anyFailure = -1
+$mode = if ($EvidenceOnly) { 'evidence' } else { 'offline' }
+if ($Setup -or [bool]$RealArchive -ne [bool]$EvidenceOnly) {
+    throw 'Only offline fixtures and read-only evidence collection are authorized'
+}
 
 function Wait-Result($Process, [int] $Seconds) {
     if (-not $Process.WaitForExit($Seconds * 1000)) {
@@ -184,20 +189,121 @@ function Remove-TestProfile([string] $Sid) {
     throw 'Disposable profile still loaded'
 }
 
+function Assert-DirectoryChain([string] $Path) {
+    $volume = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($Path))
+    if ($volume.DriveType -ne 'Fixed' -or $volume.DriveFormat -cne 'NTFS') { throw 'Local NTFS required' }
+    $trusted = @([Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18', 'S-1-5-32-544',
+        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+    $sidType = [Security.Principal.SecurityIdentifier]
+    for ($dir = [IO.DirectoryInfo]::new($Path); $dir; $dir = $dir.Parent) {
+        if (!$dir.Exists -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe directory' }
+        if ($dir.Parent) {
+            $names = $dir.Parent.GetDirectories($dir.Name)
+            if ($names.Length -ne 1 -or !$names[0].Name.Equals($dir.Name)) { throw 'Non-canonical directory' }
+        }
+        $acl = Get-Acl -LiteralPath $dir.FullName
+        if ($acl.GetOwner($sidType).Value -notin $trusted) { throw 'Untrusted directory owner' }
+        # An ancestor may allow creating siblings, never replacing this directory.
+        $unsafe = [Security.AccessControl.FileSystemRights]'Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership'
+        foreach ($rule in $acl.GetAccessRules($true, $true, $sidType)) {
+            if ($rule.AccessControlType -ne 'Allow' -or $rule.IdentityReference.Value -in $trusted -or
+                ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) { continue }
+            if ($rule.FileSystemRights -band $unsafe) { throw 'Writable ancestor' }
+        }
+    }
+}
+
+function New-PrivateDirectory([string] $Path, [string] $Sid, [switch] $ReadOnly) {
+    Assert-DirectoryChain ([IO.Path]::GetDirectoryName($Path))
+    $rights = if ($ReadOnly) { 'FRFX' } else { 'FA' }
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;$rights;;;$Sid)", 'Access')
+    $dir = [IO.DirectoryInfo]::new($Path)
+    if (Test-Path -LiteralPath $Path) { throw 'Existing test directory' }
+    [IO.FileSystemAclExtensions]::Create($dir, $acl)
+    $actual = Get-Acl -LiteralPath $Path
+    if (!$actual.AreAccessRulesProtected -or
+        $actual.GetSecurityDescriptorSddlForm('Access') -cne $acl.GetSecurityDescriptorSddlForm('Access')) {
+        throw 'Unexpected private directory permissions'
+    }
+    Assert-DirectoryChain $Path
+    return $dir.FullName
+}
+
+function Complete-Suite([hashtable] $Evidence) {
+    $completion = @{ mode = $mode; target = $Target; commit = $Commit; complete = $true }
+    if ($EvidenceOnly) { $completion.evidence = $Evidence }
+    $completion | ConvertTo-Json -Compress -Depth 12
+}
+
+function Assert-EvidenceFields([hashtable] $Data, [string] $Section) {
+    $schema = @{
+        evidence = 'target status assetID asset sourceSHA256 sourceBytes signature sliceSHA256 slice toolVersion toolSHA256 physicalSize solid method blocks rawNameFidelity coderTopology basicCompatibility entryCount fileCount maxRelativeLength unpackedBytes treeSHA256 unicodeVectorSHA256 reviewFiles runtimeBefore scriptReview initialization'
+        signature = 'status policy publisher certificateSHA256 timestampUTC timestampAuthority timestampCertificateSHA256 offset bytes'
+        slice = 'start nextOffset nextSize nextStart end bytes headerHex magic version startCRC32 nextCRC32 encodedHeader tailBytes zeroPadding sha256 config'
+        config = 'offset bytes runProgram'
+        blocks = 'block method bytes files'
+        reviewFiles = 'path bytes sha256 lines'
+        runtimeBefore = 'prefix nativeGitSHA256 markerPresent markerSHA256 dllCount dllInventorySHA256'
+    }
+    $keys = $schema[$Section].Split(' ')
+    if ($Data.Count -ne $keys.Length) { throw 'Wrong evidence shape' }
+    foreach ($key in $keys) {
+        if (!$Data.ContainsKey($key)) { throw 'Missing evidence field' }
+        $value = $Data[$key]
+        if ($key -in 'blocks', 'reviewFiles') {
+            if ($value -isnot [array] -or !$value.Length) { throw 'Empty evidence array' }
+            foreach ($item in $value) { Assert-EvidenceFields $item $key }
+        } elseif ($schema.ContainsKey($key)) {
+            Assert-EvidenceFields $value $key
+        } elseif ($key -eq 'markerSHA256' -and $null -eq $value) {
+            if ($Data.markerPresent) { throw 'Missing marker digest' }
+        } elseif ($key -eq 'timestampUTC' -and $value -is [datetime]) {
+            continue
+        } elseif ($key -eq 'path') {
+            if ($value -isnot [string] -or $value -cnotmatch '\A(?:post-install\.bat|README\.portable|etc/package-versions\.txt|etc/post-install/[A-Za-z0-9_.-]+\.post)\z') {
+                throw 'Unexpected review path'
+            }
+        } elseif ($value -is [string]) {
+            if ($value -cnotmatch '\A[^\p{C}\\/]{1,1024}\z' -or $value.Contains('::')) { throw 'Unsafe evidence text' }
+        } elseif ($value -isnot [long] -and $value -isnot [int] -and $value -isnot [bool]) {
+            throw 'Unexpected evidence value'
+        }
+    }
+}
+
+function Show-Completion([string] $Text) {
+    if ($Text -cnotmatch '\A\{[^\r\n]+\}\r?\n\z' -or $Text.Length -gt 256KB) { throw 'Expected one completion' }
+    try {
+        $report = ConvertFrom-Json -InputObject $Text -AsHashtable -Depth 12
+        if ($report.Count -ne (4 + [int][bool]$EvidenceOnly) -or $report.complete -isnot [bool] -or !$report.complete -or
+            !$mode.Equals($report.mode) -or !$Target.Equals($report.target) -or !$env:GITHUB_SHA.Equals($report.commit)) {
+            throw 'Mismatched completion'
+        }
+        if ($EvidenceOnly) {
+            Assert-EvidenceFields $report.evidence evidence
+            if (!$Target.Equals($report.evidence.target) -or $report.evidence.status -cne 'Unverified') {
+                throw 'Unexpected evidence identity'
+            }
+        }
+    } catch { throw 'Invalid isolated completion report' }
+    Write-Host ($report | ConvertTo-Json -Compress -Depth 12)
+}
+
 function Invoke-DisposableUser {
     if ($env:HOSTED -cne 'github-hosted' -or $env:GITHUB_ACTIONS -cne 'true' -or
         $env:RUNNER_OS -cne 'Windows' -or -not [Environment]::Is64BitProcess) {
         throw 'Requires a disposable GitHub-hosted Windows runner'
     }
     $name = 'refCI' + [guid]::NewGuid().ToString('N').Substring(0, 12)
-    $inputs = (New-Item -Type Directory "$env:ProgramData\$name").FullName
+    if ($env:GITHUB_SHA -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Missing source commit' }
+    $inputs = $null
     $secret = ConvertTo-SecureString (('Aa3!' + [guid]::NewGuid().ToString('N'))) -AsPlainText -Force
     try {
         $account = New-LocalUser -Name $name -Password $secret
         try {
             $sid = $account.Sid.Value
-            icacls.exe $inputs /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${sid}:(OI)(CI)RX"
-            if ($LASTEXITCODE -ne 0) { throw 'Could not isolate test inputs' }
+            $inputs = New-PrivateDirectory "$env:ProgramData\$name" $sid -ReadOnly
             $users = Get-LocalGroup -SID 'S-1-5-32-545'
             if (-not (Get-LocalGroupMember -Group $users | Where-Object { $_.Sid.Value -eq $sid })) {
                 Add-LocalGroupMember -Group $users -Member $account
@@ -211,6 +317,8 @@ function Invoke-DisposableUser {
             $start.WorkingDirectory = $inputs
             $start.RedirectStandardOutput = $true
             $start.RedirectStandardError = $true
+            $start.StandardOutputEncoding = [Text.Encoding]::UTF8
+            $start.StandardErrorEncoding = [Text.Encoding]::UTF8
             # Ask Windows for this profile's location instead of predicting C:\Users\<name>.
             $start.ArgumentList.Add('-NoProfile')
             $start.ArgumentList.Add('-NonInteractive')
@@ -225,40 +333,44 @@ function Invoke-DisposableUser {
             New-TestInputs $inputs (Join-Path $local $FixtureRoot)
             $start.ArgumentList.Clear()
             foreach ($arg in '-NoProfile', '-NonInteractive', '-File', "$inputs\scripts\windows\test-setup.ps1",
-                      '-Target', $Target, '-FixtureRoot', $FixtureRoot, '-TestSid', $sid) {
+                      '-Target', $Target, '-FixtureRoot', $FixtureRoot, '-TestSid', $sid, '-Commit', $env:GITHUB_SHA) {
                 $start.ArgumentList.Add($arg)
             }
             if ($EvidenceOnly) {
                 $start.ArgumentList.Add('-RealArchive')
                 $start.ArgumentList.Add('-EvidenceOnly')
-            } elseif ($RealArchive) {
-                $start.ArgumentList.Add('-RealArchive')
-                $start.ArgumentList.Add('-Setup')
-                $start.ArgumentList.Add((Join-Path $inputs ([IO.Path]::GetFileName($Setup))))
             }
             $child = [Diagnostics.Process]::Start($start)
             $stdout = $child.StandardOutput.ReadToEndAsync()
             $stderr = $child.StandardError.ReadToEndAsync()
             $result = Wait-Result $child 1200
-            if ($EvidenceOnly -and $result -ne 0) { throw 'Read-only PortableGit evidence failed' }
-            Write-Host ($stdout.GetAwaiter().GetResult())
-            if ($result -ne 0) { throw "Setup suite failed ($result): $($stderr.GetAwaiter().GetResult())" }
+            $text = $stdout.WaitAsync([TimeSpan]::FromSeconds(10)).GetAwaiter().GetResult()
+            $err = $stderr.WaitAsync([TimeSpan]::FromSeconds(10)).GetAwaiter().GetResult()
+            if ($result -ne 0 -or $err) {
+                if ($err -cmatch '\A(?:Fixture error at line [0-9]+|Review candidate: observed S=[0-9]+)\r?\n\z') {
+                    throw $err.Trim()
+                }
+                throw "Isolated $mode failed ($result)"
+            }
+            Show-Completion $text
         } finally {
             try { Remove-TestProfile $account.Sid.Value } finally { Remove-LocalUser -SID $account.Sid }
         }
     } finally {
         $secret.Dispose()
-        Remove-Item -LiteralPath $inputs -Recurse -Force
+        if ($inputs) { Remove-Item -LiteralPath $inputs -Recurse -Force }
     }
 }
 
 function Invoke-SetupCase([string] $Exe, [string[]] $Arguments, [int] $Expected) {
-    Write-Host "$(Split-Path $Exe -Leaf): $Arguments"
     $start = [Diagnostics.ProcessStartInfo]::new($Exe)
     $start.WorkingDirectory = $root
     foreach ($arg in $Arguments) { $start.ArgumentList.Add($arg) }
     $code = Wait-Result ([Diagnostics.Process]::Start($start)) 240
-    if ($Expected -eq $anyFailure -and $code -gt 0 -and $code -lt 10) { return }
+    if ($Expected -eq $anyFailure) {
+        if ($code -gt 0 -and $code -lt 10) { return }
+        throw "Expected an Inno refusal, got $code"
+    }
     if ($code -ne $Expected) { throw "$Exe exited $code; expected $Expected" }
 }
 
@@ -303,7 +415,8 @@ function Test-Launcher {
     [IO.File]::WriteAllText($lock, '')
     $argv = 'two words', '', '"quoted"', '中文', 'a b\', '&!%PATH%', '>a', '<b', '|', ''
     $actual = Invoke-Probe $exe $argv 0x81234567
-    if ($actual -cne ((@($root, 'pipe') + $argv) -join "`0")) { throw 'argv, cwd or streams changed' }
+    $expected = (@($root, 'pipe') + $argv) -join "`0"
+    if (![string]::Equals($actual, $expected, [StringComparison]::Ordinal)) { throw 'argv, cwd or streams changed' }
     Invoke-Probe $exe lock 0 | Out-Null
     Invoke-SetupCase "$inputs\probe1.exe" @('console', $exe, 'ctrl') 49
     Invoke-SetupCase "$inputs\probe1.exe" @('console', $exe, 'inherited') 49
@@ -375,7 +488,7 @@ function New-Fixture([string] $Case) {
         throw 'PortableGit execution is blocked pending archive and script review'
     }
     if ($Case -in 'hash', 'cancel', 'init', 'publish') { $defines += "/DGitFailure=$Case" }
-    & "$inputs\inno\ISCC.exe" @defines "/O$out" "$PSScriptRoot\ref.iss" | Out-Host
+    & "$inputs\inno\ISCC.exe" @defines "/O$out" "$PSScriptRoot\ref.iss" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($Case)" }
     return (Get-Item -LiteralPath "$out\ref-setup-v0.0.1-$Target.exe").FullName
 }
@@ -697,7 +810,6 @@ function Invoke-ExactTest([string] $Binary, [string] $Name) {
         $result -cnotmatch '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;') {
         throw "$Name did not execute exactly once: $result"
     }
-    Write-Host "Passed $Name"
 }
 
 function Test-Generations([string] $App) {
@@ -878,6 +990,15 @@ if (!$TestSid) {
     return
 }
 
+trap {
+    if (!$TestSid) { break }
+    if ($_.Exception.Message -cmatch '\AReview candidate: observed S=[0-9]+\z') {
+        [Console]::Error.WriteLine($_.Exception.Message)
+    } else {
+        [Console]::Error.WriteLine("Fixture error at line $($_.InvocationInfo.ScriptLineNumber)")
+    }
+    exit 1
+}
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 $inputs = (Get-Item -LiteralPath "$PSScriptRoot\..\..").FullName
@@ -885,11 +1006,18 @@ if ($identity.User.Value -cne $TestSid -or $principal.IsInRole([Security.Princip
     $env:USERNAME -cnotmatch '^refCI[0-9a-f]{12}$' -or $inputs -ne "$env:ProgramData\$env:USERNAME" -or
     $env:LOCALAPPDATA -ne [Environment]::GetFolderPath('LocalApplicationData') -or
     !(Test-Path "Registry::HKEY_USERS\$TestSid")) { throw 'Expected disposable standard user with loaded profile' }
-$root = (New-Item -Type Directory (Join-Path $env:LOCALAPPDATA $FixtureRoot)).FullName
+if (!$Commit) { throw 'Missing commit' }
+$root = New-PrivateDirectory (Join-Path $env:LOCALAPPDATA $FixtureRoot) $TestSid
+$temp = New-PrivateDirectory "$root\temporary" $TestSid
+$env:TEMP = $temp
+$env:TMP = $temp
+if (![string]::Equals([IO.Path]::GetTempPath().TrimEnd('\'), $temp, [StringComparison]::Ordinal)) {
+    throw 'Unexpected temporary directory'
+}
 Assert-ArchiveTool "$PSScriptRoot\7zr.exe"
 if ($EvidenceOnly) {
     $report = Read-PortableEvidence $Target "$root\evidence"
-    $report | ConvertTo-Json -Depth 10 -Compress
+    Complete-Suite $report
     return
 }
 $fixtureKey = "HKCU:\$uninstall\GDNDZZK.ref.Test_is1"
@@ -920,4 +1048,4 @@ if ($RealArchive) { throw 'Release verification requires reviewed PortableGit ev
 Invoke-OwnershipCase $offline $Target $root uncertain
 Assert-UserPath $userPath (Read-UserPath Environment) @()
 if ($machinePath -cne [Environment]::GetEnvironmentVariable('Path', 'Machine')) { throw 'Changed machine PATH' }
-Write-Host "Setup tests complete ($Target)"
+Complete-Suite
