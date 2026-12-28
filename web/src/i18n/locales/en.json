@@ -143,6 +143,8 @@
   "connection": {
     "connecting": "Connecting…",
     "reconnecting": "Connection lost. Reconnecting…",
+    "bridgeBusy": "This ref-web instance has no free connections. Close unused tabs. We’ll retry shortly.",
+    "bridgeLimit": "An upstream message or its metadata exceeded the limit. Automatic reconnection stopped. Contact the administrator or switch backends.",
     "closed": "Disconnected: {reason}",
     "noDirectory": "No working directory: open this page through ref-web, or set ?cwd= (or VITE_REF_CWD) when connecting to ref-server directly.",
     "invalidServer": "Invalid ?server= WebSocket URL.",

@@ -20,7 +20,7 @@ import { RefConnection, protocolOf } from '../net/connection.ts'
 import type { ConnectionState, EventFrame, HelloResult } from '../net/connection.ts'
 import { keys } from '../net/keystore.ts'
 import { webSocket, webSocketTransport } from '../net/transport.ts'
-import type { ServerInfo } from '../net/transport.ts'
+import type { BridgeIssue, ServerInfo } from '../net/transport.ts'
 import { PROTOCOL_VERSION } from '../proto/generated'
 import type {
   ConfigFilesInfo,
@@ -57,6 +57,7 @@ export const useConnectionStore = defineStore('connection', () => {
   const deferredDefault = ref(false)
   const state = ref<ConnectionState>('connecting')
   const detail = ref('')
+  const bridgeIssue = ref<BridgeIssue>()
   const hello = shallowRef<HelloResult>()
   const config = shallowRef<ServerConfigInfo>()
   const serverInfo = shallowRef<ServerInfo>()
@@ -155,6 +156,7 @@ export const useConnectionStore = defineStore('connection', () => {
 
     created.onState((next, why) => {
       if (created !== connection) return
+      bridgeIssue.value = created.bridgeIssue
       state.value = next
       detail.value = why
       if (next !== 'open') return
@@ -193,6 +195,7 @@ export const useConnectionStore = defineStore('connection', () => {
     fatal.value = undefined
     state.value = 'connecting'
     detail.value = ''
+    bridgeIssue.value = undefined
     for (const listener of beforeSwitchListeners) listener({ leavingReadonly })
   }
 
@@ -425,6 +428,7 @@ export const useConnectionStore = defineStore('connection', () => {
   return {
     state,
     detail,
+    bridgeIssue,
     hello,
     serverInfo,
     protocol,

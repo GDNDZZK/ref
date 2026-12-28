@@ -1,6 +1,7 @@
 import { mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { nextTick } from 'vue'
 import { createAppI18n } from '../i18n/index.ts'
 import { useConnectionStore } from '../stores/connection.ts'
 import ConnectionBanner from './ConnectionBanner.vue'
@@ -50,6 +51,28 @@ describe('ConnectionBanner', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals()
+  })
+
+  it('shows bridge capacity before hello and distinguishes a stopped reconnect without details', async () => {
+    const connection = useConnectionStore()
+    connection.bridgeIssue = 'busy'
+    connection.detail = 'hidden'
+    const wrapper = mount(ConnectionBanner, { global: { plugins: [createAppI18n(['en'])] } })
+    const alert = () => wrapper.get('[role="alert"]').text()
+    expect(alert()).toContain('Close unused tabs')
+    expect(alert()).toContain('retry shortly')
+    connection.hello = { cwd: '/work', server_version: '1' }
+    await nextTick()
+    expect(alert()).not.toContain('hidden')
+    connection.state = 'closed'
+    connection.bridgeIssue = 'limit'
+    await nextTick()
+    expect(alert()).toContain('Automatic reconnection stopped')
+    expect(alert()).not.toContain('hidden')
+    connection.fatal = 'connection.invalidServer'
+    await nextTick()
+    expect(alert()).toContain('Invalid ?server=')
+    wrapper.unmount()
   })
 
   it('displays the refusal reason without reconnecting when the handshake fails with protocol_mismatch', async () => {

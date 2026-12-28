@@ -135,6 +135,28 @@ describe('channelTransport', () => {
     expect(t.onAuthenticated).not.toHaveBeenCalled()
   })
 
+  it('only classifies bridge closes after frame 0 and never trusts their reason', async () => {
+    for (const [code, reason, issue] of [
+      [4413, 'upstream limit', 'limit'],
+      [4429, 'bridge busy', 'busy'],
+    ] as const) {
+      const early = setup()
+      early.server.open()
+      await early.server.send(helloText())
+      early.server.close(code)
+      expect(early.handlers.closed).toHaveBeenCalledExactlyOnceWith(`closed (${code})`)
+      expect(early.onAuthenticated).not.toHaveBeenCalled()
+      expect(early.keys.rejected).not.toHaveBeenCalled()
+
+      const active = await opened()
+      active.server.close(code, 'untrusted')
+      active.server.close(CLOSE_KEY_REJECTED)
+      expect(active.handlers.closed).toHaveBeenCalledExactlyOnceWith(reason, issue)
+      expect(active.keys.rejected).not.toHaveBeenCalled()
+      expect(active.onAuthenticated).toHaveBeenCalledOnce()
+    }
+  })
+
   it('ignores frame 0 on a closed socket', async () => {
     const t = setup()
     t.server.open()

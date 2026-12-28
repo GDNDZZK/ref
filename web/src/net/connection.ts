@@ -10,7 +10,7 @@
 import { describeError } from '../errorMessage.ts'
 import { PROTOCOL_VERSION } from '../proto/generated'
 import type { JsonValue, NotifyKind, Request, RestoreOffer, ServerFrame } from '../proto/generated'
-import type { ServerInfo, Transport, TransportFactory } from './transport.ts'
+import type { BridgeIssue, ServerInfo, Transport, TransportFactory } from './transport.ts'
 
 export type ConnectionState = 'connecting' | 'open' | 'closed'
 
@@ -58,6 +58,7 @@ export interface ConnectionOptions {
 const MAX_QUOTED_FRAME = 80 // characters of a bad frame that go into the error
 
 const DEFAULT_RETRY_DELAYS_MS = [500, 1000, 2000, 4000, 8000]
+const BRIDGE_BUSY_MIN_DELAY_MS = 5000
 
 interface Pending {
   resolve(result: JsonValue): void
@@ -75,6 +76,7 @@ export class RefConnection {
   private readonly stateListeners = new Set<(state: ConnectionState, detail: string) => void>()
   private readonly errorListeners = new Set<(error: Error) => void>()
   private helloResult: HelloResult | undefined
+  bridgeIssue?: BridgeIssue
 
   private readonly options: ConnectionOptions
 
@@ -103,6 +105,8 @@ export class RefConnection {
   }
   close(detail = 'closed by the client'): void {
     clearTimeout(this.retryTimer)
+    this.retryTimer = undefined
+    this.bridgeIssue = undefined
     this.setState('closed', detail)
     this.failPending(new RefError('the connection was closed'))
     this.transport?.close()
@@ -143,11 +147,16 @@ export class RefConnection {
   }
 
   private dial(): void {
+    this.retryTimer = undefined
     this.setState('connecting', this.attempt === 0 ? 'connecting' : `reconnecting (attempt ${this.attempt})`)
     const transport = this.options.connect({
-      opened: () => void this.handshake(transport),
-      message: (text) => this.receive(text),
-      closed: (reason) => this.lost(transport, reason),
+      opened: () => {
+        if (transport === this.transport) void this.handshake(transport)
+      },
+      message: (text) => {
+        if (transport === this.transport) this.receive(text)
+      },
+      closed: (reason, issue) => this.lost(transport, reason, issue),
     })
     this.transport = transport
   }
@@ -165,6 +174,7 @@ export class RefConnection {
         token: token ?? null,
         notify: transport.info?.readonly === true ? [] : (notifyKinds?.() ?? []),
       })
+      if (transport !== this.transport) return
       this.helloResult = result as unknown as HelloResult
     } catch (error) {
       const lostMeanwhile = transport !== this.transport
@@ -174,21 +184,29 @@ export class RefConnection {
       return
     }
     this.attempt = 0
+    this.bridgeIssue = undefined
     this.setState('open', 'connected')
   }
 
-  private lost(transport: Transport, reason: string): void {
+  private lost(transport: Transport, reason: string, issue?: BridgeIssue): void {
     if (transport !== this.transport) return // an old socket closing late
     this.transport = undefined
     this.failPending(new RefError(`the connection was lost: ${reason}`))
     if (this.currentState === 'closed') return
+    this.bridgeIssue = issue
+    if (issue === 'limit') {
+      // Reattaching could immediately trigger the very same oversized reply.
+      this.setState('closed', reason)
+      return
+    }
 
     const delays = this.options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS
-    const delay = delays[Math.min(this.attempt, delays.length - 1)]!
+    const backoff = delays[Math.min(this.attempt, delays.length - 1)] ?? 0
+    const delay = issue === 'busy' ? Math.max(backoff, BRIDGE_BUSY_MIN_DELAY_MS) : backoff
     this.attempt++
-    this.setState('connecting', `lost (${reason}); retrying`)
     const timer = setTimeout(() => this.dial(), delay)
     this.retryTimer = timer
+    this.setState('connecting', `lost (${reason}); retrying`)
     this.askToGiveUp(timer).catch((error) => this.reportError(error))
   }
 

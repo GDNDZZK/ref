@@ -257,6 +257,79 @@ describe('RefConnection', () => {
     expect(second.sent[0]).toMatchObject({ op: 'hello' })
   })
 
+  it('fails every pending request and stops on an upstream limit', async () => {
+    const env = setup()
+    const socket = await openFully(env)
+    const pending = [env.connection.request({ op: 'ping' }), env.connection.request({ op: 'shutdown' })]
+    socket.handlers.closed('upstream limit', 'limit')
+    for (const request of pending) await expect(request).rejects.toThrow('upstream limit')
+    expect(env.connection.bridgeIssue).toBe('limit')
+    expect(env.connection.state).toBe('closed')
+    vi.advanceTimersByTime(60_000)
+    expect(env.sockets).toHaveLength(1)
+  })
+
+  it('ignores a completed hello resuming after a limit close', async () => {
+    const env = setup()
+    env.connection.open()
+    const socket = env.sockets[0]!
+    socket.handlers.opened()
+    socket.respond(socket.sent[0]!['id'], { cwd: '/work' })
+    socket.handlers.closed('upstream limit', 'limit')
+    await Promise.resolve()
+    expect(env.connection.hello).toBeUndefined()
+    expect(env.states).toEqual(['connecting', 'closed'])
+  })
+
+  it('backs off on a busy bridge without replay or accepting late closes from the old socket', async () => {
+    const env = setup([100, 8000])
+    const socket = await openFully(env)
+    const pending = env.connection.request({ op: 'shutdown' })
+    socket.handlers.closed('bridge busy', 'busy')
+    await expect(pending).rejects.toThrow('bridge busy')
+    expect(env.connection.bridgeIssue).toBe('busy')
+    expect(env.connection.state).toBe('connecting')
+    vi.advanceTimersByTime(4999)
+    expect(env.sockets).toHaveLength(1)
+    vi.advanceTimersByTime(1)
+    expect(env.sockets).toHaveLength(2)
+    env.sockets[1]!.handlers.closed('bridge busy', 'busy')
+    vi.advanceTimersByTime(7999)
+    expect(env.sockets).toHaveLength(2)
+    vi.advanceTimersByTime(1)
+    const third = env.sockets[2]!
+    third.handlers.opened()
+    third.respond(third.sent[0]!['id'], { cwd: '/work' })
+    await Promise.resolve()
+    socket.handlers.closed('upstream limit', 'limit')
+    expect(env.connection.state).toBe('open')
+    expect(env.connection.bridgeIssue).toBeUndefined()
+    expect(third.sent.map((request) => request.op)).toEqual(['hello'])
+  })
+
+  it('honors giveUp while backing off from a busy bridge', async () => {
+    const env = setup([100], undefined, async () => true)
+    env.connection.open()
+    env.sockets[0]!.handlers.closed('bridge busy', 'busy')
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(env.connection.state).toBe('closed')
+    expect(env.connection.bridgeIssue).toBeUndefined()
+    expect(env.sockets).toHaveLength(1)
+  })
+
+  it('keeps a matched image limit local to its own request', async () => {
+    const env = setup()
+    const socket = await openFully(env)
+    const image = env.connection.request({ op: 'get_image', session_id: 's', image_id: 'i' })
+    const ping = env.connection.request({ op: 'ping' })
+    socket.serverSends({ kind: 'response', id: socket.sent[1]!['id'], ok: false, code: 'preview_limit' })
+    socket.respond(socket.sent[2]!['id'])
+    await expect(image).rejects.toMatchObject({ code: 'preview_limit' })
+    await expect(ping).resolves.toEqual({})
+    expect(env.connection.state).toBe('open')
+    expect(env.connection.bridgeIssue).toBeUndefined()
+  })
+
   it('backs off between attempts, repeating the last delay', () => {
     const env = setup([100, 300])
     env.connection.open()
