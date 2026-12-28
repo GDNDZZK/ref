@@ -98,6 +98,18 @@ struct Selection {
     menu: bool,
 }
 
+impl Selection {
+    fn check_literal(self, app: &Path) -> R<()> {
+        if self.desktop {
+            shell::check_literal(app).map_err(at("desktop"))
+        } else if self.menu {
+            shell::check_literal(app).map_err(at("menu"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct EntryReceipt {
@@ -595,6 +607,7 @@ impl Envelope {
         // Keep all three objects pinned through the final group acknowledgement.
         let mut pins = Vec::new();
         let app = &root.owner().app;
+        selected.check_literal(app)?;
         if selected.desktop {
             let desktop = shell::folder(Kind::Desktop)
                 .and_then(|path| directory(&path))
@@ -700,6 +713,13 @@ fn write_link(mut file: &File, bytes: &[u8], expected: Digest) -> R<()> {
     Ok(())
 }
 
+fn original_directory(path: &Path, id: FileId) -> R<Option<Node>> {
+    match fs::open(path, Mode::Read)? {
+        Some(node) if !node.is_dir() || node.id() != id => Err(conflict()),
+        other => Ok(other),
+    }
+}
+
 impl Shortcut {
     // The receipt binds the verified target, working directory and zero arguments
     // to these exact bytes. Never let Shell parse a user replacement.
@@ -717,22 +737,31 @@ impl Shortcut {
 
     fn remove(&self, menu: Option<&MenuDir>) -> R<u32> {
         let base = shell::folder(self.kind)?;
-        let path = if self.kind == Kind::Desktop {
-            base.join(self.kind.name())
+        let (parent, base_id) = if self.kind == Kind::Desktop {
+            (base.clone(), self.parent)
         } else {
-            base.join(MENU_DIR).join(self.kind.name())
+            (base.join(MENU_DIR), menu.ok_or_else(invalid)?.parent)
         };
+        let path = parent.join(self.kind.name());
         if path.as_os_str() != self.path.as_os_str() {
             return Ok(1);
         }
+        let Some(_known) = original_directory(&base, base_id)? else {
+            return Ok(0);
+        };
+        let _menu = if self.kind == Kind::Desktop {
+            None
+        } else {
+            let Some(dir) = original_directory(&parent, self.parent)? else {
+                return Ok(0);
+            };
+            Some(dir)
+        };
         let Some(node) = fs::open(&path, Mode::Modify)? else {
             return Ok(0);
         };
-        if self.kind != Kind::Desktop {
-            let dir = menu.ok_or_else(invalid)?;
-            if node.ancestor(&base) != Some(dir.parent) {
-                return Ok(1);
-            }
+        if self.kind != Kind::Desktop && node.ancestor(&base) != Some(base_id) {
+            return Ok(1);
         }
         if !self.matches(&node)? {
             return Ok(1);
@@ -752,6 +781,14 @@ impl MenuDir {
         if path.as_os_str() != self.path.as_os_str() {
             return Ok(1);
         }
+        let Some(_programs) = original_directory(&programs, self.parent)? else {
+            return Ok(0);
+        };
+        let Some(original) = original_directory(&path, self.id)? else {
+            return Ok(0);
+        };
+        // Release our own deny-delete handle, then recheck the exclusive object.
+        drop(original);
         let Some(dir) = fs::open(&path, Mode::Modify)? else {
             return Ok(0);
         };
@@ -953,7 +990,17 @@ mod shell {
         Ok(())
     }
 
+    pub(super) fn check_literal(path: &Path) -> R<()> {
+        let units = path.as_os_str().encode_wide();
+        if units.filter(|&unit| unit == u16::from(b'%')).count() > 1 {
+            return Err(MaintenanceError::new(ErrorKind::UnsafePath, "shell link"));
+        }
+        Ok(())
+    }
+
     pub(super) fn serialize(target: &Path, app: &Path) -> R<Vec<u8>> {
+        check_literal(target)?;
+        check_literal(app)?;
         let _apartment = Apartment::enter()?;
         let target = wide(target)?;
         let work = wide(app)?;
@@ -1368,12 +1415,166 @@ mod tests {
         let mut receipt = reload(receipt)?;
         assert!(receipt.menu());
         assert!(!receipt.desktop());
+        receipt.shortcuts.swap(0, 1);
+        assert!(receipt.validate(Path::new(APP)).is_err());
+        receipt.shortcuts.swap(0, 1);
+        let dir = receipt.menu_dir.take();
+        assert!(receipt.validate(Path::new(APP)).is_err());
+        receipt.menu_dir = dir;
         receipt.shortcuts[0].parent = file_id(5);
         assert!(receipt.validate(Path::new(APP)).is_err());
         receipt.shortcuts[0].parent = file_id(2);
         receipt.shortcuts[1].target = Path::new(APP).join(GUI);
         assert!(reload(receipt).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn literal_link_target() -> R<()> {
+        let ordinary = Path::new(APP);
+        shell::check_literal(ordinary)?;
+        shell::check_literal(Path::new(r"C:\100% safe\ref"))?;
+        for value in [r"C:\%LOCALAPPDATA%\ref", r"C:\%REF_UNDEFINED%\ref", r"C:\x%a%y\ref"] {
+            let path = Path::new(value);
+            NONE.check_literal(path)?;
+            for desktop in [true, false] {
+                let selection = Selection { desktop, menu: true };
+                let error = selection.check_literal(path).unwrap_err();
+                assert_eq!(error.kind, ErrorKind::UnsafePath);
+                assert_eq!(error.stage, if desktop { "desktop" } else { "menu" });
+            }
+        }
+        #[cfg(ref_setup_fixture)]
+        {
+            let root = Path::new(env!("REF_SETUP_FIXTURE_ROOT"));
+            let key = format!("REF_LITERAL_{:032X}", rand::random::<u128>());
+            assert!(std::env::var_os(&key).is_none());
+            let path = root.join(format!("%{key}%")).join("ref");
+            for value in [None, Some(root.join("desktop")), Some(root.join("menu"))] {
+                // Windows permits process environment changes; this key is private to this test.
+                if let Some(value) = value {
+                    unsafe { std::env::set_var(&key, value) };
+                }
+                assert_eq!(shell::serialize(&path, root).unwrap_err().kind, ErrorKind::UnsafePath);
+                assert_eq!(shell::serialize(root, &path).unwrap_err().kind, ErrorKind::UnsafePath);
+            }
+            unsafe { std::env::remove_var(&key) };
+        }
+        Ok(())
+    }
+
+    #[cfg(ref_setup_fixture)]
+    fn swap_parent(parent: &Path, link: &Shortcut, menu: Option<&MenuDir>) -> R<()> {
+        let backup = parent.with_file_name(format!("original-{:032x}", rand::random::<u128>()));
+        std::fs::rename(parent, &backup)?;
+        std::fs::create_dir(parent)?;
+        let child = if link.path.parent() == Some(parent) {
+            let foreign = fs::create(&directory(parent)?, link.kind.name(), false)?;
+            assert_eq!(retain_changed(link.remove(menu))?, 1);
+            fs::remove(foreign)?;
+            link.kind.name()
+        } else {
+            MENU_DIR
+        };
+
+        // Put the original item under the replacement parent, still locked.
+        std::fs::rename(backup.join(child), parent.join(child))?;
+        let held = crate::required(&link.path, Mode::Modify)?;
+        assert_eq!(held.id(), link.id);
+        assert_eq!(retain_changed(link.remove(menu))?, 1);
+        if let Some(dir) = menu {
+            assert_eq!(retain_changed(dir.remove())?, 1);
+        }
+        drop(held);
+        std::fs::rename(parent.join(child), backup.join(child))?;
+        std::fs::remove_dir(parent)?;
+        std::fs::rename(backup, parent)?;
+        Ok(())
+    }
+
+    #[cfg(ref_setup_fixture)]
+    fn change_leaf(link: &Shortcut) -> R<()> {
+        let original = crate::required(&link.path, Mode::Modify)?;
+        assert_eq!(link.remove(None).unwrap_err().kind, ErrorKind::Busy);
+        let parent = directory(link.path.parent().unwrap())?;
+        let name = format!("old-{:032x}", rand::random::<u128>());
+        let moved = fs::move_new(original, &parent, &name)?;
+        let mut bytes = Vec::new();
+        moved.file().read_to_end(&mut bytes)?;
+        let copy = fs::create(&parent, link.kind.name(), false)?;
+        write_link(copy.file(), &bytes, link.sha256)?;
+        let copy_id = copy.id();
+        drop(copy);
+        assert_eq!(link.remove(None)?, 1);
+        let copy = crate::required(&link.path, Mode::Modify)?;
+        assert_eq!(copy.id(), copy_id);
+        fs::remove(copy)?;
+        drop(fs::move_new(moved, &parent, link.kind.name())?);
+
+        let changed = crate::required(&link.path, Mode::SlotWrite)?;
+        changed.file().write_all(&[bytes[0] ^ 1])?;
+        drop(changed);
+        assert_eq!(link.remove(None)?, 1);
+        let restore = crate::required(&link.path, Mode::SlotWrite)?;
+        assert_eq!(restore.id(), link.id);
+        write_link(restore.file(), &bytes, link.sha256)
+    }
+
+    #[cfg(ref_setup_fixture)]
+    #[test]
+    fn shortcut_parent_changed() -> R<()> {
+        let root = directory(Path::new(env!("REF_SETUP_FIXTURE_ROOT")))?;
+        let name = format!("应用 工具-{:032x}", rand::random::<u128>());
+        drop(fs::create(&root, &name, true)?);
+        let app = root.path().join(name);
+        let dir = directory(&app)?;
+        drop(fs::create(&dir, GUI, false)?);
+        let ledger = fs::create(&dir, RECEIPT, false)?;
+        let file = ledger.file();
+        let mut record = envelope(EntryReceipt::default());
+        record.app = app.clone();
+        record.persist(file)?;
+        record.receipt.plan(ADDED)?;
+        record.persist(file)?;
+        record.receipt.commit(true)?;
+        record.persist(file)?;
+        record.receipt.select(Selection { desktop: true, menu: true })?;
+        record.persist(file)?;
+
+        let desktop = shell::folder(Kind::Desktop)?;
+        drop(record.publish(file, &app, &directory(&desktop)?, Kind::Desktop)?);
+        let link = record.receipt.find(Kind::Desktop).unwrap();
+        swap_parent(&desktop, link, None)?;
+        change_leaf(link)?;
+
+        let menu = record.menu_dir(file)?;
+        let mut before = decode_frames(&read_bytes(file)?, INSTALL, &app)?;
+        drop(record.publish(file, &app, &menu, Kind::Menu)?);
+        drop(menu);
+        let link = record.receipt.find(Kind::Menu).unwrap();
+        let group = record.receipt.menu_dir.as_ref().unwrap();
+        swap_parent(&shell::folder(Kind::Menu)?, link, Some(group))?;
+        swap_parent(&group.path, link, Some(group))?;
+
+        let menu = record.menu_dir(file)?;
+        let mut partial = decode_frames(&read_bytes(file)?, INSTALL, &app)?;
+        drop(record.publish(file, &app, &menu, Kind::Folder)?);
+        let occupied = before.publish(file, &app, &menu, Kind::Menu).unwrap_err();
+        assert_eq!(occupied.kind, ErrorKind::Conflict);
+        let occupied = partial.publish(file, &app, &menu, Kind::Folder).unwrap_err();
+        assert_eq!(occupied.kind, ErrorKind::Conflict);
+        drop(menu);
+
+        assert_eq!(before.receipt.remove_links()?, 1);
+        assert_eq!(partial.receipt.remove_links()?, 1);
+        let folder = record.receipt.find(Kind::Folder).unwrap();
+        assert!(folder.matches(&crate::required(&folder.path, Mode::Read)?)?);
+        assert_eq!(record.receipt.remove_links()?, 0);
+        assert_eq!(record.receipt.remove_links()?, 0);
+        fs::remove(ledger)?;
+        fs::remove(crate::required(&app.join(GUI), Mode::Modify)?)?;
+        drop(dir);
+        fs::remove(crate::required(&app, Mode::Modify)?)
     }
 
     #[test]
