@@ -802,7 +802,7 @@ void Workspace::toastWarnings(const QStringList& warnings)
 
 void Workspace::onConfigChanged(const QStringList& warnings)
 {
-	emit clearImageCacheRequested();
+	emit clearPreviewsRequested({});
 	if(m_readOnly)
 	{
 		return;
@@ -968,7 +968,7 @@ ChatSession& Workspace::chat(const QString& sessionId)
 			const refgui::proto::SessionInfo& info = slot->controllerInfo();
 			if(!cwd.isEmpty() && (cwd != info.cwd || agent != info.agent))
 			{
-				emit clearImageCacheRequested();
+				emit clearPreviewsRequested(sessionId);
 			}
 			cwd = info.cwd;
 			agent = info.agent;
@@ -987,6 +987,9 @@ ChatSession& Workspace::chat(const QString& sessionId)
 		connect(slot->composer(), &refgui::composer::ComposerModel::toastRequested, this, &Workspace::toast);
 		connect(slot, &ChatSession::messagesEvicted, this, [this, sessionId](const QStringList& ids) {
 			emit sessionMessagesEvicted(sessionId, ids);
+		});
+		connect(slot, &ChatSession::previewPartsEvicted, this, [this, sessionId](const QStringList& parts) {
+			emit sessionPreviewPartsEvicted(sessionId, parts);
 		});
 		connect(slot, &ChatSession::errorReported, this, [this, sessionId](const QString& text) {
 			// The current session draws its errors in the conversation; the others need a toast.

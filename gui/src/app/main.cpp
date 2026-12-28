@@ -185,6 +185,10 @@ int main(int argc, char* argv[])
 		engine.addImageProvider(u"chatimage"_s, chatImages);
 		QObject::connect(&workspace, &Workspace::sessionMessagesEvicted, chatImages->cacheHost(),
 		                 [chatImages](const QString& sessionId, const QStringList& ids) { chatImages->evictMessages(sessionId, ids); });
+		QObject::connect(&workspace, &Workspace::sessionPreviewPartsEvicted, chatImages->cacheHost(),
+		                 [chatImages](const QString& sid, const QStringList& parts) { chatImages->evictPreviews(sid, parts); });
+		QObject::connect(&workspace, &Workspace::clearPreviewsRequested, chatImages->cacheHost(),
+		                 [chatImages](const QString& sid) { chatImages->evictPreviews(sid); });
 		QObject::connect(&workspace, &Workspace::sessionDropped, chatImages->cacheHost(),
 		                 [chatImages](ChatSession* session) {
 			                 if(session != nullptr)

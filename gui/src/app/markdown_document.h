@@ -152,7 +152,7 @@ private:
 	void prepareImages(refgui::session::ImportResult& result);
 	QString errorLabel(const QString& code) const;
 	void writeImage(InlineImageSpan& span);
-	void requestInlineImages();
+	void requestInlineImages(QQuickItem* item);
 	void applyInlineImage(const QString& id, const QImage& image, const QString& error);
 	void cancelResponse(const QString& id);
 	void resetImportState();

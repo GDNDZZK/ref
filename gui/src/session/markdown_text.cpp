@@ -1382,7 +1382,7 @@ qsizetype linkDestinationEnd(QStringView text, qsizetype openParenPos)
 			++pos;
 			continue;
 		}
-		if(ch == u'"' || ch == u'\'')
+		if((ch == u'"' || ch == u'\'') && parenDepth == 1 && text.at(pos - 1).isSpace())
 		{
 			quoteChar = ch;
 		}

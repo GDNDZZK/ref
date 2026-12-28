@@ -185,6 +185,8 @@ Item {
 		if (!image)
 			return
 		const items = (list && list.length > 0) ? list : [image]
+		const focused = pane.Window.window ? pane.Window.window.activeFocusItem : null
+		lightboxLoader.trigger = image.preview && focused && focused.objectName === "previewAction" ? focused : null
 		lightboxLoader.pendingSessionId = pane.session.sessionId
 		lightboxLoader.pendingImage = image
 		lightboxLoader.pendingImages = items
@@ -208,19 +210,30 @@ Item {
 	Connections {
 		target: pane.session ? pane.session.blocks : null
 		ignoreUnknownSignals: true
-		function onPreviewImagesChanged() { Qt.callLater(pane.refreshPictures) }
+		function onPreviewImagesChanged() { pane.refreshPictures() }
 		function onRowsRemoved() { Qt.callLater(pane.refreshPictures) }
 		function onRowsInserted() { Qt.callLater(pane.refreshPictures) }
 		function onModelReset() { Qt.callLater(pane.refreshPictures) }
 	}
 
+	function invalidatePreviews() {
+		++chat.previewEpoch
+		const box = lightboxLoader.item as Lightbox
+		if (box && box.image && box.image.preview)
+			box.close()
+	}
+
+	Connections {
+		target: pane.session
+		function onReadyChanged() { pane.refreshPictures() }
+	}
+
 	Connections {
 		target: Workspace
-		function onClearImageCacheRequested() {
-			++chat.previewEpoch
-			const box = lightboxLoader.item as Lightbox
-			if (box && box.image && box.image.preview)
-				box.close()
+		function onClearImageCacheRequested() { pane.invalidatePreviews() }
+		function onClearPreviewsRequested(sid) {
+			if (!sid || (pane.session && sid === pane.session.sessionId))
+				pane.invalidatePreviews()
 		}
 	}
 
@@ -615,6 +628,7 @@ Item {
 		property string pendingSessionId: ""
 		property var pendingImage: null
 		property var pendingImages: []
+		property Item trigger: null
 
 		sourceComponent: Lightbox {}
 		onLoaded: {
@@ -624,7 +638,13 @@ Item {
 		Connections {
 			target: lightboxLoader.item
 			function onClosed() {
-				pane.focusInput()
+				const trigger = lightboxLoader.trigger
+				if (trigger && trigger.visible && trigger.enabled && trigger.Window.window)
+					trigger.forceActiveFocus(Qt.TabFocusReason)
+				else
+					pane.focusInput()
+				lightboxLoader.trigger = null
+				lightboxLoader.pendingImages = []
 				lightboxLoader.pendingImage = null
 				if (lightboxLoader.item && !lightboxLoader.item.visible && !lightboxLoader.item.shown)
 					lightboxLoader.active = false

@@ -1140,6 +1140,7 @@ Item {
 					active: Workspace.floatingMode && root.activeSession !== null && root.panelExpanded
 					sourceComponent: SessionPane {
 						session: root.activeSession
+						previewsAllowed: Workspace.floatingMode && root.panelExpanded && root.transitionPhase !== "collapsingOut"
 						compact: true
 						keysEnabled: floatingWindow.active && !floatingDialogs.open
 						composerShown: floatingWindow.active && !root.composerDismissed

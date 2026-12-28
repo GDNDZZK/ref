@@ -199,10 +199,11 @@ public:
 	void setPreviewPacing(const QString& messageId, qsizetype partIndex, bool pacing);
 	Q_INVOKABLE void setPreviewImages(int row, const QString& messageId, int partIndex, const QVariantList& entries);
 	// All images across the conversation in display order, each as {id, mime, size, name}.
-	QVariantList allImages() const;
+	QVariantList allImages(bool previews = true) const;
 
 signals:
 	void previewImagesChanged();
+	void previewPartsEvicted(const QStringList& parts);
 	void toolSummaryChanged();
 	void windowChanged();
 	void aboutToTrimHead();
@@ -263,8 +264,13 @@ private:
 	void updateAfterPartChange(qsizetype messageIndex, qsizetype partIndex);
 
 	// Replaces `oldCount` rows from `first` by `fresh`, touching only what differs.
-	QStringList reconcileImages(QList<Block>& rows) const;
-	void invalidateImages(const QStringList& ids);
+	struct DiscardedImages
+	{
+		QStringList messages{};
+		QStringList parts{};
+	};
+	DiscardedImages reconcileImages(QList<Block>& rows) const;
+	void invalidateImages(const DiscardedImages& discarded);
 	void replaceRows(qsizetype first, qsizetype oldCount, const QList<Block>& fresh);
 	void notifyOpensTurn(qsizetype row);
 

@@ -1,5 +1,7 @@
 // Adapted from an early version of LightBlueCube/qutie
 #include "session/conversation_model.h"
+#include "session/markdown_importer.h"
+#include "session/preview_image.h"
 #include "session_test_data.h"
 
 #include "proto/parse.h"
@@ -95,13 +97,19 @@ void TestConversationModel::markdownTimeEndTracksWholeMessage()
 	model.setMessage(message);
 	QCOMPARE(roleOf(model, 0, ConversationModel::TimeEndRole).toLongLong(), 42);
 	QCOMPARE(roleOf(model, 2, ConversationModel::KindRole).toString(), u"table"_s);
-	for(int row : {2, 0})
-	{
-		const QVariantMap ctx = roleOf(model, row, ConversationModel::PreviewContextRole).toMap();
-		QCOMPARE(ctx.value(u"definitions"_s).toString(), u"[r]: first\n[r]: last\n"_s);
-		const QVariantMap entry{{u"revision"_s, ctx.value(u"revision"_s)}, {u"segment"_s, row}, {u"cell"_s, 0}, {u"id"_s, u"same"_s}};
-		model.setPreviewImages(row, message.id, 0, {entry});
-	}
+	const auto initial = model.allImages(); // no delegate has been instantiated
+	QCOMPARE(initial.size(), 2);
+	QVERIFY(model.allImages(false).isEmpty());
+	QCOMPARE(initial.first().toMap().value(u"name"_s).toString(), u"a"_s);
+	QCOMPARE(initial.last().toMap().value(u"name"_s).toString(), u"b"_s);
+	QCOMPARE(initial.last().toMap().value(u"cell"_s).toInt(), 2);
+	const auto refs = [&](int row) {
+		return roleOf(model, row, ConversationModel::PreviewContextRole).toMap().value(u"references"_s).value<refgui::session::ImageReferences>();
+	};
+	QCOMPARE(refs(0).definitions, u"[r]: first\n[r]: last\n"_s);
+	QVERIFY(refs(0).pool == refs(2).pool);
+	model.setPreviewImages(2, message.id, 0, {initial.last()});
+	model.setPreviewImages(0, message.id, 0, {initial.first()});
 	QCOMPARE(model.allImages().size(), 2);
 	QCOMPARE(model.allImages().first().toMap().value(u"segment"_s).toInt(), 0);
 	message.parts.append(tool(u"read"_s, u"reading"_s, ToolState::Running));
@@ -121,6 +129,7 @@ void TestConversationModel::markdownTimeEndTracksWholeMessage()
 	model.reset({user(u"other"_s, u"jump"_s)});
 	QCOMPARE(evicted.size(), 2);
 	model.reset({message});
+	QSignalSpy parts(&model, &ConversationModel::previewPartsEvicted);
 	model.setPreviewPacing(message.id, 0, true);
 	model.setPreviewImages(0, message.id, 0, stale);
 	QVERIFY(model.allImages().isEmpty());
@@ -128,11 +137,14 @@ void TestConversationModel::markdownTimeEndTracksWholeMessage()
 	message.parts[0] = text(u"![new](new)"_s);
 	model.setMessage(message);
 	model.setPreviewImages(0, message.id, 0, stale);
-	QVERIFY(model.allImages().isEmpty());
-	const qsizetype beforeAbort = evicted.size();
+	QCOMPARE(model.allImages().size(), 1);
+	QCOMPARE(model.allImages().first().toMap().value(u"id"_s).toString(), refgui::session::previewId(message.id, 0, u"new"_s));
+	const qsizetype beforeAbort = parts.size();
 	message.error = u"aborted"_s;
 	model.setMessage(message);
-	QCOMPARE(evicted.size(), beforeAbort + 1);
+	QCOMPARE(parts.size(), beforeAbort + 1);
+	QCOMPARE(parts.last().first().toStringList(), QStringList{u"a:b:m0"_s});
+	QCOMPARE(evicted.size(), 2);
 	QVERIFY(model.allImages().isEmpty());
 	QCOMPARE(roleOf(model, 0, ConversationModel::TimeEndRole).toLongLong(), 0);
 }

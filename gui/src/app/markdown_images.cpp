@@ -1,4 +1,5 @@
 #include "app/markdown_document.h"
+#include "app/chat_image_provider.h"
 #include "session/preview_image.h"
 
 #include <QAbstractTextDocumentLayout>
@@ -67,7 +68,15 @@ bool intersectsImage(const QTextCursor& cursor, const QRectF& visible)
 		{
 			break;
 		}
-		if(line.textStart() + line.textLength() > start && visible.intersects(line.rect().translated(bounds.topLeft())))
+		const int lineEnd = line.textStart() + line.textLength();
+		if(lineEnd <= start)
+		{
+			continue;
+		}
+		const qreal x1 = line.cursorToX(std::max(line.textStart(), start));
+		const qreal x2 = line.cursorToX(std::min(lineEnd, end));
+		const QRectF range(std::min(x1, x2), line.y(), std::abs(x2 - x1), line.height());
+		if(visible.intersects(range.translated(bounds.topLeft())))
 		{
 			return true;
 		}
@@ -116,7 +125,6 @@ void MarkdownDocument::prepareImages(refgui::session::ImportResult& result)
 {
 	const QString mid = m_imageContext.value(u"messageId"_s).toString();
 	const int part = m_imageContext.value(u"partIndex"_s).toInt();
-	const int segment = m_imageContext.value(u"segment"_s).toInt();
 	const int cell = m_imageContext.value(u"cell"_s).toInt();
 	QVariantList entries;
 	for(const auto& anchor : std::as_const(result.inlineImages))
@@ -125,10 +133,8 @@ void MarkdownDocument::prepareImages(refgui::session::ImportResult& result)
 		span.anchor = anchor;
 		span.id = refgui::session::previewId(mid, part, anchor.src);
 		// The stable occurrence key is not a clickable link. Each import gets fresh action capabilities.
-		const QString token = span.id + u":%1:%2:%3"_s.arg(segment).arg(cell).arg(entries.size());
 		const QString alt = anchor.alt.isEmpty() ? tr("Image") : anchor.alt;
-		span.picture = {{u"token"_s, token}, {u"id"_s, span.id}, {u"name"_s, alt}, {u"preview"_s, true},
-		                {u"segment"_s, segment}, {u"cell"_s, cell}, {u"revision"_s, m_imageContext.value(u"revision"_s)}, {u"size"_s, 0}, {u"mime"_s, QString()}};
+		span.picture = refgui::session::previewPicture(m_imageContext, span.id, alt, cell, entries.size());
 		span.link = u"preview:"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
 		span.cursor = QTextCursor(m_textDocument);
 		span.cursor.setPosition(anchor.start);
@@ -268,10 +274,10 @@ void MarkdownDocument::updateImageVisibility(QQuickItem* item)
 	{
 		span.visible = intersectsImage(span.cursor, visible);
 	}
-	requestInlineImages();
+	requestInlineImages(item);
 }
 
-void MarkdownDocument::requestInlineImages()
+void MarkdownDocument::requestInlineImages(QQuickItem* item)
 {
 	QSet<QString> wanted;
 	for(const auto& span : std::as_const(m_images))
@@ -308,6 +314,19 @@ void MarkdownDocument::requestInlineImages()
 			continue;
 		}
 		m_responses.insert(id, response);
+		if(auto* request = dynamic_cast<PreviewRequest*>(response))
+		{
+			request->setVisibilityCheck([doc = QPointer(this), view = QPointer(item), id, response] {
+				if(!doc || !view || !doc->m_textDocument || doc->m_responses.value(id) != response)
+				{
+					return false;
+				}
+				const QRectF visible = visibleRect(view);
+				return std::ranges::any_of(doc->m_images, [&](const auto& image) {
+					return image.id == id && intersectsImage(image.cursor, visible);
+				});
+			});
+		}
 		connect(response, &QQuickImageResponse::finished, response, &QObject::deleteLater);
 		connect(response, &QQuickImageResponse::finished, this, [this, id, response] {
 			if(m_responses.value(id) != response || !m_textDocument)
@@ -316,6 +335,10 @@ void MarkdownDocument::requestInlineImages()
 			}
 			m_responses.remove(id);
 			const QString error = response->errorString();
+			if(error == u"preview_offscreen")
+			{
+				return;
+			}
 			std::unique_ptr<QQuickTextureFactory> texture(error.isEmpty() ? response->textureFactory() : nullptr);
 			applyInlineImage(id, texture ? texture->image() : QImage(), error);
 		});

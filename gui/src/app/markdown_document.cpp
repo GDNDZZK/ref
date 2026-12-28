@@ -266,9 +266,18 @@ void MarkdownDocument::fullImport()
 	const bool hadImages = !m_images.isEmpty();
 	resetImages();
 	const bool preview = !m_streaming && !m_imageContext.isEmpty() && m_source.contains(u"![");
-	const QString definitions = preview ? m_imageContext.value(u"definitions"_s).toString() : QString();
-	const QString source = definitions.isEmpty() ? m_source : definitions + u'\n' + m_source;
-	m_context = refgui::session::importContextFor(source);
+	QString source = m_source;
+	if(preview)
+	{
+		const auto references = m_imageContext.value(u"references"_s).value<refgui::session::ImageReferences>();
+		source = references.source(m_source);
+		m_context = refgui::session::importContextFor(source);
+		m_context.previewAttributes = references.pool;
+	}
+	else
+	{
+		m_context = refgui::session::importContextFor(source);
+	}
 	const bool singlePass = preview || (!m_streaming && refgui::session::hasLinkReferenceDefinition(m_source));
 	const qsizetype commit = singlePass ? 0 : refgui::session::findSafeCommitOffset(m_source);
 	const refgui::session::MarkdownStyle style = currentStyle();

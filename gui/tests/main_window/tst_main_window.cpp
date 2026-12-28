@@ -23,6 +23,7 @@
 #include "mermaid/mermaid_image_provider.h"
 #include "notify/notification_center.h"
 #include "notify/notifier.h"
+#include "session/preview_image.h"
 #include "session_test_data.h"
 
 #include <QCoreApplication>
@@ -83,6 +84,12 @@ public:
 
 	void setReadOnly(bool readonly) { m_readonly = readonly; }
 	QString imageData = Png1x1Base64;
+	bool deferImages = false;
+	QList<QJsonObject> imageRequests;
+	void answerImage(const QJsonObject& request, const QString& data)
+	{
+		m_fake.respond(request, {{u"image"_s, QJsonObject{{u"mime"_s, u"image/png"_s}, {u"data"_s, data}, {u"id"_s, request.value(u"image_id"_s)}}}});
+	}
 	void setGoalFileHandler(std::function<void(const QJsonObject&)> handler) { m_goalFileHandler = std::move(handler); }
 	void add(const QString& id, qint64 created)
 	{
@@ -453,7 +460,11 @@ private:
 		}
 		else if(op == u"get_image"_s)
 		{
-			m_fake.respond(request, {{u"image"_s, QJsonObject{{u"mime"_s, u"image/png"_s}, {u"data"_s, imageData}, {u"id"_s, request.value(u"image_id"_s)}}}});
+			imageRequests.append(request);
+			if(!deferImages)
+			{
+				answerImage(request, imageData);
+			}
 		}
 		else if(op == u"answer_restore"_s)
 		{
@@ -1137,6 +1148,7 @@ private slots:
 	void queueStripShowsQueuedPromptsAndCoexistsWithTileComposer();
 	void lightboxNavigatesZoomsAndResets();
 	void markdownPreviewOpensLightbox();
+	void markdownPreviewQueue();
 	void sidebarHistoryFilterMenuAndCustomHeightCollapseWork();
 	void splitViewSidebarToggleBlursFadesAndFreezesLayoutWidth();
 	void backendDialogSwitchAndStatusPillActionWorkWithoutWarnings();
@@ -4724,6 +4736,105 @@ void TestMainWindow::queueStripShowsQueuedPromptsAndCoexistsWithTileComposer()
 	QVERIFY(boxB->y() >= stripB->height());
 	QTRY_COMPARE(qRound(boxB->y()), qRound(stripB->height() + composerB->property("queueGap").toReal()));
 	QVERIFY2(warningSpy.isEmpty(), "QueueStrip or tile composer queue coexistence emitted QML warnings");
+}
+
+void TestMainWindow::markdownPreviewQueue()
+{
+	MainFixture f;
+	QTRY_VERIFY(f.workspace->current()->previewsReady());
+	f.stub.deferImages = true;
+	ChatImageProvider provider([ws = QPointer<Workspace>(f.workspace.get())](const QString& sid) {
+		return ws ? ws->session(sid) : nullptr;
+	});
+	const auto request = [&provider](const QString& mid, bool retry = false) {
+		const QString key = u"ses_a/"_s + session::previewId(mid, 0, u"abc"_s) + (retry ? u"?retry=1"_s : QString());
+		return std::unique_ptr<QQuickImageResponse>(provider.requestImageResponse(key, QSize(64, 64)));
+	};
+	const QString mid = u"old:reply"_s;
+	auto& calls = f.stub.imageRequests;
+	const auto obsolete = request(mid);
+	QSignalSpy obsoleteDone(obsolete.get(), &QQuickImageResponse::finished);
+	provider.evictMessages(u"ses_a"_s, {mid});
+	QTRY_COMPARE(obsoleteDone.size(), 1);
+	QVERIFY(!obsolete->errorString().isEmpty());
+	QVERIFY(calls.isEmpty());
+
+	const auto old = request(mid);
+	const auto duplicate = request(mid);
+	QSignalSpy oldDone(old.get(), &QQuickImageResponse::finished);
+	QSignalSpy duplicateDone(duplicate.get(), &QQuickImageResponse::finished);
+	QTRY_COMPARE(calls.size(), 1);
+	provider.clearAll();
+	const auto fresh = request(mid);
+	QSignalSpy freshDone(fresh.get(), &QQuickImageResponse::finished);
+	QTRY_COMPARE(oldDone.size(), 1);
+	QTRY_COMPARE(duplicateDone.size(), 1);
+	QTRY_COMPARE(calls.size(), 2);
+	QImage image(128, 80, QImage::Format_RGB32);
+	image.fill(Qt::green);
+	QBuffer buffer;
+	QVERIFY(buffer.open(QIODevice::WriteOnly));
+	QVERIFY(image.save(&buffer, "PNG"));
+	const QString png = QString::fromLatin1(buffer.data().toBase64());
+	f.stub.answerImage(calls.at(0), png); // late success cannot satisfy the new flight
+	f.stub.answerImage(calls.at(1), png.left(32)); // valid magic, truncated payload
+	QTRY_COMPARE(freshDone.size(), 1);
+	QCOMPARE(fresh->errorString(), u"preview_invalid_image"_s);
+	const auto cached = request(mid);
+	QSignalSpy cachedDone(cached.get(), &QQuickImageResponse::finished);
+	QTRY_COMPARE(cachedDone.size(), 1);
+	QCOMPARE(cached->errorString(), fresh->errorString());
+	QCOMPARE(calls.size(), 2);
+	const auto retry = request(mid, true);
+	QSignalSpy retryDone(retry.get(), &QQuickImageResponse::finished);
+	QTRY_COMPARE(calls.size(), 3);
+	f.stub.answerImage(calls.last(), png);
+	QTRY_COMPARE(retryDone.size(), 1);
+	QVERIFY(retry->errorString().isEmpty());
+
+	const auto first = request(u"slow1"_s);
+	const auto second = request(u"slow2"_s);
+	QTRY_COMPARE(calls.size(), 5);
+	bool visible = true;
+	const auto hidden = request(u"hidden"_s);
+	const auto checkVisibility = [&](QQuickImageResponse* response) {
+		auto* consumer = dynamic_cast<PreviewRequest*>(response);
+		QVERIFY(consumer);
+		consumer->setVisibilityCheck([&visible] { return visible; });
+	};
+	checkVisibility(hidden.get());
+	QSignalSpy hiddenDone(hidden.get(), &QQuickImageResponse::finished);
+	const auto cancelled = request(u"cancelled"_s);
+	const auto shared = request(u"shared"_s);
+	checkVisibility(shared.get());
+	const auto stillVisible = request(u"shared"_s);
+	QSignalSpy visibleDone(stillVisible.get(), &QQuickImageResponse::finished);
+	QCoreApplication::processEvents();
+	QCOMPARE(calls.size(), 5);
+	visible = false;
+	cancelled->cancel();
+	f.stub.answerImage(calls.at(3), png);
+	f.stub.answerImage(calls.at(4), png);
+	QTRY_COMPARE(hiddenDone.size(), 1);
+	QCOMPARE(hidden->errorString(), u"preview_offscreen"_s);
+	QTRY_COMPARE(calls.size(), 6);
+	QCOMPARE(calls.last().value(u"image_id"_s).toString(), session::previewId(u"shared"_s, 0, u"abc"_s));
+	f.stub.answerImage(calls.last(), png);
+	QTRY_COMPARE(visibleDone.size(), 1);
+	QVERIFY(stillVisible->errorString().isEmpty());
+	provider.evictPreviews(u"ses_b"_s);
+	provider.evictPreviews(u"ses_a"_s, {u"old:reply:m10"_s});
+	const auto retained = request(mid);
+	QSignalSpy retainedDone(retained.get(), &QQuickImageResponse::finished);
+	QTRY_COMPARE(retainedDone.size(), 1);
+	QVERIFY(retained->errorString().isEmpty());
+	QCOMPARE(calls.size(), 6);
+	provider.evictPreviews(u"ses_a"_s, {u"old:reply:m0"_s});
+	const auto changed = request(mid);
+	QSignalSpy changedDone(changed.get(), &QQuickImageResponse::finished);
+	QTRY_COMPARE(calls.size(), 7);
+	f.stub.answerImage(calls.last(), png);
+	QTRY_COMPARE(changedDone.size(), 1);
 }
 
 void TestMainWindow::markdownPreviewOpensLightbox()

@@ -26,31 +26,55 @@ constexpr int MaxPreviews = 2;
 const QString Unavailable = u"preview_unavailable"_s;
 const QString InvalidImage = u"preview_invalid_image"_s;
 
-// One ticket per consumer. Only the cancellation bit crosses threads after registration.
-struct Ticket
+bool matches(const QString& key, const QString& prefix, const QSet<QString>& ids, bool previewsOnly)
 {
+	if(!key.startsWith(prefix))
+	{
+		return false;
+	}
+	if(previewsOnly && !refgui::session::isPreviewId(key))
+	{
+		return false;
+	}
+	return ids.isEmpty() || ids.contains(key.section(u':', 0, previewsOnly ? -2 : -3).mid(prefix.size()));
+}
+
+// One delivery channel per consumer, including before registration and after decoding.
+class Ticket : public QObject
+{
+	Q_OBJECT
+
+public:
 	explicit Ticket(QSize target) : size(target) {}
 	QSize size;
+	std::function<bool()> visible; // GUI thread only
 	std::atomic_bool cancelled = false;
+	std::atomic_bool invalidated = false;
+
+signals:
+	void fetched(const QImage& image, const QString& error);
 };
 using TicketPtr = std::shared_ptr<Ticket>;
 
-class Response : public QQuickImageResponse
+class Response : public QQuickImageResponse, public PreviewRequest
 {
 public:
 	explicit Response(TicketPtr ticket) : m_ticket(std::move(ticket)) {}
 	QQuickTextureFactory* textureFactory() const override { return QQuickTextureFactory::textureFactoryForImage(m_image); }
 	QString errorString() const override { return m_error; }
-	void cancel() override { onFetched(m_ticket, {}, u"cancelled"_s); }
+	~Response() override { m_ticket->cancelled = true; }
+	void setVisibilityCheck(std::function<bool()> check) override { m_ticket->visible = std::move(check); }
+	void cancel() override { onFetched({}, u"cancelled"_s); }
 
-	void onFetched(const TicketPtr& ticket, const QImage& image, const QString& error)
+	void onFetched(const QImage& image, const QString& error)
 	{
-		if(ticket != m_ticket || ticket->cancelled.exchange(true))
+		if(m_ticket->cancelled.exchange(true))
 		{
 			return;
 		}
-		m_error = error;
-		m_image = image;
+		const bool invalidated = m_ticket->invalidated;
+		m_error = invalidated ? Unavailable : error;
+		m_image = invalidated ? QImage() : image;
 		emit finished();
 	}
 
@@ -115,9 +139,9 @@ public:
 			return;
 		}
 		const qsizetype slash = key.indexOf(u'/');
-		if(slash <= 0 || slash == key.size() - 1)
+		if(ticket->invalidated || slash <= 0 || slash == key.size() - 1)
 		{
-			emit fetched(ticket, {}, Unavailable);
+			emit ticket->fetched({}, Unavailable);
 			return;
 		}
 		const qsizetype retry = key.indexOf(u"?retry=");
@@ -125,10 +149,11 @@ public:
 		{
 			key.truncate(retry);
 			m_errors.remove(key);
+			m_cache.remove(key);
 		}
 		if(const QString* error = m_errors.object(key))
 		{
-			emit fetched(ticket, {}, *error);
+			emit ticket->fetched({}, *error);
 			return;
 		}
 		if(const FlightPtr active = m_flights.value(key))
@@ -150,32 +175,35 @@ public:
 
 	void evictMessages(const QString& sessionId, const QStringList& messageIds)
 	{
-		const QString prefix = sessionId + u'/';
-		const QSet<QString> ids(messageIds.begin(), messageIds.end());
-		evict([&](const QString& key) {
-			return key.startsWith(prefix) && ids.contains(key.section(u':', 0, -3).mid(prefix.size()));
-		});
+		if(!messageIds.isEmpty())
+		{
+			evict(sessionId + u'/', QSet<QString>(messageIds.begin(), messageIds.end()), false);
+		}
 	}
 
 	void evictSession(const QString& sessionId)
 	{
-		const QString prefix = sessionId + u'/';
-		evict([&](const QString& key) { return key.startsWith(prefix); });
+		evict(sessionId + u'/', {}, false);
 	}
 
-	void clearAll() { evict([](const QString&) { return true; }); }
+	void evictPreviews(const QString& sessionId, const QStringList& parts)
+	{
+		evict(sessionId.isEmpty() ? QString() : sessionId + u'/', QSet<QString>(parts.begin(), parts.end()), true);
+	}
+
+	void clearAll() { evict({}, {}, false); }
 
 signals:
-	void fetched(const TicketPtr& ticket, const QImage& image, const QString& error);
+	void invalidating(const QString& prefix, const QSet<QString>& ids, bool previewsOnly);
 
 private:
-	template<typename Predicate>
-	void evict(Predicate matches)
+	void evict(const QString& prefix, const QSet<QString>& ids, bool previewsOnly)
 	{
+		emit invalidating(prefix, ids, previewsOnly);
 		const QStringList keys = m_cache.keys() + m_errors.keys() + m_flights.keys();
 		for(const QString& key : keys)
 		{
-			if(!matches(key))
+			if(!matches(key, prefix, ids, previewsOnly))
 			{
 				continue;
 			}
@@ -186,7 +214,7 @@ private:
 				m_queue.removeOne(flight);
 				for(const TicketPtr& ticket : std::as_const(flight->waiting))
 				{
-					emit fetched(ticket, {}, Unavailable);
+					emit ticket->fetched({}, Unavailable);
 				}
 			}
 		}
@@ -198,6 +226,14 @@ private:
 		{
 			const FlightPtr flight = m_queue.takeFirst();
 			prune(flight);
+			flight->waiting.removeIf([](const TicketPtr& ticket) {
+				if(!ticket->visible || ticket->visible())
+				{
+					return false;
+				}
+				emit ticket->fetched({}, u"preview_offscreen"_s);
+				return true;
+			});
 			if(flight->waiting.isEmpty())
 			{
 				m_flights.remove(flight->key);
@@ -215,15 +251,15 @@ private:
 
 	QCoro::Task<> fetchTo(FlightPtr flight)
 	{
+		ChatSession* session = m_lookup(flight->sessionId);
+		if(!session || (flight->preview && !session->previewsReady()))
+		{
+			finish(flight, Unavailable);
+			co_return;
+		}
 		if(const QByteArray* bytes = m_cache.object(flight->key))
 		{
 			decodeNext(flight, *bytes);
-			co_return;
-		}
-		ChatSession* session = m_lookup(flight->sessionId);
-		if(!session || (flight->preview && !session->isReady()))
-		{
-			finish(flight, Unavailable);
 			co_return;
 		}
 		const QPointer<Host> self(this);
@@ -276,7 +312,7 @@ private:
 			{
 				return false;
 			}
-			emit fetched(ticket, image, {});
+			emit ticket->fetched(image, {});
 			return true;
 		});
 		decodeNext(flight, bytes);
@@ -294,7 +330,7 @@ private:
 			}
 			for(const TicketPtr& ticket : std::as_const(flight->waiting))
 			{
-				emit fetched(ticket, {}, error);
+				emit ticket->fetched({}, error);
 			}
 		}
 		if(flight->preview)
@@ -338,6 +374,11 @@ void ChatImageProvider::evictSession(const QString& sessionId)
 	m_host->evictSession(sessionId);
 }
 
+void ChatImageProvider::evictPreviews(const QString& sessionId, const QStringList& parts)
+{
+	m_host->evictPreviews(sessionId, parts);
+}
+
 void ChatImageProvider::clearAll()
 {
 	m_host->clearAll();
@@ -345,9 +386,15 @@ void ChatImageProvider::clearAll()
 
 QQuickImageResponse* ChatImageProvider::requestImageResponse(const QString& id, const QSize& requestedSize)
 {
-	auto ticket = std::make_shared<Ticket>(requestedSize);
+	const TicketPtr ticket(new Ticket(requestedSize), [](Ticket* entry) { entry->deleteLater(); });
 	auto* response = new Response(ticket);
-	QObject::connect(m_host, &Host::fetched, response, &Response::onFetched, Qt::QueuedConnection);
+	QObject::connect(ticket.get(), &Ticket::fetched, response, &Response::onFetched, Qt::QueuedConnection);
+	QObject::connect(m_host, &Host::invalidating, response, [id, ticket](const QString& prefix, const QSet<QString>& ids, bool previewsOnly) {
+		if(matches(id, prefix, ids, previewsOnly))
+		{
+			ticket->invalidated = true;
+		}
+	}, Qt::DirectConnection);
 	QMetaObject::invokeMethod(m_host, [host = m_host, id, ticket] { host->fetch(id, ticket); }, Qt::QueuedConnection);
 	return response;
 }

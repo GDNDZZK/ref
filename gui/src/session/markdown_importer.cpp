@@ -988,10 +988,11 @@ struct ImporterState
 		return 0;
 	}
 
-	// A long reference title or source may be used by many occurrences in one document.
+	// Share repeated attributes across all cells of this part.
 	QString imageAttribute(const MD_ATTRIBUTE& attribute)
 	{
-		return *imageAttributes.insert(resolveAttribute(attribute));
+		auto& pool = context.previewAttributes ? *context.previewAttributes : imageAttributes;
+		return *pool.insert(resolveAttribute(attribute));
 	}
 
 	int enterSpan(MD_SPANTYPE type, const void* detail)
@@ -1024,7 +1025,7 @@ struct ImporterState
 		case MD_SPAN_A:
 		{
 			const auto* aDetail = static_cast<const MD_SPAN_A_DETAIL*>(detail);
-			pushLinkFormat(resolveAttribute(aDetail->href));
+			pushLinkFormat(imageAttribute(aDetail->href));
 			break;
 		}
 		case MD_SPAN_IMG:
@@ -1062,7 +1063,7 @@ struct ImporterState
 			InlineImageAnchor img = imageSpanStack.takeLast();
 			if(cursor.position() == img.start)
 			{
-				cursor.insertText(img.src, charFormatStack.back());
+				cursor.insertText(context.previewAttributes ? u"\uFFFC"_s : img.src, charFormatStack.back());
 			}
 			else
 			{
@@ -1252,6 +1253,64 @@ QString imageReferenceDefinitions(QStringView part)
 		qFatal("md_parse failed: %d", rc);
 	}
 	return definitions;
+}
+
+// The gallery needs occurrences even for rows which have never had a QML delegate.
+QList<InlineImageAnchor> imageIndex(const QString& text, const ImageReferences& references)
+{
+	const QString source = references.source(text);
+	const ImportContext context = importContextFor(source);
+	const PreparedMarkdown prepared = prepareMarkdown(source, context.cjkEmphasis, context.mathPlaceholders);
+	const QByteArray utf8 = prepared.text.toUtf8();
+	struct Index
+	{
+		QSet<QString>& pool;
+		QList<InlineImageAnchor> images{};
+		int depth = 0;
+		bool cjk;
+	};
+	Index state{*references.pool, {}, 0, context.cjkEmphasis};
+	MD_PARSER parser{};
+	parser.flags = ParserFlags;
+	parser.enter_block = parser.leave_block = [](MD_BLOCKTYPE, void*, void*) { return 0; };
+	parser.enter_span = [](MD_SPANTYPE type, void* detail, void* data) {
+		auto& index = *static_cast<Index*>(data);
+		if(type == MD_SPAN_IMG && ++index.depth == 1)
+		{
+			const auto& attr = static_cast<MD_SPAN_IMG_DETAIL*>(detail)->src;
+			InlineImageAnchor image;
+			image.src = *index.pool.insert(resolveAttribute(attr));
+			index.images.append(std::move(image));
+		}
+		return 0;
+	};
+	parser.leave_span = [](MD_SPANTYPE type, void*, void* data) {
+		auto& index = *static_cast<Index*>(data);
+		if(type == MD_SPAN_IMG && --index.depth == 0 && index.images.last().src.isEmpty())
+		{
+			index.images.removeLast();
+		}
+		return 0;
+	};
+	parser.text = [](MD_TEXTTYPE type, const MD_CHAR* chars, MD_SIZE length, void* data) {
+		auto& index = *static_cast<Index*>(data);
+		if(index.depth > 0)
+		{
+			QString chunk = type == MD_TEXT_ENTITY ? decodeEntity(chars, length) : QString::fromUtf8(chars, length);
+			if(index.cjk)
+			{
+				chunk.remove(CjkEmphasisSentinel);
+			}
+			index.images.last().alt += chunk;
+		}
+		return 0;
+	};
+	const int rc = md_parse(utf8.constData(), static_cast<MD_SIZE>(utf8.size()), &parser, &state);
+	if(rc != 0)
+	{
+		qFatal("md_parse failed: %d", rc);
+	}
+	return state.images;
 }
 
 ImportContext importContextFor(QStringView wholeSource)

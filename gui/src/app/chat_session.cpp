@@ -78,6 +78,7 @@ ChatSession::ChatSession(Backend& backend, const refgui::workspace::BackendConfi
 	connect(&m_controller, &refgui::session::SessionController::aboutToPrependPage, this, &ChatSession::aboutToPrependPage);
 	connect(&m_controller, &refgui::session::SessionController::prependedPage, this, &ChatSession::prependedPage);
 	connect(&m_controller, &refgui::session::SessionController::messagesEvicted, this, &ChatSession::messagesEvicted);
+	connect(&m_controller, &refgui::session::SessionController::previewPartsEvicted, this, &ChatSession::previewPartsEvicted);
 	connect(&m_controller, &refgui::session::SessionController::jumpScrollRequested, this, [this](int seq) {
 		if(m_activeTargetJumpSerial.has_value())
 		{
@@ -910,5 +911,5 @@ int ChatSession::seqForRow(int row) const
 
 QVariantList ChatSession::allImages() const
 {
-	return m_controller.model().allImages();
+	return m_controller.model().allImages(previewsReady());
 }

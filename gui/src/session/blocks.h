@@ -49,7 +49,7 @@ struct Block
 	QStringList tableAlignments{};
 	QList<QStringList> tableRows{};
 	QVariantMap previewContext{};
-	QMap<int, QVariantList> previewImages{}; // cell in reading order, then occurrence
+	mutable QMap<int, QVariantList> previewImages{}; // cell in reading order, then occurrence
 	QString output{};
 	bool streaming = false;
 	bool failed = false;

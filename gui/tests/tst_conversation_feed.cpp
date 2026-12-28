@@ -36,6 +36,7 @@ class TestConversationFeed : public QObject
 private slots:
 	void paceTextDeltas();
 	void previewWaitsForLastChunkInBatch();
+	void previewPacingDoesNotEvictOtherParts();
 	void showsToolInputAtOnce();
 	void wholePartExtendingShownTextIsPaced();
 	void textThatDoesNotContinueReplacesAtOnce();
@@ -68,6 +69,32 @@ void TestConversationFeed::previewWaitsForLastChunkInBatch()
 	connect(&model, &ConversationModel::rowsInserted, this, check);
 	feed.flush();
 	QVERIFY(!roleOf(model, 0, ConversationModel::PreviewContextRole).toMap().isEmpty());
+}
+
+void TestConversationFeed::previewPacingDoesNotEvictOtherParts()
+{
+	ConversationModel model;
+	const auto id = u"a:b"_s;
+	const auto first = text(u"![a](first)"_s);
+	model.setMessage(assistant(id, {first, text({})}, false));
+	model.setPreviewPacing(id, 1, true);
+	model.setMessage(assistant(id, {first, text(u"![b](second)"_s)}));
+	const auto published = model.allImages();
+	QCOMPARE(published.size(), 1);
+	QSignalSpy messages(&model, &ConversationModel::messagesEvicted);
+	QSignalSpy parts(&model, &ConversationModel::previewPartsEvicted);
+	for(int tick = 0; tick < 4; ++tick)
+	{
+		model.appendDelta(id, 1, {Delta::Kind::Text, u" more"_s});
+		QCOMPARE(model.allImages(), published);
+	}
+	model.setPreviewPacing(id, 1, false);
+	QCOMPARE(model.allImages().size(), 2);
+	QVERIFY(parts.isEmpty());
+	QVERIFY(model.setPart(id, 1, text(u"changed"_s)));
+	QCOMPARE(parts.size(), 1);
+	QCOMPARE(parts.first().first().toStringList(), QStringList{u"a:b:m1"_s});
+	QVERIFY(messages.isEmpty());
 }
 
 void TestConversationFeed::paceTextDeltas()

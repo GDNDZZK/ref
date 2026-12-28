@@ -63,6 +63,7 @@ TextEdit {
 		model: markdown.imageActions
 		delegate: Rectangle {
 			id: action
+			objectName: "previewAction"
 			required property var modelData
 			readonly property rect caret: prose.positionToRectangle(modelData.position)
 			x: caret.x

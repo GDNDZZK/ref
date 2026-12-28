@@ -246,6 +246,7 @@ signals:
 	void aboutToPrependPage();
 	void prependedPage();
 	void messagesEvicted(const QStringList& messageIds);
+	void previewPartsEvicted(const QStringList& parts);
 	void jumpScrollRequested(int seq);
 	void pendingJumpSeqChanged();
 

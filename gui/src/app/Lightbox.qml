@@ -109,6 +109,8 @@ Item {
 		}
 		images = list
 		currentIndex = idx
+		if (image.name !== list[idx].name || image.size !== list[idx].size || image.mime !== list[idx].mime)
+			image = list[idx]
 	}
 
 	function prev() {
@@ -372,6 +374,7 @@ Item {
 		z: 10
 		anchors.centerIn: parent
 		visible: !!lightbox.image && lightbox.image.preview === true && picture.status === Image.Error
+		activeFocusOnTab: visible
 		text: qsTr("Preview unavailable · Retry")
 		onClicked: ++lightbox.retrySerial
 	}
