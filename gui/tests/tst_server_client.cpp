@@ -125,6 +125,74 @@ private slots:
 		QCOMPARE((*second)->messageId, u"msg_for_second"_s);
 	}
 
+	void malformedResponseFinishesOnlyItsRequest_data()
+	{
+		QTest::addColumn<QJsonObject>("fields");
+		QTest::addColumn<bool>("rejected");
+		QTest::newRow("array") << QJsonObject{{u"ok"_s, true}, {u"result"_s, QJsonArray{}}} << false;
+		QTest::newRow("string-ok") << QJsonObject{{u"ok"_s, u"true"_s}} << false;
+		QTest::newRow("missing-ok") << QJsonObject{{u"code"_s, u"invalid_reset"_s}} << false;
+		QTest::newRow("null-ok") << QJsonObject{{u"ok"_s, QJsonValue::Null}, {u"code"_s, u"invalid_reset"_s}} << false;
+		QTest::newRow("invalid-error") << QJsonObject{{u"ok"_s, false}, {u"error"_s, true}} << false;
+		QTest::newRow("invalid-code") << QJsonObject{{u"ok"_s, false}, {u"code"_s, 1}} << false;
+		QTest::newRow("mixed-failure") << QJsonObject{{u"ok"_s, false}, {u"result"_s, promptResult(u"bad"_s)}} << false;
+		QTest::newRow("mixed-success") << QJsonObject{{u"ok"_s, true}, {u"result"_s, promptResult(u"bad"_s)},
+		                                           {u"error"_s, u"bad"_s}} << false;
+		QTest::newRow("no-code") << QJsonObject{{u"ok"_s, false}, {u"error"_s, u"bad"_s}} << true;
+		QTest::newRow("no-reason") << QJsonObject{{u"ok"_s, false}} << true;
+	}
+
+	void malformedResponseFinishesOnlyItsRequest()
+	{
+		QFETCH(QJsonObject, fields);
+		QFETCH(bool, rejected);
+		FakeBackend backend;
+		QList<QJsonObject> requests;
+		backend.onRequest = [&](const auto& request) { requests.append(request); };
+		QStringList order;
+		QList<Result<proto::PromptResult>> replies;
+		ServerClient client;
+		QVERIFY(open(client, backend));
+		connect(&client, &ServerClient::frameReceived, this, [&](const proto::ServerFrame& frame) {
+			order.append(std::get<proto::ToastFrame>(frame).text);
+		});
+		const auto prompt = [](ServerClient& to, QString name, QList<Result<proto::PromptResult>>& out,
+		                       QStringList& log) -> QCoro::Task<> {
+			out.append(co_await to.prompt(u"ses_1"_s, name));
+			log.append(name);
+		};
+		prompt(client, u"first"_s, replies, order);
+		prompt(client, u"second"_s, replies, order);
+		QTRY_COMPARE(requests.size(), 2);
+		const auto id = requests.first().value(u"id"_s);
+		for(const auto bad : QJsonArray{false, 0, -1, id.toDouble() + 0.5, 1e30, QString::number(id.toInteger())})
+		{
+			backend.send({{u"kind"_s, u"response"_s}, {u"id"_s, bad}, {u"ok"_s, false}});
+		}
+		backend.send({{u"kind"_s, u"future"_s}, {u"id"_s, id}});
+		auto event = toastFrame(u"before"_s);
+		event.insert(u"id"_s, id);
+		backend.send(event);
+		fields.insert(u"kind"_s, u"response"_s);
+		fields.insert(u"id"_s, requests.last().value(u"id"_s));
+		backend.send(fields);
+		backend.send(toastFrame(u"between"_s));
+		backend.respond(requests.first(), promptResult(u"ok"_s));
+		backend.send(toastFrame(u"after"_s));
+		QTRY_VERIFY(order.contains(u"after"_s));
+		QCOMPARE(order, (QStringList{u"before"_s, u"second"_s, u"between"_s, u"first"_s, u"after"_s}));
+		QCOMPARE(replies.size(), 2);
+		QVERIFY(!replies.first());
+		QCOMPARE(replies.first().error().serverRejected, rejected);
+		QVERIFY(replies.first().error().code.isEmpty());
+		QVERIFY(replies.last() && replies.last()->messageId == u"ok"_s);
+		backend.respond(requests.last(), promptResult(u"late"_s));
+		backend.send(fields);
+		backend.onRequest = [&](const auto& request) { backend.respond(request, promptResult(u"next"_s)); };
+		QVERIFY(await(client.prompt(u"ses_1"_s, u"next"_s)).value());
+		QCOMPARE(replies.size(), 2);
+	}
+
 	void errorResponseCarriesTheBackendsText()
 	{
 		FakeBackend backend;

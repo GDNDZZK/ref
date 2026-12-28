@@ -31,6 +31,14 @@ QJsonObject change(const QString& key, const QString& id = {})
 	return mark;
 }
 
+QJsonObject hiddenChange(const QString& id)
+{
+	auto mark = change({}, id);
+	mark.insert(u"path"_s, QJsonArray{});
+	mark.insert(u"kind"_s, u"removed"_s);
+	return mark;
+}
+
 class StubConfigServer
 {
 public:
@@ -60,6 +68,8 @@ public:
 		QString preview;
 		QJsonArray previewChanges;
 		std::optional<QJsonArray> savedChanges;
+		std::optional<QJsonArray> previewRelease;
+		std::optional<QJsonObject> saveReply;
 	};
 	QHash<QString, Script> m_scripts;
 	QString revision(const QString& file) const { return file + u':' + QString::number(m_scripts.value(file).generation); }
@@ -95,6 +105,8 @@ public:
 			answer(*held);
 		}
 	}
+
+	QJsonObject snapshot(const QString& file) const { return buildFilesResponse(file); }
 
 private:
 	QJsonObject buildFilesResponse(const QString& selected) const
@@ -245,12 +257,21 @@ private:
 					release.append(id);
 				}
 			}
+			if(const auto overrideIds = std::exchange(script.previewRelease, std::nullopt))
+			{
+				release = *overrideIds;
+			}
 			m_fake.respond(request, {{u"file"_s, targetFile}, {u"revision"_s, revision(targetFile)},
 			                         {u"raw_text"_s, script.preview}, {u"release_ids"_s, release},
 			                         {u"changes"_s, script.previewChanges}});
 		}
 		else if(op == u"save_config_file"_s)
 		{
+			if(const auto result = std::exchange(script.saveReply, std::nullopt))
+			{
+				m_fake.respond(request, *result);
+				return;
+			}
 			if(m_rejectSave)
 			{
 				m_fake.fail(request, u"do-not-echo"_s);
@@ -990,6 +1011,81 @@ private slots:
 		QVERIFY(!f.editor.contains({u"retry"_s}));
 	}
 
+	void atomicParentReturnsAfterNeutralPreview()
+	{
+		EditorFixture f;
+		QTRY_VERIFY(f.connection.isConnected());
+		f.stub.m_activeSubscription = QJsonObject{{u"url"_s, u"https://example.org/"_s}};
+		f.stub.m_activeRaw = uR"({"x":{"a":1,"b":1},"y":9})"_s;
+		const auto file = u"ref.json"_s;
+		f.stub.m_scripts[file].changes = {change(u"x"_s, u"X"_s), change(u"y"_s, u"Y"_s)};
+		const auto upstream = uR"({"x":{"a":1,"b":2},"y":1})"_s;
+		f.stub.m_scripts[file].preview = upstream;
+		f.editor.open();
+		QTRY_VERIFY(f.editor.canEdit());
+		const QStringList leaf{u"x"_s, u"b"_s};
+		f.editor.setValueAt(leaf, 2);
+		f.editor.resetOverrides(f.editor.resetGroup({u"y"_s}), false);
+		QTRY_VERIFY(f.editor.canUndoReset());
+		QVERIFY(f.editor.subscriptionChanges().isEmpty());
+		f.editor.setValueAt(leaf, 3);
+		f.editor.setValueAt({u"x"_s, u"a"_s}, 4);
+		const auto edited = f.editor.rawText();
+		QCOMPARE(f.editor.subscriptionChanges().size(), 1);
+		QVERIFY(!f.editor.resetTarget({QVariant(leaf)}).value(u"available"_s).toBool());
+		f.editor.undoReset(false);
+		QVERIFY(f.editor.rawText() == upstream);
+		f.editor.undoReset(false);
+		QCOMPARE(f.editor.valueAt({u"y"_s}).toInt(), 9);
+		f.editor.undoReset(true);
+		f.editor.undoReset(true);
+		QVERIFY(f.editor.rawText() == edited);
+		f.editor.undoReset(false);
+		f.editor.setValueAt(leaf, 5);
+		QVERIFY(!f.editor.canRedoReset());
+		const auto group = f.editor.resetGroup({u"x"_s});
+		QVERIFY(group.value(u"ids"_s).toStringList() == QStringList{u"X"_s});
+		QVERIFY(group.value(u"draftPaths"_s).toList().isEmpty());
+		f.editor.resetOverrides(group, false);
+		QTRY_VERIFY(f.editor.rawText() == upstream);
+		const auto request = f.stub.m_requests.last();
+		QVERIFY(request.value(u"release_ids"_s).toArray() == QJsonArray{u"Y"_s});
+		const auto target = request.value(u"target"_s).toObject();
+		QVERIFY(target.value(u"ids"_s).toArray() == QJsonArray{u"X"_s});
+		QVERIFY(target.value(u"draft_paths"_s) == QJsonArray{});
+		f.editor.setValueAt(leaf, 3);
+		QCOMPARE(f.editor.resetGroup({u"x"_s}).value(u"draftPaths"_s).toList(), QVariantList{QVariant(leaf)});
+		f.editor.save();
+		QTRY_VERIFY(!f.editor.isDirty());
+		QVERIFY((f.stub.m_requests.last().value(u"release_ids"_s).toArray() == QJsonArray{u"Y"_s, u"X"_s}));
+	}
+
+	void scalarCannotReleaseHiddenChange()
+	{
+		EditorFixture f;
+		QTRY_VERIFY(f.connection.isConnected());
+		f.stub.m_activeSubscription = QJsonObject{{u"url"_s, u"https://example.org/"_s}};
+		f.stub.m_activeRaw = uR"({"n":2,"agent":{"a":{}}})"_s;
+		auto& script = f.stub.m_scripts[u"ref.json"_s];
+		script.changes = {change(u"n"_s, u"N"_s), hiddenChange(u"H"_s)};
+		script.preview = uR"({"n":1,"agent":{"a":{"permission":{"*":"ask"}}}})"_s;
+		script.previewRelease = QJsonArray{u"N"_s, u"H"_s};
+		f.editor.open();
+		QTRY_VERIFY(f.editor.canEdit());
+		const auto before = f.editor.subscriptionChanges();
+		const auto count = f.stub.m_requests.size();
+		f.editor.resetOverrides(f.editor.resetGroup({u"n"_s}), false);
+		QTRY_COMPARE(f.stub.m_requests.size(), count + 1);
+		QTRY_VERIFY(!f.editor.isLoading());
+		QVERIFY(f.editor.property("resetReview").toMap().isEmpty());
+		QVERIFY(!f.editor.errorText().isEmpty() && !f.editor.canUndoReset());
+		QVERIFY(f.editor.subscriptionChanges() == before && f.editor.rawText() == f.stub.m_activeRaw);
+		f.editor.setValueAt({u"other"_s}, 2);
+		f.editor.save();
+		QTRY_VERIFY(!f.editor.isDirty());
+		QVERIFY(!f.stub.m_requests.last().contains(u"release_ids"_s));
+	}
+
 	void resetKeepsUnreleasedIds()
 	{
 		EditorFixture f;
@@ -1127,6 +1223,120 @@ private slots:
 		QVERIFY(f.editor.isSelectedFileSubscribed());
 	}
 
+	void saveReceiptMatchesDraft_data()
+	{
+		QTest::addColumn<QString>("scenario");
+		QTest::addColumn<QString>("draft");
+		QTest::addColumn<QString>("returned");
+		QTest::addColumn<bool>("accept");
+		const auto old = uR"({"n":0.10000000000000001})"_s;
+		const auto next = uR"({"n":0.1})"_s;
+		QTest::newRow("old-get") << u"same"_s << next << old << false;
+		QTest::newRow("new-revision-old-text") << u"new"_s << next << old << false;
+		QTest::newRow("folded") << u"new"_s << old << next << false;
+		QTest::newRow("rules") << u"new"_s << uR"({"delay":{"a":1,"b":2}})"_s << uR"({"delay":{"b":2,"a":1}})"_s << false;
+		QTest::newRow("array-order") << u"new"_s << uR"({"a":[1,2]})"_s << uR"({"a":[2,1]})"_s << false;
+		QTest::newRow("integer") << u"new"_s << uR"({"mcp":{"m":{"timeout":1000.0}}})"_s
+		                         << uR"({"mcp":{"m":{"timeout":1000}}})"_s << false;
+		QTest::newRow("payload") << u"new"_s << uR"({"agent":{"a":{"custom":1e0}}})"_s
+		                         << uR"({"agent":{"a":{"custom":1}}})"_s << false;
+		QTest::newRow("temperature") << u"new"_s << uR"({"agent":{"a":{"temperature":1e0}}})"_s
+		                             << uR"({"agent":{"a":{"temperature":1}}})"_s << true;
+		QTest::newRow("ordinary") << u"same"_s << uR"({"b":1,"n":1.00e3})"_s << uR"({"n":1000,"b":1})"_s << true;
+		QTest::newRow("comment") << u"same"_s << next + u" // note"_s << next << true;
+		QTest::newRow("reformatted") << u"new"_s << next << next + u'\n' << true;
+		QTest::newRow("non-ready") << u"drift"_s << next << next << false;
+		QTest::newRow("changed-mark") << u"changed"_s << next + u'\n' << next << false;
+		QTest::newRow("release-old-get") << u"release-old"_s << next << next << false;
+		QTest::newRow("release-old-id") << u"release-reused"_s << next << next << false;
+		QTest::newRow("release-only") << u"release"_s << next << next << true;
+		QTest::newRow("release-repin") << u"release-new"_s << old << old << true;
+		QTest::newRow("local-comment") << u"local"_s << u"{} // note\n"_s << u"{}\n"_s << false;
+		QTest::newRow("local-crlf") << u"local"_s << u"{}\r\n"_s << u"{}\n"_s << false;
+		QTest::newRow("local-missing-lf") << u"local"_s << next << next << false;
+		QTest::newRow("local-exact") << u"local"_s << u"{} // note\r\n"_s << u"{} // note\r\n"_s << true;
+		QTest::newRow("local-create") << u"local-create"_s << next << next + u'\n' << true;
+	}
+
+	void saveReceiptMatchesDraft()
+	{
+		QFETCH(QString, scenario);
+		QFETCH(QString, draft);
+		QFETCH(QString, returned);
+		QFETCH(bool, accept);
+		EditorFixture f;
+		QTRY_VERIFY(f.connection.isConnected());
+		const bool local = scenario.startsWith(u"local"_s);
+		const bool release = scenario.startsWith(u"release"_s);
+		const bool same = scenario == "same"_L1 || scenario == "changed"_L1 || scenario == "release-old"_L1;
+		const auto file = u"ref.json"_s;
+		if(!local)
+		{
+			f.stub.m_activeSubscription = QJsonObject{{u"url"_s, u"https://example.org/"_s}};
+		}
+		f.stub.m_activeExists = scenario != "local-create"_L1;
+		f.stub.m_activeRaw = release ? uR"({"n":0.1})"_s : same ? returned : u"{}"_s;
+		if(release || scenario == "changed"_L1)
+		{
+			f.stub.m_scripts[file].changes = {change(u"n"_s, u"N"_s)};
+			f.stub.m_scripts[file].preview = f.stub.m_activeRaw;
+		}
+		f.editor.open();
+		QTRY_VERIFY(f.editor.canEdit());
+		QVERIFY(f.editor.setMode(u"json"_s));
+		if(release)
+		{
+			f.editor.resetOverrides(f.editor.resetGroup({u"n"_s}), false);
+			QTRY_VERIFY(f.editor.canUndoReset());
+		}
+		f.editor.setRawText(draft);
+		QVERIFY(f.editor.isDirty());
+		f.stub.m_activeRaw = returned;
+		f.stub.m_activeExists = true;
+		if(!same)
+		{
+			++f.stub.m_scripts[file].generation;
+		}
+		if(scenario == "drift"_L1)
+		{
+			f.stub.m_scripts[file].status = scenario;
+		}
+		if(scenario == "changed"_L1 || scenario == "release-new"_L1)
+		{
+			f.stub.m_scripts[file].changes = {change(u"n"_s, u"new"_s)};
+		}
+		if(scenario == "release"_L1)
+		{
+			f.stub.m_scripts[file].changes = {};
+		}
+		const auto snapshot = f.stub.snapshot(file);
+		f.stub.m_scripts[file].generation = 1;
+		f.stub.m_scripts[file].saveReply = snapshot;
+		QSignalSpy saved(&f.editor, &workspace::ConfigEditorController::saved);
+		QSignalSpy failed(&f.editor, &workspace::ConfigEditorController::saveFailed);
+		QSignalSpy toast(&f.editor, &workspace::ConfigEditorController::toastRequested);
+		const auto count = f.stub.m_requests.size();
+		f.editor.save();
+		QTRY_COMPARE(f.stub.m_requests.size(), count + 1);
+		QVERIFY(f.stub.m_requests.last().value(u"op"_s) == u"save_config_file"_s);
+		QTRY_COMPARE(saved.size() + failed.size(), 1);
+		QCOMPARE(saved.size(), accept ? 1 : 0);
+		QCOMPARE(f.editor.canEdit(), accept);
+		QCOMPARE(f.editor.isDirty(), !accept);
+		QVERIFY(f.editor.rawText() == (accept ? returned : draft));
+		if(!accept)
+		{
+			QVERIFY(toast.isEmpty());
+			QCOMPARE(f.editor.canUndoReset(), release);
+			f.editor.save();
+			QVERIFY(!f.editor.isBusy());
+			f.editor.discard();
+			f.editor.reloadFromDisk();
+			QTRY_VERIFY(!f.editor.isBusy());
+			QCOMPARE(f.stub.m_requests.size(), count + 2);
+		}
+	}
+
 	void saveRequiresFreshRead_data()
 	{
 		QTest::addColumn<QString>("reply");
@@ -1135,6 +1345,8 @@ private slots:
 		QTest::newRow("unavailable") << u"config_unavailable"_s << false;
 		QTest::newRow("commit-unknown") << u"config_commit_unknown"_s << true;
 		QTest::newRow("missing-ok") << u"missing"_s << true;
+		QTest::newRow("array-result") << u"array"_s << true;
+		QTest::newRow("string-ok") << u"string"_s << true;
 		QTest::newRow("invalid-success") << u"malformed"_s << true;
 		QTest::newRow("mismatched-selection") << u"mismatch"_s << true;
 		QTest::newRow("disconnect") << u"disconnect"_s << true;
@@ -1173,6 +1385,19 @@ private slots:
 			{
 				f.fake.send({{u"kind"_s, u"response"_s}, {u"id"_s, request.value(u"id"_s)}, {u"error"_s, u"do-not-echo"_s}});
 			}
+			else if(reply == "array"_L1 || reply == "string"_L1)
+			{
+				QJsonObject frame{{u"kind"_s, u"response"_s}, {u"id"_s, request.value(u"id"_s)}, {u"ok"_s, true}};
+				if(reply == "array"_L1)
+				{
+					frame.insert(u"result"_s, QJsonArray{});
+				}
+				else
+				{
+					frame.insert(u"ok"_s, u"true"_s);
+				}
+				f.fake.send(frame);
+			}
 			else if(reply == "malformed"_L1)
 			{
 				f.fake.respond(request, {});
@@ -1189,6 +1414,7 @@ private slots:
 			}
 		};
 		f.editor.save();
+		QTRY_COMPARE(saves, 1);
 		QTRY_COMPARE(failed.count(), 1);
 		QVERIFY(saved.isEmpty());
 		QVERIFY(f.editor.isDirty() && !f.editor.canEdit());
