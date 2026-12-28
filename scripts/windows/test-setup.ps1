@@ -19,6 +19,14 @@ $script:isccFormat = 'Fixture error stage=compile tool=ISCC class={0} exit={1} f
 $script:isccFrame = 'Fixture error stage=compile tool=ISCC ' +
     'class=(start-failed|read-failed|timeout|stop-failed|empty|unrecognized|warning|option|identifier|type|syntax|directive|compiler) ' +
     'exit=(none|-?[0-9]{1,10}) file=(unknown|ref\.iss|user-path\.iss|portable-git\.iss) line=([0-9]{1,6})'
+$script:preflightFormat = 'Fixture error stage=preflight case={0} expected={1} exit={2} mark=off pf=na maint=none'
+$script:preflightFrame = '\AFixture error stage=preflight case=([a-z]+-[a-z]+) expected=(0|20) ' +
+    'exit=(-?[0-9]{1,10}) mark=off pf=na maint=none\z'
+$script:preflightExpected = [hashtable]::new(@{
+    'near-install' = 0;   'near-remove' = 0
+    'shared-install' = 0; 'shared-remove' = 0
+    'late-install' = 20;  'late-remove' = 0
+}, [StringComparer]::Ordinal)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $testKey = 'Software\GDNDZZK.ref.Test'
@@ -360,6 +368,46 @@ function Show-Completion([string] $Text) {
     Write-Host ($clean | ConvertTo-Json -Compress -Depth 12)
 }
 
+function ConvertTo-PreflightFrame([string] $Text) {
+    if ($Text.Length -gt 256 -or $Text -cnotmatch $script:preflightFrame) { return $null }
+    $label = $Matches[1]
+    if (!$script:preflightExpected.ContainsKey($label)) { return $null }
+    $expected = $script:preflightExpected[$label]
+    $culture = [cultureinfo]::InvariantCulture
+    $code = 0
+    if ($Matches[2] -cne $expected.ToString($culture) -or
+        ![int]::TryParse($Matches[3], [Globalization.NumberStyles]::AllowLeadingSign, $culture, [ref]$code) -or
+        $Matches[3] -cne $code.ToString($culture) -or $code -eq $expected) { return $null }
+    return ($script:preflightFormat -f $label, $expected.ToString($culture), $code.ToString($culture))
+}
+
+function Assert-PreflightFrames {
+    $prefix = 'Fixture error stage=preflight case='
+    $tail = ' mark=off pf=na maint=none'
+    foreach ($sample in 'near-install expected=0 exit=1', 'near-remove expected=0 exit=-2147483648',
+             'shared-install expected=0 exit=2147483647', 'shared-remove expected=0 exit=-1',
+             'late-install expected=20 exit=0', 'late-remove expected=0 exit=20') {
+        $frame = $prefix + $sample + $tail
+        if ($frame -cne (ConvertTo-PreflightFrame $frame)) { throw 'Preflight frame self-check failed' }
+    }
+    $base = $prefix + 'near-install expected=0 exit=1'
+    foreach ($bad in @(
+        ($prefix + 'other-install expected=0 exit=1' + $tail),
+        ($prefix + 'Near-install expected=0 exit=1' + $tail),
+        ($prefix + 'late-install expected=0 exit=1' + $tail),
+        ($prefix + 'late-install expected=20 exit=20' + $tail),
+        ($prefix + 'near-install expected=0 exit=2147483648' + $tail),
+        ($prefix + 'near-install expected=0 exit=-2147483649' + $tail),
+        ($prefix + 'near-install expected=0 exit=01' + $tail),
+        ($prefix + 'late-install expected=20 exit=-0' + $tail),
+        ($base + ' ' + $tail), ($base + $tail + "`n"), ($base + $tail + "`r`n" + $base + $tail),
+        ($base + $tail + ' extra'), ($base + ' mark=other pf=na maint=none'),
+        ($base + ' mark=off pf=0 maint=none'), ($base + ' mark=off pf=na maint=other')
+    )) {
+        if ($null -ne (ConvertTo-PreflightFrame $bad)) { throw 'Preflight frame self-check failed' }
+    }
+}
+
 function Invoke-DisposableUser {
     if ($env:HOSTED -cne 'github-hosted' -or $env:GITHUB_ACTIONS -cne 'true' -or
         $env:RUNNER_OS -cne 'Windows' -or -not [Environment]::Is64BitProcess) {
@@ -467,6 +515,10 @@ try {
                 if (!$EvidenceOnly -and $text -cmatch "\A$script:isccFrame\r?\n\z") {
                     throw ($script:isccFormat -f $Matches[1], $Matches[2], $Matches[3], $Matches[4])
                 }
+                if (!$EvidenceOnly -and $text -cmatch '\A([^\r\n]{1,256})\r?\n\z') {
+                    $frame = ConvertTo-PreflightFrame $Matches[1]
+                    if ($frame) { throw "$frame (stderr=$noise)" }
+                }
                 if ($text -cmatch "\AFixture error stage=($script:fixtureStages) line=([0-9]{1,6})\r?\n\z") {
                     throw "Fixture error stage=$($Matches[1]) line=$($Matches[2]) (stderr=$noise)"
                 }
@@ -499,13 +551,24 @@ function Start-SetupCase([string] $Exe, [string[]] $Arguments) {
     return [Diagnostics.Process]::Start($start)
 }
 
-function Invoke-SetupCase([string] $Exe, [string[]] $Arguments, [int] $Expected) {
+function Invoke-SetupCase([string] $Exe, [string[]] $Arguments, [int] $Expected, [string] $PreflightCase = '') {
+    if ($PreflightCase -and ($EvidenceOnly -or $script:fixtureStage -cne 'preflight' -or
+        !$script:preflightExpected.ContainsKey($PreflightCase) -or $Expected -ne $script:preflightExpected[$PreflightCase] -or
+        $PreflightCase.EndsWith('-install', [StringComparison]::Ordinal) -ne $Exe.Equals($script:offline))) {
+        throw 'Invalid preflight case'
+    }
     $code = Wait-Result (Start-SetupCase $Exe $Arguments) 240
     if ($Expected -eq $anyFailure) {
         if ($code -gt 0 -and $code -lt 10) { return }
         throw "Expected an Inno refusal, got $code"
     }
-    if ($code -ne $Expected) { throw "$Exe exited $code; expected $Expected" }
+    if ($code -ne $Expected) {
+        if ($PreflightCase) {
+            $culture = [cultureinfo]::InvariantCulture
+            throw ($script:preflightFormat -f $PreflightCase, $Expected.ToString($culture), $code.ToString($culture))
+        }
+        throw "$Exe exited $code; expected $Expected"
+    }
 }
 
 function Invoke-Probe([string] $Exe, [string[]] $Arguments, [int] $Expected, [string] $Diagnostic, [int] $Seconds = 30) {
@@ -883,10 +946,13 @@ function Assert-Generation([string] $AppDir, [string] $Expected, [string] $Key) 
     }
 }
 
-function Uninstall-Test([string] $AppDir, [string] $Key = $fixtureKey, [switch] $Notify) {
+function Uninstall-Test([string] $AppDir, [string] $Key = $fixtureKey, [switch] $Notify, [string] $PreflightCase = '') {
+    if ($PreflightCase -and !$PreflightCase.EndsWith('-remove', [StringComparison]::Ordinal)) {
+        throw 'Invalid preflight case'
+    }
     $uninstaller = Get-Uninstaller $AppDir $Key
     $log = "$root\uninstall.log"
-    Invoke-SetupCase $uninstaller @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log") 0
+    Invoke-SetupCase $uninstaller @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log") 0 -PreflightCase $PreflightCase
     for ($i = 0; $i -lt 100; $i++) {
         if (!(Test-Path $Key) -and !(Test-Path "$AppDir\.ref-setup")) { break }
         Start-Sleep -Milliseconds 100
@@ -1045,12 +1111,12 @@ function Test-Preflight {
         if ((Test-Path "$root\reserved") -or (Test-Path $fixtureKey)) { throw 'Reserved ancestor accepted' }
     }
     $near = "$root\.ref-setup-old"
-    Invoke-SetupCase $offline ($silent + "/ROOT=$near") 0
+    Invoke-SetupCase $offline ($silent + "/ROOT=$near") 0 -PreflightCase 'near-install'
     Assert-Generation "$near\ref" '0.0.1' $fixtureKey
     Assert-Tree "$near\ref" $fixtureArchive
     Invoke-Probe "$near\ref\ref-gui.exe" '--self-test' 0 | Out-Null
     Invoke-Probe "$near\ref\ref-gui.exe" '--report' 42 | Out-Null
-    Uninstall-Test "$near\ref"
+    Uninstall-Test "$near\ref" -PreflightCase 'near-remove'
 
     $parent = "$root\shared"
     $argsBase = $silent + "/ROOT=$parent"
@@ -1073,8 +1139,8 @@ function Test-Preflight {
         if ([IO.File]::ReadAllText($file.FullName) -cne 'mine') { throw 'Overwrote hidden file' }
         if ($dir -eq 'ref') { Remove-Item "$parent\ref" -Recurse -Force }
     }
-    Invoke-SetupCase $offline $argsBase 0
-    Uninstall-Test "$parent\ref"
+    Invoke-SetupCase $offline $argsBase 0 -PreflightCase 'shared-install'
+    Uninstall-Test "$parent\ref" -PreflightCase 'shared-remove'
     if ([IO.File]::ReadAllText("$parent\Git\keep") -cne 'mine') { throw 'Changed unrelated Git' }
 
     $argsBase = $silent + "/ROOT=$root\blocked" + '/REFPATH=yes'
@@ -1119,9 +1185,9 @@ function Test-PathDependencies {
         Remove-ItemProperty $user TOOLSDIR
         New-Item -Type File -Force "$root\late-tools\ref.cmd" | Out-Null
         Set-ItemProperty "HKCU:\$testKey" PathFailure late-tools
-        Invoke-SetupCase $offline $install 20
+        Invoke-SetupCase $offline $install 20 -PreflightCase 'late-install'
         Assert-UserPath $before (Read-UserPath) @()
-        Uninstall-Test $app
+        Uninstall-Test $app -PreflightCase 'late-remove'
         Assert-UserPath $before (Read-UserPath) @()
         Remove-ItemProperty $machine TOOLSDIR
         Set-ItemProperty "HKCU:\$testKey" PathFailure ''
@@ -2062,6 +2128,13 @@ if (!$TestSid) {
 
 trap {
     if (!$TestSid) { break }
+    if (!$EvidenceOnly -and $script:fixtureStage -ceq 'preflight') {
+        $frame = ConvertTo-PreflightFrame $_.Exception.Message
+        if ($frame) {
+            [Console]::Out.WriteLine($frame)
+            exit 1
+        }
+    }
     if (!$EvidenceOnly -and $_.Exception.Message -cmatch "\A$script:isccFrame\z") {
         [Console]::Out.WriteLine(($script:isccFormat -f $Matches[1], $Matches[2], $Matches[3], $Matches[4]))
     } elseif ($EvidenceOnly -and $_.Exception.Message -cmatch '\AReview candidate: observed S=([0-9]+)\z') {
@@ -2115,6 +2188,7 @@ New-Item -Type Directory "$root\desktop", "$root\menu" | Out-Null
 $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
 $userPath = Read-UserPath Environment
 if ($RealArchive) { Test-Production }
+Assert-PreflightFrames
 $script:fixtureStage = 'exact'
 Invoke-ExactTest maint-tests 'cli::tests::fixed_report'
 foreach ($name in 'txn::tests::remove_twice', 'txn::tests::ready_gate', 'txn::tests::plan_matrix',
