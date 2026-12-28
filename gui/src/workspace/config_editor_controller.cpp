@@ -346,18 +346,34 @@ bool validSelection(const proto::ConfigFilesInfo& info, bool active = false, boo
 	return selected->subscription && !info.subscriptionEdits->revision.isEmpty();
 }
 
+proto::ConfigSubscription stableBinding(const proto::ConfigSubscription& sub)
+{
+	return {.name = sub.name, .url = sub.url, .autoUpdate = sub.autoUpdate,
+	        .intervalMinutes = sub.intervalMinutes, .updateOnStartup = sub.updateOnStartup};
+}
+
+bool sameBinding(const proto::ConfigSubscription& a, const proto::ConfigSubscription& b)
+{
+	return a.name == b.name && a.url == b.url && a.autoUpdate == b.autoUpdate
+		&& a.intervalMinutes == b.intervalMinutes && a.updateOnStartup == b.updateOnStartup;
+}
+
 bool matchesSave(const proto::ConfigFilesInfo& info, const QString& file, const QString& sent,
                  const QString& baseline, const std::optional<proto::SubscriptionEdits>& prior,
-                 const QStringList& released)
+                 const QStringList& released, const QMap<QString, QStringList>& known,
+                 const std::optional<proto::ConfigSubscription>& binding)
 {
 	if(info.selectedFile != file || !validSelection(info) || info.subscriptionEdits.has_value() != prior.has_value()
 	   || info.parseError || !info.parsed.isObject() || !ConfigJsonPatcher::parseJsonc(info.rawText))
 	{
 		return false;
 	}
-	if(std::none_of(info.files.cbegin(), info.files.cend(), [&](const auto& entry) {
-		return entry.file == file && entry.exists;
-	}))
+	const auto selected = std::find_if(info.files.cbegin(), info.files.cend(), [&](const auto& entry) {
+		return entry.file == file;
+	});
+	if(selected == info.files.cend() || !selected->exists || binding.has_value() != prior.has_value()
+	   || selected->subscription.has_value() != binding.has_value()
+	   || (binding && !sameBinding(*binding, *selected->subscription)))
 	{
 		return false;
 	}
@@ -394,9 +410,13 @@ bool matchesSave(const proto::ConfigFilesInfo& info, const QString& file, const 
 		{
 			return false;
 		}
-		if(old != saved.cend() && !old->path.isEmpty() && !item.path.isEmpty() && old->path != item.path)
+		if(old != saved.cend() && !item.path.isEmpty())
 		{
-			return false;
+			const auto path = old->path.isEmpty() ? known.value(*item.id) : old->path;
+			if(!path.isEmpty() && path != item.path)
+			{
+				return false;
+			}
 		}
 	}
 	const auto draft = ConfigJsonPatcher::comparisonRoot(sent);
@@ -454,6 +474,7 @@ ConfigEditorController::ConfigEditorController(Connection& connection, BackendCo
 		}
 		m_loaded = false;
 		m_knownPaths.clear();
+		m_savedBinding.reset();
 		++m_fetchSerial;
 		++m_mutationEpoch;
 		clearReview();
@@ -1313,6 +1334,7 @@ void ConfigEditorController::applyServerInfo(const proto::ConfigFilesInfo& info,
 {
 	m_loaded = false;
 	m_knownPaths.clear();
+	m_savedBinding.reset();
 	m_configDir = info.configDir;
 	m_selectedFile = info.selectedFile;
 	m_selectedFileActive = (info.selectedFile == "ref.json"_L1);
@@ -1333,6 +1355,10 @@ void ConfigEditorController::applyServerInfo(const proto::ConfigFilesInfo& info,
 			m_selectedFileSubscribed = entry.subscription.has_value();
 			m_loaded = !m_selectedFileSubscribed || info.subscriptionEdits.has_value();
 			m_selectedSubscription = subscriptionToMap(entry.subscription);
+			if(entry.subscription)
+			{
+				m_savedBinding = stableBinding(*entry.subscription);
+			}
 		}
 		mappedFiles.append(fileEntryToMap(entry));
 	}
@@ -1521,6 +1547,8 @@ QCoro::Task<> ConfigEditorController::saveTask(QString fileName, QString content
 	const auto prior = m_edits;
 	const auto baseline = m_baselineRawText;
 	const auto released = m_releaseIds;
+	const auto known = m_knownPaths;
+	const auto binding = m_savedBinding;
 	const auto cwd = optionalCwd();
 	const QPointer<ConfigEditorController> self(this);
 	const auto current = [&] { return self && epoch == m_mutationEpoch && serial == m_fetchSerial; };
@@ -1536,8 +1564,11 @@ QCoro::Task<> ConfigEditorController::saveTask(QString fileName, QString content
 	}
 	// Keep writes locked until the receipt has either established a baseline or disabled retries.
 	const bool stillSelected = version == m_draftSerial && canEdit() && fileName == m_selectedFile
-		&& wasSubscribed == m_selectedFileSubscribed && expected == expectedRevision() && released == m_releaseIds;
-	const bool accepted = result && stillSelected && matchesSave(*result, fileName, content, baseline, prior, released);
+		&& wasSubscribed == m_selectedFileSubscribed && expected == expectedRevision() && released == m_releaseIds
+		&& known == m_knownPaths && binding.has_value() == m_savedBinding.has_value()
+		&& (!binding || sameBinding(*binding, *m_savedBinding));
+	const bool accepted = result && stillSelected
+		&& matchesSave(*result, fileName, content, baseline, prior, released, known, binding);
 	if(accepted)
 	{
 		applyServerInfo(*result, false);
@@ -1870,6 +1901,7 @@ void ConfigEditorController::reset()
 {
 	m_loaded = false;
 	m_knownPaths.clear();
+	m_savedBinding.reset();
 	++m_fetchSerial;
 	++m_mutationEpoch;
 	clearReview();

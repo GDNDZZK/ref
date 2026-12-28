@@ -276,6 +276,7 @@ private:
 	std::optional<proto::SubscriptionEdits> m_edits;
 	// Adopted evidence about saved removals constrains this baseline, not an undo step.
 	KnownPaths m_knownPaths;
+	std::optional<proto::ConfigSubscription> m_savedBinding;
 	QStringList m_releaseIds;
 	std::optional<OrderedJsonObject> m_anchor;
 	QList<proto::ConfigChange> m_anchorChanges;
