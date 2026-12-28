@@ -134,7 +134,14 @@ let knownPaths = new Map<string, string[]>()
 const origins = shallowRef<Map<string, string>>()
 const releaseIds = computed(() => preview.value?.release_ids ?? [])
 const confirmingReset = ref(false)
-const extraReset = shallowRef<{ hidden: number; visible: number; finish: (accept: boolean) => void }>()
+type ExtraPrompt = {
+  hidden: number
+  visible: number
+  finish: (accept: boolean) => void
+  accept: () => void
+  cancel: () => void
+}
+const extraReset = shallowRef<ExtraPrompt>()
 const extraPrompt = useTemplateRef<HTMLElement>('extraPrompt')
 const original = ref(false)
 const tokens = shallowRef<HighlightToken[]>()
@@ -880,15 +887,24 @@ function currentTarget(target: ResetTarget, before: ConfigDocument | undefined):
 
 function confirmExtraReset(hidden: number, visible: number): Promise<boolean> {
   return new Promise((finish) => {
-    extraReset.value = { hidden, visible, finish }
-    void nextTick(() => extraPrompt.value?.querySelector('button')?.focus())
+    const owner: ExtraPrompt = {
+      hidden,
+      visible,
+      finish,
+      accept: () => finishExtraReset(true, owner),
+      cancel: () => finishExtraReset(false, owner),
+    }
+    extraReset.value = owner
+    void nextTick(() => {
+      if (extraReset.value === owner) extraPrompt.value?.querySelector('button')?.focus()
+    })
   })
 }
 
-function finishExtraReset(accept: boolean): void {
-  const pending = extraReset.value
+function finishExtraReset(accept: boolean, owner: ExtraPrompt | undefined = extraReset.value): void {
+  if (!owner || extraReset.value !== owner) return
   extraReset.value = undefined
-  pending?.finish(accept)
+  owner.finish(accept)
 }
 
 function copyTarget(target: ResetTarget): ResetTarget {
@@ -1931,12 +1947,12 @@ onBeforeUnmount(() => {
         }}
       </span>
       <div class="prompt-actions">
-        <DialogButton small :label="t('dialog.cancel')" @click="finishExtraReset(false)" />
+        <DialogButton small :label="t('dialog.cancel')" :onClick="extraReset.cancel" />
         <DialogButton
           small
           kind="danger"
           :label="t('config.editor.subscription.applyExtra')"
-          @click="finishExtraReset(true)"
+          :onClick="extraReset.accept"
         />
       </div>
     </div>

@@ -676,6 +676,17 @@ function reviewItems(
   return { kind: 'confirm', hidden, visible }
 }
 
+function sameOutside(sent: ConfigDocument, result: ConfigDocument, roots: Set<string>): boolean {
+  const left = sent.root.fields
+  const right = result.root.fields
+  if (!left || !right || sent.duplicate) return false
+  for (const key of new Set([...left.keys(), ...right.keys()])) {
+    if (roots.has(key)) continue
+    if (!same(left.get(key), right.get(key), childScope('root', key), sent.raw, result.raw)) return false
+  }
+  return true
+}
+
 export function reviewPreview(
   preview: ConfigResetPreview,
   file: string,
@@ -705,5 +716,13 @@ export function reviewPreview(
   const priorGroups = releasedGroups(index, previous)
   if (!priorGroups || !releasedGroups(index, next)) return reject
   if (target.kind === 'all') return next.size === ledger.size && !preview.changes.length ? apply : reject
+  // Only the first conflict preview can introduce unrelated upstream edits.
+  // Neither extra releases nor returned markers can widen the selected roots.
+  const sameBasis = edits.status === 'ready' || (edits.status === 'conflict' && previous.size > 0)
+  if (sameBasis && target.ids.every((id) => index.paths.has(id))) {
+    const roots = new Set(target.draft_paths.map((path) => path[0]!))
+    for (const id of target.ids) roots.add(index.paths.get(id)![0]!)
+    if (!evidence.draft || !sameOutside(evidence.draft, parsed, roots)) return reject
+  }
   return reviewItems(saved, ledger, previous, next, target, evidence, index, priorGroups)
 }
