@@ -219,14 +219,15 @@ function New-PrivateDirectory([string] $Path, [string] $Sid, [switch] $ReadOnly)
     $acl = [Security.AccessControl.DirectorySecurity]::new()
     $acl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;$rights;;;$Sid)", 'Access')
     $dir = [IO.DirectoryInfo]::new($Path)
-    if (Test-Path -LiteralPath $Path) { throw 'Existing test directory' }
-    [IO.FileSystemAclExtensions]::Create($dir, $acl)
+    [Fixture.FileIdentity]::CreatePrivate($Path, $acl.GetSecurityDescriptorBinaryForm())
+    $id = Get-TestFileId $Path
     $actual = Get-Acl -LiteralPath $Path
     if (!$actual.AreAccessRulesProtected -or
         $actual.GetSecurityDescriptorSddlForm('Access') -cne $acl.GetSecurityDescriptorSddlForm('Access')) {
         throw 'Unexpected private directory permissions'
     }
     Assert-DirectoryChain $Path
+    if ($id -cne (Get-TestFileId $Path)) { throw 'Replaced private directory' }
     return $dir.FullName
 }
 
@@ -236,7 +237,7 @@ function Complete-Suite([hashtable] $Evidence) {
     $completion | ConvertTo-Json -Compress -Depth 12
 }
 
-function Assert-EvidenceFields([hashtable] $Data, [string] $Section) {
+function Select-EvidenceFields([hashtable] $Data, [string] $Section) {
     $schema = @{
         evidence = 'target status assetID asset sourceSHA256 sourceBytes signature sliceSHA256 slice toolVersion toolSHA256 physicalSize solid method blocks blockMapSHA256 encryptedEntries rawNameFidelity coderTopology basicCompatibility entryCount fileCount maxRelativeLength unpackedBytes treeSHA256 unicodeVectorSHA256 reviewFiles runtimeBefore scriptReview initialization'
         signature = 'status policy publisher certificateSHA256 timestampUTC timestampAuthority timestampCertificateSHA256 offset bytes'
@@ -247,15 +248,16 @@ function Assert-EvidenceFields([hashtable] $Data, [string] $Section) {
         runtimeBefore = 'prefix nativeGitSHA256 markerPresent markerSHA256 dllCount dllInventorySHA256'
     }
     $keys = $schema[$Section].Split(' ')
-    if ($Data.Count -ne $keys.Length) { throw 'Wrong evidence shape' }
+    if ($Data.psbase.Count -ne $keys.Length) { throw 'Wrong evidence shape' }
+    $clean = @{}
     foreach ($key in $keys) {
-        if (!$Data.ContainsKey($key)) { throw 'Missing evidence field' }
+        if ($key -cnotin $Data.psbase.Keys) { throw 'Missing evidence field' }
         $value = $Data[$key]
         if ($key -in 'blocks', 'reviewFiles') {
             if ($value -isnot [array] -or !$value.Length) { throw 'Empty evidence array' }
-            foreach ($item in $value) { Assert-EvidenceFields $item $key }
+            $value = @(foreach ($item in $value) { Select-EvidenceFields $item $key })
         } elseif ($schema.ContainsKey($key)) {
-            Assert-EvidenceFields $value $key
+            $value = Select-EvidenceFields $value $key
         } elseif ($key -eq 'markerSHA256' -and $null -eq $value) {
             if ($Data.markerPresent) { throw 'Missing marker digest' }
         } elseif ($key -match 'SHA256$') {
@@ -263,35 +265,72 @@ function Assert-EvidenceFields([hashtable] $Data, [string] $Section) {
         } elseif ($key -eq 'encryptedEntries') {
             if (($value -isnot [long] -and $value -isnot [int]) -or $value -ne 0) { throw 'Unexpected encryption' }
         } elseif ($key -eq 'timestampUTC' -and $value -is [datetime]) {
-            continue
+            $value = $value.ToUniversalTime().ToString('O')
         } elseif ($key -eq 'path') {
             if ($value -isnot [string] -or $value -cnotmatch '\A(?:post-install\.bat|README\.portable|etc/package-versions\.txt|etc/post-install/[A-Za-z0-9_.-]+\.post)\z') {
                 throw 'Unexpected review path'
             }
-        } elseif ($value -is [string]) {
-            if ($value -cnotmatch '\A[^\p{C}\\/]{1,1024}\z' -or $value.Contains('::')) { throw 'Unsafe evidence text' }
-        } elseif ($value -isnot [long] -and $value -isnot [int] -and $value -isnot [bool]) {
-            throw 'Unexpected evidence value'
+        } elseif ($key -in 'encodedHeader','markerPresent') {
+            if ($value -isnot [bool]) { throw 'Invalid evidence bit' }
+        } elseif ($key -in 'target','status','policy','asset','toolVersion','publisher','timestampAuthority','timestampUTC',
+                'solid','method','rawNameFidelity','coderTopology','basicCompatibility','scriptReview','initialization',
+                'headerHex','magic','version','startCRC32','nextCRC32','runProgram','prefix') {
+            if ($value -isnot [string] -or $value -cnotmatch '\A[^\p{C}\\/]{1,1024}\z' -or $value.Contains('::')) {
+                throw 'Unsafe evidence text'
+            }
+        } elseif (($value -isnot [long] -and $value -isnot [int]) -or $value -lt 0) {
+            throw 'Unexpected evidence number'
         }
+        $clean[$key] = $value
+    }
+    return $clean
+}
+
+function Assert-EvidenceIdentity([hashtable] $Report) {
+    $arm = $Target.StartsWith('aarch64')
+    $hash = if ($arm) { '6f417e0941afd7fb2db81ffea2984bb77b8df23e595cb183bc38fb3b6d43e30e' }
+            else { '61c3b2828a05e801c8b0f70abfd6df3d8af8c25dfd117d96aadb28f6f326f391' }
+    $size = if ($arm) { 66947504 } else { 69576064 }
+    $id = if ($arm) { 813862789 } else { 813861383 }
+    $name = if ($arm) { 'arm64' } else { '64-bit' }
+    $slice = $Report.slice
+    if (!$Target.Equals($Report.target) -or $Report.status -cne 'Unverified' -or $Report.assetID -ne $id -or
+        $Report.asset -cne "PortableGit-2.56.1.2-$name.7z.exe" -or $Report.sourceSHA256 -cne $hash -or
+        $Report.sourceBytes -ne $size -or $Report.signature.status -cne 'Valid' -or
+        $Report.toolVersion -cne '26.02' -or
+        $Report.toolSHA256 -cne '56b8cc9f4971cef253644fafe54063ed7fdca551d4dee0f8c6baa81b855acd72') {
+        throw 'Unexpected evidence identity'
+    }
+    if ($slice.sha256 -cne $Report.sliceSHA256 -or $slice.headerHex -cnotmatch '\A377abcaf271c[0-9a-f]{52}\z' -or
+        $slice.bytes -ne $Report.physicalSize -or $slice.bytes -ne (32 + $slice.nextOffset + $slice.nextSize) -or
+        $slice.end -ne ($slice.start + $slice.bytes) -or ($slice.end + $slice.tailBytes) -ne $size) {
+        throw 'Inconsistent observed slice'
+    }
+    foreach ($status in $Report.rawNameFidelity,$Report.coderTopology,$Report.basicCompatibility,
+             $Report.scriptReview,$Report.initialization,$Report.signature.policy) {
+        if ($status -cne 'Unverified') { throw 'Evidence is not approval' }
     }
 }
 
 function Show-Completion([string] $Text) {
     if ($Text -cnotmatch '\A\{[^\r\n]+\}\r?\n\z' -or $Text.Length -gt 256KB) { throw 'Expected one completion' }
     try {
+        [Fixture.FileIdentity]::CheckJson($Text)
         $report = ConvertFrom-Json -InputObject $Text -AsHashtable -Depth 12
-        if ($report.Count -ne (4 + [int][bool]$EvidenceOnly) -or $report.complete -isnot [bool] -or !$report.complete -or
+        foreach ($key in $report.psbase.Keys) {
+            if ($key -cnotin 'mode','target','commit','complete','evidence') { throw 'Unexpected completion key' }
+        }
+        if ($report.psbase.Count -ne (4 + [int][bool]$EvidenceOnly) -or $report.complete -isnot [bool] -or !$report.complete -or
             !$mode.Equals($report.mode) -or !$Target.Equals($report.target) -or !$env:GITHUB_SHA.Equals($report.commit)) {
             throw 'Mismatched completion'
         }
+        $clean = @{ mode = $mode; target = $Target; commit = $env:GITHUB_SHA; complete = $true }
         if ($EvidenceOnly) {
-            Assert-EvidenceFields $report.evidence evidence
-            if (!$Target.Equals($report.evidence.target) -or $report.evidence.status -cne 'Unverified') {
-                throw 'Unexpected evidence identity'
-            }
+            $clean.evidence = Select-EvidenceFields $report.evidence evidence
+            Assert-EvidenceIdentity $clean.evidence
         }
     } catch { throw 'Invalid isolated completion report' }
-    Write-Host ($report | ConvertTo-Json -Compress -Depth 12)
+    Write-Host ($clean | ConvertTo-Json -Compress -Depth 12)
 }
 
 function Invoke-DisposableUser {
@@ -299,6 +338,7 @@ function Invoke-DisposableUser {
         $env:RUNNER_OS -cne 'Windows' -or -not [Environment]::Is64BitProcess) {
         throw 'Requires a disposable GitHub-hosted Windows runner'
     }
+    Initialize-FixtureNative
     $name = 'refCI' + [guid]::NewGuid().ToString('N').Substring(0, 12)
     if ($env:GITHUB_SHA -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Missing source commit' }
     $inputs = $null
@@ -308,6 +348,7 @@ function Invoke-DisposableUser {
         try {
             $sid = $account.Sid.Value
             $inputs = New-PrivateDirectory "$env:ProgramData\$name" $sid -ReadOnly
+            $inputsID = Get-TestFileId $inputs
             $users = Get-LocalGroup -SID 'S-1-5-32-545'
             if (-not (Get-LocalGroupMember -Group $users | Where-Object { $_.Sid.Value -eq $sid })) {
                 Add-LocalGroupMember -Group $users -Member $account
@@ -329,8 +370,13 @@ function Invoke-DisposableUser {
             $start.ArgumentList.Add('-Command')
             $start.ArgumentList.Add('[Environment]::GetFolderPath("LocalApplicationData")')
             $query = [Diagnostics.Process]::Start($start)
-            if ((Wait-Result $query 60) -ne 0) { throw 'Cannot load disposable profile' }
-            $local = $query.StandardOutput.ReadToEnd().Trim()
+            $profilePath = [Fixture.FileIdentity]::ReadBounded($query, $query.StandardOutput.BaseStream, 4096)
+            $errors = [Fixture.FileIdentity]::ReadBounded($query, $query.StandardError.BaseStream, 1024)
+            $drain = [TimeSpan]::FromSeconds(10)
+            if ((Wait-Result $query 60) -ne 0 -or $errors.WaitAsync($drain).GetAwaiter().GetResult()) {
+                throw 'Cannot load disposable profile'
+            }
+            $local = $profilePath.WaitAsync($drain).GetAwaiter().GetResult().Trim()
             if (-not [IO.Path]::IsPathFullyQualified($local) -or $local -eq $env:LOCALAPPDATA) {
                 throw 'No independent LocalAppData for fixture'
             }
@@ -345,8 +391,8 @@ function Invoke-DisposableUser {
                 $start.ArgumentList.Add('-EvidenceOnly')
             }
             $child = [Diagnostics.Process]::Start($start)
-            $stdout = $child.StandardOutput.ReadToEndAsync()
-            $stderr = $child.StandardError.ReadToEndAsync()
+            $stdout = [Fixture.FileIdentity]::ReadBounded($child, $child.StandardOutput.BaseStream, 256KB)
+            $stderr = [Fixture.FileIdentity]::ReadBounded($child, $child.StandardError.BaseStream, 4096)
             $result = Wait-Result $child 2100
             $text = $stdout.WaitAsync([TimeSpan]::FromSeconds(10)).GetAwaiter().GetResult()
             $err = $stderr.WaitAsync([TimeSpan]::FromSeconds(10)).GetAwaiter().GetResult()
@@ -362,7 +408,11 @@ function Invoke-DisposableUser {
         }
     } finally {
         $secret.Dispose()
-        if ($inputs) { Remove-Item -LiteralPath $inputs -Recurse -Force }
+        if ($inputs) {
+            Assert-DirectoryChain $inputs
+            if ($inputsID -cne (Get-TestFileId $inputs)) { throw 'Refusing to clean replaced inputs' }
+            Remove-Item -LiteralPath $inputs -Recurse -Force
+        }
     }
 }
 
@@ -696,9 +746,48 @@ function Assert-Shortcuts([string] $AppDir) {
     }
 }
 
-function Get-TestFileId([string] $Path) {
+function Initialize-FixtureNative {
     if (!('Fixture.FileIdentity' -as [type])) {
         Add-Type -Namespace Fixture -Name FileIdentity -MemberDefinition @'
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+private struct SecurityAttributes { public int Length; public IntPtr Descriptor; public int Inherit; }
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode, SetLastError=true)]
+private static extern bool CreateDirectory(string path, ref SecurityAttributes attributes);
+public static void CreatePrivate(string path, byte[] descriptor) {
+    var pin = System.Runtime.InteropServices.GCHandle.Alloc(descriptor, System.Runtime.InteropServices.GCHandleType.Pinned);
+    try {
+        var attributes = new SecurityAttributes {
+            Length = System.Runtime.InteropServices.Marshal.SizeOf<SecurityAttributes>(), Descriptor = pin.AddrOfPinnedObject()
+        };
+        if (!CreateDirectory(path, ref attributes)) throw new System.ComponentModel.Win32Exception();
+    } finally { pin.Free(); }
+}
+public static async System.Threading.Tasks.Task<string> ReadBounded(System.Diagnostics.Process child, System.IO.Stream src, int limit) {
+    var bytes = new byte[limit + 1];
+    int used = 0;
+    while (used <= limit) {
+        int count = await src.ReadAsync(bytes, used, bytes.Length - used).ConfigureAwait(false);
+        if (count == 0) return new System.Text.UTF8Encoding(false, true).GetString(bytes, 0, used);
+        used += count;
+    }
+    if (!child.HasExited) child.Kill(true);
+    throw new System.IO.InvalidDataException("Excessive fixture output");
+}
+public static void CheckJson(string text) {
+    using var doc = System.Text.Json.JsonDocument.Parse(text);
+    CheckKeys(doc.RootElement);
+}
+private static void CheckKeys(System.Text.Json.JsonElement value) {
+    if (value.ValueKind == System.Text.Json.JsonValueKind.Array) {
+        foreach (var item in value.EnumerateArray()) CheckKeys(item);
+    } else if (value.ValueKind == System.Text.Json.JsonValueKind.Object) {
+        var keys = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var property in value.EnumerateObject()) {
+            if (!keys.Add(property.Name)) throw new System.IO.InvalidDataException();
+            CheckKeys(property.Value);
+        }
+    }
+}
 [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode, SetLastError=true)]
 private static extern uint GetShortPathName(string path, System.Text.StringBuilder buffer, uint size);
 public static string ShortPath(string path) {
@@ -728,6 +817,9 @@ public static string Read(string path) {
 }
 '@
     }
+}
+
+function Get-TestFileId([string] $Path) {
     return [Fixture.FileIdentity]::Read($Path)
 }
 
@@ -1462,6 +1554,7 @@ if ($identity.User.Value -cne $TestSid -or $principal.IsInRole([Security.Princip
     $env:LOCALAPPDATA -ne [Environment]::GetFolderPath('LocalApplicationData') -or
     !(Test-Path "Registry::HKEY_USERS\$TestSid")) { throw 'Expected disposable standard user with loaded profile' }
 if (!$Commit) { throw 'Missing commit' }
+Initialize-FixtureNative
 $root = New-PrivateDirectory (Join-Path $env:LOCALAPPDATA $FixtureRoot) $TestSid
 $temp = New-PrivateDirectory "$root\temporary" $TestSid
 $env:TEMP = $temp
