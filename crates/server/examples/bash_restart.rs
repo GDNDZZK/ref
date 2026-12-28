@@ -174,7 +174,7 @@ async fn probe(ws: &mut Ws, cwd: &Path) -> Result<String> {
         let messages = Request::Messages {
             session_id: session_id.into(),
             before: None,
-            start_seq: None,
+            start_seq: Some(0),
             end_seq: None,
             limit: None,
         };
