@@ -536,6 +536,10 @@ impl Env {
                 }
                 tokio::time::sleep(POLL_FAST).await;
             }
+            // A duplicate of the final status must not precede this same-connection RPC reply.
+            let fence = id.checked_add(1).expect("W14");
+            let result = peer.request(fence, ref_proto::Request::Ping).await;
+            assert!(result == serde_json::json!({}), "W20");
             probe.no_pending();
         })
         .await;
