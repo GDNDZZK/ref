@@ -359,16 +359,7 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             if let Some(s) = hub.session(&session_id) {
                 #[cfg(test)]
                 crate::hub::tests::pause_at("detach");
-                let mut st = s.lock();
-                let was_fg = {
-                    let mut c = conn.lock();
-                    c.watch.remove(&session_id);
-                    c.fg.remove(&session_id)
-                };
-                if was_fg {
-                    st.info.attached = st.info.attached.saturating_sub(1);
-                    hub.emit_info(&st);
-                }
+                hub.detach_bound(conn, &s);
             }
             Ok(json!({}))
         }
@@ -1161,38 +1152,49 @@ async fn attach(
                 let st = s.lock();
                 (st.info.cwd.clone(), st.info.goal.clone())
             };
-            Some(crate::goal::apply_update(
+            let next = crate::goal::apply_update(
                 Path::new(&cwd),
                 hub.opts.home.as_deref(),
                 current.as_ref(),
                 update,
-            )?)
+            )?;
+            Some((cwd, current, next))
         }
         None => None,
     };
     let foreground = if readonly { false } else { foreground };
-    let (snapshot, goal_changed) = {
+    let (snapshot, goal_changed, opened_in_front) = {
         let mut st = s.lock();
-        if !same_live(hub, &s, &st) || conn.kill.is_cancelled() || conn.lock().readonly != readonly
+        if !same_live(hub, &s, &st)
             || !hub.loadable_session(&s.id)?.is_some_and(|now| Arc::ptr_eq(&now, &s))
         {
             return Err("Session is no longer available.".into());
         }
-        let mut goal_changed = false;
-        if let Some(next) = next_goal
-            && st.info.goal != next
-        {
-            if st.text_base.conflicted() {
-                return Err(crate::ops::SAVE_CONFLICT.into());
+        let change = if let Some((cwd, current, next)) = next_goal {
+            if st.info.cwd != cwd || st.info.goal != current {
+                return Err("Session changed. Please retry.".into());
             }
-            st.info.goal = next;
-            if st.info.goal.is_some() {
-                st.force_persist = true;
-            }
-            goal_changed = true;
+            (st.info.goal != next).then_some(next)
+        } else {
+            None
+        };
+        let goal_changed = change.is_some();
+        if goal_changed && st.text_base.conflicted() {
+            return Err(crate::ops::SAVE_CONFLICT.into());
         }
-        {
+        #[cfg(test)]
+        crate::hub::tests::pause_at("register");
+        let opened_in_front = {
             let mut c = conn.lock();
+            if conn.kill.is_cancelled() || c.readonly != readonly {
+                return Err("Session is no longer available.".into());
+            }
+            if let Some(next) = change {
+                st.info.goal = next;
+                if st.info.goal.is_some() {
+                    st.force_persist = true;
+                }
+            }
             if foreground {
                 c.watch.remove(&session_id);
                 if c.fg.insert(session_id.clone()) {
@@ -1201,7 +1203,8 @@ async fn attach(
             } else if !c.fg.contains(&session_id) {
                 c.watch.insert(session_id.clone());
             }
-        }
+            foreground && c.frontend
+        };
         if !readonly {
             hub.emit_info(&st);
         }
@@ -1229,9 +1232,8 @@ async fn attach(
             pending_questions: st.questions.iter().map(|p| p.request.clone()).collect(),
             queued,
         };
-        (snapshot, goal_changed)
+        (snapshot, goal_changed, opened_in_front)
     };
-    let opened_in_front = foreground && conn.lock().frontend;
     if opened_in_front {
         hub.last_open.note_viewed(&session_id);
     }

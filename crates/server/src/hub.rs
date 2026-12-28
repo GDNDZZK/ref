@@ -461,7 +461,9 @@ impl Conn {
         lock(&self.st)
     }
     pub fn send(&self, f: ServerFrame) {
-        self.out.push(f);
+        if !self.kill.is_cancelled() {
+            self.out.push(f);
+        }
     }
 }
 
@@ -939,24 +941,51 @@ impl Hub {
         self.last_open.dismiss(self);
     }
 
-    pub fn remove_session(&self, id: &str) -> Option<Arc<Session>> {
-        let removed = {
-            let mut index = lock(&self.sessions);
-            let removed = index.live.remove(id);
-            if removed.is_some() {
-                index.invalidate(id);
-            }
-            removed
-        };
-        #[cfg(test)]
-        tests::pause_at("unlinked");
+    fn clear_subscriptions(&self, id: &str) {
         for c in self.conns() {
             let mut st = c.lock();
             st.fg.remove(id);
             st.watch.remove(id);
         }
+    }
+
+    fn unlink_if_current(&self, s: &Arc<Session>) -> Option<Arc<Session>> {
+        let removed = {
+            let mut index = lock(&self.sessions);
+            if !Arc::ptr_eq(index.live.get(&s.id)?, s) {
+                return None;
+            }
+            let removed = index.live.remove(&s.id);
+            index.invalidate(&s.id);
+            removed
+        };
+        #[cfg(test)]
+        tests::pause_at("unlinked");
         self.mark_dirty();
         removed
+    }
+
+    /// Hold the retiring session lock and reservation until its bits have
+    /// been erased. Once unlinked there must never be another sid-only sweep.
+    pub(crate) fn retire_locked(&self, s: &Arc<Session>, owner: &SidLease) -> Result<(), String> {
+        if !matches!(owner.kind, SidIntent::Close | SidIntent::Delete | SidIntent::Stash)
+            || !self.loadable_for(&s.id, Some(owner))?.is_some_and(|now| Arc::ptr_eq(&now, s))
+        {
+            return Err(SESSION_BUSY.into());
+        }
+        self.emit(&s.id, SessionEvent::Closed);
+        #[cfg(test)]
+        tests::pause_at("retiring");
+        self.clear_subscriptions(&s.id);
+        self.unlink_if_current(s).ok_or(SESSION_BUSY)?;
+        Ok(())
+    }
+
+    /// Exclusive host unload only. Caller may already hold the session lock.
+    pub fn remove_session(&self, id: &str) -> Option<Arc<Session>> {
+        let s = self.session(id)?;
+        self.clear_subscriptions(id);
+        self.unlink_if_current(&s)
     }
 
     pub fn infos(&self) -> Vec<SessionInfo> {
@@ -1005,7 +1034,8 @@ impl Hub {
             .iter()
             .filter(|c| {
                 let st = c.lock();
-                st.hello && (st.watch_all || st.fg.contains(sid) || st.watch.contains(sid))
+                !c.kill.is_cancelled() && st.hello
+                    && (st.watch_all || st.fg.contains(sid) || st.watch.contains(sid))
             })
             .collect();
         // Clone the frame for every connection but the last, which takes it.
@@ -1162,23 +1192,52 @@ impl Hub {
         idle.generation += 1;
     }
 
+    pub(crate) fn detach_bound(&self, c: &Conn, s: &Arc<Session>) {
+        let mut st = s.lock();
+        if !self.session(&s.id).is_some_and(|now| Arc::ptr_eq(&now, s)) {
+            return;
+        }
+        let was_fg = {
+            let mut state = c.lock();
+            state.watch.remove(&s.id);
+            state.fg.remove(&s.id)
+        };
+        if was_fg {
+            st.info.attached = st.info.attached.saturating_sub(1);
+            // A failed final save restores the draft and publishes the correction.
+            if !st.closed {
+                self.emit_info(&st);
+            }
+        }
+    }
+
     pub fn remove_conn(self: &Arc<Self>, id: u64) {
-        let Some(c) = lock(&self.conns).remove(&id) else {
+        let Some(c) = lock(&self.conns).get(&id).cloned() else {
             return;
         };
+        // Retirement must still see this connection until every bit has been
+        // settled. The snapshot is a work list, not proof of a debit.
         c.kill.cancel();
-        let (fg, was_frontend) = {
-            let mut st = c.lock();
-            (st.fg.drain().collect::<Vec<String>>(), st.frontend)
-        };
+        let fg: Vec<_> = c.lock().fg.iter().cloned().collect();
         #[cfg(test)]
         tests::pause_at("disconnect");
         for sid in fg {
             if let Some(s) = self.session(&sid) {
-                let mut st = s.lock();
-                st.info.attached = st.info.attached.saturating_sub(1);
-                self.emit_info(&st);
+                self.detach_bound(&c, &s);
             }
+        }
+        let was_frontend = {
+            let mut state = c.lock();
+            state.fg.clear();
+            state.watch.clear();
+            state.frontend
+        };
+        {
+            let mut conns = lock(&self.conns);
+            if !conns.get(&id).is_some_and(|now| Arc::ptr_eq(&c, now)) {
+                return;
+            }
+            conns.remove(&id);
         }
         if was_frontend {
             self.check_idle();

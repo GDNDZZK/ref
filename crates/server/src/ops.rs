@@ -373,6 +373,8 @@ pub async fn close_session(hub: &Arc<Hub>, s: &Arc<Session>) {
 }
 
 struct CloseDraft {
+    hub: std::sync::Weak<Hub>,
+    attached: u32,
     session: Arc<Session>,
     base: Arc<TextBase>,
     previous: Option<i64>,
@@ -389,6 +391,12 @@ impl Drop for CloseDraft {
             st.closed = false;
             st.info.closed_at = self.previous;
             self.base.mark_conflict();
+            if st.info.attached != self.attached
+                && let Some(hub) = self.hub.upgrade()
+                && registered(&hub, &self.session)
+            {
+                hub.emit_info(&st);
+            }
         }
     }
 }
@@ -470,6 +478,8 @@ async fn close_inner(
         let base = st.text_base.clone();
         let queued = hub.store.save_checked(snapshot, base.clone());
         let draft = CloseDraft {
+            hub: Arc::downgrade(hub),
+            attached: st.info.attached,
             session: s.clone(),
             base,
             previous,
@@ -515,9 +525,7 @@ pub(crate) fn finish_close_owned(
     }
     st.closed = true;
     st.info.closed_at = Some(at);
-    hub.emit(&s.id, SessionEvent::Closed);
-    hub.remove_session(&s.id);
-    Ok(())
+    hub.retire_locked(s, owner)
 }
 
 /// The caller retains the same sid reservation through the last enqueue.
@@ -791,6 +799,29 @@ pub(crate) mod tests {
 
     pub(crate) fn attach_req(s: &Session, foreground: bool) -> Request {
         Request::Attach { session_id: s.id.clone(), foreground, limit: None, goal: None }
+    }
+
+    #[tokio::test]
+    async fn registration_and_retirement_have_no_unowned_interval() {
+        let (hub, a) = fixture(false).await;
+        let c = hub.add_conn();
+        let (h, s, conn) = (hub.clone(), a.clone(), c.clone());
+        let attach = crate::hub::tests::paused("register", async move {
+            crate::api::handle(&h, &conn, attach_req(&s, true)).await
+        });
+        hub.remove_conn(c.id);
+        assert!(attach.finish().is_err());
+        assert!(a.info().attached == 0 && c.lock().fg.is_empty());
+        let d = hub.add_conn();
+        assert!(crate::api::handle(&hub, &d, attach_req(&a, true)).await.is_ok());
+        let edit = hub.update.session_edit().unwrap_or_else(|_| panic!("edit"));
+        assert!(close_peer_in_edit(&hub, &a, &edit).await.is_err());
+        let (h, s) = (hub.clone(), a.clone());
+        let close = crate::hub::tests::paused("retiring", async move { close_session(&h, &s).await });
+        assert!(hub.loadable_session(&a.id).is_err() && registered(&hub, &a));
+        assert!(a.state.try_lock().is_err() && d.lock().fg.contains(&a.id));
+        close.finish();
+        assert!(!registered(&hub, &a) && !d.lock().fg.contains(&a.id));
     }
 
     #[tokio::test]
